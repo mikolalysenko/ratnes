@@ -1,0 +1,361 @@
+-- Register semantics of the boards that choose tiles or colours by what the PPU read just before.
+-- Sources: https://www.nesdev.org/wiki/NES_2.0_Mapper_284 and
+-- https://www.qmtpro.com/~nes/drip/dripmap.txt; https://www.nesdev.org/wiki/NES_2.0_Mapper_495 and
+-- https://forums.nesdev.org/viewtopic.php?p=301488#p301488;
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_560 and
+-- https://forums.nesdev.org/viewtopic.php?p=272727#p272727
+--
+-- `src/board/tilebank.rt` says what each board keeps in `regs`. `vram` is 284's attributes or 560's
+-- shadow RAM.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from Rattle.cart.specs.Addressing use
+    bank_offset, ciram_index, last_bank, read_chr, read_prg_ram, write_chr, write_prg_ram
+from Rattle.cart.specs.Boards use mmc5_vram_byte
+from Rattle.cart.types use
+    board-Arrangement as Arrangement,
+    board-tilebank-Queue as Queue,
+    board-tilebank-Tilebank as Tilebank,
+    board-tilebank-TilebankKind as TilebankKind
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_xor, cond, eqb, false, leb, length, ltb, not,
+    true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
+from native.List use get_elem?, get_or, set
+
+-- ---- Which board ----
+
+abbrev pub tilebank_kind : (mapper submapper : ℕ) → Option TilebankKind
+tilebank_kind mapper submapper =
+    cond (eqb mapper 102 || eqb mapper 284) (Some TilebankKind.M284)
+    (cond (eqb mapper 495) (Some TilebankKind.M495)
+    (cond (eqb mapper 560) (Some (cond (eqb submapper 1) TilebankKind.M560Subor TilebankKind.M560))
+    None))
+
+abbrev pub tilebank_has_vram : (mapper : ℕ) → Bool
+tilebank_has_vram mapper = eqb mapper 102 || eqb mapper 284 || eqb mapper 560
+
+abbrev pub tilebank_new : TilebankKind → Tilebank
+tilebank_new kind =
+    let mode : ℕ = elim kind [ TilebankKind.M560 ↦ 1 | TilebankKind.M560Subor ↦ 1 | _ ↦ 0 ] in
+    record {
+        kind = kind;
+        regs = [ mode, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+        low_fd = false;
+        high_fd = false;
+        latch = 0;
+        bus = 0;
+        last = 0;
+        irq_count = 0;
+        irq_on = false;
+        irq_pending = false;
+        first = record { fill = 0; left = 0; };
+        second = record { fill = 0; left = 0; };
+    }
+
+abbrev pub tilebank_reg : Tilebank → (index : ℕ) → ℕ
+tilebank_reg b index = get_or b.regs index 0
+
+abbrev pub tilebank_has : Tilebank → (index mask : ℕ) → Bool
+tilebank_has b index mask = not (eqb (bit_and (tilebank_reg b index) mask) 0)
+
+abbrev pub tilebank_set : Tilebank → (index byte : ℕ) → Tilebank
+tilebank_set b index byte = record b { regs = set b.regs index byte }
+
+abbrev pub tilebank_reset : Tilebank → Tilebank
+tilebank_reset b =
+    let first = tilebank_set b 0 1 in
+    elim b.kind [ TilebankKind.M560Subor ↦ first | _ ↦ b ]
+
+-- ---- Addresses ----
+
+-- Eight bytes to a tile: PPU A3, which tells the two halves of a row apart, is left out.
+abbrev pub tilebank_row : (addr : ℕ) → ℕ
+tilebank_row addr = bit_and addr 4080 / 2 + bit_and addr 7
+
+abbrev pub tilebank_is_attribute : (addr : ℕ) → Bool
+tilebank_is_attribute addr = eqb (bit_and addr 960) 960
+
+-- ---- The queues of 284's two channels ----
+
+abbrev pub tilebank_push : Queue → (period : ℕ) → Queue
+tilebank_push q period = record {
+    fill = cond (ltb q.fill 256) (q.fill + 1) q.fill;
+    left = cond (eqb q.fill 0) period q.left;
+}
+
+abbrev pub tilebank_clock_queue : Queue → (period : ℕ) → Queue
+tilebank_clock_queue q period =
+    cond (eqb q.fill 0) q
+    (cond (ltb 1 q.left)
+        (record q { left = q.left - 1 })
+        (record { fill = q.fill - 1; left = period; }))
+
+abbrev pub tilebank_flags : Queue → ℕ
+tilebank_flags q = cond (eqb q.fill 0) 64 (cond (leb 256 q.fill) 128 0)
+
+-- ---- What the CPU reads ----
+
+abbrev pub tilebank_prg_page : Tilebank → (len slot : ℕ) → ℕ
+tilebank_prg_page b len slot =
+    let last = last_bank len 8192 in
+    let own_284 =
+        cond (ltb slot 2)
+            (bit_and (tilebank_reg b 11) 15 * 2 + slot)
+            (bit_and last 65534 + bit_and slot 1) in
+    let own_495 = cond (eqb slot 3) last (bit_and (tilebank_reg b slot) 15) in
+    elim b.kind [
+        TilebankKind.M284 ↦ own_284
+        | TilebankKind.M495 ↦ own_495
+        | _ ↦ bit_and (tilebank_reg b 0) 1 * 4 + slot
+    ]
+
+abbrev pub tilebank_read_rom : Tilebank → (prg : List ℕ) → (addr : ℕ) → Option ℕ
+tilebank_read_rom b prg addr =
+    cond (eqb (length prg) 0)
+        None
+        (let page = tilebank_prg_page b (length prg) (bit_and (addr / 8192) 3) in
+         get_elem? prg (bank_offset (length prg) 8192 page addr))
+
+abbrev pub tilebank_read_status : Tilebank → (addr : ℕ) → Option ℕ
+tilebank_read_status b addr =
+    let which = bit_and addr 63488 in
+    cond (eqb which 18432) (Some 100)
+    (cond (eqb which 20480) (Some (tilebank_flags b.first))
+    (cond (eqb which 22528) (Some (tilebank_flags b.second)) None))
+
+abbrev pub tilebank_cpu_read : Tilebank → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+tilebank_cpu_read b prg prg_ram addr =
+    let ram = read_prg_ram prg_ram addr in
+    let status = tilebank_read_status b addr in
+    cond (leb 32768 addr)
+        (tilebank_read_rom b prg addr)
+        (elim b.kind [
+            TilebankKind.M495 ↦ None
+            | TilebankKind.M284 ↦ cond (leb 24576 addr) ram status
+            | _ ↦ cond (leb 24576 addr) ram None
+        ])
+
+abbrev pub tilebank_cpu_read_ack : Tilebank → (addr : ℕ) → Tilebank
+tilebank_cpu_read_ack b addr =
+    let seen = cond (leb 32768 addr) (tilebank_set b 1 0) b in
+    elim b.kind [ TilebankKind.M560 ↦ seen | TilebankKind.M560Subor ↦ seen | _ ↦ b ]
+
+-- ---- What it writes ----
+
+abbrev pub tilebank_write_495 : Tilebank → (addr byte : ℕ) → Tilebank
+tilebank_write_495 b addr byte =
+    cond (leb 57344 addr) (tilebank_set b (4 + bit_and (addr / 1024) 3) byte)
+    (cond (leb 32768 addr) (tilebank_set b (bit_and (addr / 8192) 3) byte) b)
+
+-- The mode changes with the first write after a read.
+abbrev pub tilebank_write_560 : Tilebank → (addr : ℕ) → Tilebank
+tilebank_write_560 b addr =
+    cond (leb 32768 addr && not (tilebank_has b 1 1))
+        (tilebank_set (tilebank_set b 0 (bit_xor (tilebank_reg b 0) 1)) 1 1)
+        b
+
+abbrev pub tilebank_period : Tilebank → (base : ℕ) → ℕ
+tilebank_period b base = bit_and (tilebank_reg b (base + 3)) 15 * 256 + tilebank_reg b (base + 2)
+
+abbrev pub tilebank_act_284 : Tilebank → (index byte : ℕ) → Tilebank
+tilebank_act_284 b index byte =
+    cond (eqb index 0) (record b { first = record b.first { fill = 0 } })
+    (cond (eqb index 1) (record b { first = tilebank_push b.first (tilebank_period b 0) })
+    (cond (eqb index 4) (record b { second = record b.second { fill = 0 } })
+    (cond (eqb index 5) (record b { second = tilebank_push b.second (tilebank_period b 4) })
+    (cond (eqb index 9)
+        (record b {
+            irq_pending = false;
+            irq_on = leb 128 byte;
+            irq_count = bit_and byte 127 * 256 + tilebank_reg b 8
+        })
+        b))))
+
+abbrev pub tilebank_write_284 : Tilebank → (addr byte : ℕ) → Tilebank
+tilebank_write_284 b addr byte =
+    let index = bit_and addr 15 in
+    cond (leb 32768 addr && ltb addr 49152) (tilebank_act_284 (tilebank_set b index byte) index byte) b
+
+abbrev pub tilebank_cpu_write_reg : Tilebank → (addr byte : ℕ) → Tilebank
+tilebank_cpu_write_reg b addr byte =
+    let own_284 = tilebank_write_284 b addr byte in
+    let own_495 = tilebank_write_495 b addr byte in
+    let own_560 = tilebank_write_560 b addr in
+    elim b.kind [
+        TilebankKind.M284 ↦ own_284
+        | TilebankKind.M495 ↦ own_495
+        | _ ↦ own_560
+    ]
+
+abbrev pub tilebank_writes_ram : Tilebank → Bool
+tilebank_writes_ram b =
+    let own_284 = tilebank_has b 10 8 in
+    elim b.kind [ TilebankKind.M284 ↦ own_284 | TilebankKind.M495 ↦ false | _ ↦ true ]
+
+abbrev pub tilebank_cpu_write_ram : Tilebank → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+tilebank_cpu_write_ram b prg_ram addr byte =
+    cond (leb 24576 addr && ltb addr 32768 && tilebank_writes_ram b)
+        (write_prg_ram prg_ram addr byte)
+        prg_ram
+
+abbrev pub tilebank_to_attributes : Tilebank → (len addr : ℕ) → Bool
+tilebank_to_attributes b len addr =
+    elim b.kind [ TilebankKind.M284 ↦ leb 49152 addr && leb 2048 len | _ ↦ false ]
+
+abbrev pub tilebank_cpu_write_vram : Tilebank → (vram : List ℕ) → (addr byte : ℕ) → List ℕ
+tilebank_cpu_write_vram b vram addr byte =
+    cond (tilebank_to_attributes b (length vram) addr)
+        (set vram (bit_and addr 2047) (bit_and byte 3))
+        vram
+
+-- ---- 284's counters ----
+
+abbrev pub tilebank_irq : Tilebank → Bool
+tilebank_irq b = b.irq_pending
+
+abbrev pub tilebank_clock_irq : Tilebank → Tilebank
+tilebank_clock_irq b =
+    cond b.irq_on
+        (cond (ltb 1 b.irq_count)
+            (record b { irq_count = b.irq_count - 1 })
+            (record b { irq_count = 0; irq_on = false; irq_pending = true }))
+        b
+
+abbrev pub tilebank_clock_284 : Tilebank → Tilebank
+tilebank_clock_284 b =
+    record (tilebank_clock_irq b) {
+        first = tilebank_clock_queue b.first (tilebank_period b 0);
+        second = tilebank_clock_queue b.second (tilebank_period b 4)
+    }
+
+abbrev pub tilebank_cpu_clock : Tilebank → Tilebank
+tilebank_cpu_clock b =
+    let own_284 = tilebank_clock_284 b in
+    elim b.kind [ TilebankKind.M284 ↦ own_284 | _ ↦ b ]
+
+-- ---- What the PPU reads ----
+
+-- 495's latch for an address, as that address leaves it: 4048 is a row of tile 253, 4064 of 254.
+abbrev pub tilebank_fd_at : Tilebank → (addr : ℕ) → Bool
+tilebank_fd_at b addr =
+    let tile = bit_and addr 4080 in
+    cond (eqb tile 4048) true
+    (cond (eqb tile 4064) false
+    (cond (not (eqb (bit_and addr 4096) 0)) b.high_fd b.low_fd))
+
+-- PPU A12 picks one of the latches, and that one of two registers.
+abbrev pub tilebank_chosen_495 : Tilebank → (addr : ℕ) → ℕ
+tilebank_chosen_495 b addr =
+    cond (not (eqb (bit_and addr 4096) 0)) 6 4 + cond (tilebank_fd_at b addr) 1 0
+
+abbrev pub tilebank_arrangement : Tilebank → Arrangement
+tilebank_arrangement b =
+    let own_284 = bit_and (tilebank_reg b 10) 3 in
+    let held = tilebank_reg b 4 / 64 in
+    let own_495 : ℕ = cond (eqb held 1) 1 (cond (eqb held 3) 3 0) in
+    let code : ℕ = elim b.kind [ TilebankKind.M284 ↦ own_284 | TilebankKind.M495 ↦ own_495 | _ ↦ 0 ] in
+    cond (eqb code 0) Arrangement.Vertical
+    (cond (eqb code 1) Arrangement.Horizontal
+    (cond (eqb code 2) Arrangement.SingleLower Arrangement.SingleUpper))
+
+abbrev pub tilebank_nametable : Tilebank → (addr : ℕ) → ℕ
+tilebank_nametable b addr =
+    let held = tilebank_reg b (tilebank_chosen_495 b addr) in
+    let a10 = not (eqb (bit_and addr 1024) 0) || not (eqb (bit_and held 64) 0) in
+    let a11 = not (eqb (bit_and addr 2048) 0) || not (eqb (bit_and held 128) 0) in
+    let own_495 = cond (a10 && a11) 1024 0 + bit_and addr 1023 in
+    let named = ciram_index (tilebank_arrangement b) addr in
+    elim b.kind [ TilebankKind.M495 ↦ own_495 | _ ↦ named ]
+
+abbrev pub tilebank_tile_hongda : Tilebank → (chr : List ℕ) → (addr : ℕ) → ℕ
+tilebank_tile_hongda b chr addr =
+    let bank =
+        cond (tilebank_has b 0 1) (bit_and b.latch 63)
+        (cond (not (eqb (bit_and addr 8) 0)) 32 0) in
+    mmc5_vram_byte chr (bank * 2048 + tilebank_row addr)
+
+abbrev pub tilebank_tile_subor : Tilebank → (chr : List ℕ) → (addr : ℕ) → ℕ
+tilebank_tile_subor b chr addr =
+    let half : ℕ = cond (not (eqb (bit_and addr 8) 0)) 64 128 in
+    let place = bit_and b.latch 31 * 4096 + bit_and (b.latch / 32) 1 * 8 in
+    cond (not (tilebank_has b 0 1) || eqb (bit_and b.latch 192) 0)
+        (mmc5_vram_byte chr (bit_and addr 8191))
+    (cond (not (eqb (bit_and b.latch half) 0))
+        (mmc5_vram_byte chr (place + bit_and addr 4080 + bit_and addr 7))
+        0)
+
+abbrev pub tilebank_page_284 : Tilebank → (addr : ℕ) → ℕ
+tilebank_page_284 b addr = bit_and (tilebank_reg b (12 + bit_and (addr / 2048) 3)) 15
+
+abbrev pub tilebank_page_495 : Tilebank → (addr : ℕ) → ℕ
+tilebank_page_495 b addr = bit_and (tilebank_reg b (tilebank_chosen_495 b addr)) 31
+
+abbrev pub tilebank_read_tile : Tilebank → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+tilebank_read_tile b chr chr_ram addr =
+    let own_284 = read_chr chr chr_ram 2048 (tilebank_page_284 b addr) addr in
+    let own_495 = read_chr chr chr_ram 4096 (tilebank_page_495 b addr) addr in
+    let hongda = tilebank_tile_hongda b chr addr in
+    let subor = tilebank_tile_subor b chr addr in
+    elim b.kind [
+        TilebankKind.M284 ↦ own_284
+        | TilebankKind.M495 ↦ own_495
+        | TilebankKind.M560 ↦ hongda
+        | TilebankKind.M560Subor ↦ subor
+    ]
+
+abbrev pub tilebank_own_attribute : Tilebank → (addr : ℕ) → Bool
+tilebank_own_attribute b addr =
+    let own = tilebank_has b 10 4 && tilebank_is_attribute addr in
+    elim b.kind [ TilebankKind.M284 ↦ own | _ ↦ false ]
+
+abbrev pub tilebank_ppu_read : Tilebank → (chr chr_ram vram ciram : List ℕ) → (addr : ℕ) → ℕ
+tilebank_ppu_read b chr chr_ram vram ciram addr =
+    cond (ltb addr 8192)
+        (tilebank_read_tile b chr chr_ram addr)
+    (cond (tilebank_own_attribute b addr)
+        (bit_and (mmc5_vram_byte vram b.last) 3 * 85)
+        (get_or ciram (tilebank_nametable b addr) 0))
+
+abbrev pub tilebank_ppu_addr : Tilebank → (addr : ℕ) → Tilebank
+tilebank_ppu_addr b addr =
+    let upper = not (eqb (bit_and addr 4096) 0) in
+    let fd = tilebank_fd_at b addr in
+    let own_495 = record b { low_fd = cond upper b.low_fd fd; high_fd = cond upper fd b.high_fd } in
+    elim b.kind [ TilebankKind.M495 ↦ own_495 | _ ↦ b ]
+
+abbrev pub tilebank_ppu_read_step : Tilebank → (addr : ℕ) → (vram : List ℕ) → Tilebank
+tilebank_ppu_read_step b addr vram =
+    let own_284 =
+        cond (tilebank_is_attribute addr) b (record b { last = tilebank_nametable b addr % 65536 }) in
+    let own_560 = record b { latch = b.bus; bus = mmc5_vram_byte vram (bit_and addr 1023) } in
+    cond (leb 8192 addr)
+        (elim b.kind [
+            TilebankKind.M284 ↦ own_284
+            | TilebankKind.M495 ↦ b
+            | _ ↦ own_560
+        ])
+        b
+
+abbrev pub tilebank_ppu_write_chr : Tilebank → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+tilebank_ppu_write_chr b chr chr_ram addr byte =
+    let own_284 = write_chr chr chr_ram 2048 (tilebank_page_284 b addr) addr byte in
+    let own_495 = write_chr chr chr_ram 4096 (tilebank_page_495 b addr) addr byte in
+    elim b.kind [
+        TilebankKind.M284 ↦ own_284
+        | TilebankKind.M495 ↦ own_495
+        | _ ↦ chr_ram
+    ]
+
+abbrev pub tilebank_to_shadow : Tilebank → (len addr : ℕ) → Bool
+tilebank_to_shadow b len addr =
+    let own = not (eqb (bit_and addr 1024) 0) && leb 2048 len in
+    elim b.kind [ TilebankKind.M560 ↦ own | TilebankKind.M560Subor ↦ own | _ ↦ false ]
+
+abbrev pub tilebank_ppu_write_ciram : Tilebank → (addr byte : ℕ) → (ciram : List ℕ) → List ℕ
+tilebank_ppu_write_ciram b addr byte ciram = set ciram (tilebank_nametable b addr) byte
+
+abbrev pub tilebank_ppu_write_vram : Tilebank → (addr byte : ℕ) → (vram : List ℕ) → List ℕ
+tilebank_ppu_write_vram b addr byte vram =
+    cond (tilebank_to_shadow b (length vram) addr)
+        (set vram (bit_and addr 1023) byte)
+        vram
