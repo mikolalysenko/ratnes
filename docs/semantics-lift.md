@@ -1587,6 +1587,64 @@ are identical. The cache key includes the rule so a previously checked
 block cannot satisfy the JSR policy on a later row. Both rules use
 the same `Routine.walk` theorem and spend zero ticks locally.
 
+#### A book of contracts with `--book FILE`
+
+`liftcheck ROM CERT --book FILE` reads contracts from a file beside a raw v3
+certificate (no `--blocks`, `--segment` or `--otherwise`). A contract has an
+**entry** row, a list of RAM bytes and some **exit** rows. It says that the
+program, from any state of the entry, writes only those bytes and leaves only
+in a state of an exit. The file also lists every row in between, and the checker
+follows each one: its instruction, the end of a frame and the interrupt must
+lead to a listed row or to an exit. A row may instead go on through another
+contract. Nothing in the file is trusted. The claim is that of the certificate.
+
+A row is a state with known bits, as in a member, and facts about its **cells**:
+a cell is in a set, or two cells are related. Cells 0-2047 are RAM, 2048 is A,
+2049 X and 2050 Y. Each RAM byte also has one set for the whole file, which
+applies in every row that does not know the byte exactly.
+
+The **price** of a row is its own part `g` plus the value of one RAM byte.
+Instructions and interrupts may not raise it, and the end of a frame may raise it
+by at most `d`. A **link** lets member `m` go on through a contract, with a
+member for each exit. For each such member `j` it needs
+`d*h(m) + g(entry) + top < d*h(j) + d + g(exit)`, where `top` is the price byte
+in the entry, or 255 if it is not known. Both members need `started = 1` and no
+potential, so the all-states member cannot be a destination: add one with
+`h = 0` that differs from it only there.
+
+Numbers are little endian. Past the end of the file everything reads as 0.
+
+| Part | Content |
+|---|---|
+| Header | `RLTB`, format `u32` = 1, price byte `u16`, `d` `u32` |
+| Sets | count `u32`, then 32 bytes each: value `v` is bit `v % 8` of byte `v / 8` |
+| Relations | count `u32`, then 8,192 bytes each: the pair `v`, `w` is bit `256*v + w`, counted the same way |
+| Sets of RAM | 2,048 set numbers `u32` |
+| Pairs | relations that hold in every row, as in a row |
+| Contracts | count `u32`; each: entry row, count `u16` and addresses `u16` of the bytes it may write, count `u16` and exit rows |
+| Links | count `u32`; each: member `u32`, contract `u32`, count `u16` and a member `u32` for each exit |
+| Listings | for each contract: count `u32`, then each row and how it goes on: `u32` 0 for its instruction or 1 + a contract number, count `u8` and cells `u16` to split first (2051: the byte that the instruction reads) |
+
+| Part of a row | Content |
+|---|---|
+| Registers | A, X, Y, S, P as value `u8` and mask `u8`; PC `u16`; 1 if PC is known `u8` |
+| Console | NMI enabled, vblank, NMI pending, NMI inhibited, strobe `u8` each (0, 1, or 2 for either); two shift registers as value and mask; DMC active `u8`; cycles until a frame can end `u32` |
+| RAM | count `u16`, then the changes: address `u16`, value `u8`, mask `u8` |
+| Price | `g` `u32` |
+| Sets | count `u16`, then cell `u16`, set `u32` |
+| Relations | count `u16`, then cell `u16`, cell `u16`, relation `u32` |
+
+RAM is told by its changes from another row: from the row before in a listing,
+from the contract's own entry for its first row and its exits, from the entry
+before for the next entry, and from nothing known for the first entry.
+
+A refused row is reported as `[row of a book table=0 row=C pc=$P node=N target=R]`:
+row `N` of contract `C`, both from zero. `R` is 0 for the entry or a call, 1 if
+the goal, an IRQ or the DMC is possible, 2 for the end of a frame, 3 for the
+interrupt, and 4 + i for the instruction in state i of the split. A refused link
+is `[link to a book ... row=M ...]` with the member's number.
+`tests/test_lift_book.py` writes a small book from scratch.
+
 #### Locating a failed check
 
 When checking a segment or an alternative, or using `--contracts 1`,
