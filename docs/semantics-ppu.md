@@ -1274,3 +1274,52 @@ and 13):
    - Added `step_pending_ppudata_d0` in `crates/ppu/specs/Ppu.antt` and updated `Background.antt`,
      `Sprites.antt`, `Registers.antt`, `StateCodec.antt`, `Range.antt`, `Facts.antt`, and
      `proofs/{Lib,StateCodec,Theorems}.antt`. Tested by `tests/test_ppudata_write_conflict.py`.
+
+## Rendering turned off in the middle of sprite evaluation
+
+A write to `$2001` that clears both enable bits during dots 65 to 256 of a visible line stops
+sprite evaluation and leaves OAMADDR somewhere inside OAM, because the reset to 0 of dots 257 to
+320 ([PPU_registers#OAMADDR](https://www.nesdev.org/wiki/PPU_registers#OAMADDR)) no longer
+happens. An OAM DMA started without a write to `$2003` then loads the sprites shifted. The wiki
+says that OAMADDR increments during evaluation
+([PPU_sprite_evaluation](https://www.nesdev.org/wiki/PPU_sprite_evaluation)), but not where a
+write that stops it leaves the counter.
+
+**Source.** The 2A03 and 2C02 transistor netlists behind
+[Visual 2C02](https://www.nesdev.org/wiki/Visual_2C02), run together at switch level, started in
+each of the four positions that the CPU's clock can have within a dot. The write was swept in
+steps of one CPU cycle over two lines with every sprite out of range, with a mixture, and with
+OAMADDR 1, 2 and 3 at the start of the line, and OAMADDR was read off the chip's own nodes.
+This is a simulation of one chip revision, not a measurement of a console, and no published test
+ROM covers it. The 2C07 and the Dendy's PPU are UNPINNED.
+
+**The rule**, with *w* the dot that comes next at the write (`ppu.dot`) and *q* the quarters of a
+dot since the last one ended (`clock::write_quarter`; `q = 3` at alignment 0):
+
+| *w* | *q* | OAMADDR |
+| --- | --- | --- |
+| even, 66 to 256 | 0, 1, 2 | one higher; the step due at *w* does not happen |
+| even, 66 to 256 | 3 | the step at *w* happens, and its low two bits count up as well |
+| odd, 65 to 255 | 3 | one higher |
+| odd, 67 to 255 | 0 | the step at *w* - 1 has happened, and its low two bits count up as well |
+| odd, 65 to 255 | 1, 2, and 0 at 65 | unchanged |
+
+"Its low two bits count up as well" means that bits 2 to 7 are those the step gives, and bits 0
+and 1 are one more than *before* the step. After a sprite that is out of range (a step of four)
+the counter so stands at the next sprite's second byte; within a sprite being copied (a step of
+one) the pulse changes nothing. `SpriteState::eval_from` holds OAMADDR before the last step for
+this. A write with *w* = 256 also keeps the reset at dot 257 from happening, except at `q = 3`.
+
+- Code: `sprites::eval_stop`, `eval_cut`, `fetch_oam_addr`. Specification: `spr_eval_stop`,
+  `spr_eval_off`, `spr_eval_cut`, `spr_fetch_oam_addr` in `crates/ppu/specs/Sprites.antt`.
+- Test: `tests/test_ppu_eval_stop.py`, which holds the readings.
+- The game that showed it is *Time Lord*, whose DMA in the middle of a frame starts from such an
+  OAMADDR.
+
+**Not modelled yet**, from the same simulation: in the last dot before rendering stops, the
+secondary OAM pointer's own step (dots 1 to 64 and 257 to 320) is dropped at `q` 0 to 2; a sprite
+being copied is copied to its end with rendering off, so the pointer moves on to the next multiple
+of four; and the flags of the last evaluation are cleared throughout dots 1 to 64, where ratnes
+clears them at dot 64. The first two decide which row of OAM is corrupted when rendering comes
+back ([Errata](https://www.nesdev.org/wiki/Errata#Video)), and the third matters only to a program
+that turns rendering back on within the same line.

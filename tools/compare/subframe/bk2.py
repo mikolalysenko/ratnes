@@ -63,7 +63,7 @@ RNSF_FLAG_RAM_STRIPES = 0x02
 RNSF_FLAG_HAS_EVENTS = 0x04
 
 RNST_MAGIC = b"RNST"
-RNST_VERSION = 12  # nes::FORMAT_VERSION; the CONS section's layout below is unchanged since 6
+RNST_VERSION = 13  # nes::FORMAT_VERSION; the CONS section's layout below is unchanged since 6
 RNST_RAM_OFFSET_IN_CONS = 1 + 8 + 32  # region(1) + ppu_wait(8) + 4*u64 counters(32)
 
 

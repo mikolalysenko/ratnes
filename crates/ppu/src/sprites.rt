@@ -11,6 +11,7 @@
 use cart::Cart;
 
 use super::background;
+use super::timing::region_timing;
 use super::Ppu;
 
 /// Holds secondary OAM, evaluation counters, and the 8 active sprite shifters.
@@ -32,6 +33,9 @@ pub struct SpriteState {
     pub eval_done_mode: bool,
     pub sprite0_in_next: bool,
     pub oam_read_latch: u8,
+    /// OAMADDR before the last evaluation step. A write to `$2001` that lands on a step
+    /// still counts its low two bits up from here (`eval_stop`).
+    pub eval_from: u8,
     /// Temporary latches for the sprite currently being fetched in dots 257..=320.
     pub fetch_pat_lo: u8,
     pub fetch_pat_hi: u8,
@@ -65,6 +69,7 @@ impl SpriteState {
             eval_done_mode: false,
             sprite0_in_next: false,
             oam_read_latch: 0xFF,
+            eval_from: 0,
             fetch_pat_lo: 0,
             fetch_pat_hi: 0,
             fetch_addr_lo: 0,
@@ -164,6 +169,7 @@ pub fn eval_step(ppu: &mut Ppu, dot: u16)
         return;
     }
 
+    ppu.spr.eval_from = ppu.oam_addr;
     let val = ppu.spr.oam_read_latch;
     if ppu.spr.eval_oam1_overflow || ppu.spr.eval_oam2_full {
         ppu.spr.oam_read_latch = ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize];
@@ -174,6 +180,81 @@ pub fn eval_step(ppu: &mut Ppu, dot: u16)
 
     if dot == 256 {
         ppu.spr.oam2_addr = 0;
+    }
+}
+
+/// Stops sprite evaluation at `ppu.dot`, for a write to `$2001` that turns rendering off during
+/// dots 65..=256 of a visible line. The increment of OAMADDR that would come next adds one
+/// instead of stepping to the next sprite. A write that lands on an increment lets it step, and
+/// its low two bits count up as well, in two of the four positions of the CPU's clock within a
+/// dot; in the other two the step stands. `quarter` is how long ago the last dot ended, in
+/// quarters of a dot. An OAM DMA that starts from such an OAMADDR loads the sprites shifted.
+///
+/// Read from a switch-level simulation of the 2C02's netlist in all four positions, dots 58 to
+/// 147 and 238 to 262 (docs/semantics-ppu.md); UNPINNED on the 2C07 and on the Dendy's PPU.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+/// https://www.nesdev.org/wiki/Visual_2C02
+fn eval_cut(ppu: &mut Ppu, quarter: u8)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.spr_eval_cut ppu.old quarter }
+{
+    let dot = ppu.dot;
+    let even = dot & 1 == 0;
+    let late = quarter == 3;
+    if even && late {
+        eval_step(ppu, dot);
+    }
+    if (even && late) || (!even && quarter == 0 && dot > 65) {
+        let low = ppu.spr.eval_from.wrapping_add(1) & 3;
+        ppu.oam_addr = (ppu.oam_addr & 0xFC) | low;
+    } else if even || late {
+        ppu.oam_addr = ppu.oam_addr.wrapping_add(1);
+    }
+}
+
+/// What a write to `$2001` with the enable bits `want` does to sprite evaluation and OAMADDR:
+/// `eval_cut` when it turns rendering off in the middle of an evaluation, and nothing
+/// otherwise. `ppu.dot` is the next dot. A write in the last quarter before dot 257 comes too
+/// late to keep OAMADDR from its reset there (`fetch_oam_addr`).
+pub fn eval_stop(ppu: &mut Ppu, want: bool, quarter: u8)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.spr_eval_stop ppu.old want quarter }
+{
+    let turning_off = ppu.mask_delay > 0 && !ppu.mask_next_active;
+    if !ppu.rendering_active || want || turning_off || ppu.dot < 65 || ppu.dot > 256 {
+        return;
+    }
+    let t = region_timing(ppu.region);
+    let visible = ppu.scanline < t.visible_lines;
+    if visible {
+        eval_cut(ppu, quarter);
+    }
+    if ppu.dot == 256 && quarter == 3 && (visible || ppu.scanline == t.pre_render_line) {
+        ppu.oam_addr = 0;
+    }
+}
+
+/// OAMADDR during the sprite fetches of dots 257..=320, while rendering is on: 0, except that a
+/// write to `$2001` seen at dot 256 has already stopped the reset. Read from the 2C02's netlist
+/// (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/PPU_registers#OAMADDR
+pub fn fetch_oam_addr(ppu: &Ppu, dot: u16) -> u8
+    ensures sem { result ≡ specs.spr_fetch_oam_addr ppu.now dot }
+{
+    if dot == 257 && ppu.mask_delay == 1 && !ppu.mask_next_active {
+        ppu.oam_addr
+    } else {
+        0
     }
 }
 

@@ -9,6 +9,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Rattle.cart.types use Cart
 from Rattle.ppu.specs.Background use bg_bus_ale, bg_bus_read, nt_addr
+from Rattle.ppu.specs.Timing use region_timing
 from Rattle.ppu.types use Ppu, sprites-SpriteState as SpriteState
 from RattleGenerated.Prelude use
     Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, pos, true,
@@ -27,6 +28,7 @@ spr_new = record {
   eval_done_mode = false;
   sprite0_in_next = false;
   oam_read_latch = 255;
+  eval_from = 0;
   fetch_pat_lo = 0;
   fetch_pat_hi = 0;
   fetch_addr_lo = 0;
@@ -186,14 +188,72 @@ spr_eval_step ppu dot =
      cond (eqb dot 256)
        (record s2 { spr = record s2.spr { oam2_addr = 0 } })
        s2)
-    (let val = s1.spr.oam_read_latch in
-     let s2 = cond (s1.spr.eval_oam1_overflow || s1.spr.eval_oam2_full)
-       (let latched = get_or s1.spr.secondary_oam (bit_and s1.spr.oam2_addr 31) 0 in
-        spr_eval_step_full (record s1 { spr = record s1.spr { oam_read_latch = latched } }) val)
-       (spr_eval_step_normal s1 dot val) in
+    (let sf = record s1 { spr = record s1.spr { eval_from = s1.oam_addr } } in
+     let val = sf.spr.oam_read_latch in
+     let s2 = cond (sf.spr.eval_oam1_overflow || sf.spr.eval_oam2_full)
+       (let latched = get_or sf.spr.secondary_oam (bit_and sf.spr.oam2_addr 31) 0 in
+        spr_eval_step_full (record sf { spr = record sf.spr { oam_read_latch = latched } }) val)
+       (spr_eval_step_normal sf dot val) in
      cond (eqb dot 256)
        (record s2 { spr = record s2.spr { oam2_addr = 0 } })
        s2)
+
+-- Rendering is on its way off: the last write to $2001 cleared both enable bits
+-- and has not taken effect yet.
+abbrev pub ppu_turning_off : Ppu → Bool
+ppu_turning_off ppu = ltb 0 ppu.mask_delay && not ppu.mask_next_active
+
+-- What is left of an evaluation that a write to $2001 stops at `ppu.dot`: the
+-- increment that would come next adds one to OAMADDR instead of stepping to the
+-- next sprite. A write that lands on an increment lets it step, and in half of
+-- the positions the low two bits count up as well, from `eval_from`. `quarter`
+-- is how long ago the last dot ended, in quarters of a dot. Read from the 2C02's
+-- netlist (docs/semantics-ppu.md).
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+unfoldable pub spr_eval_cut : Ppu → ℕ → Ppu
+spr_eval_cut ppu quarter =
+  let even = eqb (bit_and ppu.dot 1) 0 in
+  let late = eqb quarter 3 in
+  let p1 = cond (even && late) (spr_eval_step ppu ppu.dot) ppu in
+  cond ((even && late) || (not even && eqb quarter 0 && ltb 65 ppu.dot))
+    (let low = bit_and ((p1.spr.eval_from + 1) % 256) 3 in
+     record p1 { oam_addr = bit_or (bit_and p1.oam_addr 252) low })
+    (cond (even || late)
+      (record p1 { oam_addr = (p1.oam_addr + 1) % 256 })
+      p1)
+
+-- What a write to $2001 with the enable bits `want` does to sprite evaluation and
+-- OAMADDR when it turns rendering off during dots 65..=256: it cuts the evaluation
+-- of a visible line, and in the last quarter before dot 257 it comes too late to
+-- keep OAMADDR from its reset there.
+unfoldable pub spr_eval_off : Ppu → ℕ → Ppu
+spr_eval_off ppu quarter =
+  let t = region_timing ppu.region in
+  let visible = ltb ppu.scanline t.visible_lines in
+  let p1 = cond visible (spr_eval_cut ppu quarter) ppu in
+  cond (eqb ppu.dot 256 && eqb quarter 3 && (visible || eqb ppu.scanline t.pre_render_line))
+    (record p1 { oam_addr = 0 })
+    p1
+
+abbrev pub spr_eval_cuts : Ppu → Bool → Bool
+spr_eval_cuts ppu want =
+  ppu.rendering_active && not want && not (ppu_turning_off ppu)
+    && leb 65 ppu.dot && leb ppu.dot 256
+
+-- Only OAMADDR, the evaluation's own state and its overflow flag can change.
+abbrev pub spr_eval_stop : Ppu → Bool → ℕ → Ppu
+spr_eval_stop ppu want quarter =
+  let q = cond (spr_eval_cuts ppu want) (spr_eval_off ppu quarter) ppu in
+  record ppu {
+    oam_addr = q.oam_addr; spr = q.spr; sprite_overflow_pending = q.sprite_overflow_pending;
+  }
+
+-- OAMADDR during the sprite fetches of dots 257..=320, while rendering is on: 0,
+-- except that a write to $2001 seen at dot 256 has already stopped the reset.
+-- https://www.nesdev.org/wiki/PPU_registers#OAMADDR
+abbrev pub spr_fetch_oam_addr : Ppu → ℕ → ℕ
+spr_fetch_oam_addr ppu dot =
+  cond (eqb dot 257 && eqb ppu.mask_delay 1 && not ppu.mask_next_active) ppu.oam_addr 0
 
 -- Reverses the low 8 bits of `b` (horizontal sprite flip), using step count `n`.
 abbrev pub reverse_bits_steps : ℕ → ℕ → ℕ → ℕ
