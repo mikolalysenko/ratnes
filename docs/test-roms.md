@@ -10,17 +10,19 @@ and `tests/test_accuracycoin.py`.
 
 | Source | Total | Pass | Fail | Unsupported / Unreadable | Unjudged (with reason) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `tests/expected/blargg.txt` (`$6000` RAM protocol) | 121 | 114 | 0 | 7 | 0 |
+| `tests/expected/blargg.txt` (`$6000` RAM protocol) | 115 | 114 | 0 | 1 | 0 |
 | `tests/expected/onscreen.txt` (`--screen` text) | 72 | 72 | 0 | 0 | 0 |
-| `tests/expected/pictures.txt` (`--png` / `--hash` rule) | 11 | 11 | 0 | 0 | 0 |
-| `tests/expected/screen.txt` (unjudged entries) | 86 | 0 | 0 | 0 | 86 |
-| **nes-test-roms total** | **290** | **197** | **0** | **7** | **86** |
+| `tests/expected/pictures.txt` (`--png` / `--hash` rule) | 15 | 15 | 0 | 0 | 0 |
+| `tests/expected/audio.txt` (`--wav` rule) | 5 | 5 | 0 | 0 | 0 |
+| `tests/expected/screen.txt` (unjudged entries) | 83 | 0 | 0 | 0 | 83 |
+| **nes-test-roms total** | **290** | **206** | **0** | **1** | **83** |
 | `tests/expected/accuracycoin.txt` (separate ROM) | 147 | 147 | 0 | 0 | 0 |
 | `tests/expected/holy_mapperel.txt` (`holy-mapperel` v0.02) | 40 | 20 | 4 | 16 | 0 |
 | `tests/expected/famicom_tests.txt` (`Famicom-Tests/saxtest`) | 1 | 1 | 0 | 0 | 0 |
+| `tests/expected/demos.txt` (`full_nes_palette`) | 1 | 1 | 0 | 0 | 0 |
 
-Note: `tests/expected/screen.txt` lists every ROM that never reports in memory, 169 of them.
-The 83 that `onscreen.txt` or `pictures.txt` judges are bare paths there; the 86 that nothing
+Note: `tests/expected/screen.txt` lists every ROM that never reports in memory, 175 of them.
+The 92 that `onscreen.txt`, `pictures.txt` or `audio.txt` judges are bare paths there; the 83 that nothing
 judges each carry a reason after a tab. `tools/matrix.sh` rewrites the file and keeps the
 reasons.
 
@@ -29,8 +31,8 @@ reasons.
 Of the 104 ROMs that previously had no verdict recorded:
 
 - **13** moved to `tests/expected/onscreen.txt` (all 13 now pass).
-- **11** moved to `tests/expected/pictures.txt` (all 11 now pass).
-- **86** remain in `tests/expected/screen.txt` with a comment explaining why
+- **15** moved to `tests/expected/pictures.txt` and **5** to `tests/expected/audio.txt` (all 20 now pass).
+- **83** remain in `tests/expected/screen.txt` with a comment explaining why
   they are not automatically judged (unsupported board variant, peripheral
   required, audio waveform/ear test, interactive utility/game, undocumented
   visual demo, or awaiting a `tests/screen_pictures.py` check).
@@ -128,7 +130,7 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `240pee` | 240p Test Suite calibration ROMs | Interactive menus (UNROM & BNROM both boot) | 2 | 0 | 0 | 0 | 2 |
 | `MMC1_A12` | MMC1/A12 WRAM-disable scanline counter test | `--png` grayscale bar, frames 120 (+ `Up` movie) | 1 | 1 | 0 | 0 | 0 |
-| `PaddleTest3` | Arkanoid Vaus paddle test | Requires paddle peripheral | 1 | 0 | 0 | 0 | 1 |
+| `PaddleTest3` | Arkanoid Vaus paddle test | `--png`/`--screen` with `--vaus 1:…`: the value on screen follows the knob | 1 | 1 | 0 | 0 | 0 |
 | `apu_mixer` | APU DAC mixing levels | `$6000` RAM protocol | 4 | 4 | 0 | 0 | 0 |
 | `apu_reset` | APU register/status state after reset | `$6000` RAM protocol | 6 | 6 | 0 | 0 | 0 |
 | `apu_test` | APU length, frame counter, sweep, DMC | `$6000` RAM protocol | 9 | 9 | 0 | 0 | 0 |
@@ -183,8 +185,8 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | `stomper` | MMC3 + SMW music visual demo | Visual/music demo | 1 | 0 | 0 | 0 | 1 |
 | `stress` | NEStress interactive menu | Human navigation; incomplete tests | 1 | 0 | 0 | 0 | 1 |
 | `tutor` | NES 101 tutorial demo | Interactive example | 1 | 0 | 0 | 0 | 1 |
-| `tvpassfail` | NTSC composite crosstalk & aspect ratio | Human eye / NTSC composite decoding | 1 | 0 | 0 | 0 | 1 |
-| `vaus-test` | Arkanoid Vaus controller test | Requires paddle peripheral | 1 | 0 | 0 | 0 | 1 |
+| `tvpassfail` | NTSC composite crosstalk & aspect ratio | `--png` with `--ntsc 0`, `1` and `2`: "PASS!" is read, and is not without `--ntsc` (the aspect-ratio screen is not judged) | 1 | 1 | 0 | 0 | 0 |
+| `vaus-test` | Arkanoid Vaus controller test | `--png` with `--vaus 2:…` and `expansion:…`: brackets at the lowest and highest positions, a ball at the present one | 1 | 1 | 0 | 0 | 0 |
 | `vbl_nmi_timing` | VBL/NMI timing & even/odd frames | `--screen` text verdict | 7 | 7 | 0 | 0 | 0 |
 | `volume_tests` | APU nonlinear channel balance | `--wav` nonlinear mixer ratios (`audio.txt`, presses `A`) | 1 | 1 | 0 | 0 | 0 |
 | `window5` | Color-window raster demo (NTSC & PAL) | Visual demo; PAL header claims NTSC | 2 | 0 | 0 | 0 | 2 |
@@ -258,6 +260,14 @@ documented machine-checkable verdicts were added:
   `tests/expected/famicom_tests.txt`: **1 pass**. (The other two ROMs in that repo
   target mapper 19 / Namco 163, which is unsupported, and are excluded via sparse
   checkout.)
+
+- **`full_nes_palette`** (blargg, 2006, 16 KB, SHA-256
+  `715494583c17c3884923e47032374da12f0a8aac3b5e68dc59a29fd02f005033`): the one ROM of TASVideos'
+  accuracy list that `nes-test-roms` lacks. blargg posted it in
+  [Full 410-Color NES Palette Demo](https://forums.nesdev.org/viewtopic.php?t=1209); his site and the copy
+  that TASVideos links are gone, so it comes from the Internet Archive. Judged in `tests/test_host.py`
+  (`DemoPictures`): all 448 patches (14 columns, 4 brightnesses, 8 emphasis settings) stand where the
+  program puts them, in the colours of the composite signal. Result in `tests/expected/demos.txt`: **1 pass**.
 
 ## Candidate suite survey (NESdev `Emulator_tests` and GitHub)
 

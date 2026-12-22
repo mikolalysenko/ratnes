@@ -46,13 +46,14 @@ Notes:
   and some APU tests because its menu alters power-on palette/APU state before launching a ROM.
 - `*` The TASVideos detail table groups its 156 rows as APU (40), CPU (50), Mapper-specific (13),
   PPU/graphics (47), Miscellaneous (3), Demos (3), which differs slightly from the summary table's
-  `ppu=45, misc=5`. In `ratnes`, **153 pass** (computed row by row from `tools/status.py`:
+  `ppu=45, misc=5`. In `ratnes`, **156 pass** (computed row by row from `tools/status.py`:
   `nmi_sync/demo_ntsc` is in PPU, and `full_palette/flowing_palette`,
   `full_palette/full_palette_smooth`, and `full_nes_palette` are in Demos), **0 fail**,
-  **0 is unsupported**, and **3 are not matched/unjudged** in
-  `tests/expected/` (`tvpassfail/tv`, `PaddleTest3/PaddleTest`, and `full_nes_palette`, a
-  separate ROM not equated to `full_palette/full_palette.nes`). `scrolltest/scroll` is judged
-  in `tests/expected/pictures.txt`.
+  **0 is unsupported**, and **0 are unjudged**. Three rows need more than the console:
+  `PaddleTest3/PaddleTest` runs with an Arkanoid controller (`--vaus`), `tvpassfail/tv` shows its
+  "PASS!" only in a picture decoded from the composite signal (`--ntsc`), and `full_nes_palette`
+  is not in `nes-test-roms` ([where it comes from](test-roms.md)). The pictures are judged by the
+  rules in `tests/screen_pictures.py`, not by eye.
   The five audio rows (`dmc_tests/buffer_retained`, `dmc_tests/latency`, `dmc_tests/status_irq`,
   `dmc_tests/status`, `volume_tests/volumes`) are judged in `tests/expected/audio.txt`.
 

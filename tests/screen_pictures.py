@@ -13,6 +13,8 @@ import tempfile
 import time
 import zlib
 
+import ntsc_model
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXPECTED_PATH = os.path.join(ROOT, "tests", "expected", "pictures.txt")
 DEFAULT_WALL_TIMEOUT = 300
@@ -511,7 +513,235 @@ def check_scrolltest(path, wall_timeout=DEFAULT_WALL_TIMEOUT, extra_args=("--ppu
     return "pass"
 
 
+# PaddleTest.nes, by the source beside it (PaddleTest.asm): where ReadPaddle starts, and where the
+# NMI handler reads the port once more for the button.
+PADDLE_POLL = "C0BE"
+PADDLE_BUTTON = "C15A"
+
+
+def paddletest_value(trace, position):
+    """The value that PaddleTest has on its screen, by the controller's shift register.
+
+    ReadPaddle strobes, which starts a conversion, and reads the eight bits that the last one left:
+    https://www.nesdev.org/wiki/Arkanoid_controller. The handler's button read shifts them once a
+    frame. The main loop (`LDA Frame`, `CMP Frame`, `BEQ`) sees a new frame only if the NMI comes
+    between those two instructions, so one, two or more button reads can come before a poll.
+    """
+    latched, shifts, polled, shown = None, 0, None, None
+    for line in trace.splitlines():
+        at = line[:4]
+        if at == PADDLE_POLL:
+            if latched is not None:
+                behind = (1 << shifts) - 1 if position & 1 else 0
+                polled = ((latched << shifts) | behind) & 0xFF
+            latched, shifts = position >> 1, 0
+        elif at == PADDLE_BUTTON:
+            shifts += 1
+            shown = polled
+    return shown
+
+
+def _paddletest_block(rows, y):
+    """The first x and the colour of the coloured block that covers the line `y`."""
+    for x, colour in enumerate(rows[y]):
+        if max(colour) - min(colour) > 0x40:
+            return x, "green" if colour[1] > colour[0] else "red"
+    return None
+
+
+def check_paddletest(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
+    """The block follows the knob and turns green with the button; "ND" has its own place."""
+    seen = set()
+    for position, fire in ((0x62, False), (0x9B, True), (0xC4, False), (0xF2, True), (0x188, False)):
+        spec = "1:%d%s" % (position, "+" if fire else "")
+        args = ("--vaus", spec, "--trace")
+        got, err = _run_png_with_args(path, 40, extra_args=args, wall_timeout=wall_timeout, screen=True)
+        if err:
+            return err
+        value = paddletest_value(got[3], position)
+        if value is None or value == 0xFF:
+            return f"fail no value for position {position}"
+        # A sprite shows one line below its Y ($47); X is the value less $30, no lower than 0.
+        want = (max(0, value - 0x30), "green" if fire else "red")
+        if _paddletest_block(got[2], 0x47 + 4) != want:
+            return f"fail position {position}: block {_paddletest_block(got[2], 0x47 + 4)}, expected {want}"
+        seen.add(want[0])
+    if len(seen) < 4:
+        return f"fail the block stood in only {len(seen)} places"
+    got, err = _run_png_with_args(path, 40, wall_timeout=wall_timeout)
+    if err:
+        return err
+    if _paddletest_block(got[2], 0x47 + 4) is not None:
+        return "fail a block on the scale with nothing plugged in"
+    if not any(_paddletest_block(got[2], y) == (0x7D, "red") for y in range(0x47)):
+        return "fail no block above the scale with nothing plugged in"
+    return "pass"
+
+
+def _columns(rows, top, bottom):
+    """Where the groups of columns start that differ from the sky, between two lines."""
+    sky = rows[100][100]
+    busy = [any(rows[y][x] != sky for y in range(top, bottom)) for x in range(len(rows[0]))]
+    return [x for x in range(len(busy)) if busy[x] and (x == 0 or not busy[x - 1])]
+
+
+def check_vaustest(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
+    """Two brackets at the lowest and highest positions seen, and a ball at the present one.
+
+    main.s takes the paddle once its button has been held, on D3 and D4 of $4017 (NES) or D1 of
+    both ports (Famicom), and puts sprites at Y=127 with X = paddle_min, paddle_max and the
+    eight-bit position. A sprite's picture can begin some pixels into its tile.
+    """
+    inset = None
+    for socket in ("2", "expansion"):
+        for low, high, now in ((180, 420, 300), (200, 440, 260), (120, 500, 380)):
+            spec = f"{socket}:{low},20={low}+,24={low},30={high},36={now}"
+            got, err = _run_png_with_args(path, 44, extra_args=("--vaus", spec), wall_timeout=wall_timeout)
+            if err:
+                return err
+            starts = _columns(got[2], 128, 136)
+            if len(starts) != 3:
+                return f"fail {spec}: {len(starts)} sprites on the position's line, expected 3"
+            found = [x - (place >> 1) for x, place in zip(starts, (low, now, high))]
+            if inset is None:
+                inset = found
+            if found != inset or min(found) < 0 or max(found) > 7:
+                return f"fail {spec}: sprites at {starts}"
+    got, err = _run_png_with_args(path, 44, wall_timeout=wall_timeout)
+    if err:
+        return err
+    if _columns(got[2], 128, 136):
+        return "fail a position is shown with no paddle"
+    return "pass"
+
+
+TV_LETTERS = (
+    "##...#...##..##.#",
+    "#.#.#.#.#...#...#",
+    "##..###..#...#..#",
+    "#...#.#...#...#..",
+    "#...#.#.##..##..#",
+)
+
+
+def _tv_cells(rows):
+    """Brightness (0-255) of the 5x17 tiles in which README.txt's "PASS!" stands."""
+    return [
+        [
+            sum(299 * r + 587 * g + 114 * b
+                for y in range(row * 8, row * 8 + 8)
+                for r, g, b in rows[y][col * 8:col * 8 + 8]) / 64000
+            for col in range(3, 20)
+        ]
+        for row in range(10, 15)
+    ]
+
+
+def _tv_contrast(pictures):
+    """The least step from a letter's tile to a tile outside, on the mean of the pictures.
+
+    Zero when the two sets of tiles overlap, so a positive value means that the letters are read.
+    """
+    cells = [_tv_cells(rows) for rows in pictures]
+    ink, paper = [], []
+    for row, line in enumerate(TV_LETTERS):
+        for col, mark in enumerate(line):
+            value = sum(c[row][col] for c in cells) / len(cells)
+            (ink if mark == "#" else paper).append(value)
+    return max(0, min(paper) - max(ink), min(ink) - max(paper))
+
+
+def _tv_steps(path, extra_args, wall_timeout):
+    """The contrast at each of the twelve palettes tv.s goes through, 16 frames each."""
+    with open(path, "rb") as source:
+        sha = hashlib.sha256(source.read()).hexdigest()
+    lines = [
+        "rnm 1", f"rom-sha256 {sha}", "region ntsc", "power-on.ram fill:00", "power-on.alignment 0",
+        "port0 gamepad", "port1 none", "port2 none",
+    ]
+    lines += ["f . ........ -"] * 60 + ["f . .......A -"] * 4 + ["f . ........ -"] * 200
+    with tempfile.TemporaryDirectory() as td:
+        movie = os.path.join(td, "a.rnm")
+        with open(movie, "w", encoding="utf-8", newline="\n") as out:
+            out.write("\n".join(lines) + "\n")
+        args = [ratnes_bin(), "run", path, "--movie", movie, "--png", os.path.join(td, "%d.png"), "--png-every", "1"]
+        done = subprocess.run(args + list(extra_args), capture_output=True, timeout=wall_timeout)
+        if done.returncode != 0:
+            return None, f"error rc={done.returncode}"
+        steps = []
+        for frame in range(72, 72 + 16 * 12, 16):
+            # The colour phase of a picture alternates between two values, and the eye sees both.
+            pair = []
+            for number in (frame, frame + 1):
+                with open(os.path.join(td, f"{number}.png"), "rb") as source:
+                    pair.append(decode_png(source.read())[2])
+            steps.append(_tv_contrast(pair))
+        return steps, None
+
+
+def check_tvpassfail(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
+    """"PASS!" is read in the composite picture and nowhere in the palette's colours.
+
+    README.txt: "Display on RGB system: %%%%%%%%% ... Display on NTSC system: PASS!". The letters
+    and the ground are the same three hues of one brightness in two orders, so only a decoded
+    colour signal tells them apart. tv.s turns the hues through twelve steps; which of them read
+    best depends on the colour phase at power-on, so each of the three has to show the letters.
+    The ROM's second screen (pixel aspect ratio) is for the eye and is not judged.
+    """
+    flat, err = _tv_steps(path, (), wall_timeout)
+    if err:
+        return err
+    if max(flat) > 0:
+        return f"fail letters visible in the palette's colours: {flat}"
+    for phase in ("0", "1", "2"):
+        steps, err = _tv_steps(path, ("--ntsc", phase), wall_timeout)
+        if err:
+            return err
+        if max(steps) < 25:
+            return f"fail --ntsc {phase}: contrast at most {max(steps):.0f} of 255"
+    return "pass"
+
+
+def check_full_nes_palette(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
+    """All 14 x 4 x 8 colours, each where the program puts it, in the composite picture.
+
+    blargg on his ROM: "(2 grays + 12 colors) * 4 brightness levels * 8 emphasis bit settings"
+    (https://forums.nesdev.org/viewtopic.php?t=1209). With rendering off, the backdrop shows the
+    palette entry being written. The code at $E066 makes 64 steps of three scanlines, each line 14
+    writes to $2007 six cycles (18 dots) apart; the brightness falls every 16 steps, from $3x to
+    $0x, and the emphasis bits count up every second step. A step takes the
+    341 cycles of three lines as 114, 114 and 113, so its second and third line lie one and two
+    dots further right. How many of the 448 patches look different (blargg counted 410) depends on
+    how a decoder clips and rounds, so each is compared by value instead.
+    """
+    for phase in ("0", "1", "2"):
+        got, err = _run_png_with_args(path, 60, extra_args=("--ntsc", phase), wall_timeout=wall_timeout)
+        if err:
+            return err
+        _w, height, rows, _text = got
+        lines = [y for y in range(height) if any(max(p) > 8 for p in rows[y])]
+        if len(lines) != 192 or lines[-1] - lines[0] != 191:
+            return f"fail --ntsc {phase}: {len(lines)} lines of colours, expected 192"
+        for n, y in enumerate(lines):
+            step = n // 3
+            base, emphasis = 0x30 - 0x10 * (step // 16), step // 2 % 8
+            for column in range(14):
+                found = rows[y][18 * column + 9 + n % 3]
+                want = ntsc_model.flat(base + column, emphasis)
+                if any(abs(f - w) > 1.5 for f, w in zip(found, want)):
+                    return f"fail --ntsc {phase}: ${base + column:02X} with emphasis {emphasis} at y={y} is {found}"
+    return "pass"
+
+
+# Judged in tests/expected/demos.txt: ROMs that nes-test-roms does not have.
+DEMO_CHECKS = {
+    "full_nes_palette/full_nes_palette.nes": check_full_nes_palette,
+}
+
 CHECKS = {
+    "tvpassfail/tv.nes": check_tvpassfail,
+    "PaddleTest3/PaddleTest.nes": check_paddletest,
+    "vaus-test/vaus-test.nes": check_vaustest,
     "MMC1_A12/mmc1_a12.nes": check_mmc1_a12,
     "dpcmletterbox/dpcmletterbox.nes": check_dpcmletterbox,
     "exram/mmc5exram.nes": check_mmc5exram,

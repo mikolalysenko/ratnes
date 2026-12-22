@@ -67,6 +67,13 @@ Parameters of single chips sit beside the chip's other state and are set by its 
 | `Apu::swapped_duty` (`crates/apu/src/lib.rt`) | Clone CPU quirk on UMC UA6527 / UA6527P / UA6540: swaps pulse duty cycles 1 (25%) and 2 (50%), leaving 0 (12.5%) and 3 (25% negated) unchanged ([`APU_Pulse`](https://www.nesdev.org/wiki/APU_Pulse), [`CPU_variants`](https://www.nesdev.org/wiki/CPU_variants)). Set via `Apu::power_on_with_swapped_duty`; not yet exposed on `nes::PowerOn`. | `false` (Ricoh 2A03 / 2A07) |
 | `region` (`crates/cart/src/lib.rt`, `Nes::region`) | Console TV system and clock dividers (`ntsc`, `pal`, or `dendy`). Taken from `--region` if given, else from the movie's `region` header when the ROM header does not explicitly state one (disagreements with an explicit header are refused), else from the ROM header. PAL/Dendy PPU details marked `UNPINNED`: exact 3-dot `$2002` VBL/NMI suppression window width (enabled on both), PAL 2C07 forced OAM refresh dot parity / dot-340 edge / `$2004` read & write glitch on scanlines `265..=310`, PAL/Dendy 252×239 black border crop, and warm-up end instant at pre-render dot 1 (now matches `PPU_power_up_state` on all regions, `UNPINNED` on hardware test ROMs). PAL 2A07 DMC DMA register conflict suppression (`$2000-$3FFF`, `$4015`, `$4016`, `$4017` not re-read on DMA halt cycles and internal registers not triggered on DMA reads; [`DMA#Register_conflicts`](https://www.nesdev.org/wiki/DMA#Register_conflicts)) is implemented for the documented outcome, with the unknown hardware dummy-read mechanism marked `UNPINNED`. Dendy `vblank_start_line` is `291` (`crates/ppu/src/timing.rt:86`, pinned by `tests/test_ppu_regions.py::test_dendy_vblank_starts_on_line_291_not_241` and at the console level by `tests/test_region_timing.py`; #27). | `ntsc` (for untagged/dirty iNES 1.0 and multi-region NES 2.0) |
 
+Outside the console:
+
+| Setting | What varies on hardware | Default |
+|---|---|---|
+| `--ntsc 0\|1\|2` (`src/ntsc.rt`) | The phase of the colour subcarrier against the picture, one of three thirds of a cycle, which is settled when the PPU starts ([`NTSC_video`](https://www.nesdev.org/wiki/NTSC_video#Color_Artifacts)). It changes only the decoded picture, never the machine | Off: `--png` writes the palette's colours |
+| `Vaus::period` (`crates/nes/src/vaus.rt`) | How many CPU cycles the Arkanoid controller's converter takes for one step, set by its own oscillator ([`Arkanoid_controller`](https://www.nesdev.org/wiki/Arkanoid_controller)) | 25 (UNPINNED), and its counter and latches start at 0 (UNPINNED) |
+
 To add one: add the field with a default that matches the commonest console, add a row here with a
 link to the evidence, and never read host state (time, randomness, the environment) to fill it.
 

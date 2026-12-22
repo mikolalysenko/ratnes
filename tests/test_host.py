@@ -1932,6 +1932,23 @@ class HolyMapperelMatrix(unittest.TestCase):
                 self.assertEqual(got, want, f"holy-mapperel/{rel}: expected {want!r}, got {got!r}")
 
 
+class DemoPictures(unittest.TestCase):
+    """Pictures of ROMs that nes-test-roms does not have (tests/expected/demos.txt)."""
+
+    def test_demo_outcomes_match_expected(self):
+        entries = screen_pictures.load_expected(
+            os.path.join(os.path.dirname(screen_pictures.EXPECTED_PATH), "demos.txt"))
+        self.assertEqual([rel for rel, _, _ in entries], sorted(screen_pictures.DEMO_CHECKS))
+        only = [part for part in os.environ.get("RATNES_BLARGG_ONLY", "").split(",") if part]
+        for rel, want, rule in entries:
+            self.assertTrue(rule.strip(), f"{rel}: missing documented rule")
+            if only and not any(rel.startswith(part) for part in only):
+                continue
+            path = need(self, *rel.split("/"))
+            with self.subTest(rom=rel):
+                self.assertEqual(screen_pictures.DEMO_CHECKS[rel](path), want)
+
+
 class FamicomTestsMatrix(unittest.TestCase):
     def test_famicom_tests_file_is_sorted_and_well_formed(self):
         entries = host_screen.load_expected(FAMICOM_TESTS_EXPECTED)
