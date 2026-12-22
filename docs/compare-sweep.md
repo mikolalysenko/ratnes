@@ -756,12 +756,32 @@ publications went through the build:
 
   | Run | Game | From | What is known |
   |---|---|---:|---|
-  | `#1546` | Gimmick! | 5,548 | the DMC's timer is 34 CPU cycles apart from frame 3,849 on; **open** |
-  | `#1834` | Wizardry III | 450 | a run with a reset; **open** |
+  | `#1546` | Gimmick! | 5,548 | two ties around the DMC, in which the chip's netlist agrees with ratnes: below |
+  | `#1834` | Wizardry III | 450 | where the PPU stands when the CPU starts after the reset: below |
   | `#2539` | River City Ransom | 1,228 | a `$2004` read during sprite evaluation, where the chips' netlists agree with ratnes |
   | `#3135` | Cosmo Police: Galivan | 7,082 | a run with a reset; **open** |
   | `#3282` | Cybernoid | 1,312 | an input falls on the edge between two frames of the movie; given one frame's input at the other side of it, no sample differs |
   | `#6460` | Hokuto no Ken 4 | 24,924 | 700 frames, then equal to the end; **open** |
+
+*Gimmick!* `#1546` was followed further with the setting for earlier chips, block by block. All 12,896
+blocks of 4,096 instructions agree up to frame 3,849 but for six single ones, and two ties explain these
+and the lasting split. Both were put to a switch-level simulation of the Visual 2A03's netlist:
+
+- **An interrupt during a DMC fetch that stalls a taken branch** (the single blocks;
+  windows at frames 514 and 3,335 show it, and the other four were not opened). A taken branch that stays in its page looks for interrupts in its second cycle only. The DMC's
+  fetch holds the CPU in the third, and the mapper's interrupt arrives while it does. Mesen takes it at
+  once, ratnes after the next instruction. In the netlist too the next instruction comes first, for `/IRQ`
+  and for `/NMI`, at whichever cycle of the stall the line falls.
+- **A write to `$4010` on the cycle on which the DMC's timer reloads** (frame 3,849, from rate 14 to
+  rate 12). ratnes reloads with the new period, Mesen with the old one, and from there on every fetch is
+  106 - 72 = 34 cycles apart. The write was moved across a reload one cycle at a time, over 88 cycles: the
+  netlist's fetches come where ratnes's do at every one, with the new period at the tie.
+
+*Wizardry III* `#1834` parts after the reset on line 433. The trace tool had put that reset at the start
+of the line's frame and Mesen puts it at the start of vertical blank; `tracediff` now does so as well.
+With that the two run the same instructions to frame 449, but Mesen starts the CPU one cycle and one dot
+later against the PPU. That offset is a matter of chance on a console, and at frame 449 it decides whether
+an NMI comes before or after an instruction.
 
 So 58 of the 64 agree with Mesen but for N1, the chip revision and the sample point. The setting for
 earlier chips is not finished: on the netlist of such a chip the late byte also plays one output cycle

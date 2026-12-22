@@ -1,4 +1,5 @@
 """Console-level tests for DMA, interrupts, and CPU/APU/bus interactions."""
+import itertools
 import os
 import re
 import tempfile
@@ -531,6 +532,102 @@ class TakenBranchInterruptTests(unittest.TestCase):
         self.assertEqual((len(jump), jump[-1] - jump[0]), (9, 8), jump)
         self.assertEqual(branch, [dots + 3 for dots in jump])
         self.assertLessEqual(abs(jump[0] - (202 - 9) / 8), 1, jump)
+
+
+def _delay(cycles):
+    """Code that takes `cycles` cycles, 20 or more, and leaves A as it was."""
+    out = b""
+    while cycles > 1280:
+        out += b"\xA2\xFF\xCA\xD0\xFD"
+        cycles -= 2 + 255 * 5 - 1
+    if cycles > 20:
+        turns = (cycles - 8) // 5
+        out += bytes([0xA2, turns, 0xCA, 0xD0, 0xFD])
+        cycles -= 1 + 5 * turns
+    if cycles % 2:
+        out += b"\x24\x00"
+        cycles -= 3
+    return out + b"\xEA" * (cycles // 2)
+
+
+class DmcTieTests(unittest.TestCase):
+    """Two events on one cycle, where emulators differ. The expected figures are measurements on a
+    switch-level simulation of the Visual 2A03 netlist (docs/compare-sweep.md, 0.8)."""
+
+    def trace(self, image, cycles):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "tie.nes")
+            with open(path, "wb") as out:
+                out.write(image)
+            done = ratnes("run", path, "--trace", "--cycles", cycles)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return [(row["pc"], row["cyc"]) for row in _parse_trace(done.stdout)]
+
+    def fetches(self, wait):
+        """A sample at rate 14, and $4010 written with rate 12 `wait` cycles into it. Which of the 4-cycle
+        LDAs after that a fetch lengthens: (cycles from the first LDA, how much longer)."""
+        code = bytearray(b"\x78\xD8\xA2\xFF\x9A\xA9\x40\x8D\x17\x40\xA9\x0E\x8D\x10\x40")
+        code += b"\xA9\x00\x8D\x12\x40\xA9\x01\x8D\x13\x40" + _delay(1400) + b"\xA9\x10\x8D\x15\x40"
+        code += _delay(600 + wait) + b"\xA9\x0C\x8D\x10\x40"
+        first = 0x8000 + len(code)
+        rows = self.trace(_stub_rom(code + b"\xAD\x00\x02" * 600), 3800 + wait)
+        rows = [row for row in rows if first <= row[0] < first + 1800]
+        return [(at - rows[0][1], after - at - 4)
+                for (_, at), (_, after) in zip(rows, rows[1:]) if after - at != 4][:2]
+
+    def test_rate_written_as_the_timer_reloads(self):
+        """Up to the tie and on it the timer reloads with the new period: the next fetch but one is 848
+        cycles, 8 times 106, after the last. A cycle later one bit has the old one: 34 cycles less."""
+        # (first and last wait on the netlist, fetches). ratnes reaches its first instruction two cycles
+        # sooner after a reset, so it waits two more.
+        for low, high, wanted in (
+            (33, 36, [(8, 4), (856, 4)]), (37, 40, [(4, 4), (852, 4)]), (41, 44, [(0, 4), (848, 4)]),
+            (45, 45, [(0, 3), (811, 4)]), (46, 46, [(808, 4), (1656, 4)]), (47, 50, [(804, 4), (1652, 4)]),
+            (51, 54, [(800, 4), (1648, 4)]),
+        ):
+            for wait in range(low, high + 1):
+                self.assertEqual(self.fetches(wait + 2), wanted, wait)
+
+    def loop(self, count):
+        """A looping sample at rate 15 beside LDA $10; BNE back to it, and the FME-7's interrupt
+        `count` cycles after its counter starts (https://www.nesdev.org/wiki/Sunsoft_FME-7)."""
+        code = bytearray(b"\x78\xD8\xA2\xFF\x9A\xA9\x40\x8D\x17\x40\xA9\x4F\x8D\x10\x40\xA9\x00\x8D\x12\x40")
+        code += b"\xA9\x0F\x8D\x13\x40\xA9\x10\x8D\x15\x40\xA9\x01\x85\x10"
+        for register, value in ((0x0E, count & 0xFF), (0x0F, count >> 8), (0x0D, 0x81)):
+            code += bytes([0xA9, register, 0x8D, 0x00, 0x80, 0xA9, value, 0x8D, 0x00, 0xA0])
+        load = 0xE000 + len(code) + 1
+        code += b"\x58\xA5\x10\xD0\xFC"
+        prg = bytearray(b"\xEA" * 32768)
+        prg[0x6000:0x6000 + len(code)] = code
+        prg[0x7F00:0x7F03] = b"\x4C\x00\xFF"
+        prg[0x7FFA:] = b"\x00\xFF\x00\xE0\x00\xFF"
+        return ines(prg, mapper=69), load
+
+    def test_interrupt_while_a_fetch_stalls_the_loop(self):
+        """Where the interrupt's line falls, cycle by cycle, against the instruction it follows. In the
+        third cycle of the taken branch it is too late for the branch, however long a fetch holds it."""
+        image, load = self.loop(6000)
+        rows = self.trace(image, 3500)
+        start = next(k for k, row in enumerate(rows) if row[0] == load)
+        stalls = [("LDA" if pc == load else "BNE", at) for (pc, at), (_, after) in zip(rows[start:], rows[start + 1:])
+                  if after - at > 3]
+        found = set()
+        for name, at in stalls[1:4]:
+            entries = []
+            for count in range(at - rows[start][1] - 12, at - rows[start][1] + 36):
+                image, _ = self.loop(count)
+                rows_now = self.trace(image, 3500)
+                entry = next(k for k, row in enumerate(rows_now) if row[0] == 0xFF00)
+                entries.append(("L" if rows_now[entry - 1][0] == load else "B", rows_now[entry][1]))
+            runs = [(last, len(list(same))) for (last, _), same in itertools.groupby(entries)]
+            longest = max(range(1, len(runs) - 1), key=lambda k: runs[k][1])
+            found.add((name, " ".join("%s%d" % run for run in runs[longest - 2:longest + 3])))
+        # The instruction that finished before the interrupt was taken, and for how many cycles of the line.
+        self.assertEqual(found, {
+            ("LDA", "L4 B2 L8 B2 L4"),  # the fetch holds the LDA
+            ("BNE", "B2 L4 B6 L4 B2"),  # the BNE's opcode
+            ("BNE", "L4 B2 L8 B2 L4"),  # the BNE's third cycle: the next LDA goes first
+        })
 
 
 if __name__ == "__main__":
