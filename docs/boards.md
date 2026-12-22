@@ -367,7 +367,8 @@ often with the upper 16 KiB fixed as on UNROM, an 8 KiB CHR bank and the mirrori
 | [265](https://www.nesdev.org/wiki/NES_2.0_Mapper_265) and its second number [128](https://www.nesdev.org/wiki/INES_Mapper_128), [375](https://www.nesdev.org/wiki/NES_2.0_Mapper_375), [378](https://www.nesdev.org/wiki/NES_2.0_Mapper_378), [380](https://www.nesdev.org/wiki/NES_2.0_Mapper_380), [382](https://www.nesdev.org/wiki/NES_2.0_Mapper_382), [414](https://www.nesdev.org/wiki/NES_2.0_Mapper_414), [435](https://www.nesdev.org/wiki/NES_2.0_Mapper_435), [438](https://www.nesdev.org/wiki/NES_2.0_Mapper_438), [449](https://www.nesdev.org/wiki/NES_2.0_Mapper_449), [454](https://www.nesdev.org/wiki/NES_2.0_Mapper_454), [519](https://www.nesdev.org/wiki/NES_2.0_Mapper_519) | Both: usually the game's bank in the byte, and the outer bank and the mode in the address lines, which one of them can lock |
 
 - `UNPINNED`: that the latches hold 0 at power-on, but for 429's; that 63's submapper 1 has no ROM in the
-  missing banks either; the outer lines of 285 in its 32 KiB mode; that 409 hears all of `$8000-$FFFF`; that
+  missing banks either; that 235 shows vertical mirroring for a clear A13, where its page says one thing in the
+  table and another in the note on the 74'153; the outer lines of 285 in its 32 KiB mode; that 409 hears all of `$8000-$FFFF`; that
   only 271, 381, 382, 414 and 429's submapper 2 have bus conflicts.
 - The pages of 214 and 217 have no registers. [Those here](https://forums.nesdev.org/viewtopic.php?p=294026#p294026) are
   the ones that a person who dumped the cartridges worked out; 217's are also on
@@ -716,7 +717,7 @@ One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (
   Dribble*.
 - 233's page doubts its own description, which its author could not test: `ratnes` follows it, `UNPINNED`.
 - `UNPINNED`: that registers start at 0 (354's page says so); that 360's switches pick a CHR bank of the same number;
-  which address lines 452's latch has, for the page gives twelve of the sixteen bits.
+  that the lines A1 to A8 pick 452's bank, for the page shows twelve of the sixteen bits, in that order.
 - `tests/test_board_lone.py` checks the module against the wiki's tables; no test from hardware covers these boards.
 
 ## Several chips in one (`crates/cart/src/board/multichip.rt`, `multichip_write.rt`)
