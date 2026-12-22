@@ -1,0 +1,460 @@
+-- Register semantics of the boards around a VRC4 or VRC2 with banks, RAM or an interrupt of
+-- their own.
+-- Sources: https://www.nesdev.org/wiki/VRC2_and_VRC4 and, as
+-- https://www.nesdev.org/wiki/INES_Mapper_NNN, the pages of 183, 252 and 253; as
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_NNN, those of 266, 298, 308, 384, 398, 447, 448, 450,
+-- 520, 525, 528, 542 and 544.
+--
+-- The chip itself is `vrc24_*` of `Boards.antt`. What the 16 bytes of `regs` hold differs from
+-- board to board: `src/board/vrcclone_write.rt` has the table. `place` is which 1 KiB of
+-- $0000-$1FFF the PPU's address last lay in, `count` the low counter of 308.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use
+    bank_offset, ciram_index, read_chr, read_prg_ram, write_chr, write_prg_ram
+from Rattle.cart.specs.Boards use
+    vrc24_arrangement, vrc24_chr_bank, vrc24_cpu_clock, vrc24_cpu_read, vrc24_cpu_write_board,
+    vrc24_cpu_write_ram, vrc24_irq, vrc24_new, vrc24_write_irq_reg
+from Rattle.cart.types use
+    board-Arrangement as Arrangement,
+    board-vrcclone-VrcClone as VrcClone,
+    board-vrcclone-VrcCloneKind as VrcCloneKind
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not,
+    true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌||◌, ◌∷◌
+from native.List use get_elem?, get_or, set
+
+-- ---- Which board ----
+
+abbrev pub vrcclone_kind : (mapper : ℕ) → Option VrcCloneKind
+vrcclone_kind mapper =
+    cond (eqb mapper 183) (Some VrcCloneKind.M183)
+    (cond (eqb mapper 252) (Some VrcCloneKind.M252)
+    (cond (eqb mapper 253) (Some VrcCloneKind.M253)
+    (cond (eqb mapper 266) (Some VrcCloneKind.M266)
+    (cond (eqb mapper 298) (Some VrcCloneKind.M298)
+    (cond (eqb mapper 308) (Some VrcCloneKind.M308)
+    (cond (eqb mapper 384) (Some VrcCloneKind.M384)
+    (cond (eqb mapper 398) (Some VrcCloneKind.M398)
+    (cond (eqb mapper 447) (Some VrcCloneKind.M447)
+    (cond (eqb mapper 448) (Some VrcCloneKind.M448)
+    (cond (eqb mapper 450) (Some VrcCloneKind.M450)
+    (cond (eqb mapper 520) (Some VrcCloneKind.M520)
+    (cond (eqb mapper 525) (Some VrcCloneKind.M525)
+    (cond (eqb mapper 528) (Some VrcCloneKind.M528)
+    (cond (eqb mapper 542) (Some VrcCloneKind.M542)
+    (cond (eqb mapper 544) (Some VrcCloneKind.M544)
+    None)))))))))))))))
+
+abbrev pub vrcclone_new : VrcCloneKind → VrcClone
+vrcclone_new kind =
+    let chip : ℕ = elim kind [
+        VrcCloneKind.M308 ↦ 3 | VrcCloneKind.M450 ↦ 3 | VrcCloneKind.M525 ↦ 3 | _ ↦ 1 ] in
+    let first : ℕ = elim kind [ VrcCloneKind.M398 ↦ 192 | VrcCloneKind.M544 ↦ 128 | _ ↦ 0 ] in
+    record {
+        kind = kind;
+        vrc = vrc24_new 23 true chip;
+        regs = [ first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+        place = 0;
+        count = 0;
+    }
+
+abbrev pub vrcclone_reg : VrcClone → (index : ℕ) → ℕ
+vrcclone_reg b index = get_or b.regs index 0
+
+abbrev pub vrcclone_has : VrcClone → (index mask : ℕ) → Bool
+vrcclone_has b index mask = not (eqb (bit_and (vrcclone_reg b index) mask) 0)
+
+abbrev pub vrcclone_set : VrcClone → (index value : ℕ) → VrcClone
+vrcclone_set b index value = record b { regs = set b.regs index value }
+
+-- ---- PRG ROM: 8 KiB pages, `slot` 0 to 3 for $8000, $A000, $C000 and $E000 ----
+
+abbrev pub vrcclone_own_page : VrcClone → (slot : ℕ) → ℕ
+vrcclone_own_page b slot =
+    let movable = cond b.vrc.prg_swap (eqb slot 2) (not (eqb slot 2)) in
+    cond (eqb slot 3) 31
+    (cond (eqb slot 1) b.vrc.prg_bank1
+    (cond movable b.vrc.prg_bank0 30))
+
+-- The CHR page that the chip has on its lines for the PPU's last address.
+abbrev pub vrcclone_last_chr : VrcClone → ℕ
+vrcclone_last_chr b = vrc24_chr_bank b.vrc (bit_and b.place 7 * 1024)
+
+abbrev pub vrcclone_prg_398 : VrcClone → (slot : ℕ) → ℕ
+vrcclone_prg_398 b slot =
+    cond (vrcclone_has b 0 128)
+        (slot + bit_and (vrcclone_last_chr b) 4 + bit_and (vrcclone_reg b 0) 64 / 8 + 16)
+        (bit_and (vrcclone_own_page b slot) 15)
+
+abbrev pub vrcclone_prg_447 : VrcClone → (slot : ℕ) → ℕ
+vrcclone_prg_447 b slot =
+    let low = vrcclone_own_page b (bit_and slot 1) in
+    let page =
+        cond (not (vrcclone_has b 0 4)) (vrcclone_own_page b slot)
+        (cond (vrcclone_has b 0 2) low (bit_and low 29 + bit_and slot 2)) in
+    bit_and page 15 + bit_and (vrcclone_reg b 0) 3 * 16
+
+abbrev pub vrcclone_prg_448 : VrcClone → (slot : ℕ) → ℕ
+vrcclone_prg_448 b slot =
+    let outer = vrcclone_reg b 0 in
+    let half = bit_and slot 1 in
+    let bank = cond (ltb slot 2) b.vrc.prg_bank0 15 in
+    cond (not (eqb (bit_and outer 8) 0))
+        (slot + bit_and (vrcclone_reg b 1) 7 * 4 + bit_and outer 6 * 16)
+    (cond (not (eqb (bit_and outer 4) 0))
+        (half + bit_and bank 15 * 2 + bit_and outer 6 * 16)
+        (half + bit_and bank 7 * 2 + bit_and outer 3 * 16))
+
+abbrev pub vrcclone_prg_520 : VrcClone → (slot : ℕ) → ℕ
+vrcclone_prg_520 b slot =
+    bit_and (vrcclone_own_page b slot) 31 + bit_and (vrcclone_last_chr b) 8 * 4
+
+abbrev pub vrcclone_game_528 : VrcClone → (page : ℕ) → ℕ
+vrcclone_game_528 b page =
+    cond (not (eqb (vrcclone_reg b 13) 0)) (bit_and page 31 + 16) (bit_and page 15)
+
+abbrev pub vrcclone_prg_528 : VrcClone → (slot : ℕ) → ℕ
+vrcclone_prg_528 b slot =
+    cond (ltb slot 2) (vrcclone_game_528 b (vrcclone_reg b (9 + slot))) (vrcclone_game_528 b (28 + slot))
+
+abbrev pub vrcclone_prg_266 : VrcClone → (slot : ℕ) → ℕ
+vrcclone_prg_266 b slot =
+    let crossed = cond (eqb slot 1) 2 (cond (eqb slot 2) 1 slot) in
+    bit_and (vrcclone_own_page b crossed) 3 + bit_and (vrcclone_reg b 0) 12
+
+abbrev pub vrcclone_prg_outer : VrcClone → (slot : ℕ) → ℕ
+vrcclone_prg_outer b slot =
+    bit_and (vrcclone_own_page b slot) 15 + bit_and (vrcclone_reg b 0) 3 * 16
+
+abbrev pub vrcclone_prg_page : VrcClone → (slot : ℕ) → ℕ
+vrcclone_prg_page b slot =
+    elim b.kind [
+        VrcCloneKind.M266 ↦ vrcclone_prg_266 b slot
+        | VrcCloneKind.M384 ↦ vrcclone_prg_outer b slot
+        | VrcCloneKind.M450 ↦ vrcclone_prg_outer b slot
+        | VrcCloneKind.M398 ↦ vrcclone_prg_398 b slot
+        | VrcCloneKind.M447 ↦ vrcclone_prg_447 b slot
+        | VrcCloneKind.M448 ↦ vrcclone_prg_448 b slot
+        | VrcCloneKind.M520 ↦ vrcclone_prg_520 b slot
+        | VrcCloneKind.M525 ↦ cond (ltb slot 2) (bit_and (vrcclone_reg b 0) 14 + slot) (12 + slot)
+        | VrcCloneKind.M528 ↦ vrcclone_prg_528 b slot
+        | VrcCloneKind.M544 ↦ cond (eqb slot 2) (bit_and (vrcclone_reg b 1) 31) (vrcclone_own_page b slot)
+        | _ ↦ vrcclone_own_page b slot
+    ]
+
+-- ---- $6000 to $7FFF: PRG ROM, the board's own RAM, or whatever the chip answers with ----
+
+abbrev pub vrcclone_low_page : VrcClone → Option ℕ
+vrcclone_low_page b =
+    elim b.kind [
+        VrcCloneKind.M183 ↦ Some (vrcclone_reg b 0)
+        | VrcCloneKind.M528 ↦
+            cond (eqb (vrcclone_reg b 8) 1) None (Some (vrcclone_game_528 b (vrcclone_reg b 8)))
+        | VrcCloneKind.M542 ↦ Some 15
+        | _ ↦ None
+    ]
+
+abbrev pub vrcclone_own_ram : VrcClone → Bool
+vrcclone_own_ram b =
+    elim b.kind [
+        VrcCloneKind.M252 ↦ true
+        | VrcCloneKind.M253 ↦ true
+        | VrcCloneKind.M544 ↦ true
+        | VrcCloneKind.M528 ↦ eqb (vrcclone_reg b 8) 1
+        | _ ↦ false
+    ]
+
+abbrev pub vrcclone_chip_ram : VrcClone → (addr : ℕ) → Bool
+vrcclone_chip_ram b addr =
+    elim b.kind [
+        VrcCloneKind.M183 ↦ false
+        | VrcCloneKind.M252 ↦ false
+        | VrcCloneKind.M253 ↦ false
+        | VrcCloneKind.M525 ↦ false
+        | VrcCloneKind.M528 ↦ false
+        | VrcCloneKind.M542 ↦ false
+        | VrcCloneKind.M544 ↦ false
+        | VrcCloneKind.M384 ↦ ltb addr 28672
+        | _ ↦ true
+    ]
+
+abbrev pub vrcclone_read_rom : (prg : List ℕ) → (page addr : ℕ) → Option ℕ
+vrcclone_read_rom prg page addr =
+    cond (eqb (length prg) 0) None (get_elem? prg (bank_offset (length prg) 8192 page addr))
+
+abbrev pub vrcclone_cpu_read : VrcClone → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+vrcclone_cpu_read b prg prg_ram addr =
+    let low = elim (vrcclone_low_page b) [
+        Some page ↦ vrcclone_read_rom prg page addr
+        | None ↦
+            cond (vrcclone_own_ram b) (read_prg_ram prg_ram addr)
+            (cond (vrcclone_chip_ram b addr) (vrc24_cpu_read b.vrc prg prg_ram addr) None)
+    ] in
+    cond (leb 32768 addr) (vrcclone_read_rom prg (vrcclone_prg_page b (bit_and (addr / 8192) 3)) addr)
+    (cond (leb 24576 addr) low None)
+
+-- ---- CHR: 1 KiB pages ----
+
+abbrev pub vrcclone_window_544 : VrcClone → (page : ℕ) → Bool
+vrcclone_window_544 b page =
+    let quad = bit_and page 252 in
+    let pair = bit_and page 254 in
+    let which = bit_and (vrcclone_reg b 0) 74 in
+    cond (vrcclone_has b 0 16) false
+    (cond (eqb which 0) (eqb quad 40)
+    (cond (eqb which 2) (eqb quad 0)
+    (cond (eqb which 8) (eqb quad 76)
+    (cond (eqb which 10) (eqb quad 100)
+    (cond (eqb which 64) (eqb pair 70)
+    (cond (eqb which 66) (eqb pair 124)
+    (cond (eqb which 72) (eqb pair 4)
+    false)))))))
+
+-- The page of CHR RAM that answers, if RAM does beside the ROM.
+abbrev pub vrcclone_ram_page : VrcClone → (addr : ℕ) → Option ℕ
+vrcclone_ram_page b addr =
+    let page = vrc24_chr_bank b.vrc addr in
+    let ram : Bool = elim b.kind [
+        VrcCloneKind.M252 ↦ eqb page 6 || eqb page 7
+        | VrcCloneKind.M253 ↦ eqb page 4 || eqb page 5
+        | VrcCloneKind.M544 ↦ vrcclone_window_544 b page
+        | _ ↦ false
+    ] in
+    cond ram (Some (bit_and page 1)) None
+
+abbrev pub vrcclone_chr_outer : VrcClone → (page : ℕ) → ℕ
+vrcclone_chr_outer b page = bit_and page 127 + bit_and (vrcclone_reg b 0) 3 * 128
+
+abbrev pub vrcclone_chr_page : VrcClone → (addr : ℕ) → ℕ
+vrcclone_chr_page b addr =
+    let low = bit_and (addr / 1024) 7 in
+    let page = vrc24_chr_bank b.vrc addr in
+    elim b.kind [
+        VrcCloneKind.M384 ↦ vrcclone_chr_outer b page
+        | VrcCloneKind.M447 ↦ vrcclone_chr_outer b page
+        | VrcCloneKind.M450 ↦ vrcclone_chr_outer b page
+        | VrcCloneKind.M398 ↦
+            cond (vrcclone_has b 0 128)
+                (low + bit_and page 7 * 8 + bit_and (vrcclone_reg b 0) 64 + 512) page
+        | VrcCloneKind.M448 ↦ low
+        | VrcCloneKind.M520 ↦ bit_and page 7
+        | VrcCloneKind.M525 ↦ vrcclone_reg b (8 + low)
+        | VrcCloneKind.M528 ↦ vrcclone_reg b low + cond (not (eqb (vrcclone_reg b 13) 0)) 256 0
+        | _ ↦ page
+    ]
+
+abbrev pub vrcclone_ppu_read_chr : VrcClone → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+vrcclone_ppu_read_chr b chr chr_ram addr =
+    elim (vrcclone_ram_page b addr) [
+        Some at ↦ read_chr [] chr_ram 1024 at addr
+        | None ↦ read_chr chr chr_ram 1024 (vrcclone_chr_page b addr) addr
+    ]
+
+abbrev pub vrcclone_ppu_write_chr : VrcClone → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+vrcclone_ppu_write_chr b chr chr_ram addr byte =
+    elim (vrcclone_ram_page b addr) [
+        Some at ↦ write_chr [] chr_ram 1024 at addr byte
+        | None ↦ write_chr chr chr_ram 1024 (vrcclone_chr_page b addr) addr byte
+    ]
+
+abbrev pub vrcclone_ppu_write_step : VrcClone → (addr : ℕ) → VrcClone
+vrcclone_ppu_write_step b addr =
+    let page = vrc24_chr_bank b.vrc addr in
+    elim b.kind [
+        VrcCloneKind.M544 ↦
+            cond (not (eqb (bit_and page 128) 0)) (vrcclone_set b 0 (page % 256)) b
+        | _ ↦ b
+    ]
+
+-- ---- Nametables, and the console's RAM ----
+
+abbrev pub vrcclone_arrangement : VrcClone → Arrangement
+vrcclone_arrangement b =
+    let way = bit_and (vrcclone_reg b 12) 3 in
+    elim b.kind [
+        VrcCloneKind.M448 ↦
+            cond (not (vrcclone_has b 0 8)) (vrc24_arrangement b.vrc)
+            (cond (vrcclone_has b 1 16) Arrangement.SingleUpper Arrangement.SingleLower)
+        | VrcCloneKind.M525 ↦ cond (vrcclone_has b 1 1) Arrangement.Horizontal Arrangement.Vertical
+        | VrcCloneKind.M528 ↦
+            cond (eqb way 0) Arrangement.Vertical
+            (cond (eqb way 1) Arrangement.Horizontal
+            (cond (eqb way 2) Arrangement.SingleLower Arrangement.SingleUpper))
+        | _ ↦ vrc24_arrangement b.vrc
+    ]
+
+abbrev pub vrcclone_in_ciram : VrcClone → (addr : ℕ) → Bool
+vrcclone_in_ciram b addr =
+    let tiles : Bool = elim b.kind [ VrcCloneKind.M542 ↦ not (eqb (vrcclone_reg b 0) 0) | _ ↦ false ] in
+    leb 8192 addr || tiles && eqb (bit_and addr 7168) 3072
+
+abbrev pub vrcclone_ciram_at : VrcClone → (addr : ℕ) → ℕ
+vrcclone_ciram_at b addr =
+    let table = bit_and (addr / 1024) 3 in
+    let within = bit_and addr 1023 in
+    let placed : ℕ = elim b.kind [
+        VrcCloneKind.M544 ↦ bit_and (vrcclone_reg b (4 + table)) 1 * 1024 + within
+        | _ ↦ ciram_index (vrcclone_arrangement b) addr
+    ] in
+    cond (ltb addr 8192) (1024 + within) placed
+
+abbrev pub vrcclone_ppu_read : VrcClone → (chr chr_ram ciram : List ℕ) → (addr : ℕ) → ℕ
+vrcclone_ppu_read b chr chr_ram ciram addr =
+    cond (vrcclone_in_ciram b addr) (get_or ciram (vrcclone_ciram_at b addr) 0)
+        (vrcclone_ppu_read_chr b chr chr_ram addr)
+
+abbrev pub vrcclone_ppu_write_ciram : VrcClone → (addr byte : ℕ) → (ciram : List ℕ) → List ℕ
+vrcclone_ppu_write_ciram b addr byte ciram =
+    cond (vrcclone_in_ciram b addr) (set ciram (vrcclone_ciram_at b addr) byte) ciram
+
+-- ---- CPU writes ----
+
+abbrev pub vrcclone_seen : VrcClone → (addr : ℕ) → Bool
+vrcclone_seen b addr =
+    cond (ltb addr 32768) (vrcclone_chip_ram b addr) (elim b.kind [
+        VrcCloneKind.M525 ↦ false
+        | VrcCloneKind.M528 ↦ false
+        | VrcCloneKind.M298 ↦ not (eqb (bit_and addr 61443) 61443)
+        | _ ↦ true
+    ])
+
+abbrev pub vrcclone_wired : VrcClone → (addr : ℕ) → ℕ
+vrcclone_wired b addr =
+    let high = bit_and addr 61440 in
+    let plain = bit_or high (bit_and addr 3) in
+    let crossed = bit_or (bit_or (bit_or
+        (bit_and addr 36864)
+        (bit_and addr 8192 * 2))
+        (bit_and addr 16384 / 2))
+        (bit_and (addr / 4) 3) in
+    cond (ltb addr 32768) addr (elim b.kind [
+        VrcCloneKind.M298 ↦ bit_or (bit_or high (bit_and (addr / 2) 1)) (bit_and addr 1 * 2)
+        | VrcCloneKind.M308 ↦ plain
+        | VrcCloneKind.M398 ↦ plain
+        | VrcCloneKind.M450 ↦ plain
+        | VrcCloneKind.M542 ↦ plain
+        | VrcCloneKind.M544 ↦ bit_or high (bit_and (addr / 1024) 3)
+        | VrcCloneKind.M266 ↦ crossed
+        | _ ↦ bit_or high (bit_and (addr / 4) 3)
+    ])
+
+abbrev pub vrcclone_write_308 : VrcClone → (addr byte : ℕ) → VrcClone
+vrcclone_write_308 b addr byte =
+    let which = bit_and addr 61443 in
+    cond (eqb which 61440) (record (vrcclone_set b 1 0) { count = 0 })
+    (cond (eqb which 61441) (vrcclone_set b 1 1)
+    (cond (eqb which 61443) (vrcclone_set b 0 (byte / 16)) b))
+
+abbrev pub vrcclone_write_outer : VrcClone → (addr byte : ℕ) → VrcClone
+vrcclone_write_outer b addr byte =
+    let ram = leb 24576 addr && ltb addr 32768 && b.vrc.prg_ram_enable in
+    elim b.kind [
+        VrcCloneKind.M384 ↦
+            cond (eqb (bit_and addr 63488) 26624 && not (vrcclone_has b 0 8)) (vrcclone_set b 0 byte) b
+        | VrcCloneKind.M447 ↦
+            cond (ram && not (vrcclone_has b 0 1)) (vrcclone_set b 0 (bit_and addr 7)) b
+        | VrcCloneKind.M448 ↦
+            cond ram (vrcclone_set b 0 (bit_and addr 15))
+            (cond (leb 32768 addr) (vrcclone_set b 1 byte) b)
+        | VrcCloneKind.M450 ↦ cond (eqb (bit_and addr 61440) 24576) (vrcclone_set b 0 byte) b
+        | _ ↦ b
+    ]
+
+abbrev pub vrcclone_write_525 : VrcClone → (addr byte : ℕ) → VrcClone
+vrcclone_write_525 b addr byte =
+    let which = bit_and addr 61440 in
+    cond (eqb which 32768) (vrcclone_set b 0 byte)
+    (cond (eqb which 36864) (vrcclone_set b 1 byte)
+    (cond (eqb which 45056) (vrcclone_set b (8 + bit_and addr 7) byte) b))
+
+abbrev pub vrcclone_write_528 : VrcClone → (addr byte : ℕ) → VrcClone
+vrcclone_write_528 b addr byte =
+    let half = bit_and addr 57344 in
+    let index = bit_and addr 15 in
+    let kept =
+        cond (ltb index 13) (vrcclone_set b index byte)
+        (cond (eqb index 13) (record b { vrc = vrc24_write_irq_reg b.vrc 2 byte })
+        (cond (eqb index 14) (record b { vrc = vrc24_write_irq_reg b.vrc 3 byte })
+        (record b { vrc = record b.vrc { irq_latch = byte } }))) in
+    cond (not (eqb half 40960) && not (eqb half 49152)) b
+        (vrcclone_set kept 13 (bit_and (addr / 16384) 1))
+
+abbrev pub vrcclone_write_544 : VrcClone → (addr byte : ℕ) → VrcClone
+vrcclone_write_544 b addr byte =
+    cond (not (eqb (bit_and addr 64512) 39936)) b
+    (cond (eqb (bit_and addr 4) 0) (vrcclone_set b 1 byte)
+        (vrcclone_set b (4 + bit_and addr 3) byte))
+
+abbrev pub vrcclone_write_beside : VrcClone → (addr byte : ℕ) → VrcClone
+vrcclone_write_beside b addr byte =
+    let line = bit_and addr 63500 in
+    let half = bit_and addr 63488 in
+    elim b.kind [
+        VrcCloneKind.M183 ↦ cond (leb 24576 addr && ltb addr 32768) (vrcclone_set b 0 (bit_and addr 15)) b
+        | VrcCloneKind.M266 ↦
+            cond (eqb line 36876) (vrcclone_set b 0 (bit_and byte 12))
+            (cond (eqb line 38924) (vrcclone_set b 1 (bit_and byte 15)) b)
+        | VrcCloneKind.M298 ↦
+            cond (eqb (bit_and addr 61443) 61443)
+                (record b { vrc = record b.vrc { irq_pending = false } }) b
+        | VrcCloneKind.M308 ↦ vrcclone_write_308 b addr byte
+        | VrcCloneKind.M384 ↦ vrcclone_write_outer b addr byte
+        | VrcCloneKind.M447 ↦ vrcclone_write_outer b addr byte
+        | VrcCloneKind.M448 ↦ vrcclone_write_outer b addr byte
+        | VrcCloneKind.M450 ↦ vrcclone_write_outer b addr byte
+        | VrcCloneKind.M398 ↦ cond (leb 32768 addr) (vrcclone_set b 0 (bit_and addr 192)) b
+        | VrcCloneKind.M525 ↦ vrcclone_write_525 b addr byte
+        | VrcCloneKind.M528 ↦ vrcclone_write_528 b addr byte
+        | VrcCloneKind.M542 ↦
+            cond (eqb half 55296) (vrcclone_set b 0 1) (cond (eqb half 59392) (vrcclone_set b 0 0) b)
+        | VrcCloneKind.M544 ↦ vrcclone_write_544 b addr byte
+        | _ ↦ b
+    ]
+
+-- The RAM after the board's own part of a write.
+abbrev pub vrcclone_kept_ram : VrcClone → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+vrcclone_kept_ram b prg_ram addr byte =
+    cond (leb 24576 addr && ltb addr 32768 && vrcclone_own_ram b) (write_prg_ram prg_ram addr byte) prg_ram
+
+abbrev pub vrcclone_cpu_write_board : VrcClone → (prg_ram : List ℕ) → (addr byte : ℕ) → VrcClone
+vrcclone_cpu_write_board b prg_ram addr byte =
+    let beside = vrcclone_write_beside b addr byte in
+    let kept = vrcclone_kept_ram b prg_ram addr byte in
+    cond (vrcclone_seen b addr)
+        (record beside { vrc = vrc24_cpu_write_board beside.vrc kept (vrcclone_wired b addr) byte })
+        beside
+
+abbrev pub vrcclone_cpu_write_ram : VrcClone → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+vrcclone_cpu_write_ram b prg_ram addr byte =
+    let beside = vrcclone_write_beside b addr byte in
+    let kept = vrcclone_kept_ram b prg_ram addr byte in
+    cond (vrcclone_seen b addr) (vrc24_cpu_write_ram beside.vrc kept (vrcclone_wired b addr) byte) kept
+
+-- ---- The interrupt, and the PPU's address ----
+
+abbrev pub vrcclone_irq : VrcClone → Bool
+vrcclone_irq b =
+    elim b.kind [
+        VrcCloneKind.M308 ↦
+            not (eqb (vrcclone_reg b 1) 0) && eqb (vrcclone_reg b 0) 0 && ltb b.count 2048
+        | _ ↦ vrc24_irq b.vrc
+    ]
+
+abbrev pub vrcclone_clock_308 : VrcClone → VrcClone
+vrcclone_clock_308 b =
+    let count = bit_and ((b.count + 1) % 65536) 4095 in
+    let next = record b { count = count } in
+    cond (eqb (vrcclone_reg b 1) 0) b
+    (cond (eqb count 2048)
+        (vrcclone_set next 0 (bit_and ((vrcclone_reg b 0 + 255) % 256) 15)) next)
+
+abbrev pub vrcclone_cpu_clock : VrcClone → VrcClone
+vrcclone_cpu_clock b =
+    elim b.kind [
+        VrcCloneKind.M308 ↦ vrcclone_clock_308 b
+        | _ ↦ record b { vrc = vrc24_cpu_clock b.vrc }
+    ]
+
+abbrev pub vrcclone_ppu_addr : VrcClone → (addr : ℕ) → VrcClone
+vrcclone_ppu_addr b addr = record b { place = bit_and (addr / 1024) 7 }
