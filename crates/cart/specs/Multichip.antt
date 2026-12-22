@@ -1,0 +1,350 @@
+-- Register semantics of the boards with several of the common chips in one.
+-- Sources: https://www.nesdev.org/wiki/INES_Mapper_014, https://www.nesdev.org/wiki/INES_Mapper_116,
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_351 and https://www.nesdev.org/wiki/NES_2.0_Mapper_556.
+--
+-- The chips themselves are `mmc1_*`, `mmc3_*` and `vrc24_*` of `Boards.antt`. What the 8 bytes of
+-- `regs` hold differs from board to board: `src/board/multichip_write.rt` has the table.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from Rattle.cart.specs.Addressing use bank_offset, read_chr, read_prg_ram, write_chr, write_prg_ram
+from Rattle.cart.specs.Boards use
+    mmc1_arrangement, mmc1_cpu_clock, mmc1_cpu_write_board, mmc1_new, mmc1_ppu_addr,
+    mmc3_arrangement, mmc3_chr_bank, mmc3_cpu_clock, mmc3_cpu_write_board, mmc3_irq, mmc3_new,
+    mmc3_ppu_addr, vrc24_arrangement, vrc24_chr_bank, vrc24_cpu_clock, vrc24_cpu_write_board,
+    vrc24_irq, vrc24_new
+from Rattle.cart.specs.Mmc3multi use mmc3multi_own_page
+from Rattle.cart.types use
+    board-Arrangement as Arrangement,
+    board-multichip-Chip as Chip,
+    board-multichip-MultiChip as MultiChip,
+    board-multichip-MultiChipKind as MultiChipKind,
+    board-vrc24-Vrc24 as Vrc24
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, eqb, false, leb, length,
+    ltb, not, true, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
+from native.List use get_elem?, get_or, set
+
+-- ---- Which board, and which chip has the ROM ----
+
+abbrev pub multichip_kind : (mapper : ℕ) → Option MultiChipKind
+multichip_kind mapper =
+    cond (eqb mapper 14) (Some MultiChipKind.M14)
+    (cond (eqb mapper 116) (Some MultiChipKind.M116)
+    (cond (eqb mapper 351) (Some MultiChipKind.M351)
+    (cond (eqb mapper 556) (Some MultiChipKind.M556)
+    None)))
+
+abbrev pub multichip_vrc2 : Vrc24
+multichip_vrc2 = record (vrc24_new 23 true 3) {
+    chr_lo = [ 15, 15, 15, 15, 15, 15, 15, 15 ];
+    chr_hi = [ 15, 15, 15, 15, 15, 15, 15, 15 ];
+}
+
+abbrev pub multichip_first_vrc : MultiChipKind → Vrc24
+multichip_first_vrc kind =
+    elim kind [
+        MultiChipKind.M14 ↦ multichip_vrc2
+        | MultiChipKind.M116 ↦ multichip_vrc2
+        | _ ↦ vrc24_new 23 true 2
+    ]
+
+abbrev pub multichip_new : MultiChipKind → (submapper : ℕ) → MultiChip
+multichip_new kind submapper =
+    let first : ℕ = elim kind [ MultiChipKind.M14 ↦ 2 | MultiChipKind.M116 ↦ 1 | _ ↦ 0 ] in
+    let third : ℕ = elim kind [ MultiChipKind.M556 ↦ 15 | _ ↦ 0 ] in
+    record {
+        kind = kind;
+        mmc1 = mmc1_new;
+        mmc3 = mmc3_new;
+        vrc = multichip_first_vrc kind;
+        regs = [ first, 0, third, 0, 0, 0, 0, submapper ];
+    }
+
+abbrev pub multichip_reg : MultiChip → (index : ℕ) → ℕ
+multichip_reg b index = get_or b.regs index 0
+
+abbrev pub multichip_has : MultiChip → (index mask : ℕ) → Bool
+multichip_has b index mask = not (eqb (bit_and (multichip_reg b index) mask) 0)
+
+abbrev pub multichip_set : MultiChip → (index value : ℕ) → MultiChip
+multichip_set b index value = record b { regs = set b.regs index value }
+
+abbrev pub multichip_by_reset : MultiChip → Bool
+multichip_by_reset b = elim b.kind [ MultiChipKind.M116 ↦ eqb (multichip_reg b 7) 3 | _ ↦ false ]
+
+abbrev pub multichip_chip : MultiChip → Chip
+multichip_chip b =
+    let mode = bit_and (multichip_reg b 0) 3 in
+    elim b.kind [
+        MultiChipKind.M14 ↦ cond (multichip_has b 0 2) Chip.Mmc3 Chip.Vrc
+        | MultiChipKind.M116 ↦ cond (eqb mode 0) Chip.Vrc (cond (eqb mode 1) Chip.Mmc3 Chip.Mmc1)
+        | MultiChipKind.M351 ↦ cond (eqb mode 2) Chip.Mmc1 (cond (eqb mode 3) Chip.Vrc Chip.Mmc3)
+        | MultiChipKind.M556 ↦ cond (multichip_has b 2 128) Chip.Vrc Chip.Mmc3
+    ]
+
+abbrev pub multichip_reset : MultiChip → MultiChip
+multichip_reset b =
+    let next = cond (leb 4 (multichip_reg b 1)) 0 (multichip_reg b 1 + 1) in
+    let last = multichip_reg b 7 in
+    elim b.kind [
+        MultiChipKind.M116 ↦
+            cond (multichip_by_reset b) (record b { regs = [ 1, next, 0, 0, 0, 0, 0, last ] }) b
+        | MultiChipKind.M351 ↦ record b { regs = [ 0, 0, 0, 0, 0, 0, 0, last ] }
+        | MultiChipKind.M556 ↦ record b { regs = [ 0, 0, 15, 0, 0, 0, 0, last ] }
+        | _ ↦ b
+    ]
+
+-- ---- PRG ROM ----
+
+-- The MMC1's 16 KiB page in either half; the Huang-2 (submapper 2 of 116) has a line less.
+abbrev pub multichip_half_mmc1 : MultiChip → (half : ℕ) → ℕ
+multichip_half_mmc1 b half =
+    let bank = bit_and b.mmc1.prg_bank 15 in
+    let narrow : Bool = elim b.kind [ MultiChipKind.M116 ↦ eqb (multichip_reg b 7) 2 | _ ↦ false ] in
+    let page = cond narrow (bank / 2) bank in
+    let mode = bit_and (b.mmc1.control / 4) 3 in
+    cond (eqb mode 2) (cond (eqb half 0) 0 page)
+    (cond (eqb mode 3) (cond (eqb half 0) page 15)
+    (bit_and page 14 + half))
+
+-- The VRC's 8 KiB page in each of the four windows.
+abbrev pub multichip_page_vrc : MultiChip → (slot : ℕ) → ℕ
+multichip_page_vrc b slot =
+    let movable = cond b.vrc.prg_swap (eqb slot 2) (not (eqb slot 2)) in
+    cond (eqb slot 1) (bit_and b.vrc.prg_bank1 31)
+    (cond (eqb slot 3) 31
+    (cond movable (bit_and b.vrc.prg_bank0 31) 30))
+
+abbrev pub multichip_asks_prg : MultiChip → (slot : ℕ) → ℕ
+multichip_asks_prg b slot =
+    elim (multichip_chip b) [
+        Chip.Mmc1 ↦ multichip_half_mmc1 b (slot / 2) * 2 + bit_and slot 1
+        | Chip.Mmc3 ↦ mmc3multi_own_page b.mmc3 slot
+        | Chip.Vrc ↦ multichip_page_vrc b slot
+    ]
+
+abbrev pub multichip_prg_116 : MultiChip → (asked : ℕ) → ℕ
+multichip_prg_116 b asked =
+    let game = multichip_reg b 1 in
+    cond (not (multichip_by_reset b)) asked
+    (cond (eqb game 0) (bit_and asked 31) ((game + 1) * 16 + bit_and asked 15))
+
+abbrev pub multichip_prg_351 : MultiChip → (asked slot : ℕ) → ℕ
+multichip_prg_351 b asked slot =
+    let outer = multichip_reg b 1 / 4 * 2 in
+    cond (multichip_has b 2 16)
+        (cond (multichip_has b 2 8) outer
+        (cond (multichip_has b 2 4) (outer + bit_and slot 1)
+        (bit_and outer 124 + slot)))
+    (cond (multichip_has b 2 4) (bit_and outer 112 + bit_and asked 15)
+    (bit_and outer 96 + bit_and asked 31))
+
+abbrev pub multichip_prg_556 : MultiChip → (asked : ℕ) → ℕ
+multichip_prg_556 b asked =
+    bit_or (bit_and asked (bit_xor (bit_and (multichip_reg b 3) 63) 63))
+        (multichip_reg b 1 + bit_and (multichip_reg b 2) 64 * 4)
+
+abbrev pub multichip_prg_page : MultiChip → (slot : ℕ) → ℕ
+multichip_prg_page b slot =
+    let asked = multichip_asks_prg b slot in
+    elim b.kind [
+        MultiChipKind.M14 ↦ asked
+        | MultiChipKind.M116 ↦ multichip_prg_116 b asked
+        | MultiChipKind.M351 ↦ multichip_prg_351 b asked slot
+        | MultiChipKind.M556 ↦ multichip_prg_556 b asked
+    ]
+
+-- Whether the CHR ROM continues the PRG ROM, and the tiles are RAM.
+abbrev pub multichip_joined : MultiChip → Bool
+multichip_joined b = elim b.kind [ MultiChipKind.M351 ↦ multichip_has b 2 1 | _ ↦ false ]
+
+abbrev pub multichip_read_rom : MultiChip → (prg chr : List ℕ) → (addr : ℕ) → Option ℕ
+multichip_read_rom b prg chr addr =
+    let page = multichip_prg_page b (bit_and (addr / 8192) 3) in
+    let first = length prg / 8192 in
+    cond (multichip_joined b && leb first page && not (eqb (length chr) 0))
+        (get_elem? chr (bank_offset (length chr) 8192 (page - first) addr))
+    (cond (eqb (length prg) 0) None (get_elem? prg (bank_offset (length prg) 8192 page addr)))
+
+abbrev pub multichip_cpu_read : MultiChip → (prg chr prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+multichip_cpu_read b prg chr prg_ram addr =
+    cond (leb 32768 addr) (multichip_read_rom b prg chr addr)
+    (cond (leb 24576 addr) (read_prg_ram prg_ram addr) None)
+
+-- ---- CHR: 1 KiB pages ----
+
+abbrev pub multichip_chr_mmc1 : MultiChip → (addr : ℕ) → ℕ
+multichip_chr_mmc1 b addr =
+    let first = bit_and b.mmc1.chr_bank0 31 in
+    let second = bit_and b.mmc1.chr_bank1 31 in
+    let half = bit_and (addr / 4096) 1 in
+    let page = cond (eqb (bit_and b.mmc1.control 16) 0) (bit_and first 30 + half)
+        (cond (eqb half 0) first second) in
+    page * 4 + bit_and (addr / 1024) 3
+
+abbrev pub multichip_asks_chr : MultiChip → (addr : ℕ) → ℕ
+multichip_asks_chr b addr =
+    elim (multichip_chip b) [
+        Chip.Mmc1 ↦ multichip_chr_mmc1 b addr
+        | Chip.Mmc3 ↦ mmc3_chr_bank b.mmc3 addr
+        | Chip.Vrc ↦ vrc24_chr_bank b.vrc addr
+    ]
+
+abbrev pub multichip_chr_14 : MultiChip → (asked addr : ℕ) → ℕ
+multichip_chr_14 b asked addr =
+    let part = bit_and (addr / 2048) 3 in
+    let high = cond (ltb part 2) (multichip_has b 0 8)
+        (cond (eqb part 2) (multichip_has b 0 32) (multichip_has b 0 128)) in
+    cond high 256 0 + bit_and asked 255
+
+abbrev pub multichip_chr_116 : MultiChip → (asked : ℕ) → ℕ
+multichip_chr_116 b asked =
+    let game = multichip_reg b 1 in
+    cond (not (multichip_by_reset b)) (bit_and (multichip_reg b 0) 4 * 64 + bit_and asked 255)
+    (cond (eqb game 0) (bit_and asked 255) ((game + 1) * 128 + bit_and asked 127))
+
+abbrev pub multichip_chr_351 : MultiChip → (asked addr : ℕ) → ℕ
+multichip_chr_351 b asked addr =
+    let outer = multichip_reg b 0 / 4 * 8 in
+    cond (multichip_has b 2 64) (outer + bit_and (addr / 1024) 7)
+    (cond (multichip_has b 2 32) (bit_and outer 384 + bit_and asked 127)
+    (cond (multichip_has b 2 16) (bit_and outer 480 + bit_and asked 31)
+    (bit_and outer 256 + bit_and asked 255)))
+
+abbrev pub multichip_chr_556 : MultiChip → (asked : ℕ) → ℕ
+multichip_chr_556 b asked =
+    let count = bit_and (multichip_reg b 2) 15 in
+    let inner = cond (leb 8 count) (255 / 2 ^ (15 - count)) 0 in
+    let outer = multichip_reg b 0 + bit_and (multichip_reg b 2) 48 * 16
+        + bit_and (multichip_reg b 1) 128 * 8 + bit_and (multichip_reg b 2) 64 * 32 in
+    bit_or (bit_and asked inner) outer
+
+abbrev pub multichip_chr_page : MultiChip → (addr : ℕ) → ℕ
+multichip_chr_page b addr =
+    let asked = multichip_asks_chr b addr in
+    elim b.kind [
+        MultiChipKind.M14 ↦ multichip_chr_14 b asked addr
+        | MultiChipKind.M116 ↦ multichip_chr_116 b asked
+        | MultiChipKind.M351 ↦ multichip_chr_351 b asked addr
+        | MultiChipKind.M556 ↦ multichip_chr_556 b asked
+    ]
+
+abbrev pub multichip_ppu_read_chr : MultiChip → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+multichip_ppu_read_chr b chr chr_ram addr =
+    cond (multichip_joined b) (read_chr [] chr_ram 1024 (multichip_chr_page b addr) addr)
+        (read_chr chr chr_ram 1024 (multichip_chr_page b addr) addr)
+
+abbrev pub multichip_ppu_write_chr : MultiChip → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+multichip_ppu_write_chr b chr chr_ram addr byte =
+    cond (multichip_joined b) (write_chr [] chr_ram 1024 (multichip_chr_page b addr) addr byte)
+        (write_chr chr chr_ram 1024 (multichip_chr_page b addr) addr byte)
+
+abbrev pub multichip_arrangement : MultiChip → Arrangement
+multichip_arrangement b =
+    elim (multichip_chip b) [
+        Chip.Mmc1 ↦ mmc1_arrangement b.mmc1
+        | Chip.Mmc3 ↦ mmc3_arrangement b.mmc3
+        | Chip.Vrc ↦ vrc24_arrangement b.vrc
+    ]
+
+-- ---- Registers ----
+
+abbrev pub multichip_write_116 : MultiChip → (byte : ℕ) → MultiChip
+multichip_write_116 b byte =
+    let was_there = not (eqb (bit_and (multichip_reg b 0) 2) 0) in
+    let clears = eqb (multichip_reg b 7) 0 || eqb (multichip_reg b 7) 3 in
+    let there = multichip_set b 0 byte in
+    cond (clears && not was_there && not (eqb (bit_and byte 2) 0))
+        (record there { mmc1 = mmc1_cpu_write_board b.mmc1 32768 128 })
+        there
+
+abbrev pub multichip_turn_351 : MultiChip → (horizontal : Bool) → MultiChip
+multichip_turn_351 b horizontal =
+    let bit = cond horizontal 1 0 in
+    elim (multichip_chip b) [
+        Chip.Mmc1 ↦
+            record b { mmc1 = record b.mmc1 { control = bit_and b.mmc1.control 28 + 2 + bit } }
+        | Chip.Mmc3 ↦ record b { mmc3 = record b.mmc3 { mirror_horizontal = horizontal } }
+        | Chip.Vrc ↦ record b { vrc = record b.vrc { mirroring = bit } }
+    ]
+
+abbrev pub multichip_write_351 : MultiChip → (addr byte : ℕ) → MultiChip
+multichip_write_351 b addr byte =
+    let reg = bit_and addr 61443 in
+    cond (eqb reg 20480) (multichip_set b 0 byte)
+    (cond (eqb reg 20481) (multichip_set b 1 byte)
+    (cond (eqb reg 20482) (multichip_set b 2 byte)
+    (cond (eqb addr 16421 && multichip_has b 2 16)
+        (multichip_turn_351 b (not (eqb (bit_and byte 8) 0)))
+        b)))
+
+abbrev pub multichip_write_556 : MultiChip → (byte : ℕ) → MultiChip
+multichip_write_556 b byte =
+    let index = bit_and (multichip_reg b 4) 3 in
+    cond (multichip_has b 3 128) b
+        (multichip_set (multichip_set b index byte) 4 (bit_and (index + 1) 3))
+
+abbrev pub multichip_write_outer : MultiChip → (addr byte : ℕ) → MultiChip
+multichip_write_outer b addr byte =
+    elim b.kind [
+        MultiChipKind.M14 ↦ b
+        | MultiChipKind.M116 ↦ cond (eqb (bit_and addr 57600) 16640) (multichip_write_116 b byte) b
+        | MultiChipKind.M351 ↦ multichip_write_351 b addr byte
+        | MultiChipKind.M556 ↦ cond (eqb addr 20480) (multichip_write_556 b byte) b
+    ]
+
+abbrev pub multichip_wired : MultiChip → (addr : ℕ) → ℕ
+multichip_wired b addr =
+    let crossed : Bool = elim b.kind [
+        MultiChipKind.M351 ↦ not (eqb (bit_and addr 2048) 0)
+        | _ ↦ false
+    ] in
+    cond crossed (32768 + bit_and addr 28672 + bit_and addr 4 * 2 + bit_and addr 8 / 2) addr
+
+abbrev pub multichip_write_chip : MultiChip → (prg_ram : List ℕ) → (addr byte : ℕ) → MultiChip
+multichip_write_chip b prg_ram addr byte =
+    elim (multichip_chip b) [
+        Chip.Mmc1 ↦ record b { mmc1 = mmc1_cpu_write_board b.mmc1 addr byte }
+        | Chip.Mmc3 ↦ record b { mmc3 = mmc3_cpu_write_board b.mmc3 addr byte }
+        | Chip.Vrc ↦
+            record b { vrc = vrc24_cpu_write_board b.vrc prg_ram (multichip_wired b addr) byte }
+    ]
+
+abbrev pub multichip_is_14 : MultiChip → (addr : ℕ) → Bool
+multichip_is_14 b addr = elim b.kind [ MultiChipKind.M14 ↦ eqb addr 41265 | _ ↦ false ]
+
+abbrev pub multichip_cpu_write_board : MultiChip → (prg_ram : List ℕ) → (addr byte : ℕ) → MultiChip
+multichip_cpu_write_board b prg_ram addr byte =
+    cond (multichip_is_14 b addr) (multichip_set b 0 byte)
+    (cond (leb 32768 addr) (multichip_write_chip b prg_ram addr byte)
+    (multichip_write_outer b addr byte))
+
+abbrev pub multichip_cpu_write_ram : (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+multichip_cpu_write_ram prg_ram addr byte =
+    cond (leb 24576 addr && ltb addr 32768) (write_prg_ram prg_ram addr byte) prg_ram
+
+-- ---- The interrupt, and what the chips count ----
+
+abbrev pub multichip_irq : MultiChip → Bool
+multichip_irq b =
+    elim (multichip_chip b) [
+        Chip.Mmc1 ↦ false
+        | Chip.Mmc3 ↦ mmc3_irq b.mmc3
+        | Chip.Vrc ↦ vrc24_irq b.vrc
+    ]
+
+abbrev pub multichip_cpu_clock : MultiChip → MultiChip
+multichip_cpu_clock b =
+    elim (multichip_chip b) [
+        Chip.Mmc1 ↦ record b { mmc1 = mmc1_cpu_clock b.mmc1 }
+        | Chip.Mmc3 ↦ record b { mmc3 = mmc3_cpu_clock b.mmc3 }
+        | Chip.Vrc ↦ record b { vrc = vrc24_cpu_clock b.vrc }
+    ]
+
+abbrev pub multichip_ppu_addr : MultiChip → (addr : ℕ) → MultiChip
+multichip_ppu_addr b addr =
+    elim (multichip_chip b) [
+        Chip.Mmc1 ↦ record b { mmc1 = mmc1_ppu_addr b.mmc1 addr }
+        | Chip.Mmc3 ↦ record b { mmc3 = mmc3_ppu_addr b.mmc3 addr }
+        | Chip.Vrc ↦ b
+    ]
