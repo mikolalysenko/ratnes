@@ -1,0 +1,157 @@
+-- Rows with value sets. A row is an ordinary abstract state together with
+-- finite facts about its bytes: one byte lies in a set, or two bytes are
+-- related. Sets and relations are flag tables that a certificate brings.
+-- Nothing here is assumed: every fact of a row is checked where it is made.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Instructions use Regs
+from Rattle.lift.specs.Cert use StateInAbs, goal_holds_spec, tick_cost
+from Rattle.lift.specs.Machine use LEvent, LRun, LState, LStep, frames_after_start
+from Rattle.lift.specs.Routine use Frame
+from Rattle.lift.specs.Safety use DmcSilentAt, SafeAt, safe_instr
+from Rattle.lift.types use
+    abs-AbsByte as Byte, abs-AbsRegs as AbsRegs, abs-AbsState as Dense,
+    cert-GoalRec as Goal, typed-One as One, typed-Two as Two, typed-Table as Table,
+    typed-Row as Row, typed-Pact as Pact
+from RattleGenerated.Prelude use List, length, true, ◌≡◌, ◌⊎◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, set
+from std.Bool use cond
+from std.Option use some
+
+-- Cells 0 to 2047 are the console's RAM, then come A, X and Y.
+abbrev pub reg : Regs → ℕ → ℕ
+reg r c = cond (eqb c 2048) r.a (cond (eqb c 2049) r.x r.y)
+
+abbrev pub cell : LState → ℕ → ℕ
+cell s c = cond (ltb c 2048) (get_or s.ram c 0) (reg s.regs c)
+
+abbrev pub look_reg : AbsRegs → ℕ → Byte
+look_reg r c = cond (eqb c 2048) r.a (cond (eqb c 2049) r.x r.y)
+
+abbrev pub look_ram : Dense → ℕ → Byte
+look_ram n c = record { val = get_or n.ram_val c 0; mask = get_or n.ram_mask c 0 }
+
+abbrev pub look : Dense → ℕ → Byte
+look n c = cond (ltb c 2048) (look_ram n c) (look_reg n.regs c)
+
+abbrev pub known : ℕ → Byte
+known v = record { val = v; mask = 255 }
+
+abbrev pub put_reg : AbsRegs → ℕ → ℕ → AbsRegs
+put_reg r c v = cond (eqb c 2048) (record r { a = known v })
+    (cond (eqb c 2049) (record r { x = known v }) (record r { y = known v }))
+
+abbrev pub put_ram : Dense → ℕ → ℕ → Dense
+put_ram n c v = record n { ram_val = set n.ram_val c v; ram_mask = set n.ram_mask c 255 }
+
+abbrev pub put : Dense → ℕ → ℕ → Dense
+put n c v = cond (ltb c 2048) (put_ram n c v) (record n { regs = put_reg n.regs c v })
+
+abbrev pub In : List ℕ → ℕ → ℕ → Type 0
+In sets p v = get_or sets (p * 256 + v) 0 ≡ 1
+
+abbrev pub Tied : List ℕ → ℕ → ℕ → ℕ → Type 0
+Tied rels r v w = get_or rels (r * 65536 + (v * 256 + w)) 0 ≡ 1
+
+abbrev pub Fixed : Dense → ℕ → Type 0
+Fixed n c = (look n c).mask ≡ 255
+
+-- Every byte of RAM is known in the row, or lies in the set of its address.
+-- So a row may forget a byte only when its value is in that set.
+abbrev pub Typed : Table → Dense → LState → Type 0
+Typed w n s =
+    (c : ℕ) → c < 2048 → Fixed n c ⊎ In w.sets (get_or w.kinds c 0) (cell s c)
+
+abbrev pub Ones : Table → List One → LState → Type 0
+Ones w us s = (i : ℕ) (u : One) → get_elem? us i ≡ some u → In w.sets u.p (cell s u.c)
+
+-- A relation is claimed only while one of its two bytes is unknown: the
+-- values of two known bytes say everything there is to say about them.
+abbrev pub Pair : Table → Dense → LState → Two → Type 0
+Pair w n s t = (Fixed n t.c × Fixed n t.d) ⊎ Tied w.rels t.r (cell s t.c) (cell s t.d)
+
+abbrev pub Twos : Table → List Two → Dense → LState → Type 0
+Twos w ts n s = (i : ℕ) (t : Two) → get_elem? ts i ≡ some t → Pair w n s t
+
+-- What it means that a state is in a row.
+abbrev pub Fits : Table → List One → List Two → Dense → LState → Type 0
+Fits w us ts n s =
+    StateInAbs n s × Typed w n s × Twos w w.pairs n s × Ones w us s × Twos w ts n s
+
+-- One of several states of the same row holds the machine.
+abbrev pub Held : Table → List One → List Two → List Dense → LState → Type 0
+Held w us ts ns s =
+    (i : ℕ) × (n : Dense) × (get_elem? ns i ≡ some n) × Fits w us ts n s
+
+-- The value v of cell c is impossible in the row.
+abbrev pub Barred : Table → List One → List Two → Dense → ℕ → ℕ → Type 0
+Barred w us ts n c v = (s : LState) → Fits w us ts n s → cell s c ≡ v → ⊥
+
+-- The states below v of a split on cell c have been listed.
+abbrev pub Below : Table → List One → List Two → Dense → ℕ → List Dense → ℕ → Type 0
+Below w us ts n c ns v =
+    (s : LState) → Fits w us ts n s → cell s c < v → Held w us ts ns s
+
+-- Splitting loses no state.
+abbrev pub Sifted : Table → List One → List Two → List Dense → List Dense → Type 0
+Sifted w us ts ns ms = (s : LState) → Held w us ts ns s → Held w us ts ms s
+
+abbrev pub Meets : Table → Row → LState → Type 0
+Meets w r s = Fits w r.ones r.twos r.st s
+
+-- The price of a state in a row: the row's own part and one byte of the
+-- machine. A certificate chooses both so that the price rises by at most d
+-- for every frame. The distance from the first price to the last, divided by
+-- d, is then a bound on the frames between them.
+abbrev pub price : ℕ → Row → LState → ℕ
+price x r s = r.g + cell s x
+
+abbrev pub Quiet : List ℕ → List Goal → LState → Type 0
+Quiet prg gs s =
+    SafeAt safe_instr prg s × DmcSilentAt prg s × (goal_holds_spec gs s.ram ≡ true → ⊥)
+
+-- The machine is at an exit of the contract, or in one of its rows.
+abbrev pub Arrived : Table → ℕ → Pact → List Row → ℕ → LState → Type 0
+Arrived w x p ns b s =
+    (r : Row) × (((j : ℕ) × (get_elem? p.exits j ≡ some r)) ⊎ ((j : ℕ) × (get_elem? ns j ≡ some r)))
+    × Meets w r s × (price x r s ≤ b)
+
+abbrev pub Stepped : List ℕ → List Goal → Table → ℕ → ℕ → Pact → List Row → Row → Type 0
+Stepped prg gs w x d p ns n =
+    (s : LState) → Meets w n s → Quiet prg gs s
+    × ((e : LEvent) (t : LState) → LStep prg s e t →
+        Frame p.w s t × Arrived w x p ns (price x n s + d * tick_cost true e) t)
+
+-- The row stands at the entry of another contract. Whatever that contract
+-- writes and wherever it leaves, the caller goes on in a row of its own.
+abbrev pub Called : Table → ℕ → List Pact → Pact → List Row → Row → Type 0
+Called w x ps p ns n =
+    (s : LState) → Meets w n s →
+    (i : ℕ) × (q : Pact) × (get_elem? ps i ≡ some q) × Meets w q.entry s
+    × ((t : LState) (j : ℕ) (r : Row) (c : ℕ) → get_elem? q.exits j ≡ some r → Meets w r t →
+        Frame q.w s t → price x r t ≤ price x q.entry s + c →
+        Frame p.w s t × Arrived w x p ns (price x n s + c) t)
+
+abbrev pub Rows : List ℕ → List Goal → Table → ℕ → ℕ → List Pact → Pact → List Row → Type 0
+Rows prg gs w x d ps p ns =
+    (j : ℕ) (n : Row) → get_elem? ns j ≡ some n →
+    Stepped prg gs w x d p ns n ⊎ Called w x ps p ns n
+
+-- Every contract may use every other one, and itself.
+abbrev pub Kept : List ℕ → List Goal → Table → ℕ → ℕ → List Pact → Type 0
+Kept prg gs w x d ps =
+    (i : ℕ) (p : Pact) → get_elem? ps i ≡ some p →
+    (ns : List Row) × Rows prg gs w x d ps p ns × Stepped prg gs w x d p ns p.entry
+
+-- A run has left the contract at one of its exits, at a price that the
+-- frames until then have paid.
+abbrev pub Gone : List ℕ → Table → ℕ → ℕ → Pact → LState → ℕ → List LEvent → LState → Type 0
+Gone prg w x d p s b es z =
+    (t : LState) × (rest : List LEvent) × (k : ℕ) × (j : ℕ) × (r : Row)
+    × (length rest < length es)
+    × (frames_after_start true es ≡ k + frames_after_start true rest)
+    × LRun prg t rest z × Frame p.w s t
+    × (get_elem? p.exits j ≡ some r) × Meets w r t × (price x r t ≤ b + d * k)
+
+abbrev pub Course : List ℕ → List Goal → Table → ℕ → ℕ → Pact → LState → ℕ → List LEvent → LState → Type 0
+Course prg gs w x d p s b es z = Quiet prg gs z ⊎ Gone prg w x d p s b es z
