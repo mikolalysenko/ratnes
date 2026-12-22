@@ -1,0 +1,492 @@
+//! The registers, the PRG RAM and the interrupt counters of the boards of `counted.rt`.
+//!
+//! | Mapper | What `regs` holds |
+//! |---|---|
+//! | 83, 264 | 0: $8000; 1: $8100, the mode; 2 to 5: $8300-$8303; 6: $8318, what the counter counts; 8 to 11: $5100-$5103 |
+//! | 91 | 0, 1: PRG banks; 2: the lowest address bits of the last write to $8000-$9FFF; 14: the mirroring, which submapper 1 can change |
+//! | 117 | 0 to 2: PRG banks; 3: $D000; 4: $E000; 5: $C001, what the counter starts from |
+//! | 168 | 0: the banks; 1: whether the RAM is no longer protected; 2: whether the counter is held |
+//! | 359, 540 | 0 to 3: PRG banks; 4 to 7: $9000-$9003; 8: $C002 |
+//! | 471 | 0: the bank |
+//! | 526 | 0 to 3: PRG banks |
+#![dialect(Rust)]
+
+use super::bank_offset;
+use super::counted::{Counted, CountedKind};
+
+const PRG_8K: usize = 8192;
+
+/// PPU A12 low for this many CPU cycles counts as the end of a scanline's fetches: the MMC3's
+/// filter. https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+const LOW_ENOUGH: u8 = 4;
+
+impl Counted {
+    fn is_cony(&self) -> bool
+        ensures sem { result ≡ specs.counted_is_cony self.now }
+    {
+        match self.kind { CountedKind::M83 | CountedKind::M264 => true, _ => false }
+    }
+
+    /// The address as Cony's chip sees it: 264 has CPU A10 and A11 on the lines for A8 and A9.
+    fn cony_addr(&self, addr: u16) -> u16
+        ensures small { result < 1024 }
+        ensures sem { result ≡ specs.counted_cony_addr self.now addr }
+    {
+        match self.kind {
+            CountedKind::M264 => ((addr & 0x0C00) >> 2) + (addr & 0x00FF),
+            _ => addr & 0x03FF,
+        }
+    }
+
+    // ---- Reads ----
+
+    fn read_rom(&self, prg: &[u8], page: usize, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.counted_read_rom prg.now page addr }
+    {
+        if prg.is_empty() { None } else { Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)]) }
+    }
+
+    /// Below $6000 only Cony's boards answer: the solder pads and four bytes of RAM.
+    /// UNPINNED: the pads, which choose a title or a region, as 0; that they drive all of the bus,
+    /// of which the page only shows two bits; and that the RAM's address lines are A9 to A8 and A3
+    /// to A0, since the page repeats the mask of other registers there.
+    fn read_scratch(&self, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.counted_read_scratch self.now addr }
+    {
+        let seen = self.cony_addr(addr);
+        if !self.is_cony() || (addr & 0xF000) != 0x5000 {
+            None
+        } else if (seen & 0x0100) == 0 {
+            Some(0)
+        } else if (seen & 0x030C) == 0x0100 {
+            Some(self.byte(8 + (seen & 0x0003) as usize))
+        } else {
+            None
+        }
+    }
+
+    /// Where in PRG RAM an address from $6000 to $7FFF lies, if the board has RAM there: 32 KiB
+    /// with banks on submapper 2 of 83.
+    /// UNPINNED: that 117, 471 and 526 have what the header gives them, always on.
+    fn ram_place(&self, addr: u16) -> Option<usize>
+        ensures sem { result ≡ specs.counted_ram_place self.now addr }
+    {
+        let inside = (addr as usize) & 0x1FFF;
+        match self.kind {
+            CountedKind::M83 => if self.byte(15) == 2 { Some(((self.reg(0) & 0xC0) << 7) + inside) } else { None },
+            CountedKind::M117 | CountedKind::M471 | CountedKind::M526 => Some(inside),
+            _ => None,
+        }
+    }
+
+    fn read_low(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.counted_read_low self.now prg.now prg_ram.now addr }
+    {
+        match self.low_page() {
+            Some(page) => self.read_rom(prg, page, addr),
+            None => match self.ram_place(addr) {
+                Some(at) => if prg_ram.is_empty() { None } else { Some(prg_ram[at % prg_ram.len()]) },
+                None => None,
+            },
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.counted_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            self.read_rom(prg, self.prg_page(((addr as usize) >> 13) & 0x03), addr)
+        } else if addr >= 0x6000 {
+            self.read_low(prg, prg_ram, addr)
+        } else {
+            self.read_scratch(addr)
+        }
+    }
+
+    // ---- Writes ----
+
+    fn write_ram(&self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { prg_ram.new ≡ specs.counted_write_ram self.now prg_ram.old addr «data» }
+    {
+        if addr < 0x6000 || addr >= 0x8000 || prg_ram.is_empty() {
+            return;
+        }
+        match self.ram_place(addr) {
+            Some(at) => {
+                let len = prg_ram.len();
+                prg_ram[at % len] = data;
+            }
+            None => {}
+        }
+    }
+
+    /// Half of the counter: the low byte or the high one.
+    fn set_count(&mut self, high: bool, data: u8)
+        ensures sem { self.new ≡ specs.counted_set_count self.old high «data» }
+    {
+        self.count = if high {
+            (self.count & 0x00FF) + ((data as u16) << 8)
+        } else {
+            (self.count & 0xFF00) + (data as u16)
+        };
+    }
+
+    /// Off: a pending interrupt is acknowledged.
+    fn switch(&mut self, on: bool)
+        ensures sem { self.new ≡ specs.counted_switch self.old on }
+    {
+        self.on = on;
+        if !on {
+            self.line = false;
+        }
+    }
+
+    /// $8200 and $8201. UNPINNED: that a write to the second with the mode's bit clear stops a
+    /// counter that runs.
+    fn count_cony(&mut self, high: bool, data: u8)
+        ensures sem { self.new ≡ specs.counted_count_cony self.old high «data» }
+    {
+        self.set_count(high, data);
+        if high {
+            self.on = self.has(1, 0x80);
+        } else {
+            self.line = false;
+        }
+    }
+
+    /// $8300 to $8318.
+    fn bank_cony(&mut self, seen: u16, data: u8)
+        ensures sem { self.new ≡ specs.counted_bank_cony self.old seen «data» }
+    {
+        if (seen & 0x0010) == 0 {
+            self.regs[2 + (seen & 0x0003) as usize] = data;
+        } else if (seen & 0x0008) == 0 {
+            self.banks[(seen & 0x0007) as usize] = data;
+        } else {
+            self.regs[6] = data;
+        }
+    }
+
+    fn write_cony(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.counted_write_cony self.old addr «data» }
+    {
+        let seen = self.cony_addr(addr);
+        if addr >= 0x8000 {
+            match seen & 0x0300 {
+                0x0000 => self.regs[0] = data,
+                0x0100 => self.regs[1] = data,
+                0x0200 => self.count_cony((seen & 0x0001) != 0, data),
+                _ => self.bank_cony(seen, data),
+            }
+        } else if (addr & 0xF000) == 0x5000 && (seen & 0x030C) == 0x0100 {
+            self.regs[8 + (seen & 0x0003) as usize] = data;
+        }
+    }
+
+    /// 91, $6000 to $6007: the CHR banks, and on submapper 1 the mirroring and the counter.
+    fn low_91(&mut self, which: u16, data: u8)
+        requires inside { which < 8 }
+        ensures sem { self.new ≡ specs.counted_low_91 self.old which «data» }
+    {
+        if which < 4 {
+            self.banks[which as usize] = data;
+        } else if which < 6 {
+            self.regs[14] = if which == 4 { 1 } else { 0 };
+        } else {
+            self.set_count(which == 7, data);
+        }
+    }
+
+    /// 91, $7000 to $7007. UNPINNED: that a start also begins the prescaler's four cycles anew.
+    fn high_91(&mut self, which: u16, data: u8)
+        requires inside { which < 8 }
+        ensures sem { self.new ≡ specs.counted_high_91 self.old which «data» }
+    {
+        if which < 2 {
+            self.regs[which as usize] = data;
+        } else if which == 6 {
+            self.switch(false);
+        } else if which == 7 {
+            self.on = true;
+            self.step = 0;
+            if self.byte(15) != 1 {
+                self.count = 0;
+            }
+        }
+    }
+
+    /// 91. Submapper 0 decodes only two address bits, so that its $7002 and $7003 are $7006 and
+    /// $7007. UNPINNED: that all of $8000-$9FFF is its register for the outer bank.
+    fn write_91(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.counted_write_91 self.old addr «data» }
+    {
+        let single = self.byte(15) == 1;
+        let pair = addr & 0x0003;
+        let control = if single { addr & 0x0007 } else if pair >= 2 { pair + 4 } else { pair };
+        if (addr & 0xF000) == 0x6000 {
+            self.low_91(if single { addr & 0x0007 } else { pair }, data);
+        } else if (addr & 0xF000) == 0x7000 {
+            self.high_91(control, data);
+        } else if (addr & 0xE000) == 0x8000 && !single {
+            self.regs[2] = (addr & 0x0007) as u8;
+        }
+    }
+
+    /// 117, $C001 to $C003.
+    fn count_117(&mut self, which: u16, data: u8)
+        ensures sem { self.new ≡ specs.counted_count_117 self.old which «data» }
+    {
+        if which == 1 {
+            self.regs[5] = data;
+        } else if which == 2 {
+            self.line = false;
+        } else if which == 3 {
+            self.count = self.byte(5) as u16;
+            self.on = true;
+        }
+    }
+
+    /// 117. UNPINNED: that the chip decodes the four lowest address bits and no others below A12;
+    /// its page only says that $A008 to $A00F do nothing.
+    fn write_117(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.counted_write_117 self.old addr «data» }
+    {
+        let which = addr & 0x000F;
+        match addr & 0xF000 {
+            0x8000 => if which < 3 { self.regs[which as usize] = data; },
+            0xA000 => if which < 8 { self.banks[which as usize] = data; },
+            0xC000 => self.count_117(which, data),
+            0xD000 => if which == 0 { self.regs[3] = data; },
+            0xE000 => if which == 0 {
+                self.regs[4] = data;
+                self.line = false;
+            },
+            _ => {}
+        }
+    }
+
+    /// 168: a bit that goes from 1 to 0 takes the protection off the RAM with the battery.
+    /// All known boards look at D2.
+    fn write_168(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.counted_write_168 self.old addr «data» }
+    {
+        if addr >= 0xC000 {
+            if (data & 0x04) != 0 {
+                self.regs[2] = 1;
+                self.count = 0;
+            } else {
+                if self.byte(2) != 0 {
+                    self.regs[1] = 1;
+                }
+                self.regs[2] = 0;
+            }
+        } else if addr >= 0x8000 {
+            self.regs[0] = data;
+        }
+    }
+
+    /// 359 and 540: whether the interrupt can come. UNPINNED: that off also acknowledges it, as on
+    /// an MMC3; the page doesn't say what does.
+    fn enable_359(&mut self, on: bool)
+        ensures sem { self.new ≡ specs.counted_enable_359 self.old on }
+    {
+        self.switch(on);
+        self.mmc3.irq_enabled = on && self.has(8, 0x02);
+        if !on {
+            self.mmc3.irq_pending = false;
+        }
+    }
+
+    /// 359 and 540, $C000 and $C001: the counter of CPU cycles, or an MMC3's reload and latch.
+    fn load_359(&mut self, high: bool, data: u8)
+        ensures sem { self.new ≡ specs.counted_load_359 self.old high «data» }
+    {
+        if !self.has(8, 0x02) {
+            self.set_count(high, data);
+        } else if high {
+            self.mmc3.irq_latch = data;
+        } else {
+            self.mmc3.irq_counter = 0;
+            self.mmc3.irq_reload = true;
+        }
+    }
+
+    /// 359 and 540, $C000 to $C003.
+    fn count_359(&mut self, which: u16, data: u8)
+        ensures sem { self.new ≡ specs.counted_count_359 self.old which «data» }
+    {
+        let by_itself = self.has(8, 0x04);
+        if which < 2 {
+            self.load_359(which == 1, data);
+            if by_itself {
+                self.enable_359(which == 1);
+            }
+        } else if which == 2 {
+            self.regs[8] = data;
+            self.enable_359((data & 0x01) != 0);
+        } else if !by_itself {
+            self.enable_359((data & 0x01) != 0);
+        }
+    }
+
+    fn write_359(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.counted_write_359 self.old addr «data» }
+    {
+        let which = addr & 0x0003;
+        match addr & 0xF000 {
+            0x8000 => self.regs[which as usize] = data,
+            0x9000 => self.regs[4 + which as usize] = data,
+            0xA000 => self.banks[which as usize] = data,
+            0xB000 => self.banks[4 + which as usize] = data,
+            0xC000 => self.count_359(which, data),
+            _ => {}
+        }
+    }
+
+    /// 526. One of $800D and $800F clears the counter and the other acknowledges, and the page
+    /// doesn't know which. The line is a bit of the counter, so that either does both here.
+    fn write_526(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.counted_write_526 self.old addr «data» }
+    {
+        let which = addr & 0x000F;
+        if addr >= 0x8000 {
+            if which < 8 {
+                self.banks[which as usize] = data;
+            } else if which < 12 {
+                self.regs[(which - 8) as usize] = data;
+            } else if which == 13 || which == 15 {
+                self.count = 0;
+            }
+        }
+    }
+
+    fn write_regs(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.counted_cpu_write_board self.old addr «data» }
+    {
+        match self.kind {
+            CountedKind::M83 | CountedKind::M264 => self.write_cony(addr, data),
+            CountedKind::M91 => self.write_91(addr, data),
+            CountedKind::M117 => self.write_117(addr, data),
+            CountedKind::M168 => self.write_168(addr, data),
+            CountedKind::M359 | CountedKind::M540 => self.write_359(addr, data),
+            CountedKind::M471 => if addr >= 0x8000 {
+                self.regs[0] = (addr & 0x0001) as u8;
+                self.line = false;
+            },
+            CountedKind::M526 => self.write_526(addr, data),
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.counted_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.counted_write_ram self.old prg_ram.old addr «data» }
+    {
+        self.write_ram(prg_ram, addr, data);
+        self.write_regs(addr, data);
+    }
+
+    // ---- The counters ----
+
+    /// Cony's: up or down to 0, where it stops and interrupts.
+    fn step_cony(&mut self)
+        ensures sem { self.new ≡ specs.counted_step_cony self.old }
+    {
+        if self.on && self.count != 0 {
+            self.count = if self.has(1, 0x40) { self.count.wrapping_sub(1) } else { self.count.wrapping_add(1) };
+            if self.count == 0 {
+                self.on = false;
+                self.line = true;
+            }
+        }
+    }
+
+    /// 91 submapper 1: five down for every four CPU cycles. UNPINNED: that the interrupt comes as
+    /// the counter passes 0, and that it then goes on from $FFFF.
+    fn step_91(&mut self)
+        ensures sem { self.new ≡ specs.counted_step_91 self.old }
+    {
+        if self.on {
+            self.step = self.step.wrapping_add(1) & 0x03;
+            if self.step == 0 {
+                self.line = self.line || self.count < 5;
+                self.count = self.count.wrapping_sub(5);
+            }
+        }
+    }
+
+    /// 91 submapper 0: 64 rises of the PPU's A12, eight of them to a scanline. UNPINNED: that the
+    /// counter then stops until the next start.
+    fn rise_91(&mut self)
+        ensures sem { self.new ≡ specs.counted_rise_91 self.old }
+    {
+        if self.on {
+            self.count = self.count.wrapping_add(1);
+            if self.count == 64 {
+                self.on = false;
+                self.line = true;
+            }
+        }
+    }
+
+    /// 117, 359 and 540: down to 0, where it stays.
+    fn step_down(&mut self)
+        ensures sem { self.new ≡ specs.counted_step_down self.old }
+    {
+        if self.on && self.count != 0 {
+            self.count = self.count.wrapping_sub(1);
+            if self.count == 0 {
+                self.line = true;
+            }
+        }
+    }
+
+    /// 168 and 526: a binary counter of which one bit is the line.
+    fn step_up(&mut self, mask: u16)
+        ensures sem { self.new ≡ specs.counted_step_up self.old mask }
+    {
+        self.count = self.count.wrapping_add(1) & mask;
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.counted_cpu_clock self.old }
+    {
+        self.mmc3.cpu_clock();
+        match self.kind {
+            CountedKind::M83 | CountedKind::M264 => if self.byte(6) == 0 { self.step_cony(); },
+            CountedKind::M91 => if self.byte(15) == 1 { self.step_91(); },
+            CountedKind::M168 => if self.byte(2) == 0 { self.step_up(0x0FFF); },
+            CountedKind::M359 | CountedKind::M540 => if !self.has(8, 0x02) { self.step_down(); },
+            CountedKind::M526 => self.step_up(0x1FFF),
+            _ => {}
+        }
+    }
+
+    /// UNPINNED: that any bit of $8318 has Cony's chip count A12, since games write $00 or $FF;
+    /// and that 117 filters A12 as an MMC3 does, since its page only speaks of scanlines.
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.counted_ppu_addr self.old addr }
+    {
+        let high = (addr & 0x1000) != 0;
+        let last = self.mmc3.a12_last;
+        let rise = high && !last;
+        let line_over = rise && self.mmc3.a12_low_cycles >= LOW_ENOUGH;
+        self.mmc3.ppu_addr(addr);
+        match self.kind {
+            CountedKind::M83 | CountedKind::M264 => if rise && self.byte(6) != 0 { self.step_cony(); },
+            CountedKind::M91 => if rise && self.byte(15) != 1 { self.rise_91(); },
+            CountedKind::M117 => if line_over && self.has(4, 0x01) { self.step_down(); },
+            CountedKind::M471 => if !high && last { self.line = true; },
+            _ => {}
+        }
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.counted_irq self.now }
+    {
+        match self.kind {
+            CountedKind::M168 => (self.count & 0x0400) != 0,
+            CountedKind::M526 => (self.count & 0x1000) != 0,
+            _ => self.line || self.mmc3.irq(),
+        }
+    }
+}
