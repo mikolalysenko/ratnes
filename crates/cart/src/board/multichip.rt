@@ -1,0 +1,396 @@
+//! Boards with several of the common chips in one: an MMC1, an MMC3 and a VRC2 or VRC4, of which
+//! one at a time has the ROM. Each keeps its registers while another is in its place.
+//! `multichip_write.rt` has the registers, this file what they select.
+//!
+//! - https://www.nesdev.org/wiki/INES_Mapper_014 (SL-1632: MMC3 and VRC2)
+//! - https://www.nesdev.org/wiki/INES_Mapper_116 (SOMARI-P: MMC1, MMC3 and VRC2)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_351 (Techline XB: MMC1, MMC3 and VRC4)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_556 (JY-215: MMC3 and VRC4)
+#![dialect(Rust)]
+
+use super::mmc1::Mmc1;
+use super::mmc3::Mmc3;
+use super::mmc3multi::own_page;
+use super::vrc24::Vrc24;
+use super::{Arrangement, bank_offset, read_chr, write_chr};
+
+const PRG_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MultiChipKind {
+    M14,
+    M116,
+    M351,
+    M556,
+}
+
+/// The chip that has the ROM.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Chip {
+    Mmc1,
+    Mmc3,
+    Vrc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MultiChip {
+    pub kind: MultiChipKind,
+    pub mmc1: Mmc1,
+    pub mmc3: Mmc3,
+    /// The VRC2 of 14 and 116, or the VRC4 of 351 and 556.
+    pub vrc: Vrc24,
+    /// What each board keeps beside its chips; `multichip_write.rt` says which is which.
+    pub regs: [u8; 8],
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn multichip_kind(mapper: u16) -> Option<MultiChipKind>
+    ensures sem { result ≡ specs.multichip_kind mapper }
+{
+    match mapper {
+        14 => Some(MultiChipKind::M14),
+        116 => Some(MultiChipKind::M116),
+        351 => Some(MultiChipKind::M351),
+        556 => Some(MultiChipKind::M556),
+        _ => None,
+    }
+}
+
+/// 116's VRC2 starts with ones in its CHR registers, which one of its games needs. The VRC2 of 14
+/// is the same chip.
+fn first_vrc(kind: MultiChipKind) -> Vrc24
+    ensures sem { result ≡ specs.multichip_first_vrc kind }
+{
+    match kind {
+        MultiChipKind::M14 | MultiChipKind::M116 => {
+            let mut vrc = Vrc24::new(23, true, 3);
+            vrc.chr_lo = [15, 15, 15, 15, 15, 15, 15, 15];
+            vrc.chr_hi = [15, 15, 15, 15, 15, 15, 15, 15];
+            vrc
+        }
+        _ => Vrc24::new(23, true, 2),
+    }
+}
+
+impl MultiChip {
+    /// All but 556 start with the MMC3 in place: the pages of 116 and 351 say so. UNPINNED: that
+    /// 14 does, and that 556 starts like the board of mapper 45, with all of the CHR lines.
+    pub fn new(kind: MultiChipKind, submapper: u8) -> MultiChip
+        ensures sem { result ≡ specs.multichip_new kind submapper }
+    {
+        let first = match kind { MultiChipKind::M14 => 2, MultiChipKind::M116 => 1, _ => 0 };
+        let third = match kind { MultiChipKind::M556 => 0x0F, _ => 0 };
+        MultiChip {
+            kind,
+            mmc1: Mmc1::new(),
+            mmc3: Mmc3::new(),
+            vrc: first_vrc(kind),
+            regs: [first, 0, third, 0, 0, 0, 0, submapper],
+        }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 8 }
+        ensures sem { result ≡ specs.multichip_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+        requires inside { index < 8 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.multichip_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    pub fn has(&self, index: usize, mask: u8) -> bool
+        requires inside { index < 8 }
+        ensures sem { result ≡ specs.multichip_has self.now index mask }
+    {
+        (self.byte(index) & mask) != 0
+    }
+
+    /// 116 with submapper 3 is a multicart that goes on to its next game at a reset.
+    pub fn by_reset(&self) -> bool
+        ensures sem { result ≡ specs.multichip_by_reset self.now }
+    {
+        match self.kind {
+            MultiChipKind::M116 => self.byte(7) == 3,
+            _ => false,
+        }
+    }
+
+    pub fn chip(&self) -> Chip
+        ensures sem { result ≡ specs.multichip_chip self.now }
+    {
+        let mode = self.byte(0) & 0x03;
+        match self.kind {
+            MultiChipKind::M14 => if self.has(0, 0x02) { Chip::Mmc3 } else { Chip::Vrc },
+            MultiChipKind::M116 => {
+                if mode == 0 { Chip::Vrc } else if mode == 1 { Chip::Mmc3 } else { Chip::Mmc1 }
+            }
+            MultiChipKind::M351 => {
+                if mode == 2 { Chip::Mmc1 } else if mode == 3 { Chip::Vrc } else { Chip::Mmc3 }
+            }
+            MultiChipKind::M556 => if self.has(2, 0x80) { Chip::Vrc } else { Chip::Mmc3 },
+        }
+    }
+
+    // ---- PRG ROM ----
+
+    /// The 16 KiB page that the MMC1 asks for. The Huang-2, submapper 2 of 116, has one line less
+    /// in its register: the lowest bit is A13, which the CPU gives.
+    fn half_mmc1(&self, half: usize) -> usize
+        requires inside { half < 2 }
+        ensures small { result < 16 }
+        ensures sem { result ≡ specs.multichip_half_mmc1 self.now half }
+    {
+        let bank = (self.mmc1.prg_bank as usize) & 0x0F;
+        let narrow = match self.kind { MultiChipKind::M116 => self.byte(7) == 2, _ => false };
+        let page = if narrow { bank >> 1 } else { bank };
+        match (self.mmc1.control >> 2) & 0x03 {
+            2 => if half == 0 { 0 } else { page },
+            3 => if half == 0 { page } else { 15 },
+            _ => (page & 0x0E) + half,
+        }
+    }
+
+    /// The page that the VRC asks for, whose last two are 30 and 31 whatever the ROM.
+    fn page_vrc(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures small { result < 32 }
+        ensures sem { result ≡ specs.multichip_page_vrc self.now slot }
+    {
+        if slot == 1 {
+            (self.vrc.prg_bank1 as usize) & 0x1F
+        } else if slot == 3 {
+            31
+        } else if (slot == 2) == self.vrc.prg_swap {
+            (self.vrc.prg_bank0 as usize) & 0x1F
+        } else {
+            30
+        }
+    }
+
+    /// The 8 KiB page that the chip in place asks for.
+    fn asks_prg(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.multichip_asks_prg self.now slot }
+    {
+        match self.chip() {
+            Chip::Mmc1 => self.half_mmc1(slot >> 1) * 2 + (slot & 0x01),
+            Chip::Mmc3 => own_page(&self.mmc3, slot),
+            Chip::Vrc => self.page_vrc(slot),
+        }
+    }
+
+    /// The first of 116's five games on one board has 256 KiB of PRG and of CHR, the others half.
+    fn prg_116(&self, asked: usize) -> usize
+        ensures sem { result ≡ specs.multichip_prg_116 self.now asked }
+    {
+        let game = self.reg(1);
+        if !self.by_reset() {
+            asked
+        } else if game == 0 {
+            asked & 0x1F
+        } else {
+            (game + 1) * 16 + (asked & 0x0F)
+        }
+    }
+
+    /// 351: an outer bank of 16 KiB pages, beside the chip's 32 or 16 pages of 8 KiB, or games
+    /// of 32, 16 or 8 KiB without a chip. UNPINNED: that a game's own pages take the place of the
+    /// outer bank's low lines, and that a game of 8 KiB is the first half of its 16 KiB.
+    fn prg_351(&self, asked: usize, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.multichip_prg_351 self.now asked slot }
+    {
+        let outer = (self.reg(1) >> 2) * 2;
+        if self.has(2, 0x10) {
+            if self.has(2, 0x08) {
+                outer
+            } else if self.has(2, 0x04) {
+                outer + (slot & 0x01)
+            } else {
+                (outer & 0x7C) + slot
+            }
+        } else if self.has(2, 0x04) {
+            (outer & 0x70) + (asked & 0x0F)
+        } else {
+            (outer & 0x60) + (asked & 0x1F)
+        }
+    }
+
+    fn prg_556(&self, asked: usize) -> usize
+        ensures sem { result ≡ specs.multichip_prg_556 self.now asked }
+    {
+        let inner = (self.reg(3) & 0x3F) ^ 0x3F;
+        (asked & inner) | (self.reg(1) + (self.reg(2) & 0x40) * 4)
+    }
+
+    /// The 8 KiB page of PRG ROM in one of the four windows from $8000 on.
+    pub fn prg_page(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.multichip_prg_page self.now slot }
+    {
+        let asked = self.asks_prg(slot);
+        match self.kind {
+            MultiChipKind::M14 => asked,
+            MultiChipKind::M116 => self.prg_116(asked),
+            MultiChipKind::M351 => self.prg_351(asked, slot),
+            MultiChipKind::M556 => self.prg_556(asked),
+        }
+    }
+
+    /// 351: whether the game's tiles are RAM, and the CHR ROM continues the PRG ROM.
+    pub fn joined(&self) -> bool
+        ensures sem { result ≡ specs.multichip_joined self.now }
+    {
+        match self.kind {
+            MultiChipKind::M351 => self.has(2, 0x01),
+            _ => false,
+        }
+    }
+
+    pub fn read_rom(&self, prg: &[u8], chr: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.multichip_read_rom self.now prg.now chr.now addr }
+    {
+        let page = self.prg_page(((addr as usize) >> 13) & 0x03);
+        let first = prg.len() / PRG_8K;
+        if self.joined() && page >= first && !chr.is_empty() {
+            Some(chr[bank_offset(chr.len(), PRG_8K, page - first, addr)])
+        } else if !prg.is_empty() {
+            Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)])
+        } else {
+            None
+        }
+    }
+
+    // ---- CHR ----
+
+    /// The 1 KiB page that the MMC1 asks for, from its five lines of 4 KiB.
+    fn chr_mmc1(&self, addr: u16) -> usize
+        ensures small { result < 128 }
+        ensures sem { result ≡ specs.multichip_chr_mmc1 self.now addr }
+    {
+        let first = (self.mmc1.chr_bank0 as usize) & 0x1F;
+        let second = (self.mmc1.chr_bank1 as usize) & 0x1F;
+        let half = ((addr as usize) >> 12) & 0x01;
+        let page = if (self.mmc1.control & 0x10) == 0 {
+            (first & 0x1E) + half
+        } else if half == 0 {
+            first
+        } else {
+            second
+        };
+        page * 4 + (((addr as usize) >> 10) & 0x03)
+    }
+
+    /// The 1 KiB page that the chip in place asks for.
+    fn asks_chr(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.multichip_asks_chr self.now addr }
+    {
+        match self.chip() {
+            Chip::Mmc1 => self.chr_mmc1(addr),
+            Chip::Mmc3 => self.mmc3.chr_bank(addr),
+            Chip::Vrc => self.vrc.chr_bank(addr),
+        }
+    }
+
+    /// 14: CHR A18 for each of three parts of the pattern tables.
+    fn chr_14(&self, asked: usize, addr: u16) -> usize
+        ensures sem { result ≡ specs.multichip_chr_14 self.now asked addr }
+    {
+        let part = ((addr as usize) >> 11) & 0x03;
+        let high = if part < 2 { self.has(0, 0x08) } else if part == 2 { self.has(0, 0x20) } else { self.has(0, 0x80) };
+        (if high { 256 } else { 0 }) + (asked & 0xFF)
+    }
+
+    /// UNPINNED: that the bit for CHR A18 is not for the games of submapper 3, which have no
+    /// second 256 KiB.
+    fn chr_116(&self, asked: usize) -> usize
+        ensures sem { result ≡ specs.multichip_chr_116 self.now asked }
+    {
+        let game = self.reg(1);
+        if !self.by_reset() {
+            (self.reg(0) & 0x04) * 64 + (asked & 0xFF)
+        } else if game == 0 {
+            asked & 0xFF
+        } else {
+            (game + 1) * 128 + (asked & 0x7F)
+        }
+    }
+
+    /// UNPINNED: that a game of 8 KiB has them without the chip's banks.
+    fn chr_351(&self, asked: usize, addr: u16) -> usize
+        ensures sem { result ≡ specs.multichip_chr_351 self.now asked addr }
+    {
+        let outer = (self.reg(0) >> 2) * 8;
+        if self.has(2, 0x40) {
+            outer + (((addr as usize) >> 10) & 0x07)
+        } else if self.has(2, 0x20) {
+            (outer & 0x180) + (asked & 0x7F)
+        } else if self.has(2, 0x10) {
+            (outer & 0x1E0) + (asked & 0x1F)
+        } else {
+            (outer & 0x100) + (asked & 0xFF)
+        }
+    }
+
+    fn chr_556(&self, asked: usize) -> usize
+        ensures sem { result ≡ specs.multichip_chr_556 self.now asked }
+    {
+        let count = self.reg(2) & 0x0F;
+        let inner = if count >= 8 { 0xFF >> (15 - count) } else { 0 };
+        let outer = self.reg(0) + (self.reg(2) & 0x30) * 16 + (self.reg(1) & 0x80) * 8 + (self.reg(2) & 0x40) * 32;
+        (asked & inner) | outer
+    }
+
+    /// The 1 KiB page of CHR at `addr`.
+    pub fn chr_page(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.multichip_chr_page self.now addr }
+    {
+        let asked = self.asks_chr(addr);
+        match self.kind {
+            MultiChipKind::M14 => self.chr_14(asked, addr),
+            MultiChipKind::M116 => self.chr_116(asked),
+            MultiChipKind::M351 => self.chr_351(asked, addr),
+            MultiChipKind::M556 => self.chr_556(asked),
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.multichip_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        if self.joined() {
+            read_chr(&[], chr_ram, CHR_1K, self.chr_page(addr), addr)
+        } else {
+            read_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr)
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.multichip_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        if self.joined() {
+            write_chr(&[], chr_ram, CHR_1K, self.chr_page(addr), addr, data);
+        } else {
+            write_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr, data);
+        }
+    }
+
+    /// The nametables follow the chip in place. For 14 the wiki quotes an emulator whose MMC3
+    /// has no say in them.
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.multichip_arrangement self.now }
+    {
+        match self.chip() {
+            Chip::Mmc1 => self.mmc1.arrangement(),
+            Chip::Mmc3 => self.mmc3.arrangement(),
+            Chip::Vrc => self.vrc.arrangement(),
+        }
+    }
+}
