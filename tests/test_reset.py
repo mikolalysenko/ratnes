@@ -27,6 +27,15 @@ def nmi_count_rom():
     return ines(prg)
 
 
+def flag_log_rom():
+    """Every start writes bit 7 of its first read of $2002 to $20 plus the number of the start."""
+    prg = bytearray(b"\xEA" * 16384)
+    code = b"\x78\xE6\x10\xA6\x10\xAD\x02\x20\x29\x80\x95\x20\x4C\x0C\xC0"
+    prg[:len(code)] = code
+    prg[0x3FFA:0x4000] = bytes([0x0C, 0xC0, 0x00, 0xC0, 0x0C, 0xC0])
+    return ines(prg)
+
+
 def outer_bank_rom():
     """Mapper 37. Every start writes the 8 KiB page seen at $E000 to $20 plus the number of the
     start, then asks for the last game."""
@@ -93,6 +102,13 @@ class ResetTests(unittest.TestCase):
         path = self.rom(nmi_count_rom())
         self.assertEqual(self.reset_reply(path, 5)[2], "00")
         self.assertEqual(self.reset_reply(path, 5, "--reset-wiring", "ignored")[2], "0B")
+
+    def test_vblank_flag_survives(self):
+        # "The VBL flag (PPUSTATUS bit 7) is random at power, and unchanged by reset." The reset here
+        # falls just after the flag has risen, and the first read of the game's second start sees it.
+        path = self.rom(flag_log_rom())
+        for options in ((), ("--reset-wiring", "ignored")):
+            self.assertEqual(self.reset_reply(path, 5, *options, peek="0021 2")[2], "0080", options)
 
     def test_lockout_chip_resets_mapper_37(self):
         # "if this multicart is used in a console without a functioning lockout chip, only a full
