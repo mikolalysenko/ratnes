@@ -1,0 +1,139 @@
+//! Which bytes of RAM the next instruction of a state may write. There are at
+//! most two, and they are known when the stack pointer or the index is.
+//! See specs/TypedSpot.antt.
+#![dialect(Rust)]
+
+use crate::abs::{AbsByte, AbsState};
+use crate::state::prg_read;
+use crate::typed_step::CELLS;
+use crate::{abs_step, decode, pot};
+
+ghost { from std.Option use some };
+
+/// Two bytes of RAM. A number from 2048 on stands for none.
+#[derive(Copy, Clone)]
+pub(crate) struct Spots {
+    pub x: u16,
+    pub y: u16,
+}
+
+// The byte of RAM behind an address, through its mirrors.
+fn cell_of(a: u16) -> u16
+    ensures sem { a < 8192 → result ≡ a % 2048 }
+{
+    if a < 0x2000 { a % 2048 } else { CELLS }
+}
+
+fn direct(prg: &[u8], n: &AbsState, mode: u8) -> u16
+    requires non_empty { 0 < length prg.now }
+    requires pc {
+        (n.now.regs.pc_known ≡ true) × (32768 ≤ n.now.regs.pc) × (n.now.regs.pc ≤ 65533)
+    }
+    requires kind { (mode ≡ 3) ⊎ (mode ≡ 4) ⊎ (mode ≡ 11) ⊎ (mode ≡ 12) }
+    ensures sem { specs.typed_spot.Spares prg.now n.now mode result result }
+{
+    let lo = prg_read(prg, n.regs.pc + 1);
+    let hi = prg_read(prg, n.regs.pc + 2);
+    if mode == decode::MODE_ZP_W || mode == decode::MODE_ZP_RMW { return lo as u16; }
+    cell_of((lo as u16) + 256 * (hi as u16))
+}
+
+fn stack(n: &AbsState, mode: u8) -> Option<Spots>
+    requires kind { (mode ≡ 28) ⊎ (mode ≡ 31) }
+    ensures sem {
+        (z : types.typed_spot-Spots) → result ≡ some z →
+        (prg : List ℕ) → specs.typed_spot.Spares prg n.now mode z.x z.y
+    }
+{
+    if !n.regs.s.is_exact() { return None; }
+    let s = n.regs.s.val as u16;
+    if s < 2 { return None; }
+    let y = if mode == decode::MODE_JSR { 255 + s } else { CELLS };
+    Some(Spots { x: 256 + s, y })
+}
+
+// The one address that a base and an index give, when all bytes are known.
+fn sum(lo: AbsByte, hi: AbsByte, idx: AbsByte, zp: bool) -> Option<u16>
+    ensures sem {
+        (x : ℕ) → result ≡ some x → (c : ℕ) → c < 2048 → (c ≡ x → ⊥) →
+        (l h i : ℕ) → specs.byte_in_abs lo l → specs.byte_in_abs hi h → specs.byte_in_abs idx i →
+        let v = l + 256 * h + i in
+        (zp ≡ true → v % 256 ≡ c → ⊥)
+        × (zp ≡ false → v % 65536 < 8192 → v % 2048 ≡ c → ⊥)
+    }
+{
+    if !lo.is_exact() || !hi.is_exact() || !idx.is_exact() { return None; }
+    let v = (lo.val as u32) + 256 * (hi.val as u32) + (idx.val as u32);
+    if zp { return Some((v % 256) as u16); }
+    Some(cell_of((v % 65536) as u16))
+}
+
+// https://www.nesdev.org/wiki/CPU_addressing_modes
+// Both writes of an instruction that changes a byte in place go to one
+// address. An indirect operand with index X is left to the general check.
+fn indexed(prg: &[u8], n: &AbsState, mode: u8) -> Option<u16>
+    requires non_empty { 0 < length prg.now }
+    requires pc { n.now.regs.pc_known ≡ true }
+    ensures sem {
+        (x : ℕ) → result ≡ some x → specs.typed_spot.Spares prg.now n.now mode x x
+    }
+{
+    let pc = n.regs.pc;
+    let Some(b1) = abs_step::read_exact_code(prg, n, pc.wrapping_add(1)) else { return None };
+    if mode == decode::MODE_ZPX_W || mode == decode::MODE_ZPX_RMW {
+        return sum(AbsByte::exact(b1), AbsByte::exact(0), n.regs.x, true);
+    }
+    if mode == decode::MODE_ZPY_W {
+        return sum(AbsByte::exact(b1), AbsByte::exact(0), n.regs.y, true);
+    }
+    if mode == decode::MODE_IZY_W || mode == decode::MODE_IZY_RMW {
+        let l = n.ram_at(b1 as u16);
+        let h = n.ram_at(b1.wrapping_add(1) as u16);
+        return sum(l, h, n.regs.y, false);
+    }
+    let Some(b2) = abs_step::read_exact_code(prg, n, pc.wrapping_add(2)) else { return None };
+    if mode == decode::MODE_ABX_W || mode == decode::MODE_ABX_RMW {
+        return sum(AbsByte::exact(b1), AbsByte::exact(b2), n.regs.x, false);
+    }
+    if mode == decode::MODE_ABY_W || mode == decode::MODE_ABY_RMW {
+        return sum(AbsByte::exact(b1), AbsByte::exact(b2), n.regs.y, false);
+    }
+    None
+}
+
+fn by_mode(prg: &[u8], n: &AbsState, mode: u8) -> Option<Spots>
+    requires non_empty { 0 < length prg.now }
+    requires pc {
+        (n.now.regs.pc_known ≡ true) × (32768 ≤ n.now.regs.pc) × (n.now.regs.pc ≤ 65533)
+    }
+    ensures sem {
+        (z : types.typed_spot-Spots) → result ≡ some z →
+        specs.typed_spot.Spares prg.now n.now mode z.x z.y
+    }
+{
+    if pot::wt_is_read_only_mode(mode) { return Some(Spots { x: CELLS, y: CELLS }); }
+    if mode == decode::MODE_JSR || mode == decode::MODE_PUSH { return stack(n, mode); }
+    if mode == decode::MODE_ZP_W || mode == decode::MODE_ZP_RMW
+        || mode == decode::MODE_ABS_W || mode == decode::MODE_ABS_RMW
+    {
+        let x = direct(prg, n, mode);
+        return Some(Spots { x, y: x });
+    }
+    let Some(x) = indexed(prg, n, mode) else { return None };
+    Some(Spots { x, y: x })
+}
+
+pub(crate) fn spots(prg: &[u8], n: &AbsState) -> Option<Spots>
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        (z : types.typed_spot-Spots) → result ≡ some z →
+        (s u : specs.LState) (pads : specs.Pads) → specs.StateInAbs n.now s →
+        specs.StepInstr prg.now s pads u → specs.typed_spot.Only z.x z.y s u
+    }
+{
+    if !n.regs.pc_known || n.regs.pc < 0x8000 || n.regs.pc > 0xFFFD { return None; }
+    let opcode = prg_read(prg, n.regs.pc);
+    if opcode == 0x00 { return None; }
+    let Some((mode, _)) = decode::decode_official(opcode) else { return None };
+    by_mode(prg, n, mode)
+}
