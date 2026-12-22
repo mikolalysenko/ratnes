@@ -1,6 +1,6 @@
 """Tests for the experimental boards with a register for each bank (`crates/cart/src/board/exp_lone.rt`).
 
-What 84 and 100 select is on their wiki pages, from emulators that no longer exist, and what the Study Box
+What 84 and 100 select is on their wiki pages, from emulators that no longer exist, 171 is as Mesen has it, and what the Study Box
 has is on its own page: https://www.nesdev.org/wiki/INES_Mapper_084,
 https://www.nesdev.org/wiki/INES_Mapper_100 and https://www.nesdev.org/wiki/Fukutake_Study_Box. 413 is what
 FCEUmm does, whose libretro core showed the same banks as ratnes in 28 images of random writes.
@@ -15,7 +15,7 @@ from test_board_exp_mmc3 import CHR, PRG, READ_CHR, READ_PRG
 # A ROM of speech whose bytes tell where they come from.
 SPEECH = bytes((n * 37 + (n >> 8)) & 0xFF for n in range(4096))
 # RAM at $6000 for the first two; the Study Box's two chips of 32 KiB, and its CHR RAM.
-MORE = {84: {"prg_ram_shift": 7}, 100: {"prg_ram_shift": 7}, 186: {"prg_ram_shift": 10, "chr_ram_shift": 7},
+MORE = {84: {"prg_ram_shift": 7}, 100: {"prg_ram_shift": 7}, 171: {}, 186: {"prg_ram_shift": 10, "chr_ram_shift": 7},
         413: {"misc": SPEECH}}
 
 
@@ -82,6 +82,14 @@ class ExpLoneTests(BoardCase):
             with self.subTest(mapper=mapper):
                 self.assertEqual(self.run_cmds(image(mapper), writes(setup) + rise * 3 + writes(off) + ["irq"] + rise * 3),
                                  list("001" "0" "000"))
+
+    def test_171(self):
+        self.assertEqual(self.prg(171, "F000=05 F080=06 8000=07"), "00 01 02 03")
+        for text, wanted in (("", "000 001 002 003 000 001 002 003"), ("F000=05 F080=09", "014 015 016 017 024 025 026 027"),
+                             ("FF7F=05 FFFF=09", "014 015 016 017 024 025 026 027"),
+                             ("E000=05 E080=09 8000=05 A080=07", "000 001 002 003 000 001 002 003")):
+            self.assertEqual(self.chr(171, text), wanted, text)
+        self.assertEqual([self.tables(171, "F000=01", mirroring=n) for n in (0, 1)], ["2244", "3434"])
 
     def test_186_banks(self):
         reads = ["r 8100", "r A100", "r C100", "r E100"]

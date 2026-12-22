@@ -1309,6 +1309,7 @@ the MMC3s. *Lines* are the CPU's for the chip's A0 and A1; where there are two, 
 |---|---|---|
 | 84 | PC-SMB2J, a cartridge that the emulator fwNES ran | [The wiki's page](https://www.nesdev.org/wiki/INES_Mapper_084), whose registers were found by running images in fwNES |
 | 100 | Games changed to run in the emulator Nesticle, whose MMC3 has a register for each bank | [The wiki's page](https://www.nesdev.org/wiki/INES_Mapper_100) |
+| 171 | Kaiser KS-7058, as other emulators have it | Mesen |
 | 186 | [Study Box](https://www.nesdev.org/wiki/Fukutake_Study_Box), a tape drive for lessons | The registers and memories from that page; what they answer without a tape from Mesen and FCEUmm |
 | 413 | Super Russian Roulette | FCEUmm |
 | 636 | A cartridge with a speech chip | FCEUmm |
@@ -1317,6 +1318,9 @@ the MMC3s. *Lines* are the CPU's for the chip's A0 and A1; where there are two, 
   1 for horizontal is a guess. It has interrupts by `$C002`, `$C003` and `$E000`, but the page doesn't know how they count, so there are none here.
 - 100: on an MMC3 bits 6 and 7 of `$8000` turn all banks round. Here they only say where the next write of `$8001` goes, so that all eight
   pages of CHR and three of PRG can be chosen. The rest is an MMC3, and the image's trainer is at `$7000`.
+- 171 has two 4 KiB banks of CHR, written at `$F000` and `$F080` of the addresses that `$F080` masks. [The wiki](https://www.nesdev.org/wiki/INES_Mapper_171)
+  has since given the number to a computer (which isn't here), calls the KS-7058 a clone of the MMC1 (submapper 7 of mapper 1) and has a
+  copy of it with two plain registers as 122. An image with the old number runs in other emulators with these two registers.
 - 186 has 32 KiB of RAM by bits 6 and 7 of `$4200` at `$6000-$7FFF`, 16 KiB by bits 0 and 1 at `$5000-$5FFF`, whose first page is at `$4400-$4FFF`
   too, 16 KiB of ROM by `$4201` at `$8000`, and four nametables. **There is no tape**: no byte comes, nothing interrupts, and the drive
   takes every bit of a command and does nothing. An image of the machine's own ROM is all that can run.
@@ -1330,7 +1334,7 @@ the MMC3s. *Lines* are the CPU's for the chip's A0 and A1; where there are two, 
   which lets its line go high when it has nothing to say; FCEUmm's holds it low until it is first asked. Nobody knows what the speech chip does.
 - FCEUmm's core and `ratnes` showed the same banks in 20 images of random writes for 636 and 28 for 413, and in 12 for 186, but for what is on the
   Study Box's page and not in FCEUmm: the RAM at `$5000` and the four nametables. No emulator at hand runs 84 or 100.
-  `tests/test_board_exp_lone.py` and `tests/test_board_fcg.py` check all five.
+  `tests/test_board_exp_lone.py` and `tests/test_board_fcg.py` check all six.
 
 ## Resets
 
