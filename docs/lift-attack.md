@@ -201,7 +201,10 @@ sets are saved in the private folder):
    room; expanded by another 167.8M steps in Round 3), the highest first-buffer offset observed
    was **52 bytes** (12 bytes below overflowing) at step 1,058 (seeded from 4313), and 42 bytes
    in the 1-1 bonus room (1715 at step 704). Zero overflows past 63 bytes were provoked in
-   World 1-1.
+   World 1-1 by those searches. **Corrected on 2026-12-22:** the first buffer does overflow in
+   World 1-1 with ordinary input. Two independent searches that aim for several score popups, a
+   timer tick and a block in the same few frames reached 66 to 72 bytes. The spill was gone
+   within a few frames and saved no time, but an invariant for World 1-1 has to allow it.
 5. **Control-flow impact (observation, not proof):** Across all 513.9M Round 1 steps, no
    display-buffer overflow reached past 4 bytes beyond the 35-byte second buffer (never
    reaching the vine counter, the metatile/block-bump offsets, the enemy dispatch selector, the
