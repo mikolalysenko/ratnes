@@ -1,0 +1,516 @@
+//! Checking the rows of one of several books over a shared table. A row shows
+//! the facts that its book owns for every successor, and may drop a successor
+//! that contradicts a fact of another book. The rest is as in typed_line.rt.
+//! See specs/TypedSide.antt and specs/TypedPlace.antt.
+#![dialect(Rust)]
+
+use crate::abs::{AbsState, TB_FALSE, TB_TRUE};
+use crate::cert::{self, GoalRec};
+use crate::cert_v3::Stage;
+use crate::fast;
+use crate::routine::{self, Seen};
+use crate::typed::{self, One, Pact, Row, Table};
+use crate::typed_law::{self, Own};
+use crate::typed_line::{self, Way, copy_ones, copy_twos};
+use crate::typed_spot::{self, Spots};
+use crate::typed_step::{self, BY_ROW, BY_STEP};
+use crate::{abs_step, typed_edge, typed_effect, typed_fast};
+
+ghost { from std.Option use some };
+ghost { from native.List use get_elem?, get_or };
+
+const BY_EDGE: u8 = 2;
+
+// More than any row's own part of the price.
+const FREE: u64 = 0xFFFF_FFFF;
+
+fn block_in(d: &AbsState, r: &AbsState, i: usize) -> bool
+    requires inside { i + 32 ≤ 2048 }
+    ensures sem { result ≡ true → specs.typed_place.Covers d.now r.now i (i + 32) }
+{
+    if typed_fast::alike(d, r, i) { return true; }
+    let mut j: usize = i;
+    while j < i + 32 {
+        let c = j as u16;
+        if !r.ram_at(c).subsumes(d.ram_at(c)) { return false; }
+        j += 1;
+    }
+    true
+}
+
+// Every state that d describes is one that r describes.
+fn covers(d: &AbsState, r: &AbsState) -> bool
+    ensures sem {
+        result ≡ true → (u : specs.LState) → specs.StateInAbs d.now u → specs.StateInAbs r.now u
+    }
+{
+    if !r.non_ram_subsumes(d) { return false; }
+    let mut i: usize = 0;
+    while i < 2048 {
+        if !block_in(d, r, i) { return false; }
+        i += 32;
+    }
+    true
+}
+
+// The facts fs hold after the case. Since row a the bytes that v does not
+// mark have changed at most as the list us says.
+fn facts_ok(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, v: &AbsState,
+    us: &[One], fs: &[One],
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true →
+        specs.typed_effect.FactsTo prg.now t.now a.now w.now d.now e.now how v.now us.now fs.now
+            (length fs.now)
+    }
+{
+    let mut i: usize = 0;
+    while i < fs.len() {
+        let f = fs[i];
+        if !typed_step::one_ok(prg, t, a, w, d, e, how, f.c, f.p)
+            && !typed_effect::blends(t, a, v, us, f.c, f.p)
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// What row r says by itself holds in the case.
+fn fits(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, v: &AbsState,
+    us: &[One], r: &Row,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u →
+        specs.typed_effect.Effect t.now v.now us.now s u → specs.typed_side.Bare t.now r.now u
+    }
+{
+    if !covers(d, &r.st) { return false; }
+    if !facts_ok(prg, t, a, w, d, e, how, v, us, &r.ones) { return false; }
+    typed_step::twos_ok(prg, t, a, w, d, e, how, &r.st, &r.twos)
+}
+
+fn among(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8,
+    v: &AbsState, us: &[One], rs: &[Row], cap: u64,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true →
+        specs.typed_place.Fitted prg.now t.now a.now w.now d.now e.now how v.now us.now rs.now cap
+    }
+{
+    let mut i: usize = 0;
+    while i < rs.len() {
+        let r = &rs[i];
+        if r.st.regs.pc == d.regs.pc && r.g as u64 <= cap && fits(prg, t, a, w, d, e, how, v, us, r) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// The same for a long list with an index by program counter.
+fn near(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8,
+    v: &AbsState, us: &[One], rs: &[Row], seen: &Seen, cap: u64,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true →
+        specs.typed_place.Fitted prg.now t.now a.now w.now d.now e.now how v.now us.now rs.now cap
+    }
+{
+    let mut j = routine::newest(seen, d);
+    while j > 0 && j <= rs.len() {
+        let r = &rs[j - 1];
+        if r.st.regs.pc == d.regs.pc && r.g as u64 <= cap && fits(prg, t, a, w, d, e, how, v, us, r) {
+            return true;
+        }
+        j = routine::prior(seen, j);
+    }
+    false
+}
+
+// One of the exits that a state outside the table may take.
+fn astray(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8,
+    v: &AbsState, us: &[One], rs: &[Row], cap: u64,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true →
+        specs.typed_place.Strayed prg.now t.now a.now w.now d.now e.now how v.now us.now rs.now cap
+    }
+{
+    let mut i: usize = 0;
+    while i < rs.len() {
+        let r = &rs[i];
+        if r.st.regs.pc == d.regs.pc && r.g as u64 <= cap && typed_law::stray(t, r)
+            && fits(prg, t, a, w, d, e, how, v, us, r)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// The successor d of row a goes on in this book. When the facts it owns do
+// not hold, only the first book can go on, at a stray exit.
+fn rests(
+    prg: &[u8], t: &Table, o: &Own, lead: bool, p: &Pact, ns: &[Row], seen: &Seen,
+    a: &Row, w: &AbsState, d: &AbsState, how: u8, kept: bool, cap: u64,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires good {
+        kept ≡ true → specs.typed_place.Renews prg.now t.now o.now a.now w.now d.now how
+    }
+    ensures sem {
+        result ≡ true →
+        specs.typed_place.Rests prg.now t.now o.now lead p.now ns.now a.now w.now d.now how cap
+    }
+{
+    if kept {
+        if among(prg, t, a, w, d, a, how, w, &[], &p.exits, cap) { return true; }
+        if near(prg, t, a, w, d, a, how, w, &[], ns, seen, cap) { return true; }
+        return typed_law::torn(t, o, d);
+    }
+    if !lead { return false; }
+    if astray(prg, t, a, w, d, a, how, w, &[], &p.exits, cap) { return true; }
+    typed_law::torn(t, o, d)
+}
+
+// What is left of the price for the row's own part of the next row. Only
+// the first book has a price.
+fn purse(lead: bool, w: &AbsState, a: &Row, d: &AbsState, x: u16) -> Option<u64>
+    ensures sem {
+        (cap : ℕ) → result ≡ some cap → specs.typed_place.Affords lead w.now a.now d.now x cap
+    }
+{
+    if !lead { return Some(FREE); }
+    typed_line::room(w, a, d, x)
+}
+
+fn place(
+    prg: &[u8], t: &Table, o: &Own, lead: bool, x: u16, p: &Pact, ns: &[Row], seen: &Seen,
+    a: &Row, w: &AbsState, z: Spots, d: &AbsState,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires shown { specs.typed_fast.Shows w.now z.x z.y }
+    ensures sem {
+        result ≡ true →
+        specs.typed_place.Puts prg.now t.now o.now lead x p.now ns.now a.now w.now d.now
+    }
+{
+    if d.dmc_active != TB_FALSE { return false; }
+    let Some(cap) = purse(lead, w, a, d, x) else { return false };
+    let kept = typed_law::kept_at(prg, t, o, a, w, z, d, BY_STEP);
+    if !rests(prg, t, o, lead, p, ns, seen, a, w, d, BY_STEP, kept, cap) { return false; }
+    typed_effect::wrote(prg, t, p, a, w, z, d) || typed_law::torn(t, o, d)
+}
+
+fn each_ok(
+    prg: &[u8], t: &Table, o: &Own, lead: bool, x: u16, p: &Pact, ns: &[Row], seen: &Seen,
+    a: &Row, w: &AbsState, z: Spots,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires shown { specs.typed_fast.Shows w.now z.x z.y }
+    ensures sem {
+        result ≡ true →
+        specs.typed_place.Trails prg.now t.now o.now lead x p.now ns.now a.now w.now
+    }
+{
+    let Some(outs) = typed_step::after(prg, &a.st) else { return false };
+    let mut i: usize = 0;
+    while i < outs.len() {
+        if !place(prg, t, o, lead, x, p, ns, seen, a, w, z, &outs[i].node.st) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Every successor of row a by its own instruction.
+fn case_ok(
+    prg: &[u8], t: &Table, o: &Own, lead: bool, x: u16, p: &Pact, ns: &[Row], seen: &Seen, a: &Row,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → specs.typed_place.Moves prg.now t.now o.now lead x p.now ns.now a.now
+    }
+{
+    let Some(z) = typed_spot::spots(prg, &a.st) else { return false };
+    let w = typed_fast::shadow(&a.st, z);
+    let mut cur = typed_edge::node(&a.st);
+    if let Some(d) = fast::preview(prg, &cur, &[]) {
+        fast::apply(&mut cur, d);
+        return place(prg, t, o, lead, x, p, ns, seen, a, &w, z, &cur.st);
+    }
+    each_ok(prg, t, o, lead, x, p, ns, seen, a, &w, z)
+}
+
+// The first state of a split with a successor that has no place, or the
+// number of states if there is none.
+fn first_bad(
+    prg: &[u8], t: &Table, o: &Own, lead: bool, x: u16, p: &Pact, ns: &[Row], seen: &Seen,
+    n: &Row, ms: &[AbsState],
+) -> usize
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        length ms.now ≤ result →
+        specs.typed_place.Pieces prg.now t.now o.now lead x p.now ns.now n.now ms.now
+            (length ms.now)
+    }
+{
+    let mut a = Row { st: n.st, ones: copy_ones(&n.ones), twos: copy_twos(&n.twos), g: n.g };
+    let mut i: usize = 0;
+    while i < ms.len() {
+        a.st = ms[i];
+        if !case_ok(prg, t, o, lead, x, p, ns, seen, &a) { return i; }
+        i += 1;
+    }
+    i
+}
+
+// The interrupt that a frame's end has raised arrives.
+fn nmi_ok(
+    prg: &[u8], t: &Table, o: &Own, lead: bool, x: u16, p: &Pact, ns: &[Row], seen: &Seen, n: &Row,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → specs.typed_place.Alarms prg.now t.now o.now lead x p.now ns.now n.now
+    }
+{
+    if n.st.nmi_pending == TB_FALSE || n.st.nmi_inhibit == TB_TRUE { return true; }
+    let s = n.st.regs.s.val as usize;
+    if s < 2 { return false; }
+    let mut w = n.st;
+    w.ram_mask = [0; 2048];
+    w.ram_mask[256 + s] = 1;
+    w.ram_mask[255 + s] = 1;
+    w.ram_mask[254 + s] = 1;
+    if !typed_edge::pushes(&n.st, &w) || !typed_line::inside(&w, &p.w) { return false; }
+    let out = abs_step::abs_step_nmi(prg, &typed_edge::node(&n.st));
+    let d = &out.node.st;
+    let Some(cap) = purse(lead, &w, n, d, x) else { return false };
+    let kept = typed_law::kept(prg, t, o, n, &w, d, BY_EDGE);
+    rests(prg, t, o, lead, p, ns, seen, n, &w, d, BY_EDGE, kept, cap)
+}
+
+// No interrupt but the one of a frame's end can arrive. The goal is the
+// business of the first book.
+fn still(gs: &[GoalRec], lead: bool, n: &AbsState) -> bool
+    requires goals { specs.GoalsValid gs.now }
+    ensures sem { result ≡ true → specs.typed_place.Still gs.now lead n.now }
+{
+    if n.regs.p.bit_known(2) != TB_TRUE || n.dmc_active != TB_FALSE { return false; }
+    if !lead { return true; }
+    !cert::goal_may_hold(gs, n)
+}
+
+fn step_ok(
+    prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, x: u16, d: u32, p: &Pact,
+    ns: &[Row], seen: &Seen, j: usize, cuts: &[u16],
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+    requires listed { j < length ns.now }
+    ensures sem {
+        result ≡ true → (n : _) → get_elem? ns.now j ≡ some n →
+        specs.typed_side.Owes prg.now gs.now t.now o.now lead x d p.now ns.now n
+    }
+{
+    let n = &ns[j];
+    if !still(gs, lead, &n.st) { return false; }
+    if !typed_edge::tick_ok(prg, t, d, p, ns, seen, n) { return false; }
+    if !nmi_ok(prg, t, o, lead, x, p, ns, seen, n) { return false; }
+    let ms = typed::sift(prg, t, &n.ones, &n.twos, &n.st, cuts);
+    first_bad(prg, t, o, lead, x, p, ns, seen, n, &ms) >= ms.len()
+}
+
+// What the caller n may still spend after a callee whose own part of the
+// price went from owed to r.
+fn change(lead: bool, n: u32, r: u32, owed: u32) -> Option<u64>
+    ensures sem { (cap : ℕ) → result ≡ some cap → lead ≡ true → cap + owed ≤ n + r }
+{
+    if !lead { return Some(FREE); }
+    let have = n as u64 + r as u64;
+    if have < owed as u64 { return None; }
+    Some(have - owed as u64)
+}
+
+// The caller goes on from exit r of contract q in a row of its own. The mask v
+// has every byte that q may change.
+fn back_ok(
+    prg: &[u8], t: &Table, lead: bool, p: &Pact, ns: &[Row], seen: &Seen, n: &Row, q: &Pact,
+    v: &AbsState, r: &Row,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires wide {
+        (s u : specs.LState) → specs.typed_effect.Acts t.now q.now s u → specs.routine.Frame v.now s u
+    }
+    ensures sem {
+        result ≡ true → specs.typed_place.Return t.now lead p.now ns.now n.now q.now r.now
+    }
+{
+    let Some(cap) = change(lead, n.g, r.g, q.entry.g) else { return false };
+    let d = routine::restore(&n.st, v, &r.st);
+    if typed_law::stray(t, r) {
+        return astray(prg, t, n, v, &d, n, BY_EDGE, &q.w, &q.puts, &p.exits, cap);
+    }
+    if among(prg, t, n, v, &d, r, BY_ROW, &q.w, &q.puts, &p.exits, cap) { return true; }
+    if near(prg, t, n, v, &d, r, BY_ROW, &q.w, &q.puts, ns, seen, cap) { return true; }
+    typed_law::torn(t, &typed_law::nobody(), &d)
+}
+
+fn call_ok(
+    prg: &[u8], t: &Table, lead: bool, x: u16, ps: &[Pact], p: &Pact, ns: &[Row], seen: &Seen,
+    n: &Row, k: usize,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → specs.typed_side.Sober t.now n.now →
+        specs.typed_walk.Calls (specs.typed_effect.Acts t.now) (specs.typed_side.Stands t.now)
+            (specs.typed_side.worth lead x) ps.now p.now ns.now n.now
+    }
+{
+    if k >= ps.len() { return false; }
+    let q = &ps[k];
+    if !typed_effect::contains(t, p, q) { return false; }
+    if !fits(prg, t, n, &q.w, &n.st, n, BY_ROW, &q.w, &[], &q.entry) { return false; }
+    let v = typed_effect::wide(q);
+    let mut i: usize = 0;
+    while i < q.exits.len() {
+        if !back_ok(prg, t, lead, p, ns, seen, n, q, &v, &q.exits[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn row_ok(
+    prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, x: u16, d: u32, ps: &[Pact],
+    p: &Pact, ns: &[Row], way: &Way, seen: &Seen, j: usize,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+    requires listed { j < length ns.now }
+    ensures sem {
+        result ≡ true → (n : _) → get_elem? ns.now j ≡ some n →
+        specs.typed_side.Vows prg.now gs.now t.now o.now lead x d ps.now p.now ns.now n
+    }
+{
+    if typed_law::stray(t, &ns[j]) { return false; }
+    if way.call == 0 { return step_ok(prg, gs, t, o, lead, x, d, p, ns, seen, j, &way.cuts); }
+    call_ok(prg, t, lead, x, ps, p, ns, seen, &ns[j], way.call - 1)
+}
+
+fn rows_ok(
+    prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, x: u16, d: u32, ps: &[Pact],
+    p: &Pact, ns: &[Row], ways: &[Way], seen: &Seen,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+    requires paired { length ways.now ≡ length ns.now }
+    ensures sem {
+        result ≡ true →
+        specs.typed_place.VowsTo prg.now gs.now t.now o.now lead x d ps.now p.now ns.now
+            (length ns.now)
+    }
+{
+    let mut j: usize = 0;
+    while j < ns.len() {
+        if !row_ok(prg, gs, t, o, lead, x, d, ps, p, ns, &ways[j], seen, j) { return false; }
+        j += 1;
+    }
+    true
+}
+
+/// Contract i of the book does what it says, given that all of them do.
+pub(crate) fn pact_ok(
+    prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, x: u16, d: u32, ps: &[Pact],
+    i: usize, ns: &[Row], ways: &[Way],
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+    ensures sem {
+        result ≡ true → specs.typed_side.Sworn prg.now gs.now t.now o.now lead x d ps.now i
+    }
+{
+    if i >= ps.len() || ns.len() == 0 || ways.len() != ns.len() { return false; }
+    let p = &ps[i];
+    let e = &p.entry;
+    if typed_law::stray(t, e) { return false; }
+    if e.g != ns[0].g || !typed_step::meets(prg, t, e, &p.w, &e.st, e, BY_ROW, &ns[0]) { return false; }
+    let seen = typed_line::index(ns);
+    if !step_ok(prg, gs, t, o, lead, x, d, p, ns, &seen, 0, &ways[0].cuts) { return false; }
+    rows_ok(prg, gs, t, o, lead, x, d, ps, p, ns, ways, &seen)
+}
+
+// For a report: why a state of a split is not accepted.
+fn blame(prg: &[u8], t: &Table, o: &Own, p: &Pact, a: &Row) -> Stage
+    requires non_empty { 0 < length prg.now }
+{
+    let Some(z) = typed_spot::spots(prg, &a.st) else { return Stage::Writes };
+    let w = typed_fast::shadow(&a.st, z);
+    let Some(outs) = typed_step::after(prg, &a.st) else { return Stage::Instruction };
+    let mut i: usize = 0;
+    while i < outs.len() {
+        let d = &outs[i].node.st;
+        if !typed_effect::wrote(prg, t, p, a, &w, z, d) && !typed_law::torn(t, o, d) { return Stage::Writes; }
+        if !typed_law::kept_at(prg, t, o, a, &w, z, d, BY_STEP) { return Stage::Own; }
+        i += 1;
+    }
+    Stage::Place
+}
+
+// For a report: what is wrong with a row, and the state of its split.
+fn step_fault(
+    prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, x: u16, d: u32, p: &Pact,
+    ns: &[Row], seen: &Seen, n: &Row, cuts: &[u16],
+) -> (Stage, usize)
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+{
+    if !still(gs, lead, &n.st) { return (Stage::Goal, 0); }
+    if !typed_edge::tick_ok(prg, t, d, p, ns, seen, n) { return (Stage::Tick, 0); }
+    if !nmi_ok(prg, t, o, lead, x, p, ns, seen, n) { return (Stage::Interrupt, 0); }
+    let ms = typed::sift(prg, t, &n.ones, &n.twos, &n.st, cuts);
+    let i = first_bad(prg, t, o, lead, x, p, ns, seen, n, &ms);
+    if i >= ms.len() { return (Stage::None, 0); }
+    let a = Row { st: ms[i], ones: copy_ones(&n.ones), twos: copy_twos(&n.twos), g: n.g };
+    (blame(prg, t, o, p, &a), i)
+}
+
+/// For a report: the first row of a contract that is not accepted, why, and
+/// the state of its split.
+pub(crate) fn fault(
+    prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, x: u16, d: u32, ps: &[Pact],
+    i: usize, ns: &[Row], ways: &[Way],
+) -> (usize, Stage, usize)
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+{
+    if i >= ps.len() || ways.len() != ns.len() { return (0, Stage::Entry, 0); }
+    let p = &ps[i];
+    let seen = typed_line::index(ns);
+    let mut j: usize = 0;
+    while j < ns.len() {
+        let way = &ways[j];
+        if typed_law::stray(t, &ns[j]) { return (j, Stage::Stray, 0); }
+        if way.call == 0 {
+            let (why, m) = step_fault(prg, gs, t, o, lead, x, d, p, ns, &seen, &ns[j], &way.cuts);
+            if why != Stage::None { return (j, why, m); }
+        } else if !call_ok(prg, t, lead, x, ps, p, ns, &seen, &ns[j], way.call - 1) {
+            return (j, Stage::Return, 0);
+        }
+        j += 1;
+    }
+    (0, Stage::Entry, 0)
+}

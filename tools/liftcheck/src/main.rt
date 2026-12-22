@@ -168,6 +168,12 @@ fn located(reason: &str, log: &Location) -> String {
         Stage::Destination => "contract continuation",
         Stage::Row => "row of a book",
         Stage::Link => "link to a book",
+        Stage::Own => "fact that the book owns",
+        Stage::Place => "successor without a row",
+        Stage::Stray => "row outside the table",
+        Stage::Owner => "fact without an owner",
+        Stage::Door => "entry of a book",
+        Stage::Outside => "entry outside the table",
     };
     let site = if log.known { format!("${:04X}", log.pc) } else { "?".to_string() };
     let table = match log.stage {
@@ -496,6 +502,7 @@ struct ExpectOpts {
     carry: Vec<u8>,
     legacy_auto: bool,
     book: Option<String>,
+    joint: Option<String>,
 }
 
 const DUPLICATE_OPT_PREFIX: &str = "duplicate option: ";
@@ -664,6 +671,7 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         carry: Vec::new(),
         legacy_auto: false,
         book: None,
+        joint: None,
     };
     let mut acc: Vec<u8> = Vec::new();
     let mut i: usize = 3;
@@ -695,6 +703,9 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         } else if key == "--book" {
             check_not_dup(opts.book.is_some(), key)?;
             opts.book = Some(val.to_string());
+        } else if key == "--joint" {
+            check_not_dup(opts.joint.is_some(), key)?;
+            opts.joint = Some(val.to_string());
         } else if key == "--jobs" {
             check_not_dup(opts.jobs.is_some(), key)?;
             if val != "1" && val != "2" {
@@ -1179,12 +1190,26 @@ fn wrong_book(opts: &ExpectOpts, cert: &[u8], err: CertError) -> bool {
         && cert[0] == b'R' && cert[1] == b'L' && cert[2] == b'F' && cert[3] == b'T'
 }
 
+// The magic of several books that share a table.
+fn is_joint(b: &[u8]) -> bool {
+    b.len() >= 4 && b[0] == b'R' && b[1] == b'L' && b[2] == b'T' && b[3] == b'J'
+}
+
+// The file of --book or --joint, whose magic has to agree with the option.
 fn read_book(opts: &ExpectOpts) -> Result<Vec<u8>, String> {
-    let Some(ref path) = opts.book else { return Ok(Vec::new()) };
-    match fs::read(path.as_str()) {
-        Ok(b) => Ok(b),
-        Err(e) => Err(format!("cannot read book {}: {}", path, e)),
+    let several = opts.joint.is_some();
+    if several && opts.book.is_some() {
+        return Err("--book and --joint exclude each other".to_string());
     }
+    let chosen = if several { &opts.joint } else { &opts.book };
+    let Some(ref path) = *chosen else { return Ok(Vec::new()) };
+    let b = match fs::read(path.as_str()) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("cannot read book {}: {}", path, e)),
+    };
+    if several && !is_joint(&b) { return Err("bad magic (expected RLTJ)".to_string()); }
+    if !several && is_joint(&b) { return Err("bad magic (expected RLTB)".to_string()); }
+    Ok(b)
 }
 
 fn run_lower(args: &[String]) -> Result<String, String> {
@@ -1192,7 +1217,7 @@ fn run_lower(args: &[String]) -> Result<String, String> {
         return Err(
             format!("{}{}{}", "usage: liftcheck ROM CERT [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--acc-at SITES] [--expect-shifts any] ",
                 "[--observe GOALS --observe-through B --observe-price D] [(--via|--via-idle) GOALS [--via-delay D]] [--persist SITE] ",
-                "[--otherwise V3 | --segment V3 --remaining R [--gap-site SITE] [--then K RESIDUAL V3]...] [--contracts 1] [--book FILE] [--expect-* ...] | liftcheck run <rom.nes> <steps>"),
+                "[--otherwise V3 | --segment V3 --remaining R [--gap-site SITE] [--then K RESIDUAL V3]...] [--contracts 1] [--book FILE | --joint FILE] [--expect-* ...] | liftcheck run <rom.nes> <steps>"),
         );
     }
     let opts = parse_expect_opts(args)?;
@@ -1240,8 +1265,12 @@ fn run_lower(args: &[String]) -> Result<String, String> {
     if !v1 && !opts.carry.is_empty() && (!v3 || opts.blocks.is_some()) {
         return Err("--carry-at needs a v1 certificate or a raw v3 certificate".to_string());
     }
-    if opts.book.is_some() && (!v3 || opts.blocks.is_some() || opts.segment.is_some() || opts.otherwise.is_some()) {
+    let plain = v3 && opts.blocks.is_none() && opts.segment.is_none() && opts.otherwise.is_none();
+    if opts.book.is_some() && !plain {
         return Err("--book needs a raw v3 certificate".to_string());
+    }
+    if opts.joint.is_some() && !plain {
+        return Err("--joint needs a raw v3 certificate".to_string());
     }
     let extra = read_book(&opts)?;
     let mut log = Location::empty();
@@ -1262,7 +1291,7 @@ fn run_lower(args: &[String]) -> Result<String, String> {
         return run_via(&rom.prg, &cert_bytes, &cert_bytes, true, &prg_sha, &opts, tags);
     } else if mode && v1 {
         run_batch(&rom.prg, &cert_bytes, &cert_bytes, true, &opts)
-    } else if opts.contracts || !opts.carry.is_empty() || opts.book.is_some() {
+    } else if opts.contracts || !opts.carry.is_empty() || opts.book.is_some() || opts.joint.is_some() {
         lift::cert_v3::verify_located(&rom.prg, &cert_bytes, opts.contracts, &extra, &mut log, &opts.carry)
     } else {
         verify_certificate_v3_claim(&rom.prg, &cert_bytes)
@@ -1290,7 +1319,7 @@ fn main() -> ExitCode {
     let lower = args.len() == 3 || (args.len() > 3
         && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at" || args[3] == "--acc-at"
             || args[3] == "--contracts" || args[3] == "--segment" || args[3] == "--remaining" || args[3] == "--otherwise" || args[3] == "--persist" || args[3] == "--gap-site"
-            || args[3] == "--via" || args[3] == "--via-idle" || args[3] == "--via-delay" || args[3] == "--book"
+            || args[3] == "--via" || args[3] == "--via-idle" || args[3] == "--via-delay" || args[3] == "--book" || args[3] == "--joint"
             || args[3] == "--observe" || args[3] == "--observe-through" || args[3] == "--observe-price"));
     if !lower && args.len() >= 2 && (args[1] == "witness" || args[1] == "bracket") {
         return witness::run(&args);
