@@ -430,6 +430,39 @@ MMC3's RAM.
 - `tests/test_board_mmc3port.py` checks the module against the wiki's tables; no test from hardware covers these
   boards.
 
+## Clones of the MMC3 (`crates/cart/src/board/mmc3clone.rt`, `mmc3clone_write.rt`)
+
+One state (`Mmc3Clone`: an `Mmc3`, 16 bytes that each board uses in its own way, and which 1 KiB of the pattern
+tables the PPU's address last lay in), one specification (`specs/Mmc3clone.antt`) and one codec.
+
+| Mapper | What differs from an MMC3 |
+|---|---|
+| [12](https://www.nesdev.org/wiki/INES_Mapper_012) | A register at `$4132` holds CHR A18 for either pattern table. The interrupt counter is the MMC3A's |
+| [121](https://www.nesdev.org/wiki/INES_Mapper_121) | A guard at `$8001` and `$8003` puts PRG banks in place of the MMC3's, and an array at `$5000-$5FFF` answers reads. More than 256 KiB of PRG ROM means the board with an outer bank; the other wires CHR A18 to PPU A12 |
+| [165](https://www.nesdev.org/wiki/INES_Mapper_165) | 4 KiB CHR banks, two for each pattern table, chosen by latches as on the MMC2; bank 0 is 4 KiB of RAM |
+| [195](https://www.nesdev.org/wiki/INES_Mapper_195) | 8 KiB of CHR RAM covers two or four of the CHR ROM's pages: the last page from `$80` on that the PPU wrote to says which. Some boards have 4 KiB more of PRG RAM at `$5000` |
+| [198](https://www.nesdev.org/wiki/INES_Mapper_198), [199](https://www.nesdev.org/wiki/INES_Mapper_199) | Seven bits of PRG bank, 12 KiB of RAM at `$5000-$7FFF`, and 8 KiB of CHR RAM that nothing banks. The last 128 KiB of 198's ROM are a chip of their own |
+| [208](https://www.nesdev.org/wiki/INES_Mapper_208) | 32 KiB PRG banks and the mirroring in a register at `$4800`, and a guard at `$5000-$5FFF` that changes the bytes written to it. Submapper 1 has neither, and takes its PRG bank from the MMC3's register 6 |
+| [215](https://www.nesdev.org/wiki/INES_Mapper_215) | Outer banks and NROM games by `$5000` and `$5001`; `$5007` changes the order of the MMC3's addresses and bank numbers |
+| [219](https://www.nesdev.org/wiki/INES_Mapper_219) | A second set of bank registers behind `$8000` and `$8001`, which `$8002` turns on, and an outer bank at `$5002` and `$5003` |
+| [263](https://www.nesdev.org/wiki/NES_2.0_Mapper_263), [325](https://www.nesdev.org/wiki/NES_2.0_Mapper_325) | Crossed lines: 263's address and data, 325's address and bank outputs |
+| [513](https://www.nesdev.org/wiki/NES_2.0_Mapper_513) | The MMC3's CHR A16 and A17 are PRG A19 and A20, so the CPU's bank follows the PPU's address |
+
+- The page of 208 gives a table of 256 bytes for its guard. The code has the few gates that make the same table,
+  and the test compares all of it.
+- An iNES header cannot declare 165's and 195's CHR RAM or the RAM at `$5000` of 198 and 199, so the mapper
+  number does. For 195 only a NES 2.0 header can say that the RAM at `$5000` is there.
+- Submapper 1 of 12 is another device, a RAM cartridge for disks, and is not covered.
+- `UNPINNED`: 0 in the registers at power-on where a page doesn't say, and 3 in 219's outer bank, which its page
+  asks for; that resets leave all but 215's outer bank alone; the MMC3B's interrupt counter for all but 12; that
+  the bit which 12's game reads for its language is 1; that 121 has the one array of its page and not the second
+  that an emulator has; the addresses that turn 165's latches, from the MMC2 but for their low bits; that 198
+  doesn't bank its CHR RAM; which address lines 219's outer bank compares, and that its MMC3 misses the writes
+  meant for the second set; that 325's two lines to A0 are joined by an OR; that bank 3 of 513, which would turn
+  on two chips at once, shows the third.
+- `tests/test_board_mmc3clone.py` checks the module against the wiki's tables; no test from hardware covers these
+  boards.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -443,13 +476,14 @@ These do, in `Cart::reset`:
 | [235](https://www.nesdev.org/wiki/INES_Mapper_235), [237](https://www.nesdev.org/wiki/INES_Mapper_237), [274](https://www.nesdev.org/wiki/NES_2.0_Mapper_274), [301](https://www.nesdev.org/wiki/NES_2.0_Mapper_301), [310](https://www.nesdev.org/wiki/NES_2.0_Mapper_310), [332](https://www.nesdev.org/wiki/NES_2.0_Mapper_332), [375](https://www.nesdev.org/wiki/NES_2.0_Mapper_375), [380](https://www.nesdev.org/wiki/NES_2.0_Mapper_380), [435](https://www.nesdev.org/wiki/NES_2.0_Mapper_435), [439](https://www.nesdev.org/wiki/NES_2.0_Mapper_439), [449](https://www.nesdev.org/wiki/NES_2.0_Mapper_449) | Any reset | Clears every register, and with them the locks of 237, 375 and 439 |
 | [126](https://www.nesdev.org/wiki/INES_Mapper_126), [134](https://www.nesdev.org/wiki/INES_Mapper_134), [372](https://www.nesdev.org/wiki/NES_2.0_Mapper_372), [373](https://www.nesdev.org/wiki/NES_2.0_Mapper_373), [401](https://www.nesdev.org/wiki/NES_2.0_Mapper_401), [412](https://www.nesdev.org/wiki/NES_2.0_Mapper_412), [422](https://www.nesdev.org/wiki/NES_2.0_Mapper_422), [457](https://www.nesdev.org/wiki/NES_2.0_Mapper_457), [458](https://www.nesdev.org/wiki/NES_2.0_Mapper_458), [460](https://www.nesdev.org/wiki/NES_2.0_Mapper_460), [534](https://www.nesdev.org/wiki/NES_2.0_Mapper_534) | Any reset | Clears the outer registers and their locks, but not the MMC3 |
 | [353](https://www.nesdev.org/wiki/NES_2.0_Mapper_353), [456](https://www.nesdev.org/wiki/NES_2.0_Mapper_456) | Any reset | Clears the outer bank, but not the MMC3 |
+| [215](https://www.nesdev.org/wiki/INES_Mapper_215) | Any reset | Shows the last outer bank again; the mode and the scrambling stay |
 | [324](https://www.nesdev.org/wiki/NES_2.0_Mapper_324), [470](https://www.nesdev.org/wiki/NES_2.0_Mapper_470) | Any reset | Clears the outer bank, and 324's lock, but not the game's bank |
 | [313](https://www.nesdev.org/wiki/NES_2.0_Mapper_313) | Any reset | Shows the next game |
 | [60](https://www.nesdev.org/wiki/INES_Mapper_060), [230](https://www.nesdev.org/wiki/INES_Mapper_230), [381](https://www.nesdev.org/wiki/NES_2.0_Mapper_381) | Any reset | Shows the next game; changes to the other chip; changes to the other half |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
-`tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py` and `tests/test_reset.py` check them against the
-wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py` and
+`tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
