@@ -1,0 +1,798 @@
+//! EXPERIMENTAL. What the logic chip of a large multicart does while it imitates another board for one
+//! game: the registers of that board, and which pages it asks for. `exp_host.rt` has the multicarts, which
+//! put their own lines above these pages. UNPINNED, all of it (`exp.rt`).
+//!
+//! The common chips are the ones of the other files here. Those with a few registers have them in `own`:
+//!
+//! | Guise | `own` | Page |
+//! |---|---|---|
+//! | Latches | 0: the byte written | |
+//! | `If12` | 0: $8000; 1: $C000 | |
+//! | `Lf36` | 0: $E000; 1: whether the counter runs | https://www.nesdev.org/wiki/INES_Mapper_040 |
+//! | `Misc` | 0: CHR; 1: the screen; 2: PRG | |
+//! | `Nanjing` | 0 to 3: $5000 to $5300; 13: the half of the screen; 14: the PPU's A13 | https://www.nesdev.org/wiki/INES_Mapper_163 |
+//! | `Vrc1` | by A14 to A12 | https://www.nesdev.org/wiki/VRC1 |
+//! | `Vrc3` | 0: PRG; 1: control; 2, 3: the latch | https://www.nesdev.org/wiki/VRC3 |
+//! | `Vrc6`, `Vrc7` | 0 to 7: CHR; 8 to 10: PRG; 11: $B003 or $E000 | https://www.nesdev.org/wiki/VRC6, https://www.nesdev.org/wiki/VRC7 |
+//! | `H3001` | 0 to 7: CHR; 8, 9: PRG; 10: $9000; 11: $9001; 12: $9003; 13, 14: the latch | https://www.nesdev.org/wiki/INES_Mapper_065 |
+//! | `M189`, `Qj`, `Tc3294` | 0 to 3: the register beside the MMC3; 4: which is next | https://www.nesdev.org/wiki/INES_Mapper_189, https://www.nesdev.org/wiki/INES_Mapper_047 |
+//!
+//! 15 is what the multicart's register had when the guise was put on. None of them has sound.
+#![dialect(Rust)]
+
+use super::exp::split;
+use super::exp_mmc3::{among, same, wide};
+use super::fme7::Fme7;
+use super::mmc1::Mmc1;
+use super::mmc24::Mmc24;
+use super::mmc3::{Mmc3, Mmc3Revision};
+use super::vrc24::Vrc24;
+use super::Arrangement;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Guise {
+    /// None yet: the multicart's own menu.
+    Menu,
+    Uxrom,
+    Bnrom,
+    Cnrom,
+    /// Konami's CNROM with its latch at $6000 and its two lines the other way round.
+    Konami,
+    Axrom,
+    Gnrom,
+    M152,
+    Unrom512,
+    /// BlazePro's own, for *Holy Diver*.
+    If12,
+    /// The Japanese *Super Mario Bros. 2* from disk.
+    Lf36,
+    /// NROM, CNROM and the board of *Fire Hawk*.
+    Misc,
+    Nanjing,
+    Vrc1,
+    Vrc3,
+    Vrc6,
+    /// A VRC6 whose A0 and A1 are the other way round.
+    Vrc6b,
+    Vrc7,
+    H3001,
+    Sxrom,
+    Surom,
+    Txrom,
+    Hkrom,
+    Txsrom,
+    M189,
+    Qj,
+    Tc3294,
+    Vrc2a,
+    Vrc2b,
+    Vrc2c,
+    Vrc4a,
+    Vrc4b,
+    Vrc4e,
+    Pxrom,
+    Fxrom,
+    Fme7,
+}
+
+/// The chip of the guise, if it is one of the common ones.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Chip {
+    Plain,
+    /// Only the interrupts of a VRC4, which are the VRC6's and the VRC7's too.
+    Timer(Vrc24),
+    Mmc1(Mmc1),
+    Mmc3(Mmc3),
+    Vrc(Vrc24),
+    Mmc24(Mmc24),
+    Fme7(Fme7),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Guised {
+    pub guise: Guise,
+    pub chip: Chip,
+    /// See the table above.
+    pub own: [u8; 16],
+    /// The counter of `Vrc3`, `H3001` and `Lf36`.
+    pub count: u16,
+    pub pending: bool,
+}
+
+/// An MMC3 that shows the first pages in order, as FCEUmm starts it: a menu may rely on it.
+fn first_mmc3(revision: Mmc3Revision) -> Mmc3
+    ensures sem { result ≡ specs.guise_first_mmc3 revision }
+{
+    let mut chip = Mmc3::with_revision(revision);
+    chip.regs = [0, 2, 4, 5, 6, 7, 0, 1];
+    chip
+}
+
+/// A VRC2 or VRC4 in the same way, with its RAM on. The VRC4s take their two lines from A0 and A1 or from
+/// A2 and A3, as `vrc24.rt` has them for images that don't say which: `exact` is false.
+fn first_vrc(mapper: u16, exact: bool, submapper: u8) -> Vrc24
+    ensures sem { result ≡ specs.guise_first_vrc mapper exact submapper }
+{
+    let mut chip = Vrc24::new(mapper, exact, submapper);
+    chip.chr_lo = [0, 1, 2, 3, 4, 5, 6, 7];
+    chip.prg_ram_enable = true;
+    chip
+}
+
+fn first_chip(guise: Guise) -> Chip
+    ensures sem { result ≡ specs.guise_first_chip guise }
+{
+    match guise {
+        Guise::Vrc6 | Guise::Vrc6b | Guise::Vrc7 => Chip::Timer(Vrc24::new(23, true, 1)),
+        Guise::Sxrom | Guise::Surom => Chip::Mmc1(Mmc1::new()),
+        Guise::Txrom | Guise::Txsrom | Guise::M189 | Guise::Qj | Guise::Tc3294 => Chip::Mmc3(first_mmc3(Mmc3Revision::SharpB)),
+        Guise::Hkrom => Chip::Mmc3(first_mmc3(Mmc3Revision::Mmc6)),
+        Guise::Vrc2a => Chip::Vrc(first_vrc(22, true, 0)),
+        Guise::Vrc2b => Chip::Vrc(first_vrc(23, true, 3)),
+        Guise::Vrc2c => Chip::Vrc(first_vrc(25, true, 3)),
+        Guise::Vrc4a => Chip::Vrc(first_vrc(21, false, 0)),
+        Guise::Vrc4b => Chip::Vrc(first_vrc(25, false, 0)),
+        Guise::Vrc4e => Chip::Vrc(first_vrc(23, false, 0)),
+        Guise::Pxrom => Chip::Mmc24(Mmc24::new(false)),
+        Guise::Fxrom => Chip::Mmc24(Mmc24::new(true)),
+        Guise::Fme7 => Chip::Fme7(Fme7::new()),
+        _ => Chip::Plain,
+    }
+}
+
+fn first_own(guise: Guise, select: u8) -> [u8; 16]
+    ensures sem { result ≡ specs.guise_first_own guise select }
+{
+    match guise {
+        Guise::Vrc1 => [0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, select],
+        Guise::Vrc6 | Guise::Vrc6b => [0, 1, 2, 3, 4, 5, 6, 7, 0, 254, 0, 0, 0, 0, 0, select],
+        Guise::Vrc7 => [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 254, 0, 0, 0, 0, select],
+        Guise::H3001 => [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 0, 0, 0, 0, 0, select],
+        Guise::Tc3294 => [0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, select],
+        _ => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, select],
+    }
+}
+
+// ---- The pages that the common chips ask for, with every line of the last ones high ----
+
+/// 16 KiB, in the lower or the upper half of $8000-$FFFF.
+fn mmc1_prg(m: &Mmc1, half: usize) -> usize
+    requires inside { half < 2 }
+    ensures small { result < 16 }
+    ensures sem { result ≡ specs.guise_mmc1_prg m.now half }
+{
+    let bank = (m.prg_bank as usize) & 0x0F;
+    match (m.control >> 2) & 0x03 {
+        2 => if half == 0 { 0 } else { bank },
+        3 => if half == 0 { bank } else { 15 },
+        _ => (bank & 0x0E) + half,
+    }
+}
+
+/// 4 KiB, in the lower or the upper pattern table.
+fn mmc1_chr(m: &Mmc1, half: usize) -> usize
+    requires inside { half < 2 }
+    ensures small { result < 32 }
+    ensures sem { result ≡ specs.guise_mmc1_chr m.now half }
+{
+    let first = (m.chr_bank0 as usize) & 0x1F;
+    if (m.control & 0x10) == 0 {
+        (first & 0x1E) + half
+    } else if half == 0 {
+        first
+    } else {
+        (m.chr_bank1 as usize) & 0x1F
+    }
+}
+
+/// 8 KiB, in slot `s` of $8000-$FFFF.
+fn mmc3_prg(m: &Mmc3, s: usize) -> usize
+    requires inside { s < 4 }
+    ensures small { result < 256 }
+    ensures sem { result ≡ specs.guise_mmc3_prg m.now s }
+{
+    let swapped = (m.bank_select & 0x40) != 0;
+    if s == 1 {
+        m.bank(7)
+    } else if s == 3 {
+        255
+    } else if (s == 2) == swapped {
+        m.bank(6)
+    } else {
+        254
+    }
+}
+
+fn vrc24_prg(v: &Vrc24, s: usize) -> usize
+    requires inside { s < 4 }
+    ensures small { result < 256 }
+    ensures sem { result ≡ specs.guise_vrc24_prg v.now s }
+{
+    if s == 1 {
+        v.prg_bank1 as usize
+    } else if s == 3 {
+        255
+    } else if (s == 2) == v.prg_swap {
+        v.prg_bank0 as usize
+    } else {
+        254
+    }
+}
+
+fn mmc24_prg(m: &Mmc24, s: usize) -> usize
+    requires inside { s < 4 }
+    ensures sem { result ≡ specs.guise_mmc24_prg m.now s }
+{
+    let bank = m.prg_bank as usize;
+    if m.is_mmc4 {
+        same(if s < 2 { bank } else { 255 }, s)
+    } else if s == 0 {
+        bank
+    } else {
+        252 + s
+    }
+}
+
+fn mmc24_chr(m: &Mmc24, half: usize) -> usize
+    requires inside { half < 2 }
+    ensures small { result < 256 }
+    ensures sem { result ≡ specs.guise_mmc24_chr m.now half }
+{
+    let bank = if half == 0 {
+        if m.latch0_fe { m.chr0_fe } else { m.chr0_fd }
+    } else if m.latch1_fe {
+        m.chr1_fe
+    } else {
+        m.chr1_fd
+    };
+    bank as usize
+}
+
+fn fme7_prg(m: &Fme7, s: usize) -> usize
+    requires inside { s < 4 }
+    ensures small { result < 256 }
+    ensures sem { result ≡ specs.guise_fme7_prg m.now s }
+{
+    let bank = if s == 0 {
+        m.prg_bank1
+    } else if s == 1 {
+        m.prg_bank2
+    } else if s == 2 {
+        m.prg_bank3
+    } else {
+        255
+    };
+    bank as usize
+}
+
+/// The four settings of a chip with two bits for its nametables.
+pub fn by_two(n: u8) -> Arrangement
+    ensures sem { result ≡ specs.guise_by_two n }
+{
+    match n & 0x03 {
+        0 => Arrangement::Vertical,
+        1 => Arrangement::Horizontal,
+        2 => Arrangement::SingleLower,
+        _ => Arrangement::SingleUpper,
+    }
+}
+
+/// The VRC2s that have A0 and A1 also take A2 and A3 for them.
+fn vrc_addr(guise: Guise, addr: u16) -> u16
+    ensures sem { result ≡ specs.guise_vrc_addr guise addr }
+    ensures upper { 32768 ≤ addr → 32768 ≤ result }
+{
+    match guise {
+        Guise::Vrc2b | Guise::Vrc2c => addr - addr % 4 + ((addr | (addr >> 2)) & 0x03),
+        _ => addr,
+    }
+}
+
+impl Guised {
+    /// Puts a guise on. All of its registers start again.
+    pub fn new(guise: Guise, select: u8) -> Guised
+        ensures sem { result ≡ specs.guise_new guise select }
+    {
+        Guised { guise, chip: first_chip(guise), own: first_own(guise, select), count: 0, pending: false }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.guise_reg self.now index }
+    {
+        self.own[index]
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.guise_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    // ---- PRG ----
+
+    /// The 8 KiB page in slot `s` of the chips that have their registers in `own`.
+    fn own_prg(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.guise_own_prg self.now s }
+    {
+        match self.guise {
+            Guise::Vrc1 => if s < 3 { self.reg(s * 2) } else { 255 },
+            Guise::Vrc3 => same(if s < 2 { self.reg(0) } else { 255 }, s),
+            Guise::Vrc6 | Guise::Vrc6b => {
+                if s < 2 { same(self.reg(8), s) } else if s == 2 { self.reg(9) } else { 255 }
+            }
+            Guise::Vrc7 => if s < 3 { self.reg(8 + s) } else { 255 },
+            Guise::H3001 => {
+                let turned = (self.byte(10) & 0x80) != 0;
+                if s == 1 {
+                    self.reg(9)
+                } else if s == 3 {
+                    255
+                } else if (s == 2) == turned {
+                    self.reg(8)
+                } else {
+                    254
+                }
+            }
+            _ => s,
+        }
+    }
+
+    /// What the register beside an MMC3 makes of the page that it asks for.
+    fn beside_prg(&self, page: usize, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.guise_beside_prg self.now page s }
+    {
+        match self.guise {
+            Guise::M189 => wide((self.reg(0) | (self.reg(0) >> 4)) & 0x0F, s),
+            Guise::Qj => among(page, 0x0F, self.reg(0) << 4),
+            Guise::Tc3294 => {
+                among(page, 0x3F ^ (self.reg(3) & 0x3F), self.reg(1) | ((self.reg(2) << 2) & 0x300))
+            }
+            _ => page,
+        }
+    }
+
+    /// The 8 KiB page in slot `s` of $8000-$FFFF.
+    pub fn prg(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.guise_prg self.now s }
+    {
+        match &self.chip {
+            Chip::Plain | Chip::Timer(_) => self.own_prg(s),
+            Chip::Mmc1(m) => same(mmc1_prg(m, s >> 1), s),
+            Chip::Mmc3(m) => self.beside_prg(mmc3_prg(m, s), s),
+            Chip::Vrc(v) => vrc24_prg(v, s),
+            Chip::Mmc24(m) => mmc24_prg(m, s),
+            Chip::Fme7(m) => fme7_prg(m, s),
+        }
+    }
+
+    /// The 8 KiB page of ROM at $6000-$7FFF, which only an FME-7 can have there.
+    pub fn low_rom(&self) -> Option<usize>
+        ensures sem { result ≡ specs.guise_low_rom self.now }
+    {
+        match &self.chip {
+            Chip::Fme7(m) => if (m.prg0_ctrl & 0x40) == 0 { Some((m.prg0_ctrl & 0x3F) as usize) } else { None },
+            _ => None,
+        }
+    }
+
+    // ---- RAM ----
+
+    /// Whether the chip lets the RAM at $6000-$7FFF answer. A TC3294 always does. An MMC6 has its own: `mmc6`.
+    pub fn ram_on(&self) -> bool
+        ensures sem { result ≡ specs.guise_ram_on self.now }
+    {
+        match &self.chip {
+            Chip::Plain | Chip::Mmc24(_) => true,
+            Chip::Timer(_) => (self.byte(11) & 0x80) != 0,
+            Chip::Mmc1(m) => (m.prg_bank & 0x10) == 0,
+            Chip::Mmc3(m) => m.prg_ram_enable || self.is_tc3294(),
+            Chip::Vrc(v) => v.prg_ram_enable || self.is_vrc2(),
+            Chip::Fme7(m) => (m.prg0_ctrl & 0xC0) == 0xC0,
+        }
+    }
+
+    pub fn ram_writable(&self) -> bool
+        ensures sem { result ≡ specs.guise_ram_writable self.now }
+    {
+        match &self.chip {
+            Chip::Mmc3(m) => self.ram_on() && !m.prg_ram_write_protect,
+            _ => self.ram_on(),
+        }
+    }
+
+    fn is_tc3294(&self) -> bool
+        ensures sem { result ≡ specs.guise_is_tc3294 self.now.guise }
+    {
+        match self.guise {
+            Guise::Tc3294 => true,
+            _ => false,
+        }
+    }
+
+    /// The chip, if it is an MMC6, which has the RAM inside.
+    pub fn mmc6(&self) -> Option<Mmc3>
+        ensures sem { result ≡ specs.guise_mmc6 self.now }
+    {
+        match self.guise {
+            Guise::Hkrom => match &self.chip {
+                Chip::Mmc3(m) => Some(*m),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn is_vrc2(&self) -> bool
+        ensures sem { result ≡ specs.guise_is_vrc2 self.now.guise }
+    {
+        match self.guise {
+            Guise::Vrc2a | Guise::Vrc2b | Guise::Vrc2c => true,
+            _ => false,
+        }
+    }
+
+    // ---- CHR and nametables ----
+
+    /// The 1 KiB page in slot `k` of the chips that have their registers in `own`. `Nanjing` can give each half
+    /// of the screen 4 KiB of its own, for both pattern tables.
+    fn own_chr(&self, addr: u16, k: usize) -> usize
+        requires inside { k < 8 }
+        ensures sem { result ≡ specs.guise_own_chr self.now addr k }
+    {
+        let halves = (self.byte(0) & 0x80) != 0 && (addr & 0x2000) == 0;
+        match self.guise {
+            Guise::Vrc1 => {
+                let high = if k < 4 { (self.reg(1) & 0x02) * 8 } else { (self.reg(1) & 0x04) * 4 };
+                (high + (self.reg(6 + (k >> 2)) & 0x0F)) * 4 + (k & 0x03)
+            }
+            Guise::Vrc6 | Guise::Vrc6b | Guise::Vrc7 | Guise::H3001 => self.reg(k),
+            Guise::Nanjing => if halves { (self.reg(13) & 0x01) * 4 + (k & 0x03) } else { k },
+            _ => k,
+        }
+    }
+
+    /// The 1 KiB page for `addr`.
+    pub fn chr(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.guise_chr self.now addr }
+    {
+        let k = ((addr as usize) >> 10) & 0x07;
+        match &self.chip {
+            Chip::Plain | Chip::Timer(_) => self.own_chr(addr, k),
+            Chip::Mmc1(m) => mmc1_chr(m, k >> 2) * 4 + (k & 0x03),
+            Chip::Mmc3(m) => self.beside_chr(m.chr_bank(addr), k),
+            Chip::Vrc(v) => v.chr_bank(addr),
+            Chip::Mmc24(m) => mmc24_chr(m, k >> 2) * 4 + (k & 0x03),
+            Chip::Fme7(m) => m.chr_banks[k] as usize,
+        }
+    }
+
+    fn beside_chr(&self, page: usize, k: usize) -> usize
+        ensures sem { result ≡ specs.guise_beside_chr self.now page k }
+    {
+        match self.guise {
+            Guise::Qj => among(page, 0x7F, self.reg(0) << 7),
+            Guise::Tc3294 => k,
+            _ => page,
+        }
+    }
+
+    /// The nametables, if the board that is imitated has a register for them.
+    pub fn arrangement(&self) -> Option<Arrangement>
+        ensures sem { result ≡ specs.guise_arrangement self.now }
+    {
+        match &self.chip {
+            Chip::Plain | Chip::Timer(_) => match self.guise {
+                Guise::Vrc1 => Some(split((self.byte(1) & 0x01) != 0)),
+                Guise::Vrc6 | Guise::Vrc6b => Some(by_two(self.byte(11) >> 2)),
+                Guise::Vrc7 => Some(by_two(self.byte(11))),
+                Guise::H3001 => Some(by_two((self.byte(11) >> 7) + ((self.byte(11) & 0x40) >> 5))),
+                _ => None,
+            },
+            Chip::Mmc1(m) => Some(m.arrangement()),
+            Chip::Mmc3(m) => Some(m.arrangement()),
+            Chip::Vrc(v) => Some(v.arrangement()),
+            Chip::Mmc24(m) => Some(m.arrangement()),
+            Chip::Fme7(m) => Some(m.arrangement()),
+        }
+    }
+
+    // ---- Registers ----
+
+    fn write_vrc3(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.guise_write_vrc3 self.old addr «data» }
+    {
+        let low = data & 0x0F;
+        match (addr >> 12) & 0x07 {
+            0 => self.own[2] = (self.byte(2) & 0xF0) + low,
+            1 => self.own[2] = (self.byte(2) & 0x0F) + low * 16,
+            2 => self.own[3] = (self.byte(3) & 0xF0) + low,
+            3 => self.own[3] = (self.byte(3) & 0x0F) + low * 16,
+            4 => {
+                self.pending = false;
+                self.own[1] = data & 0x07;
+                if (data & 0x02) != 0 {
+                    self.count = (self.byte(2) as u16) + (self.byte(3) as u16) * 256;
+                }
+            }
+            5 => {
+                self.pending = false;
+                self.own[1] = (self.byte(1) & 0x05) + (self.byte(1) & 0x01) * 2;
+            }
+            7 => self.own[0] = data,
+            _ => {}
+        }
+    }
+
+    /// The registers of a VRC6 without its sound. `line` is A1 and A0.
+    fn write_vrc6(&mut self, addr: u16, line: u8, data: u8)
+        requires small { line < 4 }
+        ensures sem { self.new ≡ specs.guise_write_vrc6 self.old addr line «data» }
+    {
+        match (addr >> 12) & 0x07 {
+            0 => self.own[8] = data,
+            3 => if line == 3 { self.own[11] = data; },
+            4 => self.own[9] = data,
+            5 => self.own[line as usize] = data,
+            6 => self.own[4 + (line as usize)] = data,
+            7 => self.write_timer(line, data),
+            _ => {}
+        }
+    }
+
+    /// The registers of a VRC7 without its sound. A3 and A4 are one line, for either wiring.
+    fn write_vrc7(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.guise_write_vrc7 self.old addr «data» }
+    {
+        let second = (addr & 0x0018) != 0;
+        let line: usize = if second { 1 } else { 0 };
+        match (addr >> 12) & 0x07 {
+            0 => self.own[8 + line] = data,
+            1 => if !second { self.own[10] = data; },
+            2 => self.own[line] = data,
+            3 => self.own[2 + line] = data,
+            4 => self.own[4 + line] = data,
+            5 => self.own[6 + line] = data,
+            6 => if second { self.write_timer(0, data); } else { self.own[11] = data; },
+            _ => self.write_timer(if second { 2 } else { 1 }, data),
+        }
+    }
+
+    /// The interrupts of a VRC6 or a VRC7: 0 is the latch, 1 the control and 2 the acknowledge. A VRC4
+    /// writes its latch in two halves.
+    fn write_timer(&mut self, line: u8, data: u8)
+        ensures sem { self.new ≡ specs.guise_write_timer self.old line «data» }
+    {
+        match &mut self.chip {
+            Chip::Timer(v) => {
+                if line == 0 {
+                    v.irq_latch = data;
+                } else if line < 3 {
+                    v.write_irq_reg(line + 1, data);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write_h3001(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.guise_write_h3001 self.old addr «data» }
+    {
+        let low = (addr & 0x0007) as usize;
+        match (addr >> 12) & 0x07 {
+            0 => self.own[8] = data,
+            1 => match low {
+                0 => self.own[10] = data,
+                1 => self.own[11] = data,
+                3 => {
+                    self.own[12] = data;
+                    self.pending = false;
+                }
+                4 => {
+                    self.count = (self.byte(13) as u16) * 256 + (self.byte(14) as u16);
+                    self.pending = false;
+                }
+                5 => self.own[13] = data,
+                6 => self.own[14] = data,
+                _ => {}
+            },
+            2 => self.own[9] = data,
+            3 => self.own[low] = data,
+            _ => {}
+        }
+    }
+
+    /// `Misc`: with bit 3 of the multicart's register its second page is one more place of the first.
+    fn write_misc(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.guise_write_misc self.old addr «data» }
+    {
+        match (addr >> 12) & 0x07 {
+            0 | 2 | 3 => self.own[0] = data,
+            1 => self.own[if (self.byte(15) & 0x08) != 0 { 0 } else { 1 }] = data,
+            6 | 7 => self.own[2] = data,
+            _ => {}
+        }
+    }
+
+    /// $8000-$FFFF on the boards with their registers in `own`.
+    fn write_own(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.guise_write_own self.old addr «data» }
+    {
+        match self.guise {
+            Guise::Uxrom | Guise::Bnrom | Guise::Cnrom | Guise::Axrom | Guise::Gnrom | Guise::M152
+            | Guise::Unrom512 => self.own[0] = data,
+            Guise::If12 => self.own[((addr >> 14) & 0x01) as usize] = data,
+            Guise::Lf36 => match (addr >> 13) & 0x03 {
+                0 => self.own[1] = 0,
+                1 => self.own[1] = 1,
+                3 => self.own[0] = data,
+                _ => {}
+            },
+            Guise::Misc => self.write_misc(addr, data),
+            Guise::Vrc1 => self.own[((addr >> 12) & 0x07) as usize] = data,
+            Guise::Vrc3 => self.write_vrc3(addr, data),
+            Guise::Vrc6 => self.write_vrc6(addr, (addr & 0x03) as u8, data),
+            Guise::Vrc6b => self.write_vrc6(addr, ((addr & 0x01) * 2 + ((addr >> 1) & 0x01)) as u8, data),
+            Guise::Vrc7 => self.write_vrc7(addr, data),
+            Guise::H3001 => self.write_h3001(addr, data),
+            _ => {}
+        }
+    }
+
+    /// A write at $8000-$FFFF. `prg_ram` stays as it is.
+    pub fn write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        requires upper { 32768 ≤ addr }
+        ensures sem { self.new ≡ specs.guise_write self.old prg_ram.old addr «data» }
+        ensures ram { prg_ram.new ≡ prg_ram.old }
+    {
+        let guise = self.guise;
+        match &mut self.chip {
+            Chip::Plain | Chip::Timer(_) => {}
+            Chip::Mmc1(m) => m.write_port(addr, data),
+            Chip::Mmc3(m) => m.cpu_write(prg_ram, addr, data),
+            Chip::Vrc(v) => v.cpu_write(prg_ram, vrc_addr(guise, addr), data),
+            Chip::Mmc24(m) => m.cpu_write(prg_ram, addr, data),
+            Chip::Fme7(m) => m.cpu_write(prg_ram, addr, data),
+        }
+        self.write_own(addr, data);
+    }
+
+    /// A write below $8000, where some boards have a register too. The MMC1 only sees that there was one.
+    pub fn write_low(&mut self, addr: u16, data: u8)
+        requires low { addr < 32768 }
+        ensures sem { self.new ≡ specs.guise_write_low self.old addr «data» }
+    {
+        match &mut self.chip {
+            Chip::Mmc1(m) => m.write_port(addr, data),
+            _ => {}
+        }
+        let high = addr >= 0x6000;
+        let open = high && self.ram_writable();
+        match self.guise {
+            Guise::Konami => if high { self.own[0] = data; },
+            // Beside an MMC3 these take the writes that its RAM would take.
+            Guise::Qj => if open { self.own[0] = data; },
+            Guise::M189 => if addr >= 0x4100 { self.own[0] = data; },
+            Guise::Nanjing => if (addr & 0xFC00) == 0x5000 { self.own[((addr >> 8) & 0x03) as usize] = data; },
+            Guise::Tc3294 => {
+                if open && (self.byte(3) & 0x40) == 0 {
+                    let next = self.byte(4) & 0x03;
+                    self.own[next as usize] = data;
+                    self.own[4] = (next + 1) & 0x03;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---- Clocks ----
+
+    /// The VRC3 counts up in 16 bits, or in the low 8, and reloads those bits on overflow.
+    fn clock_vrc3(&mut self)
+        ensures sem { self.new ≡ specs.guise_clock_vrc3 self.old }
+    {
+        let latch = (self.byte(2) as u16) + (self.byte(3) as u16) * 256;
+        let short = (self.byte(1) & 0x04) != 0;
+        let mask: u16 = if short { 0x00FF } else { 0xFFFF };
+        if (self.byte(1) & 0x02) != 0 {
+            if (self.count & mask) == mask {
+                self.count = if short { (self.count & 0xFF00) + (latch & 0x00FF) } else { latch };
+                self.pending = true;
+            } else {
+                self.count = self.count.wrapping_add(1);
+            }
+        }
+    }
+
+    fn clock_own(&mut self)
+        ensures sem { self.new ≡ specs.guise_clock_own self.old }
+    {
+        match self.guise {
+            Guise::Vrc3 => self.clock_vrc3(),
+            // Down to 0, where it interrupts and stays.
+            Guise::H3001 => {
+                if (self.byte(12) & 0x80) != 0 && self.count > 0 {
+                    self.count = self.count - 1;
+                    if self.count == 0 {
+                        self.pending = true;
+                    }
+                }
+            }
+            // Its interrupt is bit 12 of the counter.
+            Guise::Lf36 => self.count = if (self.byte(1) & 0x01) != 0 { self.count.wrapping_add(1) } else { 0 },
+            _ => {}
+        }
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.guise_cpu_clock self.old }
+    {
+        match &mut self.chip {
+            Chip::Plain | Chip::Mmc24(_) => {}
+            Chip::Timer(v) => v.cpu_clock(),
+            Chip::Mmc1(m) => m.cpu_clock(),
+            Chip::Mmc3(m) => m.cpu_clock(),
+            Chip::Vrc(v) => v.cpu_clock(),
+            Chip::Fme7(m) => m.cpu_clock(),
+        }
+        self.clock_own();
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.guise_irq self.now }
+    {
+        match &self.chip {
+            Chip::Plain => self.pending || (self.count & 0x1000) != 0 && self.is_lf36(),
+            Chip::Mmc1(_) | Chip::Mmc24(_) => false,
+            Chip::Timer(v) => v.irq(),
+            Chip::Mmc3(m) => m.irq(),
+            Chip::Vrc(v) => v.irq(),
+            Chip::Fme7(m) => m.irq(),
+        }
+    }
+
+    fn is_lf36(&self) -> bool
+        ensures sem { result ≡ specs.guise_is_lf36 self.now.guise }
+    {
+        match self.guise {
+            Guise::Lf36 => true,
+            _ => false,
+        }
+    }
+
+    /// `Nanjing` takes the PPU's A9 when its A13 rises: the upper or the lower half of the screen.
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.guise_ppu_addr self.old addr }
+    {
+        match &mut self.chip {
+            Chip::Mmc1(m) => m.ppu_addr(addr),
+            Chip::Mmc3(m) => m.ppu_addr(addr),
+            _ => {}
+        }
+        match self.guise {
+            Guise::Nanjing => {
+                let high = ((addr >> 13) & 0x01) as u8;
+                if high != 0 && self.byte(14) == 0 {
+                    self.own[13] = ((addr >> 9) & 0x01) as u8;
+                }
+                self.own[14] = high;
+            }
+            _ => {}
+        }
+    }
+
+    /// After a read by the PPU: the latches of an MMC2 or an MMC4.
+    pub fn ppu_read_step(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.guise_ppu_read_step self.old addr }
+    {
+        match &mut self.chip {
+            Chip::Mmc24(m) => m.ppu_read_latch(addr),
+            _ => {}
+        }
+    }
+}
