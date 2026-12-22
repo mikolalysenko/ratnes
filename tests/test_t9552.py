@@ -101,16 +101,16 @@ class T9552Board(BoardCase):
         """Mirroring, RAM and the interrupt."""
         for key in ORDER:
             image = nes2(prg_rom(64), chr_rom(256), mapper=key[0], submapper=key[1], prg_ram_shift=7)
-            got = self.run_cmds(image, ["ci 2400;w A000 01;ci 2400;w A001 80;w 6123 5A;r 6123"])
-            self.assertEqual(got[-1], "5A")
-            self.assertNotEqual(got[0], got[1])
+            got = self.run_cmds(image, ["pw 2000 11;pw 2C00 22", "pr 2400;pr 2800;w A000 01;pr 2400;pr 2800",
+                                        "w A001 80;w 6123 5A;r 6123"])
+            self.assertEqual(got, ["22", "11", "11", "22", "5A"])
             line = self.run_cmds(image, ["w C000 01;w C001 00;w E001 00"] + ["pa 0000;clk 20;pa 1000;irq"] * 3)
             self.assertEqual(line, ["0", "1", "1"])
 
     def test_state(self):
         for key in ORDER:
             path = self.rom(nes2(prg_rom(64), chr_rom(256), mapper=key[0], submapper=key[1]))
-            done = subprocess.run([STATECHECK, "roundtrip", path], capture_output=True, timeout=60)
+            done = subprocess.run([STATECHECK, "roundtrip", path, "200", "3"], capture_output=True, timeout=60)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
 
 
