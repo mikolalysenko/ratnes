@@ -604,6 +604,28 @@ What the header calls saved RAM is this chip, always on 164 and at 512 bytes on 
 - `tests/test_board_autochr.py` checks the module against the wiki's tables and the data sheet; no test from hardware
   covers these boards.
 
+## Multicarts around an MMC1 (`crates/cart/src/board/mmc1multi.rt`, `mmc1multi_write.rt`)
+
+An `Mmc1` behind an outer bank register, one specification (`specs/Mmc1multi.antt`) and one codec. Two submappers of
+mapper 1 are here too, whose boards wire the chip differently.
+
+| Mapper | Board | Outer register |
+|---|---|---|
+| 1 submapper 5 | [SEROM, SHROM, SH1ROM](https://www.nesdev.org/wiki/NES_2.0_submappers) | None: 32 KiB of PRG that the MMC1 doesn't bank |
+| 1 submapper 7 | [Kaiser KS-7058](https://www.nesdev.org/wiki/INES_Mapper_171) | None: the nametables are wired as the header says |
+| [297](https://www.nesdev.org/wiki/NES_2.0_Mapper_297) | TXC 01-22110-000: one game for an MMC1, and one for a latch like mapper 70's | `$4120`, mask `$E100` |
+| [323](https://www.nesdev.org/wiki/NES_2.0_Mapper_323) | FARID_SLROM_8-IN-1 | Data at `$6000-$7FFF`, if the MMC1 enables RAM, until locked |
+| [374](https://www.nesdev.org/wiki/NES_2.0_Mapper_374) | Four games, the next one with each reset | The resets |
+| [404](https://www.nesdev.org/wiki/NES_2.0_Mapper_404) | JY012005; inner PRG banks of 128 or 256 KiB | Data at `$6000-$7FFF`, until locked |
+| [461](https://www.nesdev.org/wiki/NES_2.0_Mapper_461) | CM-9309: two games for an MMC1A, four of NROM-128 with a CHR chip of their own | Address bits 0 to 3 at `$6000-$7FFF` |
+| [543](https://www.nesdev.org/wiki/NES_2.0_Mapper_543) | CH-501; two chips of 32 KiB of saved RAM, one wired as on SOROM and one as on SNROM | Four bits, one by one at `$5000-$5FFF` |
+| [550](https://www.nesdev.org/wiki/NES_2.0_Mapper_550) | JY820845C: one block of games for an MMC1, three for a latch like MHROM's | Address bits 0 to 3 at `$7000-$7FFF`, until locked |
+
+- `UNPINNED`: that 297's latch and MMC1 each see only the writes of their own game, and that no latch has bus conflicts;
+  that 404's and 550's registers don't depend on the MMC1's bit that enables RAM; that the MMC1 also banks 461's second
+  CHR chip; that only 323 and 374 notice a reset.
+- `tests/test_board_mmc1multi.py` checks the module against the wiki's tables; no test from hardware covers these boards.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -623,10 +645,12 @@ These do, in `Cart::reset`:
 | [313](https://www.nesdev.org/wiki/NES_2.0_Mapper_313) | Any reset | Shows the next game |
 | [60](https://www.nesdev.org/wiki/INES_Mapper_060), [230](https://www.nesdev.org/wiki/INES_Mapper_230), [381](https://www.nesdev.org/wiki/NES_2.0_Mapper_381) | Any reset | Shows the next game; changes to the other chip; changes to the other half |
 | [162](https://www.nesdev.org/wiki/INES_Mapper_162), [163](https://www.nesdev.org/wiki/INES_Mapper_163), [164](https://www.nesdev.org/wiki/INES_Mapper_164), [558](https://www.nesdev.org/wiki/NES_2.0_Mapper_558) | Any reset | Clears the registers |
+| [323](https://www.nesdev.org/wiki/NES_2.0_Mapper_323) | Any reset | Clears the outer bank and the lock, but not the MMC1 |
+| [374](https://www.nesdev.org/wiki/NES_2.0_Mapper_374) | Any reset | Shows the next game |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
