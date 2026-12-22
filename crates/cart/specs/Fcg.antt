@@ -5,6 +5,7 @@
 -- - Mapper 153: https://www.nesdev.org/wiki/INES_Mapper_153
 -- - Mapper 157: https://www.nesdev.org/wiki/INES_Mapper_157
 -- - Mapper 159: https://www.nesdev.org/wiki/INES_Mapper_159
+-- - Mapper 636, experimental, from FCEUmm's source alone: a latch and the same EEPROM.
 --
 -- `regs` by the lower four bits of the address. `vram` holds 256 bytes for the first EEPROM,
 -- 128 for the Datach game cartridge's, and eight bytes of state for each (`Serial.antt`).
@@ -12,11 +13,13 @@
 from Prim.Native.Nat use ℕ
 from Rattle.cart.specs.Addressing use
     bank_offset, last_bank, read_chr, read_prg_ram, write_chr, write_prg_ram
+from Rattle.cart.specs.ExpLatch use exp_wired
 from Rattle.cart.specs.Serial use serial_drive, serial_high
 from Rattle.cart.types use
     board-Arrangement as Arrangement,
     board-fcg-Fcg as Fcg,
-    board-fcg-FcgKind as FcgKind
+    board-fcg-FcgKind as FcgKind,
+    Mirroring
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, length, ltb, not,
     true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌
@@ -35,7 +38,8 @@ fcg_kind mapper nes2 submapper battery =
     (cond (eqb mapper 153) (Some FcgKind.Jump2)
     (cond (eqb mapper 157) (cond battery (Some FcgKind.DatachTwo) (Some FcgKind.Datach))
     (cond (eqb mapper 159) (Some FcgKind.LzSmall)
-    None)))
+    (cond (eqb mapper 636) (Some FcgKind.M636)
+    None))))
 
 abbrev pub fcg_new : FcgKind → Fcg
 fcg_new kind = record {
@@ -68,6 +72,7 @@ fcg_plain_chr b =
         FcgKind.Jump2 ↦ true
         | FcgKind.Datach ↦ true
         | FcgKind.DatachTwo ↦ true
+        | FcgKind.M636 ↦ true
         | _ ↦ false
     ]
 
@@ -75,8 +80,11 @@ abbrev pub fcg_prg_page : Fcg → (len slot : ℕ) → ℕ
 fcg_prg_page b len slot =
     let inner = bit_and (fcg_reg b 8) 15 in
     let outer = bit_and (fcg_reg b 0) 1 * 16 in
+    let latch = fcg_reg b 8 in
     elim b.kind [
         FcgKind.Jump2 ↦ cond (eqb slot 0) (outer + inner) (outer + 15)
+        | FcgKind.M636 ↦
+            bit_or (bit_and (latch / 2) 15) (bit_and (latch / 8) 16) * 2 + bit_and slot 1
         | _ ↦ cond (eqb slot 0) inner (last_bank len 16384)
     ]
 
@@ -88,6 +96,7 @@ fcg_eeprom_bit b vram =
         | FcgKind.LzSaving ↦ Some (serial_high vram 384)
         | FcgKind.LzSmall ↦ Some (serial_high vram 384)
         | FcgKind.Datach ↦ Some (serial_high vram 384)
+        | FcgKind.M636 ↦ Some (serial_high vram 384)
         | FcgKind.DatachTwo ↦ Some (serial_high vram 384 && serial_high vram 392)
         | _ ↦ None
     ]
@@ -105,6 +114,7 @@ fcg_low_read b prg_ram vram addr =
     elim b.kind [
         FcgKind.Jump2 ↦
             cond (not (eqb (bit_and (fcg_reg b 13) 32) 0)) (read_prg_ram prg_ram addr) None
+        | FcgKind.M636 ↦ Some (cond (serial_high vram 384) 1 0)
         | _ ↦ eeprom
     ]
 
@@ -145,17 +155,40 @@ fcg_write_irq b latched which byte =
             (record b { irq_count = bit_or (bit_and b.irq_count 255) (byte * 256) }))
         b))
 
-abbrev pub fcg_cpu_write_reg : Fcg → (addr byte : ℕ) → Fcg
-fcg_cpu_write_reg b addr byte =
+-- Mapper 636: the latch, and the byte that holds the EEPROM's lines.
+abbrev pub fcg_write_636 : Fcg → (addr byte : ℕ) → Fcg
+fcg_write_636 b addr byte =
+    cond (leb 32768 addr) (record b { regs = set b.regs 8 byte })
+    (cond (leb 24576 addr) (record b { regs = set b.regs 13 byte })
+        b)
+
+abbrev pub fcg_write_bandai : Fcg → (addr byte : ℕ) → Fcg
+fcg_write_bandai b addr byte =
     let which = bit_and addr 15 in
     cond (fcg_hits_lz b addr || fcg_hits_fcg b addr)
         (fcg_write_irq (record b { regs = set b.regs which byte }) (fcg_hits_lz b addr) which byte)
         b
 
+abbrev pub fcg_cpu_write_reg : Fcg → (addr byte : ℕ) → Fcg
+fcg_cpu_write_reg b addr byte =
+    elim b.kind [
+        FcgKind.M636 ↦ fcg_write_636 b addr byte
+        | _ ↦ fcg_write_bandai b addr byte
+    ]
+
+-- SCL is D2 and SDA is D0.
+abbrev pub fcg_drive_636 : Fcg → (vram : List ℕ) → (addr : ℕ) → List ℕ
+fcg_drive_636 b vram addr =
+    let lines = fcg_reg b 13 in
+    cond (leb 24576 addr && ltb addr 32768)
+        (serial_drive vram 384 0 false
+            (not (eqb (bit_and lines 4) 0)) (not (eqb (bit_and lines 1) 0)))
+        vram
+
 -- The EEPROMs' lines after a write. With bit 7 of $800D set the board lets go of SDA, which is
 -- then high unless a chip pulls it low.
-abbrev pub fcg_cpu_write_vram : Fcg → (vram : List ℕ) → (addr : ℕ) → List ℕ
-fcg_cpu_write_vram b vram addr =
+abbrev pub fcg_drive_bandai : Fcg → (vram : List ℕ) → (addr : ℕ) → List ℕ
+fcg_drive_bandai b vram addr =
     let lines = fcg_reg b 13 in
     let clock = not (eqb (bit_and lines 32) 0) in
     let high : Bool = elim (fcg_eeprom_bit b vram) [ Some high ↦ high | None ↦ true ] in
@@ -172,6 +205,13 @@ fcg_cpu_write_vram b vram addr =
     ] in
     cond (leb 32768 addr) driven vram
 
+abbrev pub fcg_cpu_write_vram : Fcg → (vram : List ℕ) → (addr : ℕ) → List ℕ
+fcg_cpu_write_vram b vram addr =
+    elim b.kind [
+        FcgKind.M636 ↦ fcg_drive_636 b vram addr
+        | _ ↦ fcg_drive_bandai b vram addr
+    ]
+
 abbrev pub fcg_ppu_read_chr : Fcg → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
 fcg_ppu_read_chr b chr chr_ram addr =
     cond (fcg_plain_chr b)
@@ -184,12 +224,19 @@ fcg_ppu_write_chr b chr chr_ram addr byte =
         (write_chr chr chr_ram 8192 0 addr byte)
         (write_chr chr chr_ram 1024 (fcg_reg b (bit_and (addr / 1024) 7)) addr byte)
 
-abbrev pub fcg_arrangement : Fcg → Arrangement
-fcg_arrangement b =
+abbrev pub fcg_chosen_arrangement : Fcg → Arrangement
+fcg_chosen_arrangement b =
     let code = bit_and (fcg_reg b 9) 3 in
     cond (eqb code 0) Arrangement.Vertical
     (cond (eqb code 1) Arrangement.Horizontal
     (cond (eqb code 2) Arrangement.SingleLower Arrangement.SingleUpper))
+
+abbrev pub fcg_arrangement : Fcg → Mirroring → Arrangement
+fcg_arrangement b header =
+    elim b.kind [
+        FcgKind.M636 ↦ exp_wired header
+        | _ ↦ fcg_chosen_arrangement b
+    ]
 
 abbrev pub fcg_cpu_clock : Fcg → Fcg
 fcg_cpu_clock b =
