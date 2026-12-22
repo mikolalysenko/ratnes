@@ -60,7 +60,8 @@ read of `$5E00` sets every bit, and a read of `$5E01` returns eight of them and 
 - The 126's eight bits were found in the same way, from the [32 numbers in the game](https://problemkaputt.de/everynes.htm#vssystemprotections). That it has
   the 127's register is an inference, and those 32 numbers bear it out.
 - Of the chip in *Super Xevious* nobody knows more than [the game's two questions](https://problemkaputt.de/everynes.htm#vssystemprotections) and the answers it wants.
-  **This one is experimental**: ratnes gives those answers, and what it does at any other address or for any other question is made up.
+  **This one is experimental**: ratnes gives those answers, and what it does at any other address or for any other question is made up. `ratnes info`
+  says so too.
 
 `UNPINNED`: the register at power-on, which both games set before they use it; that a write to the chip does nothing; whether reads of
 `$1E00` and `$1E01` reach it too, since nothing on the 127's board seems to tell it A14.
