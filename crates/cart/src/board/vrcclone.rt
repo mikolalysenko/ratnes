@@ -1,0 +1,447 @@
+//! Boards around a VRC4 or VRC2, most of them clones of Konami's chips, with banks, RAM or an
+//! interrupt of their own; and two that only answer at a VRC's addresses. `vrcclone_write.rt` has
+//! the registers, this file what they select.
+//!
+//! - https://www.nesdev.org/wiki/VRC2_and_VRC4
+//! - https://www.nesdev.org/wiki/INES_Mapper_183 (PRG ROM at $6000)
+//! - https://www.nesdev.org/wiki/INES_Mapper_252, https://www.nesdev.org/wiki/INES_Mapper_253
+//!   (two CHR pages are RAM)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_266 (crossed address lines, 32 KiB of PRG)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_298 (another acknowledge register)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_308 (VRC2 with an interrupt counter)
+//! - Multicarts: https://www.nesdev.org/wiki/NES_2.0_Mapper_384,
+//!   https://www.nesdev.org/wiki/NES_2.0_Mapper_398, https://www.nesdev.org/wiki/NES_2.0_Mapper_447,
+//!   https://www.nesdev.org/wiki/NES_2.0_Mapper_448, https://www.nesdev.org/wiki/NES_2.0_Mapper_450
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_520 (PRG A18 on a CHR line)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_525 (discrete logic at a VRC2's addresses)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_528 (an FME-7's banks, a VRC's interrupt)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_542 (the console's RAM among the tiles)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_544 (writes to CHR ROM place CHR RAM)
+#![dialect(Rust)]
+
+use super::vrc24::Vrc24;
+use super::{Arrangement, bank_offset, ciram_index, read_chr, read_prg_ram, write_chr};
+
+const PRG_8K: usize = 8192;
+const CHR_1K: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VrcCloneKind {
+    M183,
+    M252,
+    M253,
+    M266,
+    M298,
+    M308,
+    M384,
+    M398,
+    M447,
+    M448,
+    M450,
+    M520,
+    M525,
+    M528,
+    M542,
+    M544,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VrcClone {
+    pub kind: VrcCloneKind,
+    /// The chip, whose A0 and A1 are here always the CPU's: `vrcclone_write.rt` crosses the lines.
+    /// 525 has none, and 528 only the VRC4's interrupt.
+    pub vrc: Vrc24,
+    /// What each board keeps beside its chip; `vrcclone_write.rt` says which is which.
+    pub regs: [u8; 16],
+    /// Which 1 KiB of $0000-$1FFF the PPU's address last lay in, whatever its A13: 398 and 520
+    /// wire a PRG line to the chip's CHR lines, which follow that address.
+    pub place: u8,
+    /// 308's low counter, of 12 bits.
+    pub count: u16,
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn vrcclone_kind(mapper: u16) -> Option<VrcCloneKind>
+    ensures sem { result ≡ specs.vrcclone_kind mapper }
+{
+    match mapper {
+        183 => Some(VrcCloneKind::M183),
+        252 => Some(VrcCloneKind::M252),
+        253 => Some(VrcCloneKind::M253),
+        266 => Some(VrcCloneKind::M266),
+        298 => Some(VrcCloneKind::M298),
+        308 => Some(VrcCloneKind::M308),
+        384 => Some(VrcCloneKind::M384),
+        398 => Some(VrcCloneKind::M398),
+        447 => Some(VrcCloneKind::M447),
+        448 => Some(VrcCloneKind::M448),
+        450 => Some(VrcCloneKind::M450),
+        520 => Some(VrcCloneKind::M520),
+        525 => Some(VrcCloneKind::M525),
+        528 => Some(VrcCloneKind::M528),
+        542 => Some(VrcCloneKind::M542),
+        544 => Some(VrcCloneKind::M544),
+        _ => None,
+    }
+}
+
+impl VrcClone {
+    /// UNPINNED: 0 in the registers whose page doesn't say what they start with.
+    pub fn new(kind: VrcCloneKind) -> VrcClone
+        ensures sem { result ≡ specs.vrcclone_new kind }
+    {
+        // Mapper 23's submapper 3 is a VRC2, 1 a VRC4, both with A0 and A1 on the CPU's.
+        let chip = match kind { VrcCloneKind::M308 | VrcCloneKind::M450 | VrcCloneKind::M525 => 3, _ => 1 };
+        let first = match kind { VrcCloneKind::M398 => 0xC0, VrcCloneKind::M544 => 0x80, _ => 0 };
+        VrcClone {
+            kind,
+            vrc: Vrc24::new(23, true, chip),
+            regs: [first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            place: 0,
+            count: 0,
+        }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.vrcclone_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.vrcclone_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    pub fn has(&self, index: usize, mask: u8) -> bool
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.vrcclone_has self.now index mask }
+    {
+        (self.byte(index) & mask) != 0
+    }
+
+    /// The 8 KiB page that the chip has on its PRG lines: the two that never move are the last of
+    /// the 32 it can reach.
+    fn own_page(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.vrcclone_own_page self.now slot }
+    {
+        if slot == 3 {
+            0x1F
+        } else if slot == 1 {
+            self.vrc.prg_bank1 as usize
+        } else if (slot == 2) == self.vrc.prg_swap {
+            self.vrc.prg_bank0 as usize
+        } else {
+            0x1E
+        }
+    }
+
+    /// 398: 32 KiB, picked by the outer register and a CHR line of the VRC4.
+    fn prg_398(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.vrcclone_prg_398 self.now slot }
+    {
+        let page = self.vrc.chr_bank(((self.place & 0x07) as u16) << 10);
+        if self.has(0, 0x80) {
+            slot + (page & 0x04) + ((self.reg(0) & 0x40) >> 3) + 0x10
+        } else {
+            self.own_page(slot) & 0x0F
+        }
+    }
+
+    /// 447: 128 KiB, or a game of 16 or 32 KiB, for which the VRC4 finds A14 low.
+    fn prg_447(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.vrcclone_prg_447 self.now slot }
+    {
+        let low = self.own_page(slot & 0x01);
+        let page = if !self.has(0, 0x04) {
+            self.own_page(slot)
+        } else if self.has(0, 0x02) {
+            low
+        } else {
+            (low & 0x1D) + (slot & 0x02)
+        };
+        (page & 0x0F) + ((self.reg(0) & 0x03) << 4)
+    }
+
+    /// 448: a UNROM of 128 KiB, a UOROM of 256 KiB or an AOROM of 256 KiB.
+    fn prg_448(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.vrcclone_prg_448 self.now slot }
+    {
+        let outer = self.reg(0);
+        let half = slot & 0x01;
+        let bank = if slot < 2 { self.vrc.prg_bank0 as usize } else { 0x0F };
+        if (outer & 0x08) != 0 {
+            slot + ((self.reg(1) & 0x07) << 2) + ((outer & 0x06) << 4)
+        } else if (outer & 0x04) != 0 {
+            half + ((bank & 0x0F) << 1) + ((outer & 0x06) << 4)
+        } else {
+            half + ((bank & 0x07) << 1) + ((outer & 0x03) << 4)
+        }
+    }
+
+    /// 520: PRG A18 is bit 3 of the CHR register that the PPU's address picks.
+    fn prg_520(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.vrcclone_prg_520 self.now slot }
+    {
+        let page = self.vrc.chr_bank(((self.place & 0x07) as u16) << 10);
+        (self.own_page(slot) & 0x1F) + ((page & 0x08) << 2)
+    }
+
+    /// 528: a page of the chosen game's ROM, the first of 128 KiB and the second of 256 KiB.
+    /// UNPINNED: that the second follows the first in the image.
+    fn game_528(&self, page: usize) -> usize
+        ensures sem { result ≡ specs.vrcclone_game_528 self.now page }
+    {
+        if self.byte(13) != 0 { (page & 0x1F) + 0x10 } else { page & 0x0F }
+    }
+
+    fn prg_528(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.vrcclone_prg_528 self.now slot }
+    {
+        if slot < 2 { self.game_528(self.reg(9 + slot)) } else { self.game_528(0x1C + slot) }
+    }
+
+    /// The 8 KiB page of PRG ROM at $8000, $A000, $C000 or $E000 (`slot` 0 to 3).
+    pub fn prg_page(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.vrcclone_prg_page self.now slot }
+    {
+        match self.kind {
+            // The VRC4 has the CPU's A13 and A14 crossed, for reads as for writes.
+            VrcCloneKind::M266 => {
+                let crossed = if slot == 1 { 2 } else if slot == 2 { 1 } else { slot };
+                (self.own_page(crossed) & 0x03) + (self.reg(0) & 0x0C)
+            }
+            VrcCloneKind::M384 | VrcCloneKind::M450 => {
+                (self.own_page(slot) & 0x0F) + ((self.reg(0) & 0x03) << 4)
+            }
+            VrcCloneKind::M398 => self.prg_398(slot),
+            VrcCloneKind::M447 => self.prg_447(slot),
+            VrcCloneKind::M448 => self.prg_448(slot),
+            VrcCloneKind::M520 => self.prg_520(slot),
+            // UNPINNED: the last 16 KiB at $C000, of which the page says nothing.
+            VrcCloneKind::M525 => if slot < 2 { (self.reg(0) & 0x0E) + slot } else { 0x0C + slot },
+            VrcCloneKind::M528 => self.prg_528(slot),
+            VrcCloneKind::M544 => if slot == 2 { self.reg(1) & 0x1F } else { self.own_page(slot) },
+            _ => self.own_page(slot),
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM at $6000, if ROM is there.
+    pub fn low_page(&self) -> Option<usize>
+        ensures sem { result ≡ specs.vrcclone_low_page self.now }
+    {
+        match self.kind {
+            VrcCloneKind::M183 => Some(self.reg(0)),
+            VrcCloneKind::M528 => if self.byte(8) == 1 { None } else { Some(self.game_528(self.reg(8))) },
+            VrcCloneKind::M542 => Some(0x0F),
+            _ => None,
+        }
+    }
+
+    fn read_rom(&self, prg: &[u8], page: usize, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.vrcclone_read_rom prg.now page addr }
+    {
+        if prg.is_empty() { None } else { Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)]) }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.vrcclone_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            self.read_rom(prg, self.prg_page(((addr >> 13) & 0x03) as usize), addr)
+        } else if addr >= 0x6000 {
+            match self.low_page() {
+                Some(page) => self.read_rom(prg, page, addr),
+                None => {
+                    if self.own_ram() {
+                        read_prg_ram(prg_ram, addr)
+                    } else if self.chip_ram(addr) {
+                        self.vrc.cpu_read(prg, prg_ram, addr)
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        }
+    }
+
+    /// 252 and 253: two pages of the VRC4's are RAM. 544: the last page above $7F that the PPU
+    /// wrote to says which are, and how many.
+    /// https://www.nesdev.org/wiki/NES_2.0_Mapper_544#CHR-RAM_Bank_Selection
+    fn window_544(&self, page: usize) -> bool
+        ensures sem { result ≡ specs.vrcclone_window_544 self.now page }
+    {
+        let quad = page & 0xFC;
+        let pair = page & 0xFE;
+        if self.has(0, 0x10) {
+            false
+        } else {
+            match self.byte(0) & 0x4A {
+                0x00 => quad == 0x28,
+                0x02 => quad == 0x00,
+                0x08 => quad == 0x4C,
+                0x0A => quad == 0x64,
+                0x40 => pair == 0x46,
+                0x42 => pair == 0x7C,
+                0x48 => pair == 0x04,
+                _ => false,
+            }
+        }
+    }
+
+    /// The 1 KiB page of CHR RAM that answers at `addr`, if RAM does beside the ROM.
+    fn ram_page(&self, addr: u16) -> Option<usize>
+        ensures sem { result ≡ specs.vrcclone_ram_page self.now addr }
+    {
+        let page = self.vrc.chr_bank(addr);
+        let ram = match self.kind {
+            VrcCloneKind::M252 => page == 6 || page == 7,
+            VrcCloneKind::M253 => page == 4 || page == 5,
+            VrcCloneKind::M544 => self.window_544(page),
+            _ => false,
+        };
+        if ram { Some(page & 0x01) } else { None }
+    }
+
+    /// The 1 KiB page of CHR ROM, or of the RAM of a board that has nothing else.
+    fn chr_page(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.vrcclone_chr_page self.now addr }
+    {
+        let low = ((addr as usize) >> 10) & 0x07;
+        let page = self.vrc.chr_bank(addr);
+        match self.kind {
+            VrcCloneKind::M384 | VrcCloneKind::M447 | VrcCloneKind::M450 => {
+                (page & 0x7F) + ((self.reg(0) & 0x03) << 7)
+            }
+            // The second CHR chip, in 8 KiB banks.
+            VrcCloneKind::M398 => {
+                if self.has(0, 0x80) {
+                    low + ((page & 0x07) << 3) + (self.reg(0) & 0x40) + 0x200
+                } else {
+                    page
+                }
+            }
+            VrcCloneKind::M448 => low,
+            VrcCloneKind::M520 => page & 0x07,
+            VrcCloneKind::M525 => self.reg(8 + low),
+            VrcCloneKind::M528 => self.reg(low) + (if self.byte(13) != 0 { 0x100 } else { 0 }),
+            _ => page,
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.vrcclone_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        match self.ram_page(addr) {
+            Some(page) => read_chr(&[], chr_ram, CHR_1K, page, addr),
+            None => read_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr),
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.vrcclone_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        match self.ram_page(addr) {
+            Some(page) => write_chr(&[], chr_ram, CHR_1K, page, addr, data),
+            None => write_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr, data),
+        }
+    }
+
+    /// 544 takes the low byte of the CHR page that the PPU writes to, if it is above $7F.
+    pub fn ppu_write_step(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.vrcclone_ppu_write_step self.old addr }
+    {
+        match self.kind {
+            VrcCloneKind::M544 => {
+                let page = self.vrc.chr_bank(addr);
+                if (page & 0x80) != 0 {
+                    self.regs[0] = page as u8;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.vrcclone_arrangement self.now }
+    {
+        match self.kind {
+            VrcCloneKind::M448 => {
+                if !self.has(0, 0x08) {
+                    self.vrc.arrangement()
+                } else if self.has(1, 0x10) {
+                    Arrangement::SingleUpper
+                } else {
+                    Arrangement::SingleLower
+                }
+            }
+            VrcCloneKind::M525 => if self.has(1, 0x01) { Arrangement::Horizontal } else { Arrangement::Vertical },
+            VrcCloneKind::M528 => {
+                match self.byte(12) & 0x03 {
+                    0 => Arrangement::Vertical,
+                    1 => Arrangement::Horizontal,
+                    2 => Arrangement::SingleLower,
+                    _ => Arrangement::SingleUpper,
+                }
+            }
+            _ => self.vrc.arrangement(),
+        }
+    }
+
+    /// Whether the console's RAM answers: at the nametables, and on 542 also at $0C00-$0FFF once
+    /// its register says so.
+    fn in_ciram(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.vrcclone_in_ciram self.now addr }
+    {
+        let tiles = match self.kind { VrcCloneKind::M542 => self.byte(0) != 0, _ => false };
+        addr >= 0x2000 || (tiles && (addr & 0x1C00) == 0x0C00)
+    }
+
+    /// Where in the console's RAM. 544 has a page for each nametable.
+    fn ciram_at(&self, addr: u16) -> usize
+        ensures inside { result < 2048 }
+        ensures sem { result ≡ specs.vrcclone_ciram_at self.now addr }
+    {
+        let table = ((addr >> 10) & 0x03) as usize;
+        let within = (addr & 0x03FF) as usize;
+        if addr < 0x2000 {
+            0x400 + within
+        } else {
+            match self.kind {
+                VrcCloneKind::M544 => (self.reg(4 + table) & 0x01) * CHR_1K + within,
+                _ => ciram_index(self.arrangement(), addr),
+            }
+        }
+    }
+
+    pub fn ppu_read(&self, chr: &[u8], chr_ram: &[u8], ciram: &[u8; 2048], addr: u16) -> u8
+        ensures sem { result ≡ specs.vrcclone_ppu_read self.now chr.now chr_ram.now ciram.now addr }
+    {
+        if self.in_ciram(addr) {
+            ciram[self.ciram_at(addr)]
+        } else {
+            self.ppu_read_chr(chr, chr_ram, addr)
+        }
+    }
+
+    pub fn ppu_write_ciram(&self, ciram: &mut [u8; 2048], addr: u16, data: u8)
+        ensures sem { ciram.new ≡ specs.vrcclone_ppu_write_ciram self.now addr «data» ciram.old }
+    {
+        if self.in_ciram(addr) {
+            ciram[self.ciram_at(addr)] = data;
+        }
+    }
+}
