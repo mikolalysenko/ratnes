@@ -413,19 +413,19 @@ class PipeTests(unittest.TestCase):
 
         s = self.open_pipe(rom_path)
         p0 = s.cmd("ppu")
-        self.assertEqual(p0, "ok ppu 0 0 0 0 0000")
+        self.assertEqual(p0, "ok ppu 0 6 0 0 0000")
 
-        # Hold pads for 100 CPU cycles and verify PPU advances (300 dots on NTSC).
+        # Hold pads for 100 CPU cycles and verify PPU advances (300 dots on NTSC, from dot 6).
         r_cyc = s.cmd("step_cycles 100 00 00")
         parts = r_cyc.split(" ")
         self.assertEqual(parts[:3], ["ok", "cycles", "100"])
         self.assertEqual(int(parts[4]), 100)
         self.assertEqual(int(parts[5]), 0)
-        self.assertEqual(int(parts[6]), 300)
+        self.assertEqual(int(parts[6]), 306)
 
         p1 = s.cmd("ppu")
         ppu_parts = p1.split(" ")
-        self.assertEqual(ppu_parts[:5], ["ok", "ppu", "0", "300", "0"])
+        self.assertEqual(ppu_parts[:5], ["ok", "ppu", "0", "306", "0"])
         self.assertEqual(int(ppu_parts[5]), 100)
         self.assertEqual(len(ppu_parts[6]), 4)
 

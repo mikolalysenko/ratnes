@@ -645,7 +645,7 @@ class SpeedrunReceipt(Speedrun):
 # The CPU cycle on which a read of $2002 suppresses the first vblank flag if the PPU powers on
 # two dots ahead at alignment 0, and sees nothing amiss if it is 0 dots or 1 dot ahead
 # (tests/test_power_on_phase.py).
-RACE_CYCLE = 27394
+RACE_CYCLE = 27392
 
 
 def race_rom():

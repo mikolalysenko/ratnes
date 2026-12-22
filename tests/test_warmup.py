@@ -262,11 +262,11 @@ class WarmupEdgeTests(unittest.TestCase):
                     region,
                     f"t {pre * 341 + 2}",  # past first (pre, 1) -> warm=0
                     "state",
-                    "reset",               # re-arms warm=1 and restarts the beam at (0, 0)
+                    "reset",               # re-arms warm=1 and restarts the beam at (0, 6)
                     "state",
                     "w 5 0x34",
                     "state",
-                    f"t {pre * 341 + 1}",  # to (pre, 1) again, just before dot 1
+                    f"t {pre * 341 + 1 - 6}",  # to (pre, 1) again, just before dot 1
                     "pos",
                     "state",
                     "w 5 0x34",

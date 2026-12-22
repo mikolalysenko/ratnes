@@ -105,9 +105,9 @@ Hardware sources for console variants:
 - `clock::timing` ensures `result ≡ specs.timing_spec region` (plus divider/offset bounds).
 - `Clock::power_on` ensures `result ≡ specs.clock_power_on timing alignment` (plus
   `ppu_div ≤ ppu_wait ≤ 2 * ppu_div - 1`).
-- `clock::lead_dots` ensures `result ≡ specs.lead_dots timing dot_offset` (`dot_offset`
-  modulo the dots that begin in one CPU cycle, rounded up: 3 on NTSC and Dendy, 4 on PAL)
-  and `result < 4`.
+- `clock::lead_dots` ensures `result ≡ specs.lead_dots timing dot_offset` (the six dots of
+  `clock::RELEASE_LEAD`, and `dot_offset` modulo the dots that begin in one CPU cycle, rounded
+  up: 3 on NTSC and Dendy, 4 on PAL) and `result < 10`.
 
 ### Controller ports (`ports.rt`)
 
@@ -200,7 +200,8 @@ for any deterministic single-cycle function agreeing with `step`, `RunFrameExec`
 - `Counters::zero` ensures `result ≡ record { master = 0; cycles = 0; frames = 0; vblanks = 0 }`.
 - `nes::ppu_power_on_ahead` ensures `result ≡ specs.ppu_power_on_ahead region dot_offset`:
   the power-on PPU with its dot counter `lead_dots` dots into the top scanline.
-  `ppu_power_on_ahead_zero` (in `specs/Clock.antt`) proves that offset 0 is `ppu_power_on`.
+  `ppu_power_on_ahead_zero` (in `specs/Clock.antt`) proves that offset 0 is `ppu_power_on` with
+  its dot counter at 6.
 - `Nes::power_on` ensures `ok_state`: when `Ok(nes)`, `region`, `clock` (and
   `ppu_div ≤ ppu_wait ≤ 2 * ppu_div - 1`), `counters` (all zero), `ppu`
   (`ppu_power_on_ahead region config.dot_offset`), `apu`
