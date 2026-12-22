@@ -1,0 +1,155 @@
+//! The control panel of Nintendo's Vs. System: coin slots, a service button and eight DIP
+//! switches on the lines that a home console leaves open, and the watchdog that resets the board
+//! when the game stops reading them. It stands outside the console: a host calls `Panel::clock`
+//! once after every CPU cycle and gives `Panel::lines` as the ports of the next
+//! `Nes::cycle_lines`. `cycle` does both, and has the console's own PPU too.
+//! - https://www.nesdev.org/wiki/Vs._System#Registers
+//! - https://nesdev.org/VSSCHEM.pdf (the board MDS-02-CPU)
+#![dialect(Rust)]
+
+use super::{Input, Nes, Output, SWAPPED, Wires};
+
+/// The board has two CPUs, each with a panel of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Panel {
+    /// The DIP switches: bit 0 is switch 1, and a set bit is a switch that is on.
+    pub switches: u8,
+    /// Whether this is the second CPU's panel. The board resets if that CPU stops reading $4017,
+    /// so it is also the one that runs a game for a single CPU.
+    /// https://forums.nesdev.org/viewtopic.php?p=127463#p127463
+    pub sub: bool,
+    /// CPU cycles for which a falling coin holds its contact closed: it differs from coin to coin.
+    pub fall: u32,
+    /// CPU cycles without a read of $4017 after which the watchdog resets the board. A resistor
+    /// and a capacitor set it, so it is a parameter.
+    pub patience: u32,
+    /// CPU cycles for which the contact of each coin slot stays closed.
+    pub coins: [u32; 2],
+    /// CPU cycles since the last read of $4017.
+    pub quiet: u32,
+}
+
+/// 65 ms, about the middle of eight coins that were timed on a board, from 50 to 80 ms.
+/// https://forums.nesdev.org/viewtopic.php?p=127443#p127443
+pub const FALL: u32 = 116_000;
+
+/// 1.28 s, the middle of six times measured on one board, from 1.23 to 1.33 s.
+/// https://forums.nesdev.org/viewtopic.php?p=127443#p127443
+pub const PATIENCE: u32 = 2_290_000;
+
+impl Panel {
+    pub fn power_on(switches: u8, sub: bool, fall: u32, patience: u32) -> Panel
+        ensures sem { result ≡ specs.panel_power_on switches sub fall patience }
+    {
+        Panel { switches, sub, fall, patience, coins: [0, 0], quiet: 0 }
+    }
+
+    /// A coin falls through the first slot, or the second.
+    pub fn insert(&mut self, second: bool)
+        ensures sem { self.new ≡ specs.panel_insert self.old second }
+    {
+        if second {
+            self.coins[1] = self.fall;
+        } else {
+            self.coins[0] = self.fall;
+        }
+    }
+
+    /// The ports for `Nes::cycle_lines`. Inverting buffers drive D1-D7 of both ports, and D1's
+    /// input is open, which they read as high. D0 stays the stick's.
+    pub fn lines(&self, service: bool) -> [u16; 2]
+        ensures sem { result ≡ specs.panel_lines self.now service }
+    {
+        let button = if service { 0x04 } else { 0 };
+        let low = ((self.switches & 0x03) as u16) << 3;
+        let coin1 = if self.coins[0] != 0 { 0x20 } else { 0 };
+        let coin2 = if self.coins[1] != 0 { 0x40 } else { 0 };
+        let second = if self.sub { 0x80 } else { 0 };
+        let high = (self.switches & 0xFC) as u16;
+        [crate::DRIVEN | button | low | coin1 | coin2 | second, crate::DRIVEN | high]
+    }
+
+    /// One CPU cycle, with the ports' /OE mask (bit 1 = $4017) as the cycle left it. Returns
+    /// whether the watchdog pulls the reset line. UNPINNED: for how long it does; here it is one
+    /// cycle, for nothing on the board moves while the line is low.
+    pub fn clock(&mut self, oe: u8) -> bool
+        ensures sem { (self.new, result) ≡ specs.panel_clock self.old oe }
+    {
+        self.coins = [fallen(self.coins[0]), fallen(self.coins[1])];
+        if oe & 2 != 0 || !self.sub {
+            self.quiet = 0;
+            return false;
+        }
+        if self.quiet >= self.patience {
+            self.quiet = 0;
+            return true;
+        }
+        self.quiet = self.quiet.wrapping_add(1);
+        false
+    }
+}
+
+/// One cycle less for a contact that is closed.
+fn fallen(left: u32) -> u32
+    ensures sem { result ≡ specs.coin_fallen left }
+{
+    if left == 0 { 0 } else { left - 1 }
+}
+
+/// `Wires::ppu` for the PPU that byte 13 of the header names. What the four 2C05 return was not
+/// read from the chips: it is what games expect of them, and no game expects anything of the
+/// first, whose value here (UNPINNED) goes on with the row of the others.
+/// https://www.nesdev.org/wiki/PPU_registers#2C05_identifier
+/// https://www.nesdev.org/wiki/NES_2.0#Vs._PPU_types_(Header_byte_13_D3..D0)
+pub fn identifier(ppu: u8) -> u8
+    ensures sem { result ≡ specs.vs_identifier ppu }
+{
+    match ppu {
+        8 => SWAPPED | 0x1E,
+        9 => SWAPPED | 0x3D,
+        10 => SWAPPED | 0x1C,
+        11 => SWAPPED | 0x1B,
+        _ => 0,
+    }
+}
+
+/// One CPU cycle of the console with its panel and the PPU that byte 13 of the header names.
+/// Returns whether the watchdog pulls the reset line.
+///
+/// The RGB PPUs have the timing of the first 2C03: they never leave out a dot of an odd frame. So
+/// here every frame is an even one. https://www.nesdev.org/wiki/PPU_variants#RGB
+pub fn cycle(
+    nes: &mut Nes,
+    panel: &mut Panel,
+    service: bool,
+    ppu: u8,
+    input: Input,
+    out: &mut Output,
+) -> bool
+    ensures sem {
+        specs.vs_cycle_post nes.old nes.new panel.old panel.new out.old out.new input service ppu result
+    }
+{
+    let ports = panel.lines(service);
+    let chip = identifier(ppu);
+    nes.cycle_lines(input, Wires { ports, ppu: chip, irq: false }, out);
+    nes.ppu.odd_frame = false;
+    panel.clock(nes.ports.oe)
+}
+
+/// The sticks as the ports have them. The left stick is on $4017 and the right one on $4016, and
+/// some games give the first player the left one: then the directions and the buttons A and B of
+/// `pads` change places. The panel's buttons 1 to 4 stay, where a home console has Select and
+/// Start. https://forums.nesdev.org/viewtopic.php?p=220654#p220654
+pub fn sticks(pads: [u8; 2], left_first: bool) -> [u8; 2]
+    ensures sem { result ≡ specs.panel_sticks pads left_first }
+{
+    if left_first {
+        [
+            (pads[0] & 0x0C) | (pads[1] & 0xF3),
+            (pads[1] & 0x0C) | (pads[0] & 0xF3),
+        ]
+    } else {
+        pads
+    }
+}

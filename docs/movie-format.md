@@ -252,7 +252,7 @@ to report the movie's own `region` header.
 - Any expansion device on `port2` (`other:<id>`).
 - Any raw port frame (`fraw`, or FM2 frames parsed into `raw_ports`).
 - Extra command bits on any frame line (`+XX` / FM2 bits 2..7 such as FDS disk
-  insert `0x04`, FDS disk select `0x08`, VS coin `0x10`). With a disk, the first two are replayed.
+  insert `0x04`, FDS disk select `0x08`, VS coin `0x10`). With a disk, the first two are replayed, and for a Vs. System the last.
 - Cycle events that press buttons on a port declared `none`.
 - A movie whose `region` disagrees with the single region explicitly stated by
   a ROM header, unless `--region` is passed.
