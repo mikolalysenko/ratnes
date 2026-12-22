@@ -666,6 +666,27 @@ One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (
   which address lines 452's latch has, for the page gives twelve of the sixteen bits.
 - `tests/test_board_lone.py` checks the module against the wiki's tables; no test from hardware covers these boards.
 
+## Several chips in one (`crates/cart/src/board/multichip.rt`, `multichip_write.rt`)
+
+An MMC1, an MMC3 and a VRC2 or VRC4 on one board, of which one at a time has the ROM. The state (`MultiChip`) holds
+the state of all three and 8 bytes of registers; the specification is `specs/Multichip.antt`, over those of the chips.
+
+| Mapper | Board | Chips | What puts one in place |
+|---|---|---|---|
+| [14](https://www.nesdev.org/wiki/INES_Mapper_014) | SL-1632 | MMC3, VRC2 | `$A131`, with CHR A18 for each of three parts of the pattern tables |
+| [116](https://www.nesdev.org/wiki/INES_Mapper_116) | SOMARI-P | MMC1, MMC3, VRC2 | `$4100` (mask `$E100`), with CHR A18; submapper 2 has a Huang-2, whose MMC1 has a line less for PRG |
+| [351](https://www.nesdev.org/wiki/NES_2.0_Mapper_351) | Techline XB | MMC1, MMC3, VRC4 | `$5000`, with a CHR bank; `$5001` a PRG bank, `$5002` how large the game is and whether its tiles are RAM |
+| [556](https://www.nesdev.org/wiki/NES_2.0_Mapper_556) | JY-215 | MMC3, VRC4 | The third of four registers in turn at `$5000`, which are those of mapper 45 but for that |
+
+- A chip keeps its registers while another is in place. `UNPINNED`: that it counts nothing then, and that its interrupt
+  doesn't reach the CPU.
+- 116: the two cartridges of submappers 0 and 1 differ in whether the MMC1's serial register starts over when it is put
+  in place. Submapper 3 is a multicart that shows its next game with each reset.
+- 351: in CHR RAM mode the CHR ROM continues the PRG ROM. `UNPINNED`: how a small game's lines and the outer bank's meet.
+- 14: the wiki quotes one emulator in which the nametables follow the VRC2 only, and says that others disagree. Here they
+  follow the chip in place, `UNPINNED`.
+- `tests/test_board_multichip.py` checks the module against the wiki's tables; no test from hardware covers these boards.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -688,10 +709,13 @@ These do, in `Cart::reset`:
 | [323](https://www.nesdev.org/wiki/NES_2.0_Mapper_323) | Any reset | Clears the outer bank and the lock, but not the MMC1 |
 | [374](https://www.nesdev.org/wiki/NES_2.0_Mapper_374) | Any reset | Shows the next game |
 | [354](https://www.nesdev.org/wiki/NES_2.0_Mapper_354) | Any reset | Clears the latch |
+| [116](https://www.nesdev.org/wiki/INES_Mapper_116), submapper 3 | Any reset | Shows the next game, with the MMC3 in place |
+| [351](https://www.nesdev.org/wiki/NES_2.0_Mapper_351) | Any reset | Clears the registers |
+| [556](https://www.nesdev.org/wiki/NES_2.0_Mapper_556) | Any reset | As at power-on (`UNPINNED`) |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
