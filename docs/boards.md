@@ -1015,6 +1015,102 @@ evidence in this file: it says what emulators agree on, not what a cartridge doe
   Over random register writes, `ratnes` and four other cores agree wherever those agree among themselves, but for the
   MMC3's registers before their first write, which are 0 here and 0, 2, 4, 5, 6, 7, 0 and 1 there.
 
+## Experimental boards (`crates/cart/src/board/exp.rt`)
+
+These boards have a number, and at most a name on the wiki, and we found no description of any of them. Other emulators run
+images with their numbers. For these, unlike for the boards of the section above, an emulator's **source was read** for what each
+register selects: [FCEUmm's](https://github.com/libretro/libretro-fceumm/tree/fb919fb/src/boards), one file for each board.
+Nothing was copied from it; the code and the specifications are our own.
+
+So the proofs say that `ratnes` does what these tables say, and the tests that this is what FCEUmm does. Nothing says that a
+cartridge does the same, and **all of it is `UNPINNED`**. `ratnes info` prints `experimental: yes` for these numbers and for
+those of the section above, and the README counts both apart from the boards that somebody has described.
+
+### A latch (`exp_latch.rt`)
+
+`A` is the address of the last write to `$8000-$FFFF`, `D` its byte and `R0` to `R3` are registers elsewhere. `32K(b)` is the 32 KiB
+with the 16 KiB bank `b`, `16K(b)` that bank twice, `UNROM(b)` bank `b` at `$8000` and `b | 7` at `$C000`. CHR is 8 KiB; a dash
+is one bank, as a rule of RAM. H and V are horizontal and vertical mirroring, lower and upper are one screen.
+
+| Mapper | Name | PRG | CHR | Nametables |
+|---|---|---|---|---|
+| 459 | 8-in-1 | `A & 4 ? 32K((A >> 5) << 1) : UNROM((A >> 5) << 1)` | `((A & 3) \| ((A >> 2) & 4) \| ((A >> 4) & 8)) & (A & 8 ? 0x0F : 8)` | `A & 0x100 ? H : V` |
+| 462 | 971107-00G | `R0 & 0x40 ? 32K((((R0 >> 3) & 0x18) \| (D & 7)) << 1) : UNROM(((R0 >> 2) & 0x38) \| (D & 7))` | — | `R0 & 0x40 ? D & 0x10 ? upper : lower : (R0 & 0x10) == 0 ? H : V` |
+| 463 | YH810X1 | `(R0 & 4) == 0 ? 32K(R1) : 16K(R1)` | `R2` | `R0 & 1 ? H : V` |
+| 464 | NTDEC 9012 | `A & 0x40 ? 32K(A >> 7) : 16K(A >> 7)` | `A & 0x1F` | `A & 0x20 ? H : V` |
+| 465 | ET-120 | `A & 0x200 ? UNROM(((A >> 2) & 0x18) \| ((A >> 5) & 0x20) \| (D & 7)) : A & 1 ? 32K(((A >> 2) & 0x1F) \| ((A >> 5) & 0x20)) : 16K(((A >> 2) & 0x1F) \| ((A >> 5) & 0x20))` | — | `A & 2 ? H : V` |
+| 466 | Keybyte Computer | `R0 & 0x40 ? (R0 & 0x10) == 0 ? 32K((R1 << 5) \| ((R0 << 1) & 0x1E) \| ((R0 >> 5) & 1)) : 16K((R1 << 5) \| ((R0 << 1) & 0x1E) \| ((R0 >> 5) & 1)) : UNROM((R1 << 5) \| ((R0 << 1) & 0x18) \| (D & 7))` | — | `R0 & 0x80 ? H : V` |
+| 476 | Croaky Karaoke | `R2 & 4 ? 32K(R0 << 1) : 16K(R0)` | — | `R2 & 1 ? H : V` |
+| 477 | 15-in-1 | `D & 0x0E ? 0xFF, D : 32K(D)` | `D` | header |
+| 482 | K-1079 | `(D & 0x80) == 0 ? 32K(D & 0x3F) : 16K(D & 0x3F)` | — | `D & 0x40 ? H : V` |
+| 485 | 0359 | `(D & 0x20) == 0 ? 32K((D & 0x1F) \| (R0 << 5)) : 16K((D & 0x1F) \| (R0 << 5))` | — | `D >> 6`: 0 lower, 1 V, 2 H, 3 upper |
+| 488 | HC001 | `A & 4 ? 32K((A << 1) \| ((A >> 4) & 1)) : 16K((A << 1) \| ((A >> 4) & 1))` | `A` | header |
+| 489 | N-80 | `(D & 0x1F) == 2 ? 32K(D) : 16K(D)` | `D` | `D >> 6`: 0 the last nametable alone in the second KiB, 1 V, 2 H, 3 upper |
+| 491 | Sane Ting 5-in-1 | `(A & 8) == 0 ? 32K(A) : 16K(A)` | `D` | `A & 0x10 ? H : V` |
+| 492 | K-3069/12-28 | `A & 0x20 ? 32K(A >> 3) : 16K(A >> 3)` | `((A >> 1) & 3) \| ((A >> 2) & 0x0C)` | `A & 1 ? H : V` |
+| 494 | CH512K/OK-103 | `A & 0x100 ? (A & 1) == 0 ? 32K(A >> 2) : 16K(A >> 2) : UNROM(A >> 2)` | `((A >> 5) & 7) \| ((A >> 1) & 8)` | `A & 2 ? H : V` |
+| 564 | bd23.pcb | `32K(D << 1)` | — | `D & 0x20 ? D & 0x10 ? upper : lower : D & 0x10 ? H : V` |
+| 573 | 5068 | `A & 2 ? ((A << 3) & 0x10) \| (D & 0x0F), ((A << 3) & 0x10) \| 0x0F : UNROM(((A << 3) & 0x18) \| (D & 7))` | — | header |
+| 574 | FC-40 | `A & 0x40 ? 32K((((A >> 2) & 0x3FF8) \| (D & 7)) << 1) : A & 0x20 ? 32K((((A >> 2) & 0x3FFC) \| (D & 3)) << 1) : 32K((((A >> 2) & 0x3FFC) \| (A & 3)) << 1)` | — | `A & 0x60 ? D & 0x10 ? upper : lower : D & 0x10 ? H : V` |
+| 575 | W-03 | `(A & 6) == 6 ? 32K(A) : 16K(A)` | `A` | `A & 8 ? H : V` |
+| 576 | J-2096 | `(A & 0x100) == 0 ? 32K(A >> 4) : 16K(A >> 4)` | `A` | `A & 0x200 ? H : V` |
+| 577 | KN-29 | `16K(A)` | `A >> 1` | header |
+| 579 | T-215 | `A & 0x200 ? UNROM((A >> 2) & 0x1F) : A & 1 ? 32K((A >> 2) & 0x1F) : 16K((A >> 2) & 0x1F)` | — | `A & 2 ? H : V` |
+| 580 | ET-156 | `A & 1 ? 32K(A >> 4) : 16K(A >> 4)` | `A & 1 ? ((A >> 3) & 0x1FFC) \| ((A >> 2) & 3) : ((A >> 3) & 0x1FFE) \| ((A >> 2) & 1)` | `A & 2 ? H : V` |
+| 581 | ET-82 | `A & 0x20 ? 32K(((A >> 1) & 0x20) \| (A & 0x1F)) : UNROM(((A >> 1) & 0x20) \| (A & 0x1F))` | — | `A & 0x80 ? H : V` |
+| 582 | A9778 | `(R1 << 3) \| (R0 & 7), (R3 << 3) \| (R2 & 7)` | — | header |
+| 583 | 8203 | `A & 0x20 ? 32K((((A >> 1) & 0x7FF8) \| (D & 7)) << 1) : (A & 0x18) == 0x18 ? (A & 0xFFF0) \| ((A << 3) & 8) \| (D & 3), (A & 0xFFF0) \| ((A << 3) & 8) \| 3 : UNROM((A & 0xFFF0) \| ((A << 3) & 8) \| (D & 7))` | — | `A & 0x20 ? D & 0x10 ? upper : lower : (A & 0x18) == 0x18 ? H : V` |
+| 584 | ST-32 | `R0 & 0x20 ? 32K(R0) : 16K(R0)` | `R1` | `(R1 & 0x20) == 0 ? H : V` |
+| 585 | FE-01-1 | `A & 1 ? 32K(A >> 1) : 16K(A >> 1)` | `A >> 1` | `(A & 0x10) == 0 ? H : V` |
+| 586 | HN-02 | `(A & 8) == 0 ? 32K(A) : 16K(A)` | `A` | `(A & 8) == 0 ? H : V` |
+| 589 | 810706 | `A & 0x20 ? UNROM(((A >> 1) & 8) \| (D & 7)) : 16K(0x10 \| ((A >> 1) & 7))` | — | `A & 1 ? H : V` |
+| 590 | 810430 | `D & 8 ? 32K(D) : 16K(D)` | `D` | header |
+| 591 | 07027/810543 | `(A & 0x0C) == 0x0C ? 32K(A >> 1) : 16K(A >> 1)` | `A` | `(A & 8) == 0 ? H : V` |
+| 592 | 8-in-1 1991 | `16K(D)` | `D` | `D & 8 ? H : V` |
+| 592, submapper 1 | The same with 32 KiB | `32K(D << 1)` | `D` | `D & 8 ? H : V` |
+| 599 | ET-133A | Two chips, see below | `((A >> 6) & 0x3FC) \| (D & 3)` | `A & 2 ? H : V` |
+| 603 | J-2061 | `16K(A >> 2)` | `A` | header |
+| 606 | T4IN1 | `R0 & 0x80 ? 32K((((R0 >> 2) & 8) \| ((R0 >> 4) & 4) \| (D & 3)) << 1) : UNROM(((R0 >> 1) & 0x10) \| ((R0 >> 3) & 8) \| (D & 7))` | — | `R0 & 0x80 ? D & 0x10 ? upper : lower : D & 0x10 ? H : V` |
+| 607 | 4705 | `R0 & 0x10 ? UNROM((R0 << 3) \| (D & 7)) : 32K((((R0 << 3) & 4) \| ((D >> 1) & 3)) << 1)` | — | `R0 & 0x20 ? H : V` |
+| 608 | A-23 | `UNROM((A << 3) \| (D & 7))` | — | `(A & 4) == 0 ? H : V` |
+| 610 | J-2042 | `(R0 & 0x10) == 0 ? 32K(R0 << 1) : 16K(R0 << 1)` | `(R0 << 2) \| (D & 3)` | `R0 & 8 ? H : V` |
+| 611 | T-124/43-117/831049 | `(A & 0x0C) == 0x0C ? 32K(A >> 2) : 16K(A >> 2)` | `((A >> 1) & 4) \| (A & 3)` | header |
+| 612 | K-3004 | `UNROM((R0 << 3) \| (D & 7))` | — | header |
+| 619 | 68-in-1 | `(A & 0x1000) == 0 ? 32K(A >> 6) : 16K(A >> 6)` | `A` | `A & 0x2000 ? H : V` |
+| 622 | 3945 | `A & 0x10 ? 32K(((A >> 2) & 8) \| (A & 7)) : 16K(((A >> 2) & 8) \| (A & 7))` | `((A >> 2) & 8) \| (A & 7)` | `A & 8 ? H : V` |
+| 623 | J-2083 | `R0 & 8 ? UNROM(D & 0x0F) : 32K(D)` | — | header |
+| 624 | KL-08/KL-09B | `(A & 1) == 0 ? 32K(A >> 1) : 16K(A >> 1)` | `A >> 1` | `(A & 0x10) == 0 ? H : V` |
+| 625 | ET-20 | `A & 8 ? UNROM(((D >> 1) & 0x40) \| (((A << 5) ^ (D >> 2)) & 0x20) \| (D & 0x1F)) : (D & 0x20) == 0 ? 32K(((D >> 1) & 0x40) \| (((A << 5) ^ (D >> 2)) & 0x20) \| (D & 0x1F)) : 16K(((D >> 1) & 0x40) \| (((A << 5) ^ (D >> 2)) & 0x20) \| (D & 0x1F))` | — | `(D & 0x40) == 0 ? H : V` |
+| 626 | 90-in-1 | `A & 0x200 ? 32K((A << 1) \| ((A >> 8) & 1)) : 16K((A << 1) \| ((A >> 8) & 1))` | — | `A & 0x80 ? H : V` |
+| 627 | 821134 | `A & 0x40 ? 32K(A >> 2) : 16K(A >> 2)` | `((A >> 1) & 0x1C) \| (A & 3)` | `A & 0x80 ? H : V` |
+| 628 | GC004 | `A & 0x200 ? (A & 1) == 0 ? 32K(A >> 2) : 16K(A >> 2) : UNROM(A >> 2)` | `((A >> 6) & 4) \| ((A >> 5) & 3)` | `A & 2 ? H : V` |
+| 632 | FC-71 | `UNROM(((A >> 1) & 0x7FF8) \| (D & 7))` | — | header |
+| 633 | P012IN1 | `D == 0x32 ? 0x1A, 0x1B : UNROM(((D >> 1) & 0x78) \| (D & 7))` | — | `D & 0x20 ? H : V` |
+| 634 | 125 | `D & 0x80 ? 32K((D >> 4) << 1) : 16K(D >> 4)` | `D` | `D & 1 ? H : V` |
+| 639 | 3933 | `32K(((A << 2) \| ((D >> 4) & 3)) << 1)` | `(A << 2) \| (D & 3)` | `A & 4 ? H : V` |
+
+- Registers: 462 `$A000-$BFFF`; 463 `$5000-$5FFF` with A4 high, by A0 and A1; 466 `$5000-$5FFF` by A11, and what it keeps is
+  the address's lower byte; 476 `$5000-$5FFF` by A8 and A9; 485, 610 and 623 `$5000-$5FFF`; 582 `$8000-$FFFF` by A13 and A14, all
+  `$FF` at power-on; 584 `$4020-$7FFF` with A8 high, by A13; 606 and 607 `$6000-$7FFF`, where 606's locks itself with bit 4.
+- Locks on `A`: 465 bit 9 (the byte changes only after it is set), 573 bit 5, 574 bit 7 (bits 0 and 1 still change), 579 bit 9
+  (bits 2-4 still change), 581 bit 5, 599 bit 14, 625 bit 3 (and then only bits 0-2 of `D` change). 564's byte locks itself with
+  bit 5. Taken only as an address line rises: 583 by A7, 632 by A6, 639 by A5. 589 takes the lines as D3 falls, and 608 those of
+  an address with A4 low and A3 high.
+- The ROM takes part in a write on 477, 573 and 632: a 0 of either wins. On 477 resistors have the lower half of the ROM's byte
+  win while D3 is set.
+- 599 has a chip of 256 or 512 KiB and one of 128 KiB. A10 picks the second, which has the CHR ROM; the games of the first have
+  CHR RAM. A7 low: bank `A >> 2` at `$8000` and the chip's first at `$C000`; A7 high: 32 KiB or 16 KiB twice by A0.
+- 579 and 581 protect CHR RAM by A7 and by A5. 573 reads as open bus with A4 high in images of more than 128 KiB, 466 with bit 0
+  of `R1` in images of less than 1 MiB, and 607 with bit 2 or 3 of its register.
+- Many of these boards have solder pads, which tell the menu what to list; the emulator tries another setting at each reset. Here
+  they are open: 482 reads 0 where A0 and A1 are high, and 488 with A8 high and 624 with A5 high show the ROM with A0 to A3 low.
+- 476's cartridge has controllers of its own with their buttons in another order. That isn't modelled.
+- PRG RAM at `$6000-$7FFF` is as the header has it, but for 584, 606 and 607, which have none.
+- `tests/test_board_exp.py` has a chain of ten writes for each. Up to 592, and for 599 and 603, FCEUmm's libretro core ran these
+  chains, and 648 images of random writes besides, without a difference in a bank. The rows of 466 and of those from 606 up come
+  from a second reading of the source. The core ran 180 images of random writes for the latter, without a difference in a bank; it
+  refuses the test's images of 466, which has only the reading.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -1048,6 +1144,7 @@ These do, in `Cart::reset`:
 | [351](https://www.nesdev.org/wiki/NES_2.0_Mapper_351) | Any reset | Clears the registers |
 | [556](https://www.nesdev.org/wiki/NES_2.0_Mapper_556) | Any reset | As at power-on (`UNPINNED`) |
 | [560](https://www.nesdev.org/wiki/NES_2.0_Mapper_560), submapper 1 | Any reset | Shows mode 1 |
+| 459 to 639, the [experimental](#experimental-boards-cratescartsrcboardexprt) latches | Any reset | As at power-on, but 462 keeps its latch, and 612 shows the next 128 KiB (`UNPINNED`) |
 | [355](https://www.nesdev.org/wiki/NES_2.0_Mapper_355) | Never | The chip's `/MCLR` has [only a resistor](https://forums.nesdev.org/viewtopic.php?p=222580#p222580) |
 | [20](https://www.nesdev.org/wiki/INES_Mapper_020) | Any reset | Nothing by itself; Nintendo's program writes 0 to `$4023` as it starts. The disk stays in the drive |
 | [6](https://www.nesdev.org/wiki/INES_Mapper_006), [8](https://www.nesdev.org/wiki/INES_Mapper_008), [12](https://www.nesdev.org/wiki/INES_Mapper_012) submapper 1, [17](https://www.nesdev.org/wiki/INES_Mapper_017), [561](https://www.nesdev.org/wiki/NES_2.0_Mapper_561), [562](https://www.nesdev.org/wiki/NES_2.0_Mapper_562) | Any reset | The game starts without its start-up code; memory and banks stay (`UNPINNED`: the BIOS would show its menu) |

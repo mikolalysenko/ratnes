@@ -9,7 +9,7 @@ import re
 import tempfile
 import unittest
 
-from cart_helpers import BoardCase, nes2
+from cart_helpers import BoardCase, info_cmd, nes2, parse_info
 from harness import ines, ratnes
 from test_board_mmc1multi import rom
 from test_board_mmc3ext import READ_PRG, TABLES, prg_rom
@@ -136,6 +136,12 @@ class ProtectionTests(BoardCase):
         got = self.run_cmds(namco(3), ["w 5098 38", "w 5132 9E", "w 5263 22", "w 5300 90", *answers,
                                        "w 5056 44", "w 51C8 72", "w 526A 9A", "w 5300 FE", *answers, "r 5300", "r 5800"])
         self.assertEqual(got, "05 01 89 37 05 00 D1 3E -- --".split())
+
+    def test_info_calls_the_third_experimental(self):
+        for hardware, said in ((0, "no"), (1, "no"), (2, "no"), (3, "yes")):
+            with self.subTest(hardware=hardware):
+                done = info_cmd(self.rom(namco(hardware)))
+                self.assertEqual(dict(parse_info(done.stdout))["experimental"], said)
 
     def test_only_where_the_header_says(self):
         reads = ["r 5E00", "r 5E01", "r 54FF", "r 5678"]
