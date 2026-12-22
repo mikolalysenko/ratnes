@@ -446,6 +446,11 @@ class RunnerHelperTests(unittest.TestCase):
         self.assertIn("power-on.alignment 2", lines)
         self.assertIn("f . ....T... ........", lines)
         self.assertIn("f r ........ .......A", lines)
+        # The same reset, on a cycle of the frame before.
+        text = make_rnm_movie(pad, reset_frames=set(), reset_cycles=[(20000, 0x08, 0x00)])
+        lines = text.strip().splitlines()
+        self.assertIn("f . ........ .......A", lines)
+        self.assertEqual(lines[-2:], ["e 20000 r ....T... ........", "e 20001 . ....T... ........"])
 
     def test_read_rom_vectors(self):
         prg = bytearray(16384)

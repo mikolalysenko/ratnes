@@ -11,13 +11,18 @@
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_497 (Subor's LOGO cartridge)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_514 (Subor Karaoke)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_518 (Subor's learning cartridges)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_257 (Dongda's PEC-586 in China) and
+//!   https://www.nesdev.org/wiki/NES_2.0_Mapper_371 (the same in Spain), which draw as 164 does
 #![dialect(Rust)]
 
-use super::{Arrangement, read_chr, write_chr};
+use super::{Arrangement, bank_offset, read_chr, write_chr};
 
 const CHR_4K: usize = 4096;
 /// With no more PRG ROM than this, 163's two highest PRG lines are one.
 const PRG_1M: usize = 1_048_576;
+const PRG_512K: usize = 524_288;
+const PRG_16K: usize = 16384;
+const PRG_1K: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AutoChrKind {
@@ -28,6 +33,8 @@ pub enum AutoChrKind {
     M514,
     M518,
     M558,
+    M257,
+    M371,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,14 +49,24 @@ pub struct AutoChr {
     pub high: bool,
 }
 
+/// 257 has two boards, and its page only has the registers of the second, the Chinese one. The
+/// submapper says which, or the size of PRG ROM. `nes::state::restore` asks with no ROM at hand.
+fn is_chinese_257(submapper: u8, prg_len: usize) -> bool
+    ensures sem { result ≡ specs.autochr_chinese_257 submapper prg_len }
+{
+    submapper == 2 || (submapper == 0 && (prg_len == 0 || prg_len >= PRG_512K))
+}
+
 /// The board for a mapper number, or `None` if it isn't one of these.
-pub fn autochr_kind(mapper: u16) -> Option<AutoChrKind>
-    ensures sem { result ≡ specs.autochr_kind mapper }
+pub fn autochr_kind(mapper: u16, submapper: u8, prg_len: usize) -> Option<AutoChrKind>
+    ensures sem { result ≡ specs.autochr_kind mapper submapper prg_len }
 {
     match mapper {
         162 => Some(AutoChrKind::M162),
         163 => Some(AutoChrKind::M163),
         164 => Some(AutoChrKind::M164),
+        257 => if is_chinese_257(submapper, prg_len) { Some(AutoChrKind::M257) } else { None },
+        371 => Some(AutoChrKind::M371),
         497 => Some(AutoChrKind::M497),
         514 => Some(AutoChrKind::M514),
         518 => Some(AutoChrKind::M518),
@@ -64,9 +81,10 @@ impl AutoChr {
     {
         let wired = if horizontal { 1 } else { 0 };
         let chip = if saving { 1 } else { 0 };
+        let second = match kind { AutoChrKind::M371 => 3, _ => 0 };
         AutoChr {
             kind,
-            regs: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, wired, chip],
+            regs: [0, second, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, wired, chip],
             seen: 0,
             high: false,
         }
@@ -153,7 +171,69 @@ impl AutoChr {
         ((self.reg(1) & 0x03) << 4) + (first & 0x0C) + low
     }
 
-    /// The 16 KiB page of PRG ROM at $8000 or $C000 (`slot` 0 or 1). `len`: the size of the ROM.
+    /// 371's two chips: 64 KiB as on a UNROM, and 512 KiB in one 16 KiB bank that shows twice.
+    /// UNPINNED: that the smaller one comes first in the image.
+    fn prg_371(&self, slot: usize) -> usize
+        requires inside { slot < 2 }
+        ensures sem { result ≡ specs.autochr_prg_371 self.now slot }
+    {
+        let first = self.reg(0);
+        if (first & 0x70) != 0 {
+            4 + ((self.reg(1) & 0x01) << 4) + (first & 0x0F)
+        } else if slot == 0 {
+            first & 0x03
+        } else {
+            0x03
+        }
+    }
+
+    /// Whether ROM answers from $8000. 371 may choose an expansion slot instead, which is empty.
+    /// UNPINNED: that the numbers its page doesn't list choose nothing either.
+    fn shows_rom(&self) -> bool
+        ensures sem { result ≡ specs.autochr_shows_rom self.now }
+    {
+        match self.kind {
+            AutoChrKind::M371 => (self.byte(0) & 0x70) == 0 || (self.byte(0) & 0x70) == 0x50,
+            _ => true,
+        }
+    }
+
+    /// The 1 KiB page of 257, of 512: the last of every 8 KiB of the second half, a bank of
+    /// 32 KiB of the first, or 8 KiB of the second with the first way behind it.
+    fn page_257(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.autochr_page_257 self.now addr }
+    {
+        let first = self.reg(0);
+        let step = ((addr as usize) >> 10) & 0x1F;
+        if (first & 0x10) != 0 {
+            ((first & 0x07) << 5) + step
+        } else if (first & 0x40) != 0 && step < 8 {
+            0x100 + ((first & 0x20) << 2) + ((first & 0x0F) << 3) + step
+        } else {
+            0x107 + (step << 3)
+        }
+    }
+
+    /// The byte of PRG ROM, which has `len` of them, at an address from $8000.
+    fn prg_at(&self, len: usize, addr: u16) -> usize
+        requires some { 0 < len }
+        ensures inside { result < len }
+        ensures sem { result ≡ specs.autochr_prg_at self.now len addr }
+    {
+        match self.kind {
+            AutoChrKind::M257 => bank_offset(len, PRG_1K, self.page_257(addr), addr),
+            _ => bank_offset(len, PRG_16K, self.prg_page(len, ((addr as usize) >> 14) & 0x01), addr),
+        }
+    }
+
+    pub fn read_rom(&self, prg: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.autochr_read_rom self.now prg.now addr }
+    {
+        if prg.is_empty() || !self.shows_rom() { None } else { Some(prg[self.prg_at(prg.len(), addr)]) }
+    }
+
+    /// The 16 KiB page of PRG ROM at $8000 or $C000 (`slot` 0 or 1), but for 257's, which is no
+    /// such page. `len`: the size of the ROM.
     pub fn prg_page(&self, len: usize, slot: usize) -> usize
         requires inside { slot < 2 }
         ensures sem { result ≡ specs.autochr_prg_page self.now len slot }
@@ -162,7 +242,8 @@ impl AutoChr {
             AutoChrKind::M162 => (self.prg_162() << 1) + slot,
             AutoChrKind::M163 => (self.prg_163(len) << 1) + slot,
             AutoChrKind::M164 => self.prg_164(slot),
-            AutoChrKind::M497 => slot,
+            AutoChrKind::M371 => self.prg_371(slot),
+            AutoChrKind::M497 | AutoChrKind::M257 => slot,
             AutoChrKind::M514 => ((self.reg(0) & 0x3F) << 1) + slot,
             AutoChrKind::M518 => {
                 let bank = self.reg(0) & 0x7F;
@@ -192,9 +273,8 @@ impl AutoChr {
             return half;
         }
         match self.kind {
-            AutoChrKind::M162 | AutoChrKind::M163 | AutoChrKind::M164 => {
-                if self.has(0, 0x80) { last } else { half }
-            }
+            AutoChrKind::M162 | AutoChrKind::M163 | AutoChrKind::M164 | AutoChrKind::M257
+            | AutoChrKind::M371 => if self.has(0, 0x80) { last } else { half },
             AutoChrKind::M497 => if half == 0 { 0 } else { self.chr_497() },
             AutoChrKind::M514 => if reads && self.has(0, 0x80) && half == 0 { last } else { half },
             AutoChrKind::M518 => if reads && self.has(1, 0x02) && half == 0 { last } else { half },
@@ -202,13 +282,14 @@ impl AutoChr {
         }
     }
 
-    /// The address below that page. With one bit for each dot, 164 has both planes of a tile come
-    /// from the same eight bytes, and the nametable address says which half of the tile's 16.
+    /// The address below that page. With one bit for each dot, 164, 257 and 371 have both planes of
+    /// a tile come from the same eight bytes, and the nametable address says which half of the
+    /// tile's 16.
     fn chr_line(&self, addr: u16) -> u16
         ensures sem { result ≡ specs.autochr_chr_line self.now addr }
     {
         match self.kind {
-            AutoChrKind::M164 => {
+            AutoChrKind::M164 | AutoChrKind::M257 | AutoChrKind::M371 => {
                 if self.has(0, 0x80) && (addr & 0x2000) == 0 {
                     (addr & 0x0FF7) + (((self.seen & 0x02) as u16) << 2)
                 } else {
@@ -240,6 +321,8 @@ impl AutoChr {
             AutoChrKind::M164 => self.has(0, 0x10) && !self.has(3, 0x80),
             AutoChrKind::M514 => !self.has(0, 0x40),
             AutoChrKind::M518 => self.has(1, 0x01),
+            AutoChrKind::M257 => self.has(0, 0x08),
+            AutoChrKind::M371 => !self.has(1, 0x02),
             _ => self.byte(14) != 0,
         };
         if horizontal { Arrangement::Horizontal } else { Arrangement::Vertical }

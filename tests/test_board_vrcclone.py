@@ -9,6 +9,7 @@ import unittest
 
 from cart_helpers import BoardCase
 from harness import STATECHECK, ines
+from test_board_autochr import Chip
 from test_board_mmc3multi import board_image, commands, pair, quad, up
 from test_board_mmc3x import READ_CHR, READ_PRG, chr_rom
 from test_board_paged import prg_rom
@@ -22,7 +23,7 @@ A0A1 = [0, 1, 2, 3]
 A2A3 = [0, 4, 8, 12]
 A1A0 = [0, 2, 1, 3]
 A10A11 = [0, 0x400, 0x800, 0xC00]
-LINES = {308: A0A1, 398: A0A1, 450: A0A1, 542: A0A1, 298: A1A0, 544: A10A11}
+LINES = {308: A0A1, 362: A0A1, 398: A0A1, 450: A0A1, 542: A0A1, 298: A1A0, 544: A10A11}
 
 
 def lines(mapper):
@@ -71,6 +72,13 @@ ROWS = [
     (298, chip(298, (0x9002, 2)), [30, 9, 5, 31], CHR),
     (308, [], PRG, CHR),
     (308, ["w 9002 02"], PRG, CHR),
+    # 362: PRG A17 and A18 from the CHR register of the PPU's address; those with A2 high are ignored.
+    (362, [], P16, CHR),
+    (362, ["w B001 19"], up(0x30, P16), [0x195] + CHR[1:]),
+    (362, ["w B001 19;pa 0400"], P16, [0x195] + CHR[1:]),
+    (362, ["w C001 0B;pa 0800"], up(0x10, P16), CHR[:2] + [0xB7] + CHR[3:]),
+    (362, ["w E003 10;pa 1C00"], up(0x20, P16), CHR[:7] + [0x10C]),
+    (362, ["w B004 0F;w B005 1F;w E007 1F"], P16, CHR),
     (384, [], P16, C16),
     (384, ["w 6800 02"], up(0x20, P16), up(0x100, C16)),
     (384, ["w 6FFF 0B;w 6800 00"], up(0x30, P16), up(0x180, C16)),
@@ -101,11 +109,15 @@ ROWS = [
     (450, [], P16, C16),
     (450, ["w 6000 03"], up(0x30, P16), up(0x180, C16)),
     (450, ["w 6FFF FE;w 7000 01"], up(0x20, P16), up(0x100, C16)),
+    # 529: 16 KiB, for which only the VRC4's second PRG register counts.
+    (529, [], [18, 19, 62, 63], CHR),
+    (529, chip(529, (0x9002, 2)), [18, 19, 62, 63], CHR),
+    (529, chip(529, (0x8000, 7), (0xA002, 0x23)), [6, 7, 62, 63], CHR),
     (542, [], PRG, CHR),
     (544, ["w 9C00 0D"], [5, 9, 13, 31], CHR),
     (544, ["w 9FF8 2D"], [5, 9, 13, 31], CHR),
 ]
-VRC4 = [183, 252, 253, 266, 298, 384, 398, 447, 448, 520, 542, 544]
+VRC4 = [183, 252, 253, 266, 298, 362, 384, 398, 447, 448, 520, 529, 542, 544]
 MAPPERS = sorted({row[0] for row in ROWS} | {520, 525, 528})
 TABLES = ["pr 2000", "pr 2400", "pr 2800", "pr 2C00"]
 FILL = ["pw 2000 11", "pw 2400 22"]
@@ -279,9 +291,10 @@ class VrcCloneBoard(BoardCase):
 
     def test_298_acknowledge(self):
         """$F003 only drops the line: with the VRC4's A bit clear, the counter goes on."""
-        ack = chip(298, (0xF003, 0))
-        self.assertEqual(self.irq(298, 0xF0, 16, ack), "0")
-        self.assertEqual(self.irq(298, 0xF0, 16, ack + ["clk 16"]), "1")
+        for mapper in (298, 362):
+            ack = chip(mapper, (0xF003, 0))
+            self.assertEqual(self.irq(mapper, 0xF0, 16, ack), "0")
+            self.assertEqual(self.irq(mapper, 0xF0, 16, ack + ["clk 16"]), "1")
         ack = chip(183, (0xF003, 0))
         self.assertEqual(self.irq(183, 0xF0, 16, ack + ["clk 16"]), "0")
 
@@ -300,6 +313,23 @@ class VrcCloneBoard(BoardCase):
             for cycles, after, wanted in ((15, [], "0"), (16, [], "1"), (16, ["w %04X 00" % (base + 14)], "0")):
                 got = self.run_cmds(self.image(528), start + ["clk %d" % cycles] + after + ["irq"])
                 self.assertEqual(got, [wanted])
+
+    def test_529_eeprom(self):
+        """A 93C56 of 128 words. The registers share $F000-$FFFF with the VRC4's."""
+        chip_529 = Chip([], (4, 2, 1), "01", "FFF0", "5ABC")
+        enable, word = "10011" + "0" * 6, "{:016b}".format
+        at = "{:08b}".format
+        write = lambda where, value: "101" + at(where) + word(value)
+        send = chip_529.send
+        cmds = send(enable) + send(write(5, 0xA7C3)) + send(write(127, 0x1234)) + send(write(0, 0x5678)) + chip_529.end()
+        for where, wanted in ((5, word(0xA7C3)), (0x85, word(0xA7C3)), (127, word(0x1234) + word(0x5678)), (6, "0" * 16)):
+            got = self.run_cmds(self.image(529, prg_nvram_shift=2),
+                                cmds + send("110" + at(where)) + ["r 5000"] + chip_529.take(len(wanted)))
+            self.assertEqual("".join("1" if v == "01" else "0" for v in got), "0" + wanted)
+        # Without A11 a write is only the VRC4's, and without the chip nothing answers.
+        got = self.run_cmds(self.image(529, prg_nvram_shift=2), ["w F000 04;w F000 07;w F000 05;r 5000;r 4FFF;r 6000"])
+        self.assertEqual(got, ["01", "--", "--"])
+        self.assertEqual(self.run_cmds(self.image(529), ["r 5000"]), ["--"])
 
     def test_ines_header(self):
         """183, 252 and 253 need no NES 2.0 header."""

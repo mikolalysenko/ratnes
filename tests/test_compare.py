@@ -328,6 +328,8 @@ class TestRatnesResetPoint(unittest.TestCase):
 
             def __init__(self, scanline, dot):
                 self.pos = scanline * 341 + dot
+                self.start = self.pos
+                self.cycles = 1000
                 self.resets = []
                 self.stdin = self
                 self.stdout = self
@@ -343,8 +345,9 @@ class TestRatnesResetPoint(unittest.TestCase):
                     if parts[-1] == "reset":
                         self.resets.append(self.where())
                     self.pos += 3 * int(parts[1])
+                    self.cycles += int(parts[1])
                     sl, dot = self.where()
-                    self.replies.append(f"ok cycles {parts[1]} 0 0 {sl} {dot}\n")
+                    self.replies.append(f"ok cycles {parts[1]} 0 {self.cycles} {sl} {dot}\n")
                 else:
                     while self.where() != (241, 1):
                         self.pos += 1
@@ -358,9 +361,10 @@ class TestRatnesResetPoint(unittest.TestCase):
 
         for start, target in (((241, 4), (240, 0)), ((241, 4), (239, 305)), ((0, 2), (240, 0))):
             pipe = FakePipe(*start)
-            ratnes_trace._frame_with_late_reset(pipe, 0, 0, "ntsc", target)
+            cycle = ratnes_trace._frame_with_late_reset(pipe, 0, 0, "ntsc", target)
             self.assertEqual(len(pipe.resets), 1)
             sl, dot = pipe.resets[0]
+            self.assertEqual((pipe.start + 3 * (cycle - 1000)) % (262 * 341), sl * 341 + dot)
             # The first cycle that ends at or after the target dot.
             self.assertEqual(sl, target[0])
             self.assertTrue(target[1] <= dot < target[1] + 3, (start, target, pipe.resets))

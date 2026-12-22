@@ -17,6 +17,8 @@ VRC6_CHR = ";".join("w %04X %02X" % (0xD000 + 0x1000 * (n >> 2) + (n & 3), v) fo
 VRC6B_CHR = ";".join("w %04X %02X" % (0xD000 + 0x1000 * (n >> 2) + (0, 2, 1, 3)[n & 3], v)
                      for n, v in enumerate(EIGHT))
 
+CHR_417 = ";".join("w %04X %02X" % (0x8010 + 0x10 * (n >> 2) + (n & 3), v) for n, v in enumerate(EIGHT))
+
 
 def vrc7_chr(line):
     return ";".join("w %04X %02X" % (0xA000 + 0x1000 * (n >> 1) + line * (n & 1), v) for n, v in enumerate(EIGHT))
@@ -53,6 +55,10 @@ ROWS = [
     (85, 1, "w 8000 03;w 8010 04;w 9000 05;w 9018 06", [4, 0, 5, LAST], None),
     (85, 2, "w 8000 03;w 8008 04;w 9000 05;w 9010 06;w 9030 07", [4, 0, 5, LAST], None),
     (68, 0, SUNSOFT_CHR + ";w F000 15", [10, 11, SECOND, LAST], SUNSOFT_PAGES),
+    # 417 looks at A15, A6 to A4, A1 and A0.
+    (417, 0, CHR_417 + ";w 8000 03;w 8001 04;w 8002 05", [3, 4, 5, LAST], EIGHT),
+    (417, 1, CHR_417 + ";w FF8C 03;w 8405 04;w 900E 05;w 8003 09;w 0000 07", [3, 4, 5, LAST], EIGHT),
+    (417, 0, CHR_417 + ";w 8060 01;w 8070 01;w 8030 01;w 8040 01;w 8050 01", None, EIGHT),
 ]
 
 # (mapper, writes, pages of the console's RAM)
@@ -81,6 +87,9 @@ CIRAM_ROWS = [
     (68, "w E000 01", H),
     (68, "w E000 02", LOW),
     (68, "w EFFF 03", HIGH),
+    (417, "w 8050 FE;w 8051 01;w 8052 02;w 8053 03", V),
+    (417, "w 8050 01;w 8051 00;w 8052 00;w 8053 01", (1, 0, 0, 1)),
+    (417, "w 8010 80;w 8011 80", LOW),
 ]
 
 # (mapper, writes, pages of CHR ROM shown as nametables)
@@ -249,6 +258,22 @@ class NtbankBoardTests(unittest.TestCase):
                 # An acknowledgement copies bit 0 of the control to its bit 1.
                 stop = "{latch} FF;{control} 06;clk 1;irq;{ack};clk 999;irq".format(**names)
                 self.assertEqual(self.irqs(mapper, stop, submapper), "10")
+
+    def test_417_roms_and_nametables(self):
+        """Submapper 1 has the nametables in bit 7 of the first four CHR banks."""
+        got = self.run_cmds(self.image(417, 1), [
+            "w 8010 80", "w 8011 05", "w 8012 85", "w 8013 7F", "w 8050 00", "w 8051 01", "pw 2000 11", "pw 2400 22",
+            "pr 2000", "pr 2400", "pr 2800", "pr 2C00", "ci 000", "ci 400", "pr 0405", "pr 0C05"])
+        self.assertEqual(got, ["11", "22", "11", "22", "22", "11", "05", "7F"])
+
+    def test_irq_417(self):
+        for submapper, cycles in ((0, 1024), (1, 4096)):
+            with self.subTest(submapper=submapper):
+                steps = "clk 9000;irq;w 8030 00;clk %d;irq;clk 1;irq;clk 9;irq;w 8040 00;irq;clk 9000;irq" % (cycles - 1)
+                self.assertEqual(self.irqs(417, steps, submapper), "001100")
+                # Enabling it again takes no interrupt back, and starts from 0.
+                steps = "w 8030 00;clk %d;w 803F 00;irq;clk 1;irq;clk %d;irq;clk 1;irq;w 8030 00;irq" % (cycles - 1, cycles - 2)
+                self.assertEqual(self.irqs(417, steps, submapper), "00011")
 
     def test_dual_sunsoft4(self):
         # 128 KiB, and a second cartridge of 16 that repeats. Bit 3 of $F000 clear selects it.
