@@ -472,7 +472,20 @@ seen in the opcode or operand fetch is therefore not visible at the branch's onl
 and the next instruction runs first: **NESdev supports ratnes.** Mesen 2's `BranchRelative` applies the
 skipped poll to IRQ only (`_runIrq`), not to NMI, although its own comment quotes "ignores
 IRQ/NMI during its last clock". Pinned for IRQ by blargg `cpu_interrupts_v2/5-branch_delays_irq`
-(passes); no test pins the NMI case.
+(passes).
+
+**Settled for the NMI since, by the chip's own transistors.** In a switch-level simulation of the
+[Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03) netlist, `/NMI` or `/IRQ` falls at every
+half clock of an instruction, and the return address that the CPU pushes shows after which
+instruction it was served. The last edge served right after the instruction itself falls at the
+end of M2 in cycle 2 for a load of 3 cycles, in cycle 1 for a branch not taken (2 cycles), in
+cycle 3 for a taken branch into another page (4), and in **cycle 1 for a taken branch within its
+page (3)**; NMI and IRQ give the same figures. From an NMI at any point of a loop to the handler's
+first cycle, `JMP` to itself takes 202 to 273 half clocks and `BCS` to itself 226 to 297: one CPU
+cycle longer at both ends. ratnes does the same (`tests/test_console.py`,
+`TakenBranchInterruptTests`); Mesen does not. So the runs whose first split is N1 part from Mesen
+where Mesen parts from the chip. The netlist is that of one 2A03 die, simulated and not measured
+on a console.
 
 **How much of the difference it causes** was measured on 2026-12-21, on pictures rather than runs.
 `tools/compare/sweep/pictures.py` compared 416 games on 49 of the newer mapper numbers, sixteen
