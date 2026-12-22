@@ -14,9 +14,13 @@ With default settings (`region = ntsc`, `PowerOn::default()`), `crates/nes` mode
 as RP2A03H), an **RP2C02G** PPU, two standard 4021 controllers on `$4016`/`$4017`, and an empty
 expansion port. See [nondeterminism.md](nondeterminism.md#modeled-console-revision) for the exact
 evidence in the code, how `PowerOn` parameters select across revisions/power-up states, and which
-chip-level options (`ResetWiring::FrontLoader`, `Ppu::power_on_vblank` /
-`power_on_sprite_overflow`, `Ppu::oam_prerender_copy`, `Apu::swapped_duty`) are not yet wired into
-`nes::PowerOn`.
+chip-level options (`Ppu::power_on_vblank` / `power_on_sprite_overflow`,
+`Ppu::oam_prerender_copy`, `Apu::swapped_duty`) are not yet wired into `nes::PowerOn`.
+
+**Reset.** The CPU resets on the first cycle with the line low (`reset_edge`), and with it the APU,
+the DMA unit, and the cartridge if it notices (`cart_reset`). Whether the PPU does is
+`Ppu::reset_wired`; if so the beam goes back to the top of the picture, so `progress` bounds the
+dots to vertical blank by `bounded` alone on that cycle.
 
 Hardware sources for console variants:
 [`CPU_pinout`](https://www.nesdev.org/wiki/CPU_pinout),

@@ -219,8 +219,9 @@ Section 0.2 had one).
    `5, 9, 10, 28, 78, 118, 180` are no longer left out. `boot_sweep.py --mappers` sweeps a subset.
 6. **`--reset-wiring front-loader|ignored`** (`mesen_trace.py`, `tracediff/runner.py`): whether
    Mesen's reset restarts the PPU at the top of the picture (its NES-001 setting, the default) or
-   leaves it running (`nes.disablePpuReset`, the Famicom / NES-101 wiring and what ratnes's
-   `crates/nes` does until it wires `ResetWiring`). Test: the switch reaches Mesen's command line.
+   leaves it running (`nes.disablePpuReset`, the Famicom / NES-101 wiring). ratnes had only the
+   second when this sweep ran; it now has the same switch with the same default (issue #36), and
+   `ratnes_trace.py` passes it on. Test: the switch reaches Mesen's command line.
 7. **ratnes resets where the movie's emulator reset** (`ratnes_trace.py --reset-point`, default
    `auto`). The tool sent `reset` on the pad line's frame: `/RST` low from the start of that
    frame, which in ratnes is the start of vblank, just after the VBL flag has set and the PPU has
@@ -624,9 +625,9 @@ In no configuration on the page do banks 0 and 4 share memory. **NESdev supports
 Mesen's RAM 8 KiB too (a NES 2.0 copy of the header, run privately) does not make the two agree,
 since Mesen then makes bank 4 open bus. The bank decode is in `crates/cart` (not this lane).
 
-**R1. The PPU on a reset.** ratnes's `crates/nes` applies the legacy `Ppu::reset` (registers
-cleared, position kept, as on a Famicom or NES-101); `ResetWiring::FrontLoader` exists in
-`crates/ppu` but is not wired, although `docs/nondeterminism.md` names it the default.
+**R1. The PPU on a reset.** *Fixed since (issue #36): `--reset-wiring`, by default the front
+loader's.* When this sweep ran, ratnes's `crates/nes` cleared the PPU's registers and kept its
+position, which no console does.
 [PPU power-up state](https://www.nesdev.org/wiki/PPU_power_up_state): on the NES-001 the PPU is
 reset with the CPU and comes out "at the top of the picture". **NESdev supports Mesen's NES-001
 setting** for front-loader verifications.
