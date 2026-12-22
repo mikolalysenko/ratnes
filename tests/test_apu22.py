@@ -144,22 +144,27 @@ class Apu22Tests(unittest.TestCase):
             self.assertEqual((cycle, levels[4]), (1700 + extra + 1024 + extra + 8 * 54, 3))
             self.assertEqual(cycle % 2, 0)
 
-    def test_noise_timer_reloads_on_put_cycles(self):
-        # Difference 3 (UNPINNED on hardware): noise starts at timer_counter = 0
-        # so its reloads currently occur on PUT cycles (`odd_cycle == false`,
-        # odd 1-based `trace` cycle number), opposite parity from pulse and DMC.
-        # Kept at 0 because `tests/test_pin_apu.py` assumes first shift at cycle 0.
-        # https://www.nesdev.org/wiki/APU_Noise
+    def test_noise_first_shift_and_its_parity(self):
+        # Read off the 2A03's transistor netlist: reset empties the timer's 11-bit
+        # LFSR, the first shift comes with the 4,096th cycle after it, and every shift
+        # falls on a GET cycle (an even 1-based `trace` number), as the pulses' steps do.
+        # The shift register starts at 0, and its first clock shifts in a 1, which
+        # reaches the output 14 shifts later.
+        # https://www.nesdev.org/wiki/Visual_2A03
+        # https://www.nesdev.org/wiki/CPU_power_up_state
         cmds = [
             "w 4015 08",
             "w 400C 3F",  # halt=1, const=1, vol=15
             "w 400E 00",  # rate 0 = 4 CPU cycles
             "w 400F 08",
-            "c 1",        # cycle 0 (PUT): reloads and shifts LFSR 1 -> 0x4000 (output 15)
-            "lv",
+            "c 2", "lv",
+            "trace 4500",
         ]
         out = run_apu(cmds)
         self.assertEqual(int(out[0].split()[3]), 15)
+        events = [(cycle, levels[3]) for cycle, levels in parse_trace(out[1:])]
+        self.assertEqual(events[0], (4096 + 14 * 4, 0))
+        self.assertEqual({cycle % 2 for cycle, _ in events}, {0})
 
 
 if __name__ == "__main__":

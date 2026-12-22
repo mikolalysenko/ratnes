@@ -80,19 +80,19 @@ class PalTablePinTests(unittest.TestCase):
                     "w 400C 3F",  # halt=1, const=1, vol=15
                     f"w 400E {idx:02X}",
                     "w 400F 08",
-                    "c 1",        # flush length; shifts LFSR once since timer starts at 0
+                    "c 4096",     # to the first shift, 2,048 APU cycles after power-on
                     f"trace {20 * period}",
                 ]
                 out = _run_apu(cmds, pal=pal)
                 events = _parse_trace(out)
-                shift = _lfsr_step(1, mode=False)  # after initial `c 1`
+                shift = 0x4000  # that shift takes a 1 into the zeros of power-on
                 prev_vol = 0 if (shift & 1) else 15
                 expected_events = []
                 for step in range(1, 21):
                     shift = _lfsr_step(shift, mode=False)
                     vol = 0 if (shift & 1) else 15
                     if vol != prev_vol:
-                        expected_events.append((1 + step * period, vol))
+                        expected_events.append((4096 + step * period, vol))
                         prev_vol = vol
                 got_events = [(cyc, lv[3]) for cyc, lv in events]
                 self.assertEqual(got_events, expected_events)

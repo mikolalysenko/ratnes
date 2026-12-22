@@ -38,6 +38,15 @@ pub struct Noise {
     pub ghost shift_bound: { shift ≤ 32767 },
 }
 
+/// CPU cycles left on the timer when reset lets go of the APU on a PUT cycle.
+/// Reset empties the timer's 11-bit LFSR to 0, and from there it is 2,048 APU
+/// cycles from its reload, so the first shift comes with the 4,096th cycle.
+/// Read off the 2A03's transistor netlist (docs/pinning.md); the reloads fall
+/// on GET cycles, as the pulse channels' and the DMC's do.
+/// https://www.nesdev.org/wiki/Visual_2A03
+/// UNPINNED otherwise: no test ROM can see it.
+pub const NOISE_RESET_TIMER: u16 = 4095;
+
 impl Noise {
     pub fn power_on(pal: bool) -> Noise
         ensures sem { result ≡ specs.noise_power_on pal }
@@ -46,19 +55,24 @@ impl Noise {
             pal,
             mode: false,
             period_index: 0,
-            // Starts at 0 (reloading on PUT cycles, `odd_cycle == false`), the
-            // opposite parity from pulse and DMC (GET cycles, `odd_cycle == true`).
-            // UNPINNED on hardware: noise state is unobservable through the CPU
-            // interface (see `crates/apu/specs/Observability.antt`). Left at 0
-            // because `tests/test_pin_apu.py::test_noise_period_table_pal_all_16`
-            // (outside this lane's files) assumes the first shift at cycle 0.
-            // https://www.nesdev.org/wiki/APU
-            // https://www.nesdev.org/wiki/APU_Noise
-            timer_counter: 0,
-            shift: 1,
+            timer_counter: NOISE_RESET_TIMER,
+            // "$0000 (all 0s, first clock shifts in a 1)", from a recording of a console:
+            // https://www.nesdev.org/wiki/CPU_power_up_state
+            // https://forums.nesdev.org/viewtopic.php?p=172797#p172797
+            // (The noise page's 1 gives the same bits from the first clock on.)
+            shift: 0,
             envelope: Envelope::power_on(),
             length: LengthCounter::power_on(),
         }
+    }
+
+    /// The reset line was asserted. Reset starts the timer again and leaves the
+    /// shift register alone.
+    /// https://www.nesdev.org/wiki/APU_Noise
+    pub fn reset(&mut self, odd_cycle: bool)
+        ensures sem { self.new ≡ specs.noise_reset self.old odd_cycle }
+    {
+        self.timer_counter = if odd_cycle { NOISE_RESET_TIMER + 1 } else { NOISE_RESET_TIMER };
     }
 
     pub fn period_value(&self) -> u16
@@ -109,8 +123,10 @@ impl Noise {
     }
 
     /// Shifts the 15-bit LFSR right by 1, setting bit 14 to bit 0 XOR bit 6
-    /// (mode 1) or bit 0 XOR bit 1 (mode 0).
+    /// (mode 1) or bit 0 XOR bit 1 (mode 0). From all zeros, its state at
+    /// power-on, it shifts in a 1.
     /// https://www.nesdev.org/wiki/APU_Noise
+    /// https://www.nesdev.org/wiki/CPU_power_up_state
     fn clock_lfsr(&mut self)
         ensures sem { self.new ≡ specs.noise_clock_lfsr self.old }
     {
@@ -119,7 +135,7 @@ impl Noise {
         } else {
             (self.shift >> 1) & 1
         };
-        let feedback = (self.shift & 1) ^ tap;
+        let feedback = if self.shift == 0 { 1 } else { (self.shift & 1) ^ tap };
         self.shift = (self.shift >> 1) | (feedback << 14);
     }
 
