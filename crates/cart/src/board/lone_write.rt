@@ -2,6 +2,11 @@
 //!
 //! | Mapper | `regs` |
 //! |---|---|
+//! | 53 | 0: the byte written to $6000-$7FFF; 1: that written to $8000-$FFFF |
+//! | 170 | 0: bit 6 of the last byte written to $6502 or $7000, in bit 7 |
+//! | 175 | 0: the bank written to $A000; 1: the one in use; 2: the byte written to $8000 |
+//! | 204 | 0: A7 to A0 of the last write to $8000-$FFFF |
+//! | 428 | 0: the byte written to $8000-$FFFF; 1 and 2: those written to $6001 and $6002 |
 //! | 51 | 0: bits 1 and 4 of the byte written to $6000-$7FFF; 1: that written to $8000-$FFFF |
 //! | 216 | 0: A3 to A0 of the last write to $8000-$FFFF; 1: the byte written to $5000-$57FF |
 //! | 233, 283, 433, 517 | 0: the byte written to $8000-$FFFF |
@@ -38,7 +43,8 @@ fn low_page_283(len: usize) -> usize
 
 impl Lone {
     /// 354's page says that a reset clears its latch, and 352's that a reset picks the game.
-    /// 51 goes back to its menu; the PAL of one board leaves the mirroring as it was.
+    /// 51 goes back to its menu; the PAL of one board leaves the mirroring as it was. 428 and 500 to 502 clear
+    /// their outer registers, and not the game's latch.
     /// UNPINNED: that 352's games come in the image's order, and that the others keep their latches.
     pub fn reset(&mut self)
         ensures sem { self.new ≡ specs.lone_reset self.old }
@@ -51,6 +57,14 @@ impl Lone {
             LoneKind::M51 | LoneKind::M51Pal => {
                 self.regs[0] = match self.kind { LoneKind::M51 => 0x02, _ => (self.byte(0) & 0x10) + 0x02 };
                 self.regs[1] = 0;
+            }
+            LoneKind::M175 => {
+                self.regs[0] = 0;
+                self.regs[1] = 0;
+            }
+            LoneKind::M428 | LoneKind::M500 | LoneKind::M501 | LoneKind::M502 => {
+                self.regs[1] = 0;
+                self.regs[2] = 0;
             }
             _ => {}
         }
@@ -75,6 +89,7 @@ impl Lone {
                     None
                 }
             }
+            LoneKind::M53 => Some(bank_offset(len, PRG_8K, ((self.reg(0) & 0x0F) << 4) + 0x0F, addr)),
             // The image has 48 KiB for $4000-$FFFF.
             LoneKind::M474 | LoneKind::M474Short => Some(((addr as usize) & 0x3FFF) % len),
             _ => None,
@@ -119,7 +134,7 @@ impl Lone {
     {
         match self.kind {
             LoneKind::M329 => addr < 0x6000,
-            LoneKind::M216 | LoneKind::M515 | LoneKind::M517 => true,
+            LoneKind::M216 | LoneKind::M515 | LoneKind::M517 | LoneKind::M170 => true,
             _ => false,
         }
     }
@@ -138,6 +153,8 @@ impl Lone {
             }
             // No key has been pressed. UNPINNED: that the tape's amplifier rests high.
             LoneKind::M329 => Some((open & 0xE0) | 0x10),
+            // UNPINNED: that no other address answers.
+            LoneKind::M170 => if addr == 0x7001 || addr == 0x7777 { Some((open & 0x7F) | self.byte(0)) } else { None },
             // The converter's data line, which idles high. After the three bits that start a conversion it
             // is low: a zero, and then the eight bits of silence.
             // https://www.ti.com/lit/ds/symlink/adc0832-n.pdf
@@ -171,6 +188,17 @@ impl Lone {
         }
     }
 
+    /// 175 turns to the bank that waits when the console reads the low byte of the reset vector: a program
+    /// goes to another game by `JMP ($FFFC)`.
+    pub fn cpu_read_ack(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.lone_cpu_read_ack self.old addr }
+    {
+        match self.kind {
+            LoneKind::M175 => if addr == 0xFFFC { self.regs[1] = self.byte(0); },
+            _ => {}
+        }
+    }
+
     pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
         ensures sem { result ≡ specs.lone_cpu_read self.now prg.now prg_ram.now addr }
     {
@@ -197,6 +225,8 @@ impl Lone {
     {
         let page = match self.kind {
             LoneKind::M515 => self.page_515(prg.len(), slot),
+            // That byte is the new bank's already.
+            LoneKind::M175 => Some(if addr == 0xFFFC { self.reg(0) * 2 + 1 } else { self.prg_page(slot) }),
             _ => Some(self.prg_page(slot)),
         };
         match page {
@@ -244,6 +274,8 @@ impl Lone {
             LoneKind::M51 | LoneKind::M51Pal | LoneKind::M283 | LoneKind::M452 => false,
             LoneKind::M474 | LoneKind::M474Short => false,
             LoneKind::M216 | LoneKind::M515 | LoneKind::M517 => false,
+            LoneKind::M53 | LoneKind::M170 | LoneKind::M428 => false,
+            LoneKind::M500 | LoneKind::M501 | LoneKind::M502 => false,
             LoneKind::M354 | LoneKind::M354Wide => (self.reg(1) & 0x07) != 0x05,
             _ => true,
         }
@@ -373,6 +405,63 @@ impl Lone {
         }
     }
 
+    /// UNPINNED: that 53's first register doesn't lock itself, as one emulator has it.
+    fn write_53(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.lone_write_53 self.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            self.regs[1] = data;
+        } else if addr >= 0x6000 {
+            self.regs[0] = data;
+        }
+    }
+
+    /// UNPINNED: that no other address does it.
+    fn write_170(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.lone_write_170 self.old addr «data» }
+    {
+        if addr == 0x6502 || addr == 0x7000 {
+            self.regs[0] = (data & 0x40) << 1;
+        }
+    }
+
+    /// UNPINNED: that no other address does it.
+    fn write_175(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.lone_write_175 self.old addr «data» }
+    {
+        if addr == 0x8000 {
+            self.regs[2] = data;
+        } else if addr == 0xA000 {
+            self.regs[0] = data & 0x0F;
+        }
+    }
+
+    fn write_428(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.lone_write_428 self.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            self.regs[0] = data;
+        } else if addr >= 0x6000 {
+            match addr & 0x0003 {
+                1 => self.regs[1] = data,
+                2 => self.regs[2] = data,
+                _ => {}
+            }
+        }
+    }
+
+    /// The outer registers are at $6000-$6FFF by A0, until bit 7 of the second locks both. The game's latch stays
+    /// open.
+    fn write_500(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.lone_write_500 self.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            self.regs[0] = data;
+        } else if addr >= 0x6000 && addr < 0x7000 && (self.reg(2) & 0x80) == 0 {
+            if (addr & 0x0001) == 0 { self.regs[1] = data; } else { self.regs[2] = data; }
+        }
+    }
+
     pub fn cpu_write_reg(&mut self, addr: u16, data: u8)
         ensures sem { self.new ≡ specs.lone_cpu_write_reg self.old addr «data» }
     {
@@ -390,6 +479,12 @@ impl Lone {
             LoneKind::M400 => self.write_400(addr, data),
             LoneKind::M418 => self.write_418(addr, data),
             LoneKind::M452 => self.write_452(addr, data),
+            LoneKind::M53 => self.write_53(addr, data),
+            LoneKind::M170 => self.write_170(addr, data),
+            LoneKind::M175 => self.write_175(addr, data),
+            LoneKind::M204 => if addr >= 0x8000 { self.regs[0] = (addr & 0x00FF) as u8; },
+            LoneKind::M428 => self.write_428(addr, data),
+            LoneKind::M500 | LoneKind::M501 | LoneKind::M502 => self.write_500(addr, data),
             LoneKind::M551 => if (addr & 0xFFFC) == 0x4800 { self.regs[(addr & 0x0003) as usize] = data; },
             _ => {}
         }
