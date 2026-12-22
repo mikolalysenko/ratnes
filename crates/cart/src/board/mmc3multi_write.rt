@@ -1,0 +1,304 @@
+//! The registers of the multicarts of `mmc3multi.rt`, and what the CPU reads from them.
+#![dialect(Rust)]
+
+use super::mmc3multi::{Mmc3Multi, Mmc3MultiKind};
+use super::{bank_offset, read_prg_ram, write_prg_ram};
+
+const PRG_8K: usize = 8192;
+
+impl Mmc3Multi {
+    /// The address that the ROM sees: a menu can read solder pads, here all 0, in place of its
+    /// lowest lines.
+    fn rom_addr(&self, addr: u16) -> u16
+        ensures sem { result ≡ specs.mmc3multi_rom_addr self.now addr }
+    {
+        match self.kind {
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => if self.has(1, 0x01) { addr & 0xFFFE } else { addr },
+            Mmc3MultiKind::M339 => if self.has(0, 0x80) { addr & 0xFFFC } else { addr },
+            Mmc3MultiKind::M458 => {
+                let pads = if self.byte(7) == 1 { self.has(0, 0x80) } else { self.has(0, 0x20) };
+                if pads { addr & 0xFFE0 } else { addr }
+            }
+            _ => addr,
+        }
+    }
+
+    /// The lines that the pads leave alone, if they answer in place of the ROM. UNPINNED: that
+    /// 134's and 432's drive all eight.
+    fn pads(&self) -> Option<u8>
+        ensures sem { result ≡ specs.mmc3multi_pads self.now }
+    {
+        match self.kind {
+            Mmc3MultiKind::M134 => if self.has(0, 0x40) { Some(0) } else { None },
+            Mmc3MultiKind::M443 | Mmc3MultiKind::M444 => if (self.byte(0) & 0x0C) == 0x08 { Some(0xFC) } else { None },
+            Mmc3MultiKind::M432 => {
+                let shown = match self.byte(7) {
+                    1 => self.has(1, 0x20),
+                    4 => false,
+                    _ => self.has(0, 0x01),
+                };
+                if shown { Some(0) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    fn read_rom(&self, prg: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.mmc3multi_read_rom self.now prg.now addr }
+    {
+        if prg.is_empty() {
+            return None;
+        }
+        match self.pads() {
+            // What nothing drives keeps the address's high byte, the last on the bus.
+            // https://www.nesdev.org/wiki/Open_bus_behavior#CPU_open_bus
+            Some(open) => Some(((addr >> 8) as u8) & open),
+            None => {
+                let page = self.prg_page(((addr as usize) >> 13) & 0x03);
+                Some(prg[bank_offset(prg.len(), PRG_8K, page, self.rom_addr(addr))])
+            }
+        }
+    }
+
+    /// Whether the cartridge has RAM at $6000-$7FFF beside its registers.
+    fn has_ram(&self) -> bool
+        ensures sem { result ≡ specs.mmc3multi_has_ram self.now }
+    {
+        match self.kind {
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => true,
+            Mmc3MultiKind::M327 | Mmc3MultiKind::M366 | Mmc3MultiKind::M395 => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the RAM answers. 422's pages say that turning it off only locks the registers.
+    fn ram_on(&self) -> bool
+        ensures sem { result ≡ specs.mmc3multi_ram_on self.now }
+    {
+        match self.kind {
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => true,
+            _ => self.mmc3.prg_ram_enable,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.mmc3multi_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            self.read_rom(prg, addr)
+        } else if addr >= 0x6000 && self.has_ram() {
+            if self.ram_on() { read_prg_ram(prg_ram, addr) } else { None }
+        } else {
+            match self.kind {
+                // The jumper that picks the menu.
+                Mmc3MultiKind::M334 => {
+                    if (addr & 0xE003) == 0x6002 && self.mmc3.prg_ram_enable { Some(((addr >> 8) as u8) & 0xFE) } else { None }
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// Whether a write to $6000-$7FFF reaches the registers: on most boards the MMC3 must take
+    /// them for its RAM. UNPINNED: that 134 and 267, whose pages don't say, need no such thing.
+    fn reached(&self) -> bool
+        ensures sem { result ≡ specs.mmc3multi_reached self.now }
+    {
+        match self.kind {
+            Mmc3MultiKind::M134 | Mmc3MultiKind::M267 | Mmc3MultiKind::M291 | Mmc3MultiKind::M361 => true,
+            Mmc3MultiKind::M364 | Mmc3MultiKind::M366 | Mmc3MultiKind::M376 => true,
+            Mmc3MultiKind::M372 | Mmc3MultiKind::M373 | Mmc3MultiKind::M401 => true,
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => self.mmc3.prg_ram_enable,
+            _ => self.mmc3.prg_ram_enable && !self.mmc3.prg_ram_write_protect,
+        }
+    }
+
+    /// Whether the board's only register has locked itself.
+    fn locked(&self) -> bool
+        ensures sem { result ≡ specs.mmc3multi_locked self.now }
+    {
+        match self.kind {
+            Mmc3MultiKind::M327 => self.has(0, 0x07),
+            Mmc3MultiKind::M339 => self.has(0, 0x20),
+            Mmc3MultiKind::M366 | Mmc3MultiKind::M391 | Mmc3MultiKind::M441 => self.has(0, 0x80),
+            Mmc3MultiKind::M395 => self.has(1, 0x80),
+            _ => false,
+        }
+    }
+
+    /// The boards whose register takes the address lines.
+    fn write_lines(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.mmc3multi_write_lines self.old addr }
+    {
+        self.regs[0] = (addr & 0xFF) as u8;
+        self.regs[1] = (addr >> 8) as u8;
+    }
+
+    /// 45's relatives: four registers in turn at $6000, until one of them locks them all.
+    /// https://www.nesdev.org/wiki/INES_Mapper_045
+    fn write_45(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3multi_write_45 self.old addr «data» }
+    {
+        if (addr & 0xF001) == 0x6000 {
+            if !self.has(3, 0x40) {
+                let turn = self.byte(4) & 0x03;
+                self.regs[turn as usize] = data;
+                self.regs[4] = (turn + 1) & 0x03;
+            }
+        } else if (addr & 0xF001) == 0x6001 {
+            self.clear(0x0F);
+        }
+    }
+
+    /// 134: the lock leaves the lowest two bits of the CNROM register free.
+    fn write_134(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3multi_write_134 self.old addr «data» }
+    {
+        let which = (addr & 0x0003) as usize;
+        if !self.has(0, 0x80) {
+            self.regs[which] = data;
+        } else if which == 2 {
+            self.regs[2] = (self.byte(2) & 0xFC) | (data & 0x03);
+        }
+    }
+
+    fn write_412(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3multi_write_412 self.old addr «data» }
+    {
+        let which = (addr & 0x0003) as usize;
+        if which != 1 || !self.has(1, 0x01) {
+            self.regs[which] = data;
+        }
+    }
+
+    /// 422: bit 7 of the last register locks all but the CHR bank, whose own upper half locks
+    /// its lines one by one. UNPINNED: that a lock stays until a reset.
+    fn write_422(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3multi_write_422 self.old addr «data» }
+    {
+        let which = (addr & 0x0003) as usize;
+        if which == 2 {
+            let locks = self.byte(2);
+            let high = if (locks & 0x80) != 0 { 0xF0 } else { 0 };
+            let kept = high | (locks & 0x70) | ((locks & 0x70) >> 3);
+            self.regs[2] = (data & (0xFF ^ kept)) | (locks & kept);
+        } else if !self.has(3, 0x80) {
+            self.regs[which] = data;
+        }
+    }
+
+    /// 432: submappers 2 and 3 lock the outer bank by its bit 7.
+    fn write_432(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3multi_write_432 self.old addr «data» }
+    {
+        if (addr & 0x0001) == 0 {
+            self.regs[0] = data;
+        } else if !((self.byte(7) == 2 || self.byte(7) == 3) && self.has(1, 0x80)) {
+            self.regs[1] = data;
+        }
+    }
+
+    /// Registers at $6000-$7FFF.
+    fn write_outer(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3multi_write_outer self.old addr «data» }
+    {
+        match self.kind {
+            Mmc3MultiKind::M322 | Mmc3MultiKind::M327 | Mmc3MultiKind::M339 | Mmc3MultiKind::M344 => self.write_lines(addr),
+            Mmc3MultiKind::M366 | Mmc3MultiKind::M393 | Mmc3MultiKind::M430 | Mmc3MultiKind::M443 => self.write_lines(addr),
+            Mmc3MultiKind::M444 | Mmc3MultiKind::M458 | Mmc3MultiKind::M460 => self.write_lines(addr),
+            Mmc3MultiKind::M391 => {
+                self.regs[0] = data;
+                self.regs[1] = (addr >> 8) as u8;
+            }
+            Mmc3MultiKind::M372 | Mmc3MultiKind::M373 | Mmc3MultiKind::M401 => self.write_45(addr, data),
+            Mmc3MultiKind::M134 => self.write_134(addr, data),
+            Mmc3MultiKind::M334 => if (addr & 0x0003) == 0 { self.regs[0] = data; },
+            Mmc3MultiKind::M361 => if (addr & 0x1000) != 0 { self.regs[0] = data; },
+            Mmc3MultiKind::M376 => if (addr & 0x1000) != 0 { self.regs[(addr & 0x0001) as usize] = data; },
+            Mmc3MultiKind::M395 => if (addr & 0x0010) != 0 { self.regs[1] = data; } else { self.regs[0] = data; },
+            Mmc3MultiKind::M412 => self.write_412(addr, data),
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => self.write_422(addr, data),
+            Mmc3MultiKind::M432 => self.write_432(addr, data),
+            _ => self.regs[0] = data,
+        }
+    }
+
+    /// The address that the MMC3 sees for a write to `addr` ($8000-$FFFF). 422's modes 8 to 15
+    /// hold its A0 high, and those of UNROM and AxROM games A13 and A14 low.
+    fn wired_addr(&self, addr: u16) -> u16
+        requires upper { 32768 ≤ addr }
+        ensures upper { 32768 ≤ result }
+        ensures sem { result ≡ specs.mmc3multi_wired_addr self.now addr }
+    {
+        if !self.shifted() {
+            addr
+        } else if (self.byte(3) & 0x05) == 0x05 {
+            0x8001
+        } else {
+            addr | 0x0001
+        }
+    }
+
+    /// The byte that it sees: 534's latch of the interrupt takes it inverted.
+    fn wired_data(&self, addr: u16, data: u8) -> u8
+        ensures sem { result ≡ specs.mmc3multi_wired_data self.now addr «data» }
+    {
+        match self.kind {
+            Mmc3MultiKind::M534 => if (addr & 0xE001) == 0xC000 { data ^ 0xFF } else { data },
+            _ => data,
+        }
+    }
+
+    /// What the boards keep of a write to the MMC3: 393 the latch of UNROM games, 422 both bits
+    /// of the mirroring.
+    fn write_beside(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3multi_write_beside self.old addr «data» }
+    {
+        match self.kind {
+            Mmc3MultiKind::M393 => self.regs[4] = data,
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => {
+                if (addr & 0xE001) == 0xA000 {
+                    self.regs[4] = data;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.mmc3multi_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.mmc3multi_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            let at = self.wired_addr(addr);
+            let value = self.wired_data(at, data);
+            self.write_beside(at, data);
+            self.mmc3.cpu_write(prg_ram, at, value);
+        } else if addr >= 0x6000 {
+            if self.has_ram() && self.ram_on() && !self.mmc3.prg_ram_write_protect {
+                write_prg_ram(prg_ram, addr, data);
+            }
+            if self.reached() && !self.locked() {
+                self.write_outer(addr, data);
+            }
+        }
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.mmc3multi_irq self.now }
+    {
+        self.mmc3.irq()
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.mmc3multi_cpu_clock self.old }
+    {
+        self.mmc3.cpu_clock();
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.mmc3multi_ppu_addr self.old addr }
+    {
+        self.mmc3.ppu_addr(addr);
+    }
+}

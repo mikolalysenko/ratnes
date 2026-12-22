@@ -51,6 +51,9 @@ SUPPORTED_MAPPERS = frozenset({
     # Multicarts with an outer register (crates/cart/src/board/outer.rt).
     31, 122, 166, 167, 236, 237, 274, 286, 289, 293, 294, 310, 314, 319, 320, 324, 332, 335,
     336, 337, 350, 389, 390, 396, 403, 434, 437, 439, 470, 487, 493, 521, 533,
+    # Multicarts around an MMC3 (crates/cart/src/board/mmc3multi.rt).
+    126, 134, 267, 287, 291, 315, 322, 327, 334, 339, 344, 345, 348, 361, 364, 366, 372, 373,
+    376, 391, 393, 395, 401, 412, 422, 430, 432, 441, 443, 444, 457, 458, 460, 534,
     # Second numbers of boards listed above.
     39, 54, 110, 129, 301,
 })
