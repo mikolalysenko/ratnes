@@ -1,0 +1,611 @@
+//! Games of the Famicom Disk System put on cartridges, and two copies of Super Mario Bros. 3
+//! made of the same parts. A disk game is one program in RAM, so these boards show most of the
+//! ROM at fixed places, bank a piece or two of it, often at $6000, and count CPU cycles for the
+//! disk system's timer. One state serves them all, with one `DiskKind` per board. Register
+//! writes and the counter are in `disk_write.rt`; this file holds the state and the memory map.
+//!
+//! - 40 (NTDEC 2722 and 2752), 42, 43 (TONY-I, YS-612), 50 (N-32):
+//!   https://www.nesdev.org/wiki/INES_Mapper_040, https://www.nesdev.org/wiki/INES_Mapper_042,
+//!   https://www.nesdev.org/wiki/INES_Mapper_043, https://www.nesdev.org/wiki/INES_Mapper_050
+//! - 142 (Kaiser KS7032) and 56 (its KS202 with more banks):
+//!   https://www.nesdev.org/wiki/INES_Mapper_142, https://www.nesdev.org/wiki/INES_Mapper_056,
+//!   https://forums.nesdev.org/viewtopic.php?t=19314
+//! - 103, 106, 108, 120, 125: https://www.nesdev.org/wiki/INES_Mapper_103 and the pages of the
+//!   same name for the others
+//! - 302 (KS7057), 304, 305 (KS7031), 306 (KS7016), 307 (KS7037), 309, 312 (KS7013B),
+//!   346 (KS7012), 347 (KS7030), 357, 368 (YUNG-08), 415, 416, 522, 535, 538, 539, 548 (CTC-15),
+//!   554 (KS7010): https://www.nesdev.org/wiki/NES_2.0_Mapper_302 and the pages of the same
+//!   name for the others
+//!
+//! PRG is mapped in 2 KiB pages and CHR in 1 KiB pages, whatever the size of a board's banks.
+//! Many of these games still write to the disk system's sound chip. The cartridges had none.
+#![dialect(Rust)]
+
+use super::{Arrangement, bank_offset, read_chr, write_chr};
+use crate::Mirroring;
+
+const PAGE_2K: usize = 2048;
+const PAGE_1K: usize = 1024;
+
+/// The board, named after the mapper number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DiskKind {
+    M40,
+    /// Mapper 40 submapper 1: a multicart with one more register.
+    M40Multi,
+    M42,
+    M43,
+    M50,
+    M56,
+    M103,
+    M106,
+    /// Mapper 108 submapper 1: the PRG bank, written at $F000-$FFFF.
+    M108High,
+    /// Submapper 2: PRG and CHR banks, written at $E000-$FFFF.
+    M108Both,
+    /// Submapper 3: the PRG bank, written at $8000-$FFFF.
+    M108Prg,
+    /// Submapper 4: the CHR bank, written at $8000-$FFFF.
+    M108Chr,
+    M120,
+    M125,
+    M142,
+    M302,
+    M304,
+    M305,
+    M306,
+    M307,
+    M309,
+    M312,
+    M346,
+    M347,
+    M357,
+    M368,
+    M415,
+    M416,
+    M522,
+    M535,
+    M538,
+    M539,
+    M548,
+    M554,
+}
+
+/// `regs` index of the 8 KiB PRG banks at $6000, $8000, $A000, $C000 and $E000.
+pub const AT_6000: usize = 0;
+pub const AT_8000: usize = 1;
+pub const AT_A000: usize = 2;
+pub const AT_C000: usize = 3;
+pub const AT_E000: usize = 4;
+/// The number of the register to write next, or a bank that waits to be applied.
+pub const INDEX: usize = 5;
+/// The byte or address lines that choose the mirroring.
+pub const NAMES: usize = 6;
+/// What a board has besides: an outer bank, 103's RAM switch, 368's latch, 56's upper bank
+/// bits, 357's switches.
+pub const OUTER: usize = 7;
+/// Here or from here on: CHR banks, 2 KiB PRG banks, or 307's nametables.
+pub const FINE: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Disk {
+    pub kind: DiskKind,
+    /// The constants above say which is which.
+    /// UNPINNED: undefined at power-on, except those that `new` gives a value; they are 0.
+    pub regs: [u8; 16],
+    pub irq_on: bool,
+    pub irq_count: u16,
+    pub irq_pending: bool,
+}
+
+/// iNES 1.0 has no submappers. The four boards of 108 are told apart as its page says.
+fn kind_of_108(nes2: bool, submapper: u8, chr_len: usize, vertical: bool) -> DiskKind
+    ensures sem { result ≡ specs.disk_kind_of_108 nes2 submapper chr_len vertical }
+{
+    let known = nes2 && submapper >= 1 && submapper <= 4;
+    if known {
+        match submapper {
+            1 => DiskKind::M108High,
+            2 => DiskKind::M108Both,
+            3 => DiskKind::M108Prg,
+            _ => DiskKind::M108Chr,
+        }
+    } else if chr_len == 0 {
+        if vertical { DiskKind::M108Prg } else { DiskKind::M108High }
+    } else if chr_len > 16384 {
+        DiskKind::M108Both
+    } else {
+        DiskKind::M108Chr
+    }
+}
+
+fn kind_above_255(mapper: u16) -> Option<DiskKind>
+    ensures sem { result ≡ specs.disk_kind_above_255 mapper }
+{
+    match mapper {
+        302 => Some(DiskKind::M302),
+        304 => Some(DiskKind::M304),
+        305 => Some(DiskKind::M305),
+        306 => Some(DiskKind::M306),
+        307 => Some(DiskKind::M307),
+        309 => Some(DiskKind::M309),
+        312 => Some(DiskKind::M312),
+        346 => Some(DiskKind::M346),
+        347 => Some(DiskKind::M347),
+        357 => Some(DiskKind::M357),
+        368 => Some(DiskKind::M368),
+        415 => Some(DiskKind::M415),
+        416 => Some(DiskKind::M416),
+        522 => Some(DiskKind::M522),
+        535 => Some(DiskKind::M535),
+        538 => Some(DiskKind::M538),
+        539 => Some(DiskKind::M539),
+        548 => Some(DiskKind::M548),
+        554 => Some(DiskKind::M554),
+        _ => None,
+    }
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn disk_kind(mapper: u16, nes2: bool, submapper: u8, chr_len: usize, vertical: bool) -> Option<DiskKind>
+    ensures sem { result ≡ specs.disk_kind mapper nes2 submapper chr_len vertical }
+{
+    match mapper {
+        40 => if nes2 && submapper == 1 { Some(DiskKind::M40Multi) } else { Some(DiskKind::M40) },
+        42 => Some(DiskKind::M42),
+        43 => Some(DiskKind::M43),
+        50 => Some(DiskKind::M50),
+        56 => Some(DiskKind::M56),
+        103 => Some(DiskKind::M103),
+        106 => Some(DiskKind::M106),
+        108 => Some(kind_of_108(nes2, submapper, chr_len, vertical)),
+        120 => Some(DiskKind::M120),
+        125 => Some(DiskKind::M125),
+        142 => Some(DiskKind::M142),
+        _ => kind_above_255(mapper),
+    }
+}
+
+/// One of four, for the windows at $8000, $A000, $C000 and $E000.
+fn pick(slot: usize, a: usize, b: usize, c: usize, d: usize) -> usize
+    ensures sem { result ≡ specs.disk_pick slot a b c d }
+{
+    match slot {
+        0 => a,
+        1 => b,
+        2 => c,
+        _ => d,
+    }
+}
+
+/// The bank at $C000 on mapper 43, by the number written.
+fn bank_43(number: usize) -> usize
+    ensures sem { result ≡ specs.disk_bank_43 number }
+{
+    match number {
+        1 => 3,
+        5 => 7,
+        6 => 5,
+        7 => 6,
+        _ => 4,
+    }
+}
+
+/// The same on mappers 357 and 368.
+fn bank_368(number: usize) -> usize
+    ensures sem { result ≡ specs.disk_bank_368 number }
+{
+    match number {
+        0 => 4,
+        2 => 5,
+        4 => 6,
+        6 => 7,
+        _ => 3,
+    }
+}
+
+/// Where RAM lies over the ROM on mapper 539. The page gives the places in the CPU's memory,
+/// not the RAM's address lines; no two places share a byte here.
+fn ram_539(addr: u16) -> Option<usize>
+    ensures sem { result ≡ specs.disk_ram_539 addr }
+{
+    let at = addr as usize;
+    if addr >= 0x6000 && addr < 0x6600 && (addr & 0x0500) != 0x0100 {
+        Some(0x1800 + (at & 0x07FF))
+    } else if addr >= 0x8200 && addr < 0x8300 {
+        Some(0x1600 + (at & 0x00FF))
+    } else if (addr >= 0xC000 && addr < 0xD200) || (addr >= 0xDF00 && addr < 0xE000) {
+        Some(at & 0x1FFF)
+    } else {
+        None
+    }
+}
+
+impl Disk {
+    /// The registers that have a known value at power-on: 56's upper bank bits and 106's banks
+    /// (a 74LS670 that comes up with every bit set), and the banks of 346 and 548.
+    pub fn new(kind: DiskKind) -> Disk
+        ensures sem { result ≡ specs.disk_new kind }
+    {
+        let regs = match kind {
+            DiskKind::M56 => [0, 0, 0, 0, 0, 0, 0, 15, 0, 0, 0, 0, 0, 0, 0, 0],
+            DiskKind::M106 => [0, 31, 31, 31, 31, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            DiskKind::M346 => [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            DiskKind::M548 => [0, 7, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            _ => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        Disk { kind, regs, irq_on: false, irq_count: 0, irq_pending: false }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.disk_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.disk_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    /// The 8 KiB bank at $6000. 60 to 63 are the last four of any size that is a power of two.
+    fn bank_6000(&self) -> usize
+        ensures small { result < 8192 }
+        ensures sem { result ≡ specs.disk_bank_6000 self.now }
+    {
+        let r = self.reg(AT_6000);
+        match self.kind {
+            DiskKind::M40 | DiskKind::M40Multi => 6,
+            DiskKind::M43 | DiskKind::M368 => 2,
+            DiskKind::M50 => 15,
+            DiskKind::M108Chr => 63,
+            DiskKind::M304 => 4 + r,
+            DiskKind::M357 => if r == 0 { 2 } else { 0 },
+            DiskKind::M416 => 7,
+            DiskKind::M522 => 62,
+            DiskKind::M538 => (r & 0x0E) + 1,
+            DiskKind::M539 => 13,
+            _ => r,
+        }
+    }
+
+    /// The upper 32 KiB of the multicarts. 40's and 416's have one mode for the disk game and
+    /// one for the others; 357 has UNROM games beside it.
+    /// UNPINNED: 416's page does not say which banks its disk game has at $8000, $A000 and
+    /// $E000. These are the ones of mapper 50, whose copy of the game it is.
+    fn bank_of_many(&self, slot: usize) -> usize
+        ensures small { result < 8192 }
+        ensures sem { result ≡ specs.disk_bank_of_many self.now slot }
+    {
+        let outer = self.reg(OUTER);
+        let r = self.reg(AT_C000);
+        match self.kind {
+            DiskKind::M40Multi => {
+                if (outer & 0x08) == 0 {
+                    pick(slot, 4, 5, r, 7)
+                } else {
+                    let half = (outer >> 5) & 0x03;
+                    let bank = if (outer & 0x10) == 0 { half } else { (half & 0x02) | (slot >> 1) };
+                    8 + (bank & 0x03) * 2 + (slot & 0x01)
+                }
+            }
+            DiskKind::M357 => {
+                if outer == 0 {
+                    pick(slot, 1, 0, bank_368(r), if self.reg(AT_6000) == 0 { 10 } else { 8 })
+                } else {
+                    let bank = if slot < 2 { self.reg(AT_8000) & 0x07 } else { 7 };
+                    outer * 16 + bank * 2 + (slot & 0x01)
+                }
+            }
+            _ => {
+                if (outer & 0x08) == 0 {
+                    pick(slot, 0, 1, r, 3)
+                } else {
+                    let high = 8 + ((outer >> 5) & 0x04);
+                    let fourth = if (outer & 0x80) == 0 { (outer >> 4) & 0x02 } else { slot & 0x02 };
+                    let odd = if (outer & 0xC0) == 0 { 0 } else { slot & 0x01 };
+                    high + (fourth & 0x02) + odd
+                }
+            }
+        }
+    }
+
+    /// The 8 KiB bank in one of the four windows from $8000.
+    fn bank_8000(&self, slot: usize) -> usize
+        ensures small { result < 8192 }
+        ensures sem { result ≡ specs.disk_bank_8000 self.now slot }
+    {
+        let a = self.reg(AT_8000);
+        let b = self.reg(AT_A000);
+        let c = self.reg(AT_C000);
+        let d = self.reg(AT_E000);
+        match self.kind {
+            DiskKind::M40 => pick(slot, 4, 5, c, 7),
+            DiskKind::M40Multi | DiskKind::M357 | DiskKind::M416 => self.bank_of_many(slot),
+            DiskKind::M43 => pick(slot, 1, 0, bank_43(c), 9),
+            DiskKind::M50 => pick(slot, 8, 9, c, 11),
+            DiskKind::M56 => {
+                let upper = (self.reg(OUTER) >> (slot & 0x03)) & 0x01;
+                pick(slot, a, b, c, 15) + upper * 16
+            }
+            DiskKind::M106 => pick(slot, a, b, c, d),
+            DiskKind::M120 => 8 + (slot & 0x03),
+            DiskKind::M125 => pick(slot, 12, 13, 14, 15),
+            DiskKind::M142 => pick(slot, a, b, c, 63),
+            DiskKind::M304 => slot & 0x03,
+            DiskKind::M306 | DiskKind::M535 => 12 + (slot & 0x03),
+            DiskKind::M309 => pick(slot, a, 13, 14, 15),
+            DiskKind::M312 => pick(slot, a * 2, a * 2 + 1, 14, 15),
+            DiskKind::M346 => a * 4 + (slot & 0x03),
+            DiskKind::M368 => pick(slot, 1, 0, bank_368(c), 8),
+            DiskKind::M522 => pick(slot, a, b, 62, 63),
+            DiskKind::M538 => {
+                let r = self.reg(AT_6000);
+                let low = if (r & 0x09) == 1 { 10 } else { r & 0x0E };
+                pick(slot, low, 13, 14, 15)
+            }
+            DiskKind::M539 => pick(slot, 12, b, 14, 15),
+            DiskKind::M548 => pick(slot, a * 2, a * 2 + 1, 6, 7),
+            DiskKind::M554 => pick(slot, 10, 11, 6, 7),
+            _ => 60 + (slot & 0x03),
+        }
+    }
+
+    /// The 2 KiB page of the boards whose windows are smaller than 8 KiB. `step` is A14 to A11.
+    fn page_of_small(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.disk_page_of_small self.now addr }
+    {
+        let step = ((addr as usize) >> 11) & 0x0F;
+        let odd = step & 0x01;
+        let quarter = step & 0x03;
+        match self.kind {
+            DiskKind::M302 => {
+                if addr < 0xA000 {
+                    self.reg(FINE + (step & 0x07))
+                } else if addr < 0xC000 {
+                    52 + quarter
+                } else {
+                    56 + (step & 0x07)
+                }
+            }
+            DiskKind::M305 => if addr < 0x8000 { self.reg(FINE + quarter) } else { 15 - step },
+            DiskKind::M307 => {
+                if addr < 0x8000 {
+                    30 + odd
+                } else if addr < 0xA000 {
+                    self.reg(AT_8000) * 4 + quarter
+                } else if addr < 0xC000 {
+                    56 + odd
+                } else if addr < 0xE000 {
+                    self.reg(AT_C000) * 4 + quarter
+                } else {
+                    60 + quarter
+                }
+            }
+            // 347, in the order of the mask ROM.
+            _ => {
+                if addr >= 0x7000 && addr < 0x8000 {
+                    32 + self.reg(AT_6000) * 2 + odd
+                } else if addr < 0x7000 || (addr >= 0xC000 && addr < 0xCC00) {
+                    self.reg(AT_C000) * 2 + odd
+                } else {
+                    48 + step
+                }
+            }
+        }
+    }
+
+    /// The 2 KiB page of PRG ROM at `addr`, where `has_rom` says that there is one.
+    pub fn page(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.disk_page self.now addr }
+    {
+        let quarter = ((addr as usize) >> 11) & 0x03;
+        match self.kind {
+            DiskKind::M302 | DiskKind::M305 | DiskKind::M307 | DiskKind::M347 => self.page_of_small(addr),
+            _ => {
+                if addr < 0x6000 {
+                    // 43's 2 KiB chip shows twice; 357 has 4 KiB there.
+                    match self.kind {
+                        DiskKind::M357 => 32 + (quarter & 0x01),
+                        _ => 32,
+                    }
+                } else if addr < 0x8000 {
+                    self.bank_6000() * 4 + quarter
+                } else {
+                    self.bank_8000(((addr as usize) >> 13) & 0x03) * 4 + quarter
+                }
+            }
+        }
+    }
+
+    /// Whether `addr` reads the ROM, if no RAM lies over it.
+    pub fn has_rom(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.disk_has_rom self.now addr }
+    {
+        if addr >= 0x8000 {
+            true
+        } else if addr >= 0x6000 {
+            match self.kind {
+                DiskKind::M56 | DiskKind::M106 | DiskKind::M309 | DiskKind::M312 => false,
+                DiskKind::M346 | DiskKind::M548 => false,
+                DiskKind::M307 => addr >= 0x7000,
+                DiskKind::M357 => self.reg(OUTER) == 0,
+                _ => true,
+            }
+        } else if addr >= 0x5000 {
+            match self.kind {
+                DiskKind::M43 => true,
+                DiskKind::M357 => self.reg(OUTER) == 0,
+                _ => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    /// The byte of PRG RAM that a write to `addr` reaches. RAM takes the CPU's address lines A12
+    /// to A0, so the windows that are not at a multiple of 8 KiB still cover it once.
+    pub fn ram_at(&self, addr: u16) -> Option<usize>
+        ensures sem { result ≡ specs.disk_ram_at self.now addr }
+    {
+        let low = (addr as usize) & 0x1FFF;
+        let six = addr >= 0x6000 && addr < 0x8000;
+        let middle = addr >= 0xB800 && addr < 0xD800;
+        match self.kind {
+            DiskKind::M56 | DiskKind::M106 | DiskKind::M309 => if six { Some(low) } else { None },
+            DiskKind::M346 | DiskKind::M548 => if six { Some(low) } else { None },
+            DiskKind::M103 => {
+                if six { Some(low) } else if middle { Some(0x2000 + low) } else { None }
+            }
+            DiskKind::M125 | DiskKind::M522 => {
+                if addr >= 0xC000 && addr < 0xE000 { Some(low) } else { None }
+            }
+            DiskKind::M307 => {
+                if (addr & 0xF000) == 0x6000 || (addr & 0xF000) == 0xB000 { Some(low) } else { None }
+            }
+            DiskKind::M347 => {
+                let banked = addr >= 0xC000 && addr < 0xCC00;
+                if (six && addr < 0x6C00) || (middle && !banked) { Some(low) } else { None }
+            }
+            DiskKind::M535 => if middle { Some(low) } else { None },
+            DiskKind::M539 => ram_539(addr),
+            _ => None,
+        }
+    }
+
+    /// The byte of PRG RAM that a read of `addr` gives: 103 can switch its RAM off, but only
+    /// for reads.
+    pub fn ram_shown(&self, addr: u16) -> Option<usize>
+        ensures sem { result ≡ specs.disk_ram_shown self.now addr }
+    {
+        match self.kind {
+            DiskKind::M103 => if (self.reg(OUTER) & 0x10) != 0 { None } else { self.ram_at(addr) },
+            _ => self.ram_at(addr),
+        }
+    }
+
+    /// The readable registers. 304's game stops if its addresses read as open bus; what is
+    /// there is unknown. 368's latch gives four bits back.
+    fn port(&self, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.disk_port self.now addr }
+    {
+        match self.kind {
+            DiskKind::M304 => if addr >= 0x4042 && addr <= 0x4055 { Some(0xFF) } else { None },
+            DiskKind::M368 => {
+                if (addr & 0xF1FF) == 0x4122 { Some(0x8A | (self.byte(OUTER) & 0x35)) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.disk_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        match self.port(addr) {
+            Some(v) => Some(v),
+            None => match self.ram_shown(addr) {
+                Some(at) => if prg_ram.is_empty() { None } else { Some(prg_ram[at % prg_ram.len()]) },
+                None => {
+                    if self.has_rom(addr) && !prg.is_empty() {
+                        Some(prg[bank_offset(prg.len(), PAGE_2K, self.page(addr), addr)])
+                    } else {
+                        None
+                    }
+                }
+            },
+        }
+    }
+
+    /// The 1 KiB CHR page in one of the eight windows.
+    pub fn chr_page(&self, slot: usize) -> usize
+        requires inside { slot < 8 }
+        ensures sem { result ≡ specs.disk_chr_page self.now slot }
+    {
+        let outer = self.reg(OUTER);
+        match self.kind {
+            DiskKind::M56 => self.reg(FINE + slot) & 0x7F,
+            // The lowest line of the first four is the PPU's own.
+            DiskKind::M106 => {
+                let r = self.reg(FINE + slot) & 0x7F;
+                if slot < 4 { (r & 0x7E) | (slot & 0x01) } else { r }
+            }
+            DiskKind::M40Multi | DiskKind::M416 => ((outer >> 1) & 0x03) * 8 + slot,
+            DiskKind::M42 | DiskKind::M108Both | DiskKind::M108Chr | DiskKind::M554 => {
+                self.reg(FINE) * 8 + slot
+            }
+            _ => slot,
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.disk_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, PAGE_1K, self.chr_page(((addr as usize) >> 10) & 0x07), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.disk_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        write_chr(chr, chr_ram, PAGE_1K, self.chr_page(((addr as usize) >> 10) & 0x07), addr, data);
+    }
+
+    /// Whether PPU A11 is the nametables' A10, from the board's register or, where the board
+    /// is soldered, from the image's header.
+    fn horizontal(&self, header: Mirroring) -> bool
+        ensures sem { result ≡ specs.disk_horizontal self.now header }
+    {
+        let names = self.reg(NAMES);
+        match self.kind {
+            DiskKind::M42 | DiskKind::M103 | DiskKind::M309 | DiskKind::M347 => (names & 0x08) != 0,
+            DiskKind::M539 => (names & 0x08) != 0,
+            DiskKind::M56 | DiskKind::M302 => (names & 0x01) == 0,
+            DiskKind::M106 | DiskKind::M312 => (names & 0x01) != 0,
+            DiskKind::M415 => (names & 0x10) != 0,
+            DiskKind::M40Multi => (self.reg(OUTER) & 0x01) != 0,
+            DiskKind::M416 => (self.reg(OUTER) & 0x04) != 0,
+            DiskKind::M357 => self.reg(OUTER) == 3,
+            _ => match header {
+                Mirroring::Horizontal => true,
+                _ => false,
+            },
+        }
+    }
+
+    /// The nametables' A10 in one of the four nametables. 307 has a register for each.
+    fn nametable(&self, header: Mirroring, slot: usize) -> bool
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.disk_nametable self.now header slot }
+    {
+        match self.kind {
+            DiskKind::M307 => (self.reg(FINE + slot) & 0x01) != 0,
+            _ => if self.horizontal(header) { slot >= 2 } else { (slot & 0x01) != 0 },
+        }
+    }
+
+    /// Where a nametable address ($2000-$3EFF) falls in the console's 2 KiB.
+    pub fn ciram_index(&self, header: Mirroring, addr: u16) -> usize
+        ensures inside { result < 2048 }
+        ensures sem { result ≡ specs.disk_ciram_index self.now header addr }
+    {
+        let high = self.nametable(header, ((addr as usize) >> 10) & 0x03);
+        let a10 = if high { 0x400 } else { 0 };
+        a10 | ((addr as usize) & 0x03FF)
+    }
+
+    /// The nearest named arrangement, from the two middle nametables.
+    pub fn arrangement(&self, header: Mirroring) -> Arrangement
+        ensures sem { result ≡ specs.disk_arrangement self.now header }
+    {
+        let right = self.nametable(header, 1);
+        let below = self.nametable(header, 2);
+        if right {
+            if below { Arrangement::SingleUpper } else { Arrangement::Vertical }
+        } else {
+            if below { Arrangement::Horizontal } else { Arrangement::SingleLower }
+        }
+    }
+}
