@@ -1,0 +1,202 @@
+//! The Vs. System's control panel (`nes::vs`) beside the console: which image asks for one, and
+//! `--panel`, which sets its switches and says when coins fall and the service button is held.
+//! https://www.nesdev.org/wiki/Vs._System
+#![dialect(Rust)]
+
+use cart::VsBoard;
+use nes::vs::{FALL, PATIENCE, Panel, cycle, sticks};
+use nes::{Input, Nes, Output};
+
+#[derive(Clone, Copy)]
+struct Span {
+    first: u64,
+    last: u64,
+}
+
+/// What `--panel` says.
+pub struct Script {
+    switches: u8,
+    main: bool,
+    /// Whether the first player has the left stick, if the script says so.
+    left_first: Option<bool>,
+    /// The frames at whose start a coin falls through each slot.
+    coins: [Vec<u64>; 2],
+    service: Vec<Span>,
+}
+
+/// Reads items with commas between them: `dip=HEX` (bit 0 is switch 1), `coin=FRAME` and
+/// `coin2=FRAME`, `service=FIRST-LAST`, `left` or `right` for the first player's stick, and
+/// `main` for a game on the board's first CPU. Each of the items may come more than once.
+pub fn parse(text: &str) -> Option<Script> {
+    let mut script = Script { switches: 0, main: false, left_first: None, coins: [Vec::new(), Vec::new()], service: Vec::new() };
+    if text == "on" {
+        return Some(script);
+    }
+    for item in text.split(',') {
+        if !parse_item(item, &mut script) {
+            return None;
+        }
+    }
+    Some(script)
+}
+
+fn parse_item(item: &str, script: &mut Script) -> bool {
+    if item == "left" || item == "right" {
+        script.left_first = Some(item == "left");
+        return true;
+    }
+    if item == "main" {
+        script.main = true;
+        return true;
+    }
+    let at = match item.find('=') {
+        Some(at) => at,
+        None => return false,
+    };
+    let value = &item[at + 1..];
+    match &item[..at] {
+        "dip" => match crate::number(value, 16) {
+            Some(bits) if bits <= 0xFF => {
+                script.switches = bits as u8;
+                true
+            }
+            _ => false,
+        },
+        "coin" => add_coin(&mut script.coins[0], value),
+        "coin2" => add_coin(&mut script.coins[1], value),
+        "service" => add_span(&mut script.service, value),
+        _ => false,
+    }
+}
+
+fn add_coin(frames: &mut Vec<u64>, value: &str) -> bool {
+    match crate::number(value, 10) {
+        Some(frame) => {
+            frames.push(frame);
+            true
+        }
+        None => false,
+    }
+}
+
+fn add_span(spans: &mut Vec<Span>, value: &str) -> bool {
+    let dash = match value.find('-') {
+        Some(at) => at,
+        None => return false,
+    };
+    match (crate::number(&value[..dash], 10), crate::number(&value[dash + 1..], 10)) {
+        (Some(first), Some(last)) if first <= last => {
+            spans.push(Span { first, last });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The console with the panel of the CPU that runs the game, and the hands at it.
+pub struct Cabinet {
+    panel: Panel,
+    /// Which PPU it is, as byte 13 of the header has it.
+    ppu: u8,
+    left_first: bool,
+    script: Script,
+    /// The next frame whose start has not been seen.
+    next: u64,
+    service: bool,
+    /// Whether the watchdog pulled the reset line in the cycle before.
+    biting: bool,
+}
+
+/// The panel for this image: its header names the Vs. System, or `--panel` was given.
+pub fn cabinet(image: &[u8], nes2: bool, option: &Option<String>) -> Option<Cabinet> {
+    let board = cart::vs_board(image, nes2);
+    let script = match *option {
+        Some(ref text) => parse(text)?,
+        None => {
+            board?;
+            parse("on")?
+        }
+    };
+    let ppu = match board {
+        Some(b) => b.ppu,
+        None => 0,
+    };
+    let left_first = match (script.left_first, board) {
+        (Some(left), _) => left,
+        (None, Some(b)) => b.left_first,
+        (None, None) => false,
+    };
+    let panel = Panel::power_on(script.switches, !script.main, FALL, PATIENCE);
+    Some(Cabinet { panel, ppu, left_first, script, next: 0, service: false, biting: false })
+}
+
+impl Cabinet {
+    /// A movie's command drops a coin as its frame begins.
+    pub fn command(&mut self, bits: u8) {
+        if (bits & movie::CMD_VS_COIN) != 0 {
+            self.panel.insert(false);
+        }
+    }
+
+    fn begin(&mut self, frame: u64) {
+        for slot in 0..2 {
+            for i in 0..self.script.coins[slot].len() {
+                if self.script.coins[slot][i] == frame {
+                    self.panel.insert(slot == 1);
+                }
+            }
+        }
+        self.service = false;
+        for i in 0..self.script.service.len() {
+            let span = self.script.service[i];
+            if span.first <= frame && frame <= span.last {
+                self.service = true;
+            }
+        }
+        self.next = frame + 1;
+    }
+
+    /// One CPU cycle of the console, in `frame`.
+    pub fn cycle(&mut self, nes: &mut Nes, input: Input, frame: u64, out: &mut Output) {
+        if frame >= self.next {
+            self.begin(frame);
+        }
+        let input = Input { pads: sticks(input.pads, self.left_first), reset: input.reset || self.biting };
+        self.biting = cycle(nes, &mut self.panel, self.service, input, out);
+    }
+
+    /// The last frame in the colours of the console's PPU.
+    pub fn picture(&self, pixels: &[u16]) -> Vec<u8> {
+        crate::rgb::encode(pixels, self.ppu)
+    }
+}
+
+/// The PPU that byte 13 of the header names. https://www.nesdev.org/wiki/NES_2.0#Vs._System_Type
+pub fn ppu_name(board: VsBoard) -> &'static str {
+    match board.ppu {
+        0 => "2C03",
+        2 => "2C04-0001",
+        3 => "2C04-0002",
+        4 => "2C04-0003",
+        5 => "2C04-0004",
+        8 => "2C05-01",
+        9 => "2C05-02",
+        10 => "2C05-03",
+        11 => "2C05-04",
+        _ => "unknown",
+    }
+}
+
+/// The board and its protection, from the same byte.
+pub fn hardware_name(board: VsBoard) -> &'static str {
+    match board.hardware {
+        0 => "unisystem",
+        1 => "unisystem, RBI Baseball's protection",
+        2 => "unisystem, TKO Boxing's protection",
+        3 => "unisystem, Super Xevious's protection",
+        4 => "unisystem, Ice Climber's protection",
+        5 => "dualsystem",
+        6 => "dualsystem, Raid on Bungeling Bay's protection",
+        _ => "unknown",
+    }
+}

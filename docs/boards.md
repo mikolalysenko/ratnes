@@ -749,8 +749,8 @@ One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (
   `UNPINNED`: which latch is at `$8001` and which at `$9001`, for the text beside the diagram says the opposite.
 - 99's memories stand in sockets. From an empty one the CPU reads open bus, and the PPU the low byte of its address, which
   [was on the same lines](https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus). `UNPINNED`: that an image with less than
-  32 KiB of PRG has the sockets at the end, where the vectors are, and that a reset leaves the pin as it was. The board is all there is
-  of the Vs. System so far: its coin slots, switches and PPUs are [#38](https://github.com/mikolalysenko/ratnes/issues/38). `tests/test_board_vs.py` checks it.
+  32 KiB of PRG has the sockets at the end, where the vectors are, and that a reset leaves the pin as it was. The rest of the
+  Vs. System is in [docs/vs-system.md](vs-system.md). `tests/test_board_vs.py` checks the board.
 - 474 is described [on the forum](https://forums.nesdev.org/viewtopic.php?p=288104#p288104).
 - 233's page doubts its own description, which its author could not test: `ratnes` follows it, `UNPINNED`.
 - `UNPINNED`: that registers start at 0 (354's page says so); that 360's switches pick a CHR bank of the same number;
