@@ -1,0 +1,403 @@
+//! Mapper 355, *3D Block* and *Block Force*: NROM with 8 KiB of CHR RAM, and a PIC16C54, a whole
+//! small computer that watches the CPU's address lines A4 to A14 and pulls /IRQ. Its program is in
+//! the image as a miscellaneous ROM, 512 words of 12 bits, and runs here as it does on the chip.
+//!
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_355 (which line is on which pin, and the clock)
+//! - https://forums.nesdev.org/viewtopic.php?p=222579#p222579 (the circuit board)
+//! - Microchip's data sheet DS30453, *PIC16C5X*: the instructions, the registers, the ports
+//!
+//! The CPU's M2 clocks the chip, which takes four clocks to an instruction and eight to one that
+//! jumps. The game asks for something by running one of eight equal loops, at $E180, $E190 and so
+//! on to $E1F0; the chip looks at the lines three times, and then at A4 to A6.
+//!
+//! Not here: the counter, the prescaler, the watchdog and SLEEP, which this program doesn't use;
+//! and what is on the address lines while the CPU is below $4020, of which a cartridge here isn't
+//! told. The chip sees address 0 then. In the game's loops that never happens but for an NMI.
+//!
+//! UNPINNED: which of the CPU's cycles begins an instruction; that the chip reads its pins in the
+//! first of an instruction's four clocks and changes them after the last, which is the data
+//! sheet's figure of its phases; how long it takes to start; and what its RAM holds then.
+#![dialect(Rust)]
+
+/// The state of the chip, and the address that it sees.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pic {
+    /// File registers 0 to 15. 3 is STATUS, 4 is FSR, 5 and 6 are what the ports drive; 0 and 2
+    /// aren't used, for they stand for another register and for the program counter.
+    pub low: [u8; 16],
+    /// File registers 16 to 31.
+    pub high: [u8; 16],
+    pub w: u8,
+    pub pc: u16,
+    /// The two return addresses, the newer first.
+    pub newer: u16,
+    pub older: u16,
+    /// 1 for each pin that is an input.
+    pub tris_a: u8,
+    pub tris_b: u8,
+    /// The address of this CPU cycle, 0 if the cartridge wasn't asked.
+    pub bus: u16,
+    /// The address when the instruction began.
+    pub seen: u16,
+    /// Clocks into the instruction, 0 to 3.
+    pub phase: u8,
+    /// Whether this is the second half of a jump, in which nothing else happens.
+    pub idle: bool,
+}
+
+const STATUS: usize = 3;
+const FSR: usize = 4;
+const PORT_A: usize = 5;
+const PORT_B: usize = 6;
+/// The flags in STATUS.
+const CARRY: u8 = 0x01;
+const DIGIT: u8 = 0x02;
+const ZERO: u8 = 0x04;
+/// An erased word of the program.
+const ERASED: u16 = 0x0FFF;
+
+/// A word of the program, which is stored with its low byte first.
+fn fetch(program: &[u8], pc: u16) -> u16
+    ensures sem { result ≡ specs.pic_fetch program.now pc }
+{
+    let at = ((pc & 0x01FF) as usize) * 2;
+    if at + 1 < program.len() {
+        (program[at] as u16) + ((program[at + 1] & 0x0F) as u16) * 256
+    } else {
+        ERASED
+    }
+}
+
+fn bit(number: u16) -> u8
+    ensures sem { result ≡ specs.pic_bit number }
+{
+    match number {
+        0 => 0x01,
+        1 => 0x02,
+        2 => 0x04,
+        3 => 0x08,
+        4 => 0x10,
+        5 => 0x20,
+        6 => 0x40,
+        _ => 0x80,
+    }
+}
+
+/// What an operation on a file register makes of its value `x`, W and the carry. `kind` is the
+/// instruction's bits 9 to 6; 0 isn't one of these.
+fn result_of(kind: u16, x: u8, w: u8, carry: u8) -> u8
+    ensures sem { result ≡ specs.pic_result kind x w carry }
+{
+    match kind {
+        2 => x.wrapping_sub(w),
+        3 | 11 => x.wrapping_sub(1),
+        4 => x | w,
+        5 => x & w,
+        6 => x ^ w,
+        7 => x.wrapping_add(w),
+        8 => x,
+        9 => !x,
+        10 | 15 => x.wrapping_add(1),
+        12 => x / 2 + (carry & CARRY) * 128,
+        13 => (x & 0x7F) * 2 + (carry & CARRY),
+        14 => x / 16 + (x & 0x0F) * 16,
+        _ => 0,
+    }
+}
+
+/// The flags that such an operation changes.
+fn flags_of(kind: u16) -> u8
+    ensures sem { result ≡ specs.pic_flags kind }
+{
+    match kind {
+        2 | 7 => ZERO + DIGIT + CARRY,
+        11 | 14 | 15 => 0,
+        12 | 13 => CARRY,
+        _ => ZERO,
+    }
+}
+
+/// Its carry and its carry between the digits. A subtraction sets them when it borrows nothing.
+fn carries_of(kind: u16, x: u8, w: u8) -> u8
+    ensures small { result < 4 }
+    ensures sem { result ≡ specs.pic_carries kind x w }
+{
+    match kind {
+        2 => (if x >= w { CARRY } else { 0 }) + (if (x & 0x0F) >= (w & 0x0F) { DIGIT } else { 0 }),
+        7 => {
+            let digit = (x & 0x0F) + (w & 0x0F) > 0x0F;
+            (if (x as u16) + (w as u16) > 0xFF { CARRY } else { 0 }) + (if digit { DIGIT } else { 0 })
+        }
+        12 => x & 0x01,
+        13 => x / 128,
+        _ => 0,
+    }
+}
+
+impl Pic {
+    /// The first instruction is the last word of the program, and every pin is an input.
+    pub fn new() -> Pic
+        ensures sem { result ≡ specs.pic_new }
+    {
+        Pic {
+            low: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            high: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            w: 0,
+            pc: 0x01FF,
+            newer: 0,
+            older: 0,
+            tris_a: 0x0F,
+            tris_b: 0xFF,
+            bus: 0,
+            seen: 0,
+            phase: 0,
+            idle: false,
+        }
+    }
+
+    // ---- The pins ----
+
+    /// RA0 drives /IRQ, which is low only if the chip makes it an output and 0.
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.pic_irq self.now }
+    {
+        (self.tris_a & 0x01) == 0 && (self.cell(PORT_A) & 0x01) == 0
+    }
+
+    /// RA0 has the console's /IRQ, which the chip never looks at; RA1 to RA3 have A6, A5 and A4.
+    fn pins_a(&self) -> u8
+        ensures sem { result ≡ specs.pic_pins_a self.now }
+    {
+        let a6 = if (self.seen & 0x0040) != 0 { 0x02 } else { 0 };
+        let a5 = if (self.seen & 0x0020) != 0 { 0x04 } else { 0 };
+        let a4 = if (self.seen & 0x0010) != 0 { 0x08 } else { 0 };
+        1 + a6 + a5 + a4
+    }
+
+    /// RB0 to RB7 have A12, A7, A10, A11, A9, A8, A13 and A14.
+    fn pins_b(&self) -> u8
+        ensures sem { result ≡ specs.pic_pins_b self.now }
+    {
+        let a12 = if (self.seen & 0x1000) != 0 { 0x01 } else { 0 };
+        let a7 = if (self.seen & 0x0080) != 0 { 0x02 } else { 0 };
+        let a10 = if (self.seen & 0x0400) != 0 { 0x04 } else { 0 };
+        let a11 = if (self.seen & 0x0800) != 0 { 0x08 } else { 0 };
+        let a9 = if (self.seen & 0x0200) != 0 { 0x10 } else { 0 };
+        let a8 = if (self.seen & 0x0100) != 0 { 0x20 } else { 0 };
+        let a13 = if (self.seen & 0x2000) != 0 { 0x40 } else { 0 };
+        let a14 = if (self.seen & 0x4000) != 0 { 0x80 } else { 0 };
+        a12 + a7 + a10 + a11 + a9 + a8 + a13 + a14
+    }
+
+    // ---- The registers ----
+
+    fn cell(&self, index: usize) -> u8
+        requires inside { index < 32 }
+        ensures sem { result ≡ specs.pic_cell self.now index }
+    {
+        if index < 16 { self.low[index] } else { self.high[index - 16] }
+    }
+
+    fn set_cell(&mut self, index: usize, value: u8)
+        requires inside { index < 32 }
+        ensures sem { self.new ≡ specs.pic_set_cell self.old index «value» }
+    {
+        if index < 16 {
+            self.low[index] = value;
+        } else {
+            self.high[index - 16] = value;
+        }
+    }
+
+    /// Register 0 stands for the one whose number is in FSR.
+    fn place(&self, file: u16) -> usize
+        ensures inside { result < 32 }
+        ensures sem { result ≡ specs.pic_place self.now file }
+    {
+        let named = (file & 0x1F) as usize;
+        if named == 0 { (self.cell(FSR) & 0x1F) as usize } else { named }
+    }
+
+    /// The counter reads as its low byte, the upper bits of FSR as 1, and a port as its pins.
+    fn load(&self, file: u16) -> u8
+        ensures sem { result ≡ specs.pic_load self.now file }
+    {
+        let at = self.place(file);
+        match at {
+            0 => 0,
+            2 => (self.pc & 0x00FF) as u8,
+            4 => self.cell(FSR) | 0xE0,
+            5 => (self.pins_a() & self.tris_a) | (self.cell(PORT_A) & !self.tris_a & 0x0F),
+            6 => (self.pins_b() & self.tris_b) | (self.cell(PORT_B) & !self.tris_b),
+            _ => self.cell(at),
+        }
+    }
+
+    /// Bits 4 and 3 of STATUS say why the chip started, and can't be written. A write to the
+    /// counter is a jump into the first half of the program.
+    fn store(&mut self, file: u16, value: u8)
+        ensures sem { self.new ≡ specs.pic_store self.old file «value» }
+    {
+        let at = self.place(file);
+        match at {
+            0 => {}
+            2 => self.jump(value as u16),
+            3 => {
+                let kept = self.cell(STATUS) & 0x18;
+                self.set_cell(STATUS, (value & 0xE7) | kept);
+            }
+            _ => self.set_cell(at, value),
+        }
+    }
+
+    fn set_flags(&mut self, which: u8, value: u8)
+        ensures sem { self.new ≡ specs.pic_set_flags self.old which value }
+    {
+        let status = self.cell(STATUS);
+        self.set_cell(STATUS, (status & !which) | (value & which));
+    }
+
+    // ---- The instructions ----
+
+    fn jump(&mut self, to: u16)
+        ensures sem { self.new ≡ specs.pic_jump self.old to }
+    {
+        self.pc = to & 0x01FF;
+        self.idle = true;
+    }
+
+    /// The next instruction is fetched, and does nothing.
+    fn skip(&mut self)
+        ensures sem { self.new ≡ specs.pic_skip self.old }
+    {
+        let next = (self.pc & 0x01FF) + 1;
+        self.jump(next);
+    }
+
+    /// Bits 9 to 6 all clear: MOVWF, TRIS, and what does nothing here.
+    fn plain(&mut self, op: u16)
+        ensures sem { self.new ≡ specs.pic_plain self.old op }
+    {
+        if (op & 0x0020) != 0 {
+            let w = self.w;
+            self.store(op, w);
+        } else if op == 5 {
+            self.tris_a = self.w & 0x0F;
+        } else if op == 6 {
+            self.tris_b = self.w;
+        }
+    }
+
+    /// The result goes to the register if bit 5 is set, and to W if not. Two of these skip an
+    /// instruction when it is 0.
+    fn on_file(&mut self, kind: u16, op: u16)
+        ensures sem { self.new ≡ specs.pic_on_file self.old kind op }
+    {
+        let x = self.load(op);
+        let w = self.w;
+        let value = result_of(kind, x, w, self.cell(STATUS));
+        let flags = carries_of(kind, x, w) + (if value == 0 { ZERO } else { 0 });
+        if (op & 0x0020) != 0 {
+            self.store(op, value);
+        } else {
+            self.w = value;
+        }
+        self.set_flags(flags_of(kind), flags);
+        if (kind == 11 || kind == 15) && value == 0 {
+            self.skip();
+        }
+    }
+
+    /// BCF, BSF, and BTFSC and BTFSS, which skip an instruction.
+    fn on_bit(&mut self, kind: u16, op: u16)
+        ensures sem { self.new ≡ specs.pic_on_bit self.old kind op }
+    {
+        let mask = bit((op >> 5) & 0x07);
+        let x = self.load(op);
+        match kind {
+            4 => self.store(op, x & !mask),
+            5 => self.store(op, x | mask),
+            6 => if (x & mask) == 0 { self.skip(); },
+            _ => if (x & mask) != 0 { self.skip(); },
+        }
+    }
+
+    fn set_w(&mut self, value: u8)
+        ensures sem { self.new ≡ specs.pic_set_w self.old value }
+    {
+        self.w = value;
+        self.set_flags(ZERO, if value == 0 { ZERO } else { 0 });
+    }
+
+    /// RETLW, CALL, GOTO, MOVLW, IORLW, ANDLW and XORLW.
+    fn on_literal(&mut self, kind: u16, op: u16)
+        ensures sem { self.new ≡ specs.pic_on_literal self.old kind op }
+    {
+        let value = (op & 0x00FF) as u8;
+        let w = self.w;
+        match kind {
+            8 => {
+                self.w = value;
+                let back = self.newer;
+                self.newer = self.older;
+                self.jump(back);
+            }
+            9 => {
+                self.older = self.newer;
+                self.newer = self.pc;
+                self.jump(value as u16);
+            }
+            10 | 11 => self.jump(op),
+            12 => self.w = value,
+            13 => self.set_w(w | value),
+            14 => self.set_w(w & value),
+            _ => self.set_w(w ^ value),
+        }
+    }
+
+    fn step(&mut self, program: &[u8])
+        ensures sem { self.new ≡ specs.pic_step self.old program.now }
+    {
+        let op = fetch(program, self.pc);
+        self.pc = ((self.pc & 0x01FF) + 1) & 0x01FF;
+        let group = op >> 8;
+        if group >= 8 {
+            self.on_literal(group, op);
+        } else if group >= 4 {
+            self.on_bit(group, op);
+        } else if op < 0x0040 {
+            self.plain(op);
+        } else {
+            self.on_file(op >> 6, op);
+        }
+    }
+
+    // ---- The CPU's side ----
+
+    /// The CPU reads or writes at `addr`.
+    pub fn see(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.pic_see self.old addr }
+    {
+        self.bus = addr;
+    }
+
+    /// The end of a CPU cycle.
+    pub fn cpu_clock(&mut self, program: &[u8])
+        ensures sem { self.new ≡ specs.pic_cpu_clock self.old program.now }
+    {
+        if self.phase == 0 {
+            self.seen = self.bus;
+        }
+        self.bus = 0;
+        if self.phase < 3 {
+            self.phase += 1;
+        } else {
+            self.phase = 0;
+            if self.idle {
+                self.idle = false;
+            } else {
+                self.step(program);
+            }
+        }
+    }
+}
