@@ -275,7 +275,7 @@ their current upstream HEADs (`christopherpow/nes-test-roms` `95d8f621ae55`,
 | `100thCoin/NES-INC2007Alignment` | None specified | `52d6c686512eb67c96866df729e18351d7615cdc` | 102 KB | No | Yes (console alignment matrix + `RMW2007Test.nes`) | Not added (no license) |
 | `100thCoin/NES-PaletteCorruption` | None specified | `a3a94067be3c685961ef1a3426c03a00fd4624d5` | 12 KB | No | No (interactive visual tool) | Not added (no license) |
 | `100thCoin/NES-RMW2007` | None specified | `eb4e76d689470ad472f94ea79885e16bd0e6d7f4` | 41 KB | No | Source only (no prebuilt `.nes`) | Not added (no license / source only) |
-| `teaguecl/nes_tengen_rambo1_research` | MIT | `19f06123a05d8d8e183a13dec31d9b6ef19f3554` | 12.8 MB | No | Mapper 64 (RAMBO-1, unsupported) | Not added |
+| `teaguecl/nes_tengen_rambo1_research` | MIT | `19f06123a05d8d8e183a13dec31d9b6ef19f3554` | 12.8 MB (six ROMs fetched) | No | Yes: results in PRG RAM and on screen | **Added** (mapper 64, `tests/test_board_rambo.py`) |
 | `pinobatch/little-things-nes` | Mixed / no top-level license | `4fc6ee98a064e5f331245217501602a5816a7c64` | 2.5 MB | Partial concepts | Source only (needs `cc65` + Pillow) | Not added |
 | `pinobatch/allpads-nes` | Zlib | `e70cc84369b326300e4dc11077597565dd715e6a` | 85 KB | No | No (interactive controller display) | Not added |
 | `pinobatch/zap-ruder` | NOASSERTION | release `ruder.nes` | 113 KB | No | No (Zapper peripheral required) | Not added |

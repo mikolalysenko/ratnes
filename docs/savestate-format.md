@@ -164,7 +164,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
 
 1. `board` tag (`u8`, must match ROM mapper):
    - `0`: NROM (mapper 0) — no extra fields
-   - `1`: MMC1 (mapper 1) — `shift` (`<= 0x1F`), `count` (`<= 4`), `control` (`<= 0x1F`), `chr_bank0` (`<= 0x1F`), `chr_bank1` (`<= 0x1F`), `prg_bank` (`<= 0x1F`), `write_cooldown` (`<= 2`), `ppu_a12` (`bool`)
+   - `1`: MMC1 (mappers 1 and 155) — `shift` (`<= 0x1F`), `count` (`<= 4`), `control` (`<= 0x1F`), `chr_bank0` (`<= 0x1F`), `chr_bank1` (`<= 0x1F`), `prg_bank` (`<= 0x1F`), `write_cooldown` (`<= 2`), `ppu_a12` (`bool`)
    - `2`: UxROM (mapper 2) — `bank` (`u8`), `bus_conflicts` (`bool`)
    - `3`: CNROM (mapper 3) — `bank` (`u8`), `bus_conflicts` (`bool`)
    - `4`: MMC3 (mapper 4) — `bank_select` (`u8`), `regs` (`[u8; 8]`), `mirror_horizontal`, `prg_ram_enable`, `prg_ram_write_protect` (all `bool`), `irq_latch`, `irq_counter`, `irq_reload`, `irq_enabled`, `irq_pending`, `revision` (`0` = SharpB, `1` = Alt, `2` = Mmc6), `a12_last` (`bool`), `a12_low_cycles` (`<= 8`), `mmc6_ram_protect` (`<= 15`)
@@ -175,6 +175,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `22`: the boards that map nametables page by page — kind tag (`u8`, `ntbank_kind_tag`), `mode` (`u8`), `regs` (`[u8; 16]`), `irq_ctl` (`u8`), `irq_count` (`u16`), `irq_scaler` (`u16`), `irq_latch` (`u8`), `irq_pending` (`bool`)
    - `23`: Bandai's boards — kind tag (`u8`, `fcg_kind_tag`), `regs` (`[u8; 16]`), `irq_count` (`u16`), `irq_latch` (`u16`), `irq_pending` (`bool`)
    - `24`: boards with registers around an MMC3 — kind tag (`u8`, `mmc3x_kind_tag`), `regs` (`[u8; 8]`), then the MMC3 as in tag `4`
+   - `26`: NES-EVENT (mapper 105) — the MMC1 as in tag `1`, `unlocked` (`bool`), `held` (`bool`), `timer` (`u32`), `switches` (`u8`)
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes
 4. `vram`: `u32` length (must match board) + raw bytes
