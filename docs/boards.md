@@ -710,6 +710,7 @@ One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (
 |---|---|---|
 | [51](https://www.nesdev.org/wiki/INES_Mapper_051) | F-13-G; submapper 1: 820718C | *11-in-1 Ball Games*: 32 KiB, or UNROM in 128 KiB, and ROM at `$6000` in both |
 | [55](https://www.nesdev.org/wiki/INES_Mapper_055) | BTL-MARIO1-MALEE2 | 2 KiB of ROM at `$6000-$6FFF` and 2 KiB of RAM at `$7000-$7FFF`, each twice; no register |
+| [99](https://www.nesdev.org/wiki/INES_Mapper_099) | The [Vs. System](https://www.nesdev.org/wiki/Vs._System) without a daughterboard | Bit 2 of `$4016` picks 8 KiB of CHR, and the half of a 16 KiB ROM at `$8000-$9FFF`; 2 KiB of RAM at `$6000`, four times; four nametables, whatever the header says |
 | [216](https://www.nesdev.org/wiki/INES_Mapper_216) | — | *Magic Jewelry II*, *Bonza*: address lines A0 to A3 are the banks, and `$5000` has two card readers |
 | [233](https://www.nesdev.org/wiki/INES_Mapper_233) | 42-in-1 | A latch, one of whose layouts has the first nametable three times and the second once |
 | [244](https://www.nesdev.org/wiki/INES_Mapper_244) | — | *Decathlon*: one byte is either the PRG or the CHR bank, with its lines in one of several orders |
@@ -746,6 +747,10 @@ One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (
   Dribble*.
 - 418's page has no registers either. Those here are from [the circuit diagram](https://forums.nesdev.org/viewtopic.php?p=256955#p256955) of one of its two boards.
   `UNPINNED`: which latch is at `$8001` and which at `$9001`, for the text beside the diagram says the opposite.
+- 99's memories stand in sockets. From an empty one the CPU reads open bus, and the PPU the low byte of its address, which
+  [was on the same lines](https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus). `UNPINNED`: that an image with less than
+  32 KiB of PRG has the sockets at the end, where the vectors are, and that a reset leaves the pin as it was. The board is all there is
+  of the Vs. System so far: its coin slots, switches and PPUs are [#38](https://github.com/mikolalysenko/ratnes/issues/38). `tests/test_board_vs.py` checks it.
 - 474 is described [on the forum](https://forums.nesdev.org/viewtopic.php?p=288104#p288104).
 - 233's page doubts its own description, which its author could not test: `ratnes` follows it, `UNPINNED`.
 - `UNPINNED`: that registers start at 0 (354's page says so); that 360's switches pick a CHR bank of the same number;

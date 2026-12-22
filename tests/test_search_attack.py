@@ -1104,8 +1104,8 @@ class SearchAttackTests(unittest.TestCase):
         nes2_bad_ram = bytearray(nes2(base[16:], mapper=0))
         nes2_bad_ram[10] = 0x0F  # reserved PRG RAM shift 15
         bad_mapper = bytearray(base)
-        bad_mapper[6] = (bad_mapper[6] & 0x0F) | (99 & 0x0F) << 4
-        bad_mapper[7] = (bad_mapper[7] & 0x0F) | (99 & 0xF0)
+        bad_mapper[6] = (bad_mapper[6] & 0x0F) | (98 & 0x0F) << 4
+        bad_mapper[7] = (bad_mapper[7] & 0x0F) | (98 & 0xF0)
         trunc_chr = bytearray(base[:16])
         trunc_chr[5] = 1  # claims 8 KiB CHR ROM, but none present
         trunc_chr_bytes = bytes(trunc_chr) + base[16:] + b"\x00" * 100
