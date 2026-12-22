@@ -362,13 +362,16 @@ often with the upper 16 KiB fixed as on UNROM, an 8 KiB CHR bank and the mirrori
 
 | Mapper | What the latch takes |
 |---|---|
-| [63](https://www.nesdev.org/wiki/INES_Mapper_063), [81](https://www.nesdev.org/wiki/INES_Mapper_081), [174](https://www.nesdev.org/wiki/INES_Mapper_174), [235](https://www.nesdev.org/wiki/INES_Mapper_235), [261](https://www.nesdev.org/wiki/NES_2.0_Mapper_261), [288](https://www.nesdev.org/wiki/NES_2.0_Mapper_288), [300](https://www.nesdev.org/wiki/NES_2.0_Mapper_300), [338](https://www.nesdev.org/wiki/NES_2.0_Mapper_338), [340](https://www.nesdev.org/wiki/NES_2.0_Mapper_340), [341](https://www.nesdev.org/wiki/NES_2.0_Mapper_341), [349](https://www.nesdev.org/wiki/NES_2.0_Mapper_349), [385](https://www.nesdev.org/wiki/NES_2.0_Mapper_385), [402](https://www.nesdev.org/wiki/NES_2.0_Mapper_402), [541](https://www.nesdev.org/wiki/NES_2.0_Mapper_541); [39](https://www.nesdev.org/wiki/INES_Mapper_039), [54](https://www.nesdev.org/wiki/INES_Mapper_054), [110](https://www.nesdev.org/wiki/INES_Mapper_110), [129](https://www.nesdev.org/wiki/INES_Mapper_129), [301](https://www.nesdev.org/wiki/NES_2.0_Mapper_301) are second numbers of 241, 201, 243, 58 and 242 | The address lines. 235 has one to four ROMs, and no ROM answers for the empty sockets; 63's menu finds out in the same way how many games there are; 402 can show the last 8 KiB at `$6000`; 541 hears `$C000-$FFFF` only |
+| [63](https://www.nesdev.org/wiki/INES_Mapper_063), [81](https://www.nesdev.org/wiki/INES_Mapper_081), [174](https://www.nesdev.org/wiki/INES_Mapper_174), [214](https://www.nesdev.org/wiki/INES_Mapper_214), [217](https://www.nesdev.org/wiki/INES_Mapper_217), [235](https://www.nesdev.org/wiki/INES_Mapper_235), [261](https://www.nesdev.org/wiki/NES_2.0_Mapper_261), [288](https://www.nesdev.org/wiki/NES_2.0_Mapper_288), [300](https://www.nesdev.org/wiki/NES_2.0_Mapper_300), [338](https://www.nesdev.org/wiki/NES_2.0_Mapper_338), [340](https://www.nesdev.org/wiki/NES_2.0_Mapper_340), [341](https://www.nesdev.org/wiki/NES_2.0_Mapper_341), [349](https://www.nesdev.org/wiki/NES_2.0_Mapper_349), [385](https://www.nesdev.org/wiki/NES_2.0_Mapper_385), [402](https://www.nesdev.org/wiki/NES_2.0_Mapper_402), [541](https://www.nesdev.org/wiki/NES_2.0_Mapper_541); [39](https://www.nesdev.org/wiki/INES_Mapper_039), [54](https://www.nesdev.org/wiki/INES_Mapper_054), [110](https://www.nesdev.org/wiki/INES_Mapper_110), [129](https://www.nesdev.org/wiki/INES_Mapper_129), [301](https://www.nesdev.org/wiki/NES_2.0_Mapper_301) are second numbers of 241, 201, 243, 58 and 242 | The address lines. 235 has one to four ROMs, and no ROM answers for the empty sockets; 63's menu finds out in the same way how many games there are; 402 can show the last 8 KiB at `$6000`; 541 hears `$C000-$FFFF` only |
 | [29](https://www.nesdev.org/wiki/INES_Mapper_029), [271](https://www.nesdev.org/wiki/NES_2.0_Mapper_271), [285](https://www.nesdev.org/wiki/NES_2.0_Mapper_285), [299](https://www.nesdev.org/wiki/NES_2.0_Mapper_299), [379](https://www.nesdev.org/wiki/NES_2.0_Mapper_379), [381](https://www.nesdev.org/wiki/NES_2.0_Mapper_381), [409](https://www.nesdev.org/wiki/NES_2.0_Mapper_409), [429](https://www.nesdev.org/wiki/NES_2.0_Mapper_429), [453](https://www.nesdev.org/wiki/NES_2.0_Mapper_453), [481](https://www.nesdev.org/wiki/NES_2.0_Mapper_481) | The byte. 285's submapper 1 and 429's submappers 1 and 2 are wired differently; 381 changes to its other half at each reset |
 | [265](https://www.nesdev.org/wiki/NES_2.0_Mapper_265) and its second number [128](https://www.nesdev.org/wiki/INES_Mapper_128), [375](https://www.nesdev.org/wiki/NES_2.0_Mapper_375), [378](https://www.nesdev.org/wiki/NES_2.0_Mapper_378), [380](https://www.nesdev.org/wiki/NES_2.0_Mapper_380), [382](https://www.nesdev.org/wiki/NES_2.0_Mapper_382), [414](https://www.nesdev.org/wiki/NES_2.0_Mapper_414), [435](https://www.nesdev.org/wiki/NES_2.0_Mapper_435), [438](https://www.nesdev.org/wiki/NES_2.0_Mapper_438), [449](https://www.nesdev.org/wiki/NES_2.0_Mapper_449), [454](https://www.nesdev.org/wiki/NES_2.0_Mapper_454), [519](https://www.nesdev.org/wiki/NES_2.0_Mapper_519) | Both: usually the game's bank in the byte, and the outer bank and the mode in the address lines, which one of them can lock |
 
 - `UNPINNED`: that the latches hold 0 at power-on, but for 429's; that 63's submapper 1 has no ROM in the
   missing banks either; the outer lines of 285 in its 32 KiB mode; that 409 hears all of `$8000-$FFFF`; that
   only 271, 381, 382, 414 and 429's submapper 2 have bus conflicts.
+- The pages of 214 and 217 have no registers. [Those here](https://forums.nesdev.org/viewtopic.php?p=294026#p294026) are
+  the ones that a person who dumped the cartridges worked out; 217's are also on
+  [its board's page](http://krzysiobal.com/carts/?action=view&id=131).
 - The solder pads and switches that some games read in place of the ROM's lowest address lines are all 0.
 
 ## Multicarts with an outer register (`crates/cart/src/board/outer.rt`, `outer_write.rt`)
@@ -529,6 +532,7 @@ One state (`VrcClone`: the `Vrc24` of [`vrc24.rt`](../crates/cart/src/board/vrc2
 | Mapper | What it adds to its chip |
 |---|---|
 | [183](https://www.nesdev.org/wiki/INES_Mapper_183) | VRC4, and a PRG ROM bank at `$6000` that the address of a write there picks |
+| [222](https://www.nesdev.org/wiki/INES_Mapper_222) | VRC2, and an interrupt from two four-bit counters behind a prescaler of 128 cycles: the upper one steps as the lower becomes 15 |
 | [252](https://www.nesdev.org/wiki/INES_Mapper_252), [253](https://www.nesdev.org/wiki/INES_Mapper_253) | VRC4; CHR pages 6 and 7, or 4 and 5, are RAM |
 | [266](https://www.nesdev.org/wiki/NES_2.0_Mapper_266) | VRC4 with the CPU's A13 and A14 crossed, inside 32 KiB of PRG; a four-bit converter |
 | [272](https://www.nesdev.org/wiki/NES_2.0_Mapper_272) | VRC2, and a PAL that can hold the nametables on one page and counts falls of the PPU's A13: an interrupt at the 86th, two lines of the picture |
@@ -552,6 +556,10 @@ One state (`VrcClone`: the `Vrc24` of [`vrc24.rt`](../crates/cart/src/board/vrc2
 
 - 447 and 448 take their outer bank from the VRC4's RAM enable output, so the bank only changes while the VRC4 has its
   RAM on.
+- 222's page has no more than its games. Its registers are read off
+  [the schematic of a board](https://forums.nesdev.org/viewtopic.php?p=248713#p248713), CTC-31. *Super Bros. 8* has the
+  same number and [another board](https://forums.nesdev.org/viewtopic.php?t=12654), which `ratnes` doesn't have.
+  `UNPINNED`: that the change from counting to loading gives the counters no edge.
 - The pages of 272 and 273 only link to a forum. The registers here are those that people there measured on the boards:
   [272's PAL](https://forums.nesdev.org/viewtopic.php?p=205789#p205789),
   [273's counters](https://forums.nesdev.org/viewtopic.php?p=205658#p205658). `UNPINNED`: that 272's PAL and 273's and
@@ -687,6 +695,7 @@ One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (
 
 | Mapper | Board | What is its own |
 |---|---|---|
+| [51](https://www.nesdev.org/wiki/INES_Mapper_051) | F-13-G; submapper 1: 820718C | *11-in-1 Ball Games*: 32 KiB, or UNROM in 128 KiB, and ROM at `$6000` in both |
 | [55](https://www.nesdev.org/wiki/INES_Mapper_055) | BTL-MARIO1-MALEE2 | 2 KiB of ROM at `$6000-$6FFF` and 2 KiB of RAM at `$7000-$7FFF`, each twice; no register |
 | [233](https://www.nesdev.org/wiki/INES_Mapper_233) | 42-in-1 | A latch, one of whose layouts has the first nametable three times and the second once |
 | [433](https://www.nesdev.org/wiki/NES_2.0_Mapper_433) | NC-20MB | 233, but bit 6 alone picks between the two usual mirrorings |
@@ -701,6 +710,10 @@ One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (
 | [553](https://www.nesdev.org/wiki/NES_2.0_Mapper_553) | Sachen 3013 | `$8000-$BFFF` reads as `$3A` |
 
 - Not modelled: 360's switches, which are all off, so that only its first game runs; 400's lights and display.
+- 51's page has no registers. Those here are traced on two boards, [820718C](https://forums.nesdev.org/viewtopic.php?p=233412#p233412)
+  and [F-13-G](https://forums.nesdev.org/viewtopic.php?p=248952#p248952). The page gives submapper 1 to a third, 850828C.
+  `UNPINNED`: that it is like 820718C, whose number is of the same kind. The usual image is F-13-G's: both end with *Double
+  Dribble*.
 - 233's page doubts its own description, which its author could not test: `ratnes` follows it, `UNPINNED`.
 - `UNPINNED`: that registers start at 0 (354's page says so); that 360's switches pick a CHR bank of the same number;
   which address lines 452's latch has, for the page gives twelve of the sixteen bits.
@@ -814,6 +827,7 @@ These do, in `Cart::reset`:
 | [162](https://www.nesdev.org/wiki/INES_Mapper_162), [163](https://www.nesdev.org/wiki/INES_Mapper_163), [164](https://www.nesdev.org/wiki/INES_Mapper_164), [558](https://www.nesdev.org/wiki/NES_2.0_Mapper_558), [257](https://www.nesdev.org/wiki/NES_2.0_Mapper_257), [371](https://www.nesdev.org/wiki/NES_2.0_Mapper_371) | Any reset | Gives the registers what they have at power-on |
 | [323](https://www.nesdev.org/wiki/NES_2.0_Mapper_323) | Any reset | Clears the outer bank and the lock, but not the MMC1 |
 | [374](https://www.nesdev.org/wiki/NES_2.0_Mapper_374) | Any reset | Shows the next game |
+| [51](https://www.nesdev.org/wiki/INES_Mapper_051) | Any reset | Shows the menu; submapper 0 keeps the mirroring |
 | [354](https://www.nesdev.org/wiki/NES_2.0_Mapper_354) | Any reset | Clears the latch |
 | [352](https://www.nesdev.org/wiki/NES_2.0_Mapper_352) | Any reset | The next game. `UNPINNED`: that they come in the image's order |
 | [116](https://www.nesdev.org/wiki/INES_Mapper_116), submapper 3 | Any reset | Shows the next game, with the MMC3 in place |

@@ -29,6 +29,16 @@ MENU = [
     (81, 0, 8, 4, "w 8009 00", halves(2, 3), 1, HEADER),
     (81, 0, 8, 4, "w FFF6 FF", halves(1, 3), 2, HEADER),
     (174, 0, 16, 8, "w FF5B 00", twice(5), 5, H),
+    # 214 has 16 KiB of PRG and 8 of CHR to a game, 217 32 KiB of PRG and one more CHR line.
+    (214, 0, 8, 4, "", twice(0), 0, HEADER),
+    (214, 0, 8, 4, "w 8004 FF", twice(1), 1, HEADER),
+    (214, 0, 8, 4, "w FFFB 00", twice(2), 2, HEADER),
+    (214, 0, 8, 4, "w 800C 00", twice(3), 3, HEADER),
+    (217, 0, 16, 8, "", wide(0), 0, HEADER),
+    (217, 0, 16, 8, "w 8005 FF", wide(1), 5, HEADER),
+    (217, 0, 16, 8, "w FFFA 00", wide(2), 2, HEADER),
+    (217, 0, 16, 8, "w 800F 00", wide(3), 7, HEADER),
+    (217, 0, 16, 8, "w 7FFF 00", wide(0), 0, HEADER),
     (174, 0, 16, 8, "w FFD6 00", wide(2), 3, V),
     # 235: chips 0 and 2 are the image's two MiB.
     (235, 0, 256, 0, "", wide(0), 0, H),
