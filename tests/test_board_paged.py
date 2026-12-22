@@ -254,13 +254,21 @@ class PagedBoardTests(unittest.TestCase):
         """Numbers that the wiki gives to a board that has another. Each must answer as its twin."""
         registers = [0x5010, 0x5011, 0x5012, 0x5013, 0x6000] + [
             base + n for base in range(0x8000, 0x10000, 0x1000) for n in (0, 1, 2, 3)]
+        wide = [0x5000, 0x5001, 0x5002, 0x5003, 0x6000, 0x6000, 0x6001, 0x7000] + [
+            base + n for base in range(0x8000, 0x10000, 0x800) for n in (0, 1, 2, 3, 6)]
+        # The Sachen chips have two registers; 265's address bit 13 would lock it.
+        own = {109: [0x4100, 0x4101, 0x4101], 135: [0x4100, 0x4101, 0x4101],
+               128: [0x8000 | n * 0x53 & 0x3FF for n in range(28)]}
         reads = ["r %04X" % a for a in (0x5100, 0x6100, 0x7100, 0x8100, 0xA100, 0xC100, 0xE100)] + [
             "pr %04X" % (n * 0x400 + 5) for n in range(12)] + ["irq"]
-        for number, twin, submapper in ((27, 23, 1), (151, 75, 0), (161, 1, 0), (179, 176, 0), (223, 199, 0)):
+        for number, twin, submapper in ((27, 23, 1), (151, 75, 0), (161, 1, 0), (179, 176, 0), (223, 199, 0),
+                                        (109, 137, 0), (128, 265, 0), (130, 331, 0), (131, 205, 0), (135, 141, 0),
+                                        (160, 90, 0), (224, 268, 1), (251, 45, 0), (431, 396, 0)):
             commands = []
             # Bit 7 would only reset an MMC1.
+            places = own.get(number, wide if number in (130, 131, 160, 224, 251, 431) else registers)
             for n in range(400):
-                commands += ["clk 2", "w %04X %02X" % (registers[n * 29 % len(registers)], n * 37 & 0x7F)] + reads
+                commands += ["clk 2", "w %04X %02X" % (places[n * 29 % len(places)], n * 37 + n // 7 * 11 & 0x7F)] + reads
             with self.subTest(mapper=number):
                 got = [self.run_cmds(self.image(mapper, sub, prg_ram_shift=8), commands)
                        for mapper, sub in ((number, 0), (twin, submapper))]

@@ -38,7 +38,7 @@ SUPPORTED_MAPPERS = frozenset({
     16, 153, 157, 159,
     # Registers around an MMC3 (crates/cart/src/board/mmc3x.rt).
     37, 44, 45, 47, 49, 52, 74, 114, 115, 119, 123, 182, 187, 189, 191, 192, 194, 196, 197, 205,
-    245, 248, 250, 254, 262,
+    245, 248, 250, 254, 262, 367, 410,
     # Whole games at a time (crates/cart/src/board/multi.rt).
     15, 41, 46, 57, 58, 59, 60, 61, 62, 143, 177, 178, 188, 200, 201, 202, 203, 212, 213, 221,
     225, 226, 227, 228, 229, 230, 231, 234, 242, 255, 290,
@@ -61,7 +61,8 @@ SUPPORTED_MAPPERS = frozenset({
     # J.Y. Company's ASIC (crates/cart/src/board/jy.rt).
     35, 90, 209, 211, 281, 282, 295, 358, 363, 386, 387, 388, 397,
     # Around a VRC2 or VRC4 (crates/cart/src/board/vrcclone.rt).
-    183, 252, 253, 266, 298, 308, 362, 384, 398, 447, 448, 450, 520, 525, 528, 529, 542, 544,
+    183, 252, 253, 266, 272, 273, 298, 308, 362, 384, 398, 447, 448, 450, 520, 524, 525, 527,
+    528, 529, 530, 542, 544,
     # The 8025 and the AA6023 (crates/cart/src/board/mmc3ext.rt).
     176, 268, 523,
     # Boards with a counter of their own (crates/cart/src/board/counted.rt).
@@ -71,7 +72,7 @@ SUPPORTED_MAPPERS = frozenset({
     # Multicarts around an MMC1 (crates/cart/src/board/mmc1multi.rt).
     297, 323, 374, 404, 461, 543, 550,
     # Boards of one game or one multicart (crates/cart/src/board/lone.rt).
-    55, 233, 283, 331, 354, 360, 400, 452, 551, 553,
+    55, 233, 283, 331, 352, 354, 360, 400, 433, 452, 551, 553,
     # Boards with several chips in one (crates/cart/src/board/multichip.rt).
     14, 116, 351, 556,
     # An MMC3 with more memory for the PPU (crates/cart/src/board/mmc3vram.rt).
@@ -81,7 +82,7 @@ SUPPORTED_MAPPERS = frozenset({
     # Konami's Q-Ta adapter (crates/cart/src/board/vrc5.rt).
     547,
     # Second numbers of boards listed above.
-    27, 39, 54, 110, 129, 151, 161, 179, 223, 301,
+    27, 39, 54, 109, 110, 128, 129, 130, 131, 135, 151, 160, 161, 179, 223, 224, 251, 301, 431,
 })
 
 # Default locations (all use ~ or env vars; never hardcode a home directory).
