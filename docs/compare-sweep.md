@@ -520,6 +520,15 @@ are images of one mapper 19 game, which for a moment shows pattern pages whose b
 written yet: Mesen leaves them unmapped, ratnes starts them at page 0, and on hardware they are
 undefined.
 
+The 16 games on mappers 64, 77, 96, 105, 155 and 185 were compared both ways, started as an NES and
+as a Famicom. Fourteen match in every picture, three of them (mapper 185) with a blank screen in both
+emulators on the NES start. The other two are on mapper 64 and differ on both starts: *Hard Drivin'*
+slightly (up to 593 pixels) and *Skull & Crossbones* by 5,000 to 13,000, because each of its raster
+splits comes one line later in ratnes. [The wiki](https://www.nesdev.org/wiki/RAMBO-1) says that most
+emulators glitch a scanline of the second. The test ROMs of the
+[hardware study](https://github.com/teaguecl/nes_tengen_rambo1_research) that ratnes follows there
+decide between the two emulators; no picture of either game from a console has been compared.
+
 **Later RAM differences of the N1 runs.** A run whose first split is N1 can first differ in RAM
 many frames later, and an N1 need not change RAM at all (*Zelda II* `#4367` differs only on the
 stack). Windows were placed at the first RAM difference, and at the first lasting one, of 31 N1
