@@ -773,7 +773,7 @@ the state of all three and 8 bytes of registers; the specification is `specs/Mul
   follow the chip in place, `UNPINNED`.
 - `tests/test_board_multichip.py` checks the module against the wiki's tables; no test from hardware covers these boards.
 
-## An MMC3 with more memory for the PPU (`crates/cart/src/board/mmc3vram.rt`)
+## An MMC3 with more memory for the PPU (`crates/cart/src/board/mmc3vram.rt`, `mmc3vram_555.rt`)
 
 The state (`Mmc3Vram`) is an MMC3 and 8 bytes of registers; the specification is `specs/Mmc3vram.antt`. The nametables on
 the cartridges of 356 and 512 are `Cart::vram`, 4 KiB whatever the header says.
@@ -783,7 +783,13 @@ the cartridges of 356 and 512 are `Cart::vram`, 4 KiB whatever the header says.
 | [269](https://www.nesdev.org/wiki/NES_2.0_Mapper_269) | Games Xplosion 121-in-1 | Four registers in turn at `$5000` (mask `$F008`), much like mapper 45's. The tiles lie in PRG ROM, with the bits of each byte in another order |
 | [356](https://www.nesdev.org/wiki/NES_2.0_Mapper_356) | JY-208 | Mapper 45's registers at `$6000`, of which the third also chooses between CHR ROM and 8 KiB of RAM, and between the console's nametables and four on the cartridge |
 | [512](https://www.nesdev.org/wiki/NES_2.0_Mapper_512) | Zhongguo Daheng | `$4100` (mask `$C100`): CHR ROM, CHR ROM with four nametables on the cartridge, or 8 KiB of CHR RAM |
+| [555](https://www.nesdev.org/wiki/NES_2.0_Mapper_555) | Nintendo Campus Challenge 1991 | `$5800` picks the menu or one of three games, one of them with CHR RAM as on TQROM; 2 KiB of RAM at `$5000`; a timer whose end `$5A00` shows |
 
+- 555's page only names the cartridge. The registers here are those that its program uses: the values that it writes to
+  `$5800` for each game, and the three bits of `$5A00` that it looks at. `UNPINNED`: the time that the timer runs. Two
+  other emulators have 5 minutes and 6.25; here it is NES-EVENT's 6.25, with the switches that set it in the state.
+  Also `UNPINNED`: which addresses each register answers to, the banks for values that the program never writes, and that
+  a reset leaves the game in place. The desk that kept the scores isn't connected.
 - 269: the page's text and its own start value don't agree on what the CHR mask counts. Here it is as on mapper 45, which
   the page says this board extends, `UNPINNED`. The order of the bits is the page's formula; its table has the same
   order with the names of its rows exchanged.
@@ -791,7 +797,8 @@ the cartridges of 356 and 512 are `Cart::vram`, 4 KiB whatever the header says.
   `$6000`, that 512's register answers only below `$6000`, and what a reset does to 269 and 512.
 - 512's game uses its RAM without ever enabling it, so that chip has no such switch.
 - `tests/test_board_mmc3vram.py` checks the module against the wiki's tables; no test from hardware covers these boards.
-  The game of 512 shows its board, status line and text as it should.
+  The game of 512 shows its board, status line and text as it should. Of 555's, the menu
+  and the first game start as they should, and so do the other two when the menu is made to begin with them.
 
 ## An MMC3 with one more chip (`crates/cart/src/board/mmc3chip.rt`, `mmc3chip_flash.rt`)
 

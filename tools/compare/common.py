@@ -77,7 +77,7 @@ SUPPORTED_MAPPERS = frozenset({
     # Boards with several chips in one (crates/cart/src/board/multichip.rt).
     14, 116, 351, 556,
     # An MMC3 with more memory for the PPU (crates/cart/src/board/mmc3vram.rt).
-    269, 356, 512,
+    269, 356, 512, 555,
     # An MMC3 with a flash chip or an ADPCM queue (crates/cart/src/board/mmc3chip.rt).
     406, 451, 594,
     # Konami's Q-Ta adapter (crates/cart/src/board/vrc5.rt).

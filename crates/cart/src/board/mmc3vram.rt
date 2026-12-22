@@ -1,16 +1,20 @@
 //! Boards around an MMC3 whose PPU side has more than CHR ROM: nametables of their own, CHR RAM
-//! beside the ROM, or tiles that lie in PRG ROM.
+//! beside the ROM, or tiles that lie in PRG ROM. `mmc3vram_555.rt` has what only 555 does.
 //!
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_269 (Games Xplosion 121-in-1)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_356 (JY-208)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_512 (Zhongguo Daheng)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_555 (Nintendo Campus Challenge 1991)
 //!
 //! `regs` 0 to 3 are 269's and 356's outer registers, written in turn, and 4 says which comes
-//! next; 0 is 512's one register. The nametables of 356 and 512 are `Cart::vram`, 4 KiB.
+//! next; 0 is the one register of 512 and of 555, which has its timer in 1 to 4, low byte first,
+//! and its switches in 5. The nametables of 356 and 512 are `Cart::vram`, 4 KiB.
 #![dialect(Rust)]
 
+use super::event::TOURNAMENT;
 use super::mmc3::Mmc3;
 use super::mmc3multi::own_page;
+use super::mmc3vram_555::low_place;
 use super::{Arrangement, bank_offset, ciram_index, read_chr, read_prg_ram, write_chr, write_prg_ram};
 
 const PRG_8K: usize = 8192;
@@ -24,6 +28,7 @@ pub enum Mmc3VramKind {
     M269,
     M356,
     M512,
+    M555,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,6 +46,7 @@ pub fn mmc3vram_kind(mapper: u16) -> Option<Mmc3VramKind>
         269 => Some(Mmc3VramKind::M269),
         356 => Some(Mmc3VramKind::M356),
         512 => Some(Mmc3VramKind::M512),
+        555 => Some(Mmc3VramKind::M555),
         _ => None,
     }
 }
@@ -58,6 +64,7 @@ fn first_regs(kind: Mmc3VramKind) -> [u8; 8]
 {
     match kind {
         Mmc3VramKind::M512 => [0, 0, 0, 0, 0, 0, 0, 0],
+        Mmc3VramKind::M555 => [0, 0, 0, 0, 0, TOURNAMENT, 0, 0],
         _ => [0, 0, 0x0F, 0, 0, 0, 0, 0],
     }
 }
@@ -80,12 +87,12 @@ impl Mmc3Vram {
     }
 
     /// 356 starts its registers over, as the board of mapper 45 does. UNPINNED: that 269 does too,
-    /// and that 512 doesn't notice.
+    /// and that 512 and 555 don't notice.
     pub fn reset(&mut self)
         ensures sem { self.new ≡ specs.mmc3vram_reset self.old }
     {
         match self.kind {
-            Mmc3VramKind::M512 => {}
+            Mmc3VramKind::M512 | Mmc3VramKind::M555 => {}
             _ => self.regs = first_regs(self.kind),
         }
     }
@@ -123,6 +130,7 @@ impl Mmc3Vram {
             }
             Mmc3VramKind::M356 => (page & (taken ^ 0x3F)) | outer,
             Mmc3VramKind::M512 => page,
+            Mmc3VramKind::M555 => self.prg_555(page),
         }
     }
 
@@ -132,7 +140,7 @@ impl Mmc3Vram {
         ensures sem { result ≡ specs.mmc3vram_ram_on self.now }
     {
         match self.kind {
-            Mmc3VramKind::M269 => self.mmc3.prg_ram_enable,
+            Mmc3VramKind::M269 | Mmc3VramKind::M555 => self.mmc3.prg_ram_enable,
             Mmc3VramKind::M356 => false,
             Mmc3VramKind::M512 => true,
         }
@@ -151,7 +159,7 @@ impl Mmc3Vram {
         } else if addr >= 0x6000 && self.ram_on() {
             read_prg_ram(prg_ram, addr)
         } else {
-            None
+            self.read_low(prg_ram, addr)
         }
     }
 
@@ -183,6 +191,7 @@ impl Mmc3Vram {
             }
             Mmc3VramKind::M356 => (page & lines) | outer | ((self.reg(2) & 0x10) * 16),
             Mmc3VramKind::M512 => page,
+            Mmc3VramKind::M555 => self.chr_555(page),
         }
     }
 
@@ -191,7 +200,7 @@ impl Mmc3Vram {
         ensures sem { result ≡ specs.mmc3vram_in_chr_ram self.now }
     {
         match self.kind {
-            Mmc3VramKind::M269 => false,
+            Mmc3VramKind::M269 | Mmc3VramKind::M555 => false,
             Mmc3VramKind::M356 => (self.byte(2) & 0x20) == 0,
             Mmc3VramKind::M512 => (self.byte(0) & 0x02) != 0,
         }
@@ -202,7 +211,7 @@ impl Mmc3Vram {
         ensures sem { result ≡ specs.mmc3vram_own_tables self.now }
     {
         match self.kind {
-            Mmc3VramKind::M269 => false,
+            Mmc3VramKind::M269 | Mmc3VramKind::M555 => false,
             Mmc3VramKind::M356 => (self.byte(2) & 0x40) != 0,
             Mmc3VramKind::M512 => (self.byte(0) & 0x03) == 1,
         }
@@ -230,6 +239,7 @@ impl Mmc3Vram {
     {
         match self.kind {
             Mmc3VramKind::M269 => self.read_program(prg, addr),
+            Mmc3VramKind::M555 => self.tile_555(chr, chr_ram, addr),
             _ => {
                 if self.in_chr_ram() {
                     read_chr(&[], chr_ram, CHR_8K, 0, addr)
@@ -265,6 +275,7 @@ impl Mmc3Vram {
     {
         match self.kind {
             Mmc3VramKind::M269 => {}
+            Mmc3VramKind::M555 => self.write_tile_555(chr, chr_ram, addr, data),
             _ => {
                 if self.in_chr_ram() {
                     write_chr(&[], chr_ram, CHR_8K, 0, addr, data);
@@ -325,15 +336,18 @@ impl Mmc3Vram {
             Mmc3VramKind::M269 => if (addr & 0xF008) == 0x5000 { self.write_turn(data); },
             Mmc3VramKind::M356 => self.write_356(addr, data),
             Mmc3VramKind::M512 => if addr < 0x6000 && (addr & 0xC100) == 0x4100 { self.regs[0] = data; },
+            Mmc3VramKind::M555 => if (addr & 0xFC00) == 0x5800 { self.regs[0] = data; },
         }
     }
 
-    /// Whether RAM takes a write: 269's asks the MMC3, 512's doesn't.
+    /// Whether RAM takes a write: 269's and 555's ask the MMC3, 512's doesn't.
     fn ram_open(&self) -> bool
         ensures sem { result ≡ specs.mmc3vram_ram_open self.now }
     {
         match self.kind {
-            Mmc3VramKind::M269 => self.mmc3.prg_ram_enable && !self.mmc3.prg_ram_write_protect,
+            Mmc3VramKind::M269 | Mmc3VramKind::M555 => {
+                self.mmc3.prg_ram_enable && !self.mmc3.prg_ram_write_protect
+            }
             Mmc3VramKind::M356 => false,
             Mmc3VramKind::M512 => true,
         }
@@ -348,6 +362,8 @@ impl Mmc3Vram {
         } else {
             if addr >= 0x6000 && self.ram_open() {
                 write_prg_ram(prg_ram, addr, data);
+            } else if self.in_low_ram(addr) {
+                write_prg_ram(prg_ram, low_place(addr), data);
             }
             self.write_outer(addr, data);
         }
@@ -362,6 +378,7 @@ impl Mmc3Vram {
     pub fn cpu_clock(&mut self)
         ensures sem { self.new ≡ specs.mmc3vram_cpu_clock self.old }
     {
+        self.clock_timer();
         self.mmc3.cpu_clock();
     }
 

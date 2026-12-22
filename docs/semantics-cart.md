@@ -39,7 +39,7 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
   `vrcclone_write`, `mmc3ext` with `mmc3ext_write`,
   `counted` with `counted_write`, `autochr` with `autochr_write` and `microwire`,
   `mmc1multi` with `mmc1multi_write`,
-  `lone` with `lone_write`, `multichip` with `multichip_write`, `mmc3vram`,
+  `lone` with `lone_write`, `multichip` with `multichip_write`, `mmc3vram` with `mmc3vram_555`,
 `mmc3chip` with `mmc3chip_flash`, `vrc5`, `tilebank`;
   see [docs/boards.md](boards.md)); the last twenty-two are specified in `specs/Ntbank.antt`, `specs/Fcg.antt`, `specs/Serial.antt`,
   `specs/Mmc3x.antt`, `specs/Multi.antt`, `specs/Disk.antt`, `specs/Menu.antt`, `specs/Outer.antt`, `specs/Mmc3multi.antt`,

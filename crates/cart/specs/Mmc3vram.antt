@@ -1,10 +1,12 @@
 -- Register semantics of the boards around an MMC3 whose PPU side has more than CHR ROM.
 -- Sources: https://www.nesdev.org/wiki/NES_2.0_Mapper_269,
--- https://www.nesdev.org/wiki/NES_2.0_Mapper_356, https://www.nesdev.org/wiki/NES_2.0_Mapper_512
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_356, https://www.nesdev.org/wiki/NES_2.0_Mapper_512,
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_555 with the program of its cartridge,
 -- and, for what 356 has in common with it, https://www.nesdev.org/wiki/INES_Mapper_045.
 --
 -- The MMC3 itself is `mmc3_*` of `Boards.antt`. `regs` 0 to 3 are the outer registers and 4 says
--- which of them comes next; 512 has one, 0. `vram` is the cartridge's four nametables.
+-- which of them comes next; 512 and 555 have one, 0. 555 has its timer in 1 to 4, low byte
+-- first, and its switches in 5. `vram` is the cartridge's four nametables.
 
 from Prim.Native.Nat use ℕ, ◌^◌
 from Rattle.cart.specs.Addressing use bank_offset, ciram_index, read_chr, read_prg_ram, write_chr, write_prg_ram
@@ -28,7 +30,8 @@ mmc3vram_kind mapper =
     cond (eqb mapper 269) (Some Mmc3VramKind.M269)
     (cond (eqb mapper 356) (Some Mmc3VramKind.M356)
     (cond (eqb mapper 512) (Some Mmc3VramKind.M512)
-    None))
+    (cond (eqb mapper 555) (Some Mmc3VramKind.M555)
+    None)))
 
 abbrev pub mmc3vram_has_tables : (mapper : ℕ) → Bool
 mmc3vram_has_tables mapper = eqb mapper 356 || eqb mapper 512
@@ -37,6 +40,7 @@ abbrev pub mmc3vram_first_regs : Mmc3VramKind → List ℕ
 mmc3vram_first_regs kind =
     elim kind [
         Mmc3VramKind.M512 ↦ [ 0, 0, 0, 0, 0, 0, 0, 0 ]
+        | Mmc3VramKind.M555 ↦ [ 0, 0, 0, 0, 0, 4, 0, 0 ]
         | _ ↦ [ 0, 0, 15, 0, 0, 0, 0, 0 ]
     ]
 
@@ -47,11 +51,83 @@ abbrev pub mmc3vram_reset : Mmc3Vram → Mmc3Vram
 mmc3vram_reset b =
     elim b.kind [
         Mmc3VramKind.M512 ↦ b
+        | Mmc3VramKind.M555 ↦ b
         | _ ↦ record b { regs = mmc3vram_first_regs b.kind }
     ]
 
 abbrev pub mmc3vram_reg : Mmc3Vram → (index : ℕ) → ℕ
 mmc3vram_reg b index = get_or b.regs index 0
+
+-- ---- 555 ----
+
+-- $5800: bits 0 and 1 let two of the MMC3's PRG lines through, 2 is the highest of both ROMs.
+abbrev pub mmc3vram_prg_555 : Mmc3Vram → (page : ℕ) → ℕ
+mmc3vram_prg_555 b page =
+    bit_or (bit_and page (7 + bit_and (mmc3vram_reg b 0) 3 * 8)) (bit_and (mmc3vram_reg b 0) 4 * 8)
+
+abbrev pub mmc3vram_chr_555 : Mmc3Vram → (page : ℕ) → ℕ
+mmc3vram_chr_555 b page = bit_or (bit_and page 127) (bit_and (mmc3vram_reg b 0) 4 * 32)
+
+-- As on TQROM, with bit 1 of $5800 but not bit 2.
+abbrev pub mmc3vram_ram_555 : Mmc3Vram → (addr : ℕ) → Bool
+mmc3vram_ram_555 b addr =
+    eqb (bit_and (mmc3vram_reg b 0) 6) 2 && not (eqb (bit_and (mmc3_chr_bank b.mmc3 addr) 64) 0)
+
+abbrev pub mmc3vram_tile_555 : Mmc3Vram → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+mmc3vram_tile_555 b chr chr_ram addr =
+    let page = mmc3vram_chr_555 b (mmc3_chr_bank b.mmc3 addr) in
+    cond (mmc3vram_ram_555 b addr)
+        (read_chr [] chr_ram 1024 page addr)
+        (read_chr chr chr_ram 1024 page addr)
+
+abbrev pub mmc3vram_write_tile_555 : Mmc3Vram → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+mmc3vram_write_tile_555 b chr chr_ram addr byte =
+    let page = mmc3vram_chr_555 b (mmc3_chr_bank b.mmc3 addr) in
+    cond (mmc3vram_ram_555 b addr)
+        (write_chr [] chr_ram 1024 page addr byte)
+        (write_chr chr chr_ram 1024 page addr byte)
+
+abbrev pub mmc3vram_is_555 : Mmc3Vram → Bool
+mmc3vram_is_555 b = elim b.kind [ Mmc3VramKind.M555 ↦ true | _ ↦ false ]
+
+-- 20480 to 22527 ($5000-$57FF) are RAM, past the 8 KiB of 24576 ($6000) in PRG RAM.
+abbrev pub mmc3vram_in_low_ram : Mmc3Vram → (addr : ℕ) → Bool
+mmc3vram_in_low_ram b addr = mmc3vram_is_555 b && eqb (bit_and addr 63488) 20480
+
+abbrev pub mmc3vram_low_place : (addr : ℕ) → ℕ
+mmc3vram_low_place addr = 32768 + bit_and addr 2047
+
+-- Counter bit 29 and each of bits 28 to 25 whose switch is closed, as on NES-EVENT.
+abbrev pub mmc3vram_time_up : Mmc3Vram → Bool
+mmc3vram_time_up b =
+    let high = mmc3vram_reg b 4 / 2 in
+    let wanted = bit_and (mmc3vram_reg b 5) 15 in
+    not (eqb (bit_and high 16) 0) && eqb (bit_and high wanted) wanted
+
+abbrev pub mmc3vram_read_low : Mmc3Vram → (prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+mmc3vram_read_low b prg_ram addr =
+    let open_bus = bit_and (addr / 256 % 256) 124 in
+    cond (mmc3vram_in_low_ram b addr)
+        (read_prg_ram prg_ram (mmc3vram_low_place addr))
+    (cond (mmc3vram_is_555 b && eqb (bit_and addr 64512) 22528)
+        (cond (mmc3vram_time_up b) (Some (bit_or open_bus 128)) (Some open_bus))
+        None)
+
+-- 30 bits of CPU cycles since bit 3 of $5800 was set.
+abbrev pub mmc3vram_clock_timer : Mmc3Vram → Mmc3Vram
+mmc3vram_clock_timer b =
+    let run = not (eqb (bit_and (mmc3vram_reg b 0) 8) 0) in
+    let first = (mmc3vram_reg b 1 + 1) % 256 in
+    let second = cond (eqb first 0) ((mmc3vram_reg b 2 + 1) % 256) (mmc3vram_reg b 2) in
+    let third = cond (eqb first 0 && eqb second 0) ((mmc3vram_reg b 3 + 1) % 256) (mmc3vram_reg b 3) in
+    let carry = eqb first 0 && eqb second 0 && eqb third 0 in
+    let fourth = cond carry (bit_and ((mmc3vram_reg b 4 + 1) % 256) 63) (mmc3vram_reg b 4) in
+    cond (mmc3vram_is_555 b)
+        (record b {
+            regs = set (set (set (set b.regs 1 (cond run first 0)) 2 (cond run second 0))
+                3 (cond run third 0)) 4 (cond run fourth 0)
+        })
+        b
 
 -- ---- PRG ROM ----
 
@@ -66,12 +142,14 @@ mmc3vram_prg_page b slot =
         Mmc3VramKind.M269 ↦ bit_or (bit_and page (bit_xor taken 63)) (bit_and wide (taken + 960))
         | Mmc3VramKind.M356 ↦ bit_or (bit_and page (bit_xor taken 63)) outer
         | Mmc3VramKind.M512 ↦ page
+        | Mmc3VramKind.M555 ↦ mmc3vram_prg_555 b page
     ]
 
 abbrev pub mmc3vram_ram_on : Mmc3Vram → Bool
 mmc3vram_ram_on b =
     elim b.kind [
         Mmc3VramKind.M269 ↦ b.mmc3.prg_ram_enable
+        | Mmc3VramKind.M555 ↦ b.mmc3.prg_ram_enable
         | Mmc3VramKind.M356 ↦ false
         | Mmc3VramKind.M512 ↦ true
     ]
@@ -85,7 +163,7 @@ mmc3vram_cpu_read b prg prg_ram addr =
              get_elem? prg (bank_offset (length prg) 8192 page addr)))
     (cond (leb 24576 addr && mmc3vram_ram_on b)
         (read_prg_ram prg_ram addr)
-        None)
+        (mmc3vram_read_low b prg_ram addr))
 
 -- ---- What the PPU sees ----
 
@@ -106,12 +184,14 @@ mmc3vram_chr_page b addr =
         | Mmc3VramKind.M356 ↦
             bit_or (bit_or (bit_and page lines) outer) (bit_and (mmc3vram_reg b 2) 16 * 16)
         | Mmc3VramKind.M512 ↦ page
+        | Mmc3VramKind.M555 ↦ mmc3vram_chr_555 b page
     ]
 
 abbrev pub mmc3vram_in_chr_ram : Mmc3Vram → Bool
 mmc3vram_in_chr_ram b =
     elim b.kind [
         Mmc3VramKind.M269 ↦ false
+        | Mmc3VramKind.M555 ↦ false
         | Mmc3VramKind.M356 ↦ eqb (bit_and (mmc3vram_reg b 2) 32) 0
         | Mmc3VramKind.M512 ↦ not (eqb (bit_and (mmc3vram_reg b 0) 2) 0)
     ]
@@ -121,6 +201,7 @@ abbrev pub mmc3vram_own_tables : Mmc3Vram → Bool
 mmc3vram_own_tables b =
     elim b.kind [
         Mmc3VramKind.M269 ↦ false
+        | Mmc3VramKind.M555 ↦ false
         | Mmc3VramKind.M356 ↦ not (eqb (bit_and (mmc3vram_reg b 2) 64) 0)
         | Mmc3VramKind.M512 ↦ eqb (bit_and (mmc3vram_reg b 0) 3) 1
     ]
@@ -145,6 +226,7 @@ mmc3vram_read_tile b prg chr chr_ram addr =
         (read_chr chr chr_ram 1024 (mmc3vram_chr_page b addr) addr) in
     elim b.kind [
         Mmc3VramKind.M269 ↦ mmc3vram_read_program b prg addr
+        | Mmc3VramKind.M555 ↦ mmc3vram_tile_555 b chr chr_ram addr
         | _ ↦ own
     ]
 
@@ -174,6 +256,7 @@ mmc3vram_ppu_write_chr b chr chr_ram addr byte =
         (write_chr chr chr_ram 1024 (mmc3vram_chr_page b addr) addr byte) in
     elim b.kind [
         Mmc3VramKind.M269 ↦ chr_ram
+        | Mmc3VramKind.M555 ↦ mmc3vram_write_tile_555 b chr chr_ram addr byte
         | _ ↦ own
     ]
 
@@ -212,12 +295,14 @@ mmc3vram_write_outer b addr byte =
         | Mmc3VramKind.M356 ↦ mmc3vram_write_356 b addr byte
         | Mmc3VramKind.M512 ↦
             cond (ltb addr 24576 && eqb (bit_and addr 49408) 16640) (record b { regs = set b.regs 0 byte }) b
+        | Mmc3VramKind.M555 ↦ cond (eqb (bit_and addr 64512) 22528) (record b { regs = set b.regs 0 byte }) b
     ]
 
 abbrev pub mmc3vram_ram_open : Mmc3Vram → Bool
 mmc3vram_ram_open b =
     elim b.kind [
         Mmc3VramKind.M269 ↦ b.mmc3.prg_ram_enable && not b.mmc3.prg_ram_write_protect
+        | Mmc3VramKind.M555 ↦ b.mmc3.prg_ram_enable && not b.mmc3.prg_ram_write_protect
         | Mmc3VramKind.M356 ↦ false
         | Mmc3VramKind.M512 ↦ true
     ]
@@ -234,13 +319,15 @@ mmc3vram_cpu_write_ram b prg_ram addr byte =
         prg_ram
     (cond (leb 24576 addr && mmc3vram_ram_open b)
         (write_prg_ram prg_ram addr byte)
-        prg_ram)
+    (cond (mmc3vram_in_low_ram b addr)
+        (write_prg_ram prg_ram (mmc3vram_low_place addr) byte)
+        prg_ram))
 
 abbrev pub mmc3vram_irq : Mmc3Vram → Bool
 mmc3vram_irq b = mmc3_irq b.mmc3
 
 abbrev pub mmc3vram_cpu_clock : Mmc3Vram → Mmc3Vram
-mmc3vram_cpu_clock b = record b { mmc3 = mmc3_cpu_clock b.mmc3 }
+mmc3vram_cpu_clock b = record (mmc3vram_clock_timer b) { mmc3 = mmc3_cpu_clock b.mmc3 }
 
 abbrev pub mmc3vram_ppu_addr : Mmc3Vram → (addr : ℕ) → Mmc3Vram
 mmc3vram_ppu_addr b addr = record b { mmc3 = mmc3_ppu_addr b.mmc3 addr }
