@@ -11,6 +11,7 @@ The goal is an emulator that doubles as a formal semantics of the console: one d
 * [Optimality proof plan](docs/optimality.md) and [formal statements & proof visualizations](docs/mario-proofs.md): what is proved, how the lifted machine (`R1`) and certificate checker (`R3`) reach $T^*$, and how proofs map onto live gameplay.
 * [Comparison](docs/comparison.md), [multi-emulator sweep](docs/compare-sweep.md) and [corpus](docs/corpus.md): what other emulators score, 4-way sweeps across published TAS runs and commercial ROMs, and the benchmark corpus.
 * [Interactive `serve` protocol](docs/serve.md): framed binary protocol for external front ends such as `tools/play/play.py`.
+* [Speedrun verifier](docs/speedrun.md): replays an input movie, judges it by a category file and writes a receipt that anyone with the same files can check.
 
 **Where it is going.** One result first: the fastest possible completion of Super Mario Bros., from the first press of Start to the end of the last castle, found and proved. That needs an emulator that is right and formally verified, so that comes first; [the gate](docs/properties.md#where-this-is-going-and-the-gate-before-it) says what is left. The [local search below](#1-a-local-lower-bound-on-the-first-pixel-of-world-1-1) covers one short segment with a restricted set of moves. For the whole game the plan is a certificate that a small proved checker accepts. See [what is to be proved, what it trusts, and how](docs/optimality.md).
 
