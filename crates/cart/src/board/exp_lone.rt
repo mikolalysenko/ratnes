@@ -1,0 +1,359 @@
+//! EXPERIMENTAL boards with a register for each bank and nothing in common. UNPINNED, all of it
+//! (`exp.rt`).
+//!
+//! - 84, the "PC-SMB2J" of the emulator fwNES. What its registers select was found by running images in it:
+//!   https://www.nesdev.org/wiki/INES_Mapper_084. It has interrupts too, of which nobody knows how they
+//!   count: they are left out, and so a game that waits for one stops.
+//! - 100, games changed to run in the emulator Nesticle, whose MMC3 has a register for each bank:
+//!   https://www.nesdev.org/wiki/INES_Mapper_100
+//! - 186, the Study Box, a tape drive for lessons, here with no tape in it:
+//!   https://www.nesdev.org/wiki/Fukutake_Study_Box. The page has its registers; what they answer without
+//!   a tape is from the emulators Mesen and FCEUmm.
+//! - 413, Super Russian Roulette, with a ROM of recorded speech that is read through one address. From
+//!   FCEUmm's source: https://github.com/libretro/libretro-fceumm/blob/fb919fb/src/boards/413.c
+//!
+//! | Mapper | `regs` |
+//! |---|---|
+//! | 84 | 0 to 7: CHR, $A000 to $A007; 8 to 11: PRG, $8000 to $8003; 12: $D000 |
+//! | 100 | 0 to 7: CHR; 8 to 10: PRG; 12: the index written to $8000 |
+//! | 186 | 0 to 2: $4200 to $4202 |
+//! | 413 | 0 to 2: PRG at $6000, $8000 and $A000; 3: CHR at $0000; 4: $D000 |
+#![dialect(Rust)]
+
+use super::exp::{split, wired};
+use super::mmc3::Mmc3;
+use super::{Arrangement, bank_offset, read_chr, read_prg_ram, write_chr, write_prg_ram};
+use crate::Mirroring;
+
+const PRG_8K: usize = 8192;
+const RAM_4K: usize = 4096;
+const CHR_1K: usize = 1024;
+
+/// The board, by its mapper number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpLoneKind {
+    M84,
+    M100,
+    M186,
+    M413,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExpLone {
+    pub kind: ExpLoneKind,
+    /// See the table above.
+    pub regs: [u8; 16],
+    /// The interrupts of 100 and 413, and the mirroring of 100.
+    pub chip: Mmc3,
+    /// 413: the place in the ROM of speech.
+    pub pointer: u32,
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn exp_lone_kind(mapper: u16) -> Option<ExpLoneKind>
+    ensures sem { result ≡ specs.exp_lone_kind mapper }
+{
+    match mapper {
+        84 => Some(ExpLoneKind::M84),
+        100 => Some(ExpLoneKind::M100),
+        186 => Some(ExpLoneKind::M186),
+        413 => Some(ExpLoneKind::M413),
+        _ => None,
+    }
+}
+
+/// The byte at `addr` in an 8 KiB page of PRG ROM.
+fn rom(prg: &[u8], page: usize, addr: u16) -> Option<u8>
+    ensures sem { result ≡ specs.exp_lone_rom prg.now page addr }
+{
+    if prg.is_empty() { None } else { Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)]) }
+}
+
+impl ExpLone {
+    /// 84 and 100 start with the first two and the last two pages of PRG ROM, and the first of CHR.
+    pub fn new(kind: ExpLoneKind) -> ExpLone
+        ensures sem { result ≡ specs.exp_lone_new kind }
+    {
+        let regs: [u8; 16] = match kind {
+            ExpLoneKind::M84 | ExpLoneKind::M100 => [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 254, 255, 0, 0, 0, 0],
+            _ => [0; 16],
+        };
+        ExpLone { kind, regs, chip: Mmc3::new(), pointer: 0 }
+    }
+
+    fn byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.exp_lone_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    fn reg(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.exp_lone_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    // ---- What the CPU reads ----
+
+    /// The 8 KiB page of PRG ROM in slot `s` of $8000-$FFFF. 413 has the end of page 3 at $D000.
+    fn page(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_lone_page self.now s }
+    {
+        match self.kind {
+            ExpLoneKind::M84 | ExpLoneKind::M100 => self.reg(8 + s),
+            ExpLoneKind::M186 => if s < 2 { (self.reg(1) & 0x0F) * 2 + s } else { s - 2 },
+            ExpLoneKind::M413 => if s < 2 { self.reg(1 + s) } else { s + 1 },
+        }
+    }
+
+    /// The 4 KiB page of the Study Box's RAM at `addr`: 32 KiB for $6000-$7FFF, and after them 16 KiB for
+    /// $5000-$5FFF, of which $4400-$4FFF has the first page.
+    fn ram_page(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.exp_lone_ram_page self.now addr }
+    {
+        if addr >= 0x6000 {
+            (self.reg(0) >> 6) * 2 + (((addr as usize) >> 12) & 0x01)
+        } else if addr >= 0x5000 {
+            8 + (self.reg(0) & 0x03)
+        } else {
+            8
+        }
+    }
+
+    /// The Study Box below $8000. No tape: no byte, no page found, and a drive that takes the next bit.
+    fn read_186(&self, prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.exp_lone_read_186 self.now prg_ram.now addr }
+    {
+        if addr >= 0x4400 {
+            if prg_ram.is_empty() {
+                None
+            } else {
+                Some(prg_ram[bank_offset(prg_ram.len(), RAM_4K, self.ram_page(addr), addr)])
+            }
+        } else {
+            match addr {
+                0x4200 => Some(0),
+                0x4201 => Some((self.byte(2) & 0x01) * 0x80),
+                0x4202 => Some(0x40),
+                0x4203 => Some(0),
+                _ => None,
+            }
+        }
+    }
+
+    fn read_low(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        requires low { addr < 32768 }
+        ensures sem { result ≡ specs.exp_lone_read_low self.now prg.now prg_ram.now addr }
+    {
+        match self.kind {
+            ExpLoneKind::M84 | ExpLoneKind::M100 => {
+                if addr >= 0x6000 { read_prg_ram(prg_ram, addr) } else { None }
+            }
+            ExpLoneKind::M186 => self.read_186(prg_ram, addr),
+            ExpLoneKind::M413 => {
+                if addr >= 0x6000 {
+                    rom(prg, self.reg(0), addr)
+                } else if addr >= 0x5000 {
+                    rom(prg, 0, addr)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Whether `addr` is where 413 shows its ROM of speech.
+    fn speaks(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.exp_lone_speaks self.now addr }
+    {
+        match self.kind {
+            ExpLoneKind::M413 => addr >= 0xC000 && addr < 0xD000,
+            _ => false,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], misc: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.exp_lone_cpu_read self.now prg.now misc.now prg_ram.now addr }
+    {
+        if addr < 0x8000 {
+            self.read_low(prg, prg_ram, addr)
+        } else if self.speaks(addr) {
+            if misc.is_empty() { None } else { Some(misc[(self.pointer as usize) % misc.len()]) }
+        } else {
+            rom(prg, self.page(((addr as usize) >> 13) & 0x03), addr)
+        }
+    }
+
+    /// 413's place moves on after each byte, if bit 1 of $D000 says so.
+    pub fn cpu_read_ack(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.exp_lone_cpu_read_ack self.old addr }
+    {
+        if self.speaks(addr) && (self.byte(4) & 0x02) != 0 {
+            self.pointer = self.pointer.wrapping_add(1);
+        }
+    }
+
+    // ---- Registers ----
+
+    fn write_84(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_lone_write_84 self.old addr «data» }
+    {
+        if (addr & 0xFFFC) == 0x8000 {
+            self.regs[8 + (addr & 0x03) as usize] = data;
+        } else if (addr & 0xFFF8) == 0xA000 {
+            self.regs[(addr & 0x07) as usize] = data;
+        } else if addr == 0xD000 {
+            self.regs[12] = data;
+        }
+    }
+
+    /// 100's bank registers. An MMC3's two upper bits of the index turn the whole picture round; here they
+    /// say which half the one bank goes to.
+    fn write_bank(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.exp_lone_write_bank self.old «data» }
+    {
+        let index = self.byte(12);
+        let which = (index & 0x07) as usize;
+        let turned = (index & 0x80) != 0;
+        if which < 2 {
+            let at = which * 2 + (if turned { 4 } else { 0 });
+            self.regs[at] = data & 0xFE;
+            self.regs[at + 1] = data | 0x01;
+        } else if which < 6 {
+            self.regs[if turned { which - 2 } else { which + 2 }] = data;
+        } else if which == 7 {
+            self.regs[9] = data;
+        } else {
+            self.regs[if (index & 0x40) != 0 { 10 } else { 8 }] = data;
+        }
+    }
+
+    fn write_100(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        requires upper { 32768 ≤ addr }
+        ensures sem { self.new ≡ specs.exp_lone_write_100 self.old addr «data» }
+        ensures ram { prg_ram.new ≡ prg_ram.old }
+    {
+        match addr & 0xE001 {
+            0x8000 => self.regs[12] = data,
+            0x8001 => self.write_bank(data),
+            _ => self.chip.cpu_write(prg_ram, addr, data),
+        }
+    }
+
+    /// 413's registers, by A14 to A12. The first four are the MMC3's of the counter.
+    fn write_413(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        requires upper { 32768 ≤ addr }
+        ensures sem { self.new ≡ specs.exp_lone_write_413 self.old addr «data» }
+        ensures ram { prg_ram.new ≡ prg_ram.old }
+    {
+        match addr & 0xF000 {
+            0x8000 => self.chip.cpu_write(prg_ram, 0xC000, data),
+            0x9000 => self.chip.cpu_write(prg_ram, 0xC001, data),
+            0xA000 => self.chip.cpu_write(prg_ram, 0xE000, data),
+            0xB000 => self.chip.cpu_write(prg_ram, 0xE001, data),
+            0xC000 => self.pointer = (self.pointer & 0x7FFF_FFFF) * 2 + (data >> 7) as u32,
+            0xD000 => self.regs[4] = data,
+            _ => self.regs[(data >> 6) as usize] = data & 0x3F,
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.exp_lone_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.exp_lone_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            match self.kind {
+                ExpLoneKind::M84 => self.write_84(addr, data),
+                ExpLoneKind::M100 => self.write_100(prg_ram, addr, data),
+                ExpLoneKind::M186 => {}
+                ExpLoneKind::M413 => self.write_413(prg_ram, addr, data),
+            }
+        } else {
+            self.write_low(prg_ram, addr, data);
+        }
+    }
+
+    fn write_low(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        requires low { addr < 32768 }
+        ensures sem_board { self.new ≡ specs.exp_lone_write_low self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.exp_lone_write_low_ram self.old prg_ram.old addr «data» }
+    {
+        match self.kind {
+            ExpLoneKind::M84 | ExpLoneKind::M100 => {
+                if addr >= 0x6000 {
+                    write_prg_ram(prg_ram, addr, data);
+                }
+            }
+            ExpLoneKind::M186 => {
+                if addr >= 0x4400 {
+                    if !prg_ram.is_empty() {
+                        let at = bank_offset(prg_ram.len(), RAM_4K, self.ram_page(addr), addr);
+                        prg_ram[at] = data;
+                    }
+                } else if addr >= 0x4200 && addr < 0x4203 {
+                    self.regs[(addr & 0x03) as usize] = data;
+                }
+            }
+            ExpLoneKind::M413 => {}
+        }
+    }
+
+    // ---- CHR, nametables and interrupts ----
+
+    /// The 1 KiB page of CHR in slot `k`. 413 has the last 4 KiB but two at $1000.
+    fn tile(&self, k: usize) -> usize
+        requires inside { k < 8 }
+        ensures sem { result ≡ specs.exp_lone_tile self.now k }
+    {
+        match self.kind {
+            ExpLoneKind::M84 | ExpLoneKind::M100 => self.reg(k),
+            ExpLoneKind::M186 => k,
+            ExpLoneKind::M413 => if k < 4 { self.reg(3) * 4 + k } else { 0x3F0 + k },
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.exp_lone_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, CHR_1K, self.tile(((addr as usize) >> 10) & 0x07), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.exp_lone_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        write_chr(chr, chr_ram, CHR_1K, self.tile(((addr as usize) >> 10) & 0x07), addr, data);
+    }
+
+    /// The page of 84 doesn't say which value of $D000 is which.
+    pub fn arrangement(&self, header: Mirroring) -> Arrangement
+        ensures sem { result ≡ specs.exp_lone_arrangement self.now header }
+    {
+        match self.kind {
+            ExpLoneKind::M84 => split((self.byte(12) & 0x01) != 0),
+            ExpLoneKind::M100 => self.chip.arrangement(),
+            ExpLoneKind::M186 | ExpLoneKind::M413 => wired(header),
+        }
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.exp_lone_ppu_addr self.old addr }
+    {
+        self.chip.ppu_addr(addr);
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.exp_lone_cpu_clock self.old }
+    {
+        self.chip.cpu_clock();
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.exp_lone_irq self.now }
+    {
+        self.chip.irq()
+    }
+}

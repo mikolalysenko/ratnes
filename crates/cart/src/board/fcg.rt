@@ -6,6 +6,11 @@
 //! - 157, the Datach system: https://www.nesdev.org/wiki/INES_Mapper_157
 //! - 159, with the smaller EEPROM: https://www.nesdev.org/wiki/INES_Mapper_159
 //!
+//! And one board that is not Bandai's but has the same EEPROM, on a latch of its own:
+//! - 636, a cartridge with a speech chip, which is experimental: the only description is FCEUmm's
+//!   source, https://github.com/libretro/libretro-fceumm/blob/fb919fb/src/boards/636.c, so all of
+//!   it is UNPINNED. That source has nothing on the speech chip, and neither has this one.
+//!
 //! The EEPROMs are in `fcg_serial.rt`. `Cart::vram` holds the contents of the first at 0 and of the
 //! Datach game cartridge's at 256, then the state of each.
 //!
@@ -13,6 +18,8 @@
 //! between $8000 and $8003 by the PPU's address, where games write the same value to all four.
 #![dialect(Rust)]
 
+use crate::Mirroring;
+use super::exp::wired;
 use super::fcg_serial::{SERIAL_STATE, serial_drive, serial_high};
 use super::{Arrangement, bank_offset, last_bank, read_chr, read_prg_ram, write_chr, write_prg_ram};
 
@@ -43,6 +50,8 @@ pub enum FcgKind {
     /// Mapper 157; the second with an EEPROM on the game cartridge too.
     Datach,
     DatachTwo,
+    /// Mapper 636, experimental: a latch at $8000-$FFFF, the EEPROM at $6000-$7FFF.
+    M636,
 }
 
 /// `regs` by the lower four bits of the address: 0 to 7 CHR, 8 PRG, 9 nametables, 10 the
@@ -79,6 +88,7 @@ pub fn fcg_kind(mapper: u16, nes2: bool, submapper: u8, battery: bool) -> Option
         153 => Some(FcgKind::Jump2),
         157 => if battery { Some(FcgKind::DatachTwo) } else { Some(FcgKind::Datach) },
         159 => Some(FcgKind::LzSmall),
+        636 => Some(FcgKind::M636),
         _ => None,
     }
 }
@@ -130,7 +140,7 @@ impl Fcg {
         ensures sem { result ≡ specs.fcg_plain_chr self.now }
     {
         match self.kind {
-            FcgKind::Jump2 | FcgKind::Datach | FcgKind::DatachTwo => true,
+            FcgKind::Jump2 | FcgKind::Datach | FcgKind::DatachTwo | FcgKind::M636 => true,
             _ => false,
         }
     }
@@ -145,6 +155,11 @@ impl Fcg {
                 let outer = (self.reg(0) & 0x01) * 16;
                 if slot == 0 { outer + inner } else { outer + 15 }
             }
+            // 32 KiB by D1 to D4 and D7 of the latch.
+            FcgKind::M636 => {
+                let latch = self.reg(8);
+                (((latch >> 1) & 0x0F) | ((latch >> 3) & 0x10)) * 2 + (slot & 0x01)
+            }
             _ => if slot == 0 { inner } else { last_bank(len, PAGE_16K) },
         }
     }
@@ -154,7 +169,7 @@ impl Fcg {
         ensures sem { result ≡ specs.fcg_eeprom_bit self.now vram.now }
     {
         match self.kind {
-            FcgKind::AnyFcgSaving | FcgKind::LzSaving | FcgKind::LzSmall | FcgKind::Datach => {
+            FcgKind::AnyFcgSaving | FcgKind::LzSaving | FcgKind::LzSmall | FcgKind::Datach | FcgKind::M636 => {
                 Some(serial_high(vram, FIRST_STATE))
             }
             FcgKind::DatachTwo => Some(serial_high(vram, FIRST_STATE) && serial_high(vram, SECOND_STATE)),
@@ -171,6 +186,8 @@ impl Fcg {
         let open = (addr >> 8) as u8;
         match self.kind {
             FcgKind::Jump2 => if (self.byte(13) & 0x20) != 0 { read_prg_ram(prg_ram, addr) } else { None },
+            // The chip on D0 and nothing else.
+            FcgKind::M636 => Some(if serial_high(vram, FIRST_STATE) { 0x01 } else { 0x00 }),
             _ => match self.eeprom_bit(vram) {
                 Some(high) => {
                     let undriven = if self.plain_chr() { open & 0xE7 } else { open & 0xEF };
@@ -236,8 +253,19 @@ impl Fcg {
         }
     }
 
-    pub fn cpu_write_reg(&mut self, addr: u16, data: u8)
-        ensures sem { self.new ≡ specs.fcg_cpu_write_reg self.old addr «data» }
+    /// Mapper 636's latch and the byte that holds its EEPROM's lines.
+    fn write_636(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.fcg_write_636 self.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            self.regs[8] = data;
+        } else if addr >= 0x6000 {
+            self.regs[13] = data;
+        }
+    }
+
+    fn write_bandai(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.fcg_write_bandai self.old addr «data» }
     {
         let latched = self.hits_lz(addr);
         if latched || self.hits_fcg(addr) {
@@ -247,11 +275,30 @@ impl Fcg {
         }
     }
 
+    pub fn cpu_write_reg(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.fcg_cpu_write_reg self.old addr «data» }
+    {
+        match self.kind {
+            FcgKind::M636 => self.write_636(addr, data),
+            _ => self.write_bandai(addr, data),
+        }
+    }
+
+    /// Mapper 636: SCL is D2 and SDA is D0 of a byte written at $6000-$7FFF.
+    fn drive_636(&self, vram: &mut [u8], addr: u16)
+        ensures sem { vram.new ≡ specs.fcg_drive_636 self.now vram.old addr }
+    {
+        if addr >= 0x6000 && addr < 0x8000 {
+            let lines = self.byte(13);
+            serial_drive(vram, FIRST_STATE, 0, false, (lines & 0x04) != 0, (lines & 0x01) != 0);
+        }
+    }
+
     /// The EEPROMs' lines after a write, from the registers as it left them. Bit 7 of $800D
     /// lets go of SDA, which a resistor then holds high unless a chip pulls it low: games let
     /// go of it in the middle of an acknowledgement, and the chips must see no edge there.
-    pub fn cpu_write_vram(&self, vram: &mut [u8], addr: u16)
-        ensures sem { vram.new ≡ specs.fcg_cpu_write_vram self.now vram.old addr }
+    fn drive_bandai(&self, vram: &mut [u8], addr: u16)
+        ensures sem { vram.new ≡ specs.fcg_drive_bandai self.now vram.old addr }
     {
         if addr >= 0x8000 {
             let lines = self.byte(13);
@@ -276,6 +323,15 @@ impl Fcg {
         }
     }
 
+    pub fn cpu_write_vram(&self, vram: &mut [u8], addr: u16)
+        ensures sem { vram.new ≡ specs.fcg_cpu_write_vram self.now vram.old addr }
+    {
+        match self.kind {
+            FcgKind::M636 => self.drive_636(vram, addr),
+            _ => self.drive_bandai(vram, addr),
+        }
+    }
+
     pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
         ensures sem { result ≡ specs.fcg_ppu_read_chr self.now chr.now chr_ram.now addr }
     {
@@ -296,8 +352,17 @@ impl Fcg {
         }
     }
 
-    pub fn arrangement(&self) -> Arrangement
-        ensures sem { result ≡ specs.fcg_arrangement self.now }
+    pub fn arrangement(&self, header: Mirroring) -> Arrangement
+        ensures sem { result ≡ specs.fcg_arrangement self.now header }
+    {
+        match self.kind {
+            FcgKind::M636 => wired(header),
+            _ => self.chosen_arrangement(),
+        }
+    }
+
+    fn chosen_arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.fcg_chosen_arrangement self.now }
     {
         let code = self.byte(9) & 0x03;
         if code == 0 {
