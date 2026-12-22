@@ -90,6 +90,12 @@ ROWS = [
     (315, 0, PLAIN, "w 6800 0C", up(0x20, P128), plus(0x40)),
     (315, 0, PLAIN, "w 6800 06", [0x31, 0x34, 0x33, 0x36], plus(0x80)),
     (315, 0, PLAIN, "w A001 C0;w 6800 03", P128, C),
+    (321, 0, PLAIN, "", P128, C),
+    (321, 0, PLAIN, "w 6004 00", up(0x10, P128), plus(0x80)),
+    (321, 0, PLAIN, "w 6038 00", quad(12), C),
+    (321, 0, PLAIN, "w 7FDC 00", quad(0x14), plus(0x80)),
+    (321, 0, PLAIN, "w 6030 00", P128, C),
+    (321, 0, PLAIN, "w A001 00;w 6004 00", P128, C),
     (322, 0, PLAIN, "w 6005 00", quad(8), C),
     (322, 0, PLAIN, "w 6004 00", pair(8), C),
     (322, 0, PLAIN, "w 6052 00", quad(0x64), plus(0x300)),
@@ -146,6 +152,13 @@ ROWS = [
     (391, 0, PLAIN, "w 6000 28", [3, 4, 3, 4], C),
     (391, 0, PLAIN, "w 6000 2C", [1, 4, 3, 6], C),
     (391, 0, PLAIN, "w 6000 80;w 6000 0A", P256, C),
+    # 392 takes one write, whatever the MMC3 says of its RAM. Its menu has a test of its own.
+    (392, 0, PLAIN, "w 6000 10", P128, C),
+    (392, 0, PLAIN, "w 6000 FA", up(0x20, P128), plus(0x100)),
+    (392, 0, HIGH, "w 7FFF 17", up(0x70, P128), plus(0x380)),
+    (392, 0, PLAIN, "w 6000 11;w 6000 12", up(0x10, P128), plus(0x80)),
+    (392, 0, PLAIN, "w 6000 03;w 6000 12", up(0x20, P128), plus(0x100)),
+    (392, 0, PLAIN, "w A001 00;w 6000 12", up(0x20, P128), plus(0x100)),
     (393, 0, PLAIN, "w 6003 00", up(0x30, P128), C),
     (393, 0, PLAIN, "w 6022 00", quad(0x20), C),
     (393, 0, PLAIN, "w 8000 06;w 8001 06;w 6022 00", quad(0x24), C),
@@ -251,6 +264,13 @@ class Mmc3MultiBoard(unittest.TestCase):
             with self.subTest(submapper=submapper, writes=writes):
                 got = self.seen(board_image(422, submapper, prg=256), PLAIN + commands(writes))
                 self.assertEqual(got[0], wanted)
+
+    def test_392_menu(self):
+        """A third chip of 32 KiB behind the other two, and 8 KiB of CHR RAM."""
+        image = board_image(392, 0, prg=132, chr_ram_shift=7)
+        got = self.run_cmds(image, PLAIN + READ_PRG + [
+            "w 6000 03"] + READ_PRG + ["pw 0000 5A;pw 1C01 A5;pr 0000;pr 1C01;w 6000 10;pr 0000;pr 1C01"] + READ_PRG)
+        self.assertEqual(got, ["80", "81", "82", "83"] * 2 + ["5A", "A5", "04", "00", "03", "04", "0E", "0F"])
 
     def test_ines_header(self):
         """Without NES 2.0 there is no submapper to read."""

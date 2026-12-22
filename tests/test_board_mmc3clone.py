@@ -93,6 +93,8 @@ ROWS = [
     (165, 0, PLAIN, "w 8000 04;w 8001 26;pr 1FE0;pr 1FD0", P512, C165),
     (165, 0, PLAIN, "pr 2FE0;pr 0EE0;pr 0FF0;pa 0FE0", P512, C165),
     (195, 0, HIGH, "", P512, HC),
+    (536, 0, HIGH, "", P512, HC),
+    (537, 0, HIGH, "", P512, HC),
     # 198's second chip, and 199's plain megabyte. Neither banks its CHR.
     (198, 0, PLAIN, "", [3, 20, 0x4E, 0x4F], eight(0)),
     (198, 0, PLAIN, "w 8001 45", [3, 0x45, 0x4E, 0x4F], eight(0)),
@@ -139,6 +141,19 @@ ROWS = [
     (263, 0, S263, "", P512, C),
     (325, 0, S325, "", [3, 24, 62, 63], C325),
     (325, 0, S325, "w 8004 06;w 8008 0B", [7, 24, 62, 63], C325),
+    # 369: two NROM games, mapper 40's, and two of the MMC3's in 128 and 256 KiB.
+    (369, 0, PLAIN, "", quad(0), eight(0)),
+    (369, 0, PLAIN, "w 4100 01", quad(4), eight(8)),
+    (369, 0, PLAIN, "w 4100 13", [12, 13, 8, 15], eight(24)),
+    (369, 0, PLAIN, "w 5FFF 13;w FFFF 05", [12, 13, 13, 15], eight(24)),
+    (369, 0, PLAIN, "w 4100 37", up(0x10, P128), plus(0x80)),
+    (369, 0, HIGH, "w 4100 37", up(0x10, P128), up(0x80, [page & 0x7F for page in HC])),
+    (369, 0, PLAIN, "w 4100 FF", up(0x20, P256), plus(0x100)),
+    (369, 0, PLAIN, "w 4100 FF;w 4000 37;w 6100 37;w 8100 37", up(0x20, P256), plus(0x100)),
+    # 399: the byte's highest bit says which of two banks.
+    (399, 0, [], "", [0, 0, 0, 127], quad(0) * 2),
+    (399, 0, [], "w 8000 05;w 8000 82;w 8001 23;w 8001 C5", [0, 0x23, 0x45, 127], quad(20) + quad(8)),
+    (399, 0, [], "w 9FFE FD;w 9FFF 7E", [0, 0x7E, 0, 127], quad(0) + quad(20)),
     # 513: PRG A19 and A20 are the top of the CHR register for the PPU's address.
     (513, 0, PLAIN, "", P512, C),
     (513, 0, PLAIN, "w 8000 00;w 8001 44", [0x43, 0x54, 62, 63], C),
@@ -362,6 +377,15 @@ class Mmc3CloneBoard(BoardCase):
             with self.subTest(mapper=mapper):
                 cmds = ["w C000 00", "w C001 00", "w E001 00"] + rise + ["irq", "w E000 00", "w E001 00"] + rise + ["irq"]
                 self.assertEqual(self.run_cmds(self.image(mapper), cmds), ["1", wanted])
+
+    def test_369_mapper_40(self):
+        """The counter's thirteenth bit is the interrupt, and there is ROM at $6000."""
+        got = self.run_cmds(self.image(369, prg_ram_shift=7), [
+            "w 6100 5A;r 6100;w 4100 13;r 6100;clk 5000;irq;w A000 00;clk 4095;irq;clk 1;irq;clk 4095;irq;clk 1;irq",
+            "clk 4096;irq;w 8000 00;irq;clk 5000;irq;w 4100 37;r 6100"])
+        self.assertEqual(got, "5A 0E 0 0 1 1 0 1 0 0 5A".split())
+        # $C000 is none of its registers.
+        self.assertEqual(self.run_cmds(self.image(369), ["w 4100 13;w C000 05;r C100;clk 5000;irq"]), ["08", "0"])
 
     def test_reset(self):
         """A reset gives 215 its last outer bank again. Nothing else changes."""

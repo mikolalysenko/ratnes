@@ -2,14 +2,14 @@
 (`crates/cart/src/board/autochr.rt`) and for their serial EEPROM (`microwire.rt`).
 
 Each row gives register writes and what they must select, worked out from the register tables of
-mappers 162, 163, 164, 497, 514, 518 and 558 on the wiki, and from a data sheet of the 93C66:
+mappers 162, 163, 164, 257, 371, 497, 514, 518 and 558 on the wiki, and from a data sheet of the 93C66:
 https://www.onsemi.com/pdf/datasheet/cat93c66-d.pdf. They pin those texts, not a console.
 """
 import os
 import subprocess
 import unittest
 
-from cart_helpers import BoardCase, nes2
+from cart_helpers import BoardCase, nes2, run_cartcheck
 from harness import RATNES, STATECHECK, ines
 from test_board_mmc3ext import HORIZONTAL, READ_PRG, TABLES, VERTICAL, prg_rom
 
@@ -48,19 +48,23 @@ ROWS = [
     (514, "", wide(0)), (514, "w 8000 05", wide(5)), (514, "w FFFF C5", wide(5)), (514, "w 5000 05", wide(0)),
     (518, "", [0, 1, 0, 1]), (518, "w 5000 05", [10, 11, 0, 1]), (518, "w 5000 45", [138, 139, 0, 1]),
     (518, "w 5200 04;w 5000 05", wide(5)), (518, "w 8000 05", [0, 1, 0, 1]),
+    # 371: 64 KiB with a fixed half, or 512 KiB twice over, of which $5100 picks a half at first.
+    (371, "", [0, 1, 6, 7]), (371, "w 5000 02", [4, 5, 6, 7]), (371, "w 50FF 8E", [4, 5, 6, 7]),
+    (371, "w 5000 53", [46, 47, 46, 47]), (371, "w 5000 53;w 5100 02", [14, 15, 14, 15]),
+    (371, "w 5000 5F;w 51AA 01", [70, 71, 70, 71]), (371, "w 5000 53;w 5200 00;w 5800 00;w 4000 00", [46, 47, 46, 47]),
 ]
-ALL = (162, 163, 164, 497, 514, 518, 558)
+ALL = (162, 163, 164, 257, 371, 497, 514, 518, 558)
 
 
 class Chip:
     """Drives the lines of a serial EEPROM on a board, whose program is all writes to $5200."""
 
-    def __init__(self, mode, lines, one):
-        self.mode, self.lines, self.one = mode, lines, one
+    def __init__(self, mode, lines, one, port="5200", out="5500"):
+        self.mode, self.lines, self.one, self.port, self.out = mode, lines, one, port, out
 
     def set(self, select, clock, data):
         chip, clk, line = self.lines
-        return "w 5200 %02X" % (select * chip + clock * clk + data * line)
+        return "w " + self.port + " %02X" % (select * chip + clock * clk + data * line)
 
     def send(self, bits):
         """CS falls and rises, and the bits go in."""
@@ -70,7 +74,7 @@ class Chip:
         return out + [self.set(1, 0, 0)]
 
     def take(self, count):
-        return [cmd for _ in range(count) for cmd in (self.set(1, 1, 0), "r 5500", self.set(1, 0, 0))]
+        return [cmd for _ in range(count) for cmd in (self.set(1, 1, 0), "r " + self.out, self.set(1, 0, 0))]
 
     def end(self):
         return [self.set(0, 0, 0)]
@@ -108,6 +112,33 @@ class AutoChrBoard(BoardCase):
                 got = [int(v, 16) for v in self.run_cmds(image(mapper), [cmds] + READ_PRG)]
                 self.assertEqual([low | high << 8 for low, high in zip(got[::2], got[1::2])], wanted)
 
+    def test_257_prg(self):
+        """In pages of 1 KiB, each full of its number: the page's three ways to bank them."""
+        prg = b"".join(bytes([page & 0xFF, page >> 8]) * 512 for page in range(512))
+        scattered = [0x107 + 8 * n for n in range(32)]
+        reads = ["r %04X;r %04X" % (at, at + 1) for at in range(0x8000, 0x10000, 0x400)]
+        for cmds, wanted in (
+            ("", scattered), ("w 5000 07", scattered), ("w 5000 15", list(range(160, 192))),
+            ("w 5800 7F", list(range(224, 256))), ("w 5000 40", list(range(256, 264)) + scattered[8:]),
+            ("w 5000 EA", list(range(0x1D0, 0x1D8)) + scattered[8:]), ("w 5000 15;w 5100 00;w 4000 00", list(range(160, 192))),
+        ):
+            for submapper in (0, 2):
+                got = [int(v, 16) for v in self.run_cmds(nes2(prg, b"", mapper=257, submapper=submapper, chr_ram_shift=7), [cmds] + reads)]
+                self.assertEqual([low | high << 8 for low, high in zip(got[::2], got[1::2])], wanted, cmds)
+        got = self.run_cmds(nes2(prg, b"", mapper=257, chr_ram_shift=7), ["w 5000 15;rst 0;r 8000;r 8001;r 5300;r 5B00;r 5000;r 5500"])
+        self.assertEqual(got, ["07", "01", "00", "00", "--", "--"])
+
+    def test_257_other_board(self):
+        """The page has no registers for the Russian one, so that it is refused."""
+        for prg, submapper in ((32, 0), (32, 1), (64, 1)):
+            done = run_cartcheck(self.rom(image(257, prg, submapper=submapper)), "r 8000\n")
+            self.assertNotEqual(done.returncode, 0)
+
+    def test_371_expansion(self):
+        for choice in (1, 2, 3, 4, 6, 7):
+            self.assertEqual(self.run_cmds(image(371), ["w 5000 %X0;r 8100;r C100" % choice]), ["--"] * 2)
+        self.assertEqual(self.run_cmds(image(371), ["r 5500;r 5300;r 5000"]), ["00", "--", "--"])
+
     def test_163_with_1_mib(self):
         """Its two highest lines are one."""
         for cmds, wanted in (("w 5200 01", 19), ("w 5200 02", 19), ("w 5200 03", 19), ("w 5200 04", 3)):
@@ -122,8 +153,8 @@ class AutoChrBoard(BoardCase):
             self.assertEqual(self.run_cmds(image(mapper), ["r 5000;r 5100;r 5300;r 5500"]), ["--"] * 4)
 
     def test_switch_at_the_half(self):
-        """162, 163 and 164: A9 of the last nametable address picks the half of CHR RAM."""
-        for mapper in (162, 163, 164):
+        """A9 of the last nametable address picks the half of CHR RAM."""
+        for mapper in (162, 163, 164, 257, 371):
             with self.subTest(mapper=mapper):
                 # Attribute fetches don't count: A13 is high already.
                 got = self.run_cmds(image(mapper), [
@@ -135,8 +166,9 @@ class AutoChrBoard(BoardCase):
         """Both planes from the same eight bytes: A0 of the nametable address says which."""
         fill = "pw 0002 11;pw 000A 22;pw 1002 33;pw 100A 44;w 5000 80"
         for address, wanted in (("2000", "11"), ("2001", "22"), ("2200", "33"), ("2201", "44"), ("2FDF", "44")):
-            got = self.run_cmds(image(164), [fill, "pa " + address, "pr 0002;pr 000A;pr 1002;pr 100A"])
-            self.assertEqual(got, [wanted] * 4)
+            for mapper in (164, 257, 371):
+                got = self.run_cmds(image(mapper), [fill, "pa " + address, "pr 0002;pr 000A;pr 1002;pr 100A"])
+                self.assertEqual(got, [wanted] * 4)
 
     def test_497(self):
         fill = ["w 8000 02"] + ["pa 2%d00;pw 1000 A%d" % (n, n + 2) for n in range(4)] + ["w 8000 00;pw 1000 A1;pw 0000 A0"]
@@ -163,6 +195,8 @@ class AutoChrBoard(BoardCase):
             (164, "w 5000 00;w 5300 00", VERTICAL), (164, "w 5000 00;w 5300 80", VERTICAL),
             (164, "w 5000 10;w 5300 00", HORIZONTAL), (164, "w 5000 10;w 5300 80", VERTICAL),
             (514, "w 8000 00", HORIZONTAL), (514, "w 8000 40", VERTICAL), (518, "w 5200 00", VERTICAL), (518, "w 5200 01", HORIZONTAL),
+            (257, "w 5000 00", VERTICAL), (257, "w 5000 08", HORIZONTAL), (371, "w 5000 00", VERTICAL),
+            (371, "w 5100 01", HORIZONTAL), (371, "w 5100 02", VERTICAL),
         ):
             for header in (0, 1):
                 got = self.run_cmds(image(mapper, mirroring=header), FILL + [cmds] + TABLES)
@@ -179,13 +213,13 @@ class AutoChrBoard(BoardCase):
         # Where 8 KiB are saved there is no EEPROM.
         got = self.run_cmds(image(558, prg_nvram_shift=7), ["w 6001 5A;r 6001;r 7FFF;r 5500;r 5400"])
         self.assertEqual(got, ["5A", "00", "04", "--"])
-        for mapper in (162, 163, 497, 514, 518):
+        for mapper in (162, 163, 257, 371, 497, 514, 518):
             self.assertEqual(self.run_cmds(image(mapper, prg_ram_shift=7), ["w 7001 5A;r 7001"]), ["5A"])
 
     def test_reset(self):
         for lockout in "01":
             for mapper, set_up, first in ((162, "w 5000 0D;w 5300 05", 8), (163, "w 5300 04;w 5000 05", 12),
-                                          (164, "w 5000 15", 0), (558, "w 5300 06;w 5000 05", 12), (514, "w 8000 05", 20)):
+                                          (164, "w 5000 15", 0), (371, "w 5000 53", 0), (558, "w 5300 06;w 5000 05", 12), (514, "w 8000 05", 20)):
                 got = self.run_cmds(image(mapper), [set_up, "rst " + lockout, "r 8100"])
                 self.assertEqual(got, ["%02X" % first], mapper)
 
@@ -241,7 +275,7 @@ class AutoChrBoard(BoardCase):
 
     def test_save_files(self):
         """The EEPROM's contents, or the saved RAM of a 558 without one."""
-        for mapper, shift, size in ((164, 3, 512), (558, 3, 512), (558, 7, 8192), (163, 7, 8192)):
+        for mapper, shift, size in ((164, 3, 512), (558, 3, 512), (558, 7, 8192), (163, 7, 8192), (529, 2, 256)):
             with self.subTest(mapper=mapper, size=size):
                 contents = bytes((n * 7 + 3) & 0xFF for n in range(size))
                 path = self.rom(image(mapper, 64, prg_nvram_shift=shift, battery=True))
