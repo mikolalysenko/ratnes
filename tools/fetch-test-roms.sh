@@ -8,6 +8,7 @@
 #   AccuracyCoin/       one ROM of over a hundred tests of CPU, PPU and APU details (MIT)
 #   holy-mapperel/      cartridge PCB/mapper tests for NROM, MMC1, UxROM, CNROM, MMC3, AxROM, etc. (Zlib)
 #   Famicom-Tests/      Heemin's SAX addressing-mode test (DBPL v1.1)
+#   rambo1/             tests of Tengen's RAMBO-1 mapper, run on a console with the chip (MIT)
 set -euo pipefail
 dest=${1:-roms}
 mkdir -p "$dest"
@@ -84,3 +85,5 @@ fetch_7z holy-mapperel \
     70f85671e21f293599baebb662faeb06a4c04e9c9ceb283d96d4197f09e4ce7a
 fetch Famicom-Tests https://github.com/HeeminTV/Famicom-Tests e4c11fdd102f765320daef2a7ec412d39b81bac3 \
     '/saxtest/*' /LICENSE.md
+fetch rambo1 https://github.com/teaguecl/nes_tengen_rambo1_research 19f06123a05d8d8e183a13dec31d9b6ef19f3554 \
+    '/rom/build/*.nes' /LICENSE
