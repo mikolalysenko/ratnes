@@ -1,0 +1,307 @@
+-- The Famicom Disk System: the RAM adapter (`board/fds.rt`), its shift register and the drive (`board/fds_drive.rt`).
+-- Sources: https://www.nesdev.org/wiki/Family_Computer_Disk_System,
+-- https://www.nesdev.org/wiki/FDS_disk_format, https://www.nesdev.org/FDS%20technical%20reference.txt and
+-- https://forums.nesdev.org/viewtopic.php?t=26313. `board/fds.rt` says what `misc` has.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use bank_offset, last_bank
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.specs.FdsSound use fds_sound_clock, fds_sound_new, fds_sound_read, fds_sound_write
+from Rattle.cart.types use
+    board-Arrangement as Arrangement, board-fds-Fds as Fds, board-fds_drive-FdsDrive as FdsDrive,
+    board-fds_drive-FdsLink as FdsLink
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_xor, cond, eqb, false, leb, length, ltb, not, true,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌
+from native.List use get_elem?, set
+
+-- ---- `Rom::misc` ----
+
+abbrev pub fds_misc_byte : (misc : List ℕ) → (at : ℕ) → ℕ
+fds_misc_byte misc at = mmc5_vram_byte misc at
+
+abbrev pub fds_misc_word : (misc : List ℕ) → (at : ℕ) → ℕ
+fds_misc_word misc at = fds_misc_byte misc (at + 1) * 256 + fds_misc_byte misc at
+
+-- ---- The shift register ----
+
+-- CRC-16/KERMIT: 0x8408 is x^16 + x^12 + x^5 + 1 with its lowest power in the highest bit.
+abbrev pub fds_next_crc : (crc bit : ℕ) → ℕ
+fds_next_crc crc bit =
+    cond (not (eqb (bit_and crc 1) (bit_and bit 1))) (bit_xor (crc / 2) 33800) (crc / 2)
+
+abbrev pub fds_link_new : FdsLink
+fds_link_new = record {
+    out = 0; got = 0; flag = false; shifter = 0; bits = 0; marked = false; sends_crc = false; crc = 0; thirds = 0;
+}
+
+abbrev pub fds_link_stop : FdsLink → FdsLink
+fds_link_stop l = record l { flag = false; bits = 0; marked = false; sends_crc = false; crc = 0 }
+
+abbrev pub fds_take_bit : FdsLink → (bit : ℕ) → FdsLink
+fds_take_bit l bit =
+    let crc = fds_next_crc l.crc bit in
+    let byte = l.shifter / 2 + cond (not (eqb bit 0)) 128 0 in
+    cond l.marked
+        (cond (leb 7 l.bits)
+            (record l { crc = crc; shifter = byte; bits = 0; got = byte; flag = true })
+            (record l { crc = crc; shifter = byte; bits = l.bits + 1 }))
+        (cond (not (eqb bit 0)) (record l { marked = true; crc = fds_next_crc 0 1 }) l)
+
+abbrev pub fds_link_load : FdsLink → (control : ℕ) → FdsLink
+fds_link_load l control =
+    cond (eqb l.bits 0)
+        (record l { shifter = l.out; sends_crc = not (eqb (bit_and control 16) 0); flag = true })
+        l
+
+abbrev pub fds_next_out : FdsLink → (control : ℕ) → ℕ
+fds_next_out l control =
+    let crc = cond (eqb l.bits 0) (not (eqb (bit_and control 16) 0)) l.sends_crc in
+    let byte = cond (eqb l.bits 0) l.out l.shifter in
+    cond crc (bit_and l.crc 1) (bit_and byte 1)
+
+abbrev pub fds_send_bit : FdsLink → (control : ℕ) → FdsLink
+fds_send_bit l control =
+    let bit = fds_next_out l control in
+    let m = fds_link_load l control in
+    record m {
+        crc = cond m.sends_crc (m.crc / 2) (fds_next_crc m.crc bit);
+        shifter = m.shifter / 2;
+        bits = cond (leb 7 m.bits) 0 (m.bits + 1);
+    }
+
+-- ---- The drive ----
+--
+-- `head` is 0 at the first track with the motor off, 1 there as the motor starts, 2 over the disk, 3 over the disk
+-- with the motor told to stop, 4 on its way back.
+
+abbrev pub fds_drive_new : (misc : List ℕ) → FdsDrive
+fds_drive_new misc = record { side = mmc5_vram_byte misc 8; head = 0; wait = 0; place = 0 }
+
+abbrev pub fds_turns : FdsDrive → (control : ℕ) → Bool
+fds_turns d control = eqb (bit_and control 3) 1 && not (eqb d.side 0)
+
+abbrev pub fds_is_ready : FdsDrive → (control : ℕ) → Bool
+fds_is_ready d control = eqb d.head 2 && fds_turns d control
+
+abbrev pub fds_is_protected : FdsDrive → (misc : List ℕ) → Bool
+fds_is_protected d misc = eqb d.side 0 || not (eqb (bit_and (fds_misc_byte misc 1) 1) 0)
+
+-- 96 KiB for each side, after 16 bytes.
+abbrev pub fds_at : FdsDrive → ℕ
+fds_at d = 16 + cond (eqb d.side 0) 0 (d.side - 1) * 98304 + d.place / 8
+
+abbrev pub fds_mask : FdsDrive → ℕ
+fds_mask d =
+    let bit = bit_and d.place 7 in
+    cond (eqb bit 0) 1
+    (cond (eqb bit 1) 2
+    (cond (eqb bit 2) 4
+    (cond (eqb bit 3) 8
+    (cond (eqb bit 4) 16
+    (cond (eqb bit 5) 32
+    (cond (eqb bit 6) 64
+        128))))))
+
+-- What was written is a difference from `misc`, behind the first 4,352 bytes of `vram`.
+abbrev pub fds_read_bit : FdsDrive → (control : ℕ) → (misc vram : List ℕ) → ℕ
+fds_read_bit d control misc vram =
+    let byte = bit_xor (mmc5_vram_byte misc (fds_at d)) (mmc5_vram_byte vram (4352 + fds_at d)) in
+    cond (fds_is_ready d control && not (eqb (bit_and byte (fds_mask d)) 0)) 1 0
+
+abbrev pub fds_write_bit : FdsDrive → (control : ℕ) → (misc vram : List ℕ) → (bit : ℕ) → List ℕ
+fds_write_bit d control misc vram bit =
+    let at = 4352 + fds_at d in
+    cond (fds_is_ready d control && not (fds_is_protected d misc) && not (eqb bit (fds_read_bit d control misc vram)))
+        (mmc5_set_vram_flag vram at (bit_xor (mmc5_vram_byte vram at) (fds_mask d)))
+        vram
+
+abbrev pub fds_go_on : FdsDrive → (misc : List ℕ) → (turns : Bool) → FdsDrive
+fds_go_on d misc turns =
+    let stops = not turns && not (eqb (bit_and (fds_misc_byte misc 1) 2) 0) in
+    cond (stops || leb (fds_misc_word misc 6 * 128) d.place)
+        (record d { head = 4; wait = fds_misc_word misc 4 * 8 })
+        (cond turns (record d { place = d.place + 1 }) (record d { place = d.place + 1; head = 3 }))
+
+abbrev pub fds_arrive : FdsDrive → (turns : Bool) → FdsDrive
+fds_arrive d turns =
+    cond (not (eqb d.wait 0))
+        (record d { wait = d.wait - 1 })
+        (record d { head = cond turns 2 0; place = 0 })
+
+abbrev pub fds_drive_go : FdsDrive → (control : ℕ) → (misc : List ℕ) → FdsDrive
+fds_drive_go d control misc =
+    let turns = fds_turns d control in
+    cond (eqb d.head 2 || eqb d.head 3) (fds_go_on d misc turns)
+    (cond (eqb d.head 4) (fds_arrive d turns)
+    (cond (not turns) (record d { head = 0 })
+    (cond (eqb d.head 1) (fds_arrive d turns)
+        (record d { head = 1; wait = fds_misc_word misc 2 * 8 }))))
+
+-- ---- The adapter ----
+
+abbrev pub fds_new : (misc : List ℕ) → Fds
+fds_new misc = record {
+    reload = 0;
+    count = 0;
+    timer_on = false;
+    timer_repeats = false;
+    timer_irq = false;
+    enable = 0;
+    control = 6;
+    ext = 127;
+    row = 0;
+    watch = 4095;
+    watch_irq = false;
+    used_ram = false;
+    link = fds_link_new;
+    drive = fds_drive_new misc;
+    sound = fds_sound_new;
+}
+
+abbrev pub fds_insert : Fds → (side : ℕ) → Fds
+fds_insert b side = record b { drive = record b.drive { side = side } }
+
+abbrev pub fds_reset_disk : Fds → Fds
+fds_reset_disk b = record b {
+    control = 6;
+    ext = 127;
+    timer_on = false;
+    timer_irq = false;
+    row = 0;
+    watch = 4095;
+    watch_irq = false;
+    link = fds_link_stop b.link;
+}
+
+abbrev pub fds_transfers : Fds → Bool
+fds_transfers b = not (eqb (bit_and b.control 64) 0) && not (eqb (bit_and b.control 6) 6)
+
+abbrev pub fds_irq : Fds → Bool
+fds_irq b = b.timer_irq || b.watch_irq || (b.link.flag && not (eqb (bit_and b.control 128) 0))
+
+abbrev pub fds_arrangement : Fds → Arrangement
+fds_arrangement b =
+    cond (not (eqb (bit_and b.control 8) 0)) Arrangement.Horizontal Arrangement.Vertical
+
+abbrev pub fds_status : Fds → ℕ
+fds_status b =
+    cond b.link.flag 128 0 + cond (eqb b.drive.head 4) 64 0 + cond (not (eqb b.link.crc 0)) 16 0
+        + bit_and b.control 8 + cond b.watch_irq 2 0 + cond b.timer_irq 1 0
+
+abbrev pub fds_drive_status : Fds → (misc : List ℕ) → ℕ
+fds_drive_status b misc =
+    cond (eqb b.drive.side 0)
+        71
+        (64 + cond (fds_is_protected b.drive misc) 4 0 + cond (fds_is_ready b.drive b.control) 0 2)
+
+abbrev pub fds_read_port : Fds → (misc : List ℕ) → (addr : ℕ) → Option ℕ
+fds_read_port b misc addr =
+    cond (eqb addr 16432) (Some (fds_status b))
+    (cond (eqb addr 16433) (Some b.link.got)
+    (cond (eqb addr 16434) (Some (fds_drive_status b misc))
+    (cond (eqb addr 16435) (Some (bit_and b.ext 127 + cond (eqb (bit_and b.control 2) 0) 128 0))
+        None)))
+
+abbrev pub fds_cpu_read : Fds → (prg prg_ram misc vram : List ℕ) → (addr : ℕ) → Option ℕ
+fds_cpu_read b prg prg_ram misc vram addr =
+    cond (ltb addr 16448) (fds_read_port b misc addr)
+    (cond (ltb addr 24576) (fds_sound_read b.sound vram addr)
+    (cond (ltb addr 57344)
+        (cond (eqb (length prg_ram) 0) None (get_elem? prg_ram ((addr - 24576) % length prg_ram)))
+        (cond (eqb (length prg) 0)
+            None
+            (get_elem? prg (bank_offset (length prg) 8192 (last_bank (length prg) 8192) addr)))))
+
+abbrev pub fds_cpu_read_ack : Fds → (addr : ℕ) → Fds
+fds_cpu_read_ack b addr =
+    cond (leb 24576 addr && ltb addr 57344) (record b { used_ram = true })
+    (cond (eqb addr 16432) (record b { timer_irq = false; watch_irq = false })
+    (cond (eqb addr 16433) (record b { link = record b.link { flag = false } })
+        b))
+
+abbrev pub fds_cpu_write_ram : (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+fds_cpu_write_ram prg_ram addr byte =
+    cond (leb 24576 addr && ltb addr 57344 && not (eqb (length prg_ram) 0))
+        (set prg_ram ((addr - 24576) % length prg_ram) byte)
+        prg_ram
+
+abbrev pub fds_write_timer : Fds → (byte : ℕ) → Fds
+fds_write_timer b byte =
+    let repeats = not (eqb (bit_and byte 1) 0) in
+    cond (not (eqb (bit_and byte 2) 0))
+        (record b { timer_repeats = repeats; timer_on = true; count = b.reload })
+        (record b { timer_repeats = repeats; timer_on = false; timer_irq = false })
+
+abbrev pub fds_write_enable : Fds → (byte : ℕ) → Fds
+fds_write_enable b byte =
+    let c = record b { enable = byte } in
+    cond (eqb (bit_and byte 1) 0) (fds_reset_disk c)
+    (cond (eqb (bit_and byte 128) 0) (record c { watch_irq = false }) c)
+
+abbrev pub fds_write_disk : Fds → (addr byte : ℕ) → Fds
+fds_write_disk b addr byte =
+    let c = record b { control = byte } in
+    cond (eqb addr 16418) (fds_write_timer b byte)
+    (cond (eqb addr 16420) (record b { link = record b.link { out = byte; flag = false } })
+    (cond (eqb addr 16421) (cond (not (fds_transfers c)) (record c { link = fds_link_stop c.link }) c)
+    (cond (eqb addr 16422) (record b { ext = byte })
+        b)))
+
+abbrev pub fds_cpu_write_reg : Fds → (addr byte : ℕ) → Fds
+fds_cpu_write_reg b addr byte =
+    cond (leb 24576 addr) (record b { used_ram = ltb addr 57344 })
+    (cond (eqb addr 16416) (record b { reload = bit_and b.reload 65280 + byte })
+    (cond (eqb addr 16417) (record b { reload = byte * 256 % 65536 + bit_and b.reload 255 })
+    (cond (eqb addr 16419) (fds_write_enable b byte)
+    (cond (leb 16448 addr) (record b { sound = fds_sound_write b.sound addr byte })
+    (cond (not (eqb (bit_and b.enable 1) 0)) (fds_write_disk b addr byte)
+        b)))))
+
+abbrev pub fds_clock_timer : Fds → Fds
+fds_clock_timer b =
+    cond b.timer_on
+        (cond (eqb b.count 0)
+            (record b { timer_irq = true; count = b.reload; timer_on = b.timer_repeats })
+            (record b { count = b.count - 1 }))
+        b
+
+abbrev pub fds_clock_watchdog : Fds → Fds
+fds_clock_watchdog b =
+    let row = cond b.used_ram b.row (cond (leb 127 b.row) 0 (b.row + 1)) in
+    let c = record b { row = row; used_ram = false } in
+    cond (not (eqb (bit_and b.enable 1) 0))
+        (cond (not b.used_ram && leb 127 b.row) (record c { watch = 3245 })
+        (cond (eqb b.watch 0)
+            (cond (not (eqb (bit_and b.enable 128) 0))
+                (record c { watch = 4095; watch_irq = true })
+                (record c { watch = 4095 }))
+            (record c { watch = b.watch - 1 })))
+        (record b { used_ram = false })
+
+abbrev pub fds_clock_link : Fds → (misc vram : List ℕ) → Fds
+fds_clock_link b misc vram =
+    let thirds = cond (ltb 55 b.link.thirds) 0 (b.link.thirds - 53) in
+    let begun = record b.link { thirds = thirds } in
+    let link =
+        cond (fds_transfers b)
+            (cond (eqb (bit_and b.control 4) 0)
+                (fds_send_bit begun b.control)
+                (fds_take_bit begun (fds_read_bit b.drive b.control misc vram)))
+            begun in
+    cond (leb 53 b.link.thirds)
+        (record b { link = link; drive = fds_drive_go b.drive b.control misc })
+        (record b { link = record b.link { thirds = b.link.thirds + 3 } })
+
+abbrev pub fds_cpu_clock : Fds → (misc vram : List ℕ) → Fds
+fds_cpu_clock b misc vram =
+    let on = not (eqb (bit_and b.enable 2) 0) in
+    let heard = record b { sound = fds_sound_clock b.sound on vram } in
+    fds_clock_link (fds_clock_watchdog (fds_clock_timer heard)) misc vram
+
+abbrev pub fds_cpu_clock_vram : Fds → (misc vram : List ℕ) → List ℕ
+fds_cpu_clock_vram b misc vram =
+    let bit = cond (fds_transfers b) (fds_next_out b.link b.control) 0 in
+    cond (leb 53 b.link.thirds && eqb (bit_and b.control 4) 0)
+        (fds_write_bit b.drive b.control misc vram bit)
+        vram
