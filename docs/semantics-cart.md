@@ -600,8 +600,8 @@ The scratch block was then removed so `crates/nes/proofs/Theorems.antt` is byte-
   `test_ines_diskdude_heuristic_ignores_bytes_7_to_15`,
   `test_ines_archaic_flag7_bit2_ignores_bytes_7_to_15`), and updating
   `ParseInesSizes` / `ParseRomInesSizes` / `CartNewInesPrgRamGe8192`.
-- **Item 2 (submapper 5 `T9552`):** Requires a scrambling field in `Mmc3`. (Submapper 3 `MC-ACC`
-  is done.)
+- **Item 2 (submappers 3 `MC-ACC` and 5 `T9552`):** Done. `MC-ACC` is an `Mmc3Revision`; `T9552` is a
+  kind of `mmc3clone`, which `build_mmc3` chooses.
 - **Item 4 (NES 2.0 RAM shift 15):** Conflicts with `test_refusals` in `tests/test_cart.py`,
   which explicitly asserts shift count 15 is rejected with `"shift count 15"`.
 - **Item 5 (NES 2.0 region value 2, multiple-region):** Requires extending `Region` (or

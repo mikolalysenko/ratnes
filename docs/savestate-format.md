@@ -169,7 +169,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `1`: MMC1 (mappers 1 and 155) — `shift` (`<= 0x1F`), `count` (`<= 4`), `control` (`<= 0x1F`), `chr_bank0` (`<= 0x1F`), `chr_bank1` (`<= 0x1F`), `prg_bank` (`<= 0x1F`), `write_cooldown` (`<= 2`), `ppu_a12` (`bool`)
    - `2`: UxROM (mapper 2) — `bank` (`u8`), `bus_conflicts` (`bool`)
    - `3`: CNROM (mapper 3) — `bank` (`u8`), `bus_conflicts` (`bool`)
-   - `4`: MMC3 (mapper 4) — `bank_select` (`u8`), `regs` (`[u8; 8]`), `mirror_horizontal`, `prg_ram_enable`, `prg_ram_write_protect` (all `bool`), `irq_latch`, `irq_counter`, `irq_reload`, `irq_enabled`, `irq_pending`, `revision` (`0` = SharpB, `1` = Alt, `2` = Mmc6), `a12_last` (`bool`), `a12_low_cycles` (`<= 8`), `mmc6_ram_protect` (`<= 15`)
+   - `4`: MMC3 (mapper 4) — `bank_select` (`u8`), `regs` (`[u8; 8]`), `mirror_horizontal`, `prg_ram_enable`, `prg_ram_write_protect` (all `bool`), `irq_latch`, `irq_counter`, `irq_reload`, `irq_enabled`, `irq_pending`, `revision` (`0` = SharpB, `1` = Alt, `2` = Mmc6, `3` = McAcc), `a12_last` (`bool`), `a12_low_cycles` (`<= 8`; for McAcc the pulses of A12 counted, `0` to `7`), `mmc6_ram_protect` (`<= 15`)
    - `5`: AxROM (mapper 7) — `prg_bank` (`<= 7`), `nametable_high` (`bool`), `bus_conflicts` (`bool`)
    - `6` to `19`: the other boards written before version `8`; `crates/cart/specs/StateCodec.antt` gives each layout
    - `20`: the single-latch boards — kind tag (`u8`, `latch_kind_tag`), `reg` (`u8`), `aux` (`u8`)
