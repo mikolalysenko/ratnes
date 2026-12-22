@@ -31,23 +31,23 @@ SUPPORTED_MAPPERS = frozenset({
     152, 184, 185, 232, 240, 241, 77, 96,
     # A register file (crates/cart/src/board/paged.rt).
     18, 32, 33, 36, 48, 65, 67, 73, 75, 76, 88, 95, 132, 136, 137, 138, 139, 141, 147, 150, 154,
-    172, 173, 206, 210, 243, 80, 82, 112, 156, 190, 193, 207, 246, 552, 64, 158,
+    172, 173, 206, 210, 243, 80, 82, 112, 156, 190, 193, 207, 246, 552, 64, 158, 365,
     # Nametables mapped page by page (crates/cart/src/board/ntbank.rt).
-    19, 24, 26, 68, 85, 417,
+    19, 24, 26, 68, 85, 326, 330, 417, 595,
     # Bandai's boards (crates/cart/src/board/fcg.rt).
     16, 153, 157, 159,
     # Registers around an MMC3 (crates/cart/src/board/mmc3x.rt).
     37, 44, 45, 47, 49, 52, 74, 114, 115, 119, 123, 182, 187, 189, 191, 192, 194, 196, 197, 205,
-    245, 248, 250, 254, 262,
+    245, 248, 250, 254, 262, 367, 410, 472, 473,
     # Whole games at a time (crates/cart/src/board/multi.rt).
     15, 41, 46, 57, 58, 59, 60, 61, 62, 143, 177, 178, 188, 200, 201, 202, 203, 212, 213, 221,
     225, 226, 227, 228, 229, 230, 231, 234, 242, 255, 290,
     # The disk system's games on cartridges (crates/cart/src/board/disk.rt).
     40, 42, 43, 50, 56, 103, 106, 108, 120, 125, 142, 302, 303, 304, 305, 306, 307, 309, 312, 346,
-    347, 357, 368, 415, 416, 522, 535, 538, 539, 548, 554,
+    347, 357, 368, 415, 416, 522, 535, 538, 539, 548, 549, 554,
     # Multicarts with one latch (crates/cart/src/board/menu.rt).
-    29, 63, 81, 174, 235, 261, 265, 271, 285, 288, 299, 300, 338, 340, 341, 349, 375, 378, 379,
-    380, 381, 382, 385, 402, 409, 414, 429, 435, 438, 449, 453, 454, 481, 519, 541,
+    29, 63, 81, 174, 214, 217, 235, 261, 265, 271, 277, 279, 280, 285, 288, 299, 300, 338,
+    340, 341, 349, 375, 378, 379, 380, 381, 382, 385, 402, 409, 414, 429, 435, 438, 449, 453, 454, 481, 519, 541,
     # Multicarts with an outer register (crates/cart/src/board/outer.rt).
     31, 122, 166, 167, 236, 237, 274, 286, 289, 293, 294, 310, 314, 319, 320, 324, 332, 335,
     336, 337, 350, 389, 390, 396, 403, 434, 437, 439, 470, 487, 493, 521, 533,
@@ -57,23 +57,34 @@ SUPPORTED_MAPPERS = frozenset({
     # Multicarts around an MMC3 with registers elsewhere (crates/cart/src/board/mmc3port.rt).
     260, 313, 333, 353, 370, 383, 411, 445, 455, 456, 467, 516, 545,
     # Clones of the MMC3 (crates/cart/src/board/mmc3clone.rt).
-    12, 121, 165, 195, 198, 199, 208, 215, 219, 263, 325, 369, 399, 513, 536, 537,
+    12, 121, 165, 195, 198, 199, 208, 215, 219, 249, 263, 325, 369, 399, 513, 536, 537,
     # J.Y. Company's ASIC (crates/cart/src/board/jy.rt).
     35, 90, 209, 211, 281, 282, 295, 358, 363, 386, 387, 388, 397,
     # Around a VRC2 or VRC4 (crates/cart/src/board/vrcclone.rt).
-    183, 252, 253, 266, 298, 308, 362, 384, 398, 447, 448, 450, 520, 525, 528, 529, 542, 544,
+    183, 222, 252, 253, 266, 272, 273, 298, 308, 362, 384, 398, 447, 448, 450, 520, 524, 525, 527,
+    528, 529, 530, 542, 544,
     # The 8025 and the AA6023 (crates/cart/src/board/mmc3ext.rt).
     176, 268, 523,
     # Boards with a counter of their own (crates/cart/src/board/counted.rt).
-    83, 91, 117, 168, 264, 359, 471, 526, 540,
+    83, 91, 104, 117, 168, 264, 328, 359, 471, 526, 540,
     # Boards that switch their CHR RAM by the nametable address (crates/cart/src/board/autochr.rt).
     162, 163, 164, 257, 371, 497, 514, 518, 558,
     # Multicarts around an MMC1 (crates/cart/src/board/mmc1multi.rt).
     297, 323, 374, 404, 461, 543, 550,
     # Boards of one game or one multicart (crates/cart/src/board/lone.rt).
-    55, 233, 283, 331, 354, 360, 400, 452, 551, 553,
+    51, 55, 233, 283, 331, 352, 354, 360, 400, 418, 433, 452, 474, 551, 553,
+    # Boards with several chips in one (crates/cart/src/board/multichip.rt).
+    14, 116, 351, 556,
+    # An MMC3 with more memory for the PPU (crates/cart/src/board/mmc3vram.rt).
+    269, 356, 512,
+    # An MMC3 with a flash chip or an ADPCM queue (crates/cart/src/board/mmc3chip.rt).
+    406, 451, 594,
+    # Konami's Q-Ta adapter (crates/cart/src/board/vrc5.rt).
+    547,
+    # Boards that choose tiles by what the PPU read (crates/cart/src/board/tilebank.rt).
+    102, 284, 495, 560,
     # Second numbers of boards listed above.
-    39, 54, 110, 129, 301,
+    27, 39, 54, 109, 110, 128, 129, 130, 131, 135, 151, 160, 161, 179, 223, 224, 251, 301, 431,
 })
 
 # Default locations (all use ~ or env vars; never hardcode a home directory).

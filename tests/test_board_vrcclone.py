@@ -23,7 +23,7 @@ A0A1 = [0, 1, 2, 3]
 A2A3 = [0, 4, 8, 12]
 A1A0 = [0, 2, 1, 3]
 A10A11 = [0, 0x400, 0x800, 0xC00]
-LINES = {308: A0A1, 362: A0A1, 398: A0A1, 450: A0A1, 542: A0A1, 298: A1A0, 544: A10A11}
+LINES = {222: A0A1, 272: A0A1, 527: A0A1, 530: A0A1, 308: A0A1, 362: A0A1, 398: A0A1, 450: A0A1, 542: A0A1, 298: A1A0, 544: A10A11}
 
 
 def lines(mapper):
@@ -61,6 +61,8 @@ def on(mapper):
 ROWS = [
     (183, [], PRG, CHR),
     (183, chip(183, (0x9002, 2)), [30, 9, 5, 31], CHR),
+    (222, [], PRG, CHR),
+    (222, ["w 9002 02", "w F000 FF", "w F001 FF", "w F002 FF"], PRG, CHR),
     (252, [], PRG, CHR),
     (253, [], PRG, CHR),
     # 266: the chip's bank at $A000 is the CPU's at $C000, and the other way round.
@@ -68,6 +70,10 @@ ROWS = [
     (266, ["w 900C 0C"], up(12, [1, 2, 1, 3]), CHR),
     (266, ["w 97FC F7"], up(4, [1, 2, 1, 3]), CHR),
     (266, ["w 980C 0F;w 9008 02"], [2, 1, 1, 3], CHR),
+    # 272's PAL listens beside the VRC2, which takes $8004 for its PRG register and $C004 for a CHR one.
+    (272, [], PRG, CHR),
+    (272, ["w 8004 07;w C004 03;w A00C 06"], [7, 6, 30, 31], CHR[:2] + [0x33] + CHR[3:]),
+    (273, [], PRG, CHR),
     (298, [], PRG, CHR),
     (298, chip(298, (0x9002, 2)), [30, 9, 5, 31], CHR),
     (308, [], PRG, CHR),
@@ -109,6 +115,12 @@ ROWS = [
     (450, [], P16, C16),
     (450, ["w 6000 03"], up(0x30, P16), up(0x180, C16)),
     (450, ["w 6FFF FE;w 7000 01"], up(0x20, P16), up(0x100, C16)),
+    (524, [], PRG, CHR),
+    (524, ["w F008 00"], PRG, CHR),
+    (527, [], PRG, CHR),
+    # 530: A14 is A16 of the ROM and the other way round, and so are the CHR's A15 and A16.
+    (530, [], [5, 3, 30, 31], [0x15, 0x46, 0x57, 0x28, 0x39, 0x6A, 0x7B, 0x0C]),
+    (530, chip(530, (0x8000, 0x02), (0xA000, 0x1A), (0xB000, 0), (0xB001, 0x1A)), [8, 0x1A, 30, 31], None),
     # 529: 16 KiB, for which only the VRC4's second PRG register counts.
     (529, [], [18, 19, 62, 63], CHR),
     (529, chip(529, (0x9002, 2)), [18, 19, 62, 63], CHR),
@@ -117,7 +129,7 @@ ROWS = [
     (544, ["w 9C00 0D"], [5, 9, 13, 31], CHR),
     (544, ["w 9FF8 2D"], [5, 9, 13, 31], CHR),
 ]
-VRC4 = [183, 252, 253, 266, 298, 362, 384, 398, 447, 448, 520, 529, 542, 544]
+VRC4 = [183, 252, 253, 266, 298, 362, 384, 398, 447, 448, 520, 529, 530, 542, 544]
 MAPPERS = sorted({row[0] for row in ROWS} | {520, 525, 528})
 TABLES = ["pr 2000", "pr 2400", "pr 2800", "pr 2C00"]
 FILL = ["pw 2000 11", "pw 2400 22"]
@@ -170,8 +182,8 @@ class VrcCloneBoard(BoardCase):
             self.assertNotEqual(got, ["5A"])
 
     def test_vrc2_latch(self):
-        """308 and 450 have a VRC2, which keeps one bit of a write to $6000-$6FFF."""
-        for mapper in (308, 450):
+        """These have a VRC2, which keeps one bit of a write to $6000-$6FFF."""
+        for mapper in (222, 272, 273, 308, 450, 524, 527):
             self.assertEqual(self.run_cmds(self.image(mapper), ["w 6000 03", "r 6ABC", "w 6000 02", "r 6000", "r 7000"]),
                              ["01", "00", "--"])
 
@@ -258,9 +270,36 @@ class VrcCloneBoard(BoardCase):
                 with self.subTest(mapper=mapper, way=way):
                     got = self.run_cmds(self.image(mapper), FILL + chip(mapper, (0x9000, way)) + TABLES)
                     self.assertEqual(got, wanted.split())
-        for mapper in (308, 450):
+        for mapper in (222, 272, 273, 308, 450, 524):
             got = self.run_cmds(self.image(mapper), FILL + chip(mapper, (0x9000, 3)) + TABLES)
             self.assertEqual(got, WAYS[1].split(), "a VRC2 has one bit")
+
+    def test_272_nametables(self):
+        """The PAL's bit 1 takes them away from the VRC2, whose own bit comes back with it."""
+        image = self.image(272)
+        for value, way in ((2, 2), (3, 3), (0xFE, 2), (0xFF, 3), (0, 1), (1, 1), (0xFD, 1)):
+            for where in (0x8004, 0x9004, 0xB004, 0xBFF4):
+                # The VRC2 hears the write too: at $9004 it is one to its mirroring.
+                own = value & 1 if where == 0x9004 else 1
+                wanted = way if way != 1 else own
+                with self.subTest(value=value, where=where):
+                    got = self.run_cmds(image, FILL + ["w 9000 01", "w %04X %02X" % (where, value)] + TABLES)
+                    self.assertEqual(got, WAYS[wanted].split())
+        for where in (0x8000, 0x8008, 0xC004, 0x7004):
+            got = self.run_cmds(image, FILL + ["w 9000 01", "w %04X 03" % where] + TABLES)
+            self.assertEqual(got, WAYS[1].split(), hex(where))
+
+    def test_527_nametables(self):
+        """Each is where bit 7 of the CHR register for the same KiB below $1000 says."""
+        for pattern in range(16):
+            writes = []
+            for table in range(4):
+                base = 0xB000 + (table >> 1) * 0x1000 + (table & 1) * 2
+                writes += [(base, 0x3), (base + 1, 0x8 | table if pattern >> table & 1 else 0x7)]
+            # Two nametables that hold 11 and 22, then the pattern.
+            fill = chip(527, (0xB001, 0), (0xB003, 8)) + FILL
+            got = self.run_cmds(self.image(527), fill + chip(527, *writes) + TABLES + chip(527, (0x9000, 1)) + TABLES)
+            self.assertEqual(got, ["22" if pattern >> table & 1 else "11" for table in range(4)] * 2, pattern)
 
     def test_448_aorom_nametables(self):
         got = self.run_cmds(self.image(448), FILL + on(448) + ["w 6008 00", "w 8000 10"] + TABLES
@@ -307,6 +346,111 @@ class VrcCloneBoard(BoardCase):
                 self.assertEqual(self.run_cmds(self.image(308), start + ["clk %d" % cycles, "irq"]), [wanted])
         self.assertEqual(self.run_cmds(self.image(308), start + ["clk 8192", "w FFFC 00", "irq", "clk 9000", "irq"]), ["0", "0"])
 
+    def falls(self, commands, count, high="2000", low="1FFF"):
+        """The interrupt line of 272 after `count` falls of the PPU's A13."""
+        return self.run_cmds(self.image(272), commands + ["pa " + high, "pa " + low] * count + ["irq"])[-1]
+
+    def test_272_irq(self):
+        """The PAL's interrupt comes with the 86th fall of A13, two lines of the picture."""
+        self.assertEqual((self.falls(["w C008 00"], 85), self.falls(["w C008 00"], 86)), ("0", "1"))
+        self.assertEqual((self.falls(["w FFF8 FF"], 86, "3FFF", "0000"), self.falls([], 200)), ("1", "0"))
+        for run, wanted in (
+            # An acknowledge lets the counter go on, which is at 0 after the interrupt.
+            (["w C008 00", (86,), "w C004 00", (85,)], "0"), (["w C008 00", (86,), "w C004 00", (86,)], "1"),
+            (["w C008 00", (40,), "w C004 00", (46,)], "1"),
+            # $C008 again is no acknowledge, and doesn't touch the counter.
+            (["w C008 00", (86,), "w C008 00"], "1"), (["w C008 00", (85,), "w C008 00", (1,)], "1"),
+            # $C00C clears both, and holds the counter.
+            (["w C008 00", (86,), "w C00C 00"], "0"), (["w C008 00", (85,), "w C00C 00", (90,)], "0"),
+            (["w C008 00", (85,), "w C00C 00", "w C008 00", (85,)], "0"),
+            (["w C008 00", (85,), "w C00C 00", "w C008 00", (86,)], "1"),
+            # $800C is an interrupt by itself.
+            (["w 800C 00"], "1"), (["w BFFC 00"], "1"), (["w 800C 00", "w C004 00"], "0"), (["w 800C 00", "w C00C 00"], "0"),
+            (["w 8008 00"], "0"), (["w C000 00", (90,)], "0"),
+            # Addresses that leave A13 as it is don't count.
+            (["w C008 00", "pa 2000"] + ["pa 2400", "pa 3FFF"] * 100, "0"), (["w C008 00"] + ["pa 0000", "pa 1FFF"] * 100, "0"),
+            # Nor does the CPU's clock.
+            (["w C008 00", "clk 100000"], "0"),
+        ):
+            commands = []
+            for step in run:
+                commands += ["pa 2000", "pa 0000"] * step[0] if isinstance(step, tuple) else [step]
+            with self.subTest(run=run):
+                self.assertEqual(self.run_cmds(self.image(272), commands + ["irq"]), [wanted])
+
+    def test_222_irq(self):
+        """The schematic's two 74161: the upper one steps as the lower becomes 15, and brings the interrupt."""
+        def line(*commands):
+            return self.run_cmds(self.image(222), list(commands) + ["irq"])[-1]
+
+        def steps(value):
+            count = 0
+            while value < 0xF0:
+                low = (value + 1) % 16
+                value = (value // 16 + (low == 15)) % 16 * 16 + low
+                count += 1
+            return count
+        self.assertEqual([steps(value) for value in (0xEE, 0xED, 0xEF, 0xE0, 0xDE, 0x00)], [1, 2, 16, 15, 17, 239])
+        for value in (0xEE, 0xED, 0xEF, 0xE0, 0xDE, 0x00):
+            # The prescaler's bit 6 rises after 64 cycles, and then every 128.
+            first = 64 + (steps(value) - 1) * 128
+            start = ["w F000 00", "w F001 %02X" % value, "w F002 00"]
+            for cycles, wanted in ((first - 1, "0"), (first, "1"), (first + 5000, "1")):
+                with self.subTest(value=value, cycles=cycles):
+                    self.assertEqual(line(*start, "clk %d" % cycles), wanted)
+        # Taking it back lets the prescaler go from 0; the upper counter is 15 and comes round after 256 steps.
+        start = ["w F001 EE", "w F002 00", "clk 1000", "w F001 00"]
+        self.assertEqual(line(*start), "0")
+        again = 64 + 255 * 128
+        self.assertEqual((line(*start, "clk %d" % (again - 1)), line(*start, "clk %d" % again)), ("0", "1"))
+        # A value from $F0 on brings it at once, but only as the upper counter becomes 15.
+        self.assertEqual((line("w F001 EF"), line("w F001 F0"), line("w F001 F0", "w F001 FF")), ("0", "1", "0"))
+        # No count while it loads, no load while it counts. A2 to A11 are not looked at.
+        self.assertEqual(line("w F001 EE", "clk 1000"), "0")
+        self.assertEqual(line("w F001 EE", "w FFFE 00", "w F001 00", "clk 64"), "1")
+        self.assertEqual(line("w F001 EE", "w FFFE 00", "w FFFC 00", "clk 1000"), "0")
+        # $F003 is $F001.
+        self.assertEqual(line("w F003 EE", "w F002 00", "clk 64"), "1")
+        self.assertEqual(line("w F003 EE", "w F002 00", "clk 64", "w F003 00"), "0")
+        self.assertEqual(line("w E001 F0"), "0")
+
+    def test_273_irq(self):
+        """The counter steps at the prescaler's 128 and each 256 later; the line is low for 128."""
+        def line(*commands):
+            return self.run_cmds(self.image(273), list(commands) + ["irq"])[-1]
+        for value, first in ((0xFE, 128), (0xFD, 384), (0x00, 128 + 254 * 256)):
+            start = ["w F000 %02X" % value, "w F008 01"]
+            # The step to $FF finds the prescaler's highest bit set; the line falls with that bit.
+            for cycles, wanted in ((first, "0"), (first + 127, "0"), (first + 128, "1"), (first + 255, "1"), (first + 256, "0")):
+                with self.subTest(value=value, cycles=cycles):
+                    self.assertEqual(line(*start, "clk %d" % cycles), wanted)
+        # "Stopping IRQ, loading counter with $FF, and then enabling IRQ will cause an immediate IRQ."
+        self.assertEqual(line("w F008 00", "w F000 FF"), "0")
+        self.assertEqual(line("w F008 00", "w F000 FF", "w F008 01"), "1")
+        self.assertEqual(line("w F008 00", "w F000 FF", "w F008 01", "clk 128"), "0")
+        # A halt clears the prescaler and keeps the counter; only bit 0 counts.
+        start = ["w F000 FE", "w F008 01", "clk 200", "w F008 FE"]
+        self.assertEqual((line(*start), line(*start, "clk 1000"), line(*start, "w F008 FF")), ("0", "0", "1"))
+        # A load while it counts leaves the prescaler alone.
+        start = ["w F000 00", "w F008 01", "clk 100", "w FFF0 FE"]
+        self.assertEqual((line(*start, "clk 155"), line(*start, "clk 156"), line(*start, "clk 284")), ("0", "1", "0"))
+        # $F004 and $F00C are nothing.
+        self.assertEqual(line("w F000 FE", "w F008 01", "w F004 00", "w F00C 00", "clk 256"), "1")
+
+    def test_524_irq(self):
+        """Low for 1,024 cycles out of 2,048."""
+        def line(*commands):
+            return self.run_cmds(self.image(524), list(commands) + ["irq"])[-1]
+        for cycles, wanted in ((1023, "0"), (1024, "1"), (2047, "1"), (2048, "0"), (3071, "0"), (3072, "1")):
+            self.assertEqual(line("w F008 00", "clk %d" % cycles), wanted, cycles)
+        self.assertEqual(line("clk 1024"), "0")
+        self.assertEqual(line("w FFF8 00", "clk 1024", "w F00C 00"), "0")
+        self.assertEqual(line("w F008 00", "clk 1000", "w F00C 00", "clk 1024"), "0")
+        self.assertEqual(line("w F008 00", "clk 1000", "w FFFC 00", "w F008 00", "clk 1023"), "0")
+        self.assertEqual(line("w F008 00", "clk 1000", "w F00C 00", "w F008 00", "clk 1024"), "1")
+        # A second start goes on from where the counter is, and $F000 and $F004 are nothing.
+        self.assertEqual(line("w F008 00", "clk 1000", "w F008 00", "w F000 00", "w F004 00", "clk 24"), "1")
+
     def test_528_irq(self):
         for base in (0xA000, 0xC000):
             start = ["w %04X F0" % (base + 15), "w %04X 06" % (base + 13)]
@@ -332,7 +476,7 @@ class VrcCloneBoard(BoardCase):
         self.assertEqual(self.run_cmds(self.image(529), ["r 5000"]), ["--"])
 
     def test_ines_header(self):
-        """183, 252 and 253 need no NES 2.0 header."""
+        """183, 252 and 253 need no NES 2.0 header; 272 and up cannot do without."""
         for mapper in (183, 252, 253):
             image = ines(prg_rom(32), chr_rom(256), mapper=mapper)
             self.assertEqual(self.seen(image, banks(mapper)), (PRG, CHR))

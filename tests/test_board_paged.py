@@ -163,6 +163,10 @@ ROWS = [
     (246, 0, "w 6000 03;w 6001 04;w 6002 05;w 6004 07;w 6005 08;w 6006 09;w 6007 0A",
      [3, 4, 5, LAST], pages(14), None),
     (246, 0, "w 6003 02;w 6008 03", [0, 0, 0, 2], None, None),
+    # 365: A2 is no part of a PRG register's address, and the last bank is always odd.
+    (365, 0, "w 8000 03;w 9FFD 04;w 8002 05;w 8003 06;" + ";".join("w A%03X %02X" % (n, 0x20 + 3 * n) for n in range(8)),
+     [3, 4, 5, 7], EIGHT, None),
+    (365, 0, "w C000 01;w C001 01;w E000 01;w E001 01", [0, 0, 0, LAST], [0] * 8, None),
     (80, 0, X1 + ";w 7EFA 03;w 7EFC 04;w 7EFE 05;w 7EF6 01", [3, 4, 5, LAST], X1_CHR, V),
     # A7 is ignored, and each PRG register answers at the next address too.
     (80, 0, "w 7E7B 03;w 7E7D 04;w 7E7F 05;w 7E76 00;w 7EF7 01", [3, 4, 5, LAST], None, H),
@@ -236,13 +240,44 @@ class PagedBoardTests(unittest.TestCase):
                     image = self.image(mapper, submapper, mirroring=header)
                     if wanted is not None:
                         self.assertEqual(self.nametables(image, writes.split(";")), wanted)
-                    elif mapper in (206, 88, 76, 36, 132, 173, 136, 147, 73, 190, 246) or (mapper, submapper) == (210, 1):
+                    elif mapper in (206, 88, 76, 36, 132, 173, 136, 147, 73, 190, 246, 365) or (mapper, submapper) == (210, 1):
                         self.assertEqual(self.nametables(image, writes.split(";")), name)
 
     def test_four_screen_header(self):
         # DRROM, the only board of the family with its own nametable RAM.
         image = self.image(206, four_screen=True)
         got = self.run_cmds(image, ["pw 2000 01", "pw 2400 02", "pw 2800 03", "pw 2C00 04",
+                                    "pr 2000", "pr 2400", "pr 2800", "pr 2C00"])
+        self.assertEqual(got, ["01", "02", "03", "04"])
+
+    def test_second_numbers(self):
+        """Numbers that the wiki gives to a board that has another. Each must answer as its twin."""
+        registers = [0x5010, 0x5011, 0x5012, 0x5013, 0x6000] + [
+            base + n for base in range(0x8000, 0x10000, 0x1000) for n in (0, 1, 2, 3)]
+        wide = [0x5000, 0x5001, 0x5002, 0x5003, 0x6000, 0x6000, 0x6001, 0x7000] + [
+            base + n for base in range(0x8000, 0x10000, 0x800) for n in (0, 1, 2, 3, 6)]
+        # The Sachen chips have two registers; 265's address bit 13 would lock it.
+        own = {109: [0x4100, 0x4101, 0x4101], 135: [0x4100, 0x4101, 0x4101],
+               128: [0x8000 | n * 0x53 & 0x3FF for n in range(28)]}
+        reads = ["r %04X" % a for a in (0x5100, 0x6100, 0x7100, 0x8100, 0xA100, 0xC100, 0xE100)] + [
+            "pr %04X" % (n * 0x400 + 5) for n in range(12)] + ["irq"]
+        for number, twin, submapper in ((27, 23, 1), (151, 75, 0), (161, 1, 0), (179, 176, 0), (223, 199, 0),
+                                        (109, 137, 0), (128, 265, 0), (130, 331, 0), (131, 205, 0), (135, 141, 0),
+                                        (160, 90, 0), (224, 268, 1), (251, 45, 0), (431, 396, 0)):
+            commands = []
+            # Bit 7 would only reset an MMC1.
+            places = own.get(number, wide if number in (130, 131, 160, 224, 251, 431) else registers)
+            for n in range(400):
+                commands += ["clk 2", "w %04X %02X" % (places[n * 29 % len(places)], n * 37 + n // 7 * 11 & 0x7F)] + reads
+            with self.subTest(mapper=number):
+                got = [self.run_cmds(self.image(mapper, sub, prg_ram_shift=8), commands)
+                       for mapper, sub in ((number, 0), (twin, submapper))]
+                self.assertEqual(got[0], got[1])
+                self.assertGreater(len({tuple(got[0][i:i + 20]) for i in range(0, len(got[0]), 20)}), 20)
+
+    def test_four_screen_vrc1(self):
+        image = self.image(151, four_screen=True)
+        got = self.run_cmds(image, ["w 9000 01", "pw 2000 01", "pw 2400 02", "pw 2800 03", "pw 2C00 04",
                                     "pr 2000", "pr 2400", "pr 2800", "pr 2C00"])
         self.assertEqual(got, ["01", "02", "03", "04"])
 

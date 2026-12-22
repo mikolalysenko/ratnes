@@ -1,7 +1,7 @@
-"""Tests for UNROM 512, GTROM and mapper 218 (`crates/cart/src/board/ntbank_flash.rt`).
+"""Tests for UNROM 512, GTROM and mappers 218 and 595 (`crates/cart/src/board/ntbank_flash.rt`).
 
-The wiring is read off https://www.nesdev.org/wiki/UNROM_512, https://www.nesdev.org/wiki/GTROM
-and https://www.nesdev.org/wiki/INES_Mapper_218, and the flash chip's commands and status bits
+The wiring is read off https://www.nesdev.org/wiki/UNROM_512, https://www.nesdev.org/wiki/GTROM,
+https://www.nesdev.org/wiki/INES_Mapper_218 and https://www.nesdev.org/wiki/NES_2.0_Mapper_595, and the flash chip's commands and status bits
 off its data sheet, https://ww1.microchip.com/downloads/en/DeviceDoc/20005022C.pdf. They pin
 those texts, not a cartridge.
 """
@@ -24,6 +24,11 @@ def unlock30(last):
 
 def unlock111(last):
     return ["w D555 AA", "w AAAA 55", "w D555 " + last]
+
+
+def shift595(bank):
+    """Five writes, the lowest bit first. Only bit 0 of each counts."""
+    return ["w %04X %02X" % (0xC000 + 0x0CCC * n, 0xFE | bank >> n & 1) for n in range(5)]
 
 
 class FlashBoardTests(unittest.TestCase):
@@ -223,6 +228,38 @@ class FlashBoardTests(unittest.TestCase):
                 upper = at >> line & 1
                 self.assertEqual(got, (["00", "77"] if upper else ["77", "00"]) + ["77"], (flags6, window))
 
+    def image595(self, **more):
+        return nes2(self.prg, mapper=595, prg_ram_shift=7, **more)
+
+    def test_595_banks(self):
+        image = self.image595(chr_ram_shift=8)
+        for bank in (5, 18, 31, 0):
+            self.assertEqual(self.pages(image, shift595(bank)), [2 * bank, 2 * bank + 1, SECOND, LAST])
+        # Every write shows, and none to the flash chip's half is one.
+        got = []
+        for bit in (1, 0, 1, 1, 0, 0):
+            got.append("w FFFF %02X" % bit)
+            got += ["r 8100", "w 8000 01", "w BFFF 01"]
+        banks = [16, 8, 20, 26, 13, 6]
+        self.assertEqual(self.run_cmds(image, got), ["%02X" % (2 * bank) for bank in banks])
+        self.assertEqual(self.run_cmds(image, ["w 6123 42", "w 7FFF 43", "r 6123", "r 7FFF"]), ["42", "43"])
+
+    def test_595_has_all_its_video_memory(self):
+        """16 KiB, of which $3000-$3EFF is no mirror, whatever the header says of it."""
+        places = [n * 0x400 + 5 for n in range(16)]
+        for more in ({"chr_ram_shift": 8}, {"chr_ram_shift": 7, "four_screen": True}):
+            got = self.run_cmds(self.image595(**more), ["pw %04X %02X" % (a, n + 1) for n, a in enumerate(places)]
+                                + ["pr %04X" % a for a in places] + ["ci 005", "ci 405"])
+            self.assertEqual(got, ["%02X" % (n + 1) for n in range(16)] + ["00", "00"])
+
+    def test_595_flash(self):
+        unlock = shift595(1) + ["w 9555 AA"] + shift595(0) + ["w AAAA 55"] + shift595(1)
+        image = self.image595(chr_ram_shift=8)
+        got = self.run_cmds(image, unlock + ["w 9555 A0"] + shift595(3) + ["w 8123 5A", "clk 40", "r 8123"])
+        self.assertEqual(got, ["5A"])
+        erase = unlock + ["w 9555 80"] + unlock + shift595(2) + ["w 9ABC 30", "clk 40000", "r 9200", "r 8100", "r A100"]
+        self.assertEqual(self.run_cmds(image, erase), ["FF", "04", "05"])
+
     def test_a_program_saves_in_flash(self):
         """Code in the console's RAM writes a byte, polls the chip, and finds it on the next run."""
         def store(value, address):
@@ -251,7 +288,8 @@ class FlashBoardTests(unittest.TestCase):
         self.assertEqual(chip, bytes(prg))
 
     def test_state_round_trip(self):
-        for image in (self.saving(), ines(self.prg, mapper=111), ines(prg_rom(4), mapper=218, flags6=8)):
+        for image in (self.saving(), ines(self.prg, mapper=111), ines(prg_rom(4), mapper=218, flags6=8),
+                      self.image595(chr_ram_shift=8)):
             done = subprocess.run([STATECHECK, "roundtrip", self.rom(image), "200", "3"], capture_output=True,
                                   timeout=60)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)

@@ -1,0 +1,314 @@
+-- Register semantics of the boards around an MMC3 with one more chip beside it.
+-- Sources: https://www.nesdev.org/wiki/NES_2.0_Mapper_406,
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_451, https://www.nesdev.org/wiki/NES_2.0_Mapper_594
+-- and, for the flash chips, the data sheet of the MX29F040C:
+-- https://makerselectronics.com/wp-content/uploads/2025/05/MX29F040C.pdf.
+--
+-- The MMC3 itself is `mmc3_*` of `Boards.antt`, and how a flash chip's contents are kept is in
+-- `Ntbank.antt`. What `regs`, `timer` and `count` hold is in the table of
+-- `src/board/mmc3chip.rt`.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from Rattle.cart.specs.Addressing use bank_offset, read_chr, write_chr
+from Rattle.cart.specs.Boards use
+    mmc3_arrangement, mmc3_chr_bank, mmc3_cpu_clock, mmc3_cpu_write_board, mmc3_irq, mmc3_new,
+    mmc3_ppu_addr, mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.specs.Mmc3multi use mmc3multi_own_page
+from Rattle.cart.specs.Ntbank use flash_erase, flash_next, flash_program
+from Rattle.cart.types use
+    board-Arrangement as Arrangement,
+    board-mmc3chip-Mmc3Chip as Mmc3Chip,
+    board-mmc3chip-Mmc3ChipKind as Mmc3ChipKind
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, eqb, false, leb, length,
+    ltb, not, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
+from native.List use get_elem?, get_or, set
+
+-- ---- Which board ----
+
+abbrev pub mmc3chip_kind : (mapper submapper : ℕ) → Option Mmc3ChipKind
+mmc3chip_kind mapper submapper =
+    cond (eqb mapper 406)
+        (cond (eqb submapper 1) (Some Mmc3ChipKind.M406Swapped) (Some Mmc3ChipKind.M406))
+    (cond (eqb mapper 451) (Some Mmc3ChipKind.M451)
+    (cond (eqb mapper 594) (Some Mmc3ChipKind.M594)
+    None))
+
+-- Whether a mapper's PRG ROM is a flash chip.
+abbrev pub mmc3chip_is_flash : (mapper : ℕ) → Bool
+mmc3chip_is_flash mapper = eqb mapper 406 || eqb mapper 451
+
+abbrev pub mmc3chip_new : Mmc3ChipKind → Mmc3Chip
+mmc3chip_new kind = record {
+    kind = kind;
+    mmc3 = mmc3_new;
+    regs = [ 0, 0, 0, 0, 0, 0, 0, 0 ];
+    timer = 0;
+    count = 0;
+}
+
+abbrev pub mmc3chip_reg : Mmc3Chip → (index : ℕ) → ℕ
+mmc3chip_reg b index = get_or b.regs index 0
+
+abbrev pub mmc3chip_set : Mmc3Chip → (index value : ℕ) → Mmc3Chip
+mmc3chip_set b index value = record b { regs = set b.regs index value }
+
+abbrev pub mmc3chip_rewritable : Mmc3Chip → Bool
+mmc3chip_rewritable b = elim b.kind [ Mmc3ChipKind.M594 ↦ false | _ ↦ true ]
+
+-- ---- PRG ROM ----
+
+abbrev pub mmc3chip_page_451 : Mmc3Chip → (slot : ℕ) → ℕ
+mmc3chip_page_451 b slot =
+    let bank = bit_and (mmc3chip_reg b 4) 1 + bit_and (mmc3chip_reg b 4) 2 * 4 in
+    cond (eqb slot 0) 0
+    (cond (eqb slot 1) (16 + bank)
+    (cond (eqb slot 2) (32 + bank)
+    48))
+
+-- 594: the first page of the MMC3's 512 KiB, by bits 7 and 6 of $B000.
+abbrev pub mmc3chip_first_594 : Mmc3Chip → ℕ
+mmc3chip_first_594 b =
+    let mode = bit_and (mmc3chip_reg b 2) 192 in
+    cond (eqb mode 0) 0 (cond (eqb mode 64) 192 256)
+
+-- 594: the page at $6000.
+abbrev pub mmc3chip_low_page : Mmc3Chip → ℕ
+mmc3chip_low_page b =
+    let mode = bit_and (mmc3chip_reg b 2) 192 in
+    cond (eqb mode 0) (mmc3chip_reg b 0)
+    (cond (eqb mode 64)
+        (192 + bit_and (mmc3chip_reg b 0) 63)
+        (256 + bit_and (mmc3chip_reg b 0) 127))
+
+abbrev pub mmc3chip_prg_page : Mmc3Chip → (slot : ℕ) → ℕ
+mmc3chip_prg_page b slot =
+    let page = mmc3multi_own_page b.mmc3 slot in
+    elim b.kind [
+        Mmc3ChipKind.M451 ↦ mmc3chip_page_451 b slot
+        | Mmc3ChipKind.M594 ↦ mmc3chip_first_594 b + bit_and page 63
+        | _ ↦ page
+    ]
+
+-- ---- The flash chip ----
+
+abbrev pub mmc3chip_command_address : (at : ℕ) → ℕ
+mmc3chip_command_address at =
+    let low = bit_and at 2047 in
+    cond (eqb low 1365) 21845 (cond (eqb low 682) 10922 0)
+
+abbrev pub mmc3chip_is_busy : Mmc3Chip → Bool
+mmc3chip_is_busy b = ltb 0 b.timer
+
+abbrev pub mmc3chip_chip_address : Mmc3Chip → (len addr : ℕ) → ℕ
+mmc3chip_chip_address b len addr =
+    let slot = bit_and (addr / 8192) 3 in
+    cond (eqb len 0) 0 (bank_offset len 8192 (mmc3chip_prg_page b slot) addr % 524288)
+
+abbrev pub mmc3chip_identity : Mmc3Chip → (at : ℕ) → ℕ
+mmc3chip_identity b at =
+    let maker : ℕ = elim b.kind [ Mmc3ChipKind.M406 ↦ 194 | Mmc3ChipKind.M406Swapped ↦ 1 | _ ↦ 55 ] in
+    let device : ℕ = elim b.kind [ Mmc3ChipKind.M451 ↦ 134 | _ ↦ 164 ] in
+    let which = bit_and at 3 in
+    cond (eqb which 0) maker (cond (eqb which 1) device 0)
+
+-- The bits that change with each read while the chip is busy: DQ6, and in what is being erased DQ2.
+abbrev pub mmc3chip_turning : Mmc3Chip → (at : ℕ) → ℕ
+mmc3chip_turning b at =
+    let sector = mmc3chip_reg b 3 in
+    cond (eqb sector 8 || eqb sector (at / 65536)) 68 64
+
+abbrev pub mmc3chip_flash_read : Mmc3Chip → (prg vram : List ℕ) → (addr : ℕ) → ℕ
+mmc3chip_flash_read b prg vram addr =
+    let at = mmc3chip_chip_address b (length prg) addr in
+    cond (mmc3chip_is_busy b)
+        (bit_or (mmc3chip_reg b 2) (cond (eqb (mmc5_vram_byte vram 0) 0) (mmc3chip_turning b at) 0))
+    (cond (not (eqb (mmc3chip_reg b 1) 0))
+        (mmc3chip_identity b at)
+        (bit_xor (mmc5_vram_byte prg at) (mmc5_vram_byte vram (at + 1))))
+
+abbrev pub mmc3chip_after_read : Mmc3Chip → (vram : List ℕ) → (addr : ℕ) → List ℕ
+mmc3chip_after_read b vram addr =
+    cond (leb 32768 addr && mmc3chip_rewritable b && mmc3chip_is_busy b)
+        (mmc5_set_vram_flag vram 0 (cond (eqb (mmc5_vram_byte vram 0) 0) 1 0))
+        vram
+
+abbrev pub mmc3chip_flash_store : Mmc3Chip → (prg vram : List ℕ) → (at byte : ℕ) → List ℕ
+mmc3chip_flash_store b prg vram at byte =
+    let step = mmc3chip_reg b 0 in
+    let started = mmc5_set_vram_flag vram 0 0 in
+    cond (not (mmc3chip_is_busy b))
+        (cond (eqb step 3) (flash_program prg started at byte)
+        (cond (eqb step 6 && eqb byte 48) (flash_erase prg started (at / 65536 * 65536) 65536)
+        (cond (eqb step 6 && eqb byte 16 && eqb (mmc3chip_command_address at) 21845)
+            (flash_erase prg started 0 524288)
+            vram)))
+        vram
+
+abbrev pub mmc3chip_begin : Mmc3Chip → (cycles status sector : ℕ) → Mmc3Chip
+mmc3chip_begin b cycles status sector =
+    record b { regs = set (set b.regs 2 status) 3 sector; timer = cycles }
+
+abbrev pub mmc3chip_flash_command : Mmc3Chip → (at byte : ℕ) → Mmc3Chip
+mmc3chip_flash_command b at byte =
+    let low = mmc3chip_command_address at in
+    let step = mmc3chip_reg b 0 in
+    let next = flash_next step low byte in
+    let stepped = mmc3chip_set b 0 next in
+    let told = cond (eqb step 2 && eqb low 21845 && eqb byte 144) (mmc3chip_set stepped 1 1)
+        (cond (eqb next 0) (mmc3chip_set stepped 1 0) stepped) in
+    cond (not (mmc3chip_is_busy b))
+        (cond (eqb step 3) (mmc3chip_begin told 16 (bit_and (255 - byte) 128) 9)
+        (cond (eqb step 6 && eqb byte 48) (mmc3chip_begin told 1252841 8 ((at / 65536) % 256))
+        (cond (eqb step 6 && eqb byte 16 && eqb low 21845) (mmc3chip_begin told 7159092 8 8)
+            told)))
+        b
+
+-- ---- CPU reads ----
+
+abbrev pub mmc3chip_read_594 : Mmc3Chip → (prg : List ℕ) → (addr : ℕ) → Option ℕ
+mmc3chip_read_594 b prg addr =
+    let bus = bit_and ((addr / 256) % 256) 191 in
+    cond (leb 24576 addr)
+        (cond (eqb (length prg) 0)
+            None
+            (get_elem? prg (bank_offset (length prg) 8192 (mmc3chip_low_page b) addr)))
+    (cond (eqb (bit_and addr 61441) 20481)
+        (cond (leb 512 b.count) (Some bus) (Some (bit_or bus 64)))
+        None)
+
+abbrev pub mmc3chip_cpu_read : Mmc3Chip → (prg vram : List ℕ) → (addr : ℕ) → Option ℕ
+mmc3chip_cpu_read b prg vram addr =
+    cond (leb 32768 addr)
+        (cond (eqb (length prg) 0)
+            None
+        (cond (mmc3chip_rewritable b)
+            (Some (mmc3chip_flash_read b prg vram addr))
+            (let page = mmc3chip_prg_page b (bit_and (addr / 8192) 3) in
+             get_elem? prg (bank_offset (length prg) 8192 page addr))))
+    (cond (mmc3chip_rewritable b)
+        None
+        (mmc3chip_read_594 b prg addr))
+
+-- ---- CHR ----
+
+abbrev pub mmc3chip_chr_page : Mmc3Chip → (addr : ℕ) → ℕ
+mmc3chip_chr_page b addr =
+    let page = mmc3_chr_bank b.mmc3 addr in
+    let mode = bit_and (mmc3chip_reg b 2) 192 in
+    let placed = cond (eqb mode 0) (page + bit_and addr 4096 / 16)
+        (cond (eqb mode 64) (page + 512) (page + 768)) in
+    elim b.kind [
+        Mmc3ChipKind.M594 ↦ placed
+        | _ ↦ page
+    ]
+
+abbrev pub mmc3chip_ppu_read_chr : Mmc3Chip → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+mmc3chip_ppu_read_chr b chr chr_ram addr =
+    elim b.kind [
+        Mmc3ChipKind.M451 ↦ read_chr chr chr_ram 8192 (bit_and (mmc3chip_reg b 4) 1) addr
+        | _ ↦ read_chr chr chr_ram 1024 (mmc3chip_chr_page b addr) addr
+    ]
+
+abbrev pub mmc3chip_ppu_write_chr : Mmc3Chip → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+mmc3chip_ppu_write_chr b chr chr_ram addr byte =
+    elim b.kind [
+        Mmc3ChipKind.M451 ↦ write_chr chr chr_ram 8192 (bit_and (mmc3chip_reg b 4) 1) addr byte
+        | _ ↦ write_chr chr chr_ram 1024 (mmc3chip_chr_page b addr) addr byte
+    ]
+
+abbrev pub mmc3chip_arrangement : Mmc3Chip → Arrangement
+mmc3chip_arrangement b = mmc3_arrangement b.mmc3
+
+-- ---- Registers ----
+
+-- The address that 406's MMC3 sees: its A0 is the CPU's A1, or, on submapper 1, its registers
+-- at $8000 and $E000 have changed places.
+abbrev pub mmc3chip_wired : Mmc3Chip → (addr : ℕ) → ℕ
+mmc3chip_wired b addr =
+    let block = bit_and addr 57344 in
+    let swapped = cond (eqb block 32768) (57344 + bit_and addr 1)
+        (cond (eqb block 57344) (32768 + bit_and addr 1) addr) in
+    elim b.kind [
+        Mmc3ChipKind.M406 ↦ 32768 + bit_and addr 24576 + bit_and addr 2 / 2
+        | Mmc3ChipKind.M406Swapped ↦ swapped
+        | _ ↦ addr
+    ]
+
+abbrev pub mmc3chip_count_451 : Mmc3Chip → (lines : ℕ) → Mmc3Chip
+mmc3chip_count_451 b lines =
+    let latched = mmc3_cpu_write_board b.mmc3 49152 ((lines + 255) % 256) in
+    let reloading = mmc3_cpu_write_board latched 49153 0 in
+    cond (eqb lines 255)
+        (record b { mmc3 = mmc3_cpu_write_board reloading 57344 0 })
+        (record b { mmc3 = mmc3_cpu_write_board reloading 57345 0 })
+
+abbrev pub mmc3chip_write_451 : Mmc3Chip → (addr : ℕ) → Mmc3Chip
+mmc3chip_write_451 b addr =
+    let block = bit_and addr 57344 in
+    cond (eqb block 40960)
+        (record b { mmc3 = record b.mmc3 { mirror_horizontal = not (eqb (bit_and addr 1) 0) } })
+    (cond (eqb block 49152) (mmc3chip_count_451 b (bit_and addr 255))
+    (cond (eqb block 57344) (mmc3chip_set b 4 (bit_and addr 3))
+        b))
+
+abbrev pub mmc3chip_write_594 : Mmc3Chip → (addr byte : ℕ) → Mmc3Chip
+mmc3chip_write_594 b addr byte =
+    let which = bit_and addr 61441 in
+    cond (eqb which 20480) (cond (ltb b.count 1024) (record b { count = b.count + 1 }) b)
+    (cond (eqb which 20481)
+        (record b { regs = set b.regs 3 (bit_and byte 192); timer = 0; count = 0 })
+    (cond (eqb which 36864) (mmc3chip_set b 0 byte)
+    (cond (eqb which 36865) (mmc3chip_set b 1 byte)
+    (cond (eqb which 45056 || eqb which 45057) (mmc3chip_set b 2 byte)
+    (cond (leb 32768 addr) (record b { mmc3 = mmc3_cpu_write_board b.mmc3 addr byte })
+        b)))))
+
+abbrev pub mmc3chip_write_board : Mmc3Chip → (addr byte : ℕ) → Mmc3Chip
+mmc3chip_write_board b addr byte =
+    let wired = cond (leb 32768 addr)
+        (record b { mmc3 = mmc3_cpu_write_board b.mmc3 (mmc3chip_wired b addr) byte })
+        b in
+    elim b.kind [
+        Mmc3ChipKind.M451 ↦ mmc3chip_write_451 b addr
+        | Mmc3ChipKind.M594 ↦ mmc3chip_write_594 b addr byte
+        | _ ↦ wired
+    ]
+
+-- A write to ROM reaches the flash chip and then the registers.
+abbrev pub mmc3chip_cpu_write_board : Mmc3Chip → (prg : List ℕ) → (addr byte : ℕ) → Mmc3Chip
+mmc3chip_cpu_write_board b prg addr byte =
+    let at = mmc3chip_chip_address b (length prg) addr in
+    let told = cond (leb 32768 addr && mmc3chip_rewritable b) (mmc3chip_flash_command b at byte) b in
+    mmc3chip_write_board told addr byte
+
+abbrev pub mmc3chip_cpu_write_vram : Mmc3Chip → (prg vram : List ℕ) → (addr byte : ℕ) → List ℕ
+mmc3chip_cpu_write_vram b prg vram addr byte =
+    let at = mmc3chip_chip_address b (length prg) addr in
+    cond (leb 32768 addr && mmc3chip_rewritable b) (mmc3chip_flash_store b prg vram at byte) vram
+
+-- ---- Time ----
+
+abbrev pub mmc3chip_irq : Mmc3Chip → Bool
+mmc3chip_irq b = mmc3_irq b.mmc3
+
+-- 594: the decoder takes a byte whenever `timer` has come to a second, in cycles.
+abbrev pub mmc3chip_clock_594 : Mmc3Chip → Mmc3Chip
+mmc3chip_clock_594 b =
+    let mode = bit_and (mmc3chip_reg b 3) 192 in
+    let rate = cond (eqb mode 0) 2000 (cond (eqb mode 64) 4000 (cond (eqb mode 128) 8000 16000)) in
+    let sum = (b.timer + rate) % 4294967296 in
+    cond (ltb sum 1789773)
+        (record b { timer = sum })
+    (cond (ltb 0 b.count)
+        (record b { timer = sum - 1789773; count = b.count - 1 })
+        (record b { timer = sum - 1789773 }))
+
+abbrev pub mmc3chip_cpu_clock : Mmc3Chip → Mmc3Chip
+mmc3chip_cpu_clock b =
+    let ticked = cond (not (mmc3chip_rewritable b)) (mmc3chip_clock_594 b)
+        (cond (ltb 0 b.timer) (record b { timer = b.timer - 1 }) b) in
+    record ticked { mmc3 = mmc3_cpu_clock b.mmc3 }
+
+abbrev pub mmc3chip_ppu_addr : Mmc3Chip → (addr : ℕ) → Mmc3Chip
+mmc3chip_ppu_addr b addr = record b { mmc3 = mmc3_ppu_addr b.mmc3 addr }

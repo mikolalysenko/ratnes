@@ -169,7 +169,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `1`: MMC1 (mappers 1 and 155) — `shift` (`<= 0x1F`), `count` (`<= 4`), `control` (`<= 0x1F`), `chr_bank0` (`<= 0x1F`), `chr_bank1` (`<= 0x1F`), `prg_bank` (`<= 0x1F`), `write_cooldown` (`<= 2`), `ppu_a12` (`bool`)
    - `2`: UxROM (mapper 2) — `bank` (`u8`), `bus_conflicts` (`bool`)
    - `3`: CNROM (mapper 3) — `bank` (`u8`), `bus_conflicts` (`bool`)
-   - `4`: MMC3 (mapper 4) — `bank_select` (`u8`), `regs` (`[u8; 8]`), `mirror_horizontal`, `prg_ram_enable`, `prg_ram_write_protect` (all `bool`), `irq_latch`, `irq_counter`, `irq_reload`, `irq_enabled`, `irq_pending`, `revision` (`0` = SharpB, `1` = Alt, `2` = Mmc6), `a12_last` (`bool`), `a12_low_cycles` (`<= 8`), `mmc6_ram_protect` (`<= 15`)
+   - `4`: MMC3 (mapper 4) — `bank_select` (`u8`), `regs` (`[u8; 8]`), `mirror_horizontal`, `prg_ram_enable`, `prg_ram_write_protect` (all `bool`), `irq_latch`, `irq_counter`, `irq_reload`, `irq_enabled`, `irq_pending`, `revision` (`0` = SharpB, `1` = Alt, `2` = Mmc6, `3` = McAcc), `a12_last` (`bool`), `a12_low_cycles` (`<= 8`; for McAcc the pulses of A12 counted, `0` to `7`), `mmc6_ram_protect` (`<= 15`)
    - `5`: AxROM (mapper 7) — `prg_bank` (`<= 7`), `nametable_high` (`bool`), `bus_conflicts` (`bool`)
    - `6` to `19`: the other boards written before version `8`; `crates/cart/specs/StateCodec.antt` gives each layout
    - `20`: the single-latch boards — kind tag (`u8`, `latch_kind_tag`), `reg` (`u8`), `aux` (`u8`)
@@ -192,6 +192,11 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `37`: boards that switch their CHR RAM by the nametable address — kind tag (`u8`, `autochr_kind_tag`), `regs` (`[u8; 16]`), `seen` (`u8`), `high` (`bool`); a serial EEPROM's contents and state are in the cartridge's `vram`
    - `38`: multicarts around an MMC1 — kind tag (`u8`, `mmc1multi_kind_tag`), `outer`, `latch` and `step` (`u8`), `horizontal` (`bool`), then the MMC1 as in tag `1`
    - `39`: boards of one game or one multicart — kind tag (`u8`, `lone_kind_tag`), `regs` (`[u8; 16]`), `a12` (`bool`)
+   - `40`: boards with several chips in one — kind tag (`u8`, `multichip_kind_tag`), `regs` (`[u8; 8]`), then an MMC1 as in tag `1`, an MMC3 as in tag `4` and a VRC as in tag `12`
+   - `41`: an MMC3 with more memory for the PPU — kind tag (`u8`, `mmc3vram_kind_tag`), `regs` (`[u8; 8]`), then an MMC3 as in tag `4`
+   - `42`: an MMC3 with a flash chip or an ADPCM queue — kind tag (`u8`, `mmc3chip_kind_tag`), `regs` (`[u8; 8]`), `timer` (`u32`), `count` (`u16`), then an MMC3 as in tag `4`
+   - `43`: Konami's Q-Ta adapter — `regs` (`[u8; 16]`), `irq_count` (`u16`), `irq_on` (`bool`), `irq_pending` (`bool`), `phase` (`u8`), `last` (`u16`), `bank` (`u8`)
+   - `44`: Boards that choose tiles by the PPU's reads — `kind` (`u8`: 0 mapper 284, 1 mapper 495, 2 mapper 560, 3 its submapper 1), `regs` (`[u8; 16]`), `low_fd` (`bool`), `high_fd` (`bool`), `latch` (`u8`), `bus` (`u8`), `last` (`u16`), `irq_count` (`u16`), `irq_on` (`bool`), `irq_pending` (`bool`), then `fill` (`u16`) and `left` (`u16`) of each of the two queues
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes
 4. `vram`: `u32` length (must match board) + raw bytes

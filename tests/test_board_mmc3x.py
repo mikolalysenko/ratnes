@@ -135,12 +135,56 @@ ROWS = [
     (205, 0, 64, 512, PLAIN, "w 6000 01", [19, 20, 30, 31], plus(0x80)),
     (205, 0, 64, 512, PLAIN, "w 6000 02", [0x23, 0x24, 0x2E, 0x2F], plus(0x100)),
     (205, 0, 64, 512, PLAIN, "w 6000 03", [0x33, 0x34, 0x3E, 0x3F], plus(0x180)),
+    # 367: 205's register, on the address lines.
+    (367, 0, 64, 512, PLAIN, "w 6000 03", [3, 20, 30, 31], C),
+    (367, 0, 64, 512, PLAIN, "w 6001 00", [19, 20, 30, 31], plus(0x80)),
+    (367, 0, 64, 512, PLAIN, "w 7FFE 00", [0x23, 0x24, 0x2E, 0x2F], plus(0x100)),
+    (367, 0, 64, 512, PLAIN, "w 6ABF 00", [0x33, 0x34, 0x3E, 0x3F], plus(0x180)),
+    (367, 0, 64, 512, PLAIN, "w 5FFF 03", [3, 20, 30, 31], C),
+    # 410 is a 45 as long as bit 6 of the third register is clear.
+    (410, 0, 128, 1024, PLAIN, "", [3, 20, 62, 63], C),
+    (410, 0, 128, 1024, PLAIN, "w 6000 80;w 6000 40;w 6000 1E;w 6000 30", [0x43, 0x44, 0x4E, 0x4F], [0x180 | page & 0x7F for page in C]),
     (250, 0, 64, 256, [cmd for m, v in enumerate(REGS) for cmd in ("w %04X FF" % (0x8000 + m), "w %04X FF" % (0x8400 + v))],
      "", [3, 20, 62, 63], C),
     (262, 0, 64, 1024, PLAIN, "w 4100 08", [3, 20, 62, 63], plus(0x100, 0, 2)),
     (262, 0, 64, 1024, PLAIN, "w 4100 04", [3, 20, 62, 63], plus(0x100, 2, 2)),
     (262, 0, 64, 1024, PLAIN, "w 4100 01", [3, 20, 62, 63], plus(0x100, 4, 2)),
     (262, 0, 64, 1024, PLAIN, "w 4100 02", [3, 20, 62, 63], plus(0x100, 6, 2)),
+    # 472: the values that the menu writes for its four games, and then each combination of the PRG bits.
+    (472, 0, 64, 512, PLAIN, "", [3, 20, 62, 63], C),
+    (472, 0, 64, 512, PLAIN, "w 6001 B3", [3, 4, 14, 15], plus(0x80)),
+    (472, 0, 64, 512, PLAIN, "w 6001 7B", [19, 20, 30, 31], plus(0x100)),
+    (472, 0, 64, 512, PLAIN, "w 6001 BF", [35, 36, 46, 47], plus(0x180)),
+    (472, 0, 64, 512, PLAIN, "w 6001 77", [51, 52, 62, 63], C),
+    (472, 0, 64, 512, PLAIN, "w 6001 02", [3, 20, 30, 31], C),
+    (472, 0, 64, 512, PLAIN, "w 6001 46", [35, 52, 62, 63], C),
+    (472, 0, 64, 512, PLAIN, "w 6001 14", [3, 4, 46, 47], C),
+    (472, 0, 64, 512, PLAIN, "w 6001 50", [19, 20, 62, 63], C),
+    # The MMC3's highest CHR line counts only without bit 5.
+    (472, 0, 64, 512, PLAIN, "w 8000 02;w 8001 90;w 6001 88", [3, 20, 62, 63], [n + 0x100 for n in C[:4] + [0x90] + C[5:]]),
+    (472, 0, 64, 512, PLAIN, "w 8000 02;w 8001 90;w 6001 28", [3, 20, 62, 63], plus(0x100)),
+    # Bit 0 locks it, a reset opens it, and it has one address in four.
+    (472, 0, 64, 512, PLAIN, "w 6001 B3;w 6001 7A", [3, 4, 14, 15], plus(0x80)),
+    (472, 0, 64, 512, PLAIN, "w 6001 B2;w 7FFD 7A", [19, 20, 30, 31], plus(0x100)),
+    (472, 0, 64, 512, PLAIN, "w 6001 B3;rst 0", [3, 20, 62, 63], C),
+    (472, 0, 64, 512, PLAIN, "w 6000 B3;w 6002 B3;w 6003 B3;w 5001 B3", [3, 20, 62, 63], C),
+    # 473 starts with page 63 everywhere, then has any page four times, or an MMC3 of 16 KiB to 2 MiB.
+    (473, 0, 256, 256, PLAIN, "", [63] * 4, list(range(8))),
+    (473, 0, 256, 256, PLAIN, "w 4801 47;w 4800 5F", [63] * 4, list(range(8))),
+    (473, 0, 256, 256, PLAIN, "w 4800 80", [63] * 4, C),
+    (473, 0, 256, 256, PLAIN, "w 4800 20;w 4801 47;w 4803 FF", [0x47] * 4, list(range(0xF8, 0x100))),
+    (473, 0, 256, 256, PLAIN, "w 4800 A5", [3, 20, 62, 63], C),
+    (473, 0, 256, 256, PLAIN, "w 4800 A5;w 4801 C0;w 4803 1F", [0xC3, 0xD4, 0xFE, 0xFF], C),
+    (473, 0, 256, 256, PLAIN, "w 4800 A0;w 4801 47", [0x47, 0x46, 0x46, 0x47], C),
+    (473, 0, 256, 256, PLAIN, "w 4800 A3;w 4801 47", [0x43, 0x44, 0x4E, 0x4F], C),
+    (473, 0, 256, 256, PLAIN, "w 4800 A6;w 4801 80", [0x83, 0x94, 0xFE, 0xFF], C),
+    (473, 0, 256, 256, PLAIN, "w 4800 A7;w 4801 55;w 8000 47;w 8001 94", [0xFE, 0x94, 3, 0xFF], C),
+    (473, 0, 256, 256, PLAIN, "w 4800 A7;w 8000 06;w 8001 C5;w 8000 02;w 8001 90", [0xC5, 0x14, 0xFE, 0xFF], C[:4] + [0x90] + C[5:]),
+    (473, 0, 256, 256, PLAIN, "w 8000 06;w 8001 C5;w 4800 A5", [5, 20, 62, 63], C),
+    (473, 0, 256, 256, PLAIN, "w 4800 E7;w 8001 94", [3, 20, 0xFE, 0xFF], C),
+    # Bit 6 locks the MMC3's registers and not the ones around it.
+    (473, 0, 256, 256, PLAIN, "w 4800 E5;w 8000 06;w 8001 05;w 4801 40", [0x43, 0x54, 0x7E, 0x7F], C),
+    (473, 0, 256, 256, PLAIN, "w 4804 20;w 4C00 20;w 5800 20;w 6800 20;rst 0", [63] * 4, list(range(8))),
 ]
 
 
@@ -223,10 +267,12 @@ class Mmc3xBoardTests(unittest.TestCase):
         get = ["pr %04X" % (n * 0x400) for n in range(8)]
         wanted = [0x90 + n for n in range(8)]
         for mapper, submapper, switch, back in ((52, 13, "w 6000 0B", "w 6000 00"), (52, 14, "w 6000 20", "w 6000 00"),
-                                                (262, 0, "w 4100 40", "w 4100 00")):
+                                                (262, 0, "w 4100 40", "w 4100 00"),
+                                                # 410's third register; $6001 starts over.
+                                                (410, 0, "w 6000 00;w 6000 00;w 6000 4F", "w 6001 00")):
             with self.subTest(mapper=mapper, submapper=submapper):
                 image = nes2(prg_rom(64), chr_rom(1024), mapper=mapper, submapper=submapper, chr_ram_shift=7)
-                got = self.run_cmds(image, [switch] + put + PLAIN + get + [back] + get)
+                got = self.run_cmds(image, switch.split(";") + put + PLAIN + get + [back] + get)
                 self.assertEqual([int(v, 16) for v in got], wanted + C)
 
     def test_245_prg_a19(self):
@@ -245,11 +291,20 @@ class Mmc3xBoardTests(unittest.TestCase):
         for mapper, chr_pages, commands, wanted in (
             (37, 256, "w 6000 04;r 6000", "--"), (47, 256, "w 6000 01;r 6000", "--"), (49, 512, "r 6000", "--"),
             (115, 512, "r 6002;r 6000", "60 --"), (187, 512, "r 5000", "D0"), (262, 1024, "r 4100", "41"),
-            (205, 512, "r 6000", "--"), (189, 256, "r 6000", "--"),
+            (205, 512, "r 6000", "--"), (367, 512, "r 6000", "--"), (410, 1024, "r 6000", "--"), (189, 256, "r 6000", "--"),
+            (472, 512, "r 6001", "--"), (473, 256, "r 4800;w 6000 5A;r 6000", "-- 5A"),
         ):
             with self.subTest(mapper=mapper):
                 image = nes2(prg_rom(32), chr_rom(chr_pages), mapper=mapper, prg_ram_shift=7)
                 self.assertEqual(self.run_cmds(image, commands.split(";")), wanted.split())
+
+    def test_473_prg_a21(self):
+        """The third register's low half is above the second."""
+        big = b"".join(bytes([page & 0xFF, page >> 8]) * 4096 for page in range(1024))
+        image = nes2(big, chr_rom(256), mapper=473)
+        for writes, wanted in (("w 4800 20;w 4801 05;w 4802 F2", 0x205), ("w 4800 A2;w 4801 05;w 4802 03;w 8000 06;w 8001 0E", 0x306)):
+            got = self.run_cmds(image, writes.split(";") + ["r 8100", "r 8101"])
+            self.assertEqual(int(got[1] + got[0], 16), wanted)
 
     def test_254_garbled_ram(self):
         image = nes2(prg_rom(32), chr_rom(128), mapper=254, prg_ram_shift=7)

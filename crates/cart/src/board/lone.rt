@@ -1,14 +1,24 @@
 //! Boards of one game or one multicart, with simple logic of their own. `lone_write.rt` has the
 //! registers and what the CPU sees.
 //!
+//! - https://www.nesdev.org/wiki/INES_Mapper_051 (11-in-1 Ball Games), from the two boards:
+//!   https://forums.nesdev.org/viewtopic.php?p=233412#p233412 and
+//!   https://forums.nesdev.org/viewtopic.php?p=248952#p248952
 //! - https://www.nesdev.org/wiki/INES_Mapper_055 (BTL-MARIO1-MALEE2)
 //! - https://www.nesdev.org/wiki/INES_Mapper_233 (42-in-1)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_283 (GS-2004, GS-2013)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_331 (NS03)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_352 (32 KiB games, one after the other at each reset)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_354 (FAM250, 810139C; submapper 1: 810331C)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_360 (Bit Corp's 3150)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_400 (retroUSB's 8-BIT XMAS 2017)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_418 (Highway Star, 821007C), from its circuit diagram:
+//!   https://forums.nesdev.org/viewtopic.php?p=256955#p256955
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_433 (NC-20MB, a 233 with plain mirroring)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_452 (DS-9-27)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_474 (NROM with ROM from $4020 or $4800):
+//!   https://forums.nesdev.org/viewtopic.php?p=288104#p288104 and
+//!   https://www.nesdev.org/wiki/NROM-368
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_551 (a 178 with CHR ROM)
 //! - https://www.nesdev.org/wiki/NES_2.0_Mapper_553 (Sachen 3013)
 #![dialect(Rust)]
@@ -31,6 +41,16 @@ pub enum LoneKind {
     M452,
     M551,
     M553,
+    M352,
+    M433,
+    /// Submapper 1, of discrete logic.
+    M51,
+    /// The board of the usual image, whose PAL has the mirroring and the PRG mode in other bits.
+    M51Pal,
+    /// NROM-383, and NROM-368, which is submapper 1.
+    M474,
+    M474Short,
+    M418,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,14 +68,22 @@ pub fn lone_kind(mapper: u16, submapper: u8) -> Option<LoneKind>
     ensures sem { result ≡ specs.lone_kind mapper submapper }
 {
     match mapper {
+        // The usual image ends with Double Dribble, as the cartridge with the PAL does. UNPINNED:
+        // that submapper 1, whose board is marked 850828C, is like the 820718C of the forum.
+        51 => Some(if submapper == 1 { LoneKind::M51 } else { LoneKind::M51Pal }),
         55 => Some(LoneKind::M55),
         233 => Some(LoneKind::M233),
         283 => Some(LoneKind::M283),
-        331 => Some(LoneKind::M331),
+        // 130 is a second number: https://www.nesdev.org/wiki/INES_Mapper_130
+        130 | 331 => Some(LoneKind::M331),
+        352 => Some(LoneKind::M352),
         354 => Some(if submapper == 1 { LoneKind::M354Wide } else { LoneKind::M354 }),
         360 => Some(LoneKind::M360),
         400 => Some(LoneKind::M400),
+        418 => Some(LoneKind::M418),
+        433 => Some(LoneKind::M433),
         452 => Some(LoneKind::M452),
+        474 => Some(if submapper == 1 { LoneKind::M474Short } else { LoneKind::M474 }),
         551 => Some(LoneKind::M551),
         553 => Some(LoneKind::M553),
         _ => None,
@@ -64,12 +92,13 @@ pub fn lone_kind(mapper: u16, submapper: u8) -> Option<LoneKind>
 
 impl Lone {
     /// UNPINNED: 0 in the registers of all but 354, whose page says so; and that 360's five
-    /// switches are off.
+    /// switches are off. 51 starts in the mode with 32 KiB banks.
     pub fn new(kind: LoneKind, horizontal: bool) -> Lone
         ensures sem { result ≡ specs.lone_new kind horizontal }
     {
         let wired: u8 = if horizontal { 1 } else { 0 };
-        Lone { kind, regs: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, wired], a12: false }
+        let first: u8 = match kind { LoneKind::M51 | LoneKind::M51Pal => 2, _ => 0 };
+        Lone { kind, regs: [first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, wired], a12: false }
     }
 
     pub fn byte(&self, index: usize) -> u8
@@ -88,6 +117,37 @@ impl Lone {
     }
 
     // ---- PRG ROM, in 16 KiB pages ----
+
+    /// 51: 32 KiB, or UNROM within 128 KiB, for which one more bit picks a half.
+    fn prg_51(&self, half: usize) -> usize
+        requires inside { half < 2 }
+        ensures small { result < 4096 }
+        ensures sem { result ≡ specs.lone_prg_51 self.now half }
+    {
+        let bank = (self.reg(1) & 0x0F) << 1;
+        let odd = match self.kind {
+            LoneKind::M51Pal => (self.reg(1) >> 4) & 0x01,
+            _ => (self.reg(0) >> 4) & 0x01,
+        };
+        if (self.reg(0) & 0x02) != 0 {
+            bank + half
+        } else if half == 0 {
+            bank + odd
+        } else {
+            (bank & 0x18) + 0x07
+        }
+    }
+
+    /// 51's 8 KiB page at $6000, in the second half of its 512 KiB.
+    pub fn low_page_51(&self) -> usize
+        ensures sem { result ≡ specs.lone_low_page_51 self.now }
+    {
+        if (self.reg(0) & 0x02) != 0 {
+            0x23 + ((self.reg(1) & 0x07) << 2)
+        } else {
+            0x2F + ((self.reg(1) & 0x04) << 2)
+        }
+    }
 
     fn prg_233(&self, half: usize) -> usize
         requires inside { half < 2 }
@@ -173,15 +233,18 @@ impl Lone {
         ensures sem { result ≡ specs.lone_prg_bank self.now half }
     {
         match self.kind {
+            LoneKind::M51 | LoneKind::M51Pal => self.prg_51(half),
             LoneKind::M55 => half,
-            LoneKind::M233 => self.prg_233(half),
-            LoneKind::M283 => (self.reg(0) << 1) + half,
+            LoneKind::M233 | LoneKind::M433 => self.prg_233(half),
+            LoneKind::M283 | LoneKind::M352 => (self.reg(0) << 1) + half,
             LoneKind::M331 => self.prg_331(half),
             LoneKind::M354 | LoneKind::M354Wide => self.prg_354(half),
             LoneKind::M360 => if self.reg(0) == 0 { half } else { self.reg(0) },
             LoneKind::M400 => self.prg_400(half),
+            LoneKind::M418 => if half == 0 { (self.reg(0) >> 1) & 0x07 } else { 7 },
             LoneKind::M551 => self.prg_551(half),
             LoneKind::M452 | LoneKind::M553 => 0,
+            LoneKind::M474 | LoneKind::M474Short => half + 1,
         }
     }
 
@@ -253,7 +316,7 @@ impl Lone {
                 let page = (if half == 0 { self.reg(0) } else { self.reg(1) }) >> 3;
                 ((self.reg(2) & 0x03) << 5) + page
             }
-            LoneKind::M360 => (self.reg(0) << 1) + half,
+            LoneKind::M352 | LoneKind::M360 => (self.reg(0) << 1) + half,
             LoneKind::M400 => ((self.reg(0) & 0x60) >> 4) + half,
             LoneKind::M551 => (self.reg(3) << 1) + half,
             _ => half,
@@ -289,10 +352,14 @@ impl Lone {
         ensures sem { result ≡ specs.lone_mirrors_horizontal self.now }
     {
         match self.kind {
+            // The mode with an odd half has no use for 32 KiB banks; and the last 128 KiB.
+            LoneKind::M51 => (self.reg(0) & 0x12) == 0x12 || (self.reg(1) & 0x0C) == 0x0C,
+            LoneKind::M51Pal => (self.reg(0) & 0x10) != 0,
             LoneKind::M331 => (self.reg(2) & 0x04) != 0,
-            LoneKind::M354 | LoneKind::M354Wide => (self.reg(0) & 0x40) != 0,
+            LoneKind::M354 | LoneKind::M354Wide | LoneKind::M433 => (self.reg(0) & 0x40) != 0,
             LoneKind::M360 => (self.reg(0) & 0x10) != 0,
             LoneKind::M400 => (self.reg(2) & 0x20) != 0,
+            LoneKind::M418 => (self.reg(1) & 0x01) != 0,
             LoneKind::M452 => (self.reg(0) & 0x01) != 0,
             _ => self.reg(15) != 0,
         }

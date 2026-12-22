@@ -493,7 +493,12 @@ def _cart_crate_mappers():
             | _match_arm_mappers("board/counted.rt", "counted_kind")
             | _match_arm_mappers("board/autochr.rt", "autochr_kind")
             | _match_arm_mappers("board/mmc1multi.rt", "mmc1multi_kind")
-            | _match_arm_mappers("board/lone.rt", "lone_kind"))
+            | _match_arm_mappers("board/lone.rt", "lone_kind")
+            | _match_arm_mappers("board/multichip.rt", "multichip_kind")
+            | _match_arm_mappers("board/mmc3vram.rt", "mmc3vram_kind")
+            | _match_arm_mappers("board/mmc3chip.rt", "mmc3chip_kind")
+            | _match_arm_mappers("lib.rt", "build_vrc5")
+            | _match_arm_mappers("board/tilebank.rt", "tilebank_kind"))
 
 
 class TestSupportedMappers(unittest.TestCase):

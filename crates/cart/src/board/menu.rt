@@ -1,8 +1,9 @@
 //! More multicarts, and a few single games, with one latch at $8000-$FFFF: the address lines,
 //! the byte, or both, hold a 16 or 32 KiB PRG bank, an 8 KiB CHR bank and the mirroring.
 //!
-//! Each number's page is https://www.nesdev.org/wiki/INES_Mapper_NNN for 029, 063, 081, 174 and
-//! 235, and https://www.nesdev.org/wiki/NES_2.0_Mapper_NNN for 261, 265, 271, 285, 288, 299, 300,
+//! The pages of 214, 217, 277, 279 and 280 have no registers; the functions below link the boards'
+//! descriptions. Each number's page is https://www.nesdev.org/wiki/INES_Mapper_NNN for 029, 063, 081, 174, 214,
+//! 217 and 235, and https://www.nesdev.org/wiki/NES_2.0_Mapper_NNN for 261, 265, 271, 277, 279, 280, 285, 288, 299, 300,
 //! 338, 340, 341, 349, 375, 378, 379, 380, 381, 382, 385, 402, 409, 414, 429, 435, 438, 449, 453,
 //! 454, 481, 519 and 541.
 //!
@@ -64,13 +65,18 @@ pub enum MenuKind {
     M481,
     M519,
     M541,
+    M214,
+    M217,
+    M277,
+    M279,
+    M280,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Menu {
     pub kind: MenuKind,
     /// 0 and 1: the address lines last latched, low byte first. 2: the byte last latched.
-    /// 3: 381's half of the ROM, which the reset button changes. 7: what the solder pads or
+    /// 3: 381's half of the ROM, or 280's mode, which the reset button changes. 7: what the solder pads or
     /// switches say. The rest is unused.
     pub regs: [u8; 8],
 }
@@ -86,10 +92,16 @@ pub fn menu_kind(mapper: u16, nes2: bool, submapper: u8) -> Option<MenuKind>
         63 => if first { Some(MenuKind::M63Small) } else { Some(MenuKind::M63) },
         81 => Some(MenuKind::M81),
         174 => Some(MenuKind::M174),
+        214 => Some(MenuKind::M214),
+        217 => Some(MenuKind::M217),
         235 => Some(MenuKind::M235),
         261 => Some(MenuKind::M261),
-        265 => Some(MenuKind::M265),
+        // 128 is a second number: https://www.nesdev.org/wiki/INES_Mapper_128
+        128 | 265 => Some(MenuKind::M265),
         271 => Some(MenuKind::M271),
+        277 => Some(MenuKind::M277),
+        279 => Some(MenuKind::M279),
+        280 => Some(MenuKind::M280),
         285 => if first { Some(MenuKind::M285Jy) } else { Some(MenuKind::M285) },
         288 => Some(MenuKind::M288),
         299 => Some(MenuKind::M299),
@@ -156,12 +168,14 @@ fn modes(is_unrom: bool, wide: bool, bank: usize, upper: bool) -> usize
 
 impl Menu {
     /// UNPINNED: every latch starts at 0, which is what the pages say of most. 429 starts in
-    /// its second 32 KiB, except for submapper 2.
+    /// its second 32 KiB, except for submapper 2; and 277's holds bit 3 upside down, so that
+    /// clearing it leaves 8.
     pub fn new(kind: MenuKind) -> Menu
         ensures sem { result ≡ specs.menu_new kind }
     {
         let first = match kind {
             MenuKind::M429 | MenuKind::M429Single => 4,
+            MenuKind::M277 => 8,
             _ => 0,
         };
         Menu { kind, regs: [0, 0, first, 0, 0, 0, 0, 0] }
@@ -191,7 +205,7 @@ impl Menu {
 
     /// The console's reset. The pages of 235, 375, 380, 435 and 449 say that it clears the
     /// latch, and 381's that it changes the half; the others say nothing of it, and 174's that
-    /// a game stays.
+    /// a game stays. 280's clears the latch and changes the mode.
     pub fn reset(&mut self)
         ensures sem { self.new ≡ specs.menu_reset self.old }
     {
@@ -202,7 +216,45 @@ impl Menu {
                 self.regs[2] = 0;
             }
             MenuKind::M381 => self.regs[3] = self.byte(3) ^ 0x01,
+            MenuKind::M280 => {
+                self.regs[0] = 0;
+                self.regs[1] = 0;
+                self.regs[2] = 0;
+                self.regs[3] = self.byte(3) ^ 0x01;
+            }
             _ => {}
+        }
+    }
+
+    /// 279: 16 or 32 KiB by bit 6, but the last three banks have their own wiring, and four others
+    /// change places. http://krzysiobal.com/carts/?action=view&id=29
+    fn bank_279(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.menu_bank_279 self.now upper }
+    {
+        let named = self.reg(2) & 0x1F;
+        if named == 0x1D {
+            named
+        } else if named >= 0x1E {
+            choose(true, named, upper)
+        } else {
+            let bank = if (named & 0x1C) == 0x0C { named ^ 0x02 } else { named };
+            choose((self.reg(2) & 0x40) != 0, bank, upper)
+        }
+    }
+
+    /// 280: UNROM in a chip of its own, which comes last in the image, or a latch of the address,
+    /// whose A7 low fixes the upper half. https://forums.nesdev.org/viewtopic.php?p=211772#p211772
+    fn bank_280(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.menu_bank_280 self.now upper }
+    {
+        let lines = self.lines();
+        let bank = (lines >> 2) & 0x1F;
+        if (self.reg(3) & 0x01) == 0 {
+            unrom(0x20 | (self.reg(2) & 0x07), upper)
+        } else if upper && (lines & 0x80) == 0 {
+            bank & 0x10
+        } else {
+            choose((lines & 0x01) != 0, bank, upper)
         }
     }
 
@@ -214,6 +266,9 @@ impl Menu {
         match self.kind {
             MenuKind::M29 => if upper { 7 } else { (data >> 2) & 0x07 },
             MenuKind::M271 | MenuKind::M299 => choose(true, (data >> 3) & 0x06, upper),
+            // https://forums.nesdev.org/viewtopic.php?p=211420#p211420
+            MenuKind::M277 => modes((data & 0x08) == 0, (data & 0x01) == 0, data & 0x0F, upper),
+            MenuKind::M279 => self.bank_279(upper),
             // UNPINNED: the page gives the outer bank for the 16 KiB mode only; it is taken to
             // be the same lines in both.
             MenuKind::M285 => modes((data & 0x40) == 0, true, data & 0x1F, upper),
@@ -280,6 +335,7 @@ impl Menu {
                 let inner = if upper && (lines & 0x80) == 0 { 7 } else { data };
                 choose((lines & 0x01) != 0, outer | inner, upper)
             }
+            MenuKind::M280 => self.bank_280(upper),
             MenuKind::M340 => {
                 let outer = lines & 0x18;
                 if (lines & 0x20) != 0 { outer | (lines & 0x07) } else { unrom(outer | data, upper) }
@@ -365,6 +421,11 @@ impl Menu {
             }
             MenuKind::M261 => choose((lines & 0x40) != 0, ((lines >> 6) & 0x0E) | ((lines >> 5) & 0x01), upper),
             MenuKind::M288 => choose(true, (lines >> 2) & 0x06, upper),
+            // The pages of 214 and 217 have no registers. These lines are from
+            // https://forums.nesdev.org/viewtopic.php?p=294026#p294026 and, for 217, also from the
+            // board: http://krzysiobal.com/carts/?action=view&id=131
+            MenuKind::M214 => (lines >> 2) & 0x03,
+            MenuKind::M217 => choose(true, (lines >> 1) & 0x06, upper),
             MenuKind::M300 => (lines >> 2) & 0x07,
             MenuKind::M338 => lines & 0x0F,
             MenuKind::M341 => (lines >> 8) & 0x07,
@@ -407,7 +468,9 @@ impl Menu {
             MenuKind::M174 => (lines >> 1) & 0x07,
             MenuKind::M261 | MenuKind::M338 => lines & 0x0F,
             MenuKind::M271 => data & 0x0F,
-            MenuKind::M288 => lines & 0x07,
+            MenuKind::M279 => data & 0x1F,
+            MenuKind::M214 => (lines >> 2) & 0x03,
+            MenuKind::M217 | MenuKind::M288 => lines & 0x07,
             MenuKind::M299 => ((data >> 2) & 0x0C) | (data & 0x03),
             MenuKind::M300 => (lines >> 2) & 0x07,
             MenuKind::M341 => (lines >> 8) & 0x07,
@@ -430,9 +493,15 @@ impl Menu {
             MenuKind::M63 | MenuKind::M63Small | MenuKind::M174 | MenuKind::M300 => (lines & 0x01) != 0,
             MenuKind::M385 | MenuKind::M414 => (lines & 0x01) != 0,
             MenuKind::M541 => (lines & 0x01) == 0,
-            MenuKind::M235 => (lines & 0x2000) == 0,
+            // The page's table has this bit the other way round from its note on the 74'153, which puts PPU A10
+            // before PPU A11, as it puts CPU A14 before the bit for a clear A12. UNPINNED: that the note is right.
+            MenuKind::M235 => (lines & 0x2000) != 0,
             MenuKind::M261 | MenuKind::M382 => (lines & 0x10) != 0,
             MenuKind::M271 => (data & 0x20) == 0,
+            MenuKind::M277 => (data & 0x10) != 0,
+            // The last two banks are vertical, and the one before them horizontal, whatever bit 5 is.
+            MenuKind::M279 => (data & 0x1F) == 0x1D || ((data & 0x20) == 0 && (data & 0x1E) != 0x1E),
+            MenuKind::M280 => (self.reg(3) & 0x01) != 0 && (lines & 0x02) != 0,
             MenuKind::M285 => (data & 0x20) != 0,
             MenuKind::M285Jy => (data & 0x08) != 0,
             MenuKind::M288 => (lines & 0x20) != 0,
@@ -480,7 +549,7 @@ impl Menu {
         ensures sem { result ≡ specs.menu_arrangement self.now header }
     {
         match self.kind {
-            MenuKind::M29 | MenuKind::M81 | MenuKind::M379 | MenuKind::M381 | MenuKind::M409 | MenuKind::M429
+            MenuKind::M29 | MenuKind::M81 | MenuKind::M214 | MenuKind::M217 | MenuKind::M379 | MenuKind::M381 | MenuKind::M409 | MenuKind::M429
             | MenuKind::M429Conflict | MenuKind::M481 => match header {
                 Mirroring::Horizontal => Arrangement::Horizontal,
                 Mirroring::Vertical => Arrangement::Vertical,
@@ -507,6 +576,7 @@ impl Menu {
             MenuKind::M63 => (lines & 0x400) != 0,
             MenuKind::M63Small => (lines & 0x200) != 0,
             MenuKind::M375 | MenuKind::M380 | MenuKind::M380Uorom => (lines & 0x80) != 0,
+            MenuKind::M280 => (self.reg(3) & 0x01) != 0 && (lines & 0x80) != 0,
             MenuKind::M402 => (lines & 0x400) == 0,
             MenuKind::M435 => (lines & 0x800) != 0,
             _ => false,

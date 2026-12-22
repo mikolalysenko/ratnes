@@ -4,7 +4,10 @@
 //! The MMC3 itself is `mmc3.rt`; `mmc3x_write.rt` has the registers around it.
 //! https://www.nesdev.org/wiki/MMC3 and, by mapper number,
 //! https://www.nesdev.org/wiki/INES_Mapper_037, 044, 045, 047, 049, 052, 074, 114, 115, 119,
-//! 123, 187, 189, 191, 192, 194, 196, 197, 205, 245, 250, 254 and NES_2.0_Mapper_262.
+//! 123, 131, 187, 189, 191, 192, 194, 196, 197, 205, 245, 250, 251, 254 and NES_2.0_Mapper_262,
+//! 367, 410, 472, 473. The registers of the last two are described at
+//! http://krzysiobal.com/carts/?action=view&id=494 and
+//! https://forums.nesdev.org/viewtopic.php?p=288190#p288190
 #![dialect(Rust)]
 
 use super::mmc3::{Mmc3, Mmc3Revision};
@@ -53,6 +56,12 @@ pub enum Mmc3xKind {
     M250,
     M254,
     M262,
+    /// 205 with its register on the address lines.
+    M367,
+    /// 45 with CHR RAM in place of a line to the ROMs.
+    M410,
+    M472,
+    M473,
 }
 
 /// UNPINNED: registers are undefined at power-on on hardware where the wiki gives no value.
@@ -60,7 +69,8 @@ pub enum Mmc3xKind {
 pub struct Mmc3x {
     pub kind: Mmc3xKind,
     pub mmc3: Mmc3,
-    /// The registers around the MMC3: 0 to 3 as the board numbers them, 4 a count or a flag.
+    /// The registers around the MMC3: 0 to 3 as the board numbers them, 4 a count or a flag. 473
+    /// has in 4 and 5 the two highest bits of the MMC3's PRG registers.
     pub regs: [u8; 8],
 }
 
@@ -123,7 +133,9 @@ pub fn mmc3x_kind(mapper: u16, nes2: bool, submapper: u8, chr_len: usize) -> Opt
     match mapper {
         37 => Some(Mmc3xKind::M37),
         44 => Some(Mmc3xKind::M44),
-        45 => Some(Mmc3xKind::M45),
+        // 251 and 131 are second numbers: https://www.nesdev.org/wiki/INES_Mapper_251 and
+        // https://www.nesdev.org/wiki/INES_Mapper_131
+        45 | 251 => Some(Mmc3xKind::M45),
         47 => Some(Mmc3xKind::M47),
         49 => Some(Mmc3xKind::M49),
         52 => Some(kind_of_52(sub)),
@@ -134,7 +146,11 @@ pub fn mmc3x_kind(mapper: u16, nes2: bool, submapper: u8, chr_len: usize) -> Opt
         189 => Some(Mmc3xKind::M189),
         196 => Some(kind_of_196(sub)),
         197 => Some(kind_of_197(sub)),
-        205 => Some(Mmc3xKind::M205),
+        131 | 205 => Some(Mmc3xKind::M205),
+        367 => Some(Mmc3xKind::M367),
+        410 => Some(Mmc3xKind::M410),
+        472 => Some(Mmc3xKind::M472),
+        473 => Some(Mmc3xKind::M473),
         250 => Some(Mmc3xKind::M250),
         254 => Some(Mmc3xKind::M254),
         _ => kind_with_chr_ram(mapper, if nes2 { submapper == 1 } else { chr_len > 131072 }),
@@ -164,7 +180,7 @@ impl Mmc3x {
         };
         // 45: all of CHR within reach until a program says otherwise. UNPINNED.
         let mask = match kind {
-            Mmc3xKind::M45 => 0x0F,
+            Mmc3xKind::M45 | Mmc3xKind::M410 => 0x0F,
             _ => 0,
         };
         Mmc3x { kind, mmc3: Mmc3::with_revision(revision), regs: [0, 0, mask, 0, 0, 0, 0, 0] }
@@ -172,14 +188,15 @@ impl Mmc3x {
 
     /// The console's reset. 37 hears it from the lockout chip, which a Famicom or a top-loading
     /// NES lacks; 45 and 52 notice it on any console. The MMC3 itself has no reset. For 44 the
-    /// wiki only asks "and possibly reset?": UNPINNED, left alone.
+    /// wiki only asks "and possibly reset?": UNPINNED, left alone; so is 473. UNPINNED: that 472
+    /// goes back to its menu, as 52 does.
     pub fn reset(&mut self, lockout: bool)
         ensures sem { self.new ≡ specs.mmc3x_reset self.old lockout }
     {
         match self.kind {
             Mmc3xKind::M37 => if lockout { self.regs[0] = 0; },
-            Mmc3xKind::M45 => self.regs = [0, 0, 0x0F, 0, 0, 0, 0, 0],
-            Mmc3xKind::M52 | Mmc3xKind::M52Ram | Mmc3xKind::M52Wide => self.regs[0] = 0,
+            Mmc3xKind::M45 | Mmc3xKind::M410 => self.regs = [0, 0, 0x0F, 0, 0, 0, 0, 0],
+            Mmc3xKind::M52 | Mmc3xKind::M52Ram | Mmc3xKind::M52Wide | Mmc3xKind::M472 => self.regs[0] = 0,
             _ => {}
         }
     }
@@ -201,6 +218,7 @@ impl Mmc3x {
 
     /// The page the MMC3 puts on its own lines, whose last two are 62 and 63 whatever the ROM.
     fn own_page(&self, slot: usize) -> usize
+        ensures small { result < 256 }
         ensures sem { result ≡ specs.mmc3x_own_page self.now slot }
     {
         let swapped = (self.mmc3.bank_select & 0x40) != 0;
@@ -223,13 +241,15 @@ impl Mmc3x {
         match self.kind {
             Mmc3xKind::M37 => if (outer & 0x04) != 0 && (outer & 0x03) != 3 { 0x0F } else { 0x07 },
             Mmc3xKind::M44 => if outer >= 6 { 0x1F } else { 0x0F },
-            Mmc3xKind::M45 => (self.reg(3) & 0x3F) ^ 0x3F,
+            Mmc3xKind::M45 | Mmc3xKind::M410 => (self.reg(3) & 0x3F) ^ 0x3F,
             Mmc3xKind::M47 | Mmc3xKind::M49 => 0x0F,
             Mmc3xKind::M52 | Mmc3xKind::M52Ram | Mmc3xKind::M52Wide | Mmc3xKind::M197Outer => {
                 if (outer & 0x08) != 0 { 0x0F } else { 0x1F }
             }
             Mmc3xKind::M115 => 0x1F,
-            Mmc3xKind::M205 => if (outer & 0x02) != 0 { 0x0F } else { 0x1F },
+            Mmc3xKind::M205 | Mmc3xKind::M367 => if (outer & 0x02) != 0 { 0x0F } else { 0x1F },
+            // Bit 1 takes PRG A18 from the register, bit 4 A17.
+            Mmc3xKind::M472 => 0x3F - ((outer & 0x02) << 4) - (outer & 0x10),
             _ => 0x3F,
         }
     }
@@ -243,19 +263,57 @@ impl Mmc3x {
         match self.kind {
             Mmc3xKind::M37 => (outer & 0x04) * 4 + (if (outer & 0x03) == 3 { 8 } else { 0 }),
             Mmc3xKind::M44 => if outer >= 6 { 0x60 } else { outer * 16 },
-            Mmc3xKind::M45 => self.reg(1) + (self.reg(2) & 0xC0) * 4,
+            Mmc3xKind::M45 | Mmc3xKind::M410 => self.reg(1) + (self.reg(2) & 0xC0) * 4,
             Mmc3xKind::M47 => (outer & 0x01) * 16,
             Mmc3xKind::M49 => (outer >> 6) * 16,
             Mmc3xKind::M52 | Mmc3xKind::M52Ram | Mmc3xKind::M52Wide => (outer & 0x06) * 16 + low,
             Mmc3xKind::M197Outer => low,
             Mmc3xKind::M115 => (outer & 0x40) >> 1,
-            Mmc3xKind::M205 => (outer & 0x03) * 16,
+            Mmc3xKind::M205 | Mmc3xKind::M367 => (outer & 0x03) * 16,
+            Mmc3xKind::M472 => self.prg_or_472(),
             // The chip's CHR A11 is PRG A19. The game sets the banks of both halves alike.
             Mmc3xKind::M245 => {
                 let bank = if (self.mmc3.bank_select & 0x80) != 0 { self.mmc3.bank(2) } else { self.mmc3.bank(0) };
                 (bank & 0x02) * 32
             }
             _ => 0,
+        }
+    }
+
+    fn prg_or_472(&self) -> usize
+        ensures sem { result ≡ specs.mmc3x_prg_or_472 self.now }
+    {
+        let outer = self.reg(0);
+        let a18 = if (outer & 0x02) != 0 { (outer & 0x04) * 8 } else { 0 };
+        let a17 = if (outer & 0x10) != 0 { (outer & 0x40) >> 2 } else { 0 };
+        a18 + a17
+    }
+
+    /// 473's page. Until bit 5 of its first register is set, it is page 63 everywhere; without bit
+    /// 7, it is one page four times; else the MMC3 has 16 KiB to 2 MiB. UNPINNED: that its last
+    /// pages are 254 and 255 of 2 MiB.
+    fn page_473(&self, slot: usize) -> usize
+        ensures sem { result ≡ specs.mmc3x_page_473 self.now slot }
+    {
+        let outer = self.reg(0);
+        let base = self.reg(1) + ((self.reg(2) & 0x0F) << 8);
+        if (outer & 0x20) == 0 {
+            0x3F
+        } else if (outer & 0x80) == 0 {
+            base
+        } else {
+            let swapped = (self.mmc3.bank_select & 0x40) != 0;
+            let own = if slot == 3 {
+                0xFF
+            } else if slot == 1 {
+                self.own_page(slot) + self.reg(5)
+            } else if (slot == 2) == swapped {
+                self.own_page(slot) + self.reg(4)
+            } else {
+                0xFE
+            };
+            let mask = 0xFF >> (7 - (outer & 0x07));
+            (own & mask) | (base & (0xFFF ^ mask))
         }
     }
 
@@ -319,6 +377,7 @@ impl Mmc3x {
             match self.kind {
                 // PRG A14 and A15 of the upper half are the register's.
                 Mmc3xKind::M191Outer => if slot >= 2 { (page & 0x39) + (self.reg(0) & 0x03) * 2 } else { page },
+                Mmc3xKind::M473 => self.page_473(slot),
                 _ => page,
             }
         }
@@ -345,13 +404,14 @@ impl Mmc3x {
         match self.kind {
             Mmc3xKind::M37 | Mmc3xKind::M47 | Mmc3xKind::M49 | Mmc3xKind::M191 | Mmc3xKind::M191Outer => 0x7F,
             Mmc3xKind::M44 => if outer >= 6 { 0xFF } else { 0x7F },
-            Mmc3xKind::M45 => {
+            Mmc3xKind::M45 | Mmc3xKind::M410 => {
                 let count = self.reg(2) & 0x0F;
                 if count >= 8 { 0xFF >> (15 - count) } else { 0 }
             }
             Mmc3xKind::M52 | Mmc3xKind::M52Ram | Mmc3xKind::M52Wide => if (outer & 0x40) != 0 { 0x7F } else { 0xFF },
             Mmc3xKind::M119 => 0x3F,
-            Mmc3xKind::M205 => if (outer & 0x02) != 0 { 0x7F } else { 0xFF },
+            Mmc3xKind::M205 | Mmc3xKind::M367 => if (outer & 0x02) != 0 { 0x7F } else { 0xFF },
+            Mmc3xKind::M472 => if (outer & 0x20) != 0 { 0x7F } else { 0xFF },
             _ => 0xFF,
         }
     }
@@ -364,7 +424,7 @@ impl Mmc3x {
         match self.kind {
             Mmc3xKind::M37 => (outer & 0x04) * 32,
             Mmc3xKind::M44 => if outer >= 6 { 0x300 } else { outer * 128 },
-            Mmc3xKind::M45 => outer | ((self.reg(2) & 0xF0) * 16),
+            Mmc3xKind::M45 | Mmc3xKind::M410 => outer | ((self.reg(2) & 0xF0) * 16),
             Mmc3xKind::M47 => (outer & 0x01) * 128,
             Mmc3xKind::M49 => (outer >> 6) * 128,
             Mmc3xKind::M52 | Mmc3xKind::M52Ram => low + (outer & 0x20) * 8 + (outer & 0x04) * 128,
@@ -373,8 +433,9 @@ impl Mmc3x {
             // The half of CHR ROM is PPU A12.
             Mmc3xKind::M187 => ((addr & 0x1000) >> 4) as usize,
             Mmc3xKind::M191Outer => if (outer & 0x03) == 3 { 0 } else { 0x80 },
-            Mmc3xKind::M205 => (outer & 0x03) * 128,
+            Mmc3xKind::M205 | Mmc3xKind::M367 => (outer & 0x03) * 128,
             Mmc3xKind::M262 => self.chr_or_262(((addr as usize) >> 11) & 0x03),
+            Mmc3xKind::M472 => (outer & 0x08) * 32 + (if (outer & 0x20) != 0 { outer & 0x80 } else { 0 }),
             _ => 0,
         }
     }
@@ -410,6 +471,8 @@ impl Mmc3x {
             Mmc3xKind::M192 => page >= 8 && page < 12,
             Mmc3xKind::M194 => page < 2,
             Mmc3xKind::M262 => (outer & 0x40) != 0,
+            // The line that is PRG A21 and CHR A20 on 45.
+            Mmc3xKind::M410 => (self.reg(2) & 0x40) != 0,
             Mmc3xKind::M245 => true,
             _ => false,
         }
@@ -420,7 +483,8 @@ impl Mmc3x {
         ensures sem { result ≡ specs.mmc3x_plain_chr_ram self.now }
     {
         match self.kind {
-            Mmc3xKind::M52Ram | Mmc3xKind::M52Wide | Mmc3xKind::M245 | Mmc3xKind::M262 => true,
+            Mmc3xKind::M52Ram | Mmc3xKind::M52Wide | Mmc3xKind::M245 | Mmc3xKind::M262
+            | Mmc3xKind::M410 => true,
             _ => false,
         }
     }
@@ -433,6 +497,14 @@ impl Mmc3x {
         match self.kind {
             Mmc3xKind::M197 | Mmc3xKind::M197High | Mmc3xKind::M197Split | Mmc3xKind::M197Outer => {
                 page * 2 + (((addr as usize) >> 10) & 0x01)
+            }
+            // 8 KiB without the MMC3.
+            Mmc3xKind::M473 => {
+                if (self.reg(0) & 0x80) == 0 {
+                    (self.reg(3) & 0x1F) * 8 + (((addr as usize) >> 10) & 0x07)
+                } else {
+                    page
+                }
             }
             _ => (page & self.chr_and()) | self.chr_or(addr),
         }
@@ -478,7 +550,8 @@ impl Mmc3x {
             Mmc3xKind::M37 | Mmc3xKind::M44 | Mmc3xKind::M45 | Mmc3xKind::M47 | Mmc3xKind::M49 => false,
             Mmc3xKind::M114 | Mmc3xKind::M114Other | Mmc3xKind::M115 => false,
             Mmc3xKind::M189 | Mmc3xKind::M196 | Mmc3xKind::M196Bank => false,
-            Mmc3xKind::M197Outer | Mmc3xKind::M205 => false,
+            Mmc3xKind::M197Outer | Mmc3xKind::M205 | Mmc3xKind::M367 | Mmc3xKind::M410 => false,
+            Mmc3xKind::M472 => false,
             _ => true,
         }
     }

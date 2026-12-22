@@ -4,8 +4,10 @@
 //! |---|---|
 //! | 83, 264 | 0: $8000; 1: $8100, the mode; 2 to 5: $8300-$8303; 6: $8318, what the counter counts; 8 to 11: $5100-$5103 |
 //! | 91 | 0, 1: PRG banks; 2: the lowest address bits of the last write to $8000-$9FFF; 14: the mirroring, which submapper 1 can change |
+//! | 104 | 0: the game, and bit 3 its lock; 1: the PRG bank |
 //! | 117 | 0 to 2: PRG banks; 3: $D000; 4: $E000; 5: $C001, what the counter starts from |
 //! | 168 | 0: the banks; 1: whether the RAM is no longer protected; 2: whether the counter is held |
+//! | 328 | nothing |
 //! | 359, 540 | 0 to 3: PRG banks; 4 to 7: $9000-$9003; 8: $C002 |
 //! | 471 | 0: the bank |
 //! | 526 | 0 to 3: PRG banks |
@@ -19,6 +21,11 @@ const PRG_8K: usize = 8192;
 /// PPU A12 low for this many CPU cycles counts as the end of a scanline's fetches: the MMC3's
 /// filter. https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
 const LOW_ENOUGH: u8 = 4;
+
+/// 104's capacitor holds its registers at 0 after power-on, in units of 65,536 CPU cycles. The page
+/// saw them held in cycle 101,077, and the menu needs that. UNPINNED: for how long after it.
+/// https://www.nesdev.org/wiki/INES_Mapper_104
+const HELD: u8 = 2;
 
 impl Counted {
     fn is_cony(&self) -> bool
@@ -91,10 +98,33 @@ impl Counted {
         }
     }
 
+    /// 328's program sums up 128 bytes at two places again and again until the sum changes: bits 0, 2
+    /// and 3 of those bytes read now one way, now the other. Which way is noise on the hardware, so
+    /// that no choice of bits here is wrong; these change with every cycle.
+    /// UNPINNED: that the bytes are the EPROM's, and so are also at $8E80 and $BE80.
+    fn weak(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.counted_weak self.now addr }
+    {
+        let quarter = (addr >> 12) & 0x03;
+        match self.kind {
+            CountedKind::M328 => (addr & 0x0F80) == 0x0E80 && (quarter == 0 || quarter == 3),
+            _ => false,
+        }
+    }
+
+    fn noise(&self, addr: u16) -> u8
+        ensures sem { result ≡ specs.counted_noise self.now addr }
+    {
+        let mixed = (self.count ^ (self.count >> 5)) ^ addr;
+        0xF2 + (mixed & 0x000D) as u8
+    }
+
     pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
         ensures sem { result ≡ specs.counted_cpu_read self.now prg.now prg_ram.now addr }
     {
-        if addr >= 0x8000 {
+        if addr >= 0x8000 && self.weak(addr) {
+            Some(self.noise(addr))
+        } else if addr >= 0x8000 {
             self.read_rom(prg, self.prg_page(((addr as usize) >> 13) & 0x03), addr)
         } else if addr >= 0x6000 {
             self.read_low(prg, prg_ram, addr)
@@ -360,6 +390,18 @@ impl Counted {
         }
     }
 
+    fn write_104(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.counted_write_104 self.old addr «data» }
+    {
+        if self.step >= HELD {
+            if addr >= 0xC000 {
+                self.regs[1] = data & 0x0F;
+            } else if addr >= 0x8000 && !self.has(0, 0x08) {
+                self.regs[0] = data & 0x0F;
+            }
+        }
+    }
+
     fn write_regs(&mut self, addr: u16, data: u8)
         ensures sem { self.new ≡ specs.counted_cpu_write_board self.old addr «data» }
     {
@@ -374,6 +416,8 @@ impl Counted {
                 self.line = false;
             },
             CountedKind::M526 => self.write_526(addr, data),
+            CountedKind::M104 => self.write_104(addr, data),
+            CountedKind::M328 => {}
         }
     }
 
@@ -447,6 +491,18 @@ impl Counted {
         self.count = self.count.wrapping_add(1) & mask;
     }
 
+    /// 104: until the registers are free.
+    fn step_104(&mut self)
+        ensures sem { self.new ≡ specs.counted_step_104 self.old }
+    {
+        if self.step < HELD {
+            self.count = self.count.wrapping_add(1);
+            if self.count == 0 {
+                self.step = self.step + 1;
+            }
+        }
+    }
+
     pub fn cpu_clock(&mut self)
         ensures sem { self.new ≡ specs.counted_cpu_clock self.old }
     {
@@ -457,6 +513,8 @@ impl Counted {
             CountedKind::M168 => if self.byte(2) == 0 { self.step_up(0x0FFF); },
             CountedKind::M359 | CountedKind::M540 => if !self.has(8, 0x02) { self.step_down(); },
             CountedKind::M526 => self.step_up(0x1FFF),
+            CountedKind::M104 => self.step_104(),
+            CountedKind::M328 => self.step_up(0xFFFF),
             _ => {}
         }
     }

@@ -453,6 +453,7 @@ mmc3_with_revision revision =
         Mmc3Revision.SharpB ↦ true
         | Mmc3Revision.Alt ↦ true
         | Mmc3Revision.Mmc6 ↦ false
+        | Mmc3Revision.McAcc ↦ true
     ] in
     record {
         bank_select = 0;
@@ -479,6 +480,15 @@ mmc3_is_mmc6 b = elim b.revision [
     Mmc3Revision.SharpB ↦ false
     | Mmc3Revision.Alt ↦ false
     | Mmc3Revision.Mmc6 ↦ true
+    | Mmc3Revision.McAcc ↦ false
+]
+
+abbrev pub mmc3_is_mcacc : Mmc3 → Bool
+mmc3_is_mcacc b = elim b.revision [
+    Mmc3Revision.SharpB ↦ false
+    | Mmc3Revision.Alt ↦ false
+    | Mmc3Revision.Mmc6 ↦ false
+    | Mmc3Revision.McAcc ↦ true
 ]
 
 abbrev pub mmc3_arrangement : Mmc3 → Arrangement
@@ -487,13 +497,16 @@ mmc3_arrangement b = cond b.mirror_horizontal Arrangement.Horizontal Arrangement
 abbrev pub mmc3_irq : Mmc3 → Bool
 mmc3_irq b = b.irq_pending
 
-abbrev pub mmc3_cpu_clock : Mmc3 → Mmc3
+-- What moves an MMC3 is `unfoldable`, not `abbrev`: a dozen boards have one inside, and every proof
+-- about the console would otherwise open all of them. A proof that needs the inside names it with
+-- `unfolding`; `mmc3_ppu_addr_keeps` of `proofs/Lib.antt` says what an address leaves alone.
+unfoldable pub mmc3_cpu_clock : Mmc3 → Mmc3
 mmc3_cpu_clock b =
-    cond (not b.a12_last && ltb b.a12_low_cycles 8)
+    cond (not (mmc3_is_mcacc b) && not b.a12_last && ltb b.a12_low_cycles 8)
         (record b { a12_low_cycles = b.a12_low_cycles + 1 })
         b
 
-abbrev pub mmc3_clock_irq : Mmc3 → Mmc3
+unfoldable pub mmc3_clock_irq : Mmc3 → Mmc3
 mmc3_clock_irq b =
     let was_zero = eqb b.irq_counter 0 in
     let reloaded = b.irq_reload in
@@ -503,6 +516,7 @@ mmc3_clock_irq b =
         Mmc3Revision.SharpB ↦ eqb next_counter 0
         | Mmc3Revision.Alt ↦ eqb next_counter 0 && (not was_zero || reloaded)
         | Mmc3Revision.Mmc6 ↦ eqb next_counter 0
+        | Mmc3Revision.McAcc ↦ eqb next_counter 0
     ] in
     let next_pending = cond (fire && b.irq_enabled) true b.irq_pending in
     record b {
@@ -511,14 +525,26 @@ mmc3_clock_irq b =
         irq_pending = next_pending;
     }
 
-abbrev pub mmc3_ppu_addr : Mmc3 → (addr : ℕ) → Mmc3
-mmc3_ppu_addr b addr =
-    let a12 = not (eqb (bit_and addr 4096) 0) in
+unfoldable pub mmc3_watch_rise : Mmc3 → (a12 : Bool) → Mmc3
+mmc3_watch_rise b a12 =
     let clocked = cond (a12 && not b.a12_last && leb 4 b.a12_low_cycles)
         (mmc3_clock_irq b)
         b in
-    let low_cycles = cond a12 0 clocked.a12_low_cycles in
-    record clocked { a12_low_cycles = low_cycles; a12_last = a12 }
+    cond a12 (record clocked { a12_low_cycles = 0 }) clocked
+
+-- The MC-ACC: the end of a pulse, the first of eight.
+unfoldable pub mmc3_watch_pulse : Mmc3 → (a12 : Bool) → Mmc3
+mmc3_watch_pulse b a12 =
+    cond (b.a12_last && not a12)
+        (let clocked = cond (eqb b.a12_low_cycles 0) (mmc3_clock_irq b) b in
+         record clocked { a12_low_cycles = bit_and (clocked.a12_low_cycles + 1) 7 })
+        b
+
+unfoldable pub mmc3_ppu_addr : Mmc3 → (addr : ℕ) → Mmc3
+mmc3_ppu_addr b addr =
+    let a12 = not (eqb (bit_and addr 4096) 0) in
+    let watched = cond (mmc3_is_mcacc b) (mmc3_watch_pulse b a12) (mmc3_watch_rise b a12) in
+    record watched { a12_last = a12 }
 
 -- The bank register `index`, 0 to 7.
 abbrev pub mmc3_reg : Mmc3 → (index : ℕ) → ℕ
@@ -564,7 +590,7 @@ mmc3_cpu_read b prg prg_ram addr =
                     None))
             None)
 
-abbrev pub mmc3_cpu_write_board : Mmc3 → (addr byte : ℕ) → Mmc3
+unfoldable pub mmc3_cpu_write_board : Mmc3 → (addr byte : ℕ) → Mmc3
 mmc3_cpu_write_board b addr byte =
     cond (leb 32768 addr)
         (let reg = bit_and addr 57345 in
@@ -591,7 +617,10 @@ mmc3_cpu_write_board b addr byte =
                                  prg_ram_write_protect = not (eqb (bit_and byte 64) 0);
                              }))
                          (cond (eqb reg 49152) (record b { irq_latch = byte })
-                             (cond (eqb reg 49153) (record b { irq_counter = 0; irq_reload = true })
+                             (cond (eqb reg 49153)
+                                 (cond (mmc3_is_mcacc b)
+                                     (record b { irq_counter = 0; irq_reload = true; a12_low_cycles = 0 })
+                                     (record b { irq_counter = 0; irq_reload = true }))
                                  (cond (eqb reg 57344) (record b { irq_enabled = false; irq_pending = false })
                                      (record b { irq_enabled = true }))))))))
         b
@@ -918,7 +947,8 @@ camerica_cpu_write_ram _ prg_ram addr byte =
 
 abbrev pub vrc24_select_variant : (mapper : ℕ) → Bool → (submapper : ℕ) → Vrc24Variant
 vrc24_select_variant mapper nes2 submapper =
-    cond (eqb mapper 22)
+    cond (eqb mapper 27) Vrc24Variant.Vrc4f
+    (cond (eqb mapper 22)
         Vrc24Variant.Vrc2a
         (cond (eqb mapper 21)
             (cond (nes2 && eqb submapper 1) Vrc24Variant.Vrc4a
@@ -929,7 +959,7 @@ vrc24_select_variant mapper nes2 submapper =
                         (cond (nes2 && eqb submapper 3) Vrc24Variant.Vrc2b Vrc24Variant.M23Compat)))
                 (cond (nes2 && eqb submapper 1) Vrc24Variant.Vrc4b
                     (cond (nes2 && eqb submapper 2) Vrc24Variant.Vrc4d
-                        (cond (nes2 && eqb submapper 3) Vrc24Variant.Vrc2c Vrc24Variant.M25Compat)))))
+                        (cond (nes2 && eqb submapper 3) Vrc24Variant.Vrc2c Vrc24Variant.M25Compat))))))
 
 abbrev pub vrc24_new : (mapper : ℕ) → Bool → (submapper : ℕ) → Vrc24
 vrc24_new mapper nes2 submapper = record {
@@ -2271,7 +2301,7 @@ paged_kind mapper nes2 submapper battery =
     (cond (eqb mapper 65) (Some PagedKind.M65)
     (cond (eqb mapper 67) (Some PagedKind.M67)
     (cond (eqb mapper 73) (Some PagedKind.M73)
-    (cond (eqb mapper 75) (Some PagedKind.M75)
+    (cond (eqb mapper 75 || eqb mapper 151) (Some PagedKind.M75)
     (cond (eqb mapper 76) (Some PagedKind.M76)
     (cond (eqb mapper 80) (Some PagedKind.M80)
     (cond (eqb mapper 82) (Some PagedKind.M82)
@@ -2280,10 +2310,10 @@ paged_kind mapper nes2 submapper battery =
     (cond (eqb mapper 112) (Some PagedKind.M112)
     (cond (eqb mapper 132) (Some PagedKind.M132)
     (cond (eqb mapper 136) (Some PagedKind.M136)
-    (cond (eqb mapper 137) (Some PagedKind.M137)
+    (cond (eqb mapper 109 || eqb mapper 137) (Some PagedKind.M137)
     (cond (eqb mapper 138) (Some PagedKind.M138)
     (cond (eqb mapper 139) (Some PagedKind.M139)
-    (cond (eqb mapper 141) (Some PagedKind.M141)
+    (cond (eqb mapper 135 || eqb mapper 141) (Some PagedKind.M141)
     (cond (eqb mapper 147) (Some PagedKind.M147)
     (cond (eqb mapper 150) (Some PagedKind.M150)
     (cond (eqb mapper 154) (Some PagedKind.M154)
@@ -2300,10 +2330,11 @@ paged_kind mapper nes2 submapper battery =
             (Some PagedKind.N340))
     (cond (eqb mapper 110 || eqb mapper 243) (Some PagedKind.M243)
     (cond (eqb mapper 246) (Some PagedKind.M246)
+    (cond (eqb mapper 365) (Some PagedKind.M365)
     (cond (eqb mapper 552) (Some PagedKind.M552)
     (cond (eqb mapper 64) (Some PagedKind.M64)
     (cond (eqb mapper 158) (Some PagedKind.M158)
-    None))))))))))))))))))))))))))))))))))))
+    None)))))))))))))))))))))))))))))))))))))
 
 -- RAMBO-1's state at power-on, as measured (`paged_rambo.rt` names the findings).
 abbrev pub paged_new_rambo : PagedKind → Paged
@@ -2327,6 +2358,7 @@ paged_new_plain kind = record {
     regs = elim kind [
         PagedKind.M65 ↦ [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0 ]
         | PagedKind.M246 ↦ [ 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+        | PagedKind.M365 ↦ [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0 ]
         | _ ↦ [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
     ];
     irq_ctl = 0;
@@ -2432,6 +2464,7 @@ paged_prg_page b len slot =
         | PagedKind.M190 ↦ paged_pick slot (bit_and b.sel 15 * 2) (bit_and b.sel 15 * 2 + 1) 0 1
         | PagedKind.M193 ↦ paged_pick slot (bit_and (paged_reg b 3) 15) (cond (ltb last 2) 0 (last - 2)) second last
         | PagedKind.M246 ↦ bit_and (paged_reg b slot) 63
+        | PagedKind.M365 ↦ paged_pick slot r8 r9 r10 (bit_or (paged_reg b 11) 1)
         | PagedKind.M64 ↦ rambo
         | PagedKind.M158 ↦ rambo
         | _ ↦ paged_prg_32k b * 4 + slot
@@ -2541,6 +2574,7 @@ paged_chr_page b slot =
         | PagedKind.N340 ↦ paged_reg b slot
         | PagedKind.M18 ↦ paged_reg b slot
         | PagedKind.M65 ↦ paged_reg b slot
+        | PagedKind.M365 ↦ paged_reg b slot
         | PagedKind.M32 ↦ paged_reg b slot
         | PagedKind.M32Single ↦ paged_reg b slot
         | PagedKind.M137 ↦ paged_chr_137 b slot
@@ -2989,6 +3023,14 @@ paged_write_190 b addr byte =
     (cond (eqb at 49152) (record b { sel = bit_or (bit_and byte 7) 8 })
     b))
 
+-- 365: registers 8 to 11 are the PRG banks, 0 to 7 the CHR banks.
+abbrev pub paged_write_365 : Paged → (addr byte : ℕ) → Paged
+paged_write_365 b addr byte =
+    let at = bit_and addr 57344 in
+    cond (eqb at 32768) (paged_set b (8 + bit_and addr 3) byte)
+    (cond (eqb at 40960) (paged_set b (bit_and addr 7) byte)
+    b)
+
 -- The CPU's A7 does not reach the X1-005.
 abbrev pub paged_write_x1_005 : Paged → (addr byte : ℕ) → Paged
 paged_write_x1_005 b addr byte =
@@ -3084,6 +3126,7 @@ paged_write_high b addr byte =
         | PagedKind.M112 ↦ paged_write_112 b addr byte
         | PagedKind.M156 ↦ paged_write_156 b addr byte
         | PagedKind.M190 ↦ paged_write_190 b addr byte
+        | PagedKind.M365 ↦ paged_write_365 b addr byte
         | PagedKind.M64 ↦ paged_write_rambo b addr byte
         | PagedKind.M158 ↦ paged_write_rambo b addr byte
         | _ ↦ paged_write_108 b addr byte

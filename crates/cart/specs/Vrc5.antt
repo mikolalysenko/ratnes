@@ -1,0 +1,192 @@
+-- Register semantics of Konami's Q-Ta adapter with its VRC5.
+-- Source: https://www.nesdev.org/wiki/NES_2.0_Mapper_547
+--
+-- `regs` are the registers 53248 to 57088 ($D000 to $DF00) as last written, by A8 to A11.
+-- `vram` is QTRAM, the bank bytes that go with the console's nametables.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from Rattle.cart.specs.Addressing use
+    bank_offset, ciram_index, last_bank, read_chr, read_prg_ram, write_chr, write_prg_ram
+from Rattle.cart.specs.Boards use mmc5_vram_byte
+from Rattle.cart.types use board-Arrangement as Arrangement, board-vrc5-Vrc5 as Vrc5
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, cond, eqb, false, leb, length, ltb, not, true,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌∷◌
+from native.List use get_elem?, get_or, set
+
+abbrev pub vrc5_new : Vrc5
+vrc5_new = record {
+    regs = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ];
+    irq_count = 0;
+    irq_on = false;
+    irq_pending = false;
+    phase = 0;
+    last = 0;
+    bank = 0;
+}
+
+abbrev pub vrc5_reg : Vrc5 → (index : ℕ) → ℕ
+vrc5_reg b index = get_or b.regs index 0
+
+-- ---- Characters ----
+
+-- Where 256 codes at a time have their pictures: 0, 0, 2, 2, 1, 1, 4 to 15, 0 to 15, 13, 13.
+abbrev pub vrc5_picture_page : (codes : ℕ) → ℕ
+vrc5_picture_page codes =
+    cond (ltb codes 2) 0
+    (cond (ltb codes 4) 2
+    (cond (ltb codes 6) 1
+    (cond (ltb codes 18) (codes - 2)
+    (cond (ltb codes 34) (codes - 18)
+    (cond (ltb codes 36) 13 0)))))
+
+-- 32 columns, then 16 rows, then the three thirds of the columns, then the thirds of the rows.
+-- Both count from 32.
+abbrev pub vrc5_picture : Vrc5 → ℕ
+vrc5_picture b =
+    let column = bit_and (bit_and (vrc5_reg b 12) 127 + 96) 127 in
+    let row = bit_and (bit_and (vrc5_reg b 13) 127 + 96) 127 in
+    let codes = bit_and (row / 8) 1 + column / 32 * 2 + row / 16 * 6 in
+    vrc5_picture_page codes * 256 + bit_and row 7 * 32 + bit_and column 31
+
+-- A picture is four tiles.
+abbrev pub vrc5_tile_number : Vrc5 → ℕ
+vrc5_tile_number b = (bit_and (vrc5_picture b) 63 * 4 + bit_and (vrc5_reg b 11) 3) % 256
+
+abbrev pub vrc5_tile_bank : Vrc5 → ℕ
+vrc5_tile_bank b = (vrc5_picture b / 64 + 64 + bit_and (vrc5_reg b 11 / 4) 1 * 128) % 256
+
+-- ---- The CPU's side ----
+
+abbrev pub vrc5_prg_page : Vrc5 → (len slot : ℕ) → ℕ
+vrc5_prg_page b len slot =
+    let chosen = vrc5_reg b (slot + 2) in
+    cond (eqb slot 3)
+        (last_bank len 8192)
+        (cond (not (eqb (bit_and chosen 64) 0)) (16 + bit_and chosen 63) (bit_and chosen 15))
+
+abbrev pub vrc5_read_rom : Vrc5 → (prg : List ℕ) → (addr : ℕ) → Option ℕ
+vrc5_read_rom b prg addr =
+    cond (eqb (length prg) 0)
+        None
+        (let page = vrc5_prg_page b (length prg) (bit_and (addr / 8192) 3) in
+         get_elem? prg (bank_offset (length prg) 8192 page addr))
+
+abbrev pub vrc5_ram_addr : Vrc5 → (addr : ℕ) → ℕ
+vrc5_ram_addr b addr =
+    let bank = vrc5_reg b (bit_and (addr / 4096) 1) in
+    24576 + bit_and (bank / 8) 1 * 8192 + bit_and bank 1 * 4096 + bit_and addr 4095
+
+abbrev pub vrc5_cpu_read : Vrc5 → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+vrc5_cpu_read b prg prg_ram addr =
+    let page = bit_and addr 65280 in
+    cond (leb 32768 addr)
+        (cond (eqb page 56320) (Some (vrc5_tile_number b))
+        (cond (eqb page 56576) (Some (vrc5_tile_bank b))
+        (vrc5_read_rom b prg addr)))
+    (cond (leb 24576 addr)
+        (read_prg_ram prg_ram (vrc5_ram_addr b addr))
+        None)
+
+abbrev pub vrc5_latch : Vrc5 → ℕ
+vrc5_latch b = vrc5_reg b 7 * 256 + vrc5_reg b 6
+
+abbrev pub vrc5_write_reg : Vrc5 → (index byte : ℕ) → Vrc5
+vrc5_write_reg b index byte =
+    let w = record b { regs = set b.regs index byte } in
+    let on = not (eqb (bit_and byte 2) 0) in
+    cond (eqb index 8)
+        (record w { irq_pending = false; irq_on = not (eqb (bit_and (vrc5_reg w 9) 1) 0) })
+    (cond (eqb index 9)
+        (record w { irq_pending = false; irq_on = on; irq_count = cond on (vrc5_latch w) b.irq_count })
+        w)
+
+abbrev pub vrc5_cpu_write_board : Vrc5 → (addr byte : ℕ) → Vrc5
+vrc5_cpu_write_board b addr byte =
+    cond (leb 32768 addr && eqb (bit_and addr 61440) 53248)
+        (vrc5_write_reg b (bit_and (addr / 256) 15) byte)
+        b
+
+abbrev pub vrc5_cpu_write_ram : Vrc5 → (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+vrc5_cpu_write_ram b prg_ram addr byte =
+    cond (leb 32768 addr)
+        prg_ram
+    (cond (leb 24576 addr)
+        (write_prg_ram prg_ram (vrc5_ram_addr b addr) byte)
+        prg_ram)
+
+-- ---- The interrupt ----
+
+abbrev pub vrc5_irq : Vrc5 → Bool
+vrc5_irq b = b.irq_pending
+
+abbrev pub vrc5_cpu_clock : Vrc5 → Vrc5
+vrc5_cpu_clock b =
+    cond b.irq_on
+        (cond (eqb b.irq_count 65535)
+            (record b { irq_count = vrc5_latch b; irq_pending = true })
+            (record b { irq_count = b.irq_count + 1 }))
+        b
+
+-- ---- The PPU's side ----
+
+abbrev pub vrc5_arrangement : Vrc5 → Arrangement
+vrc5_arrangement b =
+    cond (not (eqb (bit_and (vrc5_reg b 10) 2) 0)) Arrangement.Horizontal Arrangement.Vertical
+
+-- One bit for each dot is in the ROM, two bytes for each of a picture's 16 rows.
+abbrev pub vrc5_read_picture : Vrc5 → (chr : List ℕ) → (addr : ℕ) → ℕ
+vrc5_read_picture b chr addr =
+    let tiles = bit_and b.bank 63 * 2048 + bit_and addr 4064 / 2 in
+    cond (not (eqb (bit_and addr 8) 0))
+        (cond (leb 128 b.bank) 255 0)
+        (mmc5_vram_byte chr (tiles + bit_and addr 7 * 2 + bit_and (addr / 16) 1))
+
+abbrev pub vrc5_plain_page : Vrc5 → (addr : ℕ) → ℕ
+vrc5_plain_page b addr = cond (ltb addr 4096) (bit_and (vrc5_reg b 5) 1) 1
+
+abbrev pub vrc5_read_tile : Vrc5 → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+vrc5_read_tile b chr chr_ram addr =
+    cond (ltb b.phase 2)
+        (read_chr [] chr_ram 4096 (vrc5_plain_page b addr) addr)
+    (cond (not (eqb (bit_and b.bank 64) 0))
+        (vrc5_read_picture b chr addr)
+        (read_chr [] chr_ram 4096 (bit_and b.bank 1) addr))
+
+abbrev pub vrc5_ppu_read : Vrc5 → (chr chr_ram ciram : List ℕ) → (addr : ℕ) → ℕ
+vrc5_ppu_read b chr chr_ram ciram addr =
+    cond (ltb addr 8192)
+        (vrc5_read_tile b chr chr_ram addr)
+        (get_or ciram (ciram_index (vrc5_arrangement b) addr) 0)
+
+-- 1 after a byte of a nametable, 2 after the attribute byte that follows it, 3 after the first
+-- half of the tile's row.
+abbrev pub vrc5_ppu_read_step : Vrc5 → (addr : ℕ) → (vram : List ℕ) → Vrc5
+vrc5_ppu_read_step b addr vram =
+    cond (ltb addr 8192)
+        (record b { phase = cond (eqb b.phase 2) 3 0 })
+    (cond (eqb b.phase 1 && not (eqb addr b.last) && eqb (bit_and addr 960) 960)
+        (record b { phase = 2 })
+        (record b {
+            phase = 1;
+            last = addr;
+            bank = mmc5_vram_byte vram (ciram_index (vrc5_arrangement b) addr)
+        }))
+
+abbrev pub vrc5_ppu_write_chr : Vrc5 → (chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+vrc5_ppu_write_chr b chr_ram addr byte = write_chr [] chr_ram 4096 (vrc5_plain_page b addr) addr byte
+
+abbrev pub vrc5_to_qtram : Vrc5 → (len : ℕ) → Bool
+vrc5_to_qtram b len = not (eqb (bit_and (vrc5_reg b 10) 1) 0) && leb 2048 len
+
+abbrev pub vrc5_ppu_write_ciram : Vrc5 → (addr byte : ℕ) → (vram ciram : List ℕ) → List ℕ
+vrc5_ppu_write_ciram b addr byte vram ciram =
+    cond (vrc5_to_qtram b (length vram))
+        ciram
+        (set ciram (ciram_index (vrc5_arrangement b) addr) byte)
+
+abbrev pub vrc5_ppu_write_vram : Vrc5 → (addr byte : ℕ) → (vram : List ℕ) → List ℕ
+vrc5_ppu_write_vram b addr byte vram =
+    cond (vrc5_to_qtram b (length vram))
+        (set vram (ciram_index (vrc5_arrangement b) addr) byte)
+        vram
