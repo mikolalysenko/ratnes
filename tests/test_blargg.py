@@ -101,7 +101,7 @@ class BlarggCli(unittest.TestCase):
         self.assertEqual(done.stdout.decode(), "status: no-signature\n")
 
     def test_unsupported_board_exits_3(self):
-        done = ratnes("run", self.rom(ines(b"", mapper=102)), "--blargg", "--cycles", 5000)
+        done = ratnes("run", self.rom(ines(b"", mapper=98)), "--blargg", "--cycles", 5000)
         self.assertEqual(done.returncode, 3, done.stderr)
         self.assertEqual(done.stdout.decode(), "status: unsupported\n")
 

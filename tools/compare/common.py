@@ -81,6 +81,8 @@ SUPPORTED_MAPPERS = frozenset({
     406, 451, 594,
     # Konami's Q-Ta adapter (crates/cart/src/board/vrc5.rt).
     547,
+    # Boards that choose tiles by what the PPU read (crates/cart/src/board/tilebank.rt).
+    102, 284, 495, 560,
     # Second numbers of boards listed above.
     27, 39, 54, 109, 110, 128, 129, 130, 131, 135, 151, 160, 161, 179, 223, 224, 251, 301, 431,
 })

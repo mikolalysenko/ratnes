@@ -806,6 +806,34 @@ counter, and what it has seen of the PPU's reads; the specification is `specs/Vr
 - `tests/test_board_vrc5.py` checks the module against the page. The four games of it that were tried show their first
   screens, with text; no test from hardware covers the adapter.
 
+## Boards that choose tiles by what the PPU has just read (`crates/cart/src/board/tilebank.rt`)
+
+One module holds three (`TilebankKind`), with 16 registers, latches for what was read, a counter and two queues; its
+specification is `specs/Tilebank.antt`.
+
+| Mapper | Board | What it does |
+|---|---|---|
+| [284](https://www.nesdev.org/wiki/NES_2.0_Mapper_284) and its second number [102](https://www.nesdev.org/wiki/INES_Mapper_102) | UNL-DripGame | *Drip*: 16 KiB of PRG and four times 2 KiB of CHR, an attribute byte for each tile, and an interrupt after a count of cycles |
+| [495](https://www.nesdev.org/wiki/NES_2.0_Mapper_495) | N-46 | *Punch-Out!!*: an MMC2 of discrete logic, whose latches also choose the nametables |
+| [560](https://www.nesdev.org/wiki/NES_2.0_Mapper_560) | C/E BASIC; submapper 1: Subor's | Tile numbers of 14 bits, whose upper bits the board keeps as the program writes them to the other nametable |
+
+- 284 follows [its author's text](https://www.qmtpro.com/~nes/drip/dripmap.txt). Its two channels of samples aren't heard;
+  their queues fill and drain, so that a program reads the right flags. The switch for the language is off. `UNPINNED`:
+  that it knows an attribute byte by its address; that the FPGA is ready at once; that a sample too many is lost.
+- 495's page has the registers for tiles `$FD` and `$FE` the wrong way round. On
+  [the schematic](https://forums.nesdev.org/viewtopic.php?p=301488#p301488), PPU A4, high in `$FD`, goes through the latch
+  to the line that is CPU A10 for writes: `$E400` and `$EC00` are `$FD`'s. The gate that knows the two tiles needs `/RD`
+  high, so the latch changes before such a tile is read, where [an MMC2's](https://www.nesdev.org/wiki/MMC2) changes after it.
+- In mode 0 of Hongda's 560 the CHR ROM's A11 is held low on
+  [the schematic](https://forums.nesdev.org/viewtopic.php?p=272727#p272727), as the page's text says; its table has PPU A12
+  there. The mode changes with the first write after a read, so an instruction that writes twice changes it once.
+  `UNPINNED`: that Subor's does the same; that its two upper bits stand for the halves of a tile's row, for which the page
+  names A8 and not A3; that the latch still finds the tile number's byte on the board's bus when the attributes are read.
+- The two nametable bits of 495 give an arrangement that has no name here, with its own page only at lower right. The
+  PPU's reads and writes follow it.
+- `tests/test_board_tilebank.py` checks the module against the pages, and two pictures as the console draws them. No test
+  from hardware covers these boards, and no image of them was at hand.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -834,10 +862,11 @@ These do, in `Cart::reset`:
 | [269](https://www.nesdev.org/wiki/NES_2.0_Mapper_269), [356](https://www.nesdev.org/wiki/NES_2.0_Mapper_356) | Any reset | As at power-on (269: `UNPINNED`) |
 | [351](https://www.nesdev.org/wiki/NES_2.0_Mapper_351) | Any reset | Clears the registers |
 | [556](https://www.nesdev.org/wiki/NES_2.0_Mapper_556) | Any reset | As at power-on (`UNPINNED`) |
+| [560](https://www.nesdev.org/wiki/NES_2.0_Mapper_560), submapper 1 | Any reset | Shows mode 1 |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
 `tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py`, `tests/test_board_mmc3clone.py`,
-`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_autochr.py`, `tests/test_board_mmc1multi.py`, `tests/test_board_lone.py`, `tests/test_board_multichip.py`, `tests/test_board_mmc3vram.py`, `tests/test_board_mmc3chip.py`, `tests/test_board_vrc5.py`, `tests/test_board_tilebank.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
