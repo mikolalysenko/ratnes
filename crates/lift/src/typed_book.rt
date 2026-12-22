@@ -1,0 +1,289 @@
+//! Reads a book of contracts from bytes. What is read is a proposal: only the
+//! checks in typed_pass.rt decide whether it is used. Past the end of the
+//! bytes everything reads as 0.
+#![dialect(Rust)]
+
+use crate::abs::{AbsByte, AbsRegs, AbsState, TB_ANY};
+use crate::cert::{CertError, GoalRec};
+use crate::cert_v3::Location;
+use crate::typed::{One, Pact, Row, Table, Two};
+use crate::typed_line::Way;
+use crate::typed_pass::{self, Book, Link, Listing};
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
+// "RLTB", and the number of the format.
+const MAGIC: u32 = 0x4254_4C52;
+const FORMAT: u32 = 1;
+
+fn byte(b: &[u8], at: &mut usize) -> u8 {
+    if *at >= b.len() { return 0; }
+    let v = b[*at];
+    *at += 1;
+    v
+}
+
+fn half(b: &[u8], at: &mut usize) -> u16 {
+    let lo = byte(b, at) as u16;
+    let hi = byte(b, at) as u16;
+    hi * 256 + lo
+}
+
+fn word(b: &[u8], at: &mut usize) -> u32 {
+    let lo = half(b, at) as u32;
+    let hi = half(b, at) as u32;
+    hi * 65536 + lo
+}
+
+fn bits(b: &[u8], at: &mut usize) -> AbsByte {
+    let val = byte(b, at);
+    let mask = byte(b, at);
+    AbsByte { val, mask }
+}
+
+// n bytes of flags, the lowest bit of each first.
+fn flags(b: &[u8], at: &mut usize, n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < n && *at < b.len() {
+        let v = byte(b, at);
+        out.push(v % 2);
+        out.push(v / 2 % 2);
+        out.push(v / 4 % 2);
+        out.push(v / 8 % 2);
+        out.push(v / 16 % 2);
+        out.push(v / 32 % 2);
+        out.push(v / 64 % 2);
+        out.push(v / 128);
+        i += 1;
+    }
+    out
+}
+
+fn ones(b: &[u8], at: &mut usize) -> Vec<One> {
+    let n = half(b, at);
+    let mut out: Vec<One> = Vec::new();
+    let mut i: u16 = 0;
+    while i < n {
+        let c = half(b, at);
+        let p = word(b, at);
+        out.push(One { c, p });
+        i += 1;
+    }
+    out
+}
+
+fn twos(b: &[u8], at: &mut usize) -> Vec<Two> {
+    let n = half(b, at);
+    let mut out: Vec<Two> = Vec::new();
+    let mut i: u16 = 0;
+    while i < n {
+        let c = half(b, at);
+        let d = half(b, at);
+        let r = word(b, at);
+        out.push(Two { c, d, r });
+        i += 1;
+    }
+    out
+}
+
+fn words(b: &[u8], at: &mut usize, n: usize) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < n && *at < b.len() {
+        out.push(word(b, at));
+        i += 1;
+    }
+    out
+}
+
+fn table(b: &[u8], at: &mut usize) -> Table {
+    let n = word(b, at) as usize;
+    let sets = flags(b, at, n * 32);
+    let m = word(b, at) as usize;
+    let rels = flags(b, at, m * 8192);
+    let kinds = words(b, at, 2048);
+    let pairs = twos(b, at);
+    Table { sets, rels, kinds, pairs }
+}
+
+fn blank() -> AbsState {
+    let u = AbsByte { val: 0, mask: 0 };
+    AbsState {
+        regs: AbsRegs { a: u, x: u, y: u, s: u, p: u, pc: 0, pc_known: false },
+        ram_val: [0; 2048],
+        ram_mask: [0; 2048],
+        nmi_enabled: TB_ANY,
+        vblank: TB_ANY,
+        nmi_pending: TB_ANY,
+        nmi_inhibit: TB_ANY,
+        strobe: TB_ANY,
+        shift0: u,
+        shift1: u,
+        dmc_active: TB_ANY,
+        min_until_tick: 0,
+    }
+}
+
+fn regs(b: &[u8], at: &mut usize) -> AbsRegs {
+    let a = bits(b, at);
+    let x = bits(b, at);
+    let y = bits(b, at);
+    let s = bits(b, at);
+    let p = bits(b, at);
+    let pc = half(b, at);
+    let pc_known = byte(b, at) == 1;
+    AbsRegs { a, x, y, s, p, pc, pc_known }
+}
+
+// A state, with its RAM given by the changes from the state old.
+fn state(b: &[u8], at: &mut usize, old: &AbsState) -> AbsState {
+    let mut st = *old;
+    st.regs = regs(b, at);
+    st.nmi_enabled = byte(b, at);
+    st.vblank = byte(b, at);
+    st.nmi_pending = byte(b, at);
+    st.nmi_inhibit = byte(b, at);
+    st.strobe = byte(b, at);
+    st.shift0 = bits(b, at);
+    st.shift1 = bits(b, at);
+    st.dmc_active = byte(b, at);
+    st.min_until_tick = word(b, at);
+    let n = half(b, at);
+    let mut i: u16 = 0;
+    while i < n {
+        let a = half(b, at);
+        let v = bits(b, at);
+        st.set_ram(a, v);
+        i += 1;
+    }
+    st
+}
+
+fn row(b: &[u8], at: &mut usize, old: &AbsState) -> Row {
+    let st = state(b, at, old);
+    let g = word(b, at);
+    let ones = ones(b, at);
+    let twos = twos(b, at);
+    Row { st, ones, twos, g }
+}
+
+// The bytes that a contract may write.
+fn marks(b: &[u8], at: &mut usize) -> AbsState {
+    let mut w = blank();
+    let n = half(b, at);
+    let mut i: u16 = 0;
+    while i < n {
+        let a = half(b, at);
+        w.set_ram(a, AbsByte { val: 0, mask: 1 });
+        i += 1;
+    }
+    w
+}
+
+fn pact(b: &[u8], at: &mut usize, old: &AbsState) -> Pact {
+    let entry = row(b, at, old);
+    let w = marks(b, at);
+    let n = half(b, at);
+    let mut exits: Vec<Row> = Vec::new();
+    let mut i: u16 = 0;
+    while i < n {
+        exits.push(row(b, at, &entry.st));
+        i += 1;
+    }
+    Pact { entry, w, exits }
+}
+
+fn pacts(b: &[u8], at: &mut usize) -> Vec<Pact> {
+    let n = word(b, at);
+    let mut out: Vec<Pact> = Vec::new();
+    let mut last = blank();
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let p = pact(b, at, &last);
+        last = p.entry.st;
+        out.push(p);
+        i += 1;
+    }
+    out
+}
+
+fn links(b: &[u8], at: &mut usize) -> Vec<Link> {
+    let n = word(b, at);
+    let mut out: Vec<Link> = Vec::new();
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let member = word(b, at);
+        let pact = word(b, at);
+        let count = half(b, at) as usize;
+        out.push(Link { member, pact, dests: words(b, at, count) });
+        i += 1;
+    }
+    out
+}
+
+fn way(b: &[u8], at: &mut usize) -> Way {
+    let call = word(b, at) as usize;
+    let n = byte(b, at);
+    let mut cuts: Vec<u16> = Vec::new();
+    let mut i: u8 = 0;
+    while i < n {
+        cuts.push(half(b, at));
+        i += 1;
+    }
+    Way { call, cuts }
+}
+
+/// The rows of the next contract. Each state is told by its changes from
+/// the one before it, the first by its changes from old.
+pub(crate) fn listing(b: &[u8], at: &mut usize, old: &AbsState) -> Listing {
+    let n = word(b, at);
+    let mut rows: Vec<Row> = Vec::new();
+    let mut ways: Vec<Way> = Vec::new();
+    let mut last = *old;
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let r = row(b, at, &last);
+        last = r.st;
+        rows.push(r);
+        ways.push(way(b, at));
+        i += 1;
+    }
+    Listing { rows, ways }
+}
+
+fn goals_ok(gs: &[GoalRec]) -> bool
+    ensures sem { result ≡ true → specs.GoalsValid gs.now }
+{
+    let mut i: usize = 0;
+    while i < gs.len() {
+        let g = gs[i];
+        if g.addr >= 2048 || g.mask == 0 || g.val & (255 - g.mask) != 0 { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// The contracts in the bytes, once every one of them is checked. Without
+/// any bytes there are no contracts.
+pub(crate) fn load(prg: &[u8], gs: &[GoalRec], b: &[u8], log: &mut Location) -> Result<Book, CertError>
+    ensures sem {
+        (k : types.typed_pass-Book) → result ≡ Ok k → specs.typed_pass.Sound prg.now gs.now k
+    }
+{
+    if b.len() == 0 { return Ok(typed_pass::none()); }
+    if prg.is_empty() { return Err(CertError::EmptyPrg); }
+    if !goals_ok(gs) { return Err(CertError::BadBounds); }
+    let mut at: usize = 0;
+    if word(b, &mut at) != MAGIC { return Err(CertError::BadMagic); }
+    if word(b, &mut at) != FORMAT { return Err(CertError::BadVersion); }
+    let x = half(b, &mut at);
+    let d = word(b, &mut at);
+    let table = table(b, &mut at);
+    let pacts = pacts(b, &mut at);
+    let links = links(b, &mut at);
+    let k = Book { table, x, d, pacts, links };
+    if !typed_pass::book_ok(prg, gs, &k, b, at, log) { return Err(CertError::UncoveredSuccessor); }
+    Ok(k)
+}
