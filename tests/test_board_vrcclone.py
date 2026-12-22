@@ -182,10 +182,11 @@ class VrcCloneBoard(BoardCase):
             self.assertNotEqual(got, ["5A"])
 
     def test_vrc2_latch(self):
-        """These have a VRC2, which keeps one bit of a write to $6000-$6FFF."""
+        """These have a VRC2, which keeps one bit of a write to $6000-$6FFF. The seven other lines are
+        open bus, the high byte of the address: https://www.nesdev.org/wiki/VRC2_and_VRC4."""
         for mapper in (222, 272, 273, 308, 450, 524, 527):
             self.assertEqual(self.run_cmds(self.image(mapper), ["w 6000 03", "r 6ABC", "w 6000 02", "r 6000", "r 7000"]),
-                             ["01", "00", "--"])
+                             ["6B", "60", "--"])
 
     def test_chr_ram_pages(self):
         """252 and 253: two pages of 1 KiB; every other page is ROM."""
@@ -469,10 +470,12 @@ class VrcCloneBoard(BoardCase):
         for where, wanted in ((5, word(0xA7C3)), (0x85, word(0xA7C3)), (127, word(0x1234) + word(0x5678)), (6, "0" * 16)):
             got = self.run_cmds(self.image(529, prg_nvram_shift=2),
                                 cmds + send("110" + at(where)) + ["r 5000"] + chip_529.take(len(wanted)))
-            self.assertEqual("".join("1" if v == "01" else "0" for v in got), "0" + wanted)
+            # `take` reads at $5ABC. Open bus is above D0.
+            self.assertEqual([int(v, 16) & 0xFE for v in got], [0x50] + [0x5A] * len(wanted))
+            self.assertEqual("".join(str(int(v, 16) & 1) for v in got), "0" + wanted)
         # Without A11 a write is only the VRC4's, and without the chip nothing answers.
         got = self.run_cmds(self.image(529, prg_nvram_shift=2), ["w F000 04;w F000 07;w F000 05;r 5000;r 4FFF;r 6000"])
-        self.assertEqual(got, ["01", "--", "--"])
+        self.assertEqual(got, ["51", "--", "--"])
         self.assertEqual(self.run_cmds(self.image(529), ["r 5000"]), ["--"])
 
     def test_ines_header(self):
