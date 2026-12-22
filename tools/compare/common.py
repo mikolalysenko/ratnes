@@ -58,6 +58,8 @@ SUPPORTED_MAPPERS = frozenset({
     260, 313, 333, 353, 370, 383, 411, 445, 455, 456, 467, 516, 545,
     # Clones of the MMC3 (crates/cart/src/board/mmc3clone.rt).
     12, 121, 165, 195, 198, 199, 208, 215, 219, 263, 325, 513,
+    # J.Y. Company's ASIC (crates/cart/src/board/jy.rt).
+    35, 90, 209, 211, 281, 282, 295, 358, 386, 387, 388, 397,
     # Second numbers of boards listed above.
     39, 54, 110, 129, 301,
 })

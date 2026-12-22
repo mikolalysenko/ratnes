@@ -185,6 +185,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `30`: multicarts around an MMC3 — kind tag (`u8`, `mmc3multi_kind_tag`), `regs` (`[u8; 8]`), then the MMC3 as in tag `4`
    - `31`: multicarts around an MMC3 with registers elsewhere — kind tag (`u8`, `mmc3port_kind_tag`), `regs` (`[u8; 8]`), `place` (`u8`), then the MMC3 as in tag `4`
    - `32`: clones of the MMC3 — kind tag (`u8`, `mmc3clone_kind_tag`), `regs` (`[u8; 16]`), `place` (`u8`), then the MMC3 as in tag `4`
+   - `33`: J.Y. Company's ASIC — kind tag (`u8`, `jy_kind_tag`), `regs` (`[u8; 16]`), `high` (`[u8; 16]`), `latches` (`u8`); the timer: `enabled` (`bool`), `mode`, `prescaler`, `counter`, `flip` (`u8`), `pending`, `a12` (`bool`); the multiplier: `factor` (`u8`), `moved` (`u16`), `rest` (`u8`), `product` (`u16`), `sum`, `test` (`u8`)
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes
 4. `vram`: `u32` length (must match board) + raw bytes
