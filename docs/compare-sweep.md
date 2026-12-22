@@ -506,6 +506,11 @@ cycle longer at both ends. ratnes does the same (`tests/test_console.py`,
 where Mesen parts from the chip. The netlist is that of one 2A03 die, simulated and not measured
 on a console.
 
+**What others say of the NMI.** blargg's readme to `cpu_interrupts_v2` describes the delay for a taken branch
+and adds that the same occurs for NMI, though his ROM doesn't test it. So no test ROM decides the case, and
+ratnes rests on the page, that readme and the netlist. Mesen's successor MesenCE has the same IRQ-only rule in its
+source on 2026-12-22.
+
 **How much of the difference it causes** was measured on 2026-12-21, on pictures rather than runs.
 `tools/compare/sweep/pictures.py` compared 416 games on 49 of the newer mapper numbers, sixteen
 pictures each, and 50 of them did not match Mesen. A throwaway build of ratnes with this one
