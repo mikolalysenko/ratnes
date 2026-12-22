@@ -182,6 +182,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `27`: the disk system's games on cartridges — kind tag (`u8`, `disk_kind_tag`), `regs` (`[u8; 16]`), `irq_on` (`bool`), `irq_count` (`u16`), `irq_pending` (`bool`)
    - `28`: multicarts with one latch — kind tag (`u8`, `menu_kind_tag`), `regs` (`[u8; 8]`)
    - `29`: multicarts with an outer register — kind tag (`u8`, `outer_kind_tag`), `regs` (`[u8; 16]`)
+   - `30`: multicarts around an MMC3 — kind tag (`u8`, `mmc3multi_kind_tag`), `regs` (`[u8; 8]`), then the MMC3 as in tag `4`
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes
 4. `vram`: `u32` length (must match board) + raw bytes

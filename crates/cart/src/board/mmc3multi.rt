@@ -1,0 +1,717 @@
+//! Multicarts around an MMC3 whose outer registers are at $6000-$7FFF, where the RAM of a single
+//! game would be.
+//!
+//! The MMC3 itself is `mmc3.rt`; `mmc3multi_write.rt` has the registers. Each number's page is
+//! https://www.nesdev.org/wiki/INES_Mapper_134 for 134, and
+//! https://www.nesdev.org/wiki/NES_2.0_Mapper_NNN for 267, 287, 291, 315, 322, 327, 334, 339, 344,
+//! 345, 348, 361, 364, 366, 372, 373, 376, 391, 393, 395, 401, 412, 422, 430, 432, 441, 443,
+//! 444, 457, 458, 460 and 534, whose page is 126's too.
+//!
+//! What these boards change is always the same: which lines of the MMC3's bank number still count,
+//! what stands in place of the others, and, for games of another board, which of the CPU's lines
+//! A13 and A14 the MMC3 sees and which go straight to the ROM.
+#![dialect(Rust)]
+
+use super::mmc3::{Mmc3, Mmc3Revision};
+use super::{Arrangement, read_chr, write_chr};
+
+const CHR_1K: usize = 1024;
+const CHR_8K: usize = 8192;
+
+/// The board, named after its iNES mapper number. Submappers are in `regs[7]`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mmc3MultiKind {
+    M126,
+    M134,
+    M267,
+    M287,
+    M291,
+    M315,
+    M322,
+    M327,
+    M334,
+    M339,
+    M344,
+    M345,
+    M348,
+    M361,
+    M364,
+    M366,
+    M372,
+    M373,
+    M376,
+    M391,
+    M393,
+    M395,
+    M401,
+    M412,
+    M422,
+    M430,
+    M432,
+    M441,
+    M443,
+    M444,
+    M457,
+    M458,
+    M460,
+    M534,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mmc3Multi {
+    pub kind: Mmc3MultiKind,
+    pub mmc3: Mmc3,
+    /// 0 to 3: the outer registers as the board numbers them, or the address lines that one
+    /// latches, low byte first. 4: the count of 45's relatives, 393's UNROM latch, or the byte
+    /// last written to $A000 on 422's. 7: the submapper. The rest is unused.
+    pub regs: [u8; 8],
+}
+
+fn kind_below_373(mapper: u16) -> Option<Mmc3MultiKind>
+    ensures sem { result ≡ specs.mmc3multi_kind_below_373 mapper }
+{
+    match mapper {
+        126 => Some(Mmc3MultiKind::M126),
+        134 => Some(Mmc3MultiKind::M134),
+        267 => Some(Mmc3MultiKind::M267),
+        287 => Some(Mmc3MultiKind::M287),
+        291 => Some(Mmc3MultiKind::M291),
+        315 => Some(Mmc3MultiKind::M315),
+        322 => Some(Mmc3MultiKind::M322),
+        327 => Some(Mmc3MultiKind::M327),
+        334 => Some(Mmc3MultiKind::M334),
+        339 => Some(Mmc3MultiKind::M339),
+        344 => Some(Mmc3MultiKind::M344),
+        345 => Some(Mmc3MultiKind::M345),
+        348 => Some(Mmc3MultiKind::M348),
+        361 => Some(Mmc3MultiKind::M361),
+        364 => Some(Mmc3MultiKind::M364),
+        366 => Some(Mmc3MultiKind::M366),
+        372 => Some(Mmc3MultiKind::M372),
+        _ => None,
+    }
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn mmc3multi_kind(mapper: u16) -> Option<Mmc3MultiKind>
+    ensures sem { result ≡ specs.mmc3multi_kind mapper }
+{
+    match mapper {
+        373 => Some(Mmc3MultiKind::M373),
+        376 => Some(Mmc3MultiKind::M376),
+        391 => Some(Mmc3MultiKind::M391),
+        393 => Some(Mmc3MultiKind::M393),
+        395 => Some(Mmc3MultiKind::M395),
+        401 => Some(Mmc3MultiKind::M401),
+        412 => Some(Mmc3MultiKind::M412),
+        422 => Some(Mmc3MultiKind::M422),
+        430 => Some(Mmc3MultiKind::M430),
+        432 => Some(Mmc3MultiKind::M432),
+        441 => Some(Mmc3MultiKind::M441),
+        443 => Some(Mmc3MultiKind::M443),
+        444 => Some(Mmc3MultiKind::M444),
+        457 => Some(Mmc3MultiKind::M457),
+        458 => Some(Mmc3MultiKind::M458),
+        460 => Some(Mmc3MultiKind::M460),
+        534 => Some(Mmc3MultiKind::M534),
+        _ => kind_below_373(mapper),
+    }
+}
+
+/// The page that an MMC3 puts on its own lines, whose last two are 62 and 63 whatever the ROM.
+pub fn own_page(mmc3: &Mmc3, slot: usize) -> usize
+    ensures small { result < 256 }
+    ensures sem { result ≡ specs.mmc3multi_own_page mmc3.now slot }
+{
+    let swapped = (mmc3.bank_select & 0x40) != 0;
+    if slot == 1 {
+        mmc3.bank(7)
+    } else if slot == 3 {
+        63
+    } else if (slot == 2) == swapped {
+        mmc3.bank(6)
+    } else {
+        62
+    }
+}
+
+/// Whether that is one of the two pages that no register moves.
+pub fn is_fixed(mmc3: &Mmc3, slot: usize) -> bool
+    ensures sem { result ≡ specs.mmc3multi_is_fixed mmc3.now slot }
+{
+    let swapped = (mmc3.bank_select & 0x40) != 0;
+    slot == 3 || (slot != 1 && (slot == 2) != swapped)
+}
+
+/// `bank` without the lines that `inner` leaves to the MMC3.
+pub fn beside(bank: usize, inner: usize) -> usize
+    ensures sem { result ≡ specs.mmc3multi_beside bank inner }
+{
+    bank & (0xFFF ^ inner)
+}
+
+/// 45's count of the MMC3's CHR lines that count: 15 is all eight, 7 and below none.
+fn counted(count: usize) -> usize
+    requires small { count < 16 }
+    ensures sem { result ≡ specs.mmc3multi_counted count }
+{
+    if count >= 8 { 0xFF >> (15 - count) } else { 0 }
+}
+
+impl Mmc3Multi {
+    /// The registers of 45's relatives start with all of CHR within reach, as 45's do here.
+    /// UNPINNED: that, and 0 for the registers of those whose pages say nothing of the start.
+    pub fn new(kind: Mmc3MultiKind, nes2: bool, submapper: u8) -> Mmc3Multi
+        ensures sem { result ≡ specs.mmc3multi_new kind nes2 submapper }
+    {
+        let count = match kind {
+            Mmc3MultiKind::M372 | Mmc3MultiKind::M373 | Mmc3MultiKind::M401 => 0x0F,
+            _ => 0,
+        };
+        let sub = if nes2 { submapper } else { 0 };
+        Mmc3Multi { kind, mmc3: Mmc3::with_revision(Mmc3Revision::SharpB), regs: [0, 0, count, 0, 0, 0, 0, sub] }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 8 }
+        ensures sem { result ≡ specs.mmc3multi_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+        requires inside { index < 8 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3multi_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    /// Whether any bit of `mask` is set in register `index`.
+    pub fn has(&self, index: usize, mask: u8) -> bool
+        requires inside { index < 8 }
+        ensures sem { result ≡ specs.mmc3multi_has self.now index mask }
+    {
+        (self.byte(index) & mask) != 0
+    }
+
+    /// The console's reset, which clears the registers where the page says so. 327's says that
+    /// only power does, and the others nothing.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.mmc3multi_reset self.old }
+    {
+        match self.kind {
+            Mmc3MultiKind::M372 | Mmc3MultiKind::M373 | Mmc3MultiKind::M401 => self.clear(0x0F),
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 | Mmc3MultiKind::M134 => self.clear(0),
+            Mmc3MultiKind::M412 | Mmc3MultiKind::M457 | Mmc3MultiKind::M458 | Mmc3MultiKind::M460 => self.clear(0),
+            _ => {}
+        }
+    }
+
+    /// The registers as at the start, with `count` in the third.
+    pub fn clear(&mut self, count: u8)
+        ensures sem { self.new ≡ specs.mmc3multi_clear self.old count }
+    {
+        self.regs = [0, 0, count, 0, 0, 0, 0, self.byte(7)];
+    }
+
+    /// 422's modes 8 to 15 shift the bank number to make room for one or two lower lines.
+    pub fn shifted(&self) -> bool
+        ensures sem { result ≡ specs.mmc3multi_shifted self.now }
+    {
+        match self.kind {
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => self.has(3, 0x08),
+            _ => false,
+        }
+    }
+
+    /// The part of the MMC3's window that it sees the CPU reading: a mode for games of another
+    /// board holds its A14, or A14 and A13, low.
+    fn seen_slot(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures inside { result < 4 }
+        ensures sem { result ≡ specs.mmc3multi_seen_slot self.now slot }
+    {
+        let first = self.byte(0);
+        let half = slot & 0x01;
+        match self.kind {
+            Mmc3MultiKind::M315 => if (first & 0x06) == 0x06 { half } else { slot },
+            Mmc3MultiKind::M348 => if (first & 0x0C) == 0x0C { half } else { slot },
+            Mmc3MultiKind::M373 => if self.has(2, 0x20) { half } else { slot },
+            Mmc3MultiKind::M391 | Mmc3MultiKind::M460 => if self.has(0, 0x20) { half } else { slot },
+            Mmc3MultiKind::M430 => if self.has(0, 0x08) { half } else { slot },
+            Mmc3MultiKind::M432 => if self.has(1, 0x40) || self.nrom_432() { half } else { slot },
+            Mmc3MultiKind::M441 => if self.has(0, 0x04) { half } else { slot },
+            Mmc3MultiKind::M134 => if self.has(1, 0x80) { 0 } else { slot },
+            Mmc3MultiKind::M344 | Mmc3MultiKind::M443 | Mmc3MultiKind::M444 => if self.has(0, 0x04) { 0 } else { slot },
+            Mmc3MultiKind::M393 => if (first & 0x30) == 0x20 { 0 } else { slot },
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => self.seen_422(slot),
+            _ => slot,
+        }
+    }
+
+    /// 422: the UNROM mode's upper half is the last bank.
+    fn seen_422(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures inside { result < 4 }
+        ensures sem { result ≡ specs.mmc3multi_seen_422 self.now slot }
+    {
+        let mode = self.byte(3) & 0x0B;
+        if mode == 0 || mode == 8 || mode == 10 {
+            slot
+        } else if mode == 9 && slot >= 2 {
+            3
+        } else {
+            0
+        }
+    }
+
+    /// 432's NROM-256 mode, whose bit depends on the board. UNPINNED: that it holds A14 low by
+    /// itself.
+    fn nrom_432(&self) -> bool
+        ensures sem { result ≡ specs.mmc3multi_nrom_432 self.now }
+    {
+        match self.byte(7) {
+            2 => self.has(1, 0x20),
+            3 => false,
+            _ => self.has(1, 0x80),
+        }
+    }
+
+    /// Which of PRG A13 (1) and A14 (2) are the CPU's own.
+    fn direct(&self) -> usize
+        ensures inside { result < 4 }
+        ensures sem { result ≡ specs.mmc3multi_direct self.now }
+    {
+        let first = self.byte(0);
+        match self.kind {
+            Mmc3MultiKind::M134 => if !self.has(1, 0x80) { 0 } else if self.has(1, 0x08) { 1 } else { 3 },
+            Mmc3MultiKind::M287 => if self.has(0, 0x08) { 3 } else { 0 },
+            Mmc3MultiKind::M291 => if self.has(0, 0x20) { 3 } else { 0 },
+            Mmc3MultiKind::M315 => if (first & 0x06) == 0x06 { 2 } else { 0 },
+            Mmc3MultiKind::M322 => if self.has(0, 0x20) { 0 } else if self.has(0, 0x03) { 3 } else { 1 },
+            Mmc3MultiKind::M334 => 3,
+            Mmc3MultiKind::M339 => if self.has(0, 0x20) { 0 } else if self.nrom_339() { 3 } else { 1 },
+            Mmc3MultiKind::M344 => if self.has(0, 0x04) { 1 } else { 0 },
+            Mmc3MultiKind::M345 => if self.has(0, 0x0C) { 0 } else { 3 },
+            Mmc3MultiKind::M348 => if (first & 0x0C) == 0x0C { 2 } else { 0 },
+            Mmc3MultiKind::M373 => if self.has(2, 0x20) { 2 } else { 0 },
+            Mmc3MultiKind::M376 => if !self.has(0, 0x80) { 0 } else if self.has(0, 0x20) { 3 } else { 1 },
+            Mmc3MultiKind::M391 => if (first & 0x24) == 0x24 { 2 } else { 0 },
+            _ => self.direct_above_391(),
+        }
+    }
+
+    fn direct_above_391(&self) -> usize
+        ensures inside { result < 4 }
+        ensures sem { result ≡ specs.mmc3multi_direct_above_391 self.now }
+    {
+        let first = self.byte(0);
+        match self.kind {
+            Mmc3MultiKind::M393 => if (first & 0x30) == 0x20 { 3 } else if (first & 0x30) == 0x30 { 1 } else { 0 },
+            Mmc3MultiKind::M412 => if !self.has(2, 0x02) { 0 } else if self.has(2, 0x04) { 3 } else { 1 },
+            Mmc3MultiKind::M432 => if self.nrom_432() { 2 } else { 0 },
+            Mmc3MultiKind::M441 => if self.has(0, 0x04) { 3 } else { 0 },
+            Mmc3MultiKind::M443 | Mmc3MultiKind::M444 => {
+                if !self.has(0, 0x04) { 0 } else if self.has(0, 0x08) { 1 } else { 3 }
+            }
+            Mmc3MultiKind::M458 => {
+                let wide = if self.byte(7) == 1 { self.has(0, 0x08) } else { self.has(0, 0x10) };
+                if wide { 3 } else { 1 }
+            }
+            Mmc3MultiKind::M460 => if (first & 0x30) == 0x30 { 2 } else { 0 },
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => {
+                let mode = self.byte(3) & 0x0B;
+                if mode == 0 || mode == 8 || mode == 10 { 0 } else if (mode & 0x03) == 3 { 3 } else { 1 }
+            }
+            _ => 0,
+        }
+    }
+
+    /// 339: the boards tell a 32 KiB game by different address lines.
+    fn nrom_339(&self) -> bool
+        ensures sem { result ≡ specs.mmc3multi_nrom_339 self.now }
+    {
+        match self.byte(7) {
+            1 => self.has(0, 0x04),
+            2 => self.has(0, 0x11),
+            3 => self.has(0, 0x18),
+            4 => self.has(0, 0x14),
+            _ => (self.byte(0) & 0x06) == 0x06,
+        }
+    }
+
+    /// Which lines of the MMC3's PRG page count. None do where a register has the whole bank.
+    fn prg_and(&self) -> usize
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3multi_prg_and self.now }
+    {
+        let first = self.byte(0);
+        match self.kind {
+            Mmc3MultiKind::M134 => if self.has(1, 0x04) { 0x0F } else { 0x1F },
+            Mmc3MultiKind::M267 => 0x1F,
+            Mmc3MultiKind::M287 => if self.has(0, 0x08) { 0 } else { 0x0F },
+            Mmc3MultiKind::M291 => if self.has(0, 0x20) { 0 } else { 0x0F },
+            Mmc3MultiKind::M322 => if !self.has(0, 0x20) { 0 } else if self.has(0, 0x80) { 0x1F } else { 0x0F },
+            Mmc3MultiKind::M327 | Mmc3MultiKind::M457 => if self.has(0, 0x08) { 0x1F } else { 0x0F },
+            Mmc3MultiKind::M334 | Mmc3MultiKind::M458 => 0,
+            Mmc3MultiKind::M339 => if self.has(0, 0x20) { 0x0F } else { 0 },
+            Mmc3MultiKind::M345 => if self.has(0, 0x0C) { 0x0F } else { 0 },
+            Mmc3MultiKind::M372 | Mmc3MultiKind::M373 | Mmc3MultiKind::M401 => {
+                (self.reg(3) & 0x3F) ^ 0x3F
+            }
+            Mmc3MultiKind::M364 => if self.has(0, 0x20) { 0x0F } else { 0x1F },
+            Mmc3MultiKind::M376 => if self.has(0, 0x80) { 0 } else { 0x0F },
+            Mmc3MultiKind::M391 | Mmc3MultiKind::M441 => if self.has(0, 0x08) { 0x0F } else { 0x1F },
+            Mmc3MultiKind::M393 => if (first & 0x30) == 0x30 { 0 } else { 0x0F },
+            Mmc3MultiKind::M395 => if self.has(1, 0x08) { 0x0F } else { 0x1F },
+            Mmc3MultiKind::M412 => self.prg_and_412(),
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => if self.has(0, 0x40) { 0x0F } else { 0x1F },
+            Mmc3MultiKind::M432 => if self.has(1, 0x02) { 0x0F } else { 0x1F },
+            _ => 0x0F,
+        }
+    }
+
+    fn prg_and_412(&self) -> usize
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3multi_prg_and_412 self.now }
+    {
+        if self.has(2, 0x02) {
+            0
+        } else {
+            0x0F + (if self.has(1, 0x10) { 0 } else { 0x10 }) + (if self.has(1, 0x02) { 0 } else { 0x20 })
+        }
+    }
+
+    /// What stands in place of the MMC3's lines, or, for 45's relatives, beside them.
+    fn prg_or(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.mmc3multi_prg_or self.now slot }
+    {
+        let first = self.reg(0);
+        let second = self.reg(1);
+        let inner = self.prg_and();
+        match self.kind {
+            Mmc3MultiKind::M134 => beside(((second & 0x03) << 4) + ((first & 0x10) << 2), inner),
+            Mmc3MultiKind::M267 => ((first & 0x06) << 4) + ((first & 0x20) << 2),
+            Mmc3MultiKind::M287 => ((first & 0x07) << 4) + (if self.has(0, 0x08) { (first & 0x30) >> 2 } else { 0 }),
+            Mmc3MultiKind::M291 => ((first & 0x40) >> 2) + (if self.has(0, 0x20) { (first & 0x06) << 1 } else { 0 }),
+            Mmc3MultiKind::M315 => (first & 0x06) << 3,
+            Mmc3MultiKind::M322 => self.prg_or_322(),
+            Mmc3MultiKind::M327 | Mmc3MultiKind::M457 => beside((first & 0x07) << 4, inner),
+            Mmc3MultiKind::M334 => (first & 0x06) << 1,
+            Mmc3MultiKind::M339 => ((first & 0x18) << 1) + (if self.has(0, 0x20) { 0 } else { (first & 0x07) << 1 }),
+            Mmc3MultiKind::M344 | Mmc3MultiKind::M430 | Mmc3MultiKind::M444 | Mmc3MultiKind::M460 => (first & 0x03) << 4,
+            Mmc3MultiKind::M345 => ((first & 0xC0) >> 2) + (if self.has(0, 0x0C) { 0 } else { (first & 0x03) << 2 }),
+            Mmc3MultiKind::M348 => (first & 0x0C) << 2,
+            Mmc3MultiKind::M372 | Mmc3MultiKind::M373 => second + (self.reg(2) & 0xC0) * 4,
+            Mmc3MultiKind::M401 => (second & 0x1F) + (self.reg(2) & 0x60),
+            Mmc3MultiKind::M361 => first & 0xF0,
+            Mmc3MultiKind::M364 => (first & 0x40) >> 1,
+            Mmc3MultiKind::M366 => first & 0x70,
+            Mmc3MultiKind::M376 => {
+                ((first & 0x40) >> 2) + ((second & 0x01) << 5) + (if self.has(0, 0x80) { (first & 0x07) << 1 } else { 0 })
+            }
+            _ => self.prg_or_above_376(slot),
+        }
+    }
+
+    fn prg_or_above_376(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.mmc3multi_prg_or_above_376 self.now slot }
+    {
+        let first = self.reg(0);
+        let second = self.reg(1);
+        let inner = self.prg_and();
+        match self.kind {
+            Mmc3MultiKind::M391 | Mmc3MultiKind::M441 => beside((first & 0x03) << 4, inner),
+            Mmc3MultiKind::M393 => {
+                let bank = if slot >= 2 { 0x0E } else { (self.reg(4) & 0x07) << 1 };
+                ((first & 0x07) << 4) + (if (first & 0x30) == 0x30 { bank } else { 0 })
+            }
+            Mmc3MultiKind::M395 => {
+                beside((second & 0x01) << 4, inner) + ((first & 0x30) << 1) + ((first & 0x08) << 4)
+            }
+            Mmc3MultiKind::M412 => {
+                if self.has(2, 0x02) {
+                    (self.reg(2) & 0xF8) >> 2
+                } else {
+                    beside(((second & 0x40) >> 2) + ((second & 0x04) << 3), inner)
+                }
+            }
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => {
+                beside((first & 0x07) << 4, inner) + self.chip_422()
+            }
+            Mmc3MultiKind::M432 => {
+                let top = if self.byte(7) == 0 { (second & 0x20) << 1 } else { 0 };
+                beside((second & 0x01) << 4, inner) + ((second & 0x10) << 1) + top
+            }
+            Mmc3MultiKind::M443 => (first & 0x10) + ((first & 0x02) << 4),
+            Mmc3MultiKind::M458 => (first & 0x0F) << 1,
+            _ => 0,
+        }
+    }
+
+    /// 322: the outer bank is of 128 or 256 KiB.
+    fn outer_322(&self) -> usize
+        ensures small { result < 8 }
+        ensures sem { result ≡ specs.mmc3multi_outer_322 self.now }
+    {
+        let first = self.reg(0);
+        ((first >> 3) & 0x03) + ((first >> 4) & 0x04)
+    }
+
+    fn prg_or_322(&self) -> usize
+        ensures sem { result ≡ specs.mmc3multi_prg_or_322 self.now }
+    {
+        let outer = self.outer_322();
+        if !self.has(0, 0x20) {
+            (outer << 4) + ((self.reg(0) & 0x07) << 1)
+        } else if self.has(0, 0x80) {
+            outer << 5
+        } else {
+            outer << 4
+        }
+    }
+
+    /// 422: PRG A20 and A21, or the choice of a second chip that follows the first in the image.
+    /// Bit 5 leaves the chip inverted.
+    fn chip_422(&self) -> usize
+        ensures sem { result ≡ specs.mmc3multi_chip_422 self.now }
+    {
+        let first = self.reg(0) ^ 0x20;
+        match self.byte(7) {
+            1 => (first & 0x20) << 2,
+            2 => (self.reg(1) & 0x04) << 5,
+            _ => ((first & 0x10) << 3) + ((first & 0x20) << 3),
+        }
+    }
+
+    /// The MMC3's page after 422's shift. The page's table has every line of a fixed page high.
+    fn moved(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.mmc3multi_moved self.now slot }
+    {
+        let page = own_page(&self.mmc3, slot);
+        if !self.shifted() {
+            return page;
+        }
+        match self.byte(3) & 0x03 {
+            0 => (page & 0x03) + ((page & 0x0E) << 1),
+            1 => (page & 0x0F) << 1,
+            2 => if is_fixed(&self.mmc3, slot) { page & 0x1F } else { (page & 0x03) + ((page & 0x07) << 2) },
+            _ => (page & 0x07) << 2,
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM at $8000, $A000, $C000 or $E000 (`slot` 0 to 3).
+    pub fn prg_page(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.mmc3multi_prg_page self.now slot }
+    {
+        let own = self.moved(self.seen_slot(slot));
+        let page = (own & self.prg_and()) | self.prg_or(slot);
+        let direct = self.direct();
+        beside(page, direct) | (slot & direct)
+    }
+
+    /// Which lines of the MMC3's 1 KiB CHR page count.
+    fn chr_and(&self) -> usize
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3multi_chr_and self.now }
+    {
+        match self.kind {
+            Mmc3MultiKind::M134 | Mmc3MultiKind::M395 => if self.has(1, 0x40) { 0x7F } else { 0xFF },
+            Mmc3MultiKind::M267 | Mmc3MultiKind::M287 | Mmc3MultiKind::M339 | Mmc3MultiKind::M348 => 0x7F,
+            Mmc3MultiKind::M361 | Mmc3MultiKind::M366 | Mmc3MultiKind::M376 => 0x7F,
+            Mmc3MultiKind::M322 => if (self.byte(0) & 0xA0) == 0xA0 { 0xFF } else { 0x7F },
+            Mmc3MultiKind::M327 => if self.has(0, 0x20) { 0xFF } else { 0x7F },
+            Mmc3MultiKind::M344 => if self.has(0, 0x02) { 0x7F } else { 0xFF },
+            Mmc3MultiKind::M372 | Mmc3MultiKind::M373 | Mmc3MultiKind::M401 => {
+                counted(self.reg(2) & 0x0F)
+            }
+            Mmc3MultiKind::M364 => if self.has(0, 0x20) { 0x7F } else { 0xFF },
+            Mmc3MultiKind::M412 => if self.has(1, 0x20) { 0x7F } else { 0xFF },
+            Mmc3MultiKind::M391 | Mmc3MultiKind::M441 => if self.has(0, 0x40) { 0x7F } else { 0xFF },
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => if self.has(0, 0x80) { 0x7F } else { 0xFF },
+            Mmc3MultiKind::M430 => if self.has(0, 0x04) { 0x7F } else { 0xFF },
+            Mmc3MultiKind::M432 => if self.has(1, 0x04) { 0x7F } else { 0xFF },
+            Mmc3MultiKind::M444 => if self.has(7, 0x01) { 0xFF } else { 0x7F },
+            Mmc3MultiKind::M457 => if self.has(0, 0x08) { 0xFF } else { 0x7F },
+            _ => 0xFF,
+        }
+    }
+
+    fn chr_or(&self) -> usize
+        ensures sem { result ≡ specs.mmc3multi_chr_or self.now }
+    {
+        let first = self.reg(0);
+        let second = self.reg(1);
+        let third = self.reg(2);
+        let inner = self.chr_and();
+        match self.kind {
+            Mmc3MultiKind::M134 => beside((second & 0x30) << 3, inner) + ((first & 0x20) << 4),
+            Mmc3MultiKind::M267 => ((first & 0x06) << 6) + ((first & 0x20) << 4),
+            Mmc3MultiKind::M287 => (first & 0x07) << 7,
+            Mmc3MultiKind::M291 => (first & 0x40) << 2,
+            Mmc3MultiKind::M315 => ((first & 0x08) << 3) + ((first & 0x02) << 6) + ((first & 0x01) << 8),
+            Mmc3MultiKind::M322 => if inner == 0xFF { self.outer_322() << 8 } else { self.outer_322() << 7 },
+            Mmc3MultiKind::M327 | Mmc3MultiKind::M457 => beside((first & 0x07) << 7, inner),
+            Mmc3MultiKind::M339 => (first & 0x18) << 4,
+            Mmc3MultiKind::M344 | Mmc3MultiKind::M430 => beside((first & 0x03) << 7, inner),
+            Mmc3MultiKind::M348 => (first & 0x0C) << 5,
+            Mmc3MultiKind::M372 | Mmc3MultiKind::M373 => first + ((third & 0xD0) << 4),
+            Mmc3MultiKind::M401 => first + ((third & 0xF0) << 4),
+            Mmc3MultiKind::M361 => (first & 0xF0) << 3,
+            Mmc3MultiKind::M364 => (first & 0x10) << 4,
+            Mmc3MultiKind::M366 => (first & 0x70) << 3,
+            Mmc3MultiKind::M376 => ((first & 0x40) << 1) + ((second & 0x01) << 8),
+            _ => self.chr_or_above_376(),
+        }
+    }
+
+    fn chr_or_above_376(&self) -> usize
+        ensures sem { result ≡ specs.mmc3multi_chr_or_above_376 self.now }
+    {
+        let first = self.reg(0);
+        let second = self.reg(1);
+        let inner = self.chr_and();
+        match self.kind {
+            Mmc3MultiKind::M391 => beside((first & 0x10) << 3, inner) + ((second & 0x01) << 8),
+            Mmc3MultiKind::M395 => {
+                beside((second & 0x10) << 3, inner) + ((first & 0x30) << 4) + ((second & 0x20) << 5)
+            }
+            Mmc3MultiKind::M412 => beside(second & 0x80, inner) + ((second & 0x08) << 5),
+            Mmc3MultiKind::M126 => {
+                beside((first & 0x08) << 4, inner) + (((first ^ 0x20) & 0x20) << 3) + ((first & 0x10) << 5)
+                    + ((first & 0x04) << 8)
+            }
+            Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => {
+                beside((first & 0x08) << 4, inner) + ((first & 0x10) << 4) + (((first ^ 0x20) & 0x20) << 4)
+                    + ((first & 0x04) << 8)
+            }
+            Mmc3MultiKind::M432 => {
+                let top = if self.byte(7) == 0 { (second & 0x20) << 4 } else { 0 };
+                beside((second & 0x01) << 7, inner) + ((second & 0x08) << 5) + top
+            }
+            Mmc3MultiKind::M441 => beside((first & 0x30) << 3, inner),
+            Mmc3MultiKind::M443 => (first & 0x01) << 8,
+            Mmc3MultiKind::M444 => {
+                let middle = if self.has(7, 0x01) { 0 } else { (first & 0x01) << 7 };
+                middle + (if self.has(7, 0x02) { (first & 0x10) << 4 } else { (first & 0x02) << 7 })
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether the MMC3's CHR lines are wired one up, for 512 KiB in 2 KiB pages.
+    /// https://www.nesdev.org/wiki/INES_Mapper_197 (submapper 2)
+    fn doubled(&self) -> bool
+        ensures sem { result ≡ specs.mmc3multi_doubled self.now }
+    {
+        match self.kind {
+            Mmc3MultiKind::M460 => true,
+            Mmc3MultiKind::M432 => self.byte(7) == 3 && self.has(1, 0x20),
+            _ => false,
+        }
+    }
+
+    /// The 1 KiB page of CHR ROM.
+    fn chr_page(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.mmc3multi_chr_page self.now addr }
+    {
+        let low = ((addr as usize) >> 10) & 0x07;
+        if self.doubled() {
+            let wired = (addr & 0x1800) + ((addr & 0x0800) >> 1);
+            return self.mmc3.chr_bank(wired) * 2 + (low & 0x01);
+        }
+        let page = self.mmc3.chr_bank(addr);
+        let inner = self.chr_and();
+        match self.kind {
+            Mmc3MultiKind::M134 => {
+                let own = if self.has(0, 0x08) { (self.reg(2) << 3) + low } else { page };
+                (own & inner) | self.chr_or()
+            }
+            Mmc3MultiKind::M412 => {
+                if self.has(2, 0x02) { ((self.reg(0) & 0xFC) << 1) + low } else { (page & inner) | self.chr_or() }
+            }
+            // UNPINNED: that CHR A17 is still the MMC3's in the mode with 8 KiB banks.
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => {
+                let own = if self.has(3, 0x10) { (page & 0x80) + ((self.reg(2) & 0x0F) << 3) + low } else { page };
+                (own & inner) | self.chr_or()
+            }
+            _ => (page & inner) | self.chr_or(),
+        }
+    }
+
+    /// Whether the game's CHR is 8 KiB of RAM that nothing banks.
+    fn plain_chr_ram(&self) -> bool
+        ensures sem { result ≡ specs.mmc3multi_plain_chr_ram self.now }
+    {
+        match self.kind {
+            Mmc3MultiKind::M372 => self.has(2, 0x20),
+            Mmc3MultiKind::M393 => self.has(0, 0x08),
+            Mmc3MultiKind::M460 => !self.has(0, 0x04),
+            _ => false,
+        }
+    }
+
+    /// Whether it is RAM that the MMC3 banks. UNPINNED: that 327's is.
+    fn banked_chr_ram(&self) -> bool
+        ensures sem { result ≡ specs.mmc3multi_banked_chr_ram self.now }
+    {
+        match self.kind {
+            Mmc3MultiKind::M327 => self.has(0, 0x10),
+            Mmc3MultiKind::M345 => true,
+            _ => false,
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.mmc3multi_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        if self.plain_chr_ram() {
+            read_chr(&[], chr_ram, CHR_8K, 0, addr)
+        } else if self.banked_chr_ram() {
+            read_chr(&[], chr_ram, CHR_1K, self.mmc3.chr_bank(addr), addr)
+        } else {
+            read_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr)
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.mmc3multi_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        if self.plain_chr_ram() {
+            write_chr(&[], chr_ram, CHR_8K, 0, addr, data);
+        } else if self.banked_chr_ram() {
+            write_chr(&[], chr_ram, CHR_1K, self.mmc3.chr_bank(addr), addr, data);
+        } else {
+            write_chr(chr, chr_ram, CHR_1K, self.chr_page(addr), addr, data);
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.mmc3multi_arrangement self.now }
+    {
+        let single = if self.has(0, 0x10) { Arrangement::SingleUpper } else { Arrangement::SingleLower };
+        match self.kind {
+            Mmc3MultiKind::M345 => if self.has(0, 0x20) { single } else { self.mmc3.arrangement() },
+            Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => self.arrangement_422(),
+            _ => self.mmc3.arrangement(),
+        }
+    }
+
+    /// 422: by the MMC3's register 6 for games of AxROM, or by two bits of $A000.
+    fn arrangement_422(&self) -> Arrangement
+        ensures sem { result ≡ specs.mmc3multi_arrangement_422 self.now }
+    {
+        if self.has(3, 0x20) {
+            if (self.mmc3.regs[6] & 0x10) != 0 { Arrangement::SingleUpper } else { Arrangement::SingleLower }
+        } else if self.has(1, 0x02) && self.has(4, 0x02) {
+            if self.has(4, 0x01) { Arrangement::SingleUpper } else { Arrangement::SingleLower }
+        } else {
+            self.mmc3.arrangement()
+        }
+    }
+}
