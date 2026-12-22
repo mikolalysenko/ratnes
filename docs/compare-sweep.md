@@ -511,9 +511,8 @@ on a console.
 pictures each, and 50 of them did not match Mesen. A throwaway build of ratnes with this one
 behaviour changed to Mesen's (never committed) was then run on those 50. With nothing else changed,
 28 matched in every pixel, 4 more came within the tool's tolerance, none got worse, and 18 still
-differed. So N1 is what separated those 32, and the 18 need another explanation. The runs in the
-table above have not been put through that build yet, so for them it is still the first split and
-not a shown cause.
+differed. So N1 is what separated those 32, and the 18 need another explanation. Section 0.8 has the
+published runs in that build.
 
 This is the first split of most runs that still differ at the matched start: in every instance
 the branch is taken, does not cross a page (3 cycles), and its opcode fetch begins at dot 338–340
@@ -589,7 +588,7 @@ III* `#2867` at 2,521 and 3,635); in 2 the window finds N1 again (*Mario Bros.* 
 an interrupt to different instructions. A window cannot show where those runs parted after the
 first N1, and the digests cannot either, because an N1 shifts the instruction count for the rest
 of the run. So N1 is the first differing instruction of each; that their later RAM differences
-all descend from it is believed, not shown.
+all descend from it was believed, not shown; Section 0.8 tests it.
 
 **D1. The DMC's first sample fetch after a restart: the timer's phase at power-on.** *Teenage
 Mutant Ninja Turtles* `#4543`, frame 264: the game stops the DMC (`$4015`), sets rate 15 (`$4010`,
@@ -612,9 +611,8 @@ the published table. BizHawk's source uses 1,020, "confirmed in VisualNES". ratn
 **Cause shown.** With the new phase, and Mesen started at the same one (`--mesen-start ratnes`,
 Section 0.1 item 3), windows of four frames around the four splits have no differing
 instruction: `#4543` 37,654 instructions, `#3232` 37,508, `#4767` 37,476, and `#4715` 37,513, where
-ratnes's stream ends. With Mesen's own DMC phase (`19/8`) all four windows part again. The runs
-have not been compared again in full, so the results table still gives the figures of the old
-phase.
+ratnes's stream ends. With Mesen's own DMC phase (`19/8`) all four windows part again. The results
+table still gives the figures of the old phase; Section 0.8 compares the runs again with the new one.
 
 **V1. `$6000-$6FFF` on a VRC2 board without RAM.** *Konami Wai Wai World* (mapper 23, iNES 1.0
 header) reads `$6000`: ratnes returns `$00`, Mesen `$60`. With a plain iNES header ratnes cannot
@@ -720,6 +718,54 @@ CHR) would load it; whether ratnes should is a loader policy for `crates/cart`, 
 question.
 
 <!-- SWEEP3-LEADS-END -->
+
+### 0.8 The published runs with N1 taken out (2026-12-22)
+
+N1 is the first split of most runs, and after it nothing else can be seen. So the runs were compared
+once more with a throwaway build of ratnes that takes an NMI in a taken branch where Mesen does. **That
+build is wrong on purpose and is not in the repository.** Agreement in it says that N1 (and what is
+named below) is all that separates the two emulators on a run, not that either is right.
+
+Both emulators start in the same CPU/PPU state and with the DMC's timer at the same count, and resets go
+to the PPU too, as on a front loader. The stack page is left out. *Isolated* means that no more than five
+samples in a row differ, which is what the one-dot difference in the sample point gives.
+
+Of the 64 published runs, 28 had no N1 split to remove; they were identical, isolated, or
+settled as (b), (c) or a reset run before. The other 36, the 7 commercial rechecks and 16 long
+publications went through the build:
+
+- **26 of the 36 are identical or isolated**, and so are all 7 rechecks and 15 of the 16 long ones. The
+  sixteenth, *Space Shuttle Project* `#7172`, has one stretch of 34 frames at 3,327 in 194,042 and ends
+  equal; a window there shows the same instructions on both sides.
+- **4 more are isolated with a DMC setting changed as well.** They part where a sample's first byte arrives
+  just as the DMC's output cycle ends. On late RP2A03G and RP2A03H chips a second DMA follows at once,
+  which is ratnes's default; on earlier chips it does not ([DMA](https://www.nesdev.org/wiki/DMA)), and
+  Mesen behaves like those. With `power-on.unexpected-dmc-reload 0`:
+
+  | Run | Game | Lasting difference before | After |
+  |---|---|---|---|
+  | `#1337` | Kid Dracula | from 2,255, and apart at the end | at most 5 frames in a row |
+  | `#4543` | Teenage Mutant Ninja Turtles | from 8,169 | at most 4 |
+  | `#4940` | Konami Wai Wai World | from 2,999, and apart at the end | at most 3 |
+  | `#4610` | Time Lord | from 1,178, and apart at the end | at most 3, with the next item |
+
+- `#4610` needed a **fault in ratnes** mended too: the CPU saw the interrupt at a sample's end one cycle
+  early ([pinning.md](pinning.md)). That change alone moves its split from 1,178 to 1,640, and has no
+  effect on the other three.
+- **6 remain apart:**
+
+  | Run | Game | From | What is known |
+  |---|---|---:|---|
+  | `#1546` | Gimmick! | 5,548 | the DMC's timer is 34 CPU cycles apart from frame 3,849 on; **open** |
+  | `#1834` | Wizardry III | 450 | a run with a reset; **open** |
+  | `#2539` | River City Ransom | 1,228 | a `$2004` read during sprite evaluation, where the chips' netlists agree with ratnes |
+  | `#3135` | Cosmo Police: Galivan | 7,082 | a run with a reset; **open** |
+  | `#3282` | Cybernoid | 1,312 | an input falls on the edge between two frames of the movie; given one frame's input at the other side of it, no sample differs |
+  | `#6460` | Hokuto no Ken 4 | 24,924 | 700 frames, then equal to the end; **open** |
+
+So 58 of the 64 agree with Mesen but for N1, the chip revision and the sample point. The setting for
+earlier chips is not finished: on the netlist of such a chip the late byte also plays one output cycle
+later, which neither emulator does ([nondeterminism.md](nondeterminism.md)).
 
 ### 0.7 Boot sweep: the mappers left out before, and the earlier boot leads
 
