@@ -710,9 +710,12 @@ One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (
 |---|---|---|
 | [51](https://www.nesdev.org/wiki/INES_Mapper_051) | F-13-G; submapper 1: 820718C | *11-in-1 Ball Games*: 32 KiB, or UNROM in 128 KiB, and ROM at `$6000` in both |
 | [55](https://www.nesdev.org/wiki/INES_Mapper_055) | BTL-MARIO1-MALEE2 | 2 KiB of ROM at `$6000-$6FFF` and 2 KiB of RAM at `$7000-$7FFF`, each twice; no register |
+| [216](https://www.nesdev.org/wiki/INES_Mapper_216) | — | *Magic Jewelry II*, *Bonza*: address lines A0 to A3 are the banks, and `$5000` has two card readers |
 | [233](https://www.nesdev.org/wiki/INES_Mapper_233) | 42-in-1 | A latch, one of whose layouts has the first nametable three times and the second once |
+| [244](https://www.nesdev.org/wiki/INES_Mapper_244) | — | *Decathlon*: one byte is either the PRG or the CHR bank, with its lines in one of several orders |
 | [433](https://www.nesdev.org/wiki/NES_2.0_Mapper_433) | NC-20MB | 233, but bit 6 alone picks between the two usual mirrorings |
 | [283](https://www.nesdev.org/wiki/NES_2.0_Mapper_283) | GS-2004, GS-2013 | ROM at `$6000`: a chip of 8 KiB at the end of the image, or the last 8 KiB of the first 256 |
+| [329](https://www.nesdev.org/wiki/NES_2.0_Mapper_329) | Keyboard Transformer | *Family BASIC* with a PC keyboard: no register for banks, and a shift register at `$5000` |
 | [331](https://www.nesdev.org/wiki/NES_2.0_Mapper_331), [130](https://www.nesdev.org/wiki/INES_Mapper_130) | NS03 | Two registers of PRG and CHR banks; the PPU's A12 picks the one that gives the PRG bank |
 | [352](https://www.nesdev.org/wiki/NES_2.0_Mapper_352) | — | Games of 32 KiB PRG and 8 KiB CHR, one after the other at each reset |
 | [354](https://www.nesdev.org/wiki/NES_2.0_Mapper_354) | FAM250, 810139C; submapper 1: 810331C | Mapper 15's modes by address lines, and one with 8 KiB of ROM at `$6000` |
@@ -721,10 +724,22 @@ One state (`Lone`: 16 bytes of registers and the PPU's A12), one specification (
 | [418](https://www.nesdev.org/wiki/NES_2.0_Mapper_418) | 821007C | *Highway Star*: 16 KiB beside the last 16, and the mirroring, in two latches |
 | [452](https://www.nesdev.org/wiki/NES_2.0_Mapper_452) | DS-9-27 | 8 KiB of RAM in place of any 8 KiB of `$8000-$FFFF` |
 | [474](https://www.nesdev.org/wiki/NES_2.0_Mapper_474) | NROM-383; submapper 1: NROM-368 | ROM from `$4020`, or from `$4800`, to `$FFFF`; no register |
+| [515](https://www.nesdev.org/wiki/NES_2.0_Mapper_515) | *Family Noraebang* | UNROM's banks, a second cartridge plugged into this one, a music chip, and a converter for the microphone |
+| [517](https://www.nesdev.org/wiki/NES_2.0_Mapper_517) | *Kkachi-wa Nolae Chingu* | UNROM's banks and a microphone |
 | [551](https://www.nesdev.org/wiki/NES_2.0_Mapper_551) | Mapper 178 with CHR ROM | Registers at `$4800-$4803` |
 | [553](https://www.nesdev.org/wiki/NES_2.0_Mapper_553) | Sachen 3013 | `$8000-$BFFF` reads as `$3A` |
 
-- Not modelled: 360's switches, which are all off, so that only its first game runs; 400's lights and display.
+- Not modelled: 360's switches, which are all off, so that only its first game runs; 400's lights and display;
+  216's cards, whose readers are empty; 329's keyboard, on which no key is pressed, and its tape; 515's music chip; and
+  what the microphones of 515 and 517 hear, which is silence.
+- 216's page has no registers. Those here are from [the circuit diagram](https://forums.nesdev.org/viewtopic.php?p=288068#p288068) of *Bonza*'s board. `UNPINNED`:
+  that *Magic Jewelry II*, whose image has the other mirroring in its header, has the same latch, and what a line of a
+  reader without a card reads as.
+- 244's page has no registers either. The game has two tables of what to write for each bank, in the four and the seven
+  keys that it may use, and writes over the byte that it reads there: the lines' orders here are those that make its
+  tables right. `UNPINNED`: the key that it doesn't use, and that the board hears all of `$8000-$FFFF`.
+- 329 and 515 have circuit diagrams ([329](http://krzysiobal.com/carts/?action=view&id=488), [515](http://krzysiobal.com/carts/?action=view&id=105)). `UNPINNED`: that 515 follows
+  the four address lines that its page gives, and not the two that the diagram has; that 517's register has six bits.
 - 51's page has no registers. Those here are traced on two boards, [820718C](https://forums.nesdev.org/viewtopic.php?p=233412#p233412)
   and [F-13-G](https://forums.nesdev.org/viewtopic.php?p=248952#p248952). The page gives submapper 1 to a third, 850828C.
   `UNPINNED`: that it is like 820718C, whose number is of the same kind. The usual image is F-13-G's: both end with *Double
