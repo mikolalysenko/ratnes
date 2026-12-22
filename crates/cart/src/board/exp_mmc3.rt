@@ -1,0 +1,597 @@
+//! EXPERIMENTAL multicarts around an MMC3: nobody has described them, and what they do here is what
+//! another emulator does (`exp.rt`). `exp_mmc3_write.rt` has what the CPU reads and writes.
+//!
+//! The MMC3 itself is `mmc3.rt`. UNPINNED, all of it: the registers, that the pads which tell some menus
+//! what to list are open and read 0, and that the MMC3's RAM enable starts on.
+#![dialect(Rust)]
+
+use super::exp::single;
+use super::mmc3::{Mmc3, Mmc3Revision};
+use super::mmc3multi::own_page;
+use super::{Arrangement, read_chr, write_chr};
+
+const CHR_1K: usize = 1024;
+const CHR_8K: usize = 8192;
+
+/// The board, by its mapper number and, where it matters, its submapper.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpMmc3Kind {
+    /// DH-1016.
+    M475,
+    /// WE7HGX.
+    M478,
+    /// Mapper 480.
+    M480,
+    /// Mapper 480, submapper 1.
+    M480One,
+    /// Mapper 480, submapper 2.
+    M480Two,
+    /// Mapper 484.
+    M484,
+    /// K-3101.
+    M490,
+    /// ET-170.
+    M503,
+    /// K-3054.
+    M504,
+    /// 5426757A-Y2-230630.
+    M505,
+    /// GA-009.
+    M506,
+    /// A-018.
+    M507,
+    /// JY-014.
+    M508,
+    /// K-3022.
+    M509,
+    /// FC-53A.
+    M510,
+    /// 1n4148.
+    M511,
+    /// Mapper 511, submapper 1.
+    M511One,
+    /// ET-149.
+    M566,
+    /// Top Ten Variety.
+    M567,
+    /// T-227.
+    M568,
+    /// Mapper 568, submapper 1.
+    M568One,
+    /// 820315-C.
+    M569,
+    /// F-648.
+    M572,
+    /// 910610.
+    M578,
+    /// FC-49.
+    M596,
+    /// GN-27.
+    M597,
+    /// K-3044.
+    M616,
+    /// FC 4-in-1 (NS32).
+    M618,
+    /// Mapper 618, submapper 1.
+    M618One,
+    /// Mapper 618, submapper 2.
+    M618Two,
+    /// 4782/820226.
+    M620,
+    /// Rinco 12-in-1.
+    M629,
+    /// 200-in-1.
+    M630,
+    /// YS4IN1.
+    M631,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExpMmc3 {
+    pub kind: ExpMmc3Kind,
+    pub mmc3: Mmc3,
+    /// The registers beside the MMC3. The last two are unused.
+    pub regs: [u8; 4],
+}
+
+fn low_kind(mapper: u16, submapper: u8) -> Option<ExpMmc3Kind>
+    ensures sem { result ≡ specs.exp_mmc3_low_kind mapper submapper }
+{
+    match mapper {
+        475 => Some(ExpMmc3Kind::M475),
+        478 => Some(ExpMmc3Kind::M478),
+        480 => {
+            if submapper == 1 {
+                Some(ExpMmc3Kind::M480One)
+            } else if submapper == 2 {
+                Some(ExpMmc3Kind::M480Two)
+            } else {
+                Some(ExpMmc3Kind::M480)
+            }
+        }
+        484 => Some(ExpMmc3Kind::M484),
+        490 => Some(ExpMmc3Kind::M490),
+        503 => Some(ExpMmc3Kind::M503),
+        504 => Some(ExpMmc3Kind::M504),
+        505 => Some(ExpMmc3Kind::M505),
+        506 => Some(ExpMmc3Kind::M506),
+        507 => Some(ExpMmc3Kind::M507),
+        508 => Some(ExpMmc3Kind::M508),
+        509 => Some(ExpMmc3Kind::M509),
+        510 => Some(ExpMmc3Kind::M510),
+        511 => {
+            if submapper == 1 {
+                Some(ExpMmc3Kind::M511One)
+            } else {
+                Some(ExpMmc3Kind::M511)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn exp_mmc3_kind(mapper: u16, submapper: u8) -> Option<ExpMmc3Kind>
+    ensures sem { result ≡ specs.exp_mmc3_kind mapper submapper }
+{
+    match mapper {
+        566 => Some(ExpMmc3Kind::M566),
+        567 => Some(ExpMmc3Kind::M567),
+        568 => {
+            if submapper == 1 {
+                Some(ExpMmc3Kind::M568One)
+            } else {
+                Some(ExpMmc3Kind::M568)
+            }
+        }
+        569 => Some(ExpMmc3Kind::M569),
+        572 => Some(ExpMmc3Kind::M572),
+        578 => Some(ExpMmc3Kind::M578),
+        596 => Some(ExpMmc3Kind::M596),
+        597 => Some(ExpMmc3Kind::M597),
+        616 => Some(ExpMmc3Kind::M616),
+        618 => {
+            if submapper == 1 {
+                Some(ExpMmc3Kind::M618One)
+            } else if submapper == 2 {
+                Some(ExpMmc3Kind::M618Two)
+            } else {
+                Some(ExpMmc3Kind::M618)
+            }
+        }
+        620 => Some(ExpMmc3Kind::M620),
+        629 => Some(ExpMmc3Kind::M629),
+        630 => Some(ExpMmc3Kind::M630),
+        631 => Some(ExpMmc3Kind::M631),
+        _ => low_kind(mapper, submapper),
+    }
+}
+
+/// The 8 KiB page in `slot` of a 32 KiB bank.
+fn wide(bank: usize, slot: usize) -> usize
+    ensures sem { result ≡ specs.exp_wide bank slot }
+{
+    (bank & 0xFFF) * 4 + (slot & 3)
+}
+
+/// The 8 KiB page in `slot` of a 16 KiB bank that is seen twice.
+fn same(bank: usize, slot: usize) -> usize
+    ensures sem { result ≡ specs.exp_same bank slot }
+{
+    (bank & 0xFFF) * 2 + (slot & 1)
+}
+
+/// The lines of `inner` from the MMC3's `page`, and the others from `outer`.
+fn among(page: usize, inner: usize, outer: usize) -> usize
+    ensures sem { result ≡ specs.exp_among page inner outer }
+{
+    (page & inner) | (outer & (0xFFFF ^ inner))
+}
+
+impl ExpMmc3 {
+    /// The registers at power-on.
+    fn start(kind: ExpMmc3Kind) -> [u8; 4]
+        ensures sem { result ≡ specs.exp_mmc3_start kind }
+    {
+        match kind {
+            ExpMmc3Kind::M478 => [0, 0xF0, 0, 0],
+            ExpMmc3Kind::M480 | ExpMmc3Kind::M480One | ExpMmc3Kind::M480Two => [0, 3, 0, 0],
+            ExpMmc3Kind::M505 => [0xFE, 0, 0, 0],
+            ExpMmc3Kind::M508 => [0x0F, 0, 0, 0],
+            ExpMmc3Kind::M618 => [0xC2, 1, 0, 0],
+            ExpMmc3Kind::M618One => [0xC3, 1, 0, 0],
+            ExpMmc3Kind::M618Two => [0, 1, 0, 0],
+            ExpMmc3Kind::M620 => [0x40, 0, 0, 0],
+            _ => [0, 0, 0, 0],
+        }
+    }
+
+    pub fn new(kind: ExpMmc3Kind) -> ExpMmc3
+        ensures sem { result ≡ specs.exp_mmc3_new kind }
+    {
+        ExpMmc3 { kind, mmc3: Mmc3::with_revision(Mmc3Revision::SharpB), regs: ExpMmc3::start(kind) }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 4 }
+        ensures sem { result ≡ specs.exp_mmc3_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    fn reg(&self, index: usize) -> usize
+        requires inside { index < 4 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.exp_mmc3_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    /// A reset starts the board's registers again. 475 and 629 show their other half then, and 484 has
+    /// nothing that notices.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.exp_mmc3_reset self.old }
+    {
+        self.regs = match self.kind {
+            ExpMmc3Kind::M475 => [0, self.byte(1) ^ 0x01, 0, 0],
+            ExpMmc3Kind::M629 => [self.byte(0) ^ 0x40, 0, 0, 0],
+            ExpMmc3Kind::M484 => self.regs,
+            _ => ExpMmc3::start(self.kind),
+        };
+    }
+
+    /// The MMC3's 8 KiB page in slot `s` of $8000-$FFFF. For games of another board some of its lines come from
+    /// the CPU.
+    fn inner(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.exp_mmc3_inner self.now s }
+    {
+        let r0 = self.reg(0);
+        match self.kind {
+            ExpMmc3Kind::M504 => {
+                if (r0 & 0x0B) == 3 {
+                    (own_page(&self.mmc3, s & 1) & 0x3E) | (s & 1)
+                } else {
+                    own_page(&self.mmc3, s)
+                }
+            }
+            ExpMmc3Kind::M511 | ExpMmc3Kind::M511One => {
+                if (r0 & 4) != 0 {
+                    if (r0 & 2) != 0 {
+                        (own_page(&self.mmc3, s & 1) & 0x3E) | (s & 1)
+                    } else {
+                        (own_page(&self.mmc3, s & 1) & 0x3C) | s
+                    }
+                } else {
+                    own_page(&self.mmc3, s)
+                }
+            }
+            ExpMmc3Kind::M567 => {
+                if r0 == 8 { (own_page(&self.mmc3, s & 1) & 0x3C) | s } else { own_page(&self.mmc3, s) }
+            }
+            ExpMmc3Kind::M568 | ExpMmc3Kind::M568One => {
+                if (r0 & 2) != 0 {
+                    if (r0 & 1) != 0 {
+                        (own_page(&self.mmc3, 0) & 0x3C) | s
+                    } else {
+                        (own_page(&self.mmc3, 0) & 0x3E) | (s & 1)
+                    }
+                } else {
+                    own_page(&self.mmc3, s)
+                }
+            }
+            ExpMmc3Kind::M569 => {
+                if (r0 & 8) != 0 { (own_page(&self.mmc3, 0) & 0x3C) | s } else { own_page(&self.mmc3, s) }
+            }
+            ExpMmc3Kind::M597 => {
+                if (r0 & 4) != 0 {
+                    if (r0 & 0x10) != 0 {
+                        (own_page(&self.mmc3, 0) & 0x3E) | (s & 1)
+                    } else {
+                        (own_page(&self.mmc3, 0) & 0x3C) | s
+                    }
+                } else {
+                    own_page(&self.mmc3, s)
+                }
+            }
+            ExpMmc3Kind::M630 => {
+                if (r0 & 8) != 0 {
+                    (own_page(&self.mmc3, s & 1) & 0x3C) | s
+                } else if (r0 & 4) != 0 {
+                    (own_page(&self.mmc3, s & 1) & 0x3C) | ((r0 << 1) & 2) | (s & 1)
+                } else {
+                    own_page(&self.mmc3, s)
+                }
+            }
+            _ => own_page(&self.mmc3, s),
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM in slot `s`.
+    fn low_page(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_mmc3_low_page self.now s }
+    {
+        let p = self.inner(s);
+        let r0 = self.reg(0);
+        let r1 = self.reg(1);
+        match self.kind {
+            ExpMmc3Kind::M475 => {
+                if (r1 & 1) != 0 {
+                    if (r0 & 3) == 3 {
+                        wide(((r0 << 2) & 0x0C) | ((r0 >> 2) & 3), s)
+                    } else {
+                        (p & 0x0F) | ((r0 << 4) & 0xF0)
+                    }
+                } else {
+                    wide(((r0 >> 4) & 3) | 0x10, s)
+                }
+            }
+            ExpMmc3Kind::M478 => among(p, if (r0 & 0x0C) == 0x0C { 3 } else { 0x0F }, r0 << 2),
+            ExpMmc3Kind::M480 => among(p, if (r0 & 0x20) != 0 { 0x1F } else { 0x0F }, r0 << 4),
+            ExpMmc3Kind::M480One => among(p, if (r0 & 0x1F) == 0x1F { 0x1F } else { 0x0F }, r0 << 4),
+            ExpMmc3Kind::M480Two => {
+                if (r0 & 0x20) != 0 {
+                    wide((r1 & 3) | (r0 << 2), s)
+                } else {
+                    among(p, if (r0 & 0x0E) == 0x0E { 0x1F } else { 0x0F }, r0 << 4)
+                }
+            }
+            ExpMmc3Kind::M484 => among(p, if (r0 & 0x80) != 0 { 0x1F } else { 0x3F }, (r0 << 5) & 0x20),
+            ExpMmc3Kind::M490 => if (r0 & 0x20) != 0 { wide(r0 >> 1, s) } else { same(r0, s) },
+            ExpMmc3Kind::M503 => if (r0 & 0x10) != 0 { wide(r0 >> 1, s) } else { same(r0, s) },
+            ExpMmc3Kind::M504 => among(p, if (r0 & 2) != 0 { 0x0F } else { 0x1F }, r0 << 4),
+            ExpMmc3Kind::M505 => {
+                if (r0 & 1) != 0 { (p & 0x1F) | (r0 & 0x60) } else { wide((r0 >> 2) | (r1 << 6), s) }
+            }
+            ExpMmc3Kind::M506 => {
+                among(p, if (r0 & 3) == 3 { 0x1F } else { 0x0F }, ((r0 << 5) & 0x20) | ((r0 << 3) & 0x10))
+            }
+            ExpMmc3Kind::M507 => among(p, if (r0 & 0x20) != 0 { 0x0F } else { 0x1F }, r0),
+            ExpMmc3Kind::M508 => {
+                if (r0 & 0x80) != 0 {
+                    among(p, 0x1F, r0 >> 1)
+                } else if (r0 & 0x20) != 0 {
+                    wide(((r0 & 0x0F) | ((r0 >> 2) & 0x30)) >> 1, s)
+                } else {
+                    same((r0 & 0x0F) | ((r0 >> 2) & 0x30), s)
+                }
+            }
+            ExpMmc3Kind::M509 => {
+                if (r0 & 0x20) != 0 {
+                    among(p, if (r0 & 0x10) != 0 { 0x1F } else { 0x0F }, r0 << 1)
+                } else if (r0 & 6) != 0 {
+                    wide(r0 >> 1, s)
+                } else {
+                    same(r0, s)
+                }
+            }
+            ExpMmc3Kind::M510 => {
+                among(p, if (r0 & 0x20) != 0 { 0x0F } else { 0x1F }, ((r0 << 2) & 0x20) | ((r0 >> 2) & 0x10))
+            }
+            ExpMmc3Kind::M511 | ExpMmc3Kind::M511One => among(p, 0x0F, r0 << 4),
+            _ => self.high_page(s),
+        }
+    }
+
+    /// The same, for the higher numbers.
+    fn high_page(&self, s: usize) -> usize
+        requires inside { s < 4 }
+        ensures sem { result ≡ specs.exp_mmc3_high_page self.now s }
+    {
+        let p = self.inner(s);
+        let r0 = self.reg(0);
+        let r1 = self.reg(1);
+        match self.kind {
+            ExpMmc3Kind::M566 => {
+                among(
+                    p,
+                    if (r0 & 4) != 0 { 0x0F } else { 0x1F },
+                    ((r0 << 4) & 0x10) | ((r0 << 2) & 0x20) | ((r0 << 1) & 0xC0),
+                )
+            }
+            ExpMmc3Kind::M567 | ExpMmc3Kind::M569 | ExpMmc3Kind::M597 | ExpMmc3Kind::M616 => among(p, 0x0F, r0 << 4),
+            ExpMmc3Kind::M568 => among(p, if (r0 & 0x20) != 0 { 0x1F } else { 0x0F }, r0 << 1),
+            ExpMmc3Kind::M568One => among(p, 0x0F, (r0 & 0x20) | ((r0 << 1) & 0x10)),
+            ExpMmc3Kind::M572 => among(p, 0x1F, r0 << 5),
+            ExpMmc3Kind::M578 => among(p, if (r0 & 6) == 6 { 0x1F } else { 0x0F }, r0 << 4),
+            ExpMmc3Kind::M596 => among(p, if (r0 & 4) != 0 { 0x1F } else { 0x0F }, r0 << 4),
+            ExpMmc3Kind::M618 => {
+                if (r0 & 2) != 0 {
+                    (p & 0x0F) | ((r0 >> 1) & 0x20) | ((r0 << 2) & 0x10)
+                } else {
+                    wide(((r0 >> 3) & 8) | (r0 & 4) | ((r0 << 1) & 2) | ((r0 >> 4) & 1), s)
+                }
+            }
+            ExpMmc3Kind::M618One => (p & 0x0F) | (r0 << 4),
+            ExpMmc3Kind::M618Two => {
+                if (r1 & 4) != 0 {
+                    wide(((r0 << 1) & 0x0E) | ((r0 >> 4) & 1), s)
+                } else {
+                    (p & 0x0F) | ((r0 << 3) & 0x30)
+                }
+            }
+            ExpMmc3Kind::M620 => {
+                if (r0 & 0x40) != 0 { same(((r0 >> 3) & 0x0E) | (r0 >> 7), s) } else { wide((r0 >> 4) & 7, s) }
+            }
+            ExpMmc3Kind::M629 => if (r0 & 0x40) != 0 { wide(r0 >> 4, s) } else { p & 0x0F },
+            ExpMmc3Kind::M630 => among(p, 0x0F, r0 << 3),
+            // 631.
+            _ => (p & 0x0F) | ((r0 >> 2) & 0x30),
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM at `addr` ($8000-$FFFF).
+    pub fn page(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.exp_mmc3_page self.now addr }
+    {
+        self.low_page(((addr as usize) >> 13) & 0x03)
+    }
+
+    /// The address that the MMC3 sees where its CHR lines are wired one up: its banks are of 2 KiB there, and
+    /// each KiB asks for another of them. 618 has the four upper ones that way only.
+    fn shifted(&self, addr: u16) -> u16
+        ensures sem { result ≡ specs.exp_mmc3_shifted self.now addr }
+    {
+        let kept = match self.kind {
+            ExpMmc3Kind::M618 | ExpMmc3Kind::M618One => addr & 0x1000,
+            _ => addr & 0x1800,
+        };
+        kept | ((addr >> 1) & 0x0400)
+    }
+
+    /// The 1 KiB page of CHR at `addr`.
+    fn low_tile(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.exp_mmc3_low_tile self.now self.now.mmc3.regs
+            (specs.mmc3_chr_bank self.now.mmc3 addr)
+            (specs.mmc3_chr_bank self.now.mmc3 (specs.exp_mmc3_shifted self.now addr))
+            (specs.exp_mmc3_kib addr) }
+    {
+        let k = ((addr as usize) >> 10) & 0x07;
+        let c = self.mmc3.chr_bank(addr);
+        let r0 = self.reg(0);
+        let r1 = self.reg(1);
+        match self.kind {
+            ExpMmc3Kind::M475 => if (r1 & 1) != 0 { (c & 0x7F) | ((r0 << 7) & 0x180) } else { (c & 0x7F) | 0x200 },
+            ExpMmc3Kind::M478 => among(c, if (r0 & 0x0C) == 0x0C { 0x1F } else { 0x7F }, r0 << 5),
+            ExpMmc3Kind::M480 => among(c, if (r0 & 0x20) != 0 { 0xFF } else { 0x7F }, r0 << 7),
+            ExpMmc3Kind::M480One => among(c, if (r0 & 0x1F) == 0x19 { 0xFF } else { 0x7F }, r0 << 7),
+            ExpMmc3Kind::M480Two => {
+                if (r0 & 0x10) != 0 {
+                    if k < 4 {
+                        if k < 2 {
+                            (self.mmc3.bank(0) << 1) | (k & 1) | 0x800
+                        } else {
+                            (self.mmc3.bank(1) << 1) | (k & 1) | 0x802
+                        }
+                    } else {
+                        ((if k < 6 { self.mmc3.bank(2) } else { self.mmc3.bank(5) }) << 1) | (k & 1) | 0x800
+                    }
+                } else {
+                    among(c, if (r0 & 0x0F) == 3 || (r0 & 0x0F) == 0x0F { 0xFF } else { 0x7F }, r0 << 7)
+                }
+            }
+            ExpMmc3Kind::M484 => c,
+            ExpMmc3Kind::M490 => among(c, 0xFF, r0 << 4),
+            ExpMmc3Kind::M503 => among(c, 0x7F, r0 << 4),
+            ExpMmc3Kind::M504 => among(c, if (r0 & 2) != 0 { 0x7F } else { 0xFF }, r0 << 7),
+            ExpMmc3Kind::M505 => (c & (if (r1 & 1) != 0 { 0x7F } else { 0xFF })) | ((r1 << 7) & 0x100) | (r0 & 0x80),
+            ExpMmc3Kind::M506 => {
+                among(
+                    c,
+                    if (r0 & 3) != 0 { 0x7F } else { 0xFF },
+                    ((r0 << 7) & 0x100) | (((r0 << 7) ^ 0x80) & 0x80),
+                )
+            }
+            ExpMmc3Kind::M507 => among(c, if (r0 & 0x20) != 0 { 0x7F } else { 0xFF }, r0 << 3),
+            ExpMmc3Kind::M508 => k,
+            ExpMmc3Kind::M509 => among(c, if (r0 & 0x10) != 0 { 0xFF } else { 0x7F }, r0 << 4),
+            ExpMmc3Kind::M510 => among(c, if (r0 & 1) != 0 { 0xFF } else { 0x7F }, (r0 << 6) & 0x180),
+            ExpMmc3Kind::M511 => among(c, 0xFF, r0 << 7),
+            ExpMmc3Kind::M511One => among(c, 0x7F, r0 << 7),
+            _ => self.high_tile(addr),
+        }
+    }
+
+    /// The same, for the higher numbers.
+    fn high_tile(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.exp_mmc3_high_tile self.now self.now.mmc3.regs
+            (specs.mmc3_chr_bank self.now.mmc3 addr)
+            (specs.mmc3_chr_bank self.now.mmc3 (specs.exp_mmc3_shifted self.now addr))
+            (specs.exp_mmc3_kib addr) }
+    {
+        let k = ((addr as usize) >> 10) & 0x07;
+        let c = self.mmc3.chr_bank(addr);
+        let w = (self.mmc3.chr_bank(self.shifted(addr)) << 1) | (k & 1);
+        let r0 = self.reg(0);
+        let r1 = self.reg(1);
+        match self.kind {
+            ExpMmc3Kind::M566 => {
+                among(c, if (r0 & 2) != 0 { 0x7F } else { 0xFF }, ((r0 << 7) & 0x80) | ((r0 << 4) & 0x700))
+            }
+            ExpMmc3Kind::M567 => if r0 == 0x0F { (w & 0x1FF) | 0x400 } else { (c & 0x7F) | ((r0 << 7) & 0x380) },
+            ExpMmc3Kind::M568 => among(c, if (r0 & 0x20) != 0 { 0xFF } else { 0x7F }, r0 << 4),
+            ExpMmc3Kind::M568One => among(c, 0x7F, (r0 << 3) & 0x180),
+            ExpMmc3Kind::M569 => {
+                if (r0 & 4) != 0 {
+                    among(w, 0x1FF, r0 << 7)
+                } else {
+                    among(c, if (r0 & 2) != 0 { 0xFF } else { 0x7F }, r0 << 7)
+                }
+            }
+            ExpMmc3Kind::M572 | ExpMmc3Kind::M596 | ExpMmc3Kind::M616 => among(c, 0x7F, r0 << 7),
+            ExpMmc3Kind::M578 => among(c, if (r0 & 6) == 6 { 0xFF } else { 0x7F }, r0 << 7),
+            ExpMmc3Kind::M597 => {
+                among(
+                    c,
+                    if (r0 & 1) != 0 { 0xFF } else { 0x7F },
+                    ((r0 << 6) & 0x80) | (if (r0 & 2) == 0 { (r0 << 8) & 0x100 } else { 0 }),
+                )
+            }
+            ExpMmc3Kind::M618 => if (r0 & 0x80) != 0 { (w & 0x1FF) | 0x200 } else { c | ((r0 << 6) & 0x100) },
+            ExpMmc3Kind::M618One => if (r0 & 0x80) != 0 { (w & 0x1FF) | 0x200 } else { c | ((r0 << 7) & 0x100) },
+            ExpMmc3Kind::M618Two => {
+                among(
+                    c,
+                    if (r1 & 4) != 0 { 0xFF } else if (r0 & 0x80) != 0 { 0x3F } else { 0x7F },
+                    ((r0 << 5) & 0x100) | ((r0 << 1) & 0x80) | ((r0 >> 1) & 0x40),
+                )
+            }
+            ExpMmc3Kind::M620 | ExpMmc3Kind::M629 => (c & 0x7F) | ((r0 << 1) & 0x80),
+            ExpMmc3Kind::M630 => among(c, 0x7F, r0 << 6),
+            // 631.
+            _ => {
+                among(
+                    c,
+                    if (r0 & 0x10) != 0 { 0xFF } else if (r0 & 0x20) != 0 { 0x3F } else { 0x7F },
+                    ((r0 << 7) & 0x180) | ((r0 << 1) & 0x40),
+                )
+            }
+        }
+    }
+
+    /// Whether the tiles are in the CHR RAM that two boards have beside the ROM.
+    fn shows_ram(&self) -> bool
+        ensures sem { result ≡ specs.exp_mmc3_shows_ram self.now }
+    {
+        match self.kind {
+            ExpMmc3Kind::M480One => (self.byte(0) & 0x20) != 0,
+            ExpMmc3Kind::M616 => (self.byte(0) & 4) != 0,
+            _ => false,
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.exp_mmc3_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        if self.shows_ram() {
+            read_chr(&[], chr_ram, CHR_8K, 0, addr)
+        } else {
+            read_chr(chr, chr_ram, CHR_1K, self.low_tile(addr), addr)
+        }
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.exp_mmc3_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        if self.shows_ram() {
+            write_chr(&[], chr_ram, CHR_8K, 0, addr, data);
+        } else {
+            write_chr(chr, chr_ram, CHR_1K, self.low_tile(addr), addr, data);
+        }
+    }
+
+    /// The nametables are the MMC3's, or, for a game of a board with one screen, by a line of its first tiles'
+    /// bank.
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.exp_mmc3_arrangement self.now }
+    {
+        let one = match self.kind {
+            ExpMmc3Kind::M566 => (self.byte(0) & 0x80) != 0,
+            ExpMmc3Kind::M618Two => (self.byte(1) & 8) != 0,
+            _ => false,
+        };
+        if one { single((self.mmc3.chr_bank(0) & 0x80) != 0) } else { self.mmc3.arrangement() }
+    }
+}

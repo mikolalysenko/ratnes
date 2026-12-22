@@ -1,0 +1,241 @@
+//! What the CPU reads from and writes to the EXPERIMENTAL boards of `exp_mmc3.rt`.
+#![dialect(Rust)]
+
+use super::exp_mmc3::{ExpMmc3, ExpMmc3Kind};
+use super::{bank_offset, read_prg_ram, write_prg_ram};
+
+const PRG_8K: usize = 8192;
+
+impl ExpMmc3 {
+    /// The address that the ROM sees. Solder pads, which are open, take the place of its lowest lines on some
+    /// boards.
+    fn rom_addr(&self, addr: u16) -> u16
+        ensures sem { result ≡ specs.exp_mmc3_rom_addr self.now addr }
+    {
+        let r0 = self.byte(0);
+        match self.kind {
+            ExpMmc3Kind::M490 => if (r0 & 0x80) != 0 { addr & 0xFFFE } else { addr },
+            ExpMmc3Kind::M597 => if (r0 & 0x20) != 0 { addr & 0xFFFE } else { addr },
+            ExpMmc3Kind::M503 => if (r0 & 0x20) != 0 { addr & 0xFFFC } else { addr },
+            ExpMmc3Kind::M511 | ExpMmc3Kind::M511One => if (r0 & 8) != 0 { addr & 0xFFFC } else { addr },
+            ExpMmc3Kind::M568 => if (r0 & 0x40) != 0 { addr & 0xFFF0 } else { addr },
+            _ => addr,
+        }
+    }
+
+    /// Whether the cartridge has RAM at $6000-$7FFF that answers whatever the MMC3 says.
+    fn has_ram(&self) -> bool
+        ensures sem { result ≡ specs.exp_mmc3_has_ram self.now }
+    {
+        match self.kind {
+            ExpMmc3Kind::M509 | ExpMmc3Kind::M510 | ExpMmc3Kind::M596 => true,
+            _ => false,
+        }
+    }
+
+    /// Whether pads answer at $6000-$7FFF.
+    fn has_pads(&self) -> bool
+        ensures sem { result ≡ specs.exp_mmc3_has_pads self.now }
+    {
+        match self.kind {
+            ExpMmc3Kind::M505 | ExpMmc3Kind::M507 | ExpMmc3Kind::M508 => true,
+            _ => false,
+        }
+    }
+
+    /// 484 is an MMC3 with its usual RAM, and a register elsewhere.
+    fn is_plain(&self) -> bool
+        ensures sem { result ≡ specs.exp_mmc3_is_plain self.now }
+    {
+        match self.kind {
+            ExpMmc3Kind::M484 => true,
+            _ => false,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.exp_mmc3_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                Some(prg[bank_offset(prg.len(), PRG_8K, self.page(addr), self.rom_addr(addr))])
+            }
+        } else if addr < 0x6000 {
+            None
+        } else if self.has_ram() || (self.is_plain() && self.mmc3.prg_ram_enable) {
+            read_prg_ram(prg_ram, addr)
+        } else if self.has_pads() {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the MMC3 takes a write to $6000-$7FFF for its RAM, where these boards have their register.
+    fn ram_write(&self) -> bool
+        ensures sem { result ≡ specs.exp_mmc3_ram_write self.now }
+    {
+        let on = match self.kind {
+            ExpMmc3Kind::M567 | ExpMmc3Kind::M569 | ExpMmc3Kind::M597 | ExpMmc3Kind::M616 | ExpMmc3Kind::M618
+            | ExpMmc3Kind::M618One | ExpMmc3Kind::M618Two | ExpMmc3Kind::M629 | ExpMmc3Kind::M630
+            | ExpMmc3Kind::M631
+                => self.mmc3.prg_ram_enable,
+            _ => true,
+        };
+        on && !self.mmc3.prg_ram_write_protect
+    }
+
+    /// Whether a write below $8000 reaches the board's register.
+    fn reached(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.exp_mmc3_reached self.now addr }
+    {
+        let ram = addr >= 0x6000;
+        match self.kind {
+            ExpMmc3Kind::M484 => (addr & 0xF000) == 0x5000,
+            ExpMmc3Kind::M475 | ExpMmc3Kind::M480 | ExpMmc3Kind::M480One | ExpMmc3Kind::M480Two => ram,
+            ExpMmc3Kind::M478 => ram && (self.byte(1) & 0x60) != 0,
+            ExpMmc3Kind::M620 => (addr & 0x0100) != 0 && (!ram || self.ram_write()),
+            _ => ram && self.ram_write(),
+        }
+    }
+
+    /// Whether the register has locked itself.
+    fn locked(&self) -> bool
+        ensures sem { result ≡ specs.exp_mmc3_locked self.now }
+    {
+        match self.kind {
+            ExpMmc3Kind::M509 => (self.byte(0) & 0x20) != 0,
+            ExpMmc3Kind::M510 => self.byte(0) != 0,
+            ExpMmc3Kind::M572 | ExpMmc3Kind::M596 => (self.byte(0) & 8) != 0,
+            ExpMmc3Kind::M484 => (self.byte(0) & 0x80) != 0,
+            _ => false,
+        }
+    }
+
+    fn write_register(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.exp_mmc3_write_register self.old addr «data» }
+    {
+        let lines = (addr & 0xFF) as u8;
+        match self.kind {
+            ExpMmc3Kind::M480 | ExpMmc3Kind::M480One | ExpMmc3Kind::M490 | ExpMmc3Kind::M503 | ExpMmc3Kind::M504
+            | ExpMmc3Kind::M506 | ExpMmc3Kind::M509 | ExpMmc3Kind::M511 | ExpMmc3Kind::M511One
+            | ExpMmc3Kind::M566 | ExpMmc3Kind::M567 | ExpMmc3Kind::M568 | ExpMmc3Kind::M568One
+            | ExpMmc3Kind::M569 | ExpMmc3Kind::M572 | ExpMmc3Kind::M597 | ExpMmc3Kind::M616 | ExpMmc3Kind::M630
+                => self.regs[0] = lines,
+            ExpMmc3Kind::M475 => self.regs[0] = if (self.byte(1) & 0x01) != 0 { lines } else { data },
+            ExpMmc3Kind::M480Two => {
+                if (self.byte(0) & 0x30) == 0 {
+                    self.regs[0] = lines;
+                } else if (addr & 0x0100) != 0 {
+                    self.regs[1] = lines >> 4;
+                } else {
+                    self.regs[1] = ((data << 1) & 0x02) | ((data >> 4) & 0x01);
+                }
+            }
+            ExpMmc3Kind::M478 => {
+                self.regs[0] = lines;
+                self.regs[1] = data;
+            }
+            ExpMmc3Kind::M505 => {
+                self.regs[0] = lines ^ 0x1C;
+                self.regs[1] = (addr >> 8) as u8;
+            }
+            ExpMmc3Kind::M618 | ExpMmc3Kind::M618One | ExpMmc3Kind::M618Two => {
+                self.regs[0] = data;
+                self.regs[1] = lines;
+            }
+            ExpMmc3Kind::M629 => self.regs[0] = (self.byte(0) & 0xCF) | (data & 0x30),
+            _ => self.regs[0] = data,
+        }
+    }
+
+    /// The MMC3's register `index` with two of its lines from the latch.
+    fn kept_478(&self, index: usize, low: u8) -> u8
+        requires inside { index < 8 }
+        ensures sem { result ≡ specs.exp_mmc3_kept_478 self.now index low }
+    {
+        ((self.mmc3.bank(index) & 0xE7) as u8) | low
+    }
+
+    /// 478, for games of CNROM: a write picks two lines of all of the MMC3's CHR banks.
+    fn write_478(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.exp_mmc3_write_478 self.old «data» }
+    {
+        let low = (data << 3) & 0x18;
+        self.mmc3.regs = [
+            self.kept_478(0, low),
+            self.kept_478(1, low),
+            self.kept_478(2, low),
+            self.kept_478(3, low),
+            self.kept_478(4, low),
+            self.kept_478(5, low),
+            self.mmc3.regs[6],
+            self.mmc3.regs[7],
+        ];
+    }
+
+    /// Whether a write to $8000-$FFFF goes to the board instead of the MMC3.
+    fn takes(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.exp_mmc3_takes self.now addr }
+    {
+        match self.kind {
+            ExpMmc3Kind::M578 => (addr & 0x0002) != 0,
+            _ => false,
+        }
+    }
+
+    fn write_upper(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        requires upper { 32768 ≤ addr }
+        ensures sem { self.new ≡ specs.exp_mmc3_write_upper self.old addr «data» }
+        ensures ram { prg_ram.new ≡ prg_ram.old }
+    {
+        let latch = match self.kind {
+            ExpMmc3Kind::M478 => (self.byte(1) & 0x80) == 0,
+            _ => false,
+        };
+        if latch {
+            self.write_478(data);
+        } else if self.takes(addr) {
+            self.write_register(addr, data);
+        } else {
+            self.mmc3.cpu_write(prg_ram, addr, data);
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.exp_mmc3_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.exp_mmc3_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        if addr >= 0x8000 {
+            self.write_upper(prg_ram, addr, data);
+        } else {
+            let on = self.has_ram() || (self.is_plain() && self.mmc3.prg_ram_enable);
+            if addr >= 0x6000 && on && !self.mmc3.prg_ram_write_protect {
+                write_prg_ram(prg_ram, addr, data);
+            }
+            if self.reached(addr) && !self.locked() {
+                self.write_register(addr, data);
+            }
+        }
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.exp_mmc3_irq self.now }
+    {
+        self.mmc3.irq()
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.exp_mmc3_cpu_clock self.old }
+    {
+        self.mmc3.cpu_clock();
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.exp_mmc3_ppu_addr self.old addr }
+    {
+        self.mmc3.ppu_addr(addr);
+    }
+}
