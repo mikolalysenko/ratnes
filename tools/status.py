@@ -661,65 +661,26 @@ def check_readme(issues, root, m):
     tv_m, tv_pm = m["tasvideos.total.matched"], m["tasvideos.total.pct_matched"]
     ac_p, ac_t = m["expected.accuracycoin.pass"], m["expected.accuracycoin.total"]
 
-    check_regex(issues, rel, text, "status verdict", r"(\d+ of \d+) pass \(`\d+ / \d+` on TASVideos", f"{v_pass} of {v_judged}")
-    check_regex(issues, rel, text, "status TASVideos", r"pass \(`(\d+ / \d+)` on TASVideos", f"{tv_p} / {tv_t}")
-    check_regex(issues, rel, text, "status TASVideos pct", r"TASVideos NESAccuracyTests, `(\d+\.\d+%` of \d+ judged)", f"{tv_pm}` of {tv_m} judged")
-    check_regex(issues, rel, text, "status AccuracyCoin", r"all (\d+ of \d+) AccuracyCoin tests pass", f"{ac_p} of {ac_t}")
-    check_regex(
-        issues, rel, text, "proved crates count",
-        r"Every function of all (\w+) (?:machine )?crates",
-        {7: "seven", 8: "eight", 9: "nine", 10: "ten"}.get(m["crates.count"], str(m["crates.count"])),
-    )
-    check_regex(issues, rel, text, "proved fns", r"machine crates \(`([\d,]+)` functions", fmt_int(m["crates.fns"]))
-    check_regex(issues, rel, text, "proved partial", r"functions, `(\d+ #\[partial\])`\)", f"{m['crates.partial']} #[partial]")
-    check_regex(issues, rel, text, "proved antt lines", r"proved in `([\d,]+)` lines of AnTT", fmt_int(m["repo.antt_lines"]))
-    check_regex(
-        issues, rel, text, "proved axioms",
-        r"with (\w+) axioms",
-        "zero" if m["crates.axioms"] == 0 else str(m["crates.axioms"]),
-    )
     check_regex(issues, rel, text, "table AccuracyCoin", r"\| \*\*AccuracyCoin\*\* \| \*\*(\d+ / \d+)\*\*", f"{ac_p} / {ac_t}")
     check_regex(issues, rel, text, "table TASVideos", r"\| \*\*TASVideos NESAccuracyTests\*\* \| \*\*(\d+ / \d+)\*\*", f"{tv_p} / {tv_t}")
     check_regex(issues, rel, text, "table TASVideos pct", r"TASVideos NESAccuracyTests\*\* \| \*\*\d+ / \d+\*\* \(`(\d+\.\d+%` of \d+ judged)", f"{tv_pm}` of {tv_m} judged")
-    check_regex(issues, rel, text, "table verdict ROMs", r"\| \*\*Hardware verdict test ROMs\*\* \| \*\*(\d+ / \d+)\*\* judged", f"{v_pass} / {v_judged}")
-    check_regex(issues, rel, text, "table verdict breakdown", r"judged \(`(\d+` blargg · `\d+` onscreen · `\d+` picture)\)", f"{m['expected.blargg.pass']}` blargg · `{m['expected.onscreen.pass']}` onscreen · `{m['expected.pictures.pass']}` picture")
-    check_regex(issues, rel, text, "table unsupported count", r"\| `(\d+)` additional ROMs need unsupported mappers", str(m["expected.blargg.unsupported"]))
-    check_regex(issues, rel, text, "repo commits", r"Built across `(\d+)` commits", str(m["git.commits"]))
-    check_regex(issues, rel, text, "repo total lines", r"commits \(`([\d,]+)` total lines:", fmt_int(m["repo.total_lines"]))
-    check_regex(issues, rel, text, "repo rt lines", r"`([\d,]+)` Rattle `\.rt`", fmt_int(m["repo.rt_lines"]))
-    check_regex(issues, rel, text, "repo antt lines", r"`([\d,]+)` AnTT specs & proofs", fmt_int(m["repo.antt_lines"]))
-    check_regex(issues, rel, text, "repo py lines", r"`([\d,]+)` Python", fmt_int(m["repo.py_lines"]))
-    check_regex(issues, rel, text, "repo docs lines", r"`([\d,]+)` docs\):", fmt_int(m["docs.md_lines"]))
-    for cname in sorted(k.split(".")[1] for k in m if k.startswith("crate.") and k.endswith(".rt_lines")):
-        exp_row = (
-            f"{fmt_int(m[f'crate.{cname}.rt_lines'])} | "
-            f"{fmt_int(m[f'crate.{cname}.spec_lines'])} | "
-            f"{fmt_int(m[f'crate.{cname}.proof_lines'])} | "
-            f"{m[f'crate.{cname}.fns']} (`{m[f'crate.{cname}.partial']}`)"
-        )
-        check_regex(
-            issues, rel, text, f"crate row {cname}",
-            rf"\| `crates/{cname}` \| ([\d,]+ \| [\d,]+ \| [\d,]+ \| \d+ \(`\d+`\)) \|",
-            exp_row,
-        )
-    exp_tot = (
-        f"**{fmt_int(m['crates.rt_lines'])}** | "
-        f"**{fmt_int(m['crates.spec_lines'])}** | "
-        f"**{fmt_int(m['crates.proof_lines'])}** | "
-        f"**{m['crates.fns']} (`{m['crates.partial']}`)**"
-    )
+    check_regex(issues, rel, text, "table verdict ROMs", r"\| \*\*`nes-test-roms`\*\* \| \*\*(\d+ / \d+)\*\* judged", f"{v_pass} / {v_judged}")
     check_regex(
-        issues, rel, text, "crates total row",
-        r"\| \*\*Total \(`crates/`\)\*\* \| (\*\*[\d,]+\*\* \| \*\*[\d,]+\*\* \| \*\*[\d,]+\*\* \| \*\*\d+ \(`\d+`\)\*\*) \|",
-        exp_tot,
+        issues, rel, text, "table verdict breakdown",
+        r"\| `(\d+` blargg · `\d+` onscreen · `\d+` picture) · `\d+` audio",
+        f"{m['expected.blargg.pass']}` blargg · `{m['expected.onscreen.pass']}` onscreen · `{m['expected.pictures.pass']}` picture",
     )
-    check_regex(issues, rel, text, "host src rt lines", r"\+ ([\d,]+)` host `src/\*\.rt`", fmt_int(m["src.rt_lines"]))
-    check_regex(issues, rel, text, "tools rt lines", r"src/\*\.rt`, `([\d,]+)` `tools/\*\.rt`", fmt_int(m["tools.rt_lines"]))
-    check_regex(issues, rel, text, "tools proof lines", r"`tools/\*\.rt`, `([\d,]+)` tool proof lines", fmt_int(m["tools.proof_lines"]))
-    check_regex(issues, rel, text, "nes theorems", r"memory map \(`(\d+)` theorems\)", str(m["crate.nes.pub_theorems"]))
-    check_regex(issues, rel, text, "apu methods", r"sound unit \(`(\d+)` methods", str(m["crate.apu.ensures_sem"]))
-    check_regex(issues, rel, text, "cart boards", r"cartridge boards \(`(\d+)` board modules", str(m["crate.cart.boards"]))
-    check_regex(issues, rel, text, "formal stmt totality", r"\*\*Proved\*\* \((\d+/\d+ crates, \d+ fns)\)", f"{m['crates.count']}/{m['crates.count']} crates, {m['crates.fns']} fns")
+    check_regex(issues, rel, text, "table audio count", r"picture · `(\d+)` audio", str(m["expected.audio.pass"]))
+    check_regex(issues, rel, text, "table unsupported count", r"`0` failures, `(\d+)` unsupported", str(m["expected.blargg.unsupported"]))
+    check_regex(
+        issues, rel, text, "footnote crates count",
+        r"every function across all (\w+) machine crates",
+        {7: "seven", 8: "eight", 9: "nine", 10: "ten"}.get(m["crates.count"], str(m["crates.count"])),
+    )
+    check_regex(issues, rel, text, "footnote fns", r"machine crates \(`([\d,]+)` functions", fmt_int(m["crates.fns"]))
+    check_regex(issues, rel, text, "footnote partial", r"functions, `(\d+ #\[partial\])`", f"{m['crates.partial']} #[partial]")
+    check_regex(issues, rel, text, "footnote axioms", r"#\[partial\]`, `(\d+)` axioms", str(m["crates.axioms"]))
+    check_regex(issues, rel, text, "footnote antt lines", r"tied to `([\d,]+)` lines of AnTT", fmt_int(m["repo.antt_lines"]))
 
 
 def check_comparison(issues, root, m):
@@ -796,7 +757,7 @@ def check_comparison(issues, root, m):
 def check_properties(issues, root, m):
     rel = "docs/properties.md"
     text = read_text(os.path.join(root, rel))
-    for cname in ("cpu", "apu", "cart", "movie", "ppu", "nes", "search", "exact"):
+    for cname in ("cpu", "apu", "cart", "movie", "ppu", "nes", "search", "exact", "lift"):
         if f"crate.{cname}.fns" not in m:
             continue
         check_regex(
@@ -849,7 +810,7 @@ def check_svg(issues, root, m):
     check_regex(issues, rel, text, "header commits", r"LoC · (\d+) commits", str(m["git.commits"]))
     check_regex(issues, rel, text, "header axioms", r"commits · (\d+) axioms", str(m["crates.axioms"]))
     check_regex(issues, rel, text, "KPI AccuracyCoin", r">(\d+ / \d+)</text>\s*<text[^>]*>AccuracyCoin", f"{m['expected.accuracycoin.pass']} / {m['expected.accuracycoin.total']}")
-    check_regex(issues, rel, text, "KPI total fns", r">(\d+ / \d+)</text>\s*<text[^>]*>Total functions", f"{m['crates.fns']} / {m['crates.fns']}")
+    check_regex(issues, rel, text, "KPI total fns", r">([\d,]+ / [\d,]+)</text>\s*<text[^>]*>Total functions", f"{fmt_int(m['crates.fns'])} / {fmt_int(m['crates.fns'])}")
     check_regex(issues, rel, text, "KPI crates count", r"Total functions \((\d+/\d+) crates\)", f"{m['crates.count']}/{m['crates.count']}")
     check_regex(issues, rel, text, "KPI AnTT LoC", r">([\d,]+) LoC</text>\s*<text[^>]*>AnTT specs", fmt_int(m["repo.antt_lines"]))
     check_regex(issues, rel, text, "KPI AnTT split", r">AnTT specs \(([\d.]+k\) \+ proofs \([\d.]+k)\)</text>", f"{fmt_k(m['crates.spec_lines'])}) + proofs ({fmt_k(m['crates.proof_lines'])}")
@@ -868,7 +829,7 @@ def check_svg(issues, root, m):
         tot = rt + antt
         check_regex(
             issues, rel, text, f"svg crate {cname} fns",
-            rf">{cname}</text>\s*<text[^>]*>✓ (\d+) fns</text>",
+            rf">{cname}</text>\s*<text[^>]*>(?:✓ )?(\d+) fns</text>",
             str(m[f"crate.{cname}.fns"]),
         )
         check_regex(

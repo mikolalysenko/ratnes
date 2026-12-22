@@ -271,13 +271,9 @@ Where our measurement differs from (or cannot check) the TASVideos claims:
 
 ### Tests where published tables say another emulator passes and `ratnes` does not
 
-Every non-pass among the 147 matched rows in `tests/expected/{blargg,onscreen,pictures}.txt` is listed below with verbatim cell text from TASVideos
-(page last edited 2026-09-15; `ratnes` column updated 2026-12-20 from `tests/expected`; references as measured).
-(`dmc_dma_during_read4/double_2007_read`, `nmi_sync/demo_ntsc`,
-`mmc3_irq_tests/5.MMC3_rev_A`, `mmc3_test/4-scanline_timing`, `mmc3_test/6-MMC6`,
-`scanline/scanline`, and `blargg_ppu_tests_2005.09.15b/power_up_palette` under
-`--power-on-palette blargg-nes` now **pass**; `nrom368/fail368` passes;
-`MMC1_A12/mmc1_a12`, PAL `nmi_sync/demo_pal`, and `scrolltest/scroll` **fail**.)
+None of the 156 TASVideos rows fail or are unsupported in `ratnes` (`156 / 156` pass). The
+historical table below records the three rows that previously differed (verbatim cell text from
+TASVideos, page last edited 2026-09-15; all three now pass in `tests/expected/`):
 
 | Test ROM | `ratnes` result | FCEUX (old / new, `r2085`) | BizHawk (`2.3`) | Mesen | Nestopia (`1.53.1`) | Nintendulator | puNES | NES (+PowerPak) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -285,7 +281,11 @@ Every non-pass among the 147 matched rows in `tests/expected/{blargg,onscreen,pi
 | `blargg_ppu_tests_2005.09.15b/power_up_palette` | `pass` (`--power-on-palette blargg-nes`; was `fail $02`) | Fail / Fail ($02) | **Pass** | **Pass** | **Pass** | Fail (0.9.70) | Fail ($02) | Fail (powerpak?) |
 | `scanline/scanline` | `pass` (was `fail frame 120: 0 err px; frame 121: 10 err px in star column`) | **Pass** / **Pass** | Fail | **Pass** | **Pass** | Fail? (0.9.70) [1] | Fail | Test |
 
-Additional `ratnes` rows not present as separate rows in the TASVideos table (`scanline-a1/scanline.nes`, a byte-identical duplicate of `scanline/scanline.nes`, `mmc3_test_2/4-scanline_timing.nes`, `mmc3_test_2/6-MMC3_alt.nes`, and all 10 `pal_apu_tests/` ROMs now **pass**; `MMC1_A12/mmc1_a12`, PAL `nmi_sync/demo_pal`, and `scrolltest/scroll` **fail** in `pictures.txt`).
+Additional `ratnes` rows not present as separate rows in the TASVideos table
+(`scanline-a1/scanline.nes`, a byte-identical duplicate of `scanline/scanline.nes`,
+`mmc3_test_2/4-scanline_timing.nes`, `mmc3_test_2/6-MMC3_alt.nes`, all 10 `pal_apu_tests/`
+ROMs, `MMC1_A12/mmc1_a12.nes`, PAL `nmi_sync/demo_pal.nes`, and `scrolltest/scroll.nes` under
+`--ppu-warmup off`) all **pass** in `tests/expected/`.
 
 Where to look in reference emulator source (leads only; hardware tests settle who is right):
 1. `scanline/scanline`: Mesen / Nestopia odd-frame mid-scanline timing (note Mesen shows the same error pixels on one frame in four).

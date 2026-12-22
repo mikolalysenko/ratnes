@@ -17,7 +17,7 @@ and `tests/test_accuracycoin.py`.
 | `tests/expected/screen.txt` (unjudged entries) | 83 | 0 | 0 | 0 | 83 |
 | **nes-test-roms total** | **290** | **206** | **0** | **1** | **83** |
 | `tests/expected/accuracycoin.txt` (separate ROM) | 147 | 147 | 0 | 0 | 0 |
-| `tests/expected/holy_mapperel.txt` (`holy-mapperel` v0.02) | 40 | 20 | 4 | 16 | 0 |
+| `tests/expected/holy_mapperel.txt` (`holy-mapperel` v0.02) | 40 | 40 | 0 | 0 | 0 |
 | `tests/expected/famicom_tests.txt` (`Famicom-Tests/saxtest`) | 1 | 1 | 0 | 0 | 0 |
 | `tests/expected/demos.txt` (`full_nes_palette`) | 1 | 1 | 0 | 0 | 0 |
 
@@ -102,9 +102,9 @@ Of the 104 ROMs that previously had no verdict recorded:
      NES-101, and flashcart menus start with a pre-warmed PPU (`--ppu-warmup off`), under which
      `scroll.nes` passes. Both parameter verdicts are tested in `tests/test_host.py`.
 
-### Other existing failures (already tracked)
+### Previously failing ROMs (now passing)
 
-- `blargg_ppu_tests_2005.09.15b/power_up_palette.nes` (`fail $02`)
+- `blargg_ppu_tests_2005.09.15b/power_up_palette.nes` now passes under `--power-on-palette blargg-nes` (the initial palette is a console-dependent [chance parameter](nondeterminism.md)).
 
 ### MMC3-family revision selection
 
@@ -137,7 +137,7 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | `blargg_apu_2005.07.30` | Legacy APU timing & length tests | `--screen` hex code (`$01` = pass) | 11 | 11 | 0 | 0 | 0 |
 | `blargg_litewall` | NTSC raster/lightwall demos | Visual demo (no pass/fail rule) | 5 | 0 | 0 | 0 | 5 |
 | `blargg_nes_cpu_test5` | Official & unofficial 6502 opcodes | `--screen` (`All tests complete`, 3000f) | 2 | 2 | 0 | 0 | 0 |
-| `blargg_ppu_tests_2005.09.15b` | Legacy PPU palette, OAM, VBL, VRAM tests | `--screen` hex code (`$01` = pass) | 5 | 4 | 1 | 0 | 0 |
+| `blargg_ppu_tests_2005.09.15b` | Legacy PPU palette, OAM, VBL, VRAM tests | `--screen` hex code (`$01` = pass; `power_up_palette` with `--power-on-palette blargg-nes`) | 5 | 5 | 0 | 0 | 0 |
 | `branch_timing_tests` | Branch timing and page crossing | `--screen` text verdict | 3 | 3 | 0 | 0 | 0 |
 | `cpu_dummy_reads` | 6502 dummy reads | `--screen` text verdict | 1 | 1 | 0 | 0 | 0 |
 | `cpu_dummy_writes` | 6502 dummy writes | `$6000` RAM protocol | 2 | 2 | 0 | 0 | 0 |
@@ -148,18 +148,18 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | `dmc_dma_during_read4` | DMC DMA conflicts on `$2007`/`$4016` | `--screen` text / documented CRC | 5 | 5 | 0 | 0 | 0 |
 | `dmc_tests` | DMC waveform/status oscilloscope tests | `--wav` waveform & bit-count checks (`audio.txt`) | 4 | 4 | 0 | 0 | 0 |
 | `dpcmletterbox` | DPCM IRQ top/bottom letterbox split | `--png` solid `#626262` bands, frames 120–122 | 1 | 1 | 0 | 0 | 0 |
-| `exram` | MMC5 expansion RAM | Unsupported mapper (MMC5) | 1 | 0 | 0 | 1 | 0 |
+| `exram` | MMC5 expansion RAM | `--png` ExGrafix screen check (`pictures.txt`) | 1 | 1 | 0 | 0 | 0 |
 | `full_palette` | Full NTSC palette & emphasis grid | `--png` (`>=180` rows, `>=200` RGB colors) | 3 | 3 | 0 | 0 | 0 |
 | `instr_misc` | Misc 6502 instruction edge cases | `$6000` RAM protocol | 5 | 5 | 0 | 0 | 0 |
 | `instr_test-v3` | 6502 official & unofficial opcodes | `$6000` RAM protocol | 17 | 17 | 0 | 0 | 0 |
 | `instr_test-v5` | 6502 official & unofficial opcodes | `$6000` RAM protocol | 18 | 18 | 0 | 0 | 0 |
 | `instr_timing` | 6502 instruction & branch timing | `$6000` RAM protocol | 3 | 3 | 0 | 0 | 0 |
-| `m22chrbankingtest` | Mapper 22 (VRC2a) CHR banking | Unsupported mapper | 1 | 0 | 0 | 1 | 0 |
+| `m22chrbankingtest` | Mapper 22 (VRC2a) CHR banking | Visual bank cycling (`0-127.c`); human eye (`screen.txt`) | 1 | 0 | 0 | 0 | 1 |
 | `mmc3_irq_tests` | Legacy MMC3 IRQ clocking & rev A/B | `--screen` text verdict (`5.MMC3_rev_A` with `--board-revision alt`) | 6 | 6 | 0 | 0 | 0 |
 | `mmc3_test` | MMC3 IRQ counter, details, rev A/B | `$6000` RAM protocol (`6-MMC6` with `--board-revision alt`) | 6 | 6 | 0 | 0 | 0 |
 | `mmc3_test_2` | MMC3 IRQ counter (v2), rev A/B | `$6000` RAM protocol (`6-MMC3_alt` with `--board-revision alt`) | 6 | 6 | 0 | 0 | 0 |
-| `mmc5test` | MMC5 features | Unsupported mapper (MMC5) | 1 | 0 | 0 | 1 | 0 |
-| `mmc5test_v2` | MMC5 features (v2) | Unsupported mapper (MMC5) | 1 | 0 | 0 | 1 | 0 |
+| `mmc5test` | MMC5 features | Interactive visual test (v1); no automated verdict (`screen.txt`) | 1 | 0 | 0 | 0 | 1 |
+| `mmc5test_v2` | MMC5 features (v2) | Interactive MMC5 test; requires input/visual inspection (`screen.txt`) | 1 | 0 | 0 | 0 | 1 |
 | `nes15-1.0.0` | Fifteen Puzzle (NTSC & PAL) | Interactive game; PAL header claims NTSC | 2 | 0 | 0 | 0 | 2 |
 | `nes_instr_test` | 6502 instruction suite | `$6000` RAM protocol | 11 | 11 | 0 | 0 | 0 |
 | `nmi_sync` | Cycle-exact NMI sync (NTSC & PAL) | `--png` line edge (`demo_pal` with `--region pal`) | 2 | 2 | 0 | 0 | 0 |
@@ -167,7 +167,7 @@ All other MMC3 test ROMs (`1-clocking`, `2-details`, `3-A12_clocking`,
 | `ny2011` | New Year 2011 demo | Visual/music demo | 1 | 0 | 0 | 0 | 1 |
 | `oam_read` | OAM `$2004` reads | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
 | `oam_stress` | OAM read/write stress | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
-| `other` | `nestest.nes` + misc demos/unsupported ROMs | Movie on both pages for `nestest`; rest unjudged | 63 | 1 | 0 | 8 | 54 |
+| `other` | `nestest.nes` + misc demos/utilities (`LINUSMUS.NES` unreadable) | Movie on both pages for `nestest`; rest unjudged (`screen.txt`) | 63 | 1 | 0 | 1 | 61 |
 | `pal_apu_tests` | PAL APU length & frame IRQ timing | `--screen` text verdict (`--region pal`) | 10 | 10 | 0 | 0 | 0 |
 | `ppu_open_bus` | PPU open-bus decay/latch | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
 | `ppu_read_buffer` | PPU `$2007` read buffer | `$6000` RAM protocol | 1 | 1 | 0 | 0 | 0 |
@@ -236,20 +236,14 @@ documented machine-checkable verdicts were added:
 - **`holy-mapperel` v0.02** (`pinobatch/holy-mapperel`, Zlib, 18 KB `.7z`,
   SHA-256 `70f85671e21f293599baebb662faeb06a4c04e9c9ceb283d96d4197f09e4ce7a`;
   repo HEAD `4e48b59432b5f1d3c011ac830e40ddf7ed5bbc61`): 40 ROMs testing mapper
-  bank switching, PRG-RAM, CHR-RAM, mirroring, WRAM protection, and MMC3 IRQ.
+  bank switching, PRG-RAM, CHR-RAM, mirroring, WRAM protection, and MMC3 IRQ across
+  mappers 0, 1, 2, 3, 4, 7, 9, 10, 11, 28, 34, 66, 69, 78.3, 118, and 180.
   Judged in `tests/test_host.py` (`HolyMapperelMatrix`) using
   `host_screen.classify_holy_mapperel` on `--frames 1200 --screen` (6-bit ASCII
-  output) for supported mappers (0, 1, 2, 3, 4, 7) and `--blargg --cycles 10000`
-  (`status: unsupported`, exit 3) for unsupported mappers (9, 10, 11, 28, 34, 66,
-  69, 78.3, 118, 180). Results in `tests/expected/holy_mapperel.txt`: **20 pass,
-  4 fail, 16 unsupported**.
-  - **Finding — 512 KiB MMC1 (SUROM/SXROM) fails `code=0300`:**
-    `M1_P512K_CR8K_S32K.nes`, `M1_P512K_CR8K_S8K.nes`, `M1_P512K_S32K.nes`, and
-    `M1_P512K_S8K.nes` all report `fail code=0300` (`MAPTEST_PRGWIN1 | MAPTEST_PRGWIN2`,
-    both PRG windows failed in `mmc1_test_one_prg_window`). `crates/cart/src/board/mmc1.rt`
-    computes PRG bank offsets from `self.prg_bank & 0x0F` only and does not route
-    `chr_bank0` bit 4 (`$A000-$BFFF`) to PRG A18 on 512 KiB MMC1 boards
-    (https://www.nesdev.org/wiki/MMC1#SUROM).
+  output). Results in `tests/expected/holy_mapperel.txt`: **40 / 40 pass**
+  (the earlier 512 KiB MMC1 SUROM/SXROM `code=0300` failure was fixed by routing
+  `chr_bank0` bit 4 to PRG A18, and all 16 previously unsupported mappers were
+  implemented).
 - **`Famicom-Tests/saxtest`** (`HeeminTV/Famicom-Tests`, DBPL v1.1, sparse checkout
   at commit `e4c11fdd102f765320daef2a7ec412d39b81bac3`, ~5 KB fetched): tests all
   four addressing modes of unofficial `SAX` (`($E0,X)`, `zp`, `abs`, `zp,Y`).
@@ -277,7 +271,7 @@ their current upstream HEADs (`christopherpow/nes-test-roms` `95d8f621ae55`,
 
 | Candidate | License | Pinned commit / release | Size | In `nes-test-roms`? | Machine-checkable verdict? | Status |
 | --- | --- | --- | ---: | --- | --- | --- |
-| `pinobatch/holy-mapperel` | Zlib | `v0.02` (`70f85671e21f...`, repo `4e48b59432b5`) | 18 KB | No | Yes (on-screen 4-digit hex code + `OK`/`PROBLEM`) | **Added** (40 ROMs: 20 pass, 4 fail, 16 unsupported) |
+| `pinobatch/holy-mapperel` | Zlib | `v0.02` (`70f85671e21f...`, repo `4e48b59432b5`) | 18 KB | No | Yes (on-screen 4-digit hex code + `OK`/`PROBLEM`) | **Added** (40 ROMs: 40/40 pass) |
 | `HeeminTV/Famicom-Tests` (`saxtest`) | DBPL v1.1 | `e4c11fdd102f765320daef2a7ec412d39b81bac3` | 21 KB (5 KB sparse) | No | Yes (`saxtest.nes`: `OK`/`FAILED` for 4 `SAX` modes) | **Added** (1 ROM: 1 pass; 2 N163 ROMs excluded) |
 | `bbbradsmith/nes-audio-tests` | Permissive (`readme.md`) | `99ef107f3f3ffe19f72937507ca0820a4f5c34cd` | 263 KB | No | No (audio waveform surveys, DAC sweeps, hotswap tests) | Not added |
 | `xram64/nes-tests` | MIT | `c871f6fe06b5f00b305e977c50f0d16e1bd444dd` | 16 KB | No | No (APU players and melody loops) | Not added |

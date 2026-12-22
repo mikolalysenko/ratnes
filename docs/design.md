@@ -95,9 +95,14 @@ the ones listed.
 | `crates/ppu` | The 2C02 picture unit and its relatives, one dot at a time | `cart` |
 | `crates/apu` | The 2A03's sound channels, frame counter and DMC | |
 | `crates/nes` | The console: clocks, bus decoding, open bus, RAM, DMA, controller ports, and `cycle` | all of the above |
-| `crates/movie` | Input movies (our format and FM2) and time arithmetic | |
-| `crates/search` | What a search needs beyond the machine: names for states, tables of states seen | |
-| `src/` | The `ratnes` program: files, the command line, traces, pictures, sound, movies, search | `nes`, `movie`, `search` |
+| `crates/movie` | Input movies (`.rnm` and FM2) and exact rational time arithmetic | |
+| `crates/search` | What a search needs beyond the machine: full-key state deduplication (`SeenTable`), search trees, beam heaps | |
+| `crates/exact` | Verified single-frame exhaustive BFS solver, edge-replaying certificate checker, prefix replay, and per-cycle input reduction | `cart`, `cpu`, `ppu`, `apu`, `nes`, `search` |
+| `crates/lift` | The lifted machine **L**, proved abstract interpreter, Theorem `R1` console reduction, RLFT v1/v2/v3 certificate checker (`R3`), and `--joint` contract-book verifier | `cart`, `cpu`, `ppu`, `apu`, `nes`, `movie` |
+| `src/` | The `ratnes` program: files, the command line, traces, pictures, sound, movies, search, `pipe`, `serve` | `cart`, `nes`, `movie`, `search`, `exact` |
+
+Standalone verification harnesses and tools live under `tools/` (including `tools/liftcheck`,
+which drives `crates/lift`, and the untrusted C exploration/measurement tools under `tools/lift/`).
 
 Chips talk through values, the way the hardware talks through pins:
 
@@ -133,20 +138,37 @@ why the rules above are strict:
 - **One semantics.** Search steps the same `cycle` that the hardware tests pin. A faster path is
   only allowed as a function proved equal to it.
 
-## Why Rattle, and how the proofs will attach
+## Where game knowledge lives
 
-Rattle code is checked against contracts written in AnTT. The plan has three layers, in order:
+Keep the console independent of the game. Adding a new objective, naming a RAM byte or
+discovering a shortcut must leave `Nes::cycle`, savestates and machine identity unchanged.
+Read observations from state without issuing bus transactions. Keep any history needed to
+score a run alongside the machine in the analysis, and account for it when merging paths.
 
-1. **Now: the Rust dialect, tested.** Every file starts with `#![dialect(Rust)]`, so a bad index or
-   an overflow aborts instead of corrupting memory, and the checked build proves the program memory
-   safe. Hardware behaviour is pinned by test ROMs and per-cycle CPU traces
+Put game addresses, route assumptions, timing rules and candidate invariants in the game's
+analysis. Give shared tools explicit inputs for the properties they check. A restriction such
+as NROM, a particular interrupt pattern or a fixed set of moves belongs to the method or
+query that needs it. Report that restriction with the result. See [Game analysis](game-analysis.md)
+for the proposed organization and a second-game test using Zelda.
+
+## Why Rattle, and how the proofs attach
+
+Rattle code is checked against contracts written in AnTT. Verification is structured in three
+layers:
+
+1. **The Rust dialect, memory-safe and tested.** Every file starts with `#![dialect(Rust)]`, so a
+   bad index or an overflow aborts instead of corrupting memory, and the checked build proves the
+   program memory safe. Hardware behaviour is pinned by test ROMs and per-cycle CPU traces
    ([properties.md](properties.md)).
-2. **Next: totality.** `cycle` never panics and always returns, for every state that `power_on` and
-   `cycle` can produce and every ROM that `parse` accepts. This is the first theorem worth having: it
-   says the semantics is defined everywhere.
-3. **Then: a specification.** The same transition function written in AnTT under `specs/`, with
-   `cycle` proved to compute it. Statements about games ("this address is never executed", "this
-   state is unreachable under these inputs") are then statements about that function.
+2. **Totality.** Every function across all nine machine crates is proved `#![total]` (`0 #[partial]`,
+   `0` axioms): `cycle` never panics and always returns for every state, cartridge, and input, and
+   `run_frame` always terminates.
+3. **Functional specifications and game reductions.** Each crate's `specs/` folder writes its
+   transition function in AnTT, with the implementation proved equal to it (`ensures sem`).
+   System-level properties — NROM immutability, APU observability, verified exact search
+   (`crates/exact`), and the lifted console reduction, certificate checker, and contract-book
+   verifier (`crates/lift`) — are proved directly against those specifications, with all 256
+   6502 opcodes also mechanically exported to standalone Lean 4 ([lean.md](lean.md)).
 
 The code is shaped for this from the start: small functions, plain `match` arms, `for` loops,
 explicit `wrapping_*` arithmetic, enums instead of `dyn`, and no closures that capture `&mut`.

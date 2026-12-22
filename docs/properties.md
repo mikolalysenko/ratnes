@@ -18,8 +18,10 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 - [x] A published 17,868-frame run replays from power-on to the ending (`tests/games_smb.py`).
 - [ ] Every behaviour of the machine that the game exercises during that run is pinned by a
       hardware test that passes. [mario-coverage.md](mario-coverage.md) lists them: `$2002`'s
-      flag timing now passes (147 of 147 on AccuracyCoin), leaving four constants marked
-      `UNPINNED` on the game's path.
+      flag timing passes (`147` of `147` on AccuracyCoin), and a 74-replay sensitivity sweep
+      found `21` of `22` NTSC NROM `UNPINNED` constants insensitive across the full run
+      ([pinning.md](pinning.md)), leaving only `read_at × alignment` (which shifts boot by
+      `+1` frame while keeping `start..end = 17,826` frames invariant).
 - [x] AccuracyCoin passes whole, 147 of 147 (#18). The last test, Implicit DMA Abort, depends on
       the revision of the chip, so it became a power-on parameter
       ([nondeterminism.md](nondeterminism.md)); the default is the later chips' behaviour.
@@ -28,10 +30,10 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 - [x] The time between two events (first Start press, the axe in 8-4) is a command:
       `ratnes run --split ... --interval start..end` ([timing.md](timing.md)). By it the
       published run takes 17,826 frames, 296 + 12039893/19687500 seconds (4:56.611).
-- [ ] It can be watched and played (#12). `tools/play/play.py` serves the picture to a browser
-      and takes the keyboard, and the suite drives it over HTTP; but it has no sound, and
-      nobody has yet sat in front of it. The executable runs on x86-64 Linux only (the hosted
-      job publishes one as the artifact `ratnes-checked`).
+- [x] It can be watched and played (#12). `tools/play/play.py` drives both a desktop front end
+      (`ratnes serve`) and a browser front end with 48 kHz Web Audio and gamepad input
+      (`ratnes pipe`). The executable runs on x86-64 Linux only (the hosted job publishes one
+      as the artifact `ratnes-checked`).
 
 Verified:
 
@@ -40,16 +42,17 @@ Verified:
       exemption.
 - [ ] Equal state keys give equal futures, as a theorem and not only as a test.
 - [x] `cycle` computes the specification needed for R1 and exact search (#11): `CPU7/8`
-      (`cpu_clock_eq_fn`, `Cpu::sync`, `monitor.rt`), `NES9` (`cycle_sem`, `exec_sem`,
-      `ok_state`), all 90/90 PPU functions (71 machine functions plus all 19 savestate codec
-      functions), and `R1Console.lower`/`.exact` discharge all chip premises on `main`.
-      The equation for a whole CPU clock (`cpu_clock_eq_fn`) assumes an official opcode; the
-      105 unofficial ones are specified by separate contracts on `Cpu::clock` (`unoff`, `batch3`).
+      (`cpu_clock_eq_fn`, `Cpu::sync`, `monitor.rt`, plus all 105 unofficial opcodes via
+      `unoff`/`batch3` and a standalone Lean 4 export covering all `256/256` opcodes), `NES9`
+      (`cycle_sem`, `exec_sem`, `ok_state`), `93` specified PPU functions (machine + savestate
+      codec), and `R1Console.lower`/`.exact` discharge all chip premises on `main`.
 
 What no proof will give: that the specification matches a real console. That stays tested,
 which is why the first list is as long as the second.
 
 ## Proved
+
+![ratnes verification and hardware accuracy snapshot](media/progress-dashboard.svg)
 
 What the checked build gives every Rattle program: the executable that
 [the hosted job](../.github/workflows/check.yml) produces has no undefined behaviour. It may still
@@ -70,7 +73,7 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 108 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 31 | 0 |
 | `crates/exact` | Exact breadth-first search, prefix replay, and its edge-replaying certificate checker | 87 | 0 |
-| `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge (`R1Console`, `R1Boundary`), and RLFT v1/v2/v3 certificate checkers | 612 | 0 |
+| `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge (`R1Console`, `R1Boundary`), RLFT v1/v2/v3 certificate checkers, and `--joint` contract-book verifier | 825 | 0 |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
 in the last cycle of an eight-cycle instruction.
@@ -82,14 +85,14 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 
 | Crate | Specified and proved | Not yet |
 |---|---|---|
-| `crates/apu` | All 65 methods of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit; `save`, `key` and `load` against a written encoding; the loader's ranges as invariants of every reachable state | |
-| `crates/cart` | Every board's reads, writes and registers (49 board modules: NROM, MMC1/SNROM, UxROM, CNROM, AxROM, MMC2/MMC4, MMC3/MMC6, MMC5, Color Dreams, CPROM, VRC2/VRC4, BNROM, NINA-001/002, GxROM, FME-7, Camerica, Action 53, Mapper 78, TxSROM, UNROM-180, the single-latch boards, the register-file boards, the nametable-banking boards, the Bandai boards with serial EEPROMs, the boards with registers around an MMC3, the multicarts that choose whole games at once, NES-EVENT, the disk system's games on cartridges, the multicarts with one latch, those with an outer register, two modules of those around an MMC3, clones of the MMC3, J.Y. Company's ASIC, boards around a VRC2 or VRC4, the 8025 and the AA6023, boards with a counter of their own, boards that switch CHR RAM by themselves, multicarts around an MMC1, boards of one game or multicart, boards with several chips in one, MMC3 boards with more memory for the PPU, MMC3 boards with a flash chip or an ADPCM queue, the VRC5, boards that choose tiles by the PPU's last reads, a PIC16C54 that runs its own program, copiers' RAM cartridges, the Famicom Disk System, the experimental boards), the sound chips of the Namco 163, VRC6, VRC7, Sunsoft 5B and MMC5, nametable mapping, the header parsers, `Cart::new` (board selection and ROM preservation); `save`, `key` and `load` against a written encoding ([semantics-cart.md](semantics-cart.md)) | The codec theorems assume each RAM is under 2^32 bytes |
-| `crates/cpu` | Arithmetic and flags of every official operation, proved against the code's bit tricks; decode tables for all 256 opcodes; `save`, `key` and `load` with round-trip and key injectivity; bus pins exact for all 256 opcodes; `CPU7/8` clock function (`cpu_clock_eq_fn`), `Cpu::sync`, sequencer monitor (`monitor.rt`), interrupt polling, vector hijacking, stalled-run grant equivalence, and core range preservation ([semantics-cpu.md](semantics-cpu.md)) | Unofficial opcodes |
-| `crates/ppu` | All 90/90 functions: all 71 machine functions (`palette`, `timing`, `background`, `sprites`, `registers`, `Ppu::tick`/reset/NMI/pixel output) and all 19 savestate codec functions (`save`, `key`, `load` with `PpuValid`/`PpuKeyValid`, round-trip, and `KeyEq` key injectivity with no preconditions); 20+ proved theorem groups (NTSC 89,342/89,341-dot frames, PAL/Dendy 106,392-dot frames, VBlank set only at `(vblank_start_line, 1)`, NMI rise/fall, warm-up lock, board-generic ROM & board invariance, pre-render-to-VBL bounds; [semantics-ppu.md](semantics-ppu.md)) | |
-| `crates/nes` | The clock, controller ports, DMA unit (all 18 methods), memory map; `NES9` devices & power-on, `cycle_sem`, `exec_sem`, `ok_state`, NROM cycle range preservation, opt-in `nes::watch::frame` observer; 69 exported console theorems ([semantics-nes.md](semantics-nes.md)) | |
+| `crates/apu` | All 69 methods (`ensures sem`) of the envelope, length counter, sweep, pulse, triangle, noise, frame counter, DMC and the whole unit, plus all 26 codec functions (`save`, `key`, `load` against a written encoding, `95/95` total); the loader's ranges as invariants of every reachable state; 55/101-field `ObsEq` non-interference | |
+| `crates/cart` | Every board's reads, writes and registers (49 board modules covering 606 mapper numbers: NROM, MMC1/SNROM, UxROM, CNROM, AxROM, MMC2/MMC4, MMC3/MMC6, MMC5, Color Dreams, CPROM, VRC2/VRC4, BNROM, NINA-001/002, GxROM, FME-7, Camerica, Action 53, Mapper 78, TxSROM, UNROM-180, the single-latch boards, the register-file boards, the nametable-banking boards, the Bandai boards with serial EEPROMs, the boards with registers around an MMC3, the multicarts that choose whole games at once, NES-EVENT, the disk system's games on cartridges, the multicarts with one latch, those with an outer register, two modules of those around an MMC3, clones of the MMC3, J.Y. Company's ASIC, boards around a VRC2 or VRC4, the 8025 and the AA6023, boards with a counter of their own, boards that switch CHR RAM by themselves, multicarts around an MMC1, boards of one game or multicart, boards with several chips in one, MMC3 boards with more memory for the PPU, MMC3 boards with a flash chip or an ADPCM queue, the VRC5, boards that choose tiles by the PPU's last reads, a PIC16C54 that runs its own program, copiers' RAM cartridges, the Famicom Disk System, the experimental boards), the sound chips of the Namco 163, VRC6, VRC7, Sunsoft 5B and MMC5, nametable mapping, the header parsers, `Cart::new` (board selection and ROM preservation); `save`, `key` and `load` against a written encoding ([semantics-cart.md](semantics-cart.md)) | The codec theorems assume each RAM is under 2^32 bytes |
+| `crates/cpu` | All **256 / 256 opcodes** (151 official + 105 unofficial including `JAM`/unstable, proved against the code's bit tricks); decode tables and exact bus pins for all 256 opcodes; `save`, `key` and `load` with round-trip and key injectivity; `CPU7/8` clock function (`cpu_clock_eq_fn`), `Cpu::sync`, sequencer monitor (`monitor.rt`), interrupt polling, vector hijacking, stalled-run grant equivalence, and core range preservation ([semantics-cpu.md](semantics-cpu.md)); independent zero-Mathlib Lean 4 export passing `51,200 / 51,200` SingleStepTests cases ([lean.md](lean.md)) | `cpu_clock_eq_fn` bundles official opcodes; unofficial opcodes are specified via separate `Cpu::clock` contracts (`unoff`, `batch3`) |
+| `crates/ppu` | `93` specified functions (`74` machine functions across `palette`, `timing`, `background`, `sprites`, `registers`, `Ppu::tick`/reset/NMI/pixel output, plus all `19` savestate codec functions `save`, `key`, `load` with `PpuValid`/`PpuKeyValid`, round-trip, and `KeyEq` key injectivity with no preconditions); `20+` proved theorem groups (NTSC 89,342/89,341-dot frames, PAL/Dendy 106,392-dot frames, VBlank set only at `(vblank_start_line, 1)`, NMI rise/fall, warm-up lock, board-generic ROM & board invariance, pre-render-to-VBL bounds; [semantics-ppu.md](semantics-ppu.md)) | |
+| `crates/nes` | The clock, controller ports, DMA unit (all 18 methods), memory map; `NES9` devices & power-on (`get_first`, `dot_offset`), `cycle_sem`, `exec_sem`, `ok_state`, NROM cycle range preservation, opt-in `nes::watch::frame` observer, Vs. System panel (`Vs.antt`); `70` exported console theorems ([semantics-nes.md](semantics-nes.md)) | |
 | `crates/movie` | `.rnm` and FM2 parsers and writers proved equal to written codecs, with exact `.rnm` and FM2 round-trip theorems; exact time arithmetic (`crystal_hz`, `from_master`, `for_region`, `millis_truncated`) and `h:mm:ss.mmm` formatter (`format_hms_ms`) with canonical rational uniqueness, truncation bounds, and formatter round-trip/injectivity ([semantics-movie.md](semantics-movie.md)) | SHA-256 and MD5 compression/digest functions are total and tested only |
 | `crates/exact` | Verified single-frame exhaustive BFS solver, full-state edge-replaying certificate checker (`6` postconditions), proved prefix inspection/replay, per-cycle input reduction, and `Direct.Answer` quantifying over raw `nes_run_frame_post` competitors with no CPU premise when the sequencer monitor passes ([semantics-search.md](semantics-search.md)) | Unproved host CLI/movie loading wrapper |
-| `crates/lift` | Lifted machine **L**, proved interpreter, bit-level abstract step (zero-copy raw RAM tables, exact+wild worklist buckets, masked indexed RAM writes, straight-line in-place fast stepping); **Theorem R1 discharged on `main`** (`R1Console.lower`/`.exact`, `R1Choices.span`, `R1Interval.checked`/`.tight`, `R1Boundary` separate goal/first-exit pricing, `R1Static`/`R1Levels` with no `Chips` premise, plus 3 proved search reductions; [semantics-r1.md](semantics-r1.md)); **Theorem R3** proved across **RLFT v1, v2, and v3** (`verify_certificate_claim`, `verify_certificate_v2_claim`, `verify_certificate_v3_claim` with rational slopes, `COMB_ADD`/`COMB_MAX`, `GridTrack`, `GF_FREEZE`, conservative `KIND_ZERO` boundary cuts, and `safe_instr_progress`; [semantics-lift.md](semantics-lift.md)); CI proof-checked `liftcheck` of hosted run `50776528171` (`main` commit `a3e7451`, SHA-256 `7c565ded…`) accepted **`168` frames for any initial shift registers** (`R314`, `--expect-shifts any`, `15,718,281` members, `17,484.2 s`); before that, hosted run `50731302032` (`main` commit `9f6159d`, SHA-256 `184bd9bd343ff958904aaf6ff6aa043fc7235c434e764dc1b6160eca1103a79f`) accepted `166` frames (`R250`, packed V1, `--jobs 2`, `12,268.2 s`, `2,304,732 KiB`; `1,160,090,832` B, `11,968,521` members; held privately; bound `[166, 17826]`, gap `17,660`); earlier `afb05a0` (run `50703506984`, SHA-256 `d4cacc53afb0d694e5ee645b4f42341802a47ad43c6337ca29daf746b0643bac`) accepted the joint bracket **`[165, 17826]`** in one run (`R230`, run `50706982549`, `11,295.3 s`, `1,319,408 KiB`; `663,326,120` B, `6,678,768` members; held privately; gap `17,661`); earlier **`164` frames** in packed V1 form (`--jobs 2`, `3,383.1 s`, `1,081,156 KiB`; control rejected in `10.0 s`; run by the R1 owner as `R220`; `367,452,588` B, `3,542,883` members; held privately; gap `17,662` to `17,826f`; `164` was not checked as a joint bracket; earlier `163`: `1,819.9 s`, `1,003,460 KiB`; control rejected in `22.3 s`; owner's `R212` build, run `50700048943`, accepted in `1,586.5 s`, `1,003,600 KiB`; `383,954,512` B, `1,785,804` members; held privately; gap `17,663` to `17,826f`; no joint bracket run covers `163` yet; earlier `162`: `6679e89`, `774.3 s`, `190,600,496` B, `866,714` members; joint bracket `[162, 17826]` checked in one run by `R214` (owner's `R199` build, run `50695945496`, `1,517.4 s`, `547,488 KiB`); earlier `160` `[160, 17826]` via `R207`, `158`, and `[157, 17826]` accepted) | Scope of `R1Console`/`R1Choices`: NTSC NROM, CPU RAM filled with `0` (while `R1Choices.span` spans both initial PPU status flags, CIRAM, OAM, palette, APU parity, and the PPU's whole-dot lead), standard US NES controllers, unproved host CLI wrapper (`tools/liftcheck`) |
+| `crates/lift` | Lifted machine **L**, proved interpreter, bit-level abstract step; **Theorem R1 discharged on `main`** (`R1Console.lower`/`.exact`, `R1Choices.span` incl. whole-dot lead `0..2` and GET/PUT parity, `R1Seeded` across all 65,536 initial shift pairs, `R1Interval.checked`/`.tight`, `R1Boundary`, itineraries/deadline bands/checkpoints `R257`–`R333`, no `Chips` premise; [semantics-r1.md](semantics-r1.md)); **Theorem R3** across **RLFT v1, v2, and v3** (`GridTrack`, `GF_FREEZE`, `KIND_ZERO`, `RBLK v2`, `--observe`, `witness --visits`) plus proved **book-of-contracts** and **`--joint`** multi-book rely-guarantee checker ([semantics-lift.md](semantics-lift.md)); CI proof-checked `liftcheck` (run `50776528171`, `a3e7451`, SHA-256 `7c565ded…`) accepted **`168` frames from Start for any initial shift registers** (`R314`, `15,718,281` members, gap `17,658`; earlier joint bracket `[165, 17826]` in one run, full milestone log in [optimality.md](optimality.md)) | Scope of `R1Console`/`R1Choices`: NTSC NROM, CPU RAM filled with `0`, Reset off, standard US NES controllers, unproved host CLI wrapper (`tools/liftcheck`) |
 
 The first theorem stated against a specification
 ([`crates/apu/proofs/Observability.antt`](../crates/apu/proofs/Observability.antt)): what the
@@ -128,9 +131,10 @@ Some other functional facts are proved as well:
 | `cart::ciram_index` | Horizontal and vertical arrangements mirror the four nametables onto the console's two as documented |
 | `Ppu::nmi`, `Ppu::read` | The NMI output is the vblank flag gated by its enable bit; reading `$2002` clears the vblank flag and the write toggle |
 
-What is not proved yet: that equal state keys give equal futures. `cycle` does compute a written
-specification of the console (`ensures cycle_sem`), with the CPU's part stated as one function
-only for official opcodes ([design](design.md#why-rattle-and-how-the-proofs-will-attach)).
+What is not proved yet: that equal state keys give equal futures. `cycle` computes the written
+specification of the console (`ensures cycle_sem`), with `cpu_clock_eq_fn` bundling official
+opcodes and the 105 unofficial opcodes specified by separate contracts on `Cpu::clock`
+([design](design.md#why-rattle-and-how-the-proofs-attach)).
 
 ## Tested
 
@@ -149,11 +153,13 @@ except the last, which says so.
 | blargg `sprdma_and_dmc_dma` | The cycles that sprite DMA and DMC DMA steal | **both pass** |
 | blargg `ppu_vbl_nmi`, `vbl_nmi_timing`, `ppu_open_bus`, `ppu_read_buffer`, `oam_read`, `oam_stress` | Vblank and NMI to the dot, open bus, the read buffer, sprite memory | **all 22 pass** |
 | blargg `sprite_hit_tests`, `sprite_overflow_tests` | Sprite 0 hit and sprite overflow, their timing and the overflow bug | **all 16 pass** |
-| blargg `blargg_ppu_tests` | Palette RAM, sprite RAM, VRAM access, vblank clear time | 4 of 5: `power_up_palette` expects one console's power-on palette, which is a [chance parameter](nondeterminism.md) |
+| blargg `blargg_ppu_tests` | Palette RAM, sprite RAM, VRAM access, vblank clear time, power-up palette | **all 5 pass** (`power_up_palette` runs with `--power-on-palette blargg-nes`, a [chance parameter](nondeterminism.md)) |
 | blargg `mmc3_test`, `mmc3_test_2`, `mmc3_irq_tests` | MMC3 banking and its scanline counter | **all 18 pass** (three alternate-revision ROMs run with `--board-revision alt`) |
 | blargg `pal_apu_tests` | The APU on a PAL console | **all 10 pass** (run with `--region pal`) |
+| `dmc_tests` & `volume_tests` (`audio.txt`) | DMC waveform/status and nonlinear APU mixer ratios | **all 5 pass** (`tests/expected/audio.txt`) |
 | Other ROMs that report only on screen or by sound (83 of them) | Much else | not judged yet: listed in `tests/expected/screen.txt` |
 | AccuracyCoin | 147 tests of CPU, PPU, APU, DMA and controller details in one ROM | **147 of 147 pass**; each test is recorded in [`tests/expected/accuracycoin.txt`](../tests/expected/accuracycoin.txt) |
+| `holy-mapperel` v0.02, `Famicom-Tests/saxtest`, `full_nes_palette`, Tengen RAMBO-1 | Banking/WRAM/mirroring across 16 mappers, `SAX` addressing modes, 448-patch composite palette, mapper 64 | **40 of 40**, **1 of 1**, **1 of 1**, and **6 RAMBO-1 ROMs pass** ([`holy_mapperel.txt`](../tests/expected/holy_mapperel.txt), [`famicom_tests.txt`](../tests/expected/famicom_tests.txt), [`demos.txt`](../tests/expected/demos.txt), `tests/test_board_rambo.py`) |
 | A published tool-assisted run of Super Mario Bros. (TASVideos 1715, 17,868 frames of frame-perfect input made on FCEUX) | Everything a game depends on at once, over five minutes | **replays from power-on to the ending**, with the one-frame offset that FCEUX's power-on needs ([movie format](movie-format.md)). Not run by the hosted job: it needs the game |
 
 The rows from blargg's on are a summary of [`tests/expected/blargg.txt`](../tests/expected/blargg.txt)

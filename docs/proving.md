@@ -17,23 +17,27 @@ thread is starved, and performs no IO. `#[partial]` opts a single function out o
 A crate's proofs live in `proofs/` next to `src/`. Bazel's `rattle_library` and `rattle_binary`
 rules pick up that folder automatically; no `BUILD.bazel` edit is needed.
 
-Current status in this repository:
+Current status in this repository (all nine machine crates are proved `#![total]` with zero
+`#[partial]` and zero axioms; see [properties.md](properties.md) for full function and
+specification counts):
 
 | Crate / tool | Root mark | `#[partial]` | Proof files |
 |---|---|---|---|
-| `crates/apu` | `#![total]` (`src/lib.rt:9`) | 0 | `proofs/Lib.antt` (default tactic only) |
-| `crates/cart` | `#![total]` (`src/lib.rt:6`) | 0 | `proofs/Lib.antt`, `proofs/Invariants.antt` |
-| `crates/cpu` | `#![total]` (`src/lib.rt:14`) | 0 | `proofs/Lib.antt`, `proofs/Flags.antt` |
-| `crates/movie` | `#![total]` (`src/lib.rt:4`) | 0 | `proofs/Lib.antt`, `proofs/Invariants.antt`, `proofs/Time.antt` |
-| `crates/ppu` | `#![total]` (`src/lib.rt:14`) | 17 (still marked, waiting on `cart` in the source) | `proofs/Lib.antt`, `proofs/Invariants.antt` |
-| `crates/nes` | none yet (`ram_index` is `#[total]`) | — | `proofs/Lib.antt` (default tactic only) |
-| `crates/search` | none yet | — | none |
-| `tools/ppucheck`, `tools/statecheck` | none | — | `proofs/Lib.antt` (default tactic only) |
+| `crates/apu` | `#![total]` | 0 | `proofs/Lib.antt`, `StateCodec.antt`, `Observability.antt`, … |
+| `crates/cart` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `StateCodec.antt`, `Theorems.antt`, … |
+| `crates/cpu` | `#![total]` | 0 | `proofs/Lib.antt`, `Flags.antt`, `StateCodec.antt`, `Cycles.antt`, … |
+| `crates/movie` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `Time.antt`, `Rnm.antt`, `Fm2.antt`, … |
+| `crates/ppu` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `StateCodec.antt`, `Theorems.antt`, … |
+| `crates/nes` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `Theorems.antt`, … |
+| `crates/search` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `TableFunctional.antt`, … |
+| `crates/exact` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `Direct.antt`, … |
+| `crates/lift` | `#![total]` | 0 | `proofs/Lib.antt`, `R1Console.antt`, `CertCheckProofs.antt`, `TypedJoint.antt`, … |
+| `tools/{ppucheck,statecheck,liftcheck,…}` | checked in CI | 0 | `proofs/Lib.antt` |
 
 The `tools/builder.sh dev` and `tools/builder.sh test` commands check **no** proof. Proofs are
 checked by the hosted GitHub Actions workflow in [`.github/workflows/check.yml`](../.github/workflows/check.yml),
 which builds `//:ratnes`, `//tools/cpucheck`, `//tools/cartcheck`, `//tools/ppucheck`,
-`//tools/apucheck` and `//tools/statecheck` with `--keep_going`.
+`//tools/apucheck`, `//tools/statecheck`, and `//tools/liftcheck` with `--keep_going`.
 
 To run it on your working tree without touching your branch:
 
