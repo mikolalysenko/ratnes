@@ -1,0 +1,237 @@
+//! One state of a split, followed by its next instruction. This is the check
+//! of typed_line.rt with less work: the bytes that the instruction may write
+//! are known from the start, and all other bytes of the next row are compared
+//! with the row the state is in, a block at a time.
+//! See specs/TypedFast.antt.
+#![dialect(Rust)]
+
+use crate::abs::{AbsState, TB_FALSE};
+use crate::fast;
+use crate::routine::{self, Seen};
+use crate::typed::{self, Pact, Row, Table};
+use crate::typed_line;
+use crate::typed_spot::{self, Spots};
+use crate::typed_step::{self, BY_STEP};
+use crate::typed_edge;
+use std::simd::cmp::SimdPartialEq;
+use std::simd::Simd;
+
+ghost { from std.Option use some };
+ghost { from native.List use get_elem?, get_or };
+
+// What row r says of byte c holds in every state that m stands for.
+fn suits(t: &Table, m: &AbsState, r: &AbsState, c: u16) -> bool
+    ensures sem { result ≡ true → c < 2048 → specs.typed_fast.Suits t.now m.now r.now c }
+{
+    let x = m.ram_at(c);
+    let y = r.ram_at(c);
+    if !y.subsumes(x) { return false; }
+    if y.mask == 0xFF || x.mask != 0xFF { return true; }
+    typed::member(&t.sets, typed::kind(&t.kinds, c), x.val)
+}
+
+// The 32 numbers from i on are the same in both lists.
+fn same(xs: &[u8; 2048], ys: &[u8; 2048], i: usize) -> bool
+    requires inside { i + 32 ≤ 2048 }
+    ensures sem {
+        result ≡ true → (c : ℕ) → i ≤ c → c < i + 32 → get_or xs.now c 0 ≡ get_or ys.now c 0
+    }
+{
+    let x = Simd::<u8, 32>::from_slice(&xs[i..]);
+    let y = Simd::<u8, 32>::from_slice(&ys[i..]);
+    x.simd_eq(y).all()
+}
+
+// The states say the same of the 32 bytes from i on.
+fn alike(m: &AbsState, r: &AbsState, i: usize) -> bool
+    requires inside { i + 32 ≤ 2048 }
+    ensures sem { result ≡ true → specs.typed_fast.Alike m.now r.now i (i + 32) }
+{
+    same(&m.ram_mask, &r.ram_mask, i) && same(&m.ram_val, &r.ram_val, i)
+}
+
+// What row r says of byte c holds after the step from row a to state d.
+fn byte_ok(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, r: &AbsState, c: u16,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → c < 2048 → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now a.now 0 s u →
+        specs.typed_fast.Right t.now r.now c u
+    }
+{
+    if c >= 2048 { return true; }
+    let y = r.ram_at(c);
+    if !y.subsumes(d.ram_at(c)) { return false; }
+    y.mask == 0xFF
+        || typed_step::one_ok(prg, t, a, w, d, a, BY_STEP, c, typed::kind(&t.kinds, c))
+}
+
+fn block_ok(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, r: &AbsState, i: usize,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires inside { i + 32 ≤ 2048 }
+    ensures sem {
+        result ≡ true →
+        specs.typed_fast.Settles prg.now t.now a.now w.now d.now r.now i (i + 32)
+    }
+{
+    if alike(&a.st, r, i) { return true; }
+    let mut j: usize = i;
+    while j < i + 32 {
+        let c = j as u16;
+        if !suits(t, &a.st, r, c) && !byte_ok(prg, t, a, w, d, r, c) { return false; }
+        j += 1;
+    }
+    true
+}
+
+fn ram_ok(prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, r: &AbsState) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true →
+        specs.typed_fast.Settles prg.now t.now a.now w.now d.now r.now 0 2048
+    }
+{
+    let mut i: usize = 0;
+    while i < 2048 {
+        if !block_ok(prg, t, a, w, d, r, i) { return false; }
+        i += 32;
+    }
+    true
+}
+
+// The successor d of row a is in row r. Only the bytes z may have changed.
+fn enters(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, z: Spots, d: &AbsState, r: &Row,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires shown { specs.typed_fast.Shows w.now z.x z.y }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now a.now 0 s u →
+        specs.typed.Meets t.now r.now u
+    }
+{
+    if !r.st.non_ram_subsumes(d) { return false; }
+    byte_ok(prg, t, a, w, d, &r.st, z.x)
+        && byte_ok(prg, t, a, w, d, &r.st, z.y)
+        && ram_ok(prg, t, a, w, d, &r.st)
+        && typed_step::ones_ok(prg, t, a, w, d, a, BY_STEP, &r.ones)
+        && typed_step::twos_ok(prg, t, a, w, d, a, BY_STEP, &r.st, &r.twos)
+        && typed_step::twos_ok(prg, t, a, w, d, a, BY_STEP, &r.st, &t.pairs)
+}
+
+fn among(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, z: Spots, d: &AbsState, rs: &[Row], cap: u64,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires shown { specs.typed_fast.Shows w.now z.x z.y }
+    ensures sem {
+        result ≡ true →
+        specs.typed_line.Found prg.now t.now a.now w.now d.now a.now 0 rs.now cap
+    }
+{
+    let mut i: usize = 0;
+    while i < rs.len() {
+        let r = &rs[i];
+        if r.st.regs.pc == d.regs.pc && r.g as u64 <= cap && enters(prg, t, a, w, z, d, r) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn near(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, z: Spots, d: &AbsState, rs: &[Row], seen: &Seen,
+    cap: u64,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires shown { specs.typed_fast.Shows w.now z.x z.y }
+    ensures sem {
+        result ≡ true →
+        specs.typed_line.Found prg.now t.now a.now w.now d.now a.now 0 rs.now cap
+    }
+{
+    let mut j = routine::newest(seen, d);
+    while j > 0 && j <= rs.len() {
+        let r = &rs[j - 1];
+        if r.st.regs.pc == d.regs.pc && r.g as u64 <= cap && enters(prg, t, a, w, z, d, r) {
+            return true;
+        }
+        j = routine::prior(seen, j);
+    }
+    false
+}
+
+fn place(
+    prg: &[u8], t: &Table, x: u16, p: &Pact, ns: &[Row], seen: &Seen, a: &Row, w: &AbsState,
+    z: Spots, d: &AbsState,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires shown { specs.typed_fast.Shows w.now z.x z.y }
+    ensures sem {
+        result ≡ true → specs.typed_line.Lands prg.now t.now x p.now ns.now a.now w.now d.now
+    }
+{
+    if d.dmc_active != TB_FALSE { return false; }
+    let Some(cap) = typed_line::room(w, a, d, x) else { return false };
+    among(prg, t, a, w, z, d, &p.exits, cap) || near(prg, t, a, w, z, d, ns, seen, cap)
+}
+
+// A state that marks the bytes z and no others.
+fn shadow(n: &AbsState, z: Spots) -> AbsState
+    ensures sem { specs.typed_fast.Shows result z.x z.y }
+{
+    let mut w = *n;
+    w.ram_mask = [0; 2048];
+    if z.x < 2048 { w.ram_mask[z.x as usize] = 1; }
+    if z.y < 2048 { w.ram_mask[z.y as usize] = 1; }
+    w
+}
+
+fn marked(w: &AbsState, c: u16) -> bool
+    ensures sem { result ≡ true → c < 2048 → get_or w.now.ram_mask c 0 ≡ 0 → ⊥ }
+{
+    c >= 2048 || w.ram_mask[c as usize] != 0
+}
+
+fn each_ok(
+    prg: &[u8], t: &Table, x: u16, p: &Pact, ns: &[Row], seen: &Seen, a: &Row, w: &AbsState,
+    z: Spots,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires shown { specs.typed_fast.Shows w.now z.x z.y }
+    ensures sem {
+        result ≡ true → specs.typed_fast.Follows prg.now t.now x p.now ns.now a.now w.now
+    }
+{
+    let Some(outs) = typed_step::after(prg, &a.st) else { return false };
+    let mut i: usize = 0;
+    while i < outs.len() {
+        if !place(prg, t, x, p, ns, seen, a, w, z, &outs[i].node.st) { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// Every successor of row a is in a row of the list or in an exit.
+pub(crate) fn case_ok(
+    prg: &[u8], t: &Table, x: u16, p: &Pact, ns: &[Row], seen: &Seen, a: &Row,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem { result ≡ true → specs.typed_line.Goes prg.now t.now x p.now ns.now a.now }
+{
+    let Some(z) = typed_spot::spots(prg, &a.st) else { return false };
+    if !marked(&p.w, z.x) || !marked(&p.w, z.y) { return false; }
+    let w = shadow(&a.st, z);
+    let mut cur = typed_edge::node(&a.st);
+    if let Some(d) = fast::preview(prg, &cur, &[]) {
+        fast::apply(&mut cur, d);
+        return place(prg, t, x, p, ns, seen, a, &w, z, &cur.st);
+    }
+    each_ok(prg, t, x, p, ns, seen, a, &w, z)
+}

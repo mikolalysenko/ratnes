@@ -1,0 +1,113 @@
+-- From the frame of a routine, which marks bytes, to the bytes written.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbx, MAbs, MAby, MAcc, MBrk, MImp, MImm, MIzx, MIzy,
+    MJmpAbs, MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
+    Mem, Mode, Op, apply_rmw, is_rmw, is_store, mode_tag, store_byte, u16_of, wrap16_add
+from Rattle.lift.crate.proofs.IndexedWrites use Away, single
+from Rattle.lift.crate.proofs.PotLemmas use read_only_mode_preserves_ram
+from Rattle.lift.crate.proofs.Routine use stack_ok
+from Rattle.lift.specs.Interp use no_zpy_rmw
+from Rattle.lift.specs.Machine use LState, Pads, finish_instr_state, is_ram_addr
+from Rattle.lift.specs.Routine use Grants
+from Rattle.lift.specs.TypedSpot use At, Points, Spares
+from Rattle.lift.types use abs-AbsState as Dense
+from RattleGenerated.Prelude use List, true, ◌≡◌, ◌⊎◌
+from native.List use get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length, lengths, replicate, set
+from std.Bool use cond, false
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Every byte is marked except c.
+marked : List ℕ
+marked = replicate 2048 1
+
+abbrev but : Dense → ℕ → Dense
+but n c = record n { ram_mask = set marked c 0 }
+
+grants_but : (n : Dense) (c e : ℕ) → (e < 8192 → e % 2048 ≡ c → ⊥) → Grants (but n c) e
+unfolding marked
+grants_but n c e other low clear =
+    let in_ram : e % 2048 < 2048 = omega in
+    let kept = get_or-set-ne marked c (e % 2048) 0 0 (λ eq. other low (sym eq)) in
+    let one : get_or marked (e % 2048) 0 ≡ 1 = get_or-replicate 1 0 {i = e % 2048} 2048 in_ram in
+    absurd (grind_qf only (kept, one, clear))
+
+clear_but : (n : Dense) (c : ℕ) → c < 2048 → get_or (but n c).ram_mask c 0 ≡ 0
+unfolding marked
+clear_but n c small =
+    let len : length marked ≡ 2048 = grind only lengths in
+    get_or-set_same marked c 0 0 (omega only (small, len))
+
+pub stack_spot : (prg : List ℕ) (n : Dense) (k y : ℕ) →
+    (k ≡ 28) ⊎ (k ≡ 31) → n.regs.s.mask ≡ 255 → 2 ≤ n.regs.s.val → n.regs.s.val < 256 →
+    (k ≡ 28 → y ≡ 255 + n.regs.s.val) → Spares prg n k (256 + n.regs.s.val) y
+stack_spot prg n k y kind fixed low byte at c small one two =
+    stack_ok prg n (but n c) k kind fixed low
+        (grants_but n c (256 + n.regs.s.val) (λ _ eq. one (omega only (eq, byte))))
+        (λ jsr. let is = at jsr in grants_but n c (255 + n.regs.s.val) (λ _ eq. two (omega only (eq, byte, is))))
+        c small (clear_but n c small)
+
+kinds : (op : Op) → (is_store op ≡ true) ⊎ ((is_store op ≡ false) × (is_rmw op ≡ true))
+    ⊎ ((is_store op ≡ false) × (is_rmw op ≡ false))
+kinds op = grind_qf
+
+pub wide_sum : (l h i : ℕ) → l < 256 → h < 256 → i < 256 →
+    (l + 256 * h + i) % 65536 ≡ wrap16_add (u16_of l h) (i % 256)
+wide_sum l h i a b c = omega only (a, b, c)
+
+-- One bus write, or two to the same address, leave every other byte.
+kept : (st : LState) (pads : Pads) (m : Mem) (ins : Instr) (d0 d1 a e : ℕ) →
+    At (mode_tag ins.mode ins.op) st.regs m e → no_zpy_rmw ins → Away e a →
+    get_or (finish_instr_state st pads m ins d0 d1).ram a 0 ≡ get_or st.ram a 0
+kept st pads m ins d0 d1 a e at nz safe =
+    let form : (is_store ins.op ≡ true) ⊎ ((is_store ins.op ≡ false) × (is_rmw ins.op ≡ true))
+            ⊎ ((is_store ins.op ≡ false) × (is_rmw ins.op ≡ false)) = kinds ins.op in
+    let old = m e in
+    let mid = cond (is_ram_addr e) (set st.ram (e % 2048) (old % 256)) st.ram in
+    let one = single st.ram e a (store_byte st.regs ins.op) safe in
+    let two = single mid e a (apply_rmw st.regs ins.op old).1 safe ∙ single st.ram e a old safe in
+    let P : Mode → Type 0 = λ md. At (mode_tag md ins.op) st.regs m e →
+        get_or (finish_instr_state st pads m (record { mode = md; op = ins.op; }) d0 d1).ram a 0
+          ≡ get_or st.ram a 0 in
+    elim form [
+      inl store ↦ (elim ins.mode as (λ md. P md) [
+        | MZp ↦ λ ok. grind_qf only (ok, store, one)
+        | MZpx ↦ λ ok. grind_qf only (ok, store, one)
+        | MZpy ↦ λ ok. grind_qf only (ok, store, one)
+        | MAbs ↦ λ ok. grind_qf only (ok, store, one)
+        | MAbx ↦ λ ok. grind_qf only (ok, store, one)
+        | MAby ↦ λ ok. grind_qf only (ok, store, one)
+        | MIzy ↦ λ ok. grind_qf only (ok, store, one)
+        | MIzx ↦ λ ok. absurd (grind_qf only (ok, store))
+        | MImp ↦ λ ok. absurd (grind_qf only ok) | MAcc ↦ λ ok. absurd (grind_qf only ok)
+        | MImm ↦ λ ok. absurd (grind_qf only ok) | MRel ↦ λ ok. absurd (grind_qf only ok)
+        | MJmpAbs ↦ λ ok. absurd (grind_qf only ok) | MJmpInd ↦ λ ok. absurd (grind_qf only ok)
+        | MJsr ↦ λ ok. absurd (grind_qf only ok) | MRts ↦ λ ok. absurd (grind_qf only ok)
+        | MRti ↦ λ ok. absurd (grind_qf only ok) | MPush ↦ λ ok. absurd (grind_qf only ok)
+        | MPull ↦ λ ok. absurd (grind_qf only ok) | MBrk ↦ λ ok. absurd (grind_qf only ok) ]) at
+    | inr rest ↦ elim rest [
+        inl both ↦ (elim ins.mode as (λ md. no_zpy_rmw (record { mode = md; op = ins.op; }) → P md) [
+          | MZp ↦ λ _ ok. grind_qf only (ok, both, two)
+          | MZpx ↦ λ _ ok. grind_qf only (ok, both, two)
+          | MZpy ↦ λ no _. absurd (grind_qf only (no, both))
+          | MAbs ↦ λ _ ok. grind_qf only (ok, both, two)
+          | MAbx ↦ λ _ ok. grind_qf only (ok, both, two)
+          | MAby ↦ λ _ ok. grind_qf only (ok, both, two)
+          | MIzy ↦ λ _ ok. grind_qf only (ok, both, two)
+          | MIzx ↦ λ _ ok. absurd (grind_qf only (ok, both))
+          | MImp ↦ λ _ ok. absurd (grind_qf only ok) | MAcc ↦ λ _ ok. absurd (grind_qf only ok)
+          | MImm ↦ λ _ ok. absurd (grind_qf only ok) | MRel ↦ λ _ ok. absurd (grind_qf only ok)
+          | MJmpAbs ↦ λ _ ok. absurd (grind_qf only ok) | MJmpInd ↦ λ _ ok. absurd (grind_qf only ok)
+          | MJsr ↦ λ _ ok. absurd (grind_qf only ok) | MRts ↦ λ _ ok. absurd (grind_qf only ok)
+          | MRti ↦ λ _ ok. absurd (grind_qf only ok) | MPush ↦ λ _ ok. absurd (grind_qf only ok)
+          | MPull ↦ λ _ ok. absurd (grind_qf only ok) | MBrk ↦ λ _ ok. absurd (grind_qf only ok) ]) nz at
+      | inr none ↦ ap (λ r. get_or r a 0)
+          (read_only_mode_preserves_ram st pads m ins d0 d1 (grind_qf only (at, none)) nz) ] ]
+
+pub address_spot : (prg : List ℕ) (n : Dense) (k e x : ℕ) → Points prg n k e →
+    (e < 8192 → x ≡ e % 2048) → Spares prg n k x x
+address_spot prg n k e x points at c small ne _ s pads m ins d0 d1 hit agree tag nz =
+    kept s pads m ins d0 d1 c e
+        (subst (λ z. At z s.regs m e) (sym tag) (points s pads m hit agree)) nz
+        (λ low same. ne (sym same ∙ sym (at low)))

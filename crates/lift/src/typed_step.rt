@@ -1,13 +1,15 @@
 //! One instruction from a row with value sets. A fact about the next state is
-//! accepted when the known bits show it, when its bytes were not written, or
-//! when it holds after the instruction for every value of the bytes that
-//! went into it. See specs/TypedStep.antt.
+//! accepted when the known bits show it, when its bytes were not written or
+//! only copied, or when it holds after the instruction for every value of the
+//! bytes that went into it. See specs/TypedStep.antt.
 #![dialect(Rust)]
 
 use crate::abs::{AbsByte, AbsState, CostBound, ExecNode, TB_TRUE};
 use crate::abs_step::{self, InputLeaf, StepOut};
+use crate::fast::{self, Change};
 use crate::state::prg_read;
 use crate::typed::{self, One, Row, Table, Two};
+use crate::{typed_copy, typed_edge};
 
 ghost { from std.Option use some };
 
@@ -51,17 +53,109 @@ fn all_tied(t: &Table, outs: &[StepOut], f: Two) -> bool
     true
 }
 
+// What is known of cell c after the small change d of state n.
+fn view(n: &ExecNode, d: Change, c: u16) -> AbsByte
+    ensures sem { result ≡ specs.typed.look (specs.fast.advance n.now d).st c }
+{
+    if c == typed::CELL_A { return d.regs.a; }
+    if c == typed::CELL_X { return d.regs.x; }
+    if c >= 2048 { return d.regs.y; }
+    if d.store && d.pair && d.addr2 % 2048 == c { return d.value2; }
+    if d.store && d.addr % 2048 == c { return d.value; }
+    n.st.ram_at(c)
+}
+
+// Cell c gets the value v in place.
+fn fix(n: &mut ExecNode, c: u16, v: u8)
+    ensures sem { n.new ≡ record n.old { st = specs.typed.put n.old.st c v } }
+{
+    if c < 2048 {
+        n.st.set_ram(c, AbsByte::exact(v));
+    } else if c == typed::CELL_A {
+        n.st.regs.a = AbsByte::exact(v);
+    } else if c == typed::CELL_X {
+        n.st.regs.x = AbsByte::exact(v);
+    } else {
+        n.st.regs.y = AbsByte::exact(v);
+    }
+}
+
+// Every successor of state n has cell c in set p. The small change that
+// fast.rt finds for most instructions says it without a copy of the state.
+fn end_in(prg: &[u8], t: &Table, n: &ExecNode, c: u16, p: u32) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires paid { specs.CostInBound n.now.cost true 0 }
+    ensures sem { result ≡ true → specs.typed_step.EndsIn prg.now t.now n.now.st c p }
+{
+    if let Some(d) = fast::preview(prg, n, &[]) {
+        return typed::within(&t.sets, p, view(n, d, c));
+    }
+    let Some(outs) = after(prg, &n.st) else { return false };
+    all_in(t, &outs, c, p)
+}
+
+fn end_tied(prg: &[u8], t: &Table, n: &ExecNode, f: Two) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires paid { specs.CostInBound n.now.cost true 0 }
+    ensures sem { result ≡ true → specs.typed_step.EndsTied prg.now t.now n.now.st f }
+{
+    if let Some(d) = fast::preview(prg, n, &[]) {
+        return typed::bound(&t.rels, f.r, view(n, d, f.c), view(n, d, f.d));
+    }
+    let Some(outs) = after(prg, &n.st) else { return false };
+    all_tied(t, &outs, f)
+}
+
+// The instruction is followed for every value that cell e can have in the
+// row. One state takes the values one after the other.
+fn each_in(prg: &[u8], t: &Table, us: &[One], ts: &[Two], m: &AbsState, e: u16, c: u16, p: u32) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem { result ≡ true → specs.typed_step.Lands prg.now t.now us.now ts.now m.now c p }
+{
+    let mut cur = typed_edge::node(m);
+    if typed::peek(m, e).mask == 0xFF { return end_in(prg, t, &cur, c, p); }
+    let mut v: u16 = 0;
+    while v < 256 {
+        if !typed::refuted(t, us, ts, m, e, v as u8) {
+            fix(&mut cur, e, v as u8);
+            if !end_in(prg, t, &cur, c, p) { return false; }
+        }
+        v += 1;
+    }
+    true
+}
+
+fn each_tied(prg: &[u8], t: &Table, us: &[One], ts: &[Two], m: &AbsState, e: u16, f: Two) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem { result ≡ true → specs.typed_step.LandsTied prg.now t.now us.now ts.now m.now f }
+{
+    let mut cur = typed_edge::node(m);
+    if typed::peek(m, e).mask == 0xFF { return end_tied(prg, t, &cur, f); }
+    let mut v: u16 = 0;
+    while v < 256 {
+        if !typed::refuted(t, us, ts, m, e, v as u8) {
+            fix(&mut cur, e, v as u8);
+            if !end_tied(prg, t, &cur, f) { return false; }
+        }
+        v += 1;
+    }
+    true
+}
+
 // After the next instruction, cell c is in set p. The bytes cs are split
 // first, so that the instruction is followed for each of their values.
 fn lands(prg: &[u8], t: &Table, us: &[One], ts: &[Two], m: &AbsState, cs: &[u16], c: u16, p: u32) -> bool
     requires non_empty { 0 < length prg.now }
     ensures sem { result ≡ true → specs.typed_step.Lands prg.now t.now us.now ts.now m.now c p }
 {
-    let ms = typed::sift(prg, t, us, ts, m, cs);
+    let k = cs.len();
+    if k == 0 { return each_in(prg, t, us, ts, m, c, c, p); }
+    let e = cs[k - 1];
+    if k == 1 { return each_in(prg, t, us, ts, m, e, c, p); }
+    let ms = typed::sift(prg, t, us, ts, m, &cs[..k - 1]);
     let mut i: usize = 0;
     while i < ms.len() {
-        let Some(outs) = after(prg, &ms[i]) else { return false };
-        if !all_in(t, &outs, c, p) { return false; }
+        if !each_in(prg, t, us, ts, &ms[i], e, c, p) { return false; }
         i += 1;
     }
     true
@@ -71,11 +165,14 @@ fn lands_tied(prg: &[u8], t: &Table, us: &[One], ts: &[Two], m: &AbsState, cs: &
     requires non_empty { 0 < length prg.now }
     ensures sem { result ≡ true → specs.typed_step.LandsTied prg.now t.now us.now ts.now m.now f }
 {
-    let ms = typed::sift(prg, t, us, ts, m, cs);
+    let k = cs.len();
+    if k == 0 { return each_tied(prg, t, us, ts, m, f.c, f); }
+    let e = cs[k - 1];
+    if k == 1 { return each_tied(prg, t, us, ts, m, e, f); }
+    let ms = typed::sift(prg, t, us, ts, m, &cs[..k - 1]);
     let mut i: usize = 0;
     while i < ms.len() {
-        let Some(outs) = after(prg, &ms[i]) else { return false };
-        if !all_tied(t, &outs, f) { return false; }
+        if !each_tied(prg, t, us, ts, &ms[i], e, f) { return false; }
         i += 1;
     }
     true
@@ -139,7 +236,20 @@ pub(crate) fn untouched(w: &AbsState, c: u16) -> bool
 pub const BY_STEP: u8 = 0;
 pub const BY_ROW: u8 = 1;
 
-fn one_ok(
+// The cell that held, before the instruction, what cell c holds after it.
+fn before(prg: &[u8], a: &Row, w: &AbsState, c: u16) -> Option<u16>
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        (k : ℕ) → result ≡ some k → (s u : specs.LState) (pads : specs.Pads) →
+        specs.StateInAbs a.now.st s → specs.routine.Frame w.now s u →
+        specs.StepInstr prg.now s pads u → specs.typed.cell u c ≡ specs.typed.cell s k
+    }
+{
+    if untouched(w, c) { return Some(c); }
+    typed_copy::origin(prg, &a.st, c)
+}
+
+pub(crate) fn one_ok(
     prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, c: u16, p: u32,
 ) -> bool
     requires non_empty { 0 < length prg.now }
@@ -153,6 +263,9 @@ fn one_ok(
     if typed::within(&t.sets, p, typed::peek(d, c)) { return true; }
     if how == BY_ROW { return stays(t, &e.ones, &e.st, c, p); }
     if how != BY_STEP { return false; }
+    if let Some(k) = before(prg, a, w, c) {
+        if stays(t, &a.ones, &a.st, k, p) { return true; }
+    }
     lands(prg, t, &a.ones, &a.twos, &a.st, &feeds(prg, &a.st, c), c, p)
 }
 
@@ -170,6 +283,7 @@ fn two_ok(
     if typed::bound(&t.rels, f.r, typed::peek(d, f.c), typed::peek(d, f.d)) { return true; }
     if how == BY_ROW { return held_tied(t, e, f); }
     if how != BY_STEP { return false; }
+    if carried(prg, t, a, w, f) { return true; }
     let mut cs = feeds(prg, &a.st, f.c);
     let more = feeds(prg, &a.st, f.d);
     let mut i: usize = 0;
@@ -178,6 +292,21 @@ fn two_ok(
         i += 1;
     }
     lands_tied(prg, t, &a.ones, &a.twos, &a.st, &cs, f)
+}
+
+// The cells of f are related because the cells they come from are.
+fn carried(prg: &[u8], t: &Table, a: &Row, w: &AbsState, f: Two) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) (pads : specs.Pads) →
+        specs.typed.Meets t.now a.now s → specs.routine.Frame w.now s u →
+        specs.StepInstr prg.now s pads u →
+        specs.typed.Tied t.now.rels f.r (specs.typed.cell u f.c) (specs.typed.cell u f.d)
+    }
+{
+    let Some(c) = before(prg, a, w, f.c) else { return false };
+    let Some(d) = before(prg, a, w, f.d) else { return false };
+    held_tied(t, a, Two { c, d, r: f.r })
 }
 
 fn held_tied(t: &Table, a: &Row, f: Two) -> bool
@@ -331,7 +460,7 @@ fn types_ok(
     true
 }
 
-fn twos_ok(
+pub(crate) fn twos_ok(
     prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, r: &AbsState,
     ts: &[Two],
 ) -> bool
@@ -352,7 +481,7 @@ fn twos_ok(
     true
 }
 
-fn ones_ok(
+pub(crate) fn ones_ok(
     prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, us: &[One],
 ) -> bool
     requires non_empty { 0 < length prg.now }
