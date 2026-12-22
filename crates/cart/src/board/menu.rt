@@ -1,0 +1,529 @@
+//! More multicarts, and a few single games, with one latch at $8000-$FFFF: the address lines,
+//! the byte, or both, hold a 16 or 32 KiB PRG bank, an 8 KiB CHR bank and the mirroring.
+//!
+//! Each number's page is https://www.nesdev.org/wiki/INES_Mapper_NNN for 029, 063, 081, 174 and
+//! 235, and https://www.nesdev.org/wiki/NES_2.0_Mapper_NNN for 261, 265, 271, 285, 288, 299, 300,
+//! 338, 340, 341, 349, 375, 378, 379, 380, 381, 382, 385, 402, 409, 414, 429, 435, 438, 449, 453,
+//! 454, 481, 519 and 541.
+//!
+//! Boards that have a register of their own for the outer bank are in `outer.rt`.
+#![dialect(Rust)]
+
+use super::{Arrangement, read_chr, write_chr};
+use crate::Mirroring;
+
+const CHR_8K: usize = 8192;
+/// The size of one of 235's ROMs.
+const MIB: usize = 1048576;
+
+/// How the latch is wired, named after the iNES mapper number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MenuKind {
+    M29,
+    M63,
+    /// Submapper 1: one bank line fewer, and the CHR RAM protection in its place.
+    M63Small,
+    M81,
+    M174,
+    M235,
+    M261,
+    M265,
+    M271,
+    M285,
+    /// Submapper 1: JY-066.
+    M285Jy,
+    M288,
+    M299,
+    M300,
+    M338,
+    M340,
+    M341,
+    M349,
+    M375,
+    M378,
+    M379,
+    M380,
+    /// Submapper 1: A8 makes the fixed bank the last of sixteen.
+    M380Uorom,
+    M381,
+    M382,
+    M385,
+    M402,
+    M409,
+    M414,
+    M429,
+    /// Submapper 1: D7 chooses the nametable, as on AxROM.
+    M429Single,
+    /// Submapper 2: 810831, with bus conflicts.
+    M429Conflict,
+    M435,
+    M438,
+    M449,
+    M453,
+    M454,
+    M481,
+    M519,
+    M541,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Menu {
+    pub kind: MenuKind,
+    /// 0 and 1: the address lines last latched, low byte first. 2: the byte last latched.
+    /// 3: 381's half of the ROM, which the reset button changes. 7: what the solder pads or
+    /// switches say. The rest is unused.
+    pub regs: [u8; 8],
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn menu_kind(mapper: u16, nes2: bool, submapper: u8) -> Option<MenuKind>
+    ensures sem { result ≡ specs.menu_kind mapper nes2 submapper }
+{
+    let first = nes2 && submapper == 1;
+    let second = nes2 && submapper == 2;
+    match mapper {
+        29 => Some(MenuKind::M29),
+        63 => if first { Some(MenuKind::M63Small) } else { Some(MenuKind::M63) },
+        81 => Some(MenuKind::M81),
+        174 => Some(MenuKind::M174),
+        235 => Some(MenuKind::M235),
+        261 => Some(MenuKind::M261),
+        265 => Some(MenuKind::M265),
+        271 => Some(MenuKind::M271),
+        285 => if first { Some(MenuKind::M285Jy) } else { Some(MenuKind::M285) },
+        288 => Some(MenuKind::M288),
+        299 => Some(MenuKind::M299),
+        300 => Some(MenuKind::M300),
+        338 => Some(MenuKind::M338),
+        340 => Some(MenuKind::M340),
+        341 => Some(MenuKind::M341),
+        349 => Some(MenuKind::M349),
+        375 => Some(MenuKind::M375),
+        378 => Some(MenuKind::M378),
+        379 => Some(MenuKind::M379),
+        380 => if first { Some(MenuKind::M380Uorom) } else { Some(MenuKind::M380) },
+        381 => Some(MenuKind::M381),
+        382 => Some(MenuKind::M382),
+        385 => Some(MenuKind::M385),
+        402 => Some(MenuKind::M402),
+        409 => Some(MenuKind::M409),
+        414 => Some(MenuKind::M414),
+        429 => {
+            if first {
+                Some(MenuKind::M429Single)
+            } else if second {
+                Some(MenuKind::M429Conflict)
+            } else {
+                Some(MenuKind::M429)
+            }
+        }
+        435 => Some(MenuKind::M435),
+        438 => Some(MenuKind::M438),
+        449 => Some(MenuKind::M449),
+        453 => Some(MenuKind::M453),
+        454 => Some(MenuKind::M454),
+        481 => Some(MenuKind::M481),
+        519 => Some(MenuKind::M519),
+        541 => Some(MenuKind::M541),
+        _ => None,
+    }
+}
+
+/// `bank` in both halves, or if `wide` the 32 KiB it lies in: its lowest bit is then CPU A14.
+pub fn choose(wide: bool, bank: usize, upper: bool) -> usize
+    ensures sem { result ≡ specs.menu_choose wide bank upper }
+{
+    if wide {
+        (bank - (bank & 0x01)) + (if upper { 1 } else { 0 })
+    } else {
+        bank
+    }
+}
+
+/// UNROM: the last of the bank's eight in the upper half.
+pub fn unrom(bank: usize, upper: bool) -> usize
+    ensures sem { result ≡ specs.menu_unrom bank upper }
+{
+    if upper { bank | 0x07 } else { bank }
+}
+
+/// UNROM, or one of the two layouts of `choose`.
+fn modes(is_unrom: bool, wide: bool, bank: usize, upper: bool) -> usize
+    ensures sem { result ≡ specs.menu_modes is_unrom wide bank upper }
+{
+    if is_unrom { unrom(bank, upper) } else { choose(wide, bank, upper) }
+}
+
+impl Menu {
+    /// UNPINNED: every latch starts at 0, which is what the pages say of most. 429 starts in
+    /// its second 32 KiB, except for submapper 2.
+    pub fn new(kind: MenuKind) -> Menu
+        ensures sem { result ≡ specs.menu_new kind }
+    {
+        let first = match kind {
+            MenuKind::M429 | MenuKind::M429Single => 4,
+            _ => 0,
+        };
+        Menu { kind, regs: [0, 0, first, 0, 0, 0, 0, 0] }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 8 }
+        ensures sem { result ≡ specs.menu_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+        requires inside { index < 8 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.menu_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    /// The latched address lines, A0 to A14.
+    pub fn lines(&self) -> usize
+        ensures sem { result ≡ specs.menu_lines self.now }
+    {
+        self.reg(0) | (self.reg(1) << 8)
+    }
+
+    /// The console's reset. The pages of 235, 375, 380, 435 and 449 say that it clears the
+    /// latch, and 381's that it changes the half; the others say nothing of it, and 174's that
+    /// a game stays.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.menu_reset self.old }
+    {
+        match self.kind {
+            MenuKind::M235 | MenuKind::M375 | MenuKind::M380 | MenuKind::M380Uorom | MenuKind::M435 | MenuKind::M449 => {
+                self.regs[0] = 0;
+                self.regs[1] = 0;
+                self.regs[2] = 0;
+            }
+            MenuKind::M381 => self.regs[3] = self.byte(3) ^ 0x01,
+            _ => {}
+        }
+    }
+
+    /// The boards that latch only the byte.
+    fn data_bank(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.menu_data_bank self.now upper }
+    {
+        let data = self.reg(2);
+        match self.kind {
+            MenuKind::M29 => if upper { 7 } else { (data >> 2) & 0x07 },
+            MenuKind::M271 | MenuKind::M299 => choose(true, (data >> 3) & 0x06, upper),
+            // UNPINNED: the page gives the outer bank for the 16 KiB mode only; it is taken to
+            // be the same lines in both.
+            MenuKind::M285 => modes((data & 0x40) == 0, true, data & 0x1F, upper),
+            MenuKind::M285Jy => modes((data & 0x40) == 0, true, ((data >> 1) & 0x18) | (data & 0x07), upper),
+            MenuKind::M379 => choose(true, (data & 0x03) << 1, upper),
+            MenuKind::M381 => {
+                let half = (self.reg(3) & 0x01) << 4;
+                half | (if upper { 15 } else { ((data & 0x07) << 1) | ((data >> 4) & 0x01) })
+            }
+            MenuKind::M429 | MenuKind::M429Single => choose(true, (data >> 1) & 0x3E, upper),
+            MenuKind::M429Conflict => choose(true, (data >> 1) & 0x06, upper),
+            MenuKind::M453 => {
+                if (data & 0x40) != 0 {
+                    choose(true, 0x10 | ((data & 0x07) << 1), upper)
+                } else {
+                    unrom(((data >> 2) & 0x08) | (data & 0x07), upper)
+                }
+            }
+            MenuKind::M481 => unrom(((data >> 4) & 0x08) | (data & 0x07), upper),
+            _ => 0,
+        }
+    }
+
+    /// 375: A11 locks the lines and lets the byte choose the bank; A7 is NROM; A9 the value of
+    /// the fixed bank.
+    fn bank_375(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.menu_bank_375 self.now upper }
+    {
+        let lines = self.lines();
+        let outer = ((lines >> 4) & 0x40) | ((lines >> 3) & 0x20) | ((lines >> 2) & 0x18);
+        let inner = if (lines & 0x800) != 0 { self.reg(2) & 0x07 } else { (lines >> 2) & 0x07 };
+        if upper && (lines & 0x80) == 0 {
+            outer | (if (lines & 0x200) != 0 { 7 } else { 0 })
+        } else {
+            choose((lines & 0x01) != 0, outer | inner, upper)
+        }
+    }
+
+    /// 454: A8 changes from 512 KiB of NROM games to 512 KiB of UNROM games.
+    fn bank_454(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.menu_bank_454 self.now upper }
+    {
+        let lines = self.lines();
+        let wide = (lines & 0x01) != 0;
+        let outer = 0x20 | ((lines >> 2) & 0x18);
+        if (lines & 0x100) != 0 {
+            if upper { outer | 0x07 } else { choose(wide, outer | (self.reg(2) & 0x07), false) }
+        } else if upper && (lines & 0x80) == 0 {
+            0
+        } else {
+            choose(wide, (lines >> 2) & 0x1F, upper)
+        }
+    }
+
+    /// The boards that latch both, or that have more modes.
+    fn mixed_bank(&self, upper: bool) -> usize
+        ensures sem { result ≡ specs.menu_mixed_bank self.now upper }
+    {
+        let lines = self.lines();
+        let data = self.reg(2) & 0x07;
+        match self.kind {
+            MenuKind::M265 => {
+                let outer = ((lines >> 3) & 0x60) | ((lines >> 2) & 0x18);
+                let inner = if upper && (lines & 0x80) == 0 { 7 } else { data };
+                choose((lines & 0x01) != 0, outer | inner, upper)
+            }
+            MenuKind::M340 => {
+                let outer = lines & 0x18;
+                if (lines & 0x20) != 0 { outer | (lines & 0x07) } else { unrom(outer | data, upper) }
+            }
+            MenuKind::M375 => self.bank_375(upper),
+            // The AxROM game, or the two UNROM games.
+            MenuKind::M378 => {
+                let outer = (lines & 0x07) << 1;
+                if (lines & 0x20) == 0 {
+                    choose(true, outer, upper)
+                } else {
+                    unrom(0x10 | outer | ((lines >> 3) & 0x01), upper)
+                }
+            }
+            MenuKind::M380 => modes((lines & 0x200) == 0, (lines & 0x01) == 0, (lines >> 2) & 0x1F, upper),
+            MenuKind::M380Uorom => {
+                let bank = (lines >> 2) & 0x1F;
+                if upper && (lines & 0x300) == 0x100 {
+                    bank | 0x0F
+                } else {
+                    modes((lines & 0x200) == 0, (lines & 0x01) == 0, bank, upper)
+                }
+            }
+            MenuKind::M382 => {
+                let outer = (lines & 0x07) << 3;
+                if (lines & 0x08) != 0 {
+                    choose(true, outer | ((data & 0x03) << 1), upper)
+                } else {
+                    unrom(outer | data, upper)
+                }
+            }
+            MenuKind::M435 => {
+                let bank = ((lines >> 4) & 0x40) | ((lines >> 3) & 0x20) | ((lines >> 2) & 0x1F);
+                modes((lines & 0x200) == 0, (lines & 0x01) == 0, bank, upper)
+            }
+            MenuKind::M449 => {
+                let bank = ((lines >> 3) & 0x20) | ((lines >> 2) & 0x1F);
+                modes((lines & 0x80) == 0, (lines & 0x01) != 0, bank, upper)
+            }
+            MenuKind::M454 => self.bank_454(upper),
+            _ => self.data_bank(upper),
+        }
+    }
+
+    /// Which of the ROMs in the image answers to 235's A9 and A8, by the MiB. The wiki's boards
+    /// have two, in the first and third of four sockets; 4 is an empty one.
+    fn socket(&self, len: usize) -> usize
+        ensures small { result < 5 }
+        ensures sem { result ≡ specs.menu_socket self.now len }
+    {
+        let chip = (self.lines() >> 8) & 0x03;
+        if len > 2 * MIB {
+            chip
+        } else if chip == 0 {
+            0
+        } else if chip == 2 {
+            1
+        } else {
+            4
+        }
+    }
+
+    /// Whether 235's A9 and A8 name a ROM that the image doesn't have.
+    pub fn empty_socket(&self, len: usize) -> bool
+        ensures sem { result ≡ specs.menu_empty_socket self.now len }
+    {
+        self.socket(len) * MIB >= len
+    }
+
+    /// The 16 KiB bank number in the lower or the upper half of $8000-$FFFF.
+    pub fn bank(&self, len: usize, upper: bool) -> usize
+        ensures sem { result ≡ specs.menu_bank self.now len upper }
+    {
+        let lines = self.lines();
+        match self.kind {
+            MenuKind::M63 => choose((lines & 0x02) != 0, (lines >> 2) & 0xFF, upper),
+            MenuKind::M63Small => choose((lines & 0x02) != 0, (lines >> 2) & 0x7F, upper),
+            MenuKind::M81 => if upper { 3 } else { (lines >> 2) & 0x03 },
+            MenuKind::M174 => choose((lines & 0x80) != 0, (lines >> 4) & 0x07, upper),
+            MenuKind::M235 => {
+                let bank = (self.socket(len) << 6) | ((lines & 0x1F) << 1) | ((lines >> 12) & 0x01);
+                choose((lines & 0x800) == 0, bank, upper)
+            }
+            MenuKind::M261 => choose((lines & 0x40) != 0, ((lines >> 6) & 0x0E) | ((lines >> 5) & 0x01), upper),
+            MenuKind::M288 => choose(true, (lines >> 2) & 0x06, upper),
+            MenuKind::M300 => (lines >> 2) & 0x07,
+            MenuKind::M338 => lines & 0x0F,
+            MenuKind::M341 => (lines >> 8) & 0x07,
+            MenuKind::M349 => {
+                let bank = lines & 0x3F;
+                if (lines & 0x800) != 0 {
+                    unrom(bank | ((lines >> 6) & 0x01), upper)
+                } else {
+                    choose((lines & 0x40) == 0, bank, upper)
+                }
+            }
+            MenuKind::M385 => (lines >> 1) & 0x07,
+            MenuKind::M402 => choose((lines & 0x40) == 0, lines & 0x1F, upper),
+            MenuKind::M409 => if upper { 0xFFF } else { lines & 0xFFF },
+            MenuKind::M414 => choose((lines & 0x2000) != 0, (lines >> 1) & 0x03, upper),
+            MenuKind::M438 => choose((lines & 0x01) != 0, (lines >> 1) & 0x1F, upper),
+            MenuKind::M519 => choose((lines & 0x80) == 0, lines & 0x3F, upper),
+            MenuKind::M541 => choose((lines & 0x02) == 0, (lines >> 2) & 0x3F, upper),
+            _ => self.mixed_bank(upper),
+        }
+    }
+
+    /// The 8 KiB page of PRG ROM at `addr` ($8000-$FFFF). No board here has more than 12 lines
+    /// of bank number.
+    pub fn page(&self, len: usize, addr: u16) -> usize
+        ensures sem { result ≡ specs.menu_page self.now len addr }
+    {
+        (self.bank(len, addr >= 0xC000) & 0xFFF) * 2 + (((addr as usize) >> 13) & 0x01)
+    }
+
+    /// The 8 KiB CHR bank.
+    pub fn chr_bank(&self) -> usize
+        ensures sem { result ≡ specs.menu_chr_bank self.now }
+    {
+        let lines = self.lines();
+        let data = self.reg(2);
+        match self.kind {
+            MenuKind::M29 | MenuKind::M414 | MenuKind::M429 | MenuKind::M429Single | MenuKind::M449 => data & 0x03,
+            MenuKind::M81 => lines & 0x03,
+            MenuKind::M174 => (lines >> 1) & 0x07,
+            MenuKind::M261 | MenuKind::M338 => lines & 0x0F,
+            MenuKind::M271 => data & 0x0F,
+            MenuKind::M288 => lines & 0x07,
+            MenuKind::M299 => ((data >> 2) & 0x0C) | (data & 0x03),
+            MenuKind::M300 => (lines >> 2) & 0x07,
+            MenuKind::M341 => (lines >> 8) & 0x07,
+            MenuKind::M379 => (data >> 2) & 0x03,
+            // A15 is both of the PRG bank's lines at once.
+            MenuKind::M429Conflict => (data & 0x03) | (if (data & 0x0C) == 0x0C { 4 } else { 0 }),
+            MenuKind::M438 => (data >> 1) & 0x1F,
+            MenuKind::M519 => data & 0x7F,
+            _ => 0,
+        }
+    }
+
+    /// Whether PPU A11 is the nametables' A10, on the boards that decide it.
+    fn horizontal(&self) -> bool
+        ensures sem { result ≡ specs.menu_horizontal self.now }
+    {
+        let lines = self.lines();
+        let data = self.reg(2);
+        match self.kind {
+            MenuKind::M63 | MenuKind::M63Small | MenuKind::M174 | MenuKind::M300 => (lines & 0x01) != 0,
+            MenuKind::M385 | MenuKind::M414 => (lines & 0x01) != 0,
+            MenuKind::M541 => (lines & 0x01) == 0,
+            MenuKind::M235 => (lines & 0x2000) == 0,
+            MenuKind::M261 | MenuKind::M382 => (lines & 0x10) != 0,
+            MenuKind::M271 => (data & 0x20) == 0,
+            MenuKind::M285 => (data & 0x20) != 0,
+            MenuKind::M285Jy => (data & 0x08) != 0,
+            MenuKind::M288 => (lines & 0x20) != 0,
+            MenuKind::M299 => (data & 0x80) == 0,
+            MenuKind::M338 => (lines & 0x08) == 0,
+            MenuKind::M340 => (lines & 0x25) == 0x25,
+            MenuKind::M349 | MenuKind::M402 => (lines & 0x80) != 0,
+            MenuKind::M378 => (lines & 0x04) != 0,
+            MenuKind::M438 => (data & 0x01) != 0,
+            MenuKind::M453 => (data & 0x10) != 0,
+            MenuKind::M519 => (data & 0x80) != 0,
+            // 265, 341, 375, 380, 435, 449 and 454.
+            _ => (lines & 0x02) != 0,
+        }
+    }
+
+    /// Whether all four nametables are one.
+    fn single(&self) -> bool
+        ensures sem { result ≡ specs.menu_single self.now }
+    {
+        match self.kind {
+            MenuKind::M235 => (self.lines() & 0x400) != 0,
+            MenuKind::M285 | MenuKind::M285Jy => (self.reg(2) & 0x80) != 0,
+            MenuKind::M378 => (self.lines() & 0x20) == 0,
+            MenuKind::M429Single => true,
+            MenuKind::M453 => (self.reg(2) & 0x40) != 0,
+            _ => false,
+        }
+    }
+
+    /// Which one, on those boards; 235 has only the first.
+    fn second(&self) -> bool
+        ensures sem { result ≡ specs.menu_second self.now }
+    {
+        match self.kind {
+            MenuKind::M285 | MenuKind::M285Jy => (self.reg(2) & 0x20) != 0,
+            MenuKind::M378 => (self.lines() & 0x10) != 0,
+            MenuKind::M429Single => (self.reg(2) & 0x80) != 0,
+            MenuKind::M453 => (self.reg(2) & 0x10) != 0,
+            _ => false,
+        }
+    }
+
+    pub fn arrangement(&self, header: Mirroring) -> Arrangement
+        ensures sem { result ≡ specs.menu_arrangement self.now header }
+    {
+        match self.kind {
+            MenuKind::M29 | MenuKind::M81 | MenuKind::M379 | MenuKind::M381 | MenuKind::M409 | MenuKind::M429
+            | MenuKind::M429Conflict | MenuKind::M481 => match header {
+                Mirroring::Horizontal => Arrangement::Horizontal,
+                Mirroring::Vertical => Arrangement::Vertical,
+                Mirroring::FourScreen => Arrangement::FourScreen,
+            },
+            _ => {
+                if self.single() {
+                    if self.second() { Arrangement::SingleUpper } else { Arrangement::SingleLower }
+                } else if self.horizontal() {
+                    Arrangement::Horizontal
+                } else {
+                    Arrangement::Vertical
+                }
+            }
+        }
+    }
+
+    /// Whether writes to CHR RAM are switched off.
+    pub fn chr_protected(&self) -> bool
+        ensures sem { result ≡ specs.menu_chr_protected self.now }
+    {
+        let lines = self.lines();
+        match self.kind {
+            MenuKind::M63 => (lines & 0x400) != 0,
+            MenuKind::M63Small => (lines & 0x200) != 0,
+            MenuKind::M375 | MenuKind::M380 | MenuKind::M380Uorom => (lines & 0x80) != 0,
+            MenuKind::M402 => (lines & 0x400) == 0,
+            MenuKind::M435 => (lines & 0x800) != 0,
+            _ => false,
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.menu_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        read_chr(chr, chr_ram, CHR_8K, self.chr_bank(), addr)
+    }
+
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.menu_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        if !self.chr_protected() {
+            write_chr(chr, chr_ram, CHR_8K, self.chr_bank(), addr, data);
+        }
+    }
+}

@@ -45,6 +45,14 @@ SUPPORTED_MAPPERS = frozenset({
     # The disk system's games on cartridges (crates/cart/src/board/disk.rt).
     40, 42, 43, 50, 56, 103, 106, 108, 120, 125, 142, 302, 304, 305, 306, 307, 309, 312, 346,
     347, 357, 368, 415, 416, 522, 535, 538, 539, 548, 554,
+    # Multicarts with one latch (crates/cart/src/board/menu.rt).
+    29, 63, 81, 174, 235, 261, 265, 271, 285, 288, 299, 300, 338, 340, 341, 349, 375, 378, 379,
+    380, 381, 382, 385, 402, 409, 414, 429, 435, 438, 449, 453, 454, 481, 519, 541,
+    # Multicarts with an outer register (crates/cart/src/board/outer.rt).
+    31, 122, 166, 167, 236, 237, 274, 286, 289, 293, 294, 310, 314, 319, 320, 324, 332, 335,
+    336, 337, 350, 389, 390, 396, 403, 434, 437, 439, 470, 487, 493, 521, 533,
+    # Second numbers of boards listed above.
+    39, 54, 110, 129, 301,
 })
 
 # Default locations (all use ~ or env vars; never hardcode a home directory).
