@@ -1,0 +1,181 @@
+//! The flash chips that hold the PRG ROM of the boards of mappers 406 and 451.
+//!
+//! - MX29F040 on 406, AM29F040 on its submapper 1, and A29040B on 451, says the wiki:
+//!   https://www.nesdev.org/wiki/NES_2.0_Mapper_406, https://www.nesdev.org/wiki/NES_2.0_Mapper_451
+//! - Commands, sectors, status bits and times from the data sheet of the first of them, MX29F040C:
+//!   https://makerselectronics.com/wp-content/uploads/2025/05/MX29F040C.pdf
+//!   UNPINNED: that the other two, which take the same commands, do as it does in the rest.
+//!
+//! What a program has changed is kept as for mappers 30 and 111 (`ntbank_flash.rt`): `Cart::vram`
+//! has a byte for the bits that turn over with each read, then how the chip differs from the
+//! image. Not here: suspending an erase, naming further sectors within the first 30 us of one, and
+//! that a bit programmed from 0 to 1 hangs the chip.
+#![dialect(Rust)]
+
+use super::bank_offset;
+use super::mmc3chip::{Mmc3Chip, Mmc3ChipKind, PRG_8K};
+use super::mmc5::{set_vram_flag, vram_byte};
+use super::ntbank_flash::{flash_erase, flash_next, flash_program};
+
+const STEP: usize = 0;
+const IDENTIFY: usize = 1;
+const STATUS: usize = 2;
+const SECTOR: usize = 3;
+
+const CHIP: usize = 0x80000;
+const SECTOR_SIZE: usize = 0x10000;
+/// `SECTOR` while the whole chip is being erased, and while a byte is being programmed.
+const WHOLE: u8 = 8;
+const NOWHERE: u8 = 9;
+
+/// How long the chip is busy, in CPU cycles: 9 us, 0.7 s and 4 s, which are typical, at an NTSC
+/// console's clock. UNPINNED.
+const PROGRAM_TIME: u32 = 16;
+const SECTOR_TIME: u32 = 1252841;
+const CHIP_TIME: u32 = 7159092;
+
+/// Whether a mapper's PRG ROM is one of these chips.
+pub fn is_flash(mapper: u16) -> bool
+    ensures sem { result ≡ specs.mmc3chip_is_flash mapper }
+{
+    mapper == 406 || mapper == 451
+}
+
+/// These chips look at 11 address lines of a command. Its two addresses are $555 and $2AA, for
+/// which `flash_next` has the names of a chip that looks at 15.
+fn command_address(at: usize) -> usize
+    ensures sem { result ≡ specs.mmc3chip_command_address at }
+{
+    match at & 0x7FF {
+        0x555 => 0x5555,
+        0x2AA => 0x2AAA,
+        _ => 0,
+    }
+}
+
+impl Mmc3Chip {
+    fn is_busy(&self) -> bool
+        ensures sem { result ≡ specs.mmc3chip_is_busy self.now }
+    {
+        self.timer > 0
+    }
+
+    /// The chip's address for the CPU's; 0 without a ROM, which `cart::parse` refuses.
+    pub fn chip_address(&self, len: usize, addr: u16) -> usize
+        ensures inside { result < 524288 }
+        ensures sem { result ≡ specs.mmc3chip_chip_address self.now len addr }
+    {
+        if len == 0 {
+            return 0;
+        }
+        let slot = ((addr as usize) >> 13) & 0x03;
+        bank_offset(len, PRG_8K, self.prg_page(slot), addr) % CHIP
+    }
+
+    /// The maker at A1 and A0 low, the device at A0 high, and with A1 high whether the sector is
+    /// protected, which none is.
+    fn identity(&self, at: usize) -> u8
+        ensures sem { result ≡ specs.mmc3chip_identity self.now at }
+    {
+        let maker = match self.kind {
+            Mmc3ChipKind::M406 => 0xC2,
+            Mmc3ChipKind::M406Swapped => 0x01,
+            _ => 0x37,
+        };
+        let device = match self.kind {
+            Mmc3ChipKind::M451 => 0x86,
+            _ => 0xA4,
+        };
+        match at & 0x03 {
+            0 => maker,
+            1 => device,
+            _ => 0,
+        }
+    }
+
+    /// The bits that change with each read of a busy chip: DQ6, and in what is being erased DQ2.
+    /// UNPINNED: that they change together and are high first.
+    fn turning(&self, at: usize) -> u8
+        ensures sem { result ≡ specs.mmc3chip_turning self.now at }
+    {
+        let sector = self.byte(SECTOR);
+        if sector == WHOLE || sector as usize == at / SECTOR_SIZE { 0x44 } else { 0x40 }
+    }
+
+    pub fn flash_read(&self, prg: &[u8], vram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.mmc3chip_flash_read self.now prg.now vram.now addr }
+    {
+        let at = self.chip_address(prg.len(), addr);
+        if self.is_busy() {
+            let turned = if vram_byte(vram, 0) == 0 { self.turning(at) } else { 0 };
+            self.byte(STATUS) | turned
+        } else if self.byte(IDENTIFY) != 0 {
+            self.identity(at)
+        } else {
+            vram_byte(prg, at) ^ vram_byte(vram, at + 1)
+        }
+    }
+
+    /// Every read of a busy chip turns those bits over.
+    pub fn after_read(&self, vram: &mut [u8], addr: u16)
+        ensures sem { vram.new ≡ specs.mmc3chip_after_read self.now vram.old addr }
+    {
+        if addr >= 0x8000 && self.rewritable() && self.is_busy() {
+            let next = if vram_byte(vram, 0) == 0 { 1 } else { 0 };
+            set_vram_flag(vram, 0, next);
+        }
+    }
+
+    /// What the last write of a command does to the chip's contents, which can't be read until it
+    /// is no longer busy.
+    pub fn flash_store(&self, prg: &[u8], vram: &mut [u8], at: usize, data: u8)
+        requires inside { at < 524288 }
+        ensures sem { vram.new ≡ specs.mmc3chip_flash_store self.now prg.now vram.old at «data» }
+    {
+        if !self.is_busy() {
+            let step = self.byte(STEP);
+            if step == 3 {
+                set_vram_flag(vram, 0, 0);
+                flash_program(prg, vram, at, data);
+            } else if step == 6 && data == 0x30 {
+                set_vram_flag(vram, 0, 0);
+                flash_erase(prg, vram, at / SECTOR_SIZE * SECTOR_SIZE, SECTOR_SIZE);
+            } else if step == 6 && data == 0x10 && command_address(at) == 0x5555 {
+                set_vram_flag(vram, 0, 0);
+                flash_erase(prg, vram, 0, CHIP);
+            }
+        }
+    }
+
+    fn begin(&mut self, cycles: u32, status: u8, sector: u8)
+        ensures sem { self.new ≡ specs.mmc3chip_begin self.old cycles status sector }
+    {
+        self.set(STATUS, status);
+        self.set(SECTOR, sector);
+        self.timer = cycles;
+    }
+
+    /// A write as the chip's command logic sees it: ignored while it is busy.
+    pub fn flash_command(&mut self, at: usize, data: u8)
+        ensures sem { self.new ≡ specs.mmc3chip_flash_command self.old at «data» }
+    {
+        if !self.is_busy() {
+            let low = command_address(at);
+            let step = self.byte(STEP);
+            let next = flash_next(step, low, data);
+            self.set(STEP, next);
+            if step == 2 && low == 0x5555 && data == 0x90 {
+                self.set(IDENTIFY, 1);
+            } else if next == 0 {
+                self.set(IDENTIFY, 0);
+            }
+            if step == 3 {
+                self.begin(PROGRAM_TIME, !data & 0x80, NOWHERE);
+            } else if step == 6 && data == 0x30 {
+                self.begin(SECTOR_TIME, 0x08, (at / SECTOR_SIZE) as u8);
+            } else if step == 6 && data == 0x10 && low == 0x5555 {
+                self.begin(CHIP_TIME, 0x08, WHOLE);
+            }
+        }
+    }
+}
