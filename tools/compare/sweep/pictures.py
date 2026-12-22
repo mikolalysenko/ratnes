@@ -47,9 +47,10 @@ def ratnes_frames():
 
 
 def without_border(picture):
+    """The border as a colour of its own: 0 is a grey in ratnes's pictures and black in Mesen's."""
     out = list(picture)
     for i in BORDER:
-        out[i] = 0
+        out[i] = -1
     return out
 
 

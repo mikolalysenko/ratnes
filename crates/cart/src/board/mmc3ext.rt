@@ -1,0 +1,458 @@
+//! Two chips that are an MMC3 and more: the 8025, and the AA6023 that is sold as SMD132 and
+//! SMD133. Both have all eight bits of a PRG bank, outer banks, and modes for smaller games.
+//! `mmc3ext_write.rt` has the registers and the PRG RAM, this file what they select.
+//!
+//! - https://www.nesdev.org/wiki/MMC3
+//! - https://www.nesdev.org/wiki/INES_Mapper_176 (8025: FK23C, FS005 and others)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_523 (FS005 with 2 KiB CHR banks)
+//! - https://www.nesdev.org/wiki/NES_2.0_Mapper_268 (AA6023: COOLBOY, MINDKIDS and others),
+//!   which links to the data sheets of the AA6023A and the AA6023B
+#![dialect(Rust)]
+
+use super::mmc3::{Mmc3, Mmc3Revision};
+use super::{Arrangement, read_chr, write_chr};
+
+const CHR_1K: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mmc3ExtKind {
+    M176,
+    M268,
+    M523,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mmc3Ext {
+    pub kind: Mmc3ExtKind,
+    /// For its interrupt, its bank select, its mirroring and its RAM switch.
+    pub mmc3: Mmc3,
+    /// The outer registers; `mmc3ext_write.rt` says which is which. 14: whether 523's header has
+    /// horizontal mirroring; 15: the submapper, 2 for 523.
+    pub regs: [u8; 16],
+    /// The MMC3's eight bank registers with all their bits, then the 8025's four more: 8 and 9
+    /// PRG, 10 and 11 CHR.
+    pub banks: [u8; 16],
+    /// Which 1 KiB of $0000-$1FFF the PPU's address last lay in: the AA6023 can put CHR lines on
+    /// PRG ROM.
+    pub place: u8,
+}
+
+/// The board for a mapper number, or `None` if it isn't one of these.
+pub fn mmc3ext_kind(mapper: u16) -> Option<Mmc3ExtKind>
+    ensures sem { result ≡ specs.mmc3ext_kind mapper }
+{
+    match mapper {
+        176 => Some(Mmc3ExtKind::M176),
+        268 => Some(Mmc3ExtKind::M268),
+        523 => Some(Mmc3ExtKind::M523),
+        _ => None,
+    }
+}
+
+impl Mmc3Ext {
+    /// `horizontal`: the header's mirroring, which 523 has wired in.
+    ///
+    /// The AA6023 has the NEC interrupt. UNPINNED: Sharp's for the 8025, and that the AA6023's
+    /// bank registers start as the 8025's do.
+    pub fn new(kind: Mmc3ExtKind, submapper: u8, horizontal: bool) -> Mmc3Ext
+        ensures sem { result ≡ specs.mmc3ext_new kind submapper horizontal }
+    {
+        let revision = match kind { Mmc3ExtKind::M268 => Mmc3Revision::Alt, _ => Mmc3Revision::SharpB };
+        let board = match kind { Mmc3ExtKind::M523 => 2, _ => submapper };
+        let wired = if horizontal { 1 } else { 0 };
+        Mmc3Ext {
+            kind,
+            mmc3: Mmc3::with_revision(revision),
+            regs: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, wired, board],
+            banks: [0, 2, 4, 5, 6, 7, 0, 1, 0xFE, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0],
+            place: 0,
+        }
+    }
+
+    pub fn byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.mmc3ext_reg self.now index }
+    {
+        self.regs[index]
+    }
+
+    pub fn reg(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3ext_reg self.now index }
+    {
+        self.byte(index) as usize
+    }
+
+    pub fn has(&self, index: usize, mask: u8) -> bool
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.mmc3ext_has self.now index mask }
+    {
+        (self.byte(index) & mask) != 0
+    }
+
+    pub fn bank_byte(&self, index: usize) -> u8
+        requires inside { index < 16 }
+        ensures sem { result ≡ specs.mmc3ext_bank self.now index }
+    {
+        self.banks[index]
+    }
+
+    fn bank(&self, index: usize) -> usize
+        requires inside { index < 16 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3ext_bank self.now index }
+    {
+        self.bank_byte(index) as usize
+    }
+
+    pub fn is_aa6023(&self) -> bool
+        ensures sem { result ≡ specs.mmc3ext_is_aa6023 self.now }
+    {
+        match self.kind { Mmc3ExtKind::M268 => true, _ => false }
+    }
+
+    /// The 8025's extended mode, in which the four registers more count.
+    pub fn extended(&self) -> bool
+        ensures sem { result ≡ specs.mmc3ext_extended self.now }
+    {
+        let board = self.byte(15);
+        !self.is_aa6023() && (board == 1 || board == 2) && self.has(3, 0x02)
+    }
+
+    /// The AA6023's mode for NROM and GNROM games.
+    pub fn small_game(&self) -> bool
+        ensures sem { result ≡ specs.mmc3ext_small_game self.now }
+    {
+        self.is_aa6023() && self.has(3, 0x10)
+    }
+
+    /// The AA6023's mode for more hardware on the board, which no known cartridge has.
+    fn weird(&self) -> bool
+        ensures sem { result ≡ specs.mmc3ext_weird self.now }
+    {
+        self.is_aa6023() && self.has(3, 0x40)
+    }
+
+    /// The MMC3's 8 KiB page at $8000, $A000, $C000 or $E000 (`slot` 0 to 3).
+    fn prg_inner(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3ext_prg_inner self.now slot }
+    {
+        let swapped = (self.mmc3.bank_select & 0x40) != 0;
+        let extended = self.extended();
+        if slot == 1 {
+            self.bank(7)
+        } else if self.weird() && !swapped && slot >= 2 {
+            0
+        } else if slot == 3 {
+            if extended { self.bank(9) } else { 0xFF }
+        } else if (slot == 2) == swapped {
+            self.bank(6)
+        } else {
+            if extended { self.bank(8) } else { 0xFE }
+        }
+    }
+
+    /// The MMC3's 1 KiB page for the eighth `low` of $0000-$1FFF.
+    fn chr_inner(&self, low: usize) -> usize
+        requires inside { low < 8 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3ext_chr_inner self.now low }
+    {
+        let slot = if (self.mmc3.bank_select & 0x80) != 0 { low ^ 0x04 } else { low };
+        let second = (slot & 0x01) != 0;
+        let pair = (slot >> 1) & 0x01;
+        if (slot & 0x04) != 0 {
+            self.bank(2 + (slot & 0x03))
+        } else if self.extended() {
+            if second { self.bank(10 + pair) } else { self.bank(pair) }
+        } else if self.weird() {
+            if second { 0 } else { self.bank(pair) }
+        } else {
+            (self.bank(pair) & 0xFE) + (slot & 0x01)
+        }
+    }
+
+    // ---- The 8025 ----
+
+    /// PRG A13 to A20 of the outer bank, which submapper 5 has in two registers.
+    fn base_8025(&self) -> usize
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3ext_base_8025 self.now }
+    {
+        if self.byte(15) == 5 {
+            ((self.reg(1) & 0x1F) << 1) + ((self.reg(4) & 0x03) << 6)
+        } else {
+            (self.reg(1) & 0x7F) << 1
+        }
+    }
+
+    /// PRG A21 and up, in 8 KiB pages.
+    fn high_8025(&self) -> usize
+        ensures small { result < 8192 }
+        ensures sem { result ≡ specs.mmc3ext_high_8025 self.now }
+    {
+        let mode = self.reg(0);
+        let chr = self.reg(2);
+        match self.byte(15) {
+            2 => ((mode & 0x08) << 5) + ((mode & 0x80) << 2) + ((chr & 0xC0) << 4) + ((chr & 0x20) << 7),
+            3 => (self.reg(4) & 0x0F) << 8,
+            4 => (chr & 0x80) << 1,
+            5 => (self.reg(4) & 0x3C) << 6,
+            _ => 0,
+        }
+    }
+
+    /// PRG A13 to A20. UNPINNED: modes 6 and 7, which no cartridge uses, as 5; and that the
+    /// extended mode has all eight of the MMC3's bits in submapper 2 too.
+    fn low_8025(&self, slot: usize) -> usize
+        requires inside { slot < 4 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3ext_low_8025 self.now slot }
+    {
+        let own = self.prg_inner(slot);
+        let base = self.base_8025();
+        let board = self.byte(15);
+        let mode = if self.extended() { 0 } else { self.byte(0) & 0x07 };
+        if mode == 0 && (self.extended() || board == 1 || board == 3) {
+            return own;
+        }
+        match mode {
+            0 => (own & 0x3F) + (base & 0xC0),
+            1 => (own & 0x1F) + (base & 0xE0),
+            2 => (own & 0x0F) + (base & 0xF0),
+            3 => (slot & 0x01) + (base & 0xFE),
+            4 => (slot & 0x03) + (base & 0xFC),
+            _ => {
+                let inner = if slot >= 2 { 0x0E } else { (self.reg(6) & 0x07) << 1 };
+                (slot & 0x01) + inner + (base & 0xF0)
+            }
+        }
+    }
+
+    fn chr_8025(&self, low: usize) -> usize
+        requires inside { low < 8 }
+        ensures sem { result ≡ specs.mmc3ext_chr_8025 self.now low }
+    {
+        let own = self.chr_inner(low);
+        let base = self.reg(2) << 3;
+        let high = if self.byte(15) == 3 { (self.reg(5) & 0x0F) << 11 } else { 0 };
+        let half = self.has(0, 0x10);
+        let latch = self.reg(6);
+        let page = if !self.has(0, 0x40) {
+            if half { (own & 0x7F) + (base & 0x780) } else { own + (base & 0x700) }
+        } else if self.byte(15) == 1 && !self.has(0, 0x20) {
+            if half {
+                (low & 0x07) + ((latch & 0x01) << 3) + (base & 0x7F0)
+            } else {
+                (low & 0x07) + ((latch & 0x03) << 3) + (base & 0x7E0)
+            }
+        } else {
+            (low & 0x07) + (base & 0x7F8)
+        };
+        page + high
+    }
+
+    // ---- The AA6023 ----
+
+    /// CHR A10 to A17 as the chip puts them out.
+    fn chr_aa6023(&self, low: usize) -> usize
+        requires inside { low < 8 }
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.mmc3ext_chr_aa6023 self.now low }
+    {
+        let own = self.chr_inner(low);
+        // Bits 6 to 4 turn CHR A16 to A14 off.
+        let on = (self.reg(2) & 0x0F) & (0x0F ^ ((self.reg(2) >> 3) & 0x0E));
+        let inner = if self.small_game() { (low & 0x07) + ((on & 0x0F) << 3) } else { own & 0x7F };
+        let a17 = if self.has(0, 0x80) { (self.reg(0) & 0x08) << 4 } else { own & 0x80 };
+        inner + a17
+    }
+
+    /// CHR A18 and up, in 1 KiB pages.
+    fn chr_high_aa6023(&self) -> usize
+        ensures small { result < 4096 }
+        ensures sem { result ≡ specs.mmc3ext_chr_high_aa6023 self.now }
+    {
+        let first = self.reg(0);
+        match self.byte(15) {
+            0 | 1 | 2 | 3 | 6 | 7 => (first & 0x30) << 4,
+            4 | 5 => ((first & 0x30) << 4) + ((first & 0x06) << 9),
+            _ => 0,
+        }
+    }
+
+    /// PRG A20 of the outer bank and the lines above it, in 8 KiB pages.
+    fn high_aa6023(&self) -> usize
+        ensures small { result < 4096 }
+        ensures sem { result ≡ specs.mmc3ext_high_aa6023 self.now }
+    {
+        let first = self.reg(0);
+        let second = self.reg(1);
+        let top = (first & 0x30) << 6;
+        let middle = ((second & 0x10) << 3) + ((second & 0x04) << 6) + ((second & 0x08) << 6);
+        match self.byte(15) {
+            0 | 1 | 6 | 7 => middle + top,
+            2 | 3 => ((second & 0x08) << 4) + ((second & 0x04) << 6) + ((second & 0x02) << 8) + top,
+            4 | 5 => (first & 0x30) << 3,
+            10 | 11 => middle,
+            _ => 0,
+        }
+    }
+
+    /// Whether a small game has 32 KiB at once. The AA6023B turned the bit's sense round.
+    fn wide_aa6023(&self) -> bool
+        ensures sem { result ≡ specs.mmc3ext_wide_aa6023 self.now }
+    {
+        match self.byte(15) {
+            2 | 3 => !self.has(1, 0x10),
+            _ => self.has(1, 0x02),
+        }
+    }
+
+    /// PRG A13 to A17.
+    fn low_aa6023(&self, slot: usize, own: usize) -> usize
+        requires inside { slot < 4 }
+        ensures small { result < 32 }
+        ensures sem { result ≡ specs.mmc3ext_low_aa6023 self.now slot own }
+    {
+        let fourth = self.reg(3);
+        let a14 = if self.wide_aa6023() { slot & 0x02 } else { fourth & 0x02 };
+        let low = if self.small_game() { (slot & 0x01) + a14 + (fourth & 0x0C) } else { own & 0x0F };
+        let a17 = if self.has(0, 0x40) { (self.reg(0) & 0x01) << 4 } else { own & 0x10 };
+        low + a17
+    }
+
+    /// PRG A18 and A19, which in the mode for large UNROM games are CHR A16 and A17, or 1 from
+    /// $C000 up.
+    fn middle_aa6023(&self, slot: usize, own: usize) -> usize
+        requires inside { slot < 4 }
+        ensures small { result < 128 }
+        ensures sem { result ≡ specs.mmc3ext_middle_aa6023 self.now slot own }
+    {
+        let first = self.reg(0);
+        if self.has(5, 0x10) {
+            if slot >= 2 { 0x60 } else { (self.chr_aa6023((self.place & 0x07) as usize) & 0xC0) >> 1 }
+        } else {
+            let a18 = if self.has(1, 0x80) { (first & 0x02) << 4 } else { own & 0x20 };
+            let a19 = if self.has(1, 0x40) { own & 0x40 } else { (first & 0x04) << 4 };
+            a18 + a19
+        }
+    }
+
+    /// PRG A13 and up. `odd`: CPU A0, which picks one of two halves of 64 MiB as long as neither
+    /// of the two bits for that is set.
+    fn prg_aa6023(&self, slot: usize, odd: bool) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.mmc3ext_prg_aa6023 self.now slot odd }
+    {
+        let own = self.prg_inner(slot);
+        let outer = self.high_aa6023();
+        let a20 = if self.has(1, 0x20) { own & 0x80 } else { outer & 0x80 };
+        let second = !self.has(1, 0x01) && (self.has(3, 0x01) || odd);
+        let a25 = if self.byte(15) < 2 && second { 0x1000 } else { 0 };
+        self.low_aa6023(slot, own) + self.middle_aa6023(slot, own) + a20 + (outer & 0xF00) + a25
+    }
+
+    /// Submappers 6 and 7: whether the second of two PRG ROMs answers, which CHR A17 decides.
+    pub fn second_chip(&self) -> bool
+        ensures sem { result ≡ specs.mmc3ext_second_chip self.now }
+    {
+        (self.chr_aa6023((self.place & 0x07) as usize) & 0x80) != 0
+    }
+
+    /// The 8 KiB page of PRG ROM at $8000, $A000, $C000 or $E000 (`slot` 0 to 3).
+    pub fn prg_page(&self, slot: usize, odd: bool) -> usize
+        requires inside { slot < 4 }
+        ensures sem { result ≡ specs.mmc3ext_prg_page self.now slot odd }
+    {
+        if self.is_aa6023() {
+            self.prg_aa6023(slot, odd)
+        } else {
+            self.low_8025(slot) + self.high_8025()
+        }
+    }
+
+    /// The 1 KiB page of CHR ROM or CHR RAM.
+    fn chr_page(&self, addr: u16) -> usize
+        ensures sem { result ≡ specs.mmc3ext_chr_page self.now addr }
+    {
+        let low = ((addr as usize) >> 10) & 0x07;
+        match self.kind {
+            Mmc3ExtKind::M176 => self.chr_8025(low),
+            Mmc3ExtKind::M268 => self.chr_aa6023(low) + self.chr_high_aa6023(),
+            // CHR A10 is the PPU's, and the chip's lines are those above it.
+            Mmc3ExtKind::M523 => ((self.chr_8025(low & 0x06) & 0xFFFF) << 1) + (low & 0x01),
+        }
+    }
+
+    /// Whether RAM answers on a board that has both. The AA6023's data sheet has a RAM of 4 KiB
+    /// where the wiki has none, with bit 0 of its fifth register clear. UNPINNED: the wiki's.
+    fn picks_ram(&self, page: usize) -> bool
+        ensures sem { result ≡ specs.mmc3ext_picks_ram self.now page }
+    {
+        if self.is_aa6023() {
+            self.has(4, 0x01) && (page & 0xFE) == (self.reg(4) & 0xFE)
+        } else {
+            match self.byte(15) {
+                0 | 1 => self.has(0, 0x20),
+                2 => (self.byte(8) & 0x24) == 0x24 && page < 8,
+                _ => false,
+            }
+        }
+    }
+
+    pub fn ppu_read_chr(&self, chr: &[u8], chr_ram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.mmc3ext_ppu_read_chr self.now chr.now chr_ram.now addr }
+    {
+        let page = self.chr_page(addr);
+        if !chr_ram.is_empty() && self.picks_ram(page) {
+            read_chr(&[], chr_ram, CHR_1K, page, addr)
+        } else {
+            read_chr(chr, chr_ram, CHR_1K, page, addr)
+        }
+    }
+
+    /// Submappers 8 and 9 of 268 can protect their CHR RAM.
+    pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { chr_ram.new ≡ specs.mmc3ext_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
+    {
+        let page = self.chr_page(addr);
+        let board = self.byte(15);
+        if self.is_aa6023() && (board == 8 || board == 9) && self.has(0, 0x20) {
+            return;
+        }
+        if self.picks_ram(page) {
+            write_chr(&[], chr_ram, CHR_1K, page, addr, data);
+        } else {
+            write_chr(chr, chr_ram, CHR_1K, page, addr, data);
+        }
+    }
+
+    pub fn arrangement(&self) -> Arrangement
+        ensures sem { result ≡ specs.mmc3ext_arrangement self.now }
+    {
+        let board = self.byte(15);
+        match self.kind {
+            Mmc3ExtKind::M176 => {
+                if board == 2 && (self.byte(8) & 0x20) != 0 && self.has(7, 0x02) {
+                    if self.has(7, 0x01) { Arrangement::SingleUpper } else { Arrangement::SingleLower }
+                } else {
+                    self.mmc3.arrangement()
+                }
+            }
+            Mmc3ExtKind::M268 => {
+                if (board == 10 || board == 11) && !self.has(0, 0x20) {
+                    if self.has(0, 0x10) { Arrangement::SingleUpper } else { Arrangement::SingleLower }
+                } else {
+                    self.mmc3.arrangement()
+                }
+            }
+            Mmc3ExtKind::M523 => {
+                if self.byte(14) != 0 { Arrangement::Horizontal } else { Arrangement::Vertical }
+            }
+        }
+    }
+}

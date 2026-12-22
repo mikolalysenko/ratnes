@@ -62,6 +62,8 @@ SUPPORTED_MAPPERS = frozenset({
     35, 90, 209, 211, 281, 282, 295, 358, 386, 387, 388, 397,
     # Around a VRC2 or VRC4 (crates/cart/src/board/vrcclone.rt).
     183, 252, 253, 266, 298, 308, 384, 398, 447, 448, 450, 520, 525, 528, 542, 544,
+    # The 8025 and the AA6023 (crates/cart/src/board/mmc3ext.rt).
+    176, 268, 523,
     # Second numbers of boards listed above.
     39, 54, 110, 129, 301,
 })
