@@ -1,0 +1,165 @@
+//! What the CPU sees of the boards of `mmc1multi.rt`.
+//!
+//! | Mapper | `outer` | `latch` |
+//! |---|---|---|
+//! | 297 | Data written to $4100-$5FFF with A8 high (mask $E100) | Data written to ROM in games without an MMC1 |
+//! | 323, 404 | Data written to $6000-$7FFF | |
+//! | 374 | Resets since power-on | |
+//! | 461 | Address bits 0 to 3 of a write to $6000-$7FFF | |
+//! | 543 | Four bits, sent one by one to $5000-$5FFF | The bits so far |
+//! | 550 | Address bits 0 to 3 of a write to $7000-$7FFF | Data written to ROM |
+#![dialect(Rust)]
+
+use super::bank_offset;
+use super::mmc1multi::{Mmc1Multi, Mmc1MultiKind};
+
+const PRG_16K: usize = 16384;
+const RAM_8K: usize = 8192;
+
+impl Mmc1Multi {
+    /// 374 goes on with the next game when M2 stops, and 323 has its menu again. UNPINNED: that
+    /// the other boards don't notice.
+    pub fn reset(&mut self)
+        ensures sem { self.new ≡ specs.mmc1multi_reset self.old }
+    {
+        match self.kind {
+            Mmc1MultiKind::M323 => self.outer = 0,
+            Mmc1MultiKind::M374 => self.outer = self.outer.wrapping_add(1),
+            _ => {}
+        }
+    }
+
+    // ---- RAM ----
+
+    /// 461's clone of the MMC1A has no bit that disables RAM.
+    fn ram_enabled(&self) -> bool
+        ensures sem { result ≡ specs.mmc1multi_ram_enabled self.now }
+    {
+        match self.kind {
+            Mmc1MultiKind::M461 => true,
+            _ => (self.mmc1.prg_bank & 0x10) == 0,
+        }
+    }
+
+    /// The 8 KiB page of RAM at $6000. 543 has two chips of 32 KiB, wired as SOROM's and SNROM's.
+    fn ram_page(&self) -> usize
+        ensures sem { result ≡ specs.mmc1multi_ram_page self.now }
+    {
+        let reg = self.outer as usize;
+        match self.kind {
+            Mmc1MultiKind::M543 => {
+                if (reg & 0x02) == 0 {
+                    ((reg & 0x01) << 1) + (((self.mmc1.chr_bank0 as usize) & 0x08) >> 3)
+                } else {
+                    4 + ((reg & 0x04) >> 1) + (reg & 0x01)
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.mmc1multi_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            if prg.is_empty() {
+                None
+            } else {
+                let page = self.prg_page(((addr as usize) >> 14) & 0x01);
+                Some(prg[bank_offset(prg.len(), PRG_16K, page, addr)])
+            }
+        } else if addr >= 0x6000 && !prg_ram.is_empty() && self.ram_enabled() {
+            Some(prg_ram[bank_offset(prg_ram.len(), RAM_8K, self.ram_page(), addr)])
+        } else {
+            None
+        }
+    }
+
+    pub fn cpu_write_ram(&self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem { prg_ram.new ≡ specs.mmc1multi_cpu_write_ram self.now prg_ram.old addr «data» }
+    {
+        if addr >= 0x6000 && addr < 0x8000 && !prg_ram.is_empty() && self.ram_enabled() {
+            let at = bank_offset(prg_ram.len(), RAM_8K, self.ram_page(), addr);
+            prg_ram[at] = data;
+        }
+    }
+
+    // ---- Registers ----
+
+    /// 543's serial register, lowest bit first. Unlike the MMC1's, nothing starts it over.
+    fn write_serial(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.mmc1multi_write_serial self.old «data» }
+    {
+        let bits = ((self.latch & 0x0E) >> 1) + (data & 0x08);
+        self.latch = bits;
+        if self.step >= 3 {
+            self.outer = bits;
+            self.step = 0;
+        } else {
+            self.step = self.step.wrapping_add(1);
+        }
+    }
+
+    /// The outer registers below $8000. UNPINNED: that 404's and 550's don't depend on the bit
+    /// that enables RAM, as 323's page says of its own.
+    fn write_outer(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc1multi_write_outer self.old addr «data» }
+    {
+        let low = (addr & 0x000F) as u8;
+        let ram = addr >= 0x6000 && addr < 0x8000;
+        match self.kind {
+            Mmc1MultiKind::M297 => if (addr & 0xE100) == 0x4100 { self.outer = data; },
+            Mmc1MultiKind::M323 => if ram && self.ram_enabled() && (self.outer & 0x08) == 0 { self.outer = data; },
+            Mmc1MultiKind::M404 => if ram && (self.outer & 0x80) == 0 { self.outer = data; },
+            Mmc1MultiKind::M461 => if ram { self.outer = low; },
+            Mmc1MultiKind::M543 => if (addr & 0xF000) == 0x5000 { self.write_serial(data); },
+            Mmc1MultiKind::M550 => if (addr & 0xF000) == 0x7000 && (self.outer & 0x08) == 0 { self.outer = low; },
+            _ => {}
+        }
+    }
+
+    /// Whether a byte written to ROM goes to the latch. UNPINNED: that neither latch has bus
+    /// conflicts.
+    fn latches(&self) -> bool
+        ensures sem { result ≡ specs.mmc1multi_latches self.now }
+    {
+        match self.kind {
+            Mmc1MultiKind::M297 => (self.outer & 0x01) == 0,
+            Mmc1MultiKind::M550 => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the MMC1 sees such a byte. 550's page says that its does in every game.
+    /// UNPINNED: that 297's only does in its own.
+    fn listens(&self) -> bool
+        ensures sem { result ≡ specs.mmc1multi_listens self.now }
+    {
+        match self.kind {
+            Mmc1MultiKind::M297 => (self.outer & 0x01) != 0,
+            _ => true,
+        }
+    }
+
+    fn write_rom(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc1multi_write_rom self.old addr «data» }
+    {
+        if self.listens() {
+            self.mmc1.write_port(addr, data);
+        }
+        if self.latches() {
+            self.latch = data;
+        }
+    }
+
+    pub fn cpu_write_reg(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc1multi_cpu_write_reg self.old addr «data» }
+    {
+        if addr < 0x8000 {
+            self.write_outer(addr, data);
+            self.mmc1.write_port(addr, data);
+        } else {
+            self.write_rom(addr, data);
+        }
+    }
+}
