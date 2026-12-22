@@ -32,7 +32,7 @@ All functions in `crates/cart` are `#![total]` (0 `#[partial]`, 0 axioms). Every
 - `crates/cart/src/board/*.rt`: all 27 board modules (`event`, `nrom`, `mmc1`, `uxrom`, `cnrom`, `mmc3`,
   `mmc5`, `axrom`, `bnrom`, `nina001`, `gxrom`, `colordreams`, `cprom`, `camerica`, `vrc24`,
   `fme7`, `mmc24`, `action53`, `irem78`, `txsrom`, `unrom180`, `latch`, `paged` with
-  `paged_write`, `paged_low`, `paged_rambo` and `paged_irq`, `ntbank` with `ntbank_write` and `ntbank_n163`,
+  `paged_write`, `paged_low`, `paged_rambo` and `paged_irq`, `ntbank` with `ntbank_write`, `ntbank_n163` and `ntbank_flash`,
   `fcg` with `fcg_serial`, `mmc3x` with `mmc3x_write`, `multi` with `multi_write`;
   see [docs/boards.md](boards.md)); the last four are specified in `specs/Ntbank.antt`, `specs/Fcg.antt`, `specs/Serial.antt`,
   `specs/Mmc3x.antt` and `specs/Multi.antt`

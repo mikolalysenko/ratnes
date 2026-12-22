@@ -161,6 +161,9 @@ The registers power on at 0 (`UNPINNED`: undefined on hardware).
 | Konami VRC6 | [24, 26](https://www.nesdev.org/wiki/VRC6); 26 swaps A0 and A1 | 16+8 KiB + fixed last | Eight 1 KiB, four 2 KiB, or 4+2 | Register, with or without the banks' lowest bits; CHR ROM or the console's RAM | [VRC](https://www.nesdev.org/wiki/VRC_IRQ): scanlines or CPU cycles |
 | Konami VRC7 | [85](https://www.nesdev.org/wiki/VRC7); submapper 1: A3, 2: A4, none: either | 8+8+8 KiB + fixed last | Eight 1 KiB | Register | VRC |
 | Sunsoft 4 | [68](https://www.nesdev.org/wiki/INES_Mapper_068) | 16 KiB + fixed last | Four 2 KiB | Register; the console's RAM or two pages of the last 128 KiB of CHR ROM | — |
+| UNROM 512 | [30](https://www.nesdev.org/wiki/UNROM_512) | 16 KiB + fixed last; flash | 8 of 32 KiB of RAM | Header: two pages, one by register, or four in the last 8 KiB of CHR RAM; submapper 3: register | — |
+| GTROM | [111](https://www.nesdev.org/wiki/GTROM) | 32 KiB; flash | 8 of 16 KiB of RAM | Four and `$3000-$3EFF`, one of two sets, in 16 KiB of RAM | — |
+| One ROM | [218](https://www.nesdev.org/wiki/INES_Mapper_218) | Fixed 32 KiB | The console's 2 KiB | The same 2 KiB, with its A10 on PPU A10, A11, A12 or A13 by the header | — |
 
 - **The Namco 163's RAM.** 128 bytes behind an address and a data port, in the cartridge's `vram`
   with the port and the sound's two counters. The [sound channels](https://www.nesdev.org/wiki/Namco_163_audio)
@@ -171,12 +174,24 @@ The registers power on at 0 (`UNPINNED`: undefined on hardware).
   107,520 CPU cycles after a write to `$6000` with the RAM off. NES 2.0 marks it with submapper 1. An iNES
   header cannot, so ratnes goes by the size of PRG ROM: more than the main cartridge's 128 KiB and less
   than the 256 KiB an ordinary board can hold.
+- **The flash chip of 30 and 111** (`ntbank_flash.rt`) follows the
+  [data sheet of the SST39SF040](https://ww1.microchip.com/downloads/en/DeviceDoc/20005022C.pdf): program
+  a byte (which only clears bits), erase 4 KiB or everything, identify, and the two status bits while
+  it is busy. On mapper 30 the header's battery bit says that a game uses it. `Rom` never changes, so
+  `vram` holds how the chip differs from the image. `UNPINNED`: how long it is busy, here the data
+  sheet's typical 14 us, 18 ms and 70 ms at an NTSC console's clock (a chip may take 20 us, 25 ms and
+  100 ms); the bits other than DQ7 and DQ6 while it is; and whether a wrong write that could begin a
+  command begins one.
+- Mapper 30 has bus conflicts without the battery bit or with submapper 2. Not modelled: its
+  submapper 4's LEDs and GTROM's; and that a read of GTROM's register latches the open bus, which waits
+  for [issue 36](https://github.com/mikolalysenko/ratnes/issues/36).
 - The VRC's page says in one place that every write to the control register resets the prescaler and in
   another that a write with the enable bit set does. The second is implemented, `UNPINNED`.
 - Not modelled: the sound that these chips mix into the console's (VRC6 pulses and sawtooth, VRC7 FM,
   the 163's waves); the Namco 163 with CHR RAM beside its CHR ROM, which no known board has.
-- `tests/test_board_ntbank.py` checks the wiring against the register diagrams on synthetic images; no
-  test from hardware covers these boards.
+- `tests/test_board_ntbank.py` and `tests/test_board_flash.py` check the wiring against the register
+  diagrams, and the flash chip against its data sheet, on synthetic images; no test from hardware covers
+  these boards.
 
 ## Bandai's boards and their serial EEPROMs (`crates/cart/src/board/fcg.rt`, `fcg_serial.rt`)
 
@@ -278,6 +293,8 @@ battery-backed NVRAM at startup (if `FILE` exists) and write it back on clean ex
   `prg_nvram` followed immediately by `chr_nvram` when CHR NVRAM is declared.
 - Mapper 19 images with a battery add the 128 bytes inside the Namco 163
   ([INES Mapper 019](https://www.nesdev.org/wiki/INES_Mapper_019)) at the end, whatever sizes the header gives.
+- Mapper 30 images with a battery and mapper 111 images save the whole flash chip, as many bytes as the
+  image's PRG ROM, and nothing else.
 - Mapper 16 and 159 images with a battery persist their EEPROM alone, 256 and 128 bytes. Mapper 157
   images persist the Datach's own 256 bytes, then with a battery the game cartridge's 128.
 - Power cycles preserve the battery-backed slices when `--save-ram` is active.

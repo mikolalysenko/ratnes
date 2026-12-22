@@ -544,6 +544,8 @@ MMC3 and on the multicart boards were compared the same way on 2026-12-21, 16 pi
   differs in at most 34 pixels. The first differing instruction has not been looked for, so the cause
   is open.
 
+The four games on mapper 30 and the one on 111 match on both starts, within 45 pixels.
+
 **Later RAM differences of the N1 runs.** A run whose first split is N1 can first differ in RAM
 many frames later, and an N1 need not change RAM at all (*Zelda II* `#4367` differs only on the
 stack). Windows were placed at the first RAM difference, and at the first lasting one, of 31 N1

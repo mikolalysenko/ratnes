@@ -8,6 +8,9 @@
 //! - 68 (Sunsoft 4): https://www.nesdev.org/wiki/INES_Mapper_068
 //! - 85 (Konami VRC7): https://www.nesdev.org/wiki/VRC7, whose nametables are the console's
 //!   but whose counter is the VRC6's: https://www.nesdev.org/wiki/VRC_IRQ
+//! - 30 and 111 (UNROM 512, GTROM), which can rewrite their PRG ROM: `ntbank_flash.rt`
+//! - 218, one ROM on a board that gives the console's RAM to the pattern tables too:
+//!   https://www.nesdev.org/wiki/INES_Mapper_218
 //!
 //! PPU windows are numbered 0 to 7 for the pattern tables and 8 to 11 for the nametables.
 //! Register writes and interrupts are in `ntbank_write.rt`.
@@ -17,6 +20,7 @@
 #![dialect(Rust)]
 
 use super::mmc5::vram_byte;
+use super::ntbank_flash::{LATCH, REWRITABLE};
 use super::ntbank_n163::ADDRESS;
 use super::paged::{pick, wire};
 use super::{Arrangement, bank_offset, last_bank, read_chr, read_prg_ram, second_last_bank};
@@ -41,6 +45,12 @@ pub enum NtbankKind {
     Sunsoft4,
     /// Mapper 68, by `dual_sunsoft4`: a second cartridge plugs into the first, behind a licensing chip.
     Sunsoft4Dual,
+    /// Mapper 30.
+    Unrom512,
+    /// Mapper 111.
+    Gtrom,
+    /// Mapper 218.
+    M218,
 }
 
 /// Chip state. `ntbank_write.rt` says which register is which for each chip.
@@ -48,12 +58,14 @@ pub enum NtbankKind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ntbank {
     pub kind: NtbankKind,
-    /// VRC6 $B003, VRC7 $E000, Sunsoft 4 $E000.
+    /// VRC6 $B003, VRC7 $E000, Sunsoft 4 $E000. Mappers 30, 111 and 218: the board's wiring,
+    /// `flash_pads`, which nothing changes.
     pub mode: u8,
     pub regs: [u8; 16],
     pub irq_ctl: u8,
     pub irq_count: u16,
-    /// The VRCs' prescaler; on the dual Sunsoft 4, the licence's remaining 1,024-cycle units.
+    /// The VRCs' prescaler; on the dual Sunsoft 4, the licence's remaining 1,024-cycle units;
+    /// on mappers 30 and 111, the same for a busy flash chip.
     pub irq_scaler: u16,
     pub irq_latch: u8,
     pub irq_pending: bool,
@@ -92,6 +104,9 @@ pub fn ntbank_kind(mapper: u16, nes2: bool, submapper: u8, prg_len: usize) -> Op
                 Some(NtbankKind::Vrc7)
             }
         }
+        30 => Some(NtbankKind::Unrom512),
+        111 => Some(NtbankKind::Gtrom),
+        218 => Some(NtbankKind::M218),
         _ => None,
     }
 }
@@ -121,12 +136,12 @@ fn half(bank: usize, low: usize) -> usize
 }
 
 impl Ntbank {
-    pub fn new(kind: NtbankKind) -> Ntbank
-        ensures sem { result ≡ specs.ntbank_new kind }
+    pub fn new(kind: NtbankKind, pads: u8) -> Ntbank
+        ensures sem { result ≡ specs.ntbank_new kind pads }
     {
         Ntbank {
             kind,
-            mode: 0,
+            mode: pads,
             regs: [0; 16],
             irq_ctl: 0,
             irq_count: 0,
@@ -177,7 +192,22 @@ impl Ntbank {
             NtbankKind::Vrc6a | NtbankKind::Vrc6b => pick(slot, wide, wide + 1, self.reg(9) & 0x1F, last),
             NtbankKind::Sunsoft4 => pick(slot, wide, wide + 1, second, last),
             NtbankKind::Sunsoft4Dual => if slot < 2 { self.dual_page(len, slot) } else { 12 + slot },
+            NtbankKind::Unrom512 => {
+                let bank = (self.reg(LATCH) & 0x1F) * 2;
+                pick(slot, bank, bank + 1, second, last)
+            }
+            NtbankKind::Gtrom => (self.reg(LATCH) & 0x0F) * 4 + slot,
+            NtbankKind::M218 => slot,
             _ => pick(slot, self.reg(12) & 0x3F, self.reg(13) & 0x3F, self.reg(14) & 0x3F, last),
+        }
+    }
+
+    fn rewritable(&self) -> bool
+        ensures sem { result ≡ specs.ntbank_rewritable self.now }
+    {
+        match self.kind {
+            NtbankKind::Unrom512 | NtbankKind::Gtrom => (self.mode & REWRITABLE) != 0,
+            _ => false,
         }
     }
 
@@ -231,9 +261,56 @@ impl Ntbank {
         }
     }
 
+    /// The window `addr` is in. A board with memory of its own there, or with CIRAM A10 on PPU
+    /// A12, tells $3000-$3EFF from $2000-$2EFF: windows 12 to 15.
+    fn slot_of(&self, addr: u16) -> usize
+        ensures inside { result < 16 }
+        ensures sem { result ≡ specs.ntbank_slot_of self.now addr }
+    {
+        match self.kind {
+            NtbankKind::Unrom512 | NtbankKind::Gtrom | NtbankKind::M218 => ((addr as usize) >> 10) & 0x0F,
+            _ => window(addr),
+        }
+    }
+
+    /// UNROM 512: 8 KiB of CHR RAM, and the last 8 of 32 for four nametables.
+    fn unrom512_page(&self, slot: usize) -> usize
+        requires inside { slot < 16 }
+        ensures sem { result ≡ specs.ntbank_unrom512_page self.now slot }
+    {
+        let latch = self.byte(LATCH);
+        let upper = match self.mode & 0x07 {
+            2 => latch >= 0x80,
+            4 => wire(if latch >= 0x80 { 0 } else { 1 }, slot & 0x03),
+            wiring => wire(wiring, slot & 0x03),
+        };
+        if slot < 8 {
+            ((latch as usize >> 5) & 0x03) * 8 + slot
+        } else if (self.mode & 0x07) == 3 {
+            16 + slot
+        } else if upper {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// GTROM: 8 of 16 KiB for the pattern tables and 8 of another 16 for the nametables.
+    fn gtrom_page(&self, slot: usize) -> usize
+        requires inside { slot < 16 }
+        ensures sem { result ≡ specs.ntbank_gtrom_page self.now slot }
+    {
+        let latch = self.reg(LATCH);
+        if slot < 8 {
+            ((latch >> 4) & 0x01) * 8 + slot
+        } else {
+            8 + ((latch >> 5) & 0x01) * 8 + slot
+        }
+    }
+
     /// The page behind PPU window `slot`: of the console's RAM if `in_ciram`, else of CHR.
     pub fn page(&self, slot: usize) -> usize
-        requires inside { slot < 12 }
+        requires inside { slot < 16 }
         ensures sem { result ≡ specs.ntbank_page self.now slot }
     {
         let nametable = slot & 0x03;
@@ -251,6 +328,9 @@ impl Ntbank {
                     0
                 }
             }
+            NtbankKind::Unrom512 => self.unrom512_page(slot),
+            NtbankKind::Gtrom => self.gtrom_page(slot),
+            NtbankKind::M218 => (slot >> (self.mode & 0x03)) & 0x01,
             NtbankKind::Sunsoft4 | NtbankKind::Sunsoft4Dual => {
                 if slot < 8 {
                     self.reg(slot >> 1) * 2 + (slot & 0x01)
@@ -265,7 +345,7 @@ impl Ntbank {
 
     /// Whether PPU window `slot` is the console's RAM.
     pub fn in_ciram(&self, slot: usize) -> bool
-        requires inside { slot < 12 }
+        requires inside { slot < 16 }
         ensures sem { result ≡ specs.ntbank_in_ciram self.now slot }
     {
         match self.kind {
@@ -279,6 +359,9 @@ impl Ntbank {
                 self.reg(slot) >= 0xE0 && !whole
             }
             NtbankKind::Vrc7 | NtbankKind::Vrc7a | NtbankKind::Vrc7b => slot >= 8,
+            NtbankKind::Unrom512 => slot >= 8 && (self.mode & 0x07) != 3,
+            NtbankKind::Gtrom => false,
+            NtbankKind::M218 => true,
             _ => slot >= 8 && (self.mode & 0x10) == 0,
         }
     }
@@ -286,7 +369,7 @@ impl Ntbank {
     pub fn ppu_read(&self, chr: &[u8], chr_ram: &[u8], ciram: &[u8; 2048], addr: u16) -> u8
         ensures sem { result ≡ specs.ntbank_ppu_read self.now chr.now chr_ram.now ciram.now addr }
     {
-        let slot = window(addr);
+        let slot = self.slot_of(addr);
         let page = self.page(slot);
         if self.in_ciram(slot) {
             ciram[ciram_at(page, addr)]
@@ -298,7 +381,7 @@ impl Ntbank {
     pub fn ppu_write_chr(&self, chr: &[u8], chr_ram: &mut [u8], addr: u16, data: u8)
         ensures sem { chr_ram.new ≡ specs.ntbank_ppu_write_chr self.now chr.now chr_ram.old addr «data» }
     {
-        let slot = window(addr);
+        let slot = self.slot_of(addr);
         if !self.in_ciram(slot) {
             write_chr(chr, chr_ram, PAGE_1K, self.page(slot), addr, data);
         }
@@ -307,7 +390,7 @@ impl Ntbank {
     pub fn ppu_write_ciram(&self, ciram: &mut [u8; 2048], addr: u16, data: u8)
         ensures sem { ciram.new ≡ specs.ntbank_ppu_write_ciram self.now addr «data» ciram.old }
     {
-        let slot = window(addr);
+        let slot = self.slot_of(addr);
         if self.in_ciram(slot) {
             ciram[ciram_at(self.page(slot), addr)] = data;
         }
@@ -338,6 +421,7 @@ impl Ntbank {
         match self.kind {
             NtbankKind::N163 => true,
             NtbankKind::Sunsoft4 | NtbankKind::Sunsoft4Dual => (self.regs[8] & 0x10) != 0,
+            NtbankKind::Unrom512 | NtbankKind::Gtrom | NtbankKind::M218 => false,
             _ => (self.mode & 0x80) != 0,
         }
     }
@@ -377,6 +461,8 @@ impl Ntbank {
             let slot = ((addr as usize) >> 13) & 0x03;
             if prg.is_empty() || !self.rom_answers(slot) {
                 None
+            } else if self.rewritable() {
+                Some(self.flash_read(prg, vram, addr))
             } else {
                 let page = self.prg_page(prg.len(), slot);
                 Some(prg[bank_offset(prg.len(), PAGE_8K, page, addr)])

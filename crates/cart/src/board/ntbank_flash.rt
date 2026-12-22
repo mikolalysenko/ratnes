@@ -1,0 +1,289 @@
+//! The boards in `ntbank.rt` whose PRG ROM a program can rewrite, and the flash chip on them.
+//!
+//! - 30 (UNROM 512): https://www.nesdev.org/wiki/UNROM_512
+//! - 111 (GTROM): https://www.nesdev.org/wiki/GTROM
+//! - the chip, SST39SF010A, 020A or 040 by size:
+//!   https://ww1.microchip.com/downloads/en/DeviceDoc/20005022C.pdf
+//!
+//! `Rom` never changes, so `Cart::vram` keeps how the chip differs from the image:
+//! - `vram[0]`: whether the next status read finds DQ6 low;
+//! - `vram[1 + n]`: byte n of the chip, exclusive-ored with byte n of the image.
+//!
+//! `regs[0]` is the board's latch and the rest are the chip's: `STEP`, how far a command has
+//! got; `IDENTIFY`, 1 while reads give the chip's identity; `STATUS`, DQ7 while it is busy.
+//! `irq_scaler` and `irq_count` time how long it is busy, as on the dual Sunsoft 4.
+#![dialect(Rust)]
+
+use super::mmc5::{set_vram_flag, vram_byte};
+use super::ntbank::{Ntbank, NtbankKind};
+use super::bank_offset;
+use crate::{Header, Mirroring};
+
+/// `regs` index of the board's latch.
+pub const LATCH: usize = 0;
+const STEP: usize = 1;
+const IDENTIFY: usize = 2;
+const STATUS: usize = 3;
+/// Bits of `Ntbank::mode`, which holds what the header says of these boards.
+const CONFLICTS: u8 = 0x08;
+pub const REWRITABLE: u8 = 0x10;
+
+/// The largest of the chips has 19 address lines.
+const CHIP: usize = 0x80000;
+const SECTOR: usize = 0x1000;
+/// Bytes of `Cart::vram` that these boards use, whatever the size of the image: a saved state
+/// is checked without one.
+pub const FLASH_VRAM: usize = CHIP + 1;
+
+/// How long the chip is busy, in CPU cycles: the datasheet's typical 14 us, 18 ms and 70 ms at
+/// an NTSC console's clock.
+/// UNPINNED: a chip may take up to 20 us, 25 ms and 100 ms, and no test checks these.
+const PROGRAM_TIME: u32 = 25;
+const SECTOR_TIME: u32 = 32216;
+const CHIP_TIME: u32 = 125284;
+
+/// The next step of a command after a write of `data` to `low`, the chip's A14 to A0; 0 if the
+/// command is complete or is none. Steps: 1 and 2, unlocked once and twice; 3, the next write is
+/// a byte to program; 4 to 6, the same unlocking again before an erase.
+/// UNPINNED: that a wrong write which could start a command only ends the last one.
+pub fn flash_next(step: u8, low: usize, data: u8) -> u8
+    ensures sem { result ≡ specs.flash_next step low «data» }
+{
+    let first = low == 0x5555;
+    match step {
+        0 => if first && data == 0xAA { 1 } else { 0 },
+        1 => if low == 0x2AAA && data == 0x55 { 2 } else { 0 },
+        2 => if first && data == 0xA0 { 3 } else if first && data == 0x80 { 4 } else { 0 },
+        4 => if first && data == 0xAA { 5 } else { 0 },
+        5 => if low == 0x2AAA && data == 0x55 { 6 } else { 0 },
+        _ => 0,
+    }
+}
+
+/// The chip's identity, by its size. A0 picks the maker or the device.
+/// UNPINNED: what it gives with other address lines high.
+fn flash_identity(len: usize, at: usize) -> u8
+    ensures sem { result ≡ specs.flash_identity len at }
+{
+    if at % 2 == 0 {
+        0xBF
+    } else if len <= 0x20000 {
+        0xB5
+    } else if len <= 0x40000 {
+        0xB6
+    } else {
+        0xB7
+    }
+}
+
+/// Programming can only clear bits.
+fn flash_program(prg: &[u8], vram: &mut [u8], at: usize, data: u8)
+    requires inside { at < 524288 }
+    ensures sem { vram.new ≡ specs.flash_program prg.now vram.old at «data» }
+{
+    let image = vram_byte(prg, at);
+    let stored = image ^ vram_byte(vram, at + 1);
+    set_vram_flag(vram, at + 1, image ^ (stored & data));
+}
+
+/// Sets `count` bytes from `base` to $FF.
+fn flash_erase(prg: &[u8], vram: &mut [u8], base: usize, count: usize)
+    requires inside { base + count ≤ 524288 }
+    ensures sem { vram.new ≡ specs.flash_erase prg.now vram.old base count }
+{
+    let mut n: usize = 0;
+    while n < count {
+        let at = base + n;
+        set_vram_flag(vram, at + 1, vram_byte(prg, at) ^ 0xFF);
+        n += 1;
+    }
+}
+
+/// The wiring that byte 6 of the header gives: how CIRAM A10 is driven, `CONFLICTS`, and
+/// `REWRITABLE` if a program can write the chip.
+/// Mapper 30: 0 PPU A10, 1 PPU A11, 2 the latch's bit 7, 3 four nametables in CHR RAM, 4 the
+/// latch's bit 7 picks between A11 and A10. Mapper 218: PPU A10 to A13, in order.
+/// https://www.nesdev.org/wiki/UNROM_512#Nametable_Configuration
+/// https://www.nesdev.org/wiki/INES_Mapper_218
+pub fn flash_pads(h: &Header) -> u8
+    ensures sem { result ≡ specs.ntbank_pads h.now }
+{
+    let wiring = match h.mirroring {
+        Mirroring::Vertical => 0,
+        Mirroring::Horizontal => 1,
+        Mirroring::FourScreen => if h.vertical { 3 } else { 2 },
+    };
+    match h.mapper {
+        30 => match h.submapper {
+            0 => if h.battery { wiring | REWRITABLE } else { wiring | CONFLICTS },
+            2 => wiring | CONFLICTS,
+            3 => 4,
+            _ => if h.battery { wiring | REWRITABLE } else { wiring },
+        },
+        111 => REWRITABLE,
+        218 => wiring,
+        _ => 0,
+    }
+}
+
+/// Whether a program can rewrite an image's PRG ROM. A battery bit says so on mapper 30, whose
+/// submapper 2 never can.
+pub fn has_flash(mapper: u16, submapper: u8, battery: bool) -> bool
+    ensures sem { result ≡ specs.ntbank_has_flash mapper submapper battery }
+{
+    mapper == 111 || (mapper == 30 && battery && submapper != 2 && submapper != 3)
+}
+
+impl Ntbank {
+    /// Whether the CPU's `addr` reaches a chip that can be rewritten.
+    fn at_flash(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.ntbank_at_flash self.now addr }
+    {
+        (self.mode & REWRITABLE) != 0 && addr >= 0x8000
+    }
+
+    /// Whether a write to `addr` is the chip's. On UNROM 512 the latch has the upper half.
+    fn writes_flash(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.ntbank_writes_flash self.now addr }
+    {
+        self.at_flash(addr) && match self.kind {
+            NtbankKind::Unrom512 => addr < 0xC000,
+            NtbankKind::Gtrom => true,
+            _ => false,
+        }
+    }
+
+    fn is_busy(&self) -> bool
+        ensures sem { result ≡ specs.ntbank_is_busy self.now }
+    {
+        self.irq_scaler > 0
+    }
+
+    /// The chip's address for the CPU's; 0 without a ROM, which `cart::parse` refuses.
+    fn chip_address(&self, len: usize, addr: u16) -> usize
+        ensures inside { result < 524288 }
+        ensures sem { result ≡ specs.ntbank_chip_address self.now len addr }
+    {
+        if len == 0 {
+            return 0;
+        }
+        let slot = ((addr as usize) >> 13) & 0x03;
+        bank_offset(len, 8192, self.prg_page(len, slot), addr) % CHIP
+    }
+
+    /// What a read of the chip gives: while it is busy DQ7, the complement of the data's, and
+    /// DQ6, which changes with every read and is high first; its identity; or its contents.
+    /// UNPINNED: the other bits while it is busy, here 0.
+    pub fn flash_read(&self, prg: &[u8], vram: &[u8], addr: u16) -> u8
+        ensures sem { result ≡ specs.ntbank_flash_read self.now prg.now vram.now addr }
+    {
+        let at = self.chip_address(prg.len(), addr);
+        if self.is_busy() {
+            self.byte(STATUS) | if vram_byte(vram, 0) == 0 { 0x40 } else { 0 }
+        } else if self.byte(IDENTIFY) != 0 {
+            flash_identity(prg.len(), at)
+        } else {
+            vram_byte(prg, at) ^ vram_byte(vram, at + 1)
+        }
+    }
+
+    /// Every read of a busy chip turns DQ6 over.
+    pub fn flash_after_read(&self, vram: &mut [u8], addr: u16)
+        ensures sem { vram.new ≡ specs.ntbank_flash_after_read self.now vram.old addr }
+    {
+        if self.at_flash(addr) && self.is_busy() {
+            let next = if vram_byte(vram, 0) == 0 { 1 } else { 0 };
+            set_vram_flag(vram, 0, next);
+        }
+    }
+
+    /// What the last write of a command does to the chip's contents. They can't be read until it
+    /// is no longer busy, so when in that time they change doesn't show.
+    pub fn flash_store(&self, prg: &[u8], vram: &mut [u8], addr: u16, data: u8)
+        ensures sem { vram.new ≡ specs.ntbank_flash_store self.now prg.now vram.old addr «data» }
+    {
+        if self.writes_flash(addr) && !self.is_busy() {
+            let at = self.chip_address(prg.len(), addr);
+            let step = self.byte(STEP);
+            if step == 3 {
+                set_vram_flag(vram, 0, 0);
+                flash_program(prg, vram, at, data);
+            } else if step == 6 && data == 0x30 {
+                set_vram_flag(vram, 0, 0);
+                flash_erase(prg, vram, at / SECTOR * SECTOR, SECTOR);
+            } else if step == 6 && data == 0x10 && at % 0x8000 == 0x5555 {
+                set_vram_flag(vram, 0, 0);
+                flash_erase(prg, vram, 0, CHIP);
+            }
+        }
+    }
+
+    fn busy_for(&mut self, cycles: u32, status: u8)
+        requires inside { cycles < 2 ^ 20 }
+        ensures sem { self.new ≡ specs.ntbank_busy_for self.old cycles status }
+    {
+        self.set(STATUS, status);
+        self.irq_scaler = (cycles / 1024 + 1) as u16;
+        self.irq_count = (1023 - cycles % 1024) as u16;
+    }
+
+    /// A write as the chip's command logic sees it: ignored while it is busy.
+    fn flash_command(&mut self, at: usize, data: u8)
+        ensures sem { self.new ≡ specs.ntbank_flash_command self.old at «data» }
+    {
+        if !self.is_busy() {
+            let low = at % 0x8000;
+            let step = self.byte(STEP);
+            let next = flash_next(step, low, data);
+            self.set(STEP, next);
+            if step == 2 && low == 0x5555 && data == 0x90 {
+                self.set(IDENTIFY, 1);
+            } else if next == 0 {
+                self.set(IDENTIFY, 0);
+            }
+            if step == 3 {
+                self.busy_for(PROGRAM_TIME, !data & 0x80);
+            } else if step == 6 && data == 0x30 {
+                self.busy_for(SECTOR_TIME, 0);
+            } else if step == 6 && data == 0x10 && low == 0x5555 {
+                self.busy_for(CHIP_TIME, 0);
+            }
+        }
+    }
+
+    /// The byte that a write leaves on the bus when the ROM answers as well.
+    fn conflicted(&self, prg: &[u8], addr: u16, data: u8) -> u8
+        ensures sem { result ≡ specs.ntbank_conflicted self.now prg.now addr «data» }
+    {
+        if (self.mode & CONFLICTS) != 0 {
+            data & vram_byte(prg, self.chip_address(prg.len(), addr))
+        } else {
+            data
+        }
+    }
+
+    /// UNROM 512's latch: PRG bank in bits 4 to 0, CHR bank in 6 and 5, nametables in 7.
+    /// Submapper 4's LEDs, in the lower half, are not modelled.
+    pub fn write_unrom512(&mut self, prg: &[u8], addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.ntbank_write_unrom512 self.old prg.now addr «data» }
+    {
+        if self.writes_flash(addr) {
+            self.flash_command(self.chip_address(prg.len(), addr), data);
+        } else if addr >= 0xC000 || (addr >= 0x8000 && (self.mode & CONFLICTS) != 0) {
+            self.set(LATCH, self.conflicted(prg, addr, data));
+        }
+    }
+
+    /// GTROM's latch, in $5000-$5FFF and $7000-$7FFF: PRG bank in bits 3 to 0, pattern tables in
+    /// 4, nametables in 5, two LEDs in 6 and 7.
+    /// Not modelled: a read there latches what is on the open bus.
+    pub fn write_gtrom(&mut self, prg: &[u8], addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.ntbank_write_gtrom self.old prg.now addr «data» }
+    {
+        if self.writes_flash(addr) {
+            self.flash_command(self.chip_address(prg.len(), addr), data);
+        } else if (addr & 0xD000) == 0x5000 {
+            self.set(LATCH, data);
+        }
+    }
+}
