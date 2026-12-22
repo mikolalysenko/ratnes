@@ -1,0 +1,289 @@
+-- Register semantics of the boards that switch their CHR RAM by the nametable address.
+-- Sources: https://www.nesdev.org/wiki/INES_Mapper_162, https://www.nesdev.org/wiki/INES_Mapper_163,
+-- https://www.nesdev.org/wiki/INES_Mapper_164, https://www.nesdev.org/wiki/NES_2.0_Mapper_497,
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_514, https://www.nesdev.org/wiki/NES_2.0_Mapper_518 and
+-- https://www.nesdev.org/wiki/NES_2.0_Mapper_558.
+--
+-- `regs` holds the registers (`src/board/autochr_write.rt` has the table; 14 is whether the header
+-- has horizontal mirroring, 15 whether there is a serial EEPROM), `seen` what the board remembers
+-- of the last nametable address, and `high` the PPU's A13.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use bank_offset, read_chr, write_chr
+from Rattle.cart.specs.Microwire use microwire_drive, microwire_high
+from Rattle.cart.types use
+    board-Arrangement as Arrangement,
+    board-autochr-AutoChr as AutoChr,
+    board-autochr-AutoChrKind as AutoChrKind
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_xor, cond, eqb, false, leb, length, ltb, not,
+    true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌||◌, ◌∷◌
+from native.List use get_elem?, get_or, set
+
+-- ---- Which board ----
+
+abbrev pub autochr_kind : (mapper : ℕ) → Option AutoChrKind
+autochr_kind mapper =
+    cond (eqb mapper 162) (Some AutoChrKind.M162)
+    (cond (eqb mapper 163) (Some AutoChrKind.M163)
+    (cond (eqb mapper 164) (Some AutoChrKind.M164)
+    (cond (eqb mapper 497) (Some AutoChrKind.M497)
+    (cond (eqb mapper 514) (Some AutoChrKind.M514)
+    (cond (eqb mapper 518) (Some AutoChrKind.M518)
+    (cond (eqb mapper 558) (Some AutoChrKind.M558)
+    None))))))
+
+abbrev pub autochr_new : AutoChrKind → (horizontal saving : Bool) → AutoChr
+autochr_new kind horizontal saving = record {
+    kind = kind;
+    regs = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, cond horizontal 1 0, cond saving 1 0 ];
+    seen = 0;
+    high = false;
+}
+
+abbrev pub autochr_reg : AutoChr → (index : ℕ) → ℕ
+autochr_reg b index = get_or b.regs index 0
+
+abbrev pub autochr_has : AutoChr → (index mask : ℕ) → Bool
+autochr_has b index mask = not (eqb (bit_and (autochr_reg b index) mask) 0)
+
+abbrev pub autochr_set : AutoChr → (index value : ℕ) → AutoChr
+autochr_set b index value = record b { regs = set b.regs index value }
+
+abbrev pub autochr_reset : AutoChr → AutoChr
+autochr_reset b =
+    let cleared = record b {
+        regs = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, autochr_reg b 14, autochr_reg b 15 ]
+    } in
+    elim b.kind [
+        AutoChrKind.M162 ↦ cleared
+        | AutoChrKind.M163 ↦ cleared
+        | AutoChrKind.M164 ↦ cleared
+        | AutoChrKind.M558 ↦ cleared
+        | _ ↦ b
+    ]
+
+-- ---- PRG ROM ----
+
+abbrev pub autochr_prg_162 : AutoChr → ℕ
+autochr_prg_162 b =
+    let first = autochr_reg b 0 in
+    let a16 = cond (autochr_has b 3 4) (bit_and first 2) 2 in
+    let a15 =
+        cond (not (autochr_has b 3 1)) (bit_and (autochr_reg b 1) 2 / 2)
+        (cond (autochr_has b 3 4) (bit_and first 1) 1) in
+    bit_and (autochr_reg b 2) 3 * 16 + bit_and first 12 + a16 + a15
+
+abbrev pub autochr_prg_163 : AutoChr → (len : ℕ) → ℕ
+autochr_prg_163 b len =
+    let first = autochr_reg b 0 in
+    let outer =
+        cond (ltb 1048576 len) (bit_and (autochr_reg b 2) 3 * 16)
+        (cond (autochr_has b 2 3) 16 0) in
+    outer + bit_and first 12 + cond (autochr_has b 3 4) (bit_and first 3) 3
+
+abbrev pub autochr_prg_164 : AutoChr → (slot : ℕ) → ℕ
+autochr_prg_164 b slot =
+    let first = autochr_reg b 0 in
+    let inner =
+        cond (autochr_has b 0 16) (bit_and first 15 * 2 + slot)
+        (cond (eqb slot 0) (bit_and first 32 / 2 + bit_and first 15)
+        (cond (autochr_has b 0 64) (28 + bit_and first 1 * 2)
+        31)) in
+    bit_and (autochr_reg b 1) 3 * 32 + inner
+
+abbrev pub autochr_prg_558 : AutoChr → ℕ
+autochr_prg_558 b =
+    let first = autochr_reg b 0 in
+    bit_and (autochr_reg b 1) 3 * 16 + bit_and first 12 + cond (autochr_has b 3 4) (bit_and first 3) 3
+
+abbrev pub autochr_prg_page : AutoChr → (len slot : ℕ) → ℕ
+autochr_prg_page b len slot =
+    let bank = bit_and (autochr_reg b 0) 127 in
+    let subor = cond (autochr_has b 1 4) (bank * 2 + slot) (cond (eqb slot 0) bank 0) in
+    let karaoke = bit_and (autochr_reg b 0) 63 * 2 + slot in
+    let own_162 = autochr_prg_162 b * 2 + slot in
+    let own_163 = autochr_prg_163 b len * 2 + slot in
+    let own_164 = autochr_prg_164 b slot in
+    let own_558 = autochr_prg_558 b * 2 + slot in
+    elim b.kind [
+        AutoChrKind.M162 ↦ own_162
+        | AutoChrKind.M163 ↦ own_163
+        | AutoChrKind.M164 ↦ own_164
+        | AutoChrKind.M497 ↦ slot
+        | AutoChrKind.M514 ↦ karaoke
+        | AutoChrKind.M518 ↦ subor
+        | AutoChrKind.M558 ↦ own_558
+    ]
+
+-- ---- CHR RAM ----
+
+abbrev pub autochr_chr_497 : AutoChr → ℕ
+autochr_chr_497 b =
+    cond (not (autochr_has b 0 2) || (autochr_has b 0 1 && eqb b.seen 3)) 1 (b.seen + 2)
+
+abbrev pub autochr_chr_page : AutoChr → (addr : ℕ) → (reads : Bool) → ℕ
+autochr_chr_page b addr reads =
+    let half = bit_and (addr / 4096) 1 in
+    let last = bit_and b.seen 1 in
+    let auto = cond (autochr_has b 0 128) last half in
+    let quarter = cond (eqb half 0) 0 (autochr_chr_497 b) in
+    let karaoke = cond (reads && autochr_has b 0 128 && eqb half 0) last half in
+    let subor = cond (reads && autochr_has b 1 2 && eqb half 0) last half in
+    cond (not (eqb (bit_and addr 8192) 0)) half
+    (elim b.kind [
+        AutoChrKind.M162 ↦ auto
+        | AutoChrKind.M163 ↦ auto
+        | AutoChrKind.M164 ↦ auto
+        | AutoChrKind.M497 ↦ quarter
+        | AutoChrKind.M514 ↦ karaoke
+        | AutoChrKind.M518 ↦ subor
+        | AutoChrKind.M558 ↦ half
+    ])
+
+abbrev pub autochr_chr_line : AutoChr → (addr : ℕ) → ℕ
+autochr_chr_line b addr =
+    let single =
+        cond (autochr_has b 0 128 && eqb (bit_and addr 8192) 0)
+            (bit_and addr 4087 + bit_and b.seen 2 * 4)
+            addr in
+    elim b.kind [ AutoChrKind.M164 ↦ single | _ ↦ addr ]
+
+abbrev pub autochr_ppu_read_chr : AutoChr → (chr chr_ram : List ℕ) → (addr : ℕ) → ℕ
+autochr_ppu_read_chr b chr chr_ram addr =
+    read_chr chr chr_ram 4096 (autochr_chr_page b addr true) (autochr_chr_line b addr)
+
+abbrev pub autochr_ppu_write_chr : AutoChr → (chr chr_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+autochr_ppu_write_chr b chr chr_ram addr byte =
+    write_chr chr chr_ram 4096 (autochr_chr_page b addr false) (autochr_chr_line b addr) byte
+
+-- ---- Nametables ----
+
+abbrev pub autochr_arrangement : AutoChr → Arrangement
+autochr_arrangement b =
+    let own_164 = autochr_has b 0 16 && not (autochr_has b 3 128) in
+    let karaoke = not (autochr_has b 0 64) in
+    let subor = autochr_has b 1 1 in
+    let wired = not (eqb (autochr_reg b 14) 0) in
+    let horizontal : Bool = elim b.kind [
+        AutoChrKind.M164 ↦ own_164
+        | AutoChrKind.M514 ↦ karaoke
+        | AutoChrKind.M518 ↦ subor
+        | _ ↦ wired
+    ] in
+    cond horizontal Arrangement.Horizontal Arrangement.Vertical
+
+abbrev pub autochr_remembers : AutoChr → (addr : ℕ) → ℕ
+autochr_remembers b addr =
+    let page : ℕ = elim (autochr_arrangement b) [
+        Arrangement.Horizontal ↦ bit_and (addr / 2048) 1
+        | _ ↦ bit_and (addr / 1024) 1
+    ] in
+    elim b.kind [
+        AutoChrKind.M514 ↦ page
+        | AutoChrKind.M518 ↦ page
+        | AutoChrKind.M497 ↦ bit_and (addr / 256) 3
+        | _ ↦ bit_and (addr / 512) 1 + bit_and addr 1 * 2
+    ]
+
+abbrev pub autochr_ppu_addr : AutoChr → (addr : ℕ) → AutoChr
+autochr_ppu_addr b addr =
+    let high = not (eqb (bit_and addr 8192) 0) in
+    record b { seen = cond (high && not b.high) (autochr_remembers b addr) b.seen; high = high }
+
+-- ---- CPU reads ----
+
+abbrev pub autochr_read_port : AutoChr → (vram : List ℕ) → (addr : ℕ) → Option ℕ
+autochr_read_port b vram addr =
+    let which = bit_and (addr / 256) 15 in
+    let high = eqb (autochr_reg b 15) 0 || microwire_high vram in
+    let given = bit_xor (bit_and (autochr_reg b 4) 4) 4 in
+    elim b.kind [
+        AutoChrKind.M163 ↦ cond (eqb (bit_and which 3) 1) (Some given) None
+        | AutoChrKind.M164 ↦ cond (eqb which 5) (Some (cond high 0 4)) None
+        | AutoChrKind.M558 ↦ cond (eqb which 5) (Some (cond high 4 0)) None
+        | AutoChrKind.M518 ↦ cond (eqb which 3) (Some 143) None
+        | _ ↦ None
+    ]
+
+abbrev pub autochr_cpu_read : AutoChr → (prg prg_ram vram : List ℕ) → (addr : ℕ) → Option ℕ
+autochr_cpu_read b prg prg_ram vram addr =
+    let page = autochr_prg_page b (length prg) (bit_and (addr / 16384) 1) in
+    cond (leb 32768 addr)
+        (cond (eqb (length prg) 0) None
+            (get_elem? prg (bank_offset (length prg) 16384 page addr)))
+    (cond (leb 24576 addr)
+        (cond (eqb (length prg_ram) 0) None
+            (get_elem? prg_ram (bit_and addr 8191 % length prg_ram)))
+    (cond (leb 20480 addr) (autochr_read_port b vram addr)
+    None))
+
+-- ---- CPU writes ----
+
+abbrev pub autochr_cpu_write_ram : (prg_ram : List ℕ) → (addr byte : ℕ) → List ℕ
+autochr_cpu_write_ram prg_ram addr byte =
+    cond (leb 24576 addr && ltb addr 32768 && not (eqb (length prg_ram) 0))
+        (set prg_ram (bit_and addr 8191 % length prg_ram) byte)
+        prg_ram
+
+abbrev pub autochr_crossed : (byte : ℕ) → ℕ
+autochr_crossed byte = bit_and byte 252 + bit_and byte 1 * 2 + bit_and byte 2 / 2
+
+abbrev pub autochr_write_163 : AutoChr → (addr byte : ℕ) → AutoChr
+autochr_write_163 b addr byte =
+    let which = bit_and (addr / 256) 15 in
+    let value = cond (autochr_has b 3 1) (autochr_crossed byte) byte in
+    cond (eqb which 0) (autochr_set b 0 value)
+    (cond (eqb which 1)
+        (cond (eqb (bit_and addr 1) 0) (autochr_set b 4 (bit_and value 4))
+        (cond (not (eqb (bit_and value 1) 0)) (autochr_set b 4 (bit_xor (autochr_reg b 4) 4))
+        b))
+    (cond (eqb which 2) (autochr_set b 2 value)
+    (cond (eqb which 3) (autochr_set b 3 byte)
+    b)))
+
+abbrev pub autochr_write_558 : AutoChr → (addr byte : ℕ) → AutoChr
+autochr_write_558 b addr byte =
+    let which = bit_and (addr / 256) 15 in
+    let value = cond (autochr_has b 3 2) byte (autochr_crossed byte) in
+    cond (eqb which 0) (autochr_set b 0 value)
+    (cond (eqb which 1 || eqb which 5) (autochr_set b 1 value)
+    (cond (eqb which 2) (autochr_set b 2 value)
+    (cond (eqb which 3) (autochr_set b 3 byte)
+    b)))
+
+abbrev pub autochr_write_port : AutoChr → (addr byte : ℕ) → AutoChr
+autochr_write_port b addr byte =
+    let which = bit_and (addr / 256) 15 in
+    let plain = cond (ltb which 4) (autochr_set b which byte) b in
+    let subor =
+        cond (eqb which 0) (autochr_set b 0 byte) (cond (eqb which 2) (autochr_set b 1 byte) b) in
+    let own_163 = autochr_write_163 b addr byte in
+    let own_558 = autochr_write_558 b addr byte in
+    elim b.kind [
+        AutoChrKind.M162 ↦ plain
+        | AutoChrKind.M164 ↦ plain
+        | AutoChrKind.M163 ↦ own_163
+        | AutoChrKind.M558 ↦ own_558
+        | AutoChrKind.M518 ↦ subor
+        | _ ↦ b
+    ]
+
+abbrev pub autochr_cpu_write_reg : AutoChr → (addr byte : ℕ) → AutoChr
+autochr_cpu_write_reg b addr byte =
+    let latched = autochr_set b 0 byte in
+    let high : AutoChr = elim b.kind [
+        AutoChrKind.M497 ↦ latched | AutoChrKind.M514 ↦ latched | _ ↦ b
+    ] in
+    cond (leb 32768 addr) high
+    (cond (eqb (bit_and addr 61440) 20480) (autochr_write_port b addr byte)
+    b)
+
+abbrev pub autochr_cpu_write_vram : AutoChr → (vram : List ℕ) → (addr : ℕ) → List ℕ
+autochr_cpu_write_vram b vram addr =
+    let own_164 =
+        microwire_drive vram false (autochr_has b 2 16) (autochr_has b 2 4) (autochr_has b 2 1) in
+    let own_558 =
+        microwire_drive vram false (autochr_has b 2 4) (autochr_has b 2 2) (autochr_has b 2 1) in
+    let driven : List ℕ = elim b.kind [ AutoChrKind.M164 ↦ own_164 | _ ↦ own_558 ] in
+    cond (not (eqb (autochr_reg b 15) 0) && eqb (bit_and addr 61440) 20480) driven vram
