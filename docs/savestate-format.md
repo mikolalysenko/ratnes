@@ -195,6 +195,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `40`: boards with several chips in one — kind tag (`u8`, `multichip_kind_tag`), `regs` (`[u8; 8]`), then an MMC1 as in tag `1`, an MMC3 as in tag `4` and a VRC as in tag `12`
    - `41`: an MMC3 with more memory for the PPU — kind tag (`u8`, `mmc3vram_kind_tag`), `regs` (`[u8; 8]`), then an MMC3 as in tag `4`
    - `42`: an MMC3 with a flash chip or an ADPCM queue — kind tag (`u8`, `mmc3chip_kind_tag`), `regs` (`[u8; 8]`), `timer` (`u32`), `count` (`u16`), then an MMC3 as in tag `4`
+   - `43`: Konami's Q-Ta adapter — `regs` (`[u8; 16]`), `irq_count` (`u16`), `irq_on` (`bool`), `irq_pending` (`bool`), `phase` (`u8`), `last` (`u16`), `bank` (`u8`)
 2. `prg_ram`: `u32` length (must match board) + raw bytes
 3. `chr_ram`: `u32` length (must match board) + raw bytes
 4. `vram`: `u32` length (must match board) + raw bytes
