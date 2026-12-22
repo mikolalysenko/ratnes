@@ -4,13 +4,13 @@
 //! See specs/TypedLine.antt.
 #![dialect(Rust)]
 
-use crate::abs::{AbsState, CostBound, ExecNode, TB_FALSE, TB_TRUE};
-use crate::cert::{self, GoalRec};
+use crate::abs::{AbsState, TB_FALSE};
+use crate::cert::GoalRec;
 use crate::routine::{self, Seen};
 use crate::state::prg_read;
 use crate::typed::{self, One, Pact, Row, Table, Two};
 use crate::typed_step::{self, BY_ROW, BY_STEP};
-use crate::{abs_step, decode, pot};
+use crate::{decode, pot, typed_edge};
 
 ghost { from std.Option use some };
 ghost { from native.List use get_elem?, get_or };
@@ -66,7 +66,7 @@ fn near(
     false
 }
 
-fn reach(
+pub(crate) fn reach(
     prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8,
     p: &Pact, ns: &[Row], seen: &Seen, cap: u64,
 ) -> bool
@@ -80,7 +80,7 @@ fn reach(
 }
 
 // What is left of the price for the row's own part of the next row.
-fn room(w: &AbsState, a: &Row, d: &AbsState, x: u16) -> Option<u64>
+pub(crate) fn room(w: &AbsState, a: &Row, d: &AbsState, x: u16) -> Option<u64>
     ensures sem {
         (cap : ℕ) → result ≡ some cap → specs.typed_line.Paid w.now a.now d.now x cap
     }
@@ -95,7 +95,7 @@ fn room(w: &AbsState, a: &Row, d: &AbsState, x: u16) -> Option<u64>
 }
 
 // Every byte that w marks is marked in v.
-fn inside(w: &AbsState, v: &AbsState) -> bool
+pub(crate) fn inside(w: &AbsState, v: &AbsState) -> bool
     ensures sem { result ≡ true → specs.typed_line.Inside w.now v.now 2048 }
 {
     let mut i: usize = 0;
@@ -204,37 +204,22 @@ fn part_ok(
     case_ok(prg, t, x, p, ns, seen, &a)
 }
 
-// No interrupt can arrive, the goal is not met, and a frame's end changes
-// nothing that the row speaks of.
-fn calm(gs: &[GoalRec], n: &AbsState) -> bool
-    requires goals { specs.GoalsValid gs.now }
-    ensures sem {
-        result ≡ true → (prg : List ℕ) → specs.typed_line.Calm prg gs.now n.now
-    }
-{
-    if n.nmi_pending != TB_FALSE || n.regs.p.bit_known(2) != TB_TRUE { return false; }
-    if n.dmc_active != TB_FALSE || cert::goal_may_hold(gs, n) { return false; }
-    if n.min_until_tick != 0 { return true; }
-    let cur = ExecNode {
-        st: *n, cost: CostBound::seed(TB_TRUE), has_nmi: false, latched: false, leaf_idx: 0,
-    };
-    abs_step::tick_self_subsumed(&cur)
-}
-
 fn step_ok(
-    prg: &[u8], gs: &[GoalRec], t: &Table, x: u16, p: &Pact, ns: &[Row], seen: &Seen, j: usize,
+    prg: &[u8], gs: &[GoalRec], t: &Table, x: u16, d: u32, p: &Pact, ns: &[Row], seen: &Seen, j: usize,
     cuts: &[u16],
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires goals { specs.GoalsValid gs.now }
     requires listed { j < length ns.now }
     ensures sem {
-        result ≡ true → (d : ℕ) (n : _) → get_elem? ns.now j ≡ some n →
+        result ≡ true → (n : _) → get_elem? ns.now j ≡ some n →
         specs.typed.Stepped prg.now gs.now t.now x d p.now ns.now n
     }
 {
     let n = &ns[j];
-    if !calm(gs, &n.st) { return false; }
+    if !typed_edge::calm(gs, &n.st) { return false; }
+    if !typed_edge::tick_ok(prg, t, d, p, ns, seen, n) { return false; }
+    if !typed_edge::nmi_ok(prg, t, x, p, ns, seen, n) { return false; }
     let ms = typed::sift(t, &n.ones, &n.twos, &n.st, cuts);
     let mut i: usize = 0;
     while i < ms.len() {
@@ -291,14 +276,14 @@ fn index(ns: &[Row]) -> Seen {
 }
 
 fn rows_ok(
-    prg: &[u8], gs: &[GoalRec], t: &Table, x: u16, ps: &[Pact], p: &Pact, ns: &[Row], ways: &[Way],
-    seen: &Seen,
+    prg: &[u8], gs: &[GoalRec], t: &Table, x: u16, d: u32, ps: &[Pact], p: &Pact, ns: &[Row],
+    ways: &[Way], seen: &Seen,
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires goals { specs.GoalsValid gs.now }
     requires paired { length ways.now ≡ length ns.now }
     ensures sem {
-        result ≡ true → (d : ℕ) →
+        result ≡ true →
         specs.typed.Rows prg.now gs.now t.now x d ps.now p.now ns.now
     }
 {
@@ -306,7 +291,7 @@ fn rows_ok(
     while j < ns.len() {
         let way = &ways[j];
         let good = if way.call == 0 {
-            step_ok(prg, gs, t, x, p, ns, seen, j, &way.cuts)
+            step_ok(prg, gs, t, x, d, p, ns, seen, j, &way.cuts)
         } else {
             call_ok(prg, t, x, ps, p, ns, seen, &ns[j], way.call - 1)
         };
@@ -318,12 +303,13 @@ fn rows_ok(
 
 /// Contract i does what it says, given that all of them do.
 pub(crate) fn pact_ok(
-    prg: &[u8], gs: &[GoalRec], t: &Table, x: u16, ps: &[Pact], i: usize, ns: &[Row], ways: &[Way],
+    prg: &[u8], gs: &[GoalRec], t: &Table, x: u16, d: u32, ps: &[Pact], i: usize, ns: &[Row],
+    ways: &[Way],
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires goals { specs.GoalsValid gs.now }
     ensures sem {
-        result ≡ true → (d : ℕ) → specs.typed_line.Good prg.now gs.now t.now x d ps.now i
+        result ≡ true → specs.typed_line.Good prg.now gs.now t.now x d ps.now i
     }
 {
     if i >= ps.len() || ns.len() == 0 || ways.len() != ns.len() { return false; }
@@ -331,6 +317,6 @@ pub(crate) fn pact_ok(
     let e = &p.entry;
     if e.g != ns[0].g || !typed_step::meets(prg, t, e, &p.w, &e.st, e, BY_ROW, &ns[0]) { return false; }
     let seen = index(ns);
-    step_ok(prg, gs, t, x, p, ns, &seen, 0, &ways[0].cuts)
-        && rows_ok(prg, gs, t, x, ps, p, ns, ways, &seen)
+    step_ok(prg, gs, t, x, d, p, ns, &seen, 0, &ways[0].cuts)
+        && rows_ok(prg, gs, t, x, d, ps, p, ns, ways, &seen)
 }
