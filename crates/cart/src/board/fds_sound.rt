@@ -1,0 +1,378 @@
+//! The Famicom Disk System's sound: one channel that plays 64 samples of six bits over and over, and a unit that
+//! bends its pitch.
+//!
+//! - https://www.nesdev.org/wiki/FDS_audio (all of the registers and units)
+//! - https://forums.nesdev.org/viewtopic.php?t=26313 (what bit 1 of $4023 does)
+//!
+//! `Cart::vram` has the samples and the bending table, from 4096 on (`sound.rt`): 0 to 63 and 64 to 95.
+//!
+//! UNPINNED: which of the two units goes first, and in which of sixteen CPU cycles; what the page has open: whether
+//! bit 7 of $4083 stops the envelopes or has them run four times as fast, as here; the upper half of $4095;
+//! $4094 while its multiplier works; what $4023 does to the table; everything at power-on.
+#![dialect(Rust)]
+
+use super::mmc5::set_vram_flag;
+use super::sound::{CHIP, Sound, SoundChip, chip_byte};
+
+const TABLE: usize = 64;
+
+/// A volume that goes up or down by itself: the channel's, and that of the bending.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FdsEnvelope {
+    /// $4080 or $4084.
+    pub control: u8,
+    /// CPU cycles of a step, and steps, since the last change.
+    pub part: u16,
+    pub step: u8,
+    pub gain: u8,
+}
+
+impl FdsEnvelope {
+    pub fn new() -> FdsEnvelope
+        ensures sem { result ≡ specs.fds_envelope_new }
+    {
+        FdsEnvelope { control: 0, part: 0, step: 0, gain: 0 }
+    }
+
+    fn restart(&mut self)
+        ensures sem { self.new ≡ specs.fds_envelope_restart self.old }
+    {
+        self.part = 0;
+        self.step = 0;
+    }
+
+    /// Bit 7 sets the volume. The other bits are the speed either way.
+    fn write(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.fds_envelope_write self.old «data» }
+    {
+        self.control = data;
+        self.restart();
+        if (data & 0x80) != 0 {
+            self.gain = data & 0x3F;
+        }
+    }
+
+    fn change(&mut self)
+        ensures sem { self.new ≡ specs.fds_envelope_change self.old }
+    {
+        if (self.control & 0x80) == 0 {
+            if (self.control & 0x40) != 0 {
+                if self.gain < 32 {
+                    self.gain += 1;
+                }
+            } else if self.gain > 0 {
+                self.gain -= 1;
+            }
+        }
+    }
+
+    /// One CPU cycle, of which a step has `period`.
+    fn clock(&mut self, period: u16)
+        ensures sem { self.new ≡ specs.fds_envelope_clock self.old period }
+    {
+        if self.part < period {
+            self.part += 1;
+        } else {
+            self.part = 0;
+            if self.step < (self.control & 0x3F) {
+                self.step += 1;
+            } else {
+                self.step = 0;
+                self.change();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FdsSound {
+    pub volume: FdsEnvelope,
+    pub bend: FdsEnvelope,
+    /// $4082, $4083, $4086, $4087, $4089 and $408A.
+    pub low: u8,
+    pub high: u8,
+    pub bend_low: u8,
+    pub bend_high: u8,
+    pub master: u8,
+    pub speed: u8,
+    /// The volume that is heard: the envelope's, since the wave was at its beginning.
+    pub loud: u8,
+    /// The sample that is heard.
+    pub sample: u8,
+    /// $4085, a number of seven bits from -64 to 63.
+    pub counter: u8,
+    /// CPU cycles by 32, the period in which the volume is pulses of some width.
+    pub cycle: u8,
+    /// Where the wave is, in 24 bits of which the upper six count samples.
+    pub wave_at: u32,
+    /// Where the table is, in 18 bits of which the upper five count entries.
+    pub table_at: u32,
+}
+
+/// What an entry of the table does to the counter.
+fn bent(counter: u8, entry: u8) -> u8
+    requires small { counter < 128 }
+    ensures sem { result ≡ specs.fds_bent counter entry }
+{
+    match entry {
+        0 => counter,
+        1 => (counter + 1) & 0x7F,
+        2 => (counter + 2) & 0x7F,
+        3 => (counter + 4) & 0x7F,
+        5 => (counter + 124) & 0x7F,
+        6 => (counter + 126) & 0x7F,
+        7 => (counter + 127) & 0x7F,
+        _ => 0,
+    }
+}
+
+/// The lower half of $4095: how far an entry moves the counter, in four bits.
+fn table_step(entry: u8) -> u8
+    ensures small { result < 16 }
+    ensures sem { result ≡ specs.fds_table_step entry }
+{
+    match entry {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 4,
+        6 => 14,
+        7 => 15,
+        _ => 12,
+    }
+}
+
+impl FdsSound {
+    pub fn new() -> FdsSound
+        ensures sem { result ≡ specs.fds_sound_new }
+    {
+        FdsSound {
+            volume: FdsEnvelope::new(),
+            bend: FdsEnvelope::new(),
+            low: 0,
+            high: 0,
+            bend_low: 0,
+            bend_high: 0,
+            master: 0,
+            speed: 0,
+            loud: 0,
+            sample: 0,
+            counter: 0,
+            cycle: 0,
+            wave_at: 0,
+            table_at: 0,
+        }
+    }
+
+    /// The sample that the wave is at.
+    fn place(&self) -> usize
+        ensures small { result < 64 }
+        ensures sem { result ≡ specs.fds_place self.now }
+    {
+        ((self.wave_at >> 18) & 0x3F) as usize
+    }
+
+    fn entry(&self) -> usize
+        ensures small { result < 32 }
+        ensures sem { result ≡ specs.fds_entry self.now }
+    {
+        ((self.table_at >> 13) & 0x1F) as usize
+    }
+
+    /// The counter times the volume of the bending, in twelve bits.
+    fn product(&self) -> u32
+        ensures small { result < 4096 }
+        ensures sem { result ≡ specs.fds_product self.now }
+    {
+        let gain = (self.bend.gain & 0x3F) as u32;
+        let counter = (self.counter & 0x7F) as u32;
+        let below = if counter >= 64 { (64 - gain) * 128 } else { 0 };
+        (counter * gain + below) & 0x0FFF
+    }
+
+    /// What the pitch is multiplied by, 64 being the middle.
+    fn factor(&self) -> u32
+        ensures small { result < 256 }
+        ensures sem { result ≡ specs.fds_factor self.now }
+    {
+        let product = self.product();
+        let up: u32 = if (product & 0x0F) != 0 && product < 2048 { 32 } else { 0 };
+        ((product + up + 1024) >> 4) & 0xFF
+    }
+
+    /// Both envelopes, unless bit 6 of $4083 or a speed of 0 stops them. A step is 8 cycles, times one more than $408A.
+    fn clock_envelopes(&mut self)
+        ensures sem { self.new ≡ specs.fds_clock_envelopes self.old }
+    {
+        if (self.high & 0x40) == 0 && self.speed != 0 {
+            let speed = self.speed as u16;
+            let period = if (self.high & 0x80) != 0 { speed * 2 + 1 } else { speed * 8 + 7 };
+            self.volume.clock(period);
+            self.bend.clock(period);
+        }
+    }
+
+    /// The table goes on, and the counter with it whenever twelve bits are full, or always with bit 6 of $4087.
+    fn step_table(&mut self, vram: &[u8])
+        ensures sem { self.new ≡ specs.fds_step_table self.old vram.now }
+    {
+        if (self.bend_high & 0x80) == 0 && (self.high & 0x80) == 0 {
+            let pitch = ((self.bend_high & 0x0F) as u32) * 256 + self.bend_low as u32;
+            let low = (self.table_at & 0x0FFF) + pitch;
+            let full = low >= 4096 || (self.bend_high & 0x40) != 0;
+            if full {
+                self.counter = bent(self.counter & 0x7F, chip_byte(vram, TABLE + self.entry()) & 0x07);
+            }
+            let more: u32 = if full { 4096 } else { 0 };
+            self.table_at = ((self.table_at & 0x3F000) + (low & 0x0FFF) + more) & 0x3FFFF;
+        }
+    }
+
+    fn step_wave(&mut self)
+        ensures sem { self.new ≡ specs.fds_step_wave self.old }
+    {
+        if (self.high & 0x80) == 0 {
+            let pitch = ((self.high & 0x0F) as u32) * 256 + self.low as u32;
+            self.wave_at = ((self.wave_at & 0xFFFFFF) + pitch * self.factor()) & 0xFFFFFF;
+        }
+    }
+
+    /// The converter takes the sample unless the CPU has the memory, and the volume at the wave's beginning.
+    fn latch(&mut self, vram: &[u8])
+        ensures sem { self.new ≡ specs.fds_latch self.old vram.now }
+    {
+        let place = self.place();
+        if (self.master & 0x80) == 0 {
+            self.sample = chip_byte(vram, place) & 0x3F;
+        }
+        if place == 0 {
+            self.loud = self.volume.gain;
+        }
+    }
+
+    /// Bit 1 of $4023 is clear.
+    fn silence(&mut self)
+        ensures sem { self.new ≡ specs.fds_silence self.old }
+    {
+        self.volume.gain = 0;
+        self.loud = 0;
+        self.counter = 0;
+        self.wave_at = 0;
+    }
+
+    /// One CPU cycle. The wave and the table move in every sixteenth.
+    pub fn clock(&mut self, on: bool, vram: &[u8])
+        ensures sem { self.new ≡ specs.fds_sound_clock self.old on vram.now }
+    {
+        let moves = (self.cycle & 0x0F) == 0x0F;
+        self.cycle = if self.cycle >= 31 { 0 } else { self.cycle + 1 };
+        if on {
+            self.clock_envelopes();
+            if moves {
+                self.step_table(vram);
+                self.step_wave();
+            }
+            self.latch(vram);
+        } else {
+            self.silence();
+        }
+    }
+
+    /// Samples can be written with bit 7 of $4089 only, and the table with bit 7 of $4087, where it is.
+    pub fn write_vram(&self, vram: &mut [u8], addr: u16, data: u8)
+        ensures sem { vram.new ≡ specs.fds_sound_write_vram self.now vram.old addr «data» }
+    {
+        if addr >= 0x4040 && addr < 0x4080 {
+            if (self.master & 0x80) != 0 {
+                set_vram_flag(vram, CHIP + ((addr as usize) - 0x4040), data & 0x3F);
+            }
+        } else if addr == 0x4088 && (self.bend_high & 0x80) != 0 {
+            set_vram_flag(vram, CHIP + TABLE + self.entry(), data & 0x07);
+        }
+    }
+
+    fn write_high(&mut self, data: u8)
+        ensures sem { self.new ≡ specs.fds_write_high self.old «data» }
+    {
+        self.high = data;
+        if (data & 0x80) != 0 {
+            self.wave_at = 0;
+        }
+        if (data & 0x40) != 0 {
+            self.volume.restart();
+            self.bend.restart();
+        }
+    }
+
+    pub fn write(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.fds_sound_write self.old addr «data» }
+    {
+        match addr {
+            0x4080 => {
+                self.volume.write(data);
+                if (data & 0xBF) == 0x80 {
+                    self.loud = 0;
+                }
+            }
+            0x4082 => self.low = data,
+            0x4083 => self.write_high(data),
+            0x4084 => self.bend.write(data),
+            0x4085 => self.counter = data & 0x7F,
+            0x4086 => self.bend_low = data,
+            0x4087 => {
+                self.bend_high = data;
+                if (data & 0x80) != 0 {
+                    self.table_at = self.table_at & 0x3E000;
+                }
+            }
+            0x4088 => {
+                if (self.bend_high & 0x80) != 0 {
+                    self.table_at = ((self.table_at & 0x3FFFF) + 0x2000) & 0x3FFFF;
+                }
+            }
+            0x4089 => self.master = data,
+            0x408A => self.speed = data,
+            _ => {}
+        }
+    }
+
+    /// $4090 to $4097. Bits that aren't driven keep the address's.
+    fn read_unit(&self, vram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.fds_read_unit self.now vram.now addr }
+    {
+        match addr {
+            0x4090 => Some(0x40 + (self.volume.gain & 0x3F)),
+            0x4091 => Some(((self.wave_at >> 12) & 0xFF) as u8),
+            0x4092 => Some(0x40 + (self.bend.gain & 0x3F)),
+            0x4093 => Some(((self.table_at >> 5) & 0x7F) as u8),
+            0x4094 => Some(((self.product() >> 4) & 0xFF) as u8),
+            0x4095 => Some(0x10 + table_step(chip_byte(vram, TABLE + self.entry()) & 0x07)),
+            0x4096 => Some(if self.cycle < self.loud { 0x40 + (self.sample & 0x3F) } else { 0x40 }),
+            0x4097 => Some(self.counter & 0x7F),
+            _ => None,
+        }
+    }
+
+    pub fn read(&self, vram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.fds_sound_read self.now vram.now addr }
+    {
+        if addr >= 0x4040 && addr < 0x4080 {
+            let at = if (self.master & 0x80) != 0 { (addr as usize) - 0x4040 } else { self.place() };
+            Some(0x40 + (chip_byte(vram, at) & 0x3F))
+        } else {
+            self.read_unit(vram, addr)
+        }
+    }
+
+    /// The sample, the volume in steps of a 32nd, and the number of the last divider.
+    pub fn sound(&self) -> Sound
+        ensures sem { result ≡ specs.fds_sound self.now }
+    {
+        Sound {
+            chip: SoundChip::Fds,
+            level: (self.sample & 0x3F) as u16,
+            second: if self.loud > 32 { 32 } else { self.loud as u16 },
+            third: (self.master & 0x03) as u16,
+        }
+    }
+}

@@ -1,0 +1,227 @@
+-- The Famicom Disk System's sound, https://www.nesdev.org/wiki/FDS_audio (`board/fds_sound.rt`).
+--
+-- `Cart::vram` has the 64 samples from 4096 on, and the 32 entries of the bending table from 4160 on.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag
+from Rattle.cart.specs.Sound use chip_byte
+from Rattle.cart.types use
+    board-fds_sound-FdsEnvelope as FdsEnvelope, board-fds_sound-FdsSound as FdsSound, board-sound-Sound as Sound,
+    board-sound-SoundChip as SoundChip
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, cond, eqb, leb, ltb, not, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌
+
+-- ---- The envelopes ----
+
+abbrev pub fds_envelope_new : FdsEnvelope
+fds_envelope_new = record { control = 0; part = 0; step = 0; gain = 0 }
+
+abbrev pub fds_envelope_restart : FdsEnvelope → FdsEnvelope
+fds_envelope_restart e = record e { part = 0; step = 0 }
+
+abbrev pub fds_envelope_write : FdsEnvelope → (byte : ℕ) → FdsEnvelope
+fds_envelope_write e byte = record e {
+    control = byte;
+    part = 0;
+    step = 0;
+    gain = cond (not (eqb (bit_and byte 128) 0)) (bit_and byte 63) e.gain;
+}
+
+abbrev pub fds_envelope_change : FdsEnvelope → FdsEnvelope
+fds_envelope_change e =
+    cond (eqb (bit_and e.control 128) 0)
+        (cond (not (eqb (bit_and e.control 64) 0))
+            (cond (ltb e.gain 32) (record e { gain = e.gain + 1 }) e)
+            (cond (ltb 0 e.gain) (record e { gain = e.gain - 1 }) e))
+        e
+
+abbrev pub fds_envelope_clock : FdsEnvelope → (period : ℕ) → FdsEnvelope
+fds_envelope_clock e period =
+    cond (ltb e.part period) (record e { part = e.part + 1 })
+    (cond (ltb e.step (bit_and e.control 63))
+        (record e { part = 0; step = e.step + 1 })
+        (fds_envelope_change (record e { part = 0; step = 0 })))
+
+-- ---- The table ----
+
+abbrev pub fds_sound_new : FdsSound
+fds_sound_new = record {
+    volume = fds_envelope_new;
+    bend = fds_envelope_new;
+    low = 0;
+    high = 0;
+    bend_low = 0;
+    bend_high = 0;
+    master = 0;
+    speed = 0;
+    loud = 0;
+    sample = 0;
+    counter = 0;
+    cycle = 0;
+    wave_at = 0;
+    table_at = 0;
+}
+
+-- 4 clears the counter, and 5 to 7 are -4, -2 and -1.
+abbrev pub fds_bent : (counter entry : ℕ) → ℕ
+fds_bent counter entry =
+    cond (eqb entry 0) counter
+    (cond (eqb entry 1) (bit_and (counter + 1) 127)
+    (cond (eqb entry 2) (bit_and (counter + 2) 127)
+    (cond (eqb entry 3) (bit_and (counter + 4) 127)
+    (cond (eqb entry 5) (bit_and (counter + 124) 127)
+    (cond (eqb entry 6) (bit_and (counter + 126) 127)
+    (cond (eqb entry 7) (bit_and (counter + 127) 127)
+        0))))))
+
+abbrev pub fds_table_step : (entry : ℕ) → ℕ
+fds_table_step entry =
+    cond (eqb entry 0) 0
+    (cond (eqb entry 1) 1
+    (cond (eqb entry 2) 2
+    (cond (eqb entry 3) 4
+    (cond (eqb entry 6) 14
+    (cond (eqb entry 7) 15
+        12)))))
+
+abbrev pub fds_place : FdsSound → ℕ
+fds_place s = bit_and (s.wave_at / 262144) 63
+
+abbrev pub fds_entry : FdsSound → ℕ
+fds_entry s = bit_and (s.table_at / 8192) 31
+
+-- ---- The pitch ----
+
+-- The counter is a number of seven bits, so a counter of 64 or more is 128 more than it means.
+abbrev pub fds_product : FdsSound → ℕ
+fds_product s =
+    let gain = bit_and s.bend.gain 63 in
+    let counter = bit_and s.counter 127 in
+    bit_and (counter * gain + cond (leb 64 counter) ((64 - gain) * 128) 0) 4095
+
+abbrev pub fds_factor : FdsSound → ℕ
+fds_factor s =
+    let product = fds_product s in
+    let up = cond (not (eqb (bit_and product 15) 0) && ltb product 2048) 32 0 in
+    bit_and ((product + up + 1024) / 16) 255
+
+-- ---- One CPU cycle ----
+
+abbrev pub fds_clock_envelopes : FdsSound → FdsSound
+fds_clock_envelopes s =
+    let period = cond (not (eqb (bit_and s.high 128) 0)) (s.speed * 2 + 1) (s.speed * 8 + 7) in
+    cond (eqb (bit_and s.high 64) 0 && not (eqb s.speed 0))
+        (record s { volume = fds_envelope_clock s.volume period; bend = fds_envelope_clock s.bend period })
+        s
+
+abbrev pub fds_step_table : FdsSound → (vram : List ℕ) → FdsSound
+fds_step_table s vram =
+    let pitch = bit_and s.bend_high 15 * 256 + s.bend_low in
+    let low = bit_and s.table_at 4095 + pitch in
+    let full = leb 4096 low || not (eqb (bit_and s.bend_high 64) 0) in
+    let entry = bit_and (chip_byte vram (64 + fds_entry s)) 7 in
+    let counter = cond full (fds_bent (bit_and s.counter 127) entry) s.counter in
+    let next = bit_and (bit_and s.table_at 258048 + bit_and low 4095 + cond full 4096 0) 262143 in
+    cond (eqb (bit_and s.bend_high 128) 0 && eqb (bit_and s.high 128) 0)
+        (record s { counter = counter; table_at = next })
+        s
+
+abbrev pub fds_step_wave : FdsSound → FdsSound
+fds_step_wave s =
+    let pitch = bit_and s.high 15 * 256 + s.low in
+    cond (eqb (bit_and s.high 128) 0)
+        (record s { wave_at = bit_and (bit_and s.wave_at 16777215 + pitch * fds_factor s) 16777215 })
+        s
+
+abbrev pub fds_latch : FdsSound → (vram : List ℕ) → FdsSound
+fds_latch s vram =
+    let place = fds_place s in
+    record s {
+        sample = cond (eqb (bit_and s.master 128) 0) (bit_and (chip_byte vram place) 63) s.sample;
+        loud = cond (eqb place 0) s.volume.gain s.loud;
+    }
+
+abbrev pub fds_silence : FdsSound → FdsSound
+fds_silence s = record s { volume = record s.volume { gain = 0 }; loud = 0; counter = 0; wave_at = 0 }
+
+abbrev pub fds_sound_clock : FdsSound → (on : Bool) → (vram : List ℕ) → FdsSound
+fds_sound_clock s on vram =
+    let moves = eqb (bit_and s.cycle 15) 15 in
+    let counted = record s { cycle = cond (leb 31 s.cycle) 0 (s.cycle + 1) } in
+    let shaped = fds_clock_envelopes counted in
+    let moved = cond moves (fds_step_wave (fds_step_table shaped vram)) shaped in
+    cond on (fds_latch moved vram) (fds_silence counted)
+
+-- ---- The CPU's side ----
+
+abbrev pub fds_sound_write_vram : FdsSound → (vram : List ℕ) → (addr byte : ℕ) → List ℕ
+fds_sound_write_vram s vram addr byte =
+    cond (leb 16448 addr && ltb addr 16512)
+        (cond (not (eqb (bit_and s.master 128) 0))
+            (mmc5_set_vram_flag vram (4096 + (addr - 16448)) (bit_and byte 63))
+            vram)
+        (cond (eqb addr 16520 && not (eqb (bit_and s.bend_high 128) 0))
+            (mmc5_set_vram_flag vram (4160 + fds_entry s) (bit_and byte 7))
+            vram)
+
+abbrev pub fds_write_high : FdsSound → (byte : ℕ) → FdsSound
+fds_write_high s byte =
+    let stops = not (eqb (bit_and byte 64) 0) in
+    record s {
+        high = byte;
+        wave_at = cond (not (eqb (bit_and byte 128) 0)) 0 s.wave_at;
+        volume = cond stops (fds_envelope_restart s.volume) s.volume;
+        bend = cond stops (fds_envelope_restart s.bend) s.bend;
+    }
+
+abbrev pub fds_sound_write : FdsSound → (addr byte : ℕ) → FdsSound
+fds_sound_write s addr byte =
+    cond (eqb addr 16512)
+        (record s {
+            volume = fds_envelope_write s.volume byte;
+            loud = cond (eqb (bit_and byte 191) 128) 0 s.loud;
+        })
+    (cond (eqb addr 16514) (record s { low = byte })
+    (cond (eqb addr 16515) (fds_write_high s byte)
+    (cond (eqb addr 16516) (record s { bend = fds_envelope_write s.bend byte })
+    (cond (eqb addr 16517) (record s { counter = bit_and byte 127 })
+    (cond (eqb addr 16518) (record s { bend_low = byte })
+    (cond (eqb addr 16519)
+        (record s {
+            bend_high = byte;
+            table_at = cond (not (eqb (bit_and byte 128) 0)) (bit_and s.table_at 253952) s.table_at;
+        })
+    (cond (eqb addr 16520)
+        (cond (not (eqb (bit_and s.bend_high 128) 0))
+            (record s { table_at = bit_and (bit_and s.table_at 262143 + 8192) 262143 })
+            s)
+    (cond (eqb addr 16521) (record s { master = byte })
+    (cond (eqb addr 16522) (record s { speed = byte })
+        s)))))))))
+
+abbrev pub fds_read_unit : FdsSound → (vram : List ℕ) → (addr : ℕ) → Option ℕ
+fds_read_unit s vram addr =
+    cond (eqb addr 16528) (Some (64 + bit_and s.volume.gain 63))
+    (cond (eqb addr 16529) (Some (bit_and (s.wave_at / 4096) 255 % 256))
+    (cond (eqb addr 16530) (Some (64 + bit_and s.bend.gain 63))
+    (cond (eqb addr 16531) (Some (bit_and (s.table_at / 32) 127 % 256))
+    (cond (eqb addr 16532) (Some (bit_and (fds_product s / 16) 255 % 256))
+    (cond (eqb addr 16533) (Some (16 + fds_table_step (bit_and (chip_byte vram (64 + fds_entry s)) 7)))
+    (cond (eqb addr 16534) (Some (cond (ltb s.cycle s.loud) (64 + bit_and s.sample 63) 64))
+    (cond (eqb addr 16535) (Some (bit_and s.counter 127))
+        None)))))))
+
+abbrev pub fds_sound_read : FdsSound → (vram : List ℕ) → (addr : ℕ) → Option ℕ
+fds_sound_read s vram addr =
+    let at = cond (not (eqb (bit_and s.master 128) 0)) (addr - 16448) (fds_place s) in
+    cond (leb 16448 addr && ltb addr 16512)
+        (Some (64 + bit_and (chip_byte vram at) 63))
+        (fds_read_unit s vram addr)
+
+abbrev pub fds_sound : FdsSound → Sound
+fds_sound s = record {
+    chip = SoundChip.Fds;
+    level = bit_and s.sample 63;
+    second = cond (ltb 32 s.loud) 32 s.loud;
+    third = bit_and s.master 3;
+}

@@ -1,0 +1,201 @@
+//! Disk images of the Famicom Disk System, made into what `cart::board::fds` takes: an image of
+//! mapper 20 with Nintendo's program, which the user has to have, as its PRG ROM and with the bytes
+//! that the drive's head passes as its miscellaneous ROM.
+//!
+//! - https://www.nesdev.org/wiki/FDS_file_format: 65,500 bytes a side, after 16 bytes or none
+//! - https://www.nesdev.org/wiki/FDS_disk_format: the blocks, and what is between them on a disk
+//! - https://www.nesdev.org/FDS%20technical%20reference.txt: how long the drive takes
+#![dialect(Rust)]
+
+use cart::board::fds_drive::{HEAD, SIDE};
+use nes::Nes;
+use std::process::ExitCode;
+
+const FILE_SIDE: usize = 65_500;
+const PROGRAM: usize = 8_192;
+
+/// Bits of nothing before the first block, and between two. The first is what disks have most often.
+const LEAD_IN: usize = 28_300;
+const GAP: usize = 976;
+/// Bits, in eights. The drive is ready 14,354 bits after its motor starts, says the technical
+/// reference, which is the least that Nintendo's program can live with.
+const READY: usize = 1_795;
+/// UNPINNED: the way back of the head, half a second.
+const BACK: usize = 6_025;
+/// What a side has at least, as a head of this drive needs six seconds for it.
+const TRACK: usize = 72_300;
+
+fn is_disk(file: &[u8]) -> bool {
+    file.starts_with(b"FDS\x1A") || file.starts_with(b"\x01*NINTENDO-HVC*")
+}
+
+/// CRC-16/KERMIT of a block and its mark.
+fn crc(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for byte in data {
+        crc ^= *byte as u16;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0x8408 } else { crc >> 1 };
+            bit += 1;
+        }
+    }
+    crc
+}
+
+/// How long the block at the start of `rest` is, if there is one. `size` is what the last file
+/// header says of the file behind it.
+fn block_length(rest: &[u8], size: usize) -> Option<usize> {
+    match rest.first() {
+        Some(1) => Some(56),
+        Some(2) => Some(2),
+        Some(3) => Some(16),
+        Some(4) => Some(1 + size),
+        _ => None,
+    }
+}
+
+/// One side of a file as the head meets it, or nothing if it doesn't fit.
+fn track(side: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = vec![0; LEAD_IN.div_ceil(8)];
+    let mut at = 0;
+    let mut size = 0;
+    while let Some(length) = block_length(&side[at..], size) {
+        if at + length > side.len() {
+            break;
+        }
+        let begin = out.len();
+        out.push(0x80);
+        out.extend_from_slice(&side[at..at + length]);
+        let sum = crc(&out[begin..]);
+        out.extend_from_slice(&sum.to_le_bytes());
+        out.resize(out.len() + GAP / 8, 0);
+        if side[at] == 3 {
+            size = side[at + 13] as usize + side[at + 14] as usize * 256;
+        }
+        at += length;
+    }
+    if out.len() > SIDE { None } else { Some(out) }
+}
+
+/// The image of mapper 20 for a disk image and the adapter's program.
+fn convert(file: &[u8], program: &[u8]) -> Option<Vec<u8>> {
+    let sides = if file.starts_with(b"FDS\x1A") { &file[16..] } else { file };
+    let count = sides.len() / FILE_SIDE;
+    if count == 0 || count > 255 || program.len() != PROGRAM {
+        return None;
+    }
+    let mut tracks: Vec<Vec<u8>> = Vec::new();
+    let mut longest = TRACK;
+    for i in 0..count {
+        let one = track(&sides[i * FILE_SIDE..(i + 1) * FILE_SIDE])?;
+        longest = longest.max(one.len());
+        tracks.push(one);
+    }
+    let length = longest.div_ceil(16);
+    // NES 2.0: one time 2 to the power of 13 bytes of PRG ROM, mapper 20, 32 KiB of PRG RAM, 8 KiB of CHR RAM
+    // and one other ROM.
+    let mut out: Vec<u8> = vec![b'N', b'E', b'S', 0x1A, 0x34, 0, 0x40, 0x18, 0, 0x0F, 9, 7, 0, 0, 1, 0];
+    out.extend_from_slice(program);
+    let begin = out.len();
+    out.push(count as u8);
+    out.push(2);
+    for word in [READY, BACK, length] {
+        out.extend_from_slice(&(word as u16).to_le_bytes());
+    }
+    out.push(1);
+    out.resize(begin + HEAD, 0);
+    for one in &tracks {
+        out.extend_from_slice(one);
+        out.resize(out.len() + SIDE - one.len(), 0);
+    }
+    Some(out)
+}
+
+/// A ROM image from `path`. A disk image is made into one, with the program at `bios`.
+pub fn read_image(path: &str, bios: Option<&str>) -> Result<Vec<u8>, &'static str> {
+    let file = match std::fs::read(path) {
+        Ok(file) => file,
+        Err(_) => return Err("ratnes: cannot read the ROM image\n"),
+    };
+    if !is_disk(&file) {
+        return Ok(file);
+    }
+    let bios = match bios {
+        Some(bios) => bios,
+        None => return Err("ratnes: a disk image needs --fds-bios FILE, the 8 KiB program of the RAM adapter\n"),
+    };
+    let program = match std::fs::read(bios) {
+        Ok(program) => program,
+        Err(_) => return Err("ratnes: cannot read the RAM adapter's program\n"),
+    };
+    match convert(&file, &program) {
+        Some(image) => Ok(image),
+        None => Err("ratnes: not a disk image and a program of 8 KiB that ratnes can read\n"),
+    }
+}
+
+/// `ratnes disk DISK --fds-bios FILE --out ROM`: writes the image of mapper 20.
+pub fn disk(args: &[String]) -> Option<ExitCode> {
+    if args.len() != 5 || args[1] != "--fds-bios" || args[3] != "--out" {
+        return None;
+    }
+    let image = match read_image(&args[0], Some(&args[2])) {
+        Ok(image) => image,
+        Err(text) => {
+            crate::say(text);
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    if std::fs::write(&args[4], &image).is_err() {
+        crate::say("ratnes: cannot write the image\n");
+        return Some(ExitCode::FAILURE);
+    }
+    Some(ExitCode::SUCCESS)
+}
+
+/// From the start of a frame on, `side` is in the drive, or none if it is 0.
+struct Change {
+    frame: u64,
+    side: u8,
+}
+
+/// `--disk`: which side is in the drive when.
+pub struct Changes {
+    list: Vec<Change>,
+    next: usize,
+}
+
+impl Changes {
+    pub fn none() -> Changes {
+        Changes { list: Vec::new(), next: 0 }
+    }
+
+    /// Reads `FRAME=SIDE[,...]`, the frames ascending.
+    pub fn parse(text: &str) -> Option<Changes> {
+        let mut list: Vec<Change> = Vec::new();
+        for part in text.split(',') {
+            let at = part.find('=')?;
+            let frame = crate::number(&part[..at], 10)?;
+            let side = crate::number(&part[at + 1..], 10)?;
+            if side > 255 {
+                return None;
+            }
+            if let Some(last) = list.last() {
+                if frame <= last.frame {
+                    return None;
+                }
+            }
+            list.push(Change { frame, side: side as u8 });
+        }
+        Some(Changes { list, next: 0 })
+    }
+
+    /// `frame` begins.
+    pub fn apply(&mut self, nes: &mut Nes, frame: u64) {
+        while self.next < self.list.len() && self.list[self.next].frame <= frame {
+            nes.cart.insert_disk(self.list[self.next].side);
+            self.next += 1;
+        }
+    }
+}
