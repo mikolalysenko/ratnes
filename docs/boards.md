@@ -492,6 +492,38 @@ of the PPU or writes of the CPU, up or down. The boards differ in the outer bank
   is unknown and does nothing here.
 - `tests/test_board_jy.py` checks the module against the wiki's tables; no test from hardware covers these boards.
 
+## Around a VRC2 or VRC4 (`crates/cart/src/board/vrcclone.rt`, `vrcclone_write.rt`)
+
+One state (`VrcClone`: the `Vrc24` of [`vrc24.rt`](../crates/cart/src/board/vrc24.rt), 16 bytes of registers, which
+1 KiB the PPU's address last lay in, and 308's low counter), one specification (`specs/Vrcclone.antt`) and one codec.
+
+| Mapper | What it adds to its chip |
+|---|---|
+| [183](https://www.nesdev.org/wiki/INES_Mapper_183) | VRC4, and a PRG ROM bank at `$6000` that the address of a write there picks |
+| [252](https://www.nesdev.org/wiki/INES_Mapper_252), [253](https://www.nesdev.org/wiki/INES_Mapper_253) | VRC4; CHR pages 6 and 7, or 4 and 5, are RAM |
+| [266](https://www.nesdev.org/wiki/NES_2.0_Mapper_266) | VRC4 with the CPU's A13 and A14 crossed, inside 32 KiB of PRG; a four-bit converter |
+| [298](https://www.nesdev.org/wiki/NES_2.0_Mapper_298) | VRC4 whose `$F003` drops the interrupt but doesn't touch the counter's switch |
+| [308](https://www.nesdev.org/wiki/NES_2.0_Mapper_308) | VRC2 with an interrupt counter of 12 and 4 bits |
+| [384](https://www.nesdev.org/wiki/NES_2.0_Mapper_384), [450](https://www.nesdev.org/wiki/NES_2.0_Mapper_450) | VRC4 or VRC2 with an outer bank of 128 KiB; 384's can be locked |
+| [398](https://www.nesdev.org/wiki/NES_2.0_Mapper_398) | VRC4; the address of a write picks a second CHR chip and 32 KiB of PRG, whose A15 follows the PPU's address |
+| [447](https://www.nesdev.org/wiki/NES_2.0_Mapper_447) | VRC4 with an outer bank, and games of 16 or 32 KiB |
+| [448](https://www.nesdev.org/wiki/NES_2.0_Mapper_448) | VRC4 for interrupts and nametables; UNROM, UOROM or AOROM banks |
+| [520](https://www.nesdev.org/wiki/NES_2.0_Mapper_520) | VRC4 with CHR RAM; bit 3 of the CHR register that the PPU's address picks is PRG A18 |
+| [525](https://www.nesdev.org/wiki/NES_2.0_Mapper_525) | No VRC, but discrete logic at a VRC2's addresses |
+| [528](https://www.nesdev.org/wiki/NES_2.0_Mapper_528) | An FME-7's banks without its index register, and a VRC4's interrupt counter |
+| [542](https://www.nesdev.org/wiki/NES_2.0_Mapper_542) | VRC4; the console's second KiB of RAM can take the place of the tiles at `$0C00` |
+| [544](https://www.nesdev.org/wiki/NES_2.0_Mapper_544) | VRC4 with a third PRG bank, a page for each nametable, and 2 KiB of CHR RAM that writes to CHR ROM place |
+
+- 447 and 448 take their outer bank from the VRC4's RAM enable output, so the bank only changes while the VRC4 has its
+  RAM on.
+- 266's converter makes no sound here, like the other expansion audio.
+- `UNPINNED`: 0 in the registers whose pages don't say what they start with, and that a reset changes none; that 252's,
+  253's and 544's RAM needs no switch; the last 16 KiB of PRG at `$C000` on 525; that 448's AOROM register takes every
+  write to ROM; that 528's second game follows the first in the image; that 542's two addresses reach the VRC4 as well.
+  544's page says that its interrupt "seems to occur one M2 cycle later than on an original VRC4": here it doesn't.
+- [529](https://www.nesdev.org/wiki/NES_2.0_Mapper_529) has a serial EEPROM and isn't supported yet.
+- `tests/test_board_vrcclone.py` checks the module against the wiki's tables; no test from hardware covers these boards.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
