@@ -1,0 +1,175 @@
+//! The registers of the multicarts of `mmc3port.rt`, and what the CPU reads from them.
+#![dialect(Rust)]
+
+use super::bank_offset;
+use super::mmc3multi::own_page;
+use super::mmc3port::{Mmc3Port, Mmc3PortKind};
+
+const PRG_8K: usize = 8192;
+
+impl Mmc3Port {
+    fn read_rom(&self, prg: &[u8], page: usize, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.mmc3port_read_rom prg.now page addr }
+    {
+        if prg.is_empty() { None } else { Some(prg[bank_offset(prg.len(), PRG_8K, page, addr)]) }
+    }
+
+    /// Switches and solder pads, here all 0. What nothing drives keeps the address's high byte,
+    /// the last on the bus. UNPINNED: that 260's switches are at the mode register alone, and
+    /// that the lines beside them aren't driven.
+    /// https://www.nesdev.org/wiki/Open_bus_behavior#CPU_open_bus
+    fn pads(&self, addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.mmc3port_pads self.now addr }
+    {
+        let open = (addr >> 8) as u8;
+        match self.kind {
+            Mmc3PortKind::M260 => if (addr & 0xF003) == 0x5000 { Some(open & 0xFC) } else { None },
+            Mmc3PortKind::M370 => if (addr & 0xF000) == 0x5000 { Some(open & 0x7F) } else { None },
+            _ => None,
+        }
+    }
+
+    /// Whether 383 has ROM at $6000-$7FFF: its MMC3 then sees the CPU reading $E000-$FFFF.
+    fn low_rom(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.mmc3port_low_rom self.now addr }
+    {
+        match self.kind {
+            Mmc3PortKind::M383 => (self.byte(0) & 0x30) == 0x30 && addr >= 0x6000,
+            _ => false,
+        }
+    }
+
+    /// $6000-$7FFF is the MMC3's RAM, if the cartridge has any.
+    pub fn cpu_read(&self, prg: &[u8], prg_ram: &[u8], addr: u16) -> Option<u8>
+        ensures sem { result ≡ specs.mmc3port_cpu_read self.now prg.now prg_ram.now addr }
+    {
+        if addr >= 0x8000 {
+            self.read_rom(prg, self.prg_page(((addr as usize) >> 13) & 0x03), addr)
+        } else if self.low_rom(addr) {
+            self.read_rom(prg, (own_page(&self.mmc3, 3) & 0x0B) + 0x30, addr)
+        } else if addr >= 0x6000 {
+            self.mmc3.cpu_read(prg, prg_ram, addr)
+        } else {
+            self.pads(addr)
+        }
+    }
+
+    /// 383's PAL takes PRG A16 from the MMC3 as the CPU reads $8000-$BFFF, while its own A17 and
+    /// A18 are low.
+    pub fn cpu_read_ack(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.mmc3port_cpu_read_ack self.old addr }
+    {
+        match self.kind {
+            Mmc3PortKind::M383 => {
+                if (addr & 0xC000) == 0x8000 && (self.byte(0) & 0x30) == 0 {
+                    self.regs[1] = self.a16_383(((addr as usize) >> 13) & 0x01) as u8;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a write to `addr` reaches the board's own registers. UNPINNED: the lines that
+    /// 353, 370, 411, 455 and 467 compare, which their pages call unknown or give with a
+    /// question mark.
+    fn outer(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.mmc3port_outer self.now addr }
+    {
+        match self.kind {
+            Mmc3PortKind::M260 => addr >= 0x8000 || ((addr & 0xF000) == 0x5000 && !self.has(0, 0x80)),
+            Mmc3PortKind::M313 => false,
+            Mmc3PortKind::M333 => (addr & 0x9000) == 0x9000,
+            Mmc3PortKind::M353 => (addr & 0x9FFF) == 0x8080,
+            Mmc3PortKind::M370 => (addr & 0xF000) == 0x5000,
+            Mmc3PortKind::M383 => (addr & 0x8100) == 0x8100,
+            Mmc3PortKind::M411 => (addr & 0xF000) == 0x5000,
+            Mmc3PortKind::M445 => (addr & 0xF000) == 0x5000 && !self.has(3, 0x20),
+            Mmc3PortKind::M455 | Mmc3PortKind::M456 => (addr & 0xE100) == 0x4100,
+            Mmc3PortKind::M467 => (addr & 0xF000) == 0x9000,
+            Mmc3PortKind::M516 => (addr & 0x8010) == 0x8010,
+            Mmc3PortKind::M545 => (addr & 0xF120) == 0xF120,
+        }
+    }
+
+    /// Whether the MMC3 misses the writes that do. UNPINNED: that 467's does and that 353's and
+    /// 545's doesn't.
+    fn apart(&self) -> bool
+        ensures sem { result ≡ specs.mmc3port_apart self.now }
+    {
+        match self.kind {
+            Mmc3PortKind::M333 | Mmc3PortKind::M467 | Mmc3PortKind::M516 => true,
+            _ => false,
+        }
+    }
+
+    fn write_outer(&mut self, addr: u16, data: u8)
+        ensures sem { self.new ≡ specs.mmc3port_write_outer self.old addr «data» }
+    {
+        match self.kind {
+            // UNPINNED: the latch at $8000-$FFFF takes writes in every mode, and with the lock on.
+            Mmc3PortKind::M260 => {
+                if addr >= 0x8000 {
+                    self.regs[3] = data;
+                } else if (addr & 0x0003) != 3 {
+                    self.regs[(addr & 0x0003) as usize] = data;
+                }
+            }
+            Mmc3PortKind::M353 => self.regs[0] = ((addr >> 13) & 0x03) as u8,
+            Mmc3PortKind::M370 => self.regs[0] = (addr & 0x00FF) as u8,
+            // PRG A15, and A17 and A18, each at its place in the number of an 8 KiB page.
+            Mmc3PortKind::M383 => self.regs[0] = (((addr >> 11) & 0x0004) + (addr & 0x0030)) as u8,
+            Mmc3PortKind::M411 => self.regs[(addr & 0x0001) as usize] = data,
+            Mmc3PortKind::M445 => self.regs[(addr & 0x0003) as usize] = data,
+            Mmc3PortKind::M455 => {
+                self.regs[0] = (addr & 0x00FF) as u8;
+                self.regs[1] = data;
+            }
+            Mmc3PortKind::M516 => self.regs[0] = (addr & 0x000F) as u8,
+            _ => self.regs[0] = data,
+        }
+    }
+
+    /// The byte that the MMC3 sees: 467's ignores the two bits that turn its banks round.
+    fn wired_data(&self, addr: u16, data: u8) -> u8
+        ensures sem { result ≡ specs.mmc3port_wired_data self.now addr «data» }
+    {
+        match self.kind {
+            Mmc3PortKind::M467 => if (addr & 0xE001) == 0x8000 { data & 0x3F } else { data },
+            _ => data,
+        }
+    }
+
+    pub fn cpu_write(&mut self, prg_ram: &mut [u8], addr: u16, data: u8)
+        ensures sem_board { self.new ≡ specs.mmc3port_cpu_write_board self.old addr «data» }
+        ensures sem_ram { prg_ram.new ≡ specs.mmc3port_cpu_write_ram self.old prg_ram.old addr «data» }
+    {
+        let outer = self.outer(addr);
+        let hidden = outer && self.apart();
+        let value = self.wired_data(addr, data);
+        if outer {
+            self.write_outer(addr, data);
+        }
+        if !hidden {
+            self.mmc3.cpu_write(prg_ram, addr, value);
+        }
+    }
+
+    pub fn irq(&self) -> bool
+        ensures sem { result ≡ specs.mmc3port_irq self.now }
+    {
+        self.mmc3.irq()
+    }
+
+    pub fn cpu_clock(&mut self)
+        ensures sem { self.new ≡ specs.mmc3port_cpu_clock self.old }
+    {
+        self.mmc3.cpu_clock();
+    }
+
+    pub fn ppu_addr(&mut self, addr: u16)
+        ensures sem { self.new ≡ specs.mmc3port_ppu_addr self.old addr }
+    {
+        self.place = ((addr >> 10) & 0x07) as u8;
+        self.mmc3.ppu_addr(addr);
+    }
+}

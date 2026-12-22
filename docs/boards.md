@@ -404,6 +404,32 @@ A13 and A14 the MMC3 sees.
 - `tests/test_board_mmc3multi.py` checks the module against the wiki's tables; no test from hardware covers
   these boards.
 
+## Multicarts around an MMC3 with registers elsewhere (`crates/cart/src/board/mmc3port.rt`, `mmc3port_write.rt`)
+
+One state (`Mmc3Port`: an `Mmc3`, eight bytes of registers, and which 1 KiB of the pattern tables the PPU's
+address last lay in), one specification (`specs/Mmc3port.antt`) and one codec. `$6000-$7FFF` stays free for the
+MMC3's RAM.
+
+| Mapper | Where the outer registers are |
+|---|---|
+| [455](https://www.nesdev.org/wiki/NES_2.0_Mapper_455), [456](https://www.nesdev.org/wiki/NES_2.0_Mapper_456) | `$4100`. 455 takes the address lines as well as the byte |
+| [260](https://www.nesdev.org/wiki/NES_2.0_Mapper_260), [370](https://www.nesdev.org/wiki/NES_2.0_Mapper_370), [411](https://www.nesdev.org/wiki/NES_2.0_Mapper_411), [445](https://www.nesdev.org/wiki/NES_2.0_Mapper_445) | `$5000-$5FFF`: three registers with a lock on 260, one of address lines on 370, two on 411, four with a lock on 445 |
+| [333](https://www.nesdev.org/wiki/NES_2.0_Mapper_333), [353](https://www.nesdev.org/wiki/NES_2.0_Mapper_353), [383](https://www.nesdev.org/wiki/NES_2.0_Mapper_383), [467](https://www.nesdev.org/wiki/NES_2.0_Mapper_467), [516](https://www.nesdev.org/wiki/NES_2.0_Mapper_516), [545](https://www.nesdev.org/wiki/NES_2.0_Mapper_545) | Among the MMC3's own, told apart by one more address line or by several. The MMC3 of 333, 467 and 516 doesn't see those writes |
+| [313](https://www.nesdev.org/wiki/NES_2.0_Mapper_313) | Nowhere: each reset shows the next game, whose size depends on the submapper |
+
+- 353 wires each of its four outer banks in its own way. The first has CIRAM A10 on the MMC3's CHR A17, as TLSROM
+  does; so has one bank of 370. The third has PRG A17 there, so the CPU's bank follows the PPU's address, and
+  8 KiB of CHR RAM where that line is high. The fourth takes CPU A14 for PRG A17 while it is low.
+- 383's PAL keeps one line: PRG A16 is the MMC3's while the CPU reads `$8000-$BFFF`, and stays for `$C000-$FFFF`.
+- `UNPINNED`: 0 in the registers at power-on where a page doesn't say; that resets leave all but 313, 353 and 456
+  alone; the MMC3B's interrupt counter for them all; which address lines 353, 370, 411, 455 and 467 compare; that
+  467's MMC3 misses the outer writes and that 353's and 545's doesn't; where submapper 4 of 313 keeps its last
+  three games; that 383's read already sees the line that it brings in; that 260's latch hears every write to
+  `$8000-$FFFF`.
+- The switches and pads that 260 and 370 read are all 0.
+- `tests/test_board_mmc3port.py` checks the module against the wiki's tables; no test from hardware covers these
+  boards.
+
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
@@ -416,11 +442,14 @@ These do, in `Cart::reset`:
 | [15](https://www.nesdev.org/wiki/INES_Mapper_015), [41](https://www.nesdev.org/wiki/INES_Mapper_041), [59](https://www.nesdev.org/wiki/INES_Mapper_059), [226](https://www.nesdev.org/wiki/INES_Mapper_226), [227](https://www.nesdev.org/wiki/INES_Mapper_227), [228](https://www.nesdev.org/wiki/INES_Mapper_228), [234](https://www.nesdev.org/wiki/INES_Mapper_234), [242](https://www.nesdev.org/wiki/INES_Mapper_242) | Any reset | Clears every latch, and with it the locks of 59 and 234. For 228 the wiki says only that its games expect it |
 | [235](https://www.nesdev.org/wiki/INES_Mapper_235), [237](https://www.nesdev.org/wiki/INES_Mapper_237), [274](https://www.nesdev.org/wiki/NES_2.0_Mapper_274), [301](https://www.nesdev.org/wiki/NES_2.0_Mapper_301), [310](https://www.nesdev.org/wiki/NES_2.0_Mapper_310), [332](https://www.nesdev.org/wiki/NES_2.0_Mapper_332), [375](https://www.nesdev.org/wiki/NES_2.0_Mapper_375), [380](https://www.nesdev.org/wiki/NES_2.0_Mapper_380), [435](https://www.nesdev.org/wiki/NES_2.0_Mapper_435), [439](https://www.nesdev.org/wiki/NES_2.0_Mapper_439), [449](https://www.nesdev.org/wiki/NES_2.0_Mapper_449) | Any reset | Clears every register, and with them the locks of 237, 375 and 439 |
 | [126](https://www.nesdev.org/wiki/INES_Mapper_126), [134](https://www.nesdev.org/wiki/INES_Mapper_134), [372](https://www.nesdev.org/wiki/NES_2.0_Mapper_372), [373](https://www.nesdev.org/wiki/NES_2.0_Mapper_373), [401](https://www.nesdev.org/wiki/NES_2.0_Mapper_401), [412](https://www.nesdev.org/wiki/NES_2.0_Mapper_412), [422](https://www.nesdev.org/wiki/NES_2.0_Mapper_422), [457](https://www.nesdev.org/wiki/NES_2.0_Mapper_457), [458](https://www.nesdev.org/wiki/NES_2.0_Mapper_458), [460](https://www.nesdev.org/wiki/NES_2.0_Mapper_460), [534](https://www.nesdev.org/wiki/NES_2.0_Mapper_534) | Any reset | Clears the outer registers and their locks, but not the MMC3 |
+| [353](https://www.nesdev.org/wiki/NES_2.0_Mapper_353), [456](https://www.nesdev.org/wiki/NES_2.0_Mapper_456) | Any reset | Clears the outer bank, but not the MMC3 |
 | [324](https://www.nesdev.org/wiki/NES_2.0_Mapper_324), [470](https://www.nesdev.org/wiki/NES_2.0_Mapper_470) | Any reset | Clears the outer bank, and 324's lock, but not the game's bank |
+| [313](https://www.nesdev.org/wiki/NES_2.0_Mapper_313) | Any reset | Shows the next game |
 | [60](https://www.nesdev.org/wiki/INES_Mapper_060), [230](https://www.nesdev.org/wiki/INES_Mapper_230), [381](https://www.nesdev.org/wiki/NES_2.0_Mapper_381) | Any reset | Shows the next game; changes to the other chip; changes to the other half |
 
 `tests/test_board_mmc3x.py`, `tests/test_board_event.py`, `tests/test_board_multi.py`, `tests/test_board_menu.py`,
-`tests/test_board_mmc3multi.py` and `tests/test_reset.py` check them against the wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
+`tests/test_board_mmc3multi.py`, `tests/test_board_mmc3port.py` and `tests/test_reset.py` check them against the
+wiki. `UNPINNED`: whether 44 clears its block, which the wiki asks too; here it does not.
 
 ## Battery-backed RAM (`--save-ram FILE`)
 
