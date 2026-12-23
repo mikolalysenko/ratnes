@@ -5,8 +5,9 @@
 -- after `n` cycles without going through them one by one.
 
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
-from Rattle.apu.specs.Apu use apu_clock
-from Rattle.apu.specs.Dmc use dmc_clock_output_unit, dmc_clock_timer, dmc_rate_value
+from Rattle.apu.specs.Apu use apu_clock, apu_dmc_request, apu_irq
+from Rattle.apu.specs.Dmc use
+    dmc_clock_output_unit, dmc_clock_timer, dmc_rate_ntsc, dmc_rate_pal, dmc_rate_value
 from Rattle.apu.specs.Frame use frame_clock, frame_step_ntsc, frame_step_pal, frame_tick_none
 from Rattle.apu.specs.Length use length_flush_pending, length_is_active
 from Rattle.apu.specs.Noise use
@@ -20,14 +21,17 @@ from Rattle.apu.types use
     Apu, dmc-Dmc, frame-FrameCounter, frame-FrameTick, length-LengthCounter, noise-Noise, pulse-Pulse,
     triangle-Triangle
 from native.Bits use
-    bit_or-lt-two-pow, bit_or-zero, digit_laws, eq_of_test_bit-eq, le-bit_or_left, test_bit,
+    bit_and-le_right, bit_or-lt-two-pow, bit_or-zero, digit_laws, eq_of_test_bit-eq, le-bit_or_left, test_bit,
     test_bit_of_lt-two-pow, two-pow-pos
 from native.Bool use
-    eqb, eqb-eq-false_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+    all_below, eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff,
+    of_all_below
+from native.List use get_or
 from native.Nat use
-    add-zero, div-eq-sub-div, div-eq_of_lt, div-le_self, div-one, mod-eq-sub-mod, mod-eq_of_lt, mod-lt,
-    mul-mod_left, suc-add, zero-add
+    add-zero, div-eq-sub-div, div-eq_of_lt, div-le_self, div-one, mod-eq-sub-mod, mod-eq_of_lt, mod-le, mod-lt,
+    mul-mod_left, suc-add, suc-mul, zero-add, zero-mul
 from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none as None, some as Some
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -831,3 +835,526 @@ calm-clocks (suc n) a h =
   ap (times apu_clock n) (calm-clock a (calm-now n a h))
   ∙ calm-clocks n (apu_tick a) (calm-next n a h)
   ∙ run-next n a
+
+-- ---- The frame counter and the DMC by themselves ----
+
+-- `n` clocks of the frame counter; `odd` is the phase of the first.
+abbrev pub frame_clocks : ℕ → Bool → frame-FrameCounter → frame-FrameCounter
+frame_clocks zero _ f = f
+frame_clocks (suc n) odd f = frame_clocks n (not odd) (frame_clock f odd).0
+
+-- Neither of the two looks at the rest of the chip.
+pub clocks-frame : (n : ℕ) (a : Apu) → (apu_clocks n a).frame ≡ frame_clocks n a.odd_cycle a.frame
+clocks-frame zero _ = refl
+clocks-frame (suc n) a = clocks-frame n (apu_clock a)
+
+pub clocks-dmc : (n : ℕ) (a : Apu) → (apu_clocks n a).dmc ≡ times dmc_clock_timer n a.dmc
+clocks-dmc zero _ = refl
+clocks-dmc (suc n) a = clocks-dmc n (apu_clock a)
+
+pub clocks-odd : (n : ℕ) (a : Apu) →
+  (apu_clocks n a).odd_cycle ≡ cond (eqb (n % 2) 1) (not a.odd_cycle) a.odd_cycle
+clocks-odd zero _ = refl
+clocks-odd (suc n) a = clocks-odd n (apu_clock a) ∙ parity-next n a.odd_cycle
+
+-- What `g` reads of the DMC stays if no clock changes it.
+pub timers-keep :
+  {A : Type 0} (g : dmc-Dmc → A) →
+  ((d : dmc-Dmc) (t : ℕ) → g (record d { timer_counter = t }) ≡ g d) →
+  ((d : dmc-Dmc) (l s b : ℕ) (buffer : Option ℕ) (silence : Bool) →
+    g (record d {
+      output_level = l; shift_register = s; bits_remaining = b; sample_buffer = buffer; silence = silence;
+    }) ≡ g d) →
+  (n : ℕ) (d : dmc-Dmc) → g (times dmc_clock_timer n d) ≡ g d
+timers-keep g ht hu n d =
+  let c = count_down d.timer_counter (dmc_rate_value d - 1) n in
+  ap g (dmc-clocks n d) ∙ ht (times dmc_clock_output_unit c.0 d) c.1 ∙ units-keep g hu c.0 d
+
+-- What is true of whatever a test can give is true of what it gives.
+cond-cases : {A : Type 0} (P : A → Type 0) (b : Bool) (x y : A) →
+  (b ≡ true → P x) → (b ≡ false → P y) → P (cond b x y)
+cond-cases _ true _ _ hx _ = hx refl
+cond-cases _ false _ _ _ hy = hy refl
+
+clash : {C : Type 0} (b : Bool) → b ≡ true → b ≡ false → C
+clash b on off = absurd grind_qf
+
+-- The count at which a four-step sequence raises the interrupt flag.
+abbrev pub irq_step : Bool → ℕ
+irq_step pal = cond pal 33252 29828
+
+-- What the three parts of a clock can make of the frame counter.
+counted-cases : (P : frame-FrameCounter → Type 0) (f : frame-FrameCounter) (odd : Bool) →
+  P (record f { cycle = (f.cycle + 1) % (2 ^ 32) }) →
+  (f.irq_clear_pending ≡ true →
+    P (record f { irq_flag = false; irq_clear_pending = false; cycle = (f.cycle + 1) % (2 ^ 32) })) →
+  P (frame_counted f odd)
+counted-cases _ _ true same _ = same
+counted-cases P f false same cleared =
+  cond-cases (λ (g : frame-FrameCounter). P (record g { cycle = (g.cycle + 1) % (2 ^ 32) }))
+    f.irq_clear_pending (record f { irq_flag = false; irq_clear_pending = false }) f
+    cleared (λ _. same)
+
+ntsc-cases : (P : frame-FrameCounter → Type 0) (f : frame-FrameCounter) →
+  P f →
+  (f.five_step ≡ true → P (record f { cycle = 0 })) →
+  (f.five_step ≡ false → 29828 ≤ f.cycle → P (record f { irq_flag = true })) →
+  (f.five_step ≡ false → 29828 ≤ f.cycle → P (record f { irq_flag = not f.irq_inhibit; cycle = 0 })) →
+  P (frame_step_ntsc f).0
+ntsc-cases P f same again raised ended =
+  let Q = λ (q : frame-FrameCounter × frame-FrameTick). P q.0 in
+  let reads = λ (n : ℕ). (eqb-eq-true_iff f.cycle n).0 in
+  cond-cases Q (eqb f.cycle 7457) _ _ (λ _. same) (λ _.
+  cond-cases Q (eqb f.cycle 14913) _ _ (λ _. same) (λ _.
+  cond-cases Q (eqb f.cycle 22371) _ _ (λ _. same) (λ _.
+  cond-cases Q (eqb f.cycle 29828) _ _
+    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. raised four (omega (reads 29828 e)))) (λ _.
+  cond-cases Q (eqb f.cycle 29829) _ _
+    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. raised four (omega (reads 29829 e)))) (λ _.
+  cond-cases Q (eqb f.cycle 29830) _ _
+    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. ended four (omega (reads 29830 e)))) (λ _.
+  cond-cases Q (eqb f.cycle 37281) _ _
+    (λ _. cond-cases Q f.five_step _ _ (λ _. same) (λ _. same)) (λ _.
+  cond-cases Q (eqb f.cycle 37282) _ _
+    (λ _. cond-cases Q f.five_step _ _ (λ five. again five) (λ _. same)) (λ _.
+  same))))))))
+
+pal-cases : (P : frame-FrameCounter → Type 0) (f : frame-FrameCounter) →
+  P f →
+  (f.five_step ≡ true → P (record f { cycle = 0 })) →
+  (f.five_step ≡ false → 33252 ≤ f.cycle → P (record f { irq_flag = true })) →
+  (f.five_step ≡ false → 33252 ≤ f.cycle → P (record f { irq_flag = not f.irq_inhibit; cycle = 0 })) →
+  P (frame_step_pal f).0
+pal-cases P f same again raised ended =
+  let Q = λ (q : frame-FrameCounter × frame-FrameTick). P q.0 in
+  let reads = λ (n : ℕ). (eqb-eq-true_iff f.cycle n).0 in
+  cond-cases Q (eqb f.cycle 8313) _ _ (λ _. same) (λ _.
+  cond-cases Q (eqb f.cycle 16627) _ _ (λ _. same) (λ _.
+  cond-cases Q (eqb f.cycle 24939) _ _ (λ _. same) (λ _.
+  cond-cases Q (eqb f.cycle 33252) _ _
+    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. raised four (omega (reads 33252 e)))) (λ _.
+  cond-cases Q (eqb f.cycle 33253) _ _
+    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. raised four (omega (reads 33253 e)))) (λ _.
+  cond-cases Q (eqb f.cycle 33254) _ _
+    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. ended four (omega (reads 33254 e)))) (λ _.
+  cond-cases Q (eqb f.cycle 41565) _ _
+    (λ _. cond-cases Q f.five_step _ _ (λ _. same) (λ _. same)) (λ _.
+  cond-cases Q (eqb f.cycle 41566) _ _
+    (λ _. cond-cases Q f.five_step _ _ (λ five. again five) (λ _. same)) (λ _.
+  same))))))))
+
+stepped-cases : (P : frame-FrameCounter → Type 0) (f : frame-FrameCounter) →
+  P f →
+  (f.five_step ≡ true → P (record f { cycle = 0 })) →
+  (f.five_step ≡ false → irq_step f.pal ≤ f.cycle → P (record f { irq_flag = true })) →
+  (f.five_step ≡ false → irq_step f.pal ≤ f.cycle →
+    P (record f { irq_flag = not f.irq_inhibit; cycle = 0 })) →
+  P (frame_stepped f).0
+stepped-cases P f same again raised ended =
+  let late = λ (p : Bool) (e : f.pal ≡ p) (le : irq_step p ≤ f.cycle).
+    subst (λ q. irq_step q ≤ f.cycle) (sym e) le in
+  cond-cases (λ (q : frame-FrameCounter × frame-FrameTick). P q.0) f.pal _ _
+    (λ e. pal-cases P f same again (λ four le. raised four (late true e le)) (λ four le. ended four (late true e le)))
+    (λ e. ntsc-cases P f same again (λ four le. raised four (late false e le)) (λ four le. ended four (late false e le)))
+
+restarted-cases : (P : frame-FrameCounter → Type 0) (mode : Option Bool)
+  (q : frame-FrameCounter × frame-FrameTick) →
+  P q.0 →
+  ((five : Bool) → mode ≡ Some five →
+    P (record q.0 { pending_mode = None; pending_delay = 0; five_step = five; cycle = 0 })) →
+  ((five : Bool) (delay : ℕ) → mode ≡ Some five → P (record q.0 { pending_delay = delay })) →
+  P (frame_restarted mode q).0
+restarted-cases _ None _ same _ _ = same
+restarted-cases P (Some five) q _ again waits =
+  let delay = cond (ltb 0 q.0.pending_delay) (q.0.pending_delay - 1) q.0.pending_delay in
+  cond-cases (λ (r : frame-FrameCounter × frame-FrameTick). P r.0) (eqb delay 0) _ _
+    (λ _. again five refl) (λ _. waits five delay refl)
+
+-- What `g` reads of the frame counter stays if no clock changes it.
+frame-keeps :
+  {A : Type 0} (g : frame-FrameCounter → A) →
+  ((f : frame-FrameCounter) (flag clear five : Bool) (c d : ℕ) (mode : Option Bool) →
+    g (record f {
+      irq_flag = flag; irq_clear_pending = clear; five_step = five; cycle = c; pending_delay = d;
+      pending_mode = mode;
+    }) ≡ g f) →
+  (f : frame-FrameCounter) (odd : Bool) → g (frame_clock f odd).0 ≡ g f
+frame-keeps g h f odd =
+  let P = λ (q : frame-FrameCounter). g q ≡ g f in
+  let f1 = frame_counted f odd in
+  let q2 = frame_stepped f1 in
+  let c : P f1 =
+    counted-cases P f odd
+      (h f f.irq_flag f.irq_clear_pending f.five_step _ f.pending_delay f.pending_mode)
+      (λ _. h f false false f.five_step _ f.pending_delay f.pending_mode) in
+  let s : P q2.0 =
+    stepped-cases P f1 c
+      (λ _. h f1 f1.irq_flag f1.irq_clear_pending f1.five_step 0 f1.pending_delay f1.pending_mode ∙ c)
+      (λ _ _. h f1 true f1.irq_clear_pending f1.five_step f1.cycle f1.pending_delay f1.pending_mode ∙ c)
+      (λ _ _. h f1 (not f1.irq_inhibit) f1.irq_clear_pending f1.five_step 0 f1.pending_delay f1.pending_mode ∙ c) in
+  let f2 = q2.0 in
+  restarted-cases P f2.pending_mode q2 s
+    (λ five _. h f2 f2.irq_flag f2.irq_clear_pending five 0 0 None ∙ s)
+    (λ _ delay _. h f2 f2.irq_flag f2.irq_clear_pending f2.five_step f2.cycle delay f2.pending_mode ∙ s)
+
+pub frames-keep :
+  {A : Type 0} (g : frame-FrameCounter → A) →
+  ((f : frame-FrameCounter) (flag clear five : Bool) (c d : ℕ) (mode : Option Bool) →
+    g (record f {
+      irq_flag = flag; irq_clear_pending = clear; five_step = five; cycle = c; pending_delay = d;
+      pending_mode = mode;
+    }) ≡ g f) →
+  (n : ℕ) (odd : Bool) (f : frame-FrameCounter) → g (frame_clocks n odd f) ≡ g f
+frames-keep _ _ zero _ _ = refl
+frames-keep g h (suc n) odd f =
+  frames-keep g h n (not odd) (frame_clock f odd).0 ∙ frame-keeps g h f odd
+
+-- ---- The interrupt line ----
+
+-- The flag is up, nothing is about to clear it, and the line follows it.
+abbrev Raised : frame-FrameCounter → Type 0
+Raised f = (f.irq_flag ≡ true) × (f.irq_clear_pending ≡ false) × (f.irq_inhibit ≡ false)
+
+raised-next : (f : frame-FrameCounter) (odd : Bool) → Raised f → Raised (frame_clock f odd).0
+raised-next f odd h =
+  let f1 = frame_counted f odd in
+  let q2 = frame_stepped f1 in
+  let c : Raised f1 = counted-cases Raised f odd h (λ due. clash f.irq_clear_pending due h.1) in
+  let s : Raised q2.0 =
+    stepped-cases Raised f1 c (λ _. c) (λ _ _. (refl, c.1, c.2)) (λ _ _. (ap not c.2, c.1, c.2)) in
+  restarted-cases Raised q2.0.pending_mode q2 s (λ _ _. s) (λ _ _ _. s)
+
+frames-raised : (n : ℕ) (odd : Bool) (f : frame-FrameCounter) → Raised f → Raised (frame_clocks n odd f)
+frames-raised zero _ _ h = h
+frames-raised (suc n) odd f h = frames-raised n (not odd) (frame_clock f odd).0 (raised-next f odd h)
+
+-- The flag is down, and the sequence that runs, or one that is about to start, doesn't raise it
+-- within `n` clocks.
+abbrev pub Low : ℕ → frame-FrameCounter → Type 0
+Low n f =
+  ((f.five_step ≡ true) ⊎ (f.cycle + n < irq_step f.pal))
+  × (n < irq_step f.pal)
+  × (f.irq_flag ≡ false)
+
+low-early : {C : Type 0} (n : ℕ) (f : frame-FrameCounter) → Low n f →
+  f.five_step ≡ false → irq_step f.pal ≤ f.cycle → C
+low-early n f h four late =
+  elim h.0 [ inl five ↦ clash f.five_step five four | inr room ↦ absurd (omega (room, late)) ]
+
+low-next : (n : ℕ) (f : frame-FrameCounter) (odd : Bool) → Low (suc n) f → Low n (frame_clock f odd).0
+low-next n f odd h =
+  let f1 = frame_counted f odd in
+  let q2 = frame_stepped f1 in
+  let up : (f.five_step ≡ true) ⊎ ((f.cycle + 1) % (2 ^ 32) + n < irq_step f.pal) =
+    elim h.0 [ inl five ↦ inl five | inr room ↦ inr (omega (room, mod-le (f.cycle + 1) (2 ^ 32))) ] in
+  let less : n < irq_step f.pal = omega (h.1) in
+  let c : Low n f1 = counted-cases (Low n) f odd (up, less, h.2) (λ _. (up, less, refl)) in
+  let s : Low n q2.0 =
+    stepped-cases (Low n) f1 c (λ _. (inr (omega (c.1)), c.1, c.2)) (low-early n f1 c) (low-early n f1 c) in
+  restarted-cases (Low n) q2.0.pending_mode q2 s (λ _ _. (inr (omega (s.1)), s.1, s.2)) (λ _ _ _. s)
+
+frames-low : (n : ℕ) (odd : Bool) (f : frame-FrameCounter) → Low n f →
+  (frame_clocks n odd f).irq_flag ≡ false
+frames-low zero _ _ h = h.2
+frames-low (suc n) odd f h = frames-low n (not odd) (frame_clock f odd).0 (low-next n f odd h)
+
+-- A five-step sequence never raises the flag.
+abbrev Fives : frame-FrameCounter → Type 0
+Fives f = (f.irq_flag ≡ false) × (f.five_step ≡ true) × (f.pending_mode ≡ None)
+
+fives-next : (f : frame-FrameCounter) (odd : Bool) → Fives f → Fives (frame_clock f odd).0
+fives-next f odd h =
+  let f1 = frame_counted f odd in
+  let q2 = frame_stepped f1 in
+  let c : Fives f1 = counted-cases Fives f odd h (λ _. (refl, h.1, h.2)) in
+  let s : Fives q2.0 =
+    stepped-cases Fives f1 c (λ _. c) (λ four _. clash f1.five_step c.1 four)
+      (λ four _. clash f1.five_step c.1 four) in
+  subst (λ m. Fives (frame_restarted m q2).0) (sym s.2) s
+
+frames-fives : (n : ℕ) (odd : Bool) (f : frame-FrameCounter) → Fives f → Fives (frame_clocks n odd f)
+frames-fives zero _ _ h = h
+frames-fives (suc n) odd f h = frames-fives n (not odd) (frame_clock f odd).0 (fives-next f odd h)
+
+-- After `n` clocks only the frame counter's flag can have changed the line.
+pub irq-after : (n : ℕ) (a : Apu) →
+  apu_irq (apu_clocks n a)
+    ≡ (((frame_clocks n a.odd_cycle a.frame).irq_flag && not a.frame.irq_inhibit) || a.dmc.irq_flag)
+irq-after n a =
+  let f = frame_clocks n a.odd_cycle a.frame in
+  let inhibit = frames-keep (λ (g : frame-FrameCounter). g.irq_inhibit) (λ _ _ _ _ _ _ _. refl) n a.odd_cycle a.frame in
+  let flag = timers-keep (λ (d : dmc-Dmc). d.irq_flag) (λ _ _. refl) (λ _ _ _ _ _ _. refl) n a.dmc in
+  (λ i. ((clocks-frame n a i).irq_flag && not (clocks-frame n a i).irq_inhibit) || (clocks-dmc n a i).irq_flag)
+  ∙ (λ i. (f.irq_flag && not (inhibit i)) || flag i)
+
+-- An interrupt flag of the DMC holds the line down, whatever the frame counter does.
+pub irq-of-dmc : (n : ℕ) (a : Apu) → a.dmc.irq_flag ≡ true → apu_irq (apu_clocks n a) ≡ apu_irq a
+irq-of-dmc n a h = irq-after n a ∙ grind_qf (h)
+
+-- An inhibited frame counter has no say in it.
+pub irq-inhibited : (n : ℕ) (a : Apu) → a.frame.irq_inhibit ≡ true → apu_irq (apu_clocks n a) ≡ apu_irq a
+irq-inhibited n a h = irq-after n a ∙ grind_qf (h)
+
+-- A flag that is up stays up until a read of $4015 or a write to $4017.
+pub irq-raised : (n : ℕ) (a : Apu) →
+  a.frame.irq_flag ≡ true → a.frame.irq_clear_pending ≡ false → apu_irq (apu_clocks n a) ≡ apu_irq a
+irq-raised n a up kept =
+  cond-cases (λ (_ : Bool). apu_irq (apu_clocks n a) ≡ apu_irq a) a.frame.irq_inhibit true true
+    (irq-inhibited n a)
+    (λ free.
+      let same = (frames-raised n a.odd_cycle a.frame (up, kept, free)).0 in
+      irq-after n a ∙ grind_qf (same, up))
+
+pub irq-five-step : (n : ℕ) (a : Apu) →
+  a.frame.irq_flag ≡ false → a.frame.five_step ≡ true → a.frame.pending_mode ≡ None →
+  apu_irq (apu_clocks n a) ≡ apu_irq a
+irq-five-step n a down five none =
+  let same = (frames-fives n a.odd_cycle a.frame (down, five, none)).0 in
+  irq-after n a ∙ grind_qf (same, down)
+
+pub irq-low : (n : ℕ) (a : Apu) → Low n a.frame → apu_irq (apu_clocks n a) ≡ apu_irq a
+irq-low n a h =
+  let same = frames-low n a.odd_cycle a.frame h in
+  irq-after n a ∙ grind_qf (same, h.2)
+
+-- With no restart and no clear on its way, the line stays as it is up to the clock before the one
+-- that brings the count to `irq_step`.
+pub irq-steady : (n : ℕ) (a : Apu) →
+  a.frame.pending_mode ≡ None → a.frame.irq_clear_pending ≡ false →
+  a.frame.cycle + n < irq_step a.frame.pal →
+  (k : ℕ) → k ≤ n → apu_irq (apu_clocks k a) ≡ apu_irq a
+irq-steady n a none kept room k le =
+  cond-cases (λ (_ : Bool). apu_irq (apu_clocks k a) ≡ apu_irq a) a.frame.irq_flag true true
+    (λ up. irq-raised k a up kept)
+    (λ down. irq-low k a (inr omega, omega, down))
+
+-- `n` clocks before the clock that ends a four-step sequence, with no restart on its way.
+abbrev Rising : ℕ → frame-FrameCounter → Type 0
+Rising n f =
+  (f.five_step ≡ false) × (f.pending_mode ≡ None) × (f.cycle + suc n ≡ irq_step f.pal)
+
+irq_step-small : (pal : Bool) → irq_step pal < 2 ^ 32
+irq_step-small true = omega
+irq_step-small false = omega
+
+counted-up : (f : frame-FrameCounter) → f.cycle < irq_step f.pal →
+  (f.cycle + 1) % (2 ^ 32) ≡ f.cycle + 1
+counted-up f h = mod-eq_of_lt (omega (h, irq_step-small f.pal))
+
+rising-next : (n : ℕ) (f : frame-FrameCounter) (odd : Bool) → Rising (suc n) f →
+  Rising n (frame_clock f odd).0
+rising-next n f odd h =
+  let f1 = frame_counted f odd in
+  let q2 = frame_stepped f1 in
+  let up = counted-up f (omega (h.2)) in
+  let room : (f.cycle + 1) % (2 ^ 32) + suc n ≡ irq_step f.pal = omega (up, h.2) in
+  let c : Rising n f1 = counted-cases (Rising n) f odd (h.0, h.1, room) (λ _. (h.0, h.1, room)) in
+  let s : Rising n q2.0 =
+    stepped-cases (Rising n) f1 c (λ five. clash f1.five_step five c.0)
+      (λ _ late. absurd (omega (late, c.2))) (λ _ late. absurd (omega (late, c.2))) in
+  subst (λ m. Rising n (frame_restarted m q2).0) (sym s.1) s
+
+stepped-rises : (f : frame-FrameCounter) → f.five_step ≡ false → f.cycle ≡ irq_step f.pal →
+  (frame_stepped f).0.irq_flag ≡ true
+stepped-rises f four at = go f.pal at
+  where
+    go : (pal : Bool) → f.cycle ≡ irq_step pal →
+      (cond pal (frame_step_pal f) (frame_step_ntsc f)).0.irq_flag ≡ true
+    go true e = ap₂ (λ c b. (frame_step_pal (record f { cycle = c; five_step = b })).0.irq_flag) e four
+    go false e = ap₂ (λ c b. (frame_step_ntsc (record f { cycle = c; five_step = b })).0.irq_flag) e four
+
+frame-rises : (f : frame-FrameCounter) (odd : Bool) → Rising 0 f → (frame_clock f odd).0.irq_flag ≡ true
+frame-rises f odd h =
+  let f1 = frame_counted f odd in
+  let q2 = frame_stepped f1 in
+  let up = counted-up f (omega (h.2)) in
+  let there : (f.cycle + 1) % (2 ^ 32) ≡ irq_step f.pal = omega (up, h.2) in
+  let c : (f1.five_step ≡ false) × (f1.cycle ≡ irq_step f1.pal) =
+    counted-cases (λ (g : frame-FrameCounter). (g.five_step ≡ false) × (g.cycle ≡ irq_step g.pal)) f odd
+      (h.0, there) (λ _. (h.0, there)) in
+  let s : q2.0.irq_flag ≡ true = stepped-rises f1 c.0 c.1 in
+  restarted-cases (λ (g : frame-FrameCounter). g.irq_flag ≡ true) q2.0.pending_mode q2 s (λ _ _. s) (λ _ _ _. s)
+
+frames-rise : (n : ℕ) (odd : Bool) (f : frame-FrameCounter) → Rising n f →
+  (frame_clocks (suc n) odd f).irq_flag ≡ true
+frames-rise zero odd f h = frame-rises f odd h
+frames-rise (suc n) odd f h = frames-rise n (not odd) (frame_clock f odd).0 (rising-next n f odd h)
+
+-- `irq-steady` goes as far as it can: the clock after pulls the line.
+pub irq-rises : (a : Apu) →
+  a.frame.pending_mode ≡ None → a.frame.five_step ≡ false → a.frame.irq_inhibit ≡ false →
+  a.frame.cycle < irq_step a.frame.pal →
+  apu_irq (apu_clocks (irq_step a.frame.pal - a.frame.cycle) a) ≡ true
+irq-rises a none four free room =
+  let n = irq_step a.frame.pal - a.frame.cycle - 1 in
+  let last : irq_step a.frame.pal - a.frame.cycle ≡ suc n = omega (room) in
+  let up = frames-rise n a.odd_cycle a.frame (four, none, omega (room)) in
+  ap (λ m. apu_irq (apu_clocks m a)) last ∙ irq-after (suc n) a ∙ grind_qf (up, free)
+
+-- ---- The DMC's request ----
+
+table-positive : (t : List ℕ) → all_below 16 (λ i. ltb 0 (get_or t i 0)) ≡ true →
+  (i : ℕ) → 0 < get_or t (bit_and i 15) 0
+table-positive t e i =
+  (ltb-eq-true_iff 0 _).0
+    (of_all_below 16 (λ k. ltb 0 (get_or t k 0)) e (bit_and i 15) (omega (bit_and-le_right i 15)))
+
+pub rate-positive : (d : dmc-Dmc) → 0 < dmc_rate_value d
+rate-positive d =
+  cond-cases (λ r. 0 < r) d.pal _ _
+    (λ _. table-positive dmc_rate_pal refl d.rate_index) (λ _. table-positive dmc_rate_ntsc refl d.rate_index)
+
+-- For how many clocks the byte in the sample buffer is safe: the output unit takes it with its
+-- last bit, `bits_remaining` timer periods from now.
+abbrev pub buffer_lasts : dmc-Dmc → ℕ
+buffer_lasts d =
+  d.timer_counter + (cond (eqb d.bits_remaining 0) 1 d.bits_remaining - 1) * dmc_rate_value d
+
+-- With two bits or more to go the output unit leaves the sample buffer alone.
+unit-counts : (d : dmc-Dmc) (c : ℕ) → d.bits_remaining ≡ suc (suc c) →
+  dmc_clock_output_unit d
+    ≡ record d { output_level = unit_level d; shift_register = d.shift_register / 2; bits_remaining = suc c }
+unit-counts d c e =
+  let bits : unit_bits d ≡ suc c = grind_qf (e) in
+  let more : eqb (unit_bits d) 0 ≡ false = (eqb-eq-false_iff (unit_bits d) 0).1 (λ z. absurd (omega (z, bits))) in
+  λ i. unit_body (more i) d.sample_buffer d (unit_level d) (d.shift_register / 2) (bits i)
+
+-- With one bit to go, or none, it empties it.
+unit-takes : (d : dmc-Dmc) → d.bits_remaining ≤ 1 → (dmc_clock_output_unit d).sample_buffer ≡ None
+unit-takes d h =
+  let last : eqb (unit_bits d) 0 ≡ true = grind_qf (h) in
+  ap (λ r. (unit_body r d.sample_buffer d (unit_level d) (d.shift_register / 2) (unit_bits d)).sample_buffer) last
+  ∙ body-takes d.sample_buffer d (unit_level d) (d.shift_register / 2) (unit_bits d) refl
+  where
+    body-takes : (buffer : Option ℕ) (q : dmc-Dmc) (l s b : ℕ) → q.sample_buffer ≡ buffer →
+      (unit_body true buffer q l s b).sample_buffer ≡ None
+    body-takes (Some _) _ _ _ _ _ = refl
+    body-takes None _ _ _ _ e = e
+
+-- Each clock takes one off, and the buffer stays, until nothing is left.
+lasts-next : (d : dmc-Dmc) → 0 < buffer_lasts d →
+  (buffer_lasts (dmc_clock_timer d) ≡ buffer_lasts d - 1)
+  × ((dmc_clock_timer d).sample_buffer ≡ d.sample_buffer)
+lasts-next d h =
+  let P = λ (q : dmc-Dmc). (buffer_lasts q ≡ buffer_lasts d - 1) × (q.sample_buffer ≡ d.sample_buffer) in
+  let rate = dmc_rate_value d in
+  let again = record (dmc_clock_output_unit d) { timer_counter = rate - 1 } in
+  let down = λ (j : ℕ). record d { timer_counter = j } in
+  let bits = d.bits_remaining in
+  split-zero d.timer_counter
+    (λ e.
+      let more : 1 < bits =
+        elim (le-or-lt bits 1)
+          [ inl few ↦
+              let none : cond (eqb bits 0) 1 bits - 1 ≡ 0 = grind_qf (few) in
+              absurd (omega (h, e, ap (λ m. m * rate) none ∙ zero-mul rate))
+          | inr more ↦ more
+          ] in
+      let c = bits - 2 in
+      let two : bits ≡ suc (suc c) = omega (more) in
+      let old : cond (eqb bits 0) 1 bits - 1 ≡ suc c = grind_qf (two) in
+      let new : cond (eqb (suc c) 0) 1 (suc c) - 1 ≡ c = grind_qf in
+      let left : rate - 1 + (cond (eqb (suc c) 0) 1 (suc c) - 1) * rate ≡ buffer_lasts d - 1 =
+        omega (e, ap (λ m. m * rate) old, ap (λ m. m * rate) new, suc-mul c rate, rate-positive d) in
+      subst P (sym (clock-again again down d.timer_counter e
+          ∙ ap (λ (q : dmc-Dmc). record q { timer_counter = rate - 1 }) (unit-counts d c two)))
+        (left, refl))
+    (λ m e.
+      let left : m + (cond (eqb bits 0) 1 bits - 1) * rate ≡ buffer_lasts d - 1 = omega (e) in
+      subst P (sym (clock-falls again down d.timer_counter m e)) (left, refl))
+
+-- The sample buffer keeps what it holds for `buffer_lasts` clocks …
+pub buffer-holds : (n : ℕ) (d : dmc-Dmc) → n ≤ buffer_lasts d →
+  (times dmc_clock_timer n d).sample_buffer ≡ d.sample_buffer
+buffer-holds zero _ _ = refl
+buffer-holds (suc n) d h =
+  let next = lasts-next d omega in
+  buffer-holds n (dmc_clock_timer d) (omega (h, next.0)) ∙ next.1
+
+-- … and is empty after one more.
+pub buffer-empties : (d : dmc-Dmc) → (times dmc_clock_timer (suc (buffer_lasts d)) d).sample_buffer ≡ None
+buffer-empties d = go (buffer_lasts d) d refl
+  where
+    go : (n : ℕ) (q : dmc-Dmc) → buffer_lasts q ≡ n → (times dmc_clock_timer (suc n) q).sample_buffer ≡ None
+    go zero q e =
+      let bits = q.bits_remaining in
+      let few : bits ≤ 1 =
+        elim (le-or-lt bits 1)
+          [ inl few ↦ few
+          | inr more ↦
+              let c = bits - 2 in
+              let old : cond (eqb bits 0) 1 bits - 1 ≡ suc c = grind_qf (more) in
+              absurd (omega (e, ap (λ m. m * dmc_rate_value q) old, suc-mul c (dmc_rate_value q), rate-positive q))
+          ] in
+      ap (λ (r : dmc-Dmc). r.sample_buffer)
+        (clock-again (record (dmc_clock_output_unit q) { timer_counter = dmc_rate_value q - 1 })
+          (λ j. record q { timer_counter = j }) q.timer_counter (omega (e)))
+      ∙ unit-takes q few
+    go (suc n) q e = go n (dmc_clock_timer q) (omega (e, (lasts-next q omega).0))
+
+-- An empty buffer stays empty: only the console fills it.
+unit-stays : (d : dmc-Dmc) → d.sample_buffer ≡ None → (dmc_clock_output_unit d).sample_buffer ≡ None
+unit-stays d none =
+  ap (λ u. (unit_body (eqb (unit_bits d) 0) u d (unit_level d) (d.shift_register / 2) (unit_bits d)).sample_buffer) none
+  ∙ body-stays (eqb (unit_bits d) 0) d (unit_level d) (d.shift_register / 2) (unit_bits d) none
+  where
+    body-stays : (rolls : Bool) (q : dmc-Dmc) (l s b : ℕ) → q.sample_buffer ≡ None →
+      (unit_body rolls None q l s b).sample_buffer ≡ None
+    body-stays true _ _ _ _ e = e
+    body-stays false _ _ _ _ e = e
+
+pub buffer-stays-empty : (n : ℕ) (d : dmc-Dmc) → d.sample_buffer ≡ None →
+  (times dmc_clock_timer n d).sample_buffer ≡ None
+buffer-stays-empty n d none =
+  let c = count_down d.timer_counter (dmc_rate_value d - 1) n in
+  ap (λ (q : dmc-Dmc). q.sample_buffer) (dmc-clocks n d) ∙ go c.0 d none
+  where
+    go : (k : ℕ) (q : dmc-Dmc) → q.sample_buffer ≡ None →
+      (times dmc_clock_output_unit k q).sample_buffer ≡ None
+    go zero _ e = e
+    go (suc k) q e = go k (dmc_clock_output_unit q) (unit-stays q e)
+
+-- What the DMC asks for depends on its sample buffer alone, as far as clocks go.
+abbrev ask : Option ℕ → ℕ → ℕ → Option ℕ
+ask buffer bytes address = elim buffer [ Some _ ↦ None | None ↦ cond (ltb 0 bytes) (Some address) None ]
+
+request-after : (n : ℕ) (a : Apu) (buffer : Option ℕ) →
+  (times dmc_clock_timer n a.dmc).sample_buffer ≡ buffer →
+  apu_dmc_request (apu_clocks n a) ≡ ask buffer a.dmc.bytes_remaining a.dmc.current_address
+request-after n a buffer same =
+  let bytes = timers-keep (λ (d : dmc-Dmc). d.bytes_remaining) (λ _ _. refl) (λ _ _ _ _ _ _. refl) n a.dmc in
+  let address = timers-keep (λ (d : dmc-Dmc). d.current_address) (λ _ _. refl) (λ _ _ _ _ _ _. refl) n a.dmc in
+  ap (λ (d : dmc-Dmc). ask d.sample_buffer d.bytes_remaining d.current_address) (clocks-dmc n a)
+  ∙ (λ i. ask (same i) (bytes i) (address i))
+
+-- As long as the sample buffer is safe, the DMC asks for what it asks for now: nothing, if the
+-- buffer is full.
+pub request-steady : (a : Apu) (k : ℕ) → k ≤ buffer_lasts a.dmc →
+  apu_dmc_request (apu_clocks k a) ≡ apu_dmc_request a
+request-steady a k le = request-after k a a.dmc.sample_buffer (buffer-holds k a.dmc le)
+
+-- That too goes as far as it can: with one more clock the DMC asks for the next byte.
+pub request-comes : (a : Apu) → 0 < a.dmc.bytes_remaining →
+  apu_dmc_request (apu_clocks (suc (buffer_lasts a.dmc)) a) ≡ Some a.dmc.current_address
+request-comes a more =
+  request-after (suc (buffer_lasts a.dmc)) a None (buffer-empties a.dmc)
+  ∙ ap (λ b. cond b (Some a.dmc.current_address) None) ((ltb-eq-true_iff 0 a.dmc.bytes_remaining).1 more)
+
+-- ---- Both ----
+
+-- For `n` cycles the interrupt line, the DMC's request and its sample buffer stay as they are.
+abbrev pub Quiet : ℕ → Apu → Type 0
+Quiet n a =
+  (k : ℕ) → k ≤ n →
+    (apu_irq (apu_clocks k a) ≡ apu_irq a)
+    × (apu_dmc_request (apu_clocks k a) ≡ apu_dmc_request a)
+    × ((apu_clocks k a).dmc.sample_buffer ≡ a.dmc.sample_buffer)
+
+pub quiet-from : (n : ℕ) (a : Apu) →
+  ((k : ℕ) → k ≤ n → apu_irq (apu_clocks k a) ≡ apu_irq a) →
+  ((k : ℕ) → k ≤ n → (times dmc_clock_timer k a.dmc).sample_buffer ≡ a.dmc.sample_buffer) →
+  Quiet n a
+quiet-from n a line buffer k le =
+  (line k le,
+   request-after k a a.dmc.sample_buffer (buffer k le),
+   ap (λ (d : dmc-Dmc). d.sample_buffer) (clocks-dmc k a) ∙ buffer k le)
