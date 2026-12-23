@@ -1,0 +1,140 @@
+//! Many cycles of the sound chip at once.
+#![dialect(Rust)]
+
+use apu::Apu;
+use apu::length::LengthCounter;
+
+/// `Apu::clock`, `cycles` times.
+pub fn advance(apu: &mut Apu, cycles: u32) {
+    let mut left = cycles;
+    while left > 0 {
+        let calm = calm_cycles(apu);
+        if calm == 0 {
+            apu.clock();
+            left -= 1;
+        } else {
+            let n = if calm < left { calm } else { left };
+            run_timers(apu, n);
+            left -= n;
+        }
+    }
+}
+
+fn settled(length: &LengthCounter) -> bool {
+    length.reload_pending == 0 && length.halt == length.halt_pending
+}
+
+/// For how many cycles only the timers run.
+fn calm_cycles(apu: &Apu) -> u32 {
+    let f = &apu.frame;
+    if f.irq_clear_pending || f.pending_mode.is_some() || !settled(&apu.pulse1.length)
+        || !settled(&apu.pulse2.length) || !settled(&apu.triangle.length) || !settled(&apu.noise.length)
+    {
+        return 0;
+    }
+    next_step(f.pal, f.five_step, f.cycle) - f.cycle - 1
+}
+
+/// The count at which the frame counter next does something.
+fn next_step(pal: bool, five: bool, now: u32) -> u32 {
+    if pal {
+        if now < 8313 { 8313 }
+        else if now < 16627 { 16627 }
+        else if now < 24939 { 24939 }
+        else if !five { if now < 33252 { 33252 } else { now + 1 } }
+        else if now < 41565 { 41565 }
+        else { now + 1 }
+    } else if now < 7457 { 7457 }
+    else if now < 14913 { 14913 }
+    else if now < 22371 { 22371 }
+    else if !five { if now < 29828 { 29828 } else { now + 1 } }
+    else if now < 37281 { 37281 }
+    else { now + 1 }
+}
+
+/// A counter that goes from `now` to 0 and then to `top`: how often it does
+/// so in `n` steps, and where it ends.
+fn count_down(now: u32, top: u32, n: u32) -> (u32, u32) {
+    if n <= now {
+        return (0, now - n);
+    }
+    let past = n - now - 1;
+    let period = top + 1;
+    if past < period {
+        return (1, top - past);
+    }
+    (1 + past / period, top - past % period)
+}
+
+fn run_timers(apu: &mut Apu, n: u32) {
+    let t = count_down(apu.triangle.timer_counter as u32, apu.triangle.timer_period as u32, n);
+    apu.triangle.timer_counter = t.1 as u16;
+    if apu.triangle.linear_counter > 0 && apu.triangle.length.is_active() {
+        apu.triangle.step = ((apu.triangle.step as u32 + t.0) & 0x1F) as u8;
+    }
+    let r = count_down(apu.noise.timer_counter as u32, apu.noise.period_value() as u32 - 1, n);
+    apu.noise.timer_counter = r.1 as u16;
+    apu.noise.shift = shifted(apu.noise.shift as u32, apu.noise.mode, r.0) as u16;
+    let d = count_down(apu.dmc.timer_counter as u32, apu.dmc.rate_value() as u32 - 1, n);
+    apu.dmc.timer_counter = d.1 as u16;
+    run_dmc(&mut apu.dmc, d.0);
+    let odd = (n + apu.odd_cycle as u32) >> 1;
+    let one = count_down(apu.pulse1.timer_counter as u32, apu.pulse1.timer_period as u32, odd);
+    apu.pulse1.timer_counter = one.1 as u16;
+    apu.pulse1.duty_pos = ((apu.pulse1.duty_pos as u32 + one.0) & 7) as u8;
+    let two = count_down(apu.pulse2.timer_counter as u32, apu.pulse2.timer_period as u32, odd);
+    apu.pulse2.timer_counter = two.1 as u16;
+    apu.pulse2.duty_pos = ((apu.pulse2.duty_pos as u32 + two.0) & 7) as u8;
+    apu.frame.cycle += n;
+    if n & 1 == 1 {
+        apu.odd_cycle = !apu.odd_cycle;
+    }
+}
+
+/// The noise register after `n` shifts, fourteen or nine at a time.
+fn shifted(from: u32, short: bool, n: u32) -> u32 {
+    let mut s = from;
+    let mut left = n;
+    if s == 0 && left > 0 {
+        s = 0x4000;
+        left -= 1;
+    }
+    let step: u32 = if short { 9 } else { 14 };
+    while left >= step {
+        s = if short { (s >> 9) | (((s ^ (s >> 6)) & 0x1FF) << 6) } else { (s >> 14) | (((s ^ (s >> 1)) & 0x3FFF) << 1) };
+        left -= step;
+    }
+    while left > 0 {
+        let tap = if short { s >> 6 } else { s >> 1 };
+        s = (s >> 1) | (((s ^ tap) & 1) << 14);
+        left -= 1;
+    }
+    s
+}
+
+fn run_dmc(d: &mut apu::dmc::Dmc, n: u32) {
+    let mut left = n;
+    if d.silence && d.sample_buffer.is_none() && d.shift_register == 0 && d.bits_remaining > 0 {
+        d.bits_remaining = 8 - ((8 - d.bits_remaining as u32 + left) & 7) as u8;
+        return;
+    }
+    while left > 0 {
+        if !d.silence {
+            if d.shift_register & 1 != 0 {
+                if d.output_level <= 125 { d.output_level += 2; }
+            } else if d.output_level >= 2 {
+                d.output_level -= 2;
+            }
+        }
+        d.shift_register >>= 1;
+        if d.bits_remaining > 0 { d.bits_remaining -= 1; }
+        if d.bits_remaining == 0 {
+            d.bits_remaining = 8;
+            match d.sample_buffer {
+                Some(byte) => { d.sample_buffer = None; d.shift_register = byte; d.silence = false; }
+                None => { d.silence = true; }
+            }
+        }
+        left -= 1;
+    }
+}

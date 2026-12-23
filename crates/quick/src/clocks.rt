@@ -1,0 +1,138 @@
+//! When the cartridge's processor clock falls between the picture's dots.
+//!
+//! Boards that count scanlines watch the picture chip's address line and
+//! measure in processor cycles how long it was low, so the order of the two
+//! matters to them. For all others the clocks are counted at the end.
+#![dialect(Rust)]
+
+use cart::{Board, Cart};
+
+pub struct Clocks {
+    /// Master clocks from the block's start to its first dot.
+    wait: u32,
+    ppu_div: u32,
+    cpu_div: u32,
+    /// Clocks the board has had, and dots taken.
+    given: u32,
+    pub dots: u32,
+    /// Whether the board mixes the two.
+    pub mixes: bool,
+}
+
+impl Clocks {
+    pub fn new(cart: &Cart, wait: u64, ppu_div: u64, cpu_div: u64) -> Clocks {
+        Clocks { wait: wait as u32, ppu_div: ppu_div as u32, cpu_div: cpu_div as u32, given: 0, dots: 0, mixes: mixes(cart) }
+    }
+
+    /// Gives the board the clocks that come before dot `ahead` from here.
+    #[inline(always)]
+    pub fn reach(&mut self, cart: &mut Cart, ahead: u32) {
+        let time = self.wait + (self.dots + ahead) * self.ppu_div - 1;
+        let due = match self.cpu_div {
+            12 => time / 12,
+            15 => time / 15,
+            _ => time >> 4,
+        };
+        if due > self.given {
+            clock(cart, due - self.given);
+            self.given = due;
+        }
+    }
+
+    /// The board sees `addr` in dot `ahead` from here.
+    pub fn see(&mut self, cart: &mut Cart, ahead: u32, addr: u16) {
+        self.reach(cart, ahead);
+        cart.ppu_addr(addr);
+    }
+
+    /// Gives the rest of a block of `cycles`.
+    pub fn finish(&mut self, cart: &mut Cart, cycles: u32) {
+        if cycles > self.given {
+            clock(cart, cycles - self.given);
+            self.given = cycles;
+        }
+    }
+}
+
+fn mixes(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Mmc3(_) => true,
+        _ => false,
+    }
+}
+
+/// `Cart::cpu_clock`, `n` times.
+fn clock(cart: &mut Cart, n: u32) {
+    match &mut cart.board {
+        Board::Mmc1(b) => {
+            b.write_cooldown = if (b.write_cooldown as u32) > n { b.write_cooldown - n as u8 } else { 0 };
+        }
+        Board::Mmc3(b) => {
+            let counts = match b.revision {
+                cart::Mmc3Revision::McAcc => false,
+                _ => true,
+            };
+            if counts && !b.a12_last {
+                let low = b.a12_low_cycles as u32 + n;
+                b.a12_low_cycles = if low > 8 { 8 } else { low as u8 };
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a board counts every pulse of the address line, however short.
+fn counts_pulses(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Mmc3(b) => match b.revision {
+            cart::Mmc3Revision::McAcc => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The address line over the background's columns, whose first name is
+/// fetched in dot `from` from here. `high` says which half their patterns
+/// are in.
+pub fn columns(clocks: &mut Clocks, cart: &mut Cart, from: u32, count: u32, high: bool) {
+    if !high {
+        clocks.see(cart, from, 0);
+        return;
+    }
+    // Between two columns the line is low for four dots, too short to count
+    // on most boards.
+    let mut i = if count > 2 && !counts_pulses(cart) {
+        clocks.see(cart, from, 0);
+        clocks.see(cart, from + 4, 0x1000);
+        count - 1
+    } else {
+        0
+    };
+    while i < count {
+        clocks.see(cart, from + i * 8, 0);
+        clocks.see(cart, from + i * 8 + 4, 0x1000);
+        i += 1;
+    }
+}
+
+/// The address line over the eight sprites' fetches, the first in dot `from`
+/// from here. Bit `i` of `highs` says which half sprite `i` is in.
+pub fn sprites(clocks: &mut Clocks, cart: &mut Cart, from: u32, highs: u32) {
+    clocks.see(cart, from, 0);
+    let all = counts_pulses(cart);
+    let mut i: u32 = 0;
+    let mut before = false;
+    while i < 8 {
+        let high = (highs >> i) & 1 != 0;
+        if high && (all || !before) {
+            clocks.see(cart, from + i * 8 + 4, 0x1000);
+        }
+        let after = (highs >> (i + 1)) & 1 != 0;
+        if high && (all || !after) {
+            clocks.see(cart, from + i * 8 + 8, 0);
+        }
+        before = high;
+        i += 1;
+    }
+}

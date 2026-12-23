@@ -1,0 +1,427 @@
+//! The long steps of a line with rendering on: its picture and what the chip
+//! fetches after it.
+#![dialect(Rust)]
+
+use cart::{Cart, Region};
+use ppu::{Ppu, Video};
+use ppu::background::{at_addr, nt_addr};
+use ppu::palette;
+use ppu::timing;
+use crate::clocks;
+use crate::clocks::Clocks;
+use crate::pages::Pages;
+
+/// What the chip reads for one column of the background.
+#[derive(Clone, Copy)]
+struct Column {
+    name: u8,
+    attr: u8,
+    lo: u8,
+    hi: u8,
+    /// The column's two palette bits.
+    pal: u8,
+    /// The address of `hi`.
+    at: u16,
+}
+
+#[inline(always)]
+fn pattern(cart: &Cart, pages: &Pages, addr: u16) -> u8 {
+    let at = pages.chr[((addr >> 10) & 7) as usize] as usize + (addr & 0x3FF) as usize;
+    if pages.chr_ram { cart.chr_ram[at] } else { cart.rom.chr[at] }
+}
+
+#[inline(always)]
+fn name(ciram: &[u8; 2048], pages: &Pages, addr: u16) -> u8 {
+    ciram[(pages.names[((addr >> 10) & 3) as usize] as usize + (addr & 0x3FF) as usize) & 0x7FF]
+}
+
+/// `v` after `k` steps to the right.
+#[inline(always)]
+fn right(v: u16, k: u16) -> u16 {
+    let across = ((v & 0x1F) | ((v >> 5) & 0x20)).wrapping_add(k);
+    (v & 0x7BE0) | (across & 0x1F) | ((across & 0x20) << 5)
+}
+
+#[inline(always)]
+fn column(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16) -> Column {
+    let tile = name(&ppu.ciram, pages, nt_addr(v));
+    let attr = name(&ppu.ciram, pages, at_addr(v));
+    let table: u16 = if ppu.ctrl_out & 0x10 != 0 { 0x1000 } else { 0 };
+    let at = table | ((tile as u16) << 4) | ((v >> 12) & 7);
+    Column {
+        name: tile,
+        attr,
+        lo: pattern(cart, pages, at),
+        hi: pattern(cart, pages, at | 8),
+        pal: (attr >> (((v >> 4) & 4) | (v & 2))) & 3,
+        at: at | 8,
+    }
+}
+
+/// The shift registers with `a` in their upper half and `b` in their lower.
+fn load_columns(ppu: &mut Ppu, a: &Column, b: &Column) {
+    ppu.bg.shift_pat_lo = ((a.lo as u16) << 8) | b.lo as u16;
+    ppu.bg.shift_pat_hi = ((a.hi as u16) << 8) | b.hi as u16;
+    ppu.bg.shift_at_lo = spread(a.pal & 1, b.pal & 1);
+    ppu.bg.shift_at_hi = spread(a.pal >> 1, b.pal >> 1);
+    ppu.bg.latch_nt = b.name;
+    ppu.bg.latch_at = b.attr;
+    ppu.bg.latch_lo = b.lo;
+    ppu.bg.latch_hi = b.hi;
+}
+
+fn spread(a: u8, b: u8) -> u16 {
+    (if a != 0 { 0xFF00 } else { 0 }) | (if b != 0 { 0x00FF } else { 0 })
+}
+
+fn height(ctrl: u8) -> i32 {
+    if ctrl & 0x20 != 0 { 16 } else { 8 }
+}
+
+/// What evaluation leaves of a line, when fewer than eight sprites are on it.
+struct Found {
+    count: usize,
+    last_in: bool,
+    zero: bool,
+}
+
+/// Fills the second sprite memory for the next line. Gives a count of eight
+/// or more, and no promise about the memory, when there are that many.
+fn evaluate(ppu: &mut Ppu) -> Found {
+    let row = ppu.scanline as i32;
+    let tall = height(ppu.ctrl_out);
+    let mut found = Found { count: 0, last_in: false, zero: false };
+    let mut next = [0xFFu8; 32];
+    let mut n: usize = 0;
+    while n < 64 {
+        let y = ppu.oam[n * 4];
+        let diff = row - y as i32;
+        let inside = diff >= 0 && diff < tall;
+        if inside {
+            if found.count >= 7 {
+                found.count = 8;
+                return found;
+            }
+            let to = found.count * 4;
+            next[to] = y;
+            next[to + 1] = ppu.oam[n * 4 + 1];
+            next[to + 2] = ppu.oam[n * 4 + 2] & 0xE3;
+            next[to + 3] = ppu.oam[n * 4 + 3];
+            found.count += 1;
+            if n == 0 { found.zero = true; }
+        }
+        found.last_in = inside;
+        n += 1;
+    }
+    if !found.last_in {
+        next[found.count * 4] = ppu.oam[252];
+    }
+    ppu.spr.secondary_oam = next;
+    found
+}
+
+/// Whether the sprites' counters stand as the last line's end left them.
+fn fresh(ppu: &Ppu) -> bool {
+    let mut i: usize = 0;
+    let mut same = true;
+    while i < 8 {
+        same = same && ppu.spr.active[i] == (ppu.spr.x[i] == 0);
+        i += 1;
+    }
+    same
+}
+
+/// The color code of a sprite pixel as `sprites::front_pixel` gives it, of
+/// the line's sprites at `x`.
+fn front(ppu: &Ppu, x: u32) -> u8 {
+    let mut i: usize = 0;
+    while i < 8 {
+        let from = ppu.spr.x[i] as u32;
+        if x >= from && x < from + 8 {
+            let bit = 7 - (x - from);
+            let color = (((ppu.spr.pat_hi[i] >> bit) & 1) << 1) | ((ppu.spr.pat_lo[i] >> bit) & 1);
+            if color != 0 {
+                let attr = ppu.spr.attr[i];
+                let zero = if ppu.spr.is_zero[i] { 0x20 } else { 0 };
+                return zero | ((attr & 0x20) >> 1) | ((attr & 0x03) << 2) | color;
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+/// The background's code at `bit` pixels into two columns side by side.
+fn behind(ppu: &Ppu, a: &Column, b: &Column, bit: u32, x: u32) -> u8 {
+    let c = if bit < 8 { a } else { b };
+    let at = 7 - (bit & 7);
+    let color = (((c.hi >> at) & 1) << 1) | ((c.lo >> at) & 1);
+    if ppu.mask_out & 0x08 == 0 || color == 0 || x < 8 && ppu.mask_out & 0x02 == 0 { 0 } else { (c.pal << 2) | color }
+}
+
+fn over(ppu: &Ppu, x: u32, sprite: u8) -> u8 {
+    if ppu.mask_out & 0x10 == 0 || x < 8 && ppu.mask_out & 0x04 == 0 { 0 } else { sprite }
+}
+
+fn mix(back: u8, sprite: u8) -> u8 {
+    if sprite == 0 || back != 0 && sprite & 0x10 != 0 { back } else { 0x10 | (sprite & 0x0F) }
+}
+
+/// Dots 0 to 256 of a visible line. Needs `settled` and rendering on.
+pub fn picture(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, video: &mut Video, draw: bool) -> u32 {
+    if ppu.oam_addr != 0 || ppu.spr.oam2_addr != 0 || ppu.spr.oam2_overflow || ppu.spr.eval_copy_step != 0
+        || ppu.spr.counting_reset_pending || draw || !fresh(ppu)
+    {
+        return 0;
+    }
+    let found = evaluate(ppu);
+    if found.count >= 8 {
+        return 0;
+    }
+    let v = ppu.v;
+    strike(ppu, cart, pages, v);
+    // The last pixels are still on their way out.
+    let a = column(ppu, cart, pages, right(v, 29));
+    let b = column(ppu, cart, pages, right(v, 30));
+    let c = column(ppu, cart, pages, right(v, 31));
+    let fine = ppu.fine_x as u32;
+    let p252 = mix(behind(ppu, &a, &b, fine + 4, 252), over(ppu, 252, front(ppu, 252)));
+    let p253 = mix(behind(ppu, &a, &b, fine + 5, 253), over(ppu, 253, front(ppu, 253)));
+    let p254 = mix(behind(ppu, &a, &b, fine + 6, 254), over(ppu, 254, front(ppu, 254)));
+    ppu.pixel.color = palette::grey(palette::read_color(&ppu.palette, p252 as u16, 0), ppu.pixel.mask);
+    ppu.pixel.out = [p253, p254];
+    ppu.pixel.sprite = front(ppu, 255);
+    ppu.pixel.tile_lo = (a.lo << 7) | (b.lo >> 1);
+    ppu.pixel.tile_hi = (a.hi << 7) | (b.hi >> 1);
+    ppu.pixel.attr_lo = (spread(a.pal & 1, b.pal & 1) >> 1) as u8;
+    ppu.pixel.attr_hi = (spread(a.pal >> 1, b.pal >> 1) >> 1) as u8;
+    load_columns(ppu, &b, &c);
+    let high = ppu.ctrl_out & 0x10 != 0;
+    if clocks.mixes {
+        clocks.see(cart, 0, if high { 0x1000 } else { 0 });
+        clocks::columns(clocks, cart, 1, 32, high);
+    }
+    end_of_columns(ppu, cart, &c);
+    ppu.v = right(v, 32);
+    timing::increment_y(ppu);
+    spend_sprites(ppu);
+    end_evaluation(ppu, &found);
+    ppu.dot = 257;
+    257
+}
+
+/// What the last column's reads leave on the chip's buses.
+fn end_of_columns(ppu: &mut Ppu, cart: &mut Cart, c: &Column) {
+    ppu.addr_latch = (c.at & 0xFF) as u8;
+    ppu.bg.addr_high = (c.at >> 8) as u8;
+    ppu.bus_data = c.hi;
+    cart.ppu_addr(c.at);
+}
+
+/// Whether sprite 0 meets the background on this line.
+fn strike(ppu: &mut Ppu, cart: &Cart, pages: &Pages, v: u16) {
+    if ppu.sprite0_hit || !ppu.spr.is_zero[0] || ppu.mask_out & 0x18 != 0x18 {
+        return;
+    }
+    let x = ppu.spr.x[0] as u32;
+    let mut bits = (ppu.spr.pat_lo[0] | ppu.spr.pat_hi[0]) as u32;
+    if x > 247 {
+        // Pixel 255 never counts.
+        bits &= 0xFF00 >> (255 - x);
+    }
+    if x < 8 && ppu.mask_out & 0x06 != 0x06 {
+        bits &= 0xFF >> (8 - x);
+    }
+    if bits == 0 {
+        return;
+    }
+    let from = x + ppu.fine_x as u32;
+    let first = from >> 3;
+    let a = opaque(ppu, cart, pages, v, first);
+    let b = opaque(ppu, cart, pages, v, first + 1);
+    let back = (((a << 8) | b) >> (8 - (from & 7))) & 0xFF;
+    if bits & back != 0 {
+        ppu.sprite0_hit = true;
+    }
+}
+
+/// The opaque pixels of the line's `k`th column. The first two are already in
+/// the shift registers.
+fn opaque(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16, k: u32) -> u32 {
+    let both = (ppu.bg.shift_pat_lo | ppu.bg.shift_pat_hi) as u32;
+    if k == 0 {
+        both >> 8
+    } else if k == 1 {
+        both & 0xFF
+    } else {
+        let c = column(ppu, cart, pages, right(v, k as u16 - 2));
+        (c.lo | c.hi) as u32
+    }
+}
+
+/// The sprites' registers after the picture's 256 shifts.
+fn spend_sprites(ppu: &mut Ppu) {
+    let mut i: usize = 0;
+    while i < 8 {
+        let x = ppu.spr.x[i];
+        if x > 248 {
+            ppu.spr.pat_lo[i] = ((ppu.spr.pat_lo[i] as u32) << (256 - x as u32)) as u8;
+            ppu.spr.pat_hi[i] = ((ppu.spr.pat_hi[i] as u32) << (256 - x as u32)) as u8;
+        } else {
+            ppu.spr.pat_lo[i] = 0;
+            ppu.spr.pat_hi[i] = 0;
+        }
+        ppu.spr.x[i] = 0;
+        ppu.spr.active[i] = true;
+        i += 1;
+    }
+}
+
+/// The evaluation's own registers at dot 257.
+fn end_evaluation(ppu: &mut Ppu, found: &Found) {
+    let open = found.count * 4;
+    // The pair of dots in which the last sprite was done.
+    let done = 64 + 3 * found.count;
+    ppu.spr.oam2_addr = 0;
+    ppu.spr.oam2_overflow = false;
+    ppu.spr.eval_copy_step = 0;
+    ppu.spr.eval_end = true;
+    ppu.spr.eval_copies = false;
+    ppu.spr.eval_from = 0;
+    ppu.spr.sprite0_in_next = found.zero;
+    ppu.spr.oam_read_latch = ppu.spr.secondary_oam[open];
+    ppu.spr.fetch_row = (ppu.scanline & 0xFF).wrapping_sub(ppu.oam[(92 - done) * 4] as u16);
+    ppu.spr.fetch_tile = ppu.spr.secondary_oam[open];
+    ppu.oam_addr = ((96 - done) * 4) as u8;
+}
+
+/// Dots 2 to 256 of the line before the picture. Needs `settled` and
+/// rendering on.
+pub fn unseen(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks) -> u32 {
+    if ppu.spr.oam2_addr != 0 || ppu.spr.oam2_overflow {
+        return 0;
+    }
+    let v = ppu.v;
+    let b = column(ppu, cart, pages, right(v, 30));
+    let c = column(ppu, cart, pages, right(v, 31));
+    load_columns(ppu, &b, &c);
+    if clocks.mixes {
+        // The first name's address is on the lines since dot 1.
+        clocks::columns(clocks, cart, 0, 1, false);
+        if ppu.ctrl_out & 0x10 != 0 {
+            clocks.see(cart, 3, 0x1000);
+            clocks::columns(clocks, cart, 7, 31, true);
+        }
+    }
+    end_of_columns(ppu, cart, &c);
+    ppu.v = right(v, 32);
+    timing::increment_y(ppu);
+    let first = ppu.spr.secondary_oam[0];
+    ppu.spr.eval_copy_step = 0;
+    ppu.spr.eval_end = false;
+    ppu.spr.oam_read_latch = first;
+    ppu.spr.fetch_row = (ppu.scanline & 0xFF).wrapping_sub(first as u16);
+    ppu.spr.fetch_tile = first;
+    ppu.dot = 257;
+    255
+}
+
+/// Dots 257 to 340: the next line's sprites and its first two columns.
+pub fn fetches(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, t: &timing::RegionTiming, video: &mut Video, draw: bool) -> u32 {
+    if ppu.spr.oam2_addr != 0 || ppu.spr.oam2_overflow || ppu.spr.eval_copy_step != 0 || ppu.spr.counting_reset_pending
+        || draw
+    {
+        return 0;
+    }
+    let unseen = ppu.scanline == t.pre_render_line;
+    let short = unseen && t.odd_frame_skip && ppu.odd_frame && ppu.skips_dot;
+    if short {
+        return 0;
+    }
+    if !unseen {
+        ppu.pixel.color = palette::grey(palette::read_color(&ppu.palette, 0, 0), ppu.pixel.mask);
+        ppu.pixel.out = [0, 0];
+    }
+    ppu.spr.is_zero[0] = ppu.spr.sprite0_in_next;
+    let mut i: usize = 0;
+    let mut highs: u32 = 0;
+    while i < 8 {
+        highs |= fetch_sprite(ppu, cart, pages, i) << i;
+        i += 1;
+    }
+    if clocks.mixes {
+        clocks::sprites(clocks, cart, 0, highs);
+        clocks::columns(clocks, cart, 64, 2, ppu.ctrl_out & 0x10 != 0);
+        clocks.see(cart, 80, 0);
+    }
+    timing::copy_horizontal(ppu);
+    if unseen {
+        timing::copy_vertical(ppu);
+    }
+    let v = ppu.v;
+    let a = column(ppu, cart, pages, v);
+    let b = column(ppu, cart, pages, right(v, 1));
+    load_columns(ppu, &a, &b);
+    ppu.v = right(v, 2);
+    let at = nt_addr(ppu.v);
+    let tile = name(&ppu.ciram, pages, at);
+    ppu.bg.latch_nt = tile;
+    ppu.bus_data = tile;
+    ppu.addr_latch = (at & 0xFF) as u8;
+    ppu.bg.addr_high = (at >> 8) as u8;
+    cart.ppu_addr(at);
+    let first = ppu.spr.secondary_oam[0];
+    ppu.oam_addr = 0;
+    ppu.spr.oam_read_latch = first;
+    ppu.spr.fetch_tile = first;
+    ppu.spr.fetch_row = (ppu.scanline & 0xFF).wrapping_sub(first as u16);
+    ppu.spr.oam2_addr = 0;
+    ppu.spr.oam2_overflow = false;
+    ppu.dot = 0;
+    if unseen {
+        ppu.scanline = 0;
+        ppu.frame = ppu.frame.wrapping_add(1);
+        video.frames = video.frames.wrapping_add(1);
+        ppu.odd_frame = !ppu.odd_frame;
+    } else {
+        ppu.scanline += 1;
+    }
+    84
+}
+
+/// Fetches sprite `i` and gives bit 12 of its patterns' address.
+fn fetch_sprite(ppu: &mut Ppu, cart: &Cart, pages: &Pages, i: usize) -> u32 {
+    let y = ppu.spr.secondary_oam[i * 4];
+    let tile = ppu.spr.secondary_oam[i * 4 + 1];
+    let attr = ppu.spr.secondary_oam[i * 4 + 2] & 0xE3;
+    let x = ppu.spr.secondary_oam[i * 4 + 3];
+    let row = (ppu.scanline & 0xFF).wrapping_sub(y as u16);
+    ppu.spr.attr[i] = attr;
+    ppu.spr.fetch_attr = attr;
+    ppu.spr.x[i] = x;
+    ppu.spr.active[i] = x == 0;
+    let fine = if attr & 0x80 != 0 { row ^ 0xF } else { row };
+    let at = if ppu.ctrl_out & 0x20 != 0 {
+        (((tile & 1) as u16) << 12) | (((tile & 0xFE) as u16) << 4) | ((fine & 8) << 1) | (fine & 7)
+    } else {
+        (if ppu.ctrl_out & 0x08 != 0 { 0x1000 } else { 0 }) | ((tile as u16) << 4) | (fine & 7)
+    };
+    let high = ((at >> 12) & 1) as u32;
+    if row as i32 >= height(ppu.ctrl_out) {
+        ppu.spr.pat_lo[i] = 0;
+        ppu.spr.pat_hi[i] = 0;
+        return high;
+    }
+    let lo = pattern(cart, pages, at);
+    let hi = pattern(cart, pages, at | 8);
+    let turned = attr & 0x40 != 0;
+    ppu.spr.pat_lo[i] = if turned { reversed(lo) } else { lo };
+    ppu.spr.pat_hi[i] = if turned { reversed(hi) } else { hi };
+    high
+}
+
+fn reversed(b: u8) -> u8 {
+    let c = (b >> 4) | (b << 4);
+    let d = ((c >> 2) & 0x33) | ((c & 0x33) << 2);
+    ((d >> 1) & 0x55) | ((d & 0x55) << 1)
+}
