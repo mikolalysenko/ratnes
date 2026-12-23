@@ -75,7 +75,9 @@ liftcheck:
 # in bazel-bin. Tests that need fetched test ROMs (tools/fetch-test-roms.sh)
 # look in RATNES_ROMS and skip without it, unless RATNES_REQUIRE_ROMS is set.
 # BLARGG=apu_test,cpu_reset limits the test ROMs to those suites, and
-# TESTFLAGS='-k test_ppu' limits the tests, for a quick check of one part.
+# TESTFLAGS='-k test_ppu' limits the tests, for a quick check of one part. The
+# tests run in several processes: TESTFLAGS='-j 1' has them run one by one, and
+# -v prints each one's result (tools/test_parallel.py).
 RATNES ?= $(abspath $(OUT))/ratnes-dev
 CPUCHECK ?= $(abspath $(OUT))/cpucheck
 CARTCHECK ?= $(abspath $(OUT))/cartcheck
@@ -88,7 +90,7 @@ test: dev cpucheck cartcheck ppucheck apucheck statecheck liftcheck
 		PPUCHECK=$(PPUCHECK) APUCHECK=$(APUCHECK) STATECHECK=$(STATECHECK) \
 		LIFTCHECK=$(LIFTCHECK) \
 		RATNES_BLARGG_ONLY=$(BLARGG) \
-		python3 -B -m unittest discover -s tests $(TESTFLAGS)
+		python3 -B tools/test_parallel.py $(TESTFLAGS)
 
 # Runs every test ROM (or, with BLARGG=suite,suite, only those suites) and
 # leaves the outcomes in $(OUT)/expected, from where tools/matrix.sh copies
