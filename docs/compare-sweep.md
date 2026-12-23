@@ -208,9 +208,12 @@ Section 0.2 had one).
 3. **`--mesen-start DOT/CYCLES[/BITS/TIMER]` or `ratnes`** sets Mesen's PPU dot and CPU cycle count
    once, at the first reset-vector instruction (`19/8` = the start that matched ratnes's default
    power-on instruction for instruction on *Super Mario Bros.*; Mesen's own is `25/7`), and with
-   four numbers the DMC's bits left and timer too. `ratnes` is `19/8/8/1016`; in the tables below,
+   four numbers the DMC's bits left and timer too. `ratnes` is `24/8/8/1016` now and was `19/8/8/1016`; in the tables below,
    made before D1 was explained, it was `19/8`. It is a measured correspondence, not a hardware
-   value.
+   value. **ratnes's start has moved twice since this section was measured**: the picture starts six
+   dots further on (`25/8`), and reads of `$2002` look one dot sooner (`24/8`). What this file
+   calls `power-on.dot-offset 0` is `dot-offset 1` in ratnes today, 1 is 2, and 2 is 0 with the
+   other `power-on.get-first`.
 4. **Strict *Super Mario Bros.* end** (`compare_multi.check_smb_ending`, `published.py`): the
    three-byte clock end of [optimality.md](optimality.md) (mode, world and level in one sample); the
    old mode-and-world pair is reported separately as `smb_end_pair` / `legacy_pair`.
