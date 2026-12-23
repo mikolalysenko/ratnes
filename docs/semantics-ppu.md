@@ -505,6 +505,8 @@ is **not** changed here (Dendy line `291` is #27, tracked separately).
 
 ## NTSC specification review (`sem-ppu5`)
 
+*Record of an earlier state: where it differs from [The chip's own dots](#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks), that section holds (issue #42).*
+
 Follow-up from the NTSC review (`report-review-ppu.md`, issue #30). Finding **1.1** (slot 7 / 8th
 sprite on a line) was already fixed on `main` (`3dba8949`).
 
@@ -1036,6 +1038,8 @@ through `PowerOn` (using `Ppu::power_on_with_flags` from
 
 ## PPU review follow-up (`ppu8`, issue #30)
 
+*Record of an earlier state: where it differs from [The chip's own dots](#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks), that section holds (issue #42).*
+
 Status of each item from issue #30 reviewed and addressed in `crates/ppu` (excluding
 findings 3, 10, and NTSC line 241 dot 1):
 
@@ -1086,6 +1090,8 @@ findings 3, 10, and NTSC line 241 dot 1):
      `UNPINNED` in `crates/ppu/src/registers.rt` (hardware delay is 1–1.5 alignment-dependent dots).
 
 ## PPUMASK delay and left-column clipping (`mask30`, issue #30 task 2)
+
+*Record of an earlier state: where it differs from [The chip's own dots](#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks), that section holds (issue #42). The delay is no longer a constant but follows from the position of the clocks.*
 
 Read-only investigation of `MASK_RENDER_DELAY_DOTS` (`crates/ppu/src/lib.rt:66`, marked
 `UNPINNED`) and left-column clipping (`$2001` bits 1–2) at `out_pipe` exit, without changing
@@ -1208,6 +1214,8 @@ Moving `$2001` bits 1–2 gating from `background::sample_pixel` / `sprites::sam
 
 ## PPU review audit & completion (`ppu30`, issue #30)
 
+*Record of an earlier state: where it differs from [The chip's own dots](#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks), that section holds (issue #42).*
+
 Verified every finding of issue #30 against the NESdev wiki and added `tests/test_ppu30.py`
 pinning Items 1, 9, 8, 6, 12, and 5 (plus supplementary checks for already-fixed Findings 4, 7,
 and 13):
@@ -1245,6 +1253,8 @@ and 13):
   flags), and 11 (`MASK_RENDER_DELAY_DOTS` and live-mask clipping/sprite-0 hit).
 
 ## PPUCTRL dot-257 bit-0 race & PPUDATA write conflict (`ppurace`)
+
+*Record of an earlier state: where it differs from [The chip's own dots](#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks), that section holds (issue #42). The constants named here are gone; `access_wait` took their place.*
 
 1. **PPUCTRL (`$2000`) bit-0 race at dot 257**
    ([PPU_registers#Bit_0_race_condition](https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition),
@@ -1287,4 +1297,184 @@ and 13):
      `Sprites.antt`, `Registers.antt`, `StateCodec.antt`, `Range.antt`, `Facts.antt`, and
      `proofs/{Lib,StateCodec,Theorems}.antt`. Tested by `tests/test_ppudata_write_conflict.py`.
 
-@@EDGE@@
+## The chip's own dots: register effects in all four positions of the clocks
+
+The CPU's clock is the crystal divided by 12 and the PPU's the crystal divided by 4, and a console
+wakes with either divider at any count
+([PPU_frame_timing](https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment)). So an
+access by the CPU can end in any quarter of a dot, and what a register does while the PPU renders
+depends on which. `Moment` (`crates/ppu/src/registers.rt`) says where the access falls, and
+`clock::moment` (`crates/nes/src/clock.rt`) works it out from the console's own clocks: from the
+region's dividers and `ppu_wait`. No theorem assumes a position, and none is fixed in the code.
+
+**Source.** The transistor netlists of the 2A03 and the 2C02 behind
+[Visual 2C02](https://www.nesdev.org/wiki/Visual_2C02), run together at switch level with a memory
+on the PPU's bus. It is a simulation of one revision of each chip and not a measurement of a
+console; analog effects are outside it. Records of consoles come first where there are any: with these
+rules ratnes passes AccuracyCoin, prints for blargg's `dmc_dma_during_read4` in each position one of
+the results that its readmes list, and has the values that the readme of
+[NES-INC2007Alignment](https://github.com/100thCoin/NES-INC2007Alignment) gives for each. The
+netlists are not in this repository. PAL consoles and the Dendy have no published netlist, so the same rules there are
+UNPINNED.
+
+The four positions, by the numbers of `tests/test_clock_edges.py`:
+
+| Position | `alignment`, dot offset, get first | M2 rises | M2 falls |
+| --- | --- | --- | --- |
+| 0 | 0, 0, no | 1/4 into a dot | 1/8 into a dot |
+| 1 | 3, 0, no | 1/2 | 3/8 |
+| 2 | 2, 2, yes | 3/4 | 5/8 |
+| 3 | 1, 1, yes | as a dot starts | 7/8 |
+
+An access ends when M2 falls. Below, *h* is the dot in which that happens, and a fall is *early* in
+the first half of a dot (positions 0 and 1) and *late* in the second (positions 2 and 3).
+
+### Rules
+
+1. **`$2001`.** Rendering is on or off from the first dot that begins after the fall
+   (`mask_wait`). When it goes off early, a step of `v` that is due in *h* still happens, but
+   carries as it does with rendering off (`background::stops_early`). The copy of dot 257 is
+   decided one dot ahead, and those of dots 280 to 304 in the middle of each dot (`reload_v`).
+2. **`$2006`, second write.** `v` takes `t` in the first dot that begins after the fall
+   (`v_copy_delay`). If that dot steps `v` as well, both get the bits that are set in both
+   (`land_address`;
+   [PPU_glitches](https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts)).
+3. **`$2007`.** The PPU's own access comes in the third dot after the first one whose middle comes
+   after the fall (`access_wait`). It raises ALE two dots earlier. If rendering reads in that dot,
+   the octal latch takes the byte that comes in as the low half of the address, and what rendering
+   gets is the byte there (`read_under_access`). A write drives /WR over the end of one dot and the start of the
+   next, and stores at the addresses that the bus has then. With `v` in the palette's range the
+   palette is neither read nor written while the PPU renders.
+4. **`$2007` twice in neighbouring cycles**, as in `INC $2007` or an indexed read. In position 1
+   the second is lost. In the others both count; the first of two reads, or of two writes, ends one
+   dot earlier than it would alone, and a read followed by a write keep their times
+   (`begin_access`). Outside rendering `second_byte` and `write_again` say what the second returns
+   and stores.
+5. **`$2004`, read.** It returns what OAM showed in the last dot that ended before the fall
+   (`rendering_byte`). On the pre-render line that is `$FF` in dots 1 to 64, with nothing written,
+   and then a byte of secondary OAM.
+6. **`$2003`.** OAMADDR follows the data bus for as long as M2 is high: first the byte that was on
+   the bus before, then the CPU's (`write_oam_addr`). A write whose M2 falls early in an odd dot of
+   evaluation is lost. On the 2C02G each change of OAMADDR with a row open copies that row over the
+   next (`spoil_rows`). `SpriteState::addr_copies` turns that on, and it is off by default
+   ([nondeterminism.md](nondeterminism.md)).
+7. **Sprite evaluation stopped by `$2001`** (`eval_last`): see the next section.
+8. **Rows of OAM copied by `$2001`** (`switch_step`). OAM is read at OAMADDR with rendering off and
+   mostly at secondary OAM's address with it on. A late fall changes the row while the old one is
+   open, and the old row is then written over the new one
+   ([Errata](https://www.nesdev.org/wiki/Errata#Video)). An early fall copies nothing. Dot 0 of the
+   pre-render line copies the row at OAMADDR in every position (`oam_prerender_copy`).
+9. **Empty sprite slots** fetch the row `line - Y` modulo 8, or modulo 16 for tall sprites, and not
+   row 0 (`latch_row`).
+10. **The bus around the picture.** Dot 0 of a visible line puts out the pattern address of the tile
+    that the fetch of dots 337 and 338 named, and reads nothing; the last unused fetch does not load
+    the tile latch
+    ([PPU_rendering](https://www.nesdev.org/wiki/PPU_rendering#Cycle_0)). Dot 0 of the pre-render
+    line still shows `v`. Dot 0 of line 240 puts out a pattern address like any line of the picture,
+    and from dot 1 on the bus shows `v`. Bit 12 of `v` belongs to the scroll, so A12 can rise there
+    and clock an MMC3 once more (`test_end_of_picture_drives_v_to_mmc3_a12`).
+11. **The octal latch** on the board is loaded by ALE alone, so an access to `$2007` loads it and a
+    write to `$2006` does not.
+12. **The odd frame's missing dot** is decided by whether rendering is on at the end of dot 339 of
+    the pre-render line.
+
+### How well the two machines agree
+
+Random programs of 18 kinds were run on both. A program switches rendering on, accesses the
+registers of its kind about twenty times at random distances with random values, switches rendering
+off, and reads `$2007` four times, which shows `v`, the buffer and the memory there, and `$2002`.
+Those that write `$2003` or only switch rendering read all of OAM as well. There are 32 programs of
+each kind. The table counts the bytes in which ratnes differs from the simulation, over all of them,
+with a memory that answers in 140 ns.
+
+| Accesses | Bytes in each position | Differ: 0 | 1 | 2 | 3 |
+| --- | --- | --- | --- | --- | --- |
+| `$2007` read | 800 | 0 | 0 | 0 | 0 |
+| `$2007` written | 160 | 0 | 0 | 0 | 0 |
+| `$2007` twice in neighbouring cycles | 318 | 0 | 2 | 0 | 0 |
+| `$2004` read | 800 | 0 | 0 | 0 | 0 |
+| `$2006` | 160 | 5 | 0 | 0 | 0 |
+| `$2005` | 160 | 0 | 0 | 0 | 0 |
+| `$2000` | 160 | 0 | 0 | 0 | 0 |
+| `$2002` read | 800 | 0 | 0 | 0 | 0 |
+| `$2001` | 160 | 0 | 0 | 0 | 0 |
+| `$2001`, further apart, and OAM | 8,352 | 10 | 27 | 0 | 0 |
+| `$2006` and `$2007` reads | 496 | 0 | 4 | 0 | 0 |
+| `$2001` and `$2007` reads | 494 | 11 | 8 | 0 | 0 |
+| `$2001` and `$2004` reads | 458 | 0 | 0 | 0 | 0 |
+| `$2003` twice in the vertical blank | 8,352 | 0 | 0 | 0 | 0 |
+| `$2003` twice while rendering | 8,352 | 0 | 256 | 256 | 0 |
+| `$2003` | 8,352 | 507 | 562 | 541 | 9 |
+| `$2001`, `$2003` and `$2004` reads | 8,575 | 7 | 5 | 39 | 7 |
+| all but `$2003` | 425 | 10 | 5 | 8 | 11 |
+
+`tests/test_clock_edges.py` runs 90 of the programs on which the two agree in all four positions:
+the first six of each of 15 kinds. The programs that differ are counted here, not hidden there.
+
+### Known differences
+
+What is known about the values that differ, and what is not modelled:
+
+- **A race on the carry of coarse X.** When rendering goes on or off just as coarse X overflows, the
+  carry and its complement are both high for a moment, and the nametable or coarse Y bit may flip.
+  These are all the differences of the kinds "`$2001` and `$2007` reads" and "`$2001`, further apart, and OAM".
+- **Rendering switched on in dots 5 to 8 of a tile, early:** the chip's address multiplexer pulls
+  some bits of `v` low.
+- **`$2003` while rendering,** alone and in mixtures with `$2001`. Eight programs of the kind "`$2003`"
+  differ, some in a few bytes and some in all of OAM, and so does one of those that write it twice.
+  They are not explained yet. (The one byte that nine programs of the first kind have different in
+  every position comes from the way in which the harness reads OAM back.)
+- **`$2006` in position 0:** two programs, not explained yet.
+- **Rows that `$2003` copies outside rendering** (`--oam-addr-copies on`). The simulation agrees in
+  the kind "`$2003` twice in the vertical blank", but blargg's `oam_read` shows more damage in
+  positions 0 and 1 than its author's console did ([nondeterminism.md](nondeterminism.md)).
+- **`INC $2007` while rendering in position 1:** the second write is lost, but in 2 of 32 dots tried
+  it leaves one more byte in the nametables.
+- **An access to `$2007` that starts in the vertical blank and ends on the pre-render line.**
+- **The picture's own byte** in the dot in which the first of two writes stores.
+- **`$2002`'s low bits** right after a write of 0 to `$2001`, which the chip's I/O latch may still
+  be changing.
+- **A faster memory.** With one that answers within half a dot (93 ns) some bytes read under a
+  raised ALE are different ones, and so is sometimes the byte that the second of two reads in
+  neighbouring cycles returns.
+- **`$2006` and `$2007` outside rendering** act at the access itself, and not one to three dots
+  later. Only the cartridge can see that.
+- **Accesses act at one instant of the CPU's cycle** (`read_at` and `write_at` of `TimingSpec`). On
+  the chip `t` and OAMADDR follow the data bus from M2's rise, and the cartridge's registers change
+  at its fall. In position 1 the first write to `$2006` can therefore reach `t` one dot too late for
+  the copy of dot 257.
+
+## Rendering turned off in the middle of sprite evaluation
+
+A write to `$2001` that clears both enable bits during dots 65 to 256 of a visible line stops
+sprite evaluation and leaves OAMADDR somewhere inside OAM, because the reset to 0 of dots 257 to
+320 ([PPU_registers#OAMADDR](https://www.nesdev.org/wiki/PPU_registers#OAMADDR)) no longer
+happens. An OAM DMA started without a write to `$2003` then loads the sprites shifted. The wiki
+says that OAMADDR increments during evaluation
+([PPU_sprite_evaluation](https://www.nesdev.org/wiki/PPU_sprite_evaluation)), but not where a
+write that stops it leaves the counter.
+
+The source is the simulation of the section above. The write was swept in steps of one CPU cycle
+over two lines with every sprite out of range, with a mixture, and with OAMADDR 1, 2 and 3 at the
+start of the line, and OAMADDR was read off the chip's own nodes.
+
+| *h*, the dot in which M2 falls | OAMADDR |
+| --- | --- |
+| even, 66 to 256 | one higher than before the dot. The byte is still judged and stored |
+| odd, 67 to 255, early | the step of the dot before stands, and its low two bits count up as well |
+| odd, 65 to 255, late, and 65 early | the step of the dot before stands |
+| 257 | 0; the first step of the sprite fetches happens |
+
+"Its low two bits count up as well" means that bits 2 to 7 are those the step gives, and bits 0
+and 1 are one more than *before* the step. After a sprite that is out of range (a step of four)
+the counter so stands at the next sprite's second byte; within a sprite being copied (a step of
+one) the pulse changes nothing. `SpriteState::eval_from` holds OAMADDR before the last step for
+this. A sprite that is being copied is copied to its end with rendering off, so the secondary
+address goes on to the next multiple of four, which decides the row that is copied when rendering
+comes back.
+
+- Code: `sprites::eval_last`, `switch_step`, `copy_step`. Specification: `spr_eval_last`,
+  `spr_switch_step`, `spr_copy_step` in `crates/ppu/specs/Sprites.antt`.
+- Test: `tests/test_ppu_eval_stop.py`, which holds the readings, and `tests/test_clock_edges.py`.
+- The game that showed it is *Time Lord*, whose DMA in the middle of a frame starts from such an
+  OAMADDR.
