@@ -1,0 +1,221 @@
+//! The MMC5 over a whole line of the picture.
+//!
+//! The chip follows the picture chip by its reads: three of the same name in
+//! a row start a line, and the count of reads from there says what each one
+//! is for. In an ordinary line all of that comes back to where it was, but
+//! for the line's number and the last extended attribute.
+//! https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+#![dialect(Rust)]
+
+use crate::{Board, Cart};
+use crate::board::mmc5::{Mmc5, VRAM_IN_FRAME, VRAM_IRQ_PENDING, VRAM_RENDERING, VRAM_SPRITE_8X16, set_vram_flag, vram_byte, vram_flag};
+use crate::board::read_chr;
+
+/// The count of reads at the end of the picture's 256 dots, and at the start
+/// of a line.
+const PICTURE_READS: u8 = 138;
+const LINE_READS: u8 = 10;
+
+/// Whether the board follows the picture chip's reads.
+pub fn watches(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Mmc5(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether the split screen is on, whose reads go elsewhere.
+pub fn splits(b: &Mmc5) -> bool {
+    b.split_mode & 0x80 != 0 && b.exram_mode < 2
+}
+
+/// Whether the attributes and banks of the tiles come from the board's RAM.
+pub fn extends(b: &Mmc5) -> bool {
+    b.exram_mode == 1
+}
+
+/// Whether the tiles have the second set of banks while rendering.
+pub fn tiles_second(cart: &Cart) -> bool {
+    vram_byte(&cart.vram, VRAM_SPRITE_8X16) & 1 != 0
+}
+
+fn in_picture(b: &Mmc5, vram: &[u8]) -> bool {
+    vram_flag(vram, VRAM_IN_FRAME) && vram_flag(vram, VRAM_RENDERING) && b.split_pipe == 0 && !splits(b)
+}
+
+/// Whether the board takes the background's reads from here to the end of the
+/// picture's line for ordinary ones.
+pub fn in_columns(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Mmc5(b) => in_picture(b, &cart.vram) && b.shown == 7,
+        _ => true,
+    }
+}
+
+/// Whether the board stands as at the start of a line after an ordinary one.
+/// `name` is the address that the chip read last, and reads next, and `attr`
+/// the one after.
+pub fn at_line(cart: &Cart, name: u16, attr: u16) -> bool {
+    match &cart.board {
+        Board::Mmc5(b) => {
+            in_picture(b, &cart.vram) && b.shown == 7 && b.nt_match_count == 2 && b.last_nt_addr == name && name != attr
+                && !b.counting && b.fetch == LINE_READS && b.background && b.scanline_counter < 239
+                && !(extends(b) && name & 0x3C0 == 0x3C0)
+        }
+        _ => true,
+    }
+}
+
+/// Whether the board stands as at dot 257 of an ordinary line.
+pub fn at_fetches(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Mmc5(b) => {
+            in_picture(b, &cart.vram) && b.shown == 4 && b.nt_match_count == 0 && b.last_nt_addr == 0
+                && b.counting && b.fetch == PICTURE_READS && !b.background
+        }
+        _ => true,
+    }
+}
+
+/// The byte of the board's RAM that goes with the name at `addr`.
+pub fn extra(b: &Mmc5, vram: &[u8], addr: u16) -> u8 {
+    if b.exram_mode >= 2 { 0 } else { vram_byte(vram, (addr & 0x3FF) as usize) }
+}
+
+/// `lines` lines more on the board's counter.
+fn count_lines(b: &mut Mmc5, vram: &mut [u8], lines: u8) {
+    let from = b.scanline_counter;
+    let to = from.wrapping_add(lines);
+    b.scanline_counter = to;
+    if b.irq_scanline > from && b.irq_scanline <= to {
+        set_vram_flag(vram, VRAM_IRQ_PENDING, 1);
+    }
+}
+
+/// The reads of dots 1 to 256, after `at_line`. The last name was at `name`.
+pub fn picture(cart: &mut Cart, name: u16) {
+    if let Board::Mmc5(b) = &mut cart.board {
+        count_lines(b, &mut cart.vram, 1);
+        b.split_reached = b.split_reached || b.split_mode & 0x1F >= 2;
+        b.ext = extra(b, &cart.vram, name);
+        b.shown = 4;
+        b.nt_match_count = 0;
+        b.last_nt_addr = 0;
+        b.counting = true;
+        b.fetch = PICTURE_READS;
+        b.background = false;
+        b.m2_idle = 0;
+    }
+}
+
+fn next_split(line: u8) -> u8 {
+    if line == 239 { 0 } else { line.wrapping_add(1) }
+}
+
+/// The reads of dots 257 to 340, after `at_fetches`. The last name was at
+/// `name`.
+pub fn fetches(cart: &mut Cart, name: u16) {
+    if let Board::Mmc5(b) = &mut cart.board {
+        b.split_line = next_split(b.split_line);
+        end_line(b, &cart.vram, name);
+    }
+}
+
+fn end_line(b: &mut Mmc5, vram: &[u8], name: u16) {
+    b.split_reached = b.split_mode & 0x1F <= 2;
+    b.ext = extra(b, vram, name);
+    b.shown = 7;
+    b.nt_match_count = 2;
+    b.last_nt_addr = name;
+    b.counting = false;
+    b.fetch = LINE_READS;
+    b.background = true;
+    b.m2_idle = 0;
+}
+
+/// How many ordinary lines the board can count from `at_line` on.
+pub fn room(cart: &Cart) -> u32 {
+    match &cart.board {
+        Board::Mmc5(b) => 239 - b.scanline_counter as u32,
+        _ => 1000,
+    }
+}
+
+/// `count` whole lines, after `at_line`. The last name was at `name`.
+pub fn lines(cart: &mut Cart, count: u32, name: u16) {
+    if let Board::Mmc5(b) = &mut cart.board {
+        count_lines(b, &mut cart.vram, count as u8);
+        let mut n: u32 = 0;
+        while n < count {
+            b.split_line = next_split(b.split_line);
+            n += 1;
+        }
+        end_line(b, &cart.vram, name);
+    }
+}
+
+/// A name or attribute that isn't in the console's video memory, read for an
+/// ordinary column.
+pub fn own_name(cart: &Cart, addr: u16) -> u8 {
+    match &cart.board {
+        Board::Mmc5(b) => b.own_byte(&cart.vram, addr, false, false),
+        _ => 0,
+    }
+}
+
+/// The byte that goes with the name at `addr` with extended attributes.
+pub fn attribute(cart: &Cart, addr: u16) -> u8 {
+    match &cart.board {
+        Board::Mmc5(b) => extra(b, &cart.vram, addr),
+        _ => 0,
+    }
+}
+
+/// A tile's pattern with extended attributes.
+pub fn extended(cart: &Cart, extra: u8, addr: u16) -> u8 {
+    match &cart.board {
+        Board::Mmc5(b) => {
+            let bank = (b.chr_hi as usize * 64 + (extra & 0x3F) as usize) * 4 + ((addr >> 10) & 3) as usize;
+            read_chr(&cart.rom.chr, &cart.chr_ram, 1024, bank, addr)
+        }
+        _ => 0,
+    }
+}
+
+/// The board's part of `n` processor cycles without a read of the picture
+/// chip.
+pub fn idle(b: &mut Mmc5, vram: &mut [u8], n: u32) {
+    if n == 0 {
+        return;
+    }
+    let before = b.m2_idle as u32 + n - 1;
+    b.m2_idle = if before > 3 { 3 } else { before as u8 };
+    b.cpu_clock(vram);
+}
+
+/// Whether the board holds its interrupt line, as far as the lines go.
+pub fn holds(b: &Mmc5, vram: &[u8]) -> bool {
+    vram_flag(vram, VRAM_IRQ_PENDING)
+}
+
+/// Whether the board has seen the picture's first line.
+pub fn in_frame(vram: &[u8]) -> bool {
+    vram_flag(vram, VRAM_IN_FRAME)
+}
+
+/// Whether an access of the program has to do with how far the picture is.
+pub fn concerns(cart: &Cart, addr: u16, write: bool) -> bool {
+    if !watches(cart) || addr < 0x2000 {
+        return false;
+    }
+    if write {
+        return addr < 0x4000 || addr == 0x4014 || addr >= 0x5000 && addr < 0x6000 && !programs(addr);
+    }
+    addr == 0x5204 || addr >= 0x5C00 && addr < 0x6000 || addr == 0xFFFA || addr == 0xFFFB
+}
+
+/// Registers of the program's banks, the multiplier and the sound.
+pub fn programs(addr: u16) -> bool {
+    addr < 0x5100 && addr >= 0x5000 || addr == 0x5100 || addr == 0x5102 || addr == 0x5103 || addr >= 0x5113 && addr <= 0x5117
+        || addr == 0x5205 || addr == 0x5206
+}

@@ -44,8 +44,10 @@ pub fn name(ppu: &Ppu, cart: &Cart, pages: &Pages, addr: u16) -> u8 {
 }
 
 fn stored(cart: &Cart, pages: &Pages, page: u32, addr: u16) -> u8 {
-    let at = page as usize + (addr & 0x3FF) as usize;
-    if pages.chr_ram { cart.chr_ram[at] } else { cart.rom.chr[at] }
+    if pages.watched {
+        return cart::watch::own_name(cart, addr);
+    }
+    stored_chr(cart, pages, page, addr)
 }
 
 /// A pattern on a board with two banks for each half, or with a page in the
@@ -60,6 +62,20 @@ fn odd_pattern(ppu: &Ppu, cart: &Cart, pages: &Pages, addr: u16) -> u8 {
         return ppu.ciram[(page as usize + (addr & 0x3FF) as usize) & 0x7FF];
     }
     stored(cart, pages, page, addr)
+}
+
+/// A sprite's pattern.
+#[inline(always)]
+pub fn sprite_pattern(ppu: &Ppu, cart: &Cart, pages: &Pages, addr: u16) -> u8 {
+    if pages.sprites == 0 {
+        return pattern(ppu, cart, pages, addr);
+    }
+    stored_chr(cart, pages, pages.chr[((addr >> 10) & 7) as usize + 8], addr)
+}
+
+fn stored_chr(cart: &Cart, pages: &Pages, page: u32, addr: u16) -> u8 {
+    let at = page as usize + (addr & 0x3FF) as usize;
+    if pages.chr_ram { cart.chr_ram[at] } else { cart.rom.chr[at] }
 }
 
 /// The board sees the reads of `count` columns from `v` on, as far as they
@@ -86,8 +102,53 @@ pub fn right(v: u16, k: u16) -> u16 {
     (v & 0x7BE0) | (across & 0x1F) | ((across & 0x20) << 5)
 }
 
+/// The same for a tile that has its attributes and bank on the board.
+fn extended_column(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16) -> Column {
+    let tile = name(ppu, cart, pages, nt_addr(v));
+    let more = cart::watch::attribute(cart, nt_addr(v));
+    let table: u16 = if ppu.ctrl_out & 0x10 != 0 { 0x1000 } else { 0 };
+    let at = table | ((tile as u16) << 4) | ((v >> 12) & 7);
+    Column {
+        name: tile,
+        attr: (more >> 6) * 0x55,
+        lo: cart::watch::extended(cart, more, at),
+        hi: cart::watch::extended(cart, more, at | 8),
+        pal: more >> 6,
+        at: at | 8,
+    }
+}
+
+/// The reads of a column one by one, for a board that follows them. The
+/// first comes in the next dot but one.
+pub fn read_column(ppu: &Ppu, cart: &mut Cart, clocks: &mut Clocks, v: u16) -> Column {
+    let tile = read(ppu, cart, clocks, 1, nt_addr(v));
+    let attr = read(ppu, cart, clocks, 3, at_addr(v));
+    let table: u16 = if ppu.ctrl_out & 0x10 != 0 { 0x1000 } else { 0 };
+    let at = table | ((tile as u16) << 4) | ((v >> 12) & 7);
+    let lo = read(ppu, cart, clocks, 5, at);
+    let hi = read(ppu, cart, clocks, 7, at | 8);
+    Column { name: tile, attr, lo, hi, pal: (attr >> (((v >> 4) & 4) | (v & 2))) & 3, at: at | 8 }
+}
+
+/// A read that the board follows, in dot `ahead` from here.
+pub fn read(ppu: &Ppu, cart: &mut Cart, clocks: &mut Clocks, ahead: u32, addr: u16) -> u8 {
+    if clocks.mixes {
+        clocks.reach(cart, ahead);
+    }
+    cart.ppu_read(addr, &ppu.ciram)
+}
+
+/// Whether a board that follows the reads stands at the start of an ordinary
+/// line.
+pub fn watched_start(ppu: &Ppu, cart: &Cart, pages: &Pages) -> bool {
+    pages.steady && cart::watch::at_line(cart, nt_addr(ppu.v), at_addr(ppu.v))
+}
+
 #[inline(always)]
 pub fn column(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16) -> Column {
+    if pages.extended {
+        return extended_column(ppu, cart, pages, v);
+    }
     let tile = name(ppu, cart, pages, nt_addr(v));
     let attr = name(ppu, cart, pages, at_addr(v));
     let table: u16 = if ppu.ctrl_out & 0x10 != 0 { 0x1000 } else { 0 };
@@ -219,7 +280,7 @@ fn mix(back: u8, sprite: u8) -> u8 {
 
 /// Dots 0 to 256 of a visible line. Needs `settled` and rendering on.
 pub fn picture(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, video: &mut Video, draw: bool) -> u32 {
-    if draw || !at_start(ppu) || pages.latched && ppu.spr.is_zero[0] {
+    if draw || !at_start(ppu) || pages.latched && ppu.spr.is_zero[0] || pages.watched && !watched_start(ppu, cart, pages) {
         return 0;
     }
     let found = evaluate(ppu);
@@ -248,9 +309,13 @@ pub fn picture(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clock
     ppu.pixel.attr_hi = (spread(a.pal >> 1, b.pal >> 1) >> 1) as u8;
     load_columns(ppu, &b, &c);
     let high = ppu.ctrl_out & 0x10 != 0;
-    if clocks.mixes {
+    if clocks.rises {
         clocks.see(cart, 0, if high { 0x1000 } else { 0 });
         clocks::columns(clocks, cart, 1, 32, high);
+    }
+    if pages.watched {
+        clocks.pass(256);
+        cart::watch::picture(cart, nt_addr(right(v, 31)));
     }
     end_of_columns(ppu, cart, pages, &c);
     ppu.v = right(v, 32);
@@ -287,22 +352,31 @@ pub fn push_column(ppu: &mut Ppu, c: &Column) {
 /// its own registers. In the first, the low half of the name's address is
 /// from before `v` went back.
 pub fn end_of_sprite(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, i: usize) {
-    let y = ppu.spr.secondary_oam[i * 4];
-    let tile = ppu.spr.secondary_oam[i * 4 + 1];
     let at = nt_addr(ppu.v);
     let low = if i == 0 { ppu.addr_latch as u16 } else { at & 0xFF };
-    ppu.bg.latch_nt = name(ppu, cart, pages, (at & 0x3F00) | low);
+    let first = name(ppu, cart, pages, (at & 0x3F00) | low);
+    let addr = end_of_reads(ppu, i, first, 0);
+    ppu.bus_data = pattern(ppu, cart, pages, addr);
+    cart.ppu_addr(addr);
+    if pages.latched {
+        cart::pages::after_read(cart, addr);
+    }
+}
+
+/// The part of that which leaves the board alone, with the first and the last
+/// byte read. Gives the last address.
+pub fn end_of_reads(ppu: &mut Ppu, i: usize, first: u8, last: u8) -> u16 {
+    let y = ppu.spr.secondary_oam[i * 4];
+    let tile = ppu.spr.secondary_oam[i * 4 + 1];
+    ppu.bg.latch_nt = first;
     ppu.spr.fetch_row = (ppu.scanline & 0xFF).wrapping_sub(y as u16);
     ppu.spr.fetch_tile = tile;
     ppu.spr.oam_read_latch = ppu.spr.secondary_oam[i * 4 + 3];
     let addr = sprites::pattern_addr(ppu) + 8;
     ppu.addr_latch = (addr & 0xFF) as u8;
     ppu.bg.addr_high = ((addr & 0x3FFF) >> 8) as u8;
-    ppu.bus_data = pattern(ppu, cart, pages, addr);
-    cart.ppu_addr(addr);
-    if pages.latched {
-        cart::pages::after_read(cart, addr);
-    }
+    ppu.bus_data = last;
+    addr
 }
 
 /// What the last column's reads leave on the chip's buses.
@@ -436,7 +510,7 @@ fn end_evaluation(ppu: &mut Ppu, found: &Found) {
 /// Dots 2 to 256 of the line before the picture. Needs `settled` and
 /// rendering on.
 pub fn unseen(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks) -> u32 {
-    if ppu.spr.oam2_addr != 0 || ppu.spr.oam2_overflow {
+    if ppu.spr.oam2_addr != 0 || ppu.spr.oam2_overflow || pages.watched {
         return 0;
     }
     let v = ppu.v;
@@ -445,7 +519,7 @@ pub fn unseen(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks
     pass(ppu, cart, pages, right(v, 30), 1);
     let c = column(ppu, cart, pages, right(v, 31));
     load_columns(ppu, &b, &c);
-    if clocks.mixes {
+    if clocks.rises {
         // The first name's address is on the lines since dot 1.
         clocks::columns(clocks, cart, 0, 1, false);
         if ppu.ctrl_out & 0x10 != 0 {
@@ -469,7 +543,7 @@ pub fn unseen(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks
 /// Dots 257 to 340: the next line's sprites and its first two columns.
 pub fn fetches(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, t: &timing::RegionTiming, video: &mut Video, draw: bool) -> u32 {
     if ppu.spr.oam2_addr != 0 || ppu.spr.oam2_overflow || ppu.spr.eval_copy_step != 0 || ppu.spr.counting_reset_pending
-        || draw
+        || draw || pages.watched && !(pages.steady && cart::watch::at_fetches(cart))
     {
         return 0;
     }
@@ -486,7 +560,14 @@ pub fn fetches(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clock
     let mut i: usize = 0;
     let mut highs: u32 = 0;
     while i < 8 {
-        let at = fetch_sprite(ppu, cart, pages, i);
+        let at = fetch_sprite(ppu, i);
+        if on_line(ppu, i) {
+            let lo = sprite_pattern(ppu, cart, pages, at);
+            let hi = sprite_pattern(ppu, cart, pages, at | 8);
+            put_pattern(ppu, i, lo, hi);
+        } else {
+            put_pattern(ppu, i, 0, 0);
+        }
         highs |= ((at >> 12) as u32) << i;
         if pages.latched {
             cart::pages::after_read(cart, at | 8);
@@ -494,7 +575,7 @@ pub fn fetches(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clock
         ppu.spr.active[i] = ppu.spr.x[i] == 0;
         i += 1;
     }
-    if clocks.mixes {
+    if clocks.rises {
         clocks::sprites(clocks, cart, 0, highs);
         clocks::columns(clocks, cart, 64, 2, ppu.ctrl_out & 0x10 != 0);
         clocks.see(cart, 80, 0);
@@ -517,6 +598,10 @@ pub fn fetches(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clock
     ppu.addr_latch = (at & 0xFF) as u8;
     ppu.bg.addr_high = (at >> 8) as u8;
     cart.ppu_addr(at);
+    if pages.watched {
+        clocks.pass(83);
+        cart::watch::fetches(cart, at);
+    }
     let first = ppu.spr.secondary_oam[0];
     ppu.oam_addr = 0;
     ppu.spr.oam_read_latch = first;
@@ -536,8 +621,9 @@ pub fn fetches(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clock
     84
 }
 
-/// Fetches sprite `i` and gives its patterns' address.
-pub fn fetch_sprite(ppu: &mut Ppu, cart: &Cart, pages: &Pages, i: usize) -> u16 {
+/// Takes sprite `i` from the second memory and gives its patterns' address.
+#[inline(always)]
+pub fn fetch_sprite(ppu: &mut Ppu, i: usize) -> u16 {
     let y = ppu.spr.secondary_oam[i * 4];
     let tile = ppu.spr.secondary_oam[i * 4 + 1];
     let attr = ppu.spr.secondary_oam[i * 4 + 2] & 0xE3;
@@ -552,17 +638,23 @@ pub fn fetch_sprite(ppu: &mut Ppu, cart: &Cart, pages: &Pages, i: usize) -> u16 
     } else {
         (if ppu.ctrl_out & 0x08 != 0 { 0x1000 } else { 0 }) | ((tile as u16) << 4) | (fine & 7)
     };
-    if row as i32 >= height(ppu.ctrl_out) {
-        ppu.spr.pat_lo[i] = 0;
-        ppu.spr.pat_hi[i] = 0;
-        return at;
-    }
-    let lo = pattern(ppu, cart, pages, at);
-    let hi = pattern(ppu, cart, pages, at | 8);
-    let turned = attr & 0x40 != 0;
+    at
+}
+
+/// Whether sprite `i` of the second memory is on this line, and not only a
+/// fetch without use.
+#[inline(always)]
+pub fn on_line(ppu: &Ppu, i: usize) -> bool {
+    let row = (ppu.scanline & 0xFF).wrapping_sub(ppu.spr.secondary_oam[i * 4] as u16);
+    (row as i32) < height(ppu.ctrl_out)
+}
+
+/// Puts sprite `i`'s patterns into its registers.
+#[inline(always)]
+pub fn put_pattern(ppu: &mut Ppu, i: usize, lo: u8, hi: u8) {
+    let turned = ppu.spr.fetch_attr & 0x40 != 0;
     ppu.spr.pat_lo[i] = if turned { reversed(lo) } else { lo };
     ppu.spr.pat_hi[i] = if turned { reversed(hi) } else { hi };
-    at
 }
 
 fn reversed(b: u8) -> u8 {
