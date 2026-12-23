@@ -15,6 +15,10 @@ dot_offset and alignment (where the clocks stand at power-on; on PAL Mesen's pla
 reset_point, reset_half (0 or 1: which half of an APU cycle a reset falls in) and reset_dot_offset
 (which dot of a CPU cycle the PPU restarts at). Mesen 2.1.1 restarts both clocks from the same place
 at every reset, wherever they stood: beside its traces that is reset_dot_offset 1 and reset_half 0.
+early_input true gives the machine a frame's input from the CPU cycle on that contains dot 0 of line
+241, where Mesen takes it (its setting InputScanline), and not from the cycle after the frame's end:
+*Dragon Warrior IV* ends the controllers' strobe between the two. No console knows this moment: a
+player's hands do not follow the PPU.
 One JSON line comes out for each: how many frames were `equal`, `earlier` (equal one cycle before
 the end), equal but for the stack page (`stack`: bytes above the stack pointer are never read),
 and the ranges of frames that `differ`. Nothing is written elsewhere.
@@ -67,15 +71,16 @@ class Machine:
         moved, self.frames = frames != self.frames, frames
         return moved
 
-    def frame(self, pads):
-        """Runs to the end of the frame: RAM one cycle before it, and at it."""
+    def frame(self, pads, after=None):
+        """Runs to the end of the frame: RAM one cycle before it, and at it. With `after`, the
+        cycle that contains dot 0 of line 241 and those after it have that input already."""
         left = ((241 - self.line) % self.lines) * 341 + 1 - self.dot
         if left <= 0:
             left += self.lines * 341
         if self.cycles(max(1, int((left - 1) / self.dots) - 1), pads):
             raise RuntimeError("the frame ended early")
         before = self.ram()
-        while not self.cycles(1, pads):
+        while not self.cycles(1, after if after and (self.line == 241 or self.dot >= 339) else pads):
             before = self.ram()
         return before, self.ram()
 
@@ -138,7 +143,8 @@ def play(task):
                 if f in late or f in whole:
                     before, end = machine.frame_with_reset((fr.pad0, fr.pad1), f in late, run.get("reset_half"))
                 else:
-                    before, end = machine.frame((fr.pad0, fr.pad1))
+                    after = rt._pad_input_for_frame(pad.frames, f + 1, 0) if run.get("early_input") and f + 1 < n else None
+                    before, end = machine.frame((fr.pad0, fr.pad1), after and (after.pad0, after.pad1))
                 at = f * common.RAM_SIZE
                 verdict = judge(before, end, want[at:at + common.RAM_SIZE])
                 count[verdict] += 1
