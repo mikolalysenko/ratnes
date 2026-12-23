@@ -479,10 +479,9 @@ fn write_addr(ppu: &mut Ppu, data: u8, moment: Moment, cart: &mut Cart)
             ppu.v_copy_delay = 0;
             // https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
             // During VBlank and forced blanking, the external PPU address bus
-            // holds `v`, including $3F00-$3FFF (where A12 is high).
-            let bus = ppu.v & 0x3FFF;
-            ppu.addr_latch = (bus & 0xFF) as u8;
-            cart.ppu_addr(bus);
+            // holds `v`, including $3F00-$3FFF (where A12 is high). ALE stays low, so the octal
+            // latch keeps the address of the last access or fetch.
+            cart.ppu_addr(ppu.v & 0x3FFF);
         }
         ppu.w = false;
     }
@@ -621,6 +620,7 @@ fn read_data(ppu: &mut Ppu, moment: Moment, cart: &mut Cart) -> u8
     // Bit 12 stays high on the outside bus for the palette's addresses; `cart.ppu_read` mirrors
     // $3000-$3FFF to CIRAM via `addr & 0x0FFF`.
     let val = cart.ppu_read(addr, &ppu.ciram);
+    ppu.addr_latch = (addr & 0xFF) as u8;
     ppu.read_buffer = val;
     ppu.bus_data = val;
     ppu.ppudata_read_cooldown = super::PPUDATA_READ_COOLDOWN_DOTS;
@@ -654,6 +654,7 @@ fn write_data(ppu: &mut Ppu, data: u8, moment: Moment, cart: &mut Cart)
         ppu.ppudata_read_cooldown = super::PPUDATA_WRITE_COOLDOWN;
     }
     let addr = ppu.v & 0x3FFF;
+    ppu.addr_latch = (addr & 0xFF) as u8;
     store(ppu, addr, data, cart);
     increment_v_after_data_access(ppu, cart);
 }
@@ -681,8 +682,10 @@ fn write_again(ppu: &mut Ppu, data: u8, moment: Moment, cart: &mut Cart)
     let byte = if first >= 0x3F00 { data } else { (first & 0xFF) as u8 };
     store(ppu, first, byte, cart);
     cart.ppu_write((first & 0x3F00) | (data as u16), data, &mut ppu.ciram);
+    ppu.addr_latch = data;
     if !loses_second(moment) {
         let addr = ppu.v & 0x3FFF;
+        ppu.addr_latch = (addr & 0xFF) as u8;
         store(ppu, addr, data, cart);
         increment_v_after_data_access(ppu, cart);
     }
@@ -708,7 +711,9 @@ fn store(ppu: &mut Ppu, addr: u16, data: u8, cart: &mut Cart)
 }
 
 /// One dot of an access to `$2007` that began while the PPU rendered and goes on after rendering
-/// has stopped. The bus shows `v`, so it ends as any access outside rendering does.
+/// has stopped. The bus shows `v`, so it ends as any access outside rendering does, but for the low
+/// half of its address when rendering stopped after the access had raised ALE: that is still the
+/// one of the PPU's last fetch.
 /// https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
 pub fn finish_access(ppu: &mut Ppu, cart: &mut Cart)
     ensures keeps_pos {
@@ -720,8 +725,13 @@ pub fn finish_access(ppu: &mut Ppu, cart: &mut Cart)
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
     ensures sem { (ppu.new, cart.new) ≡ specs.reg_finish_access ppu.old cart.old }
 {
-    let addr = ppu.v & 0x3FFF;
+    let bus = ppu.v & 0x3FFF;
     let wait = ppu.ppudata_read_pending;
+    if background::raises_ale(ppu) {
+        ppu.addr_latch = (bus & 0xFF) as u8;
+    }
+    let addr = (bus & 0x3F00) | (ppu.addr_latch as u16);
+    ppu.bg.addr_high = (bus >> 8) as u8;
     background::step_access(ppu);
     if wait == 1 {
         let val = cart.ppu_read(addr, &ppu.ciram);
@@ -729,13 +739,17 @@ pub fn finish_access(ppu: &mut Ppu, cart: &mut Cart)
         ppu.bus_data = val;
     } else if wait == super::PPUDATA_WRITE_FINISH {
         let data = ppu.io_latch;
-        store(ppu, addr, data, cart);
+        store(ppu, if bus >= 0x3F00 { bus } else { addr }, data, cart);
     } else {
         return;
     }
     increment_v_after_data_access(ppu, cart);
 }
 
+/// Steps `v` by 1 or 32 after an access to `$2007` outside rendering. The new address shows on the
+/// bus, and the octal latch keeps the one of the access.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUCTRL
+/// https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
 fn increment_v_after_data_access(ppu: &mut Ppu, cart: &mut Cart)
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
@@ -746,18 +760,6 @@ fn increment_v_after_data_access(ppu: &mut Ppu, cart: &mut Cart)
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
     ensures sem { (ppu.new, cart.new) ≡ specs.reg_inc_v_after_data ppu.old cart.old }
 {
-    let t = timing::region_timing(ppu.region);
-    let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
-    if in_render_line && ppu.rendering_enabled() {
-        // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
-        // During rendering, $2007 increments both coarse X and Y.
-        timing::increment_x(ppu);
-        timing::increment_y(ppu);
-    } else {
-        ppu.v = ppu.v.wrapping_add(address_step(ppu)) & 0x7FFF;
-        // https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
-        let bus = ppu.v & 0x3FFF;
-        ppu.addr_latch = (bus & 0xFF) as u8;
-        cart.ppu_addr(bus);
-    }
+    ppu.v = ppu.v.wrapping_add(address_step(ppu)) & 0x7FFF;
+    cart.ppu_addr(ppu.v & 0x3FFF);
 }
