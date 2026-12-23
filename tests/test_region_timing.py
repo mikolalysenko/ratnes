@@ -266,8 +266,9 @@ class RegionVblankTimingTests(unittest.TestCase):
         # With rendering off, palette $3F00 = $01 (chromatic blue) is output as backdrop, and writing
         # $2001 = $01 (greyscale) turns the pixels whose colour is read after it to grey ($00).
         # The colour of column x is read in dot x + 3, and greyscale counts until dot x + 4 begins
-        # (docs/semantics-ppu.md). A dot that begins within a master clock after `byte_at` still
-        # shows the byte that was on the bus before (`shown` in crates/ppu/src/registers.rt).
+        # (docs/semantics-ppu.md). A dot that begins one master clock after `byte_at`, or
+        # on PAL one or two, still shows the byte that was on the bus before (`shown` in
+        # crates/ppu/src/registers.rt), which has bit 0 clear here.
         def build_rom(delay_cycles):
             code = bytearray([
                 0x78,             # SEI
@@ -308,11 +309,11 @@ class RegionVblankTimingTests(unittest.TestCase):
             return ines(prg), sta_on_pc
 
         cases = [
-            # (region, delay_cycles, cpu_div, ppu_div, frame_dots, expected_byte_at)
-            ("pal",  18230, 16, 5, 312 * 341, 15),
-            ("ntsc", 13762, 12, 4, 262 * 341, 5),
+            # (region, delay_cycles, cpu_div, ppu_div, frame_dots, expected_byte_at, old byte after it)
+            ("pal",  18230, 16, 5, 312 * 341, 15, 2),
+            ("ntsc", 13762, 12, 4, 262 * 341, 5, 1),
         ]
-        for region, delay, cpu_div, ppu_div, frame_dots, want_byte_at in cases:
+        for region, delay, cpu_div, ppu_div, frame_dots, want_byte_at, old in cases:
             with self.subTest(region=region):
                 rom_bytes, sta_pc = build_rom(delay)
                 rom_path = self._save(f"gray_{region}.nes", rom_bytes)
@@ -330,7 +331,7 @@ class RegionVblankTimingTests(unittest.TestCase):
                 gray_xs = [x for x in range(2, w - 2) if rows[100][x][0] == rows[100][x][1] == rows[100][x][2]]
                 self.assertTrue(gray_xs, f"{region}: no grayscale pixels found on y=100")
                 m_write = cpu_div * (hit["cyc"] + 3) + want_byte_at
-                want_x = ((m_write + 1) // ppu_div) - (3 * frame_dots + 100 * 341 + 4 - RELEASE_LEAD)
+                want_x = ((m_write + old) // ppu_div) - (3 * frame_dots + 100 * 341 + 4 - RELEASE_LEAD)
                 self.assertEqual(
                     gray_xs[0], want_x,
                     f"{region}: grayscale started at x={gray_xs[0]}, expected x={want_x} "

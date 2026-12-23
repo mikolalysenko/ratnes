@@ -4,9 +4,9 @@ from harness import ines
 
 def _emit_exact_delay(code, cycles):
     """Appends 6502 instructions executing exactly `cycles` CPU cycles
-    (for cycles >= 20), guarding every BNE against page crossings.
+    (for cycles >= 2), guarding every BNE against page crossings.
     Clobbers A, X, Y."""
-    assert cycles >= 20, f"delay too small: {cycles}"
+    assert cycles >= 2, f"delay too small: {cycles}"
     rem = cycles
     while rem >= 1050:
         # Ensure the 10-byte nested loop stays inside a single 256-byte page.

@@ -101,20 +101,20 @@ CHIP = {
     },
     "odd": {
         0: {
-            6: {59: 0, 62: 0, 65: 0, 68: 4, 71: 9},
-            7: {60: 0, 63: 0, 66: 0, 69: 5, 72: 12},
+            6: {59: 1, 62: 1, 65: 1, 68: 4, 71: 9},
+            7: {60: 1, 63: 1, 66: 1, 69: 5, 72: 12},
         },
         1: {
-            6: {61: 0, 64: 0, 67: 5, 70: 9, 73: 17},
-            7: {59: 0, 62: 0, 65: 0, 68: 5, 71: 13},
+            6: {61: 1, 64: 1, 67: 6, 70: 9, 73: 17},
+            7: {59: 1, 62: 1, 65: 1, 68: 5, 71: 13},
         },
         2: {
-            6: {59: 0, 62: 0, 65: 0, 68: 5, 71: 13},
-            7: {60: 0, 63: 0, 66: 1, 69: 9, 72: 13},
+            6: {59: 1, 62: 1, 65: 1, 68: 5, 71: 13},
+            7: {60: 1, 63: 1, 66: 2, 69: 9, 72: 13},
         },
         3: {
-            6: {61: 0, 64: 0, 67: 1, 70: 8, 73: 13},
-            7: {59: 0, 62: 0, 65: 0, 68: 4, 71: 9},
+            6: {61: 1, 64: 1, 67: 2, 70: 8, 73: 13},
+            7: {59: 1, 62: 1, 65: 1, 68: 4, 71: 9},
         },
     },
 }
@@ -203,8 +203,8 @@ class RenderingOffDuringEvaluationTests(unittest.TestCase):
             self.fail("no power-on phase puts the write on the dots of the table")
         for (at, h), dots in away.items():
             on_to_off = self.FAR - dots // 3
-            # $2003 is written in dots 321 to 323 of the line before.
-            first = on_to_off - (h + 20) // 3
+            # $2003 is written in dots 323 to 325 of the line before.
+            first = on_to_off - (h + 18) // 3
             rom, _ = _program(layout, on_to_off, first)
             out = self.pipe(rom, alignment, dot_offset, [
                 f"step_cycles {cycles - dots // 3} 00 00", "ppu",
