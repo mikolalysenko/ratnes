@@ -16,7 +16,7 @@ from fractions import Fraction
 
 from harness import RATNES, ines, ratnes
 from test_host import make_rnm
-from test_pin_clock import _build_rom, _emit_exact_delay, _parse_peeks
+from exact_delay import _build_rom, _emit_exact_delay, _parse_peeks
 from test_timing import build_counter_rom
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -642,10 +642,10 @@ class SpeedrunReceipt(Speedrun):
         self.assertIn("file", receipt["reasons"][0]["text"])
 
 
-# The CPU cycle on which a read of $2002 suppresses the first vblank flag if the PPU powers on
+# The CPU cycle on which a read of $2002 suppresses the second vblank flag if the PPU powers on
 # two dots ahead at alignment 0, and sees nothing amiss if it is 0 dots or 1 dot ahead
 # (tests/test_power_on_phase.py).
-RACE_CYCLE = 27392
+RACE_CYCLE = 57173
 
 
 def race_rom():
@@ -715,11 +715,11 @@ class SpeedrunPhases(Speedrun):
         self.assertEqual((code, report["count"]["reached"]), (0, 26))
         for row in report["states"][:24]:
             flagged = self.flag(row["alignment"], row["dot_offset"], row["get_first"])
-            self.assertEqual(row["frames"], 2 if flagged else 4, row)
-        slow = sum(row["frames"] == 4 for row in report["states"])
+            self.assertEqual(row["frames"], 3 if flagged else 5, row)
+        slow = sum(row["frames"] == 5 for row in report["states"])
         self.assertGreaterEqual(slow, 2)
         _, out, _ = self.tool("phases", self.game, self.movie(self.frames), "--category", category)
-        self.assertIn("  in 2 frames: %d states\n  in 4 frames: %d states\n" % (26 - slow, slow), out)
+        self.assertIn("  in 3 frames: %d states\n  in 5 frames: %d states\n" % (26 - slow, slow), out)
 
     def test_a_goal_that_depends_on_ram(self):
         # The program never writes $0300: the condition holds from the start, or never.

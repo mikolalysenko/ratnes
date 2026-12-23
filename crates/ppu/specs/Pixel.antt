@@ -1,0 +1,175 @@
+-- The way of a pixel from the shift registers to the screen: latches, one to each half of a dot.
+-- Read from the 2C02's netlist (docs/semantics-ppu.md).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering
+-- - https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+-- - https://www.nesdev.org/wiki/Visual_2C02
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.cart.types use Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Palette use grey, pack_pixel, read_color
+from Rattle.ppu.specs.Sprites use spr_front_pixel, spr_shift_all
+from Rattle.ppu.types use Ppu, Video, pixel-PixelState as PixelState
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌
+from native.List use get_or, replicate, set
+
+abbrev pub pixel_new : PixelState
+pixel_new = record {
+  tile_lo = 0;
+  tile_hi = 0;
+  attr_lo = 0;
+  attr_hi = 0;
+  sprite = 0;
+  fine_x = 0;
+  mask = 0;
+  out = replicate 2 0;
+  color = 0;
+  held_wait = 0;
+  held = 0;
+  held_last = 0;
+}
+
+-- On PAL (2C07) and Dendy (UA6538), the active picture is 252x239: scanline 0
+-- and columns 0..=1 and 254..=255 are always unemphasized black ($000F).
+-- Rendering, sprite evaluation, and sprite-0 hit are unaffected.
+-- https://www.nesdev.org/wiki/PAL_video
+-- https://www.nesdev.org/wiki/PPU_rendering#PAL
+abbrev pub is_border_pixel : Region → ℕ → ℕ → Bool
+is_border_pixel Ntsc _ _ = false
+is_border_pixel Pal y x = eqb y 0 || ltb x 2 || leb 254 x
+is_border_pixel Dendy y x = eqb y 0 || ltb x 2 || leb 254 x
+
+-- The palette address of the pixel whose colour is read: while the PPU doesn't render, `v` drives
+-- it if it points into the palette.
+-- https://www.nesdev.org/wiki/PPU_palettes#The_background_palette_hack
+abbrev pub pixel_shown_addr : Ppu → ℕ
+pixel_shown_addr ppu =
+  cond (not ppu.rendering_active && leb 16128 (bit_and ppu.v 16383))
+    (bit_and ppu.v 31)
+    (get_or ppu.pixel.out 0 0)
+
+-- The colour that the palette holds for that pixel, before greyscale.
+abbrev pub pixel_palette_color : Ppu → ℕ
+pixel_palette_color ppu = read_color ppu.palette (pixel_shown_addr ppu) 0
+
+-- The colour that is read for it: the palette's, or the one before an access to `$2006` or `$2007`
+-- that doesn't show yet.
+-- https://www.nesdev.org/wiki/PPU_palettes#The_background_palette_hack
+abbrev pub pixel_shown_color : Ppu → ℕ
+pixel_shown_color ppu =
+  cond (ppu.rendering_active || eqb ppu.pixel.held_wait 0)
+    (pixel_palette_color ppu)
+    (cond (eqb ppu.pixel.held_wait 1) ppu.pixel.held_last ppu.pixel.held)
+
+-- Keeps the colour of now for `wait` dots, before an access outside rendering changes `v`.
+abbrev pub pixel_hold : Ppu → ℕ → Ppu
+pixel_hold ppu wait =
+  let color = pixel_shown_color ppu in
+  record ppu { pixel = record ppu.pixel { held_wait = wait; held = color; held_last = color } }
+
+-- Counts one dot of that wait.
+abbrev pub pixel_count_held : Ppu → Ppu
+pixel_count_held ppu =
+  let more = ltb 1 ppu.pixel.held_wait in
+  record ppu { pixel = record ppu.pixel {
+    held_wait = ppu.pixel.held_wait - 1;
+    held = cond more ppu.pixel.held 0;
+    held_last = cond more ppu.pixel.held_last 0;
+  } }
+
+-- What the shift registers show in this dot, kept for the next. A PPU that doesn't render shows the
+-- backdrop.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub pixel_held : Ppu → Ppu
+pixel_held ppu =
+  let on = ppu.rendering_active in
+  record ppu { pixel = record ppu.pixel {
+    tile_lo = cond on ((ppu.bg.shift_pat_lo / 256) % 256) 0;
+    tile_hi = cond on ((ppu.bg.shift_pat_hi / 256) % 256) 0;
+    attr_lo = cond on ((ppu.bg.shift_at_lo / 256) % 256) ppu.pixel.attr_lo;
+    attr_hi = cond on ((ppu.bg.shift_at_hi / 256) % 256) ppu.pixel.attr_hi;
+    sprite = cond on (spr_front_pixel ppu) 0;
+  } }
+
+abbrev pub pixel_capture : Ppu → Ppu
+pixel_capture ppu = spr_shift_all (pixel_held ppu) ppu.rendering_active
+
+-- The background's pixel of column `x` as an address in its half of the palette, 0 if it is
+-- transparent. Its enable bit counts half a dot later than the other bits of `$2001`.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub pixel_background : Ppu → ℕ → ℕ
+pixel_background ppu x =
+  let on = cond (ppu.bg.early && eqb ppu.out_wait 1) ppu.mask ppu.mask_out in
+  let bit = 7 - bit_and ppu.pixel.fine_x 7 in
+  let p0 = bit_and (ppu.pixel.tile_lo / 2 ^ bit) 1 in
+  let p1 = bit_and (ppu.pixel.tile_hi / 2 ^ bit) 1 in
+  let a0 = bit_and (ppu.pixel.attr_lo / 2 ^ bit) 1 in
+  let a1 = bit_and (ppu.pixel.attr_hi / 2 ^ bit) 1 in
+  let color = bit_or ((p1 * 2) % 256) p0 in
+  cond (eqb (bit_and on 8) 0 || eqb color 0 || (ltb x 8 && eqb (bit_and ppu.mask_out 2) 0))
+    0
+    (bit_or (bit_or ((a1 * 8) % 256) ((a0 * 4) % 256)) color)
+
+-- The sprites' pixel of column `x` (`spr_front_pixel`), 0 if they are off or clipped.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub pixel_sprite : Ppu → ℕ → ℕ
+pixel_sprite ppu x =
+  cond (eqb (bit_and ppu.mask_out 16) 0 || (ltb x 8 && eqb (bit_and ppu.mask_out 4) 0))
+    0
+    ppu.pixel.sprite
+
+-- Chooses between background and sprite for the pixel of column `x`, and finds the hit of sprite 0.
+-- https://www.nesdev.org/wiki/PPU_rendering#Preface
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+abbrev pub pixel_choose : Ppu → ℕ → (Ppu × ℕ)
+pixel_choose ppu x =
+  let back = pixel_background ppu x in
+  let front = pixel_sprite ppu x in
+  let hit = not (eqb back 0) && not (eqb (bit_and front 32) 0) && ltb x 255 in
+  (record ppu { sprite0_hit = cond hit true ppu.sprite0_hit },
+   cond (eqb front 0 || (not (eqb back 0) && not (eqb (bit_and front 16) 0)))
+     back
+     (bit_or 16 (bit_and front 15)))
+
+-- `ppu` with what the way of the pixels can change taken from `q`.
+abbrev pub pixel_only : Ppu → Ppu → Ppu
+pixel_only ppu q = record ppu {
+  sprite0_hit = q.sprite0_hit;
+  spr = q.spr;
+  pixel = q.pixel;
+}
+
+-- Puts the pixel of column `x` on the screen.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub pixel_show : Ppu → ℕ → ℕ → Video → Video
+pixel_show ppu y x vid =
+  let shown = cond (is_border_pixel ppu.region y x) 15 (pack_pixel ppu.pixel.color ppu.mask_out) in
+  record vid { pixels = set vid.pixels (y * 256 + x) shown }
+
+-- Reads the colour of one pixel, and chooses between background and sprite for the next.
+-- https://www.nesdev.org/wiki/PPU_rendering#Preface
+abbrev pub pixel_colored : Ppu → Ppu
+pixel_colored ppu = record ppu { pixel = record ppu.pixel {
+  color = grey (pixel_shown_color ppu) ppu.pixel.mask;
+  out = set ppu.pixel.out 0 (get_or ppu.pixel.out 1 0);
+} }
+
+abbrev pub pixel_advance : Ppu → ℕ → Ppu
+pixel_advance ppu dot =
+  let p1 = pixel_colored ppu in
+  let c : (Ppu × ℕ) = cond (leb 2 dot && leb dot 257) (pixel_choose p1 (dot - 2)) (p1, 0) in
+  record c.0 { pixel = record c.0.pixel { out = set c.0.pixel.out 1 c.1 } }
+
+-- Moves every pixel on by one latch, in dot `dot` (1 to 260) of line `y` of the picture: the oldest
+-- reaches the screen, the next one's colour is read, the one of the dot before is chosen, and the
+-- shift registers show a new one.
+-- https://www.nesdev.org/wiki/PPU_rendering
+unfoldable pub pixel_step_body : Ppu → ℕ → ℕ → Video → (Ppu × Video)
+pixel_step_body ppu y dot vid =
+  let p1 = pixel_advance ppu dot in
+  (cond (leb dot 256) (pixel_capture p1) p1, cond (leb 5 dot) (pixel_show ppu y (dot - 5) vid) vid)
+
+abbrev pub pixel_step : Ppu → ℕ → ℕ → Video → (Ppu × Video)
+pixel_step ppu y dot vid =
+  let r = pixel_step_body ppu y dot vid in
+  (pixel_only ppu r.0, r.1)

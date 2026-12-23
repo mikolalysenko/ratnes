@@ -9,20 +9,20 @@ import tempfile
 import unittest
 
 
-THIRD = 86953  # CPU cycle index, alignment zero, rendering off
+FIRST = 27392  # CPU cycle index, alignment zero, rendering off: a read there meets the flag
 # The dot that the PPU is on when the CPU's first cycle starts (`clock::RELEASE_LEAD`).
 # https://www.nesdev.org/wiki/PPU_power_up_state
 LEAD = 6
 # CPU index, (line, dot) at read_status, first VBL bit, second bit, suppressions
-CASES = [(THIRD - 1, (240, 339), 0, 128, 0),
-         (THIRD,     (241, 1),   0,   0, 1),
-         (THIRD + 1, (241, 4), 128,   0, 0)]
+CASES = [(FIRST - 1, (240, 339), 0, 128, 0),
+         (FIRST,     (241, 1),   0,   0, 1),
+         (FIRST + 1, (241, 4), 128,   0, 0)]
 
 
 def program(at):
-    # LDX #67. Each Y loop goes 0 -> 255 -> ... -> 0, no page crossing.
-    code = bytes.fromhex("a243 a000 88 d0fd ca d0f8")
-    delay = at - 7 - (1 + 67 * (5 * 256 + 6)) - 3
+    # LDX #21. Each Y loop goes 0 -> 255 -> ... -> 0, no page crossing.
+    code = bytes.fromhex("a215 a000 88 d0fd ca d0f8")
+    delay = at - 7 - (1 + 21 * (5 * 256 + 6)) - 3
     if delay & 1:
         code += bytes.fromhex("2400")
         delay -= 3
@@ -34,16 +34,17 @@ def program(at):
 
 class VblObserver(unittest.TestCase):
     def test_schedule(self):
-        target = 2 * 262 * 341 + 241 * 341 + 1
+        target = 241 * 341 + 1
         for cycle, pos, left, right, losses in CASES:
             code = program(cycle)
             nop = code.index(bytes.fromhex("ad0220")) - 10
-            counted = 7 + 2 + 67 * (2 + 256 * 2 + 255 * 3 + 2 + 2) + 66 * 3 + 2
+            counted = 7 + 2 + 21 * (2 + 256 * 2 + 255 * 3 + 2 + 2) + 20 * 3 + 2
             if code[10] == 0x24:
                 counted += 3
                 nop -= 2
             self.assertEqual(counted + 2 * nop + 3, cycle)
-            read = LEAD + (12 * cycle + 5) // 4
+            # The flag's buffer freezes two master clocks into the cycle (tests/test_pin_clock.py).
+            read = LEAD + (12 * cycle + 2) // 4
             end = LEAD + (12 * cycle + 12) // 4
             self.assertEqual(divmod(read % (262 * 341), 341), pos)
             self.assertEqual((int(read > target) * 128, int(read < target) * 128),
@@ -61,7 +62,7 @@ class VblObserver(unittest.TestCase):
                 with self.subTest(cycle=cycle):
                     image = rom_with_vectors(program(cycle), nmi=0xc100, irq=0xc200)
                     rom.write_bytes(image)
-                    r = ratnes("run", rom, "--cycles", THIRD + 50, "--peek", "0000,0001",
+                    r = ratnes("run", rom, "--cycles", FIRST + 50, "--peek", "0000,0001",
                                "--coverage", cov)
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertIn(f"peek 0000={left:02X}".encode(), r.stdout)

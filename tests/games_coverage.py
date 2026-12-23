@@ -178,9 +178,9 @@ def _find_unpinned(repo_root):
 
 def _unpinned_smb_note(rel, text, kv):
     """Whether SMB's observed run can depend on each UNPINNED constant/comment."""
-    if rel == "crates/nes/src/clock.rt" and "follow the model that Mesen uses" in text:
+    if rel == "crates/nes/src/clock.rt" and "NTSC: UNPINNED" in text:
         if kv.get("ppu.r2002.near_vbl_set", 0) > 0 or kv.get("ppu.r2002.near_vbl_clear", 0) > 0 or kv.get("ppu.w2005_rendering.total", 0) > 0:
-            return "YES (`read_at`, `write_at`) — SMB reads `$2002` near vblank/sprite-0 and writes `$2000`/`$2005` during rendering; exact read/write instant shifts dot alignment by 0–1 dot"
+            return "YES (`read_at`) — SMB reads `$2002` near sprite 0; the instant of a read moves it by 0–1 dot"
         return "MAYBE — depends on bus access timing relative to PPU dots"
     if rel == "crates/nes/src/clock.rt" and "PAL and Dendy" in text:
         return "NO (`lines_at` PAL/Dendy) — SMB (World) is NTSC"

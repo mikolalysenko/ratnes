@@ -47,7 +47,7 @@ at_addr v =
 -- https://www.nesdev.org/wiki/PPU_rendering
 abbrev pub pt_addr : Ppu → ℕ
 pt_addr ppu =
-  let table = cond (not (eqb (bit_and ppu.ctrl 16) 0)) 4096 0 in
+  let table = cond (not (eqb (bit_and ppu.ctrl_out 16) 0)) 4096 0 in
   let fine_y = bit_and (ppu.v / 4096) 7 in
   bit_or (bit_or table ((ppu.bg.latch_nt * 16) % 65536)) fine_y
 
@@ -65,12 +65,19 @@ bg_shift ppu = record ppu {
   };
 }
 
--- Loads the latched tile bytes into the low 8 bits of the four shifters.
+-- The palette of the tile just fetched: two bits of its attribute byte, picked by the column as the
+-- tile's last dot began (`column` is `v` then) and by the line as it ends.
+-- https://www.nesdev.org/wiki/PPU_attribute_tables
+abbrev pub bg_tile_palette : Ppu → ℕ → ℕ
+bg_tile_palette ppu column =
+  bit_and (ppu.bg.latch_at / 2 ^ bit_or (bit_and (ppu.v / 16) 4) (bit_and column 2)) 3
+
+-- Loads the latched tile bytes and the tile's palette into the low 8 bits of the four shifters.
 -- https://www.nesdev.org/wiki/PPU_rendering
-abbrev pub bg_load_shifters : Ppu → Ppu
-bg_load_shifters ppu =
-  let at_lo = cond (not (eqb (bit_and ppu.bg.latch_at 1) 0)) 255 0 in
-  let at_hi = cond (not (eqb (bit_and ppu.bg.latch_at 2) 0)) 255 0 in
+abbrev pub bg_load_shifters : Ppu → ℕ → Ppu
+bg_load_shifters ppu colors =
+  let at_lo = cond (not (eqb (bit_and colors 1) 0)) 255 0 in
+  let at_hi = cond (not (eqb (bit_and colors 2) 0)) 255 0 in
   record ppu {
     bg = record ppu.bg {
       shift_pat_lo = bit_or (bit_and ppu.bg.shift_pat_lo 65280) ppu.bg.latch_lo;
@@ -106,11 +113,13 @@ bg_raises_ale ppu =
   eqb wait 3 || eqb wait 9 || (eqb wait 2 && ltb 0 next && leb next 6)
 
 -- `ppu` with what a dot of the background's part, or of an access to video memory, can change
--- taken from `q`: the memory and `v`, the two buses, the I/O latch and the fetch latches.
+-- taken from `q`: the memory, `v` and `t`, the two buses, the I/O latch and the fetch latches.
 abbrev pub bus_only : Ppu → Ppu → Ppu
 bus_only ppu q = record ppu {
   ciram = q.ciram;
   v = q.v;
+  t = q.t;
+  v_copy_delay = q.v_copy_delay;
   read_buffer = q.read_buffer;
   addr_latch = q.addr_latch;
   bus_data = q.bus_data;
@@ -234,7 +243,9 @@ bg_read_under_access ppu addr wrote c =
   (record ppu { addr_latch = r.0.addr_latch; ciram = r.0.ciram }, r.1, r.2)
 
 -- Reads from the PPU bus using the upper bits of `addr` and the latched low byte `addr_latch` (RD
--- dot), with what an access to `$2007` does in that dot.
+-- dot), with what an access to `$2007` does in that dot. Where rendering goes off in the dot, the
+-- PPU ends the read, and the byte that it keeps is the low half of an address: of `v` in the first
+-- half of the dot of a pattern byte, and otherwise of the fetch.
 -- https://www.nesdev.org/wiki/PPU_pinout
 -- https://www.nesdev.org/wiki/PPU_rendering
 unfoldable pub bg_read_body : Ppu → ℕ → Cart → (Ppu × Cart × ℕ)
@@ -243,9 +254,11 @@ bg_read_body ppu addr c =
   let writes = eqb ppu.ppudata_read_pending 7 in
   let w : (Ppu × Cart) = cond writes (bg_store_low_address ppu at c) (ppu, c) in
   let wrote = eqb w.0.ppudata_read_pending 8 in
-  let r : (Ppu × Cart × ℕ) = cond (wrote || bg_raises_ale w.0)
-    (bg_read_under_access w.0 addr wrote w.1)
-    (w.0, cart_ppu_read_state w.1 (bit_and at 16383), cart_ppu_read_val w.1 at w.0.ciram) in
+  let r : (Ppu × Cart × ℕ) = cond (eqb w.0.mask_delay 1 && not w.0.mask_next_active)
+    (w.0, w.1, bit_and (cond (w.0.bg.early && ltb addr 8192) w.0.v addr) 255)
+    (cond (wrote || bg_raises_ale w.0)
+      (bg_read_under_access w.0 addr wrote w.1)
+      (w.0, cart_ppu_read_state w.1 (bit_and at 16383), cart_ppu_read_val w.1 at w.0.ciram)) in
   let p1 = record r.0 { bg = record r.0.bg { addr_high = (at / 256) % 256 }; bus_data = r.2 } in
   let p2 = cond (eqb p1.ppudata_read_pending 1)
     (record p1 { read_buffer = r.2; v = increment_y_v (increment_x_v p1.v) })
@@ -264,17 +277,79 @@ bg_names_read ppu c =
   let r = bg_bus_read ppu (nt_addr ppu.v) c in
   (record r.0 { io_latch = ppu.io_latch }, r.1, r.2)
 
+-- `byte` in the place of the one that the background's fetch in dot `dot` has just read.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub bg_keep_instead : Ppu → ℕ → ℕ → Ppu
+bg_keep_instead ppu dot byte =
+  let step = bit_and dot 7 in
+  cond (eqb step 2)
+    (record ppu { bg = record ppu.bg { latch_nt = byte } })
+    (cond (eqb dot 0 || ltb 336 dot || (ltb 256 dot && leb dot 320))
+      ppu
+      (cond (eqb step 4)
+        (record ppu { bg = record ppu.bg { latch_at = byte } })
+        (cond (eqb step 6)
+          (record ppu { bg = record ppu.bg { latch_lo = byte } })
+          (record ppu { bg = record ppu.bg {
+             latch_hi = byte;
+             shift_pat_hi = bit_or (bit_and ppu.bg.shift_pat_hi 65280) byte;
+           } }))))
+
 -- The first of two writes to `$2007` ends a dot early, so /WR falls in the dot that has just run:
--- the byte in the octal latch goes to its own address.
+-- the byte in the octal latch goes to its own address. If the dot was one that reads, the PPU keeps
+-- what is at that address then.
+-- https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+unfoldable pub bg_last_dot_body : Ppu → Cart → (Ppu × Cart)
+bg_last_dot_body ppu c =
+  let at = bit_or ((ppu.bg.addr_high * 256) % 65536) ppu.addr_latch in
+  let p1 = record ppu { ciram = cart_ppu_write_ciram c at ppu.addr_latch ppu.ciram } in
+  let c1 = cart_ppu_write_cart c at ppu.addr_latch in
+  let byte = cart_ppu_read_val c1 at p1.ciram in
+  cond (eqb (bit_and ppu.dot 1) 1)
+    (bg_keep_instead (record p1 { bus_data = byte }) (ppu.dot - 1) byte,
+     cart_ppu_read_state c1 (bit_and at 16383))
+    (p1, c1)
+
 abbrev pub bg_store_in_last_dot : Ppu → Cart → (Ppu × Cart)
 bg_store_in_last_dot ppu c =
-  let at = bit_or ((ppu.bg.addr_high * 256) % 65536) ppu.addr_latch in
-  (record ppu { ciram = cart_ppu_write_ciram c at ppu.addr_latch ppu.ciram },
-   cart_ppu_write_cart c at ppu.addr_latch)
+  let r = bg_last_dot_body ppu c in
+  (bus_only ppu r.0, r.1)
 
 -- Whether rendering goes off in the first half of the dot that runs now.
 abbrev pub bg_stops_early : Ppu → Bool
 bg_stops_early ppu = ppu.bg.early && eqb ppu.mask_delay 1 && not ppu.mask_next_active
+
+-- Whether rendering goes on in the first half of the dot that runs now.
+abbrev pub bg_starts_early : Ppu → Bool
+bg_starts_early ppu =
+  ppu.bg.early && eqb ppu.mask_delay 1 && ppu.mask_next_active && not ppu.rendering_active
+
+-- The address on the bus in dot `dot` of a line, if rendering has gone on in this very dot. Where an
+-- attribute byte would be next, it is still the nametable's, and where a sprite's pattern would be
+-- next, still the background's.
+-- https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+abbrev pub bg_fetch_addr : Ppu → ℕ → ℕ
+bg_fetch_addr ppu dot =
+  let step = bit_and ((dot + 7) % 65536) 7 in
+  cond (ltb step 4 || ltb 336 dot)
+    (nt_addr ppu.v)
+    (cond (ltb step 6) (pt_addr ppu) (bit_and ((pt_addr ppu + 8) % 65536) 16383))
+
+-- A dot in the first half of which rendering goes on: its address still comes onto the bus, and in an
+-- odd dot the octal latch still takes it. No byte is kept.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+unfoldable pub bg_open_bus_body : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_open_bus_body ppu dot c =
+  let addr = bg_fetch_addr ppu dot in
+  cond (eqb (bit_and dot 1) 1)
+    (bg_bus_ale ppu addr c)
+    (record ppu { bg = record ppu.bg { addr_high = (addr / 256) % 256 } },
+     cart_ppu_addr c (bit_or (bit_and addr 16128) ppu.addr_latch))
+
+abbrev pub bg_open_bus : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_open_bus ppu dot c =
+  let r = bg_open_bus_body ppu dot c in
+  (bus_only ppu r.0, r.1)
 
 -- `v` after its step at the end of a tile's fetches: coarse X, and at dot 256 fine Y as well. In a
 -- dot in which rendering goes off early, the counters that the dot steps count as they do outside
@@ -294,6 +369,16 @@ bg_stepped_v ppu dot =
 abbrev pub bg_step_v : Ppu → ℕ → Ppu
 bg_step_v ppu dot = record ppu { v = bg_stepped_v ppu dot }
 
+-- Copies `t` to `v` in the last dot of a tile's fetches, for a second write to `$2006`. The dot steps
+-- `v` as well, so `v` and `t` get the bits that are set in both, in the parts that the dot steps.
+-- https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
+abbrev pub bg_land_on_step : Ppu → ℕ → Ppu
+bg_land_on_step ppu dot =
+  let t1 = cond (eqb dot 256)
+    (bit_and ppu.t (bit_or (increment_y_v (increment_x_v ppu.v)) 32768))
+    (bit_and ppu.t (bit_or (increment_x_v ppu.v) 64480)) in
+  record ppu { t = t1; v = t1; v_copy_delay = 0 }
+
 -- Runs one step of the 8-dot background fetch cycle (dots 1..=256, 321..=336).
 -- https://www.nesdev.org/wiki/PPU_rendering
 unfoldable pub bg_fetch_body : Ppu → ℕ → Cart → (Ppu × Cart)
@@ -308,9 +393,7 @@ bg_fetch_body ppu dot c =
     (bg_bus_ale ppu (at_addr ppu.v) c)
   (cond (eqb step 4)
     (let r = bg_bus_read ppu (at_addr ppu.v) c in
-     let sh = bit_or (bit_and (r.0.v / 16) 4) (bit_and r.0.v 2) in
-     let at = bit_and (r.2 / 2 ^ sh) 3 in
-     (record r.0 { bg = record r.0.bg { latch_at = at } }, r.1))
+     (record r.0 { bg = record r.0.bg { latch_at = r.2 } }, r.1))
   (cond (eqb step 5)
     (bg_bus_ale ppu (pt_addr ppu) c)
   (cond (eqb step 6)
@@ -319,9 +402,11 @@ bg_fetch_body ppu dot c =
   (cond (eqb step 7)
     (bg_bus_ale ppu (bit_and ((pt_addr ppu + 8) % 65536) 16383) c)
     (let r = bg_bus_read ppu (bit_and ((pt_addr ppu + 8) % 65536) 16383) c in
-     let p1 = bg_load_shifters (record r.0 { bg = record r.0.bg { latch_hi = r.2 } }) in
-     (record p1 { v = cond (not (access_lands ppu) && not (eqb ppu.v_copy_delay 1)) (bg_stepped_v p1 dot) p1.v },
-      r.1))))))))
+     let p1 = record r.0 { bg = record r.0.bg { latch_hi = r.2 } } in
+     let p2 = cond (eqb p1.v_copy_delay 1)
+       (bg_land_on_step p1 dot)
+       (record p1 { v = cond (not (access_lands ppu)) (bg_stepped_v p1 dot) p1.v }) in
+     (bg_load_shifters p2 (bg_tile_palette p2 ppu.v), r.1))))))))
 
 abbrev pub bg_fetch_step : Ppu → ℕ → Cart → (Ppu × Cart)
 bg_fetch_step ppu dot c =
@@ -353,19 +438,3 @@ bg_idle_ale ppu c =
   let follows = eqb ppu.ppudata_read_pending 2 in
   (record r.0 { bus_data = cond follows (cart_ppu_read_val r.1 a r.0.ciram) r.0.bus_data },
    cond follows (cart_ppu_read_state r.1 (bit_and a 16383)) r.1)
-
--- Samples the current background pixel `(pattern, palette)` using `fine_x`,
--- respecting PPUMASK bit 3 (show BG) and bit 1 (left-8 BG clipping).
--- https://www.nesdev.org/wiki/PPU_rendering
-abbrev pub bg_sample_pixel : Ppu → ℕ → (ℕ × ℕ)
-bg_sample_pixel ppu x =
-  cond (eqb (bit_and ppu.mask 8) 0)
-    (0, 0)
-    (cond (ltb x 8 && eqb (bit_and ppu.mask 2) 0)
-      (0, 0)
-      (let mux = 15 - bit_and ppu.fine_x 7 in
-       let p0 = bit_and (ppu.bg.shift_pat_lo / 2 ^ mux) 1 in
-       let p1 = bit_and (ppu.bg.shift_pat_hi / 2 ^ mux) 1 in
-       let a0 = bit_and (ppu.bg.shift_at_lo / 2 ^ mux) 1 in
-       let a1 = bit_and (ppu.bg.shift_at_hi / 2 ^ mux) 1 in
-       (bit_or ((p1 * 2) % 256) p0, bit_or ((a1 * 2) % 256) a0)))

@@ -53,8 +53,9 @@ Of the 104 ROMs that previously had no verdict recorded:
    - Previously, the unpinned PAL placeholder `write_at: 9` (`write_at - read_at = 2`)
      drew odd frames at `x=81` (1 px left of reference). Updating PAL `write_at` to `14`
      (matching the RP2A07 19/32 M2 duty cycle on 16 master clocks, `write_at - read_at = 7`,
-     with NTSC untouched) places `y=121` at `x=84` on even frames (120, 122) and `x=82`
-     on odd frames (121, 123) and passes across all 8 PAL reset phases (`e = 0..7`).
+     with NTSC untouched) placed `y=121` at `x=84` on even frames (120, 122) and `x=82`
+     on odd frames (121, 123). Since then the vertical blank flag and the picture have instants of
+     their own (`flag_at`, `byte_at`; [pinning.md](pinning.md#pal-and-the-dendy)).
    - Judged by `check_nmi_sync_pal` in `tests/screen_pictures.py` (`--region pal`),
      pinned synthetically by `tests/test_region_timing.py::test_pal_and_ntsc_ppumask_write_instant_dot`,
      and pinned at `{120: 84, 121: 82, 122: 84, 123: 82}` in `tests/test_host.py`.
@@ -68,10 +69,12 @@ Of the 104 ROMs that previously had no verdict recorded:
      now aligns within `x=80..81` on frames 120–123.
 
 4. **`scanline/scanline.nes` and `scanline-a1/scanline.nes`** (`pictures.txt`; **now pass**):
-   - Per `scanline/scanline.asm` ("Stars Below Denote Errors"), `x=192..255, y=48..239`
-     remains solid backdrop `#626262` on both frames 120 (even) and 121 (odd) after gating
-     `$2001` BG/sprite enable bits where pixels leave `out_pipe` (`gate_pipe_pixel` in
-     `crates/ppu/src/lib.rt`).
+   - `scanline/scanline.asm` writes "Stars Below Denote Errors" over `x=192..255, y=48..239`. In one
+     frame of four its NMI comes 11 dots later than in the others, and a write to `$2001` then
+     switches the background off a few pixels into the first star. The author gives no recording of a
+     console. With the pixel's way through the chip read from the 2C02's netlist
+     (`crates/ppu/src/pixel.rt`), those pixels show in ratnes as they do on the simulated chips, and
+     `check_scanline` in `tests/screen_pictures.py` asks for exactly them.
 
 5. **`MMC1_A12/mmc1_a12.nes`** (`pictures.txt`; **now passes** — fixed in `crates/cart`):
    - Per `MMC1_A12/mmc1_a12.asm`, sprite 0 at `Y=$85` triggers `DisplayTestBar`, which writes

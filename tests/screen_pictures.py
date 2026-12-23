@@ -201,23 +201,31 @@ def check_nmi_sync_ntsc(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
     return f"fail y=121 left edge x={lo}..{hi} (expected 80..81; {lo - 80} px right of reference)"
 
 
+# Where a star shows for a moment in scanline.nes on the two simulated chips, in the clock position
+# that ratnes starts in: lines counted from 48 and again from 72, and columns.
+STAR_LEAK = {1: [201], 2: [202], 3: [200], 5: [201, 202], 11: [200, 201, 202], 13: [201],
+             17: [201, 202], 19: [200, 201], 20: [202]}
+
+
 def check_scanline(path, wall_timeout=DEFAULT_WALL_TIMEOUT):
-    """scanline/scanline.asm: 'Stars Below Denote Errors'. The three star
-    blocks sit at x=200..247 in y=48..95, y=120..167, and y=192..223.
-    Every pixel in x=192..255, y=48..239 must stay backdrop gray (#626262)."""
-    counts = []
-    for fr in (120, 121):
+    """scanline/scanline.asm: 'Stars Below Denote Errors'. The program switches the background off
+    a few cycles before the stars, whose three blocks sit at x=200..247 in y=48..95, y=120..167,
+    and y=192..223. Its author gives no recording from a console. The netlists of the 2A03 and the
+    2C02, run with this very image and the 140 ns that a signal takes from chip to chip and back
+    (docs/pinning.md, "The CPU's cycle among the dots"), show the first pixels of the first block in
+    one frame of four, 28 or 10 of them by the position of the clocks, and nothing else in
+    x=192..255, y=48..239. The picture must be the simulated chips', pixel by pixel."""
+    leak = {(48 + 24 * k + y, x) for k in (0, 1) for y, xs in STAR_LEAK.items() for x in xs}
+    seen = []
+    for fr in (120, 121, 122, 123):
         res, err = run_png_and_hash(path, fr, wall_timeout)
         if err:
             return err
-        w, h, rows, _fhash = res
-        errs = sum(
-            1 for y in range(48, h) for x in range(192, w) if rows[y][x] != BACKDROP_GRAY
-        )
-        counts.append((fr, errs))
-    if all(errs == 0 for _fr, errs in counts):
+        _w, h, rows, _fhash = res
+        seen.append({(y, x) for y in range(48, h) for x in range(192, 256) if rows[y][x] != BACKDROP_GRAY})
+    if sorted(map(len, seen)) == [0, 0, 0, len(leak)] and leak in seen:
         return "pass"
-    detail = "; ".join(f"frame {fr}: {errs} err px" for fr, errs in counts)
+    detail = "; ".join(f"frame {fr}: {len(errs)} err px" for fr, errs in zip(range(120, 124), seen))
     return f"fail {detail} in star column"
 
 
