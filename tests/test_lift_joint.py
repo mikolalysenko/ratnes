@@ -117,6 +117,8 @@ class Joint:
     pairs: list = field(default_factory=lambda: [(LEFT, PICK, TURNS)])
     per: int = 1
     cell: int = LEFT
+    # The bytes of the price in a file of format 2: address, and what each value counts for.
+    terms: list = None
     # member, the contract of each book, destinations
     bonds: list = field(default_factory=lambda: [(0, [0, 0], [1])])
 
@@ -265,7 +267,11 @@ def pack_listings(contracts):
 
 def pack_parts(j):
     """The bytes of the file, part by part."""
-    parts = {"header": struct.pack("<4sIHI", b"RLTJ", 1, j.cell, j.per)}
+    if j.terms is None:
+        parts = {"header": struct.pack("<4sIHI", b"RLTJ", 1, j.cell, j.per)}
+    else:
+        terms = b"".join(struct.pack("<H256I", a, *f) for a, f in j.terms)
+        parts = {"header": struct.pack("<4sIH", b"RLTJ", 2, len(j.terms)) + terms + struct.pack("<I", j.per)}
     parts["sets"] = struct.pack("<I", len(j.sets)) + b"".join(pack_flags(s, 256) for s in j.sets)
     parts["relations"] = struct.pack("<I", len(j.relations)) + b"".join(
         pack_flags([v * 256 + w for v, w in r], 65536) for r in j.relations)
@@ -731,7 +737,7 @@ class FileTests(JointCase):
                      "bad magic (expected RLTJ)")
         self.rejects(run_files(self.rom, self.cert, ("--joint", "f"), f=b""), "bad magic (expected RLTJ)")
         self.rejects(run_files(self.rom, self.cert, ("--book", "f"), f=data), "bad magic (expected RLTB)")
-        self.rejects(run_files(self.rom, self.cert, ("--joint", "f"), f=data[:4] + b"\x02" + data[5:]),
+        self.rejects(run_files(self.rom, self.cert, ("--joint", "f"), f=data[:4] + b"\x03" + data[5:]),
                      "unsupported certificate version")
         self.rejects(run_files(self.rom, self.cert, ("--joint", "f", "--book", "f"), f=data),
                      "--book and --joint exclude each other")
@@ -950,7 +956,7 @@ class ChainTests(unittest.TestCase):
             links = self.links([1, 2, 3], {0, 1, 2})
             good = links[i].book
             for data, message in ((b"", "bad magic (expected RLTJ)"), (b"RLTB" + good[4:], "bad magic (expected RLTJ)"),
-                                  (good[:4] + b"\x02" + good[5:], "unsupported certificate version")):
+                                  (good[:4] + b"\x03" + good[5:], "unsupported certificate version")):
                 with self.subTest(table=i, message=message):
                     links[i].book = data
                     self.rejects(self.run_chain(links), f"{message} [file of books table={i}]\n")

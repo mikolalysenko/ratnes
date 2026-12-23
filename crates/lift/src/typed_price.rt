@@ -1,0 +1,142 @@
+//! The price of a row in the book that leads: the row's own part, and a sum
+//! over some bytes of the machine. For each of them a table says what each of
+//! its 256 values counts for. Rows need not know the bytes.
+//! See specs/TypedPrice.antt.
+#![dialect(Rust)]
+
+use crate::abs::AbsState;
+use crate::typed::{self, One, Row, Table};
+use crate::typed_step;
+
+ghost { from std.Option use some };
+ghost { from native.List use get_or };
+
+/// Byte a counts for f[v] when its value is v, and for 0 past the end of f.
+pub struct Term {
+    pub a: u16,
+    pub f: Vec<u32>,
+}
+
+// No sum of eight terms comes near this. It keeps the numbers small enough to
+// add, whatever a file says.
+const MUCH: u64 = 0x1_0000_0000_0000;
+
+fn worth(y: &Term, v: u8) -> u32
+    ensures sem { result ≡ get_or y.now.f v 0 }
+{
+    if (v as usize) >= y.f.len() { return 0; }
+    y.f[v as usize]
+}
+
+// What is left of have when the byte of term y changes as from row a to d.
+fn after_one(w: &AbsState, a: &Row, d: &AbsState, y: &Term, have: u64) -> Option<u64>
+    ensures sem {
+        (cap : ℕ) → result ≡ some cap → specs.typed_price.Moved w.now a.now d.now y.now have cap
+    }
+{
+    if typed_step::untouched(w, y.a) { return Some(have); }
+    let old = typed::peek(&a.st, y.a);
+    let new = typed::peek(d, y.a);
+    if old.mask != 0xFF || new.mask != 0xFF || have >= MUCH { return None; }
+    let all = have + worth(y, old.val) as u64;
+    let cost = worth(y, new.val) as u64;
+    if all < cost { return None; }
+    Some(all - cost)
+}
+
+/// What is left of the price for the row's own part of the next row. The bytes
+/// that w does not mark are as in row a, and d describes the next state.
+pub(crate) fn room(w: &AbsState, a: &Row, d: &AbsState, ys: &[Term]) -> Option<u64>
+    ensures sem {
+        (cap : ℕ) → result ≡ some cap →
+        specs.typed_price.SpendsTo w.now a.now d.now ys.now cap (length ys.now)
+    }
+{
+    let mut have = a.g as u64;
+    let mut i: usize = 0;
+    while i < ys.len() {
+        let Some(rest) = after_one(w, a, d, &ys[i], have) else { return None };
+        have = rest;
+        i += 1;
+    }
+    Some(have)
+}
+
+// Byte c may have the value v, as far as state n and the sets us tell. The
+// rough answer looks at the byte only if n has all of it.
+fn open(t: &Table, us: &[One], n: &AbsState, c: u16, v: u8, rough: bool) -> bool
+    ensures sem {
+        result ≡ false → (s : specs.LState) → specs.StateInAbs n.now s →
+        specs.typed.Ones t.now us.now s → specs.typed.cell s c ≡ v → ⊥
+    }
+{
+    let b = typed::peek(n, c);
+    if rough && b.mask != 0xFF { return true; }
+    v & b.mask == b.val && !typed::barred(t, us, c, v)
+}
+
+// The least and the most that the byte of a term can count for.
+fn least(t: &Table, us: &[One], n: &AbsState, y: &Term) -> u32
+    ensures sem {
+        (s : specs.LState) → specs.StateInAbs n.now s → specs.typed.Ones t.now us.now s →
+        result ≤ specs.typed_price.share y.now s
+    }
+{
+    let mut best: u32 = 0xFFFF_FFFF;
+    let mut v: u16 = 0;
+    while v < 256 {
+        let f = worth(y, v as u8);
+        if f < best && open(t, us, n, y.a, v as u8, false) { best = f; }
+        v += 1;
+    }
+    best
+}
+
+fn most(t: &Table, us: &[One], n: &AbsState, y: &Term, rough: bool) -> u32
+    ensures sem {
+        (s : specs.LState) → specs.StateInAbs n.now s → specs.typed.Ones t.now us.now s →
+        specs.typed_price.share y.now s ≤ result
+    }
+{
+    let mut best: u32 = 0;
+    let mut v: u16 = 0;
+    while v < 256 {
+        let f = worth(y, v as u8);
+        if f > best && open(t, us, n, y.a, v as u8, rough) { best = f; }
+        v += 1;
+    }
+    best
+}
+
+/// The sum over the terms is at least this.
+pub(crate) fn low(t: &Table, us: &[One], n: &AbsState, ys: &[Term]) -> u64
+    ensures sem { specs.typed_price.AboveTo t.now us.now n.now ys.now result (length ys.now) }
+    ensures small { result < 2 ^ 48 }
+{
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < ys.len() {
+        if sum >= MUCH { return 0; }
+        sum += least(t, us, n, &ys[i]) as u64;
+        i += 1;
+    }
+    if sum >= MUCH { 0 } else { sum }
+}
+
+/// The sum over the terms is at most this.
+pub(crate) fn high(t: &Table, us: &[One], n: &AbsState, ys: &[Term], rough: bool) -> Option<u64>
+    ensures sem {
+        (sum : ℕ) → result ≡ some sum →
+        (sum < 2 ^ 48) × specs.typed_price.BelowTo t.now us.now n.now ys.now sum (length ys.now)
+    }
+{
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < ys.len() {
+        if sum >= MUCH { return None; }
+        sum += most(t, us, n, &ys[i], rough) as u64;
+        i += 1;
+    }
+    if sum >= MUCH { return None; }
+    Some(sum)
+}
