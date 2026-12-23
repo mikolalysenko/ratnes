@@ -1,0 +1,89 @@
+//! Tables that hand a run over to each other, in circles too: --also, --hand.
+//! The books are read one file at a time, each when the turn of its table
+//! comes, and let go before the next one.
+#![dialect(Rust)]
+
+use std::fs;
+
+use lift::{CertError, GoalRec};
+use lift::batch::Via;
+use lift::cert_v3::Location;
+use lift::ring::{Hand, Open, check_next, cross, decode_all, joined, ready};
+
+ghost { from Rattle.lift.specs.Ring use CheckedTo, DecodedTo };
+
+/// A table after the first one, and the file of its books.
+#[derive(Clone, Debug, Drop)]
+pub struct Also {
+    pub path: String,
+    pub joint: Option<String>,
+}
+
+/// Why there is no result: a file, or a failed check. The place of the latter
+/// is in the log.
+pub enum Fault {
+    File(String),
+    Check(CertError),
+}
+
+/// Read the tables themselves. They stay in memory until the end.
+pub fn tables(first: &str, others: &[Also]) -> Result<Vec<Vec<u8>>, String> {
+    let mut ds: Vec<Vec<u8>> = Vec::new();
+    let mut k: usize = 0;
+    while k <= others.len() {
+        let path = if k == 0 { first } else { others[k - 1].path.as_str() };
+        match fs::read(path) {
+            Ok(b) => ds.push(b),
+            Err(e) => return Err(format!("cannot read table {} {}: {}", k, path, e)),
+        }
+        k += 1;
+    }
+    Ok(ds)
+}
+
+// The books of table k. Without a file there are no bytes.
+fn books(joint: &Option<String>, others: &[Also], k: usize) -> Result<Vec<u8>, String> {
+    if k == 0 { return crate::read_joint(joint, Some(0)); }
+    if k > others.len() { return Ok(Vec::new()); }
+    crate::read_joint(&others[k - 1].joint, Some(k))
+}
+
+fn check_all(
+    prg: &[u8], ds: &[Vec<u8>], os: &[Open], joint: &Option<String>, others: &[Also], contracts: bool,
+    hints: &[u8], side: &mut Option<usize>, log: &mut Location,
+) -> Result<(), Fault>
+    requires decoded { DecodedTo ds.now os.now (length os.now) }
+    ensures checked { result ≡ Ok tt → CheckedTo prg.now ds.now os.now (length os.now) }
+{
+    let mut k: usize = 0;
+    while k < os.len() {
+        let extra = match books(joint, others, k) {
+            Ok(b) => b,
+            Err(e) => return Err(Fault::File(e)),
+        };
+        match check_next(prg, ds, os, k, contracts, &extra, side, log, hints) {
+            Ok(()) => {}
+            Err(e) => return Err(Fault::Check(e)),
+        }
+        k += 1;
+    }
+    Ok(())
+}
+
+/// The cheap checks come first: the header, the tables and their exits.
+pub fn verify(
+    prg: &[u8], meta: &[u8], data: &[u8], raw: bool, ds: &[Vec<u8>], hands: &[Hand], joint: &Option<String>,
+    others: &[Also], gs: &[GoalRec], delay: u32, r: u32, any_shifts: bool, contracts: bool, hints: &[u8],
+    side: &mut Option<usize>, log: &mut Location,
+) -> Result<Via, Fault>
+    requires same { raw ≡ true → data.now ≡ meta.now }
+{
+    if let Err(e) = ready(prg, meta, data, raw, gs, delay, r, any_shifts) { return Err(Fault::Check(e)); }
+    let os = match decode_all(ds, hands, log) { Ok(v) => v, Err(e) => return Err(Fault::Check(e)) };
+    if let Err(e) = cross(ds, &os, hands, log) { return Err(Fault::Check(e)); }
+    check_all(prg, ds, &os, joint, others, contracts, hints, side, log)?;
+    match joined(prg, meta, data, raw, ds, &os, gs, delay, r, any_shifts, hints, log) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(Fault::Check(e)),
+    }
+}

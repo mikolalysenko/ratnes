@@ -1522,6 +1522,43 @@ The allocation does not assert that every run visits each exit, or
 that an exit is observable at a physical frame boundary. For a
 necessary frame observation use the separate persistence rule below.
 
+#### Tables that lead back to each other
+
+With `--then`, tables close from last to first and all exits of a table share
+one price. A game can also go back: after a lost life in a later table, the
+run continues in an earlier one, at a higher price. For that, name the tables
+and their exits one by one:
+
+```text
+--segment A --remaining R [--segment-joint FILE] --also B [--also-joint FILE] --also C ... --hand T K U J ...
+```
+
+Table 0 is A, and the tables of `--also` are 1, 2, ... in their order.
+`--hand T K U J` sends the next K exits of table T to rows J to J+K−1 of
+table U, which may be any table, T included. An exit has the row pattern
+described above. The exits are the last rows of a table, the `--hand` lines
+have to use up all of them, and no other row may have the pattern. An exit
+is priced by its own row, at most at the price of its root. The root can
+cost more. It has to cover the complete state of the exit and be started and
+constant priced, with the same goals. As with `--then`, only the known bits
+of an exit count.
+
+[Ring](../crates/lift/proofs/Ring.antt) proves that every table of such a
+set is accepted, by induction on the length of the run. The order of the
+tables plays no part in it. A handoff itself takes no step, so a root has to:
+it can't be an exit or a split. The checker tells a split by the field
+`aux0`, which has to be at most the row's own index or at least the number
+of rows. A row without an input tree always passes. A stepped row whose
+input tree has another index is refused too, although nothing is wrong with
+it. Put such a root later in its table.
+
+The statement is that of `--segment`: a lower bound D + R for the first
+table. The receipt gives `tables=N exits=K`. It has no `parts`, since a sum
+means nothing in a circle. The header, the tables and all handoffs are
+checked before the first file of books is read. Then each table is checked
+with its own books, which are read when its turn comes and let go after it.
+The options can't be combined with `--then` or `--gap-site`.
+
 #### Reusing a subroutine proof with `--contracts 1`
 
 An ordinary v3 certificate and the v3 suffix of `--segment` may opt in.
