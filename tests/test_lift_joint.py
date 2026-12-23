@@ -683,6 +683,16 @@ class RowTests(JointCase):
                 del k.rows[k.at(gone)]
                 self.refuses_row(book, 0, name, what, state)
 
+    def test_facts_in_any_order(self):
+        # The quick look for a likely row reads the facts of two rows side by
+        # side, in the order of the cells. It misses all rows of this list,
+        # and then every row gets the whole check.
+        for r in self.helper.contracts[0].rows:
+            r.ones = [(PICK + 1, ANY_BYTE), *r.ones]
+        self.accepts(self.run_it())
+        del self.helper.contracts[0].rows[self.helper.contracts[0].at("load")]
+        self.refuses_row(1, 0, "note", PLACE)
+
     def test_goal_inside_a_contract(self):
         del self.main.contracts[0].row("last").ram[DONE]
         self.refuses_row(0, 0, "last", CALL)
