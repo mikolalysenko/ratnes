@@ -1735,7 +1735,7 @@ The file is laid out like a book, with these differences:
 
 | Part | Content |
 |---|---|
-| Header | `RLTJ`, format `u32` = 1, price byte `u16`, `d` `u32` |
+| Header | `RLTJ`, format `u32` = 1, price byte `u16`, `d` `u32`. Format 2 has a list of bytes instead, see [below](#a-price-of-several-bytes) |
 | Sets, relations, sets of RAM, pairs | the table, as in a book |
 | Books | count `u16`; each: 256 bytes with a bit for every RAM byte whose set it owns, a bit for every pair it owns in as many bytes as that takes (the lowest bit first), then its contracts |
 | A contract | entry row, count `u16` and addresses `u16` of the bytes it marks, count `u16` and for each listed set address `u16` and set `u32`, count `u16` and exit rows |
@@ -1756,6 +1756,102 @@ example `[successor without a row table=0 book=1 row=0 pc=$8040 node=0 target=0]
 `fact without an owner` has no such number. A file that can't be read as one of books
 ends its message with `[file of books table=0]`.
 `tests/test_lift_joint.py` writes small files from scratch.
+
+#### A price of several bytes
+
+In format 1 the price of a row is `g` plus one byte. Format 2 has a list of up to
+eight **terms**, so that a price can follow a distance of two bytes, a fraction and
+counters that fall, all at once:
+
+```text
+price = g + sum of weight * part        part = byte, or 255 - byte for a term that falls
+```
+
+As before, the price may rise by at most `d` for every frame and not at all
+otherwise. The rows don't have to know the bytes: the checker reads the terms from
+the machine's RAM, and `g` is only the part that the row adds.
+
+| Field of the header | Content |
+|---|---|
+| Magic, format | `RLTJ`, `u32` = 2 |
+| Terms | count `u16`, at most 8; each: address `u16`, weight `u32`, direction `u8`: 0 = the byte itself, 1 = 255 - byte |
+| `d` | `u32` |
+
+Everything after the header is as in format 1. A count above 8 or another direction
+is refused. A distance in `lo` and `hi` that rises by at most 2.5 a frame is, for
+example, the terms `(lo, 2, 0)` and `(hi, 512, 0)` with `d` = 5. If the program also
+keeps a fraction in a byte, `(fraction, 1, 0)`, `(lo, 256, 0)`, `(hi, 65536, 0)` and
+`d` = 640 say it without any rounding. No row rounds: the only division by `d` is the
+comparison at the bond. A term that falls gives a countdown a price: each step down
+costs its weight.
+
+**A write to a byte of a term.** For every state of the row's split, the byte has to
+be known exactly before and after the instruction, or the row is refused. What the
+next row may have as its `g` is
+
+```text
+g + weight * (part before) - weight * (part after)
+```
+
+and the next row needs one `g` for the whole split, so the worst pair of an old and a
+new value decides. That can't be negative. A byte that wraps from 0 to 255 is
+therefore a rise by 255 and not a fall by 1. The bytes that an interrupt pushes
+follow the same rule.
+
+**The bond.** Let `top` be the greatest sum of the terms that the member's known bits
+and the sets listed in the entry allow. Let `bot` be the least sum that the known bits
+and the listed sets of the exit allow. With `h` and `h'` for the bounds of the member
+and of the exit's member it takes
+
+```text
+d * h + g(entry) + top < d * h' + d + g(exit) + bot
+```
+
+So the exit has to say itself how far the bytes have come at least. In format 1, `top`
+is as it always was, the byte if the entry knows it and otherwise 255, and `bot` is 0.
+
+**Contracts.** There is no field for how much a contract may move the bytes. It is
+`g(entry) - g(exit)` in units of the price: if the distance has weight 2 and may rise
+by 3 inside the contract without a frame's end, the exit has a `g` that is 6 lower.
+The rows of the contract show it, and a caller adds it up by itself.
+
+**What a generator has to write.** A relation of the file is any set of pairs of byte
+values, so it can also say "the sum of the byte and something from 0 to 3". Take
+`CLC; LDA lo; ADC step; STA lo; LDA hi; ADC #0; STA hi`, where `step` has the set
+0 to 3 in the table, `K` is the weight of `lo` and `256 * K` that of `hi`:
+
+| Row at | Carry | Facts | Splits | `g` |
+|---|---|---|---|---|
+| `LDA lo` | 0 | | | `G` |
+| `ADC step` | 0 | `(A, lo)` in SAME | `A`, `step` | `G` |
+| `STA lo` | 0 | `(A, lo)` in UP | `A`, `lo` | `G` |
+| `STA lo` | 1 | `(A, lo)` in OVER | `A`, `lo` | `G` |
+| `LDA hi` | 0 | | | `G - 3 * K` |
+| `LDA hi` | 1 | | | `G + 253 * K` |
+| `ADC #0` | 0 | `(A, hi)` in SAME | `A` | `G - 3 * K` |
+| `ADC #0` | 1 | `(A, hi)` in SAME | `A` | `G + 253 * K` |
+| `STA hi`, not carried | 0 | `(A, hi)` in SAME | `A`, `hi` | `G - 3 * K` |
+| `STA hi`, carried | 0 | `(A, hi)` in NEXT | `A`, `hi` | `G + 253 * K` |
+| after it | 0 | | | `G - 3 * K` |
+
+The relations are SAME = `(v, v)`, UP = `(w + s, w)` for `s` from 0 to 3 without a
+carry, OVER = `(w + s - 256, w)` for those with one, and NEXT = `(w + 1, w)` for `w`
+below 255. The table's set of `hi` has to exclude 255 here; otherwise `ADC #0` can set
+the carry again, and that successor needs a row of its own. A pair is written with the
+address `$800` for A, `$801` for X and `$802` for Y.
+
+- The low byte wraps before the high byte is raised. In between, the row's `g` has the
+  253 steps that the price lost, and the store to `hi` spends them again.
+- Every row whose instruction writes a byte of a term needs splits that make the byte
+  and the new value exact: the register and the byte for a store, the byte alone for
+  `INC` and `DEC`. The facts of the row keep the split small. Without them a store has
+  65536 states, and the worst pair will be refused.
+- A set that follows from a pair has to be listed at the exit. If the table relates a
+  byte `p` with `hi`, then the step into the exit's row may use that pair to show the
+  set of `hi`, provided that `p` is exact in the row before the step or in each state
+  of its split. At the return from a contract only the facts of its exit count.
+- If all parts of the bound are in one price, time saved in one of them isn't lost in
+  another: what one term gains, `g` or another term can use.
 
 #### Locating a failed check
 
