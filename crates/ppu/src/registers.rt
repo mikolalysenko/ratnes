@@ -230,10 +230,12 @@ pub fn write_with_bus(
 }
 
 /// A write to `$2003`. OAMADDR follows the data bus for as long as M2 is high, first the byte that
-/// was there before (`before`, `$20` for `STA $2003`) and then the CPU's, and no step of
-/// evaluation moves it (`addr_held`). When M2 falls just as evaluation loads the next address, in
-/// the first half of an odd dot, the write is lost. Read from the 2C02's netlist in all four
-/// positions of the clocks (docs/semantics-ppu.md).
+/// was there before (`before`, `$20` for `STA $2003`) and then the CPU's. It happens here right after
+/// the dot in which M2 rises (`nes::access_at`), and M2 stays high for one or two dots more. An odd
+/// dot of evaluation then shows the byte at the new address, or at `before` where the CPU's byte only
+/// comes in the next dot. Evaluation's step out of the dot is made before the write takes hold of
+/// OAMADDR, but whether it was the last one is seen at its end. Read from the 2C02's netlist in all
+/// four positions of the clocks (docs/semantics-ppu.md).
 /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR
 /// https://www.nesdev.org/wiki/Visual_2C02
 fn write_oam_addr(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
@@ -245,19 +247,60 @@ fn write_oam_addr(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     }
     ensures sem { ppu.new ≡ specs.reg_write_oam_addr ppu.old «data» before moment }
 {
-    let ago: u16 = if moment.open_at_rise { 2 } else { 1 };
-    let at_addr = !ppu.rendering_active || super::sprites::uses_primary(ppu, ppu.dot.saturating_sub(ago));
-    if at_addr && ppu.spr.addr_copies {
+    let last = ppu.dot.saturating_sub(1);
+    let old = super::sprites::addr_at_rise(ppu);
+    if ppu.dot == 1 && ppu.rendering_active && !moment.open_at_rise {
+        turn_again(ppu, if moment.open_at_value { before } else { data });
+    }
+    if ppu.spr.addr_copies && super::sprites::shows_primary(ppu) {
         spoil_rows(ppu, data, before, moment);
     }
-    let falls = (ppu.dot + moment.starts as u16).saturating_sub(1);
-    if !super::sprites::reloads_addr(ppu, falls) || moment.starts <= moment.middles {
-        ppu.oam_addr = data;
+    let shown = if moment.open_at_rise && !moment.open_at_value { before } else { data };
+    let odd = last & 1 == 1;
+    let evaluates = super::sprites::evaluates(ppu, last);
+    if evaluates && odd {
+        ppu.spr.oam_read_latch = super::sprites::primary_byte(ppu, shown);
+        ppu.spr.eval_from = super::sprites::settled_addr(ppu, old, moment.open_at_rise);
+    } else if evaluates {
+        ppu.spr.eval_from = shown;
     }
-    ppu.spr.addr_held = moment.starts > 1;
-    let last = ppu.dot.saturating_sub(1);
-    if ppu.rendering_active && last > 64 && super::sprites::uses_primary(ppu, last) {
-        ppu.spr.oam_read_latch = super::sprites::primary_byte(ppu, data);
+    ppu.spr.addr_held = holds_addr(moment, evaluates && odd);
+    ppu.oam_addr = data;
+}
+
+/// `sprites::turn_rows` once more, for a write to `$2003` that puts `addr` into OAMADDR in the first
+/// half of dot 0, before the row is open.
+/// https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+fn turn_again(ppu: &mut Ppu, addr: u8)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.reg_turn_again ppu.old addr }
+{
+    let t = timing::region_timing(ppu.region);
+    let ends = ppu.scanline == t.post_render_line;
+    if ends || ppu.scanline == t.pre_render_line {
+        super::sprites::turn_rows(ppu, addr, ends);
+    }
+}
+
+/// What a write to `$2003` does to OAMADDR in the dot after the one in which M2 rises
+/// (`SpriteState::addr_held`). M2 falls in that dot in one position of the clocks, and otherwise in
+/// the next one. If evaluation loads its next address there (`loads`) and M2 falls during the load,
+/// the write is lost, and evaluation goes on from the address before it (`sprites::settled_addr`).
+/// https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+fn holds_addr(moment: Moment, loads: bool) -> u8
+    ensures sem { result ≡ specs.reg_holds_addr moment loads }
+{
+    if !moment.open_at_rise && !moment.open_at_value {
+        0
+    } else if !loads || !moment.open_at_value {
+        1
+    } else {
+        2
     }
 }
 

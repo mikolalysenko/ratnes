@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`16`** (`nes::FORMAT_VERSION`).
+Format version: **`17`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `17`: the sprites in `PPU\0` have `eval_copies` (`bool`) behind `eval_from`, and `addr_held` became a `u8`, in `save` and `key`: what a write to `$2003` leaves of evaluation's own step.
 - Version `16`: added `memories_readable` and `skips_dot` (both `bool`) to `PPU\0` behind `reset_wired`, in `save` and `key`: which PPU of the region it is.
 - Version `15`: every MMC3 has `irq_reload_held` behind `irq_reload`, in `save` and `key`: whether the last clock of its counter answered a write to `$C001`. `revision` has two more values, for the MMC3s made by NEC.
 - Version `14`: `PPU\0` follows the PPU's model of register effects by the position of the clocks, in `save` and `key`. Gone are `oam_corrupt_pending` and `odd_skip_latched`, and in the sprites `eval_oam1_overflow`, `eval_oam2_full`, `eval_done_mode`, `fetch_pat_lo`, `fetch_pat_hi` and `fetch_addr_lo`. New are `early`, `was_on`, `next_access` and `addr_high` in the background and `eval_end`, `addr_held`, `addr_copies`, `fetch_tile`, `fetch_attr` and `fetch_row` in the sprites. `ppudata_read_cooldown` goes up to 18. `addr_latch` holds the low half of the address of the last access or fetch, and no longer follows `$2006`.
@@ -51,8 +52,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `16` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `16` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `17` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `17` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -151,7 +152,7 @@ Owner: `crates/ppu/src/state.rt`.
 8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_WAIT_MAX`), `v_copy_delay` (`<= V_COPY_WAIT_MAX`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_PENDING_MAX`), `ppudata_read_cooldown` (`<= PPUDATA_WRITE_COOLDOWN`), `out_pipe` (`[u16; 2]`, each `<= 511`), `io_latch`, `latch_age` (`[u64; 8]`)
 9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `sprite0_hit_pending`, `sprite_overflow_pending`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `warming_up` (all `bool`)
 10. Background (`BgState`): `latch_nt`, `latch_at` (`<= 3`), `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`), `early` (`bool`), `was_on` (`bool`), `next_access` (`<= 12`), `addr_high` (`<= 63`)
-11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`), `eval_end` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `eval_from`, `addr_held` (`bool`), `addr_copies` (`bool`), `fetch_tile`, `fetch_attr`, `fetch_row` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`), `active` (`[bool; 8]`), `counting_reset_pending` (`bool`)
+11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`), `eval_end` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `eval_from`, `eval_copies` (`bool`), `addr_held` (`u8`; `0` to `2`, and more counts as `0`), `addr_copies` (`bool`), `fetch_tile`, `fetch_attr`, `fetch_row` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`), `active` (`[bool; 8]`), `counting_reset_pending` (`bool`)
 
 ### `APU\0` (2A03 Audio Processing Unit)
 

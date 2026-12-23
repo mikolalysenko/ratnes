@@ -13,7 +13,7 @@ from Rattle.ppu.specs.Background use access_lands, bg_raises_ale, bg_step_access
 from Rattle.ppu.specs.Latch use reg_refresh_latch
 from Rattle.ppu.specs.Palette use mirror_index, read_color
 from Rattle.ppu.specs.Sprites use
-    spr_addr_at_rise, spr_copy_row, spr_primary_byte, spr_reloads_addr, spr_uses_primary
+    spr_addr_at_rise, spr_copy_row, spr_evaluates, spr_primary_byte, spr_settled_addr, spr_shows_primary, spr_turn_rows
 from Rattle.ppu.specs.Timing use increment_x, increment_x_v, increment_y, increment_y_v, ppu_is_rendering, region_timing
 from Rattle.ppu.types use Ppu, registers-Moment as Moment
 from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌
@@ -356,27 +356,58 @@ reg_spoil_rows ppu byte before moment =
   let p2 = cond moment.open_at_value (spr_copy_row p1 (before / 8) (byte / 8)) p1 in
   record ppu { oam = p2.oam; spr = record ppu.spr { secondary_oam = p2.spr.secondary_oam } }
 
--- Writes OAMADDR ($2003). It follows the data bus while M2 is high, and no step of evaluation moves
--- it (`addr_held`); a write that falls just as evaluation loads the next address is lost.
+-- `spr_turn_rows` once more, for a write to `$2003` that puts `addr` into OAMADDR in the first half
+-- of dot 0, before the row is open.
+-- https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+abbrev pub reg_turn_again : Ppu → ℕ → Ppu
+reg_turn_again ppu addr =
+  let t = region_timing ppu.region in
+  let ends = eqb ppu.scanline t.post_render_line in
+  cond (ends || eqb ppu.scanline t.pre_render_line) (spr_turn_rows ppu addr ends) ppu
+
+-- What a write to `$2003` does to OAMADDR in the dot after the one in which M2 rises: 0 nothing; 1
+-- the written value stays; 2 the write is lost, as M2 falls just when evaluation loads its next
+-- address (`loads`).
+-- https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+abbrev pub reg_holds_addr : Moment → Bool → ℕ
+reg_holds_addr moment loads =
+  cond (not moment.open_at_rise && not moment.open_at_value) 0
+    (cond (not loads || not moment.open_at_value) 1 2)
+
+-- Writes OAMADDR ($2003), right after the dot in which M2 rises. OAMADDR follows the data bus while
+-- M2 is high, first the byte `before` and then the CPU's. An odd dot of evaluation then shows the
+-- byte at the new address, or at `before` where the CPU's byte only comes in the next dot, and what
+-- evaluation goes on with is settled by the address before the write.
+-- https://www.nesdev.org/wiki/PPU_registers#OAMADDR
+unfoldable pub reg_oam_addr_body : Ppu → ℕ → ℕ → Moment → Ppu
+reg_oam_addr_body ppu byte before moment =
+  let last = ppu.dot - 1 in
+  let old = spr_addr_at_rise ppu in
+  let p0 = cond (eqb ppu.dot 1 && ppu.rendering_active && not moment.open_at_rise)
+    (reg_turn_again ppu (cond moment.open_at_value before byte)) ppu in
+  let p1 = cond (p0.spr.addr_copies && spr_shows_primary p0) (reg_spoil_rows p0 byte before moment) p0 in
+  let shown = cond (moment.open_at_rise && not moment.open_at_value) before byte in
+  let odd = eqb (bit_and last 1) 1 in
+  let evaluates = spr_evaluates p1 last in
+  let p2 = record p1 { spr = record p1.spr {
+    oam_read_latch = cond (evaluates && odd) (spr_primary_byte p1 shown) p1.spr.oam_read_latch;
+  } } in
+  record ppu {
+    oam = p1.oam;
+    oam_addr = byte;
+    spr = record p2.spr {
+      eval_from = cond (evaluates && odd) (spr_settled_addr p2 old moment.open_at_rise)
+        (cond evaluates shown p1.spr.eval_from);
+      addr_held = reg_holds_addr moment (evaluates && odd);
+    };
+  }
+
+-- `reg_oam_addr_body`, which changes no more than OAM, its address and evaluation's own state.
 -- https://www.nesdev.org/wiki/PPU_registers#OAMADDR
 abbrev pub reg_write_oam_addr : Ppu → ℕ → ℕ → Moment → Ppu
 reg_write_oam_addr ppu byte before moment =
-  let ago = cond moment.open_at_rise 2 1 in
-  let at_addr = not ppu.rendering_active || spr_uses_primary ppu (ppu.dot - ago) in
-  let p1 = cond (at_addr && ppu.spr.addr_copies) (reg_spoil_rows ppu byte before moment) ppu in
-  let falls = ppu.dot + moment.starts - 1 in
-  let last = ppu.dot - 1 in
-  let shows = ppu.rendering_active && ltb 64 last && spr_uses_primary ppu last in
-  record ppu {
-    oam = p1.oam;
-    oam_addr = cond (not (spr_reloads_addr ppu falls) || leb moment.starts moment.middles)
-      byte ppu.oam_addr;
-    spr = record ppu.spr {
-      secondary_oam = p1.spr.secondary_oam;
-      addr_held = ltb 1 moment.starts;
-      oam_read_latch = cond shows (spr_primary_byte p1 byte) ppu.spr.oam_read_latch;
-    };
-  }
+  let q = reg_oam_addr_body ppu byte before moment in
+  record ppu { oam = q.oam; oam_addr = byte; spr = q.spr }
 
 -- CPU read of PPU register `reg` (0..7, mirrored modulo 8), at `moment` in the CPU's cycle.
 -- https://www.nesdev.org/wiki/PPU_registers
