@@ -35,8 +35,8 @@ PAL = 50.0070
 CALIBRATION = 3.4
 
 
-def games(filter_text):
-    for line in (HERE / "games.txt").read_text(encoding="utf-8").splitlines():
+def games(filter_text, listing="games.txt"):
+    for line in (HERE / listing).read_text(encoding="utf-8").splitlines():
         if line and not line.startswith("#") and filter_text.lower() in line.lower():
             yield line
 
@@ -74,6 +74,7 @@ def main():
     parser.add_argument("exe")
     parser.add_argument("--frames", type=int, default=1200)
     parser.add_argument("--filter", default="")
+    parser.add_argument("--list", default="games.txt", help="boards.txt has one game for each mapper")
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--extra", default="", help="more arguments for `run`")
     parser.add_argument("--race", default="", help="run tools/racecheck this way")
@@ -84,7 +85,7 @@ def main():
     rows = []
     with tempfile.TemporaryDirectory() as temp:
         calibration = Calibration(args.exe, folder, temp) if args.calibrate and args.race else None
-        for name in games(args.filter):
+        for name in games(args.filter, args.list):
             archive = folder / (name + ".zip")
             if not archive.exists():
                 print(f"{'-':>8}  {name}: no such file")
