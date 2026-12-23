@@ -16,7 +16,7 @@ The cutoffs are the ones with which programs whose authors ran them on consoles 
 print there, in each of the four positions:
 
 - blargg's `ppu_vbl_nmi` and `vbl_nmi_timing`, whose author measured the flag, the interrupt and
-  the sprite flags on his console by position (https://forums.nesdev.org/viewtopic.php?p=58523#p58523),
+  the sprite flags on a console by position (https://forums.nesdev.org/viewtopic.php?p=58523#p58523),
 - AccuracyCoin (https://github.com/100thCoin/AccuracyCoin),
 - blargg's `nmi_sync` (https://www.nesdev.org/wiki/Consistent_frame_synchronization).
 

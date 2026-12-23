@@ -9,7 +9,10 @@ a dot of the access depends on the quarter.
 `expected/clock_edges.txt` holds programs of the kind that such effects show in, and what each
 leaves in RAM on a switch-level simulation of the two chips, made from the netlists of Visual 2A03
 and Visual 2C02 (https://www.nesdev.org/wiki/Visual_2C02), with a memory on the PPU's bus that
-answers in 140 ns. The netlists are not in this repository. A program switches rendering on, accesses
+answers in 140 ns, and with the console's delay between the chips, which the netlists do not have:
+the PPU sees the CPU's lines 140 ns late, about as long as a signal takes there and back on a
+console (docs/pinning.md, "The CPU's cycle among the dots"). The netlists are not in this repository.
+A program switches rendering on, accesses
 the registers of its group twenty times or so with random values at random distances, switches
 rendering off and reads back what is left. Random programs of a group were run on both machines, and
 the file has the first six of each on which the two agree in all four positions; those on which they
@@ -17,7 +20,7 @@ don't are counted, with the reasons known, in docs/semantics-ppu.md.
 
 A line of the file: the group (letters r and w for reads and writes, then the register; `rr` has two
 reads in neighbouring cycles and INC $2007, `3v` writes $2003 in the vertical blank, `3s` twice while
-rendering, and `le` around dot 0 of the line after the picture or of the pre-render line), the
+rendering, `1o` writes $2001 and reads all of OAM, and `le` around dot 0 of the line after the picture or of the pre-render line), the
 program's number, the CPU cycles it takes, its code, and the bytes that it writes from $0300 on, for each
 position.
 
@@ -44,7 +47,7 @@ ROWS = os.path.join(HERE, "expected", "clock_edges.txt")
 # The four positions as `alignment`, `dot offset` and `get first` of a movie's power-on state, and
 # the CPU cycle, counted from power-on, in which `boot` hands over in each.
 POSITIONS = [(0, 0, 0), (3, 0, 0), (2, 2, 1), (1, 1, 1)]
-STARTS = [176_856, 206_642, 176_857, 176_857]
+STARTS = [206_642, 206_642, 176_857, 176_857]
 PROGRAM = 0xC000
 RESULTS = 0x0300
 
@@ -152,7 +155,7 @@ class ChipTests(unittest.TestCase):
                     got = run.result()[RESULTS : RESULTS + len(want)]
                     self.assertEqual(got.hex(), want.hex())
         self.assertEqual({group for group, *_ in rows}, set(
-            "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr 3v 3s all w3 134 le".split()))
+            "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr all 1o 3v 3s w3 134 le".split()))
 
 
 # Where `bank_switcher` writes to its board, and the bank that comes in.
@@ -270,13 +273,13 @@ class ConsoleTests(unittest.TestCase):
 
     def test_two_reads_in_neighbouring_cycles(self):
         # LDA $20FF,X: the CPU reads $2007 twice in a row. The second line printed is
-        # "32 44 55 66 77", "22 33 44 55 66", "22 44 55 66 77" and "02 44 55 66 77".
-        self.assert_crcs("double_2007_read", ["E52F41A5", "F018C287", "85CFD627", "440EF923"])
+        # "22 44 55 66 77", "02 44 55 66 77", "32 44 55 66 77" and "22 33 44 55 66".
+        self.assert_crcs("double_2007_read", ["85CFD627", "440EF923", "E52F41A5", "F018C287"])
 
     def test_reads_that_a_dmc_dma_repeats(self):
         # A halted CPU reads $2007 again in each cycle.
         # https://www.nesdev.org/wiki/DMA#Register_conflicts
-        self.assert_crcs("dma_2007_read", ["5E3DF9C4", "159A7A8F", "5E3DF9C4", "5E3DF9C4"])
+        self.assert_crcs("dma_2007_read", ["5E3DF9C4", "5E3DF9C4", "5E3DF9C4", "159A7A8F"])
 
     def test_a_background_switched_off_late(self):
         """scanline.nes switches the background off just before a block of stars. Which of the block's

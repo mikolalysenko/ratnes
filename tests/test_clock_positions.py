@@ -13,10 +13,7 @@ at the finest timing in the other three as well:
   vertical blank and of the hit and overflow flags, and the overflow flag's start. No program of
   that author's prints them by the dot, and AccuracyCoin passes in every position without them (docs/pinning.md, "The CPU's cycle among the dots").
 - AccuracyCoin, "designed for an NTSC console with an RP2A03G CPU and RP2C02G PPU"
-  (https://github.com/100thCoin/AccuracyCoin): every test passes in every position but
-  one of "$2004 behavior", which fails in a single position. There rendering goes off in the middle of
-  OAM's access and a row of OAM is copied (https://www.nesdev.org/wiki/Errata#Video). That it is this
-  position is UNPINNED.
+  (https://github.com/100thCoin/AccuracyCoin): every test passes in every position.
 - `nmi_sync`'s NTSC demo, whose reference lines give the one or two columns in which its line may
   begin (https://www.nesdev.org/wiki/Consistent_frame_synchronization).
 """
@@ -78,11 +75,13 @@ def run(path, position, frames, *args):
     return done.stdout
 
 
-def passes(path, position):
-    text = run(path, position, 900, "--blargg")
-    if "no-signature" in text:
-        text = run(path, position, 600, "--screen")
-    text = text.upper()
+# The sets whose programs only print their result; the others leave it at $6000 as well.
+ON_SCREEN = {"vbl_nmi_timing", "sprite_hit_tests_2005.10.05", "sprite_overflow_tests",
+             "blargg_ppu_tests_2005.09.15b"}
+
+
+def passes(path, position, on_screen):
+    text = (run(path, position, 300, "--screen") if on_screen else run(path, position, 900, "--blargg")).upper()
     return ("PASSED" in text or "$01" in text) and "FAILED" not in text
 
 
@@ -98,7 +97,8 @@ class PositionTests(unittest.TestCase):
             names = sorted(name for name in os.listdir(os.path.join(root, *folder.split("/"))) if name.endswith(".nes"))
             self.assertEqual(len(names), count, folder)
             jobs += [(folder + "/" + name, position) for name in names for position in range(4)]
-        results = self.pool(lambda rel, at: passes(os.path.join(root, *rel.split("/")), POSITIONS[at]), jobs)
+        results = self.pool(lambda rel, at: passes(os.path.join(root, *rel.split("/")), POSITIONS[at],
+                                                     rel.split("/")[0] in ON_SCREEN), jobs)
         for (rel, position), passed in results:
             with self.subTest(rom=rel, position=position):
                 fails = rel in ELSEWHERE or position == SOONER and rel in NMI_SOONER
@@ -123,9 +123,7 @@ class PositionTests(unittest.TestCase):
                 _tests, results, _ram, _screen, errors = found
                 self.assertEqual(errors, [])
                 self.assertEqual(len(results), 147)
-                failed = {name: result for name, result in results.items() if result != "pass"}
-                copies = POSITIONS.index(start) == 2
-                self.assertEqual(failed, {"PPU Misc. / Address $2004 behavior": "fail A"} if copies else {})
+                self.assertEqual({name: result for name, result in results.items() if result != "pass"}, {})
 
     def test_a_line_drawn_by_a_timed_write(self):
         path = need(self, "nes-test-roms", "nmi_sync", "demo_ntsc.nes")

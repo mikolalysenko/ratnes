@@ -10,11 +10,12 @@ Hardware references:
   reliably on one of the four possible CPU-PPU alignments at power/reset. For one other alignment,
   it occurs sometimes."
 
-The one sure position is here alignment 2 (dots begin at master clocks 2, 6 and 10 of the CPU's
-cycle), where a dot ends between the PPU seeing the write (`access_at` in `crates/nes/src/lib.rt`)
-and the CPU's byte reaching it (`Timing::byte_at`). The one that does it "sometimes" has the dot's
-end within nanoseconds of the byte: ratnes gives it the new byte, always. Which of blargg's
-positions is which is not in the post.
+The one sure position is here alignment 0 (dots begin at master clocks 4, 8 and 12 of the CPU's
+cycle), where a dot ends between M2's rise and the CPU's byte (`seen` in `crates/ppu/src/registers.rt`).
+It is the one in which the simulated chips do it with the console's delay between them (the programs
+of group `w0` in `expected/clock_edges.txt`); without that delay it was alignment 2, which stood here
+until 2026-12-23. The position that does it "sometimes" has the dot's end within nanoseconds of the
+byte: ratnes gives it the new byte, always. Which of blargg's positions is which is not in the post.
 """
 import os
 from pathlib import Path
@@ -44,7 +45,7 @@ WRITE = 7016
 STEP = 29781  # rendering off at odd-frame skip, one frame plus one dot
 
 # One position of the four (see above), and one dot of the twenty.
-EXPECTED_GLITCH_CELLS = [(2, 9)]
+EXPECTED_GLITCH_CELLS = [(0, 9)]
 
 
 def _build_sweep(emit_init, emit_write, write_cycles, after_write_restore=None, restore_cycles=0):
