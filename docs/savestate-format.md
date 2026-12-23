@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`13`** (`nes::FORMAT_VERSION`).
+Format version: **`14`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `14`: `PPU\0` follows the PPU's model of register effects by the position of the clocks, in `save` and `key`. Gone are `oam_corrupt_pending` and `odd_skip_latched`, and in the sprites `eval_oam1_overflow`, `eval_oam2_full`, `eval_done_mode`, `fetch_pat_lo`, `fetch_pat_hi` and `fetch_addr_lo`. New are `early`, `was_on`, `next_access` and `addr_high` in the background and `eval_end`, `addr_held`, `addr_copies`, `fetch_tile`, `fetch_attr` and `fetch_row` in the sprites. `ppudata_read_cooldown` goes up to 18. `addr_latch` holds the low half of the address of the last access or fetch, and no longer follows `$2006`.
 - Version `13`: added `eval_from` (`u8`) to the sprites in `PPU\0`, in `save` and `key`: OAMADDR before the last step of sprite evaluation.
 - Version `12`: board tag `46` in `CART` begins with a byte that says which kind of cartridge it is, and gained mapper 342.
 - Version `11`: the MMC5 (board tag `19` in `CART`) follows the PPU's reads as the chip does and has the vertical split; bit 1 of `vram[1025]` tells the CHR set written last.
@@ -48,8 +49,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `13` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `13` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `14` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `14` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -98,6 +99,7 @@ Fields that *are* kept in `key` because future execution can still observe them:
 - `Ppu::warmup_enabled` (read by `Ppu::reset`)
 - `Ppu::reset_wired` (read by `Ppu::reset`, and by `Nes::cycle` for the cartridge's lockout chip)
 - `Ppu::oam_prerender_copy` (read on pre-render dot 0 when rendering starts with `oam_addr >= 8`)
+- `SpriteState::addr_copies` (read by writes to `$2003`)
 - `Clock::ppu_wait` (relative master-clock countdown to the next PPU dot)
 - `Mmc1::write_cooldown` (relative 2-cycle countdown replacing the old absolute cycle counter)
 
@@ -143,10 +145,10 @@ Owner: `crates/ppu/src/state.rt`.
 5. `latch_decay_dots`: `u64`
 6. *(save only)* `power_on_oam`: `[u8; 256]`, `power_on_palette`: `[u8; 32]`, `power_on_vblank`: `bool`, `power_on_sprite_overflow`: `bool`
 7. `warmup_enabled`: `bool`, `oam_prerender_copy`: `bool`, `reset_wired`: `bool`
-8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_RENDER_DELAY_DOTS`), `v_copy_delay` (`<= V_COPY_DELAY_DOTS`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_READ_DELAY_DOTS`), `ppudata_read_cooldown` (`<= PPUDATA_READ_COOLDOWN_DOTS`), `out_pipe` (`[u16; 2]`, each `<= 511`), `oam_corrupt_pending` (`bool`), `io_latch`, `latch_age` (`[u64; 8]`)
-9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `sprite0_hit_pending`, `sprite_overflow_pending`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `odd_skip_latched`, `warming_up` (all `bool`)
-10. Background (`BgState`): `latch_nt`, `latch_at` (`<= 3`), `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`)
-11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`), `eval_oam1_overflow` (`bool`), `eval_oam2_full` (`bool`), `eval_done_mode` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `eval_from`, `fetch_pat_lo`, `fetch_pat_hi`, `fetch_addr_lo` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`), `active` (`[bool; 8]`), `counting_reset_pending` (`bool`)
+8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_WAIT_MAX`), `v_copy_delay` (`<= V_COPY_WAIT_MAX`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_PENDING_MAX`), `ppudata_read_cooldown` (`<= PPUDATA_WRITE_COOLDOWN`), `out_pipe` (`[u16; 2]`, each `<= 511`), `io_latch`, `latch_age` (`[u64; 8]`)
+9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `sprite0_hit_pending`, `sprite_overflow_pending`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `warming_up` (all `bool`)
+10. Background (`BgState`): `latch_nt`, `latch_at` (`<= 3`), `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`), `early` (`bool`), `was_on` (`bool`), `next_access` (`<= 12`), `addr_high` (`<= 63`)
+11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`), `eval_end` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `eval_from`, `addr_held` (`bool`), `addr_copies` (`bool`), `fetch_tile`, `fetch_attr`, `fetch_row` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`), `active` (`[bool; 8]`), `counting_reset_pending` (`bool`)
 
 ### `APU\0` (2A03 Audio Processing Unit)
 

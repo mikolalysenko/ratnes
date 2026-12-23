@@ -63,6 +63,27 @@ hardware behaviour; they are listed separately below each hardware result.
 | 6 | `crates/cart/src/board/mmc1.rt` | `Mmc1::new` power-on `control` | `0x0C` | `https://www.nesdev.org/wiki/MMC1` | `0x0B`: pass HW (2 synth) | `0x0D`: pass | **not pinned** |
 | 6 | `crates/cart/src/board/mmc1.rt` | `Mmc1::prg_ram_enabled` (bit 4 gate) | enabled (MMC1B/C) | `https://www.nesdev.org/wiki/MMC1` | `true` (MMC1A): pass HW (1 synth) | — | **not pinned** |
 
+## After the PPU's model of the clocks' four positions (issue #42)
+
+The sweeps below were made when the delays of `$2001`, `$2006` and `$2007` were constants. They are
+gone from the code since, and their rows are kept as the record of what was measured then:
+`MASK_RENDER_DELAY_DOTS`, `V_COPY_DELAY_DOTS`, `PPUDATA_READ_DELAY_DOTS`,
+`PPUDATA_WRITE_DELAY_DOTS`, `odd_skip_latched` and `vis_oam_corrupt_dot`. The line numbers of
+`crates/ppu` in the tables, and in `tools/pin/manifest_ppu.json`, are those of that time too.
+
+The dot in which such an access acts now follows from the position of the clocks (`Moment`; the
+rules are in [semantics-ppu.md](semantics-ppu.md#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks)),
+and this is what pins it:
+
+| What | Pinned by |
+| --- | --- |
+| `$2001`, `$2006`, `$2007` while rendering, in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 90 programs |
+| the same in position 0 | AccuracyCoin (147 of 147), which held the constants to `2..=3`, `>= 3` and `5..=6` |
+| `$2007` twice in neighbouring cycles, outside rendering | recorded on consoles, for each position: `double_2007_read.nes`, `dma_2007_read.nes`, `dma_2007_write.nes`, `read_write_2007.nes` |
+| rows of OAM that a write to `$2003` copies (`--oam-addr-copies on`) | the 2C02's netlist: the groups `3v` and `3s` there |
+| the odd frame's missing dot, decided at the end of dot 339 | `ppu_vbl_nmi/10-even_odd_timing.nes`, and the netlist |
+| all of these on PAL consoles and the Dendy | nothing: UNPINNED |
+
 ## Detailed failure lists
 
 - **NTSC `write_at = 8`** (`crates/nes/src/clock.rt`):

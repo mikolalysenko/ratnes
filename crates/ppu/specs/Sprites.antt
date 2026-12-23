@@ -8,12 +8,12 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Rattle.cart.types use Cart
-from Rattle.ppu.specs.Background use bg_bus_ale, bg_bus_read, nt_addr
+from Rattle.ppu.specs.Background use access_lands, bg_bus_ale, bg_bus_read, bg_names_ale, bg_names_read, bus_only
 from Rattle.ppu.specs.Timing use region_timing
 from Rattle.ppu.types use Ppu, sprites-SpriteState as SpriteState
 from RattleGenerated.Prelude use
-    Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, pos, true,
-    ℤ, ◌&&◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌, ◌||◌
+    Bool, bit_and, bit_or, bit_xor, cond, eqb, false, leb, ltb, not, pos, true,
+    ℤ, ◌&&◌, ◌||◌
 from native.List use get_or, replicate, set
 
 -- Power-on state of secondary OAM, evaluation counters, and sprite slots.
@@ -23,15 +23,15 @@ spr_new = record {
   oam2_addr = 0;
   oam2_overflow = false;
   eval_copy_step = 0;
-  eval_oam1_overflow = false;
-  eval_oam2_full = false;
-  eval_done_mode = false;
+  eval_end = false;
   sprite0_in_next = false;
   oam_read_latch = 255;
   eval_from = 0;
-  fetch_pat_lo = 0;
-  fetch_pat_hi = 0;
-  fetch_addr_lo = 0;
+  addr_held = false;
+  addr_copies = false;
+  fetch_tile = 0;
+  fetch_attr = 0;
+  fetch_row = 0;
   pat_lo = replicate 8 0;
   pat_hi = replicate 8 0;
   attr = replicate 8 0;
@@ -41,51 +41,71 @@ spr_new = record {
   counting_reset_pending = false;
 }
 
+-- `ppu` with what the sprite unit can change taken from `q`: both OAMs and their addresses, the
+-- state of its evaluation and fetches, and the overflow flag on its way.
+abbrev pub spr_only : Ppu → Ppu → Ppu
+spr_only ppu q = record ppu {
+  oam = q.oam;
+  oam_addr = q.oam_addr;
+  sprite_overflow_pending = q.sprite_overflow_pending;
+  spr = q.spr;
+}
+
+-- The byte of secondary OAM at its present address.
+abbrev pub spr_secondary_byte : Ppu → ℕ
+spr_secondary_byte ppu = get_or ppu.spr.secondary_oam (bit_and ppu.spr.oam2_addr 31) 0
+
 -- Increments 5-bit `oam2_addr` unless `oam2_overflow` freezes it.
 -- Wrapping 31 -> 0 raises `oam2_overflow`.
 -- https://www.nesdev.org/wiki/PPU_sprite_evaluation
 abbrev pub spr_inc_oam2_addr : Ppu → Ppu
 spr_inc_oam2_addr ppu =
-  cond ppu.spr.oam2_overflow
-    ppu
-    (let next = bit_and ((ppu.spr.oam2_addr + 1) % 256) 31 in
-     record ppu {
-       spr = record ppu.spr {
-         oam2_addr = next;
-         oam2_overflow = eqb next 0;
-       };
-     })
+  let next = bit_and ((ppu.spr.oam2_addr + 1) % 256) 31 in
+  record ppu {
+    spr = record ppu.spr {
+      oam2_addr = cond ppu.spr.oam2_overflow ppu.spr.oam2_addr next;
+      oam2_overflow = cond ppu.spr.oam2_overflow true (eqb next 0);
+    };
+  }
 
--- Clears secondary OAM to $FF during dots 1..=64 of visible scanlines.
+-- Starts the secondary OAM's address over, and lets it count again, as rendering does after dots
+-- 64, 256 and 340.
 -- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub spr_restart_secondary : Ppu → Ppu
+spr_restart_secondary ppu = record ppu { spr = record ppu.spr { oam2_addr = 0; oam2_overflow = false } }
+
+-- Clears secondary OAM to $FF during dots 1..=64 of visible scanlines, and with it what the last
+-- evaluation left.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+unfoldable pub spr_clear_body : Ppu → ℕ → Ppu
+spr_clear_body ppu dot =
+  let p1 = cond (eqb (bit_and dot 1) 1)
+    (record ppu { spr = record ppu.spr { oam_read_latch = 255 } })
+    (spr_inc_oam2_addr (record ppu { spr = record ppu.spr {
+       secondary_oam = set ppu.spr.secondary_oam (bit_and ppu.spr.oam2_addr 31) 255;
+       oam_read_latch = 255;
+     } })) in
+  let p2 = record p1 { spr = record p1.spr { eval_copy_step = 0; eval_end = false } } in
+  cond (eqb dot 64) (spr_restart_secondary p2) p2
+
 abbrev pub spr_clear_step : Ppu → ℕ → Ppu
-spr_clear_step ppu dot =
-  let s1 = cond (eqb dot 63)
-    (record ppu { spr = record ppu.spr { oam2_overflow = false } })
-    ppu in
-  let s2 = cond (eqb (bit_and dot 1) 1)
-    (record s1 { spr = record s1.spr { oam_read_latch = 255 } })
-    (let idx = bit_and s1.spr.oam2_addr 31 in
-     let s_w = record s1 {
-       spr = record s1.spr {
-         secondary_oam = set s1.spr.secondary_oam idx 255;
-         oam_read_latch = 255;
-       };
-     } in
-     spr_inc_oam2_addr s_w) in
-  cond (eqb dot 64)
-    (record s2 {
-      spr = record s2.spr {
-        oam2_addr = 0;
-        oam2_overflow = false;
-        eval_copy_step = 0;
-        eval_oam1_overflow = false;
-        eval_oam2_full = false;
-        eval_done_mode = false;
-        sprite0_in_next = false;
-      };
-    })
-    s2
+spr_clear_step ppu dot = record ppu { spr = (spr_clear_body ppu dot).spr }
+
+-- The sprite unit in dots 1..=256 of the pre-render line, where nothing is cleared or evaluated.
+-- https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+unfoldable pub spr_pre_render_body : Ppu → ℕ → Ppu
+spr_pre_render_body ppu dot =
+  let p1 = cond (ltb dot 64 && eqb (bit_and dot 1) 0) (spr_inc_oam2_addr ppu) ppu in
+  let p2 = cond (leb dot 64)
+    (record p1 { spr = record p1.spr { eval_copy_step = 0; eval_end = false } })
+    p1 in
+  let p3 = record p2 { spr = record p2.spr {
+    oam_read_latch = cond (leb dot 64) 255 (spr_secondary_byte p2);
+  } } in
+  cond (eqb dot 64 || eqb dot 256) (spr_restart_secondary p3) p3
+
+abbrev pub spr_pre_render_step : Ppu → ℕ → Ppu
+spr_pre_render_step ppu dot = record ppu { spr = (spr_pre_render_body ppu dot).spr }
 
 -- Sprite height in scanlines from PPUCTRL bit 5 (8 or 16).
 -- https://www.nesdev.org/wiki/PPU_registers#PPUCTRL
@@ -101,159 +121,144 @@ abbrev pub spr_in_range : ℕ → ℕ → ℕ → Bool
 spr_in_range line y ctrl =
   leb y line && ltb (line - y) (sprite_height_nat ctrl)
 
--- Normal-mode sprite evaluation step (neither OAM1 overflow nor OAM2 full).
+-- The byte of primary OAM at `addr`; the attribute byte has no bits 2-4.
+-- https://www.nesdev.org/wiki/PPU_OAM#Byte_2
+abbrev pub spr_primary_byte : Ppu → ℕ → ℕ
+spr_primary_byte ppu addr =
+  let b = get_or ppu.oam addr 0 in
+  cond (eqb (bit_and addr 3) 2) (bit_and b 227) b
+
+-- One of the four steps of a sprite's copy into secondary OAM. When the secondary address has
+-- wrapped already, this is one sprite too many: the overflow flag goes up and evaluation ends.
 -- https://www.nesdev.org/wiki/PPU_sprite_evaluation
-abbrev pub spr_eval_step_normal : Ppu → ℕ → ℕ → Ppu
-spr_eval_step_normal ppu dot val =
-  let dst = bit_and ppu.spr.oam2_addr 31 in
-  let prev = ppu.oam_addr in
-  let hit = spr_in_range ppu.scanline val ppu.ctrl in
-  let s1 = record ppu {
-    spr = record ppu.spr { secondary_oam = set ppu.spr.secondary_oam dst val };
-  } in
-  cond (eqb s1.spr.eval_copy_step 0)
-    (cond hit
-      (let s2 = cond (eqb dot 66)
-         (record s1 { spr = record s1.spr { sprite0_in_next = true } })
-         s1 in
-       let s3 = spr_inc_oam2_addr (record s2 { oam_addr = (prev + 1) % 256 }) in
-       record s3 { spr = record s3.spr { eval_copy_step = 1 } })
-      (let next = bit_and ((prev + 4) % 256) 252 in
-       let s2 = record s1 { oam_addr = next } in
-       cond (eqb next 0)
-         (record s2 { spr = record s2.spr { eval_oam1_overflow = true } })
-         s2))
-    (let s2 = spr_inc_oam2_addr s1 in
-     let s3 = cond s2.spr.oam2_overflow
-       (record s2 { spr = record s2.spr { eval_oam2_full = true } })
-       s2 in
-     let s4 = cond (ltb s3.spr.eval_copy_step 3)
-       (record s3 {
-         oam_addr = (prev + 1) % 256;
-         spr = record s3.spr { eval_copy_step = (s3.spr.eval_copy_step + 1) % 256 };
-       })
-       (let na = cond hit ((prev + 1) % 256) (bit_and ((prev + 1) % 256) 252) in
-        record s3 { oam_addr = na; spr = record s3.spr { eval_copy_step = 0 } }) in
-     cond (leb 252 prev && ltb s4.oam_addr 4)
-       (record s4 { spr = record s4.spr { eval_oam1_overflow = true } })
-       s4)
-
--- Full/overflow-mode sprite evaluation step, including the diagonal overflow bug.
--- https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
-abbrev pub spr_eval_step_full : Ppu → ℕ → Ppu
-spr_eval_step_full ppu val =
-  let prev = ppu.oam_addr in
-  cond (ppu.spr.eval_oam1_overflow || ppu.spr.eval_done_mode)
-    (record ppu { oam_addr = bit_and ((prev + 4) % 256) 252 })
-    (let hit = spr_in_range ppu.scanline val ppu.ctrl in
-     cond (eqb ppu.spr.eval_copy_step 0)
-       (cond hit
-         (record ppu {
-           sprite_overflow_pending = true;
-           oam_addr = (prev + 1) % 256;
-           spr = record ppu.spr { eval_copy_step = 1 };
-         })
-         (let n = bit_and ((prev / 4 + 1) % 256) 63 in
-          let m = bit_and ((bit_and prev 3 + 1) % 256) 3 in
-          let s1 = record ppu { oam_addr = bit_or ((n * 4) % 256) m } in
-          cond (eqb n 0)
-            (record s1 { spr = record s1.spr { eval_oam1_overflow = true } })
-            s1))
-       (let s1 = cond (ltb ppu.spr.eval_copy_step 3)
-          (record ppu {
-            oam_addr = (prev + 1) % 256;
-            spr = record ppu.spr { eval_copy_step = (ppu.spr.eval_copy_step + 1) % 256 };
-          })
-          (let na = cond hit ((prev + 1) % 256) (bit_and ((prev + 1) % 256) 252) in
-           record ppu {
-             oam_addr = na;
-             spr = record ppu.spr { eval_copy_step = 0; eval_done_mode = true };
-           }) in
-        cond (leb 252 prev && ltb s1.oam_addr 4)
-          (record s1 { spr = record s1.spr { eval_oam1_overflow = true } })
-          s1))
-
--- Sprite evaluation step during dots 65..=256 of visible scanlines.
--- https://www.nesdev.org/wiki/PPU_sprite_evaluation
-abbrev pub spr_eval_step : Ppu → ℕ → Ppu
-spr_eval_step ppu dot =
-  let s1 = cond (eqb dot 255)
-    (record ppu { spr = record ppu.spr { oam2_overflow = false } })
-    ppu in
-  cond (eqb (bit_and dot 1) 1)
-    (let addr = s1.oam_addr in
-     let raw = get_or s1.oam addr 0 in
-     let val = cond (eqb (bit_and addr 3) 2) (bit_and raw 227) raw in
-     let s2 = record s1 { spr = record s1.spr { oam_read_latch = val } } in
-     cond (eqb dot 256)
-       (record s2 { spr = record s2.spr { oam2_addr = 0 } })
-       s2)
-    (let sf = record s1 { spr = record s1.spr { eval_from = s1.oam_addr } } in
-     let val = sf.spr.oam_read_latch in
-     let s2 = cond (sf.spr.eval_oam1_overflow || sf.spr.eval_oam2_full)
-       (let latched = get_or sf.spr.secondary_oam (bit_and sf.spr.oam2_addr 31) 0 in
-        spr_eval_step_full (record sf { spr = record sf.spr { oam_read_latch = latched } }) val)
-       (spr_eval_step_normal sf dot val) in
-     cond (eqb dot 256)
-       (record s2 { spr = record s2.spr { oam2_addr = 0 } })
-       s2)
-
--- Rendering is on its way off: the last write to $2001 cleared both enable bits
--- and has not taken effect yet.
-abbrev pub ppu_turning_off : Ppu → Bool
-ppu_turning_off ppu = ltb 0 ppu.mask_delay && not ppu.mask_next_active
-
--- What is left of an evaluation that a write to $2001 stops at `ppu.dot`: the
--- increment that would come next adds one to OAMADDR instead of stepping to the
--- next sprite. A write that lands on an increment lets it step, and in half of
--- the positions the low two bits count up as well, from `eval_from`. `quarter`
--- is how long ago the last dot ended, in quarters of a dot. Read from the 2C02's
--- netlist (docs/semantics-ppu.md).
--- https://www.nesdev.org/wiki/PPU_sprite_evaluation
-unfoldable pub spr_eval_cut : Ppu → ℕ → Ppu
-spr_eval_cut ppu quarter =
-  let even = eqb (bit_and ppu.dot 1) 0 in
-  let late = eqb quarter 3 in
-  let p1 = cond (even && late) (spr_eval_step ppu ppu.dot) ppu in
-  cond ((even && late) || (not even && eqb quarter 0 && ltb 65 ppu.dot))
-    (let low = bit_and ((p1.spr.eval_from + 1) % 256) 3 in
-     record p1 { oam_addr = bit_or (bit_and p1.oam_addr 252) low })
-    (cond (even || late)
-      (record p1 { oam_addr = (p1.oam_addr + 1) % 256 })
-      p1)
-
--- What a write to $2001 with the enable bits `want` does to sprite evaluation and
--- OAMADDR when it turns rendering off during dots 65..=256: it cuts the evaluation
--- of a visible line, and in the last quarter before dot 257 it comes too late to
--- keep OAMADDR from its reset there.
-unfoldable pub spr_eval_off : Ppu → ℕ → Ppu
-spr_eval_off ppu quarter =
-  let t = region_timing ppu.region in
-  let visible = ltb ppu.scanline t.visible_lines in
-  let p1 = cond visible (spr_eval_cut ppu quarter) ppu in
-  cond (eqb ppu.dot 256 && eqb quarter 3 && (visible || eqb ppu.scanline t.pre_render_line))
-    (record p1 { oam_addr = 0 })
-    p1
-
-abbrev pub spr_eval_cuts : Ppu → Bool → Bool
-spr_eval_cuts ppu want =
-  ppu.rendering_active && not want && not (ppu_turning_off ppu)
-    && leb 65 ppu.dot && leb ppu.dot 256
-
--- Only OAMADDR, the evaluation's own state and its overflow flag can change.
-abbrev pub spr_eval_stop : Ppu → Bool → ℕ → Ppu
-spr_eval_stop ppu want quarter =
-  let q = cond (spr_eval_cuts ppu want) (spr_eval_off ppu quarter) ppu in
-  record ppu {
-    oam_addr = q.oam_addr; spr = q.spr; sprite_overflow_pending = q.sprite_overflow_pending;
+abbrev pub spr_copy_step : Ppu → Ppu
+spr_copy_step ppu =
+  let full = ppu.spr.oam2_overflow in
+  let p1 = spr_inc_oam2_addr ppu in
+  record p1 {
+    sprite_overflow_pending = cond full true ppu.sprite_overflow_pending;
+    spr = record p1.spr {
+      eval_end = cond full true ppu.spr.eval_end;
+      eval_copy_step = bit_and (ppu.spr.eval_copy_step + 1) 3;
+    };
   }
 
--- OAMADDR during the sprite fetches of dots 257..=320, while rendering is on: 0,
--- except that a write to $2001 seen at dot 256 has already stopped the reset.
--- https://www.nesdev.org/wiki/PPU_registers#OAMADDR
-abbrev pub spr_fetch_oam_addr : Ppu → ℕ → ℕ
-spr_fetch_oam_addr ppu dot =
-  cond (eqb dot 257 && eqb ppu.mask_delay 1 && not ppu.mask_next_active) ppu.oam_addr 0
+-- OAMADDR's step in an even dot of evaluation: up by one while a sprite is copied (`copies`), and
+-- otherwise on to the next multiple of four. The low two bits follow the byte that is shown, which
+-- is not the one judged once secondary OAM is full: the sprite overflow bug.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+abbrev pub spr_step_addr : Ppu → Bool → Ppu
+spr_step_addr ppu copies =
+  let from_ = ppu.oam_addr in
+  let shown = spr_in_range ppu.scanline ppu.spr.oam_read_latch ppu.ctrl in
+  let counts = not (eqb ppu.spr.eval_copy_step 0) || (shown && not ppu.spr.eval_end) in
+  let low = cond counts (bit_and ((from_ + 1) % 256) 3) 0 in
+  let stays = copies && not (eqb (bit_and from_ 3) 3) in
+  let high = cond stays (bit_and from_ 252) ((bit_and from_ 252 + 4) % 256) in
+  record ppu {
+    oam_addr = bit_or high low;
+    spr = record ppu.spr { eval_end = cond (not stays && eqb high 0) true ppu.spr.eval_end };
+  }
+
+-- Sprite evaluation step during dots 65..=256 of visible scanlines. An odd dot reads a byte; the
+-- even one after it judges it as a Y, unless a sprite is being copied, and writes it to secondary
+-- OAM, or once that is full or all sprites are seen shows secondary OAM's byte instead.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+unfoldable pub spr_eval_body : Ppu → ℕ → Ppu
+spr_eval_body ppu dot =
+  let judged = ppu.spr.oam_read_latch in
+  let at = bit_and ppu.spr.oam2_addr 31 in
+  let shows = ppu.spr.oam2_overflow || ppu.spr.eval_end in
+  let hit = eqb ppu.spr.eval_copy_step 0 && not ppu.spr.eval_end
+    && spr_in_range ppu.scanline judged ppu.ctrl in
+  let copies = hit || not (eqb ppu.spr.eval_copy_step 0) in
+  let p1 = record ppu { spr = record ppu.spr {
+    oam_read_latch = cond shows (get_or ppu.spr.secondary_oam at 0) judged;
+    secondary_oam = cond shows ppu.spr.secondary_oam (set ppu.spr.secondary_oam at judged);
+    sprite0_in_next = cond (eqb dot 66) hit ppu.spr.sprite0_in_next;
+  } } in
+  let p2 = cond copies (spr_copy_step p1) p1 in
+  let p3 = spr_step_addr (record p2 { spr = record p2.spr { eval_from = p2.oam_addr } }) copies in
+  cond (eqb (bit_and dot 1) 1)
+    (record ppu { spr = record ppu.spr { oam_read_latch = spr_primary_byte ppu ppu.oam_addr } })
+    (cond (eqb dot 256) (spr_restart_secondary p3) p3)
+
+abbrev pub spr_eval_step : Ppu → ℕ → Ppu
+spr_eval_step ppu dot = spr_only ppu (spr_eval_body ppu dot)
+
+-- Evaluation in the dot in which a write to `$2001` turns rendering off, the one in progress when
+-- M2 falls: an even dot still copies its byte but OAMADDR only counts up by one, and in an odd one
+-- its low two bits may count up once more (`early`). Read from the 2C02's netlist
+-- (docs/semantics-ppu.md); UNPINNED on the 2C07 and on the Dendy's PPU.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub spr_eval_last : Ppu → ℕ → Bool → Ppu
+spr_eval_last ppu dot early =
+  let p1 = spr_eval_step ppu dot in
+  record p1 {
+    oam_addr = cond (eqb (bit_and dot 1) 0)
+      ((ppu.oam_addr + 1) % 256)
+      (cond (early && ltb 65 dot)
+        (bit_or (bit_and ppu.oam_addr 252) (bit_and ((p1.spr.eval_from + 1) % 256) 3))
+        p1.oam_addr);
+  }
+
+-- The sprite unit in dots 1..=256 of a line of the picture.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub spr_visible_step : Ppu → ℕ → Ppu
+spr_visible_step ppu dot = spr_only ppu
+  (cond (leb dot 64)
+    (spr_clear_step ppu dot)
+    (cond (eqb ppu.mask_delay 1 && not ppu.mask_next_active)
+      (spr_eval_last ppu dot ppu.bg.early)
+      (spr_eval_step ppu dot)))
+
+-- Whether dot `dot` of the present line reads OAM at OAMADDR while rendering is on. The others use
+-- the secondary OAM's address.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub spr_uses_primary : Ppu → ℕ → Bool
+spr_uses_primary ppu dot =
+  let t = region_timing ppu.region in
+  cond (ltb ppu.scanline t.visible_lines)
+    (eqb (bit_and dot 1) 1 && ltb dot 256)
+    (not (eqb ppu.scanline t.pre_render_line))
+
+-- Whether evaluation loads OAMADDR with its next value at the start of dot `dot`.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub spr_reloads_addr : Ppu → ℕ → Bool
+spr_reloads_addr ppu dot =
+  ppu.rendering_active && ltb ppu.scanline (region_timing ppu.region).visible_lines
+    && eqb (bit_and dot 1) 1 && ltb 65 dot && ltb dot 256
+
+-- The OAMADDR in use two dots back; evaluation may have stepped it since.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub spr_addr_at_rise : Ppu → ℕ
+spr_addr_at_rise ppu =
+  let steps = ppu.rendering_active && ltb ppu.scanline (region_timing ppu.region).visible_lines in
+  cond (steps && eqb (bit_and ppu.dot 1) 1 && ltb 66 ppu.dot && ltb ppu.dot 258)
+    ppu.spr.eval_from ppu.oam_addr
+
+-- Copies 8 bytes of OAM row `src_base` to `dst_base`.
+-- https://www.nesdev.org/wiki/PPU_errata
+abbrev pub spr_corrupt_steps : ℕ → ℕ → ℕ → ℕ → Ppu → Ppu
+spr_corrupt_steps zero _ _ _ ppu = ppu
+spr_corrupt_steps (suc n) i src_base dst_base ppu =
+  let b = get_or ppu.oam (src_base + i) 0 in
+  let ppu1 = record ppu { oam = set ppu.oam (dst_base + i) b } in
+  spr_corrupt_steps n (i + 1) src_base dst_base ppu1
+
+-- Copies row `from_` of OAM over row `to`: eight bytes of primary OAM and one of secondary OAM, as
+-- happens when the address changes while a row is open.
+-- https://www.nesdev.org/wiki/Errata#Video
+abbrev pub spr_copy_row : Ppu → ℕ → ℕ → Ppu
+spr_copy_row ppu from_ to =
+  let src = bit_and from_ 31 in
+  let dst = bit_and to 31 in
+  record ppu {
+    oam = (spr_corrupt_steps 8 0 (src * 8) (dst * 8) ppu).oam;
+    spr = record ppu.spr {
+      secondary_oam = set ppu.spr.secondary_oam dst (get_or ppu.spr.secondary_oam src 0);
+    };
+  }
 
 -- Reverses the low 8 bits of `b` (horizontal sprite flip), using step count `n`.
 abbrev pub reverse_bits_steps : ℕ → ℕ → ℕ → ℕ
@@ -264,92 +269,144 @@ reverse_bits_steps (suc n) b out =
 abbrev pub reverse_bits : ℕ → ℕ
 reverse_bits b = reverse_bits_steps 8 b 0
 
--- Pattern-table address for a sprite's low bitplane (8x8 or 8x16).
--- https://www.nesdev.org/wiki/PPU_rendering
-abbrev pub sprite_pattern_addr : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
-sprite_pattern_addr ctrl line y tile attr =
-  let h = sprite_height_nat ctrl in
-  let r1 = cond (leb y line && ltb (line - y) h) (line - y) 0 in
-  let r2 = cond (not (eqb (bit_and attr 128) 0)) (h - 1 - r1) r1 in
-  cond (eqb h 16)
-    (let table = cond (not (eqb (bit_and tile 1) 0)) 4096 0 in
-     let base_tile = bit_and tile 254 in
-     let tile_idx = cond (leb 8 r2) ((base_tile + 1) % 65536) base_tile in
-     bit_or (bit_or table ((tile_idx * 16) % 65536)) (bit_and r2 7))
-    (let table = cond (not (eqb (bit_and ctrl 8) 0)) 4096 0 in
-     bit_or (bit_or table ((tile * 16) % 65536)) (bit_and r2 7))
+-- Pattern-table address of row `row` of a sprite (8x8 or 8x16), low bitplane. The row is the low
+-- bits of the line less Y, whether the sprite is on the line or not.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+abbrev pub sprite_pattern_addr : ℕ → ℕ → ℕ → ℕ → ℕ
+sprite_pattern_addr ctrl row tile attr =
+  let fine = cond (not (eqb (bit_and attr 128) 0)) (bit_xor row 15) row in
+  cond (not (eqb (bit_and ctrl 32) 0))
+    (bit_or (bit_or (bit_or ((bit_and tile 1 * 4096) % 65536) ((bit_and tile 254 * 16) % 65536))
+              ((bit_and fine 8 / 8 * 16) % 65536))
+      (bit_and fine 7))
+    (bit_or (bit_or (cond (not (eqb (bit_and ctrl 8) 0)) 4096 0) ((tile * 16) % 65536)) (bit_and fine 7))
 
--- Loads one fetched sprite into slot `slot` (0..7).
--- https://www.nesdev.org/wiki/PPU_rendering
-abbrev pub spr_load_slot : Ppu → ℕ → Bool → ℕ → ℕ → Ppu
-spr_load_slot ppu slot empty attr x =
-  cond empty
-    (record ppu {
-      spr = record ppu.spr {
-        pat_lo = set ppu.spr.pat_lo slot 0;
-        pat_hi = set ppu.spr.pat_hi slot 0;
-        attr = set ppu.spr.attr slot 255;
-        x = set ppu.spr.x slot 255;
-        is_zero = set ppu.spr.is_zero slot false;
-      };
-    })
-    (let flip = not (eqb (bit_and attr 64) 0) in
-     let lo = cond flip (reverse_bits ppu.spr.fetch_pat_lo) ppu.spr.fetch_pat_lo in
-     let hi = cond flip (reverse_bits ppu.spr.fetch_pat_hi) ppu.spr.fetch_pat_hi in
-     record ppu {
-       spr = record ppu.spr {
-         pat_lo = set ppu.spr.pat_lo slot lo;
-         pat_hi = set ppu.spr.pat_hi slot hi;
-         attr = set ppu.spr.attr slot attr;
-         x = set ppu.spr.x slot x;
-         is_zero = set ppu.spr.is_zero slot (eqb slot 0 && ppu.spr.sprite0_in_next);
-       };
-     })
+-- Takes the row and the tile of a sprite from the bytes that secondary OAM shows in two dots after
+-- one another: `y` in the first and `oam_read_latch` in the second. On the pre-render line the row
+-- counts from line 5, the low eight bits of 261.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+abbrev pub spr_latch_row : Ppu → ℕ → Ppu
+spr_latch_row ppu y = record ppu { spr = record ppu.spr {
+  fetch_row = (bit_and ppu.scanline 255 + 65536 - y) % 65536;
+  fetch_tile = ppu.spr.oam_read_latch;
+} }
 
--- Fetches sprite pattern bytes for the next scanline during dots 257..=320.
--- Note: on the pre-render line, `scanline & 0xFF` wraps 261 -> 5 (and 311 -> 55
--- on PAL/Dendy).
--- https://www.nesdev.org/wiki/PPU_rendering
+-- The secondary OAM's part of dot `dot` of the sprite fetches (257..=320): shows the byte at
+-- `oam2_addr`, takes the attributes and X from it in the third and fourth dot of eight, and
+-- advances the address in the eighth dot and the first three, unless it is frozen.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+unfoldable pub spr_fetch_oam_body : Ppu → ℕ → Ppu
+spr_fetch_oam_body ppu dot =
+  let slot = bit_and ((dot - 1) / 8) 7 in
+  let step = bit_and (dot - 1) 7 in
+  let byte = spr_secondary_byte ppu in
+  let p1 = record ppu { spr = record ppu.spr { oam_read_latch = byte } } in
+  let p2 = cond (not (eqb ppu.spr.eval_copy_step 0) && eqb (bit_and dot 1) 0)
+    (spr_copy_step p1)
+    (cond (ltb step 3 || eqb step 7) (spr_inc_oam2_addr p1) p1) in
+  record p2 { spr = record p2.spr {
+    fetch_attr = cond (eqb step 2) (bit_and byte 227) p2.spr.fetch_attr;
+    attr = cond (eqb step 2) (set p2.spr.attr slot (bit_and byte 227)) p2.spr.attr;
+    x = cond (not (eqb step 2) && eqb step 3) (set p2.spr.x slot byte) p2.spr.x;
+  } }
+
+abbrev pub spr_fetch_oam : Ppu → ℕ → Ppu
+spr_fetch_oam ppu dot = spr_only ppu (spr_fetch_oam_body ppu dot)
+
+-- The dot in which a write to `$2001` switches rendering on, the one in progress when M2 falls:
+-- secondary OAM shows in it at once, and in the sprite fetches its address counts.
+-- https://www.nesdev.org/wiki/Errata#Video
+abbrev pub spr_first_dot : Ppu → ℕ → Ppu
+spr_first_dot ppu dot = spr_only ppu
+  (cond (leb 256 dot && ltb dot 320)
+    (spr_fetch_oam ppu dot)
+    (record ppu { spr = record ppu.spr { oam_read_latch = spr_secondary_byte ppu } }))
+
+-- The sprite unit when rendering goes on or off, or is off, in dot `dot` of a line that would be
+-- rendered. `addr` and `ptr` are OAMADDR and the secondary OAM's address before the dot. When the
+-- row changes in the second half of a dot, with a row open, the old row is copied over the new one.
+-- https://www.nesdev.org/wiki/Errata#Video
+unfoldable pub spr_switch_body : Ppu → ℕ → ℕ → ℕ → Ppu
+spr_switch_body ppu dot addr ptr =
+  let switching = eqb ppu.mask_delay 1
+    && cond ppu.mask_next_active (not ppu.rendering_active) ppu.rendering_active in
+  cond (switching && ppu.rendering_active)
+    (cond (not ppu.bg.early && not (spr_uses_primary ppu dot))
+      (spr_copy_row ppu ptr (cond (ltb 256 dot) ppu.oam_addr addr / 8))
+      ppu)
+    (cond switching
+      (spr_first_dot
+        (cond (not ppu.bg.early) (spr_copy_row ppu (ppu.oam_addr / 8) ppu.spr.oam2_addr) ppu) dot)
+      (cond (not ppu.rendering_active && not (eqb ppu.spr.eval_copy_step 0) && eqb (bit_and dot 1) 0)
+        (spr_copy_step ppu)
+        ppu))
+
+abbrev pub spr_switch_step : Ppu → ℕ → ℕ → ℕ → Ppu
+spr_switch_step ppu dot addr ptr = spr_only ppu (spr_switch_body ppu dot addr ptr)
+
+-- `ppu` with what a dot of the sprite fetches can change taken from `q`.
+abbrev pub fetch_only : Ppu → Ppu → Ppu
+fetch_only ppu q = record (bus_only ppu q) {
+  t = q.t;
+  oam = q.oam;
+  oam_addr = q.oam_addr;
+  sprite_overflow_pending = q.sprite_overflow_pending;
+  spr = q.spr;
+}
+
+-- The last four of the eight dots that fetch a sprite: the two bytes of its pattern, each an
+-- address and then a read. The slot stays clear when the sprite is not on the line.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+unfoldable pub spr_pattern_body : Ppu → ℕ → Cart → (Ppu × Cart)
+spr_pattern_body ppu dot c =
+  let slot = bit_and ((dot - 1) / 8) 7 in
+  let step = bit_and (dot - 1) 7 in
+  let low = sprite_pattern_addr ppu.ctrl ppu.spr.fetch_row ppu.spr.fetch_tile ppu.spr.fetch_attr in
+  let addr = cond (ltb step 6) low (low + 8) in
+  let r = bg_bus_read ppu addr c in
+  let bits = cond (leb (sprite_height_nat r.0.ctrl) r.0.spr.fetch_row)
+    0
+    (cond (not (eqb (bit_and r.0.spr.fetch_attr 64) 0)) (reverse_bits r.2) r.2) in
+  cond (eqb (bit_and step 1) 0)
+    (bg_bus_ale ppu addr c)
+    (record r.0 { spr = record r.0.spr {
+       pat_lo = cond (eqb step 5) (set r.0.spr.pat_lo slot bits) r.0.spr.pat_lo;
+       pat_hi = cond (eqb step 5) r.0.spr.pat_hi (set r.0.spr.pat_hi slot bits);
+     } }, r.1)
+
+abbrev pub spr_fetch_pattern : Ppu → ℕ → Cart → (Ppu × Cart)
+spr_fetch_pattern ppu dot c =
+  let r = spr_pattern_body ppu dot c in
+  (fetch_only ppu r.0, r.1)
+
+-- Dot `dot` of the sprite fetches for the next line, 257..=320: eight dots a sprite, two fetches
+-- from the nametable that nothing uses and two from its pattern. A `$2007` access that ends in dot
+-- 257 meets the horizontal copy there, and `t` keeps the bits that both have.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+-- https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
+unfoldable pub spr_fetch_body : Ppu → ℕ → Cart → (Ppu × Cart)
+spr_fetch_body ppu dot c =
+  let p1 = spr_fetch_oam ppu dot in
+  let p2 = record p1 { spr = record p1.spr {
+    is_zero = cond (eqb dot 257) (set p1.spr.is_zero 0 p1.spr.sprite0_in_next) p1.spr.is_zero;
+  } } in
+  let step = bit_and (dot - 1) 7 in
+  let meets = eqb dot 257 && access_lands p2 in
+  let n = bg_names_ale p2 c in
+  cond (eqb step 0)
+    (record n.0 {
+       t = cond meets (bit_or (bit_and n.0.t 31712) (bit_and (bit_and n.0.v n.0.t) 1055)) n.0.t;
+     }, n.1)
+    (cond (eqb step 2)
+      n
+      (cond (eqb step 1 || eqb step 3)
+        (let r = bg_names_read p2 c in (r.0, r.1))
+        (spr_fetch_pattern p2 dot c)))
+
 abbrev pub spr_fetch_step : Ppu → ℕ → Cart → (Ppu × Cart)
 spr_fetch_step ppu dot c =
-  let slot = (dot - 257) / 8 in
-  let step = bit_and (dot - 257) 7 in
-  let byte = get_or ppu.spr.secondary_oam (bit_and ppu.spr.oam2_addr 31) 0 in
-  let s0 = record ppu { spr = record ppu.spr { oam_read_latch = byte } } in
-  let frozen = ppu.spr.oam2_overflow in
-  let s1 = cond (ltb step 3 || eqb step 7) (spr_inc_oam2_addr s0) s0 in
-  let base = slot * 4 in
-  let y = cond frozen byte (get_or s1.spr.secondary_oam base 0) in
-  let tile = cond frozen byte (get_or s1.spr.secondary_oam (base + 1) 0) in
-  let attr = cond frozen (bit_and byte 227) (bit_and (get_or s1.spr.secondary_oam (base + 2) 0) 227) in
-  let x = cond frozen byte (get_or s1.spr.secondary_oam (base + 3) 0) in
-  let eff_line = bit_and s1.scanline 255 in
-  cond (eqb step 0)
-    (let r = bg_bus_ale s1 (nt_addr s1.v) c in
-     let h = bit_and (bit_and r.0.v r.0.t) 1055 in
-     let t_next = cond (eqb dot 257 && (eqb s1.ppudata_read_pending 1 || eqb s1.ppudata_read_pending 7))
-       (bit_or (bit_and r.0.t 31712) h) r.0.t in
-     (record r.0 { t = t_next }, r.1))
-  (cond (eqb step 1)
-    (let r = bg_bus_read s1 (nt_addr s1.v) c in (r.0, r.1))
-  (cond (eqb step 2)
-    (bg_bus_ale s1 (nt_addr s1.v) c)
-  (cond (eqb step 3)
-    (let r = bg_bus_read s1 (nt_addr s1.v) c in (r.0, r.1))
-  (cond (eqb step 4)
-    (let a = sprite_pattern_addr s1.ctrl eff_line y tile attr in
-     bg_bus_ale (record s1 { spr = record s1.spr { fetch_addr_lo = a } }) a c)
-  (cond (eqb step 5)
-    (let r = bg_bus_read s1 s1.spr.fetch_addr_lo c in
-     (record r.0 { spr = record r.0.spr { fetch_pat_lo = r.2 } }, r.1))
-  (cond (eqb step 6)
-    (let a = bit_and ((s1.spr.fetch_addr_lo + 8) % 65536) 16383 in
-     bg_bus_ale s1 a c)
-    (let a = bit_and ((s1.spr.fetch_addr_lo + 8) % 65536) 16383 in
-     let r = bg_bus_read s1 a c in
-     let s2 = record r.0 { spr = record r.0.spr { fetch_pat_hi = r.2 } } in
-     let empty = not (spr_in_range eff_line y s2.ctrl) in
-     (spr_load_slot s2 slot empty attr x, r.1))))))))
+  let r = spr_fetch_body ppu dot c in
+  (fetch_only ppu r.0, r.1)
 
 -- Applies the dot-339 `0/HPOS` reset across slots `i .. 8`.
 -- https://www.nesdev.org/wiki/PPU_rendering
@@ -362,7 +419,7 @@ spr_counting_reset_steps (suc n) i ppu =
 
 abbrev pub spr_apply_counting_reset : Ppu → Ppu
 spr_apply_counting_reset ppu =
-  let ppu1 = spr_counting_reset_steps 8 0 ppu in
+  let ppu1 = spr_restart_secondary (spr_counting_reset_steps 8 0 ppu) in
   record ppu1 { spr = record ppu1.spr { counting_reset_pending = false } }
 
 -- Scans sprite slots `i .. 8` for the highest-priority active opaque pixel.
@@ -419,48 +476,3 @@ spr_shift_steps (suc n) i ppu rendering =
 
 abbrev pub spr_shift_all : Ppu → Bool → Ppu
 spr_shift_all ppu rendering = spr_shift_steps 8 0 ppu rendering
-
--- Copies 8 bytes of OAM row `src_base` to `dst_base`.
--- https://www.nesdev.org/wiki/PPU_errata
-abbrev pub spr_corrupt_steps : ℕ → ℕ → ℕ → ℕ → Ppu → Ppu
-spr_corrupt_steps zero _ _ _ ppu = ppu
-spr_corrupt_steps (suc n) i src_base dst_base ppu =
-  let b = get_or ppu.oam (src_base + i) 0 in
-  let ppu1 = record ppu { oam = set ppu.oam (dst_base + i) b } in
-  spr_corrupt_steps n (i + 1) src_base dst_base ppu1
-
-abbrev pub spr_apply_oam_corruption : Ppu → Ppu
-spr_apply_oam_corruption ppu =
-  let src_row = bit_and (ppu.oam_addr / 8) 31 in
-  let dst_row = bit_and ppu.spr.oam2_addr 31 in
-  let ppu1 = cond (not (eqb src_row dst_row))
-    (let ppu_c = spr_corrupt_steps 8 0 (src_row * 8) (dst_row * 8) ppu in
-     let s_val = get_or ppu_c.spr.secondary_oam src_row 0 in
-     record ppu_c {
-       spr = record ppu_c.spr {
-         secondary_oam = set ppu_c.spr.secondary_oam dst_row s_val;
-       };
-     })
-    ppu in
-  record ppu1 { oam_corrupt_pending = false }
-
--- Pre-render dot-0 OAMADDR >= 8 9-byte row-0 copy (2C02C/E/G/H and UA6538; not 2C07):
--- copies primary OAM[oam_addr & $F8 .. +8] to OAM[0..8] and secondary_oam[oam_addr >> 3]
--- to secondary_oam[0].
--- https://www.nesdev.org/wiki/PPU_OAM
--- https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
--- https://www.nesdev.org/wiki/Errata#Video
-abbrev pub spr_copy_oam_row0 : Ppu → Ppu
-spr_copy_oam_row0 ppu =
-  let src_row = bit_and (ppu.oam_addr / 8) 31 in
-  let src = bit_and ppu.oam_addr 248 in
-  let o0 = set ppu.oam 0 (get_or ppu.oam src 0) in
-  let o1 = set o0 1 (get_or o0 (src + 1) 0) in
-  let o2 = set o1 2 (get_or o1 (src + 2) 0) in
-  let o3 = set o2 3 (get_or o2 (src + 3) 0) in
-  let o4 = set o3 4 (get_or o3 (src + 4) 0) in
-  let o5 = set o4 5 (get_or o4 (src + 5) 0) in
-  let o6 = set o5 6 (get_or o5 (src + 6) 0) in
-  let o7 = set o6 7 (get_or o6 (src + 7) 0) in
-  let s0 = set ppu.spr.secondary_oam 0 (get_or ppu.spr.secondary_oam src_row 0) in
-  record ppu { oam = o7; spr = record ppu.spr { secondary_oam = s0 } }

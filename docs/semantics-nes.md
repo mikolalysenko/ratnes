@@ -15,7 +15,7 @@ as RP2A03H), an **RP2C02G** PPU, two standard 4021 controllers on `$4016`/`$4017
 expansion port. See [nondeterminism.md](nondeterminism.md#modeled-console-revision) for the exact
 evidence in the code, how `PowerOn` parameters select across revisions/power-up states, and which
 chip-level options (`Ppu::power_on_vblank` / `power_on_sprite_overflow`,
-`Ppu::oam_prerender_copy`, `Apu::swapped_duty`) are not yet wired into `nes::PowerOn`.
+`Ppu::oam_prerender_copy`, `SpriteState::addr_copies`, `Apu::swapped_duty`) are not yet wired into `nes::PowerOn`.
 
 **Reset.** The CPU resets on the first cycle with the line low (`reset_edge`), and with it the APU,
 the DMA unit, and the cartridge if it notices (`cart_reset`). Whether the PPU does is

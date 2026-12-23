@@ -136,6 +136,14 @@ def _step_cycles(proc: subprocess.Popen, n: int, pad0: int, pad1: int, reset: bo
     return int(parts[-2]), int(parts[-1])
 
 
+def _cycles_done(proc: subprocess.Popen) -> int:
+    """CPU cycles since power-on."""
+    reply = _send_and_reply(proc, "ppu")
+    if not reply.startswith("ok ppu "):
+        raise RuntimeError(f"ppu failed: {reply!r}")
+    return int(reply.split(" ")[5])
+
+
 def _dots_until(scanline: int, dot: int, target: Tuple[int, int], lines: int) -> int:
     """PPU dots from (scanline, dot) forward to `target`, modulo one frame."""
     frame = lines * 341
@@ -144,11 +152,13 @@ def _dots_until(scanline: int, dot: int, target: Tuple[int, int], lines: int) ->
 
 def _frame_with_late_reset(
     proc: subprocess.Popen, pad0: int, pad1: int, region: str,
-    reset_at: Tuple[int, int] = (RESET_SCANLINE, 0),
+    reset_at: Tuple[int, int] = (RESET_SCANLINE, 0), half: Optional[int] = None,
 ) -> int:
     """Run one frame, pulling /RST low for one CPU cycle at the first CPU cycle that ends at or
     after PPU position `reset_at` (default: the start of scanline 240, where FCEUX starts a
-    frame). Returns the number of that cycle since power-on."""
+    frame). With `half` 0 or 1 it waits one cycle more if that is what it takes for the low
+    cycle's number to have that parity: which of the APU's two halves comes first after a reset
+    is chance on a console. Returns the number of the low cycle since power-on."""
     pal = region.lower().startswith("pal")
     lines = 312 if pal or region.lower().startswith("dendy") else 262
     dots_per_cycle = 3.2 if pal else 3.0
@@ -166,6 +176,10 @@ def _frame_with_late_reset(
         guard += 1
         if guard > 64:
             raise RuntimeError(f"could not reach {reset_at} (at {scanline},{dot})")
+    if half is not None:
+        now = _cycles_done(proc)
+        if now % 2 != half:
+            _step_cycles(proc, 1, pad0, pad1)
     reply = _send_and_reply(proc, f"step_cycles 1 {pad0:02x} {pad1:02x} reset")
     if not reply.startswith("ok cycles "):
         raise RuntimeError(f"reset failed: {reply!r}")

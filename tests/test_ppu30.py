@@ -521,7 +521,7 @@ class Finding6OamPrerenderCopyTests(unittest.TestCase):
 class Finding12OddFrameDummyNtTests(unittest.TestCase):
     """Finding 12: On an NTSC odd frame with rendering enabled, jumping from
     `(261, 339)` to `(0, 0)` runs the RD half of the 2nd unused nametable fetch
-    at `(0, 0)`, updating `bg.latch_nt` and reading from the PPU bus.
+    at `(0, 0)`, reading from the PPU bus but not updating `bg.latch_nt`.
 
     https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
     https://www.nesdev.org/wiki/PPU_rendering
@@ -532,13 +532,16 @@ class Finding12OddFrameDummyNtTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.ppu = PpuSession(self.tmp.name, chr_data=_make_chr())
 
-    def test_odd_frame_skip_updates_latch_nt_at_0_0(self):
+    def test_odd_frame_skip_keeps_latch_nt_at_0_0(self):
         # Put tile 1 (color 1 -> 0x011) at $2002 and tile 2 (color 3 -> 0x031)
         # at $2102. Arm a 3-dot delayed $2006 write to $2102 at (261, 337):
         #   dot 338: 1st unused NT RD reads $2002 -> latch_nt = 1
-        #   dot 339: v becomes $2102; 2nd unused NT ALE latches $2102; odd skip -> (0, 0)
-        #   (0, 0):  2nd unused NT RD reads $2102 -> latch_nt = 2!
-        # Suppressing scanline 0 dot 2's NT RD lets dots 5..8 fetch tile 2 (0x031).
+        #   dot 339: v becomes $2102; 2nd unused NT ALE; odd skip -> (0, 0)
+        #   (0, 0):  2nd unused NT RD reads another byte, which the tile latch doesn't take
+        # Suppressing scanline 0 dot 2's NT RD lets dots 5..8 fetch tile 1 (0x011).
+        # In a simulation of the 2C02's netlist only the first of the two unused fetches loads the
+        # tile latch (docs/semantics-ppu.md). This test expected the second one's tile before the
+        # netlist was consulted; no source said so.
         out = self.ppu.run(
             "warmup 0",
             *setup_vram_cmds(0x2002, [0x01]),
@@ -556,11 +559,11 @@ class Finding12OddFrameDummyNtTests(unittest.TestCase):
             "w 1 0x00",                  # disable rendering after dot 1 -> skips dot 2 NT RD
             "t 2",                       # (0, 0) runs RD $2102=2, (0, 1) turns rendering off
             "w 1 0x0A",                  # re-enable after dot 3 -> dots 5..8 fetch PT for latch_nt
-            "t 25",                      # emit tile 2 at x=16..23 on scanline 0
+            "t 25",                      # emit the latched tile at x=16..23 on scanline 0
             "px 18 0",
         )
         self.assertEqual(out[0], "0 0 2")
-        self.assertEqual(out[1], "031")
+        self.assertEqual(out[1], "011")
 
 
 class Finding5Pending2007OnRenderDisableTests(unittest.TestCase):
@@ -603,33 +606,39 @@ class Finding5Pending2007OnRenderDisableTests(unittest.TestCase):
         )
         self.assertEqual(out[1:], ["016", "016", "016", "00F"])
 
-    def test_render_disable_with_pending_2007_preserves_cooldown_and_fills_buffer(self):
-        # 1) Non-rendering $2007 read at $2000 starts ppudata_read_cooldown = 6.
-        # 2) Delayed render-enable fires on dot 1 (cooldown still 5).
-        # 3) Rendering $2007 read on dot 2 arms ppudata_read_pending = 6 (cooldown 4),
-        #    and render-disable fires at end of dot 3 (cooldown 2) while pending > 0.
-        # 4) An immediate non-rendering $2007 read on dot 4 must still be suppressed
-        #    by the surviving cooldown (returns io_latch, does not overwrite buffer).
-        # 5) After cooldown expires, the next $2007 read returns the byte buffered on
-        #    render-disable ($2001 = 0xBB).
-        out = self.ppu.run(
+    def test_read_of_2007_that_ends_after_the_picture(self):
+        # A read that starts while the PPU renders and ends in line 240, where it doesn't. (No
+        # program can turn rendering off so soon after a read: the CPU needs four cycles from one
+        # access to the next write. The test that stood here did it in one dot, so that nothing
+        # could say whether its bytes were right.) The PPU's last address of the frame goes out in
+        # dot 0 of line 240: the pattern address of the tile that dots 337 and 338 of line 239
+        # fetched. From dot 1 the bus shows v, but the latch on the board keeps the low byte from
+        # dot 0 until something raises ALE. A read that ends in dot 1 gets the byte at v's high
+        # half ($08: outside rendering v is the address, here in the pattern tables) and that low
+        # byte, and steps v by one. Read from the 2C02's netlist
+        # (docs/semantics-ppu.md); tests/test_clock_edges.py has the four positions of the clocks.
+        # https://www.nesdev.org/wiki/PPU_pinout
+        # https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+        # The tile that v = $0802 names at the end of line 239; its row 0 is at $0330.
+        chr_buf = bytearray(8192)
+        chr_buf[0x0330], chr_buf[0x0802], chr_buf[0x0830] = 0xDD, 0xCC, 0xBB
+        ppu = PpuSession(self.tmp.name, chr_data=bytes(chr_buf))
+        out = ppu.run(
             "warmup 0",
-            *setup_vram_cmds(0x2000, [0xAA, 0xBB, 0xCC, 0xDD]),
-            "w 6 0x20",
+            *setup_vram_cmds(0x2802, [0x33]),
             "w 6 0x00",
-            "w 1 0x08",  # mask_delay = 2 -> activates at end of dot 1
-            "t 1",       # dot 0: rendering_active still false; mask_delay -> 1
-            "r 7",       # non-rendering read: buffers 0xAA, v -> $2001, cooldown = 6
-            "t 1",       # dot 1: cooldown 6->5; mask_delay 1->0 -> rendering_active = true
-            "r 7",       # rendering read: returns 0xAA, arms ppudata_read_pending = 6
-            "w 1 0x00",  # mask_delay = 2 -> disables at end of dot 3 (cooldown = 3)
-            "t 2",       # dots 2..3: cooldown 5->3; render-disable fills buffer with 0xBB
-            "w 2 0x55",  # set io_latch = 0x55 without touching cooldown
-            "r 7",       # dot 4 (cooldown=3 > 0): suppressed -> returns io_latch 0x55!
-            "t 3",       # cooldown 3->0
-            "r 7",       # returns buffered 0xBB (not clobbered by suppressed read)
+            "w 6 0x00",
+            "w 1 0x0A",
+            f"t {341 * 239 + 337}",
+            "r 7",                  # counts six dots: 337 to 340, then 0 and 1 of line 240
+            "t 12",                 # four CPU cycles, the least from one LDA $2007 to the next
+            "pos",
+            "state",
+            "r 7",
         )
-        self.assertEqual(out, ["00", "AA", "55", "BB"])
+        self.assertEqual(out[1], "240 8 0")
+        self.assertIn("v=0803", out[2])
+        self.assertEqual(out[3], "BB")
 
 
 class LayerOffInOutputPipeTests(unittest.TestCase):

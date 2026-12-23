@@ -949,7 +949,7 @@ def build_p09b_scroll_write_off():
 
 
 def build_p14_v_copy_delay():
-    """Probe 14: Second $2006 write t->v copy delay during rendering (UNPINNED V_COPY_DELAY_DOTS).
+    """Probe 14: Second $2006 write t->v copy delay during rendering (tests/test_clock_edges.py pins it).
 
     BG row 5 ($20A0) is all transparent; BG row 7 ($20E0) is all solid opaque.
     Sprite 0 is a single opaque row (tile 7) at x=120..127, scanline 40.

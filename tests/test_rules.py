@@ -72,7 +72,41 @@ PROVED_TOTAL = {"cpu": 0, "apu": 0, "cart": 0, "movie": 0, "ppu": 0, "nes": 0, "
 PROVED_TOTAL["exact"] = 0
 
 
+# Statements in a `specs/Theorems.antt` that are not claims of their own: other theorems take them
+# as hypotheses or name them in their type. Every other statement there has to have a proof term,
+# which the compiler cannot ask for: to it a statement that nothing proves is only a definition.
+HYPOTHESES = {
+    "nes": {"PpuTickStepValid", "PpuTickStepHyp", "NtscPreRenderStepHyp", "CartClockKeepsBoard",
+            "PpuTickKeepsBoard", "PpuTickKeepsBoardSpec"},
+}
+
+
+def antt_sources(crate):
+    for part in ("specs", "proofs"):
+        for folder, _, names in sorted(os.walk(os.path.join(ROOT, "crates", crate, part))):
+            for name in sorted(names):
+                if name.endswith(".antt"):
+                    with open(os.path.join(folder, name), encoding="utf-8") as source:
+                        yield re.sub(r"--.*", "", source.read())
+
+
 class Rules(unittest.TestCase):
+    def test_stated_theorems_have_proofs(self):
+        checked = 0
+        for crate in sorted(PROVED_TOTAL):
+            path = os.path.join(ROOT, "crates", crate, "specs", "Theorems.antt")
+            if not os.path.isfile(path):
+                continue
+            with open(path, encoding="utf-8") as source:
+                stated = set(re.findall(r"(?m)^abbrev pub ([A-Z]\w*) : Type 0$", source.read()))
+            proved = set()
+            for text in antt_sources(crate):
+                proved.update(re.findall(r"(?m)^(?:pub )?[a-z][\w'-]* :\s+([A-Z]\w*)[ \t]*$", text))
+            checked += len(stated & proved)
+            with self.subTest(crate=crate):
+                self.assertEqual(stated - proved, HYPOTHESES.get(crate, set()))
+        self.assertGreater(checked, 100)
+
     def test_proved_crates_stay_total(self):
         for crate, allowed in sorted(PROVED_TOTAL.items()):
             with self.subTest(crate=crate):

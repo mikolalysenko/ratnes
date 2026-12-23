@@ -249,8 +249,14 @@ class RegionDmaConflictTests(unittest.TestCase):
     def test_dmc_dma_2007_ppudata_conflict(self):
         # Write $11..$66 to nametable $2000..$2005, prime read_buffer with $11,
         # then read $2007 during a DMC load DMA and read $2007 again.
-        # NTSC/Dendy: HaltRepeat consumes $11 -> CPU sees ($22, $33).
-        # PAL: HaltRepeat suppressed -> CPU sees ($11, $22).
+        # NTSC/Dendy: the halted CPU repeats its read in the halt cycle and in the dummy cycle, and
+        # both count, so $11 and $22 are passed over -> CPU sees ($33, $44). Consoles print it so in
+        # three positions of the clocks out of four, this one among them (blargg's
+        # dma_2007_read.nes, CRC 5E3DF9C4, which test_clock_edges.py runs in all four; there the
+        # DMA has one more repeat); in the fourth, the second of two reads in neighbouring cycles
+        # is lost. This test expected ($22, $33) before, as if that held in every position.
+        # PAL: the CPU doesn't repeat its read -> CPU sees ($11, $22).
+        # https://www.nesdev.org/wiki/DMA#Register_conflicts
         code = bytearray()
         # Wait past PPU warmup (2 VBL polls).
         _wait_vbl_poll(code)
@@ -283,7 +289,7 @@ class RegionDmaConflictTests(unittest.TestCase):
         for region in REGIONS:
             # Three Dendy frames and more: a poll that reads on the flag's own dot loses a frame.
             vals = self._run(rom, region, 150_000, ("0000", "0001"))
-            expected = (0x11, 0x22) if region == "pal" else (0x22, 0x33)
+            expected = (0x11, 0x22) if region == "pal" else (0x33, 0x44)
             self.assertEqual(
                 (vals["0000"], vals["0001"]), expected,
                 f"{region} $2007 reads during DMC DMA: got ({vals['0000']:02X}, {vals['0001']:02X}), "

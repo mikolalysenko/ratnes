@@ -21,6 +21,7 @@ pub mod state;
 pub mod timing;
 
 use cart::{Cart, Region};
+pub use registers::Moment;
 
 ghost { from native.List use get_or };
 
@@ -32,65 +33,50 @@ pub const HEIGHT: usize = 240;
 /// (`docs/pinning.md`) found both 3_221_589 and 3_221_591 pass all tests.
 pub const DEFAULT_LATCH_DECAY_DOTS: u64 = 3_221_590;
 
-/// Delay in dots from a $2007 read during rendering until the PPU DATA state
-/// machine asserts RD. On the 2C02 this runs ~1 CPU cycle + 3 dots after the
-/// read ends (ALE, idle, RD).
-/// https://www.nesdev.org/wiki/PPU_rendering
-/// UNPINNED: one value stands in for a delay that depends on the alignment of
-/// the CPU's and the PPU's clocks. Pinned to range `5..=6` by AccuracyCoin
-/// (`docs/pinning.md`): `4` and `7` (run unproved) both fail `ALE + Read` and
-/// `$2007 Stress Test`, while `5` passes all hardware tests including
-/// `nmi_sync`, `scanline`, and `scanline-a1` (only a synthetic test fails).
-pub const PPUDATA_READ_DELAY_DOTS: u8 = 6;
+/// Dots from the first one whose middle comes after M2 has fallen, that one counted, to the one
+/// in which the PPU carries out an access to `$2007` made while it renders.
+/// Read from a switch-level simulation of the 2A03 and the 2C02 (docs/semantics-ppu.md). With
+/// `Moment::middles` a read comes to 5 dots in three positions of the two clocks and to 6 in the
+/// fourth; AccuracyCoin (`ALE + Read`, `$2007 Stress Test`) allows 5 and 6 in the first
+/// (`docs/pinning.md`).
+/// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+pub const PPUDATA_ACCESS_DOTS: u8 = 4;
 
-/// Delay in dots from a $2007 write during rendering until the PPU DATA state
-/// machine increments `v`.
-/// https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
-/// https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
-/// UNPINNED: no hardware test ROM pins the write-to-increment delay; assumed
-/// equal to `PPUDATA_READ_DELAY_DOTS` (6 dots) because both share the 2C02's
-/// `$2007` access state machine (`docs/pinning.md`).
-pub const PPUDATA_WRITE_DELAY_DOTS: u8 = 6;
+/// The longest wait of a read in `ppudata_read_pending` (`1..=6` counts down to `1`).
+pub const PPUDATA_READ_MAX: u8 = 6;
 
-/// Terminal state in `ppudata_read_pending` for a deferred `$2007` write
-/// increment (`7..=12` counts down to `7`, completing without asserting RD).
-pub const PPUDATA_WRITE_FINISH: u8 = PPUDATA_READ_DELAY_DOTS + 1;
+/// The last state of a `$2007` write in `ppudata_read_pending`, which counts down from `12` at
+/// most and completes without asserting RD.
+pub const PPUDATA_WRITE_FINISH: u8 = PPUDATA_READ_MAX + 1;
 
 /// Maximum valid value of `ppudata_read_pending` (`0` = idle, `1..=6` = read,
-/// `7..=12` = write increment).
-pub const PPUDATA_PENDING_MAX: u8 = PPUDATA_READ_DELAY_DOTS + PPUDATA_WRITE_DELAY_DOTS;
+/// `7..=12` = write).
+pub const PPUDATA_PENDING_MAX: u8 = PPUDATA_READ_MAX * 2;
 
-/// Cooldown in dots after a non-rendering $2007 read during which a second
-/// consecutive read (e.g. indexed dummy + real read) is ignored without
-/// refilling `read_buffer` or incrementing `v`.
+/// Dots after an access to `$2007` outside rendering in which another one is taken for its
+/// neighbour. Two accesses in CPU cycles that follow one another, such as an indexed read's dummy
+/// and its real read, are 3 dots apart (or 4 on PAL), and all others 6 or more, so any value from
+/// 4 to 6 does the same. What the second of two such accesses does depends on the position of the
+/// clocks (`registers::loses_second`, docs/semantics-ppu.md).
 /// https://www.nesdev.org/wiki/PPU_registers#PPUDATA
-/// UNPINNED: pinned to range `4..=6` by hardware tests (`docs/pinning.md`):
-/// 3 fails `dmc_dma_during_read4/double_2007_read.nes`, 4 and 5 pass all
-/// hardware tests, and 7 (run unproved) fails AccuracyCoin `DMA + $2007 Read`,
-/// `DMA + $2007 Write`, and `APU Register Activation`. Exact cooldown depends
-/// on CPU-PPU clock alignment.
 pub const PPUDATA_READ_COOLDOWN_DOTS: u8 = 6;
 
-/// Delay in dots before a PPUMASK ($2001) write to bits 3-4 takes effect on
-/// rendering. Hardware varies between 2 and 5 dots depending on revision and
-/// clock alignment.
-/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
-/// UNPINNED: pinned to range `2..=3` by hardware tests (`docs/pinning.md`):
-/// `1` fails 2 AC, `4` fails 2 AC (`BG Serial In`, `Misaligned OAM2 Address`),
-/// `5` fails 5 AC, while `3` passes all hardware tests including `nmi_sync`,
-/// `scanline`, and `scanline-a1` (only a synthetic probe fails). Consoles
-/// differ, so this belongs with the power-on parameters
-/// (docs/nondeterminism.md); 2 is the smallest documented delay.
-pub const MASK_RENDER_DELAY_DOTS: u8 = 2;
+/// `ppudata_read_cooldown` after a read that was lost (`7..=12`), and after a write that followed
+/// another access in the cycle before (`13..=18`). Each counts down six dots.
+pub const PPUDATA_LOST_COOLDOWN: u8 = PPUDATA_READ_COOLDOWN_DOTS * 2;
+pub const PPUDATA_WRITE_COOLDOWN: u8 = PPUDATA_READ_COOLDOWN_DOTS * 3;
 
-/// Delay in dots before the second PPUADDR ($2006) write copies `t` to `v`
-/// while rendering is enabled.
-/// https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
-/// UNPINNED: pinned one way only (`>= 3`) in `docs/pinning.md`: `2` fails 1 HW
-/// test (AccuracyCoin `Hybrid Addresses`), while `4`, `5`, `6`, and `7` all
-/// pass AccuracyCoin and pictures (only synthetic
-/// `test_hybrid_address_nt_fetch_uses_new_high_and_old_low` fails).
-pub const V_COPY_DELAY_DOTS: u8 = 3;
+/// The longest wait in `mask_delay`: a write to `$2001` turns rendering on or off from the first
+/// dot that begins after M2 has fallen (`registers::Moment`). That is two dots after the write in
+/// one position of the CPU's and the PPU's clocks and one in the other three.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+pub const MASK_WAIT_MAX: u8 = 2;
+
+/// The longest wait in `v_copy_delay`: while rendering, the second write to `$2006` copies `t` to
+/// `v` in the first dot that begins after M2 has fallen, three dots after the write in one
+/// position of the clocks and two in the other three.
+/// https://www.nesdev.org/wiki/PPU_scrolling#$2006_second_write_(w_is_1)
+pub const V_COPY_WAIT_MAX: u8 = 3;
 
 /// The picture leaving the PPU. Each visible dot is a palette index in bits
 /// 0-5 and the three emphasis bits in bits 6-8. Turning that into colour is
@@ -194,10 +180,6 @@ pub struct Ppu {
     /// one it covers (`mux_layers`) before the layer enables, grayscale/emphasis are applied at the DAC stage.
     /// https://www.nesdev.org/wiki/PPU_rendering
     pub out_pipe: [u16; 2],
-    /// Armed when rendering is disabled during visible OAM2 clear/fetch;
-    /// applied on dot 1 of a rendering scanline.
-    /// https://www.nesdev.org/wiki/PPU_errata
-    pub oam_corrupt_pending: bool,
     pub io_latch: u8,
     /// Independent decay age (in dots) for each bit of `io_latch`.
     /// https://www.nesdev.org/wiki/PPU_registers
@@ -214,10 +196,6 @@ pub struct Ppu {
     pub suppress_vbl: bool,
     pub suppress_nmi: bool,
     pub odd_frame: bool,
-    /// Whether rendering was enabled at dot 338 of the pre-render scanline,
-    /// deciding if dot 340 is skipped on an odd frame.
-    /// https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
-    pub odd_skip_latched: bool,
     pub warming_up: bool,
 
     // Rendering pipelines.
@@ -233,7 +211,7 @@ pub struct Ppu {
     ghost mask_delay_ok: { mask_delay ≤ 2 },
     ghost v_copy_delay_ok: { v_copy_delay ≤ 3 },
     ghost ppudata_read_pending_ok: { ppudata_read_pending ≤ 12 },
-    ghost ppudata_read_cooldown_ok: { ppudata_read_cooldown ≤ 6 },
+    ghost ppudata_read_cooldown_ok: { ppudata_read_cooldown ≤ 18 },
     ghost out_pipe_ok: { (get_or out_pipe 0 0 ≤ 511) × (get_or out_pipe 1 0 ≤ 511) },
 }
 
@@ -294,7 +272,6 @@ impl Ppu {
             ppudata_read_pending: 0,
             ppudata_read_cooldown: 0,
             out_pipe: [0u16; 2],
-            oam_corrupt_pending: false,
             io_latch: 0,
             latch_age: [0u64; 8],
             vblank: power_on_vblank,
@@ -305,7 +282,6 @@ impl Ppu {
             suppress_vbl: false,
             suppress_nmi: false,
             odd_frame: false,
-            odd_skip_latched: false,
             warming_up: warmup_enabled,
             bg: background::BgState::new(),
             spr: sprites::SpriteState::new(),
@@ -351,6 +327,12 @@ impl Ppu {
         self.reset_wired = wired;
     }
 
+    /// Sets whether a write to `$2003` copies rows of OAM, as on the 2C02G (`SpriteState::addr_copies`).
+    /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+    pub fn set_oam_addr_copies(&mut self, copies: bool) {
+        self.spr.addr_copies = copies;
+    }
+
     /// The console's reset line fell. A PPU that it reaches (`reset_wired`) restarts at the top
     /// of the picture; its memories, `v`, the vertical-blank flag and the counters stay.
     /// https://www.nesdev.org/wiki/PPU_power_up_state
@@ -388,9 +370,7 @@ impl Ppu {
         self.ppudata_read_pending = 0;
         self.ppudata_read_cooldown = 0;
         self.out_pipe = [0u16; 2];
-        self.oam_corrupt_pending = false;
         self.odd_frame = false;
-        self.odd_skip_latched = false;
         self.warming_up = self.warmup_enabled;
         self.sprite0_hit_pending = false;
         self.sprite_overflow_pending = false;
@@ -425,13 +405,40 @@ impl Ppu {
         let t = timing::region_timing(self.region);
         let line = self.scanline;
         let dot = self.dot;
-
+        let addr = self.oam_addr;
+        // The address of a second write to $2006 lands in this dot when the wait is at 1. It comes
+        // in the dot's middle: after the low address bits are latched in an odd dot, and before the
+        // byte is read in an even one.
+        let lands = self.v_copy_delay == 1;
         registers::tick_decay(self);
-
-        if self.ppudata_read_cooldown > 0 {
-            self.ppudata_read_cooldown -= 1;
+        self.count_waits();
+        if lands && (dot & 1) == 0 {
+            registers::land_address(self, dot);
         }
+        self.tick_line(line, dot, &t, cart, video);
+        self.end_dot(dot, lands, addr);
+        self.tick_mask(cart);
+        timing::advance_dot(self, &t, video);
+    }
 
+    /// Counts one dot of what waits for its time: the end of the cooldown after an access to
+    /// `$2007`, the two sprite flags that show one dot late, and the address of a second write to
+    /// `$2006` (its last dot is `tick`'s).
+    fn count_waits(&mut self)
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.scanline ≡ self.old.scanline)
+            × (self.new.dot ≡ self.old.dot)
+            × (self.new.vblanks ≡ self.old.vblanks)
+        }
+        ensures sem { self.new ≡ specs.ppu_count_waits self.old }
+    {
+        let wait = self.ppudata_read_cooldown;
+        if wait == PPUDATA_READ_COOLDOWN_DOTS + 1 || wait == PPUDATA_LOST_COOLDOWN + 1 {
+            self.ppudata_read_cooldown = 0;
+        } else if wait > 0 {
+            self.ppudata_read_cooldown = wait - 1;
+        }
         if self.sprite0_hit_pending {
             self.sprite0_hit = true;
             self.sprite0_hit_pending = false;
@@ -440,19 +447,94 @@ impl Ppu {
             self.sprite_overflow = true;
             self.sprite_overflow_pending = false;
         }
-
-        if self.v_copy_delay > 0 {
+        if self.v_copy_delay > 1 {
             self.v_copy_delay -= 1;
-            if self.v_copy_delay == 0 {
-                self.v = self.t;
-            }
         }
+    }
 
+    /// What dot `dot` of line `line` does.
+    fn tick_line(&mut self, line: u16, dot: u16, t: &timing::RegionTiming, cart: &mut Cart, video: &mut Video)
+        requires { self.old.scanline ≡ line }
+        requires { t.now ≡ specs.region_timing self.old.region }
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.scanline ≡ self.old.scanline)
+            × (self.new.dot ≡ self.old.dot)
+        }
+        ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+        ensures sem {
+            (self.new, cart.new, video.new) ≡ specs.ppu_tick_line self.old line dot t.now cart.old video.old
+        }
+    {
+        let access = background::access_lands(self);
+        if self.ppudata_read_pending > 0 && !timing::is_rendering(self) {
+            registers::finish_access(self, cart);
+        }
+        let shown = self.spr.oam_read_latch;
+        let addr = self.oam_addr;
+        let ptr = self.spr.oam2_addr;
         if line < t.visible_lines {
             self.tick_visible(dot, cart, video);
+            self.reload_v(dot, false, access);
+            self.tick_sprite_latch(dot, shown, addr, ptr);
         } else if line == t.pre_render_line {
             self.tick_pre_render(dot, cart);
-        } else if line == t.vblank_start_line && dot == 1 {
+            self.reload_v(dot, true, access);
+            self.tick_sprite_latch(dot, shown, addr, ptr);
+        } else {
+            self.tick_blank(line, dot, t, cart);
+        }
+    }
+
+    /// The end of a dot: the address of a second write to `$2006` that lands in an odd one, and
+    /// OAMADDR (`addr`, as it was before the dot), which stays when a write to `$2003` holds it.
+    fn end_dot(&mut self, dot: u16, lands: bool, addr: u8)
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.scanline ≡ self.old.scanline)
+            × (self.new.dot ≡ self.old.dot)
+            × (self.new.vblanks ≡ self.old.vblanks)
+        }
+        ensures sem { self.new ≡ specs.ppu_end_dot self.old dot lands addr }
+    {
+        if lands {
+            if (dot & 1) == 1 {
+                self.v = self.t;
+            }
+            self.v_copy_delay = 0;
+        }
+        if self.spr.addr_held {
+            self.oam_addr = addr;
+            self.spr.addr_held = false;
+        }
+        self.bg.was_on = self.rendering_active;
+    }
+
+    /// Dot `dot` of a line between the picture and the pre-render line.
+    ///
+    /// The dots that render begin with dot 1 of the pre-render line and end with dot 0 of the line
+    /// after the picture. That one puts a pattern address on the bus like dot 0 of any line of the
+    /// picture, and from dot 1 on the bus shows `v`. Bit 12 of `v` belongs to the scroll, so A12 can
+    /// rise there, and a board that counts its rises counts one more. Read from the 2C02's netlist
+    /// (docs/semantics-ppu.md).
+    /// https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+    fn tick_blank(&mut self, line: u16, dot: u16, t: &timing::RegionTiming, cart: &mut Cart)
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.scanline ≡ self.old.scanline)
+            × (self.new.dot ≡ self.old.dot)
+        }
+        ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+        ensures sem { (self.new, cart.new) ≡ specs.ppu_tick_blank self.old line dot t.now cart.old }
+    {
+        if line == t.post_render_line && dot < 2 && self.rendering_active {
+            if dot == 0 {
+                background::idle_ale(self, cart);
+            } else {
+                cart.ppu_addr(self.v & 0x3FFF);
+            }
+        }
+        if line == t.vblank_start_line && dot == 1 {
             self.vblanks = self.vblanks.wrapping_add(1);
             if !self.suppress_vbl {
                 self.vblank = true;
@@ -465,15 +547,72 @@ impl Ppu {
             // https://www.nesdev.org/wiki/PPU_OAM#Dynamic_RAM_decay
             self.oam_addr = self.oam_addr.wrapping_add(1);
         }
+    }
 
-        if self.mask_delay > 0 {
-            self.mask_delay -= 1;
-            if self.mask_delay == 0 {
-                self.apply_mask_active(line, dot, &t, cart);
-            }
+    /// What the sprite unit does in dot `dot` of a rendering line besides `tick_visible` and
+    /// `tick_pre_render`: `sprites::latch_row` in the second dot of eight while rendering, and
+    /// `sprites::switch_step` while rendering is off or changes. Whether the next line starts with
+    /// the sprites' counters running and the secondary OAM's address at 0 is settled by the end of
+    /// dot 339. `shown` is the byte that OAM
+    /// showed in the dot before, and `addr` and `ptr` are its two addresses then.
+    fn tick_sprite_latch(&mut self, dot: u16, shown: u8, addr: u8, ptr: u8)
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.scanline ≡ self.old.scanline)
+            × (self.new.dot ≡ self.old.dot)
+            × (self.new.vblanks ≡ self.old.vblanks)
         }
+        ensures sem { self.new ≡ specs.ppu_tick_sprite_latch self.old dot shown addr ptr }
+    {
+        if self.rendering_active && dot & 7 == 2 {
+            sprites::latch_row(self, shown);
+        }
+        if dot == 339 {
+            self.spr.counting_reset_pending =
+                if self.mask_delay == 1 { self.mask_next_active } else { self.rendering_active };
+        } else if dot == 340 && self.spr.counting_reset_pending {
+            sprites::apply_counting_reset(self);
+        }
+        if !self.rendering_active || self.mask_delay == 1 {
+            sprites::switch_step(self, dot, addr, ptr);
+        }
+    }
 
-        timing::advance_dot(self, &t, video);
+    /// Reloads `v` from `t`: its horizontal bits in dot 257 of a line that is rendered, and its
+    /// vertical ones in dots 280 to 304 of the pre-render line. `access` says that an access to
+    /// `$2007` steps `v` in the same dot. The chip decides on the first copy one dot ahead, and on
+    /// the other in the middle of each dot, so a write to `$2001` that switches rendering then
+    /// reaches the one a dot later and the other in the same dot (docs/semantics-ppu.md).
+    /// https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+    ///
+    /// Hardware tests allow dot 258 as well as 257 in visible lines (`256` fails AccuracyCoin
+    /// `$2007 Stress Test` and `sprite_hit_tests_2005.10.05/10.timing_order.nes`, `259` the
+    /// first), and narrower windows on the pre-render line (docs/pinning.md); the dots here are
+    /// the wiki's and pinned by `tests/test_pin_ppu.py::ScrollCopyPinTests`.
+    fn reload_v(&mut self, dot: u16, pre_render: bool, access: bool)
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.scanline ≡ self.old.scanline)
+            × (self.new.dot ≡ self.old.dot)
+            × (self.new.vblanks ≡ self.old.vblanks)
+        }
+        ensures sem { self.new ≡ specs.ppu_reload_v self.old dot pre_render access }
+    {
+        if dot == 257 && self.bg.was_on {
+            timing::copy_horizontal(self);
+        }
+        if !pre_render || dot < 280 || dot > 304 {
+            return;
+        }
+        let switches = self.bg.early && self.mask_delay == 1;
+        if switches && !self.mask_next_active || !switches && !self.rendering_active {
+            return;
+        }
+        if access {
+            self.conflict_vertical();
+        } else {
+            timing::copy_vertical(self);
+        }
     }
 
     /// Resolves simultaneous `$2007` vertical increment and pre-render dots
@@ -494,7 +633,9 @@ impl Ppu {
         self.t = (self.t & 0x041F) | vert;
     }
 
-    fn apply_mask_active(&mut self, line: u16, dot: u16, t: &timing::RegionTiming, cart: &mut Cart)
+    /// Counts one dot of the wait after a write to `$2001`, and at its end switches rendering.
+    /// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+    fn tick_mask(&mut self, cart: &mut Cart)
         ensures keeps_pos {
             (self.new.region ≡ self.old.region)
             × (self.new.scanline ≡ self.old.scanline)
@@ -502,35 +643,21 @@ impl Ppu {
             × (self.new.vblanks ≡ self.old.vblanks)
         }
         ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
-        ensures sem { (self.new, cart.new) ≡ specs.ppu_apply_mask_active self.old line dot t.now cart.old }
+        ensures sem { (self.new, cart.new) ≡ specs.ppu_tick_mask self.old cart.old }
     {
+        if self.mask_delay == 0 {
+            return;
+        }
+        self.mask_delay -= 1;
+        if self.mask_delay > 0 {
+            return;
+        }
         let was_rendering = self.rendering_active;
-        let now_rendering = self.mask_next_active;
-        self.rendering_active = now_rendering;
-        if was_rendering && !now_rendering {
-            let in_visible = line < t.visible_lines;
-            if in_visible && ((dot >= 1 && dot <= 64) || (dot >= 257 && dot <= 320)) {
-                self.oam_corrupt_pending = true;
-            }
+        self.rendering_active = self.mask_next_active;
+        if was_rendering && !self.rendering_active {
             if self.v_copy_delay > 0 {
                 self.v = self.t;
                 self.v_copy_delay = 0;
-            }
-            if self.ppudata_read_pending > 0 {
-                // UNPINNED: neither https://www.nesdev.org/wiki/PPU_registers#PPUDATA nor
-                // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes pins the
-                // exact dot-level behaviour when rendering disables mid-`$2007`-access.
-                // Flushing the pending access here preserves `out_pipe` and
-                // `ppudata_read_cooldown` (nothing in NESdev supports clearing either).
-                if self.ppudata_read_pending <= PPUDATA_READ_DELAY_DOTS {
-                    let addr = self.v & 0x3FFF;
-                    let val = cart.ppu_read(addr, &self.ciram);
-                    self.read_buffer = val;
-                    self.bus_data = val;
-                }
-                self.ppudata_read_pending = 0;
-                timing::increment_x(self);
-                timing::increment_y(self);
             }
             // When rendering is disabled, the PPU drives the low 14 bits of `v`
             // (including $3F00-$3FFF, so A12 goes directly to the cartridge)
@@ -541,8 +668,9 @@ impl Ppu {
         }
     }
 
-    /// The CPU reads register `reg` (0-7, that is $2000-$2007 and mirrors).
-    pub fn read(&mut self, reg: u16, cart: &mut Cart) -> u8
+    /// The CPU reads register `reg` (0-7, that is $2000-$2007 and mirrors). `moment` says where in
+    /// the CPU's cycle the read falls, which matters to `$2007` while the PPU renders.
+    pub fn read(&mut self, reg: u16, moment: Moment, cart: &mut Cart) -> u8
         ensures keeps_pos {
             (self.new.region ≡ self.old.region)
             × (self.new.scanline ≡ self.old.scanline)
@@ -552,9 +680,9 @@ impl Ppu {
         ensures status_clears { (bit_and reg 7 ≡ 2) → (self.new.vblank ≡ false) × (self.new.w ≡ false) }
         ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
         ensures keeps_board { specs.keeps_board cart.old cart.new }
-        ensures sem { (self.new, cart.new, result) ≡ specs.reg_read self.old reg cart.old }
+        ensures sem { (self.new, cart.new, result) ≡ specs.reg_read self.old reg moment cart.old }
     {
-        registers::read(self, reg, cart)
+        registers::read(self, reg, moment, cart)
     }
 
     /// The CPU writes register `reg` (0-7).
@@ -574,8 +702,8 @@ impl Ppu {
 
     /// The CPU writes register `reg` (0-7) with the pre-write CPU data bus byte
     /// `prev_bus` and whether a PPU dot fell in the open-bus early-write window
-    /// (`early_dot`), modeling the PPUCTRL dot-257 bit-0 race condition, and how
-    /// long ago the last dot ended, in quarters of a dot (`quarter`).
+    /// (`early_dot`), modeling the PPUCTRL dot-257 bit-0 race condition, and
+    /// where in the CPU's cycle the write falls (`moment`).
     /// https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition
     pub fn write_with_bus(
         &mut self,
@@ -583,7 +711,7 @@ impl Ppu {
         data: u8,
         prev_bus: u8,
         early_dot: bool,
-        quarter: u8,
+        moment: Moment,
         cart: &mut Cart,
     )
         ensures keeps_pos {
@@ -596,10 +724,10 @@ impl Ppu {
         ensures keeps_board { specs.keeps_board cart.old cart.new }
         ensures sem {
             (self.new, cart.new)
-            ≡ specs.reg_write_with_bus self.old reg «data» prev_bus early_dot quarter cart.old
+            ≡ specs.reg_write_with_bus self.old reg «data» prev_bus early_dot moment cart.old
         }
     {
-        registers::write_with_bus(self, reg, data, prev_bus, early_dot, quarter, cart);
+        registers::write_with_bus(self, reg, data, prev_bus, early_dot, moment, cart);
     }
 
     /// Whether the PPU is asserting NMI.
@@ -610,6 +738,8 @@ impl Ppu {
         self.vblank && (self.ctrl & 0x80 != 0) && !self.suppress_nmi
     }
 
+    /// Dot `dot` of a line of the picture.
+    /// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
     fn tick_visible(&mut self, dot: u16, cart: &mut Cart, video: &mut Video)
         requires { self.old.scanline < 240 }
         ensures keeps_pos {
@@ -621,101 +751,26 @@ impl Ppu {
         ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
         ensures sem { (self.new, cart.new, video.new) ≡ specs.ppu_tick_visible self.old dot cart.old video.old }
     {
-        let rendering = self.rendering_enabled();
-
-        if dot == 1 && rendering && self.oam_corrupt_pending {
-            sprites::apply_oam_corruption(self);
-        }
-
-        if dot == 0 && rendering {
-            if self.scanline == 0 && self.spr.counting_reset_pending {
-                // Odd-frame skip jumped (261, 339) -> (0, 0): perform the RD
-                // half of the 2nd unused nametable fetch here.
-                // https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
-                background::unused_nt_fetch(self, 340, cart);
-            } else if self.ppudata_read_pending > 0 {
-                if self.ppudata_read_pending == 1 {
-                    self.ppudata_read_pending = 0;
-                    let addr = self.v & 0x3FFF;
-                    let val = cart.ppu_read(addr, &self.ciram);
-                    self.read_buffer = val;
-                    self.bus_data = val;
-                    timing::increment_x(self);
-                    timing::increment_y(self);
-                } else if self.ppudata_read_pending == PPUDATA_WRITE_FINISH {
-                    self.ppudata_read_pending = 0;
-                    timing::increment_x(self);
-                    timing::increment_y(self);
-                } else {
-                    self.ppudata_read_pending -= 1;
-                }
-            }
-        }
-
-        if dot >= 1 && dot <= 256 {
-            self.emit_pixel(self.scanline, dot - 1, video);
-            // If odd-frame dot-340 skip deferred the 0/HPOS reset, apply it
-            // right after pixel 0 was emitted and shifted.
-            if dot == 1 && self.spr.counting_reset_pending {
-                sprites::apply_counting_reset(self);
-            }
-            if rendering {
-                let r7_inc = self.ppudata_read_pending == 1
-                    || self.ppudata_read_pending == PPUDATA_WRITE_FINISH;
-                background::shift(self);
-                background::fetch_step(self, dot, cart);
-                if dot <= 64 {
-                    sprites::clear_step(self, dot);
-                } else if self.mask_delay == 0 || self.mask_next_active {
-                    // No evaluation once rendering is on its way off: `sprites::eval_stop`.
-                    sprites::eval_step(self, dot);
-                }
-                // Do not double-increment Y when a deferred $2007 read already incremented it.
-                // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
-                if dot == 256 && !r7_inc {
-                    timing::increment_y(self);
-                }
-            }
-        } else if dot >= 257 && dot <= 320 {
+        if dot == 0 {
+            self.tick_visible_d0(cart);
+        } else if dot <= 256 {
+            self.tick_picture(dot, cart, video);
+        } else if dot <= 320 {
             if dot == 257 {
                 self.flush_pixel(self.scanline, 254, video);
             } else if dot == 258 {
                 self.flush_pixel(self.scanline, 255, video);
             }
-            if rendering {
-                self.oam_addr = sprites::fetch_oam_addr(self, dot);
-                // Latch the first garbage NT ALE using pre-copy `v`, then copy
-                // horizontal bits so dot 258 reads (new_hi | old_lo).
-                // https://www.nesdev.org/wiki/PPU_rendering
-                sprites::fetch_step(self, dot, cart);
-                // UNPINNED: pinned to range `257..=258` by hardware tests:
-                // `256` fails AccuracyCoin `$2007 Stress Test` and
-                // `sprite_hit_tests_2005.10.05/10.timing_order.nes`, and `259`
-                // fails AccuracyCoin `$2007 Stress Test`, while `258` passes
-                // all hardware tests including pictures. Synthetic test:
-                // `tests/test_pin_ppu.py::ScrollCopyPinTests::test_copy_horizontal_visible_at_dot_257`
-                // (docs/pinning.md).
-                if dot == 257 {
-                    timing::copy_horizontal(self);
-                }
-            }
-        } else if dot >= 321 && dot <= 336 && rendering {
-            background::shift(self);
-            background::fetch_step(self, dot, cart);
-            self.spr.oam_read_latch = self.spr.secondary_oam[(self.spr.oam2_addr & 0x1F) as usize];
-        } else if dot >= 337 && dot <= 340 && rendering {
-            background::unused_nt_fetch(self, dot, cart);
-            self.spr.oam_read_latch = self.spr.secondary_oam[(self.spr.oam2_addr & 0x1F) as usize];
-            if dot == 339 {
-                self.spr.oam2_overflow = false;
-                self.spr.counting_reset_pending = true;
-            } else if dot == 340 && self.spr.counting_reset_pending {
-                sprites::apply_counting_reset(self);
-            }
+            self.tick_sprite_fetch(dot, cart);
+        } else {
+            self.tick_prefetch(dot, cart);
         }
     }
 
-    fn tick_pre_render_d0(&mut self, dot: u16, cart: &mut Cart)
+    /// Dot 0 of a line of the picture. After the skipped dot of an odd frame, the read half of the
+    /// second unused nametable fetch falls here.
+    /// https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+    fn tick_visible_d0(&mut self, cart: &mut Cart)
         ensures keeps_pos {
             (self.new.region ≡ self.old.region)
             × (self.new.scanline ≡ self.old.scanline)
@@ -723,37 +778,23 @@ impl Ppu {
             × (self.new.vblanks ≡ self.old.vblanks)
         }
         ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
-        ensures sem { (self.new, cart.new) ≡ specs.ppu_tick_pre_render_d0 self.old dot cart.old }
+        ensures sem { (self.new, cart.new) ≡ specs.ppu_tick_visible_d0 self.old cart.old }
     {
-        if dot == 0 {
-            // On 2C02C/E/G/H (and UA6538), `oam_prerender_copy` is true; on PAL 2C07
-            // and early 2C02 revisions (letterless/A/B/D), it is false.
-            // https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
-            // https://www.nesdev.org/wiki/Errata#Video
-            if self.oam_prerender_copy && self.oam_addr >= 8 {
-                sprites::copy_oam_row0(self);
-            }
-            if self.ppudata_read_pending > 0 {
-                if self.ppudata_read_pending == 1 {
-                    self.ppudata_read_pending = 0;
-                    let addr = self.v & 0x3FFF;
-                    let val = cart.ppu_read(addr, &self.ciram);
-                    self.read_buffer = val;
-                    self.bus_data = val;
-                    timing::increment_x(self);
-                    timing::increment_y(self);
-                } else if self.ppudata_read_pending == PPUDATA_WRITE_FINISH {
-                    self.ppudata_read_pending = 0;
-                    timing::increment_x(self);
-                    timing::increment_y(self);
-                } else {
-                    self.ppudata_read_pending -= 1;
-                }
-            }
+        if !self.rendering_active {
+            return;
+        }
+        if self.scanline == 0 && self.spr.counting_reset_pending {
+            background::unused_nt_fetch(self, 340, cart);
+        } else {
+            background::idle_ale(self, cart);
         }
     }
 
-    fn tick_pre_render_prefetch(&mut self, dot: u16, cart: &mut Cart)
+    /// Dots 1 to 256 of a line of the picture: one pixel, a step of the background's fetches, and
+    /// one of the sprites' clear and evaluation for the next line.
+    /// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+    fn tick_picture(&mut self, dot: u16, cart: &mut Cart, video: &mut Video)
+        requires { (self.old.scanline < 240) × (0 < dot) × (dot ≤ 256) }
         ensures keeps_pos {
             (self.new.region ≡ self.old.region)
             × (self.new.scanline ≡ self.old.scanline)
@@ -761,26 +802,72 @@ impl Ppu {
             × (self.new.vblanks ≡ self.old.vblanks)
         }
         ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
-        ensures sem { (self.new, cart.new) ≡ specs.ppu_tick_pre_render_prefetch self.old dot cart.old }
+        ensures sem { (self.new, cart.new, video.new) ≡ specs.ppu_tick_picture self.old dot cart.old video.old }
     {
-        if dot >= 321 && dot <= 336 {
+        let rendering = self.rendering_active;
+        self.emit_pixel(self.scanline, dot - 1, video);
+        // If the odd frame's skip of dot 340 deferred the 0/HPOS reset, apply it
+        // right after pixel 0 was emitted and shifted.
+        if dot == 1 && self.spr.counting_reset_pending {
+            sprites::apply_counting_reset(self);
+        }
+        if rendering {
             background::shift(self);
             background::fetch_step(self, dot, cart);
-            // https://www.nesdev.org/wiki/PPU_sprite_evaluation
-            self.spr.oam_read_latch = self.spr.secondary_oam[(self.spr.oam2_addr & 0x1F) as usize];
-        } else if dot >= 337 && dot <= 340 {
-            background::unused_nt_fetch(self, dot, cart);
-            // https://www.nesdev.org/wiki/PPU_sprite_evaluation
-            self.spr.oam_read_latch = self.spr.secondary_oam[(self.spr.oam2_addr & 0x1F) as usize];
-            if dot == 339 {
-                self.spr.oam2_overflow = false;
-                self.spr.counting_reset_pending = true;
-            } else if dot == 340 && self.spr.counting_reset_pending {
-                sprites::apply_counting_reset(self);
-            }
+            sprites::visible_step(self, dot);
         }
     }
 
+    /// Dots 257 to 320 of a line that is rendered, where OAMADDR is held at 0. The first nametable
+    /// address uses `v` from before its horizontal copy (`reload_v`), so dot 258 reads from the
+    /// new high half of the address and the old low one.
+    /// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+    /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR
+    fn tick_sprite_fetch(&mut self, dot: u16, cart: &mut Cart)
+        requires { (257 ≤ dot) × (dot ≤ 320) }
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.scanline ≡ self.old.scanline)
+            × (self.new.dot ≡ self.old.dot)
+            × (self.new.vblanks ≡ self.old.vblanks)
+        }
+        ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+        ensures sem { (self.new, cart.new) ≡ specs.ppu_tick_sprite_fetch self.old dot cart.old }
+    {
+        if self.rendering_active {
+            self.oam_addr = 0;
+            sprites::fetch_step(self, dot, cart);
+        }
+    }
+
+    /// Dots 321 to 340 of a line that is rendered: the first two tiles of the next line and the
+    /// two unused nametable fetches. The sprite unit shows secondary OAM meanwhile.
+    /// https://www.nesdev.org/wiki/PPU_rendering#Cycles_321-336
+    /// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+    fn tick_prefetch(&mut self, dot: u16, cart: &mut Cart)
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.scanline ≡ self.old.scanline)
+            × (self.new.dot ≡ self.old.dot)
+            × (self.new.vblanks ≡ self.old.vblanks)
+        }
+        ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+        ensures sem { (self.new, cart.new) ≡ specs.ppu_tick_prefetch self.old dot cart.old }
+    {
+        if !self.rendering_active {
+            return;
+        }
+        if dot <= 336 {
+            background::shift(self);
+            background::fetch_step(self, dot, cart);
+        } else {
+            background::unused_nt_fetch(self, dot, cart);
+        }
+        self.spr.oam_read_latch = self.spr.secondary_oam[(self.spr.oam2_addr & 0x1F) as usize];
+    }
+
+    /// Dot `dot` of the pre-render line.
+    /// https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
     fn tick_pre_render(&mut self, dot: u16, cart: &mut Cart)
         ensures keeps_pos {
             (self.new.region ≡ self.old.region)
@@ -809,66 +896,29 @@ impl Ppu {
             // VBlank, sprite 0 hit, and sprite overflow: pre-render dot 1
             // (scanline 261 dot 1 on 2C02; scanline 311 dot 1 on 2C07 and UA6538).
             self.warming_up = false;
-            if self.rendering_enabled() && self.oam_corrupt_pending {
-                sprites::apply_oam_corruption(self);
-            }
         }
-        // Latch rendering enable at dot 338 before the odd-frame skip check at dot 339.
-        // Pinned by ppu_vbl_nmi/rom_singles/10-even_odd_timing.nes.
-        // https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
-        if dot == 338 {
-            // The odd-frame skip checks live PPUMASK bits 3-4 directly (not the
-            // delayed rendering_active latch).
-            self.odd_skip_latched = (self.mask & 0x18) != 0;
-        }
-        if !self.rendering_enabled() {
+        if !self.rendering_active {
             return;
         }
-        self.tick_pre_render_d0(dot, cart);
-
-        if dot >= 1 && dot <= 256 {
-            let r7_inc = self.ppudata_read_pending == 1
-                || self.ppudata_read_pending == PPUDATA_WRITE_FINISH;
+        if dot == 0 {
+            // On 2C02C/E/G/H (and UA6538), `oam_prerender_copy` is true; on PAL 2C07
+            // and early 2C02 revisions (letterless/A/B/D), it is false.
+            // https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+            // https://www.nesdev.org/wiki/Errata#Video
+            if self.oam_prerender_copy {
+                sprites::copy_row(self, self.oam_addr >> 3, self.spr.oam2_addr);
+            }
+            // The bus still shows `v` here; the first address of the line comes in dot 1
+            // (docs/semantics-ppu.md). An access to `$2007` counts its dots all the same.
+            background::step_access(self);
+        } else if dot <= 256 {
             background::shift(self);
             background::fetch_step(self, dot, cart);
-            if dot == 63 || dot == 255 {
-                self.spr.oam2_overflow = false;
-            }
-            if dot == 64 || dot == 256 {
-                self.spr.oam2_addr = 0;
-            }
-            // Do not double-increment Y when a deferred $2007 access already incremented it.
-            // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
-            if dot == 256 && !r7_inc {
-                timing::increment_y(self);
-            }
-        } else if dot >= 257 && dot <= 320 {
-            let r7_inc = self.ppudata_read_pending == 1
-                || self.ppudata_read_pending == PPUDATA_WRITE_FINISH;
-            self.oam_addr = sprites::fetch_oam_addr(self, dot);
-            sprites::fetch_step(self, dot, cart);
-            // UNPINNED: pinned one way only (>= 257) by hardware tests:
-            // `256` and disabling both fail AccuracyCoin `Advanced Sprite Evaluation / Sprites On Scanline 0`,
-            // while `258`, `259`, and `270` pass all hardware tests including pictures. Synthetic test:
-            // `tests/test_pin_ppu.py::ScrollCopyPinTests::test_copy_horizontal_prerender_at_dot_257`
-            // (docs/pinning.md).
-            if dot == 257 {
-                timing::copy_horizontal(self);
-            }
-            // UNPINNED on hardware: disabling fails `01.basics.nes`, `09.timing_basics.nes`,
-            // and AccuracyCoin, but narrowed windows (`282..=302`, `285..=300`, `295..=304`,
-            // `280..=290`) and `279`/`281`/`303`/`305` all pass every hardware test.
-            // Synthetic test:
-            // `tests/test_pin_ppu.py::ScrollCopyPinTests::test_copy_vertical_prerender_dots_280_to_304`.
-            if dot >= 280 && dot <= 304 {
-                if r7_inc {
-                    self.conflict_vertical();
-                } else {
-                    timing::copy_vertical(self);
-                }
-            }
+            sprites::pre_render_step(self, dot);
+        } else if dot <= 320 {
+            self.tick_sprite_fetch(dot, cart);
         } else {
-            self.tick_pre_render_prefetch(dot, cart);
+            self.tick_prefetch(dot, cart);
         }
     }
 
