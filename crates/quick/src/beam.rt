@@ -8,10 +8,12 @@
 use cart::{Cart, Region};
 use ppu::{Ppu, Video};
 use ppu::palette;
+use ppu::pixel;
 use ppu::timing;
 use crate::clocks::Clocks;
 use crate::line;
 use crate::pages::Pages;
+use crate::tile;
 
 /// `Ppu::tick`, `dots` times. The picture is only written with `draw`.
 pub fn advance(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, video: &mut Video, draw: bool, dots: u32) -> u32 {
@@ -21,7 +23,11 @@ pub fn advance(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clock
     let mut owed: u32 = 0;
     let mut ticks: u32 = 0;
     while left > 0 {
-        let n = if settled(ppu) { stretch(ppu, cart, pages, clocks, &t, video, draw, left) } else { 0 };
+        let n = if settled(ppu) {
+            stretch(ppu, cart, pages, clocks, &t, video, draw, left)
+        } else {
+            settle(ppu, cart, clocks, &t, video, draw, left)
+        };
         if n == 0 {
             decay(ppu, owed);
             owed = 0;
@@ -45,10 +51,66 @@ pub fn advance(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clock
 /// Whether no register write or access is still working its way in.
 fn settled(ppu: &Ppu) -> bool {
     ppu.ppudata_read_pending == 0 && ppu.ppudata_read_cooldown == 0 && ppu.bg.next_access == 0
-        && !ppu.sprite_overflow_pending && ppu.v_copy_delay == 0 && ppu.mask_delay == 0 && ppu.out_wait == 0
+        && ppu.v_copy_delay == 0 && ppu.mask_delay == 0 && ppu.out_wait == 0
         && ppu.spr.addr_held == 0 && ppu.bg.was_on == ppu.rendering_active
         && ppu.pixel.fine_x == ppu.fine_x && ppu.pixel.mask == ppu.mask
         && ppu.pixel.held_wait == 0 && ppu.pixel.held == 0 && ppu.pixel.held_last == 0
+}
+
+/// Dots in which only delays run down, one at a time: outside the picture's
+/// fetches, until nothing is under way. Gives their number, 0 where only a
+/// tick will do.
+fn settle(ppu: &mut Ppu, cart: &mut Cart, clocks: &mut Clocks, t: &timing::RegionTiming, video: &mut Video, draw: bool, left: u32) -> u32 {
+    if ppu.ppudata_read_pending != 0 || ppu.bg.next_access != 0 {
+        return 0;
+    }
+    let row = ppu.scanline;
+    let seen = row < t.visible_lines;
+    let blank = !seen && row != t.pre_render_line;
+    if !blank && (ppu.rendering_active || ppu.mask_delay != 0 || ppu.bg.was_on || ppu.spr.eval_copy_step != 0) {
+        return 0;
+    }
+    let to = if blank { quiet_until(ppu, t) } else { dark_until(ppu, seen) };
+    let start = ppu.dot as u32;
+    let mut n: u32 = 0;
+    while n < left && start + n < to && !settled(ppu) {
+        if clocks.mixes {
+            clocks.reach(cart, n);
+        }
+        let dot = start + n;
+        if seen && dot >= 1 && dot <= 260 {
+            // Drawn even if nobody asked: the pixels are cheap here.
+            pixel::step(ppu, row, dot as u16, video);
+        }
+        ppu.idle_tick(cart);
+        n += 1;
+    }
+    ppu.dot = (start + n) as u16;
+    n
+}
+
+/// The end of the dots of this line, from here on, in which a line without a
+/// picture has nothing to do.
+fn quiet_until(ppu: &Ppu, t: &timing::RegionTiming) -> u32 {
+    let row = ppu.scanline;
+    if row == t.post_render_line && ppu.dot < 2 && ppu.rendering_active || t.forced_oam_refresh && row >= 265 && row <= 310 {
+        0
+    } else if row == t.vblank_start_line && ppu.dot < 2 {
+        1
+    } else {
+        t.dots_per_line as u32 - 1
+    }
+}
+
+/// The same with rendering off, for a line that has one.
+fn dark_until(ppu: &Ppu, seen: bool) -> u32 {
+    if ppu.spr.counting_reset_pending {
+        0
+    } else if !seen && ppu.dot < 2 {
+        1
+    } else {
+        339
+    }
 }
 
 /// The bits of the register latch fade by themselves.
@@ -75,17 +137,20 @@ fn decay(ppu: &mut Ppu, dots: u32) {
 /// only a tick will do.
 fn stretch(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, t: &timing::RegionTiming, video: &mut Video, draw: bool, left: u32) -> u32 {
     let row = ppu.scanline;
-    if row >= t.visible_lines && row != t.pre_render_line {
-        return blank(ppu, t, left);
-    }
-    if !ppu.rendering_active {
-        return dark(ppu, t, video, draw, left);
+    let blank_line = row >= t.visible_lines && row != t.pre_render_line;
+    if blank_line || !ppu.rendering_active {
+        if ppu.sprite_overflow_pending {
+            return 0;
+        }
+        return if blank_line { blank(ppu, t, left) } else { dark(ppu, t, video, draw, left) };
     }
     if !pages.plain {
         return 0;
     }
     let seen = row < t.visible_lines;
-    if ppu.dot == 0 && seen && left >= 257 {
+    let whole = if ppu.sprite_overflow_pending {
+        0
+    } else if ppu.dot == 0 && seen && left >= 257 {
         line::picture(ppu, cart, pages, clocks, video, draw)
     } else if ppu.dot == 2 && !seen && left >= 255 {
         line::unseen(ppu, cart, pages, clocks)
@@ -93,7 +158,38 @@ fn stretch(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, t
         line::fetches(ppu, cart, pages, clocks, t, video, draw)
     } else {
         0
+    };
+    if whole != 0 || left < 8 || ppu.dot & 7 != 1 { whole } else { eight(ppu, cart, pages, clocks, video, draw, seen) }
+}
+
+/// Takes eight dots with rendering on, if they are ordinary ones.
+fn eight(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, video: &mut Video, draw: bool, seen: bool) -> u32 {
+    let dot = ppu.dot;
+    if dot > 336 || ppu.spr.counting_reset_pending {
+        return 0;
     }
+    if dot <= 256 {
+        if seen {
+            tile::visible(ppu, cart, pages, clocks, video, draw);
+        } else if dot > 1 {
+            tile::unseen(ppu, cart, pages, clocks);
+        } else {
+            return 0;
+        }
+        return 8;
+    }
+    if ppu.sprite_overflow_pending || ppu.spr.eval_copy_step != 0 {
+        return 0;
+    }
+    if dot > 320 {
+        tile::ahead(ppu, cart, pages, clocks);
+        return 8;
+    }
+    if ppu.spr.oam2_overflow || ppu.spr.oam2_addr as u16 * 2 != dot - 257 {
+        return 0;
+    }
+    tile::sprite(ppu, cart, pages, clocks, video, draw, !seen);
+    8
 }
 
 /// Lines without a picture: only the position moves.

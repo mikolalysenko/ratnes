@@ -1,0 +1,281 @@
+//! Eight dots of a line with rendering on: one column of the background, or
+//! one sprite's fetches.
+//!
+//! These steps serve the lines that a register access cuts in two. They start
+//! at a dot of the form 8k+1, where every fetch group starts.
+#![dialect(Rust)]
+
+use cart::{Cart, Region};
+use ppu::{Ppu, Video};
+use ppu::background::nt_addr;
+use ppu::palette;
+use ppu::pixel;
+use ppu::sprites;
+use ppu::timing;
+use crate::clocks;
+use crate::clocks::Clocks;
+use crate::line;
+use crate::pages::Pages;
+
+/// Eight pixels of the sprites, a bit plane to a byte.
+#[derive(Clone, Copy)]
+struct Front {
+    lo: u8,
+    hi: u8,
+    pal_lo: u8,
+    pal_hi: u8,
+    behind: u8,
+    zero: u8,
+}
+
+/// The five bits of eight finished pixels.
+#[derive(Clone, Copy)]
+struct Codes {
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    b4: u8,
+}
+
+fn all(on: bool) -> u8 {
+    if on { 0xFF } else { 0 }
+}
+
+/// What the eight sprites show in the next eight pixels, and moves them on.
+fn sprite_pixels(ppu: &mut Ppu) -> Front {
+    let mut f = Front { lo: 0, hi: 0, pal_lo: 0, pal_hi: 0, behind: 0, zero: 0 };
+    let mut free: u8 = 0xFF;
+    let mut i: usize = 0;
+    while i < 8 {
+        let wait: u32 = if ppu.spr.active[i] { 0 } else if ppu.spr.x[i] == 0 { 1 } else { ppu.spr.x[i] as u32 };
+        if wait >= 8 {
+            ppu.spr.x[i] = (wait - 8) as u8;
+            ppu.spr.active[i] = wait == 8;
+        } else {
+            let lo = (ppu.spr.pat_lo[i] >> wait) & free;
+            let hi = (ppu.spr.pat_hi[i] >> wait) & free;
+            let shown = lo | hi;
+            let attr = ppu.spr.attr[i];
+            f.lo |= lo;
+            f.hi |= hi;
+            f.pal_lo |= shown & all(attr & 1 != 0);
+            f.pal_hi |= shown & all(attr & 2 != 0);
+            f.behind |= shown & all(attr & 0x20 != 0);
+            f.zero |= shown & all(ppu.spr.is_zero[i]);
+            free &= !shown;
+            ppu.spr.pat_lo[i] = ((ppu.spr.pat_lo[i] as u32) << (8 - wait)) as u8;
+            ppu.spr.pat_hi[i] = ((ppu.spr.pat_hi[i] as u32) << (8 - wait)) as u8;
+            if wait > 0 {
+                ppu.spr.x[i] = 0;
+                ppu.spr.active[i] = true;
+            }
+        }
+        i += 1;
+    }
+    f
+}
+
+/// The code that `sprites::front_pixel` gives for the last of eight pixels.
+fn last_front(f: &Front) -> u8 {
+    ((f.zero & 1) << 5) | ((f.behind & 1) << 4) | ((f.pal_hi & 1) << 3) | ((f.pal_lo & 1) << 2) | ((f.hi & 1) << 1) | (f.lo & 1)
+}
+
+/// Mixes background and sprites. The last pixel is not decided here, so it
+/// takes no part in the hit.
+fn mix(ppu: &mut Ppu, f: &Front, first: bool) -> Codes {
+    let fine = ppu.fine_x as u32;
+    let mask = ppu.mask_out;
+    let back_on = all(mask & 0x08 != 0 && !(first && mask & 0x02 == 0));
+    let front_on = all(mask & 0x10 != 0 && !(first && mask & 0x04 == 0));
+    let p0 = (((ppu.bg.shift_pat_lo as u32) << fine) >> 8) as u8 & back_on;
+    let p1 = (((ppu.bg.shift_pat_hi as u32) << fine) >> 8) as u8 & back_on;
+    let back = p0 | p1;
+    let p2 = (((ppu.bg.shift_at_lo as u32) << fine) >> 8) as u8 & back;
+    let p3 = (((ppu.bg.shift_at_hi as u32) << fine) >> 8) as u8 & back;
+    let front = (f.lo | f.hi) & front_on;
+    if f.zero & front & back & 0xFE != 0 {
+        ppu.sprite0_hit = true;
+    }
+    let over = front & !(back & f.behind);
+    Codes {
+        b0: (p0 & !over) | (f.lo & over),
+        b1: (p1 & !over) | (f.hi & over),
+        b2: (p2 & !over) | (f.pal_lo & over),
+        b3: (p3 & !over) | (f.pal_hi & over),
+        b4: over,
+    }
+}
+
+/// The code of pixel `n` of eight.
+fn code(c: &Codes, n: u32) -> u8 {
+    let bit = 7 - n;
+    (((c.b4 >> bit) & 1) << 4) | (((c.b3 >> bit) & 1) << 3) | (((c.b2 >> bit) & 1) << 2) | (((c.b1 >> bit) & 1) << 1) | ((c.b0 >> bit) & 1)
+}
+
+fn color(ppu: &Ppu, code: u8) -> u8 {
+    palette::grey(palette::read_color(&ppu.palette, code as u16, 0), ppu.pixel.mask)
+}
+
+fn show(ppu: &Ppu, video: &mut Video, dot: u32, color: u8) {
+    if dot < 5 {
+        return;
+    }
+    let row = ppu.scanline as u32;
+    let x = dot - 5;
+    let edged = match ppu.region {
+        Region::Ntsc => false,
+        _ => true,
+    };
+    let border = edged && (row == 0 || x < 2 || x >= 254);
+    video.pixels[(row * 256 + x) as usize] = if border { 0x000F } else { palette::pack_pixel(color, ppu.mask_out) };
+}
+
+/// The pixel side of eight dots, before the background's registers move.
+fn pixels(ppu: &mut Ppu, video: &mut Video, draw: bool) {
+    let dot = ppu.dot as u32;
+    let before = if dot >= 2 { pixel::choose(ppu, (dot - 2) as u16) } else { 0 };
+    let f = sprite_pixels(ppu);
+    let c = mix(ppu, &f, dot == 1);
+    if draw {
+        show(ppu, video, dot, ppu.pixel.color);
+        show(ppu, video, dot + 1, color(ppu, ppu.pixel.out[0]));
+        show(ppu, video, dot + 2, color(ppu, ppu.pixel.out[1]));
+        show(ppu, video, dot + 3, color(ppu, before));
+        let mut n: u32 = 0;
+        while n < 4 {
+            show(ppu, video, dot + 4 + n, color(ppu, code(&c, n)));
+            n += 1;
+        }
+    }
+    ppu.pixel.color = color(ppu, code(&c, 4));
+    ppu.pixel.out = [code(&c, 5), code(&c, 6)];
+    ppu.pixel.tile_lo = (ppu.bg.shift_pat_lo >> 1) as u8;
+    ppu.pixel.tile_hi = (ppu.bg.shift_pat_hi >> 1) as u8;
+    ppu.pixel.attr_lo = (ppu.bg.shift_at_lo >> 1) as u8;
+    ppu.pixel.attr_hi = (ppu.bg.shift_at_hi >> 1) as u8;
+    ppu.pixel.sprite = last_front(&f);
+}
+
+/// Fetches the column at `v` and moves on to the next.
+fn column(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks) {
+    if clocks.mixes {
+        clocks::columns(clocks, cart, 0, 1, ppu.ctrl_out & 0x10 != 0);
+    }
+    let c = line::column(ppu, cart, pages, ppu.v);
+    line::push_column(ppu, &c);
+    line::end_of_columns(ppu, cart, &c);
+    timing::increment_x(ppu);
+}
+
+/// A sprite evaluation step that starts by raising the overflow flag that the
+/// last one asked for.
+fn evaluate(ppu: &mut Ppu, dot: u16) {
+    if ppu.sprite_overflow_pending {
+        ppu.sprite_overflow = true;
+        ppu.sprite_overflow_pending = false;
+    }
+    sprites::visible_step(ppu, dot);
+}
+
+/// The sprite side of eight dots of a visible line.
+fn evaluations(ppu: &mut Ppu) {
+    let dot = ppu.dot;
+    evaluate(ppu, dot);
+    let shown = ppu.spr.oam_read_latch;
+    let copying = ppu.spr.eval_copy_step != 0;
+    evaluate(ppu, dot + 1);
+    sprites::latch_row(ppu, shown, copying);
+    let mut i: u16 = 2;
+    while i < 8 {
+        evaluate(ppu, dot + i);
+        i += 1;
+    }
+}
+
+/// Eight dots from dot 1, 9, .. 249 of a visible line.
+pub fn visible(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, video: &mut Video, draw: bool) {
+    pixels(ppu, video, draw);
+    evaluations(ppu);
+    column(ppu, cart, pages, clocks);
+    if ppu.dot == 249 {
+        timing::increment_y(ppu);
+    }
+    ppu.dot += 8;
+}
+
+/// Eight dots from dot 9, 17, .. 249 of the line before the picture.
+pub fn unseen(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks) {
+    let dot = ppu.dot;
+    sprites::pre_render_step(ppu, dot);
+    let shown = ppu.spr.oam_read_latch;
+    let copying = ppu.spr.eval_copy_step != 0;
+    sprites::pre_render_step(ppu, dot + 1);
+    sprites::latch_row(ppu, shown, copying);
+    let mut i: u16 = 2;
+    while i < 8 {
+        sprites::pre_render_step(ppu, dot + i);
+        i += 1;
+    }
+    column(ppu, cart, pages, clocks);
+    if dot == 249 {
+        timing::increment_y(ppu);
+    }
+    ppu.dot += 8;
+}
+
+/// Eight dots from dot 321 or 329: a column for the next line.
+pub fn ahead(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks) {
+    column(ppu, cart, pages, clocks);
+    let byte = ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize];
+    ppu.spr.oam_read_latch = byte;
+    ppu.spr.fetch_row = (ppu.scanline & 0xFF).wrapping_sub(byte as u16);
+    ppu.spr.fetch_tile = byte;
+    ppu.dot += 8;
+}
+
+/// Eight dots from dot 257, 265, .. 313: a sprite's fetches. Needs the
+/// second sprite memory's address at the sprite.
+pub fn sprite(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, video: &mut Video, draw: bool, unseen: bool) {
+    let slot = ((ppu.dot - 257) >> 3) as usize;
+    if slot == 0 {
+        first_sprite(ppu, video, draw, unseen);
+    }
+    let high = line::fetch_sprite(ppu, cart, pages, slot);
+    if clocks.mixes {
+        clocks.see(cart, 0, 0);
+        if high != 0 {
+            clocks.see(cart, 4, 0x1000);
+        }
+    }
+    line::end_of_sprite(ppu, cart, pages, slot);
+    ppu.oam_addr = 0;
+    ppu.spr.oam2_addr = (ppu.spr.oam2_addr + 4) & 0x1F;
+    ppu.spr.oam2_overflow = slot == 7;
+    if unseen && slot >= 2 && slot <= 5 {
+        timing::copy_vertical(ppu);
+    }
+    ppu.dot += 8;
+}
+
+/// What only the first of a line's sprite fetches does: the picture's last
+/// pixels leave, and `v` goes back to the left.
+fn first_sprite(ppu: &mut Ppu, video: &mut Video, draw: bool, unseen: bool) {
+    ppu.spr.is_zero[0] = ppu.spr.sprite0_in_next;
+    let old = nt_addr(ppu.v);
+    timing::copy_horizontal(ppu);
+    ppu.bg.latch_nt = 0;
+    ppu.addr_latch = (old & 0xFF) as u8;
+    if unseen {
+        return;
+    }
+    let last = pixel::choose(ppu, 255);
+    if draw {
+        show(ppu, video, 257, ppu.pixel.color);
+        show(ppu, video, 258, color(ppu, ppu.pixel.out[0]));
+        show(ppu, video, 259, color(ppu, ppu.pixel.out[1]));
+        show(ppu, video, 260, color(ppu, last));
+    }
+    ppu.pixel.color = color(ppu, 0);
+    ppu.pixel.out = [0, 0];
+}

@@ -1,0 +1,70 @@
+//! One cycle, with the picture chip's dots taken by `beam`.
+#![dialect(Rust)]
+
+use cpu::Lines;
+use nes::{access_at, clock, is_ppu_status_read, lines_moment};
+use nes::{Input, Nes, Output, Wires};
+use nes::dma::BusOwner;
+use crate::beam;
+use crate::clocks::Clocks;
+use crate::pages::Pages;
+
+/// `Nes::cycle`, without a reset and without the sound's levels.
+pub fn cycle(nes: &mut Nes, pages: &Pages, draw: bool, input: Input, out: &mut Output) {
+    let timing = clock::timing(nes.region);
+    let irq_found = nes.apu.irq();
+    let pins = nes.cpu.pins();
+    let owner = nes.dma.step(pins.write, nes.apu.odd_cycle);
+    let blank = nes.ppu.blank_line();
+    let at = access_at(timing, owner, pins.write, pins.addr, blank);
+    let status_read = is_ppu_status_read(nes.region, owner, pins.write, pins.addr);
+    run_ppu(nes, pages, draw, at, out);
+    let lines = Wires { ports: [0, 0], ppu: 0, irq: false };
+    let mut data = nes.perform_bus_access(owner, pins.addr, pins.data, input, lines);
+    let ends = nes.ppu.vblank_ends_next();
+    run_ppu(nes, pages, draw, lines_moment(timing, status_read, ends, at), out);
+    if status_read {
+        data = nes.refresh_status_sprites(owner, data, 0);
+    }
+    let nmi = nes.ppu.nmi();
+    let cart_irq = nes.cart.irq();
+    run_ppu(nes, pages, draw, timing.cpu_div, out);
+    nes.clock.ppu_wait -= timing.cpu_div;
+    nes.counters.master = nes.counters.master.wrapping_add(timing.cpu_div);
+    nes.counters.cycles = nes.counters.cycles.wrapping_add(1);
+    let irq = nes.irq_seen(owner, irq_found) || cart_irq;
+    finish(nes, input);
+    let ready = match owner {
+        BusOwner::Cpu => true,
+        _ => false,
+    };
+    nes.cpu.clock(data, Lines { irq, nmi, rdy: ready, reset: false });
+}
+
+/// The sound chip's and the cartridge's part of a cycle.
+fn finish(nes: &mut Nes, input: Input) {
+    let dmc_before = nes.apu.dmc_request();
+    let buf_before = nes.apu.dmc.sample_buffer.is_some();
+    let bits_before = nes.apu.dmc.bits_remaining;
+    nes.ports.tick(nes.apu.odd_cycle, input.pads);
+    nes.apu.clock();
+    nes.update_dmc_after_apu(dmc_before, buf_before, bits_before);
+    nes.cart.cpu_clock();
+}
+
+/// The picture chip's dots up to `until` master clocks into the cycle.
+fn run_ppu(nes: &mut Nes, pages: &Pages, draw: bool, until: u64, out: &mut Output) {
+    let step = clock::timing(nes.region).ppu_div;
+    let wait = nes.clock.ppu_wait;
+    if wait > until {
+        return;
+    }
+    let dots = (until - wait) / step + 1;
+    let frames = nes.ppu.frame;
+    let vblanks = nes.ppu.vblanks;
+    let mut clocks = Clocks::none();
+    beam::advance(&mut nes.ppu, &mut nes.cart, pages, &mut clocks, &mut out.video, draw, dots as u32);
+    nes.clock.ppu_wait = wait + dots * step;
+    nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
+    nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
+}

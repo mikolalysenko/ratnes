@@ -73,7 +73,7 @@ def main():
             for _ in range(args.repeat):
                 spent, done = cpu_seconds(command)
                 if done.returncode != 0:
-                    print(f"{'-':>8}  {name}: exit {done.returncode}: {(done.stderr + done.stdout).decode()[:200].strip()}")
+                    print(f"{'-':>8}  {name}: exit {done.returncode}: {(done.stderr + done.stdout).decode().strip()}")
                     break
                 best = spent if best is None else min(best, spent)
             if best is None:

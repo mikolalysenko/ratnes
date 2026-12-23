@@ -1,0 +1,100 @@
+//! Sprite DMA, many bytes at a time.
+//!
+//! With no rendering, nothing reads sprite memory while the DMA fills it, so
+//! the bytes can go in at once and the rest of the console catch up after.
+#![dialect(Rust)]
+
+use nes::clock;
+use nes::{Input, Nes, Output};
+use cpu::Lines;
+use cpu::block::Map;
+use crate::lag;
+use crate::pages::Pages;
+use crate::quiet;
+
+/// Runs as much of a sprite DMA as fits before the next event. Gives its
+/// cycles, 0 if none can run here.
+pub fn run(nes: &mut Nes, pages: &Pages, draw: bool, input: Input, out: &mut Output) -> u32 {
+    if !nes.dma.oam_pending && !nes.dma.oam_active || !quiet::dmc_idle(nes) || nes.cpu.pins().write {
+        return 0;
+    }
+    let budget = quiet::events(nes);
+    let dark = quiet::dark_cycles(nes);
+    let budget = if budget < dark { budget } else { dark };
+    let source = (nes.dma.oam_page as u32) << 8;
+    if !plain(&pages.map, source) || !plain(&pages.map, nes.cpu.pins().addr as u32) || budget < 8 {
+        return 0;
+    }
+    // Reads fall on odd cycles.
+    let lead: u32 = if nes.dma.oam_active {
+        if nes.dma.oam_have_byte || !nes.apu.odd_cycle { return 0; }
+        0
+    } else if nes.apu.odd_cycle {
+        2
+    } else {
+        1
+    };
+    let left = 256 - nes.dma.oam_offset as u32;
+    let fits = (budget - lead) / 2;
+    let count = if fits < left { fits } else { left };
+    copy(nes, &pages.map, source, count);
+    settle(nes, pages, draw, lead + count * 2, input, out);
+    lead + count * 2
+}
+
+fn plain(map: &Map, addr: u32) -> bool {
+    addr < 0x2000 || addr >= 0x8000 && map.prg[((addr >> 12) & 7) as usize] != cpu::block::NONE
+}
+
+fn byte_at(nes: &Nes, map: &Map, addr: u32) -> u8 {
+    if addr < 0x2000 {
+        nes.ram[(addr & 0x7FF) as usize]
+    } else {
+        nes.cart.rom.prg[map.prg[((addr >> 12) & 7) as usize] as usize + (addr & 0xFFF) as usize]
+    }
+}
+
+/// Moves `count` bytes, at least one, into sprite memory.
+fn copy(nes: &mut Nes, map: &Map, source: u32, count: u32) {
+    let mut i: u32 = 0;
+    let mut data: u8 = 0;
+    while i < count {
+        data = byte_at(nes, map, source + nes.dma.oam_offset as u32);
+        let to = nes.ppu.oam_addr;
+        nes.ppu.oam[to as usize] = if to & 3 == 2 { data & 0xE3 } else { data };
+        nes.ppu.oam_addr = to.wrapping_add(1);
+        nes.dma.oam_offset = nes.dma.oam_offset.wrapping_add(1);
+        i += 1;
+    }
+    let done = nes.dma.oam_offset == 0;
+    nes.dma.oam_active = !done;
+    nes.dma.oam_pending = !done;
+    nes.dma.oam_have_byte = false;
+    nes.dma.oam_latch = data;
+    nes.dma.prev_read = None;
+    nes.bus = data;
+}
+
+/// Lets the rest catch up, and leaves the last byte in the picture chip's
+/// register latch.
+fn settle(nes: &mut Nes, pages: &Pages, draw: bool, cycles: u32, input: Input, out: &mut Output) {
+    let nmi = nes.ppu.nmi();
+    let irq = nes.cart.irq() || nes.apu.irq();
+    lag::catch_up(nes, pages, draw, cycles, input, out);
+    let timing = clock::timing(nes.region);
+    // Dots of the last cycle that came after its write.
+    let after = (nes.clock.ppu_wait + timing.cpu_div - timing.write_at - 1) / timing.ppu_div;
+    let data = nes.dma.oam_latch;
+    nes.ppu.io_latch = data;
+    let mut i: usize = 0;
+    while i < 8 {
+        nes.ppu.latch_age[i] = if (data >> i) & 1 != 0 && nes.ppu.latch_decay_dots != 0 { after } else { 0 };
+        i += 1;
+    }
+    // The processor waits; two more cycles would change nothing.
+    let mut n: u32 = 0;
+    while n < 3 && n < cycles {
+        nes.cpu.clock(data, Lines { irq, nmi, rdy: false, reset: false });
+        n += 1;
+    }
+}
