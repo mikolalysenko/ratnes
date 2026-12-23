@@ -36,7 +36,7 @@ import zlib
 
 from harness import RATNES, need
 from host_screen import EXPECTED_CRCS, clean_screen_lines
-from screen_pictures import decode_png
+from screen_pictures import BACKDROP_GRAY, STAR_LEAK, decode_png
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROWS = os.path.join(HERE, "expected", "clock_edges.txt")
@@ -186,13 +186,15 @@ class BoardTests(unittest.TestCase):
         """A tile's two pattern bytes come from the bank that is in as the PPU ends reading each.
 
         "For both reads and writes, data is only guaranteed or required to be valid at the falling
-        edge of this signal" (https://www.nesdev.org/wiki/Cartridge_connector), M2, which ends the
-        CPU's cycle. In positions 1 to 3 the third dot that begins in the cycle has at most 5 of the
-        netlist's half clocks (116 ns) left after that, less than a memory needs. In position 0 it
-        begins just before the fall and still gets the new bank's byte. The PPU reads the low byte
-        of a tile's pattern up to dot 6 of eight and the high byte up to dot 8
-        (https://www.nesdev.org/wiki/PPU_rendering). So every write, whose dot the trace tells, says
-        what the picture must be.
+        edge of this signal" (https://www.nesdev.org/wiki/Cartridge_connector), M2. The new bank's
+        byte then needs a memory's time to come out, so the PPU gets it in the first dot that has
+        about 140 ns left. The console makes the write as the CPU samples its lines, at master
+        clock 7: of the three dots of the cycle, one begins before that in position 0 and two in
+        the others. UNPINNED: on a console the last of them may be up to two clocks later, by the
+        speed of the board's parts, which would give the old byte to one dot more in position 0 or 3.
+        The PPU reads the low byte of a tile's pattern up to dot 6 of eight and the high byte up to
+        dot 8 (https://www.nesdev.org/wiki/PPU_rendering). So every write, whose dot the trace
+        tells, says what the picture must be.
         """
         frames = 9
         with tempfile.TemporaryDirectory(prefix="ratnes_board_") as folder:
@@ -203,7 +205,7 @@ class BoardTests(unittest.TestCase):
                 run = [RATNES, "run", rom, "--movie", mov, "--force", "--trace", "--png", png]
                 r = subprocess.run(run, capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr[-300:])
-                swaps = swaps_of_the_last_picture(r.stdout, 2 if position == 0 else 3)
+                swaps = swaps_of_the_last_picture(r.stdout, 1 if position == 0 else 2)
                 self.assertGreater(len(swaps), 1000)
                 with open(png, "rb") as f:
                     _, _, rows = decode_png(f.read())
@@ -275,6 +277,31 @@ class ConsoleTests(unittest.TestCase):
         # A halted CPU reads $2007 again in each cycle.
         # https://www.nesdev.org/wiki/DMA#Register_conflicts
         self.assert_crcs("dma_2007_read", ["5E3DF9C4", "159A7A8F", "5E3DF9C4", "5E3DF9C4"])
+
+    def test_a_background_switched_off_late(self):
+        """scanline.nes switches the background off just before a block of stars. Which of the block's
+        first pixels still show, in one frame of four, was read from the simulated chips running the
+        image itself: 28 of them in two positions and 10 of those in the other two.
+
+        https://github.com/christopherpow/nes-test-roms/tree/master/scanline
+        """
+        path = need(self, "nes-test-roms", "scanline", "scanline.nes")
+        fewer = {5: [201], 11: [200, 201], 17: [201], 19: [200]}
+        for position, leak in enumerate([STAR_LEAK, fewer, STAR_LEAK, fewer]):
+            want = {(y + 24 * k, x) for k in (2, 3) for y, xs in leak.items() for x in xs}
+            with self.subTest(position=position), tempfile.TemporaryDirectory(prefix="ratnes_edges_") as folder:
+                mov = os.path.join(folder, "m.rnm")
+                write(mov, movie(POSITIONS[position], 20).encode())
+                subprocess.run([RATNES, "run", path, "--movie", mov, "--force", "--png",
+                                os.path.join(folder, "%d.png"), "--png-every", "1"], check=True)
+                seen = []
+                for frame in (16, 17, 18, 19):
+                    with open(os.path.join(folder, f"{frame}.png"), "rb") as f:
+                        _, h, rows = decode_png(f.read())
+                    seen.append({(y, x) for y in range(48, h) for x in range(192, 256)
+                                 if rows[y][x] != BACKDROP_GRAY})
+                self.assertEqual(sorted(map(len, seen)), [0, 0, 0, len(want)])
+                self.assertIn(want, seen)
 
     def test_writes_beside_a_dmc_dma_and_reads_before_a_write(self):
         for rom in ("dma_2007_write", "read_write_2007"):

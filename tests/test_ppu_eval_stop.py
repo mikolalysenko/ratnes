@@ -18,7 +18,7 @@ import tempfile
 import unittest
 
 from harness import RATNES, ines
-from test_pin_clock import _emit_exact_delay
+from exact_delay import _emit_exact_delay
 
 MARKER = 0x42  # in no sprite below, and the same through $2004 in an attribute byte
 OFF = bytes([0xA0, 0x00, 0x8C, 0x01, 0x20])  # LDY #0; STY $2001: the write is cycle 6

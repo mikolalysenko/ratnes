@@ -117,7 +117,7 @@ class McAccTests(BoardCase):
         that end lets the last pulse clock the counter while the interrupt is off, and lines
         are lost. Two cycles later the write is behind the pulse in every phase."""
         self.assertEqual(self.interrupts(3, 1), [[120] * 3] * 4)
-        self.assertEqual(self.interrupts(3, 0), [[226, 241, 241], [226, 241, 241], [241, 226, 241], [241, 226, 241]])
+        self.assertEqual(self.interrupts(3, 0), [[241, 226, 241], [241, 226, 241], [241, 226, 241], [241, 226, 226]])
         self.assertEqual(self.interrupts(3, 0, nops=1), [[241] * 3] * 4)
 
     def test_host_choice(self):

@@ -23,7 +23,7 @@ import unittest
 
 from harness import ines, ratnes
 from test_host import make_rnm
-from test_pin_clock import _build_rom, _emit_exact_delay, _parse_peeks
+from exact_delay import _build_rom, _emit_exact_delay, _parse_peeks
 
 TRACE_RE = re.compile(r"^([0-9A-F]{4})\s.*\bCYC:(\d+)")
 
@@ -33,11 +33,12 @@ TRACE_RE = re.compile(r"^([0-9A-F]{4})\s.*\bCYC:(\d+)")
 # (https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing). With rendering
 # off every frame is 341 * 262 = 89,342 dots, the flag is set at linear dot
 # 241 * 341 + 1 = 82,182 of each frame, and a read on CPU cycle C at alignment
-# 0 sees 3 * C - 2 dots (tests/test_pin_clock.py pins that relation) and the
-# six that pass between the release of /RST and the CPU's reset sequence
+# 0 comes before the first dot of its cycle: the flag's buffer freezes as M2
+# rises (tests/test_pin_clock.py pins that relation). It sees 3 * C - 3 dots and
+# the six that pass between the release of /RST and the CPU's reset sequence
 # (https://www.nesdev.org/wiki/PPU_power_up_state). So
-# 3 * C - 2 + 6 + k = 82,182 + 89,342 * frame:
-SUPPRESS_CYCLE = {2: 27392, 1: 57173, 0: 86954}
+# 3 * C - 3 + 6 + k = 82,182 + 89,342 * frame:
+SUPPRESS_CYCLE = {0: 27393, 2: 57173, 1: 86954}
 
 
 def _race_rom(cycle):

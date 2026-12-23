@@ -496,26 +496,30 @@ class PpuPaletteTests(unittest.TestCase):
             "w 1 0x00",  # rendering off
             "w 6 0x3F",
             "w 6 0x02",  # v points at $3F02 (0x38)
-            "t 4",  # dot 1..2 queue x=0..1, dot 3 emits pixel (0, 0) via 2-dot out_pipe
+            "t 6",  # dot 5 emits pixel (0, 0)
             "px 0 0",
             # Enable greyscale (bit 0) + red & blue emphasis (0xA0)
             "w 1 0xA1",
-            "t 1",  # emits pixel (1, 0) with new mask
+            "t 3",  # emits pixels 1 to 3: greyscale is new for x=2 on, whose colour comes next
             "px 1 0",
+            "px 2 0",
+            "px 3 0",
             # Point v outside palette -> backdrop $3F00 (0x16 & 0x30 = 0x10, emphasis 0x140 -> 0x150)
             "w 6 0x20",
             "w 6 0x00",
-            "t 3",  # queues outside-palette backdrop, advances through 2-dot out_pipe
+            "t 8",  # the next pixel to have its colour read is x=5, and it takes two dots more
             "px 4 0",
+            "px 5 0",
             # Greyscale also masks $2007 palette reads.
             "w 6 0x3F",
             "w 6 0x02",
             "r 7",
         )
         self.assertEqual(out[0], "038")
-        self.assertEqual(out[1], "170")  # (0xA0 << 1) | (0x38 & 0x30) = 0x140 | 0x30
-        self.assertEqual(out[2], "150")  # 0x140 | 0x10
-        self.assertEqual(out[3], "30")  # top 2 bits from io_latch 0x00 + (0x38 & 0x30)
+        self.assertEqual(out[1:3], ["038", "030"])  # the emphasis counts when M2 falls, two dots on
+        self.assertEqual(out[3], "170")  # (0xA0 << 1) | (0x38 & 0x30) = 0x140 | 0x30
+        self.assertEqual(out[4:6], ["170", "150"])  # 0x140 | 0x10
+        self.assertEqual(out[6], "30")  # top 2 bits from io_latch 0x00 + (0x38 & 0x30)
 
     def test_ppudata_back_to_back_read_cooldown(self):
         # https://www.nesdev.org/wiki/PPU_registers#PPUDATA
@@ -544,22 +548,23 @@ class PpuPaletteTests(unittest.TestCase):
         )
         self.assertEqual(out, ["00", "22", "02", "44", "55"])
 
-    def test_video_output_pipe_delays_grayscale_two_dots(self):
+    def test_greyscale_counts_as_the_colour_is_read(self):
         # https://www.nesdev.org/wiki/PPU_rendering
-        # The 2-dot output pipeline delays palette index emission relative to
-        # live PPUMASK grayscale/emphasis, and flushes x=254..255 on dots 257..258.
+        # Dot x + 3 reads the colour of column x, with greyscale as it is at the dot's end, and dot
+        # x + 5 puts it on the screen: the last two columns come in dots 259 and 260. Read from
+        # the 2C02's netlist (docs/semantics-ppu.md).
         out = self.ppu.run(
             "warmup 0",
             *setup_vram_cmds(0x3F00, [0x16]),  # backdrop 0x16; greyscale -> 0x10
             "w 6 0x20",
             "w 6 0x00",  # point v outside palette so backdrop $3F00 is shown
             "w 1 0x00",
-            "t 10",      # dot 9: x=0..6 already emitted (0x16), x=7..8 in out_pipe
-            "w 1 0x01",  # enable greyscale before dot 10 emits x=7
-            "t 1",       # dot 10 emits x=7 using new greyscale mask
+            "t 10",      # dots 0 to 9 have run: the colours of x=0..5 are read
+            "w 1 0x01",  # greyscale on, as dot 9 ends
+            "t 4",
+            "px 5 0",
             "px 6 0",
-            "px 7 0",
-            "t 248",     # finish through dot 258 (flushes x=254 and x=255)
+            "t 247",     # through dot 260
             "px 254 0",
             "px 255 0",
         )
@@ -901,8 +906,8 @@ class PpuAccuracyTests(unittest.TestCase):
 
     def test_hybrid_address_nt_fetch_uses_new_high_and_old_low(self):
         # Put tile 2 (solid color 3) at $2319; nametable $2000 is all tile 0.
-        # Write $2300 via $2006 (3-dot delayed t->v) right before NT ALE/RD at
-        # scanline 0 dots 185/186 so NT RD fetches ($2300 & $3F00) | 0x19 = $2319.
+        # Write $2300 via $2006 so that v takes it at the end of dot 185 of scanline 1,
+        # between the fetch's ALE and its RD, which gets ($2300 & $3F00) | 0x19 = $2319.
         out = self.ppu.run(
             "warmup 0",
             *setup_vram_cmds(0x2319, [0x02]),
@@ -910,9 +915,9 @@ class PpuAccuracyTests(unittest.TestCase):
             "w 6 0x20",
             "w 6 0x00",
             "w 1 0x0A",
-            f"t {341 + 184}",  # Scanline 1, dot 184 (coarse_x = 0x19 ready after dot 184)
+            f"t {341 + 183}",  # Scanline 1, dot 182 has run
             "w 6 0x23",
-            "w 6 0x00",        # v_copy_delay = 3 -> fires at dot 186 (after dot 185 latched 0x19!)
+            "w 6 0x00",        # v_copy_delay = 3 -> v follows as dot 185 ends
             "t 30",            # Tile 25 emits at x=200..207 on scanline 1
             "px 200 1",
         )
