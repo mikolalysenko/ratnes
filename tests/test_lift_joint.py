@@ -783,6 +783,22 @@ class PartnerTests(JointCase):
                     fill.ones[-1] = (CELL_A, UP_TO_3)
                     self.refused()
 
+    def test_set_inside_a_set(self):
+        # The same for a register that keeps its value, and a set of the row that says so.
+        for more in (4, 31, 32, 63, 64, 127, 128, 254, 255):
+            with self.subTest(more=more):
+                self.joint = make_joint()
+                self.main, self.helper = self.joint.sides
+                rows, first = self.helper.contracts[0], len(self.joint.sets)
+                self.joint.sets += [{0, 1, 2, 3, more}, set(range(256)) - {more}]
+                rows.row("index").ones.append((CELL_A, first))
+                rows.row("fill").ones.append((CELL_A, first))
+                self.accepts(self.run_it())
+                rows.row("fill").ones[-1] = (CELL_A, first + 1)
+                self.refused()
+                self.joint.sets[first + 1].add(more)
+                self.accepts(self.run_it())
+
 
 class BondTests(JointCase):
     def test_wrong_contracts(self):
