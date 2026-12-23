@@ -135,7 +135,7 @@ pub fn write(ppu: &mut Ppu, reg: u16, data: u8, cart: &mut Cart)
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
     ensures sem { (ppu.new, cart.new) ≡ specs.reg_write ppu.old reg «data» cart.old }
 {
-    write_with_bus(ppu, reg, data, data, false, some_moment(), cart);
+    write_with_bus(ppu, reg, data, data, some_moment(), cart);
 }
 
 /// Handles a CPU write of `data` to register `reg` (0-7, i.e. $2000-$2007),
@@ -174,7 +174,6 @@ pub fn write_with_bus(
     reg: u16,
     data: u8,
     prev_bus: u8,
-    early_dot: bool,
     moment: Moment,
     cart: &mut Cart,
 )
@@ -187,7 +186,7 @@ pub fn write_with_bus(
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
     ensures sem {
         (ppu.new, cart.new)
-        ≡ specs.reg_write_with_bus ppu.old reg «data» prev_bus early_dot moment cart.old
+        ≡ specs.reg_write_with_bus ppu.old reg «data» prev_bus moment cart.old
     }
 {
     refresh_latch(ppu, data, 0xFF);
@@ -198,23 +197,23 @@ pub fn write_with_bus(
                 return;
             }
             ppu.ctrl = data;
-            ppu.t = (ppu.t & 0xF3FF) | (((data & 0x03) as u16) << 10);
-            let t = timing::region_timing(ppu.region);
-            let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
-            if early_dot && ppu.dot == 258 && in_render_line && ppu.rendering_enabled() {
-                ppu.v = (ppu.v & 0x7BFF) | (((prev_bus & 0x01) as u16) << 10);
-            }
+            ppu.out_wait = mask_wait(moment);
+            ppu.t = with_names(ppu.t, seen(data, prev_bus, moment));
+            reload_again(ppu);
+            ppu.t = with_names(ppu.t, data);
         }
         1 => {
             if ppu.warming_up {
                 return;
             }
             ppu.mask = data;
+            ppu.pixel.mask = seen(data, prev_bus, moment);
+            ppu.out_wait = mask_wait(moment);
+            ppu.bg.early = moment.starts > moment.middles;
             let want_active = (data & 0x18) != 0;
             if want_active != ppu.rendering_active || ppu.mask_delay > 0 {
                 ppu.mask_next_active = want_active;
                 ppu.mask_delay = mask_wait(moment);
-                ppu.bg.early = moment.starts > moment.middles;
             }
         }
         2 => {}
@@ -222,8 +221,8 @@ pub fn write_with_bus(
             write_oam_addr(ppu, data, prev_bus, moment);
         }
         4 => write_oam_data(ppu, data),
-        5 => write_scroll(ppu, data),
-        6 => write_addr(ppu, data, moment, cart),
+        5 => write_scroll(ppu, data, prev_bus, moment),
+        6 => write_addr(ppu, data, prev_bus, moment, cart),
         7 => write_data(ppu, data, moment, cart),
         _ => {}
     }
@@ -449,7 +448,7 @@ fn write_oam_data(ppu: &mut Ppu, data: u8)
     ppu.oam_addr = ppu.oam_addr.wrapping_add(1);
 }
 
-fn write_scroll(ppu: &mut Ppu, data: u8)
+fn write_scroll(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
         × (ppu.new.scanline ≡ ppu.old.scanline)
@@ -461,46 +460,87 @@ fn write_scroll(ppu: &mut Ppu, data: u8)
     if ppu.warming_up {
         return;
     }
+    let first = seen(data, before, moment);
     if !ppu.w {
-        ppu.t = (ppu.t & 0xFFE0) | ((data >> 3) as u16);
+        ppu.pixel.fine_x = first & 0x07;
         ppu.fine_x = data & 0x07;
-        ppu.w = true;
+        ppu.t = with_column(ppu.t, first);
+        reload_again(ppu);
+        ppu.t = with_column(ppu.t, data);
     } else {
-        ppu.t = (ppu.t & 0x8C1F) | (((data & 0x07) as u16) << 12) | (((data & 0xF8) as u16) << 2);
-        ppu.w = false;
+        ppu.t = with_line(ppu.t, first);
+        reload_again(ppu);
+        ppu.t = with_line(ppu.t, data);
+    }
+    ppu.w = !ppu.w;
+}
+
+/// The byte that a register holds when the dot ends in which M2 rises. The registers follow the data
+/// bus for as long as M2 is high, and the CPU's byte comes a little after the rise. In one position
+/// of the clocks a dot ends in between, and sees what was on the bus before (`before`, `$20` for
+/// `STA $2005`).
+/// https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition
+fn seen(data: u8, before: u8, moment: Moment) -> u8 {
+    if moment.open_at_rise && !moment.open_at_value { before } else { data }
+}
+
+/// `t` with the nametable from a write to `$2000`.
+fn with_names(t: u16, data: u8) -> u16 {
+    (t & 0xF3FF) | (((data & 0x03) as u16) << 10)
+}
+
+/// `t` with the column from the first write to `$2005`.
+fn with_column(t: u16, data: u8) -> u16 {
+    (t & 0xFFE0) | ((data >> 3) as u16)
+}
+
+/// `t` with the line from the second write to `$2005`.
+fn with_line(t: u16, data: u8) -> u16 {
+    (t & 0x8C1F) | (((data & 0x07) as u16) << 12) | (((data & 0xF8) as u16) << 2)
+}
+
+/// A write to `t` while the PPU copies it to `v`: the copy goes on to the end of the dot, so what the
+/// dot before copied (`Ppu::reload_v`) is copied again.
+/// https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+fn reload_again(ppu: &mut Ppu) {
+    let t = timing::region_timing(ppu.region);
+    let pre = ppu.scanline == t.pre_render_line;
+    if !ppu.bg.was_on || ppu.scanline >= t.visible_lines && !pre {
+        return;
+    }
+    if ppu.dot == 258 {
+        timing::copy_horizontal(ppu);
+    } else if ppu.dot == 305 && pre {
+        timing::copy_vertical(ppu);
     }
 }
 
-/// Copies `t` to `v` in an even dot, for a second write to `$2006`. Where the dot steps `v`
-/// anyway, at the end of a tile's fetches, both put their value on the same wires: `v` and `t` get
-/// the bits that are set in both, in the parts that the dot steps, which are the horizontal ones
-/// and at dot 256 the vertical ones too.
+/// Copies `t` to `v` in the last dot of a tile's fetches, for a second write to `$2006`. As the dot
+/// steps `v` anyway, both put their value on the same wires: `v` and `t` get the bits that are set in
+/// both, in the parts that the dot steps, which are the horizontal ones and at dot 256 the vertical
+/// ones too.
 /// https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
-pub fn land_address(ppu: &mut Ppu, dot: u16)
+pub fn land_on_step(ppu: &mut Ppu, dot: u16)
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
         × (ppu.new.scanline ≡ ppu.old.scanline)
         × (ppu.new.dot ≡ ppu.old.dot)
         × (ppu.new.vblanks ≡ ppu.old.vblanks)
     }
-    ensures sem { ppu.new ≡ specs.reg_land_address ppu.old dot }
+    ensures sem { ppu.new ≡ specs.reg_land_on_step ppu.old dot }
 {
-    let t = timing::region_timing(ppu.region);
-    let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
-    let fetching = (dot >= 1 && dot <= 256) || (dot >= 321 && dot <= 336);
-    if in_render_line && ppu.rendering_enabled() && fetching && dot & 7 == 0 {
-        timing::increment_x(ppu);
-        let mut parts: u16 = 0x041F;
-        if dot == 256 {
-            timing::increment_y(ppu);
-            parts = 0x7FFF;
-        }
-        ppu.t &= ppu.v | !parts;
+    timing::increment_x(ppu);
+    let mut parts: u16 = 0x041F;
+    if dot == 256 {
+        timing::increment_y(ppu);
+        parts = 0x7FFF;
     }
+    ppu.t &= ppu.v | !parts;
     ppu.v = ppu.t;
+    ppu.v_copy_delay = 0;
 }
 
-fn write_addr(ppu: &mut Ppu, data: u8, moment: Moment, cart: &mut Cart)
+fn write_addr(ppu: &mut Ppu, data: u8, before: u8, moment: Moment, cart: &mut Cart)
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
         × (ppu.new.scanline ≡ ppu.old.scanline)
@@ -513,10 +553,15 @@ fn write_addr(ppu: &mut Ppu, data: u8, moment: Moment, cart: &mut Cart)
     if ppu.warming_up {
         return;
     }
+    let first = seen(data, before, moment);
     if !ppu.w {
+        ppu.t = (ppu.t & 0x00FF) | (((first & 0x3F) as u16) << 8);
+        reload_again(ppu);
         ppu.t = (ppu.t & 0x00FF) | (((data & 0x3F) as u16) << 8);
         ppu.w = true;
     } else {
+        ppu.t = (ppu.t & 0xFF00) | (first as u16);
+        reload_again(ppu);
         ppu.t = (ppu.t & 0xFF00) | (data as u16);
         let t = timing::region_timing(ppu.region);
         let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
