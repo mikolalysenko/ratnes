@@ -201,6 +201,26 @@ class Mmc1BoardTests(unittest.TestCase):
             "C2", f"{byte_at(19, 0):02X}", f"{byte_at(31, 0):02X}",
         ])
 
+    def test_serial_port_and_bit7(self):
+        # https://www.nesdev.org/wiki/MMC1#Load_register_($8000-$FFFF)
+        image = nes2(tagged_banks(8, 16384), tagged_banks(8, 4096, seed=11), mapper=1)
+        # Of the five addresses only the last one selects the register: bank 5, sent through all four.
+        cmds = []
+        for addr, bit in ((0x8000, 1), (0xA000, 0), (0xC000, 1), (0x9FFF, 0), (0xE000, 0)):
+            cmds += [f"w {addr:04X} {bit:02X}", "clk 2"]
+        cmds.append("r 8000")
+        # A write with bit 7 set empties the port in the middle of a load: it takes five more for bank 2.
+        cmds += ["w E000 01", "clk 2"] * 3 + ["w E000 80", "clk 2"]
+        cmds += mmc1_write_cmds(0xE000, 2) + ["r 8000"]
+        want = [byte_at(5, 0), byte_at(2, 0)]
+        # It selects PRG mode 3, and the CHR mode (bit 4) and the mirroring (bits 0 and 1) stay.
+        cmds += mmc1_write_cmds(0xA000, 2) + mmc1_write_cmds(0xC000, 5)
+        for control, chr_banks, same, other in ((0x12, (2, 5), "2800", "2400"), (0x03, (2, 3), "2400", "2800")):
+            cmds += mmc1_write_cmds(0x8000, control) + ["r C000", "w 8000 80", "clk 2", "r 8000", "r C000"]
+            cmds += ["pr 0000", "pr 1000", "pw 2000 AA", f"pw {other} BB", f"pr {same}"]
+            want += [byte_at(3, 0), byte_at(2, 0), byte_at(7, 0), *(byte_at(b, 0, seed=11) for b in chr_banks), 0xAA]
+        self.assertEqual(self.check_cmds(image, cmds), [f"{b:02X}" for b in want])
+
     # The banks at $8000 and $C000 for each value 00-1F of $E000, read on an MMC1A devcart with
     # 256 KiB of PRG ROM, for $8000 = 08 and 0C: https://forums.nesdev.org/viewtopic.php?t=23619
     MMC1A_BANKS = {
