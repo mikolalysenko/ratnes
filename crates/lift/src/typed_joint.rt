@@ -148,8 +148,30 @@ fn listing(b: &[u8], at: &mut usize, entry: &Row, form: Form) -> Listing {
     typed_book::listing(b, at, &entry.st, form.summed)
 }
 
-// Every contract of one book does what it says. The rows of each are read
-// from the bytes, from place at onward.
+// Contract i of a book does what it says. Its rows are read from the bytes,
+// from place at onward.
+fn pact_ok(
+    prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, ys: &[Term], d: u32, ps: &[Pact],
+    i: usize, form: Form, bytes: &[u8], at: &mut usize, log: &mut Location,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    requires goals { specs.GoalsValid gs.now }
+    requires inside { i < length ps.now }
+    ensures sem {
+        result ≡ true → specs.typed_side.Sworn prg.now gs.now t.now o.now lead ys.now d ps.now i
+    }
+{
+    let l = listing(bytes, at, &ps[i].entry, form);
+    if typed_side::pact_ok(prg, gs, t, o, lead, ys, d, ps, i, &l.rows, &l.ways) { return true; }
+    let (j, why, m) = typed_side::fault(prg, gs, t, o, lead, ys, d, ps, i, &l.rows, &l.ways);
+    if j < l.rows.len() { log.at(j, &l.rows[j].st); }
+    log.row = i;
+    log.target = m;
+    log.stage = why;
+    false
+}
+
+// Every contract of one book does what it says.
 fn pacts_ok(
     prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, ys: &[Term], d: u32, ps: &[Pact],
     form: Form, bytes: &[u8], at: &mut usize, log: &mut Location,
@@ -163,15 +185,7 @@ fn pacts_ok(
 {
     let mut i: usize = 0;
     while i < ps.len() {
-        let l = listing(bytes, at, &ps[i].entry, form);
-        if !typed_side::pact_ok(prg, gs, t, o, lead, ys, d, ps, i, &l.rows, &l.ways) {
-            let (j, why, m) = typed_side::fault(prg, gs, t, o, lead, ys, d, ps, i, &l.rows, &l.ways);
-            if j < l.rows.len() { log.at(j, &l.rows[j].st); }
-            log.row = i;
-            log.target = m;
-            log.stage = why;
-            return false;
-        }
+        if !pact_ok(prg, gs, t, o, lead, ys, d, ps, i, form, bytes, at, log) { return false; }
         i += 1;
     }
     true
@@ -210,18 +224,30 @@ fn sides_ok(
     true
 }
 
-/// Every fact of the table has an owner, and every book does what it says.
-fn joint_ok(
-    prg: &[u8], gs: &[GoalRec], j: &Joint, bytes: &[u8], at: usize, log: &mut Location,
+/// Contract i of book k does what it says. Its rows start at place at, and
+/// nothing else of the file is read. See parts.rt.
+pub(crate) fn part_ok(
+    prg: &[u8], gs: &[GoalRec], j: &Joint, k: usize, i: usize, bytes: &[u8], at: usize, log: &mut Location,
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires goals { specs.GoalsValid gs.now }
-    ensures sem { result ≡ true → specs.typed_joint.Allied prg.now gs.now j.now }
+    ensures sem { result ≡ true → specs.typed_bond.PartOk prg.now gs.now j.now k i }
+{
+    if k >= j.sides.len() { return false; }
+    let h = &j.sides[k];
+    if i >= h.pacts.len() { return false; }
+    let mut at = at;
+    log.table = k;
+    pact_ok(prg, gs, &j.table, &h.own, k == 0, &j.terms, j.d, &h.pacts, i, j.form, bytes, &mut at, log)
+}
+
+// Every fact of the table has an owner.
+fn owned(j: &Joint, log: &mut Location) -> bool
+    ensures sem { result ≡ true → specs.typed_joint.Owned j.now }
 {
     log.stage = Stage::Owner;
     if !cells_owned(j, log) { return false; }
-    if !ties_owned(j, log) { return false; }
-    sides_ok(prg, gs, j, bytes, at, log)
+    ties_owned(j, log)
 }
 
 // The state is in the entry of the contract that the roots name in book k.
@@ -457,6 +483,37 @@ fn read(b: &[u8], at: &mut usize, format: u32, compact: bool) -> Option<Joint> {
     Some(Joint { table, terms, short, form, d, sides, bonds })
 }
 
+/// A file whose rows can only be found by reading all the rows before them.
+pub(crate) fn old_form(b: &[u8]) -> bool {
+    let mut at: usize = 0;
+    if typed_book::word(b, &mut at) != MAGIC { return false; }
+    let number = typed_book::word(b, &mut at);
+    number == SHORT || number == LONG || number == SUMMED
+}
+
+/// The books in the bytes and the place where their rows start, once all that
+/// comes before the rows is checked.
+pub(crate) fn open(
+    prg: &[u8], gs: &[GoalRec], b: &[u8], log: &mut Location,
+) -> Result<(Joint, usize), CertError>
+    ensures sem {
+        (r : _) → result ≡ Ok r →
+        (0 < length prg.now) × specs.GoalsValid gs.now × specs.typed_joint.Owned r.0
+    }
+{
+    let mut at: usize = 0;
+    if typed_book::word(b, &mut at) != MAGIC { return Err(CertError::BadMagic); }
+    if prg.is_empty() { return Err(CertError::EmptyPrg); }
+    if !typed_book::goals_ok(gs) { return Err(CertError::BadBounds); }
+    let number = typed_book::word(b, &mut at);
+    let compact = number > COMPACT;
+    let format = if compact { number - COMPACT } else { number };
+    if format != SHORT && format != LONG && format != SUMMED { return Err(CertError::BadVersion); }
+    let Some(joint) = read(b, &mut at, format, compact) else { return Err(CertError::BadBounds) };
+    if !owned(&joint, log) { return Err(CertError::UncoveredSuccessor); }
+    Ok((joint, at))
+}
+
 /// The book or the books in the bytes, once everything in them is checked.
 pub(crate) fn load(prg: &[u8], gs: &[GoalRec], b: &[u8], log: &mut Location) -> Result<Aid, CertError>
     ensures sem {
@@ -468,13 +525,7 @@ pub(crate) fn load(prg: &[u8], gs: &[GoalRec], b: &[u8], log: &mut Location) -> 
         let book = typed_book::load(prg, gs, b, log)?;
         return Ok(alone(book));
     }
-    if prg.is_empty() { return Err(CertError::EmptyPrg); }
-    if !typed_book::goals_ok(gs) { return Err(CertError::BadBounds); }
-    let number = typed_book::word(b, &mut at);
-    let compact = number > COMPACT;
-    let format = if compact { number - COMPACT } else { number };
-    if format != SHORT && format != LONG && format != SUMMED { return Err(CertError::BadVersion); }
-    let Some(joint) = read(b, &mut at, format, compact) else { return Err(CertError::BadBounds) };
-    if !joint_ok(prg, gs, &joint, b, at, log) { return Err(CertError::UncoveredSuccessor); }
+    let (joint, rows) = open(prg, gs, b, log)?;
+    if !sides_ok(prg, gs, &joint, b, rows, log) { return Err(CertError::UncoveredSuccessor); }
     Ok(Aid { book: typed_pass::none(), joint })
 }
