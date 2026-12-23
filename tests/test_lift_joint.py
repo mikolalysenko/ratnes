@@ -319,6 +319,8 @@ def run_files(rom, cert, args, **files):
 
 
 class JointCase(unittest.TestCase):
+    pack = staticmethod(pack_joint)     # tests/test_lift_compact.py has another one
+
     def setUp(self):
         self.rom = program()
         self.cert = make_cert()
@@ -326,7 +328,7 @@ class JointCase(unittest.TestCase):
         self.main, self.helper = self.joint.sides
 
     def run_it(self, cert=None, args=()):
-        return run_files(self.rom, cert or self.cert, ("--joint", "joint", *args), joint=pack_joint(self.joint))
+        return run_files(self.rom, cert or self.cert, ("--joint", "joint", *args), joint=self.pack(self.joint))
 
     def accepts(self, result):
         self.assertEqual((result.returncode, result.stderr), (0, ""))

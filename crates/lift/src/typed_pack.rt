@@ -1,0 +1,301 @@
+//! Reads the contracts and rows of a compact file of books. A row is told by
+//! what changes from the row before it, so a file is a small part of the size
+//! that typed_book.rt reads. As there, what is read is a proposal: only the
+//! checks in typed_side.rt decide whether it is used, and past the end of the
+//! bytes everything reads as 0.
+#![dialect(Rust)]
+
+use crate::abs::{AbsByte, AbsRegs, AbsState};
+use crate::typed::{Cap, One, Pact, Row, Two};
+use crate::typed_book::{self, bits, byte, half, word};
+use crate::typed_line::Way;
+use crate::typed_pass::Listing;
+
+// The bits of the first byte of a row: what follows it.
+const REGS: u8 = 1;
+const RAM: u8 = 2;
+const DEARER: u8 = 4;
+const CHEAPER: u8 = 8;
+const ONES: u8 = 16;
+const TWOS: u8 = 32;
+const CAPS: u8 = 64;
+
+// A row takes at least this many bytes, together with how it goes on.
+const LEAST: usize = 3;
+
+// One byte below 192, two bytes below 16,320, otherwise 255 and four bytes.
+fn num(b: &[u8], at: &mut usize) -> u32 {
+    let v = byte(b, at) as u32;
+    if v < 192 { return v; }
+    if v == 255 { return word(b, at); }
+    let lo = byte(b, at) as u32;
+    (v - 192) * 256 + lo + 192
+}
+
+// Room for a list that is made from n changes to one of this length. A wrong
+// number costs time or space and nothing else.
+fn room(old: usize, n: u32) -> usize {
+    old.wrapping_add((n % 4096) as usize)
+}
+
+// Items of the old list from place j on, at most n of them. The result is the
+// place after them.
+fn keep_ones(old: &[One], from: usize, n: u32, out: &mut Vec<One>) -> usize {
+    let mut j = from;
+    let mut k: u32 = 0;
+    while k < n && j < old.len() {
+        out.push(old[j]);
+        j += 1;
+        k += 1;
+    }
+    j
+}
+
+fn keep_twos(old: &[Two], from: usize, n: u32, out: &mut Vec<Two>) -> usize {
+    let mut j = from;
+    let mut k: u32 = 0;
+    while k < n && j < old.len() {
+        out.push(old[j]);
+        j += 1;
+        k += 1;
+    }
+    j
+}
+
+fn keep_caps(old: &[Cap], from: usize, n: u32, out: &mut Vec<Cap>) -> usize {
+    let mut j = from;
+    let mut k: u32 = 0;
+    while k < n && j < old.len() {
+        out.push(old[j]);
+        j += 1;
+        k += 1;
+    }
+    j
+}
+
+// A list told by n changes to an old one. Each is a number v: v / 4 items stay
+// as they are, and then v % 4 says what comes: 0 the next item with another
+// value, 1 the next item is left out, 2 or 3 a new item.
+fn ones(b: &[u8], at: &mut usize, old: &[One], n: u32) -> Vec<One> {
+    let mut out: Vec<One> = Vec::with_capacity(room(old.len(), n));
+    let mut j: usize = 0;
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let v = num(b, at);
+        j = keep_ones(old, j, v / 4, &mut out);
+        if v % 4 > 1 {
+            let c = num(b, at) as u16;
+            let p = num(b, at);
+            out.push(One { c, p });
+        } else if j < old.len() {
+            if v % 4 == 0 { out.push(One { c: old[j].c, p: num(b, at) }); }
+            j += 1;
+        }
+        i += 1;
+    }
+    keep_ones(old, j, 0xFFFF_FFFF, &mut out);
+    out
+}
+
+fn twos(b: &[u8], at: &mut usize, old: &[Two], n: u32) -> Vec<Two> {
+    let mut out: Vec<Two> = Vec::with_capacity(room(old.len(), n));
+    let mut j: usize = 0;
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let v = num(b, at);
+        j = keep_twos(old, j, v / 4, &mut out);
+        if v % 4 > 1 {
+            let c = num(b, at) as u16;
+            let d = num(b, at) as u16;
+            let r = num(b, at);
+            out.push(Two { c, d, r });
+        } else if j < old.len() {
+            if v % 4 == 0 { out.push(Two { c: old[j].c, d: old[j].d, r: num(b, at) }); }
+            j += 1;
+        }
+        i += 1;
+    }
+    keep_twos(old, j, 0xFFFF_FFFF, &mut out);
+    out
+}
+
+fn caps(b: &[u8], at: &mut usize, old: &[Cap], n: u32) -> Vec<Cap> {
+    let mut out: Vec<Cap> = Vec::with_capacity(room(old.len(), n));
+    let mut j: usize = 0;
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let v = num(b, at);
+        j = keep_caps(old, j, v / 4, &mut out);
+        if v % 4 > 1 {
+            let q = num(b, at);
+            let most = num(b, at);
+            out.push(Cap { q, most });
+        } else if j < old.len() {
+            if v % 4 == 0 { out.push(Cap { q: old[j].q, most: num(b, at) }); }
+            j += 1;
+        }
+        i += 1;
+    }
+    keep_caps(old, j, 0xFFFF_FFFF, &mut out);
+    out
+}
+
+fn on(flags: u8, bit: u8) -> bool {
+    flags & bit != 0
+}
+
+fn regs(b: &[u8], at: &mut usize, old: &AbsRegs, m: u8) -> AbsRegs {
+    let mut r = *old;
+    if on(m, 1) { r.a = bits(b, at); }
+    if on(m, 2) { r.x = bits(b, at); }
+    if on(m, 4) { r.y = bits(b, at); }
+    if on(m, 8) { r.s = bits(b, at); }
+    if on(m, 16) { r.p = bits(b, at); }
+    if on(m, 32) { r.pc = half(b, at); }
+    r
+}
+
+// What seldom changes: whether the program counter is known, and the console.
+fn console(b: &[u8], at: &mut usize, st: &mut AbsState) {
+    st.regs.pc_known = byte(b, at) == 1;
+    st.nmi_enabled = byte(b, at);
+    st.vblank = byte(b, at);
+    st.nmi_pending = byte(b, at);
+    st.nmi_inhibit = byte(b, at);
+    st.strobe = byte(b, at);
+    st.shift0 = bits(b, at);
+    st.shift1 = bits(b, at);
+    st.dmc_active = byte(b, at);
+}
+
+// The changes of RAM: how many, then address, value and mask of each.
+fn ram(b: &[u8], at: &mut usize, st: &mut AbsState) {
+    let n = num(b, at);
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let a = half(b, at);
+        let v = bits(b, at);
+        st.set_ram(a, v);
+        i += 1;
+    }
+}
+
+fn state(b: &[u8], at: &mut usize, old: &AbsState, h: u8) -> AbsState {
+    let mut st = *old;
+    if on(h, REGS) {
+        let m = byte(b, at);
+        st.regs = regs(b, at, &old.regs, m);
+        if on(m, 64) { console(b, at, &mut st); }
+        if on(m, 128) { st.min_until_tick = old.min_until_tick.wrapping_sub(num(b, at)); }
+    }
+    if on(h, RAM) { ram(b, at, &mut st); }
+    st
+}
+
+fn row(b: &[u8], at: &mut usize, old: &Row, summed: bool) -> Row {
+    let h = byte(b, at);
+    let st = state(b, at, &old.st, h);
+    let more = if on(h, DEARER) { num(b, at) } else { 0 };
+    let less = if on(h, CHEAPER) { num(b, at) } else { 0 };
+    let g = old.g.wrapping_add(more).wrapping_sub(less);
+    let n = if on(h, ONES) { num(b, at) } else { 0 };
+    let ones = ones(b, at, &old.ones, n);
+    let n = if on(h, TWOS) { num(b, at) } else { 0 };
+    let twos = twos(b, at, &old.twos, n);
+    let n = if summed && on(h, CAPS) { num(b, at) } else { 0 };
+    let caps = caps(b, at, &old.caps, n);
+    Row { st, ones, twos, caps, g }
+}
+
+fn mark(w: &mut AbsState, from: u32, n: u32) {
+    let mut k: u32 = 0;
+    while k < n {
+        w.set_ram((from.wrapping_add(k) % 2048) as u16, AbsByte { val: 0, mask: 1 });
+        k += 1;
+    }
+}
+
+// The bytes that a contract may write, as stretches: how many bytes are
+// skipped, and how many follow that may be written.
+fn marks(b: &[u8], at: &mut usize) -> AbsState {
+    let mut w = typed_book::blank();
+    let n = num(b, at);
+    let mut a: u32 = 0;
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        a = a.wrapping_add(num(b, at));
+        let m = num(b, at) % 2049;
+        mark(&mut w, a, m);
+        a = a.wrapping_add(m);
+        i += 1;
+    }
+    w
+}
+
+fn pact(b: &[u8], at: &mut usize, old: &Row, fine: bool, summed: bool) -> Pact {
+    let entry = row(b, at, old, summed);
+    let w = marks(b, at);
+    let n = if fine { num(b, at) } else { 0 };
+    let none: Vec<One> = Vec::new();
+    let puts = ones(b, at, &none, n);
+    let n = num(b, at);
+    let mut exits: Vec<Row> = Vec::new();
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let k = exits.len();
+        let r = if k > 0 { row(b, at, &exits[k - 1], summed) } else { row(b, at, &entry, summed) };
+        exits.push(r);
+        i += 1;
+    }
+    Pact { entry, w, puts, exits }
+}
+
+/// The contracts of one of the books. Each entry is told from the one before,
+/// the first exit from the entry, and the other exits from the one before.
+pub(crate) fn pacts(b: &[u8], at: &mut usize, fine: bool, summed: bool) -> Vec<Pact> {
+    let first = Row { st: typed_book::blank(), ones: Vec::new(), twos: Vec::new(), caps: Vec::new(), g: 0 };
+    let n = word(b, at);
+    let mut out: Vec<Pact> = Vec::new();
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let k = out.len();
+        let p = if k > 0 { pact(b, at, &out[k - 1].entry, fine, summed) } else { pact(b, at, &first, fine, summed) };
+        out.push(p);
+        i += 1;
+    }
+    out
+}
+
+fn way(b: &[u8], at: &mut usize) -> Way {
+    let call = num(b, at) as usize;
+    let n = num(b, at);
+    let mut cuts: Vec<u16> = Vec::new();
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        cuts.push(num(b, at) as u16);
+        i += 1;
+    }
+    Way { call, cuts }
+}
+
+/// The rows of the next contract, whose entry is given: how many, how many
+/// bytes they take, and each one told from the one before, the first from the
+/// entry. If they take another number of bytes there are none.
+pub(crate) fn listing(b: &[u8], at: &mut usize, entry: &Row, summed: bool) -> Listing {
+    let n = word(b, at);
+    let size = word(b, at) as usize;
+    let end = at.wrapping_add(size);
+    let most = (b.len().saturating_sub(*at) / LEAST).min(n as usize);
+    let mut rows: Vec<Row> = Vec::with_capacity(most);
+    let mut ways: Vec<Way> = Vec::with_capacity(most);
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let k = rows.len();
+        let r = if k > 0 { row(b, at, &rows[k - 1], summed) } else { row(b, at, entry, summed) };
+        rows.push(r);
+        ways.push(way(b, at));
+        i += 1;
+    }
+    if *at != end { return Listing { rows: Vec::new(), ways: Vec::new() }; }
+    Listing { rows, ways }
+}

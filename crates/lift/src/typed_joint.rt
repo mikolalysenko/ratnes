@@ -12,7 +12,8 @@ use crate::typed::{self, Pact, Row, Table};
 use crate::typed_book;
 use crate::typed_edge;
 use crate::typed_law::{self, Own};
-use crate::typed_pass::{self, Book};
+use crate::typed_pack;
+use crate::typed_pass::{self, Book, Listing};
 use crate::typed_price::{self, Term};
 use crate::typed_side;
 
@@ -33,15 +34,22 @@ pub struct Bond {
     pub dests: Vec<u32>,
 }
 
+/// How the rows of a file are written. In a summed file they have limits for
+/// sums. In a compact one they are told by what changes, see typed_pack.rt.
+#[derive(Copy, Clone)]
+pub struct Form {
+    pub summed: bool,
+    pub compact: bool,
+}
+
 /// The first book leads. The price of its rows is their own part and a sum
 /// over the bytes in terms, and it may rise by d for every frame. A short file
-/// has one byte, and its exits say nothing about it. In a summed one the rows
-/// have limits for sums.
+/// has one byte, and its exits say nothing about it.
 pub struct Joint {
     pub table: Table,
     pub terms: Vec<Term>,
     pub short: bool,
-    pub summed: bool,
+    pub form: Form,
     pub d: u32,
     pub sides: Vec<Side>,
     pub bonds: Vec<Bond>,
@@ -58,9 +66,8 @@ fn apart() -> Joint
     ensures none { length result.sides ≡ 0 }
 {
     let table = typed_book::no_table();
-    Joint {
-        table, terms: Vec::new(), short: false, summed: false, d: 0, sides: Vec::new(), bonds: Vec::new(),
-    }
+    let form = Form { summed: false, compact: false };
+    Joint { table, terms: Vec::new(), short: false, form, d: 0, sides: Vec::new(), bonds: Vec::new() }
 }
 
 fn alone(book: Book) -> Aid
@@ -136,11 +143,16 @@ fn ties_owned(j: &Joint, log: &mut Location) -> bool
     true
 }
 
+fn listing(b: &[u8], at: &mut usize, entry: &Row, form: Form) -> Listing {
+    if form.compact { return typed_pack::listing(b, at, entry, form.summed); }
+    typed_book::listing(b, at, &entry.st, form.summed)
+}
+
 // Every contract of one book does what it says. The rows of each are read
 // from the bytes, from place at onward.
 fn pacts_ok(
     prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, ys: &[Term], d: u32, ps: &[Pact],
-    summed: bool, bytes: &[u8], at: &mut usize, log: &mut Location,
+    form: Form, bytes: &[u8], at: &mut usize, log: &mut Location,
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires goals { specs.GoalsValid gs.now }
@@ -151,7 +163,7 @@ fn pacts_ok(
 {
     let mut i: usize = 0;
     while i < ps.len() {
-        let l = typed_book::listing(bytes, at, &ps[i].entry.st, summed);
+        let l = listing(bytes, at, &ps[i].entry, form);
         if !typed_side::pact_ok(prg, gs, t, o, lead, ys, d, ps, i, &l.rows, &l.ways) {
             let (j, why, m) = typed_side::fault(prg, gs, t, o, lead, ys, d, ps, i, &l.rows, &l.ways);
             if j < l.rows.len() { log.at(j, &l.rows[j].st); }
@@ -175,7 +187,7 @@ fn side_ok(
     ensures sem { result ≡ true → specs.typed_bond.SideOk prg.now gs.now j.now k }
 {
     let h = &j.sides[k];
-    pacts_ok(prg, gs, &j.table, &h.own, k == 0, &j.terms, j.d, &h.pacts, j.summed, bytes, at, log)
+    pacts_ok(prg, gs, &j.table, &h.own, k == 0, &j.terms, j.d, &h.pacts, j.form, bytes, at, log)
 }
 
 fn sides_ok(
@@ -349,26 +361,33 @@ const SHORT: u32 = 1;
 const LONG: u32 = 2;
 const SUMMED: u32 = 3;
 
+// Added to one of these: the same with compact contracts and rows.
+const COMPACT: u32 = 4;
+
 // How many bytes a price may have.
 const TERMS: u16 = 8;
 
 // How many a sum may have.
 const PARTS: usize = 16;
 
-fn side(b: &[u8], at: &mut usize, pairs: usize, summed: bool) -> Side {
+fn side(b: &[u8], at: &mut usize, pairs: usize, form: Form) -> Side {
     let cells = typed_book::flags(b, at, 256);
     let more = if pairs % 8 == 0 { 0 } else { 1 };
     let ties = typed_book::flags(b, at, pairs / 8 + more);
-    let pacts = typed_book::pacts(b, at, true, summed);
+    let pacts = if form.compact {
+        typed_pack::pacts(b, at, true, form.summed)
+    } else {
+        typed_book::pacts(b, at, true, form.summed)
+    };
     Side { own: Own { cells, ties }, pacts }
 }
 
-fn sides(b: &[u8], at: &mut usize, pairs: usize, summed: bool) -> Vec<Side> {
+fn sides(b: &[u8], at: &mut usize, pairs: usize, form: Form) -> Vec<Side> {
     let n = typed_book::half(b, at);
     let mut out: Vec<Side> = Vec::new();
     let mut i: u16 = 0;
     while i < n && *at < b.len() {
-        out.push(side(b, at, pairs, summed));
+        out.push(side(b, at, pairs, form));
         i += 1;
     }
     out
@@ -424,17 +443,18 @@ fn few_terms(t: &Table) -> bool {
     true
 }
 
-fn read(b: &[u8], at: &mut usize, format: u32) -> Option<Joint> {
+fn read(b: &[u8], at: &mut usize, format: u32, compact: bool) -> Option<Joint> {
     let short = format == SHORT;
     let summed = format == SUMMED;
+    let form = Form { summed, compact };
     let found = if short { Some(itself(typed_book::half(b, at))) } else { terms(b, at) };
     let Some(terms) = found else { return None };
     let d = typed_book::word(b, at);
     let table = typed_book::table(b, at, summed);
     if !few_terms(&table) { return None; }
-    let sides = sides(b, at, table.pairs.len(), summed);
+    let sides = sides(b, at, table.pairs.len(), form);
     let bonds = bonds(b, at, sides.len());
-    Some(Joint { table, terms, short, summed, d, sides, bonds })
+    Some(Joint { table, terms, short, form, d, sides, bonds })
 }
 
 /// The book or the books in the bytes, once everything in them is checked.
@@ -450,9 +470,11 @@ pub(crate) fn load(prg: &[u8], gs: &[GoalRec], b: &[u8], log: &mut Location) -> 
     }
     if prg.is_empty() { return Err(CertError::EmptyPrg); }
     if !typed_book::goals_ok(gs) { return Err(CertError::BadBounds); }
-    let format = typed_book::word(b, &mut at);
+    let number = typed_book::word(b, &mut at);
+    let compact = number > COMPACT;
+    let format = if compact { number - COMPACT } else { number };
     if format != SHORT && format != LONG && format != SUMMED { return Err(CertError::BadVersion); }
-    let Some(joint) = read(b, &mut at, format) else { return Err(CertError::BadBounds) };
+    let Some(joint) = read(b, &mut at, format, compact) else { return Err(CertError::BadBounds) };
     if !joint_ok(prg, gs, &joint, b, at, log) { return Err(CertError::UncoveredSuccessor); }
     Ok(Aid { book: typed_pass::none(), joint })
 }

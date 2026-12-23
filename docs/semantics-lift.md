@@ -1774,7 +1774,7 @@ The file is laid out like a book, with these differences:
 
 | Part | Content |
 |---|---|
-| Header | `RLTJ`, format `u32` = 1, price byte `u16`, `d` `u32`. Formats 2 and 3 have a list of bytes instead, see [below](#a-price-of-several-bytes) |
+| Header | `RLTJ`, format `u32` = 1, price byte `u16`, `d` `u32`. Formats 2 and 3 have a list of bytes instead, see [below](#a-price-of-several-bytes), and 5 to 7 are [compact](#compact-files) |
 | Sets, relations, sets of RAM, pairs | the table, as in a book |
 | Books | count `u16`; each: 256 bytes with a bit for every RAM byte whose set it owns, a bit for every pair it owns in as many bytes as that takes (the lowest bit first), then its contracts |
 | A contract | entry row, count `u16` and addresses `u16` of the bytes it marks, count `u16` and for each listed set address `u16` and set `u32`, count `u16` and exit rows |
@@ -1974,6 +1974,45 @@ of two numbers are in order, `(h, l) <= (i, m)`, exactly if
 
 Between the stores to the low and to the high byte of a number the sum is off by up to
 256, so the row there has another `K`.
+
+#### Compact files
+
+A row often differs from the one before it in a few numbers only. The formats 5, 6 and 7
+are the formats 1, 2 and 3 with contracts and rows that say just what changes, which can
+make a file with many facts per row some twenty times smaller, and `liftcheck` needs that
+much less memory for its bytes. The rows that the checker sees are the same, and so is
+everything else in the file: the header but for its format, the table, the bits of what a
+book owns, and the bonds.
+
+A **number** below takes one byte `v` if it is less than 192; two bytes, `192 + (v - 192) / 256`
+and `(v - 192) % 256`, if it is less than 16,320; and otherwise 255 and a `u32`.
+
+| Part | Content |
+|---|---|
+| Contracts | count `u32`; each: entry row; number of stretches of bytes that it marks, each with how many bytes to skip and how many to mark; number of listed sets, as changes to an empty list; number of exits and exit rows |
+| Listings | for each contract: count `u32`, how many bytes its rows take `u32`, then each row and how it goes on: 0 for its instruction or 1 + a contract number, how many cells to split, and the cells, all as numbers |
+
+An entry is told from the entry before it, and the first one from a state of which
+nothing is known, without facts and with `g` = 0. The first exit is told from the entry
+of its contract, any other from the exit before it. The first row of a listing is told
+from the entry of its contract, any other from the row before it. A listing whose rows
+take another number of bytes than it says has no rows, so it is refused.
+
+| Part of a row | Content |
+|---|---|
+| What follows | `u8`: 1 registers, 2 RAM, 4 `g` rises, 8 `g` falls, 16 sets, 32 relations, 64 limits |
+| Registers | `u8`: 1 A, 2 X, 4 Y, 8 S, 16 P, 32 PC, 64 console, 128 cycles; then those that are named, as in the other formats. The console is from "1 if PC is known" to "DMC active". For the cycles a number says how many fewer they are than before |
+| RAM | number of changes, then each as in the other formats |
+| `g` | a number to add, or to take away |
+| Sets, relations, limits | for each list the number of changes, then the changes |
+
+A change to a list begins with a number `v`. The next `v / 4` items stay as they are. If
+`v % 4` is 0, the item after them gets another value, which follows: the set, the relation
+or the limit. If it is 1, the item is left out. If it is 2, a new item comes there, all its
+fields as numbers. What the changes don't reach stays.
+
+`tests/compact_book.py` turns a file into its compact form, and `tests/test_lift_compact.py`
+runs the tests of the other formats with it.
 
 #### Locating a failed check
 
