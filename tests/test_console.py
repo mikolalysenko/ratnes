@@ -528,10 +528,12 @@ class TakenBranchInterruptTests(unittest.TestCase):
         jump = self.latencies(lambda at: bytes([0x4C, at & 0xFF, at >> 8]))
         branch = self.latencies(lambda at: b"\xB0\xFE")
         # The netlist: 202 to 273 half clocks for JMP to itself and 226 to 297 for BCS, to the rise
-        # of M2 in the handler's first cycle, which is 9 half clocks into it. A dot is 8.
+        # of M2 in the handler's first cycle, which is 9 half clocks into it. A dot is 8. There the
+        # chips are joined by bare wires, and the CPU sees a dot that begins up to the end of its
+        # cycle, master clock 12. On a console it is 7 (`Timing::lines_at`): 10 half clocks more.
         self.assertEqual((len(jump), jump[-1] - jump[0]), (9, 8), jump)
         self.assertEqual(branch, [dots + 3 for dots in jump])
-        self.assertLessEqual(abs(jump[0] - (202 - 9) / 8), 1, jump)
+        self.assertLessEqual(abs(jump[0] - (202 - 9 + 10) / 8), 1, jump)
 
 
 def _delay(cycles):

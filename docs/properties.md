@@ -20,8 +20,8 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
       hardware test that passes. [mario-coverage.md](mario-coverage.md) lists them: `$2002`'s
       flag timing passes (`147` of `147` on AccuracyCoin), and a 74-replay sensitivity sweep
       found `21` of `22` NTSC NROM `UNPINNED` constants insensitive across the full run
-      ([pinning.md](pinning.md)), leaving only `read_at × alignment` (which shifts boot by
-      `+1` frame while keeping `start..end = 17,826` frames invariant).
+      ([pinning.md](pinning.md)). The one that was not, `read_at × alignment`, shifted the boot by
+      one frame and is gone: the movie now replays from every power-on state tried.
 - [x] AccuracyCoin passes whole, 147 of 147 (#18). The last test, Implicit DMA Abort, depends on
       the revision of the chip, so it became a power-on parameter
       ([nondeterminism.md](nondeterminism.md)); the default is the later chips' behaviour.

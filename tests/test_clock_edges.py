@@ -9,7 +9,10 @@ a dot of the access depends on the quarter.
 `expected/clock_edges.txt` holds programs of the kind that such effects show in, and what each
 leaves in RAM on a switch-level simulation of the two chips, made from the netlists of Visual 2A03
 and Visual 2C02 (https://www.nesdev.org/wiki/Visual_2C02), with a memory on the PPU's bus that
-answers in 140 ns. The netlists are not in this repository. A program switches rendering on, accesses
+answers in 140 ns, and with the console's delay between the chips, which the netlists do not have:
+the PPU sees the CPU's lines 140 ns late, about as long as a signal takes there and back on a
+console (docs/pinning.md, "The CPU's cycle among the dots"). The netlists are not in this repository.
+A program switches rendering on, accesses
 the registers of its group twenty times or so with random values at random distances, switches
 rendering off and reads back what is left. Random programs of a group were run on both machines, and
 the file has the first six of each on which the two agree in all four positions; those on which they
@@ -17,7 +20,7 @@ don't are counted, with the reasons known, in docs/semantics-ppu.md.
 
 A line of the file: the group (letters r and w for reads and writes, then the register; `rr` has two
 reads in neighbouring cycles and INC $2007, `3v` writes $2003 in the vertical blank, `3s` twice while
-rendering, and `le` around dot 0 of the line after the picture or of the pre-render line), the
+rendering, `1o` writes $2001 and reads all of OAM, and `le` around dot 0 of the line after the picture or of the pre-render line), the
 program's number, the CPU cycles it takes, its code, and the bytes that it writes from $0300 on, for each
 position.
 
@@ -36,7 +39,7 @@ import zlib
 
 from harness import RATNES, need
 from host_screen import EXPECTED_CRCS, clean_screen_lines
-from screen_pictures import decode_png
+from screen_pictures import BACKDROP_GRAY, STAR_LEAK, decode_png
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROWS = os.path.join(HERE, "expected", "clock_edges.txt")
@@ -44,7 +47,7 @@ ROWS = os.path.join(HERE, "expected", "clock_edges.txt")
 # The four positions as `alignment`, `dot offset` and `get first` of a movie's power-on state, and
 # the CPU cycle, counted from power-on, in which `boot` hands over in each.
 POSITIONS = [(0, 0, 0), (3, 0, 0), (2, 2, 1), (1, 1, 1)]
-STARTS = [176_856, 206_642, 176_857, 176_857]
+STARTS = [206_642, 206_642, 176_857, 176_857]
 PROGRAM = 0xC000
 RESULTS = 0x0300
 
@@ -152,7 +155,7 @@ class ChipTests(unittest.TestCase):
                     got = run.result()[RESULTS : RESULTS + len(want)]
                     self.assertEqual(got.hex(), want.hex())
         self.assertEqual({group for group, *_ in rows}, set(
-            "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr 3v 3s all w3 134 le".split()))
+            "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr all 1o 3v 3s w3 134 le".split()))
 
 
 # Where `bank_switcher` writes to its board, and the bank that comes in.
@@ -186,13 +189,15 @@ class BoardTests(unittest.TestCase):
         """A tile's two pattern bytes come from the bank that is in as the PPU ends reading each.
 
         "For both reads and writes, data is only guaranteed or required to be valid at the falling
-        edge of this signal" (https://www.nesdev.org/wiki/Cartridge_connector), M2, which ends the
-        CPU's cycle. In positions 1 to 3 the third dot that begins in the cycle has at most 5 of the
-        netlist's half clocks (116 ns) left after that, less than a memory needs. In position 0 it
-        begins just before the fall and still gets the new bank's byte. The PPU reads the low byte
-        of a tile's pattern up to dot 6 of eight and the high byte up to dot 8
-        (https://www.nesdev.org/wiki/PPU_rendering). So every write, whose dot the trace tells, says
-        what the picture must be.
+        edge of this signal" (https://www.nesdev.org/wiki/Cartridge_connector), M2. The new bank's
+        byte then needs a memory's time to come out, so the PPU gets it in the first dot that has
+        about 140 ns left. The console makes the write as the CPU samples its lines, at master
+        clock 7: of the three dots of the cycle, one begins before that in position 0 and two in
+        the others. UNPINNED: on a console the last of them may be up to two clocks later, by the
+        speed of the board's parts, which would give the old byte to one dot more in position 0 or 3.
+        The PPU reads the low byte of a tile's pattern up to dot 6 of eight and the high byte up to
+        dot 8 (https://www.nesdev.org/wiki/PPU_rendering). So every write, whose dot the trace
+        tells, says what the picture must be.
         """
         frames = 9
         with tempfile.TemporaryDirectory(prefix="ratnes_board_") as folder:
@@ -203,7 +208,7 @@ class BoardTests(unittest.TestCase):
                 run = [RATNES, "run", rom, "--movie", mov, "--force", "--trace", "--png", png]
                 r = subprocess.run(run, capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr[-300:])
-                swaps = swaps_of_the_last_picture(r.stdout, 2 if position == 0 else 3)
+                swaps = swaps_of_the_last_picture(r.stdout, 1 if position == 0 else 2)
                 self.assertGreater(len(swaps), 1000)
                 with open(png, "rb") as f:
                     _, _, rows = decode_png(f.read())
@@ -268,13 +273,38 @@ class ConsoleTests(unittest.TestCase):
 
     def test_two_reads_in_neighbouring_cycles(self):
         # LDA $20FF,X: the CPU reads $2007 twice in a row. The second line printed is
-        # "32 44 55 66 77", "22 33 44 55 66", "22 44 55 66 77" and "02 44 55 66 77".
-        self.assert_crcs("double_2007_read", ["E52F41A5", "F018C287", "85CFD627", "440EF923"])
+        # "22 44 55 66 77", "02 44 55 66 77", "32 44 55 66 77" and "22 33 44 55 66".
+        self.assert_crcs("double_2007_read", ["85CFD627", "440EF923", "E52F41A5", "F018C287"])
 
     def test_reads_that_a_dmc_dma_repeats(self):
         # A halted CPU reads $2007 again in each cycle.
         # https://www.nesdev.org/wiki/DMA#Register_conflicts
-        self.assert_crcs("dma_2007_read", ["5E3DF9C4", "159A7A8F", "5E3DF9C4", "5E3DF9C4"])
+        self.assert_crcs("dma_2007_read", ["5E3DF9C4", "5E3DF9C4", "5E3DF9C4", "159A7A8F"])
+
+    def test_a_background_switched_off_late(self):
+        """scanline.nes switches the background off just before a block of stars. Which of the block's
+        first pixels still show, in one frame of four, was read from the simulated chips running the
+        image itself: 28 of them in two positions and 10 of those in the other two.
+
+        https://github.com/christopherpow/nes-test-roms/tree/master/scanline
+        """
+        path = need(self, "nes-test-roms", "scanline", "scanline.nes")
+        fewer = {5: [201], 11: [200, 201], 17: [201], 19: [200]}
+        for position, leak in enumerate([STAR_LEAK, fewer, STAR_LEAK, fewer]):
+            want = {(y + 24 * k, x) for k in (2, 3) for y, xs in leak.items() for x in xs}
+            with self.subTest(position=position), tempfile.TemporaryDirectory(prefix="ratnes_edges_") as folder:
+                mov = os.path.join(folder, "m.rnm")
+                write(mov, movie(POSITIONS[position], 20).encode())
+                subprocess.run([RATNES, "run", path, "--movie", mov, "--force", "--png",
+                                os.path.join(folder, "%d.png"), "--png-every", "1"], check=True)
+                seen = []
+                for frame in (16, 17, 18, 19):
+                    with open(os.path.join(folder, f"{frame}.png"), "rb") as f:
+                        _, h, rows = decode_png(f.read())
+                    seen.append({(y, x) for y in range(48, h) for x in range(192, 256)
+                                 if rows[y][x] != BACKDROP_GRAY})
+                self.assertEqual(sorted(map(len, seen)), [0, 0, 0, len(want)])
+                self.assertIn(want, seen)
 
     def test_writes_beside_a_dmc_dma_and_reads_before_a_write(self):
         for rom in ("dma_2007_write", "read_write_2007"):

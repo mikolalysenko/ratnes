@@ -293,16 +293,20 @@ def check_finished(ram, expected_total):
     return None
 
 
-def build_movie(boot_frames=DEFAULT_BOOT_FRAMES):
-    """Build an `.rnm` movie that waits for the menu and presses Start."""
+def build_movie(boot_frames=DEFAULT_BOOT_FRAMES, start=(0, 0, 0)):
+    """Build an `.rnm` movie that waits for the menu and presses Start. `start` is the position of
+    the clocks at power-on: alignment, dot offset and whether the first cycle is a get cycle."""
+    alignment, dot_offset, get_first = start
     lines = [
         "rnm 1",
         "region ntsc",
         "power-on.ram fill:00",
-        "power-on.alignment 0",
+        f"power-on.alignment {alignment}",
         "port0 gamepad",
         "port1 none",
         "port2 none",
+        f"power-on.get-first {get_first}",
+        f"power-on.dot-offset {dot_offset}",
     ]
     for _ in range(boot_frames):
         lines.append("f . ........ -")
@@ -542,7 +546,8 @@ def verify_screen_matches_ram(screen, tests, results, ram):
     return errors
 
 
-def run_accuracycoin(rom_path, asm_path, frames=DEFAULT_FRAMES, wall_timeout=DEFAULT_WALL_TIMEOUT):
+def run_accuracycoin(rom_path, asm_path, frames=DEFAULT_FRAMES, wall_timeout=DEFAULT_WALL_TIMEOUT,
+                     start=(0, 0, 0)):
     """Run AccuracyCoin once and return `(tests, results, ram, screen, errors)`."""
     tests = parse_tests(asm_path)
     addrs = list(STATUS_ADDRS) + sorted(t["addr"] for t in tests)
@@ -552,7 +557,7 @@ def run_accuracycoin(rom_path, asm_path, frames=DEFAULT_FRAMES, wall_timeout=DEF
         movie_path = os.path.join(tmp, "accuracycoin.rnm")
         png_path = os.path.join(tmp, "results.png")
         with open(movie_path, "w", encoding="utf-8", newline="\n") as out:
-            out.write(build_movie())
+            out.write(build_movie(start=start))
 
         args = [
             ratnes_bin(), "run", rom_path,

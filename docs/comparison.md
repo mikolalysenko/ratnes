@@ -279,7 +279,7 @@ TASVideos, page last edited 2026-09-15; all three now pass in `tests/expected/`)
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `exram/mmc5exram` | `pass` (was `unsupported`) | **Pass** / **Pass** | **Pass** | **Pass** | **Pass** | **Pass** (0.9.70) | **Pass** | **Pass** |
 | `blargg_ppu_tests_2005.09.15b/power_up_palette` | `pass` (`--power-on-palette blargg-nes`; was `fail $02`) | Fail / Fail ($02) | **Pass** | **Pass** | **Pass** | Fail (0.9.70) | Fail ($02) | Fail (powerpak?) |
-| `scanline/scanline` | `pass` (was `fail frame 120: 0 err px; frame 121: 10 err px in star column`) | **Pass** / **Pass** | Fail | **Pass** | **Pass** | Fail? (0.9.70) [1] | Fail | Test |
+| `scanline/scanline` | `pass` (was `fail frame 120: 0 err px; frame 121: 10 err px in star column`; the picture asked for now is that of the simulated chips, [test-roms.md](test-roms.md#emulator-findings)) | **Pass** / **Pass** | Fail | **Pass** | **Pass** | Fail? (0.9.70) [1] | Fail | Test |
 
 Additional `ratnes` rows not present as separate rows in the TASVideos table
 (`scanline-a1/scanline.nes`, a byte-identical duplicate of `scanline/scanline.nes`,

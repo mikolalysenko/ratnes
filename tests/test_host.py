@@ -1483,34 +1483,46 @@ class PictureMatrix(unittest.TestCase):
                 self.assertEqual(got, want, f"{rel}: expected {want!r}, got {got!r}")
 
     def test_nmi_sync_pal_finding(self):
-        # nmi_sync/readme.txt & demo_pal.s: reference sprite lines at y=119 (x=82)
-        # and y=123 (x=84) bound the allowed left edge of the monochrome line at
-        # y=121 (farthest left x=82, farthest right x=84). With PAL RP2A07
-        # `write_at = 14` (`crates/nes/src/clock.rt`), ratnes draws y=121 at
-        # x=84 on even frames (120, 122) and x=82 on odd frames (121, 123).
+        # nmi_sync/readme.txt and demo_pal.s ("PAL NES only. Tested on hardware."): the line at y=121
+        # flashes at its left end from frame to frame, and where it begins "will change randomly each
+        # time you press reset". The reference line at y=119 begins at "the farthest left it can ever
+        # be", x=82, the one at y=123 at "the farthest right", x=84, and the readme's three diagrams
+        # show it in each of 82, 83 and 84. So over all the starts that the two dividers can have,
+        # those three columns must come up, and no other. This pins how much later in the CPU's cycle
+        # a write to $2001 counts than a read freezes the vertical blank flag (`Timing::flag_at` and
+        # `byte_at` in crates/nes/src/clock.rt). Until 2026-12-23 this test looked at one start.
         only = [part for part in os.environ.get("RATNES_BLARGG_ONLY", "").split(",") if part]
         if only and not any("nmi_sync/demo_pal.nes".startswith(part) for part in only):
             self.skipTest("excluded by RATNES_BLARGG_ONLY")
         path = need(self, "nes-test-roms", "nmi_sync", "demo_pal.nes")
-        with tempfile.TemporaryDirectory() as td:
-            pattern = os.path.join(td, "f_%d.png")
-            done = ratnes(
-                "run", path, "--region", "pal", "--frames", 123,
-                "--png", pattern, "--png-every", 1,
-            )
+        starts = [(alignment, dots) for alignment in range(5) for dots in range(4)]
+        with ThreadPoolExecutor(os.cpu_count()) as pool:
+            ends = dict(zip(starts, pool.map(lambda start: self.left_ends(path, *start), starts)))
+        for start, got in ends.items():
+            with self.subTest(start=start):
+                self.assertEqual(got[:2], got[2:], "the line flashes with a period of two frames")
+                self.assertIn(abs(got[0] - got[1]), (1, 2))
+                self.assertIn(min(got), (82, 83, 84))
+        self.assertEqual({min(got) for got in ends.values()}, {82, 83, 84})
+
+    def left_ends(self, path, alignment, dots):
+        """The column in which the line at y=121 begins, in four frames."""
+        with open(path, "rb") as source, tempfile.TemporaryDirectory() as td:
+            movie = os.path.join(td, "start.rnm")
+            with open(movie, "wb") as out:
+                out.write(make_rnm(source.read(), ["f . ........ -"] * 123, region="pal", alignment=alignment))
+            done = ratnes("run", path, "--region", "pal", "--movie", movie, "--power-on-dot-offset", dots,
+                          "--png", os.path.join(td, "f_%d.png"), "--png-every", 1)
             self.assertEqual(done.returncode, 0, done.stderr)
-            got = {}
+            found = []
             for fr in (120, 121, 122, 123):
-                with open(os.path.join(td, f"f_{fr}.png"), "rb") as source:
-                    w, _h, rows = screen_pictures.decode_png(source.read())
-                top_xs = [x for x in range(w) if rows[119][x] != screen_pictures.BLACK]
-                mid_xs = [x for x in range(w) if rows[121][x] != screen_pictures.BLACK]
-                bot_xs = [x for x in range(w) if rows[123][x] != screen_pictures.BLACK]
-                self.assertTrue(top_xs and mid_xs and bot_xs, f"frame {fr} missing expected lines")
-                self.assertEqual(top_xs[0], 82, f"frame {fr} y=119 reference edge")
-                self.assertEqual(bot_xs[0], 84, f"frame {fr} y=123 reference edge")
-                got[fr] = mid_xs[0]
-            self.assertEqual(got, {120: 84, 121: 82, 122: 84, 123: 82})
+                with open(os.path.join(td, f"f_{fr}.png"), "rb") as picture:
+                    w, _h, rows = screen_pictures.decode_png(picture.read())
+                lines = [[x for x in range(w) if rows[y][x] != screen_pictures.BLACK] for y in (119, 121, 123)]
+                self.assertTrue(all(lines), f"frame {fr} missing expected lines")
+                self.assertEqual((lines[0][0], lines[2][0]), (82, 84), "the reference lines")
+                found.append(lines[1][0])
+        return found
 
     def test_ppu_warmup_option_and_scrolltest_verdicts(self):
         # Synthetic ROM modeled on scrolltest/scroll.s:75-78, 1140-1144:

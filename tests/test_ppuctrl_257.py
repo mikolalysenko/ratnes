@@ -1,4 +1,4 @@
-"""Believed (UNPINNED) alignment sweep for NTSC PPUCTRL dot 257 bit-0 race.
+"""Which of the four clock positions show the wrong nametable after a write to PPUCTRL in dot 257.
 
 Run with PYTHONPATH=.:tests from the project root. The design check needs only
 Python. The remaining tests require the normal ratnes builder environment.
@@ -6,15 +6,16 @@ Python. The remaining tests require the normal ratnes builder environment.
 Hardware references:
 - https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition
 - https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+- https://forums.nesdev.org/viewtopic.php?p=112503#p112503, blargg on consoles: "It only occurs
+  reliably on one of the four possible CPU-PPU alignments at power/reset. For one other alignment,
+  it occurs sometimes."
 
-Status: BELIEVED, NOT PINNED BY HARDWARE CAPTURE.
-The locked glitch cells `EXPECTED_GLITCH_CELLS = [(2, 8), (3, 8)]` come from
-the NESdev mechanism combined with ratnes's sub-cycle clock model
-(`crates/nes/src/clock.rt`: NTSC `read_at = 5`, `write_at = 7`, `ppu_div = 4`),
-where dots completing in the open-bus early-write window `(read_at, write_at]`
-occur on alignments 2 (dot at 6) and 3 (dot at 7), not 0 (dot at 4) or 1 (dot
-at 5). No hardware capture ROM yet pins which NTSC alignments glitch or the
-exact open-bus window width; see `docs/pinning.md`.
+The one sure position is here alignment 0 (dots begin at master clocks 4, 8 and 12 of the CPU's
+cycle), where a dot ends between M2's rise and the CPU's byte (`seen` in `crates/ppu/src/registers.rt`).
+It is the one in which the simulated chips do it with the console's delay between them (the programs
+of group `w0` in `expected/clock_edges.txt`); without that delay it was alignment 2, which stood here
+until 2026-12-23. The position that does it "sometimes" has the dot's end within nanoseconds of the
+byte: ratnes gives it the new byte, always. Which of blargg's positions is which is not in the post.
 """
 import os
 from pathlib import Path
@@ -43,10 +44,8 @@ BEGIN = 2500
 WRITE = 7016
 STEP = 29781  # rendering off at odd-frame skip, one frame plus one dot
 
-# BELIEVED (UNPINNED): no hardware capture ROM pins the exact NTSC alignment
-# phases that glitch; derived from NESdev + `crates/nes/src/clock.rt`
-# (`read_at = 5`, `write_at = 7`, `ppu_div = 4`).
-EXPECTED_GLITCH_CELLS = [(2, 8), (3, 8)]
+# One position of the four (see above), and one dot of the twenty.
+EXPECTED_GLITCH_CELLS = [(0, 9)]
 
 
 def _build_sweep(emit_init, emit_write, write_cycles, after_write_restore=None, restore_cycles=0):
@@ -188,9 +187,6 @@ class Dot257(unittest.TestCase):
 
     @unittest.skipUnless(os.path.isfile(RATNES), "requires ratnes test builder")
     def test_alignment_sweep(self):
-        # BELIEVED (UNPINNED): no hardware capture ROM pins these exact cells;
-        # locked to the alignments where ratnes's `(read_at, write_at]` window
-        # catches dot 257 (see module docstring and `docs/pinning.md`).
         self.assertEqual(self._sweep(program(0x2100), "race_2100"), [])
         self.assertEqual(self._sweep(program(0x2000), "race_2000"), EXPECTED_GLITCH_CELLS)
 
