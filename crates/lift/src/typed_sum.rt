@@ -5,8 +5,10 @@
 #![dialect(Rust)]
 
 use crate::abs::{AbsByte, AbsState};
-use crate::typed::{self, Cap, Load, One, Row, Table};
+use crate::typed::{self, Cap, Load, One, Row, Table, Two};
 use crate::typed_step::{self, BY_ROW, BY_STEP};
+
+use std::simd::Simd;
 
 ghost { from native.List use get_or };
 ghost { from std.Option use some };
@@ -46,6 +48,7 @@ pub(crate) fn weigh(t: &Table, f: u32, v: u8) -> u32
 fn bits(b: AbsByte) -> [u8; 256]
     ensures sem { (v : ℕ) → specs.byte_in_abs b v → specs.typed_sum.Shown result v }
 {
+    if b.mask == 0 && b.val == 0 { return [1; 256]; }
     let mut vs: [u8; 256] = [0; 256];
     let mut v: u16 = 0;
     while v < 256 {
@@ -55,20 +58,64 @@ fn bits(b: AbsByte) -> [u8; 256]
     vs
 }
 
-// Those of the values that are also in the set.
-fn cut(vs: [u8; 256], sets: &[u8], p: u32) -> [u8; 256]
+// Those of the values that also have their flag among the 256 of the list
+// from place k on.
+fn cut(vs: [u8; 256], flags: &[u8], k: usize) -> [u8; 256]
     ensures sem {
-        (v : ℕ) → v < 256 → specs.typed_sum.Shown vs v → specs.typed.In sets.now p v →
+        (v : ℕ) → v < 256 → specs.typed_sum.Shown vs v → get_or flags.now (k + v) 0 ≡ 1 →
+        specs.typed_sum.Shown result v
+    }
+{
+    if k >= flags.len() { return [0; 256]; }
+    // The lists of a table never end inside of the 256.
+    if flags.len() - k < 256 { return vs; }
+    let mut out = vs;
+    let mut i: usize = 0;
+    while i < 256 {
+        meet(&mut out, flags, k, i);
+        i += 32;
+    }
+    out
+}
+
+// The same for the 32 values from i on.
+fn meet(out: &mut [u8; 256], flags: &[u8], k: usize, i: usize)
+    requires inside { i + 32 ≤ 256 }
+    requires there { k + 256 ≤ length flags.now }
+    ensures sem {
+        (v : ℕ) → specs.typed_sum.Shown out.old v →
+        (i ≤ v → v < i + 32 → get_or flags.now (k + v) 0 ≡ 1) → specs.typed_sum.Shown out.new v
+    }
+{
+    let x = Simd::<u8, 32>::from_slice(&out[i..]);
+    let y = Simd::<u8, 32>::from_slice(&flags[k + i..]);
+    (x & y).copy_to_slice(&mut out[i..]);
+}
+
+// Those of the values that relation r allows beside the value w.
+fn beside(vs: [u8; 256], rels: &[u8], r: u32, w: u8) -> [u8; 256]
+    ensures sem {
+        (v : ℕ) → v < 256 → specs.typed_sum.Shown vs v → specs.typed.Tied rels.now r v w →
         specs.typed_sum.Shown result v
     }
 {
     let mut out = vs;
     let mut v: u16 = 0;
     while v < 256 {
-        if !typed::member(sets, p, v as u8) { out[v as usize] = 0; }
+        if !typed::related(rels, r, v as u8, w) { out[v as usize] = 0; }
         v += 1;
     }
     out
+}
+
+// Those of the values that are also in the set.
+fn in_set(vs: [u8; 256], sets: &[u8], p: u32) -> [u8; 256]
+    ensures sem {
+        (v : ℕ) → v < 256 → specs.typed_sum.Shown vs v → specs.typed.In sets.now p v →
+        specs.typed_sum.Shown result v
+    }
+{
+    cut(vs, sets, (p as usize) * 256)
 }
 
 fn both(vs: [u8; 256], us: &[u8; 256]) -> [u8; 256]
@@ -77,13 +124,7 @@ fn both(vs: [u8; 256], us: &[u8; 256]) -> [u8; 256]
         specs.typed_sum.Shown result v
     }
 {
-    let mut out = vs;
-    let mut v: usize = 0;
-    while v < 256 {
-        if us[v] != 1 { out[v] = 0; }
-        v += 1;
-    }
-    out
+    cut(vs, us, 0)
 }
 
 // Those of the values that the listed sets allow for cell c.
@@ -97,7 +138,7 @@ fn listed(vs: [u8; 256], t: &Table, us: &[One], c: u16) -> [u8; 256]
     let mut out = vs;
     let mut i: usize = 0;
     while i < us.len() {
-        if us[i].c == c { out = cut(out, &t.sets, us[i].p); }
+        if us[i].c == c { out = in_set(out, &t.sets, us[i].p); }
         i += 1;
     }
     out
@@ -113,7 +154,44 @@ pub(crate) fn view(t: &Table, n: &AbsState, us: &[One], c: u16) -> [u8; 256]
     let b = typed::peek(n, c);
     let vs = listed(bits(b), t, us, c);
     if c >= 2048 || b.mask == 0xFF { return vs; }
-    cut(vs, &t.sets, typed::kind(&t.kinds, c))
+    in_set(vs, &t.sets, typed::kind(&t.kinds, c))
+}
+
+// Those of the values of cell c that go with the known values of the bytes
+// that the relations ts tie it to.
+fn joined(vs: [u8; 256], t: &Table, ts: &[Two], n: &AbsState, c: u16) -> [u8; 256]
+    requires loose { specs.typed.Fixed n.now c → ⊥ }
+    ensures sem {
+        (s : specs.LState) → specs.StateInAbs n.now s → specs.typed.Twos t.now ts.now n.now s →
+        specs.typed_sum.Shown vs (specs.typed.cell s c) → specs.typed_sum.Shown result (specs.typed.cell s c)
+    }
+{
+    let mut out = vs;
+    let mut i: usize = 0;
+    while i < ts.len() {
+        let f = ts[i];
+        if f.c == c {
+            let b = typed::peek(n, f.d);
+            if b.mask == 0xFF { out = beside(out, &t.rels, f.r, b.val); }
+        } else if f.d == c {
+            let b = typed::peek(n, f.c);
+            if b.mask == 0xFF { out = cut(out, &t.rels, (f.r as usize) * 65536 + (b.val as usize) * 256); }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// What cell c can be in a state that n, the facts of a row and the table
+/// describe, relations included. The value of the cell is not known in n.
+pub(crate) fn choice(t: &Table, us: &[One], ts: &[Two], n: &AbsState, c: u16) -> [u8; 256]
+    requires loose { specs.typed.Fixed n.now c → ⊥ }
+    ensures sem {
+        (s : specs.LState) → specs.typed.Fits t.now us.now ts.now n.now s →
+        specs.typed_sum.Shown result (specs.typed.cell s c)
+    }
+{
+    joined(joined(view(t, n, us, c), t, &t.pairs, n, c), t, ts, n, c)
 }
 
 // The cell that held before the case what cell c holds after it.

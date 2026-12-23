@@ -726,6 +726,64 @@ class RowTests(JointCase):
         self.refuses_row(0, 0, f"note {FRAMES}", PLACE)
 
 
+class PartnerTests(JointCase):
+    """A fact that no set of the row says: it follows from a relation of the row
+    itself to a byte whose value the row knows."""
+
+    def relate(self, cell, values, other=DONE, turned=False):
+        """Start again, with a row at LDX SLOT that relates the cell to another byte:
+        if that is 0, the cell has one of the values. Of other numbers it says nothing."""
+        self.joint = make_joint()
+        self.main, self.helper = self.joint.sides
+        pairs = {(v, 0) for v in values} | {(v, w) for v in range(256) for w in range(1, 256)}
+        r = len(self.joint.relations)
+        self.joint.relations.append({(w, v) for v, w in pairs} if turned else pairs)
+        row = self.helper.contracts[0].row("index")
+        row.ones = []
+        row.twos = [(other, cell, r) if turned else (cell, other, r)]
+
+    def refused(self):
+        self.refuses_row(1, 0, "index", PLACE)
+
+    def test_byte_that_stays_and_its_copy(self):
+        # SLOT stays 0 to 3 and X becomes a copy of it; its set in the table has the 4 too.
+        for turned in (False, True):
+            with self.subTest(turned=turned):
+                self.relate(SLOT, {0, 1, 2, 3}, turned=turned)
+                self.accepts(self.run_it())
+
+    def test_relation_says_too_little(self):
+        fill = ((SLOT, UP_TO_3), (CELL_X, UP_TO_3))
+        for turned in (False, True):
+            for fact in fill:
+                with self.subTest(turned=turned, cell=hex(fact[0])):
+                    self.relate(SLOT, {0, 1, 2, 3, 4}, turned=turned)
+                    self.helper.contracts[0].row("fill").ones = [fact]
+                    self.refused()
+
+    def test_partner_without_a_known_value(self):
+        # Beside 0 it would be enough, but this book knows nothing of LEFT.
+        for turned in (False, True):
+            with self.subTest(turned=turned):
+                self.relate(SLOT, {0, 1, 2, 3}, other=LEFT, turned=turned)
+                self.refused()
+
+    def test_every_value_counts(self):
+        # A may also be the value more: on both sides of the places where the
+        # checker goes on to the next flags, and at the ends.
+        for more in (4, 31, 32, 63, 64, 127, 128, 254, 255):
+            for turned in (False, True):
+                with self.subTest(more=more, turned=turned):
+                    self.relate(CELL_A, {0, 1, 2, 3, more}, turned=turned)
+                    self.helper.contracts[0].row("index").ones = [(SLOT, UP_TO_3)]
+                    self.joint.sets.append({0, 1, 2, 3, more})
+                    fill = self.helper.contracts[0].row("fill")
+                    fill.ones.append((CELL_A, len(self.joint.sets) - 1))
+                    self.accepts(self.run_it())
+                    fill.ones[-1] = (CELL_A, UP_TO_3)
+                    self.refused()
+
+
 class BondTests(JointCase):
     def test_wrong_contracts(self):
         for roots, what, target in (
