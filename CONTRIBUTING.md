@@ -61,12 +61,17 @@ savestates, or `Nes::key` ([docs/game-analysis.md](docs/game-analysis.md)).
    - Inspect live RAM (`--peek`), generate a full hardware-feature coverage report
      (`--coverage out.json`), dump frame hashes (`--hash`), screenshots (`--png`), WAV audio
      (`--wav`), or canonical savestates (`--save-state`, `--save-key`).
-   - Play or step frame-by-frame interactively using the desktop or browser front end:
+   - Play or step frame-by-frame interactively using the desktop or browser front end, or
+     record and export crisp social-media clips (MP4, vertical Shorts, sharp GIFs, WebM) with
+     an optional live controller + frame/time + RAM-watch HUD:
      ```sh
      python3 tools/play/play.py game.nes                    # tkinter via `ratnes serve`
      python3 tools/play/play.py game.nes --port 8080        # browser + Web Audio via `ratnes pipe`
+     ./tools/clip.sh export game.nes -m run.rnm --from-start --hud frame,time,pad1
+     ./tools/clip.sh record game.nes --last 15s --save-movie highlight.rnm
      ```
-     See [tools/play/README.md](tools/play/README.md) and [docs/serve.md](docs/serve.md).
+     See [tools/play/README.md](tools/play/README.md), [docs/serve.md](docs/serve.md), and
+     [docs/video.md](docs/video.md).
 
 2. **Check hardware coverage before trusting a result on a new game**
    - Check whether your game's mapper is supported in [docs/boards.md](docs/boards.md) (`49`
