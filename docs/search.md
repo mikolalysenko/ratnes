@@ -22,7 +22,7 @@ ratnes search ROM --start-movie FILE [--start-frames N] \
 |---|---|
 | `ROM` | Path to the iNES / NES 2.0 ROM image. |
 | `--start-movie FILE` | `.fm2` or `.rnm` movie whose power-on parameters and prefix define the root state. Any supplied ROM hashes are verified. |
-| `--board-revision NAME` | Use `sharp-b`, `alt` or `mmc6` for an ambiguous mapper 4 image, as in `run`. An explicit NES 2.0 submapper takes precedence. |
+| `--board-revision NAME` | Use `sharp-b`, `alt`, `nec-a`, `nec-b`, `mmc6` or `mc-acc` for an ambiguous mapper 4 image, as in `run`. An explicit NES 2.0 submapper takes precedence. |
 | `--power-on-palette NAME` | Use `zero` (default) or `blargg-nes` for initial PPU palette RAM, overriding the start movie's `power-on.palette` header; written to `--write-movie`. |
 | `--start-frames N` | Number of frames of `--start-movie` to play before starting the search (defaults to the entire movie). `0` starts at power-on. |
 | `--region ntsc\|pal\|dendy` | Same rule as `run`. This option overrides the movie and ROM. Otherwise the movie selects the region and a conflicting explicit ROM region is an error. |

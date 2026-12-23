@@ -298,6 +298,8 @@ class Vrc7:
             op["state"] = self.DECAY
         elif op["state"] == self.DECAY and op["env"] >> 3 == patch[6 + side] >> 4:
             op["state"] = self.SUSTAIN
+        if self.test & 8:
+            return  # The envelopes' timer waits for bits from the bus: https://forums.nesdev.org/viewtopic.php?p=236408#p236408
         state, sustained = op["state"], patch[side] & 0x20
         if side == 1 and not key & 0x10:
             number = 5 if key & 0x20 else patch[7] & 15 if sustained else 7
@@ -380,7 +382,8 @@ class Vrc7:
             self.sample()
 
     def out(self):
-        return [sum(self.outputs) + 1536, 0, 0]
+        # What the amplifier lets through: https://forums.nesdev.org/viewtopic.php?p=224897#p224897
+        return [min(2073, max(1075, sum(self.outputs) + 1536)), 0, 0]
 
 
 class ChipTests(BoardCase):
@@ -696,11 +699,33 @@ class ChipTests(BoardCase):
             self.vrc7(writes + [(27000, 45, 0x24, 0x0B)])
 
     def test_vrc7_test_register(self):
-        # Bit 0 lets the envelopes be, 1 stops the slow waves, 2 the phases, and 3 speeds the slow waves up.
+        # Bit 0 lets the envelopes be, 1 stops the slow waves, 2 the phases, and 3 speeds the slow waves up
+        # and stops the envelopes.
         writes = self.custom(0xE1, 0xE1, 0x20, 0x04, 0x61, 0x52, 0x27, 0x37) + self.note(5, 0, 2, 0x133, 4)
         for bits in range(16):
             writes += [(300, 1, 0x0F, bits)]
         self.vrc7(writes + [(300, 1, 0x0F, 0)])
+
+    def test_vrc7_envelopes_wait_with_bit_3(self):
+        """A recording of `test_vrc7` has the level stand still for as long as bit 3 is set:
+        https://forums.nesdev.org/viewtopic.php?p=236377#p236377."""
+        start = self.custom(0x01, 0x01, 0x3F, 0x00, 0xF0, 0xF4, 0x0F, 0xFF) + self.note(0, 0, 0, 290, 3)
+        got = self.vrc7(start + [(3000, 1, 0x0F, 8), (12000, 1, 0x0F, 0), (12000, 1, 0x0F, 0)])
+        first, waits, falls = max(got[2500:3000]), got[4000:14500], got[-2000:]
+        self.assertEqual(max(waits[:500]), max(waits[-500:]))
+        self.assertLess(max(waits), first)
+        self.assertLess(max(falls), 0.7 * max(waits))
+
+    def test_vrc7_amplifier(self):
+        """`clip_vrc7`: one to six channels with the same sine at full volume. In its author's
+        recording two are cut off on the lower side only, and three or more on both:
+        https://forums.nesdev.org/viewtopic.php?p=224897#p224897."""
+        start = self.custom(0x01, 0x21, 0x3F, 0x00, 0xF0, 0xF0, 0x0F, 0x0F)
+        for channels, low, high in ((1, -255, 255), (2, -461, 510), (3, -461, 537), (6, -461, 537)):
+            writes = [(0, 1, 0x30 + c, 0) for c in range(channels)] + [(0, 1, 0x10 + c, 290 & 255) for c in range(channels)]
+            writes += [(0, 1, 0x20 + c, 0x17) for c in range(channels)] + [(1200, 1, 0x0F, 0)]
+            got = self.vrc7(start + writes)[-900:]
+            self.assertEqual((min(got) + (channels == 1), max(got)), (low, high), channels)
 
     def test_vrc7_reset_bit(self):
         # Bit 6 of $E000 silences the chip, clears its registers and has it ignore writes.

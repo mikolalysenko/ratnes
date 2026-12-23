@@ -20,8 +20,8 @@ where ratnes currently stands. The ratcheted expectation files under
 | `tests/expected/holy_mapperel.txt` (`holy-mapperel` v0.02) | 40 | 40 | 0 | 0 | 0 |
 | `tests/expected/famicom_tests.txt` (`Famicom-Tests/saxtest`) | 1 | 1 | 0 | 0 | 0 |
 | `tests/expected/demos.txt` (`full_nes_palette`) | 1 | 1 | 0 | 0 | 0 |
-| `tests/expected/suites.txt` (programs of many authors, see [below](#test-programs-of-many-authors)) | 100 | 79 | 1 | 0 | 20 |
-| `tests/expected/suites_audio.txt` (their tests of sound) | 24 | 13 | 2 | 0 | 9 |
+| `tests/expected/suites.txt` (programs of many authors, see [below](#test-programs-of-many-authors)) | 100 | 80 | 0 | 0 | 20 |
+| `tests/expected/suites_audio.txt` (their tests of sound) | 24 | 15 | 0 | 0 | 9 |
 
 Note: `tests/expected/screen.txt` lists every ROM that never reports in memory, 175 of them.
 The 92 that `onscreen.txt`, `pictures.txt` or `audio.txt` judges are bare paths there; the 83 that nothing
@@ -293,18 +293,25 @@ position. The rules behind it were read off the 2C02's netlist
 ([semantics-ppu.md](semantics-ppu.md#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks)),
 so the console and the netlist agree here.
 
-What fails, and why:
+All 95 that are judged pass. Three of them needed something that no other test had asked for:
 
-- **`mmc3irqtest`**: when `$C001` is written, the counter is clocked, and `$C001` is written again, the next
-  clock ORs the counter with `$80` instead of loading it (revision B; `mmc3_irq_tests/readme.txt` in
-  `nes-test-roms`). A handler that writes `$C001` on every line with `$C000 = 0` therefore loses the
-  interrupt after about two lines. In ratnes it goes on over the whole picture.
-- **`test_vrc7`**: bit 3 of the VRC7's register `$0F` also stops the envelopes as long as it is set
-  ([what a recording of a cartridge shows](https://forums.nesdev.org/viewtopic.php?p=236371); the reason, read
-  off the chip's die, is two posts later). In ratnes they go on.
-- **`clip_vrc7`**: the VRC7's amplifier cuts off at slightly less than twice the loudest channel. ratnes adds
-  the channels without a limit. The Sunsoft 5B's amplifier compresses too; no figures for it were
-  found, so `clip_5b` is not judged.
+- **`mmc3irqtest`**: a write to `$C001` sets the counter's high bits at once, and the next clock reloads the
+  counter only if the clock before was not such a reload itself. With `$C000 = 0` and `$C001` written in
+  every interrupt, a Sharp MMC3B gives two lines with an interrupt and the next two 129 lines below them,
+  as measured in [the picture of its author](https://forums.nesdev.org/viewtopic.php?p=260948#p260948).
+  blargg's readme (`mmc3_irq_tests/readme.txt`) has the clock after the missed write leave the counter
+  alone, which would put them 130 lines apart.
+- **`test_vrc7`**: bit 3 of the VRC7's register `$0F` stops the envelopes as long as it is set
+  ([what a recording of a cartridge shows](https://forums.nesdev.org/viewtopic.php?p=236377#p236377); the
+  reason, read off the chip's die, is [below it](https://forums.nesdev.org/viewtopic.php?p=236408#p236408)).
+- **`clip_vrc7`**: the VRC7's amplifier cuts off what goes beyond 2.1 times one channel on the side to which a
+  note begins and 1.8 times on the other, measured in
+  [the recording of its author](https://forums.nesdev.org/viewtopic.php?p=224897#p224897).
+
+The Sunsoft 5B's amplifier compresses too. Its author gives
+[a model of it](https://forums.nesdev.org/viewtopic.php?p=225080#p225080) (from 1 dB above one channel at
+volume 14 on, 2.7 dB more in is 1 dB more out) but not yet how fast it lets go, and ratnes doesn't model it,
+so `clip_5b` is not judged.
 
 ## Candidate suite survey (NESdev `Emulator_tests` and GitHub)
 
