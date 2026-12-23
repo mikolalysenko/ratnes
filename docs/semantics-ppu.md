@@ -1354,8 +1354,13 @@ the first half of a dot (positions 0 and 1) and *late* in the second (positions 
    (`rendering_byte`). On the pre-render line that is `$FF` in dots 1 to 64, with nothing written,
    and then a byte of secondary OAM.
 6. **`$2003`.** OAMADDR follows the data bus for as long as M2 is high: first the byte that was on
-   the bus before, then the CPU's (`write_oam_addr`). A write whose M2 falls early in an odd dot of
-   evaluation is lost. On the 2C02G each change of OAMADDR with a row open copies that row over the
+   the bus before, then the CPU's (`write_oam_addr`). So the write acts from the dot in which M2
+   *rises*, and `Nes` makes it at `read_at`, as early as a read. An odd dot of evaluation then shows
+   the byte at the new address, and the next dot judges or stores that byte. In positions 0 and 1 M2
+   falls just as such a dot hands evaluation its next address. The write is then lost, and
+   evaluation goes on from where it was, with low bits that `settled_addr` gives. In every other case
+   the written value stands, in positions 0 to 2 through the step of the next dot as well
+   (`holds_addr`). On the 2C02G each change of OAMADDR with its row open copies that row over the
    next (`spoil_rows`). `SpriteState::addr_copies` turns that on, and it is off by default
    ([nondeterminism.md](nondeterminism.md)).
 7. **Sprite evaluation stopped by `$2001`** (`eval_last`): see the next section.
@@ -1363,9 +1368,15 @@ the first half of a dot (positions 0 and 1) and *late* in the second (positions 
    mostly at secondary OAM's address with it on. A late fall changes the row while the old one is
    open, and the old row is then written over the new one
    ([Errata](https://www.nesdev.org/wiki/Errata#Video)). An early fall copies nothing. Dot 0 of the
-   pre-render line copies the row at OAMADDR in every position (`oam_prerender_copy`).
+   pre-render line copies the row at OAMADDR in every position (`oam_prerender_copy`), because OAM
+   goes from OAMADDR to the secondary address there with a row open. In dot 0 of the line after the
+   picture it goes back, and copies the row the other way (`turn_rows`). That shows only when
+   `$2003` was written after the last sprite fetches, which leave OAMADDR at 0. UNPINNED on
+   consoles.
 9. **Empty sprite slots** fetch the row `line - Y` modulo 8, or modulo 16 for tall sprites, and not
-   row 0 (`latch_row`).
+   row 0 (`latch_row`). If evaluation is still copying a sprite when dot 258 begins, the first
+   sprite fetched counts as off the line too. Dot 0 of a visible line shows the first byte of
+   secondary OAM (`show_secondary`).
 10. **The bus around the picture.** Dot 0 of a visible line puts out the pattern address of the tile
     that the fetch of dots 337 and 338 named, and reads nothing; the last unused fetch does not load
     the tile latch
@@ -1380,12 +1391,13 @@ the first half of a dot (positions 0 and 1) and *late* in the second (positions 
 
 ### How well the two machines agree
 
-Random programs of 18 kinds were run on both. A program switches rendering on, accesses the
+Random programs of 19 kinds were run on both. A program switches rendering on, accesses the
 registers of its kind about twenty times at random distances with random values, switches rendering
 off, and reads `$2007` four times, which shows `v`, the buffer and the memory there, and `$2002`.
 Those that write `$2003` or only switch rendering read all of OAM as well. There are 32 programs of
 each kind. The table counts the bytes in which ratnes differs from the simulation, over all of them,
-with a memory that answers in 140 ns.
+with a memory that answers in 140 ns. (A program's last byte is left out where the run stops just
+before the chip has stored it.)
 
 | Accesses | Bytes in each position | Differ: 0 | 1 | 2 | 3 |
 | --- | --- | --- | --- | --- | --- |
@@ -1403,13 +1415,14 @@ with a memory that answers in 140 ns.
 | `$2001` and `$2007` reads | 494 | 11 | 8 | 0 | 0 |
 | `$2001` and `$2004` reads | 458 | 0 | 0 | 0 | 0 |
 | `$2003` twice in the vertical blank | 8,352 | 0 | 0 | 0 | 0 |
-| `$2003` twice while rendering | 8,352 | 0 | 256 | 256 | 0 |
-| `$2003` | 8,352 | 507 | 562 | 541 | 9 |
-| `$2001`, `$2003` and `$2004` reads | 8,575 | 7 | 5 | 39 | 7 |
+| `$2003` twice while rendering | 8,352 | 0 | 0 | 0 | 0 |
+| `$2003` twice around dot 0 of line 240 or 261 | 8,352 | 0 | 0 | 0 | 0 |
+| `$2003` | 8,352 | 0 | 249 | 0 | 0 |
+| `$2001`, `$2003` and `$2004` reads | 8,575 | 0 | 0 | 0 | 0 |
 | all but `$2003` | 425 | 10 | 5 | 8 | 11 |
 
-`tests/test_clock_edges.py` runs 90 of the programs on which the two agree in all four positions:
-the first six of each of 15 kinds. The programs that differ are counted here, not hidden there.
+`tests/test_clock_edges.py` runs 108 of the programs on which the two agree in all four positions:
+the first six of each of 18 kinds. The programs that differ are counted here, not hidden there.
 
 ### Known differences
 
@@ -1420,10 +1433,12 @@ What is known about the values that differ, and what is not modelled:
   These are all the differences of the kinds "`$2001` and `$2007` reads" and "`$2001`, further apart, and OAM".
 - **Rendering switched on in dots 5 to 8 of a tile, early:** the chip's address multiplexer pulls
   some bits of `v` low.
-- **`$2003` while rendering,** alone and in mixtures with `$2001`. Eight programs of the kind "`$2003`"
-  differ, some in a few bytes and some in all of OAM, and so does one of those that write it twice.
-  They are not explained yet. (The one byte that nine programs of the first kind have different in
-  every position comes from the way in which the harness reads OAM back.)
+- **`$2003` while rendering** changes OAMADDR with a row open, and what a bit line then holds can be
+  a matter of charge, which a simulation of switches does not settle. One program of the kind
+  "`$2003`" differs for that reason, in position 1. Besides the random programs, one write was tried
+  at every cycle of evaluation, 648 times in each position. What is left are such races: in
+  position 1 bit 0 of the first byte of a copied row reads 1, and in position 2 bits 3, 6 and 7 of
+  the byte that is read keep a 1 that was there.
 - **`$2006` in position 0:** two programs, not explained yet.
 - **Rows that `$2003` copies outside rendering** (`--oam-addr-copies on`). The simulation agrees in
   the kind "`$2003` twice in the vertical blank", but blargg's `oam_read` shows more damage in
@@ -1439,9 +1454,10 @@ What is known about the values that differ, and what is not modelled:
   neighbouring cycles returns.
 - **`$2006` and `$2007` outside rendering** act at the access itself, and not one to three dots
   later. Only the cartridge can see that.
-- **Accesses act at one instant of the CPU's cycle** (`read_at` and `write_at` of `TimingSpec`). On
-  the chip `t` and OAMADDR follow the data bus from M2's rise. In position 1 the first write to `$2006` can therefore reach `t` one dot too late for
-  the copy of dot 257.
+- **Accesses act at one instant of the CPU's cycle** (`read_at` and `write_at` of `TimingSpec`; a
+  write to `$2003` at `read_at`). On
+  the chip `t` follows the data bus from M2's rise. In position 1 the first write to `$2006` can
+  therefore reach `t` one dot too late for the copy of dot 257.
 
 ## Rendering turned off in the middle of sprite evaluation
 
@@ -1467,8 +1483,8 @@ start of the line, and OAMADDR was read off the chip's own nodes.
 "Its low two bits count up as well" means that bits 2 to 7 are those the step gives, and bits 0
 and 1 are one more than *before* the step. After a sprite that is out of range (a step of four)
 the counter so stands at the next sprite's second byte; within a sprite being copied (a step of
-one) the pulse changes nothing. `SpriteState::eval_from` holds OAMADDR before the last step for
-this. A sprite that is being copied is copied to its end with rendering off, so the secondary
+one) the pulse changes nothing. `SpriteState::eval_from` holds OAMADDR before the last step, up to
+the next odd dot, for this. A sprite that is being copied is copied to its end with rendering off, so the secondary
 address goes on to the next multiple of four, which decides the row that is copied when rendering
 comes back.
 

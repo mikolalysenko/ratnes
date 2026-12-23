@@ -57,6 +57,7 @@ hardware behaviour; they are listed separately below each hardware result.
 | 6 | `crates/ppu/src/lib.rt` | `PPUDATA_WRITE_DELAY_DOTS` | `6` | `https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts` | not mutated on HW | not mutated on HW | **not pinned on HW** (`UNPINNED`; synth `test_ppudata_write_conflict.py`) |
 | 6 | `crates/nes/src/lib.rt`, `crates/ppu/src/registers.rt` | PPUCTRL bit-0 dot-257 early-write window `(read_at, write_at]` | 2 master clocks (NTSC aligns 2, 3) | `https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition` | not mutated on HW | not mutated on HW | **believed / UNPINNED** (synth `test_ppuctrl_257.py` locks `[(2, 8), (3, 8)]`) |
 | 6 | `crates/nes/src/lib.rt` | `access_at`: CPU writes to `$4020` and above | `lines_at` | `https://www.nesdev.org/wiki/Cartridge_connector` | `write_at`: fail (1 synth) | not mutated | **not pinned on HW** (`UNPINNED`; synth `test_clock_edges.py`, `test_a_board_takes_a_write_when_m2_falls`) |
+| 6 | `crates/nes/src/lib.rt` | `access_at`: CPU writes to `$2003` | `read_at` | `https://www.nesdev.org/wiki/PPU_registers#OAMADDR` | `write_at`: fail (34 of 432 runs in `tests/test_clock_edges.py`) | not mutated | **pinned** by the 2C02's netlist |
 | 6 | `crates/nes/src/lib.rt` | `ane_magic` | `0xEE` | `https://www.nesdev.org/wiki/CPU_unofficial_opcodes` | `0xED`: pass | `0xEF`: pass | **not pinned** |
 | 6 | `crates/cart/src/board/axrom.rt` | `Axrom::new` submapper 0 `bus_conflicts` | `false` (`== 2`) | `https://www.nesdev.org/wiki/AxROM` | flipped (`!= 1`): pass HW (1 synth) | — | **not pinned** |
 | 6 | `crates/cart/src/board/cnrom.rt` | `Cnrom::new` submapper 0 `bus_conflicts` | `true` (`!= 1`) | `https://www.nesdev.org/wiki/CNROM` | flipped (`== 2`): pass HW (1 synth) | — | **not pinned** |
@@ -78,10 +79,11 @@ and this is what pins it:
 
 | What | Pinned by |
 | --- | --- |
-| `$2001`, `$2006`, `$2007` while rendering, in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 90 programs |
+| `$2001`, `$2006`, `$2007` while rendering, in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 108 programs |
 | the same in position 0 | AccuracyCoin (147 of 147), which held the constants to `2..=3`, `>= 3` and `5..=6` |
 | `$2007` twice in neighbouring cycles, outside rendering | recorded on consoles, for each position: `double_2007_read.nes`, `dma_2007_read.nes`, `dma_2007_write.nes`, `read_write_2007.nes` |
-| rows of OAM that a write to `$2003` copies (`--oam-addr-copies on`) | the 2C02's netlist: the groups `3v` and `3s` there |
+| `$2003` while rendering, and the rows of OAM that it copies (`--oam-addr-copies on`) | the 2C02's netlist: the groups `3v`, `3s`, `w3` and `134` there |
+| OAM's row copies in dot 0 of the pre-render line and of the line after the picture | the 2C02's netlist: the group `le` there |
 | the odd frame's missing dot, decided at the end of dot 339 | `ppu_vbl_nmi/10-even_odd_timing.nes`, and the netlist |
 | all of these on PAL consoles and the Dendy | nothing: UNPINNED |
 

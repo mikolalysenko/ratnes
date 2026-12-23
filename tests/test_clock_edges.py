@@ -16,8 +16,9 @@ the file has the first six of each on which the two agree in all four positions;
 don't are counted, with the reasons known, in docs/semantics-ppu.md.
 
 A line of the file: the group (letters r and w for reads and writes, then the register; `rr` has two
-reads in neighbouring cycles and INC $2007, `3v` writes $2003 in the vertical blank), the program's
-number, the CPU cycles it takes, its code, and the bytes that it writes from $0300 on, for each
+reads in neighbouring cycles and INC $2007, `3v` writes $2003 in the vertical blank, `3s` twice while
+rendering, and `le` around dot 0 of the line after the picture or of the pre-render line), the
+program's number, the CPU cycles it takes, its code, and the bytes that it writes from $0300 on, for each
 position.
 
 `ConsoleTests` runs blargg's programs whose output depends on the position, for which the programs
@@ -151,7 +152,7 @@ class ChipTests(unittest.TestCase):
                     got = run.result()[RESULTS : RESULTS + len(want)]
                     self.assertEqual(got.hex(), want.hex())
         self.assertEqual({group for group, *_ in rows}, set(
-            "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr 3v 3s all".split()))
+            "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr 3v 3s all w3 134 le".split()))
 
 
 # Where `bank_switcher` writes to its board, and the bank that comes in.
