@@ -69,7 +69,7 @@ Hardware sources for console variants:
   the console's OUT0 and read strobes.
 - [`crates/nes/specs/Vs.antt`](../crates/nes/specs/Vs.antt): the panel of the Vs. System
   (`crates/nes/src/vs.rt`), a device of the same kind: coin slots, switches and a watchdog. `vs_cycle_post` is a cycle of that
-  console, whose PPU never skips a dot and may be a 2C05 ([docs/vs-system.md](vs-system.md)).
+  console, whose PPU may be a 2C05 ([docs/vs-system.md](vs-system.md)).
 - [`crates/nes/specs/Vt.antt`](../crates/nes/specs/Vt.antt): the consoles on one chip (`crates/nes/src/vt.rt`), whose bank registers at
   `$2010-$201F` belong to the board: `vt_cycle_post` is a cycle with `ONE_BUS` on the wires, or a NES's for any other board.
 - [`crates/nes/specs/Theorems.antt`](../crates/nes/specs/Theorems.antt): statements of all

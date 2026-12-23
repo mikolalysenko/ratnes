@@ -1526,6 +1526,35 @@ class PpuAccuracyTests(unittest.TestCase):
             )
         return done.stdout.decode("ascii").splitlines()
 
+    def test_chips_whose_memories_cannot_be_read(self):
+        """Up to the 2C02E, and on the RGB PPUs, `$2004` is as a register that can only be written,
+        and `$2007` reads the memory outside also at the palette's addresses.
+        https://www.nesdev.org/wiki/PPU_variants
+        https://www.nesdev.org/wiki/PPU_registers#Reading_palette_RAM
+        """
+        script = ["warmup 0", "w 3 5", "w 4 0xA9", "w 3 5", "r 4", "w 6 0x2F", "w 6 0x01", "w 7 0xB1", "t 20",
+                  "w 7 0xB2", "t 20", "w 6 0x3F", "w 6 0x01", "w 7 0x16", "t 20", "w 7 0x27", "t 20",
+                  "w 6 0x3F", "w 6 0x01", "r 7", "t 20", "r 7", "t 20", "r 7"]
+        # The latch still has $01 of the address in it, whose two high bits a palette read shows.
+        self.assertEqual(self.ppu.run("chip late", *script)[:3], ["A9", "16", "27"])
+        for chip in ("early", "rgb"):
+            self.assertEqual(self.ppu.run("chip " + chip, *script), ["05", "00", "B1", "B2"], chip)
+
+    def test_chips_that_leave_out_a_dot(self):
+        """An RGB PPU's frames are all 341 x 262 dots. https://www.nesdev.org/wiki/PPU_variants#RGB"""
+        for chip, want in (("late", "0 1 2"), ("early", "0 1 2"), ("rgb", "0 0 2")):
+            out = self.ppu.run("chip " + chip, "warmup 0", "w 1 0x08", f"t {2 * FRAME_DOTS}", "pos")
+            self.assertEqual(out, [want], chip)
+
+    def test_chips_that_copy_a_row_before_the_picture(self):
+        """The 2C02E copies the row at OAMADDR over the first, and the RGB PPUs don't.
+        https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+        """
+        oam = [(0xAA, 0xBB, 0x00, 0xDD), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0), (0x42, 0x53, 0x01, 0x77)]
+        script = ["warmup 0", *setup_oam_cmds(oam), "w 1 0x10", f"t {261 * 341 - 1}", "w 3 0x10", "t 2", "oam 0", "oam 1"]
+        for chip, want in (("late", ["42", "53"]), ("early", ["42", "53"]), ("rgb", ["AA", "BB"])):
+            self.assertEqual(self.ppu.run("chip " + chip, *script), want, chip)
+
     def test_power_on_with_flags_and_2002_read_on_vbl_set_dot(self):
         # PPUSTATUS bit 7 (vblank) and bit 5 (sprite overflow) are undefined at
         # power-on and often set. Reading $2002 on the VBL set dot (241, 1)

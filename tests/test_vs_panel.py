@@ -347,6 +347,40 @@ class VsPanelTests(unittest.TestCase):
             self.assertAlmostEqual(dots(70, ppu=ppu) - dots(10, ppu=ppu), 60 * 341 * 262, delta=3)
         self.assertAlmostEqual(dots(70, console=0) - dots(10, console=0), 60 * 341 * 262 - 30, delta=3)
 
+    def test_memories_that_cannot_be_read(self):
+        """`$2004` is the PPU's bus and the palette's place is the memory outside, unless `--ppu` names a later chip.
+
+        https://www.nesdev.org/wiki/PPU_variants
+        """
+        def body(a):
+            for turn in range(2):
+                a.label("wait%d" % turn), a.bit_abs(0x2002), a.bpl("wait%d" % turn)
+            a.lda_imm(5), a.sta_abs(0x2003), a.lda_imm(0xA9), a.sta_abs(0x2004)
+            for high, low, value in ((0x2F, 1, 0xB1), (0x3F, 1, 0x16)):
+                a.lda_imm(high), a.sta_abs(0x2006), a.lda_imm(low), a.sta_abs(0x2006)
+                a.lda_imm(value), a.sta_abs(0x2007)
+            a.lda_imm(0x3F), a.sta_abs(0x2006), a.lda_imm(1), a.sta_abs(0x2006)
+            a.lda_abs(0x2007), a.sta_zp(0x10), a.lda_abs(0x2007), a.sta_zp(0x11)
+            a.lda_imm(5), a.sta_abs(0x2003), a.lda_abs(0x2004), a.sta_zp(0x12)
+        where = (0x10, 0x11, 0x12)
+        on_the_bus, readable = [0x00, 0xB1, 0x05], [0x16, 0x00, 0xA9]
+        for ppu in (0, 2):
+            self.assertEqual(self.peek(vs_image(body, ppu=ppu), 6, where), on_the_bus, ppu)
+        self.assertEqual(self.peek(vs_image(body), 6, where, "--ppu", "2c02g"), readable)
+        home = vs_image(body, console=0)
+        self.assertEqual(self.peek(home, 6, where), readable)
+        for name in ("2c02e", "2c03"):
+            self.assertEqual(self.peek(home, 6, where, "--ppu", name), on_the_bus, name)
+        self.assertEqual(self.peek(home, 6, where, "--panel", "on"), on_the_bus)
+        path = self.write("t.nes", home)
+        for command, more in (("run", ("--frames", 1)), ("pipe", ())):
+            bad = ratnes(command, path, *more, "--ppu", "2c99")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b"unknown --ppu", bad.stderr)
+        bad = ratnes("pipe", path, "--ppu", "2c03", "--record", os.path.join(self.dir.name, "r.rnm"))
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn(b"--record cannot be used with --ppu", bad.stderr)
+
     def test_what_asks_for_a_panel(self):
         """A NES 2.0 header's console type, or bit 0 of byte 7 in a clean iNES header."""
         image = bytearray(vs_image(read_ports))

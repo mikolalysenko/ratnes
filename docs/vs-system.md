@@ -32,8 +32,15 @@ Byte 13 of the header names it. All of them make red, green and blue from a tabl
 [the wiki has the tables](https://www.nesdev.org/wiki/PPU_palettes#RGB). The four 2C04 have the same colours in four different orders, so that a game only looks right
 on its own chip. An emphasis bit drives its colour to the full.
 
-[None of them leaves out a dot of an odd frame](https://www.nesdev.org/wiki/PPU_variants#RGB), as a 2C02 does with the picture on: `vs::cycle` in `crates/nes/src/vs.rt` makes every frame an even
-one. Their OAM and their palette [can't be read back](https://www.nesdev.org/wiki/PPU_variants#RGB). ratnes still reads them as a late 2C02 does.
+Three more things set them apart from a late 2C02, and the host puts a PPU with all three into the console (`Ppu::set_chip`, `Chip::Rgb`), for an image whose header names
+a Vs. System and with `--panel`:
+
+- [None of them leaves out a dot of an odd frame](https://www.nesdev.org/wiki/PPU_variants#RGB), as a 2C02 does with the picture on.
+- Their OAM and their palette [can't be read back](https://www.nesdev.org/wiki/PPU_variants#RGB). `$2004` gives what is on the PPU's bus, as a register that can only be
+  written does, and `$2007` gives [the memory outside the PPU](https://www.nesdev.org/wiki/PPU_registers#Reading_palette_RAM) also at the palette's addresses, one read late.
+- OAMADDR [works as intended](https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions): it copies no row of OAM.
+
+`--ppu 2c02g|2c02e|2c03` puts another one in, also into a home console. That changes neither the colours nor a 2C05's registers.
 
 The four 2C05 have the colours of the 2C03. They have [PPUCTRL and PPUMASK the other way round](https://www.nesdev.org/wiki/Vs._System#Registers), and
 [an identifier](https://www.nesdev.org/wiki/PPU_registers#2C05_identifier) in the bits of PPUSTATUS that other PPUs leave open. Nobody has read it from the chips: the

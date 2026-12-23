@@ -49,9 +49,9 @@ on `key`). The crate is `#![total]` with **0** `#[partial]` annotations and **0*
 | `crates/ppu/src/state.rt` | 19 / 19 | `ensures codec` on all 19 savestate/key codec functions, plus `valid`/`roundtrip` on `save` and `valid`/`key_injective` on `key` (see "Savestate codec" below) |
 | **Total** | **138 / 138** | **All 119 machine functions and all 19 codec functions specified** |
 
-Not counted are seven functions with which a host sets up a console before it starts: the two
-tables of power-on palettes and the five setters of `Ppu` (`set_power_on_palette`,
-`set_power_on_palette_by_id`, `set_warmup_enabled`, `set_reset_wired`, `set_oam_addr_copies`). They
+Not counted are eight functions with which a host sets up a console before it starts: the two
+tables of power-on palettes and the six setters of `Ppu` (`set_power_on_palette`,
+`set_power_on_palette_by_id`, `set_warmup_enabled`, `set_reset_wired`, `set_chip`, `set_oam_addr_copies`). They
 are total, and nothing more is stated about them.
 
 ## Scope completed
