@@ -7,8 +7,10 @@ docs/semantics-lift.md has the layout of the file and the rows that a sum of two
 bytes needs ("A price of several bytes").
 
 The programs are made up for these tests. The first adds 0 to 3 to a distance of
-two bytes in every frame and ends when the high byte is 2. The second counts two
-decimal digits down. The third only calls a routine that waits for a small value.
+two bytes in every frame and ends when the high byte is 2. In one variant the
+distance starts below 0, in another it has a fraction in a third byte. The second
+program counts two decimal digits down. The third only calls a routine that waits
+for a small value.
 """
 import struct
 import unittest
@@ -33,6 +35,7 @@ from tests.test_liftcheck import TB_ANY, TB_FALSE, TB_TRUE, make_rom
 LO, HI = 0x10, 0x11     # the distance
 STEP = 0x12             # what a frame adds: 0 to 3
 MARK = 0x13             # 1 once the high byte is FAR
+FRACTION = 0x14         # of the distance, in the variant that has one
 FAR = 2
 MOST = 3                # the largest step, which is also what a frame may add to the price
 FAR_FRAMES = 171        # 170 frames of 3 pixels make 510, and it takes 512
@@ -56,33 +59,39 @@ def falling(a, k):
     return (a, [k * (255 - v) for v in range(256)])
 
 
-def walk_program():
-    main = bytes([
+ADD = bytes([
+    0x18,                   # 8060 CLC
+    0xA5, LO,               # 8061 LDA LO
+    0x65, STEP,             # 8063 ADC STEP
+    0x85, LO,               # 8065 STA LO
+    0xA5, HI,               # 8067 LDA HI
+    0x69, 0x00,             # 8069 ADC #0
+    0x85, HI,               # 806B STA HI
+    0x60,                   # 806D RTS
+])
+
+
+def walk_program(start=b"", add=ADD, near=0x90):
+    """What start does comes first. With near the frame is over: a branch if HI < FAR,
+    or if HI != FAR."""
+    at = len(start)
+    main = start + bytes([
         0xA9, 0x80,             # 8000 LDA #$80
         0x2C, 0x02, 0x20,       # 8002 BIT $2002
         0x8D, 0x00, 0x20,       # 8005 STA $2000
-        0x4C, 0x08, 0x80,       # 8008 JMP $8008
+        0x4C, 0x08 + at, 0x80,  # 8008 JMP $8008
     ])
     handler = bytes([
         0x20, 0x60, 0x80,       # 8040 JSR $8060
         0xA5, HI,               # 8043 LDA HI
         0xC9, FAR,              # 8045 CMP #FAR
-        0x90, 0x08,             # 8047 BCC $8051
+        near, 0x08,             # 8047 BCC $8051
         0xA9, 0x01,             # 8049 LDA #1
         0x85, MARK,             # 804B STA MARK
         0xA4, MARK,             # 804D LDY MARK
         0x84, DONE,             # 804F STY DONE
         0x40,                   # 8051 RTI
-    ]).ljust(0x20, b"\xEA") + bytes([
-        0x18,                   # 8060 CLC
-        0xA5, LO,               # 8061 LDA LO
-        0x65, STEP,             # 8063 ADC STEP
-        0x85, LO,               # 8065 STA LO
-        0xA5, HI,               # 8067 LDA HI
-        0x69, 0x00,             # 8069 ADC #0
-        0x85, HI,               # 806B STA HI
-        0x60,                   # 806D RTS
-    ])
+    ]).ljust(0x20, b"\xEA") + add
     return make_rom(main, handler)
 
 
@@ -114,15 +123,16 @@ def add_contract(k=1, most=MOST, g=10):
                     [row("exit", 0x806D, after, hi=UP_TO_2, wait=5000)], rows)
 
 
-def walk_contract(k=1, most=MOST, g=20):
-    """The program: a frame's end pays most * k, and the call spends it."""
+def walk_contract(k=1, most=MOST, g=20, at=0, back=0x806D):
+    """The program: a frame's end pays most * k, and the call spends it. The main
+    part is at bytes further on, and the routine returns from back."""
     def row(name, pc, cost=0, hi=BIT, ram=(), ones=(), **more):
         return Row(name, pc, g + cost, {DONE: exact(0), MARK: exact(0), **dict(ram)},
                    ones=[(HI, hi), *ones], **more)
 
     paid = most * k
     on = {"enabled": TB_TRUE}
-    pushed = {0x1FB: IRQ_OFF, 0x1FC: exact(0x08), 0x1FD: exact(0x80)}
+    pushed = {0x1FB: IRQ_OFF, 0x1FC: exact(0x08 + at), 0x1FD: exact(0x80)}
     called = {**pushed, 0x1F9: exact(0x42), 0x1FA: exact(0x80)}
     clock = iter([20000, *range(4800, 0, -200)])
 
@@ -130,15 +140,15 @@ def walk_contract(k=1, most=MOST, g=20):
         return row(name, pc, cost, hi, {**pushed, **dict(ram)}, s=0xFA, wait=next(clock), **on, **more)
 
     rows = [
-        row("entry", 0x8000),
-        row("clear", 0x8002, a=exact(0x80)),
-        row("early", 0x8005, a=exact(0x80), vblank=TB_FALSE),
-        row("late", 0x8005, paid, a=exact(0x80), vblank=TB_TRUE),
-        row("wait", 0x8008, inhibit=TB_ANY, **on),
-        row("due", 0x8008, paid, inhibit=TB_ANY, pending=TB_TRUE, **on),
+        row("entry", 0x8000 + at),
+        row("clear", 0x8002 + at, a=exact(0x80)),
+        row("early", 0x8005 + at, a=exact(0x80), vblank=TB_FALSE),
+        row("late", 0x8005 + at, paid, a=exact(0x80), vblank=TB_TRUE),
+        row("wait", 0x8008 + at, inhibit=TB_ANY, **on),
+        row("due", 0x8008 + at, paid, inhibit=TB_ANY, pending=TB_TRUE, **on),
         inner("begin", 0x8040, paid),
         row("call", 0x8060, paid, ram=called, s=0xF8, wait=8000, call=1, **on),
-        row("back", 0x806D, 0, UP_TO_2, called, s=0xF8, wait=5000, **on),
+        row("back", back, 0, UP_TO_2, called, s=0xF8, wait=5000, **on),
         inner("look", 0x8043, hi=UP_TO_2),
         inner("compare", 0x8045, hi=UP_TO_2, twos=[(CELL_A, HI, SAME)], cuts=[CELL_A]),
         inner("near", 0x8047, p=CARRY_0),
@@ -673,21 +683,194 @@ class ShapeTests(TermCase):
         self.refuses_link(make_cert(87, self.ZEROS))
 
     def test_worst_value_is_not_at_an_end(self):
-        # The least and the greatest value may be anywhere in the table.
-        bump = [0] * 256
-        bump[1] = 9
-        self.joint.terms.append((STEP, bump))
-        self.accepts(self.run_it())                 # the member knows that STEP is 0
-        zeros = (LO, HI, MARK, DONE)
-        self.refuses_member("entry outside the table", cert=make_cert(self.BOUND, zeros))
-        self.joint.kinds[STEP] = ANY_BYTE
-        self.joint.sets.append(set(range(MOST + 1)))
-        add, contracts = self.add, self.joint.sides[0].contracts
-        for k in contracts:                         # now the rows have to say it
-            for r in (k.entry, *k.exits, *k.rows):
-                r.ones.append((STEP, len(self.joint.sets) - 1))
-        self.assertIs(add, contracts[0])
-        self.refuses_member("entry of a book", cert=make_cert(self.BOUND, zeros))
+        # Nobody knows or writes the byte at $700. So it counts for its greatest
+        # value at the entry and for its least one at the exit.
+        for v in (0, 100, 255):
+            for odd, others in ((9, 0), (0, 9)):
+                with self.subTest(v=v, odd=odd):
+                    self.use(walk_joint())
+                    self.joint.terms.append((0x700, [others] * v + [odd] + [others] * (255 - v)))
+                    self.BOUND = FAR_FRAMES - 3
+                    self.accepts(self.run_it(make_cert(FAR_FRAMES - 3, self.ZEROS)))
+                    self.refuses_link(make_cert(FAR_FRAMES - 2, self.ZEROS))
+
+
+BELOW_0 = bytes([
+    0xA9, 0xFF,             # 8000 LDA #$FF
+    0x85, HI,               # 8002 STA HI
+    0xA9, 0xFE,             # 8004 LDA #$FE
+    0x85, LO,               # 8006 STA LO
+])
+
+
+class BelowZeroTests(TermCase):
+    """A distance that starts at -2, so that the high byte goes from 255 to 0. Its
+    table is one page further on: 0 for 255, and 256 for 0."""
+    BOUND = 172             # 171 frames make 513, and it takes 514
+
+    def setUp(self):
+        self.rom = walk_program(BELOW_0, near=0xD0)     # BNE
+        self.cert = make_cert(self.BOUND, self.ZEROS)
+        joint = walk_joint()
+        joint.sides[0].contracts[1] = walk_contract(at=len(BELOW_0))
+        self.use(joint)
+        for p in (BIT, UP_TO_2):
+            joint.sets[p].add(255)
+        joint.relations[MARKED].add((0, 255))
+        joint.relations.append({(0, 255)})
+        joint.terms[1] = (HI, [256 * ((v + 1) % 256) for v in range(256)])
+        carried = self.add.row("store over")
+        last = Row(**{**vars(carried), "name": "store last", "p": CARRY_1})
+        last.twos = [(CELL_A, HI, len(joint.relations) - 1)]
+        self.add.rows.append(last)
+        self.main.row("near").p, self.main.row("far").p = NOT_ZERO, ZERO
+        self.start()
+
+    def start(self):
+        """The rows that set the distance to -2."""
+        first = self.main.row("entry")
+        ram = {**first.ram, HI: exact(0), LO: exact(0)}
+        below = {**ram, HI: exact(255)}
+
+        def row(name, pc, cost, ram, **more):
+            return Row(name, pc, first.g + cost, ram, ones=list(first.ones), **more)
+
+        first.name = "set"
+        self.main.rows[:0] = [
+            row("entry", 0x8000, -2, ram),
+            row("start high", 0x8002, -2, ram, a=exact(255)),
+            row("low", 0x8004, 254, below),
+            row("start low", 0x8006, 254, below, a=exact(254)),
+        ]
+        self.main.entry = row("entry", 0x8000, -2, ram)
+
+    def test_accepted(self):
+        self.accepts(self.run_it())
+        self.refuses_link(make_cert(self.BOUND + 1, self.ZEROS))
+
+    def test_price_too_high_by_one(self):
+        for dear, name in (("low", "start high"), ("set", "start low")):
+            with self.subTest(dear=dear):
+                self.setUp()
+                self.main.row(dear).g += 1
+                self.refuses_row(0, 1, name, PLACE)
+        self.setUp()
+        self.add.row("store last").g += 1
+        self.refuses_row(0, 0, "carry over", PLACE, 2)      # A = HI = 255, after 0 and 1
+
+    def test_table_that_only_rises(self):
+        # Then -2 is a long way ahead.
+        self.joint.terms[1] = rising(HI, 256)
+        self.refuses_row(0, 1, "start high", PLACE)
+
+    def test_no_row_for_the_step_over_zero(self):
+        self.add.rows.pop()
+        self.refuses_row(0, 0, "carry over", PLACE, 2)
+
+
+ADD_FRACTION = bytes([
+    0x18,                   # 8060 CLC
+    0xA5, FRACTION,         # 8061 LDA FRACTION
+    0x65, STEP,             # 8063 ADC STEP
+    0x85, FRACTION,         # 8065 STA FRACTION
+    0xA5, LO,               # 8067 LDA LO
+    0x69, 0x02,             # 8069 ADC #2
+    0x85, LO,               # 806B STA LO
+    0xA5, HI,               # 806D LDA HI
+    0x69, 0x00,             # 806F ADC #0
+    0x85, HI,               # 8071 STA HI
+    0x60,                   # 8073 RTS
+])
+PARTS = (0x00, 0x40, 0x80)      # what STEP may be: 0, 1/4 or 1/2
+FASTEST = 0x280                 # 2.5 pixels a frame, with 256 to a pixel
+PART_UP, PART_OVER, BY_2, BY_2_OVER, BY_3, BY_3_OVER = range(5, 11)
+
+
+def fraction_contract(g=700):
+    """The routine: a carry from the fraction to LO and one from LO to HI."""
+    clock = iter(range(8000, 0, -100))
+
+    def row(name, pc, cost, fact=None, hi=BIT, **more):
+        twos = [] if fact is None else [(CELL_A, *fact)]
+        return Row(name, pc, cost, {DONE: exact(0), MARK: exact(0)}, s=0xF8, ones=[(HI, hi)], twos=twos,
+                   enabled=TB_TRUE, **{"wait": next(clock), **more})
+
+    half, page, after = 0x80, 256 * 256, g - FASTEST
+    rows = [
+        row("clear", 0x8060, g),
+        row("part", 0x8061, g, p=CARRY_0),
+        row("add part", 0x8063, g, (FRACTION, SAME), p=CARRY_0, cuts=[CELL_A, STEP]),
+        row("keep part", 0x8065, g, (FRACTION, PART_UP), p=CARRY_0, cuts=[CELL_A, FRACTION]),
+        row("keep part over", 0x8065, g, (FRACTION, PART_OVER), p=CARRY_1, cuts=[CELL_A, FRACTION]),
+        row("low", 0x8067, g - half, p=CARRY_0),
+        row("low, 1 more", 0x8067, g - half + 256, p=CARRY_1),
+        row("add", 0x8069, g - half, (LO, SAME), p=CARRY_0, cuts=[CELL_A]),
+        row("add, 1 more", 0x8069, g - half + 256, (LO, SAME), p=CARRY_1, cuts=[CELL_A]),
+        row("keep", 0x806B, g - half, (LO, BY_2), p=CARRY_0, cuts=[CELL_A, LO]),
+        row("keep over", 0x806B, g - half, (LO, BY_2_OVER), p=CARRY_1, cuts=[CELL_A, LO]),
+        row("keep, 1 more", 0x806B, g - half + 256, (LO, BY_3), p=CARRY_0, cuts=[CELL_A, LO]),
+        row("keep over, 1 more", 0x806B, g - half + 256, (LO, BY_3_OVER), p=CARRY_1, cuts=[CELL_A, LO]),
+        row("high", 0x806D, after, p=CARRY_0),
+        row("high over", 0x806D, after + page, p=CARRY_1),
+        row("carry", 0x806F, after, (HI, SAME), p=CARRY_0, cuts=[CELL_A]),
+        row("carry over", 0x806F, after + page, (HI, SAME), p=CARRY_1, cuts=[CELL_A, HI]),
+        row("store", 0x8071, after, (HI, SAME), p=CARRY_0, cuts=[CELL_A, HI]),
+        row("store over", 0x8071, after + page, (HI, NEXT), p=CARRY_0, cuts=[CELL_A, HI]),
+    ]
+    return Contract(row("entry", 0x8060, g, wait=8000), [FRACTION, LO, HI],
+                    [row("exit", 0x8073, after, hi=UP_TO_2, wait=5000)], rows)
+
+
+class FractionTests(TermCase):
+    """A distance of three bytes, one of them a fraction: weights 1, 256 and 65536."""
+    BOUND = 205             # 204 frames of 2.5 pixels make 510, and it takes 512
+    ZEROS = (FRACTION, *TermCase.ZEROS)
+
+    def setUp(self):
+        self.rom = walk_program(add=ADD_FRACTION)
+        self.cert = make_cert(self.BOUND, self.ZEROS)
+        joint = walk_joint()
+        self.main = walk_contract(1, FASTEST, back=0x8073)
+        self.main.writes.append(FRACTION)
+        self.add = fraction_contract()
+        joint.sides[0].contracts = [self.add, self.main]
+        joint.sets[UP_TO_3] = set(PARTS)
+        lows = range(256)
+        for steps in (PARTS, (2,), (3,)):
+            joint.relations.append({(w + s, w) for w in lows for s in steps if w + s < 256})
+            joint.relations.append({(w + s - 256, w) for w in lows for s in steps if w + s >= 256})
+        joint.per = FASTEST
+        joint.terms = [rising(FRACTION, 1), rising(LO, 256), rising(HI, 65536)]
+        self.joint = joint
+
+    def test_accepted(self):
+        self.accepts(self.run_it())
+        self.refuses_link(make_cert(self.BOUND + 1, self.ZEROS))
+
+    def test_price_too_high_by_one(self):
+        for dear, name, state in (
+            ("low", "keep part", 64 + 2 * 64),      # A = 80 hex, FRACTION = 0
+            ("low, 1 more", "keep part over", 0),
+            ("high", "keep", 0),
+            ("high over", "keep over", 0),
+        ):
+            with self.subTest(dear=dear):
+                self.setUp()
+                self.add.row(dear).g += 1
+                self.refuses_row(0, 0, name, PLACE, state)
+
+    def test_a_little_faster(self):
+        # A step of 81 hex in the fraction is 1/256 of a pixel too much.
+        self.joint.sets[UP_TO_3] = {*PARTS, 0x81}
+        for r, over in ((PART_UP, False), (PART_OVER, True)):
+            self.joint.relations[r] |= {
+                ((w + 0x81) % 256, w) for w in range(256) if (w + 0x81 >= 256) == over}
+        self.refuses_row(0, 0, "keep part", PLACE, 64 + 2 * 64 + 3)     # A = 81 hex, FRACTION = 0
+
+    def test_without_the_fraction(self):
+        # A price that doesn't see the fraction has to take every frame for 3 pixels.
+        del self.joint.terms[0]
+        self.refuses_row(0, 0, "keep part over", PLACE)
 
 
 class HeaderTests(JointCase):
@@ -709,7 +892,7 @@ class HeaderTests(JointCase):
     def test_format(self):
         self.joint.terms = [rising(self.joint.cell, 1)]
         data = pack_joint(self.joint)
-        for number in (0, 3, 0x10002):
+        for number in (0, 4, 0x10002):
             with self.subTest(number=number):
                 bad = data[:4] + struct.pack("<I", number) + data[8:]
                 self.rejects(run_files(self.rom, self.cert, ("--joint", "f"), f=bad),

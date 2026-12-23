@@ -1735,7 +1735,7 @@ The file is laid out like a book, with these differences:
 
 | Part | Content |
 |---|---|
-| Header | `RLTJ`, format `u32` = 1, price byte `u16`, `d` `u32`. Format 2 has a list of bytes instead, see [below](#a-price-of-several-bytes) |
+| Header | `RLTJ`, format `u32` = 1, price byte `u16`, `d` `u32`. Formats 2 and 3 have a list of bytes instead, see [below](#a-price-of-several-bytes) |
 | Sets, relations, sets of RAM, pairs | the table, as in a book |
 | Books | count `u16`; each: 256 bytes with a bit for every RAM byte whose set it owns, a bit for every pair it owns in as many bytes as that takes (the lowest bit first), then its contracts |
 | A contract | entry row, count `u16` and addresses `u16` of the bytes it marks, count `u16` and for each listed set address `u16` and set `u32`, count `u16` and exit rows |
@@ -1769,7 +1769,8 @@ price = g + sum of f[byte]
 
 As before, the price may rise by at most `d` for every frame and not at all
 otherwise. The rows don't have to know the bytes: the checker reads the terms from
-the machine's RAM, and `g` is only the part that the row adds.
+the machine's RAM, and `g` is only the part that the row adds. In the proofs this
+price is `cost` in [TypedPrice](../crates/lift/specs/TypedPrice.antt).
 
 | Field of the header | Content |
 |---|---|
@@ -1787,6 +1788,7 @@ shapes:
 | a counter that falls, each step down costs `k` | `k * (255 - v)` |
 | a phase that is reached or not | 0 below it, `k` from it on |
 | a timer that only counts below a limit | `k * min(v, limit)` |
+| the high byte of a distance that starts just below 0 | `256 * k * ((v + 1) % 256)` |
 
 For a distance that rises by at most 2.5 a frame, `f[v] = 2 * v` for `lo`,
 `512 * v` for `hi` and `d` = 5 say it without rounding. No row rounds: the only
@@ -1848,7 +1850,8 @@ carry, OVER = `(w + s - 256, w)` for those with one, and NEXT = `(w + 1, w)` for
 below 255. Every row lists a set for `hi` that excludes 255. The carried `ADC #0` is
 split on `hi` too, because only that set rules out `A` = 255, which would set the
 carry again. A pair is written with the address `$800` for A, `$801` for X and `$802`
-for Y. `tests/test_lift_terms.py` has these rows as a program that is accepted.
+for Y. `tests/test_lift_terms.py` has these rows as a program that is accepted, and
+the rows of a sum of three bytes, one of them a fraction, as another one.
 
 - The low byte wraps before the high byte is raised. In between, the row's `g` has the
   253 steps that the price lost, and the store to `hi` spends them again.
@@ -1863,6 +1866,75 @@ for Y. `tests/test_lift_terms.py` has these rows as a program that is accepted.
 - A row may list two sets for the same byte. The byte is then in both.
 - If all parts of the bound are in one price, time saved in one of them isn't lost in
   another: what one term gains, `g` or another term can use.
+
+#### A limit on a sum
+
+A set says something about one byte and a relation about two. In format 3 a row, an
+entry or an exit may also say that a **sum** over several bytes is at most `K`:
+
+```text
+f1[byte 1] + f2[byte 2] + ... <= K
+```
+
+The file has the tables `f` and a list of sums. A sum is a list of terms, each an
+address and the number of a table. A row only names a sum and its own `K`, and may
+have several. The number `K` is absolute: it has nothing to do with the price, with
+`g`, or with the row that comes before.
+
+Format 3 is format 2 with these additions:
+
+| Part | Content |
+|---|---|
+| Header | format `u32` = 3 |
+| Tables, after the pairs of the shared table | count `u32`; each: 256 `u32` |
+| Sums, after the tables | count `u32`; each: count of terms `u16`, at most 16; each term: address `u16`, table `u32` |
+| Every row, after its pairs | count `u16`; each: sum `u32`, `K` `u32` |
+
+Terms may name A, X and Y as `$800`, `$801` and `$802`. A table that the file doesn't
+have counts for 0. A limit on a sum that it doesn't have is refused.
+
+**How a row's limit is shown.** For a step from row `r` to row `r'`, a limit of `r'`
+has to follow in one of two ways:
+
+- **Directly.** The greatest values of its terms add up to at most `K'`. What the byte
+  may be is told by the known bits after the step and by the sets that `r'` lists. A
+  byte that the step didn't write is also still in the sets of `r` and of the table.
+- **From one limit of `r`.** Both sums need the same number of terms, and the terms at
+  the same place are compared. If the new term's byte holds what the old term's byte
+  held, the term may rise by the greatest `f'[v] - f[v]` over the values that this can
+  be, before and after the step. That can be negative, and it needs no store: the tables
+  may change on any step. Otherwise the term may rise by the greatest `f'` after the
+  step less the least `f` before it. `K` and all these numbers together have to be at
+  most `K'`.
+
+A byte holds what another one held if the instruction is a load, a store or a transfer
+between the two, and it holds what it held itself if nothing wrote it. So a term can
+move from a byte to a register and back. An instruction that changes the value, such as
+`INX` or `ADC #n`, needs a split on the register, which makes both values exact.
+
+So keep each address, or the register that has its value, at the same place in all sums,
+and use a table of zeros where a term is missing. The known bits before a step are those of the split state, so a row
+that writes a byte of a sum should be split on what makes the old and the new value
+exact, as for a byte of the price.
+
+**Contracts.** The entry's limits have to follow from the calling row's. After the
+return, a limit follows from the exit's limits, or from the caller's own, where the
+bytes that the contract may write count as written. A contract that writes a byte of
+the sum can therefore only hand on the `K` of its exit, whoever called it.
+
+**What a limit is good for.** After the split, a state is dropped if the least values of
+the terms add up to more than the row's `K`. To cut the set of a byte with a sum, split
+the row on that byte.
+
+**An order of two numbers.** The high bytes `h` and `i` and the low bytes `l` and `m`
+of two numbers are in order, `(h, l) <= (i, m)`, exactly if
+
+```text
+256 * h + l + 256 * (255 - i) + (255 - m) <= 65535
+```
+
+Between the stores to the low and to the high byte of a number the sum is off by up to
+256, so the row there has another `K`.
 
 #### Locating a failed check
 

@@ -1,0 +1,534 @@
+//! Limits on sums over bytes. The table says what each value of a byte counts
+//! for in a sum, and a row says that one of the sums is at most some number.
+//! Like the other facts of a row it is shown for every state that comes to the
+//! row, and it may rule out states of a split. See specs/TypedSum.antt.
+#![dialect(Rust)]
+
+use crate::abs::{AbsByte, AbsState};
+use crate::typed::{self, Cap, Load, One, Row, Table};
+use crate::typed_step::{self, BY_ROW, BY_STEP};
+
+ghost { from native.List use get_or };
+ghost { from std.Option use some };
+
+// No sum of sixteen terms comes near this. It keeps the numbers small enough
+// to add, whatever a file says.
+const MUCH: u64 = 0x1_0000_0000_0000;
+
+/// How much more one term may be than another: at most pay, and at least gain
+/// less. One of the two is 0.
+struct Gap {
+    pay: u32,
+    gain: u32,
+}
+
+pub(crate) fn copy_caps(cs: &[Cap]) -> Vec<Cap>
+    ensures sem { specs.ListPrefix result cs.now }
+{
+    let mut out: Vec<Cap> = Vec::new();
+    let mut i: usize = 0;
+    while i < cs.len() {
+        out.push(cs[i]);
+        i += 1;
+    }
+    out
+}
+
+fn weigh(t: &Table, f: u32, v: u8) -> u32
+    ensures sem { result ≡ specs.typed.weight t.now f v }
+{
+    let i = (f as usize) * 256 + (v as usize);
+    if i >= t.weights.len() { return 0; }
+    t.weights[i]
+}
+
+// The values that the known bits allow, with a flag for each.
+fn bits(b: AbsByte) -> [u8; 256]
+    ensures sem { (v : ℕ) → specs.byte_in_abs b v → specs.typed_sum.Shown result v }
+{
+    let mut vs: [u8; 256] = [0; 256];
+    let mut v: u16 = 0;
+    while v < 256 {
+        if (v as u8) & b.mask == b.val { vs[v as usize] = 1; }
+        v += 1;
+    }
+    vs
+}
+
+// Those of the values that are also in the set.
+fn cut(vs: [u8; 256], sets: &[u8], p: u32) -> [u8; 256]
+    ensures sem {
+        (v : ℕ) → v < 256 → specs.typed_sum.Shown vs v → specs.typed.In sets.now p v →
+        specs.typed_sum.Shown result v
+    }
+{
+    let mut out = vs;
+    let mut v: u16 = 0;
+    while v < 256 {
+        if !typed::member(sets, p, v as u8) { out[v as usize] = 0; }
+        v += 1;
+    }
+    out
+}
+
+fn both(vs: [u8; 256], us: &[u8; 256]) -> [u8; 256]
+    ensures sem {
+        (v : ℕ) → v < 256 → specs.typed_sum.Shown vs v → specs.typed_sum.Shown us.now v →
+        specs.typed_sum.Shown result v
+    }
+{
+    let mut out = vs;
+    let mut v: usize = 0;
+    while v < 256 {
+        if us[v] != 1 { out[v] = 0; }
+        v += 1;
+    }
+    out
+}
+
+// Those of the values that the listed sets allow for cell c.
+fn listed(vs: [u8; 256], t: &Table, us: &[One], c: u16) -> [u8; 256]
+    ensures sem {
+        (s : specs.LState) → specs.typed.Ones t.now us.now s → specs.typed.cell s c < 256 →
+        specs.typed_sum.Shown vs (specs.typed.cell s c) →
+        specs.typed_sum.Shown result (specs.typed.cell s c)
+    }
+{
+    let mut out = vs;
+    let mut i: usize = 0;
+    while i < us.len() {
+        if us[i].c == c { out = cut(out, &t.sets, us[i].p); }
+        i += 1;
+    }
+    out
+}
+
+// What cell c can be in a state that n, the sets us and the table describe.
+fn view(t: &Table, n: &AbsState, us: &[One], c: u16) -> [u8; 256]
+    ensures sem {
+        (s : specs.LState) → specs.StateInAbs n.now s → specs.typed.Typed t.now n.now s →
+        specs.typed.Ones t.now us.now s → specs.typed_sum.Shown result (specs.typed.cell s c)
+    }
+{
+    let b = typed::peek(n, c);
+    let vs = listed(bits(b), t, us, c);
+    if c >= 2048 || b.mask == 0xFF { return vs; }
+    cut(vs, &t.sets, typed::kind(&t.kinds, c))
+}
+
+// The cell that held before the case what cell c holds after it.
+fn origin(prg: &[u8], a: &Row, w: &AbsState, how: u8, c: u16) -> Option<u16>
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        (k : ℕ) → result ≡ some k → (t : types.typed-Table) (d : types.abs-AbsState) (e : types.typed-Row)
+        (s u : specs.LState) → specs.typed_step.Case prg.now t a.now w.now d e how s u →
+        specs.typed.cell u c ≡ specs.typed.cell s k
+    }
+{
+    if typed_step::untouched(w, c) { return Some(c); }
+    if how != BY_STEP { return None; }
+    typed_step::before(prg, a, w, c)
+}
+
+// The same for the next state, which has the facts us.
+fn next(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, us: &[One], c: u16,
+) -> [u8; 256]
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u →
+        specs.typed.Ones t.now us.now u → specs.typed_sum.Shown result (specs.typed.cell u c)
+    }
+{
+    let mut vs = listed(bits(typed::peek(d, c)), t, us, c);
+    if let Some(k) = origin(prg, a, w, how, c) { vs = both(vs, &view(t, &a.st, &a.ones, k)); }
+    if how == BY_ROW { vs = both(vs, &view(t, &e.st, &e.ones, c)); }
+    vs
+}
+
+// The most and the least that table f has for the values.
+fn peak(t: &Table, f: u32, vs: &[u8; 256]) -> u32
+    ensures sem {
+        (v : ℕ) → v < 256 → specs.typed_sum.Shown vs.now v → specs.typed.weight t.now f v ≤ result
+    }
+{
+    let mut best: u32 = 0;
+    let mut v: u16 = 0;
+    while v < 256 {
+        if vs[v as usize] == 1 {
+            let n = weigh(t, f, v as u8);
+            if n > best { best = n; }
+        }
+        v += 1;
+    }
+    best
+}
+
+fn base(t: &Table, f: u32, vs: &[u8; 256]) -> u32
+    ensures sem {
+        (v : ℕ) → v < 256 → specs.typed_sum.Shown vs.now v → result ≤ specs.typed.weight t.now f v
+    }
+{
+    let mut best: u32 = 0xFFFF_FFFF;
+    let mut v: u16 = 0;
+    while v < 256 {
+        if vs[v as usize] == 1 {
+            let n = weigh(t, f, v as u8);
+            if n < best { best = n; }
+        }
+        v += 1;
+    }
+    best
+}
+
+// How far table g is above table f for one of the values, at most.
+fn rise(t: &Table, f: u32, g: u32, vs: &[u8; 256]) -> u32
+    ensures sem {
+        (v : ℕ) → v < 256 → specs.typed_sum.Shown vs.now v →
+        specs.typed.weight t.now g v ≤ specs.typed.weight t.now f v + result
+    }
+{
+    let mut best: u32 = 0;
+    let mut v: u16 = 0;
+    while v < 256 {
+        if vs[v as usize] == 1 {
+            let old = weigh(t, f, v as u8);
+            let new = weigh(t, g, v as u8);
+            if new > old && new - old > best { best = new - old; }
+        }
+        v += 1;
+    }
+    best
+}
+
+// How far it is below table f for all of them, at least.
+fn fall(t: &Table, f: u32, g: u32, vs: &[u8; 256]) -> u32
+    ensures sem {
+        (v : ℕ) → v < 256 → specs.typed_sum.Shown vs.now v →
+        specs.typed.weight t.now g v ≤ specs.typed.weight t.now f v →
+        specs.typed.weight t.now g v + result ≤ specs.typed.weight t.now f v
+    }
+{
+    let mut best: u32 = 0xFFFF_FFFF;
+    let mut v: u16 = 0;
+    while v < 256 {
+        if vs[v as usize] == 1 {
+            let old = weigh(t, f, v as u8);
+            let new = weigh(t, g, v as u8);
+            if new >= old { return 0; }
+            if old - new < best { best = old - new; }
+        }
+        v += 1;
+    }
+    best
+}
+
+// The least that the old term was, and the most that the new one is.
+fn least(t: &Table, n: &AbsState, us: &[One], y: Load) -> u32
+    ensures sem {
+        (s : specs.LState) → specs.StateInAbs n.now s → specs.typed.Typed t.now n.now s →
+        specs.typed.Ones t.now us.now s → result ≤ specs.typed.load t.now y s
+    }
+{
+    let b = typed::peek(n, y.a);
+    if b.mask == 0xFF { return weigh(t, y.f, b.val); }
+    base(t, y.f, &view(t, n, us, y.a))
+}
+
+fn most(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, us: &[One], y: Load,
+) -> u32
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u →
+        specs.typed.Ones t.now us.now u → specs.typed.load t.now y u ≤ result
+    }
+{
+    let b = typed::peek(d, y.a);
+    if b.mask == 0xFF { return weigh(t, y.f, b.val); }
+    peak(t, y.f, &next(prg, t, a, w, d, e, how, us, y.a))
+}
+
+// The new term z against the old term y. If the cell of z holds what that of y
+// held, both have the same value, whichever it is.
+fn gap(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, us: &[One], y: Load, z: Load,
+) -> Gap
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u → specs.typed.Ones t.now us.now u →
+        specs.typed.load t.now z u + result.gain ≤ specs.typed.load t.now y s + result.pay
+    }
+{
+    let kept = match origin(prg, a, w, how, z.a) { Some(k) => k == y.a, None => false };
+    if !kept {
+        let pay = most(prg, t, a, w, d, e, how, us, z);
+        let gain = least(t, &a.st, &a.ones, y);
+        return Gap { pay, gain };
+    }
+    if y.f == z.f { return Gap { pay: 0, gain: 0 }; }
+    let vs = next(prg, t, a, w, d, e, how, us, z.a);
+    let pay = rise(t, y.f, z.f, &vs);
+    if pay > 0 { return Gap { pay, gain: 0 }; }
+    Gap { pay: 0, gain: fall(t, y.f, z.f, &vs) }
+}
+
+// If the terms ys were at most old, the terms zs are now at most new.
+fn moved(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, us: &[One], ys: &[Load],
+    zs: &[Load], old: u32, new: u32,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u → specs.typed.Ones t.now us.now u →
+        specs.typed.total t.now ys.now s ≤ old → specs.typed.total t.now zs.now u ≤ new
+    }
+{
+    if ys.len() != zs.len() { return false; }
+    let mut pay = old as u64;
+    let mut gain = new as u64;
+    let mut i: usize = 0;
+    while i < zs.len() {
+        if pay >= MUCH || gain >= MUCH { return false; }
+        let g = gap(prg, t, a, w, d, e, how, us, ys[i], zs[i]);
+        pay += g.pay as u64;
+        gain += g.gain as u64;
+        i += 1;
+    }
+    pay <= gain
+}
+
+// The limit new follows from the limit old of the state before.
+fn follows(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, us: &[One], old: Cap, new: Cap,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u → specs.typed.Ones t.now us.now u →
+        specs.typed.Capped t.now old s → specs.typed.Capped t.now new u
+    }
+{
+    let i = old.q as usize;
+    let j = new.q as usize;
+    if i >= t.sums.len() || j >= t.sums.len() { return false; }
+    moved(prg, t, a, w, d, e, how, us, &t.sums[i].terms, &t.sums[j].terms, old.most, new.most)
+}
+
+// The terms zs are at most new, as far as the next state is known.
+fn below(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, us: &[One], zs: &[Load], new: u32,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u → specs.typed.Ones t.now us.now u →
+        specs.typed.total t.now zs.now u ≤ new
+    }
+{
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < zs.len() {
+        if sum > new as u64 { return false; }
+        sum += most(prg, t, a, w, d, e, how, us, zs[i]) as u64;
+        i += 1;
+    }
+    sum <= new as u64
+}
+
+// The limit follows from what the next state can be.
+fn plain(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, us: &[One], new: Cap,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u → specs.typed.Ones t.now us.now u →
+        specs.typed.Capped t.now new u
+    }
+{
+    let j = new.q as usize;
+    if j >= t.sums.len() { return false; }
+    below(prg, t, a, w, d, e, how, us, &t.sums[j].terms, new.most)
+}
+
+// It follows from one of the limits of row a.
+fn passed_on(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, us: &[One], new: Cap,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u → specs.typed.Ones t.now us.now u →
+        specs.typed.Capped t.now new u
+    }
+{
+    let mut i: usize = 0;
+    while i < a.caps.len() {
+        if follows(prg, t, a, w, d, e, how, us, a.caps[i], new) { return true; }
+        i += 1;
+    }
+    false
+}
+
+// A state that marks no byte.
+fn clean(n: &AbsState) -> AbsState
+    ensures sem { (u : specs.LState) → specs.routine.Frame result u u }
+{
+    let mut w = *n;
+    w.ram_mask = [0; 2048];
+    w
+}
+
+fn cap_ok(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, us: &[One], new: Cap,
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u → specs.typed.Ones t.now us.now u →
+        specs.typed.Capped t.now new u
+    }
+{
+    if passed_on(prg, t, a, w, d, e, how, us, new) { return true; }
+    if how == BY_ROW && passed_on(prg, t, e, &clean(&e.st), d, e, how, us, new) { return true; }
+    plain(prg, t, a, w, d, e, how, us, new)
+}
+
+/// The limits cs hold after the case, for a state with the facts us.
+pub(crate) fn caps_ok(
+    prg: &[u8], t: &Table, a: &Row, w: &AbsState, d: &AbsState, e: &Row, how: u8, us: &[One], cs: &[Cap],
+) -> bool
+    requires non_empty { 0 < length prg.now }
+    ensures sem {
+        result ≡ true → (s u : specs.LState) →
+        specs.typed_step.Case prg.now t.now a.now w.now d.now e.now how s u → specs.typed.Ones t.now us.now u →
+        specs.typed.Caps t.now cs.now u
+    }
+{
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if !cap_ok(prg, t, a, w, d, e, how, us, cs[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// The terms zs are at most new in every state that d and the sets describe.
+fn within(t: &Table, d: &AbsState, us: &[One], zs: &[Load], new: u32) -> bool
+    ensures sem {
+        result ≡ true → (u : specs.LState) → specs.StateInAbs d.now u → specs.typed.Ones t.now us.now u →
+        specs.typed.total t.now zs.now u ≤ new
+    }
+{
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < zs.len() {
+        if sum > new as u64 { return false; }
+        let vs = listed(bits(typed::peek(d, zs[i].a)), t, us, zs[i].a);
+        sum += peak(t, zs[i].f, &vs) as u64;
+        i += 1;
+    }
+    sum <= new as u64
+}
+
+fn cap_in(t: &Table, d: &AbsState, us: &[One], new: Cap) -> bool
+    ensures sem {
+        result ≡ true → (u : specs.LState) → specs.StateInAbs d.now u → specs.typed.Ones t.now us.now u →
+        specs.typed.Capped t.now new u
+    }
+{
+    let j = new.q as usize;
+    if j >= t.sums.len() { return false; }
+    within(t, d, us, &t.sums[j].terms, new.most)
+}
+
+/// The limits cs hold for every state that d describes and that has the facts us.
+pub(crate) fn caps_in(t: &Table, d: &AbsState, us: &[One], cs: &[Cap]) -> bool
+    ensures sem {
+        result ≡ true → (u : specs.LState) → specs.StateInAbs d.now u → specs.typed.Ones t.now us.now u →
+        specs.typed.Caps t.now cs.now u
+    }
+{
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if !cap_in(t, d, us, cs[i]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// The least that each of the terms is in a state of the row.
+fn floors(t: &Table, n: &AbsState, us: &[One], ys: &[Load]) -> Vec<u32>
+    ensures sem {
+        (s : specs.LState) → specs.StateInAbs n.now s → specs.typed.Typed t.now n.now s →
+        specs.typed.Ones t.now us.now s → specs.typed_sum.Floors t.now ys.now result s
+    }
+{
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < ys.len() {
+        out.push(least(t, n, us, ys[i]));
+        i += 1;
+    }
+    out
+}
+
+// The terms are more than most in every state that m describes.
+fn over(t: &Table, ys: &[Load], fs: &[u32], m: &AbsState, most: u32) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.StateInAbs m.now s →
+        specs.typed_sum.Floors t.now ys.now fs.now s → specs.typed.total t.now ys.now s ≤ most → ⊥
+    }
+{
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < ys.len() && i < fs.len() {
+        if sum > most as u64 { return true; }
+        let b = typed::peek(m, ys[i].a);
+        sum += if b.mask == 0xFF { weigh(t, ys[i].f, b.val) as u64 } else { fs[i] as u64 };
+        i += 1;
+    }
+    sum > most as u64
+}
+
+// Without the states of a split of n in which the terms are more than most.
+fn strain(t: &Table, n: &AbsState, us: &[One], ys: &[Load], most: u32, ms: &[AbsState]) -> Vec<AbsState>
+    ensures sem {
+        (ts : List types.typed-Two) (s : specs.LState) → specs.typed.Fits t.now us.now ts n.now s →
+        specs.typed.total t.now ys.now s ≤ most → specs.typed.Held t.now us.now ts ms.now s →
+        specs.typed.Held t.now us.now ts result s
+    }
+{
+    let fs = floors(t, n, us, ys);
+    let mut out: Vec<AbsState> = Vec::new();
+    let mut i: usize = 0;
+    while i < ms.len() {
+        if !over(t, ys, &fs, &ms[i], most) { out.push(ms[i]); }
+        i += 1;
+    }
+    out
+}
+
+/// Without the states of a split of row n that its limits rule out.
+pub(crate) fn sieve(t: &Table, n: &Row, all: Vec<AbsState>) -> Vec<AbsState>
+    ensures sem {
+        (s : specs.LState) → specs.typed.Meets t.now n.now s →
+        specs.typed.Held t.now n.now.ones n.now.twos all s →
+        specs.typed.Held t.now n.now.ones n.now.twos result s
+    }
+{
+    let mut ms = all;
+    let mut i: usize = 0;
+    while i < n.caps.len() {
+        let c = n.caps[i];
+        let j = c.q as usize;
+        if j < t.sums.len() { ms = strain(t, &n.st, &n.ones, &t.sums[j].terms, c.most, &ms); }
+        i += 1;
+    }
+    ms
+}

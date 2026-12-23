@@ -119,6 +119,9 @@ class Joint:
     cell: int = LEFT
     # The bytes of the price in a file of format 2: address, and what each value counts for.
     terms: list = None
+    # In a file of format 3 also tables of 256 numbers, and sums: lists of address and table.
+    weights: list = None
+    sums: list = field(default_factory=list)
     # member, the contract of each book, destinations
     bonds: list = field(default_factory=lambda: [(0, [0, 0], [1])])
 
@@ -242,24 +245,24 @@ def make_joint():
     return Joint([main_side(), slot_side()])
 
 
-def pack_contracts(contracts):
+def pack_contracts(contracts, summed=False):
     out, before = struct.pack("<I", len(contracts)), {}
     for k in contracts:
-        out += pack_row(k.entry, before)
+        out += pack_row(k.entry, before, summed)
         before = k.entry.ram
         out += struct.pack("<H", len(k.writes)) + b"".join(struct.pack("<H", c) for c in k.writes)
         out += pack_ones(k.puts)
-        out += struct.pack("<H", len(k.exits)) + b"".join(pack_row(r, before) for r in k.exits)
+        out += struct.pack("<H", len(k.exits)) + b"".join(pack_row(r, before, summed) for r in k.exits)
     return out
 
 
-def pack_listings(contracts):
+def pack_listings(contracts, summed=False):
     out = b""
     for k in contracts:
         out += struct.pack("<I", len(k.rows))
         before = k.entry.ram
         for r in k.rows:
-            out += pack_row(r, before) + struct.pack("<IB", r.call, len(r.cuts))
+            out += pack_row(r, before, summed) + struct.pack("<IB", r.call, len(r.cuts))
             out += b"".join(struct.pack("<H", c) for c in r.cuts)
             before = r.ram
     return out
@@ -267,22 +270,27 @@ def pack_listings(contracts):
 
 def pack_parts(j):
     """The bytes of the file, part by part."""
+    summed = j.weights is not None
     if j.terms is None:
         parts = {"header": struct.pack("<4sIHI", b"RLTJ", 1, j.cell, j.per)}
     else:
         terms = b"".join(struct.pack("<H256I", a, *f) for a, f in j.terms)
-        parts = {"header": struct.pack("<4sIH", b"RLTJ", 2, len(j.terms)) + terms + struct.pack("<I", j.per)}
+        parts = {"header": struct.pack("<4sIH", b"RLTJ", 3 if summed else 2, len(j.terms)) + terms + struct.pack("<I", j.per)}
     parts["sets"] = struct.pack("<I", len(j.sets)) + b"".join(pack_flags(s, 256) for s in j.sets)
     parts["relations"] = struct.pack("<I", len(j.relations)) + b"".join(
         pack_flags([v * 256 + w for v, w in r], 65536) for r in j.relations)
     parts["kinds"] = struct.pack("<2048I", *(j.kinds.get(c, ANY_BYTE) for c in range(2048)))
     parts["pairs"] = pack_twos(j.pairs)
+    if summed:
+        parts["weights"] = struct.pack("<I", len(j.weights)) + b"".join(struct.pack("<256I", *f) for f in j.weights)
+        parts["sums"] = struct.pack("<I", len(j.sums)) + b"".join(
+            struct.pack("<H", len(ys)) + b"".join(struct.pack("<HI", *y) for y in ys) for ys in j.sums)
     ties = (len(j.pairs) + 7) // 8 * 8
     parts["books"] = struct.pack("<H", len(j.sides)) + b"".join(
-        pack_flags(h.cells, 2048) + pack_flags(h.ties, ties) + pack_contracts(h.contracts) for h in j.sides)
+        pack_flags(h.cells, 2048) + pack_flags(h.ties, ties) + pack_contracts(h.contracts, summed) for h in j.sides)
     parts["bonds"] = struct.pack("<I", len(j.bonds)) + b"".join(
         struct.pack(f"<I{len(roots)}IH{len(to)}I", m, *roots, len(to), *to) for m, roots, to in j.bonds)
-    parts["rows"] = b"".join(pack_listings(h.contracts) for h in j.sides)
+    parts["rows"] = b"".join(pack_listings(h.contracts, summed) for h in j.sides)
     return parts
 
 
@@ -737,7 +745,7 @@ class FileTests(JointCase):
                      "bad magic (expected RLTJ)")
         self.rejects(run_files(self.rom, self.cert, ("--joint", "f"), f=b""), "bad magic (expected RLTJ)")
         self.rejects(run_files(self.rom, self.cert, ("--book", "f"), f=data), "bad magic (expected RLTB)")
-        self.rejects(run_files(self.rom, self.cert, ("--joint", "f"), f=data[:4] + b"\x03" + data[5:]),
+        self.rejects(run_files(self.rom, self.cert, ("--joint", "f"), f=data[:4] + b"\xFF" + data[5:]),
                      "unsupported certificate version")
         self.rejects(run_files(self.rom, self.cert, ("--joint", "f", "--book", "f"), f=data),
                      "--book and --joint exclude each other")
@@ -956,7 +964,7 @@ class ChainTests(unittest.TestCase):
             links = self.links([1, 2, 3], {0, 1, 2})
             good = links[i].book
             for data, message in ((b"", "bad magic (expected RLTJ)"), (b"RLTB" + good[4:], "bad magic (expected RLTJ)"),
-                                  (good[:4] + b"\x03" + good[5:], "unsupported certificate version")):
+                                  (good[:4] + b"\xFF" + good[5:], "unsupported certificate version")):
                 with self.subTest(table=i, message=message):
                     links[i].book = data
                     self.rejects(self.run_chain(links), f"{message} [file of books table={i}]\n")
