@@ -2,7 +2,7 @@
 -- (`crates/ppu/src/state.rt`).
 --
 -- `save` writes every field of `Ppu`, `BgState`, and `SpriteState` (including
--- `ppudata_read_cooldown` and `out_pipe`).
+-- `ppudata_read_cooldown`, and the way of the pixels, `pixel`).
 -- `key` omits four fields that cannot affect future PPU execution:
 -- - `frame` and `vblanks` (monotonic counters never read by PPU logic)
 -- - `power_on_oam`, `power_on_palette`, `power_on_vblank`, and
@@ -19,7 +19,7 @@ from Rattle.ppu.specs.Codec use
     decode_bind, decode_bool, decode_u16, decode_u8, encode_bool, encode_u16, encode_u8
 from Rattle.ppu.types use
     InvalidBool, InvalidEnumTag, InvalidValue, Ppu, RegionMismatch, Truncated,
-    background-BgState, sprites-SpriteState, state-PpuStateError
+    background-BgState, pixel-PixelState, sprites-SpriteState, state-PpuStateError
 from RattleGenerated.Prelude use Err, Ok, Result
 from native.Bool use eqb, ltb
 from native.List use drop, get_or, length, take
@@ -113,8 +113,7 @@ decode_region =
 
 abbrev pub BgValid : background-BgState → Type 0
 BgValid bg =
-  (bg.latch_at ≤ 3)
-  × (bg.shift_pat_lo < 2 ^ 16)
+  (bg.shift_pat_lo < 2 ^ 16)
   × (bg.shift_pat_hi < 2 ^ 16)
   × (bg.shift_at_lo < 2 ^ 16)
   × (bg.shift_at_hi < 2 ^ 16)
@@ -134,6 +133,14 @@ SprValid spr =
   × (length spr.is_zero ≡ 8)
   × (length spr.active ≡ 8)
 
+abbrev pub PixelValid : pixel-PixelState → Type 0
+PixelValid px =
+  (px.fine_x ≤ 7)
+  × (length px.out ≡ 2)
+  × (get_or px.out 0 0 ≤ 31)
+  × (get_or px.out 1 0 ≤ 31)
+  × (px.color ≤ 63)
+
 abbrev pub PpuKeyValid : Ppu → Type 0
 PpuKeyValid p =
   (p.scanline < ppu_lines_for p.region)
@@ -149,13 +156,12 @@ PpuKeyValid p =
   × (p.fine_x ≤ 7)
   × (p.ppudata_read_pending ≤ 12)
   × (p.ppudata_read_cooldown ≤ 18)
-  × (length p.out_pipe ≡ 2)
-  × (get_or p.out_pipe 0 0 ≤ 511)
-  × (get_or p.out_pipe 1 0 ≤ 511)
+  × (p.out_wait ≤ 2)
   × (length p.latch_age ≡ 8)
   × AllLt (2 ^ 64) p.latch_age
   × BgValid p.bg
   × SprValid p.spr
+  × PixelValid p.pixel
 
 abbrev pub PpuValid : Ppu → Type 0
 PpuValid p =
@@ -219,6 +225,19 @@ encode_spr spr =
   ++ encode_bools spr.active
   ++ encode_bool spr.counting_reset_pending
 
+abbrev pub encode_pixel : pixel-PixelState → List ℕ
+encode_pixel px =
+  encode_u8 px.tile_lo
+  ++ encode_u8 px.tile_hi
+  ++ encode_u8 px.attr_lo
+  ++ encode_u8 px.attr_hi
+  ++ encode_u8 px.sprite
+  ++ encode_u8 px.fine_x
+  ++ encode_u8 px.mask
+  ++ encode_u8 (get_or px.out 0 0)
+  ++ encode_u8 (get_or px.out 1 0)
+  ++ encode_u8 px.color
+
 abbrev pub encode_regs_and_flags : Ppu → List ℕ
 encode_regs_and_flags p =
   encode_u8 p.ctrl
@@ -237,14 +256,14 @@ encode_regs_and_flags p =
   ++ encode_u8 p.bus_data
   ++ encode_u8 p.ppudata_read_pending
   ++ encode_u8 p.ppudata_read_cooldown
-  ++ encode_u16 (get_or p.out_pipe 0 0)
-  ++ encode_u16 (get_or p.out_pipe 1 0)
+  ++ encode_u8 p.ctrl_out
+  ++ encode_u8 p.mask_out
+  ++ encode_u8 p.out_wait
   ++ encode_u8 p.io_latch
   ++ encode_u64s p.latch_age
   ++ encode_bool p.vblank
   ++ encode_bool p.sprite0_hit
   ++ encode_bool p.sprite_overflow
-  ++ encode_bool p.sprite0_hit_pending
   ++ encode_bool p.sprite_overflow_pending
   ++ encode_bool p.suppress_vbl
   ++ encode_bool p.suppress_nmi
@@ -270,6 +289,7 @@ encode_common include_full p =
   ++ encode_regs_and_flags p
   ++ encode_bg p.bg
   ++ encode_spr p.spr
+  ++ encode_pixel p.pixel
 
 abbrev pub encode_ppu : Ppu → List ℕ
 encode_ppu = encode_common true
@@ -285,26 +305,43 @@ decode_bg =
   decode_bind ppu_get_u8 λ latch_at.
   decode_bind ppu_get_u8 λ latch_lo.
   decode_bind ppu_get_u8 λ latch_hi.
-  cond (ltb 3 latch_at)
+  decode_bind ppu_get_u16 λ shift_pat_lo.
+  decode_bind ppu_get_u16 λ shift_pat_hi.
+  decode_bind ppu_get_u16 λ shift_at_lo.
+  decode_bind ppu_get_u16 λ shift_at_hi.
+  decode_bind ppu_get_bool λ early.
+  decode_bind ppu_get_bool λ was_on.
+  decode_bind ppu_get_u8 λ next_access.
+  cond (ltb 12 next_access)
     (λ _. Err InvalidValue)
-    (decode_bind ppu_get_u16 λ shift_pat_lo.
-     decode_bind ppu_get_u16 λ shift_pat_hi.
-     decode_bind ppu_get_u16 λ shift_at_lo.
-     decode_bind ppu_get_u16 λ shift_at_hi.
-     decode_bind ppu_get_bool λ early.
-     decode_bind ppu_get_bool λ was_on.
-     decode_bind ppu_get_u8 λ next_access.
-     cond (ltb 12 next_access)
+    (decode_bind ppu_get_u8 λ addr_high.
+     cond (ltb 63 addr_high)
        (λ _. Err InvalidValue)
-       (decode_bind ppu_get_u8 λ addr_high.
-        cond (ltb 63 addr_high)
-          (λ _. Err InvalidValue)
-          (λ rest. Ok (record {
-             latch_nt = latch_nt; latch_at = latch_at; latch_lo = latch_lo; latch_hi = latch_hi;
-             shift_pat_lo = shift_pat_lo; shift_pat_hi = shift_pat_hi;
-             shift_at_lo = shift_at_lo; shift_at_hi = shift_at_hi;
-             early = early; was_on = was_on; next_access = next_access; addr_high = addr_high;
-           }, rest))))
+       (λ rest. Ok (record {
+          latch_nt = latch_nt; latch_at = latch_at; latch_lo = latch_lo; latch_hi = latch_hi;
+          shift_pat_lo = shift_pat_lo; shift_pat_hi = shift_pat_hi;
+          shift_at_lo = shift_at_lo; shift_at_hi = shift_at_hi;
+          early = early; was_on = was_on; next_access = next_access; addr_high = addr_high;
+        }, rest)))
+
+abbrev pub decode_pixel : List ℕ → Result (pixel-PixelState × List ℕ) state-PpuStateError
+decode_pixel =
+  decode_bind ppu_get_u8 λ tile_lo.
+  decode_bind ppu_get_u8 λ tile_hi.
+  decode_bind ppu_get_u8 λ attr_lo.
+  decode_bind ppu_get_u8 λ attr_hi.
+  decode_bind ppu_get_u8 λ sprite.
+  decode_bind ppu_get_u8 λ fine_x.
+  decode_bind ppu_get_u8 λ mask.
+  decode_bind ppu_get_u8 λ out0.
+  decode_bind ppu_get_u8 λ out1.
+  decode_bind ppu_get_u8 λ color.
+  cond (ltb 7 fine_x || ltb 31 out0 || ltb 31 out1 || ltb 63 color)
+    (λ _. Err InvalidValue)
+    (λ rest. Ok (record {
+       tile_lo = tile_lo; tile_hi = tile_hi; attr_lo = attr_lo; attr_hi = attr_hi;
+       sprite = sprite; fine_x = fine_x; mask = mask; out = [ out0, out1 ]; color = color;
+     }, rest))
 
 abbrev pub decode_spr : List ℕ → Result (sprites-SpriteState × List ℕ) state-PpuStateError
 decode_spr =
@@ -364,16 +401,16 @@ decode_regs_and_flags p =
         decode_bind ppu_get_u8 λ bus_data.
         decode_bind ppu_get_u8 λ ppudata_read_pending.
         decode_bind ppu_get_u8 λ ppudata_read_cooldown.
-        decode_bind ppu_get_u16 λ out_pipe0.
-        decode_bind ppu_get_u16 λ out_pipe1.
-        cond (ltb 12 ppudata_read_pending || ltb 18 ppudata_read_cooldown || ltb 511 out_pipe0 || ltb 511 out_pipe1)
+        decode_bind ppu_get_u8 λ ctrl_out.
+        decode_bind ppu_get_u8 λ mask_out.
+        decode_bind ppu_get_u8 λ out_wait.
+        cond (ltb 12 ppudata_read_pending || ltb 18 ppudata_read_cooldown || ltb 2 out_wait)
           (λ _. Err InvalidValue)
           (decode_bind ppu_get_u8 λ io_latch.
            decode_bind (decode_u64s 8) λ latch_age.
            decode_bind ppu_get_bool λ vblank.
            decode_bind ppu_get_bool λ sprite0_hit.
            decode_bind ppu_get_bool λ sprite_overflow.
-           decode_bind ppu_get_bool λ sprite0_hit_pending.
            decode_bind ppu_get_bool λ sprite_overflow_pending.
            decode_bind ppu_get_bool λ suppress_vbl.
            decode_bind ppu_get_bool λ suppress_nmi.
@@ -387,10 +424,10 @@ decode_regs_and_flags p =
              read_buffer = read_buffer; addr_latch = addr_latch; bus_data = bus_data;
              ppudata_read_pending = ppudata_read_pending;
              ppudata_read_cooldown = ppudata_read_cooldown;
-             out_pipe = [ out_pipe0, out_pipe1 ];
+             ctrl_out = ctrl_out; mask_out = mask_out; out_wait = out_wait;
              io_latch = io_latch; latch_age = latch_age;
              vblank = vblank; sprite0_hit = sprite0_hit; sprite_overflow = sprite_overflow;
-             sprite0_hit_pending = sprite0_hit_pending; sprite_overflow_pending = sprite_overflow_pending;
+             sprite_overflow_pending = sprite_overflow_pending;
              suppress_vbl = suppress_vbl; suppress_nmi = suppress_nmi;
              odd_frame = odd_frame; warming_up = warming_up;
            }, rest))))
@@ -435,10 +472,10 @@ decode_ppu expect_region =
           ctrl = 0; mask = 0; rendering_active = false; mask_next_active = false;
           mask_delay = 0; v_copy_delay = 0; oam_addr = 0; v = 0; t = 0; fine_x = 0; w = false;
           read_buffer = 0; addr_latch = 0; bus_data = 0;
-          ppudata_read_pending = 0; ppudata_read_cooldown = 0; out_pipe = [ 0, 0 ];
+          ppudata_read_pending = 0; ppudata_read_cooldown = 0; ctrl_out = 0; mask_out = 0; out_wait = 0;
           io_latch = 0; latch_age = [];
           vblank = false; sprite0_hit = false; sprite_overflow = false;
-          sprite0_hit_pending = false; sprite_overflow_pending = false;
+          sprite_overflow_pending = false;
           suppress_vbl = false; suppress_nmi = false;
           odd_frame = false; warming_up = false;
           bg = record {
@@ -454,11 +491,16 @@ decode_ppu expect_region =
             pat_lo = []; pat_hi = []; attr = []; x = [];
             is_zero = []; active = []; counting_reset_pending = false;
           };
+          pixel = record {
+            tile_lo = 0; tile_hi = 0; attr_lo = 0; attr_hi = 0; sprite = 0;
+            fine_x = 0; mask = 0; out = [ 0, 0 ]; color = 0;
+          };
         } in
         decode_bind (decode_regs_and_flags base) (λ p1.
         decode_bind decode_bg λ bg.
-        decode_bind decode_spr λ spr rest.
-        Ok (record p1 { bg = bg; spr = spr }, rest)) bytes))
+        decode_bind decode_spr λ spr.
+        decode_bind decode_pixel λ pixel rest.
+        Ok (record p1 { bg = bg; spr = spr; pixel = pixel }, rest)) bytes))
 
 -- Decodes key bytes over a template supplying the 6 omitted fields
 -- (`frame`, `vblanks`, `power_on_oam`, `power_on_palette`, `power_on_vblank`,
@@ -492,5 +534,6 @@ decode_key_into tmpl =
      } in
      decode_bind (decode_regs_and_flags base) (λ p1.
      decode_bind decode_bg λ bg.
-     decode_bind decode_spr λ spr rest.
-     Ok (record p1 { bg = bg; spr = spr }, rest)) bytes)
+     decode_bind decode_spr λ spr.
+     decode_bind decode_pixel λ pixel rest.
+     Ok (record p1 { bg = bg; spr = spr; pixel = pixel }, rest)) bytes)

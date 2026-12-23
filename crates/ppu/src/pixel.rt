@@ -23,6 +23,8 @@ use crate::sprites;
 use super::Ppu;
 use super::Video;
 
+ghost { from native.List use get_or };
+
 /// The latches between the shift registers and the screen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PixelState {
@@ -42,38 +44,86 @@ pub struct PixelState {
     pub out: [u8; 2],
     /// The colour of the pixel before those.
     pub color: u8,
+    ghost fine_x_ok: { fine_x < 8 },
+    ghost out_ok: { (get_or out 0 0 < 32) × (get_or out 1 0 < 32) },
+    ghost color_ok: { color < 64 },
 }
 
 impl PixelState {
-    pub fn new() -> PixelState {
-        PixelState { tile_lo: 0, tile_hi: 0, attr_lo: 0, attr_hi: 0, sprite: 0, fine_x: 0, mask: 0, out: [0; 2], color: 0 }
+    pub fn new() -> PixelState
+        ensures sem { result ≡ specs.pixel_new }
+    {
+        PixelState {
+            tile_lo: 0,
+            tile_hi: 0,
+            attr_lo: 0,
+            attr_hi: 0,
+            sprite: 0,
+            fine_x: 0,
+            mask: 0,
+            out: [0u8; 2],
+            color: 0,
+        }
     }
 }
 
 /// Moves every pixel on by one latch, in dot `dot` (1 to 260) of line `y` of the picture.
-pub fn step(ppu: &mut Ppu, y: u16, dot: u16, video: &mut Video) {
-    if dot >= 5 {
-        let x = dot - 5;
-        let at = (y as usize) * super::WIDTH + (x as usize);
-        video.pixels[at] = if super::is_border_pixel(ppu.region, y, x) {
-            0x000F
-        } else {
-            palette::pack_pixel(ppu.pixel.color, ppu.mask_out)
-        };
+pub fn step(ppu: &mut Ppu, y: u16, dot: u16, video: &mut Video)
+    requires { (y < 240) × (0 < dot) × (dot ≤ 260) }
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
     }
-    let addr = shown_addr(ppu);
-    ppu.pixel.color = palette::read_color(&ppu.palette, addr, ppu.pixel.mask);
-    ppu.pixel.out[0] = ppu.pixel.out[1];
-    ppu.pixel.out[1] = if dot >= 2 && dot <= 257 { choose(ppu, dot - 2) } else { 0 };
+    ensures sem { (ppu.new, video.new) ≡ specs.pixel_step ppu.old y dot video.old }
+{
+    if dot >= 5 {
+        show(ppu, y, dot - 5, video);
+    }
+    advance(ppu, dot);
     if dot <= 256 {
         capture(ppu);
     }
 }
 
+/// Puts the pixel of column `x` on the screen.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+fn show(ppu: &Ppu, y: u16, x: u16, video: &mut Video)
+    requires { (y < 240) × (x < 256) }
+    ensures sem { video.new ≡ specs.pixel_show ppu.now y x video.old }
+{
+    let at = (y as usize) * super::WIDTH + (x as usize);
+    video.pixels[at] = if super::is_border_pixel(ppu.region, y, x) {
+        0x000F
+    } else {
+        palette::pack_pixel(ppu.pixel.color, ppu.mask_out)
+    };
+}
+
+/// Reads the colour of one pixel, and chooses between background and sprite for the next.
+/// https://www.nesdev.org/wiki/PPU_rendering#Preface
+fn advance(ppu: &mut Ppu, dot: u16)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.pixel_advance ppu.old dot }
+{
+    let addr = shown_addr(ppu);
+    ppu.pixel.color = palette::read_color(&ppu.palette, addr, ppu.pixel.mask);
+    ppu.pixel.out[0] = ppu.pixel.out[1];
+    ppu.pixel.out[1] = if dot >= 2 && dot <= 257 { choose(ppu, dot - 2) } else { 0 };
+}
+
 /// The palette address of the pixel whose colour is read: while the PPU doesn't render, `v` drives
 /// it if it points into the palette.
 /// https://www.nesdev.org/wiki/PPU_palettes#The_background_palette_hack
-fn shown_addr(ppu: &Ppu) -> u16 {
+fn shown_addr(ppu: &Ppu) -> u16
+    ensures sem { result ≡ specs.pixel_shown_addr ppu.now }
+{
     if !ppu.rendering_active && (ppu.v & 0x3FFF) >= 0x3F00 {
         ppu.v & 0x1F
     } else {
@@ -82,7 +132,15 @@ fn shown_addr(ppu: &Ppu) -> u16 {
 }
 
 /// Keeps what the shift registers show in this dot. A PPU that doesn't render shows the backdrop.
-fn capture(ppu: &mut Ppu) {
+fn capture(ppu: &mut Ppu)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.pixel_capture ppu.old }
+{
     if ppu.rendering_active {
         ppu.pixel.tile_lo = (ppu.bg.shift_pat_lo >> 8) as u8;
         ppu.pixel.tile_hi = (ppu.bg.shift_pat_hi >> 8) as u8;
@@ -99,7 +157,16 @@ fn capture(ppu: &mut Ppu) {
 
 /// Chooses between background and sprite for the pixel of column `x`, and finds the hit of sprite 0.
 /// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
-fn choose(ppu: &mut Ppu, x: u16) -> u8 {
+fn choose(ppu: &mut Ppu, x: u16) -> u8
+    ensures { result < 32 }
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { (ppu.new, result) ≡ specs.pixel_choose ppu.old x }
+{
     let back = background_pixel(ppu, x);
     let front = sprite_pixel(ppu, x);
     if back != 0 && front & 0x20 != 0 && x < 255 {
@@ -109,7 +176,10 @@ fn choose(ppu: &mut Ppu, x: u16) -> u8 {
 }
 
 /// The background's pixel as an address in its half of the palette, 0 if it is transparent.
-fn background_pixel(ppu: &Ppu, x: u16) -> u8 {
+fn background_pixel(ppu: &Ppu, x: u16) -> u8
+    ensures { result < 16 }
+    ensures sem { result ≡ specs.pixel_background ppu.now x }
+{
     let late = ppu.bg.early && ppu.out_wait == 1;
     let on = if late { ppu.mask } else { ppu.mask_out };
     let bit = 7 - (ppu.pixel.fine_x & 7);
@@ -121,6 +191,8 @@ fn background_pixel(ppu: &Ppu, x: u16) -> u8 {
 }
 
 /// The sprites' pixel (`sprites::front_pixel`), 0 if they are off or clipped.
-fn sprite_pixel(ppu: &Ppu, x: u16) -> u8 {
+fn sprite_pixel(ppu: &Ppu, x: u16) -> u8
+    ensures sem { result ≡ specs.pixel_sprite ppu.now x }
+{
     if ppu.mask_out & 0x10 == 0 || x < 8 && ppu.mask_out & 0x04 == 0 { 0 } else { ppu.pixel.sprite }
 }
