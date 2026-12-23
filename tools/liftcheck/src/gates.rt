@@ -1,0 +1,113 @@
+//! A table whose books are joined by gates: --gates, --gate-joint. There is
+//! only one file of books in memory at a time.
+#![dialect(Rust)]
+
+use std::fs;
+
+use lift::CertError;
+use lift::cert_v3::Location;
+use lift::ring::Open;
+use lift::ring_gate::{finish, read, serve};
+use lift::typed_gate::{Miss, Part};
+use lift::typed_serve::Spot;
+
+use crate::ring::Fault;
+
+ghost { from Rattle.lift.specs.Ring use CheckedTo, DecodedTo };
+
+/// The file of the gates of a table, and the files of the books between them.
+#[derive(Clone, Debug, Drop)]
+pub struct Gated {
+    pub table: usize,
+    pub path: String,
+    pub books: Vec<String>,
+}
+
+/// The gates of table k, or how many tables have some.
+pub fn of(all: &[Gated], k: usize) -> usize {
+    let mut i: usize = 0;
+    while i < all.len() {
+        if all[i].table == k { return i; }
+        i += 1;
+    }
+    i
+}
+
+/// Like lift::ring::check_next.
+pub fn check(
+    prg: &[u8], ds: &[Vec<u8>], os: &[Open], k: usize, contracts: bool, extra: &[u8], gated: &Gated,
+    side: &mut Option<usize>, miss: &mut Miss, log: &mut Location, hints: &[u8],
+) -> Result<(), Fault>
+    requires decoded { DecodedTo ds.now os.now (length os.now) }
+    requires before { CheckedTo prg.now ds.now os.now k }
+    ensures checked { result ≡ Ok tt → CheckedTo prg.now ds.now os.now (k + 1) }
+{
+    log.table = k;
+    if k >= ds.len() || k >= os.len() { return Err(Fault::Check(CertError::BadCount)); }
+    let bytes = match fs::read(gated.path.as_str()) {
+        Ok(b) => b,
+        Err(e) => return Err(Fault::File(format!("cannot read gates {}: {}", gated.path, e))),
+    };
+    let gs = match read(&bytes) {
+        Ok(v) => v,
+        Err(e) => return Err(Fault::Gate(e, gated.path.clone())),
+    };
+    let mut done: Vec<Spot> = Vec::new();
+    let mut i: usize = 0;
+    while i < gated.books.len() {
+        let path = gated.books[i].clone();
+        let b = match crate::read_joint(&Some(path.clone()), Some(k)) {
+            Ok(b) => b,
+            Err(e) => return Err(Fault::File(e)),
+        };
+        done = match serve(prg, &ds[k], &os[k], &gs, &b, done, side, miss, log) {
+            Ok(v) => v,
+            Err(e) => return Err(Fault::Gate(e, path)),
+        };
+        i += 1;
+    }
+    match finish(prg, ds, os, k, contracts, extra, &gs, &done, side, miss, log, hints) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(if miss.part == Part::None { Fault::Check(e) } else { Fault::Gate(e, gated.path.clone()) }),
+    }
+}
+
+fn told(part: Part) -> &'static str {
+    match part {
+        Part::None => "",
+        Part::Number => "there is no such row, or a wrong number of exits",
+        Part::Step => "the price may rise by another amount for a frame",
+        Part::Stray => "the exit is outside the table of its book",
+        Part::Machine => "registers or the state of the console do not fit",
+        Part::Table => "the set in the next table lacks a value of a byte",
+        Part::Bits => "the next row knows more of a byte",
+        Part::Set => "a set that the next row lists lacks a value of a byte",
+        Part::Pair => "a pair of the next table lacks two values that can meet",
+        Part::RowPair => "a pair of the next row lacks two values that can meet",
+        Part::Limit => "a limit of the next row can be passed",
+        Part::Price => "the price does not leave enough of the claim",
+        Part::Member => "a member of the certificate and a row do not fit",
+        Part::Start => "a member that has not started, or with a potential, can't use a gate",
+        Part::Root => "the contract that a bond names is missing or can't be used",
+        Part::Bond | Part::Entrance => "the number does not name a row of a gate",
+        Part::Unserved => "no contract starts at the row",
+    }
+}
+
+fn names_byte(part: Part) -> bool {
+    part == Part::Table || part == Part::Bits || part == Part::Set || part == Part::Pair || part == Part::RowPair
+}
+
+/// Why a row of a gate was refused, and where.
+pub fn reason(miss: &Miss, place: &str) -> String {
+    let mut msg = match miss.part {
+        Part::Bond => format!("bond={}", miss.row),
+        Part::Entrance => format!("member={}", miss.row),
+        _ => format!("gate={} row={}", miss.gate, miss.row),
+    };
+    if let Some(i) = miss.exit { msg.push_str(&format!(" exit={}", i)); }
+    if names_byte(miss.part) { msg.push_str(&format!(" byte=${:04X}", miss.cell)); }
+    if miss.part == Part::Limit { msg.push_str(&format!(" limit={}", miss.cell)); }
+    msg.push_str(&format!(": {} [{}]", told(miss.part), place));
+    msg
+}

@@ -15,6 +15,7 @@
 #![targets("x86_64-linux")]
 
 mod parallel;
+mod gates;
 mod ring;
 mod witness;
 
@@ -528,6 +529,7 @@ struct ExpectOpts {
     segment_joint: Option<String>,
     also: Vec<ring::Also>,
     hands: Vec<lift::ring::Hand>,
+    gated: Vec<gates::Gated>,
 }
 
 const DUPLICATE_OPT_PREFIX: &str = "duplicate option: ";
@@ -723,8 +725,35 @@ fn read_hand(opts: &mut ExpectOpts, args: &[String], i: usize) -> Result<usize, 
     Ok(5)
 }
 
+// One --gates T FILE at i, with every --gate-joint FILE that comes next.
+fn read_gates(opts: &mut ExpectOpts, args: &[String], i: usize) -> Result<usize, String> {
+    if args.len() - i < 3 {
+        return Err("expected --gates TABLE FILE".to_string());
+    }
+    let table = parse_u32_dec(args[i + 1].as_str(), 0xFFFF_FFFF)? as usize;
+    let path = args[i + 2].as_str().to_string();
+    if gates::of(&opts.gated, table) < opts.gated.len() {
+        return Err(format!("two files of gates for table {}", table));
+    }
+    let mut books: Vec<String> = Vec::new();
+    let mut n: usize = 3;
+    while i + n < args.len() && args[i + n] == "--gate-joint" {
+        if i + n + 1 >= args.len() {
+            return Err("missing value for option --gate-joint".to_string());
+        }
+        books.push(args[i + n + 1].as_str().to_string());
+        n += 2;
+    }
+    opts.gated.push(gates::Gated { table, path, books });
+    Ok(n)
+}
+
 // The options with more than one value, which are about the tables.
 fn read_table(opts: &mut ExpectOpts, args: &[String], i: usize) -> Result<usize, String> {
+    if args[i] == "--gates" { return read_gates(opts, args, i); }
+    if args[i] == "--gate-joint" {
+        return Err("--gate-joint FILE has to come directly after the --gates TABLE FILE of its table".to_string());
+    }
     if args[i] == "--then" { return read_then(opts, args, i); }
     if args[i] == "--also" { return read_also(opts, args, i); }
     read_hand(opts, args, i)
@@ -732,21 +761,28 @@ fn read_table(opts: &mut ExpectOpts, args: &[String], i: usize) -> Result<usize,
 
 // Tables that may lead back to each other, instead of a chain of them.
 fn is_ring(opts: &ExpectOpts) -> bool {
-    !opts.also.is_empty() || !opts.hands.is_empty()
+    !opts.also.is_empty() || !opts.hands.is_empty() || !opts.gated.is_empty()
 }
 
 fn check_ring(opts: &ExpectOpts) -> Result<(), String> {
     if !opts.following.is_empty() || opts.gap_site.is_some() {
-        return Err("--also and --hand cannot be combined with --then or --gap-site".to_string());
+        return Err("--also, --hand and --gates cannot be combined with --then or --gap-site".to_string());
     }
     if opts.joint.is_some() || opts.book.is_some() {
-        return Err("--also and --hand need --segment-joint or --also-joint for the books of a table".to_string());
+        return Err("--also, --hand and --gates need --segment-joint or --also-joint for the books of a table".to_string());
     }
     let mut k: usize = 0;
     while k < opts.hands.len() {
         let h = opts.hands[k];
         if h.from > opts.also.len() || h.to > opts.also.len() {
             return Err(format!("--hand names a table after the last one, which is {}", opts.also.len()));
+        }
+        k += 1;
+    }
+    let mut k: usize = 0;
+    while k < opts.gated.len() {
+        if opts.gated[k].table > opts.also.len() {
+            return Err(format!("--gates names a table after the last one, which is {}", opts.also.len()));
         }
         k += 1;
     }
@@ -786,6 +822,7 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         segment_joint: None,
         also: Vec::new(),
         hands: Vec::new(),
+        gated: Vec::new(),
     };
     let mut acc: Vec<u8> = Vec::new();
     let mut i: usize = 3;
@@ -795,7 +832,7 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         }
         let key = args[i].as_str();
         let val = args[i + 1].as_str();
-        if key == "--then" || key == "--also" || key == "--hand" {
+        if key == "--then" || key == "--also" || key == "--hand" || key == "--gates" || key == "--gate-joint" {
             i += read_table(&mut opts, args, i)? - 2;
         } else if key == "--blocks" {
             check_not_dup(opts.blocks.is_some(), key)?;
@@ -1230,14 +1267,19 @@ fn run_ring(
     let ds = ring::tables(path, &opts.also)?;
     let mut log = Location::empty();
     let mut side: Option<usize> = None;
+    let mut miss = lift::typed_gate::Miss::empty();
     let checked = ring::verify(
-        prg, cert, data, raw, &ds, &opts.hands, &opts.segment_joint, &opts.also, gs, delay, remaining,
-        opts.any_shifts, opts.contracts, &opts.carry, &mut side, &mut log,
+        prg, cert, data, raw, &ds, &opts.hands, &opts.segment_joint, &opts.also, &opts.gated, gs, delay, remaining,
+        opts.any_shifts, opts.contracts, &opts.carry, &mut side, &mut miss, &mut log,
     );
     let v = match checked {
         Ok(v) => v,
         Err(ring::Fault::File(e)) => return Err(e),
         Err(ring::Fault::Check(e)) => return Err(ring_reason(e, &log, side)),
+        Err(ring::Fault::Gate(e, place)) => {
+            if miss.part != lift::typed_gate::Part::None { return Err(gates::reason(&miss, &place)); }
+            return Err(format!("{} [{}]", ring_reason(e, &log, side), place));
+        }
     };
     check_via(opts, &v, prg.len(), digest)?;
     let mut exits: u64 = 0;

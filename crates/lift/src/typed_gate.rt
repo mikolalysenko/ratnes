@@ -1,0 +1,488 @@
+//! Gates between the sections of a certificate, so that every section can have
+//! books of its own: what a gate is, how a row of one table is compared with
+//! a row of another, and how far their prices can lie apart.
+//! See specs/TypedGate.antt.
+#![dialect(Rust)]
+
+use crate::abs::AbsByte;
+use crate::typed::{self, Cap, Load, One, Row, Table, Two};
+use crate::typed_price::{self, Term};
+use crate::typed_sum;
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
+/// The rows say in which states a run may come to the gate. In a state of row
+/// r the gate answers for h frames if d times h and the price of r together
+/// are less than claim.
+pub struct Gate {
+    pub table: Table,
+    pub terms: Vec<Term>,
+    pub d: u32,
+    pub claim: u64,
+    pub rows: Vec<Row>,
+}
+
+/// What did not fit.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    None, Number, Step, Stray, Machine, Table, Bits, Set, Pair, RowPair, Limit, Price, Member, Start, Root, Bond,
+    Entrance, Unserved,
+}
+
+/// Where a gate was refused: its row, the exit of the contract there that did
+/// not fit, if it was one, and the byte. With Bond and Entrance row is the
+/// number of the bond or of the member.
+#[derive(Copy, Clone)]
+pub struct Miss {
+    pub part: Part,
+    pub gate: usize,
+    pub row: usize,
+    pub exit: Option<usize>,
+    pub cell: u16,
+}
+
+impl Miss {
+    pub fn empty() -> Self {
+        Self { part: Part::None, gate: 0, row: 0, exit: None, cell: 0 }
+    }
+
+    pub(crate) fn note(&mut self, part: Part, cell: u16) {
+        self.part = part;
+        self.cell = cell;
+    }
+}
+
+// The bytes of RAM and the registers A, X and Y.
+const CELLS: u16 = 2051;
+
+// No price or sum comes near this. It keeps the numbers small enough to add,
+// whatever a file says.
+pub(crate) const MUCH: u64 = 0x1_0000_0000_0000;
+
+// All values that vs shows are in set p.
+fn all_in(vs: &[u8; 256], sets: &[u8], p: u32) -> bool
+    ensures sem {
+        result ≡ true → (v : ℕ) → v < 256 → specs.typed_sum.Shown vs.now v → specs.typed.In sets.now p v
+    }
+{
+    let mut v: u16 = 0;
+    while v < 256 {
+        if vs[v as usize] == 1 && !typed::member(sets, p, v as u8) { return false; }
+        v += 1;
+    }
+    true
+}
+
+// All of them fit the known bits.
+fn all_fit(vs: &[u8; 256], b: AbsByte) -> bool
+    ensures sem {
+        result ≡ true → (v : ℕ) → v < 256 → specs.typed_sum.Shown vs.now v → specs.byte_in_abs b v
+    }
+{
+    let mut v: u16 = 0;
+    while v < 256 {
+        if vs[v as usize] == 1 && (v as u8) & b.mask != b.val { return false; }
+        v += 1;
+    }
+    true
+}
+
+// What byte c can be in row r of table t is in its set in table u, and it
+// fits what row e knows of it.
+fn byte_ok(t: &Table, r: &Row, u: &Table, e: &Row, c: u16, miss: &mut Miss) -> bool
+    requires small { c < 2048 }
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+        specs.typed_gate.Suits u.now e.now c s
+    }
+{
+    let vs = typed_sum::view(t, &r.st, &r.ones, c);
+    if !all_in(&vs, &u.sets, typed::kind(&u.kinds, c)) {
+        miss.note(Part::Table, c);
+        return false;
+    }
+    if !all_fit(&vs, typed::peek(&e.st, c)) {
+        miss.note(Part::Bits, c);
+        return false;
+    }
+    true
+}
+
+fn bytes_ok(t: &Table, r: &Row, u: &Table, e: &Row, miss: &mut Miss) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+        (c : ℕ) → c < 2048 → specs.typed_gate.Suits u.now e.now c s
+    }
+{
+    let mut c: u16 = 0;
+    while c < 2048 {
+        if !byte_ok(t, r, u, e, c, miss) { return false; }
+        c += 1;
+    }
+    true
+}
+
+fn sets_ok(t: &Table, r: &Row, u: &Table, us: &[One], miss: &mut Miss) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+        specs.typed.Ones u.now us.now s
+    }
+{
+    let mut i: usize = 0;
+    while i < us.len() {
+        let f = us[i];
+        let vs = typed_sum::view(t, &r.st, &r.ones, f.c);
+        if !all_in(&vs, &u.sets, f.p) {
+            miss.note(Part::Set, f.c);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// The pair f does not allow v in byte c with w in byte d.
+fn denies(t: &Table, f: Two, c: u16, v: u8, d: u16, w: u8) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) →
+        specs.typed.Tied t.now.rels f.r (specs.typed.cell s f.c) (specs.typed.cell s f.d) →
+        specs.typed.cell s c ≡ v → specs.typed.cell s d ≡ w → ⊥
+    }
+{
+    if f.c == c && f.d == d { return !typed::related(&t.rels, f.r, v, w); }
+    if f.c == d && f.d == c { return !typed::related(&t.rels, f.r, w, v); }
+    false
+}
+
+// A pair of the table denies it.
+fn table_denies(t: &Table, c: u16, v: u8, d: u16, w: u8) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_law.Lawful t.now s →
+        specs.typed.cell s c ≡ v → specs.typed.cell s d ≡ w → ⊥
+    }
+{
+    let mut i: usize = 0;
+    while i < t.pairs.len() {
+        if denies(t, t.pairs[i], c, v, d, w) { return true; }
+        i += 1;
+    }
+    false
+}
+
+// A pair of the row denies it. One with two known bytes says nothing.
+fn row_denies(t: &Table, r: &Row, c: u16, v: u8, d: u16, w: u8) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed.Twos t.now r.now.twos r.now.st s →
+        specs.typed.cell s c ≡ v → specs.typed.cell s d ≡ w → ⊥
+    }
+{
+    let mut i: usize = 0;
+    while i < r.twos.len() {
+        let f = r.twos[i];
+        if !exact(r, f) && denies(t, f, c, v, d, w) { return true; }
+        i += 1;
+    }
+    false
+}
+
+// The row knows both bytes of the pair.
+fn exact(r: &Row, f: Two) -> bool
+    ensures sem {
+        (result ≡ true → specs.typed.Fixed r.now.st f.c × specs.typed.Fixed r.now.st f.d)
+        × (result ≡ false → specs.typed.Fixed r.now.st f.c × specs.typed.Fixed r.now.st f.d → ⊥)
+    }
+{
+    typed::peek(&r.st, f.c).mask == 0xFF && typed::peek(&r.st, f.d).mask == 0xFF
+}
+
+// With v in byte f.c, what byte f.d can be is what the pair f of table u
+// allows with it.
+fn line_ok(t: &Table, r: &Row, u: &Table, f: Two, v: u8, ws: &[u8; 256]) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+        specs.typed.cell s f.c ≡ v → specs.typed.cell s f.d < 256 →
+        specs.typed_sum.Shown ws.now (specs.typed.cell s f.d) →
+        specs.typed.Tied u.now.rels f.r v (specs.typed.cell s f.d)
+    }
+{
+    let mut w: u16 = 0;
+    while w < 256 {
+        let x = w as u8;
+        if ws[w as usize] == 1 && !typed::related(&u.rels, f.r, v, x) {
+            if !table_denies(t, f.c, v, f.d, x) && !row_denies(t, r, f.c, v, f.d, x) { return false; }
+        }
+        w += 1;
+    }
+    true
+}
+
+fn pair_ok(t: &Table, r: &Row, u: &Table, f: Two) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+        specs.typed.Tied u.now.rels f.r (specs.typed.cell s f.c) (specs.typed.cell s f.d)
+    }
+{
+    let vs = typed_sum::view(t, &r.st, &r.ones, f.c);
+    let ws = typed_sum::view(t, &r.st, &r.ones, f.d);
+    let mut v: u16 = 0;
+    while v < 256 {
+        if vs[v as usize] == 1 && !line_ok(t, r, u, f, v as u8, &ws) { return false; }
+        v += 1;
+    }
+    true
+}
+
+// The pairs of the next table hold for every state.
+fn pairs_ok(t: &Table, r: &Row, u: &Table, miss: &mut Miss) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+        (i : ℕ) (f : types.typed-Two) → get_elem? u.now.pairs i ≡ some f →
+        specs.typed.Tied u.now.rels f.r (specs.typed.cell s f.c) (specs.typed.cell s f.d)
+    }
+{
+    let mut i: usize = 0;
+    while i < u.pairs.len() {
+        if !pair_ok(t, r, u, u.pairs[i]) {
+            miss.note(Part::Pair, u.pairs[i].c);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// So do those of the next row that say something.
+fn twos_ok(t: &Table, r: &Row, u: &Table, e: &Row, miss: &mut Miss) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+        specs.typed.Twos u.now e.now.twos e.now.st s
+    }
+{
+    let mut i: usize = 0;
+    while i < e.twos.len() {
+        if !exact(e, e.twos[i]) && !pair_ok(t, r, u, e.twos[i]) {
+            miss.note(Part::RowPair, e.twos[i].c);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// How far one sum over bytes can be from another: at most up more, and at
+/// least down less.
+#[derive(Copy, Clone)]
+pub(crate) struct Span {
+    pub(crate) up: u64,
+    pub(crate) down: u64,
+}
+
+// What the terms count together for the value v of cell c.
+fn counted(ys: &[Term], c: u16, v: u8) -> Option<u64>
+    ensures sem {
+        (n : ℕ) → result ≡ some n → (n < 2 ^ 49) × (n ≡ specs.typed_gate.counted_to ys.now c v (length ys.now))
+    }
+{
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < ys.len() {
+        if sum >= MUCH { return None; }
+        if ys[i].a == c { sum += typed_price::worth(&ys[i], v) as u64; }
+        i += 1;
+    }
+    Some(sum)
+}
+
+// How far ys can be from xs at cell c, whatever value that vs shows it has.
+fn cell_span(xs: &[Term], ys: &[Term], c: u16, vs: &[u8; 256]) -> Option<Span>
+    ensures sem {
+        (p : types.typed_gate-Span) → result ≡ some p → specs.typed_gate.CellSpan xs.now ys.now c vs.now p
+    }
+{
+    let mut up: u64 = 0;
+    let mut down: u64 = MUCH;
+    let mut v: u16 = 0;
+    while v < 256 {
+        if vs[v as usize] == 1 {
+            let Some(old) = counted(xs, c, v as u8) else { return None };
+            let Some(new) = counted(ys, c, v as u8) else { return None };
+            let more = if new > old { new - old } else { 0 };
+            let less = if old > new { old - new } else { 0 };
+            if more > up { up = more; }
+            if less < down { down = less; }
+        }
+        v += 1;
+    }
+    Some(Span { up, down })
+}
+
+fn names(ys: &[Term], c: u16) -> bool
+    ensures sem {
+        result ≡ false → (v : ℕ) → specs.typed_gate.counted_to ys.now c v (length ys.now) ≡ 0
+    }
+{
+    let mut i: usize = 0;
+    while i < ys.len() {
+        if ys[i].a == c { return true; }
+        i += 1;
+    }
+    false
+}
+
+// Every term is about a cell that there is.
+fn inside(ys: &[Term]) -> bool
+    ensures sem { result ≡ true → specs.typed_gate.AllCells ys.now }
+{
+    let mut i: usize = 0;
+    while i < ys.len() {
+        if ys[i].a >= CELLS { return false; }
+        i += 1;
+    }
+    true
+}
+
+// How far ys can be from xs in the states of row r.
+fn span(t: &Table, r: &Row, xs: &[Term], ys: &[Term]) -> Option<Span>
+    ensures sem {
+        (p : types.typed_gate-Span) → result ≡ some p → specs.typed_gate.Apart t.now r.now xs.now ys.now p
+    }
+{
+    if !inside(xs) || !inside(ys) { return None; }
+    let mut up: u64 = 0;
+    let mut down: u64 = 0;
+    let mut c: u16 = 0;
+    while c < CELLS {
+        if up >= MUCH || down >= MUCH { return None; }
+        if names(xs, c) || names(ys, c) {
+            let vs = typed_sum::view(t, &r.st, &r.ones, c);
+            let Some(p) = cell_span(xs, ys, c, &vs) else { return None };
+            up += p.up;
+            down += p.down;
+        }
+        c += 1;
+    }
+    Some(Span { up, down })
+}
+
+/// How far the price in row e with the terms ys can be from the price in row
+/// r with the terms xs, in the states of row r.
+pub(crate) fn dearer(t: &Table, r: &Row, xs: &[Term], e: &Row, ys: &[Term]) -> Option<Span>
+    ensures sem {
+        (p : types.typed_gate-Span) → result ≡ some p →
+        (p.up < 2 ^ 51) × (p.down < 2 ^ 51) × ((s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+            specs.typed_price.cost ys.now e.now s + p.down ≤ specs.typed_price.cost xs.now r.now s + p.up)
+    }
+{
+    let Some(p) = span(t, r, xs, ys) else { return None };
+    Some(Span { up: p.up + e.g as u64, down: p.down + r.g as u64 })
+}
+
+// The numbers of table f of the weights.
+fn numbers(t: &Table, f: u32) -> Vec<u32>
+    ensures sem {
+        (v : ℕ) → v < 256 → get_or result v 0 ≡ specs.typed.weight t.now f v
+    }
+{
+    let mut out: Vec<u32> = Vec::with_capacity(256);
+    let mut v: u16 = 0;
+    while v < 256 {
+        out.push(typed_sum::weigh(t, f, v as u8));
+        v += 1;
+    }
+    out
+}
+
+// A sum, spelled as the price is.
+fn spelled(t: &Table, ls: &[Load]) -> Vec<Term>
+    ensures sem {
+        (s : specs.LState) → specs.typed_gate.Small s →
+        specs.typed_price.toll result s ≡ specs.typed.total t.now ls.now s
+    }
+{
+    let mut out: Vec<Term> = Vec::new();
+    let mut i: usize = 0;
+    while i < ls.len() {
+        out.push(Term { a: ls[i].a, f: numbers(t, ls[i].f) });
+        i += 1;
+    }
+    out
+}
+
+// Where xs are at most old, ys are at most new.
+fn held(t: &Table, r: &Row, xs: &[Term], old: u32, ys: &[Term], new: u32) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+        specs.typed_price.toll xs.now s ≤ old → specs.typed_price.toll ys.now s ≤ new
+    }
+{
+    let Some(p) = span(t, r, xs, ys) else { return false };
+    old as u64 + p.up <= new as u64 + p.down
+}
+
+// The limit old of row r keeps ys within new.
+fn follows(t: &Table, r: &Row, old: Cap, ys: &[Term], new: u32) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+        specs.typed.Capped t.now old s → specs.typed_price.toll ys.now s ≤ new
+    }
+{
+    let q = old.q as usize;
+    if q >= t.sums.len() { return false; }
+    let xs = spelled(t, &t.sums[q].terms);
+    held(t, r, &xs, old.most, ys, new)
+}
+
+// A limit in table u holds for every state of row r: because of what the
+// bytes can be, or because of one of the limits of the row.
+fn cap_ok(t: &Table, r: &Row, u: &Table, new: Cap) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+        specs.typed.Capped u.now new s
+    }
+{
+    let q = new.q as usize;
+    if q >= u.sums.len() { return false; }
+    let ys = spelled(u, &u.sums[q].terms);
+    let none: Vec<Term> = Vec::new();
+    if held(t, r, &none, 0, &ys, new.most) { return true; }
+    let mut i: usize = 0;
+    while i < r.caps.len() {
+        if follows(t, r, r.caps[i], &ys, new.most) { return true; }
+        i += 1;
+    }
+    false
+}
+
+fn caps_ok(t: &Table, r: &Row, u: &Table, cs: &[Cap], miss: &mut Miss) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+        specs.typed.Caps u.now cs.now s
+    }
+{
+    let mut i: usize = 0;
+    while i < cs.len() {
+        if !cap_ok(t, r, u, cs[i]) {
+            miss.note(Part::Limit, i as u16);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Every state that obeys table t and is in row r obeys table u and is in
+/// row e.
+pub(crate) fn crosses(t: &Table, r: &Row, u: &Table, e: &Row, miss: &mut Miss) -> bool
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys t.now r.now s →
+        specs.typed_gate.Obeys u.now e.now s
+    }
+{
+    if !e.st.non_ram_subsumes(&r.st) {
+        miss.note(Part::Machine, 0);
+        return false;
+    }
+    bytes_ok(t, r, u, e, miss) && sets_ok(t, r, u, &e.ones, miss) && pairs_ok(t, r, u, miss)
+        && twos_ok(t, r, u, e, miss) && caps_ok(t, r, u, &e.caps, miss)
+}

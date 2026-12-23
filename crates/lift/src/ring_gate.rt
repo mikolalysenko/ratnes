@@ -1,0 +1,301 @@
+//! Tables of a ring whose books are joined by gates. Each file of books is
+//! read, proved and let go by itself, and only the numbers of the rows that
+//! it served are kept. Once all rows are served, members of the table may go
+//! on through them. See specs/RingGate.antt.
+//!
+//! The steps are separate calls, as in ring.rt: read, serve for each file,
+//! then finish instead of ring::check_next.
+#![dialect(Rust)]
+
+use crate::abs_step::StepOut;
+use crate::batch::shelf;
+use crate::cert::CertError;
+use crate::cert_v3::{check_prefix_v3, checked_row, Location, Stage};
+use crate::pot::{ExecNodeV3, StepOutV3};
+use crate::ring::Open;
+use crate::routine;
+use crate::typed::{Row, Table};
+use crate::typed_book;
+use crate::typed_gate::{Gate, Miss, Part};
+use crate::typed_joint::{self, Aid};
+use crate::typed_serve::{self, Spot};
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
+/// Member number member goes on through the row of a gate with number row.
+#[derive(Copy, Clone)]
+pub struct Entrance {
+    pub(crate) member: u32,
+    pub(crate) row: u32,
+}
+
+/// The gates beside a table, and the members that go on through them.
+pub struct Gates {
+    pub(crate) gates: Vec<Gate>,
+    pub(crate) enters: Vec<Entrance>,
+}
+
+// "RLTG", and the number of the format.
+const MAGIC: u32 = 0x4754_4C52;
+const FORMAT: u32 = 1;
+
+// Each row is told by its changes from the one before it, as in a book.
+fn rows(b: &[u8], at: &mut usize) -> Vec<Row> {
+    let n = typed_book::word(b, at);
+    let mut out: Vec<Row> = Vec::new();
+    let mut last = typed_book::blank();
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let r = typed_book::row(b, at, &last, true);
+        last = r.st;
+        out.push(r);
+        i += 1;
+    }
+    out
+}
+
+fn gate(b: &[u8], at: &mut usize) -> Option<Gate> {
+    let Some(terms) = typed_joint::terms(b, at) else { return None };
+    let d = typed_book::word(b, at);
+    let low = typed_book::word(b, at) as u64;
+    let high = typed_book::word(b, at) as u64;
+    let table: Table = typed_book::table(b, at, true);
+    if !typed_joint::few_terms(&table) { return None; }
+    let rows = rows(b, at);
+    Some(Gate { table, terms, d, claim: high * 0x1_0000_0000 + low, rows })
+}
+
+fn entrances(b: &[u8], at: &mut usize) -> Option<Vec<Entrance>> {
+    let n = typed_book::word(b, at);
+    let mut out: Vec<Entrance> = Vec::new();
+    let mut i: u32 = 0;
+    while i < n && *at < b.len() {
+        let member = typed_book::word(b, at);
+        let row = typed_book::word(b, at);
+        out.push(Entrance { member, row });
+        i += 1;
+    }
+    if i < n { None } else { Some(out) }
+}
+
+/// The gates in the bytes. This proves nothing about them.
+pub fn read(b: &[u8]) -> Result<Gates, CertError> {
+    let mut at: usize = 0;
+    if typed_book::word(b, &mut at) != MAGIC { return Err(CertError::BadMagic); }
+    if typed_book::word(b, &mut at) != FORMAT { return Err(CertError::BadVersion); }
+    let n = typed_book::word(b, &mut at);
+    let mut gates: Vec<Gate> = Vec::new();
+    let mut i: u32 = 0;
+    while i < n && at < b.len() {
+        let Some(g) = gate(b, &mut at) else { return Err(CertError::BadBounds) };
+        gates.push(g);
+        i += 1;
+    }
+    let Some(enters) = entrances(b, &mut at) else { return Err(CertError::BadLength) };
+    if gates.len() != n as usize || at != b.len() { return Err(CertError::BadLength); }
+    Ok(Gates { gates, enters })
+}
+
+// The rows at which the contracts of a proved file start are served, those in
+// done too.
+fn serve_all(
+    prg: &[u8], d: &[u8], o: &Open, gs: &Gates, aid: &Aid, done: Vec<Spot>, miss: &mut Miss,
+) -> Option<Vec<Spot>>
+    requires decoded { specs.ring.Decoded d.now o.now }
+    requires sound { specs.typed_bond.Sound prg.now o.now.table.cert.goals aid.now }
+    requires before { specs.ring_gate.Marked prg.now d.now o.now gs.now.gates done }
+    ensures after {
+        (v : List types.typed_serve-Spot) → result ≡ some v →
+        specs.ring_gate.Marked prg.now d.now o.now gs.now.gates v
+    }
+{
+    let j = &aid.joint;
+    let f = &o.table;
+    let mut done = done;
+    let mut i: usize = 0;
+    while i < j.bonds.len() {
+        let b = &j.bonds[i];
+        miss.note(Part::Bond, 0);
+        miss.row = i;
+        let Some(at) = typed_serve::spot(b.member) else { return None };
+        miss.gate = at.gate;
+        miss.row = at.row;
+        if !typed_serve::serves(prg, &f.cert, &f.pots, d, f.off, f.count, &gs.gates, j, b, at, miss) {
+            return None;
+        }
+        done.push(at);
+        i += 1;
+    }
+    Some(done)
+}
+
+/// Prove the books in extra. The rows of gates at which their contracts start
+/// are served then, and join those in done.
+pub fn serve(
+    prg: &[u8], d: &[u8], o: &Open, gs: &Gates, extra: &[u8], done: Vec<Spot>,
+    side: &mut Option<usize>, miss: &mut Miss, log: &mut Location,
+) -> Result<Vec<Spot>, CertError>
+    requires decoded { specs.ring.Decoded d.now o.now }
+    requires before { specs.ring_gate.Marked prg.now d.now o.now gs.now.gates done }
+    ensures after {
+        (v : List types.typed_serve-Spot) → result ≡ Ok v →
+        specs.ring_gate.Marked prg.now d.now o.now gs.now.gates v
+    }
+{
+    let aid = shelf(prg, &o.table.cert.goals, extra, side, log)?;
+    let Some(v) = serve_all(prg, d, o, gs, &aid, done, miss) else { return Err(CertError::UncoveredSuccessor) };
+    miss.part = Part::None;
+    Ok(v)
+}
+
+fn has(done: &[Spot], q: usize, i: usize) -> bool
+    ensures sem { result ≡ true → specs.ring_gate.Has done.now q i }
+{
+    let mut k: usize = 0;
+    while k < done.len() {
+        if done[k].gate == q && done[k].row == i { return true; }
+        k += 1;
+    }
+    false
+}
+
+// Every row of g, which is gate number q, is in done.
+fn all_rows(g: &Gate, q: usize, done: &[Spot], miss: &mut Miss) -> bool
+    ensures sem {
+        result ≡ true → (i : ℕ) → i < length g.now.rows → specs.ring_gate.Has done.now q i
+    }
+{
+    let mut i: usize = 0;
+    while i < g.rows.len() {
+        if !has(done, q, i) {
+            miss.gate = q;
+            miss.row = i;
+            miss.note(Part::Unserved, 0);
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Every row of every gate is in done.
+fn complete(gates: &[Gate], done: &[Spot], miss: &mut Miss) -> bool
+    ensures sem { result ≡ true → specs.ring_gate.Complete gates.now done.now }
+{
+    let mut q: usize = 0;
+    while q < gates.len() {
+        if !all_rows(&gates[q], q, done, miss) { return false; }
+        q += 1;
+    }
+    true
+}
+
+// The number of the entrance for member i, or how many there are.
+fn entrance(gs: &Gates, i: usize) -> usize {
+    let mut k: usize = 0;
+    while k < gs.enters.len() {
+        if gs.enters[k].member as usize == i { return k; }
+        k += 1;
+    }
+    k
+}
+
+// Member i goes on through entrance number k.
+fn through(prg: &[u8], d: &[u8], o: &Open, gs: &Gates, i: usize, k: usize, miss: &mut Miss) -> bool
+    requires inside { k < length gs.now.enters }
+    requires decoded { specs.ring.Decoded d.now o.now }
+    requires served {
+        specs.typed_gate.AllServed prg.now (specs.ring.whole d.now o.now) o.now.table.pots gs.now.gates
+    }
+    ensures sem {
+        result ≡ true →
+        specs.routine.Passage prg.now (specs.ring.whole d.now o.now) o.now.table.pots i
+    }
+{
+    miss.exit = None;
+    miss.row = i;
+    miss.note(Part::Entrance, 0);
+    let Some(at) = typed_serve::spot(gs.enters[k].row) else { return false };
+    miss.gate = at.gate;
+    miss.row = at.row;
+    miss.note(Part::Number, 0);
+    if !typed_serve::exists(&gs.gates, at) { return false; }
+    let g = &gs.gates[at.gate];
+    let f = &o.table;
+    if !typed_serve::enters(prg, &f.cert, &f.pots, d, f.off, f.count, g, &g.rows[at.row], i, miss) {
+        return false;
+    }
+    miss.part = Part::None;
+    true
+}
+
+// The rows before the exits, as in check_prefix_v3, but some go on through a
+// gate.
+fn all_hold(
+    prg: &[u8], d: &[u8], o: &Open, contracts: bool, gs: &Gates, aid: &Aid,
+    miss: &mut Miss, log: &mut Location, hints: &[u8],
+) -> Result<(), CertError>
+    requires non_empty { 0 < length prg.now }
+    requires decoded { specs.ring.Decoded d.now o.now }
+    requires head { specs.batch.Piece prg.now (specs.ring.whole d.now o.now) o.now.table.pots 0 }
+    requires inside { o.now.end ≤ length o.now.table.cert.members }
+    requires served {
+        specs.typed_gate.AllServed prg.now (specs.ring.whole d.now o.now) o.now.table.pots gs.now.gates
+    }
+    requires sound { specs.typed_bond.Sound prg.now o.now.table.cert.goals aid.now }
+    ensures sem {
+        result ≡ Ok tt → (i : ℕ) → i < o.now.end →
+        specs.MemberOkV3 prg.now (specs.ring.whole d.now o.now) o.now.table.pots i
+    }
+{
+    let f = &o.table;
+    let mut raw_outs: Vec<StepOut> = Vec::new();
+    let mut outs: Vec<StepOutV3> = Vec::new();
+    let mut wl: Vec<ExecNodeV3> = Vec::new();
+    let mut cache: Vec<routine::Ticket> = Vec::new();
+    let mut i: usize = 0;
+    while i < o.end {
+        let k = entrance(gs, i);
+        if k < gs.enters.len() {
+            log.start(i, f.cert.members[i], Stage::Link);
+            if !through(prg, d, o, gs, i, k, miss) { return Err(CertError::BadInitMember); }
+        } else {
+            checked_row(
+                prg, &f.cert, &f.pots, d, f.off, f.count, i, contracts, aid,
+                &mut cache, &mut raw_outs, &mut outs, &mut wl, log, hints,
+            )?;
+        }
+        i += 1;
+    }
+    log.stage = Stage::None;
+    Ok(())
+}
+
+/// The rows of table k before its exits, like ring::check_next, when all rows
+/// of its gates are served. The books in extra are for the members that don't
+/// go on through a gate.
+pub fn finish(
+    prg: &[u8], ds: &[Vec<u8>], os: &[Open], k: usize, contracts: bool, extra: &[u8], gs: &Gates, done: &[Spot],
+    side: &mut Option<usize>, miss: &mut Miss, log: &mut Location, hints: &[u8],
+) -> Result<(), CertError>
+    requires decoded { specs.ring.DecodedTo ds.now os.now (length os.now) }
+    requires before { specs.ring.CheckedTo prg.now ds.now os.now k }
+    requires marked {
+        (d : List ℕ) (o : types.ring-Open) → specs.ring.At ds.now os.now k d o →
+        specs.ring_gate.Marked prg.now d o gs.now.gates done.now
+    }
+    ensures checked { result ≡ Ok tt → specs.ring.CheckedTo prg.now ds.now os.now (k + 1) }
+{
+    log.table = k;
+    if k >= os.len() || k >= ds.len() { return Err(CertError::BadCount); }
+    let o = &os[k];
+    if prg.is_empty() { return Err(CertError::EmptyPrg); }
+    if o.end > o.table.cert.members.len() { return Err(CertError::BadCount); }
+    if !complete(&gs.gates, done, miss) { return Err(CertError::UncoveredSuccessor); }
+    let book = shelf(prg, &o.table.cert.goals, extra, side, log)?;
+    check_prefix_v3(
+        prg, &o.table.cert, &o.table.pots, &ds[k], o.table.off, o.table.count, contracts, &book, 0, log, hints,
+    )?;
+    all_hold(prg, &ds[k], o, contracts, gs, &book, miss, log, hints)
+}
