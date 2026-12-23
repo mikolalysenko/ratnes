@@ -111,6 +111,38 @@ class ResetTests(unittest.TestCase):
             # The line falls in the first cycle of the frame.
             self.assertAlmostEqual(cycles, dots / 3, delta=2, msg=options)
 
+    def place_after_reset(self, path, *options, before=()):
+        """The PPU's line and dot after the CPU cycle in which the reset fell."""
+        out = self.pipe(path, [*before, "step_n 5 00 00", "step_cycles 100 00 00", "step_cycles 1 00 00 reset", "ppu"],
+                        *options)
+        place = [line.split() for line in out.split(b"\n") if line.startswith(b"ok ppu ")][-1]
+        return int(place[2]), int(place[3])
+
+    def test_dot_of_the_restart(self):
+        # /RST restarts the PPU's clock divider and the CPU's runs on, so the PPU can come out of a
+        # reset at each of the dots that begin in a CPU cycle, whichever it was before.
+        # https://www.nesdev.org/wiki/PPU_pinout
+        path = self.rom(nmi_count_rom())
+        for region, dots in (("ntsc", 3), ("pal", 4), ("dendy", 3)):
+            line, first = self.place_after_reset(path, "--region", region)
+            self.assertEqual(line, 0)
+            for offset in range(dots + 2):
+                want = (0, first + offset % dots)
+                for options in (("--reset-dot-offset", str(offset)), ("--power-on-dot-offset", str(offset)),
+                                ("--power-on-dot-offset", "1", "--reset-dot-offset", str(offset))):
+                    with self.subTest(region=region, options=options):
+                        self.assertEqual(self.place_after_reset(path, "--region", region, *options), want)
+        moved = {self.place_after_reset(path, "--reset-wiring", "ignored", "--reset-dot-offset", n) for n in "012"}
+        self.assertEqual(len(moved), 1)  # a reset that doesn't reach the PPU moves nothing
+
+    def test_state_keeps_the_dot_of_the_restart(self):
+        path = self.rom(nmi_count_rom())
+        state = os.path.join(self.dir.name, "dot.state")
+        self.pipe(path, [f"save {state}"], "--reset-dot-offset", "2")
+        self.assertEqual(self.place_after_reset(path, before=[f"load {state}"]),
+                         self.place_after_reset(path, "--reset-dot-offset", "2"))
+        self.assertNotEqual(self.place_after_reset(path, before=[f"load {state}"]), self.place_after_reset(path))
+
     def test_warm_up_starts_again_on_a_front_loader(self):
         # The PPU ignores the first write to $2000 after power-on, and after a reset if that
         # reaches it. One that has been running takes it.
@@ -171,6 +203,14 @@ class ResetTests(unittest.TestCase):
         bad = ratnes("pipe", path, "--reset-wiring", "ignored", "--record", os.path.join(self.dir.name, "r.rnm"))
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn(b"--record cannot be used with --reset-wiring ignored", bad.stderr)
+        for command in (("run", path, "--frames", "1"), ("pipe", path)):
+            for value in ("256", "-1", "x"):
+                bad = ratnes(*command, "--reset-dot-offset", value)
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn(b"--reset-dot-offset", bad.stderr)
+        bad = ratnes("pipe", path, "--reset-dot-offset", "1", "--record", os.path.join(self.dir.name, "r.rnm"))
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn(b"--record cannot be used with --reset-dot-offset", bad.stderr)
 
     def test_state_keeps_the_wiring(self):
         path = self.rom(nmi_count_rom())

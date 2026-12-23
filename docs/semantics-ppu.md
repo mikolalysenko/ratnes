@@ -239,7 +239,7 @@ about `crates/ppu` and supply the PPU's obligations for R1 (`ticks` and `nmi`):
       `suppress_vbl` is set, and clears `suppress_vbl`.
 18. **Reset by the console's wiring**
     (`ResetByWiring`):
-    with `reset_wired` (NES-001), `ppu_reset` restarts the beam at `(0, 0)`; preserves `region`,
+    with `reset_wired` (NES-001), `ppu_reset` restarts the beam at `(0, restart_dot)`; preserves `region`,
     `vblanks`, and `vblank`; clears `ctrl = 0`, `suppress_nmi = false`, `suppress_vbl = false`,
     and `odd_frame = false`; sets `warming_up = warmup_enabled`; and
     leaves `ppu_nmi = false`. Without it (Famicom, NES-101), `ppu_reset` changes nothing.
