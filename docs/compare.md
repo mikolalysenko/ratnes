@@ -45,6 +45,11 @@ Mesen 2.1.1):
   frame's last CPU cycle and after the one before it. Mesen samples at scanline 241 dot 0 and `Nes::run_frame` ends with
   the cycle that reaches dot 1, so a write in that cycle shows one frame earlier in ratnes's trace. With the
   second sample such frames count as equal, and every frame that still differs is a real difference.
+- **`tools/compare/console_replay.py`**: plays an `.r08` file, the input that replay devices feed to a real console's
+  controller ports. Such a file has a record for each frame in which the game reads the controllers, and none for a
+  frame in which it doesn't, so it stays in step only while ratnes needs a second frame just where the console did. A
+  run that reaches the game's ending this way agrees with a console on that over its whole length. No replay file is part
+  of the repository.
 
 Default tool locations come from environment variables (`RATNES_REF_MESEN`, `RATNES_REF_MAME`,
 `RATNES_GAMES_ZIPS`, `RATNES_GAMES_INDEX`, `RATNES_CORPUS`) with `~`-relative defaults.
