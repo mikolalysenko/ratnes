@@ -90,6 +90,24 @@ class ConsoleReplayTests(unittest.TestCase):
         # Two frames of three read, and some go by before the first.
         self.assertIn(result["frames"] - 30, range(COUNT * 3 // 2, COUNT * 3 // 2 + 6))
 
+    def test_the_phase_of_the_clocks_reaches_the_console(self):
+        dots = []
+        for dot_offset in (0, 1, 2):
+            start = os.path.join(os.path.dirname(self.rom), "start.rnm")
+            with open(start, "w", encoding="ascii") as f:
+                f.write(console_replay.start_state("fill:00", 0, 1, dot_offset))
+            pipe = console_replay.PipeDriver(RATNES, self.rom, start)
+            self.addCleanup(pipe.close)
+            pipe.cmd("step_cycles 10 00 00")
+            dots.append(int(pipe.cmd("ppu").split()[3]))
+        self.assertEqual([dot - dots[0] for dot in dots], [0, 1, 2])
+        self.assertIn("power-on.get-first 1\n", console_replay.start_state("fill:00", 0, 1, 0))
+        # Every phase plays all records.
+        for get_first in (0, 1):
+            result = console_replay.play(RATNES, self.rom, console_replay.records(self.data),
+                                         get_first=get_first, dot_offset=2)
+            self.assertEqual(result["played"], COUNT)
+
 
 if __name__ == "__main__":
     unittest.main()
