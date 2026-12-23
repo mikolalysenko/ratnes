@@ -85,7 +85,9 @@ static uint32_t blanks_by(uint64_t cycles) {
 static uint64_t blank_at(uint32_t n) { return FIRST_BLANK + ((uint64_t)(n - 1u) * (2u * FRAME_CYCLES - 1u) + 1u) / 2u; }
 
 /* Is sprite 0 drawn, as far as this model knows: rendering on, and the sprite on the screen? */
-static int sprite0(const BkState *s) { return (s->mask & 0x18u) == 0x18u && s->spr_y < 0xEFu; }
+static int sprite0(const BkRun *r, const BkState *s) {
+    return (s->mask & 0x18u) == 0x18u && s->spr_y < 0xEFu && s->spr_tile != r->miss_tile;
+}
 
 /* Advance the picture to the step's present cycle: later vertical blanks set the flag again. */
 static void picture(Ctx *c) {
@@ -93,7 +95,7 @@ static void picture(Ctx *c) {
     while (c->r->cycles >= (uint64_t)(c->blanks + 1u) * FRAME_CYCLES) {
         c->blanks++;
         c->s->vblank = 1;
-        c->s->hit = (uint8_t)sprite0(c->s);
+        c->s->hit = (uint8_t)sprite0(c->r, c->s);
         if (c->enabled && c->s->nmi_on && c->r->cut == BK_CUT_OWN && c->left < 0) c->left = 0;
     }
 }
@@ -113,7 +115,7 @@ static uint8_t status(Ctx *c) {
         /* Sprite 0's flag stays from its line in one frame to the end of the next vertical blank.
          * Its line is 21 + Y + row lines after the blank began, at 341/3 cycles a line. */
         uint64_t line = 21u + c->s->spr_y + c->r->hit_row;
-        if (t < VBLANK_CYCLES ? c->s->hit : (sprite0(c->s) && 3u * t >= 341u * line)) v |= 0x40u;
+        if (t < VBLANK_CYCLES ? c->s->hit : (sprite0(c->r, c->s) && 3u * t >= 341u * line)) v |= 0x40u;
     }
     c->s->vblank = 0;
     c->s->ppu_w = 0;
@@ -205,7 +207,7 @@ static void wr(Ctx *c, uint16_t a, uint8_t v) {
         } else if ((a & 7u) == 7u) s->ppu_v = (uint16_t)((s->ppu_v + (s->ppu_inc ? 32u : 1u)) & 0x3FFFu);
         return;
     }
-    if (a == 0x4014u) { s->spr_y = rd(c, (uint16_t)(v << 8)); r->cycles += 513u; return; } /* 513 or 514 */
+    if (a == 0x4014u) { s->spr_y = rd(c, (uint16_t)(v << 8)); s->spr_tile = rd(c, (uint16_t)(v << 8 | 1u)); r->cycles += 513u; return; } /* 513 or 514 */
     if (a == 0x4016u) {
         if ((v | s->strobe) & 1u) latch(c); /* the last level seen while the strobe is high */
         s->strobe = v & 1u;
@@ -371,6 +373,7 @@ void bk_run_default(BkRun *r) {
     r->max_instrs = 2000000u;
     r->min_s = 0xFF;
     r->cut = BK_CUT_OWN;
+    r->miss_tile = -1;
 }
 
 static uint16_t vector(const BkRom *rom, const BkState *s, uint16_t at) {
@@ -435,7 +438,7 @@ BkError bk_step(const BkRom *rom, BkRun *r, BkState *s, uint8_t pad1, uint8_t pa
     picture(&c);
     r->frames = c.blanks + 1u;
     s->vblank = 0;
-    s->hit = (uint8_t)sprite0(s);
+    s->hit = (uint8_t)sprite0(r, s);
     if (s->pc != s->idle_pc) { r->err_pc = s->pc; return BK_BAD_RETURN; }
     if (!s->nmi_on) return BK_NMI_OFF;
     return BK_OK;

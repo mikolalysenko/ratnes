@@ -48,7 +48,7 @@ typedef struct {
     uint8_t ppu_w, ppu_inc, ppu_buf; /* the $2005/$2006 toggle, bit 2 of $2000, $2007's buffer */
     uint16_t ppu_v;       /* the address in $2006 */
     uint8_t mask;         /* the last write to $2001 */
-    uint8_t spr_y;        /* sprite 0's Y at the last OAM DMA */
+    uint8_t spr_y, spr_tile; /* sprite 0's Y and tile at the last OAM DMA */
     uint8_t hit;          /* sprite 0's flag as the last frame left it */
     uint8_t m_shift, m_count, m_ctrl, m_chr0, m_chr1, m_prg; /* MMC1 */
     uint8_t idle_s;
@@ -69,7 +69,8 @@ typedef enum {
 #define BK_CUT_NEVER (-2)
 typedef struct {
     uint32_t max_instrs;    /* per step; 0: 2,000,000 */
-    uint32_t hit_row;       /* the first row of sprite 0 that has a dot in front of the background */
+    uint32_t hit_row;       /* the first row of sprite 0 with a dot over a dot of the background */
+    int miss_tile;          /* a tile with which sprite 0 is never hit, for example an empty one; -1: none */
     uint8_t allow_ram_code; /* 1: go on when the PC is below $2000 */
     /* Nested handlers. A game that switches NMI on some instructions before its RTI can get the next
      * NMI there, when the handler ran for almost exactly a frame. The step then ends early, inside the

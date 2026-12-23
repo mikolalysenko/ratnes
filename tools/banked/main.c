@@ -2,8 +2,9 @@
  * banked: runs a game on the machine of banked.h.
  *
  *   banked run ROM [--pads FILE] [--steps N] [--lag FILE] [--trace FILE] [--until ADDR=VAL[,ADDR=VAL..]]
- *              [--ram FILE] [--wram FILE] [--dump FILE] [--peek ADDR[,ADDR..]] [--log N] [--hit-row N]
+ *              [--ram FILE] [--wram FILE] [--dump FILE] [--peek ADDR[,ADDR..]] [--log N] [--hit-row N] [--miss-tile HEX]
  *              [--cover FILE] [--writers FILE] [--watch LO-HI] [--allow-ram-code]
+ *              [--save FILE] [--load FILE --first N] [--stop-frame N]
  *
  * FILE of --pads has one line for each console frame: two hexadecimal bytes, controller 1 and 2, with
  * A in bit 0, then B, Select, Start, Up, Down, Left, Right. Frame 0 is the first frame after power-on.
@@ -13,7 +14,9 @@
  * --trace FILE holds 2,048 bytes for each console frame (the CPU's RAM at the start of vertical blank);
  * every step is compared with it and the first difference is reported. The trace also decides how many
  * frames a step took, where the tool's own count is off by one or two; --write-lag FILE writes the
- * frames without a handler of their own, for later runs with --lag.
+ * frames without a handler of their own, for later runs with --lag. --show-late lists these steps.
+ * --save writes the tool's whole state after the last step (its own bytes, for the same build only) and
+ * --load goes on from there; --first then names the frame of the next step, which the tool prints.
  * Addresses are hexadecimal; $0000-$07FF and $6000-$7FFF can be named.
  */
 #include "banked.h"
@@ -166,6 +169,7 @@ int main(int argc, char **argv) {
     BkRun r;
     bk_run_default(&r);
     if ((o = opt(argc, argv, "--hit-row"))) r.hit_row = (uint32_t)strtoul(o, 0, 10);
+    if ((o = opt(argc, argv, "--miss-tile"))) r.miss_tile = (int)strtoul(o, 0, 16);
     r.allow_ram_code = (uint8_t)has(argc, argv, "--allow-ram-code");
     const char *cover = opt(argc, argv, "--cover"), *writers = opt(argc, argv, "--writers");
     if (cover) r.exec = calloc(BK_PHYS_SIZE, 4);
@@ -182,6 +186,13 @@ int main(int argc, char **argv) {
     printf("init: %s, %llu instructions, idle at %04X, s=%02X\n", bk_error(e), (unsigned long long)r.instrs, e ? r.err_pc : s.idle_pc, s.s);
     if (e) return 1;
     if (!frame) frame = r.frames + 1u;
+    if ((o = opt(argc, argv, "--load"))) {
+        uint8_t *b = slurp(o, &n);
+        if (n != sizeof s) { fprintf(stderr, "banked: --load needs a state of this build\n"); return 2; }
+        memcpy(&s, b, sizeof s);
+        free(b);
+    }
+    uint32_t stop = (o = opt(argc, argv, "--stop-frame")) ? (uint32_t)strtoul(o, 0, 10) : 0xFFFFFFFFu;
     printf("first step: frame %u (%llu cycles from power-on to the idle loop)\n", frame, (unsigned long long)r.cycles);
     unsigned long long instrs = 0, lags = 0, fixes = 0, cuts = 0;
     How how[8];
@@ -194,7 +205,7 @@ int main(int argc, char **argv) {
     uint8_t min_s = 0xFF;
     int rc = 0;
     /* frame = the console frame whose vertical blank starts the next step */
-    for (g_step = 1; g_step <= steps; g_step++) {
+    for (g_step = 1; g_step <= steps && frame < stop; g_step++) {
         g_frame = frame;
         int cut = BK_CUT_OWN;
         uint32_t forced = 0;
@@ -228,7 +239,13 @@ int main(int argc, char **argv) {
         uint32_t took = r.frames;
         if (r.was_cut) { cuts++; if (every) printf("nested: step %u was cut at %04X in frame %u\n", g_step, s.pc, frame); }
         if (!own_lag) { took = 1; while (frame + took < (1u << 20) && lag[frame + took]) took++; }
-        if (trace) { fixes += forced != took; took = forced; }
+        if (trace) {
+            if (forced != took) {
+                fixes++;
+                if (has(argc, argv, "--show-late")) printf("late: step %u frame %u took %u, own count %u with %llu cycles\n", g_step, frame, forced, took, (unsigned long long)r.cycles);
+            }
+            took = forced;
+        }
         for (uint32_t i = 1; i < took && lagf; i++) fprintf(lagf, "%u\n", frame + i);
         lags += took - 1;
         /* The RAM after this step is the console's at the end of the last frame that the step used. */
@@ -246,6 +263,7 @@ int main(int argc, char **argv) {
     if (trace) printf("the trace changed the length of %llu steps\n", fixes);
     if (lagf) fclose(lagf);
     if (npeek && !every) { for (unsigned i = 0; i < npeek; i++) printf(" %04X=%02X", peek[i], at(&s, peek[i])); printf("\n"); }
+    if ((o = opt(argc, argv, "--save"))) { FILE *f = fopen(o, "wb"); fwrite(&s, sizeof s, 1, f); fclose(f); printf("saved: the next step is at frame %u\n", frame); }
     if ((o = opt(argc, argv, "--dump"))) { FILE *f = fopen(o, "wb"); fwrite(s.ram, 1, BK_RAM, f); fwrite(s.wram, 1, BK_WRAM, f); fclose(f); }
     tables(&r, cover, writers);
     return rc;
