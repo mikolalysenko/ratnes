@@ -892,7 +892,7 @@ class HeaderTests(JointCase):
     def test_format(self):
         self.joint.terms = [rising(self.joint.cell, 1)]
         data = pack_joint(self.joint)
-        for number in (0, 3, 0x10002):
+        for number in (0, 4, 0x10002):
             with self.subTest(number=number):
                 bad = data[:4] + struct.pack("<I", number) + data[8:]
                 self.rejects(run_files(self.rom, self.cert, ("--joint", "f"), f=bad),

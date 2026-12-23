@@ -113,6 +113,7 @@ class Row:
     call: int = 0           # 1 + the number of the contract that it goes on through
     cuts: list = field(default_factory=list)
     strobe: int = TB_FALSE
+    caps: list = field(default_factory=list)    # only in files with sums: sum, limit
 
 
 @dataclass
@@ -158,8 +159,9 @@ def pack_twos(twos):
     return struct.pack("<H", len(twos)) + b"".join(struct.pack("<HHI", *f) for f in twos)
 
 
-def pack_row(r, before):
+def pack_row(r, before, summed=False):
     """before is the RAM of the row that this one is told from."""
+    caps = struct.pack("<H", len(r.caps)) + b"".join(struct.pack("<II", *k) for k in r.caps)
     changes = [(c, *r.ram.get(c, UNKNOWN)) for c in sorted(r.ram.keys() | before.keys())
                if r.ram.get(c, UNKNOWN) != before.get(c, UNKNOWN)]
     return b"".join([
@@ -168,7 +170,7 @@ def pack_row(r, before):
         struct.pack("<5B", r.enabled, r.vblank, r.pending, r.inhibit, r.strobe),
         struct.pack("<4BBI", *UNKNOWN, *UNKNOWN, TB_FALSE, r.wait),
         struct.pack("<H", len(changes)), *(struct.pack("<HBB", *c) for c in changes),
-        struct.pack("<I", r.g), pack_ones(r.ones), pack_twos(r.twos),
+        struct.pack("<I", r.g), pack_ones(r.ones), pack_twos(r.twos), caps if summed else b"",
     ])
 
 

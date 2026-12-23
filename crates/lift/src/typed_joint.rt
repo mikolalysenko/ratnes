@@ -35,11 +35,13 @@ pub struct Bond {
 
 /// The first book leads. The price of its rows is their own part and a sum
 /// over the bytes in terms, and it may rise by d for every frame. A short file
-/// has one byte, and its exits say nothing about it.
+/// has one byte, and its exits say nothing about it. In a summed one the rows
+/// have limits for sums.
 pub struct Joint {
     pub table: Table,
     pub terms: Vec<Term>,
     pub short: bool,
+    pub summed: bool,
     pub d: u32,
     pub sides: Vec<Side>,
     pub bonds: Vec<Bond>,
@@ -55,8 +57,10 @@ pub struct Aid {
 fn apart() -> Joint
     ensures none { length result.sides ≡ 0 }
 {
-    let table = Table { sets: Vec::new(), rels: Vec::new(), kinds: Vec::new(), pairs: Vec::new() };
-    Joint { table, terms: Vec::new(), short: false, d: 0, sides: Vec::new(), bonds: Vec::new() }
+    let table = typed_book::no_table();
+    Joint {
+        table, terms: Vec::new(), short: false, summed: false, d: 0, sides: Vec::new(), bonds: Vec::new(),
+    }
 }
 
 fn alone(book: Book) -> Aid
@@ -136,7 +140,7 @@ fn ties_owned(j: &Joint, log: &mut Location) -> bool
 // from the bytes, from place at onward.
 fn pacts_ok(
     prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, ys: &[Term], d: u32, ps: &[Pact],
-    bytes: &[u8], at: &mut usize, log: &mut Location,
+    summed: bool, bytes: &[u8], at: &mut usize, log: &mut Location,
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires goals { specs.GoalsValid gs.now }
@@ -147,7 +151,7 @@ fn pacts_ok(
 {
     let mut i: usize = 0;
     while i < ps.len() {
-        let l = typed_book::listing(bytes, at, &ps[i].entry.st);
+        let l = typed_book::listing(bytes, at, &ps[i].entry.st, summed);
         if !typed_side::pact_ok(prg, gs, t, o, lead, ys, d, ps, i, &l.rows, &l.ways) {
             let (j, why, m) = typed_side::fault(prg, gs, t, o, lead, ys, d, ps, i, &l.rows, &l.ways);
             if j < l.rows.len() { log.at(j, &l.rows[j].st); }
@@ -171,7 +175,7 @@ fn side_ok(
     ensures sem { result ≡ true → specs.typed_bond.SideOk prg.now gs.now j.now k }
 {
     let h = &j.sides[k];
-    pacts_ok(prg, gs, &j.table, &h.own, k == 0, &j.terms, j.d, &h.pacts, bytes, at, log)
+    pacts_ok(prg, gs, &j.table, &h.own, k == 0, &j.terms, j.d, &h.pacts, j.summed, bytes, at, log)
 }
 
 fn sides_ok(
@@ -338,28 +342,33 @@ pub(crate) fn pass_ok(
     bond_ok(prg, c, pots, raw, off, count, &e.joint, i, bond_of(&e.joint, i), log)
 }
 
-// "RLTJ", and the numbers of the formats: one byte in the price, or a list.
+// "RLTJ", and the numbers of the formats: one byte in the price, or a list, or
+// also sums with limits.
 const MAGIC: u32 = 0x4A54_4C52;
 const SHORT: u32 = 1;
 const LONG: u32 = 2;
+const SUMMED: u32 = 3;
 
 // How many bytes a price may have.
 const TERMS: u16 = 8;
 
-fn side(b: &[u8], at: &mut usize, pairs: usize) -> Side {
+// How many a sum may have.
+const PARTS: usize = 16;
+
+fn side(b: &[u8], at: &mut usize, pairs: usize, summed: bool) -> Side {
     let cells = typed_book::flags(b, at, 256);
     let more = if pairs % 8 == 0 { 0 } else { 1 };
     let ties = typed_book::flags(b, at, pairs / 8 + more);
-    let pacts = typed_book::pacts(b, at, true);
+    let pacts = typed_book::pacts(b, at, true, summed);
     Side { own: Own { cells, ties }, pacts }
 }
 
-fn sides(b: &[u8], at: &mut usize, pairs: usize) -> Vec<Side> {
+fn sides(b: &[u8], at: &mut usize, pairs: usize, summed: bool) -> Vec<Side> {
     let n = typed_book::half(b, at);
     let mut out: Vec<Side> = Vec::new();
     let mut i: u16 = 0;
     while i < n && *at < b.len() {
-        out.push(side(b, at, pairs));
+        out.push(side(b, at, pairs, summed));
         i += 1;
     }
     out
@@ -406,14 +415,26 @@ fn itself(a: u16) -> Vec<Term> {
     out
 }
 
-fn read(b: &[u8], at: &mut usize, short: bool) -> Option<Joint> {
+fn few_terms(t: &Table) -> bool {
+    let mut i: usize = 0;
+    while i < t.sums.len() {
+        if t.sums[i].terms.len() > PARTS { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn read(b: &[u8], at: &mut usize, format: u32) -> Option<Joint> {
+    let short = format == SHORT;
+    let summed = format == SUMMED;
     let found = if short { Some(itself(typed_book::half(b, at))) } else { terms(b, at) };
     let Some(terms) = found else { return None };
     let d = typed_book::word(b, at);
-    let table = typed_book::table(b, at);
-    let sides = sides(b, at, table.pairs.len());
+    let table = typed_book::table(b, at, summed);
+    if !few_terms(&table) { return None; }
+    let sides = sides(b, at, table.pairs.len(), summed);
     let bonds = bonds(b, at, sides.len());
-    Some(Joint { table, terms, short, d, sides, bonds })
+    Some(Joint { table, terms, short, summed, d, sides, bonds })
 }
 
 /// The book or the books in the bytes, once everything in them is checked.
@@ -430,8 +451,8 @@ pub(crate) fn load(prg: &[u8], gs: &[GoalRec], b: &[u8], log: &mut Location) -> 
     if prg.is_empty() { return Err(CertError::EmptyPrg); }
     if !typed_book::goals_ok(gs) { return Err(CertError::BadBounds); }
     let format = typed_book::word(b, &mut at);
-    if format != SHORT && format != LONG { return Err(CertError::BadVersion); }
-    let Some(joint) = read(b, &mut at, format == SHORT) else { return Err(CertError::BadBounds) };
+    if format != SHORT && format != LONG && format != SUMMED { return Err(CertError::BadVersion); }
+    let Some(joint) = read(b, &mut at, format) else { return Err(CertError::BadBounds) };
     if !joint_ok(prg, gs, &joint, b, at, log) { return Err(CertError::UncoveredSuccessor); }
     Ok(Aid { book: typed_pass::none(), joint })
 }
