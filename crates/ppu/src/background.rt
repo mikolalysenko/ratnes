@@ -8,6 +8,7 @@
 
 use cart::Cart;
 
+use super::registers;
 use super::timing;
 use super::Ppu;
 
@@ -28,6 +29,9 @@ pub struct BgState {
     /// Whether rendering was on in the dot before this one: the horizontal copy of dot 257 is
     /// decided then.
     pub was_on: bool,
+    /// A second access to `$2007` that began in the CPU cycle after another one, while that one is
+    /// still under way: its wait, as in `Ppu::ppudata_read_pending`, or 0.
+    pub next_access: u8,
     ghost latch_at_ok: { latch_at < 4 },
 }
 
@@ -46,6 +50,7 @@ impl BgState {
             shift_at_hi: 0,
             early: false,
             was_on: false,
+            next_access: 0,
         }
     }
 }
@@ -109,7 +114,7 @@ pub fn bus_ale(ppu: &mut Ppu, addr: u16, cart: &mut Cart)
 {
     let a = addr & 0x3FFF;
     if ppu.ppudata_read_pending == 1 {
-        ppu.ppudata_read_pending = 0;
+        step_access(ppu);
         let conflict_addr = (a & 0x3F00) | (ppu.bus_data as u16);
         ppu.addr_latch = ppu.bus_data;
         cart.ppu_addr(conflict_addr);
@@ -120,20 +125,67 @@ pub fn bus_ale(ppu: &mut Ppu, addr: u16, cart: &mut Cart)
         timing::increment_y(ppu);
         return;
     }
-    if ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH {
-        // Deferred $2007 write increment completes without asserting RD
-        // (no ALE+RD latch conflict and no read_buffer fill).
-        // https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
-        ppu.ppudata_read_pending = 0;
-        timing::increment_x(ppu);
-        timing::increment_y(ppu);
-    } else if ppu.ppudata_read_pending > 1 {
-        // Advance the $2007 access state machine; if both ALE lines assert,
-        // the render cadence takes priority.
-        ppu.ppudata_read_pending -= 1;
-    }
     ppu.addr_latch = (a & 0xFF) as u8;
     cart.ppu_addr(a);
+    if ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH {
+        store_low_address(ppu, a, cart);
+    } else {
+        // Advance the $2007 access state machine; if both ALE lines assert,
+        // the render cadence takes priority.
+        step_access(ppu);
+    }
+}
+
+/// `bus_ale` for the address of a nametable byte. If a `$2007` write lands in the same dot, its
+/// byte is on the pins instead of the low half of the address, so the octal latch takes the byte
+/// as the address, and it is stored there. Read from the 2C02's netlist in all four positions of
+/// the clocks (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/PPU_rendering#Rendering_with_PPUDATA_accesses
+/// https://www.nesdev.org/wiki/PPU_pinout
+pub fn names_ale(ppu: &mut Ppu, cart: &mut Cart)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+    ensures sem { (ppu.new, cart.new) ≡ specs.bg_names_ale ppu.old cart.old }
+{
+    let a = nt_addr(ppu.v);
+    if ppu.ppudata_read_pending != super::PPUDATA_WRITE_FINISH {
+        bus_ale(ppu, a, cart);
+        return;
+    }
+    let at = (a & 0x3F00) | (ppu.io_latch as u16);
+    ppu.addr_latch = ppu.io_latch;
+    cart.ppu_addr(at);
+    store_low_address(ppu, at, cart);
+}
+
+/// The end of a `$2007` write in a dot in which the PPU renders. The PPU does not put the CPU's
+/// byte on its bus against its own address: what is stored is the low half of the address `at`
+/// that the PPU fetches from. The latch that held the CPU's byte is tied to the address outputs
+/// meanwhile and takes that value too. (It may change once more in the instant in which the two
+/// part and `v` steps; that is a race and is not modelled.)
+/// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+fn store_low_address(ppu: &mut Ppu, at: u16, cart: &mut Cart)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+    ensures sem { (ppu.new, cart.new) ≡ specs.bg_store_low_address ppu.old at cart.old }
+{
+    step_access(ppu);
+    let byte = (at & 0xFF) as u8;
+    ppu.bus_data = byte;
+    registers::refresh_latch(ppu, byte, 0xFF);
+    cart.ppu_write(at, byte, &mut ppu.ciram);
+    timing::increment_x(ppu);
+    timing::increment_y(ppu);
 }
 
 /// Reads from the PPU bus using the current upper 6 address bits from `addr`
@@ -154,21 +206,87 @@ pub fn bus_read(ppu: &mut Ppu, addr: u16, cart: &mut Cart) -> u8
     ensures sem { (ppu.new, cart.new, result) ≡ specs.bg_bus_read ppu.old addr cart.old }
 {
     let eff_addr = (addr & 0x3F00) | (ppu.addr_latch as u16);
-    let val = cart.ppu_read(eff_addr, &ppu.ciram);
+    let writes = ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH;
+    if writes {
+        store_low_address(ppu, eff_addr, cart);
+    }
+    let mut val = cart.ppu_read(eff_addr, &ppu.ciram);
+    if raises_ale(ppu) {
+        val = cart.ppu_read((addr & 0x3F00) | (val as u16), &ppu.ciram);
+    }
     ppu.bus_data = val;
+    if writes {
+        return val;
+    }
     if ppu.ppudata_read_pending == 1 {
-        ppu.ppudata_read_pending = 0;
         ppu.read_buffer = val;
         timing::increment_x(ppu);
         timing::increment_y(ppu);
-    } else if ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH {
-        ppu.ppudata_read_pending = 0;
-        timing::increment_x(ppu);
-        timing::increment_y(ppu);
-    } else if ppu.ppudata_read_pending > 1 {
+    }
+    step_access(ppu);
+    val
+}
+
+/// Whether an access to `$2007` puts out its own address in this dot, two before the one in which it
+/// ends. In a dot in which the PPU also reads, the octal latch is then open while a byte comes in
+/// and takes the byte as the low half of the address, so the byte at that address follows.
+/// https://www.nesdev.org/wiki/PPU_pinout
+fn raises_ale(ppu: &Ppu) -> bool
+    ensures sem { result ≡ specs.bg_raises_ale ppu.now }
+{
+    let wait = ppu.ppudata_read_pending;
+    let next = ppu.bg.next_access;
+    wait == 3
+        || wait == super::PPUDATA_WRITE_FINISH + 2
+        || (wait == 2 && next > 0 && next <= super::PPUDATA_READ_MAX)
+}
+
+/// Whether an access to `$2007` ends in this dot and steps `v`.
+pub fn access_lands(ppu: &Ppu) -> bool
+    ensures sem { result ≡ specs.access_lands ppu.now }
+{
+    ppu.ppudata_read_pending == 1 || ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH
+}
+
+/// Counts one dot of the accesses to `$2007` that are under way. When the first of two ends, the
+/// second takes its place.
+/// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+pub fn step_access(ppu: &mut Ppu)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.bg_step_access ppu.old }
+{
+    if ppu.bg.next_access > 0 {
+        ppu.bg.next_access -= 1;
+    }
+    if access_lands(ppu) {
+        ppu.ppudata_read_pending = ppu.bg.next_access;
+        ppu.bg.next_access = 0;
+    } else if ppu.ppudata_read_pending > 0 {
         ppu.ppudata_read_pending -= 1;
     }
-    val
+}
+
+/// `bus_read` for a nametable byte, for which the latch of the CPU's byte is not tied to the
+/// address (see `store_low_address`).
+pub fn names_read(ppu: &mut Ppu, cart: &mut Cart) -> u8
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+    ensures sem { (ppu.new, cart.new, result) ≡ specs.bg_names_read ppu.old cart.old }
+{
+    let held = ppu.io_latch;
+    let read = bus_read(ppu, nt_addr(ppu.v), cart);
+    ppu.io_latch = held;
+    read
 }
 
 /// Whether rendering goes off in the first half of the dot that runs now. The step of `v` in that
@@ -220,10 +338,10 @@ pub fn fetch_step(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
 {
     match dot & 7 {
         1 => {
-            bus_ale(ppu, nt_addr(ppu.v), cart);
+            names_ale(ppu, cart);
         }
         2 => {
-            ppu.bg.latch_nt = bus_read(ppu, nt_addr(ppu.v), cart);
+            ppu.bg.latch_nt = names_read(ppu, cart);
         }
         3 => {
             bus_ale(ppu, at_addr(ppu.v), cart);
@@ -249,8 +367,7 @@ pub fn fetch_step(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
             // If a deferred $2007 access completes on this dot, bus_read already
             // incremented coarse X and Y; do not double-increment coarse X.
             // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
-            let r7_inc = ppu.ppudata_read_pending == 1
-                || ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH;
+            let r7_inc = access_lands(ppu);
             let addr = pt_addr(ppu).wrapping_add(8) & 0x3FFF;
             ppu.bg.latch_hi = bus_read(ppu, addr, cart);
             load_shifters(ppu);
@@ -262,8 +379,9 @@ pub fn fetch_step(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
     }
 }
 
-/// Runs the two unused nametable fetches at dots 337..=340.
-/// Hardware performs the same NT read into the nametable tile latch.
+/// Runs the two unused nametable fetches at dots 337..=340. The first loads the nametable tile
+/// latch as in any tile; the second falls on the dot that would load the attribute latch, and its
+/// byte is dropped.
 /// https://www.nesdev.org/wiki/PPU_rendering
 pub fn unused_nt_fetch(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
     ensures keeps_pos {
@@ -275,11 +393,36 @@ pub fn unused_nt_fetch(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
     ensures sem { (ppu.new, cart.new) ≡ specs.bg_unused_nt_fetch ppu.old dot cart.old }
 {
-    let addr = nt_addr(ppu.v);
     if dot & 1 == 1 {
-        bus_ale(ppu, addr, cart);
-    } else {
-        ppu.bg.latch_nt = bus_read(ppu, addr, cart);
+        names_ale(ppu, cart);
+        return;
+    }
+    let read = names_read(ppu, cart);
+    if dot == 338 {
+        ppu.bg.latch_nt = read;
+    }
+}
+
+/// Dot 0 of a rendered line. The PPU puts the address of the low pattern byte of the tile that the
+/// unused nametable fetches named on its bus, and reads nothing.
+/// Where a `$2007` read comes in the next dot, memory answers it first with the byte at this
+/// address, which is then on the pins as the low half of the next one (see `bus_ale`).
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
+pub fn idle_ale(ppu: &mut Ppu, cart: &mut Cart)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+    ensures sem { (ppu.new, cart.new) ≡ specs.bg_idle_ale ppu.old cart.old }
+{
+    let addr = pt_addr(ppu);
+    let read_follows = ppu.ppudata_read_pending == 2;
+    bus_ale(ppu, addr, cart);
+    if read_follows {
+        ppu.bus_data = cart.ppu_read(addr, &ppu.ciram);
     }
 }
 

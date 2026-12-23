@@ -50,7 +50,7 @@ pub const PPUDATA_READ_MAX: u8 = 6;
 pub const PPUDATA_WRITE_FINISH: u8 = PPUDATA_READ_MAX + 1;
 
 /// Maximum valid value of `ppudata_read_pending` (`0` = idle, `1..=6` = read,
-/// `7..=12` = write increment).
+/// `7..=12` = write).
 pub const PPUDATA_PENDING_MAX: u8 = PPUDATA_READ_MAX * 2;
 
 /// Cooldown in dots after a non-rendering $2007 read during which a second
@@ -63,6 +63,11 @@ pub const PPUDATA_PENDING_MAX: u8 = PPUDATA_READ_MAX * 2;
 /// `DMA + $2007 Write`, and `APU Register Activation`. Exact cooldown depends
 /// on CPU-PPU clock alignment.
 pub const PPUDATA_READ_COOLDOWN_DOTS: u8 = 6;
+
+/// `ppudata_read_cooldown` after a read that was lost (`7..=12`), and after a write that followed
+/// another access in the cycle before (`13..=18`). Each counts down six dots.
+pub const PPUDATA_LOST_COOLDOWN: u8 = PPUDATA_READ_COOLDOWN_DOTS * 2;
+pub const PPUDATA_WRITE_COOLDOWN: u8 = PPUDATA_READ_COOLDOWN_DOTS * 3;
 
 /// The longest wait in `mask_delay`: a write to `$2001` turns rendering on or off from the first
 /// dot that begins after M2 has fallen (`registers::Moment`). That is two dots after the write in
@@ -209,7 +214,7 @@ pub struct Ppu {
     ghost mask_delay_ok: { mask_delay ≤ 2 },
     ghost v_copy_delay_ok: { v_copy_delay ≤ 3 },
     ghost ppudata_read_pending_ok: { ppudata_read_pending ≤ 12 },
-    ghost ppudata_read_cooldown_ok: { ppudata_read_cooldown ≤ 6 },
+    ghost ppudata_read_cooldown_ok: { ppudata_read_cooldown ≤ 18 },
     ghost out_pipe_ok: { (get_or out_pipe 0 0 ≤ 511) × (get_or out_pipe 1 0 ≤ 511) },
 }
 
@@ -400,8 +405,11 @@ impl Ppu {
 
         registers::tick_decay(self);
 
-        if self.ppudata_read_cooldown > 0 {
-            self.ppudata_read_cooldown -= 1;
+        let wait = self.ppudata_read_cooldown;
+        if wait == PPUDATA_READ_COOLDOWN_DOTS + 1 || wait == PPUDATA_LOST_COOLDOWN + 1 {
+            self.ppudata_read_cooldown = 0;
+        } else if wait > 0 {
+            self.ppudata_read_cooldown = wait - 1;
         }
 
         if self.sprite0_hit_pending {
@@ -423,8 +431,11 @@ impl Ppu {
         if lands && (dot & 1) == 0 {
             registers::land_address(self, dot);
         }
-        let access = self.ppudata_read_pending == 1 || self.ppudata_read_pending == PPUDATA_WRITE_FINISH;
+        let access = background::access_lands(self);
 
+        if self.ppudata_read_pending > 0 && !timing::is_rendering(self) {
+            registers::finish_access(self, cart);
+        }
         let shown = self.spr.oam_read_latch;
         let addr = self.oam_addr;
         let ptr = self.spr.oam2_addr;
@@ -574,22 +585,6 @@ impl Ppu {
                 self.v = self.t;
                 self.v_copy_delay = 0;
             }
-            if self.ppudata_read_pending > 0 {
-                // UNPINNED: neither https://www.nesdev.org/wiki/PPU_registers#PPUDATA nor
-                // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes pins the
-                // exact dot-level behaviour when rendering disables mid-`$2007`-access.
-                // Flushing the pending access here preserves `out_pipe` and
-                // `ppudata_read_cooldown` (nothing in NESdev supports clearing either).
-                if self.ppudata_read_pending <= PPUDATA_READ_MAX {
-                    let addr = self.v & 0x3FFF;
-                    let val = cart.ppu_read(addr, &self.ciram);
-                    self.read_buffer = val;
-                    self.bus_data = val;
-                }
-                self.ppudata_read_pending = 0;
-                timing::increment_x(self);
-                timing::increment_y(self);
-            }
             // When rendering is disabled, the PPU drives the low 14 bits of `v`
             // (including $3F00-$3FFF, so A12 goes directly to the cartridge)
             // without pulsing ALE (so the external 74LS373 `addr_latch` holds).
@@ -688,22 +683,8 @@ impl Ppu {
                 // half of the 2nd unused nametable fetch here.
                 // https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
                 background::unused_nt_fetch(self, 340, cart);
-            } else if self.ppudata_read_pending > 0 {
-                if self.ppudata_read_pending == 1 {
-                    self.ppudata_read_pending = 0;
-                    let addr = self.v & 0x3FFF;
-                    let val = cart.ppu_read(addr, &self.ciram);
-                    self.read_buffer = val;
-                    self.bus_data = val;
-                    timing::increment_x(self);
-                    timing::increment_y(self);
-                } else if self.ppudata_read_pending == PPUDATA_WRITE_FINISH {
-                    self.ppudata_read_pending = 0;
-                    timing::increment_x(self);
-                    timing::increment_y(self);
-                } else {
-                    self.ppudata_read_pending -= 1;
-                }
+            } else {
+                background::idle_ale(self, cart);
             }
         }
 
@@ -715,8 +696,7 @@ impl Ppu {
                 sprites::apply_counting_reset(self);
             }
             if rendering {
-                let r7_inc = self.ppudata_read_pending == 1
-                    || self.ppudata_read_pending == PPUDATA_WRITE_FINISH;
+                let r7_inc = background::access_lands(self);
                 background::shift(self);
                 background::fetch_step(self, dot, cart);
                 if dot <= 64 {
@@ -773,23 +753,7 @@ impl Ppu {
             if self.oam_prerender_copy {
                 sprites::copy_row(self, self.oam_addr >> 3, self.spr.oam2_addr);
             }
-            if self.ppudata_read_pending > 0 {
-                if self.ppudata_read_pending == 1 {
-                    self.ppudata_read_pending = 0;
-                    let addr = self.v & 0x3FFF;
-                    let val = cart.ppu_read(addr, &self.ciram);
-                    self.read_buffer = val;
-                    self.bus_data = val;
-                    timing::increment_x(self);
-                    timing::increment_y(self);
-                } else if self.ppudata_read_pending == PPUDATA_WRITE_FINISH {
-                    self.ppudata_read_pending = 0;
-                    timing::increment_x(self);
-                    timing::increment_y(self);
-                } else {
-                    self.ppudata_read_pending -= 1;
-                }
-            }
+            background::idle_ale(self, cart);
         }
     }
 
@@ -850,8 +814,7 @@ impl Ppu {
         self.tick_pre_render_d0(dot, cart);
 
         if dot >= 1 && dot <= 256 {
-            let r7_inc = self.ppudata_read_pending == 1
-                || self.ppudata_read_pending == PPUDATA_WRITE_FINISH;
+            let r7_inc = background::access_lands(self);
             background::shift(self);
             background::fetch_step(self, dot, cart);
             sprites::pre_render_step(self, dot);
