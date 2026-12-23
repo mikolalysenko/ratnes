@@ -57,6 +57,14 @@ typedef struct {
     uint8_t enabled;  /* 1 once this step has switched NMI on */
     uint8_t fresh;    /* 1 during the instruction that did so */
     int left;         /* instructions until the step is cut, or -1 */
+#ifdef BK_TRANSLATED  /* trans.inc */
+    const uint8_t *map[8], *low, *prg; /* memory by pages of 8 KiB, the bank at $8000, all of PRG ROM */
+    const uint16_t *index[8];          /* the blocks that begin there */
+    uint16_t pc;
+    uint8_t sp, lowest, vf, pid;
+    uint8_t ready, hand, off;          /* set up; leave after this instruction; no more in this step */
+    BkError err;
+#endif
 } Ctx;
 
 static uint32_t prg_offset(const BkRom *rom, const BkState *s, uint16_t addr) {
@@ -370,6 +378,9 @@ static int one(Ctx *c, BkError *err) {
 }
 
 #include "fast.inc"
+#ifdef BK_TRANSLATED
+#include "trans.inc"
+#endif
 
 void bk_run_default(BkRun *r) {
     memset(r, 0, sizeof *r);
@@ -426,7 +437,12 @@ BkError bk_step(const BkRom *rom, BkRun *r, BkState *s, uint8_t pad1, uint8_t pa
     int plain = !r->plain_loop && !r->exec && !r->wr_n && !r->watch && !r->allow_ram_code && r->cut < 0;
     for (;;) {
         if (plain && !c.enabled) {
-            int end = fast(&c, &err);
+            int end = 0;
+#ifdef BK_TRANSLATED
+            if (!c.off) end = translated(&c, &err);
+            if (c.off && !c.enabled && !end && !err)
+#endif
+            end = fast(&c, &err);
             if (err) return err;
             if (end) break;
         }

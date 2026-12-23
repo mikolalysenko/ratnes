@@ -55,7 +55,16 @@ cases of 500 steps each, from all 32 levels, with random input on both controlle
 started from states that no run contains. All 1,500,000 steps agree, except for one byte of the
 stack where that program writes 0 instead of the processor status.
 
-The tool runs about 150,000 Zelda steps a second on one core of an M-series Mac.
+The tool runs about 100,000 Zelda steps a second on one core of an M-series Mac, and more than four
+times as many with the game's program translated:
+
+- `tools/banked/translate.py` turns the parts of a program that a run has used into C, one function for
+  each block of instructions, with the bank as part of a block's place. `make CODE=FILE.inc` builds the
+  tools with it. The output is made from the game, so it stays out of this repository.
+- Nothing depends on that list being complete or right: at a place without a translation the
+  interpreter goes on, and code in cartridge RAM is compared with the translated copy at every step.
+- The Zelda run above gives the same 2,048 bytes after every step that way too. The test does the
+  same with small programs, among them one that changes its own code in cartridge RAM.
 
 ## A published run that depends on the clock phase
 
@@ -90,6 +99,17 @@ they know nothing about a game.
 - `layers` runs the whole game, objects included, from a saved state. It goes step by step, keeps
   one state for each value of the player's bytes, and uses that table to drop what comes too late.
   What it finds is replayed from the start. What it doesn't find proves nothing.
+
+Some lessons from using them on room after room:
+
+- A table without the game's objects is no lower bound. An enemy's hit pushes the player four pixels a
+  step, where walking makes one and a half: some hits are worth their price.
+- The time of arrival decides what the enemies do. So a search has to start from many arrival times at
+  once and must not take two of them for the same (`--apart`), even where the player stands alike.
+- It pays to allow little lost time first and more only if nothing is found. The search then covers all
+  states within that limit, instead of guessing which ones to keep.
+- What a fight costs only a game's own rules can estimate. They come from a file that `layers` is built
+  with (`-DGAME`), and that is not part of this repository.
 
 The first stretches tried are at the start of movie 3232. Replayed from power-on, `ratnes` enters the
 third dungeon at frame 1,455, and the movie at 1,465. In the model the lead is still 9 frames when the

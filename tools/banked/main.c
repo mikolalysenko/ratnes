@@ -263,6 +263,9 @@ int main(int argc, char **argv) {
         if (ok) { printf("reached at step %u, frame %u\n", g_step, frame - 1); break; }
     }
     printf("end: step %u, frame %u, lag frames %llu, nested handlers %llu, instructions %llu, cycles %llu, lowest s %02X\n", g_step > steps ? steps : g_step, frame - 1, lags, cuts, instrs, cycles, min_s);
+#ifdef BK_TRANSLATED
+    printf("translated code: %llu of these instructions\n", (unsigned long long)r.in_blocks);
+#endif
     if (trace) printf("the trace changed the length of %llu steps\n", fixes);
     if (lagf) fclose(lagf);
     if (npeek && !every) { for (unsigned i = 0; i < npeek; i++) printf(" %04X=%02X", peek[i], at(&s, peek[i])); printf("\n"); }
