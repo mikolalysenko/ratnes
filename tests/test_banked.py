@@ -127,6 +127,33 @@ def every_opcode(seed):
     return image([b"\x60"], {0xC000: reset, 0xD000: nmi, 0xFE00: b"\x60"}, nmi=0xD000)
 
 
+def page_branches():
+    """Every branch across the end of a page, forwards and backwards, taken and not; $7E counts the
+    branches not taken: 16 a step."""
+    at, code = 0xD000, bytearray([0xA9, 0x00, 0x8D, 0x00, 0x20])
+
+    def jump_to(addr):
+        code.extend([0x4C, addr & 0xFF, addr >> 8])
+        code.extend(bytes(addr - at - len(code)))
+
+    for op in (0x10, 0x30, 0x50, 0x70, 0x90, 0xB0, 0xD0, 0xF0):
+        for flags in (0x04, 0xC7):                     # N, V, C, Z all clear, all set
+            page = (at + len(code) + 11 + 0xFF) & 0xFF00  # room for a JMP and the 8 bytes before it
+            jump_to(page - 0x08)                       # LDA #; PHA; PLP; branch at FC over INC $7E
+            code.extend([0xA9, flags, 0x48, 0x28, op, 0x02, 0xE6, 0x7E])
+            on = page + 0x104
+            jump_to(page + 0xF3)
+            code.extend([0xA9, flags, 0x48, 0x28, 0x4C, 0x00, (page >> 8) + 1])
+            code.extend([0x4C, on & 0xFF, on >> 8, 0, 0, 0])  # at FA: the target
+            code.extend([op, 0xF8, 0xE6, 0x7E])        # at 00: back to FA, or on to INC $7E
+    code.extend([0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40])
+    assert len(code) < 0x2F00
+    reset = START + bytes([0xA9, 0x80, 0x8D, 0x00, 0x20])
+    idle = 0xC000 + len(reset)
+    reset += bytes([0x4C, idle & 0xFF, idle >> 8])
+    return image([b"\x60"], {0xC000: reset, 0xD000: bytes(code)}, nmi=0xD000)
+
+
 def rooms_game():
     """$10 = the player's place 0-5, $11 = the room, $12 = steps left of the change to the next room.
     Right moves one place a step; the sixth place is the next room. Between places 3 and 4 is a gate
@@ -223,7 +250,7 @@ class Banked(unittest.TestCase):
         import random
         rnd = random.Random(7)
         pads = self.path("rnd.txt", b"".join(b"%02x %02x\n" % (rnd.randrange(256), rnd.randrange(256)) for _ in range(400)))
-        games = [("a.nes", bank_game()), ("b.nes", nesting_game(29700))]
+        games = [("a.nes", bank_game()), ("b.nes", nesting_game(29700)), ("pages.nes", page_branches())]
         games += [("op%d.nes" % seed, every_opcode(seed)) for seed in range(8)]
         for name, rom in games:
             path, seen = self.path(name, rom), []
@@ -234,6 +261,11 @@ class Banked(unittest.TestCase):
                 with open(state, "rb") as f:
                     seen.append((out, f.read()))
             self.assertEqual(seen[0], seen[1], name)
+
+    def test_branches_across_a_page(self):
+        rc, out = self.run_tool(self.path("pages.nes", page_branches()), "--steps", "5", "--peek", "7E")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("007E=50", out)                      # 16 not taken in each of 5 steps
 
     def other_tool(self, name, *args):
         r = subprocess.run([os.path.join(self.dir.name, name), *args], capture_output=True, text=True, timeout=120)

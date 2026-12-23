@@ -63,11 +63,16 @@ TASVideos movie 3232 completes Zelda in the emulator it was made for. On `ratnes
 for 55,009 frames and then loses the game. In that frame the DMA of the sample channel hits two
 reads of the controller. The game reads the controller until two passes agree, so it reads again,
 overruns the frame, and every later input arrives one step early. Mesen 2.1.1 loses the same run
-in the same room. Both were tried at one power-on clock phase only, so this does not show that every
-console loses it.
+in the same room.
 
-One input frame inserted at that point repairs it: `ratnes` then reaches the ending. This was
-tested with the Collector's Edition image, not with the one that the movie names.
+That was the default power-on clock phase. `ratnes` has six on NTSC (`--power-on-get-first` 0 or 1,
+`--power-on-dot-offset` 0 to 2), and the movie doesn't reach the ending at any of them. At one of the
+other five it gets as far as level 9. Where the other five first go wrong has not been looked at. All
+six runs start with RAM filled with zeros; other contents, and Mesen at other phases, were not tried.
+
+One input frame inserted at that point repairs the run at the default phase: `ratnes` then reaches the
+ending. All of this was tested with the Collector's Edition image, not with the one that the movie
+names.
 
 ## Looking for a faster run
 
