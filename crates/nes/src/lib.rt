@@ -447,16 +447,19 @@ impl Nes {
         let owner = self.dma.step(pins.write, self.apu.odd_cycle);
 
         // 2-4. The access, with the PPU run up to it and then to the cycle's end.
-        let at = access_at(timing, owner, pins.write, pins.addr);
+        let blank = self.ppu.blank_line();
+        let at = access_at(timing, owner, pins.write, pins.addr, blank);
         let status_read = is_ppu_status_read(self.region, owner, pins.write, pins.addr);
         self.run_ppu(at, out);
         let mut data = self.perform_bus_access(owner, pins.addr, pins.data, input, lines);
         // The CPU samples the lines that the PPU and the cartridge drive
         // before the cycle's last master clocks: see `Timing::lines_at`.
-        self.run_ppu(timing.lines_at, out);
-        // On a $2002 read, the 2C02 latches VBL when M2 rises (`read_at`),
-        // while sprite 0 hit and sprite overflow are unlatched and reflect
-        // their state as M2 falls late in the cycle (`lines_at`).
+        let ends = self.ppu.vblank_ends_next();
+        let sample = lines_moment(timing, status_read, ends, at);
+        self.run_ppu(sample, out);
+        // On a $2002 read, the 2C02 freezes VBL when M2 rises (`access_at`),
+        // while sprite 0 hit and sprite overflow stay unlatched and reflect
+        // their state as the CPU takes the byte (`lines_at`).
         // https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
         if status_read {
             data = self.refresh_status_sprites(owner, data, lines.ppu);
@@ -664,8 +667,9 @@ impl Nes {
         }
     }
 
-    /// Re-samples unlatched sprite 0 hit and sprite overflow flags at M2
-    /// falling edge (end of cycle) for a $2002 read started at `read_at`. A 2C05 (`ppu`, see
+    /// Re-samples the unlatched sprite 0 hit and sprite overflow flags of a $2002 read as the CPU
+    /// takes the byte. The hit is set in the middle of a dot and every flag is cleared at a dot's
+    /// start, so a hit from a dot that began after the read did comes too late. A 2C05 (`ppu`, see
     /// `Wires::ppu`) also drives its identifier, and with that all eight bits.
     /// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
     fn refresh_status_sprites(&mut self, owner: BusOwner, data: u8, ppu: u8) -> u8
@@ -683,9 +687,9 @@ impl Nes {
         }
         ensures sem { (self.new, result) ≡ specs.refresh_status ppu self.old owner «data» }
     {
-        let mut spr_bits = 0u8;
-        if self.ppu.sprite0_hit { spr_bits |= 0x40; }
-        if self.ppu.sprite_overflow { spr_bits |= 0x20; }
+        let hit = if self.ppu.sprite0_hit { data & 0x40 } else { 0 };
+        let overflow = if self.ppu.sprite_overflow { 0x20 } else { 0 };
+        let spr_bits = hit | overflow;
         let updated = with_identifier(ppu, (data & !0x60) | spr_bits);
         self.bus = with_identifier(ppu, (self.bus & !0x60) | spr_bits);
         self.ppu.io_latch = with_identifier(ppu, (self.ppu.io_latch & !0x60) | spr_bits);
@@ -1058,27 +1062,61 @@ fn is_pal_region(region: Region) -> bool
 /// a byte from the new bank is the one after `lines_at`. The chips' own registers come earlier: what
 /// their effects wait for is in `clock::moment`. UNPINNED: no test program looks at the dot.
 /// The PPU's registers but for the two data ports follow the bus from M2's rise on, so a write to
-/// them comes as early as a read (docs/semantics-ppu.md).
+/// them comes as soon as the CPU's byte is there (docs/semantics-ppu.md).
 /// https://www.nesdev.org/wiki/Cartridge_connector
 /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR
-fn access_at(timing: Timing, owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> u64
+fn access_at(timing: Timing, owner: BusOwner, cpu_write: bool, cpu_addr: u16, blank: bool) -> u64
     ensures small { result ≤ timing.cpu_div }
-    ensures sem { result ≡ specs.access_at timing owner cpu_write cpu_addr }
+    ensures sem { result ≡ specs.access_at timing owner cpu_write cpu_addr blank }
 {
     match owner {
         BusOwner::Cpu => {
             if !cpu_write {
-                timing.read_at
+                read_moment(timing, cpu_addr, blank)
             } else if cpu_addr >= 0x4020 {
                 timing.lines_at
             } else if early_register(cpu_addr) {
-                timing.read_at
+                timing.byte_at
             } else {
                 timing.write_at
             }
         }
         BusOwner::OamWrite(_) => timing.write_at,
-        _ => timing.read_at,
+        BusOwner::HaltRepeat => read_moment(timing, cpu_addr, blank),
+        BusOwner::OamRead(addr) => read_moment(timing, addr, blank),
+        BusOwner::DmcRead(addr) => read_moment(timing, addr, blank),
+    }
+}
+
+/// When a read happens. The vertical blank flag goes through a buffer in the PPU that freezes as M2
+/// rises, so a read of `$2002` in a line without a picture (`blank`) comes two master clocks into
+/// the cycle. AccuracyCoin's tests of both ends of vertical blank fail with 3 or more in one position
+/// of an NTSC console's clocks. In the picture's lines the read comes with all others: there it is
+/// sprite 0's hit that matters. UNPINNED on PAL, where 2 to 4 pass, and on Dendy.
+/// https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+fn read_moment(timing: Timing, addr: u16, blank: bool) -> u64
+    ensures small { result ≤ timing.cpu_div }
+    ensures sem { result ≡ specs.read_moment timing addr blank }
+{
+    if blank && addr >= 0x2000 && addr < 0x4000 && addr & 7 == 2 {
+        2
+    } else {
+        timing.read_at
+    }
+}
+
+/// When the CPU samples its lines. A dot that begins at that very moment is seen if it raises the
+/// PPU's NMI and not if it ends it (`ends`): the last enabling of NMI that still gives one, and the
+/// first that does not, are both in AccuracyCoin. A read of `$2002` has cleared the flag by then.
+/// https://www.nesdev.org/wiki/CPU_interrupts
+fn lines_moment(timing: Timing, status_read: bool, ends: bool, at: u64) -> u64
+    ensures small { result ≤ timing.cpu_div }
+    ensures sem { result ≡ specs.lines_moment timing status_read ends at }
+{
+    if ends && !status_read && at < timing.lines_at {
+        timing.lines_at - 1
+    } else {
+        timing.lines_at
     }
 }
 

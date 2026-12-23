@@ -27,10 +27,14 @@ pub struct Moment {
     pub starts: u8,
     /// Dots that still reach their middle before M2 falls.
     pub middles: u8,
+    /// Dots that still begin before the CPU has taken a byte that it reads.
+    pub missed: u8,
     /// Whether the PPU had a row of OAM open when M2 rose, and when the CPU's byte then replaced
     /// what was on the data bus before.
     pub open_at_rise: bool,
     pub open_at_value: bool,
+    /// Whether M2 falls at a time when a switch of rendering turns the PPU to another row of OAM.
+    pub row_turns: bool,
 
     ghost starts_ok: { starts ≤ 2 },
     ghost middles_ok: { middles ≤ 2 },
@@ -40,7 +44,7 @@ pub struct Moment {
 pub fn some_moment() -> Moment
     ensures sem { result ≡ specs.some_moment }
 {
-    Moment { starts: 2, middles: 2, open_at_rise: false, open_at_value: false }
+    Moment { starts: 2, middles: 2, missed: 1, open_at_rise: false, open_at_value: false, row_turns: false }
 }
 
 /// Advances the per-bit I/O latch decay timers by one dot.
@@ -108,10 +112,10 @@ pub fn read(ppu: &mut Ppu, reg: u16, moment: Moment, cart: &mut Cart) -> u8
     ensures sem { (ppu.new, cart.new, result) ≡ specs.reg_read ppu.old reg moment cart.old }
 {
     match reg & 7 {
-        2 => read_status(ppu),
+        2 => read_status(ppu, moment),
         4 => {
             if ppu.memories_readable {
-                read_oam_data(ppu, moment)
+                read_oam_data(ppu)
             } else {
                 ppu.io_latch
             }
@@ -194,6 +198,7 @@ pub fn write_with_bus(
             ppu.pixel.mask = seen(data, prev_bus, moment);
             ppu.out_wait = mask_wait(moment);
             ppu.bg.early = moment.starts > moment.middles;
+            ppu.spr.row_turns = moment.row_turns;
             let want_active = (data & 0x18) != 0;
             if want_active != ppu.rendering_active || ppu.mask_delay > 0 {
                 ppu.mask_next_active = want_active;
@@ -310,7 +315,7 @@ fn spoil_rows(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     }
 }
 
-fn read_status(ppu: &mut Ppu) -> u8
+fn read_status(ppu: &mut Ppu, moment: Moment) -> u8
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
         × (ppu.new.scanline ≡ ppu.old.scanline)
@@ -319,7 +324,7 @@ fn read_status(ppu: &mut Ppu) -> u8
     }
     ensures clears_vbl { ppu.new.vblank ≡ false }
     ensures clears_w { ppu.new.w ≡ false }
-    ensures sem { (ppu.new, result) ≡ specs.reg_read_status ppu.old }
+    ensures sem { (ppu.new, result) ≡ specs.reg_read_status ppu.old moment }
 {
     let t = timing::region_timing(ppu.region);
 
@@ -327,9 +332,9 @@ fn read_status(ppu: &mut Ppu) -> u8
     // Reading $2002 right as VBL is set suppresses the flag and/or NMI.
     // Suppression exists on NTSC, PAL, and Dendy; exact window width is UNPINNED on PAL/Dendy.
     if t.vblank_suppress_enabled && ppu.scanline == t.vblank_start_line {
-        if ppu.dot == 1 {
-            // One dot before (241, 1) sets VBL: prevents the tick from setting it
-            // and suppresses NMI, while still returning the flag's prior value.
+        if (ppu.dot == 1 && moment.missed > 0) || (ppu.dot == 0 && moment.missed > 1) {
+            // (241, 1) comes before the read is over: prevents the tick from setting
+            // VBL and suppresses NMI, while still returning the flag's prior value.
             ppu.suppress_vbl = true;
             ppu.suppress_nmi = true;
         } else if ppu.dot == 2 || ppu.dot == 3 {
@@ -350,52 +355,25 @@ fn read_status(ppu: &mut Ppu) -> u8
     status
 }
 
-/// The byte that the PPU drives while it renders, which a read of `$2004` returns. The CPU takes the
-/// bus when M2 falls, and the chip shows there what it drove in the last dot that has ended by then.
-/// In three positions of the clocks two more dots begin before that, and it is the first of them,
-/// `ppu.dot`, which has not run yet. In the fourth only one does (`moment.starts`), so it is the dot
-/// that has just run, and `oam_read_latch` is what it drove.
-///
-/// Nothing is evaluated on the pre-render line (`pre`), but the chip addresses secondary OAM all
-/// along it, and drives $FF in the dots of the clear without writing anything. Both are read from
-/// the 2C02's netlist (docs/semantics-ppu.md).
+/// A read of `$2004`. While the PPU renders it returns the byte that the sprite unit drives, and the
+/// last dot that began before the read has left that in `oam_read_latch`. On a console the byte takes
+/// so long to the CPU that the dots which still begin before M2 falls come too late: with the dot
+/// after, which a simulation without delays shows, AccuracyCoin's "$2004 Stress Test" fails.
 /// https://www.nesdev.org/wiki/PPU_registers#OAMDATA
 /// https://www.nesdev.org/wiki/PPU_sprite_evaluation
-/// https://www.nesdev.org/wiki/Visual_2C02
-fn rendering_byte(ppu: &Ppu, moment: Moment, pre: bool) -> u8
-    ensures sem { result ≡ specs.reg_rendering_byte ppu.now moment pre }
-{
-    let ran = moment.starts < 2 && ppu.dot > 0;
-    let dot = if ran { ppu.dot - 1 } else { ppu.dot };
-    let secondary = ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize];
-    if dot == 0 || ran {
-        ppu.spr.oam_read_latch
-    } else if dot <= 64 {
-        0xFF
-    } else if pre || dot > 256 {
-        secondary
-    } else if dot & 1 == 1 {
-        super::sprites::primary_byte(ppu, ppu.oam_addr)
-    } else if ppu.spr.eval_end || ppu.spr.oam2_overflow {
-        secondary
-    } else {
-        ppu.spr.oam_read_latch
-    }
-}
-
-fn read_oam_data(ppu: &mut Ppu, moment: Moment) -> u8
+fn read_oam_data(ppu: &mut Ppu) -> u8
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
         × (ppu.new.scanline ≡ ppu.old.scanline)
         × (ppu.new.dot ≡ ppu.old.dot)
         × (ppu.new.vblanks ≡ ppu.old.vblanks)
     }
-    ensures sem { (ppu.new, result) ≡ specs.reg_read_oam_data ppu.old moment }
+    ensures sem { (ppu.new, result) ≡ specs.reg_read_oam_data ppu.old }
 {
     let t = timing::region_timing(ppu.region);
     let pre = ppu.scanline == t.pre_render_line;
     let val = if (ppu.scanline < t.visible_lines || pre) && ppu.rendering_enabled() {
-        rendering_byte(ppu, moment, pre)
+        ppu.spr.oam_read_latch
     } else {
         // UNPINNED: exact byte returned by $2004 during PAL 2C07 forced OAM refresh
         // (scanlines 265..=310) is not documented on https://www.nesdev.org/wiki/PPU_OAM.

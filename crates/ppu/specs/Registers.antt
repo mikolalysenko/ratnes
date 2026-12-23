@@ -24,13 +24,22 @@ pub from Rattle.ppu.specs.Latch use decay_steps, refresh_age_steps, reg_refresh_
 
 -- The moment that stands for an access whose place in the CPU's cycle is not given.
 abbrev pub some_moment : Moment
-some_moment = record { starts = 2; middles = 2; open_at_rise = false; open_at_value = false }
+some_moment = record {
+  starts = 2; middles = 2; missed = 1; open_at_rise = false; open_at_value = false; row_turns = false
+}
 
 -- Helper: true when `scanline` is visible (0..239) or pre-render.
 abbrev pub in_render_line : Ppu → Bool
 in_render_line ppu =
   let t = region_timing ppu.region in
   ltb ppu.scanline t.visible_lines || eqb ppu.scanline t.pre_render_line
+
+-- Whether the dot that sets the vertical blank flag, dot 1 of its line, still begins before the CPU
+-- has taken the byte that it reads now. The read then keeps the flag from being set.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+abbrev pub reg_misses_set : Ppu → Moment → Bool
+reg_misses_set ppu moment =
+  (eqb ppu.dot 1 && ltb 0 moment.missed) || (eqb ppu.dot 0 && ltb 1 moment.missed)
 
 -- Reads PPUSTATUS ($2002): returns VBL (bit 7), sprite 0 hit (bit 6), sprite
 -- overflow (bit 5), and open-bus bits 4..0; clears VBL and write toggle `w`;
@@ -39,11 +48,11 @@ in_render_line ppu =
 -- true if set e.g. at power-on), clears `vblank`, and suppresses the tick's set.
 -- https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
 -- https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
-abbrev pub reg_read_status : Ppu → (Ppu × ℕ)
-reg_read_status ppu =
+abbrev pub reg_read_status : Ppu → Moment → (Ppu × ℕ)
+reg_read_status ppu moment =
   let t = region_timing ppu.region in
   let suppress_window = t.vblank_suppress_enabled && eqb ppu.scanline t.vblank_start_line in
-  let at_dot1 = suppress_window && eqb ppu.dot 1 in
+  let at_dot1 = suppress_window && reg_misses_set ppu moment in
   let at_dot23 = suppress_window && (eqb ppu.dot 2 || eqb ppu.dot 3) in
   let ppu1 = cond at_dot1
     (record ppu { suppress_vbl = true; suppress_nmi = true })
@@ -55,34 +64,14 @@ reg_read_status ppu =
   let ppu2 = record ppu1 { vblank = false; w = false } in
   (reg_refresh_latch ppu2 status 224, status)
 
--- The byte that the PPU drives while it renders, which a read of `$2004` returns: what it drove in
--- the last dot that has ended when M2 falls. That is `ppu.dot`, which has not run yet, or in one
--- position of the clocks the dot that has just run (`oam_read_latch`).
--- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
--- https://www.nesdev.org/wiki/PPU_sprite_evaluation
-abbrev pub reg_rendering_byte : Ppu → Moment → Bool → ℕ
-reg_rendering_byte ppu moment pre =
-  let ran = ltb moment.starts 2 && ltb 0 ppu.dot in
-  let dot = cond ran (ppu.dot - 1) ppu.dot in
-  let secondary = get_or ppu.spr.secondary_oam (bit_and ppu.spr.oam2_addr 31) 0 in
-  cond (eqb dot 0 || ran)
-    ppu.spr.oam_read_latch
-    (cond (leb dot 64)
-      255
-      (cond (pre || ltb 256 dot)
-        secondary
-        (cond (eqb (bit_and dot 1) 1)
-          (spr_primary_byte ppu ppu.oam_addr)
-          (cond (ppu.spr.eval_end || ppu.spr.oam2_overflow) secondary ppu.spr.oam_read_latch))))
-
 -- Reads OAMDATA ($2004): what the PPU drives while it renders, and otherwise the byte at OAMADDR.
 -- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
-abbrev pub reg_read_oam_data : Ppu → Moment → (Ppu × ℕ)
-reg_read_oam_data ppu moment =
+abbrev pub reg_read_oam_data : Ppu → (Ppu × ℕ)
+reg_read_oam_data ppu =
   let t = region_timing ppu.region in
   let pre = eqb ppu.scanline t.pre_render_line in
   let val = cond ((ltb ppu.scanline t.visible_lines || pre) && ppu.rendering_active)
-    (reg_rendering_byte ppu moment pre)
+    ppu.spr.oam_read_latch
     (spr_primary_byte ppu ppu.oam_addr) in
   (reg_refresh_latch ppu val 255, val)
 
@@ -170,6 +159,7 @@ reg_write_mask ppu byte before moment =
        pixel = record ppu.pixel { mask = reg_seen byte before moment };
        out_wait = mask_wait moment;
        bg = record ppu.bg { early = ltb moment.middles moment.starts };
+       spr = record ppu.spr { row_turns = moment.row_turns };
        mask_next_active = cond switches want ppu.mask_next_active;
        mask_delay = cond switches (mask_wait moment) ppu.mask_delay;
      })
@@ -477,9 +467,9 @@ abbrev pub reg_read : Ppu → ℕ → Moment → Cart → (Ppu × Cart × ℕ)
 reg_read ppu reg moment c =
   let r = bit_and reg 7 in
   cond (eqb r 2)
-    (let res = reg_read_status ppu in (res.0, c, res.1))
+    (let res = reg_read_status ppu moment in (res.0, c, res.1))
   (cond (eqb r 4 && ppu.memories_readable)
-    (let res = reg_read_oam_data ppu moment in (res.0, c, res.1))
+    (let res = reg_read_oam_data ppu in (res.0, c, res.1))
   (cond (eqb r 7)
     (reg_read_data ppu moment c)
     (ppu, c, ppu.io_latch)))
