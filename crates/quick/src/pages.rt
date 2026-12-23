@@ -1,0 +1,91 @@
+//! The page tables that `cpu::block` reads memory through.
+#![dialect(Rust)]
+
+use cart::{Board, Cart};
+use cpu::block::{Map, NONE};
+
+/// Memories of the cartridge's sizes whose bytes tell where they lie: `low`
+/// has a byte's page, `high` the rest of its page and which memory it is in.
+pub struct Pages {
+    pub map: Map,
+    prg_low: Vec<u8>,
+    prg_high: Vec<u8>,
+    ram_low: Vec<u8>,
+    ram_high: Vec<u8>,
+}
+
+fn tags(len: usize, high: bool, mark: u8) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    let mut at: usize = 0;
+    while at < len {
+        out.push(if high { (((at >> 20) & 0x7F) as u8) << 1 | mark } else { ((at >> 12) & 0xFF) as u8 });
+        at += 1;
+    }
+    out
+}
+
+impl Pages {
+    pub fn new(cart: &Cart) -> Pages {
+        Pages {
+            map: Map { prg: [NONE; 8], wram: [NONE; 2], wram_writes: false, irq: false },
+            prg_low: tags(cart.rom.prg.len(), false, 0),
+            prg_high: tags(cart.rom.prg.len(), true, 0),
+            ram_low: tags(cart.prg_ram.len(), false, 0),
+            ram_high: tags(cart.prg_ram.len(), true, 1),
+        }
+    }
+
+    /// Reads the cartridge's banks again.
+    pub fn refresh(&mut self, cart: &Cart) {
+        if !steady_reads(cart) {
+            return;
+        }
+        let whole = cart.rom.prg.len() & 0xFFF == 0;
+        let mut i: usize = 0;
+        while i < 8 {
+            self.map.prg[i] = if whole { self.page(cart, 0x8000 + ((i as u16) << 12), 0) } else { NONE };
+            i += 1;
+        }
+        let whole_ram = cart.prg_ram.len() & 0xFFF == 0;
+        self.map.wram[0] = if whole_ram { self.page(cart, 0x6000, 1) } else { NONE };
+        self.map.wram[1] = if whole_ram { self.page(cart, 0x7000, 1) } else { NONE };
+        self.map.wram_writes = takes_writes(cart);
+    }
+
+    fn page(&self, cart: &Cart, addr: u16, mark: u8) -> u32 {
+        let high = match cart::pages::read_with(cart, &self.prg_high, &self.ram_high, addr) {
+            Some(byte) => byte,
+            None => return NONE,
+        };
+        if high & 1 != mark {
+            return NONE;
+        }
+        match cart::pages::read_with(cart, &self.prg_low, &self.ram_low, addr) {
+            Some(low) => ((high as u32 >> 1) << 20) | ((low as u32) << 12),
+            None => NONE,
+        }
+    }
+}
+
+/// Whether reads at 0x6000 and up depend only on the banks and change nothing.
+fn steady_reads(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Nrom | Board::Mmc1(_) | Board::Uxrom(_) | Board::Cnrom(_) | Board::Mmc3(_) | Board::Axrom(_)
+        | Board::Bnrom(_) | Board::Nina001(_) | Board::Gxrom(_) | Board::ColorDreams(_) | Board::Cprom(_)
+        | Board::Camerica(_) | Board::Vrc24(_) | Board::Fme7(_) | Board::Mmc24(_) | Board::Action53(_)
+        | Board::Irem78(_) | Board::Txsrom(_) | Board::Unrom180(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether cartridge RAM takes writes with no other effect.
+fn takes_writes(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Nrom | Board::Uxrom(_) | Board::Cnrom(_) | Board::Axrom(_) | Board::Gxrom(_) => true,
+        Board::Mmc3(b) => b.prg_ram_enable && !b.prg_ram_write_protect && (match b.revision {
+            cart::Mmc3Revision::Mmc6 => false,
+            _ => true,
+        }),
+        _ => false,
+    }
+}

@@ -1,0 +1,102 @@
+//! How long nothing but the processor can matter.
+#![dialect(Rust)]
+
+use cart::{Board, Cart};
+use nes::Nes;
+use nes::clock;
+
+/// The most cycles that a block may ask for.
+const FOREVER: u32 = 100_000;
+
+/// A number of cycles for which the interrupt lines keep their levels, no
+/// DMA starts and no frame ends, whatever the processor does to plain memory.
+pub fn cycles(nes: &Nes) -> u32 {
+    if !dma_idle(nes) {
+        return 0;
+    }
+    let beam = beam_cycles(nes);
+    let sound = sound_cycles(nes);
+    let board = board_cycles(nes);
+    let least = if beam < sound { beam } else { sound };
+    if least < board { least } else { board }
+}
+
+fn dma_idle(nes: &Nes) -> bool {
+    let idle = match nes.dma.dmc_phase {
+        nes::dma::DmcPhase::Idle => true,
+        _ => false,
+    };
+    idle && !nes.dma.oam_pending && !nes.dma.oam_active && nes.dma.dmc_enable_delay == 0
+        && nes.dma.dmc_disable_delay == 0 && nes.dma.dmc_after_load == 0
+}
+
+/// Until the picture chip sets or clears its vertical blank flag.
+fn beam_cycles(nes: &Nes) -> u32 {
+    let t = ppu::timing::region_timing(nes.region);
+    let timing = clock::timing(nes.region);
+    let line = t.dots_per_line as u32;
+    let total = line * t.lines_per_frame as u32;
+    let at = nes.ppu.scanline as u32 * line + nes.ppu.dot as u32;
+    let set = t.vblank_start_line as u32 * line + 1;
+    let clear = t.pre_render_line as u32 * line + 1;
+    // One dot less past the frame's end, which may skip one.
+    let dots = if at <= set {
+        set - at
+    } else if at <= clear {
+        clear - at
+    } else {
+        total - at + set - 1
+    };
+    ((dots as u64 * timing.ppu_div) / timing.cpu_div).saturating_sub(2) as u32
+}
+
+/// Until the sound chip changes its interrupt line or asks for a sample.
+fn sound_cycles(nes: &Nes) -> u32 {
+    let f = &nes.apu.frame;
+    let mut left: u32 = FOREVER;
+    if f.irq_clear_pending {
+        return 0;
+    }
+    if !f.irq_inhibit {
+        // The flag goes up near the end of a four-step sequence, and a write
+        // may restart it.
+        let end: u32 = if f.pal { 33252 } else { 29828 };
+        let now = f.cycle;
+        left = if now < end { end - now - 1 } else { 0 };
+        if f.pending_mode.is_some() {
+            left = if left < f.pending_delay as u32 { left } else { f.pending_delay as u32 };
+        }
+    } else if f.irq_flag {
+        return 0;
+    }
+    let d = &nes.apu.dmc;
+    if d.sample_buffer.is_none() {
+        if d.bytes_remaining > 0 { return 0; }
+    } else if d.bytes_remaining > 0 {
+        let bits = if d.bits_remaining == 0 { 1 } else { d.bits_remaining as u32 };
+        let until = d.timer_counter as u32 + (bits - 1) * d.rate_value() as u32;
+        if until < left { left = until; }
+    }
+    left
+}
+
+/// Until the cartridge may change its interrupt line.
+fn board_cycles(nes: &Nes) -> u32 {
+    match &nes.cart.board {
+        Board::Nrom | Board::Mmc1(_) | Board::Uxrom(_) | Board::Cnrom(_) | Board::Axrom(_)
+        | Board::Bnrom(_) | Board::Nina001(_) | Board::Gxrom(_) | Board::ColorDreams(_) | Board::Cprom(_)
+        | Board::Camerica(_) | Board::Mmc24(_) | Board::Action53(_)
+        | Board::Irem78(_) | Board::Unrom180(_) => FOREVER,
+        Board::Mmc3(b) => mmc3_cycles(nes, b),
+        _ => 0,
+    }
+}
+
+/// A count needs four cycles with A12 low before it.
+fn mmc3_cycles(nes: &Nes, b: &cart::board::mmc3::Mmc3) -> u32 {
+    if !b.irq_enabled || b.irq_pending {
+        return FOREVER;
+    }
+    let clocks = if b.irq_counter == 0 || b.irq_reload { b.irq_latch as u32 } else { b.irq_counter as u32 - 1 };
+    clocks * 4
+}

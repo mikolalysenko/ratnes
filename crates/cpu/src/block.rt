@@ -1,0 +1,567 @@
+//! Runs whole instructions while nothing but the processor can matter.
+//!
+//! [`run`] does what [`crate::Cpu::clock`] does cycle by cycle, for as long
+//! as every access hits work RAM, program ROM or plain cartridge RAM. It
+//! stops in front of the first cycle whose access somebody else sees, with
+//! the processor in the state it has at that cycle, so the caller can go on
+//! with `pins` and `clock`.
+#![dialect(Rust)]
+
+use crate::block_ops::{branches, implied, load, modify, stored};
+use crate::decode;
+use crate::{Cpu, Phase};
+
+/// A page that `run` may not touch.
+pub const NONE: u32 = 0xFFFF_FFFF;
+/// What `look` gives for an address outside the plain pages.
+const MISS: u32 = 0x100;
+/// The most cycles that one instruction takes.
+pub const LONGEST: u32 = 8;
+/// Marks the last access as a write.
+const WROTE: u32 = 0x1_0000;
+
+/// Where plain memory lies. Offsets are of 4 KiB pages.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Map {
+    /// The pages at 0x8000 to 0xF000 in program ROM.
+    pub prg: [u32; 8],
+    /// The pages at 0x6000 and 0x7000 in cartridge RAM.
+    pub wram: [u32; 2],
+    /// Whether cartridge RAM takes writes.
+    pub wram_writes: bool,
+    /// Whether the interrupt line is held low through the whole run.
+    pub irq: bool,
+}
+
+/// The registers of a run, outside `Cpu` so that they stay in the host's.
+#[derive(Clone, Copy)]
+pub struct Regs {
+    pub a: u32,
+    pub x: u32,
+    pub y: u32,
+    pub s: u32,
+    pub p: u32,
+    pub pc: u32,
+}
+
+/// What a run did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ran {
+    pub cycles: u32,
+    /// The address of the last access, and whether it was a write.
+    pub last: u16,
+    pub wrote: bool,
+}
+
+#[inline(always)]
+fn look(ram: &[u8; 2048], prg: &[u8], wram: &[u8], map: &Map, addr: u32) -> u32 {
+    if addr >= 0x8000 {
+        let page = map.prg[((addr >> 12) & 7) as usize] as usize;
+        let at = page.wrapping_add((addr & 0xFFF) as usize);
+        if at < prg.len() { prg[at] as u32 } else { MISS }
+    } else if addr < 0x2000 {
+        ram[(addr & 0x7FF) as usize] as u32
+    } else {
+        look_far(wram, map, addr)
+    }
+}
+
+fn look_far(wram: &[u8], map: &Map, addr: u32) -> u32 {
+    if addr < 0x6000 {
+        return MISS;
+    }
+    let page = map.wram[((addr >> 12) & 1) as usize] as usize;
+    let at = page.wrapping_add((addr & 0xFFF) as usize);
+    if at < wram.len() { wram[at] as u32 } else { MISS }
+}
+
+/// Whether a store to `addr` is plain.
+#[inline(always)]
+fn takes(wram: &[u8], map: &Map, addr: u32) -> bool {
+    if addr < 0x2000 { true } else { takes_far(wram, map, addr) }
+}
+
+fn takes_far(wram: &[u8], map: &Map, addr: u32) -> bool {
+    if addr < 0x6000 || addr >= 0x8000 || !map.wram_writes {
+        return false;
+    }
+    let page = map.wram[((addr >> 12) & 1) as usize] as usize;
+    page.wrapping_add((addr & 0xFFF) as usize) < wram.len()
+}
+
+/// Stores a byte where `takes` holds.
+#[inline(always)]
+fn put(ram: &mut [u8; 2048], wram: &mut [u8], map: &Map, addr: u32, value: u32) {
+    if addr < 0x2000 {
+        ram[(addr & 0x7FF) as usize] = value as u8;
+    } else {
+        let page = map.wram[((addr >> 12) & 1) as usize] as usize;
+        wram[page.wrapping_add((addr & 0xFFF) as usize)] = value as u8;
+    }
+}
+
+/// The three bytes at `pc`, or `NONE` if one of them isn't plain.
+#[inline(always)]
+fn fetch(ram: &[u8; 2048], prg: &[u8], wram: &[u8], map: &Map, pc: u32) -> u32 {
+    if pc >= 0x8000 && (pc & 0xFFF) <= 0xFFD {
+        let page = map.prg[((pc >> 12) & 7) as usize] as usize;
+        let at = page.wrapping_add((pc & 0xFFF) as usize);
+        if at.wrapping_add(2) < prg.len() {
+            return (prg[at] as u32) | ((prg[at + 1] as u32) << 8) | ((prg[at + 2] as u32) << 16);
+        }
+        return NONE;
+    }
+    fetch_far(ram, prg, wram, map, pc)
+}
+
+fn fetch_far(ram: &[u8; 2048], prg: &[u8], wram: &[u8], map: &Map, pc: u32) -> u32 {
+    let op = look(ram, prg, wram, map, pc);
+    let lo = look(ram, prg, wram, map, pc.wrapping_add(1) & 0xFFFF);
+    let hi = look(ram, prg, wram, map, pc.wrapping_add(2) & 0xFFFF);
+    if (op | lo | hi) & MISS != 0 {
+        return NONE;
+    }
+    op | (lo << 8) | (hi << 16)
+}
+
+fn regs_of(cpu: &Cpu) -> Regs {
+    Regs {
+        a: cpu.a as u32, x: cpu.x as u32, y: cpu.y as u32,
+        s: cpu.s as u32, p: cpu.p as u32, pc: cpu.pc as u32,
+    }
+}
+
+fn put_regs(cpu: &mut Cpu, r: &Regs) {
+    cpu.a = r.a as u8;
+    cpu.x = r.x as u8;
+    cpu.y = r.y as u8;
+    cpu.s = r.s as u8;
+    cpu.p = r.p as u8;
+    cpu.pc = r.pc as u16;
+}
+
+/// Whether a run may start: at an instruction, with no interrupt due.
+pub fn ready(cpu: &Cpu, nmi: bool, irq: bool) -> bool {
+    cpu.sync() && !cpu.nmi_pending && !(nmi && !cpu.nmi_prev) && !cpu.reset_prev
+        && !((irq || cpu.irq_line) && cpu.p & 0x04 == 0)
+}
+
+/// Sets what the interrupt lines leave in the processor after a run.
+pub fn hold_lines(cpu: &mut Cpu, nmi: bool, irq: bool) {
+    cpu.nmi_prev = nmi;
+    cpu.irq_line = irq;
+}
+
+/// Runs instructions until fewer than `LONGEST` cycles of `budget` are left
+/// or an access isn't plain.
+pub fn run(
+    cpu: &mut Cpu,
+    ram: &mut [u8; 2048],
+    prg: &[u8],
+    wram: &mut [u8],
+    map: &Map,
+    budget: u32,
+) -> Ran {
+    let mut r = regs_of(cpu);
+    let mut t: u32 = 0;
+    let mut last: u32 = 0;
+    let mut opcode: u32 = cpu.opcode as u32;
+    // The step in front of which the run stopped, 0 for a whole instruction.
+    let mut step: u32 = 0;
+    while t.wrapping_add(LONGEST) <= budget {
+        let word = fetch(ram, prg, wram, map, r.pc);
+        if word == NONE {
+            break;
+        }
+        let code = word & 0xFF;
+        let lo = (word >> 8) & 0xFF;
+        let mode = decode::ADDR_MODE[code as usize];
+        let op = decode::OPCODE_OP[code as usize];
+        let next = r.pc.wrapping_add(1) & 0xFFFF;
+        match mode {
+            decode::MODE_IMP => {
+                if map.irq && op == decode::OP_CLI {
+                    break;
+                }
+                implied(&mut r, op);
+                r.pc = next;
+                last = next;
+                t = t.wrapping_add(2);
+            }
+            decode::MODE_IMM => {
+                load(&mut r, op, lo, cpu.ane_const, cpu.lxa_const);
+                last = next;
+                r.pc = next.wrapping_add(1) & 0xFFFF;
+                t = t.wrapping_add(2);
+            }
+            decode::MODE_ZP_R => {
+                cpu.addr_lo = lo as u8;
+                load(&mut r, op, ram[lo as usize] as u32, 0, 0);
+                last = lo;
+                r.pc = next.wrapping_add(1) & 0xFFFF;
+                t = t.wrapping_add(3);
+            }
+            decode::MODE_ZP_W => {
+                cpu.addr_lo = lo as u8;
+                ram[lo as usize] = stored(&r, op) as u8;
+                last = lo | WROTE;
+                r.pc = next.wrapping_add(1) & 0xFFFF;
+                t = t.wrapping_add(3);
+            }
+            decode::MODE_ZP_RMW => {
+                cpu.addr_lo = lo as u8;
+                let v = modify(&mut r, op, ram[lo as usize] as u32);
+                ram[lo as usize] = v as u8;
+                cpu.data = v as u8;
+                last = lo | WROTE;
+                r.pc = next.wrapping_add(1) & 0xFFFF;
+                t = t.wrapping_add(5);
+            }
+            decode::MODE_ZPX_R | decode::MODE_ZPY_R => {
+                let index = if mode == decode::MODE_ZPY_R { r.y } else { r.x };
+                let at = lo.wrapping_add(index) & 0xFF;
+                cpu.addr_lo = at as u8;
+                load(&mut r, op, ram[at as usize] as u32, 0, 0);
+                last = at;
+                r.pc = next.wrapping_add(1) & 0xFFFF;
+                t = t.wrapping_add(4);
+            }
+            decode::MODE_ZPX_W | decode::MODE_ZPY_W => {
+                let index = if mode == decode::MODE_ZPY_W { r.y } else { r.x };
+                let at = lo.wrapping_add(index) & 0xFF;
+                cpu.addr_lo = at as u8;
+                ram[at as usize] = stored(&r, op) as u8;
+                last = at | WROTE;
+                r.pc = next.wrapping_add(1) & 0xFFFF;
+                t = t.wrapping_add(4);
+            }
+            decode::MODE_ZPX_RMW => {
+                let at = lo.wrapping_add(r.x) & 0xFF;
+                cpu.addr_lo = at as u8;
+                let v = modify(&mut r, op, ram[at as usize] as u32);
+                ram[at as usize] = v as u8;
+                cpu.data = v as u8;
+                last = at | WROTE;
+                r.pc = next.wrapping_add(1) & 0xFFFF;
+                t = t.wrapping_add(6);
+            }
+            decode::MODE_ABS_R | decode::MODE_ABS_W | decode::MODE_ABS_RMW => {
+                let at = word >> 8;
+                cpu.addr_lo = lo as u8;
+                cpu.addr_hi = (at >> 8) as u8;
+                r.pc = next.wrapping_add(2) & 0xFFFF;
+                opcode = code;
+                t = t.wrapping_add(3);
+                if mode == decode::MODE_ABS_R {
+                    let v = look(ram, prg, wram, map, at);
+                    if v == MISS {
+                        last = next.wrapping_add(1) & 0xFFFF;
+                        step = 3;
+                        break;
+                    }
+                    load(&mut r, op, v, 0, 0);
+                    last = at;
+                    t = t.wrapping_add(1);
+                } else if !takes(wram, map, at) {
+                    last = next.wrapping_add(1) & 0xFFFF;
+                    step = 3;
+                    break;
+                } else if mode == decode::MODE_ABS_W {
+                    put(ram, wram, map, at, stored(&r, op));
+                    last = at | WROTE;
+                    t = t.wrapping_add(1);
+                } else {
+                    let v = modify(&mut r, op, look(ram, prg, wram, map, at));
+                    put(ram, wram, map, at, v);
+                    cpu.data = v as u8;
+                    last = at | WROTE;
+                    t = t.wrapping_add(3);
+                }
+            }
+            decode::MODE_ABX_R | decode::MODE_ABY_R => {
+                let index = if mode == decode::MODE_ABY_R { r.y } else { r.x };
+                let sum = lo.wrapping_add(index);
+                let hi = word >> 16;
+                let crossed = sum >> 8;
+                let at = (hi << 8).wrapping_add(sum) & 0xFFFF;
+                let v = look(ram, prg, wram, map, at);
+                // An uncrossed index reads only `at`; a crossed one reads the
+                // same offset in the page before first.
+                let early = if crossed != 0 { look(ram, prg, wram, map, (hi << 8) | (sum & 0xFF)) } else { 0 };
+                if (v | early) & MISS != 0 {
+                    cpu.addr_lo = sum as u8;
+                    cpu.addr_hi = hi as u8;
+                    cpu.crossed = crossed != 0;
+                    r.pc = next.wrapping_add(2) & 0xFFFF;
+                    last = next.wrapping_add(1) & 0xFFFF;
+                    opcode = code;
+                    step = 3;
+                    t = t.wrapping_add(3);
+                    break;
+                }
+                cpu.addr_lo = sum as u8;
+                cpu.addr_hi = (at >> 8) as u8;
+                cpu.crossed = crossed != 0;
+                load(&mut r, op, v, 0, 0);
+                last = at;
+                r.pc = next.wrapping_add(2) & 0xFFFF;
+                t = t.wrapping_add(4).wrapping_add(crossed);
+            }
+            decode::MODE_ABX_W | decode::MODE_ABY_W | decode::MODE_ABX_RMW | decode::MODE_ABY_RMW => {
+                let by_y = mode == decode::MODE_ABY_W || mode == decode::MODE_ABY_RMW;
+                let sum = lo.wrapping_add(if by_y { r.y } else { r.x });
+                let hi = word >> 16;
+                let at = (hi << 8).wrapping_add(sum) & 0xFFFF;
+                let early = look(ram, prg, wram, map, (hi << 8) | (sum & 0xFF));
+                cpu.addr_lo = sum as u8;
+                cpu.crossed = sum > 0xFF;
+                r.pc = next.wrapping_add(2) & 0xFFFF;
+                opcode = code;
+                if early == MISS || op >= decode::OP_SHA && op <= decode::OP_TAS {
+                    cpu.addr_hi = hi as u8;
+                    last = next.wrapping_add(1) & 0xFFFF;
+                    step = 3;
+                    t = t.wrapping_add(3);
+                    break;
+                }
+                cpu.addr_hi = (at >> 8) as u8;
+                let stores = mode == decode::MODE_ABX_W || mode == decode::MODE_ABY_W;
+                if stores {
+                    cpu.data = stored(&r, op) as u8;
+                }
+                if !takes(wram, map, at) {
+                    last = (hi << 8) | (sum & 0xFF);
+                    step = 4;
+                    t = t.wrapping_add(4);
+                    break;
+                }
+                if stores {
+                    put(ram, wram, map, at, stored(&r, op));
+                    t = t.wrapping_add(5);
+                } else {
+                    let v = modify(&mut r, op, look(ram, prg, wram, map, at));
+                    put(ram, wram, map, at, v);
+                    cpu.data = v as u8;
+                    t = t.wrapping_add(7);
+                }
+                last = at | WROTE;
+            }
+            decode::MODE_IZX_R | decode::MODE_IZX_W | decode::MODE_IZX_RMW => {
+                let ptr = lo.wrapping_add(r.x) & 0xFF;
+                let low = ram[ptr as usize] as u32;
+                let high = ram[(ptr.wrapping_add(1) & 0xFF) as usize] as u32;
+                let at = low | (high << 8);
+                cpu.ptr = ptr as u8;
+                cpu.addr_lo = low as u8;
+                cpu.addr_hi = high as u8;
+                r.pc = next.wrapping_add(1) & 0xFFFF;
+                opcode = code;
+                let reads = mode == decode::MODE_IZX_R;
+                let v = if reads || takes(wram, map, at) { look(ram, prg, wram, map, at) } else { MISS };
+                if v == MISS {
+                    last = ptr.wrapping_add(1) & 0xFF;
+                    step = 5;
+                    t = t.wrapping_add(5);
+                    break;
+                }
+                if reads {
+                    load(&mut r, op, v, 0, 0);
+                    last = at;
+                    t = t.wrapping_add(6);
+                } else if mode == decode::MODE_IZX_W {
+                    put(ram, wram, map, at, stored(&r, op));
+                    last = at | WROTE;
+                    t = t.wrapping_add(6);
+                } else {
+                    let w = modify(&mut r, op, v);
+                    put(ram, wram, map, at, w);
+                    cpu.data = w as u8;
+                    last = at | WROTE;
+                    t = t.wrapping_add(8);
+                }
+            }
+            decode::MODE_IZY_R => {
+                let low = ram[lo as usize] as u32;
+                let hi = ram[(lo.wrapping_add(1) & 0xFF) as usize] as u32;
+                let sum = low.wrapping_add(r.y);
+                let crossed = sum >> 8;
+                let at = (hi << 8).wrapping_add(sum) & 0xFFFF;
+                let v = look(ram, prg, wram, map, at);
+                let early = if crossed != 0 { look(ram, prg, wram, map, (hi << 8) | (sum & 0xFF)) } else { 0 };
+                cpu.ptr = lo as u8;
+                cpu.addr_lo = sum as u8;
+                cpu.crossed = crossed != 0;
+                r.pc = next.wrapping_add(1) & 0xFFFF;
+                if (v | early) & MISS != 0 {
+                    cpu.addr_hi = hi as u8;
+                    last = lo.wrapping_add(1) & 0xFF;
+                    opcode = code;
+                    step = 4;
+                    t = t.wrapping_add(4);
+                    break;
+                }
+                cpu.addr_hi = (at >> 8) as u8;
+                load(&mut r, op, v, 0, 0);
+                last = at;
+                t = t.wrapping_add(5).wrapping_add(crossed);
+            }
+            decode::MODE_IZY_W | decode::MODE_IZY_RMW => {
+                let low = ram[lo as usize] as u32;
+                let hi = ram[(lo.wrapping_add(1) & 0xFF) as usize] as u32;
+                let sum = low.wrapping_add(r.y);
+                let at = (hi << 8).wrapping_add(sum) & 0xFFFF;
+                let early = look(ram, prg, wram, map, (hi << 8) | (sum & 0xFF));
+                cpu.ptr = lo as u8;
+                cpu.addr_lo = sum as u8;
+                cpu.crossed = sum > 0xFF;
+                r.pc = next.wrapping_add(1) & 0xFFFF;
+                opcode = code;
+                if early == MISS || op == decode::OP_SHA {
+                    cpu.addr_hi = hi as u8;
+                    last = lo.wrapping_add(1) & 0xFF;
+                    step = 4;
+                    t = t.wrapping_add(4);
+                    break;
+                }
+                cpu.addr_hi = (at >> 8) as u8;
+                if mode == decode::MODE_IZY_W {
+                    cpu.data = stored(&r, op) as u8;
+                }
+                if !takes(wram, map, at) {
+                    last = (hi << 8) | (sum & 0xFF);
+                    step = 5;
+                    t = t.wrapping_add(5);
+                    break;
+                }
+                if mode == decode::MODE_IZY_W {
+                    put(ram, wram, map, at, stored(&r, op));
+                    t = t.wrapping_add(6);
+                } else {
+                    let v = modify(&mut r, op, look(ram, prg, wram, map, at));
+                    put(ram, wram, map, at, v);
+                    cpu.data = v as u8;
+                    t = t.wrapping_add(8);
+                }
+                last = at | WROTE;
+            }
+            decode::MODE_REL => {
+                if !branches(r.p, op) {
+                    last = next;
+                    r.pc = next.wrapping_add(1) & 0xFFFF;
+                    t = t.wrapping_add(2);
+                } else {
+                    let from = next.wrapping_add(1) & 0xFFFF;
+                    let to = from.wrapping_add(lo).wrapping_sub((lo & 0x80) << 1) & 0xFFFF;
+                    cpu.data = lo as u8;
+                    cpu.addr_hi = (to >> 8) as u8;
+                    r.pc = to;
+                    if (to ^ from) & 0xFF00 == 0 {
+                        last = from;
+                        t = t.wrapping_add(3);
+                    } else {
+                        last = (from & 0xFF00) | (to & 0xFF);
+                        t = t.wrapping_add(4);
+                    }
+                }
+            }
+            decode::MODE_JMP_ABS => {
+                cpu.addr_lo = lo as u8;
+                r.pc = word >> 8;
+                last = next.wrapping_add(1) & 0xFFFF;
+                t = t.wrapping_add(3);
+            }
+            decode::MODE_JMP_IND => {
+                let at = word >> 8;
+                let second = (at & 0xFF00) | (at.wrapping_add(1) & 0xFF);
+                let low = look(ram, prg, wram, map, at);
+                let high = look(ram, prg, wram, map, second);
+                if (low | high) & MISS != 0 {
+                    break;
+                }
+                cpu.addr_lo = second as u8;
+                cpu.addr_hi = (at >> 8) as u8;
+                cpu.data = low as u8;
+                r.pc = low | (high << 8);
+                last = second;
+                t = t.wrapping_add(5);
+            }
+            decode::MODE_JSR => {
+                let back = next.wrapping_add(1) & 0xFFFF;
+                if back < 0x2000 {
+                    // The return address may land on the operand.
+                    break;
+                }
+                ram[(0x100 | r.s) as usize] = (back >> 8) as u8;
+                ram[(0x100 | (r.s.wrapping_sub(1) & 0xFF)) as usize] = back as u8;
+                r.s = r.s.wrapping_sub(2) & 0xFF;
+                cpu.addr_lo = lo as u8;
+                r.pc = word >> 8;
+                last = back;
+                t = t.wrapping_add(6);
+            }
+            decode::MODE_RTS => {
+                let low = ram[(0x100 | (r.s.wrapping_add(1) & 0xFF)) as usize] as u32;
+                let high = ram[(0x100 | (r.s.wrapping_add(2) & 0xFF)) as usize] as u32;
+                let back = low | (high << 8);
+                if look(ram, prg, wram, map, back) == MISS {
+                    break;
+                }
+                r.s = r.s.wrapping_add(2) & 0xFF;
+                cpu.addr_lo = low as u8;
+                r.pc = back.wrapping_add(1) & 0xFFFF;
+                last = back;
+                t = t.wrapping_add(6);
+            }
+            decode::MODE_RTI => {
+                if map.irq {
+                    break;
+                }
+                let s = r.s;
+                r.p = (ram[(0x100 | (s.wrapping_add(1) & 0xFF)) as usize] as u32 | 0x20) & 0xEF;
+                let low = ram[(0x100 | (s.wrapping_add(2) & 0xFF)) as usize] as u32;
+                r.s = s.wrapping_add(3) & 0xFF;
+                let high = ram[(0x100 | r.s) as usize] as u32;
+                cpu.addr_lo = low as u8;
+                r.pc = low | (high << 8);
+                last = 0x100 | r.s;
+                t = t.wrapping_add(6);
+            }
+            decode::MODE_PUSH => {
+                let v = if op == decode::OP_PHP { r.p | 0x30 } else { r.a };
+                cpu.data = v as u8;
+                ram[(0x100 | r.s) as usize] = v as u8;
+                last = 0x100 | r.s | WROTE;
+                r.s = r.s.wrapping_sub(1) & 0xFF;
+                r.pc = next;
+                t = t.wrapping_add(3);
+            }
+            decode::MODE_PULL => {
+                if map.irq && op == decode::OP_PLP {
+                    break;
+                }
+                r.s = r.s.wrapping_add(1) & 0xFF;
+                let v = ram[(0x100 | r.s) as usize] as u32;
+                if op == decode::OP_PLP {
+                    r.p = (v | 0x20) & 0xEF;
+                } else {
+                    load(&mut r, decode::OP_LDA, v, 0, 0);
+                }
+                last = 0x100 | r.s;
+                r.pc = next;
+                t = t.wrapping_add(4);
+            }
+            _ => break,
+        }
+        opcode = code;
+    }
+    put_regs(cpu, &r);
+    if t > 0 {
+        cpu.opcode = opcode as u8;
+        cpu.seq.mode = decode::ADDR_MODE[opcode as usize];
+        cpu.seq.op = decode::OPCODE_OP[opcode as usize];
+        cpu.seq.step = step as u8;
+        cpu.phase = if step == 0 { Phase::Fetch } else { Phase::Exec };
+        cpu.rdy_dropped = false;
+    }
+    Ran { cycles: t, last: last as u16, wrote: last >= WROTE }
+}

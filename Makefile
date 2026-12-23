@@ -4,7 +4,7 @@ RATTLE ?= ../rattle/rattle
 OUT ?= build
 BAZEL ?= bazel
 
-.PHONY: all check dev fast test matrix coin games cpucheck cartcheck ppucheck apucheck statecheck liftcheck
+.PHONY: all check dev fast test matrix coin games racecheck cpucheck cartcheck ppucheck apucheck statecheck liftcheck
 all: check
 
 check:
@@ -28,6 +28,7 @@ crates := cart=crates/cart/src/lib.rt,core,std \
           ppu=crates/ppu/src/lib.rt,core,std,cart \
           apu=crates/apu/src/lib.rt,core,std \
           nes=crates/nes/src/lib.rt,core,std,cart,cpu,ppu,apu \
+          quick=crates/quick/src/lib.rt,core,std,cart,cpu,ppu,apu,nes \
           movie=crates/movie/src/lib.rt,core,std \
           search=crates/search/src/lib.rt,core,std \
           exact=crates/exact/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,search \
@@ -64,6 +65,12 @@ statecheck:
 	mkdir -p $(OUT)
 	$(build) --crate-name statecheck --output $(OUT)/statecheck $(library) $(crates) \
 		statecheck=tools/statecheck/src/main.rt,core,std,cart,nes,search
+
+racecheck: flags = -O3 --whole-program
+racecheck:
+	mkdir -p $(OUT)
+	$(build) --crate-name racecheck --output $(OUT)/racecheck $(library) $(crates) \
+		racecheck=tools/racecheck/src/main.rt,core,std,cart,nes,quick
 
 liftcheck:
 	mkdir -p $(OUT)

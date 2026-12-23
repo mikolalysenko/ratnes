@@ -1,0 +1,86 @@
+//! Runs the console the short way, to the state `Nes::cycle` would leave.
+//!
+//! The processor runs whole instructions by itself (`cpu::block`) for as long
+//! as nothing else can notice, and the picture chip, the sound chip and the
+//! cartridge catch up afterwards (`lag`).
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod lag;
+pub mod pages;
+pub mod quiet;
+
+use cpu::block;
+use nes::{Input, Nes, Output};
+use pages::Pages;
+
+/// What a fast run keeps between frames. It can be rebuilt from the console
+/// at any time.
+pub struct Quick {
+    pub pages: Pages,
+    /// Cycles run one at a time and in blocks, for measuring.
+    pub slow: u64,
+    pub fast: u64,
+    pub runs: u64,
+}
+
+impl Quick {
+    pub fn new(nes: &Nes) -> Quick {
+        Quick { pages: Pages::new(&nes.cart), slow: 0, fast: 0, runs: 0 }
+    }
+}
+
+/// `Nes::run_frame`.
+pub fn run_frame(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output) {
+    let frame = nes.counters.vblanks;
+    quick.pages.refresh(&nes.cart);
+    while nes.counters.vblanks == frame {
+        let ran = if out.want_audio { 0 } else { run_block(nes, quick, input, out) };
+        if ran == 0 {
+            step(nes, quick, input, out);
+        }
+    }
+}
+
+/// One `Nes::cycle`, with the page tables kept in step.
+fn step(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output) {
+    let pins = nes.cpu.pins();
+    nes.cycle(input, out);
+    quick.slow += 1;
+    if pins.write && pins.addr >= 0x4020 {
+        quick.pages.refresh(&nes.cart);
+    }
+}
+
+/// Runs a block of instructions if one can start here, and gives its cycles.
+fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output) -> u32 {
+    if input.reset || nes.reset_held || !nes.cpu.sync() {
+        return 0;
+    }
+    let budget = quiet::cycles(nes);
+    if budget < block::LONGEST {
+        return 0;
+    }
+    let nmi = nes.ppu.nmi();
+    let irq = nes.cart.irq() || nes.apu.irq();
+    if !block::ready(&nes.cpu, nmi, irq) {
+        return 0;
+    }
+    quick.pages.map.irq = irq;
+    let ran = block::run(
+        &mut nes.cpu,
+        &mut nes.ram,
+        &nes.cart.rom.prg,
+        &mut nes.cart.prg_ram,
+        &quick.pages.map,
+        budget,
+    );
+    if ran.cycles > 0 {
+        block::hold_lines(&mut nes.cpu, nmi, irq);
+        lag::settle_bus(nes, &quick.pages.map, ran);
+        lag::catch_up(nes, ran.cycles, input, out);
+        quick.fast += ran.cycles as u64;
+        quick.runs += 1;
+    }
+    ran.cycles
+}
