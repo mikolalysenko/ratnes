@@ -43,7 +43,8 @@ Within one cycle the other chips advance on the master clock, in a fixed order:
 1. Decide who drives the bus: the CPU, or the DMA unit if it has halted the CPU.
 2. Advance the master clock to the point where the access takes effect, running each PPU dot that
    falls due.
-3. Perform the access. Reads see the PPU and APU as they are at that moment.
+3. Perform the access. Reads see the PPU and APU as they are at that moment. A write to the
+   cartridge waits until step 4, since a board takes it when M2 falls.
 4. Advance the master clock to the point where the CPU samples its NMI and IRQ inputs, which is
    late in the cycle but before its end, and note the levels that the PPU and the cartridge drive.
 5. Advance the master clock to the end of the cycle, running the remaining PPU dots.

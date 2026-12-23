@@ -113,13 +113,14 @@ differences that ratnes currently fixes to the commonest NTSC console:
   first time during vblank lost sprites 6 and 7 to copies of sprites 0 and 1, in all four clock
   alignments, and one that had rendered a frame before loading OAM lost nothing. With 0 the copy
   changes nothing, so ratnes never shows it. `UNPINNED`: the value on a console is not known.
-- When a PPU register is sampled within the CPU cycle. ratnes reads and writes every register at one
+- When a PPU register is sampled within the CPU cycle. ratnes reads and writes the console's registers at one
   instant (`read_at` and `write_at` in `crates/nes/src/clock.rt`), and `Moment` tells the PPU where in its dot M2
   rises and falls, from which the effects while rendering follow in all four positions of the clocks
   ([semantics-ppu.md](semantics-ppu.md#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks)).
   A read of `$2004` during sprite evaluation so returns the value of the dot that ended before M2's fall,
   and agrees with the 2A03 and 2C02 netlists run as one console. What still acts at that one instant
-  and not at the chip's is listed there under "Known differences".
+  and not at the chip's is listed there under "Known differences". A board takes a write later, when M2 falls
+  (`access_at` in `crates/nes/src/lib.rt`; `UNPINNED`, see [semantics-nes.md](semantics-nes.md)).
 - `SH*` (`$93`/`$9B`/`$9C`/`$9E`/`$9F`) high-byte corruption formula (AND with `A & X & (H + 1)`).
 - `$4016`/`$4017` open-bus upper 3 bits (bits 7–5 open bus, bits 4–0 driven).
 - Dendy clone UA6527P / UM6561xx-2 DMC status bit cleared 1 APU cycle later than on RP2A03

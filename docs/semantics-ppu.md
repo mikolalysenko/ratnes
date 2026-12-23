@@ -1440,8 +1440,7 @@ What is known about the values that differ, and what is not modelled:
 - **`$2006` and `$2007` outside rendering** act at the access itself, and not one to three dots
   later. Only the cartridge can see that.
 - **Accesses act at one instant of the CPU's cycle** (`read_at` and `write_at` of `TimingSpec`). On
-  the chip `t` and OAMADDR follow the data bus from M2's rise, and the cartridge's registers change
-  at its fall. In position 1 the first write to `$2006` can therefore reach `t` one dot too late for
+  the chip `t` and OAMADDR follow the data bus from M2's rise. In position 1 the first write to `$2006` can therefore reach `t` one dot too late for
   the copy of dot 257.
 
 ## Rendering turned off in the middle of sprite evaluation

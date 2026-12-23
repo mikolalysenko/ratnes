@@ -23,9 +23,11 @@ position.
 `ConsoleTests` runs blargg's programs whose output depends on the position, for which the programs
 themselves list what consoles print.
 """
+import bisect
 import concurrent.futures
 import os
 import random
+import re
 import subprocess
 import tempfile
 import unittest
@@ -33,6 +35,7 @@ import zlib
 
 from harness import RATNES, need
 from host_screen import EXPECTED_CRCS, clean_screen_lines
+from screen_pictures import decode_png
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROWS = os.path.join(HERE, "expected", "clock_edges.txt")
@@ -149,6 +152,94 @@ class ChipTests(unittest.TestCase):
                     self.assertEqual(got.hex(), want.hex())
         self.assertEqual({group for group, *_ in rows}, set(
             "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr 3v 3s all".split()))
+
+
+# Where `bank_switcher` writes to its board, and the bank that comes in.
+SWAPS = [(0x806D, 1), (0x8077, 0)]
+
+
+def bank_switcher():
+    """A CNROM image that never stops swapping two banks of CHR, one with all bits set and one with none."""
+    code = bytes.fromhex(
+        "78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20"        # SEI; CLD; LDX #$FF; TXS; $2000 and $2001 off
+        "2C 02 20 2C 02 20 10 FB 2C 02 20 10 FB"        # two vertical blanks
+        "A9 40 8D 17 40"                                # no frame interrupts
+        "A9 20 8D 06 20 A9 00 8D 06 20 A2 08 A0 00 8D 07 20 88 D0 FA CA D0 F7"  # clear $2000-$27FF
+        "A9 3F 8D 06 20 A9 00 8D 06 20"
+        "A9 0F 8D 07 20 A9 16 8D 07 20 A9 2A 8D 07 20 A9 30 8D 07 20"           # four colours
+        "2C 02 20 10 FB A9 00 8D 05 20 8D 05 20 8D 00 20 A9 0A 8D 01 20 A2 01 A0 00"
+        "8E 00 90 EA EA EA EA EA EA EA 8C 00 90 EA EA EA EA EA"                 # STX $9000; STY $9000
+    )
+    loop = SWAPS[0][0]
+    assert code[loop - 0x8000 :][:3] == b"\x8E\x00\x90"
+    code += bytes([0x4C, loop & 0xFF, loop >> 8])
+    prg = bytearray(b"\xFF" * 32768)
+    prg[: len(code)] = code
+    prg[0x7FFA:] = bytes([0x00, 0x80] * 3)
+    head = bytes([0x4E, 0x45, 0x53, 0x1A, 2, 2, 0x31, 0]) + bytes(8)
+    return head + bytes(prg) + b"\xFF" * 8192 + bytes(8192)
+
+
+class BoardTests(unittest.TestCase):
+    def test_a_board_takes_a_write_when_m2_falls(self):
+        """A tile's two pattern bytes come from the bank that is in as the PPU ends reading each.
+
+        "For both reads and writes, data is only guaranteed or required to be valid at the falling
+        edge of this signal" (https://www.nesdev.org/wiki/Cartridge_connector), M2, which ends the
+        CPU's cycle. In positions 1 to 3 the third dot that begins in the cycle has at most 5 of the
+        netlist's half clocks (116 ns) left after that, less than a memory needs. In position 0 it
+        begins just before the fall and still gets the new bank's byte. The PPU reads the low byte
+        of a tile's pattern up to dot 6 of eight and the high byte up to dot 8
+        (https://www.nesdev.org/wiki/PPU_rendering). So every write, whose dot the trace tells, says
+        what the picture must be.
+        """
+        frames = 9
+        with tempfile.TemporaryDirectory(prefix="ratnes_board_") as folder:
+            rom, mov, png = (os.path.join(folder, n) for n in ("t.nes", "t.rnm", "t.png"))
+            write(rom, bank_switcher())
+            for position, start in enumerate(POSITIONS):
+                write(mov, movie(start, frames).encode())
+                run = [RATNES, "run", rom, "--movie", mov, "--force", "--trace", "--png", png]
+                r = subprocess.run(run, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr[-300:])
+                swaps = swaps_of_the_last_picture(r.stdout, 2 if position == 0 else 3)
+                self.assertGreater(len(swaps), 1000)
+                with open(png, "rb") as f:
+                    _, _, rows = decode_png(f.read())
+                seen = {}
+                for y in range(1, 240):
+                    for column in range(32):
+                        # The first two tiles of a line are read at the end of the line before.
+                        line, dot = (y - 1, 320 + 8 * column) if column < 2 else (y, 8 * (column - 2))
+                        low, high = (bank_at(swaps, line * 341 + dot + d) for d in (6, 8))
+                        pixels = set(rows[y][8 * column : 8 * column + 8])
+                        self.assertEqual(len(pixels), 1, (position, y, column))
+                        seen.setdefault((low, high), set()).update(pixels)
+                # Each of the four pairs has one colour of its own: no byte came from the wrong bank.
+                self.assertEqual({pair: len(c) for pair, c in seen.items()},
+                                 {(0, 0): 1, (0, 1): 1, (1, 0): 1, (1, 1): 1}, position)
+                self.assertEqual(len(set.union(*seen.values())), 4)
+
+
+def swaps_of_the_last_picture(trace, after):
+    """Each write to the board: the first dot that ends with the new bank, `after` dots behind the first
+    of the write's cycle, and the bank."""
+    found = []
+    for m in re.finditer(r"^([0-9A-F]{4})  A:.* PPU: *(\d+), *(\d+) CYC", trace, re.M):
+        bank = dict(SWAPS).get(int(m[1], 16))
+        if bank is not None:
+            # The write is the instruction's fourth cycle, nine dots on.
+            at = int(m[2]) * 341 + int(m[3]) + 9 + after
+            if found and at < found[-1][0]:
+                found = []
+            found.append((at, bank))
+    return found
+
+
+def bank_at(swaps, dot):
+    """The bank that a read ending with `dot` gets."""
+    i = bisect.bisect_right(swaps, (dot, 2))
+    return swaps[i - 1][1] if i else 1 - swaps[0][1]
 
 
 class ConsoleTests(unittest.TestCase):

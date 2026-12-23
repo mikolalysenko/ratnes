@@ -352,7 +352,7 @@ NES/Famicom hardware variant:
 - **`TimingInstantsOrdered`** ([`Theorems.antt:76-80`](../crates/nes/specs/Theorems.antt)):
   - *What it assumes:* the sub-cycle constants in `timing_spec`
     ([`Clock.antt:37-65`](../crates/nes/specs/Clock.antt)), which follow Mesen's sub-cycle layout
-    (NTSC `5, 7, 11, 12`; PAL `7, 9, 15, 16`; Dendy `6, 8, 14, 15`).
+    (NTSC `5, 7, 11, 12`; PAL `7, 14, 15, 16`; Dendy `6, 8, 14, 15`).
   - *Why it is not a hardware requirement:* on the 2A03
     ([`CPU_pinout`](https://www.nesdev.org/wiki/CPU_pinout)), every CPU cycle is either a read
     (`R/W` high) or a write (`R/W` low), never both, so hardware defines no ordering between
@@ -588,9 +588,25 @@ with `run_frame` on both acceptance and rejection.
   ~2,273 cycles Dendy).
 - **Sub-cycle instants for PAL and Dendy (`UNPINNED`, #28 undecided list):**
   [`crates/nes/src/clock.rt`](../crates/nes/src/clock.rt) assumes PAL `(cpu_div=16, ppu_div=5,
-  read_at=7, write_at=9, lines_at=15)` and Dendy `(cpu_div=15, ppu_div=5, read_at=6,
+  read_at=7, write_at=14, lines_at=15)` and Dendy `(cpu_div=15, ppu_div=5, read_at=6,
   write_at=8, lines_at=14)` following the NTSC/Mesen sub-cycle layout. Neither is pinned by
   hardware tests.
+- **When a board takes a write (`access_at` in [`crates/nes/src/lib.rt`](../crates/nes/src/lib.rt)
+  and [`CpuView.antt`](../crates/nes/specs/CpuView.antt); `UNPINNED`):** "For both reads and writes,
+  data is only guaranteed or required to be valid at the falling edge of this signal"
+  ([Cartridge_connector](https://www.nesdev.org/wiki/Cartridge_connector)), which is M2, and M2's
+  fall ends the cycle. A CPU write to `$4020` or above therefore happens after the dots up to
+  `lines_at`, where writes to the console's own registers happen at `write_at`. On an NTSC console a
+  dot counted at master clock 11 of the cycle ends 2.5 master clocks (116 ns) after the fall, too
+  early for a byte from the new bank, for which a memory needs some 140 ns; one counted at 12 ends
+  163 ns after it. A bank so changes one dot later than it did when boards had `write_at` as well.
+  `test_a_board_takes_a_write_when_m2_falls` in
+  [`tests/test_clock_edges.py`](../tests/test_clock_edges.py) tells the two apart in all four
+  positions of the clocks, but its expected picture comes from this argument and not from a console.
+  The PPU's edges on A12 up to `lines_at` now come before a write that turns a board's interrupt off
+  or reloads its counter. Reads of a board still happen at `read_at`, and IRQ is sampled after the
+  write: whether a write that acknowledges an interrupt is in time for the sample of its own cycle
+  is not known.
 - **PAL 2A07 DMC DMA register conflicts (`UNPINNED` mechanism, #28 item 5):**
   [DMA#Register_conflicts](https://www.nesdev.org/wiki/DMA#Register_conflicts) documents that
   the 2A07 fixes the 2A03's repeated reads of `$4016`/`$4017`, `$2007`, `$2002`, and `$4015`
