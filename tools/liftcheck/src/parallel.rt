@@ -3,15 +3,16 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use lift::batch::{Plan, prepare, check, conclude, free_shifts, observe};
+use lift::batch::{self, Plan, prepare, check, conclude, free_shifts, observe};
 use lift::cert_v3::Location;
-use lift::parts::{self, Part};
+use lift::parts::{self, Aid, Part};
 use lift::{CertError, GoalRec, VerifiedClaim};
 ghost { from Rattle.lift.specs.Batch use Valid, Lane, Both, Sound, Uniform, Survey };
 ghost { from Rattle.lift.specs.Parts use Fit, Shown };
+ghost { from Rattle.lift.specs.TypedBond use Sound as BooksSound };
 ghost { from native.List use get_elem? };
 ghost { from std.Option use some };
-ghost { from Rattle.lift.types use cert-VerifiedClaim as Claim };
+ghost { from Rattle.lift.types use cert-VerifiedClaim as Claim, typed_joint-Aid as Aid };
 
 fn both(prg: &[u8], data: &[u8], p: &Plan, hints: &[u8]) -> Result<(), CertError>
     requires inputs { Valid prg.now data.now p.now }
@@ -122,9 +123,11 @@ fn turns(parts: &[Part], workers: usize) -> Vec<usize> {
 // One worker. It takes turns until there are none, and leaves out what comes
 // after a part that was found wrong. So the first wrong part of the file is
 // always checked, and the worker that does it reports it.
-fn work(prg: &[u8], file: &[u8], p: &parts::Plan, order: &[usize], board: &Board) -> Result<Vec<bool>, Fault>
-    requires fit { Fit prg.now p.now }
-    ensures shown { (marks : List Bool) → result ≡ Ok marks → Shown prg.now p.now marks }
+fn work(
+    prg: &[u8], gs: &[GoalRec], file: &[u8], p: &parts::Shelf, order: &[usize], board: &Board,
+) -> Result<Vec<bool>, Fault>
+    requires fit { Fit prg.now gs.now p.now }
+    ensures shown { (marks : List Bool) → result ≡ Ok marks → Shown prg.now gs.now p.now marks }
 {
     let mut marks: Vec<bool> = vec![false; p.parts.len()];
     let mut fault: Option<Fault> = None;
@@ -133,7 +136,7 @@ fn work(prg: &[u8], file: &[u8], p: &parts::Plan, order: &[usize], board: &Board
         let t = order[turn];
         if t < marks.len() && t < board.wrong.load(Ordering::Relaxed) {
             let mut log = Location::empty();
-            if parts::check(prg, file, p, t, &mut log) {
+            if parts::check(prg, gs, file, p, t, &mut log) {
                 marks[t] = true;
             } else {
                 board.wrong.fetch_min(t, Ordering::Relaxed);
@@ -171,22 +174,22 @@ fn first(a: Fault, b: Fault) -> Fault {
 // So many workers, one of them on this thread. No more threads than that are
 // alive at a time.
 fn crew(
-    prg: &[u8], file: &[u8], p: &parts::Plan, order: &[usize], board: &Board, workers: usize,
+    prg: &[u8], gs: &[GoalRec], file: &[u8], p: &parts::Shelf, order: &[usize], board: &Board, workers: usize,
 ) -> Result<Vec<bool>, Fault>
-    requires fit { Fit prg.now p.now }
-    ensures shown { (marks : List Bool) → result ≡ Ok marks → Shown prg.now p.now marks }
+    requires fit { Fit prg.now gs.now p.now }
+    ensures shown { (marks : List Bool) → result ≡ Ok marks → Shown prg.now gs.now p.now marks }
 {
-    if workers < 2 { return work(prg, file, p, order, board); }
+    if workers < 2 { return work(prg, gs, file, p, order, board); }
     let half = workers / 2;
     let results = std::thread::join(
         move ||
-            requires { Fit prg.now p.now }
-            ensures { (marks : List Bool) → result ≡ Ok marks → Shown prg.now p.now marks }
-        { crew(prg, file, p, order, board, half) },
+            requires { Fit prg.now gs.now p.now }
+            ensures { (marks : List Bool) → result ≡ Ok marks → Shown prg.now gs.now p.now marks }
+        { crew(prg, gs, file, p, order, board, half) },
         move ||
-            requires { Fit prg.now p.now }
-            ensures { (marks : List Bool) → result ≡ Ok marks → Shown prg.now p.now marks }
-        { crew(prg, file, p, order, board, workers - half) },
+            requires { Fit prg.now gs.now p.now }
+            ensures { (marks : List Bool) → result ≡ Ok marks → Shown prg.now gs.now p.now marks }
+        { crew(prg, gs, file, p, order, board, workers - half) },
     );
     match results {
         (Ok(a), Ok(b)) => Ok(either(&a, &b)),
@@ -205,12 +208,50 @@ pub fn joint(
     ensures r3 { (c : Claim) → result ≡ Ok c → Sound prg.now cert.now c }
 {
     let p = parts::open(prg, cert, file, log)?;
-    let order = turns(&p.parts, workers);
+    let order = turns(&p.shelf.parts, workers);
     let board = Board { turns: AtomicUsize::new(0), wrong: AtomicUsize::new(usize::MAX) };
-    match crew(prg, file, &p, &order, &board, workers) {
+    match crew(prg, &p.cert.goals, file, &p.shelf, &order, &board, workers) {
         Ok(marks) => parts::close(prg, cert, p, &marks, contracts, log, hints),
         Err(f) => {
             *log = f.log;
+            Err(CertError::UncoveredSuccessor)
+        }
+    }
+}
+
+// The number of the book goes to side, and the log keeps that of the table.
+fn place(spot: Location, side: &mut Option<usize>, log: &mut Location) {
+    let table = log.table;
+    *side = Some(spot.table);
+    *log = spot;
+    log.table = table;
+}
+
+/// What batch::shelf says about the books of a table, and the same place if
+/// they are refused. A file in one of the old forms is read by one worker.
+pub fn shelf(
+    prg: &[u8], gs: &[GoalRec], file: &[u8], workers: usize, side: &mut Option<usize>, log: &mut Location,
+) -> Result<Aid, CertError>
+    ensures sound { (e : Aid) → result ≡ Ok e → BooksSound prg.now gs.now e }
+{
+    if workers < 2 || file.is_empty() || parts::old_form(file) { return batch::shelf(prg, gs, file, side, log); }
+    let mut spot = Location::empty();
+    let p = match parts::books(prg, gs, file, &mut spot) {
+        Ok(p) => p,
+        Err(e) => {
+            place(spot, side, log);
+            return Err(e);
+        }
+    };
+    let order = turns(&p.parts, workers);
+    let board = Board { turns: AtomicUsize::new(0), wrong: AtomicUsize::new(usize::MAX) };
+    match crew(prg, gs, file, &p, &order, &board, workers) {
+        Ok(marks) => match parts::proved(prg, gs, p, &marks) {
+            Some(e) => Ok(e),
+            None => Err(CertError::UncoveredSuccessor),
+        },
+        Err(f) => {
+            place(f.log, side, log);
             Err(CertError::UncoveredSuccessor)
         }
     }
