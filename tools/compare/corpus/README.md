@@ -21,7 +21,7 @@ Nothing fetched is committed to this repository. Downloads, HTTP caches, and con
 - `nes_runs.json` — Current TASVideos NES publications whose ROM matches a supported board (mappers 0, 1, 2, 3, 4, 7).
 - `hard_cases.json` — Every game listed on [NESdev: Tricky-to-emulate games](https://www.nesdev.org/wiki/Tricky-to-emulate_games), its hardware dependency, board status, and matching TASVideos publication IDs.
 - `extreme_runs.json` — Extreme TASVideos runs (arbitrary code execution, game end glitch, total control, save glitch, multi-game input stream) with descriptions extracted from each publication page.
-- `benchmark_roms.json` — Entries from [NESdev: Emulator tests](https://www.nesdev.org/wiki/Emulator_tests) not yet fetched by `tools/fetch-test-roms.sh`, with URLs, licenses, board requirements, and descriptions.
+- `benchmark_roms.json` — Entries from [NESdev: Emulator tests](https://www.nesdev.org/wiki/Emulator_tests) beyond the first set of `tools/fetch-test-roms.sh`, with whether it fetches them now, URLs, licenses, board requirements, and descriptions.
 - `homebrew.json` — Freely distributable NES homebrew ROMs that exercise the hardware hard, with verified license sources.
 
 ## Tools

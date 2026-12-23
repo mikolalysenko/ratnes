@@ -730,7 +730,7 @@ class FrameCounterTests(unittest.TestCase):
     def test_4017_clock_that_meets_a_step_counts_once(self):
         """A write whose clock falls on the sequence's own half-frame step clocks the units once;
         the next one a write can make, two cycles later, counts as well, and one two cycles before
-        resets the counter ahead of the step. blargg's test_apu_2 needs the first
+        resets the counter ahead of the step. x0000's test_apu_2 needs the first
         (https://forums.nesdev.org/viewtopic.php?t=11174). Steps at 29829 (NTSC) and 33253 (PAL)."""
         for pal, step in ((False, 29829), (True, 33253)):
             for ahead, left in ((-2, 2), (0, 2), (2, 1)):
