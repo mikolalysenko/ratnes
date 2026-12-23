@@ -1760,11 +1760,11 @@ ends its message with `[file of books table=0]`.
 #### A price of several bytes
 
 In format 1 the price of a row is `g` plus one byte. Format 2 has a list of up to
-eight **terms**, so that a price can follow a distance of two bytes, a fraction and
-counters that fall, all at once:
+eight **terms**. A term is an address and a table `f` that says what each of the 256
+values of the byte counts for:
 
 ```text
-price = g + sum of weight * part        part = byte, or 255 - byte for a term that falls
+price = g + sum of f[byte]
 ```
 
 As before, the price may rise by at most `d` for every frame and not at all
@@ -1774,51 +1774,60 @@ the machine's RAM, and `g` is only the part that the row adds.
 | Field of the header | Content |
 |---|---|
 | Magic, format | `RLTJ`, `u32` = 2 |
-| Terms | count `u16`, at most 8; each: address `u16`, weight `u32`, direction `u8`: 0 = the byte itself, 1 = 255 - byte |
+| Terms | count `u16`, at most 8; each: address `u16`, then `f[0]` to `f[255]`, each `u32` |
 | `d` | `u32` |
 
-Everything after the header is as in format 1. A count above 8 or another direction
-is refused. A distance in `lo` and `hi` that rises by at most 2.5 a frame is, for
-example, the terms `(lo, 2, 0)` and `(hi, 512, 0)` with `d` = 5. If the program also
-keeps a fraction in a byte, `(fraction, 1, 0)`, `(lo, 256, 0)`, `(hi, 65536, 0)` and
-`d` = 640 say it without any rounding. No row rounds: the only division by `d` is the
-comparison at the bond. A term that falls gives a countdown a price: each step down
-costs its weight.
+Everything after the header is as in format 1. A count above 8 is refused. Any table
+is allowed, and an address may occur in several terms, whose values then add up. Some
+shapes:
+
+| The byte is | `f[v]` |
+|---|---|
+| the low or the high byte of a distance, `k` a pixel | `k * v`, `256 * k * v` |
+| a counter that falls, each step down costs `k` | `k * (255 - v)` |
+| a phase that is reached or not | 0 below it, `k` from it on |
+| a timer that only counts below a limit | `k * min(v, limit)` |
+
+For a distance that rises by at most 2.5 a frame, `f[v] = 2 * v` for `lo`,
+`512 * v` for `hi` and `d` = 5 say it without rounding. No row rounds: the only
+division by `d` is the comparison at the bond.
 
 **A write to a byte of a term.** For every state of the row's split, the byte has to
-be known exactly before and after the instruction, or the row is refused. What the
-next row may have as its `g` is
+be known exactly before and after the instruction, or the row is refused, whatever
+the table says. What the next row may have as its `g` is
 
 ```text
-g + weight * (part before) - weight * (part after)
+g + f[byte before] - f[byte after]        summed over the terms that are written
 ```
 
 and the next row needs one `g` for the whole split, so the worst pair of an old and a
-new value decides. That can't be negative. A byte that wraps from 0 to 255 is
-therefore a rise by 255 and not a fall by 1. The bytes that an interrupt pushes
-follow the same rule.
+new value decides. That can't be negative. With `f[v] = k * v`, a byte that wraps
+from 0 to 255 is therefore a rise by 255 and not a fall by 1. The bytes that an
+interrupt pushes follow the same rule.
 
-**The bond.** Let `top` be the greatest sum of the terms that the member's known bits
-and the sets listed in the entry allow. Let `bot` be the least sum that the known bits
-and the listed sets of the exit allow. With `h` and `h'` for the bounds of the member
-and of the exit's member it takes
+**The bond.** Let `top` be the sum of the greatest `f[v]` of each term over the values
+that the member's known bits and the sets listed in the entry allow. Let `bot` be the
+sum of the least ones over the values that the known bits and the listed sets of the
+exit allow. With `h` and `h'` for the bounds of the member and of the exit's member it
+takes
 
 ```text
 d * h + g(entry) + top < d * h' + d + g(exit) + bot
 ```
 
-So the exit has to say itself how far the bytes have come at least. In format 1, `top`
-is as it always was, the byte if the entry knows it and otherwise 255, and `bot` is 0.
+So the exit has to say itself how far the bytes have come at least. Format 1 is the
+one term `f[v] = v` with the bond as it always was: `top` is the byte if the entry
+knows it exactly and otherwise 255, and `bot` is 0.
 
 **Contracts.** There is no field for how much a contract may move the bytes. It is
-`g(entry) - g(exit)` in units of the price: if the distance has weight 2 and may rise
-by 3 inside the contract without a frame's end, the exit has a `g` that is 6 lower.
-The rows of the contract show it, and a caller adds it up by itself.
+`g(entry) - g(exit)` in units of the price: if a pixel counts for 2 and the distance
+may rise by 3 inside the contract without a frame's end, the exit has a `g` that is 6
+lower. The rows of the contract show it, and a caller adds it up by itself.
 
 **What a generator has to write.** A relation of the file is any set of pairs of byte
 values, so it can also say "the sum of the byte and something from 0 to 3". Take
 `CLC; LDA lo; ADC step; STA lo; LDA hi; ADC #0; STA hi`, where `step` has the set
-0 to 3 in the table, `K` is the weight of `lo` and `256 * K` that of `hi`:
+0 to 3 in the table, and a pixel counts for `K`:
 
 | Row at | Carry | Facts | Splits | `g` |
 |---|---|---|---|---|
@@ -1829,16 +1838,17 @@ values, so it can also say "the sum of the byte and something from 0 to 3". Take
 | `LDA hi` | 0 | | | `G - 3 * K` |
 | `LDA hi` | 1 | | | `G + 253 * K` |
 | `ADC #0` | 0 | `(A, hi)` in SAME | `A` | `G - 3 * K` |
-| `ADC #0` | 1 | `(A, hi)` in SAME | `A` | `G + 253 * K` |
+| `ADC #0` | 1 | `(A, hi)` in SAME | `A`, `hi` | `G + 253 * K` |
 | `STA hi`, not carried | 0 | `(A, hi)` in SAME | `A`, `hi` | `G - 3 * K` |
 | `STA hi`, carried | 0 | `(A, hi)` in NEXT | `A`, `hi` | `G + 253 * K` |
 | after it | 0 | | | `G - 3 * K` |
 
 The relations are SAME = `(v, v)`, UP = `(w + s, w)` for `s` from 0 to 3 without a
 carry, OVER = `(w + s - 256, w)` for those with one, and NEXT = `(w + 1, w)` for `w`
-below 255. The table's set of `hi` has to exclude 255 here; otherwise `ADC #0` can set
-the carry again, and that successor needs a row of its own. A pair is written with the
-address `$800` for A, `$801` for X and `$802` for Y.
+below 255. Every row lists a set for `hi` that excludes 255. The carried `ADC #0` is
+split on `hi` too, because only that set rules out `A` = 255, which would set the
+carry again. A pair is written with the address `$800` for A, `$801` for X and `$802`
+for Y. `tests/test_lift_terms.py` has these rows as a program that is accepted.
 
 - The low byte wraps before the high byte is raised. In between, the row's `g` has the
   253 steps that the price lost, and the store to `hi` spends them again.
@@ -1850,6 +1860,7 @@ address `$800` for A, `$801` for X and `$802` for Y.
   byte `p` with `hi`, then the step into the exit's row may use that pair to show the
   set of `hi`, provided that `p` is exact in the row before the step or in each state
   of its split. At the return from a contract only the facts of its exit count.
+- A row may list two sets for the same byte. The byte is then in both.
 - If all parts of the bound are in one price, time saved in one of them isn't lost in
   another: what one term gains, `g` or another term can use.
 
