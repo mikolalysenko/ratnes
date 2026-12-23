@@ -1,0 +1,230 @@
+//! Contracts that start at a row of a gate. A book shows what holds between
+//! the entry of a contract and its exits. The contract serves the row if all
+//! states of the row are in the entry, and if every exit is in a member of the
+//! certificate or in a row of a gate, at prices that fit.
+//! See specs/TypedGate.antt.
+#![dialect(Rust)]
+
+use crate::abs::TB_TRUE;
+use crate::cert::{self, Certificate};
+use crate::pot::PotRecV3;
+use crate::typed::{Pact, Row};
+use crate::typed_edge;
+use crate::typed_gate::{self, Gate, Miss, Part, MUCH};
+use crate::typed_joint::{Bond, Joint};
+use crate::typed_law;
+use crate::typed_pass;
+use crate::typed_price;
+
+ghost { from native.List use get_elem?, get_or };
+ghost { from std.Option use some };
+
+/// Row number row of gate number gate.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Spot {
+    pub gate: usize,
+    pub row: usize,
+}
+
+/// Where a book has the number of a member, a number from here on names a row
+/// of a gate instead.
+const GATES: u32 = 0x8000_0000;
+
+/// The row that the number names, or None if it is that of a member.
+pub(crate) fn spot(n: u32) -> Option<Spot> {
+    if n < GATES { return None; }
+    let k = n - GATES;
+    Some(Spot { gate: (k / 65536) as usize, row: (k % 65536) as usize })
+}
+
+/// There is such a row.
+pub(crate) fn exists(gs: &[Gate], at: Spot) -> bool
+    ensures sem {
+        result ≡ true →
+        (g : types.typed_gate-Gate) × (r : types.typed-Row) × specs.typed_gate.RowAt gs.now at.gate at.row g r
+    }
+{
+    at.gate < gs.len() && at.row < gs[at.gate].rows.len()
+}
+
+// What is left for the exits: with the price of the entry and have added to
+// the claim there is no more than need and the price of the row.
+#[derive(Copy, Clone)]
+struct Due {
+    need: u64,
+    have: u64,
+}
+
+// The states of row r of gate g are all in the entry of the contract that the
+// roots name in book k.
+fn door(g: &Gate, r: &Row, j: &Joint, roots: &[u32], k: usize, miss: &mut Miss) -> bool
+    requires inside { k < length j.now.sides }
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys g.now.table r.now s →
+        specs.typed_law.Lawful j.now.table s × specs.typed_gate.OpenAt j.now roots.now s k
+    }
+{
+    miss.note(Part::Root, k as u16);
+    if k >= roots.len() { return false; }
+    let ps = &j.sides[k].pacts;
+    let i = roots[k] as usize;
+    if i >= ps.len() { return false; }
+    if k > 0 && ps[i].exits.len() != 0 { return false; }
+    typed_gate::crosses(&g.table, r, &j.table, &ps[i].entry, miss)
+}
+
+fn doors(g: &Gate, r: &Row, j: &Joint, roots: &[u32], miss: &mut Miss) -> bool
+    requires some_book { 0 < length j.now.sides }
+    ensures sem {
+        result ≡ true → (s : specs.LState) → specs.typed_gate.Obeys g.now.table r.now s →
+        specs.typed_law.Lawful j.now.table s × specs.typed_joint.Opens j.now roots.now s
+    }
+{
+    let mut k: usize = 0;
+    while k < j.sides.len() {
+        if !door(g, r, j, roots, k, miss) { return false; }
+        k += 1;
+    }
+    true
+}
+
+// Exit x is in member number k, and what the price has left of the claim is
+// covered by the bound of that member.
+fn home(
+    c: &Certificate, pots: &[PotRecV3], raw: &[u8], off: usize, count: usize,
+    j: &Joint, x: &Row, due: Due, k: usize, miss: &mut Miss,
+) -> bool
+    requires raw_ok { off + count * 4 ≤ length raw.now }
+    requires valid { specs.CertStructOk (specs.with_ram c.now raw.now off count true) }
+    requires low { (due.need < 2 ^ 52) × (due.have < 2 ^ 52) }
+    ensures sem {
+        result ≡ true →
+        specs.typed_gate.Home (specs.with_ram c.now raw.now off count true) pots.now j.now x.now due.need due.have
+    }
+{
+    miss.note(Part::Member, 0);
+    if k >= c.members.len() || k >= pots.len() { return false; }
+    let m = c.members[k];
+    if m.started != TB_TRUE || !typed_pass::plain(pots[k]) { return false; }
+    if !cert::member_subsumes_state_raw(c, raw, off, count, true, k, &x.st) { return false; }
+    miss.note(Part::Price, 0);
+    if !typed_pass::small(j.d, m.h) { return false; }
+    let low = typed_price::low(&j.table, &x.ones, &x.st, &j.terms);
+    let end = (j.d as u64) * (m.h as u64) + (j.d as u64 + (x.g as u64 + low));
+    due.need <= end + due.have
+}
+
+// Exit x is in a row of a gate, and the claim there covers what is left.
+fn onward(gs: &[Gate], j: &Joint, x: &Row, due: Due, at: Spot, miss: &mut Miss) -> bool
+    requires low { (due.need < 2 ^ 52) × (due.have < 2 ^ 52) }
+    ensures sem { result ≡ true → specs.typed_gate.Onward gs.now j.now x.now due.need due.have }
+{
+    miss.note(Part::Number, 0);
+    if !exists(gs, at) { return false; }
+    let g = &gs[at.gate];
+    let r = &g.rows[at.row];
+    miss.note(Part::Step, 0);
+    if g.d != j.d { return false; }
+    miss.note(Part::Stray, 0);
+    if typed_law::stray(&j.table, x) { return false; }
+    if !typed_gate::crosses(&j.table, x, &g.table, r, miss) { return false; }
+    miss.note(Part::Price, 0);
+    if g.claim >= MUCH { return false; }
+    let Some(to) = typed_gate::dearer(&j.table, x, &j.terms, r, &g.terms) else { return false };
+    due.need + to.up <= g.claim + due.have + to.down
+}
+
+// Every exit of contract p is at the place that js has for it.
+fn all_leave(
+    c: &Certificate, pots: &[PotRecV3], raw: &[u8], off: usize, count: usize,
+    gs: &[Gate], j: &Joint, p: &Pact, due: Due, js: &[u32], miss: &mut Miss,
+) -> bool
+    requires raw_ok { off + count * 4 ≤ length raw.now }
+    requires valid { specs.CertStructOk (specs.with_ram c.now raw.now off count true) }
+    requires low { (due.need < 2 ^ 52) × (due.have < 2 ^ 52) }
+    ensures sem {
+        result ≡ true → specs.typed_gate.LeaveTo (specs.with_ram c.now raw.now off count true) pots.now
+            gs.now j.now p.now due.need due.have (length p.now.exits)
+    }
+{
+    miss.note(Part::Number, 0);
+    if js.len() != p.exits.len() { return false; }
+    let mut i: usize = 0;
+    while i < p.exits.len() {
+        miss.exit = Some(i);
+        let x = &p.exits[i];
+        let fits = match spot(js[i]) {
+            Some(at) => onward(gs, j, x, due, at, miss),
+            None => home(c, pots, raw, off, count, j, x, due, js[i] as usize, miss),
+        };
+        if !fits { return false; }
+        i += 1;
+    }
+    miss.exit = None;
+    true
+}
+
+/// The contracts that bond b names serve the row at of the gates.
+pub(crate) fn serves(
+    prg: &[u8], c: &Certificate, pots: &[PotRecV3], raw: &[u8], off: usize, count: usize,
+    gs: &[Gate], j: &Joint, b: &Bond, at: Spot, miss: &mut Miss,
+) -> bool
+    requires raw_ok { off + count * 4 ≤ length raw.now }
+    requires valid { specs.CertStructOk (specs.with_ram c.now raw.now off count true) }
+    requires sound {
+        (length j.now.sides ≡ 0) ⊎ specs.typed_joint.Allied prg.now c.now.goals j.now
+    }
+    ensures sem {
+        result ≡ true → (g : types.typed_gate-Gate) (r : types.typed-Row) →
+        specs.typed_gate.RowAt gs.now at.gate at.row g r →
+        specs.typed_gate.Served prg.now (specs.with_ram c.now raw.now off count true) pots.now gs.now g r
+    }
+{
+    miss.note(Part::Number, 0);
+    if !exists(gs, at) { return false; }
+    let g = &gs[at.gate];
+    let r = &g.rows[at.row];
+    miss.note(Part::Root, 0);
+    if j.sides.len() == 0 || b.roots.len() == 0 { return false; }
+    let i = b.roots[0] as usize;
+    if i >= j.sides[0].pacts.len() { return false; }
+    let p = &j.sides[0].pacts[i];
+    miss.note(Part::Step, 0);
+    if g.d != j.d { return false; }
+    if !doors(g, r, j, &b.roots, miss) { return false; }
+    miss.note(Part::Price, 0);
+    if g.claim >= MUCH { return false; }
+    let Some(from) = typed_gate::dearer(&g.table, r, &g.terms, &p.entry, &j.terms) else { return false };
+    let due = Due { need: g.claim + from.up, have: from.down };
+    all_leave(c, pots, raw, off, count, gs, j, p, due, &b.dests, miss)
+}
+
+/// Every state of member i is in row r of gate g, and the claim there covers
+/// the bound of the member. It has to be started, since a claim counts every
+/// frame.
+pub(crate) fn enters(
+    prg: &[u8], c: &Certificate, pots: &[PotRecV3], raw: &[u8], off: usize, count: usize,
+    g: &Gate, r: &Row, i: usize, miss: &mut Miss,
+) -> bool
+    requires raw_ok { off + count * 4 ≤ length raw.now }
+    requires valid { specs.CertStructOk (specs.with_ram c.now raw.now off count true) }
+    requires promise {
+        specs.typed_gate.Kept prg.now (specs.with_ram c.now raw.now off count true) pots.now g.now r.now
+    }
+    ensures sem {
+        result ≡ true →
+        specs.routine.Passage prg.now (specs.with_ram c.now raw.now off count true) pots.now i
+    }
+{
+    miss.note(Part::Start, 0);
+    if i >= c.members.len() || i >= pots.len() { return false; }
+    let m = c.members[i];
+    if m.started != TB_TRUE || !typed_pass::plain(pots[i]) { return false; }
+    miss.note(Part::Member, 0);
+    let a = cert::member_to_abs_state_raw(c, raw, off, count, true, i);
+    if !typed_law::lawful(&g.table, &a) || !typed_edge::enters(&g.table, &a, r) { return false; }
+    miss.note(Part::Price, 0);
+    if !typed_pass::small(g.d, m.h) { return false; }
+    let Some(most) = typed_price::high(&g.table, &r.ones, &a, &g.terms, false) else { return false };
+    (g.d as u64) * (m.h as u64) + (r.g as u64 + most) < g.claim
+}
