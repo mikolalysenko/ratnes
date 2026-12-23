@@ -683,8 +683,9 @@ hardening iterations):
 
 On 2026-12-23 both forms (`s5` and `s5 --all-fpg`) were run against every input saved since
 the campaign, about 27.8 million steps from power-on, and against the saved steps that had
-broken later versions. The 20 published runs still pass. Ten kinds of step do not, in either
-form, with the same drop in both. A valid potential may fall by at most 1:
+broken later versions. An input with two players was added the same day. The 20 published runs
+still pass. Eleven kinds of step do not, in either form. The drop is the same in both, except
+for the two-player step (258 in `s5 --all-fpg`). A valid potential may fall by at most 1:
 
 | Level | Step | Drop | Checked |
 |---|---|---:|---|
@@ -694,6 +695,7 @@ form, with the same drop in both. A valid potential may fall by at most 1:
 | 1-1 | restart at the halfway point after a death | 336 | whole run |
 | 1-2 | start of the level after a death | 314 | whole run |
 | 8-4 | first room, second time round: one step back, no death | 272 | the state only |
+| 1-1 | two players: the second has lost a life and the first restarts at the halfway point | 257 | whole run |
 | 1-2 | restart at the halfway point after a death | 84 | whole run |
 | 1-1 | black screen before the level after a death | 22 | the state only |
 | 8-4 | from the second room into the third over the top, no death | 11 | whole run |
@@ -703,11 +705,13 @@ form, with the same drop in both. A valid potential may fall by at most 1:
 the tool as it is in this repository, and gave the drop at that step.
 
 - **Why the campaign missed them** (argued from these inputs, not measured): its random walks
-  were 300 steps long and began in states of the 20 published runs, in which nobody dies. From
-  the death to the broken step it takes 363 to 420 steps.
+  were 300 steps long and began in states of the 20 published runs, in which nobody dies and
+  nobody plays with a second player. In the inputs with one player it takes 363 to 420 steps
+  from the death to the broken step.
 - **What it means:** `s5` does not bound anything, not even under the assumptions listed in
-  this document. In five of the six whole runs with a death it is too high during the death,
-  so lowering it there may not change the value at Start. The steps without a death have no
+  this document. In five of the six whole runs with one player and a death it is too high during
+  the death, so lowering it there may not change the value at Start. The two-player step has not
+  been examined in this way. The steps without a death have no
   such way out. None of these inputs finishes the game faster than the published run.
 - **What comes next:** a new version with fewer pieces is being built level by level. No figure
   for the whole game will be given until every level has passed inputs with deaths and
