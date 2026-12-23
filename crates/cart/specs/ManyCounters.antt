@@ -1,0 +1,265 @@
+-- What the interrupt counters of the cartridges are after many clocks.
+--
+-- For a board `X`, `X_clocks n b` is the clock that the board's own specification gives, `n` times
+-- one after the other, and `X_clocks_eq` is the same as a formula, which `src/many.rt` computes.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Boards use fme7_cpu_clock, mmc1_cpu_clock, mmc3_cpu_clock, mmc3_is_mcacc
+from Rattle.cart.specs.Fcg use fcg_cpu_clock, fcg_reg
+from Rattle.cart.specs.Iterate use either, if_false, if_true, iterate, iterate_fixed, iterate_is
+from Rattle.cart.types use
+    board-fcg-Fcg as Fcg,
+    board-fme7-Fme7 as Fme7,
+    board-mmc1-Mmc1 as Mmc1,
+    board-mmc3-Mmc3 as Mmc3
+from RattleGenerated.Prelude use
+    Bool, bit_and, cond, eqb, false, leb, ltb, min, not, refl, true, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌,
+    ◌≤◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+-- ============================================================================
+-- A counter of 16 bits that goes down and around
+-- ============================================================================
+
+-- `n` clocks later.
+abbrev pub down : (count n : ℕ) → ℕ
+down count n = (count + 65536 - n % 65536) % 65536
+
+down_none : (c : ℕ) → c < 65536 → down c 0 ≡ c
+down_none c small = omega
+
+down_next : (c n : ℕ) → c < 65536 → down c (suc n) ≡ (down c n + 65535) % 65536
+down_next c n small = omega
+
+-- It has met a clock at 0 as soon as there were more clocks than it had to go.
+due_none : (c : ℕ) (p : Bool) → (p || ltb c 0) ≡ p
+due_none c p = grind
+
+due_next : (c n : ℕ) (p : Bool) → c < 65536
+    → (p || ltb c (suc n)) ≡ ((p || ltb c n) || eqb (down c n) 0)
+due_next c n p small = grind
+
+-- ============================================================================
+-- MMC1: a write is ignored that comes right after another
+-- ============================================================================
+
+pub mmc1_clocks : (n : ℕ) → Mmc1 → Mmc1
+mmc1_clocks n b = iterate mmc1_cpu_clock n b
+
+pub mmc1_clocks_is : (n : ℕ) (b : Mmc1) → mmc1_clocks n b ≡ iterate mmc1_cpu_clock n b
+unfolding mmc1_clocks
+mmc1_clocks_is n b = refl
+
+abbrev mmc1_at : Mmc1 → (cooldown : ℕ) → Mmc1
+mmc1_at b cooldown = record b { write_cooldown = cooldown }
+
+mmc1_clock_at : (b : Mmc1) (w : ℕ) → mmc1_cpu_clock (mmc1_at b w) ≡ mmc1_at b (w - 1)
+mmc1_clock_at b zero = refl
+mmc1_clock_at b (suc w) =
+    let more : ltb 0 (suc w) ≡ true = grind in
+    rw more refl
+
+pub mmc1_clocks_eq : (n : ℕ) (b : Mmc1)
+    → mmc1_clocks n b ≡ record b { write_cooldown = b.write_cooldown - n }
+unfolding mmc1_clocks
+mmc1_clocks_eq n b =
+    let none : b.write_cooldown - 0 ≡ b.write_cooldown = omega in
+    let next : (k : ℕ) → mmc1_at b (b.write_cooldown - suc k) ≡ mmc1_cpu_clock (mmc1_at b (b.write_cooldown - k)) =
+        λ k. let less : b.write_cooldown - suc k ≡ b.write_cooldown - k - 1 = omega in
+            ap (mmc1_at b) less ∙ sym (mmc1_clock_at b (b.write_cooldown - k)) in
+    sym (iterate_is mmc1_cpu_clock (λ k. mmc1_at b (b.write_cooldown - k)) b (ap (mmc1_at b) none) next n)
+
+-- ============================================================================
+-- MMC3: how long PPU A12 has been low, up to 8. This clock never interrupts.
+-- ============================================================================
+
+pub mmc3_clocks : (n : ℕ) → Mmc3 → Mmc3
+mmc3_clocks n b = iterate mmc3_cpu_clock n b
+
+pub mmc3_clocks_is : (n : ℕ) (b : Mmc3) → mmc3_clocks n b ≡ iterate mmc3_cpu_clock n b
+unfolding mmc3_clocks
+mmc3_clocks_is n b = refl
+
+abbrev mmc3_at : Mmc3 → (low : ℕ) → Mmc3
+mmc3_at b low = record b { a12_low_cycles = low }
+
+mmc3_clock_at : (b : Mmc3) (low : ℕ) → mmc3_is_mcacc b ≡ false → b.a12_last ≡ false → low ≤ 8
+    → mmc3_cpu_clock (mmc3_at b low) ≡ mmc3_at b (min (low + 1) 8)
+unfolding mmc3_cpu_clock
+mmc3_clock_at b low filters is_low small =
+    elim (either (ltb low 8)) [
+        inl below ↦
+            let one_more : low + 1 ≡ min (low + 1) 8 = grind in
+            let counts : (not (mmc3_is_mcacc b) && not b.a12_last && ltb low 8) ≡ true =
+                rw (filters, is_low, below) refl in
+            if_true (mmc3_at b (low + 1)) (mmc3_at b low) counts ∙ ap (mmc3_at b) one_more
+        | inr enough ↦
+            let no_more : low ≡ min (low + 1) 8 = grind in
+            let waits : (not (mmc3_is_mcacc b) && not b.a12_last && ltb low 8) ≡ false =
+                rw (filters, is_low, enough) refl in
+            if_false (mmc3_at b (low + 1)) (mmc3_at b low) waits ∙ ap (mmc3_at b) no_more
+    ]
+
+mmc3_clocks_on : (n : ℕ) (b : Mmc3) → mmc3_is_mcacc b ≡ false → b.a12_last ≡ false → b.a12_low_cycles ≤ 8
+    → iterate mmc3_cpu_clock n b ≡ mmc3_at b (min (b.a12_low_cycles + n) 8)
+mmc3_clocks_on n b filters is_low small =
+    let low = b.a12_low_cycles in
+    let none : min (low + 0) 8 ≡ low = omega in
+    let next : (k : ℕ) → mmc3_at b (min (low + suc k) 8) ≡ mmc3_cpu_clock (mmc3_at b (min (low + k) 8)) =
+        λ k. let more : min (low + suc k) 8 ≡ min (min (low + k) 8 + 1) 8 = omega in
+            let within : min (low + k) 8 ≤ 8 = omega in
+            ap (mmc3_at b) more ∙ sym (mmc3_clock_at b (min (low + k) 8) filters is_low within) in
+    sym (iterate_is mmc3_cpu_clock (λ k. mmc3_at b (min (low + k) 8)) b (ap (mmc3_at b) none) next n)
+
+mmc3_clock_mcacc : (b : Mmc3) → mmc3_is_mcacc b ≡ true → mmc3_cpu_clock b ≡ b
+unfolding mmc3_cpu_clock
+mmc3_clock_mcacc b mcacc = rw mcacc refl
+
+mmc3_clock_high : (b : Mmc3) → mmc3_is_mcacc b ≡ false → b.a12_last ≡ true → mmc3_cpu_clock b ≡ b
+unfolding mmc3_cpu_clock
+mmc3_clock_high b filters is_high = rw (filters, is_high) refl
+
+pub mmc3_clocks_eq : (n : ℕ) (b : Mmc3) → b.a12_low_cycles ≤ 8
+    → mmc3_clocks n b
+        ≡ cond (mmc3_is_mcacc b || b.a12_last) b
+            (record b { a12_low_cycles = min (b.a12_low_cycles + n) 8 })
+unfolding mmc3_clocks
+mmc3_clocks_eq n b small =
+    elim (either (mmc3_is_mcacc b)) [
+        inl mcacc ↦ iterate_fixed mmc3_cpu_clock b (mmc3_clock_mcacc b mcacc) n ∙ sym (rw mcacc refl)
+        | inr filters ↦ elim (either b.a12_last) [
+            inl is_high ↦
+                iterate_fixed mmc3_cpu_clock b (mmc3_clock_high b filters is_high) n
+                ∙ sym (rw (filters, is_high) refl)
+            | inr is_low ↦ mmc3_clocks_on n b filters is_low small ∙ sym (rw (filters, is_low) refl)
+        ]
+    ]
+
+-- ============================================================================
+-- Bandai's FCG boards
+-- ============================================================================
+
+pub fcg_clocks : (n : ℕ) → Fcg → Fcg
+fcg_clocks n b = iterate fcg_cpu_clock n b
+
+pub fcg_clocks_is : (n : ℕ) (b : Fcg) → fcg_clocks n b ≡ iterate fcg_cpu_clock n b
+unfolding fcg_clocks
+fcg_clocks_is n b = refl
+
+abbrev fcg_at : Fcg → (count : ℕ) → (pending : Bool) → Fcg
+fcg_at b count pending = record b { irq_count = count; irq_pending = pending }
+
+fcg_clock_at : (b : Fcg) (c : ℕ) (p : Bool) → eqb (bit_and (fcg_reg b 10) 1) 0 ≡ false
+    → fcg_cpu_clock (fcg_at b c p) ≡ fcg_at b ((c + 65535) % 65536) (p || eqb c 0)
+fcg_clock_at b c p on = rw on refl
+
+fcg_clocks_on : (n : ℕ) (b : Fcg) → eqb (bit_and (fcg_reg b 10) 1) 0 ≡ false → b.irq_count < 65536
+    → iterate fcg_cpu_clock n b ≡ fcg_at b (down b.irq_count n) (b.irq_pending || ltb b.irq_count n)
+fcg_clocks_on n b on small =
+    let c = b.irq_count in
+    let p = b.irq_pending in
+    let next : (k : ℕ) → fcg_at b (down c (suc k)) (p || ltb c (suc k))
+            ≡ fcg_cpu_clock (fcg_at b (down c k) (p || ltb c k)) =
+        λ k. ap₂ (fcg_at b) (down_next c k small) (due_next c k p small)
+            ∙ sym (fcg_clock_at b (down c k) (p || ltb c k) on) in
+    sym (iterate_is fcg_cpu_clock (λ k. fcg_at b (down c k) (p || ltb c k)) b
+        (ap₂ (fcg_at b) (down_none c small) (due_none c p)) next n)
+
+pub fcg_clocks_eq : (n : ℕ) (b : Fcg) → b.irq_count < 65536
+    → fcg_clocks n b
+        ≡ cond (eqb (bit_and (fcg_reg b 10) 1) 0) b
+            (record b { irq_count = down b.irq_count n; irq_pending = b.irq_pending || ltb b.irq_count n })
+unfolding fcg_clocks
+fcg_clocks_eq n b small =
+    elim (either (eqb (bit_and (fcg_reg b 10) 1) 0)) [
+        inl off ↦
+            let same : fcg_cpu_clock b ≡ b = rw off refl in
+            iterate_fixed fcg_cpu_clock b same n ∙ sym (rw off refl)
+        | inr on ↦ fcg_clocks_on n b on small ∙ sym (rw on refl)
+    ]
+
+-- ============================================================================
+-- Sunsoft FME-7
+-- ============================================================================
+
+pub fme7_clocks : (n : ℕ) → Fme7 → Fme7
+fme7_clocks n b = iterate fme7_cpu_clock n b
+
+pub fme7_clocks_is : (n : ℕ) (b : Fme7) → fme7_clocks n b ≡ iterate fme7_cpu_clock n b
+unfolding fme7_clocks
+fme7_clocks_is n b = refl
+
+abbrev fme7_at : Fme7 → (count : ℕ) → (pending : Bool) → Fme7
+fme7_at b count pending = record b { irq_counter = count; irq_pending = pending }
+
+fme7_pending : (e p : Bool) → cond e true p ≡ (p || (e && true))
+fme7_pending true true = refl
+fme7_pending true false = refl
+fme7_pending false true = refl
+fme7_pending false false = refl
+
+fme7_kept : (e p : Bool) → p ≡ (p || (e && false))
+fme7_kept true true = refl
+fme7_kept true false = refl
+fme7_kept false true = refl
+fme7_kept false false = refl
+
+fme7_clock_at : (b : Fme7) (c : ℕ) (p : Bool) → b.irq_counter_enable ≡ true → c < 65536
+    → fme7_cpu_clock (fme7_at b c p)
+        ≡ fme7_at b ((c + 65535) % 65536) (p || (b.irq_enable && eqb c 0))
+fme7_clock_at b c p on small =
+    let due = fme7_at b 65535 (cond b.irq_enable true p) in
+    let less = fme7_at b (c - 1) p in
+    if_true (cond (eqb c 0) due less) (fme7_at b c p) on
+    ∙ elim (either (eqb c 0)) [
+        inl at_end ↦
+            let around : 65535 ≡ (c + 65535) % 65536 = grind in
+            let q : (p || (b.irq_enable && true)) ≡ (p || (b.irq_enable && eqb c 0)) =
+                ap (λ t. p || (b.irq_enable && t)) (sym at_end) in
+            if_true due less at_end ∙ ap₂ (fme7_at b) around (fme7_pending b.irq_enable p ∙ q)
+        | inr before ↦
+            let one_less : c - 1 ≡ (c + 65535) % 65536 = grind in
+            let q : (p || (b.irq_enable && false)) ≡ (p || (b.irq_enable && eqb c 0)) =
+                ap (λ t. p || (b.irq_enable && t)) (sym before) in
+            if_false due less before ∙ ap₂ (fme7_at b) one_less (fme7_kept b.irq_enable p ∙ q)
+    ]
+
+fme7_due_none : (c : ℕ) (e p : Bool) → (p || (e && ltb c 0)) ≡ p
+fme7_due_none c e p = grind
+
+fme7_due_next : (c n : ℕ) (e p : Bool) → c < 65536
+    → (p || (e && ltb c (suc n))) ≡ ((p || (e && ltb c n)) || (e && eqb (down c n) 0))
+fme7_due_next c n e p small = grind
+
+fme7_clocks_on : (n : ℕ) (b : Fme7) → b.irq_counter_enable ≡ true → b.irq_counter < 65536
+    → iterate fme7_cpu_clock n b
+        ≡ fme7_at b (down b.irq_counter n) (b.irq_pending || (b.irq_enable && ltb b.irq_counter n))
+fme7_clocks_on n b on small =
+    let c = b.irq_counter in
+    let p = b.irq_pending in
+    let e = b.irq_enable in
+    let next : (k : ℕ) → fme7_at b (down c (suc k)) (p || (e && ltb c (suc k)))
+            ≡ fme7_cpu_clock (fme7_at b (down c k) (p || (e && ltb c k))) =
+        λ k. let within : down c k < 65536 = omega in
+            ap₂ (fme7_at b) (down_next c k small) (fme7_due_next c k e p small)
+            ∙ sym (fme7_clock_at b (down c k) (p || (e && ltb c k)) on within) in
+    sym (iterate_is fme7_cpu_clock (λ k. fme7_at b (down c k) (p || (e && ltb c k))) b
+        (ap₂ (fme7_at b) (down_none c small) (fme7_due_none c e p)) next n)
+
+pub fme7_clocks_eq : (n : ℕ) (b : Fme7) → b.irq_counter < 65536
+    → fme7_clocks n b
+        ≡ cond b.irq_counter_enable
+            (record b {
+                irq_counter = down b.irq_counter n;
+                irq_pending = b.irq_pending || (b.irq_enable && ltb b.irq_counter n);
+            })
+            b
+unfolding fme7_clocks
+fme7_clocks_eq n b small =
+    elim (either b.irq_counter_enable) [
+        inl on ↦ fme7_clocks_on n b on small ∙ sym (rw on refl)
+        | inr off ↦
+            let same : fme7_cpu_clock b ≡ b = rw off refl in
+            iterate_fixed fme7_cpu_clock b same n ∙ sym (rw off refl)
+    ]
