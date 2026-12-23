@@ -352,6 +352,22 @@ class MovieFormats(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(b"|0|R......A|||\n", self.read("sp_out.fm2"))
 
+    def test_fm2_blank_lines_mean_nothing(self):
+        # Published movies have them in the header and between frames; FCEUX plays such files.
+        plain = valid_fm2()
+        lines = plain.splitlines(keepends=True)
+        for name, data in (("lf", b"\n".join(lines) + b"\n\n"), ("crlf", b"\r\n".join(
+                line.replace(b"\n", b"\r\n") for line in lines) + b"\r\n")):
+            with self.subTest(name):
+                out = {}
+                for kind, content in (("plain", plain), ("blank", data)):
+                    path = self.write(f"{kind}_{name}.fm2", content)
+                    back = os.path.join(self.dir.name, f"{kind}_{name}.rnm")
+                    done = ratnes("movie", "convert", path, back)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    out[kind] = self.read(f"{kind}_{name}.rnm")
+                self.assertEqual(out["blank"], out["plain"])
+
     def test_fm2_crlf_accepted(self):
         data = valid_fm2().replace(b"\n", b"\r\n")
         path = self.write("crlf.fm2", data)
@@ -410,7 +426,6 @@ class MovieFormats(unittest.TestCase):
             ("bad_checksum_len", b"version 3\nromChecksum base64:AAAA\n"),
             ("bad_checksum_padbits", b"version 3\nromChecksum base64:AAAAAAAAAAAAAAAAAAAAAB==\n"),
             ("header_after_frame", b"version 3\nport0 1\nport1 0\nport2 0\n|0|........|||\ncomment late\n"),
-            ("blank_line", b"version 3\n\nport0 1\n"),
             ("few_pipes", b"version 3\nport0 1\nport1 0\nport2 0\n|0|........||\n"),
             ("many_pipes", b"version 3\nport0 1\nport1 0\nport2 0\n|0|........|..|||\n"),
             ("empty_cmd", b"version 3\nport0 1\nport1 0\nport2 0\n||........|||\n"),
