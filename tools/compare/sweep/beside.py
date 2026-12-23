@@ -12,7 +12,9 @@ trace against ratnes's RAM after the frame's last CPU cycle and after the one be
 PLAN is a list of runs: id, rom (.nes, or a .zip with one), pad, trace (path without
 `.ramtrace.gz`), and optionally frames, region, and what a console leaves to chance: get_first,
 dot_offset and alignment (where the clocks stand at power-on; on PAL Mesen's place is alignment 3),
-reset_point, and reset_half (0 or 1: which half of an APU cycle a reset falls in).
+reset_point, reset_half (0 or 1: which half of an APU cycle a reset falls in) and reset_dot_offset
+(which dot of a CPU cycle the PPU restarts at). Mesen 2.1.1 restarts both clocks from the same place
+at every reset, wherever they stood: beside its traces that is reset_dot_offset 1 and reset_half 0.
 One JSON line comes out for each: how many frames were `equal`, `earlier` (equal one cycle before
 the end), equal but for the stack page (`stack`: bytes above the stack pointer are never read),
 and the ranges of frames that `differ`. Nothing is written elsewhere.
@@ -127,6 +129,8 @@ def play(task):
                     run.get("region", "ntsc"), "fill", 0, run["alignment"], 0xEE, 0xFF,
                     run.get("get_first"), run.get("dot_offset")))
             options = ["--movie", header, "--force"]
+        if run.get("reset_dot_offset") is not None:
+            options += ["--reset-dot-offset", str(run["reset_dot_offset"])]
         machine = Machine(ratnes, rom, run.get("region", "ntsc"), options)
         try:
             for f in range(n):

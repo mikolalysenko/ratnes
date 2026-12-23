@@ -451,6 +451,11 @@ class RunnerHelperTests(unittest.TestCase):
         lines = text.strip().splitlines()
         self.assertIn("f . ........ .......A", lines)
         self.assertEqual(lines[-2:], ["e 20000 r ....T... ........", "e 20001 . ....T... ........"])
+        # Where the clocks stand at power-on is in the header only when it was asked for.
+        self.assertFalse([line for line in lines if "get-first" in line or "dot-offset" in line])
+        lines = make_rnm_movie(pad, get_first=1, dot_offset=2).strip().splitlines()
+        self.assertLess(lines.index("power-on.get-first 1"), lines.index("port0 gamepad"))
+        self.assertLess(lines.index("power-on.dot-offset 2"), lines.index("port0 gamepad"))
 
     def test_read_rom_vectors(self):
         prg = bytearray(16384)

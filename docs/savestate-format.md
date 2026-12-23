@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`18`** (`nes::FORMAT_VERSION`).
+Format version: **`19`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `19`: added `restart_dot` (`u8`) to `PPU\0` behind `skips_dot`, in `save` and `key`: the dot at which the PPU restarts on a reset.
 - Version `18`: `PPU\0` follows a pixel through the chip's own latches, in `save` and `key`. Gone are `out_pipe` and `sprite0_hit_pending`. New are `ctrl_out`, `mask_out` and `out_wait` in `out_pipe`'s place and a section `PixelState` at the end, and `latch_at` in the background keeps the whole attribute byte, and the sprites end with `row_turns` (`bool`).
 - Version `17`: the sprites in `PPU\0` have `eval_copies` (`bool`) behind `eval_from`, and `addr_held` became a `u8`, in `save` and `key`: what a write to `$2003` leaves of evaluation's own step.
 - Version `16`: added `memories_readable` and `skips_dot` (both `bool`) to `PPU\0` behind `reset_wired`, in `save` and `key`: which PPU of the region it is.
@@ -53,8 +54,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `18` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `18` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `19` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `19` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -102,6 +103,7 @@ Fields that *are* kept in `key` because future execution can still observe them:
 - `Ppu::latch_decay_dots` (read every dot by I/O latch decay)
 - `Ppu::warmup_enabled` (read by `Ppu::reset`)
 - `Ppu::reset_wired` (read by `Ppu::reset`, and by `Nes::cycle` for the cartridge's lockout chip)
+- `Ppu::restart_dot` (read by `Ppu::reset`)
 - `Ppu::memories_readable` (read by reads of `$2004` and `$2007`), `Ppu::skips_dot` (read at the end of the pre-render line)
 - `Ppu::oam_prerender_copy` (read on pre-render dot 0 when rendering starts with `oam_addr >= 8`)
 - `SpriteState::addr_copies` (read by writes to `$2003`)
@@ -149,7 +151,7 @@ Owner: `crates/ppu/src/state.rt`.
 4. `ciram`: `[u8; 2048]`, `oam`: `[u8; 256]`, `palette`: `[u8; 32]`
 5. `latch_decay_dots`: `u64`
 6. *(save only)* `power_on_oam`: `[u8; 256]`, `power_on_palette`: `[u8; 32]`, `power_on_vblank`: `bool`, `power_on_sprite_overflow`: `bool`
-7. `warmup_enabled`: `bool`, `oam_prerender_copy`: `bool`, `reset_wired`: `bool`, `memories_readable`: `bool`, `skips_dot`: `bool`
+7. `warmup_enabled`: `bool`, `oam_prerender_copy`: `bool`, `reset_wired`: `bool`, `memories_readable`: `bool`, `skips_dot`: `bool`, `restart_dot`: `u8`
 8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_WAIT_MAX`), `v_copy_delay` (`<= V_COPY_WAIT_MAX`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_PENDING_MAX`), `ppudata_read_cooldown` (`<= PPUDATA_WRITE_COOLDOWN`), `ctrl_out`, `mask_out`, `out_wait` (`<= 2`), `io_latch`, `latch_age` (`[u64; 8]`)
 9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `sprite_overflow_pending`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `warming_up` (all `bool`)
 10. Background (`BgState`): `latch_nt`, `latch_at`, `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`), `early` (`bool`), `was_on` (`bool`), `next_access` (`<= 12`), `addr_high` (`<= 63`)
