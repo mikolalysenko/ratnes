@@ -57,22 +57,27 @@ stack where that program writes 0 instead of the processor status.
 
 The tool runs about 150,000 Zelda steps a second on one core of an M-series Mac.
 
-## A published run that loses the game on `ratnes`
+## A published run that depends on the clock phase
 
-TASVideos movie 3232 completes Zelda in the emulator it was made for. On `ratnes` it is in step
-for 55,009 frames and then loses the game. In that frame the DMA of the sample channel hits two
-reads of the controller. The game reads the controller until two passes agree, so it reads again,
-overruns the frame, and every later input arrives one step early. Mesen 2.1.1 loses the same run
-in the same room.
+TASVideos movie 3232 completes Zelda in the emulator it was made for. Whether it does so on `ratnes`
+depends on how the clocks stand to each other at power-on. NTSC has six such phases there
+(`--power-on-get-first` 0 or 1, `--power-on-dot-offset` 0 to 2):
 
-That was the default power-on clock phase. `ratnes` has six on NTSC (`--power-on-get-first` 0 or 1,
-`--power-on-dot-offset` 0 to 2), and the movie doesn't reach the ending at any of them. At one of the
-other five it gets as far as level 9. Where the other five first go wrong has not been looked at. All
-six runs start with RAM filled with zeros; other contents, and Mesen at other phases, were not tried.
+- **At one of the six (1 and 0) the movie reaches the ending without any change,** 80,353 frames after
+  the first press of Start.
+- **At the default (0 and 0) it loses the game.** It is in step for 55,009 frames. In the next one the
+  DMA of the sample channel hits two reads of the controller. The game reads the controller until two
+  passes agree, so it reads again, overruns the frame, and every later input arrives one step early.
+  Mesen 2.1.1 loses the same run in the same room. One input frame inserted at that point repairs
+  it: `ratnes` then reaches the ending at this phase too.
+- **At the other four it never gets to level 9.** Where it first goes wrong there has not been looked at.
 
-One input frame inserted at that point repairs the run at the default phase: `ratnes` then reaches the
-ending. All of this was tested with the Collector's Edition image, not with the one that the movie
-names.
+So nothing here says that the movie fails on a console: a console can power on in any phase. All of
+this was tested with RAM filled with zeros at power-on and with the Collector's Edition image, not
+with the one that the movie names.
+
+An earlier version of this page said that the movie reaches the ending at none of the six. That was
+wrong: the sweep stopped with the movie's last frame, and the ending comes seven frames later.
 
 ## Looking for a faster run
 
