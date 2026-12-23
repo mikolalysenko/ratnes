@@ -1373,7 +1373,9 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
 8. **Rows of OAM copied by `$2001`** (`switch_step`). OAM is read at OAMADDR with rendering off and
    mostly at secondary OAM's address with it on. A late fall changes the row while the old one is
    open, and the old row is then written over the new one
-   ([Errata](https://www.nesdev.org/wiki/Errata#Video)). An early fall copies nothing. Dot 0 of the
+   ([Errata](https://www.nesdev.org/wiki/Errata#Video)). An early fall copies nothing. This too needs
+   `addr_copies` (`Moment::row_turns`), because consoles differ: AccuracyCoin's "Address $2004
+   behavior" switches rendering off in such dots, and passes on its author's. Dot 0 of the
    pre-render line copies the row at OAMADDR in every position (`oam_prerender_copy`), because OAM
    goes from OAMADDR to the secondary address there with a row open. In dot 0 of the line after the
    picture it goes back, and copies the row the other way (`turn_rows`). That shows only when
