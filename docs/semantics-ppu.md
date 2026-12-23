@@ -1340,6 +1340,14 @@ a dot the PPU sees M2's edges:
 | 3 | 1, 1, yes | 1, 5, 9 | 1/2 | 3/8 |
 
 The CPU's byte replaces what was on the bus before 1 1/2 master clocks after M2's rise.
+A dot whose copy of `t` into `v` falls between the two copies the nametable, the coarse X or the
+address bits of the byte that was there before. NESdev describes this for the copy in dot 257
+([bit 0 race condition](https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition)); the last copy of
+the vertical bits, in dot 304 of the pre-render line, has the same race with bit 1 of `$2000`, and the
+simulated 2C02 shows it in the same cycle and position as ratnes (`v304` in
+`tests/expected/clock_edges.txt`). *Double Dragon* runs into it: the frame is drawn from the other
+nametable and sprite 0 does not hit. Mesen 2.1.1 has the race as an option for dot 257 of the visible
+lines alone, off by default.
 
 An access ends when M2 falls. Below, *h* is the dot in which that happens, and a fall is *early* in
 the first half of a dot (positions 2 and 3) and *late* in the second (positions 0 and 1).

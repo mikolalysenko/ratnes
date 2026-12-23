@@ -25,7 +25,12 @@ of the pre-render line), the program's number, the CPU cycles it takes, its code
 writes from $0300 on, for each position. `7rr`, `7rww` and `7rrww` aren't random: each has one instruction that
 accesses $2007 two, three or four times in neighbouring cycles while rendering (LDA $20FF,X, INC $2007 and
 INC $20FF,X, with X at 8). Its 24 programs begin it at 24 cycles in a row, so at every dot of a tile, and
-read back through $2007 where it left `v`.
+read back through $2007 where it left `v`. `v304` writes $2000 at three cycles in a row at the end of the
+pre-render line's copy of the vertical bits of `t` into `v`, with the nametable that `t` has already. In the
+second program and the first position alone, the last copy, in dot 304, falls between M2's rise and the
+CPU's byte: the PPU copies the nametable of the byte that was on the bus, $20, and draws the frame from
+nametable 0. It is the race that https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition describes for
+dot 257, with bit 1. *Double Dragon* runs into it.
 
 `ConsoleTests` runs blargg's programs whose output depends on the position, for which the programs
 themselves list what consoles print.
@@ -158,7 +163,7 @@ class ChipTests(unittest.TestCase):
                     got = run.result()[RESULTS : RESULTS + len(want)]
                     self.assertEqual(got.hex(), want.hex())
         self.assertEqual({group for group, *_ in rows}, set(
-            "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr all 1o 3v 3s w3 134 le 7rr 7rww 7rrww".split()))
+            "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr all 1o 3v 3s w3 134 le 7rr 7rww 7rrww v304".split()))
 
 
 # Where `bank_switcher` writes to its board, and the bank that comes in.
