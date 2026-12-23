@@ -453,6 +453,8 @@ mmc3_with_revision revision =
         | Mmc3Revision.Alt ↦ true
         | Mmc3Revision.Mmc6 ↦ false
         | Mmc3Revision.McAcc ↦ true
+        | Mmc3Revision.NecA ↦ true
+        | Mmc3Revision.NecB ↦ true
     ] in
     record {
         bank_select = 0;
@@ -464,6 +466,7 @@ mmc3_with_revision revision =
         irq_latch = 0;
         irq_counter = 0;
         irq_reload = false;
+        irq_reload_held = false;
         irq_enabled = false;
         irq_pending = false;
         revision = revision;
@@ -480,6 +483,8 @@ mmc3_is_mmc6 b = elim b.revision [
     | Mmc3Revision.Alt ↦ false
     | Mmc3Revision.Mmc6 ↦ true
     | Mmc3Revision.McAcc ↦ false
+    | Mmc3Revision.NecA ↦ false
+    | Mmc3Revision.NecB ↦ false
 ]
 
 abbrev pub mmc3_is_mcacc : Mmc3 → Bool
@@ -488,6 +493,30 @@ mmc3_is_mcacc b = elim b.revision [
     | Mmc3Revision.Alt ↦ false
     | Mmc3Revision.Mmc6 ↦ false
     | Mmc3Revision.McAcc ↦ true
+    | Mmc3Revision.NecA ↦ false
+    | Mmc3Revision.NecB ↦ false
+]
+
+-- Whether a counter that stays at 0 gives no further interrupt.
+abbrev pub mmc3_irq_on_change : Mmc3 → Bool
+mmc3_irq_on_change b = elim b.revision [
+    Mmc3Revision.SharpB ↦ false
+    | Mmc3Revision.Alt ↦ true
+    | Mmc3Revision.Mmc6 ↦ false
+    | Mmc3Revision.McAcc ↦ false
+    | Mmc3Revision.NecA ↦ true
+    | Mmc3Revision.NecB ↦ true
+]
+
+-- The bits of the counter that a write to $C001 sets at once.
+abbrev pub mmc3_restart_bits : Mmc3 → ℕ
+mmc3_restart_bits b = elim b.revision [
+    Mmc3Revision.SharpB ↦ 128
+    | Mmc3Revision.Alt ↦ 128
+    | Mmc3Revision.Mmc6 ↦ 128
+    | Mmc3Revision.McAcc ↦ 128
+    | Mmc3Revision.NecA ↦ 240
+    | Mmc3Revision.NecB ↦ 255
 ]
 
 abbrev pub mmc3_arrangement : Mmc3 → Arrangement
@@ -511,18 +540,24 @@ mmc3_clock_irq b =
     let reloaded = b.irq_reload in
     let next_counter = cond (was_zero || reloaded) b.irq_latch ((b.irq_counter + 255) % 256) in
     let next_reload = cond (was_zero || reloaded) false b.irq_reload in
-    let fire : Bool = elim b.revision [
-        Mmc3Revision.SharpB ↦ eqb next_counter 0
-        | Mmc3Revision.Alt ↦ eqb next_counter 0 && (not was_zero || reloaded)
-        | Mmc3Revision.Mmc6 ↦ eqb next_counter 0
-        | Mmc3Revision.McAcc ↦ eqb next_counter 0
-    ] in
+    let fire = eqb next_counter 0 && (not (mmc3_irq_on_change b) || not was_zero || reloaded) in
     let next_pending = cond (fire && b.irq_enabled) true b.irq_pending in
     record b {
         irq_counter = next_counter;
         irq_reload = next_reload;
+        irq_reload_held = reloaded;
         irq_pending = next_pending;
     }
+
+-- A write to $C001. A request that comes after a clock which answered one is missed.
+unfoldable pub mmc3_restart_irq : Mmc3 → Mmc3
+mmc3_restart_irq b =
+    cond (mmc3_is_mcacc b)
+        (record b { irq_counter = 0; irq_reload = true; a12_low_cycles = 0 })
+        (record b {
+            irq_counter = bit_or b.irq_counter (mmc3_restart_bits b);
+            irq_reload = b.irq_reload || not b.irq_reload_held;
+        })
 
 unfoldable pub mmc3_watch_rise : Mmc3 → (a12 : Bool) → Mmc3
 mmc3_watch_rise b a12 =
@@ -617,9 +652,7 @@ mmc3_cpu_write_board b addr byte =
                              }))
                          (cond (eqb reg 49152) (record b { irq_latch = byte })
                              (cond (eqb reg 49153)
-                                 (cond (mmc3_is_mcacc b)
-                                     (record b { irq_counter = 0; irq_reload = true; a12_low_cycles = 0 })
-                                     (record b { irq_counter = 0; irq_reload = true }))
+                                 (mmc3_restart_irq b)
                                  (cond (eqb reg 57344) (record b { irq_enabled = false; irq_pending = false })
                                      (record b { irq_enabled = true }))))))))
         b

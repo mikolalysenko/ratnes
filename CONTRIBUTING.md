@@ -29,7 +29,7 @@ Two speedrun claims that look similar often disagree on hardware parameters or t
 Before running a search or publishing a bound, write down every parameter explicitly:
 
 - **ROM & region:** exact ROM revision (by SHA-256), TV system (`ntsc`, `pal`, `dendy`), and
-  board revision (`--board-revision sharp-b|alt|mmc6` for ambiguous MMC3 headers).
+  board revision (`--board-revision sharp-b|alt|nec-a|nec-b|mmc6|mc-acc` for ambiguous MMC3 headers).
 - **Power-on state:** initial RAM (`fill:00`, `stripes`, etc.), CPU–PPU clock alignment,
   APU GET/PUT parity (`--power-on get-first=0|1`), PPU whole-dot lead
   (`--power-on dot-offset=0|1|2`), PPU warm-up lockout (`--ppu-warmup on|off`), initial

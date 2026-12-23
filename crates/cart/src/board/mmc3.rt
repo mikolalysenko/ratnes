@@ -51,6 +51,12 @@ pub enum Mmc3Revision {
     /// interrupt on each clock, as on the Sharp chips: 241 in a frame, measured in
     /// https://forums.nesdev.org/viewtopic.php?p=128148#p128148. NES 2.0 submapper 3.
     McAcc,
+    /// NEC MMC3A: interrupts as `Alt`, but $C001 sets the counter's bits 4 to 7.
+    /// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+    /// UNPINNED: no test ROM or recording tells the NEC chips' bits apart.
+    NecA,
+    /// NEC MMC3B and MMC3C: interrupts as `Alt`, but $C001 sets all of the counter's bits.
+    NecB,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,6 +81,9 @@ pub struct Mmc3 {
     pub irq_counter: u8,
     /// Set by writes to $C001 (odd); cleared on next filtered A12 rise.
     pub irq_reload: bool,
+    /// The last clock answered a write to $C001. Until the next one another write can't ask for
+    /// a reload; it still sets the counter's high bits.
+    pub irq_reload_held: bool,
     pub irq_enabled: bool,
     pub irq_pending: bool,
     /// Revision controlling IRQ behaviour when latch is 0. Defaults to `SharpB`.
@@ -155,6 +164,7 @@ impl Mmc3 {
             irq_latch: 0,
             irq_counter: 0,
             irq_reload: false,
+            irq_reload_held: false,
             irq_enabled: false,
             irq_pending: false,
             revision,
@@ -240,6 +250,54 @@ impl Mmc3 {
         }
     }
 
+    /// Whether a counter that stays at 0 gives no further interrupt.
+    fn irq_on_change(&self) -> bool
+        ensures sem { result ≡ specs.mmc3_irq_on_change self.now }
+    {
+        match self.revision {
+            Mmc3Revision::Alt => true,
+            Mmc3Revision::NecA => true,
+            Mmc3Revision::NecB => true,
+            _ => false,
+        }
+    }
+
+    /// The bits of the counter that a write to $C001 sets at once.
+    fn restart_bits(&self) -> u8
+        ensures sem { result ≡ specs.mmc3_restart_bits self.now }
+    {
+        match self.revision {
+            Mmc3Revision::NecA => 0xF0,
+            Mmc3Revision::NecB => 0xFF,
+            _ => 0x80,
+        }
+    }
+
+    /// A write to $C001: the counter goes above 127 at once, and the next clock reloads it. If
+    /// the last clock was already such a reload, the chip misses the request, and the next
+    /// clock counts down from there.
+    /// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+    /// On a Sharp MMC3B with $C000 = 0 and $C001 written in every interrupt this gives two
+    /// lines with an interrupt, the next two 129 lines below them, as in the picture of
+    /// https://forums.nesdev.org/viewtopic.php?p=260948#p260948; its cause is in
+    /// https://forums.nesdev.org/viewtopic.php?p=261236#p261236.
+    /// UNPINNED: that the MMC6 does as the Sharp chips. What the MC-ACC does isn't known; it
+    /// clears the counter here and never misses a request.
+    fn restart_irq(&mut self)
+        ensures sem { self.new ≡ specs.mmc3_restart_irq self.old }
+    {
+        if self.is_mcacc() {
+            self.irq_counter = 0;
+            self.irq_reload = true;
+            self.a12_low_cycles = 0;
+        } else {
+            self.irq_counter |= self.restart_bits();
+            if !self.irq_reload_held {
+                self.irq_reload = true;
+            }
+        }
+    }
+
     pub fn clock_irq(&mut self)
         ensures sem { self.new ≡ specs.mmc3_clock_irq self.old }
     {
@@ -251,10 +309,8 @@ impl Mmc3 {
         } else {
             self.irq_counter = self.irq_counter.wrapping_sub(1);
         }
-        let fire = match self.revision {
-            Mmc3Revision::Alt => self.irq_counter == 0 && (!was_zero || reloaded),
-            _ => self.irq_counter == 0,
-        };
+        self.irq_reload_held = reloaded;
+        let fire = self.irq_counter == 0 && (!self.irq_on_change() || !was_zero || reloaded);
         if fire && self.irq_enabled {
             self.irq_pending = true;
         }
@@ -377,13 +433,7 @@ impl Mmc3 {
                     }
                 }
                 0xC000 => self.irq_latch = data,
-                0xC001 => {
-                    self.irq_counter = 0;
-                    self.irq_reload = true;
-                    if self.is_mcacc() {
-                        self.a12_low_cycles = 0;
-                    }
-                }
+                0xC001 => self.restart_irq(),
                 0xE000 => {
                     self.irq_enabled = false;
                     self.irq_pending = false;
