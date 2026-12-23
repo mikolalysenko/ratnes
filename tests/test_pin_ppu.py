@@ -6,6 +6,10 @@ hardware test ROM in the suite pins on both sides:
   https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
 - copy_vertical during dots 280..=304 (pre-render):
   https://www.nesdev.org/wiki/PPU_scrolling#During_dots_280_to_304_of_the_pre-render_scanline
+
+The chip holds the copy open to the end of its dot, so a write to `t` that arrives between the tick
+of dot 257 or 304 and the next one is copied too: the Visual 2C02's netlist, whose results the rows
+17 and 14 of tests/expected/clock_edges.txt are (docs/semantics-ppu.md).
 """
 import os
 import subprocess
@@ -63,17 +67,24 @@ class ScrollCopyPinTests(unittest.TestCase):
             "state",           # before dot 257: horizontal bits not copied yet
             "t 1",             # run dot 257 -> copies horizontal bits from t to v
             "state",
-            "w 5 0x38",        # change t coarse_x to 7 (0x07)
+            "w 5 0x38",        # change t coarse_x to 7 (0x07): the copy is still open
             "w 5 0x00",
-            "t 1",             # run dot 258 -> must NOT copy again
+            "state",
+            "t 1",             # run dot 258 -> the copy is over
+            "w 5 0x50",        # change t coarse_x to 10 (0x0A)
+            "w 5 0x00",
+            "state",
+            "t 1",             # run dot 259 -> must NOT copy again
             "state",
         )
         v_before = _parse_v(out[0])
         v_after_257 = _parse_v(out[1])
-        v_after_258 = _parse_v(out[2])
+        v_open, v_after_258, v_after_259 = (_parse_v(line) for line in out[2:5])
         self.assertNotEqual(v_before & MASK_H, 0x0015)
         self.assertEqual(v_after_257 & MASK_H, 0x0015)
-        self.assertEqual(v_after_258 & MASK_H, 0x0015)
+        self.assertEqual(v_open & MASK_H, 0x0007)
+        self.assertEqual(v_after_258 & MASK_H, 0x0007)
+        self.assertEqual(v_after_259 & MASK_H, 0x0007)
 
     def test_copy_horizontal_visible_at_dot_257(self):
         self._check_copy_horizontal(0)
@@ -107,18 +118,25 @@ class ScrollCopyPinTests(unittest.TestCase):
             "state",
             "w 0 0x00",
             "w 5 0x00",
-            "w 5 0x39",        # t vertical bits = 0x10E0
-            "t 1",             # run dot 305 -> must NOT copy 0x10E0
+            "w 5 0x39",        # t vertical bits = 0x10E0: the copy is still open
+            "state",
+            "t 1",             # run dot 305 -> the copy is over
+            "w 5 0x00",
+            "w 5 0x9A",        # t vertical bits = 0x2260
+            "state",
+            "t 1",             # run dot 306 -> must NOT copy 0x2260
             "state",
         )
         v_279 = _parse_v(out[0])
         v_280 = _parse_v(out[1])
         v_304 = _parse_v(out[2])
-        v_305 = _parse_v(out[3])
+        v_open, v_305, v_306 = (_parse_v(line) for line in out[3:6])
         self.assertNotEqual(v_279 & MASK_V, 0x2A60)
         self.assertEqual(v_280 & MASK_V, 0x2A60)
         self.assertEqual(v_304 & MASK_V, 0x5140)
-        self.assertEqual(v_305 & MASK_V, 0x5140)
+        self.assertEqual(v_open & MASK_V, 0x10E0)
+        self.assertEqual(v_305 & MASK_V, 0x10E0)
+        self.assertEqual(v_306 & MASK_V, 0x10E0)
 
     def test_inc_y_prerender_at_dot_256(self):
         # https://www.nesdev.org/wiki/PPU_scrolling#At_dot_256_of_each_scanline

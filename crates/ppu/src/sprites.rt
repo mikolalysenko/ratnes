@@ -40,10 +40,14 @@ pub struct SpriteState {
     /// 0 nothing; 1 it stays as written; 2 the write is lost, and the address that evaluation goes on
     /// with is in `eval_from`, but for its low two bits, which are cleared unless a byte is copied.
     pub addr_held: u8,
-    /// Whether a write to `$2003` copies rows of OAM (`registers::spoil_rows`). The 2C02G does so,
-    /// and the row and its bytes depend on the clocks' phase. The 2C03, 2C04, 2C05 and 2C07 do
-    /// not, and of the other revisions of the 2C02 it is not known.
+    /// Whether rows of OAM are copied when the CPU changes the row in the middle of an access: with a
+    /// write to `$2003` (`registers::spoil_rows`), or to `$2001` when that switches rendering
+    /// (`row_turns`). The 2C02G does so, and the row and its bytes depend on the clocks' phase. The
+    /// 2C03, 2C04, 2C05 and 2C07 do not, and of the other revisions of the 2C02 it is not known.
+    /// Consoles differ: AccuracyCoin's "Address $2004 behavior" switches rendering off in dots where
+    /// the netlist copies a row in two positions of the clocks, and passes on its author's console.
     /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+    /// https://www.nesdev.org/wiki/Errata#Video
     pub addr_copies: bool,
     /// The tile and the attributes of the sprite that is being fetched (`latch_row`,
     /// `fetch_oam`).
@@ -63,6 +67,9 @@ pub struct SpriteState {
     /// Set on dot 339 with rendering enabled; transitions slots to counting mode
     /// on dot 340 (or dot 1 of scanline 0 if dot 340 was skipped).
     pub counting_reset_pending: bool,
+    /// Whether the last write to `$2001` ended while the PPU had a row of OAM open, so that the switch
+    /// of rendering it makes turns the PPU to another row (`registers::Moment::row_turns`).
+    pub row_turns: bool,
     ghost oam2_addr_ok: { oam2_addr < 32 },
     ghost eval_copy_step_ok: { eval_copy_step < 4 },
 }
@@ -93,6 +100,7 @@ impl SpriteState {
             is_zero: [false; 8],
             active: [false; 8],
             counting_reset_pending: false,
+            row_turns: false,
         }
     }
 }
@@ -222,7 +230,7 @@ fn eval_step(ppu: &mut Ppu, dot: u16)
     } else {
         ppu.spr.secondary_oam[at] = judged;
     }
-    let hit = ppu.spr.eval_copy_step == 0 && !ppu.spr.eval_end && in_range(ppu.scanline, judged, ppu.ctrl);
+    let hit = ppu.spr.eval_copy_step == 0 && !ppu.spr.eval_end && in_range(ppu.scanline, judged, ppu.ctrl_out);
     if dot == 66 {
         ppu.spr.sprite0_in_next = hit;
     }
@@ -310,7 +318,7 @@ fn step_addr(ppu: &mut Ppu, copies: bool)
     let back = ppu.spr.addr_held == 2;
     let from = if back { ppu.spr.eval_from } else { ppu.oam_addr };
     ppu.spr.eval_from = ppu.oam_addr;
-    let shown = in_range(ppu.scanline, ppu.spr.oam_read_latch, ppu.ctrl);
+    let shown = in_range(ppu.scanline, ppu.spr.oam_read_latch, ppu.ctrl_out);
     let counts = ppu.spr.eval_copy_step != 0 || shown && !ppu.spr.eval_end && !ends_eval(ppu);
     let next = if back { from } else { from.wrapping_add(1) };
     let low = if counts { next & 3 } else { 0 };
@@ -331,11 +339,11 @@ pub fn settled_addr(ppu: &Ppu, from: u8, late: bool) -> u8
 {
     let y = ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize];
     let looks = ppu.spr.oam2_overflow && !ppu.spr.eval_end && !ppu.spr.eval_copies;
-    let counted = ppu.spr.eval_copy_step != 0 || looks && in_range(ppu.scanline, y, ppu.ctrl);
+    let counted = ppu.spr.eval_copy_step != 0 || looks && in_range(ppu.scanline, y, ppu.ctrl_out);
     let stays = !late || counted && from & 3 != 3;
     let high = if stays { from & 0xFC } else { (from & 0xFC).wrapping_add(4) };
     let judges = ppu.spr.eval_copy_step == 0 && !ppu.spr.eval_end;
-    let found = judges && in_range(ppu.scanline, ppu.spr.oam_read_latch, ppu.ctrl);
+    let found = judges && in_range(ppu.scanline, ppu.spr.oam_read_latch, ppu.ctrl_out);
     let next = if late || found { from.wrapping_add(1) } else { from };
     high | (next & 3)
 }
@@ -496,12 +504,12 @@ pub fn switch_step(ppu: &mut Ppu, dot: u16, addr: u8, ptr: u8)
 {
     let switching = ppu.mask_delay == 1 && ppu.mask_next_active != ppu.rendering_active;
     if switching && ppu.rendering_active {
-        if !ppu.bg.early && !uses_primary(ppu, dot) {
+        if ppu.spr.row_turns && !uses_primary(ppu, dot) {
             let to = if dot > 256 { ppu.oam_addr } else { addr };
             copy_row(ppu, ptr, to >> 3);
         }
     } else if switching {
-        if !ppu.bg.early {
+        if ppu.spr.row_turns {
             copy_row(ppu, ppu.oam_addr >> 3, ppu.spr.oam2_addr);
         }
         first_dot(ppu, dot);
@@ -650,7 +658,10 @@ pub fn fetch_step(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
         }
     } else if step == 2 {
         background::names_ale(ppu, cart);
-    } else if step == 1 || step == 3 {
+    } else if step == 1 {
+        // The latch of the tile's number takes this byte too, though no tile is drawn with it.
+        ppu.bg.latch_nt = background::names_read(ppu, cart);
+    } else if step == 3 {
         let _ = background::names_read(ppu, cart);
     } else {
         fetch_pattern(ppu, dot, cart);
@@ -673,14 +684,14 @@ fn fetch_pattern(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
 {
     let slot = (((dot - 1) >> 3) & 7) as usize;
     let step = (dot - 1) & 7;
-    let low = sprite_pattern_addr(ppu.ctrl, ppu.spr.fetch_row, ppu.spr.fetch_tile, ppu.spr.fetch_attr);
+    let low = pattern_addr(ppu);
     let addr = if step < 6 { low } else { low + 8 };
     if step & 1 == 0 {
         background::bus_ale(ppu, addr, cart);
         return;
     }
     let read = background::bus_read(ppu, addr, cart);
-    let bits = if (ppu.spr.fetch_row as i32) >= sprite_height(ppu.ctrl) {
+    let bits = if (ppu.spr.fetch_row as i32) >= sprite_height(ppu.ctrl_out) {
         0
     } else if ppu.spr.fetch_attr & 0x40 != 0 {
         reverse_bits(read)
@@ -692,6 +703,14 @@ fn fetch_pattern(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
     } else {
         ppu.spr.pat_hi[slot] = bits;
     }
+}
+
+/// The address of the low byte of the row that the sprite unit fetches.
+pub fn pattern_addr(ppu: &Ppu) -> u16
+    ensures small { result < 8192 }
+    ensures sem { result ≡ specs.spr_pattern_addr ppu.now }
+{
+    sprite_pattern_addr(ppu.ctrl_out, ppu.spr.fetch_row, ppu.spr.fetch_tile, ppu.spr.fetch_attr)
 }
 
 /// The address of a sprite's row in the pattern tables. The row is the low bits of the line less Y,
@@ -750,32 +769,26 @@ pub fn apply_counting_reset(ppu: &mut Ppu)
     ppu.spr.counting_reset_pending = false;
 }
 
-/// Returns `(pixel, palette_0_to_3, behind_bg, is_sprite_zero)` for the highest-
-/// priority active opaque sprite at column `x`, respecting PPUMASK flags.
-pub fn sample_pixel(ppu: &Ppu, x: u16) -> (u8, u8, bool, bool)
-    ensures sem { result ≡ specs.spr_sample_pixel ppu.now x }
+/// The opaque pixel of the first of the eight sprites that shows one in this dot: the pattern in bits
+/// 0 and 1, the palette in bits 2 and 3, whether it is behind the background in bit 4 and whether it
+/// is sprite 0's in bit 5. It is 0 if no sprite shows one.
+/// https://www.nesdev.org/wiki/PPU_sprite_priority
+pub fn front_pixel(ppu: &Ppu) -> u8
+    ensures sem { result ≡ specs.spr_front_pixel ppu.now }
 {
-    if ppu.mask & 0x10 == 0 {
-        return (0, 0, false, false);
-    }
-    if x < 8 && (ppu.mask & 0x04 == 0) {
-        return (0, 0, false, false);
-    }
     let mut i = 0;
     while i < 8 {
         if ppu.spr.active[i] {
-            let p0 = (ppu.spr.pat_lo[i] >> 7) & 1;
-            let p1 = (ppu.spr.pat_hi[i] >> 7) & 1;
-            let pixel = (p1 << 1) | p0;
-            if pixel != 0 {
-                let pal = ppu.spr.attr[i] & 0x03;
-                let behind = ppu.spr.attr[i] & 0x20 != 0;
-                return (pixel, pal, behind, ppu.spr.is_zero[i]);
+            let color = (((ppu.spr.pat_hi[i] >> 7) & 1) << 1) | ((ppu.spr.pat_lo[i] >> 7) & 1);
+            if color != 0 {
+                let attr = ppu.spr.attr[i];
+                let zero = if ppu.spr.is_zero[i] { 0x20 } else { 0 };
+                return zero | ((attr & 0x20) >> 1) | ((attr & 0x03) << 2) | color;
             }
         }
         i += 1;
     }
-    (0, 0, false, false)
+    0
 }
 
 /// Steps sprite X counters (always, even during forced blanking) and shifts

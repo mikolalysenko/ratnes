@@ -377,7 +377,10 @@ class Mmc5Tests(unittest.TestCase):
         done = subprocess.run([STATECHECK, "roundtrip", path, "200", "3"], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
 
-    def _run_png(self, img, frames=4, name="mmc5_vis.nes", peek=None):
+    def _run_png(self, img, frames=6, name="mmc5_vis.nes", peek=None):
+        """The picture after `frames` frames. The programs wait for two vertical blanks and then show
+        a still picture; a loop that reads $2002 can miss one, so they get some frames more
+        (https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing)."""
         rom = self.write_rom(img, name)
         png = os.path.join(self.dir.name, name + ".png")
         args = ["run", rom, "--region", "ntsc", "--frames", frames, "--png", png]
@@ -679,7 +682,7 @@ class Mmc5Tests(unittest.TestCase):
 
         # True $2000 = $20: BG uses Set B (GREEN), 8x16 sprite uses Set A (RED).
         rows, p = self._run_png(
-            build_split_rom(use_mirror_2008=False), frames=4, name="mmc5_8x16.nes", peek="0010,0011"
+            build_split_rom(use_mirror_2008=False), name="mmc5_8x16.nes", peek="0010,0011"
         )
         self.assertEqual(p["0010"], 0x00, "blanked $2007 after Set B write must read Bank 2 lo")
         self.assertEqual(p["0011"], 0xFF, "blanked $2007 after Set A write must read Bank 1 lo")
@@ -689,7 +692,7 @@ class Mmc5Tests(unittest.TestCase):
 
         # Mirror $2008 = $20: MMC5 ignores mirror, so BG stays on Set A (RED).
         rows_m, _ = self._run_png(
-            build_split_rom(use_mirror_2008=True), frames=4, name="mmc5_2008.nes"
+            build_split_rom(use_mirror_2008=True), name="mmc5_2008.nes"
         )
         self.assertEqual(rows_m[48][16], RGB_RED, "MMC5 must ignore $2008 mirror of $2000")
 
@@ -763,7 +766,7 @@ class Mmc5Tests(unittest.TestCase):
             a.jmp("idle")
             return _build_mmc5_rom(a, chr_data)
 
-        rows0, _ = self._run_png(build_exgrafix_rom(0), frames=4, name="mmc5_exg0.nes")
+        rows0, _ = self._run_png(build_exgrafix_rom(0), name="mmc5_exg0.nes")
         # Row 0 (scanline 4): 4 adjacent 8x8 tiles with 4 distinct per-tile palettes/banks.
         self.assertEqual(rows0[4][4], RGB_RED, "ExGrafix row 0 tile 0 (pal 0, bank 1)")
         self.assertEqual(rows0[4][12], RGB_YELLOW, "ExGrafix row 0 tile 1 (pal 1, bank 1)")
@@ -777,7 +780,7 @@ class Mmc5Tests(unittest.TestCase):
         self.assertEqual(rows0[36][68], RGB_WHITE, "Sprite 0 must keep Set A bank 3 (WHITE)")
 
         # $5130 = 1 shifts ExGrafix 4 KiB bank from 2 to 66 (color 3 -> BLUE in BG0).
-        rows1, _ = self._run_png(build_exgrafix_rom(1), frames=4, name="mmc5_exg1.nes")
+        rows1, _ = self._run_png(build_exgrafix_rom(1), name="mmc5_exg1.nes")
         self.assertEqual(rows1[36][20], RGB_BLUE, "ExGrafix must apply $5130 upper bits (bank 66)")
 
     def test_non_mmc5_nrom_and_mmc1_bus_trace_unchanged(self):

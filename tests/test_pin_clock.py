@@ -1,375 +1,283 @@
-"""Synthetic tests pinning NTSC console clock offsets and the SMB boot $2002 race.
+"""At which master clock of a CPU cycle each side sees the other, in all four positions of the
+clocks of an NTSC console.
 
-Hardware references:
-- https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
-- https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
-- https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
-- https://www.nesdev.org/wiki/CPU_interrupts
+A CPU cycle is 12 master clocks and a dot 4, so within a CPU cycle the PPU's dots begin at master
+clocks 4, 8 and 12, or 3, 7 and 11, or 2, 6 and 10, or 1, 5 and 9, by the position in which the two
+dividers woke (https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment). The chips
+are a wire and some gates apart, so an access does not split the dots at one instant: each kind of
+event has its own last master clock at which the access still sees it.
 
-At power-on alignment 0 on NTSC (cpu_div=12, ppu_div=4, PPU dots at master
-clocks {4, 8, 12}), hardware test ROMs (`ppu_vbl_nmi/02,03,05,06,07,08,10`,
-`vbl_nmi_timing/5,6,7`, `cpu_interrupts_v2/2`, AccuracyCoin `NMI at VBlank end`)
-pin:
-- `read_at` to [4, 7] (between dot 1 and dot 2);
-- `write_at` to [4, 7] (between dot 1 and dot 2);
-- `lines_at` to [8, 11] (between dot 2 and dot 3).
+Every test here runs a short program in the four positions, with its access moved by a CPU cycle at
+a time, so that the event falls on each master clock from 11 before the access's cycle to 24 after
+its start, and compares what the program saw with one cutoff. Each cutoff so is pinned to one
+master clock: a change of it by one, in either direction, changes the row of one position.
 
-These synthetic NROM ROMs pin all six boundaries directly in `tests/` (closing
-the Round 2 gap in docs/pinning.md where `clock.rt` mutations survived every
-synthetic test) and reproduce the exact `$2002` `(241, 1)` VBL-suppression boot
-loop delay observed on Super Mario Bros. (a `LDA $2002; BPL` vblank-wait loop).
+The cutoffs are the ones with which programs whose authors ran them on consoles print what they
+print there, in each of the four positions:
+
+- blargg's `ppu_vbl_nmi` and `vbl_nmi_timing`, whose author measured the flag, the interrupt and
+  the sprite flags on a console by position (https://forums.nesdev.org/viewtopic.php?p=58523#p58523),
+- AccuracyCoin (https://github.com/100thCoin/AccuracyCoin),
+- blargg's `nmi_sync` (https://www.nesdev.org/wiki/Consistent_frame_synchronization).
+
+`tests/test_clock_positions.py` runs those programs.
 """
+import concurrent.futures
 import os
+import subprocess
 import tempfile
 import unittest
 
-from harness import ines, ratnes
+from harness import RATNES, ines
+from screen_pictures import decode_png
+from test_clock_edges import POSITIONS, movie
+
+DOTS = 341 * 262
+# The PPU is 6 dots into the picture as the CPU's first cycle begins, and `dot-offset` more
+# (`clock::RELEASE_LEAD`, https://www.nesdev.org/wiki/PPU_power_up_state).
+LEAD = 6
+RESET = 7
+RESULTS = 0x10
 
 
-def _emit_exact_delay(code, cycles):
-    """Appends 6502 instructions executing exactly `cycles` CPU cycles
-    (for cycles >= 20), guarding every BNE against page crossings.
-    Clobbers A, X, Y."""
-    assert cycles >= 20, f"delay too small: {cycles}"
-    rem = cycles
-    while rem >= 1050:
-        # Ensure the 10-byte nested loop stays inside a single 256-byte page.
-        while ((0xC000 + len(code)) & 0xFF) > 0xF4:
-            code.append(0xEA)  # NOP (2 cycles)
-            rem -= 2
-        n = min(250, (rem - 30) // 1001)
-        assert 1 <= n <= 250
-        loop_start = 0xC000 + len(code)
-        code.extend((
-            0xA0, n,      # LDY #n         (2)
-            0xA2, 199,    # outer: LDX #199 (2)
-            0xCA,         # inner: DEX     (2)
-            0xD0, 0xFD,   # BNE inner      (3 taken, 2 last -> 199*5 - 1 = 994)
-            0x88,         # DEY            (2)
-            0xD0, 0xF8,   # BNE outer      (3 taken, 2 last -> per iter 2+994+2+3=1001)
-        ))
-        assert (loop_start & 0xFF00) == ((0xC000 + len(code)) & 0xFF00)
-        rem -= 1001 * n + 1
-    if rem >= 30:
-        while ((0xC000 + len(code)) & 0xFF) > 0xF8:
-            code.append(0xEA)  # NOP (2 cycles)
-            rem -= 2
-        k = (rem - 6) // 5
-        assert 1 <= k <= 255
-        loop_start = 0xC000 + len(code)
-        code.extend((
-            0xA2, k,      # LDX #k         (2)
-            0xCA,         # loop: DEX      (2)
-            0xD0, 0xFD,   # BNE loop       (5*k - 1)
-        ))
-        assert (loop_start & 0xFF00) == ((0xC000 + len(code)) & 0xFF00)
-        rem -= 5 * k + 1
-    assert 2 <= rem <= 29, f"unexpected tail {rem}"
-    while rem >= 5:
-        code.extend((0x24, 0x00))  # BIT $00 (3)
-        rem -= 3
-    if rem == 3:
-        code.extend((0x24, 0x00))  # BIT $00 (3)
-        rem -= 3
-    elif rem == 4:
-        code.extend((0xEA, 0xEA))  # 2x NOP (4)
-        rem -= 4
-    elif rem == 2:
-        code.append(0xEA)          # NOP (2)
-        rem -= 2
-    assert rem == 0, f"leftover {rem}"
+def tick(position, frame, line, dot, skipped=0):
+    """The master clock, counted from the start of the CPU's first cycle, at which a dot begins."""
+    alignment, dot_offset, _ = position
+    count = frame * DOTS + line * 341 + dot + 1 - LEAD - dot_offset - skipped
+    return 4 * count + alignment
 
 
-def _build_rom(reset_code, nmi_code=b"\x40"):
+def wait(cycles):
+    """Code that takes exactly `cycles` CPU cycles, in no more than 90 bytes; X and Y end at 0."""
+    assert cycles >= 20, cycles
+    code = bytearray()
+    outer = (cycles - 20) // 1286
+    if outer:
+        # LDY #n; L: LDX #0; M: DEX; BNE M; DEY; BNE L
+        code += bytes([0xA0, outer, 0xA2, 0x00, 0xCA, 0xD0, 0xFD, 0x88, 0xD0, 0xF8])
+        cycles -= 1 + outer * 1286
+    inner = min(255, (cycles - 6) // 5)
+    code += bytes([0xA2, inner, 0xCA, 0xD0, 0xFD])      # LDX #n; DEX; BNE
+    cycles -= 1 + inner * 5
+    if cycles % 2:
+        code += b"\x24\x00"                             # BIT $00
+        cycles -= 3
+    return bytes(code) + b"\xEA" * (cycles // 2)
+
+
+def image(code, nmi, sprites):
+    """The program at $C000, the interrupt's at $F000, and OAM's content at $E000: `sprites`
+    sprites with their first pixel at line 21, column 100. Every tile is opaque everywhere."""
+    assert len(code) < 0x100, len(code)                 # no branch crosses a page
     prg = bytearray(b"\xEA" * 16384)
-    assert len(reset_code) <= 0x0F00
-    prg[0x0000:len(reset_code)] = reset_code
-    prg[0x1000:0x1000 + len(nmi_code)] = nmi_code
-    # NMI -> $D000, RESET -> $C000, IRQ -> $D000
-    prg[0x3FFA:0x4000] = bytes([0x00, 0xD0, 0x00, 0xC0, 0x00, 0xD0])
-    return ines(prg, mapper=0)
+    prg[: len(code)] = code
+    prg[0x3000 : 0x3000 + len(nmi)] = nmi
+    prg[0x2000:0x2100] = bytes([20, 0, 0, 100]) * sprites + b"\xF0" * (256 - 4 * sprites)
+    prg[0x3FFA:] = bytes([0x00, 0xF0, 0x00, 0xC0, 0x00, 0xF0])
+    return ines(bytes(prg), b"\xFF" * 8192)
 
 
-def _parse_peeks(stdout_bytes):
-    out = {}
-    for line in stdout_bytes.decode("utf-8", errors="replace").splitlines():
-        if line.startswith("peek "):
-            k, v = line[5:].split("=", 1)
-            out[k] = int(v, 16)
-    return out
+# LDA #0; STA $2003; TAX; L: LDA $E000,X; STA $2004; INX; BNE L
+FILL_OAM = bytes.fromhex("A900 8D0320 AA BD00E0 8D0420 E8 D0F7")
+FILL_OAM_CYCLES = 8 + 256 * 13 - 1
 
 
-# The linear ticks below count the dots that the PPU runs from the CPU's first cycle. The picture is on
-# dot 6 of line 0 by then (`clock::RELEASE_LEAD`, https://www.nesdev.org/wiki/PPU_power_up_state), so dot
-# (line, dot) of frame 0 is tick line*341 + dot + 1 - 6.
-class NtscClockPinTests(unittest.TestCase):
-    def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self.dir.cleanup)
+class Run:
+    """A program that fills OAM and then runs `access` so that the access under test falls in a
+    chosen cycle: it is made in the cycle `lead` after the first of `access`."""
 
-    def _run_peeks(self, rom_bytes, cycles, addrs):
-        path = os.path.join(self.dir.name, "test.nes")
-        with open(path, "wb") as f:
-            f.write(rom_bytes)
-        done = ratnes(
-            "run", path,
-            "--region", "ntsc",
-            "--cycles", cycles,
-            "--peek", ",".join(addrs),
-        )
-        self.assertEqual(done.returncode, 0, done.stderr.decode(errors="replace"))
-        return _parse_peeks(done.stdout)
+    def __init__(self, access, lead, nmi=b"\x40", sprites=0):
+        self.access, self.lead, self.nmi, self.sprites = access, lead, nmi, sprites
 
-    def test_ntsc_read_at_dot_interval_4_to_7(self):
+    def files(self, folder, position, cycle, frames):
+        """The image and a movie of the position, with the access in the CPU's `cycle`th cycle
+        counted from 0."""
+        code = FILL_OAM + wait(cycle - self.lead - RESET - FILL_OAM_CYCLES) + self.access
+        here = 0xC000 + len(code)
+        code += bytes([0x4C, here & 0xFF, here >> 8])
+        name = os.path.join(folder, "-".join(map(str, (*position, cycle))))
+        with open(name + ".nes", "wb") as f:
+            f.write(image(code, self.nmi, self.sprites))
+        with open(name + ".rnm", "w") as f:
+            f.write(movie(position, frames))
+        return name + ".nes", name + ".rnm"
+
+    def console(self, folder, position, cycle, then):
+        """What `ratnes pipe` answers to the command `then`, 150 cycles after the access."""
+        rom, mov = self.files(folder, position, cycle, 14)
+        r = subprocess.run(
+            [RATNES, "pipe", rom, "--movie", mov],
+            input=f"step_cycles {cycle + 150} 00 00\n{then}\nquit\n", capture_output=True, text=True)
+        lines = [line for line in r.stdout.split("\n") if line.startswith("ok " + then.split()[0])]
+        if not lines:
+            raise AssertionError(r.stdout[-300:] + r.stderr[-300:])
+        return lines[0].split()[2:]
+
+    def sees(self, folder, position, cycle):
+        """RAM from RESULTS on."""
+        return bytes.fromhex(self.console(folder, position, cycle, "peek 0000 64")[-1])[RESULTS:]
+
+
+class Lead(Run):
+    """Sees by how many dots the PPU is ahead of a console that skips none."""
+
+    def sees(self, folder, position, cycle):
+        line, dot = map(int, self.console(folder, position, cycle, "ppu")[:2])
+        ran = (12 * (cycle + 150) - position[0]) // 4
+        return (line * 341 + dot - ran - LEAD - position[1]) % DOTS
+
+
+class Grey(Run):
+    """Sees whether the pixel at line 100, column 100 has lost its colour in the frame of the access."""
+
+    def sees(self, folder, position, cycle):
+        frame = (12 * cycle // 4 + LEAD) // DOTS
+        rom, mov = self.files(folder, position, cycle, frame + 1)
+        png = rom + ".png"
+        r = subprocess.run(
+            [RATNES, "run", rom, "--movie", mov, "--force", "--frames", str(frame + 1), "--png", png],
+            capture_output=True, text=True)
+        if r.returncode:
+            raise AssertionError(r.stderr[-300:])
+        with open(png, "rb") as f:
+            red, green, blue = decode_png(f.read())[2][100][100][:3]
+        return red == green == blue
+
+
+def sweep(program, event, frames):
+    """What `program` sees when the event's dot begins `at` master clocks after the start of the
+    access's cycle, for each `at` that three cycles in the four positions reach."""
+    jobs = []
+    for position in POSITIONS:
+        for frame in frames:
+            clock = event(position, frame)
+            for shift in (-1, 0, 1):
+                cycle = (clock - 1) // 12 + shift
+                jobs.append((clock - 12 * cycle, position, cycle))
+    seen = {}
+    with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(4) as pool:
+        results = pool.map(lambda job: program.sees(folder, *job[1:]), jobs)
+        for (at, position, _), result in zip(jobs, results):
+            seen.setdefault(at, []).append((position, result))
+    return seen
+
+
+# LDA $2002; STA $10; LDA $2002; STA $11
+READ_TWICE = bytes.fromhex("AD0220 8510 AD0220 8511")
+NMI_ON = bytes.fromhex("A980 8D0020")               # LDA #$80; STA $2000
+COUNT = bytes.fromhex("A200 E8E8E8E8E8E8")          # LDX #0; INX six times
+STORE_X = bytes.fromhex("8610 40")                  # STX $10; RTI
+TELL = bytes.fromhex("E610 40")                     # INC $10; RTI
+RENDER = bytes.fromhex("A91E 8D0120")               # LDA #$1E; STA $2001
+RENDER_OFF = bytes.fromhex("A900 8D0120")
+# $3F00 = $21, light blue; $2006 = 0 so that the PPU shows it
+BLUE = bytes.fromhex("2C0220 A93F 8D0620 A900 8D0620 A921 8D0720 A900 8D0620 8D0620")
+BLUE_CYCLES = 4 + 6 * 4 + 4
+
+
+def vblank_starts(position, frame):
+    return tick(position, frame, 241, 1)
+
+
+def vblank_ends(position, frame):
+    return tick(position, frame, 261, 1)
+
+
+def in_picture(line, dot):
+    """A dot of a frame before which rendering was switched on in the vertical blank: if that was
+    in an odd frame, that frame was a dot short."""
+    return lambda position, frame: tick(position, frame, line, dot, (frame - 1) % 2)
+
+
+class CutoffTests(unittest.TestCase):
+    def pin(self, seen, cutoffs):
+        """`cutoffs`: pairs of the last master clock and what is seen up to it, the last with None."""
+        self.assertEqual(sorted(seen), list(range(-11, 25)))
+        for at, runs in sorted(seen.items()):
+            want = next(value for last, value in cutoffs if last is None or at <= last)
+            for position, got in runs:
+                with self.subTest(dot_at=at, position=position):
+                    self.assertEqual(got, want)
+
+    def flags(self, bit, lead, sprites, event, frames, cutoffs):
+        """The flag at `bit` of $2002 in two reads, the first at the event."""
+        access = RENDER + wait(lead) + READ_TWICE if lead else READ_TWICE
+        seen = sweep(Run(access, 6 + lead + 3 if lead else 3, sprites=sprites), event, frames)
+        both = {at: [(p, (ram[0] >> bit & 1, ram[1] >> bit & 1)) for p, ram in runs]
+                for at, runs in seen.items()}
+        self.pin(both, cutoffs)
+
+    def test_a_read_sees_the_vertical_blank_begin(self):
+        # The read is there first up to 2. From 3 to 7 it "will return 0 and never set the flag or
+        # generate NMI for that frame": https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+        self.flags(7, 0, 0, vblank_starts, (1, 2, 3), [(2, (1, 0)), (7, (0, 0)), (None, (0, 1))])
+
+    def test_a_read_sees_the_vertical_blank_end(self):
+        self.flags(7, 0, 0, vblank_ends, (1, 2, 3), [(2, (0, 0)), (None, (1, 0))])
+
+    def test_a_read_sees_the_hit_of_sprite_0(self):
+        # The hit at column x comes in the middle of dot x + 2, half a dot later than the flags
+        # that a dot's start changes. https://www.nesdev.org/wiki/PPU_OAM#Sprite_0_hits
+        self.flags(6, 4000, 1, in_picture(21, 102), (2, 4, 6), [(5, (1, 1)), (None, (0, 1))])
+
+    def test_a_read_sees_the_sprite_overflow(self):
+        # Eight sprites take dots 65 to 128; the ninth is found on dot 131.
+        # https://www.nesdev.org/wiki/PPU_sprite_evaluation
+        self.flags(5, 4000, 9, in_picture(20, 131), (2, 4, 6), [(7, (1, 1)), (None, (0, 1))])
+
+    def test_a_read_sees_the_sprite_flags_end(self):
+        for bit in (5, 6):
+            with self.subTest(bit=bit):
+                self.flags(bit, 31000, 9, in_picture(261, 1), (2, 4, 6),
+                           [(7, (0, 0)), (None, (1, 0))])
+
+    def test_the_cpu_sees_the_interrupt_begin(self):
+        # The first INX is fetched in the access's cycle. An NMI seen by the end of it is taken after
+        # that instruction. https://www.nesdev.org/wiki/CPU_interrupts
+        program = Run(NMI_ON + wait(40) + COUNT, 48, nmi=STORE_X)
+        seen = sweep(program, vblank_starts, (1, 2, 3))
+        self.pin({at: [(p, ram[0]) for p, ram in runs] for at, runs in seen.items()},
+                 [(7, 1), (None, 2)])
+
+    def test_the_cpu_sees_the_interrupt_end(self):
+        # The access is the write of $80 to $2000, which raises the interrupt while the flag stands.
+        # AccuracyCoin's "NMI at VBlank end" fails in one position with 7.
+        seen = sweep(Run(NMI_ON, 5, nmi=TELL), vblank_ends, (1, 2, 3))
+        self.pin({at: [(p, ram[0]) for p, ram in runs] for at, runs in seen.items()},
+                 [(6, 0), (None, 1)])
+
+    def test_a_write_acts_when_m2_falls(self):
+        # $2001 counts, on or off, for the length of an odd frame if M2 falls before dot 340 of
+        # the pre-render line. https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+        on, off = Lead(RENDER, 5), Lead(RENDER + wait(3000) + RENDER_OFF, 3011)
+        for program, before, after in ((on, 0, 1), (off, 1, 0)):
+            with self.subTest(switch=after):
+                seen = sweep(program, lambda p, f: tick(p, f, 261, 340), (1, 3, 5))
+                self.pin(seen, [(10, before), (None, after)])
+
+    def test_a_byte_reaches_the_registers_that_follow_the_bus(self):
+        # Greyscale follows the bus, and counts at the end of dot x + 3 for the pixel of column x.
+        # `nmi_sync/demo_ntsc.nes` shows its line's edge where its author's console has it, in all
+        # four positions, with 5 only. The register opens as M2 rises, before the CPU's byte is on
+        # the bus: in one position a dot ends in between, with the operand's high byte still there.
+        # Bit 0 of that is clear for STA $2001 and set for its mirror $2101.
+        # https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition
+        for high, last in ((0x20, 6), (0x21, 5)):
+            with self.subTest(high=high):
+                grey = bytes([0xA9, 0x01, 0x8D, 0x01, high])
+                program = Grey(BLUE + wait(1000) + grey, BLUE_CYCLES + 1005)
+                seen = sweep(program, lambda p, f: tick(p, f, 100, 104), (1, 2, 3))
+                self.pin(seen, [(last, False), (None, True)])
+
+    def test_a_loop_that_waits_for_the_vertical_blank_can_miss_one(self):
+        # LDA $2002; BPL: Super Mario Bros. starts with two of them. A read from 3 to 7 clocks before
+        # the flag's dot finds nothing and keeps the flag from being set, so the loop goes on for a
+        # whole frame more. One that comes earlier still finds the flag seven cycles later.
         # https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
-        # https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
-        #
-        # 1) Lower bound (`read_at >= 4`, kills `read_at <= 3`):
-        #    Frame 0 VBL set dot (241, 1) is linear tick 82,177 = 3*27,392 + 1.
-        #    On CPU cycle 27,393 (reset takes 7 cycles, LDA $2002 reads on its
-        #    4th cycle, so delay = 27,393 - 7 - 4 = 27,382 cycles):
-        #    - For read_at in [4, 7]: 82,177 ticks have elapsed -> dot (241, 2),
-        #      so $2002 returns bit 7 = 1.
-        #    - For read_at <= 3: 82,176 ticks have elapsed -> dot (241, 1),
-        #      suppressing VBL and returning bit 7 = 0.
-        code_lo = bytearray()
-        _emit_exact_delay(code_lo, 27393 - 7 - 4)
-        code_lo.extend((
-            0xAD, 0x02, 0x20,  # LDA $2002 (read on cycle 27,393)
-            0x85, 0x10,        # STA $10
-            0x4C, 0x00, 0xC0,  # spin (re-enter; we stop before looping)
-        ))
-        peeks_lo = self._run_peeks(_build_rom(code_lo), 27420, ("0010",))
-        self.assertEqual(
-            peeks_lo["0010"] & 0x80, 0x80,
-            f"expected VBL=1 at cycle 27,393 (dot 241,2), got $2002=${peeks_lo['0010']:02X}",
-        )
-
-        # 2) Upper bound (`read_at <= 7`, kills `read_at >= 8`):
-        #    Frame 2 VBL set dot (241, 1) with rendering off is linear tick
-        #    2*89,342 + 82,177 = 260,861 = 3*86,953 + 2 (2nd dot of cycle
-        #    86,954, at master clock 8). Reading $2002 on cycle 86,954:
-        #    - For read_at in [4, 7]: 260,860 ticks elapsed -> ppu.dot=1
-        #      (suppresses VBL and returns bit 7 = 0).
-        #    - For read_at >= 8: 260,861 ticks elapsed -> ppu.dot=2
-        #      (VBL already set -> returns bit 7 = 1).
-        code_hi = bytearray()
-        _emit_exact_delay(code_hi, 60000)
-        code_hi.extend((0xAD, 0x02, 0x20))  # LDA $2002 (4 -> clear frame 1 VBL)
-        used = 7 + 60000 + 4
-        _emit_exact_delay(code_hi, 86954 - used - 4)
-        code_hi.extend((
-            0xAD, 0x02, 0x20,  # LDA $2002 (read on cycle 86,954)
-            0x85, 0x10,        # STA $10
-        ))
-        spin_pc = 0xC000 + len(code_hi)
-        code_hi.extend((0x4C, spin_pc & 0xFF, (spin_pc >> 8) & 0xFF))
-        peeks_hi = self._run_peeks(_build_rom(code_hi), 86980, ("0010",))
-        self.assertEqual(
-            peeks_hi["0010"] & 0x80, 0x00,
-            f"expected VBL=0 (suppressed) at cycle 86,954 (dot 241,1), got $2002=${peeks_hi['0010']:02X}",
-        )
-
-    def test_ntsc_write_at_dot_interval_4_to_7(self):
-        # https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
-        #
-        # `odd_skip_latched` samples live PPUMASK bits 3-4 on dot (261, 338) of
-        # an odd frame. Measuring total dots to the following frame's VBL via a
-        # $2002 read exposes whether the 1-dot odd-frame skip occurred.
-        #
-        # 1) Upper bound (`write_at <= 7`, kills `write_at >= 8`):
-        #    On odd frame 1 (frame 0 rendering off = 89,342 dots), dot (261, 338)
-        #    is linear tick 89,342 + 261*341 + 338 + 1 - 6 = 178,676 = 3*59,558 + 2.
-        #    Writing $2001 = $08 on cycle 59,559 (4th cycle of STA $2001):
-        #    - For write_at in [4, 7]: 178,675 ticks elapsed -> BEFORE (261, 338),
-        #      so odd_skip_latched = true -> frame 1 skips 1 dot (89,341 dots).
-        #      Then frame 2 VBL set (241, 1) is tick 89,342 + 89,341 + 82,177
-        #      = 260,860 = 3*86,953 + 1 -> read on cycle 86,954 sees (241, 2) (VBL=1).
-        #    - For write_at >= 8: 178,676 ticks elapsed -> AFTER (261, 338),
-        #      so NO skip (89,342 dots). Frame 2 VBL set is tick 260,861, so
-        #      cycle 86,954 reads (241, 1) (VBL=0).
-        code_hi = bytearray()
-        _emit_exact_delay(code_hi, 59559 - 7 - 2 - 4)
-        code_hi.extend((
-            0xA9, 0x08,        # LDA #$08  (2)
-            0x8D, 0x01, 0x20,  # STA $2001 (4 -> write on cycle 59,559)
-        ))
-        _emit_exact_delay(code_hi, 86954 - 59559 - 4)
-        code_hi.extend((
-            0xAD, 0x02, 0x20,  # LDA $2002 (read on cycle 86,954)
-            0x85, 0x10,        # STA $10
-        ))
-        spin = 0xC000 + len(code_hi)
-        code_hi.extend((0x4C, spin & 0xFF, (spin >> 8) & 0xFF))
-        peeks_hi = self._run_peeks(_build_rom(code_hi), 86980, ("0010",))
-        self.assertEqual(
-            peeks_hi["0010"] & 0x80, 0x80,
-            "expected odd-frame skip when STA $2001 runs on cycle 59,559 (write_at <= 7)",
-        )
-
-        # 2) Lower bound (`write_at >= 4`, kills `write_at <= 3`):
-        #    On odd frame 5 (frames 0..4 rendering off = 5*89,342 = 446,710 dots),
-        #    dot (261, 338) is linear tick 446,710 + 89,340 - 6 = 536,044 = 3*178,681 + 1.
-        #    Writing $2001 = $08 on cycle 178,682:
-        #    - For write_at in [4, 7]: 536,044 ticks elapsed -> AFTER (261, 338),
-        #      so NO skip -> frame 6 VBL set (241, 1) is tick 6*89,342 + 82,177
-        #      = 618,229 = 3*206,076 + 1 -> reading $2002 on cycle 206,076
-        #      (tick 618,226 -> (240, 339))? Better: read on cycle 206,077
-        #      (tick 618,229 -> (241, 2) if NO skip, (241, 3) if skip).
-        #      To distinguish skip vs no-skip cleanly via VBL bit 7 alone:
-        #      with skip, frame 6 VBL set is tick 618,228 (3*206,076 + 0);
-        #      on cycle 206,076 (`read_at` after tick 618,226? No: 3*206,075+1 = 618,226).
-        #      Instead, wait 1 more frame (frame 6 rendering off -> skip shifts
-        #      by 1 dot): frame 7 VBL set is:
-        #        no skip: 7*89,342 + 82,177 = 707,571 = 3*235,857 + 0
-        #        skip:    707,570 = 3*235,856 + 2
-        #      And frame 8 VBL set is:
-        #        no skip: 8*89,342 + 82,177 = 796,913 = 3*265,637 + 2
-        #        skip:    796,912 = 3*265,637 + 1 -> cycle 265,638 reads
-        #        tick 3*265,637 + 1 = 796,912!
-        #      CHECK: on cycle 265,638:
-        #      - NO skip (VBL set at 796,913): tick 796,912 is (241, 1) -> VBL=0!
-        #      - SKIP    (VBL set at 796,912): tick 796,912 is (241, 2) -> VBL=1!
-        code_lo = bytearray()
-        _emit_exact_delay(code_lo, 178682 - 7 - 2 - 4)
-        code_lo.extend((
-            0xA9, 0x08,        # LDA #$08  (2)
-            0x8D, 0x01, 0x20,  # STA $2001 (4 -> write on cycle 178,682)
-            0xA9, 0x00,        # LDA #$00  (2)
-            0x8D, 0x01, 0x20,  # STA $2001 (4 -> disable rendering before frame 7)
-        ))
-        _emit_exact_delay(code_lo, 265638 - (178682 + 6) - 4)
-        code_lo.extend((
-            0xAD, 0x02, 0x20,  # LDA $2002 (read on cycle 265,638)
-            0x85, 0x10,        # STA $10
-        ))
-        spin2 = 0xC000 + len(code_lo)
-        code_lo.extend((0x4C, spin2 & 0xFF, (spin2 >> 8) & 0xFF))
-        peeks_lo = self._run_peeks(_build_rom(code_lo), 265660, ("0010",))
-        self.assertEqual(
-            peeks_lo["0010"] & 0x80, 0x00,
-            "expected NO odd-frame skip when STA $2001 runs on cycle 178,682 (write_at >= 4)",
-        )
-
-    def test_ntsc_lines_at_dot_interval_8_to_11(self):
-        # https://www.nesdev.org/wiki/CPU_interrupts
-        # https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
-        #
-        # With NMI enabled ($2000 = $80) and rendering off, each `INX` takes 2
-        # CPU cycles: cycle 1 (Fetch) latches `/NMI` via `sample_lines` at
-        # `lines_at`, and cycle 2 (Exec) polls `nmi_pending` before the next
-        # opcode fetch. Recording `X` in the NMI handler reveals whether the
-        # CPU observed `/NMI` on the 1st `INX`'s fetch cycle.
-        #
-        # 1) Upper bound (`lines_at <= 11`, kills `lines_at >= 12`):
-        #    Frame 1 VBL set (241, 1) is linear tick 171,519 = 3*57,173 + 0
-        #    (3rd PPU dot of cycle 57,173, at master clock 12).
-        #    Arrange `INX` #1 to fetch on cycle 57,173 and execute/poll on
-        #    cycle 57,174:
-        #    - For lines_at in [8, 11]: cycle 57,173 samples BEFORE master 12,
-        #      so NMI is NOT yet latched -> 2nd INX runs -> NMI sees X == 2.
-        #    - For lines_at >= 12: cycle 57,173 samples AFTER master 12,
-        #      so NMI IS latched -> 1st INX takes NMI -> NMI sees X == 1.
-        code_hi = bytearray()
-        _emit_exact_delay(code_hi, 30000)
-        code_hi.extend((
-            0xA9, 0x80,        # LDA #$80  (2)
-            0x8D, 0x00, 0x20,  # STA $2000 (4)
-        ))
-        used = 7 + 30000 + 6
-        # Leave 2 cycles for `LDX #$00` + 1 cycle so `INX` #1 fetches on 57,173.
-        _emit_exact_delay(code_hi, 57173 - used - 3)
-        code_hi.extend((
-            0xA2, 0x00,        # LDX #$00  (2 -> ends 57,172)
-            0xE8,              # INX       (2 -> fetch 57,173, exec 57,174; X=1)
-            0xE8,              # INX       (2 -> fetch 57,175, exec 57,176; X=2)
-            0xE8,              # INX       (2 -> fetch 57,177, exec 57,178; X=3)
-        ))
-        spin = 0xC000 + len(code_hi)
-        code_hi.extend((0x4C, spin & 0xFF, (spin >> 8) & 0xFF))
-        nmi = bytes((0x86, 0x10, 0x40))  # STX $10; RTI
-        peeks_hi = self._run_peeks(_build_rom(code_hi, nmi), 57220, ("0010",))
-        self.assertEqual(
-            peeks_hi["0010"], 2,
-            f"expected NMI after 2nd INX (lines_at <= 11), got X={peeks_hi['0010']}",
-        )
-
-        # 2) Lower bound (`lines_at >= 8`, kills `lines_at <= 7`):
-        #    Frame 2 VBL set (241, 1) with rendering off is linear tick
-        #    2*89,342 + 82,177 = 260,861 = 3*86,953 + 2 (2nd PPU dot of cycle
-        #    86,954, at master clock 8).
-        #    Arrange `INX` #1 to fetch on cycle 86,954 and execute/poll on
-        #    cycle 86,955:
-        #    - For lines_at in [8, 11]: cycle 86,954 samples AFTER master 8 ->
-        #      NMI fires right after 1st INX -> NMI sees X == 1.
-        #    - For lines_at <= 7: cycle 86,954 samples BEFORE master 8 ->
-        #      2nd INX runs first -> NMI sees X == 2.
-        code_lo = bytearray()
-        _emit_exact_delay(code_lo, 60000)
-        code_lo.extend((
-            0xAD, 0x02, 0x20,  # LDA $2002 (4 -> clear frame 1 VBL flag)
-            0xA9, 0x80,        # LDA #$80  (2)
-            0x8D, 0x00, 0x20,  # STA $2000 (4 -> enable NMI for frame 2)
-        ))
-        used2 = 7 + 60000 + 10
-        _emit_exact_delay(code_lo, 86954 - used2 - 3)
-        code_lo.extend((
-            0xA2, 0x00,        # LDX #$00  (2 -> ends 86,953)
-            0xE8,              # INX       (2 -> fetch 86,954, exec 86,955; X=1)
-            0xE8,              # INX       (2 -> fetch 86,956, exec 86,957; X=2)
-            0xE8,              # INX       (2 -> fetch 86,958, exec 86,959; X=3)
-        ))
-        spin2 = 0xC000 + len(code_lo)
-        code_lo.extend((0x4C, spin2 & 0xFF, (spin2 >> 8) & 0xFF))
-        peeks_lo = self._run_peeks(_build_rom(code_lo, nmi), 87000, ("0010",))
-        self.assertEqual(
-            peeks_lo["0010"], 1,
-            f"expected NMI after 1st INX (lines_at >= 8), got X={peeks_lo['0010']}",
-        )
-
-    def test_boot_vblank_wait_241_1_suppression_adds_one_frame(self):
-        # https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
-        # Reproduces a 7-cycle `LDA $2002; BPL -5` vblank-wait boot loop, as in Super Mario Bros.:
-        # - When the 7-cycle loop lands its $2002 read on dot (241, 2) (cycle
-        #   27,393), VBL reads 1 and the loop exits on frame 0 (~27,400 cycles).
-        # - When shifted 1 cycle earlier? Note 1 CPU cycle = 3 dots, so to hit
-        #   exact dot (241, 1) at alignment 0 we test frame 1 where (241, 1)
-        #   falls 1 dot earlier in the 3-dot cycle? Even simpler: frame 2 VBL
-        #   (241, 1) is tick 260,861 (3*86,953+2), and frame 1 VBL (241, 1) is
-        #   tick 171,519 (3*57,173+0). Look at tick 82,176 (frame 0 (241, 1))
-        #   vs frame 2 (241, 1) = tick 260,861:
-        #   At alignment 0, a read on cycle C runs after tick 3*(C-1)+1:
-        #   - Frame 0 (241, 1) = tick 82,177 -> read on cycle 27,393 is (241, 2).
-        #   - Frame 1 (241, 1) = tick 171,519 -> read on cycle 57,173 is
-        #     after tick 171,517 = (240, 340); cycle 57,174 is (241, 3).
-        #   - Frame 2 (241, 1) = tick 260,861 -> read on cycle 86,954 is
-        #     after tick 260,860 = (241, 1)!!
-        #   So on frame 2, a 7-cycle `LDA $2002; BPL` loop whose read lands on
-        #   cycle 86,954 hits exact dot (241, 1), suppresses VBL, and misses
-        #   frame 2 entirely (staying in the loop past cycle 87,100), whereas
-        #   the same loop starting 1 cycle later (read on cycle 86,955 = dot
-        #   (241, 4)) exits immediately!
-        def run_vwait_at(target_read_cycle):
-            code = bytearray()
-            _emit_exact_delay(code, 60000)
-            code.extend((0xAD, 0x02, 0x20))  # LDA $2002 (4 -> clear frame 1 VBL)
-            used = 7 + 60000 + 4
-            # Enter loop 1 iteration before target_read_cycle (7 cycles earlier).
-            _emit_exact_delay(code, target_read_cycle - 7 - used - 4)
-            loop_pc = 0xC000 + len(code)
-            code.extend((
-                0xAD, 0x02, 0x20,  # LDA $2002 (4)
-                0x10, 0xFB,        # BPL loop  (3 taken, 2 not taken)
-                0xA9, 0x01,        # LDA #$01
-                0x85, 0x10,        # STA $10   (marks loop exited)
-            ))
-            spin = 0xC000 + len(code)
-            code.extend((0x4C, spin & 0xFF, (spin >> 8) & 0xFF))
-            self.assertEqual(loop_pc & 0xFF00, (loop_pc + 5) & 0xFF00)
-            return self._run_peeks(_build_rom(code), 87100, ("0010",))["0010"]
-
-        self.assertEqual(run_vwait_at(86954), 0, "read at (241,1) must suppress VBL and stay in loop")
-        self.assertEqual(run_vwait_at(86955), 1, "read at (241,4) must see VBL and exit loop")
+        loop = bytes.fromhex("AD0220 10FB E610")            # L: LDA $2002; BPL L; INC $10
+        seen = sweep(Run(loop, 10), vblank_starts, (1, 2, 3))
+        self.pin({at: [(p, ram[0]) for p, ram in runs] for at, runs in seen.items()},
+                 [(2, 1), (7, 0), (None, 1)])
 
 
 if __name__ == "__main__":

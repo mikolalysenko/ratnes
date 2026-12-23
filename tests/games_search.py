@@ -141,9 +141,13 @@ class SmbSearch(unittest.TestCase):
                 layers.append(int(lm.group(1)))
                 total_states += int(lm.group(1))
                 total_expanded += int(lm.group(2))
-        self.assertEqual(layers[:5], [8, 48, 271, 1404, 6217])
+        # How many states are distinct depends on the dot in which the game sees a flag of $2002.
+        # The fourth layer has 1404, 1383, 1384 or 1396, by the start's dot and by whether the
+        # first cycle gets or puts. When reads of $2002 moved to their own master clock, the same
+        # four figures went to other starts.
+        self.assertEqual(layers[:5], [8, 48, 271, 1396, 6219])
         self.assertEqual(search_moves, "R,R,R,RB,R,R")
-        self.assertEqual(total_expanded, 13858 if hint else 28186)
+        self.assertEqual(total_expanded, 13794 if hint else 28026)
 
         # Replay the published run from START_FRAMES to find when it reaches TARGET_VAL.
         pub_frames = None

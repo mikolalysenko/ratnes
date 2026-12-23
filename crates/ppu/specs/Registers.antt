@@ -12,9 +12,11 @@ from Rattle.cart.types use Cart
 from Rattle.ppu.specs.Background use access_lands, bg_raises_ale, bg_step_access, bg_store_in_last_dot
 from Rattle.ppu.specs.Latch use reg_refresh_latch
 from Rattle.ppu.specs.Palette use mirror_index, read_color
+from Rattle.ppu.specs.Pixel use pixel_hold, pixel_palette_color
 from Rattle.ppu.specs.Sprites use
     spr_addr_at_rise, spr_copy_row, spr_evaluates, spr_primary_byte, spr_settled_addr, spr_shows_primary, spr_turn_rows
-from Rattle.ppu.specs.Timing use increment_x, increment_x_v, increment_y, increment_y_v, ppu_is_rendering, region_timing
+from Rattle.ppu.specs.Timing use
+    copy_horizontal, copy_vertical, ppu_is_rendering, region_timing
 from Rattle.ppu.types use Ppu, registers-Moment as Moment
 from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌
 from native.List use get_or, set
@@ -23,13 +25,22 @@ pub from Rattle.ppu.specs.Latch use decay_steps, refresh_age_steps, reg_refresh_
 
 -- The moment that stands for an access whose place in the CPU's cycle is not given.
 abbrev pub some_moment : Moment
-some_moment = record { starts = 2; middles = 2; open_at_rise = false; open_at_value = false }
+some_moment = record {
+  starts = 2; middles = 2; missed = 1; open_at_rise = false; open_at_value = false; row_turns = false
+}
 
 -- Helper: true when `scanline` is visible (0..239) or pre-render.
 abbrev pub in_render_line : Ppu → Bool
 in_render_line ppu =
   let t = region_timing ppu.region in
   ltb ppu.scanline t.visible_lines || eqb ppu.scanline t.pre_render_line
+
+-- Whether the dot that sets the vertical blank flag, dot 1 of its line, still begins before the CPU
+-- has taken the byte that it reads now. The read then keeps the flag from being set.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+abbrev pub reg_misses_set : Ppu → Moment → Bool
+reg_misses_set ppu moment =
+  (eqb ppu.dot 1 && ltb 0 moment.missed) || (eqb ppu.dot 0 && ltb 1 moment.missed)
 
 -- Reads PPUSTATUS ($2002): returns VBL (bit 7), sprite 0 hit (bit 6), sprite
 -- overflow (bit 5), and open-bus bits 4..0; clears VBL and write toggle `w`;
@@ -38,11 +49,11 @@ in_render_line ppu =
 -- true if set e.g. at power-on), clears `vblank`, and suppresses the tick's set.
 -- https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
 -- https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
-abbrev pub reg_read_status : Ppu → (Ppu × ℕ)
-reg_read_status ppu =
+abbrev pub reg_read_status : Ppu → Moment → (Ppu × ℕ)
+reg_read_status ppu moment =
   let t = region_timing ppu.region in
   let suppress_window = t.vblank_suppress_enabled && eqb ppu.scanline t.vblank_start_line in
-  let at_dot1 = suppress_window && eqb ppu.dot 1 in
+  let at_dot1 = suppress_window && reg_misses_set ppu moment in
   let at_dot23 = suppress_window && (eqb ppu.dot 2 || eqb ppu.dot 3) in
   let ppu1 = cond at_dot1
     (record ppu { suppress_vbl = true; suppress_nmi = true })
@@ -54,34 +65,14 @@ reg_read_status ppu =
   let ppu2 = record ppu1 { vblank = false; w = false } in
   (reg_refresh_latch ppu2 status 224, status)
 
--- The byte that the PPU drives while it renders, which a read of `$2004` returns: what it drove in
--- the last dot that has ended when M2 falls. That is `ppu.dot`, which has not run yet, or in one
--- position of the clocks the dot that has just run (`oam_read_latch`).
--- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
--- https://www.nesdev.org/wiki/PPU_sprite_evaluation
-abbrev pub reg_rendering_byte : Ppu → Moment → Bool → ℕ
-reg_rendering_byte ppu moment pre =
-  let ran = ltb moment.starts 2 && ltb 0 ppu.dot in
-  let dot = cond ran (ppu.dot - 1) ppu.dot in
-  let secondary = get_or ppu.spr.secondary_oam (bit_and ppu.spr.oam2_addr 31) 0 in
-  cond (eqb dot 0 || ran)
-    ppu.spr.oam_read_latch
-    (cond (leb dot 64)
-      255
-      (cond (pre || ltb 256 dot)
-        secondary
-        (cond (eqb (bit_and dot 1) 1)
-          (spr_primary_byte ppu ppu.oam_addr)
-          (cond (ppu.spr.eval_end || ppu.spr.oam2_overflow) secondary ppu.spr.oam_read_latch))))
-
 -- Reads OAMDATA ($2004): what the PPU drives while it renders, and otherwise the byte at OAMADDR.
 -- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
-abbrev pub reg_read_oam_data : Ppu → Moment → (Ppu × ℕ)
-reg_read_oam_data ppu moment =
+abbrev pub reg_read_oam_data : Ppu → (Ppu × ℕ)
+reg_read_oam_data ppu =
   let t = region_timing ppu.region in
   let pre = eqb ppu.scanline t.pre_render_line in
   let val = cond ((ltb ppu.scanline t.visible_lines || pre) && ppu.rendering_active)
-    (reg_rendering_byte ppu moment pre)
+    ppu.spr.oam_read_latch
     (spr_primary_byte ppu ppu.oam_addr) in
   (reg_refresh_latch ppu val 255, val)
 
@@ -103,64 +94,135 @@ reg_write_oam_data ppu byte =
        oam_addr = (ppu.oam_addr + 1) % 256;
      })
 
--- Writes PPUSCROLL ($2005); ignored during warm-up.
--- https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
-abbrev pub reg_write_scroll : Ppu → ℕ → Ppu
-reg_write_scroll ppu byte =
-  cond ppu.warming_up
-    ppu
-    (cond (not ppu.w)
-      (record ppu {
-        t = bit_or (bit_and ppu.t 65504) (byte / 8);
-        fine_x = bit_and byte 7;
-        w = true;
-      })
-      (record ppu {
-        t = bit_or
-              (bit_or (bit_and ppu.t 35871) ((bit_and byte 7 * 4096) % 65536))
-              ((bit_and byte 248 * 4) % 65536);
-        w = false;
-      }))
-
--- Copies `t` to `v` in an even dot, for a second write to `$2006`. Where the dot steps `v` anyway,
--- `v` and `t` get the bits that are set in both, in the parts that the dot steps.
--- https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
-abbrev pub reg_land_address : Ppu → ℕ → Ppu
-reg_land_address ppu dot =
-  let fetching = (leb 1 dot && leb dot 256) || (leb 321 dot && leb dot 336) in
-  let steps = in_render_line ppu && ppu.rendering_active && fetching && eqb (bit_and dot 7) 0 in
-  let t1 = cond steps
-    (cond (eqb dot 256)
-      (bit_and ppu.t (bit_or (increment_y_v (increment_x_v ppu.v)) 32768))
-      (bit_and ppu.t (bit_or (increment_x_v ppu.v) 64480)))
-    ppu.t in
-  record ppu { t = t1; v = t1 }
-
--- Writes PPUADDR ($2006); ignored during warm-up. While rendering, the second write reaches `v` in
--- the first dot whose middle comes after M2 has fallen; otherwise it copies `t -> v` at once and
--- shows it on the cartridge bus (including `$3F00-$3FFF`), where the external address latch
--- holds.
--- https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
--- https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
-abbrev pub reg_write_addr : Ppu → ℕ → Moment → Cart → (Ppu × Cart)
-reg_write_addr ppu byte moment c =
-  cond ppu.warming_up
-    (ppu, c)
-    (cond (not ppu.w)
-      (record ppu {
-        t = bit_or (bit_and ppu.t 255) ((bit_and byte 63 * 256) % 65536);
-        w = true;
-      }, c)
-      (let t1 = bit_or (bit_and ppu.t 65280) byte in
-       cond (in_render_line ppu && ppu.rendering_active)
-         (record ppu { t = t1; v_copy_delay = moment.starts + 1; w = false }, c)
-         (record ppu { t = t1; v = t1; v_copy_delay = 0; w = false },
-          cart_ppu_addr c (bit_and t1 16383))))
-
 -- Dots from a write to `$2001` until rendering is on or off as it says.
 -- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
 abbrev pub mask_wait : Moment → ℕ
 mask_wait moment = cond (eqb moment.starts 0) 1 moment.starts
+
+-- The byte that a register holds when the dot ends in which M2 rises. The registers follow the data
+-- bus while M2 is high, and in one position of the clocks the dot ends before the CPU's byte is on
+-- it, and sees what was there (`before`).
+-- https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition
+abbrev pub reg_seen : ℕ → ℕ → Moment → ℕ
+reg_seen byte before moment = cond (moment.open_at_rise && not moment.open_at_value) before byte
+
+-- The byte of a write to `$2001` that the picture shows in the dot in which it gets there (matches
+-- `registers::shown`): the colours come half a dot later than the chip's own use of the registers.
+-- https://github.com/christopherpow/nes-test-roms/tree/master/nmi_sync
+-- https://forums.nesdev.org/viewtopic.php?p=256431#p256431
+abbrev pub reg_shown : ℕ → ℕ → Moment → ℕ
+reg_shown byte before moment = cond (not moment.open_at_rise && moment.open_at_value) before byte
+
+-- `t` with the nametable from a write to `$2000`, the column from the first write to `$2005`, and
+-- the line from the second.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
+abbrev pub with_names : ℕ → ℕ → ℕ
+with_names t byte = bit_or (bit_and t 62463) ((bit_and byte 3 * 1024) % 65536)
+
+abbrev pub with_column : ℕ → ℕ → ℕ
+with_column t byte = bit_or (bit_and t 65504) (byte / 8)
+
+abbrev pub with_line : ℕ → ℕ → ℕ
+with_line t byte =
+  bit_or (bit_or (bit_and t 35871) ((bit_and byte 7 * 4096) % 65536)) ((bit_and byte 248 * 4) % 65536)
+
+-- A write to `t` while the PPU copies it to `v`: the copy goes on to the end of the dot, so what the
+-- dot before copied is copied again.
+-- https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+abbrev pub reg_reload_again : Ppu → Ppu
+reg_reload_again ppu =
+  let t = region_timing ppu.region in
+  let pre = eqb ppu.scanline t.pre_render_line in
+  let on = ppu.bg.was_on && (ltb ppu.scanline t.visible_lines || pre) in
+  cond (on && eqb ppu.dot 258)
+    (copy_horizontal ppu)
+    (cond (on && eqb ppu.dot 305 && pre) (copy_vertical ppu) ppu)
+
+-- Writes PPUCTRL ($2000); ignored during warm-up. The nametable bits of `t` follow the bus. The rest
+-- counts when M2 has fallen (`ctrl_out`), but for the enable bit of the NMI.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUCTRL
+abbrev pub reg_write_ctrl : Ppu → ℕ → ℕ → Moment → Ppu
+reg_write_ctrl ppu byte before moment =
+  cond ppu.warming_up
+    ppu
+    (let v1 = (reg_reload_again (record ppu { t = with_names ppu.t (reg_seen byte before moment) })).v in
+     record ppu {
+       ctrl = byte;
+       out_wait = mask_wait moment;
+       t = with_names (with_names ppu.t (reg_seen byte before moment)) byte;
+       v = v1;
+     })
+
+-- Writes PPUMASK ($2001); ignored during warm-up. Greyscale follows the bus, and the rest counts when
+-- M2 has fallen (`mask_out`, and `rendering_active` for the fetches).
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub reg_write_mask : Ppu → ℕ → ℕ → Moment → Ppu
+reg_write_mask ppu byte before moment =
+  let want = not (eqb (bit_and byte 24) 0) in
+  let switches = cond want (not ppu.rendering_active) ppu.rendering_active || ltb 0 ppu.mask_delay in
+  cond ppu.warming_up
+    ppu
+    (record ppu {
+       mask = byte;
+       pixel = record ppu.pixel { mask = reg_shown byte before moment };
+       out_wait = mask_wait moment;
+       bg = record ppu.bg { early = ltb moment.middles moment.starts };
+       spr = record ppu.spr { row_turns = ppu.spr.addr_copies && moment.row_turns };
+       mask_next_active = cond switches want ppu.mask_next_active;
+       mask_delay = cond switches (mask_wait moment) ppu.mask_delay;
+     })
+
+-- Writes PPUSCROLL ($2005); ignored during warm-up. Fine X and `t` follow the bus.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
+abbrev pub reg_write_scroll : Ppu → ℕ → ℕ → Moment → Ppu
+reg_write_scroll ppu byte before moment =
+  let first = reg_seen byte before moment in
+  let t1 = cond ppu.w (with_line ppu.t first) (with_column ppu.t first) in
+  cond ppu.warming_up
+    ppu
+    (record ppu {
+       t = cond ppu.w (with_line t1 byte) (with_column t1 byte);
+       v = (reg_reload_again (record ppu { t = t1 })).v;
+       fine_x = cond ppu.w ppu.fine_x (bit_and byte 7);
+       pixel = record ppu.pixel { fine_x = cond ppu.w ppu.pixel.fine_x (bit_and first 7) };
+       w = not ppu.w;
+     })
+
+-- The end of a second write to `$2006` outside rendering. The picture has the new address some dots
+-- later (`pixel_hold`).
+-- https://www.nesdev.org/wiki/PPU_registers#PPUADDR
+abbrev pub reg_set_address : Ppu → Moment → Cart → (Ppu × Cart)
+reg_set_address ppu moment c =
+  (record (pixel_hold ppu (moment.starts + 2)) { v = ppu.t; v_copy_delay = 0 },
+   cart_ppu_addr c (bit_and ppu.t 16383))
+
+-- Writes PPUADDR ($2006); ignored during warm-up. `t` follows the bus. While rendering, the second
+-- write reaches `v` in the first dot whose middle comes after M2 has fallen; otherwise it copies
+-- `t -> v` at once and shows it on the cartridge bus (including `$3F00-$3FFF`), where the external
+-- address latch holds.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
+-- https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+abbrev pub reg_write_addr : Ppu → ℕ → ℕ → Moment → Cart → (Ppu × Cart)
+reg_write_addr ppu byte before moment c =
+  let first = reg_seen byte before moment in
+  let high = bit_or (bit_and ppu.t 255) ((bit_and first 63 * 256) % 65536) in
+  let low = bit_or (bit_and ppu.t 65280) first in
+  cond ppu.warming_up
+    (ppu, c)
+    (cond (not ppu.w)
+      (record ppu {
+        t = bit_or (bit_and high 255) ((bit_and byte 63 * 256) % 65536);
+        v = (reg_reload_again (record ppu { t = high })).v;
+        w = true;
+      }, c)
+      (let p1 = record ppu {
+         t = bit_or (bit_and low 65280) byte;
+         v = (reg_reload_again (record ppu { t = low })).v;
+         w = false;
+       } in
+       cond (in_render_line ppu && ppu.rendering_active)
+         (record p1 { v_copy_delay = moment.starts + 1 }, c)
+         (reg_set_address p1 moment c)))
 
 -- Dots from an access to `$2007` while rendering until the PPU's own access to video memory.
 -- https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
@@ -201,16 +263,20 @@ reg_begin_body ppu wait moment c =
     (cond (same && loses_second moment)
       (ppu, c)
       (cond (same && not (access_lands ppu))
-        (let sooner = record queued { ppudata_read_pending = first - 1 } in
-         cond (eqb first 8)
-           (let r = bg_store_in_last_dot ppu c in (record sooner { ciram = r.0.ciram }, r.1))
-           (sooner, c))
+        (let sooner = record ppu { ppudata_read_pending = first - 1 } in
+         let r : (Ppu × Cart) = cond (eqb first 8) (bg_store_in_last_dot sooner c) (sooner, c) in
+         (record r.0 { bg = record r.0.bg { next_access = wait } }, r.1))
         (queued, c)))
 
 abbrev pub reg_begin_access : Ppu → ℕ → Moment → Cart → (Ppu × Cart)
 reg_begin_access ppu wait moment c =
   let r = reg_begin_body ppu wait moment c in
-  (record ppu { ciram = r.0.ciram; ppudata_read_pending = r.0.ppudata_read_pending; bg = r.0.bg }, r.1)
+  (record ppu {
+     ciram = r.0.ciram;
+     bus_data = r.0.bus_data;
+     ppudata_read_pending = r.0.ppudata_read_pending;
+     bg = r.0.bg;
+   }, r.1)
 
 -- Advances `v` after a `$2007` access outside rendering: `+1` or `+32` from PPUCTRL bit 2. The new
 -- address shows on the bus, and the latch outside keeps the one of the access.
@@ -241,7 +307,7 @@ reg_read_data_body ppu moment c =
          (bit_or (bit_and ppu.io_latch 192) (bit_and color 63))
          (cond again (reg_second_byte ppu moment) ppu.read_buffer) in
        let val = cart_ppu_read_val c addr ppu.ciram in
-       let p1 = record ppu {
+       let p1 = record (pixel_hold ppu (access_wait moment + 1)) {
          addr_latch = bit_and addr 255; read_buffer = val; bus_data = val; ppudata_read_cooldown = 6;
        } in
        let r = reg_inc_v_after_data p1 (cart_ppu_read_state c (bit_and addr 16383)) in
@@ -261,6 +327,7 @@ data_only ppu q = record ppu {
   io_latch = q.io_latch;
   latch_age = q.latch_age;
   bg = q.bg;
+  pixel = q.pixel;
 }
 
 abbrev pub reg_read_data : Ppu → Moment → Cart → (Ppu × Cart × ℕ)
@@ -304,15 +371,17 @@ unfoldable pub reg_write_data_body : Ppu → ℕ → Moment → Cart → (Ppu ×
 reg_write_data_body ppu byte moment c =
   cond (ppu_is_rendering ppu)
     (reg_begin_access ppu (6 + access_wait moment) moment c)
-    (cond (ltb 12 ppu.ppudata_read_cooldown)
-      (reg_write_again ppu byte moment c)
+    (let held = pixel_hold ppu (access_wait moment + 1) in
+     cond (ltb 12 ppu.ppudata_read_cooldown)
+      (reg_write_again held byte moment c)
       (let addr = bit_and ppu.v 16383 in
-       let p1 = record ppu {
+       let p1 = record held {
          ppudata_read_cooldown = cond (ltb 0 ppu.ppudata_read_cooldown) 18 ppu.ppudata_read_cooldown;
          addr_latch = bit_and addr 255;
        } in
        let r = reg_store p1 addr byte c in
-       reg_inc_v_after_data r.0 r.1))
+       let last = pixel_palette_color r.0 in
+       reg_inc_v_after_data (record r.0 { pixel = record r.0.pixel { held_last = last } }) r.1))
 
 abbrev pub reg_write_data : Ppu → ℕ → Moment → Cart → (Ppu × Cart)
 reg_write_data ppu byte moment c =
@@ -415,60 +484,38 @@ abbrev pub reg_read : Ppu → ℕ → Moment → Cart → (Ppu × Cart × ℕ)
 reg_read ppu reg moment c =
   let r = bit_and reg 7 in
   cond (eqb r 2)
-    (let res = reg_read_status ppu in (res.0, c, res.1))
+    (let res = reg_read_status ppu moment in (res.0, c, res.1))
   (cond (eqb r 4 && ppu.memories_readable)
-    (let res = reg_read_oam_data ppu moment in (res.0, c, res.1))
+    (let res = reg_read_oam_data ppu in (res.0, c, res.1))
   (cond (eqb r 7)
     (reg_read_data ppu moment c)
     (ppu, c, ppu.io_latch)))
 
--- CPU write of `byte` to PPU register `reg` (0..7, mirrored modulo 8),
--- carrying the pre-write CPU data bus byte `prev_bus` and whether a PPU dot
--- completed inside the open-bus early-write window (`early_dot`), and where in
--- the CPU's cycle the write falls (`moment`).
--- PPUCTRL ($2000) bit-0 race condition at dot 257:
--- - https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition
--- - https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
-abbrev pub reg_write_with_bus : Ppu → ℕ → ℕ → ℕ → Bool → Moment → Cart → (Ppu × Cart)
-reg_write_with_bus ppu reg byte prev_bus early_dot moment c =
+-- CPU write of `byte` to PPU register `reg` (0..7, mirrored modulo 8) at `moment` in the CPU's cycle,
+-- with `prev_bus` on the data bus before the CPU's byte.
+-- https://www.nesdev.org/wiki/PPU_registers
+abbrev pub reg_write_with_bus : Ppu → ℕ → ℕ → ℕ → Moment → Cart → (Ppu × Cart)
+reg_write_with_bus ppu reg byte prev_bus moment c =
   let ppu1 = reg_refresh_latch ppu byte 255 in
   let r = bit_and reg 7 in
   cond (eqb r 0)
-    (cond ppu1.warming_up
-      (ppu1, c)
-      (let t1 = bit_or (bit_and ppu1.t 62463) ((bit_and byte 3 * 1024) % 65536) in
-       let hit_257 = early_dot && eqb ppu1.dot 258 && in_render_line ppu1 && ppu1.rendering_active in
-       let v1 = cond hit_257
-         (bit_or (bit_and ppu1.v 31743) ((bit_and prev_bus 1 * 1024) % 65536))
-         ppu1.v in
-       (record ppu1 { ctrl = byte; t = t1; v = v1 }, c)))
+    (reg_write_ctrl ppu1 byte prev_bus moment, c)
   (cond (eqb r 1)
-    (cond ppu1.warming_up
-      (ppu1, c)
-      (let want = not (eqb (bit_and byte 24) 0) in
-       let ppu2 = record ppu1 { mask = byte } in
-       let differs = cond want (not ppu2.rendering_active) ppu2.rendering_active in
-       cond (differs || ltb 0 ppu2.mask_delay)
-         (record ppu2 {
-            mask_next_active = want;
-            mask_delay = mask_wait moment;
-            bg = record ppu2.bg { early = ltb moment.middles moment.starts };
-          }, c)
-         (ppu2, c)))
+    (reg_write_mask ppu1 byte prev_bus moment, c)
   (cond (eqb r 3)
     (reg_write_oam_addr ppu1 byte prev_bus moment, c)
   (cond (eqb r 4)
     (reg_write_oam_data ppu1 byte, c)
   (cond (eqb r 5)
-    (reg_write_scroll ppu1 byte, c)
+    (reg_write_scroll ppu1 byte prev_bus moment, c)
   (cond (eqb r 6)
-    (reg_write_addr ppu1 byte moment c)
+    (reg_write_addr ppu1 byte prev_bus moment c)
   (cond (eqb r 7)
     (reg_write_data ppu1 byte moment c)
     (ppu1, c)))))))
 
 -- CPU write of `byte` to PPU register `reg` (0..7, mirrored modulo 8) without
--- sub-cycle CPU bus timing (`early_dot = false`, `some_moment`).
+-- sub-cycle CPU bus timing (`some_moment`).
 -- https://www.nesdev.org/wiki/PPU_registers
 abbrev pub reg_write : Ppu → ℕ → ℕ → Cart → (Ppu × Cart)
-reg_write ppu reg byte c = reg_write_with_bus ppu reg byte byte false some_moment c
+reg_write ppu reg byte c = reg_write_with_bus ppu reg byte byte some_moment c

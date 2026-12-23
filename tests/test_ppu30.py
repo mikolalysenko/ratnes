@@ -282,23 +282,27 @@ class Finding8PrerenderOamdataReadTests(unittest.TestCase):
         oam = [(0x11, 0x22, 0x00, 0x44), (0xEE, 0x33, 0x01, 0x77)] + [
             (0xFF, 0xFF, 0xFF, 0xFF)
         ] * 62
+        # Each dot shows the byte it reads, "1-4: Read the Y-coordinate, tile number, attributes, and
+        # X-coordinate of the selected sprite from secondary OAM":
+        # https://www.nesdev.org/wiki/PPU_sprite_evaluation. Until 2026-12-23 ratnes showed them a
+        # dot early; the rows r4 of tests/expected/clock_edges.txt are the netlist's.
         out = self.ppu.run(
             "warmup 0",
             *setup_oam_cmds(oam),
             "w 1 0x10",
-            f"t {261 * 341 + 257}",  # pre-render dot 257 (oam2_addr = 0)
+            f"t {261 * 341 + 258}",  # dot 257 of the pre-render line has run: Y
             "r 4",
-            "t 1",  # dot 258 (oam2_addr = 1)
+            "t 1",  # dot 258: tile
             "r 4",
-            "t 1",  # dot 259 (oam2_addr = 2)
+            "t 1",  # dot 259: attributes
             "r 4",
-            "t 1",  # dot 260 (oam2_addr = 3)
+            "t 1",  # dot 260: X
             "r 4",
-            "t 60",  # dot 320 (oam2_addr = 31)
+            "t 60",  # dot 320 (the last byte of the eighth sprite)
             "r 4",
-            "t 1",  # dot 321 (oam2_addr = 0 after wrap at 320)
+            "t 1",  # dot 321 (back at the first byte)
             "r 4",
-            "t 19",  # dot 340
+            "t 18",  # dot 339
             "r 4",
             "t 1",  # scanline 0 dot 0 (reads oam_read_latch refreshed on 321..=340)
             "pos",
@@ -310,7 +314,7 @@ class Finding8PrerenderOamdataReadTests(unittest.TestCase):
         self.assertEqual(out[3], "77", "dot 260 must read secondary_oam[3]")
         self.assertEqual(out[4], "FF", "dot 320 must read secondary_oam[31]")
         self.assertEqual(out[5], "EE", "dot 321 must read secondary_oam[0]")
-        self.assertEqual(out[6], "EE", "dot 340 must read secondary_oam[0]")
+        self.assertEqual(out[6], "EE", "dot 339 must read secondary_oam[0]")
         self.assertEqual(out[7], "0 0 1")
         self.assertEqual(out[8], "EE", "scanline 0 dot 0 must see oam_read_latch = secondary_oam[0]")
 
@@ -581,12 +585,13 @@ class Finding5Pending2007OnRenderDisableTests(unittest.TestCase):
 
     def test_render_disable_with_pending_2007_preserves_out_pipe(self):
         # Solid tile 1 (color 1 -> $3F01 = 0x16) over nametable 0, backdrop $3F00 = 0x0F.
-        # At scanline 1 dot 10, `out_pipe` holds x=7..8. Issuing `r 7` (pending=6)
-        # and `w 1 0x00` (mask_delay=2) disables rendering at the end of dot 11,
-        # while `out_pipe` holds x=9 and x=10 (index 1) and `ppudata_read_pending > 0`.
-        # Dots 12..13 emit x=9 and x=10 with `rendering_active = false`, so they must
-        # appear as 0x016 rather than being wiped to backdrop 0x00F; x=11 is the first
-        # forced-blank pixel (0x00F).
+        # Before scanline 1 dot 10 the pixels x=5..8 are on their way to the screen
+        # (crates/ppu/src/pixel.rt). `r 7` (pending=6) and `w 1 0x00` come there. Dot 10 still
+        # shows x=9 from the shift registers, and dot 11, in whose middle the background's
+        # enable bit counts, lets it through. x=10 is the first pixel without it (0x00F). The
+        # pixels before must appear as 0x016 rather than being wiped to the backdrop, though
+        # `rendering_active` is off and `ppudata_read_pending > 0` as they reach the screen.
+        # The order of the latches is the 2C02's netlist's (docs/semantics-ppu.md).
         nt = [1] * 960 + [0] * 64
         out = self.ppu.run(
             "warmup 0",
@@ -595,16 +600,16 @@ class Finding5Pending2007OnRenderDisableTests(unittest.TestCase):
             "w 6 0x20",
             "w 6 0x00",
             "w 1 0x0A",
-            f"t {341 + 10}",  # scanline 1 dot 10 (x=0..6 already emitted)
+            f"t {341 + 10}",  # scanline 1 dot 10 (x=0..4 already emitted)
             "r 7",            # arms ppudata_read_pending = 6
-            "w 1 0x00",       # mask_delay = 2 -> applies at end of dot 11
-            "t 6",            # emit x=7..12
+            "w 1 0x00",
+            "t 8",            # dots 10..17 emit x=5..12
             "px 6 1",
             "px 9 1",
             "px 10 1",
             "px 11 1",
         )
-        self.assertEqual(out[1:], ["016", "016", "016", "00F"])
+        self.assertEqual(out[1:], ["016", "016", "00F", "00F"])
 
     def test_read_of_2007_that_ends_after_the_picture(self):
         # A read that starts while the PPU renders and ends in line 240, where it doesn't. (No
@@ -642,7 +647,13 @@ class Finding5Pending2007OnRenderDisableTests(unittest.TestCase):
 
 
 class LayerOffInOutputPipeTests(unittest.TestCase):
-    """A layer turned off while its pixel is in `out_pipe` uncovers the other one.
+    """A layer turned off while its pixel is on its way to the screen uncovers the other one.
+
+    The write comes after dot 104, which showed x=103 from the shift registers, and counts from the
+    middle of dot 105 on. A sprite's pixel passes its enable bit at the end of its dot, so x=104
+    is the last. The background's passes in the middle of the next one: again x=104 is the last.
+    Until 2026-12-23 ratnes looked at both bits as the pixel left for the screen, three dots later;
+    the dots here are the 2C02's netlist's (docs/semantics-ppu.md).
 
     https://www.nesdev.org/wiki/PPU_registers#PPUMASK
     https://www.nesdev.org/wiki/PPU_rendering#Preface
@@ -660,18 +671,18 @@ class LayerOffInOutputPipeTests(unittest.TestCase):
                 "w 6 0x20",
                 "w 6 0x00",
                 "w 1 0x1E",
-                f"t {341 * 10 + 105}",  # ran line 10 to dot 104: x=101 has left the pipe
+                f"t {341 * 10 + 105}",  # ran line 10 to dot 104
                 f"w 1 0x{mask:02X}",
-                "t 6",
+                "t 8",
                 *(f"px {x} 10" for x in range(100, 107)),
             )
             return out[-7:]
 
     def test_sprite_in_front_turned_off(self):
-        self.assertEqual(self._row(0x00, 0x0A), ["02A"] * 2 + ["016"] * 5)
+        self.assertEqual(self._row(0x00, 0x0A), ["02A"] * 5 + ["016"] * 2)
 
     def test_background_in_front_turned_off(self):
-        self.assertEqual(self._row(0x20, 0x14), ["016"] * 2 + ["02A"] * 5)
+        self.assertEqual(self._row(0x20, 0x14), ["016"] * 5 + ["02A"] * 2)
 
 
 class AlreadyFixedFindingsCheckTests(unittest.TestCase):

@@ -104,8 +104,8 @@ def _build_prerender_nmi_rom(delay_cycles):
         0x9A,             # TXS
         0xA9, 0x00,       # LDA #$00
         0x85, 0x00,       # STA $00
-        0xEA,             # NOP (keeps the 7-cycle vwait loop off Dendy's (291, 1) VBL-suppression dot)
-        # vwait ($C00A): poll $2002 bit 7 until first VBlank
+        0x24, 0x00,       # BIT $00 (keeps the 7-cycle vwait loop off the dot that sets the flag, on both)
+        # vwait ($C00B): poll $2002 bit 7 until first VBlank
         0x2C, 0x02, 0x20, # BIT $2002
         0x10, 0xFB,       # BPL vwait (-5)
     ])
