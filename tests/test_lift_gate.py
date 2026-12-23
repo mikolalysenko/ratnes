@@ -16,13 +16,14 @@ import unittest
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 
+from tests import test_batch as batch
 from tests import test_lift_joint as joint
 from tests import test_lift_ring as ring
 from tests import test_liftcheck as lift
 from tests.test_lift_book import UNKNOWN, Row, exact, pack_row
 from tests.test_lift_joint import Joint, Side, pack_joint, pack_parts, run_files, turns_of
 from tests.test_lift_terms import CARRY_0, CARRY_1
-from tests.test_lift_v3 import pack_cert_v3, pot_v3
+from tests.test_lift_v3 import pack_cert_v3, pot_v3, slot_bin
 
 COUNT, DONE = 0, 1
 P, Q = 0x30, 0x31
@@ -174,10 +175,9 @@ def table(*rows, pots=None):
 
 
 class GateCase(unittest.TestCase):
-    ROM = staticmethod(lambda: __import__("tests.test_batch", fromlist=["x"]).gated_game(n=5))
+    ROM = staticmethod(lambda: batch.gated_game(n=5))
 
     def run_gates(self, gates, books, enters=((START, name(0)),), rows=None, packed=False, extra=(), at=0, **files):
-        from tests.test_batch import CheckpointTests
         from tools.liftcheck.pack import pack
 
         cert, args = opening(), []
@@ -186,7 +186,7 @@ class GateCase(unittest.TestCase):
             args = ["--blocks", "pages"]
         files.setdefault("t", rows if isinstance(rows, bytes) else table(*(rows or (member(1, 3), goal_member()))))
         files["g"] = gates if isinstance(gates, bytes) else pack_gates(gates, enters)
-        args += [*CheckpointTests.args, "--via-delay", "2", "--segment", "t", "--remaining", "3", *extra,
+        args += [*batch.CheckpointTests.args, "--via-delay", "2", "--segment", "t", "--remaining", "3", *extra,
                  "--gates", str(at), "g"]
         for i, b in enumerate(books):
             files[f"b{i}"] = b if isinstance(b, bytes) else pack_joint(b)
@@ -202,7 +202,7 @@ class GateCase(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", f"rejected: {message}\n"))
 
 
-class ThreeBookTests(GateCase):
+class ThreeBooks(GateCase):
     """Three books, from each count to the next one, and a gate before each."""
 
     def setUp(self):
@@ -214,6 +214,8 @@ class ThreeBookTests(GateCase):
     def go(self, **more):
         return self.run_gates(self.gates, self.books, **more)
 
+
+class ChainTests(ThreeBooks):
     def test_accepted(self):
         self.accepts(self.go())
         self.accepts(self.go(packed=True))
@@ -287,8 +289,6 @@ class ThreeBookTests(GateCase):
     def test_not_started(self):
         self.rejects(self.go(rows=(member(1, 3, started=lift.TB_ANY), goal_member())),
                      f"gate=0 row=0: {NOT_STARTED} [g]")
-        from tests.test_lift_v3 import slot_bin
-
         varying = pot_v3(slot0=slot_bin(2, 1, 5, 0xFFFF, 0, 255), div0=1)
         rows = table(member(1, 3), goal_member(), pots=[pot_v3(), varying, pot_v3()])
         self.rejects(self.go(rows=rows), f"gate=0 row=0: {NOT_STARTED} [g]")
@@ -299,7 +299,7 @@ class ThreeBookTests(GateCase):
         self.rejects(self.go(), f"gate=0 row=0: {MEMBER} [g]")
 
 
-class FactTests(ThreeBookTests):
+class FactTests(ThreeBooks):
     """What the exit of the first book has to show for the row of the second gate."""
 
     def setUp(self):
@@ -357,10 +357,25 @@ class FactTests(ThreeBookTests):
     def test_pair_that_the_first_book_lacks(self):
         self.books[0].pairs, self.books[0].sides[0].ties = [], set()
         self.refuses(f" byte=$0031: {PAIR}")
-        # A pair of its rows will do as well.
+
+    def pair_in_the_rows(self):
+        """The first book has P <= Q in each of its rows, and no longer in its table. So
+        the entry of its contract asks for P <= Q."""
+        self.books[0].pairs, self.books[0].sides[0].ties = [], set()
         for r in {id(r): r for r in (self.first.entry, *self.first.exits, *self.first.rows)}.values():
             r.twos = [(P, Q, 0)]
+
+    def test_pair_that_the_table_of_the_gate_has(self):
+        """The row of the gate lists no pair, and still this is meant to be accepted: the
+        table of the gate has Q >= P, and a run that comes to a gate obeys its table."""
+        self.pair_in_the_rows()
+        self.assertEqual((self.gates[0].pairs, self.gates[0].rows[0].twos), ([(Q, P, 0)], []))
         self.accepts(self.go())
+
+    def test_pair_that_the_table_of_the_gate_lacks(self):
+        """The same files without that pair in the table of the gate. Now nothing says
+        P <= Q where the contract starts, until the row of the gate does."""
+        self.pair_in_the_rows()
         self.gates[0].pairs = []
         self.rejects(self.go(), f"gate=0 row=0 byte=$0030: {ROW_PAIR} [b0]")
         self.gates[0].rows[0].twos = [(Q, P, 0)]
@@ -454,7 +469,7 @@ class FactTests(ThreeBookTests):
         self.rejects(self.go(), f"gate=2 row=0 exit=0: {STRAY} [b2]")
 
 
-class BondTests(ThreeBookTests):
+class BondTests(ThreeBooks):
     def refuses(self, bonds, message):
         self.books[1].bonds = bonds
         self.rejects(self.go(), message)
@@ -497,11 +512,11 @@ class BondTests(ThreeBookTests):
         self.refuses([(name(1), [0, 1], [name(2)])], f"gate=1 row=0: {ROOT} [b1]")
         self.refuses([(name(1), [1, 0], [name(2)])], f"gate=1 row=0: {ROOT} [b1]")
         self.books[1].bonds = good
-        second.entry.ram[P] = second.rows[0].ram[P] = exact(0)      # it says more than the gate
+        second.entry = replace(second.entry, ram={**second.entry.ram, P: exact(0)})     # more than the gate says
         self.rejects(self.go(), f"gate=1 row=0 byte=$0030: {BITS} [b1]")
 
 
-class FileTests(ThreeBookTests):
+class FileTests(ThreeBooks):
     def test_cut_short(self):
         whole = pack_gates(self.gates)
         ends = {0, 3, 8, 12, 13, len(whole) - 1, len(whole) - 5, len(whole) - 9}
