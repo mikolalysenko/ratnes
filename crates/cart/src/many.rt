@@ -1,0 +1,166 @@
+//! Boards whose interrupts count processor cycles, and what they do in many
+//! cycles at once.
+//!
+//! `clock` is `Cart::cpu_clock`, `n` times, for every board: one that it has no
+//! short way for takes its clocks one by one.
+#![dialect(Rust)]
+
+use crate::{Board, Cart};
+use crate::board::fcg::Fcg;
+use crate::board::fme7::Fme7;
+use crate::board::mmc1::Mmc1;
+use crate::board::mmc3::Mmc3;
+use crate::board::ntbank::{Ntbank, NtbankKind};
+use crate::board::paged::{Paged, PagedKind};
+use crate::board::vrc24::{Vrc24, Vrc24Variant};
+use crate::many_sound;
+
+/// More than any block's length.
+const FOREVER: u32 = 100_000;
+
+/// Whether `quiet` and `clock` know the board.
+pub fn known(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Vrc24(_) | Board::Fme7(_) | Board::Fcg(_) => true,
+        Board::Ntbank(b) => match b.kind {
+            NtbankKind::N163 | NtbankKind::Vrc6a | NtbankKind::Vrc6b | NtbankKind::Vrc7 | NtbankKind::Vrc7a
+            | NtbankKind::Vrc7b | NtbankKind::Sunsoft4 | NtbankKind::M218 | NtbankKind::M326 => true,
+            _ => false,
+        },
+        Board::Paged(b) => match b.kind {
+            PagedKind::M48 | PagedKind::M64 | PagedKind::M158 => false,
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+/// Whether the board has no clock.
+fn still(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.cart_still cart.now }
+{
+    match &cart.board {
+        Board::Nrom
+        | Board::Uxrom(_)
+        | Board::Cnrom(_)
+        | Board::Axrom(_)
+        | Board::Bnrom(_)
+        | Board::Nina001(_)
+        | Board::Gxrom(_)
+        | Board::ColorDreams(_)
+        | Board::Cprom(_)
+        | Board::Camerica(_)
+        | Board::Mmc24(_)
+        | Board::Action53(_)
+        | Board::Irem78(_)
+        | Board::Unrom180(_)
+        | Board::Latch(_)
+        | Board::Multi(_)
+        | Board::Menu(_)
+        | Board::Outer(_)
+        | Board::AutoChr(_)
+        | Board::Lone(_) => true,
+        _ => false,
+    }
+}
+
+/// Cycles from now in which the board's own counter leaves its interrupt line
+/// alone, if the program does.
+pub fn quiet(cart: &Cart) -> u32 {
+    match &cart.board {
+        Board::Fme7(b) => quiet_fme7(b),
+        Board::Fcg(b) => quiet_fcg(b),
+        _ => 0,
+    }
+}
+
+/// `Cart::cpu_clock`, `n` times.
+pub fn clock(cart: &mut Cart, n: u32)
+    ensures sem { cart.new ≡ specs.cart_clocks n cart.old }
+{
+    if still(cart) {
+        return;
+    }
+    match &mut cart.board {
+        Board::Mmc1(b) => clock_mmc1(b, n),
+        Board::Mmc3(b) => clock_mmc3(b, n),
+        Board::Fme7(b) => {
+            many_sound::ssg(&mut cart.vram, n);
+            clock_fme7(b, n);
+        }
+        Board::Fcg(b) => clock_fcg(b, n),
+        _ => clock_each(cart, n),
+    }
+}
+
+/// The same for boards with no short way.
+fn clock_each(cart: &mut Cart, n: u32)
+    ensures sem { cart.new ≡ specs.cart_clocks n cart.old }
+{
+    let mut i: u32 = 0;
+    while i < n {
+        cart.cpu_clock();
+        i += 1;
+    }
+}
+
+pub fn is_vrc2(b: &Vrc24) -> bool
+    ensures sem { result ≡ specs.vrc24_is_vrc2 b.now.variant }
+{
+    match b.variant {
+        Vrc24Variant::Vrc2a | Vrc24Variant::Vrc2b | Vrc24Variant::Vrc2c => true,
+        _ => false,
+    }
+}
+
+// Nintendo MMC1. https://www.nesdev.org/wiki/MMC1
+
+fn clock_mmc1(b: &mut Mmc1, n: u32)
+    ensures sem { b.new ≡ specs.mmc1_clocks n b.old }
+{
+    b.write_cooldown = if (b.write_cooldown as u32) > n { b.write_cooldown - n as u8 } else { 0 };
+}
+
+// Nintendo MMC3. https://www.nesdev.org/wiki/MMC3
+
+fn clock_mmc3(b: &mut Mmc3, n: u32)
+    ensures sem { b.new ≡ specs.mmc3_clocks n b.old }
+{
+    if b.is_mcacc() || b.a12_last {
+        return;
+    }
+    let more = 8 - b.a12_low_cycles as u32;
+    b.a12_low_cycles = if n < more { b.a12_low_cycles + n as u8 } else { 8 };
+}
+
+// Sunsoft FME-7. https://www.nesdev.org/wiki/Sunsoft_FME-7
+
+fn quiet_fme7(b: &Fme7) -> u32 {
+    if b.irq_pending || !b.irq_enable || !b.irq_counter_enable { FOREVER } else { b.irq_counter as u32 }
+}
+
+fn clock_fme7(b: &mut Fme7, n: u32)
+    ensures sem { b.new ≡ specs.fme7_clocks n b.old }
+{
+    if !b.irq_counter_enable {
+        return;
+    }
+    b.irq_pending = b.irq_pending || b.irq_enable && n > b.irq_counter as u32;
+    b.irq_counter = b.irq_counter.wrapping_sub(n as u16);
+}
+
+// Bandai's FCG boards. https://www.nesdev.org/wiki/Bandai_FCG_board
+
+fn quiet_fcg(b: &Fcg) -> u32 {
+    if b.irq_pending || (b.byte(10) & 0x01) == 0 { FOREVER } else { b.irq_count as u32 }
+}
+
+fn clock_fcg(b: &mut Fcg, n: u32)
+    ensures sem { b.new ≡ specs.fcg_clocks n b.old }
+{
+    if (b.byte(10) & 0x01) == 0 {
+        return;
+    }
+    b.irq_pending = b.irq_pending || n > b.irq_count as u32;
+    b.irq_count = b.irq_count.wrapping_sub(n as u16);
+}
