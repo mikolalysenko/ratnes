@@ -203,8 +203,8 @@ class RenderingOffDuringEvaluationTests(unittest.TestCase):
             self.fail("no power-on phase puts the write on the dots of the table")
         for (at, h), dots in away.items():
             on_to_off = self.FAR - dots // 3
-            # $2003 is written in dots 321 to 340 of the line before.
-            first = on_to_off - (h + 18) // 3
+            # $2003 is written in dots 321 to 323 of the line before.
+            first = on_to_off - (h + 20) // 3
             rom, _ = _program(layout, on_to_off, first)
             out = self.pipe(rom, alignment, dot_offset, [
                 f"step_cycles {cycles - dots // 3} 00 00", "ppu",

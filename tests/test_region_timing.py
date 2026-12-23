@@ -266,7 +266,8 @@ class RegionVblankTimingTests(unittest.TestCase):
         # With rendering off, palette $3F00 = $01 (chromatic blue) is output as backdrop, and writing
         # $2001 = $01 (greyscale) turns the pixels whose colour is read after it to grey ($00).
         # The colour of column x is read in dot x + 3, and greyscale counts until dot x + 4 begins
-        # (docs/semantics-ppu.md).
+        # (docs/semantics-ppu.md). A dot that begins within a master clock after `byte_at` still
+        # shows the byte that was on the bus before (`shown` in crates/ppu/src/registers.rt).
         def build_rom(delay_cycles):
             code = bytearray([
                 0x78,             # SEI
@@ -329,7 +330,7 @@ class RegionVblankTimingTests(unittest.TestCase):
                 gray_xs = [x for x in range(2, w - 2) if rows[100][x][0] == rows[100][x][1] == rows[100][x][2]]
                 self.assertTrue(gray_xs, f"{region}: no grayscale pixels found on y=100")
                 m_write = cpu_div * (hit["cyc"] + 3) + want_byte_at
-                want_x = (m_write // ppu_div) - (3 * frame_dots + 100 * 341 + 4 - RELEASE_LEAD)
+                want_x = ((m_write + 1) // ppu_div) - (3 * frame_dots + 100 * 341 + 4 - RELEASE_LEAD)
                 self.assertEqual(
                     gray_xs[0], want_x,
                     f"{region}: grayscale started at x={gray_xs[0]}, expected x={want_x} "

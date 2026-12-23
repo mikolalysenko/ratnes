@@ -594,7 +594,7 @@ with `run_frame` on both acceptance and rejection.
   [`crates/nes/src/clock.rt`](../crates/nes/src/clock.rt) assumes PAL `(cpu_div=16, ppu_div=5,
   read_at=7, write_at=15, byte_at=15, lines_at=15, flag_at=1)` and Dendy `(cpu_div=15, ppu_div=5,
   read_at=6, write_at=8, byte_at=6, lines_at=9, flag_at=2)`. Only PAL's `byte_at - flag_at` is
-  pinned, to 14 or 15, by `nmi_sync/demo_pal.nes` ([pinning.md](pinning.md#pal-and-the-dendy)).
+  pinned, to 13 or 14, by `nmi_sync/demo_pal.nes` ([pinning.md](pinning.md#pal-and-the-dendy)).
 - **When a board takes a write (`access_at` in [`crates/nes/src/lib.rt`](../crates/nes/src/lib.rt)
   and [`CpuView.antt`](../crates/nes/specs/CpuView.antt); `UNPINNED`):** "For both reads and writes,
   data is only guaranteed or required to be valid at the falling edge of this signal"
@@ -632,17 +632,19 @@ Hardware references:
 [`PPU_scrolling#At_dot_257_of_each_scanline`](https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline).
 
 - In `Nes::write` (`crates/nes/src/lib.rt`), the console captures `let prev_bus = self.bus;`
-  *before* writing `self.bus = data;`. For PPU register writes (`$2000-$3FFF`), it computes
-  `early_dot = self.clock.ppu_wait > t.read_at + t.ppu_div && self.clock.ppu_wait <= t.write_at + t.ppu_div`
-  (`ppu_early_write_dot` in `crates/nes/specs/MemoryMap.antt`; `UNPINNED` early-write open-bus
-  window `(read_at, write_at]` reusing `clock::timing(self.region)`) and calls
-  `self.ppu.write_with_bus(addr & 7, data, prev_bus, early_dot, &mut self.cart)`.
+  *before* writing `self.bus = data;`. For PPU register writes (`$2000-$3FFF`) it hands the PPU that
+  byte and the write's `Moment` (`clock::moment`, `ppu_moment` in
+  [`Clock.antt`](../crates/nes/specs/Clock.antt)): where among the dots M2 rises, where the CPU's own
+  byte arrives and where M2 falls. A dot that ends between the first two sees `prev_bus`. That
+  happens in one of the four positions of the clocks, the default one. The two instants come from the
+  2C02's netlist with a console's delay between the chips ([pinning.md](pinning.md)).
 - `PpuBusHooks.ppu_write` (`MemoryMap.antt`) now takes
-  `Ppu → ℕ → ℕ → ℕ → Bool → Cart → (Ppu × Cart)`, and `ppu_bus_hooks` (`NesCycle.antt`) binds it
+  `Ppu → ℕ → ℕ → ℕ → Moment → Cart → (Ppu × Cart)`, and `ppu_bus_hooks` (`NesCycle.antt`) binds it
   to `reg_write_with_bus`. All `crates/nes` specs and proofs (`MemoryMap`, `NesCycle`, `Facts`,
   `Range`, `proofs/Lib`) are updated accordingly.
 - Because `prev_bus` is the pre-write CPU data bus (`nes.bus`), absolute `STA $2000` passes
-  `$20` (even -> glitches on alignments 2–3), `STA $2100` passes `$21` (odd -> never glitches),
+  `$20` (even -> glitches in alignment 0), `STA $2100` passes `$21` (odd -> never glitches),
   and indexed stores (`STA $1FF0,X`, `STA $2100,X`, `STA ($00),Y`) pass the byte returned by
   their cycle-4/5 dummy read. Tested by [`tests/test_ppuctrl_257.py`](../tests/test_ppuctrl_257.py)
-  (locked cells `[(2, 8), (3, 8)]` are **believed / `UNPINNED`**; see [`pinning.md`](pinning.md)).
+  (the one cell that glitches is alignment 0; which of the consoles' positions blargg saw it in is
+  not in the post, so the numbering stays `UNPINNED`).

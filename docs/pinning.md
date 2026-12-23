@@ -79,7 +79,7 @@ and this is what pins it:
 
 | What | Pinned by |
 | --- | --- |
-| `$2001`, `$2006`, `$2007` while rendering, in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 108 programs |
+| `$2001`, `$2006`, `$2007` while rendering, in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 113 programs |
 | the same in position 0 | AccuracyCoin (147 of 147), which held the constants to `2..=3`, `>= 3` and `5..=6` |
 | `$2007` twice in neighbouring cycles, outside rendering | recorded on consoles, for each position: `double_2007_read.nes`, `dma_2007_read.nes`, `dma_2007_write.nes`, `read_write_2007.nes` |
 | `$2003` while rendering, and the rows of OAM that it copies (`--oam-addr-copies on`) | the 2C02's netlist: the groups `3v`, `3s`, `w3` and `134` there |
@@ -97,35 +97,43 @@ An access therefore needs a last master clock at which a dot that begins still c
 since 2026-12-23 that instant is not the same for every kind of event. Before, one instant served
 all reads and one all writes, and only the first position was right.
 
-| Event | Last master clock | How it follows from the delays below | Pinned by |
-| --- | --- | --- | --- |
-| Vertical blank flag set or cleared, for a read of `$2002` (`flag_at`) | 2 | M2 rises at 4.5 | AccuracyCoin's "VBlank beginning" and "VBlank end" in all four positions: neither 1 nor 3 passes |
-| Sprite flags cleared, overflow set, for a read of `$2002` | 7 | the cycle ends at 12, and 3 for the way back | AccuracyCoin's "$2002 flag timing" |
-| Sprite 0 hit, for a read of `$2002` | 5 | the same, and the chip raises it in the middle of a dot | the same test |
-| NMI goes low (`lines_at`) | 7 | as the overflow flag | blargg's `vbl_nmi_timing` and `ppu_vbl_nmi`, whose results per position their author lists ([forum](https://forums.nesdev.org/viewtopic.php?p=58523#p58523)) |
-| NMI goes high at the end of the vertical blank | 6 | one less than its start, which the delays alone do not give | AccuracyCoin's "NMI at VBlank end", which has both the last enabling that still gives an NMI and the first that does not |
-| A write that acts as M2 falls (`$2001`'s rendering bits, `$2004`, `$2007`; `SEND_DELAY`) | 10 | M2 falls at 12 | AccuracyCoin in all four positions: neither 9 nor 11 passes |
-| A write to a register that follows the bus (`byte_at`) | 5 | the CPU's byte is on its pins at 6 and takes 1 to the PPU | `nmi_sync/demo_ntsc.nes`: its line begins at 80 and 81 in all four positions with 5 only |
+| Event | Last master clock | Pinned by |
+| --- | --- | --- |
+| Vertical blank flag set or cleared, for a read of `$2002` (`flag_at`) | 2 | AccuracyCoin's "VBlank beginning" and "VBlank end" in all four positions: neither 1 nor 3 passes |
+| Dot whose byte of OAM a read of `$2004` gets | 3 | the simulated chips in all four positions, and AccuracyCoin's "$2004 Stress Test" |
+| Sprite flags cleared, overflow set, for a read of `$2002` | 7 | AccuracyCoin's "$2002 flag timing" |
+| Sprite 0 hit, for a read of `$2002` | 5 | the same test; the chip raises it in the middle of a dot |
+| NMI goes low (`lines_at`) | 7 | blargg's `vbl_nmi_timing` and `ppu_vbl_nmi`, whose results per position their author lists ([forum](https://forums.nesdev.org/viewtopic.php?p=58523#p58523)) |
+| NMI goes high at the end of the vertical blank | 6 | AccuracyCoin's "NMI at VBlank end", which has both the last enabling that still gives an NMI and the first that does not |
+| M2 rises, for a write to a register that follows the bus: `$2000`, `$2003`, `$2005`, `$2006` | 3 | the simulated chips in all four positions |
+| The CPU's byte is there, for the same registers | 4 | the same; in the position 4, 8, 12 a dot ends between the two and sees the byte that was on the bus before |
+| Greyscale from a write to `$2001`, in the picture (`byte_at`) | 5, or 6 if the byte before had bit 0 clear | `nmi_sync/demo_ntsc.nes`: its line begins at 80 and 81 in all four positions with 5 only |
+| M2 falls, for what waits for it: `$2001`'s other bits, `$2004`, `$2007` (`SEND_DELAY`) | 10 | AccuracyCoin in all four positions: neither 9 nor 11 passes |
 
-`tests/test_pin_clock.py` pins each of them to one master clock, and `tests/test_clock_positions.py`
-runs the programs of the last column in the four positions.
+`tests/test_pin_clock.py` pins the ones that a program can see to one master clock each,
+`tests/test_clock_edges.py` the ones read from the chips, and `tests/test_clock_positions.py` runs the
+programs of the last column in the four positions.
 
-### One delay explains them
+### The delay between the chips
 
-All but the sixth follow from two numbers. The dots here are numbered 2 master clocks later than the PPU's
-pins would have them, which is a matter of naming. What the PPU sends, a byte or the interrupt
-line, is 3 master clocks (140 ns) on its way before the CPU can take it. With wires that cost no
-time, as in the usual switch-level simulation of the two chips
-([Visual 2C02](https://www.nesdev.org/wiki/Visual_2C02)), the interrupt's 7 would be 10, and programs
-that pass on consoles fail. The delay itself has not been measured with a probe on a console as far
-as we know: it is what the programs of the table require.
+The dots here are numbered 2 master clocks later than the PPU's pins would have them, which is a
+matter of naming. The rest follows from the chips and from the way between them. A console's PPU is
+selected some 40 ns after M2 rises, and the CPU's byte comes about 80 ns later
+([timing diagram of the 2A03G](https://www.nesdev.org/wiki/PPU_glitches#Hardware_explanation)). The
+PPU's byte needs time for the way back. In the usual switch-level simulation of the two chips
+([Visual 2C02](https://www.nesdev.org/wiki/Visual_2C02)) wires cost none, and programs that pass on
+consoles fail there. With 3 master clocks (140 ns) for the way there and back they pass.
 
-So the simulation that `tests/test_clock_edges.py` and `tests/test_ppu_eval_stop.py` take their
-values from now has the same delay between the chips: 3 master clocks from the PPU to the CPU, and 1
-for the CPU's byte on its way out. Of 4,228 values that random programs read there around the ends
-of the vertical blank, in all four positions, ratnes has 4,223. The five others are one tie: the dot
-that sets the flag begins on the very master clock on which the read freezes it, in the position
-3, 7, 11. The simulated chips then read 1, and AccuracyCoin asks for 0, which ratnes gives.
+A program can't tell which part of the 3 lies on which way: only their sum moves a dot from one side
+of an access to the other. The simulation that `tests/test_clock_edges.py` and
+`tests/test_ppu_eval_stop.py` take their values from has all of it on the CPU's lines to the PPU. We know
+of no measurement of the sum with a probe on a console: it is what the programs of the table require.
+
+The one figure that the simulation does not give is greyscale's. Its picture turns grey half a dot
+sooner than the line of `nmi_sync/demo_ntsc.nes` does on its author's console. The netlist has no
+delays inside the chip, and the colour's way out is long: the emphasis of blue needs 100 to 120 ns
+through a 2C02 ([forum](https://forums.nesdev.org/viewtopic.php?p=257086#p257086)). So the console's
+figure stands.
 
 ### What changed in each position
 
@@ -133,18 +141,15 @@ that sets the flag begins on the very master clock on which the read freezes it,
 | --- | --- | --- | --- | --- |
 | 4, 8, 12 (the default) | 147 of 147 | 147 | pass | its author's values for one position |
 | 3, 7, 11 | 146 | 147 | fail, by one dot, as on the author's console | for another |
-| 2, 6, 10 | 145 | 146 | pass | for the third |
+| 2, 6, 10 | 145 | 147 | pass | for the third |
 | 1, 5, 9 | 141 | 147 | pass | for the fourth |
 
-The one test that still fails is AccuracyCoin's "Address $2004 behavior", part A, in the position 2,
-6, 10: there rendering goes off in the middle of an access to OAM and a row is copied ("On some
-alignments, this happens mid-access", [Errata](https://www.nesdev.org/wiki/Errata#Video)). That it
-is this position and no other is UNPINNED.
-
-*Super Mario Bros.* polls the vertical blank flag as it starts, and one movie of the whole game
-(1715, 17,826 frames) used to lose sync in the positions 2, 6, 10 and 3, 7, 11, because that read met
-the flag's dot. It now replays to its end from all 72 power-on states tried: the four positions,
-nine dot offsets and both halves of the CPU's first cycle.
+*Super Mario Bros.* polls the vertical blank flag as it starts, so where its first frame falls can
+hang on that read. When the constants were first tried out (2026-12-20, below), one movie of the
+whole game (1715, 17,826 frames) lost sync in the positions 2, 6, 10 and 3, 7, 11. Later corrections
+had cured that before this one: the code just before it replays the movie to its end from all 32
+power-on states tried, the four positions with four dot offsets and both halves of the CPU's first
+cycle. So does this one, from all 72 with nine dot offsets.
 
 blargg's table lists four more events that come a dot sooner in the position 3, 7, 11, and one each
 in two others (the ends of the vertical blank and of the sprite flags, and the overflow flag's
@@ -157,7 +162,7 @@ On PAL a cycle is 16 master clocks and a dot 5, so there is one position only, w
 all of its 16 places from cycle to cycle ([forum](https://forums.nesdev.org/viewtopic.php?p=58523#p58523)).
 `nmi_sync/demo_pal.nes` waits for the vertical blank flag and then writes to `$2001` at a set time.
 Its author, who ran it on a console, writes where the line that it draws can begin after a reset:
-column 82, 83 or 84. With `byte_at` 14 or 15 more than `flag_at` the 16 places give those three
+column 82, 83 or 84. With `byte_at` 13 or 14 more than `flag_at` the 16 places give those three
 columns and no other. The NTSC values scaled to PAL gave a difference of 11 and in some starts
 column 81. ratnes has 15 and 1. How the 14 divides between the flag and the picture is UNPINNED, and
 so are PAL's `read_at` and all of the Dendy's values.
@@ -760,6 +765,12 @@ the `.rt` rows above or lift reserve parameters: `crates/lift/proofs/R1Timing.an
    - **What would pin it:** a hardware test ROM on real 2C02G (and 2C07/UA6538) sweeping a mid-rendering `$2007` write dot-by-dot across scanline dot 257 (and pre-render dots `280..=304`), checking which exact write-to-dot offset corrupts `t`'s horizontal/vertical bits on the next scanline across alignments.
 
 ## Super Mario Bros. sensitivity sweep (smbpin)
+
+This sweep was run on 2026-12-20, and its line numbers and values are those of that day. One result
+no longer holds: movie 1715 does not lose sync at `alignment` 2 or 3 any more. On 2026-12-23 it was
+replayed on the code just before the model of
+[The CPU's cycle among the dots](#the-cpus-cycle-among-the-dots), from 32 power-on states with
+8 in each position, and reached its end in 17,826 frames from every one.
 
 Every constant listed in [Constants to check against Super Mario Bros.](#constants-to-check-against-super-mario-bros)
 plus every remaining `UNPINNED` site and not-pinned/one-way constant on the **NTSC NROM** path
