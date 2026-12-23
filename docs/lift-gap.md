@@ -5,6 +5,12 @@
 > console RAM traces of nine published runs and from adversarial beam search on the lifted
 > machine **L** ([optimality.md](optimality.md)). A fact counts as proved only when a Rattle
 > proof or checked certificate establishes it.
+>
+> **Correction, 2026-12-23: the potential `s5` (`16,398`) is refuted as it stands.** It passed
+> the campaign of section 6, but inputs saved since then break it in real play, by up to
+> `1,496` in a single step and mostly after the player has died
+> ([what broke it](#what-has-broken-s5-since)). No faster run follows from that. The figures of
+> `s0` to `s5` stay here as a record; they are neither a bound nor an estimate of one.
 
 This study answers the sizing question for issue #25: how close does a coarse potential built
 from simple invariants ("screen left edge advances at most *v* per step", "level changes wait
@@ -673,12 +679,47 @@ hardening iterations):
 | **Phase 4** (random walks) | `3,150,000` walks × `300` steps (4 input styles) | 945,000,000 | — | **0** | 1,790.60 s |
 | **Total (`smb_s5.phi`)** | **`phi-check` final clean campaign** | **1,008,844,299** | **454,647 (`0`)** | **0** | **1,950.92 s (517k st/s)** |
 
+### What has broken `s5` since
+
+On 2026-12-23 both forms (`s5` and `s5 --all-fpg`) were run against every input saved since
+the campaign, about 27.8 million steps from power-on, and against the saved steps that had
+broken later versions. The 20 published runs still pass. Ten kinds of step do not, in either
+form, with the same drop in both. A valid potential may fall by at most 1:
+
+| Level | Step | Drop | Checked |
+|---|---|---:|---|
+| 4-1 | restart at the halfway point after a death | 1,496 | whole run |
+| 4-2 | start of the level after a death | 734 | whole run |
+| 8-4 | start of the first room after a death | 385 | whole run |
+| 1-1 | restart at the halfway point after a death | 336 | whole run |
+| 1-2 | start of the level after a death | 314 | whole run |
+| 8-4 | first room, second time round: one step back, no death | 272 | the state only |
+| 1-2 | restart at the halfway point after a death | 84 | whole run |
+| 1-1 | black screen before the level after a death | 22 | the state only |
+| 8-4 | from the second room into the third over the top, no death | 11 | whole run |
+| 8-4 | in the water room, no death | 2 | whole run |
+
+"Whole run" means that the input was replayed from power-on through `lift-gap phi-eval`, with
+the tool as it is in this repository, and gave the drop at that step.
+
+- **Why the campaign missed them** (argued from these inputs, not measured): its random walks
+  were 300 steps long and began in states of the 20 published runs, in which nobody dies. From
+  the death to the broken step it takes 363 to 420 steps.
+- **What it means:** `s5` does not bound anything, not even under the assumptions listed in
+  this document. In five of the six whole runs with a death it is too high during the death,
+  so lowering it there may not change the value at Start. The steps without a death have no
+  such way out. None of these inputs finishes the game faster than the published run.
+- **What comes next:** a new version with fewer pieces is being built level by level. No figure
+  for the whole game will be given until every level has passed inputs with deaths and
+  restarts too.
+
 ---
 
 ## 7. Raising the Bound: Stage-by-Stage Progression (`s0` → `s5`)
 
 Every stage below passes on the published run and on all 20 runs, the 256-input sweeps, the
-beam attacks and the random walks, with no violation of (a) or (b):
+beam attacks and the random walks of that campaign, with no violation of (a) or (b). Real play
+has [broken `s5` since](#what-has-broken-s5-since):
 
 - **`s0` (`15,344`):** the hardened baseline: prices every mechanism of section 6.
 - **`s1` (`15,444`, `+100`):** the time it takes to accelerate from rest.
@@ -713,7 +754,8 @@ beam attacks and the random walks, with no violation of (a) or (b):
 
 *\*Round 1's `16,945` rested on five assumptions that the 20 runs and the random walks
 falsified (`502` steps in all); without them it would be near `16,443`. `s5` reaches
-**`16,398`** as one total executable potential with no violation. †Round 1 split levels at a
+**`16,398`** as one total executable potential with no violation in the campaign of section 6
+([refuted since](#what-has-broken-s5-since)). †Round 1 split levels at a
 different point of the interim screen, which moves `161` steps between two rows and leaves
 the total unchanged.*
 

@@ -182,7 +182,8 @@ and CI enforce these invariants automatically:
 - **Speedrun research on SMB and other games:**
   - Generating symbolic **RLFT v3** certificates and **`--joint`** routine-contract books for
     *Super Mario Bros.* to scale the proved lower bound past `358` frames into active play,
-    toward the `16,398`-step potential and `T*`.
+    toward a repaired whole-game potential ([lift-gap.md](docs/lift-gap.md#what-has-broken-s5-since))
+    and `T*`.
   - Designing relational invariants or boundary-exit bounds (`R1Boundary`, `KIND_ZERO`) for
     SMB's display-buffer and object-slot overflows.
   - Applying `ratnes` to a second game (e.g. a *Zelda* dungeon question as outlined in
