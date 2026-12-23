@@ -127,6 +127,63 @@ def every_opcode(seed):
     return image([b"\x60"], {0xC000: reset, 0xD000: nmi, 0xFE00: b"\x60"}, nmi=0xD000)
 
 
+def rooms_game():
+    """$10 = the player's place 0-5, $11 = the room, $12 = steps left of the change to the next room.
+    Right moves one place a step; the sixth place is the next room. Between places 3 and 4 is a gate
+    that is shut for eight of sixteen steps ($42 counts), as long as the object $40 is there."""
+    code, labels, refs = bytearray(), {}, []
+
+    def op(*b): code.extend(b)
+
+    def branch(opcode, label):
+        op(opcode, 0)
+        refs.append((len(code), label))
+
+    op(0xA9, 0x00, 0x8D, 0x00, 0x20)
+    op(0xA2, 0x01, 0x8E, 0x16, 0x40, 0xCA, 0x8E, 0x16, 0x40)
+    op(0xA0, 0x08, 0xAD, 0x16, 0x40, 0x4A, 0x26, 0x31, 0x88, 0xD0, 0xF7)  # the last bit read is Right
+    op(0xE6, 0x42, 0xA5, 0x12)
+    branch(0xF0, "play")
+    op(0xC6, 0x12)
+    branch(0x10, "done")                                   # always: $12 was 1 to 5
+    labels["play"] = len(code)
+    op(0xA5, 0x31, 0x29, 0x01)
+    branch(0xF0, "done")
+    op(0xA5, 0x10, 0xC9, 0x03)
+    branch(0xD0, "move")
+    op(0xA5, 0x40)
+    branch(0xF0, "move")
+    op(0xA5, 0x42, 0x29, 0x08)
+    branch(0xD0, "done")
+    labels["move"] = len(code)
+    op(0xE6, 0x10, 0xA5, 0x10, 0xC9, 0x06)
+    branch(0xD0, "done")
+    op(0xA9, 0x00, 0x85, 0x10, 0xE6, 0x11, 0xA9, 0x05, 0x85, 0x12)
+    labels["done"] = len(code)
+    op(0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40)
+    for at, label in refs:
+        code[at - 1] = (labels[label] - at) & 0xFF
+    reset = START + bytes([0xA9, 0x01, 0x85, 0x40, 0xA9, 0x80, 0x8D, 0x00, 0x20])
+    idle = 0xC000 + len(reset)
+    reset += bytes([0x4C, idle & 0xFF, idle >> 8])
+    return image([b"\x60"], {0xC000: reset, 0xD000: bytes(code)}, nmi=0xD000)
+
+
+def rooms_steps(ram, gate):
+    """Least steps to room 2 from this RAM: Right is never worse than waiting."""
+    place, room, change, count = ram[0x10], ram[0x11], ram[0x12], ram[0x42]
+    steps = 0
+    while room < 2:
+        steps, count = steps + 1, count + 1
+        if change:
+            change -= 1
+        elif not (place == 3 and gate and count & 8):
+            place += 1
+            if place == 6:
+                place, room, change = 0, room + 1, 5
+    return steps
+
+
 class Banked(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -177,6 +234,37 @@ class Banked(unittest.TestCase):
                 with open(state, "rb") as f:
                     seen.append((out, f.read()))
             self.assertEqual(seen[0], seen[1], name)
+
+    def other_tool(self, name, *args):
+        r = subprocess.run([os.path.join(self.dir.name, name), *args], capture_output=True, text=True, timeout=120)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_walk_and_layers_find_the_earliest_step(self):
+        rom = self.path("rooms.nes", rooms_game())
+        table, pads = os.path.join(self.dir.name, "go.bin"), os.path.join(self.dir.name, "found.txt")
+        waits = set()
+        for before in (1, 4, 7, 10, 13):
+            state = os.path.join(self.dir.name, "start.bin")
+            rc, out = self.run_tool(rom, "--steps", str(before), "--save", state)
+            self.assertEqual(rc, 0, out)
+            with open(state, "rb") as f:
+                ram = f.read(2048)
+            free, real = rooms_steps(ram, 0), rooms_steps(ram, 1)
+            waits.add(real - free)
+            common = ["--load", state, "--play", "12=00", "--goal", "11=02", "--pads", "00,80"]
+            rc, out = self.other_tool("walk", rom, *common, "--key", "10,11", "--room", "11", "--rooms", "0,1", "--clear", "40-40", "--out", table)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("from the start: 0 + %d steps" % free, out)
+            for guide in ([], ["--go", table, "--go-key", "10,11"]):
+                search = ["layers", rom, *common, "--key", "10,11", "--out", pads, *guide]
+                rc, out = self.other_tool(*search, "--max", str(real))
+                self.assertEqual(rc, 0, out)
+                self.assertIn("reached after %d steps" % real, out)
+                rc, out = self.other_tool(*search, "--max", str(real - 1))
+                self.assertEqual(rc, 3, out)
+            with open(pads) as f:
+                self.assertEqual(len(f.read().split("\n")) - 1, real)
+        self.assertGreater(len(waits), 2)                  # the gate cost something, and not always the same
 
     def test_code_below_2000_stops_the_run(self):
         banks = [bytes([0x4C, 0x00, 0x03])]

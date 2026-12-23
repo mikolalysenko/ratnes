@@ -68,3 +68,20 @@ console loses it.
 
 One input frame inserted at that point repairs it: `ratnes` then reaches the ending. This was
 tested with the Collector's Edition image, not with the one that the movie names.
+
+## Looking for a faster run
+
+Two more tools in `tools/banked` search for input. Both take the game's bytes on the command line, so
+they know nothing about a game.
+
+- `walk` takes the game's objects out and lets the game's own code move the player in every possible
+  way through a few rooms. Counted back from the goal, that gives the number of steps still to go
+  from each state of the player.
+- `layers` runs the whole game, objects included, from a saved state. It goes step by step, keeps
+  one state for each value of the player's bytes, and uses that table to drop what comes too late.
+  What it finds is replayed from the start. What it doesn't find proves nothing.
+
+The first stretch tried was three rooms near the start of movie 3232. The search is 10 frames faster
+than the movie. Replayed from power-on, `ratnes` reaches the end of the stretch at frame 1,455, where
+the movie gets there at 1,465. That is not a faster run yet: everything after it would have to be
+played again, because the game's random numbers depend on the time.
