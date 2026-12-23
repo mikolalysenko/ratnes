@@ -269,6 +269,14 @@ Where our measurement differs from (or cannot check) the TASVideos claims:
   Mesen on AccuracyCoin (**109/147**, failing 38 sub-tests; list in
   [compare-libretro.md](compare-libretro.md)).
 
+### Breaknes, a simulation of the chips' gates
+
+[compare-breaknes.md](compare-breaknes.md) measures at which master clock each access to a PPU
+register counts in Breaknes, beside ratnes's constants, and runs AccuracyCoin (97 to 101 of 147 pass on
+it, by the position of the clocks) and 17 of blargg's programs on it. The vertical blank flag comes
+out the same in all four positions. The sprite flags, `$2004` and the NMI are 3 master clocks sooner in
+Breaknes, where blargg's programs for the NMI support ratnes.
+
 ### Tests where published tables say another emulator passes and `ratnes` does not
 
 None of the 156 TASVideos rows fail or are unsupported in `ratnes` (`156 / 156` pass). The

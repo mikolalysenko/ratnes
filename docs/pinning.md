@@ -152,10 +152,15 @@ had cured that before this one: the code just before it replays the movie to its
 power-on states tried, the four positions with four dot offsets and both halves of the CPU's first
 cycle. So does this one, from all 72 with nine dot offsets.
 
-blargg's table lists four more events that come a dot sooner in the position 3, 7, 11, and one each
-in two others (the ends of the vertical blank and of the sprite flags, and the overflow flag's
-start). ratnes does not follow it there: AccuracyCoin and `nmi_sync` contradict its column for the
-end of the vertical blank, and no program of its author's prints the others by the dot.
+In blargg's table every event but the start of the sprite 0 hit comes a dot sooner in the position
+3, 7, 11, counted from the start of the vertical blank flag. With `flag_at` 2 and `lines_at` 7 the
+NMI, the ends of the sprite flags and the start of the overflow flag do so in ratnes too. In 2, 6, 10
+the hit starts a dot later than in the default, as in the table's fourth row. One column differs: the
+end of the vertical blank comes a dot sooner in two of the table's four rows, and in ratnes in none.
+AccuracyCoin and `nmi_sync` contradict that column, and so does Breaknes, a simulation of the chips'
+gates ([compare-breaknes.md](compare-breaknes.md)). Of these events the author's programs print only
+the NMI and the vertical blank by the dot, so for the sprite flags the agreement is worked out from
+the two constants.
 
 ### PAL and the Dendy
 

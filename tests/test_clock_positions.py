@@ -6,12 +6,13 @@ their tests move by a dot in which of them. The other tests of this folder run i
 one that the post calls "the preferred one for emulators and test ROMs". These run the programs that look
 at the finest timing in the other three as well:
 
-- blargg's own. In the position of the post's first row the NMI comes one dot sooner, and nothing
-  else moves that ratnes's cutoffs could move (tests/test_pin_clock.py), so the programs that time
-  the NMI must fail there, as they do on a console, and must print the table of one dot sooner. The
-  post has four more events a dot sooner in that position, and two in others: the ends of the
-  vertical blank and of the hit and overflow flags, and the overflow flag's start. No program of
-  that author's prints them by the dot, and AccuracyCoin passes in every position without them (docs/pinning.md, "The CPU's cycle among the dots").
+- blargg's own. In the position of the post's first row the NMI comes one dot sooner, so the programs
+  that time the NMI must fail there, as they do on a console, and must print the table of one dot
+  sooner. The post has the ends of the sprite flags and the overflow flag's start a dot sooner there
+  as well, which follows from ratnes's constants (tests/test_pin_clock.py); no program of that
+  author's prints them by the dot. It also has the end of the vertical blank a dot sooner in two
+  positions, where ratnes doesn't follow it: AccuracyCoin and `nmi_sync` contradict that column
+  (docs/pinning.md, "The CPU's cycle among the dots").
 - AccuracyCoin, "designed for an NTSC console with an RP2A03G CPU and RP2C02G PPU"
   (https://github.com/100thCoin/AccuracyCoin): every test passes in every position.
 - `nmi_sync`'s NTSC demo, whose reference lines give the one or two columns in which its line may
