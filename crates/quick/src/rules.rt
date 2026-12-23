@@ -1,0 +1,220 @@
+//! What is known about each board: which of its memories are plain, and which
+//! writes to it the picture chip can't notice.
+#![dialect(Rust)]
+
+use cart::{Board, Cart, Mirroring};
+use cart::board::latch::{latch_has_ram, latch_selected, Latch, LatchKind};
+use cart::board::mmc3::Mmc3;
+use cart::board::ntbank::{Ntbank, NtbankKind};
+use cart::board::paged::{Paged, PagedKind};
+use crate::timers;
+
+/// Whether reads at 0x8000 and up depend only on the banks and change nothing.
+pub fn steady_reads(cart: &Cart) -> bool {
+    match &cart.board {
+        // With small pattern banks, the picture chip's address may pick the
+        // outer bank.
+        Board::Mmc1(b) => b.control & 0x10 == 0 || (b.chr_bank0 ^ b.chr_bank1) & 0x10 == 0,
+        Board::Nrom | Board::Uxrom(_) | Board::Cnrom(_) | Board::Mmc3(_) | Board::Axrom(_)
+        | Board::Bnrom(_) | Board::Nina001(_) | Board::Gxrom(_) | Board::ColorDreams(_) | Board::Cprom(_)
+        | Board::Camerica(_) | Board::Mmc24(_) | Board::Action53(_)
+        | Board::Irem78(_) | Board::Txsrom(_) | Board::Unrom180(_) | Board::Latch(_) => true,
+        Board::Paged(b) => match b.kind {
+            PagedKind::M246 => false,
+            _ => timers::known(cart),
+        },
+        _ => timers::known(cart),
+    }
+}
+
+/// Whether the same holds for 0x6000 to 0x7FFF.
+pub fn steady_ram(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Fcg(_) | Board::Txsrom(_) => false,
+        Board::Paged(b) => paged_ram(b),
+        _ => true,
+    }
+}
+
+/// Whether all of a paged board's window at 0x6000 is alike.
+fn paged_ram(b: &Paged) -> bool {
+    match b.kind {
+        PagedKind::M80 | PagedKind::M207 | PagedKind::M82 | PagedKind::M552 | PagedKind::M246
+        | PagedKind::M193 | PagedKind::Vs126 | PagedKind::Vs127 | PagedKind::VsXevious => false,
+        _ => true,
+    }
+}
+
+/// Whether cartridge RAM takes writes with no other effect.
+pub fn takes_writes(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Nrom | Board::Uxrom(_) | Board::Cnrom(_) | Board::Axrom(_) | Board::Gxrom(_) => true,
+        Board::Mmc3(b) => b.prg_ram_enable && !b.prg_ram_write_protect && (match b.revision {
+            cart::Mmc3Revision::Mmc6 => false,
+            _ => true,
+        }),
+        Board::Mmc24(_) => true,
+        Board::Vrc24(b) => if timers::is_vrc2(b) { !cart.prg_ram.is_empty() } else { b.prg_ram_enable },
+        Board::Fme7(b) => b.prg0_ctrl & 0xC0 == 0xC0,
+        Board::Ntbank(b) => b.ram_writable(0x6000) && b.ram_writable(0x6800) && b.ram_writable(0x7000) && b.ram_writable(0x7800),
+        Board::Paged(b) => paged_ram(b) && b.ram_writable(),
+        Board::Latch(b) => latch_has_ram(b.kind) && !latch_selected(b.kind, 0x6000) && !latch_selected(b.kind, 0x7000),
+        _ => false,
+    }
+}
+
+/// Whether the picture chip's reads depend only on the banks, and change
+/// nothing on the board but what the last address decides or, on MMC2 and
+/// MMC4, what `pages::after_read` does.
+pub fn plain_picture(cart: &Cart) -> bool {
+    let four = match cart.rom.header.mirroring {
+        Mirroring::FourScreen => true,
+        _ => false,
+    };
+    !four && (match &cart.board {
+        Board::Nrom | Board::Mmc1(_) | Board::Uxrom(_) | Board::Cnrom(_) | Board::Axrom(_)
+        | Board::Mmc3(_) | Board::Bnrom(_) | Board::Nina001(_) | Board::Gxrom(_) | Board::ColorDreams(_) | Board::Cprom(_)
+        | Board::Camerica(_) | Board::Action53(_) | Board::Mmc24(_)
+        | Board::Irem78(_) | Board::Unrom180(_) => true,
+        Board::Latch(b) => match b.kind {
+            LatchKind::M77 | LatchKind::M96 => false,
+            _ => !b.chr_disabled(),
+        },
+        _ => timers::known(cart),
+    })
+}
+
+/// Whether a write to the cartridge changes nothing that the picture chip
+/// uses, nor how long it can stay behind.
+pub fn program_only(cart: &Cart, addr: u16, data: u8) -> bool {
+    if addr >= 0x6000 && addr < 0x8000 && takes_writes(cart) {
+        return true;
+    }
+    let prg: &[u8] = &cart.rom.prg;
+    let mut none: [u8; 0] = [];
+    let high = addr >= 0x8000;
+    match &cart.board {
+        Board::Nrom | Board::Uxrom(_) | Board::Unrom180(_) | Board::Bnrom(_) => high,
+        Board::Mmc1(b) => addr >= 0x6000 && (!high || data & 0x80 != 0 || b.write_cooldown > 0 || b.count != 4 || addr >= 0xE000),
+        Board::Mmc3(b) => addr >= 0x6000 && mmc3(b, addr, data),
+        Board::Camerica(_) => addr >= 0xA000,
+        Board::Axrom(b) => {
+            let mut after = *b;
+            after.cpu_write(prg, &mut none, addr, data);
+            high && after.nametable_high == b.nametable_high
+        }
+        Board::Gxrom(b) => {
+            let mut after = *b;
+            after.cpu_write(prg, &mut none, addr, data);
+            high && after.chr_bank == b.chr_bank
+        }
+        Board::ColorDreams(b) => {
+            let mut after = *b;
+            after.cpu_write(prg, &mut none, addr, data);
+            high && after.chr_bank == b.chr_bank
+        }
+        Board::Cnrom(b) => {
+            let mut after = *b;
+            after.cpu_write(prg, &mut none, addr, data);
+            high && after.bank == b.bank
+        }
+        _ => addr >= 0x6000 && other(cart, addr, data),
+    }
+}
+
+/// The same for boards with banks of all sorts.
+fn other(cart: &Cart, addr: u16, data: u8) -> bool {
+    let mut none: [u8; 0] = [];
+    let high = addr >= 0x8000;
+    match &cart.board {
+        Board::Mmc24(b) => {
+            let mut after = *b;
+            after.cpu_write(&mut none, addr, data);
+            after.prg_bank = b.prg_bank;
+            high && after == *b
+        }
+        Board::Vrc24(b) => {
+            let mut after = *b;
+            after.cpu_write(&mut none, addr, data);
+            high && after.chr_lo == b.chr_lo && after.chr_hi == b.chr_hi && after.mirroring == b.mirroring
+        }
+        Board::Fme7(b) => {
+            let mut after = *b;
+            after.cpu_write(&mut none, addr, data);
+            !high || after.chr_banks == b.chr_banks && after.mirroring == b.mirroring
+        }
+        Board::Fcg(b) => {
+            let which = (addr & 0x0F) as usize;
+            which >= 10 || which == 8 || b.regs[which] == data
+        }
+        Board::Ntbank(b) => ntbank(b, addr, data),
+        Board::Paged(b) => {
+            let mut after = *b;
+            after.cpu_write_reg(addr, data);
+            same_paged(b, &after, cart.rom.header.mirroring)
+        }
+        Board::Latch(b) => {
+            let mut after = *b;
+            after.cpu_write(&cart.rom.prg, &mut none, addr, data);
+            same_latch(b, &after)
+        }
+        _ => false,
+    }
+}
+
+/// Switching MMC3's interrupt off needs no picture chip: none comes before
+/// the picture chip has to be there.
+fn mmc3(b: &Mmc3, addr: u16, data: u8) -> bool {
+    if addr < 0x8000 {
+        return true;
+    }
+    let bank = (b.bank_select & 7) as usize;
+    match addr & 0xE001 {
+        0x8000 => (data ^ b.bank_select) & 0x80 == 0,
+        0x8001 => bank >= 6 || b.regs[bank] == (if bank < 2 { data & 0xFE } else { data }),
+        0xA000 => b.mirror_horizontal == (data & 1 != 0),
+        0xC000 => b.irq_latch == data,
+        0xC001 => false,
+        0xE001 => b.irq_enabled,
+        _ => true,
+    }
+}
+
+fn ntbank(b: &Ntbank, addr: u16, data: u8) -> bool {
+    if let NtbankKind::N163 = b.kind {
+        let index = ((addr >> 11) & 0x0F) as usize;
+        return addr < 0x8000 || index == 12 || index >= 14 || b.regs[index] == data
+            || index == 13 && (b.regs[13] ^ data) & 0xC0 == 0;
+    }
+    let none: [u8; 0] = [];
+    let mut after = *b;
+    after.cpu_write_reg(&none, addr, data);
+    let mut same = true;
+    let mut slot: usize = 0;
+    while slot < 12 {
+        same = same && after.page(slot) == b.page(slot) && after.in_ciram(slot) == b.in_ciram(slot);
+        slot += 1;
+    }
+    same
+}
+
+fn same_paged(b: &Paged, after: &Paged, header: Mirroring) -> bool {
+    let mut same = true;
+    let mut slot: usize = 0;
+    while slot < 8 {
+        same = same && after.chr_page(slot) == b.chr_page(slot);
+        slot += 1;
+    }
+    let mut n: usize = 0;
+    while n < 4 {
+        same = same && after.nametable(header, n) == b.nametable(header, n);
+        n += 1;
+    }
+    same
+}
+
+/// Many of these boards pick all their banks and the nametables with one
+/// register.
+fn same_latch(b: &Latch, after: &Latch) -> bool {
+    after.reg == b.reg && after.aux == b.aux
+}

@@ -1,0 +1,276 @@
+//! Boards whose interrupts count processor cycles, and what they do in many
+//! cycles at once.
+#![dialect(Rust)]
+
+use cart::{Board, Cart};
+use cart::board::fcg::Fcg;
+use cart::board::ntbank::{Ntbank, NtbankKind};
+use cart::board::paged::{Paged, PagedKind};
+use cart::board::vrc24::{Vrc24, Vrc24Variant};
+use crate::chips;
+
+/// More than any block's length.
+const FOREVER: u32 = 100_000;
+
+/// Whether `quiet` and `clock` know the board.
+pub fn known(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Vrc24(_) | Board::Fme7(_) | Board::Fcg(_) => true,
+        Board::Ntbank(b) => match b.kind {
+            NtbankKind::N163 | NtbankKind::Vrc6a | NtbankKind::Vrc6b | NtbankKind::Vrc7 | NtbankKind::Vrc7a
+            | NtbankKind::Vrc7b | NtbankKind::Sunsoft4 | NtbankKind::M218 | NtbankKind::M326 => true,
+            _ => false,
+        },
+        Board::Paged(b) => match b.kind {
+            PagedKind::M48 | PagedKind::M64 | PagedKind::M158 => false,
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+/// Cycles from now in which the board's own counter leaves its interrupt line
+/// alone, if the program does.
+pub fn quiet(cart: &Cart) -> u32 {
+    match &cart.board {
+        Board::Vrc24(b) => {
+            if is_vrc2(b) || !b.irq_enabled || b.irq_pending {
+                FOREVER
+            } else {
+                vrc_quiet(b.irq_mode_cycle, b.irq_prescaler as u32, b.irq_counter as u32)
+            }
+        }
+        Board::Fme7(b) => {
+            if b.irq_pending || !b.irq_enable || !b.irq_counter_enable { FOREVER } else { b.irq_counter as u32 }
+        }
+        Board::Fcg(b) => if b.irq_pending || b.regs[10] & 0x01 == 0 { FOREVER } else { b.irq_count as u32 },
+        Board::Ntbank(b) => if b.irq_pending { FOREVER } else { ntbank_quiet(b) },
+        Board::Paged(b) => if b.irq_pending { FOREVER } else { paged_quiet(b) },
+        _ => FOREVER,
+    }
+}
+
+/// `Cart::cpu_clock`, `n` times, for the boards that are `known`.
+pub fn clock(cart: &mut Cart, n: u32) {
+    match &mut cart.board {
+        Board::Vrc24(b) => clock_vrc24(b, n),
+        Board::Fme7(b) => {
+            chips::ssg(&mut cart.vram, n);
+            if b.irq_counter_enable {
+                b.irq_pending = b.irq_pending || b.irq_enable && n > b.irq_counter as u32;
+                b.irq_counter = b.irq_counter.wrapping_sub(n as u16);
+            }
+        }
+        Board::Fcg(b) => clock_fcg(b, n),
+        Board::Ntbank(b) => {
+            chips::ntbank(b, &mut cart.vram, n);
+            clock_ntbank(b, n);
+        }
+        Board::Paged(b) => clock_paged(b, n),
+        _ => {}
+    }
+}
+
+pub fn is_vrc2(b: &Vrc24) -> bool {
+    match b.variant {
+        Vrc24Variant::Vrc2a | Vrc24Variant::Vrc2b | Vrc24Variant::Vrc2c => true,
+        _ => false,
+    }
+}
+
+/// Clocks of a VRC counter's prescaler before the one that counts.
+fn before_count(scaler: u32) -> u32 {
+    if scaler <= 3 { 0 } else { (scaler - 1) / 3 }
+}
+
+/// Clocks in which a running VRC counter does not overflow. It needs 113 or
+/// 114 for a count, or just one.
+fn vrc_quiet(each: bool, scaler: u32, count: u32) -> u32 {
+    let more = 255 - count;
+    if each { more } else { before_count(scaler) + more * 113 }
+}
+
+/// A VRC interrupt counter that runs.
+struct Vrc {
+    scaler: u32,
+    count: u32,
+    latch: u32,
+    pending: bool,
+}
+
+impl Vrc {
+    fn count(&mut self) {
+        if self.count == 0xFF {
+            self.count = self.latch;
+            self.pending = true;
+        } else {
+            self.count += 1;
+        }
+    }
+
+    fn run(&mut self, each: bool, n: u32) {
+        let mut left = n;
+        while left > 0 {
+            let wait = if each { 0 } else { before_count(self.scaler) };
+            if left <= wait {
+                self.scaler -= left * 3;
+                return;
+            }
+            if !each {
+                self.scaler = self.scaler - wait * 3 + 338;
+            }
+            self.count();
+            left -= wait + 1;
+        }
+    }
+}
+
+fn clock_vrc24(b: &mut Vrc24, n: u32) {
+    if is_vrc2(b) || !b.irq_enabled {
+        return;
+    }
+    let mut v = Vrc { scaler: b.irq_prescaler as u32, count: b.irq_counter as u32, latch: b.irq_latch as u32, pending: b.irq_pending };
+    v.run(b.irq_mode_cycle, n);
+    b.irq_prescaler = v.scaler as u16;
+    b.irq_counter = v.count as u8;
+    b.irq_pending = v.pending;
+}
+
+fn clock_fcg(b: &mut Fcg, n: u32) {
+    if b.regs[10] & 0x01 != 0 {
+        b.irq_pending = b.irq_pending || n > b.irq_count as u32;
+        b.irq_count = b.irq_count.wrapping_sub(n as u16);
+    }
+}
+
+fn has_vrc(b: &Ntbank) -> bool {
+    match b.kind {
+        NtbankKind::Vrc6a | NtbankKind::Vrc6b | NtbankKind::Vrc7 | NtbankKind::Vrc7a | NtbankKind::Vrc7b => true,
+        _ => false,
+    }
+}
+
+fn is_n163(b: &Ntbank) -> bool {
+    match b.kind {
+        NtbankKind::N163 => true,
+        _ => false,
+    }
+}
+
+fn ntbank_quiet(b: &Ntbank) -> u32 {
+    if is_n163(b) {
+        let runs = b.irq_ctl & 0x80 != 0 && b.irq_count < 0x7FFF;
+        if runs { 0x7FFE - b.irq_count as u32 } else { FOREVER }
+    } else if has_vrc(b) && b.irq_ctl & 0x02 != 0 {
+        vrc_quiet(b.irq_ctl & 0x04 != 0, b.irq_scaler as u32, b.irq_count as u32 & 0xFF)
+    } else {
+        FOREVER
+    }
+}
+
+fn clock_ntbank(b: &mut Ntbank, n: u32) {
+    if is_n163(b) {
+        if b.irq_ctl & 0x80 != 0 && b.irq_count < 0x7FFF {
+            let to = b.irq_count as u32 + n;
+            b.irq_pending = b.irq_pending || to >= 0x7FFF;
+            b.irq_count = if to > 0x7FFF { 0x7FFF } else { to as u16 };
+        }
+    } else if has_vrc(b) && b.irq_ctl & 0x02 != 0 {
+        let mut v = Vrc { scaler: b.irq_scaler as u32, count: b.irq_count as u32, latch: b.irq_latch as u32, pending: b.irq_pending };
+        v.run(b.irq_ctl & 0x04 != 0, n);
+        b.irq_scaler = v.scaler as u16;
+        b.irq_count = v.count as u16;
+        b.irq_pending = v.pending;
+    }
+}
+
+/// The bits that count in Jaleco's counter.
+fn mask_18(b: &Paged) -> u32 {
+    if b.irq_ctl & 0x08 != 0 {
+        0x000F
+    } else if b.irq_ctl & 0x04 != 0 {
+        0x00FF
+    } else if b.irq_ctl & 0x02 != 0 {
+        0x0FFF
+    } else {
+        0xFFFF
+    }
+}
+
+/// What Konami's VRC3 can still count before it overflows.
+fn room_73(b: &Paged) -> u32 {
+    if b.irq_ctl & 0x04 != 0 { 0xFF - (b.irq_count as u32 & 0xFF) } else { 0xFFFF - b.irq_count as u32 }
+}
+
+fn paged_quiet(b: &Paged) -> u32 {
+    match b.kind {
+        PagedKind::M18 => if b.irq_ctl & 0x01 != 0 { b.irq_count as u32 & mask_18(b) } else { FOREVER },
+        PagedKind::M65 => if b.irq_ctl & 0x80 != 0 && b.irq_count > 0 { b.irq_count as u32 - 1 } else { FOREVER },
+        PagedKind::M67 => if b.irq_ctl & 0x10 != 0 { b.irq_count as u32 } else { FOREVER },
+        PagedKind::M73 => if b.irq_ctl & 0x02 != 0 { room_73(b) } else { FOREVER },
+        PagedKind::M82 | PagedKind::M552 => {
+            if b.irq_ctl & 0x05 == 0x01 && b.irq_count > 0 { b.irq_count as u32 - 1 } else { FOREVER }
+        }
+        _ => FOREVER,
+    }
+}
+
+fn clock_paged(b: &mut Paged, n: u32) {
+    match b.kind {
+        PagedKind::M18 => {
+            if b.irq_ctl & 0x01 != 0 {
+                let mask = mask_18(b);
+                let low = b.irq_count as u32 & mask;
+                b.irq_pending = b.irq_pending || n > low;
+                b.irq_count = (b.irq_count & !(mask as u16)) | (low.wrapping_sub(n) & mask) as u16;
+            }
+        }
+        PagedKind::M65 => {
+            if b.irq_ctl & 0x80 != 0 && b.irq_count > 0 {
+                b.irq_pending = b.irq_pending || n >= b.irq_count as u32;
+                b.irq_count = (b.irq_count as u32).saturating_sub(n) as u16;
+            }
+        }
+        PagedKind::M67 => {
+            if b.irq_ctl & 0x10 != 0 {
+                if n > b.irq_count as u32 {
+                    b.irq_count = 0xFFFF;
+                    b.irq_ctl = 0;
+                    b.irq_pending = true;
+                } else {
+                    b.irq_count = b.irq_count - n as u16;
+                }
+            }
+        }
+        PagedKind::M73 => clock_73(b, n),
+        PagedKind::M82 | PagedKind::M552 => clock_x1_017(b, n),
+        _ => {}
+    }
+}
+
+/// Taito's X1-017 holds its counter at the start while it is off.
+fn clock_x1_017(b: &mut Paged, n: u32) {
+    if b.irq_ctl & 0x01 == 0 {
+        b.clock_x1_017();
+    } else if b.irq_ctl & 0x04 == 0 && b.irq_count > 0 {
+        b.irq_pending = b.irq_pending || n >= b.irq_count as u32;
+        b.irq_count = (b.irq_count as u32).saturating_sub(n) as u16;
+    }
+}
+
+fn clock_73(b: &mut Paged, n: u32) {
+    if b.irq_ctl & 0x02 == 0 {
+        return;
+    }
+    let mut left = n;
+    while left > 0 {
+        let room = room_73(b);
+        if left <= room {
+            b.irq_count = b.irq_count + left as u16;
+            return;
+        }
+        b.irq_count = if b.irq_ctl & 0x04 != 0 { (b.irq_count & 0xFF00) | (b.irq_latch & 0x00FF) } else { b.irq_latch };
+        b.irq_pending = true;
+        left -= room + 1;
+    }
+}

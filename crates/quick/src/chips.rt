@@ -1,0 +1,247 @@
+//! The sound chips on cartridges, many cycles at a time.
+#![dialect(Rust)]
+
+use cart::board::mmc5::{set_vram_flag, vram_byte};
+use cart::board::ntbank::{Ntbank, NtbankKind};
+use cart::board::ntbank_n163::{n163_clock, n163_next_phase};
+use cart::board::ntbank_vrc6::vrc6_period;
+use cart::board::sound::{chip_byte, set_chip_byte, set_vram_word, vram_word, CHIP};
+use cart::board::vrc7_sound::vrc7_sound_clock;
+
+/// `Ntbank::cpu_clock_vram`, `n` times.
+pub fn ntbank(b: &Ntbank, vram: &mut [u8], n: u32) {
+    match b.kind {
+        NtbankKind::N163 => if b.regs[12] & 0x40 == 0 { n163(vram, n); },
+        NtbankKind::Vrc6a | NtbankKind::Vrc6b => vrc6(vram, n),
+        NtbankKind::Vrc7 | NtbankKind::Vrc7a => vrc7(vram, n),
+        _ => {}
+    }
+}
+
+// Namco 163.
+const TIMER: usize = 129;
+const TURN: usize = 130;
+
+/// An update comes with every fifteenth cycle and takes the channels in turn.
+fn n163(vram: &mut [u8], n: u32) {
+    let timer = vram_byte(vram, TIMER) as u32;
+    if timer > 14 || timer + n < 15 {
+        // The timer never gets past 14 by itself.
+        let mut i: u32 = 0;
+        while timer > 14 && i < n {
+            n163_clock(vram);
+            i += 1;
+        }
+        if timer <= 14 {
+            set_vram_flag(vram, TIMER, (timer + n) as u8);
+        }
+        return;
+    }
+    let mut updates = (timer + n) / 15;
+    let last = (vram_byte(vram, 0x7F) >> 4) & 0x07;
+    if vram_byte(vram, TURN) & 0x07 > last {
+        n163_update(vram);
+        updates -= 1;
+    }
+    if updates > 1 {
+        n163_skip(vram, last as u32 + 1, updates - 1);
+        updates = 1;
+    }
+    if updates == 1 {
+        // The last one leaves the level that is heard.
+        n163_update(vram);
+    }
+    set_vram_flag(vram, TIMER, ((timer + n) % 15) as u8);
+}
+
+fn n163_update(vram: &mut [u8]) {
+    set_vram_flag(vram, TIMER, 14);
+    n163_clock(vram);
+}
+
+/// `updates` updates of `channels` channels, but for the level.
+fn n163_skip(vram: &mut [u8], channels: u32, updates: u32) {
+    let turn = (vram_byte(vram, TURN) & 0x07) as u32;
+    let mut k: u32 = 0;
+    while k < channels && k < updates {
+        let channel = (turn + k) % channels;
+        n163_turn(vram, 0x78 - 8 * channel as usize, (updates - k - 1) / channels + 1);
+        k += 1;
+    }
+    set_vram_flag(vram, TURN, ((turn + updates) % channels) as u8);
+}
+
+/// A channel's phase after `times` steps, at least one.
+fn n163_turn(vram: &mut [u8], base: usize, times: u32) {
+    let top = vram_byte(vram, base + 4) as u32;
+    let step = vram_byte(vram, base) as u32 + vram_byte(vram, base + 2) as u32 * 256 + (top & 0x03) * 65536;
+    let around = (256 - (top & 0xFC)) * 65536;
+    let first = n163_next_phase(vram, base);
+    let phase = ((first as u64 + step as u64 * (times as u64 - 1)) % around as u64) as u32;
+    set_vram_flag(vram, base + 1, (phase & 0xFF) as u8);
+    set_vram_flag(vram, base + 3, ((phase >> 8) & 0xFF) as u8);
+    set_vram_flag(vram, base + 5, ((phase >> 16) & 0xFF) as u8);
+}
+
+// Konami VRC6.
+const SPEED: usize = 9;
+const DIVIDERS: usize = 10;
+const LEVEL: usize = 19;
+
+fn vrc6(vram: &mut [u8], n: u32) {
+    if chip_byte(vram, SPEED) & 0x01 != 0 {
+        return;
+    }
+    let mut channel: usize = 0;
+    while channel < 3 {
+        let steps = vrc6_divide(vram, channel, n);
+        if chip_byte(vram, channel * 3 + 2) & 0x80 != 0 && steps > 0 {
+            if channel < 2 {
+                let at = DIVIDERS + 2 + channel * 3;
+                let place = (chip_byte(vram, at) & 0x0F) as u32;
+                set_chip_byte(vram, at, ((place + steps) & 0x0F) as u8);
+            } else {
+                vrc6_saw(vram, steps);
+            }
+        }
+        channel += 1;
+    }
+}
+
+/// Runs a channel's divider and gives how often it came around.
+fn vrc6_divide(vram: &mut [u8], channel: usize, n: u32) -> u32 {
+    let at = DIVIDERS + channel * 3;
+    let left = chip_byte(vram, at + 1) as u32 * 256 + chip_byte(vram, at) as u32;
+    let period = vrc6_period(vram, channel) as u32;
+    let past = if n > left { n - left - 1 } else { 0 };
+    let next = if n > left { period - past % (period + 1) } else { left - n };
+    set_chip_byte(vram, at, (next & 0xFF) as u8);
+    set_chip_byte(vram, at + 1, (next / 256) as u8);
+    if n > left { 1 + past / (period + 1) } else { 0 }
+}
+
+/// The saw starts over every fourteen steps.
+fn vrc6_saw(vram: &mut [u8], steps: u32) {
+    let rate = chip_byte(vram, 6) & 0x3F;
+    let at = DIVIDERS + 8;
+    let mut place = chip_byte(vram, at) & 0x0F;
+    let mut level = chip_byte(vram, LEVEL);
+    let mut left = steps;
+    while left > 0 {
+        if place >= 13 {
+            place = 0;
+            level = 0;
+            left = (left - 1) % 14;
+        } else {
+            if place & 0x01 != 0 {
+                level = level.wrapping_add(rate);
+            }
+            place += 1;
+            left -= 1;
+        }
+    }
+    set_chip_byte(vram, at, place);
+    set_chip_byte(vram, LEVEL, level);
+}
+
+// Konami VRC7.
+const CYCLES: usize = 11;
+
+/// A sample comes with every 36th cycle.
+fn vrc7(vram: &mut [u8], n: u32) {
+    let mut left = n;
+    while left > 0 {
+        let at = chip_byte(vram, CYCLES) as u32;
+        let free = if at < 35 { 35 - at } else { 0 };
+        if left <= free {
+            set_chip_byte(vram, CYCLES, (at + left) as u8);
+            return;
+        }
+        if free > 0 {
+            set_chip_byte(vram, CYCLES, 35);
+        }
+        vrc7_sound_clock(vram);
+        left -= free + 1;
+    }
+}
+
+// Sunsoft 5B.
+const SIXTEENTH: usize = 17;
+const COUNTERS: usize = 18;
+const OUTPUTS: usize = 28;
+const SHIFTER: usize = 29;
+const PLACE: usize = 32;
+
+/// All its counters go up with every sixteenth cycle.
+pub fn ssg(vram: &mut [u8], n: u32) {
+    let at = chip_byte(vram, SIXTEENTH) as u32;
+    let at = if at > 15 { 15 } else { at };
+    set_chip_byte(vram, SIXTEENTH, ((at + n) & 15) as u8);
+    let steps = (at + n) >> 4;
+    if steps == 0 {
+        return;
+    }
+    let mut outputs = chip_byte(vram, OUTPUTS);
+    let mut channel: usize = 0;
+    while channel < 3 {
+        let period = vram_word(vram, CHIP + channel * 2) & 0x0FFF;
+        if ssg_count(vram, channel, period as u32, steps) & 1 != 0 {
+            outputs ^= 1u8 << channel;
+        }
+        channel += 1;
+    }
+    let noises = ssg_count(vram, 3, (chip_byte(vram, 6) & 0x1F) as u32, steps);
+    // The shifter moves when the bit goes down.
+    let was = (outputs >> 3) as u32 & 1;
+    ssg_shift(vram, (noises + was) / 2);
+    if noises & 1 != 0 {
+        outputs ^= 0x08;
+    }
+    set_chip_byte(vram, OUTPUTS, outputs);
+    let period = vram_word(vram, CHIP + 11) as u32;
+    let envelopes = ssg_count(vram, 4, period, steps);
+    ssg_place(vram, envelopes);
+}
+
+/// Runs a counter for `steps` steps and gives how often it was due.
+fn ssg_count(vram: &mut [u8], which: usize, period: u32, steps: u32) -> u32 {
+    let at = CHIP + COUNTERS + which * 2;
+    let word = vram_word(vram, at) as u32;
+    let around = if period == 0 { 1 } else { period };
+    let first = if word + 1 >= around { 1 } else { around - word };
+    if steps < first {
+        set_vram_word(vram, at, (word + steps) as usize);
+        return 0;
+    }
+    set_vram_word(vram, at, ((steps - first) % around) as usize);
+    1 + (steps - first) / around
+}
+
+fn ssg_shift(vram: &mut [u8], times: u32) {
+    if times == 0 {
+        return;
+    }
+    let mut word = chip_byte(vram, SHIFTER) as u32 | ((chip_byte(vram, SHIFTER + 1) as u32) << 8)
+        | (((chip_byte(vram, SHIFTER + 2) & 0x01) as u32) << 16);
+    let mut n: u32 = 0;
+    while n < times {
+        let next = ((word >> 16) ^ (word >> 13) ^ 1) & 1;
+        word = ((word << 1) | next) & 0x1FFFF;
+        n += 1;
+    }
+    set_chip_byte(vram, SHIFTER, (word & 0xFF) as u8);
+    set_chip_byte(vram, SHIFTER + 1, ((word >> 8) & 0xFF) as u8);
+    set_chip_byte(vram, SHIFTER + 2, (word >> 16) as u8);
+}
+
+/// The envelope's place, which goes around its second half or all of it.
+fn ssg_place(vram: &mut [u8], times: u32) {
+    if times == 0 {
+        return;
+    }
+    let place = (chip_byte(vram, PLACE) & 0x3F) as u32;
+    let whole = chip_byte(vram, 13) & 0x09 == 0x08;
+    let to = place + times;
+    let next = if to < 64 { to } else if whole { to & 63 } else { 32 + (to & 31) };
+    set_chip_byte(vram, PLACE, next as u8);
+}

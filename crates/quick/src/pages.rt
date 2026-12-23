@@ -2,8 +2,14 @@
 #![dialect(Rust)]
 
 use cart::{Board, Cart};
+use cart::board::mmc24::Mmc24;
 use cpu::Pins;
 use cpu::block::{Map, NONE};
+use crate::rules;
+
+/// Marks a pattern page in the console's video memory, or a nametable in
+/// character memory.
+pub const ELSEWHERE: u32 = 0x8000_0000;
 
 /// Memories of the cartridge's sizes whose bytes tell where they lie: `low`
 /// has a byte's page, `high` the rest of its page and which memory it is in.
@@ -11,9 +17,13 @@ pub struct Pages {
     pub map: Map,
     /// Whether the picture chip's reads only depend on the pages below.
     pub plain: bool,
+    /// Whether a page may be marked `ELSEWHERE`, or the board has two banks
+    /// for each half of the patterns and switches them by what it sees.
+    pub odd: bool,
+    pub latched: bool,
     /// The pattern tables' 1 KiB pages in character ROM or, with `chr_ram`,
-    /// in character RAM.
-    pub chr: [u32; 8],
+    /// in character RAM. The second eight are for the second bank.
+    pub chr: [u32; 16],
     pub chr_ram: bool,
     /// The nametables' pages in the console's video memory.
     pub names: [u32; 4],
@@ -40,7 +50,9 @@ impl Pages {
         Pages {
             map: Map { prg: [NONE; 8], wram: [NONE; 2], wram_writes: false, irq: false, status: 0, status_until: 0 },
             plain: false,
-            chr: [0; 8],
+            odd: false,
+            latched: false,
+            chr: [0; 16],
             chr_ram: cart.rom.chr.is_empty(),
             names: [0; 4],
             chr_low: chr_tags(chr_len(cart), 10),
@@ -64,7 +76,7 @@ impl Pages {
         if pins.addr < 0x2000 || pins.addr >= 0x4000 && pins.addr < 0x4020 {
             false
         } else if pins.addr < 0x4000 || pins.write {
-            pins.addr < 0x4000 || !program_only(cart, pins.addr, pins.data)
+            pins.addr < 0x4000 || !rules::program_only(cart, pins.addr, pins.data)
         } else {
             false
         }
@@ -72,7 +84,7 @@ impl Pages {
 
     /// Reads the program's banks again.
     pub fn refresh_program(&mut self, cart: &Cart) {
-        if !steady_reads(cart) {
+        if !rules::steady_reads(cart) {
             self.map.prg = [NONE; 8];
             self.map.wram = [NONE; 2];
             return;
@@ -83,33 +95,71 @@ impl Pages {
             self.map.prg[i] = if whole { self.page(cart, 0x8000 + ((i as u16) << 12), 0) } else { NONE };
             i += 1;
         }
-        let whole_ram = cart.prg_ram.len() & 0xFFF == 0;
+        let whole_ram = cart.prg_ram.len() & 0xFFF == 0 && rules::steady_ram(cart);
         self.map.wram[0] = if whole_ram { self.page(cart, 0x6000, 1) } else { NONE };
         self.map.wram[1] = if whole_ram { self.page(cart, 0x7000, 1) } else { NONE };
-        self.map.wram_writes = takes_writes(cart);
+        self.map.wram_writes = rules::takes_writes(cart);
     }
 
     fn refresh_picture(&mut self, cart: &Cart) {
-        self.plain = plain_picture(cart);
+        self.plain = chr_len(cart) >= 8192 && chr_len(cart) & 0x3FF == 0 && rules::plain_picture(cart);
+        self.odd = false;
+        self.latched = false;
         if !self.plain {
             return;
         }
-        let none: [u8; 0] = [];
-        let mut i: usize = 0;
-        while i < 8 {
-            let addr = (i as u16) << 10;
-            let (low, high) = if self.chr_ram {
-                (cart::pages::chr_with(cart, &none, &self.chr_low, addr), cart::pages::chr_with(cart, &none, &self.chr_high, addr))
-            } else {
-                (cart::pages::chr_with(cart, &self.chr_low, &none, addr), cart::pages::chr_with(cart, &self.chr_high, &none, addr))
-            };
-            self.chr[i] = ((high as u32) << 18) | ((low as u32) << 10);
-            i += 1;
+        if let Board::Mmc24(b) = &cart.board {
+            self.latched = true;
+            self.odd = true;
+            self.both_banks(b);
+        } else {
+            let mut i: usize = 0;
+            while i < 8 {
+                self.chr[i] = self.place(cart, (i as u16) << 10);
+                self.odd = self.odd || self.chr[i] & ELSEWHERE != 0;
+                i += 1;
+            }
         }
         let mut n: usize = 0;
         while n < 4 {
-            self.names[n] = cart::pages::names_at(cart, 0x2000 | ((n as u16) << 10)) as u32;
+            self.names[n] = self.place(cart, 0x2000 | ((n as u16) << 10)) ^ ELSEWHERE;
+            self.odd = self.odd || self.names[n] & ELSEWHERE != 0;
             n += 1;
+        }
+    }
+
+    /// Where an address on the picture chip's bus lies: in character memory
+    /// or, marked, in the console's video memory.
+    fn place(&self, cart: &Cart, addr: u16) -> u32 {
+        if let Some(at) = cart::pages::ciram_at(cart, addr) {
+            return at as u32 | ELSEWHERE;
+        }
+        let none: [u8; 0] = [];
+        let (low, high) = if self.chr_ram {
+            (cart::pages::picture_with(cart, &none, &self.chr_low, addr), cart::pages::picture_with(cart, &none, &self.chr_high, addr))
+        } else {
+            (cart::pages::picture_with(cart, &self.chr_low, &none, addr), cart::pages::picture_with(cart, &self.chr_high, &none, addr))
+        };
+        ((high as u32) << 18) | ((low as u32) << 10)
+    }
+
+    /// Both banks of each half of the patterns, on the boards that switch
+    /// between them by themselves.
+    fn both_banks(&mut self, b: &Mmc24) {
+        let mut board = *b;
+        let none: [u8; 0] = [];
+        let mut i: usize = 0;
+        while i < 16 {
+            board.latch0_fe = i >= 8;
+            board.latch1_fe = i >= 8;
+            let addr = ((i & 7) as u16) << 10;
+            let (low, high) = if self.chr_ram {
+                (board.ppu_read_chr(&none, &self.chr_low, addr), board.ppu_read_chr(&none, &self.chr_high, addr))
+            } else {
+                (board.ppu_read_chr(&self.chr_low, &none, addr), board.ppu_read_chr(&self.chr_high, &none, addr))
+            };
+            self.chr[i] = ((high as u32) << 18) | ((low as u32) << 10);
+            i += 1;
         }
     }
 
@@ -140,63 +190,4 @@ fn chr_tags(len: usize, shift: usize) -> Vec<u8> {
         at += 1;
     }
     out
-}
-
-/// Whether the picture chip's reads change nothing on the board but what the
-/// last address decides.
-fn plain_picture(cart: &Cart) -> bool {
-    let whole = chr_len(cart) >= 8192 && chr_len(cart) & 0x3FF == 0;
-    let four = match cart.rom.header.mirroring {
-        cart::Mirroring::FourScreen => true,
-        _ => false,
-    };
-    whole && !four && (match &cart.board {
-        Board::Nrom | Board::Mmc1(_) | Board::Uxrom(_) | Board::Cnrom(_) | Board::Axrom(_)
-        | Board::Mmc3(_) | Board::Bnrom(_) | Board::Nina001(_) | Board::Gxrom(_) | Board::ColorDreams(_) | Board::Cprom(_)
-        | Board::Camerica(_) | Board::Vrc24(_) | Board::Fme7(_) | Board::Action53(_)
-        | Board::Irem78(_) | Board::Unrom180(_) => true,
-        _ => false,
-    })
-}
-
-/// Whether a write to the cartridge changes nothing that the picture chip
-/// uses or that raises an interrupt.
-fn program_only(cart: &Cart, addr: u16, data: u8) -> bool {
-    match &cart.board {
-        Board::Nrom | Board::Uxrom(_) | Board::Unrom180(_) => true,
-        Board::Mmc1(b) => addr < 0x8000 || data & 0x80 != 0 || b.write_cooldown > 0 || b.count != 4 || addr >= 0xE000,
-        Board::Mmc3(b) => addr < 0x8000 || addr < 0xA000 && (if addr & 1 == 0 {
-            (data ^ b.bank_select) & 0x80 == 0
-        } else {
-            b.bank_select & 7 >= 6
-        }),
-        Board::Camerica(_) => addr < 0x8000 || addr >= 0xA000,
-        _ => addr < 0x8000 && takes_writes(cart),
-    }
-}
-
-/// Whether reads at 0x6000 and up depend only on the banks and change nothing.
-fn steady_reads(cart: &Cart) -> bool {
-    match &cart.board {
-        // With small pattern banks, the picture chip's address may pick the
-        // outer bank.
-        Board::Mmc1(b) => b.control & 0x10 == 0 || (b.chr_bank0 ^ b.chr_bank1) & 0x10 == 0,
-        Board::Nrom | Board::Uxrom(_) | Board::Cnrom(_) | Board::Mmc3(_) | Board::Axrom(_)
-        | Board::Bnrom(_) | Board::Nina001(_) | Board::Gxrom(_) | Board::ColorDreams(_) | Board::Cprom(_)
-        | Board::Camerica(_) | Board::Vrc24(_) | Board::Fme7(_) | Board::Mmc24(_) | Board::Action53(_)
-        | Board::Irem78(_) | Board::Txsrom(_) | Board::Unrom180(_) => true,
-        _ => false,
-    }
-}
-
-/// Whether cartridge RAM takes writes with no other effect.
-fn takes_writes(cart: &Cart) -> bool {
-    match &cart.board {
-        Board::Nrom | Board::Uxrom(_) | Board::Cnrom(_) | Board::Axrom(_) | Board::Gxrom(_) => true,
-        Board::Mmc3(b) => b.prg_ram_enable && !b.prg_ram_write_protect && (match b.revision {
-            cart::Mmc3Revision::Mmc6 => false,
-            _ => true,
-        }),
-        _ => false,
-    }
 }

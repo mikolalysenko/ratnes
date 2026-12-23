@@ -1,0 +1,137 @@
+//! When the picture chip's address line rises after a rest, with sprites of
+//! sixteen lines, whose fetches may come from either half of the patterns.
+#![dialect(Rust)]
+
+use ppu::Ppu;
+use ppu::timing;
+
+/// Lines looked at in one go.
+const LINES: usize = 24;
+/// A rest of up to this many dots holds at most three processor cycles.
+const SHORT: i32 = 9;
+
+/// Walks along the line's rises and falls.
+struct Walk {
+    /// Where the walk starts: nothing before counts.
+    from: i32,
+    high: bool,
+    /// Since when the line is low.
+    fell: i32,
+    /// Rises after a rest that are still to come before the one asked for.
+    more: u32,
+    /// The dot of that one, or -1.
+    found: i32,
+}
+
+impl Walk {
+    fn rise(&mut self, at: i32) {
+        if at < self.from || self.high {
+            return;
+        }
+        self.high = true;
+        if at - self.fell > SHORT && self.found < 0 {
+            if self.more == 0 {
+                self.found = at;
+            } else {
+                self.more -= 1;
+            }
+        }
+    }
+
+    fn fall(&mut self, at: i32) {
+        if at >= self.from && self.high {
+            self.high = false;
+            self.fell = at;
+        }
+    }
+
+    /// One line, from its dot 0 at `at` on.
+    fn line(&mut self, at: i32, tiles: bool, highs: u32, seen: bool) {
+        if tiles {
+            if seen { self.rise(at); }
+            self.fall(at + 1);
+            self.rise(at + 5);
+        }
+        self.fall(at + 257);
+        let mut i: i32 = 0;
+        while i < 8 {
+            if (highs >> i) & 1 != 0 {
+                self.rise(at + 261 + i * 8);
+                self.fall(at + 265 + i * 8);
+            }
+            i += 1;
+        }
+        if tiles {
+            self.rise(at + 325);
+            self.fall(at + 329);
+            self.rise(at + 333);
+        }
+        self.fall(at + 337);
+    }
+}
+
+/// Dots from here in which the line does not rise more than `more` times
+/// after a rest of four processor cycles. Needs `settled`, rendering on, and
+/// a line that fetches. `high` and `low` are what the board has seen.
+pub fn before(p: &Ppu, high: bool, low: u8, more: u32) -> u32 {
+    let t = timing::region_timing(p.region);
+    let seen = p.scanline < t.visible_lines;
+    let dot = p.dot as i32;
+    let whole = p.dot > 64 && p.dot <= 256 && seen && !p.spr.eval_end;
+    if whole || seen && p.dot <= 64 && p.oam_addr != 0 {
+        // Sprite evaluation is at work: only this line's part is sure.
+        return if p.dot < 250 && (high || low == 0) { 257 - p.dot as u32 } else { 0 };
+    }
+    let mut walk = Walk { from: dot, high, fell: dot - 4 * low as i32 - 3, more, found: -1 };
+    let tiles = p.ctrl_out & 0x10 != 0;
+    let first: usize = if seen { p.scanline as usize } else { 0 };
+    let mut highs = [0u32; 24];
+    let mut counts = [0u32; 24];
+    find_halves(p, first, &mut highs, &mut counts);
+    let line = t.dots_per_line as i32;
+    let mut at: i32 = 0;
+    if !seen || p.dot > 64 {
+        // This line's sprites are found, or are the ones left from the last.
+        walk.line(0, tiles, found_halves(p), seen);
+        at = line - (if seen { 0 } else { 1 });
+    }
+    let mut n: usize = if seen && p.dot > 64 { 1 } else { 0 };
+    while n < LINES && first + n < t.visible_lines as usize && walk.found < 0 {
+        // Empty places hold tile 0xFF.
+        walk.line(at, tiles, highs[n] | (0xFFu32 << counts[n]), true);
+        at += line;
+        n += 1;
+    }
+    if walk.found >= 0 { (walk.found - dot) as u32 } else { (at - dot) as u32 }
+}
+
+/// Which of the sprites in the second memory come from the upper half.
+fn found_halves(p: &Ppu) -> u32 {
+    let mut highs: u32 = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        highs |= ((p.spr.secondary_oam[i * 4 + 1] & 1) as u32) << i;
+        i += 1;
+    }
+    highs
+}
+
+/// The same for what evaluation will find on the lines from `first` on, and
+/// how many it will.
+fn find_halves(p: &Ppu, first: usize, highs: &mut [u32; 24], counts: &mut [u32; 24]) {
+    let mut n: usize = 0;
+    while n < 64 {
+        let y = p.oam[n * 4] as usize;
+        if y + 16 > first && y < first + LINES {
+            let mut line = if y > first { y - first } else { 0 };
+            while line < LINES && line + first < y + 16 {
+                if counts[line] < 8 {
+                    highs[line] |= ((p.oam[n * 4 + 1] & 1) as u32) << counts[line];
+                    counts[line] += 1;
+                }
+                line += 1;
+            }
+        }
+        n += 1;
+    }
+}
