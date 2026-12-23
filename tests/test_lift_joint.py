@@ -17,7 +17,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from tests import test_lift_book
 from tests.test_lift_book import (
@@ -824,6 +824,39 @@ def turns_table(count, last=None):
                         require_dmc_silent=True, max_nodes=8)
 
 
+def after_start(held, targets):
+    """The interrupt after the first count, when A was held together with Start or
+    was not. The game keeps the buttons of the last frame in byte 2, A in bit 3."""
+    from tests.test_liftcheck import nmi_entry_member
+
+    row = nmi_entry_member(3, 1, targets, idle_pc=0x8014)
+    row["ram"].insert(2, (2, 8 if held else 0, 8))
+    return row
+
+
+def two_openings():
+    """opening_game(3) of tests/test_batch.py, but it hands over in two rows: first
+    the one without A, then the one with it."""
+    from tests import test_liftcheck as lift
+
+    dag, targets = lift.build_pad0_bit_dag(start_targets=[2, 3, 4], no_start_targets=[1, 2])
+    rows = [lift.power_on_member(h=5, targets=[1, 2], started=TB_FALSE),
+            lift.nmi_entry_member(5, 0, [], started=TB_FALSE, input_root=0, idle_pc=0x8014),
+            lift.nmi_entry_member(4, 0, [], input_root=0, idle_pc=0x8014),
+            after_start(False, [5]), after_start(True, [5]), all_states_member()]
+    return lift.pack_cert(5, [(1, 1, 0xFF)], rows, wait_for_start=True, all_states_idx=5,
+                          require_dmc_silent=True, max_nodes=16384, input_nodes=dag, extra_targets=targets)
+
+
+def two_entries(*order):
+    """The table behind two_openings, with one member for each value of A in order.
+    Like the one of turns_table it doesn't hold without books."""
+    rows = [all_states_member(), *(after_start(held, [0]) for held in order),
+            member_rec(h=0, kind=KIND_ZERO, started=TB_TRUE, aux0=0, aux1=0)]
+    return pack_cert_v3(0, [(1, 1, 0xFF)], rows, [pot_v3()] * len(rows), all_states_idx=0, wait_for_start=True,
+                        require_dmc_silent=True, max_nodes=8)
+
+
 @dataclass
 class Link:
     """One table of a chain: from a count to the next table's, and its file of books."""
@@ -849,11 +882,11 @@ class ChainTests(unittest.TestCase):
                 out.append(Link(count, SegmentTests.piece(count, 4 - count, exit_price=last and 4 - last)))
         return out
 
-    def run_args(self, args, packed=False, **files):
+    def run_args(self, args, packed=False, opening=None, **files):
         from tests.test_batch import CheckpointTests, gated_game, opening_game
         from tools.liftcheck.pack import pack
 
-        cert = opening_game(3)
+        cert = opening or opening_game(3)
         if packed:
             cert, files["pages"] = pack(cert)
             args = ("--blocks", "pages", *args)
@@ -939,6 +972,34 @@ class ChainTests(unittest.TestCase):
                     joint.bonds = bonds
                     links[i].book = pack_joint(joint)
                     self.rejects(self.run_chain(links), f"{TOO_LONG} [step table={i} row=1 ")
+
+    def test_two_members_start_one_book(self):
+        def run(joint, *order, **kw):
+            return self.run_args(("--segment", "t", "--remaining", "3", "--joint", "b"), opening=two_openings(),
+                                 t=two_entries(*order), b=pack_joint(joint), **kw)
+
+        # Both in the same contract, which asks nothing about A.
+        joint = turns_of(1)
+        joint.bonds = [(1, [0], [3]), (2, [0], [3])]
+        self.accepts(run(joint, False, True))
+        self.accepts(run(joint, False, True, packed=True))
+        # The rows of the opening go to the members in their order.
+        self.rejects(run(joint, True, False), "initial or segment entry coverage or price failed "
+                     "[prefix coverage table=prefix row=3 pc=$8040 node=0 target=1]\n")
+        # Every member needs a bond of its own.
+        for left, gone in ((0, 2), (1, 1)):
+            with self.subTest(without=gone):
+                one = turns_of(1)
+                one.bonds = [joint.bonds[left]]
+                self.rejects(run(one, False, True), f"{TOO_LONG} [step table=0 row={gone} ")
+        # A contract for each value of A: now the bonds have an order as well.
+        side = joint.sides[0]
+        k = side.contracts[0]
+        side.contracts = [replace(k, entry=replace(k.entry, ram={**k.entry.ram, 2: (bit, 8)})) for bit in (0, 8)]
+        joint.bonds = [(1, [0], [3]), (2, [1], [3])]
+        self.accepts(run(joint, False, True))
+        joint.bonds = [(1, [1], [3]), (2, [0], [3])]
+        self.rejects(run(joint, False, True), f"{UNCOVERED} [entry of a book table=0 row=1 pc=$8040 ")
 
     def test_which_book_of_the_file(self):
         links = self.links([1, 2, 3], {0, 1, 2})
