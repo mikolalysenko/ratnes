@@ -11,6 +11,11 @@ game, which is what the goal of 100x realtime is about, and the median.
 With --race, EXE is tools/racecheck: `quick` and `slow` time the two ways to run a frame, and
 `compare` checks that they leave the same state and the same picture after every frame.
 
+With --calibrate and --race, a short run of the slow way on the first game goes before and
+after each measurement, and the figures are scaled to a machine on which that run reaches
+CALIBRATION times the console's speed: what it reaches on the idle builder. Other work on the
+same cores then changes the figures little.
+
 The games are not part of the repository: RATNES_GAMES names the folder that has nes-zips/.
 """
 import argparse
@@ -26,6 +31,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 NTSC = 39375000 / 655171
 PAL = 50.0070
+CALIBRATION = 3.4
 
 
 def games(filter_text):
@@ -43,6 +49,25 @@ def cpu_seconds(command):
     return spent, done
 
 
+class Calibration:
+    """How fast the machine is right now, from a run whose speed never changes."""
+
+    def __init__(self, exe, folder, temp):
+        rom = Path(temp) / "calibration.nes"
+        rom.write_bytes(image(folder / (next(games("")) + ".zip")))
+        self.command = [exe, "slow", str(rom), "40", "0"]
+
+    def factor(self):
+        spent, _ = cpu_seconds(self.command)
+        return CALIBRATION * spent * NTSC / 40
+
+
+def image(archive):
+    with zipfile.ZipFile(archive) as z:
+        inner = [n for n in z.namelist() if n.lower().endswith(".nes")][0]
+        return z.read(inner)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("exe")
@@ -52,29 +77,32 @@ def main():
     parser.add_argument("--extra", default="", help="more arguments for `run`")
     parser.add_argument("--race", default="", help="run tools/racecheck this way")
     parser.add_argument("--seed", default="0", help="buttons to press with --race, 0 for none")
+    parser.add_argument("--calibrate", action="store_true", help="scale to an idle builder")
     args = parser.parse_args()
     folder = Path(os.environ.get("RATNES_GAMES", "/games")) / "nes-zips"
     rows = []
     with tempfile.TemporaryDirectory() as temp:
+        calibration = Calibration(args.exe, folder, temp) if args.calibrate and args.race else None
         for name in games(args.filter):
             archive = folder / (name + ".zip")
             if not archive.exists():
                 print(f"{'-':>8}  {name}: no such file")
                 continue
-            with zipfile.ZipFile(archive) as z:
-                inner = [n for n in z.namelist() if n.lower().endswith(".nes")][0]
-                rom = Path(temp) / "game.nes"
-                rom.write_bytes(z.read(inner))
+            rom = Path(temp) / "game.nes"
+            rom.write_bytes(image(archive))
             command = [args.exe, "run", str(rom), "--frames", str(args.frames)]
             command += args.extra.split()
             if args.race:
                 command = [args.exe, args.race, str(rom), str(args.frames), args.seed]
             best = None
             for _ in range(args.repeat):
+                before = calibration.factor() if calibration else 1.0
                 spent, done = cpu_seconds(command)
+                after = calibration.factor() if calibration else 1.0
                 if done.returncode != 0:
                     print(f"{'-':>8}  {name}: exit {done.returncode}: {(done.stderr + done.stdout).decode().strip()}")
                     break
+                spent = spent * 2 / (before + after)
                 best = spent if best is None else min(best, spent)
             if best is None:
                 continue

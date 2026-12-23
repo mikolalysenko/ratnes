@@ -3,6 +3,7 @@
 
 use cpu::block::{Map, Ran};
 use crate::beam;
+use crate::clocks;
 use crate::clocks::Clocks;
 use crate::pages::Pages;
 use crate::sound;
@@ -26,9 +27,22 @@ pub fn settle_bus(nes: &mut Nes, map: &Map, ran: Ran) {
     nes.dma.record_bus(ran.last, ran.wrote);
 }
 
-/// Runs everything but the processor for `cycles` cycles in which the bus
-/// only sees plain memory.
-pub fn catch_up(nes: &mut Nes, pages: &Pages, draw: bool, cycles: u32, input: Input, out: &mut Output) -> u32 {
+/// Runs everything but the processor and the picture chip for `cycles` cycles
+/// in which the bus only sees plain memory.
+pub fn follow(nes: &mut Nes, cycles: u32, input: Input) {
+    let timing = clock::timing(nes.region);
+    nes.counters.master = nes.counters.master.wrapping_add(cycles as u64 * timing.cpu_div);
+    nes.counters.cycles = nes.counters.cycles.wrapping_add(cycles as u64);
+    settle_ports(nes, cycles, input);
+    sound::advance(&mut nes.apu, cycles);
+    if !clocks::mixes(&nes.cart) {
+        clocks::clock(&mut nes.cart, cycles);
+    }
+}
+
+/// Runs the picture chip for `cycles` cycles, and the clock of a board that
+/// watches it. Gives the dots that were ticked one at a time.
+pub fn picture(nes: &mut Nes, pages: &Pages, draw: bool, cycles: u32, out: &mut Output) -> u32 {
     let timing = clock::timing(nes.region);
     let span = cycles as u64 * timing.cpu_div;
     let wait = nes.clock.ppu_wait;
@@ -37,31 +51,25 @@ pub fn catch_up(nes: &mut Nes, pages: &Pages, draw: bool, cycles: u32, input: In
     let frames = nes.ppu.frame;
     let mut clocks = Clocks::new(&nes.cart, wait, timing.ppu_div, timing.cpu_div);
     let ticks = beam::advance(&mut nes.ppu, &mut nes.cart, pages, &mut clocks, &mut out.video, draw, dots as u32);
-    clocks.finish(&mut nes.cart, cycles);
+    if clocks.mixes {
+        clocks.finish(&mut nes.cart, cycles);
+    }
     nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
-    nes.counters.master = nes.counters.master.wrapping_add(span);
-    nes.counters.cycles = nes.counters.cycles.wrapping_add(cycles as u64);
-    settle_ports(nes, cycles, input);
-    sound::advance(&mut nes.apu, cycles);
     ticks
 }
 
-/// What the reads of the picture chip's status register in a block leave,
-/// the last of them in cycle `ran.polled - 1`. None of them found the flags
-/// other than the block's end has them.
-pub fn settle_status(nes: &mut Nes, map: &Map, ran: Ran) {
-    if ran.polled == 0 {
-        return;
-    }
+/// What the program's reads of the picture chip's status register left, the
+/// last of them `cycles` cycles ago. All of them read `status`.
+pub fn settle_status(nes: &mut Nes, status: u8, cycles: u32) {
     let timing = clock::timing(nes.region);
-    let since = (ran.cycles - (ran.polled - 1)) as u64 * timing.cpu_div;
+    let since = cycles as u64 * timing.cpu_div;
     let dots = (nes.clock.ppu_wait + since - timing.lines_at - 1) / timing.ppu_div;
     let decay = nes.ppu.latch_decay_dots;
     let fades = decay != 0 && dots >= decay;
     nes.ppu.w = false;
-    nes.ppu.io_latch = map.status & (if fades { 0x1F } else { 0x7F });
-    nes.ppu.latch_age[5] = if map.status & 0x20 != 0 && decay != 0 && !fades { dots } else { 0 };
-    nes.ppu.latch_age[6] = if map.status & 0x40 != 0 && decay != 0 && !fades { dots } else { 0 };
+    nes.ppu.io_latch = (nes.ppu.io_latch & 0x1F) | (status & (if fades { 0 } else { 0x60 }));
+    nes.ppu.latch_age[5] = if status & 0x20 != 0 && decay != 0 && !fades { dots } else { 0 };
+    nes.ppu.latch_age[6] = if status & 0x40 != 0 && decay != 0 && !fades { dots } else { 0 };
     nes.ppu.latch_age[7] = 0;
 }
 

@@ -4,23 +4,18 @@
 use cart::{Board, Cart};
 use nes::Nes;
 use nes::clock;
+use ppu::Ppu;
+use crate::beam;
 
 /// The most cycles that a block may ask for.
 const FOREVER: u32 = 100_000;
 
-/// A number of cycles for which the interrupt lines keep their levels, no
-/// DMA starts and no frame ends, whatever the processor does to plain memory.
-pub fn cycles(nes: &Nes) -> u32 {
-    if !dmc_idle(nes) || nes.dma.oam_pending || nes.dma.oam_active { 0 } else { events(nes) }
-}
-
-/// The same, whatever the sprite DMA is at.
-pub fn events(nes: &Nes) -> u32 {
+/// Cycles for which the picture chip and the cartridge keep their interrupt
+/// lines and vertical blank as they are, if the program stays away from them.
+pub fn picture_cycles(nes: &Nes) -> u32 {
     let beam = beam_cycles(nes);
-    let sound = sound_cycles(nes);
     let board = board_cycles(nes);
-    let least = if beam < sound { beam } else { sound };
-    if least < board { least } else { board }
+    if beam < board { beam } else { board }
 }
 
 /// Until the picture chip may look at sprite memory: 0 while it may.
@@ -66,7 +61,7 @@ fn beam_cycles(nes: &Nes) -> u32 {
 }
 
 /// Until the sound chip changes its interrupt line or asks for a sample.
-fn sound_cycles(nes: &Nes) -> u32 {
+pub fn sound_cycles(nes: &Nes) -> u32 {
     let f = &nes.apu.frame;
     let mut left: u32 = FOREVER;
     if f.irq_clear_pending {
@@ -108,39 +103,72 @@ fn board_cycles(nes: &Nes) -> u32 {
     }
 }
 
-/// Until the board has counted down. It counts when the address line rises
-/// after four cycles or more.
+/// Until the board has counted down.
 fn mmc3_cycles(nes: &Nes, b: &cart::board::mmc3::Mmc3) -> u32 {
     if !b.irq_enabled || b.irq_pending {
         return FOREVER;
     }
     let more = if b.irq_counter == 0 || b.irq_reload { b.irq_latch as u32 } else { b.irq_counter as u32 - 1 };
-    let p = &nes.ppu;
-    let steady = p.mask_delay == 0 && p.out_wait == 0 && p.ppudata_read_pending == 0 && p.bg.next_access == 0 && p.v_copy_delay == 0;
-    if !steady {
-        return more * 4;
+    let timing = clock::timing(nes.region);
+    let dots = rise_dots(&nes.ppu, b.a12_last, b.a12_low_cycles, more);
+    let cycles = ((dots as u64 * timing.ppu_div) / timing.cpu_div).saturating_sub(2) as u32;
+    if cycles < more * 4 { more * 4 } else { cycles }
+}
+
+/// Dots in which the address line does not rise more than `more` times after
+/// being low for four cycles.
+fn rise_dots(p: &Ppu, high: bool, low: u8, more: u32) -> u32 {
+    if !beam::settled(p) {
+        return 0;
     }
-    if !p.rendering_active {
+    let t = ppu::timing::region_timing(p.region);
+    let line = t.dots_per_line as u32;
+    let row = p.scanline as u32;
+    let dot = p.dot as u32;
+    if !p.rendering_active || row > t.post_render_line as u32 && row < t.pre_render_line as u32 {
+        // Nothing moves the line before the event that ends the blank.
         return FOREVER;
     }
-    let t = ppu::timing::region_timing(nes.region);
-    let timing = clock::timing(nes.region);
-    let row = p.scanline as u32;
-    let blank = row > t.post_render_line as u32 && row < t.pre_render_line as u32;
-    let line = t.dots_per_line as u32;
-    // Dots before anything can count.
-    let mut first: u32 = if blank { (t.pre_render_line as u32 - row) * line - p.dot as u32 } else { 0 };
-    let mut each: u32 = 320;
-    if p.ctrl_out & 0x20 != 0 {
-        each = 16;
-        if more >= 5 {
-            let lines = (more / 5 - 1) * line;
-            if lines > more * 16 { first += lines; each = 0; }
-        }
-    } else if p.ctrl_out & 0x18 == 0x08 && !b.a12_last && (p.dot as u32) < 261 {
-        first += if blank { 261 } else { 261 - p.dot as u32 };
-        each = 340;
+    if row == t.post_render_line as u32 {
+        return if dot < 2 { 0 } else { FOREVER };
     }
-    let dots = first + more * each;
-    ((dots as u64 * timing.ppu_div) / timing.cpu_div).saturating_sub(2) as u32
+    // At the picture's end the line shows `v`, whatever that is.
+    let left = if row < t.visible_lines as u32 { (t.post_render_line as u32 - row) * line - dot } else { (t.visible_lines as u32 + 1) * line - dot - 1 };
+    let rise = if p.ctrl_out & 0x20 != 0 {
+        tall_rise(more, line)
+    } else {
+        even_rise(p.ctrl_out, high || low <= 1, dot, line, more)
+    };
+    if rise < left { rise } else { left }
+}
+
+/// The same for sprites of eight lines, whose fetches are all in one half.
+/// `busy` says that the line was high a moment ago.
+fn even_rise(ctrl: u8, busy: bool, dot: u32, line: u32, more: u32) -> u32 {
+    let tiles = ctrl & 0x10 != 0;
+    let sprites = ctrl & 0x08 != 0;
+    if tiles == sprites {
+        // Never low for long, or never high.
+        return if !tiles || busy { FOREVER } else { line_times(more, 0, line) };
+    }
+    // The one long rest of a line ends here.
+    let at: u32 = if sprites { 261 } else { 325 };
+    let from: u32 = 257;
+    if dot < from && (sprites || busy) || dot >= from && dot < at && (tiles || dot < 261) {
+        line_times(more, at - dot, line)
+    } else if busy || dot > 320 && sprites {
+        line_times(more, line + at - dot - 1, line)
+    } else {
+        0
+    }
+}
+
+/// The last of `more` further rises, one a line, after the first.
+fn line_times(more: u32, first: u32, line: u32) -> u32 {
+    first + more * line - (if more > 0 { 1 } else { 0 })
+}
+
+/// The same for sprites of sixteen lines: at most five rises a line.
+fn tall_rise(more: u32, line: u32) -> u32 {
+    if more >= 5 && (more / 5 - 1) * line > more * 16 { (more / 5 - 1) * line } else { more * 16 }
 }
