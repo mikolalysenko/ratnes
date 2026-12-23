@@ -22,6 +22,7 @@
 #define BK_RAM 2048
 #define BK_WRAM 8192
 #define BK_MAX_PRG (512 * 1024)
+#define BK_CHR 8192
 
 /* A physical code or data place: PRG ROM offset, or BK_PHYS_WRAM + offset, or BK_PHYS_RAM + offset. */
 #define BK_PHYS_WRAM BK_MAX_PRG
@@ -31,7 +32,9 @@
 typedef struct {
     uint8_t prg[BK_MAX_PRG];
     uint32_t prg_len;
-    uint8_t mapper; /* 0 or 1 */
+    uint8_t chr[BK_CHR]; /* the first 8 KiB of CHR ROM, which a game can read back through $2007 */
+    uint32_t chr_len;    /* 0: CHR RAM, whose content is not modelled and reads as 0 */
+    uint8_t mapper;      /* 0 or 1 */
 } BkRom;
 
 /* Plain bytes without pointers; bk_init clears it whole, so memcpy, memcmp and hashing are safe. */
@@ -42,6 +45,8 @@ typedef struct {
     uint8_t nmi_on;       /* bit 7 of the last write to $2000 */
     uint8_t vblank;       /* the flag that $2002 shows and clears */
     uint8_t strobe, shift[2];
+    uint8_t ppu_w, ppu_inc, ppu_buf; /* the $2005/$2006 toggle, bit 2 of $2000, $2007's buffer */
+    uint16_t ppu_v;       /* the address in $2006 */
     uint8_t mask;         /* the last write to $2001 */
     uint8_t spr_y;        /* sprite 0's Y at the last OAM DMA */
     uint8_t hit;          /* sprite 0's flag as the last frame left it */

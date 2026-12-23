@@ -116,6 +116,7 @@ static uint8_t status(Ctx *c) {
         if (t < VBLANK_CYCLES ? c->s->hit : (sprite0(c->s) && 3u * t >= 341u * line)) v |= 0x40u;
     }
     c->s->vblank = 0;
+    c->s->ppu_w = 0;
     return v;
 }
 
@@ -130,12 +131,21 @@ static void latch(Ctx *c) {
     s->shift[1] = c->pad[1];
 }
 
+/* $2007 outside of rendering: https://www.nesdev.org/wiki/PPU_registers#PPUDATA */
+static uint8_t ppudata(Ctx *c) {
+    BkState *s = c->s;
+    uint8_t v = s->ppu_buf;
+    s->ppu_buf = s->ppu_v < 0x2000u && c->rom->chr_len ? c->rom->chr[s->ppu_v] : 0;
+    s->ppu_v = (uint16_t)((s->ppu_v + (s->ppu_inc ? 32u : 1u)) & 0x3FFFu);
+    return v;
+}
+
 static uint8_t rd(Ctx *c, uint16_t a) {
     BkState *s = c->s;
     if (a < 0x2000u) return s->ram[a & 0x7FFu];
     if (a >= 0x8000u) return c->rom->prg[prg_offset(c->rom, s, a)];
     if (a >= 0x6000u) return wram_on(c->rom, s) ? s->wram[a - 0x6000u] : (uint8_t)(a >> 8);
-    if (a < 0x4000u) return (a & 7u) == 2u ? status(c) : 0;
+    if (a < 0x4000u) return (a & 7u) == 2u ? status(c) : (a & 7u) == 7u ? ppudata(c) : 0;
     if (a == 0x4016u || a == 0x4017u) {
         int k = a & 1;
         if (s->strobe) latch(c);
@@ -186,7 +196,13 @@ static void wr(Ctx *c, uint16_t a, uint8_t v) {
                 c->fresh = 1;
             }
             s->nmi_on = on;
+            s->ppu_inc = (v >> 2) & 1u;
         } else if ((a & 7u) == 1u) s->mask = v;
+        else if ((a & 7u) == 5u) s->ppu_w ^= 1u;
+        else if ((a & 7u) == 6u) {
+            s->ppu_v = s->ppu_w ? (uint16_t)((s->ppu_v & 0x3F00u) | v) : (uint16_t)((s->ppu_v & 0xFFu) | (v & 0x3Fu) << 8);
+            s->ppu_w ^= 1u;
+        } else if ((a & 7u) == 7u) s->ppu_v = (uint16_t)((s->ppu_v + (s->ppu_inc ? 32u : 1u)) & 0x3FFFu);
         return;
     }
     if (a == 0x4014u) { s->spr_y = rd(c, (uint16_t)(v << 8)); r->cycles += 513u; return; } /* 513 or 514 */
@@ -436,6 +452,8 @@ int bk_load(const char *path, BkRom *rom, char *err, size_t errlen) {
     int ok = (rom->mapper == 0 || rom->mapper == 1) && rom->prg_len && rom->prg_len <= BK_MAX_PRG && !(rom->prg_len & (rom->prg_len - 1u));
     if (ok && (h[6] & 4u)) ok = fseek(f, 512, SEEK_CUR) == 0;
     if (ok) ok = fread(rom->prg, 1, rom->prg_len, f) == rom->prg_len;
+    rom->chr_len = h[5] * 8192u;
+    if (ok && rom->chr_len) ok = fread(rom->chr, 1, BK_CHR, f) == BK_CHR;
     fclose(f);
     if (!ok) { snprintf(err, errlen, "mapper %u with %u bytes of PRG is not supported", rom->mapper, rom->prg_len); return -1; }
     return 0;
