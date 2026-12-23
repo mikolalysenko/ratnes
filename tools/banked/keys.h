@@ -31,6 +31,10 @@ static inline int keys_hold(const Keys *k, const uint8_t *m) {
     for (int i = 0; i < k->n; i++) if (m[k->a[i]] != k->v[i]) return 0;
     return 1;
 }
+static inline int keys_any(const Keys *k, const uint8_t *m) {
+    for (int i = 0; i < k->n; i++) if (m[k->a[i]] == k->v[i]) return 1;
+    return 0;
+}
 static inline uint64_t keys_hash_bytes(const uint8_t *b, int n) {
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; h ^= h >> 29; }

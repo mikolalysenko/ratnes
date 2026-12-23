@@ -284,9 +284,13 @@ class Banked(unittest.TestCase):
             free, real = rooms_steps(ram, 0), rooms_steps(ram, 1)
             waits.add(real - free)
             common = ["--load", state, "--play", "12=00", "--goal", "11=02", "--pads", "00,80"]
-            rc, out = self.other_tool("walk", rom, *common, "--key", "10,11", "--room", "11", "--rooms", "0,1", "--clear", "40-40", "--out", table)
-            self.assertEqual(rc, 0, out)
-            self.assertIn("from the start: 0 + %d steps" % free, out)
+            walk = ["walk", rom, *common, "--key", "10,11", "--room", "11", "--rooms", "0,1", "--out", table]
+            rc, out = self.other_tool(*walk, "--clear", "40-40", "--avoid", "11=01")
+            self.assertEqual(rc, 3, out)                   # room 1 is on the only way
+            for gate_off in (["--clear", "40-40"], ["--put", "40=00"]):
+                rc, out = self.other_tool(*walk, *gate_off)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("from the start: 0 + %d steps" % free, out)
             for guide in ([], ["--go", table, "--go-key", "10,11"]):
                 search = ["layers", rom, *common, "--key", "10,11", "--out", pads, *guide]
                 rc, out = self.other_tool(*search, "--max", str(real))

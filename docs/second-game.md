@@ -91,7 +91,28 @@ they know nothing about a game.
   one state for each value of the player's bytes, and uses that table to drop what comes too late.
   What it finds is replayed from the start. What it doesn't find proves nothing.
 
-The first stretch tried was three rooms near the start of movie 3232. The search is 10 frames faster
-than the movie. Replayed from power-on, `ratnes` reaches the end of the stretch at frame 1,455, where
-the movie gets there at 1,465. That is not a faster run yet: everything after it would have to be
-played again, because the game's random numbers depend on the time.
+The first stretches tried are at the start of movie 3232. Replayed from power-on, `ratnes` enters the
+third dungeon at frame 1,455, and the movie at 1,465. In the model the lead is still 9 frames when the
+dungeon's first three rooms are crossed and their key is taken. That is not a faster run yet:
+everything after it would have to be played again, because the game's random numbers depend on the
+time. It also shows how good the movie is: without enemies those three rooms take at least 920 steps
+in the model, and the movie needs 922.
+
+## Every store of a game
+
+`tools/writers` follows the code of an NROM or MMC1 image from its vectors along every path, with the
+bank as part of the place, and lists each instruction that can write memory and the addresses it can
+reach. The checker's facts about a byte need such a list: what can write it?
+
+| | Zelda | Mario |
+|---|---|---|
+| Instructions found | 18,955 | 10,691 |
+| Stores | 3,611 | 1,956 |
+| ... whose addresses are known or proved | 2,832 | 1,406 |
+| ... with an index that can be anything | 723 | 547 |
+| ... through a pointer that can be anything | 56 | 3 |
+| Paths that were not followed | 10 | 0 |
+
+No instruction and no store that ran in a recorded or perturbed run is missing from the lists. That
+is a test, not a proof, and the tool prints what it takes for granted, such as the length of some jump
+tables.

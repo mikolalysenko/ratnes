@@ -1,12 +1,17 @@
 /* walk.c: every way the player can move by itself through a few rooms, and from each such state the
- * least number of steps to a goal. The game's own code does the moving; its objects are taken out.
+ * least number of steps to a goal. The game's own code does the moving; its objects are taken out or held.
  *
  *   walk ROM --load STATE --key HEX,.. --play ADDR=VAL,.. --room ADDR --rooms HEX,.. --goal ADDR=VAL,..
- *        --pads HEX,.. --out FILE [--clear ADDR-ADDR ..] [--max STATES] [--miss-tile HEX] [--hit-row N] [--hit-col N]
+ *        --pads HEX,.. --out FILE [--clear ADDR-ADDR ..] [--put ADDR=VAL,..] [--avoid ADDR=VAL ..] [--max STATES]
+ *        [--miss-tile HEX] [--hit-row N] [--hit-col N]
  *
  * A state is the values of the key bytes (the room among them), put into the first state seen in that
- * room. --clear names RAM that is zeroed at each entry, such as the list of objects. Between two rooms
- * the game runs without input until the player has control again.
+ * room. --clear names RAM that is zeroed at each entry, such as the list of objects, and --put values
+ * written there, such as an item that holds the objects still. The second is better where the game
+ * does something once all objects are gone. Between two rooms the game runs without input until the
+ * player has control again.
+ * What the player can change must be in the key: an item that isn't would lie there again and again.
+ * --avoid drops every state in which one of these bytes has that value, such as a second key.
  * FILE is a table for layers --go: records of 8 bytes of key hash and 4 bytes of steps, low byte first.
  * The numbers hold for the model with those bytes and inputs. They are an estimate for a search, not a bound.
  */
@@ -22,7 +27,7 @@
 #define SCROLL_MAX 900
 
 static BkRom rom;
-static Keys k, play, goal;
+static Keys k, play, goal, avoid, put;
 static BkState *base[256];
 static uint8_t allowed[256];
 static uint8_t *node; /* k.n bytes each */
@@ -46,6 +51,7 @@ static void take(uint8_t *key, const uint8_t *m) { for (int i = 0; i < k.n; i++)
 
 static void enter(BkState *s, uint8_t room) {
     for (int i = 0; i < nclear; i++) for (uint32_t a = clear[i].lo; a <= clear[i].hi; a++) s->ram[a] = 0;
+    for (int i = 0; i < put.n; i++) s->ram[put.a[i]] = put.v[i];
     if (!base[room]) {
         base[room] = malloc(sizeof *s);
         if (!base[room]) { fprintf(stderr, "out of memory\n"); exit(1); }
@@ -71,6 +77,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "--key")) ok = keys_list(v, &k);
         else if (!strcmp(o, "--play")) ok = keys_conditions(v, &play);
         else if (!strcmp(o, "--goal")) ok = keys_conditions(v, &goal);
+        else if (!strcmp(o, "--put")) ok = keys_conditions(v, &put);
+        else if (!strcmp(o, "--avoid")) ok = keys_conditions(v, &avoid);
         else if (!strcmp(o, "--room")) room_at = (int)strtol(v, 0, 16) & 0x7FF;
         else if (!strcmp(o, "--rooms")) { for (char *p = strtok(v, ","); p; p = strtok(0, ",")) allowed[strtoul(p, 0, 16) & 0xFFu] = 1; }
         else if (!strcmp(o, "--pads")) { for (char *p = strtok(v, ","); p && npads < 64; p = strtok(0, ",")) pads[npads++] = (uint8_t)strtoul(p, 0, 16); }
@@ -121,7 +129,7 @@ int main(int argc, char **argv) {
             while (!keys_hold(&goal, s.ram) && !keys_hold(&play, s.ram) && n < SCROLL_MAX) { if (bk_step(&rom, &r, &s, 0, 0)) break; n++; }
             cost[e] = (uint16_t)n;
             if (keys_hold(&goal, s.ram)) { next[e] = ENDS; goals++; continue; }
-            if (!keys_hold(&play, s.ram) || !allowed[s.ram[room_at]]) { left++; continue; }
+            if (!keys_hold(&play, s.ram) || !allowed[s.ram[room_at]] || keys_any(&avoid, s.ram)) { left++; continue; }
             if (n > 1) enter(&s, s.ram[room_at]);
             else if (s.ram[room_at] != room) { left++; continue; }
             take(key, s.ram);

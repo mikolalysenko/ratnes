@@ -1,8 +1,10 @@
 /* layers.c: from a saved state, the earliest step at which a goal can be reached, layer by layer.
  *
  *   layers ROM --load STATE --key HEX,.. --goal ADDR=VAL,.. --pads HEX,.. --max STEPS [--width N]
- *          [--avoid ADDR=VAL ..] [--play ADDR=VAL,..] [--go FILE --go-key HEX,..] [--set ADDR=VAL ..]
- *          [--miss-tile HEX] [--hit-row N] [--hit-col N] [--out PADS] [--save STATE]
+ *          [--avoid ADDR=VAL ..] [--play ADDR=VAL,..] [--go FILE --go-key HEX,.. [--lost N]] [--set ADDR=VAL ..]
+ *          [--miss-tile HEX] [--hit-row N] [--hit-col N] [--out PADS] [--save STATE] [--progress N]
+ *
+ * --progress prints every N steps how many states there are, and their least sum.
  *
  * Layer t holds the states after t steps, one for each different value of the key bytes; the first
  * one found stands for all others with the same key. So a run that it finds is real (it is replayed
@@ -10,7 +12,9 @@
  *
  * --go is a table by walk.c: steps to the goal without the game's objects, by the bytes of --go-key.
  * A state whose steps so far + steps to go exceed --max is dropped. A state that is not in the table
- * keeps the sum of the state before it. A layer wider than --width keeps the states with the least sum.
+ * keeps the sum of the state before it for --lost steps with control (12 if not given), as when the
+ * player is pushed; after that its sum grows by one a step. A layer wider than --width keeps the
+ * states with the least sum.
  * --play says when the player has control; at other times the only input is the first of --pads, and
  * all of page zero is the key.
  * Cartridge RAM may change only while the player has no control; the replay checks that too.
@@ -41,10 +45,6 @@ static void pack(Small *d, const BkState *s) {
 static void unpack(BkState *s, const Small *d) {
     memcpy(s->ram, d->ram, BK_RAM);
     memcpy((uint8_t *)s + BK_RAM + BK_WRAM, d->rest, sizeof d->rest);
-}
-static int avoided(const uint8_t *m) {
-    for (int i = 0; i < avoid.n; i++) if (m[avoid.a[i]] == avoid.v[i]) return 1;
-    return 0;
 }
 static uint64_t hash_of(const Keys *k, const uint8_t *m) {
     uint8_t b[KEYS_MAX];
@@ -95,7 +95,7 @@ int main(int argc, char **argv) {
     static BkState start, s;
     uint8_t pads[64];
     int npads = 0, loaded = 0;
-    uint32_t max = 0, width = 20000;
+    uint32_t max = 0, width = 20000, lost_max = 12, progress = 0;
     const char *out = 0, *save = 0, *table = 0;
     BkRun r;
     bk_run_default(&r);
@@ -111,6 +111,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(o, "--play")) ok = keys_conditions(v, &play);
         else if (!strcmp(o, "--go-key")) ok = keys_list(v, &go_key);
         else if (!strcmp(o, "--go")) table = v;
+        else if (!strcmp(o, "--progress")) progress = (uint32_t)strtoul(v, 0, 10);
+        else if (!strcmp(o, "--lost")) lost_max = (uint32_t)strtoul(v, 0, 10);
         else if (!strcmp(o, "--pads")) { for (char *p = strtok(v, ","); p && npads < 64; p = strtok(0, ",")) pads[npads++] = (uint8_t)strtoul(p, 0, 16); }
         else if (!strcmp(o, "--set")) { /* give --load first */
             Keys set = {.n = 0};
@@ -126,7 +128,7 @@ int main(int argc, char **argv) {
         else ok = 0;
         if (!ok) { fprintf(stderr, "bad option %s\n", o); return 2; }
     }
-    if (!loaded || !key.n || !goal.n || !npads || !max || max > MAX_STEPS || !width || width > 4000000u) { fprintf(stderr, "needs --load, --key, --goal, --pads and --max\n"); return 2; }
+    if (!loaded || !key.n || !goal.n || !npads || !max || max > MAX_STEPS || !width || width > 4000000u || lost_max > 65535u) { fprintf(stderr, "needs --load, --key, --goal, --pads and --max\n"); return 2; }
     if (table && (!go_key.n || !load_go(table))) { fprintf(stderr, "cannot use %s\n", table); return 2; }
 
     uint32_t room = width * 4u, slots = 1; /* a layer may grow to four times the width before it is cut */
@@ -134,18 +136,21 @@ int main(int argc, char **argv) {
     Small *cur = malloc((size_t)room * sizeof *cur), *nxt = malloc((size_t)room * sizeof *nxt);
     uint16_t *cur_w = malloc((size_t)room * sizeof *cur_w), *nxt_w = malloc((size_t)room * sizeof *nxt_w);
     uint32_t *sum = malloc((size_t)room * sizeof *sum), *was = malloc((size_t)room * sizeof *was);
+    uint16_t *lost = malloc((size_t)room * sizeof *lost), *lost_was = malloc((size_t)room * sizeof *lost_was);
     uint32_t *keep = malloc((size_t)room * sizeof *keep), *pick = malloc((size_t)room * sizeof *pick);
     uint64_t *seen = malloc((size_t)slots * sizeof *seen);
     uint32_t *bucket = malloc((max + 2u) * sizeof *bucket);
     uint32_t **from = calloc(max + 1u, sizeof *from);
     uint8_t **how = calloc(max + 1u, sizeof *how);
     wrams = malloc((size_t)WRAMS_MAX * BK_WRAM);
-    if (!cur || !nxt || !cur_w || !nxt_w || !sum || !was || !keep || !pick || !seen || !bucket || !from || !how || !wrams) { fprintf(stderr, "out of memory\n"); return 1; }
+    if (!cur || !nxt || !cur_w || !nxt_w || !sum || !was || !lost || !lost_was || !keep || !pick || !seen || !bucket || !from || !how || !wrams) { fprintf(stderr, "out of memory\n"); return 1; }
     memcpy(wrams[nwrams++], start.wram, BK_WRAM);
     pack(&cur[0], &start);
     cur_w[0] = 0;
     keep[0] = 0;
     was[0] = 0;
+    lost_was[0] = 0;
+    if (go && !to_go(start.ram, &was[0])) was[0] = max;
     uint32_t n = 1, full = 0, found = 0, last = 0, widest = 1, least = 0;
     uint8_t lastpad = 0;
     uint64_t steps = 0, stopped = 0;
@@ -166,11 +171,12 @@ int main(int argc, char **argv) {
                 steps++;
                 if (bk_step(&rom, &r, &s, pads[p], 0)) { stopped++; continue; }
                 if (keys_hold(&goal, s.ram)) { found = t; last = i; lastpad = pads[p]; break; }
-                if (avoided(s.ram)) continue;
+                if (keys_any(&avoid, s.ram)) continue;
                 const int playing = !play.n || keys_hold(&play, s.ram);
-                uint32_t all = was[c], more;
+                uint32_t all = was[c], more, away = lost_was[c];
                 if (!go) all = t;
-                else if (playing && to_go(s.ram, &more)) all = t + more;
+                else if (playing && to_go(s.ram, &more)) { all = t + more; away = 0; }
+                else if (playing && ++away > lost_max) { away = lost_max; all++; }
                 if (all > max) continue;
                 uint64_t h = playing ? hash_of(&key, s.ram) : ~keys_hash_bytes(s.ram, 256);
                 if (!h) h = 1;
@@ -182,6 +188,7 @@ int main(int argc, char **argv) {
                 pack(&nxt[m], &s);
                 nxt_w[m] = (uint16_t)wram_index(s.wram, cur_w[c]);
                 sum[m] = all;
+                lost[m] = (uint16_t)away;
                 f_[m] = i;
                 h_[m++] = pads[p];
             }
@@ -200,10 +207,12 @@ int main(int argc, char **argv) {
         if (!from[t] || !how[t]) { fprintf(stderr, "out of memory\n"); return 1; }
         for (uint32_t i = 0; i < n; i++) { from[t][i] = f_[pick[i]]; how[t][i] = h_[pick[i]]; }
         if (n) least = sum[pick[0]];
+        if (progress && (t % progress == 0 || !n)) { printf("step %u: %u states, least sum %u\n", t, n, least); fflush(stdout); }
         free(f_);
         free(h_);
         Small *q = cur; cur = nxt; nxt = q;
         uint16_t *w = cur_w; cur_w = nxt_w; nxt_w = w;
+        w = lost_was; lost_was = lost; lost = w;
         uint32_t *u = was; was = sum; sum = u;
         u = keep; keep = pick; pick = u;
     }
