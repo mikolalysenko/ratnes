@@ -1442,9 +1442,12 @@ What is known about the values that differ, and what is not modelled:
   master clock on which a read of `$2002` freezes it. The simulated chips read 1 then, and
   AccuracyCoin, which is right on consoles, asks for 0. ratnes gives 0.
 - **`$2007` in neighbouring cycles while rendering** (`INC $2007`, `LDA $20FF,X`) in positions 1 and
-  2: `v` ends a step away, or the second read returns another byte. The rules for it were read from
-  the chips without the delay between them and have to be read again. Outside rendering, where test
-  programs have recorded consoles, ratnes prints what they did.
+  2. There the first access ends, and fills the PPU's buffer, while M2 is still high for the second,
+  so a second read returns the byte that the first has just fetched. ratnes answers a read of `$2007`
+  before that dot, with the buffer's old byte. And where the end of the first write falls into dot
+  256, whose own step of `v` it should be one with, `v` ends a step away. Single accesses, and pairs
+  in positions 0 and 3, agree in every dot tried. Outside rendering, where test programs have recorded
+  consoles, ratnes prints what they did.
 - **A race on the carry of coarse X.** When rendering goes on or off just as coarse X overflows, the
   carry and its complement are both high for a moment, and the nametable or coarse Y bit may flip.
   These were all the differences of the kinds "`$2001` and `$2007` reads" and "`$2001`, further
