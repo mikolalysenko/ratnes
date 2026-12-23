@@ -31,9 +31,11 @@ class KeyTests(unittest.TestCase):
         fake.parent.mkdir()
         fake.write_text(BAZEL)
         fake.chmod(0o755)
-        self.enterContext(mock.patch.dict(os.environ, {
-            "PATH": "%s:%s" % (fake.parent, os.environ["PATH"]), "GIT_CONFIG_GLOBAL": os.devnull}))
-        self.enterContext(mock.patch.object(proof_cache, "system", lambda: "ubuntu 24.04 x86_64"))
+        for patch in (mock.patch.dict(os.environ, {
+                          "PATH": "%s:%s" % (fake.parent, os.environ["PATH"]), "GIT_CONFIG_GLOBAL": os.devnull}),
+                      mock.patch.object(proof_cache, "system", lambda: "ubuntu 24.04 x86_64")):
+            patch.start()
+            self.addCleanup(patch.stop)
         self.root.mkdir()
         self.git("init", "-q")
         for name in ("crates/cart/src/lib.rt", "crates/ppu/src/lib.rt", "crates/cart/proofs/Lib.antt",
@@ -42,7 +44,8 @@ class KeyTests(unittest.TestCase):
                      ".github/workflows/check.yml"):
             self.write(name, "first of " + name)
         self.commit()
-        self.enterContext(contextlib.chdir(self.root))
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
 
     def git(self, *args):
         subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a", "-c", "commit.gpgsign=false", *args],
