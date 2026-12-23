@@ -105,8 +105,9 @@ Generated from the `--coverage` output of TASVideos publication 1715
 
 | Location | Comment / declaration | Can SMB's run depend on it? |
 | --- | --- | --- |
-| `crates/nes/src/clock.rt:17` | `/// write, takes effect. UNPINNED: these follow the model that Mesen uses,` | YES (`read_at`, `write_at`) — SMB reads `$2002` near vblank/sprite-0 and writes `$2000`/`$2005` during rendering; exact read/write instant shifts dot alignment by 0–1 dot |
-| `crates/nes/src/clock.rt:30` | `/// instant is not pinned. PAL and Dendy: UNPINNED.` | NO (`lines_at` PAL/Dendy) — SMB (World) is NTSC |
+| `crates/nes/src/clock.rt:25` | `///   which come at flag_at and right after it (read_moment in lib.rt). NTSC: UNPINNED` | YES (`read_at`) — SMB reads `$2002` near sprite 0; the instant of a read moves it by 0–1 dot |
+| `crates/nes/src/clock.rt:26` | `///   between 3 and 5. PAL and Dendy: UNPINNED.` | NO (PAL and Dendy) — SMB (World) is NTSC |
+| `crates/nes/src/clock.rt:50` | `/// PAL and Dendy: UNPINNED.` | NO (`lines_at` PAL/Dendy) — SMB (World) is NTSC |
 | `crates/nes/src/lib.rt:51` | `// fails. ane_magic: UNPINNED on a console (no test ROM runs ANE); $EE` | NO (`ane_magic`) — SMB executes no ANE (`$8B`) opcodes |
 | `crates/apu/src/length.rt:24` | `/// UNPINNED: exact 1-CPU-cycle delay vs APU-cycle alignment awaits test ROMs.` | MAYBE (`halt_pending`) — SMB uses all four length-counter channels; comment predates passing `blargg_apu_2005.07.30/10.len_halt_timing.nes`, though exact cycle phase may still matter if a halt write races a half-frame clock |
 | `crates/apu/src/length.rt:86` | `/// UNPINNED: exact cycle phase of halt/reload races awaits blargg length ROMs.` | MAYBE (`flush_pending`) — SMB uses all four length-counter channels; comment predates passing `blargg_apu_2005.07.30/10.len_halt_timing.nes` and `11.len_reload_timing.nes` |
