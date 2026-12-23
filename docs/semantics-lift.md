@@ -2040,6 +2040,112 @@ contracts of all books and looks for the mark of each, and only then uses the bo
 the certificate. One contract is never split, so the time can't fall below that of the
 largest one.
 
+#### Gates
+
+All books of a file share one table. The parts of a long run need different facts, and one
+table that holds for all of them gets too large to check. With gates each part can have a
+file of books of its own, with its own table, price and numbering. A **gate** lies between
+them. It has
+
+- a table: sets, pairs and sums, as in format 3;
+- a price, which is a list of bytes with what each value counts for, and a step `d`;
+- a number, its **claim**;
+- a list of rows.
+
+A state is in a row of a gate if it obeys the gate's table and is in the row. There the gate
+**answers** for `h` frames if
+
+```text
+d * h + price of the state in that row < claim
+```
+
+That is a promise about every run that comes to the gate in such a state: it does not reach
+the goal within fewer than `h` frames, or it comes to a member of the certificate whose own
+bound covers the rest.
+
+```text
+--segment A --remaining R --gates T GATES --gate-joint FILE --gate-joint FILE ...
+```
+
+`--gates T GATES` reads the gates of table T, where 0 is the table of `--segment` and the
+others are those of `--also`. The files of books follow it directly, in any order. Every one
+is read, proved and let go before the next, and only the numbers of the rows that it
+served are kept.
+
+**Serving a row.** In these files a bond doesn't start at a member but at a row of a gate,
+which has the number `0x80000000 + 65536 * gate + row`. An exit of the first book leads to a
+member, or with such a number to a row of any gate. Several exits may lead to the same row,
+and one file may serve many rows. For a bond from row `r` the checker shows, for every state
+that is in `r`:
+
+1. It obeys the table of the books, and it is in the entry of every contract that the bond
+   names.
+2. Each exit `x` of the first book's contract is in the member, as for any other bond, or in
+   the row `r'`. An exit to a gate can't be stray, because a gate promises nothing for a
+   state outside its table.
+3. The prices fit. With the entry `e`, all differences at their worst,
+
+```text
+(price in e - price in r) + (price in r' - price in x) <= claim' - claim
+(price in e - price in r) + claim <= d * h + d + price in x          for a member with h frames
+```
+
+The books, the gate that they serve and every gate that they lead to must have the same `d`.
+Each file may still count its prices from another zero, since the rows of a gate have
+numbers `g` of their own.
+
+**One row in another.** The tables of the two sides know nothing of each other, and their
+sets, relations and sums have other numbers. So a row `r` of table `t` is compared with a
+row `e` of table `u` by what they say. For a byte, `r` and `t` leave the values that the
+known bits, the listed sets and the set of the table have in common. Then
+
+- the registers S and P, the PC and the state of the console have to fit `e`;
+- the values of every RAM byte have to be in its set in `u` and fit the bits that `e` knows,
+  and those of a byte that `e` lists have to be in that set too;
+- for a pair of `u` or of `e`, every two values have to be related there, or a pair of `t` or
+  of `r` has to exclude them. A pair of `e` whose two bytes `e` knows says nothing;
+- a limit `K'` of `e` has to follow in one of two ways: the greatest values of its terms add
+  up to at most `K'`, or `r` has a limit `K` on some sum, and `K` with the greatest
+  `f'[v] - f[v]` of every byte is at most `K'`. Here the terms may stand in any order.
+
+The limits of `r` do not narrow its values first. If a limit rules out a value that `e` does
+not allow, split the row before the exit on that byte: a state of a split that the limits of
+its row rule out needs no exit, so the exit can leave the value out.
+
+**Coming to a gate.** The file of the gates ends with a list of **entrances**, which say that
+a member goes on through a row. The member has to be started and to have a constant price.
+Its known bits have to obey the table of the gate and be in the row, and
+`d * h + price < claim`. Its own rule then doesn't matter any more. All other members of the
+table are checked as usual, also with the books of `--segment-joint` or `--also-joint`,
+whose exits can't lead to gates. No member may use an entrance before every row of every
+gate has been served.
+
+**Why this is no circle.** Gates may lead to each other in any way, also back to a gate that
+the run came from. A contract takes at least one step before it leaves, so what is left of
+the run is shorter at the next gate. [`TypedGate`](../crates/lift/proofs/TypedGate.antt)
+proves the promise by induction on the length of the run. What an accepted certificate means
+stays the same as without gates. No table, row or claim of a gate is part of it, and a wrong
+number in one can only lead to a refusal.
+
+| Part of the file | Content |
+|---|---|
+| Header | `RLTG`, format `u32` = 1, number of gates `u32` |
+| A gate | the list of bytes for the price, as in format 2; `d` `u32`; claim `u64`, less than 2^48; sets, relations, sets of RAM, pairs, tables and sums, as in format 3; count `u32` and rows |
+| A row | as in format 3, told by its changes from the row before it, the first one from a state of which nothing is known |
+| Entrances, after the last gate | count `u32`; each: member `u32`, number of a row `u32` |
+
+A refusal names the gate and the row, then the exit if it is about one, and the byte or the
+limit of the row if there is one, all from zero:
+
+```text
+rejected: gate=1 row=0 exit=2 byte=$0031: a pair of the next table lacks two values that can meet [FILE]
+```
+
+`FILE` is the file of the books, or that of the gates if it is about an entrance or a row
+that no contract serves. An error in the books themselves has the messages of
+[the next section](#locating-a-failed-check), with the name of the file at the end.
+`tests/test_lift_gate.py` writes small files from scratch.
+
 #### Locating a failed check
 
 When checking a segment or an alternative, or using `--contracts 1`,
