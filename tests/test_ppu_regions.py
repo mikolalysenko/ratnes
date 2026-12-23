@@ -346,6 +346,7 @@ class PalDendyBorderTests(unittest.TestCase):
             "w 4 0xAA",
             "w 3 0x10",
             "w 4 0x42",
+            "w 3 0x00",             # turning rendering on moves OAM's address: keep the row
             "w 1 0x10",
             f"t {311 * 341 - 1}",   # just before PAL pre-render dot 0
             "w 3 0x10",

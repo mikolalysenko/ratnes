@@ -196,18 +196,6 @@ def _unpinned_smb_note(rel, text, kv):
         return "NO — SMB (World) is NROM (mapper 0)"
     if rel == "crates/ppu/src/lib.rt" and "varies between consoles" in text:
         return "MAYBE (`DEFAULT_LATCH_DECAY_DOTS`) — SMB reads `$2002` (open bus bits 4–0) and writes `$2000`–`$2007` every frame, refreshing the latch well before ~600 ms; not pinned by a test"
-    if rel == "crates/ppu/src/lib.rt" and "depends on the alignment of" in text:
-        if kv.get("ppu.r2007_rendering", 0) > 0:
-            return "YES (`PPUDATA_READ_DELAY_DOTS`) — SMB reads `$2007` during rendering"
-        return "NO (`PPUDATA_READ_DELAY_DOTS`) — SMB never reads `$2007` during rendering (`ppu.r2007_rendering == 0`)"
-    if rel == "crates/ppu/src/lib.rt" and "consoles differ" in text:
-        if kv.get("ppu.render_off.visible", 0) > 0 or kv.get("ppu.render_on.visible", 0) > 0 or kv.get("ppu.render_off.pre_render", 0) > 0 or kv.get("ppu.render_on.pre_render", 0) > 0:
-            return "YES (`MASK_RENDER_DELAY_DOTS`) — SMB switches rendering on mid-frame (`ppu.render_on.visible > 0`)"
-        return "NO (`MASK_RENDER_DELAY_DOTS`) — SMB only toggles rendering in vblank/post-render"
-    if rel == "crates/ppu/src/lib.rt" and "checks the exact dot" in text:
-        if kv.get("ppu.w2006_rendering.w1", 0) > 0:
-            return "YES (`V_COPY_DELAY_DOTS`) — SMB performs second `$2006` write during rendering"
-        return "NO (`V_COPY_DELAY_DOTS`) — SMB never writes `$2006` during rendering (`ppu.w2006_rendering.total == 0`)"
     if rel == "crates/ppu/src/lib.rt" and "flag visibility by 1 dot" in text:
         if kv.get("ppu.spr0_hit.sets", 0) > 0:
             return "YES (`sprite0_hit` visibility) — SMB polls `$2002` waiting for sprite 0 hit every gameplay frame for the status-bar split"
@@ -480,7 +468,7 @@ def _build_behaviour_rows(kv):
             "PPU",
             "Mid-frame rendering enable/disable (`$2001` bits 3–4)",
             f"on {kv.get('ppu.render_on.visible', 0):,} / off {kv.get('ppu.render_off.visible', 0):,} (active on {kv.get('ppu.render_active_on.mid_frame', 0):,} / off {kv.get('ppu.render_active_off.mid_frame', 0):,})",
-            [("accuracycoin", "PPU Misc. / Rendering Flag Behavior")],
+            [("accuracycoin", "PPU Misc. / Rendering Flag Behavior"), ("accuracycoin", "Sprite Evaluation / OAM Corruption")],
         ))
     if kv.get("ppu.render_on.pre_render", 0) or kv.get("ppu.render_off.pre_render", 0):
         rows.append((
@@ -488,13 +476,6 @@ def _build_behaviour_rows(kv):
             "Pre-render scanline rendering toggle (`$2001` bits 3–4)",
             f"on {kv.get('ppu.render_on.pre_render', 0):,} / off {kv.get('ppu.render_off.pre_render', 0):,}",
             [("accuracycoin", "PPU Misc. / Rendering Flag Behavior")],
-        ))
-    if kv.get("ppu.oam_corrupt_pending", 0):
-        rows.append((
-            "PPU",
-            "OAM corruption on mid-scanline rendering disable",
-            f"{kv['ppu.oam_corrupt_pending']:,}",
-            [("accuracycoin", "Sprite Evaluation / OAM Corruption")],
         ))
     if kv.get("ppu.w2000_rendering.total", 0):
         rows.append((

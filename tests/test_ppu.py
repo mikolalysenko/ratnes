@@ -519,25 +519,30 @@ class PpuPaletteTests(unittest.TestCase):
 
     def test_ppudata_back_to_back_read_cooldown(self):
         # https://www.nesdev.org/wiki/PPU_registers#PPUDATA
-        # Back-to-back non-rendering $2007 reads within 6 dots (e.g. indexed
-        # dummy + real read) return io_latch without refilling read_buffer or
-        # incrementing v.
+        # Two $2007 reads in neighbouring CPU cycles (e.g. an indexed read's dummy and its
+        # real read) both count in this position of the clocks: the first ends a dot early, and
+        # the CPU sees its address's low byte on the PPU's bus. blargg's double_2007_read.nes,
+        # whose readme lists what consoles print, has "02 44 55 66 77" for it: a second read of
+        # $02 (the low byte of $2002), and then the byte after the one that was passed over
+        # (tests/test_clock_edges.py runs it in all four positions). This test said before that
+        # the second read is lost, which is what happens in one of the other positions.
+        # https://github.com/christopherpow/nes-test-roms/tree/master/dmc_dma_during_read4
         out = self.ppu.run(
             "warmup 0",
-            *setup_vram_cmds(0x2000, [0x11, 0x22, 0x33, 0x44]),
+            *setup_vram_cmds(0x2000, [0x11, 0x22, 0x33, 0x44, 0x55]),
             "w 6 0x20",
             "w 6 0x01",
-            "r 7",  # buffers 0x22, v -> $2002, starts 6-dot cooldown
+            "r 7",  # buffers 0x22, v -> $2002
             "t 6",
-            "r 7",  # returns 0x22, buffers 0x33, v -> $2003, starts 6-dot cooldown
-            "t 3",  # only 1 CPU cycle later (still inside cooldown)
-            "r 7",  # suppressed: returns io_latch (0x22), v stays $2003, buffer stays 0x33
-            "t 6",  # cooldown expired
-            "r 7",  # returns 0x33, buffers 0x44, v -> $2004
+            "r 7",  # returns 0x22, v -> $2003
+            "t 3",  # only 1 CPU cycle later
+            "r 7",  # returns the address on the bus, v -> $2004, buffers 0x44
             "t 6",
-            "r 7",  # returns 0x44
+            "r 7",  # returns 0x44, buffers 0x55, v -> $2005
+            "t 6",
+            "r 7",  # returns 0x55
         )
-        self.assertEqual(out, ["00", "22", "22", "33", "44"])
+        self.assertEqual(out, ["00", "22", "02", "44", "55"])
 
     def test_video_output_pipe_delays_grayscale_two_dots(self):
         # https://www.nesdev.org/wiki/PPU_rendering
@@ -1099,6 +1104,8 @@ class PpuAccuracyTests(unittest.TestCase):
         chr_buf = bytearray(8192)
         for i in range(16):
             chr_buf[i] = 0x11  # CHR $0000..$000F = 0x11
+        chr_buf[0x770] = 0x98  # row 0 of tile $77
+        chr_buf[0x777] = 0x99
         ppu = PpuSession(self.tmp.name, chr_data=bytes(chr_buf))
 
         # Odd frame (frame 1): r 7 at (261, 335) completes at (0, 0) after skip.
@@ -1116,14 +1123,21 @@ class PpuAccuracyTests(unittest.TestCase):
             "t 6",                       # 335, 336, 337, 338, 339 (skip!), (0, 0)
             "pos",
             "w 1 0x00",
-            "t 3",                       # rendering off
+            "t 6",                       # rendering off, four CPU cycles after the read
             "r 7",                       # returns read_buffer filled at (0, 0)
         )
         self.assertEqual(out_odd[1], "0 1 2")
         self.assertEqual(out_odd[2], "77")
 
-        # Even frame (frame 2): dot 340 is NOT skipped, so (0, 0) is idle and a
-        # pending $2007 read completing at (0, 0) reads v & $3FFF = CHR $0002 (0x11).
+        # Even frame (frame 2): dot 340 is NOT skipped. The PPU then reads nothing for itself in
+        # (0, 0), but "the value on the PPU address bus during this cycle appears to be the same
+        # CHR address that is later used to fetch the low background tile byte starting at dot 5",
+        # and so it is in a simulation of the 2C02's netlist (docs/semantics-ppu.md). A pending
+        # $2007 read completing at (0, 0) holds /RD low while the PPU's ALE is open for that
+        # address, so the latch takes the byte on the pins, the 0x77 of the fetch in dot 340, as
+        # the address's low half: the read gets the byte at $0777. This test expected the byte at
+        # v, 0x11, before the netlist was consulted.
+        # https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
         out_even = ppu.run(
             "warmup 0",
             *setup_vram_cmds(0x2000, [0x77] * 16),
@@ -1136,11 +1150,11 @@ class PpuAccuracyTests(unittest.TestCase):
             "t 6",                               # 336, 337, 338, 339, 340, (0, 0)
             "pos",
             "w 1 0x00",
-            "t 3",
+            "t 6",
             "r 7",
         )
         self.assertEqual(out_even[1], "0 1 3")
-        self.assertEqual(out_even[2], "11")
+        self.assertEqual(out_even[2], "99")
 
     def test_2007_during_rendering_no_double_increment_dot16_and_dot256(self):
         # When a deferred $2007 read completes on dot & 7 == 0 (or dot 256),
@@ -1324,6 +1338,50 @@ class PpuAccuracyTests(unittest.TestCase):
                 f.write(rom)
             res = ratnes("run", path, "--blargg", "--cycles", 200000)
         self.assertEqual(res.returncode, 0, res.stdout.decode(errors="replace") + res.stderr.decode(errors="replace"))
+
+    def test_end_of_picture_drives_v_to_mmc3_a12(self):
+        # "During VBlank and when rendering is disabled, the value on the PPU address bus is the
+        # current value of the v register", and bit 12 of `v` is the lowest bit of fine Y. With
+        # both pattern tables at $0000 A12 stays low in the picture. After it A12 rises when the
+        # vertical scroll is odd, and an MMC3 counts once a frame; when it is even, never.
+        # https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+        # https://www.nesdev.org/wiki/PPU_scrolling#PPU_internal_registers
+        import os
+        import tempfile
+        from harness import ines, ratnes
+
+        def count(scroll_y):
+            code = bytearray()
+            code += bytes.fromhex("78 D8 A2 FF 9A A9 40 8D 17 40")      # SEI; CLD; no frame interrupts
+            code += bytes.fromhex("2C 02 20 10 FB 2C 02 20 10 FB")      # two vertical blanks
+            code += bytes.fromhex("A9 00 85 00 85 01 8D 05 20")         # both counts 0; X scroll 0
+            code += bytes.fromhex("8D 00 C0 8D 01 C0 8D 01 E0 58")      # an interrupt at every clock; CLI
+            code += bytes([0xA9, scroll_y, 0x8D, 0x05, 0x20])           # Y scroll
+            code += bytes.fromhex("A9 18 8D 01 20 A9 80 8D 00 20")      # rendering on; NMI on
+            spin = 0xE000 + len(code)
+            code += bytes([0x4C, spin & 0xFF, spin >> 8])
+            irq = 0xE000 + len(code)
+            code += bytes.fromhex("48 A9 00 8D 00 E0 8D 01 E0 E6 00 68 40")       # acknowledge; INC $00
+            nmi = 0xE000 + len(code)
+            code += bytes.fromhex("E6 01 40")                           # INC $01
+            prg = bytearray([0xEA] * 32768)
+            prg[0x6000:0x6000 + len(code)] = code
+            prg[0x7FFA:0x8000] = bytes([nmi & 0xFF, nmi >> 8, 0x00, 0xE0, irq & 0xFF, irq >> 8])
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "mmc3_v.nes")
+                with open(path, "wb") as f:
+                    f.write(ines(prg, mapper=4))
+                res = ratnes("run", path, "--frames", 20, "--peek", "0000,0001")
+            out = (res.stdout + res.stderr).decode(errors="replace")
+            self.assertEqual(res.returncode, 0, out)
+            values = dict(line.split()[1].split("=") for line in out.splitlines() if line.startswith("peek "))
+            return int(values["0000"], 16), int(values["0001"], 16)
+
+        for scroll_y in (0, 1, 2, 7):
+            clocks, frames = count(scroll_y)
+            self.assertGreater(frames, 10)
+            # The run ends on line 240, between the last rise and its frame's NMI.
+            self.assertEqual(clocks, frames + 1 if scroll_y & 1 else 0, f"vertical scroll {scroll_y}")
 
     def test_render_disable_drives_3f00_to_mmc3_a12(self):
         # Turning rendering off while `v` holds $3F00 must drive $3F00 (A12=1)

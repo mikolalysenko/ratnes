@@ -117,9 +117,6 @@ Generated from the `--coverage` output of TASVideos publication 1715
 | `crates/cart/src/board/mmc1.rt:22` | `/// UNPINNED: power-on control register varies across early MMC1 revisions.` | NO — SMB (World) is NROM (mapper 0) |
 | `crates/cart/src/board/mmc1.rt:60` | `/// UNPINNED: MMC1A ignores bit 4 and keeps PRG RAM always enabled.` | NO — SMB (World) is NROM (mapper 0) |
 | `crates/ppu/src/lib.rt:28` | `/// UNPINNED: varies between consoles, temperatures, and bits.` | MAYBE (`DEFAULT_LATCH_DECAY_DOTS`) — SMB reads `$2002` (open bus bits 4–0) and writes `$2000`–`$2007` every frame, refreshing the latch well before ~600 ms; not pinned by a test |
-| `crates/ppu/src/lib.rt:35` | `/// UNPINNED: one value stands in for a delay that depends on the alignment of` | NO (`PPUDATA_READ_DELAY_DOTS`) — SMB never reads `$2007` during rendering (`ppu.r2007_rendering == 0`) |
-| `crates/ppu/src/lib.rt:43` | `/// UNPINNED: consoles differ, so this belongs with the power-on parameters` | YES (`MASK_RENDER_DELAY_DOTS`) — SMB switches rendering on mid-frame (`ppu.render_on.visible > 0`) |
-| `crates/ppu/src/lib.rt:50` | `/// UNPINNED: no test here checks the exact dot.` | NO (`V_COPY_DELAY_DOTS`) — SMB never writes `$2006` during rendering (`ppu.w2006_rendering.total == 0`) |
 | `crates/ppu/src/lib.rt:432` | `// UNPINNED: pipeline may delay flag visibility by 1 dot on real 2C02.` | YES (`sprite0_hit` visibility) — SMB polls `$2002` waiting for sprite 0 hit every gameplay frame for the status-bar split |
 | `crates/ppu/src/timing.rt:28` | `/// verified on this pass; PAL and Dendy values are UNPINNED placeholders` | NO — SMB (World) is NTSC |
 | `crates/ppu/src/timing.rt:43` | `// UNPINNED: PAL timing from https://www.nesdev.org/wiki/PPU_frame_timing` | NO — SMB (World) is NTSC |

@@ -187,7 +187,7 @@ class WarmupEdgeTests(unittest.TestCase):
             "w 5 0x12",          # 1st write: fine_x=2, coarse_x=2, w=1
             "w 6 0x20",          # 2nd write: low byte = 0x20 -> t=0x0C20, v=0x0C20, w=0
             "w 3 0x42",          # OAMADDR = 0x42
-            "w 1 0x18",          # enable rendering (takes effect after MASK_RENDER_DELAY_DOTS)
+            "w 1 0x18",          # enable rendering (takes effect within two dots)
             "state",
             "t 260",             # advance past dot 257 of pre-render line -> OAMADDR clears if rendering on
             "state",
