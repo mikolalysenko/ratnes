@@ -353,7 +353,7 @@ VBlank/strobe dot), `ratnes` replays **all 5,788,209 / 5,788,209 records** to co
 | Hardware behaviour | NESdev wiki reference | Status in repository tests |
 |---|---|---|
 | Power-on CPU/PPU dot phase (`PPU:(0,21)` vs BizHawk `82,177` dots) | [PPU power up state](https://www.nesdev.org/wiki/PPU_power_up_state) | **UNPINNED** (not fixed by hardware docs; not yet a `PowerOn` field; `docs/compare-trace.md`) |
-| Exact `read_at` / `write_at` master-clock offsets inside a CPU cycle | [CPU pinout and signals](https://www.nesdev.org/wiki/CPU_pin_out_and_signal_description) | **UNPINNED** (`crates/nes/src/clock.rt:17`) |
+| Exact `read_at` / `write_at` master-clock offsets inside a CPU cycle | [CPU pinout and signals](https://www.nesdev.org/wiki/CPU_pin_out_and_signal_description) | `UNPINNED` when this was written; since pinned for the PPU's registers on NTSC ([pinning.md](pinning.md#the-cpus-cycle-among-the-dots)) |
 | Power-on APU GET/PUT (`odd_cycle`) parity | [APU](https://www.nesdev.org/wiki/APU) | **UNPINNED** (arbitrary on hardware; not yet a `PowerOn` field; `docs/nondeterminism.md`) |
 | `$2002` VBlank flag suppression on scanline 241, dot 0 | [PPU registers](https://www.nesdev.org/wiki/PPU_registers#VBL_flag_timing) | Pinned (`ppu_vbl_nmi/06-suppression.nes`, `vbl_nmi_timing/5.nmi_suppression.nes`, AccuracyCoin `NMI Suppression`) |
 | Odd-frame skipped dot with rendering enabled | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing) | Pinned (`ppu_vbl_nmi/09-even_odd_frames.nes`, `10-even_odd_timing.nes`) |

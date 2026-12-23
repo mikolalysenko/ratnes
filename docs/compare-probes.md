@@ -49,13 +49,13 @@ are byte-for-byte unchanged in ratnes. Three new probes (`p16_smb_sprite0_poll`,
 | `p02_vbl_clear` | `$2002` read around pre-render clear (`261, 1`) | Agree | Moved toward Mesen after #18; AccuracyCoin `$2002 Flag Timing` now passes |
 | `p03_sprite0_hit` | Sprite 0 hit first visible dot (pixel 40, scanline 41) | Agree | AccuracyCoin `$2002 Flag Timing` now passes |
 | `p04_ppumask_on` | Mid-line `$2001` rendering ON near sprite 0 (x=120) | **Differ (large)** | **UNPINNED lead** (see below) |
-| `p04_ppumask_off` | Mid-line `$2001` rendering OFF near sprite 0 (x=120) | **Differ (large)** | **UNPINNED lead** (moved away from Mesen when `MASK_RENDER_DELAY_DOTS` went `5 -> 2`) |
+| `p04_ppumask_off` | Mid-line `$2001` rendering OFF near sprite 0 (x=120) | **Differ (large)** | **UNPINNED lead** (moved away from Mesen when `MASK_RENDER_DELAY_DOTS` went `5 -> 2`, and once more at `i = 15` with the pixel's way read from the chip) |
 | `p05_nmi_enable_delay` | `$2000` NMI enable/disable during VBL & 1-instr delay | Agree | Pinned by `blargg:ppu_vbl_nmi` `04`, `05`, `07`, `08` |
 | `p06_odd_frame` | Odd-frame skipped dot (off, on, dot-338 toggle) | Agree | Pinned by `blargg:ppu_vbl_nmi` `09`, `10` |
 | `p07_frame_irq_inhibit` | `$4015.6` at step 4 with `$4017` inhibit set | Agree (parity flip) | **Settled:** matches AccuracyCoin `Frame Counter IRQ` J–M (passes in ratnes) |
 | `p08_4017_parity` | `$4017` write delay on even vs. odd cycle | Agree (parity flip) | Opposite power-on APU parity; 3 vs. 4 cycles matches `4-jitter` |
-| `p09_scroll_write_at` | `$2005` `fine_x` `0 -> 1` effective dot | Agree | `read_at`/`write_at` remain `UNPINNED` |
-| `p09b_scroll_write_off` | `$2005` `fine_x` `1 -> 0` effective dot | Agree | `read_at`/`write_at` remain `UNPINNED` |
+| `p09_scroll_write_at` | `$2005` `fine_x` `0 -> 1` effective dot | Agree | The 2C02's netlist in all four positions (`tests/test_clock_edges.py`) |
+| `p09b_scroll_write_off` | `$2005` `fine_x` `1 -> 0` effective dot | **Differ** by one of 20 steps | The same. In this position of the clocks a dot ends between M2's rise and the CPU's byte, and sees what was on the bus before |
 | `p10_open_bus` | `$2002` low 5, `$4015` bit 5, unmapped addresses | Agree | Pinned by `ppu_open_bus` & AccuracyCoin `Open Bus` |
 | `p11_controllers` | `$4016`/`$4017` bits 5–7 open bus & strobe | Agree | **Settled:** Mesen `--testrunner` lacked controllers; with `NesController` both return `41, 41` |
 | `p12_nrom_prgram` | `$6000–$7FFF` on iNES 1.0 NROM (byte 8 = 0) | Agree | Shared iNES 1.0 convention, not NROM hardware (issue #23 finding 3) |
@@ -226,12 +226,15 @@ on  2002  ratnes: [5E,5E,5E,5E,5E,5E,5E,5E,5E,5E,5E,5E,5E,5E,5E,5E,5E,5E,5E,5E,5
 on  2002  mesen : [5E,5E,5E,5E,5E,5E,5E,1E,1E,1E,1E,1E,1E,1E,1E,1E,1E,1E,1E,1E,1E,1E,1E,1E]
 
 off 2002  before: [00,40,40,40,40,40,40,40,40,40,40,40,00,00,00,00,40,40,40,40,40,40,40,40]
-off 2002  ratnes: [00,40,40,40,40,40,40,40,40,40,40,40,40,40,40,00,40,40,40,40,40,40,40,40]
+off 2002  then  : [00,40,40,40,40,40,40,40,40,40,40,40,40,40,40,00,40,40,40,40,40,40,40,40]
+off 2002  ratnes: [00,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40,40]
 off 2002  mesen : [00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,40,40,40,40,40,40,40,40]
 ```
 
 **`p04_ppumask_off` moved away from Mesen** (`i = 12..14` flipped `00 -> 40`
-when `MASK_RENDER_DELAY_DOTS` moved from `5` to `2`). See the analysis above.
+when `MASK_RENDER_DELAY_DOTS` moved from `5` to `2`). See the analysis above. With the pixel's way
+through the chip read from the 2C02's netlist (save format 18) `i = 15` followed. The probe is still
+open: no console and no run of the netlist has decided it.
 
 ### 5. `p05_nmi_enable_delay` — `$2000` NMI enable/disable and 1-instruction delay
 
@@ -298,7 +301,7 @@ Docs: <https://www.nesdev.org/wiki/PPU_scrolling>
 ```text
 p09  hit  ratnes: [40,40,40,40,40,40,40,40,40,40,00,00,00,00,00,00,00,00,00,00]
 p09  hit  mesen : [40,40,40,40,40,40,40,40,40,40,00,00,00,00,00,00,00,00,00,00]
-p09b hit  ratnes: [00,00,00,00,00,00,00,00,00,00,40,40,40,40,40,40,40,40,40,40]
+p09b hit  ratnes: [00,00,00,00,00,00,00,00,00,00,00,40,40,40,40,40,40,40,40,40]
 p09b hit  mesen : [00,00,00,00,00,00,00,00,00,00,40,40,40,40,40,40,40,40,40,40]
 ```
 

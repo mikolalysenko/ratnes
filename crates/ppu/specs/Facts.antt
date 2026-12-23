@@ -16,26 +16,29 @@ from Rattle.cart.specs.Cart use
     cart_ppu_write_step
 from Rattle.cart.types use Board, Cart, Dendy, Mirroring, Ntsc, Pal, Region
 from Rattle.ppu.specs.Background use
-    access_lands, at_addr, bg_ale_body, bg_bus_ale, bg_bus_read, bg_fetch_body, bg_fetch_step,
-    bg_idle_ale, bg_names_ale, bg_names_ale_body, bg_raises_ale, bg_read_body, bg_read_under_access,
-    bg_read_under_body, bg_shift, bg_step_access, bg_store_low_address, bg_unused_body,
+    access_lands, at_addr, bg_ale_body, bg_bus_ale, bg_bus_read, bg_fetch_addr, bg_fetch_body,
+    bg_fetch_step, bg_idle_ale, bg_last_dot_body, bg_names_ale, bg_names_ale_body, bg_open_bus,
+    bg_open_bus_body, bg_raises_ale, bg_read_body, bg_read_under_access,
+    bg_read_under_body, bg_shift, bg_starts_early, bg_step_access, bg_store_in_last_dot,
+    bg_store_low_address, bg_unused_body,
     bg_unused_nt_fetch, nt_addr, pt_addr
 from Rattle.ppu.specs.Ppu use
-    dot_only, keeps_board, line_only, ppu_begin_dot, ppu_clear_flags, ppu_emit_pixel, ppu_end_dot,
-    ppu_flush_pixel, ppu_line_body, ppu_nmi, ppu_picture_body, ppu_pre_render_body, ppu_prefetch_body,
+    dot_only, keeps_board, line_only, ppu_begin_dot, ppu_clear_flags, ppu_end_dot,
+    ppu_line_body, ppu_nmi, ppu_open_bus, ppu_picture_body, ppu_pre_render_body, ppu_prefetch_body,
     ppu_reload_v, ppu_sprite_fetch_body, ppu_tick, ppu_tick_blank, ppu_tick_line, ppu_tick_mask,
     ppu_tick_pre_render, ppu_tick_sprite_fetch, ppu_tick_sprite_latch, ppu_tick_visible,
     ppu_visible_body, ppu_visible_d0_body
+from Rattle.ppu.specs.Pixel use pixel_hold, pixel_step, pixel_step_body
 from Rattle.ppu.specs.Registers use
     access_wait, address_step, data_only, decay_steps, in_render_line, loses_second, mask_wait,
     refresh_age_steps, reg_begin_access, reg_begin_body, reg_finish_access, reg_finish_body,
-    reg_inc_v_after_data, reg_read, reg_read_data, reg_read_data_body, reg_read_oam_data,
-    reg_read_status, reg_refresh_latch, reg_store, reg_tick_decay, reg_write, reg_write_addr,
-    reg_write_again, reg_write_data, reg_write_data_body, reg_write_oam_addr, reg_write_oam_data,
-    reg_write_scroll, reg_write_with_bus, some_moment
+    reg_inc_v_after_data, reg_misses_set, reg_read, reg_read_data, reg_read_data_body, reg_read_oam_data,
+    reg_read_status, reg_refresh_latch, reg_reload_again, reg_set_address, reg_seen, reg_shown, reg_store, reg_tick_decay, reg_write, reg_write_addr,
+    reg_write_again, reg_write_data, reg_write_data_body, reg_write_mask, reg_write_oam_addr,
+    reg_write_oam_data, reg_write_scroll, reg_write_with_bus, some_moment, with_column, with_line
 from Rattle.ppu.specs.Sprites use
-    spr_apply_counting_reset, spr_fetch_body, spr_fetch_oam, spr_fetch_step, spr_pattern_body,
-    sprite_pattern_addr
+    spr_apply_counting_reset, spr_fetch_body, spr_fetch_oam, spr_fetch_step, spr_pattern_addr,
+    spr_pattern_body
 from Rattle.ppu.specs.Theorems use
     NmiCondition, PpuNmiSemantics, PpuReadKeepsBoard, PpuTickKeepsBoard, PpuTickStep, PpuWriteKeepsBoard,
     ReadStatusClears, ReadStatusClearsNmi, RegReadKeepsBeam, RegReadKeepsNmiFalse, RegReadKeepsVblankFalse,
@@ -142,17 +145,17 @@ read-status-keeps :
   {A : Type 0} (f : Ppu → A) →
   ((q : Ppu) (x : ℕ) (a : List ℕ) (vb w sv sn : Bool) →
     f (record q { io_latch = x; latch_age = a; vblank = vb; w = w; suppress_vbl = sv; suppress_nmi = sn }) ≡ f q) →
-  (p : Ppu) → f (reg_read_status p).0 ≡ f p
-read-status-keeps f h p =
+  (p : Ppu) (moment : Moment) → f (reg_read_status p moment).0 ≡ f p
+read-status-keeps f h p moment =
   let t = region_timing p.region in
   let window = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
-  let at1 = window && eqb p.dot 1 in
+  let at1 = window && reg_misses_set p moment in
   let at23 = window && (eqb p.dot 2 || eqb p.dot 3) in
   let p1 = cond at1
     (record p { suppress_vbl = true; suppress_nmi = true })
     (cond at23 (record p { suppress_nmi = true }) p) in
   latch-keeps f (λ q x a. h q x a q.vblank q.w q.suppress_vbl q.suppress_nmi)
-    (record p1 { vblank = false; w = false }) (reg_read_status p).1 224
+    (record p1 { vblank = false; w = false }) (reg_read_status p moment).1 224
   ∙ h p1 p1.io_latch p1.latch_age false false p1.suppress_vbl p1.suppress_nmi
   ∙ cond-eq at1 _ _ f (f p)
       (h p p.io_latch p.latch_age p.vblank p.w true true)
@@ -168,9 +171,9 @@ read-keeps {A = A} f h hd p reg moment c =
   let r = bit_and reg 7 in
   let F : (Ppu × Cart × ℕ) → A = λ q. f q.0 in
   cond-eq (eqb r 2) _ _ F (f p)
-    (read-status-keeps f h p)
+    (read-status-keeps f h p moment)
     (cond-eq (eqb r 4 && p.memories_readable) _ _ F (f p)
-      (latch-keeps f (λ q x a. h q x a q.vblank q.w q.suppress_vbl q.suppress_nmi) p (reg_read_oam_data p moment).1 255)
+      (latch-keeps f (λ q x a. h q x a q.vblank q.w q.suppress_vbl q.suppress_nmi) p (reg_read_oam_data p).1 255)
       (cond-eq (eqb r 7) _ _ F (f p)
         (hd p (reg_read_data_body p moment c).0)
         refl))
@@ -197,24 +200,24 @@ reg_read_keeps_beam p reg moment c =
 
 -- The flags that a read of `$2002` changes.
 status-flags :
-  (p : Ppu) →
-  let q = (reg_read_status p).0 in
+  (p : Ppu) (moment : Moment) →
+  let q = (reg_read_status p moment).0 in
   let t = region_timing p.region in
   let window = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
   (q.vblank ≡ false) × (q.w ≡ false)
-    × (q.suppress_nmi ≡ cond (window && eqb p.dot 1) true
+    × (q.suppress_nmi ≡ cond (window && reg_misses_set p moment) true
         (cond (window && (eqb p.dot 2 || eqb p.dot 3)) true p.suppress_nmi))
-    × (q.suppress_vbl ≡ cond (window && eqb p.dot 1) true p.suppress_vbl)
-status-flags p =
+    × (q.suppress_vbl ≡ cond (window && reg_misses_set p moment) true p.suppress_vbl)
+status-flags p moment =
   let t = region_timing p.region in
   let window = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
-  let at1 = window && eqb p.dot 1 in
+  let at1 = window && reg_misses_set p moment in
   let at23 = window && (eqb p.dot 2 || eqb p.dot 3) in
   let p1 = cond at1
     (record p { suppress_vbl = true; suppress_nmi = true })
     (cond at23 (record p { suppress_nmi = true }) p) in
   let p2 = record p1 { vblank = false; w = false } in
-  let status = (reg_read_status p).1 in
+  let status = (reg_read_status p moment).1 in
   (latch-keeps (λ q. q.vblank) (λ _ _ _. refl) p2 status 224,
    latch-keeps (λ q. q.w) (λ _ _ _. refl) p2 status 224,
    latch-keeps (λ q. q.suppress_nmi) (λ _ _ _. refl) p2 status 224
@@ -248,11 +251,11 @@ read-others-keep :
   ((q : Ppu) (x : ℕ) (a : List ℕ) → f (record q { io_latch = x; latch_age = a }) ≡ f q) →
   ((q r : Ppu) → f (data_only q r) ≡ f q) →
   (p : Ppu) (r : ℕ) (moment : Moment) (c : Cart) →
-  f (cond (eqb r 4 && p.memories_readable) (let res = reg_read_oam_data p moment in (res.0, c, res.1))
+  f (cond (eqb r 4 && p.memories_readable) (let res = reg_read_oam_data p in (res.0, c, res.1))
       (cond (eqb r 7) (reg_read_data p moment c) (p, c, p.io_latch))).0 ≡ f p
 read-others-keep {A = A} f h hd p r moment c =
   let F : (Ppu × Cart × ℕ) → A = λ q. f q.0 in
-  cond-eq (eqb r 4 && p.memories_readable) _ _ F (f p) (latch-keeps f h p (reg_read_oam_data p moment).1 255)
+  cond-eq (eqb r 4 && p.memories_readable) _ _ F (f p) (latch-keeps f h p (reg_read_oam_data p).1 255)
     (cond-eq (eqb r 7) _ _ F (f p) (hd p (reg_read_data_body p moment c).0) refl)
 
 read-nmi-fields :
@@ -263,23 +266,23 @@ read-nmi-fields :
   let is_status = eqb (bit_and reg 7) 2 in
   (q.ctrl ≡ p.ctrl)
     × (q.vblank ≡ cond is_status false p.vblank)
-    × (q.suppress_nmi ≡ cond (is_status && win && (eqb p.dot 1 || eqb p.dot 2 || eqb p.dot 3)) true p.suppress_nmi)
-    × (q.suppress_vbl ≡ cond (is_status && win && eqb p.dot 1) true p.suppress_vbl)
+    × (q.suppress_nmi ≡ cond (is_status && win && (reg_misses_set p moment || eqb p.dot 2 || eqb p.dot 3)) true p.suppress_nmi)
+    × (q.suppress_vbl ≡ cond (is_status && win && reg_misses_set p moment) true p.suppress_vbl)
 read-nmi-fields p reg moment c =
   let r = bit_and reg 7 in
   let t = region_timing p.region in
   let win = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
-  let val = (reg_read_oam_data p moment).1 in
-  let hs = status-flags p in
+  let val = (reg_read_oam_data p).1 in
+  let hs = status-flags p moment in
   (read-keeps (λ q. q.ctrl) (λ _ _ _ _ _ _ _. refl) (λ _ _. refl) p reg moment c,
    cond-map (eqb r 2) _ _ (λ (q : Ppu × Cart × ℕ). q.0.vblank) false p.vblank hs.0
      (read-others-keep (λ q. q.vblank) (λ _ _ _. refl) (λ _ _. refl) p r moment c),
    cond-map (eqb r 2) _ _ (λ (q : Ppu × Cart × ℕ). q.0.suppress_nmi) _ p.suppress_nmi hs.2
      (read-others-keep (λ q. q.suppress_nmi) (λ _ _ _. refl) (λ _ _. refl) p r moment c)
-   ∙ suppress-shape (eqb r 2) win (eqb p.dot 1) (eqb p.dot 2) (eqb p.dot 3) p.suppress_nmi,
+   ∙ suppress-shape (eqb r 2) win (reg_misses_set p moment) (eqb p.dot 2) (eqb p.dot 3) p.suppress_nmi,
    cond-map (eqb r 2) _ _ (λ (q : Ppu × Cart × ℕ). q.0.suppress_vbl) _ p.suppress_vbl hs.3
      (read-others-keep (λ q. q.suppress_vbl) (λ _ _ _. refl) (λ _ _. refl) p r moment c)
-   ∙ suppress-shape1 (eqb r 2) win (eqb p.dot 1) p.suppress_vbl)
+   ∙ suppress-shape1 (eqb r 2) win (reg_misses_set p moment) p.suppress_vbl)
 
 -- ---- Register writes ----
 
@@ -296,45 +299,81 @@ write_only p q = record (data_only p q) {
   oam = q.oam;
   oam_addr = q.oam_addr;
   spr = q.spr;
+  pixel = q.pixel;
+  out_wait = q.out_wait;
 }
+
+write-mask-keeps :
+  {A : Type 0} (f : Ppu → A) → ((q r : Ppu) → f (write_only q r) ≡ f q) →
+  (p : Ppu) (byte prev_bus : ℕ) (moment : Moment) → f (reg_write_mask p byte prev_bus moment) ≡ f p
+write-mask-keeps f h p byte prev_bus moment =
+  let want = not (eqb (bit_and byte 24) 0) in
+  let switches = cond want (not p.rendering_active) p.rendering_active || ltb 0 p.mask_delay in
+  cond-eq p.warming_up _ _ f (f p) refl
+    (h p (record p {
+       mask = byte;
+       pixel = record p.pixel { mask = reg_shown byte prev_bus moment };
+       out_wait = mask_wait moment;
+       bg = record p.bg { early = ltb moment.middles moment.starts };
+       spr = record p.spr { row_turns = p.spr.addr_copies && moment.row_turns };
+       mask_next_active = cond switches want p.mask_next_active;
+       mask_delay = cond switches (mask_wait moment) p.mask_delay;
+     }))
+
+write-scroll-keeps :
+  {A : Type 0} (f : Ppu → A) → ((q r : Ppu) → f (write_only q r) ≡ f q) →
+  (p : Ppu) (byte prev_bus : ℕ) (moment : Moment) → f (reg_write_scroll p byte prev_bus moment) ≡ f p
+write-scroll-keeps f h p byte prev_bus moment =
+  let first = reg_seen byte prev_bus moment in
+  let t1 = cond p.w (with_line p.t first) (with_column p.t first) in
+  cond-eq p.warming_up _ _ f (f p) refl
+    (h p (record p {
+       t = cond p.w (with_line t1 byte) (with_column t1 byte);
+       v = (reg_reload_again (record p { t = t1 })).v;
+       fine_x = cond p.w p.fine_x (bit_and byte 7);
+       pixel = record p.pixel { fine_x = cond p.w p.pixel.fine_x (bit_and first 7) };
+       w = not p.w;
+     }))
+
+write-addr-keeps :
+  {A : Type 0} (f : Ppu → A) → ((q r : Ppu) → f (write_only q r) ≡ f q) →
+  (p : Ppu) (byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
+  f (reg_write_addr p byte prev_bus moment c).0 ≡ f p
+write-addr-keeps {A = A} f h p byte prev_bus moment c =
+  let F : (Ppu × Cart) → A = λ q. f q.0 in
+  let first = reg_seen byte prev_bus moment in
+  let high = bit_or (bit_and p.t 255) ((bit_and first 63 * 256) % 65536) in
+  let low = bit_or (bit_and p.t 65280) first in
+  let p1 = record p {
+    t = bit_or (bit_and low 65280) byte;
+    v = (reg_reload_again (record p { t = low })).v;
+    w = false;
+  } in
+  cond-eq p.warming_up _ _ F (f p) refl
+    (cond-eq (not p.w) _ _ F (f p)
+      (h p (record p {
+         t = bit_or (bit_and high 255) ((bit_and byte 63 * 256) % 65536);
+         v = (reg_reload_again (record p { t = high })).v;
+         w = true;
+       }))
+      (cond-eq (in_render_line p && p.rendering_active) _ _ F (f p)
+        (h p (record p1 { v_copy_delay = moment.starts + 1 }))
+        (h p (reg_set_address p1 moment c).0)))
 
 write-others-keep :
   {A : Type 0} (f : Ppu → A) → ((q r : Ppu) → f (write_only q r) ≡ f q) →
   (p : Ppu) (r byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
-  let want = not (eqb (bit_and byte 24) 0) in
-  let p2 = record p { mask = byte } in
-  let differs = cond want (not p2.rendering_active) p2.rendering_active in
-  f (cond (eqb r 1)
-      (cond p.warming_up
-        (p, c)
-        (cond (differs || ltb 0 p2.mask_delay)
-          (record p2 {
-             mask_next_active = want;
-             mask_delay = mask_wait moment;
-             bg = record p2.bg { early = ltb moment.middles moment.starts };
-           }, c)
-          (p2, c)))
+  f (cond (eqb r 1) (reg_write_mask p byte prev_bus moment, c)
       (cond (eqb r 3) (reg_write_oam_addr p byte prev_bus moment, c)
       (cond (eqb r 4) (reg_write_oam_data p byte, c)
-      (cond (eqb r 5) (reg_write_scroll p byte, c)
-      (cond (eqb r 6) (reg_write_addr p byte moment c)
+      (cond (eqb r 5) (reg_write_scroll p byte prev_bus moment, c)
+      (cond (eqb r 6) (reg_write_addr p byte prev_bus moment c)
       (cond (eqb r 7) (reg_write_data p byte moment c) (p, c))))))).0 ≡ f p
 write-others-keep {A = A} f h p r byte prev_bus moment c =
   let F : (Ppu × Cart) → A = λ q. f q.0 in
-  let want = not (eqb (bit_and byte 24) 0) in
-  let p2 = record p { mask = byte } in
-  let differs = cond want (not p2.rendering_active) p2.rendering_active in
   let t = region_timing p.region in
   let refresh = t.forced_oam_refresh && leb 265 p.scanline && leb p.scanline 310 in
-  cond-eq (eqb r 1) _ _ F (f p)
-    (cond-eq p.warming_up _ _ F (f p) refl
-      (cond-eq (differs || ltb 0 p2.mask_delay) _ _ F (f p)
-        (h p (record p2 {
-           mask_next_active = want;
-           mask_delay = mask_wait moment;
-           bg = record p2.bg { early = ltb moment.middles moment.starts };
-         }))
-        (h p p2)))
+  cond-eq (eqb r 1) _ _ F (f p) (write-mask-keeps f h p byte prev_bus moment)
     (cond-eq (eqb r 3) _ _ F (f p)
       (h p (reg_write_oam_addr p byte prev_bus moment))
     (cond-eq (eqb r 4) _ _ F (f p)
@@ -344,28 +383,8 @@ write-others-keep {A = A} f h p r byte prev_bus moment c =
            oam = set p.oam p.oam_addr (cond (eqb (bit_and p.oam_addr 3) 2) (bit_and byte 227) byte);
            oam_addr = (p.oam_addr + 1) % 256;
          })))
-    (cond-eq (eqb r 5) _ _ F (f p)
-      (cond-eq p.warming_up _ _ f (f p) refl
-        (cond-eq (not p.w) _ _ f (f p)
-          (h p (record p {
-             t = bit_or (bit_and p.t 65504) (byte / 8);
-             fine_x = bit_and byte 7;
-             w = true;
-           }))
-          (h p (record p {
-             t = bit_or
-               (bit_or (bit_and p.t 35871) ((bit_and byte 7 * 4096) % 65536))
-               ((bit_and byte 248 * 4) % 65536);
-             w = false;
-           }))))
-    (cond-eq (eqb r 6) _ _ F (f p)
-      (let t1 = bit_or (bit_and p.t 65280) byte in
-       cond-eq p.warming_up _ _ F (f p) refl
-        (cond-eq (not p.w) _ _ F (f p)
-          (h p (record p { t = bit_or (bit_and p.t 255) ((bit_and byte 63 * 256) % 65536); w = true }))
-          (cond-eq (in_render_line p && p.rendering_active) _ _ F (f p)
-            (h p (record p { t = t1; v_copy_delay = moment.starts + 1; w = false }))
-            (h p (record p { t = t1; v = t1; v_copy_delay = 0; w = false })))))
+    (cond-eq (eqb r 5) _ _ F (f p) (write-scroll-keeps f h p byte prev_bus moment)
+    (cond-eq (eqb r 6) _ _ F (f p) (write-addr-keeps f h p byte prev_bus moment c)
     (cond-eq (eqb r 7) _ _ F (f p)
       (h p (reg_write_data p byte moment c).0)
       refl)))))
@@ -378,15 +397,15 @@ write-latch f h p byte =
 
 write-keeps :
   {A : Type 0} (f : Ppu → A) → ((q r : Ppu) → f (write_only q r) ≡ f q) →
-  ((q : Ppu) (b t v : ℕ) → f (record q { ctrl = b; t = t; v = v }) ≡ f q) →
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
-  f (reg_write_with_bus p reg byte prev_bus early_dot moment c).0 ≡ f p
-write-keeps {A = A} f h hc p reg byte prev_bus early_dot moment c =
+  ((q : Ppu) (b w t v : ℕ) → f (record q { ctrl = b; out_wait = w; t = t; v = v }) ≡ f q) →
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
+  f (reg_write_with_bus p reg byte prev_bus moment c).0 ≡ f p
+write-keeps {A = A} f h hc p reg byte prev_bus moment c =
   let p1 = reg_refresh_latch p byte 255 in
   let r = bit_and reg 7 in
   let F : (Ppu × Cart) → A = λ q. f q.0 in
   cond-eq (eqb r 0) _ _ F (f p1)
-    (cond-eq p1.warming_up _ _ F (f p1) refl (hc p1 byte _ _))
+    (cond-eq p1.warming_up _ _ f (f p1) refl (hc p1 byte _ _ _))
     (write-others-keep f h p1 r byte prev_bus moment c)
   ∙ write-latch f h p byte
 
@@ -396,82 +415,82 @@ ctrl-shape true true _ _ = refl
 ctrl-shape true false _ _ = refl
 
 pub reg_write_with_bus_nmi_fields :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
-  let q = (reg_write_with_bus p reg byte prev_bus early_dot moment c).0 in
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
+  let q = (reg_write_with_bus p reg byte prev_bus moment c).0 in
   (q.vblank ≡ p.vblank)
     × (q.suppress_nmi ≡ p.suppress_nmi)
     × (q.suppress_vbl ≡ p.suppress_vbl)
     × (q.ctrl ≡ cond (eqb (bit_and reg 7) 0 && not p.warming_up) byte p.ctrl)
-reg_write_with_bus_nmi_fields p reg byte prev_bus early_dot moment c =
+reg_write_with_bus_nmi_fields p reg byte prev_bus moment c =
   let p1 = reg_refresh_latch p byte 255 in
   let r = bit_and reg 7 in
   let F : (Ppu × Cart) → ℕ = λ q. q.0.ctrl in
   let hw : p1.warming_up ≡ p.warming_up = write-latch (λ q. q.warming_up) (λ _ _. refl) p byte in
   let hc : p1.ctrl ≡ p.ctrl = write-latch (λ q. q.ctrl) (λ _ _. refl) p byte in
-  (write-keeps (λ q. q.vblank) (λ _ _. refl) (λ _ _ _ _. refl) p reg byte prev_bus early_dot moment c,
-   write-keeps (λ q. q.suppress_nmi) (λ _ _. refl) (λ _ _ _ _. refl) p reg byte prev_bus early_dot moment c,
-   write-keeps (λ q. q.suppress_vbl) (λ _ _. refl) (λ _ _ _ _. refl) p reg byte prev_bus early_dot moment c,
+  (write-keeps (λ q. q.vblank) (λ _ _. refl) (λ _ _ _ _ _. refl) p reg byte prev_bus moment c,
+   write-keeps (λ q. q.suppress_nmi) (λ _ _. refl) (λ _ _ _ _ _. refl) p reg byte prev_bus moment c,
+   write-keeps (λ q. q.suppress_vbl) (λ _ _. refl) (λ _ _ _ _ _. refl) p reg byte prev_bus moment c,
    cond-map (eqb r 0) _ _ F (cond p1.warming_up p1.ctrl byte) p1.ctrl
-     (cond-map p1.warming_up _ _ F p1.ctrl byte refl refl)
+     (cond-map p1.warming_up _ _ (λ (q : Ppu). q.ctrl) p1.ctrl byte refl refl)
      (write-others-keep (λ q. q.ctrl) (λ _ _. refl) p1 r byte prev_bus moment c)
    ∙ (λ i. cond (eqb r 0) (cond (hw i) (hc i) byte) (hc i))
    ∙ ctrl-shape (eqb r 0) p.warming_up byte p.ctrl)
 
 pub reg_write_with_bus_keeps_frame :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
-  (reg_write_with_bus p reg byte prev_bus early_dot moment c).0.frame ≡ p.frame
-reg_write_with_bus_keeps_frame = write-keeps (λ q. q.frame) (λ _ _. refl) (λ _ _ _ _. refl)
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
+  (reg_write_with_bus p reg byte prev_bus moment c).0.frame ≡ p.frame
+reg_write_with_bus_keeps_frame = write-keeps (λ q. q.frame) (λ _ _. refl) (λ _ _ _ _ _. refl)
 
 pub reg_write_keeps_frame :
   (p : Ppu) (reg byte : ℕ) (c : Cart) → (reg_write p reg byte c).0.frame ≡ p.frame
-reg_write_keeps_frame p reg byte c = reg_write_with_bus_keeps_frame p reg byte byte false some_moment c
+reg_write_keeps_frame p reg byte c = reg_write_with_bus_keeps_frame p reg byte byte some_moment c
 
 pub reg_write_with_bus_keeps_region :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
-  (reg_write_with_bus p reg byte prev_bus early_dot moment c).0.region ≡ p.region
-reg_write_with_bus_keeps_region = write-keeps (λ q. q.region) (λ _ _. refl) (λ _ _ _ _. refl)
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
+  (reg_write_with_bus p reg byte prev_bus moment c).0.region ≡ p.region
+reg_write_with_bus_keeps_region = write-keeps (λ q. q.region) (λ _ _. refl) (λ _ _ _ _ _. refl)
 
 pub reg_write_keeps_region :
   (p : Ppu) (reg byte : ℕ) (c : Cart) → (reg_write p reg byte c).0.region ≡ p.region
-reg_write_keeps_region p reg byte c = reg_write_with_bus_keeps_region p reg byte byte false some_moment c
+reg_write_keeps_region p reg byte c = reg_write_with_bus_keeps_region p reg byte byte some_moment c
 
 pub reg_write_with_bus_keeps_frame_and_region :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
-  let q = (reg_write_with_bus p reg byte prev_bus early_dot moment c).0 in
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
+  let q = (reg_write_with_bus p reg byte prev_bus moment c).0 in
   (q.frame ≡ p.frame) × (q.region ≡ p.region)
-reg_write_with_bus_keeps_frame_and_region p reg byte prev_bus early_dot moment c =
-  (reg_write_with_bus_keeps_frame p reg byte prev_bus early_dot moment c,
-   reg_write_with_bus_keeps_region p reg byte prev_bus early_dot moment c)
+reg_write_with_bus_keeps_frame_and_region p reg byte prev_bus moment c =
+  (reg_write_with_bus_keeps_frame p reg byte prev_bus moment c,
+   reg_write_with_bus_keeps_region p reg byte prev_bus moment c)
 
 pub reg_write_keeps_frame_and_region :
   (p : Ppu) (reg byte : ℕ) (c : Cart) →
   ((reg_write p reg byte c).0.frame ≡ p.frame) × ((reg_write p reg byte c).0.region ≡ p.region)
 reg_write_keeps_frame_and_region p reg byte c =
-  reg_write_with_bus_keeps_frame_and_region p reg byte byte false some_moment c
+  reg_write_with_bus_keeps_frame_and_region p reg byte byte some_moment c
 
 pub reg_write_with_bus_keeps_warming :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
-  (reg_write_with_bus p reg byte prev_bus early_dot moment c).0.warming_up ≡ p.warming_up
-reg_write_with_bus_keeps_warming = write-keeps (λ q. q.warming_up) (λ _ _. refl) (λ _ _ _ _. refl)
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
+  (reg_write_with_bus p reg byte prev_bus moment c).0.warming_up ≡ p.warming_up
+reg_write_with_bus_keeps_warming = write-keeps (λ q. q.warming_up) (λ _ _. refl) (λ _ _ _ _ _. refl)
 
 pub reg_write_keeps_warming :
   (p : Ppu) (reg byte : ℕ) (c : Cart) → (reg_write p reg byte c).0.warming_up ≡ p.warming_up
-reg_write_keeps_warming p reg byte c = reg_write_with_bus_keeps_warming p reg byte byte false some_moment c
+reg_write_keeps_warming p reg byte c = reg_write_with_bus_keeps_warming p reg byte byte some_moment c
 
 pub reg_write_with_bus_keeps_beam :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
-  let q = (reg_write_with_bus p reg byte prev_bus early_dot moment c).0 in
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
+  let q = (reg_write_with_bus p reg byte prev_bus moment c).0 in
   (q.region ≡ p.region) × (q.scanline ≡ p.scanline) × (q.dot ≡ p.dot)
     × (q.odd_frame ≡ p.odd_frame) × (q.vblanks ≡ p.vblanks)
-reg_write_with_bus_keeps_beam p reg byte prev_bus early_dot moment c =
-  (reg_write_with_bus_keeps_region p reg byte prev_bus early_dot moment c,
-   write-keeps (λ q. q.scanline) (λ _ _. refl) (λ _ _ _ _. refl) p reg byte prev_bus early_dot moment c,
-   write-keeps (λ q. q.dot) (λ _ _. refl) (λ _ _ _ _. refl) p reg byte prev_bus early_dot moment c,
-   write-keeps (λ q. q.odd_frame) (λ _ _. refl) (λ _ _ _ _. refl) p reg byte prev_bus early_dot moment c,
-   write-keeps (λ q. q.vblanks) (λ _ _. refl) (λ _ _ _ _. refl) p reg byte prev_bus early_dot moment c)
+reg_write_with_bus_keeps_beam p reg byte prev_bus moment c =
+  (reg_write_with_bus_keeps_region p reg byte prev_bus moment c,
+   write-keeps (λ q. q.scanline) (λ _ _. refl) (λ _ _ _ _ _. refl) p reg byte prev_bus moment c,
+   write-keeps (λ q. q.dot) (λ _ _. refl) (λ _ _ _ _ _. refl) p reg byte prev_bus moment c,
+   write-keeps (λ q. q.odd_frame) (λ _ _. refl) (λ _ _ _ _ _. refl) p reg byte prev_bus moment c,
+   write-keeps (λ q. q.vblanks) (λ _ _. refl) (λ _ _ _ _ _. refl) p reg byte prev_bus moment c)
 
 pub reg_write_keeps_beam : RegWriteKeepsBeam
-reg_write_keeps_beam p reg byte c = reg_write_with_bus_keeps_beam p reg byte byte false some_moment c
+reg_write_keeps_beam p reg byte c = reg_write_with_bus_keeps_beam p reg byte byte some_moment c
 
 -- ---- VBlank and NMI under register accesses ----
 
@@ -481,23 +500,23 @@ reg_read_keeps_vblank_false p reg moment c hv =
   (read-nmi-fields p reg moment c).1 ∙ cond-eq (eqb (bit_and reg 7) 2) _ _ (λ (b : Bool). b) false refl hv
 
 pub reg_write_with_bus_keeps_vblank_false :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
-  p.vblank ≡ false → (reg_write_with_bus p reg byte prev_bus early_dot moment c).0.vblank ≡ false
-reg_write_with_bus_keeps_vblank_false p reg byte prev_bus early_dot moment c hv =
-  (reg_write_with_bus_nmi_fields p reg byte prev_bus early_dot moment c).0 ∙ hv
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
+  p.vblank ≡ false → (reg_write_with_bus p reg byte prev_bus moment c).0.vblank ≡ false
+reg_write_with_bus_keeps_vblank_false p reg byte prev_bus moment c hv =
+  (reg_write_with_bus_nmi_fields p reg byte prev_bus moment c).0 ∙ hv
 
 pub reg_write_keeps_vblank_false : RegWriteKeepsVblankFalse
 reg_write_keeps_vblank_false p reg byte c hv =
-  reg_write_with_bus_keeps_vblank_false p reg byte byte false some_moment c hv
+  reg_write_with_bus_keeps_vblank_false p reg byte byte some_moment c hv
 
 pub nmi_condition : NmiCondition
 nmi_condition ppu h = grind
 
 pub read_status_clears_nmi : ReadStatusClearsNmi
-read_status_clears_nmi p = grind only ((status-flags p).0)
+read_status_clears_nmi p moment = grind only ((status-flags p moment).0)
 
 pub read_status_clears : ReadStatusClears
-read_status_clears p = ((status-flags p).0, (status-flags p).1)
+read_status_clears p moment = ((status-flags p moment).0, (status-flags p moment).1)
 
 pub reg_read_keeps_nmi_false : RegReadKeepsNmiFalse
 reg_read_keeps_nmi_false p reg moment c hf =
@@ -506,7 +525,7 @@ reg_read_keeps_nmi_false p reg moment c hf =
   let win = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
   let q = (reg_read p reg moment c).0 in
   let is_status = eqb (bit_and reg 7) 2 in
-  let late = is_status && win && (eqb p.dot 1 || eqb p.dot 2 || eqb p.dot 3) in
+  let late = is_status && win && (reg_misses_set p moment || eqb p.dot 2 || eqb p.dot 3) in
   let hv : q.vblank ≡ cond is_status false p.vblank = h.1 in
   let hs : q.suppress_nmi ≡ cond late true p.suppress_nmi = h.2 in
   let hc : q.ctrl ≡ p.ctrl = h.0 in
@@ -522,14 +541,14 @@ reg_read_keeps_nmi_false p reg moment c hf =
     read-off false true true true _ _ = refl
 
 pub reg_write_with_bus_nmi_rise_only_ctrl :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
   ppu_nmi p ≡ false →
-  ppu_nmi (reg_write_with_bus p reg byte prev_bus early_dot moment c).0 ≡ true →
+  ppu_nmi (reg_write_with_bus p reg byte prev_bus moment c).0 ≡ true →
   (bit_and reg 7 ≡ 0) × (p.warming_up ≡ false) × (bit_and byte 128 ≢ 0)
     × (p.vblank ≡ true) × (p.suppress_nmi ≡ false)
-reg_write_with_bus_nmi_rise_only_ctrl p reg byte prev_bus early_dot moment c hf ht =
-  let q = (reg_write_with_bus p reg byte prev_bus early_dot moment c).0 in
-  let h = reg_write_with_bus_nmi_fields p reg byte prev_bus early_dot moment c in
+reg_write_with_bus_nmi_rise_only_ctrl p reg byte prev_bus moment c hf ht =
+  let q = (reg_write_with_bus p reg byte prev_bus moment c).0 in
+  let h = reg_write_with_bus_nmi_fields p reg byte prev_bus moment c in
   let hn = nmi_condition q ht in
   let hv : p.vblank ≡ true = sym h.0 ∙ hn.0 in
   let hs : p.suppress_nmi ≡ false = sym h.1 ∙ hn.2 in
@@ -545,15 +564,15 @@ reg_write_with_bus_nmi_rise_only_ctrl p reg byte prev_bus early_dot moment c hf 
 
 pub reg_write_nmi_rise_only_ctrl : RegWriteNmiRiseOnlyCtrl
 reg_write_nmi_rise_only_ctrl p reg byte c hf ht =
-  reg_write_with_bus_nmi_rise_only_ctrl p reg byte byte false some_moment c hf ht
+  reg_write_with_bus_nmi_rise_only_ctrl p reg byte byte some_moment c hf ht
 
 pub reg_write_with_bus_nmi_rise_only_ctrl_enable :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
   ppu_nmi p ≡ false →
-  ppu_nmi (reg_write_with_bus p reg byte prev_bus early_dot moment c).0 ≡ true →
+  ppu_nmi (reg_write_with_bus p reg byte prev_bus moment c).0 ≡ true →
   (bit_and reg 7 ≡ 0) × (p.warming_up ≡ false) × (bit_and byte 128 ≢ 0)
-reg_write_with_bus_nmi_rise_only_ctrl_enable p reg byte prev_bus early_dot moment c hf ht =
-  let h = reg_write_with_bus_nmi_rise_only_ctrl p reg byte prev_bus early_dot moment c hf ht in
+reg_write_with_bus_nmi_rise_only_ctrl_enable p reg byte prev_bus moment c hf ht =
+  let h = reg_write_with_bus_nmi_rise_only_ctrl p reg byte prev_bus moment c hf ht in
   (h.0, h.1, h.2)
 
 pub reg_write_nmi_rise_only_ctrl_enable :
@@ -562,23 +581,23 @@ pub reg_write_nmi_rise_only_ctrl_enable :
   ppu_nmi (reg_write p reg byte c).0 ≡ true →
   (bit_and reg 7 ≡ 0) × (p.warming_up ≡ false) × (bit_and byte 128 ≢ 0)
 reg_write_nmi_rise_only_ctrl_enable p reg byte c hf ht =
-  reg_write_with_bus_nmi_rise_only_ctrl_enable p reg byte byte false some_moment c hf ht
+  reg_write_with_bus_nmi_rise_only_ctrl_enable p reg byte byte some_moment c hf ht
 
 pub write_ctrl_clear_bit7_clears_nmi : WriteCtrlClearBit7ClearsNmi
 write_ctrl_clear_bit7_clears_nmi p reg byte c hr hw hb =
-  let h = reg_write_with_bus_nmi_fields p reg byte byte false some_moment c in
+  let h = reg_write_with_bus_nmi_fields p reg byte byte some_moment c in
   let hc : (reg_write p reg byte c).0.ctrl ≡ byte = h.3 ∙ grind only (hr, hw) in
   grind only (hc, hb)
 
 -- (d) After a write to `$2000`, `ctrl` holds the written byte, or the write is
 --     ignored and then only because the PPU is warming up.
 pub reg_write_with_bus_ctrl_or_warmup :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
   bit_and reg 7 ≡ 0 →
-  (((reg_write_with_bus p reg byte prev_bus early_dot moment c).0.ctrl ≡ byte) × (p.warming_up ≡ false))
-    ⊎ (((reg_write_with_bus p reg byte prev_bus early_dot moment c).0.ctrl ≡ p.ctrl) × (p.warming_up ≡ true))
-reg_write_with_bus_ctrl_or_warmup p reg byte prev_bus early_dot moment c hr =
-  let h = (reg_write_with_bus_nmi_fields p reg byte prev_bus early_dot moment c).3 in
+  (((reg_write_with_bus p reg byte prev_bus moment c).0.ctrl ≡ byte) × (p.warming_up ≡ false))
+    ⊎ (((reg_write_with_bus p reg byte prev_bus moment c).0.ctrl ≡ p.ctrl) × (p.warming_up ≡ true))
+reg_write_with_bus_ctrl_or_warmup p reg byte prev_bus moment c hr =
+  let h = (reg_write_with_bus_nmi_fields p reg byte prev_bus moment c).3 in
   elim-bool p.warming_up
     (λ ew. inr (h ∙ grind only (hr, ew), ew))
     (λ ew. inl (h ∙ grind only (hr, ew), ew))
@@ -589,11 +608,11 @@ pub reg_write_ctrl_or_warmup :
   (((reg_write p reg byte c).0.ctrl ≡ byte) × (p.warming_up ≡ false))
     ⊎ (((reg_write p reg byte c).0.ctrl ≡ p.ctrl) × (p.warming_up ≡ true))
 reg_write_ctrl_or_warmup p reg byte c hr =
-  reg_write_with_bus_ctrl_or_warmup p reg byte byte false some_moment c hr
+  reg_write_with_bus_ctrl_or_warmup p reg byte byte some_moment c hr
 
 pub write_warmup_keeps_ctrl_and_nmi : WriteWarmupKeepsCtrlAndNmi
 write_warmup_keeps_ctrl_and_nmi p reg byte c hw =
-  let h = reg_write_with_bus_nmi_fields p reg byte byte false some_moment c in
+  let h = reg_write_with_bus_nmi_fields p reg byte byte some_moment c in
   let hc : (reg_write p reg byte c).0.ctrl ≡ p.ctrl = h.3 ∙ grind only (hw) in
   (hc, h.0, h.1, h.2,
    λ i. ((h.0 i && not (eqb (bit_and (hc i) 128) 0)) && not (h.1 i)))
@@ -738,7 +757,7 @@ tick-flags p c vid =
   let pre = eqb line t.pre_render_line in
   let starts = eqb line t.vblank_start_line && first in
   let r = ppu_tick_line p0 line p.dot t c vid in
-  let m = ppu_tick_mask (ppu_end_dot r.0 p.dot (eqb p.v_copy_delay 1) p.oam_addr) r.1 in
+  let m = ppu_tick_mask (ppu_end_dot r.0 p.oam_addr) r.1 in
   let h = line-flags p0 line p.dot t c vid in
   let hv : p0.vblank ≡ p.vblank = decay-keeps (λ q. q.vblank) (λ _ _ _. refl) p in
   let hn : p0.suppress_nmi ≡ p.suppress_nmi = decay-keeps (λ q. q.suppress_nmi) (λ _ _ _. refl) p in
@@ -883,7 +902,7 @@ pub ppu_tick_keeps_region :
 ppu_tick_keeps_region p c vid =
   let t = region_timing p.region in
   let r = ppu_tick_line (ppu_begin_dot p) p.scanline p.dot t c vid in
-  let m = ppu_tick_mask (ppu_end_dot r.0 p.dot (eqb p.v_copy_delay 1) p.oam_addr) r.1 in
+  let m = ppu_tick_mask (ppu_end_dot r.0 p.oam_addr) r.1 in
   advance-keeps (λ q. q.region) m.0 t (λ _ _ _ _. refl) ∙ decay-keeps (λ q. q.region) (λ _ _ _. refl) p
 
 abbrev Beam : Type 0
@@ -910,7 +929,7 @@ tick-pos :
 tick-pos p c vid =
   let t = region_timing p.region in
   let r = ppu_tick_line (ppu_begin_dot p) p.scanline p.dot t c vid in
-  let m = ppu_tick_mask (ppu_end_dot r.0 p.dot (eqb p.v_copy_delay 1) p.oam_addr) r.1 in
+  let m = ppu_tick_mask (ppu_end_dot r.0 p.oam_addr) r.1 in
   let hl : m.0.scanline ≡ p.scanline = decay-keeps (λ q. q.scanline) (λ _ _ _. refl) p in
   let hd : m.0.dot ≡ p.dot = decay-keeps (λ q. q.dot) (λ _ _ _. refl) p in
   let ho : m.0.odd_frame ≡ p.odd_frame = decay-keeps (λ q. q.odd_frame) (λ _ _ _. refl) p in
@@ -1073,7 +1092,7 @@ pub ppu_nmi_semantics : PpuNmiSemantics
 ppu_nmi_semantics =
   (λ p. (refl, refl, refl, refl, grind),
    read-nmi-fields,
-   λ p reg byte c. reg_write_with_bus_nmi_fields p reg byte byte false some_moment c,
+   λ p reg byte c. reg_write_with_bus_nmi_fields p reg byte byte some_moment c,
    λ p c vid _ _. let h = tick-flags p c vid in (h.0, h.1, h.2, h.3))
 
 keeps-board-refl : (c : Cart) → keeps_board c c
@@ -2410,9 +2429,35 @@ read-cart q h p addr c hq =
   let w : (Ppu × Cart) = cond writes (bg_store_low_address p at c) (p, c) in
   let hw : q w.1 = cond-p writes _ _ (λ (r : Ppu × Cart). q r.1) (store-low-cart q h p at c hq) hq in
   let wrote = eqb w.0.ppudata_read_pending 8 in
-  cond-p (wrote || bg_raises_ale w.0) _ _ (λ (r : Ppu × Cart × ℕ). q r.1)
-    (read-under-cart q h w.0 addr wrote w.1 hw)
-    (h.1 w.1 (bit_and at 16383) hw)
+  let Q : (Ppu × Cart × ℕ) → Type 0 = λ r. q r.1 in
+  cond-p (eqb w.0.mask_delay 1 && not w.0.mask_next_active) _ _ Q hw
+    (cond-p (wrote || bg_raises_ale w.0) _ _ Q
+      (read-under-cart q h w.0 addr wrote w.1 hw)
+      (h.1 w.1 (bit_and at 16383) hw))
+
+open-bus-cart :
+  (q : Cart → Type 0) → BusKeeps q → (p : Ppu) (dot : ℕ) (c : Cart) → q c → q (bg_open_bus p dot c).1
+unfolding bg_open_bus_body
+open-bus-cart q h p dot c hq =
+  let addr = bg_fetch_addr p dot in
+  cond-p (eqb (bit_and dot 1) 1) _ _ (λ (r : Ppu × Cart). q r.1)
+    (ale-cart q h p addr c hq)
+    (h.0 c (bit_or (bit_and addr 16128) p.addr_latch) hq)
+
+maybe-open-cart :
+  (q : Cart → Type 0) → BusKeeps q → (p : Ppu) (dot : ℕ) (c : Cart) → q c → q (ppu_open_bus p dot c).1
+maybe-open-cart q h p dot c hq =
+  cond-p (bg_starts_early p) _ _ (λ (r : Ppu × Cart). q r.1) (open-bus-cart q h p dot c hq) hq
+
+last-dot-cart :
+  (q : Cart → Type 0) → BusKeeps q → (p : Ppu) (c : Cart) → q c → q (bg_store_in_last_dot p c).1
+unfolding bg_last_dot_body
+last-dot-cart q h p c hq =
+  let at = bit_or ((p.bg.addr_high * 256) % 65536) p.addr_latch in
+  let h1 = h.2 c at p.addr_latch hq in
+  cond-p (eqb (bit_and p.dot 1) 1) _ _ (λ (r : Ppu × Cart). q r.1)
+    (h.1 (cart_ppu_write_cart c at p.addr_latch) (bit_and at 16383) h1)
+    h1
 
 fetch-cart :
   (q : Cart → Type 0) → BusKeeps q → (p : Ppu) (dot : ℕ) (c : Cart) → q c → q (bg_fetch_step p dot c).1
@@ -2455,16 +2500,18 @@ sprite-cart q h p dot c hq =
     is_zero = cond (eqb dot 257) (set p1.spr.is_zero 0 p1.spr.sprite0_in_next) p1.spr.is_zero;
   } } in
   let step = bit_and (dot - 1) 7 in
-  let low = sprite_pattern_addr p2.ctrl p2.spr.fetch_row p2.spr.fetch_tile p2.spr.fetch_attr in
+  let low = spr_pattern_addr p2 in
   let addr = cond (ltb step 6) low (low + 8) in
   let hn = names-ale-cart q h p2 c hq in
   cond-p (eqb step 0) _ _ Q hn
     (cond-p (eqb step 2) _ _ Q hn
-      (cond-p (eqb step 1 || eqb step 3) _ _ Q
+      (cond-p (eqb step 1) _ _ Q
         (read-cart q h p2 (nt_addr p2.v) c hq)
-        (cond-p (eqb (bit_and step 1) 0) _ _ Q
-          (ale-cart q h p2 addr c hq)
-          (read-cart q h p2 addr c hq))))
+        (cond-p (eqb step 3) _ _ Q
+          (read-cart q h p2 (nt_addr p2.v) c hq)
+          (cond-p (eqb (bit_and step 1) 0) _ _ Q
+            (ale-cart q h p2 addr c hq)
+            (read-cart q h p2 addr c hq)))))
 
 store-cart :
   (q : Cart → Type 0) → BusKeeps q → (p : Ppu) (addr byte : ℕ) (c : Cart) → q c → q (reg_store p addr byte c).1
@@ -2503,11 +2550,9 @@ unfolding ppu_visible_body ppu_visible_d0_body ppu_picture_body ppu_sprite_fetch
 tick-visible-cart q h p dot c vid hq =
   let Q : (Ppu × Cart) → Type 0 = λ r. q r.1 in
   let V : (Ppu × Cart × Video) → Type 0 = λ r. q r.1 in
-  let em = ppu_emit_pixel p p.scanline (dot - 1) vid in
+  let em = pixel_step p p.scanline dot vid in
   let p1 = cond (eqb dot 1 && em.0.spr.counting_reset_pending) (spr_apply_counting_reset em.0) em.0 in
-  let f : (Ppu × Video) = cond (eqb dot 257)
-    (ppu_flush_pixel p p.scanline 254 vid)
-    (cond (eqb dot 258) (ppu_flush_pixel p p.scanline 255 vid) (p, vid)) in
+  let f : (Ppu × Video) = cond (leb dot 260) (pixel_step p p.scanline dot vid) (p, vid) in
   cond-p (eqb dot 0) _ _ V
     (cond-p (not p.rendering_active) _ _ Q hq
       (cond-p (eqb p.scanline 0 && p.spr.counting_reset_pending) _ _ Q
@@ -2558,13 +2603,18 @@ tick-cart q h p c vid hq =
   let f : (Ppu × Cart) = cond late (reg_finish_access p0 c) (p0, c) in
   let hf : q f.1 = cond-p late _ _ (λ (r : Ppu × Cart). q r.1) (finish-cart q h p0 c hq) hq in
   let r = ppu_tick_line p0 line dot t c vid in
+  let p1 = f.0 in
+  let vis = ppu_tick_visible p1 dot f.1 vid in
+  let pre = ppu_tick_pre_render p1 dot f.1 in
+  let after = λ (x : Ppu) (b : Bool). ppu_tick_sprite_latch (ppu_reload_v x dot b (access_lands p0)) dot
+    p1.spr.oam_read_latch (not (eqb p1.spr.eval_copy_step 0)) p1.oam_addr p1.spr.oam2_addr in
   let hr : q r.1 =
     cond-p (ltb line t.visible_lines) _ _ (λ (x : Ppu × Cart × Video). q x.1)
-      (tick-visible-cart q h f.0 dot f.1 vid hf)
+      (maybe-open-cart q h (after vis.0 false) dot vis.1 (tick-visible-cart q h p1 dot f.1 vid hf))
       (cond-p (eqb line t.pre_render_line) _ _ (λ (x : Ppu × Cart × Video). q x.1)
-        (tick-pre-render-cart q h f.0 dot f.1 hf)
+        (maybe-open-cart q h (after pre.0 true) dot pre.1 (tick-pre-render-cart q h p1 dot f.1 hf))
         (tick-blank-cart q h f.0 line dot t f.1 hf)) in
-  let e = ppu_end_dot r.0 dot (eqb p.v_copy_delay 1) p.oam_addr in
+  let e = ppu_end_dot r.0 p.oam_addr in
   let stops = eqb e.mask_delay 1 && e.rendering_active && not e.mask_next_active in
   cond-p stops _ _ q (h.0 r.1 (bit_and (cond (stops && ltb 0 e.v_copy_delay) e.t e.v) 16383) hr) hr
 
@@ -2576,11 +2626,11 @@ begin-cart q h p wait moment c hq =
   let Q : (Ppu × Cart) → Type 0 = λ r. q r.1 in
   let first = p.ppudata_read_pending in
   let same = cond (ltb 6 first) (ltb 6 wait) (not (ltb 6 wait)) in
-  let at = bit_or ((p.bg.addr_high * 256) % 65536) p.addr_latch in
+  let sooner = record p { ppudata_read_pending = first - 1 } in
   cond-p (eqb first 0) _ _ Q hq
     (cond-p (same && loses_second moment) _ _ Q hq
       (cond-p (same && not (access_lands p)) _ _ Q
-        (cond-p (eqb first 8) _ _ Q (h.2 c at p.addr_latch hq) hq)
+        (cond-p (eqb first 8) _ _ Q (last-dot-cart q h sooner c hq) hq)
         hq))
 
 read-data-cart :
@@ -2644,23 +2694,20 @@ write-data-cart q h p byte moment c hq =
   cond-p (ppu_is_rendering p) _ _ Q
     (begin-cart q h p (6 + access_wait moment) moment c hq)
     (cond-p (ltb 12 p.ppudata_read_cooldown) _ _ Q
-      (write-again-cart q h p byte moment c hq)
+      (write-again-cart q h (pixel_hold p (access_wait moment + 1)) byte moment c hq)
       (step-cart q h r.0 r.1 (store-cart q h p1 addr byte c hq)))
 
 write-reg-cart :
   (q : Cart → Type 0) → BusKeeps q →
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) → q c →
-  q (reg_write_with_bus p reg byte prev_bus early_dot moment c).1
-write-reg-cart q h p reg byte _ _ moment c hq =
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) → q c →
+  q (reg_write_with_bus p reg byte prev_bus moment c).1
+write-reg-cart q h p reg byte prev_bus moment c hq =
   let Q : (Ppu × Cart) → Type 0 = λ r. q r.1 in
   let p1 = reg_refresh_latch p byte 255 in
   let r = bit_and reg 7 in
-  let want = not (eqb (bit_and byte 24) 0) in
-  let p2 = record p1 { mask = byte } in
-  let differs = cond want (not p2.rendering_active) p2.rendering_active in
-  cond-p (eqb r 0) _ _ Q (cond-p p1.warming_up _ _ Q hq hq)
-  (cond-p (eqb r 1) _ _ Q
-    (cond-p p1.warming_up _ _ Q hq (cond-p (differs || ltb 0 p2.mask_delay) _ _ Q hq hq))
+  let low = bit_or (bit_and p1.t 65280) (reg_seen byte prev_bus moment) in
+  cond-p (eqb r 0) _ _ Q hq
+  (cond-p (eqb r 1) _ _ Q hq
   (cond-p (eqb r 3) _ _ Q hq
   (cond-p (eqb r 4) _ _ Q hq
   (cond-p (eqb r 5) _ _ Q hq
@@ -2668,7 +2715,7 @@ write-reg-cart q h p reg byte _ _ moment c hq =
     (cond-p p1.warming_up _ _ Q hq
       (cond-p (not p1.w) _ _ Q hq
         (cond-p (in_render_line p1 && p1.rendering_active) _ _ Q hq
-          (h.0 c (bit_and (bit_or (bit_and p1.t 65280) byte) 16383) hq))))
+          (h.0 c (bit_and (bit_or (bit_and low 65280) byte) 16383) hq))))
   (cond-p (eqb r 7) _ _ Q (write-data-cart q h p1 byte moment c hq) hq))))))
 
 board-kept : (c : Cart) → BusKeeps (keeps_board c)
@@ -2688,13 +2735,13 @@ ppu_read_keeps_board p reg moment c =
   read-reg-cart (keeps_board c) (board-kept c) p reg moment c (keeps-board-refl c)
 
 pub ppu_write_with_bus_keeps_board :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
-  keeps_board c (reg_write_with_bus p reg byte prev_bus early_dot moment c).1
-ppu_write_with_bus_keeps_board p reg byte prev_bus early_dot moment c =
-  write-reg-cart (keeps_board c) (board-kept c) p reg byte prev_bus early_dot moment c (keeps-board-refl c)
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
+  keeps_board c (reg_write_with_bus p reg byte prev_bus moment c).1
+ppu_write_with_bus_keeps_board p reg byte prev_bus moment c =
+  write-reg-cart (keeps_board c) (board-kept c) p reg byte prev_bus moment c (keeps-board-refl c)
 
 pub ppu_write_keeps_board : PpuWriteKeepsBoard
-ppu_write_keeps_board p reg byte c = ppu_write_with_bus_keeps_board p reg byte byte false some_moment c
+ppu_write_keeps_board p reg byte c = ppu_write_with_bus_keeps_board p reg byte byte some_moment c
 
 pub ppu_tick_keeps_rom :
   (p : Ppu) (c : Cart) (vid : Video) → (ppu_tick p c vid).1.rom ≡ c.rom
@@ -2705,14 +2752,14 @@ pub reg_read_keeps_rom :
 reg_read_keeps_rom p reg moment c = read-reg-cart (λ k. k.rom ≡ c.rom) (rom-kept c) p reg moment c refl
 
 pub reg_write_with_bus_keeps_rom :
-  (p : Ppu) (reg byte prev_bus : ℕ) (early_dot : Bool) (moment : Moment) (c : Cart) →
-  (reg_write_with_bus p reg byte prev_bus early_dot moment c).1.rom ≡ c.rom
-reg_write_with_bus_keeps_rom p reg byte prev_bus early_dot moment c =
-  write-reg-cart (λ k. k.rom ≡ c.rom) (rom-kept c) p reg byte prev_bus early_dot moment c refl
+  (p : Ppu) (reg byte prev_bus : ℕ) (moment : Moment) (c : Cart) →
+  (reg_write_with_bus p reg byte prev_bus moment c).1.rom ≡ c.rom
+reg_write_with_bus_keeps_rom p reg byte prev_bus moment c =
+  write-reg-cart (λ k. k.rom ≡ c.rom) (rom-kept c) p reg byte prev_bus moment c refl
 
 pub reg_write_keeps_rom :
   (p : Ppu) (reg byte : ℕ) (c : Cart) → (reg_write p reg byte c).1.rom ≡ c.rom
-reg_write_keeps_rom p reg byte c = reg_write_with_bus_keeps_rom p reg byte byte false some_moment c
+reg_write_keeps_rom p reg byte c = reg_write_with_bus_keeps_rom p reg byte byte some_moment c
 
 -- ---- A dot's state and cartridge do not depend on the video buffer ----
 
@@ -2725,26 +2772,23 @@ same-cond :
 same-cond true _ _ _ _ hx _ = hx
 same-cond false _ _ _ _ _ hy = hy
 
-flush-same :
+pixels-same :
   (p : Ppu) (dot : ℕ) (v1 v2 : Video) →
-  (cond (eqb dot 257) (ppu_flush_pixel p p.scanline 254 v1)
-     (cond (eqb dot 258) (ppu_flush_pixel p p.scanline 255 v1) (p, v1))).0
-  ≡ (cond (eqb dot 257) (ppu_flush_pixel p p.scanline 254 v2)
-       (cond (eqb dot 258) (ppu_flush_pixel p p.scanline 255 v2) (p, v2))).0
-flush-same p dot v1 v2 = pick (eqb dot 257) (eqb dot 258)
+  (cond (leb dot 260) (pixel_step p p.scanline dot v1) (p, v1)).0
+  ≡ (cond (leb dot 260) (pixel_step p p.scanline dot v2) (p, v2)).0
+unfolding pixel_step_body
+pixels-same p dot v1 v2 = pick (leb dot 260)
   where
-    pick : (a b : Bool) →
-      (cond a (ppu_flush_pixel p p.scanline 254 v1) (cond b (ppu_flush_pixel p p.scanline 255 v1) (p, v1))).0
-      ≡ (cond a (ppu_flush_pixel p p.scanline 254 v2) (cond b (ppu_flush_pixel p p.scanline 255 v2) (p, v2))).0
-    pick true _ = refl
-    pick false true = refl
-    pick false false = refl
+    pick : (a : Bool) →
+      (cond a (pixel_step p p.scanline dot v1) (p, v1)).0 ≡ (cond a (pixel_step p p.scanline dot v2) (p, v2)).0
+    pick true = refl
+    pick false = refl
 
 tick-visible-video :
   (p : Ppu) (dot : ℕ) (c : Cart) (v1 v2 : Video) → Same (ppu_tick_visible p dot c v1) (ppu_tick_visible p dot c v2)
-unfolding ppu_visible_body ppu_picture_body
+unfolding ppu_visible_body ppu_picture_body pixel_step_body
 tick-visible-video p dot c v1 v2 =
-  let hf = flush-same p dot v1 v2 in
+  let hf = pixels-same p dot v1 v2 in
   let body : Same (ppu_visible_body p dot c v1) (ppu_visible_body p dot c v2) =
     same-cond (eqb dot 0) _ _ _ _ (refl, refl)
       (same-cond (leb dot 256) _ _ _ _
@@ -2764,11 +2808,12 @@ tick-line-video p line dot t c v1 v2 =
   let f : (Ppu × Cart) = cond late (reg_finish_access p c) (p, c) in
   let p1 = f.0 in
   let hv = tick-visible-video p1 dot f.1 v1 v2 in
-  let after = λ (x : Ppu). ppu_tick_sprite_latch (ppu_reload_v x dot false (access_lands p)) dot
-    p1.spr.oam_read_latch (not (eqb p1.spr.eval_copy_step 0)) p1.oam_addr p1.spr.oam2_addr in
+  let after : Ppu → Cart → (Ppu × Cart) = λ x k. ppu_open_bus
+    (ppu_tick_sprite_latch (ppu_reload_v x dot false (access_lands p)) dot
+      p1.spr.oam_read_latch (not (eqb p1.spr.eval_copy_step 0)) p1.oam_addr p1.spr.oam2_addr) dot k in
   let body : Same (ppu_line_body p line dot t c v1) (ppu_line_body p line dot t c v2) =
     same-cond (ltb line t.visible_lines) _ _ _ _
-      (ap after hv.0, hv.1)
+      ((λ i. (after (hv.0 i) (hv.1 i)).0), (λ i. (after (hv.0 i) (hv.1 i)).1))
       (same-cond (eqb line t.pre_render_line) _ _ _ _ (refl, refl) (refl, refl)) in
   (ap (dot_only p) body.0, body.1)
 
@@ -2779,5 +2824,5 @@ pub ppu_tick_indep_video :
 ppu_tick_indep_video p c v1 v2 =
   let t = region_timing p.region in
   let h = tick-line-video (ppu_begin_dot p) p.scanline p.dot t c v1 v2 in
-  let m = λ (x : Ppu) (k : Cart). ppu_tick_mask (ppu_end_dot x p.dot (eqb p.v_copy_delay 1) p.oam_addr) k in
+  let m = λ (x : Ppu) (k : Cart). ppu_tick_mask (ppu_end_dot x p.oam_addr) k in
   ((λ i. advance_dot_ppu (m (h.0 i) (h.1 i)).0 t), (λ i. (m (h.0 i) (h.1 i)).1))
