@@ -79,6 +79,54 @@ def nesting_game(delay):
     return image([b"\x60"], {0xC000: reset, 0xD000: nmi}, nmi=0xD000)
 
 
+def every_opcode(seed):
+    """A handler with every official opcode but BRK, in random order with random operands; what each
+    instruction leaves in A, X, Y and the flags goes into a checksum in RAM."""
+    import random
+    rnd = random.Random(seed)
+    one = [0x0A, 0x2A, 0x4A, 0x6A, 0xAA, 0xA8, 0x8A, 0x98, 0xE8, 0xC8, 0xCA, 0x88, 0x18, 0x38, 0x58, 0x78, 0xB8, 0xD8, 0xF8, 0xEA, 0xBA]
+    two = [b + lo for b in (0x00, 0x20, 0x40, 0x60, 0xA0, 0xC0, 0xE0) for lo in (1, 5, 9, 0x11, 0x15)]
+    two += [0x06, 0x16, 0x26, 0x36, 0x46, 0x56, 0x66, 0x76, 0xC6, 0xD6, 0xE6, 0xF6, 0x24, 0xA2, 0xA6, 0xB6, 0xA0, 0xA4, 0xB4, 0xC0, 0xC4, 0xE0, 0xE4]
+    two += [0x81, 0x84, 0x85, 0x86, 0x91, 0x94, 0x95, 0x96]
+    three = [b + lo for b in (0x00, 0x20, 0x40, 0x60, 0xA0, 0xC0, 0xE0) for lo in (0x0D, 0x19, 0x1D)]
+    three += [0x0E, 0x1E, 0x2E, 0x3E, 0x4E, 0x5E, 0x6E, 0x7E, 0xCE, 0xDE, 0xEE, 0xFE, 0x2C, 0xAC, 0xAE, 0xBC, 0xBE, 0xCC, 0xEC]
+    three += [0x8C, 0x8D, 0x8E, 0x99, 0x9D]
+    # Pointers at even places in $40-$5F lead to $0300-$06FF; operands stay in $60-$7F, indexes below 32.
+    nmi = bytes([0xA9, 0x00, 0x8D, 0x00, 0x20])
+    for i in range(16):
+        nmi += bytes([0xA9, rnd.randrange(256), 0x85, 0x40 + 2 * i, 0xA9, 3 + i % 3, 0x85, 0x41 + 2 * i])
+    branches = [0x10, 0x30, 0x50, 0x70, 0x90, 0xB0, 0xD0, 0xF0]
+    store = [0x81, 0x91]
+    for _ in range(2):
+        ops = one + two + three + branches + [0x20, 0x48, 0x08]
+        rnd.shuffle(ops)
+        for op in ops:
+            nmi += bytes([0xA2, 2 * rnd.randrange(4), 0xA0, rnd.randrange(32)])  # LDX, LDY
+            nmi += bytes([0xA5, 0x7F, 0x69, rnd.randrange(256)])                  # LDA sum; ADC #
+            if op in one:
+                nmi += bytes([op])
+            elif op in store or op & 0x1F in (0x01, 0x11):
+                nmi += bytes([op, 0x40 + 2 * rnd.randrange(12)])
+            elif op in two:
+                nmi += bytes([op, 0x60 + rnd.randrange(24)])
+            elif op in three:
+                nmi += bytes([op, rnd.randrange(256), 3 + rnd.randrange(3)])
+            elif op in branches:
+                nmi += bytes([op, 2, 0xE6, 0x7E])                                  # over INC $7E, or not
+            elif op == 0x20:
+                nmi += bytes([0x20, 0x00, 0xFE])                                   # JSR to an RTS
+            else:
+                nmi += bytes([op, {0x48: 0x68, 0x08: 0x28}[op]])                   # PHA PLA, PHP PLP
+            nmi += bytes([0x08, 0x45, 0x7F, 0x85, 0x7F, 0x8A, 0x45, 0x7F, 0x85, 0x7F, 0x98, 0x45, 0x7F, 0x85, 0x7F])
+            nmi += bytes([0x68, 0x45, 0x7F, 0x85, 0x7F])                          # A, X, Y and P into the sum
+    nmi += bytes([0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40])
+    assert len(nmi) < 0x2D00
+    reset = START + bytes([0xA9, 0x80, 0x8D, 0x00, 0x20])
+    idle = 0xC000 + len(reset)
+    reset += bytes([0x4C, idle & 0xFF, idle >> 8])
+    return image([b"\x60"], {0xC000: reset, 0xD000: nmi, 0xFE00: b"\x60"}, nmi=0xD000)
+
+
 class Banked(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -112,6 +160,23 @@ class Banked(unittest.TestCase):
             text = f.read()
         self.assertIn("01:8002 0021-0021 40", text)      # the store in bank 1 has a place of its own
         self.assertIn("wram:6102 6200-6200 120", text)   # and so has one that runs from cartridge RAM
+
+    def test_both_loops_agree(self):
+        # The same games through the fast loop and through the reference loop: state, cycles, stack.
+        import random
+        rnd = random.Random(7)
+        pads = self.path("rnd.txt", b"".join(b"%02x %02x\n" % (rnd.randrange(256), rnd.randrange(256)) for _ in range(400)))
+        games = [("a.nes", bank_game()), ("b.nes", nesting_game(29700))]
+        games += [("op%d.nes" % seed, every_opcode(seed)) for seed in range(8)]
+        for name, rom in games:
+            path, seen = self.path(name, rom), []
+            for extra in ([], ["--plain-loop"]):
+                state = os.path.join(self.dir.name, "state.bin")
+                rc, out = self.run_tool(path, "--pads", pads, "--steps", "300", "--save", state, *extra)
+                self.assertEqual(rc, 0, out)
+                with open(state, "rb") as f:
+                    seen.append((out, f.read()))
+            self.assertEqual(seen[0], seen[1], name)
 
     def test_code_below_2000_stops_the_run(self):
         banks = [bytes([0x4C, 0x00, 0x03])]

@@ -112,10 +112,11 @@ static uint8_t status(Ctx *c) {
         uint64_t t = c->r->cycles - (uint64_t)c->blanks * FRAME_CYCLES;
         if (t >= VBLANK_CYCLES) c->s->vblank = 0;
         if (c->s->vblank) v |= 0x80u;
-        /* Sprite 0's flag stays from its line in one frame to the end of the next vertical blank.
-         * Its line is 21 + Y + row lines after the blank began, at 341/3 cycles a line. */
-        uint64_t line = 21u + c->s->spr_y + c->r->hit_row;
-        if (t < VBLANK_CYCLES ? c->s->hit : (sprite0(c->r, c->s) && 3u * t >= 341u * line)) v |= 0x40u;
+        /* Sprite 0's flag stays from its dot in one frame to the end of the next vertical blank. Line 0
+         * of the picture is 21 lines after the blank began, a sprite is drawn one line below its Y, and
+         * a line has 341 dots, three to a cycle: https://www.nesdev.org/wiki/PPU_OAM#Sprite_0_hits */
+        uint64_t dot = 341u * (22u + (uint64_t)c->s->spr_y + c->r->hit_row) + c->s->spr_x + c->r->hit_col;
+        if (t < VBLANK_CYCLES ? c->s->hit : (sprite0(c->r, c->s) && 3u * t >= dot)) v |= 0x40u;
     }
     c->s->vblank = 0;
     c->s->ppu_w = 0;
@@ -207,7 +208,7 @@ static void wr(Ctx *c, uint16_t a, uint8_t v) {
         } else if ((a & 7u) == 7u) s->ppu_v = (uint16_t)((s->ppu_v + (s->ppu_inc ? 32u : 1u)) & 0x3FFFu);
         return;
     }
-    if (a == 0x4014u) { s->spr_y = rd(c, (uint16_t)(v << 8)); s->spr_tile = rd(c, (uint16_t)(v << 8 | 1u)); r->cycles += 513u; return; } /* 513 or 514 */
+    if (a == 0x4014u) { s->spr_y = rd(c, (uint16_t)(v << 8)); s->spr_tile = rd(c, (uint16_t)(v << 8 | 1u)); s->spr_x = rd(c, (uint16_t)(v << 8 | 3u)); r->cycles += 513u; return; } /* 513 or 514 */
     if (a == 0x4016u) {
         if ((v | s->strobe) & 1u) latch(c); /* the last level seen while the strobe is high */
         s->strobe = v & 1u;
@@ -368,6 +369,8 @@ static int one(Ctx *c, BkError *err) {
     return op == 0x40;
 }
 
+#include "fast.inc"
+
 void bk_run_default(BkRun *r) {
     memset(r, 0, sizeof *r);
     r->max_instrs = 2000000u;
@@ -420,7 +423,13 @@ BkError bk_step(const BkRom *rom, BkRun *r, BkState *s, uint8_t pad1, uint8_t pa
     push(s, (uint8_t)((s->p & ~B) | U));
     s->p |= I;
     s->pc = vector(rom, s, 0xFFFA);
+    int plain = !r->plain_loop && !r->exec && !r->wr_n && !r->watch && !r->allow_ram_code && r->cut < 0;
     for (;;) {
+        if (plain && !c.enabled) {
+            int end = fast(&c, &err);
+            if (err) return err;
+            if (end) break;
+        }
         int rti = one(&c, &err);
         if (err) return err;
         if (rti && s->s == s->idle_s) break;
@@ -437,6 +446,10 @@ BkError bk_step(const BkRom *rom, BkRun *r, BkState *s, uint8_t pad1, uint8_t pa
     }
     picture(&c);
     r->frames = c.blanks + 1u;
+    if (c.blanks && s->vblank && s->nmi_on) { /* a blank that nothing has read yet: its NMI comes right after the RTI */
+        r->frames = c.blanks;
+        r->late = (uint32_t)(r->cycles - (uint64_t)c.blanks * FRAME_CYCLES);
+    }
     s->vblank = 0;
     s->hit = (uint8_t)sprite0(r, s);
     if (s->pc != s->idle_pc) { r->err_pc = s->pc; return BK_BAD_RETURN; }

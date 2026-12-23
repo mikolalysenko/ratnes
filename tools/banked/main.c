@@ -2,8 +2,8 @@
  * banked: runs a game on the machine of banked.h.
  *
  *   banked run ROM [--pads FILE] [--steps N] [--lag FILE] [--trace FILE] [--until ADDR=VAL[,ADDR=VAL..]]
- *              [--ram FILE] [--wram FILE] [--dump FILE] [--peek ADDR[,ADDR..]] [--log N] [--hit-row N] [--miss-tile HEX]
- *              [--cover FILE] [--writers FILE] [--watch LO-HI] [--allow-ram-code]
+ *              [--ram FILE] [--wram FILE] [--dump FILE] [--peek ADDR[,ADDR..]] [--log N] [--hit-row N] [--hit-col N] [--miss-tile HEX]
+ *              [--cover FILE] [--writers FILE] [--watch LO-HI] [--allow-ram-code] [--plain-loop]
  *              [--save FILE] [--load FILE --first N] [--stop-frame N]
  *
  * FILE of --pads has one line for each console frame: two hexadecimal bytes, controller 1 and 2, with
@@ -169,7 +169,9 @@ int main(int argc, char **argv) {
     BkRun r;
     bk_run_default(&r);
     if ((o = opt(argc, argv, "--hit-row"))) r.hit_row = (uint32_t)strtoul(o, 0, 10);
+    if ((o = opt(argc, argv, "--hit-col"))) r.hit_col = (uint32_t)strtoul(o, 0, 10);
     if ((o = opt(argc, argv, "--miss-tile"))) r.miss_tile = (int)strtoul(o, 0, 16);
+    r.plain_loop = (uint8_t)has(argc, argv, "--plain-loop");
     r.allow_ram_code = (uint8_t)has(argc, argv, "--allow-ram-code");
     const char *cover = opt(argc, argv, "--cover"), *writers = opt(argc, argv, "--writers");
     if (cover) r.exec = calloc(BK_PHYS_SIZE, 4);
@@ -194,7 +196,7 @@ int main(int argc, char **argv) {
     }
     uint32_t stop = (o = opt(argc, argv, "--stop-frame")) ? (uint32_t)strtoul(o, 0, 10) : 0xFFFFFFFFu;
     printf("first step: frame %u (%llu cycles from power-on to the idle loop)\n", frame, (unsigned long long)r.cycles);
-    unsigned long long instrs = 0, lags = 0, fixes = 0, cuts = 0;
+    unsigned long long instrs = 0, cycles = 0, lags = 0, fixes = 0, cuts = 0;
     How how[8];
     int nhow = 0, ihow = 0;
     g_trace = trace;
@@ -234,6 +236,7 @@ int main(int argc, char **argv) {
         e = step_at(&r, &s, frame, cut);
         if (trace) r.late = 0;
         instrs += r.instrs;
+        cycles += r.cycles;
         if (r.min_s < min_s) min_s = r.min_s;
         if (e) { printf("stop: %s at step %u, frame %u, pc %04X, %04X\n", bk_error(e), g_step, frame, r.err_pc, r.err_addr); rc = 1; break; }
         uint32_t took = r.frames;
@@ -259,7 +262,7 @@ int main(int argc, char **argv) {
         for (unsigned i = 0; i < nu; i++) ok &= at(&s, ua[i]) == uv[i];
         if (ok) { printf("reached at step %u, frame %u\n", g_step, frame - 1); break; }
     }
-    printf("end: step %u, frame %u, lag frames %llu, nested handlers %llu, instructions %llu, lowest s %02X\n", g_step > steps ? steps : g_step, frame - 1, lags, cuts, instrs, min_s);
+    printf("end: step %u, frame %u, lag frames %llu, nested handlers %llu, instructions %llu, cycles %llu, lowest s %02X\n", g_step > steps ? steps : g_step, frame - 1, lags, cuts, instrs, cycles, min_s);
     if (trace) printf("the trace changed the length of %llu steps\n", fixes);
     if (lagf) fclose(lagf);
     if (npeek && !every) { for (unsigned i = 0; i < npeek; i++) printf(" %04X=%02X", peek[i], at(&s, peek[i])); printf("\n"); }

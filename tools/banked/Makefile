@@ -4,7 +4,7 @@ OUT ?= .
 
 all: $(OUT)/banked
 
-$(OUT)/banked: main.c banked.c banked.h
+$(OUT)/banked: main.c banked.c banked.h fast.inc
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -o $@ main.c banked.c
 

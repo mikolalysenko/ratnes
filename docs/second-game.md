@@ -1,0 +1,70 @@
+# What a second game asks of the method
+
+The lower-bound work was built on one game, Super Mario Bros. This page records what another
+one, The Legend of Zelda (NTSC, MMC1), demands of the same method. It states no bound for Zelda:
+there is none yet. Facts about the machine are here; facts about the game's code are not.
+
+## What Mario allowed us to assume
+
+| Assumption | Mario | Zelda | What replaces it |
+|---|---|---|---|
+| One flat 32 KiB program | yes | no: eight 16 KiB banks | The bank becomes part of the state |
+| The CPU only runs ROM | yes | no: about 4.7 KiB of code is copied to cartridge RAM and runs there | Instruction bytes come from the state, ROM or cartridge RAM |
+| One handler at a time | yes, NMI is off inside it | no: NMI comes back on two instructions before the return, and the next one sometimes arrives there | A step ends at the next NMI, not at the return |
+| Power-on memory is 2 KiB | yes | no: 8 KiB more, with a battery | The statement fixes the cartridge RAM too, or a save beside the ending makes any bound worthless |
+| Progress has a direction | yes, the camera | no: rooms are revisited and items matter | A price on a graph of rooms and missing items |
+| A mode number says the game is won | yes | no: a mode can be entered and hang | The end condition has to include that the ending moves on |
+
+The nested handlers are not a theoretical case. A published run has three of them in its first
+6,000 frames.
+
+## Where the bank belongs
+
+On paper, the bank goes into the state, as one more cell that a contract can know, leave open or
+list as written. Putting it into the key fails on real code: the routine that switches banks runs
+in the fixed bank, so its key is the same before and after, and a return address names no bank.
+Contracts then need a rule that what they don't write stays as it was, for the bank as well as for
+RAM. None of this is built or proved.
+
+## A tool for both games
+
+`tools/banked` steps an NROM or MMC1 game from one vertical blank to the next. It is untrusted: it
+finds and measures things and proves nothing. It keeps cartridge RAM, banks and cycles, and it can
+end a step inside a handler. `tests/test_banked.py` checks it on images made in the test.
+
+With a RAM trace from `ratnes` beside it, the tool compares all 2,048 bytes after every step. The
+trace also corrects the length of a step where the tool's own cycle count is wrong.
+
+| Input | Steps compared | Different | Step lengths taken from the trace |
+|---|---|---|---|
+| Zelda, one published run | 79,585 | 0 | 1, and 3 nested handlers |
+| Super Mario Bros., 15 published runs | 707,903 | 0 | 2 |
+
+The three wrong lengths have two causes. In Zelda it is the DMA of the sample channel, which the
+tool leaves out. In Mario, the handler's last read of `$2002` falls within a few cycles of the next
+vertical blank. On a console such a read can
+[cancel the interrupt](https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing), and one frame
+passes in which no byte of RAM changes. The tool doesn't place a read that finely. The two steps are
+in runs 1962 (frame 17,428) and 3728 (frame 28,156), the two that end or fail with the power-on
+clock phase, and frame 17,428 is where `ratnes` and Mesen part in run 1962
+([compare-sweep.md](compare-sweep.md#2-super-mario-bros-endings-15-full-runs-and-19623728-world-3-1-lag-analysis)).
+That section traces the same read in both runs.
+
+A second comparison is with the interpreter that the Mario work uses for its own experiments: 3,000
+cases of 500 steps each, from all 32 levels, with random input on both controllers, 1,000 of them
+started from states that no run contains. All 1,500,000 steps agree, except for one byte of the
+stack where that program writes 0 instead of the processor status.
+
+The tool runs about 150,000 Zelda steps a second on one core of an M-series Mac.
+
+## A published run that loses the game on `ratnes`
+
+TASVideos movie 3232 completes Zelda in the emulator it was made for. On `ratnes` it is in step
+for 55,009 frames and then loses the game. In that frame the DMA of the sample channel hits two
+reads of the controller. The game reads the controller until two passes agree, so it reads again,
+overruns the frame, and every later input arrives one step early. Mesen 2.1.1 loses the same run
+in the same room. Both were tried at one power-on clock phase only, so this does not show that every
+console loses it.
+
+One input frame inserted at that point repairs it: `ratnes` then reaches the ending. This was
+tested with the Collector's Edition image, not with the one that the movie names.
