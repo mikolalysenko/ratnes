@@ -448,22 +448,19 @@ impl Nes {
 
         // 2-4. The access, with the PPU run up to it and then to the cycle's end.
         let blank = self.ppu.blank_line();
-        let at = access_at(timing, owner, pins.write, pins.addr, blank);
+        let renders = self.ppu.renders();
+        let at = access_at(timing, owner, pins.write, pins.addr, blank, renders);
         let status_read = is_ppu_status_read(self.region, owner, pins.write, pins.addr);
         self.run_ppu(at, out);
         let mut data = self.perform_bus_access(owner, pins.addr, pins.data, input, lines);
+        let again = self.takes_again(timing, owner, pins.write, pins.addr);
         // The CPU samples the lines that the PPU and the cartridge drive
         // before the cycle's last master clocks: see `Timing::lines_at`.
         let ends = self.ppu.vblank_ends_next();
         let sample = lines_moment(timing, status_read, ends, at);
         self.run_ppu(sample, out);
-        // On a $2002 read, the 2C02 freezes VBL when M2 rises (`access_at`),
-        // while sprite 0 hit and sprite overflow stay unlatched and reflect
-        // their state as the CPU takes the byte (`lines_at`).
-        // https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
-        if status_read {
-            data = self.refresh_status_sprites(owner, data, lines.ppu);
-        }
+        // What the CPU takes is what the PPU drives by then.
+        data = self.settle_read(owner, data, lines.ppu, status_read, again);
         let nmi = self.ppu.nmi();
         let cart_irq = self.cart.irq();
         self.run_ppu(timing.cpu_div, out);
@@ -672,6 +669,56 @@ impl Nes {
     /// start, so a hit from a dot that began after the read did comes too late. A 2C05 (`ppu`, see
     /// `Wires::ppu`) also drives its identifier, and with that all eight bits.
     /// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+    /// The byte of a read as the CPU takes it, at `lines_at`. The PPU has driven `data` since the
+    /// access, and what it drives can have changed since.
+    ///
+    /// On a `$2002` read (`status`), the 2C02 freezes VBL when M2 rises (`access_at`), while sprite 0
+    /// hit and sprite overflow stay unlatched and reflect their state now.
+    /// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+    /// The second of two reads of `$2007` may find the buffer open (`takes_again`).
+    fn settle_read(&mut self, owner: BusOwner, data: u8, ppu: u8, status: bool, again: bool) -> u8
+        ensures keeps_reset_held { self.new.reset_held ≡ self.old.reset_held }
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.clock ≡ self.old.clock)
+            × (self.new.counters ≡ self.old.counters)
+            × (self.new.ppu.region ≡ self.old.ppu.region)
+            × (self.new.ppu.scanline ≡ self.old.ppu.scanline)
+            × (self.new.ppu.dot ≡ self.old.ppu.dot)
+            × (self.new.ppu.vblanks ≡ self.old.ppu.vblanks)
+            × (self.new.cart.rom ≡ self.old.cart.rom)
+            × (self.new.ram ≡ self.old.ram)
+        }
+        ensures sem { (self.new, result) ≡ specs.settle_read_lines ppu self.old owner «data» status again }
+    {
+        if status {
+            return self.refresh_status_sprites(owner, data, ppu);
+        }
+        if !again {
+            return data;
+        }
+        let byte = self.ppu.take_pins();
+        self.bus = byte;
+        match owner {
+            BusOwner::Cpu => {
+                self.internal_bus = byte;
+            }
+            _ => {}
+        }
+        byte
+    }
+
+    /// Whether a read of `$2007` still changes after the access: while the PPU renders, it can be the
+    /// second in a row, and the first may end in a dot that begins before the CPU takes the byte.
+    /// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+    fn takes_again(&self, timing: Timing, owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
+        ensures sem { result ≡ specs.takes_again timing owner cpu_write cpu_addr self.now }
+    {
+        is_data_read(owner, cpu_write, cpu_addr)
+            && self.clock.ppu_wait <= timing.lines_at
+            && self.ppu.second_read_waits()
+    }
+
     fn refresh_status_sprites(&mut self, owner: BusOwner, data: u8, ppu: u8) -> u8
         ensures keeps_reset_held { self.new.reset_held ≡ self.old.reset_held }
         ensures keeps_pos {
@@ -1067,11 +1114,22 @@ fn is_pal_region(region: Region) -> bool
 /// bus, it sees what was there before. A write to `$2001` comes at `byte_at`: what of it counts at
 /// once is greyscale, whose way to the picture is that much longer (docs/pinning.md, "The CPU's
 /// cycle among the dots"). `tests/test_clock_edges.py` compares the registers with the 2C02's netlist.
+///
+/// While the PPU renders (`renders`), a write to `$2007` only starts the PPU's own access, some dots
+/// later, and ends the one before sooner. The dot in which that one ends can begin before M2 falls,
+/// so the write comes when a read does.
 /// https://www.nesdev.org/wiki/Cartridge_connector
 /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR
-pub fn access_at(timing: Timing, owner: BusOwner, cpu_write: bool, cpu_addr: u16, blank: bool) -> u64
+pub fn access_at(
+    timing: Timing,
+    owner: BusOwner,
+    cpu_write: bool,
+    cpu_addr: u16,
+    blank: bool,
+    renders: bool,
+) -> u64
     ensures small { result ≤ timing.cpu_div }
-    ensures sem { result ≡ specs.access_at timing owner cpu_write cpu_addr blank }
+    ensures sem { result ≡ specs.access_at timing owner cpu_write cpu_addr blank renders }
 {
     match owner {
         BusOwner::Cpu => {
@@ -1083,6 +1141,8 @@ pub fn access_at(timing: Timing, owner: BusOwner, cpu_write: bool, cpu_addr: u16
                 timing.byte_at
             } else if early_register(cpu_addr) {
                 timing.byte_at - 2
+            } else if renders && is_data_port(cpu_addr) {
+                timing.read_at
             } else {
                 timing.write_at
             }
@@ -1136,6 +1196,28 @@ fn early_register(addr: u16) -> bool
     ensures sem { result ≡ specs.early_register addr }
 {
     addr < 0x4000 && addr >= 0x2000 && addr & 7 != 4 && addr & 7 != 7
+}
+
+/// Whether an address is `$2007` or a mirror of it.
+/// https://www.nesdev.org/wiki/PPU_registers#Ports
+fn is_data_port(addr: u16) -> bool
+    ensures sem { result ≡ specs.is_data_port addr }
+{
+    addr >= 0x2000 && addr < 0x4000 && addr & 7 == 7
+}
+
+/// Whether the CPU reads `$2007`, by itself or as it repeats its read while DMA halts it.
+/// https://www.nesdev.org/wiki/DMA#Register_conflicts
+fn is_data_read(owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
+    ensures sem { result ≡ specs.is_data_read owner cpu_write cpu_addr }
+{
+    match owner {
+        BusOwner::Cpu => !cpu_write && is_data_port(cpu_addr),
+        BusOwner::HaltRepeat => is_data_port(cpu_addr),
+        BusOwner::OamRead(_) => false,
+        BusOwner::OamWrite(_) => false,
+        BusOwner::DmcRead(_) => false,
+    }
 }
 
 fn is_ppu_status_read(region: Region, owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
