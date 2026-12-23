@@ -60,7 +60,7 @@ are byte-for-byte unchanged in ratnes. Three new probes (`p16_smb_sprite0_poll`,
 | `p11_controllers` | `$4016`/`$4017` bits 5–7 open bus & strobe | Agree | **Settled:** Mesen `--testrunner` lacked controllers; with `NesController` both return `41, 41` |
 | `p12_nrom_prgram` | `$6000–$7FFF` on iNES 1.0 NROM (byte 8 = 0) | Agree | Shared iNES 1.0 convention, not NROM hardware (issue #23 finding 3) |
 | `p13_len_halt_reload` | Length counter halt/reload race with half-frame | Agree (parity flip) | Cycle-exact Python model matches both at opposite `odd_cycle` |
-| `p14_v_copy_delay` | 2nd `$2006` write `t -> v` copy delay | **Differ (1 dot)** | **UNPINNED** (both set delay = 3; decrement order differs) |
+| `p14_v_copy_delay` | 2nd `$2006` write `t -> v` copy delay | Agree | Settled by the 2C02's netlist: `tests/test_clock_edges.py` pins the dot in all four positions of the clocks |
 | `p15_irq_clear_parity` | Deferred `$4015` IRQ clear on PUT vs. GET | Agree | Minimum 6502 gap exceeds 1-cycle deferral |
 | `p16_smb_sprite0_poll` | SMB-style `BIT $2002; BVC`/`BVS` polls & alignment | Agree (`set_iter`, `clr_iter`) | `align` differs (`[40,00,40,40]` vs `[00,00,40,40]`) from unsynchronized `BIT; BPL` phase |
 | `p17_mid_2000_nt` | Mid-rendering `$2000` nametable write near dot 257 | Agree | Exact same transition dot (`i = 2 -> 3`) |
@@ -147,18 +147,13 @@ are byte-for-byte unchanged in ratnes. Three new probes (`p16_smb_sprite0_poll`,
      `p04_ppumask_on` and `p04_ppumask_off` remain open leads needing a hardware
      or Visual 2C02 check.
 
-5. **`p14_v_copy_delay` — 2nd `$2006` write `t -> v` copy delay (1 dot)**
-   - **Both** `ratnes` ([`crates/ppu/src/lib.rt:50`](../crates/ppu/src/lib.rt#L50))
-     and Mesen 2 ([`NesPpu.cpp:478`](https://github.com/SourMesen/Mesen2/blob/master/Core/NES/NesPpu.cpp#L478))
-     use `delay = 3`.
-   - **Why they differ by 1 dot:** Mesen decrements `_updateVramAddrDelay` in
-     `UpdateState()` at the **end** of the dot on which `$2006` was written
-     (`3 -> 2` immediately), so `v = t` runs one dot earlier than in ratnes,
-     where `tick()` decrements `v_copy_delay` at the **start** of each dot.
-   - **Wiki check:** [`PPU_scrolling`](https://www.nesdev.org/wiki/PPU_scrolling):
-     > *"`w: <- 0` (wait 1 to 1.5 dots after the write completes) `v: <...all bits...> <- t: <...all bits...>`"*
-   - **Status:** **UNPINNED.** Neither emulator's exact dot is pinned by a test
-     ROM under `/roms` or AccuracyCoin.
+5. **`p14_v_copy_delay` — 2nd `$2006` write `t -> v` copy delay (settled)**
+   - ratnes was one dot later than Mesen 2.1.1 here, and nothing pinned either.
+   - In a switch-level simulation of the 2C02, `v` takes `t` in the middle of the first dot that
+     begins after the write ends, or of the next one, by the position of the clocks. That is the
+     "1 to 1.5 dots after the write completes" of
+     [`PPU_scrolling`](https://www.nesdev.org/wiki/PPU_scrolling). ratnes now does so in all four
+     positions, and this probe, which runs in one of them, agrees with Mesen.
 
 6. **`p18_io_latch_decay` — PPU open-bus I/O latch decay**
    - **ratnes:** decays between frame 36 (~600 ms) and frame 42 (~700 ms),
@@ -172,7 +167,7 @@ are byte-for-byte unchanged in ratnes. Three new probes (`p16_smb_sprite0_poll`,
 | Item | Evidence | Action |
 | --- | --- | --- |
 | `p04_ppumask_on` / `p04_ppumask_off` | Disagrees sharply with Mesen; `shift_all` claim lacks a Visual 2C02 / hardware citation | Trace `p04_ppumask_off` `i=0,1,14,15,16` and verify forced-blanking sprite X counter + shifter behaviour against Visual 2C02 or a hardware test ROM |
-| `p14_v_copy_delay` | 1 dot later than Mesen; wiki says "1 to 1.5 dots after the write completes" | Verify exact dot on Visual 2C02 / hardware before changing `V_COPY_DELAY_DOTS` |
+| `p14_v_copy_delay` | Settled: verified on the 2C02's netlist | The delay now depends on the position of the clocks (`Moment`) |
 | `p12_nrom_prgram` | Issue #23 finding 3: both allocate 8 KiB PRG RAM on iNES 1.0 NROM byte 8 = 0 | Decide whether to model open bus on boards with no PRG RAM (tracked in #23) |
 | `p11_controllers` | Settled: Mesen needed `--nes.port1.type=NesController --nes.port2.type=NesController` | Fixed in `tools/compare/probes/runner.py` |
 | `p07_frame_irq_inhibit` | Settled: AccuracyCoin `Frame Counter IRQ` J–M requires `$4015.6 = 1` on `29828–29829` | Keep current ratnes behaviour; update wiki/spec comments (tracked in #22) |
@@ -365,7 +360,7 @@ h0   mesen : [00,00,01,01,01,01,01,01]
 Docs: <https://www.nesdev.org/wiki/PPU_scrolling#Register_controls>
 
 ```text
-hit  ratnes: [40,40,40,40,40,40,40,40,40,40,40,40,40,00,00,00,00,00,00,00,00,00,00,00]
+hit  ratnes: [40,40,40,40,40,40,40,40,40,40,40,40,00,00,00,00,00,00,00,00,00,00,00,00]
 hit  mesen : [40,40,40,40,40,40,40,40,40,40,40,40,00,00,00,00,00,00,00,00,00,00,00,00]
 ```
 

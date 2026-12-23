@@ -118,13 +118,15 @@ BgValid bg =
   × (bg.shift_pat_hi < 2 ^ 16)
   × (bg.shift_at_lo < 2 ^ 16)
   × (bg.shift_at_hi < 2 ^ 16)
+  × (bg.next_access ≤ 12)
+  × (bg.addr_high ≤ 63)
 
 abbrev pub SprValid : sprites-SpriteState → Type 0
 SprValid spr =
   (length spr.secondary_oam ≡ 32)
   × (spr.oam2_addr ≤ 31)
   × (spr.eval_copy_step ≤ 3)
-  × (spr.fetch_addr_lo < 2 ^ 16)
+  × (spr.fetch_row < 2 ^ 16)
   × (length spr.pat_lo ≡ 8)
   × (length spr.pat_hi ≡ 8)
   × (length spr.attr ≡ 8)
@@ -146,7 +148,7 @@ PpuKeyValid p =
   × (p.t ≤ 32767)
   × (p.fine_x ≤ 7)
   × (p.ppudata_read_pending ≤ 12)
-  × (p.ppudata_read_cooldown ≤ 6)
+  × (p.ppudata_read_cooldown ≤ 18)
   × (length p.out_pipe ≡ 2)
   × (get_or p.out_pipe 0 0 ≤ 511)
   × (get_or p.out_pipe 1 0 ≤ 511)
@@ -188,6 +190,10 @@ encode_bg bg =
   ++ encode_u16 bg.shift_pat_hi
   ++ encode_u16 bg.shift_at_lo
   ++ encode_u16 bg.shift_at_hi
+  ++ encode_bool bg.early
+  ++ encode_bool bg.was_on
+  ++ encode_u8 bg.next_access
+  ++ encode_u8 bg.addr_high
 
 abbrev pub encode_spr : sprites-SpriteState → List ℕ
 encode_spr spr =
@@ -195,15 +201,15 @@ encode_spr spr =
   ++ encode_u8 spr.oam2_addr
   ++ encode_bool spr.oam2_overflow
   ++ encode_u8 spr.eval_copy_step
-  ++ encode_bool spr.eval_oam1_overflow
-  ++ encode_bool spr.eval_oam2_full
-  ++ encode_bool spr.eval_done_mode
+  ++ encode_bool spr.eval_end
   ++ encode_bool spr.sprite0_in_next
   ++ encode_u8 spr.oam_read_latch
   ++ encode_u8 spr.eval_from
-  ++ encode_u8 spr.fetch_pat_lo
-  ++ encode_u8 spr.fetch_pat_hi
-  ++ encode_u16 spr.fetch_addr_lo
+  ++ encode_bool spr.addr_held
+  ++ encode_bool spr.addr_copies
+  ++ encode_u8 spr.fetch_tile
+  ++ encode_u8 spr.fetch_attr
+  ++ encode_u16 spr.fetch_row
   ++ spr.pat_lo
   ++ spr.pat_hi
   ++ spr.attr
@@ -232,7 +238,6 @@ encode_regs_and_flags p =
   ++ encode_u8 p.ppudata_read_cooldown
   ++ encode_u16 (get_or p.out_pipe 0 0)
   ++ encode_u16 (get_or p.out_pipe 1 0)
-  ++ encode_bool p.oam_corrupt_pending
   ++ encode_u8 p.io_latch
   ++ encode_u64s p.latch_age
   ++ encode_bool p.vblank
@@ -243,7 +248,6 @@ encode_regs_and_flags p =
   ++ encode_bool p.suppress_vbl
   ++ encode_bool p.suppress_nmi
   ++ encode_bool p.odd_frame
-  ++ encode_bool p.odd_skip_latched
   ++ encode_bool p.warming_up
 
 abbrev pub encode_common : Bool → Ppu → List ℕ
@@ -283,12 +287,21 @@ decode_bg =
     (decode_bind ppu_get_u16 λ shift_pat_lo.
      decode_bind ppu_get_u16 λ shift_pat_hi.
      decode_bind ppu_get_u16 λ shift_at_lo.
-     decode_bind ppu_get_u16 λ shift_at_hi rest.
-     Ok (record {
-       latch_nt = latch_nt; latch_at = latch_at; latch_lo = latch_lo; latch_hi = latch_hi;
-       shift_pat_lo = shift_pat_lo; shift_pat_hi = shift_pat_hi;
-       shift_at_lo = shift_at_lo; shift_at_hi = shift_at_hi;
-     }, rest))
+     decode_bind ppu_get_u16 λ shift_at_hi.
+     decode_bind ppu_get_bool λ early.
+     decode_bind ppu_get_bool λ was_on.
+     decode_bind ppu_get_u8 λ next_access.
+     cond (ltb 12 next_access)
+       (λ _. Err InvalidValue)
+       (decode_bind ppu_get_u8 λ addr_high.
+        cond (ltb 63 addr_high)
+          (λ _. Err InvalidValue)
+          (λ rest. Ok (record {
+             latch_nt = latch_nt; latch_at = latch_at; latch_lo = latch_lo; latch_hi = latch_hi;
+             shift_pat_lo = shift_pat_lo; shift_pat_hi = shift_pat_hi;
+             shift_at_lo = shift_at_lo; shift_at_hi = shift_at_hi;
+             early = early; was_on = was_on; next_access = next_access; addr_high = addr_high;
+           }, rest))))
 
 abbrev pub decode_spr : List ℕ → Result (sprites-SpriteState × List ℕ) state-PpuStateError
 decode_spr =
@@ -296,15 +309,15 @@ decode_spr =
   decode_bind ppu_get_u8 λ oam2_addr.
   decode_bind ppu_get_bool λ oam2_overflow.
   decode_bind ppu_get_u8 λ eval_copy_step.
-  decode_bind ppu_get_bool λ eval_oam1_overflow.
-  decode_bind ppu_get_bool λ eval_oam2_full.
-  decode_bind ppu_get_bool λ eval_done_mode.
+  decode_bind ppu_get_bool λ eval_end.
   decode_bind ppu_get_bool λ sprite0_in_next.
   decode_bind ppu_get_u8 λ oam_read_latch.
   decode_bind ppu_get_u8 λ eval_from.
-  decode_bind ppu_get_u8 λ fetch_pat_lo.
-  decode_bind ppu_get_u8 λ fetch_pat_hi.
-  decode_bind ppu_get_u16 λ fetch_addr_lo.
+  decode_bind ppu_get_bool λ addr_held.
+  decode_bind ppu_get_bool λ addr_copies.
+  decode_bind ppu_get_u8 λ fetch_tile.
+  decode_bind ppu_get_u8 λ fetch_attr.
+  decode_bind ppu_get_u16 λ fetch_row.
   cond (ltb 31 oam2_addr || ltb 3 eval_copy_step)
     (λ _. Err InvalidValue)
     (decode_bind (decode_fixed_bytes 8) λ pat_lo.
@@ -316,11 +329,11 @@ decode_spr =
      decode_bind ppu_get_bool λ counting_reset_pending rest.
      Ok (record {
        secondary_oam = secondary_oam; oam2_addr = oam2_addr; oam2_overflow = oam2_overflow;
-       eval_copy_step = eval_copy_step; eval_oam1_overflow = eval_oam1_overflow;
-       eval_oam2_full = eval_oam2_full; eval_done_mode = eval_done_mode;
+       eval_copy_step = eval_copy_step; eval_end = eval_end;
        sprite0_in_next = sprite0_in_next; oam_read_latch = oam_read_latch;
        eval_from = eval_from;
-       fetch_pat_lo = fetch_pat_lo; fetch_pat_hi = fetch_pat_hi; fetch_addr_lo = fetch_addr_lo;
+       addr_held = addr_held; addr_copies = addr_copies;
+       fetch_tile = fetch_tile; fetch_attr = fetch_attr; fetch_row = fetch_row;
        pat_lo = pat_lo; pat_hi = pat_hi; attr = attr; x = x;
        is_zero = is_zero; active = active; counting_reset_pending = counting_reset_pending;
      }, rest))
@@ -349,10 +362,9 @@ decode_regs_and_flags p =
         decode_bind ppu_get_u8 λ ppudata_read_cooldown.
         decode_bind ppu_get_u16 λ out_pipe0.
         decode_bind ppu_get_u16 λ out_pipe1.
-        cond (ltb 12 ppudata_read_pending || ltb 6 ppudata_read_cooldown || ltb 511 out_pipe0 || ltb 511 out_pipe1)
+        cond (ltb 12 ppudata_read_pending || ltb 18 ppudata_read_cooldown || ltb 511 out_pipe0 || ltb 511 out_pipe1)
           (λ _. Err InvalidValue)
-          (decode_bind ppu_get_bool λ oam_corrupt_pending.
-           decode_bind ppu_get_u8 λ io_latch.
+          (decode_bind ppu_get_u8 λ io_latch.
            decode_bind (decode_u64s 8) λ latch_age.
            decode_bind ppu_get_bool λ vblank.
            decode_bind ppu_get_bool λ sprite0_hit.
@@ -362,7 +374,6 @@ decode_regs_and_flags p =
            decode_bind ppu_get_bool λ suppress_vbl.
            decode_bind ppu_get_bool λ suppress_nmi.
            decode_bind ppu_get_bool λ odd_frame.
-           decode_bind ppu_get_bool λ odd_skip_latched.
            decode_bind ppu_get_bool λ warming_up rest.
            Ok (record p {
              ctrl = ctrl; mask = mask;
@@ -373,12 +384,11 @@ decode_regs_and_flags p =
              ppudata_read_pending = ppudata_read_pending;
              ppudata_read_cooldown = ppudata_read_cooldown;
              out_pipe = [ out_pipe0, out_pipe1 ];
-             oam_corrupt_pending = oam_corrupt_pending;
              io_latch = io_latch; latch_age = latch_age;
              vblank = vblank; sprite0_hit = sprite0_hit; sprite_overflow = sprite_overflow;
              sprite0_hit_pending = sprite0_hit_pending; sprite_overflow_pending = sprite_overflow_pending;
              suppress_vbl = suppress_vbl; suppress_nmi = suppress_nmi;
-             odd_frame = odd_frame; odd_skip_latched = odd_skip_latched; warming_up = warming_up;
+             odd_frame = odd_frame; warming_up = warming_up;
            }, rest))))
 
 abbrev pub decode_ppu : Region → List ℕ → Result (Ppu × List ℕ) state-PpuStateError
@@ -418,20 +428,21 @@ decode_ppu expect_region =
           mask_delay = 0; v_copy_delay = 0; oam_addr = 0; v = 0; t = 0; fine_x = 0; w = false;
           read_buffer = 0; addr_latch = 0; bus_data = 0;
           ppudata_read_pending = 0; ppudata_read_cooldown = 0; out_pipe = [ 0, 0 ];
-          oam_corrupt_pending = false; io_latch = 0; latch_age = [];
+          io_latch = 0; latch_age = [];
           vblank = false; sprite0_hit = false; sprite_overflow = false;
           sprite0_hit_pending = false; sprite_overflow_pending = false;
           suppress_vbl = false; suppress_nmi = false;
-          odd_frame = false; odd_skip_latched = false; warming_up = false;
+          odd_frame = false; warming_up = false;
           bg = record {
             latch_nt = 0; latch_at = 0; latch_lo = 0; latch_hi = 0;
             shift_pat_lo = 0; shift_pat_hi = 0; shift_at_lo = 0; shift_at_hi = 0;
+            early = false; was_on = false; next_access = 0; addr_high = 0;
           };
           spr = record {
             secondary_oam = []; oam2_addr = 0; oam2_overflow = false;
-            eval_copy_step = 0; eval_oam1_overflow = false; eval_oam2_full = false;
-            eval_done_mode = false; sprite0_in_next = false; oam_read_latch = 0; eval_from = 0;
-            fetch_pat_lo = 0; fetch_pat_hi = 0; fetch_addr_lo = 0;
+            eval_copy_step = 0; eval_end = false; sprite0_in_next = false; oam_read_latch = 0;
+            eval_from = 0; addr_held = false; addr_copies = false;
+            fetch_tile = 0; fetch_attr = 0; fetch_row = 0;
             pat_lo = []; pat_hi = []; attr = []; x = [];
             is_zero = []; active = []; counting_reset_pending = false;
           };

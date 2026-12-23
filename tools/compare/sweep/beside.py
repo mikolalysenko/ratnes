@@ -75,9 +75,9 @@ class Machine:
             before = self.ram()
         return before, self.ram()
 
-    def frame_with_reset(self, pads, late):
+    def frame_with_reset(self, pads, late, half):
         if late:
-            rt._frame_with_late_reset(self.proc, pads[0], pads[1], self.region)
+            rt._frame_with_late_reset(self.proc, pads[0], pads[1], self.region, half=half)
         else:
             self.say("reset")
         place = self.say("ppu").split(" ")
@@ -122,7 +122,7 @@ def play(task):
             for f in range(n):
                 fr = rt._pad_input_for_frame(pad.frames, f, 0)
                 if f in late or f in whole:
-                    before, end = machine.frame_with_reset((fr.pad0, fr.pad1), f in late)
+                    before, end = machine.frame_with_reset((fr.pad0, fr.pad1), f in late, run.get("reset_half"))
                 else:
                     before, end = machine.frame((fr.pad0, fr.pad1))
                 at = f * common.RAM_SIZE

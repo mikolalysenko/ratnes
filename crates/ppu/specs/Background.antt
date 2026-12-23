@@ -5,11 +5,13 @@
 -- - https://www.nesdev.org/wiki/PPU_pinout
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.specs.Cart use
+    cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val, cart_ppu_write_cart, cart_ppu_write_ciram
 from Rattle.cart.types use Cart
-from Rattle.ppu.specs.Timing use increment_x, increment_x_v, increment_y, increment_y_v
+from Rattle.ppu.specs.Latch use reg_refresh_latch
+from Rattle.ppu.specs.Timing use increment_x_v, increment_y_v
 from Rattle.ppu.types use Ppu, background-BgState as BgState
-from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, ltb, not, ◌&&◌, ◌||◌
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, ◌&&◌, ◌||◌
 
 -- Power-on state of the background fetch latches and shift registers.
 abbrev pub bg_new : BgState
@@ -22,6 +24,10 @@ bg_new = record {
   shift_pat_hi = 0;
   shift_at_lo = 0;
   shift_at_hi = 0;
+  early = false;
+  was_on = false;
+  next_access = 0;
+  addr_high = 0;
 }
 
 -- Nametable fetch address for scroll register `v`: `$2000 | (v & $0FFF)`.
@@ -74,62 +80,229 @@ bg_load_shifters ppu =
     };
   }
 
--- Drives a 14-bit address onto the PPU bus and latches A0..A7 into the
--- external 74LS373 octal latch (ALE dot). When `ppudata_read_pending == 1`,
--- models the ALE+RD conflict: reads `(a & $3F00) | bus_data`, updates
--- `addr_latch`/`bus_data`/`read_buffer`, and advances coarse X and Y.
+-- The accesses to `$2007` that are under way while the PPU renders: `ppudata_read_pending` counts
+-- the first (`1..=6` a read, `7..=12` a write) and `bg.next_access` a second one from the next CPU
+-- cycle. An access ends, and steps `v`, in the dot that finds it at 1 or at 7.
+-- https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+abbrev pub access_lands : Ppu → Bool
+access_lands ppu = eqb ppu.ppudata_read_pending 1 || eqb ppu.ppudata_read_pending 7
+
+-- One dot of those counts. When the first access ends, the second takes its place.
+abbrev pub bg_step_access : Ppu → Ppu
+bg_step_access ppu =
+  let next = cond (ltb 0 ppu.bg.next_access) (ppu.bg.next_access - 1) ppu.bg.next_access in
+  record ppu {
+    ppudata_read_pending = cond (access_lands ppu) next
+      (cond (ltb 0 ppu.ppudata_read_pending) (ppu.ppudata_read_pending - 1) ppu.ppudata_read_pending);
+    bg = record ppu.bg { next_access = cond (access_lands ppu) 0 next };
+  }
+
+-- Whether an access puts out its own address in this dot, two before the one in which it ends.
+-- https://www.nesdev.org/wiki/PPU_pinout
+abbrev pub bg_raises_ale : Ppu → Bool
+bg_raises_ale ppu =
+  let wait = ppu.ppudata_read_pending in
+  let next = ppu.bg.next_access in
+  eqb wait 3 || eqb wait 9 || (eqb wait 2 && ltb 0 next && leb next 6)
+
+-- `ppu` with what a dot of the background's part, or of an access to video memory, can change
+-- taken from `q`: the memory and `v`, the two buses, the I/O latch and the fetch latches.
+abbrev pub bus_only : Ppu → Ppu → Ppu
+bus_only ppu q = record ppu {
+  ciram = q.ciram;
+  v = q.v;
+  read_buffer = q.read_buffer;
+  addr_latch = q.addr_latch;
+  bus_data = q.bus_data;
+  ppudata_read_pending = q.ppudata_read_pending;
+  io_latch = q.io_latch;
+  latch_age = q.latch_age;
+  bg = q.bg;
+}
+
+-- The end of a `$2007` write in a dot in which the PPU renders: the low half of the address `at`
+-- is stored at `at`, and stays in the latch that held the CPU's byte.
+-- https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+abbrev pub bg_store_low_address : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_store_low_address ppu at c =
+  let byte = bit_and at 255 in
+  let p1 = bg_step_access ppu in
+  let held = reg_refresh_latch (record p1 { bus_data = byte }) byte 255 in
+  (record p1 {
+     ciram = cart_ppu_write_ciram c at byte ppu.ciram;
+     v = increment_y_v (increment_x_v ppu.v);
+     bus_data = byte;
+     io_latch = held.io_latch;
+     latch_age = held.latch_age;
+   }, cart_ppu_write_cart c at byte)
+
+-- An address dot in which a `$2007` read ends. ALE and RD conflict: the latch outside holds the
+-- byte from before as the low half of the address, and the byte read there goes to the buffer.
+-- https://www.nesdev.org/wiki/PPU_pinout
+abbrev pub bg_ale_conflict : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_ale_conflict ppu a c =
+  let at = bit_or (bit_and a 16128) ppu.bus_data in
+  let c1 = cart_ppu_addr c at in
+  let val = cart_ppu_read_val c1 at ppu.ciram in
+  let p1 = bg_step_access ppu in
+  (record p1 {
+     v = increment_y_v (increment_x_v ppu.v);
+     addr_latch = ppu.bus_data;
+     bus_data = val;
+     read_buffer = val;
+   }, cart_ppu_read_state c1 (bit_and at 16383))
+
+-- An address dot in which the first of two `$2007` writes ends, while the CPU already drives the
+-- byte of the second against the address.
+-- https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+abbrev pub bg_ale_contended : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_ale_contended ppu a c =
+  let at = bit_or (bit_and a 16128) (bit_and a ppu.io_latch) in
+  let r = bg_store_low_address (record ppu { addr_latch = bit_and at 255 }) at (cart_ppu_addr c at) in
+  (record r.0 { io_latch = ppu.io_latch }, r.1)
+
+-- Any other address dot. /WR falls in the middle of the dot before the one in which a write ends,
+-- so the low half of the address, which is on the pins, goes to this address too.
+abbrev pub bg_ale_plain : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_ale_plain ppu a c =
+  let low = bit_and a 255 in
+  let p1 = record ppu { addr_latch = low } in
+  let c1 = cart_ppu_addr c a in
+  cond (eqb ppu.ppudata_read_pending 7)
+    (bg_store_low_address p1 a c1)
+    (cond (eqb ppu.ppudata_read_pending 8)
+      (bg_step_access (record p1 { ciram = cart_ppu_write_ciram c1 a low ppu.ciram }),
+       cart_ppu_write_cart c1 a low)
+      (bg_step_access p1, c1))
+
+-- Drives a 14-bit address onto the PPU bus and latches A0..A7 into the external 74LS373 octal
+-- latch (ALE dot), with what an access to `$2007` that ends then does to it.
 -- https://www.nesdev.org/wiki/PPU_pinout
 -- https://www.nesdev.org/wiki/PPU_rendering
+unfoldable pub bg_ale_body : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_ale_body ppu addr c =
+  let a = bit_and addr 16383 in
+  let p1 = record ppu { bg = record ppu.bg { addr_high = (a / 256) % 256 } } in
+  cond (eqb ppu.ppudata_read_pending 1)
+    (bg_ale_conflict p1 a c)
+    (cond (eqb ppu.ppudata_read_pending 7 && ltb 6 ppu.bg.next_access)
+      (bg_ale_contended p1 a c)
+      (bg_ale_plain p1 a c))
+
 abbrev pub bg_bus_ale : Ppu → ℕ → Cart → (Ppu × Cart)
 bg_bus_ale ppu addr c =
-  let a = bit_and addr 16383 in
-  cond (eqb ppu.ppudata_read_pending 1)
-    (let conflict_addr = bit_or (bit_and a 16128) ppu.bus_data in
-     let c1 = cart_ppu_addr c conflict_addr in
-     let val = cart_ppu_read_val c1 conflict_addr ppu.ciram in
-     let c2 = cart_ppu_read_state c1 (bit_and conflict_addr 16383) in
-     let ppu1 = record ppu {
-       ppudata_read_pending = 0;
-       addr_latch = ppu.bus_data;
-       bus_data = val;
-       read_buffer = val;
-     } in
-     (increment_y (increment_x ppu1), c2))
-    (let is_w = eqb ppu.ppudata_read_pending 7 in
-     let pend = cond is_w 0
-       (cond (ltb 1 ppu.ppudata_read_pending) (ppu.ppudata_read_pending - 1) ppu.ppudata_read_pending) in
-     let v1 = cond is_w (increment_y_v (increment_x_v ppu.v)) ppu.v in
-     let c1 = cart_ppu_addr c a in
-     (record ppu { ppudata_read_pending = pend; v = v1; addr_latch = bit_and a 255 }, c1))
+  let r = bg_ale_body ppu addr c in
+  (bus_only ppu r.0, r.1)
 
--- Reads from the PPU bus using upper bits of `addr` and latched low byte
--- `addr_latch` (RD dot). When `ppudata_read_pending == 1`, also updates
--- `read_buffer` and advances coarse X and Y.
+-- The address dot of a nametable byte. Where a `$2007` write ends in it, the CPU's byte is on the
+-- pins instead of the low half of the address.
+-- https://www.nesdev.org/wiki/PPU_rendering#Rendering_with_PPUDATA_accesses
+unfoldable pub bg_names_ale_body : Ppu → Cart → (Ppu × Cart)
+bg_names_ale_body ppu c =
+  let a = nt_addr ppu.v in
+  let at = bit_or (bit_and a 16128) ppu.io_latch in
+  cond (not (eqb ppu.ppudata_read_pending 7))
+    (bg_bus_ale ppu a c)
+    (bg_store_low_address
+      (record ppu { bg = record ppu.bg { addr_high = (a / 256) % 256 }; addr_latch = ppu.io_latch })
+      at (cart_ppu_addr c at))
+
+abbrev pub bg_names_ale : Ppu → Cart → (Ppu × Cart)
+bg_names_ale ppu c =
+  let r = bg_names_ale_body ppu c in
+  (bus_only ppu r.0, r.1)
+
+-- A render read in a dot in which an access to `$2007` holds the octal latch open, or has /WR fall
+-- (`wrote`). Memory still answers to the address of the dot before; that byte goes into the open
+-- latch, or by /WR to the new address.
+-- https://www.nesdev.org/wiki/PPU_pinout
+unfoldable pub bg_read_under_body : Ppu → ℕ → Bool → Cart → (Ppu × Cart × ℕ)
+bg_read_under_body ppu addr wrote c =
+  let before = bit_or ((ppu.bg.addr_high * 256) % 65536) ppu.addr_latch in
+  let first = cart_ppu_read_val c before ppu.ciram in
+  let c1 = cart_ppu_read_state c (bit_and before 16383) in
+  let low = cond wrote ppu.addr_latch first in
+  let at = bit_or (bit_and addr 16128) low in
+  let ciram1 = cond wrote (cart_ppu_write_ciram c1 at first ppu.ciram) ppu.ciram in
+  let c2 = cond wrote (cart_ppu_write_cart c1 at first) c1 in
+  (record ppu { addr_latch = low; ciram = ciram1 },
+   cart_ppu_read_state c2 (bit_and at 16383), cart_ppu_read_val c2 at ciram1)
+
+abbrev pub bg_read_under_access : Ppu → ℕ → Bool → Cart → (Ppu × Cart × ℕ)
+bg_read_under_access ppu addr wrote c =
+  let r = bg_read_under_body ppu addr wrote c in
+  (record ppu { addr_latch = r.0.addr_latch; ciram = r.0.ciram }, r.1, r.2)
+
+-- Reads from the PPU bus using the upper bits of `addr` and the latched low byte `addr_latch` (RD
+-- dot), with what an access to `$2007` does in that dot.
 -- https://www.nesdev.org/wiki/PPU_pinout
 -- https://www.nesdev.org/wiki/PPU_rendering
+unfoldable pub bg_read_body : Ppu → ℕ → Cart → (Ppu × Cart × ℕ)
+bg_read_body ppu addr c =
+  let at = bit_or (bit_and addr 16128) ppu.addr_latch in
+  let writes = eqb ppu.ppudata_read_pending 7 in
+  let w : (Ppu × Cart) = cond writes (bg_store_low_address ppu at c) (ppu, c) in
+  let wrote = eqb w.0.ppudata_read_pending 8 in
+  let r : (Ppu × Cart × ℕ) = cond (wrote || bg_raises_ale w.0)
+    (bg_read_under_access w.0 addr wrote w.1)
+    (w.0, cart_ppu_read_state w.1 (bit_and at 16383), cart_ppu_read_val w.1 at w.0.ciram) in
+  let p1 = record r.0 { bg = record r.0.bg { addr_high = (at / 256) % 256 }; bus_data = r.2 } in
+  let p2 = cond (eqb p1.ppudata_read_pending 1)
+    (record p1 { read_buffer = r.2; v = increment_y_v (increment_x_v p1.v) })
+    p1 in
+  (cond writes p1 (bg_step_access p2), r.1, r.2)
+
 abbrev pub bg_bus_read : Ppu → ℕ → Cart → (Ppu × Cart × ℕ)
 bg_bus_read ppu addr c =
-  let eff_addr = bit_or (bit_and addr 16128) ppu.addr_latch in
-  let val = cart_ppu_read_val c eff_addr ppu.ciram in
-  let c1 = cart_ppu_read_state c (bit_and eff_addr 16383) in
-  cond (eqb ppu.ppudata_read_pending 1)
-    (let ppu1 = record ppu { bus_data = val; ppudata_read_pending = 0; read_buffer = val } in
-     (increment_y (increment_x ppu1), c1, val))
-    (let is_w = eqb ppu.ppudata_read_pending 7 in
-     let pend = cond is_w 0
-       (cond (ltb 1 ppu.ppudata_read_pending) (ppu.ppudata_read_pending - 1) ppu.ppudata_read_pending) in
-     let v1 = cond is_w (increment_y_v (increment_x_v ppu.v)) ppu.v in
-     (record ppu { bus_data = val; ppudata_read_pending = pend; v = v1 }, c1, val))
+  let r = bg_read_body ppu addr c in
+  (bus_only ppu r.0, r.1, r.2)
+
+-- `bg_bus_read` for a nametable byte, for which the latch of the CPU's byte is not tied to the
+-- address.
+abbrev pub bg_names_read : Ppu → Cart → (Ppu × Cart × ℕ)
+bg_names_read ppu c =
+  let r = bg_bus_read ppu (nt_addr ppu.v) c in
+  (record r.0 { io_latch = ppu.io_latch }, r.1, r.2)
+
+-- The first of two writes to `$2007` ends a dot early, so /WR falls in the dot that has just run:
+-- the byte in the octal latch goes to its own address.
+abbrev pub bg_store_in_last_dot : Ppu → Cart → (Ppu × Cart)
+bg_store_in_last_dot ppu c =
+  let at = bit_or ((ppu.bg.addr_high * 256) % 65536) ppu.addr_latch in
+  (record ppu { ciram = cart_ppu_write_ciram c at ppu.addr_latch ppu.ciram },
+   cart_ppu_write_cart c at ppu.addr_latch)
+
+-- Whether rendering goes off in the first half of the dot that runs now.
+abbrev pub bg_stops_early : Ppu → Bool
+bg_stops_early ppu = ppu.bg.early && eqb ppu.mask_delay 1 && not ppu.mask_next_active
+
+-- `v` after its step at the end of a tile's fetches: coarse X, and at dot 256 fine Y as well. In a
+-- dot in which rendering goes off early, the counters that the dot steps count as they do outside
+-- rendering.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Wrapping_around
+abbrev pub bg_stepped_v : Ppu → ℕ → ℕ
+bg_stepped_v ppu dot =
+  let by_32 = not (eqb (bit_and ppu.ctrl 4) 0) in
+  cond (not (bg_stops_early ppu))
+    (cond (eqb dot 256) (increment_y_v (increment_x_v ppu.v)) (increment_x_v ppu.v))
+    (cond (eqb dot 256)
+      (bit_and ((ppu.v + cond by_32 32 1) % 65536) 32767)
+      (cond (not by_32)
+        (bit_or (bit_and ppu.v 32736) (bit_and ((ppu.v + 1) % 65536) 31))
+        ppu.v))
+
+abbrev pub bg_step_v : Ppu → ℕ → Ppu
+bg_step_v ppu dot = record ppu { v = bg_stepped_v ppu dot }
 
 -- Runs one step of the 8-dot background fetch cycle (dots 1..=256, 321..=336).
 -- https://www.nesdev.org/wiki/PPU_rendering
-abbrev pub bg_fetch_step : Ppu → ℕ → Cart → (Ppu × Cart)
-bg_fetch_step ppu dot c =
+unfoldable pub bg_fetch_body : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_fetch_body ppu dot c =
   let step = bit_and dot 7 in
   cond (eqb step 1)
-    (bg_bus_ale ppu (nt_addr ppu.v) c)
+    (bg_names_ale ppu c)
   (cond (eqb step 2)
-    (let r = bg_bus_read ppu (nt_addr ppu.v) c in
+    (let r = bg_names_read ppu c in
      (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1))
   (cond (eqb step 3)
     (bg_bus_ale ppu (at_addr ppu.v) c)
@@ -144,22 +317,42 @@ bg_fetch_step ppu dot c =
     (let r = bg_bus_read ppu (pt_addr ppu) c in
      (record r.0 { bg = record r.0.bg { latch_lo = r.2 } }, r.1))
   (cond (eqb step 7)
-    (let a = bit_and ((pt_addr ppu + 8) % 65536) 16383 in
-     bg_bus_ale ppu a c)
-    (let a = bit_and ((pt_addr ppu + 8) % 65536) 16383 in
-     let r = bg_bus_read ppu a c in
-     let ppu1 = bg_load_shifters (record r.0 { bg = record r.0.bg { latch_hi = r.2 } }) in
-     (record ppu1 { v = cond (eqb ppu.ppudata_read_pending 1 || eqb ppu.ppudata_read_pending 7) ppu1.v (increment_x_v ppu1.v) }, r.1))))))))
+    (bg_bus_ale ppu (bit_and ((pt_addr ppu + 8) % 65536) 16383) c)
+    (let r = bg_bus_read ppu (bit_and ((pt_addr ppu + 8) % 65536) 16383) c in
+     let p1 = bg_load_shifters (record r.0 { bg = record r.0.bg { latch_hi = r.2 } }) in
+     (record p1 { v = cond (not (access_lands ppu) && not (eqb ppu.v_copy_delay 1)) (bg_stepped_v p1 dot) p1.v },
+      r.1))))))))
 
--- Runs the two unused nametable fetches at dots 337..=340, updating `latch_nt`.
+abbrev pub bg_fetch_step : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_fetch_step ppu dot c =
+  let r = bg_fetch_body ppu dot c in
+  (bus_only ppu r.0, r.1)
+
+-- Runs the two unused nametable fetches at dots 337..=340. The first loads the nametable tile
+-- latch; the byte of the second is dropped.
 -- https://www.nesdev.org/wiki/PPU_rendering
+unfoldable pub bg_unused_body : Ppu → ℕ → Cart → (Ppu × Cart)
+bg_unused_body ppu dot c =
+  cond (eqb (bit_and dot 1) 1)
+    (bg_names_ale ppu c)
+    (let r = bg_names_read ppu c in
+     (record r.0 { bg = record r.0.bg { latch_nt = cond (eqb dot 338) r.2 r.0.bg.latch_nt } }, r.1))
+
 abbrev pub bg_unused_nt_fetch : Ppu → ℕ → Cart → (Ppu × Cart)
 bg_unused_nt_fetch ppu dot c =
-  let a = nt_addr ppu.v in
-  cond (eqb (bit_and dot 1) 1)
-    (bg_bus_ale ppu a c)
-    (let r = bg_bus_read ppu a c in
-     (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1))
+  let r = bg_unused_body ppu dot c in
+  (bus_only ppu r.0, r.1)
+
+-- Dot 0 of a rendered line: the address of the low pattern byte of the tile that the unused
+-- nametable fetches named, and no read unless a `$2007` read comes in the next dot.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
+abbrev pub bg_idle_ale : Ppu → Cart → (Ppu × Cart)
+bg_idle_ale ppu c =
+  let a = pt_addr ppu in
+  let r = bg_bus_ale ppu a c in
+  let follows = eqb ppu.ppudata_read_pending 2 in
+  (record r.0 { bus_data = cond follows (cart_ppu_read_val r.1 a r.0.ciram) r.0.bus_data },
+   cond follows (cart_ppu_read_state r.1 (bit_and a 16383)) r.1)
 
 -- Samples the current background pixel `(pattern, palette)` using `fine_x`,
 -- respecting PPUMASK bit 3 (show BG) and bit 1 (left-8 BG clipping).

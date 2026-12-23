@@ -519,25 +519,30 @@ class PpuPaletteTests(unittest.TestCase):
 
     def test_ppudata_back_to_back_read_cooldown(self):
         # https://www.nesdev.org/wiki/PPU_registers#PPUDATA
-        # Back-to-back non-rendering $2007 reads within 6 dots (e.g. indexed
-        # dummy + real read) return io_latch without refilling read_buffer or
-        # incrementing v.
+        # Two $2007 reads in neighbouring CPU cycles (e.g. an indexed read's dummy and its
+        # real read) both count in this position of the clocks: the first ends a dot early, and
+        # the CPU sees its address's low byte on the PPU's bus. blargg's double_2007_read.nes,
+        # whose readme lists what consoles print, has "02 44 55 66 77" for it: a second read of
+        # $02 (the low byte of $2002), and then the byte after the one that was passed over
+        # (tests/test_clock_edges.py runs it in all four positions). This test said before that
+        # the second read is lost, which is what happens in one of the other positions.
+        # https://github.com/christopherpow/nes-test-roms/tree/master/dmc_dma_during_read4
         out = self.ppu.run(
             "warmup 0",
-            *setup_vram_cmds(0x2000, [0x11, 0x22, 0x33, 0x44]),
+            *setup_vram_cmds(0x2000, [0x11, 0x22, 0x33, 0x44, 0x55]),
             "w 6 0x20",
             "w 6 0x01",
-            "r 7",  # buffers 0x22, v -> $2002, starts 6-dot cooldown
+            "r 7",  # buffers 0x22, v -> $2002
             "t 6",
-            "r 7",  # returns 0x22, buffers 0x33, v -> $2003, starts 6-dot cooldown
-            "t 3",  # only 1 CPU cycle later (still inside cooldown)
-            "r 7",  # suppressed: returns io_latch (0x22), v stays $2003, buffer stays 0x33
-            "t 6",  # cooldown expired
-            "r 7",  # returns 0x33, buffers 0x44, v -> $2004
+            "r 7",  # returns 0x22, v -> $2003
+            "t 3",  # only 1 CPU cycle later
+            "r 7",  # returns the address on the bus, v -> $2004, buffers 0x44
             "t 6",
-            "r 7",  # returns 0x44
+            "r 7",  # returns 0x44, buffers 0x55, v -> $2005
+            "t 6",
+            "r 7",  # returns 0x55
         )
-        self.assertEqual(out, ["00", "22", "22", "33", "44"])
+        self.assertEqual(out, ["00", "22", "02", "44", "55"])
 
     def test_video_output_pipe_delays_grayscale_two_dots(self):
         # https://www.nesdev.org/wiki/PPU_rendering
@@ -1099,6 +1104,8 @@ class PpuAccuracyTests(unittest.TestCase):
         chr_buf = bytearray(8192)
         for i in range(16):
             chr_buf[i] = 0x11  # CHR $0000..$000F = 0x11
+        chr_buf[0x770] = 0x98  # row 0 of tile $77
+        chr_buf[0x777] = 0x99
         ppu = PpuSession(self.tmp.name, chr_data=bytes(chr_buf))
 
         # Odd frame (frame 1): r 7 at (261, 335) completes at (0, 0) after skip.
@@ -1116,14 +1123,21 @@ class PpuAccuracyTests(unittest.TestCase):
             "t 6",                       # 335, 336, 337, 338, 339 (skip!), (0, 0)
             "pos",
             "w 1 0x00",
-            "t 3",                       # rendering off
+            "t 6",                       # rendering off, four CPU cycles after the read
             "r 7",                       # returns read_buffer filled at (0, 0)
         )
         self.assertEqual(out_odd[1], "0 1 2")
         self.assertEqual(out_odd[2], "77")
 
-        # Even frame (frame 2): dot 340 is NOT skipped, so (0, 0) is idle and a
-        # pending $2007 read completing at (0, 0) reads v & $3FFF = CHR $0002 (0x11).
+        # Even frame (frame 2): dot 340 is NOT skipped. The PPU then reads nothing for itself in
+        # (0, 0), but "the value on the PPU address bus during this cycle appears to be the same
+        # CHR address that is later used to fetch the low background tile byte starting at dot 5",
+        # and so it is in a simulation of the 2C02's netlist (docs/semantics-ppu.md). A pending
+        # $2007 read completing at (0, 0) holds /RD low while the PPU's ALE is open for that
+        # address, so the latch takes the byte on the pins, the 0x77 of the fetch in dot 340, as
+        # the address's low half: the read gets the byte at $0777. This test expected the byte at
+        # v, 0x11, before the netlist was consulted.
+        # https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
         out_even = ppu.run(
             "warmup 0",
             *setup_vram_cmds(0x2000, [0x77] * 16),
@@ -1136,11 +1150,11 @@ class PpuAccuracyTests(unittest.TestCase):
             "t 6",                               # 336, 337, 338, 339, 340, (0, 0)
             "pos",
             "w 1 0x00",
-            "t 3",
+            "t 6",
             "r 7",
         )
         self.assertEqual(out_even[1], "0 1 3")
-        self.assertEqual(out_even[2], "11")
+        self.assertEqual(out_even[2], "99")
 
     def test_2007_during_rendering_no_double_increment_dot16_and_dot256(self):
         # When a deferred $2007 read completes on dot & 7 == 0 (or dot 256),
