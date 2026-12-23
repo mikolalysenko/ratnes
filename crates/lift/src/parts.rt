@@ -1,15 +1,18 @@
 //! The check of a compact file of books in separate calls, so that the caller
-//! can spread the contracts over threads: open, then check for each part in
-//! any order, then close. It says what cert_v3::verify_located says.
+//! can spread the contracts over threads: books, then check for each part in
+//! any order, then proved. For a certificate of its own there are open and
+//! close around it, which say what cert_v3::verify_located says.
 //! See specs/Parts.antt.
 #![dialect(Rust)]
 
-use crate::cert::{CertError, Certificate, VerifiedClaim};
+use crate::cert::{CertError, Certificate, GoalRec, VerifiedClaim};
 use crate::cert_v3::{check_certificate_v3_core, parse_cert_v3_tables, Location};
 use crate::pot::PotRecV3;
-use crate::typed_joint::{self, Aid, Joint};
+use crate::typed_joint::{self, Joint};
 use crate::typed_pack;
 use crate::typed_pass;
+
+pub use crate::typed_joint::Aid;
 
 ghost { from native.List use get_elem? };
 ghost { from std.Option use some };
@@ -24,16 +27,21 @@ pub struct Part {
     pub size: usize,
 }
 
-/// A certificate and its books. The parts are all contracts, in the order of
-/// the file.
+/// The books of one file. The parts are all contracts, in the order of the
+/// file.
+pub struct Shelf {
+    pub(crate) joint: Joint,
+    pub parts: Vec<Part>,
+}
+
+/// A certificate and its books.
 pub struct Plan {
-    pub(crate) cert: Certificate,
+    pub cert: Certificate,
     pub(crate) pots: Vec<PotRecV3>,
     pub(crate) flags: u16,
     pub(crate) off: usize,
     pub(crate) count: usize,
-    pub(crate) joint: Joint,
-    pub parts: Vec<Part>,
+    pub shelf: Shelf,
 }
 
 /// The file has one of the forms in which only the rows before a contract tell
@@ -66,31 +74,39 @@ fn lay_out(j: &Joint, b: &[u8], rows: usize) -> Vec<Part> {
     out
 }
 
+/// Read a file of books for the goals gs, except for the rows.
+pub fn books(prg: &[u8], gs: &[GoalRec], file: &[u8], log: &mut Location) -> Result<Shelf, CertError>
+    ensures fit { (p : types.parts-Shelf) → result ≡ Ok p → specs.parts.Fit prg.now gs.now p }
+{
+    let (joint, rows) = typed_joint::open(prg, gs, file, log)?;
+    if !joint.form.compact { return Err(CertError::BadVersion); }
+    let parts = lay_out(&joint, file, rows);
+    Ok(Shelf { joint, parts })
+}
+
 /// Read a raw v3 certificate and the file of its books, except for the rows.
 pub fn open(prg: &[u8], bytes: &[u8], file: &[u8], log: &mut Location) -> Result<Plan, CertError>
     ensures ready { (p : types.parts-Plan) → result ≡ Ok p → specs.parts.Ready prg.now bytes.now p }
 {
     *log = Location::empty();
     let (cert, pots, flags, off, count) = parse_cert_v3_tables(bytes)?;
-    let (joint, rows) = typed_joint::open(prg, &cert.goals, file, log)?;
-    if !joint.form.compact { return Err(CertError::BadVersion); }
-    let parts = lay_out(&joint, file, rows);
-    Ok(Plan { cert, pots, flags, off, count, joint, parts })
+    let shelf = books(prg, &cert.goals, file, log)?;
+    Ok(Plan { cert, pots, flags, off, count, shelf })
 }
 
 /// Part number t does what it says. If not, the log has the place that
 /// verify_located would name.
-pub fn check(prg: &[u8], file: &[u8], p: &Plan, t: usize, log: &mut Location) -> bool
-    requires fit { specs.parts.Fit prg.now p.now }
-    ensures sem { result ≡ true → specs.parts.Right prg.now p.now t }
+pub fn check(prg: &[u8], gs: &[GoalRec], file: &[u8], p: &Shelf, t: usize, log: &mut Location) -> bool
+    requires fit { specs.parts.Fit prg.now gs.now p.now }
+    ensures sem { result ≡ true → specs.parts.Right prg.now gs.now p.now t }
 {
     if t >= p.parts.len() { return false; }
     let q = p.parts[t];
-    typed_joint::part_ok(prg, &p.cert.goals, &p.joint, q.book, q.pact, file, q.at, log)
+    typed_joint::part_ok(prg, gs, &p.joint, q.book, q.pact, file, q.at, log)
 }
 
 // Part t is contract i of book k, and it is marked.
-fn marked(p: &Plan, marks: &[bool], t: usize, k: usize, i: usize) -> bool
+fn marked(p: &Shelf, marks: &[bool], t: usize, k: usize, i: usize) -> bool
     ensures sem { result ≡ true → specs.parts.Marked p.now marks.now k i }
 {
     if t >= marks.len() || t >= p.parts.len() { return false; }
@@ -99,7 +115,7 @@ fn marked(p: &Plan, marks: &[bool], t: usize, k: usize, i: usize) -> bool
 }
 
 // All contracts of book k are marked. Their parts start with number from.
-fn book_done(p: &Plan, marks: &[bool], k: usize, from: usize) -> bool
+fn book_done(p: &Shelf, marks: &[bool], k: usize, from: usize) -> bool
     requires inside { k < length p.now.joint.sides }
     ensures sem { result ≡ true → specs.parts.BookDone p.now marks.now k }
 {
@@ -113,7 +129,7 @@ fn book_done(p: &Plan, marks: &[bool], k: usize, from: usize) -> bool
 }
 
 // All contracts of all books are marked.
-fn done(p: &Plan, marks: &[bool]) -> bool
+fn done(p: &Shelf, marks: &[bool]) -> bool
     ensures sem { result ≡ true → specs.parts.DoneTo p.now marks.now (length p.now.joint.sides) }
 {
     let mut from: usize = 0;
@@ -126,17 +142,26 @@ fn done(p: &Plan, marks: &[bool]) -> bool
     true
 }
 
-/// The claim of the certificate, once every part is marked. A mark stands for
-/// a successful check of the part with its number.
+/// The books, once every part is marked. A mark stands for a successful check
+/// of the part with its number.
+pub fn proved(prg: &[u8], gs: &[GoalRec], p: Shelf, marks: &[bool]) -> Option<Aid>
+    requires fit { specs.parts.Fit prg.now gs.now p }
+    requires shown { specs.parts.Shown prg.now gs.now p marks.now }
+    ensures sound { (e : types.typed_joint-Aid) → result ≡ some e → specs.typed_bond.Sound prg.now gs.now e }
+{
+    if !done(&p, marks) { return None; }
+    Some(Aid { book: typed_pass::none(), joint: p.joint })
+}
+
+/// The claim of the certificate, once every part is marked.
 pub fn close(
     prg: &[u8], bytes: &[u8], p: Plan, marks: &[bool], contracts: bool, log: &mut Location, hints: &[u8],
 ) -> Result<VerifiedClaim, CertError>
     requires ready { specs.parts.Ready prg.now bytes.now p }
-    requires shown { specs.parts.Shown prg.now p marks.now }
+    requires shown { specs.parts.Shown prg.now p.cert.goals p.shelf marks.now }
     ensures r3 { (c : types.cert-VerifiedClaim) → result ≡ Ok c → specs.batch.Sound prg.now bytes.now c }
 {
-    if !done(&p, marks) { return Err(CertError::UncoveredSuccessor); }
-    let aid = Aid { book: typed_pass::none(), joint: p.joint };
+    let Some(aid) = proved(prg, &p.cert.goals, p.shelf, marks) else { return Err(CertError::UncoveredSuccessor) };
     let t = check_certificate_v3_core(prg, &p.cert, &p.pots, bytes, p.off, p.count, contracts, &aid, log, hints)?;
     Ok(VerifiedClaim {
         bound_t: t,

@@ -21,7 +21,7 @@ from tests.test_lift_joint import (
 
 THREADS = (1, 2, 4, 8)
 OLD_FORM = "--threads needs a compact file of books: format 5, 6 or 7 instead of 1, 2 or 3"
-MODES = "--threads needs --joint, without --via, --segment or --also"
+MODES = "--threads needs --joint without --via or --segment, or tables with --also or --gates"
 NUMBERS = "expected --threads with a number from 1 to 16"
 
 
@@ -207,7 +207,6 @@ class OptionTests(JointCase):
             (*segment, "--segment-joint", "f"),
             (*segment, "--then", "1", "1", "t", "--then-joint", "f"),
             ("--joint", "f", *segment, "--then", "1", "1", "t"),
-            (*segment, "--also", "t", "--also-joint", "f"),
         ):
             with self.subTest(args=args):
                 self.rejects(self.run_args(*args, "--threads", "2"), MODES)

@@ -2018,9 +2018,16 @@ runs the tests of the other formats with it.
 
 `liftcheck ROM CERT --joint FILE --threads N` checks the contracts of a compact file on N
 threads, from 1 to 16. The line it prints, the message of a refusal and the theorem behind
-them are the same as without the option. It works with a raw v3 certificate, and not
-together with `--via`, `--segment` or `--also`. A file of format 1, 2 or 3 is refused,
-because there the rows of a contract can only be found by reading all rows before them.
+them are the same as without the option. It works with a raw v3 certificate. A file of
+format 1, 2 or 3 is refused, because there the rows of a contract can only be found by
+reading all rows before them.
+
+With several tables (`--also`) or gates (`--gates`, see below) the option is for every file
+of books: that of `--segment-joint`, those of `--also-joint` and those of `--gate-joint`.
+They are still read one after the other, so only one file is in memory at a time. What
+comes after a file, which is the rows of the gates that it serves and the members of the
+table, stays on one thread. A file of format 1, 2 or 3 is allowed there, and one thread
+reads it. The option can't be used with `--via` and a single table.
 
 The program reads the file up to the rows and hops over the listings to find where each of
 them starts ([`parts.rt`](../crates/lift/src/parts.rt)). Then each thread takes the next
@@ -2036,8 +2043,8 @@ the option.
 Which thread takes what is not part of the proof. Each thread returns a list of marks, and
 what is proved is that a marked contract does what it says (`Shown` in
 [`Parts.antt`](../crates/lift/specs/Parts.antt)). At the end the program goes through all
-contracts of all books and looks for the mark of each, and only then uses the books for
-the certificate. One contract is never split, so the time can't fall below that of the
+contracts of all books and looks for the mark of each (`parts::proved`), and only then uses
+the books for the certificate or for the rows of the gates. One contract is never split, so the time can't fall below that of the
 largest one.
 
 #### Gates
