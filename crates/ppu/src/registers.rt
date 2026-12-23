@@ -13,6 +13,32 @@ use super::palette;
 use super::timing;
 use super::Ppu;
 
+/// Where in the CPU's cycle an access falls, as the PPU's dots see it. The effects of a write to
+/// `$2001`, of the second write to `$2006` and of any access to `$2007` wait for the end of the
+/// access, when M2 falls, and then for the PPU's own clock. So the dot in which they land depends
+/// on which dots begin, and which reach their middle, before M2 falls.
+/// https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+/// Read from a switch-level simulation of the 2A03 and the 2C02 in all four positions of the two
+/// clocks (docs/semantics-ppu.md).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Moment {
+    /// Dots that still begin before M2 falls.
+    pub starts: u8,
+    /// Dots that still reach their middle before M2 falls.
+    pub middles: u8,
+    /// Whether the PPU had a row of OAM open when M2 rose, and when the CPU's byte then replaced
+    /// what was on the data bus before.
+    pub open_at_rise: bool,
+    pub open_at_value: bool,
+}
+
+/// The moment that stands for an access whose place in the cycle is not given.
+pub fn some_moment() -> Moment
+    ensures sem { result ≡ specs.some_moment }
+{
+    Moment { starts: 2, middles: 2, open_at_rise: false, open_at_value: false }
+}
+
 /// Advances the per-bit I/O latch decay timers by one dot.
 /// Each bit decays independently to 0 once unrefreshed for `latch_decay_dots`.
 /// Pinned by ppu_open_bus/ppu_open_bus.nes.
@@ -66,7 +92,7 @@ fn refresh_latch(ppu: &mut Ppu, value: u8, mask: u8)
 }
 
 /// Handles a CPU read of register `reg` (0-7, i.e. $2000-$2007).
-pub fn read(ppu: &mut Ppu, reg: u16, cart: &mut Cart) -> u8
+pub fn read(ppu: &mut Ppu, reg: u16, moment: Moment, cart: &mut Cart) -> u8
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
         × (ppu.new.scanline ≡ ppu.old.scanline)
@@ -75,12 +101,12 @@ pub fn read(ppu: &mut Ppu, reg: u16, cart: &mut Cart) -> u8
     }
     ensures status_clears { (bit_and reg 7 ≡ 2) → (ppu.new.vblank ≡ false) × (ppu.new.w ≡ false) }
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
-    ensures sem { (ppu.new, cart.new, result) ≡ specs.reg_read ppu.old reg cart.old }
+    ensures sem { (ppu.new, cart.new, result) ≡ specs.reg_read ppu.old reg moment cart.old }
 {
     match reg & 7 {
         2 => read_status(ppu),
-        4 => read_oam_data(ppu),
-        7 => read_data(ppu, cart),
+        4 => read_oam_data(ppu, moment),
+        7 => read_data(ppu, moment, cart),
         // Write-only registers return the shared I/O latch without refreshing it.
         _ => ppu.io_latch,
     }
@@ -99,7 +125,7 @@ pub fn write(ppu: &mut Ppu, reg: u16, data: u8, cart: &mut Cart)
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
     ensures sem { (ppu.new, cart.new) ≡ specs.reg_write ppu.old reg «data» cart.old }
 {
-    write_with_bus(ppu, reg, data, data, false, 0, cart);
+    write_with_bus(ppu, reg, data, data, false, some_moment(), cart);
 }
 
 /// Handles a CPU write of `data` to register `reg` (0-7, i.e. $2000-$2007),
@@ -131,15 +157,15 @@ pub fn write(ppu: &mut Ppu, reg: u16, data: u8, cart: &mut Cart)
 ///   (dot at 5) do not. `ppu.dot == 258` indicates dot 257's `copy_horizontal`
 ///   just ran on the current rendering scanline.
 ///
-/// `quarter` is how long ago the last dot ended, in quarters of a dot. Only a write
-/// to `$2001` that turns rendering off uses it (`sprites::eval_stop`).
+/// `moment` says where in the CPU's cycle the write falls. `$2000`, `$2003`, `$2004` and `$2005`
+/// do not use it.
 pub fn write_with_bus(
     ppu: &mut Ppu,
     reg: u16,
     data: u8,
     prev_bus: u8,
     early_dot: bool,
-    quarter: u8,
+    moment: Moment,
     cart: &mut Cart,
 )
     ensures keeps_pos {
@@ -151,7 +177,7 @@ pub fn write_with_bus(
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
     ensures sem {
         (ppu.new, cart.new)
-        ≡ specs.reg_write_with_bus ppu.old reg «data» prev_bus early_dot quarter cart.old
+        ≡ specs.reg_write_with_bus ppu.old reg «data» prev_bus early_dot moment cart.old
     }
 {
     refresh_latch(ppu, data, 0xFF);
@@ -176,20 +202,75 @@ pub fn write_with_bus(
             ppu.mask = data;
             let want_active = (data & 0x18) != 0;
             if want_active != ppu.rendering_active || ppu.mask_delay > 0 {
-                super::sprites::eval_stop(ppu, want_active, quarter);
                 ppu.mask_next_active = want_active;
-                ppu.mask_delay = super::MASK_RENDER_DELAY_DOTS;
+                ppu.mask_delay = mask_wait(moment);
+                ppu.bg.early = moment.starts > moment.middles;
             }
         }
         2 => {}
         3 => {
-            ppu.oam_addr = data;
+            write_oam_addr(ppu, data, prev_bus, moment);
         }
         4 => write_oam_data(ppu, data),
         5 => write_scroll(ppu, data),
-        6 => write_addr(ppu, data, cart),
-        7 => write_data(ppu, data, cart),
+        6 => write_addr(ppu, data, moment, cart),
+        7 => write_data(ppu, data, moment, cart),
         _ => {}
+    }
+}
+
+/// A write to `$2003`. OAMADDR follows the data bus for as long as M2 is high, first the byte that
+/// was there before (`before`, `$20` for `STA $2003`) and then the CPU's, and no step of
+/// evaluation moves it (`addr_held`). When M2 falls just as evaluation loads the next address, in
+/// the first half of an odd dot, the write is lost. Read from the 2C02's netlist in all four
+/// positions of the clocks (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/PPU_registers#OAMADDR
+/// https://www.nesdev.org/wiki/Visual_2C02
+fn write_oam_addr(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.reg_write_oam_addr ppu.old «data» before moment }
+{
+    let ago: u16 = if moment.open_at_rise { 2 } else { 1 };
+    let at_addr = !ppu.rendering_active || super::sprites::uses_primary(ppu, ppu.dot.saturating_sub(ago));
+    if at_addr && ppu.oam_prerender_copy {
+        spoil_rows(ppu, data, before, moment);
+    }
+    let falls = (ppu.dot + moment.starts as u16).saturating_sub(1);
+    if !super::sprites::reloads_addr(ppu, falls) || moment.starts <= moment.middles {
+        ppu.oam_addr = data;
+    }
+    ppu.spr.addr_held = moment.starts > 1;
+    let last = ppu.dot.saturating_sub(1);
+    if ppu.rendering_active && last > 64 && super::sprites::uses_primary(ppu, last) {
+        ppu.spr.oam_read_latch = super::sprites::primary_byte(ppu, data);
+    }
+}
+
+/// What a write to `$2003` does to OAM: when OAMADDR changes while the PPU has the row at OAMADDR
+/// open, the row it goes to takes a copy of the open one. As it changes twice, one write can spoil
+/// two rows. Each happens in two of the four positions of the clocks. PPUs without
+/// `oam_prerender_copy` are free of it.
+/// https://www.nesdev.org/wiki/Errata#Video
+/// https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+fn spoil_rows(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.reg_spoil_rows ppu.old «data» before moment }
+{
+    if moment.open_at_rise {
+        super::sprites::copy_row(ppu, super::sprites::addr_at_rise(ppu) >> 3, before >> 3);
+    }
+    if moment.open_at_value {
+        super::sprites::copy_row(ppu, before >> 3, data >> 3);
     }
 }
 
@@ -233,54 +314,56 @@ fn read_status(ppu: &mut Ppu) -> u8
     status
 }
 
-fn read_oam_data(ppu: &mut Ppu) -> u8
+/// The byte that the PPU drives while it renders, which a read of `$2004` returns. The CPU takes the
+/// bus when M2 falls, and the chip shows there what it drove in the last dot that has ended by then.
+/// In three positions of the clocks two more dots begin before that, and it is the first of them,
+/// `ppu.dot`, which has not run yet. In the fourth only one does (`moment.starts`), so it is the dot
+/// that has just run, and `oam_read_latch` is what it drove.
+///
+/// Nothing is evaluated on the pre-render line (`pre`), but the chip addresses secondary OAM all
+/// along it, and drives $FF in the dots of the clear without writing anything. Both are read from
+/// the 2C02's netlist (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+/// https://www.nesdev.org/wiki/Visual_2C02
+fn rendering_byte(ppu: &Ppu, moment: Moment, pre: bool) -> u8
+    ensures sem { result ≡ specs.reg_rendering_byte ppu.now moment pre }
+{
+    let ran = moment.starts < 2 && ppu.dot > 0;
+    let dot = if ran { ppu.dot - 1 } else { ppu.dot };
+    let secondary = ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize];
+    if dot == 0 || ran {
+        ppu.spr.oam_read_latch
+    } else if dot <= 64 {
+        0xFF
+    } else if pre || dot > 256 {
+        secondary
+    } else if dot & 1 == 1 {
+        super::sprites::primary_byte(ppu, ppu.oam_addr)
+    } else if ppu.spr.eval_end || ppu.spr.oam2_overflow {
+        secondary
+    } else {
+        ppu.spr.oam_read_latch
+    }
+}
+
+fn read_oam_data(ppu: &mut Ppu, moment: Moment) -> u8
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
         × (ppu.new.scanline ≡ ppu.old.scanline)
         × (ppu.new.dot ≡ ppu.old.dot)
         × (ppu.new.vblanks ≡ ppu.old.vblanks)
     }
-    ensures sem { (ppu.new, result) ≡ specs.reg_read_oam_data ppu.old }
+    ensures sem { (ppu.new, result) ≡ specs.reg_read_oam_data ppu.old moment }
 {
     let t = timing::region_timing(ppu.region);
-    let in_visible = ppu.scanline < t.visible_lines;
-    // https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
-    // https://www.nesdev.org/wiki/PPU_sprite_evaluation
-    // UNPINNED: `$2004` reads on pre-render dots 0..=256 (where secondary OAM
-    // clear and sprite evaluation do not run) are not pinned by a hardware test
-    // and currently fall through to primary OAM.
-    let in_pre_fetch = ppu.scanline == t.pre_render_line && ppu.dot >= 257 && ppu.dot <= 340;
-    let val = if (in_visible || in_pre_fetch) && ppu.rendering_enabled() {
-        // https://www.nesdev.org/wiki/PPU_registers#OAMDATA
-        // Return the byte driven on the current dot `ppu.dot` (which has not
-        // yet run `tick`), matching `clear_step`, `eval_step`, and `fetch_step`.
-        if ppu.dot >= 1 && ppu.dot <= 64 {
-            0xFF
-        } else if ppu.dot >= 65 && ppu.dot <= 256 {
-            if ppu.dot & 1 == 1 {
-                let mut b = ppu.oam[ppu.oam_addr as usize];
-                if (ppu.oam_addr & 3) == 2 {
-                    b &= 0xE3;
-                }
-                b
-            } else if ppu.spr.eval_oam1_overflow || ppu.spr.eval_oam2_full {
-                ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize]
-            } else {
-                ppu.spr.oam_read_latch
-            }
-        } else if ppu.dot >= 257 && ppu.dot <= 340 {
-            ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize]
-        } else {
-            ppu.spr.oam_read_latch
-        }
+    let pre = ppu.scanline == t.pre_render_line;
+    let val = if (ppu.scanline < t.visible_lines || pre) && ppu.rendering_enabled() {
+        rendering_byte(ppu, moment, pre)
     } else {
         // UNPINNED: exact byte returned by $2004 during PAL 2C07 forced OAM refresh
         // (scanlines 265..=310) is not documented on https://www.nesdev.org/wiki/PPU_OAM.
-        let mut b = ppu.oam[ppu.oam_addr as usize];
-        if (ppu.oam_addr & 3) == 2 {
-            b &= 0xE3;
-        }
-        b
+        super::sprites::primary_byte(ppu, ppu.oam_addr)
     };
     refresh_latch(ppu, val, 0xFF);
     val
@@ -335,7 +418,36 @@ fn write_scroll(ppu: &mut Ppu, data: u8)
     }
 }
 
-fn write_addr(ppu: &mut Ppu, data: u8, cart: &mut Cart)
+/// Copies `t` to `v` in an even dot, for a second write to `$2006`. Where the dot steps `v`
+/// anyway, at the end of a tile's fetches, both put their value on the same wires: `v` and `t` get
+/// the bits that are set in both, in the parts that the dot steps, which are the horizontal ones
+/// and at dot 256 the vertical ones too.
+/// https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
+pub fn land_address(ppu: &mut Ppu, dot: u16)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.reg_land_address ppu.old dot }
+{
+    let t = timing::region_timing(ppu.region);
+    let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
+    let fetching = (dot >= 1 && dot <= 256) || (dot >= 321 && dot <= 336);
+    if in_render_line && ppu.rendering_enabled() && fetching && dot & 7 == 0 {
+        timing::increment_x(ppu);
+        let mut parts: u16 = 0x041F;
+        if dot == 256 {
+            timing::increment_y(ppu);
+            parts = 0x7FFF;
+        }
+        ppu.t &= ppu.v | !parts;
+    }
+    ppu.v = ppu.t;
+}
+
+fn write_addr(ppu: &mut Ppu, data: u8, moment: Moment, cart: &mut Cart)
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
         × (ppu.new.scanline ≡ ppu.old.scanline)
@@ -343,7 +455,7 @@ fn write_addr(ppu: &mut Ppu, data: u8, cart: &mut Cart)
         × (ppu.new.vblanks ≡ ppu.old.vblanks)
     }
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
-    ensures sem { (ppu.new, cart.new) ≡ specs.reg_write_addr ppu.old «data» cart.old }
+    ensures sem { (ppu.new, cart.new) ≡ specs.reg_write_addr ppu.old «data» moment cart.old }
 {
     if ppu.warming_up {
         return;
@@ -356,7 +468,7 @@ fn write_addr(ppu: &mut Ppu, data: u8, cart: &mut Cart)
         let t = timing::region_timing(ppu.region);
         let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
         if in_render_line && ppu.rendering_enabled() {
-            ppu.v_copy_delay = super::V_COPY_DELAY_DOTS;
+            ppu.v_copy_delay = moment.starts + 1;
         } else {
             // UNPINNED: on hardware, the second $2006 write copies `t` into `v`
             // 1 to 1.5 PPU dots after the write completes (alignment-dependent).
@@ -375,7 +487,25 @@ fn write_addr(ppu: &mut Ppu, data: u8, cart: &mut Cart)
     }
 }
 
-fn read_data(ppu: &mut Ppu, cart: &mut Cart) -> u8
+/// Dots from a write to `$2001` until rendering is on or off as it says: the first dot that
+/// begins after M2 has fallen is the first one with the new state.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+fn mask_wait(moment: Moment) -> u8
+    ensures sem { result ≡ specs.mask_wait moment }
+{
+    if moment.starts == 0 { 1 } else { moment.starts }
+}
+
+/// Dots from an access to `$2007` while rendering until the PPU's own access to video memory:
+/// the third dot after the first one whose middle comes after M2 has fallen.
+/// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+fn access_wait(moment: Moment) -> u8
+    ensures sem { result ≡ specs.access_wait moment }
+{
+    moment.middles + super::PPUDATA_ACCESS_DOTS
+}
+
+fn read_data(ppu: &mut Ppu, moment: Moment, cart: &mut Cart) -> u8
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
         × (ppu.new.scanline ≡ ppu.old.scanline)
@@ -383,7 +513,7 @@ fn read_data(ppu: &mut Ppu, cart: &mut Cart) -> u8
         × (ppu.new.vblanks ≡ ppu.old.vblanks)
     }
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
-    ensures sem { (ppu.new, cart.new, result) ≡ specs.reg_read_data ppu.old cart.old }
+    ensures sem { (ppu.new, cart.new, result) ≡ specs.reg_read_data ppu.old moment cart.old }
 {
     let t = timing::region_timing(ppu.region);
     let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
@@ -395,7 +525,7 @@ fn read_data(ppu: &mut Ppu, cart: &mut Cart) -> u8
         // and still fill the buffer from the mirrored nametable beneath.
         // Only bits 5-0 are driven and refreshed on the I/O latch.
         if rendering {
-            ppu.ppudata_read_pending = super::PPUDATA_READ_DELAY_DOTS;
+            ppu.ppudata_read_pending = access_wait(moment);
         } else {
             // https://www.nesdev.org/wiki/PPU_registers#Reading_palette_RAM
             // Keep bit 12 high on the external bus; `cart.ppu_read` mirrors
@@ -417,7 +547,7 @@ fn read_data(ppu: &mut Ppu, cart: &mut Cart) -> u8
         }
         let prev = ppu.read_buffer;
         if rendering {
-            ppu.ppudata_read_pending = super::PPUDATA_READ_DELAY_DOTS;
+            ppu.ppudata_read_pending = access_wait(moment);
         } else {
             let val = cart.ppu_read(addr, &ppu.ciram);
             ppu.read_buffer = val;
@@ -435,7 +565,7 @@ fn read_data(ppu: &mut Ppu, cart: &mut Cart) -> u8
     ret
 }
 
-fn write_data(ppu: &mut Ppu, data: u8, cart: &mut Cart)
+fn write_data(ppu: &mut Ppu, data: u8, moment: Moment, cart: &mut Cart)
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
         × (ppu.new.scanline ≡ ppu.old.scanline)
@@ -443,7 +573,7 @@ fn write_data(ppu: &mut Ppu, data: u8, cart: &mut Cart)
         × (ppu.new.vblanks ≡ ppu.old.vblanks)
     }
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
-    ensures sem { (ppu.new, cart.new) ≡ specs.reg_write_data ppu.old «data» cart.old }
+    ensures sem { (ppu.new, cart.new) ≡ specs.reg_write_data ppu.old «data» moment cart.old }
 {
     let t = timing::region_timing(ppu.region);
     let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
@@ -455,12 +585,12 @@ fn write_data(ppu: &mut Ppu, data: u8, cart: &mut Cart)
         cart.ppu_write(addr, data, &mut ppu.ciram);
     }
     if rendering {
-        // Defer the coarse-X and Y increment by PPUDATA_WRITE_DELAY_DOTS
-        // (UNPINNED) so it can collide with dot 257's horizontal reload or
-        // pre-render dots 280..=304's vertical reload, matching $2007 reads.
+        // The access goes through the same states as a read, so its increment
+        // of coarse X and Y comes as late, and can collide with dot 257's horizontal reload or
+        // pre-render dots 280..=304's vertical reload.
         // https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
         // https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes
-        ppu.ppudata_read_pending = super::PPUDATA_PENDING_MAX;
+        ppu.ppudata_read_pending = super::PPUDATA_READ_MAX + access_wait(moment);
     } else {
         increment_v_after_data_access(ppu, cart);
     }

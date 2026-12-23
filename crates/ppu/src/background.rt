@@ -22,6 +22,12 @@ pub struct BgState {
     pub shift_pat_hi: u16,
     pub shift_at_lo: u16,
     pub shift_at_hi: u16,
+    /// Whether the switch of rendering that `Ppu::mask_delay` waits for comes in the first half
+    /// of its dot, before that dot's step of `v`.
+    pub early: bool,
+    /// Whether rendering was on in the dot before this one: the horizontal copy of dot 257 is
+    /// decided then.
+    pub was_on: bool,
     ghost latch_at_ok: { latch_at < 4 },
 }
 
@@ -38,6 +44,8 @@ impl BgState {
             shift_pat_hi: 0,
             shift_at_lo: 0,
             shift_at_hi: 0,
+            early: false,
+            was_on: false,
         }
     }
 }
@@ -163,6 +171,42 @@ pub fn bus_read(ppu: &mut Ppu, addr: u16, cart: &mut Cart) -> u8
     val
 }
 
+/// Whether rendering goes off in the first half of the dot that runs now. The step of `v` in that
+/// dot is then made all the same, but as outside rendering.
+pub fn stops_early(ppu: &Ppu) -> bool
+    ensures sem { result ≡ specs.bg_stops_early ppu.now }
+{
+    ppu.bg.early && ppu.mask_delay == 1 && !ppu.mask_next_active
+}
+
+/// The step of `v` at the end of a tile's fetches: coarse X, and at dot 256 fine Y as well (which
+/// `Ppu` does for itself). Where rendering has just gone off, the counters that the dot steps
+/// count as they do outside rendering: at dot 256 all of `v`, by 1 or 32, and elsewhere coarse X
+/// alone, by 1 and without a carry, or not at all where `$2000` asks for steps of 32. Read from a
+/// switch-level simulation of the 2C02 (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/PPU_scrolling#Wrapping_around
+fn step_v(ppu: &mut Ppu, dot: u16)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.bg_step_v ppu.old dot }
+{
+    if !stops_early(ppu) {
+        timing::increment_x(ppu);
+        return;
+    }
+    let by_32 = ppu.ctrl & 0x04 != 0;
+    if dot == 256 {
+        let step: u16 = if by_32 { 32 } else { 1 };
+        ppu.v = ppu.v.wrapping_add(step) & 0x7FFF;
+    } else if !by_32 {
+        ppu.v = (ppu.v & 0x7FE0) | (ppu.v.wrapping_add(1) & 0x001F);
+    }
+}
+
 /// Runs one step of the 8-dot background fetch cycle (dots 1..=256 and 321..=336).
 pub fn fetch_step(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
     ensures keeps_pos {
@@ -210,8 +254,8 @@ pub fn fetch_step(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
             let addr = pt_addr(ppu).wrapping_add(8) & 0x3FFF;
             ppu.bg.latch_hi = bus_read(ppu, addr, cart);
             load_shifters(ppu);
-            if !r7_inc {
-                timing::increment_x(ppu);
+            if !r7_inc && ppu.v_copy_delay != 1 {
+                step_v(ppu, dot);
             }
         }
         _ => {}

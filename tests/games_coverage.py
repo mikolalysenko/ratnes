@@ -480,7 +480,7 @@ def _build_behaviour_rows(kv):
             "PPU",
             "Mid-frame rendering enable/disable (`$2001` bits 3–4)",
             f"on {kv.get('ppu.render_on.visible', 0):,} / off {kv.get('ppu.render_off.visible', 0):,} (active on {kv.get('ppu.render_active_on.mid_frame', 0):,} / off {kv.get('ppu.render_active_off.mid_frame', 0):,})",
-            [("accuracycoin", "PPU Misc. / Rendering Flag Behavior")],
+            [("accuracycoin", "PPU Misc. / Rendering Flag Behavior"), ("accuracycoin", "Sprite Evaluation / OAM Corruption")],
         ))
     if kv.get("ppu.render_on.pre_render", 0) or kv.get("ppu.render_off.pre_render", 0):
         rows.append((
@@ -488,13 +488,6 @@ def _build_behaviour_rows(kv):
             "Pre-render scanline rendering toggle (`$2001` bits 3–4)",
             f"on {kv.get('ppu.render_on.pre_render', 0):,} / off {kv.get('ppu.render_off.pre_render', 0):,}",
             [("accuracycoin", "PPU Misc. / Rendering Flag Behavior")],
-        ))
-    if kv.get("ppu.oam_corrupt_pending", 0):
-        rows.append((
-            "PPU",
-            "OAM corruption on mid-scanline rendering disable",
-            f"{kv['ppu.oam_corrupt_pending']:,}",
-            [("accuracycoin", "Sprite Evaluation / OAM Corruption")],
         ))
     if kv.get("ppu.w2000_rendering.total", 0):
         rows.append((
