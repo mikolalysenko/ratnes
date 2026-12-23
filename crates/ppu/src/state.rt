@@ -12,6 +12,7 @@
 use cart::Region;
 
 use crate::background::BgState;
+use crate::pixel::PixelState;
 use crate::sprites::SpriteState;
 use crate::timing;
 use crate::Ppu;
@@ -176,9 +177,6 @@ fn load_bg(data: &[u8], pos: &mut usize) -> Result<BgState, PpuStateError>
     let latch_at = get_u8(data, pos)?;
     let latch_lo = get_u8(data, pos)?;
     let latch_hi = get_u8(data, pos)?;
-    if latch_at > 3 {
-        return Err(PpuStateError::InvalidValue);
-    }
     let shift_pat_lo = get_u16(data, pos)?;
     let shift_pat_hi = get_u16(data, pos)?;
     let shift_at_lo = get_u16(data, pos)?;
@@ -312,6 +310,42 @@ fn load_spr(data: &[u8], pos: &mut usize) -> Result<SpriteState, PpuStateError>
     })
 }
 
+fn save_pixel(pixel: &PixelState, out: &mut Vec<u8>)
+    ensures codec { out.new ≡ out.old ++ specs.encode_pixel pixel.now }
+{
+    out.push(pixel.tile_lo);
+    out.push(pixel.tile_hi);
+    out.push(pixel.attr_lo);
+    out.push(pixel.attr_hi);
+    out.push(pixel.sprite);
+    out.push(pixel.fine_x);
+    out.push(pixel.mask);
+    out.push(pixel.out[0]);
+    out.push(pixel.out[1]);
+    out.push(pixel.color);
+}
+
+fn load_pixel(data: &[u8], pos: &mut usize) -> Result<PixelState, PpuStateError>
+    requires { pos.old ≤ length «data».now }
+    ensures { pos.new ≤ length «data».now }
+    ensures codec { specs.decode_step specs.decode_pixel «data».now pos.old pos.new result }
+{
+    let tile_lo = get_u8(data, pos)?;
+    let tile_hi = get_u8(data, pos)?;
+    let attr_lo = get_u8(data, pos)?;
+    let attr_hi = get_u8(data, pos)?;
+    let sprite = get_u8(data, pos)?;
+    let fine_x = get_u8(data, pos)?;
+    let mask = get_u8(data, pos)?;
+    let out0 = get_u8(data, pos)?;
+    let out1 = get_u8(data, pos)?;
+    let color = get_u8(data, pos)?;
+    if fine_x > 7 || out0 > 31 || out1 > 31 || color > 63 {
+        return Err(PpuStateError::InvalidValue);
+    }
+    Ok(PixelState { tile_lo, tile_hi, attr_lo, attr_hi, sprite, fine_x, mask, out: [out0, out1], color })
+}
+
 fn write_common(ppu: &Ppu, include_full: bool, out: &mut Vec<u8>)
     ensures codec { out.new ≡ out.old ++ specs.encode_common include_full ppu.now }
 {
@@ -354,8 +388,9 @@ fn write_common(ppu: &Ppu, include_full: bool, out: &mut Vec<u8>)
     out.push(ppu.bus_data);
     out.push(ppu.ppudata_read_pending);
     out.push(ppu.ppudata_read_cooldown);
-    put_u16(out, ppu.out_pipe[0]);
-    put_u16(out, ppu.out_pipe[1]);
+    out.push(ppu.ctrl_out);
+    out.push(ppu.mask_out);
+    out.push(ppu.out_wait);
     out.push(ppu.io_latch);
     let mut i = 0;
     while i < 8 {
@@ -366,7 +401,6 @@ fn write_common(ppu: &Ppu, include_full: bool, out: &mut Vec<u8>)
     put_bool(out, ppu.vblank);
     put_bool(out, ppu.sprite0_hit);
     put_bool(out, ppu.sprite_overflow);
-    put_bool(out, ppu.sprite0_hit_pending);
     put_bool(out, ppu.sprite_overflow_pending);
     put_bool(out, ppu.suppress_vbl);
     put_bool(out, ppu.suppress_nmi);
@@ -375,6 +409,7 @@ fn write_common(ppu: &Ppu, include_full: bool, out: &mut Vec<u8>)
 
     save_bg(&ppu.bg, out);
     save_spr(&ppu.spr, out);
+    save_pixel(&ppu.pixel, out);
 }
 
 /// Appends the full canonical encoding of `ppu` to `out`.
@@ -441,12 +476,12 @@ fn load_regs_and_flags(data: &[u8], pos: &mut usize, ppu: &mut Ppu) -> Result<()
     let bus_data = get_u8(data, pos)?;
     let ppudata_read_pending = get_u8(data, pos)?;
     let ppudata_read_cooldown = get_u8(data, pos)?;
-    let out_pipe0 = get_u16(data, pos)?;
-    let out_pipe1 = get_u16(data, pos)?;
+    let ctrl_out = get_u8(data, pos)?;
+    let mask_out = get_u8(data, pos)?;
+    let out_wait = get_u8(data, pos)?;
     if ppudata_read_pending > super::PPUDATA_PENDING_MAX
         || ppudata_read_cooldown > super::PPUDATA_WRITE_COOLDOWN
-        || out_pipe0 > 511
-        || out_pipe1 > 511
+        || out_wait > super::MASK_WAIT_MAX
     {
         return Err(PpuStateError::InvalidValue);
     }
@@ -460,7 +495,6 @@ fn load_regs_and_flags(data: &[u8], pos: &mut usize, ppu: &mut Ppu) -> Result<()
     let vblank = get_bool(data, pos)?;
     let sprite0_hit = get_bool(data, pos)?;
     let sprite_overflow = get_bool(data, pos)?;
-    let sprite0_hit_pending = get_bool(data, pos)?;
     let sprite_overflow_pending = get_bool(data, pos)?;
     let suppress_vbl = get_bool(data, pos)?;
     let suppress_nmi = get_bool(data, pos)?;
@@ -482,13 +516,14 @@ fn load_regs_and_flags(data: &[u8], pos: &mut usize, ppu: &mut Ppu) -> Result<()
     ppu.bus_data = bus_data;
     ppu.ppudata_read_pending = ppudata_read_pending;
     ppu.ppudata_read_cooldown = ppudata_read_cooldown;
-    ppu.out_pipe = [out_pipe0, out_pipe1];
+    ppu.ctrl_out = ctrl_out;
+    ppu.mask_out = mask_out;
+    ppu.out_wait = out_wait;
     ppu.io_latch = io_latch;
     ppu.latch_age = latch_age;
     ppu.vblank = vblank;
     ppu.sprite0_hit = sprite0_hit;
     ppu.sprite_overflow = sprite_overflow;
-    ppu.sprite0_hit_pending = sprite0_hit_pending;
     ppu.sprite_overflow_pending = sprite_overflow_pending;
     ppu.suppress_vbl = suppress_vbl;
     ppu.suppress_nmi = suppress_nmi;
@@ -541,5 +576,6 @@ pub fn load(data: &[u8], expect_region: Region) -> Result<(Ppu, usize), PpuState
     load_regs_and_flags(data, &mut pos, &mut ppu)?;
     ppu.bg = load_bg(data, &mut pos)?;
     ppu.spr = load_spr(data, &mut pos)?;
+    ppu.pixel = load_pixel(data, &mut pos)?;
     Ok((ppu, pos))
 }
