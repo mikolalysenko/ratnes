@@ -4,7 +4,7 @@
 -- https://www.nesdev.org/wiki/Clock_rate
 -- https://www.nesdev.org/wiki/PPU_frame_timing
 -- https://www.nesdev.org/wiki/PPU_registers
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use bit_and, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.cart.types use Ntsc
 from Rattle.cpu.types use Pins
 from Rattle.lift.crate.proofs.R1External use traffic
@@ -14,15 +14,16 @@ from Rattle.lift.crate.proofs.R1Location use Drop
 from Rattle.lift.crate.proofs.R1Position use Rules, Valid
 from Rattle.lift.crate.proofs.R1Reg use Still, valid
 from Rattle.lift.crate.proofs.R1Slice use
-    access, actor, first, instant, lines, second, third, updated
+    access, actor, first, instant, lines, moment, second, third, updated
 from Rattle.lift.crate.proofs.R1Span use Span, combine, join, slice
 from Rattle.nes.specs.Clock use timing_spec
-from Rattle.nes.specs.CpuView use access_at, early_register, is_ppu_status_read_for_spec
+from Rattle.nes.specs.CpuView use
+    access_at, early_register, is_ppu_status_read_for_spec, lines_moment, read_moment
 from Rattle.nes.specs.Dma use dma_step
 from Rattle.nes.types use Input, Nes, Output, dma-BusOwner as Owner
+from Rattle.ppu.specs.Ppu use ppu_blank_line, ppu_vblank_ends_next
 from Rattle.ppu.types use Ppu
-from RattleGenerated.Prelude use Bool, cond, false, true, ◌≡◌
-from native.Bool use leb
+from RattleGenerated.Prelude use Bool, cond, eqb, false, leb, ltb, true, ◌&&◌, ◌≡◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
@@ -47,23 +48,47 @@ insert a b z t before clk kept drop =
         time = w ∙ before.time; end = rw w before.end; cap = λ pos. rw w (before.cap pos)
     }
 
--- A write to the cartridge comes last, at `lines_at`, and one to most of the PPU's
--- registers early, at `read_at`.
-early : (k : Owner) (store : Bool) (addr : ℕ) → access_at (timing_spec Ntsc) k store addr ≤ 11
-early Owner.Cpu false _ = omega
-early Owner.Cpu true addr = elim (cases-bit (leb 16416 addr)) [
+-- A write to the cartridge comes last, at `lines_at`; a read of the status register
+-- in a blank line comes first, two clocks into the cycle.
+reads : (addr : ℕ) (blank : Bool) → read_moment (timing_spec Ntsc) addr blank ≤ 7
+reads addr blank = elim (cases-bit
+    (blank && leb 8192 addr && ltb addr 16384 && eqb (bit_and addr 7) 2)) [
+    inl on ↦ rw on omega | inr off ↦ rw off omega ]
+
+early : (k : Owner) (store : Bool) (addr : ℕ) (blank : Bool) →
+    access_at (timing_spec Ntsc) k store addr blank ≤ 7
+early Owner.Cpu false addr blank = reads addr blank
+early Owner.Cpu true addr blank = elim (cases-bit (leb 16416 addr)) [
     inl board ↦ rw board omega
     | inr own ↦ elim (cases-bit (early_register addr)) [
         inl ppu ↦ rw own (rw ppu omega) | inr other ↦ rw own (rw other omega) ] ]
-early Owner.HaltRepeat _ _ = omega
-early (Owner.OamRead _) _ _ = omega
-early (Owner.OamWrite _) _ _ = omega
-early (Owner.DmcRead _) _ _ = omega
+early Owner.HaltRepeat _ addr blank = reads addr blank
+early (Owner.OamRead addr) _ _ blank = reads addr blank
+early (Owner.OamWrite _) _ _ _ = omega
+early (Owner.DmcRead addr) _ _ blank = reads addr blank
 
-limit : (a : Nes) (f : Pins) → a.region ≡ Ntsc → instant a f ≤ 11
+limit : (a : Nes) (f : Pins) → a.region ≡ Ntsc → instant a f ≤ 7
 limit a f region =
-    subst (λ r. access_at (timing_spec r) (actor a f) f.write f.addr ≤ 11) (sym region)
-        (early (actor a f) f.write f.addr)
+    subst (λ r. access_at (timing_spec r) (actor a f) f.write f.addr (ppu_blank_line a.ppu) ≤ 7)
+        (sym region) (early (actor a f) f.write f.addr (ppu_blank_line a.ppu))
+
+-- The sample never comes before the access, nor after `lines_at`.
+window : (see ends : Bool) (at : ℕ) → at ≤ 7 →
+    let m = lines_moment (timing_spec Ntsc) see ends at in (at ≤ m) × (m ≤ 7)
+window see false at h = (h, omega)
+window true true at h = (h, omega)
+window false true at h = elim (cases-bit (ltb at 7)) [
+    inl on ↦ let lt : at < 7 = grind only on in rw on (omega only lt, omega)
+    | inr off ↦ rw off (h, omega) ]
+
+between : (a : Nes) (f : Pins) (i : Input) (o : Output) → a.region ≡ Ntsc →
+    (instant a f ≤ moment a f i o) × (moment a f i o ≤ 7)
+between a f i o region =
+    let see = is_ppu_status_read_for_spec a.region (actor a f) f.write f.addr in
+    let ends = ppu_vblank_ends_next (access a f i o).0.ppu in
+    subst (λ r. let m = lines_moment (timing_spec r) see ends (instant a f) in
+        (instant a f ≤ m) × (m ≤ 7)) (sym region)
+        (window see ends (instant a f) (limit a f region))
 
 sample : (n : Nes) (k : Owner) (v : ℕ) (test : Bool) →
     let z = (updated n k v test).0 in
@@ -82,17 +107,18 @@ sweep rules a f i o region ok =
     let u = (second a f i o).0 in
     let v = (lines a f i o).0 in
     let access-time = limit a f region in
-    let lines-at : t.lines_at ≡ 11 = rw region refl in
+    let sampled = between a f i o region in
+    let m = moment a f i o in
     let end-at : t.cpu_div ≡ 12 = rw region refl in
     let a1 = slice rules n o (instant a f) region ok (omega only access-time) in
     let taken = traffic x (actor a f) f.addr f.«data» f.write i in
     let a2 = insert a x y (instant a f) a1 taken.1 taken.3 (taken.4 rules.flags) in
     let mid = taken.2 ∙ region in
-    let b1 = slice rules y (first a f o).1 t.lines_at mid a2.valid (omega only lines-at) in
+    let b1 = slice rules y (first a f o).1 m mid a2.valid (omega only sampled.1) in
     let s = sample u (actor a f) (access a f i o).1
         (is_ppu_status_read_for_spec a.region (actor a f) f.write f.addr) in
-    let b2 = insert y u v t.lines_at b1 s.1 s.2 s.3 in
+    let b2 = insert y u v m b1 s.1 s.2 s.3 in
     let c = slice rules v (second a f i o).1 t.cpu_div (s.0 ∙ mid) b2.valid (omega only end-at) in
-    let past = combine a2 b2 (omega only (access-time, lines-at)) in
-    let total = combine past c (omega only (lines-at, end-at)) in
+    let past = combine a2 b2 (omega only sampled.0) in
+    let total = combine past c (omega only (sampled.1, end-at)) in
     subst (Slice a (third a f i o).0) end-at total
