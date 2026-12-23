@@ -331,6 +331,11 @@ to our frame `k - 1`.
 - On FM2 write, one blank frame is prepended before frame `0` when the movie
   is non-empty. An empty movie stays empty.
 
+FM2 files may have blank lines, in the header and between frames. The
+[format's page](https://fceux.com/web/FM2.html) does not mention them, but
+published movies have them. They mean nothing: the parser skips them, and the
+writer makes none.
+
 **Known gap:** a reset in the middle of an FM2 also costs FCEUX two dead
 frames (`ppudead = 2`). Mid-movie reset offset handling is neither implemented
 nor tested.
