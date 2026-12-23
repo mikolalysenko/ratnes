@@ -1,0 +1,279 @@
+//! Tables that may hand a run over to each other, in circles too: a life lost
+//! in a later table goes on in an earlier one. See specs/Ring.antt.
+//!
+//! The steps are separate calls, so that the caller can read the books of one
+//! table at a time: decode_all, cross, check_next for each table, joined.
+#![dialect(Rust)]
+
+use crate::abs::{AbsState, TB_TRUE};
+use crate::batch::{free_shifts, link, ports, prepare, same_goals, shelf, Plan, Suffix, Via};
+use crate::cert::{
+    validate_structure_raw, member_subsumes_state_raw, member_to_abs_state_raw, CertError, GoalRec, MemberRec,
+};
+use crate::cert_v3::{check_prefix_v3, parse_cert_v3_tables, Location, Stage};
+use crate::pot::PotRecV3;
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
+/// A decoded table. The rows from end on are its exits.
+pub struct Open {
+    pub(crate) table: Suffix,
+    pub(crate) end: usize,
+}
+
+/// The next count exits of table from go to as many rows of table to, the
+/// first of them to row.
+#[derive(Debug, Copy, Clone)]
+pub struct Hand {
+    pub from: usize,
+    pub count: usize,
+    pub to: usize,
+    pub row: usize,
+}
+
+// How many exits of table t the hands speak of, or None if that is over cap.
+fn asked(hands: &[Hand], t: usize, cap: usize) -> Option<usize> {
+    let mut n: usize = 0;
+    let mut k: usize = 0;
+    while k < hands.len() {
+        let h = hands[k];
+        if h.from == t {
+            if n > cap || h.count > cap - n { return None; }
+            n += h.count;
+        }
+        k += 1;
+    }
+    Some(n)
+}
+
+// The table, the first row and the place after it for exit number i of table t.
+fn target(hands: &[Hand], t: usize, i: usize) -> Option<(usize, usize, usize)> {
+    let mut left = i;
+    let mut k: usize = 0;
+    while k < hands.len() {
+        let h = hands[k];
+        if h.from == t {
+            if left < h.count { return Some((h.to, h.row, left)); }
+            left -= h.count;
+        }
+        k += 1;
+    }
+    None
+}
+
+fn decode(d: &[u8], hands: &[Hand], t: usize) -> Result<Open, CertError>
+    ensures decoded { (o : types.ring-Open) → result ≡ Ok o → specs.ring.Decoded d.now o }
+{
+    let (cert, pots, flags, off, count) = parse_cert_v3_tables(d)?;
+    if flags != 3 || !cert.wait_for_start || !cert.require_dmc_silent {
+        return Err(CertError::BadFlags);
+    }
+    let n = cert.members.len();
+    let Some(exits) = asked(hands, t, n) else { return Err(CertError::BadCount) };
+    if exits >= n { return Err(CertError::BadCount); }
+    if !ports(&cert, n - exits) { return Err(CertError::BadCount); }
+    validate_structure_raw(&cert, d, off, count, true, true)?;
+    Ok(Open { table: Suffix { cert, pots, off, count }, end: n - exits })
+}
+
+/// Read every table. The last rows of each are the exits that the hands ask
+/// for, and no other row may look like one.
+pub fn decode_all(ds: &[Vec<u8>], hands: &[Hand], log: &mut Location) -> Result<Vec<Open>, CertError>
+    ensures decoded {
+        (os : List types.ring-Open) → result ≡ Ok os → specs.ring.DecodedTo ds.now os (length os)
+    }
+{
+    let mut os: Vec<Open> = Vec::new();
+    let mut t: usize = 0;
+    while t < ds.len() {
+        log.table = t;
+        let o = decode(&ds[t], hands, t)?;
+        os.push(o);
+        t += 1;
+    }
+    Ok(os)
+}
+
+// Not an exit and not a split, so that a run takes a step from here. The
+// children of a split are later rows, and aux0 would be one of them.
+fn steady(o: &Open, j: usize) -> bool
+    ensures sem {
+        result ≡ true → (m : types.cert-MemberRec) →
+        get_elem? o.now.table.cert.members j ≡ some m → specs.ring.Steady o.now j m
+    }
+{
+    let n = o.table.cert.members.len();
+    if j >= o.end || j >= n { return false; }
+    let a = o.table.cert.members[j].aux0 as usize;
+    a <= j || a >= n
+}
+
+// The whole state a and not only a checkpoint in it, as in batch::funds.
+fn covers(d: &[u8], o: &Open, j: usize, gs: &[GoalRec], a: &AbsState, r: u32) -> bool
+    requires decoded { specs.ring.Decoded d.now o.now }
+    ensures sem { result ≡ true → specs.ring.Covers d.now o.now j gs.now a.now r }
+{
+    if j >= o.table.cert.members.len() || j >= o.table.pots.len() || !steady(o, j) { return false; }
+    if !o.table.cert.require_dmc_silent || !same_goals(gs, &o.table.cert.goals) { return false; }
+    let m = o.table.cert.members[j];
+    let v = o.table.pots[j];
+    if m.started != TB_TRUE || m.h < r || v.comb_mode != 0
+        || v.slot0.kind != 0 || v.slot1.kind != 0 || v.grid_flags != 0
+    {
+        return false;
+    }
+    member_subsumes_state_raw(&o.table.cert, d, o.table.off, o.table.count, true, j, a)
+}
+
+// An exit has a price of its own that doesn't depend on the state.
+fn plain(m: MemberRec, v: PotRecV3) -> bool
+    ensures sem { result ≡ true → (m.started ≡ 1) × specs.batch.Constant v × (v.slot0.dir ≡ 0) }
+{
+    m.started == TB_TRUE && v.comb_mode == 0 && v.slot0.dir == 0
+        && v.slot0.kind == 0 && v.slot1.kind == 0 && v.grid_flags == 0
+}
+
+// Exit i of table t goes to row j of table u.
+fn lands(
+    ds: &[Vec<u8>], os: &[Open], t: usize, i: usize, u: usize, j: usize, log: &mut Location,
+) -> Result<(), CertError>
+    requires decoded { specs.ring.DecodedTo ds.now os.now (length os.now) }
+    ensures sem {
+        result ≡ Ok tt → (d : List ℕ) (o : types.ring-Open) →
+        specs.ring.At ds.now os.now t d o → specs.ring.Lands ds.now os.now d o i
+    }
+{
+    if t >= ds.len() || t >= os.len() || u >= ds.len() || u >= os.len() { return Err(CertError::BadBounds); }
+    let o = &os[t];
+    if i >= o.table.cert.members.len() || i >= o.table.pots.len() { return Err(CertError::BadBounds); }
+    let m = o.table.cert.members[i];
+    let v = o.table.pots[i];
+    log.start(i, m, Stage::Exit);
+    log.target = j;
+    if !plain(m, v) { return Err(CertError::BadInitMember); }
+    if !steady(&os[u], j) {
+        log.stage = Stage::Idle;
+        return Err(CertError::BadSplit);
+    }
+    let a = member_to_abs_state_raw(&o.table.cert, &ds[t], o.table.off, o.table.count, true, i);
+    if !covers(&ds[u], &os[u], j, &o.table.cert.goals, &a, m.h) { return Err(CertError::BadInitMember); }
+    Ok(())
+}
+
+// Every exit of table t.
+fn leaves(ds: &[Vec<u8>], os: &[Open], hands: &[Hand], t: usize, log: &mut Location) -> Result<(), CertError>
+    requires decoded { specs.ring.DecodedTo ds.now os.now (length os.now) }
+    ensures sem {
+        result ≡ Ok tt → (d : List ℕ) (o : types.ring-Open) → specs.ring.At ds.now os.now t d o →
+        specs.ring.LandsTo ds.now os.now d o (length o.table.cert.members)
+    }
+{
+    if t >= os.len() { return Err(CertError::BadBounds); }
+    let end = os[t].end;
+    let c = &os[t].table.cert;
+    let mut i = end;
+    while i < c.members.len() {
+        let Some((u, row, place)) = target(hands, t, i - end) else { return Err(CertError::BadCount) };
+        if u >= os.len() || place >= os[u].table.cert.members.len()
+            || row >= os[u].table.cert.members.len() - place
+        {
+            log.start(i, c.members[i], Stage::Exit);
+            log.target = row;
+            return Err(CertError::BadBounds);
+        }
+        lands(ds, os, t, i, u, row + place, log)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Every exit goes to a root that covers it. This needs no book.
+pub fn cross(ds: &[Vec<u8>], os: &[Open], hands: &[Hand], log: &mut Location) -> Result<(), CertError>
+    requires decoded { specs.ring.DecodedTo ds.now os.now (length os.now) }
+    ensures crossed { result ≡ Ok tt → specs.ring.Crossed ds.now os.now (length os.now) }
+{
+    let mut t: usize = 0;
+    while t < os.len() {
+        log.table = t;
+        leaves(ds, os, hands, t, log)?;
+        t += 1;
+    }
+    log.stage = Stage::None;
+    Ok(())
+}
+
+/// The rows of table k before its exits. The books in extra are proved first
+/// and not needed afterwards.
+pub fn check_next(
+    prg: &[u8], ds: &[Vec<u8>], os: &[Open], k: usize, contracts: bool, extra: &[u8],
+    side: &mut Option<usize>, log: &mut Location, hints: &[u8],
+) -> Result<(), CertError>
+    requires decoded { specs.ring.DecodedTo ds.now os.now (length os.now) }
+    requires before { specs.ring.CheckedTo prg.now ds.now os.now k }
+    ensures checked { result ≡ Ok tt → specs.ring.CheckedTo prg.now ds.now os.now (k + 1) }
+{
+    log.table = k;
+    if k >= os.len() || k >= ds.len() { return Err(CertError::BadCount); }
+    let o = &os[k];
+    let book = shelf(prg, &o.table.cert.goals, extra, side, log)?;
+    check_prefix_v3(
+        prg, &o.table.cert, &o.table.pots, &ds[k], o.table.off, o.table.count, contracts, &book, o.end, log, hints,
+    )
+}
+
+// What the prefix has to allow, as in batch::chain_joined.
+fn header(p: &Plan, gs: &[GoalRec], delay: u32, r: u32, any_shifts: bool) -> Result<(), CertError>
+    ensures sem {
+        result ≡ Ok tt →
+        (p.now.cert.wait_for_start ≡ true) × (delay + r ≤ p.now.cert.bound_t)
+        × (any_shifts ≡ true → specs.batch.Free p.now.cert)
+    }
+{
+    if !p.cert.wait_for_start || !p.cert.require_dmc_silent { return Err(CertError::BadFlags); }
+    if delay == 0 || r == 0 || (delay as u64) + (r as u64) > p.cert.bound_t as u64 || gs.is_empty() {
+        return Err(CertError::BadBounds);
+    }
+    if any_shifts && !free_shifts(p) { return Err(CertError::BadInitMember); }
+    Ok(())
+}
+
+/// The cheap part of joined, so that a wrong price shows before the books are
+/// read. It proves nothing by itself: joined checks it again.
+pub fn ready(
+    prg: &[u8], meta: &[u8], data: &[u8], raw: bool, gs: &[GoalRec], delay: u32, r: u32, any_shifts: bool,
+) -> Result<(), CertError>
+    requires same { raw ≡ true → data.now ≡ meta.now }
+{
+    let p = prepare(prg, meta, data, raw)?;
+    header(&p, gs, delay, r, any_shifts)
+}
+
+/// The statement of batch::chain for the first table of a ring.
+pub fn joined(
+    prg: &[u8], meta: &[u8], data: &[u8], raw: bool, ds: &[Vec<u8>], os: &[Open], gs: &[GoalRec],
+    delay: u32, r: u32, any_shifts: bool, hints: &[u8], log: &mut Location,
+) -> Result<Via, CertError>
+    requires same { raw ≡ true → data.now ≡ meta.now }
+    requires decoded { specs.ring.DecodedTo ds.now os.now (length os.now) }
+    requires checked { specs.ring.CheckedTo prg.now ds.now os.now (length os.now) }
+    requires crossed { specs.ring.Crossed ds.now os.now (length os.now) }
+    ensures chain {
+        (v : types.batch-Via) → result ≡ Ok v → (d : List ℕ) → get_elem? ds.now 0 ≡ some d →
+        specs.batch.Chain prg.now meta.now data.now d gs.now delay r any_shifts v
+    }
+{
+    if ds.is_empty() || os.is_empty() { return Err(CertError::BadCount); }
+    let p = prepare(prg, meta, data, raw)?;
+    header(&p, gs, delay, r, any_shifts)?;
+    let f = &os[0].table;
+    if !same_goals(&p.cert.goals, &f.cert.goals) { return Err(CertError::BadMask); }
+    link(prg, data, &p, &ds[0], f, delay, r, gs, hints, log)?;
+    Ok(Via {
+        sampled: false,
+        before: p.cert.bound_t,
+        flags: p.flags,
+        silent: p.cert.require_dmc_silent,
+        goals: p.cert.goals,
+    })
+}
