@@ -70,6 +70,7 @@ pub fn quiet(cart: &Cart) -> u32 {
     match &cart.board {
         Board::Fme7(b) => quiet_fme7(b),
         Board::Fcg(b) => quiet_fcg(b),
+        Board::Paged(b) => quiet_paged(b),
         _ => 0,
     }
 }
@@ -89,6 +90,7 @@ pub fn clock(cart: &mut Cart, n: u32)
             clock_fme7(b, n);
         }
         Board::Fcg(b) => clock_fcg(b, n),
+        Board::Paged(b) => clock_paged(b, n),
         _ => clock_each(cart, n),
     }
 }
@@ -163,4 +165,185 @@ fn clock_fcg(b: &mut Fcg, n: u32)
     }
     b.irq_pending = b.irq_pending || n > b.irq_count as u32;
     b.irq_count = b.irq_count.wrapping_sub(n as u16);
+}
+
+// The boards with a register file, whose counters and their sources are in
+// `board/paged_irq.rt` and `board/paged_low.rt`. Each counter only counts for
+// its first so many clocks, which can be taken at once.
+
+fn quiet_paged(b: &Paged) -> u32
+    ensures sem { result ≡ specs.paged_quiet b.now }
+{
+    match b.kind {
+        PagedKind::M18 => if b.irq_pending || (b.irq_ctl & 0x01) == 0 { FOREVER } else { wait_18(b) },
+        PagedKind::M65 => {
+            if b.irq_pending || (b.irq_ctl & 0x80) == 0 || b.irq_count == 0 { FOREVER } else { b.irq_count as u32 - 1 }
+        }
+        PagedKind::M67 => if b.irq_pending || (b.irq_ctl & 0x10) == 0 { FOREVER } else { b.irq_count as u32 },
+        PagedKind::M73 => if b.irq_pending || (b.irq_ctl & 0x02) == 0 { FOREVER } else { wait_73(b) },
+        PagedKind::M82 | PagedKind::M552 => quiet_x1_017(b),
+        PagedKind::M64 | PagedKind::M158 => 0,
+        _ => FOREVER,
+    }
+}
+
+fn clock_paged(b: &mut Paged, n: u32)
+    ensures sem { b.new ≡ specs.paged_clocks n b.old }
+{
+    match b.kind {
+        PagedKind::M18 => clock_18(b, n),
+        PagedKind::M65 => clock_65(b, n),
+        PagedKind::M67 => clock_67(b, n),
+        PagedKind::M73 => clock_73(b, n),
+        PagedKind::M82 | PagedKind::M552 => clock_x1_017(b, n),
+        PagedKind::M64 | PagedKind::M158 => clock_paged_each(b, n),
+        _ => {}
+    }
+}
+
+/// `Paged::cpu_clock`, `n` times, one by one.
+fn clock_paged_each(b: &mut Paged, n: u32)
+    ensures sem { b.new ≡ specs.paged_clocks n b.old }
+{
+    let mut i: u32 = 0;
+    while i < n {
+        b.cpu_clock();
+        i += 1;
+    }
+}
+
+// Jaleco SS 88006.
+
+/// The bits that count.
+fn mask_18(b: &Paged) -> u32
+    ensures sem { result ≡ specs.paged_mask_18 b.now }
+{
+    if (b.irq_ctl & 0x08) != 0 {
+        0x000F
+    } else if (b.irq_ctl & 0x04) != 0 {
+        0x00FF
+    } else if (b.irq_ctl & 0x02) != 0 {
+        0x0FFF
+    } else {
+        0xFFFF
+    }
+}
+
+/// Clocks before the one that takes the counter around.
+fn wait_18(b: &Paged) -> u32
+    ensures sem { result ≡ specs.paged_wait_18 b.now }
+{
+    b.irq_count as u32 & mask_18(b)
+}
+
+fn clock_18(b: &mut Paged, n: u32)
+    ensures sem { b.new ≡ specs.paged_clocks_18 n b.old }
+{
+    if (b.irq_ctl & 0x01) == 0 {
+        return;
+    }
+    let mut left = n;
+    while left > 0 {
+        let wait = wait_18(b);
+        if left <= wait {
+            b.irq_count -= left as u16;
+            return;
+        }
+        b.irq_count -= wait as u16;
+        b.clock_18();
+        left -= wait + 1;
+    }
+}
+
+// Irem H3001.
+
+fn clock_65(b: &mut Paged, n: u32)
+    ensures sem { b.new ≡ specs.paged_clocks_65 n b.old }
+{
+    if (b.irq_ctl & 0x80) == 0 || b.irq_count == 0 {
+        return;
+    }
+    if n < b.irq_count as u32 {
+        b.irq_count -= n as u16;
+    } else {
+        b.irq_count = 0;
+        b.irq_pending = true;
+    }
+}
+
+// Sunsoft-3.
+
+fn clock_67(b: &mut Paged, n: u32)
+    ensures sem { b.new ≡ specs.paged_clocks_67 n b.old }
+{
+    if (b.irq_ctl & 0x10) == 0 {
+        return;
+    }
+    if n <= b.irq_count as u32 {
+        b.irq_count -= n as u16;
+    } else {
+        b.irq_count = 0xFFFF;
+        b.irq_ctl = 0;
+        b.irq_pending = true;
+    }
+}
+
+// Konami VRC3.
+
+/// Clocks before the one that reloads the counter.
+fn wait_73(b: &Paged) -> u32
+    ensures sem { result ≡ specs.paged_wait_73 b.now }
+{
+    if (b.irq_ctl & 0x04) != 0 { 0xFF - (b.irq_count as u32 & 0xFF) } else { 0xFFFF - b.irq_count as u32 }
+}
+
+fn clock_73(b: &mut Paged, n: u32)
+    ensures sem { b.new ≡ specs.paged_clocks_73 n b.old }
+{
+    if (b.irq_ctl & 0x02) == 0 {
+        return;
+    }
+    let mut left = n;
+    while left > 0 {
+        let wait = wait_73(b);
+        if left <= wait {
+            b.irq_count += left as u16;
+            return;
+        }
+        b.irq_count += wait as u16;
+        b.clock_73();
+        left -= wait + 1;
+    }
+}
+
+// Taito X1-017, which holds its counter at the start while it is off.
+
+fn quiet_x1_017(b: &Paged) -> u32
+    ensures sem { result ≡ specs.paged_quiet_x1_017 b.now }
+{
+    if b.irq_pending || (b.irq_ctl & 0x01) == 0 || (b.irq_ctl & 0x04) != 0 || b.irq_count == 0 {
+        FOREVER
+    } else {
+        b.irq_count as u32 - 1
+    }
+}
+
+fn clock_x1_017(b: &mut Paged, n: u32)
+    ensures sem { b.new ≡ specs.paged_clocks_x1_017 n b.old }
+{
+    if (b.irq_ctl & 0x01) == 0 {
+        if n > 0 {
+            b.clock_x1_017();
+        }
+        return;
+    }
+    if (b.irq_ctl & 0x04) != 0 || b.irq_count == 0 {
+        return;
+    }
+    if n < b.irq_count as u32 {
+        b.irq_count -= n as u16;
+    } else {
+        b.irq_count = 0;
+        b.irq_pending = true;
+    }
 }
