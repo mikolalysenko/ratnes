@@ -87,6 +87,85 @@ and this is what pins it:
 | the odd frame's missing dot, decided at the end of dot 339 | `ppu_vbl_nmi/10-even_odd_timing.nes`, and the netlist |
 | all of these on PAL consoles and the Dendy | nothing: UNPINNED |
 
+## The CPU's cycle among the dots
+
+A CPU cycle of an NTSC console is 12 master clocks and a dot is 4, so three dots begin in each CPU
+cycle, and the two dividers can wake in four positions: the dots begin at master clocks 4, 8 and 12
+of the CPU's cycle, or at 3, 7 and 11, or 2, 6 and 10, or 1, 5 and 9
+([CPU-PPU clock alignment](https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment)).
+An access therefore needs a last master clock at which a dot that begins still counts for it, and
+since 2026-12-23 that instant is not the same for every kind of event. Before, one instant served
+all reads and one all writes, and only the first position was right.
+
+| Event | Last master clock | How it follows from the delays below | Pinned by |
+| --- | --- | --- | --- |
+| Vertical blank flag set or cleared, for a read of `$2002` (`flag_at`) | 2 | M2 rises at 4.5 | AccuracyCoin's "VBlank beginning" and "VBlank end" in all four positions: neither 1 nor 3 passes |
+| Sprite flags cleared, overflow set, for a read of `$2002` | 7 | the cycle ends at 12, and 3 for the way back | AccuracyCoin's "$2002 flag timing" |
+| Sprite 0 hit, for a read of `$2002` | 5 | the same, and the chip raises it in the middle of a dot | the same test |
+| NMI goes low (`lines_at`) | 7 | as the overflow flag | blargg's `vbl_nmi_timing` and `ppu_vbl_nmi`, whose results per position their author lists ([forum](https://forums.nesdev.org/viewtopic.php?p=58523#p58523)) |
+| NMI goes high at the end of the vertical blank | 6 | one less than its start, which the delays alone do not give | AccuracyCoin's "NMI at VBlank end", which has both the last enabling that still gives an NMI and the first that does not |
+| A write that acts as M2 falls (`$2001`'s rendering bits, `$2004`, `$2007`; `SEND_DELAY`) | 10 | M2 falls at 12 | AccuracyCoin in all four positions: neither 9 nor 11 passes |
+| A write to a register that follows the bus (`byte_at`) | 5 | the CPU's byte is on its pins at 6 and takes 1 to the PPU | `nmi_sync/demo_ntsc.nes`: its line begins at 80 and 81 in all four positions with 5 only |
+
+`tests/test_pin_clock.py` pins each of them to one master clock, and `tests/test_clock_positions.py`
+runs the programs of the last column in the four positions.
+
+### One delay explains them
+
+All but the sixth follow from two numbers. The dots here are numbered 2 master clocks later than the PPU's
+pins would have them, which is a matter of naming. What the PPU sends, a byte or the interrupt
+line, is 3 master clocks (140 ns) on its way before the CPU can take it. With wires that cost no
+time, as in the usual switch-level simulation of the two chips
+([Visual 2C02](https://www.nesdev.org/wiki/Visual_2C02)), the interrupt's 7 would be 10, and programs
+that pass on consoles fail. The delay itself has not been measured with a probe on a console as far
+as we know: it is what the programs of the table require.
+
+So the simulation that `tests/test_clock_edges.py` and `tests/test_ppu_eval_stop.py` take their
+values from now has the same delay between the chips: 3 master clocks from the PPU to the CPU, and 1
+for the CPU's byte on its way out. Of 4,228 values that random programs read there around the ends
+of the vertical blank, in all four positions, ratnes has 4,223. The five others are one tie: the dot
+that sets the flag begins on the very master clock on which the read freezes it, in the position
+3, 7, 11. The simulated chips then read 1, and AccuracyCoin asks for 0, which ratnes gives.
+
+### What changed in each position
+
+| Position | AccuracyCoin before | now | blargg's NMI programs | `INC2007Alignment` |
+| --- | --- | --- | --- | --- |
+| 4, 8, 12 (the default) | 147 of 147 | 147 | pass | its author's values for one position |
+| 3, 7, 11 | 146 | 147 | fail, by one dot, as on the author's console | for another |
+| 2, 6, 10 | 145 | 146 | pass | for the third |
+| 1, 5, 9 | 141 | 147 | pass | for the fourth |
+
+The one test that still fails is AccuracyCoin's "Address $2004 behavior", part A, in the position 2,
+6, 10: there rendering goes off in the middle of an access to OAM and a row is copied ("On some
+alignments, this happens mid-access", [Errata](https://www.nesdev.org/wiki/Errata#Video)). That it
+is this position and no other is UNPINNED.
+
+*Super Mario Bros.* polls the vertical blank flag as it starts, and one movie of the whole game
+(1715, 17,826 frames) used to lose sync in the positions 2, 6, 10 and 3, 7, 11, because that read met
+the flag's dot. It now replays to its end from all 72 power-on states tried: the four positions,
+nine dot offsets and both halves of the CPU's first cycle.
+
+blargg's table lists four more events that come a dot sooner in the position 3, 7, 11, and one each
+in two others (the ends of the vertical blank and of the sprite flags, and the overflow flag's
+start). ratnes does not follow it there: AccuracyCoin and `nmi_sync` contradict its column for the
+end of the vertical blank, and no program of its author's prints the others by the dot.
+
+### PAL and the Dendy
+
+On PAL a cycle is 16 master clocks and a dot 5, so there is one position only, which passes through
+all of its 16 places from cycle to cycle ([forum](https://forums.nesdev.org/viewtopic.php?p=58523#p58523)).
+`nmi_sync/demo_pal.nes` waits for the vertical blank flag and then writes to `$2001` at a set time.
+Its author, who ran it on a console, writes where the line that it draws can begin after a reset:
+column 82, 83 or 84. With `byte_at` 14 or 15 more than `flag_at` the 16 places give those three
+columns and no other. The NTSC values scaled to PAL gave a difference of 11 and in some starts
+column 81. ratnes has 15 and 1. How the 14 divides between the flag and the picture is UNPINNED, and
+so are PAL's `read_at` and all of the Dendy's values.
+
+The sections below are the record of what was measured with the older model, one instant for reads
+and one for writes. Where they name `read_at`, `write_at` or `lines_at` of `5`, `7` and `11`, those
+are its values.
+
 ## Detailed failure lists
 
 - **NTSC `write_at = 8`** (`crates/nes/src/clock.rt`):
@@ -240,7 +319,7 @@ PAL clock/PPU settings, and CPU interrupt-polling/hijacking/RDY behaviour (issue
 | DMA | `crates/nes/src/dma.rt` | `start_dmc_disable` (`odd_cycle ? 3 : 2`) | `3`/`2` | `2`/`1`: fail (1 AC: `Explicit DMA Abort` `fail 2`) | `4`/`3`: fail (1 AC: `Explicit DMA Abort` `fail 2`) | **pinned** |
 | DMA | `crates/nes/src/dma.rt` | `finish_dmc_read` `dmc_after_load` | `3` | `2`: fail (1 AC: `Implicit DMA Abort` `fail 2`; 2 synth) | `4`: fail (1 AC: `Implicit DMA Abort` `fail 2`; 2 synth) | **pinned** |
 | PAL | `crates/nes/src/clock.rt` | PAL `read_at` | `7` | `6`: pass `pal_apu_tests` | `8`: pass `pal_apu_tests` | **not pinned** (`pal_apu_tests`) |
-| PAL | `crates/nes/src/clock.rt` | PAL `write_at` | `14` (was `9`) | `9`: fail `nmi_sync/demo_pal.nes` (1 px left); `13`: fail `demo_pal` at `alignment=4` (`x=81`) | `15`: blocked by `TimingInstantsOrdered` (`write_at < lines_at = 15`) | **pinned** (`nmi_sync/demo_pal.nes` + `test_pal_and_ntsc_ppumask_write_instant_dot`) |
+| PAL | `crates/nes/src/clock.rt` | PAL `write_at` (now `byte_at`, `15`: see "PAL and the Dendy" above) | `14` (was `9`) | `9`: fail `nmi_sync/demo_pal.nes` (1 px left); `13`: fail `demo_pal` at `alignment=4` (`x=81`) | `15`: blocked by `TimingInstantsOrdered` (`write_at < lines_at = 15`) | **pinned** (`nmi_sync/demo_pal.nes` + `test_pal_and_ntsc_ppumask_write_instant_dot`) |
 | PAL | `crates/nes/src/clock.rt` | PAL `lines_at` | `15` | `14`: pass `pal_apu_tests` | `16`: pass `pal_apu_tests` | **not pinned** |
 | PAL | `crates/ppu/src/timing.rt` | PAL `lines_per_frame` / `pre_render_line` | `312` / `311` | `311` / `310`: pass `pal_apu_tests` (2 synth fail) | `313` / `312`: pass `pal_apu_tests` (1 synth fail) | **not pinned on HW** |
 | PAL | `crates/ppu/src/lib.rt` | Forced OAM refresh dot parity `(dot & 1) == 0` | even | odd: pass `test_ppu_regions.py` | — | **not pinned** |
@@ -788,6 +867,9 @@ changed (`read_at = 5` is within physical RP2A03G M2 rising-edge timing and fait
 both alignment classes documented by blargg).
 
 ### Open questions for proof reviewers
+
+The first of these is answered since 2026-12-23: [the CPU's cycle among the
+dots](#the-cpus-cycle-among-the-dots). The questions as they stood:
 
 Two coupled boot-phase questions remain undecided by NESdev documentation and existing test ROMs,
 and affect power-on-to-victory timing on SMB by up to 1 frame (though **not** `start..end`

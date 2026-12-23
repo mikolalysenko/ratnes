@@ -317,7 +317,8 @@ All 42 theorems (plus helper definitions `DmcSilent`, `PpuTickStepHyp`, and `ite
 - `DendySteadyThreeDots`: for `1 ≤ w ≤ 5`, `dots_in_cycle Dendy w ≡ 3` and `next_wait Dendy w ≡ w`.
 - `AlignmentShiftsDotOffsets`: `dot_offsets_from (w + s) step (lim + s) fuel ≡ map (λ x. x + s) (dot_offsets_from w step lim fuel)`.
 - `AlignmentShiftsPowerOn`: power-on `alignment` shifts the `k`-th dot completion master clock by `alignment % ppu_div r`.
-- `TimingInstantsOrdered`: for every region, `read_at < write_at < lines_at < cpu_div`. **Model
+- `TimingInstantsOrdered`: for every region, `flag_at < read_at < write_at`,
+  `read_at ≤ byte_at ≤ write_at ≤ lines_at` and `lines_at < cpu_div`. **Model
   property, not a hardware claim** (see [Qualifications](#qualifications-on-model-theorems) below).
 
 ### Controller ports
@@ -349,18 +350,21 @@ All 42 theorems (plus helper definitions `DmcSilent`, `PpuTickStepHyp`, and `ite
 Two theorems in `crates/nes/specs/Theorems.antt` are true of ratnes's model rather than of every
 NES/Famicom hardware variant:
 
-- **`TimingInstantsOrdered`** ([`Theorems.antt:76-80`](../crates/nes/specs/Theorems.antt)):
+- **`TimingInstantsOrdered`** ([`Theorems.antt`](../crates/nes/specs/Theorems.antt)):
   - *What it assumes:* the sub-cycle constants in `timing_spec`
-    ([`Clock.antt:37-65`](../crates/nes/specs/Clock.antt)), which follow Mesen's sub-cycle layout
-    (NTSC `5, 7, 11, 12`; PAL `7, 14, 15, 16`; Dendy `6, 8, 14, 15`).
+    ([`Clock.antt`](../crates/nes/specs/Clock.antt)), which count master clocks from the start of a
+    CPU cycle: `flag_at` 2, `read_at` 5, `byte_at` 5, `write_at` 7, `lines_at` 7 of 12 on NTSC;
+    1, 7, 15, 15, 15 of 16 on PAL; 2, 6, 6, 8, 9 of 15 on the Dendy.
   - *Why it is not a hardware requirement:* on the 2A03
     ([`CPU_pinout`](https://www.nesdev.org/wiki/CPU_pinout)), every CPU cycle is either a read
     (`R/W` high) or a write (`R/W` low), never both, so hardware defines no ordering between
-    `read_at` and `write_at`. In [`pinning.md`](pinning.md), NTSC `read_at = 5` is **not pinned**
-    (`4` and `6` both pass), NTSC `write_at = 7` and `lines_at = 11` are **pinned one way**
-    (`≤ 7`, `≤ 11`), and PAL/Dendy sub-cycle instants are all `UNPINNED`.
+    the instants of the two. What pins each NTSC instant is in [`pinning.md`](pinning.md#the-cpus-cycle-among-the-dots);
+    of PAL's only the difference `byte_at - flag_at` is pinned, and the Dendy's are all `UNPINNED`.
+  - *Changed 2026-12-23:* until then the theorem said `read_at < write_at < lines_at < cpu_div`,
+    of `5, 7, 11, 12` on NTSC. The tests that run in all four positions of the clocks need
+    `write_at` and `lines_at` to be equal, so the middle `<` became `≤`.
   - *Proved vs assumed:* proved unconditionally in
-    [`Facts.antt:138-141`](../crates/nes/specs/Facts.antt) (`(omega, omega, omega)` on the
+    [`Facts.antt`](../crates/nes/specs/Facts.antt) (one `omega` for each part, on the
     literal table entries). It is not assumed as a hardware axiom by downstream crates.
 - **`PortsContiguousReadNoShift`**
   ([`Theorems.antt:108-115`](../crates/nes/specs/Theorems.antt)):
@@ -588,21 +592,20 @@ with `run_frame` on both acceptance and rejection.
   ~2,273 cycles Dendy).
 - **Sub-cycle instants for PAL and Dendy (`UNPINNED`, #28 undecided list):**
   [`crates/nes/src/clock.rt`](../crates/nes/src/clock.rt) assumes PAL `(cpu_div=16, ppu_div=5,
-  read_at=7, write_at=14, lines_at=15)` and Dendy `(cpu_div=15, ppu_div=5, read_at=6,
-  write_at=8, lines_at=14)` following the NTSC/Mesen sub-cycle layout. Neither is pinned by
-  hardware tests.
+  read_at=7, write_at=15, byte_at=15, lines_at=15, flag_at=1)` and Dendy `(cpu_div=15, ppu_div=5,
+  read_at=6, write_at=8, byte_at=6, lines_at=9, flag_at=2)`. Only PAL's `byte_at - flag_at` is
+  pinned, to 14 or 15, by `nmi_sync/demo_pal.nes` ([pinning.md](pinning.md#pal-and-the-dendy)).
 - **When a board takes a write (`access_at` in [`crates/nes/src/lib.rt`](../crates/nes/src/lib.rt)
   and [`CpuView.antt`](../crates/nes/specs/CpuView.antt); `UNPINNED`):** "For both reads and writes,
   data is only guaranteed or required to be valid at the falling edge of this signal"
   ([Cartridge_connector](https://www.nesdev.org/wiki/Cartridge_connector)), which is M2, and M2's
   fall ends the cycle. A CPU write to `$4020` or above therefore happens after the dots up to
-  `lines_at`, where writes to the console's own registers happen at `write_at`. On an NTSC console a
-  dot counted at master clock 11 of the cycle ends 2.5 master clocks (116 ns) after the fall, too
-  early for a byte from the new bank, for which a memory needs some 140 ns; one counted at 12 ends
-  163 ns after it. A bank so changes one dot later than it did when boards had `write_at` as well.
+  `lines_at`, and what the PPU reads in a dot that ends sooner than some 140 ns after the fall, the
+  time that a memory needs to answer, still comes from the old bank.
   `test_a_board_takes_a_write_when_m2_falls` in
-  [`tests/test_clock_edges.py`](../tests/test_clock_edges.py) tells the two apart in all four
-  positions of the clocks, but its expected picture comes from this argument and not from a console.
+  [`tests/test_clock_edges.py`](../tests/test_clock_edges.py) pins the first dot with the new bank
+  in all four positions of the clocks, but its expected picture comes from this argument and not from
+  a console: the instant could be up to two master clocks later.
   The PPU's edges on A12 up to `lines_at` now come before a write that turns a board's interrupt off
   or reloads its counter. Reads of a board still happen at `read_at`, and IRQ is sampled after the
   write: whether a write that acknowledges an interrupt is in time for the sample of its own cycle
