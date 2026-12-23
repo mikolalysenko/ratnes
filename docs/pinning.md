@@ -79,7 +79,7 @@ and this is what pins it:
 
 | What | Pinned by |
 | --- | --- |
-| `$2001`, `$2006`, `$2007` while rendering, in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 113 programs |
+| `$2001`, `$2006`, `$2007` while rendering, in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 185 programs, 72 of them with `$2007` twice or more in neighbouring cycles |
 | the same in position 0 | AccuracyCoin (147 of 147), which held the constants to `2..=3`, `>= 3` and `5..=6` |
 | the colour after `$2006` and `$2007` with rendering off and `v` in the palettes | the 2C02's netlist: `tests/test_palette_hack.py`, nine programs in all four positions |
 | `$2007` twice in neighbouring cycles, outside rendering | recorded on consoles, for each position: `double_2007_read.nes`, `dma_2007_read.nes`, `dma_2007_write.nes`, `read_write_2007.nes` |
@@ -108,6 +108,7 @@ all reads and one all writes, and only the first position was right.
 | NMI goes high at the end of the vertical blank | 6 | AccuracyCoin's "NMI at VBlank end", which has both the last enabling that still gives an NMI and the first that does not |
 | M2 rises, for a write to a register that follows the bus: `$2000`, `$2003`, `$2005`, `$2006` | 3 | the simulated chips in all four positions |
 | The CPU's byte is there, for the same registers | 4 | the same; in the position 4, 8, 12 a dot ends between the two and sees the byte that was on the bus before |
+| A write to `$2007` while the PPU renders (`read_at`) | 5 | the simulated chips: with 7, `INC $2007` leaves `v` a step away around dot 256; 6 was not tried |
 | Greyscale from a write to `$2001`, in the picture (`byte_at`) | 5, or 6 if the byte before had bit 0 clear | `nmi_sync/demo_ntsc.nes`: its line begins at 80 and 81 in all four positions with 5 only |
 | M2 falls, for what waits for it: `$2001`'s other bits, `$2004`, `$2007` (`SEND_DELAY`) | 10 | AccuracyCoin in all four positions: neither 9 nor 11 passes |
 
