@@ -31,6 +31,10 @@ pub struct Map {
     pub wram_writes: bool,
     /// Whether the interrupt line is held low through the whole run.
     pub irq: bool,
+    /// What the picture chip's status register reads as before cycle
+    /// `status_until` of the run.
+    pub status: u8,
+    pub status_until: u32,
 }
 
 /// The registers of a run, outside `Cpu` so that they stay in the host's.
@@ -46,6 +50,18 @@ pub struct Regs {
     pub t: u32,
     /// The last access: its address, with `WROTE` for a write.
     pub last: u32,
+    /// One more than the cycle of the last read of the status register, 0 if
+    /// there was none.
+    pub polled: u32,
+}
+
+/// The registers at the last jump backwards, to find loops that do nothing.
+#[derive(Clone, Copy)]
+struct Turn {
+    /// The registers in one number each, with the program counter.
+    here: u64,
+    rest: u64,
+    t: u32,
 }
 
 /// The memories that a run works on.
@@ -54,6 +70,10 @@ struct Mem<'a> {
     prg: &'a [u8],
     wram: &'a mut [u8],
     map: &'a Map,
+    budget: u32,
+    /// Whether a store has changed a byte since `turn`.
+    changed: bool,
+    turn: Turn,
 }
 
 /// How an instruction ended: whole, not begun, or in front of one of its
@@ -68,6 +88,9 @@ pub struct Ran {
     /// The address of the last access, and whether it was a write.
     pub last: u16,
     pub wrote: bool,
+    /// One more than the cycle of the last read of the status register, 0 if
+    /// there was none.
+    pub polled: u32,
 }
 
 #[inline(always)]
@@ -110,9 +133,12 @@ fn takes_far(wram: &[u8], map: &Map, addr: u32) -> bool {
 #[inline(always)]
 fn put(m: &mut Mem, addr: u32, value: u32) {
     if addr < 0x2000 {
-        m.ram[(addr & 0x7FF) as usize] = value as u8;
+        let at = (addr & 0x7FF) as usize;
+        m.changed = m.changed || m.ram[at] != value as u8;
+        m.ram[at] = value as u8;
     } else {
         let page = m.map.wram[((addr >> 12) & 1) as usize] as usize;
+        m.changed = true;
         m.wram[page.wrapping_add((addr & 0xFFF) as usize)] = value as u8;
     }
 }
@@ -149,14 +175,16 @@ fn low(m: &Mem, at: u32) -> u32 {
 
 #[inline(always)]
 fn put_low(m: &mut Mem, at: u32, value: u32) {
-    m.ram[(at & 0x1FF) as usize] = value as u8;
+    let at = (at & 0x1FF) as usize;
+    m.changed = m.changed || m.ram[at] != value as u8;
+    m.ram[at] = value as u8;
 }
 
 fn regs_of(cpu: &Cpu) -> Regs {
     Regs {
         a: cpu.a as u32, x: cpu.x as u32, y: cpu.y as u32,
         s: cpu.s as u32, p: cpu.p as u32, pc: cpu.pc as u32,
-        t: 0, last: 0,
+        t: 0, last: 0, polled: 0,
     }
 }
 
@@ -231,7 +259,41 @@ const MODIFY: u32 = 2;
 fn absolute(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, op: u8, at: u32, kind: u32) -> u32 {
     cpu.addr_lo = at as u8;
     cpu.addr_hi = (at >> 8) as u8;
+    if kind == READ && at & 0xE007 == 0x2002 && r.t.wrapping_add(3) < m.map.status_until {
+        load(r, op, m.map.status as u32, 0, 0);
+        r.polled = r.t.wrapping_add(4);
+        return done(r, 3, 4, at);
+    }
     reach(r, cpu, m, op, at, kind, 3, 3, ahead(r, 2))
+}
+
+/// Called after a jump backwards. If the registers are what they were at the
+/// last one, and memory too, the loop goes on like this forever: runs it as
+/// often as fits.
+#[inline(always)]
+fn turn(r: &mut Regs, m: &mut Mem) {
+    let here = (r.pc as u64) | ((r.a as u64) << 16) | ((r.x as u64) << 24) | ((r.y as u64) << 32);
+    let rest = (r.p as u64) | ((r.s as u64) << 16);
+    if here == m.turn.here && rest == m.turn.rest && !m.changed {
+        repeat(r, m);
+    }
+    m.turn = Turn { here, rest, t: r.t };
+    m.changed = false;
+}
+
+fn repeat(r: &mut Regs, m: &Mem) {
+    let round = r.t.wrapping_sub(m.turn.t);
+    if round == 0 || r.t.wrapping_add(LONGEST) > m.budget {
+        return;
+    }
+    let mut n = (m.budget - LONGEST - r.t) / round;
+    let polls = r.polled > m.turn.t;
+    if polls {
+        let fits = (m.map.status_until - r.polled) / round;
+        n = if fits < n { fits } else { n };
+        r.polled = r.polled.wrapping_add(n.wrapping_mul(round));
+    }
+    r.t = r.t.wrapping_add(n.wrapping_mul(round));
 }
 
 /// The end of an instruction whose address is known: `step` cycles are over,
@@ -305,7 +367,7 @@ fn by_pointer_y(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, op: u8, lo: u32, kind:
 }
 
 #[inline(always)]
-fn relative(r: &mut Regs, cpu: &mut Cpu, op: u8, lo: u32) -> u32 {
+fn relative(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, op: u8, lo: u32) -> u32 {
     if !branches(r.p, op) {
         let last = ahead(r, 1);
         return done(r, 2, 2, last);
@@ -315,11 +377,15 @@ fn relative(r: &mut Regs, cpu: &mut Cpu, op: u8, lo: u32) -> u32 {
     cpu.data = lo as u8;
     cpu.addr_hi = (to >> 8) as u8;
     r.pc = to;
-    if (to ^ from) & 0xFF00 == 0 {
+    let end = if (to ^ from) & 0xFF00 == 0 {
         done(r, 0, 3, from)
     } else {
         done(r, 0, 4, (from & 0xFF00) | (to & 0xFF))
+    };
+    if lo >= 0x80 {
+        turn(r, m);
     }
+    end
 }
 
 fn jump_indirect(r: &mut Regs, cpu: &mut Cpu, m: &Mem, at: u32) -> u32 {
@@ -449,12 +515,16 @@ fn instruction(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, word: u32) -> u32 {
         decode::MODE_IZY_R => by_pointer_y(r, cpu, m, op, lo, READ),
         decode::MODE_IZY_W => by_pointer_y(r, cpu, m, op, lo, WRITE),
         decode::MODE_IZY_RMW => by_pointer_y(r, cpu, m, op, lo, MODIFY),
-        decode::MODE_REL => relative(r, cpu, op, lo),
+        decode::MODE_REL => relative(r, cpu, m, op, lo),
         decode::MODE_JMP_ABS => {
             cpu.addr_lo = lo as u8;
             let last = ahead(r, 2);
             r.pc = word >> 8;
-            done(r, 0, 3, last)
+            let end = done(r, 0, 3, last);
+            if r.pc < last {
+                turn(r, m);
+            }
+            end
         }
         decode::MODE_JMP_IND => jump_indirect(r, cpu, m, word >> 8),
         decode::MODE_JSR => call(r, cpu, m, word >> 8),
@@ -480,7 +550,7 @@ fn put_phase(cpu: &mut Cpu, code: u32, end: u32) {
 /// or an access isn't plain.
 pub fn run(cpu: &mut Cpu, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, budget: u32) -> Ran {
     let mut r = regs_of(cpu);
-    let mut m = Mem { ram, prg, wram, map };
+    let mut m = Mem { ram, prg, wram, map, budget, changed: true, turn: Turn { here: 0, rest: 0, t: 0 } };
     let mut code: u32 = 0;
     let mut end: u32 = WHOLE;
     while end == WHOLE && r.t.wrapping_add(LONGEST) <= budget {
@@ -494,5 +564,5 @@ pub fn run(cpu: &mut Cpu, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map
     if r.t > 0 {
         put_phase(cpu, code, if end == UNBEGUN { WHOLE } else { end });
     }
-    Ran { cycles: r.t, last: r.last as u16, wrote: r.last >= WROTE }
+    Ran { cycles: r.t, last: r.last as u16, wrote: r.last >= WROTE, polled: r.polled }
 }

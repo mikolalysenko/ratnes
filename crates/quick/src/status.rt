@@ -1,0 +1,126 @@
+//! How long the picture chip's status register reads the same.
+#![dialect(Rust)]
+
+use nes::{clock, Nes};
+use ppu::Ppu;
+use ppu::timing;
+use crate::beam;
+use crate::line;
+use crate::pages::Pages;
+
+/// Longer than any block.
+const FOREVER: u32 = 1_000_000;
+
+/// What the status register reads as, and before which cycle from now on that
+/// holds. The program may touch nothing but plain memory in between.
+pub fn steady(nes: &Nes, pages: &Pages) -> (u8, u32) {
+    let p = &nes.ppu;
+    let mut value = p.io_latch & 0x1F;
+    if p.sprite0_hit { value |= 0x40; }
+    if p.sprite_overflow { value |= 0x20; }
+    if p.vblank || p.sprite_overflow_pending || !beam::settled(p) {
+        return (value, 0);
+    }
+    let flags = flag_dots(nes, pages);
+    let fade = fade_dots(p);
+    let dots = if flags < fade { flags } else { fade };
+    let timing = clock::timing(nes.region);
+    let cycles = (dots as u64 * timing.ppu_div) / timing.cpu_div;
+    (value, cycles.saturating_sub(1) as u32)
+}
+
+/// Until one of the latch's other bits fades.
+fn fade_dots(p: &Ppu) -> u32 {
+    let mut least: u64 = FOREVER as u64;
+    let mut i: usize = 0;
+    while i < 5 && p.latch_decay_dots != 0 {
+        if (p.io_latch >> i) & 1 != 0 {
+            let left = p.latch_decay_dots.saturating_sub(p.latch_age[i]);
+            if left < least { least = left; }
+        }
+        i += 1;
+    }
+    least as u32
+}
+
+/// Dots in which neither sprite flag changes. Vertical blank's start and the
+/// line that ends it are events of their own.
+fn flag_dots(nes: &Nes, pages: &Pages) -> u32 {
+    let p = &nes.ppu;
+    let t = timing::region_timing(p.region);
+    if p.scanline >= t.visible_lines && p.scanline != t.pre_render_line || !p.rendering_active {
+        return FOREVER;
+    }
+    let seen = p.scanline < t.visible_lines;
+    // While evaluation is at work, only its result says what comes.
+    let waits = seen && p.dot <= 64;
+    if waits && p.dot > 0 && p.oam_addr != 0 || seen && p.dot == 0 && p.oam_addr != 0 || seen && p.dot > 64 && p.dot <= 256 && !p.spr.eval_end {
+        return 0;
+    }
+    let hit = if p.sprite0_hit || p.mask_out & 0x18 != 0x18 { FOREVER } else { hit_dots(nes, pages, &t, seen, waits) };
+    let over = if p.sprite_overflow { FOREVER } else { overflow_dots(p, &t, seen, waits) };
+    if hit < over { hit } else { over }
+}
+
+fn height(p: &Ppu) -> u32 {
+    if p.ctrl_out & 0x20 != 0 { 16 } else { 8 }
+}
+
+/// Dots from here to the start of the line `ahead` lines on.
+fn to_line(p: &Ppu, t: &timing::RegionTiming, seen: bool, ahead: u32) -> u32 {
+    // The line before the picture may be a dot short.
+    ahead * t.dots_per_line as u32 - p.dot as u32 - (if seen { 0 } else { 1 })
+}
+
+/// Dots in which sprite 0 can't meet the background.
+fn hit_dots(nes: &Nes, pages: &Pages, t: &timing::RegionTiming, seen: bool, waits: bool) -> u32 {
+    let p = &nes.ppu;
+    if seen && p.dot <= 257 && p.spr.is_zero[0] {
+        if !pages.plain || p.dot == 0 {
+            return 0;
+        }
+        let here = line::strikes_in(p, &nes.cart, pages);
+        if here != line::NEVER {
+            return here;
+        }
+    }
+    let y = p.oam[0] as u32;
+    let row = p.scanline as u32;
+    let next = if waits { row >= y && row < y + height(p) } else { p.spr.sprite0_in_next };
+    if next {
+        return to_line(p, t, seen, 1);
+    }
+    // The next line whose evaluation finds sprite 0.
+    let from = if seen { row + 1 } else { 0 };
+    let finds = if from > y { from } else { y };
+    if finds >= y + height(p) || finds + 1 >= t.visible_lines as u32 {
+        return FOREVER;
+    }
+    to_line(p, t, seen, finds - from + 2)
+}
+
+/// Dots in which no evaluation finds more than eight sprites.
+fn overflow_dots(p: &Ppu, t: &timing::RegionTiming, seen: bool, waits: bool) -> u32 {
+    let mut starts = [0u8; 257];
+    let mut ends = [0u8; 288];
+    let mut n: usize = 0;
+    while n < 64 {
+        let y = p.oam[n * 4] as usize;
+        starts[y] += 1;
+        ends[y + height(p) as usize] += 1;
+        n += 1;
+    }
+    let row = p.scanline as usize;
+    let first = if !seen { 0 } else if waits { row } else { row + 1 };
+    let mut count: u32 = 0;
+    let mut line: usize = 0;
+    while line < t.visible_lines as usize {
+        count = count + starts[line] as u32 - ends[line] as u32;
+        if line >= first && count >= 8 {
+            let ahead = if seen { line - row } else { line + 1 };
+            return if ahead == 0 { 64 - p.dot as u32 } else { to_line(p, t, seen, ahead as u32) + 64 };
+        }
+        line += 1;
+    }
+    FOREVER
+}
