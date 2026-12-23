@@ -1,7 +1,7 @@
 """How fast an executable runs whole games, in multiples of the console's own speed.
 
     python3 -B tools/bench/speed.py EXE [--frames N] [--filter TEXT] [--repeat N]
-    python3 -B tools/bench/speed.py RACECHECK --race quick|slow|compare [--seed N] ..
+    python3 -B tools/bench/speed.py RACECHECK --race quick|slow|compare|compare-state [--seed N] ..
 
 Each game in games.txt runs N frames from power-on with no input, with neither picture nor
 sound asked for. The figure is processor time, not wall time, so other work on a shared
@@ -9,7 +9,8 @@ builder disturbs it less, and the best of the repeats counts. The last lines are
 game, which is what the goal of 100x realtime is about, and the median.
 
 With --race, EXE is tools/racecheck: `quick` and `slow` time the two ways to run a frame, and
-`compare` checks that they leave the same state and the same picture after every frame.
+`compare` checks that they leave the same state and the same picture after every frame. With the
+picture asked for, whole lines are not run at once, so `compare-state` has to check those.
 
 With --calibrate and --race, a short run of the slow way on the first game goes before and
 after each measurement, and the figures are scaled to a machine on which that run reaches
