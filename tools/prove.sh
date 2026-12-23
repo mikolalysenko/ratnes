@@ -6,13 +6,14 @@
 #
 #   tools/prove.sh NAME          # NAME: letters, digits and dashes; one per piece of work
 #   tools/prove.sh --test NAME   # the proofs, then the whole test suite on the checked
-#                                # executables (branch try/NAME; about ten minutes)
+#                                # executables (branch try/NAME; about eleven minutes more)
 #
 # It snapshots the tree as it is (tracked and new files, not ignored ones)
 # into a commit that no local branch points to, pushes that to proof/NAME on
 # the public repository, and prints either "proved" or the end of the failing
 # step's log. Your branch, index and files are not touched. One attempt takes
-# a few minutes: think before you push, and never run two at once for one NAME.
+# four to fourteen minutes, by how many crates differ from main's: think before
+# you push, and never run two at once for one NAME.
 #
 # Before pushing it refuses a tree that adds anything that must not be
 # published: ROM images and other binaries, large files, and text matching the
