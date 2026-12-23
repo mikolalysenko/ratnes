@@ -98,6 +98,9 @@ pub struct Options {
     /// Override whether the console's reset reaches the PPU (`front-loader` or `ignored`;
     /// default `front-loader`). https://www.nesdev.org/wiki/PPU_power_up_state
     pub reset_wiring: Option<String>,
+    /// Which of the CPU cycle's dots the PPU restarts at on a reset (a decimal byte; default: the
+    /// power-on's dot offset). https://www.nesdev.org/wiki/PPU_pinout
+    pub reset_dot_offset: Option<String>,
     /// Plug in an Arkanoid controller and turn its knob (`src/vaus.rt`).
     pub vaus: Option<String>,
     /// The program of the Famicom Disk System's RAM adapter, for disk images (`src/fds.rt`).
@@ -148,6 +151,7 @@ impl Options {
             ppu: None,
             oam_addr_copies: None,
             reset_wiring: None,
+            reset_dot_offset: None,
             vaus: None,
             fds_bios: None,
             save_disk: None,
@@ -248,7 +252,7 @@ struct HardwareOverrides {
     ppu_warmup: Option<bool>,
     chip: Option<nes::Chip>,
     oam_addr_copies: Option<bool>,
-    reset_wired: Option<bool>,
+    reset: ResetOverrides,
 }
 
 /// Apply what the options change in the console after power-on, in this order: the board
@@ -264,7 +268,7 @@ fn apply_power_on_options(
     apply_ppu_warmup(nes, overrides.ppu_warmup);
     apply_ppu_chip(nes, overrides.chip);
     apply_oam_addr_copies(nes, overrides.oam_addr_copies);
-    apply_reset_wiring(nes, overrides.reset_wired);
+    apply_reset_overrides(nes, overrides.reset);
     if let Some(ref path) = options.save_ram {
         if options.blargg {
             crate::say("ratnes: --save-ram cannot be used with --blargg\n");
@@ -292,8 +296,8 @@ fn resolve_overrides(options: &Options, loaded_movie: Option<&Movie>) -> Result<
         None => options.panel.as_ref().map(|_| nes::Chip::Rgb),
     };
     let oam_addr_copies = parse_oam_addr_copies(options.oam_addr_copies.as_deref())?;
-    let reset_wired = parse_reset_wiring(options.reset_wiring.as_deref())?;
-    Ok(HardwareOverrides { revision, palette, ppu_warmup, chip, oam_addr_copies, reset_wired })
+    let reset = parse_reset_overrides(options.reset_wiring.as_deref(), options.reset_dot_offset.as_deref())?;
+    Ok(HardwareOverrides { revision, palette, ppu_warmup, chip, oam_addr_copies, reset })
 }
 
 pub fn run(options: &Options) -> ExitCode {
@@ -546,24 +550,24 @@ pub(crate) fn parse_phase_overrides(
             return Err(());
         }
     };
-    let dot_offset = match dot_offset {
-        None => None,
-        Some(text) => {
-            let value = match crate::number(text, 10) {
-                Some(v) => v,
-                None => 256,
-            };
-            if value > 0xFF {
-                crate::say(&format!(
-                    "ratnes: --power-on-dot-offset '{}' is not a number from 0 to 255\n",
-                    text
-                ));
-                return Err(());
-            }
-            Some(value as u8)
-        }
-    };
+    let dot_offset = parse_dot_offset("--power-on-dot-offset", dot_offset)?;
     Ok(PhaseOverrides { get_first, dot_offset })
+}
+
+fn parse_dot_offset(option: &str, text: Option<&str>) -> Result<Option<u8>, ()> {
+    let text = match text {
+        None => return Ok(None),
+        Some(t) => t,
+    };
+    let value = match crate::number(text, 10) {
+        Some(v) => v,
+        None => 256,
+    };
+    if value > 0xFF {
+        crate::say(&format!("ratnes: {} '{}' is not a number from 0 to 255\n", option, text));
+        return Err(());
+    }
+    Ok(Some(value as u8))
 }
 
 pub(crate) fn apply_phase_overrides(po: PowerOn, phase: PhaseOverrides) -> PowerOn {
@@ -652,7 +656,22 @@ pub(crate) fn apply_oam_addr_copies(nes: &mut Nes, copies: Option<bool>) {
     }
 }
 
-pub(crate) fn parse_reset_wiring(name: Option<&str>) -> Result<Option<bool>, ()> {
+/// What the command line says of the console's reset: `--reset-wiring` and `--reset-dot-offset`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResetOverrides {
+    /// Whether it reaches the PPU (`Ppu::reset_wired`).
+    pub wired: Option<bool>,
+    /// Which of its dots the PPU restarts at (`Nes::set_reset_dot_offset`).
+    pub dot_offset: Option<u8>,
+}
+
+pub(crate) fn parse_reset_overrides(wiring: Option<&str>, dot: Option<&str>) -> Result<ResetOverrides, ()> {
+    let wired = parse_reset_wiring(wiring)?;
+    let dot_offset = parse_dot_offset("--reset-dot-offset", dot)?;
+    Ok(ResetOverrides { wired, dot_offset })
+}
+
+fn parse_reset_wiring(name: Option<&str>) -> Result<Option<bool>, ()> {
     match name {
         None => Ok(None),
         Some("front-loader") => Ok(Some(true)),
@@ -669,10 +688,15 @@ pub(crate) fn parse_reset_wiring(name: Option<&str>) -> Result<Option<bool>, ()>
 
 /// Applies how the console's reset is wired (`Ppu::reset_wired`): `front-loader` is an NES-001,
 /// whose reset restarts the PPU and the cartridge's lockout chip; `ignored` a Famicom or an
-/// NES-101, which resets only the CPU. https://www.nesdev.org/wiki/PPU_power_up_state
-pub(crate) fn apply_reset_wiring(nes: &mut Nes, wiring_override: Option<bool>) {
-    if let Some(wired) = wiring_override {
+/// NES-101, which resets only the CPU. On an NES-001 the PPU restarts at one of the dots of the
+/// CPU's cycle, as it does at power-on (`Ppu::restart_dot`).
+/// https://www.nesdev.org/wiki/PPU_power_up_state
+pub(crate) fn apply_reset_overrides(nes: &mut Nes, overrides: ResetOverrides) {
+    if let Some(wired) = overrides.wired {
         nes.ppu.set_reset_wired(wired);
+    }
+    if let Some(d) = overrides.dot_offset {
+        nes.set_reset_dot_offset(d);
     }
 }
 
@@ -1558,7 +1582,7 @@ fn power_cycle(
     apply_ppu_warmup(nes, overrides.ppu_warmup);
     apply_ppu_chip(nes, overrides.chip);
     apply_oam_addr_copies(nes, overrides.oam_addr_copies);
-    apply_reset_wiring(nes, overrides.reset_wired);
+    apply_reset_overrides(nes, overrides.reset);
     if keep_nvram {
         restore_nvram(nes, &saved);
     }

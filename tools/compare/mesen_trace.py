@@ -46,8 +46,10 @@ REGION_MAP = {
 # power-on value (1023, crates/apu/src/dmc.rt) less the seven cycles of the reset sequence; without
 # it the samples of a game come at other times. It is a
 # measured correspondence between two emulators' numbering, not a hardware
-# state: another emulator is not hardware. A reset inside a movie still gives
-# each emulator its own DMC phase.
+# state: another emulator is not hardware. A reset inside a movie puts Mesen's clocks back to
+# its own start, 25/7, wherever they stood (NesCpu::Reset and NesPpu::Reset set both master clocks
+# to 0). ratnes matches that with `--reset-dot-offset 1` and a reset in the right half of an APU
+# cycle (sweep/beside.py); each emulator keeps its own DMC phase after it.
 MESEN_START_PRESETS = {
     "ratnes": (24, 8, 8, 1016),
 }

@@ -19,7 +19,8 @@ chip-level options (`Ppu::power_on_vblank` / `power_on_sprite_overflow`,
 
 **Reset.** The CPU resets on the first cycle with the line low (`reset_edge`), and with it the APU,
 the DMA unit, and the cartridge if it notices (`cart_reset`). Whether the PPU does is
-`Ppu::reset_wired`; if so the beam goes back to the top of the picture, so `progress` bounds the
+`Ppu::reset_wired`; if so the beam goes back to the top of the picture, at the dot `Ppu::restart_dot`
+(`Nes::set_reset_dot_offset`), so `progress` bounds the
 dots to vertical blank by `bounded` alone on that cycle.
 
 Hardware sources for console variants:
