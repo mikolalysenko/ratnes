@@ -15,6 +15,7 @@
 #![targets("x86_64-linux")]
 
 mod parallel;
+mod ring;
 mod witness;
 
 use std::env;
@@ -183,6 +184,7 @@ fn located_in(reason: &str, log: &Location, side: Option<usize>) -> String {
         Stage::Owner => "fact without an owner",
         Stage::Door => "entry of a book",
         Stage::Outside => "entry outside the table",
+        Stage::First => "contract entry against its first row",
         Stage::Idle => "handoff to a row that takes no step (an exit or a split)",
     };
     let site = if log.known { format!("${:04X}", log.pc) } else { "?".to_string() };
@@ -524,6 +526,8 @@ struct ExpectOpts {
     book: Option<String>,
     joint: Option<String>,
     segment_joint: Option<String>,
+    also: Vec<ring::Also>,
+    hands: Vec<lift::ring::Hand>,
 }
 
 const DUPLICATE_OPT_PREFIX: &str = "duplicate option: ";
@@ -642,6 +646,8 @@ fn read_condition(opts: &mut ExpectOpts, key: &str, val: &str) -> Result<(), Str
         opts.segment_joint = Some(val.to_string());
     } else if key == "--then-joint" {
         return Err("--then-joint FILE has to come directly after the --then K RESIDUAL V3 of its table".to_string());
+    } else if key == "--also-joint" {
+        return Err("--also-joint FILE has to come directly after the --also V3 of its table".to_string());
     } else if key == "--remaining" {
         check_not_dup(opts.remaining.is_some(), key)?;
         opts.remaining = Some(parse_u32_dec(val, 0xFFFF_FFFF)?);
@@ -687,6 +693,66 @@ fn read_then(opts: &mut ExpectOpts, args: &[String], i: usize) -> Result<usize, 
     Ok(if named { 6 } else { 4 })
 }
 
+// One --also V3 at i, with the --also-joint FILE of the same table if that is
+// what comes next. Returns how many arguments they take.
+fn read_also(opts: &mut ExpectOpts, args: &[String], i: usize) -> Result<usize, String> {
+    let left = args.len() - i;
+    let path = args[i + 1].as_str().to_string();
+    let named = left > 2 && args[i + 2] == "--also-joint";
+    if named && left < 4 {
+        return Err("missing value for option --also-joint".to_string());
+    }
+    let joint = if named { Some(args[i + 3].as_str().to_string()) } else { None };
+    opts.also.push(ring::Also { path, joint });
+    Ok(if named { 4 } else { 2 })
+}
+
+// One --hand T K U J at i.
+fn read_hand(opts: &mut ExpectOpts, args: &[String], i: usize) -> Result<usize, String> {
+    if args.len() - i < 5 {
+        return Err("expected --hand TABLE EXIT_COUNT TO_TABLE TO_ROW".to_string());
+    }
+    let from = parse_u32_dec(args[i + 1].as_str(), 0xFFFF_FFFF)? as usize;
+    let count = parse_u32_dec(args[i + 2].as_str(), 0xFFFF_FFFF)? as usize;
+    let to = parse_u32_dec(args[i + 3].as_str(), 0xFFFF_FFFF)? as usize;
+    let row = parse_u32_dec(args[i + 4].as_str(), 0xFFFF_FFFF)? as usize;
+    if count == 0 {
+        return Err("--hand needs a positive exit count".to_string());
+    }
+    opts.hands.push(lift::ring::Hand { from, count, to, row });
+    Ok(5)
+}
+
+// The options with more than one value, which are about the tables.
+fn read_table(opts: &mut ExpectOpts, args: &[String], i: usize) -> Result<usize, String> {
+    if args[i] == "--then" { return read_then(opts, args, i); }
+    if args[i] == "--also" { return read_also(opts, args, i); }
+    read_hand(opts, args, i)
+}
+
+// Tables that may lead back to each other, instead of a chain of them.
+fn is_ring(opts: &ExpectOpts) -> bool {
+    !opts.also.is_empty() || !opts.hands.is_empty()
+}
+
+fn check_ring(opts: &ExpectOpts) -> Result<(), String> {
+    if !opts.following.is_empty() || opts.gap_site.is_some() {
+        return Err("--also and --hand cannot be combined with --then or --gap-site".to_string());
+    }
+    if opts.joint.is_some() || opts.book.is_some() {
+        return Err("--also and --hand need --segment-joint or --also-joint for the books of a table".to_string());
+    }
+    let mut k: usize = 0;
+    while k < opts.hands.len() {
+        let h = opts.hands[k];
+        if h.from > opts.also.len() || h.to > opts.also.len() {
+            return Err(format!("--hand names a table after the last one, which is {}", opts.also.len()));
+        }
+        k += 1;
+    }
+    Ok(())
+}
+
 fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
     let mut opts = ExpectOpts {
         bound_t: None,
@@ -718,6 +784,8 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         book: None,
         joint: None,
         segment_joint: None,
+        also: Vec::new(),
+        hands: Vec::new(),
     };
     let mut acc: Vec<u8> = Vec::new();
     let mut i: usize = 3;
@@ -727,8 +795,8 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         }
         let key = args[i].as_str();
         let val = args[i + 1].as_str();
-        if key == "--then" {
-            i += read_then(&mut opts, args, i)? - 2;
+        if key == "--then" || key == "--also" || key == "--hand" {
+            i += read_table(&mut opts, args, i)? - 2;
         } else if key == "--blocks" {
             check_not_dup(opts.blocks.is_some(), key)?;
             opts.blocks = Some(val.to_string());
@@ -786,6 +854,8 @@ fn share_books(opts: &mut ExpectOpts) -> Result<(), String> {
     if opts.segment_joint.is_some() && opts.segment.is_none() {
         return Err("--segment-joint needs --segment".to_string());
     }
+    // The books of a ring are read one table at a time, and later.
+    if is_ring(opts) { return check_ring(opts); }
     if named && opts.joint.is_some() {
         return Err("--joint cannot be combined with --segment-joint or --then-joint: use --then-joint for the last table too".to_string());
     }
@@ -824,7 +894,7 @@ fn check_combined(opts: &ExpectOpts) -> Result<(), String> {
         || opts.segment.is_some() || opts.remaining.is_some()) {
         return Err("use --otherwise with --via and --via-delay, without --segment or --remaining".to_string());
     }
-    if opts.segment.is_some() || opts.remaining.is_some() || !opts.following.is_empty() {
+    if opts.segment.is_some() || opts.remaining.is_some() || !opts.following.is_empty() || is_ring(opts) {
         if opts.segment.is_none() || opts.remaining.is_none() || opts.via.is_none() || opts.sampled || opts.delay.is_none() {
             return Err("use --segment and --remaining with --via and --via-delay".to_string());
         }
@@ -1136,6 +1206,61 @@ fn read_following(
     Ok((later, parts))
 }
 
+// The line of a segment before what is said about its tables.
+fn segment_line(
+    v: &lift::batch::Via, opts: &ExpectOpts, gs: &[GoalRec], delay: u32, remaining: u32, size: usize, digest: &str,
+) -> String {
+    let total = delay as u64 + remaining as u64;
+    let mut msg = format!(
+        "segment lower={} before={} clock=from-start flags=0x{:04X} goals={} checkpoint={} entry_l_min={} remaining={} prg_len={} prg_sha256={}",
+        total, v.before, v.flags, format_goals(&v.goals), format_goals(gs), delay, remaining, size, digest
+    );
+    if opts.any_shifts {
+        msg.push_str(" initial_shifts=any");
+    }
+    msg
+}
+
+fn run_ring(
+    prg: &[u8], cert: &[u8], data: &[u8], raw: bool, digest: &str,
+    opts: &ExpectOpts, gs: &[GoalRec], path: &str, delay: u32, remaining: u32,
+) -> Result<String, String>
+    requires same { raw ≡ true → data.now ≡ cert.now }
+{
+    let ds = ring::tables(path, &opts.also)?;
+    let mut log = Location::empty();
+    let mut side: Option<usize> = None;
+    let checked = ring::verify(
+        prg, cert, data, raw, &ds, &opts.hands, &opts.segment_joint, &opts.also, gs, delay, remaining,
+        opts.any_shifts, opts.contracts, &opts.carry, &mut side, &mut log,
+    );
+    let v = match checked {
+        Ok(v) => v,
+        Err(ring::Fault::File(e)) => return Err(e),
+        Err(ring::Fault::Check(e)) => return Err(ring_reason(e, &log, side)),
+    };
+    check_via(opts, &v, prg.len(), digest)?;
+    let mut exits: u64 = 0;
+    let mut k: usize = 0;
+    while k < opts.hands.len() {
+        exits += opts.hands[k].count as u64;
+        k += 1;
+    }
+    let mut msg = segment_line(&v, opts, gs, delay, remaining, prg.len(), digest);
+    msg.push_str(&format!(" tables={} exits={}", ds.len(), exits));
+    Ok(msg)
+}
+
+fn ring_reason(e: CertError, log: &Location, side: Option<usize>) -> String {
+    if log.stage == Stage::Idle { return located("no step between two handoffs", log); }
+    match e {
+        CertError::BadMask => located("segment mask, checkpoint or target mismatch", log),
+        CertError::BadCount => located(&format!("the exits of table {} are not the ones that --hand names, or no checkpoint", log.table), log),
+        CertError::BadInitMember => located("handoff or segment entry coverage or price failed", log),
+        _ => located_in(err_reason(e), log, side),
+    }
+}
+
 // A successful segment pays only delay + remaining. The prefix
 // header is a ceiling on the claim, not the size of the claim.
 fn run_segment(
@@ -1170,14 +1295,7 @@ fn run_segment(
         Err(e) => return Err(located_in(err_reason(e), &log, side)),
     };
     check_via(opts, &v, prg.len(), digest)?;
-    let total = delay as u64 + remaining as u64;
-    let mut msg = format!(
-        "segment lower={} before={} clock=from-start flags=0x{:04X} goals={} checkpoint={} entry_l_min={} remaining={} prg_len={} prg_sha256={}",
-        total, v.before, v.flags, format_goals(&v.goals), format_goals(gs), delay, remaining, prg.len(), digest
-    );
-    if opts.any_shifts {
-        msg.push_str(" initial_shifts=any");
-    }
+    let mut msg = segment_line(&v, opts, gs, delay, remaining, prg.len(), digest);
     if let Some(site) = opts.gap_site {
         if !v.sampled || remaining < 2 { return Err("missing frame gap".to_string()); }
         msg.push_str(&format!(" sampled=frame gap_site=0x{:04X} elapsed_min={}", site, remaining - 1));
@@ -1195,6 +1313,9 @@ fn run_via(
     let delay = match opts.delay { Some(n) => n, None => 1 };
     if let Some(ref path) = opts.segment {
         if let Some(remaining) = opts.remaining {
+            if is_ring(opts) {
+                return run_ring(prg, cert, data, raw, digest, opts, gs, path, delay, remaining);
+            }
             return run_segment(prg, cert, data, raw, digest, opts, gs, path, delay, remaining, extra);
         }
         return Err("missing segment price".to_string());
@@ -1318,9 +1439,10 @@ fn check_books(opts: &ExpectOpts, v3: bool) -> Result<(), String> {
 fn run_lower(args: &[String]) -> Result<String, String> {
     if args.len() < 3 {
         return Err(
-            format!("{}{}{}", "usage: liftcheck ROM CERT [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--acc-at SITES] [--expect-shifts any] ",
+            format!("{}{}{}{}", "usage: liftcheck ROM CERT [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--acc-at SITES] [--expect-shifts any] ",
                 "[--observe GOALS --observe-through B --observe-price D] [(--via|--via-idle) GOALS [--via-delay D]] [--persist SITE] ",
-                "[--otherwise V3 | --segment V3 --remaining R [--gap-site SITE] [--segment-joint FILE] [--then K RESIDUAL V3 [--then-joint FILE]]...] [--contracts 1] [--book FILE | --joint FILE] [--expect-* ...] | liftcheck run <rom.nes> <steps>"),
+                "[--otherwise V3 | --segment V3 --remaining R [--gap-site SITE] [--segment-joint FILE] [--then K RESIDUAL V3 [--then-joint FILE]]... | ",
+                "[--also V3 [--also-joint FILE]]... [--hand T K U J]...] [--contracts 1] [--book FILE | --joint FILE] [--expect-* ...] | liftcheck run <rom.nes> <steps>"),
         );
     }
     let opts = parse_expect_opts(args)?;

@@ -63,6 +63,7 @@ FRAMES = 3
 
 OWN, PLACE, WRITES = "fact that the book owns", "successor without a row", "contract write set"
 CALL, STRAY = "contract call or return stack", "row outside the table"
+FIRST = "contract entry against its first row"
 
 
 def program(twist=3, step=1):
@@ -709,6 +710,14 @@ class RowTests(JointCase):
         self.joint = make_joint()
         self.joint.sides[0].contracts[0].writes.remove(DONE)
         self.refuses_row(0, 0, "last", CALL)
+
+    def test_entry_against_the_first_row(self):
+        # Every row is right, and the entry is not a state of the first row.
+        self.main.contracts[0].entry.g += 1
+        self.refuses_row(0, 0, "entry", FIRST)
+        self.joint = make_joint()
+        self.joint.sides[1].contracts[0].entry.ones = [(SLOT, UP_TO_4)]
+        self.refuses_row(1, 0, "entry", FIRST)
 
     def test_price_of_a_row(self):
         self.main.contracts[0].row(f"load {FRAMES}").g += 1
