@@ -614,12 +614,10 @@ The scratch block was then removed so `crates/nes/proofs/Theorems.antt` is byte-
 - **Item 5 (NES 2.0 region value 2, multiple-region):** Requires extending `Region` (or
   adding a `Header` field), which affects `crates/exact/src/compare.rt`, `crates/nes`,
   `crates/ppu`, `crates/movie`, `crates/lift`, and `src/`.
-- **Item 6 (MMC3 `$C001` reload glitch and `OR $80/$F0/$FF`):** `mmc3_test/4-scanline_timing.nes`
-  and `mmc3_test_2/rom_singles/4-scanline_timing.nes` already pass at `c2001f5`; sub-cycle
-  M2 falling-edge phase remains `UNPINNED` because `cart.cpu_clock()` runs once per CPU
-  cycle in `crates/nes/src/lib.rt`. Modeling the reload lockout requires a new `bool` field
-  on `Mmc3` (and NEC vs Sharp requires extending `Mmc3Revision`), both requiring updates to
-  `crates/exact/src/compare.rt` and `src/run.rt`.
+- **Item 6 (MMC3 `$C001` reload glitch and `OR $80/$F0/$FF`):** done since, as
+  `specs.mmc3_restart_irq` and `Mmc3::irq_reload_held`; `tests/test_mmc3_reload.py` holds a
+  recorded picture of a Sharp MMC3B against it. The sub-cycle phase of M2's falling edge
+  remains `UNPINNED` because `cart.cpu_clock()` runs once per CPU cycle in `crates/nes/src/lib.rt`.
 - **Item 7 (PPU open bus when no CHR):** Requires changing `Cart::ppu_read` from `u8` to
   `Option<u8>`, updating `crates/ppu` (outside lane scope), and conflicts with
   `test_nrom_16k_mirroring_ram_chr_and_zero_chr`.

@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`14`** (`nes::FORMAT_VERSION`).
+Format version: **`15`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `15`: every MMC3 has `irq_reload_held` behind `irq_reload`, in `save` and `key`: whether the last clock of its counter answered a write to `$C001`. `revision` has two more values, for the MMC3s made by NEC.
 - Version `14`: `PPU\0` follows the PPU's model of register effects by the position of the clocks, in `save` and `key`. Gone are `oam_corrupt_pending` and `odd_skip_latched`, and in the sprites `eval_oam1_overflow`, `eval_oam2_full`, `eval_done_mode`, `fetch_pat_lo`, `fetch_pat_hi` and `fetch_addr_lo`. New are `early`, `was_on`, `next_access` and `addr_high` in the background and `eval_end`, `addr_held`, `addr_copies`, `fetch_tile`, `fetch_attr` and `fetch_row` in the sprites. `ppudata_read_cooldown` goes up to 18. `addr_latch` holds the low half of the address of the last access or fetch, and no longer follows `$2006`.
 - Version `13`: added `eval_from` (`u8`) to the sprites in `PPU\0`, in `save` and `key`: OAMADDR before the last step of sprite evaluation.
 - Version `12`: board tag `46` in `CART` begins with a byte that says which kind of cartridge it is, and gained mapper 342.
@@ -49,8 +50,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `14` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `14` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `15` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `15` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -175,7 +176,7 @@ Owner: `crates/cart/src/state.rt`. Identical in `save` and `key`.
    - `1`: MMC1 (mappers 1 and 155) — `shift` (`<= 0x1F`), `count` (`<= 4`), `control` (`<= 0x1F`), `chr_bank0` (`<= 0x1F`), `chr_bank1` (`<= 0x1F`), `prg_bank` (`<= 0x1F`), `write_cooldown` (`<= 2`), `ppu_a12` (`bool`)
    - `2`: UxROM (mapper 2) — `bank` (`u8`), `bus_conflicts` (`bool`)
    - `3`: CNROM (mapper 3) — `bank` (`u8`), `bus_conflicts` (`bool`)
-   - `4`: MMC3 (mapper 4) — `bank_select` (`u8`), `regs` (`[u8; 8]`), `mirror_horizontal`, `prg_ram_enable`, `prg_ram_write_protect` (all `bool`), `irq_latch`, `irq_counter`, `irq_reload`, `irq_enabled`, `irq_pending`, `revision` (`0` = SharpB, `1` = Alt, `2` = Mmc6, `3` = McAcc), `a12_last` (`bool`), `a12_low_cycles` (`<= 8`; for McAcc the pulses of A12 counted, `0` to `7`), `mmc6_ram_protect` (`<= 15`)
+   - `4`: MMC3 (mapper 4) — `bank_select` (`u8`), `regs` (`[u8; 8]`), `mirror_horizontal`, `prg_ram_enable`, `prg_ram_write_protect` (all `bool`), `irq_latch`, `irq_counter`, `irq_reload`, `irq_reload_held`, `irq_enabled`, `irq_pending`, `revision` (`0` = SharpB, `1` = Alt, `2` = Mmc6, `3` = McAcc, `4` = NecA, `5` = NecB), `a12_last` (`bool`), `a12_low_cycles` (`<= 8`; for McAcc the pulses of A12 counted, `0` to `7`), `mmc6_ram_protect` (`<= 15`)
    - `5`: AxROM (mapper 7) — `prg_bank` (`<= 7`), `nametable_high` (`bool`), `bus_conflicts` (`bool`)
    - `6` to `19`: the other boards written before version `8`; `crates/cart/specs/StateCodec.antt` gives each layout
    - `20`: the single-latch boards — kind tag (`u8`, `latch_kind_tag`), `reg` (`u8`), `aux` (`u8`)

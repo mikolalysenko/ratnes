@@ -1011,10 +1011,12 @@ board's resistors, and is left to the program that writes the sound (`src/cartso
   almost a square wave. The 163's boards differ: 12, 16.5 or 18.75 dB louder by submapper 3, 4 or 5, and silent by
   submappers 1 and 2, whose boards don't lead it anywhere.
 - `tests/test_board_sound.py` has a second model of each chip, written from the pages above, and compares every
-  step of the outputs; it also measures the loudness. No recording of a cartridge is compared.
+  step of the outputs; it also measures the loudness. The levels at which
+  the VRC7's amplifier cuts off, and what its test register does, are from recordings of a cartridge.
 - `UNPINNED`: the state at power-on, here silent; the MMC5's 7,424 cycles between two clocks of its envelopes, the bits
   of `$5010` and `$5015` that nobody describes, and that it is an MMC5A; which bit of the 5B's shift register is heard;
-  that the 5B's amplifier is linear, which it isn't where it is loud; that a sample of the VRC7, which has an oscillator of
+  that the 5B's amplifier is linear, which it isn't where it is loud; that the VRC7's cuts off as sharply and at the same
+  levels on every cartridge as on the one that was recorded; that a sample of the VRC7, which has an oscillator of
   its own, takes 36 CPU cycles, that it takes a register at once, and that its attack is sudden from a rate of 60 on
   and not by the patch's number alone.
 
