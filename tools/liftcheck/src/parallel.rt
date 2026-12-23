@@ -1,9 +1,16 @@
-//! The two workers read the same inputs. Only the host creates a thread.
+//! The workers read the same inputs. Only the host creates a thread.
 #![dialect(Rust)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use lift::batch::{Plan, prepare, check, conclude, free_shifts, observe};
+use lift::cert_v3::Location;
+use lift::parts::{self, Part};
 use lift::{CertError, GoalRec, VerifiedClaim};
 ghost { from Rattle.lift.specs.Batch use Valid, Lane, Both, Sound, Uniform, Survey };
+ghost { from Rattle.lift.specs.Parts use Fit, Shown };
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
 ghost { from Rattle.lift.types use cert-VerifiedClaim as Claim };
 
 fn both(prg: &[u8], data: &[u8], p: &Plan, hints: &[u8]) -> Result<(), CertError>
@@ -65,4 +72,146 @@ pub fn survey(
         check(prg, data, &p, true, hints)?;
     }
     observe(prg, meta, data, p, event, limit, price, any_shifts, hints)
+}
+
+/// The first part that a worker found wrong, and the place.
+struct Fault {
+    part: usize,
+    log: Location,
+}
+
+/// What the workers tell each other: how many turns are taken, and the first
+/// part that was found wrong. No proof relies on it. A worker marks what it has
+/// checked itself, and parts::close looks for all marks.
+struct Board {
+    turns: AtomicUsize,
+    wrong: AtomicUsize,
+}
+
+// The parts in the order in which the workers take them. It is that of the
+// file, so that a mistake near its start shows soon. But the largest part that
+// is left comes at once if a fair share of the rest is no larger: the others
+// would have to wait for it in the end.
+fn turns(parts: &[Part], workers: usize) -> Vec<usize> {
+    let n = parts.len();
+    let mut large: Vec<usize> = Vec::with_capacity(n);
+    let mut rest: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        large.push(i);
+        rest = rest.wrapping_add(parts[i].size);
+        i += 1;
+    }
+    large.sort_by_key(|t| usize::MAX - parts[*t].size);
+    let mut taken: Vec<bool> = vec![false; n];
+    let mut out: Vec<usize> = Vec::with_capacity(n);
+    let mut first: usize = 0;
+    let mut most: usize = 0;
+    while out.len() < n {
+        while taken[first] { first += 1; }
+        while taken[large[most]] { most += 1; }
+        let size = parts[large[most]].size;
+        let t = if size.saturating_mul(workers) >= rest { large[most] } else { first };
+        taken[t] = true;
+        rest = rest.wrapping_sub(parts[t].size);
+        out.push(t);
+    }
+    out
+}
+
+// One worker. It takes turns until there are none, and leaves out what comes
+// after a part that was found wrong. So the first wrong part of the file is
+// always checked, and the worker that does it reports it.
+fn work(prg: &[u8], file: &[u8], p: &parts::Plan, order: &[usize], board: &Board) -> Result<Vec<bool>, Fault>
+    requires fit { Fit prg.now p.now }
+    ensures shown { (marks : List Bool) → result ≡ Ok marks → Shown prg.now p.now marks }
+{
+    let mut marks: Vec<bool> = vec![false; p.parts.len()];
+    let mut fault: Option<Fault> = None;
+    let mut turn = board.turns.fetch_add(1, Ordering::Relaxed);
+    while turn < order.len() {
+        let t = order[turn];
+        if t < marks.len() && t < board.wrong.load(Ordering::Relaxed) {
+            let mut log = Location::empty();
+            if parts::check(prg, file, p, t, &mut log) {
+                marks[t] = true;
+            } else {
+                board.wrong.fetch_min(t, Ordering::Relaxed);
+                fault = Some(Fault { part: t, log });
+            }
+        }
+        turn = board.turns.fetch_add(1, Ordering::Relaxed);
+    }
+    match fault {
+        Some(f) => Err(f),
+        None => Ok(marks),
+    }
+}
+
+// What one of two has marked.
+fn either(a: &[bool], b: &[bool]) -> Vec<bool>
+    ensures sem {
+        (t : ℕ) → get_elem? result t ≡ some true →
+        (get_elem? a.now t ≡ some true) ⊎ (get_elem? b.now t ≡ some true)
+    }
+{
+    let mut out: Vec<bool> = Vec::with_capacity(a.len());
+    let mut t: usize = 0;
+    while t < a.len() && t < b.len() {
+        out.push(a[t] || b[t]);
+        t += 1;
+    }
+    out
+}
+
+fn first(a: Fault, b: Fault) -> Fault {
+    if b.part < a.part { b } else { a }
+}
+
+// So many workers, one of them on this thread. No more threads than that are
+// alive at a time.
+fn crew(
+    prg: &[u8], file: &[u8], p: &parts::Plan, order: &[usize], board: &Board, workers: usize,
+) -> Result<Vec<bool>, Fault>
+    requires fit { Fit prg.now p.now }
+    ensures shown { (marks : List Bool) → result ≡ Ok marks → Shown prg.now p.now marks }
+{
+    if workers < 2 { return work(prg, file, p, order, board); }
+    let half = workers / 2;
+    let results = std::thread::join(
+        move ||
+            requires { Fit prg.now p.now }
+            ensures { (marks : List Bool) → result ≡ Ok marks → Shown prg.now p.now marks }
+        { crew(prg, file, p, order, board, half) },
+        move ||
+            requires { Fit prg.now p.now }
+            ensures { (marks : List Bool) → result ≡ Ok marks → Shown prg.now p.now marks }
+        { crew(prg, file, p, order, board, workers - half) },
+    );
+    match results {
+        (Ok(a), Ok(b)) => Ok(either(&a, &b)),
+        (Err(a), Err(b)) => Err(first(a, b)),
+        (Err(a), Ok(_)) => Err(a),
+        (Ok(_), Err(b)) => Err(b),
+    }
+}
+
+/// What cert_v3::verify_located says with a compact file of books, and the
+/// same place in the log if it is refused. Each worker holds the rows of one
+/// contract at a time.
+pub fn joint(
+    prg: &[u8], cert: &[u8], file: &[u8], workers: usize, contracts: bool, hints: &[u8], log: &mut Location,
+) -> Result<VerifiedClaim, CertError>
+    ensures r3 { (c : Claim) → result ≡ Ok c → Sound prg.now cert.now c }
+{
+    let p = parts::open(prg, cert, file, log)?;
+    let order = turns(&p.parts, workers);
+    let board = Board { turns: AtomicUsize::new(0), wrong: AtomicUsize::new(usize::MAX) };
+    match crew(prg, file, &p, &order, &board, workers) {
+        Ok(marks) => parts::close(prg, cert, p, &marks, contracts, log, hints),
+        Err(f) => {
+            *log = f.log;
+            Err(CertError::UncoveredSuccessor)
+        }
+    }
 }

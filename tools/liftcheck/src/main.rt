@@ -3,6 +3,7 @@
 //!
 //! Usage:
 //!   liftcheck <rom.nes> <cert.rlft> [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--acc-at SITES] [--expect-shifts any] [--expect-bound N]
+//!       [--joint FILE [--threads N]]
 //!       [--expect-clock from-start|from-power-on] [--expect-flags N]
 //!       [--expect-dmc-silent 0|1|true|false] [--expect-goals ADDR&MASK=VAL,...]
 //!       [--expect-prg-len N] [--expect-prg-sha256 64HEX]
@@ -526,6 +527,7 @@ struct ExpectOpts {
     legacy_auto: bool,
     book: Option<String>,
     joint: Option<String>,
+    threads: Option<usize>,
     segment_joint: Option<String>,
     also: Vec<ring::Also>,
     hands: Vec<lift::ring::Hand>,
@@ -789,6 +791,14 @@ fn check_ring(opts: &ExpectOpts) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_threads(val: &str) -> Result<usize, String> {
+    let wrong = "expected --threads with a number from 1 to 16".to_string();
+    match parse_u32_dec(val, 16) {
+        Ok(n) => if n > 0 { Ok(n as usize) } else { Err(wrong) },
+        Err(_) => Err(wrong),
+    }
+}
+
 fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
     let mut opts = ExpectOpts {
         bound_t: None,
@@ -819,6 +829,7 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         legacy_auto: false,
         book: None,
         joint: None,
+        threads: None,
         segment_joint: None,
         also: Vec::new(),
         hands: Vec::new(),
@@ -850,6 +861,9 @@ fn parse_expect_opts(args: &[String]) -> Result<ExpectOpts, String> {
         } else if key == "--joint" {
             check_not_dup(opts.joint.is_some(), key)?;
             opts.joint = Some(val.to_string());
+        } else if key == "--threads" {
+            check_not_dup(opts.threads.is_some(), key)?;
+            opts.threads = Some(parse_threads(val)?);
         } else if key == "--jobs" {
             check_not_dup(opts.jobs.is_some(), key)?;
             if val != "1" && val != "2" {
@@ -910,6 +924,9 @@ fn share_books(opts: &mut ExpectOpts) -> Result<(), String> {
 
 /// Options that only make sense together, or that exclude each other.
 fn check_combined(opts: &ExpectOpts) -> Result<(), String> {
+    if opts.threads.is_some() && (opts.joint.is_none() || opts.via.is_some() || opts.segment.is_some() || is_ring(opts)) {
+        return Err("--threads needs --joint, without --via, --segment or --also".to_string());
+    }
     if opts.observe.is_some() != opts.through.is_some() || opts.observe.is_some() != opts.price.is_some() {
         return Err("use --observe, --observe-through and --observe-price together".to_string());
     }
@@ -1447,6 +1464,14 @@ fn read_joint(chosen: &Option<String>, table: Option<usize>) -> Result<Vec<u8>, 
     Err(format!("bad magic (expected RLTJ){}", place))
 }
 
+// A file of --joint that its check can be spread over threads for.
+fn check_parts(opts: &ExpectOpts, file: &[u8]) -> Result<(), String> {
+    if opts.threads.is_some() && lift::parts::old_form(file) {
+        return Err("--threads needs a compact file of books: format 5, 6 or 7 instead of 1, 2 or 3".to_string());
+    }
+    Ok(())
+}
+
 // The file of --book or --joint, whose magic has to agree with the option.
 fn read_book(opts: &ExpectOpts) -> Result<Vec<u8>, String> {
     if opts.joint.is_some() && opts.book.is_some() {
@@ -1471,6 +1496,9 @@ fn check_books(opts: &ExpectOpts, v3: bool) -> Result<(), String> {
     if opts.joint.is_some() && opts.gap_site.is_some() {
         return Err("--joint cannot be combined with --gap-site".to_string());
     }
+    if opts.threads.is_some() && !plain {
+        return Err("--threads needs a raw v3 certificate".to_string());
+    }
     let paid = opts.via.is_some() && opts.segment.is_some();
     if opts.joint.is_some() && !plain && !paid {
         return Err("--joint needs a raw v3 certificate, or --via with --segment".to_string());
@@ -1484,7 +1512,7 @@ fn run_lower(args: &[String]) -> Result<String, String> {
             format!("{}{}{}{}", "usage: liftcheck ROM CERT [--blocks FILE] [--jobs 1|2] [--carry-at SITES] [--acc-at SITES] [--expect-shifts any] ",
                 "[--observe GOALS --observe-through B --observe-price D] [(--via|--via-idle) GOALS [--via-delay D]] [--persist SITE] ",
                 "[--otherwise V3 | --segment V3 --remaining R [--gap-site SITE] [--segment-joint FILE] [--then K RESIDUAL V3 [--then-joint FILE]]... | ",
-                "[--also V3 [--also-joint FILE]]... [--hand T K U J]...] [--contracts 1] [--book FILE | --joint FILE] [--expect-* ...] | liftcheck run <rom.nes> <steps>"),
+                "[--also V3 [--also-joint FILE]]... [--hand T K U J]...] [--contracts 1] [--book FILE | --joint FILE [--threads N]] [--expect-* ...] | liftcheck run <rom.nes> <steps>"),
         );
     }
     let opts = parse_expect_opts(args)?;
@@ -1534,6 +1562,7 @@ fn run_lower(args: &[String]) -> Result<String, String> {
     }
     check_books(&opts, v3)?;
     let extra = read_book(&opts)?;
+    check_parts(&opts, &extra)?;
     let mut log = Location::empty();
     let checked = if let Some(ref path) = opts.blocks {
         let pages = match fs::read(path.as_str()) {
@@ -1552,6 +1581,8 @@ fn run_lower(args: &[String]) -> Result<String, String> {
         return run_via(&rom.prg, &cert_bytes, &cert_bytes, true, &prg_sha, &opts, tags, &extra);
     } else if mode && v1 {
         run_batch(&rom.prg, &cert_bytes, &cert_bytes, true, &opts)
+    } else if let Some(n) = opts.threads {
+        parallel::joint(&rom.prg, &cert_bytes, &extra, n, opts.contracts, &opts.carry, &mut log)
     } else if opts.contracts || !opts.carry.is_empty() || opts.book.is_some() || opts.joint.is_some() {
         lift::cert_v3::verify_located(&rom.prg, &cert_bytes, opts.contracts, &extra, &mut log, &opts.carry)
     } else {
@@ -1580,7 +1611,7 @@ fn main() -> ExitCode {
     let lower = args.len() == 3 || (args.len() > 3
         && (args[3].starts_with("--expect-") || args[3] == "--blocks" || args[3] == "--jobs" || args[3] == "--carry-at" || args[3] == "--acc-at"
             || args[3] == "--contracts" || args[3] == "--segment" || args[3] == "--segment-joint" || args[3] == "--remaining" || args[3] == "--otherwise" || args[3] == "--persist" || args[3] == "--gap-site"
-            || args[3] == "--via" || args[3] == "--via-idle" || args[3] == "--via-delay" || args[3] == "--book" || args[3] == "--joint"
+            || args[3] == "--via" || args[3] == "--via-idle" || args[3] == "--via-delay" || args[3] == "--book" || args[3] == "--joint" || args[3] == "--threads"
             || args[3] == "--observe" || args[3] == "--observe-through" || args[3] == "--observe-price"));
     if !lower && args.len() >= 2 && (args[1] == "witness" || args[1] == "bracket") {
         return witness::run(&args);

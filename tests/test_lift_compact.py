@@ -57,8 +57,8 @@ class DamagedTests(JointCase):
         names = list(self.parts)
         return sum(len(self.parts[k]) for k in names[:names.index(name)])
 
-    def check(self, data):
-        return run_files(self.rom, self.cert, ("--joint", "f"), f=data)
+    def check(self, data, more=()):
+        return run_files(self.rom, self.cert, ("--joint", "f", *more), f=data)
 
     def refused(self, data):
         result = self.check(data)
@@ -135,13 +135,13 @@ class DamagedTests(JointCase):
                     self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
                     self.assertTrue(result.stderr.startswith("rejected: "), result.stderr)
 
-    def check_within(self, data):
+    def check_within(self, data, more=()):
         """The result with a limit on memory, and the most that it took."""
         def limited():
             resource.setrlimit(resource.RLIMIT_AS, (self.MEMORY, self.MEMORY))
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
-        command = [os.path.abspath(LIFTCHECK), "rom", "cert", "--joint", "f"]
+        command = [os.path.abspath(LIFTCHECK), "rom", "cert", "--joint", "f", *more]
         with open(os.path.join(self.place.name, "f"), "wb") as f:
             f.write(data)
         with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:

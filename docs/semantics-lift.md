@@ -2014,6 +2014,32 @@ fields as numbers. What the changes don't reach stays.
 `tests/compact_book.py` turns a file into its compact form, and `tests/test_lift_compact.py`
 runs the tests of the other formats with it.
 
+#### Checking the contracts on several threads
+
+`liftcheck ROM CERT --joint FILE --threads N` checks the contracts of a compact file on N
+threads, from 1 to 16. The line it prints, the message of a refusal and the theorem behind
+them are the same as without the option. It works with a raw v3 certificate, and not
+together with `--via`, `--segment` or `--also`. A file of format 1, 2 or 3 is refused,
+because there the rows of a contract can only be found by reading all rows before them.
+
+The program reads the file up to the rows and hops over the listings to find where each of
+them starts ([`parts.rt`](../crates/lift/src/parts.rt)). Then each thread takes the next
+contract that nobody has, until none is left. They come in the order of the file, except
+that a contract as large as a thread's share of what is left comes at once, so that the
+others don't have to wait for it in the end. A thread holds the rows of one contract at a
+time, and all of them share the bytes of the file.
+
+After a refusal no thread takes a contract that comes later in the file, but those before
+it are still checked. So the message names the first contract that is wrong, as without
+the option.
+
+Which thread takes what is not part of the proof. Each thread returns a list of marks, and
+what is proved is that a marked contract does what it says (`Shown` in
+[`Parts.antt`](../crates/lift/specs/Parts.antt)). At the end the program goes through all
+contracts of all books and looks for the mark of each, and only then uses the books for
+the certificate. One contract is never split, so the time can't fall below that of the
+largest one.
+
 #### Locating a failed check
 
 When checking a segment or an alternative, or using `--contracts 1`,
