@@ -7,10 +7,20 @@
 #   65x02/nes6502/v1/   SingleStepTests: every bus cycle of every 6502 opcode (MIT)
 #   AccuracyCoin/       one ROM of over a hundred tests of CPU, PPU and APU details (MIT)
 #   holy-mapperel/      cartridge PCB/mapper tests for NROM, MMC1, UxROM, CNROM, MMC3, AxROM, etc. (Zlib)
-#   Famicom-Tests/      Heemin's SAX addressing-mode test (DBPL v1.1)
+#   Famicom-Tests/      Heemin's tests of SAX and of the Namco 163 (DBPL v1.1)
 #   rambo1/             tests of Tengen's RAMBO-1 mapper, run on a console with the chip (MIT)
 #   full_nes_palette/   blargg's demo of every colour, which nes-test-roms lacks; his site is gone,
 #                       so it comes from the Internet Archive's copy
+#   nes-audio-tests/    Brad Smith's sound tests, expansion chips included ("may be freely redistributed
+#                       and modified for any purpose")
+#   little-things-nes/  Damian Yerrick's small programs, some of them mapper tests (zlib, all-permissive or CC0)
+#   nestests/           Richard Calvi's test of the MMC5's multiplier (MIT)
+#   MesenTests/         tests that their authors posted on forums.nesdev.org for people to run, with no
+#                       license; MesenCE keeps copies in its recordings, which equal the authors' files
+#                       (vrc6test's original is on a file host and was not compared)
+#   INC2007Alignment/   100thCoin's test of the extra writes of INC $2007, offered in its readme for
+#                       people to run on their consoles; no license
+#   nesdev-forum/       more tests of the same kind, straight from the posts; these may be missing
 set -euo pipefail
 dest=${1:-roms}
 mkdir -p "$dest"
@@ -23,11 +33,20 @@ sha256_file() {
     fi
 }
 
+unpack() { # ARCHIVE DIR: a zip or a tar.gz
+    python3 -I -c 'import shutil, sys, zipfile
+shutil.unpack_archive(sys.argv[1], sys.argv[2], "zip" if zipfile.is_zipfile(sys.argv[1]) else "gztar")' "$1" "$2"
+}
+
 fetch() { # NAME URL COMMIT [SPARSE-PATH ...]
     local name=$1 url=$2 commit=$3
     shift 3
     local dir=$dest/$name
     if [[ -d $dir/.git && $(git -C "$dir" rev-parse HEAD 2>/dev/null) == "$commit" ]]; then
+        # The paths wanted of that commit may have changed since.
+        if (( $# )); then
+            git -C "$dir" sparse-checkout set --no-cone "$@"
+        fi
         echo "$name: already at $commit"
         return
     fi
@@ -78,6 +97,30 @@ fetch_7z() { # NAME URL SHA256
     echo "$name: fetched $want"
 }
 
+fetch_zip() { # NAME URL SHA256
+    local name=$1 url=$2 want=$3
+    local dir=$dest/$name
+    if [[ -f $dir/.sha256 && $(cat "$dir/.sha256") == "$want" ]]; then
+        echo "$name: already at $want"
+        return
+    fi
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    local arc=$dir/.part
+    curl -fsSL --retry 5 --retry-delay 10 "$url" -o "$arc"
+    local got
+    got=$(sha256_file "$arc")
+    if [[ $got != "$want" ]]; then
+        rm -rf "$dir"
+        echo "$name: SHA-256 mismatch: got $got, want $want" >&2
+        exit 1
+    fi
+    unpack "$arc" "$dir"
+    rm -f "$arc"
+    printf '%s\n' "$want" > "$dir/.sha256"
+    echo "$name: fetched $want"
+}
+
 fetch_file() { # NAME FILE URL SHA256
     local name=$1 file=$dest/$1/$2 url=$3 want=$4
     if [[ -f $file && $(sha256_file "$file") == "$want" ]]; then
@@ -97,6 +140,55 @@ fetch_file() { # NAME FILE URL SHA256
     echo "$name: fetched $want"
 }
 
+# MesenCE's recordings are zip files with the ROM in them. Only the ROM is taken: what the
+# recording expects is what Mesen showed, not what the test's author says.
+unpack_recordings() { # DIR
+    find "$1" -name '*.mtp' -print0 | while IFS= read -r -d '' file; do
+        [[ -f ${file%.mtp}.nes ]] || python3 -I -c 'import sys, zipfile
+rom = zipfile.ZipFile(sys.argv[1]).read("TestRom.nes")
+open(sys.argv[2], "wb").write(rom)' "$file" "${file%.mtp}.nes"
+    done
+}
+
+# An attachment of a post on forums.nesdev.org, unpacked into nesdev-forum/NAME. The forum is not
+# a mirror and may be down, so a failed download leaves the test out (tests/test_suites.py skips
+# it) instead of stopping everything. A file with other contents is still an error.
+forum_wait=0
+fetch_forum() { # NAME ATTACHMENT-ID SHA256 [FILE]: FILE names an attachment that is a bare ROM
+    local name=nesdev-forum/$1 id=$2 want=$3 file=${4:-}
+    local dir=$dest/$name
+    if [[ -f $dir/.sha256 && $(cat "$dir/.sha256") == "$want" ]]; then
+        echo "$name: already at $want"
+        return
+    fi
+    rm -rf "$dir"
+    mkdir -p "$dir"
+    local arc=$dir/.part
+    sleep "$forum_wait"
+    forum_wait=3
+    if ! curl -fsSL --retry 2 --retry-delay 10 --max-time 120 -A docs-reader \
+        "https://forums.nesdev.org/download/file.php?id=$id" -o "$arc"; then
+        rm -rf "$dir"
+        echo "$name: NOT FETCHED (attachment $id); its tests will be skipped" >&2
+        return
+    fi
+    local got
+    got=$(sha256_file "$arc")
+    if [[ $got != "$want" ]]; then
+        rm -rf "$dir"
+        echo "$name: SHA-256 mismatch: got $got, want $want" >&2
+        exit 1
+    fi
+    if [[ -n $file ]]; then
+        mv "$arc" "$dir/$file"
+    else
+        unpack "$arc" "$dir"
+        rm -f "$arc"
+    fi
+    printf '%s\n' "$want" > "$dir/.sha256"
+    echo "$name: fetched $want"
+}
+
 fetch nes-test-roms https://github.com/christopherpow/nes-test-roms 95d8f621ae55cee0d09b91519a8989ae0e64753b
 fetch 65x02 https://github.com/SingleStepTests/65x02 2f6980a2d95757486c7bee24355c360e40e2a224 '/nes6502/v1/*' /LICENSE
 fetch AccuracyCoin https://github.com/100thCoin/AccuracyCoin df7b38b3cdd68c6af34c898960e18c58094d6a39 \
@@ -105,9 +197,31 @@ fetch_7z holy-mapperel \
     https://github.com/pinobatch/holy-mapperel/releases/download/v0.02/holy-mapperel-bin-0.02.7z \
     70f85671e21f293599baebb662faeb06a4c04e9c9ceb283d96d4197f09e4ce7a
 fetch Famicom-Tests https://github.com/HeeminTV/Famicom-Tests e4c11fdd102f765320daef2a7ec412d39b81bac3 \
-    '/saxtest/*' /LICENSE.md
+    '/saxtest/*' '/n163_rammirroringtest/*' '/n163_addresswrappingtest/*' /LICENSE.md
 fetch rambo1 https://github.com/teaguecl/nes_tengen_rambo1_research 19f06123a05d8d8e183a13dec31d9b6ef19f3554 \
     '/rom/build/*.nes' /LICENSE
 fetch_file full_nes_palette full_nes_palette.nes \
     http://web.archive.org/web/20230826074735id_/http://www.slack.net/~ant/nes-hacks/full_nes_palette.nes \
     715494583c17c3884923e47032374da12f0a8aac3b5e68dc59a29fd02f005033
+fetch nes-audio-tests https://github.com/bbbradsmith/nes-audio-tests 99ef107f3f3ffe19f72937507ca0820a4f5c34cd \
+    '/build/*.nes' '/*.s' /readme.md
+fetch_zip little-things-nes \
+    https://github.com/pinobatch/little-things-nes/releases/download/v20.10/little-things-nes-20.10.zip \
+    5742a8f220ef0bafd2cd9ed436c4a5faa9f17bb25b08a6fc26001a3cd31679be
+fetch_zip nestests https://github.com/calcwatch/nestests/releases/download/v0.1.2/nestests.zip \
+    765f060d2fe42d77612ba48260e54f1d4632594dd803fb6a06cfd0201d5bb127
+fetch MesenTests https://github.com/nesdev-org/MesenTests 30d3fef97a1014b0f6b5c7e760e33d4481bb68a1 \
+    '/NES/APU/test_apu_2/*' '/NES/CPU/dma_sync_test/*' '/NES/Mappers/Homebrew Mappers/31_test_*' \
+    '/NES/Mappers/Submappers/*' '/NES/Mappers/VRC2-4/vrctest*' '/NES/Mappers/VRC6/*'
+unpack_recordings "$dest/MesenTests/NES"
+fetch INC2007Alignment https://github.com/100thCoin/NES-INC2007Alignment 52d6c686512eb67c96866df729e18351d7615cdc \
+    /INC2007Alignment.nes /readme.txt
+fetch_forum mmc1atest 21640 ee5769f620dca1d83c3e8a10bcdb7b8eeb277faafb9d44b2ee023a824e177d27
+fetch_forum mmc5ramsize 16392 b79200c15e3f075f6bd8de79f6fb1a5c5acead37434cc071f675969360da7496
+fetch_forum mmc3irqtest 19311 28bcbe1c0fa85d12be952f0f63f670a2aa4dea93ef66c056b81f885ca1b80c78 mmc3irqtest.nes
+fetch_forum n163_soundram 23590 2aa7f3c7ee28e6a8bf82d018f86cd6c968e96da80dc5e92c76c78afdd1e1a3a4
+fetch_forum n163wraptest 30469 f448c8cee0ea63e78225bde772358df81d8d140bf353481dfba0a920b456ee86 n163wraptest.nes
+fetch_forum apu_phase_reset 7496 ed071932973f4d41cdc94b079cba1208ac788ca09e72bdea69fdf7ea0a3e44e7
+fetch_forum dma_sync_test 5896 395d7ca703d9244df5585d36b1155611753241315ed5212b3c23ee27df9ce578
+fetch_forum oamtest3 1537 bf93375d24a82d30e80e1f822e9c1f507ba3a950ca552e6d57bb1bd7353cf7c2
+fetch_forum bxrom_512k_test 2247 f533808987faf4ec81389eacbf6365db27f586ce3467d17ee364dd84023b0b32 bxrom_512k_test.nes
