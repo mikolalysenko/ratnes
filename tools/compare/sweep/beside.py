@@ -10,7 +10,9 @@ trace against ratnes's RAM after the frame's last CPU cycle and after the one be
     python3 tools/compare/sweep/beside.py --ratnes BIN --plan PLAN.json [--jobs 2]
 
 PLAN is a list of runs: id, rom (.nes, or a .zip with one), pad, trace (path without
-`.ramtrace.gz`), and optionally frames, region, get_first, dot_offset, reset_point.
+`.ramtrace.gz`), and optionally frames, region, and what a console leaves to chance: get_first,
+dot_offset and alignment (where the clocks stand at power-on; on PAL Mesen's place is alignment 3),
+reset_point, and reset_half (0 or 1: which half of an APU cycle a reset falls in).
 One JSON line comes out for each: how many frames were `equal`, `earlier` (equal one cycle before
 the end), equal but for the stack page (`stack`: bytes above the stack pointer are never read),
 and the ranges of frames that `differ`. Nothing is written elsewhere.
@@ -117,6 +119,14 @@ def play(task):
         rom = os.path.join(scratch, "game.nes")
         with open(rom, "wb") as f:
             f.write(common.load_rom_spec(run["rom"])[0])
+        if run.get("alignment") is not None:
+            # The alignment has no option of its own: a movie's header says where the clocks stand.
+            header = os.path.join(scratch, "start.rnm")
+            with open(header, "w", encoding="utf-8") as f:
+                f.write(rt._make_rnm_power_on(
+                    run.get("region", "ntsc"), "fill", 0, run["alignment"], 0xEE, 0xFF,
+                    run.get("get_first"), run.get("dot_offset")))
+            options = ["--movie", header, "--force"]
         machine = Machine(ratnes, rom, run.get("region", "ntsc"), options)
         try:
             for f in range(n):

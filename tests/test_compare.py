@@ -350,6 +350,9 @@ class TestRatnesResetPoint(unittest.TestCase):
                     self.cycles += int(parts[1])
                     sl, dot = self.where()
                     self.replies.append(f"ok cycles {parts[1]} 0 {self.cycles} {sl} {dot}\n")
+                elif parts[0] == "ppu":
+                    sl, dot = self.where()
+                    self.replies.append(f"ok ppu {sl} {dot} 0 {self.cycles}\n")
                 else:
                     while self.where() != (241, 1):
                         self.pos += 1
@@ -371,6 +374,11 @@ class TestRatnesResetPoint(unittest.TestCase):
             self.assertEqual(sl, target[0])
             self.assertTrue(target[1] <= dot < target[1] + 3, (start, target, pipe.resets))
             self.assertEqual(pipe.where(), (241, 1))
+        # The same place again, but in the half of an APU cycle that was asked for.
+        cycles = [ratnes_trace._frame_with_late_reset(FakePipe(241, 4), 0, 0, "ntsc", (240, 0), half)
+                  for half in (0, 1)]
+        self.assertEqual([c % 2 for c in cycles], [0, 1])
+        self.assertEqual(abs(cycles[0] - cycles[1]), 1)
         self.assertEqual(ratnes_trace.parse_reset_at("239,305"), (239, 305))
         with self.assertRaises(ValueError):
             ratnes_trace.parse_reset_at("239")
@@ -423,21 +431,21 @@ class TestBeside(unittest.TestCase):
         self.assertEqual(beside.judge(before, end, bytes(0x1F0) + b"\x05" + bytes(2048 - 0x1F1)), "stack")
         self.assertEqual(beside.judge(before, end, b"\x02" + bytes(2047)), "differ")
 
-    def _play(self, tmp, name, change=None, resets=()):
+    def _play(self, tmp, name, change=None, resets=(), frames=12, start={}, **more):
         """Records a trace of a program that counts in $10 without a pause, and plays it beside itself."""
         code = bytes([0x78, 0xD8, 0xE6, 0x10, 0x4C, 0x02, 0x80])  # SEI; CLD; loop: INC $10; JMP loop
         prg = bytearray(code + b"\xEA" * (16384 - len(code)))
         prg[0x3FFA:0x4000] = bytes([0x00, 0x80] * 3)
         with open(os.path.join(tmp, "count.nes"), "wb") as f:
             f.write(ines(bytes(prg), mapper=0))
-        frames = [common.PadFrame(0, 0, k in resets) for k in range(12)]
+        frames = [common.PadFrame(0, 0, k in resets) for k in range(frames)]
         common.write_pad_file(os.path.join(tmp, "a.pad"), common.PadFile(headers={"format": "bk2"}, frames=frames))
         trace = os.path.join(tmp, name)
-        ratnes_trace.run_trace(RATNES, os.path.join(tmp, "count.nes"), os.path.join(tmp, "a.pad"), trace)
+        ratnes_trace.run_trace(RATNES, os.path.join(tmp, "count.nes"), os.path.join(tmp, "a.pad"), trace, **start)
         if change:
             raw, meta = common.read_ramtrace(trace)
             common.write_ramtrace(trace, change(bytearray(raw)), meta)
-        run = {"id": name, "rom": os.path.join(tmp, "count.nes"), "pad": "a.pad", "trace": name}
+        run = {"id": name, "rom": os.path.join(tmp, "count.nes"), "pad": "a.pad", "trace": name, **more}
         return beside.play((RATNES, run, tmp))
 
     def test_a_trace_beside_the_machine_that_made_it(self):
@@ -446,6 +454,15 @@ class TestBeside(unittest.TestCase):
                 r = self._play(tmp, "same", resets=resets)
                 self.assertEqual((r["frames"], r["equal"], r["ranges"]), (12, 12, []))
                 self.assertEqual(r["resets"], list(resets))
+
+    def test_a_trace_from_another_start(self):
+        """The clocks' place at power-on: with the trace's own no frame differs, with the usual one some do."""
+        for start in ({"alignment": 3}, {"dot_offset": 2}):
+            with self.subTest(start=start), tempfile.TemporaryDirectory() as tmp:
+                r = self._play(tmp, "phased", frames=40, start=start, **start)
+                self.assertEqual((r["equal"], r["ranges"]), (40, []))
+                r = self._play(tmp, "phased", frames=40, start=start)
+                self.assertLess(r["equal"], 40)
 
     def test_changed_frames_are_listed(self):
         def change(raw):
