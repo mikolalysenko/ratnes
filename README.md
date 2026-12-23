@@ -26,7 +26,25 @@ The console stays strictly game-independent so the same replay, timing, search, 
 
 ## Hardware accuracy
 
-Every test-ROM verdict is recorded under [`tests/expected/`](tests/expected) and enforced in CI so accuracy can only improve. Agreement with other emulators is used only to find leads, never as hardware ground truth.
+A lower-bound proof is only as trustworthy as the console underneath it, so `ratnes` pins its behaviour directly to real silicon — **never** treating agreement with another emulator as ground truth. Other emulators (Mesen, Nestopia, FCEUmm, QuickNES) are used strictly as differential fuzzers to surface leads; hardware test ROMs, pin/audio recordings, and switch-level transistor netlists settle who is right.
+
+For cycle-level NTSC emulation, **`ratnes` now sits in the top tier of NES emulators**: it passes **100% of every judged hardware test suite** (zero failures across AccuracyCoin, TASVideos NESAccuracyTests, `nes-test-roms`, `holy-mapperel`, SingleStepTests, and 95 additional community hardware suites), models **all four NTSC CPU–PPU power-on clock alignments** against the Visual 2A03 and Visual 2C02 transistor netlists, and matches real silicon on several edge cases where mainstream reference emulators such as Mesen diverge.
+
+### Verified against silicon netlists & all four clock alignments
+
+On an NTSC NES, the CPU divides the `21.477 MHz` crystal by `12` and the PPU divides it by `4`. Because both dividers wake in random states at power-on, a CPU bus access (ending when `M2` falls) can land in any of **four quarter-dot alignments** relative to the PPU's half-dot cycle. `ratnes` derives sub-dot register timing (`$2000`–`$2007`), `$2003` OAM row corruption, mid-evaluation sprite stops, `$4017`/DMC/noise phases, and cartridge M2-fall writes directly from switch-level simulations of the **Visual 2A03** and **Visual 2C02** transistor netlists (alongside die-traced schematics from [Breaking NES](https://github.com/emu-russia/breaks) and hardware pin/audio captures for MMC3B, MMC5, VRC7, FDS, and the Vs. System).
+
+![Decapped RP2A03 and RP2C02G silicon dies and 2C02 OAM DRAM transistor netlist](docs/media/silicon-references.jpg)
+
+*Hardware references behind the model: decapped Ricoh RP2A03 (CPU/APU/DMA) and RP2C02G (PPU) dies alongside the delayered 2C02 OAM DRAM mask stack and extracted 4-transistor NMOS dynamic cell. Raw netlists are not redistributed in this repository; see [docs/semantics-ppu.md](docs/semantics-ppu.md#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks) for every rule and known analog race.*
+
+![Sub-dot NTSC 2A03/2C02 clock-edge timing across all four power-on alignments and netlist cross-check results](docs/media/hardware-clock-edges.svg)
+
+Across 19 random register-stress suites run in all four clock positions against the switch-level 2A03/2C02 netlists, **`222,554` of `222,904` bytes (`99.84%`) match identically** — including `12` suites with `0 / 148,516` differing bytes — with `108` exact-match programs pinned in CI ([test_clock_edges.py](tests/test_clock_edges.py)) and every remaining gate/charge race documented openly. Where TAS differential sweeps disagreed with Mesen 2.1.1 — NMI delay in taken branches, interrupts during DMC-stalled branches, `$4010` writes coinciding with DMC timer reloads, `$2004` reads during sprite evaluation, and MMC5 dot-4 attribute fetches / line-0 8×16 sprite banks — the transistor netlists and pin captures sided with `ratnes` ([docs/compare-sweep.md](docs/compare-sweep.md)).
+
+### Test-ROM matrix & hardware coverage
+
+Every test-ROM verdict is recorded under [`tests/expected/`](tests/expected) and ratcheted in CI so accuracy can only improve:
 
 | Benchmark | Result | Notes |
 | --- | --- | --- |
@@ -35,9 +53,19 @@ Every test-ROM verdict is recorded under [`tests/expected/`](tests/expected) and
 | **`nestest`** | **8,991 / 8,991** | Official and unofficial opcodes, flags, and exact cycle counts |
 | **TASVideos NESAccuracyTests** | **156 / 156** (`100.0%` of 156 judged) | `0` failures, `0` unsupported mappers, `0` unjudged ([docs/comparison.md](docs/comparison.md)) |
 | **`nes-test-roms`** | **201 / 201** judged + **5 / 5** audio | `114` blargg · `72` onscreen · `15` picture · `5` audio (`0` failures, `0` unsupported; [docs/test-roms.md](docs/test-roms.md)) |
+| **External hardware suites** | **95 / 95** judged | Expansion audio, submappers, VRC2/4/6/7, MMC1A, MMC3B reload, MMC5, N163, `INC $2007` across all 4 clock phases ([suites.txt](tests/expected/suites.txt), [suites_audio.txt](tests/expected/suites_audio.txt)) |
+| **Netlist clock-edge suite** | **108 / 108** × 4 phases | 2A03/2C02 switch-level register & OAM timing programs ([test_clock_edges.py](tests/test_clock_edges.py), [test_ppu_eval_stop.py](tests/test_ppu_eval_stop.py)) |
 | **`holy-mapperel` + `saxtest` + `full_nes_palette`** | **40 / 40** + **1 / 1** + **1 / 1** | Plus `6` Tengen RAMBO-1 ROMs; `49` board modules cover `607` mapper numbers (`472` documented, `135` experimental; [docs/boards.md](docs/boards.md)) |
 
-Cartridge and system support includes MMC5 (with PPU reads and vertical split), the [Famicom Disk System](docs/disk-system.md) (`.fds`), the [Vs. System](docs/vs-system.md), and five expansion sound chips (Namco 163, VRC6, VRC7, Sunsoft 5B, and MMC5). In a 600-frame boot sweep across 16 mappers, **1,697 of 1,702** commercial ROMs booted cleanly with zero crashes ([docs/compare-sweep.md](docs/compare-sweep.md)). Constants not yet pinned by a hardware test are explicitly marked `UNPINNED` in the source and tracked in [docs/pinning.md](docs/pinning.md).
+Cartridge and system support includes MMC5 (with PPU reads and vertical split), the [Famicom Disk System](docs/disk-system.md) (`.fds`), the [Vs. System](docs/vs-system.md), selectable PPU revisions (`--ppu 2C02G|2C02E|2C03`), selectable MMC3 revisions (`sharp-b`, `alt`, `mmc6`, `nec-a`, `nec-b`), and five expansion sound chips (Namco 163, VRC6, VRC7, Sunsoft 5B, and MMC5). In a 600-frame boot sweep across 16 mappers, **1,697 of 1,702** commercial ROMs booted cleanly with zero crashes ([docs/compare-sweep.md](docs/compare-sweep.md)).
+
+### Explicit nondeterminism & open hardware limits
+
+Real consoles differ by revision and power-on state, so every known hardware chance variable is exposed as a parameter ([docs/nondeterminism.md](docs/nondeterminism.md)) and every unpinned timing constant stays marked `UNPINNED` in the source ([docs/pinning.md](docs/pinning.md)). Known limits compared with full gate-level simulators (Visual 2A03/2C02, BreakNES) or broader multi-peripheral emulators:
+
+- **Remaining sub-dot edges ([#42](https://github.com/mikolalysenko/ratnes/issues/42)):** mid-dot pixel/palette writes inside a visible dot, `350` remaining netlist gate/charge-race bytes across the 19 stress suites (coarse-X carry race, `$2003` bit-line charge race, two `$2006` position-0 cases), and APU/cartridge half-cycle edges are still being closed.
+- **PAL, Dendy & analog:** PAL and Dendy sub-dot edges have no published transistor netlist and remain `UNPINNED`; analog effects (beyond optional `--ntsc` composite decoding and expansion audio mixing) sit outside the digital core semantics.
+- **Breadth caveats:** `135` of the `607` mappers are marked experimental (derived from other emulators, not verified on hardware); FDS and Vs. System are covered by synthetic hardware tests rather than commercial disk/arcade dumps (and Vs. dual-CPU is not implemented yet); peripherals beyond standard pads, Arkanoid Vaus, and the Vs. control panel are not modelled.
 
 ## First target: proving optimal *Super Mario Bros.*
 
@@ -127,6 +155,6 @@ Licensed under the [MIT License](LICENSE). Contributions are welcome — see [CO
 
 ---
 
-*Note on formal verification: every function across all nine machine crates (`4,012` functions, `0 #[partial]`, `0` axioms, `0 unsafe`) is proved total in CI — `Nes::cycle` never panics and `Nes::run_frame` always terminates — and tied to `196,863` lines of AnTT specifications and proofs covering the chips (all `256 / 256` 6502 opcodes and `606` cartridge mapper numbers), console, movie formats, exact BFS checker, lifted console reduction (`R1`), and certificate/contract-book checker (`R3`), alongside a standalone zero-Mathlib Lean 4 export of all `256 / 256` 6502 opcodes (`51,200 / 51,200` SingleStepTests cases passing). See [docs/properties.md](docs/properties.md) and [docs/lean.md](docs/lean.md) for the crate-by-crate breakdown, what is proved versus only tested, and what remains open.*
+*Note on formal verification: every function across all nine machine crates (`4,012` functions, `0 #[partial]`, `0` axioms, `0 unsafe`) is proved total in CI — `Nes::cycle` never panics and `Nes::run_frame` always terminates — and tied to `196,863` lines of AnTT specifications and proofs covering the chips (all `256 / 256` 6502 opcodes and `607` cartridge mapper numbers), console, movie formats, exact BFS checker, lifted console reduction (`R1`), and certificate/contract-book checker (`R3`), alongside a standalone zero-Mathlib Lean 4 export of all `256 / 256` 6502 opcodes (`51,200 / 51,200` SingleStepTests cases passing). See [docs/properties.md](docs/properties.md) and [docs/lean.md](docs/lean.md) for the crate-by-crate breakdown, what is proved versus only tested, and what remains open.*
 
 *The logo was drawn by an image model. Nintendo and NES are trademarks of Nintendo, which has nothing to do with this project.*
