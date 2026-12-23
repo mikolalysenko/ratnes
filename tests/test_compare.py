@@ -920,7 +920,7 @@ class TestMesenIsolation(unittest.TestCase):
         self.assertIsNone(mesen_trace.parse_mesen_start(None))
         self.assertIsNone(mesen_trace.parse_mesen_start(""))
         self.assertIsNone(mesen_trace.parse_mesen_start("mesen"))
-        self.assertEqual(mesen_trace.parse_mesen_start("ratnes"), (25, 8, 8, 1016))
+        self.assertEqual(mesen_trace.parse_mesen_start("ratnes"), (24, 8, 8, 1016))
         self.assertEqual(mesen_trace.parse_mesen_start("21/7"), (21, 7))
         self.assertEqual(mesen_trace.parse_mesen_start("21/7/8/427"), (21, 7, 8, 427))
         for bad in ("21", "21/x", "400/7", "-1/7", "21/7/8", "21/7/0/427", "21/7/9/427", "21/7/8/x"):
@@ -947,8 +947,8 @@ class TestMesenIsolation(unittest.TestCase):
                     mesen_bin=fake_bin, rom_spec=rom_path, pad_path=pad_path,
                     out_prefix=os.path.join(tmp, "s"), timeout=60, mesen_start="ratnes",
                 )
-            self.assertEqual(starts, ["25/8/8/1016"])
-            self.assertEqual(meta["power_on"]["mesen_start"], "25/8/8/1016")
+            self.assertEqual(starts, ["24/8/8/1016"])
+            self.assertEqual(meta["power_on"]["mesen_start"], "24/8/8/1016")
 
     def test_real_mesen_battery_save_does_not_reach_the_next_run(self):
         """Live check of the round-1 fault (skips without Mesen): a battery
