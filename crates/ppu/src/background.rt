@@ -32,6 +32,8 @@ pub struct BgState {
     /// A second access to `$2007` that began in the CPU cycle after another one, while that one is
     /// still under way: its wait, as in `Ppu::ppudata_read_pending`, or 0.
     pub next_access: u8,
+    /// Address pins A8 to A13 as the PPU last set them. The octal latch holds the low half.
+    pub addr_high: u8,
     ghost latch_at_ok: { latch_at < 4 },
 }
 
@@ -51,6 +53,7 @@ impl BgState {
             early: false,
             was_on: false,
             next_access: 0,
+            addr_high: 0,
         }
     }
 }
@@ -113,6 +116,7 @@ pub fn bus_ale(ppu: &mut Ppu, addr: u16, cart: &mut Cart)
     ensures sem { (ppu.new, cart.new) ≡ specs.bg_bus_ale ppu.old addr cart.old }
 {
     let a = addr & 0x3FFF;
+    ppu.bg.addr_high = (a >> 8) as u8;
     if ppu.ppudata_read_pending == 1 {
         step_access(ppu);
         let conflict_addr = (a & 0x3F00) | (ppu.bus_data as u16);
@@ -125,13 +129,28 @@ pub fn bus_ale(ppu: &mut Ppu, addr: u16, cart: &mut Cart)
         timing::increment_y(ppu);
         return;
     }
+    if ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH
+        && ppu.bg.next_access > super::PPUDATA_READ_MAX
+    {
+        // The CPU already drives the byte of the next write against the address.
+        let at = (a & 0x3F00) | (a & ppu.io_latch as u16);
+        ppu.addr_latch = (at & 0xFF) as u8;
+        cart.ppu_addr(at);
+        let held = ppu.io_latch;
+        store_low_address(ppu, at, cart);
+        ppu.io_latch = held;
+        return;
+    }
     ppu.addr_latch = (a & 0xFF) as u8;
     cart.ppu_addr(a);
     if ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH {
         store_low_address(ppu, a, cart);
     } else {
-        // Advance the $2007 access state machine; if both ALE lines assert,
-        // the render cadence takes priority.
+        // /WR falls in the middle of the dot before the one in which a write ends, so the byte on the
+        // pins, the address's low half, goes to this address too.
+        if ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH + 1 {
+            cart.ppu_write(a, ppu.addr_latch, &mut ppu.ciram);
+        }
         step_access(ppu);
     }
 }
@@ -158,6 +177,7 @@ pub fn names_ale(ppu: &mut Ppu, cart: &mut Cart)
         return;
     }
     let at = (a & 0x3F00) | (ppu.io_latch as u16);
+    ppu.bg.addr_high = (a >> 8) as u8;
     ppu.addr_latch = ppu.io_latch;
     cart.ppu_addr(at);
     store_low_address(ppu, at, cart);
@@ -210,10 +230,13 @@ pub fn bus_read(ppu: &mut Ppu, addr: u16, cart: &mut Cart) -> u8
     if writes {
         store_low_address(ppu, eff_addr, cart);
     }
-    let mut val = cart.ppu_read(eff_addr, &ppu.ciram);
-    if raises_ale(ppu) {
-        val = cart.ppu_read((addr & 0x3F00) | (val as u16), &ppu.ciram);
-    }
+    let wrote = ppu.ppudata_read_pending == super::PPUDATA_WRITE_FINISH + 1;
+    let val = if wrote || raises_ale(ppu) {
+        read_under_access(ppu, addr, wrote, cart)
+    } else {
+        cart.ppu_read(eff_addr, &ppu.ciram)
+    };
+    ppu.bg.addr_high = (eff_addr >> 8) as u8;
     ppu.bus_data = val;
     if writes {
         return val;
@@ -225,6 +248,35 @@ pub fn bus_read(ppu: &mut Ppu, addr: u16, cart: &mut Cart) -> u8
     }
     step_access(ppu);
     val
+}
+
+/// A render read in a dot in which an access to `$2007` holds the octal latch open, or has /WR fall
+/// (`wrote`). `v` can have changed the high half of the address since the dot before, and the memory
+/// still answers to the address of that dot. That byte goes into the open latch, or by /WR to the new
+/// address. This holds for memories that take more than half a dot (93 ns) to answer.
+/// https://www.nesdev.org/wiki/PPU_pinout
+fn read_under_access(ppu: &mut Ppu, addr: u16, wrote: bool, cart: &mut Cart) -> u8
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+    ensures sem {
+        (ppu.new, cart.new, result) ≡ specs.bg_read_under_access ppu.old addr wrote cart.old
+    }
+{
+    let before = ((ppu.bg.addr_high as u16) << 8) | (ppu.addr_latch as u16);
+    let first = cart.ppu_read(before, &ppu.ciram);
+    if !wrote {
+        ppu.addr_latch = first;
+    }
+    let at = (addr & 0x3F00) | (ppu.addr_latch as u16);
+    if wrote {
+        cart.ppu_write(at, first, &mut ppu.ciram);
+    }
+    cart.ppu_read(at, &ppu.ciram)
 }
 
 /// Whether an access to `$2007` puts out its own address in this dot, two before the one in which it
@@ -269,6 +321,22 @@ pub fn step_access(ppu: &mut Ppu)
     } else if ppu.ppudata_read_pending > 0 {
         ppu.ppudata_read_pending -= 1;
     }
+}
+
+/// The first of two writes ends a dot early, so /WR falls in the dot that has just run. A read dot
+/// there has the octal latch open for this access, and the byte in the latch goes to its own address.
+pub fn store_in_last_dot(ppu: &mut Ppu, cart: &mut Cart)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+    ensures sem { (ppu.new, cart.new) ≡ specs.bg_store_in_last_dot ppu.old cart.old }
+{
+    let at = ((ppu.bg.addr_high as u16) << 8) | (ppu.addr_latch as u16);
+    cart.ppu_write(at, ppu.addr_latch, &mut ppu.ciram);
 }
 
 /// `bus_read` for a nametable byte, for which the latch of the CPU's byte is not tied to the
