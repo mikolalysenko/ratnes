@@ -402,6 +402,10 @@ Abort` were fixed).
     27-cycle double-`LDA $2002` VBL-synchronization loop, and increments
     `even_frame` (`$0200`) once per frame. `ratnes` takes 6 extra frames to
     lock onto VBL, shifting `$0200` by `-6`, and then passes cleanly.
+  - **Since 2026-12-23 the pictures differ too**, from every other core: ratnes draws each column
+    three dots further right than Mesen, evenly over the whole picture. The program changes the
+    backdrop with writes to `$2006`, and on the 2C02 the colour follows some dots after the write
+    (`tests/test_palette_hack.py`, from the simulated chips). The other cores show it at once.
 - **`nes-test-roms/other/Duelito.nes`** (`unjudged`, `alone=yes/no`):
   - **Bytes & frames:** at best shift `-3` against Nestopia, FCEUmm, and Mesen
     0.9.9, `fd=0` / `fld=0` differ in `$0001-$0006`, `$0008`, `$01FE`
