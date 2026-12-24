@@ -1,0 +1,445 @@
+-- A sprite DMA, many bytes at a time (`src/copy.rt`).
+--
+-- `copied n x` is the console `x` after the next `n` bytes of a copy, if nobody else has a say in them
+-- (`Room`). `CopyGoes.antt` shows that it is what `Nes::cycle` leaves after two cycles for each byte: one
+-- in which the DMA unit reads it, and one in which it goes to sprite memory.
+--
+-- What the parts of the console do in these `2 * n` cycles:
+--
+--   the processor       waits. After the first cycle one more changes nothing (`halted_again`).
+--   the picture chip    moves its beam. Its registers' latch has the last byte, and that one's age
+--                       counts only the dots after the last write (`caught`).
+--   sprite memory       gets the bytes (`filled`). In the vertical blank nobody looks at it.
+--   the sound chip and  go on by as many clocks. They ask for nothing, and their interrupt lines stay
+--   the cartridge       (`Hushed`).
+--   the controllers     stay as they are, since nobody reads them.
+--
+-- The rest of the file says that copies follow each other: `n` bytes and one more are `n + 1` bytes
+-- (`more_is`), and there is still room for that one (`room_next`).
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/DMA#OAM_DMA
+-- - https://www.nesdev.org/wiki/PPU_OAM#Byte_2
+-- - https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.apu.specs use apu_dmc_request, apu_irq
+from Rattle.apu.specs.Many use apu_clocks, apu_clocks-add, clocks-odd
+from Rattle.cart.specs.Cart use cart_irq
+from Rattle.cart.specs.Many use cart_clocks, cart_clocks_append, cart_clocks_none, cart_clocks_step
+from Rattle.cart.specs.Sides use
+    clock_parts, cooldown, kept_beside, kept_two_sided, own_clock, own_is, two_sided, worked_two_sided
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.cpu.specs.ClockFn use cpu_clock_fn, cpu_pins_fn
+from Rattle.cpu.specs.CycleStep use Core, bus_addr, core_pins
+from Rattle.cpu.types use Cpu, Lines
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.NesCycle use reset_edge
+from Rattle.nes.types use Input, Nes, dma-Dma as Dma, dma-DmcPhase as DmcPhase, ports-Ports as Ports
+from Rattle.ppu.specs.Choice use eqb_no, leb_no
+from Rattle.ppu.specs.Many use with_latch
+from Rattle.ppu.specs.Ppu use ppu_nmi
+from Rattle.ppu.specs.Stretches use fades
+from Rattle.ppu.specs.Timing use dots_to_vblank, region_timing
+from Rattle.quick.specs.Behind use to_blank
+from Rattle.quick.specs.Blank use
+    Rests, Stays, blank_end, caught, due, due_holds, due_next, fades_long, late_dots, latched, stays_less,
+    wait_falls
+from Rattle.quick.specs.Halted use Reads, halted_again, halted_is, waiting
+from RattleGenerated.Prelude use
+    Bool, List, None, bit_and, cond, eqb, false, leb, length, not, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
+from native.List use get_or, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- What a copy leaves
+-- ============================================================================
+
+-- How many dots begin in the next `cycles` cycles.
+abbrev pub dots_in : (cycles : ℕ) → Nes → ℕ
+dots_in cycles x = due (ppu_div x.region) (cycles * (timing_spec x.region).cpu_div) x.clock.ppu_wait
+
+-- The master clocks from their end to the next dot.
+abbrev pub wait_after : (cycles : ℕ) → Nes → ℕ
+wait_after cycles x =
+  x.clock.ppu_wait + dots_in cycles x * ppu_div x.region - cycles * (timing_spec x.region).cpu_div
+
+-- A byte of work RAM or a mirror of it.
+abbrev pub byte_of : List ℕ → (at : ℕ) → ℕ
+byte_of ram at = get_or ram (at % 2048) 0
+
+-- What sprite memory keeps of a byte for `to`: three bits of a sprite's third byte don't exist.
+-- https://www.nesdev.org/wiki/PPU_OAM#Byte_2
+abbrev pub kept_of : (to byte : ℕ) → ℕ
+kept_of to byte = cond (eqb (bit_and to 3) 2) (bit_and byte 227) byte
+
+-- Sprite memory with the `n` bytes that begin at `from`, the first of them at `addr`.
+abbrev pub filled : List ℕ → (from n addr : ℕ) → List ℕ → List ℕ
+filled ram from zero addr oam = oam
+filled ram from (suc n) addr oam =
+  let to = (addr + n) % 256 in
+  set (filled ram from n addr oam) to (kept_of to (byte_of ram (from + n)))
+
+-- The DMA unit after `n` more bytes, the last of which was `last`.
+-- https://www.nesdev.org/wiki/DMA#OAM_DMA
+abbrev pub handed : (n last : ℕ) → Dma → Dma
+handed n last d =
+  let to = (d.oam_offset + n) % 256 in
+  record d {
+    oam_offset = to;
+    oam_active = cond (eqb to 0) false d.oam_active;
+    oam_pending = cond (eqb to 0) false d.oam_pending;
+    oam_have_byte = false;
+    oam_latch = last;
+    prev_read = None;
+  }
+
+-- The lines of a processor that waits.
+abbrev pub lines_in : Nes → Lines
+lines_in x = waiting (apu_irq x.apu || cart_irq x.cart) (ppu_nmi x.ppu)
+
+-- Where the next byte comes from.
+abbrev pub source : Dma → ℕ
+source d = d.oam_page * 256 + d.oam_offset
+
+-- The console after `n` bytes, one or more.
+abbrev pub copied : ℕ → Nes → Nes
+copied n x =
+  let cycles = 2 * n in
+  let clocks = cycles * (timing_spec x.region).cpu_div in
+  let last = byte_of x.ram (source x.dma + (n - 1)) in
+  let wait = wait_after cycles x in
+  record x {
+    clock = record x.clock { ppu_wait = wait };
+    counters = record x.counters {
+      master = (x.counters.master + clocks) % 2 ^ 64;
+      cycles = (x.counters.cycles + cycles) % 2 ^ 64;
+    };
+    cpu = cpu_clock_fn x.cpu last (lines_in x);
+    ppu = caught (dots_in cycles x) (late_dots x.region wait) last (record x.ppu {
+      oam = filled x.ram (source x.dma) n x.ppu.oam_addr x.ppu.oam;
+      oam_addr = (x.ppu.oam_addr + n) % 256;
+    });
+    apu = apu_clocks cycles x.apu;
+    cart = cart_clocks cycles x.cart;
+    bus = last;
+    dma = handed n last x.dma;
+    reset_held = false;
+  }
+
+-- ============================================================================
+-- When nobody else has a say
+-- ============================================================================
+
+-- The DMA unit has nothing to do for the sound chip and isn't about to.
+-- https://www.nesdev.org/wiki/DMA
+abbrev pub DmcRests : Dma → Type 0
+DmcRests d =
+  (d.dmc_phase ≡ DmcPhase.Idle)
+  × (d.dmc_enable_delay ≡ 0)
+  × (d.dmc_disable_delay ≡ 0)
+  × (d.dmc_after_load ≡ 0)
+
+-- It is about to read a byte for sprite memory from work RAM.
+abbrev pub ReadsNext : Dma → Type 0
+ReadsNext d = DmcRests d × (d.oam_active ≡ true) × (d.oam_have_byte ≡ false) × (d.oam_page < 32)
+
+-- The processor waits in a read, and not in one of the registers from $4000 on.
+-- https://www.nesdev.org/wiki/DMA#Register_conflicts
+abbrev pub Halts : Cpu → Type 0
+Halts c = Reads c × (((cpu_pins_fn c).addr < 16384) ⊎ (16416 ≤ (cpu_pins_fn c).addr))
+
+-- Nobody reads the controllers.
+abbrev pub Unread : Ports → Type 0
+Unread p = (p.oe ≡ 0) × (p.strobe ≡ false) × (p.out_strobe ≡ false)
+
+-- The beam stays in the vertical blank for `cycles` cycles.
+abbrev pub StaysBlank : (cycles : ℕ) → Nes → Type 0
+StaysBlank cycles x = (x.clock.ppu_wait ≤ ppu_div x.region) × Stays (dots_in cycles x) x.ppu
+
+-- For so long the sound chip asks for no sample, and neither it nor the cartridge moves its interrupt
+-- line.
+abbrev pub Hushed : (cycles : ℕ) → Nes → Type 0
+Hushed cycles x =
+  (k : ℕ) → k ≤ cycles
+  → (apu_dmc_request (apu_clocks k x.apu) ≡ None)
+    × (apu_irq (apu_clocks k x.apu) ≡ apu_irq x.apu)
+    × (cart_irq (cart_clocks k x.cart) ≡ cart_irq x.cart)
+
+-- What the types of `Nes` say of its numbers and lists.
+abbrev pub Sized : Nes → Type 0
+Sized x =
+  (x.counters.frames < 2 ^ 64)
+  × (x.counters.vblanks < 2 ^ 64)
+  × (length x.ppu.latch_age ≡ 8)
+  × (length x.ports.shift ≡ 2)
+  × (x.ppu.oam_addr < 256)
+
+-- The next `n` bytes can go in at once.
+abbrev pub Room : ℕ → Nes → Type 0
+Room n x =
+  (0 < n)
+  × (x.dma.oam_offset + n ≤ 256)
+  × ReadsNext x.dma
+  × (x.apu.odd_cycle ≡ true)
+  × Halts x.cpu
+  × Unread x.ports
+  × Rests x.ppu
+  × StaysBlank (2 * n) x
+  × Hushed (2 * n) x
+  × (two_sided x.cart.board ≡ true)
+  × Sized x
+
+-- And nobody presses the reset button.
+abbrev pub Fits : ℕ → Nes → Input → Type 0
+Fits n x input = (input.reset ≡ false) × Room n x
+
+-- ============================================================================
+-- One byte more
+-- ============================================================================
+
+-- The dots of `m` cycles more.
+pub dots_next :
+  (a b : ℕ) (x : Nes)
+  → let step = ppu_div x.region in
+    let d = (timing_spec x.region).cpu_div in
+    let k = due step (b * d) (wait_after a x) in
+    (dots_in (a + b) x ≡ dots_in a x + k)
+    × (wait_after (a + b) x ≡ wait_after a x + k * step - b * d)
+dots_next a b x =
+  let r = x.region in
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let w = x.clock.ppu_wait in
+  let m = dots_in a x in
+  let k = due step (b * d) (wait_after a x) in
+  let clocks : (a + b) * d ≡ a * d + b * d = omega in
+  let dots : dots_in (a + b) x ≡ m + k =
+    ap (λ (c : ℕ). due step c w) clocks ∙ due_next r (a * d) (b * d) w in
+  let far = (due_holds r (a * d) w).0 in
+  let scaled : dots_in (a + b) x * step ≡ (m + k) * step = ap (λ (j : ℕ). j * step) dots in
+  (dots, omega (scaled, far))
+
+-- The cartridge keeps its kind.
+pub still_two_sided : (k : ℕ) (c : Cart) → two_sided c.board ≡ true → two_sided (cart_clocks k c).board ≡ true
+still_two_sided zero c h = subst (λ (z : Cart). two_sided z.board ≡ true) (sym (cart_clocks_none c)) h
+still_two_sided (suc k) c h =
+  let z = cart_clocks k c in
+  let hz = still_two_sided k c h in
+  let own : Cart = own_clock z in
+  let ho : two_sided own.board ≡ true =
+    subst (λ (y : Cart). two_sided y.board ≡ true) (sym (own_is z hz))
+      (worked_two_sided (cooldown z.board - 1) z.prg_ram z hz) in
+  let hb : two_sided (cart_beside 1 own).board ≡ true =
+    kept_two_sided own (cart_beside 1 own) (kept_beside own ho) ho in
+  subst (λ (y : Cart). two_sided y.board ≡ true) (sym (cart_clocks_step k c ∙ clock_parts z hz)) hb
+
+-- The processor sees the same lines all along.
+same-lines : (n : ℕ) (x : Nes) → Hushed (2 * n) x → lines_in (copied n x) ≡ lines_in x
+same-lines n x h =
+  let now = h (2 * n) omega in
+  λ i. waiting (now.1 i || now.2 i) (ppu_nmi x.ppu)
+
+pub more_is :
+  (n : ℕ) (x : Nes) → 0 < n → Room (suc n) x → copied 1 (copied n x) ≡ copied (suc n) x
+more_is n x some (_, hoff, hreads, _, hhalts, _, _, _, hush, _, _) =
+  let r = x.region in
+  let d = (timing_spec r).cpu_div in
+  let p = x.ppu in
+  let a = 2 * n in
+  let y = copied n x in
+  let from = source x.dma in
+  let cycles : a + 2 ≡ 2 * suc n = omega in
+  let next = dots_next a 2 x in
+  let dots : dots_in a x + dots_in 2 y ≡ dots_in (2 * suc n) x =
+    sym next.0 ∙ ap (λ (c : ℕ). dots_in c x) cycles in
+  let wait : wait_after 2 y ≡ wait_after (2 * suc n) x =
+    sym next.1 ∙ ap (λ (c : ℕ). wait_after c x) cycles in
+  let master : ((x.counters.master + a * d) % 2 ^ 64 + 2 * d) % 2 ^ 64
+      ≡ (x.counters.master + 2 * suc n * d) % 2 ^ 64 = omega in
+  let count : ((x.counters.cycles + a) % 2 ^ 64 + 2) % 2 ^ 64
+      ≡ (x.counters.cycles + 2 * suc n) % 2 ^ 64 = omega in
+  -- the byte and its place
+  let offset : (x.dma.oam_offset + n) % 256 ≡ x.dma.oam_offset + n = omega (hoff) in
+  let here : source y.dma + 0 ≡ from + n = omega (offset) in
+  let there : from + n ≡ from + (suc n - 1) = omega in
+  let first = byte_of x.ram (source y.dma + 0) in
+  let byte : first ≡ byte_of x.ram (from + (suc n - 1)) = ap (byte_of x.ram) (here ∙ there) in
+  let to : ((p.oam_addr + n) % 256 + 0) % 256 ≡ (p.oam_addr + n) % 256 = omega in
+  let after : ((p.oam_addr + n) % 256 + 1) % 256 ≡ (p.oam_addr + suc n) % 256 = omega in
+  let old = filled x.ram from n p.oam_addr p.oam in
+  let oam : filled x.ram (source y.dma) 1 y.ppu.oam_addr old ≡ filled x.ram from (suc n) p.oam_addr p.oam =
+    λ i. set old (to i) (kept_of (to i) (byte_of x.ram (here i))) in
+  -- the beam
+  let at = p.scanline * 341 + p.dot + dots_in a x in
+  let line : (at / 341 * 341 + at % 341 + dots_in 2 y) / 341
+      ≡ (p.scanline * 341 + p.dot + dots_in (2 * suc n) x) / 341 = omega (dots) in
+  let dot : (at / 341 * 341 + at % 341 + dots_in 2 y) % 341
+      ≡ (p.scanline * 341 + p.dot + dots_in (2 * suc n) x) % 341 = omega (dots) in
+  -- the DMA unit
+  let place : ((x.dma.oam_offset + n) % 256 + 1) % 256 ≡ (x.dma.oam_offset + suc n) % 256 = omega in
+  let running : eqb ((x.dma.oam_offset + n) % 256) 0 ≡ false =
+    eqb_no ((x.dma.oam_offset + n) % 256) 0 (λ e. omega (e, offset, some)) in
+  -- the others
+  let few : Hushed a x = λ k hk. hush k (omega (hk)) in
+  let last = byte_of x.ram (from + (n - 1)) in
+  let cpu : cpu_clock_fn y.cpu first (lines_in y)
+      ≡ cpu_clock_fn x.cpu (byte_of x.ram (from + (suc n - 1))) (lines_in x) =
+    (λ i. cpu_clock_fn y.cpu (byte i) (same-lines n x few i))
+    ∙ (halted_again x.cpu last (byte_of x.ram (from + (suc n - 1))) (byte_of x.ram (from + (suc n - 1)))
+        (apu_irq x.apu || cart_irq x.cart) (ppu_nmi x.ppu) hhalts.0).1 in
+  let apu : apu_clocks 2 (apu_clocks a x.apu) ≡ apu_clocks (2 * suc n) x.apu =
+    sym (apu_clocks-add a 2 x.apu) ∙ ap (λ (c : ℕ). apu_clocks c x.apu) cycles in
+  let cart : cart_clocks 2 (cart_clocks a x.cart) ≡ cart_clocks (2 * suc n) x.cart =
+    sym (cart_clocks_append a 2 x.cart) ∙ ap (λ (c : ℕ). cart_clocks c x.cart) cycles in
+  λ i. record x {
+    clock = record x.clock { ppu_wait = wait i };
+    counters = record x.counters { master = master i; cycles = count i };
+    cpu = cpu i;
+    ppu = with_latch (record p {
+        oam = oam i;
+        oam_addr = after i;
+        scanline = line i;
+        dot = dot i;
+      }) (fades (late_dots r (wait i)) p.latch_decay_dots (latched (byte i)));
+    apu = apu i;
+    cart = cart i;
+    bus = byte i;
+    dma = record x.dma {
+      oam_offset = place i;
+      oam_active = cond (eqb (place i) 0) false (cond (running i) false x.dma.oam_active);
+      oam_pending = cond (eqb (place i) 0) false (cond (running i) false x.dma.oam_pending);
+      oam_have_byte = false;
+      oam_latch = byte i;
+      prev_read = None;
+    };
+    reset_held = false;
+  }
+
+-- ============================================================================
+-- Room for the bytes one after the other
+-- ============================================================================
+
+pub room_less : (n : ℕ) (x : Nes) → 0 < n → Room (suc n) x → Room n x
+room_less n x some (_, hoff, hreads, hodd, hhalts, hports, hrests, (hwait, hstays), hush, hsides, hsized) =
+  let cycles : 2 * n + 2 ≡ 2 * suc n = omega in
+  let next = (dots_next (2 * n) 2 x).0 in
+  let all : dots_in (2 * n + 2) x ≡ dots_in (2 * suc n) x = ap (λ (c : ℕ). dots_in c x) cycles in
+  ( some
+  , omega (hoff)
+  , hreads
+  , hodd
+  , hhalts
+  , hports
+  , hrests
+  , (hwait, stays_less (dots_in (2 * suc n) x) (dots_in (2 * n) x) x.ppu (omega (next, all)) hstays)
+  , λ k hk. hush k (omega (hk))
+  , hsides
+  , hsized
+  )
+
+pub room_next : (n : ℕ) (x : Nes) → 0 < n → Room (suc n) x → Room 1 (copied n x)
+room_next n x some
+    (_, hoff, (hdmc, hactive, _, hpage), hodd, (hreads, haddr), hports, hrests, (hwait, hstays), hush, hsides,
+      (hframes, hblanks, hages, hshift, _)) =
+  let r = x.region in
+  let a = 2 * n in
+  let p = x.ppu in
+  let y = copied n x in
+  let last = byte_of x.ram (source x.dma + (n - 1)) in
+  let irq = apu_irq x.apu || cart_irq x.cart in
+  let nmi = ppu_nmi x.ppu in
+  let running : eqb ((x.dma.oam_offset + n) % 256) 0 ≡ false =
+    eqb_no ((x.dma.oam_offset + n) % 256) 0 (λ e. omega (e, hoff, some)) in
+  let active : y.dma.oam_active ≡ true =
+    ap (λ (b : Bool). cond b false x.dma.oam_active) running ∙ hactive in
+  let even : a % 2 ≡ 0 = omega in
+  let odd : y.apu.odd_cycle ≡ true =
+    clocks-odd a x.apu ∙ ap (λ (j : ℕ). cond (eqb j 1) (not x.apu.odd_cycle) x.apu.odd_cycle) even ∙ hodd in
+  let same : Core → Type 0 = λ k. (bus_addr (core_pins k) < 16384) ⊎ (16416 ≤ bus_addr (core_pins k)) in
+  let halts : Halts y.cpu =
+    ( (halted_again x.cpu last 0 0 irq nmi hreads).0
+    , subst same (sym (halted_is x.cpu last irq nmi hreads).0) haddr
+    ) in
+  let cycles : a + 2 ≡ 2 * suc n = omega in
+  let next = (dots_next a 2 x).0 in
+  let all : dots_in (a + 2) x ≡ dots_in (2 * suc n) x = ap (λ (c : ℕ). dots_in c x) cycles in
+  let falls = wait_falls r a x.clock.ppu_wait (omega (some)) hwait in
+  let stays : Stays (dots_in 2 y) y.ppu = (omega, omega (hstays.1), omega (hstays.2, next, all)) in
+  let onward : (k : ℕ) → apu_clocks (a + k) x.apu ≡ apu_clocks k y.apu = λ k. apu_clocks-add a k x.apu in
+  let along : (k : ℕ) → cart_clocks (a + k) x.cart ≡ cart_clocks k y.cart =
+    λ k. cart_clocks_append a k x.cart in
+  let so_far = hush a (omega) in
+  let hushed : Hushed 2 y = λ k hk.
+    let then = hush (a + k) (omega (hk)) in
+    ( ap apu_dmc_request (sym (onward k)) ∙ then.0
+    , ap apu_irq (sym (onward k)) ∙ then.1 ∙ sym so_far.1
+    , ap cart_irq (sym (along k)) ∙ then.2 ∙ sym so_far.2
+    ) in
+  ( omega
+  , omega
+  , (hdmc, active, refl, hpage)
+  , odd
+  , halts
+  , hports
+  , hrests
+  , (falls.2, stays)
+  , hushed
+  , still_two_sided a x.cart hsides
+  , ( hframes
+    , hblanks
+    , fades_long (late_dots r (wait_after a x)) p.latch_decay_dots 8 (latched last) refl
+    , hshift
+    , omega
+    )
+  )
+
+-- ============================================================================
+-- The next vertical blank
+-- ============================================================================
+
+sooner :
+  (r : Region) (line dot m : ℕ)
+  → 0 < m
+  → dot < 341
+  → (region_timing r).vblank_start_line * 341 + 1 < line * 341 + dot
+  → line * 341 + dot + m < blank_end r * 341
+  → let at = line * 341 + dot + m in
+    dots_to_vblank r (at / 341) (at % 341) < dots_to_vblank r line dot
+sooner Ntsc line dot m some hd h1 h2 =
+  let at = line * 341 + dot + m in
+  let e1 : leb (line * 341 + dot) 82182 ≡ false = leb_no (line * 341 + dot) 82182 (omega (h1)) in
+  let e2 : leb (at / 341 * 341 + at % 341) 82182 ≡ false =
+    leb_no (at / 341 * 341 + at % 341) 82182 (omega (h1)) in
+  rw (e1, e2) (omega (some, h2))
+sooner Pal line dot m some hd h1 h2 =
+  let at = line * 341 + dot + m in
+  let e1 : leb (line * 341 + dot) 82182 ≡ false = leb_no (line * 341 + dot) 82182 (omega (h1)) in
+  let e2 : leb (at / 341 * 341 + at % 341) 82182 ≡ false =
+    leb_no (at / 341 * 341 + at % 341) 82182 (omega (h1)) in
+  rw (e1, e2) (omega (some, h2))
+sooner Dendy line dot m some hd h1 h2 =
+  let at = line * 341 + dot + m in
+  let e1 : leb (line * 341 + dot) 99232 ≡ false = leb_no (line * 341 + dot) 99232 (omega (h1)) in
+  let e2 : leb (at / 341 * 341 + at % 341) 99232 ≡ false =
+    leb_no (at / 341 * 341 + at % 341) 99232 (omega (h1)) in
+  rw (e1, e2) (omega (some, h2))
+
+dot-short : (r : Region) → ppu_div r ≤ (timing_spec r).cpu_div
+dot-short Ntsc = omega
+dot-short Pal = omega
+dot-short Dendy = omega
+
+-- A copy brings it nearer.
+pub copy_nearer :
+  (n : ℕ) (x : Nes) (input : Input) → Fits n x input → to_blank (copied n x) input < to_blank x input
+copy_nearer n x input (hreset, (some, _, _, _, _, _, _, (hwait, hstays), _, _, _)) =
+  let r = x.region in
+  let p = x.ppu in
+  let falls = wait_falls r (2 * n) x.clock.ppu_wait (omega (some)) hwait in
+  let short = dot-short r in
+  let less = sooner p.region p.scanline p.dot (dots_in (2 * n) x) falls.0 hstays.0 hstays.1 hstays.2 in
+  let edge : reset_edge x input ≡ false = ap (λ (b : Bool). b && not x.reset_held) hreset in
+  let edge1 : reset_edge (copied n x) input ≡ false = ap (λ (b : Bool). b && not false) hreset in
+  rw (edge, edge1) (omega (less, short, hwait, falls.2))

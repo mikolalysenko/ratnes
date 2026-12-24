@@ -1,0 +1,219 @@
+//! A sprite DMA, many bytes at a time.
+//!
+//! In the vertical blank nobody looks at sprite memory while the DMA unit fills it. So the bytes can go
+//! in at once, and the rest of the console catches up by as many cycles. The processor waits meanwhile.
+//! https://www.nesdev.org/wiki/DMA#OAM_DMA
+//!
+//! `specs.copied` (specs/Copy.antt) is the console after a number of bytes, and `specs.Fits` says when
+//! it is what `Nes::cycle` leaves after two cycles for each of them.
+#![dialect(Rust)]
+
+use cpu::Lines;
+use nes::clock;
+use nes::dma::{Dma, DmcPhase};
+use nes::{Input, Nes, Output};
+use ppu::{many, pixel, Ppu};
+use ppu::timing::region_timing;
+use crate::{pages, Quick};
+
+/// Dots in a line. https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+const WIDTH: u32 = 341;
+
+/// Copies as many bytes to sprite memory as nobody else has a say in, if the DMA unit is about to read
+/// one. The picture chip and the sound chip must have caught up.
+pub fn run_copy(nes: &mut Nes, quick: &mut Quick, input: Input, out: &Output) -> bool
+    requires ahead { specs.Ahead quick.old nes.old input }
+    ensures none { result ≡ false → (nes.new ≡ nes.old) × (quick.new ≡ quick.old) }
+    ensures ahead { result ≡ true → specs.Ahead quick.new nes.new input }
+    ensures went {
+        result ≡ true
+        → specs.Went input (specs.real quick.old nes.old out.now) (specs.real quick.new nes.new out.now)
+    }
+    ensures shorter {
+        result ≡ true
+        → specs.to_go quick.new nes.new input < specs.to_go quick.old nes.old input
+    }
+{
+    if quick.owed != 0 || quick.behind != 0 {
+        return false;
+    }
+    let count = room(nes, input);
+    if count == 0 {
+        return false;
+    }
+    copy(nes, count);
+    crate::sound(&mut nes.apu, 2 * count, out.want_audio, &mut quick.heard);
+    crate::look_ahead(nes, quick, input);
+    true
+}
+
+/// How many bytes can go in at once from here on. 0 if the DMA unit isn't about to read one, or if
+/// somebody might notice.
+fn room(nes: &Nes, input: Input) -> u32
+    ensures most { result ≤ 256 }
+    ensures fits { 0 < result → specs.Fits result nes.now input }
+{
+    if !reads_next(&nes.dma) || !nes.apu.odd_cycle || input.reset {
+        return 0;
+    }
+    if !pages::covers(&nes.cart) || !waits(nes) || !picture_rests(&nes.ppu) {
+        return 0;
+    }
+    let left = 256 - nes.dma.oam_offset as u32;
+    let sound = apu::many::quiet(&nes.apu) / 2;
+    let board = cart::many::quiet(&nes.cart) / 2;
+    let chips = if sound < board { sound } else { board };
+    let count = if chips < left { chips } else { left };
+    if stays_blank(nes, 2 * count) { count } else { 0 }
+}
+
+/// Whether the DMA unit is about to read a byte for sprite memory from work RAM, and has nothing to do
+/// for the sound chip.
+/// https://www.nesdev.org/wiki/DMA
+fn reads_next(dma: &Dma) -> bool
+    ensures sem { result ≡ true → specs.ReadsNext dma.now }
+{
+    let idle = match dma.dmc_phase {
+        DmcPhase::Idle => true,
+        _ => false,
+    };
+    idle && dma.oam_active && !dma.oam_have_byte && dma.oam_page < 0x20 && dma.dmc_enable_delay == 0
+        && dma.dmc_disable_delay == 0 && dma.dmc_after_load == 0
+}
+
+/// Whether the processor waits in a read that has nothing to do with the registers from $4000 on, and
+/// nobody reads the controllers.
+/// https://www.nesdev.org/wiki/DMA#Register_conflicts
+fn waits(nes: &Nes) -> bool
+    ensures sem { result ≡ true → specs.Halts nes.now.cpu × specs.Unread nes.now.ports }
+{
+    let pins = nes.cpu.pins();
+    if pins.write || pins.addr >= 0x4000 && pins.addr < 0x4020 {
+        return false;
+    }
+    cpu::block::ready(&nes.cpu, nes.ppu.nmi(), nes.apu.irq() || nes.cart.irq())
+        && nes.ports.oe == 0 && !nes.ports.strobe && !nes.ports.out_strobe
+}
+
+/// Whether nothing that the program has done still works its way into the picture chip.
+fn picture_rests(ppu: &Ppu) -> bool
+    ensures sem { result ≡ true → specs.Rests ppu.now }
+{
+    many::settled(ppu) && !ppu.sprite_overflow_pending && ppu.pixel.own == pixel::own_address(ppu)
+}
+
+/// Whether the beam stays in the vertical blank for `cycles` cycles: past the dot that begins it, and
+/// before the line that ends it. The 2C07 takes no bytes any more from line 265 on.
+/// https://www.nesdev.org/wiki/PPU_frame_timing
+/// https://www.nesdev.org/wiki/PPU_OAM#Dynamic_RAM_decay
+fn stays_blank(nes: &Nes, cycles: u32) -> bool
+    requires few { cycles ≤ 512 }
+    ensures sem { result ≡ true → specs.StaysBlank cycles nes.now }
+{
+    let t = region_timing(nes.ppu.region);
+    let end = if t.forced_oam_refresh { 265 } else { t.pre_render_line as u32 };
+    let step = clock::timing(nes.region).ppu_div;
+    let at = nes.ppu.scanline as u32 * WIDTH + nes.ppu.dot as u32;
+    if nes.ppu.dot as u32 >= WIDTH || at <= t.vblank_start_line as u32 * WIDTH + 1 || nes.clock.ppu_wait > step {
+        return false;
+    }
+    at as u64 + dots(nes, cycles) < end as u64 * WIDTH as u64
+}
+
+/// How many dots begin in the next `cycles` cycles.
+fn dots(nes: &Nes, cycles: u32) -> u64
+    requires few { cycles ≤ 512 }
+    ensures sem { result ≡ specs.dots_in cycles nes.now }
+{
+    let t = clock::timing(nes.region);
+    let until = cycles as u64 * t.cpu_div;
+    let wait = nes.clock.ppu_wait;
+    if until < wait { 0 } else { (until - wait) / t.ppu_div + 1 }
+}
+
+/// Copies `count` bytes. All but the sound chip goes on by two cycles for each of them.
+fn copy(nes: &mut Nes, count: u32)
+    requires few { (0 < count) × (count ≤ 256) }
+    requires fits { specs.Room count nes.old }
+    ensures sem { nes.new ≡ record (specs.copied count nes.old) { apu = nes.old.apu } }
+{
+    let t = clock::timing(nes.region);
+    let cycles = 2 * count;
+    let clocks = cycles as u64 * t.cpu_div;
+    let lines = Lines {
+        irq: nes.apu.irq() || nes.cart.irq(),
+        nmi: nes.ppu.nmi(),
+        rdy: false,
+        reset: false,
+    };
+    let dots = dots(nes, cycles);
+    let from = nes.dma.oam_page as usize * 256 + nes.dma.oam_offset as usize;
+    let last = fill(&mut nes.ppu, &nes.ram, from, count);
+    nes.clock.ppu_wait = nes.clock.ppu_wait + dots * t.ppu_div - clocks;
+    let late = (nes.clock.ppu_wait + t.cpu_div - t.write_at - 1) / t.ppu_div;
+    catch_up(&mut nes.ppu, dots as u32, last, late as u32);
+    cart::many::clock(&mut nes.cart, cycles);
+    nes.counters.master = nes.counters.master.wrapping_add(clocks);
+    nes.counters.cycles = nes.counters.cycles.wrapping_add(cycles as u64);
+    nes.bus = last;
+    hand_over(&mut nes.dma, count, last);
+    nes.reset_held = false;
+    nes.cpu.clock(last, lines);
+}
+
+/// Puts `count` bytes, which begin at `from` in work RAM, into sprite memory, and returns the last one.
+/// Three bits of a sprite's third byte don't exist.
+/// https://www.nesdev.org/wiki/PPU_OAM#Byte_2
+fn fill(ppu: &mut Ppu, ram: &[u8; 2048], from: usize, count: u32) -> u8
+    requires few { (0 < count) × (count ≤ 256) × (from ≤ 65536) }
+    ensures sem {
+        ppu.new ≡ record ppu.old {
+            oam = specs.filled ram.now from count ppu.old.oam_addr ppu.old.oam;
+            oam_addr = (ppu.old.oam_addr + count) % 256;
+        }
+    }
+    ensures last { result ≡ specs.byte_of ram.now (from + (count - 1)) }
+{
+    let mut last: u8 = 0;
+    let mut n: u32 = 0;
+    while n < count {
+        last = ram[(from + n as usize) & 0x7FF];
+        let to = ppu.oam_addr;
+        ppu.oam[to as usize] = if to & 3 == 2 { last & 0xE3 } else { last };
+        ppu.oam_addr = to.wrapping_add(1);
+        n += 1;
+    }
+    last
+}
+
+/// The picture chip `dots` dots later in the same frame, `late` of them after `last` was written to it.
+/// They move the beam, and that byte fades from the registers' latch.
+/// https://www.nesdev.org/wiki/PPU_registers
+fn catch_up(ppu: &mut Ppu, dots: u32, last: u8, late: u32)
+    requires beam {
+        (ppu.old.dot < 341)
+        × (ppu.old.scanline * 341 + ppu.old.dot + dots < specs.lines_for ppu.old.region * 341)
+    }
+    ensures sem { ppu.new ≡ specs.caught dots late last ppu.old }
+{
+    let at = ppu.scanline as u32 * WIDTH + ppu.dot as u32 + dots;
+    ppu.scanline = (at / WIDTH) as u16;
+    ppu.dot = (at % WIDTH) as u16;
+    ppu.io_latch = last;
+    ppu.latch_age = [0; 8];
+    many::decay(ppu, late);
+}
+
+/// The DMA unit after `count` more bytes, of which `last` was the last one.
+fn hand_over(dma: &mut Dma, count: u32, last: u8)
+    ensures sem { dma.new ≡ specs.handed count last dma.old }
+{
+    dma.oam_offset = dma.oam_offset.wrapping_add(count as u8);
+    if dma.oam_offset == 0 {
+        dma.oam_active = false;
+        dma.oam_pending = false;
+    }
+    dma.oam_have_byte = false;
+    dma.oam_latch = last;
+    dma.prev_read = None;
+}

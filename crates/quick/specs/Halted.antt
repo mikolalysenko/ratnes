@@ -1,0 +1,237 @@
+-- What `Cpu::clock` does to a processor that waits: RDY is low in a cycle in which it reads.
+--
+-- It samples its lines and stays where it is (`halted_is`), so that a second such cycle with the same
+-- lines changes nothing (`halted_again`). The last part has a lemma for each promise of `Cpu::clock`
+-- that says something of such a cycle, under the name that it has in `ClockHolds.antt`.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/DMA
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use Cpu, Lines
+from Rattle.cpu.specs.ClockFn use
+    cpu_clock_eq_fn, cpu_clock_extra, cpu_clock_fn, cpu_clock_fn_abs_live, cpu_clock_held,
+    cpu_eq_of_parts, lines_state_of, next_rdy_dropped
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuPhase, PhExec, PhFetch, PhInterrupt, PhJammed, bus_write, core_pins,
+    cpu_clock_nmi_edge_refines, cpu_clock_rdy_refines, cpu_clock_rdy_write_refines,
+    cpu_clock_refines, is_official_exec
+from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, sample_lines_spec
+from Rattle.cpu.specs.Live use
+    LiveCpu, cpu_clock_live_refines, live_step_granted, live_step_official
+from Rattle.cpu.specs.LiveFacts use abs_cpu, lat_of_cpu
+from Rattle.nes.specs.NesCycle use CpuClockOf
+
+cond_true : {A : Type 0} (b : Bool) (x y : A) → b ≡ true → cond b x y ≡ x
+cond_true b x y h = ap (λ (k : Bool). cond k x y) h
+
+-- ---------------------------------------------------------------------------
+-- A cycle in which the processor waits
+-- ---------------------------------------------------------------------------
+
+-- RDY is low, and nobody asks for a reset.
+abbrev pub waiting : (irq nmi : Bool) → Lines
+waiting irq nmi = record { irq = irq; nmi = nmi; rdy = false; reset = false }
+
+-- The processor reads, and no reset has just ended.
+abbrev pub Reads : Cpu → Type 0
+Reads c = (c.reset_prev ≡ false) × (bus_write (core_pins (abs_cpu c)) ≡ false)
+
+held_step : (k : Core) (lat : IntLatches) (d : ℕ) (ls : LinesState)
+    → ls.rdy ≡ false
+    → bus_write (core_pins k) ≡ false
+    → live_step_official (record { core = k; lat = lat }) d ls
+      ≡ record { core = k; lat = sample_lines_spec lat ls }
+held_step k lat d ls hr hw =
+    cond_true (not ls.rdy && not (bus_write (core_pins k))) _ _ (λ i. not (hr i) && not (hw i))
+
+pub halted_is : (c : Cpu) (d : ℕ) (irq nmi : Bool) → Reads c
+    → let z = cpu_clock_fn c d (waiting irq nmi) in
+      (abs_cpu z ≡ abs_cpu c)
+      × (lat_of_cpu z ≡ sample_lines_spec (lat_of_cpu c) (lines_state_of (waiting irq nmi)))
+halted_is c d irq nmi (hr, hw) =
+    let lines = waiting irq nmi in
+    let h = cpu_clock_fn_abs_live c d lines refl hr in
+    let e = held_step (abs_cpu c) (lat_of_cpu c) d (lines_state_of lines) refl hw in
+    (h.0 ∙ ap (λ (s : LiveCpu). s.core) e, h.1 ∙ ap (λ (s : LiveCpu). s.lat) e)
+
+sampled_twice : (lat : IntLatches) (ls : LinesState)
+    → sample_lines_spec (sample_lines_spec lat ls) ls ≡ sample_lines_spec lat ls
+sampled_twice lat ls =
+    let same : (n : Bool) (x : Bool) → cond (n && not n) true x ≡ x = λ n x.
+      elim n as (λ (n : Bool). cond (n && not n) true x ≡ x) [ true ↦ refl | false ↦ refl ] in
+    λ i. record (sample_lines_spec lat ls) {
+      nmi_pending = same ls.nmi (cond (ls.nmi && not lat.nmi_prev) true lat.nmi_pending) i;
+    }
+
+-- Whether an indexed read has met RDY low is remembered once.
+dropped_twice : (k : Core) (old p q : Bool)
+    → bus_write (core_pins k) ≡ false
+    → next_rdy_dropped k (next_rdy_dropped k old false false p) false false q
+      ≡ next_rdy_dropped k old false false p
+dropped_twice k old p q hw =
+    elim k.phase as (λ (ph : CpuPhase). k.phase ≡ ph
+        → next_rdy_dropped k (next_rdy_dropped k old false false p) false false q
+          ≡ next_rdy_dropped k old false false p) [
+      | PhFetch ↦ λ hp. grind_qf only (hw, hp)
+      | PhExec ↦ λ hp. grind_qf only (hw, hp)
+      | PhInterrupt ↦ λ hp. grind_qf only (hw, hp)
+      | PhJammed ↦ λ hp. grind_qf only (hw, hp)
+    ] refl
+
+-- After such a cycle it still waits, and another one changes nothing, whatever is on the bus.
+pub halted_again : (c : Cpu) (d e f : ℕ) (irq nmi : Bool) → Reads c
+    → let z = cpu_clock_fn c d (waiting irq nmi) in
+      Reads z × (cpu_clock_fn z e (waiting irq nmi) ≡ cpu_clock_fn c f (waiting irq nmi))
+halted_again c d e f irq nmi (hr, hw) =
+    let lines = waiting irq nmi in
+    let ls = lines_state_of lines in
+    let z = cpu_clock_fn c d lines in
+    let y = cpu_clock_fn c f lines in
+    let hz = halted_is c d irq nmi (hr, hw) in
+    let hy = halted_is c f irq nmi (hr, hw) in
+    let rz : Reads z =
+      ( ap (λ (l : IntLatches). l.reset_prev) hz.1 ∙ hr
+      , ap (λ (k : Core). bus_write (core_pins k)) hz.0 ∙ hw
+      ) in
+    let hzz = halted_is z e irq nmi rz in
+    let old : z.rdy_dropped ≡ next_rdy_dropped (abs_cpu c) c.rdy_dropped false false c.reset_prev = refl in
+    let drop : (cpu_clock_fn z e lines).rdy_dropped ≡ y.rdy_dropped =
+      (λ i. next_rdy_dropped (hz.0 i) (old i) false false z.reset_prev)
+      ∙ dropped_twice (abs_cpu c) c.rdy_dropped c.reset_prev z.reset_prev hw in
+    ( rz
+    , cpu_eq_of_parts (cpu_clock_fn z e lines) y
+        (hzz.0 ∙ hz.0 ∙ sym hy.0)
+        (hzz.1 ∙ ap (λ (l : IntLatches). sample_lines_spec l ls) hz.1
+          ∙ sampled_twice (lat_of_cpu c) ls ∙ sym hy.1)
+        refl refl drop
+    )
+
+-- ---------------------------------------------------------------------------
+-- The promises of `Cpu::clock`
+-- ---------------------------------------------------------------------------
+
+-- `z` is the processor after such a cycle.
+abbrev pub HaltedTo : Cpu → Lines → Cpu → Type 0
+HaltedTo c lines z =
+    (lines.rdy ≡ false)
+    × (lines.reset ≡ false)
+    × (c.reset_prev ≡ false)
+    × (bus_write (core_pins (abs_cpu c)) ≡ false)
+    × (abs_cpu z ≡ abs_cpu c)
+    × (lat_of_cpu z ≡ sample_lines_spec (lat_of_cpu c) (lines_state_of lines))
+    × (z.ane_const ≡ c.ane_const)
+    × (z.lxa_const ≡ c.lxa_const)
+    × (z.rdy_dropped ≡ next_rdy_dropped (abs_cpu c) c.rdy_dropped lines.rdy lines.reset c.reset_prev)
+
+pub halted_to : (c : Cpu) (d : ℕ) (irq nmi : Bool) → Reads c
+    → HaltedTo c (waiting irq nmi) (cpu_clock_fn c d (waiting irq nmi))
+halted_to c d irq nmi h =
+    let e = halted_is c d irq nmi h in
+    (refl, refl, h.0, h.1, e.0, e.1, refl, refl, refl)
+
+pub halted_refines : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → HaltedTo c lines z
+    → cpu_clock_refines (abs_cpu c) (abs_cpu z) d lines.rdy lines.reset lines.irq lines.nmi
+        c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+        z.reset_prev z.rdy_dropped z.nmi_pending z.irq_line z.run_nmi z.run_irq
+unfolding cpu_clock_refines
+halted_refines c z d lines a q = absurd (grind_qf only (a.0, q.0))
+
+pub halted_rdy : (c z : Cpu) (lines : Lines)
+    → HaltedTo c lines z
+    → cpu_clock_rdy_refines (abs_cpu c) (abs_cpu z) lines.rdy lines.reset lines.irq lines.nmi
+        c.reset_prev c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+        z.reset_prev z.nmi_prev z.nmi_pending z.irq_line z.run_nmi z.run_irq
+unfolding cpu_clock_rdy_refines
+halted_rdy c z lines a q =
+    ( a.4
+    , ap (λ (l : IntLatches). l.reset_prev) a.5 ∙ a.2
+    , ap (λ (l : IntLatches). l.nmi_pending) a.5
+    , ap (λ (l : IntLatches). l.nmi_prev) a.5
+    , ap (λ (l : IntLatches). l.irq_line) a.5
+    , ap (λ (l : IntLatches). l.run_nmi) a.5
+    , ap (λ (l : IntLatches). l.run_irq) a.5
+    )
+
+pub halted_nmi_edge : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → HaltedTo c lines z
+    → cpu_clock_nmi_edge_refines (abs_cpu c) (abs_cpu z) d
+        lines.rdy lines.reset lines.irq lines.nmi
+        c.rdy_dropped c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+        z.reset_prev z.rdy_dropped z.nmi_prev z.nmi_pending z.run_nmi z.run_irq
+unfolding cpu_clock_nmi_edge_refines
+halted_nmi_edge c z d lines a =
+    (λ q. absurd (grind_qf only (a.0, q.0)), λ q. absurd (grind_qf only (a.0, q.0)))
+
+pub halted_rdy_write : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → HaltedTo c lines z
+    → cpu_clock_rdy_write_refines (abs_cpu c) (abs_cpu z) d
+        lines.rdy lines.reset lines.irq lines.nmi
+        c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+unfolding cpu_clock_rdy_write_refines
+halted_rdy_write c z d lines a q = absurd (grind_qf only (a.3, q.13))
+
+pub halted_live : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → HaltedTo c lines z
+    → cpu_clock_live_refines (abs_cpu c) (lat_of_cpu c) (abs_cpu z) (lat_of_cpu z) d
+        (lines_state_of lines)
+unfolding cpu_clock_live_refines
+halted_live c z d lines a q =
+    let e = held_step (abs_cpu c) (lat_of_cpu c) d (lines_state_of lines) a.0 a.3 in
+    ( a.4 ∙ ap (λ (s : LiveCpu). s.core) (sym e)
+    , a.5 ∙ ap (λ (s : LiveCpu). s.lat) (sym e)
+    , subst (λ (k : Core). k.phase ≡ PhExec → is_official_exec k.mode k.op ≡ true) (sym a.4) q.3
+    )
+
+pub halted_held : (c z : Cpu) (lines : Lines)
+    → HaltedTo c lines z
+    → cpu_clock_held (abs_cpu c) (lat_of_cpu c) (abs_cpu z) (lat_of_cpu z) (lines_state_of lines)
+unfolding cpu_clock_held
+halted_held c z lines a _ = (a.4, a.5)
+
+pub halted_extra : (c z : Cpu) (lines : Lines)
+    → HaltedTo c lines z
+    → cpu_clock_extra (abs_cpu c) c.rdy_dropped lines.rdy lines.reset c.reset_prev
+        c.ane_const c.lxa_const z.ane_const z.lxa_const z.rdy_dropped
+unfolding cpu_clock_extra
+halted_extra c z lines a = (a.6, a.7, a.8)
+
+-- All of them together: `cpu_clock_fn` is what `Cpu::clock` does in such a cycle.
+pub halted_clock : (c : Cpu) (d : ℕ) (irq nmi : Bool) → Reads c
+    → CpuClockOf c d (waiting irq nmi) (cpu_clock_fn c d (waiting irq nmi))
+halted_clock c d irq nmi h =
+    let lines = waiting irq nmi in
+    let z = cpu_clock_fn c d lines in
+    let a = halted_to c d irq nmi h in
+    ( halted_refines c z d lines a
+    , halted_rdy c z lines a
+    , halted_nmi_edge c z d lines a
+    , halted_rdy_write c z d lines a
+    , λ q. absurd (true≢false (sym q.0))
+    , λ q. absurd (true≢false (sym q.0))
+    , λ q. absurd (true≢false (sym q.0))
+    , halted_live c z d lines a
+    , halted_held c z lines a
+    , halted_extra c z lines a
+    )
+
+-- And what keeps the promises of `Cpu::clock` in such a cycle is `cpu_clock_fn`.
+pub halted_clock_is : (c z : Cpu) (d : ℕ) (irq nmi : Bool) → Reads c
+    → cpu_clock_live_refines (abs_cpu c) (lat_of_cpu c) (abs_cpu z) (lat_of_cpu z) d
+        (lines_state_of (waiting irq nmi))
+    → cpu_clock_held (abs_cpu c) (lat_of_cpu c) (abs_cpu z) (lat_of_cpu z)
+        (lines_state_of (waiting irq nmi))
+    → cpu_clock_extra (abs_cpu c) c.rdy_dropped false false c.reset_prev
+        c.ane_const c.lxa_const z.ane_const z.lxa_const z.rdy_dropped
+    → z ≡ cpu_clock_fn c d (waiting irq nmi)
+halted_clock_is c z d irq nmi h live held extra =
+    let waits : live_step_granted (abs_cpu c) (lines_state_of (waiting irq nmi)) ≡ false = h.1 in
+    cpu_clock_eq_fn c z d (waiting irq nmi) refl h.0
+        (λ g. absurd (true≢false (sym g ∙ waits)))
+        (λ g. absurd (true≢false (sym g ∙ waits)))
+        (λ g. absurd (true≢false (sym g ∙ waits)))
+        live held extra

@@ -1,0 +1,448 @@
+-- The picture chip's dots in the vertical blank, many at a time.
+--
+-- There a dot moves the beam and lets the byte in the registers' latch fade, and does nothing else
+-- (`dark`). So `m` dots are `aged m`. `due` counts the dots that begin up to some moment, and `seen_is`
+-- puts the two together: what `Nes::run_ppu` does up to a moment of the cycle.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/PPU_frame_timing
+-- - https://www.nesdev.org/wiki/Cycle_reference_chart
+-- - https://www.nesdev.org/wiki/PPU_OAM#Dynamic_RAM_decay
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.Dots use after_dots, counted-none
+from Rattle.nes.specs.NesCycle use run_ppu_spec
+from Rattle.nes.specs.Picture use Dots, cond_split, dots, fuel-enough
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Choice use cond_same, elim_bool, leb_no
+from Rattle.ppu.specs.Many use
+    BlankRun, LatchState, blank_dots, blank_to, count_up, fade, fade_bit, fade_steps, iter_tick, iter_tick_suc,
+    iter_tick_zero, latch_of, own_after, refresh_count, settled, with_latch
+from Rattle.ppu.specs.Pixel use pixel_own_address
+from Rattle.ppu.specs.Ppu use ppu_tick
+from Rattle.ppu.specs.Stretches use decay_dots_latch, fades
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, length-set, set
+from native.Nat use suc-add, zero-add
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- When the dots come
+-- ============================================================================
+
+-- How many dots begin by `until`, if the next one begins at `wait` and then one every `step` master
+-- clocks.
+abbrev pub due : (step until wait : ℕ) → ℕ
+due step until wait = cond (ltb until wait) 0 ((until - wait) / step + 1)
+
+-- `m` is that number: the dot after these comes later than `until`, and the last of them does not.
+abbrev pub Due : (step until wait m : ℕ) → Type 0
+Due step until wait m = (until < wait + m * step) × ((m ≡ 0) ⊎ (wait + m * step ≤ until + step))
+
+holds-four : (until wait : ℕ) → Due 4 until wait (due 4 until wait)
+holds-four until wait =
+  elim_bool (ltb until wait)
+    (λ h.
+      let late : until < wait = (ltb-eq-true_iff until wait).0 h in
+      rw h (omega (late), inl refl))
+    (λ h.
+      let soon : wait ≤ until = (ltb-eq-false_iff until wait).0 h in
+      rw h (omega (soon), inr (omega (soon))))
+
+holds-five : (until wait : ℕ) → Due 5 until wait (due 5 until wait)
+holds-five until wait =
+  elim_bool (ltb until wait)
+    (λ h.
+      let late : until < wait = (ltb-eq-true_iff until wait).0 h in
+      rw h (omega (late), inl refl))
+    (λ h.
+      let soon : wait ≤ until = (ltb-eq-false_iff until wait).0 h in
+      rw h (omega (soon), inr (omega (soon))))
+
+pub due_holds : (r : Region) (until wait : ℕ) → Due (ppu_div r) until wait (due (ppu_div r) until wait)
+due_holds Ntsc until wait = holds-four until wait
+due_holds Pal until wait = holds-five until wait
+due_holds Dendy until wait = holds-five until wait
+
+is-four : (until wait m : ℕ) → Due 4 until wait m → due 4 until wait ≡ m
+is-four until wait m (h1, h2) =
+  elim_bool (ltb until wait)
+    (λ h.
+      let late : until < wait = (ltb-eq-true_iff until wait).0 h in
+      rw h (elim h2 [ inl none ↦ sym none | inr last ↦ omega (late, last) ]))
+    (λ h.
+      let soon : wait ≤ until = (ltb-eq-false_iff until wait).0 h in
+      rw h (elim h2 [ inl none ↦ omega (soon, h1, none) | inr last ↦ omega (soon, h1, last) ]))
+
+is-five : (until wait m : ℕ) → Due 5 until wait m → due 5 until wait ≡ m
+is-five until wait m (h1, h2) =
+  elim_bool (ltb until wait)
+    (λ h.
+      let late : until < wait = (ltb-eq-true_iff until wait).0 h in
+      rw h (elim h2 [ inl none ↦ sym none | inr last ↦ omega (late, last) ]))
+    (λ h.
+      let soon : wait ≤ until = (ltb-eq-false_iff until wait).0 h in
+      rw h (elim h2 [ inl none ↦ omega (soon, h1, none) | inr last ↦ omega (soon, h1, last) ]))
+
+pub due_is : (r : Region) (until wait m : ℕ) → Due (ppu_div r) until wait m → due (ppu_div r) until wait ≡ m
+due_is Ntsc until wait m h = is-four until wait m h
+due_is Pal until wait m h = is-five until wait m h
+due_is Dendy until wait m h = is-five until wait m h
+
+-- First the dots up to `a`, and then the others up to `b`.
+pub due_more :
+  (r : Region) (a b wait : ℕ) → a ≤ b
+  → let step = ppu_div r in
+    let m = due step a wait in
+    due step b wait ≡ m + due step b (wait + m * step)
+due_more r a b wait h =
+  let step = ppu_div r in
+  let m = due step a wait in
+  let k = due step b (wait + m * step) in
+  let p = due_holds r a wait in
+  let q = due_holds r b (wait + m * step) in
+  let first : b < wait + (m + k) * step = omega (q.0) in
+  let last : (m + k ≡ 0) ⊎ (wait + (m + k) * step ≤ b + step) =
+    elim q.1 [
+      inl hk ↦
+        let hz : k * step ≡ 0 * step = ap (λ (j : ℕ). j * step) hk in
+        elim p.1 [
+          inl hm ↦ inl (omega (hk, hm))
+          | inr hm ↦ inr (omega (h, hm, hz))
+        ]
+      | inr hk ↦ inr (omega (hk))
+    ] in
+  due_is r b wait (m + k) (first, last)
+
+-- The same where the rest is counted from `a` on.
+pub due_next :
+  (r : Region) (a b wait : ℕ)
+  → let step = ppu_div r in
+    let m = due step a wait in
+    due step (a + b) wait ≡ m + due step b (wait + m * step - a)
+due_next r a b wait =
+  let step = ppu_div r in
+  let m = due step a wait in
+  let w = wait + m * step - a in
+  let k = due step b w in
+  let p = due_holds r a wait in
+  let q = due_holds r b w in
+  let first : a + b < wait + (m + k) * step = omega (p.0, q.0) in
+  let last : (m + k ≡ 0) ⊎ (wait + (m + k) * step ≤ a + b + step) =
+    elim q.1 [
+      inl hk ↦
+        let hz : k * step ≡ 0 * step = ap (λ (j : ℕ). j * step) hk in
+        elim p.1 [
+          inl hm ↦ inl (omega (hk, hm))
+          | inr hm ↦ inr (omega (hm, hz))
+        ]
+      | inr hk ↦ inr (omega (p.0, hk))
+    ] in
+  due_is r (a + b) wait (m + k) (first, last)
+
+-- A register takes a write `write_at` master clocks into the cycle. So many of the cycle's dots begin
+-- after that, if the next one begins `wait` master clocks into the cycle after it.
+-- https://www.nesdev.org/wiki/Cycle_reference_chart
+abbrev pub late_dots : Region → (wait : ℕ) → ℕ
+late_dots r wait = let t = timing_spec r in (wait + t.cpu_div - t.write_at - 1) / ppu_div r
+
+abbrev Late : Region → (wait : ℕ) → Type 0
+Late r wait =
+  let t = timing_spec r in
+  let step = ppu_div r in
+  let m = due step t.write_at wait in
+  let k = due step t.cpu_div (wait + m * step) in
+  late_dots r (wait + m * step + k * step - t.cpu_div) ≡ k
+
+pub late_is : (r : Region) (wait : ℕ) → wait ≤ ppu_div r → Late r wait
+late_is Ntsc wait h =
+  let m = due 4 7 wait in
+  let p = holds-four 7 wait in
+  let q = holds-four 12 (wait + m * 4) in
+  elim p.1 [
+    inl none ↦ absurd (omega (h, p.0, none))
+    | inr hm ↦ elim q.1 [ inl hk ↦ omega (p.0, q.0, hm, hk) | inr hk ↦ omega (p.0, q.0, hm, hk) ]
+  ]
+late_is Pal wait h =
+  let m = due 5 15 wait in
+  let p = holds-five 15 wait in
+  let q = holds-five 16 (wait + m * 5) in
+  elim p.1 [
+    inl none ↦ absurd (omega (h, p.0, none))
+    | inr hm ↦ elim q.1 [ inl hk ↦ omega (p.0, q.0, hm, hk) | inr hk ↦ omega (p.0, q.0, hm, hk) ]
+  ]
+late_is Dendy wait h =
+  let m = due 5 8 wait in
+  let p = holds-five 8 wait in
+  let q = holds-five 15 (wait + m * 5) in
+  elim p.1 [
+    inl none ↦ absurd (omega (h, p.0, none))
+    | inr hm ↦ elim q.1 [ inl hk ↦ omega (p.0, q.0, hm, hk) | inr hk ↦ omega (p.0, q.0, hm, hk) ]
+  ]
+
+-- If the next dot is no more than a dot away, some begin in the next `cycles` cycles, and after these
+-- the next one is again no more than a dot away.
+pub wait_falls :
+  (r : Region) (cycles wait : ℕ) → 0 < cycles → wait ≤ ppu_div r
+  → let step = ppu_div r in
+    let over = cycles * (timing_spec r).cpu_div in
+    let m = due step over wait in
+    (0 < m) × (over < wait + m * step) × (wait + m * step - over ≤ step)
+wait_falls Ntsc cycles wait some h =
+  let p = holds-four (cycles * 12) wait in
+  elim p.1 [
+    inl none ↦ absurd (omega (some, h, p.0, none))
+    | inr hm ↦ (omega (some, h, p.0), p.0, omega (hm))
+  ]
+wait_falls Pal cycles wait some h =
+  let p = holds-five (cycles * 16) wait in
+  elim p.1 [
+    inl none ↦ absurd (omega (some, h, p.0, none))
+    | inr hm ↦ (omega (some, h, p.0), p.0, omega (hm))
+  ]
+wait_falls Dendy cycles wait some h =
+  let p = holds-five (cycles * 15) wait in
+  elim p.1 [
+    inl none ↦ absurd (omega (some, h, p.0, none))
+    | inr hm ↦ (omega (some, h, p.0), p.0, omega (hm))
+  ]
+
+-- ============================================================================
+-- The latch
+-- ============================================================================
+
+-- The registers' latch just after a write of `byte`, with the ages of its bits.
+-- https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus
+abbrev pub latched : ℕ → LatchState
+latched byte = (bit_and byte 255, 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ [])
+
+fades-more :
+  (m k limit : ℕ) (s : LatchState) → fades (m + k) limit s ≡ fades k limit (fades m limit s)
+fades-more zero k limit s = ap (λ (j : ℕ). fades j limit s) (zero-add k)
+fades-more (suc m) k limit s =
+  ap (λ (j : ℕ). fades j limit s) (suc-add m k) ∙ fades-more m k limit (fade limit s)
+
+-- Fading leaves an age for each bit.
+abbrev Long : (n : ℕ) → LatchState → Type 0
+Long n s = length s.1 ≡ n
+
+chosen : {A : Type 0} (P : A → Type 0) (b : Bool) (x y : A) → P x → P y → P (cond b x y)
+chosen P true _ _ px _ = px
+chosen P false _ _ _ py = py
+
+steps-long : (k i limit n : ℕ) (s : LatchState) → Long n s → Long n (fade_steps k i limit s)
+steps-long zero _ _ _ _ h = h
+steps-long (suc k) i limit n s h =
+  let older = cond (ltb (get_or s.1 i 0) 18446744073709551615) (get_or s.1 i 0 + 1) 18446744073709551615 in
+  let gone : LatchState = (bit_and s.0 (255 - bit_and (2 ^ i) 255), set s.1 i 0) in
+  let kept : LatchState = (s.0, set s.1 i older) in
+  let one : Long n (fade_bit limit i s) =
+    chosen (Long n) (not (eqb (bit_and (s.0 / 2 ^ i) 1) 0)) (cond (leb limit older) gone kept) s
+      (chosen (Long n) (leb limit older) gone kept (length-set s.1 i 0 ∙ h) (length-set s.1 i older ∙ h))
+      h in
+  steps-long k (i + 1) limit n (fade_bit limit i s) one
+
+pub fades_long : (k limit n : ℕ) (s : LatchState) → length s.1 ≡ n → length (fades k limit s).1 ≡ n
+fades_long zero _ _ _ h = h
+fades_long (suc k) limit n s h =
+  fades_long k limit n (fade limit s)
+    (chosen (Long n) (eqb s.0 0 || eqb limit 0) s (fade_steps 8 0 limit s) h (steps-long 8 0 limit n s h))
+
+-- ============================================================================
+-- Dots in the vertical blank
+-- ============================================================================
+
+-- Nothing that the program has done still works its way into the picture chip.
+abbrev pub Rests : Ppu → Type 0
+Rests p =
+  (settled p ≡ true)
+  × (p.sprite_overflow_pending ≡ false)
+  × (p.pixel.own ≡ pixel_own_address p)
+
+-- The line that ends the time for a copy: the first one of the picture, or on the 2C07 the one from
+-- which on it refreshes sprite memory by itself.
+-- https://www.nesdev.org/wiki/PPU_OAM#Dynamic_RAM_decay
+abbrev pub blank_end : Region → ℕ
+blank_end r = let t = region_timing r in cond t.forced_oam_refresh 265 t.pre_render_line
+
+-- The beam is past the dot that begins the vertical blank, and `m` dots later it is still before the
+-- line that ends the time for a copy.
+abbrev pub Stays : ℕ → Ppu → Type 0
+Stays m p =
+  let at = p.scanline * 341 + p.dot in
+  (p.dot < 341)
+  × ((region_timing p.region).vblank_start_line * 341 + 1 < at)
+  × (at + m < blank_end p.region * 341)
+
+-- `m` dots there.
+abbrev pub aged : ℕ → Ppu → Ppu
+aged m p =
+  let at = p.scanline * 341 + p.dot + m in
+  with_latch (record p { scanline = at / 341; dot = at % 341 }) (fades m p.latch_decay_dots (latch_of p))
+
+-- `dots` dots there, `late` of which begin after a write of `last` to a register.
+abbrev pub caught : (dots late last : ℕ) → Ppu → Ppu
+caught dots late last p =
+  let at = p.scanline * 341 + p.dot + dots in
+  with_latch (record p { scanline = at / 341; dot = at % 341 }) (fades late p.latch_decay_dots (latched last))
+
+pub stays_less : (m k : ℕ) (p : Ppu) → k ≤ m → Stays m p → Stays k p
+stays_less m k p few h = (h.0, h.1, omega (few, h.2))
+
+pub stays_on : (m k : ℕ) (p : Ppu) → Stays (m + k) p → Stays k (aged m p)
+stays_on m k p h = (omega, omega (h.1), omega (h.2))
+
+pub aged_more : (m k : ℕ) (p : Ppu) → aged k (aged m p) ≡ aged (m + k) p
+aged_more m k p =
+  let at = p.scanline * 341 + p.dot + m in
+  let line : (at / 341 * 341 + at % 341 + k) / 341 ≡ (p.scanline * 341 + p.dot + (m + k)) / 341 = omega in
+  let dot : (at / 341 * 341 + at % 341 + k) % 341 ≡ (p.scanline * 341 + p.dot + (m + k)) % 341 = omega in
+  let latch = sym (fades-more m k p.latch_decay_dots (latch_of p)) in
+  λ i. with_latch (record p { scanline = line i; dot = dot i }) (latch i)
+
+runs : (r : Region) (on : Bool) (line dot m : ℕ)
+  → dot < 341
+  → (region_timing r).vblank_start_line * 341 + 1 < line * 341 + dot
+  → line * 341 + dot + m < blank_end r * 341
+  → BlankRun r on line dot m
+runs Ntsc on line dot m hd h1 h2 = (hd, omega (h1), omega (h2), inl h1, inr (omega (h1)), inl refl)
+runs Pal on line dot m hd h1 h2 =
+  (hd, omega (h1), omega (h2), inl h1, inr (omega (h1)), inr (inl (omega (h2))))
+runs Dendy on line dot m hd h1 h2 = (hd, omega (h1), omega (h2), inl h1, inr (omega (h1)), inl refl)
+
+unrefreshed : (r : Region) (line dot m : ℕ)
+  → line * 341 + dot + m < blank_end r * 341 → refresh_count r line dot m ≡ 0
+unrefreshed Ntsc _ _ _ _ = refl
+unrefreshed Pal line dot m h =
+  let early : leb 265 line ≡ false = leb_no 265 line (omega (h)) in
+  rw early refl
+unrefreshed Dendy _ _ _ _ = refl
+
+-- They move the beam and age the latch, whatever the cartridge.
+pub dark :
+  (m : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Rests p → Stays m p
+  → iter_tick m p c vid ≡ (aged m p, c, vid)
+dark m p c vid (hs, ho, hown) h =
+  let at = p.scanline * 341 + p.dot + m in
+  let run = runs p.region p.rendering_active p.scanline p.dot m h.0 h.1 h.2 in
+  let none = unrefreshed p.region p.scanline p.dot m h.2 in
+  let own : own_after m p ≡ p.pixel.own =
+    ap (λ (a : ℕ). cond (eqb m 0) p.pixel.own a) (sym hown) ∙ cond_same (eqb m 0) p.pixel.own in
+  let latch = decay_dots_latch m (blank_to m p) in
+  blank_dots m p c vid hs ho run
+  ∙ (λ i. (latch i, c, vid))
+  ∙ (λ i.
+      ( with_latch (record p {
+          scanline = at / 341;
+          dot = at % 341;
+          oam_addr = count_up (none i) p.oam_addr;
+          pixel = record p.pixel { own = own i };
+        }) (fades m p.latch_decay_dots (latch_of p))
+      , c
+      , vid
+      ))
+
+-- ============================================================================
+-- The dots of a cycle
+-- ============================================================================
+
+abbrev ticked : (step m : ℕ) → Dots → Dots
+ticked step m x = let s = iter_tick m x.0 x.1 x.2 in (s.0, s.1, s.2, x.3 + m * step)
+
+abbrev one-dot : (step : ℕ) → Dots → Dots
+one-dot step x = let r = ppu_tick x.0 x.1 x.2 in (r.0, r.1, r.2, x.3 + step)
+
+ticked-none : (step : ℕ) (x : Dots) → ticked step 0 x ≡ x
+ticked-none step x =
+  let at : x.3 + 0 * step ≡ x.3 = omega in
+  λ i. let s = iter_tick_zero x.0 x.1 x.2 i in (s.0, s.1, s.2, at i)
+
+ticked-first : (step m : ℕ) (x : Dots) → ticked step m (one-dot step x) ≡ ticked step (suc m) x
+ticked-first step m x =
+  let at : x.3 + step + m * step ≡ x.3 + suc m * step = omega in
+  let one = iter_tick_suc m x.0 x.1 x.2 in
+  λ i. let s = sym one i in (s.0, s.1, s.2, at i)
+
+no-dots :
+  (r : Region) (until : ℕ) (x : Dots) → until < x.3
+  → x ≡ ticked (ppu_div r) (due (ppu_div r) until x.3) x
+no-dots r until x late =
+  let step = ppu_div r in
+  let none : due step until x.3 ≡ 0 = due_is r until x.3 0 (omega (late), inl refl) in
+  sym (ap (λ (m : ℕ). ticked step m x) none ∙ ticked-none step x)
+
+-- The loop of `Nes::run_ppu` does as many dots as are due.
+dots-are :
+  (fuel : ℕ) (r : Region) (until : ℕ) (x : Dots) → until < x.3 + fuel * ppu_div r
+  → dots (ppu_div r) until fuel x ≡ ticked (ppu_div r) (due (ppu_div r) until x.3) x
+dots-are zero r until x h = no-dots r until x (omega (h))
+dots-are (suc fuel) r until x h =
+  let step = ppu_div r in
+  elim (cond_split (leb x.3 until)) [
+    inl hb ↦
+      let soon : x.3 ≤ until = (leb-eq-true_iff x.3 until).0 hb in
+      let m = due step until (x.3 + step) in
+      let p = due_holds r until (x.3 + step) in
+      let last : (suc m ≡ 0) ⊎ (x.3 + suc m * step ≤ until + step) =
+        elim p.1 [
+          inl hm ↦
+            let hz : m * step ≡ 0 * step = ap (λ (j : ℕ). j * step) hm in
+            inr (omega (soon, hz))
+          | inr hm ↦ inr (omega (hm))
+        ] in
+      let all : due step until x.3 ≡ suc m = due_is r until x.3 (suc m) (omega (p.0), last) in
+      let rest = dots-are fuel r until (one-dot step x) (omega (h)) in
+      rw hb (rest ∙ ticked-first step m x ∙ ap (λ (j : ℕ). ticked step j x) (sym all))
+    | inr hb ↦
+      let late : until < x.3 = (leb-eq-false_iff x.3 until).0 hb in
+      rw hb (no-dots r until x late)
+  ]
+
+-- The console `m` dots later.
+abbrev pub seen : ℕ → Nes → Nes
+seen m y = record y {
+  clock = record y.clock { ppu_wait = y.clock.ppu_wait + m * ppu_div y.region };
+  ppu = aged m y.ppu;
+}
+
+-- What `Nes::run_ppu` does up to a moment of the cycle.
+pub seen_is :
+  (until : ℕ) (y : Nes) (out : Output)
+  → until ≤ (timing_spec y.region).cpu_div
+  → Rests y.ppu
+  → Stays (due (ppu_div y.region) until y.clock.ppu_wait) y.ppu
+  → y.counters.frames < 2 ^ 64
+  → y.counters.vblanks < 2 ^ 64
+  → run_ppu_spec y until out ≡ (seen (due (ppu_div y.region) until y.clock.ppu_wait) y, out)
+seen_is until y out early hr hs hf hv =
+  let step = ppu_div y.region in
+  let w = y.clock.ppu_wait in
+  let m = due step until w in
+  let p = y.ppu in
+  let start : Dots = (p, y.cart, out.video, w) in
+  let all : dots step until 5 start ≡ (aged m p, y.cart, out.video, w + m * step) =
+    dots-are 5 y.region until start (fuel-enough y.region w until early)
+    ∙ ap (λ (s : Ppu × Cart × Video). (s.0, s.1, s.2, w + m * step)) (dark m p y.cart out.video hr hs) in
+  let frames = counted-none y.counters.frames p.frame hf in
+  let vblanks = counted-none y.counters.vblanks p.vblanks hv in
+  ap (λ (v : Dots). after_dots y out v.3 (v.0, v.1, v.2)) all
+  ∙ (λ i.
+      ( record (seen m y) {
+          counters = record y.counters { frames = frames i; vblanks = vblanks i };
+        }
+      , out
+      ))
+
+pub seen_more : (m k : ℕ) (y : Nes) → seen k (seen m y) ≡ seen (m + k) y
+seen_more m k y =
+  let step = ppu_div y.region in
+  let at : y.clock.ppu_wait + m * step + k * step ≡ y.clock.ppu_wait + (m + k) * step = omega in
+  let chip = aged_more m k y.ppu in
+  λ i. record y { clock = record y.clock { ppu_wait = at i }; ppu = chip i }
