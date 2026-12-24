@@ -852,6 +852,7 @@ purpose and is not in the repository. What it copies, and why ratnes does not:
 | DMC after a reset | the timer's first tick comes 425 or 426 CPU cycles after it | the 2A03's netlist: 512 APU cycles ([nondeterminism.md](nondeterminism.md)) |
 | DMC reload | no second DMA after a sample byte that arrives as the output cycle ends | a chip revision: `power-on.unexpected-dmc-reload 0` |
 | MMC3 | takes every write to `$C001`; ratnes loses one that comes when the counter's last clock was such a reload already | [MMC3](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics) and [a picture from a console](https://forums.nesdev.org/viewtopic.php?p=260948#p260948) with [its cause](https://forums.nesdev.org/viewtopic.php?p=261236#p261236) |
+| MMC3, A12 (not in that build, since later than it) | clocks the counter when A12 was low for more than 10 dots; ratnes when it was low for three falls of M2, which can be 8 dots | [MMC3](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics) and [the chip's circuit](https://github.com/furrtek/SiliconRE/tree/master/Nintendo/MMC3C) ([pinning.md](pinning.md#the-mmc3s-filter-on-a12-a12_low_threshold)) |
 | MMC5 | shows the start of a frame in `$5204` 8 dots late | [MMC5](https://www.nesdev.org/wiki/MMC5) and the traced die (Section 0.6) |
 
 **The published runs.** On that build, before the accesses had their places in the cycle, 97 of the 107 runs had no
@@ -885,6 +886,34 @@ position of the clocks the last copy, in dot 304 of the pre-render line, takes t
 byte. The simulated chips do the same (`tests/test_clock_edges.py`, group `v304`). NESdev has the race for
 [dot 257](https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition), and Mesen has it there alone and as an option. The first of the two was
 traced to it; the second was not opened.
+
+### 0.10 Input files made for real consoles (2026-12-23)
+
+An `.r08` file holds the input that a replay device feeds to a console's controller ports. Most kinds have a record for
+each frame in which the game reads the pads and nothing for the others, so such a file stays in step only while
+ratnes needs a second frame just where the console did. `tools/compare/console_replay.py` played 78 of them, found in
+public GitHub repositories, 3,539,850 records in all, from the default power-on state. The end was judged by eye,
+from pictures after a third, two thirds and nine tenths of the file and 900 frames after its last record.
+
+**18 files get to their game's own ending:**
+
+| Game | Files | Records |
+|---|---:|---|
+| The Legend of Zelda | 1 | 174,919 |
+| Rockman 3 | 1 | 116,559 |
+| Mike Tyson's Punch-Out!! | 1 | 68,106 |
+| Chip 'n Dale: Rescue Rangers | 2 | 42,851 (one player), 33,917 (two) |
+| Super Mario Bros. 3 | 3 | 41,442, 38,277, 37,076 |
+| Batman | 1 | 38,503 |
+| Zelda II | 2 | 25,470, 20,066 |
+| Super Mario Bros., with warps | 1 | 18,177 |
+| Tetris: 999,999 points, a high score twice, game B at level 19 | 4 | 17,656; 17,146; 9,079; 2,563 |
+| Monopoly | 2 | 9,998, 3,220 |
+
+**The other 60 don't, and that is not a verdict on either side.** The game goes on, but the input no longer fits it. The
+repositories rarely say whether a file ever worked on a console, or on which revision of the game; for some games we have
+only a later revision than the file's; and each file was tried from one power-on state, while a console starts in any.
+Several files are attempts at the same run.
 
 ### 0.7 Boot sweep: the mappers left out before, and the earlier boot leads
 

@@ -23,6 +23,7 @@ were needed.
 | `crates/cart/specs/Theorems.antt` | `Access`, `step_access`, `run_accesses`, and the theorem statements proved in `crates/cart/proofs/Theorems.antt` and `crates/cart/specs/Facts.antt` | NROM, Mirroring, iNES, NES 2.0 |
 | `crates/cart/specs/Facts.antt` | Exported proofs of `Cart::new` and iNES/NES 2.0 header size theorems (importable by other crates as `Rattle.cart.specs.Facts`) | NROM, iNES, NES 2.0 |
 | `crates/cart/specs/Mmc1laws.antt` | Laws of the MMC1, stated and proved in plain arithmetic for other crates (`Rattle.cart.specs.Mmc1laws`): the serial port write by write and as five writes, the write with bit 7 set, ROM reads in PRG mode 3, 8 KiB of cartridge RAM as plain memory, and what leaves the registers alone | MMC1 |
+| `crates/cart/specs/Many.antt` and `Many*.antt` | `cart_cpu_clock` repeated `n` times (`cart_clocks`) and its closed form for each board with a clock, how long the interrupt line stays as it is (`cart_quiet`), and what clocks leave alone (`ManyReads`) | As for the boards |
 | `crates/cart/specs/Lib.antt` | Root module re-exporting all submodules and definitions (including `Facts`) | — |
 
 ### Coverage
@@ -215,6 +216,23 @@ pre-existing totality goals):
   - Command: `RATNES_PROVE_LINES=2000 tools/prove.sh --test sem-cart`
   - Result: `proved and tested: every goal and every test of try/sem-cart at ab61f6ba60f8f5bdd5ad08224fcccaee05e3f2e6`
   - Exit code: `0`
+
+## Many cycles at once (`cart::many`)
+
+[crates/cart/src/many.rt](../crates/cart/src/many.rt) takes a cartridge through a whole stretch of
+CPU cycles. `Cart::cpu_clock` stays the reference, and nothing in the emulator calls `many` yet.
+
+- `many::clock(cart, n)` ensures `cart.new ≡ specs.cart_clocks n cart.old`, which is `cart_cpu_clock`
+  repeated `n` times, for every board and every `n`. The boards that `many::known` names have a
+  closed form, those without a clock need none, and any other takes its clocks one by one.
+- `many::quiet(cart)` gives a number of cycles in which `cart_irq` is proved to stay as it is
+  (`cart_quiet_holds`).
+- [`ManyReads`](../crates/cart/specs/ManyReads.antt) proves that clocks change nothing that the CPU
+  reads from $6000 up and nothing that the picture chip reads.
+
+The sound chips of the VRC6, the Sunsoft 5B and the Namco 163 have closed forms too
+([crates/cart/src/many_sound.rt](../crates/cart/src/many_sound.rt)). The VRC7's and the MMC5's still
+take their clocks one by one.
 
 ## Savestate codec (`crates/cart/src/state.rt`, GitHub issue #11)
 
@@ -619,6 +637,8 @@ The scratch block was then removed so `crates/nes/proofs/Theorems.antt` is byte-
   `specs.mmc3_restart_irq` and `Mmc3::irq_reload_held`; `tests/test_mmc3_reload.py` holds a
   recorded picture of a Sharp MMC3B against it. The sub-cycle phase of M2's falling edge
   remains `UNPINNED` because `cart.cpu_clock()` runs once per CPU cycle in `crates/nes/src/lib.rt`.
+  The filter on A12 takes three falls of M2 since December 2026, as the chip does
+  ([pinning.md](pinning.md#the-mmc3s-filter-on-a12-a12_low_threshold)).
 - **Item 7 (PPU open bus when no CHR):** Requires changing `Cart::ppu_read` from `u8` to
   `Option<u8>`, updating `crates/ppu` (outside lane scope), and conflicts with
   `test_nrom_16k_mirroring_ram_chr_and_zero_chr`.

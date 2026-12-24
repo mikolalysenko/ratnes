@@ -239,7 +239,7 @@ requests an interrupt when it holds 0.
   sheets' figures do; no test from hardware covers these boards.
 - *Famicom Jump II* shows a black screen from RAM that holds zeros, here and in Mesen.
   [The wiki](https://www.nesdev.org/wiki/INES_Mapper_153) says the same of the console, and that a reset
-  gets it going; the reset has not been tried here.
+  gets it going. So it is here: with a reset in frame 120 the game shows its title screen.
 
 ## Boards with registers around an MMC3 (`crates/cart/src/board/mmc3x.rt`, `mmc3x_write.rt`)
 

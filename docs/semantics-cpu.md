@@ -38,6 +38,8 @@ changes.
 | [`specs/Live.antt`](../crates/cpu/specs/Live.antt) | 3 | 260 | Live-line single-cycle and multi-cycle semantics for arbitrary `RDY`, `NMI`, and `IRQ` (`reset = false`, `reset_prev = false`): `LiveCpu`, `LiveCycle`, `is_fetch`, `finish_live`, `exec_clock_live`, `int_clock_live`, `live_step_granted`, `live_step_official`, `live_run`, `live_run_raw`, `nmi_latch_after`, `irq_line_after`, `boundary_from_lat`, and `unfoldable` wrapper predicates `live_exec_ok` (+ `_elim`), `live_int_ok` (+ `_elim`), and `cpu_clock_live_refines` (+ `_elim`). |
 | [`specs/Theorems.antt`](../crates/cpu/specs/Theorems.antt) | Demo | 88 | Statements of three example theorems against the semantics (`ClcAdcImmTheorem`, `PhaPlaTheorem`, `TakenBranchNoCrossTheorem`). |
 | [`specs/Unofficial.antt`](../crates/cpu/specs/Unofficial.antt) | 2–3 | 1,457 | Batch 1 + Batch 2 stable unofficial opcodes (85 opcodes: `LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB`, 27 `NOP`s, `$EB` `SBC`, `ANC`, `ALR`, `ARR`, `AXS`/`SBX`): `UnoffOp`, `UnoffInstr`, `decode_unofficial`, `exec_unoff_instr`, `step_unofficial`, pure-memory and bus-oracle cycle traces (`trace_unoff_instr`, `trace_unoff_instr_bus`, `exec_unoff_instr_bus`), pin-level transition model (`exec_clock_unoff`, `core_clock_unoff`, `run_cycles_unoff`, `run_core_oracle_unoff`), refinement predicates, and opaque `ensures unoff` wrappers; plus Batch 3 (20 opcodes: 12 `JAM` + 8 unstable `ANE`/`LXA`/`LAS`/`SHA`/`TAS`/`SHY`/`SHX`): `ExtraOp`, `ExtraInstr`, `decode_extra`, `is_jam_opcode`, `is_extra_opcode`, `is_specified_opcode` (all 256 opcodes), `jam_trace`, `jam_clock_spec`, `exec_extra_instr`, `trace_extra_instr`, `prepare_sh_store_spec`, `exec_clock_extra`, `core_clock_extra`, and opaque `ensures batch3` wrappers (`prepare_sh_store_ok`, `exec_clock_extra_ok`, `cpu_clock_extra_op_refines`). |
+| [`specs/Block.antt`](../crates/cpu/specs/Block.antt) | 3 | 353 | What a run of whole instructions means: plain memory (`plain`, `read`, `takes`), a cycle on it (`step`, `steps`), where a run may begin (`may_start`) and what `block::run` promises (`Runs`). |
+| [`specs/BlockStage.antt`](../crates/cpu/specs/BlockStage.antt) | 3 | 428 | The same cycles on a `Core`, for the contracts of the functions inside `block.rt`. Other crates need only `Block`. |
 | [`specs/Codec.antt`](../crates/cpu/specs/Codec.antt) | Codec | 101 | Reusable binary codec primitives (copied verbatim from `crates/apu`). |
 | [`specs/StateCodec.antt`](../crates/cpu/specs/StateCodec.antt) | Codec | 170 | Savestate and key codec specification for `Cpu`. |
 
@@ -61,6 +63,7 @@ changes.
 | [`proofs/UnofficialContracts.antt`](../crates/cpu/proofs/UnofficialContracts.antt) | 552 | Discharges all 24 `ensures unoff` contract goals (`decode::{addr_mode, opcode_op}`, `ops::{exec_read, exec_rmw}`, `modes::exec_clock`, all 16 mode helpers `{zp, zpi, abs, izx}_{r, w, rmw}`, `{abi, izy}_{r, rmw}`, and `Cpu::clock`'s three return paths). |
 | [`proofs/UnofficialProofs.antt`](../crates/cpu/proofs/UnofficialProofs.antt) | 2,678 | Proves `unoff_disjoint_official`, `decode_unoff_is_exec`, `exec_clock_unoff_preserves_mode_op`, `step_unoff_preserves_not_jammed`, concrete `Cpu` adapters (`cpu_pins_exact_refines`, `cpu_clock_unoff_contract_refines`), pure-memory `unoff_cycles_ok` / `unoff_impl_eq_exec_instr` / `cpu_unoff_mem_eq_exec_instr`, stateful bus-oracle `unoff_oracle_cycles_ok` / `unoff_impl_bus_eq_exec_instr` / `cpu_unoff_bus_eq_exec_instr`, and R1 `interim` (`unoff_interim_instr_bus_ok`) for all 52 Batch 1 unofficial opcodes. |
 | [`proofs/Codec.antt`](../crates/cpu/proofs/Codec.antt) | 157 | Proofs for codec primitives. |
+| `proofs/Block*.antt` (21 files) | 7,771 | Proves the contracts of `block.rt` and `block_ops.rt`; see [Whole instructions at once](#whole-instructions-at-once-cpublock). |
 | [`proofs/StateCodec.antt`](../crates/cpu/proofs/StateCodec.antt) | 97 | Round-trip and key-injectivity proofs for `Cpu`'s savestate codec. |
 
 ## Reading the definitions
@@ -540,6 +543,30 @@ The non-branch live theorem checks for a second fetch only after the
 first grant. Testing the tail from slot zero would reject the initial
 fetch of every nonempty instruction. `nonbranch_no_fetch_ok` proves
 the corrected condition starting at slot one.
+
+## Whole instructions at once (`cpu::block`)
+
+[crates/cpu/src/block.rt](../crates/cpu/src/block.rt) runs instructions without going through
+their cycles, for as long as every access is one of plain memory: work RAM, cartridge RAM, program
+ROM, and the picture chip's status register while its value is known. `Cpu::pins` and `Cpu::clock`
+stay the reference, and nothing in the emulator calls `block` yet.
+
+- `block::ready(cpu, nmi, irq)` says whether a run may begin (`specs.block.may_start`): at an opcode
+  fetch, with no interrupt due or about to be.
+- `block::run(cpu, ram, prg, wram, map, budget)` ensures `specs.block.Runs`: processor and memory
+  end where that many cycles of `cpu_pins_fn` and `cpu_clock_fn` lead on plain memory, with the
+  interrupt lines held. It never runs more than `budget` cycles, and after none at all everything is
+  as it was.
+- `block::hold_lines` sets the latches of the interrupt lines after a run of at least one cycle.
+
+`steps` fails at the first access that isn't plain, so its success says that each access of the run
+was. For a caller with a whole console around the processor, `steps_each` gives the states before
+and after any cycle of the run, `step_plain` what that cycle read or wrote, and `admitted_supported`
+the conditions under which `cpu_clock_eq_fn` ties the cycle to `Cpu::clock`.
+
+A loop that comes back to the same registers, latches and memory is not run again but counted
+(`turn`): `proofs/BlockLoop.antt` proves that its rounds repeat for as long as the status register
+reads the same. A run ends in front of an unofficial opcode, which `cpu_clock_fn` does not cover.
 
 ## Savestate codec (`crates/cpu/src/state.rt`, GitHub issue #11)
 

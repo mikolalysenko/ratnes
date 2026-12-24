@@ -720,12 +720,13 @@ class CartTests(unittest.TestCase):
             "w C000 02",
             "w C001 00",
             "w E001 00",
-            # Filtered pulses (< 4 low cycles) must NOT clock the counter.
+            # A12 low for fewer than three falls of M2 must NOT clock the counter:
+            # https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
             *mmc3_pulse_cmds(low_cycles=1), "irq",
             *mmc3_pulse_cmds(low_cycles=2), "irq",
+            *mmc3_pulse_cmds(low_cycles=2), "irq",
+            # Pulse 1, after three: reloads counter to 2
             *mmc3_pulse_cmds(low_cycles=3), "irq",
-            # Pulse 1: reloads counter to 2
-            *mmc3_pulse_cmds(low_cycles=4), "irq",
             # Pulse 2: decrements to 1
             *mmc3_pulse_cmds(low_cycles=4), "irq",
             # Pulse 3: decrements to 0 -> IRQ asserted!

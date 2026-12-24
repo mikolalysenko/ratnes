@@ -10,6 +10,11 @@ the file byte-for-byte before the next run (`git diff --stat` checked to show on
 Synthetic unit tests and recorded probes in `tests/test_*.py` do **not** count as pinning a
 hardware behaviour; they are listed separately below each hardware result.
 
+Two entries below are about code that is gone since save format 20: `PPUDATA_READ_COOLDOWN_DOTS` and
+`ppuaddr_nonrender_delay`. An access to `$2006` or `$2007` outside rendering now ends when it does on
+the simulated chips, in each position of the clocks, as one in the picture did before
+([semantics-ppu.md](semantics-ppu.md)). `tests/test_clock_edges.py` holds the rows that pin it.
+
 ## Summary of tested constants
 
 | Group | File / location | Constant / behaviour | Value | Hardware source cited | One lower | One higher | Verdict |
@@ -79,7 +84,7 @@ and this is what pins it:
 
 | What | Pinned by |
 | --- | --- |
-| `$2001`, `$2006`, `$2007` while rendering, in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 185 programs, 72 of them with `$2007` twice or more in neighbouring cycles |
+| `$2001`, `$2006`, `$2007` in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 201 programs, 77 of them with `$2007` twice or more in neighbouring cycles |
 | the same in position 0 | AccuracyCoin (147 of 147), which held the constants to `2..=3`, `>= 3` and `5..=6` |
 | the colour after `$2006` and `$2007` with rendering off and `v` in the palettes | the 2C02's netlist: `tests/test_palette_hack.py`, nine programs in all four positions |
 | `$2007` twice in neighbouring cycles, outside rendering | recorded on consoles, for each position: `double_2007_read.nes`, `dma_2007_read.nes`, `dma_2007_write.nes`, `read_write_2007.nes` |
@@ -490,14 +495,47 @@ wiki doesn't say in which cycle the CPU first sees the flag, and ratnes used F u
   flag latency` fails (error 8) and so does `apu_test/apu_test.nes`. No test ROM separates F from F + 1.
 - **The chip gives the rest.** In a switch-level simulation of the
   [Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03) netlist, the flag changes only at the start of
-  a put cycle. A DMA fetches in a get cycle, so the flag can't rise in F. It rises at the start of
-  F + 1. This is one simulated die, not a measurement on a console.
+  a put cycle. A DMA fetches in a get cycle, so the flag can't rise in F, and F + 1 is the first cycle
+  in which it can. With the upper bound from the consoles that leaves F + 1.
+- **The simulation alone says F + 3, and consoles say no.** The pulse that reports the fetched byte
+  begins at the instant in which the latch that has to catch it closes. The simulation has no gate
+  delays and closes the latch first, so the pulse waits for the next APU clock, two cycles later.
+  AccuracyCoin's own code, run on the simulated chip, then stops with error 8 as well. On a die the
+  pulse has one small gate to pass, and the latch's clock two stages and the 539 gates that hang on it.
+  If the latch is made to catch the pulse, the flag rises at the start of F + 1 and the same
+  code gets through its tests 8, 9, A and B. (C needs a PPU, which that run left out.) Bit 4 of `$4015`
+  and the sample's address and length change with the flag, so `tests/test_apu_edges.py` has the
+  chip's answers from a simulation with this one change.
+- **Stopping the DMC just before a fetch is a tie of the same kind.** AccuracyCoin's "Explicit DMA Abort"
+  writes `$00` to `$4015` at 16 distances from a fetch and counts the cycles that the CPU loses. Its author's
+  console and ratnes lose `4 4 4 4 4 4 3 4 1 1 0 0 0 0 0 0`. The same code on the simulated chip, with the
+  change above, loses `4 4 4 4 4 4 3 4 4 4 0 0 0 0 0 0`: at two of the distances it still makes the
+  whole fetch. One random program of `tests/test_apu_edges.py`'s kinds runs into this, so the file leaves it out.
 - **What a program can see**: the CPU polls its interrupt line in the cycle before an instruction's
   last. If the fetch holds up an instruction's last cycle, F is that poll, and one more instruction
   runs before the interrupt. `tests/test_pin_dma.py` (`DmcInterruptFlagPinTests`) has both parities.
 
 The rule needs no new state: the flag can only rise between the start and the end of F, so in a cycle
 in which the DMC fetches, the CPU gets the line as it was at the start of the cycle.
+
+## The MMC3's filter on A12 (`A12_LOW_THRESHOLD`)
+
+The MMC3 clocks its counter when PPU A12 rises, if the line was low long enough before. ratnes asked for four falls of M2
+until December 2026, because three had let `mmc3_test/4-scanline_timing.nes` count the gap at the start of each line.
+Since dot 0 of a line puts out its pattern address, that gap is gone, and three pass as well.
+
+- **The chip**: three flip-flops in a row, clocked as M2 falls and all cleared while A12 is high. "The IRQ timer is ticked
+  after PPU_A12 has been low for 3 falling edges of M2" ([a study of the MMC3C's
+  die](https://github.com/furrtek/SiliconRE/tree/master/Nintendo/MMC3C)), and the
+  [wiki](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics) has the same number.
+- **What it changes**: with the background at `$1000`, A12 is low for 8 dots where an odd frame leaves out a dot. Those hold two
+  or three falls of M2. Two frames last a whole number of CPU cycles, so a console that is started in one of 8 of the 12
+  phases gets a clock too many in every second frame, and in the other 4 it never does.
+- **On a console**: the wiki says that in *Wario's Woods* "with some PPU-CPU reset alignments the bottom line of the green
+  grass of the play area may flicker black on the rightmost ~48 pixels". Pictures of four frames in a row from ratnes, in all 12
+  phases: in 8 of them line 215, at the foot of the play area, changes from frame to frame, from a column between 205 and 220 to
+  its right end, and in the other 4 it does not.
+- **Test**: `tests/test_mmc3_a12.py`. Which phases shake is UNPINNED.
 
 ## A hardware measurement that fits only some power-on phases
 
