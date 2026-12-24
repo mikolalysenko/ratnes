@@ -1,0 +1,279 @@
+//! The Famicom Disk System's adapter, many cycles at once.
+//!
+//! Its RAM is plain memory but for one thing: the DRAM's refresh takes the
+//! cycles in which the program leaves the RAM alone, and a watchdog
+//! interrupts when they are too few. So whoever runs the program has to say
+//! which cycles those are, and [`watch`] takes them one at a time.
+//! https://www.nesdev.org/wiki/Family_Computer_Disk_System,
+//! https://forums.nesdev.org/viewtopic.php?t=26359
+#![dialect(Rust)]
+
+use crate::{Board, Cart};
+use crate::board::fds::Fds;
+use crate::board::fds_drive::{misc_word, READS, RETURNS, STARTS};
+use crate::board::fds_sound::FdsSound;
+use crate::own::FOREVER;
+
+/// What the watchdog starts from when the refresh has gone round.
+const ROUND: u32 = 3245;
+/// What it starts from otherwise.
+const FIRST: u32 = 4095;
+/// The least cycles between two bits of the disk: they are 56 thirds apart.
+const BIT: u32 = 18;
+
+/// Whether the memories have the sizes of the real ones, so that all of
+/// 0x6000 to 0xDFFF is RAM and the rest the program in the ROM.
+pub fn whole(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Fds(_) => cart.prg_ram.len() == 0x8000 && cart.rom.prg.len() >= 0x2000 && cart.rom.prg.len() & 0x1FFF == 0,
+        _ => false,
+    }
+}
+
+/// One cycle of the watchdog. True if it interrupts.
+#[inline(always)]
+pub fn watch(b: &mut Fds, used_ram: bool) -> bool {
+    if b.enable & 0x01 == 0 {
+        return false;
+    }
+    if !used_ram {
+        if b.row >= 127 {
+            b.row = 0;
+            b.watch = ROUND as u16;
+            return false;
+        }
+        b.row += 1;
+    }
+    if b.watch != 0 {
+        b.watch -= 1;
+        return false;
+    }
+    b.watch = FIRST as u16;
+    if b.enable & 0x80 != 0 {
+        b.watch_irq = true;
+        return true;
+    }
+    false
+}
+
+/// Cycles from now in which the adapter leaves the interrupt line alone, if
+/// the program does.
+pub fn quiet(b: &Fds) -> u32 {
+    if b.irq() {
+        return FOREVER;
+    }
+    let timer = if b.timer_on { b.count as u32 } else { FOREVER };
+    let watch = if b.enable & 0x81 == 0x81 { least(b.watch as u32, ROUND) } else { FOREVER };
+    least(least(timer, watch), link_quiet(b))
+}
+
+fn least(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+/// Until the disk has had its next byte, at the earliest.
+fn link_quiet(b: &Fds) -> u32 {
+    if b.control & 0x80 == 0 || !b.transfers() {
+        return FOREVER;
+    }
+    let bits = (b.link.bits & 0x07) as u32;
+    let more = if b.control & 0x04 == 0 {
+        (8 - bits) & 0x07
+    } else if b.link.marked {
+        7 - bits
+    } else {
+        // The mark comes first. A program that turned from writing to reading
+        // has some of the bits already.
+        8 - bits
+    };
+    to_bit(b) + more * BIT
+}
+
+/// Cycles before the one with the next bit.
+fn to_bit(b: &Fds) -> u32 {
+    let thirds = b.link.thirds as u32;
+    if thirds >= 53 { 0 } else { (55 - thirds) / 3 }
+}
+
+/// `Cart::cpu_clock`, `n` times, but for the sound unit. The program's access
+/// belongs to the first of the cycles, and there is none in the others.
+pub fn clock(cart: &mut Cart, n: u32) {
+    if n == 0 {
+        return;
+    }
+    if let Board::Fds(b) = &mut cart.board {
+        let used = b.used_ram;
+        watch(b, used);
+        b.used_ram = false;
+        unwatched(b, n - 1);
+    }
+    beside(cart, n);
+}
+
+/// The watchdog's part of `n` cycles that leave the RAM alone.
+fn unwatched(b: &mut Fds, n: u32) {
+    if b.enable & 0x01 == 0 {
+        return;
+    }
+    let row = b.row as u32;
+    let first = 127u32.saturating_sub(row);
+    if n <= first {
+        count_down(b, n);
+        b.row = (row + n) as u8;
+        return;
+    }
+    count_down(b, first);
+    // From here on it never gets far.
+    let left = (n - first - 1) & 127;
+    b.row = left as u8;
+    b.watch = (ROUND - left) as u16;
+}
+
+/// At most 127 cycles.
+fn count_down(b: &mut Fds, n: u32) {
+    let left = b.watch as u32;
+    if n <= left {
+        b.watch = (left - n) as u16;
+        return;
+    }
+    b.watch = (FIRST - (n - left - 1)) as u16;
+    if b.enable & 0x80 != 0 {
+        b.watch_irq = true;
+    }
+}
+
+/// The part of `n` cycles that has nothing to do with the program's accesses:
+/// the timer, and the disk.
+pub fn beside(cart: &mut Cart, n: u32) {
+    if let Board::Fds(b) = &mut cart.board {
+        timer(b, n);
+        link(b, &cart.rom.misc, &mut cart.vram, n);
+    }
+}
+
+fn timer(b: &mut Fds, n: u32) {
+    if !b.timer_on {
+        return;
+    }
+    let count = b.count as u32;
+    if n <= count {
+        b.count = (count - n) as u16;
+        return;
+    }
+    b.timer_irq = true;
+    b.timer_on = b.timer_repeats;
+    let left = if b.timer_on { (n - count - 1) % (b.reload as u32 + 1) } else { 0 };
+    b.count = b.reload - left as u16;
+}
+
+fn link(b: &mut Fds, misc: &[u8], vram: &mut [u8], n: u32) {
+    let mut left = n;
+    while left > 0 {
+        let wait = to_bit(b);
+        if left <= wait {
+            b.link.thirds += 3 * left as u8;
+            return;
+        }
+        b.link.thirds += 3 * wait as u8;
+        b.cpu_clock_vram(misc, vram);
+        b.clock_link(misc, vram);
+        left -= wait + 1;
+    }
+}
+
+/// The sound unit's part.
+/// https://www.nesdev.org/wiki/FDS_audio
+pub fn sound(b: &mut Fds, vram: &[u8], n: u32) {
+    if n == 0 {
+        return;
+    }
+    if b.enable & 0x02 == 0 {
+        // Off, it is silent and only counts.
+        b.sound.clock(false, vram);
+        b.sound.cycle = ((b.sound.cycle as u32 + n - 1) & 31) as u8;
+        return;
+    }
+    let mut left = n;
+    while left > 0 {
+        let calm = least(sound_calm(&b.sound), left);
+        if calm > 0 {
+            sound_waits(&mut b.sound, vram, calm);
+            left -= calm;
+        }
+        if left > 0 {
+            b.sound.clock(true, vram);
+            left -= 1;
+        }
+    }
+}
+
+/// Cycles between two steps of the envelopes' speed, less one. None if they stand still.
+fn period(s: &FdsSound) -> Option<u32> {
+    if s.high & 0x40 != 0 || s.speed == 0 {
+        return None;
+    }
+    let speed = s.speed as u32;
+    Some(if s.high & 0x80 != 0 { speed * 2 + 1 } else { speed * 8 + 7 })
+}
+
+/// Cycles in which neither an envelope nor the wave takes a step.
+fn sound_calm(s: &FdsSound) -> u32 {
+    let wave = if s.high & 0x80 != 0 { FOREVER } else { 15 - (s.cycle & 0x0F) as u32 };
+    match period(s) {
+        Some(p) => least(wave, least(p.saturating_sub(s.volume.part as u32), p.saturating_sub(s.bend.part as u32))),
+        None => wave,
+    }
+}
+
+/// Cycles that leave what comes out as it is.
+pub fn sound_lasts(b: &Fds, vram: &[u8]) -> u32 {
+    let mut next = b.sound;
+    if b.enable & 0x02 == 0 {
+        return if next.loud == 0 { FOREVER } else { 0 };
+    }
+    next.latch(vram);
+    if next.sound() == b.sound.sound() { sound_calm(&b.sound) } else { 0 }
+}
+
+/// `n` such cycles, at least one.
+fn sound_waits(s: &mut FdsSound, vram: &[u8], n: u32) {
+    if let Some(_) = period(s) {
+        s.volume.part += n as u16;
+        s.bend.part += n as u16;
+    }
+    s.cycle = ((s.cycle as u32 + n) & 31) as u8;
+    s.latch(vram);
+}
+
+/// What 0x4032 reads as, which changes nothing, and for how many cycles it
+/// does at least, if the program leaves the drive alone.
+pub fn drive(b: &Fds, misc: &[u8]) -> (u8, u32) {
+    let status = b.drive_status(misc);
+    let turns = b.control & 0x03 == 0x01 && b.drive.side != 0;
+    let bits = if !turns {
+        // Without its motor the drive never gets ready.
+        FOREVER
+    } else if b.drive.head == STARTS || b.drive.head == RETURNS {
+        least(b.drive.wait, FOREVER)
+    } else if b.drive.head == READS && b.drive.is_ready(b.control) {
+        least((misc_word(misc, 6) * 128).saturating_sub(b.drive.place), FOREVER)
+    } else {
+        0
+    };
+    (status, to_bit(b) + bits * BIT)
+}
+
+/// Whether an access may touch the sound unit: its registers, and its switch.
+pub fn sounds_at(addr: u16) -> bool {
+    addr >= 0x4040 && addr < 0x6000 || addr == 0x4023
+}
+
+/// Whether the picture chip can't notice a write: only the arrangement of the
+/// name tables is its matter, in bit 3 of 0x4025, which 0x4023 can clear.
+pub fn program_only(b: &Fds, addr: u16, data: u8) -> bool {
+    match addr {
+        0x4023 => data & 0x01 != 0 || b.control & 0x08 == 0,
+        0x4025 => b.enable & 0x01 == 0 || (b.control ^ data) & 0x08 == 0,
+        _ => true,
+    }
+}

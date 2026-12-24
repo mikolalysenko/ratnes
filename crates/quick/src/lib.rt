@@ -9,8 +9,11 @@
 #![targets("x86_64-linux")]
 
 pub mod beam;
+pub mod beside;
 mod clocks;
 mod copy;
+mod disk;
+mod disk_block;
 mod draw;
 pub mod ear;
 mod jump;
@@ -75,6 +78,12 @@ pub struct Quick {
     still: u32,
     /// Cycles to go before it is worth looking ahead again.
     near: u32,
+    /// The most cycles that `advance` may go on by, at least one.
+    pub most: u32,
+    /// Whether somebody else answers at the ports or registers (`beside`).
+    pub shared: bool,
+    /// Room for the processor's registers (`disk`).
+    saved: Vec<u8>,
     /// Cycles run one at a time and in blocks, for measuring.
     pub slow: u64,
     pub fast: u64,
@@ -92,7 +101,7 @@ impl Quick {
     pub fn new(nes: &Nes) -> Quick {
         Quick {
             pages: Pages::new(&nes.cart), draw: true, ear: Ear::new(), owed: 0, quiet: 0, status: 0, status_until: 0, polled: 0,
-            polls: 0, crowds: Crowds::new(), scroll: Scroll::new(), upload: Upload::new(), late: Late::new(), sounds: cart::many::sounds(&nes.cart), behind: 0, still: 0, near: 0, slow: 0, fast: 0, runs: 0, why: [0; 4], ticks: 0, syncs: 0,
+            polls: 0, crowds: Crowds::new(), scroll: Scroll::new(), upload: Upload::new(), late: Late::new(), sounds: cart::many::sounds(&nes.cart), behind: 0, still: 0, near: 0, most: quiet::FOREVER, shared: false, saved: Vec::new(), slow: 0, fast: 0, runs: 0, why: [0; 4], ticks: 0, syncs: 0,
         }
     }
 }
@@ -111,9 +120,7 @@ pub fn run_frame(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Outpu
     while nes.counters.vblanks == frame {
         advance(nes, quick, input, out);
     }
-    settle_sound(nes, quick);
-    settle_board(nes, quick);
-    sync(nes, quick, out);
+    beside::leave(nes, quick, out);
 }
 
 /// Reads anew what `quick` keeps about the console, which may have changed.
@@ -127,12 +134,7 @@ pub fn start(nes: &Nes, quick: &mut Quick) {
 /// Goes on by a block of cycles, or by one where no block can start.
 pub fn advance(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output) {
     if out.want_audio || input.reset || nes.reset_held {
-        settle_sound(nes, quick);
-        settle_board(nes, quick);
-        sync(nes, quick, out);
-        nes.cycle(input, out);
-        quick.ear.cycle(nes, true);
-        start(nes, quick);
+        whole(nes, quick, input, out);
         return;
     }
     if quick.quiet < block::LONGEST {
@@ -155,7 +157,7 @@ pub fn advance(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output)
         settle_board(nes, quick);
         quick.still = 0;
         quick.pages.ready(&nes.cart, &nes.ppu);
-        ran = copy::run(nes, &quick.pages, quick.draw, &mut quick.ear, input, out);
+        ran = copy::run(nes, &quick.pages, quick.draw, &mut quick.ear, input, quick.most, out);
         quick.fast += ran as u64;
         quick.quiet = 0;
     }
@@ -163,6 +165,13 @@ pub fn advance(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output)
         step(nes, quick, input, out);
         quick.slow += 1;
     }
+}
+
+/// `Nes::cycle` itself.
+fn whole(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output) {
+    beside::leave(nes, quick, out);
+    nes.cycle(input, out);
+    beside::back(nes, quick);
 }
 
 /// The console with nothing behind, beside the one that goes on. None if
@@ -289,8 +298,12 @@ fn step(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output) {
         apart(nes, quick, input, pins, idle);
         return;
     }
+    if shows && pins.write && pins.addr >= 0x4020 && lines::several(&nes.cart) || lines::stale(nes) {
+        whole(nes, quick, input, out);
+        return;
+    }
     let chips = pins.addr >= 0x4000 && pins.addr < 0x4020;
-    if idle && !copies && !chips && !quick.pages.hears_reads && !(quick.pages.looks && shows) && still(nes, quick, 1) {
+    if idle && !copies && !chips && !quick.pages.hears_reads && !(quick.pages.looks && shows) && quiet::counts(&nes.cart) && still(nes, quick, 1) {
         let near = quick.quiet <= 1;
         if !near && pins.write && pins.addr < 0x4000 && hides(nes, quick, input, pins, out) {
             return;
@@ -481,6 +494,9 @@ fn least(a: u32, b: u32) -> u32 {
 
 /// Runs a block of instructions if one can start here, and gives its cycles.
 fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> u32 {
+    if quick.pages.disk {
+        return run_disk(nes, quick, input);
+    }
     let halted = block::halted(&nes.cpu);
     if !nes.cpu.sync() && !halted || nes.dma.oam_pending || nes.dma.oam_active || !quiet::dmc_idle(nes) || !still(nes, quick, 2) {
         return 0;
@@ -490,7 +506,7 @@ fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> u32 {
         still(nes, quick, block::LONGEST);
     }
     let timer = cart::timing::quiet(&nes.cart);
-    let budget = least(least(quick.quiet, quick.still), timer);
+    let budget = least(least(least(quick.quiet, quick.still), timer), quick.most);
     if budget < 2 {
         return 0;
     }
@@ -533,6 +549,9 @@ fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> u32 {
 /// `step` for a read of a controller's port, or a write to the picture chip
 /// that can wait, if that is what comes next.
 fn poll(nes: &mut Nes, quick: &mut Quick, input: Input, nmi: bool, irq: bool) -> bool {
+    if quick.shared {
+        return false;
+    }
     let pins = nes.cpu.pins();
     if pins.write && pins.addr & 0xE000 == 0x2000 {
         if !takes(nes, quick, pins) {
@@ -559,6 +578,24 @@ fn poll(nes: &mut Nes, quick: &mut Quick, input: Input, nmi: bool, irq: bool) ->
     true
 }
 
+/// The same with the disk system's adapter, from any cycle on.
+fn run_disk(nes: &mut Nes, quick: &mut Quick, input: Input) -> u32 {
+    if nes.dma.oam_pending || nes.dma.oam_active || !quiet::dmc_idle(nes) || !still(nes, quick, 2) {
+        return 0;
+    }
+    if quick.still < block::LONGEST {
+        still(nes, quick, block::LONGEST);
+    }
+    let timer = cart::timing::quiet(&nes.cart);
+    let cycles = least(least(least(quick.quiet, quick.still), timer), quick.most);
+    let limits = disk::Limits::new(nes, cycles, quick.status, quick.status_until.saturating_sub(quick.owed));
+    let ran = disk::run(nes, limits, quick.behind, input, &mut quick.saved);
+    if ran.cycles != 0 {
+        count(quick, ran);
+    }
+    ran.cycles
+}
+
 /// The cycles of a processor that has stopped.
 fn stand(nes: &mut Nes, pages: &Pages, nmi: bool, irq: bool, cycles: u32) -> Ran {
     if pages.map.prg[7] == block::NONE {
@@ -581,6 +618,11 @@ fn book(nes: &mut Nes, quick: &mut Quick, ran: Ran, input: Input) {
     lag::settle_bus(nes, &quick.pages.map, ran);
     lag::follow(nes, ran.cycles, quick.behind, input);
     cart::plain::after_block(&mut nes.cart, ran.last, ran.wrote);
+    count(quick, ran);
+}
+
+/// What the chips are behind after it.
+fn count(quick: &mut Quick, ran: Ran) {
     quick.behind += ran.cycles;
     quick.still -= ran.cycles;
     if ran.polled != 0 {

@@ -1,0 +1,210 @@
+//! The program of the Famicom Disk System.
+//!
+//! The adapter's watchdog counts the cycles that leave its RAM alone, which
+//! `cpu::block` doesn't tell (`cart::disk_many`). Whole instructions run in
+//! `disk_block`. The processor runs one cycle at a time here where that can't,
+//! with nothing beside it but the memories and the watchdog. The rest follows
+//! after, as it does after a block.
+#![dialect(Rust)]
+
+use cart::{Board, Cart};
+use cart::board::fds::Fds;
+use cart::disk_many;
+use cpu::{Cpu, Lines, Pins};
+use cpu::block;
+use cpu::block::{Ran, Regs};
+use cpu::decode;
+use nes::clock;
+use nes::{Input, Nes};
+use crate::disk_block;
+use crate::disk_block::Watch;
+use crate::lag;
+
+/// How far a run may go, and what the picture chip's status register reads as
+/// before cycle `until` of it.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub cycles: u32,
+    pub status: u8,
+    pub until: u32,
+    /// The same for the drive's status at 0x4032.
+    pub drive: u8,
+    pub drive_until: u32,
+}
+
+impl Limits {
+    pub fn new(nes: &Nes, cycles: u32, status: u8, until: u32) -> Limits {
+        let (drive, drive_until) = match &nes.cart.board {
+            Board::Fds(b) => disk_many::drive(b, &nes.cart.rom.misc),
+            _ => (0, 0),
+        };
+        Limits { cycles, status, until, drive, drive_until }
+    }
+}
+
+/// Runs the processor until an access that isn't plain or an interrupt of the
+/// watchdog, and what the adapter does meanwhile, but for its sound. `behind`
+/// is how far the console's sound chip is behind.
+/// `saved` is room for the processor's registers.
+pub fn run(nes: &mut Nes, limits: Limits, behind: u32, input: Input, saved: &mut Vec<u8>) -> Ran {
+    let lines = Lines { irq: nes.cart.irq() || nes.apu.irq(), nmi: nes.ppu.nmi(), rdy: true, reset: false };
+    let mut data: u8 = 0;
+    let ran = program(&mut nes.cpu, &mut nes.ram, &mut nes.cart, limits, lines, saved, &mut data);
+    if ran.cycles == 0 {
+        return ran;
+    }
+    nes.bus = data;
+    nes.internal_bus = data;
+    nes.dma.record_bus(ran.last, ran.wrote);
+    lag::time(nes, ran.cycles, behind, input);
+    disk_many::beside(&mut nes.cart, ran.cycles);
+    ran
+}
+
+/// Instructions and single cycles in turn, until neither can go on.
+fn program(cpu: &mut Cpu, ram: &mut [u8; 2048], cart: &mut Cart, limits: Limits, lines: Lines, saved: &mut Vec<u8>, data: &mut u8) -> Ran {
+    let mut ran = Ran { cycles: 0, last: 0, wrote: false, polled: 0 };
+    let start = cart.rom.prg.len().wrapping_sub(0x2000);
+    let b = match &mut cart.board {
+        Board::Fds(b) => b,
+        _ => return ran,
+    };
+    let rom = &cart.rom.prg[start..];
+    let wram = &mut cart.prg_ram[..];
+    let mut goes = true;
+    while goes {
+        if limits.cycles >= ran.cycles + WORTH && block::ready(cpu, lines.nmi, lines.irq) {
+            whole(cpu, ram, rom, wram, b, limits, lines, saved, &mut ran, data);
+        }
+        goes = single(cpu, ram, rom, wram, b, limits, lines, &mut ran, data);
+    }
+    ran
+}
+
+/// Cycles from which on whole instructions are worth the way to `Regs`.
+const WORTH: u32 = 24;
+
+/// Cycles up to the next instruction's end. False if there is no more to do.
+fn single(cpu: &mut Cpu, ram: &mut [u8; 2048], rom: &[u8], wram: &mut [u8], b: &mut Fds, limits: Limits, lines: Lines, ran: &mut Ran, data: &mut u8) -> bool {
+    while ran.cycles < limits.cycles {
+        let pins = cpu.pins();
+        let at = pins.addr as usize;
+        let mut used = false;
+        if at < 0x2000 {
+            *data = access(&mut ram[at & 0x7FF], pins);
+        } else if at >= 0x6000 && at < 0xE000 {
+            *data = access(&mut wram[at - 0x6000], pins);
+            used = true;
+        } else if at >= 0xE000 && !pins.write {
+            *data = rom[at & 0x1FFF];
+        } else if polls(ran, limits, pins) {
+            *data = limits.status;
+            ran.polled = ran.cycles + 1;
+        } else {
+            return false;
+        }
+        ran.cycles += 1;
+        ran.last = pins.addr;
+        ran.wrote = pins.write;
+        cpu.clock(*data, lines);
+        if disk_many::watch(b, used) {
+            return false;
+        }
+        if cpu.sync() {
+            return true;
+        }
+    }
+    false
+}
+
+/// As many whole instructions as can run at once from here.
+fn whole(cpu: &mut Cpu, ram: &mut [u8; 2048], rom: &[u8], wram: &mut [u8], b: &mut Fds, limits: Limits, lines: Lines, saved: &mut Vec<u8>, ran: &mut Ran, data: &mut u8) {
+    saved.clear();
+    cpu::state::save(cpu, saved);
+    let mut r = regs_of(saved);
+    r.t = ran.cycles;
+    r.polled = ran.polled;
+    let mut w = Watch {
+        on: b.enable & 0x01 != 0, row: b.row as u32, left: b.watch as u32,
+        irq: lines.irq, status: limits.status as u32, until: limits.until,
+        drive: limits.drive as u32, drive_until: limits.drive_until, asked: 0,
+    };
+    disk_block::run(&mut r, &mut w, ram, rom, wram, limits.cycles);
+    if r.t == ran.cycles {
+        return;
+    }
+    put_regs(saved, &r, lines);
+    if let Ok((after, _)) = cpu::state::load(saved) {
+        *cpu = after;
+    }
+    b.row = w.row as u8;
+    b.watch = w.left as u16;
+    *ran = Ran { cycles: r.t, last: r.last as u16, wrote: r.last >= disk_block::WROTE, polled: r.polled };
+    *data = held(ram, rom, wram, limits, ran.last as usize);
+}
+
+/// The byte that the last access left on the bus.
+fn held(ram: &[u8; 2048], rom: &[u8], wram: &[u8], limits: Limits, at: usize) -> u8 {
+    if at < 0x2000 {
+        ram[at & 0x7FF]
+    } else if at < 0x4000 {
+        limits.status
+    } else if at < 0x6000 {
+        limits.drive
+    } else if at < 0xE000 {
+        wram[at - 0x6000]
+    } else {
+        rom[at & 0x1FFF]
+    }
+}
+
+/// The registers out of what `cpu::state::save` writes, in its order.
+fn regs_of(saved: &[u8]) -> Regs {
+    Regs {
+        a: saved[0] as u32, x: saved[1] as u32, y: saved[2] as u32, s: saved[3] as u32, p: saved[4] as u32,
+        pc: saved[5] as u32 | (saved[6] as u32) << 8,
+        ptr: saved[14] as u32, addr_lo: saved[15] as u32, addr_hi: saved[16] as u32,
+        data: saved[17] as u32, crossed: saved[18] != 0,
+        code: saved[10] as u32, t: 0, last: 0, polled: 0, changed: false,
+    }
+}
+
+/// The registers back into it, with the processor in front of an instruction,
+/// after a cycle with these `lines`.
+fn put_regs(saved: &mut [u8], r: &Regs, lines: Lines) {
+    let code = r.code as usize;
+    saved[0] = r.a as u8;
+    saved[1] = r.x as u8;
+    saved[2] = r.y as u8;
+    saved[3] = r.s as u8;
+    saved[4] = r.p as u8;
+    saved[5] = r.pc as u8;
+    saved[6] = (r.pc >> 8) as u8;
+    saved[9] = 0;
+    saved[10] = r.code as u8;
+    saved[11] = decode::OFFICIAL_MODE[code];
+    saved[12] = decode::OPCODE_OP[code];
+    saved[13] = 0;
+    saved[14] = r.ptr as u8;
+    saved[15] = r.addr_lo as u8;
+    saved[16] = r.addr_hi as u8;
+    saved[17] = r.data as u8;
+    saved[18] = r.crossed as u8;
+    saved[21] = lines.nmi as u8;
+    saved[23] = lines.irq as u8;
+    saved[27] = 0;
+}
+
+#[inline(always)]
+fn access(byte: &mut u8, pins: Pins) -> u8 {
+    if pins.write {
+        *byte = pins.data;
+    }
+    *byte
+}
+
+/// Whether the access reads the picture chip's status register and nothing
+/// else can come of it. Two reads in a row are left to others.
+fn polls(ran: &Ran, limits: Limits, pins: Pins) -> bool {
+    !pins.write && pins.addr & 0xE007 == 0x2002 && ran.cycles < limits.until && ran.polled != ran.cycles
+}
