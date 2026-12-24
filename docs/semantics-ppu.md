@@ -1284,7 +1284,7 @@ and 13):
      `reg_write_with_bus_keeps_vblank_false`, `reg_write_with_bus_ctrl_or_warmup`,
      `reg_write_with_bus_nmi_fields`, `reg_write_with_bus_nmi_rise_only_ctrl`,
      `reg_write_with_bus_nmi_rise_only_ctrl_enable`, `reg_write_with_bus_keeps_warming`,
-     `reg_write_with_bus_keeps_rom`, `reg_write_with_bus_nrom_keeps_valid`) for `crates/nes` and
+     `reg_write_with_bus_keeps_rom`, `reg_write_with_bus_ranged_keeps_valid`) for `crates/nes` and
      downstream lift proofs.
 2. **PPUDATA (`$2007`) write increment conflict against dot-257 horizontal / pre-render vertical
    reload**

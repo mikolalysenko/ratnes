@@ -24,7 +24,9 @@ On paper, the bank goes into the state, as one more cell that a contract can kno
 list as written. Putting it into the key fails on real code: the routine that switches banks runs
 in the fixed bank, so its key is the same before and after, and a return address names no bank.
 Contracts then need a rule that what they don't write stays as it was, for the bank as well as for
-RAM. None of this is built or proved.
+RAM. None of this is built or proved. What is proved is only for images that never write to the
+mapper, and so gives no bound for this game: [a 32 KB image on an
+MMC1](semantics-r1.md#a-32-kb-image-on-an-mmc1).
 
 ## A tool for both games
 

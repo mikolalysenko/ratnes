@@ -9,7 +9,9 @@ and all 32 palette bytes can vary independently.
 A Famicom with expansion inputs would need a different port proof.
 The certificate starts once at `l_power_on prg`. The console proof
 must cover each admitted power-on choice. The PRG RAM allocated by
-the loader is fine.
+the loader is fine. A second theorem is about [a 32 KB image on an
+MMC1](#a-32-kb-image-on-an-mmc1), but only about images that never
+write to the mapper. It gives no bound for a real MMC1 game.
 
 **Status.** The hosted prover checked the cycle induction in
 [`R1Step.r1`](../crates/lift/proofs/R1Step.antt) and the transfer through
@@ -310,8 +312,9 @@ register result is exactly the one used for the bus trace.
 
 1. [`R1View.view`](../crates/lift/proofs/R1View.antt) specializes
    `cpu_data_view` on a granted CPU read. The prior state supplies the
-   addressed RAM byte, the NROM program, and, for a used controller read,
-   the low bit when exact. The weaker `bus_access_data_claim` permits write
+   addressed RAM byte and, for a used controller read, the low bit when
+   exact. That a byte read in PRG is the image's is a premise, which
+   `R1Loaded` proves below. The weaker `bus_access_data_claim` permits write
    data in place of a read. No value is required from a discarded I/O
    access. The byte itself must fit in eight bits.
 2. [`R1Samples.construct`](../crates/lift/proofs/R1Samples.antt) turns
@@ -332,13 +335,20 @@ register result is exactly the one used for the bus trace.
 indexes actual `nes_cycle_body` results by grants. The index advances
 on dummy reads and writes. A stall never consumes an index.
 [`R1Reply.returned`](../crates/lift/proofs/R1Reply.antt) obtains the
-read view of that byte after the late sprite-status refresh.
+read view of that byte after the late sprite-status refresh. For a read
+at `$8000` or above `R1Reply.loaded` says that it is the byte the
+cartridge gives, whatever the board.
 [`R1Loaded.sources`](../crates/lift/proofs/R1Loaded.antt) recovers the
 RAM before each access from the path, the address and the sequence of
 prior writes. It uses the ROM placement of the instruction to show
-that a RAM read cannot follow a write within the instruction. The
-intermediate fetches use the very same NROM image.
-[`R1Image`](../crates/lift/proofs/R1Image.antt) follows PRG ROM through
+that a RAM read cannot follow a write within the instruction. Nor does
+any read follow a store at `$8000` or above
+([`R1Calm`](../crates/lift/proofs/R1Calm.antt)): at each fetch the
+cartridge still reads as the image, which is what
+[`Flat`](../crates/lift/specs/Flat.antt) says.
+[`R1Reads`](../crates/lift/proofs/R1Reads.antt) lists what the chain
+needs of a cartridge for that, and NROM is its first instance.
+There [`R1Image`](../crates/lift/proofs/R1Image.antt) follows PRG ROM through
 PPU accesses, CPU writes and mapper clocks. It keeps the board and PRG
 bytes even when CHR RAM and VRAM change.
 [`R1ImageCycle.at-bus`](../crates/lift/proofs/R1ImageCycle.antt)
@@ -912,6 +922,68 @@ and line relations separately. The local obligations are as follows.
 
 An accepted certificate for L becomes a bound on console calls only
 after the corresponding launch and component obligations are met.
+
+## A 32 KB image on an MMC1
+
+**Limit.** This holds only for 32 KB images that never write to the
+mapper. A real MMC1 game writes to it to choose its banks and its
+mirroring, so nothing here is a bound for such a game. The premise that
+says so, `NoRomStore`, is not decided by any program yet: it has to be
+proved for each image.
+
+[`Mmc1Bound.lower`](../crates/lift/proofs/Mmc1Bound.antt) carries a
+certificate for the flat 32 KB over to a console with an
+[MMC1](https://www.nesdev.org/wiki/MMC1). It has three conditions.
+
+1. `IsMmc1PowerOn`: the console holds this image on an MMC1 in mode 3
+   with an even bank, and all else is as `IsNromPowerOn'` says.
+2. `Visible` and `Clause`, the same two as for NROM. A certificate gets
+   no new duty, and `check_certificate` is the same program.
+3. `NoRomStore`: no instruction that L runs before the bound stores at
+   `$8000` or above. Both writes of a read-modify-write count.
+
+`lower-victory` and `lower-completed` are the forms of
+[`R1Checked`](../crates/lift/proofs/R1Checked.antt).
+[`Mmc1Launch.from-image`](../crates/lift/proofs/Mmc1Launch.antt) starts
+from the image: what `Nes::power_on` makes of it satisfies the first
+condition, if it is an NTSC image of mapper 1 and RAM is filled with
+zeros. [Submappers 5 and 7](https://www.nesdev.org/wiki/NES_2.0_submappers#001:_MMC1)
+of NES 2.0 are other boards and not covered, nor is mapper 155.
+
+The third condition is needed. L ignores a store in ROM, as NROM does.
+On an MMC1 five of them choose another bank, and then the console runs
+bytes that L never saw. The proof goes as follows.
+
+* [`Reads`](../crates/lift/proofs/R1Reads.antt) is a test of the
+  cartridge that gives `Flat` at each access and stays true, both as
+  long as nothing is stored at `$8000` or above. For NROM that condition
+  is not used. [`Mmc1Reads.mmc1`](../crates/lift/proofs/Mmc1Reads.antt)
+  is the second instance.
+* It rests on [`Mmc1Held`](../crates/lift/proofs/Mmc1Held.antt): in a
+  whole console cycle, with the PPU's accesses, DMA and the CPU's clock,
+  only a CPU store at `$8000` or above changes the registers that choose
+  the bank.
+* [`FlatGuard`](../crates/lift/proofs/FlatGuard.antt) gives a window that
+  ends on such a store the kind `Invalid`, which owes nothing. The third
+  condition says that L meets none before the bound.
+* [`FlatPlatform`](../crates/lift/proofs/FlatPlatform.antt),
+  [`FlatUnified`](../crates/lift/proofs/FlatUnified.antt) and
+  [`FlatModel`](../crates/lift/proofs/FlatModel.antt) repeat `R1Platform`,
+  `R1Unified` and `R1Components` for any `Reads` and any proof that bytes
+  stay bytes. [`FlatBound.general`](../crates/lift/proofs/FlatBound.antt)
+  is the bound for all of them, `Mmc1Bound.nrom-bound` its case at NROM.
+
+The model starts the chip's control register at 0Ch, which is mode 3.
+Early revisions of the chip vary there, and no hardware test pins it
+(`UNPINNED` in [`mmc1.rt`](../crates/cart/src/board/mmc1.rt)). Mode 3 is
+a premise of the theorem, so for a chip that starts in another mode it
+says nothing.
+
+[`tests/test_mmc1_flat.py`](../tests/test_mmc1_flat.py) tries to refute
+the theorem on running consoles. Programs sum their ROM while they store
+at random below `$8000`, and images with a certificate have to keep its
+bound. Images that also store five times at `$E000` give other sums and
+reach the goal before the bound.
 
 ## Using a movie with one input per frame
 
