@@ -1,0 +1,432 @@
+-- Counters that carry into a register of the board, in many clocks at once: those of mappers 222, 273 and 308.
+-- `Vrcclone.antt` lists the sources.
+--
+-- Between two carries a clock only counts. `vrcclone_wait` is how many such clocks are next, and `vrcclone_passed`
+-- the board after some of them; the code takes them at once, and then one clock as the board does it.
+
+from Prim.Native.Nat use suc, ℕ, ◌^◌
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_fixed, iterate_jump, iterate_none, iterate_upto
+from Rattle.cart.specs.ManyCounters use quiet_forever
+from Rattle.cart.specs.Vrcclone use
+    vrcclone_clock_222, vrcclone_clock_273, vrcclone_clock_308, vrcclone_count_222, vrcclone_cpu_clock, vrcclone_irq,
+    vrcclone_reg, vrcclone_set
+from Rattle.cart.types use
+    board-vrcclone-VrcClone as VrcClone,
+    board-vrcclone-VrcCloneKind as VrcCloneKind
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.Bits use bit_and-two-pow, bit_and-two-pow-sub-one, test_bit_def
+from native.List use set, set-set
+from native.Nat use mod-eq_of_lt
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- Clocks that only count
+-- ============================================================================
+
+pub vrcclone_clocks : (n : ℕ) → VrcClone → VrcClone
+vrcclone_clocks n b = iterate vrcclone_cpu_clock n b
+
+pub vrcclone_clocks_is : (n : ℕ) (b : VrcClone) → vrcclone_clocks n b ≡ iterate vrcclone_cpu_clock n b
+unfolding vrcclone_clocks
+vrcclone_clocks_is n b = refl
+
+pub vrcclone_clocks_none : (b : VrcClone) → vrcclone_clocks 0 b ≡ b
+unfolding vrcclone_clocks
+vrcclone_clocks_none b = iterate_none vrcclone_cpu_clock b
+
+-- The register gets its step in the middle of the count's way, and the line moves at both halves' ends. A count
+-- above the whole, which only a save state can have, waits for the first clock.
+abbrev pub wait_308 : VrcClone → ℕ
+wait_308 b =
+    cond (eqb (vrcclone_reg b 1) 0) quiet_forever (cond (ltb b.count 4096) (2047 - b.count % 2048) 0)
+
+abbrev pub wait_273 : VrcClone → ℕ
+wait_273 b =
+    cond (eqb (vrcclone_reg b 1) 0) quiet_forever (cond (ltb b.count 256) (127 - b.count % 128) 0)
+
+-- Bit 9 is its line, and holds the counter.
+abbrev pub wait_222 : VrcClone → ℕ
+wait_222 b = cond (eqb (bit_and b.count 512) 0) ((191 - b.count % 128) % 128) quiet_forever
+
+abbrev pub vrcclone_wait : VrcClone → ℕ
+vrcclone_wait b =
+    elim b.kind [
+        VrcCloneKind.M308 ↦ wait_308 b
+        | VrcCloneKind.M273 ↦ wait_273 b
+        | VrcCloneKind.M222 ↦ wait_222 b
+        | _ ↦ 0
+    ]
+
+-- `n` more, for a count that goes round at `round`.
+abbrev pub counted_on : (round n count : ℕ) → ℕ
+counted_on round n count = cond (eqb n 0) count ((count + n) % round)
+
+pub counted_is : (round n count : ℕ) → count + n < round → counted_on round n count ≡ count + n
+counted_is round n count fits =
+    elim (either (eqb n 0)) [
+        inl none ↦
+            let zeroth : n ≡ 0 = grind only (none) in
+            let same : count ≡ count + n = omega only (zeroth) in
+            if_true count ((count + n) % round) none ∙ same
+        | inr more ↦ if_false count ((count + n) % round) more ∙ mod-eq_of_lt fits
+    ]
+
+abbrev pub counted_gated : (round n : ℕ) → VrcClone → VrcClone
+counted_gated round n b = record b {
+    count = cond (eqb (vrcclone_reg b 1) 0) b.count (counted_on round n b.count);
+}
+
+abbrev pub passed_222 : (n : ℕ) → VrcClone → VrcClone
+passed_222 n b = record b { count = cond (eqb (bit_and b.count 512) 0) (counted_on 128 n b.count) b.count }
+
+abbrev pub vrcclone_passed : (n : ℕ) → VrcClone → VrcClone
+vrcclone_passed n b =
+    elim b.kind [
+        VrcCloneKind.M308 ↦ counted_gated 4096 n b
+        | VrcCloneKind.M273 ↦ counted_gated 256 n b
+        | VrcCloneKind.M222 ↦ passed_222 n b
+        | _ ↦ b
+    ]
+
+next_308 : (b : VrcClone) → eqb (vrcclone_reg b 1) 0 ≡ false → b.count < 4096 → (k : ℕ)
+    → suc k ≤ 2047 - b.count % 2048
+    → record b { count = counted_on 4096 (suc k) b.count }
+        ≡ vrcclone_clock_308 (record b { count = counted_on 4096 k b.count })
+next_308 b on fits k le =
+    let d : ℕ = counted_on 4096 k b.count in
+    let x : VrcClone = record b { count = d } in
+    let up : ℕ = bit_and ((d + 1) % 65536) 4095 in
+    let next : VrcClone = record b { count = up } in
+    let turned : VrcClone = vrcclone_set next 0 (bit_and ((vrcclone_reg b 0 + 255) % 256) 15) in
+    let under : b.count + suc k < 4096 = omega only (fits, le) in
+    let below : b.count + k < 4096 = omega only (under) in
+    let here : d ≡ b.count + k = counted_is 4096 k b.count below in
+    let low = bit_and-two-pow-sub-one 12 ((d + 1) % 65536) in
+    let is : b.count + suc k ≡ up = omega only (here, under, low) in
+    let other : up ≢ 2048 = λ e. omega only (e, le, is) in
+    let early : eqb up 2048 ≡ false = grind only (other) in
+    ap (λ (c : ℕ). record b { count = c }) (counted_is 4096 (suc k) b.count under ∙ is)
+    ∙ sym (if_false turned next early)
+    ∙ sym (if_false x (cond (eqb up 2048) turned next) on)
+
+next_273 : (b : VrcClone) → eqb (vrcclone_reg b 1) 0 ≡ false → b.count < 256 → (k : ℕ)
+    → suc k ≤ 127 - b.count % 128
+    → record b { count = counted_on 256 (suc k) b.count }
+        ≡ vrcclone_clock_273 (record b { count = counted_on 256 k b.count })
+next_273 b on fits k le =
+    let d : ℕ = counted_on 256 k b.count in
+    let x : VrcClone = record b { count = d } in
+    let up : ℕ = bit_and ((d + 1) % 65536) 255 in
+    let next : VrcClone = record b { count = up } in
+    let turned : VrcClone = vrcclone_set next 0 ((vrcclone_reg b 0 + 1) % 256) in
+    let under : b.count + suc k < 256 = omega only (fits, le) in
+    let below : b.count + k < 256 = omega only (under) in
+    let here : d ≡ b.count + k = counted_is 256 k b.count below in
+    let low = bit_and-two-pow-sub-one 8 ((d + 1) % 65536) in
+    let is : b.count + suc k ≡ up = omega only (here, under, low) in
+    let other : up ≢ 128 = λ e. omega only (e, le, is) in
+    let early : eqb up 128 ≡ false = grind only (other) in
+    ap (λ (c : ℕ). record b { count = c }) (counted_is 256 (suc k) b.count under ∙ is)
+    ∙ sym (if_false turned next early)
+    ∙ sym (if_false x (cond (eqb up 128) turned next) on)
+
+-- A counter that stands, one that runs, and one that isn't in range yet.
+gated : (round : ℕ) (f : VrcClone → VrcClone) (b : VrcClone) (within : Bool) (room : ℕ)
+    → (eqb (vrcclone_reg b 1) 0 ≡ true → f b ≡ b)
+    → (eqb (vrcclone_reg b 1) 0 ≡ false → within ≡ true → (k : ℕ) → suc k ≤ room
+        → record b { count = counted_on round (suc k) b.count }
+            ≡ f (record b { count = counted_on round k b.count }))
+    → (n : ℕ) → n ≤ cond (eqb (vrcclone_reg b 1) 0) quiet_forever (cond within room 0)
+    → counted_gated round n b ≡ iterate f n b
+gated round f b within room stands next n le =
+    let at : ℕ → VrcClone = λ (c : ℕ). record b { count = c } in
+    let after : ℕ → VrcClone = λ (k : ℕ). at (counted_on round k b.count) in
+    elim (either (eqb (vrcclone_reg b 1) 0)) [
+        inl off ↦ ap at (if_true b.count (counted_on round n b.count) off) ∙ sym (iterate_fixed f b (stands off) n)
+        | inr on ↦
+            let some : n ≤ cond within room 0 = rw (if_false quiet_forever (cond within room 0) on) at le in
+            ap at (if_false b.count (counted_on round n b.count) on)
+            ∙ elim (either within) [
+                inl fits ↦ iterate_upto f after b room refl (next on fits) n (rw (if_true room 0 fits) at some)
+                | inr wild ↦
+                    let none : n ≤ 0 = rw (if_false room 0 wild) at some in
+                    iterate_upto f after b 0 refl (λ k h. absurd (omega only (h))) n none
+            ]
+    ]
+
+abbrev pub as_308 : VrcClone → VrcClone
+as_308 b = record b { kind = VrcCloneKind.M308 }
+
+abbrev pub as_273 : VrcClone → VrcClone
+as_273 b = record b { kind = VrcCloneKind.M273 }
+
+abbrev pub as_222 : VrcClone → VrcClone
+as_222 b = record b { kind = VrcCloneKind.M222 }
+
+waits_308 : (b : VrcClone) (n : ℕ) → n ≤ wait_308 (as_308 b)
+    → counted_gated 4096 n (as_308 b) ≡ iterate vrcclone_cpu_clock n (as_308 b)
+waits_308 b =
+    gated 4096 vrcclone_cpu_clock (as_308 b) (ltb b.count 4096) (2047 - b.count % 2048)
+        (λ off. if_true _ _ off)
+        (λ on is k le. let fits : b.count < 4096 = grind only (is) in next_308 (as_308 b) on fits k le)
+
+waits_273 : (b : VrcClone) (n : ℕ) → n ≤ wait_273 (as_273 b)
+    → counted_gated 256 n (as_273 b) ≡ iterate vrcclone_cpu_clock n (as_273 b)
+waits_273 b =
+    gated 256 vrcclone_cpu_clock (as_273 b) (ltb b.count 256) (127 - b.count % 128)
+        (λ off. if_true _ _ off)
+        (λ on is k le. let fits : b.count < 256 = grind only (is) in next_273 (as_273 b) on fits k le)
+
+no_line : (x : ℕ) → x < 512 → eqb (bit_and x 512) 0 ≡ true
+no_line x low =
+    let none : x / 2 ^ 9 % 2 ≡ 0 = omega only (low) in
+    ap (λ (v : ℕ). eqb v 0)
+        (bit_and-two-pow 9 x
+        ∙ ap (λ (t : Bool). cond t 512 0) (test_bit_def x 9 ∙ ap (λ (v : ℕ). eqb v 1) none))
+
+next_222 : (b : VrcClone) → eqb (bit_and b.count 512) 0 ≡ true → (k : ℕ)
+    → suc k ≤ (191 - b.count % 128) % 128
+    → record b { count = counted_on 128 (suc k) b.count } ≡ vrcclone_clock_222 (record b { count = counted_on 128 k b.count })
+next_222 b on k le =
+    let c : ℕ = b.count in
+    let d : ℕ = counted_on 128 k c in
+    let x : VrcClone = record b { count = d } in
+    let up : ℕ = bit_and ((d + 1) % 65536) 127 in
+    let next : VrcClone = record b { count = up } in
+    let before : ℕ = vrcclone_reg b 0 in
+    let low : ℕ = bit_and ((before + 1) % 256) 15 in
+    let high : ℕ = cond (eqb low 15) (bit_and ((before + 16) % 256) 240) (bit_and before 240) in
+    let turned : VrcClone =
+        record (vrcclone_set b 0 (high + low)) { count = vrcclone_count_222 next before high } in
+    let runs : eqb (bit_and d 512) 0 ≡ true =
+        elim (either (eqb k 0)) [
+            inl none ↦ ap (λ (v : ℕ). eqb (bit_and v 512) 0) (if_true c ((c + k) % 128) none) ∙ on
+            | inr more ↦
+                let under : (c + k) % 128 < 512 = omega in
+                ap (λ (v : ℕ). eqb (bit_and v 512) 0) (if_false c ((c + k) % 128) more) ∙ no_line ((c + k) % 128) under
+        ] in
+    let place : d % 128 ≡ (c + k) % 128 =
+        elim (either (eqb k 0)) [
+            inl none ↦
+                let zeroth : k ≡ 0 = grind only (none) in
+                let same : c % 128 ≡ (c + k) % 128 = omega only (zeroth) in
+                ap (λ (v : ℕ). v % 128) (if_true c ((c + k) % 128) none) ∙ same
+            | inr more ↦
+                let same : (c + k) % 128 % 128 ≡ (c + k) % 128 = omega in
+                ap (λ (v : ℕ). v % 128) (if_false c ((c + k) % 128) more) ∙ same
+        ] in
+    let seven = bit_and-two-pow-sub-one 7 ((d + 1) % 65536) in
+    let is : (c + suc k) % 128 ≡ up = omega only (place, seven) in
+    let other : up ≢ 64 = λ e. omega only (e, le, is) in
+    let early : eqb up 64 ≡ false = grind only (other) in
+    let some : eqb (suc k) 0 ≡ false = grind in
+    let runs_on : Bool = not (eqb (vrcclone_reg b 1) 0) in
+    ap (λ (v : ℕ). record b { count = v }) (if_false c ((c + suc k) % 128) some ∙ is)
+    ∙ sym (ap (λ (t : Bool). cond (t && runs_on) turned next) early)
+    ∙ sym (ap (λ (t : Bool). cond (not t) x (cond (eqb up 64 && runs_on) turned next)) runs)
+
+waits_222 : (b : VrcClone) (n : ℕ) → n ≤ wait_222 (as_222 b)
+    → passed_222 n (as_222 b) ≡ iterate vrcclone_cpu_clock n (as_222 b)
+waits_222 b n le =
+    let c : ℕ = b.count in
+    let own : VrcClone = as_222 b in
+    let room : ℕ = (191 - c % 128) % 128 in
+    let at : ℕ → VrcClone = λ (v : ℕ). record own { count = v } in
+    elim (either (eqb (bit_and c 512) 0)) [
+        inl on ↦
+            let few : n ≤ room = rw (if_true room quiet_forever on) at le in
+            let after : ℕ → VrcClone = λ (k : ℕ). at (counted_on 128 k c) in
+            ap at (if_true (counted_on 128 n c) c on)
+            ∙ iterate_upto vrcclone_cpu_clock after own room refl (next_222 own on) n few
+        | inr held ↦
+            let stands : vrcclone_cpu_clock own ≡ own = if_true _ _ (ap not held) in
+            ap at (if_false (counted_on 128 n c) c held) ∙ sym (iterate_fixed vrcclone_cpu_clock own stands n)
+    ]
+
+pub vrcclone_clocks_pass : (n : ℕ) (b : VrcClone) → n ≤ vrcclone_wait b → vrcclone_clocks n b ≡ vrcclone_passed n b
+unfolding vrcclone_clocks
+vrcclone_clocks_pass n b le =
+    elim b.kind as (λ (kind : VrcCloneKind).
+        n ≤ vrcclone_wait (record b { kind = kind })
+        → iterate vrcclone_cpu_clock n (record b { kind = kind }) ≡ vrcclone_passed n (record b { kind = kind })) [
+        VrcCloneKind.M308 ↦ λ h. sym (waits_308 b n h)
+        | VrcCloneKind.M273 ↦ λ h. sym (waits_273 b n h)
+        | VrcCloneKind.M222 ↦ λ h. sym (waits_222 b n h)
+        | kind ↦ λ h.
+            let own : VrcClone = record b { kind = kind } in
+            let none : n ≡ 0 = omega only (h) in
+            ap (λ (k : ℕ). iterate vrcclone_cpu_clock k own) none ∙ iterate_none vrcclone_cpu_clock own
+    ] le
+
+pub vrcclone_clocks_on : (left : ℕ) (b : VrcClone) → vrcclone_wait b < left
+    → vrcclone_clocks (left - (vrcclone_wait b + 1)) (vrcclone_cpu_clock (vrcclone_clocks (vrcclone_wait b) b))
+        ≡ vrcclone_clocks left b
+unfolding vrcclone_clocks
+vrcclone_clocks_on left b more =
+    let w : ℕ = vrcclone_wait b in
+    let x : VrcClone = iterate vrcclone_cpu_clock w b in
+    iterate_jump vrcclone_cpu_clock b x (vrcclone_cpu_clock x) w left refl refl more
+
+-- The interrupt line, while they only count.
+same_half : (count n half : ℕ) → (ltb count half ≡ true → count + n < half)
+    → (ltb count half ≡ false → half ≤ count + n) → ltb (count + n) half ≡ ltb count half
+same_half count n half first second =
+    elim (either (ltb count half)) [
+        inl low ↦
+            let under : count + n < half = first low in
+            let is : ltb (count + n) half ≡ true = grind only (under) in
+            is ∙ sym low
+        | inr high ↦
+            let over : half ≤ count + n = second high in
+            let is : ltb (count + n) half ≡ false = grind only (over) in
+            is ∙ sym high
+    ]
+
+gated_half : (round : ℕ) (b : VrcClone) (n half : ℕ) (within : Bool) (room : ℕ)
+    → (within ≡ true → n ≤ room → ltb (counted_on round n b.count) half ≡ ltb b.count half)
+    → n ≤ cond (eqb (vrcclone_reg b 1) 0) quiet_forever (cond within room 0)
+    → ltb (counted_gated round n b).count half ≡ ltb b.count half
+gated_half round b n half within room same le =
+    let below : ℕ → Bool = λ (c : ℕ). ltb c half in
+    let after : ℕ = counted_on round n b.count in
+    elim (either (eqb (vrcclone_reg b 1) 0)) [
+        inl off ↦ ap below (if_true b.count after off)
+        | inr on ↦
+            let some : n ≤ cond within room 0 = rw (if_false quiet_forever (cond within room 0) on) at le in
+            ap below (if_false b.count after on)
+            ∙ elim (either within) [
+                inl fits ↦ same fits (rw (if_true room 0 fits) at some)
+                | inr wild ↦
+                    let none : n ≤ 0 = rw (if_false room 0 wild) at some in
+                    let zeroth : n ≡ 0 = omega only (none) in
+                    ap (λ (k : ℕ). below (counted_on round k b.count)) zeroth
+            ]
+    ]
+
+line_308 : (b : VrcClone) (n : ℕ) → n ≤ wait_308 b → ltb (counted_gated 4096 n b).count 2048 ≡ ltb b.count 2048
+line_308 b n =
+    gated_half 4096 b n 2048 (ltb b.count 4096) (2047 - b.count % 2048)
+        (λ is few.
+            let fits : b.count < 4096 = grind only (is) in
+            let whole : b.count + n < 4096 = omega only (fits, few) in
+            ap (λ (c : ℕ). ltb c 2048) (counted_is 4096 n b.count whole)
+            ∙ same_half b.count n 2048
+                (λ low. let under : b.count < 2048 = grind only (low) in omega only (under, few))
+                (λ high. let over : 2048 ≤ b.count = grind only (high) in omega only (over)))
+
+line_273 : (b : VrcClone) (n : ℕ) → n ≤ wait_273 b → ltb (counted_gated 256 n b).count 128 ≡ ltb b.count 128
+line_273 b n =
+    gated_half 256 b n 128 (ltb b.count 256) (127 - b.count % 128)
+        (λ is few.
+            let fits : b.count < 256 = grind only (is) in
+            let whole : b.count + n < 256 = omega only (fits, few) in
+            ap (λ (c : ℕ). ltb c 128) (counted_is 256 n b.count whole)
+            ∙ same_half b.count n 128
+                (λ low. let under : b.count < 128 = grind only (low) in omega only (under, few))
+                (λ high. let over : 128 ≤ b.count = grind only (high) in omega only (over)))
+
+line_222 : (b : VrcClone) (n : ℕ)
+    → eqb (bit_and (passed_222 n b).count 512) 0 ≡ eqb (bit_and b.count 512) 0
+line_222 b n =
+    let c : ℕ = b.count in
+    let none : ℕ → Bool = λ (v : ℕ). eqb (bit_and v 512) 0 in
+    elim (either (eqb (bit_and c 512) 0)) [
+        inl on ↦
+            ap none (if_true (counted_on 128 n c) c on)
+            ∙ elim (either (eqb n 0)) [
+                inl still ↦ ap none (if_true c ((c + n) % 128) still)
+                | inr more ↦
+                    let under : (c + n) % 128 < 512 = omega in
+                    ap none (if_false c ((c + n) % 128) more) ∙ no_line ((c + n) % 128) under ∙ sym on
+            ]
+        | inr held ↦ ap none (if_false (counted_on 128 n c) c held)
+    ]
+
+pub vrcclone_clocks_line : (n : ℕ) (b : VrcClone) → n ≤ vrcclone_wait b
+    → vrcclone_irq (vrcclone_clocks n b) ≡ vrcclone_irq b
+vrcclone_clocks_line n b le =
+    ap vrcclone_irq (vrcclone_clocks_pass n b le)
+    ∙ elim b.kind as (λ (kind : VrcCloneKind).
+        n ≤ vrcclone_wait (record b { kind = kind })
+        → vrcclone_irq (vrcclone_passed n (record b { kind = kind })) ≡ vrcclone_irq (record b { kind = kind })) [
+        VrcCloneKind.M308 ↦ λ h.
+            ap (λ (t : Bool). not (eqb (vrcclone_reg b 1) 0) && eqb (vrcclone_reg b 0) 0 && t) (line_308 (as_308 b) n h)
+        | VrcCloneKind.M273 ↦ λ h.
+            ap (λ (t : Bool). not (eqb (vrcclone_reg b 1) 0) && eqb (vrcclone_reg b 0) 255 && t)
+                (line_273 (as_273 b) n h)
+        | VrcCloneKind.M222 ↦ λ _. ap not (line_222 (as_222 b) n)
+        | _ ↦ λ _. refl
+    ] le
+
+-- One clock of theirs, field by field. `stop`: the counter stands. `turn`: the register gets `step`.
+abbrev one_clock : (stop turn : Bool) → VrcClone → (count after step : ℕ) → VrcClone
+one_clock stop turn b count after step = record b {
+    count = cond stop b.count (cond turn after count);
+    regs = cond stop b.regs (cond turn (set b.regs 0 step) b.regs);
+}
+
+fields : (stop turn : Bool) (b : VrcClone) (count after step : ℕ)
+    → cond stop b
+        (cond turn (record b { count = after; regs = set b.regs 0 step }) (record b { count = count }))
+        ≡ one_clock stop turn b count after step
+fields true turn b count after step = refl
+fields false true b count after step = refl
+fields false false b count after step = refl
+
+abbrev own_308 : VrcClone → VrcClone
+own_308 b =
+    let count = bit_and ((b.count + 1) % 65536) 4095 in
+    one_clock (eqb (vrcclone_reg b 1) 0) (eqb count 2048) b count count
+        (bit_and ((vrcclone_reg b 0 + 255) % 256) 15)
+
+abbrev own_273 : VrcClone → VrcClone
+own_273 b =
+    let count = bit_and ((b.count + 1) % 65536) 255 in
+    one_clock (eqb (vrcclone_reg b 1) 0) (eqb count 128) b count count ((vrcclone_reg b 0 + 1) % 256)
+
+abbrev own_222 : VrcClone → VrcClone
+own_222 b =
+    let count = bit_and ((b.count + 1) % 65536) 127 in
+    let before = vrcclone_reg b 0 in
+    let low = bit_and ((before + 1) % 256) 15 in
+    let high = cond (eqb low 15) (bit_and ((before + 16) % 256) 240) (bit_and before 240) in
+    one_clock (not (eqb (bit_and b.count 512) 0)) (eqb count 64 && not (eqb (vrcclone_reg b 1) 0)) b count
+        (vrcclone_count_222 (record b { count = count }) before high) (high + low)
+
+abbrev pub vrcclone_carried : VrcClone → VrcClone
+vrcclone_carried b =
+    elim b.kind [
+        VrcCloneKind.M308 ↦ own_308 b
+        | VrcCloneKind.M273 ↦ own_273 b
+        | VrcCloneKind.M222 ↦ own_222 b
+        | _ ↦ b
+    ]
+
+pub carried_308 : (b : VrcClone) → vrcclone_clock_308 b ≡ own_308 b
+carried_308 b =
+    let count : ℕ = bit_and ((b.count + 1) % 65536) 4095 in
+    fields (eqb (vrcclone_reg b 1) 0) (eqb count 2048) b count count (bit_and ((vrcclone_reg b 0 + 255) % 256) 15)
+
+pub carried_273 : (b : VrcClone) → vrcclone_clock_273 b ≡ own_273 b
+carried_273 b =
+    let count : ℕ = bit_and ((b.count + 1) % 65536) 255 in
+    fields (eqb (vrcclone_reg b 1) 0) (eqb count 128) b count count ((vrcclone_reg b 0 + 1) % 256)
+
+pub carried_222 : (b : VrcClone) → vrcclone_clock_222 b ≡ own_222 b
+carried_222 b =
+    let count : ℕ = bit_and ((b.count + 1) % 65536) 127 in
+    let before : ℕ = vrcclone_reg b 0 in
+    let low : ℕ = bit_and ((before + 1) % 256) 15 in
+    let high : ℕ = cond (eqb low 15) (bit_and ((before + 16) % 256) 240) (bit_and before 240) in
+    fields (not (eqb (bit_and b.count 512) 0)) (eqb count 64 && not (eqb (vrcclone_reg b 1) 0)) b count
+        (vrcclone_count_222 (record b { count = count }) before high) (high + low)
+
+-- Register 0 is no more than the counter's upper part.
+pub blank_0 : (stop turn : Bool) (r : List ℕ) (step : ℕ)
+    → set (cond stop r (cond turn (set r 0 step) r)) 0 0 ≡ set r 0 0
+blank_0 true turn r step = refl
+blank_0 false true r step = set-set r 0 step 0
+blank_0 false false r step = refl

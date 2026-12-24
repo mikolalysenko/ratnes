@@ -1,0 +1,302 @@
+-- The clones of the VRC2 and VRC4 among the experimental boards, in many clocks at once. `ExpVrc.antt` lists the
+-- sources.
+--
+-- On most of them the chip counts. 563 counts by the picture chip's address line, and 565 has a counter of lines
+-- that goes by cycles: 112 to a line, with the count at the 64th. Between two of these a clock only counts the
+-- cycles: `exp_vrc_wait` is how many such clocks are next, and `exp_vrc_passed` the board after some of them.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.cart.specs.Boards use vrc24_cpu_clock, vrc24_irq
+from Rattle.cart.specs.ExpVrc use exp_vrc_clock_565, exp_vrc_cpu_clock, exp_vrc_irq, exp_vrc_ppu_addr
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_fixed, iterate_gated, iterate_inside, iterate_jump, iterate_none,
+    iterate_same, iterate_upto
+from Rattle.cart.specs.ManyCounters use quiet_forever
+from Rattle.cart.specs.ManyVrc use vrc24_clocks, vrc24_clocks_is, vrc24_quiet, vrc24_quiet_holds, vrc24_rest
+from Rattle.cart.types use
+    board-exp_vrc-ExpVrc as ExpVrc,
+    board-exp_vrc-ExpVrcKind as ExpVrcKind,
+    board-vrc24-Vrc24 as Vrc24
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- 565's clocks
+-- ============================================================================
+
+pub exp_vrc_clocks : (n : ℕ) → ExpVrc → ExpVrc
+exp_vrc_clocks n b = iterate exp_vrc_cpu_clock n b
+
+pub exp_vrc_clocks_is : (n : ℕ) (b : ExpVrc) → exp_vrc_clocks n b ≡ iterate exp_vrc_cpu_clock n b
+unfolding exp_vrc_clocks
+exp_vrc_clocks_is n b = refl
+
+pub exp_vrc_clocks_none : (b : ExpVrc) → exp_vrc_clocks 0 b ≡ b
+unfolding exp_vrc_clocks
+exp_vrc_clocks_none b = iterate_none exp_vrc_cpu_clock b
+
+-- Until the 64th cycle. While the counter is off, a clock takes the line away.
+abbrev pub wait_565 : ExpVrc → ℕ
+wait_565 b =
+    cond b.on
+        (cond (ltb b.ticks 112) ((175 - b.ticks) % 112) 0)
+        (cond (eqb b.ticks 0 && not b.pending) quiet_forever 0)
+
+abbrev pub exp_vrc_wait : ExpVrc → ℕ
+exp_vrc_wait b = elim b.kind [ ExpVrcKind.M565 ↦ wait_565 b | _ ↦ 0 ]
+
+abbrev pub passed_565 : (n : ℕ) → ExpVrc → ExpVrc
+passed_565 n b = record b { ticks = cond (b.on && ltb b.ticks 112) ((b.ticks + n) % 112) b.ticks }
+
+abbrev pub exp_vrc_passed : (n : ℕ) → ExpVrc → ExpVrc
+exp_vrc_passed n b = elim b.kind [ ExpVrcKind.M565 ↦ passed_565 n b | _ ↦ b ]
+
+abbrev as_565 : ExpVrc → ExpVrc
+as_565 b = record b { kind = ExpVrcKind.M565 }
+
+next_565 : (b : ExpVrc) → b.on ≡ true → b.ticks < 112 → (k : ℕ) → suc k ≤ (175 - b.ticks) % 112
+    → record (as_565 b) { ticks = (b.ticks + suc k) % 112 }
+        ≡ exp_vrc_cpu_clock (record (as_565 b) { ticks = (b.ticks + k) % 112 })
+next_565 b on fits k le =
+    let d : ℕ = (b.ticks + k) % 112 in
+    let x : ExpVrc = record (as_565 b) { ticks = d } in
+    let ticks : ℕ = (d + 1) % 256 in
+    let next : ℕ = (b.count + 1) % 256 in
+    let other : ticks ≢ 64 = λ e. omega only (e, le, fits) in
+    let early : eqb ticks 64 ≡ false = grind only (other) in
+    let round : (b.ticks + suc k) % 112 ≡ cond (eqb ticks 112) 0 ticks =
+        elim (either (eqb ticks 112)) [
+            inl last ↦
+                let is : ticks ≡ 112 = grind only (last) in
+                let none : (b.ticks + suc k) % 112 ≡ 0 = omega only (is) in
+                none ∙ sym (if_true 0 ticks last)
+            | inr more ↦
+                let not_yet : ticks ≢ 112 = grind only (more) in
+                let up : (b.ticks + suc k) % 112 ≡ ticks = omega only (not_yet) in
+                up ∙ sym (if_false 0 ticks more)
+        ] in
+    let counted : (first : Bool) → ExpVrc = λ (first : Bool). record x {
+        ticks = cond (eqb ticks 112) 0 ticks;
+        count = cond first next b.count;
+        pending = cond (first && eqb next 0) true b.pending;
+    } in
+    ap (λ (t : ℕ). record x { ticks = t }) round
+    ∙ sym (ap counted early)
+    ∙ sym (if_true (counted (eqb ticks 64)) (record x { ticks = 0; pending = false }) on)
+
+-- The counter while it is on.
+running : (n : ℕ) (b : ExpVrc) → b.on ≡ true → n ≤ cond (ltb b.ticks 112) ((175 - b.ticks) % 112) 0
+    → iterate exp_vrc_cpu_clock n (as_565 b)
+        ≡ record (as_565 b) { ticks = cond (ltb b.ticks 112) ((b.ticks + n) % 112) b.ticks }
+running n b on le =
+    let t : ℕ = b.ticks in
+    let own : ExpVrc = as_565 b in
+    let room : ℕ = (175 - t) % 112 in
+    let at : ℕ → ExpVrc = λ (v : ℕ). record own { ticks = v } in
+    elim (either (ltb t 112)) [
+        inl low ↦
+            let fits : t < 112 = grind only (low) in
+            let few : n ≤ room = rw (if_true room 0 low) at le in
+            let same : (t + 0) % 112 ≡ t = omega only (fits) in
+            sym (iterate_upto exp_vrc_cpu_clock (λ (k : ℕ). at ((t + k) % 112)) own room (ap at same)
+                (next_565 b on fits) n few)
+            ∙ sym (ap at (if_true ((t + n) % 112) t low))
+        | inr wild ↦
+            let none : n ≤ 0 = rw (if_false room 0 wild) at le in
+            let zeroth : n ≡ 0 = omega only (none) in
+            ap (λ (k : ℕ). iterate exp_vrc_cpu_clock k own) zeroth
+            ∙ iterate_none exp_vrc_cpu_clock own
+            ∙ sym (ap at (if_false ((t + n) % 112) t wild))
+    ]
+
+-- And while it is off.
+standing : (n : ℕ) (b : ExpVrc) → b.on ≡ false → n ≤ cond (eqb b.ticks 0 && not b.pending) quiet_forever 0
+    → iterate exp_vrc_cpu_clock n (as_565 b) ≡ as_565 b
+standing n b off le =
+    let own : ExpVrc = as_565 b in
+    elim (either (eqb b.ticks 0 && not b.pending)) [
+        inl still ↦
+            let zero : b.ticks ≡ 0 = grind only (still) in
+            let line : b.pending ≡ false = grind only (still) in
+            let stands : exp_vrc_cpu_clock own ≡ own =
+                if_false _ _ off ∙ sym (λ i. record own { ticks = zero i; pending = line i }) in
+            iterate_fixed exp_vrc_cpu_clock own stands n
+        | inr wild ↦
+            let none : n ≤ 0 = rw (if_false quiet_forever 0 wild) at le in
+            let zeroth : n ≡ 0 = omega only (none) in
+            ap (λ (k : ℕ). iterate exp_vrc_cpu_clock k own) zeroth ∙ iterate_none exp_vrc_cpu_clock own
+    ]
+
+passes_565 : (n : ℕ) (b : ExpVrc) → n ≤ wait_565 b
+    → iterate exp_vrc_cpu_clock n (as_565 b) ≡ passed_565 n (as_565 b)
+passes_565 n b le =
+    let t : ℕ = b.ticks in
+    let low : Bool = ltb t 112 in
+    let room : ℕ = cond low ((175 - t) % 112) 0 in
+    let idle : ℕ = cond (eqb t 0 && not b.pending) quiet_forever 0 in
+    let at : (on : Bool) → ExpVrc = λ (on : Bool).
+        record (as_565 b) { ticks = cond (on && low) ((t + n) % 112) t } in
+    elim (either b.on) [
+        inl on ↦ running n b on (rw (if_true room idle on) at le) ∙ sym (ap at on)
+        | inr off ↦ standing n b off (rw (if_false room idle off) at le) ∙ sym (ap at off)
+    ]
+
+pub exp_vrc_clocks_pass : (n : ℕ) (b : ExpVrc) → n ≤ exp_vrc_wait b → exp_vrc_clocks n b ≡ exp_vrc_passed n b
+unfolding exp_vrc_clocks
+exp_vrc_clocks_pass n b le =
+    elim b.kind as (λ (kind : ExpVrcKind).
+        n ≤ exp_vrc_wait (record b { kind = kind })
+        → iterate exp_vrc_cpu_clock n (record b { kind = kind }) ≡ exp_vrc_passed n (record b { kind = kind })) [
+        ExpVrcKind.M565 ↦ λ h. passes_565 n b h
+        | kind ↦ λ h.
+            let own : ExpVrc = record b { kind = kind } in
+            let none : n ≡ 0 = omega only (h) in
+            ap (λ (k : ℕ). iterate exp_vrc_cpu_clock k own) none ∙ iterate_none exp_vrc_cpu_clock own
+    ] le
+
+pub exp_vrc_clocks_on : (left : ℕ) (b : ExpVrc) → exp_vrc_wait b < left
+    → exp_vrc_clocks (left - (exp_vrc_wait b + 1)) (exp_vrc_cpu_clock (exp_vrc_clocks (exp_vrc_wait b) b))
+        ≡ exp_vrc_clocks left b
+unfolding exp_vrc_clocks
+exp_vrc_clocks_on left b more =
+    let w : ℕ = exp_vrc_wait b in
+    let x : ExpVrc = iterate exp_vrc_cpu_clock w b in
+    iterate_jump exp_vrc_cpu_clock b x (exp_vrc_cpu_clock x) w left refl refl more
+
+-- ============================================================================
+-- All of them
+-- ============================================================================
+
+-- Whether the VRC4 counts.
+abbrev pub exp_vrc_counts : ExpVrc → Bool
+exp_vrc_counts b =
+    elim b.kind [
+        ExpVrcKind.M563 ↦ false
+        | ExpVrcKind.M563One ↦ false
+        | ExpVrcKind.M565 ↦ false
+        | _ ↦ true
+    ]
+
+-- One clock of 565, field by field.
+abbrev own_565 : ExpVrc → ExpVrc
+own_565 b =
+    let ticks = (b.ticks + 1) % 256 in
+    let next = (b.count + 1) % 256 in
+    let first = eqb ticks 64 in
+    record b {
+        ticks = cond b.on (cond (eqb ticks 112) 0 ticks) 0;
+        count = cond b.on (cond first next b.count) b.count;
+        pending = cond b.on (cond (first && eqb next 0) true b.pending) false;
+    }
+
+abbrev pub exp_vrc_own : ExpVrc → ExpVrc
+exp_vrc_own b =
+    elim b.kind [
+        ExpVrcKind.M565 ↦ own_565 b
+        | _ ↦ record b { vrc = cond (exp_vrc_counts b) (vrc24_cpu_clock b.vrc) b.vrc }
+    ]
+
+abbrev pub exp_vrc_apart : (n : ℕ) → ExpVrc → ExpVrc
+exp_vrc_apart n b =
+    elim b.kind [
+        ExpVrcKind.M565 ↦ exp_vrc_clocks n b
+        | _ ↦ record b { vrc = cond (exp_vrc_counts b) (vrc24_clocks n b.vrc) b.vrc }
+    ]
+
+fields_565 : (on : Bool) (b : ExpVrc) (ticks count : ℕ) (line : Bool)
+    → cond on (record b { ticks = ticks; count = count; pending = line }) (record b { ticks = 0; pending = false })
+        ≡ record b { ticks = cond on ticks 0; count = cond on count b.count; pending = cond on line false }
+fields_565 true b ticks count line = refl
+fields_565 false b ticks count line = refl
+
+clock_565_is : (b : ExpVrc) → exp_vrc_clock_565 b ≡ own_565 b
+clock_565_is b =
+    let ticks : ℕ = (b.ticks + 1) % 256 in
+    let next : ℕ = (b.count + 1) % 256 in
+    let first : Bool = eqb ticks 64 in
+    fields_565 b.on b (cond (eqb ticks 112) 0 ticks) (cond first next b.count)
+        (cond (first && eqb next 0) true b.pending)
+
+pub exp_vrc_clock_is : (b : ExpVrc) → exp_vrc_cpu_clock b ≡ exp_vrc_own b
+exp_vrc_clock_is b =
+    elim b.kind as (λ (kind : ExpVrcKind).
+        exp_vrc_cpu_clock (record b { kind = kind }) ≡ exp_vrc_own (record b { kind = kind })) [
+        ExpVrcKind.M565 ↦ clock_565_is (as_565 b)
+        | _ ↦ refl
+    ]
+
+pub exp_vrc_apart_is : (n : ℕ) (b : ExpVrc) → exp_vrc_apart n b ≡ iterate exp_vrc_own n b
+exp_vrc_apart_is n b =
+    elim b.kind as (λ (kind : ExpVrcKind).
+        exp_vrc_apart n (record b { kind = kind }) ≡ iterate exp_vrc_own n (record b { kind = kind })) [
+        ExpVrcKind.M565 ↦
+            exp_vrc_clocks_is n (as_565 b)
+            ∙ ap (λ (f : ExpVrc → ExpVrc). iterate f n (as_565 b)) (λ i x. exp_vrc_clock_is x i)
+        | kind ↦
+            let own : ExpVrc = record b { kind = kind } in
+            let on : Bool = exp_vrc_counts own in
+            iterate_inside (λ (x : Vrc24). record own { vrc = x })
+                (λ (x : Vrc24). cond on (vrc24_cpu_clock x) x)
+                (λ (k : ℕ) (x : Vrc24). cond on (vrc24_clocks k x) x)
+                exp_vrc_own (iterate_gated on vrc24_cpu_clock vrc24_clocks vrc24_clocks_is) (λ _. refl) n b.vrc
+    ]
+
+-- ---- The interrupt line ----
+
+abbrev pub exp_vrc_quiet : ExpVrc → ℕ
+exp_vrc_quiet b =
+    elim b.kind [
+        ExpVrcKind.M565 ↦ exp_vrc_wait b
+        | _ ↦ cond (exp_vrc_counts b) (vrc24_quiet b.vrc) quiet_forever
+    ]
+
+line_vrc : (on pending : Bool) (v : Vrc24) (k : ℕ) → k ≤ cond on (vrc24_quiet v) quiet_forever
+    → (pending || vrc24_irq (cond on (vrc24_clocks k v) v)) ≡ (pending || vrc24_irq v)
+line_vrc true pending v k le = ap (λ (t : Bool). pending || t) (vrc24_quiet_holds v k le)
+line_vrc false pending v k le = refl
+
+pub exp_vrc_quiet_holds : (b : ExpVrc) (k : ℕ) → k ≤ exp_vrc_quiet b
+    → exp_vrc_irq (exp_vrc_apart k b) ≡ exp_vrc_irq b
+exp_vrc_quiet_holds b k le =
+    elim b.kind as (λ (kind : ExpVrcKind).
+        k ≤ exp_vrc_quiet (record b { kind = kind })
+        → exp_vrc_irq (exp_vrc_apart k (record b { kind = kind })) ≡ exp_vrc_irq (record b { kind = kind })) [
+        ExpVrcKind.M565 ↦ λ h. ap exp_vrc_irq (exp_vrc_clocks_pass k (as_565 b) h)
+        | kind ↦ λ h. line_vrc (exp_vrc_counts (record b { kind = kind })) b.pending b.vrc k h
+    ] le
+
+-- ---- The board without its counters ----
+
+abbrev pub exp_vrc_rest : ExpVrc → ExpVrc
+exp_vrc_rest b = record b { vrc = vrc24_rest b.vrc; ticks = 0; count = 0; pending = false }
+
+one_rest : (on : Bool) (v : Vrc24) → vrc24_rest (cond on (vrc24_cpu_clock v) v) ≡ vrc24_rest v
+one_rest true v = grind_qf
+one_rest false v = refl
+
+rest_own : (b : ExpVrc) → exp_vrc_rest (exp_vrc_own b) ≡ exp_vrc_rest b
+rest_own b =
+    elim b.kind as (λ (kind : ExpVrcKind).
+        exp_vrc_rest (exp_vrc_own (record b { kind = kind })) ≡ exp_vrc_rest (record b { kind = kind })) [
+        ExpVrcKind.M565 ↦ refl
+        | kind ↦
+            ap (λ (v : Vrc24). record b { kind = kind; vrc = v; ticks = 0; count = 0; pending = false })
+                (one_rest (exp_vrc_counts (record b { kind = kind })) b.vrc)
+    ]
+
+pub rest_exp_vrc : (n : ℕ) (b : ExpVrc) → exp_vrc_rest (exp_vrc_apart n b) ≡ exp_vrc_rest b
+rest_exp_vrc n b = ap exp_vrc_rest (exp_vrc_apart_is n b) ∙ iterate_same exp_vrc_own exp_vrc_rest rest_own n b
+
+-- ---- The picture chip's accesses ----
+
+pub exp_vrc_own_addressed : (b : ExpVrc) (addr : ℕ)
+    → exp_vrc_ppu_addr (exp_vrc_own b) addr ≡ exp_vrc_own (exp_vrc_ppu_addr b addr)
+exp_vrc_own_addressed b addr =
+    elim b.kind as (λ (kind : ExpVrcKind).
+        exp_vrc_ppu_addr (exp_vrc_own (record b { kind = kind })) addr
+            ≡ exp_vrc_own (exp_vrc_ppu_addr (record b { kind = kind }) addr)) [
+        ExpVrcKind.M565 ↦ refl
+        | _ ↦ refl
+    ]

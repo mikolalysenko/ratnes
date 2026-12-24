@@ -1,0 +1,365 @@
+-- The MMC3's boards of `board/mmc3vram.rt` in many clocks at once. `Mmc3vram.antt` lists the sources.
+--
+-- Only mapper 555 has a counter besides the MMC3's: the timer of a contest, 30 bits in four registers. Until the
+-- lowest is full a clock only counts: `vram_wait` is how many such clocks are next, and `vram_passed` the board
+-- after some of them. The timer has no interrupt; the program asks it.
+
+from Prim.Native.Nat use suc, ℕ, ◌^◌
+from Rattle.cart.specs.Addressing use bank_offset, read_prg_ram
+from Rattle.cart.specs.Boards use mmc3_cpu_clock
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_fixed, iterate_jump, iterate_none, iterate_same, iterate_upto
+from Rattle.cart.specs.ManyCarried use counted_is, counted_on
+from Rattle.cart.specs.ManyCounters use quiet_forever
+from Rattle.cart.specs.Mmc3vram use
+    mmc3vram_clock_timer, mmc3vram_cpu_clock, mmc3vram_cpu_read, mmc3vram_in_low_ram, mmc3vram_is_555,
+    mmc3vram_low_place, mmc3vram_prg_page, mmc3vram_ram_on, mmc3vram_read_low, mmc3vram_reg, mmc3vram_time_up
+from Rattle.cart.types use
+    board-mmc3vram-Mmc3Vram as Mmc3Vram,
+    board-mmc3vram-Mmc3VramKind as Mmc3VramKind
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true, ◌%◌,
+    ◌&&◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌
+from native.Bits use test_bit, test_bit-bit_and, test_bit_def
+from native.List use get_elem?, get_or, get_or-set-ne, get_or-set_same, set, set-get_or, set-set
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- One clock
+-- ============================================================================
+
+pub vram_clocks : (n : ℕ) → Mmc3Vram → Mmc3Vram
+vram_clocks n b = iterate mmc3vram_clock_timer n b
+
+pub vram_clocks_is : (n : ℕ) (b : Mmc3Vram) → vram_clocks n b ≡ iterate mmc3vram_clock_timer n b
+unfolding vram_clocks
+vram_clocks_is n b = refl
+
+pub vram_clocks_none : (b : Mmc3Vram) → vram_clocks 0 b ≡ b
+unfolding vram_clocks
+vram_clocks_none b = iterate_none mmc3vram_clock_timer b
+
+pub vram_clocks_other : (n : ℕ) (b : Mmc3Vram) → mmc3vram_is_555 b ≡ false → vram_clocks n b ≡ b
+unfolding vram_clocks
+vram_clocks_other n b other = iterate_fixed mmc3vram_clock_timer b (if_false _ _ other) n
+
+abbrev timer_555 : (run : Bool) → List ℕ → List ℕ
+timer_555 run r =
+    let first = (get_or r 1 0 + 1) % 256 in
+    let second = cond (eqb first 0) ((get_or r 2 0 + 1) % 256) (get_or r 2 0) in
+    let third = cond (eqb first 0 && eqb second 0) ((get_or r 3 0 + 1) % 256) (get_or r 3 0) in
+    let carry = eqb first 0 && eqb second 0 && eqb third 0 in
+    let fourth = cond carry (bit_and ((get_or r 4 0 + 1) % 256) 63) (get_or r 4 0) in
+    set (set (set (set r 1 (cond run first 0)) 2 (cond run second 0)) 3 (cond run third 0)) 4 (cond run fourth 0)
+
+-- Bit 3 of register 0 lets it run.
+abbrev pub runs_555 : List ℕ → Bool
+runs_555 r = not (eqb (bit_and (get_or r 0 0) 8) 0)
+
+abbrev pub vram_own : Mmc3Vram → Mmc3Vram
+vram_own b = record b { regs = cond (mmc3vram_is_555 b) (timer_555 (runs_555 b.regs) b.regs) b.regs }
+
+fields_555 : (is : Bool) (b : Mmc3Vram) (r : List ℕ)
+    → cond is (record b { regs = r }) b ≡ record b { regs = cond is r b.regs }
+fields_555 true b r = refl
+fields_555 false b r = refl
+
+pub vram_timer_is : (b : Mmc3Vram) → mmc3vram_clock_timer b ≡ vram_own b
+vram_timer_is b = fields_555 (mmc3vram_is_555 b) b (timer_555 (runs_555 b.regs) b.regs)
+
+-- Four places written, and another one.
+other_place : (r : List ℕ) (a b c d i : ℕ) → 1 ≢ i → 2 ≢ i → 3 ≢ i → 4 ≢ i
+    → get_or (set (set (set (set r 1 a) 2 b) 3 c) 4 d) i 0 ≡ get_or r i 0
+other_place r a b c d i first second third fourth =
+    get_or-set-ne (set (set (set r 1 a) 2 b) 3 c) 4 i d 0 fourth
+    ∙ get_or-set-ne (set (set r 1 a) 2 b) 3 i c 0 third
+    ∙ get_or-set-ne (set r 1 a) 2 i b 0 second
+    ∙ get_or-set-ne r 1 i a 0 first
+
+-- The three upper registers written with what they have.
+low_alone : (r : List ℕ) (v : ℕ)
+    → set (set (set (set r 1 v) 2 (get_or r 2 0)) 3 (get_or r 3 0)) 4 (get_or r 4 0) ≡ set r 1 v
+low_alone r v =
+    let u : List ℕ = set r 1 v in
+    let same : (i : ℕ) → 1 ≢ i → set u i (get_or r i 0) ≡ u = λ i other.
+        ap (set u i) (sym (get_or-set-ne r 1 i v 0 other)) ∙ set-get_or u i 0 in
+    ap (λ (l : List ℕ). set (set l 3 (get_or r 3 0)) 4 (get_or r 4 0)) (same 2 (λ e. omega only (e)))
+    ∙ ap (λ (l : List ℕ). set l 4 (get_or r 4 0)) (same 3 (λ e. omega only (e)))
+    ∙ same 4 (λ e. omega only (e))
+
+-- A clock without a carry.
+plain_555 : (r : List ℕ) (run : Bool) → run ≡ true → eqb ((get_or r 1 0 + 1) % 256) 0 ≡ false
+    → timer_555 run r ≡ set r 1 ((get_or r 1 0 + 1) % 256)
+plain_555 r run on some =
+    let first : ℕ = (get_or r 1 0 + 1) % 256 in
+    let up_2 : ℕ = (get_or r 2 0 + 1) % 256 in
+    let up_3 : ℕ = (get_or r 3 0 + 1) % 256 in
+    let up_4 : ℕ = bit_and ((get_or r 4 0 + 1) % 256) 63 in
+    let by : (run carry : Bool) → List ℕ = λ (run carry : Bool).
+        let second : ℕ = cond carry up_2 (get_or r 2 0) in
+        let third : ℕ = cond (carry && eqb second 0) up_3 (get_or r 3 0) in
+        let fourth : ℕ = cond (carry && eqb second 0 && eqb third 0) up_4 (get_or r 4 0) in
+        set (set (set (set r 1 (cond run first 0)) 2 (cond run second 0)) 3 (cond run third 0)) 4
+            (cond run fourth 0) in
+    (λ i. by (on i) (some i)) ∙ low_alone r first
+
+-- ============================================================================
+-- Clocks that only count
+-- ============================================================================
+
+next_555 : (b : Mmc3Vram) → mmc3vram_is_555 b ≡ true → runs_555 b.regs ≡ true → 1 < length b.regs → (k : ℕ)
+    → suc k ≤ 255 - mmc3vram_reg b 1
+    → record b { regs = set b.regs 1 (counted_on 256 (suc k) (mmc3vram_reg b 1)) }
+        ≡ mmc3vram_clock_timer (record b { regs = set b.regs 1 (counted_on 256 k (mmc3vram_reg b 1)) })
+next_555 b is on long k le =
+    let r : List ℕ = b.regs in
+    let p : ℕ = mmc3vram_reg b 1 in
+    let d : ℕ = counted_on 256 k p in
+    let q : List ℕ = set r 1 d in
+    let at : List ℕ → Mmc3Vram = λ (l : List ℕ). record b { regs = l } in
+    let low : ℕ = (get_or q 1 0 + 1) % 256 in
+    let apart : 1 ≢ 0 = λ e. omega only (e) in
+    let runs : runs_555 q ≡ true =
+        ap (λ (v : ℕ). not (eqb (bit_and v 8) 0)) (get_or-set-ne r 1 0 d 0 apart) ∙ on in
+    let under : p + suc k < 256 = omega only (le) in
+    let below : p + k < 256 = omega only (le) in
+    let held : get_or q 1 0 ≡ p + k = get_or-set_same r 1 d 0 long ∙ counted_is 256 k p below in
+    let same : p + suc k ≡ low = omega only (held, le) in
+    let more : 0 < low = omega only (same) in
+    let some : eqb low 0 ≡ false = grind only (more) in
+    ap (λ (v : ℕ). at (set r 1 v)) (counted_is 256 (suc k) p under ∙ same)
+    ∙ sym (ap at (plain_555 q (runs_555 q) runs some ∙ set-set r 1 d low))
+    ∙ sym (if_true (at (timer_555 (runs_555 q) q)) (at q) is)
+
+-- One that doesn't run is 0 after a clock, and stays so.
+abbrev pub blank_timer : List ℕ → Bool
+blank_timer r =
+    eqb (get_or r 1 0) 0 && eqb (get_or r 2 0) 0 && eqb (get_or r 3 0) 0 && eqb (get_or r 4 0) 0
+
+stands_555 : (r : List ℕ) (run : Bool) → run ≡ false → blank_timer r ≡ true → timer_555 run r ≡ r
+stands_555 r run off zero =
+    let put : (run : Bool) → List ℕ = λ (run : Bool). timer_555 run r in
+    let same : (l : List ℕ) (i : ℕ) → get_or l i 0 ≡ 0 → set l i 0 ≡ l = λ l i is.
+        ap (set l i) (sym is) ∙ set-get_or l i 0 in
+    let first : get_or r 1 0 ≡ 0 = grind only (zero) in
+    let second : get_or r 2 0 ≡ 0 = grind only (zero) in
+    let third : get_or r 3 0 ≡ 0 = grind only (zero) in
+    let fourth : get_or r 4 0 ≡ 0 = grind only (zero) in
+    ap put off
+    ∙ ap (λ (l : List ℕ). set (set (set l 2 0) 3 0) 4 0) (same r 1 first)
+    ∙ ap (λ (l : List ℕ). set (set l 3 0) 4 0) (same r 2 second)
+    ∙ ap (λ (l : List ℕ). set l 4 0) (same r 3 third)
+    ∙ same r 4 fourth
+
+-- Until the lowest register is full. The code has all eight.
+abbrev pub vram_wait : Mmc3Vram → ℕ
+vram_wait b =
+    cond (mmc3vram_is_555 b)
+        (cond (runs_555 b.regs)
+            (cond (ltb 1 (length b.regs)) (255 - mmc3vram_reg b 1) 0)
+            (cond (blank_timer b.regs) quiet_forever 0))
+        quiet_forever
+
+abbrev pub vram_passed : (n : ℕ) → Mmc3Vram → Mmc3Vram
+vram_passed n b = record b {
+    regs = cond (mmc3vram_is_555 b && runs_555 b.regs) (set b.regs 1 (counted_on 256 n (mmc3vram_reg b 1))) b.regs;
+}
+
+-- A timer that runs.
+running : (n : ℕ) (b : Mmc3Vram) → mmc3vram_is_555 b ≡ true → runs_555 b.regs ≡ true
+    → n ≤ cond (ltb 1 (length b.regs)) (255 - mmc3vram_reg b 1) 0
+    → iterate mmc3vram_clock_timer n b
+        ≡ record b { regs = set b.regs 1 (counted_on 256 n (mmc3vram_reg b 1)) }
+running n b is on le =
+    let r : List ℕ = b.regs in
+    let p : ℕ = mmc3vram_reg b 1 in
+    let after : ℕ → Mmc3Vram = λ (k : ℕ). record b { regs = set r 1 (counted_on 256 k p) } in
+    let start : after 0 ≡ b = ap (λ (l : List ℕ). record b { regs = l }) (set-get_or r 1 0) in
+    elim (either (ltb 1 (length r))) [
+        inl long ↦
+            let fits : 1 < length r = grind only (long) in
+            let few : n ≤ 255 - p = rw (if_true (255 - p) 0 long) at le in
+            sym (iterate_upto mmc3vram_clock_timer after b (255 - p) start (next_555 b is on fits) n few)
+        | inr short ↦
+            let none : n ≤ 0 = rw (if_false (255 - p) 0 short) at le in
+            sym (iterate_upto mmc3vram_clock_timer after b 0 start (λ k h. absurd (omega only (h))) n none)
+    ]
+
+-- One that stands, or will after a clock.
+standing : (n : ℕ) (b : Mmc3Vram) → mmc3vram_is_555 b ≡ true → runs_555 b.regs ≡ false
+    → n ≤ cond (blank_timer b.regs) quiet_forever 0
+    → iterate mmc3vram_clock_timer n b ≡ b
+standing n b is off le =
+    let r : List ℕ = b.regs in
+    elim (either (blank_timer r)) [
+        inl zero ↦
+            let stands : mmc3vram_clock_timer b ≡ b =
+                if_true _ _ is
+                ∙ ap (λ (l : List ℕ). record b { regs = l }) (stands_555 r (runs_555 r) off zero) in
+            iterate_fixed mmc3vram_clock_timer b stands n
+        | inr wild ↦
+            let none : n ≤ 0 = rw (if_false quiet_forever 0 wild) at le in
+            let zeroth : n ≡ 0 = omega only (none) in
+            ap (λ (k : ℕ). iterate mmc3vram_clock_timer k b) zeroth ∙ iterate_none mmc3vram_clock_timer b
+    ]
+
+pub vram_clocks_pass : (n : ℕ) (b : Mmc3Vram) → n ≤ vram_wait b → vram_clocks n b ≡ vram_passed n b
+unfolding vram_clocks
+vram_clocks_pass n b le =
+    let r : List ℕ = b.regs in
+    let p : ℕ = mmc3vram_reg b 1 in
+    let full : ℕ = cond (ltb 1 (length r)) (255 - p) 0 in
+    let idle : ℕ = cond (blank_timer r) quiet_forever 0 in
+    let moved : List ℕ = set r 1 (counted_on 256 n p) in
+    let at : (is on : Bool) → Mmc3Vram = λ (is on : Bool). record b { regs = cond (is && on) moved r } in
+    elim (either (mmc3vram_is_555 b)) [
+        inr other ↦
+            iterate_fixed mmc3vram_clock_timer b (if_false _ _ other) n
+            ∙ sym (ap (λ (t : Bool). at t (runs_555 r)) other)
+        | inl is ↦
+            let some : n ≤ cond (runs_555 r) full idle =
+                rw (if_true (cond (runs_555 r) full idle) quiet_forever is) at le in
+            elim (either (runs_555 r)) [
+                inl on ↦ running n b is on (rw (if_true full idle on) at some) ∙ sym (λ i. at (is i) (on i))
+                | inr off ↦
+                    standing n b is off (rw (if_false full idle off) at some) ∙ sym (λ i. at (is i) (off i))
+            ]
+    ]
+
+pub vram_clocks_on : (left : ℕ) (b : Mmc3Vram) → vram_wait b < left
+    → vram_clocks (left - (vram_wait b + 1)) (mmc3vram_clock_timer (vram_clocks (vram_wait b) b))
+        ≡ vram_clocks left b
+unfolding vram_clocks
+vram_clocks_on left b more =
+    let w : ℕ = vram_wait b in
+    let x : Mmc3Vram = iterate mmc3vram_clock_timer w b in
+    iterate_jump mmc3vram_clock_timer b x (mmc3vram_clock_timer x) w left refl refl more
+
+-- Many clocks, by the single ones above.
+pub vram_apart_is : (n : ℕ) (b : Mmc3Vram) → vram_clocks n b ≡ iterate vram_own n b
+vram_apart_is n b =
+    vram_clocks_is n b ∙ ap (λ (f : Mmc3Vram → Mmc3Vram). iterate f n b) (λ i x. vram_timer_is x i)
+
+-- The board's clock is this one and the MMC3's.
+pub vram_clock_is : (b : Mmc3Vram) → mmc3vram_cpu_clock b ≡ record (vram_own b) { mmc3 = mmc3_cpu_clock b.mmc3 }
+vram_clock_is b = ap (λ (x : Mmc3Vram). record x { mmc3 = mmc3_cpu_clock b.mmc3 }) (vram_timer_is b)
+
+-- ============================================================================
+-- The board without the timer
+-- ============================================================================
+
+-- What the program from $6000 on and the picture chip read of the registers.
+abbrev blank_555 : List ℕ → List ℕ
+blank_555 r = [ get_or r 0 0, 0, 0, 0, 0, get_or r 5 0 ]
+
+abbrev pub vram_rest : Mmc3Vram → Mmc3Vram
+vram_rest b = record b { regs = cond (mmc3vram_is_555 b) (blank_555 b.regs) b.regs }
+
+blank_by : (is : Bool) (r t : List ℕ) → blank_555 t ≡ blank_555 r
+    → cond is (blank_555 (cond is t r)) (cond is t r) ≡ cond is (blank_555 r) r
+blank_by true r t same = same
+blank_by false r t same = refl
+
+rest_own_555 : (b : Mmc3Vram) → vram_rest (mmc3vram_clock_timer b) ≡ vram_rest b
+rest_own_555 b =
+    let r : List ℕ = b.regs in
+    let run : Bool = runs_555 r in
+    let first : ℕ = (get_or r 1 0 + 1) % 256 in
+    let second : ℕ = cond (eqb first 0) ((get_or r 2 0 + 1) % 256) (get_or r 2 0) in
+    let third : ℕ = cond (eqb first 0 && eqb second 0) ((get_or r 3 0 + 1) % 256) (get_or r 3 0) in
+    let carry : Bool = eqb first 0 && eqb second 0 && eqb third 0 in
+    let fourth : ℕ = cond carry (bit_and ((get_or r 4 0 + 1) % 256) 63) (get_or r 4 0) in
+    let kept : (i : ℕ) → 1 ≢ i → 2 ≢ i → 3 ≢ i → 4 ≢ i → get_or (timer_555 run r) i 0 ≡ get_or r i 0 =
+        other_place r (cond run first 0) (cond run second 0) (cond run third 0) (cond run fourth 0) in
+    let zeroth = kept 0 (λ e. omega only (e)) (λ e. omega only (e)) (λ e. omega only (e)) (λ e. omega only (e)) in
+    let fifth = kept 5 (λ e. omega only (e)) (λ e. omega only (e)) (λ e. omega only (e)) (λ e. omega only (e)) in
+    ap vram_rest (vram_timer_is b)
+    ∙ ap (λ (l : List ℕ). record b { regs = l })
+        (blank_by (mmc3vram_is_555 b) r (timer_555 run r) (λ i. [ zeroth i, 0, 0, 0, 0, fifth i ]))
+
+pub rest_vram : (n : ℕ) (b : Mmc3Vram) → vram_rest (vram_clocks n b) ≡ vram_rest b
+unfolding vram_clocks
+rest_vram n b = iterate_same mmc3vram_clock_timer vram_rest rest_own_555 n b
+
+abbrev pub as_555 : Mmc3Vram → Mmc3Vram
+as_555 b = record b { kind = Mmc3VramKind.M555 }
+
+-- What doesn't look at the timer: to say so it is enough to have said it for 555.
+pub blind_vram : {X : Type 0} (g : Mmc3Vram → X)
+    → ((b : Mmc3Vram) → g (as_555 b) ≡ g (vram_rest (as_555 b)))
+    → (b : Mmc3Vram) → g b ≡ g (vram_rest b)
+blind_vram g looks b =
+    elim b.kind as (λ (kind : Mmc3VramKind).
+        g (record b { kind = kind }) ≡ g (vram_rest (record b { kind = kind }))) [
+        Mmc3VramKind.M555 ↦ looks b
+        | _ ↦ refl
+    ]
+
+-- The timer's port is at $5800-$5BFF.
+no_port : (addr : ℕ) → 24576 ≤ addr → addr < 32768 → eqb (bit_and addr 64512) 22528 ≡ false
+no_port addr high low =
+    elim (either (eqb (bit_and addr 64512) 22528)) [
+        inr other ↦ other
+        | inl same ↦
+            let is : bit_and addr 64512 ≡ 22528 = grind only (same) in
+            let bit : addr / 2 ^ 13 % 2 ≡ 1 = omega only (high, low) in
+            let on : test_bit addr 13 ≡ true = test_bit_def addr 13 ∙ ap (λ (v : ℕ). eqb v 1) bit in
+            let mask : test_bit 64512 13 ≡ true = test_bit_def 64512 13 in
+            let both : test_bit (bit_and addr 64512) 13 ≡ true =
+                test_bit-bit_and addr 64512 13 ∙ (λ i. on i && mask i) in
+            let port : test_bit 22528 13 ≡ false = test_bit_def 22528 13 in
+            let clash : false ≡ true = sym port ∙ sym (ap (λ (v : ℕ). test_bit v 13) is) ∙ both in
+            cc only (clash)
+    ]
+
+-- `mmc3vram_cpu_read` from $6000 on.
+abbrev high_read : Mmc3Vram → (prg ram : List ℕ) → (addr : ℕ) → Option ℕ
+high_read b prg ram addr =
+    let low = cond (mmc3vram_in_low_ram b addr) (read_prg_ram ram (mmc3vram_low_place addr)) None in
+    cond (leb 32768 addr)
+        (cond (eqb (length prg) 0)
+            None
+            (get_elem? prg
+                (bank_offset (length prg) 8192 (mmc3vram_prg_page b (bit_and (addr / 8192) 3)) addr)))
+        (cond (leb 24576 addr && mmc3vram_ram_on b) (read_prg_ram ram addr) low)
+
+and_false : (is : Bool) → (is && false) ≡ false
+and_false true = refl
+and_false false = refl
+
+high_is : (b : Mmc3Vram) (prg ram : List ℕ) (addr : ℕ) → 24576 ≤ addr
+    → mmc3vram_cpu_read b prg ram addr ≡ high_read b prg ram addr
+high_is b prg ram addr high =
+    let rom : Option ℕ =
+        cond (eqb (length prg) 0) None
+            (get_elem? prg
+                (bank_offset (length prg) 8192 (mmc3vram_prg_page b (bit_and (addr / 8192) 3)) addr)) in
+    let held : Option ℕ = read_prg_ram ram addr in
+    let on : Bool = leb 24576 addr && mmc3vram_ram_on b in
+    let own : Option ℕ = mmc3vram_read_low b ram addr in
+    let low : Option ℕ = read_prg_ram ram (mmc3vram_low_place addr) in
+    let open_bus : ℕ = bit_and (addr / 256 % 256) 124 in
+    let port : Option ℕ = cond (mmc3vram_time_up b) (Some (bit_or open_bus 128)) (Some open_bus) in
+    let quiet : Option ℕ = cond (mmc3vram_in_low_ram b addr) low None in
+    elim (either (leb 32768 addr)) [
+        inl above ↦ if_true rom (cond on held own) above ∙ sym (if_true rom (cond on held quiet) above)
+        | inr below ↦
+            let under : addr < 32768 = grind only (below) in
+            let shut : (mmc3vram_is_555 b && eqb (bit_and addr 64512) 22528) ≡ false =
+                ap (λ (t : Bool). mmc3vram_is_555 b && t) (no_port addr high under)
+                ∙ and_false (mmc3vram_is_555 b) in
+            ap (λ (t : Bool). cond (leb 32768 addr) rom
+                (cond on held (cond (mmc3vram_in_low_ram b addr) low (cond t port None)))) shut
+    ]
+
+pub vram_clocks_read : (n : ℕ) (b : Mmc3Vram) (prg ram : List ℕ) (addr : ℕ) → 24576 ≤ addr
+    → mmc3vram_cpu_read (vram_clocks n b) prg ram addr ≡ mmc3vram_cpu_read b prg ram addr
+vram_clocks_read n b prg ram addr high =
+    let seen : (x : Mmc3Vram) → high_read x prg ram addr ≡ high_read (vram_rest x) prg ram addr =
+        blind_vram (λ (x : Mmc3Vram). high_read x prg ram addr) (λ _. refl) in
+    high_is (vram_clocks n b) prg ram addr high
+    ∙ seen (vram_clocks n b)
+    ∙ ap (λ (x : Mmc3Vram). high_read x prg ram addr) (rest_vram n b)
+    ∙ sym (seen b)
+    ∙ sym (high_is b prg ram addr high)

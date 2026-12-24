@@ -1,0 +1,213 @@
+//! Counters that carry into a register of the board, in many cycles at once: those of mappers 222, 273 and 308, of
+//! 369 and of 555. And that of 565, which looks at one cycle of each 112.
+//!
+//! Between two carries a cycle only counts, and `…_wait` says how many such cycles are next. They are taken
+//! together, and after them one as the board has it. What that does, with its sources, is in the boards' own files.
+//! `specs/ManyCarried.antt`, `ManyMmc3clone.antt`, `ManyMmc3vram.antt` and `ManyExpVrc.antt` have why this comes to
+//! the same.
+#![dialect(Rust)]
+
+use crate::board::exp_vrc::{ExpVrc, ExpVrcKind};
+use crate::board::mmc3clone::{Mmc3Clone, Mmc3CloneKind};
+use crate::board::mmc3vram::Mmc3Vram;
+use crate::board::vrcclone::{VrcClone, VrcCloneKind};
+use crate::many::FOREVER;
+
+/// `n` more on `count`, which goes round at `round`. A count above that, which only a save state can have, stays
+/// what it is until the first of them.
+fn counted_on(round: u16, n: u32, count: u16) -> u16
+    requires { 0 < round }
+    ensures sem { result ≡ specs.counted_on round n count }
+{
+    if n == 0 { count } else { ((count as u64 + n as u64) % round as u64) as u16 }
+}
+
+// ---- 222, 273 and 308 ----
+
+/// The register gets its step in the middle of the count's way, and the line can move there and at the end.
+pub fn vrcclone_wait(b: &VrcClone) -> u32
+    ensures sem { result ≡ specs.vrcclone_wait b.now }
+{
+    let count = b.count as u32;
+    match b.kind {
+        VrcCloneKind::M308 => {
+            if b.byte(1) == 0 { FOREVER } else if count < 4096 { 2047 - count % 2048 } else { 0 }
+        }
+        VrcCloneKind::M273 => {
+            if b.byte(1) == 0 { FOREVER } else if count < 256 { 127 - count % 128 } else { 0 }
+        }
+        VrcCloneKind::M222 => if (b.count & 0x0200) == 0 { (191 - count % 128) % 128 } else { FOREVER },
+        _ => 0,
+    }
+}
+
+fn vrcclone_pass(b: &mut VrcClone, n: u32)
+    ensures sem { b.new ≡ specs.vrcclone_passed n b.old }
+{
+    match b.kind {
+        VrcCloneKind::M308 => {
+            if b.byte(1) != 0 {
+                b.count = counted_on(4096, n, b.count);
+            }
+        }
+        VrcCloneKind::M273 => {
+            if b.byte(1) != 0 {
+                b.count = counted_on(256, n, b.count);
+            }
+        }
+        VrcCloneKind::M222 => {
+            if (b.count & 0x0200) == 0 {
+                b.count = counted_on(128, n, b.count);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn vrcclone(b: &mut VrcClone, n: u32)
+    ensures sem { b.new ≡ specs.vrcclone_clocks n b.old }
+{
+    let mut left = n;
+    while left > 0 {
+        let wait = vrcclone_wait(b);
+        if left <= wait {
+            vrcclone_pass(b, left);
+            return;
+        }
+        vrcclone_pass(b, wait);
+        b.cpu_clock();
+        left -= wait + 1;
+    }
+}
+
+// ---- 369: thirteen bits, eight of them in one register ----
+
+pub fn clone_wait(b: &Mmc3Clone) -> u32
+    ensures sem { result ≡ specs.clone_wait b.now }
+{
+    match b.kind {
+        Mmc3CloneKind::M369 => if b.byte(3) == 0 { FOREVER } else { 255 - b.byte(1) as u32 },
+        _ => FOREVER,
+    }
+}
+
+fn clone_pass(b: &mut Mmc3Clone, n: u32)
+    ensures sem { b.new ≡ specs.clone_passed n b.old }
+{
+    match b.kind {
+        Mmc3CloneKind::M369 => {
+            if b.byte(3) != 0 {
+                b.regs[1] = counted_on(256, n, b.byte(1) as u16) as u8;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The counter alone: the MMC3 beside it has its clocks in `many::beside`.
+pub fn mmc3clone(b: &mut Mmc3Clone, n: u32)
+    ensures sem { b.new ≡ specs.clone_clocks n b.old }
+{
+    let mut left = n;
+    while left > 0 {
+        let wait = clone_wait(b);
+        if left <= wait {
+            clone_pass(b, left);
+            return;
+        }
+        clone_pass(b, wait);
+        b.count_40();
+        left -= wait + 1;
+    }
+}
+
+// ---- 555: thirty bits, eight of them in the lowest register ----
+
+/// A timer that doesn't run is 0 after a cycle.
+fn vram_wait(b: &Mmc3Vram) -> u32
+    ensures sem { result ≡ specs.vram_wait b.now }
+{
+    if !b.is_555() {
+        FOREVER
+    } else if (b.byte(0) & 0x08) != 0 {
+        255 - b.byte(1) as u32
+    } else if b.byte(1) == 0 && b.byte(2) == 0 && b.byte(3) == 0 && b.byte(4) == 0 {
+        FOREVER
+    } else {
+        0
+    }
+}
+
+fn vram_pass(b: &mut Mmc3Vram, n: u32)
+    ensures sem { b.new ≡ specs.vram_passed n b.old }
+{
+    if b.is_555() && (b.byte(0) & 0x08) != 0 {
+        b.regs[1] = counted_on(256, n, b.byte(1) as u16) as u8;
+    }
+}
+
+/// The timer alone, too.
+pub fn mmc3vram(b: &mut Mmc3Vram, n: u32)
+    ensures sem { b.new ≡ specs.vram_clocks n b.old }
+{
+    let mut left = n;
+    while left > 0 {
+        let wait = vram_wait(b);
+        if left <= wait {
+            vram_pass(b, left);
+            return;
+        }
+        vram_pass(b, wait);
+        b.clock_timer();
+        left -= wait + 1;
+    }
+}
+
+// ---- 565: a count in the 64th cycle of each 112 ----
+
+/// A counter that is off takes its line away in the next cycle.
+pub fn exp_vrc_wait(b: &ExpVrc) -> u32
+    ensures sem { result ≡ specs.exp_vrc_wait b.now }
+{
+    match b.kind {
+        ExpVrcKind::M565 => {
+            if b.on {
+                if b.ticks < 112 { (175 - b.ticks as u32) % 112 } else { 0 }
+            } else if b.ticks == 0 && !b.pending {
+                FOREVER
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn exp_vrc_pass(b: &mut ExpVrc, n: u32)
+    ensures sem { b.new ≡ specs.exp_vrc_passed n b.old }
+{
+    match b.kind {
+        ExpVrcKind::M565 => {
+            if b.on && b.ticks < 112 {
+                b.ticks = ((b.ticks as u64 + n as u64) % 112) as u8;
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn exp_vrc(b: &mut ExpVrc, n: u32)
+    ensures sem { b.new ≡ specs.exp_vrc_clocks n b.old }
+{
+    let mut left = n;
+    while left > 0 {
+        let wait = exp_vrc_wait(b);
+        if left <= wait {
+            exp_vrc_pass(b, left);
+            return;
+        }
+        exp_vrc_pass(b, wait);
+        b.cpu_clock();
+        left -= wait + 1;
+    }
+}
