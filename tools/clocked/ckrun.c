@@ -1,11 +1,14 @@
 /*
  * ckrun: replays a file of controller inputs on the machine of clocked.c.
  *
- *   ckrun ROM PADS [--dot-offset N] [--get-first 0|1] [--trace OUT] [--compare TRACE] [--save FRAME FILE] [--show N] [--ram-code] [--unofficial]
+ *   ckrun ROM PADS [--dot-offset N] [--get-first 0|1] [--trace OUT] [--compare TRACE] [--save FRAME FILE] [--show N] [--ram-code]
+ *         [--unofficial] [--watch LO-HI] [--reach B:AAAA[,B:AAAA]..]
  *
  * PADS has one line a frame, "p1 p2" in hex, A in bit 0 to Right in bit 7. A trace has 2,048 bytes of
  * RAM a frame, as `ratnes` has them at the start of each vertical blank (tools/compare/run.py).
  * With --ram-code the program may run code in RAM, with --unofficial also opcodes outside the official 151. With --compare it ends with status 1 at the first frame that differs, and says where.
+ * --watch prints every write that changes a byte of this part of RAM: frame, bank and address of the instruction, address, old and new
+ * value. --reach prints the first frame in which the instruction at each of these places is run.
  */
 #include "clocked.h"
 
@@ -14,10 +17,28 @@
 #include <string.h>
 #include <time.h>
 
+#define PLACES 32
+
 static CkRom rom;
+static uint32_t ran[CK_MAX_PRG];
+static long frame;
+
+static void changed(void *user, const CkState *s, uint16_t pc, uint16_t addr, uint8_t old, uint8_t val) {
+    (void)user;
+    if (old != val) printf("frame %ld %X:%04X %04X %02X>%02X\n", frame, s->bank, pc, addr, old, val);
+}
+
+/* The offset in PRG ROM of B:AAAA. Banks have the size that the board switches; its fixed part is written as the last bank. */
+static long offset(const CkRom *r, unsigned bank, unsigned addr) {
+    uint32_t size = r->mapper == 2 ? 0x4000u : 0x8000u;
+    if (r->mapper == 0) return addr < 0x8000u ? -1 : (long)((addr - 0x8000u) % r->prg_len);
+    return addr < 0x8000u || (bank + 1u) * size > r->prg_len ? -1 : (long)(bank * size + (addr & (size - 1u)));
+}
 
 int main(int argc, char **argv) {
-    const char *trace = 0, *compare = 0, *save = 0;
+    const char *trace = 0, *compare = 0, *save = 0, *reach = 0;
+    struct { unsigned bank, addr; long at; } place[PLACES];
+    int places = 0;
     long save_at = -1, show = 12;
     CkPhase phase = {0, 0};
     CkRun run = {0};
@@ -31,21 +52,38 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--show") && more) show = atol(argv[++i]);
         else if (!strcmp(argv[i], "--ram-code")) run.allow_ram_code = 1;
         else if (!strcmp(argv[i], "--unofficial")) run.unofficial = 1;
+        else if (!strcmp(argv[i], "--reach") && more) reach = argv[++i];
+        else if (!strcmp(argv[i], "--watch") && more) {
+            unsigned lo, hi;
+            if (sscanf(argv[++i], "%x-%x", &lo, &hi) != 2 || lo > hi || hi >= CK_RAM) { fprintf(stderr, "bad range\n"); return 2; }
+            run.watch = changed, run.watch_lo = (uint16_t)lo, run.watch_hi = (uint16_t)hi;
+        }
         else if (!strcmp(argv[i], "--save") && more > 1) { save_at = atol(argv[++i]); save = argv[++i]; }
         else { fprintf(stderr, "bad option %s\n", argv[i]); return 2; }
     }
     char err[200];
     if (ck_load(argv[1], &rom, err, sizeof err)) { fprintf(stderr, "%s\n", err); return 2; }
+    for (const char *p = reach; p && *p; p += strcspn(p, ","), p += *p == ',') {
+        if (places == PLACES || sscanf(p, "%x:%x", &place[places].bank, &place[places].addr) != 2
+            || (place[places].at = offset(&rom, place[places].bank, place[places].addr)) < 0) { fprintf(stderr, "bad place\n"); return 2; }
+        places++;
+    }
+    if (places) run.exec = ran;
     FILE *pads = fopen(argv[2], "r"), *out = trace ? fopen(trace, "wb") : 0, *ref = compare ? fopen(compare, "rb") : 0;
     if (!pads || (trace && !out) || (compare && !ref)) { fprintf(stderr, "cannot open a file\n"); return 2; }
     static CkState s;
     unsigned p1, p2;
-    long frame = 0, same = 0;
+    long same = 0;
     int bad = 0;
     clock_t began = clock();
     while (!bad && fscanf(pads, "%x %x", &p1, &p2) == 2) {
         CkError e = frame ? ck_frame(&rom, &run, &s, (uint8_t)p1, (uint8_t)p2) : ck_init(&rom, &run, &s, phase, 0);
         if (e) { printf("frame %ld: %s at %04X (%04X)\n", frame, ck_error(e), run.err_pc, run.err_addr); return 3; }
+        for (int i = 0; i < places; i++) {
+            if (place[i].at < 0 || !ran[place[i].at]) continue;
+            printf("frame %ld runs %X:%04X\n", frame, place[i].bank, place[i].addr);
+            place[i].at = -1;
+        }
         uint8_t now[CK_RAM], want[CK_RAM];
         ck_sample(&run, &s, now);
         if (out) fwrite(now, 1, CK_RAM, out);

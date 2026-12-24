@@ -174,13 +174,24 @@ the dot that an odd frame skips, takes an NMI after the instruction whose poll s
 processor for sprite DMA and for the sample channel, with the controller bits that this can swallow.
 There is no picture and no sound in it. It is untrusted, like `tools/banked`.
 
+A game with a split screen may wait for sprite 0 instead of counting, and then the length of a frame
+depends on the picture. For such games on [AxROM](https://www.nesdev.org/wiki/AxROM), 32 KB banks with
+character RAM, the tool is built with `-DCK_PICTURE`. It then keeps video memory and follows the
+picture chip's address down to the last line of sprite 0. What it doesn't know it refuses: a program
+that uses video memory further down the picture stops with an error instead of a guess.
+
+Two options of `ckrun` answer the questions that come up first with an unknown game. `--watch LO-HI`
+prints each instruction that changes a part of RAM, and `--reach BANK:ADDR` the first frame in which a
+place of the program is run.
+
 | Input | Frames compared | Different |
 |---|---|---|
 | Contra without input, and random input for one and for two players | 25,000 | 0 |
 | 162 programs made by `tests/test_clocked.py`, over all six power-on clock phases | 64,800 | 0 |
+| 12 AxROM programs of the same test, with sprite 0 and code in RAM, over all six phases | 4,800 | 0 |
 
 Compared are all 2,048 bytes of RAM at the start of every vertical blank, with those of `ratnes`. The
-suite repeats twelve of the 162 programs. The tool runs about 40,000 Contra frames a second on one
+suite repeats twelve of the 162 programs, and the twelve for AxROM. The tool runs about 40,000 Contra frames a second on one
 core of an M-series Mac, because it does the waiting loop in one go.
 
 There is no bound for this game yet, proved or not. Open are the things that are open for Zelda, a

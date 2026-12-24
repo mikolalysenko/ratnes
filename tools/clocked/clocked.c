@@ -613,6 +613,7 @@ static int run(Ctx *c) {
             code = 0;
         }
         if (!code || (pc & 0x3FFFu) > 0x3FFDu) {
+            if (r->exec_ram && !code) r->exec_ram[pc & 0x7FFu]++;
             for (uint32_t i = 0; i < 3; i++) ramcode[i] = rd(c, (uint16_t)(pc + i), cyc);
             code = ramcode;
         }
@@ -723,7 +724,7 @@ static int run(Ctx *c) {
             case 0x1A: case 0x3A: case 0x5A: case 0x7A: case 0xDA: case 0xFA: pc++; break;
             default: c->err = CK_BAD_OPCODE; r->err_pc = at; r->err_addr = op; break;
         }
-        if (c->err) break;
+        if (c->err) { r->err_pc = at; break; }
         if (cyc > ask) {
             uint64_t from = 0;
             uint32_t len = (uint32_t)(cyc - start), more = 0;

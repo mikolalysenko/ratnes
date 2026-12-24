@@ -239,7 +239,7 @@ class ClockedTests(unittest.TestCase):
         res = subprocess.run([self.tool, rom, pads, "--dot-offset", str(dot), "--get-first", str(get), "--compare", trace, *more], capture_output=True, text=True, timeout=120)
         self.assertEqual(res.returncode, 0, "seed %d, dot offset %d, get first %d: %s" % (seed, dot, get, res.stdout + res.stderr))
         self.assertIn("%d frames equal" % FRAMES, res.stdout)
-        self.last = want[-2048:]
+        self.last, self.want, self.out = want[-2048:], want, res.stdout
         return self.last[0x50], sum(self.last[0x60:0x64])
 
     def test_equal_to_ratnes_in_every_frame(self):
@@ -249,6 +249,25 @@ class ClockedTests(unittest.TestCase):
             nested, switched = nested + a, switched + b
         self.assertGreater(nested, 0)      # the games did what they are here for
         self.assertGreater(switched, 0)
+
+    def test_reports_who_writes_and_what_runs(self):
+        self.compare(3, 0, 0, split_game, ["--ram-code", "--watch", "1A-1A", "--reach", "0:C000,1:8000,3:FFF0"])
+        lines = [l.split() for l in self.out.splitlines()]
+        now, changes = 0, {}
+        for l in lines:
+            if len(l) == 5 and l[3] == "001A":      # frame N B:AAAA 001A old>new
+                old, new = (int(x, 16) for x in l[4].split(">"))
+                self.assertEqual(old, now)
+                changes[int(l[1])] = now = new
+        now = 0
+        for f in range(FRAMES):
+            now = changes.get(f, now)
+            self.assertEqual(self.want[f * 2048 + 0x1A], now, "frame %d" % f)
+        self.assertGreater(len(changes), FRAMES // 2)
+        runs = {l[3]: int(l[1]) for l in lines if len(l) == 4 and l[2] == "runs"}
+        self.assertEqual(runs["0:C000"], 0)
+        self.assertIn("1:8000", runs)
+        self.assertNotIn("3:FFF0", runs)            # there is no code
 
     def test_axrom_with_sprite_0_and_code_in_ram(self):
         hits = misses = switched = 0

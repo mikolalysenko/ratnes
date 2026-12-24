@@ -107,6 +107,7 @@ typedef struct {
     uint8_t allow_ram_code;
     uint8_t unofficial;      /* run the unofficial opcodes too, but for the few that no two consoles agree on */
     uint32_t *exec;          /* [CK_MAX_PRG] times the instruction at this place was run */
+    uint32_t *exec_ram;      /* [CK_RAM] the same for code in RAM */
     void (*watch)(void *user, const CkState *s, uint16_t pc, uint16_t addr, uint8_t old, uint8_t val);
     void *user;
     uint16_t watch_lo, watch_hi; /* RAM addresses for which `watch` is called on a write */
