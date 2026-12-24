@@ -229,10 +229,15 @@ CPU cycles. `Cart::cpu_clock` stays the reference, and nothing in the emulator c
   (`cart_quiet_holds`).
 - [`ManyReads`](../crates/cart/specs/ManyReads.antt) proves that clocks change nothing that the CPU
   reads from $6000 up and nothing that the picture chip reads.
+- `many::apart`, `many::sound` and `many::beside` are the clock in three parts, which may be done at
+  different times: the board's own counters, its sound chip, and what goes with the picture chip's
+  accesses. [`ManyParts`](../crates/cart/specs/ManyParts.antt) proves that together they are
+  `cart_clocks`, and [`ManyAccess`](../crates/cart/specs/ManyAccess.antt) and
+  [`ManyApart`](../crates/cart/specs/ManyApart.antt) which accesses may come between them.
 
-The sound chips of the VRC6, the Sunsoft 5B and the Namco 163 have closed forms too
-([crates/cart/src/many_sound.rt](../crates/cart/src/many_sound.rt)). The VRC7's and the MMC5's still
-take their clocks one by one.
+The sound chips of the VRC6, the Sunsoft 5B, the Namco 163 and the MMC5 have closed forms too
+([crates/cart/src/many_sound.rt](../crates/cart/src/many_sound.rt)). The VRC7's still takes its
+clocks one by one.
 
 ## Savestate codec (`crates/cart/src/state.rt`, GitHub issue #11)
 

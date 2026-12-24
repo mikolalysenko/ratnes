@@ -568,6 +568,12 @@ A loop that comes back to the same registers, latches and memory is not run agai
 (`turn`): `proofs/BlockLoop.antt` proves that its rounds repeat for as long as the status register
 reads the same. A run ends in front of an unofficial opcode, which `cpu_clock_fn` does not cover.
 
+Two loops in which a program waits for the next frame and stirs a random number meanwhile are never
+the same twice. [crates/cpu/src/stir.rt](../crates/cpu/src/stir.rt) knows them by their bytes and
+takes as many rounds as fit at once; `specs/BlockStir.antt` says that they leave what the rounds
+leave one by one. With `map.hollow`, the read that an indexed load throws away may go to $4020-$5FFF,
+where nothing answers. Such a read gives the byte on the bus, so the state of a run has that byte.
+
 ## Savestate codec (`crates/cpu/src/state.rt`, GitHub issue #11)
 
 All **13 / 13** functions in [`crates/cpu/src/state.rt`](../crates/cpu/src/state.rt) are
