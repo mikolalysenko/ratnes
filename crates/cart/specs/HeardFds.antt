@@ -1,0 +1,364 @@
+-- What the Famicom Disk System puts out in each cycle. https://www.nesdev.org/wiki/FDS_audio
+--
+-- `fds_heard` is for its sound unit what `sounds_each` is for the chips that have their state in `Cart::vram`.
+
+from Prim.Native.Nat use min, suc, zero, ℕ
+from Rattle.cart.specs.FdsSound use fds_latch, fds_sound, fds_sound_clock
+from Rattle.cart.specs.Heard use expand
+from Rattle.cart.specs.Iterate use if_false, if_true, iterate_append, iterate_first, iterate_none, iterate_one
+from Rattle.cart.specs.ManyFds use
+    FdsLater, fds_begins, fds_calm, fds_calm_cycle, fds_calm_later, fds_later, fds_move, fds_move_counted, fds_sound_on,
+    fds_passed, fds_passed_is, fds_ran, fds_silent, fds_stopped
+from Rattle.cart.types use
+    board-fds-Fds as Fds,
+    board-fds_sound-FdsSound as FdsSound,
+    board-sound-Sound as Sound,
+    heard-HeldSound as HeldSound
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, refl, true, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use replicate
+from std.List use append-nil, append_assoc, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Cycle by cycle
+-- ============================================================================
+
+abbrev pub fds_heard : (n : ℕ) (on : Bool) (v : List ℕ) → FdsSound → List Sound
+fds_heard zero on v s = []
+fds_heard (suc n) on v s = fds_sound (fds_sound_clock s on v) ∷ fds_heard n on v (fds_sound_clock s on v)
+
+abbrev pub fds_sounds_each : (n : ℕ) → Fds → (v : List ℕ) → List Sound
+fds_sounds_each n b v = fds_heard n (fds_sound_on b) v b.sound
+
+ran_none : (on : Bool) (v : List ℕ) (s : FdsSound) → fds_ran 0 on v s ≡ s
+ran_none on v s = iterate_none (λ (x : FdsSound). fds_sound_clock x on v) s
+
+ran_one : (on : Bool) (v : List ℕ) (s : FdsSound) → fds_ran 1 on v s ≡ fds_sound_clock s on v
+ran_one on v s = iterate_one (λ (x : FdsSound). fds_sound_clock x on v) s
+
+ran_first : (n : ℕ) (on : Bool) (v : List ℕ) (s : FdsSound)
+    → fds_ran (suc n) on v s ≡ fds_ran n on v (fds_sound_clock s on v)
+ran_first n on v s = iterate_first (λ (x : FdsSound). fds_sound_clock x on v) n s
+
+ran_append : (n m : ℕ) (on : Bool) (v : List ℕ) (s : FdsSound)
+    → fds_ran (n + m) on v s ≡ fds_ran m on v (fds_ran n on v s)
+ran_append n m on v s = iterate_append (λ (x : FdsSound). fds_sound_clock x on v) n m s
+
+heard_add : (n m : ℕ) (on : Bool) (v : List ℕ) (s : FdsSound)
+    → fds_heard (n + m) on v s ≡ fds_heard n on v s ++ fds_heard m on v (fds_ran n on v s)
+heard_add zero m on v s =
+    let none : zero + m ≡ m = omega in
+    ap (λ (k : ℕ). fds_heard k on v s) none ∙ ap (fds_heard m on v) (sym (ran_none on v s))
+heard_add (suc n) m on v s =
+    let more : suc n + m ≡ suc (n + m) = omega in
+    let next : FdsSound = fds_sound_clock s on v in
+    ap (λ (k : ℕ). fds_heard k on v s) more
+    ∙ ap (λ (r : List Sound). fds_sound next ∷ r)
+        (heard_add n m on v next
+        ∙ ap (λ (x : FdsSound). fds_heard n on v next ++ fds_heard m on v x) (sym (ran_first n on v s)))
+
+heard_same : (m : ℕ) (on : Bool) (v : List ℕ) (s : FdsSound) (x : Sound)
+    → ((i : ℕ) → i < m → fds_sound (fds_ran (suc i) on v s) ≡ x)
+    → fds_heard m on v s ≡ replicate m x
+unfolding replicate
+heard_same zero on v s x same = refl
+heard_same (suc m) on v s x same =
+    ap₂ (λ (y : Sound) (r : List Sound). y ∷ r) (ap fds_sound (sym (ran_one on v s)) ∙ same 0 omega)
+        (heard_same m on v (fds_sound_clock s on v) x (λ i low.
+            ap fds_sound (sym (ran_first (suc i) on v s)) ∙ same (suc i) (omega only (low))))
+
+-- Cycles `from` up to `at`, in which the sound stayed.
+fds_told_to : (on : Bool) (v : List ℕ) (s : FdsSound) (from at : ℕ) (x : Sound) (before told more : List HeldSound)
+    → from ≤ at
+    → ((i : ℕ) → from ≤ i → i < at → fds_sound (fds_ran (suc i) on v s) ≡ x)
+    → expand told ≡ expand before ++ fds_heard from on v s
+    → expand more ≡ expand told ++ replicate (at - from) x
+    → expand more ≡ expand before ++ fds_heard at on v s
+fds_told_to on v s from at x before told more later same was now =
+    let whole : from + (at - from) ≡ at = omega only (later) in
+    now
+    ∙ ap (λ (r : List Sound). r ++ replicate (at - from) x) was
+    ∙ append_assoc (expand before) (fds_heard from on v s) (replicate (at - from) x)
+    ∙ ap (λ (r : List Sound). expand before ++ (fds_heard from on v s ++ r))
+        (sym (heard_same (at - from) on v (fds_ran from on v s) x
+            (λ i low.
+                let on_to : from + suc i ≡ suc (from + i) = omega in
+                ap fds_sound (sym (ran_append from (suc i) on v s))
+                ∙ ap (λ (k : ℕ). fds_sound (fds_ran k on v s)) on_to
+                ∙ same (from + i) omega (omega only (low)))))
+    ∙ ap (λ (r : List Sound). expand before ++ r)
+        (sym (heard_add from (at - from) on v s) ∙ ap (λ (k : ℕ). fds_heard k on v s) whole)
+
+-- What is told, with what the cycles that are left will bring, is always the same; and so is the state behind them.
+-- `s0` and `out0` are what there was at first.
+abbrev pub FdsTelling : (on : Bool) (v : List ℕ) (s s0 : FdsSound) (left cycles : ℕ) (out out0 : List HeldSound)
+    → Type 0
+FdsTelling on v s s0 left cycles out out0 =
+    (fds_ran left on v s ≡ fds_ran cycles on v s0)
+    × (expand out ++ fds_heard left on v s ≡ expand out0 ++ fds_heard cycles on v s0)
+
+-- `m` cycles later.
+pub fds_telling_on : (m left cycles : ℕ) (on : Bool) (v : List ℕ) (s s' s0 : FdsSound) (out out' out0 : List HeldSound)
+    → m ≤ left → s' ≡ fds_ran m on v s → expand out' ≡ expand out ++ fds_heard m on v s
+    → FdsTelling on v s s0 left cycles out out0
+    → FdsTelling on v s' s0 (left - m) cycles out' out0
+fds_telling_on m left cycles on v s s' s0 out out' out0 within next told so_far =
+    let whole : m + (left - m) ≡ left = omega only (within) in
+    ( ap (fds_ran (left - m) on v) next
+        ∙ sym (ran_append m (left - m) on v s)
+        ∙ ap (λ (k : ℕ). fds_ran k on v s) whole
+        ∙ so_far.0
+    , ap (λ (x : FdsSound). expand out' ++ fds_heard (left - m) on v x) next
+        ∙ ap (λ (r : List Sound). r ++ fds_heard (left - m) on v (fds_ran m on v s)) told
+        ∙ append_assoc (expand out) (fds_heard m on v s) (fds_heard (left - m) on v (fds_ran m on v s))
+        ∙ ap (λ (r : List Sound). expand out ++ r)
+            (sym (heard_add m (left - m) on v s) ∙ ap (λ (k : ℕ). fds_heard k on v s) whole)
+        ∙ so_far.1
+    )
+
+pub fds_telling_ends : (left cycles : ℕ) (on : Bool) (v : List ℕ) (s s0 : FdsSound) (out out0 : List HeldSound)
+    → left ≤ 0 → FdsTelling on v s s0 left cycles out out0
+    → (s ≡ fds_ran cycles on v s0) × (expand out ≡ expand out0 ++ fds_heard cycles on v s0)
+fds_telling_ends zero cycles on v s s0 out out0 none so_far =
+    (sym (ran_none on v s) ∙ so_far.0, sym (append-nil (expand out)) ∙ so_far.1)
+fds_telling_ends (suc left) cycles on v s s0 out out0 none so_far = absurd (omega only (none))
+
+-- ============================================================================
+-- From move to move
+-- ============================================================================
+
+-- The next move is in cycle `at`. The counters are already what they will be after all `n`; everything else is as
+-- it is before that cycle, or after the last if there is none. Since cycle `from` it has been sound `x`.
+abbrev pub FdsGoing : (s0 : FdsSound) (v : List ℕ) (n from at : ℕ) (s : FdsSound) (x : Sound)
+    (out out0 : List HeldSound) → Type 0
+FdsGoing s0 v n from at s x out out0 =
+    ((s0.cycle + at) % 16 ≡ 15)
+    × (at < n + 16)
+    × (from ≤ at)
+    × (from < n)
+    × (s ≡ fds_passed s0 n (fds_ran (min at n) true v s0))
+    × (x ≡ fds_sound s)
+    × (expand out ≡ expand out0 ++ fds_heard from true v s0)
+    × ((i : ℕ) → from ≤ i → i < min at n → fds_sound (fds_ran (suc i) true v s0) ≡ x)
+
+-- Up to the first move the converter takes one sample.
+pub fds_going_first : (s0 : FdsSound) (v : List ℕ) (n wait : ℕ) (s : FdsSound) (x : Sound) (out0 : List HeldSound)
+    → 0 < n → n ≤ fds_calm s0
+    → wait ≡ 15 - bit_and s0.cycle 15
+    → (0 < wait → s ≡ fds_latch (fds_passed s0 n s0) v)
+    → (wait ≡ 0 → s ≡ fds_passed s0 n s0)
+    → x ≡ fds_sound s
+    → FdsGoing s0 v n 0 wait s x out0 out0
+fds_going_first s0 v n wait s x out0 some calm is taken untaken sound =
+    let low : s0.cycle < 32 = fds_calm_cycle s0 n some calm in
+    let bits : bit_and s0.cycle 15 ≡ s0.cycle % 16 = bit_and-two-pow-sub-one 4 s0.cycle in
+    ( omega only (is, bits)
+    , omega only (is)
+    , omega
+    , some
+    , by_wait wait taken untaken refl
+    , sound
+    , sym (append-nil (expand out0))
+    , λ i _ before.
+        let early : i < wait = omega only (before) in
+        ap fds_sound (up_to (suc i) omega (omega only (early, is, bits)) (omega only (before, calm)))
+        ∙ ap fds_sound (sym (taken (omega only (early))))
+        ∙ sym sound
+    )
+  where
+    -- Before the first move.
+    up_to : (k : ℕ) → 0 < k → k ≤ 15 - s0.cycle % 16 → k ≤ fds_calm s0
+        → fds_ran k true v s0 ≡ fds_passed s0 k (fds_latch s0 v)
+    up_to k more early room =
+        let bits : bit_and s0.cycle 15 ≡ s0.cycle % 16 = bit_and-two-pow-sub-one 4 s0.cycle in
+        let less : bit_and s0.cycle 15 < 15 = omega only (bits, more, early) in
+        let waits : eqb (bit_and s0.cycle 15) 15 ≡ false = grind only (less) in
+        fds_begins k s0 v more room
+            (subst (λ (b : Bool). k ≤ cond b 16 (15 - s0.cycle % 16)) (sym waits) early)
+        ∙ ap (fds_passed s0 k) (if_false (fds_move s0 v) (fds_latch s0 v) waits)
+
+    by_wait : (w : ℕ) → (0 < w → s ≡ fds_latch (fds_passed s0 n s0) v) → (w ≡ 0 → s ≡ fds_passed s0 n s0) → w ≡ wait
+        → s ≡ fds_passed s0 n (fds_ran (min wait n) true v s0)
+    by_wait zero early late same =
+        let none : 0 ≡ min wait n = omega only (same) in
+        late refl
+        ∙ ap (fds_passed s0 n) (sym (ran_none true v s0) ∙ ap (λ (k : ℕ). fds_ran k true v s0) none)
+    by_wait (suc w) early late same =
+        let bits : bit_and s0.cycle 15 ≡ s0.cycle % 16 = bit_and-two-pow-sub-one 4 s0.cycle in
+        early omega
+        ∙ ap (fds_passed s0 n)
+            (sym (up_to (min wait n) (omega only (same, some)) (omega only (is, bits)) (omega only (calm))))
+
+-- What the move in cycle `at` brings: all up to the next one have it.
+moved : (s0 : FdsSound) (v : List ℕ) (n at j : ℕ) → n ≤ fds_calm s0 → s0.cycle < 32 → (s0.cycle + at) % 16 ≡ 15
+    → 0 < j → j ≤ 16 → at + j ≤ n
+    → fds_ran (at + j) true v s0
+        ≡ fds_passed (fds_ran at true v s0) j (fds_move (fds_ran at true v s0) v)
+moved s0 v n at j calm low due some few within =
+    let y : FdsSound = fds_ran at true v s0 in
+    let later : FdsLater s0 at y = fds_later at s0 v low (omega only (calm, within)) in
+    let bits : bit_and y.cycle 15 ≡ y.cycle % 16 = bit_and-two-pow-sub-one 4 y.cycle in
+    let last : bit_and y.cycle 15 ≡ 15 = omega only (bits, later.2, due) in
+    let moves : eqb (bit_and y.cycle 15) 15 ≡ true = grind only (last) in
+    ran_append at j true v s0
+    ∙ fds_begins j y v some (fds_calm_later s0 at j y low later (omega only (calm, within)))
+        (subst (λ (b : Bool). j ≤ cond b 16 (15 - y.cycle % 16)) (sym moves) few)
+    ∙ ap (fds_passed y j) (if_true (fds_move y v) (fds_latch y v) moves)
+
+-- One move later. Either it brought the same sound, or another one, and what there was up to it has been told.
+pub fds_going_on : (s0 : FdsSound) (v : List ℕ) (n from at : ℕ) (s s' : FdsSound) (x x' : Sound)
+    (from' : ℕ) (out out' out0 : List HeldSound)
+    → 0 < n → n ≤ fds_calm s0 → at < n
+    → s' ≡ fds_move s v → x' ≡ fds_sound s'
+    → ((from' ≡ from) × (x' ≡ x) × (out' ≡ out))
+        ⊎ ((from' ≡ at) × (expand out' ≡ expand out ++ replicate (at - from) x))
+    → FdsGoing s0 v n from at s x out out0
+    → FdsGoing s0 v n from' (at + 16) s' x' out' out0
+fds_going_on s0 v n from at s s' x x' from' out out' out0 some calm early next sound how so_far =
+    let low : s0.cycle < 32 = fds_calm_cycle s0 n some calm in
+    let y : FdsSound = fds_ran at true v s0 in
+    let z : FdsSound = fds_passed s0 n y in
+    let here : min at n ≡ at = omega only (early) in
+    let state : s' ≡ fds_passed s0 n (fds_move y v) =
+        next
+        ∙ ap (λ (w : FdsSound). fds_move w v)
+            (so_far.4 ∙ ap (λ (k : ℕ). fds_passed s0 n (fds_ran k true v s0)) here)
+        ∙ fds_move_counted z.volume.part z.bend.part z.cycle y v in
+    let j : ℕ = min (at + 16) n - at in
+    let to : at + j ≡ min (at + 16) n = omega only (early) in
+    let brought : (i : ℕ) → at ≤ i → i < min (at + 16) n → fds_sound (fds_ran (suc i) true v s0) ≡ x' =
+        λ i after before.
+        let whole : suc i ≡ at + (suc i - at) = omega only (after) in
+        ap (λ (k : ℕ). fds_sound (fds_ran k true v s0)) whole
+        ∙ ap fds_sound
+            (moved s0 v n at (suc i - at) calm low so_far.0 (omega only (after)) (omega only (before))
+                (omega only (after, before)))
+        ∙ ap fds_sound (sym state)
+        ∙ sym sound in
+    let before_it : (i : ℕ) → from ≤ i → i < at → fds_sound (fds_ran (suc i) true v s0) ≡ x = λ i after before.
+        so_far.7 i after (omega only (before, early)) in
+    let behind : s' ≡ fds_passed s0 n (fds_ran (min (at + 16) n) true v s0) =
+        state
+        ∙ ap (fds_passed s0 n)
+            (sym (moved s0 v n at j calm low so_far.0 (omega only (early)) (omega only (early)) (omega only (to))))
+        ∙ ap (λ (k : ℕ). fds_passed s0 n (fds_ran k true v s0)) to in
+    let due : (s0.cycle + (at + 16)) % 16 ≡ 15 = omega only (so_far.0) in
+    elim how [
+        inl same ↦
+            ( due
+            , omega only (early)
+            , omega only (same.0, so_far.2)
+            , omega only (same.0, so_far.3)
+            , behind
+            , sound
+            , ap expand same.2 ∙ so_far.6 ∙ ap (λ (k : ℕ). expand out0 ++ fds_heard k true v s0) (sym same.0)
+            , λ i after before.
+                elim (split i) [
+                    inl old ↦ before_it i (omega only (after, same.0)) old ∙ sym same.1
+                    | inr new ↦ brought i new before
+                ]
+            )
+        | inr other ↦
+            ( due
+            , omega only (early)
+            , omega only (other.0)
+            , omega only (other.0, early)
+            , behind
+            , sound
+            , fds_told_to true v s0 from at x out0 out out' so_far.2 before_it so_far.6 other.1
+                ∙ ap (λ (k : ℕ). expand out0 ++ fds_heard k true v s0) (sym other.0)
+            , λ i after before. brought i (omega only (after, other.0)) before
+            )
+    ]
+  where
+    split : (i : ℕ) → (i < at) ⊎ (at ≤ i)
+    split i = omega
+
+-- After the last one.
+pub fds_going_ends : (s0 : FdsSound) (v : List ℕ) (n from at : ℕ) (s : FdsSound) (x : Sound)
+    (out out' out0 : List HeldSound)
+    → 0 < n → n ≤ fds_calm s0 → n ≤ at
+    → expand out' ≡ expand out ++ replicate (n - from) x
+    → FdsGoing s0 v n from at s x out out0
+    → (s ≡ fds_ran n true v s0) × (expand out' ≡ expand out0 ++ fds_heard n true v s0)
+fds_going_ends s0 v n from at s x out out' out0 some calm late told so_far =
+    let low : s0.cycle < 32 = fds_calm_cycle s0 n some calm in
+    let here : min at n ≡ n = omega only (late) in
+    ( so_far.4
+        ∙ ap (λ (k : ℕ). fds_passed s0 n (fds_ran k true v s0)) here
+        ∙ fds_passed_is s0 n (fds_ran n true v s0) (fds_later n s0 v low calm)
+    , fds_told_to true v s0 from n x out0 out out' (omega only (so_far.3))
+        (λ i after before. so_far.7 i after (omega only (before, late))) so_far.6 told
+    )
+
+-- Two of the unit's sounds of which the program compares only what can differ.
+pub fds_sound_same : (s s' : FdsSound) (x x' : Sound) → x ≡ fds_sound s → x' ≡ fds_sound s' → s'.master ≡ s.master
+    → x'.level ≡ x.level → x'.second ≡ x.second → x' ≡ x
+fds_sound_same s s' x x' is is' master level second =
+    let chip : x'.chip ≡ x.chip = ap (λ (y : Sound). y.chip) is' ∙ sym (ap (λ (y : Sound). y.chip) is) in
+    let third : x'.third ≡ x.third =
+        ap (λ (y : Sound). y.third) is' ∙ ap (λ (m : ℕ). bit_and m 3) master ∙ sym (ap (λ (y : Sound). y.third) is) in
+    λ i. record x' { chip = chip i; level = level i; second = second i; third = third i }
+
+-- No cycles, nothing told.
+pub fds_none_told : (from at : ℕ) (x : Sound) (out : List HeldSound) → at ≤ from
+    → expand out ≡ expand out ++ replicate (at - from) x
+unfolding replicate
+fds_none_told from at x out none =
+    let zero_long : 0 ≡ at - from = omega only (none) in
+    sym (append-nil (expand out)) ∙ ap (λ (k : ℕ). expand out ++ replicate k x) zero_long
+
+-- ============================================================================
+-- One sound for all cycles
+-- ============================================================================
+
+one_sound : (n : ℕ) (on : Bool) (v : List ℕ) (s0 s : FdsSound) (out out' : List HeldSound)
+    → ((i : ℕ) → i < n → fds_sound (fds_ran (suc i) on v s0) ≡ fds_sound s)
+    → expand out' ≡ expand out ++ replicate n (fds_sound s)
+    → expand out' ≡ expand out ++ fds_heard n on v s0
+one_sound n on v s0 s out out' same told =
+    told ∙ ap (λ (r : List Sound). expand out ++ r) (sym (heard_same n on v s0 (fds_sound s) same))
+
+-- A single cycle.
+pub fds_one_told : (on : Bool) (v : List ℕ) (s0 s : FdsSound) (out out' : List HeldSound)
+    → s ≡ fds_sound_clock s0 on v
+    → expand out' ≡ expand out ++ replicate 1 (fds_sound s)
+    → (s ≡ fds_ran 1 on v s0) × (expand out' ≡ expand out ++ fds_heard 1 on v s0)
+fds_one_told on v s0 s out out' is told =
+    let same : s ≡ fds_ran 1 on v s0 = is ∙ sym (ran_one on v s0) in
+    ( same
+    , one_sound 1 on v s0 s out out'
+        (λ i less.
+            let first : suc i ≡ 1 = omega only (less) in
+            ap fds_sound (ap (λ (k : ℕ). fds_ran k on v s0) first ∙ sym same))
+        told
+    )
+
+-- While the wave stands still.
+pub fds_stopped_told : (n : ℕ) (v : List ℕ) (s0 s : FdsSound) (out out' : List HeldSound)
+    → 0 < n → n ≤ fds_calm s0 → eqb (bit_and s0.high 128) 0 ≡ false
+    → s ≡ fds_latch (fds_passed s0 n s0) v
+    → expand out' ≡ expand out ++ replicate n (fds_sound s)
+    → (s ≡ fds_ran n true v s0) × (expand out' ≡ expand out ++ fds_heard n true v s0)
+fds_stopped_told n v s0 s out out' some calm halted is told =
+    ( is ∙ sym (fds_stopped n s0 v some calm halted)
+    , one_sound n true v s0 s out out'
+        (λ i less.
+            ap fds_sound (fds_stopped (suc i) s0 v omega (omega only (less, calm)) halted) ∙ ap fds_sound (sym is))
+        told
+    )
+
+-- While the unit is off.
+pub fds_silent_told : (n : ℕ) (v : List ℕ) (s0 s : FdsSound) (out out' : List HeldSound)
+    → 0 < n
+    → s ≡ record (fds_sound_clock s0 false v) { cycle = ((fds_sound_clock s0 false v).cycle + (n - 1)) % 32 }
+    → expand out' ≡ expand out ++ replicate n (fds_sound s)
+    → (s ≡ fds_ran n false v s0) × (expand out' ≡ expand out ++ fds_heard n false v s0)
+fds_silent_told n v s0 s out out' some is told =
+    let whole : suc (n - 1) ≡ n = omega only (some) in
+    ( is ∙ sym (fds_silent (n - 1) s0 v) ∙ ap (λ (k : ℕ). fds_ran k false v s0) whole
+    , one_sound n false v s0 s out out' (λ i _. ap fds_sound (fds_silent i s0 v) ∙ ap fds_sound (sym is)) told
+    )

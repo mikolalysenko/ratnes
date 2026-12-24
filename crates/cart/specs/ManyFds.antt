@@ -1,0 +1,518 @@
+-- The Famicom Disk System's sound unit after many clocks. https://www.nesdev.org/wiki/FDS_audio
+--
+-- The wave and the table move in every sixteenth cycle, and an envelope when its counter has run through a period.
+-- In any other cycle the converter takes again what it has already, and nothing goes on but the counters.
+
+from Prim.Native.Nat use min, suc, zero, ℕ
+from Rattle.cart.specs.FdsSound use
+    fds_bent, fds_clock_envelopes, fds_entry, fds_envelope_clock, fds_factor, fds_latch, fds_place, fds_sound_clock,
+    fds_step_table, fds_step_wave
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_first, iterate_none, iterate_one, iterate_step
+from Rattle.cart.specs.Sound use chip_byte
+from Rattle.cart.types use
+    board-fds-Fds as Fds,
+    board-fds_sound-FdsEnvelope as FdsEnvelope,
+    board-fds_sound-FdsSound as FdsSound
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌||◌,
+    ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Bit 1 of $4023 has it run.
+abbrev pub fds_sound_on : Fds → Bool
+fds_sound_on b = not (eqb (bit_and b.enable 2) 0)
+
+-- The unit after `n` clocks, and the board with it.
+abbrev pub fds_ran : (n : ℕ) (on : Bool) (v : List ℕ) → FdsSound → FdsSound
+fds_ran n on v s = iterate (λ (x : FdsSound). fds_sound_clock x on v) n s
+
+abbrev pub fds_sounded : (n : ℕ) → Fds → (v : List ℕ) → Fds
+fds_sounded n b v = record b { sound = fds_ran n (fds_sound_on b) v b.sound }
+
+-- ============================================================================
+-- What `src/many_fds.rt` works out
+-- ============================================================================
+
+-- Whether the envelopes go on, and the cycles of a step.
+abbrev pub fds_runs : FdsSound → Bool
+fds_runs s = eqb (bit_and s.high 64) 0 && not (eqb s.speed 0)
+
+abbrev pub fds_period : FdsSound → ℕ
+fds_period s = cond (not (eqb (bit_and s.high 128) 0)) (s.speed * 2 + 1) (s.speed * 8 + 7)
+
+abbrev pub calm_in : (runs : Bool) (period p q : ℕ) → ℕ
+calm_in runs period p q = cond runs (min (period - p) (period - q)) 1073741824
+
+-- The cycles before the one in which an envelope makes a step, or enough if they stand still. None if the count of
+-- the cycles is past 31, where no program brings it.
+abbrev pub fds_calm : FdsSound → ℕ
+fds_calm s = cond (ltb 31 s.cycle) 0 (calm_in (fds_runs s) (fds_period s) s.volume.part s.bend.part)
+
+-- The unit with these counters.
+abbrev pub fds_counted : (p q c : ℕ) → FdsSound → FdsSound
+fds_counted p q c s = record s { volume = record s.volume { part = p }; bend = record s.bend { part = q }; cycle = c }
+
+abbrev pub part_after : (runs : Bool) (p j : ℕ) → ℕ
+part_after runs p j = cond runs (p + j) p
+
+-- `x` with the counters that `s` has after `j` calm cycles.
+abbrev pub fds_passed : (s : FdsSound) (j : ℕ) → FdsSound → FdsSound
+fds_passed s j x =
+    fds_counted (part_after (fds_runs s) s.volume.part j) (part_after (fds_runs s) s.bend.part j) ((s.cycle + j) % 32) x
+
+-- What the wave goes on by in every sixteenth cycle.
+abbrev pub fds_speed : FdsSound → ℕ
+fds_speed s = (bit_and s.high 15 * 256 + s.low) * fds_factor s
+
+-- What such a cycle does but for the envelopes.
+abbrev pub fds_move : FdsSound → (v : List ℕ) → FdsSound
+fds_move s v = fds_latch (fds_step_wave (fds_step_table s v)) v
+
+-- The next cycle's work but for the envelopes and the counters.
+abbrev pub fds_next : FdsSound → (v : List ℕ) → FdsSound
+fds_next s v = cond (eqb (bit_and s.cycle 15) 15) (fds_move s v) (fds_latch s v)
+
+-- ============================================================================
+-- The steps look at no counter
+-- ============================================================================
+
+choice_in : {A B : Type 0} (f : A → B) (b : Bool) (x y : A) → cond b (f x) (f y) ≡ f (cond b x y)
+choice_in f true x y = refl
+choice_in f false x y = refl
+
+choice_keeps : {A B : Type 0} (f : A → B) (b : Bool) (x y : A) → f x ≡ f y → f (cond b x y) ≡ f y
+choice_keeps f true x y same = same
+choice_keeps f false x y same = refl
+
+choice_none : {A : Type 0} (b : Bool) (x : A) → cond b x x ≡ x
+choice_none true x = refl
+choice_none false x = refl
+
+abbrev pub table_goes : FdsSound → Bool
+table_goes s = eqb (bit_and s.bend_high 128) 0 && eqb (bit_and s.high 128) 0
+
+-- With what the table has where it is.
+abbrev pub table_by : FdsSound → (entry : ℕ) → FdsSound
+table_by s entry =
+    let pitch : ℕ = bit_and s.bend_high 15 * 256 + s.bend_low in
+    let low : ℕ = bit_and s.table_at 4095 + pitch in
+    let full : Bool = leb 4096 low || not (eqb (bit_and s.bend_high 64) 0) in
+    record s {
+        counter = cond full (fds_bent (bit_and s.counter 127) entry) s.counter;
+        table_at = bit_and (bit_and s.table_at 258048 + bit_and low 4095 + cond full 4096 0) 262143;
+    }
+
+abbrev table_on : FdsSound → (v : List ℕ) → FdsSound
+table_on s v = table_by s (bit_and (chip_byte v (64 + fds_entry s)) 7)
+
+abbrev pub wave_on : FdsSound → FdsSound
+wave_on s = record s { wave_at = bit_and (bit_and s.wave_at 16777215 + fds_speed s) 16777215 }
+
+table_counted : (p q c : ℕ) (s : FdsSound) (v : List ℕ)
+    → fds_step_table (fds_counted p q c s) v ≡ fds_counted p q c (fds_step_table s v)
+table_counted p q c s v = choice_in (fds_counted p q c) (table_goes s) (table_on s v) s
+
+wave_counted : (p q c : ℕ) (s : FdsSound) → fds_step_wave (fds_counted p q c s) ≡ fds_counted p q c (fds_step_wave s)
+wave_counted p q c s = choice_in (fds_counted p q c) (eqb (bit_and s.high 128) 0) (wave_on s) s
+
+pub fds_move_counted : (p q c : ℕ) (s : FdsSound) (v : List ℕ)
+    → fds_move (fds_counted p q c s) v ≡ fds_counted p q c (fds_move s v)
+fds_move_counted p q c s v =
+    ap (λ (x : FdsSound). fds_latch (fds_step_wave x) v) (table_counted p q c s v)
+    ∙ ap (λ (x : FdsSound). fds_latch x v) (wave_counted p q c (fds_step_table s v))
+
+-- They keep the registers.
+pub fds_move_keeps : (s : FdsSound) (v : List ℕ)
+    → ((fds_move s v).high ≡ s.high) × ((fds_move s v).speed ≡ s.speed) × ((fds_move s v).master ≡ s.master)
+fds_move_keeps s v = (kept (λ x. x.high) refl refl, kept (λ x. x.speed) refl refl, kept (λ x. x.master) refl refl)
+  where
+    kept : (f : FdsSound → ℕ) → f (wave_on (fds_step_table s v)) ≡ f (fds_step_table s v) → f (table_on s v) ≡ f s
+        → f (fds_step_wave (fds_step_table s v)) ≡ f s
+    kept f wave table =
+        let t : FdsSound = fds_step_table s v in
+        choice_keeps f (eqb (bit_and t.high 128) 0) (wave_on t) t wave
+        ∙ choice_keeps f (table_goes s) (table_on s v) s table
+
+next_keeps : (s : FdsSound) (v : List ℕ)
+    → ((fds_next s v).high ≡ s.high) × ((fds_next s v).speed ≡ s.speed)
+next_keeps s v =
+    let keeps = fds_move_keeps s v in
+    let moves : Bool = eqb (bit_and s.cycle 15) 15 in
+    ( choice_keeps (λ (x : FdsSound). x.high) moves (fds_move s v) (fds_latch s v) keeps.0
+    , choice_keeps (λ (x : FdsSound). x.speed) moves (fds_move s v) (fds_latch s v) keeps.1
+    )
+
+-- What the converter has taken it takes again.
+latch_again : (s : FdsSound) (v : List ℕ) → fds_latch (fds_latch s v) v ≡ fds_latch s v
+latch_again s v = λ i. record (fds_latch s v) {
+    sample = twice (eqb (bit_and s.master 128) 0) (bit_and (chip_byte v (fds_place s)) 63) s.sample i;
+    loud = twice (eqb (fds_place s) 0) s.volume.gain s.loud i;
+}
+  where
+    twice : (b : Bool) (x y : ℕ) → cond b x (cond b x y) ≡ cond b x y
+    twice true x y = refl
+    twice false x y = refl
+
+next_latched : (s : FdsSound) (v : List ℕ) → fds_latch (fds_next s v) v ≡ fds_next s v
+next_latched s v = by_case (eqb (bit_and s.cycle 15) 15)
+  where
+    by_case : (moves : Bool)
+        → fds_latch (cond moves (fds_move s v) (fds_latch s v)) v ≡ cond moves (fds_move s v) (fds_latch s v)
+    by_case true = latch_again (fds_step_wave (fds_step_table s v)) v
+    by_case false = latch_again s v
+
+-- Bit 7 of $4083 stops the wave and the table.
+halted_move : (s : FdsSound) (v : List ℕ) → eqb (bit_and s.high 128) 0 ≡ false → fds_move s v ≡ fds_latch s v
+halted_move s v halted =
+    let goes : Bool = eqb (bit_and s.bend_high 128) 0 in
+    let table : fds_step_table s v ≡ s =
+        if_false (table_on s v) s (ap (λ (b : Bool). goes && b) halted ∙ never goes) in
+    ap (λ (x : FdsSound). fds_latch (fds_step_wave x) v) table
+    ∙ ap (λ (x : FdsSound). fds_latch x v) (if_false (wave_on s) s halted)
+  where
+    never : (b : Bool) → (b && false) ≡ false
+    never true = refl
+    never false = refl
+
+-- As long as the counter of the bending stays the wave goes on by the same.
+pub fds_speed_kept : (s : FdsSound) (v : List ℕ) → (fds_step_table s v).counter ≡ s.counter
+    → fds_speed (fds_step_table s v) ≡ fds_speed s
+fds_speed_kept s v same = by_case (table_goes s) same
+  where
+    by_case : (goes : Bool) → (cond goes (table_on s v) s).counter ≡ s.counter
+        → fds_speed (cond goes (table_on s v) s) ≡ fds_speed s
+    by_case true kept = ap (λ (n : ℕ). fds_speed (record s { counter = n })) kept
+    by_case false kept = refl
+
+-- A move as the program has it: the wave goes on by `step`.
+pub fds_move_is : (s t m : FdsSound) (v : List ℕ) (step : ℕ) → bit_and s.high 128 ≡ 0 → t ≡ fds_step_table s v
+    → step ≡ fds_speed t
+    → m ≡ fds_latch (record t { wave_at = bit_and (bit_and t.wave_at 16777215 + step) 16777215 }) v
+    → (m ≡ fds_move s v) × (step ≡ fds_speed m)
+fds_move_is s t m v step goes table speed is =
+    let high : t.high ≡ s.high =
+        ap (λ (x : FdsSound). x.high) table
+        ∙ choice_keeps (λ (x : FdsSound). x.high) (table_goes s) (table_on s v) s refl in
+    let on : eqb (bit_and t.high 128) 0 ≡ true =
+        ap (λ (n : ℕ). eqb n 0) (ap (λ (h : ℕ). bit_and h 128) high ∙ goes) in
+    let wave : record t { wave_at = bit_and (bit_and t.wave_at 16777215 + step) 16777215 } ≡ fds_step_wave t =
+        (λ i. record t { wave_at = bit_and (bit_and t.wave_at 16777215 + speed i) 16777215 })
+        ∙ sym (if_true (wave_on t) t on) in
+    ( is
+        ∙ ap (λ (x : FdsSound). fds_latch x v) wave
+        ∙ ap (λ (x : FdsSound). fds_latch (fds_step_wave x) v) table
+    , speed ∙ ap fds_speed (sym is)
+    )
+
+-- ============================================================================
+-- Calm cycles
+-- ============================================================================
+
+part_none : (runs : Bool) (p : ℕ) → part_after runs p 0 ≡ p
+part_none true p = omega
+part_none false p = refl
+
+part_next : (runs : Bool) (p j : ℕ) → part_after runs (part_after runs p j) 1 ≡ part_after runs p (suc j)
+part_next true p j = omega
+part_next false p j = refl
+
+part_more : (runs : Bool) (p j : ℕ) → part_after runs (part_after runs p 1) j ≡ part_after runs p (suc j)
+part_more true p j = omega
+part_more false p j = refl
+
+calm_is : (s : FdsSound) → s.cycle < 32
+    → fds_calm s ≡ calm_in (fds_runs s) (fds_period s) s.volume.part s.bend.part
+calm_is s low =
+    let within : ltb 31 s.cycle ≡ false = grind only (low) in
+    if_false 0 (calm_in (fds_runs s) (fds_period s) s.volume.part s.bend.part) within
+
+pub fds_calm_cycle : (s : FdsSound) (n : ℕ) → 0 < n → n ≤ fds_calm s → s.cycle < 32
+fds_calm_cycle s n some calm =
+    elim (either (ltb 31 s.cycle)) [
+        inl past ↦
+            let none : fds_calm s ≡ 0 =
+                if_true 0 (calm_in (fds_runs s) (fds_period s) s.volume.part s.bend.part) past in
+            absurd (omega only (none, some, calm))
+        | inr low ↦ grind only (low)
+    ]
+
+-- What `x` has of `s` after `i` calm cycles.
+abbrev pub FdsLater : (s : FdsSound) (i : ℕ) (x : FdsSound) → Type 0
+FdsLater s i x =
+    (x.volume.part ≡ part_after (fds_runs s) s.volume.part i)
+    × (x.bend.part ≡ part_after (fds_runs s) s.bend.part i)
+    × (x.cycle ≡ (s.cycle + i) % 32)
+    × (x.high ≡ s.high)
+    × (x.speed ≡ s.speed)
+
+runs_kept : (s : FdsSound) (i : ℕ) (x : FdsSound) → FdsLater s i x → fds_runs x ≡ fds_runs s
+runs_kept s i x later = λ k. eqb (bit_and (later.3 k) 64) 0 && not (eqb (later.4 k) 0)
+
+pub fds_calm_later : (s : FdsSound) (i j : ℕ) (x : FdsSound) → s.cycle < 32 → FdsLater s i x → i + j ≤ fds_calm s
+    → j ≤ fds_calm x
+fds_calm_later s i j x low later calm =
+    let small : x.cycle < 32 = omega only (later.2) in
+    let period : fds_period x ≡ fds_period s =
+        λ k. cond (not (eqb (bit_and (later.3 k) 128) 0)) (later.4 k * 2 + 1) (later.4 k * 8 + 7) in
+    let is : fds_calm x
+            ≡ calm_in (fds_runs s) (fds_period s) (part_after (fds_runs s) s.volume.part i)
+                (part_after (fds_runs s) s.bend.part i) =
+        calm_is x small ∙ (λ k. calm_in (runs_kept s i x later k) (period k) (later.0 k) (later.1 k)) in
+    let room : i + j ≤ calm_in (fds_runs s) (fds_period s) s.volume.part s.bend.part =
+        subst (λ (n : ℕ). i + j ≤ n) (calm_is s low) calm in
+    subst (λ (n : ℕ). j ≤ n) (sym is) (by_case (fds_runs s) (fds_period s) s.volume.part s.bend.part room)
+  where
+    by_case : (runs : Bool) (period p q : ℕ) → i + j ≤ calm_in runs period p q
+        → j ≤ calm_in runs period (part_after runs p i) (part_after runs q i)
+    by_case true period p q room = omega only (room)
+    by_case false period p q room = omega only (room)
+
+-- An envelope whose counter goes on.
+shaped_one : (e : FdsEnvelope) (period : ℕ) → e.part < period
+    → fds_envelope_clock e period ≡ record e { part = e.part + 1 }
+shaped_one e period early =
+    let more : ltb e.part period ≡ true = grind only (early) in
+    if_true (record e { part = e.part + 1 }) _ more
+
+shaped : (s : FdsSound) → 0 < fds_calm s
+    → fds_clock_envelopes (record s { cycle = cond (leb 31 s.cycle) 0 (s.cycle + 1) }) ≡ fds_passed s 1 s
+shaped s calm =
+    let low : s.cycle < 32 = fds_calm_cycle s (fds_calm s) calm omega in
+    let count : cond (leb 31 s.cycle) 0 (s.cycle + 1) ≡ (s.cycle + 1) % 32 = counts s.cycle low in
+    let room : 0 < calm_in (fds_runs s) (fds_period s) s.volume.part s.bend.part =
+        subst (λ (n : ℕ). 0 < n) (calm_is s low) calm in
+    elim (either (fds_runs s)) [
+        inl on ↦
+            let both : 0 < calm_in true (fds_period s) s.volume.part s.bend.part =
+                subst (λ (b : Bool). 0 < calm_in b (fds_period s) s.volume.part s.bend.part) on room in
+            let volume : s.volume.part < fds_period s = omega only (both) in
+            let bend : s.bend.part < fds_period s = omega only (both) in
+            let parts : (p : ℕ) → p + 1 ≡ part_after (fds_runs s) p 1 =
+                λ p. sym (ap (λ (b : Bool). part_after b p 1) on) in
+            if_true _ _ on
+            ∙ (λ i. record s {
+                volume = shaped_one s.volume (fds_period s) volume i;
+                bend = shaped_one s.bend (fds_period s) bend i;
+                cycle = count i;
+            })
+            ∙ (λ i. fds_counted (parts s.volume.part i) (parts s.bend.part i) ((s.cycle + 1) % 32) s)
+        | inr off ↦
+            let parts : (p : ℕ) → p ≡ part_after (fds_runs s) p 1 =
+                λ p. sym (ap (λ (b : Bool). part_after b p 1) off) in
+            if_false _ _ off ∙ (λ i. fds_counted (parts s.volume.part i) (parts s.bend.part i) (count i) s)
+    ]
+  where
+    counts : (c : ℕ) → c < 32 → cond (leb 31 c) 0 (c + 1) ≡ (c + 1) % 32
+    counts c low =
+        elim (either (leb 31 c)) [
+            inl last ↦
+                let full : c ≡ 31 = grind only (last, low) in
+                if_true 0 (c + 1) last ∙ omega only (full)
+            | inr before ↦
+                let more : c < 31 = grind only (before) in
+                if_false 0 (c + 1) before ∙ omega only (more)
+        ]
+
+-- One calm cycle.
+pub fds_one : (s : FdsSound) (v : List ℕ) → 0 < fds_calm s → fds_sound_clock s true v ≡ fds_passed s 1 (fds_next s v)
+fds_one s v calm =
+    ap (λ (x : FdsSound).
+            fds_latch (cond (eqb (bit_and s.cycle 15) 15) (fds_step_wave (fds_step_table x v)) x) v)
+        (shaped s calm)
+    ∙ by_case (eqb (bit_and s.cycle 15) 15)
+  where
+    by_case : (moves : Bool)
+        → fds_latch (cond moves (fds_step_wave (fds_step_table (fds_passed s 1 s) v)) (fds_passed s 1 s)) v
+            ≡ fds_passed s 1 (cond moves (fds_move s v) (fds_latch s v))
+    by_case true =
+        fds_move_counted (part_after (fds_runs s) s.volume.part 1) (part_after (fds_runs s) s.bend.part 1)
+            ((s.cycle + 1) % 32) s v
+    by_case false = refl
+
+passed_none : (s : FdsSound) → s.cycle < 32 → fds_passed s 0 s ≡ s
+passed_none s low =
+    let count : (s.cycle + 0) % 32 ≡ s.cycle = omega only (low) in
+    λ i. fds_counted (part_none (fds_runs s) s.volume.part i) (part_none (fds_runs s) s.bend.part i) (count i) s
+
+-- Cycles that bring nothing new, after what the converter has taken.
+stays : (j : ℕ) (x : FdsSound) (v : List ℕ) → x.cycle < 32 → j ≤ fds_calm x → fds_latch x v ≡ x
+    → ((i : ℕ) → i < j → cond (eqb (bit_and ((x.cycle + i) % 32) 15) 15) (fds_move x v) x ≡ x)
+    → fds_ran j true v x ≡ fds_passed x j x
+stays zero x v low calm latched rests =
+    iterate_none (λ (y : FdsSound). fds_sound_clock y true v) x ∙ sym (passed_none x low)
+stays (suc j) x v low calm latched rests =
+    let clock : FdsSound → FdsSound = λ y. fds_sound_clock y true v in
+    let runs : Bool = fds_runs x in
+    let p : ℕ = part_after runs x.volume.part j in
+    let q : ℕ = part_after runs x.bend.part j in
+    let c : ℕ = (x.cycle + j) % 32 in
+    let z : FdsSound = fds_passed x j x in
+    let moves : Bool = eqb (bit_and c 15) 15 in
+    let before : fds_ran j true v x ≡ z =
+        stays j x v low (omega only (calm)) latched (λ i less. rests i (omega only (less))) in
+    let room : 0 < fds_calm z =
+        fds_calm_later x j 1 z low (refl, refl, refl, refl, refl) (omega only (calm)) in
+    let same : fds_next z v ≡ z =
+        (λ i. cond moves (fds_move_counted p q c x v i) (fds_counted p q c (latched i)))
+        ∙ choice_in (fds_counted p q c) moves (fds_move x v) x
+        ∙ ap (fds_counted p q c) (rests j omega) in
+    let count : (c + 1) % 32 ≡ (x.cycle + suc j) % 32 = omega in
+    iterate_step clock j x
+    ∙ ap clock before
+    ∙ fds_one z v room
+    ∙ ap (fds_passed z 1) same
+    ∙ (λ i. fds_counted (part_next runs x.volume.part j i) (part_next runs x.bend.part j i) (count i) x)
+
+-- The next cycle, and those after it that bring nothing new.
+goes_on : (j : ℕ) (s : FdsSound) (v : List ℕ) → suc j ≤ fds_calm s
+    → ((i : ℕ) → i < j
+        → cond (eqb (bit_and (((s.cycle + 1) % 32 + i) % 32) 15) 15) (fds_move (fds_next s v) v) (fds_next s v)
+            ≡ fds_next s v)
+    → fds_ran (suc j) true v s ≡ fds_passed s (suc j) (fds_next s v)
+goes_on j s v calm rests =
+    let clock : FdsSound → FdsSound = λ y. fds_sound_clock y true v in
+    let runs : Bool = fds_runs s in
+    let low : s.cycle < 32 = fds_calm_cycle s (suc j) omega calm in
+    let y : FdsSound = fds_next s v in
+    let x : FdsSound = fds_passed s 1 y in
+    let p : ℕ = part_after runs s.volume.part 1 in
+    let q : ℕ = part_after runs s.bend.part 1 in
+    let c : ℕ = (s.cycle + 1) % 32 in
+    let keeps = next_keeps s v in
+    let later : FdsLater s 1 x = (refl, refl, refl, keeps.0, keeps.1) in
+    let first : clock s ≡ x = fds_one s v (omega only (calm)) in
+    let rest : fds_ran j true v x ≡ fds_passed x j x =
+        stays j x v omega (fds_calm_later s 1 j x low later (omega only (calm)))
+            (ap (fds_counted p q c) (next_latched s v))
+            (λ i less.
+                (λ k. cond (eqb (bit_and ((c + i) % 32) 15) 15) (fds_move_counted p q c y v k) (fds_counted p q c y))
+                ∙ choice_in (fds_counted p q c) (eqb (bit_and ((c + i) % 32) 15) 15) (fds_move y v) y
+                ∙ ap (fds_counted p q c) (rests i less)) in
+    let same : fds_runs x ≡ runs = runs_kept s 1 x later in
+    let count : (c + j) % 32 ≡ (s.cycle + suc j) % 32 = omega in
+    iterate_first clock j s
+    ∙ ap (fds_ran j true v) first
+    ∙ rest
+    ∙ (λ i. fds_counted (part_after (same i) p j) (part_after (same i) q j) (count i) y)
+    ∙ (λ i. fds_counted (part_more runs s.volume.part j i) (part_more runs s.bend.part j i) ((s.cycle + suc j) % 32) y)
+
+-- Theorem: up to the first move, or from one to the next.
+pub fds_begins : (n : ℕ) (s : FdsSound) (v : List ℕ) → 0 < n → n ≤ fds_calm s
+    → n ≤ cond (eqb (bit_and s.cycle 15) 15) 16 (15 - s.cycle % 16)
+    → fds_ran n true v s ≡ fds_passed s n (fds_next s v)
+fds_begins zero s v some calm short = absurd (omega only (some))
+fds_begins (suc j) s v some calm short =
+    goes_on j s v calm (λ i less.
+        let not_yet : eqb (bit_and (((s.cycle + 1) % 32 + i) % 32) 15) 15 ≡ false =
+            quiet i less (either (eqb (bit_and s.cycle 15) 15)) in
+        if_false (fds_move (fds_next s v) v) (fds_next s v) not_yet)
+  where
+    quiet : (i : ℕ) → i < j → (eqb (bit_and s.cycle 15) 15 ≡ true) ⊎ (eqb (bit_and s.cycle 15) 15 ≡ false)
+        → eqb (bit_and (((s.cycle + 1) % 32 + i) % 32) 15) 15 ≡ false
+    quiet i less (inl moves) =
+        let sixteen : suc j ≤ 16 =
+            subst (λ (b : Bool). suc j ≤ cond b 16 (15 - s.cycle % 16)) moves short in
+        let here : bit_and s.cycle 15 ≡ 15 = grind only (moves) in
+        let before : bit_and s.cycle 15 ≡ s.cycle % 16 = bit_and-two-pow-sub-one 4 s.cycle in
+        let there : bit_and (((s.cycle + 1) % 32 + i) % 32) 15 ≡ ((s.cycle + 1) % 32 + i) % 32 % 16 =
+            bit_and-two-pow-sub-one 4 (((s.cycle + 1) % 32 + i) % 32) in
+        let small : bit_and (((s.cycle + 1) % 32 + i) % 32) 15 < 15 =
+            omega only (sixteen, here, before, there, less) in
+        grind only (small)
+    quiet i less (inr waits) =
+        let few : suc j ≤ 15 - s.cycle % 16 =
+            subst (λ (b : Bool). suc j ≤ cond b 16 (15 - s.cycle % 16)) waits short in
+        let there : bit_and (((s.cycle + 1) % 32 + i) % 32) 15 ≡ ((s.cycle + 1) % 32 + i) % 32 % 16 =
+            bit_and-two-pow-sub-one 4 (((s.cycle + 1) % 32 + i) % 32) in
+        let small : bit_and (((s.cycle + 1) % 32 + i) % 32) 15 < 15 = omega only (few, there, less) in
+        grind only (small)
+
+-- Theorem: with the wave stopped the converter takes one sample, and that is all.
+pub fds_stopped : (n : ℕ) (s : FdsSound) (v : List ℕ) → 0 < n → n ≤ fds_calm s → eqb (bit_and s.high 128) 0 ≡ false
+    → fds_ran n true v s ≡ fds_passed s n (fds_latch s v)
+fds_stopped zero s v some calm halted = absurd (omega only (some))
+fds_stopped (suc j) s v some calm halted =
+    let keeps = next_keeps s v in
+    let still : eqb (bit_and (fds_next s v).high 128) 0 ≡ false =
+        ap (λ (h : ℕ). eqb (bit_and h 128) 0) keeps.0 ∙ halted in
+    let same : fds_next s v ≡ fds_latch s v =
+        ap (λ (x : FdsSound). cond (eqb (bit_and s.cycle 15) 15) x (fds_latch s v)) (halted_move s v halted)
+        ∙ choice_none (eqb (bit_and s.cycle 15) 15) (fds_latch s v) in
+    goes_on j s v calm (λ i less.
+        let moves : Bool = eqb (bit_and (((s.cycle + 1) % 32 + i) % 32) 15) 15 in
+        ap (λ (x : FdsSound). cond moves x (fds_next s v)) (halted_move (fds_next s v) v still ∙ next_latched s v)
+        ∙ choice_none moves (fds_next s v))
+    ∙ ap (fds_passed s (suc j)) same
+
+-- Theorem: what calm cycles keep, and what they count.
+pub fds_later : (i : ℕ) (s : FdsSound) (v : List ℕ) → s.cycle < 32 → i ≤ fds_calm s
+    → FdsLater s i (fds_ran i true v s)
+fds_later zero s v low calm =
+    subst (FdsLater s 0) (sym (iterate_none (λ (y : FdsSound). fds_sound_clock y true v) s))
+        ( sym (part_none (fds_runs s) s.volume.part)
+        , sym (part_none (fds_runs s) s.bend.part)
+        , omega only (low)
+        , refl
+        , refl
+        )
+fds_later (suc i) s v low calm =
+    let clock : FdsSound → FdsSound = λ y. fds_sound_clock y true v in
+    let x : FdsSound = fds_ran i true v s in
+    let so_far : FdsLater s i x = fds_later i s v low (omega only (calm)) in
+    let room : 0 < fds_calm x = fds_calm_later s i 1 x low so_far (omega only (calm)) in
+    let runs : fds_runs x ≡ fds_runs s = runs_kept s i x so_far in
+    let keeps = next_keeps x v in
+    subst (FdsLater s (suc i)) (sym (iterate_step clock i s ∙ fds_one x v room))
+        ( (λ k. part_after (runs k) (so_far.0 k) 1) ∙ part_next (fds_runs s) s.volume.part i
+        , (λ k. part_after (runs k) (so_far.1 k) 1) ∙ part_next (fds_runs s) s.bend.part i
+        , omega only (so_far.2)
+        , keeps.0 ∙ so_far.3
+        , keeps.1 ∙ so_far.4
+        )
+
+pub fds_passed_is : (s : FdsSound) (n : ℕ) (x : FdsSound) → FdsLater s n x → fds_passed s n x ≡ x
+fds_passed_is s n x later = λ k. fds_counted (sym later.0 k) (sym later.1 k) (sym later.2 k) x
+
+-- ============================================================================
+-- Switched off
+-- ============================================================================
+
+-- Theorem: the first cycle makes it silent, and the others only count.
+pub fds_silent : (k : ℕ) (s : FdsSound) (v : List ℕ)
+    → fds_ran (suc k) false v s
+        ≡ record (fds_sound_clock s false v) { cycle = ((fds_sound_clock s false v).cycle + k) % 32 }
+fds_silent zero s v =
+    let low : (fds_sound_clock s false v).cycle < 32 = counted s.cycle in
+    let same : (fds_sound_clock s false v).cycle ≡ ((fds_sound_clock s false v).cycle + 0) % 32 = omega only (low) in
+    iterate_one (λ (y : FdsSound). fds_sound_clock y false v) s
+    ∙ (λ i. record (fds_sound_clock s false v) { cycle = same i })
+  where
+    counted : (c : ℕ) → cond (leb 31 c) 0 (c + 1) < 32
+    counted c =
+        elim (either (leb 31 c)) [
+            inl past ↦ omega only (if_true 0 (c + 1) past)
+            | inr before ↦
+                let more : c < 31 = grind only (before) in
+                omega only (if_false 0 (c + 1) before, more)
+        ]
+fds_silent (suc k) s v =
+    let clock : FdsSound → FdsSound = λ y. fds_sound_clock y false v in
+    let c : ℕ = (clock s).cycle in
+    let next : cond (leb 31 ((c + k) % 32)) 0 ((c + k) % 32 + 1) ≡ (c + suc k) % 32 = turned (c + k) ∙ omega in
+    iterate_step clock (suc k) s
+    ∙ ap clock (fds_silent k s v)
+    ∙ (λ i. record (clock s) { cycle = next i })
+  where
+    turned : (a : ℕ) → cond (leb 31 (a % 32)) 0 (a % 32 + 1) ≡ (a + 1) % 32
+    turned a =
+        elim (either (leb 31 (a % 32))) [
+            inl last ↦
+                let full : 31 ≤ a % 32 = grind only (last) in
+                if_true 0 (a % 32 + 1) last ∙ omega only (full)
+            | inr before ↦
+                let more : a % 32 < 31 = grind only (before) in
+                if_false 0 (a % 32 + 1) before ∙ omega only (more)
+        ]
