@@ -10,7 +10,7 @@ Pins each PPU review item in lane `ppu30` against NESdev documentation:
 - Finding 12: Odd-frame skip executes the RD half of the 2nd unused nametable
   fetch at `(0, 0)` and updates `bg.latch_nt`.
 - Finding 5: Disabling rendering while a `$2007` read is pending preserves
-  `out_pipe` (two video pixels) and `ppudata_read_cooldown`.
+  the pixels on their way to the screen.
 - Verification checks for already-fixed Findings 4, 7, and 13.
 """
 import os
@@ -572,7 +572,7 @@ class Finding12OddFrameDummyNtTests(unittest.TestCase):
 
 class Finding5Pending2007OnRenderDisableTests(unittest.TestCase):
     """Finding 5: Turning rendering off while a `$2007` read is pending must
-    NOT clear `out_pipe` (two video pixels) or `ppudata_read_cooldown`.
+    NOT clear the pixels on their way to the screen.
 
     https://www.nesdev.org/wiki/PPU_registers#PPUDATA
     https://www.nesdev.org/wiki/PPU_rendering

@@ -506,7 +506,7 @@ class PpuPaletteTests(unittest.TestCase):
             "px 3 0",
             # Point v outside palette -> backdrop $3F00 (0x16 & 0x30 = 0x10, emphasis 0x140 -> 0x150)
             "w 6 0x20",
-            "w 6 0x00",
+            "W 6 0x00",
             "t 8",  # the colour of x=5 is read next, and the new `v` counts from the fifth dot on
             "px 8 0",
             "px 9 0",
@@ -538,15 +538,17 @@ class PpuPaletteTests(unittest.TestCase):
             "w 6 0x01",
             "r 7",  # buffers 0x22, v -> $2002
             "t 6",
-            "r 7",  # returns 0x22, v -> $2003
+            "R 7",  # returns 0x22; the PPU's own half is under way
             "t 3",  # only 1 CPU cycle later
-            "r 7",  # returns the address on the bus, v -> $2004, buffers 0x44
-            "t 6",
-            "r 7",  # returns 0x44, buffers 0x55, v -> $2005
+            "R 7",  # the buffer still has 0x22 as the PPU is selected,
+            "t 1",  # but the first read ends in the dot that begins before the CPU takes the byte
+            "pins 0",  # and the CPU gets the address on the bus
+            "t 8",
+            "r 7",  # returns 0x44, so v had come to $2003 and $2004; buffers 0x55
             "t 6",
             "r 7",  # returns 0x55
         )
-        self.assertEqual(out, ["00", "22", "02", "44", "55"])
+        self.assertEqual(out, ["00", "22", "22", "02", "44", "55"])
 
     def test_greyscale_counts_as_the_colour_is_read(self):
         # https://www.nesdev.org/wiki/PPU_rendering

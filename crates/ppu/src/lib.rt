@@ -67,28 +67,15 @@ pub const PPUDATA_WRITE_FINISH: u8 = PPUDATA_READ_MAX + 1;
 /// `7..=12` = write).
 pub const PPUDATA_PENDING_MAX: u8 = PPUDATA_READ_MAX * 2;
 
-/// Dots after an access to `$2007` outside rendering in which another one is taken for its
-/// neighbour. Two accesses in CPU cycles that follow one another, such as an indexed read's dummy
-/// and its real read, are 3 dots apart (or 4 on PAL), and all others 6 or more, so any value from
-/// 4 to 6 does the same. What the second of two such accesses does depends on the position of the
-/// clocks (`registers::loses_second`, docs/semantics-ppu.md).
-/// https://www.nesdev.org/wiki/PPU_registers#PPUDATA
-pub const PPUDATA_READ_COOLDOWN_DOTS: u8 = 6;
-
-/// `ppudata_read_cooldown` after a read that was lost (`7..=12`), and after a write that followed
-/// another access in the cycle before (`13..=18`). Each counts down six dots.
-pub const PPUDATA_LOST_COOLDOWN: u8 = PPUDATA_READ_COOLDOWN_DOTS * 2;
-pub const PPUDATA_WRITE_COOLDOWN: u8 = PPUDATA_READ_COOLDOWN_DOTS * 3;
-
 /// The longest wait in `mask_delay`: a write to `$2001` turns rendering on or off from the first
 /// dot that begins after M2 has fallen (`registers::Moment`). That is two dots after the write in
 /// one position of the CPU's and the PPU's clocks and one in the other three.
 /// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
 pub const MASK_WAIT_MAX: u8 = 2;
 
-/// The longest wait in `v_copy_delay`: while rendering, the second write to `$2006` copies `t` to
-/// `v` in the first dot that begins after M2 has fallen, three dots after the write in one
-/// position of the clocks and two in the other three.
+/// The longest wait in `v_copy_delay`: the second write to `$2006` copies `t` to `v` in the first
+/// dot that begins after M2 has fallen, three dots after the write in one position of the clocks
+/// and two in the other three.
 /// https://www.nesdev.org/wiki/PPU_scrolling#$2006_second_write_(w_is_1)
 pub const V_COPY_WAIT_MAX: u8 = 3;
 
@@ -193,8 +180,7 @@ pub struct Ppu {
     pub mask_out: u8,
     /// Dots until `ctrl_out` and `mask_out` follow a write, 0 if they have.
     pub out_wait: u8,
-    /// Countdown for the 3-dot delayed `t -> v` transfer after the second
-    /// $2006 write during rendering.
+    /// Dots until the second write to `$2006` copies `t` to `v`, 0 if none is under way.
     /// https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
     pub v_copy_delay: u8,
     pub oam_addr: u8,
@@ -208,14 +194,16 @@ pub struct Ppu {
     pub addr_latch: u8,
     /// Last byte driven onto AD0..AD7 by a PPU bus read.
     pub bus_data: u8,
-    /// Countdown for the 6-dot $2007 access state machine during rendering:
+    /// Countdown to the PPU's own half of an access to `$2007`, in dots:
     /// `0` = idle, `1..=6` = pending read (completes at `1`),
     /// `7..=12` = pending write increment (completes at `7`).
     /// https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
     pub ppudata_read_pending: u8,
-    /// Cooldown in dots after a non-rendering $2007 read (0..=6).
-    /// https://www.nesdev.org/wiki/PPU_registers#PPUDATA
-    pub ppudata_read_cooldown: u8,
+    /// 1 from a read of `$2004` while the PPU renders to the end of the next dot, if that dot begins
+    /// before `io_latch` closes: the latch then holds what OAM shows in that dot, although the CPU
+    /// has taken the byte of the one before. 0 otherwise.
+    /// https://www.nesdev.org/wiki/PPU_registers#Ports
+    pub latch_follows: u8,
     pub io_latch: u8,
     /// Independent decay age (in dots) for each bit of `io_latch`.
     /// https://www.nesdev.org/wiki/PPU_registers
@@ -247,7 +235,7 @@ pub struct Ppu {
     ghost mask_delay_ok: { mask_delay ≤ 2 },
     ghost v_copy_delay_ok: { v_copy_delay ≤ 3 },
     ghost ppudata_read_pending_ok: { ppudata_read_pending ≤ 12 },
-    ghost ppudata_read_cooldown_ok: { ppudata_read_cooldown ≤ 18 },
+    ghost latch_follows_ok: { latch_follows ≤ 1 },
     ghost out_wait_ok: { out_wait ≤ 2 },
 }
 
@@ -312,7 +300,7 @@ impl Ppu {
             addr_latch: 0,
             bus_data: 0,
             ppudata_read_pending: 0,
-            ppudata_read_cooldown: 0,
+            latch_follows: 0,
             io_latch: 0,
             latch_age: [0u64; 8],
             vblank: power_on_vblank,
@@ -434,7 +422,7 @@ impl Ppu {
         self.addr_latch = 0;
         self.bus_data = 0;
         self.ppudata_read_pending = 0;
-        self.ppudata_read_cooldown = 0;
+        self.latch_follows = 0;
         self.pixel = pixel::PixelState::new();
         self.odd_frame = false;
         self.warming_up = self.warmup_enabled;
@@ -471,16 +459,17 @@ impl Ppu {
         let line = self.scanline;
         let dot = self.dot;
         let addr = self.oam_addr;
+        let own = pixel::own_address(self);
         registers::tick_decay(self);
         self.count_waits();
         self.tick_line(line, dot, &t, cart, video);
-        self.end_dot(addr);
+        self.end_dot(addr, cart);
+        self.pixel.own = own;
         self.tick_mask(cart);
         timing::advance_dot(self, &t, video);
     }
 
-    /// Counts one dot of what waits for its time: the end of the cooldown after an access to
-    /// `$2007`, and the two sprite flags that show one dot late.
+    /// Sets the sprite overflow flag, which shows one dot late.
     fn count_waits(&mut self)
         ensures keeps_pos {
             (self.new.region ≡ self.old.region)
@@ -490,12 +479,6 @@ impl Ppu {
         }
         ensures sem { self.new ≡ specs.ppu_count_waits self.old }
     {
-        let wait = self.ppudata_read_cooldown;
-        if wait == PPUDATA_READ_COOLDOWN_DOTS + 1 || wait == PPUDATA_LOST_COOLDOWN + 1 {
-            self.ppudata_read_cooldown = 0;
-        } else if wait > 0 {
-            self.ppudata_read_cooldown = wait - 1;
-        }
         if self.sprite_overflow_pending {
             self.sprite_overflow = true;
             self.sprite_overflow_pending = false;
@@ -517,9 +500,7 @@ impl Ppu {
         }
     {
         let access = background::access_lands(self);
-        if self.ppudata_read_pending > 0 && !timing::is_rendering(self) {
-            registers::finish_access(self, cart);
-        }
+        let finishes = self.ppudata_read_pending > 0 && !timing::is_rendering(self);
         let shown = self.spr.oam_read_latch;
         let addr = self.oam_addr;
         let ptr = self.spr.oam2_addr;
@@ -535,6 +516,9 @@ impl Ppu {
         } else {
             self.tick_blank(line, dot, t, cart);
         }
+        if finishes {
+            registers::finish_access(self, cart);
+        }
         if line < t.visible_lines || line == t.pre_render_line {
             if background::starts_early(self) {
                 background::open_bus(self, dot, cart);
@@ -542,21 +526,29 @@ impl Ppu {
         }
     }
 
-    /// The end of a dot: the address of a second write to `$2006` that lands in an odd one, or the
-    /// wait for it, and OAMADDR (`addr`, as it was before the dot), which stays when a write to
-    /// `$2003` holds it.
-    fn end_dot(&mut self, addr: u8)
+    /// The end of a dot: the address of a second write to `$2006`, or the wait for it; OAMADDR
+    /// (`addr`, as it was before the dot), which stays when a write to `$2003` holds it; and the
+    /// latch of the PPU's data pins, which can still follow OAM after a read of `$2004`.
+    ///
+    /// Outside rendering the PPU's address bus holds `v`, including $3F00-$3FFF (where A12 is high).
+    /// ALE stays low, so the octal latch keeps the address of the last access or fetch.
+    /// https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+    fn end_dot(&mut self, addr: u8, cart: &mut Cart)
         ensures keeps_pos {
             (self.new.region ≡ self.old.region)
             × (self.new.scanline ≡ self.old.scanline)
             × (self.new.dot ≡ self.old.dot)
             × (self.new.vblanks ≡ self.old.vblanks)
         }
-        ensures sem { self.new ≡ specs.ppu_end_dot self.old addr }
+        ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+        ensures sem { (self.new, cart.new) ≡ specs.ppu_end_dot self.old addr cart.old }
     {
         if self.v_copy_delay == 1 {
             self.v = self.t;
             self.v_copy_delay = 0;
+            if !timing::is_rendering(self) {
+                cart.ppu_addr(self.v & 0x3FFF);
+            }
         } else if self.v_copy_delay > 0 {
             self.v_copy_delay -= 1;
         }
@@ -564,10 +556,13 @@ impl Ppu {
             self.oam_addr = addr;
         }
         self.spr.addr_held = 0;
+        if self.latch_follows > 0 {
+            self.latch_follows = 0;
+            registers::refresh_latch(self, self.spr.oam_read_latch, 0xFF);
+        }
         self.bg.was_on = self.rendering_active;
         self.pixel.fine_x = self.fine_x;
         self.pixel.mask = self.mask;
-        pixel::count_held(self);
         if self.out_wait > 0 {
             self.out_wait -= 1;
             if self.out_wait == 0 {
@@ -723,10 +718,6 @@ impl Ppu {
         let was_rendering = self.rendering_active;
         self.rendering_active = self.mask_next_active;
         if was_rendering && !self.rendering_active {
-            if self.v_copy_delay > 0 {
-                self.v = self.t;
-                self.v_copy_delay = 0;
-            }
             // When rendering is disabled, the PPU drives the low 14 bits of `v`
             // (including $3F00-$3FFF, so A12 goes directly to the cartridge)
             // without pulsing ALE (so the external 74LS373 `addr_latch` holds).
@@ -822,20 +813,29 @@ impl Ppu {
     }
 
     /// The byte that a read of `$2007` returns while the PPU fills its buffer: what is on the pins that
-    /// the low half of the address and the memory's byte share. In an odd dot that is the address,
-    /// and in an even one the byte. Read from the 2C02's netlist in all four positions of the clocks
-    /// (docs/semantics-ppu.md).
+    /// the low half of the address and the memory's byte share. While the PPU renders that is the
+    /// address in an odd dot and the byte in an even one. Otherwise it is the address, and if the
+    /// dot began well before (`settled`) the byte, of which bit 0 is still the address's. Read from
+    /// the 2C02's netlist in all four positions of the clocks (docs/semantics-ppu.md), and what the
+    /// readme of NES-INC2007Alignment lists.
+    /// https://github.com/100thCoin/NES-INC2007Alignment
     /// https://www.nesdev.org/wiki/PPU_pinout
-    pub fn take_pins(&mut self) -> u8
+    pub fn take_pins(&mut self, settled: bool) -> u8
         ensures keeps_pos {
             (self.new.region ≡ self.old.region)
             × (self.new.scanline ≡ self.old.scanline)
             × (self.new.dot ≡ self.old.dot)
             × (self.new.vblanks ≡ self.old.vblanks)
         }
-        ensures sem { (self.new, result) ≡ specs.ppu_take_pins self.old }
+        ensures sem { (self.new, result) ≡ specs.ppu_take_pins self.old settled }
     {
-        let byte = if self.dot & 1 == 0 { self.addr_latch } else { self.bus_data };
+        let byte = if !timing::is_rendering(self) {
+            if settled { (self.bus_data & 0xFE) | (self.addr_latch & 1) } else { self.addr_latch }
+        } else if self.dot & 1 == 0 {
+            self.addr_latch
+        } else {
+            self.bus_data
+        };
         registers::refresh_latch(self, byte, 0xFF);
         byte
     }
