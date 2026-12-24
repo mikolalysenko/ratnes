@@ -69,6 +69,16 @@ def image(archive):
         return z.read(inner)
 
 
+def title(name):
+    """The first game of the folder whose title begins with a name, or else has it in it."""
+    folder = Path(os.environ.get("RATNES_GAMES", "/games")) / "nes-zips"
+    titles = sorted(p.stem for p in folder.glob("*.zip"))
+    found = [t for t in titles if t.startswith(name)] or [t for t in titles if name in t]
+    if not found:
+        sys.exit(f"no game is called {name}")
+    return found[0]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("exe")

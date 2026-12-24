@@ -3,7 +3,7 @@ and counts which function it was in.
 
     python3 -B tools/bench/sample.py [--game NAME] [--lines FUNCTION] EXE ARG ..
 
-With --game, the word ROM among the arguments stands for that game of games.txt. x86-64 Linux
+With --game, the word ROM among the arguments stands for that game of the folder. x86-64 Linux
 only. Inlined functions count for the one they were inlined into; --lines breaks one function
 down by address, for reading beside objdump -d.
 """
@@ -68,7 +68,7 @@ def main():
             import speed
             folder = Path(os.environ.get("RATNES_GAMES", "/games")) / "nes-zips"
             rom = Path(temp) / "game.nes"
-            rom.write_bytes(speed.image(folder / (next(speed.games(args.game)) + ".zip")))
+            rom.write_bytes(speed.image(folder / (speed.title(args.game) + ".zip")))
             command = [str(rom) if word == "ROM" else word for word in command]
         table = symbols(command[0])
         starts = [at for at, _ in table]
