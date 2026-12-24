@@ -33,7 +33,9 @@ nametable 0. It is the race that https://www.nesdev.org/wiki/PPU_registers#Bit_0
 dot 257, with bit 1. *Double Dragon* runs into it. `42` reads $2004 and then $2002, twelve times, while
 sprites are evaluated, and its eight programs begin a cycle apart. The low five bits of $2002 come from the
 latch behind the PPU's data pins, which follows OAM until the PPU sees M2 fall: in three of the positions
-they are often not those of the byte that $2004 returned.
+they are often not those of the byte that $2004 returned. `off` accesses $2007 in neighbouring cycles with
+rendering off: INC $2007 and INC $20FF,X in the palettes, whose second write goes to both colours and never to
+the memory beneath, and STA $20FF,X in a nametable.
 
 `ConsoleTests` runs blargg's programs whose output depends on the position, for which the programs
 themselves list what consoles print.
@@ -166,7 +168,37 @@ class ChipTests(unittest.TestCase):
                     got = run.result()[RESULTS : RESULTS + len(want)]
                     self.assertEqual(got.hex(), want.hex())
         self.assertEqual({group for group, *_ in rows}, set(
-            "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr all 1o 3v 3s w3 134 le 7rr 7rww 7rrww v304 42".split()))
+            "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr all 1o 3v 3s w3 134 le 7rr 7rww 7rrww v304 42 off".split()))
+
+
+# The bytes at these addresses after INC $2007, and after INC $2007,X, on an RP2A03G with an RP2C02G: the
+# readme of NES-INC2007Alignment, https://github.com/100thCoin/NES-INC2007Alignment. It numbers the positions by
+# what its program finds, so ours, 0 to 3, are its phases 1, 2, 3 and 0. Every byte was $00 before, $55 was in
+# the read buffer and $2110 the address.
+PLACES = [0x2101, 0x2110, 0x2111, 0x2112, 0x2113, 0x2114, 0x2156]
+ON_A_CONSOLE = {
+    "INC": (bytes.fromhex("EE 07 20"), ["00 00 11 56 00 00 56"] * 3 + ["00 00 11 00 00 00 56"]),
+    "INC,X": (bytes.fromhex("A2 08 FE FF 20"), [
+        "00 00 00 12 56 00 56", "00 00 11 12 11 00 00", "01 00 00 12 01 00 00", "00 00 11 00 00 00 56"]),
+}
+
+
+def at(address):
+    return bytes([0xA9, address >> 8, 0x8D, 6, 0x20, 0xA9, address & 0xFF, 0x8D, 6, 0x20])
+
+
+class WritesInNeighbouringCyclesTests(unittest.TestCase):
+    def test_rendering_off_on_a_console(self):
+        clear = at(0x2100) + bytes.fromhex("A9 00 A2 60 8D 07 20 CA D0 FA")
+        ready = at(0x2200) + bytes.fromhex("A9 55 8D 07 20") + at(0x2200) + bytes.fromhex("AD 07 20") + at(0x2110)
+        back = b"".join(at(place) + bytes([0xAD, 7, 0x20, 0xAD, 7, 0x20, 0x8D, n, RESULTS >> 8])
+                        for n, place in enumerate(PLACES))
+        with tempfile.TemporaryDirectory(prefix="ratnes_inc_") as folder:
+            for name, (instruction, consoles) in ON_A_CONSOLE.items():
+                for position, want in enumerate(consoles):
+                    with self.subTest(instruction=name, position=position):
+                        ram = ram_after(folder, "inc", clear + ready + instruction + back, 1600, position)
+                        self.assertEqual(ram[RESULTS : RESULTS + len(PLACES)].hex(" "), want)
 
 
 # Where `bank_switcher` writes to its board, and the bank that comes in.

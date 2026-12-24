@@ -216,11 +216,7 @@ pub fn write_with_bus(
         4 => write_oam_data(ppu, data),
         5 => write_scroll(ppu, data, prev_bus, moment),
         6 => write_addr(ppu, data, prev_bus, moment),
-        // The PPU's own half of the access comes later, and stores what is in the I/O latch
-        // (`finish_access`) or, while rendering, something else (`background::bus_ale`,
-        // `background::names_ale`).
-        // https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
-        7 => begin_access(ppu, super::PPUDATA_READ_MAX + access_wait(moment), moment, cart),
+        7 => write_data(ppu, data, moment, cart),
         _ => {}
     }
 }
@@ -591,10 +587,10 @@ fn address_step(ppu: &Ppu) -> u16
     if ppu.ctrl & 0x04 != 0 { 32 } else { 1 }
 }
 
-/// Starts an access to `$2007`; `wait` is its count of dots, as in `Ppu::ppudata_read_pending`. One from the CPU cycle before may still be under way. A read and a
-/// write then both end in their time; but of two reads, or two writes, the first ends one dot
-/// early, or in one position of the clocks the second is lost. Read from the 2C02's netlist in all
-/// four positions (docs/semantics-ppu.md).
+/// Starts an access to `$2007`; `wait` is its count of dots, as in `Ppu::ppudata_read_pending`. One
+/// from the CPU cycle before may still be under way. A read and a write then both end in their time;
+/// but of two reads, or two writes, the first ends one dot early, or in one position of the clocks
+/// the second is lost. Read from the 2C02's netlist in all four positions (docs/semantics-ppu.md).
 /// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
 fn begin_access(ppu: &mut Ppu, wait: u8, moment: Moment, cart: &mut Cart)
     requires { wait ≤ 12 }
@@ -618,11 +614,49 @@ fn begin_access(ppu: &mut Ppu, wait: u8, moment: Moment, cart: &mut Cart)
     }
     if same && !background::access_lands(ppu) {
         ppu.ppudata_read_pending = first - 1;
-        if first == super::PPUDATA_WRITE_FINISH + 1 {
+        if first == super::PPUDATA_WRITE_FINISH + 1 && timing::is_rendering(ppu) {
             background::store_in_last_dot(ppu, cart);
         }
     }
     ppu.bg.next_access = wait;
+}
+
+/// A write of `data` to `$2007`. The PPU's own half of the access comes later, and stores what is in the
+/// I/O latch (`finish_access`) or, while rendering, something else (`background::bus_ale`,
+/// `background::names_ale`).
+///
+/// With rendering off, the second write of an instruction such as `INC $2007` makes the PPU pull /WR
+/// low for the first while ALE is still high. The low half of the address is on the data pins then, so
+/// the memory stores that byte. As ALE falls, the second byte takes its place on the pins, and the octal
+/// latch catches it as the low half of another address, where /WR, still low, stores it. For a palette
+/// address /WR stays high.
+///
+/// The 2C02's netlist has these pulses in positions 0, 1 and 2. In position 3 M2 rises just as the PPU
+/// decides, and the netlist, which has no delays, gives the first write its usual pulse. The table in the
+/// readme of NES-INC2007Alignment settles that, and what the latch catches: its author's console has both
+/// bytes in every position, and in this one no third, because the second write itself is lost. On
+/// the two others there the first address holds a byte that differs (UNPINNED).
+/// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
+/// https://www.nesdev.org/wiki/PPU_pinout
+/// https://github.com/100thCoin/NES-INC2007Alignment
+fn write_data(ppu: &mut Ppu, data: u8, moment: Moment, cart: &mut Cart)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
+    ensures sem { (ppu.new, cart.new) ≡ specs.reg_write_data ppu.old «data» moment cart.old }
+{
+    let addr = ppu.v & 0x3FFF;
+    let writes = ppu.ppudata_read_pending >= super::PPUDATA_WRITE_FINISH;
+    if writes && addr < 0x3F00 && !timing::is_rendering(ppu) {
+        let low = ppu.addr_latch;
+        cart.ppu_write((addr & 0x3F00) | (low as u16), low, &mut ppu.ciram);
+        ppu.addr_latch = data;
+    }
+    begin_access(ppu, super::PPUDATA_READ_MAX + access_wait(moment), moment, cart);
 }
 
 fn read_data(ppu: &mut Ppu, moment: Moment, cart: &mut Cart) -> u8

@@ -84,7 +84,7 @@ and this is what pins it:
 
 | What | Pinned by |
 | --- | --- |
-| `$2001`, `$2006`, `$2007` in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 196 programs, 72 of them with `$2007` twice or more in neighbouring cycles |
+| `$2001`, `$2006`, `$2007` in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 201 programs, 77 of them with `$2007` twice or more in neighbouring cycles |
 | the same in position 0 | AccuracyCoin (147 of 147), which held the constants to `2..=3`, `>= 3` and `5..=6` |
 | the colour after `$2006` and `$2007` with rendering off and `v` in the palettes | the 2C02's netlist: `tests/test_palette_hack.py`, nine programs in all four positions |
 | `$2007` twice in neighbouring cycles, outside rendering | recorded on consoles, for each position: `double_2007_read.nes`, `dma_2007_read.nes`, `dma_2007_write.nes`, `read_write_2007.nes` |
