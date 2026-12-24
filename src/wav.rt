@@ -16,42 +16,25 @@
 #![dialect(Rust)]
 
 pub const SAMPLE_RATE: u32 = 48_000;
-const MIX_SCALE: u128 = 1_000_000;
+const MIX_SCALE: u64 = 1_000_000;
 
-const TND_A: u128 = 8227;
-const TND_B: u128 = 12241;
-const TND_C: u128 = 22638;
-const TND_ABC: u128 = TND_A * TND_B * TND_C;
+const TND_A: u64 = 8227;
+const TND_B: u64 = 12241;
+const TND_C: u64 = 22638;
+const TND_ABC: u64 = TND_A * TND_B * TND_C;
 
-/// Mixes one CPU cycle's five APU DAC levels to an integer in `0..=MIX_SCALE`.
+/// Mixes one CPU cycle's five APU DAC levels to an integer in `0..=MIX_SCALE`. Both fractions have
+/// had a factor of 100 cancelled, so that they fit.
 /// https://www.nesdev.org/wiki/APU_Mixer
 pub fn mix_levels(pulse1: u8, pulse2: u8, triangle: u8, noise: u8, dmc: u8) -> u64 {
-    let pulse_sum = (pulse1 as u128) + (pulse2 as u128);
-    let pulse_out = if pulse_sum == 0 {
-        0u128
-    } else {
-        let num = 9588u128 * pulse_sum * MIX_SCALE;
-        let den = 812_800u128 + 10_000u128 * pulse_sum;
-        num / den
-    };
+    let pulse_sum = pulse1 as u64 + pulse2 as u64;
+    let pulse_out = 9588 * pulse_sum * (MIX_SCALE / 100) / (8128 + 100 * pulse_sum);
 
-    let tnd_num = (triangle as u128) * (TND_B * TND_C)
-        + (noise as u128) * (TND_A * TND_C)
-        + (dmc as u128) * (TND_A * TND_B);
-    let tnd_out = if tnd_num == 0 {
-        0u128
-    } else {
-        let num = 15_979u128 * tnd_num * MIX_SCALE;
-        let den = 100u128 * TND_ABC + 10_000u128 * tnd_num;
-        num / den
-    };
+    let tnd_num = triangle as u64 * (TND_B * TND_C) + noise as u64 * (TND_A * TND_C) + dmc as u64 * (TND_A * TND_B);
+    let tnd_out = 15_979 * tnd_num * (MIX_SCALE / 100) / (TND_ABC + 100 * tnd_num);
 
     let total = pulse_out + tnd_out;
-    if total > MIX_SCALE {
-        MIX_SCALE as u64
-    } else {
-        total as u64
-    }
+    if total > MIX_SCALE { MIX_SCALE } else { total }
 }
 
 /// Exact rational resampler averaging CPU-cycle mixed values into 48 kHz PCM.
@@ -61,8 +44,11 @@ pub struct Resampler {
     /// Denominator (`hz_num`).
     period: u64,
     phase: u64,
-    acc_sum: i128,
+    acc_sum: i64,
     acc_count: u64,
+    /// The levels that were mixed last, and what they gave.
+    levels: [u8; 5],
+    mixed: i64,
     /// What a filter on the cartridge holds (`cartsound.rt`), times 65,536.
     pub held: i64,
     pub samples: Vec<i16>,
@@ -78,6 +64,8 @@ impl Resampler {
             phase: 0,
             acc_sum: 0,
             acc_count: 0,
+            levels: [0; 5],
+            mixed: 0,
             held: 0,
             samples: Vec::new(),
         }
@@ -86,25 +74,37 @@ impl Resampler {
     /// Feeds one CPU cycle's DAC levels into the resampler, and what the cartridge adds to their mix
     /// (`cartsound.rt`), which can be negative.
     pub fn push(&mut self, pulse1: u8, pulse2: u8, triangle: u8, noise: u8, dmc: u8, beside: i64) {
-        let mixed = mix_levels(pulse1, pulse2, triangle, noise, dmc);
-        self.acc_sum += mixed as i128 + beside as i128;
-        self.acc_count += 1;
-        self.phase += self.step;
-        if self.phase >= self.period {
-            self.phase -= self.period;
-            let avg = self.acc_sum / (self.acc_count as i128);
-            let pcm = (avg * 32_767i128) / (MIX_SCALE as i128);
-            let sample = if pcm > 32_767i128 {
-                32_767i16
-            } else if pcm < -32_768i128 {
-                -32_768i16
-            } else {
-                pcm as i16
-            };
-            self.samples.push(sample);
-            self.acc_sum = 0;
-            self.acc_count = 0;
+        self.push_run([pulse1, pulse2, triangle, noise, dmc], beside, 1);
+    }
+
+    /// The same for `cycles` CPU cycles in a row that have the same levels.
+    pub fn push_run(&mut self, levels: [u8; 5], beside: i64, cycles: u32) {
+        if levels != self.levels {
+            self.levels = levels;
+            self.mixed = mix_levels(levels[0], levels[1], levels[2], levels[3], levels[4]) as i64;
         }
+        let value = self.mixed + beside;
+        let mut left = cycles as u64;
+        while self.phase + self.step * left >= self.period {
+            // Up to the cycle in which the sample is due.
+            let n = (self.period - self.phase + self.step - 1) / self.step;
+            self.phase = self.phase + self.step * n - self.period;
+            self.acc_sum += value * n as i64;
+            self.acc_count += n;
+            left -= n;
+            self.finish_sample();
+        }
+        self.phase += self.step * left;
+        self.acc_sum += value * left as i64;
+        self.acc_count += left;
+    }
+
+    fn finish_sample(&mut self) {
+        let average = self.acc_sum / self.acc_count as i64;
+        let pcm = average * 32_767 / MIX_SCALE as i64;
+        self.samples.push(if pcm > 32_767 { 32_767 } else if pcm < -32_768 { -32_768 } else { pcm as i16 });
+        self.acc_sum = 0;
+        self.acc_count = 0;
     }
 }
 
