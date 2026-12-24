@@ -1,0 +1,413 @@
+//! Boards with counters of their own that `many` leaves out, each in a
+//! section by itself.
+#![dialect(Rust)]
+
+use crate::{Board, Cart};
+use crate::board::counted::{Counted, CountedKind};
+use crate::board::mmc3chip::{Mmc3Chip, Mmc3ChipKind};
+use crate::board::mmc3clone::{Mmc3Clone, Mmc3CloneKind};
+use crate::board::mmc3vram::{Mmc3Vram, Mmc3VramKind};
+use crate::board::multichip::{Chip, MultiChip};
+use crate::board::ntbank::{Ntbank, NtbankKind};
+
+use crate::board::event::Event;
+use crate::board::vrc24::Vrc24;
+use crate::board::vrc5::Vrc5;
+use crate::clones;
+use crate::exp_many;
+use crate::inner;
+use crate::jy_many;
+use crate::many;
+
+/// More than any block's length.
+pub(crate) const FOREVER: u32 = 100_000;
+
+/// Cycles from now in which the counter leaves the interrupt line and the
+/// program's banks alone. None if the board is not one of these.
+#[inline(always)]
+pub fn quiet(cart: &Cart) -> Option<u32> {
+    match &cart.board {
+        Board::Ntbank(b) => ntbank_quiet(b),
+        Board::Counted(b) => Some(counted_quiet(b)),
+        Board::Mmc3Clone(b) => Some(clone_quiet(b)),
+        Board::Mmc3Chip(b) => Some(if b.rewritable() && b.timer > 0 { b.timer - 1 } else { FOREVER }),
+        Board::MultiChip(b) => Some(multichip_quiet(b)),
+        // Until a line of its counter changes, or a new bank comes.
+        Board::Event(b) => {
+            let high = b.mmc1.active_chr_bank() & 0x10 != 0;
+            Some(if !high { STAGE - 1 - (b.timer & (STAGE - 1)) } else if b.timer == 0 && b.held { FOREVER } else { 0 })
+        }
+        Board::Jy(b) => Some(jy_many::quiet(b)),
+        Board::Exp(b) => Some(exp_many::quiet(b)),
+        Board::Disk(b) => Some(clones::disk_quiet(b)),
+        Board::VrcClone(b) => Some(clones::vrc_quiet(b)),
+        Board::Vrc5(b) => Some(if b.irq_on && !b.irq_pending { 0xFFFF - b.irq_count as u32 } else { FOREVER }),
+        _ => None,
+    }
+}
+
+/// `Cart::cpu_clock`, `n` times, as far as it has nothing to do with the
+/// picture chip. False, and nothing done, if the board is not one of these.
+#[inline(always)]
+pub fn clock(cart: &mut Cart, n: u32) -> bool {
+    match &mut cart.board {
+        Board::Ntbank(b) => ntbank_clock(b, n),
+        Board::Mmc1Multi(b) => {
+            b.mmc1.write_cooldown = cooled(b.mmc1.write_cooldown, n);
+            true
+        }
+        Board::Counted(b) => {
+            counted_clock(b, n);
+            true
+        }
+        Board::Mmc3Clone(b) => {
+            clone_clock(b, n);
+            true
+        }
+        Board::Mmc3Vram(b) => {
+            vram_clock(b, n);
+            true
+        }
+        Board::Mmc3Chip(b) => {
+            chip_clock(b, n);
+            true
+        }
+        Board::MultiChip(b) => {
+            multichip_clock(b, n);
+            true
+        }
+        Board::Event(b) => {
+            event_clock(b, n);
+            true
+        }
+        Board::Jy(b) => {
+            jy_many::clock(b, n);
+            true
+        }
+        Board::Exp(b) => exp_many::clock(b, n),
+        // It has a program of its own, which sees all that is on the bus.
+        Board::Pic(b) => {
+            let mut k: u32 = 0;
+            while k < n {
+                b.cpu_clock(&cart.rom.misc);
+                k += 1;
+            }
+            true
+        }
+        Board::Disk(b) => {
+            clones::disk_clock(b, n);
+            true
+        }
+        Board::VrcClone(b) => {
+            clones::vrc_clock(b, n);
+            true
+        }
+        Board::Vrc5(b) => {
+            vrc5_clock(b, n);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether the clock may change the program's banks.
+pub fn turns(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Ntbank(b) => ntbank_licence(b) && b.irq_scaler > 0,
+        Board::Mmc3Chip(b) => b.rewritable() && b.timer > 0,
+        Board::Event(b) => !b.held && b.mmc1.active_chr_bank() & 0x10 != 0,
+        _ => false,
+    }
+}
+
+/// Whether the board is one of these and no interrupt of its depends on the
+/// picture chip.
+pub fn alone(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Ntbank(b) => ntbank_licence(b) || ntbank_count(b),
+        _ => false,
+    }
+}
+
+/// The MMC1's count of cycles since a write.
+pub fn cooled(left: u8, n: u32) -> u8 {
+    if left as u32 > n { left - n as u8 } else { 0 }
+}
+
+// Boards with an MMC3 and a counter that takes other pulses:
+// `board::counted_write`. The MMC3 is the matter of `inner`.
+
+/// Clocks until a bit of a counter that goes up changes, less one.
+fn before_bit(count: u16, bit: u16) -> u32 {
+    bit as u32 - (count & (bit - 1)) as u32 - 1
+}
+
+fn counted_quiet(b: &Counted) -> u32 {
+    match b.kind {
+        CountedKind::M168 => return if b.byte(2) == 0 { before_bit(b.count, 0x0400) } else { FOREVER },
+        CountedKind::M526 => return before_bit(b.count, 0x1000),
+        _ => {}
+    }
+    if b.line || !b.on {
+        return FOREVER;
+    }
+    match b.kind {
+        CountedKind::M83 | CountedKind::M264 => if b.byte(6) == 0 && b.count != 0 { inner::room_83(b) } else { FOREVER },
+        CountedKind::M91 => {
+            if b.byte(15) == 1 { 3 - (b.step & 0x03) as u32 + (b.count as u32 / 5) * 4 } else { FOREVER }
+        }
+        CountedKind::M359 | CountedKind::M540 => if !b.has(8, 0x02) && b.count != 0 { b.count as u32 - 1 } else { FOREVER },
+        _ => FOREVER,
+    }
+}
+
+fn counted_clock(b: &mut Counted, n: u32) {
+    match b.kind {
+        CountedKind::M83 | CountedKind::M264 => if b.byte(6) == 0 && b.on && b.count != 0 { clock_83(b, n); },
+        CountedKind::M91 => if b.byte(15) == 1 && b.on { clock_91(b, n); },
+        CountedKind::M168 => if b.byte(2) == 0 { b.count = up(b.count, n) & 0x0FFF; },
+        CountedKind::M359 | CountedKind::M540 => if !b.has(8, 0x02) && b.on && b.count != 0 {
+            b.line = b.line || n >= b.count as u32;
+            b.count = (b.count as u32).saturating_sub(n) as u16;
+        },
+        CountedKind::M526 => b.count = up(b.count, n) & 0x1FFF,
+        CountedKind::M328 => b.count = up(b.count, n),
+        CountedKind::M104 => clock_104(b, n),
+        _ => {}
+    }
+}
+
+fn up(count: u16, n: u32) -> u16 {
+    count.wrapping_add(n as u16)
+}
+
+fn clock_83(b: &mut Counted, n: u32) {
+    if n > inner::room_83(b) {
+        b.count = 0;
+        b.on = false;
+        b.line = true;
+    } else {
+        b.count = if b.has(1, 0x40) { b.count.wrapping_sub(n as u16) } else { up(b.count, n) };
+    }
+}
+
+/// Mapper 91 takes five away in every fourth cycle.
+fn clock_91(b: &mut Counted, n: u32) {
+    let to = (b.step & 0x03) as u32 + n;
+    let steps = to / 4;
+    b.line = b.line || steps > b.count as u32 / 5;
+    b.count = b.count.wrapping_sub((steps * 5) as u16);
+    b.step = (to & 0x03) as u8;
+}
+
+/// Mapper 104 only times how long its registers are held after power-on.
+fn clock_104(b: &mut Counted, n: u32) {
+    if b.step >= 2 {
+        return;
+    }
+    let to = (b.step as u32) * 0x1_0000 + b.count as u32 + n;
+    b.step = if to >= 0x2_0000 { 2 } else { (to >> 16) as u8 };
+    b.count = if to >= 0x2_0000 { 0 } else { (to & 0xFFFF) as u16 };
+}
+
+// Clones of the MMC3: `board::mmc3clone_write`.
+
+/// Whether the board has the counter of the mapper 40 game.
+fn has_40(b: &Mmc3Clone) -> bool {
+    match b.kind {
+        Mmc3CloneKind::M369 => b.byte(3) != 0,
+        _ => false,
+    }
+}
+
+fn clone_quiet(b: &Mmc3Clone) -> u32 {
+    if has_40(b) { before_bit(b.byte(1) as u16 | (b.byte(2) as u16) << 8, 0x1000) } else { FOREVER }
+}
+
+fn clone_clock(b: &mut Mmc3Clone, n: u32) {
+    if has_40(b) {
+        let count = up(b.byte(1) as u16 | (b.byte(2) as u16) << 8, n) & 0x1FFF;
+        b.regs[1] = (count & 0xFF) as u8;
+        b.regs[2] = (count >> 8) as u8;
+    }
+}
+
+// Boards with an MMC3 and tiles or a timer elsewhere:
+// `board::mmc3vram_555`.
+
+fn vram_clock(b: &mut Mmc3Vram, n: u32) {
+    match b.kind {
+        Mmc3VramKind::M555 => {}
+        _ => return,
+    }
+    let now = b.byte(1) as u32 | (b.byte(2) as u32) << 8 | (b.byte(3) as u32) << 16 | (b.byte(4) as u32 & 0x3F) << 24;
+    let to = if b.byte(0) & 0x08 != 0 { now.wrapping_add(n) } else { 0 };
+    b.regs[1] = (to & 0xFF) as u8;
+    b.regs[2] = ((to >> 8) & 0xFF) as u8;
+    b.regs[3] = ((to >> 16) & 0xFF) as u8;
+    b.regs[4] = ((to >> 24) & 0x3F) as u8;
+}
+
+// Boards with an MMC3 and a chip that is busy at times:
+// `board::mmc3chip`.
+
+const CLOCK: u32 = 1789773;
+
+fn chip_clock(b: &mut Mmc3Chip, n: u32) {
+    match b.kind {
+        Mmc3ChipKind::M594 => {}
+        _ => {
+            b.timer = b.timer.saturating_sub(n);
+            return;
+        }
+    }
+    let rate: u32 = 2000 << (b.byte(3) >> 6);
+    let sum = b.timer + rate * n;
+    let taken = sum / CLOCK;
+    b.timer = sum % CLOCK;
+    b.count = (b.count as u32).saturating_sub(taken) as u16;
+}
+
+// Boards that hold several chips, one at a time: `board::multichip_write`.
+
+fn multichip_quiet(b: &MultiChip) -> u32 {
+    match b.chip() {
+        Chip::Vrc => vrc24_quiet(&b.vrc),
+        _ => FOREVER,
+    }
+}
+
+/// What `many::quiet` says about a VRC2 or VRC4.
+pub(crate) fn vrc24_quiet(b: &Vrc24) -> u32 {
+    if many::is_vrc2(b) || !b.irq_enabled || b.irq_pending {
+        FOREVER
+    } else {
+        many::vrc_quiet(b.irq_mode_cycle, b.irq_prescaler as u32, b.irq_counter as u32)
+    }
+}
+
+fn multichip_clock(b: &mut MultiChip, n: u32) {
+    match b.chip() {
+        Chip::Mmc1 => b.mmc1.write_cooldown = cooled(b.mmc1.write_cooldown, n),
+        Chip::Mmc3 => {}
+        Chip::Vrc => many::clock_vrc24(&mut b.vrc, n),
+    }
+}
+
+// The board of Nintendo's championships: `board::event`.
+
+/// Clocks for one step of the counter's part that the switches look at.
+const STAGE: u32 = 0x200_0000;
+
+fn event_clock(b: &mut Event, n: u32) {
+    b.mmc1.write_cooldown = cooled(b.mmc1.write_cooldown, n);
+    let high = b.mmc1.active_chr_bank() & 0x10 != 0;
+    if n > 0 {
+        b.unlocked = b.unlocked || high && !b.held;
+        b.held = high;
+        b.timer = if high { 0 } else { b.timer.wrapping_add(n) & 0x3FFF_FFFF };
+    }
+}
+
+// Konami's QTa adapter: `board::vrc5`.
+
+fn vrc5_clock(b: &mut Vrc5, n: u32) {
+    let mut left = if b.irq_on { n } else { 0 };
+    while left > 0 {
+        let room = 0xFFFF - b.irq_count as u32;
+        if left <= room {
+            b.irq_count = b.irq_count + left as u16;
+            return;
+        }
+        b.irq_count = b.byte(7) as u16 * 256 + b.byte(6) as u16;
+        b.irq_pending = true;
+        left -= room + 1;
+    }
+}
+
+// Boards with banks for the nametables: `board::ntbank_write`.
+
+/// Whether the board only times how long a chip answers or is busy.
+fn ntbank_licence(b: &Ntbank) -> bool {
+    match b.kind {
+        NtbankKind::Sunsoft4Dual | NtbankKind::Unrom512 | NtbankKind::Gtrom => true,
+        _ => false,
+    }
+}
+
+/// Whether it has one of the two simple counters.
+fn ntbank_count(b: &Ntbank) -> bool {
+    match b.kind {
+        NtbankKind::M330 | NtbankKind::M417 | NtbankKind::M417Long => true,
+        _ => false,
+    }
+}
+
+/// The last value of mapper 417's counter.
+fn top_417(b: &Ntbank) -> u32 {
+    match b.kind {
+        NtbankKind::M417Long => 0x0FFF,
+        _ => 0x03FF,
+    }
+}
+
+fn is_330(b: &Ntbank) -> bool {
+    match b.kind {
+        NtbankKind::M330 => true,
+        _ => false,
+    }
+}
+
+/// Cycles until the chip answers no more, or again.
+fn licence_left(b: &Ntbank) -> u32 {
+    if b.irq_scaler == 0 {
+        0
+    } else {
+        (b.irq_scaler as u32 - 1) * 1024 + (1024 - b.irq_count as u32)
+    }
+}
+
+fn ntbank_quiet(b: &Ntbank) -> Option<u32> {
+    if ntbank_licence(b) {
+        let left = licence_left(b);
+        Some(if left == 0 { FOREVER } else { left - 1 })
+    } else if is_330(b) {
+        Some(if b.irq_pending || b.irq_count < 0x8000 { FOREVER } else { 0xFFFF - b.irq_count as u32 })
+    } else if ntbank_count(b) {
+        let top = top_417(b);
+        let count = b.irq_count as u32;
+        Some(if b.irq_pending || b.irq_ctl == 0 { FOREVER } else if count > top { 0 } else { top - count })
+    } else {
+        None
+    }
+}
+
+fn ntbank_clock(b: &mut Ntbank, n: u32) -> bool {
+    if ntbank_licence(b) {
+        let left = licence_left(b);
+        if left > n {
+            let rest = left - n - 1;
+            b.irq_scaler = (rest / 1024 + 1) as u16;
+            b.irq_count = (1023 - rest % 1024) as u16;
+        } else if left > 0 {
+            b.irq_scaler = 0;
+            b.irq_count = 0;
+        }
+        true
+    } else if is_330(b) {
+        if b.irq_count >= 0x8000 {
+            let to = b.irq_count as u32 + n;
+            b.irq_pending = b.irq_pending || to >= 0x1_0000;
+            b.irq_count = if to >= 0x1_0000 { 0 } else { to as u16 };
+        }
+        true
+    } else if ntbank_count(b) {
+        let round = top_417(b) + 1;
+        let to = b.irq_count as u32 + n;
+        b.irq_pending = b.irq_pending || to >= round && b.irq_ctl != 0;
+        b.irq_count = (to % round) as u16;
+        true
+    } else {
+        false
+    }
+}

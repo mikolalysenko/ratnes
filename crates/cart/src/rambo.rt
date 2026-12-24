@@ -1,0 +1,92 @@
+//! Tengen's RAMBO-1, whose counter takes the picture chip's address line or
+//! the processor's clock, in many cycles at once: `board::paged_rambo`.
+#![dialect(Rust)]
+
+use crate::{Board, Cart};
+use crate::board::paged::{Paged, PagedKind};
+
+const CYCLES: u8 = 0x01;
+const ENABLED: u8 = 0x02;
+const RELOAD: u8 = 0x04;
+const EXPIRED: u8 = 0x08;
+
+/// Cycles that the line has to be low before a rise counts.
+const REST: u8 = 16;
+
+pub fn is_rambo(b: &Paged) -> bool {
+    match b.kind {
+        PagedKind::M64 | PagedKind::M158 => true,
+        _ => false,
+    }
+}
+
+/// The chip, on a board that has one.
+pub fn chip(cart: &Cart) -> Option<&Paged> {
+    match &cart.board {
+        Board::Paged(b) => if is_rambo(b) { Some(b) } else { None },
+        _ => None,
+    }
+}
+
+/// `clock_rambo`, `n` times, while the address line stays as it is.
+pub fn clock(b: &mut Paged, n: u32) {
+    let mut left = n;
+    while left > 0 {
+        let idle = before_event(b);
+        let k = if idle < left { idle } else { left };
+        rest(b, k);
+        left -= k;
+        if left > 0 {
+            b.clock_rambo();
+            left -= 1;
+        }
+    }
+}
+
+/// Clocks from here on in which only the prescaler and the rest go on.
+fn before_event(b: &Paged) -> u32 {
+    if b.irq_ctl & EXPIRED != 0 || b.a12_last && b.byte(10) == REST {
+        0
+    } else if b.irq_ctl & CYCLES != 0 {
+        (b.byte(11) as u32).saturating_sub(1)
+    } else {
+        0xFFFF_FFFF
+    }
+}
+
+/// Such clocks.
+fn rest(b: &mut Paged, k: u32) {
+    if k == 0 {
+        return;
+    }
+    if b.irq_ctl & CYCLES != 0 {
+        b.regs[11] = b.regs[11] - k as u8;
+    }
+    let low = b.byte(10) as u32;
+    if b.a12_last {
+        b.regs[10] = 0;
+    } else if low < REST as u32 {
+        b.regs[10] = if low + k > REST as u32 { REST } else { (low + k) as u8 };
+    }
+}
+
+/// When the chip may raise its interrupt line.
+pub enum Next {
+    Never,
+    Now,
+    /// After this many cycles.
+    Cycles(u32),
+    /// After this many further rises of the address line that count.
+    Rises(u32),
+}
+
+pub fn next(b: &Paged) -> Next {
+    if b.irq_ctl & ENABLED == 0 || b.irq_pending {
+        return Next::Never;
+    }
+    if b.irq_ctl & EXPIRED != 0 {
+        return Next::Now;
+    }
+    let more = if b.irq_ctl & RELOAD != 0 || b.irq_count == 0 { b.irq_latch as u32 } else { b.irq_count as u32 - 1 };
+    if b.irq_ctl & CYCLES != 0 { Next::Cycles(b.byte(11) as u32 + more * 4) } else { Next::Rises(more) }
+}

@@ -1,0 +1,97 @@
+//! How long the picture chip's fetches leave the interrupt line of a board
+//! alone that counts them, for the boards beside MMC3 and MMC5.
+#![dialect(Rust)]
+
+use cart::Cart;
+use cart::follow;
+use cart::inner;
+use cart::inner::Line;
+use cart::rambo;
+use cart::rambo::Next;
+use nes::Nes;
+use ppu::Ppu;
+use ppu::timing;
+use crate::quiet::{mmc3_cycles, rise_dots, timing_of, FOREVER};
+
+/// Cycles for which it does, 0 for a board that nothing is known about.
+pub fn cycles(nes: &Nes) -> u32 {
+    if follow::counts_halves(&nes.cart) {
+        return match follow::halves_left(&nes.cart) {
+            Some((more, upper)) => to_cycles(nes, half_dots(&nes.ppu, upper, more)),
+            None => FOREVER,
+        };
+    }
+    if let Some(b) = rambo::chip(&nes.cart) {
+        return match rambo::next(b) {
+            Next::Never => FOREVER,
+            Next::Now => 0,
+            Next::Cycles(n) => n,
+            // Its line has to rest longer than an MMC3's, so it counts no
+            // more rises than that would.
+            Next::Rises(more) => {
+                let dots = rise_dots(&nes.ppu, b.a12_last, b.byte(10), more);
+                let cycles = to_cycles(nes, dots);
+                if cycles < more * 16 { more * 16 } else { cycles }
+            }
+        };
+    }
+    with_mmc3(nes)
+}
+
+fn with_mmc3(nes: &Nes) -> u32 {
+    let b = match inner::mmc3(&nes.cart) {
+        Some(b) => b,
+        None => return 0,
+    };
+    let own = match inner::line(&nes.cart) {
+        Line::Not => FOREVER,
+        Line::Rises(more) => to_cycles(nes, pulse_dots(&nes.ppu, more)),
+        Line::Rested(more) => to_cycles(nes, rise_dots(&nes.ppu, b.a12_last, b.a12_low_cycles, more)),
+    };
+    let chip = mmc3_cycles(nes, b);
+    if own < chip { own } else { chip }
+}
+
+fn to_cycles(nes: &Nes, dots: u32) -> u32 {
+    ((dots as u64 * timing_of(nes).0) / timing_of(nes).1).saturating_sub(2) as u32
+}
+
+/// Whether nothing is fetched before the event that ends the blank.
+fn blank(p: &Ppu) -> bool {
+    let t = timing::region_timing(p.region);
+    !p.rendering_active || p.scanline > t.post_render_line && p.scanline < t.pre_render_line
+}
+
+/// Dots in which the address line does not rise more than `more` times.
+fn pulse_dots(p: &Ppu, more: u32) -> u32 {
+    if !ppu::many::settled(p) {
+        return 0;
+    }
+    if blank(p) {
+        return FOREVER;
+    }
+    // One for each pattern, and one where the picture ends.
+    more.saturating_sub(2) * 8
+}
+
+/// Dots in which the patterns do not go from the upper half to the lower one
+/// more than `more` times. `upper` says where the last one came from.
+fn half_dots(p: &Ppu, upper: bool, more: u32) -> u32 {
+    if !ppu::many::settled(p) {
+        return 0;
+    }
+    if blank(p) {
+        return FOREVER;
+    }
+    let line = timing::region_timing(p.region).dots_per_line as u32;
+    if p.ctrl_out & 0x20 != 0 {
+        // Each second sprite, and the columns after them.
+        return (more / 5).saturating_sub(1) * line;
+    }
+    let tiles = p.ctrl_out & 0x10 != 0;
+    // The one place in a line where it can happen, once the board has seen a
+    // pattern of the half in use.
+    let first = if tiles && upper && p.dot < 256 { 256 - p.dot as u32 } else { 0 };
+    // The line before the picture may be a dot short.
+    (first + more * line).saturating_sub(2)
+}
