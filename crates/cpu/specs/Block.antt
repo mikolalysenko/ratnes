@@ -1,15 +1,17 @@
 -- What a run of whole instructions means: the processor of `ClockFn`, cycle by
--- cycle, on a memory where every access is plain.
+-- cycle, on a memory where every access is plain or goes nowhere.
 --
 -- `crates/cpu/src/block.rt` runs instructions without going through their cycles.
 -- The contract of `run` says that it ends where `steps` ends (`Runs`), if it began
 -- where `may_start` allows. A step fails if somebody other than plain memory would
--- see its access. So each access of a run was plain: `steps_each` gives the state
--- before a cycle and after it, and `step_plain` says what the cycle did.
+-- see its access. So each access of a run was plain, or a read where nothing is:
+-- `steps_each` gives the state before a cycle and after it, and `step_plain` says
+-- what the cycle did.
 --
 -- Sources:
 -- - https://www.nesdev.org/wiki/CPU_memory_map
 -- - https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+-- - https://www.nesdev.org/wiki/Open_bus_behavior
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
@@ -69,10 +71,18 @@ unfoldable pub status : Env → ℕ → ℕ → Bool
 status env t addr =
     leb 8192 addr && ltb addr 16384 && eqb (addr % 8) 2 && ltb t env.map.status_until
 
--- What a read of `addr` in cycle `t` of the run gives, if it is plain.
-unfoldable pub read : Env → ℕ → List ℕ → List ℕ → ℕ → Option ℕ
-read env t ram wram addr =
-    cond (status env t addr) (some env.map.status) (plain env ram wram addr)
+-- Whether nobody answers a read of `addr`, on a cartridge with nothing at 0x4020 to
+-- 0x5FFF. Such a read changes nothing, and gives the byte that is still on the bus.
+-- https://www.nesdev.org/wiki/Open_bus_behavior
+unfoldable pub nowhere : Map → ℕ → Bool
+nowhere map addr = map.hollow && leb 16416 addr && ltb addr 24576
+
+-- What a read of `addr` in cycle `t` of the run gives, if it is plain or goes
+-- nowhere: `bus` is the byte of the access before it.
+unfoldable pub read : Env → ℕ → List ℕ → List ℕ → ℕ → ℕ → Option ℕ
+read env t ram wram bus addr =
+    cond (status env t addr) (some env.map.status)
+    (cond (nowhere env.map addr) (some bus) (plain env ram wram addr))
 
 -- Whether a write to `addr` is plain.
 unfoldable pub takes : Map → List ℕ → ℕ → Bool
@@ -101,13 +111,14 @@ put_wram map wram addr value =
 -- Steps
 -- ---------------------------------------------------------------------------
 
--- The processor and the memory that it writes, with the address of the last
--- access, whether that was a write, and one more than the cycle of the last read
--- of the status register, 0 if there was none.
+-- The processor and the memory that it writes, with the byte that the last access
+-- left on the bus, the address of that access, whether it was a write, and one more
+-- than the cycle of the last read of the status register, 0 if there was none.
 pub record World : Type 0 where
   pub cpu : Cpu
   pub ram : List ℕ
   pub wram : List ℕ
+  pub bus : ℕ
   pub last : ℕ
   pub wrote : Bool
   pub polled : ℕ
@@ -164,6 +175,7 @@ step_read env nmi t w a d = record {
   cpu = cpu_clock_fn w.cpu d (held_lines env nmi);
   ram = w.ram;
   wram = w.wram;
+  bus = d;
   last = a;
   wrote = false;
   polled = cond (status env t a) (t + 1) w.polled;
@@ -174,13 +186,14 @@ step_write env nmi w a d = record {
   cpu = cpu_clock_fn w.cpu d (held_lines env nmi);
   ram = put_ram w.ram a d;
   wram = put_wram env.map w.wram a d;
+  bus = d;
   last = a;
   wrote = true;
   polled = w.polled;
 }
 
 -- Cycle `t` of a run: the access of the processor's pins on plain memory, then
--- the processor's clock. Fails if the access isn't plain.
+-- the processor's clock. Fails if somebody else would see the access.
 unfoldable pub step : Env → Bool → ℕ → World → Option World
 step env nmi t w =
     let pins = cpu_pins_fn w.cpu in
@@ -188,7 +201,7 @@ step env nmi t w =
         (cond (takes env.map w.wram pins.addr && admitted w.cpu pins.«data»)
             (some (step_write env nmi w pins.addr pins.«data»))
             none)
-        (elim (read env t w.ram w.wram pins.addr) [
+        (elim (read env t w.ram w.wram w.bus pins.addr) [
           | some d ↦ cond (admitted w.cpu d) (some (step_read env nmi t w pins.addr d)) none
           | none ↦ none
         ])
@@ -202,13 +215,13 @@ steps env nmi t (suc n) w = elim (steps env nmi t n w) [
 ]
 
 -- A cycle that didn't fail was plain: memory gave the byte that it read, or took
--- the one that it wrote.
+-- the one that it wrote; or nobody answered, and it read the byte before it again.
 abbrev pub Read_in : Env → Bool → ℕ → World → World → Type 0
 Read_in env nmi t w z =
     let pins = cpu_pins_fn w.cpu in
     (pins.write ≡ false)
     × ((d : ℕ)
-        × (read env t w.ram w.wram pins.addr ≡ some d)
+        × (read env t w.ram w.wram w.bus pins.addr ≡ some d)
         × (admitted w.cpu d ≡ true)
         × (z ≡ step_read env nmi t w pins.addr d))
 
@@ -225,13 +238,13 @@ if_some true x z h = (refl, sym (some-injective x z h))
 if_some false x z bad = absurd (none-ne-some z bad)
 
 read_plain : (env : Env) (nmi : Bool) (t : ℕ) (w z : World) (a : ℕ) (o : Option ℕ)
-    → read env t w.ram w.wram a ≡ o
+    → read env t w.ram w.wram w.bus a ≡ o
     → elim o [
         | some d ↦ cond (admitted w.cpu d) (some (step_read env nmi t w a d)) none
         | none ↦ none
       ] ≡ some z
     → (d : ℕ)
-      × (read env t w.ram w.wram a ≡ some d)
+      × (read env t w.ram w.wram w.bus a ≡ some d)
       × (admitted w.cpu d ≡ true)
       × (z ≡ step_read env nmi t w a d)
 read_plain env nmi t w z a (some d) hr h =
@@ -246,7 +259,7 @@ plain_by : (env : Env) (nmi : Bool) (t : ℕ) (w z : World) (b : Bool)
          (cond (takes env.map w.wram pins.addr && admitted w.cpu pins.«data»)
              (some (step_write env nmi w pins.addr pins.«data»))
              none)
-         (elim (read env t w.ram w.wram pins.addr) [
+         (elim (read env t w.ram w.wram w.bus pins.addr) [
            | some d ↦ cond (admitted w.cpu d) (some (step_read env nmi t w pins.addr d)) none
            | none ↦ none
          ])) ≡ some z
@@ -259,7 +272,7 @@ plain_by env nmi t w z true hb h =
     inr (hb, h0, h1, k.1)
 plain_by env nmi t w z false hb h =
     let a = (cpu_pins_fn w.cpu).addr in
-    inl (hb, read_plain env nmi t w z a (read env t w.ram w.wram a) refl h)
+    inl (hb, read_plain env nmi t w z a (read env t w.ram w.wram w.bus a) refl h)
 
 pub step_plain : (env : Env) (nmi : Bool) (t : ℕ) (w z : World)
     → step env nmi t w ≡ some z
@@ -267,11 +280,17 @@ pub step_plain : (env : Env) (nmi : Bool) (t : ℕ) (w z : World)
 unfolding step
 step_plain env nmi t w z h = plain_by env nmi t w z (cpu_pins_fn w.cpu).write refl h
 
--- A run begins with no access behind it.
-abbrev pub start : Cpu → List ℕ → List ℕ → World
-start c ram wram = record {
-  cpu = c; ram = ram; wram = wram; last = 0; wrote = false; polled = 0;
+-- A run begins with no access behind it, and `bus` on the bus.
+abbrev pub start : Cpu → List ℕ → List ℕ → ℕ → World
+start c ram wram bus = record {
+  cpu = c; ram = ram; wram = wram; bus = bus; last = 0; wrote = false; polled = 0;
 }
+
+-- What the last access of a run left on the bus, looked up afterwards: at `last`,
+-- in the memory that the run leaves.
+unfoldable pub left : Env → List ℕ → List ℕ → ℕ → Option ℕ
+left env ram wram last =
+    cond (leb 8192 last && ltb last 16384) (some env.map.status) (plain env ram wram last)
 
 -- ---------------------------------------------------------------------------
 -- Where a run may begin, and what the lines leave behind
@@ -292,15 +311,16 @@ may_start c nmi irq =
 abbrev pub hold : Cpu → Bool → Bool → Cpu
 hold c nmi irq = record c { nmi_prev = nmi; irq_line = irq }
 
--- What `run` promises: from `c`, `n` steps lead to `w`.
-unfoldable pub Runs : Env → Bool → ℕ → Cpu → List ℕ → List ℕ → World → Type 0
-Runs env nmi n c ram wram w = steps env nmi 0 n (start c ram wram) ≡ some w
+-- What `run` promises: from `c`, with `bus` on the bus, `n` steps lead to `w`.
+unfoldable pub Runs : Env → Bool → ℕ → Cpu → List ℕ → List ℕ → ℕ → World → Type 0
+Runs env nmi n c ram wram bus w = steps env nmi 0 n (start c ram wram bus) ≡ some w
 
-pub runs_elim : (env : Env) (nmi : Bool) (n : ℕ) (c : Cpu) (ram wram : List ℕ) (w : World)
-    → Runs env nmi n c ram wram w
-    → steps env nmi 0 n (start c ram wram) ≡ some w
+pub runs_elim : (env : Env) (nmi : Bool) (n : ℕ) (c : Cpu) (ram wram : List ℕ) (bus : ℕ)
+    (w : World)
+    → Runs env nmi n c ram wram bus w
+    → steps env nmi 0 n (start c ram wram bus) ≡ some w
 unfolding Runs
-runs_elim _ _ _ _ _ _ _ h = h
+runs_elim _ _ _ _ _ _ _ _ h = h
 
 pub may_start_calm : (c : Cpu) (nmi irq : Bool)
     → may_start c nmi irq ≡ true

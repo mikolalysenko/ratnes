@@ -1,0 +1,489 @@
+-- The instructions of a program that is known by its bytes: what each of them
+-- does to registers and work RAM. A round of the program begins at `pc` in cycle
+-- `t`; the instruction stands `k` bytes and `n` cycles after that.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.List use get_elem?, set
+from std.Bool use false, true
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use block-Regs as Regs
+from Rattle.cpu.specs.Block use Env, calm, put_ram
+from Rattle.cpu.specs.BlockStage use
+    Began, Done, ReachedLow, Reads, Went, implied, loaded, mid, mode_of, modified, op_of, seat_of,
+    stored
+from Rattle.cpu.specs.BlockStir use Four, Lies
+from Rattle.cpu.specs.CycleStep use rel_target
+from Rattle.cpu.specs.Ops use branch_cond
+from Rattle.cpu.crate.proofs.BlockArms use Known
+from Rattle.cpu.crate.proofs.BlockBits use and_65535, target_is
+from Rattle.cpu.crate.proofs.BlockDirect use
+    done_by, imm_began, imp_began, jmp_began, rel_near, rel_stays
+from Rattle.cpu.crate.proofs.BlockModes use
+    abs_began, abs_r, abs_w, pc1, pc2, zp_began, zp_m, zp_r, zp_w
+from Rattle.cpu.crate.proofs.BlockPlain use
+    plain_ram, plain_rom, put_low_ram, put_low_wram, takes_ram
+from Rattle.cpu.crate.proofs.BlockReach use load_at, modify_at, store_at
+from Rattle.cpu.crate.proofs.BlockTurn use went_trans
+
+-- ---------------------------------------------------------------------------
+-- The bytes
+-- ---------------------------------------------------------------------------
+
+-- The program has `v` at `k` bytes after `pc`, whatever else is in memory.
+abbrev pub Rom : Env → ℕ → ℕ → ℕ → Type 0
+Rom env pc k v = (m w : List ℕ) → Reads env m w (pc + k) v
+
+pub rom_at : (env : Env) (pc at k v : ℕ)
+    → Lies env pc at
+    → k ≤ 35
+    → v < 256
+    → get_elem? env.prg (at + k) ≡ some v
+    → Rom env pc k v
+rom_at env pc at k v (h1, h2, h3, (page, hp, ha), _) hk hlt hv m w =
+    let a = pc + k in
+    let e1 : (a / 4096) % 8 ≡ (pc / 4096) % 8 = omega (h3, hk) in
+    let e2 : page + a % 4096 ≡ at + k = omega (h3, hk, ha) in
+    (hlt,
+     plain_rom env m w a page v (omega h1) (omega (h2, h3, hk))
+       (ap (get_elem? env.map.prg) e1 ∙ hp) (ap (get_elem? env.prg) e2 ∙ hv))
+
+pub four_rom : (env : Env) (pc at i word b0 b1 b2 b3 : ℕ)
+    → Lies env pc at
+    → i ≤ 32
+    → Four env.prg at i word
+    → (b0 < 256) × (b1 < 256) × (b2 < 256) × (b3 < 256)
+    → word ≡ b0 + 256 * b1 + 65536 * b2 + 16777216 * b3
+    → Rom env pc i b0 × Rom env pc (i + 1) b1 × Rom env pc (i + 2) b2 × Rom env pc (i + 3) b3
+four_rom env pc at i word b0 b1 b2 b3 hl hi (h0, h1, h2, h3) (l0, l1, l2, l3) hw =
+    let e0 : word % 256 ≡ b0 = omega (hw, l0) in
+    let e1 : word / 256 % 256 ≡ b1 = omega (hw, l0, l1) in
+    let e2 : word / 65536 % 256 ≡ b2 = omega (hw, l0, l1, l2) in
+    let e3 : word / 16777216 ≡ b3 = omega (hw, l0, l1, l2) in
+    (rom_at env pc at i b0 hl (omega hi) l0 (h0 ∙ ap some e0),
+     rom_at env pc at (i + 1) b1 hl (omega hi) l1 (h1 ∙ ap some e1),
+     rom_at env pc at (i + 2) b2 hl (omega hi) l2 (h2 ∙ ap some e2),
+     rom_at env pc at (i + 3) b3 hl (omega hi) l3 (h3 ∙ ap some e3))
+
+byte_on : (env : Env) (pc k v a : ℕ) (m w : List ℕ)
+    → Rom env pc k v → a ≡ pc + k → Reads env m w a v
+byte_on env pc k v a m w h e = subst (λ x. Reads env m w x v) (sym e) (h m w)
+
+-- And work RAM has `v` at `a`.
+abbrev pub Byte : List ℕ → ℕ → ℕ → Type 0
+Byte m a v = (v < 256) × (get_elem? m a ≡ some v)
+
+low_is : (a : ℕ) → a < 2048 → a % 2048 ≡ a
+low_is a h = omega h
+
+ram_byte : (env : Env) (m w : List ℕ) (a v : ℕ) → a < 2048 → Byte m a v → Reads env m w a v
+ram_byte env m w a v h (hv, e) =
+    (hv, plain_ram env m w a v (omega h) (ap (get_elem? m) (low_is a h) ∙ e))
+
+ram_put : (m : List ℕ) (a v : ℕ) → a < 2048 → set m a v ≡ put_ram m a v
+ram_put m a v h = sym (put_low_ram m a v (omega h) ∙ ap (λ i. set m i v) (low_is a h))
+
+-- ---------------------------------------------------------------------------
+-- A whole instruction
+-- ---------------------------------------------------------------------------
+
+-- Where it stands: its bytes are in front of the end of memory.
+abbrev pub Stands : Regs → ℕ → ℕ → ℕ → ℕ → Type 0
+Stands r pc t k n = (r.pc ≡ pc + k) × (r.t ≡ t + n) × (pc + (k + 3) < 65536)
+
+pub then_went : (env : Env) (r r1 r2 : Regs) (w m m1 m2 : List ℕ)
+    → Went env r m w r1 m1 w 0
+    → Went env r1 m1 w r2 m2 w 0
+    → Went env r m w r2 m2 w 0
+then_went env r r1 r2 w m m1 m2 h1 h2 = went_trans env r r1 r2 m w m1 w m2 w 0 0 refl h1 h2
+
+went_to : (env : Env) (r r1 : Regs) (m w m1 : List ℕ) (pc t last : ℕ)
+    → r1.pc ≡ pc → r1.t ≡ t → r1.last ≡ last
+    → Went env r m w r1 m1 w 0
+    → Went env r m w (record r1 { pc = pc; t = t; last = last }) m1 w 0
+went_to env r r1 m w m1 pc t last h1 h2 h3 h =
+    subst (λ x. Went env r m w (record r1 { pc = x; t = t; last = last }) m1 w 0) h1
+      (subst (λ x. Went env r m w (record r1 { t = x; last = last }) m1 w 0) h2
+        (subst (λ x. Went env r m w (record r1 { last = x }) m1 w 0) h3 h))
+
+whole : (env : Env) (code mode op : ℕ) (r r1 : Regs) (m w m1 : List ℕ)
+    → Known code mode op
+    → calm env.map.irq r.p ≡ true
+    → Reads env m w r.pc code
+    → Began env mode op r m w r1 m1 w 0
+    → Went env r m w (record r1 { code = code }) m1 w 0
+unfolding Done Went
+whole env code mode op r r1 m w m1 (ho, hm, hp, hx, h33) hc hd h kind vec =
+    done_by env code mode op r r1 m w m1 w 0 hd hc ho hm hp h33 hx refl h (seat_of kind vec r.code)
+
+-- The opcodes of the two loops.
+pub inc_zp : Known 230 4 26
+unfolding mode_of op_of
+inc_zp = (refl, refl, refl, refl, refl)
+
+pub clc : Known 24 0 51
+unfolding mode_of op_of
+clc = (refl, refl, refl, refl, refl)
+
+pub sec : Known 56 0 55
+unfolding mode_of op_of
+sec = (refl, refl, refl, refl, refl)
+
+pub lda_zp : Known 165 2 10
+unfolding mode_of op_of
+lda_zp = (refl, refl, refl, refl, refl)
+
+pub adc_zp : Known 101 2 4
+unfolding mode_of op_of
+adc_zp = (refl, refl, refl, refl, refl)
+
+pub ora_zp : Known 5 2 1
+unfolding mode_of op_of
+ora_zp = (refl, refl, refl, refl, refl)
+
+pub sta_zp : Known 133 3 33
+unfolding mode_of op_of
+sta_zp = (refl, refl, refl, refl, refl)
+
+pub sta_abs : Known 141 11 33
+unfolding mode_of op_of
+sta_abs = (refl, refl, refl, refl, refl)
+
+pub eor_abs : Known 77 10 3
+unfolding mode_of op_of
+eor_abs = (refl, refl, refl, refl, refl)
+
+pub and_imm : Known 41 1 2
+unfolding mode_of op_of
+and_imm = (refl, refl, refl, refl, refl)
+
+pub ror_zp : Known 102 4 24
+unfolding mode_of op_of
+ror_zp = (refl, refl, refl, refl, refl)
+
+pub bne : Known 208 25 68
+unfolding mode_of op_of
+bne = (refl, refl, refl, refl, refl)
+
+pub beq : Known 240 25 69
+unfolding mode_of op_of
+beq = (refl, refl, refl, refl, refl)
+
+pub jmp_abs : Known 76 26 71
+unfolding mode_of op_of
+jmp_abs = (refl, refl, refl, refl, refl)
+
+-- ---------------------------------------------------------------------------
+-- The zero page
+-- ---------------------------------------------------------------------------
+
+load_reached : (op x v : ℕ) (r : Regs) (m : List ℕ)
+    → x < 256 → Byte m x v
+    → ReachedLow 0 op x 2 (record (mid r 2 2 0) { addr_lo = x }) m
+        (mid (loaded op (record r { addr_lo = x }) v) 2 3 x) m 0
+unfolding ReachedLow
+load_reached op x v r m hx hv env w last =
+    let r1 : Regs = record r { addr_lo = x } in
+    load_at env 0 op x 2 2 last v r1 (loaded op r1 v) (mid (loaded op r1 v) 2 3 x) m w
+        refl (ram_byte env m w x v (omega hx) hv) refl refl
+
+pub load_low : (env : Env) (code op pc t k n x v : ℕ) (r : Regs) (m w : List ℕ)
+    → Known code 2 op
+    → calm env.map.irq r.p ≡ true
+    → Stands r pc t k n
+    → Rom env pc k code
+    → Rom env pc (k + 1) x
+    → Byte m x v
+    → Went env r m w
+        (record (loaded op r v) {
+          addr_lo = x; pc = pc + (k + 2); t = t + (n + 3); last = x; code = code;
+        }) m w 0
+unfolding loaded
+load_low env code op pc t k n x v r m w hk hc hs h0 h1 hv =
+    let first = byte_on env pc (k + 1) x (pc1 r) m w h1 (omega (hs.0, hs.2)) in
+    let r2 = mid (loaded op (record r { addr_lo = x }) v) 2 3 x in
+    let e1 : (r.pc + 2) % 65536 ≡ pc + (k + 2) = omega (hs.0, hs.2) in
+    let e2 : r.t + 3 ≡ t + (n + 3) = omega hs.1 in
+    went_to env r (record r2 { code = code }) m w m (pc + (k + 2)) (t + (n + 3)) x e1 e2 refl
+        (whole env code 2 op r r2 m w m hk hc (byte_on env pc k code r.pc m w h0 hs.0)
+          (zp_began env 2 0 op x r r2 m w m (zp_r op) first (load_reached op x v r m first.0 hv)))
+
+store_reached : (op x v : ℕ) (r : Regs) (m : List ℕ)
+    → x < 256 → v ≡ stored op r → v < 256
+    → ReachedLow 1 op x 2 (record (mid r 2 2 0) { addr_lo = x }) m
+        (mid (record r { addr_lo = x; changed = true }) 2 3 (x + 65536)) (set m x v) 0
+unfolding ReachedLow stored
+store_reached op x v r m hx he hv env w last =
+    let r1 : Regs = record r { addr_lo = x } in
+    let r2 : Regs = record r1 { changed = true } in
+    store_at env 1 op x 2 2 last v (x + 65536) r1 r2 (mid r2 2 3 (x + 65536)) m w (set m x v) w
+        refl (takes_ram env.map w x (omega hx)) he hv refl refl refl
+        (ram_put m x v (omega hx)) (sym (put_low_wram env.map w x v (omega hx)))
+
+pub store_low : (env : Env) (code op pc t k n x v : ℕ) (r : Regs) (m w : List ℕ)
+    → Known code 3 op
+    → calm env.map.irq r.p ≡ true
+    → Stands r pc t k n
+    → Rom env pc k code
+    → Rom env pc (k + 1) x
+    → v ≡ stored op r
+    → v < 256
+    → Went env r m w
+        (record r {
+          addr_lo = x; pc = pc + (k + 2); t = t + (n + 3); last = x + 65536; changed = true;
+          code = code;
+        }) (set m x v) w 0
+store_low env code op pc t k n x v r m w hk hc hs h0 h1 he hv =
+    let first = byte_on env pc (k + 1) x (pc1 r) m w h1 (omega (hs.0, hs.2)) in
+    let r2 = mid (record r { addr_lo = x; changed = true }) 2 3 (x + 65536) in
+    let e1 : (r.pc + 2) % 65536 ≡ pc + (k + 2) = omega (hs.0, hs.2) in
+    let e2 : r.t + 3 ≡ t + (n + 3) = omega hs.1 in
+    went_to env r (record r2 { code = code }) m w (set m x v)
+        (pc + (k + 2)) (t + (n + 3)) (x + 65536) e1 e2 refl
+        (whole env code 3 op r r2 m w (set m x v) hk hc (byte_on env pc k code r.pc m w h0 hs.0)
+          (zp_began env 3 1 op x r r2 m w (set m x v) (zp_w op) first
+            (store_reached op x v r m first.0 he hv)))
+
+modify_reached : (op x d v : ℕ) (r : Regs) (m : List ℕ)
+    → x < 256 → Byte m x d → v ≡ (modified op r d).1 → v < 256
+    → ReachedLow 2 op x 2 (record (mid r 2 2 0) { addr_lo = x }) m
+        (mid (record (modified op r d).0 { addr_lo = x; «data» = v; changed = true })
+          2 5 (x + 65536)) (set m x v) 0
+unfolding ReachedLow modified
+modify_reached op x d v r m hx hd he hv env w last =
+    let r1 : Regs = record r { addr_lo = x } in
+    let r2 = (modified op r1 d).0 in
+    modify_at env 2 op x 2 2 last d v (x + 65536) true r1 r2
+        (mid (record r2 { changed = true; «data» = v }) 2 5 (x + 65536)) m w (set m x v) w
+        (λ bad. omega bad) (λ bad. omega bad)
+        (ram_byte env m w x d (omega hx) hd) (takes_ram env.map w x (omega hx))
+        refl he hv refl refl
+        (ram_put m x v (omega hx)) (sym (put_low_wram env.map w x v (omega hx)))
+
+pub modify_low : (env : Env) (code op pc t k n x d v : ℕ) (r : Regs) (m w : List ℕ)
+    → Known code 4 op
+    → calm env.map.irq r.p ≡ true
+    → Stands r pc t k n
+    → Rom env pc k code
+    → Rom env pc (k + 1) x
+    → Byte m x d
+    → v ≡ (modified op r d).1
+    → v < 256
+    → Went env r m w
+        (record (modified op r d).0 {
+          addr_lo = x; «data» = v; pc = pc + (k + 2); t = t + (n + 5); last = x + 65536;
+          changed = true; code = code;
+        }) (set m x v) w 0
+unfolding modified
+modify_low env code op pc t k n x d v r m w hk hc hs h0 h1 hd he hv =
+    let first = byte_on env pc (k + 1) x (pc1 r) m w h1 (omega (hs.0, hs.2)) in
+    let r2 = mid (record (modified op r d).0 { addr_lo = x; «data» = v; changed = true })
+      2 5 (x + 65536) in
+    let e1 : (r.pc + 2) % 65536 ≡ pc + (k + 2) = omega (hs.0, hs.2) in
+    let e2 : r.t + 5 ≡ t + (n + 5) = omega hs.1 in
+    went_to env r (record r2 { code = code }) m w (set m x v)
+        (pc + (k + 2)) (t + (n + 5)) (x + 65536) e1 e2 refl
+        (whole env code 4 op r r2 m w (set m x v) hk hc (byte_on env pc k code r.pc m w h0 hs.0)
+          (zp_began env 4 2 op x r r2 m w (set m x v) (zp_m op) first
+            (modify_reached op x d v r m first.0 hd he hv)))
+
+-- ---------------------------------------------------------------------------
+-- Any address in work RAM
+-- ---------------------------------------------------------------------------
+
+pub load_abs : (env : Env) (code op pc t k n at v : ℕ) (r : Regs) (m w : List ℕ)
+    → Known code 10 op
+    → calm env.map.irq r.p ≡ true
+    → Stands r pc t k n
+    → at < 2048
+    → Rom env pc k code
+    → Rom env pc (k + 1) (at % 256)
+    → Rom env pc (k + 2) (at / 256)
+    → Byte m at v
+    → Went env r m w
+        (record (loaded op r v) {
+          addr_lo = at % 256; addr_hi = at / 256; pc = pc + (k + 3); t = t + (n + 4); last = at;
+          code = code;
+        }) m w 0
+unfolding loaded
+load_abs env code op pc t k n at v r m w hk hc hs ha h0 h1 h2 hv =
+    let first = byte_on env pc (k + 1) (at % 256) (pc1 r) m w h1 (omega (hs.0, hs.2)) in
+    let second = byte_on env pc (k + 2) (at / 256) (pc2 r) m w h2 (omega (hs.0, hs.2)) in
+    let r1 : Regs = record r { addr_lo = at % 256; addr_hi = at / 256 } in
+    let r2 = mid (loaded op r1 v) 3 4 at in
+    let e1 : (r.pc + 3) % 65536 ≡ pc + (k + 3) = omega (hs.0, hs.2) in
+    let e2 : r.t + 4 ≡ t + (n + 4) = omega hs.1 in
+    went_to env r (record r2 { code = code }) m w m (pc + (k + 3)) (t + (n + 4)) at e1 e2 refl
+        (whole env code 10 op r r2 m w m hk hc (byte_on env pc k code r.pc m w h0 hs.0)
+          (abs_began env 10 0 op at r r2 m w m w 0 (abs_r op) (omega ha) first.1 second.1
+            (load_at env 0 op at 3 3 (pc2 r) v r1 (loaded op r1 v) r2 m w
+              refl (ram_byte env m w at v ha hv) refl refl)))
+
+pub store_abs : (env : Env) (code op pc t k n at v : ℕ) (r : Regs) (m w : List ℕ)
+    → Known code 11 op
+    → calm env.map.irq r.p ≡ true
+    → Stands r pc t k n
+    → at < 2048
+    → Rom env pc k code
+    → Rom env pc (k + 1) (at % 256)
+    → Rom env pc (k + 2) (at / 256)
+    → v ≡ stored op r
+    → v < 256
+    → Went env r m w
+        (record r {
+          addr_lo = at % 256; addr_hi = at / 256; pc = pc + (k + 3); t = t + (n + 4);
+          last = at + 65536; changed = true; code = code;
+        }) (set m at v) w 0
+unfolding stored
+store_abs env code op pc t k n at v r m w hk hc hs ha h0 h1 h2 he hv =
+    let first = byte_on env pc (k + 1) (at % 256) (pc1 r) m w h1 (omega (hs.0, hs.2)) in
+    let second = byte_on env pc (k + 2) (at / 256) (pc2 r) m w h2 (omega (hs.0, hs.2)) in
+    let r1 : Regs = record r { addr_lo = at % 256; addr_hi = at / 256 } in
+    let r2 : Regs = record r1 { changed = true } in
+    let r3 = mid r2 3 4 (at + 65536) in
+    let e1 : (r.pc + 3) % 65536 ≡ pc + (k + 3) = omega (hs.0, hs.2) in
+    let e2 : r.t + 4 ≡ t + (n + 4) = omega hs.1 in
+    went_to env r (record r3 { code = code }) m w (set m at v)
+        (pc + (k + 3)) (t + (n + 4)) (at + 65536) e1 e2 refl
+        (whole env code 11 op r r3 m w (set m at v) hk hc (byte_on env pc k code r.pc m w h0 hs.0)
+          (abs_began env 11 1 op at r r3 m w (set m at v) w 0 (abs_w op) (omega ha)
+            first.1 second.1
+            (store_at env 1 op at 3 3 (pc2 r) v (at + 65536) r1 r2 r3 m w (set m at v) w
+              refl (takes_ram env.map w at (omega ha)) he hv refl refl refl
+              (ram_put m at v ha) (sym (put_low_wram env.map w at v (omega ha))))))
+
+-- ---------------------------------------------------------------------------
+-- No address
+-- ---------------------------------------------------------------------------
+
+pub load_imm : (env : Env) (code op pc t k n v : ℕ) (r : Regs) (m w : List ℕ)
+    → Known code 1 op
+    → calm env.map.irq r.p ≡ true
+    → Stands r pc t k n
+    → Rom env pc k code
+    → Rom env pc (k + 1) v
+    → Went env r m w
+        (record (loaded op r v) {
+          pc = pc + (k + 2); t = t + (n + 2); last = pc + (k + 1); code = code;
+        }) m w 0
+unfolding loaded
+load_imm env code op pc t k n v r m w hk hc hs h0 h1 =
+    let e0 : (r.pc + 1) % 65536 ≡ pc + (k + 1) = omega (hs.0, hs.2) in
+    let e1 : (r.pc + 2) % 65536 ≡ pc + (k + 2) = omega (hs.0, hs.2) in
+    let e2 : r.t + 2 ≡ t + (n + 2) = omega hs.1 in
+    let r2 = mid (loaded op r v) 2 2 (pc1 r) in
+    went_to env r (record r2 { code = code }) m w m
+        (pc + (k + 2)) (t + (n + 2)) (pc + (k + 1)) e1 e2 e0
+        (whole env code 1 op r r2 m w m hk hc (byte_on env pc k code r.pc m w h0 hs.0)
+          (imm_began env op v r m w (byte_on env pc (k + 1) v (pc1 r) m w h1 e0)))
+
+-- The byte `v` after the instruction is read and thrown away.
+pub imply : (env : Env) (code op pc t k n v : ℕ) (r : Regs) (m w : List ℕ)
+    → Known code 0 op
+    → calm env.map.irq r.p ≡ true
+    → Stands r pc t k n
+    → Rom env pc k code
+    → Rom env pc (k + 1) v
+    → Went env r m w
+        (record (implied op r) {
+          pc = pc + (k + 1); t = t + (n + 2); last = pc + (k + 1); code = code;
+        }) m w 0
+unfolding implied
+imply env code op pc t k n v r m w hk hc hs h0 h1 =
+    let e0 : (r.pc + 1) % 65536 ≡ pc + (k + 1) = omega (hs.0, hs.2) in
+    let e2 : r.t + 2 ≡ t + (n + 2) = omega hs.1 in
+    let r2 = mid (implied op r) 1 2 (pc1 r) in
+    went_to env r (record r2 { code = code }) m w m
+        (pc + (k + 1)) (t + (n + 2)) (pc + (k + 1)) e0 e2 e0
+        (whole env code 0 op r r2 m w m hk hc (byte_on env pc k code r.pc m w h0 hs.0)
+          (imp_began env op v r m w (byte_on env pc (k + 1) v (pc1 r) m w h1 e0)))
+
+-- ---------------------------------------------------------------------------
+-- Jumps
+-- ---------------------------------------------------------------------------
+
+-- A branch forwards ends where one adds its distance.
+target_near : (pc lo : ℕ) → pc + lo < 65536 → lo < 128 → bit_and lo 128 ≡ 0
+    → pc + lo ≡ rel_target pc lo
+target_near pc lo hp hl hb =
+    let w1 = (pc + lo) % 2 ^ 32 in
+    let w2 = (w1 + 2 ^ 32 - (bit_and lo 128 * 2 ^ 1) % 2 ^ 32) % 2 ^ 32 in
+    let e : w2 ≡ pc + lo = omega (hp, hb) in
+    let e1 : w2 % 65536 ≡ pc + lo = omega (e, hp) in
+    sym e1 ∙ sym (and_65535 w2) ∙ target_is pc lo w1 w2 (omega hp) (omega hl) refl refl
+
+-- Forwards by `lo`, within a page; `v` is the byte behind the branch.
+pub branch_near : (env : Env) (code op pc t k n lo v : ℕ) (r : Regs) (m w : List ℕ)
+    → Known code 25 op
+    → calm env.map.irq r.p ≡ true
+    → Stands r pc t k n
+    → Rom env pc k code
+    → Rom env pc (k + 1) lo
+    → Rom env pc (k + 2) v
+    → branch_cond op r.p ≡ true
+    → (lo < 128) × (bit_and lo 128 ≡ 0) × (pc + (k + 2 + lo) < 65536)
+    → (pc + (k + 2 + lo)) / 256 ≡ (pc + (k + 2)) / 256
+    → Went env r m w
+        (record r {
+          pc = pc + (k + 2 + lo); «data» = lo; addr_hi = (pc + (k + 2 + lo)) / 256;
+          t = t + (n + 3); last = pc + (k + 2); code = code;
+        }) m w 0
+branch_near env code op pc t k n lo v r m w hk hc hs h0 h1 h2 hb (hl, hz, ht) hp =
+    let e1 : (r.pc + 1) % 65536 ≡ pc + (k + 1) = omega (hs.0, hs.2) in
+    let e2 : (r.pc + 2) % 65536 ≡ pc + (k + 2) = omega (hs.0, hs.2) in
+    let e3 : r.t + 3 ≡ t + (n + 3) = omega hs.1 in
+    let to = pc + (k + 2 + lo) in
+    let far : pc2 r + lo ≡ to = omega e2 in
+    let there : to ≡ rel_target (pc2 r) lo =
+      sym far ∙ target_near (pc2 r) lo (omega (far, ht)) hl hz in
+    let near : to / 256 ≡ pc2 r / 256 = hp ∙ ap (λ x. x / 256) (sym e2) in
+    let r2 : Regs = record r {
+      pc = to; «data» = lo; addr_hi = to / 256; t = r.t + 3; last = pc2 r;
+    } in
+    went_to env r (record r2 { code = code }) m w m to (t + (n + 3)) (pc + (k + 2)) refl e3 e2
+        (whole env code 25 op r r2 m w m hk hc (byte_on env pc k code r.pc m w h0 hs.0)
+          (rel_near env op lo to v r m w (byte_on env pc (k + 1) lo (pc1 r) m w h1 e1)
+            (byte_on env pc (k + 2) v (pc2 r) m w h2 e2) hb there ht near))
+
+pub branch_stays : (env : Env) (code op pc t k n lo : ℕ) (r : Regs) (m w : List ℕ)
+    → Known code 25 op
+    → calm env.map.irq r.p ≡ true
+    → Stands r pc t k n
+    → Rom env pc k code
+    → Rom env pc (k + 1) lo
+    → branch_cond op r.p ≡ false
+    → Went env r m w
+        (record r { pc = pc + (k + 2); t = t + (n + 2); last = pc + (k + 1); code = code }) m w 0
+branch_stays env code op pc t k n lo r m w hk hc hs h0 h1 hb =
+    let e0 : (r.pc + 1) % 65536 ≡ pc + (k + 1) = omega (hs.0, hs.2) in
+    let e1 : (r.pc + 2) % 65536 ≡ pc + (k + 2) = omega (hs.0, hs.2) in
+    let e2 : r.t + 2 ≡ t + (n + 2) = omega hs.1 in
+    let r2 = mid r 2 2 (pc1 r) in
+    went_to env r (record r2 { code = code }) m w m
+        (pc + (k + 2)) (t + (n + 2)) (pc + (k + 1)) e1 e2 e0
+        (whole env code 25 op r r2 m w m hk hc (byte_on env pc k code r.pc m w h0 hs.0)
+          (rel_stays env op lo r m w (byte_on env pc (k + 1) lo (pc1 r) m w h1 e0) hb))
+
+-- Back to where the round began.
+pub jump_back : (env : Env) (code op pc t k n : ℕ) (r : Regs) (m w : List ℕ)
+    → Known code 26 op
+    → calm env.map.irq r.p ≡ true
+    → Stands r pc t k n
+    → Rom env pc k code
+    → Rom env pc (k + 1) (pc % 256)
+    → Rom env pc (k + 2) (pc / 256)
+    → Went env r m w
+        (record r {
+          addr_lo = pc % 256; pc = pc; t = t + (n + 3); last = pc + (k + 2); code = code;
+        }) m w 0
+jump_back env code op pc t k n r m w hk hc hs h0 h1 h2 =
+    let e1 : (r.pc + 1) % 65536 ≡ pc + (k + 1) = omega (hs.0, hs.2) in
+    let e2 : (r.pc + 2) % 65536 ≡ pc + (k + 2) = omega (hs.0, hs.2) in
+    let e3 : r.t + 3 ≡ t + (n + 3) = omega hs.1 in
+    let r2 : Regs = record r { addr_lo = pc % 256; pc = pc; t = r.t + 3; last = pc2 r } in
+    went_to env r (record r2 { code = code }) m w m pc (t + (n + 3)) (pc + (k + 2)) refl e3 e2
+        (whole env code 26 op r r2 m w m hk hc (byte_on env pc k code r.pc m w h0 hs.0)
+          (jmp_began env op pc r m w (omega hs.2)
+            (byte_on env pc (k + 1) (pc % 256) (pc1 r) m w h1 e1).1
+            (byte_on env pc (k + 2) (pc / 256) (pc2 r) m w h2 e2).1))
