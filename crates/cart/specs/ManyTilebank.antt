@@ -1,0 +1,369 @@
+-- The counters of mapper 284 (`board/tilebank.rt` lists the sources) in many clocks at once: that of its interrupt,
+-- and for each of its two channels how many samples are left. The other boards of `Tilebank` have none.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.cart.specs.Addressing use read_prg_ram
+from Rattle.cart.specs.Boards use mmc5_vram_byte
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_fixed, iterate_is, iterate_jump, iterate_none, iterate_step,
+    iterate_upto
+from Rattle.cart.specs.ManyCounters use quiet_forever
+from Rattle.cart.specs.Tilebank use
+    tilebank_clock_irq, tilebank_clock_queue, tilebank_cpu_clock, tilebank_cpu_read, tilebank_irq,
+    tilebank_is_attribute, tilebank_nametable, tilebank_period, tilebank_ppu_addr, tilebank_ppu_read_step,
+    tilebank_read_rom, tilebank_read_status
+from Rattle.cart.types use
+    board-tilebank-Queue as Queue,
+    board-tilebank-Tilebank as Tilebank,
+    board-tilebank-TilebankKind as TilebankKind
+from RattleGenerated.Prelude use
+    Bool, List, Option, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- A queue, while its period stays
+-- ============================================================================
+
+abbrev queue_clock : (period : ℕ) → Queue → Queue
+queue_clock period q = tilebank_clock_queue q period
+
+pub queue_clocks : (period n : ℕ) → Queue → Queue
+queue_clocks period n q = iterate (queue_clock period) n q
+
+pub queue_clocks_none : (period : ℕ) (q : Queue) → queue_clocks period 0 q ≡ q
+unfolding queue_clocks
+queue_clocks_none period q = iterate_none (queue_clock period) q
+
+queue_clocks_next : (period n : ℕ) (q : Queue)
+    → queue_clocks period (suc n) q ≡ queue_clock period (queue_clocks period n q)
+unfolding queue_clocks
+queue_clocks_next period n q = iterate_step (queue_clock period) n q
+
+-- What a clock makes of one that isn't empty.
+abbrev queue_moves : (period : ℕ) → Queue → Queue
+queue_moves period q =
+    cond (ltb 1 q.left) (record q { left = q.left - 1 }) (record { fill = q.fill - 1; left = period; })
+
+pub queue_clocks_empty : (period n : ℕ) (q : Queue) → eqb q.fill 0 ≡ true → queue_clocks period n q ≡ q
+unfolding queue_clocks
+queue_clocks_empty period n q empty =
+    iterate_fixed (queue_clock period) q (if_true q (queue_moves period q) empty) n
+
+-- Clocks that only count, before the one with which a sample leaves.
+abbrev pub queue_wait : Queue → ℕ
+queue_wait q = q.left - 1
+
+queue_waits : (period : ℕ) (q : Queue) → eqb q.fill 0 ≡ false → (n : ℕ) → n ≤ queue_wait q
+    → record q { left = q.left - n } ≡ iterate (queue_clock period) n q
+queue_waits period q some =
+    let after : ℕ → Queue = λ (k : ℕ). record q { left = q.left - k } in
+    let same : q.left - 0 ≡ q.left = omega in
+    iterate_upto (queue_clock period) after q (queue_wait q)
+        (ap (λ (c : ℕ). record q { left = c }) same)
+        (λ k le.
+            let above : 1 < q.left - k = omega only (le) in
+            let more : ltb 1 (q.left - k) ≡ true = grind only (above) in
+            let next : q.left - suc k ≡ q.left - k - 1 = omega in
+            ap (λ (c : ℕ). record q { left = c }) next
+            ∙ sym (if_true (record q { left = q.left - k - 1 }) (record { fill = q.fill - 1; left = period; }) more)
+            ∙ sym (if_false (after k) (queue_moves period (after k)) some))
+
+pub queue_clocks_wait : (period n : ℕ) (q : Queue) → eqb q.fill 0 ≡ false → n ≤ queue_wait q
+    → queue_clocks period n q ≡ record q { left = q.left - n }
+unfolding queue_clocks
+queue_clocks_wait period n q some within = sym (queue_waits period q some n within)
+
+pub queue_clocks_jump : (period left : ℕ) (q : Queue) → eqb q.fill 0 ≡ false → queue_wait q < left
+    → queue_clocks period (left - (queue_wait q + 1)) (record { fill = q.fill - 1; left = period; })
+        ≡ queue_clocks period left q
+unfolding queue_clocks
+queue_clocks_jump period left q some more =
+    let w : ℕ = queue_wait q in
+    let last : Queue = record q { left = q.left - w } in
+    let gone : Queue = record { fill = q.fill - 1; left = period; } in
+    let whole : w ≤ queue_wait q = omega in
+    let low : q.left - w ≤ 1 = omega in
+    let due : ltb 1 (q.left - w) ≡ false = grind only (low) in
+    iterate_jump (queue_clock period) q last gone w left (queue_waits period q some w whole)
+        (sym (if_false (record q { left = q.left - w - 1 }) gone due)
+            ∙ sym (if_false last (queue_moves period last) some))
+        more
+
+-- ============================================================================
+-- The interrupt
+-- ============================================================================
+
+-- Whether the counter has come to its end in `n` clocks. One of 0 takes one clock, as one of 1 does.
+abbrev pub ended_284 : (n : ℕ) → Tilebank → Bool
+ended_284 n b = b.irq_on && ltb (b.irq_count - 1) n
+
+abbrev pub irq_after_284 : (n : ℕ) → Tilebank → Tilebank
+irq_after_284 n b = record b {
+    irq_count = cond b.irq_on (b.irq_count - n) b.irq_count;
+    irq_on = b.irq_on && not (ltb (b.irq_count - 1) n);
+    irq_pending = b.irq_pending || ended_284 n b;
+}
+
+or_false : (line : Bool) → (line || false) ≡ line
+or_false true = refl
+or_false false = refl
+
+or_true : (line : Bool) → (line || true) ≡ true
+or_true true = refl
+or_true false = refl
+
+abbrev with_irq : Tilebank → (count : ℕ) → (on line : Bool) → Tilebank
+with_irq b count on line = record b { irq_count = count; irq_on = on; irq_pending = line }
+
+irq_none_284 : (on : Bool) (b : Tilebank)
+    → irq_after_284 0 (record b { irq_on = on }) ≡ record b { irq_on = on }
+irq_none_284 false b = ap (with_irq b b.irq_count false) (or_false b.irq_pending)
+irq_none_284 true b =
+    let same : b.irq_count - 0 ≡ b.irq_count = omega in
+    let early : ltb (b.irq_count - 1) 0 ≡ false = grind in
+    (λ i. with_irq b (same i) (not (early i)) (b.irq_pending || early i))
+    ∙ ap (with_irq b b.irq_count true) (or_false b.irq_pending)
+
+irq_next_284 : (on : Bool) (n : ℕ) (b : Tilebank)
+    → irq_after_284 (suc n) (record b { irq_on = on })
+        ≡ tilebank_clock_irq (irq_after_284 n (record b { irq_on = on }))
+irq_next_284 false n b = refl
+irq_next_284 true n b =
+    let c : ℕ = b.irq_count in
+    let line : Bool = b.irq_pending in
+    let early : Tilebank = with_irq b (c - n - 1) true (line || false) in
+    let done : Tilebank = with_irq b 0 false true in
+    elim (either (ltb (c - 1) n)) [
+        inl late ↦
+            let past : c - 1 < n = grind only (late) in
+            let still : c - 1 < suc n = omega only (past) in
+            let later : ltb (c - 1) (suc n) ≡ true = grind only (still) in
+            let none : c - suc n ≡ c - n = omega only (past) in
+            let before : Tilebank = irq_after_284 n (record b { irq_on = true }) in
+            let off : before.irq_on ≡ false = ap not late in
+            (λ i. with_irq b (none i) (not (later i)) (line || later i))
+            ∙ sym (λ i. with_irq b (c - n) (not (late i)) (line || late i))
+            ∙ sym (if_false
+                (cond (ltb 1 before.irq_count) (record before { irq_count = before.irq_count - 1 })
+                    (record before { irq_count = 0; irq_on = false; irq_pending = true }))
+                before off)
+        | inr soon ↦
+            let within : n ≤ c - 1 = grind only (soon) in
+            let clocked : Bool → Tilebank = λ (t : Bool). tilebank_clock_irq (with_irq b (c - n) (not t) (line || t)) in
+            elim (either (ltb 1 (c - n))) [
+                inl more ↦
+                    let room : 1 < c - n = grind only (more) in
+                    let fits : suc n ≤ c - 1 = omega only (room) in
+                    let not_yet : ltb (c - 1) (suc n) ≡ false = grind only (fits) in
+                    let next : c - suc n ≡ c - n - 1 = omega in
+                    (λ i. with_irq b (next i) (not (not_yet i)) (line || not_yet i))
+                    ∙ sym (if_true early done more)
+                    ∙ sym (ap clocked soon)
+                | inr last ↦
+                    let end : c - n ≤ 1 = grind only (last) in
+                    let over : c - 1 < suc n = omega only (end) in
+                    let due : ltb (c - 1) (suc n) ≡ true = grind only (over) in
+                    let none : c - suc n ≡ 0 = omega only (end) in
+                    (λ i. with_irq b (none i) (not (due i)) (line || due i))
+                    ∙ ap (with_irq b 0 false) (or_true line)
+                    ∙ sym (if_false early done last)
+                    ∙ sym (ap clocked soon)
+            ]
+    ]
+
+one_irq_284 : (b : Tilebank) → tilebank_clock_irq b ≡ irq_after_284 1 b
+one_irq_284 b =
+    ap tilebank_clock_irq (sym (irq_none_284 b.irq_on b)) ∙ sym (irq_next_284 b.irq_on 0 b)
+
+-- ============================================================================
+-- The board
+-- ============================================================================
+
+abbrev own_284 : Tilebank → Tilebank
+own_284 b = record (irq_after_284 1 b) {
+    first = tilebank_clock_queue b.first (tilebank_period b 0);
+    second = tilebank_clock_queue b.second (tilebank_period b 4);
+}
+
+abbrev pub tilebank_own : Tilebank → Tilebank
+tilebank_own b = elim b.kind [ TilebankKind.M284 ↦ own_284 b | _ ↦ b ]
+
+pub tilebank_clock_is : (b : Tilebank) → tilebank_cpu_clock b ≡ tilebank_own b
+tilebank_clock_is b =
+    let first : Queue = tilebank_clock_queue b.first (tilebank_period b 0) in
+    let second : Queue = tilebank_clock_queue b.second (tilebank_period b 4) in
+    elim b.kind as (λ (kind : TilebankKind).
+        tilebank_cpu_clock (record b { kind = kind }) ≡ tilebank_own (record b { kind = kind })) [
+        TilebankKind.M284 ↦
+            ap (λ (t : Tilebank). record t { first = first; second = second })
+                (one_irq_284 (record b { kind = TilebankKind.M284 }))
+        | _ ↦ refl
+    ]
+
+abbrev pub clocks_284 : (n : ℕ) → Tilebank → Tilebank
+clocks_284 n b = record (irq_after_284 n b) {
+    first = queue_clocks (tilebank_period b 0) n b.first;
+    second = queue_clocks (tilebank_period b 4) n b.second;
+}
+
+abbrev pub tilebank_apart : (n : ℕ) → Tilebank → Tilebank
+tilebank_apart n b = elim b.kind [ TilebankKind.M284 ↦ clocks_284 n b | _ ↦ b ]
+
+none_284 : (b : Tilebank) → clocks_284 0 b ≡ b
+none_284 b =
+    let p : ℕ = tilebank_period b 0 in
+    let r : ℕ = tilebank_period b 4 in
+    let x : Tilebank = irq_after_284 0 b in
+    (λ i. record x { first = queue_clocks_none p b.first i; second = queue_clocks_none r b.second i })
+    ∙ ap (λ (t : Tilebank). record t { first = b.first; second = b.second }) (irq_none_284 b.irq_on b)
+
+next_284 : (n : ℕ) (b : Tilebank) → clocks_284 (suc n) b ≡ own_284 (clocks_284 n b)
+next_284 n b =
+    let p : ℕ = tilebank_period b 0 in
+    let r : ℕ = tilebank_period b 4 in
+    let x : Tilebank = irq_after_284 (suc n) b in
+    let first : Queue = queue_clock p (queue_clocks p n b.first) in
+    let second : Queue = queue_clock r (queue_clocks r n b.second) in
+    (λ i. record x { first = queue_clocks_next p n b.first i; second = queue_clocks_next r n b.second i })
+    ∙ ap (λ (t : Tilebank). record t { first = first; second = second })
+        (irq_next_284 b.irq_on n b ∙ one_irq_284 (irq_after_284 n b))
+
+pub tilebank_apart_is : (n : ℕ) (b : Tilebank) → tilebank_apart n b ≡ iterate tilebank_own n b
+tilebank_apart_is n b =
+    elim b.kind as (λ (kind : TilebankKind).
+        tilebank_apart n (record b { kind = kind }) ≡ iterate tilebank_own n (record b { kind = kind })) [
+        TilebankKind.M284 ↦
+            let own : Tilebank = record b { kind = TilebankKind.M284 } in
+            iterate_is tilebank_own (λ (k : ℕ). clocks_284 k own) own (none_284 own) (λ k. next_284 k own) n
+        | TilebankKind.M495 ↦ sym (iterate_fixed tilebank_own (record b { kind = TilebankKind.M495 }) refl n)
+        | TilebankKind.M560 ↦ sym (iterate_fixed tilebank_own (record b { kind = TilebankKind.M560 }) refl n)
+        | TilebankKind.M560Subor ↦
+            sym (iterate_fixed tilebank_own (record b { kind = TilebankKind.M560Subor }) refl n)
+    ]
+
+abbrev empty_queue : Queue
+empty_queue = record { fill = 0; left = 0; }
+
+-- The board without what its clock changes.
+abbrev pub tilebank_rest : Tilebank → Tilebank
+tilebank_rest b = record b {
+    irq_count = 0; irq_on = false; irq_pending = false; first = empty_queue; second = empty_queue;
+}
+
+pub rest_tilebank : (n : ℕ) (b : Tilebank) → tilebank_rest (tilebank_apart n b) ≡ tilebank_rest b
+rest_tilebank n b =
+    elim b.kind as (λ (kind : TilebankKind).
+        tilebank_rest (tilebank_apart n (record b { kind = kind })) ≡ tilebank_rest (record b { kind = kind })) [
+        TilebankKind.M284 ↦ refl
+        | _ ↦ refl
+    ]
+
+-- ============================================================================
+-- The interrupt line, and what the program reads from $6000 on
+-- ============================================================================
+
+abbrev pub quiet_284 : Tilebank → ℕ
+quiet_284 b = cond (b.irq_on && not b.irq_pending) (b.irq_count - 1) quiet_forever
+
+abbrev pub tilebank_quiet : Tilebank → ℕ
+tilebank_quiet b = elim b.kind [ TilebankKind.M284 ↦ quiet_284 b | _ ↦ quiet_forever ]
+
+line_284 : (on line : Bool) (count k : ℕ) → k ≤ cond (on && not line) (count - 1) quiet_forever
+    → (line || on && ltb (count - 1) k) ≡ line
+line_284 false line count k le = or_false line
+line_284 true true count k le = refl
+line_284 true false count k le = grind only (le)
+
+pub tilebank_quiet_holds : (b : Tilebank) (k : ℕ) → k ≤ tilebank_quiet b
+    → tilebank_irq (tilebank_apart k b) ≡ tilebank_irq b
+tilebank_quiet_holds b k le =
+    elim b.kind as (λ (kind : TilebankKind).
+        k ≤ tilebank_quiet (record b { kind = kind })
+        → tilebank_irq (tilebank_apart k (record b { kind = kind })) ≡ tilebank_irq (record b { kind = kind })) [
+        TilebankKind.M284 ↦ λ h. line_284 b.irq_on b.irq_pending b.irq_count k h
+        | _ ↦ λ _. refl
+    ] le
+
+-- The ports with the queues' state are below $6000.
+above_ports : (high : Bool) (x y : Option ℕ) → high ≡ true → cond high x y ≡ x
+above_ports true x y is = refl
+above_ports false x y is = cc only (is)
+
+pub tilebank_apart_read : (n : ℕ) (b : Tilebank) (prg ram : List ℕ) (addr : ℕ) → 24576 ≤ addr
+    → tilebank_cpu_read (tilebank_apart n b) prg ram addr ≡ tilebank_cpu_read b prg ram addr
+tilebank_apart_read n b prg ram addr high =
+    let above : leb 24576 addr ≡ true = grind only (high) in
+    elim b.kind as (λ (kind : TilebankKind).
+        tilebank_cpu_read (tilebank_apart n (record b { kind = kind })) prg ram addr
+            ≡ tilebank_cpu_read (record b { kind = kind }) prg ram addr) [
+        TilebankKind.M284 ↦
+            let own : Tilebank = record b { kind = TilebankKind.M284 } in
+            let rom : Option ℕ = tilebank_read_rom own prg addr in
+            let held : Option ℕ = read_prg_ram ram addr in
+            ap (λ (x : Option ℕ). cond (leb 32768 addr) rom x)
+                (above_ports (leb 24576 addr) held (tilebank_read_status (clocks_284 n own) addr) above
+                    ∙ sym (above_ports (leb 24576 addr) held (tilebank_read_status own addr) above))
+        | _ ↦ refl
+    ]
+
+-- ============================================================================
+-- The picture chip's accesses
+-- ============================================================================
+
+pub tilebank_own_addressed : (b : Tilebank) (addr : ℕ)
+    → tilebank_ppu_addr (tilebank_own b) addr ≡ tilebank_own (tilebank_ppu_addr b addr)
+tilebank_own_addressed b addr =
+    elim b.kind as (λ (kind : TilebankKind).
+        tilebank_ppu_addr (tilebank_own (record b { kind = kind })) addr
+            ≡ tilebank_own (tilebank_ppu_addr (record b { kind = kind }) addr)) [
+        TilebankKind.M284 ↦ refl
+        | TilebankKind.M495 ↦ refl
+        | _ ↦ refl
+    ]
+
+-- 284 keeps the place of the tile whose number was read.
+abbrev as_284 : Tilebank → Tilebank
+as_284 b = record b { kind = TilebankKind.M284 }
+
+kept_284 : (outside attribute : Bool) (b : Tilebank) (last : ℕ)
+    → cond outside
+        (cond attribute (own_284 (as_284 b)) (record (own_284 (as_284 b)) { last = last }))
+        (own_284 (as_284 b))
+        ≡ tilebank_own (cond outside (cond attribute (as_284 b) (record (as_284 b) { last = last })) (as_284 b))
+kept_284 true true b last = refl
+kept_284 true false b last = refl
+kept_284 false attribute b last = refl
+
+no_clock : (outside : Bool) (x y : Tilebank) → x ≡ tilebank_own x → y ≡ tilebank_own y
+    → cond outside x y ≡ tilebank_own (cond outside x y)
+no_clock true x y first second = first
+no_clock false x y first second = second
+
+own_read : (b : Tilebank) (addr : ℕ) (vram : List ℕ)
+    → tilebank_ppu_read_step (tilebank_own b) addr vram ≡ tilebank_own (tilebank_ppu_read_step b addr vram)
+own_read b addr vram =
+    let byte : ℕ = mmc5_vram_byte vram (bit_and addr 1023) in
+    elim b.kind as (λ (kind : TilebankKind).
+        tilebank_ppu_read_step (tilebank_own (record b { kind = kind })) addr vram
+            ≡ tilebank_own (tilebank_ppu_read_step (record b { kind = kind }) addr vram)) [
+        TilebankKind.M284 ↦
+            kept_284 (leb 8192 addr) (tilebank_is_attribute addr) b
+                (tilebank_nametable (as_284 b) addr % 65536)
+        | TilebankKind.M495 ↦
+            let own : Tilebank = record b { kind = TilebankKind.M495 } in
+            no_clock (leb 8192 addr) own own refl refl
+        | TilebankKind.M560 ↦
+            let own : Tilebank = record b { kind = TilebankKind.M560 } in
+            no_clock (leb 8192 addr) (record own { latch = b.bus; bus = byte }) own refl refl
+        | TilebankKind.M560Subor ↦
+            let own : Tilebank = record b { kind = TilebankKind.M560Subor } in
+            no_clock (leb 8192 addr) (record own { latch = b.bus; bus = byte }) own refl refl
+    ]
+
+pub tilebank_own_read : (b : Tilebank) (addr : ℕ) (vram : List ℕ)
+    → tilebank_ppu_read_step (tilebank_ppu_addr (tilebank_own b) addr) addr vram
+        ≡ tilebank_own (tilebank_ppu_read_step (tilebank_ppu_addr b addr) addr vram)
+tilebank_own_read b addr vram =
+    ap (λ (x : Tilebank). tilebank_ppu_read_step x addr vram) (tilebank_own_addressed b addr)
+    ∙ own_read (tilebank_ppu_addr b addr) addr vram
