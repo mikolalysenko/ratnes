@@ -1,0 +1,127 @@
+-- The sprites that a line shows, each taken by itself. A slot of the sprite unit holds a sprite's X, the two
+-- bytes of its row and its attributes, and says whether it is sprite 0 (`Sprite`, `sprite_in`). The line's
+-- pixel is that of the first one that isn't transparent (`front_of`, `front_in_slots`), so it is enough to know
+-- which sprites are in the slots, in their order: those that evaluation has found on the line before
+-- (`entry_sprite`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Preface
+-- - https://www.nesdev.org/wiki/PPU_sprite_priority
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Counters use sprite_pixel, sprites_show
+from Rattle.ppu.specs.Loads use entry_byte, entry_of, sprite_addr, sprite_bits, sprite_row
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, not, refl, ◌&&◌
+from native.List use get_or, length
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+-- ---- Sprites ----
+
+-- A sprite as a line shows it: its X, the two bytes of its row as the shift registers hold them, its
+-- attributes, and whether it is sprite 0.
+-- https://www.nesdev.org/wiki/PPU_rendering#Preface
+abbrev pub Sprite : Type 0
+Sprite = ℕ × ℕ × ℕ × ℕ × Bool
+
+-- Its color in column `j` of the screen, 0 where it is transparent or doesn't reach.
+abbrev pub sprite_color : Sprite → ℕ → ℕ
+sprite_color s j = sprite_pixel s.0 s.1 s.2 j
+
+-- The same with the bits of its palette, of its priority and of sprite 0.
+abbrev pub sprite_shown : Sprite → ℕ → ℕ
+sprite_shown s j =
+  bit_or (bit_or (bit_or (cond s.4 32 0) (bit_and s.3 32 / 2)) ((bit_and s.3 3 * 4) % 256)) (sprite_color s j)
+
+-- What `n` sprites from the `i`th on show in column `j`: the first of them that isn't transparent.
+-- https://www.nesdev.org/wiki/PPU_sprite_priority
+unfoldable pub front_of : ℕ → ℕ → (ℕ → Sprite) → ℕ → ℕ
+front_of zero _ _ _ = 0
+front_of (suc n) i s j =
+  cond (not (eqb (sprite_color (s i) j) 0)) (sprite_shown (s i) j) (front_of n (i + 1) s j)
+
+pub front_none : (i j : ℕ) (s : ℕ → Sprite) → front_of 0 i s j ≡ 0
+unfolding front_of
+front_none _ _ _ = refl
+
+pub front_next :
+  (n i j : ℕ) (s : ℕ → Sprite) →
+  front_of (suc n) i s j
+    ≡ cond (not (eqb (sprite_color (s i) j) 0)) (sprite_shown (s i) j) (front_of n (i + 1) s j)
+unfolding front_of
+front_next _ _ _ _ = refl
+
+-- Sprites that are the same show the same.
+pub front_same :
+  (n i j : ℕ) (s t : ℕ → Sprite) → ((k : ℕ) → i ≤ k → k < i + n → s k ≡ t k) →
+  front_of n i s j ≡ front_of n i t j
+unfolding front_of
+front_same zero _ _ _ _ _ = refl
+front_same (suc n) i j s t h =
+  let here : s i ≡ t i = h i omega omega in
+  let later = front_same n (i + 1) j s t (λ k h1 h2. h k (omega (h1)) (omega (h2))) in
+  λ e. cond (not (eqb (sprite_color (here e) j) 0)) (sprite_shown (here e) j) (later e)
+
+nothing-shown :
+  (n i j : ℕ) (s : ℕ → Sprite) → ((k : ℕ) → i ≤ k → k < i + n → sprite_color (s k) j ≡ 0) →
+  front_of n i s j ≡ 0
+unfolding front_of
+nothing-shown zero _ _ _ _ = refl
+nothing-shown (suc n) i j s h =
+  let here : sprite_color (s i) j ≡ 0 = h i omega omega in
+  let later = nothing-shown n (i + 1) j s (λ k h1 h2. h k (omega (h1)) (omega (h2))) in
+  (λ e. cond (not (eqb (here e) 0)) (sprite_shown (s i) j) (front_of n (i + 1) s j)) ∙ later
+
+-- Sprites after the last one that has a pixel don't count, and of the others only the pixels do.
+pub front_cut :
+  (m n i j : ℕ) (s t : ℕ → Sprite) →
+  ((k : ℕ) → i ≤ k → k < i + m →
+    (sprite_color (s k) j ≡ sprite_color (t k) j) × (sprite_shown (s k) j ≡ sprite_shown (t k) j)) →
+  ((k : ℕ) → i + m ≤ k → k < i + m + n → sprite_color (s k) j ≡ 0) →
+  front_of (m + n) i s j ≡ front_of m i t j
+unfolding front_of
+front_cut zero n i j s _ _ none =
+  let all : zero + n ≡ n = omega in
+  ap (λ k. front_of k i s j) all ∙ nothing-shown n i j s (λ k h1 h2. none k (omega (h1)) (omega (h2)))
+front_cut (suc m) n i j s t same none =
+  let all : suc m + n ≡ suc (m + n) = omega in
+  let here = same i omega omega in
+  let later =
+    front_cut m n (i + 1) j s t (λ k h1 h2. same k (omega (h1)) (omega (h2)))
+      (λ k h1 h2. none k (omega (h1)) (omega (h2))) in
+  ap (λ k. front_of k i s j) all ∙ (λ e. cond (not (eqb (here.0 e) 0)) (here.1 e) (later e))
+
+-- ---- The slots ----
+
+-- What slot `i` holds.
+abbrev pub sprite_in : Ppu → ℕ → Sprite
+sprite_in p i =
+  (get_or p.spr.x i 0, get_or p.spr.pat_lo i 0, get_or p.spr.pat_hi i 0, get_or p.spr.attr i 0,
+   get_or p.spr.is_zero i false)
+
+pub front_in_slots :
+  (n i j : ℕ) (p : Ppu) → sprites_show n i j p ≡ front_of n i (sprite_in p) j
+unfolding sprites_show front_of
+front_in_slots zero _ _ _ = refl
+front_in_slots (suc n) i j p =
+  let s = sprite_in p i in
+  ap (cond (not (eqb (sprite_color s j) 0)) (sprite_shown s j)) (front_in_slots n (i + 1) j p)
+
+-- That there are eight flags of sprite 0, and that only the first slot's can be set.
+abbrev pub OneZero : Ppu → Type 0
+OneZero p = (length p.spr.is_zero ≡ 8) × ((i : ℕ) → 0 < i → i < 8 → get_or p.spr.is_zero i false ≡ false)
+
+-- Sprite `i` of the secondary OAM as the next line shows it, with the bytes that `c` answers with.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+abbrev pub entry_sprite : Ppu → Cart → ℕ → Sprite
+entry_sprite p c i =
+  let row = sprite_row p.scanline (entry_byte p i 0) in
+  let attr = bit_and (entry_byte p i 2) 227 in
+  let a = sprite_addr p (entry_of p i) in
+  (entry_byte p i 3,
+   sprite_bits p.ctrl_out row attr (cart_ppu_read_val c (bit_and a 16383) p.ciram),
+   sprite_bits p.ctrl_out row attr (cart_ppu_read_val c (bit_and (a + 8) 16383) p.ciram),
+   attr,
+   eqb i 0 && p.spr.sprite0_in_next)
