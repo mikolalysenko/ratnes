@@ -18,20 +18,34 @@ use crate::many_sound;
 /// More than any block's length.
 const FOREVER: u32 = 100_000;
 
-/// Whether `quiet` and `clock` know the board.
-pub fn known(cart: &Cart) -> bool {
+/// Whether the board has a clock that `quiet` and `clock` have a short way for.
+pub fn known(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.cart_known cart.now }
+{
     match &cart.board {
         Board::Vrc24(_) | Board::Fme7(_) | Board::Fcg(_) => true,
-        Board::Ntbank(b) => match b.kind {
-            NtbankKind::N163 | NtbankKind::Vrc6a | NtbankKind::Vrc6b | NtbankKind::Vrc7 | NtbankKind::Vrc7a
-            | NtbankKind::Vrc7b | NtbankKind::Sunsoft4 | NtbankKind::M218 | NtbankKind::M326 => true,
-            _ => false,
-        },
-        Board::Paged(b) => match b.kind {
-            PagedKind::M48 | PagedKind::M64 | PagedKind::M158 => false,
-            _ => true,
-        },
+        Board::Ntbank(b) => known_ntbank(b),
+        Board::Paged(b) => known_paged(b),
         _ => false,
+    }
+}
+
+fn known_ntbank(b: &Ntbank) -> bool
+    ensures sem { result ≡ specs.ntbank_known b.now }
+{
+    match b.kind {
+        NtbankKind::Sunsoft4Dual | NtbankKind::Unrom512 | NtbankKind::Gtrom | NtbankKind::M417
+        | NtbankKind::M417Long | NtbankKind::M330 => false,
+        _ => true,
+    }
+}
+
+fn known_paged(b: &Paged) -> bool
+    ensures sem { result ≡ specs.paged_known b.now }
+{
+    match b.kind {
+        PagedKind::M48 | PagedKind::M64 | PagedKind::M158 => false,
+        _ => true,
     }
 }
 
@@ -65,11 +79,23 @@ fn still(cart: &Cart) -> bool
 }
 
 /// Cycles from now in which the board's own counter leaves its interrupt line
-/// alone, if the program does.
-pub fn quiet(cart: &Cart) -> u32 {
+/// alone, if the program does. 0 says nothing, which is so for a board that
+/// is not `known`, but for MMC1, MMC3 and those with no clock.
+pub fn quiet(cart: &Cart) -> u32
+    ensures sem { result ≡ specs.cart_quiet cart.now }
+    ensures calm {
+        (k : ℕ) → k ≤ result → specs.cart_irq (specs.cart_clocks k cart.now) ≡ specs.cart_irq cart.now
+    }
+{
+    if still(cart) {
+        return FOREVER;
+    }
     match &cart.board {
+        Board::Mmc1(_) | Board::Mmc3(_) => FOREVER,
+        Board::Vrc24(b) => quiet_vrc24(b),
         Board::Fme7(b) => quiet_fme7(b),
         Board::Fcg(b) => quiet_fcg(b),
+        Board::Ntbank(b) => quiet_ntbank(b),
         Board::Paged(b) => quiet_paged(b),
         _ => 0,
     }
@@ -85,11 +111,16 @@ pub fn clock(cart: &mut Cart, n: u32)
     match &mut cart.board {
         Board::Mmc1(b) => clock_mmc1(b, n),
         Board::Mmc3(b) => clock_mmc3(b, n),
+        Board::Vrc24(b) => clock_vrc24(b, n),
         Board::Fme7(b) => {
             many_sound::ssg(&mut cart.vram, n);
             clock_fme7(b, n);
         }
         Board::Fcg(b) => clock_fcg(b, n),
+        Board::Ntbank(b) => {
+            many_sound::ntbank(b, &mut cart.vram, n);
+            clock_ntbank(b, n);
+        }
         Board::Paged(b) => clock_paged(b, n),
         _ => clock_each(cart, n),
     }
@@ -137,7 +168,9 @@ fn clock_mmc3(b: &mut Mmc3, n: u32)
 
 // Sunsoft FME-7. https://www.nesdev.org/wiki/Sunsoft_FME-7
 
-fn quiet_fme7(b: &Fme7) -> u32 {
+fn quiet_fme7(b: &Fme7) -> u32
+    ensures sem { result ≡ specs.fme7_quiet b.now }
+{
     if b.irq_pending || !b.irq_enable || !b.irq_counter_enable { FOREVER } else { b.irq_counter as u32 }
 }
 
@@ -153,7 +186,9 @@ fn clock_fme7(b: &mut Fme7, n: u32)
 
 // Bandai's FCG boards. https://www.nesdev.org/wiki/Bandai_FCG_board
 
-fn quiet_fcg(b: &Fcg) -> u32 {
+fn quiet_fcg(b: &Fcg) -> u32
+    ensures sem { result ≡ specs.fcg_quiet b.now }
+{
     if b.irq_pending || (b.byte(10) & 0x01) == 0 { FOREVER } else { b.irq_count as u32 }
 }
 
@@ -165,6 +200,194 @@ fn clock_fcg(b: &mut Fcg, n: u32)
     }
     b.irq_pending = b.irq_pending || n > b.irq_count as u32;
     b.irq_count = b.irq_count.wrapping_sub(n as u16);
+}
+
+// Konami's counter: the VRC4's, and the VRC6's and VRC7's below. It counts at
+// each clock, or as a prescaler of 341 that goes down by 3 passes 0.
+// https://www.nesdev.org/wiki/VRC_IRQ
+
+/// Clocks of the prescaler before the one that counts.
+fn before_count(scaler: u16) -> u32
+    ensures sem { result ≡ specs.vrc_before scaler }
+{
+    (scaler as u32).saturating_sub(1) / 3
+}
+
+/// Clocks in which a counter that runs doesn't pass its end. It needs 113 or
+/// 114 for a count, or just one.
+fn calm_vrc(each: bool, scaler: u16, count: u16) -> u32
+    ensures sem { result ≡ specs.vrc_calm each scaler count }
+{
+    let more = 0xFFu32.saturating_sub(count as u32);
+    if each { more } else { before_count(scaler) + more * 113 }
+}
+
+fn quiet_vrc24(b: &Vrc24) -> u32
+    ensures sem { result ≡ specs.vrc24_quiet b.now }
+{
+    if b.irq_pending || is_vrc2(b) || !b.irq_enabled {
+        FOREVER
+    } else {
+        calm_vrc(b.irq_mode_cycle, b.irq_prescaler, b.irq_counter as u16)
+    }
+}
+
+/// Clocks that only take one number on.
+fn wait_vrc24(b: &Vrc24) -> u32
+    ensures sem { result ≡ specs.vrc24_wait b.now }
+{
+    if b.irq_mode_cycle { 0xFF - b.irq_counter as u32 } else { before_count(b.irq_prescaler) }
+}
+
+/// `n` of them.
+fn skip_vrc24(b: &mut Vrc24, n: u32)
+    requires no_more { n ≤ specs.vrc24_wait b.old }
+    ensures sem { b.new ≡ specs.vrc24_skip b.old n }
+{
+    if b.irq_mode_cycle {
+        b.irq_counter += n as u8;
+    } else {
+        b.irq_prescaler -= 3 * n as u16;
+    }
+}
+
+fn clock_vrc24(b: &mut Vrc24, n: u32)
+    ensures sem { b.new ≡ specs.vrc24_clocks n b.old }
+{
+    if is_vrc2(b) || !b.irq_enabled {
+        return;
+    }
+    let mut left = n;
+    while left > 0 {
+        let wait = wait_vrc24(b);
+        if left <= wait {
+            skip_vrc24(b, left);
+            return;
+        }
+        skip_vrc24(b, wait);
+        b.cpu_clock();
+        left -= wait + 1;
+    }
+}
+
+// The boards of `board/ntbank.rt`, whose counters and their sources are in
+// `board/ntbank_write.rt`.
+
+fn quiet_ntbank(b: &Ntbank) -> u32
+    ensures sem { result ≡ specs.ntbank_quiet b.now }
+{
+    match b.kind {
+        NtbankKind::N163 => quiet_n163(b),
+        NtbankKind::Vrc6a | NtbankKind::Vrc6b | NtbankKind::Vrc7 | NtbankKind::Vrc7a | NtbankKind::Vrc7b => {
+            quiet_vrc(b)
+        }
+        NtbankKind::Sunsoft4 | NtbankKind::M218 | NtbankKind::M326 => FOREVER,
+        _ => 0,
+    }
+}
+
+fn clock_ntbank(b: &mut Ntbank, n: u32)
+    ensures sem { b.new ≡ specs.ntbank_clocks n b.old }
+{
+    match b.kind {
+        NtbankKind::N163 => clock_n163(b, n),
+        NtbankKind::Vrc6a | NtbankKind::Vrc6b | NtbankKind::Vrc7 | NtbankKind::Vrc7a | NtbankKind::Vrc7b => {
+            clock_vrc(b, n);
+        }
+        NtbankKind::Sunsoft4 | NtbankKind::M218 | NtbankKind::M326 => {}
+        _ => clock_ntbank_each(b, n),
+    }
+}
+
+/// `Ntbank::cpu_clock`, `n` times, one by one.
+fn clock_ntbank_each(b: &mut Ntbank, n: u32)
+    ensures sem { b.new ≡ specs.ntbank_clocks n b.old }
+{
+    let mut i: u32 = 0;
+    while i < n {
+        b.cpu_clock();
+        i += 1;
+    }
+}
+
+// Namco 163: up to $7FFF, where it interrupts and stays.
+
+fn quiet_n163(b: &Ntbank) -> u32
+    ensures sem { result ≡ specs.n163_quiet b.now }
+{
+    if b.irq_pending || (b.irq_ctl & 0x80) == 0 || b.irq_count >= 0x7FFF {
+        FOREVER
+    } else {
+        0x7FFE - b.irq_count as u32
+    }
+}
+
+fn clock_n163(b: &mut Ntbank, n: u32)
+    ensures sem { b.new ≡ specs.n163_counts n b.old }
+{
+    if (b.irq_ctl & 0x80) == 0 || b.irq_count >= 0x7FFF {
+        return;
+    }
+    if n < 0x7FFF - b.irq_count as u32 {
+        b.irq_count += n as u16;
+    } else {
+        b.irq_count = 0x7FFF;
+        b.irq_pending = true;
+    }
+}
+
+// Konami VRC6 and VRC7.
+
+fn quiet_vrc(b: &Ntbank) -> u32
+    ensures sem { result ≡ specs.vrc_quiet b.now }
+{
+    if b.irq_pending || (b.irq_ctl & 0x02) == 0 {
+        FOREVER
+    } else {
+        calm_vrc((b.irq_ctl & 0x04) != 0, b.irq_scaler, b.irq_count)
+    }
+}
+
+/// Clocks that only take one number on.
+fn wait_vrc(b: &Ntbank) -> u32
+    ensures sem { result ≡ specs.vrc_wait b.now }
+{
+    if (b.irq_ctl & 0x04) != 0 {
+        0xFFu32.saturating_sub(b.irq_count as u32)
+    } else {
+        before_count(b.irq_scaler)
+    }
+}
+
+/// `n` of them.
+fn skip_vrc(b: &mut Ntbank, n: u32)
+    requires no_more { n ≤ specs.vrc_wait b.old }
+    ensures sem { b.new ≡ specs.vrc_skip b.old n }
+{
+    if (b.irq_ctl & 0x04) != 0 {
+        b.irq_count += n as u16;
+    } else {
+        b.irq_scaler -= 3 * n as u16;
+    }
+}
+
+fn clock_vrc(b: &mut Ntbank, n: u32)
+    ensures sem { b.new ≡ specs.vrc_clocks n b.old }
+{
+    if (b.irq_ctl & 0x02) == 0 {
+        return;
+    }
+    let mut left = n;
+    while left > 0 {
+        let wait = wait_vrc(b);
+        if left <= wait {
+            skip_vrc(b, left);
+            return;
+        }
+        skip_vrc(b, wait);
+        b.clock_vrc();
+        left -= wait + 1;
+    }
 }
 
 // The boards with a register file, whose counters and their sources are in

@@ -1,0 +1,293 @@
+-- What Konami's interrupt counter is after many clocks, on the VRC4 (`Vrc24`) and on the VRC6 and
+-- VRC7 (`Ntbank`). https://www.nesdev.org/wiki/VRC_IRQ
+--
+-- It counts up from its latch in one of two modes: at each clock, or as a prescaler of 341 that
+-- goes down by 3 passes 0. Up to the clock that matters next only one number changes.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.cart.specs.Boards use vrc24_clock_irq_counter, vrc24_cpu_clock, vrc24_is_vrc2
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_calm, iterate_fixed, iterate_jump, iterate_none,
+    iterate_upto
+from Rattle.cart.specs.ManyCounters use quiet_forever
+from Rattle.cart.specs.Ntbank use ntbank_clock_vrc, ntbank_step_vrc
+from Rattle.cart.types use board-ntbank-Ntbank as Ntbank, board-vrc24-Vrc24 as Vrc24
+from RattleGenerated.Prelude use
+    Bool, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌≡◌, ◌≤◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- The prescaler
+-- ============================================================================
+
+-- Clocks before the one at which it passes 0.
+abbrev pub vrc_before : (scaler : ℕ) → ℕ
+vrc_before scaler = (scaler - 1) / 3
+
+not_before : (s k : ℕ) → suc k ≤ vrc_before s → leb (s - 3 * k) 3 ≡ false
+not_before s k le =
+    let far : 3 < s - 3 * k = omega in
+    grind only (far)
+
+one_more_down : (s k : ℕ) → s - 3 * suc k ≡ s - 3 * k - 3
+one_more_down s k = omega
+
+-- Clocks in which the counter doesn't pass 255: each count takes 113 clocks or more, or just one.
+abbrev pub vrc_calm : (each : Bool) → (scaler count : ℕ) → ℕ
+vrc_calm each scaler count = cond each (255 - count) (vrc_before scaler + (255 - count) * 113)
+
+-- ============================================================================
+-- VRC4
+-- ============================================================================
+
+-- A VRC2 has no counter.
+abbrev pub vrc24_idle : Vrc24 → Bool
+vrc24_idle b = vrc24_is_vrc2 b.variant || not b.irq_enabled
+
+-- The clocks that only count.
+abbrev pub vrc24_wait : Vrc24 → ℕ
+vrc24_wait b = cond b.irq_mode_cycle (255 - b.irq_counter) (vrc_before b.irq_prescaler)
+
+abbrev pub vrc24_skip : Vrc24 → (n : ℕ) → Vrc24
+vrc24_skip b n =
+    cond b.irq_mode_cycle
+        (record b { irq_counter = b.irq_counter + n })
+        (record b { irq_prescaler = b.irq_prescaler - 3 * n })
+
+pub vrc24_clocks : (n : ℕ) → Vrc24 → Vrc24
+vrc24_clocks n b = iterate vrc24_cpu_clock n b
+
+pub vrc24_clocks_is : (n : ℕ) (b : Vrc24) → vrc24_clocks n b ≡ iterate vrc24_cpu_clock n b
+unfolding vrc24_clocks
+vrc24_clocks_is n b = refl
+
+pub vrc24_clocks_none : (b : Vrc24) → vrc24_clocks 0 b ≡ b
+unfolding vrc24_clocks
+vrc24_clocks_none b = iterate_none vrc24_cpu_clock b
+
+pub vrc24_clocks_idle : (n : ℕ) (b : Vrc24) → vrc24_idle b ≡ true → vrc24_clocks n b ≡ b
+unfolding vrc24_clocks
+vrc24_clocks_idle n b idle = iterate_fixed vrc24_cpu_clock b (if_true _ _ idle) n
+
+waits_each_24 : (b : Vrc24) → vrc24_idle b ≡ false → b.irq_mode_cycle ≡ true
+    → (n : ℕ) → n ≤ 255 - b.irq_counter
+    → record b { irq_counter = b.irq_counter + n } ≡ iterate vrc24_cpu_clock n b
+waits_each_24 b runs each =
+    let at : ℕ → Vrc24 = λ n. record b { irq_counter = b.irq_counter + n } in
+    let same : b.irq_counter + 0 ≡ b.irq_counter = omega in
+    let next : (k : ℕ) → suc k ≤ 255 - b.irq_counter → at (suc k) ≡ vrc24_cpu_clock (at k) =
+        λ k le.
+            let more : b.irq_counter + suc k ≡ b.irq_counter + k + 1 = omega in
+            let not_yet : eqb (b.irq_counter + k) 255 ≡ false = grind only (le) in
+            let counted : Vrc24 = record b { irq_counter = b.irq_counter + k + 1 } in
+            let around : Vrc24 = record b { irq_counter = b.irq_latch; irq_pending = true } in
+            let scaled : Vrc24 =
+                cond (leb b.irq_prescaler 3)
+                    (vrc24_clock_irq_counter (record b {
+                        irq_counter = b.irq_counter + k;
+                        irq_prescaler = b.irq_prescaler + 338;
+                    }))
+                    (record b { irq_counter = b.irq_counter + k; irq_prescaler = b.irq_prescaler - 3 }) in
+            ap (λ c. record b { irq_counter = c }) more
+            ∙ sym (if_false around counted not_yet)
+            ∙ sym (if_true (cond (eqb (b.irq_counter + k) 255) around counted) scaled each)
+            ∙ sym (if_false (at k)
+                (cond b.irq_mode_cycle (cond (eqb (b.irq_counter + k) 255) around counted) scaled) runs) in
+    iterate_upto vrc24_cpu_clock at b (255 - b.irq_counter) (ap (λ c. record b { irq_counter = c }) same) next
+
+waits_scaled_24 : (b : Vrc24) → vrc24_idle b ≡ false → b.irq_mode_cycle ≡ false
+    → (n : ℕ) → n ≤ vrc_before b.irq_prescaler
+    → record b { irq_prescaler = b.irq_prescaler - 3 * n } ≡ iterate vrc24_cpu_clock n b
+waits_scaled_24 b runs scaled =
+    let at : ℕ → Vrc24 = λ n. record b { irq_prescaler = b.irq_prescaler - 3 * n } in
+    let same : b.irq_prescaler - 3 * 0 ≡ b.irq_prescaler = omega in
+    let next : (k : ℕ) → suc k ≤ vrc_before b.irq_prescaler → at (suc k) ≡ vrc24_cpu_clock (at k) =
+        λ k le.
+            let s : ℕ = b.irq_prescaler - 3 * k in
+            let less : Vrc24 = record b { irq_prescaler = s - 3 } in
+            let passed : Vrc24 = vrc24_clock_irq_counter (record b { irq_prescaler = s + 338 }) in
+            ap (λ c. record b { irq_prescaler = c }) (one_more_down b.irq_prescaler k)
+            ∙ sym (if_false passed less (not_before b.irq_prescaler k le))
+            ∙ sym (if_false (vrc24_clock_irq_counter (at k)) (cond (leb s 3) passed less) scaled)
+            ∙ sym (if_false (at k)
+                (cond b.irq_mode_cycle (vrc24_clock_irq_counter (at k)) (cond (leb s 3) passed less)) runs) in
+    iterate_upto vrc24_cpu_clock at b (vrc_before b.irq_prescaler)
+        (ap (λ c. record b { irq_prescaler = c }) same) next
+
+waits_24 : (b : Vrc24) → vrc24_idle b ≡ false
+    → (n : ℕ) → n ≤ vrc24_wait b
+    → vrc24_skip b n ≡ iterate vrc24_cpu_clock n b
+waits_24 b runs n le =
+    let counted : Vrc24 = record b { irq_counter = b.irq_counter + n } in
+    let scaled : Vrc24 = record b { irq_prescaler = b.irq_prescaler - 3 * n } in
+    elim (either b.irq_mode_cycle) [
+        inl each ↦
+            let within : n ≤ 255 - b.irq_counter =
+                rw (if_true (255 - b.irq_counter) (vrc_before b.irq_prescaler) each) at le in
+            if_true counted scaled each ∙ waits_each_24 b runs each n within
+        | inr lines ↦
+            let within : n ≤ vrc_before b.irq_prescaler =
+                rw (if_false (255 - b.irq_counter) (vrc_before b.irq_prescaler) lines) at le in
+            if_false counted scaled lines ∙ waits_scaled_24 b runs lines n within
+    ]
+
+pub vrc24_clocks_wait : (n : ℕ) (b : Vrc24) → vrc24_idle b ≡ false → n ≤ vrc24_wait b
+    → vrc24_clocks n b ≡ vrc24_skip b n
+unfolding vrc24_clocks
+vrc24_clocks_wait n b runs within = sym (waits_24 b runs n within)
+
+pub vrc24_clocks_jump : (left : ℕ) (b : Vrc24) → vrc24_idle b ≡ false → vrc24_wait b < left
+    → vrc24_clocks (left - (vrc24_wait b + 1)) (vrc24_cpu_clock (vrc24_skip b (vrc24_wait b)))
+        ≡ vrc24_clocks left b
+unfolding vrc24_clocks
+vrc24_clocks_jump left b runs more =
+    let w : ℕ = vrc24_wait b in
+    iterate_jump vrc24_cpu_clock b (vrc24_skip b w) (vrc24_cpu_clock (vrc24_skip b w)) w left
+        (waits_24 b runs w omega) refl more
+
+pub vrc24_clock_idle : (b : Vrc24) → vrc24_idle (vrc24_cpu_clock b) ≡ vrc24_idle b
+vrc24_clock_idle b = grind_qf
+
+pub vrc24_skip_idle : (b : Vrc24) (n : ℕ) → vrc24_idle (vrc24_skip b n) ≡ vrc24_idle b
+vrc24_skip_idle b n = grind_qf
+
+-- How long its interrupt line stays as it is.
+abbrev pub vrc24_quiet : Vrc24 → ℕ
+vrc24_quiet b =
+    cond (b.irq_pending || vrc24_idle b)
+        quiet_forever
+        (vrc_calm b.irq_mode_cycle b.irq_prescaler b.irq_counter)
+
+calm_24 : (b : Vrc24) → 0 < vrc24_quiet b
+    → ((vrc24_cpu_clock b).irq_pending ≡ b.irq_pending) × (vrc24_quiet b ≤ vrc24_quiet (vrc24_cpu_clock b) + 1)
+calm_24 b some = grind_qf only (some)
+
+pub vrc24_quiet_holds : (b : Vrc24) (k : ℕ) → k ≤ vrc24_quiet b → (vrc24_clocks k b).irq_pending ≡ b.irq_pending
+unfolding vrc24_clocks
+vrc24_quiet_holds b k le = iterate_calm vrc24_cpu_clock (λ (x : Vrc24). x.irq_pending) vrc24_quiet calm_24 k b le
+
+-- ============================================================================
+-- VRC6 and VRC7. Their count is kept in 16 bits, but comes from 8.
+-- ============================================================================
+
+abbrev pub vrc_idle : Ntbank → Bool
+vrc_idle b = eqb (bit_and b.irq_ctl 2) 0
+
+abbrev pub vrc_each : Ntbank → Bool
+vrc_each b = not (eqb (bit_and b.irq_ctl 4) 0)
+
+abbrev pub vrc_wait : Ntbank → ℕ
+vrc_wait b = cond (vrc_each b) (255 - b.irq_count) (vrc_before b.irq_scaler)
+
+abbrev pub vrc_skip : Ntbank → (n : ℕ) → Ntbank
+vrc_skip b n =
+    cond (vrc_each b)
+        (record b { irq_count = b.irq_count + n })
+        (record b { irq_scaler = b.irq_scaler - 3 * n })
+
+pub vrc_clocks : (n : ℕ) → Ntbank → Ntbank
+vrc_clocks n b = iterate ntbank_clock_vrc n b
+
+pub vrc_clocks_is : (n : ℕ) (b : Ntbank) → vrc_clocks n b ≡ iterate ntbank_clock_vrc n b
+unfolding vrc_clocks
+vrc_clocks_is n b = refl
+
+pub vrc_clocks_none : (b : Ntbank) → vrc_clocks 0 b ≡ b
+unfolding vrc_clocks
+vrc_clocks_none b = iterate_none ntbank_clock_vrc b
+
+pub vrc_clocks_idle : (n : ℕ) (b : Ntbank) → vrc_idle b ≡ true → vrc_clocks n b ≡ b
+unfolding vrc_clocks
+vrc_clocks_idle n b idle = iterate_fixed ntbank_clock_vrc b (if_true _ _ idle) n
+
+waits_each : (b : Ntbank) → vrc_idle b ≡ false → vrc_each b ≡ true
+    → (n : ℕ) → n ≤ 255 - b.irq_count
+    → record b { irq_count = b.irq_count + n } ≡ iterate ntbank_clock_vrc n b
+waits_each b runs each =
+    let at : ℕ → Ntbank = λ n. record b { irq_count = b.irq_count + n } in
+    let same : b.irq_count + 0 ≡ b.irq_count = omega in
+    let next : (k : ℕ) → suc k ≤ 255 - b.irq_count → at (suc k) ≡ ntbank_clock_vrc (at k) =
+        λ k le.
+            let more : b.irq_count + suc k ≡ (b.irq_count + k + 1) % 65536 = omega in
+            let not_yet : eqb (b.irq_count + k) 255 ≡ false = grind only (le) in
+            let counted : Ntbank = record b { irq_count = (b.irq_count + k + 1) % 65536 } in
+            let around : Ntbank = record b { irq_count = b.irq_latch; irq_pending = true } in
+            let scaled : Ntbank =
+                cond (leb b.irq_scaler 3)
+                    (ntbank_step_vrc (record b { irq_count = b.irq_count + k; irq_scaler = b.irq_scaler + 338 }))
+                    (record b { irq_count = b.irq_count + k; irq_scaler = b.irq_scaler - 3 }) in
+            ap (λ c. record b { irq_count = c }) more
+            ∙ sym (if_false around counted not_yet)
+            ∙ sym (if_true (cond (eqb (b.irq_count + k) 255) around counted) scaled each)
+            ∙ sym (if_false (at k)
+                (cond (vrc_each b) (cond (eqb (b.irq_count + k) 255) around counted) scaled) runs) in
+    iterate_upto ntbank_clock_vrc at b (255 - b.irq_count) (ap (λ c. record b { irq_count = c }) same) next
+
+waits_scaled : (b : Ntbank) → vrc_idle b ≡ false → vrc_each b ≡ false
+    → (n : ℕ) → n ≤ vrc_before b.irq_scaler
+    → record b { irq_scaler = b.irq_scaler - 3 * n } ≡ iterate ntbank_clock_vrc n b
+waits_scaled b runs scaled =
+    let at : ℕ → Ntbank = λ n. record b { irq_scaler = b.irq_scaler - 3 * n } in
+    let same : b.irq_scaler - 3 * 0 ≡ b.irq_scaler = omega in
+    let next : (k : ℕ) → suc k ≤ vrc_before b.irq_scaler → at (suc k) ≡ ntbank_clock_vrc (at k) =
+        λ k le.
+            let s : ℕ = b.irq_scaler - 3 * k in
+            let less : Ntbank = record b { irq_scaler = s - 3 } in
+            let passed : Ntbank = ntbank_step_vrc (record b { irq_scaler = s + 338 }) in
+            ap (λ c. record b { irq_scaler = c }) (one_more_down b.irq_scaler k)
+            ∙ sym (if_false passed less (not_before b.irq_scaler k le))
+            ∙ sym (if_false (ntbank_step_vrc (at k)) (cond (leb s 3) passed less) scaled)
+            ∙ sym (if_false (at k)
+                (cond (vrc_each b) (ntbank_step_vrc (at k)) (cond (leb s 3) passed less)) runs) in
+    iterate_upto ntbank_clock_vrc at b (vrc_before b.irq_scaler)
+        (ap (λ c. record b { irq_scaler = c }) same) next
+
+waits : (b : Ntbank) → vrc_idle b ≡ false
+    → (n : ℕ) → n ≤ vrc_wait b
+    → vrc_skip b n ≡ iterate ntbank_clock_vrc n b
+waits b runs n le =
+    let counted : Ntbank = record b { irq_count = b.irq_count + n } in
+    let scaled : Ntbank = record b { irq_scaler = b.irq_scaler - 3 * n } in
+    elim (either (vrc_each b)) [
+        inl each ↦
+            let within : n ≤ 255 - b.irq_count =
+                rw (if_true (255 - b.irq_count) (vrc_before b.irq_scaler) each) at le in
+            if_true counted scaled each ∙ waits_each b runs each n within
+        | inr lines ↦
+            let within : n ≤ vrc_before b.irq_scaler =
+                rw (if_false (255 - b.irq_count) (vrc_before b.irq_scaler) lines) at le in
+            if_false counted scaled lines ∙ waits_scaled b runs lines n within
+    ]
+
+pub vrc_clocks_wait : (n : ℕ) (b : Ntbank) → vrc_idle b ≡ false → n ≤ vrc_wait b
+    → vrc_clocks n b ≡ vrc_skip b n
+unfolding vrc_clocks
+vrc_clocks_wait n b runs within = sym (waits b runs n within)
+
+pub vrc_clocks_jump : (left : ℕ) (b : Ntbank) → vrc_idle b ≡ false → vrc_wait b < left
+    → vrc_clocks (left - (vrc_wait b + 1)) (ntbank_clock_vrc (vrc_skip b (vrc_wait b))) ≡ vrc_clocks left b
+unfolding vrc_clocks
+vrc_clocks_jump left b runs more =
+    let w : ℕ = vrc_wait b in
+    iterate_jump ntbank_clock_vrc b (vrc_skip b w) (ntbank_clock_vrc (vrc_skip b w)) w left
+        (waits b runs w omega) refl more
+
+pub vrc_clock_ctl : (b : Ntbank) → (ntbank_clock_vrc b).irq_ctl ≡ b.irq_ctl
+vrc_clock_ctl b = grind_qf
+
+pub vrc_skip_ctl : (b : Ntbank) (n : ℕ) → (vrc_skip b n).irq_ctl ≡ b.irq_ctl
+vrc_skip_ctl b n = grind_qf
+
+abbrev pub vrc_quiet : Ntbank → ℕ
+vrc_quiet b =
+    cond (b.irq_pending || vrc_idle b) quiet_forever (vrc_calm (vrc_each b) b.irq_scaler b.irq_count)
+
+calm : (b : Ntbank) → 0 < vrc_quiet b
+    → ((ntbank_clock_vrc b).irq_pending ≡ b.irq_pending) × (vrc_quiet b ≤ vrc_quiet (ntbank_clock_vrc b) + 1)
+calm b some = grind_qf only (some)
+
+pub vrc_quiet_holds : (b : Ntbank) (k : ℕ) → k ≤ vrc_quiet b → (vrc_clocks k b).irq_pending ≡ b.irq_pending
+unfolding vrc_clocks
+vrc_quiet_holds b k le = iterate_calm ntbank_clock_vrc (λ (x : Ntbank). x.irq_pending) vrc_quiet calm k b le
