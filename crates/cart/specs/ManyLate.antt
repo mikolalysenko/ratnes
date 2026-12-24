@@ -1,0 +1,792 @@
+-- A sound chip that stays behind (`src/late.rt`).
+--
+-- Nobody but the listener notices how far the chip on a cartridge is, until the program accesses it. So a
+-- console may count the chip's cycles and give them to it later. `late_settled late c` is the cartridge `c` when
+-- its chip has had them. It goes on with the clock (`late_clocks`) and with all that the picture chip does, and
+-- with the program's accesses if `Late::before` was called before each that `cart_concerns` names (`late_write`,
+-- `late_read`, `late_read_ack`): then the chip has had all of its clocks in their places.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Boards use mmc5_vram_byte
+from Rattle.cart.specs.Cart use
+    cart_arrangement, cart_ciram_index, cart_cpu_read, cart_cpu_read_ack, cart_cpu_write, cart_irq, cart_one_bus,
+    cart_out_write, cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val, cart_ppu_write_board, cart_ppu_write_cart,
+    cart_ppu_write_chr, cart_ppu_write_ciram, cart_ppu_write_step, cart_reset
+from Rattle.cart.specs.Iterate use either, if_false, if_true, iterate_none
+from Rattle.cart.specs.Many use cart_clocks
+from Rattle.cart.specs.ManyAccess use
+    cart_concerns, cart_snooped, cart_sounded_arrangement, cart_sounded_ciram_index, cart_sounded_cpu_fetch,
+    cart_sounded_cpu_fetch_ack, cart_sounded_cpu_read, cart_sounded_cpu_read_ack, cart_sounded_cpu_write,
+    cart_sounded_irq, cart_sounded_one_bus, cart_sounded_out_write, cart_sounded_ppu_addr,
+    cart_sounded_ppu_read_state, cart_sounded_ppu_read_val, cart_sounded_ppu_write_cart,
+    cart_sounded_ppu_write_ciram, cart_sounded_ppu_write_step, cart_sounded_reset, cart_sounded_snoop,
+    cart_split_fits, vrc7_kind, vrc7_unheard
+from Rattle.cart.specs.ManyApart use cart_apart_same
+from Rattle.cart.specs.ManyBehind use
+    Bounded, Calm, calm_due, calm_plain, calm_select, calm_write, clocks_select, finished_fresh, finished_none,
+    finished_on, finished_reach, finished_select, finished_write, had, reached, reached_due, vrc7_due,
+    vrc7_finished, writes_data
+from Rattle.cart.specs.ManyChip use run_kept, run_length
+from Rattle.cart.specs.ManyMmc5 use mmc5_sound_clocks_none
+from Rattle.cart.specs.ManyNtbank use ntbank_vram_clocks_eq, ntbank_vram_clocks_is
+from Rattle.cart.specs.ManyParts use
+    cart_apart, cart_beside, cart_clocks_parts, cart_in_parts, cart_sounded, cart_sounded_apart, cart_sounded_append,
+    cart_sounded_beside
+from Rattle.cart.specs.ManySound use ssg_clocks_none, vrc7_clocks
+from Rattle.cart.specs.ManyVrc7 use Plain, plain_is, vrc7_plain
+from Rattle.cart.specs.Ntbank use ntbank_ppu_write_chr
+from Rattle.cart.specs.Opll use vrc7_sound_write
+from Rattle.cart.specs.Sound use chip_byte
+from Rattle.cart.types use
+    Board, Cart,
+    board-ntbank-Ntbank as Ntbank,
+    board-ntbank-NtbankKind as NtbankKind,
+    late-Late as Late
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌||◌, ◌⊎◌, ◌∷◌
+from native.List use get_or, get_or-set-ne, get_or-set_same, length-set, set
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- What the chip is behind
+-- ============================================================================
+
+abbrev pub kind_is_vrc7 : NtbankKind → Bool
+kind_is_vrc7 kind = elim kind [ NtbankKind.Vrc7 ↦ true | NtbankKind.Vrc7a ↦ true | _ ↦ false ]
+
+abbrev pub cart_is_vrc7 : Cart → Bool
+cart_is_vrc7 c = elim c.board [ Board.Ntbank b ↦ kind_is_vrc7 b.kind | _ ↦ false ]
+
+abbrev pub none_had : List ℕ → Bool
+none_had ahead =
+    eqb (get_or ahead 0 0) 0 && eqb (get_or ahead 1 0) 0 && eqb (get_or ahead 2 0) 0 && eqb (get_or ahead 3 0) 0
+        && eqb (get_or ahead 4 0) 0 && eqb (get_or ahead 5 0) 0
+
+abbrev pub late_new : Late
+late_new = record { cycles = 0; ahead = 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ 0 ∷ [] }
+
+-- The cartridge when its chip has had all that it is behind.
+abbrev pub late_settled : Late → Cart → Cart
+late_settled late c =
+    cond (eqb late.cycles 0) c
+        (cond (none_had late.ahead) (cart_sounded late.cycles c)
+            (record c { vram = vrc7_finished late.cycles late.ahead c.vram }))
+
+-- Only the channels of a VRC7 are ahead of others, and none by more than all are behind.
+abbrev Ahead : Late → Cart → Type 0
+Ahead late c = (cart_is_vrc7 c ≡ true) × (Plain c.vram) × (Bounded late.cycles late.ahead c.vram)
+
+abbrev pub late_fits : Late → Cart → Type 0
+late_fits late c = (length late.ahead ≡ 6) × ((none_had late.ahead ≡ true) ⊎ Ahead late c)
+
+-- ---- The two ways in which a chip is behind ----
+
+had_none : (ahead : List ℕ) → none_had ahead ≡ true → (k : ℕ) → k < 6 → had ahead k ≡ 0
+had_none ahead none zero small = grind only (none)
+had_none ahead none (suc zero) small = grind only (none)
+had_none ahead none (suc (suc zero)) small = grind only (none)
+had_none ahead none (suc (suc (suc zero))) small = grind only (none)
+had_none ahead none (suc (suc (suc (suc zero)))) small = grind only (none)
+had_none ahead none (suc (suc (suc (suc (suc zero))))) small = grind only (none)
+had_none ahead none (suc (suc (suc (suc (suc (suc k)))))) small = absurd (omega only (small))
+
+all_none : (ahead : List ℕ) → ((k : ℕ) → k < 6 → had ahead k ≤ 0) → none_had ahead ≡ true
+all_none ahead none =
+    grind only (none 0 omega, none 1 omega, none 2 omega, none 3 omega, none 4 omega, none 5 omega)
+
+-- `Ahead` whenever the chip is a VRC7's in its ordinary state, and no channel is ahead otherwise.
+two_ways : (late : Late) (c : Cart) → late_fits late c
+    → Ahead late c ⊎ ((none_had late.ahead ≡ true) × ((cart_is_vrc7 c && vrc7_plain c.vram) ≡ false))
+two_ways late c fits =
+    elim (either (cart_is_vrc7 c && vrc7_plain c.vram)) [
+        inl both ↦
+            let is : cart_is_vrc7 c ≡ true = grind only (both) in
+            let plain : vrc7_plain c.vram ≡ true = grind only (both) in
+            elim fits.1 [
+                inl none ↦ inl (is, plain_is c.vram plain, λ k small. omega only (had_none late.ahead none k small))
+                | inr ahead ↦ inl ahead
+            ]
+        | inr other ↦ elim fits.1 [
+            inl none ↦ inr (none, other)
+            | inr ahead ↦ inl ahead
+        ]
+    ]
+
+cart_sounded_none : (c : Cart) → cart_sounded 0 c ≡ c
+cart_sounded_none c =
+    elim c.board as (λ (b : Board). cart_sounded 0 (record c { board = b }) ≡ record c { board = b }) [
+        Board.Mmc5 b ↦ λ i. record c { board = Board.Mmc5 b; vram = mmc5_sound_clocks_none c.vram i }
+        | Board.Fme7 b ↦ λ i. record c { board = Board.Fme7 b; vram = ssg_clocks_none c.vram i }
+        | Board.Ntbank b ↦ λ i. record c {
+            board = Board.Ntbank b;
+            vram = (ntbank_vram_clocks_is b 0 c.vram ∙ iterate_none _ c.vram) i;
+        }
+        | _ ↦ refl
+    ]
+
+-- What holds for the VRC7's two boards holds for a cartridge with one of them.
+on_vrc7 : (P : Cart → Type 0)
+    → ((c : Cart) (b : Ntbank) → P (record c { board = Board.Ntbank (record b { kind = NtbankKind.Vrc7 }) }))
+    → ((c : Cart) (b : Ntbank) → P (record c { board = Board.Ntbank (record b { kind = NtbankKind.Vrc7a }) }))
+    → (c : Cart) → cart_is_vrc7 c ≡ true → P c
+on_vrc7 P first second c is =
+    elim c.board as (λ (b : Board). cart_is_vrc7 (record c { board = b }) ≡ true → P (record c { board = b })) [
+        Board.Ntbank b ↦ λ h.
+            elim b.kind as (λ (k : NtbankKind).
+                kind_is_vrc7 k ≡ true → P (record c { board = Board.Ntbank (record b { kind = k }) })) [
+                NtbankKind.Vrc7 ↦ λ _. first c b
+                | NtbankKind.Vrc7a ↦ λ _. second c b
+                | _ ↦ λ no. absurd (cc only (no))
+            ] h
+        | _ ↦ λ no. absurd (cc only (no))
+    ] is
+
+sounded_vrc7 : (n : ℕ) (c : Cart) → cart_is_vrc7 c ≡ true → cart_sounded n c ≡ record c { vram = vrc7_clocks n c.vram }
+sounded_vrc7 n =
+    on_vrc7 (λ (c : Cart). cart_sounded n c ≡ record c { vram = vrc7_clocks n c.vram })
+        (λ c b.
+            let own : Ntbank = record b { kind = NtbankKind.Vrc7 } in
+            λ i. record c { board = Board.Ntbank own; vram = ntbank_vram_clocks_eq own n c.vram i })
+        (λ c b.
+            let own : Ntbank = record b { kind = NtbankKind.Vrc7a } in
+            λ i. record c { board = Board.Ntbank own; vram = ntbank_vram_clocks_eq own n c.vram i })
+
+pub settled_empty : (late : Late) (c : Cart) → late.cycles ≡ 0 → late_settled late c ≡ c
+settled_empty late c none =
+    let empty : eqb late.cycles 0 ≡ true = grind only (none) in
+    if_true c
+        (cond (none_had late.ahead) (cart_sounded late.cycles c)
+            (record c { vram = vrc7_finished late.cycles late.ahead c.vram })) empty
+
+settled_none : (late : Late) (c : Cart) → none_had late.ahead ≡ true → late_settled late c ≡ cart_sounded late.cycles c
+settled_none late c none =
+    let finished : Cart = record c { vram = vrc7_finished late.cycles late.ahead c.vram } in
+    elim (either (eqb late.cycles 0)) [
+        inl empty ↦
+            let zero_left : late.cycles ≡ 0 = grind only (empty) in
+            settled_empty late c zero_left
+            ∙ sym (cart_sounded_none c)
+            ∙ ap (λ (n : ℕ). cart_sounded n c) (sym zero_left)
+        | inr some ↦
+            if_false c (cond (none_had late.ahead) (cart_sounded late.cycles c) finished) some
+            ∙ if_true (cart_sounded late.cycles c) finished none
+    ]
+
+settled_ahead : (late : Late) (c : Cart) → Ahead late c
+    → late_settled late c ≡ record c { vram = vrc7_finished late.cycles late.ahead c.vram }
+settled_ahead late c ahead =
+    let finished : Cart = record c { vram = vrc7_finished late.cycles late.ahead c.vram } in
+    let plain : Plain c.vram = ahead.1 in
+    elim (either (eqb late.cycles 0)) [
+        inl empty ↦
+            let zero_left : late.cycles ≡ 0 = grind only (empty) in
+            settled_empty late c zero_left
+            ∙ ap (λ (v : List ℕ). record c { vram = v }) (sym
+                (ap (λ (n : ℕ). vrc7_finished n late.ahead c.vram) zero_left ∙ finished_none late.ahead c.vram plain))
+        | inr some ↦
+            if_false c (cond (none_had late.ahead) (cart_sounded late.cycles c) finished) some
+            ∙ elim (either (none_had late.ahead)) [
+                inl none ↦
+                    if_true (cart_sounded late.cycles c) finished none
+                    ∙ sounded_vrc7 late.cycles c ahead.0
+                    ∙ ap (λ (v : List ℕ). record c { vram = v })
+                        (sym (finished_fresh late.cycles late.ahead c.vram plain (had_none late.ahead none)))
+                | inr others ↦ if_false (cart_sounded late.cycles c) finished others
+            ]
+    ]
+
+-- ============================================================================
+-- What the console does with it
+-- ============================================================================
+
+-- Nothing is behind.
+pub late_new_settled : (c : Cart) → (late_settled late_new c ≡ c) × late_fits late_new c
+late_new_settled c = (refl, (refl, inl refl))
+
+-- `m` cycles more.
+abbrev pub late_more : (m : ℕ) → Late → Late
+late_more m late = record late { cycles = late.cycles + m }
+
+pub late_ran : (m : ℕ) (late : Late) (c : Cart) → late_fits late c
+    → (late_settled (late_more m late) c ≡ cart_sounded m (late_settled late c)) × late_fits (late_more m late) c
+late_ran m late c fits =
+    let n : ℕ = late.cycles in
+    elim (two_ways late c fits) [
+        inl ahead ↦
+            let v : List ℕ = c.vram in
+            let more : Bounded (n + m) late.ahead v = λ k small. omega only (ahead.2 k small) in
+            let done : Cart = record c { vram = vrc7_finished n late.ahead v } in
+            ( settled_ahead (late_more m late) c (ahead.0, ahead.1, more)
+                ∙ ap (λ (x : List ℕ). record c { vram = x }) (finished_on n m late.ahead v ahead.1 ahead.2)
+                ∙ sym (sounded_vrc7 m done ahead.0)
+                ∙ ap (cart_sounded m) (sym (settled_ahead late c ahead))
+            , (fits.0, inr (ahead.0, ahead.1, more))
+            )
+        | inr quiet ↦
+            ( settled_none (late_more m late) c quiet.0
+                ∙ cart_sounded_append n m c
+                ∙ ap (cart_sounded m) (sym (settled_none late c quiet.0))
+            , (fits.0, inl quiet.0)
+            )
+    ]
+
+-- ============================================================================
+-- What has nothing to do with the chip
+-- ============================================================================
+
+-- What happens to a cartridge passes the chip's clocks, and doesn't look at a VRC7's bytes or change them.
+abbrev Unheard : (g : Cart → Cart) → Cart → Type 0
+Unheard g c =
+    ((u : List ℕ) → g (record c { vram = u }) ≡ record (g c) { vram = u })
+        × ((g c).vram ≡ c.vram) × (cart_is_vrc7 (g c) ≡ true)
+
+late_beside : (g : Cart → Cart) (late : Late) (c : Cart) → late_fits late c
+    → ((n : ℕ) → g (cart_sounded n c) ≡ cart_sounded n (g c))
+    → (cart_is_vrc7 c ≡ true → Unheard g c)
+    → (late_settled late (g c) ≡ g (late_settled late c)) × late_fits late (g c)
+late_beside g late c fits passes unheard =
+    elim (two_ways late c fits) [
+        inl ahead ↦
+            let other : Unheard g c = unheard ahead.0 in
+            let next : Ahead late (g c) =
+                ( other.2
+                , subst Plain (sym other.1) ahead.1
+                , subst (Bounded late.cycles late.ahead) (sym other.1) ahead.2
+                ) in
+            ( settled_ahead late (g c) next
+                ∙ ap (λ (v : List ℕ). record (g c) { vram = vrc7_finished late.cycles late.ahead v }) other.1
+                ∙ sym (other.0 (vrc7_finished late.cycles late.ahead c.vram))
+                ∙ ap g (sym (settled_ahead late c ahead))
+            , (fits.0, inr next)
+            )
+        | inr quiet ↦
+            ( settled_none late (g c) quiet.0
+                ∙ sym (passes late.cycles)
+                ∙ ap g (sym (settled_none late c quiet.0))
+            , (fits.0, inl quiet.0)
+            )
+    ]
+
+late_seen : {X : Type 0} (g : Cart → X) (late : Late) (c : Cart) → late_fits late c
+    → ((n : ℕ) → g (cart_sounded n c) ≡ g c)
+    → (cart_is_vrc7 c ≡ true → (u : List ℕ) → g (record c { vram = u }) ≡ g c)
+    → g (late_settled late c) ≡ g c
+late_seen g late c fits passes unheard =
+    elim (two_ways late c fits) [
+        inl ahead ↦ ap g (settled_ahead late c ahead) ∙ unheard ahead.0 (vrc7_finished late.cycles late.ahead c.vram)
+        | inr quiet ↦ ap g (settled_none late c quiet.0) ∙ passes late.cycles
+    ]
+
+-- Two ways to go on by a bit that doesn't depend on the chip.
+unheard_if : (t : Bool) (p q : Cart → Cart) (c : Cart) → Unheard p c → Unheard q c
+    → Unheard (λ (x : Cart). cond t (p x) (q x)) c
+unheard_if true p q c first second = first
+unheard_if false p q c first second = second
+
+-- ---- The clock's other parts ----
+
+pub late_apart : (n : ℕ) (late : Late) (c : Cart) → late_fits late c
+    → (late_settled late (cart_apart n c) ≡ cart_apart n (late_settled late c)) × late_fits late (cart_apart n c)
+late_apart n late c fits =
+    let kind : cart_is_vrc7 (cart_apart n c) ≡ cart_is_vrc7 c =
+        cart_apart_same (λ (x : Cart). cart_is_vrc7 x) (λ _ _. refl) (λ _ _. refl) (λ _ _. refl) (λ _ _. refl)
+            (λ _ _. refl) (λ _ _. refl) n c in
+    late_beside (cart_apart n) late c fits (λ m. sym (cart_sounded_apart n m c)) (λ is. (λ u. refl, refl, kind ∙ is))
+
+pub late_watched : (n : ℕ) (late : Late) (c : Cart) → late_fits late c
+    → (late_settled late (cart_beside n c) ≡ cart_beside n (late_settled late c)) × late_fits late (cart_beside n c)
+late_watched n late c fits =
+    late_beside (cart_beside n) late c fits (λ m. sym (cart_sounded_beside n m c))
+        (on_vrc7 (Unheard (cart_beside n)) (λ c b. (λ u. refl, refl, refl)) (λ c b. (λ u. refl, refl, refl)) c)
+
+-- `n` whole clocks, of which the chip's part is only counted.
+pub late_clocks : (n : ℕ) (late : Late) (c : Cart) → late_fits late c → cart_in_parts c ≡ true
+    → (late_settled (late_more n late) (cart_beside n (cart_apart n c)) ≡ cart_clocks n (late_settled late c))
+        × late_fits (late_more n late) (cart_beside n (cart_apart n c))
+late_clocks n late c fits in_parts =
+    let done : Cart = late_settled late c in
+    let next : Cart = cart_beside n (cart_apart n c) in
+    let parts : cart_in_parts done ≡ true =
+        late_seen (λ (x : Cart). cart_in_parts x) late c fits (λ _. refl) (λ _ _. refl) ∙ in_parts in
+    let first : (late_settled late (cart_apart n c) ≡ cart_apart n done) × late_fits late (cart_apart n c) =
+        late_apart n late c fits in
+    let second : (late_settled late next ≡ cart_beside n (late_settled late (cart_apart n c))) × late_fits late next =
+        late_watched n late (cart_apart n c) first.1 in
+    let third : (late_settled (late_more n late) next ≡ cart_sounded n (late_settled late next))
+            × late_fits (late_more n late) next =
+        late_ran n late next second.1 in
+    ( third.0
+        ∙ ap (cart_sounded n) (second.0 ∙ ap (cart_beside n) first.0)
+        ∙ cart_sounded_beside n n (cart_apart n done)
+        ∙ ap (cart_beside n) (cart_sounded_apart n n done)
+        ∙ sym (cart_clocks_parts n done parts)
+    , third.1
+    )
+
+-- ---- The picture chip ----
+
+pub late_ppu_addr : (late : Late) (c : Cart) (addr : ℕ) → late_fits late c
+    → (late_settled late (cart_ppu_addr c addr) ≡ cart_ppu_addr (late_settled late c) addr)
+        × late_fits late (cart_ppu_addr c addr)
+late_ppu_addr late c addr fits =
+    let g : Cart → Cart = λ (x : Cart). cart_ppu_addr x addr in
+    late_beside g late c fits (λ n. cart_sounded_ppu_addr n c addr)
+        (on_vrc7 (Unheard g) (λ c b. (λ u. refl, refl, refl)) (λ c b. (λ u. refl, refl, refl)) c)
+
+pub late_ppu_read_state : (late : Late) (c : Cart) (addr : ℕ) → late_fits late c → cart_split_fits c
+    → (late_settled late (cart_ppu_read_state c addr) ≡ cart_ppu_read_state (late_settled late c) addr)
+        × late_fits late (cart_ppu_read_state c addr)
+late_ppu_read_state late c addr fits split =
+    let g : Cart → Cart = λ (x : Cart). cart_ppu_read_state x addr in
+    late_beside g late c fits (λ n. cart_sounded_ppu_read_state n c addr split)
+        (on_vrc7 (Unheard g) (λ c b. (λ u. refl, refl, refl)) (λ c b. (λ u. refl, refl, refl)) c)
+
+pub late_ppu_read_val : (late : Late) (c : Cart) (addr : ℕ) (ciram : List ℕ) → late_fits late c → cart_split_fits c
+    → cart_ppu_read_val (late_settled late c) addr ciram ≡ cart_ppu_read_val c addr ciram
+late_ppu_read_val late c addr ciram fits split =
+    let g : Cart → ℕ = λ (x : Cart). cart_ppu_read_val x addr ciram in
+    late_seen g late c fits (λ n. cart_sounded_ppu_read_val n c addr ciram split)
+        (on_vrc7 (λ (x : Cart). (u : List ℕ) → g (record x { vram = u }) ≡ g x) (λ c b u. refl) (λ c b u. refl) c)
+
+pub late_ppu_write_step : (late : Late) (c : Cart) (addr : ℕ) → late_fits late c
+    → (late_settled late (cart_ppu_write_step c addr) ≡ cart_ppu_write_step (late_settled late c) addr)
+        × late_fits late (cart_ppu_write_step c addr)
+late_ppu_write_step late c addr fits =
+    let g : Cart → Cart = λ (x : Cart). cart_ppu_write_step x addr in
+    late_beside g late c fits (λ n. cart_sounded_ppu_write_step n c addr)
+        (on_vrc7 (Unheard g) (λ c b. (λ u. refl, refl, refl)) (λ c b. (λ u. refl, refl, refl)) c)
+
+-- What a write makes of a board of `Ntbank`, to a pattern table and to a name table.
+abbrev pattern_written : (own : Ntbank) → (at byte : ℕ) → Cart → Cart
+pattern_written own at byte c = record c {
+    board = cart_ppu_write_board (Board.Ntbank own) at;
+    chr_ram = cart_ppu_write_chr (Board.Ntbank own) c.rom.chr c.chr_ram c.vram at byte;
+}
+
+abbrev table_written : (own : Ntbank) → (at byte : ℕ) → Cart → Cart
+table_written own at byte c = record c { chr_ram = ntbank_ppu_write_chr own c.rom.chr c.chr_ram at byte }
+
+pub late_ppu_write_cart : (late : Late) (c : Cart) (addr byte : ℕ) → late_fits late c
+    → (late_settled late (cart_ppu_write_cart c addr byte) ≡ cart_ppu_write_cart (late_settled late c) addr byte)
+        × late_fits late (cart_ppu_write_cart c addr byte)
+late_ppu_write_cart late c addr byte fits =
+    let g : Cart → Cart = λ (x : Cart). cart_ppu_write_cart x addr byte in
+    let at : ℕ = bit_and addr 16383 in
+    late_beside g late c fits (λ n. cart_sounded_ppu_write_cart n c addr byte)
+        (on_vrc7 (Unheard g)
+            (λ c b.
+                let own : Ntbank = record b { kind = NtbankKind.Vrc7 } in
+                unheard_if (ltb at 8192) (pattern_written own at byte) (table_written own at byte)
+                    (record c { board = Board.Ntbank own }) (λ u. refl, refl, refl) (λ u. refl, refl, refl))
+            (λ c b.
+                let own : Ntbank = record b { kind = NtbankKind.Vrc7a } in
+                unheard_if (ltb at 8192) (pattern_written own at byte) (table_written own at byte)
+                    (record c { board = Board.Ntbank own }) (λ u. refl, refl, refl) (λ u. refl, refl, refl))
+            c)
+
+pub late_ppu_write_ciram : (late : Late) (c : Cart) (addr byte : ℕ) (ciram : List ℕ) → late_fits late c
+    → cart_ppu_write_ciram (late_settled late c) addr byte ciram ≡ cart_ppu_write_ciram c addr byte ciram
+late_ppu_write_ciram late c addr byte ciram fits =
+    let g : Cart → List ℕ = λ (x : Cart). cart_ppu_write_ciram x addr byte ciram in
+    late_seen g late c fits (λ n. cart_sounded_ppu_write_ciram n c addr byte ciram)
+        (on_vrc7 (λ (x : Cart). (u : List ℕ) → g (record x { vram = u }) ≡ g x) (λ c b u. refl) (λ c b u. refl) c)
+
+pub late_arrangement : (late : Late) (c : Cart) → late_fits late c
+    → cart_arrangement (late_settled late c) ≡ cart_arrangement c
+late_arrangement late c fits =
+    late_seen (λ (x : Cart). cart_arrangement x) late c fits (λ n. cart_sounded_arrangement n c) (λ is u. refl)
+
+pub late_ciram_index : (late : Late) (c : Cart) (addr : ℕ) → late_fits late c
+    → cart_ciram_index (late_settled late c) addr ≡ cart_ciram_index c addr
+late_ciram_index late c addr fits =
+    late_seen (λ (x : Cart). cart_ciram_index x addr) late c fits (λ n. cart_sounded_ciram_index n c addr)
+        (λ is u. refl)
+
+-- ---- The program and the console ----
+
+pub late_irq : (late : Late) (c : Cart) → late_fits late c → cart_irq (late_settled late c) ≡ cart_irq c
+late_irq late c fits =
+    late_seen (λ (x : Cart). cart_irq x) late c fits (λ n. cart_sounded_irq n c)
+        (on_vrc7 (λ (x : Cart). (u : List ℕ) → cart_irq (record x { vram = u }) ≡ cart_irq x) (λ c b u. refl)
+            (λ c b u. refl) c)
+
+pub late_one_bus : (late : Late) (c : Cart) → late_fits late c → cart_one_bus (late_settled late c) ≡ cart_one_bus c
+late_one_bus late c fits =
+    late_seen (λ (x : Cart). cart_one_bus x) late c fits (λ n. cart_sounded_one_bus n c) (λ is u. refl)
+
+pub late_reset : (late : Late) (c : Cart) (lockout : Bool) → late_fits late c
+    → (late_settled late (cart_reset c lockout) ≡ cart_reset (late_settled late c) lockout)
+        × late_fits late (cart_reset c lockout)
+late_reset late c lockout fits =
+    let g : Cart → Cart = λ (x : Cart). cart_reset x lockout in
+    late_beside g late c fits (λ n. cart_sounded_reset n c lockout)
+        (on_vrc7 (Unheard g) (λ c b. (λ u. refl, refl, refl)) (λ c b. (λ u. refl, refl, refl)) c)
+
+pub late_out_write : (late : Late) (c : Cart) (byte : ℕ) → late_fits late c
+    → (late_settled late (cart_out_write c byte) ≡ cart_out_write (late_settled late c) byte)
+        × late_fits late (cart_out_write c byte)
+late_out_write late c byte fits =
+    let g : Cart → Cart = λ (x : Cart). cart_out_write x byte in
+    late_beside g late c fits (λ n. cart_sounded_out_write n c byte)
+        (on_vrc7 (Unheard g) (λ c b. (λ u. refl, refl, refl)) (λ c b. (λ u. refl, refl, refl)) c)
+
+pub late_snoop : (late : Late) (c : Cart) (addr byte : ℕ) → late_fits late c
+    → (late_settled late (cart_snooped c addr byte) ≡ cart_snooped (late_settled late c) addr byte)
+        × late_fits late (cart_snooped c addr byte)
+late_snoop late c addr byte fits =
+    let g : Cart → Cart = λ (x : Cart). cart_snooped x addr byte in
+    late_beside g late c fits (λ n. cart_sounded_snoop n c addr byte)
+        (on_vrc7 (Unheard g) (λ c b. (λ u. refl, refl, refl)) (λ c b. (λ u. refl, refl, refl)) c)
+
+-- ============================================================================
+-- What `Late::before` does
+-- ============================================================================
+
+-- Only the number of a VRC7's register, if anything.
+abbrev pub late_selects : Cart → (addr : ℕ) → Bool
+late_selects c addr = cart_is_vrc7 c && eqb (addr / 4096) 9 && not (writes_data addr)
+
+-- A register of one channel, while the chip is in its ordinary state.
+abbrev pub late_alone : Cart → (addr : ℕ) → Bool
+late_alone c addr =
+    cart_is_vrc7 c && eqb (addr / 4096) 9 && leb 16 (chip_byte c.vram 9) && ltb (chip_byte c.vram 9 % 16) 6
+        && vrc7_plain c.vram
+
+-- An access that needn't wait for the chip.
+abbrev pub late_passes : Late → Cart → (addr : ℕ) → (writes : Bool) → Bool
+late_passes late c addr writes = eqb late.cycles 0 || not (cart_concerns c addr writes) || late_selects c addr
+
+abbrev late_channel : Cart → ℕ
+late_channel c = chip_byte c.vram 9 % 16
+
+-- What is still behind before the access, and the cartridge.
+abbrev pub late_after : Late → Cart → (addr : ℕ) → (writes : Bool) → Late
+late_after late c addr writes =
+    cond (late_passes late c addr writes) late
+        (cond (late_alone c addr)
+            (record late { ahead = set late.ahead (late_channel c) (vrc7_due late.cycles c.vram) })
+            late_new)
+
+abbrev pub late_ready : Late → Cart → (addr : ℕ) → (writes : Bool) → Cart
+late_ready late c addr writes =
+    cond (late_passes late c addr writes) c
+        (cond (late_alone c addr)
+            (record c { vram = reached late.cycles (late_channel c) late.ahead c.vram })
+            (late_settled late c))
+
+by_two : (P : Late → Cart → Type 0) (t : Bool) (l m : Late) (c d : Cart)
+    → (t ≡ true → P l c) → (t ≡ false → P m d) → P (cond t l m) (cond t c d)
+by_two P true l m c d first second = first refl
+by_two P false l m c d first second = second refl
+
+-- The two after the channel that the access is for has had its samples.
+abbrev late_reached : Late → Cart → Late
+late_reached late c = record late { ahead = set late.ahead (late_channel c) (vrc7_due late.cycles c.vram) }
+
+abbrev cart_reached : Late → Cart → Cart
+cart_reached late c = record c { vram = reached late.cycles (late_channel c) late.ahead c.vram }
+
+-- With no cycle behind nothing is ahead.
+empty_none : (late : Late) (c : Cart) → late_fits late c → late.cycles ≡ 0 → none_had late.ahead ≡ true
+empty_none late c fits empty =
+    elim (two_ways late c fits) [
+        inl ahead ↦
+            let plain : Plain c.vram = ahead.1 in
+            all_none late.ahead (λ k small. omega only (ahead.2 k small, plain.3, empty))
+        | inr quiet ↦ quiet.0
+    ]
+
+-- ---- A write to a VRC7's board ----
+
+write_vrc7 : (addr byte : ℕ) (c : Cart) → cart_is_vrc7 c ≡ true → (u : List ℕ)
+    → cart_cpu_write (record c { vram = u }) addr byte
+        ≡ record (cart_cpu_write c addr byte) { vram = vrc7_sound_write u addr byte }
+write_vrc7 addr byte =
+    on_vrc7 (λ (c : Cart). (u : List ℕ)
+        → cart_cpu_write (record c { vram = u }) addr byte
+            ≡ record (cart_cpu_write c addr byte) { vram = vrc7_sound_write u addr byte })
+        (λ c b u. refl) (λ c b u. refl)
+
+written_vrc7 : (addr byte : ℕ) (c : Cart) → cart_is_vrc7 c ≡ true
+    → ((cart_cpu_write c addr byte).vram ≡ vrc7_sound_write c.vram addr byte)
+        × (cart_is_vrc7 (cart_cpu_write c addr byte) ≡ true)
+written_vrc7 addr byte =
+    on_vrc7 (λ (c : Cart).
+        ((cart_cpu_write c addr byte).vram ≡ vrc7_sound_write c.vram addr byte)
+            × (cart_is_vrc7 (cart_cpu_write c addr byte) ≡ true))
+        (λ c b. (refl, ap kind_is_vrc7 (vrc7_kind (record b { kind = NtbankKind.Vrc7 }) addr byte)))
+        (λ c b. (refl, ap kind_is_vrc7 (vrc7_kind (record b { kind = NtbankKind.Vrc7a }) addr byte)))
+
+concerns_vrc7 : (addr : ℕ) (writes : Bool) (c : Cart) → cart_is_vrc7 c ≡ true
+    → cart_concerns c addr writes
+        ≡ cond (ltb addr 16416) false (writes && (eqb (addr / 4096) 9 || leb 57344 addr))
+concerns_vrc7 addr writes =
+    on_vrc7 (λ (c : Cart).
+        cart_concerns c addr writes ≡ cond (ltb addr 16416) false (writes && (eqb (addr / 4096) 9 || leb 57344 addr)))
+        (λ c b. refl) (λ c b. refl)
+
+-- The write itself, once the chip `v` of the cartridge `c` is one whose cycles can be after it.
+written_after : (late : Late) (c : Cart) (addr byte : ℕ) → length late.ahead ≡ 6 → Ahead late c
+    → Calm c.vram (vrc7_sound_write c.vram addr byte)
+    → vrc7_finished late.cycles late.ahead (vrc7_sound_write c.vram addr byte)
+        ≡ vrc7_sound_write (vrc7_finished late.cycles late.ahead c.vram) addr byte
+    → (late_settled late (cart_cpu_write c addr byte) ≡ cart_cpu_write (late_settled late c) addr byte)
+        × late_fits late (cart_cpu_write c addr byte)
+written_after late c addr byte six ahead calm same =
+    let v : List ℕ = c.vram in
+    let w : List ℕ = vrc7_sound_write v addr byte in
+    let next : Cart = cart_cpu_write c addr byte in
+    let written : (next.vram ≡ w) × (cart_is_vrc7 next ≡ true) = written_vrc7 addr byte c ahead.0 in
+    let plain : Plain w = calm_plain v w ahead.1 calm in
+    let bounded : Bounded late.cycles late.ahead w =
+        λ k small. omega only (ahead.2 k small, calm_due late.cycles v w calm) in
+    let there : Ahead late next =
+        ( written.1
+        , subst Plain (sym written.0) plain
+        , subst (Bounded late.cycles late.ahead) (sym written.0) bounded
+        ) in
+    ( settled_ahead late next there
+        ∙ ap (λ (x : List ℕ). record next { vram = vrc7_finished late.cycles late.ahead x }) written.0
+        ∙ ap (λ (x : List ℕ). record next { vram = x }) same
+        ∙ sym (write_vrc7 addr byte c ahead.0 (vrc7_finished late.cycles late.ahead v))
+        ∙ ap (λ (x : Cart). cart_cpu_write x addr byte) (sym (settled_ahead late c ahead))
+    , (six, inr there)
+    )
+
+write_selects : (late : Late) (c : Cart) (addr byte : ℕ) → late_fits late c → late_selects c addr ≡ true
+    → (late_settled late (cart_cpu_write c addr byte) ≡ cart_cpu_write (late_settled late c) addr byte)
+        × late_fits late (cart_cpu_write c addr byte)
+write_selects late c addr byte fits selects =
+    let is : cart_is_vrc7 c ≡ true = grind only (selects) in
+    let ninth : eqb (addr / 4096) 9 ≡ true = grind only (selects) in
+    let other : writes_data addr ≡ false = grind only (selects) in
+    let v : List ℕ = c.vram in
+    elim (two_ways late c fits) [
+        inl ahead ↦
+            let plain : Plain v = ahead.1 in
+            written_after late c addr byte fits.0 ahead (calm_select v addr byte ninth other)
+                (finished_select late.cycles late.ahead v addr byte plain.0 ninth other)
+        | inr quiet ↦
+            let n : ℕ = late.cycles in
+            let next : Cart = cart_cpu_write c addr byte in
+            let written : (next.vram ≡ vrc7_sound_write v addr byte) × (cart_is_vrc7 next ≡ true) =
+                written_vrc7 addr byte c is in
+            ( settled_none late next quiet.0
+                ∙ sounded_vrc7 n next written.1
+                ∙ ap (λ (x : List ℕ). record next { vram = vrc7_clocks n x }) written.0
+                ∙ ap (λ (x : List ℕ). record next { vram = x }) (clocks_select n v addr byte ninth other)
+                ∙ sym (write_vrc7 addr byte c is (vrc7_clocks n v))
+                ∙ ap (λ (x : Cart). cart_cpu_write x addr byte)
+                    (sym (settled_none late c quiet.0 ∙ sounded_vrc7 n c is))
+            , (fits.0, inl quiet.0)
+            )
+    ]
+
+write_unheard : (addr byte : ℕ) (c : Cart) → 16416 ≤ addr → cart_concerns c addr true ≡ false → cart_is_vrc7 c ≡ true
+    → Unheard (λ (x : Cart). cart_cpu_write x addr byte) c
+write_unheard addr byte c from quiet is =
+    let other : (eqb (addr / 4096) 9 || leb 57344 addr) ≡ false =
+        sym (if_false false (true && (eqb (addr / 4096) 9 || leb 57344 addr)) (grind only (from)))
+        ∙ sym (concerns_vrc7 addr true c is) ∙ quiet in
+    let written : ((cart_cpu_write c addr byte).vram ≡ vrc7_sound_write c.vram addr byte)
+            × (cart_is_vrc7 (cart_cpu_write c addr byte) ≡ true) = written_vrc7 addr byte c is in
+    ( λ u.
+        write_vrc7 addr byte c is u
+        ∙ ap (λ (x : List ℕ). record (cart_cpu_write c addr byte) { vram = x }) (vrc7_unheard u addr byte other)
+    , written.0 ∙ vrc7_unheard c.vram addr byte other
+    , written.1
+    )
+
+-- The channel that the write is for has its samples first.
+write_alone : (late : Late) (c : Cart) (addr byte : ℕ) → late_fits late c → writes_data addr ≡ true
+    → late_alone c addr ≡ true
+    → (late_settled (late_reached late c) (cart_cpu_write (cart_reached late c) addr byte)
+        ≡ cart_cpu_write (late_settled late c) addr byte)
+        × late_fits (late_reached late c) (cart_cpu_write (cart_reached late c) addr byte)
+write_alone late c addr byte fits data_too alone =
+    let n : ℕ = late.cycles in
+    let v : List ℕ = c.vram in
+    let k : ℕ = late_channel c in
+    let is : cart_is_vrc7 c ≡ true = grind only (alone) in
+    let ninth : eqb (addr / 4096) 9 ≡ true = grind only (alone) in
+    let first : 16 ≤ chip_byte v 9 = grind only (alone) in
+    let inside : k < 6 = grind only (alone) in
+    let state : vrc7_plain v ≡ true = grind only (alone) in
+    let plain : Plain v = plain_is v state in
+    let six : length late.ahead ≡ 6 = fits.0 in
+    let ahead : Ahead late c = elim (two_ways late c fits) [
+        inl there ↦ there
+        | inr quiet ↦ absurd (grind only (quiet.1, is, state))
+    ] in
+    let due : ℕ = vrc7_due n v in
+    let u : List ℕ = reached n k late.ahead v in
+    let behind : Late = record late { ahead = set late.ahead k due } in
+    let ready : Cart = record c { vram = u } in
+    let from : ℕ = had late.ahead k in
+    let kept : (i : ℕ) → (i < 4108) ⊎ ((4112 ≤ i) × (i < 4130)) → mmc5_vram_byte u i ≡ mmc5_vram_byte v i =
+        run_kept k from due v inside plain.0 in
+    let calm : Calm v u =
+        (run_length k from due v inside plain.0, kept 4104 (inl omega), kept 4106 (inl omega), kept 4107 (inl omega)) in
+    let plain_too : Plain u = calm_plain v u plain calm in
+    let same_due : vrc7_due n u ≡ due = reached_due n k late.ahead v inside plain.0 in
+    let there : k < length late.ahead = omega only (inside, six) in
+    let longer : length (set late.ahead k due) ≡ 6 = length-set late.ahead k due ∙ six in
+    let bounded : Bounded n (set late.ahead k due) u =
+        λ j small.
+            elim (either (eqb j k)) [
+                inl here ↦
+                    let same : j ≡ k = grind only (here) in
+                    omega only (ap (had (set late.ahead k due)) same ∙ get_or-set_same late.ahead k due 0 there, same_due)
+                | inr other ↦
+                    let apart : k ≢ j = grind only (other) in
+                    omega only (get_or-set-ne late.ahead k j due 0 apart, ahead.2 j small, same_due)
+            ] in
+    let next : Ahead behind ready = (is, plain_too, bounded) in
+    let register : chip_byte u 9 ≡ chip_byte v 9 = kept 4105 (inl omega) in
+    let channel : chip_byte u 9 % 16 ≡ k = ap (λ (x : ℕ). x % 16) register in
+    let done : vrc7_due n u ≤ had (set late.ahead k due) (chip_byte u 9 % 16) =
+        omega only (ap (had (set late.ahead k due)) channel ∙ get_or-set_same late.ahead k due 0 there, same_due) in
+    let write : (late_settled behind (cart_cpu_write ready addr byte) ≡ cart_cpu_write (late_settled behind ready) addr byte)
+            × late_fits behind (cart_cpu_write ready addr byte) =
+        written_after behind ready addr byte longer next
+            (calm_write u addr byte ninth data_too plain_too.2 (omega only (first, register)) (omega only (inside, channel)))
+            (finished_write n (set late.ahead k due) u addr byte plain_too ninth data_too (omega only (first, register))
+                (omega only (inside, channel)) done) in
+    ( write.0
+        ∙ ap (λ (x : Cart). cart_cpu_write x addr byte)
+            (settled_ahead behind ready next
+            ∙ ap (λ (x : List ℕ). record c { vram = x }) (finished_reach n k late.ahead v inside six plain.0)
+            ∙ sym (settled_ahead late c ahead))
+    , write.1
+    )
+
+pub late_write : (late : Late) (c : Cart) (addr byte : ℕ) → late_fits late c → 16416 ≤ addr
+    → (late_settled (late_after late c addr true) (cart_cpu_write (late_ready late c addr true) addr byte)
+        ≡ cart_cpu_write (late_settled late c) addr byte)
+        × late_fits (late_after late c addr true) (cart_cpu_write (late_ready late c addr true) addr byte)
+late_write late c addr byte fits from =
+    let done : Cart = late_settled late c in
+    let P : Late → Cart → Type 0 = λ (l : Late) (x : Cart).
+        (late_settled l (cart_cpu_write x addr byte) ≡ cart_cpu_write done addr byte)
+            × late_fits l (cart_cpu_write x addr byte) in
+    by_two P (late_passes late c addr true)
+        late (cond (late_alone c addr) (late_reached late c) late_new)
+        c (cond (late_alone c addr) (cart_reached late c) done)
+        (λ passes. elim (either (eqb late.cycles 0)) [
+            inl empty ↦
+                let none : late.cycles ≡ 0 = grind only (empty) in
+                ( settled_empty late (cart_cpu_write c addr byte) none
+                    ∙ ap (λ (x : Cart). cart_cpu_write x addr byte) (sym (settled_empty late c none))
+                , (fits.0, inl (empty_none late c fits none))
+                )
+            | inr some ↦ elim (either (cart_concerns c addr true)) [
+                inl touches ↦
+                    write_selects late c addr byte fits (grind only (passes, some, touches))
+                | inr quiet ↦
+                    late_beside (λ (x : Cart). cart_cpu_write x addr byte) late c fits
+                        (λ n. cart_sounded_cpu_write n c addr byte from quiet)
+                        (write_unheard addr byte c from quiet)
+            ]
+        ])
+        (λ waits. by_two P (late_alone c addr) (late_reached late c) late_new (cart_reached late c) done
+            (λ alone.
+                let data_too : writes_data addr ≡ true = grind only (waits, alone) in
+                write_alone late c addr byte fits data_too alone)
+            (λ _. (refl, (refl, inl refl))))
+
+-- ---- A read ----
+
+-- No read has to do with a VRC7's chip.
+read_quiet : (addr : ℕ) (c : Cart) → cart_is_vrc7 c ≡ true → cart_concerns c addr false ≡ false
+read_quiet addr c is = concerns_vrc7 addr false c is ∙ both_false (ltb addr 16416)
+  where
+    both_false : (t : Bool) → cond t false false ≡ false
+    both_false true = refl
+    both_false false = refl
+
+read_passes : (late : Late) (c : Cart) (addr : ℕ) → late_passes late c addr false ≡ true
+    → (late.cycles ≡ 0) ⊎ (cart_concerns c addr false ≡ false)
+read_passes late c addr passes =
+    elim (either (cart_concerns c addr false)) [
+        inl touches ↦ elim (either (cart_is_vrc7 c)) [
+            inl is ↦ absurd (grind only (touches, read_quiet addr c is))
+            | inr other ↦ inl (grind only (passes, touches, other))
+        ]
+        | inr quiet ↦ inr quiet
+    ]
+
+not_alone : (late : Late) (c : Cart) (addr : ℕ) → late_passes late c addr false ≡ false → late_alone c addr ≡ true
+    → false ≡ true
+not_alone late c addr waits alone =
+    let is : cart_is_vrc7 c ≡ true = grind only (alone) in
+    grind only (waits, read_quiet addr c is)
+
+pub late_read : (late : Late) (c : Cart) (addr : ℕ) → late_fits late c → 16416 ≤ addr
+    → cart_cpu_read (late_ready late c addr false) addr ≡ cart_cpu_read (late_settled late c) addr
+late_read late c addr fits from =
+    let done : Cart = late_settled late c in
+    let P : Late → Cart → Type 0 = λ (_ : Late) (x : Cart). cart_cpu_read x addr ≡ cart_cpu_read done addr in
+    by_two P (late_passes late c addr false)
+        late late_new
+        c (cond (late_alone c addr) (cart_reached late c) done)
+        (λ passes. elim (read_passes late c addr passes) [
+            inl empty ↦ ap (λ (x : Cart). cart_cpu_read x addr) (sym (settled_empty late c empty))
+            | inr quiet ↦
+                sym (late_seen (λ (x : Cart). cart_cpu_read x addr) late c fits
+                    (λ n. cart_sounded_cpu_read n c addr from quiet)
+                    (on_vrc7 (λ (x : Cart). (u : List ℕ)
+                        → cart_cpu_read (record x { vram = u }) addr ≡ cart_cpu_read x addr)
+                        (λ c b u. refl) (λ c b u. refl) c))
+        ])
+        (λ waits. by_two P (late_alone c addr) late_new late_new (cart_reached late c) done
+            (λ alone. cc only (not_alone late c addr waits alone)) (λ _. refl))
+
+read_ack_beside : (late : Late) (c : Cart) (addr bus : ℕ) → late_fits late c
+    → ((n : ℕ) → cart_cpu_read_ack (cart_sounded n c) addr bus ≡ cart_sounded n (cart_cpu_read_ack c addr bus))
+    → (late_settled late (cart_cpu_read_ack c addr bus) ≡ cart_cpu_read_ack (late_settled late c) addr bus)
+        × late_fits late (cart_cpu_read_ack c addr bus)
+read_ack_beside late c addr bus fits passes =
+    late_beside (λ (x : Cart). cart_cpu_read_ack x addr bus) late c fits passes
+        (on_vrc7 (Unheard (λ (x : Cart). cart_cpu_read_ack x addr bus)) (λ c b. (λ u. refl, refl, refl))
+            (λ c b. (λ u. refl, refl, refl)) c)
+
+pub late_read_ack : (late : Late) (c : Cart) (addr bus : ℕ) → late_fits late c → 16416 ≤ addr → addr < 65536
+    → (late_settled (late_after late c addr false) (cart_cpu_read_ack (late_ready late c addr false) addr bus)
+        ≡ cart_cpu_read_ack (late_settled late c) addr bus)
+        × late_fits (late_after late c addr false) (cart_cpu_read_ack (late_ready late c addr false) addr bus)
+late_read_ack late c addr bus fits from small =
+    let done : Cart = late_settled late c in
+    let P : Late → Cart → Type 0 = λ (l : Late) (x : Cart).
+        (late_settled l (cart_cpu_read_ack x addr bus) ≡ cart_cpu_read_ack done addr bus)
+            × late_fits l (cart_cpu_read_ack x addr bus) in
+    by_two P (late_passes late c addr false)
+        late (cond (late_alone c addr) (late_reached late c) late_new)
+        c (cond (late_alone c addr) (cart_reached late c) done)
+        (λ passes. elim (read_passes late c addr passes) [
+            inl empty ↦
+                ( settled_empty late (cart_cpu_read_ack c addr bus) empty
+                    ∙ ap (λ (x : Cart). cart_cpu_read_ack x addr bus) (sym (settled_empty late c empty))
+                , (fits.0, inl (empty_none late c fits empty))
+                )
+            | inr quiet ↦ read_ack_beside late c addr bus fits (λ n. cart_sounded_cpu_read_ack n c addr bus from small quiet)
+        ])
+        (λ waits. by_two P (late_alone c addr) (late_reached late c) late_new (cart_reached late c) done
+            (λ alone. cc only (not_alone late c addr waits alone)) (λ _. (refl, (refl, inl refl))))
+
+-- ---- Reads that needn't wait at all ----
+
+-- From $6000 on, though an MMC5's converter may hear what it reads of its ROM.
+pub late_fetch : (late : Late) (c : Cart) (addr : ℕ) → late_fits late c → 24576 ≤ addr
+    → cart_cpu_read (late_settled late c) addr ≡ cart_cpu_read c addr
+late_fetch late c addr fits high =
+    late_seen (λ (x : Cart). cart_cpu_read x addr) late c fits (λ n. cart_sounded_cpu_fetch n c addr high)
+        (on_vrc7 (λ (x : Cart). (u : List ℕ) → cart_cpu_read (record x { vram = u }) addr ≡ cart_cpu_read x addr)
+            (λ c b u. refl) (λ c b u. refl) c)
+
+pub late_fetch_ack : (late : Late) (c : Cart) (addr bus : ℕ) → late_fits late c → 24576 ≤ addr → addr < 65536
+    → (late_settled late (cart_cpu_read_ack c addr bus) ≡ cart_cpu_read_ack (late_settled late c) addr bus)
+        × late_fits late (cart_cpu_read_ack c addr bus)
+late_fetch_ack late c addr bus fits high small =
+    read_ack_beside late c addr bus fits (λ n. cart_sounded_cpu_fetch_ack n c addr bus high small)
