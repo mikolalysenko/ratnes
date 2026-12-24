@@ -22,7 +22,7 @@ from Rattle.ppu.specs.Background use bg_ale_body, bg_names_ale_body, bg_read_bod
 from Rattle.ppu.specs.Choice use
     and_false, below_eight, cond_off, cond_on, elim_bool, eqb_no, eqb_yes, leb_no, leb_yes
 from Rattle.ppu.specs.Columns use
-    bus_address, fetched, fits_bus, nt_addr_small, on_bus_twice, place_of
+    bus_address, byte_on_bus, fetched, fits_bus, latched, nt_addr_small, on_bus, on_bus_twice, place_of
 from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add, iter_dot_suc, iter_dot_zero
 from Rattle.ppu.specs.Dark use show_dots
 from Rattle.ppu.specs.Many use owned, ppu_dot, settled
@@ -39,17 +39,17 @@ from Rattle.ppu.specs.Sprites use
     sprite_height_nat, sprite_pattern_addr
 from Rattle.ppu.specs.Timing use region_timing
 from Rattle.ppu.specs.Units use
-    chip, horizontal_v, mixed, not_reloaded, only_fetched, pre_is_late, pre_render_dot_reload, raise,
-    reloaded_v, settled_is_chip, vertical_v, visible_dot_reload
+    Fetches, chip, horizontal_v, mixed, not_reloaded, only_fetched, pre_is_late, pre_render_dot_reload,
+    raise, reloaded_v, settled_is_chip, vertical_v, visible_dot_reload
 from Rattle.ppu.types use Ppu, Video
 from RattleGenerated.Prelude use
     Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌
 from native.Bits use
     bit_and-bit_or_distrib_right, bit_and-le_right, bit_and-two-pow-sub-one, bit_and-zero, bit_and_assoc,
     bit_or-lt-two-pow, bit_or-zero
-from native.Bool use eqb-eq-true_iff, leb-eq-true_iff
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-true_iff
 from native.List use get_or, length, set
-from std.Logic use inl, inr, ◌⊎◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
 from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- What a sprite's fetches bring ----
@@ -737,6 +737,206 @@ first_sprite p c vid hs on hl hd ha =
       let r = taken-at (raw-first-is p.v v1 k) (raw-name v1 k) (raw-is a k) (raw-is (a + 8) k) v1 v1 w.0 0 c in
       (r.0, r.1, w.1))
   ∙ ap out (sym same)
+
+-- ---- One dot, as the bus has it ----
+
+-- What `q` holds before dot `j` of sprite `i`: secondary OAM's address stands at the sprite, the bytes that
+-- OAM has shown are in the registers of the fetch, and after the first dot the latch has the lower half of
+-- an address. After the last sprite the address has wrapped.
+abbrev pub SpriteAt : ℕ → ℕ → Ppu → Type 0
+SpriteAt i j q =
+  (q.spr.eval_copy_step ≡ 0)
+  × (i < 8 → (q.spr.oam2_overflow ≡ false) × (q.spr.oam2_addr ≡ 4 * i + cond (ltb j 3) j 3))
+  × (1 ≤ j → q.addr_latch < 256)
+  × (j ≡ 1 → q.spr.oam_read_latch ≡ entry_byte q i 0)
+  × (2 ≤ j →
+      (q.spr.fetch_row ≡ sprite_row q.scanline (entry_byte q i 0)) × (q.spr.fetch_tile ≡ entry_byte q i 1))
+  × (3 ≤ j → q.spr.fetch_attr ≡ bit_and (entry_byte q i 2) 227)
+
+-- The address that the dot shows or reads: a name that nothing uses, and then the two bytes of the row.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+abbrev pub sprite_place : ℕ → Ppu → ℕ
+sprite_place j q =
+  let low = sprite_pattern_addr q.ctrl_out q.spr.fetch_row q.spr.fetch_tile q.spr.fetch_attr in
+  cond (ltb j 4) (nt_addr q.v) (cond (ltb j 6) low (low + 8))
+
+-- The three parts of `q` after the dot, if it reads `byte` and `v` ends as `v`.
+abbrev unit-after : ℕ → ℕ → Ppu → Ppu
+unit-after i j q =
+  let e = aimed i j q in
+  let shown = shown-at i j q e in
+  cond (eqb j 1) (spr_latch_row shown e.spr.oam_read_latch false) shown
+
+abbrev bus-after : ℕ → ℕ → Ppu → ℕ → Ppu
+bus-after j v q byte =
+  let a = sprite_place j q in
+  let on = bit_and a 16383 in
+  let asks = eqb (bit_and j 1) 0 in
+  owned (pixel_own_address q) (record q {
+    v = v;
+    addr_latch = cond asks (bit_and on 255) q.addr_latch;
+    bus_data = cond asks q.bus_data byte;
+    bg = record q.bg {
+      addr_high = (cond asks on (latched a q) / 256) % 256;
+      latch_nt = cond (eqb j 1) byte q.bg.latch_nt;
+    };
+  })
+
+abbrev shots-after : Act → ℕ → ℕ → Ppu → Video → ℕ → Ppu
+shots-after act i j q vid byte = kept-at i j q (aimed i j q) byte (act j q vid).0
+
+by-byte :
+  (act : Act) (d v i j : ℕ) (q : Ppu) (c : Cart) (vid : Video) → j < 8 →
+  let asks = eqb (bit_and j 1) 0 in
+  let a = sprite_place j q in
+  let byte = byte_on_bus asks a q c in
+  whole q (d + 1) (step-at act v i j q (q, q, q, c, vid))
+    ≡ (chip q (d + 1) (unit-after i j q) (bus-after j v q byte) (shots-after act i j q vid byte),
+       on_bus asks a q c, (act j q vid).1)
+by-byte act d v i j q c vid hj =
+  let Same : ℕ → Type 0 = λ j.
+    let asks = eqb (bit_and j 1) 0 in
+    let a = sprite_place j q in
+    let byte = byte_on_bus asks a q c in
+    whole q (d + 1) (step-at act v i j q (q, q, q, c, vid))
+      ≡ (chip q (d + 1) (unit-after i j q) (bus-after j v q byte) (shots-after act i j q vid byte),
+         on_bus asks a q c, (act j q vid).1) in
+  below_eight Same refl refl refl refl refl refl refl refl j hj
+
+latch-small : (a : ℕ) → bit_and (bit_and a 16383) 255 < 256
+latch-small a = omega (bit_and-le_right (bit_and a 16383) 255)
+
+-- What the dot leaves for the next one, which is the next sprite's first after the eighth.
+abbrev Leads : Act → ℕ → ℕ → ℕ → Ppu → Video → ℕ → ℕ → Type 0
+Leads act d v i q vid byte j =
+  SpriteAt i j q →
+  let x = chip q (d + 1) (unit-after i j q) (bus-after j v q byte) (shots-after act i j q vid byte) in
+  (x.spr.secondary_oam ≡ q.spr.secondary_oam)
+  × (j ≡ 7 → SpriteAt (i + 1) 0 x)
+  × (j < 7 → SpriteAt i (j + 1) x)
+
+leads-on :
+  (act : Act) (d v i : ℕ) (q : Ppu) (vid : Video) (byte j : ℕ) → j < 8 → Leads act d v i q vid byte j
+leads-on act d v i q vid byte =
+  let low = sprite_pattern_addr q.ctrl_out q.spr.fetch_row q.spr.fetch_tile q.spr.fetch_attr in
+  let name = latch-small (nt_addr q.v) in
+  below_eight (Leads act d v i q vid byte)
+    (λ _.
+      (refl,
+       (λ e. absurd (omega (e))),
+       (λ _.
+         (refl, (λ _. (refl, refl)), (λ _. name), (λ _. refl), (λ e. absurd (omega (e))),
+          (λ e. absurd (omega (e)))))))
+    (λ h.
+      (refl,
+       (λ e. absurd (omega (e))),
+       (λ _.
+         (refl, (λ _. (refl, refl)), (λ _. h.2 omega), (λ e. absurd (omega (e))),
+          (λ _. (ap (sprite_row q.scanline) (h.3 refl), refl)), (λ e. absurd (omega (e)))))))
+    (λ h.
+      (refl,
+       (λ e. absurd (omega (e))),
+       (λ _.
+         (refl, (λ _. (refl, refl)), (λ _. name), (λ e. absurd (omega (e))), (λ _. h.4 omega), (λ _. refl)))))
+    (λ h.
+      (refl,
+       (λ e. absurd (omega (e))),
+       (λ _.
+         (refl, (λ _. (refl, refl)), (λ _. h.2 omega), (λ e. absurd (omega (e))), (λ _. h.4 omega),
+          (λ _. h.5 omega)))))
+    (λ h.
+      (refl,
+       (λ e. absurd (omega (e))),
+       (λ _.
+         (refl, (λ _. (refl, refl)), (λ _. latch-small low), (λ e. absurd (omega (e))), (λ _. h.4 omega),
+          (λ _. h.5 omega)))))
+    (λ h.
+      (refl,
+       (λ e. absurd (omega (e))),
+       (λ _.
+         (refl, (λ _. (refl, refl)), (λ _. h.2 omega), (λ e. absurd (omega (e))), (λ _. h.4 omega),
+          (λ _. h.5 omega)))))
+    (λ h.
+      (refl,
+       (λ e. absurd (omega (e))),
+       (λ _.
+         (refl, (λ _. (refl, refl)), (λ _. latch-small (low + 8)), (λ e. absurd (omega (e))), (λ _. h.4 omega),
+          (λ _. h.5 omega)))))
+    (λ _.
+      (refl,
+       (λ _.
+         (refl,
+          (λ e.
+            let more : eqb i 7 ≡ false = eqb_no i 7 (λ e1. omega (e1, e)) in
+            let at : bit_and (4 * i + 4) 31 ≡ 4 * (i + 1) + 0 =
+              bit_and-two-pow-sub-one 5 (4 * i + 4) ∙ omega (e) in
+            (more, at)),
+          (λ e. absurd (omega (e))), (λ e. absurd (omega (e))), (λ e. absurd (omega (e))),
+          (λ e. absurd (omega (e))))),
+       (λ e. absurd (omega (e)))))
+
+-- Dot `j` of sprite `i`, dot `d` of the line: it has to do with one address, which it shows (`asks`) or
+-- reads, and the chip depends on the cartridge through that byte alone.
+abbrev pub SpriteDot : ℕ → ℕ → ℕ → Ppu → Video → Type 0
+SpriteDot d i j q vid =
+  let asks = eqb (bit_and j 1) 0 in
+  let a = sprite_place j q in
+  (e : Ppu) × (f : ℕ → Ppu) × (s : ℕ → Ppu) × (out : Video)
+  × ((c : Cart) →
+      let byte = byte_on_bus asks a q c in
+      ppu_dot q c vid ≡ (chip q (d + 1) e (f byte) (s byte), on_bus asks a q c, out))
+  × ((byte : ℕ) →
+      let x = chip q (d + 1) e (f byte) (s byte) in
+      (x.spr.secondary_oam ≡ q.spr.secondary_oam)
+      × (j ≡ 7 → SpriteAt (i + 1) 0 x)
+      × (j < 7 → SpriteAt i (j + 1) x))
+
+by-steps :
+  (act : Act) (pre : Bool) (d i j : ℕ) (q : Ppu) (vid : Video) → i < 8 → j < 8 →
+  settled q ≡ true → q.rendering_active ≡ true → q.dot ≡ d → d ≡ 8 * i + 257 + j → SpriteAt i j q →
+  Steps act pre i q → SpriteDot d i j q vid
+by-steps act pre d i j q vid hi hj hs on hd place h steps =
+  let v = reloaded_v pre d q.t q.v in
+  let aim = h.1 hi in
+  let start : q ≡ chip q d (aimed i j q) q q =
+    settled_is_chip q hs on
+    ∙ (λ k. chip q (hd k) (record q { spr = record q.spr {
+        eval_copy_step = h.0 k;
+        oam2_overflow = aim.0 k;
+        oam2_addr = aim.1 k;
+      } }) q q) in
+  (unit-after i j q, bus-after j v q, shots-after act i j q vid, (act j q vid).1,
+   (λ c.
+     ap (λ x. ppu_dot x c vid) start
+     ∙ steps j d v (q, q, q, c, vid) hj place refl
+     ∙ by-byte act d v i j q c vid hj),
+   (λ byte. leads-on act d v i q vid byte j hj h))
+
+-- One of dots 257 to 320 of a line that renders.
+pub sprite_dot_on_bus :
+  (d i j : ℕ) (q : Ppu) (vid : Video) → i < 8 → j < 8 →
+  settled q ≡ true → q.rendering_active ≡ true → Fetches q → q.dot ≡ d → d ≡ 8 * i + 257 + j →
+  SpriteAt i j q → SpriteDot d i j q vid
+sprite_dot_on_bus d i j q vid hi hj hs on hl hd place h =
+  elim hl
+  [ inl seen ↦
+      elim_bool (eqb i 0)
+        (λ e.
+          let act = first-pixels q in
+          let first : i ≡ 0 = (eqb-eq-true_iff i 0).0 e in
+          let Dot : ℕ → Type 0 = λ k. d ≡ 8 * k + 257 + j → SpriteAt k j q → SpriteDot d k j q vid in
+          let steps = seen-steps act 0 q omega seen (first-leaves q) in
+          let at : Dot 0 = λ place0 h0. by-steps act false d 0 j q vid omega hj hs on hd place0 h0 steps in
+          let all : Dot i = subst Dot (sym first) at in
+          all place h)
+        (λ e.
+          let ne : i ≢ 0 = (eqb-eq-false_iff i 0).0 e in
+          let none : Leaves no-pixels i q = λ j1 d1 e1 f1 s1 vid1 _ h1.
+            cond_off (leb d1 260) _ _ (leb_no d1 260 (omega (h1, ne))) in
+          by-steps no-pixels false d i j q vid hi hj hs on hd place h (seen-steps no-pixels i q hi seen none))
+  | inr before ↦
+      by-steps no-pixels true d i j q vid hi hj hs on hd place h (before-steps i q hi before)
+  ]
 
 -- ---- All of them ----
 

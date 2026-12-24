@@ -14,9 +14,10 @@ from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
 from Rattle.ppu.specs.Background use
     bg_ale_body, bg_names_ale_body, bg_read_body, bg_unused_body, bg_unused_nt_fetch, bus_only, nt_addr,
     pt_addr
-from Rattle.ppu.specs.Choice use and_false, and_true, cond_off, cond_on, eqb_no, leb_no
+from Rattle.ppu.specs.Choice use and_false, and_true, below_eight, cond_off, cond_on, eqb_no, leb_no
 from Rattle.ppu.specs.Columns use
-    bus_address, fetched, fits_bus, line_window, nt_addr_small, picture_line, take_columns
+    bus_address, byte_on_bus, fetched, fits_bus, latched, line_window, nt_addr_small, on_bus, picture_line,
+    take_columns
 from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add
 from Rattle.ppu.specs.Lines use ahead_columns, peeked
 from Rattle.ppu.specs.Loads use
@@ -31,16 +32,18 @@ from Rattle.ppu.specs.Sprites use
     fetch_only, spr_apply_counting_reset, spr_counting_reset_steps, spr_only, spr_restart_secondary,
     spr_show_secondary
 from Rattle.ppu.specs.Timing use
-    finish_frame_ppu, finish_frame_video, region_timing, skip_last_dot
+    advance_dot_ppu, advance_dot_video, finish_frame_ppu, finish_frame_video, region_timing, skip_last_dot
 from Rattle.ppu.specs.Units use
     Fetches, bus_still, chip, chip_settled, follows_units, judge_dots, moved_on, not_reloaded,
     only_fetched, paint_dots, pre_is_late, pre_render_tick, raise, reload_is, reloaded_v,
     settled_is_chip, take_row, visible_dot, visible_tick, what_follows, within_line
 from Rattle.ppu.types use Ppu, Video
 from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, not, refl, true, ◌&&◌
+from native.Bits use bit_and-le_right
 from native.List use get_or, set
+from std.Bool use true≢false
 from std.Logic use inl, inr
-from std.Path use ap, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- The names that no tile uses ----
 
@@ -356,8 +359,136 @@ four-dots p c vid hs on hl hd hskip =
   ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 1 y.0 y.1 y.2) (three-dots p c vid hs on hl hd ∙ on_dot)
   ∙ last-dot p hl e3 f3 p c3 vid refl refl
 
-in-picture : (p : Ppu) → p.scanline < 240 → skips_last p ≡ false
-in-picture p hl =
+-- ---- Its dots as the bus has them ----
+
+-- What `q` holds before dot `d` of 337 to 340: after the first of them the lower half of the name's
+-- address, and before the last the sprites' counters that are to start.
+abbrev pub EndAt : ℕ → Ppu → Type 0
+EndAt d q =
+  (eqb d 337 ≡ false → q.addr_latch < 256)
+  × (eqb d 340 ≡ true → q.spr.counting_reset_pending ≡ true)
+
+-- The dot shows the name's address (`asks`) or reads there, and the chip depends on the cartridge through
+-- that byte alone. After dot 340 the beam is on another line.
+abbrev pub EndDot : ℕ → Ppu → Video → Type 0
+EndDot d q vid =
+  let asks = eqb (bit_and d 1) 1 in
+  let a = nt_addr q.v in
+  (after : ℕ → Ppu) × (out : Video)
+  × ((c : Cart) → ppu_dot q c vid ≡ (after (byte_on_bus asks a q c), on_bus asks a q c, out))
+  × ((byte : ℕ) → d < 340 →
+      (e : Ppu) × (f : Ppu) × (s : Ppu) × (after byte ≡ chip q (d + 1) e f s)
+        × EndAt (d + 1) (chip q (d + 1) e f s))
+
+abbrev EndsAt : Ppu → Video → ℕ → Type 0
+EndsAt q vid d = q.dot ≡ d → EndAt d q → EndDot d q vid
+
+name-latch : (v : ℕ) → bit_and (bit_and (nt_addr v) 16383) 255 < 256
+name-latch v = omega (bit_and-le_right (bit_and (nt_addr v) 16383) 255)
+
+end-337 :
+  (q : Ppu) (vid : Video) → settled q ≡ true → q.rendering_active ≡ true → Fetches q → EndsAt q vid 337
+end-337 q vid hs on hl hd _ =
+  let a = bit_and (nt_addr q.v) 16383 in
+  let e = spr_show_secondary (raise q) in
+  let f = asked_at a q in
+  let start : q ≡ chip q 337 q q q = settled_is_chip q hs on ∙ (λ i. chip q (hd i) q q q) in
+  ((λ _. chip q 338 e f q),
+   vid,
+   (λ c.
+     let c1 = cart_ppu_addr c a in
+     ap (λ y. ppu_dot y c vid) start
+     ∙ end-dot q hl q q q (asking a q) e q 337 c c1 vid omega refl (shown-raw q (raise q) q q 337 c refl)
+         (λ pre. follows-338 q q e (asking a q) q 337 c1 pre refl omega omega)
+     ∙ within_line q e f q 337 c1 vid omega),
+   (λ _ _. (e, f, q, refl, ((λ _. name-latch q.v), (λ e1. absurd (true≢false (sym e1)))))))
+
+end-338 :
+  (q : Ppu) (vid : Video) → settled q ≡ true → q.rendering_active ≡ true → Fetches q → EndsAt q vid 338
+end-338 q vid hs on hl hd h =
+  let at = latched (nt_addr q.v) q in
+  let shown = spr_show_secondary (raise q) in
+  let e = take_row q shown 338 in
+  let f : ℕ → Ppu = λ byte. answered at byte true q in
+  let start : q ≡ chip q 338 q q q = settled_is_chip q hs on ∙ (λ i. chip q (hd i) q q q) in
+  ((λ byte. chip q 339 e (f byte) q),
+   vid,
+   (λ c.
+     let c1 = cart_ppu_read_state c (bit_and at 16383) in
+     let byte = cart_ppu_read_val c at q.ciram in
+     let g = answering at byte true q in
+     ap (λ y. ppu_dot y c vid) start
+     ∙ end-dot q hl q q q g e q 338 c c1 vid omega refl (read-raw q (raise q) q q 338 c refl)
+         (λ pre. follows-338 q q shown g q 338 c1 pre refl omega omega)
+     ∙ within_line q e (f byte) q 338 c1 vid omega),
+   (λ byte _. (e, f byte, q, refl, ((λ _. h.0 refl), (λ e1. absurd (true≢false (sym e1)))))))
+
+end-339 :
+  (q : Ppu) (vid : Video) → settled q ≡ true → q.rendering_active ≡ true → Fetches q →
+  skips_last q ≡ false → EndsAt q vid 339
+end-339 q vid hs on hl hskip hd _ =
+  let a = bit_and (nt_addr q.v) 16383 in
+  let shown = spr_show_secondary (raise q) in
+  let e = awaits_restart shown in
+  let f = asked_at a q in
+  let x = chip q 339 e f q in
+  let adv = advance_in_line q.region x vid (skips-at-339 q e f q ∙ hskip) omega in
+  let start : q ≡ chip q 339 q q q = settled_is_chip q hs on ∙ (λ i. chip q (hd i) q q q) in
+  ((λ _. chip q 340 e f q),
+   vid,
+   (λ c.
+     let c1 = cart_ppu_addr c a in
+     let on_dot : moved_on x c1 vid ≡ (chip q 340 e f q, c1, vid) = λ i. (adv.0 i, c1, adv.1 i) in
+     ap (λ y. ppu_dot y c vid) start
+     ∙ end-dot q hl q q q (asking a q) e q 339 c c1 vid omega refl (shown-raw q (raise q) q q 339 c refl)
+         (λ pre. follows-339 q q shown (asking a q) q c1 pre)
+     ∙ on_dot),
+   (λ _ _. (e, f, q, refl, ((λ _. name-latch q.v), (λ _. refl)))))
+
+end-340 :
+  (q : Ppu) (vid : Video) → settled q ≡ true → q.rendering_active ≡ true → Fetches q → EndsAt q vid 340
+end-340 q vid hs on hl hd h =
+  let at = latched (nt_addr q.v) q in
+  let shown = spr_show_secondary (raise q) in
+  let e = restarted shown in
+  let s = restart_shots q in
+  let t = region_timing q.region in
+  let last : ℕ → Ppu = λ byte. chip q 340 e (answered at byte false q) s in
+  let start : q ≡ chip q 340 q q q = settled_is_chip q hs on ∙ (λ i. chip q (hd i) q q q) in
+  ((λ byte. advance_dot_ppu (last byte) t),
+   advance_dot_video (last 0) t vid,
+   (λ c.
+     let c1 = cart_ppu_read_state c (bit_and at 16383) in
+     let byte = cart_ppu_read_val c at q.ciram in
+     let g = answering at byte false q in
+     ap (λ y. ppu_dot y c vid) start
+     ∙ end-dot q hl q q q g e s 340 c c1 vid omega refl (read-raw q (raise q) q q 340 c refl)
+         (λ pre. follows-340 q q shown g q c1 pre (h.1 refl))),
+   (λ _ less. absurd (omega (less))))
+
+-- One of dots 337 to 340 of a line that renders, in a frame that is not a dot shorter.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_337-340
+pub end_dot_on_bus :
+  (d : ℕ) (q : Ppu) (vid : Video) → 337 ≤ d → d < 341 →
+  settled q ≡ true → q.rendering_active ≡ true → Fetches q → skips_last q ≡ false →
+  q.dot ≡ d → EndAt d q → EndDot d q vid
+end_dot_on_bus d q vid h1 h2 hs on hl hskip =
+  let At : ℕ → Type 0 = λ k. EndsAt q vid k in
+  let Some : ℕ → Type 0 = λ k. k < 4 → At (337 + k) in
+  let one : Some (d - 337) =
+    below_eight Some
+      (λ _. end-337 q vid hs on hl) (λ _. end-338 q vid hs on hl)
+      (λ _. end-339 q vid hs on hl hskip) (λ _. end-340 q vid hs on hl)
+      (λ e. absurd (omega (e))) (λ e. absurd (omega (e)))
+      (λ e. absurd (omega (e))) (λ e. absurd (omega (e)))
+      (d - 337) (omega (h1, h2)) in
+  let there : 337 + (d - 337) ≡ d = omega (h1) in
+  let at : At d = subst At there (one (omega (h1, h2))) in
+  at
+
+-- Only the line before the picture can lose its last dot.
+pub in_picture : (p : Ppu) → p.scanline < 240 → skips_last p ≡ false
+in_picture p hl =
   let t = region_timing p.region in
   let a = t.odd_frame_skip && p.odd_frame in
   let no : eqb p.scanline t.pre_render_line ≡ false =
@@ -393,7 +524,7 @@ end_of_line p c vid hs on hl hd =
   let goes_on : leb lines nl ≡ false = leb_no lines nl (omega (hl, more-lines p.region)) in
   let next : nl ≡ p.scanline + 1 = omega (hl) in
   let adv = advance_over_line p.region false (chip p 340 e f s) vid refl goes_on in
-  four-dots p c vid hs on (inl hl) hd (in-picture p hl)
+  four-dots p c vid hs on (inl hl) hd (in_picture p hl)
   ∙ (λ i. (adv.0 i, r.1, adv.1 i))
   ∙ (λ i. (chip (record p { scanline = next i }) 0 e f s, r.1, vid))
 

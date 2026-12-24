@@ -1,0 +1,258 @@
+-- The address line A12 at the addresses that the chip fetches from. It is low where the names and the
+-- attributes lie, and for a byte of a pattern it says which half of the pattern tables that is in: the one
+-- that `$2000` picks, or for a sprite of 16 rows its tile's lowest bit. The latch on the board holds only
+-- the lower half of an address, so a read shows the same A12 as the dot before it.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_pattern_tables#Addressing
+-- - https://www.nesdev.org/wiki/PPU_nametables
+-- - https://www.nesdev.org/wiki/PPU_pinout
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use at_addr, nt_addr
+from Rattle.ppu.specs.Choice use cond_holds, cond_off, cond_on, elim_bool
+from Rattle.ppu.specs.Columns use byte_on_bus, latched, on_bus, tile_addr, tile_addr_high
+from Rattle.ppu.specs.Loads use entry_byte, entry_of, sprite_row
+from Rattle.ppu.specs.Plain use OnBus, PlainPicture
+from Rattle.ppu.specs.Sprites use sprite_pattern_addr
+from Rattle.ppu.specs.Watch use Watches, a12, see, sprite_high, tiles_high
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use Bool, List, bit_and, bit_or, bit_xor, cond, eqb, false, not, refl, true
+from native.Bits use
+    bit_and-bit_or_distrib_right, bit_and-eq-zero, bit_and-le_right, bit_and-two-pow,
+    bit_and-two-pow-sub-one, bit_and-zero, bit_and_assoc, bit_and_comm, bit_and_run, bit_or-lt-two-pow,
+    bit_or-mod-two-pow, mul-two-pow-bit_or, test_bit, test_bit_def
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- A12 as a digit ----
+
+shown : (b : Bool) → not (eqb (cond b 4096 0) 0) ≡ b
+shown true = refl
+shown false = refl
+
+a12-digit : (a : ℕ) → a12 a ≡ eqb (a / 4096 % 2) 1
+a12-digit a =
+  ap (λ x. not (eqb x 0)) (bit_and-two-pow 12 a) ∙ shown (test_bit a 12) ∙ test_bit_def a 12
+
+a12-same : (a b : ℕ) → a / 4096 % 2 ≡ b / 4096 % 2 → a12 a ≡ a12 b
+a12-same a b h = a12-digit a ∙ ap (λ x. eqb x 1) h ∙ sym (a12-digit b)
+
+-- An address on the bus has fourteen bits.
+pub a12_on_bus : (a : ℕ) → a12 (bit_and a 16383) ≡ a12 a
+a12_on_bus a =
+  let e : bit_and a 16383 ≡ a % 16384 = bit_and-two-pow-sub-one 14 a in
+  a12-same (bit_and a 16383) a (omega (e))
+
+-- The lower half of the address comes from the latch.
+-- https://www.nesdev.org/wiki/PPU_pinout
+pub a12_latched :
+  (a low : ℕ) → low < 256 → a12 (bit_and (bit_or (bit_and a 16128) low) 16383) ≡ a12 a
+a12_latched a low h =
+  let at = bit_or (bit_and a 16128) low in
+  let high : bit_and a 16128 ≡ a % 16384 / 256 * 256 = omega (bit_and_run a 16128, bit_and-zero a) in
+  let sum : at ≡ a % 16384 / 256 * 256 + low =
+    ap (λ x. bit_or x low) high ∙ mul-two-pow-bit_or 8 (a % 16384 / 256) low h in
+  a12_on_bus at ∙ a12-same at a (omega (sum, h))
+
+pub latched_small : (a low : ℕ) → low < 256 → bit_or (bit_and a 16128) low < 16384
+latched_small a low h =
+  let high : bit_and a 16128 < 16384 = omega (bit_and-le_right a 16128) in
+  bit_or-lt-two-pow 14 (bit_and a 16128) low high (omega (h))
+
+-- ---- Names and attributes ----
+
+masked : (x m : ℕ) → bit_and m 4096 ≡ 0 → bit_and (bit_and x m) 4096 ≡ 0
+masked x m h = bit_and_assoc x m 4096 ∙ ap (bit_and x) h ∙ bit_and-zero x
+
+joined :
+  (a b x y : ℕ) → bit_and a 4096 ≡ x → bit_and b 4096 ≡ y → bit_and (bit_or a b) 4096 ≡ bit_or x y
+joined a b x y ha hb = bit_and-bit_or_distrib_right a b 4096 ∙ (λ i. bit_or (ha i) (hb i))
+
+pub a12_name : (v : ℕ) → a12 (nt_addr v) ≡ false
+a12_name v = ap (λ x. not (eqb x 0)) (joined 8192 (bit_and v 4095) 0 0 refl (masked v 4095 refl))
+
+pub a12_attributes : (v : ℕ) → a12 (at_addr v) ≡ false
+a12_attributes v =
+  let table = bit_and v 3072 in
+  let row = bit_and (v / 16) 56 in
+  let column = bit_and (v / 4) 7 in
+  let e1 : bit_and (bit_or 9152 table) 4096 ≡ 0 = joined 9152 table 0 0 refl (masked v 3072 refl) in
+  let e2 : bit_and (bit_or (bit_or 9152 table) row) 4096 ≡ 0 =
+    joined (bit_or 9152 table) row 0 0 e1 (masked (v / 16) 56 refl) in
+  let e3 : bit_and (at_addr v) 4096 ≡ 0 =
+    joined (bit_or (bit_or 9152 table) row) column 0 0 e2 (masked (v / 4) 7 refl) in
+  ap (λ x. not (eqb x 0)) e3
+
+-- ---- Patterns ----
+
+below : (a : ℕ) → a < 4096 → bit_and a 4096 ≡ 0
+below a h = bit_and_comm a 4096 ∙ bit_and-eq-zero 12 4096 a refl h
+
+half : (b : Bool) → bit_and (cond b 4096 0) 4096 ≡ cond b 4096 0
+half true = refl
+half false = refl
+
+halves : (b : Bool) → not (eqb (bit_or (bit_or (cond b 4096 0) 0) 0) 0) ≡ b
+halves true = refl
+halves false = refl
+
+-- A byte of tile `name` in the half `high`, with the row `x`.
+in-half :
+  (high : Bool) (name x : ℕ) → name < 256 →
+  a12 (bit_or (bit_or (cond high 4096 0) ((name * 16) % 65536)) (bit_and x 7)) ≡ high
+in-half high name x h =
+  let table = cond high 4096 0 in
+  let tile = (name * 16) % 65536 in
+  let small : tile < 4096 = omega (h) in
+  let e1 : bit_and (bit_or table tile) 4096 ≡ bit_or table 0 =
+    joined table tile table 0 (half high) (below tile small) in
+  let e2 : bit_and (bit_or (bit_or table tile) (bit_and x 7)) 4096 ≡ bit_or (bit_or table 0) 0 =
+    joined (bit_or table tile) (bit_and x 7) (bit_or table 0) 0 e1 (masked x 7 refl) in
+  ap (λ a. not (eqb a 0)) e2 ∙ halves high
+
+sixteens : (a b : ℕ) → a % 16 ≡ 0 → b % 16 ≡ 0 → bit_or a b % 16 ≡ 0
+sixteens a b ha hb = bit_or-mod-two-pow 4 a b ∙ (λ i. bit_or (ha i) (hb i))
+
+table-sixteens : (b : Bool) → cond b 4096 0 % 16 ≡ 0
+table-sixteens true = refl
+table-sixteens false = refl
+
+-- The low bytes of a tile's rows come first, and the high ones eight places after them.
+-- https://www.nesdev.org/wiki/PPU_pattern_tables#Addressing
+in-row : (a x : ℕ) → a % 16 ≡ 0 → bit_or a (bit_and x 7) % 16 < 8
+in-row a x h =
+  let y = bit_and x 7 in
+  let small : y ≤ 7 = bit_and-le_right x 7 in
+  let whole : a ≡ a / 16 * 16 = omega (h) in
+  let sum : bit_or a y ≡ a / 16 * 16 + y =
+    ap (λ k. bit_or k y) whole ∙ mul-two-pow-bit_or 4 (a / 16) y (omega (small)) in
+  omega (sum, small)
+
+pub a12_tile : (ppu : Ppu) (name : ℕ) → name < 256 → a12 (tile_addr ppu name) ≡ tiles_high ppu
+a12_tile ppu name h = in-half (tiles_high ppu) name (ppu.v / 4096) h
+
+pub a12_tile_high : (ppu : Ppu) (name : ℕ) → name < 256 → a12 (tile_addr_high ppu name) ≡ tiles_high ppu
+a12_tile_high ppu name h =
+  let table = cond (tiles_high ppu) 4096 0 in
+  let tile = (name * 16) % 65536 in
+  let a = tile_addr ppu name in
+  let row : a % 16 < 8 =
+    in-row (bit_or table tile) (ppu.v / 4096) (sixteens table tile (table-sixteens (tiles_high ppu)) omega) in
+  a12_on_bus ((a + 8) % 65536) ∙ a12-same ((a + 8) % 65536) a (omega (row)) ∙ a12_tile ppu name h
+
+-- ---- The sprites' patterns ----
+
+pub sprite_in_row : (ctrl row tile attr : ℕ) → sprite_pattern_addr ctrl row tile attr % 16 < 8
+sprite_in_row ctrl row tile attr =
+  let fine = cond (not (eqb (bit_and attr 128) 0)) (bit_xor row 15) row in
+  let bank = (bit_and tile 1 * 4096) % 65536 in
+  let pair = (bit_and tile 254 * 16) % 65536 in
+  let second = (bit_and fine 8 / 8 * 16) % 65536 in
+  let table = not (eqb (bit_and ctrl 8) 0) in
+  let one = (tile * 16) % 65536 in
+  let h1 : bit_or bank pair % 16 ≡ 0 = sixteens bank pair omega omega in
+  let h2 : bit_or (bit_or bank pair) second % 16 ≡ 0 = sixteens (bit_or bank pair) second h1 omega in
+  let h3 : bit_or (cond table 4096 0) one % 16 ≡ 0 =
+    sixteens (cond table 4096 0) one (table-sixteens table) omega in
+  cond_holds (λ a. a % 16 < 8) (not (eqb (bit_and ctrl 32) 0))
+    (bit_or (bit_or (bit_or bank pair) second) (bit_and fine 7))
+    (bit_or (bit_or (cond table 4096 0) one) (bit_and fine 7))
+    (in-row (bit_or (bit_or bank pair) second) fine h2)
+    (in-row (bit_or (cond table 4096 0) one) fine h3)
+
+-- Both bytes of a sprite's row are in the same half.
+pub a12_sprite_high :
+  (ctrl row tile attr : ℕ) →
+  let low = sprite_pattern_addr ctrl row tile attr in
+  a12 (low + 8) ≡ a12 low
+a12_sprite_high ctrl row tile attr =
+  let low = sprite_pattern_addr ctrl row tile attr in
+  a12-same (low + 8) low (omega (sprite_in_row ctrl row tile attr))
+
+-- Sprites of 8 rows all have their patterns in the half that `$2000` picks.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUCTRL
+pub small_sprites :
+  (ppu : Ppu) (i : ℕ) → not (eqb (bit_and ppu.ctrl_out 32) 0) ≡ false → entry_byte ppu i 1 < 256 →
+  sprite_high ppu i ≡ not (eqb (bit_and ppu.ctrl_out 8) 0)
+small_sprites ppu i small h =
+  let k = entry_of ppu i in
+  let row = sprite_row ppu.scanline k.0 in
+  let attr = bit_and k.2 227 in
+  let fine = cond (not (eqb (bit_and attr 128) 0)) (bit_xor row 15) row in
+  let table = not (eqb (bit_and ppu.ctrl_out 8) 0) in
+  let tall =
+    bit_or
+      (bit_or (bit_or ((bit_and k.1 1 * 4096) % 65536) ((bit_and k.1 254 * 16) % 65536))
+        ((bit_and fine 8 / 8 * 16) % 65536))
+      (bit_and fine 7) in
+  let short = bit_or (bit_or (cond table 4096 0) ((k.1 * 16) % 65536)) (bit_and fine 7) in
+  ap a12 (cond_off (not (eqb (bit_and ppu.ctrl_out 32) 0)) tall short small) ∙ in-half table k.1 fine h
+
+-- ---- What the bus shows ----
+
+-- A dot that has to do with `a` shows a board that watches A12 the level of `a`.
+pub bus_level :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (asks : Bool) (a : ℕ) (q : Ppu) (c : Cart) → here c → (asks ≡ false → q.addr_latch < 256) →
+  on_bus asks a q c ≡ see (a12 a) c
+bus_level here own ok asks a q c hc held =
+  let at = bit_and a 16383 in
+  let read = bit_and (latched a q) 16383 in
+  let b1 : at < 16384 = omega (bit_and-le_right a 16383) in
+  let b2 : read < 16384 = omega (bit_and-le_right (latched a q) 16383) in
+  let level : Bool → Cart = λ high. see high c in
+  elim_bool asks
+    (λ e.
+      cond_on asks (cart_ppu_addr c at) (cart_ppu_read_state c read) e
+      ∙ ok.1 c at b1 hc ∙ ap level (a12_on_bus a))
+    (λ e.
+      cond_off asks (cart_ppu_addr c at) (cart_ppu_read_state c read) e
+      ∙ ok.2 c read b2 hc ∙ ap level (a12_latched a q.addr_latch (held e)))
+
+pub bus_here :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (asks : Bool) (a : ℕ) (q : Ppu) (c : Cart) → here c → here (on_bus asks a q c)
+bus_here here plain asks a q c hc =
+  let at = bit_and a 16383 in
+  let read = bit_and (latched a q) 16383 in
+  let b1 : at < 16384 = omega (bit_and-le_right a 16383) in
+  let b2 : read < 16384 = omega (bit_and-le_right (latched a q) 16383) in
+  cond_holds here asks (cart_ppu_addr c at) (cart_ppu_read_state c read) (plain.0 c at b1 hc)
+    (plain.1 c read b2 hc)
+
+-- Two cartridges that answer alike give the dot the same byte.
+pub byte_same :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (asks : Bool) (a : ℕ) (q : Ppu) (c d : Cart) → here c → here d → (asks ≡ false → q.addr_latch < 256) →
+  byte_on_bus asks a q d ≡ byte_on_bus asks a q c
+byte_same here plain asks a q c d hc hd held =
+  let at = latched a q in
+  let x = cart_ppu_read_val c at q.ciram in
+  let y = cart_ppu_read_val d at q.ciram in
+  elim_bool asks
+    (λ e. cond_on asks 0 y e ∙ sym (cond_on asks 0 x e))
+    (λ e.
+      let same : y ≡ x = plain.2 d c at q.ciram (latched_small a q.addr_latch (held e)) hd hc in
+      cond_off asks 0 y e ∙ same ∙ sym (cond_off asks 0 x e))
+
+-- That a cartridge in one of the states `here` answers with bytes, beside the console's RAM `ciram`.
+abbrev pub Answers : (Cart → Type 0) → List ℕ → Type 0
+Answers here ciram = (c : Cart) (a : ℕ) → here c → a < 16384 → cart_ppu_read_val c a ciram < 256
+
+pub byte_small :
+  (here : Cart → Type 0) (ciram : List ℕ) → Answers here ciram →
+  (asks : Bool) (a : ℕ) (q : Ppu) (c : Cart) → here c → q.ciram ≡ ciram →
+  (asks ≡ false → q.addr_latch < 256) → byte_on_bus asks a q c < 256
+byte_small here ciram answers asks a q c hc ram held =
+  let at = latched a q in
+  let x = cart_ppu_read_val c at q.ciram in
+  let Small : ℕ → Type 0 = λ b. b < 256 in
+  let none : 0 < 256 = omega in
+  elim_bool asks
+    (λ e. subst Small (sym (cond_on asks 0 x e)) none)
+    (λ e.
+      let one : x < 256 =
+        subst (λ (l : List ℕ). cart_ppu_read_val c at l < 256) (sym ram)
+          (answers c at hc (latched_small a q.addr_latch (held e))) in
+      subst Small (sym (cond_off asks 0 x e)) one)

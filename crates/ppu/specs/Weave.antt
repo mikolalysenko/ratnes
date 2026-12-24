@@ -1,0 +1,374 @@
+-- The dots of a line that renders, where the cartridge makes steps of its own in between (`Woven`) and
+-- takes notice of nothing on the bus but A12 (`Watch`). A dot reaches the cartridge through one address at
+-- most, which it shows or reads (`Speaks`). So the chip and the screen come out as they do without those
+-- steps, and the cartridge gets A12 dot by dot (`weave`). Here are that lemma and the dots in which the
+-- background fetches: those of the picture (`seen_fetches`), of the line before it (`unseen_fetches`),
+-- and the two columns at a line's end (`ahead_fetches`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use at_addr, nt_addr
+from Rattle.ppu.specs.Choice use and_false, below_eight, cond_off, eqb_no, leb_no
+from Rattle.ppu.specs.Columns use
+    byte_on_bus, fetch_after, fetch_on_bus, fetch_place, on_bus, tile_addr, tile_addr_high
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add
+from Rattle.ppu.specs.Ends use skips_last
+from Rattle.ppu.specs.Levels use
+    Answers, a12_attributes, a12_name, a12_tile, a12_tile_high, bus_here, bus_level, byte_same, byte_small
+from Rattle.ppu.specs.Many use ppu_dot, settled
+from Rattle.ppu.specs.Sprites use spr_pre_render_step
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.specs.Units use
+    Fetches, ahead_dot, chip, chip_settled, fetch_dot, judge_dot, paint_dot, peek_step, picture_dot,
+    settled_is_chip, sprite_dot, unseen_dot, window_of
+from Rattle.ppu.specs.Watch use
+    Watches, a12, dot_levels, dot_levels_add, line_level, see, see_stays, tiles_high
+from Rattle.ppu.specs.Woven use woven_dot, woven_dot_add
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, List, bit_and, eqb, false, leb, not, refl, true, ◌&&◌
+from native.Bits use bit_and-le_right, bit_and-two-pow-sub-one
+from std.Bool use true≢false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Many dots ----
+
+-- `n` dots from dot `x` of a line on, with a step of the cartridge before each. They leave the chip and the
+-- screen as the dots alone do beside the cartridge `c`, and `d` gets A12 at `level`.
+abbrev pub Weaves :
+  (Cart → Type 0) → (ℕ → Cart → Cart) → (ℕ → Bool) → ℕ → ℕ → Ppu → Cart → Cart → Video → Type 0
+Weaves here own level x n p c d vid =
+  let r = iter_dot n p c vid in
+  let e = dot_levels own level x n d in
+  (woven_dot (λ k. own (x + k)) n p d vid ≡ (r.0, e, r.2)) × here r.1 × here e
+
+-- `m` such dots and then `n` more.
+pub weaves_on :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) (level : ℕ → Bool) (x m n : ℕ)
+  (p : Ppu) (c d : Cart) (vid : Video) →
+  Weaves here own level x m p c d vid →
+  (let r = iter_dot m p c vid in
+   Weaves here own level (x + m) n r.0 r.1 (dot_levels own level x m d) r.2) →
+  Weaves here own level x (m + n) p c d vid
+weaves_on here own level x m n p c d vid a b =
+  let steps : ℕ → Cart → Cart = λ k. own (x + k) in
+  let r = iter_dot m p c vid in
+  let e = dot_levels own level x m d in
+  let s = iter_dot n r.0 r.1 r.2 in
+  let f = dot_levels own level (x + m) n e in
+  let place : (k : ℕ) → x + (m + k) ≡ x + m + k = λ k. omega in
+  let dots : iter_dot (m + n) p c vid ≡ s = iter_dot_add m n p c vid in
+  let levels : dot_levels own level x (m + n) d ≡ f = dot_levels_add own level x m n d in
+  (woven_dot_add steps m n p d vid
+   ∙ ap (λ (y : Ppu × Cart × Video). woven_dot (λ k. steps (m + k)) n y.0 y.1 y.2) a.0
+   ∙ (λ i. woven_dot (λ k. own (place k i)) n r.0 e r.2)
+   ∙ b.0
+   ∙ (λ i. ((sym dots i).0, sym levels i, (sym dots i).2)),
+   subst here (λ i. (sym dots i).1) b.1,
+   subst here (sym levels) b.2)
+
+-- What dot `d` has to do with the cartridge: it shows the address `a` (`asks`) or reads there, and the chip
+-- after it depends on no more than the byte that it reads. A12 of `a` is at `level`, and `inv` goes on.
+abbrev pub Speaks : (ℕ → Ppu → Type 0) → (ℕ → Bool) → List ℕ → ℕ → Ppu → Video → Type 0
+Speaks inv level ciram d q vid =
+  (asks : Bool) × (a : ℕ) × (after : ℕ → Ppu) × (out : Video)
+  × ((c : Cart) → ppu_dot q c vid ≡ (after (byte_on_bus asks a q c), on_bus asks a q c, out))
+  × (asks ≡ false → q.addr_latch < 256)
+  × (a12 a ≡ level d)
+  × (q.ciram ≡ ciram)
+  × ((byte : ℕ) → byte < 256 → inv (suc d) (after byte))
+
+-- Where every dot is such a one, the cartridge's own steps change nothing else.
+pub weave :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (level : ℕ → Bool) (inv : ℕ → Ppu → Type 0) (ciram : List ℕ) → Answers here ciram →
+  (n x : ℕ) →
+  ((d : ℕ) (q : Ppu) (vid : Video) → x ≤ d → d < x + n → inv d q → Speaks inv level ciram d q vid) →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d → inv x p →
+  Weaves here own level x n p c d vid × inv (x + n) (iter_dot n p c vid).0
+unfolding iter_dot woven_dot dot_levels
+weave here own ok level inv ciram answers zero x dots p c d vid hc hd hp =
+  let there : x ≡ x + zero = omega in
+  ((refl, hc, hd), subst (λ k. inv k p) there hp)
+weave here own ok level inv ciram answers (suc n) x dots p c d vid hc hd hp =
+  let now = dots x p vid omega omega hp in
+  let asks = now.0 in
+  let a = now.1 in
+  let after = now.2 in
+  let out = now.3 in
+  let held = now.5 in
+  let d0 = own x d in
+  let h0 : here d0 = ok.3 d x hd in
+  let byte = byte_on_bus asks a p c in
+  let q = after byte in
+  let c1 = on_bus asks a p c in
+  let d1 = see (level x) d0 in
+  let one : ppu_dot p c vid ≡ (q, c1, out) = now.4 c in
+  let bytes : byte_on_bus asks a p d0 ≡ byte = byte_same here ok.0 asks a p c d0 hc h0 held in
+  let sees : on_bus asks a p d0 ≡ d1 =
+    bus_level here own ok asks a p d0 h0 held ∙ ap (λ high. see high d0) now.6 in
+  let other : ppu_dot p d0 vid ≡ (q, d1, out) = now.4 d0 ∙ (λ i. (after (bytes i), sees i, out)) in
+  let h1 : here c1 = bus_here here ok.0 asks a p c hc in
+  let h2 : here d1 = see_stays here own ok (level x) d0 h0 in
+  let hq : inv (suc x) q = now.8 byte (byte_small here ciram answers asks a p c hc now.7 held) in
+  let rest =
+    weave here own ok level inv ciram answers n (suc x)
+      (λ k y v l1 l2 h. dots k y v (omega (l1)) (omega (l2)) h) q c1 d1 out h1 h2 hq in
+  let r = iter_dot n q c1 out in
+  let e = dot_levels own level (suc x) n d1 in
+  let here_now : x + 0 ≡ x = omega in
+  let place : (k : ℕ) → x + suc k ≡ suc x + k = λ k. omega in
+  let count : suc x + n ≡ x + suc n = omega in
+  let plain : iter_dot (suc n) p c vid ≡ r =
+    ap (λ (y : Ppu × Cart × Video). iter_dot n y.0 y.1 y.2) one in
+  let woven : woven_dot (λ k. own (x + k)) (suc n) p d vid ≡ (r.0, e, r.2) =
+    (λ i. let y = ppu_dot p (own (here_now i) d) vid in woven_dot (λ k. own (place k i)) n y.0 y.1 y.2)
+    ∙ ap (λ (y : Ppu × Cart × Video). woven_dot (λ k. own (suc x + k)) n y.0 y.1 y.2) other
+    ∙ rest.0.0 in
+  let left_at : inv (suc x + n) (iter_dot (suc n) p c vid).0 =
+    subst (λ (y : Ppu × Cart × Video). inv (suc x + n) y.0) (sym plain) rest.1 in
+  ((woven ∙ (λ i. ((sym plain i).0, e, (sym plain i).2)),
+    subst here (λ i. (sym plain i).1) rest.0.1,
+    rest.0.2),
+   subst (λ k. inv k (iter_dot (suc n) p c vid).0) count left_at)
+
+-- ---- A chip in a line ----
+
+-- That `q` is at dot `d` of the line of `p`, with rendering on and nothing under way.
+abbrev pub InLine : Ppu → ℕ → Ppu → Type 0
+InLine p d q =
+  (settled q ≡ true) × (q.rendering_active ≡ true) × (q.dot ≡ d) × (q.scanline ≡ p.scanline)
+  × (q.region ≡ p.region) × (q.ctrl_out ≡ p.ctrl_out) × (q.ciram ≡ p.ciram)
+  × (skips_last q ≡ skips_last p)
+
+pub in_line :
+  (p q : Ppu) (d : ℕ) → InLine p d q → (e f s : Ppu) → InLine p (suc d) (chip q (d + 1) e f s)
+in_line p q d h e f s =
+  let next_dot : d + 1 ≡ suc d = omega in
+  (chip_settled q (d + 1) e f s, refl, next_dot, h.3, h.4, h.5, h.6, h.7)
+
+-- Its line fetches as that of `p` does.
+pub fetches_in_line : (p q : Ppu) (d : ℕ) → InLine p d q → Fetches p → Fetches q
+fetches_in_line p q d h hl =
+  elim hl
+  [ inl seen ↦ inl (omega (h.3, seen))
+  | inr before ↦ inr (h.3 ∙ before ∙ ap (λ r. (region_timing r).pre_render_line) (sym h.4))
+  ]
+
+-- ---- The background's dots ----
+
+-- What the dot at the place `step` of a column needs: the lower half of an address in the latch, and the
+-- name of a tile where the pattern is fetched.
+abbrev Holds : ℕ → Ppu → Type 0
+Holds step q =
+  (eqb step 1 ≡ false → q.addr_latch < 256)
+  × (eqb step 1 ≡ false → eqb step 2 ≡ false → q.bg.latch_nt < 256)
+
+-- The chip `q` at dot `d`, in which the background fetches. The first dot of a line may not start the
+-- sprites' counters.
+abbrev pub Fetching : Ppu → ℕ → Ppu → Type 0
+Fetching p d q =
+  InLine p d q
+  × (eqb (bit_and d 7) 1 ≡ false → q.addr_latch < 256)
+  × (eqb (bit_and d 7) 1 ≡ false → eqb (bit_and d 7) 2 ≡ false → q.bg.latch_nt < 256)
+  × ((eqb d 1 && q.spr.counting_reset_pending) ≡ false)
+
+pub fetching_from :
+  (p : Ppu) (x : ℕ) → settled p ≡ true → p.rendering_active ≡ true → p.dot ≡ x →
+  p.addr_latch < 256 → p.bg.latch_nt < 256 → (eqb x 1 && p.spr.counting_reset_pending) ≡ false →
+  Fetching p x p
+fetching_from p x hs on hd h1 h2 quiet =
+  ((hs, on, hd, refl, refl, refl, refl, refl), (λ _. h1), (λ _ _. h2), quiet)
+
+latch-small : (a : ℕ) → bit_and (bit_and a 16383) 255 < 256
+latch-small a = omega (bit_and-le_right (bit_and a 16383) 255)
+
+-- A dot that shows an address fills the latch, and the second one of a column brings the name.
+kept :
+  (step : ℕ) → step < 8 → (x : Ppu) (dot byte : ℕ) → Holds step x → byte < 256 →
+  let f = fetch_after step x dot byte in
+  (f.addr_latch < 256) × (eqb step 1 ≡ false → f.bg.latch_nt < 256)
+kept =
+  below_eight
+    (λ step.
+      (x : Ppu) (dot byte : ℕ) → Holds step x → byte < 256 →
+      let f = fetch_after step x dot byte in
+      (f.addr_latch < 256) × (eqb step 1 ≡ false → f.bg.latch_nt < 256))
+    (λ _ _ _ h _. (h.0 refl, λ _. h.1 refl refl))
+    (λ x _ _ _ _. (latch-small (nt_addr x.v), λ e. absurd (true≢false e)))
+    (λ _ _ _ h small. (h.0 refl, λ _. small))
+    (λ x _ _ h _. (latch-small (at_addr x.v), λ _. h.1 refl refl))
+    (λ _ _ _ h _. (h.0 refl, λ _. h.1 refl refl))
+    (λ x _ _ h _. (latch-small (tile_addr x x.bg.latch_nt), λ _. h.1 refl refl))
+    (λ _ _ _ h _. (h.0 refl, λ _. h.1 refl refl))
+    (λ x _ _ h _. (latch-small (tile_addr_high x x.bg.latch_nt), λ _. h.1 refl refl))
+
+-- The first dot of a column reads nothing.
+reads-late : (step : ℕ) → step < 8 → eqb (bit_and step 1) 1 ≡ false → eqb step 1 ≡ false
+reads-late =
+  below_eight (λ step. eqb (bit_and step 1) 1 ≡ false → eqb step 1 ≡ false)
+    (λ _. refl) (λ e. absurd (true≢false e)) (λ _. refl) (λ _. refl)
+    (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl)
+
+after-first : (step : ℕ) → step < 8 → eqb ((step + 1) % 8) 2 ≡ false → eqb step 1 ≡ false
+after-first =
+  below_eight (λ step. eqb ((step + 1) % 8) 2 ≡ false → eqb step 1 ≡ false)
+    (λ _. refl) (λ e. absurd (true≢false e)) (λ _. refl) (λ _. refl)
+    (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl)
+
+next-place : (d : ℕ) → bit_and (suc d) 7 ≡ (bit_and d 7 + 1) % 8
+next-place d =
+  let a : bit_and d 7 ≡ d % 8 = bit_and-two-pow-sub-one 3 d in
+  let b : bit_and (suc d) 7 ≡ suc d % 8 = bit_and-two-pow-sub-one 3 (suc d) in
+  omega (a, b)
+
+-- A12 in each dot of a column: the names and attributes are fetched first.
+place-level :
+  (step : ℕ) → step < 8 → (x : Ppu) →
+  (eqb step 1 ≡ false → eqb step 2 ≡ false → x.bg.latch_nt < 256) →
+  a12 (fetch_place step x) ≡ (leb 4 ((step + 7) % 8) && tiles_high x)
+place-level =
+  below_eight
+    (λ step.
+      (x : Ppu) → (eqb step 1 ≡ false → eqb step 2 ≡ false → x.bg.latch_nt < 256) →
+      a12 (fetch_place step x) ≡ (leb 4 ((step + 7) % 8) && tiles_high x))
+    (λ x h. a12_tile_high x x.bg.latch_nt (h refl refl))
+    (λ x _. a12_name x.v)
+    (λ x _. a12_name x.v)
+    (λ x _. a12_attributes x.v)
+    (λ x _. a12_attributes x.v)
+    (λ x h. a12_tile x x.bg.latch_nt (h refl refl))
+    (λ x h. a12_tile x x.bg.latch_nt (h refl refl))
+    (λ x h. a12_tile_high x x.bg.latch_nt (h refl refl))
+
+fetch-level :
+  (tiles : Bool) (sprites : ℕ → Bool) (d : ℕ) → 1 ≤ d → (d < 257) ⊎ (320 < d) →
+  (leb 4 ((bit_and d 7 + 7) % 8) && tiles) ≡ line_level tiles sprites d
+fetch-level tiles sprites d h1 part =
+  let in_loads = leb 257 d && leb d 320 in
+  let mine = sprites ((d - 257) / 8) in
+  let e1 : bit_and d 7 ≡ d % 8 = bit_and-two-pow-sub-one 3 d in
+  let e2 : (bit_and d 7 + 7) % 8 ≡ (d - 1) % 8 = omega (e1, h1) in
+  let out : in_loads ≡ false =
+    elim part
+    [ inl before ↦ λ i. leb_no 257 d (omega (before)) i && leb d 320
+    | inr after ↦ (λ i. leb 257 d && leb_no d 320 after i) ∙ and_false (leb 257 d)
+    ] in
+  λ i. leb 4 (e2 i) && sym (cond_off in_loads mine tiles out) i
+
+-- A dot in which the background fetches: of the chip, only what the background does depends on the
+-- cartridge.
+abbrev Feeds : Ppu → ℕ → Video → Type 0
+Feeds q d vid =
+  (e s : Ppu) × (out : Video)
+  × ((c : Cart) →
+      let r = fetch_dot (chip q q.dot q q q) d c in
+      ppu_dot (chip q d q q q) c vid ≡ (chip q (d + 1) e r.0 s, r.1, out))
+
+fetch-speaks :
+  (p : Ppu) (sprites : ℕ → Bool) (d : ℕ) (q : Ppu) (vid : Video) → 1 ≤ d → (d < 257) ⊎ (320 < d) →
+  Feeds q d vid → Fetching p d q →
+  Speaks (Fetching p) (line_level (tiles_high p) sprites) p.ciram d q vid
+fetch-speaks p sprites d q vid h1 part feeds h =
+  let line = h.0 in
+  let step = bit_and d 7 in
+  let few : step < 8 = omega (bit_and-le_right d 7) in
+  let x = chip q q.dot q q q in
+  let asks = eqb (bit_and step 1) 1 in
+  let a = fetch_place step x in
+  let e = feeds.0 in
+  let s = feeds.1 in
+  let out = feeds.2 in
+  let after : ℕ → Ppu = λ byte. chip q (d + 1) e (fetch_after step x d byte) s in
+  let start : q ≡ chip q d q q q = settled_is_chip q line.0 line.1 ∙ (λ i. chip q (line.2 i) q q q) in
+  let dot : (c : Cart) → ppu_dot q c vid ≡ (after (byte_on_bus asks a q c), on_bus asks a q c, out) =
+    λ c.
+      ap (λ y. ppu_dot y c vid) start
+      ∙ feeds.3 c
+      ∙ ap (λ (r : Ppu × Cart). (chip q (d + 1) e r.0 s, r.1, out)) (fetch_on_bus q q d c) in
+  let held : asks ≡ false → q.addr_latch < 256 = λ e1. h.1 (reads-late step few e1) in
+  let level : a12 a ≡ line_level (tiles_high p) sprites d =
+    place-level step few x h.2
+    ∙ ap (λ ctrl. leb 4 ((step + 7) % 8) && not (eqb (bit_and ctrl 16) 0)) line.5
+    ∙ fetch-level (tiles_high p) sprites d h1 part in
+  let more : (byte : ℕ) → byte < 256 → Fetching p (suc d) (after byte) =
+    λ byte small.
+      let f = kept step few x d byte (h.1, h.2) small in
+      let not_first : eqb (suc d) 1 ≡ false = eqb_no (suc d) 1 (λ e1. omega (e1, h1)) in
+      (in_line p q d line e (fetch_after step x d byte) s,
+       (λ _. f.0),
+       (λ _ e2. f.1 (after-first step few (ap (λ k. eqb k 2) (sym (next-place d)) ∙ e2))),
+       (λ i. not_first i && (after byte).spr.counting_reset_pending)) in
+  (asks, a, after, out, dot, held, level, line.6, more)
+
+-- ---- Its three kinds ----
+
+seen-feeds :
+  (q : Ppu) (d : ℕ) (vid : Video) → q.scanline < 240 → 1 ≤ d → d < 257 →
+  (eqb d 1 && q.spr.counting_reset_pending) ≡ false → Feeds q d vid
+seen-feeds q d vid hl h1 h2 quiet =
+  let x = chip q q.dot q q q in
+  let w = paint_dot (window_of q) x d vid in
+  (judge_dot x d, w.0, w.1, (λ c. picture_dot q q q q d c vid hl h1 (omega (h2)) quiet))
+
+-- `n` dots of a line of the picture from dot `x` on, up to dot 256.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+pub seen_fetches :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sprites : ℕ → Bool) (n x : ℕ) (p : Ppu) (c d : Cart) (vid : Video) →
+  here c → here d → Answers here p.ciram → p.scanline < 240 → 1 ≤ x → x + n ≤ 257 → Fetching p x p →
+  Weaves here own (line_level (tiles_high p) sprites) x n p c d vid
+    × Fetching p (x + n) (iter_dot n p c vid).0
+seen_fetches here own ok sprites n x p c d vid hc hd answers hl h1 h2 hp =
+  weave here own ok (line_level (tiles_high p) sprites) (Fetching p) p.ciram answers n x
+    (λ k q v l1 l2 h.
+      let line : q.scanline < 240 = omega (h.0.3, hl) in
+      let low : 1 ≤ k = omega (h1, l1) in
+      let high : k < 257 = omega (h2, l2) in
+      fetch-speaks p sprites k q v low (inl high) (seen-feeds q k v line low high h.3) h)
+    p c d vid hc hd hp
+
+-- And of the line before the picture, from dot 2 on.
+-- https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+pub unseen_fetches :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sprites : ℕ → Bool) (n x : ℕ) (p : Ppu) (c d : Cart) (vid : Video) →
+  here c → here d → Answers here p.ciram → p.scanline ≡ (region_timing p.region).pre_render_line →
+  2 ≤ x → x + n ≤ 257 → Fetching p x p →
+  Weaves here own (line_level (tiles_high p) sprites) x n p c d vid
+    × Fetching p (x + n) (iter_dot n p c vid).0
+unseen_fetches here own ok sprites n x p c d vid hc hd answers hl h1 h2 hp =
+  weave here own ok (line_level (tiles_high p) sprites) (Fetching p) p.ciram answers n x
+    (λ k q v l1 l2 h.
+      let line : q.scanline ≡ (region_timing q.region).pre_render_line =
+        h.0.3 ∙ hl ∙ ap (λ r. (region_timing r).pre_render_line) (sym h.0.4) in
+      let low : 2 ≤ k = omega (h1, l1) in
+      let high : k < 257 = omega (h2, l2) in
+      let y = chip q q.dot q q q in
+      let feeds : Feeds q k v =
+        (sprite_dot spr_pre_render_step y k, q, v, (λ e. unseen_dot q line k low high q q q e v)) in
+      fetch-speaks p sprites k q v (omega (low)) (inl high) feeds h)
+    p c d vid hc hd hp
+
+-- The first two columns of the next line, at the end of a line of either kind.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_321-336
+pub ahead_fetches :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sprites : ℕ → Bool) (n x : ℕ) (p q : Ppu) (c d : Cart) (vid : Video) →
+  here c → here d → Answers here p.ciram → Fetches p → 321 ≤ x → x + n ≤ 337 → Fetching p x q →
+  Weaves here own (line_level (tiles_high p) sprites) x n q c d vid
+    × Fetching p (x + n) (iter_dot n q c vid).0
+ahead_fetches here own ok sprites n x p q0 c d vid hc hd answers hl h1 h2 hq =
+  weave here own ok (line_level (tiles_high p) sprites) (Fetching p) p.ciram answers n x
+    (λ k q v l1 l2 h.
+      let line : Fetches q = fetches_in_line p q k h.0 hl in
+      let low : 321 ≤ k = omega (h1, l1) in
+      let high : k < 337 = omega (h2, l2) in
+      let y = chip q q.dot q q q in
+      let feeds : Feeds q k v =
+        (sprite_dot peek_step y k, q, v, (λ e. ahead_dot q line k low high q q q e v)) in
+      fetch-speaks p sprites k q v (omega (low)) (inr (omega (low))) feeds h)
+    q0 c d vid hc hd hq
