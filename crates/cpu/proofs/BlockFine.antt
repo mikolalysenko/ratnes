@@ -1,0 +1,235 @@
+-- What a run of cycles did, read back from its success, and what it keeps: every
+-- register within its width, and no read of the status register after its value
+-- may have changed.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌≡◌
+from Rattle.cpu.types use block-Regs as Regs
+from Rattle.cpu.specs.Block use Env, calm, read, status, takes
+from Rattle.cpu.specs.BlockStage use
+    Fine, Stage, Went,
+    act, advance, after_read, after_write, arrives, core_of, go, goes, mode_of, op_of, rest,
+    seat_of, stage
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuIntKind, IKReset, PhExec, PhFetch, core_pins, is_official_exec, is_official_opcode
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use decode_official, mode_tag, op_tag
+from Rattle.cpu.specs.Range use
+    CoreByteValid, core_clock_official_valid, mode_tag_le_34, op_tag_le_75
+from Rattle.cpu.crate.proofs.BlockBits use fst_true, snd_true
+
+-- ---------------------------------------------------------------------------
+-- What a cycle did
+-- ---------------------------------------------------------------------------
+
+abbrev pub DidRead : Env → ℕ → Stage → Stage → Type 0
+DidRead env t s s1 =
+    (a : ℕ) × (d : ℕ)
+    × (core_pins s.core ≡ Read a)
+    × (read env t s.ram s.wram a ≡ some d)
+    × (goes env s.core d ≡ true)
+    × (s1 ≡ after_read env t s a d)
+
+abbrev pub DidWrite : Env → ℕ → Stage → Stage → Type 0
+DidWrite env t s s1 =
+    (a : ℕ) × (d : ℕ)
+    × (core_pins s.core ≡ Write a d)
+    × (takes env.map s.wram a ≡ true)
+    × (goes env s.core d ≡ true)
+    × (s1 ≡ after_write env s a d)
+
+if_some : (b : Bool) (x y : Stage)
+    → cond b (some x) none ≡ some y → (b ≡ true) × (y ≡ x)
+if_some true x y h = (refl, sym (some-injective x y h))
+if_some false x y h = absurd (none-ne-some y h)
+
+read_did : (env : Env) (t : ℕ) (s s1 : Stage) (a : ℕ) (o : Option ℕ)
+    → core_pins s.core ≡ Read a
+    → read env t s.ram s.wram a ≡ o
+    → elim o [
+        | some d ↦ cond (goes env s.core d) (some (after_read env t s a d)) none
+        | none ↦ none
+      ] ≡ some s1
+    → DidRead env t s s1
+read_did env t s s1 a (some d) hp hr h =
+    let k = if_some (goes env s.core d) (after_read env t s a d) s1 h in
+    (a, d, hp, hr, k.0, k.1)
+read_did env t s s1 a none hp hr h = absurd (none-ne-some s1 h)
+
+act_did : (env : Env) (t : ℕ) (s s1 : Stage) (b : BusOp)
+    → core_pins s.core ≡ b
+    → act env t s b ≡ some s1
+    → DidRead env t s s1 ⊎ DidWrite env t s s1
+unfolding act
+act_did env t s s1 (Read a) hp h =
+    inl (read_did env t s s1 a (read env t s.ram s.wram a) hp refl h)
+act_did env t s s1 (Write a d) hp h =
+    let k = if_some (takes env.map s.wram a && goes env s.core d) (after_write env s a d) s1 h in
+    inr (a, d, hp,
+         fst_true (takes env.map s.wram a) (goes env s.core d) k.0,
+         snd_true (takes env.map s.wram a) (goes env s.core d) k.0,
+         k.1)
+
+pub advance_did : (env : Env) (t : ℕ) (s s1 : Stage)
+    → advance env t s ≡ some s1
+    → DidRead env t s s1 ⊎ DidWrite env t s s1
+unfolding advance
+advance_did env t s s1 h = act_did env t s s1 (core_pins s.core) refl h
+
+last_of : (env : Env) (t : ℕ) (o : Option Stage) (s1 : Stage)
+    → elim o [ | some s ↦ advance env t s | none ↦ none ] ≡ some s1
+    → (m : Stage) × (o ≡ some m) × (advance env t m ≡ some s1)
+last_of env t (some m) s1 h = (m, refl, h)
+last_of env t none s1 h = absurd (none-ne-some s1 h)
+
+-- The last of a number of cycles.
+pub go_last : (env : Env) (t n : ℕ) (s s1 : Stage)
+    → go env t (suc n) s ≡ some s1
+    → (m : Stage) × (go env t n s ≡ some m) × (advance env (t + n) m ≡ some s1)
+unfolding go
+go_last env t n s s1 h = last_of env (t + n) (go env t n s) s1 h
+
+-- None at all.
+pub go_none : (env : Env) (t : ℕ) (s s1 : Stage) → go env t 0 s ≡ some s1 → s ≡ s1
+unfolding go
+go_none env t s s1 h = some-injective s s1 h
+
+-- ---------------------------------------------------------------------------
+-- Every register within its width
+-- ---------------------------------------------------------------------------
+
+pub goes_byte : (env : Env) (c : Core) (d : ℕ) → goes env c d ≡ true → d < 256
+unfolding goes
+goes_byte env c d h =
+    (ltb-eq-true_iff d 256).0
+      (fst_true (ltb d 256)
+        (calm env.map.irq c.p && elim c.phase [
+          | PhFetch ↦ is_official_opcode d
+          | PhExec ↦ is_official_exec c.mode c.op
+          | _ ↦ false
+        ]) h)
+
+advance_valid : (env : Env) (t : ℕ) (s s1 : Stage)
+    → CoreByteValid s.core
+    → advance env t s ≡ some s1
+    → CoreByteValid s1.core
+advance_valid env t s s1 hv h =
+    elim (advance_did env t s s1 h) [
+      | inl (a, d, _, _, hg, e) ↦
+          subst (λ (x : Stage). CoreByteValid x.core) (sym e)
+            (core_clock_official_valid s.core d hv (goes_byte env s.core d hg))
+      | inr (a, d, _, _, hg, e) ↦
+          subst (λ (x : Stage). CoreByteValid x.core) (sym e)
+            (core_clock_official_valid s.core d hv (goes_byte env s.core d hg))
+    ]
+
+pub go_valid : (env : Env) (t n : ℕ) (s s1 : Stage)
+    → CoreByteValid s.core
+    → go env t n s ≡ some s1
+    → CoreByteValid s1.core
+go_valid env t zero s s1 hv h = subst (λ (x : Stage). CoreByteValid x.core) (go_none env t s s1 h) hv
+go_valid env t (suc n) s s1 hv h =
+    let (m, h1, h2) = go_last env t n s s1 h in
+    advance_valid env (t + n) m s1 (go_valid env t n s m hv h1) h2
+
+mode_small : (code : ℕ) → mode_of code ≤ 34
+unfolding mode_of
+mode_small code =
+    elim (decode_official code)
+      as (λ o. elim o as (λ _. ℕ) [ | some i ↦ mode_tag i.mode i.op | none ↦ 34 ] ≤ 34) [
+        | some i ↦ mode_tag_le_34 i.mode i.op
+        | none ↦ omega
+      ]
+
+op_small : (code : ℕ) → op_of code ≤ 75
+unfolding op_of
+op_small code =
+    elim (decode_official code)
+      as (λ o. elim o as (λ _. ℕ) [ | some i ↦ op_tag i.op | none ↦ 0 ] ≤ 75) [
+        | some i ↦ op_tag_le_75 i.op
+        | none ↦ omega
+      ]
+
+pub stage_valid : (kind : CpuIntKind) (vec : Bool) (r : Regs) (code step : ℕ)
+    → Fine r → code < 256 → step ≤ 7
+    → CoreByteValid (core_of (seat_of kind vec code) r step)
+stage_valid kind vec r code step (ha, hx, hy, hs, hp, hpc, hptr, hlo, hhi, hd) hc hstep =
+    (ha, hx, hy, hs, hp, hpc, hc, mode_small code, op_small code, hstep, hptr, hlo, hhi, hd)
+
+pub went_fine : (env : Env) (r r1 : Regs) (m w m1 w1 : List ℕ) (end : ℕ)
+    → Went env r m w r1 m1 w1 end
+    → Fine r → r.code < 256
+    → Fine r1 × (r1.code < 256)
+unfolding Went arrives
+went_fine env r r1 m w m1 w1 end h hf hc =
+    let (n, _, k) = h IKReset false in
+    let (ha, hx, hy, hs, hp, hpc, hcode, _, _, _, hptr, hlo, hhi, hd) =
+      go_valid env r.t n (stage (seat_of IKReset false r.code) r m w 0)
+        (stage (seat_of IKReset false r1.code) r1 m1 w1 (rest end))
+        (stage_valid IKReset false r r.code 0 hf hc omega) k in
+    ((ha, hx, hy, hs, hp, hpc, hptr, hlo, hhi, hd), hcode)
+
+-- ---------------------------------------------------------------------------
+-- The status register
+-- ---------------------------------------------------------------------------
+
+pub status_in : (env : Env) (t a : ℕ) → status env t a ≡ true → t < env.map.status_until
+unfolding status
+status_in env t a h =
+    (ltb-eq-true_iff t env.map.status_until).0 (snd_true _ (ltb t env.map.status_until) h)
+
+-- One more than the cycle of the last read is no later than now, and not after
+-- the value's end.
+abbrev pub Polled : Env → ℕ → ℕ → Type 0
+Polled env t p = (p ≤ t) × (p ≤ env.map.status_until)
+
+poll_kept : (env : Env) (t p : ℕ) (b : Bool)
+    → (b ≡ true → t < env.map.status_until)
+    → Polled env t p
+    → Polled env (t + 1) (cond b (t + 1) p)
+poll_kept env t p true h _ = let k = h refl in (omega, omega k)
+poll_kept env t p false _ (h1, h2) = (omega h1, h2)
+
+advance_polled : (env : Env) (t : ℕ) (s s1 : Stage)
+    → Polled env t s.polled
+    → advance env t s ≡ some s1
+    → Polled env (t + 1) s1.polled
+advance_polled env t s s1 hp h =
+    elim (advance_did env t s s1 h) [
+      | inl (a, d, _, _, _, e) ↦
+          subst (λ (x : Stage). Polled env (t + 1) x.polled) (sym e)
+            (poll_kept env t s.polled (status env t a) (status_in env t a) hp)
+      | inr (a, d, _, _, _, e) ↦
+          subst (λ (x : Stage). Polled env (t + 1) x.polled) (sym e)
+            (poll_kept env t s.polled false (λ bad. absurd (grind_qf only bad)) hp)
+    ]
+
+pub go_polled : (env : Env) (t n : ℕ) (s s1 : Stage)
+    → Polled env t s.polled
+    → go env t n s ≡ some s1
+    → Polled env (t + n) s1.polled
+go_polled env t zero s s1 hp h =
+    let e : t ≡ t + zero = omega in
+    subst (λ u. Polled env u s1.polled) e
+      (subst (λ (x : Stage). Polled env t x.polled) (go_none env t s s1 h) hp)
+go_polled env t (suc n) s s1 hp h =
+    let (m, h1, h2) = go_last env t n s s1 h in
+    let e : t + n + 1 ≡ t + suc n = omega in
+    subst (λ u. Polled env u s1.polled) e
+      (advance_polled env (t + n) m s1 (go_polled env t n s m hp h1) h2)
+
+pub went_polled : (env : Env) (r r1 : Regs) (m w m1 w1 : List ℕ) (end : ℕ)
+    → Went env r m w r1 m1 w1 end
+    → Polled env r.t r.polled
+    → Polled env r1.t r1.polled
+unfolding Went arrives
+went_polled env r r1 m w m1 w1 end h hp =
+    let (n, ht, k) = h IKReset false in
+    subst (λ u. Polled env u r1.polled) (sym ht)
+      (go_polled env r.t n (stage (seat_of IKReset false r.code) r m w 0)
+        (stage (seat_of IKReset false r1.code) r1 m1 w1 (rest end)) hp k)

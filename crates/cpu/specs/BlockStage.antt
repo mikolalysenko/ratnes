@@ -1,0 +1,428 @@
+-- The cycles of a run on the processor's inner state, for the contracts of the
+-- functions inside `crates/cpu/src/block.rt`. Other crates need only `Block`.
+--
+-- `Block.steps` moves the whole `Cpu` record. In a run no interrupt can come in,
+-- so its latches rest, and the same cycles move a `Core` (`CycleStep`): the pins
+-- of `core_pins`, one access, and `core_clock_official`. `crates/cpu/proofs/BlockLift.antt`
+-- goes from here to `Block.steps`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from Rattle.cpu.types use block-Regs as Regs, block-Turn as Turn
+from Rattle.cpu.specs.Block use
+    Env, calm, plain, put_ram, put_wram, read, status, takes
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuIntKind, IKReset, PhExec, PhFetch, core_clock_official, core_pins, exec_imp_spec,
+    exec_read_spec, exec_rmw_spec, finish_spec, is_official_exec, is_official_opcode,
+    store_val_spec
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use decode_official, mode_tag, op_tag, u16_of
+
+-- ---------------------------------------------------------------------------
+-- Cycles
+-- ---------------------------------------------------------------------------
+
+-- `last` is the address of the last access, with 65536 added for a write.
+pub record Stage : Type 0 where
+  pub core : Core
+  pub ram : List ℕ
+  pub wram : List ℕ
+  pub last : ℕ
+  pub polled : ℕ
+
+-- Whether `core_clock_official` is the processor's cycle, with `d` on the bus.
+unfoldable pub goes : Env → Core → ℕ → Bool
+goes env c d =
+    ltb d 256 && (calm env.map.irq c.p && elim c.phase [
+      | PhFetch ↦ is_official_opcode d
+      | PhExec ↦ is_official_exec c.mode c.op
+      | _ ↦ false
+    ])
+
+-- The stage after a read of `d` at `a` in cycle `t`, and after a write.
+abbrev pub after_read : Env → ℕ → Stage → ℕ → ℕ → Stage
+after_read env t s a d = record {
+  core = core_clock_official s.core d;
+  ram = s.ram;
+  wram = s.wram;
+  last = a;
+  polled = cond (status env t a) (t + 1) s.polled;
+}
+
+abbrev pub after_write : Env → Stage → ℕ → ℕ → Stage
+after_write env s a d = record {
+  core = core_clock_official s.core d;
+  ram = put_ram s.ram a d;
+  wram = put_wram env.map s.wram a d;
+  last = a + 65536;
+  polled = s.polled;
+}
+
+-- What one access makes of a stage in cycle `t`. Fails if it isn't plain.
+unfoldable pub act : Env → ℕ → Stage → BusOp → Option Stage
+act env t s (Read a) = elim (read env t s.ram s.wram a) [
+  | some d ↦ cond (goes env s.core d) (some (after_read env t s a d)) none
+  | none ↦ none
+]
+act env t s (Write a d) =
+    cond (takes env.map s.wram a && goes env s.core d) (some (after_write env s a d)) none
+
+unfoldable pub advance : Env → ℕ → Stage → Option Stage
+advance env t s = act env t s (core_pins s.core)
+
+unfoldable pub go : Env → ℕ → ℕ → Stage → Option Stage
+go env t zero s = some s
+go env t (suc n) s = elim (go env t n s) [
+  | some s1 ↦ advance env (t + n) s1
+  | none ↦ none
+]
+
+-- The cycles from `t` to `t1` lead from `s` to `s1`.
+unfoldable pub arrives : Env → ℕ → Stage → ℕ → Stage → Type 0
+arrives env t s t1 s1 = (n : ℕ) × (t1 ≡ t + n) × (go env t n s ≡ some s1)
+
+-- ---------------------------------------------------------------------------
+-- The registers of a run as a `Core`
+-- ---------------------------------------------------------------------------
+
+-- What an instruction leaves alone, once its opcode is in.
+pub record Seat : Type 0 where
+  pub kind : CpuIntKind
+  pub vec : Bool
+  pub code : ℕ
+  pub mode : ℕ
+  pub op : ℕ
+
+unfoldable pub mode_of : ℕ → ℕ
+mode_of code = elim (decode_official code) [ | some i ↦ mode_tag i.mode i.op | none ↦ 34 ]
+
+unfoldable pub op_of : ℕ → ℕ
+op_of code = elim (decode_official code) [ | some i ↦ op_tag i.op | none ↦ 0 ]
+
+abbrev pub seat_of : CpuIntKind → Bool → ℕ → Seat
+seat_of kind vec code = record {
+  kind = kind; vec = vec; code = code; mode = mode_of code; op = op_of code;
+}
+
+-- In front of a cycle of an instruction other than its opcode fetch.
+abbrev pub core_on : Seat → Regs → ℕ → Core
+core_on q r step = record {
+  a = r.a; x = r.x; y = r.y; s = r.s; p = r.p; pc = r.pc;
+  phase = PhExec;
+  opcode = q.code; mode = q.mode; op = q.op; step = step;
+  ptr = r.ptr; addr_lo = r.addr_lo; addr_hi = r.addr_hi;
+  bus_data = r.«data»; crossed = r.crossed;
+  int_kind = q.kind; vec_nmi = q.vec;
+}
+
+-- In front of cycle `step` of an instruction, 0 for its opcode fetch.
+abbrev pub core_of : Seat → Regs → ℕ → Core
+core_of q r step = record (core_on q r step) { phase = cond (eqb step 0) PhFetch PhExec }
+
+abbrev pub stage : Seat → Regs → List ℕ → List ℕ → ℕ → Stage
+stage q r ram wram step = record {
+  core = core_of q r step; ram = ram; wram = wram; last = r.last; polled = r.polled;
+}
+
+abbrev pub stage_on : Seat → Regs → List ℕ → List ℕ → ℕ → Stage
+stage_on q r ram wram step = record {
+  core = core_on q r step; ram = ram; wram = wram; last = r.last; polled = r.polled;
+}
+
+-- Every register within its width.
+abbrev pub Fine : Regs → Type 0
+Fine r =
+    (r.a < 256) × (r.x < 256) × (r.y < 256) × (r.s < 256) × (r.p < 256) × (r.pc < 65536)
+    × (r.ptr < 256) × (r.addr_lo < 256) × (r.addr_hi < 256) × (r.«data» < 256)
+
+-- What the operations do to the registers: `CycleStep`'s, with nothing else in
+-- the core.
+abbrev pub light : Regs → ℕ → Core
+light r op = record {
+  a = r.a; x = r.x; y = r.y; s = r.s; p = r.p; pc = 0;
+  phase = PhFetch; opcode = 0; mode = 0; op = op; step = 0;
+  ptr = 0; addr_lo = 0; addr_hi = 0; bus_data = 0; crossed = false;
+  int_kind = IKReset; vec_nmi = false;
+}
+
+unfoldable pub loaded : ℕ → Regs → ℕ → Regs
+loaded op r v =
+    let c = exec_read_spec (light r op) v in
+    record r { a = c.a; x = c.x; y = c.y; p = c.p }
+
+unfoldable pub stored : ℕ → Regs → ℕ
+stored op r = store_val_spec (light r op)
+
+unfoldable pub modified : ℕ → Regs → ℕ → Regs × ℕ
+modified op r v =
+    let o = exec_rmw_spec (light r op) v in
+    (record r { p = o.0.p }, o.1)
+
+unfoldable pub implied : ℕ → Regs → Regs
+implied op r =
+    let c = exec_imp_spec (light r op) in
+    record r { a = c.a; x = c.x; y = c.y; s = c.s; p = c.p }
+
+-- ---------------------------------------------------------------------------
+-- How an instruction may go on from a cycle
+-- ---------------------------------------------------------------------------
+
+-- Reads at `a`, and ends with the operation on that byte.
+abbrev pub Loads : Seat → Regs → ℕ → ℕ → Type 0
+Loads q r step a =
+    (core_pins (core_on q r step) ≡ Read a)
+    × ((d : ℕ) → core_clock_official (core_on q r step) d
+        ≡ finish_spec (exec_read_spec (core_on q r step) d))
+
+-- Writes the operation's register at `a`, and ends.
+abbrev pub Stores : Seat → Regs → ℕ → ℕ → Type 0
+Stores q r step a =
+    (core_pins (core_on q r step) ≡ Write a (stored q.op r))
+    × ((d : ℕ) → core_clock_official (core_on q r step) d ≡ core_of q r 0)
+
+-- Reads at `a`, writes the byte back, writes what the operation makes of it, and
+-- ends.
+abbrev pub Modifies : Seat → Regs → ℕ → ℕ → Type 0
+Modifies q r step a =
+    (core_pins (core_on q r step) ≡ Read a)
+    × ((d : ℕ) → core_clock_official (core_on q r step) d
+        ≡ core_on q (record r { «data» = d }) (step + 1))
+    × ((d : ℕ) → core_pins (core_on q (record r { «data» = d }) (step + 1)) ≡ Write a d)
+    × ((d e : ℕ) → core_clock_official (core_on q (record r { «data» = d }) (step + 1)) e
+        ≡ (let o = exec_rmw_spec (core_on q (record r { «data» = d }) (step + 1)) d in
+           record o.0 { bus_data = o.1; step = step + 2 }))
+    × ((p d : ℕ) → core_pins (core_on q (record r { p = p; «data» = d }) (step + 2)) ≡ Write a d)
+    × ((p d e : ℕ) → core_clock_official (core_on q (record r { p = p; «data» = d }) (step + 2)) e
+        ≡ core_of q (record r { p = p; «data» = d }) 0)
+
+-- The end of an instruction by its kind: 0 reads, 1 writes, 2 does both.
+abbrev pub Ends : ℕ → Seat → Regs → ℕ → ℕ → Type 0
+Ends zero q r step a = Loads q r step a
+Ends (suc zero) q r step a = Stores q r step a
+Ends (suc (suc _)) q r step a = Modifies q r step a
+
+-- Reads at the address in the latches and goes on with the registers `r1`.
+abbrev pub Carries : Seat → Regs → ℕ → Regs → Type 0
+Carries q r step r1 =
+    (core_pins (core_on q r step) ≡ Read (u16_of r.addr_lo r.addr_hi))
+    × ((d : ℕ) → core_clock_official (core_on q r step) d ≡ core_on q r1 (step + 1))
+
+-- The high byte of the address with the carry of the index in it.
+abbrev pub carried : Regs → Bool → ℕ
+carried r b = cond b ((r.addr_hi + 1) % 256) r.addr_hi
+
+-- An indexed address is in the latches, but for the carry, which `crossed` tells:
+-- a load without one ends here, anything else reads before the carry is in.
+abbrev pub Indexes : ℕ → Seat → Regs → ℕ → Type 0
+Indexes zero q r step =
+    Loads q (record r { crossed = false }) step (u16_of r.addr_lo r.addr_hi)
+    × (let r1 = record r { crossed = true; addr_hi = carried r true } in
+       Carries q (record r { crossed = true }) step r1
+       × Loads q r1 (step + 1) (u16_of r1.addr_lo r1.addr_hi))
+Indexes (suc zero) q r step = (b : Bool) →
+    (let r1 = record r { crossed = b; «data» = stored q.op r; addr_hi = carried r b } in
+     Carries q (record r { crossed = b }) step r1
+     × Stores q r1 (step + 1) (u16_of r1.addr_lo r1.addr_hi))
+Indexes (suc (suc _)) q r step = (b : Bool) →
+    (let r1 = record r { crossed = b; addr_hi = carried r b } in
+     Carries q (record r { crossed = b }) step r1
+     × Modifies q r1 (step + 1) (u16_of r1.addr_lo r1.addr_hi))
+
+-- ---------------------------------------------------------------------------
+-- What the contracts in `block.rt` say
+-- ---------------------------------------------------------------------------
+
+-- A pointer in the zero page, at `ptr` with X added.
+abbrev pub PointsX : ℕ → Seat → Regs → Type 0
+PointsX kind q r =
+    (core_pins (core_on q r 2) ≡ Read r.ptr)
+    × ((d : ℕ) → core_clock_official (core_on q r 2) d
+        ≡ core_on q (record r { ptr = (r.ptr + r.x) % 256 }) 3)
+    × (let r3 = record r { ptr = (r.ptr + r.x) % 256 } in
+       (core_pins (core_on q r3 3) ≡ Read r3.ptr)
+       × ((d : ℕ) → core_clock_official (core_on q r3 3) d ≡ core_on q (record r3 { addr_lo = d }) 4)
+       × ((l : ℕ) → core_pins (core_on q (record r3 { addr_lo = l }) 4) ≡ Read ((r3.ptr + 1) % 256))
+       × ((l d : ℕ) → core_clock_official (core_on q (record r3 { addr_lo = l }) 4) d
+           ≡ core_on q (record r3 { addr_lo = l; addr_hi = d }) 5)
+       × ((l h : ℕ) → Ends kind q (record r3 { addr_lo = l; addr_hi = h }) 5 (u16_of l h)))
+
+-- A pointer in the zero page, at `ptr`; Y is added to what it says.
+abbrev pub PointsY : ℕ → Seat → Regs → Type 0
+PointsY kind q r =
+    (core_pins (core_on q r 2) ≡ Read r.ptr)
+    × ((d : ℕ) → core_clock_official (core_on q r 2) d ≡ core_on q (record r { addr_lo = d }) 3)
+    × ((l : ℕ) → core_pins (core_on q (record r { addr_lo = l }) 3) ≡ Read ((r.ptr + 1) % 256))
+    × ((l d : ℕ) → core_clock_official (core_on q (record r { addr_lo = l }) 3) d
+        ≡ core_on q (record r {
+            addr_lo = (l + r.y) % 256; addr_hi = d; crossed = leb 256 (l + r.y);
+          }) 4)
+    × ((l h : ℕ) → Indexes kind q (record r {
+        addr_lo = (l + r.y) % 256; addr_hi = h; crossed = leb 256 (l + r.y);
+      }) 4)
+
+-- No interrupt comes in, and the operation suits the mode.
+unfoldable pub steady : Env → Seat → ℕ → Bool
+steady env q p = calm env.map.irq p && is_official_exec q.mode q.op
+
+-- A read of plain memory that gives a byte.
+abbrev pub Reads : Env → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Reads env ram wram addr v = (v < 256) × (plain env ram wram addr ≡ some v)
+
+-- A read of the zero page or the stack.
+unfoldable pub Low : List ℕ → ℕ → ℕ → Type 0
+Low ram addr v = (env : Env) (wram : List ℕ) → plain env ram wram addr ≡ some v
+
+-- The three bytes at `pc`, in one word.
+unfoldable pub Word : Env → List ℕ → List ℕ → ℕ → ℕ → Type 0
+Word env ram wram pc w =
+    (w < 16777216)
+    × (plain env ram wram pc ≡ some (w % 256))
+    × (plain env ram wram ((pc + 1) % 65536) ≡ some (w / 256 % 256))
+    × (plain env ram wram ((pc + 2) % 65536) ≡ some (w / 65536))
+
+-- An instruction of which `bytes` bytes and `step` cycles are over, the last of
+-- them at `last`.
+abbrev pub mid : Regs → ℕ → ℕ → ℕ → Regs
+mid r bytes step last = record r { pc = (r.pc + bytes) % 65536; t = r.t + step; last = last }
+
+abbrev pub From :
+    Env → Seat → Regs → List ℕ → List ℕ → ℕ → Regs → List ℕ → List ℕ → ℕ → Type 0
+From env q r0 ram0 wram0 step0 r1 ram1 wram1 step1 =
+    arrives env r0.t (stage_on q r0 ram0 wram0 step0) r1.t (stage q r1 ram1 wram1 step1)
+
+-- From where the address is known.
+unfoldable pub Reached :
+    Env → ℕ → ℕ → ℕ → ℕ → Regs → List ℕ → List ℕ → Regs → List ℕ → List ℕ → ℕ → Type 0
+Reached env kind op addr step r0 ram0 wram0 r1 ram1 wram1 end =
+    (q0 : Seat) →
+    (let q = record q0 { op = op } in
+     steady env q r0.p ≡ true → Ends kind q r0 step addr
+     → From env q r0 ram0 wram0 step r1 ram1 wram1 end)
+
+-- From where the address is known but for the carry of an index.
+unfoldable pub Indexed :
+    Env → ℕ → ℕ → ℕ → Regs → List ℕ → List ℕ → Regs → List ℕ → List ℕ → ℕ → Type 0
+Indexed env kind op step r0 ram0 wram0 r1 ram1 wram1 end =
+    (q0 : Seat) →
+    (let q = record q0 { op = op } in
+     steady env q r0.p ≡ true → Indexes kind q r0 step
+     → From env q r0 ram0 wram0 step r1 ram1 wram1 end)
+
+-- The same in the zero page, which neither ROM nor cartridge RAM has a part in.
+unfoldable pub ReachedLow :
+    ℕ → ℕ → ℕ → ℕ → Regs → List ℕ → Regs → List ℕ → ℕ → Type 0
+ReachedLow kind op addr step r0 ram0 r1 ram1 end =
+    (env : Env) (wram : List ℕ) (last : ℕ)
+    → Reached env kind op addr step (record r0 { last = last }) ram0 wram r1 ram1 wram end
+
+-- From where the byte after the opcode is in the latch for a pointer.
+unfoldable pub PointedX :
+    Env → ℕ → ℕ → Regs → List ℕ → List ℕ → Regs → List ℕ → List ℕ → ℕ → Type 0
+PointedX env kind op r0 ram0 wram0 r1 ram1 wram1 end =
+    (q0 : Seat) →
+    (let q = record q0 { op = op } in
+     steady env q r0.p ≡ true → PointsX kind q r0
+     → From env q r0 ram0 wram0 2 r1 ram1 wram1 end)
+
+unfoldable pub PointedY :
+    Env → ℕ → ℕ → Regs → List ℕ → List ℕ → Regs → List ℕ → List ℕ → ℕ → Type 0
+PointedY env kind op r0 ram0 wram0 r1 ram1 wram1 end =
+    (q0 : Seat) →
+    (let q = record q0 { op = op } in
+     steady env q r0.p ≡ true → PointsY kind q r0
+     → From env q r0 ram0 wram0 2 r1 ram1 wram1 end)
+
+-- From the first cycle after the opcode's, in an instruction of mode `mode`.
+unfoldable pub Began :
+    Env → ℕ → ℕ → Regs → List ℕ → List ℕ → Regs → List ℕ → List ℕ → ℕ → Type 0
+Began env mode op r0 ram0 wram0 r1 ram1 wram1 end =
+    (q0 : Seat) →
+    (let q = record q0 { mode = mode; op = op } in
+     steady env q r0.p ≡ true
+     → From env q (mid r0 1 1 r0.pc) ram0 wram0 1 r1 ram1 wram1 end)
+
+-- The cycle that an instruction stands in front of: `end` counts whole ones too.
+abbrev pub rest : ℕ → ℕ
+rest end = cond (ltb end 8) end 0
+
+-- A whole instruction, or its first cycles.
+unfoldable pub Done :
+    Env → ℕ → Regs → List ℕ → List ℕ → Regs → List ℕ → List ℕ → ℕ → Type 0
+Done env code r0 ram0 wram0 r1 ram1 wram1 end =
+    (q : Seat)
+    → arrives env r0.t (stage q r0 ram0 wram0 0)
+        r1.t (stage (seat_of q.kind q.vec code) r1 ram1 wram1 (rest end))
+
+-- An instruction that may not be begun: then nothing has changed.
+abbrev pub Same : Regs → List ℕ → List ℕ → Regs → List ℕ → List ℕ → Type 0
+Same r0 ram0 wram0 r1 ram1 wram1 = (r1 ≡ r0) × (ram1 ≡ ram0) × (wram1 ≡ wram0)
+
+-- Any number of instructions.
+unfoldable pub Went :
+    Env → Regs → List ℕ → List ℕ → Regs → List ℕ → List ℕ → ℕ → Type 0
+Went env r0 ram0 wram0 r1 ram1 wram1 end =
+    (kind : CpuIntKind) (vec : Bool)
+    → arrives env r0.t (stage (seat_of kind vec r0.code) r0 ram0 wram0 0)
+        r1.t (stage (seat_of kind vec r1.code) r1 ram1 wram1 (rest end))
+
+-- What the addresses and the memory of an instruction don't tell: at least one
+-- and at most `most` cycles, no interrupt let in, and no store unnoticed.
+abbrev pub Kept :
+    Bool → ℕ → Regs → List ℕ → List ℕ → Regs → List ℕ → List ℕ → Type 0
+Kept irq most r0 ram0 wram0 r1 ram1 wram1 =
+    (r0.t < r1.t)
+    × (r1.t ≤ r0.t + most)
+    × (calm irq r0.p ≡ true → calm irq r1.p ≡ true)
+    × (r1.changed ≡ false → (r0.changed ≡ false) × (ram1 ≡ ram0) × (wram1 ≡ wram0))
+
+-- What holds in front of each instruction of a stretch that began with `r0`.
+abbrev pub Stretched :
+    Env → ℕ → Regs → List ℕ → List ℕ → Regs → List ℕ → List ℕ → ℕ → Type 0
+Stretched env stop r0 ram0 wram0 r ram wram end =
+    Went env r0 ram0 wram0 r ram wram end
+    × ((end ≤ 5) ⊎ (end ≡ 254) ⊎ (end ≡ 255))
+    × (r0.t ≤ r.t)
+    × (r.t ≤ stop + 8)
+    × (end ≡ 254 → r0.t < r.t)
+    × (Fine r × (r.code < 256))
+    × (calm env.map.irq r.p ≡ true)
+    × (r.changed ≡ false → (r0.changed ≡ false) × (ram ≡ ram0) × (wram ≡ wram0))
+    × (r0.t < r.t → is_official_opcode r.code ≡ true)
+
+-- The registers in two numbers: `Turn` in `block.rt`.
+unfoldable pub here_of : Regs → ℕ
+here_of r = r.pc + 65536 * r.a + 16777216 * r.x + 4294967296 * r.y
+
+unfoldable pub rest_of : Regs → ℕ
+rest_of r =
+    r.p + 256 * r.s + 65536 * r.ptr + 16777216 * r.addr_lo + 4294967296 * r.addr_hi
+    + 1099511627776 * r.«data» + 281474976710656 * r.code
+    + 72057594037927936 * cond r.crossed 1 0
+
+-- `n` more rounds of the loop that has run since `since`, with the reads of the
+-- status register that the last round had.
+abbrev pub again : Regs → ℕ → ℕ → Regs
+again r since n = record r {
+  t = r.t + n * (r.t - since);
+  polled = cond (ltb since r.polled) (r.polled + n * (r.t - since)) r.polled;
+}
+
+-- What holds after each jump backwards of a run that began with `r0`: what
+-- `mark` says of the registers, if it says anything.
+abbrev pub Turning :
+    Env → ℕ → Regs → List ℕ → List ℕ → Regs → List ℕ → List ℕ → Turn → ℕ → Type 0
+Turning env stop r0 ram0 wram0 r ram wram mark end =
+    Went env r0 ram0 wram0 r ram wram end
+    × ((end ≤ 5) ⊎ (end ≡ 254) ⊎ (end ≡ 255))
+    × (r.t ≤ stop + 8)
+    × (Fine r × (r.code < 256))
+    × (calm env.map.irq r.p ≡ true)
+    × (0 < r.t → is_official_opcode r.code ≡ true)
+    × (end ≡ 254 → (mark.t ≡ r.t)
+        × ((mark.rest ≡ 2 ^ 64 - 1)
+          ⊎ ((mark.here ≡ here_of r) × (mark.rest ≡ rest_of r))))
