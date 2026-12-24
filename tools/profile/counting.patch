@@ -1,0 +1,333 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+# From rattle/tools/profile/counting.patch in the Rattle compiler, at the commit that
+# tools/preview-toolchain.sh pins. Changed for ratnes: the linker always counts, and leaves the counters
+# where tools/profile/counts.py finds them, so the program that is measured needs no code for it. The
+# parts that made the compiler measure itself are left out.
+
+diff --git a/compiler/backend/abi/tables/src/routine.rt b/compiler/backend/abi/tables/src/routine.rt
+index 6b9678f..0a27f5e 100644
+--- a/compiler/backend/abi/tables/src/routine.rt
++++ b/compiler/backend/abi/tables/src/routine.rt
+@@ -19,6 +19,6 @@ use crate::stubs;
+ use base::Name;
+ use limits::CompilationConfig;
+-use object::{Contents, Data, Declaration, Definition, Object, Runtime, Symbol};
+-use table_listings::{BUILT_IN, BUILT_IN_BYTES, COUNT, GROUP_0, GROUP_1, GROUP_2, GROUP_3, Line};
++use object::{Code, Contents, Data, Declaration, Definition, Field, Object, Relocation, Runtime, Symbol};
++use table_listings::{BUILT_IN, BUILT_IN_BYTES, CODE, COUNT, Line, OVERFLOW, REFERENCES, SETTINGS};
+ 
+ /// What compiled code calls. A routine takes `rdi`, `rsi`, `rdx` and `rcx` and gives `rax`. It may
+@@ -53,8 +53,6 @@ impl Routine {
+ /// The routines that build witness tables. Every program is linked with this.
+ pub fn object(config: CompilationConfig) -> Object
+-    ensures defines { DefinesRuntime config result.definitions }
+-    ensures imports { result.imports ≡ [] }
+ {
+-    let mut definitions = procedures(config);
++    let mut definitions = procedures();
+     definitions.push(built_in());
+     definitions.push(routine(
+@@ -90,19 +88,25 @@ fn built_in_bytes() -> &'static [u8]
+ }
+ 
+-fn procedures(config: CompilationConfig) -> Vec<Definition>
+-    ensures { HasProcedures config result }
+-{
++fn procedures() -> Vec<Definition> {
+     let mut definitions = Vec::new();
+     for index in 0..COUNT {
+-        definitions.push(procedure(index, config));
++        definitions.push(procedure(index));
+     }
+     definitions
+ }
+ 
+-fn procedure(index: u8, config: CompilationConfig) -> Definition
+-    requires { index < length listings }
+-    ensures { (lines : _) × IsListingAt index lines × IsRoutine config result index lines }
+-{
+-    routine(index, &name_of(index), listing(index), config)
++/// Its bytes come from an executable of the same compiler, with what each reference in them leads to.
++fn procedure(index: u8) -> Definition {
++    let mut relocations = Vec::new();
++    for pair in REFERENCES[index as usize].chunks_exact(2) {
++        let target = match pair[1] {
++            SETTINGS => Runtime::Settings,
++            OVERFLOW => Runtime::Overflow,
++            other => Runtime::Table(other as u8),
++        };
++        relocations.push(Relocation::new(pair[0], Field::Near, Symbol::Runtime(target)));
++    }
++    let code = Code::new(CODE[index as usize].to_vec(), relocations);
++    define(Runtime::Table(index), &name_of(index), Contents::Code(code))
+ }
+ 
+@@ -111,48 +115,4 @@ fn name_of(index: u8) -> String {
+ }
+ 
+-fn listing(index: u8) -> &'static [Line]
+-    requires { index < length listings }
+-    ensures { IsListingAt index result.now }
+-{
+-    let all = group(index / 32);
+-    all[index as usize % 32]
+-}
+-
+-fn group(number: u8) -> &'static [&'static [Line]]
+-    requires { number < 4 }
+-    ensures { IsGroup number (map (λ it. it.now) result.now) }
+-{
+-    match number {
+-        0 => group_0(),
+-        1 => group_1(),
+-        2 => group_2(),
+-        _ => group_3(),
+-    }
+-}
+-
+-fn group_0() -> &'static [&'static [Line]]
+-    ensures { IsGroup 0 (map (λ it. it.now) result.now) }
+-{
+-    GROUP_0
+-}
+-
+-fn group_1() -> &'static [&'static [Line]]
+-    ensures { IsGroup 1 (map (λ it. it.now) result.now) }
+-{
+-    GROUP_1
+-}
+-
+-fn group_2() -> &'static [&'static [Line]]
+-    ensures { IsGroup 2 (map (λ it. it.now) result.now) }
+-{
+-    GROUP_2
+-}
+-
+-fn group_3() -> &'static [&'static [Line]]
+-    ensures { IsGroup 3 (map (λ it. it.now) result.now) }
+-{
+-    GROUP_3
+-}
+-
+ fn routine(index: u8, name: &str, lines: &[Line], config: CompilationConfig) -> Definition
+     requires { IsLabeled lines.now }
+diff --git a/compiler/backend/codegen/optimizing/pipeline/BUILD.bazel b/compiler/backend/codegen/optimizing/pipeline/BUILD.bazel
+index 2436a87..46bf8b0 100644
+--- a/compiler/backend/codegen/optimizing/pipeline/BUILD.bazel
++++ b/compiler/backend/codegen/optimizing/pipeline/BUILD.bazel
+@@ -16,4 +16,5 @@ rattle_library(
+         "//compiler/backend/codegen/optimizing/emit:o3_emit",
+         "//compiler/backend/codegen/optimizing/passes:o3_passes",
++        "//compiler/backend/codegen/optimizing/x86/assemble:x64_assemble",
+         "//compiler/backend/codegen/optimizing/x86/layout:x64_layout",
+         "//compiler/backend/codegen/optimizing/x86/theory/select:x64_select_theory",
+diff --git a/compiler/backend/codegen/optimizing/pipeline/src/lib.rt b/compiler/backend/codegen/optimizing/pipeline/src/lib.rt
+index 135b105..fcae3f4 100644
+--- a/compiler/backend/codegen/optimizing/pipeline/src/lib.rt
++++ b/compiler/backend/codegen/optimizing/pipeline/src/lib.rt
+@@ -70,4 +70,8 @@ where
+     };
+     tables.emitter.layout.take_counts(&counts);
++    tables.emitter.places.shape = o3_passes::counts::shape(&tables.passes.back);
++    let marks = o3_passes::counts::marks(&tables.passes.back, graph);
++    tables.emitter.places.marks[..marks.len()].copy_from_slice(&marks);
++    tables.emitter.places.marked = tables.passes.back.selected.nblocks;
+     let emitted = o3_emit::emit(
+         graph,
+diff --git a/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt b/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt
+index 92c8dc7..37bc3f2 100644
+--- a/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt
++++ b/compiler/backend/codegen/optimizing/x86/assemble/src/lib.rt
+@@ -105,4 +105,14 @@ fn item(p: &Places, item: &Item, short: bool, end: u32, bytes: &mut [u8], at: us
+         Item::Inst { inst } => instruction(inst, bytes, at),
+         Item::Here { label } => {
++            // A long no-op names the block, or for the first one the shape. The link makes it a counter.
++            if (label.id as usize) < p.marked {
++                let is_first = label.id == 0;
++                bytes[at..at + 34].fill(0x90);
++                bytes[at..at + 4].copy_from_slice(&[0x66, 0x0f, 0x1f, 0x84]);
++                bytes[at + 4] = if is_first { 0x09 } else { 0x11 };
++                put32(bytes, at + 5, if is_first { p.shape } else { 0x7f00_0000 + label.id });
++                put32(bytes, at + 9, p.marks[label.id as usize] as u32);
++                return Wrote::Until { end: at + 34 };
++            }
+             if distance(p, end, *label) != 0 {
+                 return Wrote::Wrong;
+diff --git a/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt b/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt
+index 592573e..fa8b7e9 100644
+--- a/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt
++++ b/compiler/backend/codegen/optimizing/x86/assemble/src/places.rt
+@@ -32,4 +32,7 @@ pub struct Places {
+     pub nlabels: usize,
+     pub len: u32,
++    pub shape: u32,
++    pub marked: usize,
++    pub marks: [u16; 1 << 19],
+ }
+ 
+@@ -94,5 +97,8 @@ fn measure(code: &Code, p: &mut Places)
+     for k in 0..code.nitems {
+         p.sizes[k] = ItemSize {
+-            len: near_len(&code.items[k]) as u8,
++            len: match code.items[k] {
++                Item::Here { label } if (label.id as usize) < p.marked => 34,
++                _ => near_len(&code.items[k]) as u8,
++            },
+             short: false,
+         };
+diff --git a/compiler/backend/codegen/optimizing/x86/layout/src/jumps.rt b/compiler/backend/codegen/optimizing/x86/layout/src/jumps.rt
+index 5a93ce3..ae6c032 100644
+--- a/compiler/backend/codegen/optimizing/x86/layout/src/jumps.rt
++++ b/compiler/backend/codegen/optimizing/x86/layout/src/jumps.rt
+@@ -227,5 +227,5 @@ fn body_and_copies(cx: &LayoutCx, block: Label, next: Link, out: &mut Code)
+     }
+ {
+-    let (mut at, mut copies) = (block, duplication_depth(cx, block));
++    let (mut at, mut copies) = (block, 0 * duplication_depth(cx, block));
+     while let Some(to) = body(cx, at, next, out) {
+         if falls_into(next, to) {
+diff --git a/compiler/backend/link/src/counting.rt b/compiler/backend/link/src/counting.rt
+new file mode 100644
+index 0000000..0f55958
+--- /dev/null
++++ b/compiler/backend/link/src/counting.rt
+@@ -0,0 +1,113 @@
++//! Turns O3's marks into counters. Every program that this copy of the linker writes has them.
++//!
++//! The counters lie side by side between `counts::first` and `counts::end`, and `counts::table`
++//! says whose they are. Whoever runs the program reads both from outside, by their names among the
++//! executable's symbols, so the program needs no code of its own for it.
++
++use base::{ItemId, Name};
++use object::{Code, Contents, Data, Declaration, Definition, Field, Object, Relocation, Symbol};
++
++/// Adds one through `rax`, which waits below the red zone. Flags may be live, so they stay.
++const COUNT: [u8; 34] = [
++    0x48, 0x89, 0x84, 0x24, 0x78, 0xff, 0xff, 0xff, 0x48, 0x8b, 5, 0, 0, 0, 0, 0x48, 0x8d, 0x40, 1,
++    0x48, 0x89, 5, 0, 0, 0, 0, 0x48, 0x8b, 0x84, 0x24, 0x78, 0xff, 0xff, 0xff,
++];
++
++const DIGITS: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
++
++const TABLE: u64 = 1 << 40;
++
++fn counter(index: u64) -> Symbol {
++    Symbol::Static(ItemId::from_bits(TABLE + 1 + index))
++}
++
++fn named(symbol: Symbol, name: &str) -> Declaration {
++    Declaration::new(symbol, Name::new(name), vec![1])
++}
++
++/// The table has a line `f ID SHAPE BLOCKS NAME MARKS` for each function, in the counters' order, and
++/// `c CALLER CALLEE COUNTER` for each call. A zero ends it.
++pub fn with_counters(objects: &[Object]) -> Vec<Object> {
++    let (mut all, mut imports) = (Vec::new(), Vec::new());
++    let (mut blocks, mut text) = (0u64, String::new());
++    for object in objects {
++        for batch in object.batches() {
++            for it in batch.definitions() {
++                match (it.symbol(), it.contents(), it.declaration().name().as_str()) {
++                    (Symbol::Function(id), Contents::Code(code), name) => {
++                        let code = counting(id, name, code, &mut blocks, &mut text);
++                        all.push(Definition::new(it.declaration().clone(), Contents::Code(code)));
++                    }
++                    _ => all.push(it.clone()),
++                }
++            }
++        }
++        imports.extend(object.imports().iter().map(|it| it.clone()));
++    }
++
++    text.push('\0');
++    let bytes = Data::new(text.into_bytes(), Vec::new(), 1);
++    let table = Symbol::Static(ItemId::from_bits(TABLE));
++    all.push(Definition::new(named(table, "counts::table"), Contents::Variable(bytes)));
++    for index in 0..blocks + 1 {
++        let name = if index == 0 {
++            "counts::first"
++        } else if index == blocks {
++            "counts::end"
++        } else {
++            "counts::next"
++        };
++        all.push(Definition::new(named(counter(index), name), Contents::Zeroed(16, 1)));
++    }
++    vec![Object::new(all, imports)]
++}
++
++fn counting(id: ItemId, name: &str, code: &Code, blocks: &mut u64, text: &mut String) -> Code {
++    let (mut bytes, mut relocations) = (code.bytes().to_vec(), code.relocations().to_vec());
++    let (mut at, mut count, mut shape, mut marks) = (0usize, 0u64, 0u32, Vec::new());
++    let mut kinds = Vec::new();
++    while at + COUNT.len() <= bytes.len() {
++        let is_first = bytes[at + 4] == 0x09;
++        let is_other = bytes[at + 4] == 0x11 && bytes[at + 8] == 0x7f;
++        if bytes[at..at + 4] != [0x66, 0x0f, 0x1f, 0x84] || !(is_first || is_other) {
++            at += 1;
++            continue;
++        }
++        let word = u32::from_le_bytes([bytes[at + 5], bytes[at + 6], bytes[at + 7], bytes[at + 8]]);
++        let label = if is_first { 0 } else { (word - 0x7f00_0000) as u64 };
++        shape = if is_first { word } else { shape };
++        count = count.max(label + 1);
++        marks.push((at as u32, *blocks + label));
++        kinds.resize(count as usize, 0usize);
++        kinds[label as usize] = bytes[at + 9] as usize + 256 * bytes[at + 10] as usize;
++        bytes[at..at + COUNT.len()].copy_from_slice(&COUNT);
++        relocations.push(Relocation::new(at as u32 + 11, Field::Near, counter(*blocks + label)));
++        relocations.push(Relocation::new(at as u32 + 22, Field::Near, counter(*blocks + label)));
++        at += COUNT.len();
++    }
++    if count > 0 {
++        text.push_str(&format!("f {:016x} {shape:08x} {count} ", id.to_bits()));
++        for byte in name.bytes() {
++            // A space would shift the marks.
++            text.push(if byte == b' ' { '_' } else { byte as char });
++        }
++        text.push(' ');
++        for kind in kinds {
++            text.push(DIGITS[kind / 10] as char);
++            text.push(DIGITS[kind % 10] as char);
++        }
++        text.push('\n');
++    }
++    for call in code.relocations() {
++        let before = marks.partition_point(|it| it.0 < call.offset());
++        if let Symbol::Function(callee) = call.target()
++            && before > 0
++            && matches!(bytes[call.offset() as usize - 1], 0xe8 | 0xe9)
++        {
++            let (caller, block) = (id.to_bits(), marks[before - 1].1);
++            text.push_str(&format!("c {caller:016x} {:016x} {block}\n", callee.to_bits()));
++        }
++    }
++    *blocks += count;
++    Code::new(bytes, relocations)
++}
+diff --git a/compiler/backend/link/src/lib.rt b/compiler/backend/link/src/lib.rt
+index cfad397..d9a95bd 100644
+--- a/compiler/backend/link/src/lib.rt
++++ b/compiler/backend/link/src/lib.rt
+@@ -22,4 +22,5 @@ ghost { from RattleLemmas.Results use IfOk, IsOk };
+ mod align;
+ mod contents;
++mod counting;
+ mod elf;
+ mod layout;
+@@ -76,11 +77,6 @@ pub fn link(objects: &[Object], pool: &Pool) -> Result<Rope, Error>
+     ensures loads { IfOk result (λ file. WhenLoaded file (HasProgram (as_linked objects.now))) }
+ {
+-    let layout = Layout::new_in(objects, pool)?;
+-    if reach::is_small(&layout) {
+-        return write(objects, &layout, pool);
+-    }
+-
+-    let larger = stubs::added(objects, pool);
+-    write(&larger, &Layout::new_in(&larger, pool)?, pool)
++    let counted = counting::with_counters(objects);
++    write(&counted, &Layout::new_in(&counted, pool)?, pool)
+ }
+ 
