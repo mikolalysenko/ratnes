@@ -852,6 +852,7 @@ purpose and is not in the repository. What it copies, and why ratnes does not:
 | DMC after a reset | the timer's first tick comes 425 or 426 CPU cycles after it | the 2A03's netlist: 512 APU cycles ([nondeterminism.md](nondeterminism.md)) |
 | DMC reload | no second DMA after a sample byte that arrives as the output cycle ends | a chip revision: `power-on.unexpected-dmc-reload 0` |
 | MMC3 | takes every write to `$C001`; ratnes loses one that comes when the counter's last clock was such a reload already | [MMC3](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics) and [a picture from a console](https://forums.nesdev.org/viewtopic.php?p=260948#p260948) with [its cause](https://forums.nesdev.org/viewtopic.php?p=261236#p261236) |
+| MMC3, A12 (not in that build, since later than it) | clocks the counter when A12 was low for more than 10 dots; ratnes when it was low for three falls of M2, which can be 8 dots | [MMC3](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics) and [the chip's circuit](https://github.com/furrtek/SiliconRE/tree/master/Nintendo/MMC3C) ([pinning.md](pinning.md#the-mmc3s-filter-on-a12-a12_low_threshold)) |
 | MMC5 | shows the start of a frame in `$5204` 8 dots late | [MMC5](https://www.nesdev.org/wiki/MMC5) and the traced die (Section 0.6) |
 
 **The published runs.** On that build, before the accesses had their places in the cycle, 97 of the 107 runs had no

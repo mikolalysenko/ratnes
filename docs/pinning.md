@@ -518,6 +518,25 @@ wiki doesn't say in which cycle the CPU first sees the flag, and ratnes used F u
 The rule needs no new state: the flag can only rise between the start and the end of F, so in a cycle
 in which the DMC fetches, the CPU gets the line as it was at the start of the cycle.
 
+## The MMC3's filter on A12 (`A12_LOW_THRESHOLD`)
+
+The MMC3 clocks its counter when PPU A12 rises, if the line was low long enough before. ratnes asked for four falls of M2
+until December 2026, because three had let `mmc3_test/4-scanline_timing.nes` count the gap at the start of each line.
+Since dot 0 of a line puts out its pattern address, that gap is gone, and three pass as well.
+
+- **The chip**: three flip-flops in a row, clocked as M2 falls and all cleared while A12 is high. "The IRQ timer is ticked
+  after PPU_A12 has been low for 3 falling edges of M2" ([a study of the MMC3C's
+  die](https://github.com/furrtek/SiliconRE/tree/master/Nintendo/MMC3C)), and the
+  [wiki](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics) has the same number.
+- **What it changes**: with the background at `$1000`, A12 is low for 8 dots where an odd frame leaves out a dot. Those hold two
+  or three falls of M2. Two frames last a whole number of CPU cycles, so a console that is started in one of 8 of the 12
+  phases gets a clock too many in every second frame, and in the other 4 it never does.
+- **On a console**: the wiki says that in *Wario's Woods* "with some PPU-CPU reset alignments the bottom line of the green
+  grass of the play area may flicker black on the rightmost ~48 pixels". In seven phases of ratnes the picture was compared from
+  frame to frame: in five of them one line at the bottom of the play area changes, from column 205 to 220 to its end, and
+  in two nothing does.
+- **Test**: `tests/test_mmc3_a12.py`. Which phases shake is UNPINNED.
+
 ## A hardware measurement that fits only some power-on phases
 
 A real *Alien 3* cartridge with Acclaim's MC-ACC [counted 241 interrupts in a frame](https://forums.nesdev.org/viewtopic.php?p=128148#p128148)
