@@ -1,0 +1,517 @@
+//! A line with rendering on in a few steps.
+//!
+//! Of all that a line of the picture does, little is left in the chip when it
+//! is over: its last three columns, the sprites that evaluation has found and
+//! whether sprite 0 met the background. [`picture`] puts that together for
+//! dots 0 to 256, [`fetches`] does dots 257 to 340, and [`unseen`] dots 2 to
+//! 256 of the line before the picture. They draw nothing and don't touch the
+//! cartridge: the caller reads the bytes from it and hands them over.
+//! [`take_column`] is what eight dots of the background's fetches leave.
+//!
+//! They need `many::settled` and rendering on.
+#![dialect(Rust)]
+
+use core::simd::prelude::*;
+
+use crate::{Ppu, Video};
+use crate::background;
+use crate::palette;
+use crate::pixel;
+use crate::sprites;
+use crate::timing;
+
+/// The bytes of a column of the background: its tile's number, its attributes
+/// and a row of its pattern.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+#[derive(Clone, Copy)]
+pub struct Column {
+    pub name: u8,
+    pub attr: u8,
+    pub lo: u8,
+    pub hi: u8,
+}
+
+/// A row of a tile as the shift registers hold it: the two bytes of its
+/// pattern, and the two bits of its palette, each once for every pixel.
+/// https://www.nesdev.org/wiki/PPU_rendering
+#[derive(Clone, Copy)]
+struct Tile {
+    lo: u8,
+    hi: u8,
+    pal_lo: u8,
+    pal_hi: u8,
+}
+
+/// `v` after `k` steps to the right.
+/// https://www.nesdev.org/wiki/PPU_scrolling#Coarse_X_increment
+#[inline]
+pub fn right(v: u16, k: u16) -> u16 {
+    let across = ((v & 0x1F) | ((v >> 5) & 0x20)) + k;
+    (v & 0x7BE0) | (across & 0x1F) | ((across & 0x20) * 32)
+}
+
+/// Whether a line of the picture can be taken with [`picture`]: nothing is
+/// left over in the sprite unit from a line that was not an ordinary one, each
+/// sprite's counter stands at its start, and only the first can be sprite 0.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn at_start(ppu: &Ppu) -> bool {
+    if ppu.oam_addr != 0 || ppu.spr.oam2_addr != 0 || ppu.spr.oam2_overflow || ppu.spr.counting_reset_pending {
+        return false;
+    }
+    let mut i: usize = 0;
+    let mut fresh = true;
+    while i < 8 {
+        fresh = fresh && ppu.spr.active[i] == (ppu.spr.x[i] == 0) && (i == 0 || !ppu.spr.is_zero[i]);
+        i += 1;
+    }
+    fresh
+}
+
+/// Sprite 0's opaque pixels that can meet the background on this line, the
+/// first in the highest bit. There are none if it has met it already.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+pub fn zero_bits(ppu: &Ppu) -> u8 {
+    if ppu.sprite0_hit || !ppu.spr.is_zero[0] || ppu.mask_out & 0x18 != 0x18 {
+        return 0;
+    }
+    let x = ppu.spr.x[0] as u32;
+    let bits = ppu.spr.pat_lo[0] | ppu.spr.pat_hi[0];
+    if x > 247 {
+        // Column 255 never counts.
+        bits & (0xFF00u32 >> (255 - x)) as u8
+    } else if x < 8 && ppu.mask_out & 0x06 != 0x06 {
+        bits & (0xFFu32 >> (8 - x)) as u8
+    } else {
+        bits
+    }
+}
+
+/// The tile under the first of them. Tiles 0 and 1 are the ones that the shift
+/// registers hold ([`held_shape`]), and the line's columns come after them.
+pub fn zero_tile(ppu: &Ppu) -> u16 {
+    zero_pixel(ppu) / 8
+}
+
+fn zero_pixel(ppu: &Ppu) -> u16 {
+    ppu.spr.x[0] as u16 + (ppu.pixel.fine_x & 7) as u16
+}
+
+/// The opaque pixels of tile `k` of the line, one of the first two.
+pub fn held_shape(ppu: &Ppu, k: u16) -> u8 {
+    let both = ppu.bg.shift_pat_lo | ppu.bg.shift_pat_hi;
+    if k == 0 { (both >> 8) as u8 } else { both as u8 }
+}
+
+/// Whether [`zero_bits`] meet the opaque pixels of tile [`zero_tile`] (`left`)
+/// and the one after it.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+pub fn meets(ppu: &Ppu, bits: u8, left: u8, right: u8) -> bool {
+    let under = pair(left, right) >> (8 - zero_pixel(ppu) % 8);
+    bits & under as u8 != 0
+}
+
+/// Dots 0 to 256 of a line of the picture, or 1 to 256, but for the screen.
+/// `a`, `b` and `c` are the last three of the 32 columns that the line
+/// fetches from `v` on, and `hit` says whether sprite 0 meets the background.
+/// Needs [`at_start`].
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+pub fn picture(ppu: &mut Ppu, hit: bool, a: &Column, b: &Column, c: &Column) {
+    let v = ppu.v;
+    let one = tile(a, right(v, 29), right(v, 29));
+    let two = tile(b, right(v, 30), right(v, 30));
+    leave_pixels(ppu, &one, &two);
+    spend_sprites(ppu);
+    ppu.sprite0_hit = ppu.sprite0_hit || hit;
+    evaluate(ppu);
+    end_row(ppu, &two, c, v);
+}
+
+/// Dots 2 to 256 of the line before the picture, which shows nothing. `b` and
+/// `c` are the last two of its 32 columns.
+/// https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+pub fn unseen(ppu: &mut Ppu, b: &Column, c: &Column) {
+    let v = ppu.v;
+    let two = tile(b, right(v, 30), right(v, 30));
+    let first = ppu.spr.secondary_oam[0];
+    ppu.sprite_overflow = ppu.sprite_overflow || ppu.sprite_overflow_pending;
+    ppu.sprite_overflow_pending = false;
+    ppu.spr.oam2_addr = 0;
+    ppu.spr.oam2_overflow = false;
+    ppu.spr.eval_copy_step = 0;
+    ppu.spr.eval_end = false;
+    ppu.spr.oam_read_latch = first;
+    ppu.spr.fetch_row = (ppu.scanline & 0xFF).wrapping_sub(first as u16);
+    ppu.spr.fetch_tile = first;
+    end_row(ppu, &two, c, v);
+}
+
+/// Dots 257 to 340: the next line's sprites, its first two columns `a` and `b`
+/// from [`next_start`] on, and after them a name that no tile uses. `lo` and
+/// `hi` are the sprites' patterns from [`sprite_address`], of which only those
+/// count that are [`on_line`]. `before` says that this is the line before the
+/// picture. The last pixels that leave the chip are the caller's. Needs the
+/// secondary OAM's address at its start, and that no dot is left out.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+pub fn fetches(
+    ppu: &mut Ppu, video: &mut Video, before: bool, lo: &[u8; 8], hi: &[u8; 8], a: &Column, b: &Column, name: u8,
+) {
+    if !before {
+        ppu.pixel.color = palette::grey(palette::read_color(&ppu.palette, 0, 0), ppu.pixel.mask);
+        ppu.pixel.out = [0, 0];
+    }
+    ppu.sprite_overflow = ppu.sprite_overflow || ppu.sprite_overflow_pending;
+    ppu.sprite_overflow_pending = false;
+    ppu.oam_addr = 0;
+    ppu.spr.is_zero[0] = ppu.spr.sprite0_in_next;
+    let mut i: usize = 0;
+    while i < 8 {
+        load_sprite(ppu, i, lo[i], hi[i]);
+        i += 1;
+    }
+    let v = next_start(ppu, before);
+    hold(ppu, &tile(a, v, v), b, right(v, 1), right(v, 2));
+    hold_name(ppu, name);
+    show_first(ppu);
+    sprites::apply_counting_reset(ppu);
+    if before {
+        timing::finish_frame(ppu, video);
+    } else {
+        ppu.scanline += 1;
+        ppu.dot = 0;
+    }
+}
+
+/// Where the next line starts to fetch: `v` as dot 257 sets it, and on the
+/// line `before` the picture dots 280 to 304 as well.
+/// https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+#[inline]
+pub fn next_start(ppu: &Ppu, before: bool) -> u16 {
+    let v = (ppu.v & !0x041F) | (ppu.t & 0x041F);
+    if before { (v & !0x7BE0) | (ppu.t & 0x7BE0) } else { v }
+}
+
+/// Eight dots of the background's fetches, which bring the column `c`: the
+/// shift registers take it, the buses keep its last read, and `v` goes on. The
+/// `last` column of a line also steps down a row.
+/// https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+pub fn take_column(ppu: &mut Ppu, c: &Column, last: bool) {
+    let v = ppu.v;
+    let left = Tile {
+        lo: ppu.bg.shift_pat_lo as u8,
+        hi: ppu.bg.shift_pat_hi as u8,
+        pal_lo: ppu.bg.shift_at_lo as u8,
+        pal_hi: ppu.bg.shift_at_hi as u8,
+    };
+    timing::increment_x(ppu);
+    if last {
+        timing::increment_y(ppu);
+    }
+    let to = ppu.v;
+    hold(ppu, &left, c, v, to);
+}
+
+/// Evaluation as a whole, dots 1 to 256 of a line of the picture: the first
+/// eight sprites on the next line come into the secondary OAM. After eight it
+/// goes on, and the overflow flag goes up if it takes one more for such a
+/// sprite. Needs both OAM addresses at their start.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn evaluate(ppu: &mut Ppu) {
+    let mut next = [0xFFu8; 32];
+    let mut found: usize = 0;
+    // The sprites before `n` have been looked at, and `at` is the next one on
+    // the line.
+    let mut n: usize = 0;
+    let mut at = next_inside(ppu, 0, 64);
+    while at < 64 && found < 8 {
+        next[found * 4] = ppu.oam[at * 4];
+        next[found * 4 + 1] = ppu.oam[at * 4 + 1];
+        next[found * 4 + 2] = ppu.oam[at * 4 + 2] & 0xE3;
+        next[found * 4 + 3] = ppu.oam[at * 4 + 3];
+        found += 1;
+        n = at + 1;
+        at = next_inside(ppu, n, 64);
+    }
+    if found < 8 && n < 64 {
+        // The Y of the last sprite, which is not on the line.
+        next[found * 4] = ppu.oam[252];
+    }
+    let more = found == 8 && one_more(ppu, n);
+    ppu.spr.secondary_oam = next;
+    end_evaluation(ppu, found, more);
+}
+
+/// The first sprite from sprite `first` on that is on the next line, or `last`
+/// if none before it is. Needs `first <= last <= 64` and a line of the picture.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub fn next_inside(ppu: &Ppu, first: usize, last: usize) -> usize {
+    let mut n = first;
+    while n < last {
+        let here = inside(ppu, n / 8 * 8) >> (n % 8 * 4) as u32;
+        if here != 0 {
+            let at = n + here.trailing_zeros() as usize / 4;
+            return if at < last { at } else { last };
+        }
+        n = n / 8 * 8 + 8;
+    }
+    last
+}
+
+/// Which of the eight sprites from sprite `n` on are on the next line: bit
+/// `4 * i` for sprite `n + i`.
+#[inline(always)]
+fn inside(ppu: &Ppu, n: usize) -> u64 {
+    let ys = u8x32::from_slice(&ppu.oam[n * 4..n * 4 + 32]);
+    let row = u8x32::splat(ppu.scanline as u8);
+    let on = ys.simd_le(row) & (row - ys).simd_lt(u8x32::splat(tall(ppu.ctrl_out)));
+    on.to_bitmask() & 0x1111_1111
+}
+
+fn tall(ctrl: u8) -> u8 {
+    if ctrl & 0x20 != 0 { 16 } else { 8 }
+}
+
+/// Whether evaluation, with eight sprites found, takes one from sprite `first`
+/// on for a ninth. It looks at one byte of each, at the next one every time.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+fn one_more(ppu: &Ppu, first: usize) -> bool {
+    let mut n = first;
+    let mut byte: usize = 0;
+    while n < 64 {
+        let y = sprites::primary_byte(ppu, (n * 4 + byte) as u8);
+        if sprites::in_range(ppu.scanline, y, ppu.ctrl_out) {
+            return true;
+        }
+        n += 1;
+        byte = (byte + 1) & 3;
+    }
+    false
+}
+
+/// What evaluation leaves in its own registers when it has copied `found`
+/// sprites, and with `more` the bytes of another. Each copy takes three pairs
+/// of dots besides the one that a look takes, so the number says how far
+/// OAMADDR has gone.
+fn end_evaluation(ppu: &mut Ppu, found: usize, more: bool) {
+    let copies = if more { found + 1 } else { found };
+    let shown = ppu.spr.secondary_oam[(found * 4) & 31];
+    let y = ppu.oam[(28 - 3 * copies) * 4];
+    ppu.sprite_overflow = ppu.sprite_overflow || ppu.sprite_overflow_pending || more;
+    ppu.sprite_overflow_pending = false;
+    ppu.oam_addr = ((32 - 3 * copies) * 4) as u8;
+    ppu.spr.oam2_addr = 0;
+    ppu.spr.oam2_overflow = false;
+    ppu.spr.eval_copy_step = 0;
+    ppu.spr.eval_end = true;
+    ppu.spr.sprite0_in_next = sprites::in_range(ppu.scanline, ppu.oam[0], ppu.ctrl_out);
+    ppu.spr.oam_read_latch = shown;
+    ppu.spr.eval_from = 0;
+    ppu.spr.eval_copies = false;
+    ppu.spr.fetch_row = (ppu.scanline & 0xFF).wrapping_sub(y as u16);
+    ppu.spr.fetch_tile = shown;
+}
+
+/// The two bits of a column's palette: by the column of `v` before its step,
+/// and by the row of `to`, where `v` is after it.
+/// https://www.nesdev.org/wiki/PPU_attribute_tables
+#[inline]
+fn colors(attr: u8, v: u16, to: u16) -> u8 {
+    (attr >> (((to >> 4) & 4) | (v & 2))) & 3
+}
+
+#[inline]
+fn filled(on: bool) -> u8 {
+    if on { 0xFF } else { 0 }
+}
+
+/// The column `c` at `v` as a tile's row.
+#[inline]
+fn tile(c: &Column, v: u16, to: u16) -> Tile {
+    let own = colors(c.attr, v, to);
+    Tile { lo: c.lo, hi: c.hi, pal_lo: filled(own & 1 != 0), pal_hi: filled(own & 2 != 0) }
+}
+
+#[inline]
+fn pair(a: u8, b: u8) -> u16 {
+    a as u16 * 256 + b as u16
+}
+
+/// The background's registers after the column `c` at `v`, from which `v` has
+/// gone on to `to`, with the tile `left` before it.
+fn hold(ppu: &mut Ppu, left: &Tile, c: &Column, v: u16, to: u16) {
+    let own = tile(c, v, to);
+    ppu.v = v;
+    ppu.pixel.own = pixel::own_address(ppu);
+    ppu.bg.latch_nt = c.name;
+    let at = background::pt_addr(ppu) + 8;
+    ppu.v = to;
+    ppu.addr_latch = (at & 0xFF) as u8;
+    ppu.bg.addr_high = (at >> 8) as u8;
+    ppu.bus_data = c.hi;
+    ppu.bg.latch_at = c.attr;
+    ppu.bg.latch_lo = c.lo;
+    ppu.bg.latch_hi = c.hi;
+    ppu.bg.shift_pat_lo = pair(left.lo, own.lo);
+    ppu.bg.shift_pat_hi = pair(left.hi, own.hi);
+    ppu.bg.shift_at_lo = pair(left.pal_lo, own.pal_lo);
+    ppu.bg.shift_at_hi = pair(left.pal_hi, own.pal_hi);
+}
+
+/// The end of a line's 32 columns from `v` on, `c` the last and `left` the one
+/// before it.
+fn end_row(ppu: &mut Ppu, left: &Tile, c: &Column, v: u16) {
+    ppu.v = right(v, 32);
+    timing::increment_y(ppu);
+    let to = ppu.v;
+    hold(ppu, left, c, right(v, 31), to);
+    ppu.dot = 257;
+}
+
+/// What the two fetches of a name at `v` leave that no tile uses.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_337-340
+fn hold_name(ppu: &mut Ppu, name: u8) {
+    let at = background::nt_addr(ppu.v);
+    ppu.addr_latch = (at & 0xFF) as u8;
+    ppu.bg.addr_high = (at >> 8) as u8;
+    ppu.bg.latch_nt = name;
+    ppu.bus_data = name;
+    ppu.pixel.own = pixel::own_address(ppu);
+}
+
+/// What the way of the pixels holds at dot 257, after the tiles `a` and `b`,
+/// of which `a` starts eight pixels before the last shift of the line.
+/// https://www.nesdev.org/wiki/PPU_rendering#Preface
+fn leave_pixels(ppu: &mut Ppu, a: &Tile, b: &Tile) {
+    let first = late_pixel(ppu, a, b, 252);
+    let second = late_pixel(ppu, a, b, 253);
+    let third = late_pixel(ppu, a, b, 254);
+    ppu.pixel.color = palette::grey(palette::read_color(&ppu.palette, first as u16, 0), ppu.pixel.mask);
+    ppu.pixel.out = [second, third];
+    ppu.pixel.sprite = front(ppu, 255);
+    ppu.pixel.tile_lo = (pair(a.lo, b.lo) >> 1) as u8;
+    ppu.pixel.tile_hi = (pair(a.hi, b.hi) >> 1) as u8;
+    ppu.pixel.attr_lo = (pair(a.pal_lo, b.pal_lo) >> 1) as u8;
+    ppu.pixel.attr_hi = (pair(a.pal_hi, b.pal_hi) >> 1) as u8;
+}
+
+/// Which color shows in column `x`, from 248 on, as an address in the palette.
+fn late_pixel(ppu: &Ppu, a: &Tile, b: &Tile, x: u16) -> u8 {
+    let at = x - 248 + (ppu.pixel.fine_x & 7) as u16;
+    let back = if at < 8 { behind(ppu, a, at, x) } else { behind(ppu, b, at - 8, x) };
+    mix(back, over(ppu, front(ppu, x), x))
+}
+
+/// The background's pixel of column `x` where that is pixel `i` of the tile
+/// `t`: an address in the palette, or 0 where nothing of it shows.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+fn behind(ppu: &Ppu, t: &Tile, i: u16, x: u16) -> u8 {
+    let bit = 7 - i;
+    let color = (((t.hi >> bit) & 1) * 2) | ((t.lo >> bit) & 1);
+    if ppu.mask_out & 0x08 == 0 || color == 0 || x < 8 && ppu.mask_out & 0x02 == 0 {
+        0
+    } else {
+        (((t.pal_hi >> bit) & 1) * 8) | (((t.pal_lo >> bit) & 1) * 4) | color
+    }
+}
+
+/// The sprites' pixel `sprite` of column `x`, 0 if they are off or clipped.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+fn over(ppu: &Ppu, sprite: u8, x: u16) -> u8 {
+    if ppu.mask_out & 0x10 == 0 || x < 8 && ppu.mask_out & 0x04 == 0 { 0 } else { sprite }
+}
+
+/// Which of the two shows.
+/// https://www.nesdev.org/wiki/PPU_sprite_priority
+fn mix(back: u8, sprite: u8) -> u8 {
+    if sprite == 0 || back != 0 && sprite & 0x10 != 0 { back } else { 0x10 | (sprite & 0x0F) }
+}
+
+/// The sprites' pixel of column `x` in a line that starts with [`at_start`],
+/// as `sprites::front_pixel` gives it.
+/// https://www.nesdev.org/wiki/PPU_sprite_priority
+fn front(ppu: &Ppu, x: u16) -> u8 {
+    let mut i: usize = 0;
+    while i < 8 {
+        let from = ppu.spr.x[i] as u16;
+        if from <= x && x < from + 8 {
+            let bit = 7 + from - x;
+            let color = (((ppu.spr.pat_hi[i] >> bit) & 1) * 2) | ((ppu.spr.pat_lo[i] >> bit) & 1);
+            if color != 0 {
+                let attr = ppu.spr.attr[i];
+                let zero = if ppu.spr.is_zero[i] { 0x20 } else { 0 };
+                return zero | ((attr & 0x20) / 2) | ((attr & 0x03) * 4) | color;
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+/// The sprites' registers after the 256 shifts of a line: every counter has
+/// run out, and only a sprite at the right edge has something left.
+/// https://www.nesdev.org/wiki/PPU_rendering#Preface
+fn spend_sprites(ppu: &mut Ppu) {
+    let mut i: usize = 0;
+    while i < 8 {
+        let x = ppu.spr.x[i] as u32;
+        if x > 248 {
+            ppu.spr.pat_lo[i] = ((ppu.spr.pat_lo[i] as u32) << (256 - x)) as u8;
+            ppu.spr.pat_hi[i] = ((ppu.spr.pat_hi[i] as u32) << (256 - x)) as u8;
+        } else {
+            ppu.spr.pat_lo[i] = 0;
+            ppu.spr.pat_hi[i] = 0;
+        }
+        ppu.spr.x[i] = 0;
+        ppu.spr.active[i] = true;
+        i += 1;
+    }
+}
+
+/// The row that this line fetches of sprite `i` of the secondary OAM. The
+/// sprite may have no such row.
+#[inline]
+fn row_of(ppu: &Ppu, i: usize) -> u16 {
+    (ppu.scanline & 0xFF).wrapping_sub(ppu.spr.secondary_oam[i * 4] as u16)
+}
+
+/// Whether it has, so that its patterns count.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+#[inline]
+pub fn on_line(ppu: &Ppu, i: usize) -> bool {
+    row_of(ppu, i) < tall(ppu.ctrl_out) as u16
+}
+
+/// Where the low byte of that row is. The high one is eight further on.
+#[inline]
+pub fn sprite_address(ppu: &Ppu, i: usize) -> u16 {
+    let tile = ppu.spr.secondary_oam[i * 4 + 1];
+    let attr = ppu.spr.secondary_oam[i * 4 + 2] & 0xE3;
+    sprites::sprite_pattern_addr(ppu.ctrl_out, row_of(ppu, i), tile, attr)
+}
+
+/// Sprite `i`'s own registers, with the bytes of its row in the pattern.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn load_sprite(ppu: &mut Ppu, i: usize, lo: u8, hi: u8) {
+    let attr = ppu.spr.secondary_oam[i * 4 + 2] & 0xE3;
+    let shown = on_line(ppu, i);
+    ppu.spr.fetch_attr = attr;
+    ppu.spr.attr[i] = attr;
+    ppu.spr.x[i] = ppu.spr.secondary_oam[i * 4 + 3];
+    ppu.spr.pat_lo[i] = if shown { turned(lo, attr) } else { 0 };
+    ppu.spr.pat_hi[i] = if shown { turned(hi, attr) } else { 0 };
+}
+
+/// A byte of a pattern as a sprite with these attributes shows it.
+/// https://www.nesdev.org/wiki/PPU_OAM#Byte_2
+#[inline]
+fn turned(byte: u8, attr: u8) -> u8 {
+    if attr & 0x40 != 0 { byte.reverse_bits() } else { byte }
+}
+
+/// The secondary OAM shows its first byte again in the last dots of a line.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn show_first(ppu: &mut Ppu) {
+    let first = ppu.spr.secondary_oam[0];
+    ppu.spr.oam_read_latch = first;
+    ppu.spr.fetch_row = (ppu.scanline & 0xFF).wrapping_sub(first as u16);
+    ppu.spr.fetch_tile = first;
+}
