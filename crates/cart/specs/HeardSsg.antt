@@ -1,0 +1,466 @@
+-- The Sunsoft 5B's three channels from change to change. https://www.nesdev.org/wiki/Sunsoft_5B_audio
+--
+-- In every sixteenth cycle five counters go up. Each turns something as it begins again, and nothing else ever moves:
+-- the outputs of three tones, that of the noise with its shift register, and the envelope's place.
+
+from Prim.Native.Nat use min, suc, ℕ
+from Rattle.cart.specs.Cart use cart_sound
+from Rattle.cart.specs.HeardWaves use Turning, turned_by, turning, turning_begins, turning_on
+from Rattle.cart.specs.Iterate use either, if_false, if_true, iterate
+from Rattle.cart.specs.ManyCells use around, before_due, dues
+from Rattle.cart.specs.ManyParts use cart_sounded
+from Rattle.cart.specs.ManyPulses use Bytes
+from Rattle.cart.specs.ManySound use ssg_clocks
+from Rattle.cart.specs.ManySsg use
+    noise_step, place_turn, ssg_bits, ssg_high, ssg_level, ssg_mixed, ssg_noise_period, ssg_sound_after,
+    ssg_tone_period
+from Rattle.cart.specs.Sound use chip_byte, ssg_ramp, ssg_sound, vram_word
+from Rattle.cart.types use
+    Board, Cart,
+    board-sound-Sound as Sound,
+    board-sound-SoundChip as SoundChip,
+    streams-Envelope as Envelope,
+    streams-Noise as Noise,
+    streams-Tone as Tone
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌,
+    ◌≤◌, ◌||◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.Nat use div-div-eq-div-mul
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- What `src/streams.rt` works out
+-- ============================================================================
+
+-- Cycles that can be told at once.
+abbrev pub ssg_room : Cart → ℕ
+ssg_room c = elim c.board [ Board.Fme7 _ ↦ cond (leb 4129 (length c.vram)) 1073741824 0 | _ ↦ 0 ]
+
+-- A channel without volume, and one that doesn't look at an output: `mask` is the bit of register 7 that says so.
+abbrev pub ssg_silent : (v : List ℕ) (channel : ℕ) → Bool
+ssg_silent v channel =
+    eqb (bit_and (chip_byte v (8 + channel)) 16) 0 && eqb (bit_and (chip_byte v (8 + channel)) 15) 0
+
+abbrev pub ssg_deaf : (v : List ℕ) (channel mask : ℕ) → Bool
+ssg_deaf v channel mask = ssg_silent v channel || not (eqb (bit_and (chip_byte v 7) mask) 0)
+
+-- Whether nobody hears the noise, and whether nobody hears the envelope.
+abbrev pub noise_unheard : List ℕ → Bool
+noise_unheard v = ssg_deaf v 0 8 && (ssg_deaf v 1 16 && ssg_deaf v 2 32)
+
+abbrev pub envelope_unheard : List ℕ → Bool
+envelope_unheard v =
+    eqb (bit_and (chip_byte v 8) 16) 0
+    && (eqb (bit_and (chip_byte v 9) 16) 0 && eqb (bit_and (chip_byte v 10) 16) 0)
+
+-- The cycle in which a counter begins again first. If nobody hears what it turns, that is never.
+abbrev pub ssg_first : (v : List ℕ) (at period : ℕ) → ℕ
+ssg_first v at period = before_due (chip_byte v 17) 16 + 16 * before_due (vram_word v at) period
+
+abbrev pub ssg_next : (v : List ℕ) (at period : ℕ) (unheard : Bool) → ℕ
+ssg_next v at period unheard = cond unheard 4294967295 (ssg_first v at period)
+
+abbrev pub ssg_every : (period : ℕ) → ℕ
+ssg_every period = 16 * around period
+
+abbrev pub ssg_tone_now : (v : List ℕ) (channel mask : ℕ) → Tone
+ssg_tone_now v channel mask =
+    record {
+        high = ssg_high v mask;
+        next = ssg_next v (4114 + channel * 2) (ssg_tone_period v channel) (ssg_deaf v channel mask);
+        period = ssg_every (ssg_tone_period v channel);
+    }
+
+abbrev pub ssg_noise_now : List ℕ → Noise
+ssg_noise_now v =
+    record {
+        high = ssg_high v 8;
+        bits = ssg_bits v;
+        next = ssg_next v 4120 (ssg_noise_period v) (noise_unheard v);
+        period = ssg_every (ssg_noise_period v);
+    }
+
+abbrev pub ssg_envelope_now : List ℕ → Envelope
+ssg_envelope_now v =
+    record {
+        place = chip_byte v 32;
+        shape = chip_byte v 13;
+        next = ssg_next v 4122 (vram_word v 4107) (envelope_unheard v);
+        period = ssg_every (vram_word v 4107);
+    }
+
+-- At cycle `at`, which is no later than the next turn.
+abbrev pub tone_past : (t : Tone) (at : ℕ) → Tone
+tone_past t at =
+    cond (eqb t.next at) (record { high = not t.high; next = t.next + t.period; period = t.period }) t
+
+abbrev noise_turned : Noise → Noise
+noise_turned n =
+    let turned = noise_step (n.high, n.bits) in
+    record { high = turned.0; bits = turned.1; next = n.next + n.period; period = n.period }
+
+abbrev pub noise_past : (n : Noise) (at : ℕ) → Noise
+noise_past n at = cond (eqb n.next at) (noise_turned n) n
+
+abbrev envelope_turned : Envelope → Envelope
+envelope_turned e =
+    record { place = place_turn e.shape e.place; shape = e.shape; next = e.next + e.period; period = e.period }
+
+abbrev pub envelope_past : (e : Envelope) (at : ℕ) → Envelope
+envelope_past e at = cond (eqb e.next at) (envelope_turned e) e
+
+-- The next turn of any.
+abbrev pub ssg_soonest : (a b c : Tone) (noise : Noise) (envelope : Envelope) → ℕ
+ssg_soonest a b c noise envelope = min (min (min a.next b.next) c.next) (min noise.next envelope.next)
+
+-- ============================================================================
+-- When a counter begins again
+-- ============================================================================
+
+-- One with a turn after `a` steps and then after every `q`, by the end of step `n`.
+abbrev due_by : (a q n : ℕ) → ℕ
+due_by a q n = cond (leb n a) 0 (1 + (n - a - 1) / q)
+
+due_later : (a q n : ℕ) → a < n → due_by a q n ≡ 1 + (n - a - 1) / q
+due_later a q n past =
+    let late : leb n a ≡ false = grind only (past) in
+    if_false 0 (1 + (n - a - 1) / q) late
+
+due_none : (a q n : ℕ) → n ≤ a → due_by a q n ≡ 0
+due_none a q n few =
+    let early : leb n a ≡ true = grind only (few) in
+    if_true 0 (1 + (n - a - 1) / q) early
+
+-- A counter that goes up in every sixteenth cycle runs out like a timer.
+sixteen_each : (a d q i : ℕ) → due_by d q (due_by a 16 (suc i)) ≡ turned_by (a + 16 * d) (16 * q) i
+sixteen_each a d q i =
+    let m : ℕ = (i - a) / 16 in
+    elim (either (leb (suc i) a)) [
+        inl early ↦
+            let sooner : suc i ≤ a = grind only (early) in
+            let less : i < a + 16 * d = omega only (sooner) in
+            let before : leb (a + 16 * d) i ≡ false = grind only (less) in
+            ap (due_by d q) (due_none a 16 (suc i) sooner)
+            ∙ due_none d q 0 omega
+            ∙ sym (if_false (suc ((i - (a + 16 * d)) / (16 * q))) 0 before)
+        | inr late ↦
+            let past : a < suc i = grind only (late) in
+            let same : 1 + (suc i - a - 1) / 16 ≡ 1 + m = omega only (past) in
+            ap (due_by d q) (due_later a 16 (suc i) past ∙ same)
+            ∙ elim (either (leb (1 + m) d)) [
+                inl sooner ↦
+                    let few : 1 + m ≤ d = grind only (sooner) in
+                    let less : i < a + 16 * d = omega only (few, past) in
+                    let before : leb (a + 16 * d) i ≡ false = grind only (less) in
+                    due_none d q (1 + m) few ∙ sym (if_false (suc ((i - (a + 16 * d)) / (16 * q))) 0 before)
+                | inr later ↦
+                    let many : d < 1 + m = grind only (later) in
+                    let more : a + 16 * d ≤ i = omega only (many, past) in
+                    let begun : leb (a + 16 * d) i ≡ true = grind only (more) in
+                    let rest : 1 + m - d - 1 ≡ (i - (a + 16 * d)) / 16 = omega only (many, past) in
+                    let one : 1 + (i - (a + 16 * d)) / (16 * q) ≡ suc ((i - (a + 16 * d)) / (16 * q)) = omega in
+                    due_later d q (1 + m) many
+                    ∙ ap (λ (x : ℕ). 1 + x / q) rest
+                    ∙ ap (λ (x : ℕ). 1 + x) (div-div-eq-div-mul (i - (a + 16 * d)) 16 q)
+                    ∙ one
+                    ∙ sym (if_true (suc ((i - (a + 16 * d)) / (16 * q))) 0 begun)
+            ]
+    ]
+
+turns_sixteenth : (at w p i : ℕ)
+    → dues w p (dues at 16 (suc i)) ≡ turned_by (before_due at 16 + 16 * before_due w p) (16 * around p) i
+turns_sixteenth at w p i = sixteen_each (before_due at 16) (before_due w p) (around p) i
+
+-- ============================================================================
+-- What is heard after each cycle
+-- ============================================================================
+
+-- What nobody hears stays here as it was.
+abbrev pub tone_voice : (v : List ℕ) (channel mask : ℕ) → ℕ → Bool
+tone_voice v channel mask =
+    turning (ssg_deaf v channel mask) not (ssg_first v (4114 + channel * 2) (ssg_tone_period v channel))
+        (ssg_every (ssg_tone_period v channel)) (ssg_high v mask)
+
+abbrev pub noise_voice : List ℕ → ℕ → Bool × ℕ
+noise_voice v =
+    turning (noise_unheard v) noise_step (ssg_first v 4120 (ssg_noise_period v)) (ssg_every (ssg_noise_period v))
+        (ssg_high v 8, ssg_bits v)
+
+abbrev pub envelope_voice : List ℕ → ℕ → ℕ
+envelope_voice v =
+    turning (envelope_unheard v) (place_turn (chip_byte v 13)) (ssg_first v 4122 (vram_word v 4107))
+        (ssg_every (vram_word v 4107)) (chip_byte v 32)
+
+abbrev pub ssg_voices : List ℕ → ℕ → Sound
+ssg_voices v i =
+    ssg_mixed v (tone_voice v 0 1 i) (tone_voice v 1 2 i) (tone_voice v 2 4 i) (noise_voice v i).1 (envelope_voice v i)
+
+-- A channel's level, by what its registers say: `fixed` if it leaves the envelope alone, `low` without volume,
+-- `free` and `clear` if it doesn't look at the tone or the noise.
+abbrev put : (high free quiet clear fixed low : Bool) (x y : ℕ) → ℕ
+put high free quiet clear fixed low x y =
+    cond (not ((high || free) && (quiet || clear))) 0 (cond (not fixed) x (cond low 0 y))
+
+nothing : (b : Bool) → ◌≡◌ {A = ℕ} (cond b 0 0) 0
+nothing true = refl
+nothing false = refl
+
+put_tone : (high now free quiet clear fixed low : Bool) (x y : ℕ) → ((fixed && low) || free) ≡ true
+    → put high free quiet clear fixed low x y ≡ put now free quiet clear fixed low x y
+put_tone true true free quiet clear fixed low x y _ = refl
+put_tone false false free quiet clear fixed low x y _ = refl
+put_tone true false true quiet clear fixed low x y _ = refl
+put_tone false true true quiet clear fixed low x y _ = refl
+put_tone true false false quiet clear true true x y _ = nothing (not (quiet || clear)) ∙ sym (nothing true)
+put_tone false true false quiet clear true true x y _ = nothing true ∙ sym (nothing (not (quiet || clear)))
+put_tone true false false quiet clear true false x y is = cc only (is)
+put_tone false true false quiet clear true false x y is = cc only (is)
+put_tone true false false quiet clear false low x y is = cc only (is)
+put_tone false true false quiet clear false low x y is = cc only (is)
+
+put_noise : (high free quiet now clear fixed low : Bool) (x y : ℕ) → ((fixed && low) || clear) ≡ true
+    → put high free quiet clear fixed low x y ≡ put high free now clear fixed low x y
+put_noise high free true true clear fixed low x y _ = refl
+put_noise high free false false clear fixed low x y _ = refl
+put_noise high free true false true fixed low x y _ = refl
+put_noise high free false true true fixed low x y _ = refl
+put_noise high free true false false true true x y _ =
+    nothing (not ((high || free) && true)) ∙ sym (nothing (not ((high || free) && false)))
+put_noise high free false true false true true x y _ =
+    nothing (not ((high || free) && false)) ∙ sym (nothing (not ((high || free) && true)))
+put_noise high free true false false true false x y is = cc only (is)
+put_noise high free false true false true false x y is = cc only (is)
+put_noise high free true false false false low x y is = cc only (is)
+put_noise high free false true false false low x y is = cc only (is)
+
+put_ramp : (high free quiet clear fixed low : Bool) (x now y : ℕ) → fixed ≡ true
+    → put high free quiet clear fixed low x y ≡ put high free quiet clear fixed low now y
+put_ramp high free quiet clear true low x now y _ = refl
+put_ramp high free quiet clear false low x now y is = cc only (is)
+
+-- A channel's level stays the same if what it doesn't hear is left as it was.
+level_kept : (off volume shape mask : ℕ) (u un ue : Bool) (high now : Bool) (n n0 : Bool × ℕ) (e e0 : ℕ)
+    → (u ≡ true
+        → ((eqb (bit_and volume 16) 0 && eqb (bit_and volume 15) 0) || not (eqb (bit_and off mask) 0)) ≡ true)
+    → (un ≡ true
+        → ((eqb (bit_and volume 16) 0 && eqb (bit_and volume 15) 0) || not (eqb (bit_and off (mask * 8)) 0)) ≡ true)
+    → (ue ≡ true → eqb (bit_and volume 16) 0 ≡ true)
+    → ssg_level off volume shape mask high (ltb n.1 65536) e
+        ≡ ssg_level off volume shape mask (cond u now high) (ltb (cond un n0 n).1 65536) (cond ue e0 e)
+level_kept off volume shape mask u un ue high now n n0 e e0 deaf unheard fixed =
+    first u deaf ∙ then un unheard ∙ last ue fixed
+  where
+    free : Bool
+    free = not (eqb (bit_and off mask) 0)
+
+    clear : Bool
+    clear = not (eqb (bit_and off (mask * 8)) 0)
+
+    ramp : ℕ → ℕ
+    ramp p = ssg_ramp shape (bit_and p 63)
+
+    flat : Bool
+    flat = eqb (bit_and volume 16) 0
+
+    low : Bool
+    low = eqb (bit_and volume 15) 0
+
+    loud : ℕ
+    loud = bit_and volume 15 * 2 + 1
+
+    first : (k : Bool) → (k ≡ true → ((flat && low) || free) ≡ true)
+        → put high free (ltb n.1 65536) clear flat low (ramp e) loud
+            ≡ put (cond k now high) free (ltb n.1 65536) clear flat low (ramp e) loud
+    first true is = put_tone high now free (ltb n.1 65536) clear flat low (ramp e) loud (is refl)
+    first false is = refl
+
+    then : (k : Bool) → (k ≡ true → ((flat && low) || clear) ≡ true)
+        → put (cond u now high) free (ltb n.1 65536) clear flat low (ramp e) loud
+            ≡ put (cond u now high) free (ltb (cond k n0 n).1 65536) clear flat low (ramp e) loud
+    then true is =
+        put_noise (cond u now high) free (ltb n.1 65536) (ltb n0.1 65536) clear flat low (ramp e) loud (is refl)
+    then false is = refl
+
+    last : (k : Bool) → (k ≡ true → flat ≡ true)
+        → put (cond u now high) free (ltb (cond un n0 n).1 65536) clear flat low (ramp e) loud
+            ≡ put (cond u now high) free (ltb (cond un n0 n).1 65536) clear flat low (ramp (cond k e0 e)) loud
+    last true is =
+        put_ramp (cond u now high) free (ltb (cond un n0 n).1 65536) clear flat low (ramp e) (ramp e0) loud (is refl)
+    last false is = refl
+
+both_first : (a b : Bool) → (a && b) ≡ true → a ≡ true
+both_first true b is = refl
+both_first false b is = is
+
+both_second : (a b : Bool) → (a && b) ≡ true → b ≡ true
+both_second true b is = is
+both_second false b is = cc only (is)
+
+-- Theorem: the sound after cycle `i` is that of the five counters' turns by then.
+chip_after : (i : ℕ) (v : List ℕ) → 4129 ≤ length v → Bytes v → ssg_sound (ssg_clocks (suc i) v) ≡ ssg_voices v i
+chip_after i v long bytes =
+    let at : ℕ = chip_byte v 17 in
+    let k : ℕ = dues at 16 (suc i) in
+    let e0 : ℕ = chip_byte v 32 in
+    let n0 : Bool × ℕ = (ssg_high v 8, ssg_bits v) in
+    let tone : (channel mask : ℕ) → Bool = λ channel mask.
+        iterate not
+            (turned_by (ssg_first v (4114 + channel * 2) (ssg_tone_period v channel))
+                (ssg_every (ssg_tone_period v channel)) i)
+            (ssg_high v mask) in
+    let turned : (channel mask : ℕ)
+            → iterate not (dues (vram_word v (4114 + channel * 2)) (ssg_tone_period v channel) k) (ssg_high v mask)
+                ≡ tone channel mask = λ channel mask.
+        ap (λ (m : ℕ). iterate not m (ssg_high v mask))
+            (turns_sixteenth at (vram_word v (4114 + channel * 2)) (ssg_tone_period v channel) i) in
+    let n : Bool × ℕ =
+        iterate noise_step (turned_by (ssg_first v 4120 (ssg_noise_period v)) (ssg_every (ssg_noise_period v)) i) n0 in
+    let hissed : iterate noise_step (dues (vram_word v 4120) (ssg_noise_period v) k) n0 ≡ n =
+        ap (λ (m : ℕ). iterate noise_step m n0) (turns_sixteenth at (vram_word v 4120) (ssg_noise_period v) i) in
+    let e : ℕ =
+        iterate (place_turn (chip_byte v 13))
+            (turned_by (ssg_first v 4122 (vram_word v 4107)) (ssg_every (vram_word v 4107)) i) e0 in
+    let moved : iterate (place_turn (chip_byte v 13)) (dues (vram_word v 4122) (vram_word v 4107) k) e0 ≡ e =
+        ap (λ (m : ℕ). iterate (place_turn (chip_byte v 13)) m e0)
+            (turns_sixteenth at (vram_word v 4122) (vram_word v 4107) i) in
+    let un : Bool = noise_unheard v in
+    let ue : Bool = envelope_unheard v in
+    let flat : ℕ → Bool = λ register. eqb (bit_and (chip_byte v register) 16) 0 in
+    let one = level_kept (chip_byte v 7) (chip_byte v 8) (chip_byte v 13) 1 (ssg_deaf v 0 1) un ue (tone 0 1)
+        (ssg_high v 1) n n0 e e0 (λ is. is) (both_first (ssg_deaf v 0 8) (ssg_deaf v 1 16 && ssg_deaf v 2 32))
+        (both_first (flat 8) (flat 9 && flat 10)) in
+    let two = level_kept (chip_byte v 7) (chip_byte v 9) (chip_byte v 13) 2 (ssg_deaf v 1 2) un ue (tone 1 2)
+        (ssg_high v 2) n n0 e e0 (λ is. is)
+        (λ is. both_first (ssg_deaf v 1 16) (ssg_deaf v 2 32)
+            (both_second (ssg_deaf v 0 8) (ssg_deaf v 1 16 && ssg_deaf v 2 32) is))
+        (λ is. both_first (flat 9) (flat 10) (both_second (flat 8) (flat 9 && flat 10) is)) in
+    let three = level_kept (chip_byte v 7) (chip_byte v 10) (chip_byte v 13) 4 (ssg_deaf v 2 4) un ue (tone 2 4)
+        (ssg_high v 4) n n0 e e0 (λ is. is)
+        (λ is. both_second (ssg_deaf v 1 16) (ssg_deaf v 2 32)
+            (both_second (ssg_deaf v 0 8) (ssg_deaf v 1 16 && ssg_deaf v 2 32) is))
+        (λ is. both_second (flat 9) (flat 10) (both_second (flat 8) (flat 9 && flat 10) is)) in
+    ssg_sound_after (suc i) v long bytes
+    ∙ (λ j. ssg_mixed v (turned 0 1 j) (turned 1 2 j) (turned 2 4 j) (hissed j).1 (moved j))
+    ∙ (λ j. record { chip = SoundChip.Sunsoft5b; level = one j; second = two j; third = three j })
+
+-- ============================================================================
+-- Where each stands, and its next turn
+-- ============================================================================
+
+abbrev pub ToneRuns : (f : ℕ → Bool) → (from until : ℕ) → Tone → Type 0
+ToneRuns f from until t = Turning not f from until t.next t.period t.high
+
+abbrev pub NoiseRuns : (f : ℕ → Bool × ℕ) → (from until : ℕ) → Noise → Type 0
+NoiseRuns f from until n = Turning noise_step f from until n.next n.period (n.high, n.bits)
+
+abbrev pub EnvelopeRuns : (f : ℕ → ℕ) → (from until : ℕ) → Envelope → Type 0
+EnvelopeRuns f from until e = Turning (place_turn e.shape) f from until e.next e.period e.place
+
+every_fits : (p : ℕ) → p < 65536 → (0 < ssg_every p) × (ssg_every p ≤ 1048576)
+every_fits p small =
+    let some : 0 < around p = grind_qf only in
+    let few : around p ≤ 65535 = grind_qf only (small) in
+    (omega only (some), omega only (few))
+
+pub tone_begins : (v : List ℕ) (channel mask until : ℕ) → until ≤ 4294967295
+    → ToneRuns (tone_voice v channel mask) 0 until (ssg_tone_now v channel mask)
+tone_begins v channel mask until short =
+    let small : ssg_tone_period v channel < 65536 =
+        omega only (bit_and-two-pow-sub-one 12 (vram_word v (4096 + channel * 2))) in
+    let fits = every_fits (ssg_tone_period v channel) small in
+    turning_begins (ssg_deaf v channel mask) not (ssg_first v (4114 + channel * 2) (ssg_tone_period v channel))
+        (ssg_every (ssg_tone_period v channel)) until (ssg_high v mask) short fits.0 fits.1
+
+pub noise_begins : (v : List ℕ) (until : ℕ) → until ≤ 4294967295 → NoiseRuns (noise_voice v) 0 until (ssg_noise_now v)
+noise_begins v until short =
+    let small : ssg_noise_period v < 65536 = omega only (bit_and-two-pow-sub-one 5 (chip_byte v 6)) in
+    let fits = every_fits (ssg_noise_period v) small in
+    turning_begins (noise_unheard v) noise_step (ssg_first v 4120 (ssg_noise_period v)) (ssg_every (ssg_noise_period v))
+        until (ssg_high v 8, ssg_bits v) short fits.0 fits.1
+
+pub envelope_begins : (v : List ℕ) (until : ℕ) → until ≤ 4294967295 → Bytes v
+    → EnvelopeRuns (envelope_voice v) 0 until (ssg_envelope_now v)
+envelope_begins v until short bytes =
+    let small : vram_word v 4107 < 65536 = omega only (bytes 4107, bytes 4108) in
+    let fits = every_fits (vram_word v 4107) small in
+    turning_begins (envelope_unheard v) (place_turn (chip_byte v 13)) (ssg_first v 4122 (vram_word v 4107))
+        (ssg_every (vram_word v 4107)) until (chip_byte v 32) short fits.0 fits.1
+
+pub tone_on : (f : ℕ → Bool) (from at until : ℕ) (t : Tone) → from ≤ at → at ≤ t.next → at < until
+    → ToneRuns f from until t → ToneRuns f at until (tone_past t at) × (at < (tone_past t at).next)
+tone_on f from at until t later by short runs =
+    by_case (eqb t.next at) (turning_on not f from at until t.next t.period t.high later by short runs)
+  where
+    by_case : (b : Bool)
+        → Turning not f at until (cond b (t.next + t.period) t.next) t.period (cond b (not t.high) t.high)
+            × (at < cond b (t.next + t.period) t.next)
+        → (let past : Tone = cond b (record { high = not t.high; next = t.next + t.period; period = t.period }) t in
+            ToneRuns f at until past × (at < past.next))
+    by_case true holds = holds
+    by_case false holds = holds
+
+pub noise_on : (f : ℕ → Bool × ℕ) (from at until : ℕ) (n : Noise) → from ≤ at → at ≤ n.next → at < until
+    → NoiseRuns f from until n → NoiseRuns f at until (noise_past n at) × (at < (noise_past n at).next)
+noise_on f from at until n later by short runs =
+    by_case (eqb n.next at) (turning_on noise_step f from at until n.next n.period (n.high, n.bits) later by short runs)
+  where
+    by_case : (b : Bool)
+        → Turning noise_step f at until (cond b (n.next + n.period) n.next) n.period
+                (cond b (noise_step (n.high, n.bits)) (n.high, n.bits))
+            × (at < cond b (n.next + n.period) n.next)
+        → NoiseRuns f at until (cond b (noise_turned n) n) × (at < (cond b (noise_turned n) n).next)
+    by_case true holds = holds
+    by_case false holds = holds
+
+pub envelope_on : (f : ℕ → ℕ) (from at until : ℕ) (e : Envelope) → from ≤ at → at ≤ e.next → at < until
+    → EnvelopeRuns f from until e
+    → EnvelopeRuns f at until (envelope_past e at) × (at < (envelope_past e at).next)
+envelope_on f from at until e later by short runs =
+    by_case (eqb e.next at)
+        (turning_on (place_turn e.shape) f from at until e.next e.period e.place later by short runs)
+  where
+    by_case : (b : Bool)
+        → Turning (place_turn e.shape) f at until (cond b (e.next + e.period) e.next) e.period
+                (cond b (place_turn e.shape e.place) e.place)
+            × (at < cond b (e.next + e.period) e.next)
+        → EnvelopeRuns f at until (cond b (envelope_turned e) e) × (at < (cond b (envelope_turned e) e).next)
+    by_case true holds = holds
+    by_case false holds = holds
+
+-- The same, said of what is equal.
+pub tone_as : (f : ℕ → Bool) (from from' until : ℕ) (t t' : Tone) → from ≡ from' → t ≡ t'
+    → ToneRuns f from until t → ToneRuns f from' until t'
+tone_as f from from' until t t' here same runs =
+    subst (λ (x : ℕ). ToneRuns f x until t') here (subst (λ (x : Tone). ToneRuns f from until x) same runs)
+
+pub noise_as : (f : ℕ → Bool × ℕ) (from from' until : ℕ) (n n' : Noise) → from ≡ from' → n ≡ n'
+    → NoiseRuns f from until n → NoiseRuns f from' until n'
+noise_as f from from' until n n' here same runs =
+    subst (λ (x : ℕ). NoiseRuns f x until n') here (subst (λ (x : Noise). NoiseRuns f from until x) same runs)
+
+pub envelope_as : (f : ℕ → ℕ) (from from' until : ℕ) (e e' : Envelope) → from ≡ from' → e ≡ e'
+    → EnvelopeRuns f from until e → EnvelopeRuns f from' until e'
+envelope_as f from from' until e e' here same runs =
+    subst (λ (x : ℕ). EnvelopeRuns f x until e') here (subst (λ (x : Envelope). EnvelopeRuns f from until x) same runs)
+
+-- ============================================================================
+-- Of a cartridge
+-- ============================================================================
+
+long_enough : (b : Bool) (n : ℕ) → 0 < n → n ≤ cond b 1073741824 0 → b ≡ true
+long_enough true n some within = refl
+long_enough false n some within = absurd (omega only (some, within))
+
+-- Theorem: the sound after cycle `i`.
+pub ssg_sounds : (c : Cart) (n i : ℕ) → Bytes c.vram → 0 < n → n ≤ ssg_room c
+    → cart_sound (cart_sounded (suc i) c) ≡ ssg_voices c.vram i
+ssg_sounds c n i bytes some within =
+    elim c.board as (λ (b : Board). n ≤ ssg_room (record c { board = b })
+        → cart_sound (cart_sounded (suc i) (record c { board = b })) ≡ ssg_voices c.vram i) [
+        Board.Fme7 _ ↦ λ room.
+            let long : leb 4129 (length c.vram) ≡ true = long_enough (leb 4129 (length c.vram)) n some room in
+            chip_after i c.vram (grind only (long)) bytes
+        | _ ↦ λ room. absurd (omega only (some, room))
+    ] within
