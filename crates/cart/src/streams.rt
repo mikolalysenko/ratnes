@@ -6,12 +6,14 @@
 
 ghost { from Prim.Native.Nat use min };
 
+use crate::board::fme7_sound::{ssg_ramp, SSG_VRAM};
 use crate::board::mmc5::vram_byte;
 use crate::board::mmc5_sound::{FIRST, FRAME, FRAME_CYCLES, HALF, MMC5_VRAM, SECOND};
 use crate::board::ntbank::NtbankKind;
 use crate::board::ntbank_vrc6::{vrc6_period, vrc6_pulse, VRC6_VRAM};
-use crate::board::sound::{chip_byte, vram_word, CHIP};
+use crate::board::sound::{chip_byte, vram_word, Sound, SoundChip, CHIP};
 use crate::heard::{add, HeldSound};
+use crate::many_sound::before_due;
 use crate::{Board, Cart};
 
 pub fn least(a: u32, b: u32) -> u32
@@ -285,5 +287,244 @@ fn vrc6_saw(vram: &[u8]) -> Saw
         place: chip_byte(vram, 18),
         level,
         rate,
+    }
+}
+
+// ---- Sunsoft 5B. https://www.nesdev.org/wiki/Sunsoft_5B_audio ----
+
+/// A tone's output. It turns over in cycle `next`, and then every `period` cycles.
+#[derive(Clone, Copy)]
+struct Tone {
+    high: bool,
+    next: u32,
+    period: u32,
+}
+
+/// The same for the noise's output, which moves its shift register as it falls.
+#[derive(Clone, Copy)]
+struct Noise {
+    high: bool,
+    bits: u32,
+    next: u32,
+    period: u32,
+}
+
+/// Where the envelope is. It goes on in cycle `next`, and then every `period` cycles.
+#[derive(Clone, Copy)]
+struct Envelope {
+    place: u8,
+    shape: u8,
+    next: u32,
+    period: u32,
+}
+
+/// Takes the tone past its next turn if that comes in cycle `at`.
+#[inline(always)]
+fn tone_past(t: &mut Tone, at: u32)
+    requires room { t.old.next ≡ at → t.old.next + t.old.period < 2 ^ 32 }
+    ensures sem { t.new ≡ specs.tone_past t.old at }
+{
+    if t.next == at {
+        t.high = !t.high;
+        t.next += t.period;
+    }
+}
+
+/// The same for the noise.
+#[inline(always)]
+fn noise_past(n: &mut Noise, at: u32)
+    requires room { n.old.next ≡ at → n.old.next + n.old.period < 2 ^ 32 }
+    ensures sem { n.new ≡ specs.noise_past n.old at }
+{
+    if n.next == at {
+        if n.high {
+            let bit = if n.bits / 65536 == n.bits / 8192 % 2 { 1 } else { 0 };
+            n.bits = n.bits % 65536 * 2 + bit;
+        }
+        n.high = !n.high;
+        n.next += n.period;
+    }
+}
+
+/// The same for the envelope.
+#[inline(always)]
+fn envelope_past(e: &mut Envelope, at: u32)
+    requires room { e.old.next ≡ at → e.old.next + e.old.period < 2 ^ 32 }
+    ensures sem { e.new ≡ specs.envelope_past e.old at }
+{
+    if e.next == at {
+        let place = e.place & 0x3F;
+        let over: u8 = if (e.shape & 0x09) == 0x08 { 0 } else { 32 };
+        e.place = if place == 63 { over } else { place + 1 };
+        e.next += e.period;
+    }
+}
+
+/// So many cycles can be told at once: enough, but none for another board.
+pub fn ssg_room(cart: &Cart) -> u32
+    ensures sem { result ≡ specs.ssg_room cart.now }
+{
+    match &cart.board {
+        Board::Fme7(_) => {}
+        _ => return 0,
+    }
+    if cart.vram.len() < SSG_VRAM { 0 } else { 0x4000_0000 }
+}
+
+/// What a Sunsoft 5B puts out in the next `cycles`.
+pub fn ssg(cart: &Cart, cycles: u32, out: &mut Vec<HeldSound>)
+    requires some { 0 < cycles }
+    requires calm { cycles ≤ specs.ssg_room cart.now }
+    ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.sounds_each cycles cart.now }
+{
+    let vram: &[u8] = &cart.vram;
+    let mut a = ssg_tone(vram, 0, 0x01);
+    let mut b = ssg_tone(vram, 1, 0x02);
+    let mut c = ssg_tone(vram, 2, 0x04);
+    let mut noise = ssg_noise(vram);
+    let mut envelope = ssg_envelope(vram);
+    let mut sound = ssg_mixed(vram, &a, &b, &c, &noise, &envelope);
+    let mut from: u32 = 0;
+    let mut at = ssg_soonest(&a, &b, &c, &noise, &envelope);
+    while at < cycles {
+        if at > from {
+            add(out, sound, at - from);
+            from = at;
+        }
+        tone_past(&mut a, at);
+        tone_past(&mut b, at);
+        tone_past(&mut c, at);
+        noise_past(&mut noise, at);
+        envelope_past(&mut envelope, at);
+        sound = ssg_mixed(vram, &a, &b, &c, &noise, &envelope);
+        at = ssg_soonest(&a, &b, &c, &noise, &envelope);
+    }
+    add(out, sound, cycles - from);
+}
+
+/// The next turn of any.
+#[inline(always)]
+fn ssg_soonest(a: &Tone, b: &Tone, c: &Tone, noise: &Noise, envelope: &Envelope) -> u32
+    ensures sem { result ≡ specs.ssg_soonest a.now b.now c.now noise.now envelope.now }
+{
+    least(least(least(a.next, b.next), c.next), least(noise.next, envelope.next))
+}
+
+/// Whether a channel has no volume. That of the envelope counts as some.
+fn ssg_silent(vram: &[u8], channel: usize) -> bool
+    requires inside { channel < 3 }
+    ensures sem { result ≡ specs.ssg_silent vram.now channel }
+{
+    let volume = chip_byte(vram, 8 + channel);
+    (volume & 0x10) == 0 && (volume & 0x0F) == 0
+}
+
+/// Whether a channel has no volume, or doesn't listen to its tone, or with `mask` 8 times as much to the noise.
+fn ssg_deaf(vram: &[u8], channel: usize, mask: u8) -> bool
+    requires inside { channel < 3 }
+    ensures sem { result ≡ specs.ssg_deaf vram.now channel mask }
+{
+    ssg_silent(vram, channel) || (chip_byte(vram, 7) & mask) != 0
+}
+
+/// The first cycle in which the counter at `at` begins again. If nobody hears what it turns, that is never.
+fn ssg_next(vram: &[u8], at: usize, period: u32, unheard: bool) -> u32
+    requires inside { at < 65536 }
+    requires fits { period < 65536 }
+    ensures sem { result ≡ specs.ssg_next vram.now at period unheard }
+{
+    if unheard {
+        return 0xFFFF_FFFF;
+    }
+    // The counters go up in every sixteenth cycle.
+    before_due(chip_byte(vram, 17) as u32, 16) + 16 * before_due(vram_word(vram, at) as u32, period)
+}
+
+/// The cycles from one time to the next. A period of 0 is like one of 1.
+fn ssg_every(period: u32) -> u32
+    requires fits { period < 65536 }
+    ensures sem { result ≡ specs.ssg_every period }
+{
+    if period == 0 { 16 } else { 16 * period }
+}
+
+fn ssg_tone(vram: &[u8], channel: usize, mask: u8) -> Tone
+    requires inside { channel < 3 }
+    ensures sem { result ≡ specs.ssg_tone_now vram.now channel mask }
+{
+    let period = (vram_word(vram, CHIP + channel * 2) & 0x0FFF) as u32;
+    Tone {
+        high: (chip_byte(vram, 28) & mask) != 0,
+        next: ssg_next(vram, CHIP + 18 + channel * 2, period, ssg_deaf(vram, channel, mask)),
+        period: ssg_every(period),
+    }
+}
+
+fn ssg_noise(vram: &[u8]) -> Noise
+    ensures sem { result ≡ specs.ssg_noise_now vram.now }
+{
+    let period = (chip_byte(vram, 6) & 0x1F) as u32;
+    let unheard = ssg_deaf(vram, 0, 0x08) && ssg_deaf(vram, 1, 0x10) && ssg_deaf(vram, 2, 0x20);
+    Noise {
+        high: (chip_byte(vram, 28) & 0x08) != 0,
+        bits: chip_byte(vram, 29) as u32
+            + chip_byte(vram, 30) as u32 * 256
+            + (chip_byte(vram, 31) & 0x01) as u32 * 65536,
+        next: ssg_next(vram, CHIP + 24, period, unheard),
+        period: ssg_every(period),
+    }
+}
+
+fn ssg_envelope(vram: &[u8]) -> Envelope
+    ensures sem { result ≡ specs.ssg_envelope_now vram.now }
+{
+    let period = vram_word(vram, CHIP + 11) as u32;
+    let unheard = (chip_byte(vram, 8) & 0x10) == 0
+        && (chip_byte(vram, 9) & 0x10) == 0
+        && (chip_byte(vram, 10) & 0x10) == 0;
+    Envelope {
+        place: chip_byte(vram, 32),
+        shape: chip_byte(vram, 13),
+        next: ssg_next(vram, CHIP + 26, period, unheard),
+        period: ssg_every(period),
+    }
+}
+
+/// The three channels as they stand.
+#[inline(always)]
+fn ssg_mixed(vram: &[u8], a: &Tone, b: &Tone, c: &Tone, noise: &Noise, envelope: &Envelope) -> Sound
+    ensures sem { result ≡ specs.ssg_mixed vram.now a.now.high b.now.high c.now.high noise.now.bits envelope.now.place }
+{
+    let quiet = noise.bits < 65536;
+    Sound {
+        chip: SoundChip::Sunsoft5b,
+        level: ssg_level(vram, 0, 0x01, a.high, quiet, envelope.place),
+        second: ssg_level(vram, 1, 0x02, b.high, quiet, envelope.place),
+        third: ssg_level(vram, 2, 0x04, c.high, quiet, envelope.place),
+    }
+}
+
+/// What a channel gives its converter: `high` is its tone's output, and `quiet` whether the noise lets it through.
+#[inline(always)]
+fn ssg_level(vram: &[u8], channel: usize, mask: u8, high: bool, quiet: bool, place: u8) -> u16
+    requires inside { channel < 3 }
+    requires known_mask { mask ≤ 4 }
+    ensures sem {
+        result ≡ specs.ssg_level (specs.chip_byte vram.now 7) (specs.chip_byte vram.now (8 + channel))
+            (specs.chip_byte vram.now 13) mask high quiet place
+    }
+{
+    let off = chip_byte(vram, 7);
+    let volume = chip_byte(vram, 8 + channel);
+    let tone = high || (off & mask) != 0;
+    let noise = quiet || (off & (mask * 8)) != 0;
+    if !(tone && noise) {
+        0
+    } else if (volume & 0x10) != 0 {
+        ssg_ramp(chip_byte(vram, 13), place & 0x3F) as u16
+    } else if (volume & 0x0F) == 0 {
+        0
+    } else {
+        ((volume & 0x0F) * 2 + 1) as u16
     }
 }
