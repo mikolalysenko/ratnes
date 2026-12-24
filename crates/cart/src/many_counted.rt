@@ -1,0 +1,151 @@
+//! The boards of `board/counted.rt` with a counter of processor cycles, in many cycles at once.
+//!
+//! What one cycle does, with its sources, is in `board/counted_write.rt`. `specs/ManyCounted.antt` has why this
+//! comes to the same. The MMC3 beside the counter has no part in it: `many::beside`.
+#![dialect(Rust)]
+
+use crate::board::counted::{Counted, CountedKind};
+use crate::many::FOREVER;
+
+/// Cycles in which the counter doesn't move the interrupt line. 328 has none, but its counter changes what the
+/// program reads.
+pub fn quiet(b: &Counted) -> u32
+    ensures sem { result ≡ specs.counted_quiet b.now }
+{
+    match b.kind {
+        CountedKind::M83 | CountedKind::M264 => if b.byte(6) == 0 { quiet_cony(b) } else { FOREVER },
+        CountedKind::M91 => if b.byte(15) == 1 { quiet_91(b) } else { FOREVER },
+        CountedKind::M359 | CountedKind::M540 => if b.has(8, 0x02) { FOREVER } else { quiet_down(b) },
+        CountedKind::M168 => if b.byte(2) == 0 { 1023 - b.count as u32 % 1024 } else { FOREVER },
+        CountedKind::M526 => 4095 - b.count as u32 % 4096,
+        CountedKind::M328 => 0,
+        _ => FOREVER,
+    }
+}
+
+pub fn clock(b: &mut Counted, n: u32)
+    ensures sem { b.new ≡ specs.counted_clocks n b.old }
+{
+    if n == 0 {
+        return;
+    }
+    match b.kind {
+        CountedKind::M83 | CountedKind::M264 => {
+            if b.byte(6) == 0 {
+                clock_cony(b, n);
+            }
+        }
+        CountedKind::M91 => {
+            if b.byte(15) == 1 {
+                clock_91(b, n);
+            }
+        }
+        CountedKind::M359 | CountedKind::M540 => {
+            if !b.has(8, 0x02) {
+                clock_down(b, n);
+            }
+        }
+        CountedKind::M168 => {
+            if b.byte(2) == 0 {
+                b.count = ((b.count as u64 + n as u64) % 4096) as u16;
+            }
+        }
+        CountedKind::M526 => b.count = ((b.count as u64 + n as u64) % 8192) as u16,
+        CountedKind::M328 => b.count = ((b.count as u64 + n as u64) % 0x1_0000) as u16,
+        CountedKind::M104 => clock_104(b, n),
+        _ => {}
+    }
+}
+
+// ---- Cony's chip on 83 and 264: up or down to 0, where it interrupts and stops ----
+
+/// Cycles until then.
+fn cony_left(b: &Counted) -> u32
+    ensures sem { result ≡ specs.cony_left b.now }
+{
+    if b.has(1, 0x40) { b.count as u32 } else { 0x1_0000 - b.count as u32 }
+}
+
+fn quiet_cony(b: &Counted) -> u32
+    ensures sem { result ≡ specs.quiet_cony b.now }
+{
+    if b.line || !b.on || b.count == 0 { FOREVER } else { cony_left(b) - 1 }
+}
+
+fn clock_cony(b: &mut Counted, n: u32)
+    ensures sem { b.new ≡ specs.cony_clocks n b.old }
+{
+    if !b.on || b.count == 0 {
+        return;
+    }
+    if n >= cony_left(b) {
+        b.count = 0;
+        b.on = false;
+        b.line = true;
+    } else if b.has(1, 0x40) {
+        b.count -= n as u16;
+    } else {
+        b.count += n as u16;
+    }
+}
+
+// ---- 359 and 540: down to 0, where it interrupts ----
+
+fn quiet_down(b: &Counted) -> u32
+    ensures sem { result ≡ specs.quiet_down b.now }
+{
+    if b.line || !b.on || b.count == 0 { FOREVER } else { b.count as u32 - 1 }
+}
+
+fn clock_down(b: &mut Counted, n: u32)
+    ensures sem { b.new ≡ specs.down_clocks n b.old }
+{
+    if !b.on || b.count == 0 {
+        return;
+    }
+    if n < b.count as u32 {
+        b.count -= n as u16;
+    } else {
+        b.count = 0;
+        b.line = true;
+    }
+}
+
+// ---- 91 with submapper 1: five down in every fourth cycle ----
+
+fn quiet_91(b: &Counted) -> u32
+    ensures sem { result ≡ specs.quiet_91 b.now }
+{
+    if b.line || !b.on { FOREVER } else { 3 - (b.step % 4) as u32 + b.count as u32 / 5 * 4 }
+}
+
+fn clock_91(b: &mut Counted, n: u32)
+    ensures sem { b.new ≡ specs.clocks_91 n b.old }
+{
+    if n == 0 || !b.on {
+        return;
+    }
+    let to = (b.step % 4) as u64 + n as u64;
+    let fives = to / 4;
+    b.line = b.line || fives > b.count as u64 / 5;
+    b.count = b.count.wrapping_sub((fives as u16).wrapping_mul(5));
+    b.step = (to % 4) as u8;
+}
+
+// ---- 104: for how long its registers are held after power-on ----
+
+fn clock_104(b: &mut Counted, n: u32)
+    ensures sem { b.new ≡ specs.clocks_104 n b.old }
+{
+    if b.step >= 2 {
+        return;
+    }
+    let to = b.step as u64 * 0x1_0000 + b.count as u64 + n as u64;
+    if to >= 0x2_0000 {
+        b.step = 2;
+        b.count = 0;
+    } else {
+        b.step = (to / 0x1_0000) as u8;
+        b.count = (to % 0x1_0000) as u16;
+    }
+}

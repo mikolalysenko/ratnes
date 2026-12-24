@@ -1,0 +1,98 @@
+//! The counters on copies of games of the Famicom Disk System, in many cycles at once.
+//!
+//! What one cycle does, with its sources, is in `board/disk_write.rt`. `specs/ManyDisk.antt` has why this comes
+//! to the same.
+#![dialect(Rust)]
+
+use crate::board::disk::{Disk, DiskKind};
+use crate::many::FOREVER;
+
+/// What the count is below.
+fn bound(b: &Disk) -> u32
+    ensures sem { result ≡ specs.disk_bound b.now }
+{
+    match b.kind {
+        DiskKind::M303 | DiskKind::M106 => 0x1_0000,
+        _ => b.period(),
+    }
+}
+
+/// Cycles until a counter that runs interrupts, or until the line of it changes that is `/IRQ`.
+fn calm(b: &Disk) -> u32
+    requires fits { b.now.irq_count < specs.disk_bound b.now }
+    ensures sem { result ≡ specs.disk_calm b.now }
+{
+    let count = b.irq_count as u32;
+    match b.kind {
+        DiskKind::M40 | DiskKind::M40Multi | DiskKind::M50 => 4095 - count % 4096,
+        DiskKind::M42 => if count < 0x6000 { 0x5FFF - count } else { 0x7FFF - count },
+        DiskKind::M548 => 639 - count % 640,
+        DiskKind::M303 => count,
+        DiskKind::M106 => if count < 0xFFFF { 0xFFFE - count } else { FOREVER },
+        _ => if b.irq_pending { FOREVER } else { b.period() - 1 - count },
+    }
+}
+
+pub fn quiet(b: &Disk) -> u32
+    ensures sem { result ≡ specs.disk_quiet b.now }
+{
+    if b.irq_count as u32 >= bound(b) {
+        0
+    } else if b.irq_on {
+        calm(b)
+    } else {
+        FOREVER
+    }
+}
+
+pub fn clock(b: &mut Disk, n: u32)
+    ensures sem { b.new ≡ specs.disk_clocks n b.old }
+{
+    match b.kind {
+        DiskKind::M303 => clock_303(b, n),
+        DiskKind::M106 => clock_106(b, n),
+        _ => clock_rounds(b, n),
+    }
+}
+
+/// Down once.
+fn clock_303(b: &mut Disk, n: u32)
+    requires is { specs.disk_303 b.old ≡ true }
+    ensures sem { b.new ≡ specs.disk_clocks n b.old }
+{
+    if !b.irq_on {
+        return;
+    }
+    if n <= b.irq_count as u32 {
+        b.irq_count -= n as u16;
+    } else {
+        b.irq_on = false;
+        b.irq_count = 0;
+        b.irq_pending = true;
+    }
+}
+
+/// Up to $FFFF, whether or not the interrupt is on.
+fn clock_106(b: &mut Disk, n: u32)
+    requires is { specs.disk_106 b.old ≡ true }
+    ensures sem { b.new ≡ specs.disk_clocks n b.old }
+{
+    let to = b.irq_count as u64 + n as u64;
+    b.irq_count = if to >= 0xFFFF { 0xFFFF } else { to as u16 };
+}
+
+/// The others begin again after a period. A count above it, which no running board has, does so with the next
+/// cycle.
+fn clock_rounds(b: &mut Disk, n: u32)
+    requires is { specs.disk_rounds b.old ≡ true }
+    ensures sem { b.new ≡ specs.disk_clocks n b.old }
+{
+    if n == 0 || !b.irq_on {
+        return;
+    }
+    let period = b.period();
+    let from = if b.irq_count as u32 >= period { period - 1 } else { b.irq_count as u32 };
+    let to = from as u64 + n as u64;
+    b.irq_count = (to % period as u64) as u16;
+    b.irq_pending = b.irq_pending || to >= period as u64;
+}
