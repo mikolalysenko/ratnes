@@ -10,7 +10,8 @@ the dots. A byte written to the palettes shows for one dot before `v` moves on.
 `expected/palette_hack.txt` has three programs with pairs of writes to $2006, three with reads of
 $2007 and three with writes to it, each about 26 accesses at random distances, and the colours that
 the switch-level simulation described in tests/test_clock_edges.py puts out for them, from the first
-pixel of the picture to the end of the last line that the program finishes. The programs and the
+pixel of the picture to the end of the last line that the program finishes. In the position 3, 7, 11
+the writes to $2006 end 23 ns after M2's fall there, for the reason in docs/pinning.md. The programs and the
 memories are of the same kind as there.
 
 Not covered: accesses in neighbouring cycles (`INC $2007`), of which ratnes shows only the last.

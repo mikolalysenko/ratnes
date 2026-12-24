@@ -11,7 +11,9 @@ leaves in RAM on a switch-level simulation of the two chips, made from the netli
 and Visual 2C02 (https://www.nesdev.org/wiki/Visual_2C02), with a memory on the PPU's bus that
 answers in 140 ns, and with the console's delay between the chips, which the netlists do not have:
 the PPU sees the CPU's lines 140 ns late, about as long as a signal takes there and back on a
-console (docs/pinning.md, "The CPU's cycle among the dots"). The netlists are not in this repository.
+console (docs/pinning.md, "The CPU's cycle among the dots"). Writes to $2006 end 23 ns later still in
+the runs of `w6`, `67` and `all`, as a console requires ("$2006 misses a dot that $2001 still makes",
+there). The netlists are not in this repository.
 A program switches rendering on, accesses
 the registers of its group twenty times or so with random values at random distances, switches
 rendering off and reads back what is left. Random programs of a group were run on both machines, and

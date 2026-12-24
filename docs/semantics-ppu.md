@@ -1381,7 +1381,9 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    carries as it does with rendering off (`background::stops_early`). The copy of dot 257 is
    decided one dot ahead, and those of dots 280 to 304 in the middle of each dot (`reload_v`).
 2. **`$2006`, second write.** `v` takes `t` in the first dot that begins after the fall, with
-   rendering on or off (`v_copy_delay`). If that dot steps `v` as well, both get the bits that are set in both
+   rendering on or off (`v_copy_delay`). In position 1 it is the dot after that one, which begins
+   too soon after the fall (`clock::COPY_DELAY`,
+   [pinning.md](pinning.md#2006-misses-a-dot-that-2001-still-makes)). If that dot steps `v` as well, both get the bits that are set in both
    (`land_address`;
    [PPU_glitches](https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts)).
 3. **`$2007`.** The PPU's own access comes in the third dot after the first one whose middle comes

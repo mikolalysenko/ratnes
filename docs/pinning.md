@@ -116,6 +116,7 @@ all reads and one all writes, and only the first position was right.
 | A write to `$2007` while the PPU renders (`read_at`) | 5 | the simulated chips: with 7, `INC $2007` leaves `v` a step away around dot 256; 6 was not tried |
 | Greyscale from a write to `$2001`, in the picture (`byte_at`) | 5, or 6 if the byte before had bit 0 clear | `nmi_sync/demo_ntsc.nes`: its line begins at 80 and 81 in all four positions with 5 only |
 | M2 falls, for what waits for it: `$2001`'s other bits, `$2004`, `$2007` (`SEND_DELAY`) | 10 | AccuracyCoin in all four positions: neither 9 nor 11 passes |
+| The second write to `$2006` ends, for the copy of `t` to `v` (`COPY_DELAY`) | 11 | `split_scroll_test_v2` with its author's counts from 90 resets of a console; AccuracyCoin passes with 10 and with 11 |
 
 `tests/test_pin_clock.py` pins the ones that a program can see to one master clock each,
 `tests/test_clock_edges.py` the ones read from the chips, and `tests/test_clock_positions.py` runs the
@@ -141,6 +142,25 @@ sooner than the line of `nmi_sync/demo_ntsc.nes` does on its author's console. T
 delays inside the chip, and the colour's way out is long: the emphasis of blue needs 100 to 120 ns
 through a 2C02 ([forum](https://forums.nesdev.org/viewtopic.php?p=257086#p257086)). So the console's
 figure stands.
+
+### `$2006` misses a dot that `$2001` still makes
+
+`split_scroll_test_v2` finds the dot of the vertical blank flag by reading `$2002`, and writes `$2006` at the
+end of a line, at two neighbouring dots in turn. Its author ran it on an NTSC front loader
+([1](https://forums.nesdev.org/viewtopic.php?p=231274#p231274),
+[2](https://forums.nesdev.org/viewtopic.php?p=231283#p231283)). At its first setting, 40,39, the picture
+jittered after 24, 26 and 23 of 30 resets, and there "appears to be another PPU alignment" in which it jitters
+at 3F,38, a dot earlier. With the end of the write at 10, eight master clocks or exactly two dots after the
+flag's 2, no position can differ from another, and ratnes jittered at 40,39 in all of them. With 11 one of the
+four does: 73 of 90 resets are near three in four. In that position, and in no other, ratnes also does all
+that the author reports of 3F,10, 3E,10 and 40,11. The posts don't say in which alignment they saw those.
+
+The simulated chips had given 10. But in the position 3, 7, 11 M2 falls only 23 ns before a dot begins, and
+the simulation has no delays in its gates. With the write's end 23 ns later it agrees with 11, byte for byte,
+in all 18 programs with random writes to `$2006`. `tests/test_clock_edges.py` and `tests/test_palette_hack.py` have the bytes and colours of that run:
+seven rows and three pictures changed, all in that position. The same 23 ns would also move `$2001`, which
+AccuracyCoin and blargg's `10-even_odd_timing` rule out. So on the chip `$2001`'s write still makes that dot
+and `$2006`'s doesn't. Why is not known; a longer way through the gates would do it.
 
 ### What changed in each position
 

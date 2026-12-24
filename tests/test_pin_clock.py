@@ -18,7 +18,8 @@ print there, in each of the four positions:
 - blargg's `ppu_vbl_nmi` and `vbl_nmi_timing`, whose author measured the flag, the interrupt and
   the sprite flags on a console by position (https://forums.nesdev.org/viewtopic.php?p=58523#p58523),
 - AccuracyCoin (https://github.com/100thCoin/AccuracyCoin),
-- blargg's `nmi_sync` (https://www.nesdev.org/wiki/Consistent_frame_synchronization).
+- blargg's `nmi_sync` (https://www.nesdev.org/wiki/Consistent_frame_synchronization),
+- `split_scroll_test_v2`, for writes to $2006 (tests/test_suites.py).
 
 `tests/test_clock_positions.py` runs those programs.
 """
@@ -254,6 +255,18 @@ class CutoffTests(unittest.TestCase):
             with self.subTest(switch=after):
                 seen = sweep(program, lambda p, f: tick(p, f, 261, 340), (1, 3, 5))
                 self.pin(seen, [(10, before), (None, after)])
+
+    def test_a_write_to_2006_copies_the_address_a_little_later(self):
+        # Dot 256 moves `v` down a line, from $2xxx to $3xxx here, and the write puts $3000 there. If
+        # the copy comes first, the dot makes it $4000, and $2007 then reads a pattern and not the
+        # nametable. The first dot that begins after 11 makes the copy, so dot 256 is the next one or
+        # a later one from 16 on. $2001 has 10 above: COPY_DELAY in crates/nes/src/clock.rt says why.
+        # https://forums.nesdev.org/viewtopic.php?p=231283#p231283
+        access = RENDER + wait(31000) + bytes.fromhex("A930 8D0620 A200 8E0620 8E0120")
+        read = wait(20) + bytes.fromhex("AD0720 AD0720 8510")
+        seen = sweep(Run(access + read, 6 + 31000 + 11), in_picture(98, 256), (2, 4, 6))
+        self.pin({at: [(p, ram[0]) for p, ram in runs] for at, runs in seen.items()},
+                 [(15, 0x00), (None, 0xFF)])
 
     def test_a_byte_reaches_the_registers_that_follow_the_bus(self):
         # Greyscale follows the bus, and counts at the end of dot x + 3 for the pixel of column x.

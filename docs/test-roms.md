@@ -282,7 +282,7 @@ asks for it. A program without such a rule stands there with the reason.
 | `nestests/` | Test of the MMC5's multiplier | MIT |
 | `MesenTests/` | Copies, kept in MesenCE's recordings, of tests from forums.nesdev.org: `test_apu_2`, `dma_sync_test`, `31_test`, the submapper tests, `vrctest`, `vrc6test` | `serom` is CC0; the others have none, their authors posted them for people to run |
 | `INC2007Alignment/` | 100thCoin's test of the extra writes of `INC $2007` | None; its readme is for people who run it on their consoles |
-| `nesdev-forum/` | Straight from the posts: `mmc1atest` (zlib), `mmc5ramsize`, `mmc3irqtest`, `n163_soundram`, `n163wraptest`, `apu_phase_reset`, `dma_sync_test`, `oamtest3`, `bxrom_512k_test`, `ppu_2000_glitch` and its variants for `$2100`, `$2005` and `$2406`, `catcmono`, `emph2_sparkle_test` | None, except where named; the authors posted them for people to run |
+| `nesdev-forum/` | Straight from the posts: `mmc1atest` (zlib), `mmc5ramsize`, `mmc3irqtest`, `n163_soundram`, `n163wraptest`, `apu_phase_reset`, `dma_sync_test`, `oamtest3`, `bxrom_512k_test`, `ppu_2000_glitch` and its variants for `$2100`, `$2005` and `$2406`, `catcmono`, `emph2_sparkle_test`, `split_scroll_test_v2` | None, except where named; the authors posted them for people to run |
 
 If the forum does not answer, the script says so and goes on, and the tests of those files are skipped. A file
 with other contents than expected is an error, as everywhere. Of MesenCE's recordings only the ROM is
@@ -304,6 +304,10 @@ another. Its variants write to `$2100`, `$2005` and `$2406`.
 [`catcmono`](https://forums.nesdev.org/viewtopic.php?p=256431#p256431) shows dots, or nothing at all. ratnes
 runs each in all four positions and must show the fault in exactly one, and its pictures for `$2000` and `$2100`
 have the lines of [the two from a console](https://forums.nesdev.org/viewtopic.php?p=230462#p230462).
+
+`split_scroll_test_v2` writes `$2006` at the end of a line. Its split must jitter at the setting 40,39 in three
+positions and at 3F,38 in the fourth, as its author counted on a console
+([pinning.md](pinning.md#2006-misses-a-dot-that-2001-still-makes)).
 
 [Fiskbit reset a console in batches of 30](https://forums.nesdev.org/viewtopic.php?p=231283#p231283) and
 counted the fault in 25 of 90 resets for `$2005`, 20 of 90 for `$2100`, 25 of 90 for `$2406` and 47 of 90 for

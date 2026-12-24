@@ -460,6 +460,39 @@ def scroll_race(rom, count, *args):
     return problems + in_positions(found, "wrong lines" + " ".join(("",) + args), count)
 
 
+def split_rows(rom, line, cycle, alignment):
+    """The rows of two pictures in a row, without the sprites that show the settings."""
+    steps = [("U" if line < 0x40 else "D", abs(line - 0x40)), ("L" if cycle < 0x39 else "R", abs(cycle - 0x39))]
+    presses = [button for button, count in steps for _ in range(count)]
+    presses = [(20 + 8 * n, button) for n, button in enumerate(presses)]
+    frames = 20 + 8 * len(presses) + 20
+    pictures = [show(rom, frames + n, presses=presses, alignment=alignment).rows for n in range(2)]
+    return [[[tuple(p) for p in (row[:120] + row[176:] if y >= 100 else row)] for y, row in enumerate(rows)]
+            for rows in pictures]
+
+
+def check_split_scroll(rom):
+    """Fiskbit's console: the part below the split jitters at 40,39 after 73 of 90 resets, and at 3F,38
+    instead in "another PPU alignment", never at 41,3A. At 3F,10 the split's own line jitters by a tile, at
+    40,11 its first tile flickers, and at 3E,10 nothing changes. In which alignment those three were seen the
+    posts don't say; here they hold together in the one with 3F,38.
+    https://forums.nesdev.org/viewtopic.php?p=231274#p231274
+    https://forums.nesdev.org/viewtopic.php?p=231283#p231283"""
+    settings = [(0x40, 0x39), (0x3F, 0x38), (0x41, 0x3A), (0x3F, 0x10), (0x3E, 0x10), (0x40, 0x11)]
+    seen = []
+    for alignment in range(4):
+        changed = []
+        for line, cycle in settings:
+            first, second = split_rows(rom, line, cycle, alignment)
+            changed.append(sum(a != b for a, b in zip(first, second)))
+        seen.append(changed)
+    usual = [n for n in seen if [rows > 100 for rows in n[:3]] == [True, False, False]]
+    other = [n for n in seen if [rows > 100 for rows in n[:3]] == [False, True, False]]
+    if len(usual) != 3 or len(other) != 1 or other[0][3:] != [1, 0, 1]:
+        return ["rows that change from picture to picture, by position: %s" % seen]
+    return []
+
+
 def check_monochrome_race(rom):
     """$00 is written to $2101 all the time, so greyscale is on for as long as the $21 stays on the bus, and in one
     position of the clocks a pixel catches it: white dots on black, or nothing."""
@@ -570,6 +603,7 @@ CHECKS = {
     FORUM + "ppu_2100_glitch/ppu_2100_glitch.nes": check_scroll_race,
     FORUM + "ppu_2406_glitch/ppu_2406_glitch.nes": check_scroll_race,
     FORUM + "oamtest3/oam3.nes": check_oam3,
+    FORUM + "split_scroll_test_v2/split_scroll_test_v2/split_scroll_test_v2.nes": check_split_scroll,
 }
 CHECKS.update({APU + "test_%d.nes" % n: (lambda rom, n=n: check_apu_2(rom, n)) for n in range(1, 12)})
 CHECKS.update({MAPPERS + "Submappers/%s.nes" % name: check_submapper for name in SUBMAPPER_WANT})
