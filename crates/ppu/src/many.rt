@@ -3,7 +3,8 @@
 //! Where [`settled`] holds and rendering is off, or the line has no picture,
 //! a dot moves little but the position. [`blank`] and [`dark`] take a stretch
 //! of such dots in one step. They leave out the fading of the register latch,
-//! which [`decay`] does for any number of dots at once.
+//! which [`decay`] does for any number of dots at once. [`rests`] says when a
+//! caller may leave the chip behind as far as the cartridge is concerned.
 //!
 //! Their contracts say that this is what as many calls of `Ppu::tick` do:
 //! `specs.QuietDots`, `specs.UnseenDots` and `specs.DrawnDots`
@@ -24,6 +25,28 @@ pub fn settled(ppu: &Ppu) -> bool
         && ppu.latch_follows == 0 && ppu.mask_delay == 0 && ppu.out_wait == 0
         && ppu.spr.addr_held == 0 && ppu.bg.was_on == ppu.rendering_active
         && ppu.pixel.fine_x == ppu.fine_x && ppu.pixel.mask == ppu.mask
+}
+
+/// Whether nothing that the program has done still comes to the chip's bus.
+pub fn bus_settled(ppu: &Ppu) -> bool
+    ensures sem { result ≡ specs.bus_settled ppu.now }
+{
+    ppu.ppudata_read_pending == 0 && ppu.bg.next_access == 0 && ppu.v_copy_delay == 0
+}
+
+/// Whether the chip fetches nothing, neither now nor before the end of the
+/// vertical blank, if the program stays away from it. With rendering off that
+/// holds for good (`specs.rests_leaves_cart`).
+/// https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+pub fn rests(ppu: &Ppu) -> bool
+    ensures sem { result ≡ specs.rests ppu.now }
+{
+    let t = timing::region_timing(ppu.region);
+    let blank = ppu.scanline > t.post_render_line && ppu.scanline < t.pre_render_line;
+    let off = !ppu.rendering_active && !ppu.bg.was_on;
+    // A write to $2001 that turns rendering off shows the cartridge `v` when
+    // it takes effect, in the blank as well.
+    ppu.mask_delay == 0 && (blank || off) && bus_settled(ppu)
 }
 
 /// The bits of the register latch fade by themselves.
@@ -64,6 +87,13 @@ pub fn blank(ppu: &mut Ppu, t: &timing::RegionTiming, left: u32) -> u32
     requires after_picture { 240 ≤ ppu.old.scanline }
     requires before_last { ppu.old.scanline < t.now.pre_render_line }
     ensures within { result ≤ left }
+    ensures count {
+        result ≡ specs.blank_count t.now
+            ppu.old.rendering_active
+            ppu.old.scanline
+            ppu.old.dot
+            left
+    }
     ensures sem { ppu.new ≡ specs.blank_to result ppu.old }
     ensures same { specs.QuietDots result ppu.old ppu.new }
     ensures keeps {
@@ -83,9 +113,15 @@ pub fn blank(ppu: &mut Ppu, t: &timing::RegionTiming, left: u32) -> u32
         ppu.oam_addr = ppu.oam_addr.wrapping_add(steps as u8);
     }
     let width = t.dots_per_line as u32;
-    let at = ppu.scanline as u32 * width + ppu.dot as u32 + n;
-    ppu.scanline = (at / width) as u16;
-    ppu.dot = (at % width) as u16;
+    let dot = ppu.dot as u32 + n;
+    // Most steps end within their line and need no division.
+    if dot < width {
+        ppu.dot = dot as u16;
+    } else {
+        let at = ppu.scanline as u32 * width + dot;
+        ppu.scanline = (at / width) as u16;
+        ppu.dot = (at % width) as u16;
+    }
     n
 }
 
@@ -134,6 +170,7 @@ pub fn dark(ppu: &mut Ppu, t: &timing::RegionTiming, video: &mut Video, draw: bo
         ⊎ (ppu.old.scanline ≡ t.now.pre_render_line)
     }
     ensures within { result ≤ left }
+    ensures count { result ≡ specs.dark_count ppu.old left }
     ensures sem {
         ppu.new ≡ specs.dark_to (specs.dark_kind ppu.old.scanline ppu.old.dot) result ppu.old
     }

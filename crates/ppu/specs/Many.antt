@@ -13,11 +13,12 @@ from Rattle.ppu.specs.Choice use
 from Rattle.ppu.specs.Latch use decay_steps, reg_tick_decay
 from Rattle.ppu.specs.Pixel use pixel_own_address
 from Rattle.ppu.specs.Ppu use
-    dot_only, ppu_count_waits, ppu_end_dot, ppu_line_body, ppu_tick, ppu_tick_line, ppu_tick_mask
+    dot_only, ppu_count_waits, ppu_end_dot, ppu_finish, ppu_line_body, ppu_tick, ppu_tick_line,
+    ppu_tick_mask
 from Rattle.ppu.specs.Sprites use fetch_only, spr_turn_rows
 from Rattle.ppu.specs.Timing use
     advance_dot_ppu, advance_dot_video, finish_frame_ppu, finish_frame_video, lines_for,
-    region_timing, skip_last_dot
+    ppu_is_rendering, region_timing, skip_last_dot
 from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
 from RattleGenerated.Prelude use Bool, List, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
 from native.Bits use bit_and-two-pow-sub-one
@@ -271,16 +272,16 @@ advance-in lines skips q vid hlines hs hd hat =
       ((λ i. moved-ppu (hs i) (hw i) (leb lines nl) nl nd q) ∙ (λ i. record q { dot = e0 i; scanline = e1 i }),
        λ i. moved-video (hs i) (hw i) (leb lines nl) vid))
 
-advance-in-frame :
+pub advance_in_frame :
   (r : Region) (q : Ppu) (vid : Video) →
   let t = region_timing r in
   let at = q.scanline * 341 + q.dot + 1 in
   skip_last_dot t q ≡ false → q.dot < 341 → at < lines_for r * 341 →
   (advance_dot_ppu q t ≡ record q { scanline = at / 341; dot = at % 341 })
     × (advance_dot_video q t vid ≡ vid)
-advance-in-frame Ntsc q vid hs hd hat = advance-in 262 (skip_last_dot (region_timing Ntsc) q) q vid omega hs hd hat
-advance-in-frame Pal q vid hs hd hat = advance-in 312 (skip_last_dot (region_timing Pal) q) q vid omega hs hd hat
-advance-in-frame Dendy q vid hs hd hat = advance-in 312 (skip_last_dot (region_timing Dendy) q) q vid omega hs hd hat
+advance_in_frame Ntsc q vid hs hd hat = advance-in 262 (skip_last_dot (region_timing Ntsc) q) q vid omega hs hd hat
+advance_in_frame Pal q vid hs hd hat = advance-in 312 (skip_last_dot (region_timing Pal) q) q vid omega hs hd hat
+advance_in_frame Dendy q vid hs hd hat = advance-in 312 (skip_last_dot (region_timing Dendy) q) q vid omega hs hd hat
 
 -- A dot that neither skips one nor ends its line.
 advance-line :
@@ -416,6 +417,37 @@ blank-with ends starts ppu line dot t c =
    },
    cond ends (cond (eqb dot 0) idle.1 (cart_ppu_addr c (bit_and ppu.v 16383))) c)
 
+-- What a dot of a line without a picture leaves of `q`, if it doesn't end the picture: the vertical blank
+-- may start with it (`starts`), and OAM may be refreshed.
+abbrev pub blank_work : Bool → Ppu → ℕ → ℕ → RegionTiming → Ppu
+blank_work starts q line dot t =
+  let refreshes = not starts && t.forced_oam_refresh && leb 265 line && leb line 310
+    && leb 1 dot && eqb (bit_and dot 1) 0 in
+  record q {
+    vblanks = cond starts ((q.vblanks + 1) % 18446744073709551616) q.vblanks;
+    vblank = cond (starts && not q.suppress_vbl) true q.vblank;
+    suppress_vbl = cond starts false q.suppress_vbl;
+    oam_addr = cond refreshes ((q.oam_addr + 1) % 256) q.oam_addr;
+  }
+
+pub blank_line :
+  (q : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid : Video) →
+  q.ppudata_read_pending ≡ 0 →
+  ltb line t.visible_lines ≡ false →
+  eqb line t.pre_render_line ≡ false →
+  (eqb line t.post_render_line && ltb dot 2 && q.rendering_active) ≡ false →
+  ppu_tick_line q line dot t c vid
+    ≡ (blank_work (eqb line t.vblank_start_line && eqb dot 1) q line dot t, c, vid)
+unfolding ppu_line_body
+blank_line q line dot t c vid hp h1 h2 h3 =
+  let starts = eqb line t.vblank_start_line && eqb dot 1 in
+  let out : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r. (dot_only q r.0, r.1, r.2) in
+  ap out (cond_off (ltb line t.visible_lines) _ _ h1 ∙ cond_off (eqb line t.pre_render_line) _ _ h2)
+  ∙ (λ i.
+      let b = blank-with (h3 i) starts q line dot t c in
+      let f = ppu_finish (ltb 0 (hp i) && not (ppu_is_rendering q)) b.0 b.1 in
+      out (f.0, f.1, vid))
+
 blank-line :
   (p : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid : Video) →
   let q = calm p in
@@ -426,12 +458,9 @@ blank-line :
   let refreshes = t.forced_oam_refresh && leb 265 line && leb line 310 && leb 1 dot && eqb (bit_and dot 1) 0 in
   ppu_tick_line q line dot t c vid
     ≡ (record q { oam_addr = cond refreshes ((p.oam_addr + 1) % 256) p.oam_addr }, c, vid)
-unfolding ppu_line_body
 blank-line p line dot t c vid h1 h2 h3 h4 =
   let q = calm p in
-  let out : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r. (dot_only q r.0, r.1, r.2) in
-  ap out (cond_off (ltb line t.visible_lines) _ _ h1 ∙ cond_off (eqb line t.pre_render_line) _ _ h2)
-  ∙ (λ i. let b = blank-with (h3 i) (h4 i) q line dot t c in out (b.0, b.1, vid))
+  blank_line q line dot t c vid refl h1 h2 h3 ∙ (λ i. (blank_work (h4 i) q line dot t, c, vid))
 
 -- One dot in which OAM may be refreshed counts as `refreshes_in` says.
 one-refresh :
@@ -450,16 +479,14 @@ one-refresh true dot addr =
       let e : 0 ≡ refreshes_in dot 1 = grind (h, odd) in
       cond_off b _ _ h ∙ ap (λ k. count_up k addr) e)
 
--- What `BlankRun` says about its first dot.
-blank-first :
-  (vbl pre : ℕ) (on : Bool) (line dot n : ℕ) →
-  dot < 341 → 240 * 341 ≤ line * 341 + dot → line * 341 + dot + suc n ≤ pre * 341 →
-  ((vbl * 341 + 1 < line * 341 + dot) ⊎ (line * 341 + dot + suc n ≤ vbl * 341 + 1)) →
+-- What the tests of a dot say after the picture and before the pre-render line; with rendering on (`on`),
+-- the first two dots after the picture are not meant.
+pub blank_place :
+  (pre : ℕ) (on : Bool) (line dot : ℕ) →
+  dot < 341 → 240 * 341 ≤ line * 341 + dot → line * 341 + dot + 1 ≤ pre * 341 →
   ((on ≡ false) ⊎ (240 * 341 + 2 ≤ line * 341 + dot)) →
-  (ltb line 240 ≡ false) × (eqb line pre ≡ false)
-    × ((eqb line 240 && ltb dot 2 && on) ≡ false)
-    × ((eqb line vbl && eqb dot 1) ≡ false)
-blank-first vbl pre on line dot n hd hlow hhigh hflag hon =
+  (ltb line 240 ≡ false) × (eqb line pre ≡ false) × ((eqb line 240 && ltb dot 2 && on) ≡ false)
+blank_place pre on line dot hd hlow hhigh hon =
   (ltb_no line 240 (omega (hd, hlow)),
    eqb_no line pre (λ e. omega (e, hhigh)),
    elim hon
@@ -470,7 +497,20 @@ blank-first vbl pre on line dot n hd hlow hhigh hflag hon =
            let h2 : ltb dot 2 ≡ false = ltb_no dot 2 (omega (h, hl)) in
            λ i. e i && h2 i && on)
          (λ e. λ i. e i && ltb dot 2 && on)
-     ],
+     ])
+
+-- What `BlankRun` says about its first dot.
+blank-first :
+  (vbl pre : ℕ) (on : Bool) (line dot n : ℕ) →
+  dot < 341 → 240 * 341 ≤ line * 341 + dot → line * 341 + dot + suc n ≤ pre * 341 →
+  ((vbl * 341 + 1 < line * 341 + dot) ⊎ (line * 341 + dot + suc n ≤ vbl * 341 + 1)) →
+  ((on ≡ false) ⊎ (240 * 341 + 2 ≤ line * 341 + dot)) →
+  (ltb line 240 ≡ false) × (eqb line pre ≡ false)
+    × ((eqb line 240 && ltb dot 2 && on) ≡ false)
+    × ((eqb line vbl && eqb dot 1) ≡ false)
+blank-first vbl pre on line dot n hd hlow hhigh hflag hon =
+  let place = blank_place pre on line dot hd hlow (omega (hhigh)) hon in
+  (place.0, place.1, place.2,
    elim_bool (eqb line vbl)
      (λ e.
        let hl : line ≡ vbl = (eqb-eq-true_iff line vbl).0 e in
@@ -488,15 +528,15 @@ blank-first-in Ntsc on line dot n h = blank-first 241 261 on line dot n h.0 h.1 
 blank-first-in Pal on line dot n h = blank-first 241 311 on line dot n h.0 h.1 h.2 h.3 h.4
 blank-first-in Dendy on line dot n h = blank-first 291 311 on line dot n h.0 h.1 h.2 h.3 h.4
 
-skip-needs-pre : (a b c d : Bool) → (a && b && false && c && d) ≡ false
-skip-needs-pre true true _ _ = refl
-skip-needs-pre true false _ _ = refl
-skip-needs-pre false _ _ _ = refl
+pub skip_needs_pre : (a b c d : Bool) → (a && b && false && c && d) ≡ false
+skip_needs_pre true true _ _ = refl
+skip_needs_pre true false _ _ = refl
+skip_needs_pre false _ _ _ = refl
 
-pre-in-frame : (r : Region) → (region_timing r).pre_render_line < lines_for r
-pre-in-frame Ntsc = omega
-pre-in-frame Pal = omega
-pre-in-frame Dendy = omega
+pub pre_in_frame : (r : Region) → (region_timing r).pre_render_line < lines_for r
+pre_in_frame Ntsc = omega
+pre_in_frame Pal = omega
+pre_in_frame Dendy = omega
 
 -- One dot of a line without a picture, but for the decay.
 blank-dot :
@@ -517,10 +557,10 @@ blank-dot p n c vid hs ho h =
   let q = owned own (record (calm p) { oam_addr = addr }) in
   let hskip : skip_last_dot t q ≡ false =
     ap (λ e. t.odd_frame_skip && p.odd_frame && e && eqb dot (t.dots_per_line - 2) && (p.rendering_active && p.skips_dot)) first.1
-    ∙ skip-needs-pre t.odd_frame_skip p.odd_frame (eqb dot (t.dots_per_line - 2)) (p.rendering_active && p.skips_dot) in
-  let hpre = pre-in-frame p.region in
+    ∙ skip_needs_pre t.odd_frame_skip p.odd_frame (eqb dot (t.dots_per_line - 2)) (p.rendering_active && p.skips_dot) in
+  let hpre = pre_in_frame p.region in
   let hat : line * 341 + dot + 1 < lines_for p.region * 341 = omega (h.2, hpre) in
-  let adv = advance-in-frame p.region q vid hskip h.0 hat in
+  let adv = advance_in_frame p.region q vid hskip h.0 hat in
   let count = one-refresh b dot p.oam_addr in
   ap (λ x. ppu_dot x c vid) hc
   ∙ ap (end_from p.region p.oam_addr own) (blank-line p line dot t c vid first.0 first.1 first.2 first.3)

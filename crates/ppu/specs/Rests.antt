@@ -1,0 +1,278 @@
+-- When the chip leaves the cartridge alone. While it `rests` (`crates/ppu/src/many.rt`) no dot reaches the
+-- cartridge, up to the pre-render line or, with rendering off, however long (`rests_leaves_cart`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+-- - https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Background use access_lands, bg_idle_ale, bg_open_bus, bg_starts_early
+from Rattle.ppu.specs.Choice use and_false, cond_holds, cond_off, elim_bool
+from Rattle.ppu.specs.Many use
+    blank_work, decay_is_fade, fade, iter_tick, latch_of, owned, ppu_dot, tick_is_dot, with_latch
+from Rattle.ppu.specs.Pixel use pixel_own_address, pixel_step
+from Rattle.ppu.specs.Ppu use
+    ppu_count_waits, ppu_end_dot, ppu_line_body, ppu_open_bus, ppu_picture_body, ppu_pre_render_body,
+    ppu_prefetch_body, ppu_reload_v, ppu_sprite_fetch_body, ppu_tick, ppu_tick_line, ppu_tick_mask,
+    ppu_tick_pre_render, ppu_tick_sprite_fetch, ppu_tick_sprite_latch, ppu_tick_visible,
+    ppu_visible_body, ppu_visible_d0_body
+from Rattle.ppu.specs.Sprites use spr_apply_counting_reset, spr_turn_rows
+from Rattle.ppu.specs.Timing use
+    advance_dot_ppu, finish_frame_ppu, ppu_is_rendering, region_timing, skip_last_dot
+from Rattle.ppu.specs.Waits use between_dot, ends_from
+from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use Bool, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.Bool use ltb-eq-true_iff
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- With rendering off ----
+
+-- `p` with rendering off for good, and nothing on its way to the bus.
+abbrev off : Ppu → Ppu
+off p = record p { rendering_active = false; mask_delay = 0; v_copy_delay = 0; ppudata_read_pending = 0 }
+
+-- That a part of a dot has left `r` with nothing more on its way to the bus than `p` had, and with the
+-- cartridge as it was.
+abbrev Left : Ppu → Cart → (Ppu × Cart × Video) → Type 0
+Left p c r =
+  (r.0.ppudata_read_pending ≡ 0) × (r.0.v_copy_delay ≡ 0) × (r.0.bg.next_access ≡ p.bg.next_access) × (r.1 ≡ c)
+
+visible-left :
+  (p : Ppu) (dot : ℕ) (c : Cart) (vid : Video) → Left p c (ppu_tick_visible (off p) dot c vid)
+unfolding ppu_visible_body ppu_visible_d0_body ppu_picture_body ppu_sprite_fetch_body ppu_prefetch_body
+visible-left p dot c vid =
+  let q = off p in
+  let Here : (Ppu × Cart × Video) → Type 0 = Left p c in
+  let em = pixel_step q q.scanline dot vid in
+  let starts = eqb dot 1 && em.0.spr.counting_reset_pending in
+  let drawn : Here (cond starts (spr_apply_counting_reset em.0) em.0, c, em.1) =
+    cond_holds (λ (z : Ppu). Here (z, c, em.1)) starts _ _ (refl, refl, refl, refl) (refl, refl, refl, refl) in
+  let fetch : (Ppu × Video) → (Ppu × Cart × Video) = λ f.
+    (let r = ppu_tick_sprite_fetch f.0 dot c in (r.0, r.1, f.1)) in
+  let fetched : Here (fetch (cond (leb dot 260) em (q, vid))) =
+    cond_holds (λ (f : Ppu × Video). Here (fetch f)) (leb dot 260) _ _
+      (refl, refl, refl, refl) (refl, refl, refl, refl) in
+  let body : Here (ppu_visible_body q dot c vid) =
+    cond_holds Here (eqb dot 0) _ _ (refl, refl, refl, refl)
+      (cond_holds Here (leb dot 256) _ _ (drawn.0, drawn.1, drawn.2, refl)
+        (cond_holds Here (leb dot 320) _ _ fetched (refl, refl, refl, refl))) in
+  (body.0, body.1, body.2, body.3)
+
+-- What follows the line's own part in a dot of the picture or of the pre-render line.
+after-left :
+  (p z : Ppu) (dot : ℕ) (before access copying : Bool) (shown addr ptr : ℕ) (c c1 : Cart) (vid : Video) →
+  z.mask_delay ≡ 0 → Left p c (z, c1, vid) →
+  let f = ppu_tick_sprite_latch (ppu_reload_v z dot before access) dot shown copying addr ptr in
+  let o = ppu_open_bus f dot c1 in
+  Left p c (o.0, o.1, vid)
+after-left p z dot before access copying shown addr ptr c c1 vid hm h =
+  let f = ppu_tick_sprite_latch (ppu_reload_v z dot before access) dot shown copying addr ptr in
+  let shut : bg_starts_early f ≡ false =
+    (λ i. z.bg.early && eqb (hm i) 1 && z.mask_next_active && not z.rendering_active)
+    ∙ (λ i. and_false z.bg.early i && z.mask_next_active && not z.rendering_active) in
+  let bus : cond (bg_starts_early f) (bg_open_bus f dot c1) (f, c1) ≡ (f, c1) =
+    cond_off (bg_starts_early f) _ _ shut in
+  (ap (λ (r : Ppu × Cart). r.0.ppudata_read_pending) bus ∙ h.0,
+   ap (λ (r : Ppu × Cart). r.0.v_copy_delay) bus ∙ h.1,
+   ap (λ (r : Ppu × Cart). r.0.bg.next_access) bus ∙ h.2,
+   ap (λ (r : Ppu × Cart). r.1) bus ∙ h.3)
+
+line-left :
+  (p : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid : Video) →
+  Left p c (ppu_tick_line (off p) line dot t c vid)
+unfolding ppu_line_body ppu_pre_render_body
+line-left p line dot t c vid =
+  let q = off p in
+  let Here : (Ppu × Cart × Video) → Type 0 = Left p c in
+  let access = access_lands q in
+  let copying = not (eqb q.spr.eval_copy_step 0) in
+  let vis = ppu_tick_visible q dot c vid in
+  let pre = ppu_tick_pre_render q dot c in
+  let idle = bg_idle_ale q c in
+  let stays : (eqb line t.post_render_line && ltb dot 2 && false) ≡ false =
+    and_false (eqb line t.post_render_line && ltb dot 2) in
+  let blank : Bool → (Ppu × Cart) = λ ends.
+    (cond (ends && eqb dot 0) (spr_turn_rows idle.0 idle.0.oam_addr true) q,
+     cond ends (cond (eqb dot 0) idle.1 (cart_ppu_addr c (bit_and q.v 16383))) c) in
+  let body : Here (ppu_line_body q line dot t c vid) =
+    cond_holds Here (ltb line t.visible_lines) _ _
+      (after-left p vis.0 dot false access copying q.spr.oam_read_latch q.oam_addr q.spr.oam2_addr
+        c vis.1 vis.2 refl (visible-left p dot c vid))
+      (cond_holds Here (eqb line t.pre_render_line) _ _
+        (after-left p pre.0 dot true access copying q.spr.oam_read_latch q.oam_addr q.spr.oam2_addr
+          c pre.1 vid refl (refl, refl, refl, refl))
+        ((λ i. (blank (stays i)).0.ppudata_read_pending),
+         (λ i. (blank (stays i)).0.v_copy_delay),
+         (λ i. (blank (stays i)).0.bg.next_access),
+         (λ i. (blank (stays i)).1))) in
+  (body.0, body.1, body.2, body.3)
+
+-- What holds of `finish_frame_ppu q`, and of `q` wherever the beam is, holds once the beam has moved.
+advance-holds :
+  (P : Ppu → Type 0) (q : Ppu) (t : RegionTiming) →
+  P (finish_frame_ppu q) → ((line dot : ℕ) → P (record q { scanline = line; dot = dot })) →
+  P (advance_dot_ppu q t)
+advance-holds P q t top there =
+  let nd = (q.dot + 1) % 65536 in
+  let nl = (q.scanline + 1) % 65536 in
+  cond_holds P (skip_last_dot t q) _ _ top
+    (cond_holds P (leb t.dots_per_line nd) _ _
+      (cond_holds P (leb t.lines_per_frame nl) _ _ top (there nl 0))
+      (there q.scanline nd))
+
+-- Rendering is off for good, and nothing is on its way to the bus.
+abbrev Off : Ppu → Type 0
+Off p =
+  (p.rendering_active ≡ false) × (p.mask_delay ≡ 0) × (p.v_copy_delay ≡ 0)
+    × (p.ppudata_read_pending ≡ 0) × (p.bg.next_access ≡ 0)
+
+abbrev Keeping : (Ppu → Type 0) → Cart → (Ppu × Cart × Video) → Type 0
+Keeping Keeps c r = Keeps r.0 × (r.1 ≡ c)
+
+off-dot : (p : Ppu) (c : Cart) (vid : Video) → p.bg.next_access ≡ 0 → Keeping Off c (ppu_dot (off p) c vid)
+unfolding ppu_dot
+off-dot p c vid h =
+  let q = off p in
+  let t = region_timing p.region in
+  let r = ppu_tick_line (ppu_count_waits q) p.scanline p.dot t c vid in
+  let quiet : Left p c r = line-left (ppu_count_waits p) p.scanline p.dot t c vid in
+  let e = ppu_end_dot r.0 p.oam_addr r.1 in
+  let m = ppu_tick_mask (owned (pixel_own_address q) e.0) e.1 in
+  let wait : r.0.v_copy_delay - 1 ≡ 0 = λ i. quiet.1 i - 1 in
+  let second : r.0.bg.next_access ≡ 0 = quiet.2 ∙ h in
+  let kept : Off (advance_dot_ppu m.0 t) =
+    advance-holds Off m.0 t (refl, refl, wait, quiet.0, second) (λ _ _. (refl, refl, wait, quiet.0, second)) in
+  let alone : m.1 ≡ c =
+    (λ i. cond (eqb (quiet.1 i) 1 && not (ppu_is_rendering r.0)) (cart_ppu_addr r.1 (bit_and r.0.t 16383)) r.1)
+    ∙ quiet.3 in
+  (kept, alone)
+
+off-tick : (p : Ppu) (c : Cart) (vid : Video) → Off p → Keeping Off c (ppu_tick p c vid)
+off-tick p c vid h =
+  let q = with_latch p (fade p.latch_decay_dots (latch_of p)) in
+  let same : ppu_tick p c vid ≡ ppu_dot (off q) c vid =
+    tick_is_dot p c vid
+    ∙ ap (λ x. ppu_dot x c vid) (decay_is_fade p)
+    ∙ (λ i. ppu_dot (record q {
+        rendering_active = h.0 i;
+        mask_delay = h.1 i;
+        v_copy_delay = h.2 i;
+        ppudata_read_pending = h.3 i;
+      }) c vid) in
+  subst (Keeping Off c) (sym same) (off-dot q c vid h.4)
+
+off-ticks : (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Off p → (iter_tick n p c vid).1 ≡ c
+unfolding iter_tick
+off-ticks zero _ _ _ _ = refl
+off-ticks (suc n) p c vid h =
+  let r = ppu_tick p c vid in
+  let k = off-tick p c vid h in
+  off-ticks n r.0 r.1 r.2 k.0 ∙ k.1
+
+-- ---- In the vertical blank ----
+
+-- That `n` dots lie after the first line without a picture and before the pre-render line, that nothing is
+-- on its way to the bus, and that rendering stays as it is: if it goes off there, the bus shows `v`.
+-- https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+abbrev Away : ℕ → Ppu → Type 0
+Away n p =
+  (p.dot < 341) × (241 * 341 ≤ p.scanline * 341 + p.dot)
+    × (p.scanline * 341 + p.dot + n ≤ (region_timing p.region).pre_render_line * 341)
+    × (p.v_copy_delay ≡ 0) × (p.ppudata_read_pending ≡ 0) × (p.mask_delay ≡ 0)
+
+next-place :
+  (pre line dot n : ℕ) → 241 * 341 ≤ line * 341 + dot → line * 341 + dot + suc n ≤ pre * 341 →
+  let at = line * 341 + dot + 1 in
+  (at % 341 < 341) × (241 * 341 ≤ at / 341 * 341 + at % 341) × (at / 341 * 341 + at % 341 + n ≤ pre * 341)
+next-place pre line dot n hlow hhigh =
+  let at = line * 341 + dot + 1 in
+  let e : at / 341 * 341 + at % 341 ≡ line * 341 + dot + 1 = omega in
+  (omega, omega (hlow, e), omega (hhigh, e))
+
+away-dot :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Away (suc n) p → Keeping (Away n) c (ppu_dot p c vid)
+away-dot n p c vid h =
+  let t = region_timing p.region in
+  let line = p.scanline in
+  let dot = p.dot in
+  let starts = eqb line t.vblank_start_line && eqb dot 1 in
+  let x = blank_work starts (ppu_count_waits p) line dot t in
+  let r = ends_from p.oam_addr (pixel_own_address p) x c in
+  let same = between_dot p c vid h.4 (h.0, omega (h.1), omega (h.2), inr (omega (h.1))) in
+  let place = next-place t.pre_render_line line dot n h.1 h.2 in
+  let wait : p.v_copy_delay - 1 ≡ 0 = λ i. h.3 i - 1 in
+  let mask : p.mask_delay - 1 ≡ 0 = λ i. h.5 i - 1 in
+  let on : (eqb p.mask_delay 1 && p.rendering_active && not p.mask_next_active) ≡ false =
+    λ i. eqb (h.5 i) 1 && p.rendering_active && not p.mask_next_active in
+  let quiet : (eqb p.v_copy_delay 1 && not (ppu_is_rendering x)) ≡ false =
+    λ i. eqb (h.3 i) 1 && not (ppu_is_rendering x) in
+  let alone : r.1 ≡ c =
+    cond_off (eqb p.mask_delay 1 && p.rendering_active && not p.mask_next_active) _ _ on
+    ∙ cond_off (eqb p.v_copy_delay 1 && not (ppu_is_rendering x)) _ _ quiet in
+  subst (Keeping (Away n) c) (sym same) ((place.0, place.1, place.2, wait, h.4, mask), alone)
+
+away-tick :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Away (suc n) p → Keeping (Away n) c (ppu_tick p c vid)
+away-tick n p c vid h =
+  let q = with_latch p (fade p.latch_decay_dots (latch_of p)) in
+  let same : ppu_tick p c vid ≡ ppu_dot q c vid =
+    tick_is_dot p c vid ∙ ap (λ x. ppu_dot x c vid) (decay_is_fade p) in
+  subst (Keeping (Away n) c) (sym same) (away-dot n q c vid h)
+
+away-ticks : (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Away n p → (iter_tick n p c vid).1 ≡ c
+unfolding iter_tick
+away-ticks zero _ _ _ _ = refl
+away-ticks (suc n) p c vid h =
+  let r = ppu_tick p c vid in
+  let k = away-tick n p c vid h in
+  away-ticks n r.0 r.1 r.2 k.0 ∙ k.1
+
+-- ---- A chip that rests ----
+
+-- Whether nothing that the program has done still comes to the chip's bus (matches `many::bus_settled`).
+abbrev pub bus_settled : Ppu → Bool
+bus_settled ppu = eqb ppu.ppudata_read_pending 0 && eqb ppu.bg.next_access 0 && eqb ppu.v_copy_delay 0
+
+-- Whether the chip fetches nothing, neither now nor before the end of the vertical blank, if the program
+-- stays away from it (matches `many::rests`). In the vertical blank rendering may be on.
+-- https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+abbrev pub rests : Ppu → Bool
+rests ppu =
+  let t = region_timing ppu.region in
+  let blank = ltb t.post_render_line ppu.scanline && ltb ppu.scanline t.pre_render_line in
+  let dark = not ppu.rendering_active && not ppu.bg.was_on in
+  eqb ppu.mask_delay 0 && (blank || dark) && bus_settled ppu
+
+after-post : (r : Region) (line : ℕ) → ltb (region_timing r).post_render_line line ≡ true → 240 < line
+after-post Ntsc line h = (ltb-eq-true_iff 240 line).0 h
+after-post Pal line h = (ltb-eq-true_iff 240 line).0 h
+after-post Dendy line h = (ltb-eq-true_iff 240 line).0 h
+
+-- While the chip rests, no dot up to the pre-render line reaches the cartridge, and with rendering off
+-- none at all.
+pub rests_leaves_cart :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → rests p ≡ true → p.dot < 341 →
+  ((p.rendering_active ≡ false)
+    ⊎ (p.scanline * 341 + p.dot + n ≤ (region_timing p.region).pre_render_line * 341)) →
+  (iter_tick n p c vid).1 ≡ c
+rests_leaves_cart n p c vid h hd k =
+  let t = region_timing p.region in
+  let h0 : p.mask_delay ≡ 0 = grind only (h) in
+  let h1 : p.ppudata_read_pending ≡ 0 = grind only (h) in
+  let h2 : p.bg.next_access ≡ 0 = grind only (h) in
+  let h3 : p.v_copy_delay ≡ 0 = grind only (h) in
+  let dark : p.rendering_active ≡ false → (iter_tick n p c vid).1 ≡ c =
+    λ e. off-ticks n p c vid (e, h0, h3, h1, h2) in
+  elim k
+    [ inl e ↦ dark e
+    | inr high ↦
+        elim_bool (ltb t.post_render_line p.scanline)
+          (λ e.
+            let low : 240 < p.scanline = after-post p.region p.scanline e in
+            away-ticks n p c vid (hd, omega (low), high, h3, h1, h0))
+          (λ e.
+            let gone : p.rendering_active ≡ false = grind only (h, e) in
+            dark gone)
+    ]

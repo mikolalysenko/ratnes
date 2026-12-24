@@ -1,0 +1,286 @@
+-- Dots in which the chip fetches nothing, while something that the program has written may still be on its
+-- way. On the lines without a picture such a dot lets the waits run down and nothing else (`blank_wait`).
+-- With rendering off, on a line of the picture or on the pre-render line, the pixels that are on their way
+-- move on as well (`dark_wait`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Choice use
+    and_false, cond_holds, cond_off, cond_on, elim_bool, eqb_no, eqb_yes, leb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Dark use
+    count_slots, faint, line_before, line_visible, pre_is_late, shift_slots, slots_of, visible_is,
+    visible_rest, with_slots
+from Rattle.ppu.specs.Many use
+    advance_in_frame, advance_in_line, blank_line, blank_place, blank_work, end_from, owned, ppu_dot,
+    pre_in_frame, skip_needs_pre
+from Rattle.ppu.specs.Pixel use
+    pixel_advance, pixel_capture, pixel_held, pixel_own_address, pixel_step, pixel_step_body
+from Rattle.ppu.specs.Ppu use
+    dot_only, line_only, ppu_count_waits, ppu_end_dot, ppu_picture_body, ppu_sprite_fetch_body,
+    ppu_tick_line, ppu_tick_mask, ppu_tick_sprite_fetch, ppu_tick_visible, ppu_visible_body
+from Rattle.ppu.specs.Sprites use spr_apply_counting_reset, spr_shift_all
+from Rattle.ppu.specs.Timing use lines_for, region_timing, skip_last_dot
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, bit_and, cond, eqb, false, leb, ltb, refl, true, ◌&&◌
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff
+from native.List use set
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lines without a picture ----
+
+-- What ends a dot that has left `x`. `addr` and `own` are OAMADDR and `pixel_own_address` as it began.
+abbrev pub ends_from : ℕ → ℕ → Ppu → Cart → (Ppu × Cart)
+ends_from addr own x c =
+  let e = ppu_end_dot x addr c in
+  ppu_tick_mask (owned own e.0) e.1
+
+-- A dot in which the chip does nothing of its own, but for the decay of the I/O latch and the beam.
+abbrev pub wait_dot : Ppu → Cart → (Ppu × Cart)
+wait_dot p c = ends_from p.oam_addr (pixel_own_address p) (ppu_count_waits p) c
+
+-- That a dot lies after the picture and before the pre-render line. With rendering on (`on`) the first
+-- two after the picture are not meant.
+abbrev pub Between : Region → Bool → ℕ → ℕ → Type 0
+Between region on line dot =
+  (dot < 341) × (240 * 341 ≤ line * 341 + dot)
+    × (line * 341 + dot + 1 ≤ (region_timing region).pre_render_line * 341)
+    × ((on ≡ false) ⊎ (240 * 341 + 2 ≤ line * 341 + dot))
+
+between :
+  (r : Region) (on : Bool) (line dot : ℕ) → Between r on line dot →
+  let t = region_timing r in
+  (ltb line t.visible_lines ≡ false) × (eqb line t.pre_render_line ≡ false)
+    × ((eqb line t.post_render_line && ltb dot 2 && on) ≡ false)
+between Ntsc on line dot h = blank_place 261 on line dot h.0 h.1 h.2 h.3
+between Pal on line dot h = blank_place 311 on line dot h.0 h.1 h.2 h.3
+between Dendy on line dot h = blank_place 311 on line dot h.0 h.1 h.2 h.3
+
+-- Such a dot, whatever waits, and whether or not the vertical blank starts with it.
+pub between_dot :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  p.ppudata_read_pending ≡ 0 → Between p.region p.rendering_active p.scanline p.dot →
+  let t = region_timing p.region in
+  let at = p.scanline * 341 + p.dot + 1 in
+  let starts = eqb p.scanline t.vblank_start_line && eqb p.dot 1 in
+  let r = ends_from p.oam_addr (pixel_own_address p)
+    (blank_work starts (ppu_count_waits p) p.scanline p.dot t) c in
+  ppu_dot p c vid ≡ (record r.0 { scanline = at / 341; dot = at % 341 }, r.1, vid)
+unfolding ppu_dot
+between_dot p c vid hp h =
+  let t = region_timing p.region in
+  let line = p.scanline in
+  let dot = p.dot in
+  let own = pixel_own_address p in
+  let q = ppu_count_waits p in
+  let starts = eqb line t.vblank_start_line && eqb dot 1 in
+  let r = ends_from p.oam_addr own (blank_work starts q line dot t) c in
+  let place = between p.region p.rendering_active line dot h in
+  let on = r.0.rendering_active && p.skips_dot in
+  let hskip : skip_last_dot t r.0 ≡ false =
+    ap (λ e. t.odd_frame_skip && p.odd_frame && e && eqb dot (t.dots_per_line - 2) && on) place.1
+    ∙ skip_needs_pre t.odd_frame_skip p.odd_frame (eqb dot (t.dots_per_line - 2)) on in
+  let hpre = pre_in_frame p.region in
+  let hat : line * 341 + dot + 1 < lines_for p.region * 341 = omega (h.2, hpre) in
+  let adv = advance_in_frame p.region r.0 vid hskip h.0 hat in
+  ap (end_from p.region p.oam_addr own) (blank_line q line dot t c vid hp place.0 place.1 place.2)
+  ∙ (λ i. (adv.0 i, r.1, adv.1 i))
+
+-- A dot there only lets the waits run down, unless the vertical blank starts with it or the chip may
+-- refresh OAM. An access to `$2007` must not be under way; anything else may be.
+pub blank_wait :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  p.ppudata_read_pending ≡ 0 → Between p.region p.rendering_active p.scanline p.dot →
+  let t = region_timing p.region in
+  let at = p.scanline * 341 + p.dot + 1 in
+  let r = wait_dot p c in
+  (eqb p.scanline t.vblank_start_line && eqb p.dot 1) ≡ false →
+  (t.forced_oam_refresh && leb 265 p.scanline && leb p.scanline 310) ≡ false →
+  ppu_dot p c vid ≡ (record r.0 { scanline = at / 341; dot = at % 341 }, r.1, vid)
+blank_wait p c vid hp h hs hf =
+  let t = region_timing p.region in
+  let line = p.scanline in
+  let dot = p.dot in
+  let at = line * 341 + dot + 1 in
+  let q = ppu_count_waits p in
+  let whole : Ppu → (Ppu × Cart × Video) = λ x.
+    (let r = ends_from p.oam_addr (pixel_own_address p) x c in
+     (record r.0 { scanline = at / 341; dot = at % 341 }, r.1, vid)) in
+  between_dot p c vid hp h
+  ∙ (λ i. whole (blank_work (hs i) q line dot t))
+  ∙ (λ i. whole (record q {
+      oam_addr = cond (hf i && leb 1 dot && eqb (bit_and dot 1) 0) ((q.oam_addr + 1) % 256) q.oam_addr;
+    }))
+
+-- ---- Lines with rendering off ----
+
+-- A step of the pixels starts none of the sprite unit's own steps.
+step-keeps :
+  (p : Ppu) (y dot : ℕ) (vid : Video) →
+  let s = (pixel_step (faint p) y dot vid).0.spr in
+  (s.eval_copy_step ≡ 0) × (s.counting_reset_pending ≡ false)
+unfolding pixel_step_body
+step-keeps p y dot vid =
+  let Keeps : Ppu → Type 0 = λ z. (z.spr.eval_copy_step ≡ 0) × (z.spr.counting_reset_pending ≡ false) in
+  let p1 = pixel_advance (faint p) dot in
+  let last : (Ppu × ℕ) → Ppu = λ r. record r.0 { pixel = record r.0.pixel { out = set r.0.pixel.out 1 r.1 } } in
+  let chooses = leb 2 dot && leb dot 257 in
+  let dark : p1.rendering_active ≡ false =
+    cond_holds (λ (r : Ppu × ℕ). (last r).rendering_active ≡ false) chooses _ _ refl refl in
+  let moved : Keeps p1 = cond_holds (λ (r : Ppu × ℕ). Keeps (last r)) chooses _ _ (refl, refl) (refl, refl) in
+  let held = pixel_held p1 in
+  let counted : pixel_capture p1 ≡ with_slots held (count_slots 8 0 1 (slots_of held)) =
+    ap (spr_shift_all held) dark ∙ shift_slots 8 0 held in
+  let shifted : Keeps (pixel_capture p1) = subst Keeps (sym counted) moved in
+  let body : Keeps (cond (leb dot 256) (pixel_capture p1) p1) =
+    cond_holds Keeps (leb dot 256) _ _ shifted moved in
+  (body.0, body.1)
+
+-- The picture's own part of dots 1 to 260 is that step.
+visible-drawn :
+  (p : Ppu) (dot : ℕ) (c : Cart) (vid : Video) → 1 ≤ dot → dot ≤ 260 →
+  let em = pixel_step (faint p) p.scanline dot vid in
+  ppu_tick_visible (faint p) dot c vid ≡ (em.0, c, em.1)
+unfolding ppu_visible_body ppu_picture_body ppu_sprite_fetch_body
+visible-drawn p dot c vid h1 h2 =
+  let q = faint p in
+  let em = pixel_step q p.scanline dot vid in
+  let whole : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r. (line_only q r.0, r.1, r.2) in
+  let fetch : (Ppu × Video) → (Ppu × Cart × Video) = λ f.
+    (let r = ppu_tick_sprite_fetch f.0 dot c in (r.0, r.1, f.1)) in
+  let starts = spr_apply_counting_reset em.0 in
+  let keeps = step-keeps p p.scanline dot vid in
+  let body : ppu_visible_body q dot c vid ≡ (em.0, c, em.1) =
+    cond_off (eqb dot 0) _ _ (eqb_no dot 0 (λ e. omega (e, h1)))
+    ∙ elim_bool (leb dot 256)
+        (λ e.
+          cond_on (leb dot 256) _ _ e
+          ∙ (λ i. whole (cond (eqb dot 1 && keeps.1 i) starts em.0, c, em.1))
+          ∙ (λ i. whole (cond (and_false (eqb dot 1) i) starts em.0, c, em.1)))
+        (λ e.
+          cond_off (leb dot 256) _ _ e
+          ∙ cond_on (leb dot 320) _ _ (leb_yes dot 320 (omega (h2)))
+          ∙ ap fetch (cond_on (leb dot 260) _ _ (leb_yes dot 260 h2))) in
+  ap whole body
+
+-- From the line's part of a dot with rendering off to the whole of it.
+faint-end :
+  (p x : Ppu) (c : Cart) (vid vid1 : Video) →
+  x.rendering_active ≡ false → x.mask_delay ≡ 0 → x.dot ≡ p.dot → p.dot < 339 →
+  ppu_tick_line (ppu_count_waits p) p.scanline p.dot (region_timing p.region) c vid ≡ (x, c, vid1) →
+  let r = ends_from p.oam_addr (pixel_own_address p) x c in
+  ppu_dot p c vid ≡ (record r.0 { dot = p.dot + 1 }, r.1, vid1)
+unfolding ppu_dot
+faint-end p x c vid vid1 hr hm hd hlast h =
+  let t = region_timing p.region in
+  let own = pixel_own_address p in
+  let r = ends_from p.oam_addr own x c in
+  let early = t.odd_frame_skip && x.odd_frame && eqb x.scanline t.pre_render_line
+    && eqb x.dot (t.dots_per_line - 2) in
+  let hskip : skip_last_dot t r.0 ≡ false =
+    (λ i. early && (cond (eqb (hm i) 1) x.mask_next_active (hr i) && x.skips_dot)) ∙ and_false early in
+  let inside : x.dot < 340 = omega (hd, hlast) in
+  let adv = advance_in_line p.region r.0 vid1 hskip inside in
+  ap (end_from p.region p.oam_addr own) h
+  ∙ (λ i. (adv.0 i, r.1, adv.1 i))
+  ∙ (λ i. (record r.0 { dot = hd i + 1 }, r.1, vid1))
+
+-- What the line does in such a dot: in dots 1 to 260 of the picture the pixels move on.
+abbrev pub pixels_dot : Ppu → Video → (Ppu × Video)
+pixels_dot p vid =
+  let q = ppu_count_waits p in
+  cond (ltb p.scanline 240 && leb 1 p.dot && leb p.dot 260) (pixel_step q p.scanline p.dot vid) (q, vid)
+
+-- That a dot from `p` on is that, and then lets the waits run down.
+abbrev pub OnlyWaits : Cart → Video → Ppu → Type 0
+OnlyWaits c vid p =
+  let s = pixels_dot p vid in
+  let r = ends_from p.oam_addr (pixel_own_address p) s.0 c in
+  ppu_dot p c vid ≡ (record r.0 { dot = p.dot + 1 }, r.1, s.1)
+
+faint-wait :
+  (p : Ppu) (c : Cart) (vid : Video) → p.dot < 339 →
+  ((p.scanline < 240) ⊎ ((p.scanline ≡ (region_timing p.region).pre_render_line) × (p.dot ≢ 1))) →
+  OnlyWaits c vid (faint p)
+faint-wait p c vid hlast place =
+  let q = ppu_count_waits p in
+  let line = p.scanline in
+  let dot = p.dot in
+  let t = region_timing p.region in
+  let shape : (Ppu × Video) → (Ppu × Cart × Video) = λ s.
+    (let r = ends_from p.oam_addr (pixel_own_address (faint p)) s.0 c in
+     (record r.0 { dot = dot + 1 }, r.1, s.1)) in
+  let em = pixel_step (faint q) line dot vid in
+  let seen = ltb line 240 && leb 1 dot && leb dot 260 in
+  let not339 : eqb dot 339 ≡ false = eqb_no dot 339 (λ e. omega (e, hlast)) in
+  let idle : seen ≡ false → ppu_tick_line (faint q) line dot t c vid ≡ (faint q, c, vid) →
+      OnlyWaits c vid (faint p) =
+    λ hs h.
+      faint-end (faint p) (faint q) c vid vid refl refl refl hlast h
+      ∙ ap shape (sym (cond_off seen em (faint q, vid) hs)) in
+  elim place
+    [ inl hl ↦
+        let a : ltb line 240 ≡ true = ltb_yes line 240 hl in
+        let vis : ltb line t.visible_lines ≡ true = ap (ltb line) (visible_is p.region) ∙ a in
+        elim_bool (leb 1 dot)
+          (λ b. elim_bool (leb dot 260)
+            (λ d.
+              let hs : seen ≡ true = λ i. a i && b i && d i in
+              let keeps = step-keeps q line dot vid in
+              let same : em.0 ≡ faint em.0 = λ i. record em.0 {
+                spr = record em.0.spr { eval_copy_step = keeps.0 i; counting_reset_pending = keeps.1 i };
+              } in
+              let low : 1 ≤ dot = (leb-eq-true_iff 1 dot).0 b in
+              let high : dot ≤ 260 = (leb-eq-true_iff dot 260).0 d in
+              let drawn : ppu_tick_visible (faint q) dot c vid ≡ (faint em.0, c, em.1) =
+                visible-drawn q dot c vid low high ∙ (λ i. (same i, c, em.1)) in
+              let work : ppu_tick_line (faint q) line dot t c vid ≡ (em.0, c, em.1) =
+                line_visible q em.0 line dot t c vid em.1 vis not339 drawn
+                ∙ (λ i. (dot_only (faint q) (sym same i), c, em.1)) in
+              faint-end (faint p) em.0 c vid em.1 refl refl refl hlast work
+              ∙ ap shape (sym (cond_on seen em (faint q, vid) hs)))
+            (λ d.
+              let late : 260 < dot = (leb-eq-false_iff dot 260).0 d in
+              let hs : seen ≡ false =
+                (λ i. ltb line 240 && leb 1 dot && d i) ∙ and_false (ltb line 240 && leb 1 dot) in
+              idle hs (line_visible q q line dot t c vid vid vis not339
+                (visible_rest q dot c vid (inr (omega (late)))))))
+          (λ b.
+            let at0 : dot < 1 = (leb-eq-false_iff 1 dot).0 b in
+            let hs : seen ≡ false =
+              (λ i. ltb line 240 && b i && leb dot 260) ∙ (λ i. and_false (ltb line 240) i && leb dot 260) in
+            idle hs (line_visible q q line dot t c vid vid vis not339
+              (visible_rest q dot c vid (inl (omega (at0))))))
+    | inr k ↦
+        let late = pre_is_late p.region in
+        let a : ltb line 240 ≡ false = ltb_no line 240 (omega (k.0, late)) in
+        let vis : ltb line t.visible_lines ≡ false = ap (ltb line) (visible_is p.region) ∙ a in
+        let pre : eqb line t.pre_render_line ≡ true = eqb_yes line t.pre_render_line k.0 in
+        let hs : seen ≡ false = λ i. a i && leb 1 dot && leb dot 260 in
+        idle hs (line_before q line dot t c vid vis pre (eqb_no dot 1 k.1) not339)
+    ]
+
+-- That rendering is off and has left nothing behind, and that no access to `$2007` is under way.
+abbrev pub Faint : Ppu → Type 0
+Faint p =
+  (p.rendering_active ≡ false) × (p.bg.was_on ≡ false) × (p.mask_delay ≡ 0) × (p.ppudata_read_pending ≡ 0)
+    × (p.spr.eval_copy_step ≡ 0) × (p.spr.counting_reset_pending ≡ false)
+
+-- A dot of a line of the picture or of the pre-render line, whatever else waits. The last two of a line
+-- are not meant, nor the one that clears the flags.
+pub dark_wait :
+  (p : Ppu) (c : Cart) (vid : Video) → Faint p → p.dot < 339 →
+  ((p.scanline < 240) ⊎ ((p.scanline ≡ (region_timing p.region).pre_render_line) × (p.dot ≢ 1))) →
+  OnlyWaits c vid p
+dark_wait p c vid h hlast place =
+  let same : p ≡ faint p = λ i. record p {
+    rendering_active = h.0 i;
+    mask_delay = h.2 i;
+    ppudata_read_pending = h.3 i;
+    bg = record p.bg { was_on = h.1 i };
+    spr = record p.spr { eval_copy_step = h.4 i; counting_reset_pending = h.5 i };
+  } in
+  subst (OnlyWaits c vid) (sym same) (faint-wait p c vid hlast place)
