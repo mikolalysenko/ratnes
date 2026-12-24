@@ -1,0 +1,336 @@
+-- The MMC5 over many clocks, in two parts: its sound, and the rest of the chip while the picture chip
+-- reads nothing. https://www.nesdev.org/wiki/MMC5
+--
+-- Each has bytes of `Cart::vram` of its own (`ManyAlike.antt`).
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte, mmc5_vram_flag
+from Rattle.cart.specs.Iterate use either, iterate, iterate_along, iterate_next, iterate_none, iterate_step
+from Rattle.cart.specs.ManySound use put_is_set
+from Rattle.cart.specs.Mmc5 use mmc5_cpu_clock_board, mmc5_cpu_clock_vram, mmc5_idle, mmc5_starting
+from Rattle.cart.specs.Sound use mmc5_sound_clock
+from Rattle.cart.types use board-mmc5-Mmc5 as Mmc5
+from RattleGenerated.Prelude use
+    Bool, List, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌
+from native.List use get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, set, set-set, set_comm
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- The sound
+-- ============================================================================
+
+pub mmc5_sound_clocks : (n : ℕ) → List ℕ → List ℕ
+mmc5_sound_clocks n v = iterate mmc5_sound_clock n v
+
+pub mmc5_sound_clocks_is : (n : ℕ) (v : List ℕ) → mmc5_sound_clocks n v ≡ iterate mmc5_sound_clock n v
+unfolding mmc5_sound_clocks
+mmc5_sound_clocks_is n v = refl
+
+pub mmc5_sound_clocks_none : (v : List ℕ) → mmc5_sound_clocks 0 v ≡ v
+unfolding mmc5_sound_clocks
+mmc5_sound_clocks_none v = iterate_none mmc5_sound_clock v
+
+pub mmc5_sound_clocks_next : (n : ℕ) (v : List ℕ)
+    → mmc5_sound_clocks (n + 1) v ≡ mmc5_sound_clock (mmc5_sound_clocks n v)
+unfolding mmc5_sound_clocks
+mmc5_sound_clocks_next n v = iterate_next mmc5_sound_clock n v
+
+-- ============================================================================
+-- The rest
+-- ============================================================================
+
+abbrev pub mmc5_own_clock : Mmc5 × List ℕ → Mmc5 × List ℕ
+mmc5_own_clock s = (mmc5_cpu_clock_board s.0 s.1, mmc5_cpu_clock_vram s.0 s.1)
+
+pub mmc5_clocks : (n : ℕ) → Mmc5 × List ℕ → Mmc5 × List ℕ
+mmc5_clocks n s = iterate mmc5_own_clock n s
+
+pub mmc5_clocks_is : (n : ℕ) (s : Mmc5 × List ℕ) → mmc5_clocks n s ≡ iterate mmc5_own_clock n s
+unfolding mmc5_clocks
+mmc5_clocks_is n s = refl
+
+pub mmc5_clocks_none : (s : Mmc5 × List ℕ) → mmc5_clocks 0 s ≡ s
+unfolding mmc5_clocks
+mmc5_clocks_none s = iterate_none mmc5_own_clock s
+
+-- What `src/many.rt` gives: the registers, and the bytes.
+abbrev pub mmc5_clocks_board : (n : ℕ) → Mmc5 → List ℕ → Mmc5
+mmc5_clocks_board n b vram = (mmc5_clocks n (b, vram)).0
+
+abbrev pub mmc5_clocks_vram : (n : ℕ) → Mmc5 → List ℕ → List ℕ
+mmc5_clocks_vram n b vram = (mmc5_clocks n (b, vram)).1
+
+-- ============================================================================
+-- Two clocks are the second one alone, with the cycle of the first counted
+-- ============================================================================
+
+-- The chip counts the cycles since the picture chip read, up to three. What a clock does depends on
+-- whether that is `over`, on whether the chip is in the frame, and on whether $2001 has the picture on.
+abbrev clocked : Mmc5 → (count : ℕ) → (over frame on : Bool) → Mmc5
+clocked b count over frame on =
+    let b1 : Mmc5 = record b {
+        m2_idle = count;
+        last_nt_addr = cond over 0 b.last_nt_addr;
+        scanline_counter = cond frame b.scanline_counter 0;
+    } in
+    cond (frame && on) b1 (record b1 { shown = 0; split_pipe = 0; split_line = b.split_scroll })
+
+abbrev left_by : List ℕ → (over : Bool) → List ℕ
+left_by v over = cond over (mmc5_set_vram_flag v 1027 0) v
+
+abbrev flagged : List ℕ → (over frame starting : Bool) → List ℕ
+flagged v over frame starting =
+    cond (not (cond over false frame) && starting) (mmc5_set_vram_flag (left_by v over) 1024 0) (left_by v over)
+
+abbrev idled : Mmc5 → (count : ℕ) → Mmc5
+idled b count = record b { m2_idle = count }
+
+-- ---- Bytes 1024, 1026 and 1027 ----
+
+byte_put_there : (v : List ℕ) (i : ℕ) → mmc5_vram_byte (mmc5_set_vram_flag v i 0) i ≡ 0
+byte_put_there v i =
+    ap (λ (u : List ℕ). get_or u i 0) (put_is_set v i 0)
+    ∙ (elim (either (ltb i (length v))) [
+        inl within ↦
+            let inside : i < length v = grind only (within) in
+            get_or-set_same v i 0 0 inside
+        | inr past ↦
+            let beyond : length v ≤ i = grind only (past) in
+            ap (λ (u : List ℕ). get_or u i 0) (sym (put_is_set v i 0) ∙ ap (λ c. cond c (set v i 0) v) past)
+            ∙ get_or-eq_default v 0 beyond
+    ])
+
+byte_put_other : (v : List ℕ) (i j : ℕ) → i ≢ j
+    → mmc5_vram_byte (mmc5_set_vram_flag v i 0) j ≡ mmc5_vram_byte v j
+byte_put_other v i j other =
+    ap (λ (u : List ℕ). get_or u j 0) (put_is_set v i 0) ∙ get_or-set-ne v i j 0 0 other
+
+put_twice : (v : List ℕ) (i : ℕ)
+    → mmc5_set_vram_flag (mmc5_set_vram_flag v i 0) i 0 ≡ mmc5_set_vram_flag v i 0
+put_twice v i =
+    put_is_set (mmc5_set_vram_flag v i 0) i 0
+    ∙ ap (λ (u : List ℕ). set u i 0) (put_is_set v i 0)
+    ∙ set-set v i 0 0
+    ∙ sym (put_is_set v i 0)
+
+put_swapped : (v : List ℕ) (i j : ℕ) → i ≢ j
+    → mmc5_set_vram_flag (mmc5_set_vram_flag v i 0) j 0 ≡ mmc5_set_vram_flag (mmc5_set_vram_flag v j 0) i 0
+put_swapped v i j other =
+    put_is_set (mmc5_set_vram_flag v i 0) j 0
+    ∙ ap (λ (u : List ℕ). set u j 0) (put_is_set v i 0)
+    ∙ set_comm v i j 0 0 other
+    ∙ sym (ap (λ (u : List ℕ). set u i 0) (put_is_set v j 0))
+    ∙ sym (put_is_set (mmc5_set_vram_flag v j 0) i 0)
+
+apart_24_27 : ◌≢◌ {A = ℕ} 1024 1027
+apart_24_27 = λ e. omega only (e)
+
+apart_24_26 : ◌≢◌ {A = ℕ} 1024 1026
+apart_24_26 = λ e. omega only (e)
+
+apart_27_26 : ◌≢◌ {A = ℕ} 1027 1026
+apart_27_26 = λ e. omega only (e)
+
+-- ---- One clock by its tests ----
+
+frame_left : (v : List ℕ) (over : Bool) → mmc5_vram_flag (left_by v over) 1027 ≡ cond over false (mmc5_vram_flag v 1027)
+frame_left v true = ap (λ x. not (eqb x 0)) (byte_put_there v 1027)
+frame_left v false = refl
+
+on_left : (v : List ℕ) (over : Bool) → mmc5_vram_flag (left_by v over) 1026 ≡ mmc5_vram_flag v 1026
+on_left v true = ap (λ x. not (eqb x 0)) (byte_put_other v 1027 1026 apart_27_26)
+on_left v false = refl
+
+own_is : (b : Mmc5) (v : List ℕ)
+    → mmc5_own_clock (b, v)
+        ≡ ( clocked b (mmc5_idle b) (leb 3 (mmc5_idle b))
+                (cond (leb 3 (mmc5_idle b)) false (mmc5_vram_flag v 1027)) (mmc5_vram_flag v 1026)
+          , flagged v (leb 3 (mmc5_idle b)) (mmc5_vram_flag v 1027) (mmc5_starting b)
+          )
+own_is b v =
+    let over : Bool = leb 3 (mmc5_idle b) in
+    let left : List ℕ = left_by v over in
+    λ i. ( clocked b (mmc5_idle b) over (frame_left v over i) (on_left v over i)
+         , cond (not (frame_left v over i) && mmc5_starting b) (mmc5_set_vram_flag left 1024 0) left
+         )
+
+-- ---- What it leaves of the tests for the next ----
+
+count_after : (b : Mmc5) (count : ℕ) (over frame on : Bool) → (clocked b count over frame on).m2_idle ≡ count
+count_after b count over true true = refl
+count_after b count over true false = refl
+count_after b count over false on = refl
+
+starting_after : (b : Mmc5) (count : ℕ) (over frame on : Bool)
+    → mmc5_starting (clocked b count over frame on) ≡ mmc5_starting b
+starting_after b count over true true = refl
+starting_after b count over true false = refl
+starting_after b count over false on = refl
+
+frame_flagged : (v : List ℕ) (over starting : Bool)
+    → mmc5_vram_flag (flagged v over (mmc5_vram_flag v 1027) starting) 1027 ≡ cond over false (mmc5_vram_flag v 1027)
+frame_flagged v over starting =
+    let left : List ℕ = left_by v over in
+    let test : Bool = not (cond over false (mmc5_vram_flag v 1027)) && starting in
+    ap (λ (x : ℕ). not (eqb x 0)) (same test left) ∙ frame_left v over
+  where
+    same : (test : Bool) (u : List ℕ)
+        → mmc5_vram_byte (cond test (mmc5_set_vram_flag u 1024 0) u) 1027 ≡ mmc5_vram_byte u 1027
+    same true u = byte_put_other u 1024 1027 apart_24_27
+    same false u = refl
+
+on_flagged : (v : List ℕ) (over frame starting : Bool)
+    → mmc5_vram_flag (flagged v over frame starting) 1026 ≡ mmc5_vram_flag v 1026
+on_flagged v over frame starting =
+    let left : List ℕ = left_by v over in
+    let test : Bool = not (cond over false frame) && starting in
+    ap (λ (x : ℕ). not (eqb x 0)) (same test left) ∙ on_left v over
+  where
+    same : (test : Bool) (u : List ℕ)
+        → mmc5_vram_byte (cond test (mmc5_set_vram_flag u 1024 0) u) 1026 ≡ mmc5_vram_byte u 1026
+    same true u = byte_put_other u 1024 1026 apart_24_26
+    same false u = refl
+
+-- ---- Two of them ----
+
+clocked_twice : (b : Mmc5) (count next : ℕ) (over then_over frame on : Bool)
+    → (over ≡ true → then_over ≡ true)
+    → clocked (clocked b count over (cond over false frame) on) next then_over
+            (cond then_over false (cond over false frame)) on
+        ≡ clocked b next then_over (cond then_over false frame) on
+clocked_twice b count next true true frame on _ = refl
+clocked_twice b count next false true true true _ = refl
+clocked_twice b count next false true true false _ = refl
+clocked_twice b count next false true false on _ = refl
+clocked_twice b count next false false true true _ = refl
+clocked_twice b count next false false true false _ = refl
+clocked_twice b count next false false false on _ = refl
+clocked_twice b count next true false frame on stays = cc only (stays refl)
+
+flagged_twice : (v : List ℕ) (over then_over frame starting : Bool)
+    → (over ≡ true → then_over ≡ true)
+    → flagged (flagged v over frame starting) then_over (cond over false frame) starting
+        ≡ flagged v then_over frame starting
+flagged_twice v true true frame true _ =
+    let u : List ℕ = mmc5_set_vram_flag v 1027 0 in
+    ap (λ (x : List ℕ). mmc5_set_vram_flag x 1024 0) (put_swapped u 1024 1027 apart_24_27)
+    ∙ put_twice (mmc5_set_vram_flag u 1027 0) 1024
+    ∙ ap (λ (x : List ℕ). mmc5_set_vram_flag x 1024 0) (put_twice v 1027)
+flagged_twice v true true frame false _ = put_twice v 1027
+flagged_twice v false true true starting _ = refl
+flagged_twice v false true false true _ =
+    ap (λ (x : List ℕ). mmc5_set_vram_flag x 1024 0) (put_swapped v 1024 1027 apart_24_27)
+    ∙ put_twice (mmc5_set_vram_flag v 1027 0) 1024
+flagged_twice v false true false false _ = refl
+flagged_twice v false false true starting _ = refl
+flagged_twice v false false false true _ = put_twice v 1024
+flagged_twice v false false false false _ = refl
+flagged_twice v true false frame starting stays = cc only (stays refl)
+
+own_twice : (b : Mmc5) (v : List ℕ)
+    → mmc5_own_clock (mmc5_own_clock (b, v)) ≡ mmc5_own_clock (idled b (mmc5_idle b), v)
+own_twice b v =
+    let count : ℕ = mmc5_idle b in
+    let next : ℕ = mmc5_idle (idled b count) in
+    let over : Bool = leb 3 count in
+    let then_over : Bool = leb 3 next in
+    let frame : Bool = mmc5_vram_flag v 1027 in
+    let on : Bool = mmc5_vram_flag v 1026 in
+    let starting : Bool = mmc5_starting b in
+    let b1 : Mmc5 = clocked b count over (cond over false frame) on in
+    let v1 : List ℕ = flagged v over frame starting in
+    let counted : mmc5_idle b1 ≡ next =
+        ap (λ (x : ℕ). cond (ltb x 3) (x + 1) x) (count_after b count over (cond over false frame) on) in
+    let stays : over ≡ true → then_over ≡ true = λ h. grind only (h) in
+    ap mmc5_own_clock (own_is b v)
+    ∙ own_is b1 v1
+    ∙ (λ i. ( clocked b1 (counted i) (leb 3 (counted i))
+                (cond (leb 3 (counted i)) false (frame_flagged v over starting i)) (on_flagged v over frame starting i)
+            , flagged v1 (leb 3 (counted i)) (frame_flagged v over starting i)
+                (starting_after b count over (cond over false frame) on i)
+            ))
+    ∙ (λ i. ( clocked_twice b count next over then_over frame on stays i
+            , flagged_twice v over then_over frame starting stays i
+            ))
+    ∙ sym (own_is (idled b count) v)
+
+-- ============================================================================
+-- Any number of them
+-- ============================================================================
+
+-- The count that `n` cycles make of one.
+abbrev pub mmc5_idle_after : (count n : ℕ) → ℕ
+mmc5_idle_after count n = cond (ltb 3 (count + n)) 3 (count + n)
+
+clocks_from : (n : ℕ) (b : Mmc5) (v : List ℕ) → b.m2_idle ≤ 3
+    → iterate mmc5_own_clock (suc n) (b, v) ≡ mmc5_own_clock (idled b (mmc5_idle_after b.m2_idle n), v)
+clocks_from zero b v small =
+    let same : mmc5_idle_after b.m2_idle 0 ≡ b.m2_idle = grind_qf only (small) in
+    iterate_step mmc5_own_clock 0 (b, v)
+    ∙ ap mmc5_own_clock (iterate_none mmc5_own_clock (b, v))
+    ∙ ap (λ (c : ℕ). mmc5_own_clock (idled b c, v)) (sym same)
+clocks_from (suc n) b v small =
+    let count : ℕ = mmc5_idle_after b.m2_idle n in
+    let one_more : cond (ltb count 3) (count + 1) count ≡ mmc5_idle_after b.m2_idle (suc n) = grind_qf only (small) in
+    iterate_step mmc5_own_clock (suc n) (b, v)
+    ∙ ap mmc5_own_clock (clocks_from n b v small)
+    ∙ own_twice (idled b count) v
+    ∙ ap (λ (c : ℕ). mmc5_own_clock (idled b c, v)) one_more
+
+-- All but the last are only counted.
+pub mmc5_clocks_some : (n : ℕ) (b : Mmc5) (v : List ℕ) → 0 < n → b.m2_idle ≤ 3
+    → mmc5_clocks n (b, v)
+        ≡ mmc5_own_clock (record b { m2_idle = mmc5_idle_after b.m2_idle (n - 1) }, v)
+unfolding mmc5_clocks
+mmc5_clocks_some n b v some small =
+    let before : suc (n - 1) ≡ n = omega only (some) in
+    ap (λ (k : ℕ). iterate mmc5_own_clock k (b, v)) (sym before) ∙ clocks_from (n - 1) b v small
+
+-- ============================================================================
+-- What changes only bytes that the chip's own clock doesn't have can be before it or after it
+-- ============================================================================
+
+mod _ (G : List ℕ → List ℕ)
+      (byte : (v : List ℕ) (i : ℕ) → i < 1028 → mmc5_vram_byte (G v) i ≡ mmc5_vram_byte v i)
+      (put : (v : List ℕ) (i x : ℕ) → i < 1028 → mmc5_set_vram_flag (G v) i x ≡ G (mmc5_set_vram_flag v i x)) where
+
+    left_beside : (v : List ℕ) (over : Bool) → left_by (G v) over ≡ G (left_by v over)
+    left_beside v true = put v 1027 0 omega
+    left_beside v false = refl
+
+    dropped_beside : (v : List ℕ) (test : Bool)
+        → cond test (mmc5_set_vram_flag (G v) 1024 0) (G v) ≡ G (cond test (mmc5_set_vram_flag v 1024 0) v)
+    dropped_beside v true = put v 1024 0 omega
+    dropped_beside v false = refl
+
+    flagged_beside : (v : List ℕ) (over frame starting : Bool)
+        → flagged (G v) over frame starting ≡ G (flagged v over frame starting)
+    flagged_beside v over frame starting =
+        let test : Bool = not (cond over false frame) && starting in
+        ap (λ (u : List ℕ). cond test (mmc5_set_vram_flag u 1024 0) u) (left_beside v over)
+        ∙ dropped_beside (left_by v over) test
+
+    pub mmc5_own_beside : (b : Mmc5) (v : List ℕ)
+        → mmc5_own_clock (b, G v) ≡ (mmc5_cpu_clock_board b v, G (mmc5_cpu_clock_vram b v))
+    mmc5_own_beside b v =
+        let over : Bool = leb 3 (mmc5_idle b) in
+        let frame : mmc5_vram_flag (G v) 1027 ≡ mmc5_vram_flag v 1027 = ap (λ (x : ℕ). not (eqb x 0)) (byte v 1027 omega) in
+        let on : mmc5_vram_flag (G v) 1026 ≡ mmc5_vram_flag v 1026 = ap (λ (x : ℕ). not (eqb x 0)) (byte v 1026 omega) in
+        own_is b (G v)
+        ∙ (λ i. ( clocked b (mmc5_idle b) over (cond over false (frame i)) (on i)
+                , flagged (G v) over (frame i) (mmc5_starting b)
+                ))
+        ∙ (λ i. ( clocked b (mmc5_idle b) over (cond over false (mmc5_vram_flag v 1027)) (mmc5_vram_flag v 1026)
+                , flagged_beside v over (mmc5_vram_flag v 1027) (mmc5_starting b) i
+                ))
+        ∙ ap (λ (s : Mmc5 × List ℕ). (s.0, G s.1)) (sym (own_is b v))
+
+    -- The same for any number of clocks.
+    pub mmc5_clocks_beside : (n : ℕ) (b : Mmc5) (v : List ℕ)
+        → mmc5_clocks n (b, G v) ≡ (mmc5_clocks_board n b v, G (mmc5_clocks_vram n b v))
+    mmc5_clocks_beside n b v =
+        let changed : Mmc5 × List ℕ → Mmc5 × List ℕ = λ (s : Mmc5 × List ℕ). (s.0, G s.1) in
+        mmc5_clocks_is n (b, G v)
+        ∙ sym (iterate_along mmc5_own_clock mmc5_own_clock changed (λ s. sym (mmc5_own_beside s.0 s.1)) n (b, v))
+        ∙ ap changed (sym (mmc5_clocks_is n (b, v)))

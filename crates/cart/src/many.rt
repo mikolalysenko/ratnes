@@ -10,6 +10,7 @@ use crate::board::fcg::Fcg;
 use crate::board::fme7::Fme7;
 use crate::board::mmc1::Mmc1;
 use crate::board::mmc3::Mmc3;
+use crate::board::mmc5::Mmc5;
 use crate::board::ntbank::{Ntbank, NtbankKind};
 use crate::board::paged::{Paged, PagedKind};
 use crate::board::vrc24::{Vrc24, Vrc24Variant};
@@ -137,6 +138,105 @@ fn clock_each(cart: &mut Cart, n: u32)
     }
 }
 
+// `clock` in three parts, `sound`, `apart` and `beside`, for the boards that `clock` has a short way for and
+// for the MMC5. Each has its own part of the cartridge, so that they can be in any order and one of them can
+// wait: `specs/ManyParts.antt`.
+
+/// Whether the board's own clock and the picture chip's accesses act on the same state, so that their order
+/// matters. `beside` is that clock.
+pub fn mixes(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.cart_mixes cart.now }
+{
+    match &cart.board {
+        Board::Mmc3(_) | Board::Mmc5(_) => true,
+        _ => false,
+    }
+}
+
+/// The counters that have nothing to do with the picture chip. It does nothing on a board that has none, or
+/// that is not `known`.
+pub fn apart(cart: &mut Cart, n: u32)
+    ensures sem { cart.new ≡ specs.cart_apart n cart.old }
+{
+    match &mut cart.board {
+        Board::Mmc1(b) => clock_mmc1(b, n),
+        Board::Vrc24(b) => clock_vrc24(b, n),
+        Board::Fme7(b) => clock_fme7(b, n),
+        Board::Fcg(b) => clock_fcg(b, n),
+        Board::Ntbank(b) => {
+            if known_ntbank(b) {
+                clock_ntbank(b, n);
+            }
+        }
+        Board::Paged(b) => {
+            if known_paged(b) {
+                clock_paged(b, n);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the board has a sound chip that `sound` runs.
+pub fn sounds(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.cart_sounds cart.now }
+{
+    match &cart.board {
+        Board::Mmc5(_) | Board::Fme7(_) | Board::Ntbank(_) => true,
+        _ => false,
+    }
+}
+
+/// The sound chip's part.
+pub fn sound(cart: &mut Cart, n: u32)
+    ensures sem { cart.new ≡ specs.cart_sounded n cart.old }
+{
+    match &cart.board {
+        Board::Mmc5(_) => many_sound::mmc5(&mut cart.vram, n),
+        Board::Fme7(_) => many_sound::ssg(&mut cart.vram, n),
+        Board::Ntbank(b) => many_sound::ntbank(b, &mut cart.vram, n),
+        _ => {}
+    }
+}
+
+/// Whether the program's access to `addr` has to do with the sound chip, so that the chip must have had its
+/// clocks before. Any other can be before them or after them: `specs/ManyAccess.antt`. An MMC5's converter
+/// may take what is read from ROM, so all of that is taken to concern it.
+pub fn concerns(cart: &Cart, addr: u16, writes: bool) -> bool
+    ensures sem { result ≡ specs.cart_concerns cart.now addr writes }
+{
+    if addr < 0x4020 {
+        return false;
+    }
+    match &cart.board {
+        Board::Mmc5(_) => addr < 0x6000 || !writes && addr >= 0x8000,
+        Board::Fme7(_) => writes && addr >= 0xC000,
+        Board::Ntbank(b) => concerns_ntbank(b, addr, writes),
+        _ => false,
+    }
+}
+
+fn concerns_ntbank(b: &Ntbank, addr: u16, writes: bool) -> bool
+    ensures sem { result ≡ specs.ntbank_concerns b.now.kind addr writes }
+{
+    match b.kind {
+        NtbankKind::Vrc6a | NtbankKind::Vrc6b => writes && addr >= 0x9000 && addr < 0xC000,
+        NtbankKind::Vrc7 | NtbankKind::Vrc7a => writes && (addr >> 12 == 9 || addr >= 0xE000),
+        _ => writes || addr < 0x6000,
+    }
+}
+
+/// The part that goes with the picture chip's accesses.
+pub fn beside(cart: &mut Cart, n: u32)
+    ensures sem { cart.new ≡ specs.cart_beside n cart.old }
+{
+    match &mut cart.board {
+        Board::Mmc3(b) => clock_mmc3(b, n),
+        Board::Mmc5(b) => clock_mmc5(b, &mut cart.vram, n),
+        _ => {}
+    }
+}
+
 pub fn is_vrc2(b: &Vrc24) -> bool
     ensures sem { result ≡ specs.vrc24_is_vrc2 b.now.variant }
 {
@@ -164,6 +264,22 @@ fn clock_mmc3(b: &mut Mmc3, n: u32)
     }
     let more = 8 - b.a12_low_cycles as u32;
     b.a12_low_cycles = if n < more { b.a12_low_cycles + n as u8 } else { 8 };
+}
+
+// Nintendo MMC5. https://www.nesdev.org/wiki/MMC5
+
+/// `Mmc5::cpu_clock`, `n` times. The chip counts the cycles since the picture chip read, up to three, and
+/// what the last cycle does is all that the others did: only their count is left of them.
+fn clock_mmc5(b: &mut Mmc5, vram: &mut [u8], n: u32)
+    ensures sem_board { b.new ≡ specs.mmc5_clocks_board n b.old vram.old }
+    ensures sem_vram { vram.new ≡ specs.mmc5_clocks_vram n b.old vram.old }
+{
+    if n == 0 {
+        return;
+    }
+    let more = if n > 3 { 3 } else { n as u8 - 1 };
+    b.m2_idle = if b.m2_idle + more > 3 { 3 } else { b.m2_idle + more };
+    b.cpu_clock(vram);
 }
 
 // Sunsoft FME-7. https://www.nesdev.org/wiki/Sunsoft_FME-7

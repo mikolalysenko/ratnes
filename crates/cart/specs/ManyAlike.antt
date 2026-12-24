@@ -1,0 +1,592 @@
+-- A sound chip and the bytes that are not its own.
+--
+-- Two lists of bytes may be alike in one way or another: `w` is `v` with something else at one place,
+-- say, or is what another chip makes of `v`. If lists that are alike have the same bytes where a chip
+-- reads, and are still alike when both get the same byte where it writes, then they are alike after the
+-- chip's clock too. That is shown here once for each chip, for whatever `R` says how they are alike.
+-- `Respects` below says it, and what comes of it: that the chip leaves all other bytes alone, that a write
+-- to one of them can be before its clocks or after them, and that two chips can have theirs in either order.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.specs.Iterate use iterate, iterate_none, iterate_step
+from Rattle.cart.specs.ManyMmc5 use mmc5_sound_clocks, mmc5_sound_clocks_is
+from Rattle.cart.specs.ManySound use
+    n163_clocks, n163_clocks_is, put_is_set, ssg_clocks, ssg_clocks_is, vrc6_clocks, vrc6_clocks_is
+from Rattle.cart.specs.Ntbank use n163_clock, n163_next_phase, n163_update
+from Rattle.cart.specs.Sound use
+    chip_byte, count_up, is_due, mmc5_envelope, mmc5_frame, mmc5_length, mmc5_sound_clock, mmc5_timer,
+    n163_held, n163_sample, set_chip_byte, set_vram_word, ssg_clock, ssg_envelope, ssg_noise, ssg_shift, ssg_tone,
+    vram_word, vrc6_clock, vrc6_period, vrc6_step, vrc6_tick
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_xor, cond, eqb, false, leb, length, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌,
+    ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.Bits use bit_and-le_right
+from native.List use get_or, get_or-set-ne, length-set, set, set_comm
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- What it is to be alike
+-- ============================================================================
+
+abbrev pub Alike : (R : List ℕ → List ℕ → Type 0) (Read Write : ℕ → Type 0) → Type 0
+Alike R Read Write =
+    ((v w : List ℕ) (i : ℕ) → Read i → R v w → mmc5_vram_byte w i ≡ mmc5_vram_byte v i)
+    × ((v w : List ℕ) (i x : ℕ) → Write i → R v w → R (mmc5_set_vram_flag v i x) (mmc5_set_vram_flag w i x))
+
+-- `P` holds from `first` on, and before `past`.
+abbrev pub Behind : (P : ℕ → Type 0) (first : ℕ) → Type 0
+Behind P first = (i : ℕ) → first ≤ i → P i
+
+abbrev pub Between : (P : ℕ → Type 0) (first past : ℕ) → Type 0
+Between P first past = (i : ℕ) → first ≤ i → i < past → P i
+
+-- `vrc6_tick` before the channel's step, and `n163_update` once it is known whose turn it is.
+abbrev vrc6_tick_counted : (vram : List ℕ) → (channel : ℕ) → List ℕ
+vrc6_tick_counted vram channel =
+    let at = 10 + channel * 3 in
+    let left = chip_byte vram (at + 1) * 256 + chip_byte vram at in
+    let next = cond (eqb left 0) (vrc6_period vram channel) (left - 1) in
+    set_chip_byte (set_chip_byte vram at (bit_and next 255 % 256)) (at + 1) (next / 256 % 256)
+
+abbrev n163_update_of : (vram : List ℕ) → (turn : ℕ) → List ℕ
+n163_update_of vram turn =
+    let base = 120 - 8 * turn in
+    let phase = n163_next_phase vram base in
+    let last = bit_and (mmc5_vram_byte vram 127 / 16) 7 in
+    let held = n163_held vram base phase in
+    let v1 = mmc5_set_vram_flag vram (base + 1) (bit_and phase 255) in
+    let v2 = mmc5_set_vram_flag v1 (base + 3) (bit_and (phase / 256) 255) in
+    let v3 = mmc5_set_vram_flag v2 (base + 5) (bit_and (phase / 65536) 255) in
+    let v4 = mmc5_set_vram_flag v3 130 (cond (leb last turn) 0 (turn + 1)) in
+    mmc5_set_vram_flag v4 131 held
+
+mod _ (R : List ℕ → List ℕ → Type 0) (Read Write : ℕ → Type 0) (alike : Alike R Read Write) where
+
+    pub byte_alike : (v w : List ℕ) (i : ℕ) → Read i → R v w → mmc5_vram_byte w i ≡ mmc5_vram_byte v i
+    byte_alike v w i reads r = alike.0 v w i reads r
+
+    pub word_alike : (v w : List ℕ) (i : ℕ) → Read i → Read (i + 1) → R v w → vram_word w i ≡ vram_word v i
+    word_alike v w i low high r =
+        ap₂ (λ (h l : ℕ). h * 256 + l) (byte_alike v w (i + 1) high r) (byte_alike v w i low r)
+
+    pub put_alike : {v w : List ℕ} (i : ℕ) {x y : ℕ} → Write i → y ≡ x → R v w
+        → R (mmc5_set_vram_flag v i x) (mmc5_set_vram_flag w i y)
+    put_alike {v} {w} i {x} {y} writes same r =
+        subst (λ (z : ℕ). R (mmc5_set_vram_flag v i x) (mmc5_set_vram_flag w i z)) (sym same)
+            (alike.1 v w i x writes r)
+
+    pub put_word_alike : {v w : List ℕ} (i : ℕ) {x y : ℕ} → Write i → Write (i + 1) → y ≡ x → R v w
+        → R (set_vram_word v i x) (set_vram_word w i y)
+    put_word_alike i low high same r =
+        put_alike (i + 1) high (ap (λ (z : ℕ). z / 256 % 256) same)
+            (put_alike i low (ap (λ (z : ℕ). bit_and z 255 % 256) same) r)
+
+    pub branch_alike : (b : Bool) {p q p' q' : List ℕ} → R p q → R p' q' → R (cond b p p') (cond b q q')
+    branch_alike true first second = first
+    branch_alike false first second = second
+
+    pub if_alike : {b c : Bool} {p q p' q' : List ℕ} → c ≡ b → R p q → R p' q' → R (cond b p p') (cond c q q')
+    if_alike {b} {c} {p} {q} {p'} {q'} same first second =
+        subst (λ (d : Bool). R (cond b p p') (cond d q q')) (sym same) (branch_alike b first second)
+
+    due_alike : (v w : List ℕ) (i : ℕ) {x y : ℕ} → Read i → Read (i + 1) → y ≡ x → R v w
+        → is_due w i y ≡ is_due v i x
+    due_alike v w i low high same r =
+        ap₂ (λ (p c : ℕ). leb p (c + 1)) same (word_alike v w i low high r)
+
+    count_alike : {v w : List ℕ} (i : ℕ) {x y : ℕ} → Read i → Read (i + 1) → Write i → Write (i + 1)
+        → y ≡ x → R v w → R (count_up v i x) (count_up w i y)
+    count_alike {v} {w} i low high put_low put_high same r =
+        put_word_alike i put_low put_high
+            (ap₂ (λ (p c : ℕ). cond (leb p (c + 1)) 0 (c + 1)) same (word_alike v w i low high r)) r
+
+    -- ------------------------------------------------------------------------
+    -- MMC5
+    -- ------------------------------------------------------------------------
+
+    pub mmc5_timer_alike : (v w : List ℕ) (at : ℕ) → Between Read (at + 1) (at + 6) → Between Write (at + 3) (at + 6)
+        → R v w → R (mmc5_timer v at) (mmc5_timer w at)
+    mmc5_timer_alike v w at reads writes r =
+        let left : vram_word w (at + 3) ≡ vram_word v (at + 3) =
+            word_alike v w (at + 3) (reads (at + 3) omega omega) (reads (at + 3 + 1) omega omega) r in
+        let period : vram_word w (at + 1) ≡ vram_word v (at + 1) =
+            word_alike v w (at + 1) (reads (at + 1) omega omega) (reads (at + 1 + 1) omega omega) r in
+        let place : mmc5_vram_byte w (at + 5) ≡ mmc5_vram_byte v (at + 5) =
+            byte_alike v w (at + 5) (reads (at + 5) omega omega) r in
+        let low : Write (at + 3) = writes (at + 3) omega omega in
+        let high : Write (at + 3 + 1) = writes (at + 3 + 1) omega omega in
+        if_alike (ap (λ (x : ℕ). not (eqb x 0)) left)
+            (put_word_alike (at + 3) low high (ap (λ (x : ℕ). x - 1) left) r)
+            (put_alike (at + 5) (writes (at + 5) omega omega)
+                (ap (λ (x : ℕ). bit_and (bit_and x 7 + 1) 7) place)
+                (put_word_alike (at + 3) low high (ap (λ (x : ℕ). bit_and x 2047) period) r))
+
+    mmc5_envelope_alike : (v w : List ℕ) (at : ℕ) → Read at → Between Read (at + 6) (at + 10)
+        → Between Write (at + 6) (at + 10) → R v w → R (mmc5_envelope v at) (mmc5_envelope w at)
+    mmc5_envelope_alike v w at first reads writes r =
+        let control : mmc5_vram_byte w at ≡ mmc5_vram_byte v at = byte_alike v w at first r in
+        let start : mmc5_vram_byte w (at + 7) ≡ mmc5_vram_byte v (at + 7) =
+            byte_alike v w (at + 7) (reads (at + 7) omega omega) r in
+        let divider : mmc5_vram_byte w (at + 8) ≡ mmc5_vram_byte v (at + 8) =
+            byte_alike v w (at + 8) (reads (at + 8) omega omega) r in
+        let level : mmc5_vram_byte w (at + 9) ≡ mmc5_vram_byte v (at + 9) =
+            byte_alike v w (at + 9) (reads (at + 9) omega omega) r in
+        let to8 : Write (at + 8) = writes (at + 8) omega omega in
+        let to9 : Write (at + 9) = writes (at + 9) omega omega in
+        let period : bit_and (mmc5_vram_byte w at) 15 ≡ bit_and (mmc5_vram_byte v at) 15 =
+            ap (λ (x : ℕ). bit_and x 15) control in
+        let reloaded : R (mmc5_set_vram_flag v (at + 8) (bit_and (mmc5_vram_byte v at) 15))
+                (mmc5_set_vram_flag w (at + 8) (bit_and (mmc5_vram_byte w at) 15)) =
+            put_alike (at + 8) to8 period r in
+        if_alike (ap (λ (x : ℕ). not (eqb x 0)) start)
+            (put_alike (at + 9) to9 refl
+                (put_alike (at + 8) to8 period (put_alike (at + 7) (writes (at + 7) omega omega) refl r)))
+            (if_alike (ap (λ (x : ℕ). not (eqb x 0)) divider)
+                (put_alike (at + 8) to8 (ap (λ (x : ℕ). x - 1) divider) r)
+                (if_alike (ap (λ (x : ℕ). not (eqb x 0)) level)
+                    (put_alike (at + 9) to9 (ap (λ (x : ℕ). x - 1) level) reloaded)
+                    (if_alike (ap (λ (x : ℕ). not (eqb (bit_and x 32) 0)) control)
+                        (put_alike (at + 9) to9 refl reloaded)
+                        reloaded)))
+
+    mmc5_length_alike : (v w : List ℕ) (at : ℕ) → Read at → Between Read (at + 6) (at + 10)
+        → Between Write (at + 6) (at + 10) → R v w → R (mmc5_length v at) (mmc5_length w at)
+    mmc5_length_alike v w at first reads writes r =
+        let control : mmc5_vram_byte w at ≡ mmc5_vram_byte v at = byte_alike v w at first r in
+        let left : mmc5_vram_byte w (at + 6) ≡ mmc5_vram_byte v (at + 6) =
+            byte_alike v w (at + 6) (reads (at + 6) omega omega) r in
+        if_alike (ap₂ (λ (x y : ℕ). not (eqb x 0) && eqb (bit_and y 32) 0) left control)
+            (put_alike (at + 6) (writes (at + 6) omega omega) (ap (λ (x : ℕ). x - 1) left) r)
+            r
+
+    -- An envelope and a length counter don't look at the timer or the place in the wave.
+    pub mmc5_frame_alike : (v w : List ℕ)
+        → Read 1028 → Between Read 1034 1038 → Between Write 1034 1038
+        → Read 1038 → Between Read 1044 1048 → Between Write 1044 1048
+        → Between Read 1052 1054 → Between Write 1052 1054
+        → R v w → R (mmc5_frame v) (mmc5_frame w)
+    mmc5_frame_alike v w first reads1 writes1 second reads2 writes2 reads writes r =
+        let low : Read 1052 = reads 1052 omega omega in
+        let high : Read 1053 = reads 1053 omega omega in
+        let counted : R (count_up v 1052 7424) (count_up w 1052 7424) =
+            count_alike 1052 low high (writes 1052 omega omega) (writes 1053 omega omega) refl r in
+        if_alike (due_alike v w 1052 low high refl r)
+            (mmc5_length_alike _ _ 1038 second reads2 writes2
+                (mmc5_envelope_alike _ _ 1038 second reads2 writes2
+                    (mmc5_length_alike _ _ 1028 first reads1 writes1
+                        (mmc5_envelope_alike _ _ 1028 first reads1 writes1 counted))))
+            counted
+
+    pub mmc5_sound_alike : (v w : List ℕ)
+        → Between Read 1028 1048 → Between Write 1031 1038 → Between Write 1041 1048
+        → Between Read 1052 1055 → Between Write 1052 1055
+        → R v w → R (mmc5_sound_clock v) (mmc5_sound_clock w)
+    mmc5_sound_alike v w reads writes1 writes2 counts to_counts r =
+        let half : mmc5_vram_byte w 1054 ≡ mmc5_vram_byte v 1054 = byte_alike v w 1054 (counts 1054 omega omega) r in
+        let to_half : Write 1054 = to_counts 1054 omega omega in
+        let turned : R (mmc5_set_vram_flag v 1054 0) (mmc5_set_vram_flag w 1054 0) = put_alike 1054 to_half refl r in
+        mmc5_frame_alike _ _
+            (reads 1028 omega omega) (λ i low high. reads i omega omega) (λ i low high. writes1 i omega omega)
+            (reads 1038 omega omega) (λ i low high. reads i omega omega) (λ i low high. writes2 i omega omega)
+            (λ i low high. counts i omega omega) (λ i low high. to_counts i omega omega)
+            (if_alike (ap (λ (x : ℕ). eqb x 0) half)
+                (put_alike 1054 to_half refl r)
+                (mmc5_timer_alike _ _ 1038 (λ i low high. reads i omega omega) (λ i low high. writes2 i omega omega)
+                    (mmc5_timer_alike _ _ 1028 (λ i low high. reads i omega omega) (λ i low high. writes1 i omega omega)
+                        turned)))
+
+    -- ------------------------------------------------------------------------
+    -- Sunsoft 5B
+    -- ------------------------------------------------------------------------
+
+    ssg_tone_alike : (v w : List ℕ) (channel mask : ℕ) → Behind Read 4096 → Behind Write 4096
+        → R v w → R (ssg_tone v channel mask) (ssg_tone w channel mask)
+    ssg_tone_alike v w channel mask reads writes r =
+        let from : ℕ = 4096 + channel * 2 in
+        let at : ℕ = 4096 + 18 + channel * 2 in
+        let period : bit_and (vram_word w from) 4095 ≡ bit_and (vram_word v from) 4095 =
+            ap (λ (x : ℕ). bit_and x 4095) (word_alike v w from (reads from omega) (reads (from + 1) omega) r) in
+        let low : Read at = reads at omega in
+        let high : Read (at + 1) = reads (at + 1) omega in
+        let counted : R (count_up v at (bit_and (vram_word v from) 4095)) (count_up w at (bit_and (vram_word w from) 4095)) =
+            count_alike at low high (writes at omega) (writes (at + 1) omega) period r in
+        if_alike (due_alike v w at low high period r)
+            (put_alike 4124 (writes 4124 omega)
+                (ap (λ (x : ℕ). bit_xor x mask) (byte_alike _ _ 4124 (reads 4124 omega) counted)) counted)
+            counted
+
+    ssg_shift_alike : (v w : List ℕ) → Behind Read 4096 → Behind Write 4096 → R v w → R (ssg_shift v) (ssg_shift w)
+    ssg_shift_alike v w reads writes r =
+        let low : mmc5_vram_byte w 4125 ≡ mmc5_vram_byte v 4125 = byte_alike v w 4125 (reads 4125 omega) r in
+        let middle : mmc5_vram_byte w 4126 ≡ mmc5_vram_byte v 4126 = byte_alike v w 4126 (reads 4126 omega) r in
+        let high : mmc5_vram_byte w 4127 ≡ mmc5_vram_byte v 4127 = byte_alike v w 4127 (reads 4127 omega) r in
+        let next : cond (eqb (bit_and (mmc5_vram_byte w 4127) 1) (bit_and (mmc5_vram_byte w 4126 / 32) 1)) 1 0
+                ≡ cond (eqb (bit_and (mmc5_vram_byte v 4127) 1) (bit_and (mmc5_vram_byte v 4126 / 32) 1)) 1 0 =
+            ap₂ (λ (h m : ℕ). cond (eqb (bit_and h 1) (bit_and (m / 32) 1)) 1 0) high middle in
+        put_alike 4127 (writes 4127 omega) (ap (λ (x : ℕ). x / 128) middle)
+            (put_alike 4126 (writes 4126 omega) (ap₂ (λ (m l : ℕ). bit_and m 127 * 2 + l / 128) middle low)
+                (put_alike 4125 (writes 4125 omega) (ap₂ (λ (l n : ℕ). bit_and l 127 * 2 + n) low next) r))
+
+    ssg_noise_alike : (v w : List ℕ) → Behind Read 4096 → Behind Write 4096 → R v w → R (ssg_noise v) (ssg_noise w)
+    ssg_noise_alike v w reads writes r =
+        let period : bit_and (mmc5_vram_byte w 4102) 31 ≡ bit_and (mmc5_vram_byte v 4102) 31 =
+            ap (λ (x : ℕ). bit_and x 31) (byte_alike v w 4102 (reads 4102 omega) r) in
+        let low : Read 4120 = reads 4120 omega in
+        let high : Read 4121 = reads 4121 omega in
+        let v1 : List ℕ = count_up v 4120 (bit_and (mmc5_vram_byte v 4102) 31) in
+        let w1 : List ℕ = count_up w 4120 (bit_and (mmc5_vram_byte w 4102) 31) in
+        let counted : R v1 w1 = count_alike 4120 low high (writes 4120 omega) (writes 4121 omega) period r in
+        let outputs : mmc5_vram_byte w1 4124 ≡ mmc5_vram_byte v1 4124 = byte_alike v1 w1 4124 (reads 4124 omega) counted in
+        let turned : R (mmc5_set_vram_flag v1 4124 (bit_xor (mmc5_vram_byte v1 4124) 8))
+                (mmc5_set_vram_flag w1 4124 (bit_xor (mmc5_vram_byte w1 4124) 8)) =
+            put_alike 4124 (writes 4124 omega) (ap (λ (x : ℕ). bit_xor x 8) outputs) counted in
+        if_alike (due_alike v w 4120 low high period r)
+            (if_alike (ap (λ (x : ℕ). not (eqb (bit_and x 8) 0)) outputs)
+                (ssg_shift_alike _ _ reads writes turned)
+                turned)
+            counted
+
+    ssg_envelope_alike : (v w : List ℕ) → Behind Read 4096 → Behind Write 4096
+        → R v w → R (ssg_envelope v) (ssg_envelope w)
+    ssg_envelope_alike v w reads writes r =
+        let period : vram_word w 4107 ≡ vram_word v 4107 =
+            word_alike v w 4107 (reads 4107 omega) (reads 4108 omega) r in
+        let low : Read 4122 = reads 4122 omega in
+        let high : Read 4123 = reads 4123 omega in
+        let v1 : List ℕ = count_up v 4122 (vram_word v 4107) in
+        let w1 : List ℕ = count_up w 4122 (vram_word w 4107) in
+        let counted : R v1 w1 = count_alike 4122 low high (writes 4122 omega) (writes 4123 omega) period r in
+        let place : mmc5_vram_byte w1 4128 ≡ mmc5_vram_byte v1 4128 = byte_alike v1 w1 4128 (reads 4128 omega) counted in
+        let shape : mmc5_vram_byte w1 4109 ≡ mmc5_vram_byte v1 4109 = byte_alike v1 w1 4109 (reads 4109 omega) counted in
+        if_alike (due_alike v w 4122 low high period r)
+            (put_alike 4128 (writes 4128 omega)
+                (ap₂ (λ (p s : ℕ). cond (eqb (bit_and p 63) 63) (cond (eqb (bit_and s 9) 8) 0 32) (bit_and p 63 + 1))
+                    place shape)
+                counted)
+            counted
+
+    pub ssg_alike : (v w : List ℕ) → Behind Read 4096 → Behind Write 4096 → R v w → R (ssg_clock v) (ssg_clock w)
+    ssg_alike v w reads writes r =
+        let sixteenth : mmc5_vram_byte w 4113 ≡ mmc5_vram_byte v 4113 = byte_alike v w 4113 (reads 4113 omega) r in
+        let to : Write 4113 = writes 4113 omega in
+        let begun : R (mmc5_set_vram_flag v 4113 0) (mmc5_set_vram_flag w 4113 0) = put_alike 4113 to refl r in
+        if_alike (ap (λ (x : ℕ). ltb x 15) sixteenth)
+            (put_alike 4113 to (ap (λ (x : ℕ). x + 1) sixteenth) r)
+            (ssg_envelope_alike _ _ reads writes
+                (ssg_noise_alike _ _ reads writes
+                    (ssg_tone_alike _ _ 2 4 reads writes
+                        (ssg_tone_alike _ _ 1 2 reads writes (ssg_tone_alike _ _ 0 1 reads writes begun)))))
+
+    -- ------------------------------------------------------------------------
+    -- Konami VRC6
+    -- ------------------------------------------------------------------------
+
+    vrc6_period_alike : (v w : List ℕ) (channel : ℕ) → Behind Read 4096 → R v w
+        → vrc6_period w channel ≡ vrc6_period v channel
+    vrc6_period_alike v w channel reads r =
+        let low_at : ℕ = 4096 + (channel * 3 + 1) in
+        let high_at : ℕ = 4096 + (channel * 3 + 2) in
+        let low : mmc5_vram_byte w low_at ≡ mmc5_vram_byte v low_at = byte_alike v w low_at (reads low_at omega) r in
+        let high : mmc5_vram_byte w high_at ≡ mmc5_vram_byte v high_at = byte_alike v w high_at (reads high_at omega) r in
+        let speed : mmc5_vram_byte w 4105 ≡ mmc5_vram_byte v 4105 = byte_alike v w 4105 (reads 4105 omega) r in
+        let period : bit_and (mmc5_vram_byte w high_at) 15 * 256 + mmc5_vram_byte w low_at
+                ≡ bit_and (mmc5_vram_byte v high_at) 15 * 256 + mmc5_vram_byte v low_at =
+            ap₂ (λ (h l : ℕ). bit_and h 15 * 256 + l) high low in
+        ap₂ (λ (s p : ℕ). cond (not (eqb (bit_and s 4) 0)) (p / 256) (cond (not (eqb (bit_and s 2) 0)) (p / 16) p))
+            speed period
+
+    vrc6_step_alike : (v w : List ℕ) (channel : ℕ) → Behind Read 4096 → Behind Write 4096
+        → R v w → R (vrc6_step v channel) (vrc6_step w channel)
+    vrc6_step_alike v w channel reads writes r =
+        let at : ℕ = 4096 + (12 + channel * 3) in
+        let on_at : ℕ = 4096 + (channel * 3 + 2) in
+        let to : Write at = writes at omega in
+        let on : mmc5_vram_byte w on_at ≡ mmc5_vram_byte v on_at = byte_alike v w on_at (reads on_at omega) r in
+        let place : bit_and (mmc5_vram_byte w at) 15 ≡ bit_and (mmc5_vram_byte v at) 15 =
+            ap (λ (x : ℕ). bit_and x 15) (byte_alike v w at (reads at omega) r) in
+        let v1 : List ℕ = mmc5_set_vram_flag v at (bit_and (mmc5_vram_byte v at) 15 + 1) in
+        let w1 : List ℕ = mmc5_set_vram_flag w at (bit_and (mmc5_vram_byte w at) 15 + 1) in
+        let moved : R v1 w1 = put_alike at to (ap (λ (x : ℕ). x + 1) place) r in
+        let level : mmc5_vram_byte w1 4115 ≡ mmc5_vram_byte v1 4115 = byte_alike v1 w1 4115 (reads 4115 omega) moved in
+        let rate : mmc5_vram_byte w1 4102 ≡ mmc5_vram_byte v1 4102 = byte_alike v1 w1 4102 (reads 4102 omega) moved in
+        if_alike (ap (λ (x : ℕ). eqb (bit_and x 128) 0) on)
+            r
+            (branch_alike (ltb channel 2)
+                (put_alike at to (ap (λ (x : ℕ). bit_and (x + 1) 15) place) r)
+                (if_alike (ap (λ (x : ℕ). leb 13 x) place)
+                    (put_alike 4115 (writes 4115 omega) refl (put_alike at to refl r))
+                    (if_alike (ap (λ (x : ℕ). eqb (bit_and x 1) 0) place)
+                        moved
+                        (put_alike 4115 (writes 4115 omega) (ap₂ (λ (l s : ℕ). (l + bit_and s 63) % 256) level rate) moved))))
+
+    vrc6_tick_alike : (v w : List ℕ) (channel : ℕ) → Behind Read 4096 → Behind Write 4096
+        → R v w → R (vrc6_tick v channel) (vrc6_tick w channel)
+    vrc6_tick_alike v w channel reads writes r =
+        let at : ℕ = 4096 + (10 + channel * 3) in
+        let next_at : ℕ = 4096 + (10 + channel * 3 + 1) in
+        let left : mmc5_vram_byte w next_at * 256 + mmc5_vram_byte w at ≡ mmc5_vram_byte v next_at * 256 + mmc5_vram_byte v at =
+            ap₂ (λ (h l : ℕ). h * 256 + l) (byte_alike v w next_at (reads next_at omega) r) (byte_alike v w at (reads at omega) r) in
+        let next : cond (eqb (mmc5_vram_byte w next_at * 256 + mmc5_vram_byte w at) 0) (vrc6_period w channel)
+                    (mmc5_vram_byte w next_at * 256 + mmc5_vram_byte w at - 1)
+                ≡ cond (eqb (mmc5_vram_byte v next_at * 256 + mmc5_vram_byte v at) 0) (vrc6_period v channel)
+                    (mmc5_vram_byte v next_at * 256 + mmc5_vram_byte v at - 1) =
+            ap₂ (λ (c p : ℕ). cond (eqb c 0) p (c - 1)) left (vrc6_period_alike v w channel reads r) in
+        let counted : R (vrc6_tick_counted v channel) (vrc6_tick_counted w channel) =
+            put_alike next_at (writes next_at omega) (ap (λ (x : ℕ). x / 256 % 256) next)
+                (put_alike at (writes at omega) (ap (λ (x : ℕ). bit_and x 255 % 256) next) r) in
+        if_alike (ap (λ (x : ℕ). eqb x 0) left)
+            (vrc6_step_alike (vrc6_tick_counted v channel) (vrc6_tick_counted w channel) channel reads writes counted)
+            counted
+
+    pub vrc6_alike : (v w : List ℕ) → Behind Read 4096 → Behind Write 4096 → R v w → R (vrc6_clock v) (vrc6_clock w)
+    vrc6_alike v w reads writes r =
+        if_alike (ap (λ (x : ℕ). eqb (bit_and x 1) 0) (byte_alike v w 4105 (reads 4105 omega) r))
+            (vrc6_tick_alike _ _ 2 reads writes
+                (vrc6_tick_alike _ _ 1 reads writes (vrc6_tick_alike _ _ 0 reads writes r)))
+            r
+
+    -- ------------------------------------------------------------------------
+    -- Namco 163
+    -- ------------------------------------------------------------------------
+
+    n163_phase_alike : (v w : List ℕ) (base : ℕ) → base ≤ 120 → Between Read 0 128 → R v w
+        → n163_next_phase w base ≡ n163_next_phase v base
+    n163_phase_alike v w base small reads r =
+        let r0 : mmc5_vram_byte w base ≡ mmc5_vram_byte v base = byte_alike v w base (reads base omega omega) r in
+        let r1 : mmc5_vram_byte w (base + 1) ≡ mmc5_vram_byte v (base + 1) =
+            byte_alike v w (base + 1) (reads (base + 1) omega omega) r in
+        let r2 : mmc5_vram_byte w (base + 2) ≡ mmc5_vram_byte v (base + 2) =
+            byte_alike v w (base + 2) (reads (base + 2) omega omega) r in
+        let r3 : mmc5_vram_byte w (base + 3) ≡ mmc5_vram_byte v (base + 3) =
+            byte_alike v w (base + 3) (reads (base + 3) omega omega) r in
+        let r4 : mmc5_vram_byte w (base + 4) ≡ mmc5_vram_byte v (base + 4) =
+            byte_alike v w (base + 4) (reads (base + 4) omega omega) r in
+        let r5 : mmc5_vram_byte w (base + 5) ≡ mmc5_vram_byte v (base + 5) =
+            byte_alike v w (base + 5) (reads (base + 5) omega omega) r in
+        λ i. (r1 i + r3 i * 256 + r5 i * 65536 + (r0 i + r2 i * 256 + bit_and (r4 i) 3 * 65536))
+            % ((256 - bit_and (r4 i) 252) * 65536)
+
+    n163_held_alike : (v w : List ℕ) (base phase : ℕ) → base ≤ 120 → Between Read 0 128 → R v w
+        → n163_held w base phase ≡ n163_held v base phase
+    n163_held_alike v w base phase small reads r =
+        let from : mmc5_vram_byte w (base + 6) ≡ mmc5_vram_byte v (base + 6) =
+            byte_alike v w (base + 6) (reads (base + 6) omega omega) r in
+        let volume : mmc5_vram_byte w (base + 7) ≡ mmc5_vram_byte v (base + 7) =
+            byte_alike v w (base + 7) (reads (base + 7) omega omega) r in
+        let place : ℕ = bit_and (phase / 65536 + mmc5_vram_byte v (base + 6)) 255 in
+        let near : place / 2 < 128 =
+            omega only (bit_and-le_right (phase / 65536 + mmc5_vram_byte v (base + 6)) 255) in
+        let pair : mmc5_vram_byte w (place / 2) ≡ mmc5_vram_byte v (place / 2) =
+            byte_alike v w (place / 2) (reads (place / 2) omega near) r in
+        ap (λ (x : ℕ). n163_sample w (bit_and (phase / 65536 + x) 255) + bit_and (mmc5_vram_byte w (base + 7)) 15 * 16)
+            from
+        ∙ (λ i. cond (eqb (bit_and place 1) 0) (bit_and (pair i) 15) (bit_and (pair i / 16) 15)
+            + bit_and (volume i) 15 * 16)
+
+    n163_update_of_alike : (v w : List ℕ) (turn : ℕ) → turn ≤ 7 → Between Read 0 131 → Between Write 0 132
+        → R v w → R (n163_update_of v turn) (n163_update_of w turn)
+    n163_update_of_alike v w turn small reads writes r =
+        let base : ℕ = 120 - 8 * turn in
+        let near : base ≤ 120 = omega in
+        let ram : Between Read 0 128 = λ i low high. reads i low omega in
+        let phase : n163_next_phase w base ≡ n163_next_phase v base = n163_phase_alike v w base near ram r in
+        let last : mmc5_vram_byte w 127 ≡ mmc5_vram_byte v 127 = byte_alike v w 127 (reads 127 omega omega) r in
+        let held : n163_held w base (n163_next_phase w base) ≡ n163_held v base (n163_next_phase v base) =
+            ap (n163_held w base) phase ∙ n163_held_alike v w base (n163_next_phase v base) near ram r in
+        put_alike 131 (writes 131 omega omega) held
+            (put_alike 130 (writes 130 omega omega)
+                (ap (λ (x : ℕ). cond (leb (bit_and (x / 16) 7) turn) 0 (turn + 1)) last)
+                (put_alike (base + 5) (writes (base + 5) omega omega) (ap (λ (x : ℕ). bit_and (x / 65536) 255) phase)
+                    (put_alike (base + 3) (writes (base + 3) omega omega) (ap (λ (x : ℕ). bit_and (x / 256) 255) phase)
+                        (put_alike (base + 1) (writes (base + 1) omega omega) (ap (λ (x : ℕ). bit_and x 255) phase) r))))
+
+    n163_update_alike : (v w : List ℕ) → Between Read 0 131 → Between Write 0 132
+        → R v w → R (n163_update v) (n163_update w)
+    n163_update_alike v w reads writes r =
+        let turn : bit_and (mmc5_vram_byte w 130) 7 ≡ bit_and (mmc5_vram_byte v 130) 7 =
+            ap (λ (x : ℕ). bit_and x 7) (byte_alike v w 130 (reads 130 omega omega) r) in
+        let small : bit_and (mmc5_vram_byte v 130) 7 ≤ 7 = bit_and-le_right (mmc5_vram_byte v 130) 7 in
+        subst (λ (t : ℕ). R (n163_update v) (n163_update_of w t)) (sym turn)
+            (n163_update_of_alike v w (bit_and (mmc5_vram_byte v 130) 7) small reads writes r)
+
+    pub n163_alike : (v w : List ℕ) → Between Read 0 131 → Between Write 0 132 → R v w → R (n163_clock v) (n163_clock w)
+    n163_alike v w reads writes r =
+        let timer : mmc5_vram_byte w 129 ≡ mmc5_vram_byte v 129 = byte_alike v w 129 (reads 129 omega omega) r in
+        let to : Write 129 = writes 129 omega omega in
+        if_alike (ap (λ (x : ℕ). ltb x 14) timer)
+            (put_alike 129 to (ap (λ (x : ℕ). x + 1) timer) r)
+            (n163_update_alike _ _ reads writes (put_alike 129 to refl r))
+
+-- ============================================================================
+-- What comes of it
+-- ============================================================================
+
+-- `f` looks at no other bytes than those of `Read`, and changes no others than those of `Write`.
+abbrev pub Respects : (f : List ℕ → List ℕ) (Read Write : ℕ → Type 0) → Type 1
+Respects f Read Write =
+    (R : List ℕ → List ℕ → Type 0) → Alike R Read Write → (v w : List ℕ) → R v w → R (f v) (f w)
+
+-- `i` is none of `P`'s.
+abbrev pub Off : (P : ℕ → Type 0) (i : ℕ) → Type 0
+Off P i = (j : ℕ) → P j → i ≢ j
+
+pub respects_same : (f g : List ℕ → List ℕ) (Read Write : ℕ → Type 0)
+    → ((v : List ℕ) → g v ≡ f v) → Respects f Read Write → Respects g Read Write
+respects_same f g Read Write same respects R alike v w r =
+    subst (λ (u : List ℕ). R u (g w)) (sym (same v))
+        (subst (λ (u : List ℕ). R (f v) u) (sym (same w)) (respects R alike v w r))
+
+pub respects_wider : (f : List ℕ → List ℕ) (Read Write Read' Write' : ℕ → Type 0)
+    → ((i : ℕ) → Read i → Read' i) → ((i : ℕ) → Write i → Write' i)
+    → Respects f Read Write → Respects f Read' Write'
+respects_wider f Read Write Read' Write' reads writes respects R alike v w r =
+    respects R (λ v w i there. alike.0 v w i (reads i there), λ v w i x there. alike.1 v w i x (writes i there)) v w r
+
+pub respects_many : (f : List ℕ → List ℕ) (Read Write : ℕ → Type 0)
+    → Respects f Read Write → (n : ℕ) → Respects (iterate f n) Read Write
+respects_many f Read Write respects zero R alike v w r =
+    subst (λ (u : List ℕ). R u (iterate f zero w)) (sym (iterate_none f v))
+        (subst (λ (u : List ℕ). R v u) (sym (iterate_none f w)) r)
+respects_many f Read Write respects (suc n) R alike v w r =
+    let before : R (iterate f n v) (iterate f n w) = respects_many f Read Write respects n R alike v w r in
+    subst (λ (u : List ℕ). R u (iterate f (suc n) w)) (sym (iterate_step f n v))
+        (subst (λ (u : List ℕ). R (f (iterate f n v)) u) (sym (iterate_step f n w))
+            (respects R alike (iterate f n v) (iterate f n w) before))
+
+-- What a write to the bytes of `Write` leaves true, `f` leaves true.
+abbrev Holding : (P : List ℕ → Type 0) → List ℕ → List ℕ → Type 0
+Holding P v w = (w ≡ v) × P v
+
+pub respects_keeps : (f : List ℕ → List ℕ) (Read Write : ℕ → Type 0) (P : List ℕ → Type 0)
+    → Respects f Read Write
+    → ((v : List ℕ) (i x : ℕ) → Write i → P v → P (set v i x))
+    → (v : List ℕ) → P v → P (f v)
+respects_keeps f Read Write P respects puts v p =
+    let both : Holding P (f v) (f v) =
+        respects (Holding P)
+            ( λ v w i _ r. ap (λ (u : List ℕ). get_or u i 0) r.0
+            , λ v w i x there r.
+                ( ap (λ (u : List ℕ). mmc5_set_vram_flag u i x) r.0
+                , subst P (sym (put_is_set v i x)) (puts v i x there r.1)
+                )
+            ) v v (refl, p) in
+    both.1
+
+pub respects_length : (f : List ℕ → List ℕ) (Read Write : ℕ → Type 0)
+    → Respects f Read Write → (v : List ℕ) → length (f v) ≡ length v
+respects_length f Read Write respects v =
+    respects_keeps f Read Write (λ (u : List ℕ). length u ≡ length v) respects
+        (λ u i x _ long. length-set u i x ∙ long) v refl
+
+pub respects_byte : (f : List ℕ → List ℕ) (Read Write : ℕ → Type 0)
+    → Respects f Read Write → (i : ℕ) → Off Write i → (v : List ℕ) → get_or (f v) i 0 ≡ get_or v i 0
+respects_byte f Read Write respects i off v =
+    respects_keeps f Read Write (λ (u : List ℕ). get_or u i 0 ≡ get_or v i 0) respects
+        (λ u j x there same.
+            let other : j ≢ i = λ e. off j there (sym e) in
+            get_or-set-ne u j i x 0 other ∙ same)
+        v refl
+
+-- A write to a byte that `f` has nothing to do with can be before it or after it.
+abbrev With : (i x : ℕ) → List ℕ → List ℕ → Type 0
+With i x v w = w ≡ set v i x
+
+pub respects_set : (f : List ℕ → List ℕ) (Read Write : ℕ → Type 0)
+    → Respects f Read Write → (i : ℕ) → Off Read i → Off Write i
+    → (v : List ℕ) (x : ℕ) → f (set v i x) ≡ set (f v) i x
+respects_set f Read Write respects i unread unwritten v x =
+    respects (With i x)
+        ( λ v w j there r. ap (λ (u : List ℕ). get_or u j 0) r ∙ get_or-set-ne v i j x 0 (unread j there)
+        , λ v w j y there r.
+            put_is_set w j y
+            ∙ ap (λ (u : List ℕ). set u j y) r
+            ∙ set_comm v i j x y (unwritten j there)
+            ∙ sym (ap (λ (u : List ℕ). set u i x) (put_is_set v j y))
+        ) v (set v i x) refl
+
+-- The same for the way that the specification writes a byte.
+pub respects_put : (f : List ℕ → List ℕ) (Read Write : ℕ → Type 0)
+    → Respects f Read Write → (i : ℕ) → Off Read i → Off Write i
+    → (v : List ℕ) (x : ℕ) → mmc5_set_vram_flag (f v) i x ≡ f (mmc5_set_vram_flag v i x)
+respects_put f Read Write respects i unread unwritten v x =
+    put_is_set (f v) i x
+    ∙ sym (respects_set f Read Write respects i unread unwritten v x)
+    ∙ ap f (sym (put_is_set v i x))
+
+-- Two that have nothing to do with one another's bytes can go in either order.
+abbrev After : (f : List ℕ → List ℕ) → List ℕ → List ℕ → Type 0
+After f v w = w ≡ f v
+
+pub respects_swap : (f g : List ℕ → List ℕ) (Read Write Read' Write' : ℕ → Type 0)
+    → Respects f Read Write → Respects g Read' Write'
+    → ((i : ℕ) → Read' i → Off Write i)
+    → ((i : ℕ) → Write' i → Off Read i)
+    → ((i : ℕ) → Write' i → Off Write i)
+    → (v : List ℕ) → g (f v) ≡ f (g v)
+respects_swap f g Read Write Read' Write' first second reads unread unwritten v =
+    second (After f)
+        ( λ v w i there r. ap (λ (u : List ℕ). get_or u i 0) r ∙ respects_byte f Read Write first i (reads i there) v
+        , λ v w i x there r.
+            put_is_set w i x
+            ∙ ap (λ (u : List ℕ). set u i x) r
+            ∙ sym (respects_set f Read Write first i (unread i there) (unwritten i there) v x)
+            ∙ sym (ap f (put_is_set v i x))
+        ) v (f v) refl
+
+-- ============================================================================
+-- The chips
+-- ============================================================================
+
+abbrev pub Mmc5Sound : ℕ → Type 0
+Mmc5Sound i = ((1028 ≤ i) × (i < 1048)) ⊎ ((1052 ≤ i) × (i < 1055))
+
+-- What the picture chip and most of the program's accesses have to do with is before those.
+pub mmc5_sound_off : (i : ℕ) → i < 1028 → Off Mmc5Sound i
+mmc5_sound_off i low j there =
+    elim there [
+        inl first ↦ λ e. omega only (e, low, first.0)
+        | inr second ↦ λ e. omega only (e, low, second.0)
+    ]
+
+abbrev pub Front : ℕ → Type 0
+Front i = i < 132
+
+abbrev pub Back : ℕ → Type 0
+Back i = 4096 ≤ i
+
+pub mmc5_sound_respects : Respects mmc5_sound_clock Mmc5Sound Mmc5Sound
+mmc5_sound_respects R alike v w r =
+    mmc5_sound_alike R Mmc5Sound Mmc5Sound alike v w
+        (λ i low high. inl (low, high)) (λ i low high. inl (omega, omega)) (λ i low high. inl (omega, omega))
+        (λ i low high. inr (low, high)) (λ i low high. inr (low, high)) r
+
+pub ssg_respects : Respects ssg_clock Back Back
+ssg_respects R alike v w r = ssg_alike R Back Back alike v w (λ i low. low) (λ i low. low) r
+
+pub vrc6_respects : Respects vrc6_clock Back Back
+vrc6_respects R alike v w r = vrc6_alike R Back Back alike v w (λ i low. low) (λ i low. low) r
+
+pub n163_respects : Respects n163_clock Front Front
+n163_respects R alike v w r = n163_alike R Front Front alike v w (λ i low high. omega) (λ i low high. high) r
+
+pub mmc5_sound_clocks_respects : (n : ℕ) → Respects (mmc5_sound_clocks n) Mmc5Sound Mmc5Sound
+mmc5_sound_clocks_respects n =
+    respects_same (iterate mmc5_sound_clock n) (mmc5_sound_clocks n) Mmc5Sound Mmc5Sound (mmc5_sound_clocks_is n)
+        (respects_many mmc5_sound_clock Mmc5Sound Mmc5Sound mmc5_sound_respects n)
+
+pub ssg_clocks_respects : (n : ℕ) → Respects (ssg_clocks n) Back Back
+ssg_clocks_respects n =
+    respects_same (iterate ssg_clock n) (ssg_clocks n) Back Back (ssg_clocks_is n)
+        (respects_many ssg_clock Back Back ssg_respects n)
+
+pub vrc6_clocks_respects : (n : ℕ) → Respects (vrc6_clocks n) Back Back
+vrc6_clocks_respects n =
+    respects_same (iterate vrc6_clock n) (vrc6_clocks n) Back Back (vrc6_clocks_is n)
+        (respects_many vrc6_clock Back Back vrc6_respects n)
+
+pub n163_clocks_respects : (n : ℕ) → Respects (n163_clocks n) Front Front
+n163_clocks_respects n =
+    respects_same (iterate n163_clock n) (n163_clocks n) Front Front (n163_clocks_is n)
+        (respects_many n163_clock Front Front n163_respects n)

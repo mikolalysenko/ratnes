@@ -1,0 +1,911 @@
+-- What a console may do with a cartridge whose sound chip is behind.
+--
+-- `cart_sounded n` is the sound chip's part of `n` clocks (`ManyParts.antt`). It changes the chip's own bytes in
+-- `Cart::vram` and nothing else, and only an access to the chip looks at those or changes them. All that the
+-- picture chip does, and each access of the program that `cart_concerns` doesn't name, can so be before
+-- the chip's clocks or after them.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Addressing use read_chr, write_chr
+from Rattle.cart.specs.Boards use
+    fme7_cpu_write_board, fme7_cpu_write_ram, fme7_ppu_read_chr, mmc5_set_vram_flag, mmc5_vram_byte,
+    mmc5_vram_flag
+from Rattle.cart.specs.Cart use
+    cart_arrangement, cart_ciram_index, cart_cpu_read, cart_cpu_read_ack, cart_cpu_write, cart_irq, cart_one_bus,
+    cart_out_write, cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val, cart_ppu_write_board,
+    cart_ppu_write_cart, cart_ppu_write_chr, cart_ppu_write_ciram, cart_ppu_write_step, cart_reset,
+    cart_snoop_vram
+from Rattle.cart.specs.Iterate use either, if_false, if_true
+from Rattle.cart.specs.ManyAlike use
+    Back, Front, Mmc5Sound, Off, mmc5_sound_clocks_respects, n163_clocks_respects, respects_byte, respects_length,
+    respects_set, ssg_clocks_respects, vrc6_clocks_respects
+from Rattle.cart.specs.ManyMmc5 use mmc5_sound_clocks
+from Rattle.cart.specs.ManyNtbank use ntbank_vram_clocks, ntbank_vram_clocks_eq
+from Rattle.cart.specs.ManyOpll use vrc7_clocks_respects
+from Rattle.cart.specs.ManyParts use cart_sounded
+from Rattle.cart.specs.ManySound use n163_clocks, ssg_clocks, vrc6_clocks, vrc7_clocks
+from Rattle.cart.specs.Mmc5 use
+    mmc5_chr_bank, mmc5_chr_bank_for, mmc5_colour_byte, mmc5_cpu_read, mmc5_cpu_read_vram, mmc5_cpu_write_board,
+    mmc5_cpu_write_ram, mmc5_cpu_write_vram, mmc5_end_read, mmc5_exram_byte, mmc5_fetch_now, mmc5_irq,
+    mmc5_match_read, mmc5_nt_source, mmc5_ppu_read_nt, mmc5_ppu_read_step_board, mmc5_ppu_read_step_vram,
+    mmc5_ppu_write_nt_vram, mmc5_rendering, mmc5_reset, mmc5_snoop_vram, mmc5_split_address, mmc5_split_now, mmc5_started_vram,
+    mmc5_starting, mmc5_table_byte
+from Rattle.cart.specs.Ntbank use
+    n163_step_address, ntbank_cpu_read, ntbank_cpu_read_ack, ntbank_cpu_read_vram, ntbank_cpu_write_ram,
+    ntbank_cpu_write_reg, ntbank_cpu_write_vram, ntbank_flash_after_read, ntbank_port, ntbank_reg, ntbank_set,
+    ntbank_write_vrc6, ntbank_write_vrc7
+from Rattle.cart.specs.Opll use vrc7_sound_write
+from Rattle.cart.specs.Sound use
+    mmc5_sound_after_read, mmc5_sound_irq, mmc5_sound_read, mmc5_sound_reset, mmc5_sound_write, ssg_write,
+    vrc6_sound_write
+from Rattle.cart.types use
+    Board, Cart, Mirroring,
+    board-fme7-Fme7 as Fme7,
+    board-mmc5-Mmc5 as Mmc5,
+    board-ntbank-Ntbank as Ntbank,
+    board-ntbank-NtbankKind as NtbankKind
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌,
+    ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌||◌, ◌⊎◌, ⊤
+from native.Bits use bit_and-div-two-pow, bit_and-le_right, bit_and-two-pow-sub-one
+from native.List use get_or, set
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- The accesses to a sound chip
+-- ============================================================================
+
+-- Reads of an MMC5's program ROM can go to its converter, and what one leaves at $FFFA has to do with its
+-- interrupt: all of those are taken for accesses to the sound.
+abbrev pub ntbank_concerns : NtbankKind → (addr : ℕ) → (writes : Bool) → Bool
+ntbank_concerns kind addr writes =
+    elim kind [
+        NtbankKind.Vrc6a ↦ writes && leb 36864 addr && ltb addr 49152
+        | NtbankKind.Vrc6b ↦ writes && leb 36864 addr && ltb addr 49152
+        | NtbankKind.Vrc7 ↦ writes && (eqb (addr / 4096) 9 || leb 57344 addr)
+        | NtbankKind.Vrc7a ↦ writes && (eqb (addr / 4096) 9 || leb 57344 addr)
+        | _ ↦ writes || ltb addr 24576
+    ]
+
+abbrev pub cart_concerns : Cart → (addr : ℕ) → (writes : Bool) → Bool
+cart_concerns c addr writes =
+    cond (ltb addr 16416) false
+        (elim c.board [
+            Board.Mmc5 _ ↦ ltb addr 24576 || (not writes && leb 32768 addr)
+            | Board.Fme7 _ ↦ writes && leb 49152 addr
+            | Board.Ntbank b ↦ ntbank_concerns b.kind addr writes
+            | _ ↦ false
+        ])
+
+-- ============================================================================
+-- Bytes beside the chips' own
+-- ============================================================================
+
+-- The MMC5's sound has 1028 to 1047 and 1052 to 1054. Between them are $5015, $5010 and the converter.
+abbrev elsewhere : (i : ℕ) → Bool
+elsewhere i = ltb i 1028 || (leb 1048 i && ltb i 1052)
+
+places : (i : ℕ) → elsewhere i ≡ true → (i < 1028) ⊎ ((1048 ≤ i) × (i < 1052))
+places i other =
+    elim (either (ltb i 1028)) [
+        inl low ↦ inl (grind only (low))
+        | inr high ↦ inr (grind only (other, high), grind only (other, high))
+    ]
+
+off_sound : (i : ℕ) → elsewhere i ≡ true → Off Mmc5Sound i
+off_sound i other j there =
+    elim (places i other) [
+        inl low ↦ elim there [ inl a ↦ λ e. omega only (e, low, a.0) | inr a ↦ λ e. omega only (e, low, a.0) ]
+        | inr m ↦ elim there [ inl a ↦ λ e. omega only (e, m.0, a.1) | inr a ↦ λ e. omega only (e, m.1, a.0) ]
+    ]
+
+long_mmc5 : (n : ℕ) (v : List ℕ) → length (mmc5_sound_clocks n v) ≡ length v
+long_mmc5 n v = respects_length (mmc5_sound_clocks n) Mmc5Sound Mmc5Sound (mmc5_sound_clocks_respects n) v
+
+byte_mmc5 : (n : ℕ) (v : List ℕ) (i : ℕ) → elsewhere i ≡ true → get_or (mmc5_sound_clocks n v) i 0 ≡ get_or v i 0
+byte_mmc5 n v i other =
+    respects_byte (mmc5_sound_clocks n) Mmc5Sound Mmc5Sound (mmc5_sound_clocks_respects n) i (off_sound i other) v
+
+set_mmc5 : (n : ℕ) (v : List ℕ) (i x : ℕ) → elsewhere i ≡ true
+    → set (mmc5_sound_clocks n v) i x ≡ mmc5_sound_clocks n (set v i x)
+set_mmc5 n v i x other =
+    sym (respects_set (mmc5_sound_clocks n) Mmc5Sound Mmc5Sound (mmc5_sound_clocks_respects n) i
+        (off_sound i other) (off_sound i other) v x)
+
+if_mmc5 : (n : ℕ) (b : Bool) (p q : List ℕ)
+    → cond b (mmc5_sound_clocks n p) (mmc5_sound_clocks n q) ≡ mmc5_sound_clocks n (cond b p q)
+if_mmc5 n true p q = refl
+if_mmc5 n false p q = refl
+
+-- The first 1,024 bytes are the chip's RAM.
+masked : (a : ℕ) → elsewhere (bit_and a 1023) ≡ true
+masked a =
+    let low : ltb (bit_and a 1023) 1028 ≡ true = grind only (bit_and-le_right a 1023) in
+    ap (λ (t : Bool). t || (leb 1048 (bit_and a 1023) && ltb (bit_and a 1023) 1052)) low
+
+below_ssg : (i : ℕ) → i < 4096 → Off Back i
+below_ssg i low j there = λ e. omega only (e, low, there)
+
+long_ssg : (n : ℕ) (v : List ℕ) → length (ssg_clocks n v) ≡ length v
+long_ssg n v = respects_length (ssg_clocks n) Back Back (ssg_clocks_respects n) v
+
+byte_ssg : (n : ℕ) (v : List ℕ) (i : ℕ) → i < 4096 → get_or (ssg_clocks n v) i 0 ≡ get_or v i 0
+byte_ssg n v i low = respects_byte (ssg_clocks n) Back Back (ssg_clocks_respects n) i (below_ssg i low) v
+
+set_ssg : (n : ℕ) (v : List ℕ) (i x : ℕ) → i < 4096 → set (ssg_clocks n v) i x ≡ ssg_clocks n (set v i x)
+set_ssg n v i x low =
+    sym (respects_set (ssg_clocks n) Back Back (ssg_clocks_respects n) i (below_ssg i low) (below_ssg i low) v x)
+
+-- ============================================================================
+-- What else the MMC5 does with its bytes
+-- ============================================================================
+
+snoop_mmc5 : (n : ℕ) (v : List ℕ) (addr byte : ℕ)
+    → mmc5_snoop_vram (mmc5_sound_clocks n v) addr byte ≡ mmc5_sound_clocks n (mmc5_snoop_vram v addr byte)
+snoop_mmc5 n v addr byte = simp (long_mmc5, byte_mmc5, set_mmc5, if_mmc5)
+
+reset_mmc5 : (n : ℕ) (v : List ℕ)
+    → mmc5_sound_reset (mmc5_sound_clocks n v) ≡ mmc5_sound_clocks n (mmc5_sound_reset v)
+reset_mmc5 n v = simp (long_mmc5, byte_mmc5, set_mmc5, if_mmc5)
+
+read_ack_mmc5 : (n : ℕ) (v : List ℕ) (addr bus : ℕ)
+    → mmc5_sound_after_read (mmc5_cpu_read_vram (mmc5_sound_clocks n v) addr) addr bus
+        ≡ mmc5_sound_clocks n (mmc5_sound_after_read (mmc5_cpu_read_vram v addr) addr bus)
+read_ack_mmc5 n v addr bus = simp (long_mmc5, byte_mmc5, set_mmc5, if_mmc5)
+
+irq_mmc5 : (n : ℕ) (b : Mmc5) (v : List ℕ)
+    → (mmc5_irq b (mmc5_sound_clocks n v) || mmc5_sound_irq (mmc5_sound_clocks n v)) ≡ (mmc5_irq b v || mmc5_sound_irq v)
+irq_mmc5 n b v = simp (byte_mmc5)
+
+started_mmc5 : (n : ℕ) (b : Mmc5) (v : List ℕ)
+    → mmc5_started_vram b (mmc5_sound_clocks n v) ≡ mmc5_sound_clocks n (mmc5_started_vram b v)
+started_mmc5 n b v = simp (long_mmc5, byte_mmc5, set_mmc5, if_mmc5)
+
+rendering_mmc5 : (n : ℕ) (b : Mmc5) (v : List ℕ) → mmc5_rendering b (mmc5_sound_clocks n v) ≡ mmc5_rendering b v
+rendering_mmc5 n b v = simp (byte_mmc5)
+
+split_mmc5 : (n : ℕ) (b : Mmc5) (v : List ℕ) → mmc5_split_now b (mmc5_sound_clocks n v) ≡ mmc5_split_now b v
+split_mmc5 n b v = simp (byte_mmc5)
+
+-- The split screen's row is a byte, and its nametable is then the chip's RAM.
+split_place : (b : Mmc5) (fetch : ℕ) → b.split_line < 256 → elsewhere (mmc5_split_address b fetch) ≡ true
+split_place b fetch fits =
+    let name : ℕ = b.split_line / 8 * 32 + bit_and (fetch / 4) 31 in
+    let colour : ℕ = 960 + b.split_line / 32 * 8 + bit_and (fetch / 16) 7 in
+    let in_names : name < 1028 = omega only (fits, bit_and-le_right (fetch / 4) 31) in
+    let in_colours : colour < 1028 = omega only (fits, bit_and-le_right (fetch / 16) 7) in
+    let first : ltb name 1028 ≡ true = grind only (in_names) in
+    let second : ltb colour 1028 ≡ true = grind only (in_colours) in
+    elim (either (eqb (bit_and fetch 1) 0)) [
+        inl even ↦ ap elsewhere (if_true name colour even) ∙ ap (λ (t : Bool). t || (leb 1048 name && ltb name 1052)) first
+        | inr odd ↦
+            ap elsewhere (if_false name colour odd) ∙ ap (λ (t : Bool). t || (leb 1048 colour && ltb colour 1052)) second
+    ]
+
+exram_mmc5 : (n : ℕ) (b : Mmc5) (v : List ℕ) (addr : ℕ) (split : Bool) → b.split_line < 256
+    → mmc5_exram_byte b (mmc5_sound_clocks n v) addr split ≡ mmc5_exram_byte b v addr split
+exram_mmc5 n b v addr split fits =
+    let at : ℕ = mmc5_split_address b (mmc5_fetch_now b) in
+    ap₂ (λ (x y : ℕ). cond (leb 2 b.exram_mode) 0 (cond split x y))
+        (byte_mmc5 n v at (split_place b (mmc5_fetch_now b) fits))
+        (byte_mmc5 n v (bit_and addr 1023) (masked addr))
+
+-- `mmc5_ppu_read_step_board`, `mmc5_ppu_read_nt` and `mmc5_chr_bank` by what they read of the bytes.
+abbrev step_of : Mmc5 → (addr ext : ℕ) → (frame after rendering split : Bool) → Mmc5
+step_of b addr ext frame after rendering split =
+    let b1 : Mmc5 = record b {
+        m2_idle = 0;
+        ext = cond (eqb (bit_and (mmc5_fetch_now b) 3) 2 && leb 8192 addr) ext b.ext;
+    } in
+    let line : Mmc5 = record b1 {
+        fetch = 11;
+        counting = true;
+        scanline_counter = cond frame ((b1.scanline_counter + 1) % 256) 0;
+    } in
+    let b2 : Mmc5 = cond (mmc5_starting b) line b1 in
+    let b3 : Mmc5 = cond after (mmc5_end_read b2 rendering split) b2 in
+    mmc5_match_read b3 addr
+
+abbrev table_of : Mmc5 → (addr : ℕ) → (ciram : List ℕ) → (byte : ℕ) → (split extended : Bool) → ℕ
+table_of b addr ciram byte split extended =
+    let source = mmc5_nt_source b addr in
+    let colour = eqb (bit_and addr 960) 960 in
+    let own : ℕ = cond (colour && (split || extended)) (mmc5_colour_byte b byte split)
+        (cond (split || eqb source 2) byte
+            (cond (eqb source 3) (cond colour (b.fill_color * 85) b.fill_tile) 0)) in
+    cond (leb 12288 addr) (bit_and addr 255)
+        (cond (ltb source 2 && not split && not (extended && eqb (bit_and (mmc5_fetch_now b) 3) 3))
+            (mmc5_table_byte ciram (source * 1024 + bit_and addr 1023))
+            own)
+
+abbrev bank_of : Mmc5 → (addr big : ℕ) → (rendering : Bool) → ℕ
+bank_of b addr big rendering =
+    let page = bit_and (addr / 1024) 3 in
+    let tiles = rendering && not (eqb (bit_and b.shown 4) 0) in
+    let second : Bool = cond rendering (tiles && not (eqb (bit_and big 1) 0)) (not (eqb (bit_and big 2) 0)) in
+    cond (rendering && not (eqb (bit_and b.split_pipe 2) 0))
+        (b.split_bank * 4 + page)
+        (cond (tiles && eqb b.exram_mode 1)
+            ((b.chr_hi * 64 + bit_and b.ext 63) * 4 + page)
+            (mmc5_chr_bank_for b second addr))
+
+after_mmc5 : (n : ℕ) (b : Mmc5) (v : List ℕ)
+    → mmc5_vram_flag (mmc5_started_vram b (mmc5_sound_clocks n v)) 1027 ≡ mmc5_vram_flag (mmc5_started_vram b v) 1027
+after_mmc5 n b v =
+    ap (λ (u : List ℕ). mmc5_vram_flag u 1027) (started_mmc5 n b v)
+    ∙ ap (λ (x : ℕ). not (eqb x 0)) (byte_mmc5 n (mmc5_started_vram b v) 1027 refl)
+
+read_step_mmc5 : (n : ℕ) (b : Mmc5) (addr : ℕ) (v : List ℕ) → b.split_line < 256
+    → mmc5_ppu_read_step_board b addr (mmc5_sound_clocks n v) ≡ mmc5_ppu_read_step_board b addr v
+read_step_mmc5 n b addr v fits =
+    let u : List ℕ = mmc5_sound_clocks n v in
+    let split : mmc5_split_now b u ≡ mmc5_split_now b v = split_mmc5 n b v in
+    let ext : mmc5_exram_byte b u addr (mmc5_split_now b u) ≡ mmc5_exram_byte b v addr (mmc5_split_now b v) =
+        ap (mmc5_exram_byte b u addr) split ∙ exram_mmc5 n b v addr (mmc5_split_now b v) fits in
+    let frame : mmc5_vram_flag u 1027 ≡ mmc5_vram_flag v 1027 = ap (λ (x : ℕ). not (eqb x 0)) (byte_mmc5 n v 1027 refl) in
+    let after : mmc5_vram_flag (mmc5_started_vram b u) 1027 ≡ mmc5_vram_flag (mmc5_started_vram b v) 1027 =
+        after_mmc5 n b v in
+    let rendering : mmc5_rendering b u ≡ mmc5_rendering b v = rendering_mmc5 n b v in
+    λ i. step_of b addr (ext i) (frame i) (after i) (rendering i) (split i)
+
+abbrev dropped : (after : Bool) → Mmc5 → List ℕ → List ℕ
+dropped after b started = cond (not after && mmc5_starting b) (mmc5_set_vram_flag started 1024 0) started
+
+read_step_vram_mmc5 : (n : ℕ) (b : Mmc5) (addr : ℕ) (v : List ℕ) → b.split_line < 256
+    → mmc5_ppu_read_step_vram b addr (mmc5_sound_clocks n v) ≡ mmc5_sound_clocks n (mmc5_ppu_read_step_vram b addr v)
+read_step_vram_mmc5 n b addr v fits =
+    let after : Bool = mmc5_vram_flag (mmc5_started_vram b v) 1027 in
+    let stepped : Mmc5 = mmc5_ppu_read_step_board b addr v in
+    let started : List ℕ = mmc5_started_vram b v in
+    (λ i. dropped (after_mmc5 n b v i) (read_step_mmc5 n b addr v fits i) (started_mmc5 n b v i))
+    ∙ last (not after && mmc5_starting stepped) started
+  where
+    last : (test : Bool) (u : List ℕ)
+        → cond test (mmc5_set_vram_flag (mmc5_sound_clocks n u) 1024 0) (mmc5_sound_clocks n u)
+            ≡ mmc5_sound_clocks n (cond test (mmc5_set_vram_flag u 1024 0) u)
+    last test u = simp (long_mmc5, set_mmc5, if_mmc5)
+
+read_nt_mmc5 : (n : ℕ) (b : Mmc5) (addr : ℕ) (ciram v : List ℕ) → b.split_line < 256
+    → mmc5_ppu_read_nt b addr ciram (mmc5_sound_clocks n v) ≡ mmc5_ppu_read_nt b addr ciram v
+read_nt_mmc5 n b addr ciram v fits =
+    let u : List ℕ = mmc5_sound_clocks n v in
+    let split : mmc5_split_now b u ≡ mmc5_split_now b v = split_mmc5 n b v in
+    let byte : mmc5_exram_byte b u addr (mmc5_split_now b u) ≡ mmc5_exram_byte b v addr (mmc5_split_now b v) =
+        ap (mmc5_exram_byte b u addr) split ∙ exram_mmc5 n b v addr (mmc5_split_now b v) fits in
+    let extended : (eqb b.exram_mode 1 && mmc5_rendering b u) ≡ (eqb b.exram_mode 1 && mmc5_rendering b v) =
+        ap (λ (r : Bool). eqb b.exram_mode 1 && r) (rendering_mmc5 n b v) in
+    λ i. table_of b addr ciram (byte i) (split i) (extended i)
+
+chr_bank_mmc5 : (n : ℕ) (b : Mmc5) (v : List ℕ) (addr : ℕ)
+    → mmc5_chr_bank b (mmc5_sound_clocks n v) addr ≡ mmc5_chr_bank b v addr
+chr_bank_mmc5 n b v addr =
+    let big : mmc5_vram_byte (mmc5_sound_clocks n v) 1025 ≡ mmc5_vram_byte v 1025 = byte_mmc5 n v 1025 refl in
+    λ i. bank_of b addr (big i) (rendering_mmc5 n b v i)
+
+write_nt_mmc5 : (n : ℕ) (b : Mmc5) (addr byte : ℕ) (v : List ℕ)
+    → mmc5_ppu_write_nt_vram b addr byte (mmc5_sound_clocks n v)
+        ≡ mmc5_sound_clocks n (mmc5_ppu_write_nt_vram b addr byte v)
+write_nt_mmc5 n b addr byte v = simp (long_mmc5, set_mmc5, if_mmc5, masked)
+
+-- Writes from $6000 on are none of the bytes', and neither is what the program reads there.
+unwritten_mmc5 : (b : Mmc5) (v : List ℕ) (addr byte : ℕ) → 24576 ≤ addr
+    → mmc5_sound_write (mmc5_cpu_write_vram b v addr byte) addr byte ≡ v
+unwritten_mmc5 b v addr byte high =
+    let above : leb 24576 addr ≡ true = grind only (high) in
+    let first : (leb 20480 addr && ltb addr 20484) ≡ false = grind only (high) in
+    let second : (leb 20484 addr && ltb addr 20488) ≡ false = grind only (high) in
+    let mode : eqb addr 20496 ≡ false = grind only (high) in
+    let converter : eqb addr 20497 ≡ false = grind only (high) in
+    let enabled : eqb addr 20501 ≡ false = grind only (high) in
+    ap (λ (u : List ℕ). mmc5_sound_write u addr byte) (if_true v _ above)
+    ∙ if_false _ _ first ∙ if_false _ _ second ∙ if_false _ _ mode ∙ if_false _ _ converter ∙ if_false _ _ enabled
+
+unread_mmc5 : (b : Mmc5) (prg prg_ram v w : List ℕ) (addr : ℕ) → 24576 ≤ addr
+    → (elim (mmc5_sound_read v addr) [ Some byte ↦ Some byte | None ↦ mmc5_cpu_read b prg prg_ram v addr ])
+        ≡ (elim (mmc5_sound_read w addr) [ Some byte ↦ Some byte | None ↦ mmc5_cpu_read b prg prg_ram w addr ])
+unread_mmc5 b prg prg_ram v w addr high =
+    let mode : eqb addr 20496 ≡ false = grind only (high) in
+    let enabled : eqb addr 20501 ≡ false = grind only (high) in
+    let none : (u : List ℕ) → mmc5_sound_read u addr ≡ None = λ u. if_false _ _ mode ∙ if_false _ _ enabled in
+    let own : (u : List ℕ) → Option ℕ → Option ℕ =
+        λ u x. elim x [ Some byte ↦ Some byte | None ↦ mmc5_cpu_read b prg prg_ram u addr ] in
+    let above : leb 24576 addr ≡ true = grind only (high) in
+    ap (own v) (none v) ∙ same above ∙ sym (ap (own w) (none w))
+  where
+    same : leb 24576 addr ≡ true → mmc5_cpu_read b prg prg_ram v addr ≡ mmc5_cpu_read b prg prg_ram w addr
+    same above = ap (cond (leb 32768 addr) _) (if_true _ _ above ∙ sym (if_true _ _ above))
+
+-- The 5B's registers are from $C000 on.
+unwritten_ssg : (v : List ℕ) (addr byte : ℕ) → (true && leb 49152 addr) ≡ false → ssg_write v addr byte ≡ v
+unwritten_ssg v addr byte other =
+    let last : leb 57344 addr ≡ false = grind only (other) in
+    let first : leb 49152 addr ≡ false = other in
+    if_false _ _ last ∙ if_false _ _ first
+
+-- ============================================================================
+-- What else the boards of `Ntbank` do with theirs
+-- ============================================================================
+
+abbrev chip_of : NtbankKind → (on : Bool) → (n : ℕ) → List ℕ → List ℕ
+chip_of kind on n v =
+    elim kind [
+        NtbankKind.N163 ↦ cond on (n163_clocks n v) v
+        | NtbankKind.Vrc6a ↦ vrc6_clocks n v
+        | NtbankKind.Vrc6b ↦ vrc6_clocks n v
+        | NtbankKind.Vrc7 ↦ vrc7_clocks n v
+        | NtbankKind.Vrc7a ↦ vrc7_clocks n v
+        | _ ↦ v
+    ]
+
+of_kind : (b : Ntbank) (kind : NtbankKind) (n : ℕ) (v : List ℕ) → b.kind ≡ kind
+    → ntbank_vram_clocks b n v ≡ chip_of kind (eqb (bit_and (ntbank_reg b 12) 64) 0) n v
+of_kind b kind n v is =
+    ntbank_vram_clocks_eq b n v ∙ ap (λ (k : NtbankKind). chip_of k (eqb (bit_and (ntbank_reg b 12) 64) 0) n v) is
+
+vrc6_unheard : (v : List ℕ) (addr low byte : ℕ) → (leb 36864 addr && ltb addr 49152) ≡ false
+    → vrc6_sound_write v (addr / 4096) low byte ≡ v
+vrc6_unheard v addr low byte other =
+    let outside : (addr / 4096 < 9) ⊎ (12 ≤ addr / 4096) =
+        elim (either (leb 36864 addr)) [
+            inl from ↦ let past : 49152 ≤ addr = grind only (from, other) in inr (omega only (past))
+            | inr before ↦ let under : addr < 36864 = grind only (before) in inl (omega only (under))
+        ] in
+    let none : (leb 9 (addr / 4096) && ltb (addr / 4096) 12 && ltb low 3) ≡ false =
+        elim outside [ inl under ↦ grind only (under) | inr past ↦ grind only (past) ] in
+    let frequency : (eqb (addr / 4096) 9 && eqb low 3) ≡ false =
+        elim outside [ inl under ↦ grind only (under) | inr past ↦ grind only (past) ] in
+    if_false _ _ none ∙ if_false _ _ frequency
+
+vrc7_unheard : (v : List ℕ) (addr byte : ℕ) → (eqb (addr / 4096) 9 || leb 57344 addr) ≡ false
+    → vrc7_sound_write v addr byte ≡ v
+vrc7_unheard v addr byte other =
+    let ninth : eqb (addr / 4096) 9 ≡ false = grind only (other) in
+    let under : addr < 57344 = grind only (other) in
+    let low : addr / 4096 < 14 = omega only (under) in
+    let last : eqb (addr / 4096) 14 ≡ false = grind only (low) in
+    let first : (eqb (addr / 4096) 9 && not (eqb (bit_and addr 16) 0)) ≡ false =
+        ap (λ (t : Bool). t && not (eqb (bit_and addr 16) 0)) ninth in
+    let second : (eqb (addr / 4096) 14 && eqb (bit_and addr 16) 0) ≡ false =
+        ap (λ (t : Bool). t && eqb (bit_and addr 16) 0) last in
+    if_false _ _ first ∙ if_false _ _ second
+
+vrc6_kind : (b : Ntbank) (addr byte : ℕ) → (ntbank_write_vrc6 b addr byte).kind ≡ b.kind
+vrc6_kind b addr byte = grind_qf
+
+vrc7_kind : (b : Ntbank) (addr byte : ℕ) → (ntbank_write_vrc7 b addr byte).kind ≡ b.kind
+vrc7_kind b addr byte = grind_qf
+
+-- $4800-$4FFF, where the 163 has its RAM, is before $6000.
+data_port : (addr : ℕ) → 24576 ≤ addr → addr < 65536 → eqb (bit_and addr 63488) 18432 ≡ false
+data_port addr high small =
+    elim (either (eqb (bit_and addr 63488) 18432)) [
+        inl there ↦
+            let is : bit_and addr 63488 ≡ 18432 = grind only (there) in
+            let block : addr / 2048 % 32 ≡ 9 =
+                sym (bit_and-two-pow-sub-one 5 (addr / 2048))
+                ∙ sym (bit_and-div-two-pow 11 addr 63488)
+                ∙ ap (λ (x : ℕ). x / 2048) is in
+            absurd (omega only (block, high, small))
+        | inr not_there ↦ not_there
+    ]
+
+-- What is not concerned of the 163's reads is from $6000 on.
+past_ports : (addr : ℕ) → ntbank_concerns NtbankKind.N163 addr false ≡ false → 24576 ≤ addr
+past_ports addr quiet = grind only (quiet)
+
+high_ntbank : (kind : NtbankKind) (addr : ℕ) → 24576 ≤ addr → ntbank_concerns kind addr false ≡ false
+high_ntbank kind addr high =
+    let past : ltb addr 24576 ≡ false = grind only (high) in
+    elim kind as (λ (k : NtbankKind). ntbank_concerns k addr false ≡ false) [
+        NtbankKind.Vrc6a ↦ refl
+        | NtbankKind.Vrc6b ↦ refl
+        | NtbankKind.Vrc7 ↦ refl
+        | NtbankKind.Vrc7a ↦ refl
+        | _ ↦ past
+    ]
+
+write_ntbank : (n : ℕ) (b : Ntbank) (prg v : List ℕ) (addr byte : ℕ)
+    → ntbank_concerns b.kind addr true ≡ false
+    → ntbank_cpu_write_vram b prg (ntbank_vram_clocks b n v) addr byte
+        ≡ ntbank_vram_clocks (ntbank_cpu_write_reg b prg addr byte) n (ntbank_cpu_write_vram b prg v addr byte)
+write_ntbank n b prg v addr byte other =
+    elim b.kind as (λ (k : NtbankKind).
+        ntbank_concerns k addr true ≡ false
+        → ntbank_cpu_write_vram (record b { kind = k }) prg (ntbank_vram_clocks (record b { kind = k }) n v) addr byte
+            ≡ ntbank_vram_clocks (ntbank_cpu_write_reg (record b { kind = k }) prg addr byte) n
+                (ntbank_cpu_write_vram (record b { kind = k }) prg v addr byte)) [
+        NtbankKind.Vrc6a ↦ λ h.
+            let own : Ntbank = record b { kind = NtbankKind.Vrc6a } in
+            vrc6_unheard (ntbank_vram_clocks own n v) addr _ byte h
+            ∙ of_kind own NtbankKind.Vrc6a n v refl
+            ∙ sym (of_kind (ntbank_write_vrc6 own addr byte) NtbankKind.Vrc6a n v (vrc6_kind own addr byte))
+            ∙ ap (ntbank_vram_clocks (ntbank_write_vrc6 own addr byte) n) (sym (vrc6_unheard v addr _ byte h))
+        | NtbankKind.Vrc6b ↦ λ h.
+            let own : Ntbank = record b { kind = NtbankKind.Vrc6b } in
+            vrc6_unheard (ntbank_vram_clocks own n v) addr _ byte h
+            ∙ of_kind own NtbankKind.Vrc6b n v refl
+            ∙ sym (of_kind (ntbank_write_vrc6 own addr byte) NtbankKind.Vrc6b n v (vrc6_kind own addr byte))
+            ∙ ap (ntbank_vram_clocks (ntbank_write_vrc6 own addr byte) n) (sym (vrc6_unheard v addr _ byte h))
+        | NtbankKind.Vrc7 ↦ λ h.
+            let own : Ntbank = record b { kind = NtbankKind.Vrc7 } in
+            vrc7_unheard (ntbank_vram_clocks own n v) addr byte h
+            ∙ of_kind own NtbankKind.Vrc7 n v refl
+            ∙ sym (of_kind (ntbank_write_vrc7 own addr byte) NtbankKind.Vrc7 n v (vrc7_kind own addr byte))
+            ∙ ap (ntbank_vram_clocks (ntbank_write_vrc7 own addr byte) n) (sym (vrc7_unheard v addr byte h))
+        | NtbankKind.Vrc7a ↦ λ h.
+            let own : Ntbank = record b { kind = NtbankKind.Vrc7a } in
+            vrc7_unheard (ntbank_vram_clocks own n v) addr byte h
+            ∙ of_kind own NtbankKind.Vrc7a n v refl
+            ∙ sym (of_kind (ntbank_write_vrc7 own addr byte) NtbankKind.Vrc7a n v (vrc7_kind own addr byte))
+            ∙ ap (ntbank_vram_clocks (ntbank_write_vrc7 own addr byte) n) (sym (vrc7_unheard v addr byte h))
+        | _ ↦ λ h. cc only (h)
+    ] other
+
+latch_kind : (b : Ntbank) (t : Bool) (bus : ℕ) → (cond t (ntbank_set b 0 bus) b).kind ≡ b.kind
+latch_kind b true bus = refl
+latch_kind b false bus = refl
+
+read_ack_ntbank : (n : ℕ) (b : Ntbank) (v : List ℕ) (addr bus : ℕ) → addr < 65536
+    → ntbank_concerns b.kind addr false ≡ false
+    → ntbank_cpu_read_vram b (ntbank_vram_clocks b n v) addr
+        ≡ ntbank_vram_clocks (ntbank_cpu_read_ack b addr bus) n (ntbank_cpu_read_vram b v addr)
+read_ack_ntbank n b v addr bus small quiet =
+    elim b.kind as (λ (k : NtbankKind).
+        ntbank_concerns k addr false ≡ false
+        → ntbank_cpu_read_vram (record b { kind = k }) (ntbank_vram_clocks (record b { kind = k }) n v) addr
+            ≡ ntbank_vram_clocks (ntbank_cpu_read_ack (record b { kind = k }) addr bus) n
+                (ntbank_cpu_read_vram (record b { kind = k }) v addr)) [
+        NtbankKind.N163 ↦ λ h.
+            let own : Ntbank = record b { kind = NtbankKind.N163 } in
+            let other : eqb (bit_and addr 63488) 18432 ≡ false = data_port addr (past_ports addr h) small in
+            if_false (n163_step_address (ntbank_vram_clocks own n v)) (ntbank_vram_clocks own n v) other
+            ∙ ap (ntbank_vram_clocks own n) (sym (if_false (n163_step_address v) v other))
+        | NtbankKind.Unrom512 ↦ λ _.
+            let own : Ntbank = record b { kind = NtbankKind.Unrom512 } in
+            ap (λ (u : List ℕ). ntbank_flash_after_read own u addr) (of_kind own NtbankKind.Unrom512 n v refl)
+            ∙ sym (of_kind own NtbankKind.Unrom512 n (ntbank_flash_after_read own v addr) refl)
+        | NtbankKind.Gtrom ↦ λ _.
+            let own : Ntbank = record b { kind = NtbankKind.Gtrom } in
+            ap (λ (u : List ℕ). ntbank_flash_after_read own u addr) (of_kind own NtbankKind.Gtrom n v refl)
+            ∙ sym (of_kind (ntbank_cpu_read_ack own addr bus) NtbankKind.Gtrom n (ntbank_flash_after_read own v addr)
+                (latch_kind own (eqb (bit_and addr 53248) 20480) bus))
+        | _ ↦ λ _. refl
+    ] quiet
+
+unread_ntbank : (n : ℕ) (b : Ntbank) (prg prg_ram v : List ℕ) (addr : ℕ)
+    → ntbank_concerns b.kind addr false ≡ false
+    → ntbank_cpu_read b prg prg_ram (ntbank_vram_clocks b n v) addr ≡ ntbank_cpu_read b prg prg_ram v addr
+unread_ntbank n b prg prg_ram v addr quiet =
+    elim b.kind as (λ (k : NtbankKind).
+        ntbank_concerns k addr false ≡ false
+        → ntbank_cpu_read (record b { kind = k }) prg prg_ram (ntbank_vram_clocks (record b { kind = k }) n v) addr
+            ≡ ntbank_cpu_read (record b { kind = k }) prg prg_ram v addr) [
+        NtbankKind.N163 ↦ λ h.
+            let from : 24576 ≤ addr = past_ports addr h in
+            let above : leb 24576 addr ≡ true = grind only (from) in
+            ap (cond (leb 32768 addr) _) (if_true _ _ above ∙ sym (if_true _ _ above))
+        | NtbankKind.Unrom512 ↦ λ _.
+            let own : Ntbank = record b { kind = NtbankKind.Unrom512 } in
+            ap (λ (u : List ℕ). ntbank_cpu_read own prg prg_ram u addr) (of_kind own NtbankKind.Unrom512 n v refl)
+        | NtbankKind.Gtrom ↦ λ _.
+            let own : Ntbank = record b { kind = NtbankKind.Gtrom } in
+            ap (λ (u : List ℕ). ntbank_cpu_read own prg prg_ram u addr) (of_kind own NtbankKind.Gtrom n v refl)
+        | _ ↦ λ _. refl
+    ] quiet
+
+-- ============================================================================
+-- The chip's own bytes
+-- ============================================================================
+
+abbrev pub ntbank_sound_byte : NtbankKind → (i : ℕ) → Bool
+ntbank_sound_byte kind i =
+    elim kind [
+        NtbankKind.N163 ↦ ltb i 132
+        | NtbankKind.Vrc6a ↦ leb 4096 i
+        | NtbankKind.Vrc6b ↦ leb 4096 i
+        | NtbankKind.Vrc7 ↦ leb 4096 i
+        | NtbankKind.Vrc7a ↦ leb 4096 i
+        | _ ↦ false
+    ]
+
+abbrev pub cart_sound_byte : Cart → (i : ℕ) → Bool
+cart_sound_byte c i =
+    elim c.board [
+        Board.Mmc5 _ ↦ (leb 1028 i && ltb i 1048) || (leb 1052 i && ltb i 1055)
+        | Board.Fme7 _ ↦ leb 4096 i
+        | Board.Ntbank b ↦ ntbank_sound_byte b.kind i
+        | _ ↦ false
+    ]
+
+outside_mmc5 : (i : ℕ) → ((leb 1028 i && ltb i 1048) || (leb 1052 i && ltb i 1055)) ≡ false → Off Mmc5Sound i
+outside_mmc5 i other j there =
+    elim there [
+        inl a ↦ λ e. absurd (grind only (other, e, a.0, a.1))
+        | inr a ↦ λ e. absurd (grind only (other, e, a.0, a.1))
+    ]
+
+outside_back : (i : ℕ) → leb 4096 i ≡ false → Off Back i
+outside_back i other = below_ssg i (grind only (other))
+
+outside_front : (i : ℕ) → ltb i 132 ≡ false → Off Front i
+outside_front i other j there =
+    let past : 132 ≤ i = grind only (other) in
+    λ e. omega only (e, past, there)
+
+-- What has the length and all other bytes of `v`.
+abbrev KeepsOthers : (own : ℕ → Bool) (v w : List ℕ) → Type 0
+KeepsOthers own v w = (length w ≡ length v) × ((i : ℕ) → own i ≡ false → get_or w i 0 ≡ get_or v i 0)
+
+keeps_vrc6 : (n : ℕ) (v : List ℕ) → KeepsOthers (λ (i : ℕ). leb 4096 i) v (vrc6_clocks n v)
+keeps_vrc6 n v =
+    (respects_length (vrc6_clocks n) Back Back (vrc6_clocks_respects n) v,
+     λ i other. respects_byte (vrc6_clocks n) Back Back (vrc6_clocks_respects n) i (outside_back i other) v)
+
+keeps_vrc7 : (n : ℕ) (v : List ℕ) → KeepsOthers (λ (i : ℕ). leb 4096 i) v (vrc7_clocks n v)
+keeps_vrc7 n v =
+    (respects_length (vrc7_clocks n) Back Back (vrc7_clocks_respects n) v,
+     λ i other. respects_byte (vrc7_clocks n) Back Back (vrc7_clocks_respects n) i (outside_back i other) v)
+
+keeps_n163 : (n : ℕ) (v : List ℕ) (on : Bool) → KeepsOthers (λ (i : ℕ). ltb i 132) v (cond on (n163_clocks n v) v)
+keeps_n163 n v true =
+    (respects_length (n163_clocks n) Front Front (n163_clocks_respects n) v,
+     λ i other. respects_byte (n163_clocks n) Front Front (n163_clocks_respects n) i (outside_front i other) v)
+keeps_n163 n v false = (refl, λ i other. refl)
+
+keeps_kind : (n : ℕ) (v : List ℕ) (kind : NtbankKind) (on : Bool)
+    → KeepsOthers (ntbank_sound_byte kind) v (chip_of kind on n v)
+keeps_kind n v NtbankKind.N163 on = keeps_n163 n v on
+keeps_kind n v NtbankKind.Vrc6a on = keeps_vrc6 n v
+keeps_kind n v NtbankKind.Vrc6b on = keeps_vrc6 n v
+keeps_kind n v NtbankKind.Vrc7 on = keeps_vrc7 n v
+keeps_kind n v NtbankKind.Vrc7a on = keeps_vrc7 n v
+keeps_kind n v _ on = (refl, λ i other. refl)
+
+keeps_ntbank : (n : ℕ) (b : Ntbank) (v : List ℕ) → KeepsOthers (ntbank_sound_byte b.kind) v (ntbank_vram_clocks b n v)
+keeps_ntbank n b v =
+    subst (λ (w : List ℕ). KeepsOthers (ntbank_sound_byte b.kind) v w) (sym (ntbank_vram_clocks_eq b n v))
+        (keeps_kind n v b.kind (eqb (bit_and (ntbank_reg b 12) 64) 0))
+
+cart_keeps_others : (n : ℕ) (c : Cart) → KeepsOthers (cart_sound_byte c) c.vram (cart_sounded n c).vram
+cart_keeps_others n c =
+    elim c.board as (λ (b : Board).
+        KeepsOthers (cart_sound_byte (record c { board = b })) c.vram (cart_sounded n (record c { board = b })).vram) [
+        Board.Mmc5 _ ↦
+            (long_mmc5 n c.vram,
+             λ i other. respects_byte (mmc5_sound_clocks n) Mmc5Sound Mmc5Sound (mmc5_sound_clocks_respects n) i
+                (outside_mmc5 i other) c.vram)
+        | Board.Fme7 _ ↦
+            (long_ssg n c.vram,
+             λ i other. respects_byte (ssg_clocks n) Back Back (ssg_clocks_respects n) i (outside_back i other) c.vram)
+        | Board.Ntbank b ↦ keeps_ntbank n b c.vram
+        | _ ↦ (refl, λ i other. refl)
+    ]
+
+-- `cart_sounded` changes `Cart::vram` alone, by its definition, and of that these bytes alone.
+pub cart_sounded_length : (n : ℕ) (c : Cart) → length (cart_sounded n c).vram ≡ length c.vram
+cart_sounded_length n c = (cart_keeps_others n c).0
+
+pub cart_sounded_byte : (n : ℕ) (c : Cart) (i : ℕ) → cart_sound_byte c i ≡ false
+    → get_or (cart_sounded n c).vram i 0 ≡ get_or c.vram i 0
+cart_sounded_byte n c i other = (cart_keeps_others n c).1 i other
+
+-- ============================================================================
+-- What the picture chip does
+-- ============================================================================
+
+-- The row of the MMC5's split screen is a byte, as `Mmc5::split_line` and `Mmc5::split_scroll` are.
+abbrev pub cart_split_fits : Cart → Type 0
+cart_split_fits c = elim c.board [ Board.Mmc5 b ↦ (b.split_line < 256) × (b.split_scroll < 256) | _ ↦ ⊤ ]
+
+if_sounded : (n : ℕ) (t : Bool) (p q a b : Cart) → p ≡ cart_sounded n a → q ≡ cart_sounded n b
+    → cond t p q ≡ cart_sounded n (cond t a b)
+if_sounded n true p q a b first second = first
+if_sounded n false p q a b first second = second
+
+pub cart_sounded_ppu_addr : (n : ℕ) (c : Cart) (addr : ℕ)
+    → cart_ppu_addr (cart_sounded n c) addr ≡ cart_sounded n (cart_ppu_addr c addr)
+cart_sounded_ppu_addr n c addr =
+    elim c.board as (λ (b : Board).
+        cart_ppu_addr (cart_sounded n (record c { board = b })) addr
+            ≡ cart_sounded n (cart_ppu_addr (record c { board = b }) addr)) [
+        Board.Mmc5 _ ↦ refl
+        | _ ↦ refl
+    ]
+
+pub cart_sounded_ppu_read_state : (n : ℕ) (c : Cart) (addr : ℕ) → cart_split_fits c
+    → cart_ppu_read_state (cart_sounded n c) addr ≡ cart_sounded n (cart_ppu_read_state c addr)
+cart_sounded_ppu_read_state n c addr fits =
+    elim c.board as (λ (b : Board).
+        cart_split_fits (record c { board = b })
+        → cart_ppu_read_state (cart_sounded n (record c { board = b })) addr
+            ≡ cart_sounded n (cart_ppu_read_state (record c { board = b }) addr)) [
+        Board.Mmc5 b ↦ λ h. λ i. record c {
+            board = Board.Mmc5 (read_step_mmc5 n b addr c.vram h.0 i);
+            vram = read_step_vram_mmc5 n b addr c.vram h.0 i;
+        }
+        | _ ↦ λ _. refl
+    ] fits
+
+pub cart_sounded_ppu_read_val : (n : ℕ) (c : Cart) (addr : ℕ) (ciram : List ℕ) → cart_split_fits c
+    → cart_ppu_read_val (cart_sounded n c) addr ciram ≡ cart_ppu_read_val c addr ciram
+cart_sounded_ppu_read_val n c addr ciram fits =
+    let at : ℕ = bit_and addr 16383 in
+    let in_table : bit_and at 4095 < 4096 = omega only (bit_and-le_right at 4095) in
+    elim c.board as (λ (b : Board).
+        cart_split_fits (record c { board = b })
+        → cart_ppu_read_val (cart_sounded n (record c { board = b })) addr ciram
+            ≡ cart_ppu_read_val (record c { board = b }) addr ciram) [
+        Board.Mmc5 b ↦ λ h. λ i.
+            cond (ltb at 8192)
+                (read_chr c.rom.chr c.chr_ram 1024 (chr_bank_mmc5 n b c.vram at i) at)
+                (read_nt_mmc5 n b at ciram c.vram h.0 i)
+        | Board.Fme7 b ↦ λ _. λ i.
+            cond (ltb at 8192)
+                (fme7_ppu_read_chr b c.rom.chr c.chr_ram at)
+                (cond (elim c.rom.header.mirroring [
+                        Mirroring.FourScreen ↦ leb 4096 (long_ssg n c.vram i)
+                        | _ ↦ false
+                    ])
+                    (byte_ssg n c.vram (bit_and at 4095) in_table i)
+                    (get_or ciram (cart_ciram_index (record c { board = Board.Fme7 b }) at) 0))
+        | _ ↦ λ _. refl
+    ] fits
+
+pub cart_sounded_ppu_write_cart : (n : ℕ) (c : Cart) (addr byte : ℕ)
+    → cart_ppu_write_cart (cart_sounded n c) addr byte ≡ cart_sounded n (cart_ppu_write_cart c addr byte)
+cart_sounded_ppu_write_cart n c addr byte =
+    let at : ℕ = bit_and addr 16383 in
+    let in_table : bit_and at 4095 < 4096 = omega only (bit_and-le_right at 4095) in
+    elim c.board as (λ (b : Board).
+        cart_ppu_write_cart (cart_sounded n (record c { board = b })) addr byte
+            ≡ cart_sounded n (cart_ppu_write_cart (record c { board = b }) addr byte)) [
+        Board.Mmc5 b ↦
+            if_sounded n (ltb at 8192) _ _ _ _
+                (λ i. record c {
+                    board = Board.Mmc5 b;
+                    chr_ram = write_chr c.rom.chr c.chr_ram 1024 (chr_bank_mmc5 n b c.vram at i) at byte;
+                    vram = mmc5_sound_clocks n c.vram;
+                })
+                (λ i. record c { board = Board.Mmc5 b; vram = write_nt_mmc5 n b at byte c.vram i })
+        | Board.Fme7 b ↦
+            let own : Cart = record c { board = Board.Fme7 b } in
+            if_sounded n (ltb at 8192) _ _ _ _ refl
+                ((λ i.
+                    cond (elim c.rom.header.mirroring [
+                            Mirroring.FourScreen ↦ leb 4096 (long_ssg n c.vram i)
+                            | _ ↦ false
+                        ])
+                        (record own { vram = set_ssg n c.vram (bit_and at 4095) byte in_table i })
+                        (cart_sounded n own))
+                ∙ if_sounded n
+                    (elim c.rom.header.mirroring [ Mirroring.FourScreen ↦ leb 4096 (length c.vram) | _ ↦ false ])
+                    (record own { vram = ssg_clocks n (set c.vram (bit_and at 4095) byte) })
+                    (cart_sounded n own)
+                    (record own { vram = set c.vram (bit_and at 4095) byte })
+                    own
+                    refl
+                    refl)
+        | Board.Ntbank _ ↦ if_sounded n (ltb at 8192) _ _ _ _ refl refl
+        | Board.Jy _ ↦ if_sounded n (ltb at 8192) _ _ _ _ refl refl
+        | Board.VrcClone _ ↦ if_sounded n (ltb at 8192) _ _ _ _ refl refl
+        | Board.Mmc3Vram _ ↦ if_sounded n (ltb at 8192) _ _ _ _ refl refl
+        | Board.Vrc5 _ ↦ if_sounded n (ltb at 8192) _ _ _ _ refl refl
+        | Board.Tilebank _ ↦ if_sounded n (ltb at 8192) _ _ _ _ refl refl
+        | Board.RamCart _ ↦ if_sounded n (ltb at 8192) _ _ _ _ refl refl
+        | other ↦
+            let clocked : Cart = cart_ppu_addr (record c { board = other }) at in
+            let four : Bool = elim clocked.rom.header.mirroring [
+                Mirroring.FourScreen ↦ leb 4096 (length clocked.vram)
+                | _ ↦ false
+            ] in
+            let pattern : Cart = record clocked {
+                board = cart_ppu_write_board clocked.board at;
+                chr_ram = cart_ppu_write_chr clocked.board clocked.rom.chr clocked.chr_ram clocked.vram at byte;
+            } in
+            let table : Cart = record clocked { vram = set clocked.vram (bit_and at 4095) byte } in
+            if_sounded n (ltb at 8192) pattern (cond four table clocked) pattern (cond four table clocked)
+                refl
+                (if_sounded n four table clocked table clocked refl refl)
+    ]
+
+pub cart_sounded_ppu_write_step : (n : ℕ) (c : Cart) (addr : ℕ)
+    → cart_ppu_write_step (cart_sounded n c) addr ≡ cart_sounded n (cart_ppu_write_step c addr)
+cart_sounded_ppu_write_step n c addr =
+    elim c.board as (λ (b : Board).
+        cart_ppu_write_step (cart_sounded n (record c { board = b })) addr
+            ≡ cart_sounded n (cart_ppu_write_step (record c { board = b }) addr)) [
+        Board.Mmc5 _ ↦ refl
+        | _ ↦ refl
+    ]
+
+pub cart_sounded_ppu_write_ciram : (n : ℕ) (c : Cart) (addr byte : ℕ) (ciram : List ℕ)
+    → cart_ppu_write_ciram (cart_sounded n c) addr byte ciram ≡ cart_ppu_write_ciram c addr byte ciram
+cart_sounded_ppu_write_ciram n c addr byte ciram =
+    let at : ℕ = bit_and addr 16383 in
+    elim c.board as (λ (b : Board).
+        cart_ppu_write_ciram (cart_sounded n (record c { board = b })) addr byte ciram
+            ≡ cart_ppu_write_ciram (record c { board = b }) addr byte ciram) [
+        Board.Fme7 b ↦ λ i.
+            cond (ltb at 8192) ciram
+                (cond (elim c.rom.header.mirroring [
+                        Mirroring.FourScreen ↦ leb 4096 (long_ssg n c.vram i)
+                        | _ ↦ false
+                    ])
+                    ciram
+                    (set ciram (cart_ciram_index (record c { board = Board.Fme7 b }) at) byte))
+        | _ ↦ refl
+    ]
+
+pub cart_sounded_arrangement : (n : ℕ) (c : Cart) → cart_arrangement (cart_sounded n c) ≡ cart_arrangement c
+cart_sounded_arrangement n c = refl
+
+pub cart_sounded_ciram_index : (n : ℕ) (c : Cart) (addr : ℕ)
+    → cart_ciram_index (cart_sounded n c) addr ≡ cart_ciram_index c addr
+cart_sounded_ciram_index n c addr = refl
+
+-- ============================================================================
+-- What the program does
+-- ============================================================================
+
+pub cart_sounded_irq : (n : ℕ) (c : Cart) → cart_irq (cart_sounded n c) ≡ cart_irq c
+cart_sounded_irq n c =
+    elim c.board as (λ (b : Board).
+        cart_irq (cart_sounded n (record c { board = b })) ≡ cart_irq (record c { board = b })) [
+        Board.Mmc5 b ↦ irq_mmc5 n b c.vram
+        | _ ↦ refl
+    ]
+
+pub cart_sounded_one_bus : (n : ℕ) (c : Cart) → cart_one_bus (cart_sounded n c) ≡ cart_one_bus c
+cart_sounded_one_bus n c = refl
+
+pub cart_sounded_reset : (n : ℕ) (c : Cart) (lockout : Bool)
+    → cart_reset (cart_sounded n c) lockout ≡ cart_sounded n (cart_reset c lockout)
+cart_sounded_reset n c lockout =
+    elim c.board as (λ (b : Board).
+        cart_reset (cart_sounded n (record c { board = b })) lockout
+            ≡ cart_sounded n (cart_reset (record c { board = b }) lockout)) [
+        Board.Mmc5 b ↦ λ i. record c { board = Board.Mmc5 (mmc5_reset b); vram = reset_mmc5 n c.vram i }
+        | _ ↦ refl
+    ]
+
+pub cart_sounded_out_write : (n : ℕ) (c : Cart) (byte : ℕ)
+    → cart_out_write (cart_sounded n c) byte ≡ cart_sounded n (cart_out_write c byte)
+cart_sounded_out_write n c byte =
+    elim c.board as (λ (b : Board).
+        cart_out_write (cart_sounded n (record c { board = b })) byte
+            ≡ cart_sounded n (cart_out_write (record c { board = b }) byte)) [
+        Board.Lone _ ↦ refl
+        | _ ↦ refl
+    ]
+
+-- A write below $4020, as the console has the cartridge see it.
+abbrev pub cart_snooped : Cart → (addr byte : ℕ) → Cart
+cart_snooped c addr byte = record c { vram = cart_snoop_vram c addr byte }
+
+pub cart_sounded_snoop : (n : ℕ) (c : Cart) (addr byte : ℕ)
+    → cart_snooped (cart_sounded n c) addr byte ≡ cart_sounded n (cart_snooped c addr byte)
+cart_sounded_snoop n c addr byte =
+    elim c.board as (λ (b : Board).
+        cart_snooped (cart_sounded n (record c { board = b })) addr byte
+            ≡ cart_sounded n (cart_snooped (record c { board = b }) addr byte)) [
+        Board.Mmc5 b ↦ λ i. record c { board = Board.Mmc5 b; vram = snoop_mmc5 n c.vram addr byte i }
+        | _ ↦ refl
+    ]
+
+-- `cart_concerns` from $4020 on, by the board alone.
+concerns_board : (c : Cart) (addr : ℕ) (writes answer : Bool) → 16416 ≤ addr
+    → cond (ltb addr 16416) false answer ≡ false → answer ≡ false
+concerns_board c addr writes answer from quiet = sym (if_false false answer (grind only (from))) ∙ quiet
+
+-- What a read must be to have nothing to do with the chip.
+abbrev ReadsBeside : Board → (addr : ℕ) → Type 0
+ReadsBeside board addr =
+    elim board [
+        Board.Mmc5 _ ↦ 24576 ≤ addr
+        | Board.Ntbank b ↦ ntbank_concerns b.kind addr false ≡ false
+        | _ ↦ ⊤
+    ]
+
+high_beside : (board : Board) (addr : ℕ) → 24576 ≤ addr → ReadsBeside board addr
+high_beside board addr high =
+    elim board as (λ (b : Board). ReadsBeside b addr) [
+        Board.Mmc5 _ ↦ high
+        | Board.Ntbank b ↦ high_ntbank b.kind addr high
+        | _ ↦ tt
+    ]
+
+quiet_beside : (c : Cart) (addr : ℕ) → 16416 ≤ addr → cart_concerns c addr false ≡ false → ReadsBeside c.board addr
+quiet_beside c addr from quiet =
+    elim c.board as (λ (b : Board).
+        cart_concerns (record c { board = b }) addr false ≡ false → ReadsBeside b addr) [
+        Board.Mmc5 b ↦ λ h.
+            let none : (ltb addr 24576 || (not false && leb 32768 addr)) ≡ false =
+                concerns_board c addr false (ltb addr 24576 || (not false && leb 32768 addr)) from h in
+            grind only (none)
+        | Board.Ntbank b ↦ λ h. concerns_board c addr false (ntbank_concerns b.kind addr false) from h
+        | _ ↦ λ _. tt
+    ] quiet
+
+read_beside : (n : ℕ) (c : Cart) (addr : ℕ) → ReadsBeside c.board addr
+    → cart_cpu_read (cart_sounded n c) addr ≡ cart_cpu_read c addr
+read_beside n c addr quiet =
+    elim c.board as (λ (b : Board).
+        ReadsBeside b addr
+        → cart_cpu_read (cart_sounded n (record c { board = b })) addr ≡ cart_cpu_read (record c { board = b }) addr) [
+        Board.Mmc5 b ↦ λ h. unread_mmc5 b c.rom.prg c.prg_ram (mmc5_sound_clocks n c.vram) c.vram addr h
+        | Board.Ntbank b ↦ λ h. unread_ntbank n b c.rom.prg c.prg_ram c.vram addr h
+        | _ ↦ λ _. refl
+    ] quiet
+
+read_ack_beside : (n : ℕ) (c : Cart) (addr bus : ℕ) → addr < 65536 → ReadsBeside c.board addr
+    → cart_cpu_read_ack (cart_sounded n c) addr bus ≡ cart_sounded n (cart_cpu_read_ack c addr bus)
+read_ack_beside n c addr bus small quiet =
+    elim c.board as (λ (b : Board).
+        ReadsBeside b addr
+        → cart_cpu_read_ack (cart_sounded n (record c { board = b })) addr bus
+            ≡ cart_sounded n (cart_cpu_read_ack (record c { board = b }) addr bus)) [
+        Board.Mmc5 b ↦ λ _. λ i. record c { board = Board.Mmc5 b; vram = read_ack_mmc5 n c.vram addr bus i }
+        | Board.Ntbank b ↦ λ h. λ i. record c {
+            board = Board.Ntbank (ntbank_cpu_read_ack b addr bus);
+            vram = read_ack_ntbank n b c.vram addr bus small h i;
+        }
+        | _ ↦ λ _. refl
+    ] quiet
+
+pub cart_sounded_cpu_read : (n : ℕ) (c : Cart) (addr : ℕ) → 16416 ≤ addr → cart_concerns c addr false ≡ false
+    → cart_cpu_read (cart_sounded n c) addr ≡ cart_cpu_read c addr
+cart_sounded_cpu_read n c addr from quiet = read_beside n c addr (quiet_beside c addr from quiet)
+
+pub cart_sounded_cpu_read_ack : (n : ℕ) (c : Cart) (addr bus : ℕ) → 16416 ≤ addr → addr < 65536
+    → cart_concerns c addr false ≡ false
+    → cart_cpu_read_ack (cart_sounded n c) addr bus ≡ cart_sounded n (cart_cpu_read_ack c addr bus)
+cart_sounded_cpu_read_ack n c addr bus from small quiet =
+    read_ack_beside n c addr bus small (quiet_beside c addr from quiet)
+
+-- From $6000 on any read can be before the chip's clocks or after them, an MMC5's of its ROM too.
+pub cart_sounded_cpu_fetch : (n : ℕ) (c : Cart) (addr : ℕ) → 24576 ≤ addr
+    → cart_cpu_read (cart_sounded n c) addr ≡ cart_cpu_read c addr
+cart_sounded_cpu_fetch n c addr high = read_beside n c addr (high_beside c.board addr high)
+
+pub cart_sounded_cpu_fetch_ack : (n : ℕ) (c : Cart) (addr bus : ℕ) → 24576 ≤ addr → addr < 65536
+    → cart_cpu_read_ack (cart_sounded n c) addr bus ≡ cart_sounded n (cart_cpu_read_ack c addr bus)
+cart_sounded_cpu_fetch_ack n c addr bus high small =
+    read_ack_beside n c addr bus small (high_beside c.board addr high)
+
+pub cart_sounded_cpu_write : (n : ℕ) (c : Cart) (addr byte : ℕ) → 16416 ≤ addr → cart_concerns c addr true ≡ false
+    → cart_cpu_write (cart_sounded n c) addr byte ≡ cart_sounded n (cart_cpu_write c addr byte)
+cart_sounded_cpu_write n c addr byte from quiet =
+    elim c.board as (λ (b : Board).
+        cart_concerns (record c { board = b }) addr true ≡ false
+        → cart_cpu_write (cart_sounded n (record c { board = b })) addr byte
+            ≡ cart_sounded n (cart_cpu_write (record c { board = b }) addr byte)) [
+        Board.Mmc5 b ↦ λ h.
+            let none : (ltb addr 24576 || (not true && leb 32768 addr)) ≡ false =
+                concerns_board c addr true (ltb addr 24576 || (not true && leb 32768 addr)) from h in
+            let high : 24576 ≤ addr = grind only (none) in
+            λ i. record c {
+                board = Board.Mmc5 (mmc5_cpu_write_board b addr byte);
+                prg_ram = mmc5_cpu_write_ram b c.prg_ram addr byte;
+                vram = (unwritten_mmc5 b (mmc5_sound_clocks n c.vram) addr byte high
+                    ∙ ap (mmc5_sound_clocks n) (sym (unwritten_mmc5 b c.vram addr byte high))) i;
+            }
+        | Board.Fme7 b ↦ λ h.
+            let none : (true && leb 49152 addr) ≡ false =
+                concerns_board c addr true (true && leb 49152 addr) from h in
+            λ i. record c {
+                board = Board.Fme7 (fme7_cpu_write_board b addr byte);
+                vram = (unwritten_ssg (ssg_clocks n c.vram) addr byte none
+                    ∙ ap (ssg_clocks n) (sym (unwritten_ssg c.vram addr byte none))) i;
+                prg_ram = fme7_cpu_write_ram b c.prg_ram addr byte;
+            }
+        | Board.Ntbank b ↦ λ h.
+            let none : ntbank_concerns b.kind addr true ≡ false =
+                concerns_board c addr true (ntbank_concerns b.kind addr true) from h in
+            λ i. record c {
+                board = Board.Ntbank (ntbank_cpu_write_reg b c.rom.prg addr byte);
+                prg_ram = ntbank_cpu_write_ram b c.prg_ram addr byte;
+                vram = write_ntbank n b c.rom.prg c.vram addr byte none i;
+            }
+        | _ ↦ λ _. refl
+    ] quiet
