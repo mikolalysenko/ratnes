@@ -1,0 +1,136 @@
+//! The Famicom Disk System's sound over many cycles. https://www.nesdev.org/wiki/FDS_audio
+//!
+//! The wave and the table move in every sixteenth cycle, and an envelope makes a step now and then. In all others the
+//! converter takes again what it has already.
+#![dialect(Rust)]
+
+use crate::board::fds_sound::FdsSound;
+use crate::heard::{add, HeldSound};
+use crate::streams::least;
+
+/// The unit's next `cycles`, and what it puts out after each of them. `on` is bit 1 of $4023.
+pub fn run(s: &mut FdsSound, on: bool, vram: &[u8], cycles: u32, out: &mut Vec<HeldSound>)
+    ensures sem { s.new ≡ specs.fds_ran cycles on vram.now s.old }
+    ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.fds_heard cycles on vram.now s.old }
+{
+    let mut left = cycles;
+    while left > 0 {
+        let n = stretch(s, on, vram, left, out);
+        left -= n;
+    }
+}
+
+/// Some of the next `left` cycles, at least one: how many.
+fn stretch(s: &mut FdsSound, on: bool, vram: &[u8], left: u32, out: &mut Vec<HeldSound>) -> u32
+    requires some { 0 < left }
+    ensures some { 0 < result }
+    ensures within { result ≤ left }
+    ensures sem { s.new ≡ specs.fds_ran result on vram.now s.old }
+    ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.fds_heard result on vram.now s.old }
+{
+    if !on {
+        let n = least(left, 0x4000_0000);
+        off(s, vram, n, out);
+        return n;
+    }
+    let n = least(left, calm(s));
+    if n == 0 {
+        s.clock(true, vram);
+        add(out, s.sound(), 1);
+        return 1;
+    }
+    still(s, vram, n, out);
+    n
+}
+
+/// `n` cycles with the unit off. The first makes it silent.
+fn off(s: &mut FdsSound, vram: &[u8], n: u32, out: &mut Vec<HeldSound>)
+    requires some { 0 < n }
+    requires few { n ≤ 0x4000_0000 }
+    ensures sem { s.new ≡ specs.fds_ran n false vram.now s.old }
+    ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.fds_heard n false vram.now s.old }
+{
+    s.clock(false, vram);
+    s.cycle = ((s.cycle as u32 + (n - 1)) % 32) as u8;
+    add(out, s.sound(), n);
+}
+
+/// The cycles before the one in which an envelope makes a step. None if the count of the cycles is past 31, where no
+/// program brings it.
+fn calm(s: &FdsSound) -> u32
+    ensures sem { result ≡ specs.fds_calm s.now }
+{
+    if s.cycle > 31 {
+        return 0;
+    }
+    if (s.high & 0x40) != 0 || s.speed == 0 {
+        return 0x4000_0000;
+    }
+    let speed = s.speed as u32;
+    let period = if (s.high & 0x80) != 0 { speed * 2 + 1 } else { speed * 8 + 7 };
+    least(period.saturating_sub(s.volume.part as u32), period.saturating_sub(s.bend.part as u32))
+}
+
+/// `n` cycles in which no envelope makes a step.
+fn still(s: &mut FdsSound, vram: &[u8], n: u32, out: &mut Vec<HeldSound>)
+    requires some { 0 < n }
+    requires calm { n ≤ specs.fds_calm s.old }
+    ensures sem { s.new ≡ specs.fds_ran n true vram.now s.old }
+    ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.fds_heard n true vram.now s.old }
+{
+    let wait = 15 - (s.cycle & 0x0F) as u32;
+    pass(s, n);
+    if (s.high & 0x80) != 0 {
+        s.latch(vram);
+        add(out, s.sound(), n);
+        return;
+    }
+    if wait > 0 {
+        s.latch(vram);
+    }
+    let mut step = speed(s);
+    let mut sound = s.sound();
+    let mut from: u32 = 0;
+    let mut at = wait;
+    while at < n {
+        // In cycle `at` the wave and the table move. The wave goes on by the same unless the table bends it.
+        let counter = s.counter;
+        s.step_table(vram);
+        if s.counter != counter {
+            step = speed(s);
+        }
+        s.wave_at = ((s.wave_at & 0xFFFFFF) + step) & 0xFFFFFF;
+        s.latch(vram);
+        let next = s.sound();
+        if next.level != sound.level || next.second != sound.second {
+            if at > from {
+                add(out, sound, at - from);
+            }
+            from = at;
+            sound = next;
+        }
+        at += 16;
+    }
+    add(out, sound, n - from);
+}
+
+/// What `n` such cycles do to the counters.
+#[inline(always)]
+fn pass(s: &mut FdsSound, n: u32)
+    requires calm { n ≤ specs.fds_calm s.old }
+    ensures sem { s.new ≡ specs.fds_passed s.old n s.old }
+{
+    if (s.high & 0x40) == 0 && s.speed != 0 {
+        s.volume.part += n as u16;
+        s.bend.part += n as u16;
+    }
+    s.cycle = ((s.cycle as u32 + n) % 32) as u8;
+}
+
+/// What the wave goes on by when it moves.
+#[inline(always)]
+fn speed(s: &FdsSound) -> u32
+    ensures sem { result ≡ specs.fds_speed s.now }
+{
+    (((s.high & 0x0F) as u32) * 256 + s.low as u32) * s.factor()
+}
