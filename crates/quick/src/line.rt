@@ -8,6 +8,7 @@ use cart::{Board, Cart};
 use ppu::background::{at_addr, nt_addr};
 use ppu::line::{self, Column};
 use ppu::{many, Ppu, Video};
+use crate::clocks::{self, Beat};
 use crate::draw::{self, Row};
 use crate::look::{self, Look};
 
@@ -30,7 +31,7 @@ pub fn lines(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, left: u64) -> u6
     done
 }
 
-/// Whether the board counts the rises of an address line, which `whole` doesn't follow.
+/// Whether the board counts the rises of an address line, which `whole` doesn't follow and `counted` does.
 /// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
 fn counts(board: &Board) -> bool
     ensures sem { result ≡ specs.counts board.now }
@@ -42,7 +43,7 @@ fn counts(board: &Board) -> bool
 }
 
 /// Whether a whole line can begin here.
-fn starts(ppu: &Ppu) -> bool
+pub fn starts(ppu: &Ppu) -> bool
     ensures sem { result ≡ true → specs.Starts ppu.now }
 {
     ppu.dot <= 1
@@ -65,6 +66,46 @@ fn whole(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video)
     }
     ensures heard { cart.new ≡ specs.heard cart.old }
 {
+    front(ppu, cart, look, video);
+    after(ppu, cart, look, video);
+    heard(cart);
+}
+
+/// The same on a board that counts in the line, with the decay. `beat` says how the processor's cycles
+/// lie in it, and `over` of them are over at its end.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+pub fn counted(ppu: &mut Ppu, cart: &mut Cart, look: &Look, beat: &Beat, over: u32, video: &mut Video)
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.Counted cart.old }
+    requires starts { specs.Starts ppu.old }
+    requires regular { specs.Regular beat.now }
+    requires from { beat.now.from ≡ ppu.old.dot }
+    requires enough { specs.past beat.now 341 ≤ over }
+    ensures sem {
+        ((ppu.new, cart.new, video.new) ≡ specs.after_line beat.now over (ppu.old, cart.old, video.old))
+        × specs.Counted cart.new
+        × specs.Sees look.now cart.new
+    }
+{
+    front(ppu, cart, look, video);
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let sprites = halves(ppu);
+    after(ppu, cart, look, video);
+    clocks::line(cart, beat, tiles, &sprites, over);
+    many::decay(ppu, 341 - beat.from);
+}
+
+/// Dots 0 to 256, or 1 to 256: the line on the screen, and what of it is left in the chip.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn front(ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video)
+    requires sees { specs.Sees look.now cart.now }
+    requires starts { specs.Starts ppu.old }
+    ensures sem { specs.Pictured ppu.old cart.now ppu.new }
+    ensures screen {
+        specs.Painted ppu.old.scanline (specs.line_value ppu.old cart.now) video.old video.new
+    }
+    ensures bytes { specs.Bytes ppu.old cart.now }
+{
     show(ppu, cart, look, video);
     let v = ppu.v;
     let hit = strikes(ppu, cart, look);
@@ -72,7 +113,6 @@ fn whole(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video)
     let b = column(ppu, cart, look, line::right(v, 30));
     let c = column(ppu, cart, look, line::right(v, 31));
     line::picture(ppu, hit, &a, &b, &c);
-    after(ppu, cart, look, video);
 }
 
 /// The line on the screen. All that the chip reads for it are bytes (`bytes`).
@@ -133,11 +173,10 @@ fn table(ppu: &Ppu) -> u16
 
 /// Dots 257 to 340 of a line of the picture.
 /// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
-fn after(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video)
-    requires sees { specs.Sees look.now cart.old }
+fn after(ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video)
+    requires sees { specs.Sees look.now cart.now }
     requires inside { ppu.old.scanline < 240 }
-    ensures sem { specs.Fetched ppu.old cart.old ppu.new }
-    ensures heard { cart.new ≡ specs.heard cart.old }
+    ensures sem { specs.Fetched ppu.old cart.now ppu.new }
     ensures screen { video.new ≡ video.old }
 {
     let mut lo = [0u8; 8];
@@ -156,7 +195,21 @@ fn after(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video)
     let b = column(ppu, cart, look, line::right(v, 1));
     let name = look.name(cart, &ppu.ciram, nt_addr(line::right(v, 2)));
     line::fetches(ppu, video, false, &lo, &hi, &a, &b, name);
-    heard(cart);
+}
+
+/// Which of the eight sprites that evaluation has found have their patterns in the upper half. The chip
+/// reads eight of them on every line.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn halves(ppu: &Ppu) -> [bool; 8]
+    ensures sem { specs.Halves 8 result ppu.now }
+{
+    let mut high = [false; 8];
+    let mut i: usize = 0;
+    while i < 8 {
+        high[i] = line::sprite_address(ppu, i) & 0x1000 != 0;
+        i += 1;
+    }
+    high
 }
 
 /// What the board has seen on the bus at the end of a line: the MMC1 remembers a line of the last
