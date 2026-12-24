@@ -1,0 +1,500 @@
+-- The VRC6's three channels from change to change. https://www.nesdev.org/wiki/VRC6_audio
+--
+-- Each has a divider, and only as that runs out the channel's wave goes on: a pulse's sixteen steps, of which some
+-- in a row are high, and the sawtooth's fourteen, of which every other one adds to its level.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Cart use cart_sound
+from Rattle.cart.specs.HeardWaves use
+    Runs, Turning, flat_runs, heard_by, ring, turned_by, turning, turning_begins, turning_on, turns_by, wave_flat,
+    wave_from, wave_runs
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_along, iterate_fixed, iterate_keeps, iterate_none, iterate_step
+from Rattle.cart.specs.ManyNtbank use ntbank_vram_clocks, ntbank_vram_clocks_eq
+from Rattle.cart.specs.ManyParts use cart_sounded
+from Rattle.cart.specs.ManyPulses use Bytes
+from Rattle.cart.specs.ManySound use vrc6_clocks
+from Rattle.cart.specs.ManyVrc6 use
+    pulse_turn, saw_step, saw_turn, vrc6_clocks_stopped, vrc6_heard, vrc6_left, vrc6_level_after, vrc6_turns
+from Rattle.cart.specs.Ntbank use ntbank_sound
+from Rattle.cart.specs.Sound use chip_byte, vrc6_level, vrc6_period, vrc6_pulse
+from Rattle.cart.types use
+    Board, Cart,
+    board-ntbank-Ntbank as Ntbank,
+    board-ntbank-NtbankKind as NtbankKind,
+    board-sound-Sound as Sound,
+    board-sound-SoundChip as SoundChip,
+    streams-Saw as Saw,
+    streams-Wave as Wave
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌,
+    ◌≡◌, ◌≤◌, ◌||◌
+from native.Bits use bit_and-le_right, bit_and-two-pow-sub-one
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- What `src/streams.rt` works out
+-- ============================================================================
+
+abbrev pub vrc6_kind : NtbankKind → Bool
+vrc6_kind kind = elim kind [ NtbankKind.Vrc6a ↦ true | NtbankKind.Vrc6b ↦ true | _ ↦ false ]
+
+-- Both pulses are at one of the sixteen places of their waves.
+abbrev pub vrc6_ready : List ℕ → Bool
+vrc6_ready v = leb 4116 (length v) && ltb (chip_byte v 12) 16 && ltb (chip_byte v 15) 16
+
+-- Cycles that can be told at once.
+abbrev pub vrc6_room : Cart → ℕ
+vrc6_room c =
+    elim c.board [
+        Board.Ntbank b ↦ cond (vrc6_kind b.kind && vrc6_ready c.vram) 1073741824 0
+        | _ ↦ 0
+    ]
+
+abbrev pub vrc6_stopped : List ℕ → Bool
+vrc6_stopped v = not (eqb (bit_and (chip_byte v 9) 1) 0)
+
+-- Whether a pulse's level stays: nothing moves, it is off, always high, or has no volume.
+abbrev pub vrc6_still : (v : List ℕ) (channel : ℕ) → Bool
+vrc6_still v channel =
+    let duty = chip_byte v (channel * 3) in
+    vrc6_stopped v || (eqb (bit_and (chip_byte v (channel * 3 + 2)) 128) 0
+        || (not (eqb (bit_and duty 128) 0) || eqb (bit_and duty 15) 0))
+
+-- So many of the sixteen steps are high, the last ones, and so far behind the first of those it is.
+abbrev pub vrc6_up : (v : List ℕ) (channel : ℕ) → ℕ
+vrc6_up v channel = bit_and (chip_byte v (channel * 3) / 16) 7 + 1
+
+abbrev pub vrc6_at : (v : List ℕ) (channel : ℕ) → ℕ
+vrc6_at v channel = bit_and (chip_byte v (12 + channel * 3) + vrc6_up v channel) 15
+
+abbrev pub vrc6_wave : (v : List ℕ) (channel : ℕ) → Wave
+vrc6_wave v channel =
+    cond (vrc6_still v channel) wave_flat
+        (wave_from (vrc6_left v channel) (vrc6_period v channel + 1) (vrc6_at v channel) (vrc6_up v channel) 16
+            (bit_and (chip_byte v (channel * 3)) 15) 0)
+
+abbrev pub vrc6_saw_still : List ℕ → Bool
+vrc6_saw_still v =
+    vrc6_stopped v || (eqb (bit_and (chip_byte v 8) 128) 0
+        || (eqb (bit_and (chip_byte v 6) 63) 0 && eqb (chip_byte v 19) 0))
+
+abbrev pub vrc6_saw : List ℕ → Saw
+vrc6_saw v =
+    record {
+        next = cond (vrc6_saw_still v) 4294967295 (vrc6_left v 2);
+        period = vrc6_period v 2 + 1;
+        place = chip_byte v 18;
+        level = chip_byte v 19;
+        rate = chip_byte v 6;
+    }
+
+abbrev pub saw_stepped : Saw → Saw
+saw_stepped s =
+    let turned = saw_step s.rate (s.place, s.level) in
+    record { next = s.next + s.period; period = s.period; place = turned.0; level = turned.1; rate = s.rate }
+
+-- At cycle `at`, which is no later than its next step.
+abbrev pub saw_past : (s : Saw) (at : ℕ) → Saw
+saw_past s at = cond (eqb s.next at) (saw_stepped s) s
+
+-- ============================================================================
+-- A pulse
+-- ============================================================================
+
+-- Its level after so many steps, and after cycle `i`.
+abbrev pub vrc6_told : (v : List ℕ) (channel : ℕ) → ℕ → ℕ
+vrc6_told v channel k =
+    cond (vrc6_still v channel) (vrc6_pulse v channel)
+        (ring (vrc6_at v channel) (vrc6_up v channel) 16 (bit_and (chip_byte v (channel * 3)) 15) 0 k)
+
+abbrev pub vrc6_voice : (v : List ℕ) (channel : ℕ) → ℕ → ℕ
+vrc6_voice v channel = heard_by (vrc6_left v channel) (vrc6_period v channel + 1) (vrc6_told v channel)
+
+fifteen : (x : ℕ) → bit_and x 15 ≡ x % 16
+fifteen x = bit_and-two-pow-sub-one 4 x
+
+-- The steps at the end of the wave, as a ring that begins with them.
+last_steps : (p k width : ℕ) → p < 16 → width ≤ 7
+    → leb 15 ((p + k) % 16 + width) ≡ ltb ((bit_and (p + (width + 1)) 15 + k) % 16) (width + 1)
+last_steps p k width small few =
+    let q : ℕ = (p + k) % 16 in
+    let r : ℕ = (bit_and (p + (width + 1)) 15 + k) % 16 in
+    let same : r ≡ (q + (width + 1)) % 16 = omega only (fifteen (p + (width + 1))) in
+    elim (either (leb 15 (q + width))) [
+        inl high ↦
+            let is : 15 ≤ q + width = grind only (high) in
+            let low : r < width + 1 = omega only (is, same, few) in
+            let there : ltb r (width + 1) ≡ true = grind only (low) in
+            high ∙ sym there
+        | inr under ↦
+            let is : q + width < 15 = grind only (under) in
+            let past : width + 1 ≤ r = omega only (is, same, few) in
+            let there : ltb r (width + 1) ≡ false = grind only (past) in
+            under ∙ sym there
+    ]
+
+pulse_steps : (on p k : ℕ) → p < 16 → eqb (bit_and on 128) 0 ≡ false → iterate (pulse_turn on) k p ≡ (p + k) % 16
+pulse_steps on p zero small goes =
+    let still : p ≡ (p + 0) % 16 = omega only (small) in
+    iterate_none (pulse_turn on) p ∙ still
+pulse_steps on p (suc k) small goes =
+    let x : ℕ = (p + k) % 16 in
+    let next : bit_and (bit_and x 15 + 1) 15 ≡ (p + suc k) % 16 =
+        omega only (fifteen x, fifteen (bit_and x 15 + 1)) in
+    iterate_step (pulse_turn on) k p
+    ∙ ap (pulse_turn on) (pulse_steps on p k small goes)
+    ∙ if_false x (bit_and (bit_and x 15 + 1) 15) goes
+    ∙ next
+
+-- With `off` and `always` as the registers say them.
+abbrev level_of : (off always : Bool) (place width volume : ℕ) → ℕ
+level_of off always place width volume = cond (not off && (always || leb 15 (place + width))) volume 0
+
+still_level : (off always : Bool) (p q width volume : ℕ) → (off || (always || eqb volume 0)) ≡ true
+    → level_of off always p width volume ≡ level_of off always q width volume
+still_level true always p q width volume _ = refl
+still_level false true p q width volume _ = refl
+still_level false false p q width volume none =
+    let is : 0 ≡ volume = grind only (none) in
+    subst (λ (x : ℕ). cond (leb 15 (p + width)) x 0 ≡ cond (leb 15 (q + width)) x 0) is
+        (every (leb 15 (p + width)) ∙ sym (every (leb 15 (q + width))))
+  where
+    every : (b : Bool) → ◌≡◌ {A = ℕ} (cond b 0 0) 0
+    every true = refl
+    every false = refl
+
+moving_level : (off always : Bool) (p width volume : ℕ) → (off || (always || eqb volume 0)) ≡ false
+    → (off ≡ false) × (level_of off always p width volume ≡ cond (leb 15 (p + width)) volume 0)
+moving_level true always p width volume none = cc only (none)
+moving_level false true p width volume none = cc only (none)
+moving_level false false p width volume _ = (refl, refl)
+
+pulse_told : (v : List ℕ) (channel k : ℕ) → vrc6_stopped v ≡ false → chip_byte v (12 + channel * 3) < 16
+    → vrc6_heard (chip_byte v (channel * 3)) (chip_byte v (channel * 3 + 2))
+            (iterate (pulse_turn (chip_byte v (channel * 3 + 2))) k (chip_byte v (12 + channel * 3)))
+        ≡ vrc6_told v channel k
+pulse_told v channel k goes small =
+    let duty : ℕ = chip_byte v (channel * 3) in
+    let on : ℕ = chip_byte v (channel * 3 + 2) in
+    let p : ℕ = chip_byte v (12 + channel * 3) in
+    let width : ℕ = bit_and (duty / 16) 7 in
+    let volume : ℕ = bit_and duty 15 in
+    let off : Bool = eqb (bit_and on 128) 0 in
+    let always : Bool = not (eqb (bit_and duty 128) 0) in
+    let q : ℕ = iterate (pulse_turn on) k p in
+    let turning : ℕ = ring (vrc6_at v channel) (vrc6_up v channel) 16 volume 0 k in
+    ( elim (either (off || (always || eqb volume 0))) [
+        inl still ↦
+            still_level off always q p width volume still
+            ∙ sym (if_true (vrc6_pulse v channel) turning still)
+        | inr moves ↦
+            let is = moving_level off always q width volume moves in
+            let few : width ≤ 7 = bit_and-le_right (duty / 16) 7 in
+            is.1
+            ∙ ap (λ (x : ℕ). cond (leb 15 (x + width)) volume 0) (pulse_steps on p k small is.0)
+            ∙ ap (λ (b : Bool). cond b volume 0) (last_steps p k width small few)
+            ∙ sym (if_false (vrc6_pulse v channel) turning moves)
+    ])
+    ∙ ap (λ (b : Bool). cond (b || (off || (always || eqb volume 0))) (vrc6_pulse v channel) turning) (sym goes)
+
+-- Before the first cycle.
+pub vrc6_now : (v : List ℕ) (channel : ℕ) → chip_byte v (12 + channel * 3) < 16
+    → vrc6_pulse v channel ≡ vrc6_told v channel 0
+vrc6_now v channel small =
+    elim (either (vrc6_stopped v)) [
+        inl stands ↦
+            let on : ℕ = chip_byte v (channel * 3 + 2) in
+            let duty : ℕ = chip_byte v (channel * 3) in
+            let rest : Bool = eqb (bit_and on 128) 0 || (not (eqb (bit_and duty 128) 0) || eqb (bit_and duty 15) 0) in
+            let turning : ℕ = ring (vrc6_at v channel) (vrc6_up v channel) 16 (bit_and duty 15) 0 0 in
+            sym (ap (λ (b : Bool). cond (b || rest) (vrc6_pulse v channel) turning) stands)
+        | inr goes ↦
+            let on : ℕ = chip_byte v (channel * 3 + 2) in
+            sym (ap (vrc6_heard (chip_byte v (channel * 3)) on)
+                (iterate_none (pulse_turn on) (chip_byte v (12 + channel * 3))))
+            ∙ pulse_told v channel 0 goes small
+    ]
+
+pub vrc6_small : (v : List ℕ) (channel k : ℕ) → vrc6_told v channel k < 16
+vrc6_small v channel k =
+    let volume : ℕ = bit_and (chip_byte v (channel * 3)) 15 in
+    let few : volume ≤ 15 = bit_and-le_right (chip_byte v (channel * 3)) 15 in
+    let low : volume < 16 = omega only (few) in
+    let none : 0 < 16 = omega in
+    pick (vrc6_still v channel) (vrc6_pulse v channel)
+        (ring (vrc6_at v channel) (vrc6_up v channel) 16 volume 0 k)
+        (pick (not (eqb (bit_and (chip_byte v (channel * 3 + 2)) 128) 0)
+                && (not (eqb (bit_and (chip_byte v (channel * 3)) 128) 0)
+                    || leb 15 (chip_byte v (12 + channel * 3) + bit_and (chip_byte v (channel * 3) / 16) 7)))
+            volume 0 low none)
+        (pick (ltb ((vrc6_at v channel + k) % 16) (vrc6_up v channel)) volume 0 low none)
+  where
+    pick : (b : Bool) (x y : ℕ) → x < 16 → y < 16 → cond b x y < 16
+    pick true x y a b = a
+    pick false x y a b = b
+
+period_small : (v : List ℕ) (channel : ℕ) → chip_byte v (channel * 3 + 1) < 256 → vrc6_period v channel ≤ 4095
+period_small v channel small =
+    let low : ℕ = chip_byte v (channel * 3 + 1) in
+    let upper : ℕ = chip_byte v (channel * 3 + 2) in
+    let speed : ℕ = chip_byte v 9 in
+    let high : bit_and upper 15 ≤ 15 = bit_and-le_right upper 15 in
+    let whole : bit_and upper 15 * 256 + low ≤ 4095 = omega only (high, small) in
+    three (not (eqb (bit_and speed 4) 0)) (not (eqb (bit_and speed 2) 0)) (bit_and upper 15 * 256 + low) whole
+  where
+    three : (a b : Bool) (p : ℕ) → p ≤ 4095 → cond a (p / 256) (cond b (p / 16) p) ≤ 4095
+    three true b p few = omega only (few)
+    three false true p few = omega only (few)
+    three false false p few = few
+
+pub vrc6_runs : (v : List ℕ) (channel until : ℕ) → until ≤ 4294967295 → chip_byte v (channel * 3 + 1) < 256
+    → Runs (vrc6_voice v channel) 0 until (vrc6_wave v channel) (vrc6_told v channel 0)
+vrc6_runs v channel until short small =
+    let at : ℕ = vrc6_at v channel in
+    let up : ℕ = vrc6_up v channel in
+    let every : ℕ = vrc6_period v channel + 1 in
+    let volume : ℕ = bit_and (chip_byte v (channel * 3)) 15 in
+    let width : bit_and (chip_byte v (channel * 3) / 16) 7 ≤ 7 = bit_and-le_right (chip_byte v (channel * 3) / 16) 7 in
+    let place : at ≤ 15 = bit_and-le_right (chip_byte v (12 + channel * 3) + up) 15 in
+    let inside : at < 16 = omega only (place) in
+    let now : (at + 0) % 16 ≡ at = omega only (inside) in
+    let few : 16 * every ≤ 1048576 = omega only (period_small v channel small) in
+    let some : 0 < every = omega in
+    let low : 0 < up = omega in
+    let within : up < 16 = omega only (width) in
+    let f : ℕ → ℕ = heard_by (vrc6_left v channel) every (ring at up 16 volume 0) in
+    let moves : Runs f 0 until (wave_from (vrc6_left v channel) every at up 16 volume 0) (ring at up 16 volume 0 0) =
+        subst
+            (λ (x : ℕ). Runs f 0 until (wave_from (vrc6_left v channel) every at up 16 volume 0)
+                (cond (ltb x up) volume 0))
+            (sym now)
+            (wave_runs (vrc6_left v channel) every at up 16 volume 0 until some low within inside few) in
+    choose (vrc6_still v channel) (vrc6_pulse v channel) moves
+  where
+    choose : (still : Bool) (now : ℕ)
+        → Runs
+            (heard_by (vrc6_left v channel) (vrc6_period v channel + 1)
+                (ring (vrc6_at v channel) (vrc6_up v channel) 16 (bit_and (chip_byte v (channel * 3)) 15) 0))
+            0 until
+            (wave_from (vrc6_left v channel) (vrc6_period v channel + 1) (vrc6_at v channel) (vrc6_up v channel) 16
+                (bit_and (chip_byte v (channel * 3)) 15) 0)
+            (ring (vrc6_at v channel) (vrc6_up v channel) 16 (bit_and (chip_byte v (channel * 3)) 15) 0 0)
+        → Runs
+            (heard_by (vrc6_left v channel) (vrc6_period v channel + 1)
+                (λ k. cond still now
+                    (ring (vrc6_at v channel) (vrc6_up v channel) 16 (bit_and (chip_byte v (channel * 3)) 15) 0 k)))
+            0 until
+            (cond still wave_flat
+                (wave_from (vrc6_left v channel) (vrc6_period v channel + 1) (vrc6_at v channel) (vrc6_up v channel) 16
+                    (bit_and (chip_byte v (channel * 3)) 15) 0))
+            (cond still now
+                (ring (vrc6_at v channel) (vrc6_up v channel) 16 (bit_and (chip_byte v (channel * 3)) 15) 0 0))
+    choose true now _ = flat_runs (λ _. now) until now short (λ _. refl)
+    choose false now moves = moves
+
+-- ============================================================================
+-- The sawtooth
+-- ============================================================================
+
+-- Its place and its level after cycle `i`. If the level stays, both do here.
+abbrev pub vrc6_saw_voice : List ℕ → ℕ → ℕ × ℕ
+vrc6_saw_voice v =
+    turning (vrc6_saw_still v) (saw_step (chip_byte v 6)) (vrc6_left v 2) (vrc6_period v 2 + 1)
+        (chip_byte v 18, chip_byte v 19)
+
+abbrev pub SawRuns : (f : ℕ → ℕ × ℕ) → (from until : ℕ) → Saw → Type 0
+SawRuns f from until s = Turning (saw_step s.rate) f from until s.next s.period (s.place, s.level)
+
+pub vrc6_saw_runs : (v : List ℕ) (until : ℕ) → until ≤ 4294967295 → chip_byte v 7 < 256
+    → SawRuns (vrc6_saw_voice v) 0 until (vrc6_saw v)
+vrc6_saw_runs v until short small =
+    turning_begins (vrc6_saw_still v) (saw_step (chip_byte v 6)) (vrc6_left v 2) (vrc6_period v 2 + 1) until
+        (chip_byte v 18, chip_byte v 19) short omega (omega only (period_small v 2 small))
+
+pub saw_runs_on : (f : ℕ → ℕ × ℕ) (from at until : ℕ) (s : Saw)
+    → from ≤ at → at ≤ s.next → at < until
+    → SawRuns f from until s
+    → SawRuns f at until (saw_past s at) × (at < (saw_past s at).next)
+saw_runs_on f from at until s later by short runs =
+    by_case (eqb s.next at)
+        (turning_on (saw_step s.rate) f from at until s.next s.period (s.place, s.level) later by short runs)
+  where
+    by_case : (b : Bool)
+        → Turning (saw_step s.rate) f at until (cond b (s.next + s.period) s.next) s.period
+                (cond b (saw_step s.rate (s.place, s.level)) (s.place, s.level))
+            × (at < cond b (s.next + s.period) s.next)
+        → SawRuns f at until (cond b (saw_stepped s) s) × (at < (cond b (saw_stepped s) s).next)
+    by_case true holds = holds
+    by_case false holds = holds
+
+pub saw_runs_as : (f : ℕ → ℕ × ℕ) (from from' until : ℕ) (s s' : Saw)
+    → from ≡ from' → s ≡ s' → SawRuns f from until s → SawRuns f from' until s'
+saw_runs_as f from from' until s s' here same runs =
+    subst (λ (x : ℕ). SawRuns f x until s') here (subst (λ (x : Saw). SawRuns f from until x) same runs)
+
+saw_quiet_step : (on rate : ℕ) → bit_and rate 63 ≡ 0 → (s : ℕ × ℕ) → s.1 ≡ 0 → (saw_turn on rate s).1 ≡ 0
+saw_quiet_step on rate none s low =
+    let sum : (s.1 + bit_and rate 63) % 256 ≡ 0 = omega only (none, low) in
+    four (eqb (bit_and on 128) 0) (leb 13 (bit_and s.0 15)) (eqb (bit_and (bit_and s.0 15) 1) 0)
+        (bit_and s.0 15 + 1) ((s.1 + bit_and rate 63) % 256) sum
+  where
+    four : (off over even : Bool) (place sum : ℕ) → sum ≡ 0
+        → (cond off s (cond over (0, 0) (cond even (place, s.1) (place, sum)))).1 ≡ 0
+    four true over even place sum is = low
+    four false true even place sum is = refl
+    four false false true place sum is = low
+    four false false false place sum is = is
+
+-- The level after `k` turns of the divider, unless all three are stopped.
+saw_told : (v : List ℕ) (k : ℕ) → vrc6_stopped v ≡ false
+    → (iterate (saw_turn (chip_byte v 8) (chip_byte v 6)) k (chip_byte v 18, chip_byte v 19)).1
+        ≡ (cond (vrc6_saw_still v) (chip_byte v 18, chip_byte v 19)
+            (iterate (saw_step (chip_byte v 6)) k (chip_byte v 18, chip_byte v 19))).1
+saw_told v k goes =
+    let on : ℕ = chip_byte v 8 in
+    let rate : ℕ = chip_byte v 6 in
+    let x : ℕ × ℕ = (chip_byte v 18, chip_byte v 19) in
+    let moved : ℕ × ℕ = iterate (saw_step rate) k x in
+    elim (either (vrc6_saw_still v)) [
+        inl still ↦
+            (elim (either (eqb (bit_and on 128) 0)) [
+                inl off ↦
+                    ap (λ (y : ℕ × ℕ). y.1) (iterate_fixed (saw_turn on rate) x (if_true x (saw_step rate x) off) k)
+                | inr runs ↦
+                    let none : bit_and rate 63 ≡ 0 = grind only (still, goes, runs) in
+                    let low : chip_byte v 19 ≡ 0 = grind only (still, goes, runs) in
+                    iterate_keeps (saw_turn on rate) (λ (y : ℕ × ℕ). y.1 ≡ 0) (saw_quiet_step on rate none) k x low
+                    ∙ sym low
+            ])
+            ∙ sym (ap (λ (y : ℕ × ℕ). y.1) (if_true x moved still))
+        | inr moves ↦
+            let runs : eqb (bit_and on 128) 0 ≡ false = grind only (moves) in
+            ap (λ (y : ℕ × ℕ). y.1)
+                (iterate_along (saw_turn on rate) (saw_step rate) (λ (y : ℕ × ℕ). y)
+                    (λ y. if_false y (saw_step rate y) runs) k x
+                ∙ sym (if_false x moved moves))
+    ]
+
+-- ============================================================================
+-- Of a cartridge
+-- ============================================================================
+
+abbrev pub vrc6_sum : (one two saw : ℕ) → Sound
+vrc6_sum one two saw = record { chip = SoundChip.Vrc6; level = one + two + saw / 8; second = 0; third = 0 }
+
+abbrev pub vrc6_voices : List ℕ → ℕ → Sound
+vrc6_voices v i = vrc6_sum (vrc6_voice v 0 i) (vrc6_voice v 1 i) (vrc6_saw_voice v i).1
+
+level_after : (i : ℕ) (v : List ℕ) → Bytes v → vrc6_ready v ≡ true
+    → vrc6_level (vrc6_clocks (suc i) v) ≡ vrc6_voice v 0 i + vrc6_voice v 1 i + (vrc6_saw_voice v i).1 / 8
+level_after i v bytes ready =
+    let first : chip_byte v 12 < 16 = grind only (ready) in
+    let second : chip_byte v 15 < 16 = grind only (ready) in
+    let long : 4116 ≤ length v = grind only (ready) in
+    let x : ℕ × ℕ = (chip_byte v 18, chip_byte v 19) in
+    let turn : ℕ × ℕ → ℕ × ℕ = saw_turn (chip_byte v 8) (chip_byte v 6) in
+    elim (either (vrc6_stopped v)) [
+        inl stands ↦
+            let still : eqb (bit_and (chip_byte v 9) 1) 0 ≡ false = grind only (stands) in
+            let one : (channel : ℕ) → vrc6_pulse v channel ≡ vrc6_voice v channel i = λ channel.
+                sym (ap (λ (b : Bool). cond (b || stays channel) (vrc6_pulse v channel) (turning channel)) stands) in
+            let saw : chip_byte v 19 ≡ (vrc6_saw_voice v i).1 =
+                sym (ap
+                    (λ (b : Bool). (cond (b || quiet) x (moved (turned_by (vrc6_left v 2) (vrc6_period v 2 + 1) i))).1)
+                    stands) in
+            ap vrc6_level (vrc6_clocks_stopped (suc i) v still)
+            ∙ (λ j. one 0 j + one 1 j + saw j / 8)
+        | inr goes ↦
+            let runs : eqb (bit_and (chip_byte v 9) 1) 0 ≡ true = grind only (goes) in
+            let one : (channel : ℕ) → chip_byte v (12 + channel * 3) < 16
+                    → vrc6_heard (chip_byte v (channel * 3)) (chip_byte v (channel * 3 + 2))
+                            (iterate (pulse_turn (chip_byte v (channel * 3 + 2))) (vrc6_turns v channel (suc i))
+                                (chip_byte v (12 + channel * 3)))
+                        ≡ vrc6_voice v channel i = λ channel small.
+                pulse_told v channel (vrc6_turns v channel (suc i)) goes small
+                ∙ ap (vrc6_told v channel) (turns_by (vrc6_left v channel) (vrc6_period v channel) i) in
+            let saw : (iterate turn (vrc6_turns v 2 (suc i)) x).1 ≡ (vrc6_saw_voice v i).1 =
+                saw_told v (vrc6_turns v 2 (suc i)) goes
+                ∙ ap (λ (k : ℕ). (cond (vrc6_saw_still v) x (moved k)).1)
+                    (turns_by (vrc6_left v 2) (vrc6_period v 2) i) in
+            vrc6_level_after (suc i) v long bytes runs
+            ∙ (λ j. one 0 first j + one 1 second j + saw j / 8)
+    ]
+  where
+    quiet : Bool
+    quiet = eqb (bit_and (chip_byte v 8) 128) 0 || (eqb (bit_and (chip_byte v 6) 63) 0 && eqb (chip_byte v 19) 0)
+
+    moved : ℕ → ℕ × ℕ
+    moved k = iterate (saw_step (chip_byte v 6)) k (chip_byte v 18, chip_byte v 19)
+
+    stays : (channel : ℕ) → Bool
+    stays channel =
+        eqb (bit_and (chip_byte v (channel * 3 + 2)) 128) 0
+        || (not (eqb (bit_and (chip_byte v (channel * 3)) 128) 0) || eqb (bit_and (chip_byte v (channel * 3)) 15) 0)
+
+    turning : (channel : ℕ) → ℕ
+    turning channel =
+        ring (vrc6_at v channel) (vrc6_up v channel) 16 (bit_and (chip_byte v (channel * 3)) 15) 0
+            (turned_by (vrc6_left v channel) (vrc6_period v channel + 1) i)
+
+chip_heard : (b : Ntbank) (n : ℕ) (v : List ℕ) → vrc6_kind b.kind ≡ true
+    → ntbank_sound b (ntbank_vram_clocks b n v)
+        ≡ record { chip = SoundChip.Vrc6; level = vrc6_level (vrc6_clocks n v); second = 0; third = 0 }
+chip_heard b n v on =
+    let put : List ℕ → Sound = λ u. record { chip = SoundChip.Vrc6; level = vrc6_level u; second = 0; third = 0 } in
+    elim b.kind as (λ (k : NtbankKind). vrc6_kind k ≡ true
+        → ntbank_sound (record b { kind = k }) (ntbank_vram_clocks (record b { kind = k }) n v)
+            ≡ put (vrc6_clocks n v)) [
+        NtbankKind.Vrc6a ↦ λ _. ap put (ntbank_vram_clocks_eq (record b { kind = NtbankKind.Vrc6a }) n v)
+        | NtbankKind.Vrc6b ↦ λ _. ap put (ntbank_vram_clocks_eq (record b { kind = NtbankKind.Vrc6b }) n v)
+        | _ ↦ λ h. cc only (h)
+    ] on
+
+chip_now : (b : Ntbank) (v : List ℕ) → vrc6_kind b.kind ≡ true
+    → ntbank_sound b v ≡ record { chip = SoundChip.Vrc6; level = vrc6_level v; second = 0; third = 0 }
+chip_now b v on =
+    elim b.kind as (λ (k : NtbankKind). vrc6_kind k ≡ true
+        → ntbank_sound (record b { kind = k }) v
+            ≡ record { chip = SoundChip.Vrc6; level = vrc6_level v; second = 0; third = 0 }) [
+        NtbankKind.Vrc6a ↦ λ _. refl
+        | NtbankKind.Vrc6b ↦ λ _. refl
+        | _ ↦ λ h. cc only (h)
+    ] on
+
+room_tells : (b : Bool) (n : ℕ) → 0 < n → n ≤ cond b 1073741824 0 → b ≡ true
+room_tells true n some within = refl
+room_tells false n some within = absurd (omega only (some, within))
+
+-- Theorem: the sound after cycle `i` is the three channels' together.
+pub vrc6_sounds : (c : Cart) (n i : ℕ) → Bytes c.vram → 0 < n → n ≤ vrc6_room c
+    → cart_sound (cart_sounded (suc i) c) ≡ vrc6_voices c.vram i
+vrc6_sounds c n i bytes some within =
+    elim c.board as (λ (b : Board). n ≤ vrc6_room (record c { board = b })
+        → cart_sound (cart_sounded (suc i) (record c { board = b })) ≡ vrc6_voices c.vram i) [
+        Board.Ntbank b ↦ λ room.
+            let both : (vrc6_kind b.kind && vrc6_ready c.vram) ≡ true =
+                room_tells (vrc6_kind b.kind && vrc6_ready c.vram) n some room in
+            chip_heard b (suc i) c.vram (grind only (both))
+            ∙ ap (λ (x : ℕ). record { chip = SoundChip.Vrc6; level = x; second = 0; third = 0 })
+                (level_after i c.vram bytes (grind only (both)))
+        | _ ↦ λ room. absurd (omega only (some, room))
+    ] within
+
+pub vrc6_sound_now : (c : Cart) (n : ℕ) → 0 < n → n ≤ vrc6_room c
+    → (chip_byte c.vram 12 < 16)
+        × (chip_byte c.vram 15 < 16)
+        × (cart_sound c ≡ vrc6_sum (vrc6_pulse c.vram 0) (vrc6_pulse c.vram 1) (chip_byte c.vram 19))
+vrc6_sound_now c n some within =
+    elim c.board as (λ (b : Board). n ≤ vrc6_room (record c { board = b })
+        → (chip_byte c.vram 12 < 16)
+            × (chip_byte c.vram 15 < 16)
+            × (cart_sound (record c { board = b })
+                ≡ vrc6_sum (vrc6_pulse c.vram 0) (vrc6_pulse c.vram 1) (chip_byte c.vram 19))) [
+        Board.Ntbank b ↦ λ room.
+            let both : (vrc6_kind b.kind && vrc6_ready c.vram) ≡ true =
+                room_tells (vrc6_kind b.kind && vrc6_ready c.vram) n some room in
+            (grind only (both), grind only (both), chip_now b c.vram (grind only (both)))
+        | _ ↦ λ room. absurd (omega only (some, room))
+    ] within

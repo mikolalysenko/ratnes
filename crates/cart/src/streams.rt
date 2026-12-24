@@ -8,7 +8,9 @@ ghost { from Prim.Native.Nat use min };
 
 use crate::board::mmc5::vram_byte;
 use crate::board::mmc5_sound::{FIRST, FRAME, FRAME_CYCLES, HALF, MMC5_VRAM, SECOND};
-use crate::board::sound::vram_word;
+use crate::board::ntbank::NtbankKind;
+use crate::board::ntbank_vrc6::{vrc6_period, vrc6_pulse, VRC6_VRAM};
+use crate::board::sound::{chip_byte, vram_word, CHIP};
 use crate::heard::{add, HeldSound};
 use crate::{Board, Cart};
 
@@ -147,4 +149,141 @@ fn mmc5_wave(vram: &[u8], at: usize) -> Wave
     let inner = if duty == 3 { 0 } else { volume };
     let outer = if duty == 3 { volume } else { 0 };
     wave(first, period, step, up, 8, inner, outer)
+}
+
+// ---- Konami VRC6. https://www.nesdev.org/wiki/VRC6_audio ----
+
+/// The sawtooth. Its next step is in cycle `next`, and then one comes every `period` cycles.
+#[derive(Clone, Copy)]
+struct Saw {
+    next: u32,
+    period: u32,
+    place: u8,
+    level: u8,
+    rate: u8,
+}
+
+/// Takes the sawtooth past its next step if that comes in cycle `at`.
+#[inline(always)]
+fn saw_past(s: &mut Saw, at: u32)
+    requires room { s.old.next ≡ at → s.old.next + s.old.period < 2 ^ 32 }
+    ensures sem { s.new ≡ specs.saw_past s.old at }
+{
+    if s.next != at {
+        return;
+    }
+    let place = s.place & 0x0F;
+    if place >= 13 {
+        s.place = 0;
+        s.level = 0;
+    } else {
+        if (place & 0x01) != 0 {
+            s.level = s.level.wrapping_add(s.rate & 0x3F);
+        }
+        s.place = place + 1;
+    }
+    s.next += s.period;
+}
+
+fn is_vrc6(kind: NtbankKind) -> bool
+    ensures sem { result ≡ specs.vrc6_kind kind }
+{
+    match kind {
+        NtbankKind::Vrc6a | NtbankKind::Vrc6b => true,
+        _ => false,
+    }
+}
+
+/// So many cycles can be told at once: enough, but none for another board, nor for a state that no program brings
+/// the chip to.
+pub fn vrc6_room(cart: &Cart) -> u32
+    ensures sem { result ≡ specs.vrc6_room cart.now }
+{
+    match &cart.board {
+        Board::Ntbank(b) => {
+            if !is_vrc6(b.kind) {
+                return 0;
+            }
+        }
+        _ => return 0,
+    }
+    if cart.vram.len() < VRC6_VRAM || chip_byte(&cart.vram, 12) >= 16 || chip_byte(&cart.vram, 15) >= 16 {
+        return 0;
+    }
+    0x4000_0000
+}
+
+/// What a VRC6 puts out in the next `cycles`.
+pub fn vrc6(cart: &Cart, cycles: u32, out: &mut Vec<HeldSound>)
+    requires some { 0 < cycles }
+    requires calm { cycles ≤ specs.vrc6_room cart.now }
+    ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.sounds_each cycles cart.now }
+{
+    let mut sound = cart.sound();
+    let mut one = vrc6_pulse(&cart.vram, 0);
+    let mut two = vrc6_pulse(&cart.vram, 1);
+    let mut first = vrc6_wave(&cart.vram, 0);
+    let mut second = vrc6_wave(&cart.vram, 1);
+    let mut saw = vrc6_saw(&cart.vram);
+    let mut from: u32 = 0;
+    let mut at = least(least(first.next, second.next), saw.next);
+    while at < cycles {
+        if at > from {
+            add(out, sound, at - from);
+            from = at;
+        }
+        one = past(&mut first, at, one);
+        two = past(&mut second, at, two);
+        saw_past(&mut saw, at);
+        sound.level = one + two + (saw.level >> 3) as u16;
+        at = least(least(first.next, second.next), saw.next);
+    }
+    add(out, sound, cycles - from);
+}
+
+/// Bit 0 of $9003 stops all three.
+fn vrc6_stopped(vram: &[u8]) -> bool
+    ensures sem { result ≡ specs.vrc6_stopped vram.now }
+{
+    (chip_byte(vram, 9) & 0x01) != 0
+}
+
+fn vrc6_left(vram: &[u8], channel: usize) -> u32
+    requires inside { channel < 3 }
+    ensures small { result < 65536 }
+    ensures sem { result ≡ specs.vrc6_left vram.now channel }
+{
+    vram_word(vram, CHIP + 10 + channel * 3) as u32
+}
+
+/// Of a pulse's sixteen steps the last ones are high.
+fn vrc6_wave(vram: &[u8], channel: usize) -> Wave
+    requires inside { channel < 2 }
+    ensures sem { result ≡ specs.vrc6_wave vram.now channel }
+{
+    let duty = chip_byte(vram, channel * 3);
+    let volume = (duty & 0x0F) as u16;
+    let on = (chip_byte(vram, channel * 3 + 2) & 0x80) != 0;
+    if vrc6_stopped(vram) || !on || (duty & 0x80) != 0 || volume == 0 {
+        return flat();
+    }
+    let up = ((duty >> 4) & 0x07) as u32 + 1;
+    let at = (chip_byte(vram, 12 + channel * 3) as u32 + up) & 0x0F;
+    wave(vrc6_left(vram, channel), vrc6_period(vram, channel) as u32 + 1, at, up, 16, volume, 0)
+}
+
+fn vrc6_saw(vram: &[u8]) -> Saw
+    ensures sem { result ≡ specs.vrc6_saw vram.now }
+{
+    let level = chip_byte(vram, 19);
+    let rate = chip_byte(vram, 6);
+    let on = (chip_byte(vram, 8) & 0x80) != 0;
+    let still = vrc6_stopped(vram) || !on || ((rate & 0x3F) == 0 && level == 0);
+    Saw {
+        next: if still { 0xFFFF_FFFF } else { vrc6_left(vram, 2) },
+        period: vrc6_period(vram, 2) as u32 + 1,
+        place: chip_byte(vram, 18),
+        level,
+        rate,
+    }
 }
