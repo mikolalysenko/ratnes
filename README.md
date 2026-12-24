@@ -53,7 +53,7 @@ Every test-ROM verdict is recorded under [`tests/expected/`](tests/expected) and
 | **`nestest`** | **8,991 / 8,991** | Official and unofficial opcodes, flags, and exact cycle counts |
 | **TASVideos NESAccuracyTests** | **156 / 156** (`100.0%` of 156 judged) | `0` failures, `0` unsupported mappers, `0` unjudged ([docs/comparison.md](docs/comparison.md)) |
 | **`nes-test-roms`** | **201 / 201** judged + **5 / 5** audio | `114` blargg · `72` onscreen · `15` picture · `5` audio (`0` failures, `0` unsupported; [docs/test-roms.md](docs/test-roms.md)) |
-| **External hardware suites** | **95 / 95** judged | Expansion audio, submappers, VRC2/4/6/7, MMC1A, MMC3B reload, MMC5, N163, `INC $2007` across all 4 clock phases ([suites.txt](tests/expected/suites.txt), [suites_audio.txt](tests/expected/suites_audio.txt)) |
+| **External hardware suites** | **100 / 100** judged | Expansion audio, submappers, VRC2/4/6/7, MMC1A, MMC3B reload, MMC5, N163, `INC $2007` across all 4 clock phases ([suites.txt](tests/expected/suites.txt), [suites_audio.txt](tests/expected/suites_audio.txt)) |
 | **Netlist clock-edge suite** | **201 / 201** × 4 phases | 2A03/2C02 switch-level register & OAM timing programs ([test_clock_edges.py](tests/test_clock_edges.py), [test_ppu_eval_stop.py](tests/test_ppu_eval_stop.py)) |
 | **`holy-mapperel` + `saxtest` + `full_nes_palette`** | **40 / 40** + **1 / 1** + **1 / 1** | Plus `6` Tengen RAMBO-1 ROMs; `49` board modules cover `607` mapper numbers (`472` documented, `135` experimental; [docs/boards.md](docs/boards.md)) |
 
