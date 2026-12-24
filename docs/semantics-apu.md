@@ -4,6 +4,22 @@ The base functional specification, CPU-observability non-interference proof, and
 codec proofs for `crates/apu` are documented in [semantics.md](semantics.md). This page
 records the PAL and Dendy clone additions (`region2`, issue #28).
 
+## Many cycles at once (`apu::many`)
+
+[crates/apu/src/many.rt](../crates/apu/src/many.rt) runs the chip for a whole stretch of CPU
+cycles without going through them one at a time. `Apu::clock` stays the reference:
+
+- `many::advance(apu, n)` ensures `apu.new ≡ specs.apu_clocks n apu.old`, which is `apu_clock`
+  repeated `n` times. It holds for every state and every `n`, with no condition on either.
+- `many::quiet(apu)` gives a number of cycles in which the interrupt line, the DMC's request for a
+  byte and its sample buffer are proved to stay as they are (`specs.Quiet`). A caller that lets the
+  CPU run ahead needs exactly that.
+
+The laws that other crates may import are in
+[crates/apu/specs/Many.antt](../crates/apu/specs/Many.antt): how stretches add up
+(`apu_clocks-add`), when the interrupt line rises (`irq-steady`, `irq-rises`) and when the DMC asks
+for a byte (`request-steady`, `request-comes`). Nothing in the emulator calls `many` yet.
+
 ## Dendy / clone CPU pulse duty swap (`Apu::swapped_duty`)
 
 - **Wiki sources:**
