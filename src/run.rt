@@ -182,8 +182,7 @@ struct RunState {
     coverage: Option<crate::coverage::Coverage>,
     tracker: crate::events::SplitTracker,
     intervals: Vec<crate::events::IntervalSpec>,
-    paddle: Option<crate::vaus::Paddle>,
-    cabinet: Option<crate::vs::Cabinet>,
+    beside: crate::stretch::Beside,
     disks: crate::fds::Changes,
 }
 
@@ -793,13 +792,13 @@ fn png_bytes(nes: &Nes, out: &Output, state: &RunState, options: &Options) -> Op
     let phase = match options.ntsc {
         Some(ref text) => ntsc_phase(text),
         None => {
-            return match state.cabinet {
+            return match state.beside.cabinet {
                 Some(ref cabinet) => Some(cabinet.picture(&out.video.pixels)),
                 None => Some(crate::png::encode(&out.video.pixels, nes.region)),
             };
         }
     };
-    if state.cabinet.is_some() {
+    if state.beside.cabinet.is_some() {
         crate::say("ratnes: --ntsc is not for the Vs. System, whose PPU makes no composite signal\n");
         return None;
     }
@@ -1033,16 +1032,6 @@ fn frame_for(loaded: Option<&Movie>, index: u64) -> Frame {
     }
 }
 
-fn max_frame_cycles(region: Region) -> u64 {
-    // Upper bound on CPU cycles between two vertical blank starts.
-    // NTSC has 262 scanlines x 341 dots; PAL/Dendy have 312 x 341 dots.
-    // 313 scanlines plus the maximum alignment byte (255 master clocks) safely
-    // covers every region and power-on phase.
-    // https://www.nesdev.org/wiki/PPU_frame_timing
-    let t = nes::clock::timing(region);
-    (313u64 * 341 * t.ppu_div + 255) / t.cpu_div + 2
-}
-
 fn should_stop(
     state: &RunState,
     options: &Options,
@@ -1184,11 +1173,13 @@ fn new_run_state(
         coverage: if options.coverage.is_some() { Some(crate::coverage::Coverage::new()) } else { None },
         tracker: crate::events::SplitTracker::new(split_specs),
         intervals,
-        paddle: match options.vaus {
-            Some(ref text) => crate::vaus::parse(text),
-            None => None,
+        beside: crate::stretch::Beside {
+            paddle: match options.vaus {
+                Some(ref text) => crate::vaus::parse(text),
+                None => None,
+            },
+            cabinet: crate::vs::cabinet(image, nes.cart.rom.header.nes2, &options.panel),
         },
-        cabinet: crate::vs::cabinet(image, nes.cart.rom.header.nes2, &options.panel),
         disks: match options.disk {
             Some(ref text) => crate::fds::Changes::parse(text).unwrap_or(crate::fds::Changes::none()),
             None => crate::fds::Changes::none(),
@@ -1200,67 +1191,42 @@ fn new_run_state(
 fn frame_commands(nes: &mut Nes, state: &mut RunState, bits: u8) {
     state.disks.apply(nes, state.completed_frames);
     state.disks.command(nes, bits);
-    if let Some(ref mut cabinet) = state.cabinet {
+    if let Some(ref mut cabinet) = state.beside.cabinet {
         cabinet.command(bits);
     }
 }
 
-/// One cycle of the console, with an arcade's panel or the Arkanoid controller if there is one.
-fn clock_console(nes: &mut Nes, out: &mut Output, state: &mut RunState, input: Input) {
-    if let Some(ref mut cabinet) = state.cabinet {
-        cabinet.cycle(nes, input, state.completed_frames, out);
-    } else if let Some(ref mut paddle) = state.paddle {
-        paddle.cycle(nes, input, state.completed_frames, out);
-    } else {
-        nes::vt::cycle(nes, input, out);
+/// Whether nobody wants to see every cycle.
+fn can_stretch(state: &RunState, options: &Options) -> bool {
+    !options.trace && state.entry.is_none() && state.coverage.is_none() && !state.tracker.needs_cycle_fetch()
+}
+
+/// Cycles to the next event of a movie, or to the end of the run.
+fn stretch_bound(events: &[CycleEvent], event_idx: usize, total: u64, options: &Options, stop_after: Option<u64>) -> u64 {
+    let mut end = u64::MAX;
+    if event_idx < events.len() && events[event_idx].cycle > total {
+        end = events[event_idx].cycle;
     }
+    if options.cycles != 0 && options.cycles < end {
+        end = options.cycles;
+    }
+    if let Some(limit) = stop_after {
+        if limit < end {
+            end = limit;
+        }
+    }
+    end - total
 }
 
-fn can_use_fast_path(
-    events: &[CycleEvent],
-    event_idx: usize,
-    total_cycles: u64,
-    frame_cycle_bound: u64,
-    pure_event_movie: bool,
-    state: &RunState,
-    options: &Options,
-) -> bool {
-    let next_event_far = event_idx >= events.len()
-        || (events[event_idx].cycle > total_cycles
-            && events[event_idx].cycle - total_cycles > frame_cycle_bound);
-    next_event_far
-        && options.cycles == 0
-        && !options.trace
-        && state.entry.is_none()
-        && state.coverage.is_none()
-        && state.paddle.is_none()
-        && state.cabinet.is_none()
-        && !state.tracker.needs_cycle_fetch()
-        && !pure_event_movie
-}
-
-fn step_fast_frame(
-    nes: &mut Nes,
-    out: &mut Output,
-    state: &mut RunState,
-    active_input: Input,
-    frame_power: bool,
-    frame_start_master: u64,
-    frame_start_lag: u64,
-    cur_frame: Frame,
-    options: &Options,
-) -> bool {
-    state.tracker.on_cycle_input(active_input.pads, active_input.reset, frame_power);
+/// Runs to the end of the frame, or for `cycles`.
+fn step_many(nes: &mut Nes, out: &mut Output, state: &mut RunState, input: Input, cycles: u64) {
     let cycles_before = nes.counters.cycles;
     let master_before = nes.counters.master;
-    if let Some(ref mut r) = state.resampler {
-        crate::cartsound::run_frame(nes, &mut state.fast, active_input, out, r);
-    } else {
-        crate::vt::run_frame(nes, &mut state.fast, active_input, out, true);
-    }
+    let frame = state.completed_frames;
+    state.beside.run(nes, &mut state.fast, input, frame, cycles, out, &mut state.resampler);
+    state.held_at_fetch = false;
     state.total_cycles += nes.counters.cycles.wrapping_sub(cycles_before);
     state.total_master += nes.counters.master.wrapping_sub(master_before);
-    finish_frame(nes, out, state, frame_start_master, frame_start_lag, cur_frame, false, options)
 }
 
 fn run_normal(
@@ -1296,7 +1262,6 @@ fn run_normal(
     } else {
         None
     };
-    let frame_cycle_bound = max_frame_cycles(nes.region);
     let mut event_idx: usize = 0;
     let mut cur_frame = frame_for(loaded_movie, 0);
     let mut active_input = Input::none();
@@ -1330,15 +1295,6 @@ fn run_normal(
             frame_start_master = state.total_master;
             frame_start_lag = state.lag_frames;
             in_frame = true;
-            if can_use_fast_path(events, event_idx, state.total_cycles, frame_cycle_bound, pure_event_movie, &state, options) {
-                if !step_fast_frame(nes, out, &mut state, active_input, pending_power, frame_start_master, frame_start_lag, cur_frame, options) {
-                    return ExitCode::FAILURE;
-                }
-                pending_power = false;
-                cur_frame = frame_for(loaded_movie, state.completed_frames);
-                in_frame = false;
-                continue;
-            }
         }
         if !apply_cycle_events(events, &mut event_idx, &mut active_input, &mut pending_power, nes, out, image, power_on, region, overrides, &mut state, options) {
             return ExitCode::FAILURE;
@@ -1346,7 +1302,10 @@ fn run_normal(
         let prev_frame = nes.frames();
         state.tracker.on_cycle_input(active_input.pads, active_input.reset, pending_power);
         pending_power = false;
-        if !step_one_cycle(nes, out, &mut state, active_input, options) {
+        if can_stretch(&state, options) {
+            let cycles = stretch_bound(events, event_idx, state.total_cycles, options, stop_after_cycle);
+            step_many(nes, out, &mut state, active_input, cycles);
+        } else if !step_one_cycle(nes, out, &mut state, active_input, options) {
             return ExitCode::FAILURE;
         }
         if nes.frames() != prev_frame {
@@ -1395,7 +1354,7 @@ fn step_one_cycle(
         Some(ref mut cov) => Some(cov.before_cycle(nes, input.reset)),
         None => None,
     };
-    clock_console(nes, out, state, input);
+    state.beside.cycle(nes, input, state.completed_frames, out);
     if let Some(ref mut cov) = state.coverage {
         if let Some(ref snap) = before {
             cov.after_cycle(nes, snap);
