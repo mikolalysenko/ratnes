@@ -471,6 +471,24 @@ def split_rows(rom, line, cycle, alignment):
             for rows in pictures]
 
 
+def check_split_scroll_delay(rom):
+    """Writes $2006 at the end of a line after a random number of cycles, and moves the split by a row of tiles
+    every four frames. If the copy meets the PPU's own step of `v` in dot 256, both get the bits that are set
+    in both: a value from $0120 to $01FF leads to $0100, one from $0200 to $02FF to $0000. The author listed that
+    from a video of a Famicom AV: https://forums.nesdev.org/viewtopic.php?p=230336#p230336
+    The pictures are the first with a fault for six of the values; the split of picture 89 goes to $0100."""
+    problems = []
+    for alignment in range(4):
+        rows = {frame: [[tuple(p) for p in row[:48]] for row in show(rom, frame, alignment=alignment).rows]
+                for frame in (75, 89, 137, 215, 287, 329, 393)}
+        first, ninth = rows[89][10:50], rows[89][74:114]
+        for frame, value, want in ((75, 0x0180, ninth), (137, 0x0280, first), (215, 0x0260, first),
+                                   (287, 0x01E0, ninth), (329, 0x0340, ninth), (393, 0x0200, first)):
+            if rows[frame][74:114] != want:
+                problems.append("position %d, picture %d: $%04X" % (alignment, frame, value))
+    return problems
+
+
 def check_split_scroll(rom):
     """Fiskbit's console: the part below the split jitters at 40,39 after 73 of 90 resets, and at 3F,38
     instead in "another PPU alignment", never at 41,3A. At 3F,10 the split's own line jitters by a tile, at
@@ -603,6 +621,7 @@ CHECKS = {
     FORUM + "ppu_2100_glitch/ppu_2100_glitch.nes": check_scroll_race,
     FORUM + "ppu_2406_glitch/ppu_2406_glitch.nes": check_scroll_race,
     FORUM + "oamtest3/oam3.nes": check_oam3,
+    FORUM + "split_scroll_test/split_scroll_test/split_scroll_delay.nes": check_split_scroll_delay,
     FORUM + "split_scroll_test_v2/split_scroll_test_v2/split_scroll_test_v2.nes": check_split_scroll,
 }
 CHECKS.update({APU + "test_%d.nes" % n: (lambda rom, n=n: check_apu_2(rom, n)) for n in range(1, 12)})
