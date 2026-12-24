@@ -8,6 +8,7 @@ use ppu::background::{at_addr, nt_addr};
 use ppu::palette;
 use ppu::sprites;
 use ppu::timing;
+use core::simd::prelude::*;
 use crate::clocks;
 use crate::clocks::Clocks;
 use crate::pages::{Pages, ELSEWHERE, OTHER, OWN};
@@ -127,15 +128,42 @@ pub fn pass(ppu: &Ppu, cart: &mut Cart, pages: &Pages, v: u16, count: u16) {
     if !pages.latched {
         return;
     }
+    // They are all in one line of their tiles, so only the last one counts.
     let table: u16 = if ppu.ctrl_out & 0x10 != 0 { 0x1000 } else { 0 };
-    let mut k: u16 = 0;
-    while k < count {
-        let tile = name(ppu, cart, pages, nt_addr(right(v, k)));
-        if tile == 0xFD || tile == 0xFE {
-            cart::pages::after_read(cart, table | ((tile as u16) << 4) | ((v >> 12) & 7) | 8);
-        }
-        k += 1;
+    let here = 32 - (v & 0x1F);
+    let first = if count < here { count } else { here };
+    let mut tile = if count > here { last_switch(ppu, cart, pages, right(v, here), count - here) } else { 0 };
+    if tile == 0 {
+        tile = last_switch(ppu, cart, pages, v, first);
     }
+    if tile != 0 {
+        cart::pages::after_read(cart, table | ((tile as u16) << 4) | ((v >> 12) & 7) | 8);
+    }
+}
+
+/// The last tile $FD or $FE of `count` from `v` on, all in one nametable, or 0.
+fn last_switch(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16, count: u16) -> u8 {
+    let page = pages.names[((v >> 10) & 3) as usize];
+    let mut k = count as usize;
+    if page & ELSEWHERE != 0 {
+        while k > 0 {
+            k -= 1;
+            let tile = name(ppu, cart, pages, nt_addr(v) + k as u16);
+            if tile == 0xFD || tile == 0xFE {
+                return tile;
+            }
+        }
+        return 0;
+    }
+    let from = (page as usize + (v & 0x3FF) as usize) & 0x7FF;
+    let row = &ppu.ciram[from..from + k];
+    while k > 0 {
+        k -= 1;
+        if row[k] == 0xFD || row[k] == 0xFE {
+            return row[k];
+        }
+    }
+    0
 }
 
 /// `v` after `k` steps to the right.
@@ -241,33 +269,43 @@ pub struct Found {
     zero: bool,
 }
 
+/// Which of the eight sprites from byte `from` of OAM on are on the line `row`:
+/// bit `4 * i` for sprite `i`.
+#[inline(always)]
+fn inside(oam: &[u8; 256], from: usize, row: u8, tall: u8) -> u64 {
+    let ys = u8x32::from_slice(&oam[from..from + 32]);
+    let row = u8x32::splat(row);
+    let on = ys.simd_le(row) & (row - ys).simd_lt(u8x32::splat(tall));
+    on.to_bitmask() & 0x1111_1111
+}
+
 /// Fills the second sprite memory for the next line. Gives a count of eight
 /// or more, and no promise about the memory, when there are that many.
 pub fn evaluate(ppu: &mut Ppu) -> Found {
-    let row = ppu.scanline as i32;
-    let tall = height(ppu.ctrl_out);
     let mut found = Found { count: 0, last_in: false, zero: false };
     let mut next = [0xFFu8; 32];
-    let mut n: usize = 0;
-    while n < 64 {
-        let y = ppu.oam[n * 4];
-        let diff = row - y as i32;
-        let inside = diff >= 0 && diff < tall;
-        if inside {
+    let row = ppu.scanline as u8;
+    let tall = height(ppu.ctrl_out) as u8;
+    let mut k: usize = 0;
+    while k < 8 {
+        let mut here = inside(&ppu.oam, k * 32, row, tall);
+        while here != 0 {
+            let at = k * 32 + here.trailing_zeros() as usize;
             if found.count >= 7 {
                 found.count = 8;
                 return found;
             }
             let to = found.count * 4;
-            next[to] = y;
-            next[to + 1] = ppu.oam[n * 4 + 1];
-            next[to + 2] = ppu.oam[n * 4 + 2] & 0xE3;
-            next[to + 3] = ppu.oam[n * 4 + 3];
+            next[to] = ppu.oam[at];
+            next[to + 1] = ppu.oam[at + 1];
+            next[to + 2] = ppu.oam[at + 2] & 0xE3;
+            next[to + 3] = ppu.oam[at + 3];
             found.count += 1;
-            if n == 0 { found.zero = true; }
+            found.zero = found.zero || at == 0;
+            found.last_in = at == 252;
+            here &= here - 1;
         }
-        found.last_in = inside;
-        n += 1;
+        k += 1;
     }
     if !found.last_in {
         next[found.count * 4] = ppu.oam[252];
