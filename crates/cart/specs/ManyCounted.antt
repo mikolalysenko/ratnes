@@ -1,0 +1,1124 @@
+-- The boards of `Counted` with a counter of CPU cycles, in many clocks at once. `board/counted.rt` lists the
+-- sources, and `board/counted_write.rt` has the counters.
+--
+-- `counted_own` is one clock of the counter. The MMC3 that some of the boards have beside it has a clock of its
+-- own, which has nothing to do with this one: `ManyInner.antt`.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.cart.specs.Boards use mmc3_cpu_clock, mmc3_irq
+from Rattle.cart.specs.Counted use
+    counted_cpu_clock, counted_cpu_read, counted_has, counted_irq, counted_noise, counted_ppu_addr, counted_prg_page,
+    counted_read_low, counted_read_rom, counted_read_scratch, counted_reg, counted_step_104, counted_step_91,
+    counted_step_cony, counted_step_down, counted_step_up, counted_weak
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_agree, iterate_along, iterate_fixed, iterate_is, iterate_later,
+    iterate_none, iterate_rests, iterate_same, iterate_same_while, iterate_step, iterate_upto
+from Rattle.cart.specs.ManyCounters use mmc3_clocks, mmc3_clocks_irq, quiet_forever
+from Rattle.cart.types use
+    board-counted-Counted as Counted,
+    board-counted-CountedKind as CountedKind,
+    board-mmc3-Mmc3 as Mmc3
+from RattleGenerated.Prelude use
+    Bool, List, Option, Some, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌||◌
+from native.Bits use bit_and-two-pow, bit_and-two-pow-sub-one, test_bit_def
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Which boards count cycles, and how
+-- ============================================================================
+
+-- Cony's chip on 83 and 264 counts cycles or the picture chip's address line 12.
+abbrev pub counts_cony : Counted → Bool
+counts_cony b =
+    let cycles = eqb (counted_reg b 6) 0 in
+    elim b.kind [ CountedKind.M83 ↦ cycles | CountedKind.M264 ↦ cycles | _ ↦ false ]
+
+abbrev pub counts_91 : Counted → Bool
+counts_91 b = elim b.kind [ CountedKind.M91 ↦ eqb (counted_reg b 15) 1 | _ ↦ false ]
+
+abbrev pub counts_down : Counted → Bool
+counts_down b =
+    let free = not (counted_has b 8 2) in
+    elim b.kind [ CountedKind.M359 ↦ free | CountedKind.M540 ↦ free | _ ↦ false ]
+
+abbrev pub counts_104 : Counted → Bool
+counts_104 b = elim b.kind [ CountedKind.M104 ↦ true | _ ↦ false ]
+
+abbrev pub counts_168 : Counted → Bool
+counts_168 b = elim b.kind [ CountedKind.M168 ↦ eqb (counted_reg b 2) 0 | _ ↦ false ]
+
+abbrev pub counts_526 : Counted → Bool
+counts_526 b = elim b.kind [ CountedKind.M526 ↦ true | _ ↦ false ]
+
+abbrev pub counts_328 : Counted → Bool
+counts_328 b = elim b.kind [ CountedKind.M328 ↦ true | _ ↦ false ]
+
+abbrev pub counted_own : Counted → Counted
+counted_own b =
+    let cony = cond (eqb (counted_reg b 6) 0) (counted_step_cony b) b in
+    let down = cond (not (counted_has b 8 2)) (counted_step_down b) b in
+    elim b.kind [
+        CountedKind.M83 ↦ cony
+        | CountedKind.M264 ↦ cony
+        | CountedKind.M91 ↦ cond (eqb (counted_reg b 15) 1) (counted_step_91 b) b
+        | CountedKind.M168 ↦ cond (eqb (counted_reg b 2) 0) (counted_step_up b 4095) b
+        | CountedKind.M359 ↦ down
+        | CountedKind.M540 ↦ down
+        | CountedKind.M526 ↦ counted_step_up b 8191
+        | CountedKind.M104 ↦ counted_step_104 b
+        | CountedKind.M328 ↦ counted_step_up b 65535
+        | _ ↦ b
+    ]
+
+abbrev pub counted_inner : (f : Mmc3 → Mmc3) → Counted → Counted
+counted_inner f b = record b { mmc3 = f b.mmc3 }
+
+pub counted_clock_is : (b : Counted) → counted_cpu_clock b ≡ counted_inner mmc3_cpu_clock (counted_own b)
+counted_clock_is b =
+    elim b.kind as (λ (kind : CountedKind).
+        counted_cpu_clock (record b { kind = kind })
+            ≡ counted_inner mmc3_cpu_clock (counted_own (record b { kind = kind }))) [
+        CountedKind.M83 ↦ grind_qf
+        | _ ↦ grind_qf
+    ]
+
+-- The counter doesn't look at the MMC3.
+pub counted_own_inner : (f : Mmc3 → Mmc3) (b : Counted)
+    → counted_own (counted_inner f b) ≡ counted_inner f (counted_own b)
+counted_own_inner f b =
+    elim b.kind as (λ (kind : CountedKind).
+        counted_own (counted_inner f (record b { kind = kind }))
+            ≡ counted_inner f (counted_own (record b { kind = kind }))) [
+        CountedKind.M83 ↦ grind_qf
+        | _ ↦ grind_qf
+    ]
+
+-- What counts the address line doesn't count cycles.
+pub counted_own_addressed : (b : Counted) (addr : ℕ)
+    → counted_ppu_addr (counted_own b) addr ≡ counted_own (counted_ppu_addr b addr)
+counted_own_addressed b addr =
+    elim b.kind as (λ (kind : CountedKind).
+        counted_ppu_addr (counted_own (record b { kind = kind })) addr
+            ≡ counted_own (counted_ppu_addr (record b { kind = kind }) addr)) [
+        CountedKind.M83 ↦ grind_qf
+        | _ ↦ grind_qf
+    ]
+
+-- ============================================================================
+-- What the clock leaves alone
+-- ============================================================================
+
+abbrev pub counted_rest : Counted → Counted
+counted_rest b = record b { count = 0; step = 0; on = false; line = false }
+
+own_rest : (b : Counted) → counted_rest (counted_own b) ≡ counted_rest b
+own_rest b =
+    elim b.kind as (λ (kind : CountedKind).
+        counted_rest (counted_own (record b { kind = kind })) ≡ counted_rest (record b { kind = kind })) [
+        CountedKind.M83 ↦ grind_qf
+        | _ ↦ grind_qf
+    ]
+
+pub counted_clocks : (n : ℕ) → Counted → Counted
+counted_clocks n b = iterate counted_own n b
+
+pub counted_clocks_is : (n : ℕ) (b : Counted) → counted_clocks n b ≡ iterate counted_own n b
+unfolding counted_clocks
+counted_clocks_is n b = refl
+
+pub counted_clocks_none : (b : Counted) → counted_clocks 0 b ≡ b
+unfolding counted_clocks
+counted_clocks_none b = iterate_none counted_own b
+
+pub rest_counted : (n : ℕ) (b : Counted) → counted_rest (counted_clocks n b) ≡ counted_rest b
+unfolding counted_clocks
+rest_counted n b = iterate_same counted_own counted_rest own_rest n b
+
+pub counted_clocks_inner : (n : ℕ) (f : Mmc3 → Mmc3) (b : Counted)
+    → counted_clocks n (counted_inner f b) ≡ counted_inner f (counted_clocks n b)
+unfolding counted_clocks
+counted_clocks_inner n f b =
+    sym (iterate_along counted_own counted_own (counted_inner f) (λ x. sym (counted_own_inner f x)) n b)
+
+-- A board on which `test` holds has the clock `step`, now and later, if the test is about nothing that counts.
+runs_as : (step : Counted → Counted) (test : Counted → Bool)
+    → ((x : Counted) → test (counted_rest x) ≡ test x)
+    → ((x : Counted) → test x ≡ true → counted_own x ≡ step x)
+    → (n : ℕ) (b : Counted) → test b ≡ true → counted_clocks n b ≡ iterate step n b
+unfolding counted_clocks
+runs_as step test blind same n b holds =
+    let kept : (x : Counted) → test (counted_own x) ≡ test x = λ x.
+        sym (blind (counted_own x)) ∙ ap test (own_rest x) ∙ blind x in
+    iterate_agree counted_own step (λ x. test x ≡ true) (λ x h. kept x ∙ h) same n b holds
+
+pub counted_clocks_still : (n : ℕ) (b : Counted)
+    → counts_cony b ≡ false → counts_91 b ≡ false → counts_down b ≡ false → counts_104 b ≡ false
+    → counts_168 b ≡ false → counts_526 b ≡ false → counts_328 b ≡ false
+    → counted_clocks n b ≡ b
+unfolding counted_clocks
+counted_clocks_still n b h1 h2 h3 h4 h5 h6 h7 =
+    let still : counted_own b ≡ b =
+        elim b.kind as (λ (kind : CountedKind).
+            counts_cony (record b { kind = kind }) ≡ false → counts_91 (record b { kind = kind }) ≡ false
+            → counts_down (record b { kind = kind }) ≡ false → counts_104 (record b { kind = kind }) ≡ false
+            → counts_168 (record b { kind = kind }) ≡ false → counts_526 (record b { kind = kind }) ≡ false
+            → counts_328 (record b { kind = kind }) ≡ false
+            → counted_own (record b { kind = kind }) ≡ record b { kind = kind }) [
+            CountedKind.M83 ↦ λ a _ _ _ _ _ _. if_false _ _ a
+            | CountedKind.M264 ↦ λ a _ _ _ _ _ _. if_false _ _ a
+            | CountedKind.M91 ↦ λ _ a _ _ _ _ _. if_false _ _ a
+            | CountedKind.M359 ↦ λ _ _ a _ _ _ _. if_false _ _ a
+            | CountedKind.M540 ↦ λ _ _ a _ _ _ _. if_false _ _ a
+            | CountedKind.M104 ↦ λ _ _ _ a _ _ _. cc only (a)
+            | CountedKind.M168 ↦ λ _ _ _ _ a _ _. if_false _ _ a
+            | CountedKind.M526 ↦ λ _ _ _ _ _ a _. cc only (a)
+            | CountedKind.M328 ↦ λ _ _ _ _ _ _ a. cc only (a)
+            | _ ↦ λ _ _ _ _ _ _ _. refl
+        ] h1 h2 h3 h4 h5 h6 h7 in
+    iterate_fixed counted_own b still n
+
+-- ============================================================================
+-- Mappers 168, 526 and 328: a binary counter
+-- ============================================================================
+
+abbrev up_by : Counted → (m n : ℕ) → Counted
+up_by b m n = record b { count = (b.count + n) % m }
+
+-- With a mask that leaves the count modulo `m`.
+goes_up : (mask m : ℕ)
+    → ((x : ℕ) → bit_and (x % 65536) mask ≡ x % m)
+    → ((x : ℕ) → (x % m + 1) % m ≡ (x + 1) % m)
+    → (n : ℕ) (b : Counted) → 0 < n → up_by b m n ≡ iterate (λ (x : Counted). counted_step_up x mask) n b
+goes_up mask m masks again n b some =
+    let put : ℕ → Counted = λ (c : ℕ). record b { count = c } in
+    iterate_later (λ (x : Counted). counted_step_up x mask) (up_by b m) b
+        (ap put (sym (masks (b.count + 1))))
+        (λ k.
+            let more : b.count + suc (suc k) ≡ b.count + suc k + 1 = omega in
+            ap (λ c. put (c % m)) more
+            ∙ ap put (sym (again (b.count + suc k)))
+            ∙ ap put (sym (masks ((b.count + suc k) % m + 1))))
+        n some
+
+mask_168 : (x : ℕ) → bit_and (x % 65536) 4095 ≡ x % 4096
+mask_168 x = let low = bit_and-two-pow-sub-one 12 (x % 65536) in omega
+
+mask_526 : (x : ℕ) → bit_and (x % 65536) 8191 ≡ x % 8192
+mask_526 x = let low = bit_and-two-pow-sub-one 13 (x % 65536) in omega
+
+mask_328 : (x : ℕ) → bit_and (x % 65536) 65535 ≡ x % 65536
+mask_328 x = let low = bit_and-two-pow-sub-one 16 (x % 65536) in omega
+
+pub counted_clocks_of_168 : (n : ℕ) (b : Counted) → counts_168 b ≡ true → 0 < n
+    → counted_clocks n b ≡ up_by b 4096 n
+counted_clocks_of_168 n b has some =
+    runs_as (λ (x : Counted). counted_step_up x 4095) counts_168 (λ _. refl)
+        (λ x h.
+            elim x.kind as (λ (kind : CountedKind).
+                counts_168 (record x { kind = kind }) ≡ true
+                → counted_own (record x { kind = kind }) ≡ counted_step_up (record x { kind = kind }) 4095) [
+                CountedKind.M168 ↦ λ on. if_true _ _ on
+                | _ ↦ λ on. cc only (on)
+            ] h)
+        n b has
+    ∙ sym (goes_up 4095 4096 mask_168 (λ x. omega) n b some)
+
+pub counted_clocks_of_526 : (n : ℕ) (b : Counted) → counts_526 b ≡ true → 0 < n
+    → counted_clocks n b ≡ up_by b 8192 n
+counted_clocks_of_526 n b has some =
+    runs_as (λ (x : Counted). counted_step_up x 8191) counts_526 (λ _. refl)
+        (λ x h.
+            elim x.kind as (λ (kind : CountedKind).
+                counts_526 (record x { kind = kind }) ≡ true
+                → counted_own (record x { kind = kind }) ≡ counted_step_up (record x { kind = kind }) 8191) [
+                CountedKind.M526 ↦ λ _. refl
+                | _ ↦ λ on. cc only (on)
+            ] h)
+        n b has
+    ∙ sym (goes_up 8191 8192 mask_526 (λ x. omega) n b some)
+
+pub counted_clocks_of_328 : (n : ℕ) (b : Counted) → counts_328 b ≡ true → 0 < n
+    → counted_clocks n b ≡ up_by b 65536 n
+counted_clocks_of_328 n b has some =
+    runs_as (λ (x : Counted). counted_step_up x 65535) counts_328 (λ _. refl)
+        (λ x h.
+            elim x.kind as (λ (kind : CountedKind).
+                counts_328 (record x { kind = kind }) ≡ true
+                → counted_own (record x { kind = kind }) ≡ counted_step_up (record x { kind = kind }) 65535) [
+                CountedKind.M328 ↦ λ _. refl
+                | _ ↦ λ on. cc only (on)
+            ] h)
+        n b has
+    ∙ sym (goes_up 65535 65536 mask_328 (λ x. omega) n b some)
+
+-- ============================================================================
+-- Mappers 359 and 540: down to 0, where it interrupts and stays
+-- ============================================================================
+
+abbrev down_by : Counted → (n : ℕ) → Counted
+down_by b n = record b { count = b.count - n; line = cond (leb b.count n) true b.line }
+
+pub down_clocks : (n : ℕ) → Counted → Counted
+down_clocks n b = iterate counted_step_down n b
+
+down_clocks_is : (n : ℕ) (b : Counted) → down_clocks n b ≡ iterate counted_step_down n b
+unfolding down_clocks
+down_clocks_is n b = refl
+
+one_down : (b : Counted) → b.on ≡ true → b.count < 65536 → (k : ℕ) → k < b.count
+    → down_by b (suc k) ≡ counted_step_down (down_by b k)
+one_down b on fits k under =
+    let more : ℕ = (b.count - k + 65535) % 65536 in
+    let next : b.count - suc k ≡ more = omega only (fits, under) in
+    let before : leb b.count k ≡ false = grind only (under) in
+    let left : 0 < b.count - k = omega only (under) in
+    let some : eqb (b.count - k) 0 ≡ false = grind only (left) in
+    let runs : (b.on && not (eqb (b.count - k) 0)) ≡ true = λ i. on i && not (some i) in
+    let line : cond (leb b.count (suc k)) true b.line
+            ≡ cond (eqb more 0) true (cond (leb b.count k) true b.line) =
+        elim (either (leb b.count (suc k))) [
+            inl last ↦
+                let ends : b.count ≤ suc k = grind only (last) in
+                let none : more ≡ 0 = omega only (next, ends) in
+                let zeroth : eqb more 0 ≡ true = grind only (none) in
+                if_true true b.line last ∙ sym (if_true true (cond (leb b.count k) true b.line) zeroth)
+            | inr goes ↦
+                let further : suc k < b.count = grind only (goes) in
+                let positive : 0 < more = omega only (next, further) in
+                let nonzero : eqb more 0 ≡ false = grind only (positive) in
+                if_false true b.line goes
+                ∙ sym (if_false true b.line before)
+                ∙ sym (if_false true (cond (leb b.count k) true b.line) nonzero)
+        ] in
+    (λ i. record b { count = next i; line = line i })
+    ∙ sym (if_true
+        (record b { count = more; line = cond (eqb more 0) true (cond (leb b.count k) true b.line) })
+        (down_by b k) runs)
+
+pub down_clocks_eq : (n : ℕ) (b : Counted) → b.count < 65536
+    → down_clocks n b ≡ cond (b.on && not (eqb b.count 0)) (down_by b n) b
+unfolding down_clocks
+down_clocks_eq n b fits =
+    elim (either b.on) [
+        inr off ↦
+            let idle : (b.on && not (eqb b.count 0)) ≡ false = λ i. off i && not (eqb b.count 0) in
+            iterate_fixed counted_step_down b (if_false _ b idle) n ∙ sym (if_false (down_by b n) b idle)
+        | inl on ↦ elim (either (eqb b.count 0)) [
+            inl none ↦
+                let idle : (b.on && not (eqb b.count 0)) ≡ false = λ i. on i && not (none i) in
+                iterate_fixed counted_step_down b (if_false _ b idle) n ∙ sym (if_false (down_by b n) b idle)
+            | inr some ↦
+                let runs : (b.on && not (eqb b.count 0)) ≡ true = λ i. on i && not (some i) in
+                let positive : 0 < b.count = grind only (some) in
+                let start : down_by b 0 ≡ b =
+                    let same : b.count - 0 ≡ b.count = omega in
+                    let before : leb b.count 0 ≡ false = grind only (positive) in
+                    λ i. record b { count = same i; line = if_false true b.line before i } in
+                let upto : (k : ℕ) → k ≤ b.count → down_by b k ≡ iterate counted_step_down k b =
+                    iterate_upto counted_step_down (down_by b) b b.count start
+                        (λ k le. let under : k < b.count = omega only (le) in one_down b on fits k under) in
+                elim (either (leb n b.count)) [
+                    inl within ↦
+                        let le : n ≤ b.count = grind only (within) in
+                        sym (upto n le) ∙ sym (if_true (down_by b n) b runs)
+                    | inr past ↦
+                        let more : b.count < n = grind only (past) in
+                        let last : ℕ = b.count - 1 in
+                        let nearly : last ≤ b.count = omega in
+                        let whole : b.count ≡ suc last = omega only (positive) in
+                        let beyond : last < n = omega only (more) in
+                        let full : b.count ≤ b.count = omega in
+                        let end : Counted = down_by b b.count in
+                        let there : end ≡ counted_step_down (iterate counted_step_down last b) =
+                            upto b.count full
+                            ∙ ap (λ k. iterate counted_step_down k b) whole
+                            ∙ iterate_step counted_step_down last b in
+                        let nothing : b.count - b.count ≡ 0 = omega in
+                        let zeroth : eqb (b.count - b.count) 0 ≡ true = ap (λ c. eqb c 0) nothing in
+                        let idle : (b.on && not (eqb (b.count - b.count) 0)) ≡ false = λ i. on i && not (zeroth i) in
+                        let rest : counted_step_down end ≡ end = if_false _ end idle in
+                        let level : b.count - n ≡ b.count - b.count = omega only (more) in
+                        let both : leb b.count n ≡ leb b.count b.count =
+                            let one : leb b.count n ≡ true = grind only (more) in
+                            let other : leb b.count b.count ≡ true = grind only (full) in
+                            one ∙ sym other in
+                        iterate_rests counted_step_down b end last n there rest beyond
+                        ∙ sym (λ i. record b { count = level i; line = cond (both i) true b.line })
+                        ∙ sym (if_true (down_by b n) b runs)
+                ]
+        ]
+    ]
+
+pub counted_clocks_of_down : (n : ℕ) (b : Counted) → counts_down b ≡ true
+    → counted_clocks n b ≡ down_clocks n b
+unfolding down_clocks
+counted_clocks_of_down n b has =
+    runs_as counted_step_down counts_down (λ _. refl)
+        (λ x h.
+            elim x.kind as (λ (kind : CountedKind).
+                counts_down (record x { kind = kind }) ≡ true
+                → counted_own (record x { kind = kind }) ≡ counted_step_down (record x { kind = kind })) [
+                CountedKind.M359 ↦ λ on. if_true _ _ on
+                | CountedKind.M540 ↦ λ on. if_true _ _ on
+                | _ ↦ λ on. cc only (on)
+            ] h)
+        n b has
+
+-- ============================================================================
+-- Mappers 83 and 264: up or down to 0, where the counter stops and interrupts
+-- ============================================================================
+
+-- Clocks until then.
+abbrev pub cony_left : Counted → ℕ
+cony_left b = cond (counted_has b 1 64) b.count (65536 - b.count)
+
+abbrev cony_by : Counted → (n : ℕ) → Counted
+cony_by b n = record b { count = cond (counted_has b 1 64) (b.count - n) (b.count + n) }
+
+abbrev cony_end : Counted → Counted
+cony_end b = record b { count = 0; on = false; line = true }
+
+pub cony_clocks : (n : ℕ) → Counted → Counted
+cony_clocks n b = iterate counted_step_cony n b
+
+cony_clocks_is : (n : ℕ) (b : Counted) → cony_clocks n b ≡ iterate counted_step_cony n b
+unfolding cony_clocks
+cony_clocks_is n b = refl
+
+-- One step of a counter that runs, with the count that it finds.
+cony_step : (b : Counted) (down : Bool) (c : ℕ)
+    → counted_has b 1 64 ≡ down → b.on ≡ true → 0 < c → c < 65536
+    → counted_step_cony (record b { count = c })
+        ≡ (let next = cond down (c - 1) ((c + 1) % 65536) in
+           record b { count = next; on = cond (eqb next 0) false b.on; line = cond (eqb next 0) true b.line })
+cony_step b down c way on some fits =
+    let positive : eqb c 0 ≡ false = grind only (some) in
+    let runs : (b.on && not (eqb c 0)) ≡ true = λ i. on i && not (positive i) in
+    let less : (c + 65535) % 65536 ≡ c - 1 = omega only (some, fits) in
+    let to : cond (counted_has b 1 64) ((c + 65535) % 65536) ((c + 1) % 65536) ≡ cond down (c - 1) ((c + 1) % 65536) =
+        λ i. cond (way i) (less i) ((c + 1) % 65536) in
+    let made : ℕ → Counted = λ (x : ℕ). record b {
+        count = x;
+        on = cond (eqb x 0) false b.on;
+        line = cond (eqb x 0) true b.line;
+    } in
+    if_true (made (cond (counted_has b 1 64) ((c + 65535) % 65536) ((c + 1) % 65536))) (record b { count = c }) runs
+    ∙ ap made to
+
+-- The count after `k` clocks, as long as it is on its way.
+abbrev cony_at : Bool → (c k : ℕ) → ℕ
+cony_at down c k = cond down (c - k) (c + k)
+
+cony_goes : (down : Bool) (c k : ℕ) → 0 < c → c < 65536 → suc k < cond down c (65536 - c)
+    → (cond down (cony_at down c k - 1) ((cony_at down c k + 1) % 65536) ≡ cony_at down c (suc k))
+        × (0 < cony_at down c k) × (cony_at down c k < 65536) × (0 < cony_at down c (suc k))
+cony_goes true c k some fits more =
+    ( omega only (some, fits, more)
+    , omega only (some, fits, more)
+    , omega only (some, fits, more)
+    , omega only (some, fits, more) )
+cony_goes false c k some fits more =
+    ( omega only (some, fits, more)
+    , omega only (some, fits, more)
+    , omega only (some, fits, more)
+    , omega only (some, fits, more) )
+
+cony_ends : (down : Bool) (c : ℕ) → 0 < c → c < 65536
+    → (let k = cond down c (65536 - c) - 1 in
+        (cond down (cony_at down c k - 1) ((cony_at down c k + 1) % 65536) ≡ 0)
+        × (0 < cony_at down c k) × (cony_at down c k < 65536) × (k < cond down c (65536 - c)))
+cony_ends true c some fits =
+    (omega only (some, fits), omega only (some, fits), omega only (some, fits), omega only (some, fits))
+cony_ends false c some fits =
+    (omega only (some, fits), omega only (some, fits), omega only (some, fits), omega only (some, fits))
+
+pub cony_clocks_eq : (n : ℕ) (b : Counted) → b.count < 65536
+    → cony_clocks n b
+        ≡ cond (b.on && not (eqb b.count 0)) (cond (ltb n (cony_left b)) (cony_by b n) (cony_end b)) b
+unfolding cony_clocks
+cony_clocks_eq n b fits =
+    let after : Counted = cond (ltb n (cony_left b)) (cony_by b n) (cony_end b) in
+    elim (either (b.on && not (eqb b.count 0))) [
+        inr idle ↦ iterate_fixed counted_step_cony b (if_false _ b idle) n ∙ sym (if_false after b idle)
+        | inl runs ↦
+            let down : Bool = counted_has b 1 64 in
+            let on : b.on ≡ true = grind_qf only (runs) in
+            let some : 0 < b.count =
+                let nonzero : eqb b.count 0 ≡ false = grind_qf only (runs) in
+                grind only (nonzero) in
+            let w : ℕ = cony_left b - 1 in
+            let ends = cony_ends down b.count some fits in
+            let start : cony_by b 0 ≡ b =
+                let none : (d : Bool) → cony_at d b.count 0 ≡ b.count = λ d.
+                    elim d as (λ (x : Bool). cony_at x b.count 0 ≡ b.count) [ true ↦ omega | false ↦ omega ] in
+                ap (λ c. record b { count = c }) (none down) in
+            let upto : (k : ℕ) → k ≤ w → cony_by b k ≡ iterate counted_step_cony k b =
+                iterate_upto counted_step_cony (cony_by b) b w start
+                    (λ k le.
+                        let more : suc k < cony_left b = omega only (le, ends.3) in
+                        let goes = cony_goes down b.count k some fits more in
+                        let nonzero : eqb (cony_at down b.count (suc k)) 0 ≡ false = grind only (goes.3) in
+                        (λ i. record b {
+                            count = cony_at down b.count (suc k);
+                            on = sym (if_false false b.on nonzero) i;
+                            line = sym (if_false true b.line nonzero) i;
+                        })
+                        ∙ ap (λ c. record b {
+                            count = c;
+                            on = cond (eqb c 0) false b.on;
+                            line = cond (eqb c 0) true b.line;
+                        }) (sym goes.0)
+                        ∙ sym (cony_step b down (cony_at down b.count k) refl on goes.1 goes.2)) in
+            elim (either (ltb n (cony_left b))) [
+                inl waits ↦
+                    let less : n < cony_left b = grind only (waits) in
+                    let within : n ≤ w = omega only (less) in
+                    sym (upto n within) ∙ sym (if_true (cony_by b n) (cony_end b) waits) ∙ sym (if_true after b runs)
+                | inr done ↦
+                    let past : w < n =
+                        let enough : cony_left b ≤ n = grind only (done) in
+                        omega only (enough, ends.3) in
+                    let whole : w ≤ w = omega in
+                    let there : cony_end b ≡ counted_step_cony (iterate counted_step_cony w b) =
+                        ap (λ c. record b {
+                            count = c;
+                            on = cond (eqb c 0) false b.on;
+                            line = cond (eqb c 0) true b.line;
+                        }) (sym ends.0)
+                        ∙ sym (cony_step b down (cony_at down b.count w) refl on ends.1 ends.2)
+                        ∙ ap counted_step_cony (upto w whole) in
+                    iterate_rests counted_step_cony b (cony_end b) w n there refl past
+                    ∙ sym (if_false (cony_by b n) (cony_end b) done)
+                    ∙ sym (if_true after b runs)
+            ]
+    ]
+
+pub counted_clocks_of_cony : (n : ℕ) (b : Counted) → counts_cony b ≡ true
+    → counted_clocks n b ≡ cony_clocks n b
+unfolding cony_clocks
+counted_clocks_of_cony n b has =
+    runs_as counted_step_cony counts_cony (λ _. refl)
+        (λ x h.
+            elim x.kind as (λ (kind : CountedKind).
+                counts_cony (record x { kind = kind }) ≡ true
+                → counted_own (record x { kind = kind }) ≡ counted_step_cony (record x { kind = kind })) [
+                CountedKind.M83 ↦ λ on. if_true _ _ on
+                | CountedKind.M264 ↦ λ on. if_true _ _ on
+                | _ ↦ λ on. cc only (on)
+            ] h)
+        n b has
+
+-- ============================================================================
+-- Mapper 91 with submapper 1: five down in every fourth cycle
+-- ============================================================================
+
+abbrev pub fives : Counted → (n : ℕ) → ℕ
+fives b n = (b.step % 4 + n) / 4
+
+-- With `t` as the step, and after `s` times five. 65531 is 5 less than nothing, in 16 bits.
+abbrev pub state_91 : Counted → (t s : ℕ) → Counted
+state_91 b t s = record b {
+    step = t;
+    line = b.line || ltb (b.count / 5) s;
+    count = (b.count + 65531 * s) % 65536;
+}
+
+pub clocks_91 : (n : ℕ) → Counted → Counted
+clocks_91 n b = iterate counted_step_91 n b
+
+clocks_91_is : (n : ℕ) (b : Counted) → clocks_91 n b ≡ iterate counted_step_91 n b
+unfolding clocks_91
+clocks_91_is n b = refl
+
+or_false : (p : Bool) → p ≡ (p || false)
+or_false true = refl
+or_false false = refl
+
+or_assoc : (p q r : Bool) → ((p || q) || r) ≡ (p || (q || r))
+or_assoc true q r = refl
+or_assoc false q r = refl
+
+-- The interrupt comes as the count passes 0.
+due_91 : (c s : ℕ) → c < 65536
+    → (ltb (c / 5) s || ltb ((c + 65531 * s) % 65536) 5) ≡ ltb (c / 5) (s + 1)
+due_91 c s fits =
+    let left : ℕ = (c + 65531 * s) % 65536 in
+    elim (either (ltb (c / 5) s)) [
+        inl gone ↦
+            let past : c / 5 < s = grind only (gone) in
+            let still : c / 5 < s + 1 = omega only (past) in
+            let one : ltb (c / 5) (s + 1) ≡ true = grind only (still) in
+            (λ i. gone i || ltb left 5) ∙ sym one
+        | inr more ↦
+            let under : s ≤ c / 5 = grind only (more) in
+            let is : left ≡ c - 5 * s = omega only (under, fits) in
+            let either_way : ltb left 5 ≡ ltb (c / 5) (s + 1) =
+                elim (either (ltb left 5)) [
+                    inl due ↦
+                        let few : left < 5 = grind only (due) in
+                        let last : c / 5 < s + 1 = omega only (is, few, under) in
+                        let one : ltb (c / 5) (s + 1) ≡ true = grind only (last) in
+                        due ∙ sym one
+                    | inr not_yet ↦
+                        let some : 5 ≤ left = grind only (not_yet) in
+                        let far : s + 1 ≤ c / 5 = omega only (is, some, under) in
+                        let one : ltb (c / 5) (s + 1) ≡ false = grind only (far) in
+                        not_yet ∙ sym one
+                ] in
+            (λ i. more i || ltb left 5) ∙ either_way
+    ]
+
+step_91_is : (b : Counted) (t s : ℕ) → b.on ≡ true → b.count < 65536
+    → counted_step_91 (state_91 b t s) ≡ state_91 b ((t + 1) % 4) (s + cond (eqb ((t + 1) % 4) 0) 1 0)
+step_91_is b t s on fits =
+    let next : bit_and ((t + 1) % 256) 3 ≡ (t + 1) % 4 =
+        let low = bit_and-two-pow-sub-one 2 ((t + 1) % 256) in omega in
+    let c : ℕ = (b.count + 65531 * s) % 65536 in
+    let was : Bool = b.line || ltb (b.count / 5) s in
+    let fifth : ℕ → Counted = λ (n : ℕ).
+        record b { step = n; line = was || ltb c 5; count = (c + 65531) % 65536 } in
+    let plain : ℕ → Counted = λ (n : ℕ). record b { step = n; line = was; count = c } in
+    let by_step : ℕ → Counted = λ (n : ℕ). cond (eqb n 0) (fifth n) (plain n) in
+    let runs : not b.on ≡ false = ap not on in
+    if_false (state_91 b t s) (by_step (bit_and ((t + 1) % 256) 3)) runs
+    ∙ ap by_step next
+    ∙ elim (either (eqb ((t + 1) % 4) 0)) [
+        inl wraps ↦
+            let count : (c + 65531) % 65536 ≡ (b.count + 65531 * (s + 1)) % 65536 = omega in
+            let line : (was || ltb c 5) ≡ (b.line || ltb (b.count / 5) (s + 1)) =
+                or_assoc b.line (ltb (b.count / 5) s) (ltb c 5)
+                ∙ ap (λ (q : Bool). b.line || q) (due_91 b.count s fits) in
+            if_true (fifth ((t + 1) % 4)) (plain ((t + 1) % 4)) wraps
+            ∙ (λ i. record b { step = (t + 1) % 4; line = line i; count = count i })
+            ∙ ap (λ (q : Bool). state_91 b ((t + 1) % 4) (s + cond q 1 0)) (sym wraps)
+        | inr goes ↦
+            let same : s ≡ s + 0 = omega in
+            if_false (fifth ((t + 1) % 4)) (plain ((t + 1) % 4)) goes
+            ∙ ap (state_91 b ((t + 1) % 4)) same
+            ∙ ap (λ (q : Bool). state_91 b ((t + 1) % 4) (s + cond q 1 0)) (sym goes)
+    ]
+
+fives_next : (b : Counted) (k : ℕ)
+    → fives b (suc k) ≡ fives b k + cond (eqb (((b.step + k) % 4 + 1) % 4) 0) 1 0
+fives_next b k =
+    elim (either (eqb (((b.step + k) % 4 + 1) % 4) 0)) [
+        inl is ↦
+            let none : ((b.step + k) % 4 + 1) % 4 ≡ 0 = grind only (is) in
+            let more : fives b (suc k) ≡ fives b k + 1 = omega only (none) in
+            more ∙ ap (λ (q : Bool). fives b k + cond q 1 0) (sym is)
+        | inr other ↦
+            let some : 0 < ((b.step + k) % 4 + 1) % 4 = grind only (other) in
+            let same : fives b (suc k) ≡ fives b k + 0 = omega only (some) in
+            same ∙ ap (λ (q : Bool). fives b k + cond q 1 0) (sym other)
+    ]
+
+now_91 : (b : Counted) → b.count < 65536 → state_91 b b.step 0 ≡ b
+now_91 b fits =
+    let least : 0 ≤ b.count / 5 = omega in
+    let none : ltb (b.count / 5) 0 ≡ false = grind only (least) in
+    let line : (b.line || ltb (b.count / 5) 0) ≡ b.line =
+        ap (λ (q : Bool). b.line || q) none ∙ sym (or_false b.line) in
+    let count : (b.count + 65531 * 0) % 65536 ≡ b.count = omega only (fits) in
+    λ i. record b { line = line i; count = count i }
+
+pub clocks_91_eq : (n : ℕ) (b : Counted) → b.on ≡ true → b.count < 65536 → 0 < n
+    → clocks_91 n b ≡ state_91 b ((b.step + n) % 4) (fives b n)
+unfolding clocks_91
+clocks_91_eq n b on fits some =
+    let at_step : ℕ → Counted = λ (k : ℕ). state_91 b ((b.step + k) % 4) (fives b k) in
+    let start : at_step 1 ≡ counted_step_91 b =
+        let first : (b.step + 1) % 4 ≡ ((b.step + 0) % 4 + 1) % 4 = omega in
+        let zeroth : fives b 0 ≡ 0 = omega in
+        let to_0 : (b.step + 1) % 4 ≡ (b.step + 1) % 4 = refl in
+        let fives_1 : fives b 1 ≡ 0 + cond (eqb ((b.step + 1) % 4) 0) 1 0 =
+            fives_next b 0
+            ∙ (λ i. zeroth i + cond (eqb (sym first i) 0) 1 0) in
+        ap (state_91 b ((b.step + 1) % 4)) fives_1
+        ∙ sym (step_91_is b b.step 0 on fits)
+        ∙ ap counted_step_91 (now_91 b fits) in
+    sym (iterate_later counted_step_91 at_step b start
+        (λ k.
+            let more : (b.step + suc (suc k)) % 4 ≡ ((b.step + suc k) % 4 + 1) % 4 = omega in
+            (λ i. state_91 b (more i) (fives_next b (suc k) i))
+            ∙ sym (step_91_is b ((b.step + suc k) % 4) (fives b (suc k)) on fits))
+        n some)
+
+pub clocks_91_none : (b : Counted) → clocks_91 0 b ≡ b
+unfolding clocks_91
+clocks_91_none b = iterate_none counted_step_91 b
+
+pub clocks_91_off : (n : ℕ) (b : Counted) → b.on ≡ false → clocks_91 n b ≡ b
+unfolding clocks_91
+clocks_91_off n b off = iterate_fixed counted_step_91 b (if_true b _ (ap not off)) n
+
+pub counted_clocks_of_91 : (n : ℕ) (b : Counted) → counts_91 b ≡ true → counted_clocks n b ≡ clocks_91 n b
+unfolding clocks_91
+counted_clocks_of_91 n b has =
+    runs_as counted_step_91 counts_91 (λ _. refl)
+        (λ x h.
+            elim x.kind as (λ (kind : CountedKind).
+                counts_91 (record x { kind = kind }) ≡ true
+                → counted_own (record x { kind = kind }) ≡ counted_step_91 (record x { kind = kind })) [
+                CountedKind.M91 ↦ λ on. if_true _ _ on
+                | _ ↦ λ on. cc only (on)
+            ] h)
+        n b has
+
+-- ============================================================================
+-- Mapper 104: for how long its registers are held after power-on
+-- ============================================================================
+
+-- After `t` clocks since then.
+abbrev pub state_104 : Counted → (t : ℕ) → Counted
+state_104 b t = record b {
+    step = cond (leb 131072 t) 2 (t / 65536);
+    count = cond (leb 131072 t) 0 (t % 65536);
+}
+
+pub clocks_104 : (n : ℕ) → Counted → Counted
+clocks_104 n b = iterate counted_step_104 n b
+
+over_104 : (b : Counted) (t : ℕ) → leb 131072 t ≡ true → state_104 b t ≡ record b { step = 2; count = 0 }
+over_104 b t over = λ i. record b { step = if_true 2 (t / 65536) over i; count = if_true 0 (t % 65536) over i }
+
+under_104 : (b : Counted) (t : ℕ) → leb 131072 t ≡ false
+    → state_104 b t ≡ record b { step = t / 65536; count = t % 65536 }
+under_104 b t under = λ i. record b { step = if_false 2 (t / 65536) under i; count = if_false 0 (t % 65536) under i }
+
+step_104_is : (b : Counted) (t : ℕ) → counted_step_104 (state_104 b t) ≡ state_104 b (t + 1)
+step_104_is b t =
+    elim (either (leb 131072 t)) [
+        inl over ↦
+            let past : 131072 ≤ t = grind only (over) in
+            let later : 131072 ≤ t + 1 = omega only (past) in
+            let still : leb 131072 (t + 1) ≡ true = grind only (later) in
+            ap counted_step_104 (over_104 b t over) ∙ sym (over_104 b (t + 1) still)
+        | inr under ↦
+            let before : t < 131072 = grind only (under) in
+            let c : ℕ = (t % 65536 + 1) % 65536 in
+            let half : t / 65536 < 2 = omega only (before) in
+            let runs : ltb (t / 65536) 2 ≡ true = grind only (half) in
+            let next : Counted = record b { count = c; step = cond (eqb c 0) (t / 65536 + 1) (t / 65536) } in
+            ap counted_step_104 (under_104 b t under)
+            ∙ if_true next (record b { step = t / 65536; count = t % 65536 }) runs
+            ∙ elim (either (leb 131072 (t + 1))) [
+                inl last ↦
+                    let ends : 131072 ≤ t + 1 = grind only (last) in
+                    let none : c ≡ 0 = omega only (before, ends) in
+                    let two : t / 65536 + 1 ≡ 2 = omega only (before, ends) in
+                    let zeroth : eqb c 0 ≡ true = grind only (none) in
+                    (λ i. record b {
+                        count = none i;
+                        step = (if_true (t / 65536 + 1) (t / 65536) zeroth ∙ two) i;
+                    })
+                    ∙ sym (over_104 b (t + 1) last)
+                | inr goes ↦
+                    let room : t + 1 < 131072 = grind only (goes) in
+                    let count : c ≡ (t + 1) % 65536 = omega in
+                    let step : cond (eqb c 0) (t / 65536 + 1) (t / 65536) ≡ (t + 1) / 65536 =
+                        elim (either (eqb c 0)) [
+                            inl turn ↦
+                                let none : c ≡ 0 = grind only (turn) in
+                                let up : t / 65536 + 1 ≡ (t + 1) / 65536 = omega only (none) in
+                                if_true (t / 65536 + 1) (t / 65536) turn ∙ up
+                            | inr stay ↦
+                                let some : 0 < c = grind only (stay) in
+                                let same : t / 65536 ≡ (t + 1) / 65536 = omega only (some) in
+                                if_false (t / 65536 + 1) (t / 65536) stay ∙ same
+                        ] in
+                    (λ i. record b { count = count i; step = step i }) ∙ sym (under_104 b (t + 1) goes)
+            ]
+    ]
+
+pub clocks_104_eq : (n : ℕ) (b : Counted) → b.step < 2 → b.count < 65536
+    → clocks_104 n b ≡ state_104 b (b.step * 65536 + b.count + n)
+unfolding clocks_104
+clocks_104_eq n b held fits =
+    let t : ℕ = b.step * 65536 + b.count in
+    let start : state_104 b (t + 0) ≡ b =
+        let before : t + 0 < 131072 = omega only (held, fits) in
+        let under : leb 131072 (t + 0) ≡ false = grind only (before) in
+        let step : (t + 0) / 65536 ≡ b.step = omega only (fits) in
+        let count : (t + 0) % 65536 ≡ b.count = omega only (fits) in
+        under_104 b (t + 0) under ∙ (λ i. record b { step = step i; count = count i }) in
+    sym (iterate_is counted_step_104 (λ (k : ℕ). state_104 b (t + k)) b start
+        (λ k.
+            let more : t + suc k ≡ t + k + 1 = omega in
+            ap (state_104 b) more ∙ sym (step_104_is b (t + k)))
+        n)
+
+pub clocks_104_free : (n : ℕ) (b : Counted) → ltb b.step 2 ≡ false → clocks_104 n b ≡ b
+unfolding clocks_104
+clocks_104_free n b free = iterate_fixed counted_step_104 b (if_false _ b free) n
+
+pub counted_clocks_of_104 : (n : ℕ) (b : Counted) → counts_104 b ≡ true → counted_clocks n b ≡ clocks_104 n b
+unfolding clocks_104
+counted_clocks_of_104 n b has =
+    runs_as counted_step_104 counts_104 (λ _. refl)
+        (λ x h.
+            elim x.kind as (λ (kind : CountedKind).
+                counts_104 (record x { kind = kind }) ≡ true
+                → counted_own (record x { kind = kind }) ≡ counted_step_104 (record x { kind = kind })) [
+                CountedKind.M104 ↦ λ _. refl
+                | _ ↦ λ on. cc only (on)
+            ] h)
+        n b has
+
+-- ============================================================================
+-- For how many clocks the line stays as it is
+-- ============================================================================
+
+abbrev pub quiet_cony : Counted → ℕ
+quiet_cony b = cond (b.line || not b.on || eqb b.count 0) quiet_forever (cony_left b - 1)
+
+abbrev pub quiet_down : Counted → ℕ
+quiet_down b = cond (b.line || not b.on || eqb b.count 0) quiet_forever (b.count - 1)
+
+abbrev pub quiet_91 : Counted → ℕ
+quiet_91 b = cond (b.line || not b.on) quiet_forever (3 - b.step % 4 + b.count / 5 * 4)
+
+-- 328 has no line, but its counter changes what the program reads.
+abbrev counted_calm : Counted → ℕ
+counted_calm b =
+    let cony = cond (eqb (counted_reg b 6) 0) (quiet_cony b) quiet_forever in
+    let down = cond (not (counted_has b 8 2)) (quiet_down b) quiet_forever in
+    elim b.kind [
+        CountedKind.M83 ↦ cony
+        | CountedKind.M264 ↦ cony
+        | CountedKind.M91 ↦ cond (eqb (counted_reg b 15) 1) (quiet_91 b) quiet_forever
+        | CountedKind.M168 ↦ cond (eqb (counted_reg b 2) 0) (1023 - b.count % 1024) quiet_forever
+        | CountedKind.M359 ↦ down
+        | CountedKind.M540 ↦ down
+        | CountedKind.M526 ↦ 4095 - b.count % 4096
+        | CountedKind.M328 ↦ 0
+        | _ ↦ quiet_forever
+    ]
+
+-- The counter has 16 bits.
+abbrev pub counted_quiet : Counted → ℕ
+counted_quiet b = cond (ltb b.count 65536) (counted_calm b) 0
+
+-- The line by what it depends on.
+abbrev line_by : CountedKind → (count : ℕ) → (line : Bool) → Mmc3 → Bool
+line_by kind count line chip =
+    elim kind [
+        CountedKind.M168 ↦ not (eqb (bit_and count 1024) 0)
+        | CountedKind.M526 ↦ not (eqb (bit_and count 4096) 0)
+        | _ ↦ line || mmc3_irq chip
+    ]
+
+line_after : (k : ℕ) (b : Counted)
+    → counted_irq (counted_clocks k b)
+        ≡ line_by b.kind (counted_clocks k b).count (counted_clocks k b).line b.mmc3
+line_after k b =
+    let d : Counted = counted_clocks k b in
+    let rest : counted_rest d ≡ counted_rest b = rest_counted k b in
+    λ i. line_by (rest i).kind d.count d.line (rest i).mmc3
+
+-- What `step` never takes back.
+abbrev holds_line : (step : Counted → Counted) → Type 0
+holds_line step = (x : Counted) → x.line ≡ true → (step x).line ≡ true
+
+line_held : (step : Counted → Counted) → holds_line step → (k : ℕ) (b : Counted) → b.line ≡ true
+    → (iterate step k b).line ≡ b.line
+line_held step holds k b up =
+    iterate_same_while step (λ (x : Counted). x.line) (λ x. x.line ≡ true) holds (λ x h. holds x h ∙ sym h) k b up
+
+held_cony : holds_line counted_step_cony
+held_cony x up = grind_qf only (up)
+
+held_91 : holds_line counted_step_91
+held_91 x up = grind_qf only (up)
+
+held_down : holds_line counted_step_down
+held_down x up = grind_qf only (up)
+
+calm_cony : (k : ℕ) (b : Counted) → b.count < 65536 → k ≤ quiet_cony b
+    → (cony_clocks k b).line ≡ b.line
+calm_cony k b fits le =
+    let after : Counted = cond (ltb k (cony_left b)) (cony_by b k) (cony_end b) in
+    elim (either b.line) [
+        inl up ↦ ap (λ (x : Counted). x.line) (cony_clocks_is k b) ∙ line_held counted_step_cony held_cony k b up
+        | inr down ↦ elim (either (b.on && not (eqb b.count 0))) [
+            inr idle ↦ ap (λ (x : Counted). x.line) (cony_clocks_eq k b fits ∙ if_false after b idle)
+            | inl runs ↦
+                let test : (b.line || not b.on || eqb b.count 0) ≡ false = grind_qf only (down, runs) in
+                let left : cond (b.line || not b.on || eqb b.count 0) quiet_forever (cony_left b - 1) ≡ cony_left b - 1 =
+                    if_false quiet_forever (cony_left b - 1) test in
+                let some : 0 < b.count =
+                    let nonzero : eqb b.count 0 ≡ false = grind_qf only (runs) in
+                    grind only (nonzero) in
+                let ends = cony_ends (counted_has b 1 64) b.count some fits in
+                let under : k < cony_left b = omega only (le, left, ends.3) in
+                let waits : ltb k (cony_left b) ≡ true = grind only (under) in
+                ap (λ (x : Counted). x.line)
+                    (cony_clocks_eq k b fits ∙ if_true after b runs ∙ if_true (cony_by b k) (cony_end b) waits)
+        ]
+    ]
+
+calm_down : (k : ℕ) (b : Counted) → b.count < 65536 → k ≤ quiet_down b
+    → (down_clocks k b).line ≡ b.line
+calm_down k b fits le =
+    elim (either b.line) [
+        inl up ↦ ap (λ (x : Counted). x.line) (down_clocks_is k b) ∙ line_held counted_step_down held_down k b up
+        | inr down ↦ elim (either (b.on && not (eqb b.count 0))) [
+            inr idle ↦ ap (λ (x : Counted). x.line) (down_clocks_eq k b fits ∙ if_false (down_by b k) b idle)
+            | inl runs ↦
+                let test : (b.line || not b.on || eqb b.count 0) ≡ false = grind_qf only (down, runs) in
+                let left : cond (b.line || not b.on || eqb b.count 0) quiet_forever (b.count - 1) ≡ b.count - 1 =
+                    if_false quiet_forever (b.count - 1) test in
+                let some : 0 < b.count =
+                    let nonzero : eqb b.count 0 ≡ false = grind_qf only (runs) in
+                    grind only (nonzero) in
+                let under : k < b.count = omega only (le, left, some) in
+                let waits : leb b.count k ≡ false = grind only (under) in
+                ap (λ (x : Counted). x.line) (down_clocks_eq k b fits ∙ if_true (down_by b k) b runs)
+                ∙ if_false true b.line waits
+        ]
+    ]
+
+calm_91 : (k : ℕ) (b : Counted) → b.count < 65536 → k ≤ quiet_91 b
+    → (clocks_91 k b).line ≡ b.line
+calm_91 k b fits le =
+    elim (either b.line) [
+        inl up ↦ ap (λ (x : Counted). x.line) (clocks_91_is k b) ∙ line_held counted_step_91 held_91 k b up
+        | inr down ↦ elim (either b.on) [
+            inr off ↦ ap (λ (x : Counted). x.line) (clocks_91_off k b off)
+            | inl on ↦ elim (either (eqb k 0)) [
+                inl none ↦
+                    let zeroth : k ≡ 0 = grind only (none) in
+                    ap (λ n. (clocks_91 n b).line) zeroth
+                    ∙ ap (λ (x : Counted). x.line) (clocks_91_is 0 b ∙ iterate_none counted_step_91 b)
+                | inr other ↦
+                    let some : 0 < k = grind only (other) in
+                    let test : (b.line || not b.on) ≡ false = λ i. down i || not (on i) in
+                    let left : cond (b.line || not b.on) quiet_forever (3 - b.step % 4 + b.count / 5 * 4)
+                            ≡ 3 - b.step % 4 + b.count / 5 * 4 =
+                        if_false quiet_forever (3 - b.step % 4 + b.count / 5 * 4) test in
+                    let few : fives b k ≤ b.count / 5 = omega only (le, left) in
+                    let not_yet : ltb (b.count / 5) (fives b k) ≡ false = grind only (few) in
+                    ap (λ (x : Counted). x.line) (clocks_91_eq k b on fits some)
+                    ∙ ap (λ (q : Bool). b.line || q) not_yet
+                    ∙ sym (or_false b.line)
+            ]
+        ]
+    ]
+
+line_104 : (k : ℕ) (b : Counted) → (clocks_104 k b).line ≡ b.line
+unfolding clocks_104
+line_104 k b = iterate_same counted_step_104 (λ (x : Counted). x.line) (λ x. grind_qf) k b
+
+-- A bit of the count stays as it is until those below it are all 1.
+same_bit : (i x y : ℕ) → x / 2 ^ i % 2 ≡ y / 2 ^ i % 2 → bit_and x (2 ^ i) ≡ bit_and y (2 ^ i)
+same_bit i x y same =
+    bit_and-two-pow i x
+    ∙ ap (λ (t : Bool). cond t (2 ^ i) 0)
+        (test_bit_def x i ∙ ap (λ c. eqb c 1) same ∙ sym (test_bit_def y i))
+    ∙ sym (bit_and-two-pow i y)
+
+calm_168 : (k : ℕ) (b : Counted) → counts_168 b ≡ true → k ≤ 1023 - b.count % 1024
+    → bit_and (counted_clocks k b).count 1024 ≡ bit_and b.count 1024
+calm_168 k b has le =
+    elim (either (eqb k 0)) [
+        inl none ↦
+            let zeroth : k ≡ 0 = grind only (none) in
+            ap (λ n. bit_and (counted_clocks n b).count 1024) zeroth
+            ∙ ap (λ (x : Counted). bit_and x.count 1024) (counted_clocks_none b)
+        | inr other ↦
+            let some : 0 < k = grind only (other) in
+            let same : (b.count + k) % 4096 / 1024 % 2 ≡ b.count / 1024 % 2 = omega only (le) in
+            ap (λ (x : Counted). bit_and x.count 1024) (counted_clocks_of_168 k b has some)
+            ∙ same_bit 10 ((b.count + k) % 4096) b.count same
+    ]
+
+calm_526 : (k : ℕ) (b : Counted) → counts_526 b ≡ true → k ≤ 4095 - b.count % 4096
+    → bit_and (counted_clocks k b).count 4096 ≡ bit_and b.count 4096
+calm_526 k b has le =
+    elim (either (eqb k 0)) [
+        inl none ↦
+            let zeroth : k ≡ 0 = grind only (none) in
+            ap (λ n. bit_and (counted_clocks n b).count 4096) zeroth
+            ∙ ap (λ (x : Counted). bit_and x.count 4096) (counted_clocks_none b)
+        | inr other ↦
+            let some : 0 < k = grind only (other) in
+            let same : (b.count + k) % 8192 / 4096 % 2 ≡ b.count / 4096 % 2 = omega only (le) in
+            ap (λ (x : Counted). bit_and x.count 4096) (counted_clocks_of_526 k b has some)
+            ∙ same_bit 12 ((b.count + k) % 8192) b.count same
+    ]
+
+-- What `quiet` comes to where a register lets the counter run, and where it doesn't.
+let_run : (on : Bool) (k m : ℕ) → on ≡ true → k ≤ cond on m quiet_forever → k ≤ m
+let_run on k m is le = subst (λ (x : ℕ). k ≤ x) (if_true m quiet_forever is) le
+
+stands : (k : ℕ) (b : Counted) → counted_clocks k b ≡ b
+    → line_by b.kind (counted_clocks k b).count (counted_clocks k b).line b.mmc3
+        ≡ line_by b.kind b.count b.line b.mmc3
+stands k b still = ap (λ (x : Counted). line_by b.kind x.count x.line b.mmc3) still
+
+calm_by : (k : ℕ) (b : Counted) → b.count < 65536 → k ≤ counted_calm b
+    → line_by b.kind (counted_clocks k b).count (counted_clocks k b).line b.mmc3
+        ≡ line_by b.kind b.count b.line b.mmc3
+calm_by k b fits le =
+    let own_line : Counted → Bool = λ (x : Counted). x.line || mmc3_irq b.mmc3 in
+    elim b.kind as (λ (kind : CountedKind).
+        k ≤ counted_calm (record b { kind = kind })
+        → line_by kind (counted_clocks k (record b { kind = kind })).count
+                (counted_clocks k (record b { kind = kind })).line b.mmc3
+            ≡ line_by kind b.count b.line b.mmc3) [
+        CountedKind.M83 ↦ λ h.
+            let x : Counted = record b { kind = CountedKind.M83 } in
+            elim (either (eqb (counted_reg b 6) 0)) [
+                inl on ↦
+                    ap own_line (counted_clocks_of_cony k x on)
+                    ∙ ap (λ (t : Bool). t || mmc3_irq b.mmc3) (calm_cony k x fits (let_run _ k _ on h))
+                | inr off ↦ stands k x (counted_clocks_still k x off refl refl refl refl refl refl)
+            ]
+        | CountedKind.M264 ↦ λ h.
+            let x : Counted = record b { kind = CountedKind.M264 } in
+            elim (either (eqb (counted_reg b 6) 0)) [
+                inl on ↦
+                    ap own_line (counted_clocks_of_cony k x on)
+                    ∙ ap (λ (t : Bool). t || mmc3_irq b.mmc3) (calm_cony k x fits (let_run _ k _ on h))
+                | inr off ↦ stands k x (counted_clocks_still k x off refl refl refl refl refl refl)
+            ]
+        | CountedKind.M91 ↦ λ h.
+            let x : Counted = record b { kind = CountedKind.M91 } in
+            elim (either (eqb (counted_reg b 15) 1)) [
+                inl on ↦
+                    ap own_line (counted_clocks_of_91 k x on)
+                    ∙ ap (λ (t : Bool). t || mmc3_irq b.mmc3) (calm_91 k x fits (let_run _ k _ on h))
+                | inr off ↦ stands k x (counted_clocks_still k x refl off refl refl refl refl refl)
+            ]
+        | CountedKind.M359 ↦ λ h.
+            let x : Counted = record b { kind = CountedKind.M359 } in
+            elim (either (not (counted_has b 8 2))) [
+                inl on ↦
+                    ap own_line (counted_clocks_of_down k x on)
+                    ∙ ap (λ (t : Bool). t || mmc3_irq b.mmc3) (calm_down k x fits (let_run _ k _ on h))
+                | inr off ↦ stands k x (counted_clocks_still k x refl refl off refl refl refl refl)
+            ]
+        | CountedKind.M540 ↦ λ h.
+            let x : Counted = record b { kind = CountedKind.M540 } in
+            elim (either (not (counted_has b 8 2))) [
+                inl on ↦
+                    ap own_line (counted_clocks_of_down k x on)
+                    ∙ ap (λ (t : Bool). t || mmc3_irq b.mmc3) (calm_down k x fits (let_run _ k _ on h))
+                | inr off ↦ stands k x (counted_clocks_still k x refl refl off refl refl refl refl)
+            ]
+        | CountedKind.M168 ↦ λ h.
+            let x : Counted = record b { kind = CountedKind.M168 } in
+            elim (either (eqb (counted_reg b 2) 0)) [
+                inl on ↦ ap (λ c. not (eqb c 0)) (calm_168 k x on (let_run _ k _ on h))
+                | inr off ↦ stands k x (counted_clocks_still k x refl refl refl refl off refl refl)
+            ]
+        | CountedKind.M526 ↦ λ h.
+            ap (λ c. not (eqb c 0)) (calm_526 k (record b { kind = CountedKind.M526 }) refl h)
+        | CountedKind.M104 ↦ λ _.
+            let x : Counted = record b { kind = CountedKind.M104 } in
+            ap own_line (counted_clocks_of_104 k x refl)
+            ∙ ap (λ (t : Bool). t || mmc3_irq b.mmc3) (line_104 k x)
+        | CountedKind.M328 ↦ λ h.
+            let x : Counted = record b { kind = CountedKind.M328 } in
+            let zeroth : k ≡ 0 = omega only (h) in
+            ap (λ n. own_line (counted_clocks n x)) zeroth ∙ ap own_line (counted_clocks_none x)
+        | CountedKind.M117 ↦ λ _.
+            let x : Counted = record b { kind = CountedKind.M117 } in
+            stands k x (counted_clocks_still k x refl refl refl refl refl refl refl)
+        | CountedKind.M471 ↦ λ _.
+            let x : Counted = record b { kind = CountedKind.M471 } in
+            stands k x (counted_clocks_still k x refl refl refl refl refl refl refl)
+    ] le
+
+pub counted_quiet_holds : (b : Counted) (k : ℕ) → k ≤ counted_quiet b
+    → counted_irq (counted_clocks k b) ≡ counted_irq b
+counted_quiet_holds b k le =
+    elim (either (ltb b.count 65536)) [
+        inl narrow ↦
+            let fits : b.count < 65536 = grind only (narrow) in
+            let within : k ≤ counted_calm b = subst (λ (m : ℕ). k ≤ m) (if_true (counted_calm b) 0 narrow) le in
+            line_after k b ∙ calm_by k b fits within
+        | inr wide ↦
+            let none : counted_quiet b ≡ 0 = if_false (counted_calm b) 0 wide in
+            let zeroth : k ≡ 0 = omega only (le, none) in
+            ap (λ n. counted_irq (counted_clocks n b)) zeroth ∙ ap counted_irq (counted_clocks_none b)
+    ]
+
+-- The MMC3's clock never moves the line.
+pub counted_inner_irq : (k : ℕ) (b : Counted) → counted_irq (counted_inner (mmc3_clocks k) b) ≡ counted_irq b
+counted_inner_irq k b =
+    let same : mmc3_irq (mmc3_clocks k b.mmc3) ≡ mmc3_irq b.mmc3 = mmc3_clocks_irq k b.mmc3 in
+    elim b.kind as (λ (kind : CountedKind).
+        line_by kind b.count b.line (mmc3_clocks k b.mmc3) ≡ line_by kind b.count b.line b.mmc3) [
+        CountedKind.M168 ↦ refl
+        | CountedKind.M526 ↦ refl
+        | _ ↦ ap (λ (t : Bool). b.line || t) same
+    ]
+
+-- ============================================================================
+-- What the program reads
+-- ============================================================================
+
+-- `counted_cpu_read` but for 328's noise.
+abbrev quiet_read : Counted → (prg prg_ram : List ℕ) → (addr : ℕ) → Option ℕ
+quiet_read b prg prg_ram addr =
+    cond (leb 32768 addr)
+        (counted_read_rom prg (counted_prg_page b (bit_and (addr / 8192) 3)) addr)
+    (cond (leb 24576 addr) (counted_read_low b prg prg_ram addr)
+        (counted_read_scratch b addr))
+
+and_false : (p : Bool) → (p && false) ≡ false
+and_false true = refl
+and_false false = refl
+
+no_noise : (b : Counted) (prg prg_ram : List ℕ) (addr : ℕ) → counts_328 b ≡ false
+    → counted_cpu_read b prg prg_ram addr ≡ quiet_read b prg prg_ram addr
+no_noise b prg prg_ram addr other =
+    let sound : counted_weak b addr ≡ false =
+        elim b.kind as (λ (kind : CountedKind).
+            counts_328 (record b { kind = kind }) ≡ false → counted_weak (record b { kind = kind }) addr ≡ false) [
+            CountedKind.M328 ↦ λ h. cc only (h)
+            | _ ↦ λ _. refl
+        ] other in
+    let none : (leb 32768 addr && counted_weak b addr) ≡ false =
+        ap (λ (t : Bool). leb 32768 addr && t) sound ∙ and_false (leb 32768 addr) in
+    if_false (Some (counted_noise b addr)) (quiet_read b prg prg_ram addr) none
+
+never_calm : (b : Counted) → counts_328 b ≡ true → counted_quiet b ≡ 0
+never_calm b noisy =
+    let none : counted_calm b ≡ 0 =
+        elim b.kind as (λ (kind : CountedKind).
+            counts_328 (record b { kind = kind }) ≡ true → counted_calm (record b { kind = kind }) ≡ 0) [
+            CountedKind.M328 ↦ λ _. refl
+            | _ ↦ λ h. cc only (h)
+        ] noisy in
+    elim (either (ltb b.count 65536)) [
+        inl narrow ↦ if_true (counted_calm b) 0 narrow ∙ none
+        | inr wide ↦ if_false (counted_calm b) 0 wide
+    ]
+
+pub counted_clocks_read : (n : ℕ) (b : Counted) (prg prg_ram : List ℕ) (addr : ℕ)
+    → (counts_328 b ≡ false) ⊎ (n ≤ counted_quiet b)
+    → counted_cpu_read (counted_clocks n b) prg prg_ram addr ≡ counted_cpu_read b prg prg_ram addr
+counted_clocks_read n b prg prg_ram addr holds =
+    let d : Counted = counted_clocks n b in
+    let read : Counted → Option ℕ = λ (x : Counted). counted_cpu_read x prg prg_ram addr in
+    elim (either (counts_328 b)) [
+        inr other ↦
+            let after : counts_328 d ≡ false = ap counts_328 (rest_counted n b) ∙ other in
+            no_noise d prg prg_ram addr after
+            ∙ ap (λ (x : Counted). quiet_read x prg prg_ram addr) (rest_counted n b)
+            ∙ sym (no_noise b prg prg_ram addr other)
+        | inl noisy ↦
+            let zeroth : n ≡ 0 =
+                elim holds [
+                    inl shut ↦
+                        let clash : true ≡ false = sym noisy ∙ shut in
+                        cc only (clash)
+                    | inr le ↦
+                        let none : counted_quiet b ≡ 0 = never_calm b noisy in
+                        omega only (le, none)
+                ] in
+            ap (λ k. read (counted_clocks k b)) zeroth ∙ ap read (counted_clocks_none b)
+    ]

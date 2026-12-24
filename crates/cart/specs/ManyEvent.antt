@@ -1,0 +1,323 @@
+-- The board of Nintendo's championships, mapper 105, in many clocks at once: `board/event.rt` has the sources.
+--
+-- Its counter stands at 0 while the MMC1's line for CHR A16 is high. In the chip's 4 KiB mode that line is the
+-- picture chip's matter too, whose address says which of two registers is on it: `event_whole` is false then,
+-- and nothing is said of the board's clock. The game itself stays in the other mode.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.cart.specs.Boards use
+    event_cpu_clock, event_cpu_read, event_irq, event_ppu_addr, mmc1_active_chr_bank, mmc1_cpu_clock
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_fixed, iterate_later, iterate_none, iterate_one, iterate_same
+from Rattle.cart.specs.ManyCounters use mmc1_clocks, mmc1_clocks_eq, mmc1_clocks_is, quiet_forever
+from Rattle.cart.types use board-event-Event as Event, board-mmc1-Mmc1 as Mmc1
+from RattleGenerated.Prelude use
+    Bool, List, Option, bit_and, cond, eqb, false, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌, ◌||◌
+from native.Bits use bit_and-two-pow-sub-one
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub event_whole : Event → Bool
+event_whole b = eqb (bit_and b.mmc1.control 16) 0
+
+-- The line, in that mode.
+abbrev pub event_high : Event → Bool
+event_high b = not (eqb (bit_and b.mmc1.chr_bank0 16) 0)
+
+abbrev pub event_own : Event → Event
+event_own b = cond (event_whole b) (event_cpu_clock b) b
+
+-- What the board's clock leaves, by whether the line is high.
+abbrev after_line : Event → (high : Bool) → (mmc1 : Mmc1) → (timer : ℕ) → Event
+after_line b high mmc1 timer = record b {
+    mmc1 = mmc1;
+    unlocked = b.unlocked || (high && not b.held);
+    held = high;
+    timer = cond high 0 timer;
+}
+
+pub event_clocks : (n : ℕ) → Event → Event
+event_clocks n b = iterate event_own n b
+
+pub event_clocks_is : (n : ℕ) (b : Event) → event_clocks n b ≡ iterate event_own n b
+unfolding event_clocks
+event_clocks_is n b = refl
+
+pub event_clocks_none : (b : Event) → event_clocks 0 b ≡ b
+unfolding event_clocks
+event_clocks_none b = iterate_none event_own b
+
+pub event_clocks_other : (n : ℕ) (b : Event) → event_whole b ≡ false → event_clocks n b ≡ b
+unfolding event_clocks
+event_clocks_other n b other = iterate_fixed event_own b (if_false (event_cpu_clock b) b other) n
+
+-- The MMC1's own clock is about the program's writes.
+abbrev cooled : Mmc1 → (n : ℕ) → Mmc1
+cooled m n = record m { write_cooldown = m.write_cooldown - n }
+
+cooled_is : (m : Mmc1) → mmc1_cpu_clock m ≡ cooled m 1
+cooled_is m = sym (iterate_one mmc1_cpu_clock m) ∙ sym (mmc1_clocks_is 1 m) ∙ mmc1_clocks_eq 1 m
+
+mask_30 : (x : ℕ) → bit_and (x % 2 ^ 32) 1073741823 ≡ x % 1073741824
+mask_30 x = let low = bit_and-two-pow-sub-one 30 (x % 2 ^ 32) in omega
+
+rises : (high held unlocked : Bool) → cond (high && not held) true unlocked ≡ (unlocked || (high && not held))
+rises true true true = refl
+rises true true false = refl
+rises true false true = refl
+rises true false false = refl
+rises false held true = refl
+rises false held false = refl
+
+-- `event_cpu_clock`, by what the clock has made of the MMC1.
+abbrev clock_with : Event → Mmc1 → Event
+clock_with b chip =
+    let high = not (eqb (bit_and (mmc1_active_chr_bank chip) 16) 0) in
+    record b {
+        mmc1 = chip;
+        unlocked = cond (high && not b.held) true b.unlocked;
+        held = high;
+        timer = cond high 0 (bit_and ((b.timer + 1) % 2 ^ 32) 1073741823);
+    }
+
+own_is : (b : Event) → event_whole b ≡ true
+    → event_own b ≡ after_line b (event_high b) (cooled b.mmc1 1) ((b.timer + 1) % 1073741824)
+own_is b whole =
+    let chip : Mmc1 = cooled b.mmc1 1 in
+    let line : ℕ → Event = λ (bank : ℕ).
+        let high = not (eqb (bit_and bank 16) 0) in
+        record b {
+            mmc1 = chip;
+            unlocked = cond (high && not b.held) true b.unlocked;
+            held = high;
+            timer = cond high 0 (bit_and ((b.timer + 1) % 2 ^ 32) 1073741823);
+        } in
+    if_true (event_cpu_clock b) b whole
+    ∙ ap (clock_with b) (cooled_is b.mmc1)
+    ∙ ap (λ (t : Bool). line (cond (t || not b.mmc1.ppu_a12) b.mmc1.chr_bank0 b.mmc1.chr_bank1)) whole
+    ∙ (λ i. record b {
+        mmc1 = chip;
+        unlocked = rises (event_high b) b.held b.unlocked i;
+        held = event_high b;
+        timer = cond (event_high b) 0 (mask_30 (b.timer + 1) i);
+    })
+
+abbrev event_at : Event → (n : ℕ) → Event
+event_at b n = after_line b (event_high b) (cooled b.mmc1 n) ((b.timer + n) % 1073741824)
+
+held_twice : (high held unlocked : Bool)
+    → (unlocked || (high && not held)) ≡ ((unlocked || (high && not held)) || (high && not high))
+held_twice true true true = refl
+held_twice true true false = refl
+held_twice true false true = refl
+held_twice true false false = refl
+held_twice false held true = refl
+held_twice false held false = refl
+
+counts_on : (high : Bool) (t k : ℕ)
+    → cond high 0 ((t + suc (suc k)) % 1073741824)
+        ≡ cond high 0 ((cond high 0 ((t + suc k) % 1073741824) + 1) % 1073741824)
+counts_on true t k = refl
+counts_on false t k = omega
+
+pub event_clocks_eq : (n : ℕ) (b : Event) → event_whole b ≡ true → 0 < n
+    → event_clocks n b
+        ≡ record b {
+            mmc1 = mmc1_clocks n b.mmc1;
+            unlocked = b.unlocked || (event_high b && not b.held);
+            held = event_high b;
+            timer = cond (event_high b) 0 ((b.timer + n) % 1073741824);
+        }
+unfolding event_clocks
+event_clocks_eq n b whole some =
+    let high : Bool = event_high b in
+    let w : ℕ = b.mmc1.write_cooldown in
+    let next : (k : ℕ) → event_at b (suc (suc k)) ≡ event_own (event_at b (suc k)) = λ k.
+        let x : Event = event_at b (suc k) in
+        let less : w - suc (suc k) ≡ w - suc k - 1 = omega in
+        (λ i. record b {
+            mmc1 = record b.mmc1 { write_cooldown = less i };
+            unlocked = held_twice high b.held b.unlocked i;
+            held = high;
+            timer = counts_on high b.timer k i;
+        })
+        ∙ sym (own_is x whole) in
+    sym (iterate_later event_own (event_at b) b (sym (own_is b whole)) next n some)
+    ∙ (λ i. after_line b high (sym (mmc1_clocks_eq n b.mmc1) i) ((b.timer + n) % 1073741824))
+
+-- ============================================================================
+-- What stays the same
+-- ============================================================================
+
+-- The board's own line, and what the program reads, change with the line for CHR A16, and the first when bits
+-- 25 to 28 of the counter do. The counter has 30 bits.
+abbrev event_calm : Event → ℕ
+event_calm b =
+    cond (event_high b)
+        (cond (b.held && eqb b.timer 0) quiet_forever 0)
+        (33554431 - b.timer % 33554432)
+
+abbrev pub event_quiet : Event → ℕ
+event_quiet b = cond (event_whole b && ltb b.timer 1073741824) (event_calm b) 0
+
+pub event_unquiet : (b : Event) → event_whole b ≡ false → event_quiet b ≡ 0
+event_unquiet b other = if_false (event_calm b) 0 (λ i. other i && ltb b.timer 1073741824)
+
+-- The line by the counter alone.
+abbrev due_at : Event → (t : ℕ) → Bool
+due_at b t = event_irq (record b { timer = t })
+
+same_line : (b : Event) (t : ℕ) → t / 33554432 ≡ b.timer / 33554432 → due_at b t ≡ event_irq b
+same_line b t same =
+    ap (λ (x : ℕ).
+        not (eqb (bit_and (x % 256) 16) 0)
+        && eqb (bit_and (bit_and (x % 256) b.switches) 15) (bit_and b.switches 15)) same
+
+event_waits : (b : Event) (k : ℕ) → 0 < k → b.timer < 1073741824 → k ≤ event_calm b
+    → cond (event_high b) 0 ((b.timer + k) % 1073741824) / 33554432 ≡ b.timer / 33554432
+event_waits b k some fits le =
+    let after : ℕ = (b.timer + k) % 1073741824 in
+    let rests : Bool = b.held && eqb b.timer 0 in
+    let part : ℕ → ℕ = λ (t : ℕ). t / 33554432 in
+    elim (either (event_high b)) [
+        inl high ↦
+            let few : k ≤ cond rests quiet_forever 0 =
+                subst (λ (m : ℕ). k ≤ m) (if_true (cond rests quiet_forever 0) (33554431 - b.timer % 33554432) high) le in
+            elim (either rests) [
+                inl is ↦
+                    let none : eqb b.timer 0 ≡ true = grind_qf only (is) in
+                    let zeroth : 0 ≡ b.timer = grind only (none) in
+                    ap part (if_true 0 after high ∙ zeroth)
+                | inr turns ↦
+                    let never : k ≤ 0 = subst (λ (m : ℕ). k ≤ m) (if_false quiet_forever 0 turns) few in
+                    omega only (some, never)
+            ]
+        | inr low ↦
+            let few : k ≤ 33554431 - b.timer % 33554432 =
+                subst (λ (m : ℕ). k ≤ m)
+                    (if_false (cond rests quiet_forever 0) (33554431 - b.timer % 33554432) low) le in
+            let same : after / 33554432 ≡ b.timer / 33554432 = omega only (few, fits) in
+            ap part (if_false 0 after low) ∙ same
+    ]
+
+none_yet : (b : Event) (k : ℕ) → k ≡ 0 → event_clocks k b ≡ b
+none_yet b k zeroth = ap (λ n. event_clocks n b) zeroth ∙ event_clocks_none b
+
+pub event_quiet_holds : (b : Event) (k : ℕ) → k ≤ event_quiet b → event_irq (event_clocks k b) ≡ event_irq b
+event_quiet_holds b k le =
+    let sure : Bool = event_whole b && ltb b.timer 1073741824 in
+    elim (either (eqb k 0)) [
+        inl none ↦
+            let zeroth : k ≡ 0 = grind only (none) in
+            ap event_irq (none_yet b k zeroth)
+        | inr other ↦ elim (either sure) [
+            inl on ↦
+                let some : 0 < k = grind only (other) in
+                let whole : event_whole b ≡ true = grind_qf only (on) in
+                let narrow : ltb b.timer 1073741824 ≡ true = grind_qf only (on) in
+                let fits : b.timer < 1073741824 = grind only (narrow) in
+                let within : k ≤ event_calm b = subst (λ (m : ℕ). k ≤ m) (if_true (event_calm b) 0 on) le in
+                ap event_irq (event_clocks_eq k b whole some)
+                ∙ same_line b (cond (event_high b) 0 ((b.timer + k) % 1073741824)) (event_waits b k some fits within)
+            | inr off ↦
+                let never : k ≤ 0 = subst (λ (m : ℕ). k ≤ m) (if_false (event_calm b) 0 off) le in
+                let zeroth : k ≡ 0 = omega only (never) in
+                ap event_irq (none_yet b k zeroth)
+        ]
+    ]
+
+-- Whether the next clock unlocks a bank of the ROM.
+abbrev pub event_turns : Event → Bool
+event_turns b = event_whole b && event_high b && not b.held
+
+or_false : (p : Bool) → p ≡ (p || false)
+or_false true = refl
+or_false false = refl
+
+event_unlocked : (b : Event) (k : ℕ) → event_turns b ≡ false → (event_clocks k b).unlocked ≡ b.unlocked
+event_unlocked b k still =
+    let seen : Event → Bool = λ (x : Event). x.unlocked in
+    elim (either (eqb k 0)) [
+        inl none ↦
+            let zeroth : k ≡ 0 = grind only (none) in
+            ap seen (none_yet b k zeroth)
+        | inr other ↦ elim (either (event_whole b)) [
+            inr no_clock ↦ ap seen (event_clocks_other k b no_clock)
+            | inl whole ↦
+                let some : 0 < k = grind only (other) in
+                let shut : (event_high b && not b.held) ≡ false = grind_qf only (still, whole) in
+                ap seen (event_clocks_eq k b whole some)
+                ∙ ap (λ (t : Bool). b.unlocked || t) shut
+                ∙ sym (or_false b.unlocked)
+        ]
+    ]
+
+-- The board without what its clock changes. The first of the two still says which banks the program has.
+abbrev event_kept : Event → Event
+event_kept b = record b { mmc1 = record b.mmc1 { write_cooldown = 0 }; held = false; timer = 0 }
+
+abbrev pub event_rest : Event → Event
+event_rest b = record b { mmc1 = record b.mmc1 { write_cooldown = 0 }; unlocked = false; held = false; timer = 0 }
+
+own_rest : (b : Event) → event_rest (event_own b) ≡ event_rest b
+own_rest b =
+    elim (either (event_whole b)) [
+        inl whole ↦ ap event_rest (own_is b whole)
+        | inr other ↦ ap event_rest (if_false (event_cpu_clock b) b other)
+    ]
+
+pub rest_event : (n : ℕ) (b : Event) → event_rest (event_clocks n b) ≡ event_rest b
+unfolding event_clocks
+rest_event n b = iterate_same event_own event_rest own_rest n b
+
+-- The clock never changes the chip's mode.
+pub event_own_whole : (b : Event) → event_whole (event_own b) ≡ event_whole b
+event_own_whole b = ap event_whole (own_rest b)
+
+pub event_clocks_whole : (n : ℕ) (b : Event) → event_whole (event_clocks n b) ≡ event_whole b
+event_clocks_whole n b = ap event_whole (rest_event n b)
+
+-- From $6000 on the program reads the same until then.
+pub event_clocks_read : (n : ℕ) (b : Event) (prg prg_ram : List ℕ) (addr : ℕ)
+    → (event_turns b ≡ false) ⊎ (n ≤ event_quiet b)
+    → event_cpu_read (event_clocks n b) prg prg_ram addr ≡ event_cpu_read b prg prg_ram addr
+event_clocks_read n b prg prg_ram addr holds =
+    let read : Event → Option ℕ = λ (x : Event). event_cpu_read x prg prg_ram addr in
+    let still : event_turns b ≡ false → read (event_clocks n b) ≡ read b = λ shut.
+        let rest : event_rest (event_clocks n b) ≡ event_rest b = rest_event n b in
+        λ i. read (record (rest i) { unlocked = event_unlocked b n shut i }) in
+    elim holds [
+        inl shut ↦ still shut
+        | inr le ↦ elim (either (event_turns b)) [
+            inr shut ↦ still shut
+            | inl turns ↦
+                let high : event_high b ≡ true = grind_qf only (turns) in
+                let rises_now : (b.held && eqb b.timer 0) ≡ false = grind_qf only (turns) in
+                let calm : event_calm b ≡ 0 =
+                    if_true (cond (b.held && eqb b.timer 0) quiet_forever 0) (33554431 - b.timer % 33554432) high
+                    ∙ if_false quiet_forever 0 rises_now in
+                let nothing : event_quiet b ≡ 0 =
+                    elim (either (event_whole b && ltb b.timer 1073741824)) [
+                        inl on ↦ if_true (event_calm b) 0 on ∙ calm
+                        | inr off ↦ if_false (event_calm b) 0 off
+                    ] in
+                let zeroth : n ≡ 0 = omega only (le, nothing) in
+                ap read (none_yet b n zeroth)
+        ]
+    ]
+
+-- ============================================================================
+-- The picture chip's address
+-- ============================================================================
+
+pub event_own_addressed : (b : Event) (addr : ℕ)
+    → event_ppu_addr (event_own b) addr ≡ event_own (event_ppu_addr b addr)
+event_own_addressed b addr =
+    elim (either (event_whole b)) [
+        inl whole ↦
+            ap (λ (x : Event). event_ppu_addr x addr) (own_is b whole) ∙ sym (own_is (event_ppu_addr b addr) whole)
+        | inr other ↦
+            ap (λ (x : Event). event_ppu_addr x addr) (if_false (event_cpu_clock b) b other)
+            ∙ sym (if_false (event_cpu_clock (event_ppu_addr b addr)) (event_ppu_addr b addr) other)
+    ]
