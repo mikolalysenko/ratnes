@@ -1,0 +1,148 @@
+//! What many lines of the picture need of the chip, without a step through each.
+//!
+//! Of what a line leaves in the chip, the next one uses little: where `v` goes,
+//! the two flags of the sprites, and the sprites that evaluation has found. So
+//! the lines after the first can be shown from `v`, `t` and sprite memory alone
+//! ([`below`], [`find`], [`address`]), and [`skip`] puts the chip in front of the
+//! last one, for `line::picture` and `line::fetches`. None of this draws anything
+//! or touches the cartridge.
+//!
+//! It needs `many::settled` and rendering on.
+#![dialect(Rust)]
+
+use crate::line;
+use crate::sprites;
+use crate::timing;
+use crate::Ppu;
+
+/// Where a line starts to fetch if the one before it started at `v`: a row further
+/// down, in the column of `t`.
+/// https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+pub fn below(ppu: &Ppu, v: u16) -> u16
+    ensures small { (v < 32768) → (result < 32768) }
+    ensures sem { result ≡ specs.horizontal_v ppu.now.t (specs.increment_y_v v) }
+{
+    (timing::row_below(v) & !0x041F) | (ppu.t & 0x041F)
+}
+
+/// The sprites that evaluation finds on some of the lines: for each line how many,
+/// up to eight, and their numbers in the order of sprite memory.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub struct OnLines {
+    counts: [u8; 240],
+    /// Eight places for each line.
+    numbers: [u8; 1920],
+}
+
+impl OnLines {
+    /// How many evaluation finds on line `line`.
+    #[inline]
+    pub fn count(&self, line: usize) -> usize
+        requires inside { line < 240 }
+        ensures sem { result ≡ specs.how_many self.now line }
+    {
+        self.counts[line] as usize
+    }
+
+    /// The number of the one that has `i` others before it.
+    #[inline]
+    pub fn number(&self, line: usize, i: usize) -> usize
+        requires inside { line < 240 }
+        requires place { i < 8 }
+        ensures sem { result ≡ specs.which self.now line i }
+    {
+        self.numbers[line * 8 + i] as usize
+    }
+}
+
+/// Those of the lines from `first` to `last`.
+pub fn find(ppu: &Ppu, first: usize, last: usize) -> OnLines
+    requires inside { last ≤ 240 }
+    ensures sem { specs.Listed 64 ppu.now first last result }
+{
+    let mut on = OnLines { counts: [0; 240], numbers: [0; 1920] };
+    let mut n: usize = 0;
+    while n < 64 {
+        add(ppu, &mut on, n, first, last);
+        n += 1;
+    }
+    on
+}
+
+/// Sprite `n` as well, for those of the lines that it is on and that have a place left.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn add(ppu: &Ppu, on: &mut OnLines, n: usize, first: usize, last: usize)
+    requires sprite { n < 64 }
+    requires inside { last ≤ 240 }
+    requires before { specs.Listed n ppu.now first last on.old }
+    ensures sem { specs.Listed (n + 1) ppu.now first last on.new }
+{
+    let y = ppu.oam[n * 4] as usize;
+    let under = y + line::tall(ppu.ctrl_out) as usize;
+    let until = if under < last { under } else { last };
+    let mut line = if y > first { y } else { first };
+    while line < until {
+        let count = on.counts[line];
+        if count < 8 {
+            on.numbers[line * 8 + count as usize] = n as u8;
+            on.counts[line] = count + 1;
+        }
+        line += 1;
+    }
+}
+
+/// Whether evaluation on line `line` takes a ninth sprite.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+pub fn crowded(ppu: &Ppu, on: &OnLines, line: usize) -> bool
+    requires inside { line < 240 }
+    requires listed { specs.ListedOn 64 ppu.now line on.now }
+    ensures sem { result ≡ specs.overflows 64 0 0 (specs.at_line line ppu.now) }
+{
+    if on.count(line) < 8 {
+        return false;
+    }
+    line::one_more(ppu, line as u16, on.number(line, 7) + 1)
+}
+
+/// Whether evaluation finds sprite `n` on line `line`, if it still has room for it.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+#[inline]
+pub fn on_line(ppu: &Ppu, line: u16, n: usize) -> bool
+    requires sprite { n < 64 }
+    ensures sem { result ≡ specs.on_line (specs.at_line line ppu.now) n }
+{
+    sprites::in_range(line, ppu.oam[n * 4], ppu.ctrl_out)
+}
+
+/// Where the low byte of the row is that sprite `n` shows on the line after `line`.
+/// The high one is eight further on.
+/// https://www.nesdev.org/wiki/PPU_OAM
+#[inline]
+pub fn address(ppu: &Ppu, line: u16, n: usize) -> u16
+    requires sprite { n < 64 }
+    ensures small { result < 8192 }
+    ensures sem { result ≡ specs.oam_address (specs.at_line line ppu.now) n }
+{
+    let row = (line & 0xFF).wrapping_sub(ppu.oam[n * 4] as u16);
+    sprites::sprite_pattern_addr(ppu.ctrl_out, row, ppu.oam[n * 4 + 1], ppu.oam[n * 4 + 2])
+}
+
+/// Puts the chip `n` lines on, where the fetches of the line go on from `v`. `over`
+/// says whether one of the lines between has taken a ninth sprite.
+pub fn skip(ppu: &mut Ppu, n: u16, v: u16, over: bool)
+    requires inside { ppu.old.scanline + n < 240 }
+    requires small { v < 32768 }
+    ensures sem { ppu.new ≡ specs.put_on n v over ppu.old }
+{
+    ppu.scanline += n;
+    ppu.v = v;
+    ppu.sprite_overflow = ppu.sprite_overflow || over;
+}
+
+/// The sprites' pixel that has left the chip last, `front`.
+/// https://www.nesdev.org/wiki/PPU_sprite_priority
+pub fn show_last(ppu: &mut Ppu, front: u8)
+    ensures sem { ppu.new ≡ specs.with_front front ppu.old }
+{
+    ppu.pixel.sprite = front;
+}

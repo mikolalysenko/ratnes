@@ -1,0 +1,338 @@
+-- The sprites of many lines in one search (`src/jump.rt`). Evaluation goes through sprite memory on every
+-- line. Here each of the 64 sprites goes once to all the lines that it is on, to the next of eight places
+-- of each (`listed_takes`), so that every line has in the end the numbers that its own evaluation finds
+-- (`Listed 64`). From them come what the sprites show (`oam_sprite_on` with `front_on_line`) and whether a
+-- line takes a ninth sprite (`crowded_by_number`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+-- - https://www.nesdev.org/wiki/PPU_OAM
+
+from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Choice use
+    and_false, cond_off, cond_on, elim_bool, leb_no, leb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Evaluation use count_on_line, on_line, one_more, overflows, room_for
+from Rattle.ppu.specs.Line use turned
+from Rattle.ppu.specs.Loads use sprite_row
+from Rattle.ppu.specs.Numbered use Nth, count_next, few_by_number, oam_sprite, over_by_number, room_bounds
+from Rattle.ppu.specs.Sprites use sprite_height_nat, sprite_pattern_addr
+from Rattle.ppu.types use Ppu, jump-OnLines as OnLines
+from RattleGenerated.Prelude use
+    Bool, bit_and, cond, eqb, false, leb, ltb, true, ◌&&◌, ◌||◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length, replicate, set
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- `p` on line `line`.
+abbrev pub at_line : ℕ → Ppu → Ppu
+at_line line p = record p { scanline = line }
+
+-- `p` put `n` lines on, where the fetches go on from `v`. `over` says whether one of them has taken a
+-- ninth sprite.
+abbrev pub put_on : ℕ → ℕ → Bool → Ppu → Ppu
+put_on n v over p = record p {
+  scanline = p.scanline + n;
+  v = v;
+  sprite_overflow = p.sprite_overflow || over;
+}
+
+-- ---- What is found ----
+
+-- How many sprites `o` has for line `line`, and the number of the one that has `i` others before it.
+abbrev pub how_many : OnLines → ℕ → ℕ
+how_many o line = get_or o.counts line 0
+
+abbrev pub which : OnLines → ℕ → ℕ → ℕ
+which o line i = get_or o.numbers (line * 8 + i) 0
+
+-- That these are what evaluation finds on that line among the first `n` of sprite memory.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub ListedOn : ℕ → Ppu → ℕ → OnLines → Type 0
+ListedOn n p line o =
+  (how_many o line ≡ room_for (count_on_line n 0 (at_line line p)))
+  × ((i : ℕ) → i < how_many o line → Nth (at_line line p) i (which o line i))
+
+-- The same for each line from line `first` up to line `last`.
+abbrev pub Listed : ℕ → Ppu → ℕ → ℕ → OnLines → Type 0
+Listed n p first last o = (line : ℕ) → first ≤ line → line < last → ListedOn n p line o
+
+-- Before the first sprite there is none.
+pub listed_none :
+  (p : Ppu) (first last : ℕ) (o : OnLines) → last ≤ 240 → o.counts ≡ replicate 240 0 → Listed 0 p first last o
+unfolding count_on_line
+listed_none p first last o h empty line _ below =
+  let inside : line < 240 = omega (h, below) in
+  let none : how_many o line ≡ 0 = ap (λ l. get_or l line 0) empty ∙ get_or-replicate 0 0 240 inside in
+  (none, λ i hi. absurd (omega (hi, none)))
+
+-- ---- One sprite more ----
+
+count-on : (n : ℕ) (q : Ppu) → on_line q n ≡ true → count_on_line (n + 1) 0 q ≡ count_on_line n 0 q + 1
+count-on n q e =
+  let next : n + 1 ≡ suc n = omega in
+  ap (λ m. count_on_line m 0 q) next
+  ∙ count_next n q
+  ∙ ap (λ b. count_on_line n 0 q + cond b 1 0) e
+
+count-off : (n : ℕ) (q : Ppu) → on_line q n ≡ false → count_on_line (n + 1) 0 q ≡ count_on_line n 0 q
+count-off n q e =
+  let next : n + 1 ≡ suc n = omega in
+  let none : count_on_line n 0 q + 0 ≡ count_on_line n 0 q = omega in
+  ap (λ m. count_on_line m 0 q) next
+  ∙ count_next n q
+  ∙ ap (λ b. count_on_line n 0 q + cond b 1 0) e
+  ∙ none
+
+-- It changes nothing for a line that it isn't on.
+listed-passes :
+  (n : ℕ) (p : Ppu) (line : ℕ) (o : OnLines) → on_line (at_line line p) n ≡ false →
+  ListedOn n p line o → ListedOn (n + 1) p line o
+listed-passes n p line o off h = (h.0 ∙ ap room_for (sym (count-off n (at_line line p) off)), h.1)
+
+-- Nor for one that has eight.
+listed-full :
+  (n : ℕ) (p : Ppu) (line : ℕ) (o : OnLines) → on_line (at_line line p) n ≡ true → 8 ≤ how_many o line →
+  ListedOn n p line o → ListedOn (n + 1) p line o
+listed-full n p line o on full h =
+  let q = at_line line p in
+  let before = count_on_line n 0 q in
+  let room = room_bounds before (how_many o line) h.0 in
+  let many : 8 ≤ before + 1 = omega (full, room.1) in
+  let eight : how_many o line ≡ 8 = omega (full, room.0) in
+  let still : room_for (count_on_line (n + 1) 0 q) ≡ 8 =
+    ap room_for (count-on n q on)
+    ∙ cond_off (ltb (before + 1) 8) (before + 1) 8 (ltb_no (before + 1) 8 many) in
+  (eight ∙ sym still, h.1)
+
+-- `o` with sprite `n` in the next place of line `line`.
+abbrev pub put_down : ℕ → ℕ → OnLines → OnLines
+put_down n line o = record o {
+  counts = set o.counts line (how_many o line + 1);
+  numbers = set o.numbers (line * 8 + how_many o line) n;
+}
+
+listed-takes :
+  (n : ℕ) (p : Ppu) (line : ℕ) (o : OnLines) → n < 64 → on_line (at_line line p) n ≡ true →
+  how_many o line < 8 → line < 240 → length o.counts ≡ 240 → length o.numbers ≡ 1920 →
+  ListedOn n p line o → ListedOn (n + 1) p line (put_down n line o)
+listed-takes n p line o hn on few inside size sizes h =
+  let q = at_line line p in
+  let m = how_many o line in
+  let o1 = put_down n line o in
+  let before = count_on_line n 0 q in
+  let room = room_bounds before m h.0 in
+  let all : m ≡ before = omega (room.1, room.2 few) in
+  let more : how_many o1 line ≡ m + 1 = get_or-set_same o.counts line (m + 1) 0 (omega (inside, size)) in
+  let sum : m + 1 ≡ before + 1 = omega (all) in
+  let fits : room_for (before + 1) ≡ before + 1 =
+    elim_bool (ltb (before + 1) 8)
+      (λ e. cond_on (ltb (before + 1) 8) (before + 1) 8 e)
+      (λ e.
+        let past : 8 ≤ before + 1 = (ltb-eq-false_iff (before + 1) 8).0 e in
+        let last : 8 ≡ before + 1 = omega (past, all, few) in
+        cond_off (ltb (before + 1) 8) (before + 1) 8 e ∙ last) in
+  (more ∙ sum ∙ sym fits ∙ ap room_for (sym (count-on n q on)),
+   λ i hi.
+     let low : i < m + 1 = omega (hi, more) in
+     elim_bool (ltb i m)
+       (λ e.
+         let old : i < m = (ltb-eq-true_iff i m).0 e in
+         let apart : line * 8 + m ≢ line * 8 + i = λ x. omega (x, old) in
+         subst (Nth q i) (sym (get_or-set-ne o.numbers (line * 8 + m) (line * 8 + i) n 0 apart)) (h.1 i old))
+       (λ e.
+         let least : m ≤ i = (ltb-eq-false_iff i m).0 e in
+         let last : i ≡ m = omega (least, low) in
+         let there : line * 8 + m < length o.numbers = omega (inside, few, sizes) in
+         let put : which o1 line i ≡ n =
+           ap (λ k. get_or (set o.numbers (line * 8 + m) n) (line * 8 + k) 0) last
+           ∙ get_or-set_same o.numbers (line * 8 + m) n 0 there in
+         let is : Nth q i n = (hn, on, sym (last ∙ all)) in
+         subst (Nth q i) (sym put) is))
+
+-- The other lines keep theirs.
+listed-apart :
+  (m n : ℕ) (p : Ppu) (line other : ℕ) (o : OnLines) → line ≢ other → how_many o line < 8 →
+  ListedOn m p other o → ListedOn m p other (put_down n line o)
+listed-apart m n p line other o ne few h =
+  let q = at_line other p in
+  let k = how_many o line in
+  let same : how_many (put_down n line o) other ≡ how_many o other =
+    get_or-set-ne o.counts line other (k + 1) 0 ne in
+  let most : how_many o other ≤ 8 = (room_bounds (count_on_line m 0 q) (how_many o other) h.0).0 in
+  (same ∙ h.0,
+   λ i hi.
+     let low : i < how_many o other = omega (hi, same) in
+     let apart : line * 8 + k ≢ other * 8 + i = λ x. ne (omega (x, few, low, most)) in
+     subst (Nth q i) (sym (get_or-set-ne o.numbers (line * 8 + k) (other * 8 + i) n 0 apart)) (h.1 i low))
+
+-- ---- The lines of a sprite ----
+
+-- A sprite is on as many lines as it has rows, from the one of its Y on.
+-- https://www.nesdev.org/wiki/PPU_OAM#Byte_0
+pub rows_on :
+  (p : Ppu) (line n : ℕ) → get_or p.oam (4 * n) 0 ≤ line →
+  line < get_or p.oam (4 * n) 0 + sprite_height_nat p.ctrl_out → on_line (at_line line p) n ≡ true
+rows_on p line n h1 h2 =
+  let y = get_or p.oam (4 * n) 0 in
+  let tall = sprite_height_nat p.ctrl_out in
+  let row : line - y < tall = omega (h1, h2) in
+  λ i. leb_yes y line h1 i && ltb_yes (line - y) tall row i
+
+rows-before : (p : Ppu) (line n : ℕ) → line < get_or p.oam (4 * n) 0 → on_line (at_line line p) n ≡ false
+rows-before p line n h =
+  let y = get_or p.oam (4 * n) 0 in
+  let tall = sprite_height_nat p.ctrl_out in
+  λ i. leb_no y line h i && ltb (line - y) tall
+
+rows-after :
+  (p : Ppu) (line n : ℕ) → get_or p.oam (4 * n) 0 + sprite_height_nat p.ctrl_out ≤ line →
+  on_line (at_line line p) n ≡ false
+rows-after p line n h =
+  let y = get_or p.oam (4 * n) 0 in
+  let tall = sprite_height_nat p.ctrl_out in
+  let past : tall ≤ line - y = omega (h) in
+  (λ i. leb y line && ltb_no (line - y) tall past i) ∙ and_false (leb y line)
+
+-- ---- One sprite on all its lines ----
+
+-- That sprite `n` has gone to the lines before line `now`, and the lines from there on have only those
+-- before it.
+abbrev pub Spread : ℕ → Ppu → ℕ → ℕ → ℕ → OnLines → Type 0
+Spread n p first last now o =
+  ((line : ℕ) → first ≤ line → line < last → line < now → ListedOn (n + 1) p line o)
+  × ((line : ℕ) → first ≤ line → line < last → now ≤ line → ListedOn n p line o)
+
+-- It begins at its first line, or at the first of all.
+pub spread_start :
+  (n : ℕ) (p : Ppu) (first last now : ℕ) (o : OnLines) →
+  (now ≤ first) ⊎ (now ≤ get_or p.oam (4 * n) 0) → Listed n p first last o → Spread n p first last now o
+spread_start n p first last now o early h =
+  (λ line h1 h2 h3.
+     let above : line < get_or p.oam (4 * n) 0 =
+       elim early [ inl a ↦ absurd (omega (a, h1, h3)) | inr a ↦ omega (a, h3) ] in
+     listed-passes n p line o (rows-before p line n above) (h line h1 h2),
+   λ line h1 h2 _. h line h1 h2)
+
+-- It is over past its last line, or past the last of all.
+pub spread_done :
+  (n : ℕ) (p : Ppu) (first last now : ℕ) (o : OnLines) →
+  (last ≤ now) ⊎ (get_or p.oam (4 * n) 0 + sprite_height_nat p.ctrl_out ≤ now) →
+  Spread n p first last now o → Listed (n + 1) p first last o
+spread_done n p first last now o late h line h1 h2 =
+  let under = get_or p.oam (4 * n) 0 + sprite_height_nat p.ctrl_out in
+  elim_bool (ltb line now)
+    (λ e. h.0 line h1 h2 ((ltb-eq-true_iff line now).0 e))
+    (λ e.
+      let from_now : now ≤ line = (ltb-eq-false_iff line now).0 e in
+      let past : under ≤ line =
+        elim late [ inl a ↦ absurd (omega (a, from_now, h2)) | inr a ↦ omega (a, from_now) ] in
+      listed-passes n p line o (rows-after p line n past) (h.1 line h1 h2 from_now))
+
+-- One line on, where there is a place left.
+pub spread_takes :
+  (n : ℕ) (p : Ppu) (first last now : ℕ) (o : OnLines) → n < 64 → on_line (at_line now p) n ≡ true →
+  how_many o now < 8 → last ≤ 240 → first ≤ now → now < last → length o.counts ≡ 240 →
+  length o.numbers ≡ 1920 → Spread n p first last now o → Spread n p first last (now + 1) (put_down n now o)
+spread_takes n p first last now o hn on few most from_first inside size sizes h =
+  let o1 = put_down n now o in
+  let near : now < 240 = omega (inside, most) in
+  let same : now ≤ now = omega in
+  let made : ListedOn (n + 1) p now o1 =
+    listed-takes n p now o hn on few near size sizes (h.1 now from_first inside same) in
+  (λ line h1 h2 h3.
+     elim_bool (eqb now line)
+       (λ e. subst (λ l. ListedOn (n + 1) p l o1) ((eqb-eq-true_iff now line).0 e) made)
+       (λ e.
+         let other : now ≢ line = (eqb-eq-false_iff now line).0 e in
+         listed-apart (n + 1) n p now line o other few (h.0 line h1 h2 (omega (h3, other)))),
+   λ line h1 h2 h3.
+     let other : now ≢ line = λ x. omega (x, h3) in
+     listed-apart n n p now line o other few (h.1 line h1 h2 (omega (h3))))
+
+-- And where there is none.
+pub spread_full :
+  (n : ℕ) (p : Ppu) (first last now : ℕ) (o : OnLines) → on_line (at_line now p) n ≡ true →
+  8 ≤ how_many o now → first ≤ now → now < last → Spread n p first last now o →
+  Spread n p first last (now + 1) o
+spread_full n p first last now o on full from_first inside h =
+  let same : now ≤ now = omega in
+  let made : ListedOn (n + 1) p now o = listed-full n p now o on full (h.1 now from_first inside same) in
+  (λ line h1 h2 h3.
+     elim_bool (eqb now line)
+       (λ e. subst (λ l. ListedOn (n + 1) p l o) ((eqb-eq-true_iff now line).0 e) made)
+       (λ e.
+         let other : now ≢ line = (eqb-eq-false_iff now line).0 e in
+         h.0 line h1 h2 (omega (h3, other))),
+   λ line h1 h2 h3. h.1 line h1 h2 (omega (h3)))
+
+-- ---- A ninth sprite ----
+
+-- A line with eight sprites takes a ninth if the search after the last of them finds one.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+pub crowded_by_number :
+  (p : Ppu) (line : ℕ) (o : OnLines) → ListedOn 64 p line o → 8 ≤ how_many o line →
+  let q = at_line line p in
+  let n = which o line 7 + 1 in
+  (which o line 7 < 64) × (overflows 64 0 0 q ≡ one_more (64 - n) n 0 q)
+crowded_by_number p line o h full =
+  let q = at_line line p in
+  let nth : Nth q 7 (which o line 7) = h.1 7 (omega (full)) in
+  (nth.0, over_by_number q (which o line 7) nth)
+
+-- One with fewer takes none.
+pub uncrowded :
+  (p : Ppu) (line : ℕ) (o : OnLines) → ListedOn 64 p line o → how_many o line < 8 →
+  overflows 64 0 0 (at_line line p) ≡ false
+uncrowded p line o h few =
+  let q = at_line line p in
+  let room = room_bounds (count_on_line 64 0 q) (how_many o line) h.0 in
+  few_by_number q (omega (few, room.2 few))
+
+-- ---- What a sprite shows ----
+
+-- Where the low byte of the row is that the line after `p`'s shows of sprite `s`.
+-- https://www.nesdev.org/wiki/PPU_OAM
+abbrev pub oam_address : Ppu → ℕ → ℕ
+oam_address p s =
+  sprite_pattern_addr p.ctrl_out (sprite_row p.scanline (get_or p.oam (4 * s) 0))
+    (get_or p.oam (4 * s + 1) 0) (get_or p.oam (4 * s + 2) 0)
+
+-- A sprite on the line has that row.
+row-there :
+  (p : Ppu) (s : ℕ) → p.scanline < 240 → on_line p s ≡ true →
+  leb (sprite_height_nat p.ctrl_out) (sprite_row p.scanline (get_or p.oam (4 * s) 0)) ≡ false
+row-there p s hl on =
+  let line = p.scanline in
+  let y = get_or p.oam (4 * s) 0 in
+  let tall = sprite_height_nat p.ctrl_out in
+  let test : (leb y line && ltb (line - y) tall) ≡ true = on in
+  let above : y ≤ line = (leb-eq-true_iff y line).0 (grind only (test)) in
+  let short : line - y < tall = (ltb-eq-true_iff (line - y) tall).0 (grind only (test)) in
+  let whole : line % 256 ≡ line = omega (hl) in
+  let low : bit_and line 255 ≡ line = bit_and-two-pow-sub-one 8 line ∙ whole in
+  let row : sprite_row line y ≡ line - y = omega (low, above, hl) in
+  leb_no tall (sprite_row line y) (omega (row, short))
+
+-- So its bytes are those of the pattern, the other way round if its attributes say so.
+-- https://www.nesdev.org/wiki/PPU_OAM#Byte_2
+pub oam_sprite_on :
+  (p : Ppu) (c : Cart) (s : ℕ) → p.scanline < 240 → on_line p s ≡ true →
+  let attr = get_or p.oam (4 * s + 2) 0 in
+  let byte = λ (a : ℕ). turned (cart_ppu_read_val c (bit_and a 16383) p.ciram) attr in
+  let place : ℕ × ℕ × ℕ = (get_or p.oam (4 * s + 3) 0, byte (oam_address p s), byte (oam_address p s + 8)) in
+  let t = oam_sprite p c s in
+  let place1 : ℕ × ℕ × ℕ = (t.0, t.1, t.2) in
+  place1 ≡ place
+oam_sprite_on p c s hl on =
+  let attr = get_or p.oam (4 * s + 2) 0 in
+  let byte = λ (a : ℕ). turned (cart_ppu_read_val c (bit_and a 16383) p.ciram) attr in
+  let there = row-there p s hl on in
+  λ i.
+    (get_or p.oam (4 * s + 3) 0,
+     cond (there i) 0 (byte (oam_address p s)),
+     cond (there i) 0 (byte (oam_address p s + 8)))
