@@ -103,20 +103,26 @@ fn height(ctrl: u8) -> u32 {
 fn evaluate(ppu: &mut Ppu, dot: u16, n: u32) {
     let mut at = dot;
     let end = dot + n as u16;
-    while at < end && at <= 64 {
-        tile::evaluate(ppu, at);
-        at += 1;
+    if at <= 64 {
+        let to = if end < 65 { end } else { 65 };
+        clear(ppu, at, to);
+        at = to;
     }
     while at < end {
         let pairs = (end - at) as u32 / 2;
-        let done = if ppu.sprite_overflow_pending || at == 65 || ppu.spr.eval_copy_step != 0 || ppu.oam_addr & 3 != 0 {
+        let done = if ppu.sprite_overflow_pending || at == 65 || ppu.spr.eval_copy_step != 0 {
             0
         } else if ppu.spr.eval_end {
-            rest(ppu, pairs)
+            if ppu.oam_addr & 3 != 0 { 0 } else { rest(ppu, pairs) }
+        } else if ending(ppu) {
+            0
         } else if ppu.spr.oam2_overflow {
+            pass_full(ppu, pairs)
+        } else if ppu.oam_addr & 3 != 0 {
             0
         } else {
-            pass_over(ppu, pairs)
+            let passed = pass_over(ppu, pairs);
+            if passed == 0 && pairs >= 4 { take(ppu) } else { passed }
         };
         if done == 0 {
             tile::evaluate(ppu, at);
@@ -138,29 +144,102 @@ fn rest(ppu: &mut Ppu, pairs: u32) -> u32 {
     pairs
 }
 
+/// The dots from `at` to 64, or before `to`, in which the second sprite
+/// memory is cleared.
+fn clear(ppu: &mut Ppu, at: u16, to: u16) {
+    if ppu.sprite_overflow_pending {
+        ppu.sprite_overflow = true;
+        ppu.sprite_overflow_pending = false;
+    }
+    // It writes in the even dots.
+    let mut writes = (to + 1) / 2 - (at + 1) / 2;
+    while writes > 0 {
+        ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize] = 0xFF;
+        sprites::inc_oam2_addr(ppu);
+        writes -= 1;
+    }
+    ppu.spr.oam_read_latch = 0xFF;
+    ppu.spr.eval_copy_step = 0;
+    ppu.spr.eval_end = false;
+    if to == 65 {
+        ppu.spr.oam2_addr = 0;
+        ppu.spr.oam2_overflow = false;
+    }
+}
+
+/// Whether the evaluation ends in the next dot.
+fn ending(ppu: &Ppu) -> bool {
+    let from = ppu.spr.eval_from;
+    from & 0xFC == 0xFC && !(ppu.spr.eval_copies && from & 3 != 3)
+}
+
 /// Pairs of dots with sprites that are not on the line, but for the last
 /// sprite. Gives their number.
 fn pass_over(ppu: &mut Ppu, pairs: u32) -> u32 {
-    let from = ppu.spr.eval_from;
-    if from & 0xFC == 0xFC && !(ppu.spr.eval_copies && from & 3 != 3) {
-        // The evaluation ends in the next dot.
+    let first = ppu.oam_addr as u32 / 4;
+    let last = if first + pairs < 63 { first + pairs } else { 63 };
+    let next = line::next_inside(ppu, first, last);
+    if next > first {
+        let addr = (next - 1) as u8 * 4;
+        let byte = ppu.oam[addr as usize];
+        ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize] = byte;
+        ppu.spr.oam_read_latch = byte;
+        ppu.spr.eval_from = addr;
+        ppu.spr.eval_copies = false;
+        ppu.oam_addr = addr + 4;
+        next - first
+    } else {
+        0
+    }
+}
+
+/// The four pairs of dots that take a sprite, if it is on the line and not
+/// the last. Gives 4 or, when it does nothing, 0.
+fn take(ppu: &mut Ppu) -> u32 {
+    let from = ppu.oam_addr as usize;
+    let to = (ppu.spr.oam2_addr & 0x1F) as usize;
+    if from >= 0xFC || to & 3 != 0 || (ppu.scanline as u32).wrapping_sub(ppu.oam[from] as u32) >= height(ppu.ctrl_out) {
         return 0;
     }
+    ppu.spr.secondary_oam[to] = ppu.oam[from];
+    ppu.spr.secondary_oam[to + 1] = ppu.oam[from + 1];
+    ppu.spr.secondary_oam[to + 2] = ppu.oam[from + 2] & 0xE3;
+    ppu.spr.secondary_oam[to + 3] = ppu.oam[from + 3];
+    ppu.spr.oam2_addr = (to as u8 + 4) & 0x1F;
+    ppu.spr.oam2_overflow = to == 28;
+    ppu.spr.oam_read_latch = ppu.oam[from + 3];
+    ppu.spr.eval_from = from as u8 + 3;
+    ppu.spr.eval_copies = true;
+    ppu.oam_addr = from as u8 + 4;
+    4
+}
+
+/// Pairs of dots with the second memory full, in which no byte looks like the
+/// line of a sprite. Gives their number.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+fn pass_full(ppu: &mut Ppu, pairs: u32) -> u32 {
     let row = ppu.scanline as u32;
     let tall = height(ppu.ctrl_out);
-    let mut addr = ppu.oam_addr as u32;
+    let shown = ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize];
+    let counts = row.wrapping_sub(shown as u32) < tall;
+    let mut from = ppu.spr.eval_from;
+    let mut addr = ppu.oam_addr;
     let mut n: u32 = 0;
-    while n < pairs && addr < 0xFC && row.wrapping_sub(ppu.oam[(addr & 0xFF) as usize] as u32) >= tall {
-        addr += 4;
+    while n < pairs && (n == 0 || from & 0xFC != 0xFC) {
+        let byte = ppu.oam[addr as usize] & (if addr & 3 == 2 { 0xE3 } else { 0xFF });
+        if row.wrapping_sub(byte as u32) < tall {
+            break;
+        }
+        from = addr;
+        let low = if counts && from & 0xFC != 0xFC { from.wrapping_add(1) & 3 } else { 0 };
+        addr = (from & 0xFC).wrapping_add(4) | low;
         n += 1;
     }
     if n > 0 {
-        let byte = ppu.oam[(addr - 4) as usize & 0xFF];
-        ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize] = byte;
-        ppu.spr.oam_read_latch = byte;
-        ppu.spr.eval_from = (addr - 4) as u8;
+        ppu.spr.oam_read_latch = shown;
+        ppu.spr.eval_from = from;
         ppu.spr.eval_copies = false;
-        ppu.oam_addr = addr as u8;
+        ppu.oam_addr = addr;
     }
     n
 }
