@@ -1,0 +1,343 @@
+-- Whole lines that render, where the cartridge makes steps of its own between the dots and takes notice
+-- of nothing on the bus but A12 (`Watches`). The chip and the screen come out as they do without those
+-- steps, and the cartridge has A12 at `line_level` in each dot: in a line of the picture from dot 1
+-- (`woven_line`) or dot 0 (`woven_line_from_start`), in the line before the picture from dot 2
+-- (`woven_frame`), and in both from dot 257 on (`woven_rest`). `weave` puts them together from the dots of
+-- the background's fetches (`Weave`), those of the sprites and the last four.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use nt_addr, pt_addr
+from Rattle.ppu.specs.Choice use below_eight, elim_bool, leb_no, leb_yes
+from Rattle.ppu.specs.Columns use line_window, picture_line, rest_of_column, take_columns
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add, iter_dot_one
+from Rattle.ppu.specs.Crowded use evaluation
+from Rattle.ppu.specs.Ends use EndAt, asked_at, end_dot_on_bus, first_dot, in_picture, skips_last
+from Rattle.ppu.specs.Evaluation use Found, evaluated, evaluated_by
+from Rattle.ppu.specs.Forget use crossed, found_by
+from Rattle.ppu.specs.Given use Takes
+from Rattle.ppu.specs.Levels use Answers, a12_name, a12_on_bus, a12_sprite_high, a12_tile
+from Rattle.ppu.specs.Line use start_is_ready
+from Rattle.ppu.specs.Loads use SpriteAt, at_sprite, sprite_dot_on_bus, sprite_place, sprite_row
+from Rattle.ppu.specs.Many use ppu_dot, settled
+from Rattle.ppu.specs.Plain use OnBus, PlainPicture
+from Rattle.ppu.specs.Sprites use spr_show_secondary, sprite_pattern_addr
+from Rattle.ppu.specs.Tiles use Bytes
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.specs.Units use Fetches, chip, chip_settled, judge_dots, paint_dots, raise
+from Rattle.ppu.specs.Unseen use passed, unseen_line
+from Rattle.ppu.specs.Watch use Watches, a12, dot_levels, line_level, see, see_stays, sprite_high, tiles_high
+from Rattle.ppu.specs.Weave use
+    Fetching, InLine, Speaks, Weaves, ahead_fetches, fetches_in_line, in_line, seen_fetches, unseen_fetches,
+    weave, weaves_on
+from Rattle.ppu.specs.Whole use Ready
+from Rattle.ppu.specs.Woven use woven_dot, woven_dot_suc
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, bit_and, cond, eqb, false, leb, ltb, refl, true, ◌&&◌
+from native.Bits use bit_and-le_right
+from native.Bool use eqb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or
+from std.Bool use true≢false
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The sprites' dots ----
+
+-- The chip `q` at dot `d` of 257 to 320, with the second memory of `p`: it is dot `j` of sprite `i`.
+abbrev Loading : Ppu → ℕ → Ppu → Type 0
+Loading p d q =
+  InLine p d q
+  × (q.spr.secondary_oam ≡ p.spr.secondary_oam)
+  × (i : ℕ) × (j : ℕ) × (d ≡ 8 * i + 257 + j) × (j < 8) × SpriteAt i j q
+
+-- The address of the low byte that the fetch registers of `q` stand for.
+abbrev row-place : Ppu → ℕ
+row-place q = sprite_pattern_addr q.ctrl_out q.spr.fetch_row q.spr.fetch_tile q.spr.fetch_attr
+
+-- A12 in each dot of a sprite: the two names are fetched first.
+place-high : (j : ℕ) → j < 8 → (q : Ppu) → a12 (sprite_place j q) ≡ (leb 4 j && a12 (row-place q))
+place-high =
+  let both : (q : Ppu) → a12 (row-place q + 8) ≡ a12 (row-place q) = λ q.
+    a12_sprite_high q.ctrl_out q.spr.fetch_row q.spr.fetch_tile q.spr.fetch_attr in
+  below_eight (λ j. (q : Ppu) → a12 (sprite_place j q) ≡ (leb 4 j && a12 (row-place q)))
+    (λ q. a12_name q.v) (λ q. a12_name q.v) (λ q. a12_name q.v) (λ q. a12_name q.v)
+    (λ _. refl) (λ _. refl) both both
+
+-- From the fourth dot on the fetch registers have the sprite's row, tile and attributes.
+row-high :
+  (p : Ppu) (d i j : ℕ) (q : Ppu) → InLine p d q → q.spr.secondary_oam ≡ p.spr.secondary_oam →
+  SpriteAt i j q → 3 ≤ j → a12 (row-place q) ≡ sprite_high p i
+row-high p d i j q line oam at hj =
+  let bytes = at.4 (omega (hj)) in
+  let attr = at.5 hj in
+  let high : ℕ → ℕ → ℕ → ℕ → Bool = λ ctrl row tile a. a12 (sprite_pattern_addr ctrl row tile a) in
+  (λ k. high q.ctrl_out (bytes.0 k) (bytes.1 k) (attr k))
+  ∙ (λ k.
+      high (line.5 k) (sprite_row (line.3 k) (get_or (oam k) (4 * i + 0) 0)) (get_or (oam k) (4 * i + 1) 0)
+        (bit_and (get_or (oam k) (4 * i + 2) 0) 227))
+
+load-level :
+  (tiles : Bool) (sprites : ℕ → Bool) (d i j : ℕ) → d ≡ 8 * i + 257 + j → i < 8 → j < 8 →
+  (leb 4 j && sprites i) ≡ line_level tiles sprites d
+load-level tiles sprites d i j place hi hj =
+  let e1 : j ≡ (d - 1) % 8 = omega (place, hj) in
+  let e2 : true ≡ leb 257 d = sym (leb_yes 257 d (omega (place))) in
+  let e3 : true ≡ leb d 320 = sym (leb_yes d 320 (omega (place, hi, hj))) in
+  let e4 : i ≡ (d - 257) / 8 = omega (place, hj) in
+  λ k. leb 4 (e1 k) && cond (e2 k && e3 k) (sprites (e4 k)) tiles
+
+-- The first dot of a sprite reads nothing.
+reads-late : (j : ℕ) → j < 8 → eqb (bit_and j 1) 0 ≡ false → 1 ≤ j
+reads-late =
+  below_eight (λ j. eqb (bit_and j 1) 0 ≡ false → 1 ≤ j)
+    (λ e. absurd (true≢false e)) (λ _. omega) (λ _. omega) (λ _. omega)
+    (λ _. omega) (λ _. omega) (λ _. omega) (λ _. omega)
+
+load-speaks :
+  (p : Ppu) → Fetches p → (d : ℕ) (q : Ppu) (vid : Video) → d < 321 → Loading p d q →
+  Speaks (Loading p) (line_level (tiles_high p) (sprite_high p)) p.ciram d q vid
+load-speaks p hl d q vid h2 h =
+  let line = h.0 in
+  let i = h.2 in
+  let j = h.3 in
+  let place = h.4 in
+  let hj = h.5 in
+  let at = h.6 in
+  let hi : i < 8 = omega (place, h2) in
+  let k = sprite_dot_on_bus d i j q vid hi hj line.0 line.1 (fetches_in_line p q d line hl) line.2 place at in
+  let after : ℕ → Ppu = λ byte. chip q (d + 1) k.0 (k.1 byte) (k.2 byte) in
+  let half = leb 4 j in
+  let mine : (half && a12 (row-place q)) ≡ (half && sprite_high p i) =
+    elim_bool (ltb j 4)
+      (λ e.
+        let low : half ≡ false = leb_no 4 j ((ltb-eq-true_iff j 4).0 e) in
+        (λ m. low m && a12 (row-place q)) ∙ (λ m. sym low m && sprite_high p i))
+      (λ e.
+        let late : 4 ≤ j = (ltb-eq-false_iff j 4).0 e in
+        ap (λ b. half && b) (row-high p d i j q line h.1 at (omega (late)))) in
+  let level : a12 (sprite_place j q) ≡ line_level (tiles_high p) (sprite_high p) d =
+    place-high j hj q ∙ mine ∙ load-level (tiles_high p) (sprite_high p) d i j place hi hj in
+  let more : (byte : ℕ) → byte < 256 → Loading p (suc d) (after byte) =
+    λ byte _.
+      let r = k.5 byte in
+      let now = in_line p q d line k.0 (k.1 byte) (k.2 byte) in
+      let oam : (after byte).spr.secondary_oam ≡ p.spr.secondary_oam = r.0 ∙ h.1 in
+      elim_bool (ltb j 7)
+        (λ e.
+          let less : j < 7 = (ltb-eq-true_iff j 7).0 e in
+          (now, oam, i, j + 1, omega (place), omega (less), r.2 less))
+        (λ e.
+          let last : j ≡ 7 = omega ((ltb-eq-false_iff j 7).0 e, hj) in
+          (now, oam, i + 1, 0, omega (place, last), omega, r.1 last)) in
+  (eqb (bit_and j 1) 0, sprite_place j q, after, k.3, k.4, (λ e. at.2 (reads-late j hj e)), level, line.6, more)
+
+-- What evaluation leaves of the second memory's address suits the first dot.
+first-at : (p : Ppu) → at_sprite 0 p ≡ true → SpriteAt 0 0 p
+first-at p h =
+  let e1 : p.spr.eval_copy_step ≡ 0 = grind only (h) in
+  let e2 : p.spr.oam2_overflow ≡ false = grind only (h) in
+  let e3 : eqb p.spr.oam2_addr (4 * 0) ≡ true = grind only (h) in
+  let e4 : p.spr.oam2_addr ≡ 4 * 0 = (eqb-eq-true_iff p.spr.oam2_addr (4 * 0)).0 e3 in
+  (e1, (λ _. (e2, e4)), (λ e. absurd (omega (e))), (λ e. absurd (omega (e))), (λ e. absurd (omega (e))),
+   (λ e. absurd (omega (e))))
+
+-- ---- The last four dots ----
+
+-- The chip `q` at dot `d` of 337 to 340. What follows is another line.
+abbrev Ending : Ppu → ℕ → Ppu → Type 0
+Ending p d q = d < 341 → InLine p d q × EndAt d q
+
+end-speaks :
+  (p : Ppu) → Fetches p → skips_last p ≡ false → (sprites : ℕ → Bool) (d : ℕ) (q : Ppu) (vid : Video) →
+  337 ≤ d → d < 341 → Ending p d q →
+  Speaks (Ending p) (line_level (tiles_high p) sprites) p.ciram d q vid
+end-speaks p hl skip sprites d q vid h1 h2 h =
+  let now = h h2 in
+  let line = now.0 in
+  let at = now.1 in
+  let k = end_dot_on_bus d q vid h1 h2 line.0 line.1 (fetches_in_line p q d line hl) (line.7 ∙ skip) line.2 at in
+  let held : eqb (bit_and d 1) 1 ≡ false → q.addr_latch < 256 = λ e.
+    elim_bool (eqb d 337)
+      (λ e1.
+        let first : d ≡ 337 = (eqb-eq-true_iff d 337).0 e1 in
+        let bad : true ≡ false = subst (λ m. eqb (bit_and m 1) 1 ≡ false) first e in
+        absurd (true≢false bad))
+      (λ e1. at.0 e1) in
+  let low : leb 4 ((d - 1) % 8) ≡ false = leb_no 4 ((d - 1) % 8) (omega (h1, h2)) in
+  let level : a12 (nt_addr q.v) ≡ line_level (tiles_high p) sprites d =
+    a12_name q.v
+    ∙ (λ m. sym low m && cond (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) (tiles_high p)) in
+  let more : (byte : ℕ) → byte < 256 → Ending p (suc d) (k.0 byte) =
+    λ byte _ less.
+      let r = k.3 byte (omega (less)) in
+      let x = chip q (d + 1) r.0 r.1 r.2 in
+      let there : d + 1 ≡ suc d = omega in
+      let stands : InLine p (suc d) x × EndAt (suc d) x =
+        (in_line p q d line r.0 r.1 r.2, subst (λ m. EndAt m x) there r.4) in
+      subst (λ (y : Ppu). InLine p (suc d) y × EndAt (suc d) y) (sym r.3) stands in
+  (eqb (bit_and d 1) 1, nt_addr q.v, k.0, k.1, k.2, held, level, line.6, more)
+
+-- ---- Dots 257 to 340 ----
+
+-- The end of a line that renders, of the picture or before it, in a frame that keeps its last dot. The
+-- second memory of `p` has the sprites whose patterns are fetched.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+pub woven_rest :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d → Answers here p.ciram →
+  settled p ≡ true → p.rendering_active ≡ true → Fetches p → skips_last p ≡ false →
+  p.dot ≡ 257 → at_sprite 0 p ≡ true →
+  Weaves here own (line_level (tiles_high p) (sprite_high p)) 257 84 p c d vid
+woven_rest here own ok p c d vid hc hd answers hs on hl skip dot start =
+  let level = line_level (tiles_high p) (sprite_high p) in
+  let h0 : InLine p 257 p = (hs, on, dot, refl, refl, refl, refl, refl) in
+  let a =
+    weave here own ok level (Loading p) p.ciram answers 64 257
+      (λ k q v _ l2 h. load-speaks p hl k q v (omega (l2)) h)
+      p c d vid hc hd (h0, refl, 0, 0, refl, omega, first-at p start) in
+  let r1 = iter_dot 64 p c vid in
+  let e1 = dot_levels own level 257 64 d in
+  let b =
+    ahead_fetches here own ok (sprite_high p) 16 321 p r1.0 r1.1 e1 r1.2 a.0.1 a.0.2 answers hl omega omega
+      (a.1.0, (λ e. absurd (true≢false e)), (λ e _. absurd (true≢false e)), refl) in
+  let r2 = iter_dot 16 r1.0 r1.1 r1.2 in
+  let e2 = dot_levels own level 321 16 e1 in
+  let last : Ending p 337 r2.0 = λ _.
+    (b.1.0, ((λ e. absurd (true≢false e)), (λ e. absurd (true≢false (sym e))))) in
+  let f =
+    weave here own ok level (Ending p) p.ciram answers 4 337
+      (λ k q v l1 l2 h. end-speaks p hl skip (sprite_high p) k q v l1 (omega (l2)) h)
+      r2.0 r2.1 e2 r2.2 b.0.1 b.0.2 last in
+  weaves_on here own level 257 64 20 p c d vid a.0 (weaves_on here own level 321 16 4 r1.0 r1.1 e1 r1.2 b.0 f.0)
+
+-- ---- A line of the picture ----
+
+-- All cartridges of `here` answer as one of them does.
+answers-here :
+  (here : Cart → Type 0) → PlainPicture OnBus here → (p : Ppu) (c : Cart) → here c → Bytes p c →
+  Answers here p.ciram
+answers-here here plain p c hc bytes d a hd ha =
+  subst (λ b. b < 256) (plain.2 c d a p.ciram ha hc hd) (bytes a ha)
+
+line-by :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d → Answers here p.ciram → Ready p →
+  p.scanline < 240 → p.dot ≡ 1 →
+  Weaves here own (line_level (tiles_high p) (sprite_high (evaluated p))) 1 340 p c d vid
+line-by here own ok p c d vid hc hd answers ready hl dot =
+  let sprites = sprite_high (evaluated p) in
+  let level = line_level (tiles_high p) sprites in
+  let start : Fetching p 1 p =
+    ((ready.0, ready.1, dot, refl, refl, refl, refl, refl), (λ e. absurd (true≢false e)),
+     (λ e _. absurd (true≢false e)), ready.2) in
+  let a = seen_fetches here own ok sprites 256 1 p c d vid hc hd answers hl omega omega start in
+  let r = iter_dot 256 p c vid in
+  let e = dot_levels own level 1 256 d in
+  let t = take_columns 32 0 p c in
+  let w = paint_dots (line_window p c) 256 1 p vid in
+  let q = chip p 257 (evaluated p) t.0 w.0 in
+  let judged : judge_dots 256 1 p ≡ evaluated p = evaluation p ready.0 ready.1 ready.3 ready.4 ready.5 ready.6 in
+  let whole : r ≡ (q, t.1, w.1) =
+    picture_line p c vid ready.0 ready.1 hl dot ready.2 ∙ (λ i. (chip p 257 (judged i) t.0 w.0, t.1, w.1)) in
+  let hc1 : here t.1 = subst (λ (y : Ppu × Cart × Video). here y.1) whole a.0.1 in
+  let b : Weaves here own level 257 84 q t.1 e w.1 =
+    woven_rest here own ok q t.1 e w.1 hc1 a.0.2 answers (chip_settled p 257 (evaluated p) t.0 w.0) refl
+      (inl hl) (in_picture q hl) refl refl in
+  weaves_on here own level 1 256 84 p c d vid a.0
+    (subst (λ (y : Ppu × Cart × Video). Weaves here own level 257 84 y.0 y.1 e y.2) (sym whole) b)
+
+-- Dots 1 to 340. `c` is the cartridge that the closed forms of `Given` have, and `d` the one with steps
+-- of its own.
+-- https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub woven_line :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d → Takes p c → p.scanline < 240 → p.dot ≡ 1 →
+  Weaves here own (line_level (tiles_high p) (sprite_high (evaluated p))) 1 340 p c d vid
+woven_line here own ok p c d vid hc hd h hl dot =
+  line-by here own ok p c d vid hc hd (answers-here here ok.0 p c hc h.3.0)
+    (start_is_ready p h.2 h.0 h.1 h.4 h.5) hl dot
+
+-- Dots 0 to 340. In dot 0 A12 is that of the background's tiles.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
+pub woven_line_from_start :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d → Takes p c → p.scanline < 240 → p.dot ≡ 0 →
+  p.bg.latch_nt < 256 →
+  let r = iter_dot 341 p c vid in
+  let e =
+    dot_levels own (line_level (tiles_high p) (sprite_high (evaluated p))) 1 340
+      (see (tiles_high p) (own 0 d)) in
+  (woven_dot own 341 p d vid ≡ (r.0, e, r.2)) × here r.1 × here e
+woven_line_from_start here own ok p c d vid hc hd h hl dot name =
+  let ready = start_is_ready p h.2 h.0 h.1 h.4 h.5 in
+  let a = bit_and (pt_addr p) 16383 in
+  let on_bus : a < 16384 = omega (bit_and-le_right (pt_addr p) 16383) in
+  let high : a12 a ≡ tiles_high p = a12_on_bus (pt_addr p) ∙ a12_tile p p.bg.latch_nt name in
+  let p1 = crossed p in
+  let d0 = own 0 d in
+  let h0 : here d0 = ok.3 d 0 hd in
+  let c1 = cart_ppu_addr c a in
+  let hc1 : here c1 = ok.0.0 c a on_bus hc in
+  let d1 = see (tiles_high p) d0 in
+  let hd1 : here d1 = see_stays here own ok (tiles_high p) d0 h0 in
+  let sees : cart_ppu_addr d0 a ≡ d1 = ok.1 d0 a on_bus h0 ∙ ap (λ b. see b d0) high in
+  let first : iter_dot 1 p c vid ≡ (p1, c1, vid) = first_dot p c vid h.0 h.1 hl dot ready.2 in
+  let other : ppu_dot p d0 vid ≡ (p1, d1, vid) =
+    sym (iter_dot_one p d0 vid) ∙ first_dot p d0 vid h.0 h.1 hl dot ready.2 ∙ (λ i. (p1, sees i, vid)) in
+  let r1 = iter_dot 340 p1 c1 vid in
+  let plain : iter_dot 341 p c vid ≡ r1 =
+    iter_dot_add 1 340 p c vid ∙ (λ i. let x = first i in iter_dot 340 x.0 x.1 x.2) in
+  let place : (k : ℕ) → suc k ≡ 1 + k = λ k. omega in
+  let still : settled p1 ≡ true = chip_settled p 1 (spr_show_secondary (raise p)) (asked_at a p) p in
+  let ready1 : Ready p1 = (still, refl, ready.2, ready.3, ready.4, ready.5, ready.6, ready.7) in
+  let found = found_by p1 p refl refl refl in
+  let level : (ℕ → Bool) → ℕ → Bool = line_level (tiles_high p) in
+  let old = sprite_high (evaluated p1) in
+  let sprites = sprite_high (evaluated p) in
+  let same : old ≡ sprites = λ i n.
+    let f : Found = found i in
+    sprite_high (evaluated_by 0 f.1 false p) n in
+  let b0 : Weaves here own (level old) 1 340 p1 c1 d1 vid =
+    line-by here own ok p1 c1 d1 vid hc1 hd1 (answers-here here ok.0 p c hc h.3.0) ready1 hl refl in
+  let b = subst (λ (s : ℕ → Bool). Weaves here own (level s) 1 340 p1 c1 d1 vid) same b0 in
+  let e = dot_levels own (level sprites) 1 340 d1 in
+  let woven : woven_dot own 341 p d vid ≡ (r1.0, e, r1.2) =
+    woven_dot_suc own 340 p d vid
+    ∙ ap (λ (y : Ppu × Cart × Video). woven_dot (λ k. own (suc k)) 340 y.0 y.1 y.2) other
+    ∙ (λ i. woven_dot (λ k. own (place k i)) 340 p1 d1 vid)
+    ∙ b.0 in
+  (woven ∙ (λ i. ((sym plain i).0, e, (sym plain i).2)), subst here (λ i. (sym plain i).1) b.1, b.2)
+
+-- ---- The line before the picture ----
+
+-- Dots 2 to 340, in a frame that keeps its last dot. The sprites are those that the second memory still
+-- has.
+-- https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+pub woven_frame :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d →
+  settled p ≡ true → p.rendering_active ≡ true → Bytes p c → p.addr_latch < 256 →
+  p.scanline ≡ (region_timing p.region).pre_render_line → p.dot ≡ 2 → skips_last p ≡ false →
+  Weaves here own (line_level (tiles_high p) (sprite_high p)) 2 339 p c d vid
+woven_frame here own ok p c d vid hc hd hs on bytes ha hl dot skip =
+  let level = line_level (tiles_high p) (sprite_high p) in
+  let answers = answers-here here ok.0 p c hc bytes in
+  let start : Fetching p 2 p =
+    ((hs, on, dot, refl, refl, refl, refl, refl), (λ _. ha), (λ _ e. absurd (true≢false e)), refl) in
+  let a = unseen_fetches here own ok (sprite_high p) 255 2 p c d vid hc hd answers hl omega omega start in
+  let r = iter_dot 255 p c vid in
+  let e = dot_levels own level 2 255 d in
+  let b = rest_of_column 0 p c in
+  let t = take_columns 31 1 b.0 b.1 in
+  let q = chip p 257 (passed p) t.0 p in
+  let whole : r ≡ (q, t.1, vid) = unseen_line p c vid hs on hl dot in
+  let hc1 : here t.1 = subst (λ (y : Ppu × Cart × Video). here y.1) whole a.0.1 in
+  let f : Weaves here own level 257 84 q t.1 e vid =
+    woven_rest here own ok q t.1 e vid hc1 a.0.2 answers (chip_settled p 257 (passed p) t.0 p) refl (inr hl)
+      skip refl refl in
+  weaves_on here own level 2 255 84 p c d vid a.0
+    (subst (λ (y : Ppu × Cart × Video). Weaves here own level 257 84 y.0 y.1 e y.2) (sym whole) f)
