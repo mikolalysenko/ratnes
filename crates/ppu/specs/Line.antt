@@ -5,18 +5,28 @@
 -- - https://www.nesdev.org/wiki/PPU_scrolling
 -- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.ppu.specs.Choice use elim_bool
-from Rattle.ppu.specs.Counters use Fresh
-from Rattle.ppu.specs.Front use Sized
+from Rattle.ppu.specs.Columns use Column
+from Rattle.ppu.specs.Counters use Fresh, sprites_show
+from Rattle.ppu.specs.Ends use take_names
+from Rattle.ppu.specs.Evaluation use evaluated
+from Rattle.ppu.specs.Front use Sized, slid
+from Rattle.ppu.specs.Loads use color_in, entry_byte, sprite_bits, sprite_row
 from Rattle.ppu.specs.Many use settled
-from Rattle.ppu.specs.Units use horizontal_v, shots_of, vertical_v
+from Rattle.ppu.specs.Sprites use spr_apply_counting_reset, sprite_height_nat
+from Rattle.ppu.specs.Tiles use
+    Tile, last_window, mix, right_of, sprites_on, tile_of, tile_pixel, with_columns
+from Rattle.ppu.specs.Timing use finish_frame_ppu, increment_y_v
+from Rattle.ppu.specs.Units use Shots, horizontal_v, raise, shots_of, vertical_v, with_shots
+from Rattle.ppu.specs.Unseen use passed
 from Rattle.ppu.specs.Whole use Ready
-from Rattle.ppu.types use Ppu
-from RattleGenerated.Prelude use Bool, cond, eqb, false, leb, not, refl, true, ◌&&◌
+from Rattle.ppu.types use Ppu, line-Column as Fetched, line-Tile as Pattern
+from RattleGenerated.Prelude use Bool, List, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
 from native.Bool use eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff
-from native.List use get_or, length
+from native.List use get_or, length, set
 from std.Bool use beq
+from std.List use [], ◌∷◌
 from std.Path use subst, ◌≡◌
 
 -- ---- Where a line starts ----
@@ -130,3 +140,151 @@ abbrev pub next_start : Bool → ℕ → ℕ → ℕ
 next_start before t v =
   let v1 = horizontal_v t v in
   cond before (vertical_v t v1) v1
+
+-- ---- Columns and tiles ----
+
+-- The bytes of a column as `line.rt` holds them, and those of a row of a tile.
+abbrev pub bytes_of : Fetched → Column
+bytes_of k = (k.name, k.attr, k.lo, k.hi)
+
+abbrev pub tile_row : Pattern → Tile
+tile_row t = (t.lo, t.hi, t.pal_lo, t.pal_hi)
+
+-- ---- Dots 1 to 256 ----
+
+-- What column `x` shows, from column 248 on, as an address in the palette: the tile `a` starts as many
+-- columns before 248 as `fine_x` says, and `b` comes after it.
+-- https://www.nesdev.org/wiki/PPU_rendering#Preface
+abbrev pub late_dot : Ppu → Tile → Tile → ℕ → ℕ
+late_dot p a b x =
+  let at = x - 248 + bit_and p.pixel.fine_x 7 in
+  let back = cond (ltb at 8) (tile_pixel p a at x) (tile_pixel p b (at - 8) x) in
+  (mix back (sprites_on p (sprites_show 8 0 x p) x) x).1
+
+-- `p` with what the way of the pixels holds at dot 257, after these two tiles.
+abbrev pub leave_pixels : Tile → Tile → Ppu → Ppu
+leave_pixels a b p =
+  let w = last_window a b in
+  record p { pixel = record p.pixel {
+    tile_lo = w.0;
+    tile_hi = w.1;
+    attr_lo = w.2;
+    attr_hi = w.3;
+    sprite = sprites_show 8 0 255 p;
+    color = color_in p (late_dot p a b 252);
+    out = late_dot p a b 253 ∷ late_dot p a b 254 ∷ [];
+  } }
+
+-- Slot `i` of the sprites after the 256 dots of a line that it has started at its place: the counter has
+-- run out, and of the pattern there is what lies beyond the right edge.
+-- https://www.nesdev.org/wiki/PPU_rendering#Preface
+abbrev pub spend_shot : ℕ → Shots → Shots
+spend_shot i s =
+  let x = get_or s.0 i 0 in
+  (set s.0 i (x - 256), set s.1 i (leb x 256), set s.2 i (slid (256 - x) (get_or s.2 i 0)),
+   set s.3 i (slid (256 - x) (get_or s.3 i 0)))
+
+unfoldable pub spend_shots : ℕ → ℕ → Shots → Shots
+spend_shots zero _ s = s
+spend_shots (suc n) i s = spend_shots n (i + 1) (spend_shot i s)
+
+pub spend_none : (i : ℕ) (s : Shots) → spend_shots 0 i s ≡ s
+unfolding spend_shots
+spend_none _ _ = refl
+
+pub spend_next : (n i : ℕ) (s : Shots) → spend_shots (suc n) i s ≡ spend_shots n (i + 1) (spend_shot i s)
+unfolding spend_shots
+spend_next _ _ _ = refl
+
+-- `p` at dot 257 as the 32 columns of a line from `v` on leave the background's registers: `k` is the
+-- last of them, and `left` the tile before it.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+abbrev pub end_row : Tile → Column → ℕ → Ppu → Ppu
+end_row left k v p =
+  record (with_columns p (right_of v 31) (increment_y_v (right_of v 32)) left k) { dot = 257 }
+
+-- What `line::picture` makes of `p`: `a`, `b` and `d` are the last three of the line's columns, and `hit`
+-- says whether sprite 0 meets the background.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+abbrev pub picture_done : Bool → Column → Column → Column → Ppu → Ppu
+picture_done hit a b d p =
+  let one = tile_of a (right_of p.v 29) in
+  let two = tile_of b (right_of p.v 30) in
+  let x = leave_pixels one two p in
+  let y = with_shots x (spend_shots 8 0 (shots_of x)) in
+  end_row two d p.v (evaluated (record y { sprite0_hit = y.sprite0_hit || hit }))
+
+-- What `line::unseen` makes of it on the line before the picture, with that line's last two columns.
+-- https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+abbrev pub unseen_done : Column → Column → Ppu → Ppu
+unseen_done b d p = end_row (tile_of b (right_of p.v 30)) d p.v (passed p)
+
+-- ---- Dots 257 to 340 ----
+
+-- Whether sprite `i` of the secondary OAM has a row on this line, so that its pattern counts.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+abbrev pub has_row : Ppu → ℕ → Bool
+has_row p i = ltb (sprite_row p.scanline (entry_byte p i 0)) (sprite_height_nat p.ctrl_out)
+
+-- `p` with the registers of sprite `i`, where `lo` and `hi` are the bytes of its row in the pattern.
+abbrev pub load_sprite : ℕ → ℕ → ℕ → Ppu → Ppu
+load_sprite i lo hi p =
+  let row = sprite_row p.scanline (entry_byte p i 0) in
+  let attr = bit_and (entry_byte p i 2) 227 in
+  record p { spr = record p.spr {
+    fetch_attr = attr;
+    attr = set p.spr.attr i attr;
+    x = set p.spr.x i (entry_byte p i 3);
+    pat_lo = set p.spr.pat_lo i (sprite_bits p.ctrl_out row attr lo);
+    pat_hi = set p.spr.pat_hi i (sprite_bits p.ctrl_out row attr hi);
+  } }
+
+-- The same for `n` sprites from sprite `i` on, with the bytes in lists.
+unfoldable pub load_sprites : ℕ → ℕ → List ℕ → List ℕ → Ppu → Ppu
+load_sprites zero _ _ _ p = p
+load_sprites (suc n) i lo hi p = load_sprites n (i + 1) lo hi (load_sprite i (get_or lo i 0) (get_or hi i 0) p)
+
+pub load_none : (i : ℕ) (lo hi : List ℕ) (p : Ppu) → load_sprites 0 i lo hi p ≡ p
+unfolding load_sprites
+load_none _ _ _ _ = refl
+
+pub load_next :
+  (n i : ℕ) (lo hi : List ℕ) (p : Ppu) →
+  load_sprites (suc n) i lo hi p ≡ load_sprites n (i + 1) lo hi (load_sprite i (get_or lo i 0) (get_or hi i 0) p)
+unfolding load_sprites
+load_next _ _ _ _ _ = refl
+
+-- The sprite unit where the secondary OAM shows its first byte again.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub show_first : Ppu → Ppu
+show_first p =
+  let first = get_or p.spr.secondary_oam 0 0 in
+  record p { spr = record p.spr {
+    oam_read_latch = first;
+    fetch_row = (bit_and p.scanline 255 + 65536 - first) % 65536;
+    fetch_tile = first;
+  } }
+
+-- `p` with what dots 257 to 340 fetch: the sprites with their patterns `lo` and `hi`, the columns `a` and
+-- `b` of the next line, and a name that no tile uses. `before` says that this is the line before the
+-- picture.
+abbrev pub fetched_by : Bool → List ℕ → List ℕ → Column → Column → ℕ → Ppu → Ppu
+fetched_by before lo hi a b name p =
+  let x = record (raise p) {
+    oam_addr = 0;
+    spr = record p.spr { is_zero = set p.spr.is_zero 0 p.spr.sprite0_in_next };
+  } in
+  let q = load_sprites 8 0 lo hi x in
+  let v = next_start before q.t q.v in
+  let r = with_columns q (right_of v 1) (right_of v 2) (tile_of a v) b in
+  spr_apply_counting_reset (show_first (take_names r (name, name)))
+
+-- What `line::fetches` makes of `p`.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+abbrev pub fetches_done : Bool → List ℕ → List ℕ → Column → Column → ℕ → Ppu → Ppu
+fetches_done before lo hi a b name p =
+  let x = record p { pixel = record p.pixel { color = color_in p 0; out = 0 ∷ 0 ∷ [] } } in
+  let q = fetched_by false lo hi a b name x in
+  cond before
+    (finish_frame_ppu (fetched_by true lo hi a b name p))
+    (record q { scanline = q.scanline + 1; dot = 0 })

@@ -1,0 +1,749 @@
+-- Sprite 0's hit from a few bytes, as `line::zero_bits`, `line::zero_tile`, `line::held_shape` and
+-- `line::meets` find it. In a line that starts with `at_start` only the first slot can hold sprite 0, so
+-- a hit needs an opaque pixel of that slot over an opaque one of the background. The slot shows eight
+-- pixels in a row, and under them are pixels of two tiles that stand side by side. So the hits of the
+-- line (`strikes`) come from one byte of the sprite and one for each of the tiles (`zero_hits`), and the
+-- sprite's alone can say that there is none (`zero_misses`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+-- - https://www.nesdev.org/wiki/PPU_rendering#Preface
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Choice use
+    and_true, cond_holds, cond_off, cond_on, cond_same, elim_bool, eqb_no, leb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Counters use sprite_pixel, sprites_show
+from Rattle.ppu.specs.Line use at_start, start_has_one_zero
+from Rattle.ppu.specs.Tiles use
+    Row, Tile, Wide, bit_is, digit, left_bit, line_dot, real_row, right_bit, row_tile, sprites_on, strikes,
+    tile_color, tile_palette, tile_pixel
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.Bits use
+    bit_and-bit_or_distrib_left, bit_and-le_right, bit_and-two-pow, bit_and-zero, bit_and_run,
+    bit_or-div-two-pow, bit_or-eq-zero_iff, bit_or-lt-two-pow, bit_or-mod-two-pow, eq_of_test_bit-eq_of_lt,
+    test_bit, test_bit-bit_and, test_bit-bit_or, test_bit-cond, test_bit-div-two-pow, test_bit-mod-two-pow,
+    test_bit-mul-two-pow, test_bit-two-pow, test_bit-two-pow-sub-one, zero-test_bit
+from native.Bool use
+    eqb-eq-false_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or
+from std.Bool use true≢false
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- ---- What the code computes ----
+
+-- The opaque pixels of a row of a tile, the first in the highest bit.
+abbrev pub shape_of : Tile → ℕ
+shape_of t = bit_or t.0 t.1
+
+-- Sprite 0's opaque pixels that can meet the background on this line, the first in the highest bit. There
+-- are none if it has met it already. Column 255 never counts, and the first eight only where both show.
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+abbrev pub zero_bits : Ppu → ℕ
+zero_bits p =
+  let x = get_or p.spr.x 0 0 in
+  let bits = bit_or (get_or p.spr.pat_lo 0 0) (get_or p.spr.pat_hi 0 0) in
+  cond (p.sprite0_hit || not (get_or p.spr.is_zero 0 false) || not (eqb (bit_and p.mask_out 24) 24)) 0
+    (cond (ltb 247 x) (bit_and bits ((65280 / 2 ^ (255 - x)) % 256))
+      (cond (ltb x 8 && not (eqb (bit_and p.mask_out 6) 6)) (bit_and bits ((255 / 2 ^ (8 - x)) % 256)) bits))
+
+-- Which pixel of the line's row of tiles is under the first of them, and which tile that is.
+abbrev pub zero_place : Ppu → ℕ
+zero_place p = get_or p.spr.x 0 0 + bit_and p.pixel.fine_x 7
+
+abbrev pub zero_tile : Ppu → ℕ
+zero_tile p = zero_place p / 8
+
+-- The opaque pixels of tile `k` of the line, one of the two that the shift registers hold.
+abbrev pub held_shape : Ppu → ℕ → ℕ
+held_shape p k =
+  let both = bit_or p.bg.shift_pat_lo p.bg.shift_pat_hi in
+  cond (eqb k 0) (both / 256 % 256) (both % 256)
+
+-- Whether `bits` meet the opaque pixels of tile `zero_tile p` and of the one after it.
+abbrev under : Ppu → ℕ → ℕ → ℕ
+under p l r = (l * 256 + r) / 2 ^ (8 - zero_place p % 8) % 256
+
+abbrev pub meets : Ppu → ℕ → ℕ → ℕ → Bool
+meets p bits l r = not (eqb (bit_and bits (under p l r)) 0)
+
+-- ---- Small tools ----
+
+both-ways : (a b : Bool) → (a ≡ true → b ≡ true) → (b ≡ true → a ≡ true) → a ≡ b
+both-ways true _ f _ = sym (f refl)
+both-ways false true _ g = g refl
+both-ways false false _ _ = refl
+
+and-turn : (a b : Bool) → (a && b) ≡ (b && a)
+and-turn true true = refl
+and-turn true false = refl
+and-turn false true = refl
+and-turn false false = refl
+
+-- The first of `k` tests that holds, or that none does.
+find :
+  (k : ℕ) (f : ℕ → Bool) →
+  ((j : ℕ) × (j < k) × (f j ≡ true)) ⊎ ((j : ℕ) → j < k → f j ≡ false)
+find zero _ = inr (λ j h. absurd (omega (h)))
+find (suc k) f =
+  elim_bool (f k)
+    (λ e. inl (k, omega, e))
+    (λ e.
+      elim (find k f)
+        [ inl s ↦ inl (s.0, omega (s.1), s.2)
+        | inr none ↦
+            inr (λ j h.
+              elim_bool (leb k j)
+                (λ e1.
+                  let above : k ≤ j = (leb-eq-true_iff k j).0 e1 in
+                  let same : j ≡ k = omega (above, h) in
+                  ap f same ∙ e)
+                (λ e1. none j ((leb-eq-false_iff k j).0 e1)))
+        ])
+
+-- A byte that isn't 0 has a digit that is set.
+digit-of : (n : ℕ) → n < 256 → n ≢ 0 → (j : ℕ) × (j < 8) × (test_bit n j ≡ true)
+digit-of n h some =
+  elim (find 8 (test_bit n))
+    [ inl s ↦ s
+    | inr none ↦
+        let nothing : n ≡ 0 =
+          eq_of_test_bit-eq_of_lt 8 n 0 h omega (λ j hj. none j hj ∙ sym (zero-test_bit j)) in
+        absurd (some nothing)
+    ]
+
+below-32 : (x : ℕ) → x < 32 → bit_and x 32 ≡ 0
+below-32 x h = omega (bit_and_run x 32, bit_and-zero x, h)
+
+-- ---- Which bits of `$2001` count ----
+
+pick-24 :
+  (a b : Bool) → eqb (bit_or (cond a 8 0) (cond b 16 0)) 24 ≡ (not (eqb (cond a 8 0) 0) && not (eqb (cond b 16 0) 0))
+pick-24 true true = refl
+pick-24 true false = refl
+pick-24 false true = refl
+pick-24 false false = refl
+
+pick-6 :
+  (a b : Bool) → eqb (bit_or (cond a 2 0) (cond b 4 0)) 6 ≡ (not (eqb (cond a 2 0) 0) && not (eqb (cond b 4 0) 0))
+pick-6 true true = refl
+pick-6 true false = refl
+pick-6 false true = refl
+pick-6 false false = refl
+
+both-on : (m : ℕ) → eqb (bit_and m 24) 24 ≡ (not (eqb (bit_and m 8) 0) && not (eqb (bit_and m 16) 0))
+both-on m =
+  let e1 : bit_and m 8 ≡ cond (test_bit m 3) 8 0 = bit_and-two-pow 3 m in
+  let e2 : bit_and m 16 ≡ cond (test_bit m 4) 16 0 = bit_and-two-pow 4 m in
+  let split : bit_and m 24 ≡ bit_or (bit_and m 8) (bit_and m 16) = bit_and-bit_or_distrib_left m 8 16 in
+  ap (λ b. eqb b 24) split
+  ∙ (λ i. eqb (bit_or (e1 i) (e2 i)) 24)
+  ∙ pick-24 (test_bit m 3) (test_bit m 4)
+  ∙ (λ i. not (eqb (sym e1 i) 0) && not (eqb (sym e2 i) 0))
+
+both-left : (m : ℕ) → eqb (bit_and m 6) 6 ≡ (not (eqb (bit_and m 2) 0) && not (eqb (bit_and m 4) 0))
+both-left m =
+  let e1 : bit_and m 2 ≡ cond (test_bit m 1) 2 0 = bit_and-two-pow 1 m in
+  let e2 : bit_and m 4 ≡ cond (test_bit m 2) 4 0 = bit_and-two-pow 2 m in
+  let split : bit_and m 6 ≡ bit_or (bit_and m 2) (bit_and m 4) = bit_and-bit_or_distrib_left m 2 4 in
+  ap (λ b. eqb b 6) split
+  ∙ (λ i. eqb (bit_or (e1 i) (e2 i)) 6)
+  ∙ pick-6 (test_bit m 1) (test_bit m 2)
+  ∙ (λ i. not (eqb (sym e1 i) 0) && not (eqb (sym e2 i) 0))
+
+-- That a hit in column `x` counts: it isn't the last one, and neither the background nor the sprites are
+-- clipped there.
+abbrev counts : Ppu → ℕ → Bool
+counts p x =
+  ltb x 255 && not (ltb x 8 && eqb (bit_and p.mask_out 2) 0) && not (ltb x 8 && eqb (bit_and p.mask_out 4) 0)
+
+counts-far : (p : Ppu) (x : ℕ) → 8 ≤ x → counts p x ≡ ltb x 255
+counts-far p x h =
+  let late = ltb_no x 8 h in
+  let last = ltb x 255 in
+  (λ i. last && not (late i && eqb (bit_and p.mask_out 2) 0) && not (late i && eqb (bit_and p.mask_out 4) 0))
+  ∙ and_true (last && true)
+  ∙ and_true last
+
+counts-near : (p : Ppu) (x : ℕ) → x < 8 → counts p x ≡ eqb (bit_and p.mask_out 6) 6
+counts-near p x h =
+  let first = ltb_yes x 8 h in
+  let inside = ltb_yes x 255 (omega (h)) in
+  (λ i.
+    inside i && not (first i && eqb (bit_and p.mask_out 2) 0) && not (first i && eqb (bit_and p.mask_out 4) 0))
+  ∙ sym (both-left p.mask_out)
+
+-- ---- The sprite's side ----
+
+-- That the first slot shows an opaque pixel in column `x`.
+abbrev own-pixel : Ppu → ℕ → Bool
+own-pixel p x =
+  let x0 = get_or p.spr.x 0 0 in
+  leb x0 x && ltb x (x0 + 8)
+    && test_bit (bit_or (get_or p.spr.pat_lo 0 0) (get_or p.spr.pat_hi 0 0)) (7 + x0 - x)
+
+-- That sprite 0 can hit there.
+abbrev can-hit : Ppu → ℕ → Bool
+can-hit p x =
+  get_or p.spr.is_zero 0 false && not (eqb (bit_and p.mask_out 8) 0) && not (eqb (bit_and p.mask_out 16) 0)
+    && counts p x && own-pixel p x
+
+-- The last column leaves nothing of the pixels from 255 on.
+high-digit :
+  (x i : ℕ) → 247 < x → i < 8 → test_bit ((65280 / 2 ^ (255 - x)) % 256) (7 - i) ≡ ltb (x + i) 255
+high-digit x i hx hi =
+  let w = 65280 / 2 ^ (255 - x) in
+  let n = 255 - x + (7 - i) in
+  let low : ltb (7 - i) 8 ≡ true = ltb_yes (7 - i) 8 omega in
+  let most : ltb (n - 8) 8 ≡ true = ltb_yes (n - 8) 8 (omega (hx)) in
+  let ones : test_bit 65280 n ≡ leb 8 n =
+    test_bit-mul-two-pow 8 255 n
+    ∙ ap (λ b. leb 8 n && b) (test_bit-two-pow-sub-one 8 (n - 8) ∙ most)
+    ∙ and_true (leb 8 n) in
+  test_bit-mod-two-pow 8 w (7 - i)
+  ∙ (λ k. low k && test_bit w (7 - i))
+  ∙ test_bit-div-two-pow (255 - x) 65280 (7 - i)
+  ∙ ones
+  ∙ both-ways (leb 8 n) (ltb (x + i) 255)
+      (λ e.
+        let h : 8 ≤ n = (leb-eq-true_iff 8 n).0 e in
+        ltb_yes (x + i) 255 (omega (h, hx, hi)))
+      (λ e.
+        let h : x + i < 255 = (ltb-eq-true_iff (x + i) 255).0 e in
+        leb_yes 8 n (omega (h, hx, hi)))
+
+-- And the left edge nothing of those before column 8.
+low-digit : (x i : ℕ) → x < 8 → i < 8 → test_bit ((255 / 2 ^ (8 - x)) % 256) (7 - i) ≡ leb 8 (x + i)
+low-digit x i hx hi =
+  let w = 255 / 2 ^ (8 - x) in
+  let n = 8 - x + (7 - i) in
+  let low : ltb (7 - i) 8 ≡ true = ltb_yes (7 - i) 8 omega in
+  test_bit-mod-two-pow 8 w (7 - i)
+  ∙ (λ k. low k && test_bit w (7 - i))
+  ∙ test_bit-div-two-pow (8 - x) 255 (7 - i)
+  ∙ test_bit-two-pow-sub-one 8 n
+  ∙ both-ways (ltb n 8) (leb 8 (x + i))
+      (λ e.
+        let h : n < 8 = (ltb-eq-true_iff n 8).0 e in
+        leb_yes 8 (x + i) (omega (h, hx, hi)))
+      (λ e.
+        let h : 8 ≤ x + i = (leb-eq-true_iff 8 (x + i)).0 e in
+        ltb_yes n 8 (omega (h, hx, hi)))
+
+-- `bits` where `keep` leaves those that count.
+kept-digit :
+  (p : Ppu) (bits keep i x : ℕ) → test_bit keep (7 - i) ≡ counts p x →
+  test_bit (bit_and bits keep) (7 - i) ≡ (counts p x && test_bit bits (7 - i))
+kept-digit p bits keep i x h =
+  test_bit-bit_and bits keep (7 - i)
+  ∙ ap (λ b. test_bit bits (7 - i) && b) h
+  ∙ and-turn (test_bit bits (7 - i)) (counts p x)
+
+limited-digit :
+  (p : Ppu) (bits i : ℕ) → i < 8 →
+  let x = get_or p.spr.x 0 0 in
+  let left = ltb x 8 && not (eqb (bit_and p.mask_out 6) 6) in
+  let kept = cond left (bit_and bits ((255 / 2 ^ (8 - x)) % 256)) bits in
+  test_bit (cond (ltb 247 x) (bit_and bits ((65280 / 2 ^ (255 - x)) % 256)) kept) (7 - i)
+    ≡ (counts p (x + i) && test_bit bits (7 - i))
+limited-digit p bits i hi =
+  let x = get_or p.spr.x 0 0 in
+  let both = eqb (bit_and p.mask_out 6) 6 in
+  let left = ltb x 8 && not both in
+  let high = (65280 / 2 ^ (255 - x)) % 256 in
+  let low = (255 / 2 ^ (8 - x)) % 256 in
+  let kept = cond left (bit_and bits low) bits in
+  let seen : ℕ → Bool = λ b. test_bit b (7 - i) in
+  let goal = counts p (x + i) && seen bits in
+  elim_bool (ltb 247 x)
+    (λ e.
+      let past : 247 < x = (ltb-eq-true_iff 247 x).0 e in
+      let fits : seen high ≡ counts p (x + i) =
+        high-digit x i past hi ∙ sym (counts-far p (x + i) (omega (past))) in
+      ap seen (cond_on (ltb 247 x) (bit_and bits high) kept e) ∙ kept-digit p bits high i (x + i) fits)
+    (λ e.
+      let near : x ≤ 247 = (ltb-eq-false_iff 247 x).0 e in
+      let last : ltb (x + i) 255 ≡ true = ltb_yes (x + i) 255 (omega (near, hi)) in
+      let rest : seen kept ≡ goal =
+        elim_bool left
+          (λ e1.
+            let first : ltb x 8 ≡ true = grind only (e1) in
+            let clipped : both ≡ false = grind only (e1) in
+            let edge : x < 8 = (ltb-eq-true_iff x 8).0 first in
+            let fits : seen low ≡ counts p (x + i) =
+              low-digit x i edge hi
+              ∙ elim_bool (leb 8 (x + i))
+                  (λ e2.
+                    let far : 8 ≤ x + i = (leb-eq-true_iff 8 (x + i)).0 e2 in
+                    e2 ∙ sym (counts-far p (x + i) far ∙ last))
+                  (λ e2.
+                    let close : x + i < 8 = (leb-eq-false_iff 8 (x + i)).0 e2 in
+                    e2 ∙ sym (counts-near p (x + i) close ∙ clipped)) in
+            ap seen (cond_on left (bit_and bits low) bits e1) ∙ kept-digit p bits low i (x + i) fits)
+          (λ e1.
+            let fits : true ≡ counts p (x + i) =
+              elim_bool (leb 8 (x + i))
+                (λ e2.
+                  let far : 8 ≤ x + i = (leb-eq-true_iff 8 (x + i)).0 e2 in
+                  sym (counts-far p (x + i) far ∙ last))
+                (λ e2.
+                  let close : x + i < 8 = (leb-eq-false_iff 8 (x + i)).0 e2 in
+                  let first : ltb x 8 ≡ true = ltb_yes x 8 (omega (close)) in
+                  let shown : both ≡ true = grind only (e1, first) in
+                  sym (counts-near p (x + i) close ∙ shown)) in
+            ap seen (cond_off left (bit_and bits low) bits e1) ∙ ap (λ b. b && seen bits) fits) in
+      ap seen (cond_off (ltb 247 x) (bit_and bits high) kept e) ∙ rest)
+
+guarded :
+  (z a d o w : Bool) → cond (false || not z || not (a && d)) false (o && w) ≡ (z && a && d && (o && w))
+guarded false _ _ _ _ = refl
+guarded true false _ _ _ = refl
+guarded true true false _ _ = refl
+guarded true true true _ _ = refl
+
+and-join : (z o w : Bool) → (z && (o && w)) ≡ (z && o && w)
+and-join true _ _ = refl
+and-join false _ _ = refl
+
+-- Bit `7 - i` of `zero_bits` is the sprite's pixel `i`.
+zero-digit :
+  (p : Ppu) (i : ℕ) → i < 8 → p.sprite0_hit ≡ false →
+  test_bit (zero_bits p) (7 - i) ≡ can-hit p (get_or p.spr.x 0 0 + i)
+zero-digit p i hi unhit =
+  let x0 = get_or p.spr.x 0 0 in
+  let x = x0 + i in
+  let z = get_or p.spr.is_zero 0 false in
+  let bits = bit_or (get_or p.spr.pat_lo 0 0) (get_or p.spr.pat_hi 0 0) in
+  let own = test_bit bits (7 - i) in
+  let a = not (eqb (bit_and p.mask_out 8) 0) in
+  let d = not (eqb (bit_and p.mask_out 16) 0) in
+  let left = ltb x0 8 && not (eqb (bit_and p.mask_out 6) 6) in
+  let kept = cond left (bit_and bits ((255 / 2 ^ (8 - x0)) % 256)) bits in
+  let limited = cond (ltb 247 x0) (bit_and bits ((65280 / 2 ^ (255 - x0)) % 256)) kept in
+  let stops = false || not z || not (a && d) in
+  let fits = counts p x in
+  let room : test_bit limited (7 - i) ≡ (fits && own) = limited-digit p bits i hi in
+  let at : 7 - i ≡ 7 + x0 - x = omega (hi) in
+  let e1 = leb_yes x0 x omega in
+  let e2 = ltb_yes x (x0 + 8) (omega (hi)) in
+  let near : own ≡ own-pixel p x = λ k. sym e1 k && sym e2 k && test_bit bits (at k) in
+  (λ k. test_bit (cond (unhit k || not z || not (both-on p.mask_out k)) 0 limited) (7 - i))
+  ∙ test_bit-cond stops 0 limited (7 - i)
+  ∙ (λ k. cond stops (zero-test_bit (7 - i) k) (room k))
+  ∙ guarded z a d fits own
+  ∙ and-join (z && a && d) fits own
+  ∙ (λ k. z && a && d && fits && near k)
+
+-- ---- The sprites' pixel ----
+
+color-seen :
+  (a b : Bool) → not (eqb (bit_or ((digit a * 2) % 256) (digit b)) 0) ≡ (b || a)
+color-seen true true = refl
+color-seen true false = refl
+color-seen false true = refl
+color-seen false false = refl
+
+shown-inside :
+  (b : Bool) (n : ℕ) (w : Bool) → not (eqb n 0) ≡ w → not (eqb (cond b n 0) 0) ≡ (b && w)
+shown-inside true _ _ h = h
+shown-inside false _ _ _ = refl
+
+own-seen :
+  (p : Ppu) (x : ℕ) →
+  not (eqb (sprite_pixel (get_or p.spr.x 0 0) (get_or p.spr.pat_lo 0 0) (get_or p.spr.pat_hi 0 0) x) 0)
+    ≡ own-pixel p x
+own-seen p x =
+  let x0 = get_or p.spr.x 0 0 in
+  let lo = get_or p.spr.pat_lo 0 0 in
+  let up = get_or p.spr.pat_hi 0 0 in
+  let bit = 7 + x0 - x in
+  let color = bit_or ((bit_and (up / 2 ^ bit) 1 * 2) % 256) (bit_and (lo / 2 ^ bit) 1) in
+  let opaque : not (eqb color 0) ≡ test_bit (bit_or lo up) bit =
+    (λ i. not (eqb (bit_or ((bit_is up bit i * 2) % 256) (bit_is lo bit i)) 0))
+    ∙ color-seen (test_bit up bit) (test_bit lo bit)
+    ∙ sym (test_bit-bit_or lo up bit) in
+  shown-inside (leb x0 x && ltb x (x0 + 8)) color (test_bit (bit_or lo up) bit) opaque
+
+-- What a slot's opaque pixel says of sprite 0, with the bits of its priority, its palette and its color.
+flag-of :
+  (z : Bool) (behind palette color : ℕ) → behind < 32 → palette < 32 → color < 32 →
+  bit_and (bit_or (bit_or (bit_or (cond z 32 0) behind) palette) color) 32 ≡ cond z 32 0
+flag-of false behind palette color h1 h2 h3 =
+  below-32 (bit_or (bit_or (bit_or 0 behind) palette) color)
+    (bit_or-lt-two-pow 5 (bit_or (bit_or 0 behind) palette) color
+      (bit_or-lt-two-pow 5 (bit_or 0 behind) palette (bit_or-lt-two-pow 5 0 behind omega h1) h2) h3)
+flag-of true behind palette color _ _ _ =
+  let a = bit_or 32 behind in
+  let b = bit_or a palette in
+  let c = bit_or b color in
+  let first : test_bit 32 5 ≡ true = test_bit-two-pow 5 5 in
+  let set : test_bit c 5 ≡ true =
+    test_bit-bit_or b color 5
+    ∙ (λ i. test_bit-bit_or a palette 5 i || test_bit color 5)
+    ∙ (λ i. test_bit-bit_or 32 behind 5 i || test_bit palette 5 || test_bit color 5)
+    ∙ (λ i. first i || test_bit behind 5 || test_bit palette 5 || test_bit color 5) in
+  let one : bit_and c 32 ≡ cond (test_bit c 5) 32 0 = bit_and-two-pow 5 c in
+  one ∙ ap (λ t. cond t 32 0) set
+
+small-color : (x lo up j : ℕ) → sprite_pixel x lo up j < 32
+small-color x lo up j =
+  let bit = 7 + x - j in
+  let one = bit_and (lo / 2 ^ bit) 1 in
+  let two = bit_and (up / 2 ^ bit) 1 in
+  let h1 : (two * 2) % 256 < 32 = omega (bit_and-le_right (up / 2 ^ bit) 1) in
+  let h2 : one < 32 = omega (bit_and-le_right (lo / 2 ^ bit) 1) in
+  let none : 0 < 32 = omega in
+  cond_holds (λ c. c < 32) (leb x j && ltb j (x + 8)) (bit_or ((two * 2) % 256) one) 0
+    (bit_or-lt-two-pow 5 ((two * 2) % 256) one h1 h2) none
+
+abbrev slot-flag : Ppu → ℕ → ℕ → ℕ
+slot-flag p i j =
+  let color = sprite_pixel (get_or p.spr.x i 0) (get_or p.spr.pat_lo i 0) (get_or p.spr.pat_hi i 0) j in
+  let attr = get_or p.spr.attr i 0 in
+  let zero_bit = cond (get_or p.spr.is_zero i false) 32 0 in
+  bit_or (bit_or (bit_or zero_bit (bit_and attr 32 / 2)) ((bit_and attr 3 * 4) % 256)) color
+
+slot-flag-is :
+  (p : Ppu) (i j : ℕ) → bit_and (slot-flag p i j) 32 ≡ cond (get_or p.spr.is_zero i false) 32 0
+slot-flag-is p i j =
+  let attr = get_or p.spr.attr i 0 in
+  let color = sprite_pixel (get_or p.spr.x i 0) (get_or p.spr.pat_lo i 0) (get_or p.spr.pat_hi i 0) j in
+  let h1 : bit_and attr 32 / 2 < 32 = omega (bit_and-le_right attr 32) in
+  let h2 : (bit_and attr 3 * 4) % 256 < 32 = omega (bit_and-le_right attr 3) in
+  flag-of (get_or p.spr.is_zero i false) (bit_and attr 32 / 2) ((bit_and attr 3 * 4) % 256) color h1 h2
+    (small-color (get_or p.spr.x i 0) (get_or p.spr.pat_lo i 0) (get_or p.spr.pat_hi i 0) j)
+
+-- Slots that don't hold sprite 0 never say so.
+others-clear :
+  (n i j : ℕ) (p : Ppu) → ((m : ℕ) → i ≤ m → m < i + n → get_or p.spr.is_zero m false ≡ false) →
+  bit_and (sprites_show n i j p) 32 ≡ 0
+unfolding sprites_show
+others-clear zero _ _ _ _ = refl
+others-clear (suc n) i j p clean =
+  let color = sprite_pixel (get_or p.spr.x i 0) (get_or p.spr.pat_lo i 0) (get_or p.spr.pat_hi i 0) j in
+  let here : i < i + suc n = omega in
+  let mine : bit_and (slot-flag p i j) 32 ≡ 0 =
+    slot-flag-is p i j ∙ ap (λ b. cond b 32 0) (clean i omega here) in
+  let rest = others-clear n (i + 1) j p (λ m h1 h2. clean m (omega (h1)) (omega (h2))) in
+  cond_holds (λ y. bit_and y 32 ≡ 0) (not (eqb color 0)) (slot-flag p i j) (sprites_show n (i + 1) j p) mine rest
+
+-- The first of many, for a use at a number.
+first-shown :
+  (n i j : ℕ) (p : Ppu) →
+  let color = sprite_pixel (get_or p.spr.x i 0) (get_or p.spr.pat_lo i 0) (get_or p.spr.pat_hi i 0) j in
+  sprites_show (suc n) i j p ≡ cond (not (eqb color 0)) (slot-flag p i j) (sprites_show n (i + 1) j p)
+unfolding sprites_show
+first-shown _ _ _ _ = refl
+
+flag-seen : (b : Bool) → not (eqb (cond b 32 0) 0) ≡ b
+flag-seen true = refl
+flag-seen false = refl
+
+-- So the sprites' pixel has the bit of sprite 0 where the first slot shows a pixel and holds it.
+shows-zero :
+  (p : Ppu) (x : ℕ) → at_start p ≡ true →
+  not (eqb (bit_and (sprites_show 8 0 x p) 32) 0) ≡ (own-pixel p x && get_or p.spr.is_zero 0 false)
+shows-zero p x start =
+  let color = sprite_pixel (get_or p.spr.x 0 0) (get_or p.spr.pat_lo 0 0) (get_or p.spr.pat_hi 0 0) x in
+  let opaque = not (eqb color 0) in
+  let z = get_or p.spr.is_zero 0 false in
+  let later = sprites_show 7 1 x p in
+  let seen : ℕ → Bool = λ y. not (eqb (bit_and y 32) 0) in
+  let first : sprites_show 8 0 x p ≡ cond opaque (slot-flag p 0 x) later = first-shown 7 0 x p in
+  let own = own-seen p x in
+  ap seen first
+  ∙ elim_bool opaque
+      (λ e.
+        ap seen (cond_on opaque (slot-flag p 0 x) later e)
+        ∙ ap (λ y. not (eqb y 0)) (slot-flag-is p 0 x)
+        ∙ flag-seen z
+        ∙ ap (λ b. b && z) (sym e ∙ own))
+      (λ e.
+        let clean : (m : ℕ) → 1 ≤ m → m < 1 + 7 → get_or p.spr.is_zero m false ≡ false =
+          λ m h1 h2. start_has_one_zero p start m (omega (h1)) (omega (h2)) in
+        ap seen (cond_off opaque (slot-flag p 0 x) later e)
+        ∙ ap (λ y. not (eqb y 0)) (others-clear 7 1 x p clean)
+        ∙ ap (λ b. b && z) (sym e ∙ own))
+
+hidden-front :
+  (a b : Bool) (n : ℕ) →
+  not (eqb (bit_and (cond (a || b) 0 n) 32) 0) ≡ (not a && not b && not (eqb (bit_and n 32) 0))
+hidden-front true _ _ = refl
+hidden-front false true _ = refl
+hidden-front false false _ = refl
+
+-- ---- The background's pixel ----
+
+tile-seen : (a b : Bool) → not (eqb (bit_or (digit a * 2) (digit b)) 0) ≡ (b || a)
+tile-seen true true = refl
+tile-seen true false = refl
+tile-seen false true = refl
+tile-seen false false = refl
+
+hidden-back :
+  (a b c : Bool) (n : ℕ) → (b ≡ false → eqb n 0 ≡ false) →
+  not (eqb (cond (a || b || c) 0 n) 0) ≡ (not a && not b && not c)
+hidden-back true _ _ _ _ = refl
+hidden-back false true _ _ _ = refl
+hidden-back false false true _ _ = refl
+hidden-back false false false _ h = ap not (h refl)
+
+back-seen :
+  (p : Ppu) (t : Tile) (i x : ℕ) →
+  not (eqb (tile_pixel p t i x) 0)
+    ≡ (not (eqb (bit_and p.mask_out 8) 0) && test_bit (shape_of t) (7 - i)
+       && not (ltb x 8 && eqb (bit_and p.mask_out 2) 0))
+back-seen p t i x =
+  let color = tile_color t i in
+  let palette = tile_palette t i in
+  let off = eqb (bit_and p.mask_out 8) 0 in
+  let clipped = ltb x 8 && eqb (bit_and p.mask_out 2) 0 in
+  let bit = 7 - i in
+  let seen : not (eqb color 0) ≡ test_bit (shape_of t) bit =
+    (λ k. not (eqb (bit_or (bit_is t.1 bit k * 2) (bit_is t.0 bit k)) 0))
+    ∙ tile-seen (test_bit t.1 bit) (test_bit t.0 bit)
+    ∙ sym (test_bit-bit_or t.0 t.1 bit) in
+  let some : eqb color 0 ≡ false → eqb (bit_or palette color) 0 ≡ false = λ e.
+    let opaque : color ≢ 0 = (eqb-eq-false_iff color 0).0 e in
+    eqb_no (bit_or palette color) 0 (λ e1. opaque ((bit_or-eq-zero_iff palette color).0 e1).1) in
+  hidden-back off (eqb color 0) clipped (bit_or palette color) some
+  ∙ (λ k. not off && seen k && not clipped)
+
+-- ---- A dot ----
+
+-- That the background's pixel of column `x` is opaque in the pattern.
+abbrev over-tile : Ppu → Cart → ℕ → Bool
+over-tile p c x =
+  let at = x + bit_and p.pixel.fine_x 7 in
+  test_bit (shape_of (row_tile p c (at / 8))) (7 - at % 8)
+
+shuffled :
+  (a t b d e w z l : Bool) →
+  ((a && t && b) && (d && e && (w && z)) && l) ≡ (t && (z && a && d && (l && b && e) && w))
+shuffled a t b d e w z l = grind_qf
+
+-- In column `x` sprite 0 hits if it can and the tile there is opaque.
+dot-is :
+  (p : Ppu) (c : Cart) (x : ℕ) → at_start p ≡ true →
+  (line_dot p c x).0 ≡ (over-tile p c x && can-hit p x)
+dot-is p c x start =
+  let at = x + bit_and p.pixel.fine_x 7 in
+  let t = row_tile p c (at / 8) in
+  let front = sprites_show 8 0 x p in
+  let a = not (eqb (bit_and p.mask_out 8) 0) in
+  let b = not (ltb x 8 && eqb (bit_and p.mask_out 2) 0) in
+  let d = not (eqb (bit_and p.mask_out 16) 0) in
+  let e = not (ltb x 8 && eqb (bit_and p.mask_out 4) 0) in
+  let z = get_or p.spr.is_zero 0 false in
+  let last = ltb x 255 in
+  let back = back-seen p t (at % 8) x in
+  let sprite : not (eqb (bit_and (sprites_on p front x) 32) 0) ≡ (d && e && (own-pixel p x && z)) =
+    hidden-front (eqb (bit_and p.mask_out 16) 0) (ltb x 8 && eqb (bit_and p.mask_out 4) 0) front
+    ∙ ap (λ s. d && e && s) (shows-zero p x start) in
+  (λ i. back i && sprite i && last)
+  ∙ shuffled a (over-tile p c x) b d e (own-pixel p x) z last
+
+-- ---- The two tiles under the sprite ----
+
+abbrev shapes : Ppu → Cart → ℕ
+shapes p c =
+  let k = zero_tile p in
+  under p (shape_of (row_tile p c k)) (shape_of (row_tile p c (k + 1)))
+
+shapes-small : (p : Ppu) (c : Cart) → shapes p c < 256
+shapes-small p c =
+  let k = zero_tile p in
+  let both = shape_of (row_tile p c k) * 256 + shape_of (row_tile p c (k + 1)) in
+  let whole = both / 2 ^ (8 - zero_place p % 8) in
+  let low : whole % 256 < 256 = omega in
+  low
+
+under-digit :
+  (p : Ppu) (c : Cart) (i : ℕ) → Row p c → i < 8 →
+  test_bit (shapes p c) (7 - i) ≡ over-tile p c (get_or p.spr.x 0 0 + i)
+under-digit p c i h hi =
+  let place = zero_place p in
+  let k = place / 8 in
+  let s = place % 8 in
+  let at = get_or p.spr.x 0 0 + i + bit_and p.pixel.fine_x 7 in
+  let left = shape_of (row_tile p c k) in
+  let right = shape_of (row_tile p c (k + 1)) in
+  let both = left * 256 + right in
+  let w = both / 2 ^ (8 - s) in
+  let real = real_row p c h.0 h.1 (k + 1) in
+  let small : right < 256 =
+    bit_or-lt-two-pow 8 (row_tile p c (k + 1)).0 (row_tile p c (k + 1)).1 real.0 real.1 in
+  let low : ltb (7 - i) 8 ≡ true = ltb_yes (7 - i) 8 omega in
+  let place_is : 8 - s + (7 - i) ≡ 15 - (s + i) = omega (hi) in
+  let shown : ℕ → ℕ → Bool = λ tile bit. test_bit (shape_of (row_tile p c tile)) (7 - bit) in
+  test_bit-mod-two-pow 8 w (7 - i)
+  ∙ (λ j. low j && test_bit w (7 - i))
+  ∙ test_bit-div-two-pow (8 - s) both (7 - i)
+  ∙ ap (test_bit both) place_is
+  ∙ elim_bool (ltb (s + i) 8)
+      (λ e.
+        let first : s + i < 8 = (ltb-eq-true_iff (s + i) 8).0 e in
+        let e1 : k ≡ at / 8 = omega (first) in
+        let e2 : s + i ≡ at % 8 = omega (first) in
+        left_bit left right (s + i) small first ∙ (λ j. shown (e1 j) (e2 j)))
+      (λ e.
+        let second : 8 ≤ s + i = (ltb-eq-false_iff (s + i) 8).0 e in
+        let most : s + i < 16 = omega (hi) in
+        let e1 : k + 1 ≡ at / 8 = omega (second, hi) in
+        let e2 : s + i - 8 ≡ at % 8 = omega (second, hi) in
+        right_bit left right (s + i) second most ∙ (λ j. shown (e1 j) (e2 j)))
+
+-- ---- The line ----
+
+-- Where a hit comes from.
+struck-where :
+  (p : Ppu) (c : Cart) (n : ℕ) → strikes p c n ≡ true →
+  (p.sprite0_hit ≡ true) ⊎ ((x : ℕ) × (x < n) × ((line_dot p c x).0 ≡ true))
+unfolding strikes
+struck-where _ _ zero h = inl h
+struck-where p c (suc x) h =
+  let here = (line_dot p c x).0 in
+  elim_bool here
+    (λ e. inr (x, omega, e))
+    (λ e.
+      let before : strikes p c x ≡ true = sym (cond_off here true (strikes p c x) e) ∙ h in
+      elim (struck-where p c x before)
+        [ inl held ↦ inl held
+        | inr s ↦ inr (s.0, omega (s.1), s.2)
+        ])
+
+strikes-held : (p : Ppu) (c : Cart) (n : ℕ) → p.sprite0_hit ≡ true → strikes p c n ≡ true
+unfolding strikes
+strikes-held _ _ zero h = h
+strikes-held p c (suc x) h =
+  let here = (line_dot p c x).0 in
+  ap (cond here true) (strikes-held p c x h) ∙ cond_same here true
+
+strikes-at : (p : Ppu) (c : Cart) (n x : ℕ) → x < n → (line_dot p c x).0 ≡ true → strikes p c n ≡ true
+unfolding strikes
+strikes-at _ _ zero _ h _ = absurd (omega (h))
+strikes-at p c (suc n) x h e =
+  let here = (line_dot p c n).0 in
+  elim_bool (leb n x)
+    (λ e1.
+      let above : n ≤ x = (leb-eq-true_iff n x).0 e1 in
+      let same : n ≡ x = omega (above, h) in
+      cond_on here true (strikes p c n) (ap (λ m. (line_dot p c m).0) same ∙ e))
+    (λ e1.
+      let below : x < n = (leb-eq-false_iff n x).0 e1 in
+      ap (cond here true) (strikes-at p c n x below e) ∙ cond_same here true)
+
+-- What a dot that hits says of the sprite: where its pixel is, and that the byte `zero_bits` has it.
+struck-pixel :
+  (p : Ppu) (c : Cart) (x : ℕ) → at_start p ≡ true → p.sprite0_hit ≡ false → (line_dot p c x).0 ≡ true →
+  let x0 = get_or p.spr.x 0 0 in
+  (x0 ≤ x) × (x < x0 + 8) × (over-tile p c x ≡ true) × (test_bit (zero_bits p) (7 - (x - x0)) ≡ true)
+struck-pixel p c x start unhit h =
+  let x0 = get_or p.spr.x 0 0 in
+  let all : (over-tile p c x && can-hit p x) ≡ true = sym (dot-is p c x start) ∙ h in
+  let tile : over-tile p c x ≡ true = grind only (all) in
+  let can : can-hit p x ≡ true = grind only (all) in
+  let own : own-pixel p x ≡ true = grind only (can) in
+  let e1 : leb x0 x ≡ true = grind only (own) in
+  let e2 : ltb x (x0 + 8) ≡ true = grind only (own) in
+  let h1 : x0 ≤ x = (leb-eq-true_iff x0 x).0 e1 in
+  let h2 : x < x0 + 8 = (ltb-eq-true_iff x (x0 + 8)).0 e2 in
+  let at : x0 + (x - x0) ≡ x = omega (h1) in
+  let near : x - x0 < 8 = omega (h1, h2) in
+  (h1, h2, tile, zero-digit p (x - x0) near unhit ∙ ap (can-hit p) at ∙ can)
+
+-- Sprite 0 hits in this line, or has done so before, if its pixels meet the tiles under them.
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+pub zero_hits :
+  (p : Ppu) (c : Cart) → at_start p ≡ true → Row p c →
+  let k = zero_tile p in
+  (p.sprite0_hit || meets p (zero_bits p) (shape_of (row_tile p c k)) (shape_of (row_tile p c (k + 1))))
+    ≡ strikes p c 255
+zero_hits p c start h =
+  let x0 = get_or p.spr.x 0 0 in
+  let bits = zero_bits p in
+  let below = shapes p c in
+  let met = not (eqb (bit_and bits below) 0) in
+  let hit = p.sprite0_hit in
+  both-ways (hit || met) (strikes p c 255)
+    (λ e.
+      elim_bool hit
+        (λ a. strikes-held p c 255 a)
+        (λ a.
+          let m : met ≡ true = ap (λ b. b || met) (sym a) ∙ e in
+          let none : eqb (bit_and bits below) 0 ≡ false = grind only (m) in
+          let some : bit_and bits below ≢ 0 = (eqb-eq-false_iff (bit_and bits below) 0).0 none in
+          let small : bit_and bits below < 256 = omega (bit_and-le_right bits below, shapes-small p c) in
+          let s = digit-of (bit_and bits below) small some in
+          let i = 7 - s.0 in
+          let x = x0 + i in
+          let hi : i < 8 = omega in
+          let at : 7 - i ≡ s.0 = omega (s.1) in
+          let both : (test_bit bits (7 - i) && test_bit below (7 - i)) ≡ true =
+            sym (test_bit-bit_and bits below (7 - i)) ∙ ap (test_bit (bit_and bits below)) at ∙ s.2 in
+          let above : test_bit bits (7 - i) ≡ true = grind only (both) in
+          let beneath : test_bit below (7 - i) ≡ true = grind only (both) in
+          let sprite : can-hit p x ≡ true = sym (zero-digit p i hi a) ∙ above in
+          let tile : over-tile p c x ≡ true = sym (under-digit p c i h hi) ∙ beneath in
+          let dot : (line_dot p c x).0 ≡ true = dot-is p c x start ∙ (λ j. tile j && sprite j) in
+          let last : ltb x 255 ≡ true = grind only (sprite) in
+          strikes-at p c 255 x ((ltb-eq-true_iff x 255).0 last) dot))
+    (λ e.
+      elim_bool hit
+        (λ a. ap (λ b. b || met) a)
+        (λ a.
+          elim (struck-where p c 255 e)
+            [ inl held ↦ ap (λ b. b || met) held
+            | inr s ↦
+                let x = s.0 in
+                let u = struck-pixel p c x start a s.2 in
+                let i = x - x0 in
+                let hi : i < 8 = omega (u.0, u.1) in
+                let at : x0 + i ≡ x = omega (u.0) in
+                let tile : test_bit below (7 - i) ≡ true = under-digit p c i h hi ∙ ap (over-tile p c) at ∙ u.2 in
+                let both : test_bit (bit_and bits below) (7 - i) ≡ true =
+                  test_bit-bit_and bits below (7 - i) ∙ (λ j. u.3 j && tile j) in
+                let some : bit_and bits below ≢ 0 = λ none.
+                  let no-digit : test_bit (bit_and bits below) (7 - i) ≡ false =
+                    ap (λ n. test_bit n (7 - i)) none ∙ zero-test_bit (7 - i) in
+                  true≢false (sym both ∙ no-digit) in
+                (λ j. a j || not (eqb_no (bit_and bits below) 0 some j))
+            ]))
+
+-- If the sprite has no such pixels, no tile needs to be looked at.
+pub zero_misses :
+  (p : Ppu) (c : Cart) → at_start p ≡ true → zero_bits p ≡ 0 → p.sprite0_hit ≡ strikes p c 255
+zero_misses p c start none =
+  let hit = p.sprite0_hit in
+  both-ways hit (strikes p c 255)
+    (λ a. strikes-held p c 255 a)
+    (λ e.
+      elim_bool hit
+        (λ a. a)
+        (λ a.
+          elim (struck-where p c 255 e)
+            [ inl held ↦ held
+            | inr s ↦
+                let u = struck-pixel p c s.0 start a s.2 in
+                let i = s.0 - get_or p.spr.x 0 0 in
+                let no-digit : test_bit (zero_bits p) (7 - i) ≡ false =
+                  ap (λ n. test_bit n (7 - i)) none ∙ zero-test_bit (7 - i) in
+                absurd (true≢false (sym u.3 ∙ no-digit))
+            ]))
+
+-- The first two tiles of a line are in the shift registers.
+-- https://www.nesdev.org/wiki/PPU_rendering#Preface
+pub held_is_shape :
+  (p : Ppu) (c : Cart) (k : ℕ) → Wide p → k < 2 → held_shape p k ≡ shape_of (row_tile p c k)
+unfolding row_tile
+held_is_shape p _ zero h _ =
+  let lo = p.bg.shift_pat_lo in
+  let hi = p.bg.shift_pat_hi in
+  let split : bit_or lo hi / 256 ≡ bit_or (lo / 256) (hi / 256) = bit_or-div-two-pow 8 lo hi in
+  let small : bit_or lo hi < 65536 = bit_or-lt-two-pow 16 lo hi h.0 h.1 in
+  let whole : bit_or lo hi / 256 % 256 ≡ bit_or lo hi / 256 = omega (small) in
+  whole ∙ split
+held_is_shape p _ (suc zero) _ _ = bit_or-mod-two-pow 8 p.bg.shift_pat_lo p.bg.shift_pat_hi
+held_is_shape _ _ (suc (suc _)) _ h = absurd (omega (h))
