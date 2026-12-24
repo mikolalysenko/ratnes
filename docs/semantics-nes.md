@@ -238,9 +238,14 @@ for any deterministic single-cycle function agreeing with `step`, `RunFrameExec`
 processor runs whole instructions (`cpu::block`) as long as every access is to plain memory or reads
 where nobody answers, and the picture chip and the sound chip stay behind by as many cycles.
 `Nes::cycle` stays the reference:
-`quick::run_frame` ensures `specs.nes_run_frame_post nes.old nes.new out.old out.new input`, the
-postcondition of `Nes::run_frame`, for every console, cartridge and input, and whatever `quick` holds
-from before.
+`quick::run_frame` ensures the postcondition of `Nes::run_frame`,
+
+    specs.nes_run_frame_post nes.old nes.new
+        (specs.told quick.old.heard out.old) (specs.told quick.new.heard out.new) input
+
+for every console, cartridge and input, and whatever `quick` holds from before. The sound goes to
+`Quick::heard`, in runs of cycles with the same levels, and `told` is the output with these runs written
+out cycle by cycle after `Output::audio`.
 
 It rests on one fact about the console, `cycle_behind` in
 [`Picture.antt`](../crates/nes/specs/Picture.antt). `picture k` is the dots of `k` cycles in which
@@ -265,7 +270,16 @@ The dots that the chip owes needn't go from cycle to cycle.
 board's clock can wait for (`CanWait`, `picture_skips`). On every board but the MMC3 and the MMC5 that
 clock has nothing to do with the chip's bus, and all of them can (`picture_at_once`). `quick` does
 those of the lines after the picture, and with rendering off those of the others, in closed form
-([`Stretches.antt`](../crates/ppu/specs/Stretches.antt)).
+([`Stretches.antt`](../crates/ppu/specs/Stretches.antt)). With rendering on a line of the picture is one
+step ([`line.rt`](../crates/quick/src/line.rt)), but not on the MMC3 and the MMC5, which count what the
+chip reads. [`Given.antt`](../crates/ppu/specs/Given.antt) says what such a line leaves in the chip and on
+the screen for bytes that are read beforehand (`line_given`). `quick` reads them where the board has them
+([`Look.antt`](../crates/quick/specs/Look.antt)), draws the pixels
+([`Draw.antt`](../crates/quick/specs/Draw.antt)) and finds out whether sprite 0 meets the background.
+
+The sound chip's cycles come at once in the same way
+([`Held.antt`](../crates/apu/specs/Held.antt)): `apu_clocks` says what they leave, and `levels_each`
+which levels are heard after each of them.
 
 In [`crates/quick/specs`](../crates/quick/specs/Behind.antt), `real owed behind nes out` is the
 console that `nes` stands for while the picture chip is `owed` cycles behind and the sound chip
