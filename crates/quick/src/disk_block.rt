@@ -1,0 +1,551 @@
+//! Whole instructions on the Famicom Disk System, and which of their cycles
+//! left the adapter's RAM alone.
+//!
+//! This is `cpu::block` for one board, whose program runs from RAM at 0x6000
+//! to 0xDFFF and may write all of it. Each instruction gives its cycles as
+//! bits, the first in bit 0, set where the RAM was free: the watchdog counts
+//! them (`cart::disk_many::watch`). An instruction with an access that isn't
+//! plain, or in which the watchdog may fire, is left alone, whole.
+//! https://www.nesdev.org/6502_cpu.txt has the cycles of each instruction.
+#![dialect(Rust)]
+
+use cpu::block::{Regs, LONGEST};
+use cpu::block_ops::{branches, implied, load, modify, stored};
+use cpu::decode;
+
+/// What `look` gives for an address that isn't plain memory.
+const MISS: u32 = 0x100;
+/// Marks the last access as a write.
+pub const WROTE: u32 = 0x1_0000;
+/// Where the refresh starts the watchdog.
+const ROUND: u32 = 3245;
+
+/// How an instruction ended: whole, whole after a jump backwards, or not begun.
+const WHOLE: u32 = 0;
+const BACK: u32 = 1;
+const LEFT: u32 = 2;
+
+const READ: u32 = 0;
+const WRITE: u32 = 1;
+const MODIFY: u32 = 2;
+
+/// All bits, for a cycle's address that leaves the RAM alone.
+const FREE: u32 = 0xFF;
+
+/// What a run may do, and how the watchdog stands.
+#[derive(Clone, Copy)]
+pub struct Watch {
+    pub on: bool,
+    pub row: u32,
+    pub left: u32,
+    /// Whether the interrupt line is low throughout.
+    pub irq: bool,
+    /// What the status register reads as before cycle `until`.
+    pub status: u32,
+    pub until: u32,
+    /// The same for the drive's, at 0x4032.
+    pub drive: u32,
+    pub drive_until: u32,
+    /// One more than the cycle of its last read, 0 if there was none.
+    pub asked: u32,
+}
+
+#[inline(always)]
+fn look(ram: &[u8; 2048], rom: &[u8], wram: &[u8], at: u32) -> u32 {
+    if at < 0x2000 {
+        ram[(at & 0x7FF) as usize] as u32
+    } else if at >= 0xE000 {
+        rom[(at & 0x1FFF) as usize] as u32
+    } else if at >= 0x6000 {
+        wram[(at - 0x6000) as usize] as u32
+    } else {
+        MISS
+    }
+}
+
+#[inline(always)]
+fn put(r: &mut Regs, ram: &mut [u8; 2048], wram: &mut [u8], at: u32, value: u32) {
+    let byte = if at < 0x2000 { &mut ram[(at & 0x7FF) as usize] } else { &mut wram[(at - 0x6000) as usize] };
+    r.changed = r.changed || *byte != value as u8;
+    *byte = value as u8;
+}
+
+/// Whether a store to `at` is plain.
+#[inline(always)]
+fn takes(at: u32) -> bool {
+    at < 0x2000 || at >= 0x6000 && at < 0xE000
+}
+
+/// `FREE` if an access at `at` leaves the RAM alone.
+#[inline(always)]
+fn free(at: u32) -> u32 {
+    if at >= 0x6000 && at < 0xE000 { 0 } else { FREE }
+}
+
+#[inline(always)]
+fn low(ram: &[u8; 2048], at: u32) -> u32 {
+    ram[(at & 0x1FF) as usize] as u32
+}
+
+/// Ends an instruction of `bytes` bytes and `cycles` cycles, of which those
+/// in `mask` left the RAM alone.
+#[inline(always)]
+fn done(r: &mut Regs, w: &mut Watch, bytes: u32, cycles: u32, mask: u32, last: u32) -> u32 {
+    r.pc = r.pc.wrapping_add(bytes) & 0xFFFF;
+    r.t += cycles;
+    r.last = last;
+    if w.on {
+        let row = w.row + (mask & 0xFF).count_ones();
+        if row <= 127 {
+            w.row = row;
+            w.left -= cycles;
+        } else {
+            around(w, cycles, mask);
+        }
+    }
+    WHOLE
+}
+
+/// The watchdog's part of an instruction in which the refresh goes round.
+fn around(w: &mut Watch, cycles: u32, mask: u32) {
+    let mut i: u32 = 0;
+    while i < cycles {
+        let is_free = (mask >> i) & 1 != 0;
+        if is_free && w.row >= 127 {
+            w.row = 0;
+            w.left = ROUND;
+        } else {
+            w.row += is_free as u32;
+            w.left -= 1;
+        }
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn ahead(r: &Regs, n: u32) -> u32 {
+    r.pc.wrapping_add(n) & 0xFFFF
+}
+
+/// An instruction on the zero page, with `extra` cycles for an index.
+#[inline(always)]
+fn zero_page(r: &mut Regs, w: &mut Watch, ram: &mut [u8; 2048], rom: &[u8], wram: &mut [u8], op: u8, at: u32, kind: u32, extra: u32) -> u32 {
+    let code = free(r.pc) & 0x03;
+    r.addr_lo = at;
+    if kind == READ {
+        load(r, op, low(ram, at));
+        return done(r, w, 2, 3 + extra, code | (0x04 << extra) | 0x04, at);
+    }
+    if kind == WRITE {
+        let v = stored(r, op);
+        put(r, ram, wram, at, v);
+        return done(r, w, 2, 3 + extra, code | (0x04 << extra) | 0x04, at | WROTE);
+    }
+    let v = modify(r, op, low(ram, at));
+    put(r, ram, wram, at, v);
+    r.data = v;
+    done(r, w, 2, 5 + extra, code | (0x1C << extra) | 0x04, at | WROTE)
+}
+
+/// Whether an instruction can do its part at `at`.
+#[inline(always)]
+fn plain(at: u32, kind: u32) -> bool {
+    if kind == READ { at < 0x2000 || at >= 0x6000 } else { takes(at) }
+}
+
+/// The end of an instruction whose address is plain, after `step` cycles of
+/// which those in `mask` left the RAM alone.
+#[inline(always)]
+fn reach(r: &mut Regs, w: &mut Watch, ram: &mut [u8; 2048], rom: &[u8], wram: &mut [u8], op: u8, at: u32, kind: u32, bytes: u32, step: u32, mask: u32) -> u32 {
+    if kind == READ {
+        let v = look(ram, rom, wram, at);
+        load(r, op, v);
+        return done(r, w, bytes, step + 1, mask | (free(at) & 1) << step, at);
+    }
+    if kind == WRITE {
+        let v = stored(r, op);
+        put(r, ram, wram, at, v);
+        return done(r, w, bytes, step + 1, mask | (free(at) & 1) << step, at | WROTE);
+    }
+    let v = modify(r, op, look(ram, rom, wram, at));
+    put(r, ram, wram, at, v);
+    r.data = v;
+    done(r, w, bytes, step + 3, mask | (free(at) & 7) << step, at | WROTE)
+}
+
+/// A load from one of the two registers whose answers are known.
+fn port(r: &mut Regs, w: &mut Watch, op: u8, at: u32, kind: u32, mask: u32) -> u32 {
+    let status = at & 0xE007 == 0x2002 && r.t + 3 < w.until;
+    let drive = at == 0x4032 && r.t + 3 < w.drive_until;
+    if kind != READ || !status && !drive {
+        return LEFT;
+    }
+    r.addr_lo = at & 0xFF;
+    r.addr_hi = at >> 8;
+    if status {
+        load(r, op, w.status);
+        r.polled = r.t + 4;
+    } else {
+        load(r, op, w.drive);
+        w.asked = r.t + 4;
+    }
+    done(r, w, 3, 4, mask | 0x08, at)
+}
+
+#[inline(always)]
+fn absolute(r: &mut Regs, w: &mut Watch, ram: &mut [u8; 2048], rom: &[u8], wram: &mut [u8], op: u8, at: u32, kind: u32) -> u32 {
+    let code = free(r.pc) & 0x07;
+    if !plain(at, kind) {
+        return port(r, w, op, at, kind, code);
+    }
+    r.addr_lo = at & 0xFF;
+    r.addr_hi = at >> 8;
+    reach(r, w, ram, rom, wram, op, at, kind, 3, 3, code)
+}
+
+/// An index added to a base, after `step` cycles. The cycle that reads before
+/// the carry is in is left out of a load that needs none.
+#[inline(always)]
+fn indexed(r: &mut Regs, w: &mut Watch, ram: &mut [u8; 2048], rom: &[u8], wram: &mut [u8], op: u8, base: u32, index: u32, kind: u32, bytes: u32, step: u32, mask: u32) -> u32 {
+    let sum = (base & 0xFF) + index;
+    let at = (base + index) & 0xFFFF;
+    let early = (base & 0xFF00) | (sum & 0xFF);
+    let short = kind == READ && sum <= 0xFF;
+    if !plain(at, kind) || !short && !plain(early, READ) {
+        return LEFT;
+    }
+    r.addr_lo = sum & 0xFF;
+    r.addr_hi = at >> 8;
+    r.crossed = sum > 0xFF;
+    if short {
+        return reach(r, w, ram, rom, wram, op, at, kind, bytes, step, mask);
+    }
+    if kind == WRITE {
+        r.data = stored(r, op);
+    }
+    reach(r, w, ram, rom, wram, op, at, kind, bytes, step + 1, mask | (free(early) & 1) << step)
+}
+
+#[inline(always)]
+fn by_pointer_x(r: &mut Regs, w: &mut Watch, ram: &mut [u8; 2048], rom: &[u8], wram: &mut [u8], op: u8, lo: u32, kind: u32) -> u32 {
+    let ptr = (lo + r.x) & 0xFF;
+    let first = low(ram, ptr);
+    let second = low(ram, (ptr + 1) & 0xFF);
+    let at = first | (second << 8);
+    if !plain(at, kind) {
+        return LEFT;
+    }
+    r.ptr = ptr;
+    r.addr_lo = first;
+    r.addr_hi = second;
+    let mask = free(r.pc) & 0x03 | 0x1C;
+    reach(r, w, ram, rom, wram, op, at, kind, 2, 5, mask)
+}
+
+#[inline(always)]
+fn by_pointer_y(r: &mut Regs, w: &mut Watch, ram: &mut [u8; 2048], rom: &[u8], wram: &mut [u8], op: u8, lo: u32, kind: u32) -> u32 {
+    let base = low(ram, lo) | (low(ram, (lo + 1) & 0xFF) << 8);
+    let y = r.y;
+    let mask = free(r.pc) & 0x03 | 0x0C;
+    let end = indexed(r, w, ram, rom, wram, op, base, y, kind, 2, 4, mask);
+    if end != LEFT {
+        r.ptr = lo;
+    }
+    end
+}
+
+#[inline(always)]
+fn direct(r: &mut Regs, w: &mut Watch, op: u8) -> u32 {
+    if w.irq && op == decode::OP_CLI {
+        return LEFT;
+    }
+    let mask = free(r.pc) & 0x03;
+    let last = ahead(r, 1);
+    implied(r, op);
+    done(r, w, 1, 2, mask, last)
+}
+
+#[inline(always)]
+fn immediate(r: &mut Regs, w: &mut Watch, op: u8, lo: u32) -> u32 {
+    let mask = free(r.pc) & 0x03;
+    let last = ahead(r, 1);
+    load(r, op, lo);
+    done(r, w, 2, 2, mask, last)
+}
+
+/// A branch by `lo` bytes. What it reads on the way is in the page of the
+/// instruction after it.
+#[inline(always)]
+fn relative(r: &mut Regs, w: &mut Watch, op: u8, lo: u32) -> u32 {
+    let mask = free(r.pc);
+    if !branches(r.p, op) {
+        let last = ahead(r, 1);
+        return done(r, w, 2, 2, mask & 0x03, last);
+    }
+    let from = ahead(r, 2);
+    let to = from.wrapping_add(lo).wrapping_sub((lo & 0x80) << 1) & 0xFFFF;
+    let far = (to ^ from) & 0xFF00 != 0;
+    r.data = lo;
+    r.addr_hi = to >> 8;
+    r.pc = to;
+    if far {
+        done(r, w, 0, 4, mask & 0x0F, (from & 0xFF00) | (to & 0xFF));
+    } else {
+        done(r, w, 0, 3, mask & 0x07, from);
+    }
+    if lo >= 0x80 { BACK } else { WHOLE }
+}
+
+#[inline(always)]
+fn jump(r: &mut Regs, w: &mut Watch, to: u32) -> u32 {
+    let mask = free(r.pc) & 0x07;
+    let last = ahead(r, 2);
+    r.addr_lo = to & 0xFF;
+    r.pc = to;
+    done(r, w, 0, 3, mask, last);
+    if to < last { BACK } else { WHOLE }
+}
+
+fn jump_indirect(r: &mut Regs, w: &mut Watch, ram: &[u8; 2048], rom: &[u8], wram: &[u8], at: u32) -> u32 {
+    if !plain(at, READ) {
+        return LEFT;
+    }
+    let mask = free(r.pc) & 0x07 | free(at) & 0x18;
+    let second = (at & 0xFF00) | ((at + 1) & 0xFF);
+    let to = look(ram, rom, wram, at);
+    r.addr_lo = second & 0xFF;
+    r.addr_hi = at >> 8;
+    r.data = to;
+    r.pc = to | (look(ram, rom, wram, second) << 8);
+    done(r, w, 0, 5, mask, second)
+}
+
+#[inline(always)]
+fn call(r: &mut Regs, w: &mut Watch, ram: &mut [u8; 2048], rom: &[u8], wram: &mut [u8], to: u32) -> u32 {
+    let back = ahead(r, 2);
+    if back < 0x2000 {
+        // The return address may land on the operand.
+        return LEFT;
+    }
+    let mask = free(r.pc) & 0x23 | 0x1C;
+    put(r, ram, wram, 0x100 | r.s, back >> 8);
+    put(r, ram, wram, 0x100 | (r.s.wrapping_sub(1) & 0xFF), back & 0xFF);
+    r.s = r.s.wrapping_sub(2) & 0xFF;
+    r.addr_lo = to & 0xFF;
+    r.pc = to;
+    done(r, w, 0, 6, mask, back)
+}
+
+#[inline(always)]
+fn back(r: &mut Regs, w: &mut Watch, ram: &[u8; 2048]) -> u32 {
+    let lo = low(ram, 0x100 | ((r.s + 1) & 0xFF));
+    let to = lo | (low(ram, 0x100 | ((r.s + 2) & 0xFF)) << 8);
+    if !plain(to, READ) {
+        return LEFT;
+    }
+    let mask = free(r.pc) & 0x03 | 0x1C | free(to) & 0x20;
+    r.s = (r.s + 2) & 0xFF;
+    r.addr_lo = lo;
+    r.pc = to;
+    done(r, w, 1, 6, mask, to)
+}
+
+fn from_interrupt(r: &mut Regs, w: &mut Watch, ram: &[u8; 2048]) -> u32 {
+    if w.irq {
+        return LEFT;
+    }
+    let mask = free(r.pc) & 0x03 | 0x3C;
+    r.p = (low(ram, 0x100 | ((r.s + 1) & 0xFF)) | 0x20) & 0xEF;
+    let lo = low(ram, 0x100 | ((r.s + 2) & 0xFF));
+    r.s = (r.s + 3) & 0xFF;
+    let last = 0x100 | r.s;
+    r.pc = lo | (low(ram, last) << 8);
+    r.addr_lo = lo;
+    done(r, w, 0, 6, mask, last)
+}
+
+#[inline(always)]
+fn push(r: &mut Regs, w: &mut Watch, ram: &mut [u8; 2048], wram: &mut [u8], op: u8) -> u32 {
+    let mask = free(r.pc) & 0x03 | 0x04;
+    let v = if op == decode::OP_PHP { r.p | 0x30 } else { r.a };
+    let at = 0x100 | r.s;
+    put(r, ram, wram, at, v);
+    r.data = v;
+    r.s = r.s.wrapping_sub(1) & 0xFF;
+    done(r, w, 1, 3, mask, at | WROTE)
+}
+
+#[inline(always)]
+fn pull(r: &mut Regs, w: &mut Watch, ram: &[u8; 2048], op: u8) -> u32 {
+    if w.irq && op == decode::OP_PLP {
+        return LEFT;
+    }
+    let mask = free(r.pc) & 0x03 | 0x0C;
+    r.s = (r.s + 1) & 0xFF;
+    let at = 0x100 | r.s;
+    let v = low(ram, at);
+    if op == decode::OP_PLP {
+        r.p = (v | 0x20) & 0xEF;
+    } else {
+        load(r, decode::OP_LDA, v);
+    }
+    done(r, w, 1, 4, mask, at)
+}
+
+/// Runs the instruction in `word`, and says how it ended.
+#[inline(always)]
+fn instruction(r: &mut Regs, w: &mut Watch, ram: &mut [u8; 2048], rom: &[u8], wram: &mut [u8], word: u32) -> u32 {
+    let code = (word & 0xFF) as usize;
+    let lo = (word >> 8) & 0xFF;
+    let op = decode::OPCODE_OP[code];
+    let mode = decode::OFFICIAL_MODE[code];
+    let x = r.x;
+    let y = r.y;
+    let three = free(r.pc) & 0x07;
+    match mode {
+        decode::MODE_IMP => direct(r, w, op),
+        decode::MODE_IMM => immediate(r, w, op, lo),
+        decode::MODE_ZP_R => zero_page(r, w, ram, rom, wram, op, lo, READ, 0),
+        decode::MODE_ZP_W => zero_page(r, w, ram, rom, wram, op, lo, WRITE, 0),
+        decode::MODE_ZP_RMW => zero_page(r, w, ram, rom, wram, op, lo, MODIFY, 0),
+        decode::MODE_ZPX_R => zero_page(r, w, ram, rom, wram, op, (lo + x) & 0xFF, READ, 1),
+        decode::MODE_ZPX_W => zero_page(r, w, ram, rom, wram, op, (lo + x) & 0xFF, WRITE, 1),
+        decode::MODE_ZPX_RMW => zero_page(r, w, ram, rom, wram, op, (lo + x) & 0xFF, MODIFY, 1),
+        decode::MODE_ZPY_R => zero_page(r, w, ram, rom, wram, op, (lo + y) & 0xFF, READ, 1),
+        decode::MODE_ZPY_W => zero_page(r, w, ram, rom, wram, op, (lo + y) & 0xFF, WRITE, 1),
+        decode::MODE_ABS_R => absolute(r, w, ram, rom, wram, op, word >> 8, READ),
+        decode::MODE_ABS_W => absolute(r, w, ram, rom, wram, op, word >> 8, WRITE),
+        decode::MODE_ABS_RMW => absolute(r, w, ram, rom, wram, op, word >> 8, MODIFY),
+        decode::MODE_ABX_R => indexed(r, w, ram, rom, wram, op, word >> 8, x, READ, 3, 3, three),
+        decode::MODE_ABY_R => indexed(r, w, ram, rom, wram, op, word >> 8, y, READ, 3, 3, three),
+        decode::MODE_ABX_W => indexed(r, w, ram, rom, wram, op, word >> 8, x, WRITE, 3, 3, three),
+        decode::MODE_ABY_W => indexed(r, w, ram, rom, wram, op, word >> 8, y, WRITE, 3, 3, three),
+        decode::MODE_ABX_RMW => indexed(r, w, ram, rom, wram, op, word >> 8, x, MODIFY, 3, 3, three),
+        decode::MODE_IZX_R => by_pointer_x(r, w, ram, rom, wram, op, lo, READ),
+        decode::MODE_IZX_W => by_pointer_x(r, w, ram, rom, wram, op, lo, WRITE),
+        decode::MODE_IZY_R => by_pointer_y(r, w, ram, rom, wram, op, lo, READ),
+        decode::MODE_IZY_W => by_pointer_y(r, w, ram, rom, wram, op, lo, WRITE),
+        decode::MODE_REL => relative(r, w, op, lo),
+        decode::MODE_JMP_ABS => jump(r, w, word >> 8),
+        decode::MODE_JMP_IND => jump_indirect(r, w, ram, rom, wram, word >> 8),
+        decode::MODE_JSR => call(r, w, ram, rom, wram, word >> 8),
+        decode::MODE_RTS => back(r, w, ram),
+        decode::MODE_RTI => from_interrupt(r, w, ram),
+        decode::MODE_PUSH => push(r, w, ram, wram, op),
+        decode::MODE_PULL => pull(r, w, ram, op),
+        _ => LEFT,
+    }
+}
+
+/// The three bytes at `pc`, or `NONE` if they aren't in one plain page.
+#[inline(always)]
+fn fetch(ram: &[u8; 2048], rom: &[u8], wram: &[u8], pc: u32) -> u32 {
+    if pc & 0xFFF > 0xFFD || !plain(pc, READ) {
+        return NONE;
+    }
+    if pc >= 0x6000 && pc < 0xE000 {
+        let at = (pc - 0x6000) as usize;
+        return (wram[at] as u32) | ((wram[at + 1] as u32) << 8) | ((wram[at + 2] as u32) << 16);
+    }
+    look(ram, rom, wram, pc) | (look(ram, rom, wram, pc + 1) << 8) | (look(ram, rom, wram, pc + 2) << 16)
+}
+
+const NONE: u32 = 0xFFFF_FFFF;
+
+/// Runs instructions while the next one is sure to end by cycle `budget`, up
+/// to the first that has to be left.
+pub fn run(r: &mut Regs, w: &mut Watch, ram: &mut [u8; 2048], rom: &[u8], wram: &mut [u8], budget: u32) {
+    let mut mark = Mark { here: NOWHERE, rest: NOWHERE, t: 0, row: 0, left: 0, rounds: 0 };
+    while r.t + LONGEST <= budget && (!w.on || w.left >= LONGEST) {
+        let word = fetch(ram, rom, wram, r.pc);
+        let end = if word == NONE { LEFT } else { instruction(r, w, ram, rom, wram, word) };
+        if end == LEFT {
+            return;
+        }
+        r.code = word & 0xFF;
+        if end == BACK {
+            turn(r, w, &mut mark, budget);
+        }
+    }
+}
+
+/// The registers and the watchdog at some jump backwards, to find loops that
+/// do nothing but wait.
+struct Mark {
+    here: u64,
+    rest: u64,
+    t: u32,
+    row: u32,
+    left: u32,
+    /// Jumps since then with the same registers.
+    rounds: u32,
+}
+
+/// No registers give this.
+const NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+
+fn here_of(r: &Regs) -> u64 {
+    (r.pc as u64) | ((r.a as u64) << 16) | ((r.x as u64) << 24) | ((r.y as u64) << 32)
+}
+
+fn rest_of(r: &Regs) -> u64 {
+    let latches = (r.ptr as u64) | ((r.addr_lo as u64) << 8) | ((r.addr_hi as u64) << 16)
+        | ((r.data as u64) << 24) | ((r.code as u64) << 32) | ((r.crossed as u64) << 40);
+    (r.p as u64) | ((r.s as u64) << 8) | (latches << 16)
+}
+
+/// Called after a jump backwards. If all is as it was at the mark, it will go
+/// on like that: runs it as often as fits.
+///
+/// The refresh has 128 rows, so the watchdog is where it was after 128 rounds
+/// at the most, once it has gone round. In a loop that never leaves the RAM
+/// alone it only counts down.
+#[inline(always)]
+fn turn(r: &mut Regs, w: &mut Watch, mark: &mut Mark, budget: u32) {
+    let here = here_of(r);
+    if here != mark.here || r.changed {
+        set(r, w, mark, here, NOWHERE);
+        return;
+    }
+    let rest = rest_of(r);
+    if rest != mark.rest || mark.rounds >= 128 {
+        set(r, w, mark, here, rest);
+        return;
+    }
+    mark.rounds += 1;
+    let round = r.t - mark.t;
+    let same = !w.on || w.row == mark.row && w.left == mark.left;
+    let falls = w.on && w.row == mark.row && w.left + round == mark.left;
+    if !same && !falls {
+        return;
+    }
+    let polls = r.polled > mark.t;
+    let mut n = budget.saturating_sub(r.t) / round;
+    if falls {
+        n = least(n, w.left.saturating_sub(LONGEST) / round);
+    }
+    if polls {
+        n = least(n, (w.until - r.polled) / round);
+    }
+    if w.asked > mark.t {
+        n = least(n, (w.drive_until - w.asked) / round);
+    }
+    if polls {
+        r.polled += n * round;
+    }
+    if falls {
+        w.left -= n * round;
+    }
+    r.t += n * round;
+    set(r, w, mark, here, rest);
+}
+
+fn least(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+#[inline(always)]
+fn set(r: &mut Regs, w: &Watch, mark: &mut Mark, here: u64, rest: u64) {
+    *mark = Mark { here, rest, t: r.t, row: w.row, left: w.left, rounds: 0 };
+    r.changed = false;
+}

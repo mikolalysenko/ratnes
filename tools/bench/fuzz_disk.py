@@ -50,6 +50,8 @@ poke:
     rts
 
 peek:
+    lda $4032
+    sta $15
     jsr rnd
     cmp #$80
     bcs peek1
