@@ -14,10 +14,11 @@ use crate::board::mmc5::Mmc5;
 use crate::board::ntbank::{Ntbank, NtbankKind};
 use crate::board::paged::{Paged, PagedKind};
 use crate::board::vrc24::{Vrc24, Vrc24Variant};
+use crate::many_rambo;
 use crate::many_sound;
 
 /// More than any block's length.
-const FOREVER: u32 = 100_000;
+pub(crate) const FOREVER: u32 = 100_000;
 
 /// Whether the board has a clock that `quiet` and `clock` have a short way for.
 pub fn known(cart: &Cart) -> bool
@@ -81,7 +82,7 @@ fn still(cart: &Cart) -> bool
 
 /// Cycles from now in which the board's own counter leaves its interrupt line
 /// alone, if the program does. 0 says nothing, which is so for a board that
-/// is not `known`, but for MMC1, MMC3 and those with no clock.
+/// is not `in_parts`, and for the MMC5.
 pub fn quiet(cart: &Cart) -> u32
     ensures sem { result ≡ specs.cart_quiet cart.now }
     ensures calm {
@@ -92,7 +93,8 @@ pub fn quiet(cart: &Cart) -> u32
         return FOREVER;
     }
     match &cart.board {
-        Board::Mmc1(_) | Board::Mmc3(_) => FOREVER,
+        Board::Mmc1(_) | Board::Mmc3(_) | Board::Txsrom(_) | Board::Mmc3x(_) | Board::Mmc3Port(_)
+        | Board::Mmc3Ext(_) | Board::Mmc3Multi(_) => FOREVER,
         Board::Vrc24(b) => quiet_vrc24(b),
         Board::Fme7(b) => quiet_fme7(b),
         Board::Fcg(b) => quiet_fcg(b),
@@ -123,7 +125,20 @@ pub fn clock(cart: &mut Cart, n: u32)
             clock_ntbank(b, n);
         }
         Board::Paged(b) => clock_paged(b, n),
-        _ => clock_each(cart, n),
+        _ => clock_rest(cart, n),
+    }
+}
+
+/// The same for the other boards.
+fn clock_rest(cart: &mut Cart, n: u32)
+    ensures sem { cart.new ≡ specs.cart_clocks n cart.old }
+{
+    if in_parts(cart) {
+        sound(cart, n);
+        apart(cart, n);
+        beside(cart, n);
+    } else {
+        clock_each(cart, n);
     }
 }
 
@@ -138,9 +153,23 @@ fn clock_each(cart: &mut Cart, n: u32)
     }
 }
 
-// `clock` in three parts, `sound`, `apart` and `beside`, for the boards that `clock` has a short way for and
-// for the MMC5. Each has its own part of the cartridge, so that they can be in any order and one of them can
-// wait: `specs/ManyParts.antt`.
+// `clock` in three parts, `sound`, `apart` and `beside`, for the boards that `clock` has a short way for. Each has
+// its own part of the cartridge, so that they can be in any order and one of them can wait:
+// `specs/ManyParts.antt`.
+
+/// Whether these three are the board's whole clock.
+pub fn in_parts(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.cart_in_parts cart.now }
+{
+    if still(cart) || known(cart) {
+        return true;
+    }
+    match &cart.board {
+        Board::Mmc1(_) | Board::Mmc3(_) | Board::Mmc5(_) | Board::Txsrom(_) | Board::Mmc3x(_) | Board::Mmc3Port(_)
+        | Board::Mmc3Ext(_) | Board::Mmc3Multi(_) | Board::Paged(_) => true,
+        _ => false,
+    }
+}
 
 /// Whether the board's own clock and the picture chip's accesses act on the same state, so that their order
 /// matters. `beside` is that clock.
@@ -148,7 +177,9 @@ pub fn mixes(cart: &Cart) -> bool
     ensures sem { result ≡ specs.cart_mixes cart.now }
 {
     match &cart.board {
-        Board::Mmc3(_) | Board::Mmc5(_) => true,
+        Board::Mmc3(_) | Board::Mmc5(_) | Board::Txsrom(_) | Board::Mmc3x(_) | Board::Mmc3Port(_)
+        | Board::Mmc3Ext(_) | Board::Mmc3Multi(_) => true,
+        Board::Paged(b) => many_rambo::has(b),
         _ => false,
     }
 }
@@ -233,6 +264,16 @@ pub fn beside(cart: &mut Cart, n: u32)
     match &mut cart.board {
         Board::Mmc3(b) => clock_mmc3(b, n),
         Board::Mmc5(b) => clock_mmc5(b, &mut cart.vram, n),
+        Board::Txsrom(b) => clock_mmc3(&mut b.mmc3, n),
+        Board::Mmc3x(b) => clock_mmc3(&mut b.mmc3, n),
+        Board::Mmc3Port(b) => clock_mmc3(&mut b.mmc3, n),
+        Board::Mmc3Ext(b) => clock_mmc3(&mut b.mmc3, n),
+        Board::Mmc3Multi(b) => clock_mmc3(&mut b.mmc3, n),
+        Board::Paged(b) => {
+            if many_rambo::has(b) {
+                many_rambo::clock(b, n);
+            }
+        }
         _ => {}
     }
 }
@@ -521,7 +562,7 @@ fn quiet_paged(b: &Paged) -> u32
         PagedKind::M67 => if b.irq_pending || (b.irq_ctl & 0x10) == 0 { FOREVER } else { b.irq_count as u32 },
         PagedKind::M73 => if b.irq_pending || (b.irq_ctl & 0x02) == 0 { FOREVER } else { wait_73(b) },
         PagedKind::M82 | PagedKind::M552 => quiet_x1_017(b),
-        PagedKind::M64 | PagedKind::M158 => 0,
+        PagedKind::M64 | PagedKind::M158 => many_rambo::quiet(b),
         _ => FOREVER,
     }
 }
@@ -535,19 +576,8 @@ fn clock_paged(b: &mut Paged, n: u32)
         PagedKind::M67 => clock_67(b, n),
         PagedKind::M73 => clock_73(b, n),
         PagedKind::M82 | PagedKind::M552 => clock_x1_017(b, n),
-        PagedKind::M64 | PagedKind::M158 => clock_paged_each(b, n),
+        PagedKind::M64 | PagedKind::M158 => many_rambo::clock(b, n),
         _ => {}
-    }
-}
-
-/// `Paged::cpu_clock`, `n` times, one by one.
-fn clock_paged_each(b: &mut Paged, n: u32)
-    ensures sem { b.new ≡ specs.paged_clocks n b.old }
-{
-    let mut i: u32 = 0;
-    while i < n {
-        b.cpu_clock();
-        i += 1;
     }
 }
 

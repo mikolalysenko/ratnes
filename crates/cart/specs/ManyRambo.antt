@@ -1,0 +1,709 @@
+-- Tengen's RAMBO-1 (`M64` and `M158` of `Paged`) in many clocks at once, for as long as the picture chip leaves
+-- its address line 12 as it is. `board/paged_rambo.rt` lists the sources.
+--
+-- In most clocks only two bytes of the register file move: the prescaler (11) and the filter (10). The others
+-- are those in which the counter has its turn, and the one after it has expired.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.cart.specs.Boards use
+    paged_clock_rambo, paged_count_rambo, paged_ppu_addr, paged_reg, paged_set, paged_tick_rambo
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_calm, iterate_jump, iterate_none, iterate_same, iterate_upto
+from Rattle.cart.specs.ManyCounters use quiet_forever
+from Rattle.cart.types use board-paged-Paged as Paged, board-paged-PagedKind as PagedKind
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, min, not, refl, true, ◌%◌, ◌&&◌, ◌*◌,
+    ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌||◌, ◌∷◌
+from native.Bits use
+    bit_and-bit_or_distrib_right, bit_and-two-pow-sub-one, bit_and-zero, bit_and_assoc, bit_and_comm, bit_or-zero,
+    two-pow-mul-bit_and, zero-bit_or
+from native.List use
+    get_or, get_or-set-ne, get_or-set_same, length-set, set, set-get_or, set-set, set_comm
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- The boards with this chip.
+abbrev pub paged_rambo : Paged → Bool
+paged_rambo b = elim b.kind [ PagedKind.M64 ↦ true | PagedKind.M158 ↦ true | _ ↦ false ]
+
+-- What holds on both of them.
+pub rambo_kinds : (P : Paged → Type 0) (b : Paged)
+    → P (record b { kind = PagedKind.M64 })
+    → P (record b { kind = PagedKind.M158 })
+    → paged_rambo b ≡ true
+    → P b
+rambo_kinds P b one two is =
+    elim b.kind as (λ (k : PagedKind). paged_rambo (record b { kind = k }) ≡ true → P (record b { kind = k })) [
+        PagedKind.M64 ↦ λ _. one
+        | PagedKind.M158 ↦ λ _. two
+        | _ ↦ λ h. cc only (h)
+    ] is
+
+pub rambo_clocks : (n : ℕ) → Paged → Paged
+rambo_clocks n b = iterate paged_clock_rambo n b
+
+pub rambo_clocks_is : (n : ℕ) (b : Paged) → rambo_clocks n b ≡ iterate paged_clock_rambo n b
+unfolding rambo_clocks
+rambo_clocks_is n b = refl
+
+pub rambo_clocks_none : (b : Paged) → rambo_clocks 0 b ≡ b
+unfolding rambo_clocks
+rambo_clocks_none b = iterate_none paged_clock_rambo b
+
+-- ============================================================================
+-- One clock
+-- ============================================================================
+
+abbrev cycling : Paged → Bool
+cycling b = not (eqb (bit_and b.irq_ctl 1) 0)
+
+-- The board when the line has followed an expiry.
+abbrev ready : Paged → Paged
+ready b = record b {
+    irq_pending = cond (not (eqb (bit_and b.irq_ctl 8) 0) && not (eqb (bit_and b.irq_ctl 2) 0)) true b.irq_pending;
+    irq_ctl = bit_and b.irq_ctl 7;
+}
+
+both : (p q : Bool) → (p && q) ≡ true → (p ≡ true) × (q ≡ true)
+both true q h = (refl, h)
+both false q h = cc only (h)
+
+neither : (p q : Bool) → (p || q) ≡ false → (p ≡ false) × (q ≡ false)
+neither true q h = cc only (h)
+neither false q h = (refl, h)
+
+abbrev rises : Paged → Bool
+rises b = b.a12_last && eqb (paged_reg b 10) 16
+
+abbrev next_filter : Paged → ℕ
+next_filter b = cond b.a12_last 0 (cond (ltb (paged_reg b 10) 16) (paged_reg b 10 + 1) (paged_reg b 10))
+
+by_case : (P : Paged → Type 0) (t : Bool) (x y : Paged) → (t ≡ true → P x) → (t ≡ false → P y) → P (cond t x y)
+by_case P true x y hx hy = hx refl
+by_case P false x y hx hy = hy refl
+
+-- A clock in which the counter has no turn, and one in which it has. `r` are the registers, but for the filter.
+abbrev rested : Paged → List ℕ → Paged
+rested b r = record (ready b) { regs = set r 10 (next_filter b) }
+
+abbrev turned : Paged → List ℕ → Paged
+turned b r = record (paged_count_rambo (ready b)) { regs = set r 10 (next_filter b) }
+
+-- What holds of all that a clock can do holds of the clock.
+one_of : (b : Paged) (P : Paged → Type 0)
+    → (cycling b ≡ true → leb (paged_reg b 11) 1 ≡ true → P (turned b (set b.regs 11 4)))
+    → (cycling b ≡ true → leb (paged_reg b 11) 1 ≡ false → P (rested b (set b.regs 11 (paged_reg b 11 - 1))))
+    → (cycling b ≡ false → rises b ≡ true → P (turned b b.regs))
+    → (cycling b ≡ false → rises b ≡ false → P (rested b b.regs))
+    → P (paged_clock_rambo b)
+one_of b P due waits rise flat =
+    let same : cycling (ready b) ≡ cycling b = ap (λ m. not (eqb m 0)) (bit_and_assoc b.irq_ctl 7 1) in
+    let Q : Paged → Type 0 = λ t. P (paged_set t 10 (next_filter b)) in
+    let counted : Paged = paged_count_rambo (paged_set (ready b) 11 4) in
+    let fewer : Paged = paged_set (ready b) 11 (paged_reg b 11 - 1) in
+    by_case Q (cycling (ready b)) (cond (leb (paged_reg b 11) 1) counted fewer)
+        (cond (rises b) (paged_count_rambo (ready b)) (ready b))
+        (λ cycles. by_case Q (leb (paged_reg b 11) 1) counted fewer
+            (due (sym same ∙ cycles)) (waits (sym same ∙ cycles)))
+        (λ follows. by_case Q (rises b) (paged_count_rambo (ready b)) (ready b)
+            (rise (sym same ∙ follows)) (flat (sym same ∙ follows)))
+
+-- ============================================================================
+-- What the rest of the console sees of the board
+-- ============================================================================
+
+-- The registers without those two.
+abbrev rambo_file : List ℕ → List ℕ
+rambo_file r =
+    get_or r 0 0 ∷ get_or r 1 0 ∷ get_or r 2 0 ∷ get_or r 3 0 ∷ get_or r 4 0 ∷ get_or r 5 0 ∷ get_or r 6 0
+        ∷ get_or r 7 0 ∷ get_or r 8 0 ∷ get_or r 9 0 ∷ 0 ∷ 0 ∷ get_or r 12 0 ∷ get_or r 13 0 ∷ get_or r 14 0
+        ∷ get_or r 15 0 ∷ []
+
+-- The board without them and without its counter.
+abbrev pub rambo_rest : Paged → Paged
+rambo_rest b = record b { regs = rambo_file b.regs; irq_ctl = 0; irq_count = 0; irq_pending = false }
+
+same_file : (r s : List ℕ)
+    → ((j : ℕ) → (eqb j 10 || eqb j 11) ≡ false → get_or r j 0 ≡ get_or s j 0)
+    → rambo_file r ≡ rambo_file s
+same_file r s same = λ i.
+    same 0 refl i ∷ same 1 refl i ∷ same 2 refl i ∷ same 3 refl i ∷ same 4 refl i ∷ same 5 refl i ∷ same 6 refl i
+        ∷ same 7 refl i ∷ same 8 refl i ∷ same 9 refl i ∷ 0 ∷ 0 ∷ same 12 refl i ∷ same 13 refl i ∷ same 14 refl i
+        ∷ same 15 refl i ∷ []
+
+put_aside : (r : List ℕ) (at x : ℕ) → (eqb at 10 || eqb at 11) ≡ true
+    → rambo_file (set r at x) ≡ rambo_file r
+put_aside r at x one =
+    same_file (set r at x) r (λ j other.
+        let apart : at ≢ j = λ same.
+            let clash : true ≡ false = sym one ∙ ap (λ k. eqb k 10 || eqb k 11) same ∙ other in
+            cc only (clash) in
+        get_or-set-ne r at j x 0 apart)
+
+pub rest_clock_rambo : (b : Paged) → rambo_rest (paged_clock_rambo b) ≡ rambo_rest b
+rest_clock_rambo b =
+    let filter : ℕ = next_filter b in
+    let bare : List ℕ → Paged = λ f. record b { regs = f; irq_ctl = 0; irq_count = 0; irq_pending = false } in
+    let twice : (x : ℕ) → bare (rambo_file (set (set b.regs 11 x) 10 filter)) ≡ rambo_rest b =
+        λ x. ap bare (put_aside (set b.regs 11 x) 10 filter refl ∙ put_aside b.regs 11 x refl) in
+    let once : bare (rambo_file (set b.regs 10 filter)) ≡ rambo_rest b = ap bare (put_aside b.regs 10 filter refl) in
+    one_of b (λ t. rambo_rest t ≡ rambo_rest b)
+        (λ _ _. twice 4)
+        (λ _ _. twice (paged_reg b 11 - 1))
+        (λ _ _. once)
+        (λ _ _. once)
+
+pub rest_rambo : (n : ℕ) (b : Paged) → rambo_rest (rambo_clocks n b) ≡ rambo_rest b
+unfolding rambo_clocks
+rest_rambo n b = iterate_same paged_clock_rambo rambo_rest rest_clock_rambo n b
+
+pub kept_rambo : (b : Paged) → paged_rambo (paged_clock_rambo b) ≡ paged_rambo b
+kept_rambo b = ap paged_rambo (rest_clock_rambo b)
+
+-- ============================================================================
+-- Clocks in which the counter has no turn
+-- ============================================================================
+
+-- What the filter has counted after `k` clocks: `up` is the line, and `low` what it had.
+abbrev filtered : (up : Bool) → (low k : ℕ) → ℕ
+filtered up low k = cond (up && ltb 0 k) 0 (cond (ltb low 16) (min (low + k) 16) low)
+
+abbrev pub rambo_filter : (k : ℕ) → Paged → ℕ
+rambo_filter k b = filtered b.a12_last (paged_reg b 10) k
+
+abbrev pub rambo_skip : (k : ℕ) → Paged → Paged
+rambo_skip k b = record b {
+    regs = set (cond (cycling b) (set b.regs 11 (paged_reg b 11 - k)) b.regs) 10 (rambo_filter k b);
+}
+
+-- So many of them come first. The largest number of `src/many_rambo.rt` stands for no end.
+abbrev pub rambo_wait : Paged → ℕ
+rambo_wait b =
+    cond (ltb 7 b.irq_ctl || rises b) 0 (cond (cycling b) (paged_reg b 11 - 1) 4294967295)
+
+filtered_none : (up : Bool) (low : ℕ) → filtered up low 0 ≡ low
+filtered_none up low =
+    let none : (up && ltb 0 0) ≡ false =
+        elim up as (λ (t : Bool). (t && ltb 0 0) ≡ false) [ true ↦ refl | false ↦ refl ] in
+    let count : ℕ = cond (ltb low 16) (min (low + 0) 16) low in
+    let same : count ≡ low =
+        elim (either (ltb low 16)) [
+            inl few ↦
+                let small : low < 16 = grind only (few) in
+                let kept : min (low + 0) 16 ≡ low = omega only (small) in
+                if_true (min (low + 0) 16) low few ∙ kept
+            | inr full ↦ if_false (min (low + 0) 16) low full
+        ] in
+    if_false 0 count none ∙ same
+
+filtered_next : (up : Bool) (low k : ℕ)
+    → cond up 0 (cond (ltb (filtered up low k) 16) (filtered up low k + 1) (filtered up low k))
+        ≡ filtered up low (suc k)
+filtered_next true low k =
+    let positive : 0 < suc k = omega in
+    let some : ltb 0 (suc k) ≡ true = grind only (positive) in
+    sym (if_true 0 (cond (ltb low 16) (min (low + suc k) 16) low) some)
+filtered_next false low k =
+    elim (either (ltb low 16)) [
+        inl few ↦
+            let small : low < 16 = grind only (few) in
+            let m : ℕ = min (low + k) 16 in
+            let now : filtered false low k ≡ m = if_true m low few in
+            let then : filtered false low (suc k) ≡ min (low + suc k) 16 = if_true (min (low + suc k) 16) low few in
+            let step : cond (ltb m 16) (m + 1) m ≡ min (low + suc k) 16 =
+                elim (either (ltb m 16)) [
+                    inl more ↦
+                        let under : m < 16 = grind only (more) in
+                        let one : m + 1 ≡ min (low + suc k) 16 = omega only (under, small) in
+                        if_true (m + 1) m more ∙ one
+                    | inr enough ↦
+                        let over : 16 ≤ m = grind only (enough) in
+                        let stays : m ≡ min (low + suc k) 16 = omega only (over, small) in
+                        if_false (m + 1) m enough ∙ stays
+                ] in
+            ap (λ x. cond (ltb x 16) (x + 1) x) now ∙ step ∙ sym then
+        | inr full ↦
+            let now : (j : ℕ) → filtered false low j ≡ low = λ j. if_false (min (low + j) 16) low full in
+            ap (λ x. cond (ltb x 16) (x + 1) x) (now k) ∙ if_false (low + 1) low full ∙ sym (now (suc k))
+    ]
+
+-- A line that is up empties the filter in the first clock, so that none of the later ones is a rise.
+filtered_flat : (up : Bool) (low k : ℕ) → (up && eqb low 16) ≡ false → (up && eqb (filtered up low k) 16) ≡ false
+filtered_flat true low k flat =
+    elim (either (ltb 0 k)) [
+        inl some ↦ ap (λ x. eqb x 16) (if_true 0 (cond (ltb low 16) (min (low + k) 16) low) some)
+        | inr none ↦
+            let zeroth : k ≡ 0 = grind only (none) in
+            ap (λ x. eqb x 16) (ap (filtered true low) zeroth ∙ filtered_none true low) ∙ flat
+    ]
+filtered_flat false low k flat = refl
+
+-- One clock without a turn, on a board whose control byte has no more than its three bits.
+only_rests : (b : Paged) → ltb 7 b.irq_ctl ≡ false → rises b ≡ false
+    → (cycling b ≡ true → leb (paged_reg b 11) 1 ≡ false)
+    → paged_clock_rambo b
+        ≡ paged_set (cond (cycling b) (paged_set b 11 (paged_reg b 11 - 1)) b) 10 (next_filter b)
+only_rests b plain flat waits =
+    let small : b.irq_ctl < 8 = grind only (plain) in
+    let below : bit_and b.irq_ctl 7 ≡ b.irq_ctl % 8 = bit_and-two-pow-sub-one 3 b.irq_ctl in
+    let whole : bit_and b.irq_ctl 7 ≡ b.irq_ctl = omega only (below, small) in
+    let none : bit_and b.irq_ctl 8 ≡ 0 =
+        bit_and_comm b.irq_ctl 8 ∙ two-pow-mul-bit_and 3 1 b.irq_ctl small in
+    let same : ready b ≡ b = λ i. record b {
+        irq_pending = cond (not (eqb (none i) 0) && not (eqb (bit_and b.irq_ctl 2) 0)) true b.irq_pending;
+        irq_ctl = whole i;
+    } in
+    let counted : Paged = paged_count_rambo (paged_set b 11 4) in
+    let fewer : Paged = paged_set b 11 (paged_reg b 11 - 1) in
+    let turn : Paged = cond (leb (paged_reg b 11) 1) counted fewer in
+    let ticked : paged_tick_rambo b false ≡ cond (cycling b) fewer b =
+        elim (either (cycling b)) [
+            inl cycles ↦ if_true turn b cycles ∙ if_false counted fewer (waits cycles) ∙ sym (if_true fewer b cycles)
+            | inr follows ↦ if_false turn b follows ∙ sym (if_false fewer b follows)
+        ] in
+    (λ i. paged_set (paged_tick_rambo (same i) (flat i)) 10 (next_filter b))
+    ∙ ap (λ t. paged_set t 10 (next_filter b)) ticked
+
+-- What `rambo_wait` says about each clock before its end.
+still_waits : (b : Paged) (k : ℕ) → suc k ≤ rambo_wait b
+    → (ltb 7 b.irq_ctl ≡ false) × (rises b ≡ false) × (cycling b ≡ true → suc k ≤ paged_reg b 11 - 1)
+still_waits b k le =
+    let rest : ℕ = cond (cycling b) (paged_reg b 11 - 1) 4294967295 in
+    let calm : (ltb 7 b.irq_ctl || rises b) ≡ false =
+        elim (either (ltb 7 b.irq_ctl || rises b)) [
+            inl busy ↦
+                let none : rambo_wait b ≡ 0 = if_true 0 rest busy in
+                absurd (omega only (le, none))
+            | inr calm ↦ calm
+        ] in
+    let long : rambo_wait b ≡ rest = if_false 0 rest calm in
+    let quiet : (ltb 7 b.irq_ctl ≡ false) × (rises b ≡ false) = neither (ltb 7 b.irq_ctl) (rises b) calm in
+    ( quiet.0
+    , quiet.1
+    , λ cycles.
+        let short : rest ≡ paged_reg b 11 - 1 = if_true (paged_reg b 11 - 1) 4294967295 cycles in
+        omega only (le, long, short)
+    )
+
+skip_none : (b : Paged) → rambo_skip 0 b ≡ b
+skip_none b =
+    let zeroth : paged_reg b 11 - 0 ≡ paged_reg b 11 = omega in
+    let put : set b.regs 11 (paged_reg b 11 - 0) ≡ b.regs =
+        ap (set b.regs 11) zeroth ∙ set-get_or b.regs 11 0 in
+    let both : cond (cycling b) (set b.regs 11 (paged_reg b 11 - 0)) b.regs ≡ b.regs =
+        elim (either (cycling b)) [
+            inl cycles ↦ if_true (set b.regs 11 (paged_reg b 11 - 0)) b.regs cycles ∙ put
+            | inr follows ↦ if_false (set b.regs 11 (paged_reg b 11 - 0)) b.regs follows
+        ] in
+    let same : set (cond (cycling b) (set b.regs 11 (paged_reg b 11 - 0)) b.regs) 10 (rambo_filter 0 b) ≡ b.regs =
+        (λ i. set (both i) 10 (filtered_none b.a12_last (paged_reg b 10) i)) ∙ set-get_or b.regs 10 0 in
+    ap (λ (r : List ℕ). record b { regs = r }) same
+
+skip_next : (b : Paged) → 11 < length b.regs → (k : ℕ) → suc k ≤ rambo_wait b
+    → rambo_skip (suc k) b ≡ paged_clock_rambo (rambo_skip k b)
+skip_next b long k le =
+    let w : ℕ = paged_reg b 11 in
+    let s : Paged = rambo_skip k b in
+    let part : ℕ → List ℕ = λ j. cond (cycling b) (set b.regs 11 (w - j)) b.regs in
+    let filter : ℕ → ℕ = λ j. rambo_filter j b in
+    let waits = still_waits b k le in
+    let sized : length (part k) ≡ length b.regs =
+        elim (either (cycling b)) [
+            inl cycles ↦ ap length (if_true (set b.regs 11 (w - k)) b.regs cycles) ∙ length-set b.regs 11 (w - k)
+            | inr follows ↦ ap length (if_false (set b.regs 11 (w - k)) b.regs follows)
+        ] in
+    let r10 : paged_reg s 10 ≡ filter k = get_or-set_same (part k) 10 (filter k) 0 (omega only (sized, long)) in
+    let other : 10 ≢ 11 = λ e. omega only (e) in
+    let r11 : cycling b ≡ true → paged_reg s 11 ≡ w - k = λ cycles.
+        get_or-set-ne (part k) 10 11 (filter k) 0 other
+        ∙ ap (λ (r : List ℕ). get_or r 11 0) (if_true (set b.regs 11 (w - k)) b.regs cycles)
+        ∙ get_or-set_same b.regs 11 (w - k) 0 long in
+    let flat : rises s ≡ false =
+        ap (λ x. b.a12_last && eqb x 16) r10 ∙ filtered_flat b.a12_last (paged_reg b 10) k waits.1 in
+    let more : cycling b ≡ true → leb (paged_reg s 11) 1 ≡ false = λ cycles.
+        let left : suc k ≤ w - 1 = waits.2 cycles in
+        let two : leb (w - k) 1 ≡ false = grind only (left) in
+        ap (λ x. leb x 1) (r11 cycles) ∙ two in
+    let next : next_filter s ≡ filter (suc k) =
+        ap (λ x. cond b.a12_last 0 (cond (ltb x 16) (x + 1) x)) r10 ∙ filtered_next b.a12_last (paged_reg b 10) k in
+    let clocked : Paged = cond (cycling b) (paged_set s 11 (paged_reg s 11 - 1)) s in
+    let files : paged_set clocked 10 (filter (suc k)) ≡ rambo_skip (suc k) b =
+        elim (either (cycling b)) [
+            inl cycles ↦
+                let y : ℕ = w - suc k in
+                let z : ℕ = filter (suc k) in
+                let l : List ℕ = set b.regs 11 (w - k) in
+                let fewer : w - k - 1 ≡ y = omega in
+                let one : paged_reg s 11 - 1 ≡ y = ap (λ x. x - 1) (r11 cycles) ∙ fewer in
+                let is : part k ≡ l = if_true l b.regs cycles in
+                let then : part (suc k) ≡ set b.regs 11 y = if_true (set b.regs 11 y) b.regs cycles in
+                let order : set (set (set l 10 (filter k)) 11 y) 10 z ≡ set (set b.regs 11 y) 10 z =
+                    ap (λ (r : List ℕ). set r 10 z) (set_comm l 10 11 (filter k) y other)
+                    ∙ set-set (set l 11 y) 10 (filter k) z
+                    ∙ ap (λ (r : List ℕ). set r 10 z) (set-set b.regs 11 (w - k) y) in
+                ap (λ (x : Paged). paged_set x 10 z) (if_true (paged_set s 11 (paged_reg s 11 - 1)) s cycles)
+                ∙ (λ i. record b { regs = set (set (set (is i) 10 (filter k)) 11 (one i)) 10 z })
+                ∙ ap (λ (r : List ℕ). record b { regs = r }) order
+                ∙ (λ i. record b { regs = set (sym then i) 10 z })
+            | inr follows ↦
+                let z : ℕ = filter (suc k) in
+                let is : part k ≡ part (suc k) =
+                    if_false (set b.regs 11 (w - k)) b.regs follows
+                    ∙ sym (if_false (set b.regs 11 (w - suc k)) b.regs follows) in
+                ap (λ (x : Paged). paged_set x 10 z) (if_false (paged_set s 11 (paged_reg s 11 - 1)) s follows)
+                ∙ ap (λ (r : List ℕ). record b { regs = r }) (set-set (part k) 10 (filter k) z)
+                ∙ (λ i. record b { regs = set (is i) 10 z })
+        ] in
+    sym (only_rests s waits.0 flat more ∙ ap (paged_set clocked 10) next ∙ files)
+
+waits_rambo : (b : Paged) → 11 < length b.regs → (n : ℕ) → n ≤ rambo_wait b
+    → rambo_skip n b ≡ iterate paged_clock_rambo n b
+waits_rambo b long =
+    iterate_upto paged_clock_rambo (λ k. rambo_skip k b) b (rambo_wait b) (skip_none b) (skip_next b long)
+
+pub rambo_clocks_wait : (n : ℕ) (b : Paged) → 11 < length b.regs → n ≤ rambo_wait b
+    → rambo_clocks n b ≡ rambo_skip n b
+unfolding rambo_clocks
+rambo_clocks_wait n b long within = sym (waits_rambo b long n within)
+
+pub rambo_clocks_jump : (left : ℕ) (b : Paged) → 11 < length b.regs → rambo_wait b < left
+    → rambo_clocks (left - (rambo_wait b + 1)) (paged_clock_rambo (rambo_skip (rambo_wait b) b)) ≡ rambo_clocks left b
+unfolding rambo_clocks
+rambo_clocks_jump left b long more =
+    let w : ℕ = rambo_wait b in
+    let whole : w ≤ rambo_wait b = omega in
+    iterate_jump paged_clock_rambo b (rambo_skip w b) (paged_clock_rambo (rambo_skip w b)) w left
+        (waits_rambo b long w whole) refl more
+
+-- ============================================================================
+-- How long it certainly doesn't interrupt
+-- ============================================================================
+
+-- The counter's turns after its next one until it expires.
+abbrev pub rambo_more : Paged → ℕ
+rambo_more b = cond (not (eqb (bit_and b.irq_ctl 4) 0) || eqb b.irq_count 0) b.irq_latch (b.irq_count - 1)
+
+-- Clocks before the one in which the line follows. In cycles the counter has its turn when the prescaler is
+-- down to 1, and then every four. A rise of the line counts when it was low for sixteen clocks, whenever the
+-- picture chip lets it rise.
+abbrev pub rambo_left : Paged → ℕ
+rambo_left b =
+    cond (not (eqb (bit_and b.irq_ctl 8) 0)) 0
+        (cond (cycling b)
+            (cond (leb (paged_reg b 11) 1) 1 (paged_reg b 11) + 4 * rambo_more b)
+            (17 - min (paged_reg b 10) 16 + 17 * rambo_more b))
+
+-- The board has sixteen registers. Of a shorter list nothing is said.
+abbrev pub rambo_quiet : Paged → ℕ
+rambo_quiet b =
+    cond (ltb (length b.regs) 12) 0
+        (cond (b.irq_pending || eqb (bit_and b.irq_ctl 2) 0) quiet_forever (rambo_left b))
+
+-- It doesn't matter where the picture chip has its line.
+pub rambo_quiet_addr : (b : Paged) (addr : ℕ) → rambo_quiet (paged_ppu_addr b addr) ≡ rambo_quiet b
+rambo_quiet_addr b addr =
+    elim b.kind as (λ (k : PagedKind).
+        rambo_quiet (paged_ppu_addr (record b { kind = k }) addr) ≡ rambo_quiet (record b { kind = k })) [
+        PagedKind.M64 ↦ refl
+        | _ ↦ refl
+    ]
+
+-- The control byte after a clock, bit by bit.
+bit_rested : (ctl m : ℕ) → bit_and 7 m ≡ m → bit_and (bit_and ctl 7) m ≡ bit_and ctl m
+bit_rested ctl m within = bit_and_assoc ctl 7 m ∙ ap (bit_and ctl) within
+
+abbrev ctl_turned : (ctl : ℕ) → (expired : Bool) → ℕ
+ctl_turned ctl expired = bit_or (bit_and (bit_and ctl 7) 3) (cond expired 8 0)
+
+bit_turned : (ctl m : ℕ) (e : Bool) → bit_and (ctl_turned ctl e) m
+    ≡ bit_or (bit_and ctl (bit_and 3 m)) (bit_and (cond e 8 0) m)
+bit_turned ctl m e =
+    let low : bit_and (bit_and ctl 7) 3 ≡ bit_and ctl 3 = bit_and_assoc ctl 7 3 in
+    bit_and-bit_or_distrib_right (bit_and (bit_and ctl 7) 3) (cond e 8 0) m
+    ∙ (λ i. bit_or (bit_and (low i) m) (bit_and (cond e 8 0) m))
+    ∙ ap (λ x. bit_or x (bit_and (cond e 8 0) m)) (bit_and_assoc ctl 3 m)
+
+mode_turned : (ctl : ℕ) (e : Bool) → bit_and (ctl_turned ctl e) 1 ≡ bit_and ctl 1
+mode_turned ctl e =
+    let none : bit_and (cond e 8 0) 1 ≡ 0 =
+        elim e as (λ (t : Bool). bit_and (cond t 8 0) 1 ≡ 0) [ true ↦ refl | false ↦ refl ] in
+    bit_turned ctl 1 e ∙ ap (bit_or (bit_and ctl 1)) none ∙ bit_or-zero (bit_and ctl 1)
+
+enabled_turned : (ctl : ℕ) (e : Bool) → bit_and (ctl_turned ctl e) 2 ≡ bit_and ctl 2
+enabled_turned ctl e =
+    let none : bit_and (cond e 8 0) 2 ≡ 0 =
+        elim e as (λ (t : Bool). bit_and (cond t 8 0) 2 ≡ 0) [ true ↦ refl | false ↦ refl ] in
+    bit_turned ctl 2 e ∙ ap (bit_or (bit_and ctl 2)) none ∙ bit_or-zero (bit_and ctl 2)
+
+reload_turned : (ctl : ℕ) (e : Bool) → bit_and (ctl_turned ctl e) 4 ≡ 0
+reload_turned ctl e =
+    let none : bit_and (cond e 8 0) 4 ≡ 0 =
+        elim e as (λ (t : Bool). bit_and (cond t 8 0) 4 ≡ 0) [ true ↦ refl | false ↦ refl ] in
+    bit_turned ctl 4 e ∙ (λ i. bit_or (bit_and-zero ctl i) (none i))
+
+expired_turned : (ctl : ℕ) (e : Bool) → bit_and (ctl_turned ctl e) 8 ≡ cond e 8 0
+expired_turned ctl e =
+    let same : bit_and (cond e 8 0) 8 ≡ cond e 8 0 =
+        elim e as (λ (t : Bool). bit_and (cond t 8 0) 8 ≡ cond t 8 0) [ true ↦ refl | false ↦ refl ] in
+    bit_turned ctl 8 e ∙ (λ i. bit_or (bit_and-zero ctl i) (same i)) ∙ zero-bit_or (cond e 8 0)
+
+-- Whether the counter expires in its turn.
+abbrev expires : Paged → Bool
+expires b =
+    let reload = not (eqb (bit_and (bit_and b.irq_ctl 7) 4) 0) in
+    eqb (cond (reload || eqb b.irq_count 0) b.irq_latch (b.irq_count - 1)) 0 && (reload || not (eqb b.irq_count 0))
+
+-- What a clock does to the bits that matter while the line stays.
+one_enabled : (b : Paged) → bit_and (paged_clock_rambo b).irq_ctl 2 ≡ bit_and b.irq_ctl 2
+one_enabled b =
+    let turn : bit_and (ctl_turned b.irq_ctl (expires b)) 2 ≡ bit_and b.irq_ctl 2 =
+        enabled_turned b.irq_ctl (expires b) in
+    let rest : bit_and (bit_and b.irq_ctl 7) 2 ≡ bit_and b.irq_ctl 2 = bit_rested b.irq_ctl 2 refl in
+    one_of b (λ t. bit_and t.irq_ctl 2 ≡ bit_and b.irq_ctl 2) (λ _ _. turn) (λ _ _. rest) (λ _ _. turn) (λ _ _. rest)
+
+one_length : (b : Paged) → length (paged_clock_rambo b).regs ≡ length b.regs
+one_length b =
+    let filter : ℕ = next_filter b in
+    let twice : (x : ℕ) → length (set (set b.regs 11 x) 10 filter) ≡ length b.regs =
+        λ x. length-set (set b.regs 11 x) 10 filter ∙ length-set b.regs 11 x in
+    one_of b (λ t. length t.regs ≡ length b.regs)
+        (λ _ _. twice 4) (λ _ _. twice (paged_reg b 11 - 1))
+        (λ _ _. length-set b.regs 10 filter) (λ _ _. length-set b.regs 10 filter)
+
+one_pending : (b : Paged) → (paged_clock_rambo b).irq_pending ≡ (ready b).irq_pending
+one_pending b =
+    one_of b (λ t. t.irq_pending ≡ (ready b).irq_pending) (λ _ _. refl) (λ _ _. refl) (λ _ _. refl) (λ _ _. refl)
+
+-- A turn that doesn't expire leaves one less, or more.
+one_more : (b : Paged) (r : List ℕ) → rambo_more b - 1 ≤ rambo_more (turned b r)
+one_more b r =
+    let same : not (eqb (bit_and (bit_and b.irq_ctl 7) 4) 0) ≡ not (eqb (bit_and b.irq_ctl 4) 0) =
+        ap (λ x. not (eqb x 0)) (bit_rested b.irq_ctl 4 refl) in
+    let count : ℕ = (turned b r).irq_count in
+    let is : count ≡ rambo_more b =
+        ap (λ (t : Bool). cond (t || eqb b.irq_count 0) b.irq_latch (b.irq_count - 1)) same in
+    let none : bit_and (turned b r).irq_ctl 4 ≡ 0 = reload_turned b.irq_ctl (expires b) in
+    let now : rambo_more (turned b r) ≡ cond (eqb count 0) b.irq_latch (count - 1) =
+        ap (λ x. cond (not (eqb x 0) || eqb count 0) b.irq_latch (count - 1)) none in
+    elim (either (eqb count 0)) [
+        inl empty ↦
+            let zeroth : count ≡ 0 = grind only (empty) in
+            omega only (zeroth, is)
+        | inr some ↦
+            let less : cond (eqb count 0) b.irq_latch (count - 1) ≡ count - 1 = if_false b.irq_latch (count - 1) some in
+            omega only (now, less, is)
+    ]
+
+-- One that expires was the last.
+one_last : (b : Paged) → expires b ≡ true → rambo_more b ≡ 0
+one_last b last =
+    let reload : Bool = not (eqb (bit_and (bit_and b.irq_ctl 7) 4) 0) in
+    let count : ℕ = cond (reload || eqb b.irq_count 0) b.irq_latch (b.irq_count - 1) in
+    let empty : eqb count 0 ≡ true = (both (eqb count 0) (reload || not (eqb b.irq_count 0)) last).0 in
+    let zeroth : count ≡ 0 = grind only (empty) in
+    let same : reload ≡ not (eqb (bit_and b.irq_ctl 4) 0) = ap (λ x. not (eqb x 0)) (bit_rested b.irq_ctl 4 refl) in
+    ap (λ (t : Bool). cond (t || eqb b.irq_count 0) b.irq_latch (b.irq_count - 1)) (sym same) ∙ zeroth
+
+-- `rambo_left` in its two ways of counting.
+left_cycles : (b : Paged) → eqb (bit_and b.irq_ctl 8) 0 ≡ true → cycling b ≡ true
+    → rambo_left b ≡ cond (leb (paged_reg b 11) 1) 1 (paged_reg b 11) + 4 * rambo_more b
+left_cycles b calm cycles =
+    let first : ℕ = cond (leb (paged_reg b 11) 1) 1 (paged_reg b 11) + 4 * rambo_more b in
+    let rise : ℕ = 17 - min (paged_reg b 10) 16 + 17 * rambo_more b in
+    ap (λ (t : Bool). cond (not t) 0 (cond (cycling b) first rise)) calm ∙ if_true first rise cycles
+
+left_rises : (b : Paged) → eqb (bit_and b.irq_ctl 8) 0 ≡ true → cycling b ≡ false
+    → rambo_left b ≡ 17 - min (paged_reg b 10) 16 + 17 * rambo_more b
+left_rises b calm follows =
+    let first : ℕ = cond (leb (paged_reg b 11) 1) 1 (paged_reg b 11) + 4 * rambo_more b in
+    let rise : ℕ = 17 - min (paged_reg b 10) 16 + 17 * rambo_more b in
+    ap (λ (t : Bool). cond (not t) 0 (cond (cycling b) first rise)) calm ∙ if_false first rise follows
+
+one_left : (b : Paged) → 11 < length b.regs → 0 < rambo_left b → rambo_left b ≤ rambo_left (paged_clock_rambo b) + 1
+one_left b long some =
+    let calm : eqb (bit_and b.irq_ctl 8) 0 ≡ true =
+        elim (either (eqb (bit_and b.irq_ctl 8) 0)) [
+            inl calm ↦ calm
+            | inr due ↦
+                let first : ℕ = cond (leb (paged_reg b 11) 1) 1 (paged_reg b 11) + 4 * rambo_more b in
+                let rise : ℕ = 17 - min (paged_reg b 10) 16 + 17 * rambo_more b in
+                let none : rambo_left b ≡ 0 = ap (λ (t : Bool). cond (not t) 0 (cond (cycling b) first rise)) due in
+                absurd (omega only (some, none))
+        ] in
+    let filter : ℕ = next_filter b in
+    let m : ℕ = rambo_more b in
+    let w : ℕ = paged_reg b 11 in
+    let f : ℕ = paged_reg b 10 in
+    let other : 10 ≢ 11 = λ e. omega only (e) in
+    let short : 10 < length b.regs = omega only (long) in
+    let r11 : (x : ℕ) → get_or (set (set b.regs 11 x) 10 filter) 11 0 ≡ x = λ x.
+        get_or-set-ne (set b.regs 11 x) 10 11 filter 0 other ∙ get_or-set_same b.regs 11 x 0 long in
+    let r10 : get_or (set b.regs 10 filter) 10 0 ≡ filter = get_or-set_same b.regs 10 filter 0 short in
+    -- a turn
+    let calm_turn : (r : List ℕ) → expires b ≡ false → eqb (bit_and (turned b r).irq_ctl 8) 0 ≡ true =
+        λ r on. ap (λ x. eqb x 0) (expired_turned b.irq_ctl (expires b) ∙ ap (λ (t : Bool). cond t 8 0) on) in
+    let mode_turn : (r : List ℕ) → cycling (turned b r) ≡ cycling b =
+        λ r. ap (λ x. not (eqb x 0)) (mode_turned b.irq_ctl (expires b)) in
+    -- none
+    let calm_rest : (r : List ℕ) → eqb (bit_and (rested b r).irq_ctl 8) 0 ≡ true =
+        λ r. ap (λ x. eqb x 0) (bit_and_assoc b.irq_ctl 7 8 ∙ bit_and-zero b.irq_ctl) in
+    let mode_rest : (r : List ℕ) → cycling (rested b r) ≡ cycling b =
+        λ r. ap (λ x. not (eqb x 0)) (bit_rested b.irq_ctl 1 refl) in
+    let more_rest : (r : List ℕ) → rambo_more (rested b r) ≡ m =
+        λ r. ap (λ x. cond (not (eqb x 0) || eqb b.irq_count 0) b.irq_latch (b.irq_count - 1))
+            (bit_rested b.irq_ctl 4 refl) in
+    one_of b (λ t. rambo_left b ≤ rambo_left t + 1)
+        (λ cycles due.
+            let first : cond (leb w 1) 1 w ≡ 1 = if_true 1 w due in
+            let now : rambo_left b ≡ cond (leb w 1) 1 w + 4 * m = left_cycles b calm cycles in
+            elim (either (expires b)) [
+                inl last ↦
+                    let none : m ≡ 0 = one_last b last in
+                    omega only (now, first, none)
+                | inr on ↦
+                    let t : Paged = turned b (set b.regs 11 4) in
+                    let four : cond (leb (paged_reg t 11) 1) 1 (paged_reg t 11) ≡ 4 =
+                        ap (λ x. cond (leb x 1) 1 x) (r11 4) in
+                    let then : rambo_left t ≡ cond (leb (paged_reg t 11) 1) 1 (paged_reg t 11) + 4 * rambo_more t =
+                        left_cycles t (calm_turn (set b.regs 11 4) on) (mode_turn (set b.regs 11 4) ∙ cycles) in
+                    let more : m - 1 ≤ rambo_more t = one_more b (set b.regs 11 4) in
+                    omega only (now, first, four, then, more)
+            ])
+        (λ cycles waits.
+            let t : Paged = rested b (set b.regs 11 (w - 1)) in
+            let first : cond (leb w 1) 1 w ≡ w = if_false 1 w waits in
+            let now : rambo_left b ≡ cond (leb w 1) 1 w + 4 * m = left_cycles b calm cycles in
+            let same : cond (leb (paged_reg t 11) 1) 1 (paged_reg t 11) ≡ cond (leb (w - 1) 1) 1 (w - 1) =
+                ap (λ x. cond (leb x 1) 1 x) (r11 (w - 1)) in
+            let least : w - 1 ≤ cond (leb (w - 1) 1) 1 (w - 1) =
+                elim (either (leb (w - 1) 1)) [
+                    inl few ↦
+                        let small : w - 1 ≤ 1 = grind only (few) in
+                        let is : cond (leb (w - 1) 1) 1 (w - 1) ≡ 1 = if_true 1 (w - 1) few in
+                        omega only (small, is)
+                    | inr many ↦
+                        let is : cond (leb (w - 1) 1) 1 (w - 1) ≡ w - 1 = if_false 1 (w - 1) many in
+                        omega only (is)
+                ] in
+            let then : rambo_left t ≡ cond (leb (paged_reg t 11) 1) 1 (paged_reg t 11) + 4 * rambo_more t =
+                left_cycles t (calm_rest (set b.regs 11 (w - 1))) (mode_rest (set b.regs 11 (w - 1)) ∙ cycles) in
+            let more : rambo_more t ≡ m = more_rest (set b.regs 11 (w - 1)) in
+            omega only (now, first, same, least, then, more))
+        (λ follows up.
+            let t : Paged = turned b b.regs in
+            let high : b.a12_last ≡ true = (both b.a12_last (eqb f 16) up).0 in
+            let sixteen : eqb f 16 ≡ true = (both b.a12_last (eqb f 16) up).1 in
+            let full : f ≡ 16 = grind only (sixteen) in
+            let now : rambo_left b ≡ 17 - min f 16 + 17 * m = left_rises b calm follows in
+            elim (either (expires b)) [
+                inl last ↦
+                    let none : m ≡ 0 = one_last b last in
+                    omega only (now, full, none)
+                | inr on ↦
+                    let empty : paged_reg t 10 ≡ 0 =
+                        r10 ∙ if_true 0 (cond (ltb f 16) (f + 1) f) high in
+                    let then : rambo_left t ≡ 17 - min (paged_reg t 10) 16 + 17 * rambo_more t =
+                        left_rises t (calm_turn b.regs on) (mode_turn b.regs ∙ follows) in
+                    let more : m - 1 ≤ rambo_more t = one_more b b.regs in
+                    omega only (now, full, empty, then, more)
+            ])
+        (λ follows _.
+            let t : Paged = rested b b.regs in
+            let now : rambo_left b ≡ 17 - min f 16 + 17 * m = left_rises b calm follows in
+            let one : filter ≤ f + 1 =
+                elim (either b.a12_last) [
+                    inl high ↦
+                        let is : filter ≡ 0 = if_true 0 (cond (ltb f 16) (f + 1) f) high in
+                        omega only (is)
+                    | inr low ↦
+                        let is : filter ≡ cond (ltb f 16) (f + 1) f = if_false 0 (cond (ltb f 16) (f + 1) f) low in
+                        elim (either (ltb f 16)) [
+                            inl few ↦
+                                let next : cond (ltb f 16) (f + 1) f ≡ f + 1 = if_true (f + 1) f few in
+                                omega only (is, next)
+                            | inr enough ↦
+                                let next : cond (ltb f 16) (f + 1) f ≡ f = if_false (f + 1) f enough in
+                                omega only (is, next)
+                        ]
+                ] in
+            let at : paged_reg t 10 ≡ filter = r10 in
+            let more : rambo_more t ≡ m = more_rest b.regs in
+            let then : rambo_left t ≡ 17 - min (paged_reg t 10) 16 + 17 * rambo_more t =
+                left_rises t (calm_rest b.regs) (mode_rest b.regs ∙ follows) in
+            omega only (now, one, at, then, more))
+
+-- The program has shut the interrupt off, or it is there already.
+abbrev settled : Paged → Bool
+settled b = b.irq_pending || eqb (bit_and b.irq_ctl 2) 0
+
+abbrev sized_quiet : Paged → ℕ
+sized_quiet b = cond (settled b) quiet_forever (rambo_left b)
+
+shut : (t u : Bool) → u ≡ true → (t && not u) ≡ false
+shut true u h = ap not h
+shut false u h = refl
+
+keeps_up : (t p : Bool) → p ≡ true → cond t true p ≡ p
+keeps_up true p up = sym up
+keeps_up false p up = refl
+
+-- One clock takes at most one from it, and if any is left the line stays, wherever the picture chip has its own.
+pub rambo_once : (b : Paged) → 0 < rambo_quiet b
+    → ((paged_clock_rambo b).irq_pending ≡ b.irq_pending) × (rambo_quiet b ≤ rambo_quiet (paged_clock_rambo b) + 1)
+rambo_once b some =
+    let c : Paged = paged_clock_rambo b in
+    let sized : ltb (length b.regs) 12 ≡ false =
+        elim (either (ltb (length b.regs) 12)) [
+            inl short ↦
+                let none : rambo_quiet b ≡ 0 = if_true 0 (sized_quiet b) short in
+                absurd (omega only (some, none))
+            | inr sized ↦ sized
+        ] in
+    let long : 11 < length b.regs = grind only (sized) in
+    let now : rambo_quiet b ≡ sized_quiet b = if_false 0 (sized_quiet b) sized in
+    let then : rambo_quiet c ≡ sized_quiet c =
+        if_false 0 (sized_quiet c) (ap (λ l. ltb l 12) (one_length b) ∙ sized) in
+    let enabled : bit_and c.irq_ctl 2 ≡ bit_and b.irq_ctl 2 = one_enabled b in
+    let fires : Bool = not (eqb (bit_and b.irq_ctl 8) 0) && not (eqb (bit_and b.irq_ctl 2) 0) in
+    elim (either (settled b)) [
+        inl calm ↦
+            let same : c.irq_pending ≡ b.irq_pending =
+                one_pending b
+                ∙ elim (either b.irq_pending) [
+                    inl up ↦ keeps_up fires b.irq_pending up
+                    | inr down ↦
+                        let off : eqb (bit_and b.irq_ctl 2) 0 ≡ true =
+                            sym (ap (λ (t : Bool). t || eqb (bit_and b.irq_ctl 2) 0) down) ∙ calm in
+                        let none : fires ≡ false =
+                            shut (not (eqb (bit_and b.irq_ctl 8) 0)) (eqb (bit_and b.irq_ctl 2) 0) off in
+                        if_false true b.irq_pending none
+                ] in
+            let still : settled c ≡ true =
+                (λ i. same i || eqb (enabled i) 0) ∙ calm in
+            let ever : sized_quiet b ≡ quiet_forever = if_true quiet_forever (rambo_left b) calm in
+            let ever_then : sized_quiet c ≡ quiet_forever = if_true quiet_forever (rambo_left c) still in
+            (same, omega only (now, then, ever, ever_then))
+        | inr waits ↦
+            let left : sized_quiet b ≡ rambo_left b = if_false quiet_forever (rambo_left b) waits in
+            let more : 0 < rambo_left b = omega only (some, now, left) in
+            let calm : eqb (bit_and b.irq_ctl 8) 0 ≡ true =
+                elim (either (eqb (bit_and b.irq_ctl 8) 0)) [
+                    inl calm ↦ calm
+                    | inr due ↦
+                        let first : ℕ = cond (leb (paged_reg b 11) 1) 1 (paged_reg b 11) + 4 * rambo_more b in
+                        let rise : ℕ = 17 - min (paged_reg b 10) 16 + 17 * rambo_more b in
+                        let none : rambo_left b ≡ 0 =
+                            ap (λ (t : Bool). cond (not t) 0 (cond (cycling b) first rise)) due in
+                        absurd (omega only (more, none))
+                ] in
+            let none : fires ≡ false = ap (λ (t : Bool). not t && not (eqb (bit_and b.irq_ctl 2) 0)) calm in
+            let same : c.irq_pending ≡ b.irq_pending = one_pending b ∙ if_false true b.irq_pending none in
+            let still : settled c ≡ false = (λ i. same i || eqb (enabled i) 0) ∙ waits in
+            let left_then : sized_quiet c ≡ rambo_left c = if_false quiet_forever (rambo_left c) still in
+            (same, omega only (now, then, left, left_then, one_left b long more))
+    ]
+
+pub rambo_quiet_holds : (b : Paged) (k : ℕ) → k ≤ rambo_quiet b → (rambo_clocks k b).irq_pending ≡ b.irq_pending
+unfolding rambo_clocks
+rambo_quiet_holds b k le =
+    iterate_calm paged_clock_rambo (λ (x : Paged). x.irq_pending) rambo_quiet rambo_once k b le
