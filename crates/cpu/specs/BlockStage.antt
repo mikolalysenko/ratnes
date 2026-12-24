@@ -15,7 +15,7 @@ from std.Option use Option, none, some
 from std.Path use ◌≡◌
 from Rattle.cpu.types use block-Regs as Regs, block-Turn as Turn
 from Rattle.cpu.specs.Block use
-    Env, calm, plain, put_ram, put_wram, read, status, takes
+    Env, calm, nowhere, plain, put_ram, put_wram, read, status, takes
 from Rattle.cpu.specs.CycleStep use
     Core, CpuIntKind, IKReset, PhExec, PhFetch, core_clock_official, core_pins, exec_imp_spec,
     exec_read_spec, exec_rmw_spec, finish_spec, is_official_exec, is_official_opcode,
@@ -27,11 +27,13 @@ from Rattle.cpu.specs.Instructions use decode_official, mode_tag, op_tag, u16_of
 -- Cycles
 -- ---------------------------------------------------------------------------
 
--- `last` is the address of the last access, with 65536 added for a write.
+-- `bus` is the byte of the last access, and `last` its address, with 65536 added
+-- for a write.
 pub record Stage : Type 0 where
   pub core : Core
   pub ram : List ℕ
   pub wram : List ℕ
+  pub bus : ℕ
   pub last : ℕ
   pub polled : ℕ
 
@@ -50,6 +52,7 @@ after_read env t s a d = record {
   core = core_clock_official s.core d;
   ram = s.ram;
   wram = s.wram;
+  bus = d;
   last = a;
   polled = cond (status env t a) (t + 1) s.polled;
 }
@@ -59,13 +62,14 @@ after_write env s a d = record {
   core = core_clock_official s.core d;
   ram = put_ram s.ram a d;
   wram = put_wram env.map s.wram a d;
+  bus = d;
   last = a + 65536;
   polled = s.polled;
 }
 
--- What one access makes of a stage in cycle `t`. Fails if it isn't plain.
+-- What one access makes of a stage in cycle `t`. Fails if somebody else would see it.
 unfoldable pub act : Env → ℕ → Stage → BusOp → Option Stage
-act env t s (Read a) = elim (read env t s.ram s.wram a) [
+act env t s (Read a) = elim (read env t s.ram s.wram s.bus a) [
   | some d ↦ cond (goes env s.core d) (some (after_read env t s a d)) none
   | none ↦ none
 ]
@@ -82,9 +86,21 @@ go env t (suc n) s = elim (go env t n s) [
   | none ↦ none
 ]
 
--- The cycles from `t` to `t1` lead from `s` to `s1`.
+-- The last access of a stage was one that somebody answered.
+abbrev pub Heard : Env → Stage → Type 0
+Heard env s = nowhere env.map (s.last % 65536) ≡ false
+
+-- The cycles from `t` to `t1` lead from `s` to `s1`, whatever byte `b` was on the
+-- bus before them, and the last of them doesn't go nowhere. The bus that `s` and
+-- `s1` have themselves says nothing.
 unfoldable pub arrives : Env → ℕ → Stage → ℕ → Stage → Type 0
-arrives env t s t1 s1 = (n : ℕ) × (t1 ≡ t + n) × (go env t n s ≡ some s1)
+arrives env t s t1 s1 =
+    (b : ℕ) → b < 256
+    → (n : ℕ) × (b1 : ℕ)
+      × (t1 ≡ t + n)
+      × (b1 < 256)
+      × (0 < n → Heard env s1)
+      × (go env t n (record s { bus = b }) ≡ some (record s1 { bus = b1 }))
 
 -- ---------------------------------------------------------------------------
 -- The registers of a run as a `Core`
@@ -126,12 +142,12 @@ core_of q r step = record (core_on q r step) { phase = cond (eqb step 0) PhFetch
 
 abbrev pub stage : Seat → Regs → List ℕ → List ℕ → ℕ → Stage
 stage q r ram wram step = record {
-  core = core_of q r step; ram = ram; wram = wram; last = r.last; polled = r.polled;
+  core = core_of q r step; ram = ram; wram = wram; bus = 0; last = r.last; polled = r.polled;
 }
 
 abbrev pub stage_on : Seat → Regs → List ℕ → List ℕ → ℕ → Stage
 stage_on q r ram wram step = record {
-  core = core_on q r step; ram = ram; wram = wram; last = r.last; polled = r.polled;
+  core = core_on q r step; ram = ram; wram = wram; bus = 0; last = r.last; polled = r.polled;
 }
 
 -- Every register within its width.
@@ -313,6 +329,15 @@ Indexed env kind op step r0 ram0 wram0 r1 ram1 wram1 end =
      steady env q r0.p ≡ true → Indexes kind q r0 step
      → From env q r0 ram0 wram0 step r1 ram1 wram1 end)
 
+-- The same for a load at `at` whose read before the carry goes nowhere.
+abbrev pub PastNothing :
+    Env → ℕ → ℕ → ℕ → Regs → List ℕ → List ℕ → Regs → ℕ → Type 0
+PastNothing env op at step r0 ram wram r1 end =
+    r0.crossed ≡ true
+    → nowhere env.map (u16_of r0.addr_lo r0.addr_hi) ≡ true
+    → at ≡ u16_of r0.addr_lo (carried r0 true)
+    → Indexed env 0 op step r0 ram wram r1 ram wram end
+
 -- The same in the zero page, which neither ROM nor cartridge RAM has a part in.
 unfoldable pub ReachedLow :
     ℕ → ℕ → ℕ → ℕ → Regs → List ℕ → Regs → List ℕ → ℕ → Type 0
@@ -413,7 +438,8 @@ again r since n = record r {
 }
 
 -- What holds after each jump backwards of a run that began with `r0`: what
--- `mark` says of the registers, if it says anything.
+-- `mark` says of the registers, if it says anything and nothing has changed
+-- since.
 abbrev pub Turning :
     Env → ℕ → Regs → List ℕ → List ℕ → Regs → List ℕ → List ℕ → Turn → ℕ → Type 0
 Turning env stop r0 ram0 wram0 r ram wram mark end =
@@ -423,6 +449,7 @@ Turning env stop r0 ram0 wram0 r ram wram mark end =
     × (Fine r × (r.code < 256))
     × (calm env.map.irq r.p ≡ true)
     × (0 < r.t → is_official_opcode r.code ≡ true)
-    × (end ≡ 254 → (mark.t ≡ r.t)
-        × ((mark.rest ≡ 2 ^ 64 - 1)
-          ⊎ ((mark.here ≡ here_of r) × (mark.rest ≡ rest_of r))))
+    × (end ≡ 254 → (mark.t ≤ r.t)
+        × (r.changed ≡ false → (mark.t ≡ r.t)
+          × ((mark.rest ≡ 2 ^ 64 - 1)
+            ⊎ ((mark.here ≡ here_of r) × (mark.rest ≡ rest_of r)))))
