@@ -484,6 +484,27 @@ static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
 
 /* ---- instructions */
 
+/* Cycles of the unofficial opcodes; 0: not one of them, or one that differs from console to console. */
+static const uint8_t UNOFFICIAL[256] = {
+    0, 0, 0, 8, 3, 0, 0, 5, 0, 0, 0, 2, 4, 0, 0, 6,
+    0, 0, 0, 8, 4, 0, 0, 6, 0, 0, 2, 7, 4, 0, 0, 7,
+    0, 0, 0, 8, 0, 0, 0, 5, 0, 0, 0, 2, 0, 0, 0, 6,
+    0, 0, 0, 8, 4, 0, 0, 6, 0, 0, 2, 7, 4, 0, 0, 7,
+    0, 0, 0, 8, 3, 0, 0, 5, 0, 0, 0, 2, 0, 0, 0, 6,
+    0, 0, 0, 8, 4, 0, 0, 6, 0, 0, 2, 7, 4, 0, 0, 7,
+    0, 0, 0, 8, 3, 0, 0, 5, 0, 0, 0, 2, 0, 0, 0, 6,
+    0, 0, 0, 8, 4, 0, 0, 6, 0, 0, 2, 7, 4, 0, 0, 7,
+    2, 0, 2, 6, 0, 0, 0, 3, 0, 2, 0, 0, 0, 0, 0, 4,
+    0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 6, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4,
+    0, 0, 0, 5, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4,
+    0, 0, 2, 8, 0, 0, 0, 5, 0, 0, 0, 2, 0, 0, 0, 6,
+    0, 0, 0, 8, 4, 0, 0, 6, 0, 0, 2, 7, 4, 0, 0, 7,
+    0, 0, 2, 8, 0, 0, 0, 5, 0, 0, 0, 2, 0, 0, 0, 6,
+    0, 0, 0, 8, 4, 0, 0, 6, 0, 0, 2, 7, 4, 0, 0, 7,
+};
+
+
 #define RAMAT(ad) s->ram[(ad) & 0x7FFu]
 /* The sample channel can stop the processor before the cycle that touches a register. */
 #define WAITS do { if (ask < cyc - 1u) { uint64_t f_; uint32_t n_ = (uint32_t)(cyc - start); cyc += stall(s, op, start, n_, n_ - 1u, &f_); ask = dmc_next(s); } } while (0)
@@ -535,6 +556,16 @@ static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
 #define IMMOP(o, X) case o: m = OP1; X; pc += 2; break;
 #define STORE(o, len, A, reg) case o: A; pc += len; WR(ad, reg); break;
 #define RMWOP(o, len, A, X) case o: A; RD(ad, m); X; NZ(m); pc += len; WR(ad, m); break;
+/* The unofficial opcodes that do the same on every console. https://www.nesdev.org/wiki/CPU_unofficial_opcodes */
+#define BOTH(o, len, A, X, Y) case o: A; RD(ad, m); X; WR(ad, m); Y; pc += len; break;
+#define BOTH7(z, zx, ab, ax, ay, ix, iy, X, Y) BOTH(z, 2, A_ZP, X, Y) BOTH(zx, 2, A_ZX, X, Y) BOTH(ab, 3, A_AB, X, Y) \
+        BOTH(ax, 3, A_AXW, X, Y) BOTH(ay, 3, A_AYW, X, Y) BOTH(ix, 2, A_IX, X, Y) BOTH(iy, 2, A_IYW, X, Y)
+#define DO_LAX a = x = m; NZ(m)
+#define DO_NONE (void)m
+#define DO_ANC a &= m; NZ(a); cf = a >> 7
+#define DO_ALR a &= m; cf = a & 1u; a >>= 1; NZ(a)
+#define DO_ARR a = (uint8_t)((a & m) >> 1 | cf << 7); NZ(a); cf = (a >> 6) & 1u; vf = ((a >> 6) ^ (a >> 5)) & 1u
+#define DO_AXS do { uint8_t t_ = a & x; cf = t_ >= m; x = (uint8_t)(t_ - m); NZ(x); } while (0)
 #define ACCOP(o, X) case o: m = a; X; a = m; NZ(a); pc += 1; break;
 #define ALU8(i, z, zx, ab, ax, ay, ix, iy, X) IMMOP(i, X) LOADOP(z, 2, A_ZP, X) LOADOP(zx, 2, A_ZX, X) LOADOP(ab, 3, A_AB, X) \
         LOADOP(ax, 3, A_AX, X) LOADOP(ay, 3, A_AY, X) LOADOP(ix, 2, A_IX, X) LOADOP(iy, 2, A_IY, X)
@@ -589,10 +620,11 @@ static int run(Ctx *c) {
         at = pc;
         start = cyc;
         op = code[0];
-        if (!CYC[op]) { c->err = CK_BAD_OPCODE; r->err_pc = pc; r->err_addr = op; break; }
+        uint8_t cost = CYC[op];
+        if (!cost && !(r->unofficial && (cost = UNOFFICIAL[op]))) { c->err = CK_BAD_OPCODE; r->err_pc = pc; r->err_addr = op; break; }
         n++;
         if (r->exec && pc >= 0x8000u) r->exec[place(rom, s, pc)]++;
-        cyc += CYC[op];
+        cyc += cost;
         early = 0;
         nw = 0;
         if (ask <= start + 3u && (op == 0xAD || op == 0xBD || op == 0xB9) && (ABS16 & 0xFFFEu) == 0x4016u) {
@@ -674,6 +706,21 @@ static int run(Ctx *c) {
                 pc = (uint16_t)(high[0x3FFEu] | high[0x3FFFu] << 8);
                 break;
             }
+            /* unofficial, reached only if the caller allows them */
+            BOTH7(0x07, 0x17, 0x0F, 0x1F, 0x1B, 0x03, 0x13, DO_ASL, DO_ORA)
+            BOTH7(0x27, 0x37, 0x2F, 0x3F, 0x3B, 0x23, 0x33, DO_ROL, DO_AND)
+            BOTH7(0x47, 0x57, 0x4F, 0x5F, 0x5B, 0x43, 0x53, DO_LSR, DO_EOR)
+            BOTH7(0x67, 0x77, 0x6F, 0x7F, 0x7B, 0x63, 0x73, DO_ROR, DO_ADC)
+            BOTH7(0xC7, 0xD7, 0xCF, 0xDF, 0xDB, 0xC3, 0xD3, DO_DEC, DO_CMP)
+            BOTH7(0xE7, 0xF7, 0xEF, 0xFF, 0xFB, 0xE3, 0xF3, DO_INC, DO_SBC)
+            LOADOP(0xA7, 2, A_ZP, DO_LAX) LOADOP(0xB7, 2, A_ZY, DO_LAX) LOADOP(0xAF, 3, A_AB, DO_LAX) LOADOP(0xBF, 3, A_AY, DO_LAX) LOADOP(0xA3, 2, A_IX, DO_LAX) LOADOP(0xB3, 2, A_IY, DO_LAX)
+            STORE(0x87, 2, A_ZP, a & x) STORE(0x97, 2, A_ZY, a & x) STORE(0x8F, 3, A_AB, a & x) STORE(0x83, 2, A_IX, a & x)
+            IMMOP(0x0B, DO_ANC) IMMOP(0x2B, DO_ANC) IMMOP(0x4B, DO_ALR) IMMOP(0x6B, DO_ARR) IMMOP(0xCB, DO_AXS) IMMOP(0xEB, DO_SBC)
+            IMMOP(0x80, DO_NONE) IMMOP(0x82, DO_NONE) IMMOP(0x89, DO_NONE) IMMOP(0xC2, DO_NONE) IMMOP(0xE2, DO_NONE)
+            LOADOP(0x04, 2, A_ZP, DO_NONE) LOADOP(0x44, 2, A_ZP, DO_NONE) LOADOP(0x64, 2, A_ZP, DO_NONE)
+            LOADOP(0x14, 2, A_ZX, DO_NONE) LOADOP(0x34, 2, A_ZX, DO_NONE) LOADOP(0x54, 2, A_ZX, DO_NONE) LOADOP(0x74, 2, A_ZX, DO_NONE) LOADOP(0xD4, 2, A_ZX, DO_NONE) LOADOP(0xF4, 2, A_ZX, DO_NONE)
+            LOADOP(0x0C, 3, A_AB, DO_NONE) LOADOP(0x1C, 3, A_AX, DO_NONE) LOADOP(0x3C, 3, A_AX, DO_NONE) LOADOP(0x5C, 3, A_AX, DO_NONE) LOADOP(0x7C, 3, A_AX, DO_NONE) LOADOP(0xDC, 3, A_AX, DO_NONE) LOADOP(0xFC, 3, A_AX, DO_NONE)
+            case 0x1A: case 0x3A: case 0x5A: case 0x7A: case 0xDA: case 0xFA: pc++; break;
             default: c->err = CK_BAD_OPCODE; r->err_pc = at; r->err_addr = op; break;
         }
         if (c->err) break;

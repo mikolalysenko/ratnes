@@ -151,6 +151,46 @@ def split_game(seed):
     return bytes(image)
 
 
+def odd_game(seed):
+    """The handler is a row of unofficial opcodes. All that they leave behind, flags too, goes into $34, and
+    the loop that waits stirs that number, so a wrong cycle shows as well."""
+    rnd = random.Random(seed)
+    lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
+    reset = asm(0xC000, [
+        h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20"),
+        ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
+        h("A2 3F A9 03"), ("ptr",), h("95 80 CA"), (0x10, "ptr"),   # every pointer at $80 to $BF is $0303
+        lda_sta(0x40, 0x4017), lda_sta(0x90, 0x2000),
+        ("idle",), h("A5 1A 65 34 85 34"), (0x4C, "idle")])
+    rows = [(c, m) for c in (0x00, 0x20, 0x40, 0x60, 0xC0, 0xE0) for m in (0x07, 0x17, 0x0F, 0x1F, 0x1B, 0x03, 0x13)]
+    zp = lambda: rnd.randrange(0x40, 0x60)
+    some = [0xA7, 0xB7, 0xAF, 0xBF, 0xA3, 0xB3, 0x87, 0x97, 0x8F, 0x83, 0x0B, 0x2B, 0x4B, 0x6B, 0xCB, 0xEB, 0x80, 0x82, 0x89, 0xC2, 0xE2,
+            0x1A, 0x3A, 0x5A, 0x7A, 0xDA, 0xFA, 0x04, 0x44, 0x64, 0x14, 0x34, 0x54, 0x74, 0xD4, 0xF4, 0x0C, 0x1C, 0x3C, 0x5C, 0x7C, 0xDC, 0xFC]
+    ops = [c + m for c, m in rows] + some
+    rnd.shuffle(ops)
+    body = []
+    for op in ops:
+        low = op & 0x1F
+        if low in (0x1A,):
+            arg = b""
+        elif low in (0x00, 0x02, 0x09, 0x0B):
+            arg = bytes([rnd.randrange(256)])
+        elif low in (0x03, 0x13):
+            arg = bytes([0x80 + rnd.randrange(0x1F)])
+        elif low in (0x04, 0x07, 0x14, 0x17):
+            arg = bytes([zp()])
+        else:
+            arg = bytes([rnd.randrange(256), rnd.choice([3, 4])])
+        # A, X below 32, Y below 32 and the carry from $34; the opcode; then P + A + X + Y into $34
+        body += [h("A5 34 29 1F AA 49 15 A8 A5 34 0A 69") + bytes([rnd.randrange(256)]), bytes([op]) + arg,
+                 h("85 35 08 68 65 35 86 35 65 35 84 35 65 35 65 34 85 34")]
+    nmi = asm(0xD000, [h("08 48 8A 48 98 48 AD 02 20 E6 1A")] + body + [h("68 A8 68 AA 68 28 40")])
+    last = bytearray(0x4000)
+    for at, code in ((0xC000, reset), (0xD000, nmi), (0xFFFA, h("00 D0 00 C0 00 C0"))):
+        last[at - 0xC000:at - 0xC000 + len(code)] = code
+    return harness.ines(bytes(0x4000) + bytes(last), mapper=2)
+
+
 def inputs(seed):
     """Buttons held for some frames; seldom Start, which makes long handlers."""
     rnd, out, now = random.Random(seed), [], [0, 0]
@@ -218,6 +258,13 @@ class ClockedTests(unittest.TestCase):
         self.assertGreater(hits, 300)
         self.assertGreater(misses, 100)
         self.assertGreater(switched, 0)
+
+    def test_unofficial_opcodes(self):
+        ends = set()
+        for seed in range(6):
+            self.compare(seed, seed % 3, seed % 2, odd_game, ["--unofficial"])
+            ends.add(self.last[0x34])
+        self.assertGreater(len(ends), 1)
 
 
 if __name__ == "__main__":

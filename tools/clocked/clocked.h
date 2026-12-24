@@ -96,7 +96,7 @@ typedef struct {
 
 typedef enum {
     CK_OK = 0,
-    CK_BAD_OPCODE, /* an opcode outside the 151 official ones */
+    CK_BAD_OPCODE, /* an opcode that stops the processor, or one outside the official 151 if those are not allowed */
     CK_PC_OPEN,    /* the program counter left ROM, and RAM code is not allowed */
     CK_STUCK,      /* no NMI for 16 frames */
     CK_UNMODELLED  /* a sample that loops or asks for an interrupt, or another register of that kind */
@@ -105,6 +105,7 @@ typedef enum {
 /* What a run is told and what it reports. Pointers may be NULL. */
 typedef struct {
     uint8_t allow_ram_code;
+    uint8_t unofficial;      /* run the unofficial opcodes too, but for the few that no two consoles agree on */
     uint32_t *exec;          /* [CK_MAX_PRG] times the instruction at this place was run */
     void (*watch)(void *user, const CkState *s, uint16_t pc, uint16_t addr, uint8_t old, uint8_t val);
     void *user;
