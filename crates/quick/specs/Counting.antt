@@ -1,0 +1,267 @@
+-- A whole line of the picture on a board that counts in it: an MMC3 that measures in cycles how long the
+-- picture chip's address line 12 was low (`line::counted`).
+--
+-- The chip's part and the screen are as on any other board. The board hears of the few dots of
+-- `line_over`, with the cycles that are over before each of them, and that leaves it as the line's 341
+-- dots do with the cycles in their places (`line_counted`). What it answers the chip stays the same
+-- (`sees_counted`), so another line can follow.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Boards use mmc3_is_mcacc
+from Rattle.cart.specs.Cart use cart_ppu_read_val
+from Rattle.cart.specs.Iterate use either
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.types use Board, Cart, board-mmc3-Mmc3 as Mmc3
+from Rattle.ppu.specs.Carts use mmc3_is_plain
+from Rattle.ppu.specs.Columns use Column
+from Rattle.ppu.specs.Commute use settled_is_idle
+from Rattle.ppu.specs.Dark use show_dots
+from Rattle.ppu.specs.Given use GivenPicture, Takes
+from Rattle.ppu.specs.Line use picture_done
+from Rattle.ppu.specs.LineBetween use line_between, line_between_from_start
+from Rattle.ppu.specs.LineCounters use Mmc3Counts, mmc3_counts, mmc3_skips_short, mmc3_watches
+from Rattle.ppu.specs.Many use decay_dots, decay_dots_zero, settled
+from Rattle.ppu.specs.Plain use OnBus
+from Rattle.ppu.specs.Shown use line_shown
+from Rattle.ppu.specs.Tiles use line_value
+from Rattle.ppu.specs.Watch use
+    OnWay, arrive, column_turns, dot_levels, joined_sprites, line_in_joined, line_joined, line_level, pulse,
+    see, see_stays, sprite_high, tiles_high, turn
+from Rattle.ppu.specs.Woven use
+    own_steps, own_steps_suc, own_steps_zero, woven_dot, woven_tick, woven_ticks_are_dots
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.Clocks use Regular, begun, flags, line_over, past, past_next, past_slow, steps
+from Rattle.quick.specs.Draw use Painted
+from Rattle.quick.specs.Line use Fetched, Scene, Starts
+from Rattle.quick.specs.Look use Sees, name_place, pattern_place
+from Rattle.quick.types use clocks-Beat as Beat, look-Look as Look
+from RattleGenerated.Prelude use Bool, List, cond, eqb, false, length, refl, true, ◌≡◌
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_or-set-ne, get_or-set_same, set
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The boards that this is about.
+abbrev pub Counted : Cart → Type 0
+Counted c = (m : Mmc3) × (c.board ≡ Board.Mmc3 m) × (mmc3_is_mcacc m ≡ false)
+
+-- ---- What the board answers ----
+
+-- Whatever it has counted, its pages stay.
+pub sees_counted :
+  (l : Look) (c k : Cart) (m : Mmc3) → c.board ≡ Board.Mmc3 m → Mmc3Counts c m k → Sees l c → Sees l k
+sees_counted l c k m same h sees =
+  let there : Cart = record c { board = Board.Mmc3 h.0 } in
+  let here : c ≡ record c { board = Board.Mmc3 m } = λ i. record c { board = same i } in
+  let alike : (a : ℕ) (ciram : List ℕ) → a < 16384 →
+      cart_ppu_read_val there a ciram ≡ cart_ppu_read_val c a ciram =
+    λ a ciram on_bus.
+      (mmc3_is_plain OnBus c m).2 there c a ciram on_bus (h.0, refl, h.2, h.3, h.4) (m, here, refl, refl, refl) in
+  let made : Sees l there =
+    ( sees.0
+    , sees.1
+    , λ a ciram low. alike a ciram (omega (low)) ∙ sees.2 a ciram low
+    , sees.3
+    , λ a ciram low high. alike a ciram high ∙ sees.4 a ciram low high
+    ) in
+  subst (Sees l) (sym h.1) made
+
+still-counts : (c k : Cart) (m : Mmc3) → Mmc3Counts c m k → Counted k
+still-counts c k m h = (h.0, ap (λ (x : Cart). x.board) h.1, h.5)
+
+-- Cycles by themselves don't change that either.
+more-cycles : (c k : Cart) (m : Mmc3) (n : ℕ) → Mmc3Counts c m k → Mmc3Counts c m (cart_beside n k)
+more-cycles c k m n h =
+  let all : 1 * n - 0 * n ≡ n = omega in
+  subst (λ (x : ℕ). Mmc3Counts c m (cart_beside x k)) all ((mmc3_watches c m (λ d. d * n)).3 k 0 h)
+
+-- ---- The sprites' halves ----
+
+-- That `high` says of the first `n` sprites whether their patterns are in the upper half.
+abbrev pub Halves : ℕ → List Bool → Ppu → Type 0
+Halves n high p = (i : ℕ) → i < n → sprite_high p i ≡ flags high i
+
+pub halves_none : (high : List Bool) (p : Ppu) → Halves 0 high p
+halves_none _ _ _ h = absurd (omega (h))
+
+pub halves_more :
+  (n : ℕ) (high : List Bool) (p : Ppu) (x : Bool) → n < length high → x ≡ sprite_high p n
+  → Halves n high p → Halves (n + 1) (set high n x) p
+halves_more n high p x inside here before i few =
+  elim (either (eqb n i)) [
+    inl same ↦
+      let e : n ≡ i = (eqb-eq-true_iff n i).0 same in
+      subst (λ (j : ℕ). sprite_high p j ≡ flags (set high n x) j) e
+        (sym here ∙ sym (get_or-set_same high n x false inside))
+    | inr other ↦
+      let ne = (eqb-eq-false_iff n i).0 other in
+      let less : i < n = omega (few, ne) in
+      before i less ∙ sym (get_or-set-ne high n i x false ne)
+  ]
+
+-- ---- Which dots it has to hear of ----
+
+-- Only the first eight of `sprites` count.
+joined-same :
+  (own : ℕ → Cart → Cart) (f g : ℕ → Bool) → ((i : ℕ) → i < 8 → f i ≡ g i)
+  → (n i : ℕ) (up : Bool) (w : OnWay) → i + n ≡ 8
+  → joined_sprites own f n i up w ≡ joined_sprites own g n i up w
+unfolding joined_sprites
+joined-same own f g same zero i up w e = refl
+joined-same own f g same (suc n) i up w e =
+  let one : f i ≡ g i = same i (omega (e)) in
+  let rises = cond up w (turn own (8 * i + 261) true w) in
+  let falls = cond up (turn own (8 * i + 257) false w) w in
+  ap (λ (b : Bool). joined_sprites own f n (suc i) b (cond b rises falls)) one
+  ∙ joined-same own f g same n (suc i) (g i) (cond (g i) rises falls) (omega (e))
+
+line-same :
+  (own : ℕ → Cart → Cart) (tiles : Bool) (f g : ℕ → Bool) (w : OnWay) → ((i : ℕ) → i < 8 → f i ≡ g i)
+  → line_joined own 1 tiles f w ≡ line_joined own 1 tiles g w
+line-same own tiles f g w same =
+  ap (λ (x : OnWay). cond tiles (pulse own 325 337 x) x)
+    (joined-same own f g same 8 0 tiles (column_turns own 1 tiles w) refl)
+
+-- The board before dot 1, and that it has made its steps up to there.
+begun-one : (b : Beat) (tiles : Bool) (c : Cart) → b.from ≡ 1 → begun b tiles c ≡ (1, c)
+begun-one b tiles c e =
+  let start : ℕ → OnWay = λ n. cond (eqb n 0) (turn (steps b) 0 tiles (n, c)) (n, c) in
+  ap start e
+
+begun-zero : (b : Beat) (tiles : Bool) (c : Cart) → b.from ≡ 0 → begun b tiles c ≡ (1, see tiles (steps b 0 c))
+unfolding own_steps
+begun-zero b tiles c e =
+  let start : ℕ → OnWay = λ n. cond (eqb n 0) (turn (steps b) 0 tiles (n, c)) (n, c) in
+  ap start e
+
+-- The dots from dot 1 on, with `c1` the board before it.
+from-one :
+  (c c1 : Cart) (m : Mmc3) (b : Beat) → Regular b → Mmc3Counts c m c1
+  → (tiles : Bool) (f g : ℕ → Bool) → ((i : ℕ) → i < 8 → f i ≡ g i)
+  → dot_levels (steps b) (line_level tiles f) 1 340 c1 ≡ arrive (steps b) 341 (line_joined (steps b) 1 tiles g (1, c1))
+from-one c c1 m b regular hc tiles f g same =
+  let own = steps b in
+  let here : Cart → Type 0 = Mmc3Counts c m in
+  let ok = mmc3_watches c m (past b) in
+  let quick = mmc3_skips_short c m (past b) (past_next b regular) (past_slow b regular) in
+  let stands : arrive own 1 (1, c1) ≡ c1 = own_steps_zero own 1 c1 in
+  line_in_joined here own ok quick tiles f 1 c1 (1, c1) omega omega omega hc stands
+  ∙ ap (arrive own 341) (line-same own tiles f g (1, c1) same)
+
+-- ---- The line ----
+
+-- The console's cycles in their places among the rest of a line's dots, and after them those up to
+-- `cycles`. The decay of the I/O latch is in it.
+abbrev pub after_line : Beat → ℕ → Scene → Scene
+after_line b cycles x =
+  let t = woven_tick (λ k. steps b (b.from + k)) (341 - b.from) x.0 x.1 x.2 in
+  (t.0, cart_beside (cycles - past b 341) t.1, t.2)
+
+abbrev Dots : Beat → Ppu → Cart → Video → Scene
+Dots b p c vid = woven_dot (λ k. steps b (b.from + k)) (341 - b.from) p c vid
+
+-- What the code makes of the line, without the decay.
+line-dots :
+  (b : Beat) → Regular b
+  → (p : Ppu) (c : Cart) (m : Mmc3) (vid new : Video) (last : Ppu)
+  → (hit : Bool) (a1 a2 a3 : Column) (sprites : ℕ → Bool)
+  → c.board ≡ Board.Mmc3 m → mmc3_is_mcacc m ≡ false
+  → Starts p → b.from ≡ p.dot → p.bg.latch_nt < 256 → Takes p c → GivenPicture p c hit a1 a2 a3
+  → (let q = picture_done hit a1 a2 a3 p in
+      Fetched q c last
+      → ((i : ℕ) → i < 8 → sprite_high q i ≡ sprites i)
+      → Painted p.scanline (line_value p c) vid new
+      → length vid.pixels ≡ 61440 → length new.pixels ≡ 61440
+      → let e = arrive (steps b) 341 (line_joined (steps b) 1 (tiles_high q) sprites (begun b (tiles_high q) c)) in
+        (Dots b p c vid ≡ (last, e, new)) × Mmc3Counts c m e)
+line-dots b regular p c m vid new last hit a1 a2 a3 sprites board counts starts from latched takes given f same
+    painted h1 h2 =
+  let own = steps b in
+  let q = picture_done hit a1 a2 a3 p in
+  let tiles = tiles_high q in
+  let here : Cart → Type 0 = Mmc3Counts c m in
+  let ok = mmc3_watches c m (past b) in
+  let hc : here c = mmc3_counts c m board counts in
+  let image : show_dots 260 1 p.scanline (line_value p c) vid ≡ new =
+    line_shown p.scanline (line_value p c) vid new.pixels starts.1 h1 h2 painted.0 painted.1
+    ∙ (λ i. record vid { pixels = new.pixels; frames = sym painted.2 i }) in
+  let ends : OnWay → Cart = λ w. arrive own 341 (line_joined own 1 tiles sprites w) in
+  let Made : Scene → Cart → Type 0 = λ x e. (x ≡ (last, e, new)) × here e in
+  elim (either (eqb b.from 0)) [
+    inl first ↦
+      let zero_from : b.from ≡ 0 = (eqb-eq-true_iff b.from 0).0 first in
+      let dot : p.dot ≡ 0 = sym from ∙ zero_from in
+      let c1 : Cart = see tiles (own 0 c) in
+      let hc1 : here c1 = see_stays here own ok tiles (own 0 c) (ok.3 c 0 hc) in
+      let g =
+        line_between_from_start here own ok p c c vid hc hc takes starts.1 dot latched hit a1 a2 a3 given
+          f.0 f.1 f.2 f.3 f.4 f.5 in
+      let board1 = from-one c c1 m b regular hc1 tiles (sprite_high q) sprites same in
+      let all : dot_levels own (line_level tiles (sprite_high q)) 1 340 c1 ≡ ends (begun b tiles c) =
+        board1 ∙ ap ends (sym (begun-zero b tiles c zero_from)) in
+      let count : 341 - b.from ≡ 341 = omega (zero_from) in
+      let place : (k : ℕ) → b.from + k ≡ k = λ k. omega (zero_from) in
+      ( (λ i. woven_dot (λ k. own (place k i)) (count i) p c vid)
+        ∙ g.0
+        ∙ (λ i. (sym f.6 i, all i, image i))
+      , subst here all g.1
+      )
+    | inr second ↦
+      let ne = (eqb-eq-false_iff b.from 0).0 second in
+      let one : b.from ≡ 1 = omega (ne, regular.5) in
+      let dot : p.dot ≡ 1 = sym from ∙ one in
+      let g =
+        line_between here own ok p c c vid hc hc takes starts.1 dot hit a1 a2 a3 given
+          f.0 f.1 f.2 f.3 f.4 f.5 in
+      let board1 = from-one c c m b regular hc tiles (sprite_high q) sprites same in
+      let all : dot_levels own (line_level tiles (sprite_high q)) 1 340 c ≡ ends (begun b tiles c) =
+        board1 ∙ ap ends (sym (begun-one b tiles c one)) in
+      let count : 341 - b.from ≡ 340 = omega (one) in
+      let place : (k : ℕ) → b.from + k ≡ 1 + k = λ k. omega (one) in
+      ( (λ i. woven_dot (λ k. own (place k i)) (count i) p c vid)
+        ∙ g.0
+        ∙ (λ i. (sym f.6 i, all i, image i))
+      , subst here all g.1
+      )
+  ]
+
+-- The whole of it, with the decay and the cycles that are over at the end.
+pub line_counted :
+  (b : Beat) → Regular b
+  → (l : Look) (p : Ppu) (c : Cart) (vid new : Video) (last faded : Ppu) (cycles : ℕ)
+  → (hit : Bool) (a1 a2 a3 : Column) (sprites : ℕ → Bool)
+  → Counted c → Sees l c
+  → Starts p → b.from ≡ p.dot → p.bg.latch_nt < 256 → Takes p c → GivenPicture p c hit a1 a2 a3
+  → (let q = picture_done hit a1 a2 a3 p in
+      Fetched q c last
+      → ((i : ℕ) → i < 8 → sprite_high q i ≡ sprites i)
+      → Painted p.scanline (line_value p c) vid new
+      → length vid.pixels ≡ 61440 → length new.pixels ≡ 61440
+      → faded ≡ decay_dots (341 - b.from) last
+      → let k = line_over b (tiles_high q) sprites cycles c in
+        ((faded, k, new) ≡ after_line b cycles (p, c, vid)) × Counted k × Sees l k)
+line_counted b regular l p c vid new last faded cycles hit a1 a2 a3 sprites (m, board, counts) sees starts from
+    latched takes given f same painted h1 h2 decayed =
+  let q = picture_done hit a1 a2 a3 p in
+  let n = 341 - b.from in
+  let own : ℕ → Cart → Cart = λ k. steps b (b.from + k) in
+  let k = line_over b (tiles_high q) sprites cycles c in
+  let e = arrive (steps b) 341 (line_joined (steps b) 1 (tiles_high q) sprites (begun b (tiles_high q) c)) in
+  let made =
+    line-dots b regular p c m vid new last hit a1 a2 a3 sprites board counts starts from latched takes given f
+      same painted h1 h2 in
+  let fades : Scene → Scene = λ x. (decay_dots (0 + n) x.0, x.1, x.2) in
+  let ends : Scene → Scene = λ x. (x.0, cart_beside (cycles - past b 341) x.1, x.2) in
+  let all : 0 + n ≡ n = omega in
+  let ticks : woven_tick own n p c vid ≡ (faded, e, new) =
+    ap (λ (x : Ppu). woven_tick own n x c vid) (sym (decay_dots_zero p))
+    ∙ woven_ticks_are_dots own n 0 p c vid (settled_is_idle p starts.4)
+    ∙ ap fades made.0
+    ∙ (λ i. (decay_dots (all i) last, e, new))
+    ∙ (λ i. (sym decayed i, e, new)) in
+  let here : Mmc3Counts c m k = more-cycles c e m (cycles - past b 341) made.1 in
+  (sym (ap ends ticks), still-counts c k m here, sees_counted l c k m board here sees)

@@ -7,7 +7,10 @@ use nes::clock;
 use nes::ports::Ports;
 use nes::{Input, Nes, Output};
 use ppu::timing::region_timing;
+use crate::clocks::{self, Beat};
 use crate::dots::{low, stretch, ticks};
+use crate::line;
+use crate::look::{self, Look};
 
 /// Runs the picture chip through `cycles` cycles in which nobody accesses it.
 pub fn picture(nes: &mut Nes, cycles: u32, out: &mut Output)
@@ -19,18 +22,35 @@ pub fn picture(nes: &mut Nes, cycles: u32, out: &mut Output)
     }
     let mut left = cycles;
     while left != 0 {
-        let mut over = rest(nes, left, out);
-        if over == 0 {
-            dots(nes, out);
-            over = 1;
-        }
-        left -= over;
+        left -= some_cycles(nes, left, out);
     }
 }
 
-/// On a board whose clock and the chip's accesses act on the same state, the dots that the cartridge has
-/// no part in come first, as many as the `left` cycles have of them. Then the cycles are over that they
-/// have reached into. Returns how many: 0 where there are no such dots, or they are all in the first one.
+/// The same for one or more of the `left` cycles, on a board whose clock and the chip's accesses act on
+/// the same state. Returns how many.
+fn some_cycles(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures some { 0 < result }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    let still = rest(nes, left, out);
+    if still != 0 {
+        return still;
+    }
+    let shown = drawn(nes, left, out);
+    if shown != 0 {
+        return shown;
+    }
+    dots(nes, out);
+    1
+}
+
+/// The dots that the cartridge has no part in come first, as many as the `left` cycles have of them. Then
+/// the cycles are over that they have reached into. Returns how many: 0 where there are no such dots, or
+/// they are all in the first one.
 fn rest(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     requires some { 0 < left }
     ensures within { result ≤ left }
@@ -63,8 +83,132 @@ fn rest(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     over
 }
 
-/// The same on a board whose clock has nothing to do with the chip's bus: all the dots come one after
-/// the other.
+/// Lines with rendering on: the rest of one that has begun, and then whole ones. Returns how many of the
+/// `left` cycles are over, which can be none.
+fn drawn(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    let after = nes.ppu.scanline >= 240 && nes.ppu.scanline < region_timing(nes.ppu.region).pre_render_line;
+    if !nes.ppu.rendering_active || after {
+        return 0;
+    }
+    let begun = if nes.ppu.dot > 1 { one_by_one(nes, left, out) } else { 0 };
+    if begun == left {
+        return begun;
+    }
+    begun + counted(nes, left - begun, out)
+}
+
+/// One dot after another to the end of the line, or as many as the `left` cycles have of them, each cycle
+/// in its place. Returns how many cycles are over.
+fn one_by_one(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let mut wait = nes.clock.ppu_wait;
+    if wait == 0 || wait > length || nes.ppu.dot >= 341 {
+        return 0;
+    }
+    let line = 341 - nes.ppu.dot as u64;
+    let owed = dots_in(left as u64 * length, wait, step);
+    let count = if line < owed { line } else { owed };
+    let frames = nes.ppu.frame;
+    let vblanks = nes.ppu.vblanks;
+    let mut over: u32 = 0;
+    let mut n: u64 = 0;
+    while n < count {
+        if wait > length {
+            cart::many::beside(&mut nes.cart, 1);
+            wait -= length;
+            over += 1;
+        }
+        nes.ppu.tick(&mut nes.cart, &mut out.video);
+        wait += step;
+        n += 1;
+    }
+    if wait > length {
+        cart::many::beside(&mut nes.cart, 1);
+        wait -= length;
+        over += 1;
+    }
+    nes.clock.ppu_wait = wait;
+    nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
+    nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
+    over
+}
+
+/// Whole lines of the picture on a board that counts in them, as many as the `left` cycles have. Returns
+/// how many cycles are over: none where no line begins, or on another board.
+fn counted(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    if !line::starts(&nes.ppu) || !clocks::follows(&nes.cart) || !look::covers(&nes.cart) {
+        return 0;
+    }
+    let look = look::find(&nes.cart);
+    let mut done: u32 = 0;
+    while done < left {
+        let over = one_line(nes, &look, left - done, out);
+        if over == 0 {
+            return done;
+        }
+        done += over;
+    }
+    done
+}
+
+/// One such line, if all its dots are in the `left` cycles. Returns how many of them are over: none if no
+/// line begins here or it is too long.
+fn one_line(nes: &mut Nes, look: &Look, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    requires sees { specs.Sees look.now nes.old.cart }
+    requires board { specs.Counted nes.old.cart }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+    ensures sees { specs.Sees look.now nes.new.cart }
+    ensures board { specs.Counted nes.new.cart }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let wait = nes.clock.ppu_wait;
+    if !line::starts(&nes.ppu) || wait == 0 || wait > length {
+        return 0;
+    }
+    let from = nes.ppu.dot as u32;
+    let next = wait + (341 - from) as u64 * step;
+    if next > left as u64 * length + step {
+        return 0;
+    }
+    let reached = (next - 1) / length;
+    let over = if reached < left as u64 { reached as u32 } else { left };
+    let beat = Beat { wait: wait as u32, step: step as u32, length: length as u32, from };
+    let frames = nes.ppu.frame;
+    let vblanks = nes.ppu.vblanks;
+    line::counted(&mut nes.ppu, &mut nes.cart, look, &beat, over, &mut out.video);
+    nes.clock.ppu_wait = next - over as u64 * length;
+    nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
+    nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
+    over
+}
+
+/// On a board whose clock has nothing to do with the chip's bus all the dots come one after the other.
 fn at_once(nes: &mut Nes, cycles: u32, out: &mut Output)
     requires some { 0 < cycles }
     requires apart { specs.cart_mixes nes.old.cart ≡ false }
