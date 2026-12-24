@@ -1,0 +1,404 @@
+-- The loops in `stir.rt` that a branch keeps going, `inc x; lda y; b.. back` and the
+-- same with a turn of `x` in between: one round as its instructions do it, and then
+-- any number of rounds.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
+from native.List use get_elem?, length, length-set, set, set-set
+from std.Bool use Bool, false, not, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.cpu.types use block-Map as Map, block-Regs as Regs
+from Rattle.cpu.specs.Block use Env, calm, env
+from Rattle.cpu.specs.BlockStage use Went, loaded, modified
+from Rattle.cpu.specs.BlockStir use Goes, Lies, Spinning, Spins, Ticks, spun, ticked, turned
+from Rattle.cpu.specs.Ops use
+    bool_to_nat, branch_cond, cmp_p, cmp_value, flag_c, is_neg, rol_p, rol_value, set_nz_p, with_flag
+from Rattle.cpu.crate.proofs.BlockArms use Known
+from Rattle.cpu.crate.proofs.BlockBits use eqb_ne
+from Rattle.cpu.crate.proofs.BlockFlags use
+    Like, carry_set, carry_stays, kept_nz, like_here, neg_set, nz_over, same_c, same_calm, same_nz,
+    shift_over, zero_set
+from Rattle.cpu.crate.proofs.BlockKnown use
+    Byte, Rom, beq, bmi, bne, bpl, branch_back, cmp_imm, four_rom, inc_zp, lda_zp, load_imm,
+    load_low, modify_low, rol_zp, rom_at, then_went
+from Rattle.cpu.crate.proofs.BlockPlain use at_index
+from Rattle.cpu.crate.proofs.BlockRun use split_on
+
+-- ---------------------------------------------------------------------------
+-- The branch
+-- ---------------------------------------------------------------------------
+
+-- It is an instruction that a look at `v` lets go, whatever the other flags are.
+abbrev pub Gone : ℕ → ℕ → ℕ → Type 0
+Gone code v op = Known code 25 op × ((p : ℕ) → branch_cond op (set_nz_p p v) ≡ true)
+
+pub gone_by : (code v : ℕ) → v < 256 → Goes code v → (op : ℕ) × Gone code v op
+gone_by code v hv (inl (e, h)) =
+    let n : is_neg v ≡ false = split_on (is_neg v)
+      (λ s. absurd (omega ((leb-eq-true_iff 128 (v % 256)).0 s, h, hv))) (λ s. s) in
+    (62, (subst (λ c. Known c 25 62) (sym e) bpl, λ p. ap not (neg_set p v ∙ n)))
+gone_by code v hv (inr (inl (e, h))) =
+    (63, (subst (λ c. Known c 25 63) (sym e) bmi,
+          λ p. neg_set p v ∙ (leb-eq-true_iff 128 (v % 256)).1 (omega (h, hv))))
+gone_by code v hv (inr (inr (inl (e, h)))) =
+    (68, (subst (λ c. Known c 25 68) (sym e) bne,
+          λ p. ap not (zero_set p v ∙ eqb_ne (v % 256) 0 (λ z. h (omega (z, hv))))))
+gone_by code v hv (inr (inr (inr (e, h)))) =
+    (69, (subst (λ c. Known c 25 69) (sym e) beq,
+          λ p. zero_set p v ∙ (eqb-eq-true_iff (v % 256) 0).1 (omega h)))
+
+-- ---------------------------------------------------------------------------
+-- A count
+-- ---------------------------------------------------------------------------
+
+-- Its bytes, and the one behind them.
+abbrev pub Ticking : Env → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Ticking env pc x y code z =
+    Rom env pc 0 230 × Rom env pc 1 x × Rom env pc 2 165 × Rom env pc 3 y × Rom env pc 4 code
+    × Rom env pc 5 250 × Rom env pc 6 z
+
+pub ticking : (env : Env) (pc at x y code : ℕ)
+    → Lies env pc at
+    → ((i v : ℕ) → get_elem? env.prg i ≡ some v → v < 256)
+    → (x < 256) × (y < 256) × (code < 256)
+    → Ticks env.prg at pc x y code
+    → (z : ℕ) × Ticking env pc x y code z
+ticking env pc at x y code hl hi (hx, hy, hc) h =
+    let (a0, a1, a2, a3) = four_rom env pc at 0 (10813670 + x * 256 + y * 16777216) 230 x 165 y
+      hl omega h.0 (omega, hx, omega, hy) omega in
+    let (_, _, b2, b3) = four_rom env pc at 2 (4194304165 + y * 256 + code * 65536) 165 y code 250
+      hl omega h.1 (omega, hy, hc, omega) omega in
+    let (z, hz) = at_index env.prg (at + 6) (omega hl.4) in
+    (z, (a0, a1, a2, a3, b2, b3, rom_at env pc at 6 z hl omega (hi (at + 6) z hz) hz))
+
+tick_round : (env : Env) (x y code op z v u : ℕ) (r : Regs) (w m : List ℕ)
+    → Ticking env r.pc x y code z
+    → r.pc + 35 < 65536
+    → (r.pc + 6) / 256 ≡ r.pc / 256
+    → Gone code u op
+    → calm env.map.irq r.p ≡ true
+    → r.p < 256
+    → (x ≡ y → ⊥)
+    → length m ≡ 2048
+    → Byte m x v
+    → Byte m y u
+    → Went env r m w (ticked r y u code (r.t + 11)) (set m x ((v + 1) % 256)) w 0
+unfolding loaded modified
+tick_round env x y code op z v u r w m (b0, b1, b2, b3, b4, b5, b6) hpc hn (hk, hgo) hc hp hxy hl
+    hx hy =
+    let pc = r.pc in
+    let t = r.t in
+    let irq = env.map.irq in
+    let v1 = (v + 1) % 256 in
+    let hv1 : v1 < 256 = omega in
+    let p1 = set_nz_p r.p v1 in
+    let p2 = set_nz_p p1 u in
+    let m1 = set m x v1 in
+    let l1 : Like 124 r.p p1 = same_nz r.p r.p v1 (like_here 124 r.p hp) in
+    let l2 : Like 124 r.p p2 = same_nz r.p p1 u l1 in
+    let k1 : calm irq p1 ≡ true = same_calm irq r.p p1 hp l1 hc in
+    let k2 : calm irq p2 ≡ true = same_calm irq r.p p2 hp l2 hc in
+    let hy1 : Byte m1 y u = (hy.0, at_set_other m x y v1 (λ e. hxy (sym e)) ∙ hy.1) in
+    let r1 : Regs = record r {
+      p = p1; «data» = v1; addr_lo = x; pc = pc + 2; t = t + 5; last = x + 65536; changed = true;
+      code = 230;
+    } in
+    let r2 : Regs = record r1 {
+      a = u; p = p2; addr_lo = y; pc = pc + 4; t = t + 8; last = y; code = 165;
+    } in
+    let r3 : Regs = record r2 {
+      pc = pc; «data» = 250; addr_hi = pc / 256; t = t + 11; last = pc + 6; code = code;
+    } in
+    let h1 : Went env r m w r1 m1 w 0 =
+      modify_low env 230 26 pc t 0 0 x v v1 r m w inc_zp hc (omega, omega, omega hpc) b0 b1 hx
+        refl hv1 in
+    let h2 : Went env r1 m1 w r2 m1 w 0 =
+      load_low env 165 10 pc t 2 5 y u r1 m1 w lda_zp k1 (refl, refl, omega hpc) b2 b3 hy1 in
+    let h3 : Went env r2 m1 w r3 m1 w 0 =
+      branch_back env code op pc t 4 8 250 z r2 m1 w hk k2 (refl, refl, omega hpc) b4 b5 b6
+        (hgo p1) (omega, refl, refl) hn in
+    let all : Went env r m w r3 m1 w 0 =
+      then_went env r r1 r3 w m m1 m1 h1 (then_went env r1 r2 r3 w m1 m1 m1 h2 h3) in
+    let ep : p2 ≡ set_nz_p r.p u =
+      nz_over r.p p1 u hp (kept_nz r.p r.p v1 (like_here 125 r.p hp)) in
+    subst (λ p. Went env r m w (record (ticked r y u code (t + 11)) { p = p }) m1 w 0) ep all
+
+-- `more` rounds and one after them.
+pub tick_rounds : (env : Env) (x y code op z u : ℕ) (r : Regs) (w m : List ℕ)
+    → Ticking env r.pc x y code z
+    → r.pc + 35 < 65536
+    → (r.pc + 6) / 256 ≡ r.pc / 256
+    → Gone code u op
+    → calm env.map.irq r.p ≡ true
+    → r.p < 256
+    → (x ≡ y → ⊥)
+    → length m ≡ 2048
+    → Byte m y u
+    → (more v : ℕ)
+    → Byte m x v
+    → Went env r m w (ticked r y u code (r.t + (more + 1) * 11))
+        (set m x ((v + (more + 1)) % 256)) w 0
+tick_rounds env x y code op z u r w m hb hpc hn hg hc hp hxy hl hy zero v hx =
+    tick_round env x y code op z v u r w m hb hpc hn hg hc hp hxy hl hx hy
+tick_rounds env x y code op z u r w m hb hpc hn hg hc hp hxy hl hy (suc n) v hx =
+    let t1 = r.t + (n + 1) * 11 in
+    let b1 = (v + (n + 1)) % 256 in
+    let hb1 : b1 < 256 = omega in
+    let r1 = ticked r y u code t1 in
+    let m1 = set m x b1 in
+    let hx1 : x < 256 = (hb.1 m w).0 in
+    let l1 : Like 125 r.p r1.p = kept_nz r.p r.p u (like_here 125 r.p hp) in
+    let hc1 : calm env.map.irq r1.p ≡ true =
+      same_calm env.map.irq r.p r1.p hp (same_nz r.p r.p u (like_here 124 r.p hp)) hc in
+    let first = tick_rounds env x y code op z u r w m hb hpc hn hg hc hp hxy hl hy n v hx in
+    let b2 = (b1 + 1) % 256 in
+    let next : Went env r1 m1 w (ticked r1 y u code (t1 + 11)) (set m1 x b2) w 0 =
+      tick_round env x y code op z b1 u r1 w m1 hb hpc hn hg hc1 l1.0 hxy
+        (length-set m x b1 ∙ hl) (hb1, at_set_same m x b1 (omega (hx1, hl)))
+        (hy.0, at_set_other m x y b1 (λ e. hxy (sym e)) ∙ hy.1) in
+    let both = then_went env r r1 (ticked r1 y u code (t1 + 11)) w m m1 (set m1 x b2) first next in
+    let t2 = r.t + (suc n + 1) * 11 in
+    let et : t1 + 11 ≡ t2 = omega in
+    let ev : b2 ≡ (v + (suc n + 1)) % 256 = omega in
+    let ep : set_nz_p r1.p u ≡ set_nz_p r.p u = nz_over r.p r1.p u hp l1 in
+    let em : set m1 x b2 ≡ set m x b2 = set-set m x b1 b2 in
+    subst (λ i. Went env r m w (ticked r y u code t2) (set m x i) w 0) ev
+      (subst (λ i. Went env r m w (ticked r y u code i) (set m x b2) w 0) et
+        (subst (λ l. Went env r m w (ticked r y u code (t1 + 11)) l w 0) em
+          (subst (λ p. Went env r m w (record (ticked r y u code (t1 + 11)) { p = p })
+                (set m1 x b2) w 0) ep both)))
+
+-- ---------------------------------------------------------------------------
+-- A byte that turns
+-- ---------------------------------------------------------------------------
+
+-- Its bytes, and the one behind them.
+abbrev Spun : Env → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Spun env pc x y code z =
+    Rom env pc 0 230 × Rom env pc 1 x × Rom env pc 2 165 × Rom env pc 3 x × Rom env pc 4 201
+    × Rom env pc 5 128 × Rom env pc 6 38 × Rom env pc 7 x × Rom env pc 8 165 × Rom env pc 9 y
+    × Rom env pc 10 code × Rom env pc 11 244 × Rom env pc 12 z
+
+spinning : (env : Env) (pc at x y code : ℕ)
+    → Lies env pc at
+    → ((i v : ℕ) → get_elem? env.prg i ≡ some v → v < 256)
+    → (x < 256) × (y < 256) × (code < 256)
+    → Spins env.prg at pc x y code
+    → (z : ℕ) × Spun env pc x y code z
+spinning env pc at x y code hl hi (hx, hy, hc) h =
+    let (a0, a1, a2, a3) = four_rom env pc at 0 (10813670 + x * 256 + x * 16777216) 230 x 165 x
+      hl omega h.0 (omega, hx, omega, hx) omega in
+    let (b0, b1, b2, b3) = four_rom env pc at 4 (2523337 + x * 16777216) 201 128 38 x
+      hl omega h.1 (omega, omega, omega, hx) omega in
+    let (c0, c1, c2, c3) = four_rom env pc at 8 (4093640869 + y * 256 + code * 65536) 165 y code 244
+      hl omega h.2 (omega, hy, hc, omega) omega in
+    let (z, hz) = at_index env.prg (at + 12) (omega hl.4) in
+    (z, (a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3,
+         rom_at env pc at 12 z hl omega (hi (at + 12) z hz) hz))
+
+top_digit : (g : ℕ) → g < 256 → bool_to_nat (leb 128 g) ≡ g / 128
+top_digit g h =
+    split_on (leb 128 g)
+        (λ e.
+          let a : 128 ≤ g = (leb-eq-true_iff 128 g).0 e in
+          ap bool_to_nat e ∙ omega (a, h))
+        (λ e.
+          let a : g < 128 = grind_qf only e in
+          ap bool_to_nat e ∙ omega a)
+
+top_flag : (g : ℕ) → g < 256 → leb 128 g ≡ eqb (g / 128) 1
+top_flag g h =
+    split_on (leb 128 g)
+        (λ e.
+          let a : 128 ≤ g = (leb-eq-true_iff 128 g).0 e in
+          e ∙ sym ((eqb-eq-true_iff (g / 128) 1).1 (omega (a, h))))
+        (λ e.
+          let a : g < 128 = grind_qf only e in
+          e ∙ sym (eqb_ne (g / 128) 1 (λ z. omega (a, z))))
+
+spin_round : (env : Env) (x y code op z v u : ℕ) (r : Regs) (w m : List ℕ)
+    → Spun env r.pc x y code z
+    → r.pc + 35 < 65536
+    → (r.pc + 12) / 256 ≡ r.pc / 256
+    → Gone code u op
+    → calm env.map.irq r.p ≡ true
+    → r.p < 256
+    → (x ≡ y → ⊥)
+    → length m ≡ 2048
+    → Byte m x v
+    → Byte m y u
+    → Went env r m w (spun r y u code ((v + 1) % 256 / 128) (r.t + 21)) (set m x (turned v)) w 0
+unfolding loaded modified
+spin_round env x y code op z v u r w m (b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12)
+    hpc hn (hk, hgo) hc hp hxy hl hx hy =
+    let pc = r.pc in
+    let t = r.t in
+    let irq = env.map.irq in
+    let hx1 : x < 256 = (b1 m w).0 in
+    let g = (v + 1) % 256 in
+    let hg : g < 256 = omega in
+    let b = leb 128 g in
+    let g2 = rol_value g b in
+    let hg2 : g2 < 256 = omega in
+    let p1 = set_nz_p r.p g in
+    let p2 = set_nz_p p1 g in
+    let p3 = cmp_p p2 g 128 in
+    let c3 = with_flag p2 1 b in
+    let p4 = rol_p p3 g b in
+    let c4 = with_flag p3 1 b in
+    let p5 = set_nz_p p4 u in
+    let m1 = set m x g in
+    let m4 = set m1 x g2 in
+    let l1 : Like 124 r.p p1 = same_nz r.p r.p g (like_here 124 r.p hp) in
+    let l2 : Like 124 r.p p2 = same_nz r.p p1 g l1 in
+    let l3 : Like 124 r.p p3 = same_nz r.p c3 (cmp_value g 128) (same_c r.p p2 b l2) in
+    let j4 : Like 124 r.p c4 = same_c r.p p3 b l3 in
+    let l4 : Like 124 r.p p4 = same_nz r.p c4 g2 j4 in
+    let l5 : Like 124 r.p p5 = same_nz r.p p4 u l4 in
+    let k1 : calm irq p1 ≡ true = same_calm irq r.p p1 hp l1 hc in
+    let k2 : calm irq p2 ≡ true = same_calm irq r.p p2 hp l2 hc in
+    let k3 : calm irq p3 ≡ true = same_calm irq r.p p3 hp l3 hc in
+    let k4 : calm irq p4 ≡ true = same_calm irq r.p p4 hp l4 hc in
+    let k5 : calm irq p5 ≡ true = same_calm irq r.p p5 hp l5 hc in
+    let h1l : length m1 ≡ 2048 = length-set m x g ∙ hl in
+    let hx2 : Byte m1 x g = (hg, at_set_same m x g (omega (hx1, hl))) in
+    let hy1 : Byte m1 y u = (hy.0, at_set_other m x y g (λ e. hxy (sym e)) ∙ hy.1) in
+    let hy4 : Byte m4 y u = (hy.0, at_set_other m1 x y g2 (λ e. hxy (sym e)) ∙ hy1.1) in
+    let hf : flag_c p3 ≡ b = carry_stays c3 (cmp_value g 128) ∙ carry_set p2 b in
+    let r1 : Regs = record r {
+      p = p1; «data» = g; addr_lo = x; pc = pc + 2; t = t + 5; last = x + 65536; changed = true;
+      code = 230;
+    } in
+    let r2 : Regs = record r1 {
+      a = g; p = p2; addr_lo = x; pc = pc + 4; t = t + 8; last = x; code = 165;
+    } in
+    let r3 : Regs = record r2 { p = p3; pc = pc + 6; t = t + 10; last = pc + 5; code = 201 } in
+    let r4 : Bool → Regs = λ s. record r3 {
+      p = rol_p p3 g s; «data» = rol_value g s; addr_lo = x; pc = pc + 8; t = t + 15;
+      last = x + 65536; changed = true; code = 38;
+    } in
+    let r5 : Regs = record (r4 b) {
+      a = u; p = p5; addr_lo = y; pc = pc + 10; t = t + 18; last = y; code = 165;
+    } in
+    let r6 : Regs = record r5 {
+      pc = pc; «data» = 244; addr_hi = pc / 256; t = t + 21; last = pc + 12; code = code;
+    } in
+    let h1 : Went env r m w r1 m1 w 0 =
+      modify_low env 230 26 pc t 0 0 x v g r m w inc_zp hc (omega, omega, omega hpc) b0 b1 hx
+        refl hg in
+    let h2 : Went env r1 m1 w r2 m1 w 0 =
+      load_low env 165 10 pc t 2 5 x g r1 m1 w lda_zp k1 (refl, refl, omega hpc) b2 b3 hx2 in
+    let h3 : Went env r2 m1 w r3 m1 w 0 =
+      load_imm env 201 6 pc t 4 8 128 r2 m1 w cmp_imm k2 (refl, refl, omega hpc) b4 b5 in
+    let h4 : Went env r3 m1 w (r4 b) m4 w 0 =
+      subst (λ s. Went env r3 m1 w (r4 s) (set m1 x (rol_value g s)) w 0) hf
+        (modify_low env 38 22 pc t 6 10 x g (rol_value g (flag_c p3)) r3 m1 w rol_zp k3
+          (refl, refl, omega hpc) b6 b7 hx2 refl omega) in
+    let h5 : Went env (r4 b) m4 w r5 m4 w 0 =
+      load_low env 165 10 pc t 8 15 y u (r4 b) m4 w lda_zp k4 (refl, refl, omega hpc) b8 b9 hy4 in
+    let h6 : Went env r5 m4 w r6 m4 w 0 =
+      branch_back env code op pc t 10 18 244 z r5 m4 w hk k5 (refl, refl, omega hpc) b10 b11 b12
+        (hgo p4) (omega, refl, refl) hn in
+    let all : Went env r m w r6 m4 w 0 =
+      then_went env r r1 r6 w m m1 m4 h1
+      (then_went env r1 r2 r6 w m1 m1 m4 h2
+      (then_went env r2 r3 r6 w m1 m1 m4 h3
+      (then_went env r3 (r4 b) r6 w m1 m4 m4 h4
+      (then_went env (r4 b) r5 r6 w m4 m4 m4 h5 h6)))) in
+    let c = g / 128 in
+    let ep : p5 ≡ set_nz_p (with_flag r.p 1 (eqb c 1)) u =
+      nz_over c4 p4 u j4.0 (kept_nz c4 c4 g2 (like_here 125 c4 j4.0))
+      ∙ shift_over r.p p3 u b hp l3
+      ∙ ap (λ s. set_nz_p (with_flag r.p 1 s) u) (top_flag g hg) in
+    let ed : bool_to_nat b ≡ g / 128 = top_digit g hg in
+    let ev : g2 ≡ turned v = omega (ed, hg) in
+    let em : m4 ≡ set m x (turned v) = set-set m x g g2 ∙ ap (set m x) ev in
+    subst (λ n. Went env r m w (spun r y u code c (t + 21)) n w 0) em
+        (subst (λ p. Went env r m w (record (spun r y u code c (t + 21)) { p = p }) m4 w 0) ep all)
+
+-- What a round leaves doesn't depend on the ones before it.
+like_spun : (r : Regs) (y u code c t : ℕ) → r.p < 256 → Like 124 r.p (spun r y u code c t).p
+like_spun r y u code c t h =
+    same_nz r.p (with_flag r.p 1 (eqb c 1)) u (same_c r.p r.p (eqb c 1) (like_here 124 r.p h))
+
+pub calm_spun : (irq : Bool) (r : Regs) (y u code c t : ℕ)
+    → r.p < 256
+    → calm irq r.p ≡ true
+    → calm irq (spun r y u code c t).p ≡ true
+calm_spun irq r y u code c t h =
+    same_calm irq r.p (spun r y u code c t).p h (like_spun r y u code c t h)
+
+spun_twice : (r : Regs) (y u code c t c1 t1 : ℕ)
+    → r.p < 256
+    → spun (spun r y u code c t) y u code c1 t1 ≡ spun r y u code c1 t1
+spun_twice r y u code c t c1 t1 h =
+    ap (λ p. record (spun r y u code c1 t1) { p = p })
+        (shift_over r.p (spun r y u code c t).p u (eqb c1 1) h (like_spun r y u code c t h))
+
+turned_small : (v : ℕ) → turned v < 256
+turned_small v = omega
+
+spun_on : (prg : List ℕ) (at x y u code v c t : ℕ) (r0 : Regs) (m0 : List ℕ)
+    → ((i v : ℕ) → get_elem? prg i ≡ some v → v < 256)
+    → (x < 256) × (y < 256) × (code < 256)
+    → Spins prg at r0.pc x y code
+    → Goes code u
+    → r0.p < 256
+    → length m0 ≡ 2048
+    → (x ≡ y → ⊥)
+    → Byte m0 y u
+    → v < 256
+    → ((t ≡ r0.t) × (get_elem? m0 x ≡ some v))
+      ⊎ ((r0.t < t)
+        × ((map : Map) (wram : List ℕ) → Lies (env prg map) r0.pc at → calm map.irq r0.p ≡ true
+          → Went (env prg map) r0 m0 wram (spun r0 y u code c t) (set m0 x v) wram 0))
+    → (map : Map) (wram : List ℕ)
+    → Lies (env prg map) r0.pc at
+    → calm map.irq r0.p ≡ true
+    → Went (env prg map) r0 m0 wram
+        (spun r0 y u code ((v + 1) % 256 / 128) (t + 21)) (set m0 x (turned v)) wram 0
+spun_on prg at x y u code v c t r0 m0 hi hs hb hg hp hl hxy hy hv (inl (e, hx)) map wram lies hc =
+    let bytes = spinning (env prg map) r0.pc at x y code lies hi hs hb in
+    let gone = gone_by code u hy.0 hg in
+    subst (λ s. Went (env prg map) r0 m0 wram (spun r0 y u code ((v + 1) % 256 / 128) (s + 21))
+            (set m0 x (turned v)) wram 0) (sym e)
+        (spin_round (env prg map) x y code gone.0 bytes.0 v u r0 wram m0 bytes.1
+          (omega (lies.1, lies.2)) hb.3 gone.1 hc hp hxy hl (hv, hx) hy)
+spun_on prg at x y u code v c t r0 m0 hi hs hb hg hp hl hxy hy hv (inr (_, went)) map wram lies hc =
+    let e = env prg map in
+    let bytes = spinning e r0.pc at x y code lies hi hs hb in
+    let gone = gone_by code u hy.0 hg in
+    let c1 = (v + 1) % 256 / 128 in
+    let v1 = turned v in
+    let r1 = spun r0 y u code c t in
+    let m1 = set m0 x v in
+    let both = then_went e r0 r1 (spun r1 y u code c1 (t + 21)) wram m0 m1 (set m1 x v1)
+      (went map wram lies hc)
+      (spin_round e x y code gone.0 bytes.0 v u r1 wram m1 bytes.1 (omega (lies.1, lies.2)) hb.3
+        gone.1 (calm_spun map.irq r0 y u code c t hp hc) (like_spun r0 y u code c t hp).0 hxy
+        (length-set m0 x v ∙ hl) (hv, at_set_same m0 x v (omega (hs.0, hl)))
+        (hy.0, at_set_other m0 x y v (λ s. hxy (sym s)) ∙ hy.1)) in
+    subst (λ z. Went e r0 m0 wram z (set m0 x v1) wram 0) (spun_twice r0 y u code c t c1 (t + 21) hp)
+      (subst (λ n. Went e r0 m0 wram (spun r1 y u code c1 (t + 21)) n wram 0) (set-set m0 x v v1)
+        both)
+
+pub spins_on : (prg : List ℕ) (at stop x y u code v c t : ℕ) (r0 : Regs) (m0 : List ℕ)
+    → ((i v : ℕ) → get_elem? prg i ≡ some v → v < 256)
+    → (x < 256) × (y < 256) × (code < 256)
+    → Spins prg at r0.pc x y code
+    → Goes code u
+    → r0.p < 256
+    → length m0 ≡ 2048
+    → (x ≡ y → ⊥)
+    → Byte m0 y u
+    → 21 ≤ stop
+    → t ≤ stop - 21
+    → Spinning prg at stop r0 m0 x y u code v c t
+    → Spinning prg at stop r0 m0 x y u code (turned v) ((v + 1) % 256 / 128) (t + 21)
+spins_on prg at stop x y u code v c t r0 m0 hi hs hb hg hp hl hxy hy h21 ht (hv, _, h0, _, way) =
+    (turned_small v, omega, omega h0, omega (h21, ht),
+     inr (omega h0, spun_on prg at x y u code v c t r0 m0 hi hs hb hg hp hl hxy hy hv way))

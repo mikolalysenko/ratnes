@@ -1,0 +1,388 @@
+-- The loop in `stir.rt` that calls, `jsr s; jmp back` with `s: lda x; asl; asl; clc;
+-- adc x; clc; adc #k; sta x; rts`: one round as its instructions do it, in three
+-- parts, and one round after others.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.List use get_elem?, length, length-set, set
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.cpu.types use block-Regs as Regs
+from Rattle.cpu.specs.Block use Env, calm
+from Rattle.cpu.specs.BlockStage use Went, implied, loaded, stored
+from Rattle.cpu.specs.BlockStir use Calling, Fives, Jumps, Lies, fived, fived_ram
+from Rattle.cpu.specs.Ops use
+    adc_p, adc_value, asl_p, asl_value, flag_c, set_nz_p, with_flag
+from Rattle.cpu.crate.proofs.BlockFlags use
+    Like, adc_over, carry_set, like_adc, like_asl, like_c, like_calm, like_here, like_nz
+from Rattle.cpu.crate.proofs.BlockKnown use
+    Byte, Rom, adc_imm, adc_zp, asl, call_to, clc, four_rom, imply, jmp_abs, jsr, jump_back, lda_zp,
+    load_imm, load_low, return_to, rom_at, rts, sta_zp, store_low, then_went
+from Rattle.cpu.crate.proofs.BlockPlain use at_index
+from Rattle.cpu.crate.proofs.BlockRolling use ram_twice
+
+-- ---------------------------------------------------------------------------
+-- Its bytes
+-- ---------------------------------------------------------------------------
+
+-- `jsr q; jmp pc`.
+abbrev pub Calls : Env → ℕ → ℕ → Type 0
+Calls env pc q =
+    Rom env pc 0 32 × Rom env pc 1 (q % 256) × Rom env pc 2 (q / 256) × Rom env pc 3 76
+    × Rom env pc 4 (pc % 256) × Rom env pc 5 (pc / 256)
+
+-- The routine at `q`, and the byte behind it.
+abbrev pub Routine : Env → ℕ → ℕ → ℕ → ℕ → Type 0
+Routine env q x k z =
+    Rom env q 0 165 × Rom env q 1 x × Rom env q 2 10 × Rom env q 3 10 × Rom env q 4 24
+    × Rom env q 5 101 × Rom env q 6 x × Rom env q 7 24 × Rom env q 8 105 × Rom env q 9 k
+    × Rom env q 10 133 × Rom env q 11 x × Rom env q 12 96 × Rom env q 13 z
+
+pub calling : (env : Env) (pc at q : ℕ)
+    → Lies env pc at → q < 65536 → Jumps env.prg at pc q → Calls env pc q
+calling env pc at q hl hq h =
+    let hp : pc < 65536 = hl.1 in
+    let (a0, a1, a2, a3) = four_rom env pc at 0 (1275068448 + q * 256) 32 (q % 256) (q / 256) 76
+      hl omega h.0 (omega, omega, omega hq, omega) omega in
+    let (_, _, b2, b3) = four_rom env pc at 2 (19456 + q / 256 + pc * 65536) (q / 256) 76
+      (pc % 256) (pc / 256) hl omega h.1 (omega hq, omega, omega, omega hp) (omega hq) in
+    (a0, a1, a2, a3, b2, b3)
+
+pub routine : (env : Env) (q at x k : ℕ)
+    → Lies env q at
+    → ((i v : ℕ) → get_elem? env.prg i ≡ some v → v < 256)
+    → (x < 256) × (k < 256)
+    → Fives env.prg at x k
+    → (z : ℕ) × Routine env q x k z
+routine env q at x k hl hi (hx, hk) h =
+    let (a0, a1, a2, a3) = four_rom env q at 0 (168427685 + x * 256) 165 x 10 10
+      hl omega h.0 (omega, hx, omega, omega) omega in
+    let (b0, b1, b2, b3) = four_rom env q at 4 (402679064 + x * 65536) 24 101 x 24
+      hl omega h.1 (omega, omega, hx, omega) omega in
+    let (c0, c1, c2, c3) = four_rom env q at 8 (8716393 + k * 256 + x * 16777216) 105 k 133 x
+      hl omega h.2 (omega, hk, omega, hx) omega in
+    let (_, _, _, d3) = four_rom env q at 9 (1610646784 + k + x * 65536) k 133 x 96
+      hl omega h.3 (hk, omega, hx, omega) omega in
+    let (z, hz) = at_index env.prg (at + 13) (omega hl.4) in
+    (z, (a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d3,
+         rom_at env q at 13 z hl omega (hi (at + 13) z hz) hz))
+
+-- ---------------------------------------------------------------------------
+-- The sum
+-- ---------------------------------------------------------------------------
+
+abbrev summed : Regs → ℕ → ℕ → ℕ → ℕ → Regs
+summed r q x five k = record r {
+  a = (five + k) % 256; p = adc_p r.p five k false; addr_lo = x; pc = q + 12; t = r.t + 19;
+  last = x + 65536; changed = true; code = 133;
+}
+
+sum_round : (env : Env) (q x k v z : ℕ) (r : Regs) (w m : List ℕ)
+    → Routine env q x k z
+    → r.pc ≡ q
+    → q + 35 < 65536
+    → calm env.map.irq r.p ≡ true
+    → r.p < 256
+    → Byte m x v
+    → Went env r m w (summed r q x (v * 5 % 256) k) (set m x ((v * 5 % 256 + k) % 256)) w 0
+unfolding loaded stored implied
+sum_round env q x k v z r w m (b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, _)
+    hr hpc hc hp hx =
+    let t = r.t in
+    let irq = env.map.irq in
+    let a2 = asl_value v in
+    let a3 = asl_value a2 in
+    let a5 = adc_value a3 v false in
+    let a7 = adc_value a5 k false in
+    let ha7 : a7 < 256 = omega in
+    let p1 = set_nz_p r.p v in
+    let p2 = asl_p p1 v in
+    let p3 = asl_p p2 a2 in
+    let p4 = with_flag p3 1 false in
+    let p5 = adc_p p4 a3 v false in
+    let p6 = with_flag p5 1 false in
+    let p7 = adc_p p6 a5 k false in
+    let l1 : Like 60 r.p p1 = like_nz r.p r.p v (like_here 60 r.p hp) in
+    let l2 : Like 60 r.p p2 = like_asl r.p p1 v l1 in
+    let l3 : Like 60 r.p p3 = like_asl r.p p2 a2 l2 in
+    let l4 : Like 60 r.p p4 = like_c r.p p3 false l3 in
+    let l5 : Like 60 r.p p5 = like_adc r.p p4 a3 v false l4 in
+    let l6 : Like 60 r.p p6 = like_c r.p p5 false l5 in
+    let l7 : Like 60 r.p p7 = like_adc r.p p6 a5 k false l6 in
+    let k1 : calm irq p1 ≡ true = like_calm irq r.p p1 hp l1 hc in
+    let k2 : calm irq p2 ≡ true = like_calm irq r.p p2 hp l2 hc in
+    let k3 : calm irq p3 ≡ true = like_calm irq r.p p3 hp l3 hc in
+    let k4 : calm irq p4 ≡ true = like_calm irq r.p p4 hp l4 hc in
+    let k5 : calm irq p5 ≡ true = like_calm irq r.p p5 hp l5 hc in
+    let k6 : calm irq p6 ≡ true = like_calm irq r.p p6 hp l6 hc in
+    let k7 : calm irq p7 ≡ true = like_calm irq r.p p7 hp l7 hc in
+    let f4 : flag_c p4 ≡ false = carry_set p3 false in
+    let f6 : flag_c p6 ≡ false = carry_set p5 false in
+    let r1 : Regs = record r {
+      a = v; p = p1; addr_lo = x; pc = q + 2; t = t + 3; last = x; code = 165;
+    } in
+    let r2 : Regs = record r1 { a = a2; p = p2; pc = q + 3; t = t + 5; last = q + 3; code = 10 } in
+    let r3 : Regs = record r2 { a = a3; p = p3; pc = q + 4; t = t + 7; last = q + 4; code = 10 } in
+    let r4 : Regs = record r3 { p = p4; pc = q + 5; t = t + 9; last = q + 5; code = 24 } in
+    let r5 : Bool → Regs = λ c. record r4 {
+      a = adc_value a3 v c; p = adc_p p4 a3 v c; addr_lo = x; pc = q + 7; t = t + 12; last = x;
+      code = 101;
+    } in
+    let r6 : Regs = record (r5 false) {
+      p = p6; pc = q + 8; t = t + 14; last = q + 8; code = 24;
+    } in
+    let r7 : Bool → Regs = λ c. record r6 {
+      a = adc_value a5 k c; p = adc_p p6 a5 k c; pc = q + 10; t = t + 16; last = q + 9; code = 105;
+    } in
+    let r8 : Regs = record (r7 false) {
+      addr_lo = x; pc = q + 12; t = t + 19; last = x + 65536; changed = true; code = 133;
+    } in
+    let m8 = set m x a7 in
+    let h1 : Went env r m w r1 m w 0 =
+      load_low env 165 10 q t 0 0 x v r m w lda_zp hc (omega hr, omega, omega hpc) b0 b1 hx in
+    let h2 : Went env r1 m w r2 m w 0 =
+      imply env 10 21 q t 2 3 10 r1 m w asl k1 (refl, refl, omega hpc) b2 b3 in
+    let h3 : Went env r2 m w r3 m w 0 =
+      imply env 10 21 q t 3 5 24 r2 m w asl k2 (refl, refl, omega hpc) b3 b4 in
+    let h4 : Went env r3 m w r4 m w 0 =
+      imply env 24 51 q t 4 7 101 r3 m w clc k3 (refl, refl, omega hpc) b4 b5 in
+    let h5 : Went env r4 m w (r5 false) m w 0 =
+      subst (λ c. Went env r4 m w (r5 c) m w 0) f4
+        (load_low env 101 4 q t 5 9 x v r4 m w adc_zp k4 (refl, refl, omega hpc) b5 b6 hx) in
+    let h6 : Went env (r5 false) m w r6 m w 0 =
+      imply env 24 51 q t 7 12 105 (r5 false) m w clc k5 (refl, refl, omega hpc) b7 b8 in
+    let h7 : Went env r6 m w (r7 false) m w 0 =
+      subst (λ c. Went env r6 m w (r7 c) m w 0) f6
+        (load_imm env 105 4 q t 8 14 k r6 m w adc_imm k6 (refl, refl, omega hpc) b8 b9) in
+    let h8 : Went env (r7 false) m w r8 m8 w 0 =
+      store_low env 133 33 q t 10 16 x a7 (r7 false) m w sta_zp k7 (refl, refl, omega hpc) b10 b11
+        refl ha7 in
+    let all : Went env r m w r8 m8 w 0 =
+      then_went env r r1 r8 w m m m8 h1
+      (then_went env r1 r2 r8 w m m m8 h2
+      (then_went env r2 r3 r8 w m m m8 h3
+      (then_went env r3 r4 r8 w m m m8 h4
+      (then_went env r4 (r5 false) r8 w m m m8 h5
+      (then_went env (r5 false) r6 r8 w m m m8 h6
+      (then_went env r6 (r7 false) r8 w m m m8 h7 h8)))))) in
+    let five = v * 5 % 256 in
+    let end = summed r q x five k in
+    let e5 : a5 ≡ five = omega in
+    let e7 : a7 ≡ (five + k) % 256 = omega e5 in
+    let ep : p7 ≡ adc_p r.p five k false =
+      adc_over r.p p6 a5 k false hp l6 ∙ ap (λ a. adc_p r.p a k false) e5 in
+    subst (λ n. Went env r m w end (set m x n) w 0) e7
+      (subst (λ p. Went env r m w (record end { p = p }) m8 w 0) ep
+        (subst (λ a. Went env r m w (record end { a = a; p = p7 }) m8 w 0) e7 all))
+
+-- ---------------------------------------------------------------------------
+-- There and back
+-- ---------------------------------------------------------------------------
+
+-- The return address goes on the stack at `s` and below; `d` is the byte below that.
+-- None of them is in the zero page.
+abbrev Stack : List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Stack m s hi lo d =
+    Byte m (256 + s) hi × Byte m (256 + (s + 255) % 256) lo × Byte m (256 + (s + 254) % 256) d
+
+left_on : (m : List ℕ) (pc s x v d : ℕ)
+    → (pc + 35 < 65536) × (s < 256) × (x < 256)
+    → length m ≡ 2048
+    → Byte m (256 + (s + 254) % 256) d
+    → Stack (fived_ram m pc s x v) s ((pc + 2) / 256) ((pc + 2) % 256) d
+left_on m pc s x v d (hpc, hs, hx) hl hd =
+    let h = 256 + s in
+    let l = 256 + (s + 255) % 256 in
+    let u = 256 + (s + 254) % 256 in
+    let hi = (pc + 2) / 256 in
+    let lo = (pc + 2) % 256 in
+    let n1 = set m h hi in
+    let n2 = set n1 l lo in
+    let g1 : length n1 ≡ 2048 = length-set m h hi ∙ hl in
+    ((omega hpc,
+      at_set_other n2 x h v (λ e. omega (e, hx)) ∙ at_set_other n1 l h lo (λ e. omega (e, hs))
+      ∙ at_set_same m h hi (omega (hs, hl))),
+     (omega,
+      at_set_other n2 x l v (λ e. omega (e, hx)) ∙ at_set_same n1 l lo (omega g1)),
+     (hd.0,
+      at_set_other n2 x u v (λ e. omega (e, hx)) ∙ at_set_other n1 l u lo (λ e. omega (e, hs))
+      ∙ at_set_other m h u hi (λ e. omega (e, hs)) ∙ hd.1))
+
+fived_length : (m : List ℕ) (pc s x v : ℕ)
+    → length m ≡ 2048
+    → length (fived_ram m pc s x v) ≡ 2048
+fived_length m pc s x v hl =
+    let h = 256 + s in
+    let l = 256 + (s + 255) % 256 in
+    let hi = (pc + 2) / 256 in
+    let lo = (pc + 2) % 256 in
+    length-set (set (set m h hi) l lo) x v ∙ length-set (set m h hi) l lo ∙ length-set m h hi ∙ hl
+
+call_round : (env : Env) (q x k v z b d : ℕ) (r : Regs) (w m : List ℕ)
+    → Calls env r.pc q
+    → Routine env q x k z
+    → (32768 ≤ r.pc) × (r.pc + 35 < 65536) × (q + 35 < 65536)
+    → calm env.map.irq r.p ≡ true
+    → (r.p < 256) × (r.s < 256)
+    → length m ≡ 2048
+    → Byte m (256 + r.s) b
+    → Byte m (256 + (r.s + 254) % 256) d
+    → Byte m x v
+    → Went env r m w (fived r (v * 5 % 256) k (r.t + 34))
+        (fived_ram m r.pc r.s x ((v * 5 % 256 + k) % 256)) w 0
+call_round env q x k v z b d r w m (c0, c1, c2, c3, c4, c5) body (h8, hpc, hq) hc (hp, hs) hl
+    hb hd hx =
+    let pc = r.pc in
+    let t = r.t in
+    let s = r.s in
+    let five = v * 5 % 256 in
+    let v1 = (five + k) % 256 in
+    let hx1 : x < 256 = (body.1 m w).0 in
+    let h = 256 + s in
+    let l = 256 + (s + 255) % 256 in
+    let s2 = (s + 254) % 256 in
+    let hi = (pc + 2) / 256 in
+    let lo = (pc + 2) % 256 in
+    let n1 = set m h hi in
+    let n2 = set n1 l lo in
+    let n3 = set n2 x v1 in
+    let hx2 : Byte n2 x v =
+      (hx.0, at_set_other n1 l x lo (λ e. omega (e, hx1)) ∙ at_set_other m h x hi (λ e. omega (e, hx1))
+             ∙ hx.1) in
+    let (on_h, on_l, on_u) = left_on m pc s x v1 d (hpc, hs, hx1) hl hd in
+    let el : 256 + (s2 + 1) % 256 ≡ l = omega hs in
+    let eh : 256 + (s2 + 2) % 256 ≡ h = omega hs in
+    let es : (s2 + 2) % 256 ≡ s = omega hs in
+    let r1 : Regs = record r {
+      addr_lo = q % 256; pc = q; s = s2; t = t + 6; last = pc + 2; code = 32;
+    } in
+    let r2 = summed r1 q x five k in
+    let l2 : Like 60 r.p r2.p = like_adc r.p r.p five k false (like_here 60 r.p hp) in
+    let k2 : calm env.map.irq r2.p ≡ true = like_calm env.map.irq r.p r2.p hp l2 hc in
+    let r3 : ℕ → Regs = λ i. record r2 {
+      addr_lo = lo; pc = pc + 2 + 1; s = i; t = t + 6 + 25; last = pc + 2; code = 96;
+    } in
+    let r4 : Regs = record (r3 s) {
+      addr_lo = pc % 256; pc = pc; t = t + 34; last = pc + 5; code = 76;
+    } in
+    let a1 : Went env r m w r1 n2 w 0 =
+      call_to env 32 72 pc t 0 0 q b r m w jsr hc (omega, omega, omega hpc)
+        (omega hq, omega h8, hs) c0 c1 c2 hb in
+    let a2 : Went env r1 n2 w r2 n3 w 0 =
+      sum_round env q x k v z r1 w n2 body refl hq hc hp hx2 in
+    let a3 : Went env r2 n3 w (r3 s) n3 w 0 =
+      subst (λ i. Went env r2 n3 w (r3 i) n3 w 0) es
+        (return_to env 96 73 q (t + 6) 12 19 (pc + 2) z d lo hi (q / 256) r2 n3 w rts k2
+          (refl, refl, omega hq) (omega, omega hpc, omega) body.12 body.13 on_u
+          (subst (λ i. Byte n3 i lo) (sym el) on_l) (subst (λ i. Byte n3 i hi) (sym eh) on_h)
+          (c2 n3 w)) in
+    let a4 : Went env (r3 s) n3 w r4 n3 w 0 =
+      jump_back env 76 71 pc t 3 31 (r3 s) n3 w jmp_abs k2 (omega, omega, omega hpc) c3 c4 c5 in
+    then_went env r r1 r4 w m n2 n3 a1
+      (then_went env r1 r2 r4 w n2 n3 n3 a2 (then_went env r2 (r3 s) r4 w n3 n3 n3 a3 a4))
+
+-- ---------------------------------------------------------------------------
+-- One more round
+-- ---------------------------------------------------------------------------
+
+like_fived : (r : Regs) (five k t : ℕ) → r.p < 256 → Like 60 r.p (fived r five k t).p
+like_fived r five k t h = like_adc r.p r.p five k false (like_here 60 r.p h)
+
+pub calm_fived : (irq : Bool) (r : Regs) (five k t : ℕ)
+    → r.p < 256
+    → calm irq r.p ≡ true
+    → calm irq (fived r five k t).p ≡ true
+calm_fived irq r five k t h =
+    like_calm irq r.p (fived r five k t).p h (like_fived r five k t h)
+
+fived_twice : (r : Regs) (five k t five1 t1 : ℕ)
+    → r.p < 256
+    → fived (fived r five k t) five1 k t1 ≡ fived r five1 k t1
+fived_twice r five k t five1 t1 h =
+    ap (λ p. record (fived r five1 k t1) { p = p })
+        (adc_over r.p (fived r five k t).p five1 k false h (like_fived r five k t h))
+
+fived_ram_twice : (m : List ℕ) (pc s x v v1 : ℕ)
+    → s < 256 → x < 256
+    → fived_ram (fived_ram m pc s x v) pc s x v1 ≡ fived_ram m pc s x v1
+fived_ram_twice m pc s x v v1 hs hx =
+    let hi = (pc + 2) / 256 in
+    let lo = (pc + 2) % 256 in
+    ram_twice m (256 + (s + 255) % 256) x (256 + s) lo v hi lo v1 hi (λ e. omega (e, hx))
+        (λ e. omega (e, hs)) (λ e. omega (e, hx))
+
+call_on : (env : Env) (q x k z five v t : ℕ) (r0 : Regs) (m0 w : List ℕ)
+    → Calls env r0.pc q
+    → Routine env q x k z
+    → (32768 ≤ r0.pc) × (r0.pc + 35 < 65536) × (q + 35 < 65536)
+    → calm env.map.irq r0.p ≡ true
+    → (r0.p < 256) × (r0.s < 256)
+    → length m0 ≡ 2048
+    → ((i u : ℕ) → get_elem? m0 i ≡ some u → u < 256)
+    → v < 256
+    → ((t ≡ r0.t) × (get_elem? m0 x ≡ some v))
+      ⊎ ((r0.t < t) × (v ≡ (five + k) % 256)
+        × ((wram : List ℕ)
+          → Went env r0 m0 wram (fived r0 five k t) (fived_ram m0 r0.pc r0.s x v) wram 0))
+    → Went env r0 m0 w (fived r0 (v * 5 % 256) k (t + 34))
+        (fived_ram m0 r0.pc r0.s x ((v * 5 % 256 + k) % 256)) w 0
+call_on env q x k z five v t r0 m0 w calls body hq hc hp hl hi hv (inl (e, hx)) =
+    let h = 256 + r0.s in
+    let u = 256 + (r0.s + 254) % 256 in
+    let (b, hb) = at_index m0 h (omega (hp.1, hl)) in
+    let (d, hd) = at_index m0 u (omega hl) in
+    subst (λ i. Went env r0 m0 w (fived r0 (v * 5 % 256) k (i + 34))
+            (fived_ram m0 r0.pc r0.s x ((v * 5 % 256 + k) % 256)) w 0) (sym e)
+        (call_round env q x k v z b d r0 w m0 calls body hq hc hp hl (hi h b hb, hb) (hi u d hd, hd)
+          (hv, hx))
+call_on env q x k z five v t r0 m0 w calls body hq hc hp hl hi hv (inr (_, _, went)) =
+    let pc = r0.pc in
+    let s = r0.s in
+    let hx1 : x < 256 = (body.1 m0 w).0 in
+    let u = 256 + (s + 254) % 256 in
+    let (d, hd) = at_index m0 u (omega hl) in
+    let r1 = fived r0 five k t in
+    let m1 = fived_ram m0 pc s x v in
+    let five1 = v * 5 % 256 in
+    let v1 = (five1 + k) % 256 in
+    let (on_h, _, on_u) = left_on m0 pc s x v d (hq.1, hp.1, hx1) hl (hi u d hd, hd) in
+    let below = set (set m0 (256 + s) ((pc + 2) / 256)) (256 + (s + 255) % 256) ((pc + 2) % 256) in
+    let hbelow : length below ≡ 2048 =
+      length-set (set m0 (256 + s) ((pc + 2) / 256)) (256 + (s + 255) % 256) ((pc + 2) % 256)
+      ∙ length-set m0 (256 + s) ((pc + 2) / 256) ∙ hl in
+    let both = then_went env r0 r1 (fived r1 five1 k (t + 34)) w m0 m1 (fived_ram m1 pc s x v1)
+      (went w)
+      (call_round env q x k v z ((pc + 2) / 256) d r1 w m1 calls body hq
+        (calm_fived env.map.irq r0 five k t hp.0 hc) ((like_fived r0 five k t hp.0).0, hp.1)
+        (fived_length m0 pc s x v hl) on_h on_u
+        (hv, at_set_same below x v (omega (hx1, hbelow)))) in
+    subst (λ i. Went env r0 m0 w i (fived_ram m0 pc s x v1) w 0)
+        (fived_twice r0 five k t five1 (t + 34) hp.0)
+      (subst (λ n. Went env r0 m0 w (fived r1 five1 k (t + 34)) n w 0)
+        (fived_ram_twice m0 pc s x v v1 hp.1 hx1) both)
+
+pub calls_on : (env : Env) (stop at to x k five v t q : ℕ) (r0 : Regs) (m0 : List ℕ)
+    → ((i v : ℕ) → get_elem? env.prg i ≡ some v → v < 256)
+    → Lies env r0.pc at
+    → Lies env q to
+    → Jumps env.prg at r0.pc q
+    → Fives env.prg to x k
+    → (x < 256) × (k < 256)
+    → calm env.map.irq r0.p ≡ true
+    → (r0.p < 256) × (r0.s < 256)
+    → length m0 ≡ 2048
+    → ((i u : ℕ) → get_elem? m0 i ≡ some u → u < 256)
+    → 34 ≤ stop
+    → t ≤ stop - 34
+    → Calling env stop r0 m0 x k five v t
+    → Calling env stop r0 m0 x k (v * 5 % 256) ((v * 5 % 256 + k) % 256) (t + 34)
+calls_on env stop at to x k five v t q r0 m0 hprg here there jumps fives hb hc hp hl hi h34 ht
+    (hv, _, h0, _, way) =
+    let body = routine env q to x k there hprg hb fives in
+    (omega, omega, omega h0, omega (h34, ht),
+     inr (omega h0, refl,
+       λ w. call_on env q x k body.0 five v t r0 m0 w (calling env r0.pc at q here there.1 jumps)
+         body.1 (here.0, omega (here.1, here.2), omega (there.1, there.2)) hc hp hl hi hv way))
