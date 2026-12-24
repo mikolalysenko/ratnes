@@ -14,7 +14,7 @@
 -- - https://www.nesdev.org/wiki/Open_bus_behavior
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
-from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, ltb-eq-false_iff
 from native.List use get_elem?, length, set
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List
@@ -27,6 +27,7 @@ from Rattle.cpu.specs.CycleStep use
     PhExec, PhFetch, PhJammed, is_official_exec, is_official_opcode
 from Rattle.cpu.specs.LiveFacts use abs_cpu, ph_of_cpu
 from Rattle.cpu.specs.Ops use flag_bit
+from Rattle.cpu.specs.Unofficial use jam_step
 
 -- ---------------------------------------------------------------------------
 -- Plain memory
@@ -48,7 +49,7 @@ paged pages i addr = elim (get_elem? pages i) [
 ]
 
 -- What a read of plain memory gives: work RAM and its mirrors, cartridge RAM
--- and program ROM. Nothing for any other address.
+-- and program ROM below `top`. Nothing for any other address.
 unfoldable pub plain : Env → List ℕ → List ℕ → ℕ → Option ℕ
 plain env ram wram addr =
     cond (ltb addr 8192) (get_elem? ram (addr % 2048))
@@ -58,7 +59,7 @@ plain env ram wram addr =
           | some at ↦ get_elem? wram at
           | none ↦ none
         ])
-    (cond (ltb addr 65536)
+    (cond (ltb addr 65536 && ltb addr env.map.top)
         (elim (paged env.map.prg ((addr / 4096) % 8) addr) [
           | some at ↦ get_elem? env.prg at
           | none ↦ none
@@ -371,3 +372,68 @@ steps_each env nmi t m n w z hm h =
     let (y1, h1) = steps_prefix env nmi t (suc m) n w z (omega hm) h in
     let (y, h0, hs) = step_of env nmi (t + m) (steps env nmi t m w) y1 h1 in
     (y, y1, h0, hs, h1)
+
+-- ---------------------------------------------------------------------------
+-- A halted processor
+-- ---------------------------------------------------------------------------
+
+-- What `Cpu::clock` makes of a processor that a JAM has stopped, with no reset and
+-- RDY high. It takes no notice of the byte that it is given.
+-- https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+abbrev pub jammed : Cpu → Bool → Bool → Cpu
+jammed c nmi irq = record c {
+  seq = record c.seq { step = jam_step c.seq.step };
+  nmi_pending = cond (nmi && not c.nmi_prev) true c.nmi_pending;
+  nmi_prev = nmi;
+  irq_line = irq;
+  reset_prev = false;
+}
+
+-- `n` such cycles with the lines as they are.
+abbrev pub jammed_for : ℕ → Cpu → Bool → Bool → Cpu
+jammed_for zero c nmi irq = c
+jammed_for (suc n) c nmi irq = jammed (jammed_for n c nmi irq) nmi irq
+
+-- The JAM's sequence is over: `halted` in `block.rt`.
+abbrev pub Halted : Cpu → Type 0
+Halted c = (c.phase ≡ Jammed) × (5 ≤ c.seq.step)
+
+stays : (step : ℕ) → 5 ≤ step → jam_step step ≡ step
+stays step h = ap (λ b. cond b (suc step) step) ((ltb-eq-false_iff step 5).1 h)
+
+pub halted_stays : (c : Cpu) (nmi irq : Bool) → Halted c → Halted (jammed c nmi irq)
+halted_stays c nmi irq (hp, hs) = (hp, omega (stays c.seq.step hs, hs))
+
+-- A halted processor reads 0xFFFF in every cycle.
+pub halted_pins : (c : Cpu) → Halted c
+    → cpu_pins_fn c ≡ record { addr = 65535; «data» = 0; write = false }
+halted_pins c (hp, hs) =
+    let one : eqb c.seq.step 1 ≡ false = grind_qf only hs in
+    let three : eqb c.seq.step 3 ≡ false = grind_qf only hs in
+    let four : eqb c.seq.step 4 ≡ false = grind_qf only hs in
+    ap (λ (p : Phase). cpu_pins_fn (record c { phase = p })) hp
+    ∙ grind_qf only (one, three, four)
+
+-- The second cycle changes nothing.
+halted_again : (c : Cpu) (nmi irq : Bool) → Halted c
+    → jammed (jammed c nmi irq) nmi irq ≡ jammed c nmi irq
+halted_again c true irq (hp, hs) =
+    ap (λ (s : ℕ). record (jammed c true irq) { seq = record c.seq { step = s } })
+        (stays (jam_step c.seq.step) (omega (stays c.seq.step hs, hs)))
+halted_again c false irq (hp, hs) =
+    ap (λ (s : ℕ). record (jammed c false irq) { seq = record c.seq { step = s } })
+        (stays (jam_step c.seq.step) (omega (stays c.seq.step hs, hs)))
+
+halted_for : (n : ℕ) (c : Cpu) (nmi irq : Bool) → Halted c
+    → jammed_for (suc n) c nmi irq ≡ jammed c nmi irq
+halted_for zero c nmi irq h = refl
+halted_for (suc n) c nmi irq h =
+    ap (λ (x : Cpu). jammed x nmi irq) (halted_for n c nmi irq h) ∙ halted_again c nmi irq h
+
+-- So any number of cycles from one on is as good as any other.
+pub halted_same : (n k : ℕ) (c : Cpu) (nmi irq : Bool) → Halted c → 1 ≤ n → 1 ≤ k
+    → jammed_for n c nmi irq ≡ jammed_for k c nmi irq
+halted_same zero _ _ _ _ _ bad _ = absurd (omega bad)
+halted_same (suc n) zero _ _ _ _ _ bad = absurd (omega bad)
+halted_same (suc n) (suc k) c nmi irq h _ _ =
+    halted_for n c nmi irq h ∙ sym (halted_for k c nmi irq h)
