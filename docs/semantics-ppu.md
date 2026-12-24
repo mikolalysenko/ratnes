@@ -25,6 +25,8 @@ no `BUILD.bazel` changes were needed.
 | `crates/ppu/specs/Theorems.antt` | `step_pos`, `PpuOp`/`apply_op_ppu`, and the 20+ theorem groups proved in `crates/ppu/proofs/Theorems.antt` | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing), [PPU registers](https://www.nesdev.org/wiki/PPU_registers), [NMI](https://www.nesdev.org/wiki/NMI) |
 | `crates/ppu/specs/Codec.antt`, `StateCodec.antt` | Primitive little-endian byte codecs and full/key savestate codec specs (`encode_ppu`, `encode_key`, `decode_ppu`, `decode_key_into`, `PpuValid`, `PpuKeyValid`, `KeyEq`) | [savestate-format.md](savestate-format.md) |
 | `crates/ppu/specs/Facts.antt`, `Range.antt` | Exported PPU proof terms and beam/range helpers consumed by `crates/nes` and `crates/lift` | — |
+| `crates/ppu/specs/Stretches.antt`, `Many.antt`, `Dark.antt`, `Decay.antt` | What `many.rt` promises: many dots without a fetch as one step | [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering) |
+| `crates/ppu/specs/Whole.antt`, `Lines.antt`, `Unseen.antt`, `Ends.antt`, `Jump.antt` and the units below them | Lines with rendering on in closed form; see [Lines at once](#lines-at-once) | [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering), [PPU sprite evaluation](https://www.nesdev.org/wiki/PPU_sprite_evaluation) |
 | `crates/ppu/specs/Lib.antt` | Root module re-exporting all submodules and definitions | — |
 
 Cartridge nametable/CHR reads and writes reuse `Rattle.cart.specs.Cart` directly
@@ -99,6 +101,27 @@ vertical blank lines `291..=310`, 1 pre-render line `311`; issue #27,
 already quantify through `(region_timing r).vblank_start_line`, so moving Dendy to `291`
 required no theorem-statement change (`DendyPreRenderToVbl` evaluates to `291 * 341 + 341 =
 99,572` dots). Pinned by `tests/test_ppu_regions.py` and `tests/test_region_timing.py`.
+
+## Lines at once
+
+`Ppu::tick` stays the reference. These theorems say what many ticks amount to, so that a faster way can
+be proved equal to them.
+
+- [crates/ppu/src/many.rt](../crates/ppu/src/many.rt) takes many dots in one step while the chip fetches
+  nothing: in the vertical blank (`blank`) and with rendering off (`dark`), and `decay` ages the I/O
+  latch by any number of dots. Their contracts are in
+  [`Stretches`](../crates/ppu/specs/Stretches.antt).
+- [`Whole`](../crates/ppu/specs/Whole.antt) has a whole line of the picture with rendering on: every
+  byte is read from the cartridge as it stands at dot 1, and the pixels, the sprites and the registers
+  follow from those (`whole_line`). [`Lines`](../crates/ppu/specs/Lines.antt) has the same for a part of
+  a line, and [`Unseen`](../crates/ppu/specs/Unseen.antt) for the pre-render line. They ask for fewer
+  than eight sprites on the next line, and for a cartridge whose answers the chip's own fetches leave as
+  they are (`PlainPicture`). [`Carts`](../crates/ppu/specs/Carts.antt) shows that for 23 boards that
+  ignore the chip's bus, the MMC1 and the MMC3.
+- [`Forget`](../crates/ppu/specs/Forget.antt) and [`Jump`](../crates/ppu/specs/Jump.antt) say what
+  remains of lines that nobody looks at, and [`Board`](../crates/ppu/specs/Board.antt) what a board that
+  watches the address lines has seen of them. [`Screen`](../crates/ppu/specs/Screen.antt) is for a caller
+  who leaves out the pixels.
 
 ## Theorems stated in `specs/Theorems.antt` and proved in `proofs/Theorems.antt`
 

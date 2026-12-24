@@ -235,9 +235,11 @@ CPU cycles. `Cart::cpu_clock` stays the reference, and nothing in the emulator c
   `cart_clocks`, and [`ManyAccess`](../crates/cart/specs/ManyAccess.antt) and
   [`ManyApart`](../crates/cart/specs/ManyApart.antt) which accesses may come between them.
 
-The sound chips of the VRC6, the Sunsoft 5B, the Namco 163 and the MMC5 have closed forms too
-([crates/cart/src/many_sound.rt](../crates/cart/src/many_sound.rt)). The VRC7's still takes its
-clocks one by one.
+The sound chips have closed forms too: the VRC6, the Sunsoft 5B, the Namco 163 and the MMC5 in
+[crates/cart/src/many_sound.rt](../crates/cart/src/many_sound.rt), and the VRC7 in
+[crates/cart/src/many_opll.rt](../crates/cart/src/many_opll.rt). That one takes its samples channel by
+channel, as only the slow counters are common to all six
+([`ManyVrc7`](../crates/cart/specs/ManyVrc7.antt)).
 
 ## Savestate codec (`crates/cart/src/state.rt`, GitHub issue #11)
 
