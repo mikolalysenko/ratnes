@@ -12,10 +12,12 @@ With --race, EXE is tools/racecheck: `quick` and `slow` time the two ways to run
 `compare` checks that they leave the same state and the same picture after every frame. With the
 picture asked for, whole lines are not run at once, so `compare-state` has to check those.
 
-With --calibrate and --race, a short run of the slow way on the first game goes before and
-after each measurement, and the figures are scaled to a machine on which that run reaches
-CALIBRATION times the console's speed: what it reaches on the idle builder. Other work on the
-same cores then changes the figures little.
+With --yardstick COPY and --race, COPY is an executable of racecheck that stays the same while
+EXE changes. It runs the same game fast before and after each measurement, the figures are
+scaled to a machine on which that run reaches YARDSTICK times the console's speed, and the
+median of the repeats counts. On a busy machine this is far steadier than any time, because
+whatever slows the one slows the other. YARDSTICK is what the copy made at the commit that
+introduced it reaches on the idle builder; another copy needs another figure.
 
 The games are not part of the repository: RATNES_GAMES names the folder that has nes-zips/.
 """
@@ -33,7 +35,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 NTSC = 39375000 / 655171
 PAL = 50.0070
-CALIBRATION = 3.4
+YARDSTICK = 115.2
+YARDSTICK_GAME = "Rad Racer II (USA)"
 
 
 def games(filter_text, listing="games.txt"):
@@ -71,17 +74,31 @@ def counting():
     return time.thread_time() - before
 
 
-class Calibration:
+class Yardstick:
     """How fast the machine is right now, from a run whose speed never changes."""
 
     def __init__(self, exe, folder, temp):
-        rom = Path(temp) / "calibration.nes"
-        rom.write_bytes(image(folder / (next(games("")) + ".zip")))
-        self.command = [exe, "slow", str(rom), "40", "0"]
+        rom = Path(temp) / "yardstick.nes"
+        rom.write_bytes(image(folder / (YARDSTICK_GAME + ".zip")))
+        self.command = [exe, "quick", str(rom), "900", "5"]
 
     def factor(self):
         spent, _ = cpu_seconds(self.command)
-        return CALIBRATION * spent * NTSC / 40
+        return YARDSTICK * spent * NTSC / 900
+
+
+def scaled(command, repeat, yardstick):
+    """The median time of a command on an idle machine, and its last result."""
+    times = []
+    before = yardstick.factor()
+    for _ in range(repeat):
+        spent, done = cpu_seconds(command)
+        if done.returncode != 0:
+            return None, done
+        after = yardstick.factor()
+        times.append(spent * 2 / (before + after))
+        before = after
+    return statistics.median(times), done
 
 
 def image(archive):
@@ -111,13 +128,13 @@ def main():
     parser.add_argument("--extra", default="", help="more arguments for `run`")
     parser.add_argument("--race", default="", help="run tools/racecheck this way")
     parser.add_argument("--seed", default="0", help="buttons to press with --race, 0 for none")
-    parser.add_argument("--calibrate", action="store_true", help="scale to an idle builder")
+    parser.add_argument("--yardstick", default="", help="scale to an idle builder by this copy of racecheck")
     args = parser.parse_args()
     folder = Path(os.environ.get("RATNES_GAMES", "/games")) / "nes-zips"
     rows = []
     with tempfile.TemporaryDirectory() as temp:
         pin()
-        calibration = Calibration(args.exe, folder, temp) if args.calibrate and args.race else None
+        yardstick = Yardstick(args.yardstick, folder, temp) if args.yardstick else None
         for name in games(args.filter, args.list):
             if not (folder / (name + ".zip")).exists():
                 name = title(name)
@@ -129,18 +146,18 @@ def main():
             if args.race:
                 command = [args.exe, args.race, str(rom), str(args.frames), args.seed]
             best = None
-            for _ in range(args.repeat):
+            if yardstick:
+                best, done = scaled(command, args.repeat, yardstick)
+            for _ in range(0 if yardstick else args.repeat):
                 if best is not None and args.enough and args.frames / best / NTSC >= args.enough:
                     break
-                before = calibration.factor() if calibration else 1.0
                 spent, done = cpu_seconds(command)
-                after = calibration.factor() if calibration else 1.0
                 if done.returncode != 0:
-                    print(f"{'-':>8}  {name}: exit {done.returncode}: {(done.stderr + done.stdout).decode().strip()}")
+                    best = None
                     break
-                spent = spent * 2 / (before + after)
                 best = spent if best is None else min(best, spent)
             if best is None:
+                print(f"{'-':>8}  {name}: exit {done.returncode}: {(done.stderr + done.stdout).decode().strip()}")
                 continue
             rate = PAL if "(Europe)" in name else NTSC
             times = args.frames / best / rate

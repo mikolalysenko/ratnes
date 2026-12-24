@@ -2,7 +2,7 @@
 
     python3 -B tools/bench/sweep.py EXE [--frames N] [--below X] [--repeat N] [--seed S]
 
-Every game runs until it is X times as fast as real time, 30 times at most, and its best run
+Every game runs until it is X times as fast as real time, N times at most, and its best run
 counts.
 """
 import argparse
@@ -17,7 +17,7 @@ import speed
 UNLICENSED = ("(Unl)", "(Pirate)", "(Hack)", "(Proto", "(Beta", "(Demo", "(Sample", "(Test", "(Program", "[b", "[BIOS]", "(Aftermarket")
 
 
-def timed(command, frames, name, repeat, enough):
+def timed(command, frames, name, repeat, enough, yardstick):
     """The best of up to `repeat` runs, in times real time: on a busy machine the best of many
     short runs is steady, and it was reached."""
     best, words = 0, ""
@@ -29,8 +29,11 @@ def timed(command, frames, name, repeat, enough):
         if times > best:
             best, words = times, done.stdout.decode().strip()
         if best >= enough:
-            break
-    return best, words
+            return best, words
+    if yardstick is None:
+        return best, words
+    spent, _ = speed.scaled(command, 9, yardstick)
+    return frames / spent / (speed.PAL if "(Europe)" in name else speed.NTSC), words
 
 
 def main():
@@ -38,7 +41,8 @@ def main():
     parser.add_argument("exe")
     parser.add_argument("--frames", type=int, default=900)
     parser.add_argument("--below", type=float, default=100.0, help="run a game again while it is slower")
-    parser.add_argument("--repeat", type=int, default=30)
+    parser.add_argument("--repeat", type=int, default=10)
+    parser.add_argument("--yardstick", default="", help="as with speed.py, for the games that stay below X")
     parser.add_argument("--seed", default="5")
     args = parser.parse_args()
     folder = Path(os.environ.get("RATNES_GAMES", "/games")) / "nes-zips"
@@ -46,6 +50,7 @@ def main():
     speeds, failed = {}, 0
     with tempfile.TemporaryDirectory() as temp:
         speed.pin()
+        yardstick = speed.Yardstick(args.yardstick, folder, temp) if args.yardstick else None
         rom = Path(temp) / "game.nes"
         for archive in archives:
             try:
@@ -55,7 +60,7 @@ def main():
                 continue
             rom.write_bytes(data)
             command = [args.exe, "quick", str(rom), str(args.frames), args.seed]
-            times, words = timed(command, args.frames, archive.stem, args.repeat, args.below)
+            times, words = timed(command, args.frames, archive.stem, args.repeat, args.below, yardstick)
             if times is None:
                 failed += 1
                 print(f"       -  {archive.stem}: {words}", flush=True)
