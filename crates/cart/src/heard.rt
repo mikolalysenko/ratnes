@@ -1,0 +1,123 @@
+//! What the cartridge's sound chip puts out over many cycles, each sound with how long it was held.
+//!
+//! `specs/Heard.antt` has what a list of such runs says about each single cycle.
+#![dialect(Rust)]
+
+ghost { from native.List use get_or, replicate };
+
+use crate::board::sound::{chip_byte, set_chip_byte, Sound, SoundChip};
+use crate::board::vrc7_sound::{vrc7_amplified, CYCLES};
+use crate::late::is_vrc7;
+use crate::many;
+use crate::many_opll;
+use crate::Cart;
+
+/// A sound that the chip put out in as many cycles in a row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HeldSound {
+    pub sound: Sound,
+    pub cycles: u32,
+}
+
+fn number(chip: SoundChip) -> u8
+    ensures sem { result ≡ specs.chip_number chip }
+{
+    match chip {
+        SoundChip::Silent => 0,
+        SoundChip::N163 => 1,
+        SoundChip::Vrc6 => 2,
+        SoundChip::Sunsoft5b => 3,
+        SoundChip::Mmc5 => 4,
+        SoundChip::Vrc7 => 5,
+        SoundChip::Fds => 6,
+    }
+}
+
+/// `a == b`.
+fn same(a: Sound, b: Sound) -> bool
+    ensures sem { result ≡ specs.same_sound a b }
+{
+    a.level == b.level && a.second == b.second && a.third == b.third && number(a.chip) == number(b.chip)
+}
+
+/// Another `cycles` with this sound.
+pub fn add(out: &mut Vec<HeldSound>, sound: Sound, cycles: u32)
+    requires { cycles ≤ 0x8000_0000 }
+    ensures { specs.expand out.new ≡ specs.expand out.old ++ replicate cycles sound }
+{
+    let runs = out.len();
+    if runs > 0 {
+        let mut last = out[runs - 1];
+        if same(last.sound, sound) && last.cycles < 0x8000_0000 {
+            last.cycles += cycles;
+            out[runs - 1] = last;
+            return;
+        }
+    }
+    out.push(HeldSound { sound, cycles });
+}
+
+// ---- The VRC7 ----
+
+/// Samples that are worked out together.
+const TOGETHER: u32 = 64;
+
+/// Whether the cartridge has that chip, in its ordinary state.
+pub fn opll(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.cart_opll cart.now }
+{
+    is_vrc7(cart) && many_opll::plain(&cart.vram)
+}
+
+/// What its channels are heard as when they put out `sum` together.
+fn told(sum: u16) -> Sound
+    ensures sem { result ≡ specs.vrc7_told sum }
+{
+    Sound { chip: SoundChip::Vrc7, level: vrc7_amplified(sum as usize), second: 0, third: 0 }
+}
+
+/// The first `count` samples, each for 36 cycles, but the last for the one cycle that it has had. Gives the sound
+/// of that one.
+fn tell(sums: &[u16; 64], count: usize, out: &mut Vec<HeldSound>) -> Sound
+    requires some { 0 < count }
+    requires room { count ≤ 64 }
+    ensures last { result ≡ specs.vrc7_told (get_or sums.now (count - 1) 0) }
+    ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.stretch_told sums.now count }
+{
+    let mut i: usize = 0;
+    while i + 1 < count {
+        add(out, told(sums[i]), 36);
+        i += 1;
+    }
+    let last = told(sums[i]);
+    add(out, last, 1);
+    last
+}
+
+/// `many::sound` for that chip, which also tells `Cart::sound` after each of the cycles. It has a sample for every
+/// 36th. https://www.nesdev.org/wiki/VRC7_audio
+pub fn samples(cart: &mut Cart, cycles: u32, out: &mut Vec<HeldSound>)
+    requires ordinary { specs.cart_opll cart.old ≡ true }
+    ensures sem { cart.new ≡ specs.cart_sounded cycles cart.old }
+    ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.sounds_each cycles cart.old }
+{
+    let mut sound = cart.sound();
+    let mut left = cycles;
+    while left > 0 {
+        let wait = 35 - chip_byte(&cart.vram, CYCLES) as u32;
+        if left <= wait {
+            many::sound(cart, left);
+            add(out, sound, left);
+            return;
+        }
+        let due = 1 + (left - wait - 1) / 36;
+        let count = if due < TOGETHER { due } else { TOGETHER };
+        set_chip_byte(&mut cart.vram, CYCLES, 0);
+        let sums = many_opll::heard(&mut cart.vram, count as usize);
+        if wait > 0 {
+            add(out, sound, wait);
+        }
+        sound = tell(&sums, count as usize, out);
+        left -= wait + 1 + 36 * (count - 1);
+    }
+}
