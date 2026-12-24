@@ -96,10 +96,9 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         calibration = Calibration(args.exe, folder, temp) if args.calibrate and args.race else None
         for name in games(args.filter, args.list):
+            if not (folder / (name + ".zip")).exists():
+                name = title(name)
             archive = folder / (name + ".zip")
-            if not archive.exists():
-                print(f"{'-':>8}  {name}: no such file")
-                continue
             rom = Path(temp) / "game.nes"
             rom.write_bytes(image(archive))
             command = [args.exe, "run", str(rom), "--frames", str(args.frames)]

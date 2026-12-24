@@ -6,6 +6,7 @@ use cpu::{Lines, Pins};
 use nes::{access_at, clock, is_ppu_status_read, lines_moment};
 use nes::{Input, Nes, Output, Wires};
 use nes::dma::BusOwner;
+use ppu::many;
 use crate::beam;
 use crate::clocks::Clocks;
 use crate::pages::Pages;
@@ -49,6 +50,51 @@ pub fn cycle(nes: &mut Nes, pages: &mut Pages, draw: bool, input: Input, out: &m
         _ => false,
     };
     nes.cpu.clock(data, Lines { irq, nmi, rdy: ready, reset: false });
+}
+
+/// The cycle of an access that the picture chip has caught up with to the
+/// very dot, where nothing else can happen: the dots after it are left for
+/// later. `odd` is whether the cycle is a get cycle. `rest` asks for the
+/// cycle's other dots as well.
+pub fn reached(nes: &mut Nes, pages: &mut Pages, draw: bool, pins: Pins, at: u64, input: Input, odd: bool, rest: bool, out: &mut Output) {
+    let timing = clock::timing(nes.region);
+    let status_read = is_ppu_status_read(nes.region, BusOwner::Cpu, pins.write, pins.addr);
+    let lines = Wires { ports: [0, 0], ppu: 0, irq: false };
+    let keeps = pins.write && rules::keeps_program(&nes.cart, pins.addr, pins.data);
+    let mut data = nes.perform_bus_access(BusOwner::Cpu, pins.addr, pins.data, input, lines);
+    if pins.write && (pins.addr >= 0x4020 || pages.watched) {
+        pages.refresh_after(&nes.cart, keeps);
+    }
+    if at < timing.lines_at {
+        let again = nes.takes_again(timing, BusOwner::Cpu, pins.write, pins.addr);
+        run_ppu(nes, pages, draw, timing.lines_at, out);
+        data = nes.settle_read(BusOwner::Cpu, data, 0, status_read, again);
+    }
+    let nmi = nes.ppu.nmi();
+    let irq = nes.apu.irq() || nes.cart.irq();
+    if rest && !many::settled(&nes.ppu) {
+        run_ppu(nes, pages, draw, timing.cpu_div, out);
+    }
+    nes.counters.master = nes.counters.master.wrapping_add(timing.cpu_div);
+    nes.counters.cycles = nes.counters.cycles.wrapping_add(1);
+    nes.ports.tick(odd, input.pads);
+    cart::timing::apart(&mut nes.cart, 1);
+    nes.cpu.clock(data, Lines { irq, nmi, rdy: true, reset: false });
+}
+
+/// The cycle of a write to the picture chip that waits (`scroll`).
+pub fn unseen(nes: &mut Nes, pins: Pins, input: Input, odd: bool) {
+    nes.ports.finish_bus(0, input.pads);
+    nes.bus = pins.data;
+    nes.internal_bus = pins.data;
+    nes.dma.record_bus(pins.addr, true);
+    let nmi = nes.ppu.nmi();
+    let irq = nes.apu.irq() || nes.cart.irq();
+    nes.counters.master = nes.counters.master.wrapping_add(clock::timing(nes.region).cpu_div);
+    nes.counters.cycles = nes.counters.cycles.wrapping_add(1);
+    nes.ports.tick(odd, input.pads);
+    cart::timing::apart(&mut nes.cart, 1);
+    nes.cpu.clock(pins.data, Lines { irq, nmi, rdy: true, reset: false });
 }
 
 /// `Nes::cycle` without the picture chip, for an access that has nothing to
