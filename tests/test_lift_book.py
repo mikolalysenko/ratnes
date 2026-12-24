@@ -295,7 +295,7 @@ def moves_contract():
 
     def row(name, pc, cells, same=(), **more):
         return Row(name, pc, 5, {LEFT: exact(0), DONE: exact(0)}, wait=next(waits),
-                   ones=[(c, FROM_1_TO_3) for c in cells], twos=[(*f, SAME) for f in same], **more)
+                   ones=[(c, FROM_1_TO_3) for c in sorted(cells)], twos=[(*f, SAME) for f in same], **more)
 
     rows = [
         row("load", 0x8060, [MOVED]),
@@ -310,6 +310,11 @@ def moves_contract():
     end = row("exit", 0x8071, [MOVED], [(MOVED, KEPT)])
     entry = Row(**{**vars(rows[0]), "name": "entry"})
     return Contract(entry, [MOVED, KEPT], [end], rows)
+
+
+def say(row, cell, allowed):
+    """One more fact of the row, at its place in the order of the cells."""
+    row.ones = sorted([*row.ones, (cell, allowed)], key=lambda u: u[0])
 
 
 def make_book(frames=3, per=1):
@@ -549,7 +554,7 @@ class CopyTests(BookCase):
         ):
             with self.subTest(claims=claims, cell=hex(cell)):
                 self.book.contracts[2] = moves_contract()
-                self.book.contracts[2].row(claims).ones.append((cell, FROM_1_TO_3))
+                say(self.book.contracts[2].row(claims), cell, FROM_1_TO_3)
                 self.refuses_row(2, name, 4)
 
     def test_fact_has_to_hold_before(self):
@@ -565,7 +570,7 @@ class CopyTests(BookCase):
                                    ("index", KEPT, "store"), ("to a", CELL_Y, "reload")):
             with self.subTest(claims=claims):
                 self.book.contracts[2] = moves_contract()
-                self.book.contracts[2].row(claims).ones.append((cell, ONE_OR_TWO))
+                say(self.book.contracts[2].row(claims), cell, ONE_OR_TWO)
                 self.refuses_row(2, name, 4)
 
     def test_relation_of_other_cells(self):
