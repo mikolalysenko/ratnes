@@ -1,0 +1,951 @@
+-- How long the flags of sprite 0's hit and of the sprite overflow stay as they are on the lines of the
+-- picture, with rendering on. The cartridge has no part in it, so any cartridge will do in each dot.
+--
+-- - A pixel can only hit sprite 0 while one of the eight slots holds that sprite (`NoZero`). The slots
+--   learn it in dot 257, from the evaluation of the line before.
+-- - Only evaluation, in dots 65 to 256, asks for the overflow flag.
+--
+-- So both turn on what a line's evaluation finds. `judged` is the sprite unit as it will leave it. That
+-- stays the same while the beam goes along the line (`at-judge`), and `evaluation` says at the line's
+-- start what it is. `Course` holds the two together from dot to dot and from line to line.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+-- - https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Background use bg_ale_body, bg_names_ale_body, bg_read_body
+from Rattle.ppu.specs.Choice use
+    and_false, cond_holds, cond_off, cond_on, cond_same, elim_bool, eqb_no, eqb_yes, leb_no, leb_yes, ltb_yes
+from Rattle.ppu.specs.Commute use dot_ignores_latch, settled_is_idle
+from Rattle.ppu.specs.Crowded use evaluation
+from Rattle.ppu.specs.Ends use
+    awaits_restart, leaves_0, leaves_337, leaves_338, leaves_339, leaves_340, restart_shots, restarted
+from Rattle.ppu.specs.Evaluation use Found, evaluated, look_at, look_at_all, on_line, overflows
+from Rattle.ppu.specs.Facts use tick_follows_next_pos
+from Rattle.ppu.specs.Forget use overflow_by
+from Rattle.ppu.specs.Jump use NoZero, cleared, no_front, shown_only
+from Rattle.ppu.specs.Many use
+    decay_is_fade, fade, latch_of, owned, ppu_dot, settled, tick_is_dot, with_latch
+from Rattle.ppu.specs.Pixel use
+    pixel_advance, pixel_capture, pixel_own_address, pixel_step, pixel_step_body
+from Rattle.ppu.specs.Ppu use
+    line_only, ppu_sprite_fetch_body, ppu_tick, ppu_tick_sprite_fetch, ppu_tick_visible, ppu_visible_body
+from Rattle.ppu.specs.Sprites use
+    fetch_only, spr_fetch_body, spr_fetch_oam, spr_fetch_oam_body, spr_in_range, spr_pattern_body, spr_show_secondary,
+    spr_visible_step
+from Rattle.ppu.specs.Steady use
+    Resting, Stays, hit_after, same_overflow, stays_by, strikes_at, tick_hit, tick_overflow, tick_rests
+from Rattle.ppu.specs.Timing use lines_for, next_pos, region_timing
+from Rattle.ppu.specs.Units use
+    ahead_dot, chip, chip_settled, fetch_dot, judge_dot, judge_dots, judged_visible, mixed, paint_dot,
+    peek_step, picture_dot, pre_is_late, raise, reloaded, settled_is_chip, sprite_dot, sprite_dots, sprite_in_chip,
+    take_row, visible_dot_reload, visible_is, window_of
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, length, length-replicate, length-set, replicate, set
+from std.Bool use true≢false
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What evaluation will leave ----
+
+-- `p` without its I/O latch, whose decay has nothing to do with all this.
+abbrev pub bare : Ppu → Ppu
+bare p = record p { io_latch = 0; latch_age = [] }
+
+-- The sprite unit as it comes to dot 257 of the line.
+abbrev pub judged : Ppu → Ppu
+judged p = judge_dots (257 - p.dot) p.dot (bare p)
+
+-- What of it matters here: the overflow flag and whether it is on its way, the step of a sprite's copy,
+-- the secondary OAM, and whether sprite 0 has been found.
+abbrev pub Verdict : Type 0
+Verdict = Bool × Bool × ℕ × List ℕ × Bool
+
+abbrev pub verdict : Ppu → Verdict
+verdict x =
+  (x.sprite_overflow, x.sprite_overflow_pending, x.spr.eval_copy_step, x.spr.secondary_oam,
+   x.spr.sprite0_in_next)
+
+-- Evaluation neither reads nor changes what the other units change, in any number of dots.
+judged-in-chip :
+  (n dot : ℕ) (p e f s : Ppu) (d : ℕ) → e ≡ chip p p.dot e p p →
+  judge_dots n dot (chip p d e f s) ≡ chip p d (judge_dots n dot e) f s
+unfolding sprite_dots
+judged-in-chip zero _ _ _ _ _ _ _ = refl
+judged-in-chip (suc n) dot p e f s d own =
+  let e1 = judge_dot e dot in
+  let back : judge_dot (chip p p.dot e p p) dot ≡ e1 = ap (λ x. judge_dot x dot) (sym own) in
+  let own1 : e1 ≡ chip p p.dot e1 p p =
+    ap (λ x. judge_dot x dot) own
+    ∙ sprite_in_chip spr_visible_step judged_visible p e p p p.dot dot
+    ∙ ap (λ x. chip p p.dot x p p) back in
+  let moved : judge_dot (chip p d e f s) dot ≡ chip p d e1 f s =
+    sprite_in_chip spr_visible_step judged_visible p e f s d dot ∙ ap (λ x. chip p d x f s) back in
+  ap (judge_dots n (dot + 1)) moved ∙ judged-in-chip n (dot + 1) p e1 f s d own1
+
+-- So a dot of evaluation leaves the outlook as it is.
+judged-next :
+  (p f s : Ppu) → 1 ≤ p.dot → p.dot ≤ 256 → p ≡ chip p p.dot p p p →
+  let e1 = judge_dot (chip p p.dot p p p) p.dot in
+  verdict (judge_dots (257 - (p.dot + 1)) (p.dot + 1) (chip p (p.dot + 1) e1 f s))
+    ≡ verdict (judge_dots (257 - p.dot) p.dot p)
+unfolding sprite_dots
+judged-next p f s h1 h2 self =
+  let d = p.dot in
+  let n = 257 - (d + 1) in
+  let x = chip p d p p p in
+  let e1 = judge_dot x d in
+  let own : e1 ≡ chip p d e1 p p = sprite_in_chip spr_visible_step judged_visible p p p p d d in
+  let less : suc n ≡ 257 - d = omega (h1, h2) in
+  let there = judged-in-chip n (d + 1) p e1 f s (d + 1) own in
+  let here : judge_dots n (d + 1) e1 ≡ judge_dots (257 - d) d p = λ i. judge_dots (less i) d (sym self i) in
+  ap verdict there ∙ ap verdict here
+
+-- The secondary OAM keeps its length.
+look-keeps :
+  (k n : ℕ) (p : Ppu) (found : Found) → length (look_at_all k n p found).1 ≡ length found.1
+unfolding look_at_all
+look-keeps zero _ _ _ = refl
+look-keeps (suc k) n p found =
+  let at = 4 * found.0 in
+  let l0 = set found.1 at (get_or p.oam (4 * n) 0) in
+  let l1 = set l0 (at + 1) (get_or p.oam (4 * n + 1) 0) in
+  let l2 = set l1 (at + 2) (bit_and (get_or p.oam (4 * n + 2) 0) 227) in
+  let one : length l0 ≡ length found.1 = length-set found.1 at _ in
+  look-keeps k (n + 1) p (look_at p n found)
+  ∙ cond_holds (λ (x : Found). length x.1 ≡ length found.1) (on_line p n) _ _
+      (length-set l2 (at + 3) _ ∙ length-set l1 (at + 2) _ ∙ length-set l0 (at + 1) _ ∙ one) one
+
+evaluated-long : (p : Ppu) → length (evaluated p).spr.secondary_oam ≡ 32
+evaluated-long p = look-keeps 64 0 p (0, replicate 32 255) ∙ length-replicate 32 255
+
+-- ---- What a dot leaves, by its place in the line ----
+
+-- That `q` stands at dot `d` of line `l` with nothing under way, and that OAM and the height of the
+-- sprites are those of `p`.
+abbrev Next : Ppu → ℕ → ℕ → Ppu → Type 0
+Next p l d q =
+  (settled q ≡ true) × (q.rendering_active ≡ true) × (q.scanline ≡ l) × (q.dot ≡ d)
+    × (q.oam ≡ p.oam) × (q.ctrl_out ≡ p.ctrl_out)
+
+-- Dot 0.
+abbrev Begins : Ppu → Ppu → Type 0
+Begins p q =
+  Next p p.scanline 1 q
+  × (q.oam_addr ≡ p.oam_addr)
+  × (q.spr.oam2_addr ≡ p.spr.oam2_addr)
+  × (q.spr.oam2_overflow ≡ p.spr.oam2_overflow)
+  × (q.spr.secondary_oam ≡ p.spr.secondary_oam)
+  × (q.spr.is_zero ≡ p.spr.is_zero)
+  × (q.spr.counting_reset_pending ≡ p.spr.counting_reset_pending)
+  × (q.sprite_overflow ≡ cond p.sprite_overflow_pending true p.sprite_overflow)
+  × (q.sprite_overflow_pending ≡ false)
+
+-- Whether the pixel that comes from the sprites next is one of sprite 0.
+abbrev pub Clean : Ppu → Type 0
+Clean p = bit_and p.pixel.sprite 32 ≡ 0
+
+-- Dots 1 to 256.
+abbrev Judges : Ppu → Ppu → Type 0
+Judges p q =
+  Next p p.scanline (p.dot + 1) q
+  × (verdict (judged q) ≡ verdict (judged p))
+  × (q.spr.is_zero ≡ p.spr.is_zero)
+  × (NoZero p → Clean q)
+
+-- Dots 257 to 320, in which the slots take what evaluation has found.
+abbrev Loads : Ppu → Ppu → Type 0
+Loads p q =
+  Next p p.scanline (p.dot + 1) q
+  × (q.oam_addr ≡ 0)
+  × (q.spr.secondary_oam ≡ p.spr.secondary_oam)
+  × (q.spr.is_zero ≡ cond (eqb p.dot 257) (set p.spr.is_zero 0 p.spr.sprite0_in_next) p.spr.is_zero)
+
+-- Dots 321 to 339, in which the sprite unit waits for the next line.
+abbrev Rests : Ppu → Ppu → Type 0
+Rests p q =
+  Next p p.scanline (p.dot + 1) q
+  × (q.oam_addr ≡ p.oam_addr)
+  × (q.spr.secondary_oam ≡ p.spr.secondary_oam)
+  × (q.spr.is_zero ≡ p.spr.is_zero)
+  × (p.dot ≡ 339 → q.spr.counting_reset_pending ≡ true)
+
+-- Dot 340, after which the beam is on the next line.
+abbrev Turns : Ppu → Ppu → Type 0
+Turns p q =
+  Next p (p.scanline + 1) 0 q
+  × (q.oam_addr ≡ p.oam_addr)
+  × (q.spr.oam2_addr ≡ 0)
+  × (q.spr.oam2_overflow ≡ false)
+  × (q.spr.secondary_oam ≡ p.spr.secondary_oam)
+  × (q.spr.is_zero ≡ p.spr.is_zero)
+  × (q.spr.counting_reset_pending ≡ false)
+
+abbrev pub Running : Ppu → Type 0
+Running p = (settled p ≡ true) × (p.rendering_active ≡ true)
+
+-- A dot of a settled chip, with the latch put aside.
+bare-dot :
+  (p : Ppu) (c : Cart) (vid : Video) → settled p ≡ true →
+  (ppu_tick p c vid).0 ≡ with_latch (ppu_dot (bare p) c vid).0 (fade p.latch_decay_dots (latch_of p))
+bare-dot p c vid hs =
+  let s = fade p.latch_decay_dots (latch_of p) in
+  ap (λ (r : Ppu × Cart × Video). r.0)
+    (tick_is_dot p c vid
+     ∙ ap (λ x. ppu_dot x c vid) (decay_is_fade p)
+     ∙ dot_ignores_latch (bare p) s c vid (settled_is_idle (bare p) hs))
+
+at-begin :
+  (p : Ppu) (c : Cart) (vid : Video) → Running p → p.scanline < 240 → p.dot ≡ 0 →
+  p.spr.counting_reset_pending ≡ false → Begins p (ppu_tick p c vid).0
+at-begin p c vid on hl hd hr =
+  let b = bare p in
+  let one = leaves_0 b on.0 on.1 hl hd hr c vid in
+  let e = spr_show_secondary (raise b) in
+  let there : Begins p (ppu_dot b c vid).0 =
+    subst (Begins p) (sym one.1)
+      ((chip_settled b 1 e one.0 b, refl, refl, refl, refl, refl), refl, refl, refl, refl, refl, refl, refl, refl) in
+  subst (Begins p) (sym (bare-dot p c vid on.0)) there
+
+at-judge :
+  (p : Ppu) (c : Cart) (vid : Video) → Running p → p.scanline < 240 → 1 ≤ p.dot → p.dot ≤ 256 →
+  (p.dot ≤ 1 → p.spr.counting_reset_pending ≡ false) → Judges p (ppu_tick p c vid).0
+at-judge p c vid on hl h1 h2 hr =
+  let b = bare p in
+  let d = p.dot in
+  let self = settled_is_chip b on.0 on.1 in
+  let x = chip b d b b b in
+  let e = judge_dot x d in
+  let r = fetch_dot x d c in
+  let w = paint_dot (window_of b) x d vid in
+  let waits : (eqb d 1 && p.spr.counting_reset_pending) ≡ false =
+    elim_bool (eqb d 1)
+      (λ first.
+        (λ i. eqb d 1 && hr (omega ((eqb-eq-true_iff d 1).0 first)) i) ∙ and_false (eqb d 1))
+      (λ later. λ i. later i && p.spr.counting_reset_pending) in
+  let one : (ppu_dot b c vid).0 ≡ chip b (d + 1) e r.0 w.0 =
+    ap (λ y. (ppu_dot y c vid).0) self
+    ∙ ap (λ (y : Ppu × Cart × Video). y.0) (picture_dot b b b b d c vid hl h1 h2 waits) in
+  let there : Judges p (ppu_dot b c vid).0 =
+    subst (Judges p) (sym one)
+      ((chip_settled b (d + 1) e r.0 w.0, refl, refl, refl, refl, refl),
+       judged-next b r.0 w.0 h1 h2 self,
+       refl,
+       (λ clean. shown_only (p.spr.active, p.spr.pat_lo, p.spr.pat_hi, p.spr.attr, p.spr.is_zero) clean)) in
+  subst (Judges p) (sym (bare-dot p c vid on.0)) there
+
+-- ---- The sprites' fetches ----
+
+-- What a dot of them never changes while no write or access is under way.
+abbrev Fixed : Type 0
+Fixed =
+  List ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × List ℕ × Bool × Bool × ℕ × List ℕ × ℕ × ℕ × ℕ
+
+abbrev fixed : Ppu → Fixed
+fixed z =
+  (z.ciram, z.t, z.v_copy_delay, z.read_buffer, z.ppudata_read_pending, z.io_latch, z.latch_age,
+   z.bg.early, z.bg.was_on, z.bg.next_access, z.oam, z.spr.addr_held, z.pixel.fine_x, z.pixel.mask)
+
+-- What it leaves of the chip that `p` is in dot `d`.
+abbrev Loaded : Ppu → ℕ → Ppu → Type 0
+Loaded p d z =
+  (fixed z ≡ fixed (chip p d p p p))
+  × (z.oam_addr ≡ 0)
+  × (z.spr.secondary_oam ≡ p.spr.secondary_oam)
+  × (z.spr.is_zero ≡ cond (eqb d 257) (set p.spr.is_zero 0 p.spr.sprite0_in_next) p.spr.is_zero)
+
+-- The secondary OAM's part of the dot.
+abbrev OamKept : Ppu → Ppu → Type 0
+OamKept p z =
+  (z.oam ≡ p.oam) × (z.oam_addr ≡ 0) × (z.spr.addr_held ≡ 0)
+  × (z.spr.secondary_oam ≡ p.spr.secondary_oam)
+  × (z.spr.is_zero ≡ p.spr.is_zero)
+  × (z.spr.sprite0_in_next ≡ p.spr.sprite0_in_next)
+
+oam-kept :
+  (p y : Ppu) (d : ℕ) → OamKept p y → OamKept p (spr_fetch_oam y d)
+unfolding spr_fetch_oam_body
+oam-kept p y d k =
+  let step = bit_and (d - 1) 7 in
+  let p1 = record y { spr = record y.spr { oam_read_latch = get_or y.spr.secondary_oam (bit_and y.spr.oam2_addr 31) 0 } } in
+  let Kept : Ppu → Type 0 = λ z. OamKept p z in
+  cond_holds Kept (not (eqb y.spr.eval_copy_step 0) && eqb (bit_and d 1) 0) _ _ k
+    (cond_holds Kept (ltb step 3 || eqb step 7) _ _ k k)
+
+-- One dot of the fetches, from any state of the pixels.
+fetch-loads :
+  (p s : Ppu) (d : ℕ) (c : Cart) → s.pixel.fine_x ≡ p.fine_x → s.pixel.mask ≡ p.mask →
+  let x = chip p d (raise p) p p in
+  Loaded p d (ppu_tick_sprite_fetch (record x { sprite0_hit = s.sprite0_hit; pixel = s.pixel }) d c).0
+unfolding ppu_sprite_fetch_body spr_fetch_body spr_pattern_body bg_names_ale_body bg_ale_body bg_read_body
+fetch-loads p s d c hf hm =
+  let x = chip p d (raise p) p p in
+  let y = record x { sprite0_hit = s.sprite0_hit; pixel = s.pixel; oam_addr = 0 } in
+  let o = spr_fetch_oam y d in
+  let k : OamKept p o = oam-kept p y d (refl, refl, refl, refl, refl, refl) in
+  let step = bit_and (d - 1) 7 in
+  let Here : (Ppu × Cart) → Type 0 = λ r. Loaded p d (fetch_only y r.0) in
+  let shape : ℕ → Fixed = λ t.
+    (p.ciram, t, 0, p.read_buffer, 0, p.io_latch, p.latch_age, p.bg.early, true, 0, o.oam, o.spr.addr_held,
+     s.pixel.fine_x, s.pixel.mask) in
+  let kept : (t : ℕ) → t ≡ p.t → shape t ≡ fixed (chip p d p p p) = λ t ht i.
+    (p.ciram, ht i, 0, p.read_buffer, 0, p.io_latch, p.latch_age, p.bg.early, true, 0, k.0 i, k.2 i, hf i,
+     hm i) in
+  let slots : cond (eqb d 257) (set o.spr.is_zero 0 o.spr.sprite0_in_next) o.spr.is_zero
+      ≡ cond (eqb d 257) (set p.spr.is_zero 0 p.spr.sprite0_in_next) p.spr.is_zero =
+    λ i. cond (eqb d 257) (set (k.4 i) 0 (k.5 i)) (k.4 i) in
+  let meets : (eqb d 257 && false) ≡ false = and_false (eqb d 257) in
+  cond_holds Here (eqb step 0) _ _
+    (kept _ (cond_off (eqb d 257 && false) _ p.t meets), k.1, k.3, slots)
+    (cond_holds Here (eqb step 2) _ _ (kept p.t refl, k.1, k.3, slots)
+      (cond_holds Here (eqb step 1) _ _ (kept p.t refl, k.1, k.3, slots)
+        (cond_holds Here (eqb step 3) _ _ (kept p.t refl, k.1, k.3, slots)
+          (cond_holds Here (eqb (bit_and step 1) 0) _ _
+            (kept p.t refl, k.1, k.3, slots) (kept p.t refl, k.1, k.3, slots)))))
+
+-- In dots 257 to 260 the last pixels move on, which leaves the sprite unit alone.
+late-pixel :
+  (x : Ppu) (y d : ℕ) (vid : Video) → 256 < d →
+  let b = (pixel_step_body x y d vid).0 in
+  (b.spr ≡ x.spr) × (b.pixel.fine_x ≡ x.pixel.fine_x) × (b.pixel.mask ≡ x.pixel.mask)
+unfolding pixel_step_body
+late-pixel x y d vid h =
+  let Same : Ppu → Type 0 = λ b.
+    (b.spr ≡ x.spr) × (b.pixel.fine_x ≡ x.pixel.fine_x) × (b.pixel.mask ≡ x.pixel.mask) in
+  let p1 = pixel_advance x d in
+  let moved : Same p1 =
+    cond_holds (λ (r : Ppu × ℕ). Same r.0) (leb 2 d && leb d 257) _ _ (refl, refl, refl) (refl, refl, refl) in
+  subst Same (sym (cond_off (leb d 256) (pixel_capture p1) p1 (leb_no d 256 h))) moved
+
+load-part :
+  (p : Ppu) (d : ℕ) (c : Cart) (vid : Video) → 257 ≤ d → d ≤ 320 →
+  Loaded p d (ppu_tick_visible (chip p d (raise p) p p) d c vid).0
+unfolding ppu_visible_body
+load-part p d c vid h1 h2 =
+  let x = chip p d (raise p) p p in
+  let Here : (Ppu × Cart × Video) → Type 0 = λ r. Loaded p d (line_only x r.0) in
+  let From : (Ppu × Video) → Type 0 = λ f. Loaded p d (line_only x (ppu_tick_sprite_fetch f.0 d c).0) in
+  let b = (pixel_step_body x p.scanline d vid).0 in
+  let k = late-pixel x p.scanline d vid h1 in
+  let drawn : From (pixel_step x p.scanline d vid) =
+    subst
+      (λ s. Loaded p d (line_only x
+        (ppu_tick_sprite_fetch (record x { sprite0_hit = b.sprite0_hit; spr = s; pixel = b.pixel }) d c).0))
+      (sym k.0) (fetch-loads p b d c k.1 k.2) in
+  let still : From (x, vid) = fetch-loads p x d c refl refl in
+  let not0 : eqb d 0 ≡ false = eqb_no d 0 (λ e. omega (e, h1)) in
+  subst Here
+    (sym (cond_off (eqb d 0) _ _ not0 ∙ cond_off (leb d 256) _ _ (leb_no d 256 h1)
+      ∙ cond_on (leb d 320) _ _ (leb_yes d 320 h2)))
+    (cond_holds From (leb d 260) _ _ drawn still)
+
+-- So it leaves the chip in the form of its units.
+loaded-is-chip :
+  (p q : Ppu) (d : ℕ) →
+  let z = line_only (chip p d (raise p) p p) q in
+  Loaded p d z → z ≡ chip p d z z z
+loaded-is-chip p q d k =
+  let z = line_only (chip p d (raise p) p p) q in
+  λ i.
+    let v = k.0 i in
+    record z {
+      ciram = v.0;
+      t = v.1;
+      v_copy_delay = v.2;
+      read_buffer = v.3;
+      ppudata_read_pending = v.4;
+      io_latch = v.5;
+      latch_age = v.6;
+      bg = record z.bg { early = v.7; was_on = v.8; next_access = v.9 };
+      oam = v.10;
+      spr = record z.spr { addr_held = v.11 };
+      pixel = record z.pixel { fine_x = v.12; mask = v.13 };
+    }
+
+-- A sprite's row and tile are nothing that matters here.
+row-keeps :
+  {A : Type 0} (f : Ppu → A) →
+  ((q : Ppu) (r t : ℕ) → f (record q { spr = record q.spr { fetch_row = r; fetch_tile = t } }) ≡ f q) →
+  (e q : Ppu) (d : ℕ) → f (take_row e q d) ≡ f q
+row-keeps f h e q d = cond_holds (λ x. f x ≡ f q) (eqb (bit_and d 7) 2) _ _ (h q _ _) refl
+
+at-load :
+  (p : Ppu) (c : Cart) (vid : Video) → Running p → p.scanline < 240 → 257 ≤ p.dot → p.dot ≤ 320 →
+  Loads p (ppu_tick p c vid).0
+at-load p c vid on hl h1 h2 =
+  let b = bare p in
+  let d = p.dot in
+  let self = settled_is_chip b on.0 on.1 in
+  let r = ppu_tick_visible (chip b d (raise b) b b) d c vid in
+  let k : Loaded b d r.0 = load-part b d c vid h1 h2 in
+  let z = chip b d r.0 b b in
+  let part : r ≡ (chip b d z r.0 r.0, r.1, r.2) =
+    λ i. (loaded-is-chip b (ppu_visible_body (chip b d (raise b) b b) d c vid).0 d k i, r.1, r.2) in
+  let e = take_row b z d in
+  let f = owned (pixel_own_address b) (reloaded false d b.t r.0) in
+  let one : (ppu_dot b c vid).0 ≡ chip b (d + 1) e f r.0 =
+    ap (λ y. (ppu_dot y c vid).0) self
+    ∙ ap (λ (y : Ppu × Cart × Video). y.0)
+        (visible_dot_reload b b b b z r.0 r.0 d c r.1 vid r.2 hl refl (omega (h2)) part) in
+  let there : Loads p (ppu_dot b c vid).0 =
+    subst (Loads p) (sym one)
+      ((chip_settled b (d + 1) e f r.0, refl, refl, refl, refl, refl),
+       row-keeps (λ x. x.oam_addr) (λ _ _ _. refl) b z d ∙ k.1,
+       row-keeps (λ x. x.spr.secondary_oam) (λ _ _ _. refl) b z d ∙ k.2,
+       k.3) in
+  subst (Loads p) (sym (bare-dot p c vid on.0)) there
+
+-- ---- The dots before the next line ----
+
+at-rest :
+  (p : Ppu) (c : Cart) (vid : Video) → Running p → p.scanline < 240 → 321 ≤ p.dot → p.dot < 340 →
+  Rests p (ppu_tick p c vid).0
+at-rest p c vid on hl h1 h2 =
+  let b = bare p in
+  let d = p.dot in
+  let Here : Ppu → Type 0 = λ q. Rests p q in
+  let shown = spr_show_secondary (raise b) in
+  let step : (n : ℕ) → d ≡ n → n + 1 ≡ d + 1 = λ n e. omega (e) in
+  let ahead : d < 337 → Here (ppu_dot b c vid).0 = λ h.
+    let self = settled_is_chip b on.0 on.1 in
+    let x = chip b d b b b in
+    let r = fetch_dot x d c in
+    let e = sprite_dot peek_step x d in
+    let one : (ppu_dot b c vid).0 ≡ chip b (d + 1) e r.0 b =
+      ap (λ y. (ppu_dot y c vid).0) self
+      ∙ ap (λ (y : Ppu × Cart × Video). y.0) (ahead_dot b (inl hl) d h1 h b b b c vid) in
+    subst Here (sym one)
+      ((chip_settled b (d + 1) e r.0 b, refl, refl, refl, refl, refl),
+       row-keeps (λ q. q.oam_addr) (λ _ _ _. refl) x (spr_show_secondary (raise x)) d,
+       row-keeps (λ q. q.spr.secondary_oam) (λ _ _ _. refl) x (spr_show_secondary (raise x)) d,
+       refl,
+       (λ last. absurd (omega (last, h)))) in
+  let late : 337 ≤ d → Here (ppu_dot b c vid).0 = λ h.
+    elim_bool (eqb d 337)
+      (λ e1.
+        let at : d ≡ 337 = (eqb-eq-true_iff d 337).0 e1 in
+        let one = leaves_337 b on.0 on.1 hl at c vid in
+        subst Here (sym one.1)
+          ((chip_settled b 338 shown one.0 b, refl, refl, step 337 at, refl, refl), refl, refl, refl,
+           (λ last. absurd (omega (last, at)))))
+      (λ e1.
+        elim_bool (eqb d 338)
+          (λ e2.
+            let at : d ≡ 338 = (eqb-eq-true_iff d 338).0 e2 in
+            let one = leaves_338 b on.0 on.1 hl at c vid in
+            subst Here (sym one.1)
+              ((chip_settled b 339 (take_row b shown 338) one.0 b, refl, refl, step 338 at, refl, refl),
+               refl, refl, refl, (λ last. absurd (omega (last, at)))))
+          (λ e2.
+            let not1 = (eqb-eq-false_iff d 337).0 e1 in
+            let not2 = (eqb-eq-false_iff d 338).0 e2 in
+            let at : d ≡ 339 = omega (h, h2, not1, not2) in
+            let one = leaves_339 b on.0 on.1 hl at c vid in
+            subst Here (sym one.1)
+              ((chip_settled b 340 (awaits_restart shown) one.0 b, refl, refl, step 339 at, refl, refl),
+               refl, refl, refl, (λ _. refl)))) in
+  let there : Here (ppu_dot b c vid).0 =
+    elim_bool (ltb d 337)
+      (λ e. ahead ((ltb-eq-true_iff d 337).0 e))
+      (λ e. late ((ltb-eq-false_iff d 337).0 e)) in
+  subst Here (sym (bare-dot p c vid on.0)) there
+
+at-turn :
+  (p : Ppu) (c : Cart) (vid : Video) → Running p → p.scanline < 240 → p.dot ≡ 340 →
+  p.spr.counting_reset_pending ≡ true → Turns p (ppu_tick p c vid).0
+at-turn p c vid on hl hd waits =
+  let b = bare p in
+  let one = leaves_340 b on.0 on.1 hl hd waits c vid in
+  let next = record b { scanline = p.scanline + 1 } in
+  let there : Turns p (ppu_dot b c vid).0 =
+    subst (Turns p) (sym one.1)
+      ((chip_settled next 0 (restarted (spr_show_secondary (raise b))) one.0 (restart_shots b),
+        refl, refl, refl, refl, refl),
+       refl, refl, refl, refl, refl, refl) in
+  subst (Turns p) (sym (bare-dot p c vid on.0)) there
+
+-- ---- From dot to dot and from line to line ----
+
+-- What evaluation asks for at the start of a line.
+abbrev pub Fresh : Ppu → Type 0
+Fresh p =
+  (p.oam_addr ≡ 0) × (p.spr.oam2_addr ≡ 0) × (p.spr.oam2_overflow ≡ false)
+    × (length p.spr.secondary_oam ≡ 32)
+
+-- That the evaluation of the present line leaves `V`, and that the next one can start: before it, in it
+-- and after it.
+abbrev pub Course : (Verdict → Type 0) → Ppu → Type 0
+Course V p =
+  (p.dot ≡ 0 → Fresh p)
+  × (1 ≤ p.dot → p.dot ≤ 257 →
+      V (verdict (judged p)) × (length (judged p).spr.secondary_oam ≡ 32))
+  × (257 < p.dot → (p.oam_addr ≡ 0) × (length p.spr.secondary_oam ≡ 32))
+  × (p.dot ≤ 1 → p.spr.counting_reset_pending ≡ false)
+  × (p.dot ≡ 340 → p.spr.counting_reset_pending ≡ true)
+
+-- That an evaluation from the start of the line of `p` leaves `V`.
+abbrev Fine : (Verdict → Type 0) → Ppu → Type 0
+Fine V p =
+  (x : Ppu) → x.oam ≡ p.oam → x.scanline ≡ p.scanline → x.ctrl_out ≡ p.ctrl_out →
+  x.sprite_overflow ≡ cond p.sprite_overflow_pending true p.sprite_overflow →
+  x.sprite_overflow_pending ≡ false →
+  V (verdict (evaluated x))
+
+judged-first : (q : Ppu) → Running q → q.dot ≡ 1 → Fresh q → judged q ≡ evaluated (bare q)
+judged-first q on hd h =
+  (λ i. judge_dots (257 - hd i) (hd i) (bare q)) ∙ evaluation (bare q) on.0 on.1 h.0 h.1 h.2 h.3
+
+judged-last : (q : Ppu) → q.dot ≡ 257 → judged q ≡ bare q
+unfolding sprite_dots
+judged-last q hd = λ i. judge_dots (257 - hd i) (hd i) (bare q)
+
+-- Dot 1, from which on the line's evaluation is settled.
+course-first :
+  (V : Verdict → Type 0) (q : Ppu) → Running q → q.dot ≡ 1 → Fresh q → q.spr.counting_reset_pending ≡ false →
+  V (verdict (evaluated (bare q))) → Course V q
+course-first V q on hd fresh hr fine =
+  let first = judged-first q on hd fresh in
+  ((λ e. absurd (omega (e, hd))),
+   (λ _ _.
+     (subst (λ x. V (verdict x)) (sym first) fine,
+      ap (λ (x : Ppu). length x.spr.secondary_oam) first ∙ evaluated-long (bare q))),
+   (λ e. absurd (omega (e, hd))),
+   (λ _. hr),
+   (λ e. absurd (omega (e, hd))))
+
+course-begin :
+  (V : Verdict → Type 0) (p q : Ppu) → Begins p q → Fresh p → p.spr.counting_reset_pending ≡ false →
+  Fine V p → Course V q
+course-begin V p q b h hr fine =
+  let fresh : Fresh q = (b.1 ∙ h.0, b.2 ∙ h.1, b.3 ∙ h.2, ap length b.4 ∙ h.3) in
+  course-first V q (b.0.0, b.0.1) b.0.3 fresh (b.6 ∙ hr) (fine (bare q) b.0.4 b.0.2 b.0.5 b.7 b.8)
+
+course-judge :
+  (V : Verdict → Type 0) (p q : Ppu) → 1 ≤ p.dot → p.dot ≤ 256 → Judges p q → Course V p → Course V q
+course-judge V p q h1 h2 b k =
+  let hd : q.dot ≡ p.dot + 1 = b.0.3 in
+  let now = k.1 h1 (omega (h2)) in
+  ((λ e. absurd (omega (e, hd))),
+   (λ _ _. (subst V (sym b.1) now.0, ap (λ (v : Verdict). length v.3) b.1 ∙ now.1)),
+   (λ e. absurd (omega (e, hd, h2))),
+   (λ e. absurd (omega (e, hd, h1))),
+   (λ e. absurd (omega (e, hd, h2))))
+
+-- The secondary OAM is whole after evaluation.
+course-long : (V : Verdict → Type 0) (p : Ppu) → 257 ≤ p.dot → Course V p → length p.spr.secondary_oam ≡ 32
+course-long V p h k =
+  elim_bool (eqb p.dot 257)
+    (λ e.
+      let at : p.dot ≡ 257 = (eqb-eq-true_iff p.dot 257).0 e in
+      ap (λ (x : Ppu). length x.spr.secondary_oam) (sym (judged-last p at)) ∙ (k.1 (omega (at)) (omega (at))).1)
+    (λ e.
+      let ne = (eqb-eq-false_iff p.dot 257).0 e in
+      (k.2 (omega (h, ne))).1)
+
+course-load :
+  (V : Verdict → Type 0) (p q : Ppu) → 257 ≤ p.dot → p.dot ≤ 320 → Loads p q → Course V p → Course V q
+course-load V p q h1 h2 b k =
+  let hd : q.dot ≡ p.dot + 1 = b.0.3 in
+  let long = ap length b.2 ∙ course-long V p h1 k in
+  ((λ e. absurd (omega (e, hd))),
+   (λ _ e. absurd (omega (e, hd, h1))),
+   (λ _. (b.1, long)),
+   (λ e. absurd (omega (e, hd, h1))),
+   (λ e. absurd (omega (e, hd, h2))))
+
+course-rest :
+  (V : Verdict → Type 0) (p q : Ppu) → 321 ≤ p.dot → Rests p q → Course V p → Course V q
+course-rest V p q h1 b k =
+  let hd : q.dot ≡ p.dot + 1 = b.0.3 in
+  let now = k.2 (omega (h1)) in
+  ((λ e. absurd (omega (e, hd))),
+   (λ _ e. absurd (omega (e, hd, h1))),
+   (λ _. (b.1 ∙ now.0, ap length b.2 ∙ now.1)),
+   (λ e. absurd (omega (e, hd, h1))),
+   (λ e. b.4 (omega (e, hd))))
+
+course-turn :
+  (V : Verdict → Type 0) (p q : Ppu) → p.dot ≡ 340 → Turns p q → Course V p → Course V q
+course-turn V p q h b k =
+  let hd : q.dot ≡ 0 = b.0.3 in
+  let now = k.2 (omega (h)) in
+  ((λ _. (b.1 ∙ now.0, b.2, b.3, ap length b.4 ∙ now.1)),
+   (λ e. absurd (omega (e, hd))),
+   (λ e. absurd (omega (e, hd))),
+   (λ _. b.6),
+   (λ e. absurd (omega (e, hd))))
+
+-- A dot is in one of the line's five parts.
+by-part :
+  {A : Type 0} (d : ℕ) → d < 341 → (d ≡ 0 → A) → (1 ≤ d → d ≤ 256 → A) → (257 ≤ d → d ≤ 320 → A) →
+  (321 ≤ d → d < 340 → A) → (d ≡ 340 → A) → A
+by-part d h a0 a1 a2 a3 a4 =
+  elim_bool (eqb d 0)
+    (λ e. a0 ((eqb-eq-true_iff d 0).0 e))
+    (λ e0.
+      let n0 = (eqb-eq-false_iff d 0).0 e0 in
+      elim_bool (ltb d 257)
+        (λ e. a1 (omega (n0)) (omega ((ltb-eq-true_iff d 257).0 e)))
+        (λ e1.
+          let n1 = (ltb-eq-false_iff d 257).0 e1 in
+          elim_bool (ltb d 321)
+            (λ e. a2 n1 (omega ((ltb-eq-true_iff d 321).0 e)))
+            (λ e2.
+              let n2 = (ltb-eq-false_iff d 321).0 e2 in
+              elim_bool (ltb d 340)
+                (λ e. a3 n2 ((ltb-eq-true_iff d 340).0 e))
+                (λ e3. a4 (omega (h, (ltb-eq-false_iff d 340).0 e3))))))
+
+-- How many dots of the frame come before the present one.
+abbrev pub place : Ppu → ℕ
+place p = p.scanline * 341 + p.dot
+
+-- ---- Sprite 0's hit ----
+
+-- A pixel hits nothing while the sprites' last one is not sprite 0's.
+clean-misses : (p : Ppu) (x : ℕ) → Clean p → (mixed p x).0 ≡ false
+clean-misses p x h =
+  let hidden = eqb (bit_and p.mask_out 16) 0 || (ltb x 8 && eqb (bit_and p.mask_out 4) 0) in
+  no_front p x (cond_holds (λ y. bit_and y 32 ≡ 0) hidden 0 p.pixel.sprite refl h)
+
+hit-same :
+  (p : Ppu) → p.scanline < 240 → (2 ≤ p.dot → p.dot ≤ 257 → Clean p) → hit_after p ≡ p.sprite0_hit
+hit-same p hl clean =
+  let d = p.dot in
+  let inside = leb 2 d && leb d 257 in
+  let misses : strikes_at p d ≡ false =
+    elim_bool inside
+      (λ e.
+        let h1 : 2 ≤ d = grind only (e) in
+        let h2 : d ≤ 257 = grind only (e) in
+        ap (λ b. inside && b) (clean-misses p (d - 2) (clean h1 h2)) ∙ and_false inside)
+      (λ e. λ i. e i && (mixed p (d - 2)).0) in
+  let vis : ltb p.scanline (region_timing p.region).visible_lines ≡ true =
+    ap (ltb p.scanline) (visible_is p.region) ∙ ltb_yes p.scanline 240 hl in
+  cond_on (ltb p.scanline (region_timing p.region).visible_lines) _ _ vis
+  ∙ cond_off (strikes_at p d) true p.sprite0_hit misses
+
+-- What evaluation has to leave: that sprite 0 is not on the next line.
+abbrev pub Unfound : Verdict → Type 0
+Unfound v = v.4 ≡ false
+
+-- That no slot holds sprite 0, nor does the pixel that is under way.
+abbrev pub Unheld : Ppu → Type 0
+Unheld p =
+  Running p × NoZero p × (2 ≤ p.dot → p.dot ≤ 257 → Clean p)
+    × (p.dot ≤ 1 → p.spr.counting_reset_pending ≡ false)
+
+-- That nothing hits sprite 0 in the next `n` dots, since no line before line `k` finds it. If line `k`
+-- does, it shows on the line after that.
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+abbrev pub HitRun : ℕ → ℕ → Ppu → Type 0
+HitRun k n p =
+  (p.dot < 341) × (k < 240)
+  × (n + place p ≤ (k + 1) * 341)
+  × (place p < k * 341 + 258 → Unheld p)
+  × (p.scanline < k → Course Unfound p)
+  × ((l : ℕ) → place p ≤ l * 341 → l < k → on_line (record p { scanline = l }) 0 ≡ false)
+
+-- On the lines of the picture the beam goes on by one place.
+next-place :
+  (r : Region) (l d : ℕ) (odd s : Bool) → l < 240 → d < 341 →
+  let q = next_pos r l d odd s in
+  (q.1 < 341) × (q.0 * 341 + q.1 ≡ l * 341 + d + 1)
+next-place Ntsc l d odd s h1 h2 = (grind only (h1, h2), grind only (h1, h2))
+next-place Pal l d odd s h1 h2 = (grind only (h1, h2), grind only (h1, h2))
+next-place Dendy l d odd s h1 h2 = (grind only (h1, h2), grind only (h1, h2))
+
+more-lines : (r : Region) (l : ℕ) → l < 240 → l < lines_for r
+more-lines Ntsc _ h = omega (h)
+more-lines Pal _ h = omega (h)
+more-lines Dendy _ h = omega (h)
+
+goes-on :
+  (p : Ppu) (c : Cart) (vid : Video) → p.scanline < 240 → p.dot < 341 →
+  let q = (ppu_tick p c vid).0 in
+  (q.dot < 341) × (place q ≡ place p + 1)
+goes-on p c vid hl hd =
+  let q = (ppu_tick p c vid).0 in
+  let on = q.rendering_active && q.skips_dot in
+  let at = tick_follows_next_pos p c vid (more-lines p.region p.scanline hl) hd in
+  subst (λ (x : ℕ × ℕ × Bool). (x.1 < 341) × (x.0 * 341 + x.1 ≡ place p + 1)) (sym at)
+    (next-place p.region p.scanline p.dot p.odd_frame on hl hd)
+
+-- One dot of such a run, up to dot 257 of line `k`. From there on it needs no more than its place.
+hit-on :
+  (k n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → HitRun k n p → p.scanline < 240 →
+  place p < k * 341 + 257 →
+  let q = (ppu_tick p c vid).0 in
+  Unheld q × (q.scanline < k → Course Unfound q) × (q.oam ≡ p.oam) × (q.ctrl_out ≡ p.ctrl_out)
+hit-on k n p c vid h hl soon =
+  let q = (ppu_tick p c vid).0 in
+  let Goal : Type 0 =
+    Unheld q × (q.scanline < k → Course Unfound q) × (q.oam ≡ p.oam) × (q.ctrl_out ≡ p.ctrl_out) in
+  let d = p.dot in
+  let u : Unheld p = h.3 (omega (soon)) in
+  let off : q.spr.is_zero ≡ p.spr.is_zero → NoZero q = λ e i. ap (λ (l : List Bool). get_or l i false) e ∙ u.1 i in
+  let start : d ≡ 0 → Goal = λ e.
+    let hr = u.3 (omega (e)) in
+    let b = at-begin p c vid u.0 hl e hr in
+    let fine : p.scanline < k → Fine Unfound p = λ less x ho hs hc _ _.
+      (λ i. spr_in_range (hs i) (get_or (ho i) 0 0) (hc i)) ∙ h.5 p.scanline (omega (e)) less in
+    (((b.0.0, b.0.1), off b.5, (λ e1. absurd (omega (e1, b.0.3))), (λ _. b.6 ∙ hr)),
+     (λ less.
+       let less1 : p.scanline < k = omega (less, b.0.2) in
+       course-begin Unfound p q b ((h.4 less1).0 e) hr (fine less1)),
+     b.0.4, b.0.5) in
+  let middle : 1 ≤ d → d ≤ 256 → Goal = λ h1 h2.
+    let b = at-judge p c vid u.0 hl h1 h2 u.3 in
+    (((b.0.0, b.0.1), off b.2, (λ _ _. b.3 u.1), (λ e. absurd (omega (e, b.0.3, h1)))),
+     (λ less. course-judge Unfound p q h1 h2 b (h.4 (omega (less, b.0.2)))),
+     b.0.4, b.0.5) in
+  let loads : 257 ≤ d → d ≤ 320 → Goal = λ h1 h2.
+    let less : p.scanline < k = omega (soon, h1) in
+    let w = h.4 less in
+    let b = at-load p c vid u.0 hl h1 h2 in
+    let slots : (i : ℕ) →
+        get_or (cond (eqb d 257) (set p.spr.is_zero 0 p.spr.sprite0_in_next) p.spr.is_zero) i false ≡ false =
+      λ i.
+        elim_bool (eqb d 257)
+          (λ e.
+            let at : d ≡ 257 = (eqb-eq-true_iff d 257).0 e in
+            let none : p.spr.sprite0_in_next ≡ false =
+              ap (λ (x : Ppu). x.spr.sprite0_in_next) (sym (judged-last p at)) ∙ (w.1 (omega (at)) (omega (at))).0 in
+            (λ j. get_or (cond (e j) (set p.spr.is_zero 0 (none j)) p.spr.is_zero) i false)
+            ∙ cleared p.spr.is_zero i (u.1 i))
+          (λ e. (λ j. get_or (cond (e j) (set p.spr.is_zero 0 p.spr.sprite0_in_next) p.spr.is_zero) i false) ∙ u.1 i) in
+    (((b.0.0, b.0.1), (λ i. ap (λ (l : List Bool). get_or l i false) b.3 ∙ slots i),
+      (λ _ e. absurd (omega (e, b.0.3, h1))), (λ e. absurd (omega (e, b.0.3, h1)))),
+     (λ _. course-load Unfound p q h1 h2 b w),
+     b.0.4, b.0.5) in
+  let rests : 321 ≤ d → d < 340 → Goal = λ h1 h2.
+    let w = h.4 (omega (soon, h1)) in
+    let b = at-rest p c vid u.0 hl h1 h2 in
+    (((b.0.0, b.0.1), off b.3, (λ _ e. absurd (omega (e, b.0.3, h1))), (λ e. absurd (omega (e, b.0.3, h1)))),
+     (λ _. course-rest Unfound p q h1 b w),
+     b.0.4, b.0.5) in
+  let turns : d ≡ 340 → Goal = λ e.
+    let w = h.4 (omega (soon, e)) in
+    let b = at-turn p c vid u.0 hl e (w.4 e) in
+    (((b.0.0, b.0.1), off b.5, (λ e1. absurd (omega (e1, b.0.3))), (λ _. b.6)),
+     (λ _. course-turn Unfound p q e b w),
+     b.0.4, b.0.5) in
+  by-part d h.0 start middle loads rests turns
+
+hit-next :
+  (k n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → HitRun k (suc n) p →
+  let q = (ppu_tick p c vid).0 in
+  (q.sprite0_hit ≡ p.sprite0_hit) × (0 < n → HitRun k n q)
+hit-next k n p c vid h =
+  let q = (ppu_tick p c vid).0 in
+  let d = p.dot in
+  let low : p.scanline ≤ k = omega (h.2) in
+  let hl : p.scanline < 240 = omega (low, h.1) in
+  let clean : 2 ≤ d → d ≤ 257 → Clean p = λ h1 h2. (h.3 (omega (low, h2))).2 h1 h2 in
+  let on = goes-on p c vid hl h.0 in
+  let left : n + place q ≤ (k + 1) * 341 = omega (h.2, on.1) in
+  (tick_hit p c vid ∙ hit-same p hl clean,
+   (λ _.
+     elim_bool (ltb (place p) (k * 341 + 257))
+       (λ e.
+         let soon = (ltb-eq-true_iff (place p) (k * 341 + 257)).0 e in
+         let r = hit-on k (suc n) p c vid h hl soon in
+         (on.0, h.1, left, (λ _. r.0), r.1,
+          (λ l past less.
+            (λ i. spr_in_range l (get_or (r.2 i) 0 0) (r.3 i)) ∙ h.5 l (omega (past, on.1)) less)))
+       (λ e.
+         let late = (ltb-eq-false_iff (place p) (k * 341 + 257)).0 e in
+         (on.0, h.1, left,
+          (λ soon. absurd (omega (soon, late, on.1))),
+          (λ less. absurd (omega (less, late, on))),
+          (λ l past less. absurd (omega (past, less, late, on.1)))))))
+
+pub hit_run_stays :
+  (k n : ℕ) (p : Ppu) → (0 < n → HitRun k n p) → Stays (λ q. q.sprite0_hit) n p
+hit_run_stays k = stays_by (λ q. q.sprite0_hit) (HitRun k) (hit-next k)
+
+-- ---- The sprite overflow ----
+
+-- What evaluation has to leave: the flag down, nothing on its way there, and no sprite half copied.
+abbrev pub Few : Verdict → Type 0
+Few v = (v.0 ≡ false) × (v.1 ≡ false) × (v.2 ≡ 0)
+
+judge-flag :
+  (e : Ppu) (d : ℕ) → (judge_dot e d).sprite_overflow ≡ cond e.sprite_overflow_pending true e.sprite_overflow
+judge-flag e d = row-keeps (λ x. x.sprite_overflow) (λ _ _ _. refl) e (spr_visible_step (raise e) d) d
+
+both-down : (b x : Bool) → cond b true x ≡ false → (b ≡ false) × (x ≡ false)
+both-down true _ h = absurd (true≢false h)
+both-down false _ h = (refl, h)
+
+-- Evaluation never takes the flag down, so if it is down in the end it was so all along, and nothing
+-- was on its way.
+flag-was : (n d : ℕ) (e : Ppu) → (judge_dots n d e).sprite_overflow ≡ false → e.sprite_overflow ≡ false
+unfolding sprite_dots
+flag-was zero _ _ h = h
+flag-was (suc n) d e h = (both-down _ _ (sym (judge-flag e d) ∙ flag-was n (d + 1) (judge_dot e d) h)).1
+
+none-waits :
+  (n d : ℕ) (e : Ppu) → (judge_dots (suc n) d e).sprite_overflow ≡ false → e.sprite_overflow_pending ≡ false
+unfolding sprite_dots
+none-waits n d e h = (both-down _ _ (sym (judge-flag e d) ∙ flag-was n (d + 1) (judge_dot e d) h)).0
+
+course-quiet : (p : Ppu) → 1 ≤ p.dot → p.dot ≤ 257 → Course Few p → p.sprite_overflow_pending ≡ false
+course-quiet p h1 h2 k =
+  let d = p.dot in
+  let v = (k.1 h1 h2).0 in
+  elim_bool (eqb d 257)
+    (λ e.
+      let at : d ≡ 257 = (eqb-eq-true_iff d 257).0 e in
+      ap (λ (x : Ppu). x.sprite_overflow_pending) (sym (judged-last p at)) ∙ v.1)
+    (λ e.
+      let ne = (eqb-eq-false_iff d 257).0 e in
+      let more : suc (256 - d) ≡ 257 - d = omega (h2, ne) in
+      none-waits (256 - d) d (bare p) (ap (λ m. (judge_dots m d (bare p)).sprite_overflow) more ∙ v.0))
+
+-- That nothing raises the overflow flag in the next `n` dots, since the evaluation of no line before
+-- line `m` does. It begins with dot 65 of its line.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+abbrev pub OverRun : ℕ → ℕ → Ppu → Type 0
+OverRun m n p =
+  (p.dot < 341) × (m ≤ 240)
+  × (n + place p ≤ m * 341 + 65) × (n + place p ≤ 240 * 341)
+  × (p.sprite_overflow ≡ false)
+  × ((p.dot ≡ 0) ⊎ ((257 < p.dot) ⊎ (p.scanline ≡ m)) → Resting p × (p.mask_delay ≡ 0))
+  × (p.scanline < m → Running p × Course Few p)
+  × ((l : ℕ) → place p ≤ l * 341 → l < m → overflows 64 0 0 (record p { scanline = l }) ≡ false)
+
+over-quiet : (m n : ℕ) (p : Ppu) → OverRun m (suc n) p → p.sprite_overflow_pending ≡ false
+over-quiet m n p h =
+  let d = p.dot in
+  elim_bool (ltb p.scanline m)
+    (λ e.
+      let less = (ltb-eq-true_iff p.scanline m).0 e in
+      let k = (h.6 less).1 in
+      by-part d h.0
+        (λ e1. (h.5 (inl e1)).0.0)
+        (λ h1 h2. course-quiet p h1 (omega (h2)) k)
+        (λ h1 h2.
+          elim_bool (eqb d 257)
+            (λ e1.
+              let at : d ≡ 257 = (eqb-eq-true_iff d 257).0 e1 in
+              course-quiet p (omega (at)) (omega (at)) k)
+            (λ e1.
+              let ne = (eqb-eq-false_iff d 257).0 e1 in
+              (h.5 (inr (inl (omega (h1, ne))))).0.0))
+        (λ h1 _. (h.5 (inr (inl (omega (h1))))).0.0)
+        (λ e1. (h.5 (inr (inl (omega (e1))))).0.0))
+    (λ e.
+      let not_less = (ltb-eq-false_iff p.scanline m).0 e in
+      let at : p.scanline ≡ m = omega (not_less, h.2) in
+      (h.5 (inr (inr at))).0.0)
+
+no-wait : (p : Ppu) → settled p ≡ true → p.mask_delay ≡ 0
+no-wait p h = grind only (h)
+
+-- One dot of such a run while line `m` has not come.
+over-on :
+  (m n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → OverRun m (suc n) p → p.scanline < 240 → p.scanline < m →
+  let q = (ppu_tick p c vid).0 in
+  Running q × Course Few q × (q.oam ≡ p.oam) × (q.ctrl_out ≡ p.ctrl_out)
+over-on m n p c vid h hl less =
+  let q = (ppu_tick p c vid).0 in
+  let Goal : Type 0 = Running q × Course Few q × (q.oam ≡ p.oam) × (q.ctrl_out ≡ p.ctrl_out) in
+  let d = p.dot in
+  let on = (h.6 less).0 in
+  let k = (h.6 less).1 in
+  let waits = over-quiet m n p h in
+  let start : d ≡ 0 → Goal = λ e.
+    let hr = k.3 (omega (e)) in
+    let b = at-begin p c vid on hl e hr in
+    let fine : Fine Few p = λ x ho hs hc hf hp.
+      let few : overflows 64 0 0 x ≡ false =
+        overflow_by x (record p { scanline = p.scanline }) ho hs hc ∙ h.7 p.scanline (omega (e)) less in
+      let down : x.sprite_overflow ≡ false = hf ∙ (λ i. cond (waits i) true (h.4 i)) in
+      ((λ i. cond (few i) true (cond (hp i) true (down i))), refl, refl) in
+    ((b.0.0, b.0.1), course-begin Few p q b (k.0 e) hr fine, b.0.4, b.0.5) in
+  by-part d h.0 start
+    (λ h1 h2.
+      let b = at-judge p c vid on hl h1 h2 k.3 in
+      ((b.0.0, b.0.1), course-judge Few p q h1 h2 b k, b.0.4, b.0.5))
+    (λ h1 h2.
+      let b = at-load p c vid on hl h1 h2 in
+      ((b.0.0, b.0.1), course-load Few p q h1 h2 b k, b.0.4, b.0.5))
+    (λ h1 h2.
+      let b = at-rest p c vid on hl h1 h2 in
+      ((b.0.0, b.0.1), course-rest Few p q h1 b k, b.0.4, b.0.5))
+    (λ e.
+      let b = at-turn p c vid on hl e (k.4 e) in
+      ((b.0.0, b.0.1), course-turn Few p q e b k, b.0.4, b.0.5))
+
+-- Outside evaluation the sprite unit is at rest after the dot.
+over-rests :
+  (m n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → OverRun m (suc n) p → p.scanline < 240 →
+  let q = (ppu_tick p c vid).0 in
+  (q.dot ≡ 0) ⊎ ((257 < q.dot) ⊎ (q.scanline ≡ m)) → Resting q × (q.mask_delay ≡ 0)
+over-rests m n p c vid h hl w =
+  let q = (ppu_tick p c vid).0 in
+  let d = p.dot in
+  let on = goes-on p c vid hl h.0 in
+  let from : Resting p × (p.mask_delay ≡ 0) → ((d < 65) ⊎ (256 < d)) → Resting q × (q.mask_delay ≡ 0) =
+    λ r apart. let k = tick_rests p c vid r.1 r.0.1 (λ _ _. apart) in (k.0, k.1) in
+  elim_bool (ltb p.scanline m)
+    (λ e.
+      let less = (ltb-eq-true_iff p.scanline m).0 e in
+      let late : 257 ≤ d =
+        elim w
+        [ inl first ↦ omega (first, on.1, h.0)
+        | inr (inl after) ↦ omega (after, on.1, h.0, on.0)
+        | inr (inr there) ↦ omega (there, less, on.1, h.0, on.0)
+        ] in
+      elim_bool (eqb d 257)
+        (λ e1.
+          let at : d ≡ 257 = (eqb-eq-true_iff d 257).0 e1 in
+          let v = ((h.6 less).1.1 (omega (at)) (omega (at))).0 in
+          let last = judged-last p at in
+          let rest : Resting p =
+            (ap (λ (x : Ppu). x.sprite_overflow_pending) (sym last) ∙ v.1,
+             ap (λ (x : Ppu). x.spr.eval_copy_step) (sym last) ∙ v.2) in
+          from (rest, no-wait p (h.6 less).0.0) (inr (omega (at))))
+        (λ e1.
+          let ne = (eqb-eq-false_iff d 257).0 e1 in
+          from (h.5 (inr (inl (omega (late, ne))))) (inr (omega (late)))))
+    (λ e.
+      let not_less = (ltb-eq-false_iff p.scanline m).0 e in
+      let at : p.scanline ≡ m = omega (not_less, h.2) in
+      from (h.5 (inr (inr at))) (inl (omega (h.2, at))))
+
+over-next :
+  (m n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → OverRun m (suc n) p →
+  let q = (ppu_tick p c vid).0 in
+  (q.sprite_overflow ≡ p.sprite_overflow) × (0 < n → OverRun m n q)
+over-next m n p c vid h =
+  let q = (ppu_tick p c vid).0 in
+  let t = region_timing p.region in
+  let hl : p.scanline < 240 = omega (h.3) in
+  let on = goes-on p c vid hl h.0 in
+  let not_pre : (eqb p.scanline t.pre_render_line && eqb p.dot 1) ≡ false =
+    λ i. eqb_no p.scanline t.pre_render_line (λ e. omega (e, hl, pre_is_late p.region)) i && eqb p.dot 1 in
+  let same : q.sprite_overflow ≡ p.sprite_overflow =
+    tick_overflow p c vid ∙ same_overflow p not_pre (inr (over-quiet m n p h)) in
+  (same,
+   (λ _.
+     (on.0, h.1, omega (h.2, on.1), omega (h.3, on.1), same ∙ h.4,
+      over-rests m n p c vid h hl,
+      (λ less.
+        let r = over-on m n p c vid h hl (omega (less, on, h.0)) in
+        (r.0, r.1)),
+      (λ l past less.
+        let r = over-on m n p c vid h hl (omega (less, past, on.1)) in
+        overflow_by (record q { scanline = l }) (record p { scanline = l }) r.2 refl r.3
+        ∙ h.7 l (omega (past, on.1)) less))))
+
+pub over_run_stays :
+  (m n : ℕ) (p : Ppu) → (0 < n → OverRun m n p) → Stays (λ q. q.sprite_overflow) n p
+over_run_stays m = stays_by (λ q. q.sprite_overflow) (OverRun m) (over-next m)
