@@ -1,0 +1,434 @@
+-- Evaluation from one sprite on the line to the next one, as `line::evaluate` takes it. A sprite that is
+-- not on the next line leaves nothing but its Y at the first free place of the secondary OAM, and the next
+-- look overwrites that. So only the sprites on the line count (`takes_next`), and the Y of the last one if
+-- it is not on the line and there is room left (`none_left`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Numbers.Simd use get_or-zip_with, test_bit-bitmask
+from Rattle.core.specs.Numbers.Bits use TrailingZeros
+from Rattle.core.specs.Numbers.Simd use bitmask
+from Rattle.ppu.specs.Choice use
+    and_false, and_true, below_eight, cond_off, cond_on, elim_bool, eqb_no, eqb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Crowded use four_length, full_stays
+from Rattle.ppu.specs.Evaluation use
+    evaluated, evaluated_by, found_more, four_bytes, look_at, look_at_all, on_line, one_more, overflows,
+    room_for
+from Rattle.ppu.specs.Sprites use spr_in_range, sprite_height_nat
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use Bool, List, bit_and, cond, eqb, false, leb, ltb, refl, true, ◌&&◌
+from native.Bits use
+    test_bit, test_bit-bit_and, test_bit-div-two-pow, test_bit-mod-two-pow, test_bit_def,
+    test_bit_of_lt-two-pow, zero-test_bit
+from native.Bool use
+    eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use
+    drop, get_or, get_or-drop, get_or-replicate, get_or-take, length, length-replicate, length-zip_with,
+    replicate, set, set-set, take
+from std.Bool use true≢false
+from std.List use zip_with
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Which sprites are on the line ----
+
+-- That bit `4 * i` of `bits` says whether sprite `n + i` is on the next line, for eight sprites from sprite
+-- `n` on, and that no other bit is set.
+abbrev pub Marks : Ppu → ℕ → ℕ → Type 0
+Marks p n bits = (i : ℕ) → i < 32 → test_bit bits i ≡ (eqb (i % 4) 0 && on_line p (n + i / 4))
+
+-- That none of the sprites from sprite `n` up to sprite `m` is on it.
+abbrev pub NoneOn : Ppu → ℕ → ℕ → Type 0
+NoneOn p n m = (j : ℕ) → n ≤ j → j < m → on_line p j ≡ false
+
+-- ---- What evaluation comes to ----
+
+-- How many sprites the secondary OAM holds in the end, its bytes, and whether one more is taken for a
+-- ninth.
+abbrev pub Copied : Type 0
+Copied = ℕ × List ℕ × Bool
+
+-- That for the last `k` sprites, from sprite `n` on, when `c` sprites before them are in the secondary OAM
+-- `l`.
+abbrev pub kept_from : ℕ → ℕ → ℕ → List ℕ → Ppu → Copied
+kept_from k n c l p =
+  let found = look_at_all k n p (c, l) in
+  cond (ltb c 8) (room_for found.0, found.1, overflows k n c p) (8, l, one_more k n 0 p)
+
+-- All 64 give the closed form of the whole evaluation.
+pub kept_is_evaluated :
+  (p : Ppu) → let r = kept_from 64 0 0 (replicate 32 255) p in evaluated p ≡ evaluated_by r.0 r.1 r.2 p
+kept_is_evaluated _ = refl
+
+-- ---- Sprites that are not on the line ----
+
+no-look :
+  (p : Ppu) (n c : ℕ) (l : List ℕ) → on_line p n ≡ false →
+  look_at p n (c, l) ≡ (c, set l (4 * c) (get_or p.oam (4 * n) 0))
+no-look p n c l e = cond_off (on_line p n) _ _ e
+
+a-look :
+  (p : Ppu) (n c : ℕ) (l : List ℕ) → on_line p n ≡ true → look_at p n (c, l) ≡ (c + 1, four_bytes p n (4 * c) l)
+a-look p n c l e = cond_on (on_line p n) _ _ e
+
+-- The four bytes of a sprite cover what was at the first place.
+covered : (p : Ppu) (n place y : ℕ) (l : List ℕ) → four_bytes p n place (set l place y) ≡ four_bytes p n place l
+covered p n place y l =
+  let b1 = get_or p.oam (4 * n + 1) 0 in
+  let b2 = bit_and (get_or p.oam (4 * n + 2) 0) 227 in
+  let b3 = get_or p.oam (4 * n + 3) 0 in
+  ap (λ (z : List ℕ). set (set (set z (place + 1) b1) (place + 2) b2) (place + 3) b3)
+    (set-set l place y (get_or p.oam (4 * n) 0))
+
+-- After `k` of them comes one that is.
+finds-after :
+  (k m n c : ℕ) (l : List ℕ) (p : Ppu) → NoneOn p n (n + k) → on_line p (n + k) ≡ true →
+  look_at_all (suc (k + m)) n p (c, l) ≡ look_at_all m (n + k + 1) p (c + 1, four_bytes p (n + k) (4 * c) l)
+unfolding look_at_all
+finds-after zero m n c l p _ on =
+  let same : n + zero ≡ n = omega in
+  let count : zero + m ≡ m = omega in
+  let here : on_line p n ≡ true = ap (on_line p) (sym same) ∙ on in
+  ap (look_at_all (zero + m) (n + 1) p) (a-look p n c l here)
+  ∙ (λ i. look_at_all (count i) (sym same i + 1) p (c + 1, four_bytes p (sym same i) (4 * c) l))
+finds-after (suc k) m n c l p off on =
+  let y = get_or p.oam (4 * n) 0 in
+  let l1 = set l (4 * c) y in
+  let count : suc k + m ≡ suc (k + m) = omega in
+  let at : n + 1 + k ≡ n + suc k = omega in
+  let first : on_line p n ≡ false = off n omega omega in
+  let later : NoneOn p (n + 1) (n + 1 + k) = λ j h1 h2. off j (omega (h1)) (omega (h2)) in
+  let here : on_line p (n + 1 + k) ≡ true = ap (on_line p) at ∙ on in
+  let rest = finds-after k m (n + 1) c l1 p later here in
+  ap (look_at_all (suc k + m) (n + 1) p) (no-look p n c l first)
+  ∙ (λ i. look_at_all (count i) (n + 1) p (c, l1))
+  ∙ rest
+  ∙ (λ i. look_at_all m (at i + 1) p (c + 1, covered p (at i) (4 * c) y l i))
+
+-- If there is none at all, the last one's Y stays.
+finds-none :
+  (k n c : ℕ) (l : List ℕ) (p : Ppu) → NoneOn p n (n + suc k) →
+  look_at_all (suc k) n p (c, l) ≡ (c, set l (4 * c) (get_or p.oam (4 * (n + k)) 0))
+unfolding look_at_all
+finds-none zero n c l p off =
+  let same : n ≡ n + zero = omega in
+  no-look p n c l (off n omega omega) ∙ (λ i. (c, set l (4 * c) (get_or p.oam (4 * same i) 0)))
+finds-none (suc k) n c l p off =
+  let y = get_or p.oam (4 * n) 0 in
+  let l1 = set l (4 * c) y in
+  let at : n + 1 + k ≡ n + suc k = omega in
+  let first : on_line p n ≡ false = off n omega omega in
+  let later : NoneOn p (n + 1) (n + 1 + suc k) = λ j h1 h2. off j (omega (h1)) (omega (h2)) in
+  ap (look_at_all (suc k) (n + 1) p) (no-look p n c l first)
+  ∙ finds-none k (n + 1) c l1 p later
+  ∙ (λ i. (c, set-set l (4 * c) y (get_or p.oam (4 * at i) 0) i))
+
+-- The overflow flag passes over them too.
+counts-after :
+  (k m n c : ℕ) (p : Ppu) → NoneOn p n (n + k) → overflows (k + m) n c p ≡ overflows m (n + k) c p
+unfolding overflows
+counts-after zero m n c p _ =
+  let same : n ≡ n + zero = omega in
+  let count : zero + m ≡ m = omega in
+  λ i. overflows (count i) (same i) c p
+counts-after (suc k) m n c p off =
+  let count : suc k + m ≡ suc (k + m) = omega in
+  let at : n + 1 + k ≡ n + suc k = omega in
+  let first : on_line p n ≡ false = off n omega omega in
+  let later : NoneOn p (n + 1) (n + 1 + k) = λ j h1 h2. off j (omega (h1)) (omega (h2)) in
+  (λ i. overflows (count i) n c p)
+  ∙ cond_off (on_line p n) _ (overflows (k + m) (n + 1) c p) first
+  ∙ counts-after k m (n + 1) c p later
+  ∙ (λ i. overflows m (at i) c p)
+
+-- With one sprite that is on the line.
+counts-one :
+  (m n c : ℕ) (p : Ppu) → on_line p n ≡ true →
+  overflows (suc m) n c p ≡ cond (eqb c 7) (one_more m (n + 1) 0 p) (overflows m (n + 1) (c + 1) p)
+unfolding overflows
+counts-one m n c p e = cond_on (on_line p n) _ (overflows m (n + 1) c p) e
+
+counts-none : (n c : ℕ) (p : Ppu) → overflows 0 n c p ≡ false
+unfolding overflows
+counts-none _ _ _ = refl
+
+looks-none : (n : ℕ) (p : Ppu) (c : ℕ) (l : List ℕ) → look_at_all 0 n p (c, l) ≡ (c, l)
+unfolding look_at_all
+looks-none _ _ _ _ = refl
+
+room-is : (c : ℕ) → c < 8 → room_for c ≡ c
+room-is c h = cond_on (ltb c 8) c 8 (ltb_yes c 8 h)
+
+room-full : (c : ℕ) → 8 ≤ c → room_for c ≡ 8
+room-full c h = cond_off (ltb c 8) c 8 (ltb_no c 8 h)
+
+-- ---- The search ----
+
+-- The first sprite on the line from sprite `n` on is sprite `at`: its bytes go into the secondary OAM.
+pub takes_next :
+  (n at c : ℕ) (l : List ℕ) (p : Ppu) → c < 8 → n ≤ at → at < 64 → length l ≡ 32 →
+  NoneOn p n at → on_line p at ≡ true →
+  kept_from (64 - n) n c l p ≡ kept_from (64 - (at + 1)) (at + 1) (c + 1) (four_bytes p at (4 * c) l) p
+takes_next n at c l p hc h1 h2 hl off on =
+  let k = at - n in
+  let m = 64 - (at + 1) in
+  let l1 = four_bytes p at (4 * c) l in
+  let r = look_at_all m (at + 1) p (c + 1, l1) in
+  let size : 64 - n ≡ suc (k + m) = omega (h1, h2) in
+  let split : 64 - n ≡ k + suc m = omega (h1, h2) in
+  let place : n + k ≡ at = omega (h1) in
+  let passed : NoneOn p n (n + k) = λ j h3 h4. off j h3 (omega (h4, place)) in
+  let here : on_line p (n + k) ≡ true = ap (on_line p) place ∙ on in
+  let looks : look_at_all (64 - n) n p (c, l) ≡ r =
+    (λ i. look_at_all (size i) n p (c, l))
+    ∙ finds-after k m n c l p passed here
+    ∙ (λ i. look_at_all m (place i + 1) p (c + 1, four_bytes p (place i) (4 * c) l)) in
+  let more : overflows (64 - n) n c p
+      ≡ cond (eqb c 7) (one_more m (at + 1) 0 p) (overflows m (at + 1) (c + 1) p) =
+    (λ i. overflows (split i) n c p)
+    ∙ counts-after k (suc m) n c p passed
+    ∙ (λ i. overflows (suc m) (place i) c p)
+    ∙ counts-one m at c p on in
+  let start : kept_from (64 - n) n c l p
+      ≡ (room_for r.0, r.1, cond (eqb c 7) (one_more m (at + 1) 0 p) (overflows m (at + 1) (c + 1) p)) =
+    cond_on (ltb c 8) _ (8, l, one_more (64 - n) n 0 p) (ltb_yes c 8 hc)
+    ∙ (λ i. (room_for (looks i).0, (looks i).1, more i)) in
+  elim_bool (ltb (c + 1) 8)
+    (λ e.
+      let low : c + 1 < 8 = (ltb-eq-true_iff (c + 1) 8).0 e in
+      let other : eqb c 7 ≡ false = eqb_no c 7 (λ e1. omega (e1, low)) in
+      start
+      ∙ (λ i. (room_for r.0, r.1,
+               cond_off (eqb c 7) (one_more m (at + 1) 0 p) (overflows m (at + 1) (c + 1) p) other i))
+      ∙ sym (cond_on (ltb (c + 1) 8) _ (8, l1, one_more m (at + 1) 0 p) e))
+    (λ e.
+      let high : 8 ≤ c + 1 = (ltb-eq-false_iff (c + 1) 8).0 e in
+      let last : eqb c 7 ≡ true = eqb_yes c 7 (omega (high, hc)) in
+      let stays : r.1 ≡ l1 = full_stays m (at + 1) (c + 1) p l1 high (four_length p at (4 * c) l ∙ hl) in
+      let many : 8 ≤ r.0 = omega (found_more m (at + 1) p (c + 1, l1), high) in
+      start
+      ∙ (λ i. (room-full r.0 many i, stays i,
+               cond_on (eqb c 7) (one_more m (at + 1) 0 p) (overflows m (at + 1) (c + 1) p) last i))
+      ∙ sym (cond_off (ltb (c + 1) 8) _ (8, l1, one_more m (at + 1) 0 p) e))
+
+-- No sprite from sprite `n` on is on the line: sprite 63 shows its Y at the free place.
+pub none_left :
+  (n c : ℕ) (l : List ℕ) (p : Ppu) → c < 8 → n < 64 → NoneOn p n 64 →
+  kept_from (64 - n) n c l p ≡ (c, set l (4 * c) (get_or p.oam 252 0), false)
+none_left n c l p hc hn off =
+  let k = 63 - n in
+  let size : 64 - n ≡ suc k = omega (hn) in
+  let all : 64 - n ≡ (64 - n) + 0 = omega in
+  let last : 4 * (n + k) ≡ 252 = omega (hn) in
+  let to : n + suc k ≡ 64 = omega (hn) in
+  let over : n + (64 - n) ≡ 64 = omega (hn) in
+  let passed : NoneOn p n (n + suc k) = λ j h1 h2. off j h1 (omega (h2, to)) in
+  let passed1 : NoneOn p n (n + (64 - n)) = λ j h1 h2. off j h1 (omega (h2, over)) in
+  let looks : look_at_all (64 - n) n p (c, l) ≡ (c, set l (4 * c) (get_or p.oam 252 0)) =
+    (λ i. look_at_all (size i) n p (c, l))
+    ∙ finds-none k n c l p passed
+    ∙ (λ i. (c, set l (4 * c) (get_or p.oam (last i) 0))) in
+  let more : overflows (64 - n) n c p ≡ false =
+    (λ i. overflows (all i) n c p) ∙ counts-after (64 - n) 0 n c p passed1 ∙ counts-none (n + (64 - n)) c p in
+  cond_on (ltb c 8) _ (8, l, one_more (64 - n) n 0 p) (ltb_yes c 8 hc)
+  ∙ (λ i. (room_for (looks i).0, (looks i).1, more i))
+  ∙ (λ i. (room-is c hc i, set l (4 * c) (get_or p.oam 252 0), false))
+
+-- Sprite 63 was on the line.
+pub all_seen : (c : ℕ) (l : List ℕ) (p : Ppu) → c < 8 → kept_from 0 64 c l p ≡ (c, l, false)
+all_seen c l p hc =
+  let looks = looks-none 64 p c l in
+  cond_on (ltb c 8) _ (8, l, one_more 0 64 0 p) (ltb_yes c 8 hc)
+  ∙ (λ i. (room_for (looks i).0, (looks i).1, counts-none 64 c p i))
+  ∙ (λ i. (room-is c hc i, l, false))
+
+-- The secondary OAM is full.
+pub all_kept : (k n : ℕ) (l : List ℕ) (p : Ppu) → kept_from k n 8 l p ≡ (8, l, one_more k n 0 p)
+all_kept _ _ _ _ = refl
+
+-- ---- Eight sprites at once ----
+
+-- `0x11111111` has the bit of every fourth byte.
+fourth : (i : ℕ) → i < 32 → test_bit 286331153 i ≡ eqb (i % 4) 0
+unfolding test_bit
+fourth i h =
+  let P : ℕ → Type 0 = λ k. test_bit 286331153 k ≡ eqb (k % 4) 0 in
+  let a : (j : ℕ) → j < 8 → P j = below_eight P refl refl refl refl refl refl refl refl in
+  let b : (j : ℕ) → j < 8 → P (8 + j) =
+    below_eight (λ k. P (8 + k)) refl refl refl refl refl refl refl refl in
+  let c : (j : ℕ) → j < 8 → P (16 + j) =
+    below_eight (λ k. P (16 + k)) refl refl refl refl refl refl refl refl in
+  let d : (j : ℕ) → j < 8 → P (24 + j) =
+    below_eight (λ k. P (24 + k)) refl refl refl refl refl refl refl refl in
+  elim_bool (ltb i 8)
+    (λ e. a i ((ltb-eq-true_iff i 8).0 e))
+    (λ e.
+      let h1 : 8 ≤ i = (ltb-eq-false_iff i 8).0 e in
+      elim_bool (ltb i 16)
+        (λ f.
+          let h2 : i < 16 = (ltb-eq-true_iff i 16).0 f in
+          let at : 8 + (i - 8) ≡ i = omega (h1) in
+          subst P at (b (i - 8) (omega (h1, h2))))
+        (λ f.
+          let h2 : 16 ≤ i = (ltb-eq-false_iff i 16).0 f in
+          elim_bool (ltb i 24)
+            (λ g.
+              let h3 : i < 24 = (ltb-eq-true_iff i 24).0 g in
+              let at : 16 + (i - 16) ≡ i = omega (h2) in
+              subst P at (c (i - 16) (omega (h2, h3))))
+            (λ g.
+              let h3 : 24 ≤ i = (ltb-eq-false_iff i 24).0 g in
+              let at : 24 + (i - 24) ≡ i = omega (h3) in
+              subst P at (d (i - 24) (omega (h3, h))))))
+
+-- What three comparisons of 32 bytes say of byte `i`: that its value `y` isn't past the line, and that the
+-- line is within the sprite's height of it.
+one-lane :
+  (oam ys rows tops gaps : List ℕ) (m1 m2 mask : List Bool) (n line height i : ℕ) →
+  ys ≡ take 32 (drop n oam) → length ys ≡ 32 → rows ≡ replicate 32 line → tops ≡ replicate 32 height →
+  m1 ≡ zip_with leb ys rows → gaps ≡ zip_with (λ x y. (x + 256 - y) % 256) rows ys →
+  m2 ≡ zip_with ltb gaps tops → mask ≡ zip_with ◌&&◌ m1 m2 → line < 256 → i < 32 →
+  let y = get_or oam (n + i) 0 in
+  get_or mask i false ≡ (leb y line && ltb (line - y) height)
+one-lane oam ys rows tops gaps m1 m2 mask n line height i e_ys size e_rows e_tops e1 e2 e3 e4 hl hi =
+  let y = get_or oam (n + i) 0 in
+  let gap = (line + 256 - y) % 256 in
+  let minus : ℕ → ℕ → ℕ = λ a b. (a + 256 - b) % 256 in
+  let l1 : length rows ≡ 32 = ap length e_rows ∙ length-replicate 32 line in
+  let l2 : length tops ≡ 32 = ap length e_tops ∙ length-replicate 32 height in
+  let in1 : i < length ys = omega (hi, size) in
+  let in2 : i < length rows = omega (hi, l1) in
+  let in3 : i < length tops = omega (hi, l2) in
+  let is-y : get_or ys i 0 ≡ y =
+    ap (λ (l : List ℕ). get_or l i 0) e_ys ∙ get_or-take 32 (drop n oam) i 0 hi ∙ get_or-drop n oam i 0 in
+  let is-line : get_or rows i 0 ≡ line =
+    ap (λ (l : List ℕ). get_or l i 0) e_rows ∙ get_or-replicate line 0 32 hi in
+  let is-top : get_or tops i 0 ≡ height =
+    ap (λ (l : List ℕ). get_or l i 0) e_tops ∙ get_or-replicate height 0 32 hi in
+  let long1 : i < length (zip_with minus rows ys) = omega (length-zip_with minus rows ys, in1, in2) in
+  let in4 : i < length gaps = subst (λ (l : List ℕ). i < length l) (sym e2) long1 in
+  let is-gap : get_or gaps i 0 ≡ gap =
+    ap (λ (l : List ℕ). get_or l i 0) e2 ∙ get_or-zip_with minus rows ys i 0 0 0 in2 in1
+    ∙ (λ k. minus (is-line k) (is-y k)) in
+  let long2 : i < length (zip_with leb ys rows) = omega (length-zip_with leb ys rows, in1, in2) in
+  let in5 : i < length m1 = subst (λ (l : List Bool). i < length l) (sym e1) long2 in
+  let long3 : i < length (zip_with ltb gaps tops) = omega (length-zip_with ltb gaps tops, in4, in3) in
+  let in6 : i < length m2 = subst (λ (l : List Bool). i < length l) (sym e3) long3 in
+  let first : get_or m1 i false ≡ leb y line =
+    ap (λ (l : List Bool). get_or l i false) e1 ∙ get_or-zip_with leb ys rows i 0 0 false in1 in2
+    ∙ (λ k. leb (is-y k) (is-line k)) in
+  let second : get_or m2 i false ≡ ltb gap height =
+    ap (λ (l : List Bool). get_or l i false) e3 ∙ get_or-zip_with ltb gaps tops i 0 0 false in4 in3
+    ∙ (λ k. ltb (is-gap k) (is-top k)) in
+  let both : get_or mask i false ≡ (leb y line && ltb gap height) =
+    ap (λ (l : List Bool). get_or l i false) e4
+    ∙ get_or-zip_with ◌&&◌ m1 m2 i false false false in5 in6
+    ∙ (λ k. first k && second k) in
+  elim_bool (leb y line)
+    (λ e.
+      let below : y ≤ line = (leb-eq-true_iff y line).0 e in
+      let same : gap ≡ line - y = omega (below, hl) in
+      both ∙ (λ k. leb y line && ltb (same k) height))
+    (λ e. both ∙ (λ k. e k && ltb gap height) ∙ (λ k. sym e k && ltb (line - y) height))
+
+-- So the mask of these comparisons, cut down to the bytes with a Y, marks the sprites on the line.
+pub marks_are :
+  (p : Ppu) (n : ℕ) (ys rows tops gaps : List ℕ) (m1 m2 mask : List Bool) → p.scanline < 256 →
+  ys ≡ take 32 (drop (n * 4) p.oam) → length ys ≡ 32 → rows ≡ replicate 32 p.scanline →
+  tops ≡ replicate 32 (sprite_height_nat p.ctrl_out) →
+  m1 ≡ zip_with leb ys rows → gaps ≡ zip_with (λ x y. (x + 256 - y) % 256) rows ys →
+  m2 ≡ zip_with ltb gaps tops → mask ≡ zip_with ◌&&◌ m1 m2 →
+  Marks p n (bit_and (bitmask mask) 286331153)
+marks_are p n ys rows tops gaps m1 m2 mask hl e_ys size e_rows e_tops e1 e2 e3 e4 i hi =
+  let on : ℕ → Bool = λ a. spr_in_range p.scanline (get_or p.oam a 0) p.ctrl_out in
+  let who = 4 * (n + i / 4) in
+  let lane : get_or mask i false ≡ on (n * 4 + i) =
+    one-lane p.oam ys rows tops gaps m1 m2 mask (n * 4) p.scanline (sprite_height_nat p.ctrl_out) i
+      e_ys size e_rows e_tops e1 e2 e3 e4 hl hi in
+  let bit : test_bit (bitmask mask) i ≡ on (n * 4 + i) = test_bit-bitmask mask i ∙ lane in
+  let pick : (on (n * 4 + i) && eqb (i % 4) 0) ≡ (eqb (i % 4) 0 && on who) =
+    elim_bool (eqb (i % 4) 0)
+      (λ e.
+        let whole : i % 4 ≡ 0 = (eqb-eq-true_iff (i % 4) 0).0 e in
+        let at : n * 4 + i ≡ who = omega (whole) in
+        (λ k. on (at k) && e k) ∙ and_true (on who) ∙ (λ k. sym e k && on who))
+      (λ e. (λ k. on (n * 4 + i) && e k) ∙ and_false (on (n * 4 + i)) ∙ (λ k. sym e k && on who)) in
+  test_bit-bit_and (bitmask mask) 286331153 i ∙ (λ k. bit k && fourth i hi k) ∙ pick
+
+both-true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both-true true true _ = (refl, refl)
+both-true true false h = absurd (true≢false (sym h))
+both-true false _ h = absurd (true≢false (sym h))
+
+-- The marks from sprite `n` on: bit `4 * j` is for sprite `n + j`.
+seen-at :
+  (p : Ppu) (n bits j : ℕ) → Marks p (n / 8 * 8) bits → n % 8 + j < 8 →
+  test_bit (bits / 2 ^ (n % 8 * 4)) (4 * j) ≡ on_line p (n + j)
+seen-at p n bits j h hj =
+  let i = n % 8 * 4 + 4 * j in
+  let low : i < 32 = omega (hj) in
+  let whole : i % 4 ≡ 0 = omega in
+  let who : n / 8 * 8 + i / 4 ≡ n + j = omega in
+  test_bit-div-two-pow (n % 8 * 4) bits (4 * j)
+  ∙ h i low
+  ∙ (λ k. eqb_yes (i % 4) 0 whole k && on_line p (who k))
+
+-- No mark from there on: none of the sprites up to the next eight is on the line.
+pub none_here :
+  (p : Ppu) (n bits : ℕ) → Marks p (n / 8 * 8) bits → bits / 2 ^ (n % 8 * 4) ≡ 0 →
+  NoneOn p n (n / 8 * 8 + 8)
+none_here p n bits h none j h1 h2 =
+  let i = j - n in
+  let room : n % 8 + i < 8 = omega (h1, h2) in
+  let at : j ≡ n + i = omega (h1) in
+  ap (on_line p) at
+  ∙ sym (seen-at p n bits i h room)
+  ∙ (λ k. test_bit (none k) (4 * i))
+  ∙ zero-test_bit (4 * i)
+
+-- The lowest mark is the first of them that is.
+pub first_here :
+  (p : Ppu) (n bits count : ℕ) → Marks p (n / 8 * 8) bits → bits < 4294967296 →
+  let here = bits / 2 ^ (n % 8 * 4) in
+  here ≢ 0 → TrailingZeros 64 here count →
+  let at = n + count / 4 in
+  (at < n / 8 * 8 + 8) × NoneOn p n at × (on_line p at ≡ true)
+first_here p n bits count h small some zeros =
+  let s = n % 8 * 4 in
+  let here = bits / 2 ^ s in
+  let i = s + count in
+  let who = n / 8 * 8 + i / 4 in
+  let above : 0 < here = omega (some) in
+  let one : here / 2 ^ count % 2 ≡ 1 = (zeros.below_one above).1 in
+  let bit : test_bit here count ≡ true = test_bit_def here count ∙ eqb_yes (here / 2 ^ count % 2) 1 one in
+  let mark : test_bit bits i ≡ true = sym (test_bit-div-two-pow s bits count) ∙ bit in
+  let low : i < 32 =
+    elim_bool (leb 32 i)
+      (λ e.
+        let far : 32 ≤ i = (leb-eq-true_iff 32 i).0 e in
+        absurd (true≢false (sym mark ∙ test_bit_of_lt-two-pow 32 bits i small far)))
+      (λ e. (leb-eq-false_iff 32 i).0 e) in
+  let both = both-true (eqb (i % 4) 0) (on_line p who) (sym (h i low) ∙ mark) in
+  let whole : i % 4 ≡ 0 = (eqb-eq-true_iff (i % 4) 0).0 both.0 in
+  let same : who ≡ n + count / 4 = omega (whole) in
+  let earlier : NoneOn p n (n + count / 4) = λ j h1 h2.
+    let k = j - n in
+    let at : j ≡ n + k = omega (h1) in
+    let less : 4 * k < count = omega (h1, h2) in
+    let room : n % 8 + k < 8 = omega (less, low) in
+    let clear : test_bit here (4 * k) ≡ false =
+      (λ m. sym (ltb_yes (4 * k) count less) m && test_bit here (4 * k))
+      ∙ sym (test_bit-mod-two-pow count here (4 * k))
+      ∙ (λ m. test_bit (zeros.zeros m) (4 * k))
+      ∙ zero-test_bit (4 * k) in
+    ap (on_line p) at ∙ sym (seen-at p n bits k h room) ∙ clear in
+  (omega (low), earlier, ap (on_line p) (sym same) ∙ both.1)
+
+-- Two stretches without one after another.
+pub none_joined : (p : Ppu) (n m k : ℕ) → NoneOn p n m → NoneOn p m k → NoneOn p n k
+none_joined p n m k h1 h2 j a b =
+  elim_bool (ltb j m)
+    (λ e. h1 j a ((ltb-eq-true_iff j m).0 e))
+    (λ e. h2 j ((ltb-eq-false_iff j m).0 e) b)
