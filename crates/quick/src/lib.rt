@@ -31,6 +31,7 @@ use cpu::{block, Pins};
 use nes::{access_at, clock, Input, Nes, Output};
 use nes::dma::BusOwner;
 use pages::Pages;
+use ppu::many;
 use scroll::Scroll;
 
 /// What a fast run keeps besides the console.
@@ -209,6 +210,7 @@ fn settle_board(nes: &mut Nes, quick: &mut Quick) {
 /// Works out how long the picture chip may stay behind from here.
 fn look_ahead(nes: &Nes, quick: &mut Quick) {
     quick.quiet = quiet::picture_cycles(nes).saturating_sub(quick.owed);
+    quick.pages.rest(&nes.cart, many::rests(&nes.ppu));
     if quick.quiet < block::LONGEST {
         // Something is about to happen. Looking again pays when it is over.
         quick.near = quick.quiet + 2;
@@ -245,18 +247,19 @@ fn step(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output) {
     let idle = quiet::dmc_idle(nes);
     // A sample may come from where the board listens.
     let listens = quick.pages.watched || quick.pages.hears_reads || quick.pages.looks;
-    if quick.quiet > 1 && !copies && (idle || !listens) {
-        if !quick.pages.shows(&nes.cart, pins) {
-            apart(nes, quick, input, pins, idle);
+    let shows = quick.pages.shows(&nes.cart, pins);
+    if quick.quiet > 1 && !copies && (idle || !listens) && !shows {
+        apart(nes, quick, input, pins, idle);
+        return;
+    }
+    let chips = pins.addr >= 0x4000 && pins.addr < 0x4020;
+    if idle && !copies && !chips && !quick.pages.hears_reads && !(quick.pages.looks && shows) && still(nes, quick, 1) {
+        let near = quick.quiet <= 1;
+        if !near && pins.write && pins.addr < 0x4000 && hides(nes, quick, input, pins, out) {
             return;
         }
-        if idle && pins.addr != 0x4016 && !quick.pages.hears_reads && !quick.pages.looks && still(nes, quick, 1) {
-            if pins.write && pins.addr < 0x4000 && hides(nes, quick, input, pins, out) {
-                return;
-            }
-            reach(nes, quick, input, pins, out);
-            return;
-        }
+        reach(nes, quick, input, pins, near, out);
+        return;
     }
     settle_sound(nes, quick);
     settle_board(nes, quick);
@@ -312,16 +315,18 @@ fn hides(nes: &mut Nes, quick: &mut Quick, input: Input, pins: Pins, out: &mut O
 }
 
 /// One cycle that the picture chip has a part in, up to its access. The rest
-/// of the cycle is owed like the cycles after it.
-fn reach(nes: &mut Nes, quick: &mut Quick, input: Input, pins: Pins, out: &mut Output) {
+/// of the cycle is owed like the cycles after it, but not if something is
+/// about to happen (`near`).
+fn reach(nes: &mut Nes, quick: &mut Quick, input: Input, pins: Pins, near: bool, out: &mut Output) {
     let t = ppu::timing::region_timing(nes.region);
     let row = nes.ppu.scanline;
     let ppu = pins.addr < 0x4000;
     // Between the event that began the blank and the one that ends it.
     let blank = row > t.vblank_start_line && row < t.pre_render_line;
-    if ppu && !blank && (pins.addr & 7 == 7 || pins.addr & 7 == 2) {
+    if near || ppu && !blank && (pins.addr & 7 == 7 || pins.addr & 7 == 2) {
         sync(nes, quick, out);
     }
+    let blank = blank && !near;
     let at = access_at(clock::timing(nes.region), BusOwner::Cpu, pins.write, pins.addr, blank || nes.ppu.blank_line(), !blank && nes.ppu.renders());
     follow_to(nes, quick, at, out);
     if quick.sounds {
@@ -331,7 +336,8 @@ fn reach(nes: &mut Nes, quick: &mut Quick, input: Input, pins: Pins, out: &mut O
         quick.polls = POLLS;
     }
     let odd = nes.apu.odd_cycle != (quick.behind & 1 == 1);
-    let rest = quick.polls > 0 || cart::timing::mixes(&nes.cart);
+    let delays = quick.polls > 0 || cart::timing::mixes(&nes.cart);
+    let rest = near || delays && ppu && pins.write;
     single::reached(nes, &mut quick.pages, quick.draw, pins, at, input, odd, rest, out);
     passes(nes, quick);
     quick.owed = 1;
@@ -339,7 +345,11 @@ fn reach(nes: &mut Nes, quick: &mut Quick, input: Input, pins: Pins, out: &mut O
     if quick.pages.turns {
         quick.pages.refresh_program(&nes.cart);
     }
-    look_ahead(nes, quick);
+    if near {
+        quick.quiet = 0;
+    } else {
+        look_ahead(nes, quick);
+    }
 }
 
 /// The sound chips are one more cycle behind.
