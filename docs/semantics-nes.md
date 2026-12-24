@@ -23,6 +23,19 @@ the DMA unit, and the cartridge if it notices (`cart_reset`). Whether the PPU do
 (`Nes::set_reset_dot_offset`), so `progress` bounds the
 dots to vertical blank by `bounded` alone on that cycle.
 
+`cycle` knows the button only as something that is pressed: it goes on with the reset sequence whether the line is
+still low or not. The time for which it stays low is `Nes::hold_reset` (`specs.hold_reset_spec`), one CPU cycle a
+call, right after the `cycle` in which the line fell. The CPU, the APU, the DMA unit and the cartridge's side of M2
+stand still, since low `/RST` holds the CPU and turns its pins off
+([`CPU_pinout`](https://www.nesdev.org/wiki/CPU_pinout)). The PPU stands still too where the reset is wired to it,
+and otherwise goes on with the picture
+([`PPU_pinout`](https://www.nesdev.org/wiki/PPU_pinout): "the screen does not clear as you hold down the reset
+button"). On a front loader the time therefore changes nothing but the count of cycles; on a Famicom it decides where
+in the picture the game starts again. The console needs two cycles more from the release to the first instruction than
+the seven of the sequence. They are in the PPU's lead at power-on and on a front loader (`clock::RELEASE_LEAD`), and
+on a Famicom they are part of the time given. `UNPINNED`: that the halves of the APU's cycle and the clocks' position
+are the same after it.
+
 Hardware sources for console variants:
 [`CPU_pinout`](https://www.nesdev.org/wiki/CPU_pinout),
 [`Controller_reading`](https://www.nesdev.org/wiki/Controller_reading),
@@ -481,8 +494,8 @@ Starting from `STX $4015` (`$10`) at `t = 0`:
 Other remaining items from issue #24 (outside DMA): `cycle_spec` in
 [`MemoryMap.antt:299-306`](../crates/nes/specs/MemoryMap.antt) still uses unbounded `ℕ` `+`
 instead of `% 2 ^ 64` (unlike `Nes::cycle` and `nes_cycle_post`); cartridge bus visibility outside
-`$4020-$FFFF` (Finding 7), `OUT1`/`OUT2` latches (Finding 8), expansion input bits `D1`–`D4`, and
-reset pin 6-M2-clock timing remain unmodeled.
+`$4020-$FFFF` (Finding 7), `OUT1`/`OUT2` latches (Finding 8), and expansion input bits `D1`–`D4`
+remain unmodeled.
 
 ## Status of `cycle_spec` instance and R1 field mapping
 

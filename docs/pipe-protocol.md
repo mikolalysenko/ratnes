@@ -130,6 +130,16 @@ Steps `<count>` CPU cycles (decimal `u64`) via `Nes::cycle` with `want_audio = f
 
 - Reply: `ok cycles <count> <frames> <cycles> <scanline> <dot>\n`
 
+### `hold_reset <count>`
+
+Keeps the reset button down for `<count>` CPU cycles more (decimal `u64`) via `Nes::hold_reset`, right after
+a `step_cycles 1 <pad0> <pad1> reset`, whose cycle has put the CPU at the start of its reset sequence. The
+CPU, the APU and the cartridge's side of the CPU's clock stand still; the PPU goes on with the picture unless
+the console wires its reset to it (`--reset-wiring`). It is an error if the last cycle wasn't one with `reset`.
+Not recorded into `--record`.
+
+- Reply: `ok cycles <count> <frames> <cycles> <scanline> <dot>\n`
+
 ### `step_subframe <hex_pairs>`
 
 Steps through a non-empty sequence of 1 to 1000 controller input records encoded as contiguous

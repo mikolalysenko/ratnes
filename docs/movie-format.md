@@ -157,7 +157,9 @@ unambiguous and replay requires no lookahead:
   for one cycle followed by an event without `r` on `<cycle> + 1` produces the
   same 7-cycle CPU reset sequence (and PPU/APU/DMA reset) as holding it longer;
   a subsequent event with `r` does not re-trigger reset unless an intervening
-  event or frame boundary first released it.
+  event or frame boundary first released it. How long a button stayed down is
+  not in a movie; `ratnes run --reset-hold N` adds a time after each `f` line's
+  reset, in which the CPU stands still.
 - **Power (`p`):** `p` is an instantaneous action, not a held level. Immediately
   before cycle `<cycle>` executes, the console is re-created via
   `Nes::power_on` using the movie's `PowerOn` parameters; then cycle `<cycle>`

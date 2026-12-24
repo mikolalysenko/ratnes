@@ -714,7 +714,9 @@ pinout](https://www.nesdev.org/wiki/CPU_pinout): "When low, holds CPU in reset s
 released, CPU starts executing code (read $FFFC, read $FFFD, ...) after 6 M2 clocks." **NESdev
 contradicts ratnes**; it matters only when `/RST` is held for more than a few cycles (the old
 harness held it for a frame; a real button press holds it for much longer, for a time no movie
-records).
+records). **Resolved since (issue #36):** `Nes::hold_reset` is a cycle
+with the line low, in which the CPU stands still and a Famicom's PPU goes on; `ratnes run --reset-hold N`
+puts `N` of them after a movie's reset. The default is none, as in Mesen.
 
 **R3. An NMI latched just before a reset.** In ratnes an NMI edge latched in the cycle before
 `/RST` falls survives the reset sequence and is taken after the reset handler's first
