@@ -1,0 +1,150 @@
+//! The sound chips' levels from change to change.
+//!
+//! Each channel goes its own way, so that the changes in a stretch of cycles are those of its channels put in
+//! order. The chip itself is left alone here: `many::sound` takes it through the same cycles in one step.
+#![dialect(Rust)]
+
+ghost { from Prim.Native.Nat use min };
+
+use crate::board::mmc5::vram_byte;
+use crate::board::mmc5_sound::{FIRST, FRAME, FRAME_CYCLES, HALF, MMC5_VRAM, SECOND};
+use crate::board::sound::vram_word;
+use crate::heard::{add, HeldSound};
+use crate::{Board, Cart};
+
+pub fn least(a: u32, b: u32) -> u32
+    ensures sem { result ≡ min a b }
+{
+    if a < b { a } else { b }
+}
+
+/// A level that goes to and fro between two. Its next change is in cycle `next`, the stretch's first being 0, or
+/// in one that is far enough if there is none.
+#[derive(Clone, Copy)]
+struct Wave {
+    next: u32,
+    /// The level that comes with the change, and its cycles.
+    level: u16,
+    cycles: u32,
+    /// The same for the change after it.
+    other: u16,
+    rest: u32,
+}
+
+/// Takes the wave past its next change if that comes in cycle `at`, and gives the level that it has then. Before the
+/// change it is `now`.
+#[inline(always)]
+fn past(w: &mut Wave, at: u32, now: u16) -> u16
+    requires room { w.old.next ≡ at → w.old.next + w.old.cycles < 2 ^ 32 }
+    ensures sem { w.new ≡ specs.wave_past w.old at }
+    ensures level { result ≡ specs.level_past w.old at now }
+{
+    if w.next != at {
+        return now;
+    }
+    let was = *w;
+    *w = Wave { next: was.next + was.cycles, level: was.other, cycles: was.rest, other: was.level, rest: was.cycles };
+    was.level
+}
+
+/// A level that stays.
+fn flat() -> Wave
+    ensures sem { result ≡ specs.wave_flat }
+{
+    Wave { next: 0xFFFF_FFFF, level: 0, cycles: 0, other: 0, rest: 0 }
+}
+
+/// A channel with `around` steps, of which `up` have the level `inner` and the others `outer`. It is `at` steps
+/// after the first of those. Its next step is in cycle `first`, and then one comes every `period` cycles.
+fn wave(first: u32, period: u32, at: u32, up: u32, around: u32, inner: u16, outer: u16) -> Wave
+    requires early { first ≤ 1048576 }
+    requires short { around * period ≤ 1048576 }
+    requires place { at < around }
+    requires some { up < around }
+    ensures sem { result ≡ specs.wave_from first period at up around inner outer }
+{
+    let down = around - up;
+    if at < up {
+        Wave {
+            next: first + (up - at - 1) * period,
+            level: outer,
+            cycles: down * period,
+            other: inner,
+            rest: up * period,
+        }
+    } else {
+        Wave {
+            next: first + (around - at - 1) * period,
+            level: inner,
+            cycles: up * period,
+            other: outer,
+            rest: down * period,
+        }
+    }
+}
+
+// ---- Nintendo MMC5. https://www.nesdev.org/wiki/MMC5_audio ----
+
+/// The cycles before the one with the next step of the envelopes and length counters. None for another board, nor
+/// for a state that no program brings the chip to.
+pub fn mmc5_room(cart: &Cart) -> u32
+    ensures sem { result ≡ specs.mmc5_room cart.now }
+{
+    match &cart.board {
+        Board::Mmc5(_) => {}
+        _ => return 0,
+    }
+    if cart.vram.len() < MMC5_VRAM {
+        return 0;
+    }
+    if vram_byte(&cart.vram, FIRST + 5) >= 8 || vram_byte(&cart.vram, SECOND + 5) >= 8 {
+        return 0;
+    }
+    (FRAME_CYCLES - 1).saturating_sub(vram_word(&cart.vram, FRAME)) as u32
+}
+
+/// What an MMC5 puts out in the next `cycles`.
+pub fn mmc5(cart: &Cart, cycles: u32, out: &mut Vec<HeldSound>)
+    requires some { 0 < cycles }
+    requires calm { cycles ≤ specs.mmc5_room cart.now }
+    ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.sounds_each cycles cart.now }
+{
+    let mut sound = cart.sound();
+    let mut first = mmc5_wave(&cart.vram, FIRST);
+    let mut second = mmc5_wave(&cart.vram, SECOND);
+    let mut from: u32 = 0;
+    let mut at = least(first.next, second.next);
+    while at < cycles {
+        if at > from {
+            add(out, sound, at - from);
+            from = at;
+        }
+        sound.level = past(&mut first, at, sound.level);
+        sound.second = past(&mut second, at, sound.second);
+        at = least(first.next, second.next);
+    }
+    add(out, sound, cycles - from);
+}
+
+/// The pulse whose bytes begin at `at`. Its wave has eight steps, and its timer counts in every second cycle.
+/// https://www.nesdev.org/wiki/APU_Pulse
+fn mmc5_wave(vram: &[u8], at: usize) -> Wave
+    requires inside { at ≤ 1038 }
+    ensures sem { result ≡ specs.mmc5_wave vram.now at }
+{
+    let control = vram_byte(vram, at);
+    let volume = if (control & 0x10) != 0 { control & 0x0F } else { vram_byte(vram, at + 9) } as u16;
+    if vram_byte(vram, at + 6) == 0 || volume == 0 {
+        return flat();
+    }
+    let half: u32 = if vram_byte(vram, HALF) != 0 { 1 } else { 0 };
+    let first = 2 * vram_word(vram, at + 3) as u32 + 1 - half;
+    let period = 2 * ((vram_word(vram, at + 1) & 0x07FF) as u32 + 1);
+    let step = (vram_byte(vram, at + 5) as u32 + 7) & 0x07;
+    // From place 1 on so many steps are high, or low with the last duty.
+    let duty = control >> 6;
+    let up: u32 = if duty == 0 { 1 } else if duty == 2 { 4 } else { 2 };
+    let inner = if duty == 3 { 0 } else { volume };
+    let outer = if duty == 3 { volume } else { 0 };
+    wave(first, period, step, up, 8, inner, outer)
+}
