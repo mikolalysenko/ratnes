@@ -56,7 +56,9 @@ struct Slot {
     bytes: Vec<u8>,
     frame_index: u64,
     total_cycles: u64,
-    recorded_len: usize,
+    /// The inputs that led here, with `--movie-out`: another branch can be as long.
+    recorded: Vec<Frame>,
+    sound: crate::wav::Resampler,
 }
 
 struct Session {
@@ -67,6 +69,8 @@ struct Session {
     power_on: PowerOn,
     resampler: crate::wav::Resampler,
     fast: crate::vt::Fast,
+    /// The reply in the making.
+    bytes: Vec<u8>,
     slots: Vec<Option<Slot>>,
     movie_out: Option<String>,
     recorded: Vec<Frame>,
@@ -183,6 +187,7 @@ fn init_session(options: &Options) -> Option<Session> {
         power_on,
         resampler,
         fast: crate::vt::Fast::new(crate::console::standard_pads()),
+        bytes: Vec::with_capacity(VIDEO_BYTES + 4096),
         slots,
         movie_out: options.movie_out.clone(),
         recorded: Vec::new(),
@@ -497,15 +502,15 @@ fn handle_step<W: Write>(
     s.total_cycles += s.nes.counters.cycles.wrapping_sub(cycles_before);
     s.frame_index += 1;
 
-    let audio_bytes = drain_audio_bytes(s);
-    let payload_len = (24 + VIDEO_BYTES + audio_bytes.len()) as u32;
+    let audio_len = s.resampler.samples.len() * 2;
+    let payload_len = (24 + VIDEO_BYTES + audio_len) as u32;
     write_header(out, MSG_FRAME, 0, seq, payload_len)?;
 
     let mut meta = [0u8; 24];
     let fi = s.frame_index.to_le_bytes();
     let tc = s.total_cycles.to_le_bytes();
     let vl = (VIDEO_BYTES as u32).to_le_bytes();
-    let al = (audio_bytes.len() as u32).to_le_bytes();
+    let al = (audio_len as u32).to_le_bytes();
     let mut i = 0;
     while i < 8 {
         meta[i] = fi[i];
@@ -519,8 +524,11 @@ fn handle_step<W: Write>(
         j += 1;
     }
     out.write_all(&meta)?;
-    write_pixels_raw(&s.out.video.pixels, out)?;
-    out.write_all(&audio_bytes)?;
+    s.bytes.clear();
+    crate::wire::put_pixels(&s.out.video.pixels, &mut s.bytes);
+    crate::wire::put_samples(&s.resampler.samples, &mut s.bytes);
+    s.resampler.samples.clear();
+    out.write_all(&s.bytes)?;
     out.flush()
 }
 
@@ -544,7 +552,8 @@ fn handle_save<W: Write>(
         bytes,
         frame_index: s.frame_index,
         total_cycles: s.total_cycles,
-        recorded_len: s.recorded.len(),
+        recorded: s.recorded.clone(),
+        sound: s.resampler.place(),
     });
     send_ack(out, seq, MSG_SAVE, slot as u8, len)
 }
@@ -571,13 +580,10 @@ fn handle_load<W: Write>(
     }
     s.frame_index = saved.frame_index;
     s.total_cycles = saved.total_cycles;
-    let rec_len = saved.recorded_len;
     let state_len = saved.bytes.len() as u32;
-    if s.movie_out.is_some() && rec_len < s.recorded.len() {
-        s.recorded.truncate(rec_len);
-    }
+    s.recorded = saved.recorded.clone();
+    s.resampler = saved.sound.clone();
     s.out.audio.clear();
-    s.resampler.samples.clear();
     send_ack(out, seq, MSG_LOAD, slot as u8, state_len)
 }
 
@@ -620,31 +626,6 @@ fn power_cycle(s: &mut Session) -> bool {
     true
 }
 
-fn drain_audio_bytes(s: &mut Session) -> Vec<u8> {
-    let mut bytes: Vec<u8> = Vec::with_capacity(s.resampler.samples.len() * 2);
-    let mut j = 0;
-    while j < s.resampler.samples.len() {
-        let pair = s.resampler.samples[j].to_le_bytes();
-        bytes.push(pair[0]);
-        bytes.push(pair[1]);
-        j += 1;
-    }
-    s.resampler.samples.clear();
-    bytes
-}
-
-fn write_pixels_raw<W: Write>(pixels: &[u16; PIXEL_COUNT], out: &mut W) -> io::Result<()> {
-    let mut raw: Vec<u8> = Vec::with_capacity(VIDEO_BYTES);
-    let mut i = 0;
-    while i < PIXEL_COUNT {
-        let pair = (pixels[i] & 0x01FF).to_le_bytes();
-        raw.push(pair[0]);
-        raw.push(pair[1]);
-        i += 1;
-    }
-    out.write_all(&raw)
-}
-
 fn write_recording(s: &Session) -> bool {
     let path = match &s.movie_out {
         Some(p) => p,
@@ -654,7 +635,7 @@ fn write_recording(s: &Session) -> bool {
     m.header.region = crate::run::to_movie_region(s.region);
     m.header.power_on = to_movie_power_on(s.power_on);
     m.header.rom_sha256 = Some(movie::sha256::sha256(&s.image));
-    m.header.rom_md5 = Some(crate::run::prg_chr_md5(&s.nes.cart.rom.prg, &s.nes.cart.rom.chr));
+    m.header.rom_md5 = crate::run::image_md5(&s.image);
     m.header.ports = [PortDevice::Gamepad, PortDevice::Gamepad];
     m.header.expansion = ExpansionDevice::None;
     let mut i = 0;

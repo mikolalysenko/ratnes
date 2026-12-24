@@ -15,6 +15,8 @@ ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm] [--reset-wiring fro
 - `ROM` is an iNES or NES 2.0 image, or a `.fds` disk image with `--fds-bios FILE` ([docs/disk-system.md](disk-system.md)).
 - `--movie FILE` loads an `.fm2` or `.rnm` movie, applies its `PowerOn` parameters at startup, and
   enables the `step_movie` command.
+  A movie with `e` lines (cycle events) is played as `ratnes run` plays it, but can't be combined with
+  `--record`, which holds whole frames.
 - `--force` bypasses the ROM hash mismatch check when loading `--movie`.
 - `--record FILE.rnm` records every executed frame (`step`, `step_n`, `step_movie`, `reset`) and
   writes the resulting `.rnm` movie on `quit` or end-of-input.
@@ -191,14 +193,25 @@ program counter without stepping the machine.
 
 Steps one frame using the next frame from the movie passed with `--movie`. If the movie frame has
 its `power` flag set, the machine is power-cycled first (matching `ratnes run`). Advances the movie
-cursor by 1.
+cursor by 1. The movie's `e` lines take effect at their cycles, which are counted over the movie's own
+frames and go on when the power is switched. A movie with nothing but `e` lines lasts to the end of the frame in
+which the last one comes.
 
 - Reply: `frame <frames> <cycles> <video_len> <audio_len>\n<video><audio>end\n`
 - Errors: `err no movie loaded`, `err end of movie`.
 
+### `skip_movie <count>`
+
+Does what `<count>` `step_movie` commands do, without sending pictures or sound. It stops early where the movie
+ends.
+
+- Reply: `ok skipped <done> <cursor> <frames> <cycles>\n`, where `<done>` is the number of frames played.
+- Errors: `err no movie loaded`, `err end of movie` if there was no frame left to begin with.
+
 ### `movie`
 
-Reports the loaded movie's playback cursor and total frame count (`0 0` when no movie is loaded).
+Reports the loaded movie's playback cursor and total frame count (`0 0` when no movie is loaded). A movie with
+nothing but `e` lines has the total 0.
 
 - Reply: `ok movie <cursor> <total>\n`
 
@@ -227,7 +240,11 @@ after the single space following `save` (so paths containing spaces are allowed)
 
 ### `load <path>`
 
-Reads `<path>` and restores it with `Nes::restore`. On error, the machine state is left unchanged.
+Reads `<path>` and restores it with `Nes::restore`. On error, the machine state is left unchanged. The sound
+begins a new sample here, so the same state followed by the same inputs always gives the same sound.
+
+With `--record` the recording goes back to the inputs that led to that state. It can only be one that this session
+saved: nothing says how the console came to any other, and `load` refuses it. The movie's cursor stays where it is.
 
 - Reply: `ok loaded <frames> <cycles>\n`
 

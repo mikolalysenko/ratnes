@@ -147,12 +147,10 @@ def export_clip(
             # Fast-forward to start_frame before capturing.
             if start_frame > 0:
                 if movie_info is not None:
-                    for _ in range(start_frame):
-                        res = session.step_movie()
-                        if res is None:
-                            raise VideoExportError(
-                                f"movie ended at frame {session.movie_cursor} before --start {start_frame}"
-                            )
+                    if session.skip_movie(start_frame) != start_frame:
+                        raise VideoExportError(
+                            f"movie ended at frame {session.movie_cursor} before --start {start_frame}"
+                        )
                 else:
                     session.step_n(start_frame, 0, 0)
 
