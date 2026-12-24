@@ -1,0 +1,826 @@
+-- How long the three flags that a read of `$2002` shows stay as they are: the vertical blank, sprite 0's
+-- hit and the sprite overflow. `Stays` says it for a number of dots, whatever cartridge and screen each
+-- of them finds, since the cartridge makes steps of its own in between.
+--
+-- Here are the cases that a look at a few fields settles, whatever else goes on in the chip:
+--
+-- - The vertical blank's flag only moves in two dots of a frame (`vblank_stays`).
+-- - A flag that is up stays up till the line before the picture clears it.
+-- - Nothing hits sprite 0 while the background or the sprites are off, nor below the picture.
+-- - Nothing raises the overflow flag where no sprite is evaluated.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+-- - https://www.nesdev.org/wiki/PPU_frame_timing
+-- - https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Background use access_lands, bg_fetch_step, bg_shift
+from Rattle.ppu.specs.Choice use and_false, cond_holds, cond_off, cond_on, elim_bool, leb_yes, ltb_no
+from Rattle.ppu.specs.Events use dots_to_event, no_event, tick_between
+from Rattle.ppu.specs.Facts use PpuBeamValid, ppu_tick_keeps_region, tick-flags, tick_follows_next_pos
+from Rattle.ppu.specs.Jump use HalfOff, half_off_misses
+from Rattle.ppu.specs.Many use decay_is_fade, fade, latch_of, owned, ppu_dot, tick_is_dot, with_latch
+from Rattle.ppu.specs.Pixel use
+    pixel_advance, pixel_capture, pixel_choose, pixel_colored, pixel_held, pixel_own_address, pixel_step,
+    pixel_step_body
+from Rattle.ppu.specs.Ppu use
+    ppu_clear_flags, ppu_count_waits, ppu_end_dot, ppu_finish, ppu_line_body,
+    ppu_picture_body, ppu_pre_render_body, ppu_prefetch_body, ppu_reload_v, ppu_sprite_fetch_body,
+    ppu_sprite_latch_body, ppu_tick, ppu_tick_blank, ppu_tick_line, ppu_tick_mask, ppu_tick_picture,
+    ppu_tick_pre_render, ppu_tick_prefetch, ppu_tick_sprite_fetch, ppu_tick_sprite_latch,
+    ppu_tick_visible, ppu_tick_visible_d0, ppu_visible_body, ppu_visible_d0_body
+from Rattle.ppu.specs.Registers use data_only, reg_finish_body
+from Rattle.ppu.specs.Sprites use
+    spr_apply_counting_reset, spr_clear_body, spr_clear_step, spr_copy_step, spr_fetch_body,
+    spr_fetch_oam, spr_fetch_oam_body, spr_latch_row, spr_only, spr_pattern_body, spr_pre_render_body,
+    spr_shift_one, spr_shift_steps, spr_switch_body, spr_switch_step, spr_turn_rows
+from Rattle.ppu.specs.Timing use
+    advance_dot_ppu, finish_frame_ppu, lines_for, next_pos, ppu_is_rendering, region_timing, skip_last_dot
+from Rattle.ppu.specs.Units use mixed, visible_is
+from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ⊤, ◌&&◌, ◌||◌
+from native.Bool use ltb-eq-true_iff
+from native.List use get_or, set
+from std.Bool use true≢false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What is said ----
+
+-- After each of the next `n` dots `view` of the chip is what it is now.
+unfoldable pub Stays : {A : Type 0} → (Ppu → A) → ℕ → Ppu → Type 0
+Stays _ zero _ = ⊤
+Stays view (suc n) p =
+  (c : Cart) (vid : Video) →
+  let q = (ppu_tick p c vid).0 in
+  (view q ≡ view p) × Stays view n q
+
+-- `view` stays as long as some `inv` goes on from dot to dot. After the last dot nothing need hold.
+pub stays_by :
+  {A : Type 0} (view : Ppu → A) (inv : ℕ → Ppu → Type 0) →
+  ((n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → inv (suc n) p →
+    let q = (ppu_tick p c vid).0 in
+    (view q ≡ view p) × (0 < n → inv n q)) →
+  (n : ℕ) (p : Ppu) → (0 < n → inv n p) → Stays view n p
+unfolding Stays
+stays_by _ _ _ zero _ _ = tt
+stays_by view inv step (suc n) p h =
+  λ c vid.
+    let some : 0 < suc n = omega in
+    let now = step n p c vid (h some) in
+    (now.0, stays_by view inv step n (ppu_tick p c vid).0 now.1)
+
+-- What stays for `n` dots stays for fewer.
+pub stays_less :
+  {A : Type 0} (view : Ppu → A) (m n : ℕ) (p : Ppu) → m ≤ n → Stays view n p → Stays view m p
+unfolding Stays
+stays_less _ zero _ _ _ _ = tt
+stays_less _ (suc m) zero _ h _ = absurd (omega (h))
+stays_less view (suc m) (suc n) p h s =
+  λ c vid.
+    let now = s c vid in
+    let less : m ≤ n = omega (h) in
+    (now.0, stays_less view m n (ppu_tick p c vid).0 less now.1)
+
+-- Three things that stay do so together.
+pub stays_three :
+  {A B C : Type 0} (f : Ppu → A) (g : Ppu → B) (h : Ppu → C) (n : ℕ) (p : Ppu) →
+  Stays f n p → Stays g n p → Stays h n p → Stays {A = A × B × C} (λ q. (f q, g q, h q)) n p
+unfolding Stays
+stays_three _ _ _ zero _ _ _ _ = tt
+stays_three f g h (suc n) p a b e =
+  λ c vid.
+    let x = a c vid in
+    let y = b c vid in
+    let z = e c vid in
+    ((λ i. (x.0 i, y.0 i, z.0 i)), stays_three f g h n (ppu_tick p c vid).0 x.1 y.1 z.1)
+
+-- The three flags that a read of `$2002` shows.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+abbrev pub status_flags : Ppu → (Bool × Bool × Bool)
+status_flags p = (p.vblank, p.sprite0_hit, p.sprite_overflow)
+
+-- That they stay as they are for `n` dots.
+abbrev pub FlagsStay : ℕ → Ppu → Type 0
+FlagsStay n p = Stays status_flags n p
+
+-- ---- A dot, field by field ----
+
+-- `p` after a dot of decay, which only the I/O latch shows.
+abbrev faded : Ppu → Ppu
+faded p = with_latch p (fade p.latch_decay_dots (latch_of p))
+
+tick-is : (p : Ppu) (c : Cart) (vid : Video) → (ppu_tick p c vid).0 ≡ (ppu_dot (faded p) c vid).0
+tick-is p c vid =
+  ap (λ (r : Ppu × Cart × Video). r.0)
+    (tick_is_dot p c vid ∙ ap (λ x. ppu_dot x c vid) (decay_is_fade p))
+
+pick :
+  {A B : Type 0} (b : Bool) (x y : A) (f : A → B) (u v : B) →
+  f x ≡ u → f y ≡ v → f (cond b x y) ≡ cond b u v
+pick true _ _ _ _ _ hx _ = hx
+pick false _ _ _ _ _ _ hy = hy
+
+-- What holds of each value where it is chosen holds of the choice.
+cond-each :
+  {A : Type 0} (P : A → Type 0) (b : Bool) (x y : A) → (b ≡ true → P x) → (b ≡ false → P y) → P (cond b x y)
+cond-each _ true _ _ hx _ = hx refl
+cond-each _ false _ _ _ hy = hy refl
+
+-- What holds wherever the beam is holds after it has moved on.
+beam-holds :
+  (P : Ppu → Type 0) (p : Ppu) (t : RegionTiming) →
+  ((l d n : ℕ) (o : Bool) → P (record p { scanline = l; dot = d; frame = n; odd_frame = o })) →
+  P (advance_dot_ppu p t)
+beam-holds P p t h =
+  let nd = (p.dot + 1) % 65536 in
+  let nl = (p.scanline + 1) % 65536 in
+  let done : P (finish_frame_ppu p) = h 0 0 ((p.frame + 1) % 18446744073709551616) (not p.odd_frame) in
+  cond_holds P (skip_last_dot t p) _ _ done
+    (cond_holds P (leb t.dots_per_line nd) _ _
+      (cond_holds P (leb t.lines_per_frame nl) _ _ done (h nl 0 p.frame p.odd_frame))
+      (h p.scanline nd p.frame p.odd_frame))
+
+-- So it leaves alone what `f` looks at, if that is not the beam.
+beam-keeps :
+  {A : Type 0} (f : Ppu → A) (p : Ppu) (t : RegionTiming) →
+  ((l d n : ℕ) (o : Bool) → f (record p { scanline = l; dot = d; frame = n; odd_frame = o }) ≡ f p) →
+  f (advance_dot_ppu p t) ≡ f p
+beam-keeps f p t h = beam-holds (λ q. f q ≡ f p) p t h
+
+late-keeps :
+  {A : Type 0} (f : Ppu → A) → ((q r : Ppu) → f (data_only q r) ≡ f q) →
+  (late : Bool) (p : Ppu) (c : Cart) → f (ppu_finish late p c).0 ≡ f p
+late-keeps f h late p c =
+  cond_holds (λ (q : Ppu × Cart). f q.0 ≡ f p) late _ _ (h p (reg_finish_body p c).0) refl
+
+-- The sprites' counters and shift registers move on without a change of what `f` looks at.
+shift-keeps :
+  {A : Type 0} (f : Ppu → A) →
+  ((q : Ppu) (x : List ℕ) (a : List Bool) (lo hi : List ℕ) →
+    f (record q { spr = record q.spr { x = x; active = a; pat_lo = lo; pat_hi = hi } }) ≡ f q) →
+  (n i : ℕ) (p : Ppu) (on : Bool) → f (spr_shift_steps n i p on) ≡ f p
+shift-keeps _ _ zero _ _ _ = refl
+shift-keeps f h (suc n) i p on =
+  let Same : Ppu → Type 0 = λ q. f q ≡ f p in
+  let xi = get_or p.spr.x i 0 in
+  let xi1 = cond (ltb 0 xi) (xi - 1) xi in
+  let act1 = cond (eqb xi1 0) true (get_or p.spr.active i false) in
+  shift-keeps f h n (i + 1) (spr_shift_one p i on) on
+  ∙ cond_holds Same (not (get_or p.spr.active i false)) _ _
+      (h p (set p.spr.x i xi1) (set p.spr.active i act1) p.spr.pat_lo p.spr.pat_hi)
+      (cond_holds Same on _ _
+        (h p p.spr.x p.spr.active (set p.spr.pat_lo i ((get_or p.spr.pat_lo i 0 * 2) % 256))
+          (set p.spr.pat_hi i ((get_or p.spr.pat_hi i 0 * 2) % 256)))
+        refl)
+
+-- ---- Where the beam is ----
+
+-- That the next `n` dots neither raise nor clear the vertical blank's flag.
+abbrev pub Near : ℕ → Ppu → Type 0
+Near n p = PpuBeamValid p × (n ≤ dots_to_event p.region p.scanline p.dot)
+
+some-left : (n a : ℕ) → suc n ≤ a → 0 < a
+some-left n a h = omega (h)
+
+one-less : (n a b : ℕ) → suc n ≤ a → a ≤ b + 1 → n ≤ b
+one-less n a b h k = omega (h, k)
+
+near-next :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Near (suc n) p →
+  let t = region_timing p.region in
+  Near n (ppu_tick p c vid).0
+    × ((eqb p.scanline t.pre_render_line && eqb p.dot 1) ≡ false)
+    × ((eqb p.scanline t.vblank_start_line && eqb p.dot 1) ≡ false)
+near-next n p c vid h =
+  let q = (ppu_tick p c vid).0 in
+  let here = dots_to_event p.region p.scanline p.dot in
+  let some : 0 < here = some-left n here h.1 in
+  let off = no_event p.region p.scanline p.dot some in
+  let b = tick_between p c vid h.0 some in
+  ((b.3, one-less n here (dots_to_event q.region q.scanline q.dot) h.1 b.4), off.0, off.1)
+
+-- That the next `n` dots begin below the picture, in the same frame.
+abbrev pub Below : ℕ → Ppu → Type 0
+Below n p =
+  (240 ≤ p.scanline)
+  × (n + (p.scanline * 341 + p.dot) ≤ (region_timing p.region).pre_render_line * 341 + 340)
+
+below-pos :
+  (r : Region) (n l d : ℕ) (odd s : Bool) →
+  240 ≤ l → d < 341 → 0 < n → suc n + (l * 341 + d) ≤ (region_timing r).pre_render_line * 341 + 340 →
+  let q = next_pos r l d odd s in
+  (240 ≤ q.0) × (n + (q.0 * 341 + q.1) ≤ (region_timing r).pre_render_line * 341 + 340)
+below-pos Ntsc n l d odd s h1 h2 h3 h4 =
+  let skips = (region_timing Ntsc).odd_frame_skip && odd && eqb l 261 && eqb d 339 && s in
+  elim_bool skips
+    (λ on. absurd (grind only (on, h3, h4)))
+    (λ off. (grind only (h1, h2, h3, h4, off), grind only (h1, h2, h3, h4, off)))
+below-pos Pal n l d odd s h1 h2 h3 h4 = (grind only (h1, h2, h3, h4), grind only (h1, h2, h3, h4))
+below-pos Dendy n l d odd s h1 h2 h3 h4 = (grind only (h1, h2, h3, h4), grind only (h1, h2, h3, h4))
+
+below-next :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → PpuBeamValid p → Below (suc n) p → 0 < n →
+  Below n (ppu_tick p c vid).0
+below-next n p c vid hv h more =
+  let q = (ppu_tick p c vid).0 in
+  let on = q.rendering_active && q.skips_dot in
+  let at = tick_follows_next_pos p c vid hv.0 hv.1 in
+  let same = ppu_tick_keeps_region p c vid in
+  let there = below-pos p.region n p.scanline p.dot p.odd_frame on h.0 hv.1 more h.1 in
+  let End : Region → (ℕ × ℕ × Bool) → Type 0 = λ r x.
+    (240 ≤ x.0) × (n + (x.0 * 341 + x.1) ≤ (region_timing r).pre_render_line * 341 + 340) in
+  subst (λ r. End r (q.scanline, q.dot, q.odd_frame)) (sym same) (subst (End p.region) (sym at) there)
+
+-- ---- The vertical blank ----
+
+-- Its flag moves in dot 1 of two lines only.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+pub vblank_stays : (n : ℕ) (p : Ppu) → (0 < n → Near n p) → Stays (λ q. q.vblank) n p
+vblank_stays =
+  stays_by (λ q. q.vblank) Near
+    (λ n p c vid h.
+      let next = near-next n p c vid h in
+      ((tick-flags p c vid).1
+       ∙ (λ i. cond (next.1 i) false (cond (next.2 i) (cond (not p.suppress_vbl) true p.vblank) p.vblank)),
+       (λ _. next.0)))
+
+-- ---- Sprite 0's hit ----
+
+-- Whether the pixel that dot `dot` of a line of the picture chooses hits sprite 0.
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+abbrev pub strikes_at : Ppu → ℕ → Bool
+strikes_at p dot = leb 2 dot && leb dot 257 && (mixed p (dot - 2)).0
+
+both : (a b : Bool) (x y : Bool) → cond (a && b) x y ≡ cond a (cond b x y) y
+both true _ _ _ = refl
+both false _ _ _ = refl
+
+-- What the way of a pixel does to the flag.
+pixel-hit :
+  (p : Ppu) (y dot : ℕ) (vid : Video) →
+  (pixel_step p y dot vid).0.sprite0_hit ≡ cond (strikes_at p dot) true p.sprite0_hit
+unfolding pixel_step_body
+pixel-hit p y dot vid =
+  let hit : Ppu → Bool = λ x. x.sprite0_hit in
+  let p1 = pixel_advance p dot in
+  let inside = leb 2 dot && leb dot 257 in
+  let struck = (mixed p (dot - 2)).0 in
+  let chosen : hit p1 ≡ cond (inside && struck) true p.sprite0_hit =
+    pick inside (pixel_choose (pixel_colored p) (dot - 2)) (pixel_colored p, 0) (λ (r : Ppu × ℕ). hit r.0)
+      (cond struck true p.sprite0_hit) p.sprite0_hit refl refl
+    ∙ sym (both inside struck true p.sprite0_hit) in
+  cond_holds (λ (x : Ppu). hit x ≡ hit p1) (leb dot 256) (pixel_capture p1) p1
+    (shift-keeps hit (λ _ _ _ _ _. refl) 8 0 (pixel_held p1) p1.rendering_active) refl
+  ∙ chosen
+
+-- What dot 0 and the dots from 261 on do: nothing.
+no-strike : (p : Ppu) (dot : ℕ) → (dot ≡ 0) ⊎ (260 < dot) → strikes_at p dot ≡ false
+no-strike p dot h =
+  let struck = (mixed p (dot - 2)).0 in
+  let outside : (leb 2 dot && leb dot 257) ≡ false =
+    elim h [ inl first ↦ grind only (first) | inr late ↦ grind only (late) ] in
+  λ i. outside i && struck
+
+visible-hit :
+  (p : Ppu) (dot : ℕ) (c : Cart) (vid : Video) →
+  (ppu_tick_visible p dot c vid).0.sprite0_hit ≡ cond (strikes_at p dot) true p.sprite0_hit
+unfolding ppu_visible_body ppu_picture_body
+visible-hit p dot c vid =
+  let after = cond (strikes_at p dot) true p.sprite0_hit in
+  let Here : (Ppu × Cart × Video) → Type 0 = λ r. r.0.sprite0_hit ≡ after in
+  let still : (dot ≡ 0) ⊎ (260 < dot) → p.sprite0_hit ≡ after = λ h.
+    sym (cond_off (strikes_at p dot) true p.sprite0_hit (no-strike p dot h)) in
+  let em = pixel_step p p.scanline dot vid in
+  let moved : em.0.sprite0_hit ≡ after = pixel-hit p p.scanline dot vid in
+  let starts = eqb dot 1 && em.0.spr.counting_reset_pending in
+  let drawn : (cond starts (spr_apply_counting_reset em.0) em.0).sprite0_hit ≡ after =
+    cond_holds (λ (x : Ppu). x.sprite0_hit ≡ after) starts _ _ moved moved in
+  cond-each Here (eqb dot 0) _ _
+    (λ e. still (inl (grind only (e))))
+    (λ _. cond_holds Here (leb dot 256) _ _
+      (cond_holds Here p.rendering_active _ _ drawn drawn)
+      (cond-each Here (leb dot 320) _ _
+        (λ _. cond-each (λ (f : Ppu × Video). f.0.sprite0_hit ≡ after) (leb dot 260) _ _
+          (λ _. moved) (λ e. still (inr (grind only (e)))))
+        (λ e. still (inr (grind only (e))))))
+
+line-hit :
+  (p : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid : Video) →
+  (ppu_tick_line p line dot t c vid).0.sprite0_hit
+    ≡ cond (ltb line t.visible_lines) (cond (strikes_at p dot) true p.sprite0_hit)
+        (cond (eqb line t.pre_render_line) (cond (eqb dot 1) false p.sprite0_hit) p.sprite0_hit)
+unfolding ppu_line_body
+line-hit p line dot t c vid =
+  let hit : (Ppu × Cart × Video) → Bool = λ r. r.0.sprite0_hit in
+  let late = ltb 0 p.ppudata_read_pending && not (ppu_is_rendering p) in
+  let access = access_lands p in
+  let copying = not (eqb p.spr.eval_copy_step 0) in
+  let after : Ppu → Bool → Ppu = λ x pre.
+    ppu_tick_sprite_latch (ppu_reload_v x dot pre access) dot p.spr.oam_read_latch copying p.oam_addr
+      p.spr.oam2_addr in
+  let v = ppu_tick_visible p dot c vid in
+  let r = ppu_tick_pre_render p dot c in
+  let b = ppu_tick_blank p line dot t c in
+  let keeps = late-keeps (λ x. x.sprite0_hit) (λ _ _. refl) late in
+  pick (ltb line t.visible_lines) _ _ hit _ _
+    (keeps (after v.0 false) v.1 ∙ visible-hit p dot c vid)
+    (pick (eqb line t.pre_render_line) _ _ hit _ _ (keeps (after r.0 true) r.1) (keeps b.0 b.1))
+
+-- The flag after a dot.
+abbrev pub hit_after : Ppu → Bool
+hit_after p =
+  let t = region_timing p.region in
+  cond (ltb p.scanline t.visible_lines) (cond (strikes_at p p.dot) true p.sprite0_hit)
+    (cond (eqb p.scanline t.pre_render_line) (cond (eqb p.dot 1) false p.sprite0_hit) p.sprite0_hit)
+
+dot-hit : (p : Ppu) (c : Cart) (vid : Video) → (ppu_dot p c vid).0.sprite0_hit ≡ hit_after p
+unfolding ppu_dot
+dot-hit p c vid =
+  let t = region_timing p.region in
+  let x = ppu_count_waits p in
+  let r = ppu_tick_line x p.scanline p.dot t c vid in
+  let e = ppu_end_dot r.0 p.oam_addr r.1 in
+  let m = ppu_tick_mask (owned (pixel_own_address p) e.0) e.1 in
+  beam-keeps (λ q. q.sprite0_hit) m.0 t (λ _ _ _ _. refl) ∙ line-hit x p.scanline p.dot t c vid
+
+pub tick_hit : (p : Ppu) (c : Cart) (vid : Video) → (ppu_tick p c vid).0.sprite0_hit ≡ hit_after p
+tick_hit p c vid = ap (λ (q : Ppu). q.sprite0_hit) (tick-is p c vid) ∙ dot-hit (faded p) c vid
+
+not-cleared : (e f h : Bool) → (e && f) ≡ false → cond e (cond f false h) h ≡ h
+not-cleared true true _ x = absurd (true≢false x)
+not-cleared true false _ _ = refl
+not-cleared false _ _ _ = refl
+
+below-picture : (p : Ppu) → 240 ≤ p.scanline → ltb p.scanline (region_timing p.region).visible_lines ≡ false
+below-picture p h = ap (ltb p.scanline) (visible_is p.region) ∙ ltb_no p.scanline 240 h
+
+-- The flag stays where it is up, where the dot hits nothing and where the beam is below the picture.
+same-hit :
+  (p : Ppu) →
+  (eqb p.scanline (region_timing p.region).pre_render_line && eqb p.dot 1) ≡ false →
+  (p.sprite0_hit ≡ true) ⊎ ((strikes_at p p.dot ≡ false) ⊎ (240 ≤ p.scanline)) →
+  hit_after p ≡ p.sprite0_hit
+same-hit p off h =
+  let t = region_timing p.region in
+  let Same : Bool → Type 0 = λ x. x ≡ p.sprite0_hit in
+  let vis = ltb p.scanline t.visible_lines in
+  let struck = strikes_at p p.dot in
+  let rest = not-cleared (eqb p.scanline t.pre_render_line) (eqb p.dot 1) p.sprite0_hit off in
+  elim h
+  [ inl up ↦ cond_holds Same vis _ _ (cond_holds Same struck _ _ (sym up) refl) rest
+  | inr (inl miss) ↦ cond_holds Same vis _ _ (cond_off struck true p.sprite0_hit miss) rest
+  | inr (inr low) ↦ cond_off vis _ _ (below-picture p low) ∙ rest
+  ]
+
+-- What of `$2000` and `$2001` the pixels see stays while no write is on its way there.
+abbrev pub OutStays : Ppu → Ppu → Type 0
+OutStays p q = (q.out_wait ≡ 0) × (q.mask_out ≡ p.mask_out) × (q.ctrl_out ≡ p.ctrl_out)
+
+dot-out : (p : Ppu) (c : Cart) (vid : Video) → p.out_wait ≡ 0 → OutStays p (ppu_dot p c vid).0
+unfolding ppu_dot
+dot-out p c vid wait =
+  let t = region_timing p.region in
+  let r = ppu_tick_line (ppu_count_waits p) p.scanline p.dot t c vid in
+  let e = ppu_end_dot r.0 p.oam_addr r.1 in
+  let m = ppu_tick_mask (owned (pixel_own_address p) e.0) e.1 in
+  let gone : p.out_wait - 1 ≡ 0 = ap (λ (k : ℕ). k - 1) wait in
+  let bits : cond (eqb p.out_wait 1) p.mask p.mask_out ≡ p.mask_out =
+    λ i. cond (eqb (wait i) 1) p.mask p.mask_out in
+  let more : cond (eqb p.out_wait 1) p.ctrl p.ctrl_out ≡ p.ctrl_out =
+    λ i. cond (eqb (wait i) 1) p.ctrl p.ctrl_out in
+  beam-holds (OutStays p) m.0 t (λ _ _ _ _. (gone, bits, more))
+
+pub tick_out : (p : Ppu) (c : Cart) (vid : Video) → p.out_wait ≡ 0 → OutStays p (ppu_tick p c vid).0
+tick_out p c vid wait = subst (OutStays p) (sym (tick-is p c vid)) (dot-out (faded p) c vid wait)
+
+-- What keeps the flag as it is wherever the beam goes in the next `n` dots: it is up, or the background
+-- or the sprites are off, or the beam stays below the picture.
+abbrev pub HitQuiet : ℕ → Ppu → Type 0
+HitQuiet n p = (p.sprite0_hit ≡ true) ⊎ (((p.out_wait ≡ 0) × HalfOff p) ⊎ Below n p)
+
+pub quiet_hit_stays :
+  (n : ℕ) (p : Ppu) → (0 < n → Near n p × HitQuiet n p) → Stays (λ q. q.sprite0_hit) n p
+quiet_hit_stays =
+  stays_by (λ q. q.sprite0_hit) (λ n p. Near n p × HitQuiet n p)
+    (λ n p c vid h.
+      let q = (ppu_tick p c vid).0 in
+      let next = near-next n p c vid h.0 in
+      let inside = leb 2 p.dot && leb p.dot 257 in
+      let same : q.sprite0_hit ≡ p.sprite0_hit =
+        tick_hit p c vid
+        ∙ same-hit p next.1
+            (elim h.1
+            [ inl up ↦ inl up
+            | inr (inl off) ↦
+                inr (inl ((λ i. inside && half_off_misses p (p.dot - 2) off.0 off.1 i) ∙ and_false inside))
+            | inr (inr low) ↦ inr (inr low.0)
+            ]) in
+      (same,
+       (λ more.
+         (next.0,
+          elim h.1
+          [ inl up ↦ inl (same ∙ up)
+          | inr (inl off) ↦
+              let out = tick_out p c vid off.0 in
+              inr (inl
+                (out.0,
+                 (λ i. eqb (bit_and (out.1 i) 8) 0 || eqb (bit_and (out.1 i) 16) 0) ∙ off.1))
+          | inr (inr low) ↦ inr (inr (below-next n p c vid h.0.0 low more))
+          ]))))
+
+-- ---- The sprite overflow ----
+
+line-overflow :
+  (p : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid : Video) →
+  (ppu_tick_line p line dot t c vid).0.sprite_overflow
+    ≡ cond (ltb line t.visible_lines) p.sprite_overflow
+        (cond (eqb line t.pre_render_line) (cond (eqb dot 1) false p.sprite_overflow) p.sprite_overflow)
+unfolding ppu_line_body
+line-overflow p line dot t c vid =
+  let up : (Ppu × Cart × Video) → Bool = λ r. r.0.sprite_overflow in
+  let late = ltb 0 p.ppudata_read_pending && not (ppu_is_rendering p) in
+  let access = access_lands p in
+  let copying = not (eqb p.spr.eval_copy_step 0) in
+  let after : Ppu → Bool → Ppu = λ x pre.
+    ppu_tick_sprite_latch (ppu_reload_v x dot pre access) dot p.spr.oam_read_latch copying p.oam_addr
+      p.spr.oam2_addr in
+  let v = ppu_tick_visible p dot c vid in
+  let r = ppu_tick_pre_render p dot c in
+  let b = ppu_tick_blank p line dot t c in
+  let keeps = late-keeps (λ x. x.sprite_overflow) (λ _ _. refl) late in
+  pick (ltb line t.visible_lines) _ _ up _ _ (keeps (after v.0 false) v.1)
+    (pick (eqb line t.pre_render_line) _ _ up _ _ (keeps (after r.0 true) r.1) (keeps b.0 b.1))
+
+-- The flag that evaluation has asked for goes up in the next dot.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev raised-flag : Ppu → Bool
+raised-flag p = cond p.sprite_overflow_pending true p.sprite_overflow
+
+abbrev pub overflow_after : Ppu → Bool
+overflow_after p =
+  let t = region_timing p.region in
+  let up = cond p.sprite_overflow_pending true p.sprite_overflow in
+  cond (ltb p.scanline t.visible_lines) up
+    (cond (eqb p.scanline t.pre_render_line) (cond (eqb p.dot 1) false up) up)
+
+dot-overflow : (p : Ppu) (c : Cart) (vid : Video) → (ppu_dot p c vid).0.sprite_overflow ≡ overflow_after p
+unfolding ppu_dot
+dot-overflow p c vid =
+  let t = region_timing p.region in
+  let x = ppu_count_waits p in
+  let r = ppu_tick_line x p.scanline p.dot t c vid in
+  let e = ppu_end_dot r.0 p.oam_addr r.1 in
+  let m = ppu_tick_mask (owned (pixel_own_address p) e.0) e.1 in
+  beam-keeps (λ q. q.sprite_overflow) m.0 t (λ _ _ _ _. refl) ∙ line-overflow x p.scanline p.dot t c vid
+
+pub tick_overflow : (p : Ppu) (c : Cart) (vid : Video) → (ppu_tick p c vid).0.sprite_overflow ≡ overflow_after p
+tick_overflow p c vid =
+  ap (λ (q : Ppu). q.sprite_overflow) (tick-is p c vid) ∙ dot-overflow (faded p) c vid
+
+-- The flag stays where it is up or nothing has asked for it.
+pub same_overflow :
+  (p : Ppu) →
+  (eqb p.scanline (region_timing p.region).pre_render_line && eqb p.dot 1) ≡ false →
+  (p.sprite_overflow ≡ true) ⊎ (p.sprite_overflow_pending ≡ false) →
+  overflow_after p ≡ p.sprite_overflow
+same_overflow p off h =
+  let t = region_timing p.region in
+  let Same : Bool → Type 0 = λ x. x ≡ p.sprite_overflow in
+  let vis = ltb p.scanline t.visible_lines in
+  let pre = eqb p.scanline t.pre_render_line in
+  let first = eqb p.dot 1 in
+  let kept : raised-flag p ≡ p.sprite_overflow =
+    elim h
+    [ inl up ↦ cond_holds Same p.sprite_overflow_pending _ _ (sym up) refl
+    | inr none ↦ cond_off p.sprite_overflow_pending true p.sprite_overflow none
+    ] in
+  (λ i. cond vis (kept i) (cond pre (cond first false (kept i)) (kept i)))
+  ∙ cond_holds Same vis _ _ refl (not-cleared pre first p.sprite_overflow off)
+
+-- ---- The sprite unit at rest ----
+
+-- That no overflow is on its way and no sprite is half copied.
+abbrev pub Resting : Ppu → Type 0
+Resting x = (x.sprite_overflow_pending ≡ false) × (x.spr.eval_copy_step ≡ 0)
+
+abbrev rested : Ppu → Ppu
+rested x = record x { sprite_overflow_pending = false; spr = record x.spr { eval_copy_step = 0 } }
+
+resting-is : (x : Ppu) → Resting x → x ≡ rested x
+resting-is x h =
+  λ i. record x { sprite_overflow_pending = h.0 i; spr = record x.spr { eval_copy_step = h.1 i } }
+
+-- The sprites' fetches go on copying a sprite only if evaluation has left one half done.
+fetch-rests : (x : Ppu) (dot : ℕ) (c : Cart) → Resting x → Resting (ppu_tick_sprite_fetch x dot c).0
+unfolding ppu_sprite_fetch_body spr_fetch_body spr_fetch_oam_body spr_pattern_body
+fetch-rests x dot c h =
+  let Here : (Ppu × Cart) → Type 0 = λ r. Resting r.0 in
+  let y = record (rested x) { oam_addr = 0 } in
+  let step = bit_and (dot - 1) 7 in
+  let oam : Resting (spr_fetch_oam y dot) =
+    cond_holds Resting (ltb step 3 || eqb step 7) _ _ (refl, refl) (refl, refl) in
+  let whole : Resting (ppu_tick_sprite_fetch (rested x) dot c).0 =
+    cond_holds Here x.rendering_active _ _
+      (cond_holds Here (eqb step 0) _ _ oam
+        (cond_holds Here (eqb step 2) _ _ oam
+          (cond_holds Here (eqb step 1) _ _ oam
+            (cond_holds Here (eqb step 3) _ _ oam
+              (cond_holds Here (eqb (bit_and step 1) 0) _ _ oam oam)))))
+      (refl, refl) in
+  subst (λ z. Resting (ppu_tick_sprite_fetch z dot c).0) (sym (resting-is x h)) whole
+
+pixel-rests :
+  (x : Ppu) (y dot : ℕ) (vid : Video) → Resting x → Resting (pixel_step x y dot vid).0
+unfolding pixel_step_body
+pixel-rests x y dot vid h =
+  let Whole : Ppu → Type 0 = λ z. z.spr.eval_copy_step ≡ 0 in
+  let p1 = pixel_advance x dot in
+  let chosen : Whole p1 =
+    cond_holds (λ (r : Ppu × ℕ). Whole r.0) (leb 2 dot && leb dot 257) _ _ h.1 h.1 in
+  (h.0,
+   cond_holds Whole (leb dot 256) (pixel_capture p1) p1
+     (shift-keeps (λ z. z.spr.eval_copy_step) (λ _ _ _ _ _. refl) 8 0 (pixel_held p1) p1.rendering_active
+      ∙ chosen)
+     chosen)
+
+-- In dots 1 to 64 secondary OAM is cleared, and with it what the last evaluation has left.
+picture-rests :
+  (x : Ppu) (dot : ℕ) (c : Cart) (vid : Video) → Resting x → (x.rendering_active ≡ true → dot < 65) →
+  Resting (ppu_tick_picture x dot c vid).0
+unfolding ppu_picture_body spr_clear_body
+picture-rests x dot c vid h early =
+  let em = pixel_step x x.scanline dot vid in
+  let shown : Resting em.0 = pixel-rests x x.scanline dot vid h in
+  let starts = eqb dot 1 && em.0.spr.counting_reset_pending in
+  let q = cond starts (spr_apply_counting_reset em.0) em.0 in
+  let begun : Resting q = cond_holds Resting starts _ _ shown shown in
+  let f = bg_fetch_step (bg_shift q) dot c in
+  cond-each (λ (r : Ppu × Cart × Video). Resting r.0) x.rendering_active _ _
+    (λ on.
+      let low : leb dot 64 ≡ true = leb_yes dot 64 (omega (early on)) in
+      let cleared : Resting (spr_only f.0 (spr_clear_step f.0 dot)) =
+        (begun.0, cond_holds (λ (z : Ppu). z.spr.eval_copy_step ≡ 0) (eqb dot 64) _ _ refl refl) in
+      subst (λ z. Resting (spr_only f.0 z)) (sym (cond_on (leb dot 64) _ _ low)) cleared)
+    (λ _. begun)
+
+d0-rests : (x : Ppu) (c : Cart) → Resting x → Resting (ppu_tick_visible_d0 x c).0
+unfolding ppu_visible_d0_body
+d0-rests x c h =
+  let Here : (Ppu × Cart) → Type 0 = λ r. Resting r.0 in
+  cond_holds Here (not x.rendering_active) _ _ h
+    (cond_holds Here (eqb x.scanline 0 && x.spr.counting_reset_pending) _ _ h h)
+
+prefetch-rests : (x : Ppu) (dot : ℕ) (c : Cart) → Resting x → Resting (ppu_tick_prefetch x dot c).0
+unfolding ppu_prefetch_body
+prefetch-rests x dot c h =
+  let Here : (Ppu × Cart) → Type 0 = λ r. Resting r.0 in
+  cond_holds Here x.rendering_active _ _ (cond_holds Here (leb dot 336) _ _ h h) h
+
+visible-rests :
+  (x : Ppu) (dot : ℕ) (c : Cart) (vid : Video) → Resting x →
+  (x.rendering_active ≡ true → (dot < 65) ⊎ (256 < dot)) → Resting (ppu_tick_visible x dot c vid).0
+unfolding ppu_visible_body
+visible-rests x dot c vid h apart =
+  let Here : (Ppu × Cart × Video) → Type 0 = λ r. Resting r.0 in
+  let em = pixel_step x x.scanline dot vid in
+  let shown : Resting em.0 = pixel-rests x x.scanline dot vid h in
+  cond_holds Here (eqb dot 0) _ _ (d0-rests x c h)
+    (cond-each Here (leb dot 256) _ _
+      (λ e.
+        picture-rests x dot c vid h
+          (λ on. elim (apart on) [ inl low ↦ low | inr high ↦ absurd (grind only (e, high)) ]))
+      (λ _.
+        cond_holds Here (leb dot 320) _ _
+          (fetch-rests (cond (leb dot 260) em (x, vid)).0 dot c
+            (cond_holds (λ (f : Ppu × Video). Resting f.0) (leb dot 260) _ _ shown h))
+          (prefetch-rests x dot c h)))
+
+pre-rests : (x : Ppu) (dot : ℕ) (c : Cart) → Resting x → Resting (ppu_tick_pre_render x dot c).0
+unfolding ppu_pre_render_body spr_pre_render_body
+pre-rests x dot c h =
+  let Here : (Ppu × Cart) → Type 0 = λ r. Resting r.0 in
+  let Whole : Ppu → Type 0 = λ z. z.spr.eval_copy_step ≡ 0 in
+  let y = ppu_clear_flags x dot in
+  let hy : Resting y = (cond_holds (λ (b : Bool). b ≡ false) (eqb dot 1) _ _ refl h.0, h.1) in
+  let turned : Resting (spr_turn_rows y y.oam_addr false) =
+    cond_holds Resting y.oam_prerender_copy _ _ hy hy in
+  let counted = cond_holds Whole (ltb dot 64 && eqb (bit_and dot 1) 0) _ _ h.1 h.1 in
+  let cleared = cond_holds Whole (leb dot 64) _ _ refl counted in
+  cond_holds Here (not y.rendering_active) _ _ hy
+    (cond_holds Here (eqb dot 0) _ _ turned
+      (cond_holds Here (leb dot 256) _ _
+        (hy.0, cond_holds Whole (eqb dot 64 || eqb dot 256) _ _ cleared cleared)
+        (cond_holds Here (leb dot 320) _ _ (fetch-rests y dot c hy) (prefetch-rests y dot c hy))))
+
+blank-rests :
+  (x : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) → Resting x →
+  Resting (ppu_tick_blank x line dot t c).0
+blank-rests x line dot t c h =
+  let ends = eqb line t.post_render_line && ltb dot 2 && x.rendering_active in
+  cond_holds Resting (ends && eqb dot 0) _ _ (cond_holds Resting x.oam_prerender_copy _ _ h h) h
+
+-- While no write to `$2001` waits, the sprite unit follows no switch of rendering.
+switch-rests :
+  (x : Ppu) (dot addr ptr : ℕ) → Resting x → x.mask_delay ≡ 0 → Resting (spr_switch_step x dot addr ptr)
+unfolding spr_switch_body
+switch-rests x dot addr ptr h wait =
+  let y = record (rested x) { mask_delay = 0 } in
+  let same : x ≡ y =
+    λ i. record x {
+      mask_delay = wait i;
+      sprite_overflow_pending = h.0 i;
+      spr = record x.spr { eval_copy_step = h.1 i };
+    } in
+  let none : (not x.rendering_active && false && eqb (bit_and dot 1) 0) ≡ false =
+    λ i. and_false (not x.rendering_active) i && eqb (bit_and dot 1) 0 in
+  let whole : Resting (spr_switch_step y dot addr ptr) =
+    subst (λ z. Resting (spr_only y z))
+      (sym (cond_off (not x.rendering_active && false && eqb (bit_and dot 1) 0) (spr_copy_step y) y none))
+      (refl, refl) in
+  subst (λ z. Resting (spr_switch_step z dot addr ptr)) (sym same) whole
+
+after-rests :
+  (x : Ppu) (dot shown addr ptr : ℕ) (pre access copying : Bool) → Resting x → x.mask_delay ≡ 0 →
+  Resting (ppu_tick_sprite_latch (ppu_reload_v x dot pre access) dot shown copying addr ptr)
+unfolding ppu_sprite_latch_body
+after-rests x dot shown addr ptr pre access copying h wait =
+  let Here : Ppu → Type 0 = λ z. Resting z × (z.mask_delay ≡ 0) in
+  let y = ppu_reload_v x dot pre access in
+  let hy : Here y = (h, wait) in
+  let q1 = cond (y.rendering_active && eqb (bit_and dot 7) 2) (spr_latch_row y shown copying) y in
+  let h1 : Here q1 = cond_holds Here (y.rendering_active && eqb (bit_and dot 7) 2) _ _ hy hy in
+  let q2 = cond (eqb dot 339)
+    (record q1 { spr = record q1.spr {
+       counting_reset_pending = cond (eqb y.mask_delay 1) y.mask_next_active y.rendering_active;
+     } })
+    (cond (eqb dot 340 && q1.spr.counting_reset_pending) (spr_apply_counting_reset q1) q1) in
+  let h2 : Here q2 =
+    cond_holds Here (eqb dot 339) _ _ h1
+      (cond_holds Here (eqb dot 340 && q1.spr.counting_reset_pending) _ _ h1 h1) in
+  cond_holds Resting (not y.rendering_active || eqb y.mask_delay 1) _ _
+    (switch-rests q2 dot addr ptr h2.0 h2.1) h2.0
+
+line-rests :
+  (x : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid : Video) →
+  Resting x → x.mask_delay ≡ 0 →
+  (ltb line t.visible_lines ≡ true → x.rendering_active ≡ true → (dot < 65) ⊎ (256 < dot)) →
+  Resting (ppu_tick_line x line dot t c vid).0
+unfolding ppu_line_body
+line-rests x line dot t c vid h wait apart =
+  let Here : (Ppu × Cart × Video) → Type 0 = λ r. Resting r.0 in
+  let late = ltb 0 x.ppudata_read_pending && not (ppu_is_rendering x) in
+  let access = access_lands x in
+  let copying = not (eqb x.spr.eval_copy_step 0) in
+  let after : Ppu → Bool → Ppu = λ z pre.
+    ppu_tick_sprite_latch (ppu_reload_v z dot pre access) dot x.spr.oam_read_latch copying x.oam_addr
+      x.spr.oam2_addr in
+  let on_time : (z : Ppu) (d : Cart) → Resting z → Resting (ppu_finish late z d).0 = λ z d hz.
+    cond_holds (λ (r : Ppu × Cart). Resting r.0) late _ _ hz hz in
+  let v = ppu_tick_visible x dot c vid in
+  let r = ppu_tick_pre_render x dot c in
+  let b = ppu_tick_blank x line dot t c in
+  cond-each Here (ltb line t.visible_lines) _ _
+    (λ e.
+      on_time (after v.0 false) v.1
+        (after-rests v.0 dot x.spr.oam_read_latch x.oam_addr x.spr.oam2_addr false access copying
+          (visible-rests x dot c vid h (apart e)) wait))
+    (λ _.
+      cond_holds Here (eqb line t.pre_render_line) _ _
+        (on_time (after r.0 true) r.1
+          (after-rests r.0 dot x.spr.oam_read_latch x.oam_addr x.spr.oam2_addr true access copying
+            (pre-rests x dot c h) wait))
+        (on_time b.0 b.1 (blank-rests x line dot t c h)))
+
+-- Where a sprite unit at rest is after a dot in which no write to `$2001` waits.
+abbrev pub RestsOn : Ppu → Ppu → Type 0
+RestsOn p q = Resting q × (q.mask_delay ≡ 0) × (q.rendering_active ≡ p.rendering_active)
+
+-- That the present dot is not one in which sprites are evaluated.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub Unjudged : Ppu → Type 0
+Unjudged p = p.scanline < 240 → p.rendering_active ≡ true → (p.dot < 65) ⊎ (256 < p.dot)
+
+dot-rests :
+  (p : Ppu) (c : Cart) (vid : Video) → p.mask_delay ≡ 0 → p.spr.eval_copy_step ≡ 0 → Unjudged p →
+  RestsOn p (ppu_dot p c vid).0
+unfolding ppu_dot
+dot-rests p c vid wait whole apart =
+  let t = region_timing p.region in
+  let x = ppu_count_waits p in
+  let r = ppu_tick_line x p.scanline p.dot t c vid in
+  let e = ppu_end_dot r.0 p.oam_addr r.1 in
+  let m = ppu_tick_mask (owned (pixel_own_address p) e.0) e.1 in
+  let seen : ltb p.scanline t.visible_lines ≡ true → p.scanline < 240 = λ h.
+    (ltb-eq-true_iff p.scanline 240).0 (sym (ap (ltb p.scanline) (visible_is p.region)) ∙ h) in
+  let rests : Resting r.0 =
+    line-rests x p.scanline p.dot t c vid (refl, whole) wait (λ h. apart (seen h)) in
+  let gone : p.mask_delay - 1 ≡ 0 = ap (λ (k : ℕ). k - 1) wait in
+  let on : cond (eqb p.mask_delay 1) p.mask_next_active p.rendering_active ≡ p.rendering_active =
+    λ i. cond (eqb (wait i) 1) p.mask_next_active p.rendering_active in
+  beam-holds (RestsOn p) m.0 t (λ _ _ _ _. (rests, gone, on))
+
+pub tick_rests :
+  (p : Ppu) (c : Cart) (vid : Video) → p.mask_delay ≡ 0 → p.spr.eval_copy_step ≡ 0 → Unjudged p →
+  RestsOn p (ppu_tick p c vid).0
+tick_rests p c vid wait whole apart =
+  subst (RestsOn p) (sym (tick-is p c vid)) (dot-rests (faded p) c vid wait whole apart)
+
+-- What keeps the overflow flag as it is wherever the beam goes in the next `n` dots: it is up, or the
+-- sprite unit rests and rendering is off or the beam stays below the picture.
+abbrev pub OverflowQuiet : ℕ → Ppu → Type 0
+OverflowQuiet n p =
+  (p.sprite_overflow ≡ true)
+  ⊎ (Resting p × (p.mask_delay ≡ 0) × ((p.rendering_active ≡ false) ⊎ Below n p))
+
+pub quiet_overflow_stays :
+  (n : ℕ) (p : Ppu) → (0 < n → Near n p × OverflowQuiet n p) → Stays (λ q. q.sprite_overflow) n p
+quiet_overflow_stays =
+  stays_by (λ q. q.sprite_overflow) (λ n p. Near n p × OverflowQuiet n p)
+    (λ n p c vid h.
+      let q = (ppu_tick p c vid).0 in
+      let next = near-next n p c vid h.0 in
+      let same : q.sprite_overflow ≡ p.sprite_overflow =
+        tick_overflow p c vid
+        ∙ same_overflow p next.1 (elim h.1 [ inl up ↦ inl up | inr rest ↦ inr rest.0.0 ]) in
+      (same,
+       (λ more.
+         (next.0,
+          elim h.1
+          [ inl up ↦ inl (same ∙ up)
+          | inr rest ↦
+              let apart : Unjudged p = λ line on.
+                elim rest.2
+                [ inl off ↦ absurd (true≢false (sym on ∙ off))
+                | inr low ↦ absurd (omega (low.0, line))
+                ] in
+              let k = tick_rests p c vid rest.1 rest.0.1 apart in
+              inr
+                (k.0, k.1,
+                 elim rest.2
+                 [ inl off ↦ inl (k.2 ∙ off)
+                 | inr low ↦ inr (below-next n p c vid h.0.0 low more)
+                 ])
+          ]))))
+
+-- ---- What the code promises ----
+
+-- That the flag of sprite 0's hit, and that of the overflow, stay for `m` dots, or as many of them as
+-- pass before the vertical blank's flag moves.
+abbrev pub HitStays : ℕ → Ppu → Type 0
+HitStays m p = (n : ℕ) → n ≤ m → (0 < n → Near n p) → Stays (λ q. q.sprite0_hit) n p
+
+abbrev pub OverflowStays : ℕ → Ppu → Type 0
+OverflowStays m p = (n : ℕ) → n ≤ m → (0 < n → Near n p) → Stays (λ q. q.sprite_overflow) n p
+
+pub flags_together :
+  (n a b : ℕ) (p : Ppu) → n ≤ a → n ≤ b → (0 < n → Near n p) →
+  HitStays a p → OverflowStays b p → FlagsStay n p
+flags_together n a b p ha hb near hit over =
+  stays_three (λ q. q.vblank) (λ q. q.sprite0_hit) (λ q. q.sprite_overflow) n p
+    (vblank_stays n p near) (hit n ha near) (over n hb near)
+
+-- That the beam stays below the picture for `m` dots, or as many of them as pass before the vertical
+-- blank's flag moves.
+abbrev pub StaysBelow : ℕ → Ppu → Type 0
+StaysBelow m p = (n : ℕ) → n ≤ m → 0 < n → Near n p → Below n p
+
+below-for :
+  (r : Region) (m n l d : ℕ) →
+  l < lines_for r → d < 341 → 240 ≤ l → n ≤ m → n ≤ dots_to_event r l d →
+  let pre = (region_timing r).pre_render_line in
+  ((l ≡ pre) × (2 ≤ d) × (m + d ≤ 340)) ⊎ (l ≡ pre → d < 2) →
+  n + (l * 341 + d) ≤ pre * 341 + 340
+below-for Ntsc m n l d h1 h2 h3 h4 h5 h =
+  elim h [ inl a ↦ omega (a.0, a.2, h4) | inr b ↦ grind only (h1, h2, h3, h5, b) ]
+below-for Pal m n l d h1 h2 h3 h4 h5 h =
+  elim h [ inl a ↦ omega (a.0, a.2, h4) | inr b ↦ grind only (h1, h2, h3, h5, b) ]
+below-for Dendy m n l d h1 h2 h3 h4 h5 h =
+  elim h [ inl a ↦ omega (a.0, a.2, h4) | inr b ↦ grind only (h1, h2, h3, h5, b) ]
+
+pub stays_below :
+  (m : ℕ) (p : Ppu) → PpuBeamValid p → 240 ≤ p.scanline →
+  let pre = (region_timing p.region).pre_render_line in
+  ((p.scanline ≡ pre) × (2 ≤ p.dot) × (m + p.dot ≤ 340)) ⊎ (p.scanline ≡ pre → p.dot < 2) →
+  StaysBelow m p
+stays_below m p hv low h =
+  λ n less _ near. (low, below-for p.region m n p.scanline p.dot hv.0 hv.1 low less near.1 h)
+
+-- ---- For the code's answers ----
+
+-- Of no dots at all nothing is said.
+pub stays_none : {A : Type 0} (view : Ppu → A) (n : ℕ) (p : Ppu) → n ≤ 0 → Stays view n p
+unfolding Stays
+stays_none _ zero _ _ = tt
+stays_none _ (suc n) _ h = absurd (omega (h))
+
+pub hit_quiet :
+  (m : ℕ) (p : Ppu) → ((n : ℕ) → n ≤ m → 0 < n → Near n p → HitQuiet n p) → HitStays m p
+hit_quiet m p h = λ n less near. quiet_hit_stays n p (λ some. (near some, h n less some (near some)))
+
+pub overflow_quiet :
+  (m : ℕ) (p : Ppu) → ((n : ℕ) → n ≤ m → 0 < n → Near n p → OverflowQuiet n p) → OverflowStays m p
+overflow_quiet m p h = λ n less near. quiet_overflow_stays n p (λ some. (near some, h n less some (near some)))
