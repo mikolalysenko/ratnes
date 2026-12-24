@@ -1,0 +1,219 @@
+-- The MMC3 as a board that takes notice of nothing on the PPU's bus but A12 (`mmc3_watches`), with the
+-- CPU's cycles as its own steps (`clocked`). While A12 is low its filter counts these cycles, and a rise
+-- of A12 clocks the counter of the lines if there were three. In four dots at most two of them end, so
+-- the four low dots between two fetches of patterns leave it as it was (`mmc3_skips_short`). With that
+-- `line_in_turns` and `line_in_runs` hold for it. The MC-ACC counts pulses instead of cycles and is left
+-- out.
+-- References:
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+-- - https://www.nesdev.org/wiki/Cycle_reference_chart
+
+from Prim.Native.Nat use suc, ℕ, min, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Boards use
+    mmc3_clock_irq, mmc3_cpu_clock, mmc3_is_mcacc, mmc3_ppu_addr, mmc3_watch_pulse, mmc3_watch_rise
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state
+from Rattle.cart.specs.Iterate use iterate_fixed, iterate_keeps
+from Rattle.cart.specs.ManyCounters use mmc3_clocks, mmc3_clocks_eq, mmc3_clocks_is
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.types use Board, Cart, board-mmc3-Mmc3 as Mmc3
+from Rattle.ppu.specs.Carts use SameBanks, counted_banks, mmc3_is_plain
+from Rattle.ppu.specs.Choice use cond_holds, leb_no
+from Rattle.ppu.specs.Plain use OnBus
+from Rattle.ppu.specs.Watch use SkipsShort, Watches, a12, see
+from Rattle.ppu.specs.Woven use clocked, clocked_steps, own_steps
+from RattleGenerated.Prelude use Bool, cond, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from std.Bool use true≢false
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The chip and A12 ----
+
+-- That A12 stands at `high`, and that the chip has done all that it does about that.
+abbrev Stands : Bool → Mmc3 → Type 0
+Stands high m = (m.a12_last ≡ high) × (high ≡ true → m.a12_low_cycles ≡ 0)
+
+-- `m` after an address at which A12 is `high`.
+abbrev seen : Bool → Mmc3 → Mmc3
+seen high m = mmc3_ppu_addr m (cond high 4096 0)
+
+level-of : (high : Bool) → a12 (cond high 4096 0) ≡ high
+level-of true = refl
+level-of false = refl
+
+by-level : (m : Mmc3) (a : ℕ) → mmc3_ppu_addr m a ≡ seen (a12 a) m
+unfolding mmc3_ppu_addr
+by-level m a =
+  let go : Bool → Mmc3 = λ high.
+    record (cond (mmc3_is_mcacc m) (mmc3_watch_pulse m high) (mmc3_watch_rise m high)) { a12_last = high } in
+  ap go (sym (level-of (a12 a)))
+
+-- A chip that counts cycles looks for a rise.
+raw-seen :
+  (high : Bool) (m : Mmc3) → mmc3_is_mcacc m ≡ false →
+  seen high m ≡ record (mmc3_watch_rise m high) { a12_last = high }
+unfolding mmc3_ppu_addr
+raw-seen high m h =
+  let go : Bool → Bool → Mmc3 = λ pulses level.
+    record (cond pulses (mmc3_watch_pulse m level) (mmc3_watch_rise m level)) { a12_last = level } in
+  λ i. go (h i) (level-of high i)
+
+seen-stands : (high : Bool) (m : Mmc3) → mmc3_is_mcacc m ≡ false → Stands high (seen high m)
+unfolding mmc3_watch_rise
+seen-stands high m h =
+  let raw = raw-seen high m h in
+  (ap (λ (x : Mmc3). x.a12_last) raw,
+   (λ on. ap (λ (x : Mmc3). x.a12_low_cycles) raw ∙ ap (λ b. (mmc3_watch_rise m b).a12_low_cycles) on))
+
+still : (high : Bool) (m : Mmc3) → mmc3_is_mcacc m ≡ false → Stands high m → seen high m ≡ m
+unfolding mmc3_watch_rise
+still true m h s =
+  raw-seen true m h
+  ∙ (λ i.
+      let clocked = cond (not (s.0 i) && leb 3 m.a12_low_cycles) (mmc3_clock_irq m) m in
+      record clocked { a12_low_cycles = 0; a12_last = true })
+  ∙ (λ i. record m { a12_low_cycles = sym (s.1 refl) i; a12_last = sym s.0 i })
+still false m h s = raw-seen false m h ∙ (λ i. record m { a12_last = sym s.0 i })
+
+-- ---- The chip and the CPU's cycles ----
+
+clocks-keep :
+  (n : ℕ) (m : Mmc3) → SameBanks m (mmc3_clocks n m) × ((mmc3_clocks n m).a12_last ≡ m.a12_last)
+unfolding mmc3_cpu_clock
+clocks-keep n m =
+  let Keeps : Mmc3 → Type 0 = λ x. SameBanks m x × (x.a12_last ≡ m.a12_last) in
+  let one : (x : Mmc3) → Keeps x → Keeps (mmc3_cpu_clock x) = λ x h.
+    cond_holds Keeps (not (mmc3_is_mcacc x) && not x.a12_last && ltb x.a12_low_cycles 8)
+      (record x { a12_low_cycles = x.a12_low_cycles + 1 }) x h h in
+  subst Keeps (sym (mmc3_clocks_is n m))
+    (iterate_keeps mmc3_cpu_clock Keeps one n m ((refl, refl, refl, refl), refl))
+
+-- While A12 is high it does not count.
+high-waits : (n : ℕ) (m : Mmc3) → mmc3_is_mcacc m ≡ false → m.a12_last ≡ true → mmc3_clocks n m ≡ m
+unfolding mmc3_cpu_clock
+high-waits n m h on =
+  let more = record m { a12_low_cycles = m.a12_low_cycles + 1 } in
+  let one : mmc3_cpu_clock m ≡ m = λ i.
+    cond (not (h i) && not (on i) && ltb m.a12_low_cycles 8) more m in
+  mmc3_clocks_is n m ∙ iterate_fixed mmc3_cpu_clock m one n
+
+clocked-stands :
+  (n : ℕ) (high : Bool) (m : Mmc3) → mmc3_is_mcacc m ≡ false → Stands high m → Stands high (mmc3_clocks n m)
+clocked-stands n true m h s = subst (Stands true) (sym (high-waits n m h s.0)) s
+clocked-stands n false m h s = ((clocks-keep n m).1 ∙ s.0, (λ e. absurd (true≢false (sym e))))
+
+-- With A12 high at `m`, a low of `n` cycles.
+short-low :
+  (n : ℕ) (m : Mmc3) → mmc3_is_mcacc m ≡ false → Stands true m → n < 3 →
+  seen true (mmc3_clocks n (record m { a12_last = false })) ≡ m
+unfolding mmc3_watch_rise
+short-low n m h s few =
+  let low = record m { a12_last = false } in
+  let k = min (m.a12_low_cycles + n) 8 in
+  let none : m.a12_low_cycles ≡ 0 = s.1 refl in
+  let small : m.a12_low_cycles ≤ 8 = omega (none) in
+  let early : leb 3 k ≡ false = leb_no 3 k (omega (none, few)) in
+  let x = record low { a12_low_cycles = k } in
+  ap (seen true) (mmc3_clocks_eq n low small ∙ (λ i. cond (h i || false) low x))
+  ∙ raw-seen true x h
+  ∙ (λ i. record (cond (early i) (mmc3_clock_irq x) x) { a12_low_cycles = 0; a12_last = true })
+  ∙ (λ i. record m { a12_low_cycles = sym none i; a12_last = sym s.0 i })
+
+-- ---- The cartridge ----
+
+abbrev with-chip : Cart → Mmc3 → Cart
+with-chip c m = record c { board = Board.Mmc3 m }
+
+abbrev chip-in : Mmc3 → Cart → Mmc3
+chip-in other k = elim k.board [ Board.Mmc3 m ↦ m | _ ↦ other ]
+
+-- That `k` is `c` with the MMC3 `b`, whose counters may stand anywhere, and that it counts cycles.
+abbrev pub Mmc3Counts : Cart → Mmc3 → Cart → Type 0
+Mmc3Counts c b k =
+  (m : Mmc3) × (k ≡ record c { board = Board.Mmc3 m }) × (m.bank_select ≡ b.bank_select)
+  × (m.regs ≡ b.regs) × (m.mirror_horizontal ≡ b.mirror_horizontal) × (mmc3_is_mcacc m ≡ false)
+
+pub mmc3_counts :
+  (c : Cart) (b : Mmc3) → c.board ≡ Board.Mmc3 b → mmc3_is_mcacc b ≡ false → Mmc3Counts c b c
+mmc3_counts c b h counts = (b, (λ i. record c { board = h i }), refl, refl, refl, counts)
+
+same-kind : (m x : Mmc3) → SameBanks m x → mmc3_is_mcacc m ≡ false → mmc3_is_mcacc x ≡ false
+same-kind m x n h = (λ i. mmc3_is_mcacc (record m { revision = n.3 i })) ∙ h
+
+goes-on :
+  (c : Cart) (b x : Mmc3) (k d : Cart) (h : Mmc3Counts c b k) → d ≡ with-chip c x → SameBanks h.0 x →
+  Mmc3Counts c b d
+goes-on c b x k d h e n = (x, e, n.0 ∙ h.2, n.1 ∙ h.3, n.2 ∙ h.4, same-kind h.0 x n h.5)
+
+-- What a cartridge that stands at `high` says of its chip.
+chip-stands :
+  (c : Cart) (b : Mmc3) (k : Cart) (high : Bool) (h : Mmc3Counts c b k) → see high k ≡ k → Stands high h.0
+chip-stands c b k high h e =
+  let m = h.0 in
+  let whole : see high (with-chip c m) ≡ with-chip c m = subst (λ (y : Cart). see high y ≡ y) h.1 e in
+  let same : seen high m ≡ m = ap (chip-in m) whole in
+  subst (Stands high) same (seen-stands high m h.5)
+
+-- An MMC3 that counts cycles is a board that watches A12, whatever cycles come between the dots.
+-- https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+pub mmc3_watches : (c : Cart) (b : Mmc3) (m : ℕ → ℕ) → Watches (Mmc3Counts c b) (clocked m)
+mmc3_watches c b m =
+  let made = with-chip c in
+  let plain = mmc3_is_plain OnBus c b in
+  (((λ k a _ h.
+      goes-on c b (mmc3_ppu_addr h.0 a) k (cart_ppu_addr k a) h (ap (λ (y : Cart). cart_ppu_addr y a) h.1)
+        (counted_banks h.0 a)),
+    (λ k a _ h.
+      goes-on c b (mmc3_ppu_addr h.0 a) k (cart_ppu_read_state k a) h
+        (ap (λ (y : Cart). cart_ppu_read_state y a) h.1) (counted_banks h.0 a)),
+    (λ k1 k2 a ciram on_bus h1 h2.
+      plain.2 k1 k2 a ciram on_bus (h1.0, h1.1, h1.2, h1.3, h1.4) (h2.0, h2.1, h2.2, h2.3, h2.4))),
+   (λ k a _ h.
+     ap (λ (y : Cart). cart_ppu_addr y a) h.1 ∙ ap made (by-level h.0 a) ∙ ap (see (a12 a)) (sym h.1)),
+   (λ k a _ h.
+     ap (λ (y : Cart). cart_ppu_read_state y a) h.1 ∙ ap made (by-level h.0 a) ∙ ap (see (a12 a)) (sym h.1)),
+   (λ k d h.
+     let n = m (suc d) - m d in
+     goes-on c b (mmc3_clocks n h.0) k (cart_beside n k) h (ap (cart_beside n) h.1) (clocks-keep n h.0).0),
+   (λ k high h.
+     let x = seen high h.0 in
+     let kind = same-kind h.0 x (counted_banks h.0 (cond high 4096 0)) h.5 in
+     ap (λ (y : Cart). see high (see high y)) h.1
+     ∙ ap made (still high x kind (seen-stands high h.0 h.5))
+     ∙ ap (see high) (sym h.1)),
+   (λ k high d h e.
+     let n = m (suc d) - m d in
+     let x = mmc3_clocks n h.0 in
+     let kind = same-kind h.0 x (clocks-keep n h.0).0 h.5 in
+     let stands = clocked-stands n high h.0 h.5 (chip-stands c b k high h e) in
+     ap (λ (y : Cart). see high (cart_beside n y)) h.1
+     ∙ ap made (still high x kind stands)
+     ∙ ap (cart_beside n) (sym h.1)))
+
+-- And it takes no notice of the low between two fetches of patterns, if in four dots at most two cycles
+-- end. That is so on every console: a cycle has three dots or more.
+-- https://www.nesdev.org/wiki/Cycle_reference_chart
+pub mmc3_skips_short :
+  (c : Cart) (b : Mmc3) (m : ℕ → ℕ) → ((d : ℕ) → m d ≤ m (suc d)) →
+  ((d : ℕ) → m (d + 5) ≤ m (d + 1) + 2) → SkipsShort (Mmc3Counts c b) (clocked m)
+unfolding mmc3_watch_rise
+mmc3_skips_short c b m grows slow k d h e =
+  let own = clocked m in
+  let made = with-chip c in
+  let x = h.0 in
+  let s : Stands true x = chip-stands c b k true h e in
+  let waits : (n : ℕ) → mmc3_clocks n x ≡ x = λ n. high-waits n x h.5 s.0 in
+  let n0 = m (suc d) - m d in
+  let n1 = m (suc d + 4) - m (suc d) in
+  let e1 : m (suc d + 4) ≡ m (d + 5) = ap m omega in
+  let e2 : m (suc d) ≡ m (d + 1) = ap m omega in
+  let few : n1 < 3 = omega (slow d, e1, e2) in
+  let low = record x { a12_last = false } in
+  let falls : seen false x ≡ low = raw-seen false x h.5 in
+  let after : Cart → Cart = λ y. see true (own_steps own (suc d) 4 y) in
+  let all : own_steps own d 5 k ≡ made x =
+    ap (own_steps own d 5) h.1 ∙ clocked_steps m grows 5 d (made x) ∙ ap made (waits (m (d + 5) - m d)) in
+  ap (λ (y : Cart). after (see false (cart_beside n0 y))) h.1
+  ∙ ap (λ (y : Mmc3). after (made (seen false y))) (waits n0)
+  ∙ ap (λ (y : Mmc3). after (made y)) falls
+  ∙ ap (see true) (clocked_steps m grows 4 (suc d) (made low))
+  ∙ ap made (short-low n1 x h.5 s few)
+  ∙ sym all
