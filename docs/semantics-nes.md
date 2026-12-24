@@ -77,7 +77,8 @@ Hardware sources for console variants:
   standard controller is plugged in and whose bits 1 to 4 are D1 to D4. Bit 8 says that D5 to D7 are driven too (`drive_lines`,
   `perform_bus_access_lines_spec`, `nes_cycle_lines_body`, `nes_cycle_lines_post`). A `Wires` also says
   whether the PPU is a 2C05, with two registers exchanged and an identifier in PPUSTATUS (`wired_register`,
-  `refresh_status`), and whether something outside holds /IRQ low (`pulled`). `Nes::cycle` is the case
+  `refresh_status`), and whether something outside holds /IRQ low (`pulled`), and
+  whether M2 gates the pads' clock, as on the first Famicoms (`gated`, `ports_end`). `Nes::cycle` is the case
   where all of it is zero, and `nes_cycle_lines_post_zero` proves that its contract then is `nes_cycle_post`.
 - [`crates/nes/specs/Vaus.antt`](../crates/nes/specs/Vaus.antt): the Arkanoid controller
   (`crates/nes/src/vaus.rt`), a device beside the console that makes such lines from its knob, its button and
@@ -443,7 +444,7 @@ NES/Famicom hardware variant:
     [`DMA#Register_conflicts`](https://www.nesdev.org/wiki/DMA#Register_conflicts)).
   - *Where it does not hold:* original RF Famicom, Twin Famicom, and Famicom Titler clock the
     controller shift register on every read cycle rather than holding `/OE` low across contiguous
-    reads. (On PAL RP2A07, the DMA extra-read conflict itself is suppressed.)
+    reads: `ports_end` with `gated`, which `ratnes run --console famicom` sets. (On PAL RP2A07, the DMA extra-read conflict itself is suppressed.)
   - *Proved vs assumed:* proved unconditionally in
     [`Facts.antt:164-170`](../crates/nes/specs/Facts.antt) directly from `ports_read_port` and
     `ports_finish_bus` in [`Ports.antt`](../crates/nes/specs/Ports.antt). Downstream, R1's `ports`

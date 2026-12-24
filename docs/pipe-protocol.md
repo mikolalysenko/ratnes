@@ -9,7 +9,7 @@ Because `ratnes` has no windowing library, all presentation lives outside the em
 
 ```text
 ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm] [--reset-wiring front-loader|ignored]
-            [--fds-bios FILE]
+            [--console nes-001|nes-101|famicom|av-famicom] [--fds-bios FILE]
 ```
 
 - `ROM` is an iNES or NES 2.0 image, or a `.fds` disk image with `--fds-bios FILE` ([docs/disk-system.md](disk-system.md)).
@@ -20,6 +20,9 @@ ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm] [--reset-wiring fro
   writes the resulting `.rnm` movie on `quit` or end-of-input.
 - `--reset-wiring ignored` makes a console whose reset does not reach the PPU (Famicom, NES-101);
   the default is the front loader. A `.rnm` movie cannot express it, so `--record` refuses it.
+- `--console NAME` names the console instead: its reset wiring, unless `--reset-wiring` says otherwise, and how its
+  pads are clocked (`Wires::gated` in [docs/nondeterminism.md](nondeterminism.md)). With `famicom` the second pad has
+  no Select and no Start. `--record` refuses every name but `nes-001`.
 
 Frame steps call `Nes::run_frame`, and cycle/subframe steps call `Nes::cycle`. The pipe adds no
 machine behaviour of its own.

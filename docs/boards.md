@@ -1444,7 +1444,7 @@ An image of such a game needs that console, not a board. `ratnes` has the part t
 ## Resets
 
 Most boards do not notice a reset: they keep their registers, and the game's reset handler sets them.
-These do, in `Cart::reset`:
+What 44 and 254 do no source says (`UNPINNED`: they keep them). These do, in `Cart::reset`:
 
 | Mapper | Hears it by | What it does |
 |---|---|---|

@@ -4,7 +4,7 @@
 `path<TAB>outcome<TAB>rule`: the rule says what is looked at and names the readme, the source, the
 post or the wiki page that asks for it, never what an emulator shows. A program that has no such
 rule, or that ratnes cannot run to its end, is `path<TAB># reason`. The tests of sound are in
-`tests/test_suites_audio.py`.
+`tests/test_suites_audio.py`, and those of the DMC's transfers in `tests/test_suites_dma.py`.
 
 Files under `nesdev-forum/` come from posts on forums.nesdev.org, which may be out of reach: a
 test whose file is missing there is skipped everywhere, the hosted job included.
@@ -708,7 +708,7 @@ class Forms(unittest.TestCase):
     def test_every_fetched_program_has_a_line(self):
         """Not the demos in little-things-nes, nor the copies of nes-audio-tests for a swapped cartridge."""
         listed = set()
-        for name in ("suites.txt", "suites_audio.txt"):
+        for name in ("suites.txt", "suites_audio.txt", "suites_dma.txt"):
             judged, unjudged = load_expected(os.path.join(ROOT, "tests", "expected", name))
             listed |= set(judged) | set(unjudged)
         for top in ("2nd2006", "Famicom-Tests", "INC2007Alignment", "MesenTests", "nes-audio-tests", "nesdev-forum", "nestests"):

@@ -36,6 +36,7 @@ SLOW = {
     "test_lift_threads": 161,
     "test_clock_positions": 146,
     "test_blargg": 141,
+    "test_suites_dma": 141,
     "test_clock_edges": 114,
     "test_suites_audio": 111,
     "test_lift_gate_threads": 85,

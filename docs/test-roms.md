@@ -4,7 +4,7 @@ This page records how every ROM in `nes-test-roms` (290 `.nes` files) plus
 `AccuracyCoin` (147 sub-tests) reports its result, how ratnes checks it, and
 where ratnes currently stands. The ratcheted expectation files under
 `tests/expected/` are asserted by `tests/test_blargg.py`, `tests/test_host.py`,
-`tests/test_accuracycoin.py`, `tests/test_suites.py` and `tests/test_suites_audio.py`.
+`tests/test_accuracycoin.py`, `tests/test_suites.py`, `tests/test_suites_audio.py` and `tests/test_suites_dma.py`.
 
 ## Overall summary
 
@@ -22,6 +22,7 @@ where ratnes currently stands. The ratcheted expectation files under
 | `tests/expected/demos.txt` (`full_nes_palette`) | 1 | 1 | 0 | 0 | 0 |
 | `tests/expected/suites.txt` (programs of many authors, see [below](#test-programs-of-many-authors)) | 100 | 80 | 0 | 0 | 20 |
 | `tests/expected/suites_audio.txt` (their tests of sound) | 24 | 15 | 0 | 0 | 9 |
+| `tests/expected/suites_dma.txt` (their tests of the DMC's transfers) | 7 | 6 | 0 | 0 | 1 |
 
 The `$6000` protocol is the one that blargg's readme files describe: a signature at `$6001`, a status at
 `$6000` and a text at `$6004`. `ratnes run --blargg` looks at them at the end of each frame, and in a frame
@@ -277,8 +278,8 @@ posted them for people to run as tests; the text says which.
 
 ### Test programs of many authors
 
-`tests/test_suites.py` and `tests/test_suites_audio.py` judge them. Each line of `tests/expected/suites.txt`
-and `tests/expected/suites_audio.txt` names what is looked at and the readme, source, post or wiki page that
+`tests/test_suites.py`, `tests/test_suites_audio.py` and `tests/test_suites_dma.py` judge them. Each line of
+`tests/expected/suites.txt`, `suites_audio.txt` and `suites_dma.txt` names what is looked at and the readme, source, post or wiki page that
 asks for it. A program without such a rule stands there with the reason.
 
 | Folder | What it has | License |
@@ -290,7 +291,7 @@ asks for it. A program without such a rule stands there with the reason.
 | `MesenTests/` | Copies, kept in MesenCE's recordings, of tests from forums.nesdev.org: `test_apu_2`, `dma_sync_test`, `31_test`, the submapper tests, `vrctest`, `vrc6test` | `serom` is CC0; the others have none, their authors posted them for people to run |
 | `INC2007Alignment/` | 100thCoin's test of the extra writes of `INC $2007` | None; its readme is for people who run it on their consoles |
 | `2nd2006/` | fred's test of the second write to `$2006`, `2nd2006_next_level` | None; put up for people to run |
-| `nesdev-forum/` | Straight from the posts: `mmc1atest` (zlib), `mmc5ramsize`, `mmc3irqtest`, `n163_soundram`, `n163wraptest`, `apu_phase_reset`, `dma_sync_test`, `oamtest3`, `bxrom_512k_test`, `ppu_2000_glitch` and its variants for `$2100`, `$2005` and `$2406`, `catcmono`, `emph2_sparkle_test`, `256inc`, `split_scroll_test`, `split_scroll_test_v2` | None, except where named; the authors posted them for people to run |
+| `nesdev-forum/` | Straight from the posts: `mmc1atest` (zlib), `mmc5ramsize`, `mmc3irqtest`, `n163_soundram`, `n163wraptest`, `apu_phase_reset`, `dma_sync_test`, `oamtest3`, `bxrom_512k_test`, `ppu_2000_glitch` and its variants for `$2100`, `$2005` and `$2406`, `catcmono`, `emph2_sparkle_test`, `256inc`, `split_scroll_test`, `split_scroll_test_v2`, `apu_register_activation_test`, `dmc_irq`, and the `dmc_dma_…` tests of starting, stopping and the status bit | None, except where named; the authors posted them for people to run |
 
 If the forum does not answer, the script says so and goes on, and the tests of those files are skipped. A file
 with other contents than expected is an error, as everywhere. Of MesenCE's recordings only the ROM is
