@@ -886,6 +886,34 @@ byte. The simulated chips do the same (`tests/test_clock_edges.py`, group `v304`
 [dot 257](https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition), and Mesen has it there alone and as an option. The first of the two was
 traced to it; the second was not opened.
 
+### 0.10 Input files made for real consoles (2026-12-23)
+
+An `.r08` file holds the input that a replay device feeds to a console's controller ports. Most kinds have a record for
+each frame in which the game reads the pads and nothing for the others, so such a file stays in step only while
+ratnes needs a second frame just where the console did. `tools/compare/console_replay.py` played 78 of them, found in
+public GitHub repositories, 3,539,850 records in all, from the default power-on state. The end was judged by eye,
+from pictures after a third, two thirds and nine tenths of the file and 900 frames after its last record.
+
+**18 files get to their game's own ending:**
+
+| Game | Files | Records |
+|---|---:|---|
+| The Legend of Zelda | 1 | 174,919 |
+| Rockman 3 | 1 | 116,559 |
+| Mike Tyson's Punch-Out!! | 1 | 68,106 |
+| Chip 'n Dale: Rescue Rangers | 2 | 42,851 (one player), 33,917 (two) |
+| Super Mario Bros. 3 | 3 | 41,442, 38,277, 37,076 |
+| Batman | 1 | 38,503 |
+| Zelda II | 2 | 25,470, 20,066 |
+| Super Mario Bros., with warps | 1 | 18,177 |
+| Tetris: 999,999 points, a high score twice, game B at level 19 | 4 | 17,656; 17,146; 9,079; 2,563 |
+| Monopoly | 2 | 9,998, 3,220 |
+
+**The other 60 don't, and that is not a verdict on either side.** The game goes on, but the input no longer fits it. The
+repositories rarely say whether a file ever worked on a console, or on which revision of the game; for some games we have
+only a later revision than the file's; and each file was tried from one power-on state, while a console starts in any.
+Several files are attempts at the same run.
+
 ### 0.7 Boot sweep: the mappers left out before, and the earlier boot leads
 
 58 cartridge images, 600 frames each with no input, at both starts: every library image on
