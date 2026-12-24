@@ -3,7 +3,8 @@
  *
  *   walk ROM --load STATE --key HEX,.. --play ADDR=VAL,.. --room ADDR --rooms HEX,.. --goal ADDR=VAL,..
  *        --pads HEX,.. --out FILE [--clear ADDR-ADDR ..] [--put ADDR=VAL,..] [--avoid ADDR=VAL ..] [--max STATES]
- *        [--base STATE[@ADDR:MASK=VAL] ..] [--from STATE ..] [--must ROOM:ADDR=VAL ..] [--map FILE --at HEX,HEX]
+ *        [--base STATE[@ADDR:MASK=VAL] ..] [--from STATE ..] [--must ROOM:ADDR=VAL ..] [--enter ROOM:ADDR=VAL ..]
+ *        [--map FILE --at HEX,HEX]
  *        [--miss-tile HEX] [--hit-row N] [--hit-col N]
  *
  * A state is the values of the key bytes (the room among them), put into the first state seen in that
@@ -14,10 +15,13 @@
  * the list of objects, and --put values written there, such as an item that holds the objects still. The
  * second is better where the game does something once all objects are gone. Between two rooms the game
  * runs without input until the player has control again.
- * What the player can change must be in the key: an item that isn't would lie there again and again.
+ * What the player can change must be in the key: an item that isn't would lie there again and again. A
+ * byte of --key can be tied to another one (keys.h): 7B?64=0B counts only while byte 64, which has to be
+ * in the key too, is 0B, and stays as it is in the base else.
  * --avoid drops every state in which one of these bytes has that value, such as a second key. --must
  * drops each way out of a room, the goal included, from a state in which the byte has another value: say
- * one in which the room's item still lies there.
+ * one in which the room's item still lies there. --enter sets a byte whenever the player comes into that
+ * room: say what a fight there will have changed, such as an item that comes only after it.
  * --out writes a table for layers --go: records of 8 bytes of key hash and 4 bytes of steps, low byte
  * first. --map writes the least steps from each place: records of the room, the two bytes named by --at,
  * a zero and 4 bytes of steps.
@@ -43,8 +47,9 @@ static uint8_t allowed[256];
 static uint8_t *node; /* k.n bytes each */
 static uint32_t *table, slots, count, cap;
 static struct { uint16_t lo, hi; } clear[8];
-static struct { uint16_t addr; uint8_t room, val; } must[64];
-static int nclear, nmust, nphases;
+typedef struct { uint16_t addr; uint8_t room, val; } InRoom;
+static InRoom must[64], entry[64];
+static int nclear, nmust, nentry, nphases;
 
 static uint32_t find(const uint8_t *key, int *is_new) {
     uint32_t i = (uint32_t)(keys_hash_bytes(key, k.n) >> 9) & (slots - 1u);
@@ -104,6 +109,13 @@ static int may_leave(uint8_t room, const uint8_t *key) {
     return 1;
 }
 
+static int in_room(const char *v, InRoom *list, int *n) { /* ROOM:ADDR=VAL */
+    unsigned a, b, c;
+    if (*n == 64 || sscanf(v, "%x:%x=%x", &a, &b, &c) != 3 || a > 255 || b >= BK_RAM || c > 255) return 0;
+    list[(*n)++] = (InRoom){(uint16_t)b, (uint8_t)a, (uint8_t)c};
+    return 1;
+}
+
 static void change(BkState *s) {
     for (int i = 0; i < nclear; i++) for (uint32_t a = clear[i].lo; a <= clear[i].hi; a++) s->ram[a] = 0;
     for (int i = 0; i < put.n; i++) s->ram[put.a[i]] = put.v[i];
@@ -150,11 +162,9 @@ int main(int argc, char **argv) {
             unsigned a, b;
             ok = nclear < 8 && sscanf(v, "%x-%x", &a, &b) == 2 && a <= b && b < BK_RAM;
             if (ok) { clear[nclear].lo = (uint16_t)a; clear[nclear++].hi = (uint16_t)b; }
-        } else if (!strcmp(o, "--must")) {
-            unsigned a, b, c;
-            ok = nmust < 64 && sscanf(v, "%x:%x=%x", &a, &b, &c) == 3 && a < 256 && b < BK_RAM && c < 256;
-            if (ok) { must[nmust].room = (uint8_t)a; must[nmust].addr = (uint16_t)b; must[nmust++].val = (uint8_t)c; }
-        } else if (!strcmp(o, "--max")) cap = (uint32_t)strtoul(v, 0, 10);
+        } else if (!strcmp(o, "--must")) ok = in_room(v, must, &nmust);
+        else if (!strcmp(o, "--enter")) ok = in_room(v, entry, &nentry);
+        else if (!strcmp(o, "--max")) cap = (uint32_t)strtoul(v, 0, 10);
         else if (!strcmp(o, "--miss-tile")) r.miss_tile = (int)strtol(v, 0, 16);
         else if (!strcmp(o, "--hit-row")) r.hit_row = (uint32_t)atoi(v);
         else if (!strcmp(o, "--hit-col")) r.hit_col = (uint32_t)atoi(v);
@@ -167,6 +177,9 @@ int main(int argc, char **argv) {
     for (int i = 0; i < k.n; i++) {
         if (k.a[i] == room_at) room_key = i;
         if (k.v[i] != 0xFFu) { fprintf(stderr, "walk takes no masks in --key\n"); return 2; }
+        int in = !k.when[i];
+        for (int j = 0; j < k.n; j++) in |= k.a[j] == k.when[i] - 1 && !k.when[j];
+        if (!in) { fprintf(stderr, "a byte with a condition needs the other one in --key, without one\n"); return 2; }
     }
     for (int j = 0; j < nmust; j++) {
         int in = 0;
@@ -216,7 +229,7 @@ int main(int argc, char **argv) {
             next[e] = NONE;
             cost[e] = 1;
             s = *base_of(room, (uint32_t)room_at, node + (size_t)i * (size_t)k.n);
-            for (int j = 0; j < k.n; j++) s.ram[k.a[j]] = node[(size_t)i * (size_t)k.n + (size_t)j];
+            for (int tied = 0; tied < 2; tied++) for (int j = 0; j < k.n; j++) if ((k.when[j] != 0) == tied && keys_count(&k, j, s.ram)) s.ram[k.a[j]] = node[(size_t)i * (size_t)k.n + (size_t)j];
             r.late = 0;
             if (bk_step(&rom, &r, &s, pads[p], 0)) { stopped++; continue; }
             uint32_t n = 1;
@@ -225,8 +238,10 @@ int main(int argc, char **argv) {
             if ((n > 1 || keys_hold(&goal, s.ram)) && !may_leave(room, node + (size_t)i * (size_t)k.n)) { left++; continue; }
             if (keys_hold(&goal, s.ram)) { next[e] = ENDS; goals++; continue; }
             if (!keys_hold(&play, s.ram) || !allowed[s.ram[room_at]] || keys_any(&avoid, s.ram)) { left++; continue; }
-            if (n > 1) enter(&s, s.ram[room_at]);
-            else if (s.ram[room_at] != room) { left++; continue; }
+            if (n > 1) {
+                enter(&s, s.ram[room_at]);
+                for (int j = 0; j < nentry; j++) if (entry[j].room == s.ram[room_at]) s.ram[entry[j].addr] = entry[j].val;
+            } else if (s.ram[room_at] != room) { left++; continue; }
             keys_take(&k, s.ram, key);
             uint32_t to = find(key, &is_new);
             if (to == NONE) full++;

@@ -113,6 +113,8 @@ Some lessons from using them on room after room:
   states within that limit, instead of guessing which ones to keep.
 - What a fight costs only a game's own rules can estimate. They come from a file that `layers` is built
   with (`-DGAME`), and that is not part of this repository.
+- An object leaves bytes behind when it is gone. If they are part of a state, a few rooms have ten times
+  as many states. So `walk` and `layers` can count a byte only while another one has a given value.
 
 The first stretches tried are at the start of movie 3232. Replayed from power-on, `ratnes` enters the
 third dungeon at frame 1,455, and the movie at 1,465. In the model the lead is still 9 frames when the
@@ -120,6 +122,21 @@ dungeon's first three rooms are crossed and their key is taken. That is not a fa
 everything after it would have to be played again, because the game's random numbers depend on the
 time. It also shows how good the movie is: without enemies those three rooms take at least 920 steps
 in the model, and the movie needs 922.
+
+## Looking for glitches
+
+`tools/banked/fuzz.c` goes on with random input from states of a recorded run. It keeps each state in
+which something is new: two instructions that never ran one after the other before, or a new value of
+bytes named on the command line. It reports
+
+- an instruction outside a given list, for example the list that `tools/writers` makes,
+- a step that the interpreter can't finish,
+- a state in which no input changes anything any more,
+- and what a game's own rules call odd. They are a file as well (`make RULES=FILE`), and not part of
+  this repository.
+
+An example can be replayed and made shorter. What it finds is true of the model, so `ratnes` has to
+confirm it. That it finds nothing proves nothing.
 
 ## Every store of a game
 
