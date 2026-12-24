@@ -233,22 +233,12 @@ fn catch_up(nes: &mut Nes, quick: &mut Quick, until: u64, out: &mut Output) -> u
         upload::place(nes, &up);
     } else if up.held {
         let at = upload::moment(nes, up.address);
-        ticks = lag::picture(nes, &quick.pages, quick.draw, up.at, at, out);
+        ticks = lag::picture(nes, &quick.pages, quick.draw, up.at, at, &[], out);
         cycles -= up.at;
         upload::write(nes, &up);
     }
-    if scroll.held {
-        if scroll::used(nes, scroll, cycles, until) {
-            ticks = lag::picture(nes, &quick.pages, quick.draw, scroll.at, 0, out);
-            cycles -= scroll.at;
-            scroll::apply(&mut nes.ppu, scroll);
-            ticks += lag::picture(nes, &quick.pages, quick.draw, cycles, until, out);
-        } else {
-            ticks = lag::picture(nes, &quick.pages, quick.draw, cycles, until, out);
-            scroll::apply(&mut nes.ppu, scroll);
-        }
-    } else if cycles > 0 || until > 0 {
-        ticks += lag::picture(nes, &quick.pages, quick.draw, cycles, until, out);
+    if cycles > 0 || until > 0 {
+        ticks += lag::picture(nes, &quick.pages, quick.draw, cycles, until, scroll.changes(), out);
     }
     if scroll.wrote != 0 {
         scroll::settle_latch(nes, scroll, quick.owed - (scroll.wrote - 1));
@@ -270,7 +260,7 @@ fn follow_to(nes: &mut Nes, quick: &mut Quick, until: u64, out: &mut Output) {
     quick.ticks += catch_up(nes, quick, until, out) as u64;
     quick.polls = if quick.polled != 0 { POLLS } else { quick.polls.saturating_sub(1) };
     quick.owed = 0;
-    quick.scroll = Scroll::new();
+    quick.scroll.clear();
     quick.upload.held = false;
     quick.polled = 0;
     quick.status_until = 0;
@@ -365,7 +355,8 @@ const POLLS: u32 = 6;
 
 /// One cycle with a write to the picture chip, if it can wait.
 fn hides(nes: &mut Nes, quick: &mut Quick, input: Input, pins: Pins, out: &mut Output) -> bool {
-    if scroll::used(nes, &quick.scroll, quick.owed, 0) || quick.owed >= upload::DONE && pins.addr & 6 == 6 && !many::settled(&nes.ppu) {
+    let data = pins.addr & 6 == 6;
+    if quick.scroll.full() || data && scroll::used(nes, &quick.scroll, quick.owed) || quick.owed >= upload::DONE && data && !many::settled(&nes.ppu) {
         sync(nes, quick, out);
     }
     if !takes(nes, quick, pins) {
@@ -388,7 +379,7 @@ fn hidden(nes: &mut Nes, quick: &mut Quick, input: Input, pins: Pins, nmi: bool,
 
 /// Whether the write can wait. Notes it if so.
 fn takes(nes: &mut Nes, quick: &mut Quick, pins: Pins) -> bool {
-    if cart::plain::snoops(&nes.cart, pins.addr, pins.data) || scroll::used(nes, &quick.scroll, quick.owed, 0) {
+    if cart::plain::snoops(&nes.cart, pins.addr, pins.data) {
         return false;
     }
     if quick.upload.held {
@@ -402,15 +393,14 @@ fn takes(nes: &mut Nes, quick: &mut Quick, pins: Pins) -> bool {
     let register = pins.addr & 7;
     if register == 7 || register == 6 && w {
         let up = Upload { held: true, at: quick.owed, address: register == 6, data: pins.data, before: nes.bus };
-        let t = if quick.scroll.held { quick.scroll.t } else { nes.ppu.t };
-        if !upload::waits(nes, &up, t, w, quick.quiet) {
+        if scroll::used(nes, &quick.scroll, quick.owed) || !upload::waits(nes, &up, quick.scroll.t(&nes.ppu), w, quick.quiet) {
             return false;
         }
         // Nor does it matter in the blank when the scroll came.
-        if quick.scroll.held {
-            scroll::apply(&mut nes.ppu, &quick.scroll);
-            quick.scroll.held = false;
+        if let Some(last) = quick.scroll.changes().last() {
+            scroll::apply(&mut nes.ppu, last, 1);
         }
+        quick.scroll.clear();
         nes.ppu.w = w;
         quick.upload = up;
         quick.scroll.wrote = quick.owed + 1;
@@ -421,10 +411,15 @@ fn takes(nes: &mut Nes, quick: &mut Quick, pins: Pins) -> bool {
             Some(v) => v,
             None => return false,
         };
-        if !scroll::waits(nes, &quick.scroll, &to, pins, quick.owed) {
-            return false;
+        let change = match scroll::change(nes, &quick.scroll, &to, pins, quick.owed) {
+            Some(c) => c,
+            None => return false,
+        };
+        scroll::take(nes, &mut quick.scroll, to, change, pins, quick.owed);
+        if nes.ppu.spr.is_zero[0] && !nes.ppu.sprite0_hit && quick.owed < quick.status_until {
+            // Whether sprite 0 meets the background may hang on it.
+            quick.status_until = quick.owed;
         }
-        scroll::take(nes, &mut quick.scroll, to, pins, quick.owed);
     }
     if quick.polled != 0 {
         quick.polls = POLLS;

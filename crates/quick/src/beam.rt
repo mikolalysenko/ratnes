@@ -18,10 +18,13 @@ use crate::jump;
 use crate::line;
 use crate::pages::Pages;
 use crate::run;
+use crate::scroll;
+use crate::scroll::Change;
 use crate::tile;
 
-/// `Ppu::tick`, `dots` times. The picture is only written with `draw`.
-pub fn advance(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, video: &mut Video, draw: bool, dots: u32) -> u32 {
+/// `Ppu::tick`, `dots` times, with changes of the scroll on the way. The
+/// picture is only written with `draw`.
+pub fn advance(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, video: &mut Video, draw: bool, dots: u32, changes: &[Change]) -> u32 {
     let t = timing::region_timing(ppu.region);
     let mut left = dots;
     // Dots taken in steps whose decay is still to be counted.
@@ -32,8 +35,40 @@ pub fn advance(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clock
     let mut colours: Option<Colours> = None;
     // Whether the last dots were taken in a step that fetches.
     let mut fetched = false;
+    // The changes that have come.
+    let mut came: usize = 0;
     while left > 0 {
         let calm = settled(ppu);
+        let mut span = left;
+        if came < changes.len() {
+            let done = clocks.dots;
+            if changes[came].dot <= done {
+                scroll::apply(ppu, &changes[came], done - changes[came].dot);
+                came += 1;
+                drawn = 0xFFFF;
+                continue;
+            }
+            let bends = if calm && left >= 257 && !(draw && drawn == ppu.scanline) { bend(ppu, cart, pages, &t, draw, &changes[came..], done) } else { 0 };
+            if bends != 0 {
+                if draw && colours.is_none() {
+                    colours = Some(Colours::new(ppu));
+                }
+                if let Some(c) = &colours {
+                    draw::bent(ppu, cart, pages, c, &changes[came..came + bends], done, video);
+                }
+                line::strike(ppu, cart, pages, ppu.v);
+                came += bends;
+                scroll::apply(ppu, &changes[came - 1], 1);
+                let n = line::shown(ppu, cart, pages, clocks);
+                drawn = ppu.scanline;
+                clocks.dots += n;
+                owed += n;
+                left -= n;
+                fetched = true;
+                continue;
+            }
+            span = until(ppu, &t, changes[came].dot - done, left);
+        }
         let lit = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
         let n = if calm {
             if draw && drawn != ppu.scanline && ppu.rendering_active {
@@ -42,18 +77,18 @@ pub fn advance(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clock
                     colours = Some(Colours::new(ppu));
                 }
                 if can {
-                    draw_rest(ppu, cart, pages, &colours, left, video);
+                    draw_rest(ppu, cart, pages, &colours, span, video);
                     drawn = ppu.scanline;
                 }
             }
-            let n = stretch(ppu, cart, pages, clocks, &t, video, draw, draw && drawn != ppu.scanline, &colours, left);
+            let n = stretch(ppu, cart, pages, clocks, &t, video, draw, draw && drawn != ppu.scanline, &colours, span);
             if n >= 257 && ppu.dot == 257 && ppu.rendering_active {
                 // It ends with the pixels of the line it is in.
                 drawn = ppu.scanline;
             }
             n
         } else {
-            settle(ppu, cart, clocks, &t, video, &mut owed, left)
+            settle(ppu, cart, clocks, &t, video, &mut owed, span)
         };
         fetched = n != 0 && calm && lit && ppu.rendering_active;
         if n == 0 {
@@ -72,11 +107,49 @@ pub fn advance(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clock
             left -= n;
         }
     }
+    while came < changes.len() {
+        scroll::apply(ppu, &changes[came], clocks.dots - changes[came].dot);
+        came += 1;
+    }
     decay(ppu, owed);
     if fetched {
         ppu.pixel.own = line::own_left(ppu);
     }
     ticks
+}
+
+/// How many of the changes come in the picture of the line that begins here,
+/// if it can be run as a whole with them. `done` dots have gone since they are
+/// counted.
+fn bend(ppu: &Ppu, cart: &Cart, pages: &Pages, t: &timing::RegionTiming, draw: bool, changes: &[Change], done: u32) -> usize {
+    if ppu.dot != 0 || ppu.scanline >= t.visible_lines || !ppu.rendering_active || !pages.plain || pages.followed || changes[0].dot >= done + 257 {
+        return 0;
+    }
+    if draw && !draw::can(ppu, cart, pages) || !line::ready(ppu, cart, pages) {
+        return 0;
+    }
+    // Sprite 0 has to be past before the pixels move.
+    let past = if line::zero_bits(ppu) == 0 { 0 } else { ppu.spr.x[0] as u32 + 10 };
+    let mut fine_x = ppu.fine_x;
+    let mut n: usize = 0;
+    while n < changes.len() && changes[n].dot < done + 257 {
+        let c = &changes[n];
+        let dot = c.dot - done;
+        if (c.fine_x != fine_x || c.first != fine_x) && (dot > 250 || dot < past) {
+            return 0;
+        }
+        fine_x = c.fine_x;
+        n += 1;
+    }
+    n
+}
+
+/// Dots until the next change, `dots` from here, has to be seen to, at most
+/// `left`. Between two lines of the picture it can wait for the second.
+fn until(ppu: &Ppu, t: &timing::RegionTiming, dots: u32, left: u32) -> u32 {
+    let waits = ppu.dot == 257 && ppu.scanline < t.visible_lines && dots >= 8 && dots < 84 && left >= 84;
+    let span = if waits { 84 } else { dots };
+    if span < left { span } else { left }
 }
 
 /// `draw::rest`. The palette's colours stay the same in one `advance`.
@@ -167,7 +240,7 @@ fn stretch(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, t
         0
     } else if ppu.dot == 0 && seen && left >= 257 {
         let over = if draw { 0 } else { jump::lines(ppu, cart, pages, clocks, t, video, if wanted { colours.as_ref() } else { None }, left) };
-        if over != 0 { over } else { if pages.followed { follow::picture(ppu, cart, pages, clocks, if draw { colours.as_ref() } else { None }, video) } else { line::picture(ppu, cart, pages, clocks, video, draw) } }
+        if over != 0 { over } else { if pages.followed { follow::picture(ppu, cart, pages, clocks, if draw { colours.as_ref() } else { None }, video) } else { line::picture(ppu, cart, pages, clocks, draw) } }
     } else if ppu.dot == 257 && left >= 84 {
         if pages.followed && clocks.mixes { 0 } else { line::fetches(ppu, cart, pages, clocks, t, video, draw) }
     } else if ppu.dot == 2 && !seen && left >= 255 && !pages.followed {
