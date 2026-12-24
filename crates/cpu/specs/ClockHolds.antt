@@ -1,0 +1,711 @@
+-- What `cpu_clock_fn` gives keeps every promise of `Cpu::clock`.
+--
+-- `ClockFn` says that a processor which keeps them is the one of `cpu_clock_fn`. Here
+-- is the converse, for each cycle that `Block.admitted` allows, with RDY high and no
+-- reset: so a run of `cpu_clock_fn` (`Block.steps`) is one of `Cpu::clock`. The last
+-- part has a lemma for each clause of `crates/cpu/src/lib.rt`, under its name there.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use Cpu, Exec, Fetch, Interrupt, Jammed, Lines, Phase, Pins
+from Rattle.cpu.specs.Block use admitted
+from Rattle.cpu.specs.ClockFn use
+    cpu_clock_extra, cpu_clock_fn, cpu_clock_fn_abs_live, cpu_clock_held, cpu_of_live,
+    cpu_pins_fn, lines_state_of, next_rdy_dropped
+from Rattle.cpu.specs.CycleFacts use decode_official_is_exec
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuIntKind, CpuPhase, IKBrk, PhExec, PhFetch, PhInterrupt, PhJammed,
+    bus_data, bus_write, core_clock_official, core_pins, core_pins_data_exact,
+    cpu_clock_nmi_edge_refines, cpu_clock_rdy_refines, cpu_clock_rdy_write_refines,
+    cpu_clock_refines, cpu_pins_exact, cpu_pins_refines, exec_clock,
+    is_official_exec, is_official_opcode
+from Rattle.cpu.specs.Instructions use
+    Instr, branch_page_crossed, branch_target, decode_official, hi8, mode_tag, op_tag, wrap16_add
+from Rattle.cpu.specs.Interrupts use
+    IntLatches, LinesState, finish_decision_spec, poll_clock_decision_eq, poll_or_spec,
+    poll_spec, rel_no_poll_clock_eq, sample_lines_spec
+from Rattle.cpu.specs.Live use
+    LiveCpu, cpu_clock_live_refines, exec_clock_live, finish_live, is_fetch,
+    live_step_official
+from Rattle.cpu.specs.LiveFacts use
+    abs_cpu, core_pins_data_exact_write, exec_clock_ends, ik_of_cpu, lat_of_cpu, ph_of_cpu
+from Rattle.cpu.specs.RefinementFacts use exec_clock_preserves_mode_op
+
+-- ---------------------------------------------------------------------------
+-- The end of an instruction, by the tests that `exec_clock_live` makes
+-- ---------------------------------------------------------------------------
+
+-- `e` is what the instruction's own work leaves, `over` whether that is its end.
+abbrev settled : Bool → Bool → Bool → Bool → Core → IntLatches → IntLatches → IntLatches → LiveCpu
+settled branch s1 s2 over e lat one two =
+    cond branch
+        (cond s1 (cond over (finish_live e one) (record { core = e; lat = one }))
+        (cond s2 (cond over (finish_live e lat) (record { core = e; lat = lat }))
+        (finish_live e two)))
+        (cond over (finish_live e one) (record { core = e; lat = lat }))
+
+as_settled : (c : Core) (lat : IntLatches) (d : ℕ)
+    → exec_clock_live c lat d
+      ≡ settled (eqb c.mode 25) (eqb c.step 1) (eqb c.step 2) (is_fetch (exec_clock c d).phase)
+          (exec_clock c d) lat (poll_spec lat c.p) (poll_or_spec lat c.p)
+as_settled c lat d = refl
+
+settled_keeps : (branch s1 s2 over : Bool) (e : Core) (lat one two : IntLatches)
+    → let r = settled branch s1 s2 over e lat one two in
+      (r.core.mode ≡ e.mode) × (r.core.op ≡ e.op)
+settled_keeps true true _ true _ _ _ _ = (refl, refl)
+settled_keeps true true _ false _ _ _ _ = (refl, refl)
+settled_keeps true false true true _ _ _ _ = (refl, refl)
+settled_keeps true false true false _ _ _ _ = (refl, refl)
+settled_keeps true false false _ _ _ _ _ = (refl, refl)
+settled_keeps false _ _ true _ _ _ _ = (refl, refl)
+settled_keeps false _ _ false _ _ _ _ = (refl, refl)
+
+settled_quiet : (branch s1 s2 over : Bool) (e : Core) (lat : IntLatches)
+    → (over ≡ true → finish_live e lat ≡ record { core = e; lat = lat })
+    → (branch ≡ true → s1 ≡ false → s2 ≡ false → over ≡ true)
+    → settled branch s1 s2 over e lat lat lat ≡ record { core = e; lat = lat }
+settled_quiet true true _ true _ _ end _ = end refl
+settled_quiet true true _ false _ _ _ _ = refl
+settled_quiet true false true true _ _ end _ = end refl
+settled_quiet true false true false _ _ _ _ = refl
+settled_quiet true false false _ _ _ end last = end (last refl refl refl)
+settled_quiet false _ _ true _ _ end _ = end refl
+settled_quiet false _ _ false _ _ _ _ = refl
+
+is_fetch_true : (ph : CpuPhase) → is_fetch ph ≡ true → ph ≡ PhFetch
+is_fetch_true PhFetch _ = refl
+is_fetch_true PhExec bad = absurd (grind_qf only bad)
+is_fetch_true PhInterrupt bad = absurd (grind_qf only bad)
+is_fetch_true PhJammed bad = absurd (grind_qf only bad)
+
+fetch_not_exec : PhFetch ≡ PhExec → ⊥
+fetch_not_exec h = grind_qf only (ap is_fetch h)
+
+-- The last cycle of a branch to another page always ends it.
+branch_over : (c : Core) (d : ℕ)
+    → eqb c.mode 25 ≡ true
+    → eqb c.step 1 ≡ false
+    → eqb c.step 2 ≡ false
+    → is_fetch (exec_clock c d).phase ≡ true
+branch_over c d hb h1 h2 =
+    let hm : c.mode ≡ 25 = (eqb-eq-true_iff c.mode 25).0 hb in
+    rw (hm, h1, h2) refl
+
+-- With nothing decided the next cycle is the fetch that `exec_clock` leaves.
+finish_quiet : (e : Core) (lat : IntLatches)
+    → e.phase ≡ PhFetch
+    → e.step ≡ 0
+    → lat.run_nmi ≡ false
+    → lat.run_irq ≡ false
+    → finish_live e lat ≡ record { core = e; lat = lat }
+finish_quiet e lat hp hs hn hi = grind_qf only (hp, hs, hn, hi)
+
+-- No edge latched, the interrupt line high, nothing decided.
+abbrev Quiet : IntLatches → Type 0
+Quiet lat =
+    (lat.nmi_pending ≡ false)
+    × (lat.irq_line ≡ false)
+    × (lat.run_nmi ≡ false)
+    × (lat.run_irq ≡ false)
+
+exec_quiet : (c : Core) (lat : IntLatches) (d : ℕ)
+    → c.phase ≡ PhExec
+    → Quiet lat
+    → exec_clock_live c lat d ≡ record { core = exec_clock c d; lat = lat }
+exec_quiet c lat d hp hq =
+    let e = exec_clock c d in
+    let one : poll_spec lat c.p ≡ lat = grind_qf only hq in
+    let two : poll_or_spec lat c.p ≡ lat = grind_qf only hq in
+    let end : is_fetch e.phase ≡ true → finish_live e lat ≡ record { core = e; lat = lat } =
+      λ over.
+        let hf = is_fetch_true e.phase over in
+        elim (exec_clock_ends c d hp) [
+          | inl go ↦ absurd (fetch_not_exec (sym hf ∙ go))
+          | inr done ↦ finish_quiet e lat hf done.1 hq.2 hq.3
+        ] in
+    let b = eqb c.mode 25 in
+    let s1 = eqb c.step 1 in
+    let s2 = eqb c.step 2 in
+    let o = is_fetch e.phase in
+    as_settled c lat d
+      ∙ ap (λ (l : IntLatches). settled b s1 s2 o e lat l (poll_or_spec lat c.p)) one
+      ∙ ap (λ (l : IntLatches). settled b s1 s2 o e lat lat l) two
+      ∙ settled_quiet b s1 s2 o e lat end (branch_over c d)
+
+exec_keeps : (c : Core) (lat : IntLatches) (d : ℕ)
+    → let r = exec_clock_live c lat d in
+      (r.core.mode ≡ c.mode) × (r.core.op ≡ c.op)
+exec_keeps c lat d =
+    let e = exec_clock c d in
+    let k = settled_keeps (eqb c.mode 25) (eqb c.step 1) (eqb c.step 2) (is_fetch e.phase)
+      e lat (poll_spec lat c.p) (poll_or_spec lat c.p) in
+    let m = exec_clock_preserves_mode_op c d in
+    (k.0 ∙ m.0, k.1 ∙ m.1)
+
+-- ---------------------------------------------------------------------------
+-- One cycle with RDY high
+-- ---------------------------------------------------------------------------
+
+-- The fetch of an official opcode, or a cycle of an official instruction.
+abbrev pub Going : Core → ℕ → Type 0
+Going c d =
+    ((c.phase ≡ PhFetch) × (is_official_opcode d ≡ true))
+    ⊎ ((c.phase ≡ PhExec) × (is_official_exec c.mode c.op ≡ true))
+
+abbrev stepped : Core → IntLatches → ℕ → LinesState → LiveCpu
+stepped c lat d ls = live_step_official (record { core = c; lat = lat }) d ls
+
+at_fetch : (rdy w : Bool) (ph : CpuPhase) (x f e i j : LiveCpu)
+    → rdy ≡ true
+    → ph ≡ PhFetch
+    → cond (not rdy && not w) x (elim ph as (λ _. LiveCpu) [
+        | PhFetch ↦ f
+        | PhExec ↦ e
+        | PhInterrupt ↦ i
+        | PhJammed ↦ j
+      ]) ≡ f
+at_fetch rdy w ph x f e i j hr hp = rw (hr, hp) refl
+
+at_exec : (rdy w : Bool) (ph : CpuPhase) (x f e i j : LiveCpu)
+    → rdy ≡ true
+    → ph ≡ PhExec
+    → cond (not rdy && not w) x (elim ph as (λ _. LiveCpu) [
+        | PhFetch ↦ f
+        | PhExec ↦ e
+        | PhInterrupt ↦ i
+        | PhJammed ↦ j
+      ]) ≡ e
+at_exec rdy w ph x f e i j hr hp = rw (hr, hp) refl
+
+fetch_step : (c : Core) (lat : IntLatches) (d : ℕ) (ls : LinesState)
+    → ls.rdy ≡ true
+    → c.phase ≡ PhFetch
+    → stepped c lat d ls
+      ≡ record { core = core_clock_official c d; lat = sample_lines_spec lat ls }
+fetch_step c lat d ls hr hp =
+    at_fetch ls.rdy (bus_write (core_pins c)) c.phase _ _ _ _ _ hr hp
+
+exec_step : (c : Core) (lat : IntLatches) (d : ℕ) (ls : LinesState)
+    → ls.rdy ≡ true
+    → c.phase ≡ PhExec
+    → stepped c lat d ls
+      ≡ (let m = exec_clock_live c lat d in
+         record { core = m.core; lat = sample_lines_spec m.lat ls })
+exec_step c lat d ls hr hp =
+    at_exec ls.rdy (bus_write (core_pins c)) c.phase _ _ _ _ _ hr hp
+
+core_at_exec : (c : Core) (d : ℕ) → c.phase ≡ PhExec → core_clock_official c d ≡ exec_clock c d
+core_at_exec c d hp =
+    let pick : (ph : CpuPhase) (f e i j : Core) → ph ≡ PhExec
+        → elim ph as (λ _. Core) [ PhFetch ↦ f | PhExec ↦ e | PhInterrupt ↦ i | PhJammed ↦ j ] ≡ e =
+      λ ph f e i j h. rw h refl in
+    pick c.phase _ _ _ _ hp
+
+-- While nothing is latched a cycle is the one without interrupts.
+quiet_step : (c : Core) (lat : IntLatches) (d : ℕ) (ls : LinesState)
+    → ls.rdy ≡ true
+    → Going c d
+    → Quiet lat
+    → stepped c lat d ls
+      ≡ record { core = core_clock_official c d; lat = sample_lines_spec lat ls }
+quiet_step c lat d ls hr (inl at) hq = fetch_step c lat d ls hr at.0
+quiet_step c lat d ls hr (inr at) hq =
+    exec_step c lat d ls hr at.0
+      ∙ ap (λ (m : LiveCpu). record { core = m.core; lat = sample_lines_spec m.lat ls })
+          (exec_quiet c lat d at.0 hq)
+      ∙ ap (λ (k : Core). record { core = k; lat = sample_lines_spec lat ls })
+          (sym (core_at_exec c d at.0))
+
+-- ---------------------------------------------------------------------------
+-- An official instruction stays one
+-- ---------------------------------------------------------------------------
+
+-- Whether the table's entry has a mode and an operation that `exec_clock` knows.
+abbrev known_entry : Option Instr → Bool
+known_entry entry = elim entry [
+    | some instr ↦
+        let m = mode_tag instr.mode instr.op in
+        let o = op_tag instr.op in
+        cond (eqb m 33) true (is_official_exec m o)
+    | none ↦ true
+]
+
+-- The table looks at the low byte only.
+low_byte : (d : ℕ) → decode_official (d % 256) ≡ decode_official d
+low_byte d =
+    let hi : ((d % 256) / 16) % 16 ≡ (d / 16) % 16 = omega in
+    let lo : (d % 256) % 16 ≡ d % 16 = omega in
+    rw (hi, lo) refl
+
+known_code : (d : ℕ) → known_entry (decode_official d) ≡ true
+known_code d =
+    let lt : d % 256 < 256 = omega in
+    ap known_entry (sym (low_byte d)) ∙ decode_official_is_exec (d % 256) lt
+
+abbrev fetched : Core → ℕ → ℕ → ℕ → Core
+fetched c d m o = record c {
+    opcode = d; mode = m; op = o;
+    pc = wrap16_add c.pc 1; step = 1;
+}
+
+-- The fetch, by whether the opcode is BRK.
+fetched_official : (c : Core) (d m o : ℕ) (brk : Bool)
+    → cond brk true (is_official_exec m o) ≡ true
+    → let z = cond brk
+        (record (fetched c d m o) { phase = PhInterrupt; int_kind = IKBrk; vec_nmi = false })
+        (record (fetched c d m o) { phase = PhExec }) in
+      z.phase ≡ PhExec → is_official_exec z.mode z.op ≡ true
+fetched_official c d m o true _ bad =
+    let f : CpuPhase → Bool = λ p. elim p [ | PhExec ↦ true | _ ↦ false ] in
+    absurd (grind_qf only (ap f bad))
+fetched_official c d m o false h _ = h
+
+entry_official : (c : Core) (d : ℕ) (entry : Option Instr)
+    → c.phase ≡ PhFetch
+    → known_entry entry ≡ true
+    → let z = elim entry as (λ _. Core) [
+        | some instr ↦
+            let m = mode_tag instr.mode instr.op in
+            let o = op_tag instr.op in
+            let c1 = fetched c d m o in
+            cond (eqb m 33) (record c1 { phase = PhInterrupt; int_kind = IKBrk; vec_nmi = false })
+                            (record c1 { phase = PhExec })
+        | none ↦ c
+      ] in
+      z.phase ≡ PhExec → is_official_exec z.mode z.op ≡ true
+entry_official c d (some instr) _ h hz =
+    let m = mode_tag instr.mode instr.op in
+    fetched_official c d m (op_tag instr.op) (eqb m 33) h hz
+entry_official c d none hp _ bad = absurd (fetch_not_exec (sym hp ∙ bad))
+
+fetch_official : (c : Core) (d : ℕ)
+    → c.phase ≡ PhFetch
+    → (core_clock_official c d).phase ≡ PhExec
+    → is_official_exec (core_clock_official c d).mode (core_clock_official c d).op ≡ true
+fetch_official c d hp =
+    let pick : (ph : CpuPhase) (f e i j : Core) → ph ≡ PhFetch
+        → f ≡ elim ph as (λ _. Core) [ PhFetch ↦ f | PhExec ↦ e | PhInterrupt ↦ i | PhJammed ↦ j ] =
+      λ ph f e i j h. rw h refl in
+    subst (λ (z : Core). z.phase ≡ PhExec → is_official_exec z.mode z.op ≡ true)
+      (pick c.phase _ _ _ _ hp)
+      (entry_official c d (decode_official d) hp (known_code d))
+
+stays_official : (c : Core) (lat : IntLatches) (d : ℕ) (ls : LinesState)
+    → ls.rdy ≡ true
+    → Going c d
+    → let s = stepped c lat d ls in
+      s.core.phase ≡ PhExec → is_official_exec s.core.mode s.core.op ≡ true
+stays_official c lat d ls hr (inl at) =
+    subst (λ (s : LiveCpu). s.core.phase ≡ PhExec → is_official_exec s.core.mode s.core.op ≡ true)
+      (sym (fetch_step c lat d ls hr at.0))
+      (fetch_official c d at.0)
+stays_official c lat d ls hr (inr at) =
+    let k = exec_keeps c lat d in
+    subst (λ (s : LiveCpu). s.core.phase ≡ PhExec → is_official_exec s.core.mode s.core.op ≡ true)
+      (sym (exec_step c lat d ls hr at.0))
+      (λ _. ap (λ (m : ℕ). is_official_exec m (exec_clock_live c lat d).core.op) k.0
+        ∙ ap (λ (o : ℕ). is_official_exec c.mode o) k.1
+        ∙ at.1)
+
+-- ---------------------------------------------------------------------------
+-- What an instruction's end decides
+-- ---------------------------------------------------------------------------
+
+abbrev Decided : IntLatches → LinesState → CpuIntKind → Bool → Core → IntLatches → Type 0
+Decided lat ls ik vec z latz =
+    let dec = finish_decision_spec lat ik vec in
+    let lat1 = sample_lines_spec dec.latches ls in
+    (z.phase ≡ dec.phase)
+    × (z.int_kind ≡ dec.int_kind)
+    × (z.vec_nmi ≡ dec.vec_nmi)
+    × (latz.nmi_pending ≡ lat1.nmi_pending)
+    × (latz.run_nmi ≡ lat1.run_nmi)
+    × (latz.run_irq ≡ lat1.run_irq)
+
+decided : (lat : IntLatches) (ls : LinesState) (c e z : Core) (latz : IntLatches)
+    → e.int_kind ≡ c.int_kind
+    → e.vec_nmi ≡ c.vec_nmi
+    → z ≡ (finish_live e lat).core
+    → latz ≡ sample_lines_spec (finish_live e lat).lat ls
+    → Decided lat ls c.int_kind c.vec_nmi z latz
+decided lat ls c e z latz hik hvec hz hl =
+    let have : Decided lat ls e.int_kind e.vec_nmi z latz =
+      ( ap (λ (x : Core). x.phase) hz
+      , ap (λ (x : Core). x.int_kind) hz
+      , ap (λ (x : Core). x.vec_nmi) hz
+      , ap (λ (x : IntLatches). x.nmi_pending) hl
+      , ap (λ (x : IntLatches). x.run_nmi) hl
+      , ap (λ (x : IntLatches). x.run_irq) hl
+      ) in
+    subst (λ (k : CpuIntKind). Decided lat ls k c.vec_nmi z latz) hik
+      (subst (λ (v : Bool). Decided lat ls e.int_kind v z latz) hvec have)
+
+-- The cycle ends the instruction and leaves the kind of interrupt alone.
+abbrev Over : Core → Core → Type 0
+Over c e =
+    (is_fetch e.phase ≡ true)
+    × (e.int_kind ≡ c.int_kind)
+    × (e.vec_nmi ≡ c.vec_nmi)
+
+-- CLI, SEI, the last cycle of PLP and the last cycle of RTI.
+abbrev Polls_i : Core → Type 0
+Polls_i c =
+    (c.mode ≡ 0 × c.op ≡ 53)
+    ⊎ (c.mode ≡ 0 × c.op ≡ 57)
+    ⊎ (c.mode ≡ 32 × c.op ≡ 61 × c.step ≡ 3)
+    ⊎ (c.mode ≡ 30 × c.step ≡ 5)
+
+polls_over : (c : Core) (d : ℕ)
+    → Polls_i c
+    → (eqb c.mode 25 ≡ false) × Over c (exec_clock c d)
+polls_over c d (inl h) =
+    let same : c ≡ record c { mode = 0; op = 53 } =
+      λ i. record c { mode = h.0 i; op = h.1 i } in
+    subst (λ (x : Core). (eqb x.mode 25 ≡ false) × Over x (exec_clock x d)) (sym same)
+      (refl, (refl, refl, refl))
+polls_over c d (inr (inl h)) =
+    let same : c ≡ record c { mode = 0; op = 57 } =
+      λ i. record c { mode = h.0 i; op = h.1 i } in
+    subst (λ (x : Core). (eqb x.mode 25 ≡ false) × Over x (exec_clock x d)) (sym same)
+      (refl, (refl, refl, refl))
+polls_over c d (inr (inr (inl h))) =
+    let same : c ≡ record c { mode = 32; op = 61; step = 3 } =
+      λ i. record c { mode = h.0 i; op = h.1 i; step = h.2 i } in
+    subst (λ (x : Core). (eqb x.mode 25 ≡ false) × Over x (exec_clock x d)) (sym same)
+      (refl, (refl, refl, refl))
+polls_over c d (inr (inr (inr h))) =
+    let same : c ≡ record c { mode = 30; step = 5 } =
+      λ i. record c { mode = h.0 i; step = h.1 i } in
+    subst (λ (x : Core). (eqb x.mode 25 ≡ false) × Over x (exec_clock x d)) (sym same)
+      (refl, (refl, refl, refl))
+
+-- A branch taken within its page ends in its third cycle.
+same_page_over : (c : Core) (d : ℕ)
+    → c.mode ≡ 25
+    → c.step ≡ 2
+    → branch_page_crossed c.pc c.bus_data ≡ false
+    → Over c (exec_clock c d)
+same_page_over c d hm hs hpage =
+    let near : eqb (hi8 (branch_target c.pc c.bus_data)) (hi8 c.pc) ≡ true = grind_qf only hpage in
+    let same : c ≡ record c { mode = 25; step = 2 } =
+      λ i. record c { mode = hm i; step = hs i } in
+    let have : Over c (exec_clock (record c { mode = 25; step = 2 }) d) =
+      rw near (refl, refl, refl) in
+    subst (λ (x : Core). Over c (exec_clock x d)) (sym same) have
+
+ends_polling : (c : Core) (lat : IntLatches) (d : ℕ)
+    → eqb c.mode 25 ≡ false
+    → is_fetch (exec_clock c d).phase ≡ true
+    → exec_clock_live c lat d ≡ finish_live (exec_clock c d) (poll_spec lat c.p)
+ends_polling c lat d hb ho =
+    let e = exec_clock c d in
+    let f : Bool → Bool → LiveCpu = λ b o.
+      settled b (eqb c.step 1) (eqb c.step 2) o e lat (poll_spec lat c.p) (poll_or_spec lat c.p) in
+    as_settled c lat d
+      ∙ ap (λ (b : Bool). f b (is_fetch e.phase)) hb
+      ∙ ap (λ (o : Bool). f false o) ho
+
+ends_unpolled : (c : Core) (lat : IntLatches) (d : ℕ)
+    → c.mode ≡ 25
+    → c.step ≡ 2
+    → is_fetch (exec_clock c d).phase ≡ true
+    → exec_clock_live c lat d ≡ finish_live (exec_clock c d) lat
+ends_unpolled c lat d hm hs ho =
+    let e = exec_clock c d in
+    let f : ℕ → ℕ → Bool → LiveCpu = λ m s o.
+      settled (eqb m 25) (eqb s 1) (eqb s 2) o e lat (poll_spec lat c.p) (poll_or_spec lat c.p) in
+    as_settled c lat d
+      ∙ ap (λ (m : ℕ). f m c.step (is_fetch e.phase)) hm
+      ∙ ap (λ (s : ℕ). f 25 s (is_fetch e.phase)) hs
+      ∙ ap (λ (o : Bool). f 25 2 o) ho
+
+-- ---------------------------------------------------------------------------
+-- The clauses of `Cpu::clock`
+-- ---------------------------------------------------------------------------
+
+both : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+both true b h = (refl, h)
+both false b bad = absurd (grind_qf only bad)
+
+going_by : (p : Phase) (x y : Bool)
+    → elim p as (λ _. Bool) [ | Fetch ↦ x | Exec ↦ y | _ ↦ false ] ≡ true
+    → ((ph_of_cpu p ≡ PhFetch) × (x ≡ true)) ⊎ ((ph_of_cpu p ≡ PhExec) × (y ≡ true))
+going_by Fetch x y h = inl (refl, h)
+going_by Exec x y h = inr (refl, h)
+going_by Interrupt x y bad = absurd (grind_qf only bad)
+going_by Jammed x y bad = absurd (grind_qf only bad)
+
+pub admitted_going : (c : Cpu) (d : ℕ)
+    → admitted c d ≡ true
+    → (c.reset_prev ≡ false) × Going (abs_cpu c) d
+unfolding admitted
+admitted_going c d h =
+    let x = is_official_opcode d in
+    let y = is_official_exec c.seq.mode c.seq.op in
+    let (h0, h1) = both (not c.reset_prev)
+      (elim c.phase as (λ _. Bool) [ | Fetch ↦ x | Exec ↦ y | _ ↦ false ]) h in
+    let quiet : c.reset_prev ≡ false = grind_qf only h0 in
+    (quiet, going_by c.phase x y h1)
+
+-- What is known of the processor `z` that an admitted cycle leaves: all that the
+-- clauses need.
+abbrev pub After : Cpu → ℕ → Lines → Cpu → Type 0
+After c d lines z =
+    let s = live_step_official (record { core = abs_cpu c; lat = lat_of_cpu c }) d
+      (lines_state_of lines) in
+    (lines.rdy ≡ true)
+    × (lines.reset ≡ false)
+    × (c.reset_prev ≡ false)
+    × Going (abs_cpu c) d
+    × (abs_cpu z ≡ s.core)
+    × (lat_of_cpu z ≡ s.lat)
+    × (z.ane_const ≡ c.ane_const)
+    × (z.lxa_const ≡ c.lxa_const)
+    × (z.rdy_dropped
+        ≡ next_rdy_dropped (abs_cpu c) c.rdy_dropped lines.rdy lines.reset c.reset_prev)
+
+pub after : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → lines.rdy ≡ true
+    → lines.reset ≡ false
+    → admitted c d ≡ true
+    → z ≡ cpu_clock_fn c d lines
+    → After c d lines z
+after c z d lines hr hs ha hz =
+    let g = admitted_going c d ha in
+    let live = cpu_clock_fn_abs_live c d lines hs g.0 in
+    let st = stepped (abs_cpu c) (lat_of_cpu c) d (lines_state_of lines) in
+    let drop = next_rdy_dropped (abs_cpu c) c.rdy_dropped lines.rdy lines.reset c.reset_prev in
+    let other : (b : Bool) (x y : Cpu) → b ≡ false → cond b x y ≡ y = λ b x y h. rw h refl in
+    let edge : (lines.reset && not c.reset_prev) ≡ false = rw hs refl in
+    let full : z ≡ cpu_of_live st.core (record st.lat { reset_prev = lines.reset })
+        c.ane_const c.lxa_const drop =
+      hz ∙ other (lines.reset && not c.reset_prev) _ _ edge in
+    ( hr
+    , hs
+    , g.0
+    , g.1
+    , ap abs_cpu hz ∙ live.0
+    , ap lat_of_cpu hz ∙ live.1
+    , ap (λ (x : Cpu). x.ane_const) full
+    , ap (λ (x : Cpu). x.lxa_const) full
+    , ap (λ (x : Cpu). x.rdy_dropped) full
+    )
+
+drop_by : (ph : CpuPhase) (b : Bool)
+    → elim ph as (λ _. Bool) [
+        | PhFetch ↦ false
+        | PhExec ↦ cond b false false
+        | PhInterrupt ↦ false
+        | PhJammed ↦ false
+      ] ≡ false
+drop_by PhFetch _ = refl
+drop_by PhExec true = refl
+drop_by PhExec false = refl
+drop_by PhInterrupt _ = refl
+drop_by PhJammed _ = refl
+
+drop_quiet : (c : Core) (old rdy reset rp : Bool)
+    → rdy ≡ true
+    → reset ≡ false
+    → old ≡ false
+    → next_rdy_dropped c old rdy reset rp ≡ false
+drop_quiet c old rdy reset rp hr hs ho = rw (hr, hs, ho) (drop_by c.phase _)
+
+-- The latches after a cycle in which the instruction didn't end or decided nothing.
+sampled : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → After c d lines z
+    → Quiet (lat_of_cpu c)
+    → (abs_cpu z ≡ core_clock_official (abs_cpu c) d)
+      × (lat_of_cpu z ≡ sample_lines_spec (lat_of_cpu c) (lines_state_of lines))
+sampled c z d lines a hq =
+    let hs = quiet_step (abs_cpu c) (lat_of_cpu c) d (lines_state_of lines) a.0 a.3 hq in
+    (a.4 ∙ ap (λ (s : LiveCpu). s.core) hs, a.5 ∙ ap (λ (s : LiveCpu). s.lat) hs)
+
+official_after : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → After c d lines z
+    → (abs_cpu z).phase ≡ PhExec
+    → is_official_exec (abs_cpu z).mode (abs_cpu z).op ≡ true
+official_after c z d lines a =
+    subst (λ (x : Core). x.phase ≡ PhExec → is_official_exec x.mode x.op ≡ true) (sym a.4)
+      (stays_official (abs_cpu c) (lat_of_cpu c) d (lines_state_of lines) a.0 a.3)
+
+no_edge : (edge pending : Bool) → edge ≡ false → pending ≡ false → cond edge true pending ≡ false
+no_edge edge pending he hp = rw (he, hp) refl
+
+new_edge : (edge pending : Bool) → pending ≡ false → cond edge true pending ≡ edge
+new_edge true _ _ = refl
+new_edge false _ h = h
+
+kept_edge : (edge pending : Bool) → pending ≡ true → cond edge true pending ≡ true
+kept_edge true _ _ = refl
+kept_edge false _ h = h
+
+pub refines_holds : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → After c d lines z
+    → cpu_clock_refines (abs_cpu c) (abs_cpu z) d lines.rdy lines.reset lines.irq lines.nmi
+        c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+        z.reset_prev z.rdy_dropped z.nmi_pending z.irq_line z.run_nmi z.run_irq
+unfolding cpu_clock_refines
+refines_holds c z d lines a q =
+    let h = sampled c z d lines a (q.6, q.7, q.8, q.9) in
+    let edge : (lines.nmi && not c.nmi_prev) ≡ false = rw (q.3) refl in
+    ( h.0
+    , ap (λ (l : IntLatches). l.reset_prev) h.1 ∙ q.4
+    , a.8 ∙ drop_quiet (abs_cpu c) c.rdy_dropped lines.rdy lines.reset c.reset_prev a.0 a.1 q.5
+    , ap (λ (l : IntLatches). l.nmi_pending) h.1
+        ∙ no_edge (lines.nmi && not c.nmi_prev) c.nmi_pending edge q.6
+    , ap (λ (l : IntLatches). l.irq_line) h.1 ∙ q.2
+    , ap (λ (l : IntLatches). l.run_nmi) h.1 ∙ q.8
+    , ap (λ (l : IntLatches). l.run_irq) h.1 ∙ q.9
+    , official_after c z d lines a
+    )
+
+pub rdy_holds : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → After c d lines z
+    → cpu_clock_rdy_refines (abs_cpu c) (abs_cpu z) lines.rdy lines.reset lines.irq lines.nmi
+        c.reset_prev c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+        z.reset_prev z.nmi_prev z.nmi_pending z.irq_line z.run_nmi z.run_irq
+unfolding cpu_clock_rdy_refines
+rdy_holds c z d lines a q = absurd (grind_qf only (a.0, q.0))
+
+pub nmi_edge_holds : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → After c d lines z
+    → cpu_clock_nmi_edge_refines (abs_cpu c) (abs_cpu z) d
+        lines.rdy lines.reset lines.irq lines.nmi
+        c.rdy_dropped c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
+        z.reset_prev z.rdy_dropped z.nmi_prev z.nmi_pending z.run_nmi z.run_irq
+unfolding cpu_clock_nmi_edge_refines
+nmi_edge_holds c z d lines a =
+    ( λ q.
+        let h = sampled c z d lines a (q.4, q.5, q.6, q.7) in
+        ( h.0 ∙ core_at_exec (abs_cpu c) d q.8
+        , ap (λ (l : IntLatches). l.reset_prev) h.1 ∙ a.2
+        , a.8 ∙ drop_quiet (abs_cpu c) c.rdy_dropped lines.rdy lines.reset c.reset_prev a.0 a.1 q.3
+        , ap (λ (l : IntLatches). l.nmi_pending) h.1
+            ∙ new_edge (lines.nmi && not c.nmi_prev) c.nmi_pending q.4
+        , ap (λ (l : IntLatches). l.nmi_prev) h.1
+        , ap (λ (l : IntLatches). l.run_nmi) h.1 ∙ q.6
+        , ap (λ (l : IntLatches). l.run_irq) h.1 ∙ q.7
+        )
+    , λ q.
+        let hl = a.5 ∙ ap (λ (s : LiveCpu). s.lat)
+          (fetch_step (abs_cpu c) (lat_of_cpu c) d (lines_state_of lines) a.0 q.4) in
+        ( ap (λ (l : IntLatches). l.nmi_pending) hl
+            ∙ kept_edge (lines.nmi && not c.nmi_prev) c.nmi_pending q.3
+        , ap (λ (l : IntLatches). l.nmi_prev) hl
+        , ap (λ (l : IntLatches). l.reset_prev) hl ∙ a.2
+        )
+    )
+
+pub rdy_write_holds : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → After c d lines z
+    → cpu_clock_rdy_write_refines (abs_cpu c) (abs_cpu z) d
+        lines.rdy lines.reset lines.irq lines.nmi
+        c.reset_prev c.rdy_dropped c.nmi_pending c.irq_line c.run_nmi c.run_irq
+unfolding cpu_clock_rdy_write_refines
+rdy_write_holds c z d lines a q = absurd (grind_qf only (a.0, q.0))
+
+-- The clause `hijack` speaks of a cycle of an interrupt sequence only.
+pub never_interrupt : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → After c d lines z
+    → c.phase ≡ Interrupt
+    → ⊥
+never_interrupt c z d lines a h =
+    let at : ph_of_cpu c.phase ≡ PhInterrupt = ap ph_of_cpu h in
+    let f : CpuPhase → Bool = λ p. elim p [ | PhInterrupt ↦ true | _ ↦ false ] in
+    elim a.3 [
+      | inl g ↦ grind_qf only (ap f (sym g.0 ∙ at))
+      | inr g ↦ grind_qf only (ap f (sym g.0 ∙ at))
+    ]
+
+pub poll_i_holds : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → After c d lines z
+    → c.phase ≡ Exec
+    → Polls_i (abs_cpu c)
+    → poll_clock_decision_eq (lat_of_cpu c) (lines_state_of lines) c.p
+        (ik_of_cpu c.int_kind) c.vec_nmi
+        (ph_of_cpu z.phase) (ik_of_cpu z.int_kind) z.vec_nmi z.nmi_pending z.run_nmi z.run_irq
+unfolding poll_clock_decision_eq
+poll_i_holds c z d lines a hp hcase =
+    let c0 = abs_cpu c in
+    let lat = lat_of_cpu c in
+    let ls = lines_state_of lines in
+    let o = polls_over c0 d hcase in
+    let hs = exec_step c0 lat d ls a.0 (ap ph_of_cpu hp)
+      ∙ ap (λ (m : LiveCpu). record { core = m.core; lat = sample_lines_spec m.lat ls })
+          (ends_polling c0 lat d o.0 o.1.0) in
+    decided (poll_spec lat c.p) ls c0 (exec_clock c0 d) (abs_cpu z) (lat_of_cpu z) o.1.1 o.1.2
+      (a.4 ∙ ap (λ (s : LiveCpu). s.core) hs)
+      (a.5 ∙ ap (λ (s : LiveCpu). s.lat) hs)
+
+pub rel_no_poll_holds : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → After c d lines z
+    → c.phase ≡ Exec
+    → c.seq.mode ≡ 25
+    → c.seq.step ≡ 2
+    → branch_page_crossed c.pc c.«data» ≡ false
+    → rel_no_poll_clock_eq (lat_of_cpu c) (lines_state_of lines)
+        (ik_of_cpu c.int_kind) c.vec_nmi
+        (ph_of_cpu z.phase) (ik_of_cpu z.int_kind) z.vec_nmi z.nmi_pending z.run_nmi z.run_irq
+unfolding rel_no_poll_clock_eq
+rel_no_poll_holds c z d lines a hp hm hst hpage =
+    let c0 = abs_cpu c in
+    let lat = lat_of_cpu c in
+    let ls = lines_state_of lines in
+    let o = same_page_over c0 d hm hst hpage in
+    let hs = exec_step c0 lat d ls a.0 (ap ph_of_cpu hp)
+      ∙ ap (λ (m : LiveCpu). record { core = m.core; lat = sample_lines_spec m.lat ls })
+          (ends_unpolled c0 lat d hm hst o.0) in
+    decided lat ls c0 (exec_clock c0 d) (abs_cpu z) (lat_of_cpu z) o.1 o.2
+      (a.4 ∙ ap (λ (s : LiveCpu). s.core) hs)
+      (a.5 ∙ ap (λ (s : LiveCpu). s.lat) hs)
+
+pub live_holds : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → After c d lines z
+    → cpu_clock_live_refines (abs_cpu c) (lat_of_cpu c) (abs_cpu z) (lat_of_cpu z) d
+        (lines_state_of lines)
+unfolding cpu_clock_live_refines
+live_holds c z d lines a _ = (a.4, a.5, official_after c z d lines a)
+
+pub held_holds : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → After c d lines z
+    → cpu_clock_held (abs_cpu c) (lat_of_cpu c) (abs_cpu z) (lat_of_cpu z) (lines_state_of lines)
+unfolding cpu_clock_held
+held_holds c z d lines a q = absurd (grind_qf only (a.0, q.2))
+
+pub extra_holds : (c z : Cpu) (d : ℕ) (lines : Lines)
+    → After c d lines z
+    → cpu_clock_extra (abs_cpu c) c.rdy_dropped lines.rdy lines.reset c.reset_prev
+        c.ane_const c.lxa_const z.ane_const z.lxa_const z.rdy_dropped
+unfolding cpu_clock_extra
+extra_holds c z d lines a = (a.6, a.7, a.8)
+
+-- ---------------------------------------------------------------------------
+-- The clauses of `Cpu::pins`
+-- ---------------------------------------------------------------------------
+
+written_byte : (c : Core) (b : BusOp)
+    → core_pins c ≡ b
+    → bus_write b ≡ true
+    → core_pins_data_exact c ≡ bus_data b
+written_byte c (Read a) _ bad = absurd (grind_qf only bad)
+written_byte c (Write a v) h _ = core_pins_data_exact_write c a v h
+
+pub pins_exact_holds : (c : Cpu)
+    → let p = cpu_pins_fn c in cpu_pins_exact (abs_cpu c) p.addr p.«data» p.write
+unfolding cpu_pins_exact
+pins_exact_holds c = (refl, refl, refl)
+
+pub pins_refines_holds : (c : Cpu)
+    → let p = cpu_pins_fn c in cpu_pins_refines (abs_cpu c) p.addr p.«data» p.write
+unfolding cpu_pins_refines
+pins_refines_holds c _ = (refl, refl, written_byte (abs_cpu c) (core_pins (abs_cpu c)) refl)
