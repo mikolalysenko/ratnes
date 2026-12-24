@@ -96,17 +96,17 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 | `crates/lift` | Lifted machine **L**, proved interpreter, bit-level abstract step; **Theorem R1 discharged on `main`** (`R1Console.lower`/`.exact`, `R1Choices.span` incl. whole-dot lead `0..8` and GET/PUT parity, `R1Seeded` across all 65,536 initial shift pairs, `R1Interval.checked`/`.tight`, `R1Boundary`, itineraries/deadline bands/checkpoints `R257`–`R333`, no `Chips` premise; [semantics-r1.md](semantics-r1.md)); **Theorem R3** across **RLFT v1, v2, and v3** (`GridTrack`, `GF_FREEZE`, `KIND_ZERO`, `RBLK v2`, `--observe`, `witness --visits`) plus proved **book-of-contracts** and **`--joint`** multi-book rely-guarantee checker ([semantics-lift.md](semantics-lift.md)); CI proof-checked `liftcheck` (run `50776528171`, `a3e7451`, SHA-256 `7c565ded…`) accepted `168` frames from Start for any initial shift registers (`R314`, `15,718,281` members), and that of run `51530700725` (`1469692`, SHA-256 `cc1cd4e9…`) **`372` frames** by a certificate for `152` frames and a contract book for `220` more (gap `17,454`; earlier joint bracket `[165, 17826]` in one run, full milestone log in [optimality.md](optimality.md)) | Scope of `R1Console`/`R1Choices`: NTSC NROM, CPU RAM filled with `0`, Reset off, standard US NES controllers, unproved host CLI wrapper (`tools/liftcheck`) |
 
 **A faster way to the same console** ([`crates/quick`](../crates/quick/src/lib.rt)). `ratnes run`,
-`search` and the frame steps of `pipe` that play no sound run their frames by `quick::run_frame`. The
-processor runs whole instructions there while the picture chip and the sound chip stay behind, and
-they catch up when somebody looks. What it ensures is the postcondition of `Nes::run_frame`,
+`search`, `serve` and the frame steps of `pipe` run their frames by `quick::run_frame`. The processor
+runs whole instructions there while the picture chip and the sound chip stay behind, and they catch up
+when somebody looks: the picture chip by whole lines, and the sound chip by runs of cycles in which its
+levels stay the same. What it ensures is the postcondition of `Nes::run_frame`,
 `specs.nes_run_frame_post`, for every console, cartridge and input: the same number of cycles of the
 same `Nes::cycle`, and so the same console, picture and sound at the end of the frame. The checker
 proves it, with no axiom. Blocks run on NROM, MMC1, UxROM, CNROM, MMC3, AxROM, MMC2, MMC4, BNROM,
 NINA-001, GxROM, Color Dreams, CPROM and Camerica. On every other board it calls `Nes::cycle` for each
 cycle, and on these too where a block can't start: for an access to a chip's registers, during DMA,
-right before an interrupt line may move or a vertical blank begins, while reset is held, and whenever
-the sound is wanted. [semantics-nes.md](semantics-nes.md#frames-by-blocks-cratesquick) says how it is
-proved.
+right before an interrupt line may move or a vertical blank begins, and while reset is held.
+[semantics-nes.md](semantics-nes.md#frames-by-blocks-cratesquick) says how it is proved.
 
 The first theorem stated against a specification
 ([`crates/apu/proofs/Observability.antt`](../crates/apu/proofs/Observability.antt)): what the
