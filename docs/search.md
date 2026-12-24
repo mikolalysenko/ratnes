@@ -232,6 +232,34 @@ output errors can also exit with `1`. Check for an explicit verdict line.
 A beam miss says nothing about the existence of an admissible solution.
 The summary counts frames expanded by search, excluding setup and replay.
 
+## The opening, before any button can be seen (`ratnes opening`)
+
+Most games run for a while before they look at a controller. Those frames are
+the first part of any lower bound, and they need no search:
+
+```sh
+ratnes opening ROM --goal COND [--goal COND ...] [--cycles N] \
+    [--region ntsc|pal|dendy] [--power-on-get-first 0|1] [--power-on-dot-offset N]
+```
+
+The program runs once from power-on with every button released. Before each
+cycle it tests the goal. After each cycle it checks that no button could have
+been seen in it, on either controller. It stops at the first cycle that fails
+either test, or after `--cycles` cycles (100,000,000 by default):
+
+```text
+opening cycles 41 frames 0: a button could be seen in the next cycle
+No input on either controller, changed in any cycle, meets the goal in fewer cycles,
+nor before 0 frames have ended. Zero-filled RAM, no reset, get first 0, dot offset 0.
+```
+
+The statement holds whatever the reason for stopping, and it covers inputs that
+change within a frame. If the goal itself ends the run, the number of cycles is
+exact. [Its proof](semantics-search.md#cycles-in-which-no-button-can-be-seen)
+covers one power-on phase at a time, so run it for each phase that your claim
+includes: on NTSC, dot offsets 0 to 2 with either value of `--power-on-get-first`.
+Rejected settings exit with `3`, other errors with `1`.
+
 ## Worked example
 
 [`test_avoid_trap_finds_longer_path_and_deduplicates`](../tests/test_search.py)

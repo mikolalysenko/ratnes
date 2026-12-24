@@ -549,6 +549,34 @@ Any finite waiting time before Start is allowed. This theorem removes
 irrelevant input choices. It places no limit on the number of reachable
 states or how long the player can wait.
 
+### Cycles in which no button can be seen
+
+[`silent.rt`](../crates/exact/src/silent.rt) uses the first row of that table
+alone. While the external strobe is low, new buttons change nothing. A run with
+both pads released then stands for **every** input, with no choices to
+enumerate. `wait` runs the console and stops before the first cycle in
+which `sample` reports anything but `Silent`, in which the CPU observer reports
+an instruction that it does not cover, or before which the goal holds.
+
+[`Calm`](../crates/exact/specs/Silent.antt) is what it establishes, for the
+model with the CPU's own clock function (`machine cpu_clock_fn`). Take any list
+of pad pairs, one pair for each CPU cycle, with legal bytes and no reset. If the
+goal holds at its end, then the list has at least `cycles` entries and at least
+`frames` vblanks have begun since the start. The goal is tested in every
+cycle, not only at frame ends. `exact::image::opening` states the same from the
+image bytes, the region and the power-on settings (`Closed`).
+
+[The proof](../crates/exact/proofs/Silent.antt) has three parts. `follow` and
+`late` use [`simulate`](../crates/exact/proofs/TwoPorts.antt) once for each
+cycle: the released run and the other one stay equal except for port shift
+registers that no one can observe. `next` turns the receipt of an observed
+cycle into a step of the model. `mute` removes the picture and sound buffers
+that the console started with.
+
+The program's counters wrap at 2^64 and the model's do not. The invariant
+`Track` therefore compares the two machines without their counters, and counts
+the frames separately.
+
 ### When one pair per frame suffices for a lower bound
 
 [`Runs`](../crates/exact/specs/Held.antt) partitions an arbitrary two-pad

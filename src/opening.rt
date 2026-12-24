@@ -1,0 +1,151 @@
+//! `ratnes opening`: how long a game runs from power-on before any button on
+//! either controller could be seen. See `docs/search.md`.
+#![dialect(Rust)]
+
+use std::process::ExitCode;
+
+use exact::image::Reject;
+use exact::rules::Cond;
+use exact::silent::{Calm, Stop};
+
+const DEFAULT_CYCLES: u64 = 100_000_000;
+
+struct Options {
+    rom: String,
+    region: Option<String>,
+    get_first: Option<String>,
+    dot_offset: Option<String>,
+    goals: Vec<Cond>,
+    cycles: u64,
+}
+
+fn set(o: &mut Options, name: &str, value: &str) -> bool {
+    if name == "--goal" {
+        match crate::search_args::parse_cond(value) {
+            Some(c) => o.goals.push(c),
+            None => return false,
+        }
+    } else if name == "--cycles" {
+        match crate::number(value, 10) {
+            Some(n) => o.cycles = n,
+            None => return false,
+        }
+    } else if name == "--region" {
+        o.region = Some(value.to_string());
+    } else if name == "--power-on-get-first" {
+        o.get_first = Some(value.to_string());
+    } else if name == "--power-on-dot-offset" {
+        o.dot_offset = Some(value.to_string());
+    } else {
+        return false;
+    }
+    true
+}
+
+fn parse(args: &[String]) -> Option<Options> {
+    let mut o = Options {
+        rom: String::new(), region: None, get_first: None, dot_offset: None,
+        goals: Vec::new(), cycles: DEFAULT_CYCLES,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg.starts_with("--") {
+            i += 1;
+            if i >= args.len() || !set(&mut o, arg, &args[i]) {
+                return None;
+            }
+        } else if o.rom.is_empty() {
+            o.rom = arg.clone();
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if o.rom.is_empty() || o.goals.is_empty() {
+        return None;
+    }
+    Some(o)
+}
+
+fn reason(stop: Stop) -> &'static str {
+    match stop {
+        Stop::Limit => "the cycles asked for are over",
+        Stop::Goal => "the goal holds with every button released",
+        Stop::Pads => "a button could be seen in the next cycle",
+        Stop::Clock => "the next cycle is outside the checked part of the CPU",
+    }
+}
+
+fn report(calm: Calm, p: nes::PowerOn) {
+    crate::print(&format!(
+        "opening cycles {} frames {}: {}\n", calm.cycles, calm.frames, reason(calm.stop)
+    ));
+    crate::print(&format!(
+        "No input on either controller, changed in any cycle, meets the goal in fewer cycles,\n\
+         nor before {} frames have ended. Zero-filled RAM, no reset, get first {}, dot offset {}.\n",
+        calm.frames, if p.get_first { 1 } else { 0 }, p.dot_offset
+    ));
+}
+
+/// Entry point for `ratnes opening ...`.
+pub fn command(args: &[String]) -> ExitCode {
+    let o = match parse(args) {
+        Some(o) => o,
+        None => {
+            crate::say("ratnes: invalid opening arguments\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let image = match std::fs::read(&o.rom) {
+        Ok(b) => b,
+        Err(_) => {
+            crate::say("ratnes: cannot read the ROM image\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    let rom = match crate::image::parse(&image) {
+        Ok(r) => r,
+        Err(_) => {
+            crate::say("ratnes: not a ROM image that ratnes can read\n");
+            return ExitCode::FAILURE;
+        }
+    };
+    if cart::vs_board(&image, rom.header.nes2).is_some() {
+        crate::say("ratnes: opening: images for the Vs. System are not supported\n");
+        return ExitCode::FAILURE;
+    }
+    let phase = match crate::run::parse_phase_overrides(o.get_first.as_deref(), o.dot_offset.as_deref()) {
+        Ok(p) => p,
+        Err(()) => return ExitCode::FAILURE,
+    };
+    let cli = match crate::run::parse_region_arg(o.region.as_deref()) {
+        Ok(r) => r,
+        Err(()) => return ExitCode::FAILURE,
+    };
+    let region = match crate::run::resolve_region(cli, None, &image, &rom) {
+        Ok(r) => r,
+        Err(()) => return ExitCode::FAILURE,
+    };
+    let mut p = nes::PowerOn::default();
+    if let Some(g) = phase.get_first {
+        p.get_first = g;
+    }
+    if let Some(d) = phase.dot_offset {
+        p.dot_offset = d;
+    }
+    match exact::image::opening(&image, region, p, &o.goals, o.cycles as usize) {
+        Ok(calm) => {
+            report(calm, p);
+            ExitCode::SUCCESS
+        }
+        Err(Reject::Board) => {
+            crate::say("ratnes: this cartridge board is not supported yet\n");
+            ExitCode::FAILURE
+        }
+        Err(_) => {
+            crate::say("ratnes: opening: image or power settings rejected; no verdict\n");
+            ExitCode::from(3)
+        }
+    }
+}
