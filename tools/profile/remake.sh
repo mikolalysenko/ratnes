@@ -19,7 +19,7 @@ fi
 
 # measure LINES PROFILE: builds racecheck with counters, guided by that profile, and plays the games.
 measure() {
-    make OUT="$work" RATTLE="$rattle" compiler="$work/counting" profile="$2" racecheck > "$work/make.log" 2>&1 ||
+    make OUT="$work" RATTLE="$rattle" COMPILER="$work/counting" PROFILE="$2" racecheck > "$work/make.log" 2>&1 ||
         { cat "$work/make.log" >&2; exit 1; }
     python3 -B tools/profile/train.py "$1" "$work/racecheck" "$work/$1.txt"
 }

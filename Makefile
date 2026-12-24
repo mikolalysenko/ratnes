@@ -18,8 +18,8 @@ library := core=$(libs)/core/src/lib.rt \
            global=$(libs)/global/src/lib.rt,core \
            alloc=$(libs)/alloc/src/lib.rt,core,global \
            std=$(libs)/std/src/lib.rt,core,access,alloc,global,heap,os
-compiler ?= $(RATTLE)/build/rattle
-build = $(compiler) build --unproved $(flags) \
+COMPILER = $(RATTLE)/build/rattle
+build = $(COMPILER) build --unproved $(flags) \
         --library-crates core,os,access,heap,global,alloc,std
 
 # The machine's crates, each with the crates it depends on. Keep this in step
@@ -36,9 +36,9 @@ crates := cart=crates/cart/src/lib.rt,core,std \
           lift=crates/lift/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,movie
 
 # What ran when the emulator was last measured. O3 inlines, spills and orders blocks by it, and no
-# theorem depends on it. `profile=` builds without. tools/profile/README.md says how to remake it.
-profile ?= tools/profile/ratnes.txt
-o3 = -O3 --whole-program $(if $(profile),--profile $(profile))
+# theorem depends on it. `PROFILE=` builds without. tools/profile/README.md says how to remake it.
+PROFILE = tools/profile/ratnes.txt
+o3 = -O3 --whole-program $(if $(PROFILE),--profile $(PROFILE))
 
 fast: flags = $(o3)
 dev fast:
