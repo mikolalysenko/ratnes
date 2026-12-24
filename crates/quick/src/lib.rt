@@ -27,7 +27,8 @@ mod tile;
 
 use cart::late::Late;
 use cart::rules;
-use cpu::{block, Pins};
+use cpu::{block, Lines, Pins};
+use cpu::block::Ran;
 use nes::{access_at, clock, Input, Nes, Output};
 use nes::dma::BusOwner;
 use pages::Pages;
@@ -410,7 +411,8 @@ fn least(a: u32, b: u32) -> u32 {
 
 /// Runs a block of instructions if one can start here, and gives its cycles.
 fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> u32 {
-    if !nes.cpu.sync() || nes.dma.oam_pending || nes.dma.oam_active || !quiet::dmc_idle(nes) || !still(nes, quick, 2) {
+    let halted = block::halted(&nes.cpu);
+    if !nes.cpu.sync() && !halted || nes.dma.oam_pending || nes.dma.oam_active || !quiet::dmc_idle(nes) || !still(nes, quick, 2) {
         return 0;
     }
     if quick.still < block::LONGEST {
@@ -424,17 +426,45 @@ fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> u32 {
     }
     let nmi = nes.ppu.nmi();
     let irq = nes.cart.irq() || nes.apu.irq();
+    if halted {
+        let ran = stand(nes, &quick.pages, nmi, irq, budget);
+        book(nes, quick, ran, input);
+        return ran.cycles;
+    }
     if !block::ready(&nes.cpu, nmi, irq) {
         return 0;
     }
     quick.pages.map.irq = irq;
     quick.pages.map.status = quick.status;
     quick.pages.map.status_until = quick.status_until.saturating_sub(quick.owed);
-    let ran = block::run(&mut nes.cpu, &mut nes.ram, quick.pages.program(&nes.cart.rom.prg), &mut nes.cart.prg_ram, &quick.pages.map, budget);
+    let ran = block::run(&mut nes.cpu, &mut nes.ram, &nes.cart.rom.prg, &mut nes.cart.prg_ram, &quick.pages.map, budget);
     if ran.cycles == 0 {
         return 0;
     }
     block::hold_lines(&mut nes.cpu, nmi, irq);
+    book(nes, quick, ran, input);
+    ran.cycles
+}
+
+/// The cycles of a processor that has stopped.
+fn stand(nes: &mut Nes, pages: &Pages, nmi: bool, irq: bool, cycles: u32) -> Ran {
+    if pages.map.prg[7] == block::NONE {
+        return Ran { cycles: 0, last: 0, wrote: false, polled: 0 };
+    }
+    // After three cycles, more would change nothing.
+    let mut n: u32 = 0;
+    while n < 3 && n < cycles {
+        nes.cpu.clock(0, Lines { irq, nmi, rdy: true, reset: false });
+        n += 1;
+    }
+    Ran { cycles, last: 0xFFFF, wrote: false, polled: 0 }
+}
+
+/// Notes what a block did for the chips that stay behind.
+fn book(nes: &mut Nes, quick: &mut Quick, ran: Ran, input: Input) {
+    if ran.cycles == 0 {
+        return;
+    }
     lag::settle_bus(nes, &quick.pages.map, ran);
     lag::follow(nes, ran.cycles, quick.behind, input);
     cart::plain::after_block(&mut nes.cart, ran.last, ran.wrote);
@@ -450,5 +480,4 @@ fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> u32 {
     quick.quiet -= ran.cycles;
     quick.fast += ran.cycles as u64;
     quick.runs += 1;
-    ran.cycles
 }
