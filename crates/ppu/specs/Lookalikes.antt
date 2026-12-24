@@ -18,9 +18,9 @@ from Rattle.ppu.specs.Background use
     bg_raises_ale, bg_read_body, bg_read_under_access, bg_read_under_body, bg_shift, bg_starts_early,
     bg_step_access, bg_stepped_v, bg_store_low_address, bg_tile_palette, bg_unused_body,
     bg_unused_nt_fetch, bus_only, nt_addr, pt_addr
-from Rattle.ppu.specs.Pixel use pixel_step
+from Rattle.ppu.specs.Pixel use pixel_own_address, pixel_step
 from Rattle.ppu.specs.Ppu use
-    dot_only, line_only, ppu_begin_dot, ppu_clear_flags, ppu_end_dot, ppu_line_body, ppu_open_bus,
+    dot_only, line_only, ppu_begin_dot, ppu_clear_flags, ppu_end_dot, ppu_finish, ppu_line_body, ppu_open_bus,
     ppu_picture_body, ppu_pre_render_body, ppu_prefetch_body, ppu_reload_v, ppu_sprite_fetch_body,
     ppu_tick, ppu_tick_blank, ppu_tick_line, ppu_tick_mask, ppu_tick_picture, ppu_tick_pre_render,
     ppu_tick_prefetch, ppu_tick_sprite_fetch, ppu_tick_sprite_latch, ppu_tick_visible,
@@ -395,7 +395,7 @@ sprite r h p dot c d hr =
             (pattern r h p2 dot c d hr)))) in
   (ap (fetch_only p) body.0, body.1)
 
--- ---- An access to `$2007` that goes on when rendering has stopped ----
+-- ---- An access to `$2007` outside rendering ----
 
 store :
   (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (addr byte : ℕ) (c d : Cart) → r c d →
@@ -545,39 +545,11 @@ blank r h p line dot t c d hr =
      (rel-cond r (eqb dot 0) _ _ _ _ s.1 (h.0 c d (bit_and p.v 16383) hr))
      hr)
 
--- What a dot does after an access to `$2007` that has gone on in it.
-abbrev line-dot : Bool → ℕ → ℕ → RegionTiming → Video → Ppu → Cart → (Ppu × Cart × Video)
-line-dot access line dot t vid p1 c =
-  let vis = ppu_tick_visible p1 dot c vid in
-  let pre = ppu_tick_pre_render p1 dot c in
-  let quiet = ppu_tick_blank p1 line dot t c in
-  let after = λ (x : Ppu) (b : Bool). ppu_tick_sprite_latch (ppu_reload_v x dot b access) dot
-    p1.spr.oam_read_latch (not (eqb p1.spr.eval_copy_step 0)) p1.oam_addr p1.spr.oam2_addr in
-  cond (ltb line t.visible_lines)
-    (let o = ppu_open_bus (after vis.0 false) dot vis.1 in (o.0, o.1, vis.2))
-    (cond (eqb line t.pre_render_line)
-      (let o = ppu_open_bus (after pre.0 true) dot pre.1 in (o.0, o.1, vid))
-      (quiet.0, quiet.1, vid))
-
-line-dot-alike :
-  (r : Cart → Cart → Type 0) → LooksAlike r →
-  (access : Bool) (line dot : ℕ) (t : RegionTiming) (vid : Video) (p1 : Ppu) (c d : Cart) → r c d →
-  Three r (line-dot access line dot t vid p1 c) (line-dot access line dot t vid p1 d)
-line-dot-alike r h access line dot t vid p1 c d hr =
-  let after = λ (x : Ppu) (b : Bool). ppu_tick_sprite_latch (ppu_reload_v x dot b access) dot
-    p1.spr.oam_read_latch (not (eqb p1.spr.eval_copy_step 0)) p1.oam_addr p1.spr.oam2_addr in
-  let opened = λ (b : Bool) (x : Ppu) (k : Cart). ppu_open_bus (after x b) dot k in
-  let vc = ppu_tick_visible p1 dot c vid in
-  let vd = ppu_tick_visible p1 dot d vid in
-  let sv : Three r vc vd = visible r h p1 dot vid c d hr in
-  let sp = pre-render r h p1 dot c d hr in
-  let sb = blank r h p1 line dot t c d hr in
-  let ov = two-then r (opened false) (λ x k l hk. maybe-open r h (after x false) dot k l hk)
-    (vc.0, vc.1) (vd.0, vd.1) (sv.0, sv.1) in
-  let op = two-then r (opened true) (λ x k l hk. maybe-open r h (after x true) dot k l hk)
-    (ppu_tick_pre_render p1 dot c) (ppu_tick_pre_render p1 dot d) sp in
-  three-cond r (ltb line t.visible_lines) _ _ _ _ (ov.0, ov.1, sv.2)
-    (three-cond r (eqb line t.pre_render_line) _ _ _ _ (op.0, op.1, refl) (sb.0, sb.1, refl))
+-- An access to `$2007` outside rendering, if there is one.
+maybe-finish :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (late : Bool) (p : Ppu) (c d : Cart) → r c d →
+  Two r (ppu_finish late p c) (ppu_finish late p d)
+maybe-finish r h late p c d hr = two-cond r late _ _ _ _ (finish r h p c d hr) (refl, hr)
 
 line-alike :
   (r : Cart → Cart → Type 0) → LooksAlike r →
@@ -585,21 +557,43 @@ line-alike :
   Three r (ppu_tick_line p line dot t c vid) (ppu_tick_line p line dot t d vid)
 unfolding ppu_line_body
 line-alike r h p line dot t vid c d hr =
-  let access = access_lands p in
   let late = ltb 0 p.ppudata_read_pending && not (ppu_is_rendering p) in
-  let fc : (Ppu × Cart) = cond late (reg_finish_access p c) (p, c) in
-  let fd : (Ppu × Cart) = cond late (reg_finish_access p d) (p, d) in
-  let hf : Two r fc fd = two-cond r late _ _ _ _ (finish r h p c d hr) (refl, hr) in
-  let body = three-then r (line-dot access line dot t vid) (line-dot-alike r h access line dot t vid)
-    fc fd hf in
+  let after = λ (x : Ppu) (b : Bool). ppu_tick_sprite_latch (ppu_reload_v x dot b (access_lands p)) dot
+    p.spr.oam_read_latch (not (eqb p.spr.eval_copy_step 0)) p.oam_addr p.spr.oam2_addr in
+  let opened : Bool → Ppu → Cart → (Ppu × Cart) = λ b x k.
+    let f = ppu_finish late (after x b) k in
+    ppu_open_bus f.0 dot f.1 in
+  let both : (b : Bool) (x : Ppu) (k l : Cart) → r k l → Two r (opened b x k) (opened b x l) = λ b x k l hk.
+    two-then r (λ y m. ppu_open_bus y dot m) (λ y m n hm. maybe-open r h y dot m n hm)
+      (ppu_finish late (after x b) k) (ppu_finish late (after x b) l)
+      (maybe-finish r h late (after x b) k l hk) in
+  let vc = ppu_tick_visible p dot c vid in
+  let vd = ppu_tick_visible p dot d vid in
+  let sv : Three r vc vd = visible r h p dot vid c d hr in
+  let sp = pre-render r h p dot c d hr in
+  let sb = blank r h p line dot t c d hr in
+  let ov = two-then r (opened false) (both false) (vc.0, vc.1) (vd.0, vd.1) (sv.0, sv.1) in
+  let op = two-then r (opened true) (both true) (ppu_tick_pre_render p dot c) (ppu_tick_pre_render p dot d) sp in
+  let ob = two-then r (ppu_finish late) (maybe-finish r h late)
+    (ppu_tick_blank p line dot t c) (ppu_tick_blank p line dot t d) sb in
+  let body : Three r (ppu_line_body p line dot t c vid) (ppu_line_body p line dot t d vid) =
+    three-cond r (ltb line t.visible_lines) _ _ _ _ (ov.0, ov.1, sv.2)
+      (three-cond r (eqb line t.pre_render_line) _ _ _ _ (op.0, op.1, refl) (ob.0, ob.1, refl)) in
   (ap (dot_only p) body.0, body.1, body.2)
+
+end-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (addr : ℕ) (c d : Cart) → r c d →
+  Two r (ppu_end_dot p addr c) (ppu_end_dot p addr d)
+end-alike r h p addr c d hr =
+  let shows = eqb p.v_copy_delay 1 && not (ppu_is_rendering p) in
+  (refl, rel-cond r shows _ _ _ _ (h.0 c d (bit_and p.t 16383) hr) hr)
 
 mask-alike :
   (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (c d : Cart) → r c d →
   Two r (ppu_tick_mask p c) (ppu_tick_mask p d)
 mask-alike r h p c d hr =
   let stops = eqb p.mask_delay 1 && p.rendering_active && not p.mask_next_active in
-  (refl, rel-cond r stops _ _ _ _ (h.0 c d (bit_and (ppu_tick_mask p c).0.v 16383) hr) hr)
+  (refl, rel-cond r stops _ _ _ _ (h.0 c d (bit_and p.v 16383) hr) hr)
 
 -- A dot with either of two cartridges that look alike: the same PPU, cartridges that still look
 -- alike, and the same picture.
@@ -612,6 +606,13 @@ tick-alike r h p vid c d hr =
   let lc = ppu_tick_line (ppu_begin_dot p) p.scanline p.dot t c vid in
   let ld = ppu_tick_line (ppu_begin_dot p) p.scanline p.dot t d vid in
   let s : Three r lc ld = line-alike r h (ppu_begin_dot p) p.scanline p.dot t vid c d hr in
-  let m = two-then r (λ x k. ppu_tick_mask (ppu_end_dot x p.oam_addr) k)
-    (λ x k l hk. mask-alike r h (ppu_end_dot x p.oam_addr) k l hk) (lc.0, lc.1) (ld.0, ld.1) (s.0, s.1) in
+  let own = λ (x : Ppu). record x { pixel = record x.pixel { own = pixel_own_address p } } in
+  let ends : Ppu → Cart → (Ppu × Cart) = λ x k.
+    let e = ppu_end_dot x p.oam_addr k in
+    ppu_tick_mask (own e.0) e.1 in
+  let both : (x : Ppu) (k l : Cart) → r k l → Two r (ends x k) (ends x l) = λ x k l hk.
+    let ek = ppu_end_dot x p.oam_addr k in
+    let el = ppu_end_dot x p.oam_addr l in
+    mask-alike r h (own ek.0) ek.1 el.1 (end-alike r h x p.oam_addr k l hk).1 in
+  let m = two-then r ends both (lc.0, lc.1) (ld.0, ld.1) (s.0, s.1) in
   ((λ i. advance_dot_ppu (m.0 i) t), m.1, (λ i. advance_dot_video (m.0 i) t (s.2 i)))
