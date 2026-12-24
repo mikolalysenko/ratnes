@@ -1,0 +1,221 @@
+-- For how long the picture chip lets the processor alone.
+--
+-- `dots_to_event` of `crates/ppu/specs/Events.antt` counts the dots before the one that raises or
+-- clears the vertical blank flag. For as many cycles as end before that dot, the chip's interrupt line
+-- holds still and no vertical blank begins: `Calm` of `Blocks.antt`.
+--
+-- Source: https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.nes.specs.Blocks use Calm
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.NesCycle use run_ppu_spec
+from Rattle.nes.specs.Picture use Dots, Steady, dots, picture, picture_cycle, picture_rest
+from Rattle.nes.types use Nes, Output
+from Rattle.cart.types use Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Events use dots_to_event, tick_between
+from Rattle.ppu.specs.Facts use PpuBeamValid
+from Rattle.ppu.specs.Ppu use ppu_nmi, ppu_tick
+from Rattle.ppu.specs.Timing use dots_to_vblank
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use Bool, cond, false, leb, refl, true, ◌≡◌, ◌⊎◌
+from native.Nat use mul-le-mul_right, suc-mul
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+cond_split : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+cond_split true = inl refl
+cond_split false = inr refl
+
+-- More than `t` master clocks pass before the event, if a dot takes `step` and the next is due in
+-- `wait`.
+abbrev pub After : (step t : ℕ) → Ppu → (wait : ℕ) → Type 0
+After step t p wait =
+  PpuBeamValid p × (t < wait + dots_to_event p.region p.scanline p.dot * step)
+
+-- The line and the count of blanks are what they were, and the next blank is no further away.
+abbrev pub Same : Ppu → Ppu → Type 0
+Same p q =
+  (ppu_nmi q ≡ ppu_nmi p)
+  × (q.vblanks ≡ p.vblanks)
+  × (dots_to_vblank q.region q.scanline q.dot ≤ dots_to_vblank p.region p.scanline p.dot)
+
+same-then : (p q r : Ppu) → Same p q → Same q r → Same p r
+same-then p q r h k = (k.0 ∙ h.0, k.1 ∙ h.1, omega (h.2, k.2))
+
+due : (e step w t : ℕ) → w ≤ t → t < w + e * step → 0 < e
+due zero step w t h k = absurd (omega (h, k))
+due (suc e) _ _ _ _ _ = omega
+
+nearer : (e e1 step w t : ℕ) → e ≤ e1 + 1 → t < w + e * step → t < (w + step) + e1 * step
+nearer e e1 step w t h k =
+  let here : e ≤ suc e1 = omega (h) in
+  let m : e * step ≤ suc e1 * step = mul-le-mul_right step here in
+  let s : suc e1 * step ≡ e1 * step + step = suc-mul e1 step in
+  omega (k, m, s)
+
+dots-after :
+  (f step until t : ℕ) (x : Dots) → until ≤ t → After step t x.0 x.3
+  → let y = dots step until f x in After step t y.0 y.3 × Same x.0 y.0
+dots-after zero step until t x hu hb = (hb, (refl, refl, omega))
+dots-after (suc f) step until t x hu hb =
+  elim (cond_split (leb x.3 until)) [
+    inl hl ↦
+      let r = ppu_tick x.0 x.1 x.2 in
+      let y : Dots = (r.0, r.1, r.2, x.3 + step) in
+      let e = dots_to_event x.0.region x.0.scanline x.0.dot in
+      let hw : x.3 ≤ t = grind (hl, hu) in
+      let k = tick_between x.0 x.1 x.2 hb.0 (due e step x.3 t hw hb.1) in
+      let next : After step t y.0 y.3 =
+        (k.3, nearer e (dots_to_event y.0.region y.0.scanline y.0.dot) step x.3 t k.4 hb.1) in
+      let rest = dots-after f step until t y hu next in
+      let one : Same x.0 y.0 = (k.0, k.1, omega (k.5)) in
+      rw hl (rest.0, same-then x.0 y.0 (dots step until f y).0 one rest.1)
+    | inr hl ↦ rw hl (hb, (refl, refl, omega))
+  ]
+
+-- The dots up to `until` are all of them.
+dots-past :
+  (f step until : ℕ) (x : Dots) → until < x.3 + f * step → until < (dots step until f x).3
+dots-past zero step until x h = omega (h)
+dots-past (suc f) step until x h =
+  elim (cond_split (leb x.3 until)) [
+    inl hl ↦
+      let r = ppu_tick x.0 x.1 x.2 in
+      rw hl (dots-past f step until (r.0, r.1, r.2, x.3 + step) (omega h))
+    | inr hl ↦ rw hl (grind (hl))
+  ]
+
+enough : (r : Region) (w : ℕ) → (timing_spec r).cpu_div < w + 5 * ppu_div r
+enough Ntsc w = omega
+enough Pal w = omega
+enough Dendy w = omega
+
+-- The wait for the next dot is what it was, or no longer than a dot.
+dots-reach :
+  (f step until : ℕ) (x : Dots)
+  → ((dots step until f x).3 ≡ x.3) ⊎ ((dots step until f x).3 ≤ until + step)
+dots-reach zero step until x = inl refl
+dots-reach (suc f) step until x =
+  elim (cond_split (leb x.3 until)) [
+    inl hl ↦
+      let r = ppu_tick x.0 x.1 x.2 in
+      let y : Dots = (r.0, r.1, r.2, x.3 + step) in
+      let hw : x.3 ≤ until = grind (hl) in
+      let rest : (dots step until f y).3 ≤ until + step =
+        elim (dots-reach f step until y) [
+          inl same ↦ omega (same, hw)
+          | inr less ↦ less
+        ] in
+      rw hl (inr rest)
+    | inr hl ↦ rw hl (inl refl)
+  ]
+
+dot-fits : (r : Region) → ppu_div r ≤ (timing_spec r).cpu_div
+dot-fits Ntsc = omega
+dot-fits Pal = omega
+dot-fits Dendy = omega
+
+-- What there is to wait beyond a cycle has not grown.
+wait-falls :
+  (w w1 d step : ℕ) → step ≤ d → (w1 ≡ w) ⊎ (w1 ≤ d + step) → (w1 - d) - d ≤ w - d
+wait-falls w w1 d step h (inl e) = omega (e)
+wait-falls w w1 d step h (inr e) = omega (h, e)
+
+-- The event is more than `t` master clocks away from `nes`.
+abbrev pub Far : (t : ℕ) → Nes → Type 0
+Far t nes = After (ppu_div nes.region) t nes.ppu nes.clock.ppu_wait
+
+same-count : (c v v1 : ℕ) → c < 2 ^ 64 → v1 ≡ v → (c + (v1 + 2 ^ 64 - v) % 2 ^ 64) % 2 ^ 64 ≡ c
+same-count c v v1 hc h = omega (hc, h)
+
+cycle-far :
+  (t : ℕ) (nes : Nes) (out : Output)
+  → (timing_spec nes.region).cpu_div ≤ t
+  → nes.counters.vblanks < 2 ^ 64
+  → Far t nes
+  → let x = picture_cycle nes out in
+    Far (t - (timing_spec nes.region).cpu_div) x.0
+    × Same nes.ppu x.0.ppu
+    × (x.0.counters.vblanks ≡ nes.counters.vblanks)
+    × (x.0.clock.ppu_wait - (timing_spec nes.region).cpu_div
+        ≤ nes.clock.ppu_wait - (timing_spec nes.region).cpu_div)
+cycle-far t nes out ht hc hf =
+  let d = (timing_spec nes.region).cpu_div in
+  let step = ppu_div nes.region in
+  let x : Dots = (nes.ppu, nes.cart, out.video, nes.clock.ppu_wait) in
+  let y = dots step d 5 x in
+  let k = dots-after 5 step d t x ht hf in
+  let past : d < y.3 = dots-past 5 step d x (enough nes.region nes.clock.ppu_wait) in
+  let left : t - d < (y.3 - d) + dots_to_event y.0.region y.0.scanline y.0.dot * step =
+    omega (ht, past, k.0.1) in
+  ( (k.0.0, left)
+  , k.1
+  , same-count nes.counters.vblanks nes.ppu.vblanks y.0.vblanks hc k.1.1
+  , wait-falls nes.clock.ppu_wait y.3 d step (dot-fits nes.region) (dots-reach 5 step d x)
+  )
+
+-- `k` cycles nearer to the event, the chip's line and the count of blanks are what they were, and
+-- neither the wait nor the way to the next blank has grown.
+pub picture_far :
+  (n k : ℕ) (nes : Nes) (out : Output)
+  → k ≤ n
+  → nes.counters.vblanks < 2 ^ 64
+  → Far (n * (timing_spec nes.region).cpu_div) nes
+  → let x = picture k (nes, out) in
+    Far (n * (timing_spec nes.region).cpu_div - k * (timing_spec nes.region).cpu_div) x.0
+    × Same nes.ppu x.0.ppu
+    × (x.0.counters.vblanks ≡ nes.counters.vblanks)
+    × (x.0.clock.ppu_wait - (timing_spec nes.region).cpu_div
+        ≤ nes.clock.ppu_wait - (timing_spec nes.region).cpu_div)
+unfolding picture
+picture_far n zero nes out hk hc hf =
+  let T = n * (timing_spec nes.region).cpu_div in
+  let e : T ≡ T - 0 * (timing_spec nes.region).cpu_div = omega in
+  (subst (λ (t : ℕ). Far t nes) e hf, (refl, refl, omega), refl, omega)
+picture_far n (suc k) nes out hk hc hf =
+  let d = (timing_spec nes.region).cpu_div in
+  let T = n * d in
+  let x = picture k (nes, out) in
+  let before = picture_far n k nes out (omega (hk)) hc hf in
+  let kept : x.0.region ≡ nes.region = ap (λ (y : Nes). y.region) (picture_rest k nes out).0 in
+  let there : suc k * d ≤ T = mul-le-mul_right d hk in
+  let one : suc k * d ≡ k * d + d = suc-mul k d in
+  let hd : (timing_spec x.0.region).cpu_div ≡ d = ap (λ (r : Region). (timing_spec r).cpu_div) kept in
+  let room : (timing_spec x.0.region).cpu_div ≤ T - k * d = omega (there, one, hd) in
+  let small : x.0.counters.vblanks < 2 ^ 64 = subst (λ (v : ℕ). v < 2 ^ 64) (sym before.2) hc in
+  let now = cycle-far (T - k * d) x.0 x.1 room small before.0 in
+  let e : T - k * d - (timing_spec x.0.region).cpu_div ≡ T - suc k * d = omega (one, hd) in
+  ( subst (λ (t : ℕ). Far t (picture_cycle x.0 x.1).0) e now.0
+  , same-then nes.ppu x.0.ppu (picture_cycle x.0 x.1).0.ppu before.1 now.1
+  , now.2 ∙ before.2
+  , omega (hd, now.3, before.3)
+  )
+
+-- If the event is more than `n` cycles away, the chip lets the processor alone for `n` cycles.
+pub calm_by :
+  (n : ℕ) (nes : Nes)
+  → nes.counters.vblanks < 2 ^ 64
+  → Far (n * (timing_spec nes.region).cpu_div) nes
+  → Calm n nes (ppu_nmi nes.ppu) nes.counters.vblanks
+unfolding picture
+calm_by n nes hc hf y out k hk hp hw hr hv =
+  let d = (timing_spec y.region).cpu_div in
+  let there : Far (n * d) y =
+    let p : Ppu × ℕ × Region → Type 0 = λ s.
+      After (ppu_div s.2) (n * (timing_spec s.2).cpu_div) s.0 s.1 in
+    subst p (λ i. (sym hp i, (sym hw i).ppu_wait, sym hr i)) hf in
+  let small : y.counters.vblanks < 2 ^ 64 = subst (λ (v : ℕ). v < 2 ^ 64) (sym hv) hc in
+  let x = picture k (y, out) in
+  let now = picture_far n k y out (omega (hk)) small there in
+  let next = picture_far n (suc k) y out hk small there in
+  let kept : x.0.region ≡ y.region = ap (λ (z : Nes). z.region) (picture_rest k y out).0 in
+  let hd : (timing_spec x.0.region).cpu_div ≡ d = ap (λ (r : Region). (timing_spec r).cpu_div) kept in
+  let far : suc k * d ≤ n * d = mul-le-mul_right d hk in
+  let one : suc k * d ≡ k * d + d = suc-mul k d in
+  let steady : Steady x.0 x.1 (ppu_nmi nes.ppu) = λ until hu.
+    let room : until ≤ n * d - k * d = omega (hu, hd, far, one) in
+    let s = dots-after 5 (ppu_div x.0.region) until (n * d - k * d)
+      (x.0.ppu, x.0.cart, x.1.video, x.0.clock.ppu_wait) room now.0 in
+    s.1.0 ∙ now.1.0 ∙ ap ppu_nmi hp in
+  (steady, next.2 ∙ hv)

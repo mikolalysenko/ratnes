@@ -1,0 +1,91 @@
+//! Lets the rest of the console catch up with the processor.
+#![dialect(Rust)]
+
+use cpu::block::{Map, Ran};
+use nes::clock;
+use nes::ports::Ports;
+use nes::{Input, Nes, Output};
+
+/// Runs the picture chip through `cycles` cycles in which nobody accesses it.
+pub fn picture(nes: &mut Nes, cycles: u32, out: &mut Output)
+    ensures sem { (nes.new, out.new) ≡ specs.picture cycles (nes.old, out.old) }
+{
+    let mut n: u32 = 0;
+    while n < cycles {
+        dots(nes, out);
+        n += 1;
+    }
+}
+
+/// The picture chip's dots of one such cycle.
+fn dots(nes: &mut Nes, out: &mut Output)
+    ensures sem { (nes.new, out.new) ≡ specs.picture_cycle nes.old out.old }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let until = timing.cpu_div;
+    let frames = nes.ppu.frame;
+    let vblanks = nes.ppu.vblanks;
+    while nes.clock.ppu_wait <= until {
+        nes.ppu.tick(&mut nes.cart, &mut out.video);
+        nes.clock.ppu_wait += step;
+    }
+    nes.clock.ppu_wait -= until;
+    nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
+    nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
+}
+
+/// What everything but the processor, its memory and the two chips does in the cycles of a block.
+/// The sound chip is `behind` cycles behind as it begins.
+pub fn follow(nes: &mut Nes, map: &Map, ran: Ran, behind: u32, input: Input)
+    ensures sem { nes.new ≡ specs.followed map.now nes.old ran behind input }
+{
+    let timing = clock::timing(nes.region);
+    let value = byte_at(&nes.ram, &nes.cart.rom.prg, &nes.cart.prg_ram, map, ran.last);
+    nes.bus = value;
+    nes.internal_bus = value;
+    nes.dma.record_bus(ran.last, ran.wrote);
+    let clocks = (ran.cycles as u64).wrapping_mul(timing.cpu_div);
+    nes.counters.master = nes.counters.master.wrapping_add(clocks);
+    nes.counters.cycles = nes.counters.cycles.wrapping_add(ran.cycles as u64);
+    let odd = nes.apu.odd_cycle != (behind % 2 == 1);
+    settle_ports(&mut nes.ports, ran.cycles, odd, input.pads);
+}
+
+/// The byte that plain memory has at `addr`, 0 if there is none.
+fn byte_at(ram: &[u8; 2048], prg: &[u8], wram: &[u8], map: &Map, addr: u16) -> u8
+    ensures sem { result ≡ specs.byte_or_zero (specs.plain (specs.env prg.now map.now) ram.now wram.now addr) }
+{
+    let page = (addr >> 12) as usize;
+    let within = (addr & 0xFFF) as usize;
+    if addr < 0x2000 {
+        return ram[(addr & 0x7FF) as usize];
+    }
+    if addr < 0x6000 {
+        return 0;
+    }
+    if addr < 0x8000 {
+        let at = map.wram[page & 1] as usize + within;
+        return if at < wram.len() { wram[at] } else { 0 };
+    }
+    let at = map.prg[page & 7] as usize + within;
+    if at < prg.len() { prg[at] } else { 0 }
+}
+
+/// The controllers' ports in `cycles` cycles in which nobody reads them. `odd` is whether the first
+/// of them is a get cycle's end. https://www.nesdev.org/wiki/Standard_controller
+fn settle_ports(ports: &mut Ports, cycles: u32, odd: bool, pads: [u8; 2])
+    ensures sem { ports.new ≡ specs.ports_run cycles ports.old odd pads }
+{
+    if ports.oe == 0 && !ports.strobe && !ports.out_strobe {
+        return;
+    }
+    let mut turn = odd;
+    let mut n: u32 = 0;
+    while n < cycles {
+        ports.finish_bus(0, pads);
+        ports.tick(turn, pads);
+        turn = !turn;
+        n += 1;
+    }
+}

@@ -1,0 +1,146 @@
+-- What happens beside the processor, its memory and the two chips in the cycles of a block
+-- (`src/lag.rt`).
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/Open_bus_behavior
+-- - https://www.nesdev.org/wiki/Standard_controller
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.apu.specs.Many use apu_clocks, clocks-odd
+from Rattle.apu.types use Apu
+from Rattle.cpu.specs.Block use env, plain
+from Rattle.cpu.types use block-Map as Map, block-Ran as Ran
+from Rattle.nes.specs.Blocks use counted, ports_after
+from Rattle.nes.specs.Clock use cpu_div
+from Rattle.nes.specs.Dma use dma_record_bus
+from Rattle.nes.specs.Ports use ports_finish_bus, ports_tick
+from Rattle.nes.types use Input, Nes, ports-Ports as Ports
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, not, refl, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.Nat use suc-mul, zero-mul
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Counters
+-- ============================================================================
+
+-- A counter that wraps goes on by all steps at once.
+pub counted_is :
+  (n step x : ℕ) → x < 2 ^ 64 → counted n step x ≡ (x + n * step) % 2 ^ 64
+counted_is zero step x h =
+  let none : 0 * step ≡ 0 = zero-mul step in
+  omega (h, none)
+counted_is (suc n) step x h =
+  let before : counted n step x ≡ (x + n * step) % 2 ^ 64 = counted_is n step x h in
+  let more : suc n * step ≡ n * step + step = suc-mul n step in
+  let now : ((x + n * step) % 2 ^ 64 + step) % 2 ^ 64 ≡ (x + suc n * step) % 2 ^ 64 = omega (more) in
+  ap (λ (y : ℕ). (y + step) % 2 ^ 64) before ∙ now
+
+-- ============================================================================
+-- The controllers' ports
+-- ============================================================================
+
+-- What `n` cycles make of the sound chip's half of a cycle.
+abbrev pub flip : ℕ → Bool → Bool
+flip n odd = cond (eqb (n % 2) 1) (not odd) odd
+
+twice : (b : Bool) → b ≡ not (not b)
+twice true = refl
+twice false = refl
+
+pub flip_next : (n : ℕ) (odd : Bool) → flip (suc n) odd ≡ not (flip n odd)
+flip_next n odd =
+  let split : (eqb (n % 2) 1 ≡ true) ⊎ (eqb (n % 2) 1 ≡ false) =
+    elim (eqb (n % 2) 1) as (λ (b : Bool). (b ≡ true) ⊎ (b ≡ false)) [
+      true ↦ inl refl
+      | false ↦ inr refl
+    ] in
+  elim split [
+    inl h ↦
+      let g : eqb (suc n % 2) 1 ≡ false = grind (h) in
+      ap (λ (b : Bool). cond b (not odd) odd) g
+      ∙ twice odd
+      ∙ ap (λ (b : Bool). not (cond b (not odd) odd)) (sym h)
+    | inr h ↦
+      let g : eqb (suc n % 2) 1 ≡ true = grind (h) in
+      ap (λ (b : Bool). cond b (not odd) odd) g
+      ∙ ap (λ (b : Bool). not (cond b (not odd) odd)) (sym h)
+  ]
+
+-- The ports after `n` cycles in which nobody reads them. `odd` is the half in the first of them.
+abbrev pub ports_run : (n : ℕ) → Ports → (odd : Bool) → (pads : List ℕ) → Ports
+ports_run zero p odd pads = p
+ports_run (suc n) p odd pads =
+  ports_tick (ports_finish_bus (ports_run n p odd pads) 0 pads) (flip n odd) pads
+
+pub ports_run_is :
+  (n : ℕ) (p : Ports) (a : Apu) (pads : List ℕ)
+  → ports_run n p a.odd_cycle pads ≡ ports_after n p a pads
+ports_run_is zero p a pads = refl
+ports_run_is (suc n) p a pads =
+  ap (λ (q : Ports). ports_tick (ports_finish_bus q 0 pads) (flip n a.odd_cycle) pads)
+    (ports_run_is n p a pads)
+  ∙ ap (λ (odd : Bool). ports_tick (ports_finish_bus (ports_after n p a pads) 0 pads) odd pads)
+    (sym (clocks-odd n a))
+
+rests-once :
+  (x y : ℕ) (polled t : Bool) (pads : List ℕ)
+  → let p : Ports = record {
+        strobe = false; out_strobe = false; oe = 0; shift = x ∷ y ∷ []; polled = polled;
+      } in
+    ports_tick (ports_finish_bus p 0 pads) t pads ≡ p
+rests-once x y polled true pads = refl
+rests-once x y polled false pads = refl
+
+two-items : (l : List ℕ) → length l ≡ 2 → (x : ℕ) × (y : ℕ) × (l ≡ x ∷ y ∷ [])
+two-items [] bad = absurd (omega (bad))
+two-items (x ∷ []) bad = absurd (omega (bad))
+two-items (x ∷ y ∷ []) _ = (x, y, refl)
+two-items (x ∷ y ∷ z ∷ l) bad = absurd (omega (bad))
+
+-- Ports that nobody has touched for a while stay as they are.
+pub ports_rest :
+  (n : ℕ) (p : Ports) (odd : Bool) (pads : List ℕ)
+  → p.oe ≡ 0
+  → p.strobe ≡ false
+  → p.out_strobe ≡ false
+  → length p.shift ≡ 2
+  → ports_run n p odd pads ≡ p
+ports_rest zero p odd pads _ _ _ _ = refl
+ports_rest (suc n) p odd pads ho hs hd hl =
+  let (x, y, hxy) = two-items p.shift hl in
+  let plain_p : Ports = record {
+      strobe = false; out_strobe = false; oe = 0; shift = x ∷ y ∷ []; polled = p.polled;
+    } in
+  let same : p ≡ plain_p = λ i. record {
+      strobe = hs i; out_strobe = hd i; oe = ho i; shift = hxy i; polled = p.polled;
+    } in
+  let once : ports_tick (ports_finish_bus p 0 pads) (flip n odd) pads ≡ p =
+    subst (λ (r : Ports). ports_tick (ports_finish_bus r 0 pads) (flip n odd) pads ≡ r) (sym same)
+      (rests-once x y p.polled (flip n odd) pads) in
+  ap (λ (r : Ports). ports_tick (ports_finish_bus r 0 pads) (flip n odd) pads)
+    (ports_rest n p odd pads ho hs hd hl)
+  ∙ once
+
+-- ============================================================================
+-- All of it
+-- ============================================================================
+
+abbrev pub byte_or_zero : Option ℕ → ℕ
+byte_or_zero found = elim found [ Some byte ↦ byte | None ↦ 0 ]
+
+-- The console after `ran`, but for the two chips. The sound chip was `behind` cycles behind.
+abbrev pub followed : Map → Nes → Ran → (behind : ℕ) → Input → Nes
+followed map nes ran behind input =
+  let value = byte_or_zero (plain (env nes.cart.rom.prg map) nes.ram nes.cart.prg_ram ran.last) in
+  record nes {
+    counters = record nes.counters {
+      master = counted ran.cycles (cpu_div nes.region) nes.counters.master;
+      cycles = counted ran.cycles 1 nes.counters.cycles;
+    };
+    bus = value;
+    internal_bus = value;
+    ports = ports_after ran.cycles nes.ports (apu_clocks behind nes.apu) input.pads;
+    dma = dma_record_bus nes.dma ran.last ran.wrote;
+  }

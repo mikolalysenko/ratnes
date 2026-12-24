@@ -1,0 +1,131 @@
+//! Runs the console the short way, to the state that `Nes::cycle` would leave.
+//!
+//! The processor runs whole instructions by itself (`cpu::block`) for as long as nobody else can
+//! notice. Meanwhile the picture chip and the sound chip stay behind, and they catch up when
+//! somebody looks. Whatever else happens is left to `Nes::cycle` itself.
+//!
+//! That this is the same console is proved. `specs/Behind.antt` says what the console stands for
+//! while something is behind, and [`run_frame`] promises what `Nes::run_frame` does.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+#![total]
+
+pub mod lag;
+pub mod pages;
+pub mod quiet;
+
+use cpu::block;
+use nes::{Input, Nes, Output};
+
+/// What a fast run keeps besides the console.
+pub struct Quick {
+    /// Where plain memory lies, as the cartridge is now.
+    map: block::Map,
+    /// Cycles that the picture chip is behind.
+    owed: u32,
+    /// Cycles that the sound chip is behind.
+    behind: u32,
+    /// Cycles from now in which nobody but the processor has a say: neither chip moves an interrupt
+    /// line or asks for a byte, and no vertical blank begins.
+    left: u32,
+}
+
+impl Quick {
+    pub fn new() -> Quick {
+        Quick { map: pages::nothing(), owed: 0, behind: 0, left: 0 }
+    }
+}
+
+/// `Nes::run_frame`.
+pub fn run_frame(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output)
+    ensures exec_sem { specs.nes_run_frame_post nes.old nes.new out.old out.new input }
+{
+    quick.owed = 0;
+    quick.behind = 0;
+    look_ahead(nes, quick, input, out.want_audio);
+    let frame = nes.counters.vblanks;
+    while nes.counters.vblanks == frame {
+        advance(nes, quick, input, out);
+    }
+    settle(nes, quick, out);
+}
+
+/// Goes on by a block of cycles, or by one where no block can start.
+pub fn advance(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output)
+    requires ahead { specs.Ahead quick.old nes.old out.old input }
+    ensures ahead { specs.Ahead quick.new nes.new out.new input }
+    ensures went {
+        specs.Went input
+            (specs.real quick.old.owed quick.old.behind nes.old out.old)
+            (specs.real quick.new.owed quick.new.behind nes.new out.new)
+    }
+    ensures shorter {
+        nes.new.counters.vblanks ≡ nes.old.counters.vblanks
+        → specs.to_go quick.new nes.new input < specs.to_go quick.old nes.old input
+    }
+{
+    if run_block(nes, quick, input) {
+        return;
+    }
+    settle(nes, quick, out);
+    nes.cycle(input, out);
+    look_ahead(nes, quick, input, out.want_audio);
+}
+
+/// Lets both chips catch up.
+fn settle(nes: &mut Nes, quick: &mut Quick, out: &mut Output)
+    ensures sem { (nes.new, out.new) ≡ specs.real quick.old.owed quick.old.behind nes.old out.old }
+    ensures done { (quick.new.owed ≡ 0) × (quick.new.behind ≡ 0) }
+{
+    apu::many::advance(&mut nes.apu, quick.behind);
+    lag::picture(nes, quick.owed, out);
+    quick.owed = 0;
+    quick.behind = 0;
+}
+
+/// Finds out for how many cycles nobody but the processor has a say. Nothing may be behind.
+fn look_ahead(nes: &Nes, quick: &mut Quick, input: Input, want_audio: bool)
+    requires settled { (quick.old.owed ≡ 0) × (quick.old.behind ≡ 0) }
+    ensures settled { (quick.new.owed ≡ 0) × (quick.new.behind ≡ 0) }
+    ensures ahead {
+        (out : specs.Output) → out.want_audio ≡ want_audio → specs.Ahead quick.new nes.now out input
+    }
+{
+    quick.left = 0;
+    if input.reset || nes.reset_held || want_audio || !nes.cpu.sync() {
+        return;
+    }
+    if !quiet::dma_idle(&nes.dma) || !pages::covers(&nes.cart) {
+        return;
+    }
+    let sound = apu::many::quiet(&nes.apu);
+    let beam = quiet::beam_cycles(nes);
+    quick.map = pages::find(&nes.cart, nes.apu.irq());
+    quick.left = if sound < beam { sound } else { beam };
+}
+
+/// Runs a block of instructions, if one can start here.
+fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> bool
+    requires room { (quick.old.owed + quick.old.left < 2 ^ 32) × (quick.old.behind + quick.old.left < 2 ^ 32) }
+    ensures none { result ≡ false → (nes.new ≡ nes.old) × (quick.new ≡ quick.old) }
+    ensures some { result ≡ true → specs.Blocked nes.old quick.old input nes.new quick.new }
+{
+    if quick.left < block::LONGEST {
+        return false;
+    }
+    let nmi = nes.ppu.nmi();
+    let irq = quick.map.irq;
+    if !block::ready(&nes.cpu, nmi, irq) {
+        return false;
+    }
+    let ran = block::run(&mut nes.cpu, &mut nes.ram, &nes.cart.rom.prg, &mut nes.cart.prg_ram, &quick.map, quick.left);
+    if ran.cycles == 0 {
+        return false;
+    }
+    block::hold_lines(&mut nes.cpu, nmi, irq);
+    lag::follow(nes, &quick.map, ran, quick.behind, input);
+    quick.owed += ran.cycles;
+    quick.behind += ran.cycles;
+    quick.left -= ran.cycles;
+    true
+}
