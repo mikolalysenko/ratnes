@@ -10,9 +10,11 @@ use crate::board::fme7_sound::{ssg_ramp, SSG_VRAM};
 use crate::board::mmc5::vram_byte;
 use crate::board::mmc5_sound::{FIRST, FRAME, FRAME_CYCLES, HALF, MMC5_VRAM, SECOND};
 use crate::board::ntbank::NtbankKind;
+use crate::board::ntbank_n163::{N163_REST, N163_VRAM};
 use crate::board::ntbank_vrc6::{vrc6_period, vrc6_pulse, VRC6_VRAM};
 use crate::board::sound::{chip_byte, vram_word, Sound, SoundChip, CHIP};
 use crate::heard::{add, HeldSound};
+use crate::many;
 use crate::many_sound::before_due;
 use crate::{Board, Cart};
 
@@ -527,4 +529,112 @@ fn ssg_level(vram: &[u8], channel: usize, mask: u8, high: bool, quiet: bool, pla
     } else {
         ((volume & 0x0F) * 2 + 1) as u16
     }
+}
+
+// ---- Namco 163. https://www.nesdev.org/wiki/Namco_163_audio ----
+
+/// So many cycles can be told at once: enough, but none for another board.
+pub fn n163_room(cart: &Cart) -> u32
+    ensures sem { result ≡ specs.n163_room cart.now }
+{
+    match &cart.board {
+        Board::Ntbank(b) => match b.kind {
+            NtbankKind::N163 => {}
+            _ => return 0,
+        },
+        _ => return 0,
+    }
+    if cart.vram.len() < N163_VRAM { 0 } else { 0x4000_0000 }
+}
+
+/// The cycles before the one with the next channel's turn. Bit 6 of $E000 stops them all.
+fn n163_wait(cart: &Cart) -> u32
+    ensures sem { result ≡ specs.n163_wait cart.now }
+{
+    match &cart.board {
+        Board::Ntbank(b) => {
+            if (b.byte(12) & 0x40) != 0 {
+                return 0x4000_0000;
+            }
+        }
+        _ => {}
+    }
+    14u32.saturating_sub(vram_byte(&cart.vram, 129) as u32)
+}
+
+/// Takes a Namco 163 through the next `cycles` and tells what it puts out. The chip has to come along itself, for its
+/// waves lie in the memory in which it keeps their phases.
+pub fn n163(cart: &mut Cart, cycles: u32, out: &mut Vec<HeldSound>)
+    requires some { 0 < cycles }
+    requires calm { cycles ≤ specs.n163_room cart.old }
+    ensures sem { cart.new ≡ specs.cart_sounded cycles cart.old }
+    ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.sounds_each cycles cart.old }
+{
+    let mut sound = cart.sound();
+    let wait = n163_wait(cart);
+    if cycles <= wait {
+        add(out, sound, cycles);
+        many::sound(cart, cycles);
+        return;
+    }
+    if wait > 0 {
+        add(out, sound, wait);
+        many::sound(cart, wait);
+    }
+    let mut left = cycles - wait;
+    while left > 0 {
+        let n = least(left, 15);
+        sound.level = n163_turn(&mut cart.vram, (n - 1) as u8);
+        add(out, sound, n);
+        left -= n;
+    }
+}
+
+/// `n163_next_phase` of a memory of full length. The phase seldom goes around.
+#[inline(always)]
+fn n163_phase(vram: &[u8], base: usize) -> u32
+    requires long { 132 ≤ length vram.now }
+    requires inside { base ≤ 120 }
+    ensures sem { result ≡ specs.n163_next_phase vram.now base }
+{
+    let top = vram[base + 4] as u32;
+    let step = vram[base] as u32 + vram[base + 2] as u32 * 256 + (top & 0x03) * 65536;
+    let around = (256 - (top & 0xFC)) * 65536;
+    let phase = vram[base + 1] as u32 + vram[base + 3] as u32 * 256 + vram[base + 5] as u32 * 65536 + step;
+    if phase < around { phase } else { phase % around }
+}
+
+/// What the chip holds as channel `base` moves to `phase`: the sample there, and the channel's volume.
+#[inline(always)]
+fn n163_hold(vram: &[u8], base: usize, phase: u32) -> u8
+    requires long { 132 ≤ length vram.now }
+    requires inside { base ≤ 120 }
+    ensures sem { result ≡ specs.n163_held vram.now base phase }
+{
+    let position = ((phase >> 16) as usize + vram[base + 6] as usize) & 0xFF;
+    let pair = vram[position / 2];
+    let sample = if (position & 1) == 0 { pair & 0x0F } else { (pair >> 4) & 0x0F };
+    sample + (vram[base + 7] & 0x0F) * 16
+}
+
+/// `n163_update` of a memory of full length, and `timer` cycles more. Gives the level from then on.
+#[inline(always)]
+fn n163_turn(vram: &mut [u8], timer: u8) -> u16
+    requires long { 132 ≤ length vram.old }
+    ensures sem { vram.new ≡ specs.n163_turned_on vram.old timer }
+    ensures level { result ≡ specs.n163_level vram.new }
+{
+    let turn = vram[130] & 0x07;
+    let base = 0x78 - 8 * turn as usize;
+    let phase = n163_phase(vram, base);
+    let held = n163_hold(vram, base, phase);
+    let last = (vram[0x7F] >> 4) & 0x07;
+    vram[base + 1] = phase as u8;
+    vram[base + 3] = (phase >> 8) as u8;
+    vram[base + 5] = (phase >> 16) as u8;
+    vram[130] = if turn >= last { 0 } else { turn + 1 };
+    vram[131] = held;
+    vram[129] = timer;
+    let volume = ((held >> 4) & 0x0F) as u16;
+    N163_REST + (held & 0x0F) as u16 * volume - 8 * volume
 }
