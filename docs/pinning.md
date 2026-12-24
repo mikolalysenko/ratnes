@@ -490,8 +490,17 @@ wiki doesn't say in which cycle the CPU first sees the flag, and ratnes used F u
   flag latency` fails (error 8) and so does `apu_test/apu_test.nes`. No test ROM separates F from F + 1.
 - **The chip gives the rest.** In a switch-level simulation of the
   [Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03) netlist, the flag changes only at the start of
-  a put cycle. A DMA fetches in a get cycle, so the flag can't rise in F. It rises at the start of
-  F + 1. This is one simulated die, not a measurement on a console.
+  a put cycle. A DMA fetches in a get cycle, so the flag can't rise in F, and F + 1 is the first cycle
+  in which it can. With the upper bound from the consoles that leaves F + 1.
+- **The simulation alone says F + 3, and consoles say no.** The pulse that reports the fetched byte
+  begins at the instant in which the latch that has to catch it closes. The simulation has no gate
+  delays and closes the latch first, so the pulse waits for the next APU clock, two cycles later.
+  AccuracyCoin's own code, run on the simulated chip, then stops with error 8 as well. On a die the
+  pulse has one small gate to pass, and the latch's clock two stages and the 539 gates that hang on it.
+  If the latch is made to catch the pulse, the flag rises at the start of F + 1 and the same
+  code gets through its tests 8, 9, A and B. (C needs a PPU, which that run left out.) Bit 4 of `$4015`
+  and the sample's address and length change with the flag, so `tests/test_apu_edges.py` has the
+  chip's answers from a simulation with this one change.
 - **What a program can see**: the CPU polls its interrupt line in the cycle before an instruction's
   last. If the fetch holds up an instruction's last cycle, F is that poll, and one more instruction
   runs before the interrupt. `tests/test_pin_dma.py` (`DmcInterruptFlagPinTests`) has both parities.
