@@ -3,11 +3,16 @@
 //!
 //! ```text
 //! racecheck compare|compare-state|compare-sound|find|find-state ROM FRAMES [SEED]
+//! racecheck find-short|find-short-state ROM FRAMES [SEED]
 //! racecheck slow|quick|draw ROM FRAMES [SEED]
 //! ```
 //!
 //! `compare` and `find` ask for the picture, which keeps `quick` from running
 //! whole lines at once. Those are only checked by the `-state` modes.
+//!
+//! `find` names the first block after which something differs. `find-short` does
+//! the same with blocks of 1 to 40 cycles, their lengths changing all the time,
+//! so that they end at every place of a line and of an instruction.
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
@@ -71,13 +76,58 @@ fn held(seed: u64, frame: u64) -> Input {
 }
 
 /// The small parts of two consoles, one below the other.
+/// The address of the picture chip and what it is about to become.
+fn address(nes: &Nes) -> String {
+    let p = &nes.ppu;
+    format!("Scroll {{ v: {:04X}, t: {:04X}, fine_x: {}, w: {}, v_copy_delay: {}, ctrl: {:02X}, mask: {:02X}, io_latch: {:02X}, overflow: {}, hit: {} }}",
+        p.v, p.t, p.fine_x, p.w, p.v_copy_delay, p.ctrl, p.mask, p.io_latch, p.sprite_overflow, p.sprite0_hit)
+}
+
 fn parts(a: &Nes, b: &Nes) -> String {
-    format!("{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n", a.ppu.spr, b.ppu.spr, a.ppu.bg, b.ppu.bg,
+    format!("{}\n{}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n", address(a), address(b), a.ppu.spr, b.ppu.spr, a.ppu.bg, b.ppu.bg,
         a.ppu.pixel, b.ppu.pixel, a.cpu, b.cpu, a.dma, b.dma)
 }
 
 /// Compares after every block, to find the first one that goes wrong.
-fn find(path: &str, frames: u64, seed: u64, draw: bool) -> Result<(), String> {
+/// The rows of the picture that may be under way in the line `row`.
+fn copy_rows(from: &Output, to: &mut Output, row: usize) {
+    let mut i: usize = first_pixel(row);
+    let end = if row > 239 { 61440 } else { (row + 1) * 256 };
+    while i < end {
+        to.video.pixels[i] = from.video.pixels[i];
+        i += 1;
+    }
+}
+
+fn first_pixel(row: usize) -> usize {
+    if row > 239 { 239 * 256 } else if row == 0 { 0 } else { (row - 1) * 256 }
+}
+
+/// The pixel at `i` and those after it.
+fn some_pixels(out: &Output, i: usize) -> String {
+    let mut text = String::new();
+    let mut k = i;
+    while k < i + 12 && k < 61440 {
+        text.push_str(&format!("{:03X} ", out.video.pixels[k]));
+        k += 1;
+    }
+    text
+}
+
+/// The first pixel from the row before `row` on that isn't the same, up to `end`.
+fn other_pixel(a: &Output, b: &Output, row: usize, end: usize) -> Option<usize> {
+    let mut i: usize = first_pixel(row);
+    while i < end {
+        if a.video.pixels[i] != b.video.pixels[i] {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find(path: &str, frames: u64, seed: u64, draw: bool, short: bool) -> Result<(), String> {
+    let mut blocks: u32 = 0;
     let mut a = load(path, seed)?;
     let mut b = load(path, seed)?;
     let mut out_a = Output::new();
@@ -93,12 +143,19 @@ fn find(path: &str, frames: u64, seed: u64, draw: bool) -> Result<(), String> {
         while b.counters.vblanks == before {
             let from = format!("{} cycles from line {} dot {}, {:?}, {:?}", b.counters.cycles, b.ppu.scanline, b.ppu.dot, b.cpu, b.ppu.spr);
             let start = b.counters.cycles;
+            let waits = quick.waiting();
+            // Blocks of all lengths, or what is wrong for a few dots only would not be seen.
+            blocks += 1;
+            quick.most = if short { 1 + (blocks.wrapping_mul(2654435761) >> 7) % 40 } else { 100_000 };
             quick::advance(&mut b, &mut quick, input, &mut out_b);
             while a.counters.cycles < b.counters.cycles {
                 a.cycle(input, &mut out_a);
             }
             let mut sa: Vec<u8> = Vec::new();
             let mut sb: Vec<u8> = Vec::new();
+            if draw {
+                copy_rows(&out_b, &mut out_c, b.ppu.scanline as usize);
+            }
             let caught_up = quick::settled(&b, &mut quick, &mut out_c);
             let done = match &caught_up {
                 Some(nes) => nes,
@@ -111,6 +168,20 @@ fn find(path: &str, frames: u64, seed: u64, draw: bool) -> Result<(), String> {
                 while sa[i] == sb[i] { i += 1; }
                 return Err(format!("frame {}: {} cycles after {}\nto line {} dot {}, byte {} ({:02X} and {:02X})\n{}",
                     f, b.counters.cycles - start, from, done.ppu.scanline, done.ppu.dot, i, sa[i], sb[i], parts(&a, done)));
+            }
+            if draw {
+                let row = b.ppu.scanline as usize;
+                let to = done.ppu.scanline as usize;
+                // A pixel may be drawn a few dots early, as long as it is right in the end.
+                let dot = done.ppu.dot as usize;
+                let here = if dot < 6 { 0 } else if dot > 262 { 256 } else { dot - 6 };
+                let end = if row > 239 && to < row { 0 } else if to < row || row > 239 { 61440 } else if to > row || to > 239 { (if to > 239 { 240 } else { to }) * 256 } else { row * 256 + here };
+                if let Some(i) = other_pixel(&out_a, &out_c, row, end) {
+                    say(&format!("before {}; after {}\n", waits, quick.waiting()));
+                    return Err(format!("frame {}: {} cycles after {}\nto line {} dot {}, pixel {},{} ({} and {})\n{}",
+                        f, b.counters.cycles - start, from, done.ppu.scanline, done.ppu.dot, i % 256, i / 256,
+                        some_pixels(&out_a, i), some_pixels(&out_c, i), parts(&a, done)));
+                }
             }
         }
         f += 1;
@@ -431,9 +502,13 @@ fn run() -> Result<(), String> {
     } else if args[1] == "compare-state" {
         compare(&args[2], frames, seed, false)
     } else if args[1] == "find" {
-        find(&args[2], frames, seed, true)
+        find(&args[2], frames, seed, true, false)
     } else if args[1] == "find-state" {
-        find(&args[2], frames, seed, false)
+        find(&args[2], frames, seed, false, false)
+    } else if args[1] == "find-short" {
+        find(&args[2], frames, seed, true, true)
+    } else if args[1] == "find-short-state" {
+        find(&args[2], frames, seed, false, true)
     } else if args[1] == "compare-sound" {
         compare_sound(&args[2], frames, seed)
     } else if args[1] == "alone" {

@@ -462,6 +462,7 @@ def main():
     parser.add_argument("--cases", default="", help="only these, as `83.0.1,115.0.0`")
     parser.add_argument("--frames", type=int, default=40)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--phases", type=int, default=1, help="power-on states of the clocks to go through, 48 at most")
     parser.add_argument("--race", default="compare-state")
     parser.add_argument("--chars", type=int, default=300, help="how much of the answers to show")
     parser.add_argument("--keep", default="", help="leave the last image here")
@@ -474,8 +475,11 @@ def main():
             shape = shapes(rng)
             wiring = rng.choice([0, 1, 1, 0, 8, 9]) if rng.random() < 0.5 else rng.randrange(2)
             Path(path).write_bytes(image(mapper, submapper, *shape, wiring, rng))
-            done = subprocess.run([args.exe, args.race, path, str(args.frames), str(args.seed)],
+            seed = args.seed + 100 * (round_ % args.phases)
+            done = subprocess.run([args.exe, args.race, path, str(args.frames), str(seed)],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if done.returncode < 0 and not args.keep:
+                print(f"{mapper}.{submapper}.{round_}: signal {-done.returncode}", flush=True)
             said = (done.stdout + done.stderr).decode(errors="replace").strip()
             if "power_on failed" in said or "bad rom" in said:
                 continue
