@@ -17,21 +17,47 @@ use crate::line;
 use crate::pages::Pages;
 use crate::tile;
 
+/// `n` dots, up to dot 256, on a board that doesn't follow the reads. Of those
+/// but the last four or more, up to where a fetch group starts, only [`skip`]
+/// is needed.
+pub fn piece(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, video: &mut Video, n: u32) {
+    let start = ppu.dot as u32;
+    let end = start + n;
+    let tail = (end - 1) & 7;
+    let whole = if tail >= 4 { end - tail } else { (end - tail).saturating_sub(8) };
+    let begun = clocks.dots;
+    if whole > start {
+        skip(ppu, cart, pages, clocks, whole - start);
+    }
+    let mut at = if whole > start { whole } else { start };
+    while at < end {
+        clocks.dots = begun + (at - start);
+        let left = end - at;
+        let rest = 8 - ((at - 1) & 7);
+        if left >= 8 && rest == 8 {
+            tile::visible(ppu, cart, pages, clocks, video, false);
+        } else {
+            tile::part(ppu, cart, pages, clocks, video, false, true, if left < rest { left } else { rest });
+        }
+        at = ppu.dot as u32;
+    }
+    clocks.dots = begun;
+}
+
 /// `groups` groups of eight dots, at least two, from dot 8k+1 on.
 pub fn columns(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, video: &mut Video, groups: u32) -> u32 {
     let first = groups - 1;
-    skip(ppu, cart, pages, clocks, first);
+    skip(ppu, cart, pages, clocks, first * 8);
     clocks.dots += first * 8;
     tile::visible(ppu, cart, pages, clocks, video, false);
     clocks.dots -= first * 8;
     groups * 8
 }
 
-/// `groups` groups but for the pixels' registers, which the next group must
-/// fill.
-fn skip(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, groups: u32) {
+/// The dots up to where a fetch group starts, `n` from here, but for the
+/// pixels' registers, which the next group must fill.
+fn skip(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, n: u32) {
     let dot = ppu.dot;
-    let n = groups * 8;
     if dot >= 2 {
         pixel::choose(ppu, dot - 2);
     }
@@ -42,7 +68,15 @@ fn skip(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, grou
     ppu.pixel.sprite = 0;
     move_sprites(ppu, n);
     evaluate(ppu, dot, n);
-    fetch(ppu, cart, pages, clocks, groups);
+    let begun = n & 7;
+    if begun != 0 {
+        tile::fetches(ppu, cart, pages, clocks, dot, begun as u16);
+        clocks.dots += begun;
+    }
+    if n >= 8 {
+        fetch(ppu, cart, pages, clocks, n / 8);
+    }
+    clocks.dots -= begun;
     ppu.dot = dot + n as u16;
 }
 
@@ -98,9 +132,9 @@ fn height(ctrl: u8) -> u32 {
     if ctrl & 0x20 != 0 { 16 } else { 8 }
 }
 
-/// The sprite evaluation of `n` dots from `dot` on, an odd one. The latches
-/// that the fetch unit takes in every group are left to the next one.
-fn evaluate(ppu: &mut Ppu, dot: u16, n: u32) {
+/// The sprite evaluation of `n` dots from `dot` on. The latches that the fetch
+/// unit takes in every group are left to the next one.
+pub fn evaluate(ppu: &mut Ppu, dot: u16, n: u32) {
     let mut at = dot;
     let end = dot + n as u16;
     if at <= 64 {
@@ -108,9 +142,14 @@ fn evaluate(ppu: &mut Ppu, dot: u16, n: u32) {
         clear(ppu, at, to);
         at = to;
     }
-    while at < end {
-        let pairs = (end - at) as u32 / 2;
-        let done = if ppu.sprite_overflow_pending || at == 65 || ppu.spr.eval_copy_step != 0 {
+    if at & 1 == 0 && at < end {
+        tile::evaluate(ppu, at);
+        at += 1;
+    }
+    while at + 1 < end {
+        // The last pair of the line also closes the evaluation.
+        let pairs = (if end < 255 { end } else { 255 }).saturating_sub(at) as u32 / 2;
+        let done = if pairs == 0 || ppu.sprite_overflow_pending || at == 65 || ppu.spr.eval_copy_step != 0 {
             0
         } else if ppu.spr.eval_end {
             if ppu.oam_addr & 3 != 0 { 0 } else { rest(ppu, pairs) }
@@ -131,6 +170,28 @@ fn evaluate(ppu: &mut Ppu, dot: u16, n: u32) {
         } else {
             at += done as u16 * 2;
         }
+    }
+    if at < end {
+        tile::evaluate(ppu, at);
+    }
+}
+
+/// The same with those latches, as the last group in it leaves them.
+pub fn evaluate_whole(ppu: &mut Ppu, dot: u16, n: u32) {
+    let end = dot + n as u16;
+    // Its second dot, if it has come.
+    let at = ((end - 1).wrapping_sub(2) & 0xFFF8).wrapping_add(2);
+    if at < dot || at >= end {
+        evaluate(ppu, dot, n);
+        return;
+    }
+    evaluate(ppu, dot, (at - dot) as u32);
+    let shown = ppu.spr.oam_read_latch;
+    let copying = ppu.spr.eval_copy_step != 0;
+    tile::evaluate(ppu, at);
+    sprites::latch_row(ppu, shown, copying);
+    if at + 1 < end {
+        evaluate(ppu, at + 1, (end - at - 1) as u32);
     }
 }
 
