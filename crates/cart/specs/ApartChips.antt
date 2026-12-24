@@ -1,0 +1,955 @@
+-- Writes to the MMC1, the MMC2 and MMC4 and the MMC3 that are none of the picture chip's business.
+--
+-- The program's writes move these chips' banks, their mirroring and the MMC3's interrupt. The picture
+-- chip's address moves the MMC1's line 12 (`ppu_a12`), the latches of the MMC2 and the MMC4 and the
+-- MMC3's counter. A write of which `…_write_apart` is true leaves the pattern banks and the mirroring
+-- as they are, and whatever the picture chip moves it moves the same after the write as before.
+-- `Apart.antt` has the same of whole cartridges.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/MMC1
+-- - https://www.nesdev.org/wiki/MMC2
+-- - https://www.nesdev.org/wiki/MMC3
+-- - https://www.nesdev.org/wiki/MMC4
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Addressing use last_bank, second_last_bank
+from Rattle.cart.specs.Boards use
+    mmc1_cpu_read_for, mmc1_cpu_write_board, mmc1_cpu_write_ram_for, mmc1_prg_ram_enabled_for,
+    mmc1_prg_ram_offset, mmc24_cpu_write_board, mmc24_ppu_read_latch, mmc3_chr_bank, mmc3_clock_irq,
+    mmc3_cpu_clock, mmc3_cpu_write_board, mmc3_irq_on_change, mmc3_is_mcacc, mmc3_is_mmc6, mmc3_ppu_addr,
+    mmc3_prg_bank, mmc3_reg, mmc3_restart_irq, mmc3_watch_pulse, mmc3_watch_rise
+from Rattle.cart.specs.Hush use Mmc3Hush
+from Rattle.cart.specs.Iterate use either, iterate_along, iterate_one, iterate_same
+from Rattle.cart.specs.ManyCounters use mmc3_clocks, mmc3_clocks_is
+from Rattle.cart.specs.Sides use clock_unheard, mmc3_unheard
+from Rattle.cart.types use board-mmc1-Mmc1 as Mmc1, board-mmc24-Mmc24 as Mmc24, board-mmc3-Mmc3 as Mmc3
+from RattleGenerated.Prelude use
+    Bool, List, None, bit_and, bit_or, bit_xor, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌,
+    ◌≡◌, ◌||◌
+from native.List use get_elem?, get_or, get_or-set-ne, set, set-get_or
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Whether two lines are at the same level.
+abbrev pub same_level : Bool → Bool → Bool
+same_level a b = cond a b (not b)
+
+pub level_is : (a b : Bool) → same_level a b ≡ true → a ≡ b
+level_is true b h = sym h
+level_is false true h = h
+level_is false false h = refl
+
+-- ============================================================================
+-- The MMC1
+-- ============================================================================
+
+-- Whether the program finds the same at an address whichever half of the pattern tables the picture
+-- chip is at: on SNROM the bank there can switch cartridge RAM off.
+-- https://www.nesdev.org/wiki/MMC1#SNROM
+abbrev pub mmc1_deaf : Mmc1 → (addr : ℕ) → Bool
+mmc1_deaf b addr =
+    leb 32768 addr
+        || ltb addr 24576
+        || eqb (bit_and b.control 16) 0
+        || eqb (bit_and b.chr_bank0 16) (bit_and b.chr_bank1 16)
+
+abbrev pub mmc1_write_apart : Mmc1 → (addr byte : ℕ) → Bool
+mmc1_write_apart b addr byte =
+    let after = mmc1_cpu_write_board b addr byte in
+    eqb (bit_and after.control 16) (bit_and b.control 16)
+        && eqb (bit_and after.control 3) (bit_and b.control 3)
+        && eqb after.chr_bank0 b.chr_bank0
+        && eqb after.chr_bank1 b.chr_bank1
+        && mmc1_deaf b addr
+
+-- Whether the program's pages stay too.
+abbrev pub mmc1_write_keeps : Mmc1 → (addr byte : ℕ) → Bool
+mmc1_write_keeps b addr byte =
+    let after = mmc1_cpu_write_board b addr byte in
+    eqb after.control b.control
+        && eqb after.prg_bank b.prg_bank
+        && eqb after.chr_bank0 b.chr_bank0
+        && eqb after.chr_bank1 b.chr_bank1
+
+five_same : (x x1 y y1 p p1 q q1 : ℕ) (deaf : Bool)
+    → (eqb x x1 && eqb y y1 && eqb p p1 && eqb q q1 && deaf) ≡ true
+    → (x ≡ x1) × (y ≡ y1) × (p ≡ p1) × (q ≡ q1) × (deaf ≡ true)
+five_same x x1 y y1 p p1 q q1 deaf h =
+    (grind only (h), grind only (h), grind only (h), grind only (h), grind only (h))
+
+four_same : (x x1 y y1 p p1 q q1 : ℕ)
+    → (eqb x x1 && eqb y y1 && eqb p p1 && eqb q q1) ≡ true
+    → (x ≡ x1) × (y ≡ y1) × (p ≡ p1) × (q ≡ q1)
+four_same x x1 y y1 p p1 q q1 h = (grind only (h), grind only (h), grind only (h), grind only (h))
+
+-- What the picture chip sees of the registers is as before.
+pub mmc1_same : (b : Mmc1) (addr byte : ℕ) → mmc1_write_apart b addr byte ≡ true
+    → let after = mmc1_cpu_write_board b addr byte in
+      (bit_and after.control 16 ≡ bit_and b.control 16)
+      × (bit_and after.control 3 ≡ bit_and b.control 3)
+      × (after.chr_bank0 ≡ b.chr_bank0)
+      × (after.chr_bank1 ≡ b.chr_bank1)
+      × (mmc1_deaf b addr ≡ true)
+mmc1_same b addr byte h =
+    let after : Mmc1 = mmc1_cpu_write_board b addr byte in
+    five_same (bit_and after.control 16) (bit_and b.control 16) (bit_and after.control 3) (bit_and b.control 3)
+        after.chr_bank0 b.chr_bank0 after.chr_bank1 b.chr_bank1 (mmc1_deaf b addr) h
+
+pub mmc1_same_pages : (b : Mmc1) (addr byte : ℕ) → mmc1_write_keeps b addr byte ≡ true
+    → let after = mmc1_cpu_write_board b addr byte in
+      (after.control ≡ b.control)
+      × (after.prg_bank ≡ b.prg_bank)
+      × (after.chr_bank0 ≡ b.chr_bank0)
+      × (after.chr_bank1 ≡ b.chr_bank1)
+mmc1_same_pages b addr byte h =
+    let after : Mmc1 = mmc1_cpu_write_board b addr byte in
+    four_same after.control b.control after.prg_bank b.prg_bank after.chr_bank0 b.chr_bank0
+        after.chr_bank1 b.chr_bank1 h
+
+-- `mmc1_cpu_write_board` with its tests given.
+abbrev mmc1_put : (high reset late fifth r0 r1 r2 : Bool) → (next val : ℕ) → Mmc1 → Mmc1
+mmc1_put high reset late fifth r0 r1 r2 next val b =
+    let cooled : Mmc1 = record b { write_cooldown = 2 } in
+    cond high
+        (cond reset
+            (record cooled { shift = 0; count = 0; control = bit_or b.control 12 })
+            (cond late
+                cooled
+                (cond fifth
+                    (let cleared : Mmc1 = record cooled { shift = 0; count = 0 } in
+                     cond r0 (record cleared { control = val })
+                         (cond r1 (record cleared { chr_bank0 = val })
+                             (cond r2 (record cleared { chr_bank1 = val })
+                                 (record cleared { prg_bank = val }))))
+                    (record cooled { shift = next; count = b.count + 1 }))))
+        cooled
+
+put_beside : (high reset late fifth r0 r1 r2 x : Bool) (next val : ℕ) (b : Mmc1)
+    → mmc1_put high reset late fifth r0 r1 r2 next val (record b { ppu_a12 = x })
+        ≡ record (mmc1_put high reset late fifth r0 r1 r2 next val b) { ppu_a12 = x }
+put_beside false _ _ _ _ _ _ x next val b = refl
+put_beside true true _ _ _ _ _ x next val b = refl
+put_beside true false true _ _ _ _ x next val b = refl
+put_beside true false false true true _ _ x next val b = refl
+put_beside true false false true false true _ x next val b = refl
+put_beside true false false true false false true x next val b = refl
+put_beside true false false true false false false x next val b = refl
+put_beside true false false false _ _ _ x next val b = refl
+
+put_cools : (high reset late fifth r0 r1 r2 : Bool) (next val : ℕ) (b : Mmc1)
+    → (mmc1_put high reset late fifth r0 r1 r2 next val b).write_cooldown ≡ 2
+put_cools false _ _ _ _ _ _ next val b = refl
+put_cools true true _ _ _ _ _ next val b = refl
+put_cools true false true _ _ _ _ next val b = refl
+put_cools true false false true true _ _ next val b = refl
+put_cools true false false true false true _ next val b = refl
+put_cools true false false true false false true next val b = refl
+put_cools true false false true false false false next val b = refl
+put_cools true false false false _ _ _ next val b = refl
+
+pub mmc1_cools : (b : Mmc1) (addr byte : ℕ) → (mmc1_cpu_write_board b addr byte).write_cooldown ≡ 2
+mmc1_cools b addr byte =
+    let reg : ℕ = bit_and (addr / 8192) 3 in
+    let next : ℕ = bit_or (b.shift / 2) ((bit_and byte 1) * 16) in
+    put_cools (leb 32768 addr) (not (eqb (bit_and byte 128) 0)) (ltb 0 b.write_cooldown) (eqb b.count 4)
+        (eqb reg 0) (eqb reg 1) (eqb reg 2) next (bit_and next 31) b
+
+-- A write and what the picture chip's address does to the board can change places.
+pub mmc1_beside : (b : Mmc1) (x : Bool) (addr byte : ℕ)
+    → mmc1_cpu_write_board (record b { ppu_a12 = x }) addr byte
+        ≡ record (mmc1_cpu_write_board b addr byte) { ppu_a12 = x }
+mmc1_beside b x addr byte =
+    let reg : ℕ = bit_and (addr / 8192) 3 in
+    let next : ℕ = bit_or (b.shift / 2) ((bit_and byte 1) * 16) in
+    put_beside (leb 32768 addr) (not (eqb (bit_and byte 128) 0)) (ltb 0 b.write_cooldown) (eqb b.count 4)
+        (eqb reg 0) (eqb reg 1) (eqb reg 2) x next (bit_and next 31) b
+
+pub mmc1_test_blind : (b : Mmc1) (addr byte : ℕ)
+    → mmc1_write_apart (record b { ppu_a12 = false }) addr byte ≡ mmc1_write_apart b addr byte
+mmc1_test_blind b addr byte =
+    ap (λ (after : Mmc1).
+        eqb (bit_and after.control 16) (bit_and b.control 16)
+            && eqb (bit_and after.control 3) (bit_and b.control 3)
+            && eqb after.chr_bank0 b.chr_bank0
+            && eqb after.chr_bank1 b.chr_bank1
+            && mmc1_deaf b addr)
+        (mmc1_beside b false addr byte)
+
+-- Bit 4 of the bank that the picture chip is at, if both banks have the same.
+half_is : (whole x : Bool) (p q : ℕ) → (whole || eqb (bit_and p 16) (bit_and q 16)) ≡ true
+    → bit_and (cond (whole || not x) p q) 16 ≡ bit_and p 16
+half_is true x p q h = refl
+half_is false true p q h =
+    let same : bit_and p 16 ≡ bit_and q 16 = grind only (h) in
+    sym same
+half_is false false p q h = refl
+
+open_same : (b : Mmc1) (x snrom mmc1a : Bool)
+    → (eqb (bit_and b.control 16) 0 || eqb (bit_and b.chr_bank0 16) (bit_and b.chr_bank1 16)) ≡ true
+    → mmc1_prg_ram_enabled_for (record b { ppu_a12 = x }) snrom mmc1a ≡ mmc1_prg_ram_enabled_for b snrom mmc1a
+open_same b x snrom mmc1a h =
+    let whole : Bool = eqb (bit_and b.control 16) 0 in
+    let low : (t : Bool) → bit_and (cond (whole || not t) b.chr_bank0 b.chr_bank1) 16 ≡ bit_and b.chr_bank0 16 =
+        λ t. half_is whole t b.chr_bank0 b.chr_bank1 h in
+    ap (λ (bit : ℕ). (mmc1a || eqb (bit_and b.prg_bank 16) 0) && not (snrom && not (eqb bit 0)))
+        (low x ∙ sym (low b.ppu_a12))
+
+-- At $6000-$7FFF it is the banks that `mmc1_deaf` asks about.
+banks_agree : (high low whole same : Bool) → (high || low || whole || same) ≡ true
+    → high ≡ false → low ≡ false → (whole || same) ≡ true
+banks_agree high low whole same h hh hl = grind only (h, hh, hl)
+
+pub mmc1_ram_same : (b : Mmc1) (x : Bool) (ram : List ℕ) (large snrom mmc1a : Bool) (addr byte : ℕ)
+    → mmc1_deaf b addr ≡ true
+    → mmc1_cpu_write_ram_for (record b { ppu_a12 = x }) ram large snrom mmc1a addr byte
+        ≡ mmc1_cpu_write_ram_for b ram large snrom mmc1a addr byte
+mmc1_ram_same b x ram large snrom mmc1a addr byte h =
+    elim (either (leb 32768 addr)) [
+        inl high ↦
+            let work : leb 24576 addr ≡ true = grind (high) in
+            let past : ltb addr 32768 ≡ false = grind (high) in
+            rw (work, past) refl
+        | inr under ↦
+            elim (either (leb 24576 addr)) [
+                inr low ↦ rw (low) refl
+                | inl work ↦
+                    let above : ltb addr 24576 ≡ false = grind (work) in
+                    let half = banks_agree (leb 32768 addr) (ltb addr 24576) (eqb (bit_and b.control 16) 0)
+                        (eqb (bit_and b.chr_bank0 16) (bit_and b.chr_bank1 16)) h under above in
+                    λ i. cond (leb 24576 addr && ltb addr 32768 && open_same b x snrom mmc1a half i
+                            && not (eqb (length ram) 0))
+                        (set ram (mmc1_prg_ram_offset b (length ram) large addr) byte)
+                        ram
+            ]
+    ]
+
+pub mmc1_read_same : (b : Mmc1) (x : Bool) (prg ram : List ℕ) (large snrom mmc1a : Bool) (addr : ℕ)
+    → mmc1_deaf b addr ≡ true
+    → mmc1_cpu_read_for (record b { ppu_a12 = x }) prg ram large snrom mmc1a addr
+        ≡ mmc1_cpu_read_for b prg ram large snrom mmc1a addr
+mmc1_read_same b x prg ram large snrom mmc1a addr h =
+    elim (either (leb 32768 addr)) [
+        inl high ↦ rw (high) refl
+        | inr under ↦
+            elim (either (leb 24576 addr)) [
+                inr low ↦ rw (under, low) refl
+                | inl work ↦
+                    let above : ltb addr 24576 ≡ false = grind (work) in
+                    let half = banks_agree (leb 32768 addr) (ltb addr 24576) (eqb (bit_and b.control 16) 0)
+                        (eqb (bit_and b.chr_bank0 16) (bit_and b.chr_bank1 16)) h under above in
+                    rw (under, work)
+                        (λ i. cond (open_same b x snrom mmc1a half i)
+                            (cond (eqb (length ram) 0)
+                                None
+                                (get_elem? ram (mmc1_prg_ram_offset b (length ram) large addr)))
+                            None)
+            ]
+    ]
+
+-- ============================================================================
+-- The MMC2 and the MMC4
+-- ============================================================================
+
+abbrev pub mmc24_write_apart : Mmc24 → (addr byte : ℕ) → Bool
+mmc24_write_apart b addr byte =
+    let after = mmc24_cpu_write_board b addr byte in
+    eqb after.chr0_fd b.chr0_fd
+        && eqb after.chr0_fe b.chr0_fe
+        && eqb after.chr1_fd b.chr1_fd
+        && eqb after.chr1_fe b.chr1_fe
+        && same_level after.mirror_horizontal b.mirror_horizontal
+
+-- `mmc24_cpu_write_board` with its tests given.
+abbrev mmc24_put : (high t0 t1 t2 t3 t4 : Bool) → (byte : ℕ) → Mmc24 → Mmc24
+mmc24_put high t0 t1 t2 t3 t4 byte b =
+    cond high
+        (cond t0
+            (record b { prg_bank = bit_and byte 15 })
+            (cond t1
+                (record b { chr0_fd = bit_and byte 31 })
+                (cond t2
+                    (record b { chr0_fe = bit_and byte 31 })
+                    (cond t3
+                        (record b { chr1_fd = bit_and byte 31 })
+                        (cond t4
+                            (record b { chr1_fe = bit_and byte 31 })
+                            (record b { mirror_horizontal = not (eqb (bit_and byte 1) 0) }))))))
+        b
+
+put_latch : (high t0 t1 t2 t3 t4 : Bool) (byte a : ℕ) (b : Mmc24)
+    → mmc24_ppu_read_latch (mmc24_put high t0 t1 t2 t3 t4 byte b) a
+        ≡ mmc24_put high t0 t1 t2 t3 t4 byte (mmc24_ppu_read_latch b a)
+put_latch false _ _ _ _ _ byte a b = refl
+put_latch true true _ _ _ _ byte a b = refl
+put_latch true false true _ _ _ byte a b = refl
+put_latch true false false true _ _ byte a b = refl
+put_latch true false false false true _ byte a b = refl
+put_latch true false false false false true byte a b = refl
+put_latch true false false false false false byte a b = refl
+
+put_unlatched : (high t0 t1 t2 t3 t4 : Bool) (byte : ℕ) (b : Mmc24)
+    → mmc24_put high t0 t1 t2 t3 t4 byte (record b { latch0_fe = false; latch1_fe = false })
+        ≡ record (mmc24_put high t0 t1 t2 t3 t4 byte b) { latch0_fe = false; latch1_fe = false }
+put_unlatched false _ _ _ _ _ byte b = refl
+put_unlatched true true _ _ _ _ byte b = refl
+put_unlatched true false true _ _ _ byte b = refl
+put_unlatched true false false true _ _ byte b = refl
+put_unlatched true false false false true _ byte b = refl
+put_unlatched true false false false false true byte b = refl
+put_unlatched true false false false false false byte b = refl
+
+put_latches : (high t0 t1 t2 t3 t4 : Bool) (byte : ℕ) (b : Mmc24)
+    → ((mmc24_put high t0 t1 t2 t3 t4 byte b).latch0_fe ≡ b.latch0_fe)
+      × ((mmc24_put high t0 t1 t2 t3 t4 byte b).latch1_fe ≡ b.latch1_fe)
+put_latches false _ _ _ _ _ byte b = (refl, refl)
+put_latches true true _ _ _ _ byte b = (refl, refl)
+put_latches true false true _ _ _ byte b = (refl, refl)
+put_latches true false false true _ _ byte b = (refl, refl)
+put_latches true false false false true _ byte b = (refl, refl)
+put_latches true false false false false true byte b = (refl, refl)
+put_latches true false false false false false byte b = (refl, refl)
+
+-- A write and what a read of the picture chip's does to the latches can change places.
+pub mmc24_beside : (b : Mmc24) (a addr byte : ℕ)
+    → mmc24_ppu_read_latch (mmc24_cpu_write_board b addr byte) a
+        ≡ mmc24_cpu_write_board (mmc24_ppu_read_latch b a) addr byte
+mmc24_beside b a addr byte =
+    put_latch (leb 40960 addr) (ltb addr 45056) (ltb addr 49152) (ltb addr 53248) (ltb addr 57344) (ltb addr 61440)
+        byte a b
+
+pub mmc24_unlatched : (b : Mmc24) (addr byte : ℕ)
+    → mmc24_cpu_write_board (record b { latch0_fe = false; latch1_fe = false }) addr byte
+        ≡ record (mmc24_cpu_write_board b addr byte) { latch0_fe = false; latch1_fe = false }
+mmc24_unlatched b addr byte =
+    put_unlatched (leb 40960 addr) (ltb addr 45056) (ltb addr 49152) (ltb addr 53248) (ltb addr 57344)
+        (ltb addr 61440) byte b
+
+pub mmc24_test_blind : (b : Mmc24) (addr byte : ℕ)
+    → mmc24_write_apart (record b { latch0_fe = false; latch1_fe = false }) addr byte
+        ≡ mmc24_write_apart b addr byte
+mmc24_test_blind b addr byte =
+    ap (λ (after : Mmc24).
+        eqb after.chr0_fd b.chr0_fd
+            && eqb after.chr0_fe b.chr0_fe
+            && eqb after.chr1_fd b.chr1_fd
+            && eqb after.chr1_fe b.chr1_fe
+            && same_level after.mirror_horizontal b.mirror_horizontal)
+        (mmc24_unlatched b addr byte)
+
+-- The banks, the mirroring and the latches are as before.
+pub mmc24_same : (b : Mmc24) (addr byte : ℕ) → mmc24_write_apart b addr byte ≡ true
+    → let after = mmc24_cpu_write_board b addr byte in
+      (after.chr0_fd ≡ b.chr0_fd)
+      × (after.chr0_fe ≡ b.chr0_fe)
+      × (after.chr1_fd ≡ b.chr1_fd)
+      × (after.chr1_fe ≡ b.chr1_fe)
+      × (after.mirror_horizontal ≡ b.mirror_horizontal)
+      × (after.latch0_fe ≡ b.latch0_fe)
+      × (after.latch1_fe ≡ b.latch1_fe)
+mmc24_same b addr byte h =
+    let after : Mmc24 = mmc24_cpu_write_board b addr byte in
+    let same = five_same after.chr0_fd b.chr0_fd after.chr0_fe b.chr0_fe after.chr1_fd b.chr1_fd
+        after.chr1_fe b.chr1_fe (same_level after.mirror_horizontal b.mirror_horizontal) h in
+    let latches = put_latches (leb 40960 addr) (ltb addr 45056) (ltb addr 49152) (ltb addr 53248)
+        (ltb addr 57344) (ltb addr 61440) byte b in
+    ( same.0
+    , same.1
+    , same.2
+    , same.3
+    , level_is after.mirror_horizontal b.mirror_horizontal same.4
+    , latches.0
+    , latches.1
+    )
+
+-- ============================================================================
+-- The MMC3: which writes
+-- ============================================================================
+
+-- $C001 asks for the counter's latch at the next clock, and another latch or an interrupt that is
+-- switched on is something that the counter goes on with. The same latch again is nothing.
+-- https://www.nesdev.org/wiki/MMC3#Registers
+abbrev pub mmc3_write_apart : Mmc3 → (addr byte : ℕ) → Bool
+mmc3_write_apart b addr byte =
+    let reg = bit_and addr 57345 in
+    let index = bit_and b.bank_select 7 in
+    cond (leb 32768 addr)
+        (cond (eqb reg 32768) (eqb (bit_and byte 128) (bit_and b.bank_select 128))
+        (cond (eqb reg 32769)
+            (leb 6 index || eqb (mmc3_reg b index) (cond (ltb index 2) (bit_and byte 254) byte))
+        (cond (eqb reg 40960) (same_level (not (eqb (bit_and byte 1) 0)) b.mirror_horizontal)
+        (cond (eqb reg 40961) true
+        (cond (eqb reg 49152) (eqb byte b.irq_latch)
+        (cond (eqb reg 49153) false
+        (cond (eqb reg 57344) true
+            b.irq_enabled)))))))
+        true
+
+-- Whether the program's pages stay too.
+abbrev pub mmc3_write_keeps : Mmc3 → (addr byte : ℕ) → Bool
+mmc3_write_keeps b addr byte =
+    let reg = bit_and addr 57345 in
+    cond (leb 32768 addr)
+        (cond (eqb reg 32768) (eqb (bit_and byte 64) (bit_and b.bank_select 64))
+        (cond (eqb reg 32769) (ltb (bit_and b.bank_select 7) 6)
+        (cond (eqb reg 40961) false
+            true)))
+        true
+
+-- Whether the write is the one that shuts the interrupt off, $E000.
+abbrev pub mmc3_shuts : (addr : ℕ) → Bool
+mmc3_shuts addr =
+    let reg = bit_and addr 57345 in
+    cond (leb 32768 addr)
+        (cond (eqb reg 32768) false
+        (cond (eqb reg 32769) false
+        (cond (eqb reg 40960) false
+        (cond (eqb reg 40961) false
+        (cond (eqb reg 49152) false
+        (cond (eqb reg 49153) false
+            (eqb reg 57344)))))))
+        false
+
+-- The same with the tests of the address given.
+abbrev mmc3_test : (high q0 q1 q2 q3 q4 q5 q6 : Bool) → (byte : ℕ) → Mmc3 → Bool
+mmc3_test high q0 q1 q2 q3 q4 q5 q6 byte b =
+    let index : ℕ = bit_and b.bank_select 7 in
+    cond high
+        (cond q0 (eqb (bit_and byte 128) (bit_and b.bank_select 128))
+        (cond q1 (leb 6 index || eqb (mmc3_reg b index) (cond (ltb index 2) (bit_and byte 254) byte))
+        (cond q2 (same_level (not (eqb (bit_and byte 1) 0)) b.mirror_horizontal)
+        (cond q3 true
+        (cond q4 (eqb byte b.irq_latch)
+        (cond q5 false
+        (cond q6 true
+            b.irq_enabled)))))))
+        true
+
+abbrev mmc3_put : (high q0 q1 q2 q3 q4 q5 q6 : Bool) → (byte : ℕ) → Mmc3 → Mmc3
+mmc3_put high q0 q1 q2 q3 q4 q5 q6 byte b =
+    cond high
+        (cond q0
+            (cond (mmc3_is_mmc6 b)
+                (cond (not (eqb (bit_and byte 32) 0))
+                    (record b { bank_select = byte; prg_ram_enable = true })
+                    (record b { bank_select = byte; prg_ram_enable = false; mmc6_ram_protect = 0 }))
+                (record b { bank_select = byte }))
+        (cond q1
+            (let index : ℕ = bit_and b.bank_select 7 in
+             let val : ℕ = cond (ltb index 2) (bit_and byte 254) (cond (leb 6 index) (bit_and byte 63) byte) in
+             record b { regs = set b.regs index val })
+        (cond q2
+            (record b { mirror_horizontal = not (eqb (bit_and byte 1) 0) })
+        (cond q3
+            (cond (mmc3_is_mmc6 b)
+                (cond b.prg_ram_enable
+                    (record b { mmc6_ram_protect = byte / 16 })
+                    b)
+                (record b {
+                    prg_ram_enable = not (eqb (bit_and byte 128) 0);
+                    prg_ram_write_protect = not (eqb (bit_and byte 64) 0);
+                }))
+        (cond q4
+            (record b { irq_latch = byte })
+        (cond q5
+            (mmc3_restart_irq b)
+        (cond q6
+            (record b { irq_enabled = false; irq_pending = false })
+            (record b { irq_enabled = true }))))))))
+        b
+
+-- What a write to each of these registers makes of a board, as one record.
+abbrev wrote_select : (byte : ℕ) → Mmc3 → Mmc3
+wrote_select byte b =
+    let wakes : Bool = not (eqb (bit_and byte 32) 0) in
+    record b {
+        bank_select = byte;
+        prg_ram_enable = cond (mmc3_is_mmc6 b) wakes b.prg_ram_enable;
+        mmc6_ram_protect = cond (mmc3_is_mmc6 b) (cond wakes b.mmc6_ram_protect 0) b.mmc6_ram_protect;
+    }
+
+abbrev wrote_bank : (byte : ℕ) → Mmc3 → Mmc3
+wrote_bank byte b =
+    let index : ℕ = bit_and b.bank_select 7 in
+    let val : ℕ = cond (ltb index 2) (bit_and byte 254) (cond (leb 6 index) (bit_and byte 63) byte) in
+    record b { regs = set b.regs index val }
+
+abbrev wrote_mirror : (byte : ℕ) → Mmc3 → Mmc3
+wrote_mirror byte b = record b { mirror_horizontal = not (eqb (bit_and byte 1) 0) }
+
+abbrev wrote_protect : (byte : ℕ) → Mmc3 → Mmc3
+wrote_protect byte b = record b {
+    prg_ram_enable = cond (mmc3_is_mmc6 b) b.prg_ram_enable (not (eqb (bit_and byte 128) 0));
+    prg_ram_write_protect = cond (mmc3_is_mmc6 b) b.prg_ram_write_protect (not (eqb (bit_and byte 64) 0));
+    mmc6_ram_protect =
+        cond (mmc3_is_mmc6 b) (cond b.prg_ram_enable (byte / 16) b.mmc6_ram_protect) b.mmc6_ram_protect;
+}
+
+abbrev wrote_shut : Mmc3 → Mmc3
+wrote_shut b = record b { irq_enabled = false; irq_pending = false }
+
+select_is : (six wakes : Bool) (byte : ℕ) (b : Mmc3)
+    → cond six
+        (cond wakes
+            (record b { bank_select = byte; prg_ram_enable = true })
+            (record b { bank_select = byte; prg_ram_enable = false; mmc6_ram_protect = 0 }))
+        (record b { bank_select = byte })
+      ≡ record b {
+          bank_select = byte;
+          prg_ram_enable = cond six wakes b.prg_ram_enable;
+          mmc6_ram_protect = cond six (cond wakes b.mmc6_ram_protect 0) b.mmc6_ram_protect;
+      }
+select_is true true byte b = refl
+select_is true false byte b = refl
+select_is false _ byte b = refl
+
+locked : (on : Bool) (high : ℕ) (b : Mmc3)
+    → cond on (record b { mmc6_ram_protect = high }) b
+        ≡ record b { mmc6_ram_protect = cond on high b.mmc6_ram_protect }
+locked true high b = refl
+locked false high b = refl
+
+protect_is : (six up lock : Bool) (high : ℕ) (b : Mmc3)
+    → cond six
+        (cond b.prg_ram_enable (record b { mmc6_ram_protect = high }) b)
+        (record b { prg_ram_enable = up; prg_ram_write_protect = lock })
+      ≡ record b {
+          prg_ram_enable = cond six b.prg_ram_enable up;
+          prg_ram_write_protect = cond six b.prg_ram_write_protect lock;
+          mmc6_ram_protect = cond six (cond b.prg_ram_enable high b.mmc6_ram_protect) b.mmc6_ram_protect;
+      }
+protect_is true up lock high b = locked b.prg_ram_enable high b
+protect_is false up lock high b = refl
+
+selected : (byte : ℕ) (b : Mmc3)
+    → mmc3_put true true false false false false false false byte b ≡ wrote_select byte b
+selected byte b = select_is (mmc3_is_mmc6 b) (not (eqb (bit_and byte 32) 0)) byte b
+
+protected : (byte : ℕ) (b : Mmc3)
+    → mmc3_put true false false false true false false false byte b ≡ wrote_protect byte b
+protected byte b =
+    protect_is (mmc3_is_mmc6 b) (not (eqb (bit_and byte 128) 0)) (not (eqb (bit_and byte 64) 0)) (byte / 16) b
+
+-- ============================================================================
+-- The MMC3: what the picture chip does meanwhile
+-- ============================================================================
+
+-- `s` changes nothing that the chip looks at when it hears an address or is clocked: what that does
+-- to the board can come before or after it.
+abbrev pub Past : (Mmc3 → Mmc3) → Type 0
+Past s =
+    ((x : Mmc3) → mmc3_clock_irq (s x) ≡ s (mmc3_clock_irq x))
+    × ((x : Mmc3) (low : ℕ) → record (s x) { a12_low_cycles = low } ≡ s (record x { a12_low_cycles = low }))
+    × ((x : Mmc3) (line : Bool) → record (s x) { a12_last = line } ≡ s (record x { a12_last = line }))
+    × ((x : Mmc3) → (mmc3_is_mcacc (s x) ≡ mmc3_is_mcacc x)
+        × ((s x).a12_last ≡ x.a12_last)
+        × ((s x).a12_low_cycles ≡ x.a12_low_cycles))
+
+past_select : (byte : ℕ) → Past (wrote_select byte)
+unfolding mmc3_clock_irq
+past_select byte = (λ x. refl, λ x low. refl, λ x line. refl, λ x. (refl, refl, refl))
+
+past_bank : (byte : ℕ) → Past (wrote_bank byte)
+unfolding mmc3_clock_irq
+past_bank byte = (λ x. refl, λ x low. refl, λ x line. refl, λ x. (refl, refl, refl))
+
+past_mirror : (byte : ℕ) → Past (wrote_mirror byte)
+unfolding mmc3_clock_irq
+past_mirror byte = (λ x. refl, λ x low. refl, λ x line. refl, λ x. (refl, refl, refl))
+
+past_protect : (byte : ℕ) → Past (wrote_protect byte)
+unfolding mmc3_clock_irq
+past_protect byte = (λ x. refl, λ x low. refl, λ x line. refl, λ x. (refl, refl, refl))
+
+never : (fire : Bool) → cond (fire && false) true false ≡ false
+never true = refl
+never false = refl
+
+-- An interrupt that is shut off isn't raised, so it doesn't matter when it was shut off.
+shut_clock : (x : Mmc3) → mmc3_clock_irq (wrote_shut x) ≡ wrote_shut (mmc3_clock_irq x)
+unfolding mmc3_clock_irq
+shut_clock x =
+    let zero : Bool = eqb x.irq_counter 0 in
+    let next : ℕ = cond (zero || x.irq_reload) x.irq_latch ((x.irq_counter + 255) % 256) in
+    let fire : Bool = eqb next 0 && (not (mmc3_irq_on_change x) || not zero || x.irq_reload) in
+    λ i. record (mmc3_clock_irq x) { irq_enabled = false; irq_pending = never fire i }
+
+past_shut : Past wrote_shut
+past_shut = (shut_clock, λ x low. refl, λ x line. refl, λ x. (refl, refl, refl))
+
+-- The two ways of watching the line, with their tests given.
+abbrev risen : (counts a12 : Bool) → Mmc3 → Mmc3
+risen counts a12 x =
+    let clocked : Mmc3 = cond counts (mmc3_clock_irq x) x in
+    cond a12 (record clocked { a12_low_cycles = 0 }) clocked
+
+abbrev pulsed : (ends counts : Bool) → Mmc3 → Mmc3
+pulsed ends counts x =
+    cond ends
+        (let clocked : Mmc3 = cond counts (mmc3_clock_irq x) x in
+         record clocked { a12_low_cycles = bit_and (clocked.a12_low_cycles + 1) 7 })
+        x
+
+risen_past : (s : Mmc3 → Mmc3) → Past s → (counts a12 : Bool) (x : Mmc3)
+    → risen counts a12 (s x) ≡ s (risen counts a12 x)
+risen_past s h true true x =
+    ap (λ (y : Mmc3). record y { a12_low_cycles = 0 }) (h.0 x) ∙ h.1 (mmc3_clock_irq x) 0
+risen_past s h true false x = h.0 x
+risen_past s h false true x = h.1 x 0
+risen_past s h false false x = refl
+
+-- One more low cycle, or one more pulse.
+next_past : (s : Mmc3 → Mmc3) → Past s → (f : ℕ → ℕ) (x : Mmc3)
+    → record (s x) { a12_low_cycles = f (s x).a12_low_cycles }
+        ≡ s (record x { a12_low_cycles = f x.a12_low_cycles })
+next_past s h f x =
+    ap (λ (low : ℕ). record (s x) { a12_low_cycles = f low }) (h.3 x).2 ∙ h.1 x (f x.a12_low_cycles)
+
+pulsed_past : (s : Mmc3 → Mmc3) → Past s → (ends counts : Bool) (x : Mmc3)
+    → pulsed ends counts (s x) ≡ s (pulsed ends counts x)
+pulsed_past s h true true x =
+    ap (λ (y : Mmc3). record y { a12_low_cycles = bit_and (y.a12_low_cycles + 1) 7 }) (h.0 x)
+    ∙ next_past s h (λ (low : ℕ). bit_and (low + 1) 7) (mmc3_clock_irq x)
+pulsed_past s h true false x = next_past s h (λ (low : ℕ). bit_and (low + 1) 7) x
+pulsed_past s h false _ x = refl
+
+either_past : (s : Mmc3 → Mmc3) (t : Bool) (x y : Mmc3) → cond t (s x) (s y) ≡ s (cond t x y)
+either_past s true x y = refl
+either_past s false x y = refl
+
+pub addr_past : (s : Mmc3 → Mmc3) → Past s → (a : ℕ) (x : Mmc3)
+    → mmc3_ppu_addr (s x) a ≡ s (mmc3_ppu_addr x a)
+unfolding mmc3_ppu_addr mmc3_watch_rise mmc3_watch_pulse
+addr_past s h a x =
+    let a12 : Bool = not (eqb (bit_and a 4096) 0) in
+    let tests = h.3 x in
+    let rises : Bool → ℕ → Bool = λ (last : Bool) (low : ℕ). a12 && not last && leb 3 low in
+    let rise : mmc3_watch_rise (s x) a12 ≡ s (mmc3_watch_rise x a12) =
+        (λ i. risen (rises (tests.1 i) (tests.2 i)) a12 (s x))
+        ∙ risen_past s h (rises x.a12_last x.a12_low_cycles) a12 x in
+    let pulse : mmc3_watch_pulse (s x) a12 ≡ s (mmc3_watch_pulse x a12) =
+        (λ i. pulsed (tests.1 i && not a12) (eqb (tests.2 i) 0) (s x))
+        ∙ pulsed_past s h (x.a12_last && not a12) (eqb x.a12_low_cycles 0) x in
+    let watched : Mmc3 = cond (mmc3_is_mcacc x) (mmc3_watch_pulse x a12) (mmc3_watch_rise x a12) in
+    (λ i. record (cond (tests.0 i) (pulse i) (rise i)) { a12_last = a12 })
+    ∙ ap (λ (y : Mmc3). record y { a12_last = a12 })
+        (either_past s (mmc3_is_mcacc x) (mmc3_watch_pulse x a12) (mmc3_watch_rise x a12))
+    ∙ h.2 watched a12
+
+counted_past : (s : Mmc3 → Mmc3) → Past s → (t : Bool) (x : Mmc3)
+    → cond t (record (s x) { a12_low_cycles = (s x).a12_low_cycles + 1 }) (s x)
+        ≡ s (cond t (record x { a12_low_cycles = x.a12_low_cycles + 1 }) x)
+counted_past s h true x = next_past s h (λ (low : ℕ). low + 1) x
+counted_past s h false x = refl
+
+clock_past : (s : Mmc3 → Mmc3) → Past s → (x : Mmc3) → s (mmc3_cpu_clock x) ≡ mmc3_cpu_clock (s x)
+unfolding mmc3_cpu_clock
+clock_past s h x =
+    let tests = h.3 x in
+    sym (
+        (λ i. cond (not (tests.0 i) && not (tests.1 i) && ltb (tests.2 i) 8)
+            (record (s x) { a12_low_cycles = (s x).a12_low_cycles + 1 }) (s x))
+        ∙ counted_past s h (not (mmc3_is_mcacc x) && not x.a12_last && ltb x.a12_low_cycles 8) x)
+
+pub clocks_past : (s : Mmc3 → Mmc3) → Past s → (n : ℕ) (x : Mmc3) → mmc3_clocks n (s x) ≡ s (mmc3_clocks n x)
+clocks_past s h n x =
+    mmc3_clocks_is n (s x)
+    ∙ sym (iterate_along mmc3_cpu_clock mmc3_cpu_clock s (clock_past s h) n x)
+    ∙ ap s (sym (mmc3_clocks_is n x))
+
+pub clocks_unheard : (n : ℕ) (b : Mmc3) → mmc3_unheard (mmc3_clocks n b) ≡ mmc3_unheard b
+clocks_unheard n b =
+    let one : (x : Mmc3) → mmc3_unheard (mmc3_cpu_clock x) ≡ mmc3_unheard x = λ x.
+        ap mmc3_unheard (sym (mmc3_clocks_is 1 x ∙ iterate_one mmc3_cpu_clock x)) ∙ clock_unheard x in
+    ap mmc3_unheard (mmc3_clocks_is n b) ∙ iterate_same mmc3_cpu_clock mmc3_unheard one n b
+
+-- ============================================================================
+-- The MMC3: the two change places
+-- ============================================================================
+
+same_latch : (byte : ℕ) (b : Mmc3) → eqb byte b.irq_latch ≡ true → record b { irq_latch = byte } ≡ b
+same_latch byte b h =
+    let same : byte ≡ b.irq_latch = grind only (h) in
+    λ i. record b { irq_latch = same i }
+
+already_on : (b : Mmc3) → b.irq_enabled ≡ true → record b { irq_enabled = true } ≡ b
+already_on b h = λ i. record b { irq_enabled = sym h i }
+
+-- `go` is something that the picture chip or the clock does to the board.
+swap_put : (go : Mmc3 → Mmc3) → ((s : Mmc3 → Mmc3) → Past s → (x : Mmc3) → go (s x) ≡ s (go x))
+    → (high q0 q1 q2 q3 q4 q5 q6 : Bool) (byte : ℕ) (b : Mmc3)
+    → mmc3_unheard (go b) ≡ mmc3_unheard b
+    → mmc3_test high q0 q1 q2 q3 q4 q5 q6 byte b ≡ true
+    → go (mmc3_put high q0 q1 q2 q3 q4 q5 q6 byte b) ≡ mmc3_put high q0 q1 q2 q3 q4 q5 q6 byte (go b)
+swap_put go past false _ _ _ _ _ _ _ byte b hu h = refl
+swap_put go past true true _ _ _ _ _ _ byte b hu h =
+    ap go (selected byte b) ∙ past (wrote_select byte) (past_select byte) b ∙ sym (selected byte (go b))
+swap_put go past true false true _ _ _ _ _ byte b hu h = past (wrote_bank byte) (past_bank byte) b
+swap_put go past true false false true _ _ _ _ byte b hu h = past (wrote_mirror byte) (past_mirror byte) b
+swap_put go past true false false false true _ _ _ byte b hu h =
+    ap go (protected byte b) ∙ past (wrote_protect byte) (past_protect byte) b ∙ sym (protected byte (go b))
+swap_put go past true false false false false true _ _ byte b hu h =
+    let latch : (go b).irq_latch ≡ b.irq_latch = ap (λ (x : Mmc3). x.irq_latch) hu in
+    ap go (same_latch byte b h)
+    ∙ sym (same_latch byte (go b) (ap (eqb byte) latch ∙ h))
+swap_put go past true false false false false false true _ byte b hu h = absurd (cc only (h))
+swap_put go past true false false false false false false true byte b hu h = past wrote_shut past_shut b
+swap_put go past true false false false false false false false byte b hu h =
+    let on : (go b).irq_enabled ≡ b.irq_enabled = ap (λ (x : Mmc3). x.irq_enabled) hu in
+    ap go (already_on b h) ∙ sym (already_on (go b) (on ∙ h))
+
+pub mmc3_swaps : (go : Mmc3 → Mmc3) → ((s : Mmc3 → Mmc3) → Past s → (x : Mmc3) → go (s x) ≡ s (go x))
+    → (b : Mmc3) (addr byte : ℕ)
+    → mmc3_unheard (go b) ≡ mmc3_unheard b
+    → mmc3_write_apart b addr byte ≡ true
+    → go (mmc3_cpu_write_board b addr byte) ≡ mmc3_cpu_write_board (go b) addr byte
+unfolding mmc3_cpu_write_board
+mmc3_swaps go past b addr byte hu h =
+    let reg : ℕ = bit_and addr 57345 in
+    swap_put go past (leb 32768 addr) (eqb reg 32768) (eqb reg 32769) (eqb reg 40960) (eqb reg 40961)
+        (eqb reg 49152) (eqb reg 49153) (eqb reg 57344) byte b hu h
+
+-- ============================================================================
+-- The MMC3: what stays
+-- ============================================================================
+
+-- `mmc3_chr_bank` from the bit that swaps the halves and the six registers that hold pattern banks.
+abbrev six_banks : (half r0 r1 r2 r3 r4 r5 a : ℕ) → ℕ
+six_banks half r0 r1 r2 r3 r4 r5 a =
+    let raw_slot : ℕ = bit_and (a / 1024) 7 in
+    let slot : ℕ = cond (not (eqb half 0)) (bit_xor raw_slot 4) raw_slot in
+    cond (eqb slot 0) (bit_and r0 254)
+        (cond (eqb slot 1) (bit_or (bit_and r0 254) 1)
+            (cond (eqb slot 2) (bit_and r1 254)
+                (cond (eqb slot 3) (bit_or (bit_and r1 254) 1)
+                    (cond (eqb slot 4) r2
+                        (cond (eqb slot 5) r3
+                            (cond (eqb slot 6) r4 r5))))))
+
+-- A bank register that gets what it holds, or one of the program's.
+put_reg : (l : List ℕ) (index byte j : ℕ)
+    → (leb 6 index || eqb (get_or l index 0) (cond (ltb index 2) (bit_and byte 254) byte)) ≡ true
+    → j < 6
+    → get_or (set l index (cond (ltb index 2) (bit_and byte 254) (cond (leb 6 index) (bit_and byte 63) byte))) j 0
+        ≡ get_or l j 0
+put_reg l index byte j h few =
+    elim (either (leb 6 index)) [
+        inl far ↦
+            let past : 6 ≤ index = grind only (far) in
+            get_or-set-ne l index j
+                (cond (ltb index 2) (bit_and byte 254) (cond (leb 6 index) (bit_and byte 63) byte)) 0
+                (λ e. omega (e, past, few))
+        | inr near ↦
+            let same : get_or l index 0 ≡ cond (ltb index 2) (bit_and byte 254) byte = grind only (h, near) in
+            let val : cond (ltb index 2) (bit_and byte 254) (cond (leb 6 index) (bit_and byte 63) byte)
+                    ≡ get_or l index 0 =
+                (λ i. cond (ltb index 2) (bit_and byte 254) (cond (near i) (bit_and byte 63) byte)) ∙ sym same in
+            ap (λ (l1 : List ℕ). get_or l1 j 0) (ap (set l index) val ∙ set-get_or l index 0)
+    ]
+
+looks_put : (high q0 q1 q2 q3 q4 q5 q6 : Bool) (byte : ℕ) (b : Mmc3)
+    → mmc3_test high q0 q1 q2 q3 q4 q5 q6 byte b ≡ true
+    → let after = mmc3_put high q0 q1 q2 q3 q4 q5 q6 byte b in
+      ((a : ℕ) → mmc3_chr_bank after a ≡ mmc3_chr_bank b a) × (after.mirror_horizontal ≡ b.mirror_horizontal)
+looks_put false _ _ _ _ _ _ _ byte b h = (λ a. refl, refl)
+looks_put true true _ _ _ _ _ _ byte b h =
+    let half : bit_and byte 128 ≡ bit_and b.bank_select 128 = grind only (h) in
+    ( λ a. ap (λ (x : Mmc3). mmc3_chr_bank x a) (selected byte b)
+        ∙ (λ i. six_banks (half i) (mmc3_reg b 0) (mmc3_reg b 1) (mmc3_reg b 2) (mmc3_reg b 3) (mmc3_reg b 4)
+            (mmc3_reg b 5) a)
+    , ap (λ (x : Mmc3). x.mirror_horizontal) (selected byte b)
+    )
+looks_put true false true _ _ _ _ _ byte b h =
+    let put : (j : ℕ) → j < 6 → mmc3_reg (wrote_bank byte b) j ≡ mmc3_reg b j = λ j few.
+        put_reg b.regs (bit_and b.bank_select 7) byte j h few in
+    ( λ a i. six_banks (bit_and b.bank_select 128) (put 0 omega i) (put 1 omega i) (put 2 omega i)
+        (put 3 omega i) (put 4 omega i) (put 5 omega i) a
+    , refl
+    )
+looks_put true false false true _ _ _ _ byte b h =
+    (λ a. refl, level_is (not (eqb (bit_and byte 1) 0)) b.mirror_horizontal h)
+looks_put true false false false true _ _ _ byte b h =
+    ( λ a. ap (λ (x : Mmc3). mmc3_chr_bank x a) (protected byte b)
+    , ap (λ (x : Mmc3). x.mirror_horizontal) (protected byte b)
+    )
+looks_put true false false false false true _ _ byte b h = (λ a. refl, refl)
+looks_put true false false false false false true _ byte b h = absurd (cc only (h))
+looks_put true false false false false false false true byte b h = (λ a. refl, refl)
+looks_put true false false false false false false false byte b h = (λ a. refl, refl)
+
+-- The pattern banks and the mirroring.
+pub mmc3_same : (b : Mmc3) (addr byte : ℕ) → mmc3_write_apart b addr byte ≡ true
+    → let after = mmc3_cpu_write_board b addr byte in
+      ((a : ℕ) → mmc3_chr_bank after a ≡ mmc3_chr_bank b a) × (after.mirror_horizontal ≡ b.mirror_horizontal)
+unfolding mmc3_cpu_write_board
+mmc3_same b addr byte h =
+    let reg : ℕ = bit_and addr 57345 in
+    looks_put (leb 32768 addr) (eqb reg 32768) (eqb reg 32769) (eqb reg 40960) (eqb reg 40961)
+        (eqb reg 49152) (eqb reg 49153) (eqb reg 57344) byte b h
+
+unheard_put : (high q0 q1 q2 q3 q4 q5 q6 : Bool) (byte : ℕ) (b : Mmc3)
+    → mmc3_test high q0 q1 q2 q3 q4 q5 q6 byte b ≡ true
+    → mmc3_unheard (mmc3_put high q0 q1 q2 q3 q4 q5 q6 byte (mmc3_unheard b))
+        ≡ mmc3_unheard (mmc3_put high q0 q1 q2 q3 q4 q5 q6 byte b)
+unheard_put false _ _ _ _ _ _ _ byte b h = refl
+unheard_put true true _ _ _ _ _ _ byte b h =
+    ap mmc3_unheard (selected byte (mmc3_unheard b)) ∙ sym (ap mmc3_unheard (selected byte b))
+unheard_put true false true _ _ _ _ _ byte b h = refl
+unheard_put true false false true _ _ _ _ byte b h = refl
+unheard_put true false false false true _ _ _ byte b h =
+    ap mmc3_unheard (protected byte (mmc3_unheard b)) ∙ sym (ap mmc3_unheard (protected byte b))
+unheard_put true false false false false true _ _ byte b h = refl
+unheard_put true false false false false false true _ byte b h = absurd (cc only (h))
+unheard_put true false false false false false false true byte b h = refl
+unheard_put true false false false false false false false byte b h = refl
+
+-- What the program finds afterwards doesn't go by what the board heard before.
+pub mmc3_write_unheard : (b : Mmc3) (addr byte : ℕ) → mmc3_write_apart b addr byte ≡ true
+    → mmc3_unheard (mmc3_cpu_write_board (mmc3_unheard b) addr byte)
+        ≡ mmc3_unheard (mmc3_cpu_write_board b addr byte)
+unfolding mmc3_cpu_write_board
+mmc3_write_unheard b addr byte h =
+    let reg : ℕ = bit_and addr 57345 in
+    unheard_put (leb 32768 addr) (eqb reg 32768) (eqb reg 32769) (eqb reg 40960) (eqb reg 40961)
+        (eqb reg 49152) (eqb reg 49153) (eqb reg 57344) byte b h
+
+-- ============================================================================
+-- The MMC3: the program's pages
+-- ============================================================================
+
+abbrev keeps_test : (high q0 q1 q3 : Bool) → (byte : ℕ) → Mmc3 → Bool
+keeps_test high q0 q1 q3 byte b =
+    cond high
+        (cond q0 (eqb (bit_and byte 64) (bit_and b.bank_select 64))
+        (cond q1 (ltb (bit_and b.bank_select 7) 6)
+        (cond q3 false
+            true)))
+        true
+
+-- `mmc3_prg_bank` from the bit that says which bank is fixed and the two registers that it looks at.
+abbrev two_banks : (mode r6 r7 len a : ℕ) → ℕ
+two_banks mode r6 r7 len a =
+    let slot : ℕ = (a - 32768) / 8192 in
+    let mode1 : Bool = not (eqb mode 0) in
+    cond (eqb slot 0)
+        (cond mode1 (second_last_bank len 8192) r6)
+        (cond (eqb slot 1)
+            r7
+            (cond (eqb slot 2)
+                (cond mode1 r6 (second_last_bank len 8192))
+                (last_bank len 8192)))
+
+-- The MMC6 has other RAM, which isn't used by pages.
+closed_6 : (six wakes on : Bool) → (not six && cond six wakes on) ≡ (not six && on)
+closed_6 true wakes on = refl
+closed_6 false wakes on = refl
+
+pages_put : (high q0 q1 q2 q3 q4 q5 q6 : Bool) (byte : ℕ) (b : Mmc3)
+    → mmc3_test high q0 q1 q2 q3 q4 q5 q6 byte b ≡ true
+    → keeps_test high q0 q1 q3 byte b ≡ true
+    → let after = mmc3_put high q0 q1 q2 q3 q4 q5 q6 byte b in
+      ((len a : ℕ) → mmc3_prg_bank after len a ≡ mmc3_prg_bank b len a)
+      × ((not (mmc3_is_mmc6 after) && after.prg_ram_enable) ≡ (not (mmc3_is_mmc6 b) && b.prg_ram_enable))
+      × (after.prg_ram_write_protect ≡ b.prg_ram_write_protect)
+pages_put false _ _ _ _ _ _ _ byte b h k = (λ len a. refl, refl, refl)
+pages_put true true _ _ _ _ _ _ byte b h k =
+    let mode : bit_and byte 64 ≡ bit_and b.bank_select 64 = grind only (k) in
+    ( λ len a. ap (λ (x : Mmc3). mmc3_prg_bank x len a) (selected byte b)
+        ∙ (λ i. two_banks (mode i) (mmc3_reg b 6) (mmc3_reg b 7) len a)
+    , ap (λ (x : Mmc3). not (mmc3_is_mmc6 x) && x.prg_ram_enable) (selected byte b)
+        ∙ closed_6 (mmc3_is_mmc6 b) (not (eqb (bit_and byte 32) 0)) b.prg_ram_enable
+    , ap (λ (x : Mmc3). x.prg_ram_write_protect) (selected byte b)
+    )
+pages_put true false true _ _ _ _ _ byte b h k =
+    let index : ℕ = bit_and b.bank_select 7 in
+    let val : ℕ = cond (ltb index 2) (bit_and byte 254) (cond (leb 6 index) (bit_and byte 63) byte) in
+    let low : index < 6 = grind only (k) in
+    let r6 = get_or-set-ne b.regs index 6 val 0 (λ e. omega (e, low)) in
+    let r7 = get_or-set-ne b.regs index 7 val 0 (λ e. omega (e, low)) in
+    (λ len a i. two_banks (bit_and b.bank_select 64) (r6 i) (r7 i) len a, refl, refl)
+pages_put true false false true _ _ _ _ byte b h k = (λ len a. refl, refl, refl)
+pages_put true false false false true _ _ _ byte b h k = absurd (cc only (k))
+pages_put true false false false false true _ _ byte b h k = (λ len a. refl, refl, refl)
+pages_put true false false false false false true _ byte b h k = absurd (cc only (h))
+pages_put true false false false false false false true byte b h k = (λ len a. refl, refl, refl)
+pages_put true false false false false false false false byte b h k = (λ len a. refl, refl, refl)
+
+-- The program's banks, and whether it is let at the RAM.
+pub mmc3_same_pages : (b : Mmc3) (addr byte : ℕ) → mmc3_write_apart b addr byte ≡ true
+    → mmc3_write_keeps b addr byte ≡ true
+    → let after = mmc3_cpu_write_board b addr byte in
+      ((len a : ℕ) → mmc3_prg_bank after len a ≡ mmc3_prg_bank b len a)
+      × ((not (mmc3_is_mmc6 after) && after.prg_ram_enable) ≡ (not (mmc3_is_mmc6 b) && b.prg_ram_enable))
+      × (after.prg_ram_write_protect ≡ b.prg_ram_write_protect)
+unfolding mmc3_cpu_write_board
+mmc3_same_pages b addr byte h k =
+    let reg : ℕ = bit_and addr 57345 in
+    pages_put (leb 32768 addr) (eqb reg 32768) (eqb reg 32769) (eqb reg 40960) (eqb reg 40961)
+        (eqb reg 49152) (eqb reg 49153) (eqb reg 57344) byte b h k
+
+-- ============================================================================
+-- The MMC3's interrupt line
+-- ============================================================================
+
+abbrev put_shuts : (high q0 q1 q2 q3 q4 q5 q6 : Bool) → Bool
+put_shuts high q0 q1 q2 q3 q4 q5 q6 =
+    cond high
+        (cond q0 false (cond q1 false (cond q2 false (cond q3 false (cond q4 false (cond q5 false q6))))))
+        false
+
+pending_put : (high q0 q1 q2 q3 q4 q5 q6 : Bool) (byte : ℕ) (b : Mmc3)
+    → mmc3_test high q0 q1 q2 q3 q4 q5 q6 byte b ≡ true
+    → (mmc3_put high q0 q1 q2 q3 q4 q5 q6 byte b).irq_pending
+        ≡ cond (put_shuts high q0 q1 q2 q3 q4 q5 q6) false b.irq_pending
+pending_put false _ _ _ _ _ _ _ byte b h = refl
+pending_put true true _ _ _ _ _ _ byte b h = ap (λ (x : Mmc3). x.irq_pending) (selected byte b)
+pending_put true false true _ _ _ _ _ byte b h = refl
+pending_put true false false true _ _ _ _ byte b h = refl
+pending_put true false false false true _ _ _ byte b h = ap (λ (x : Mmc3). x.irq_pending) (protected byte b)
+pending_put true false false false false true _ _ byte b h = refl
+pending_put true false false false false false true _ byte b h = absurd (cc only (h))
+pending_put true false false false false false false true byte b h = refl
+pending_put true false false false false false false false byte b h = refl
+
+-- Only $E000 moves it.
+pub mmc3_pending : (b : Mmc3) (addr byte : ℕ) → mmc3_write_apart b addr byte ≡ true
+    → (mmc3_cpu_write_board b addr byte).irq_pending ≡ cond (mmc3_shuts addr) false b.irq_pending
+unfolding mmc3_cpu_write_board
+mmc3_pending b addr byte h =
+    let reg : ℕ = bit_and addr 57345 in
+    pending_put (leb 32768 addr) (eqb reg 32768) (eqb reg 32769) (eqb reg 40960) (eqb reg 40961)
+        (eqb reg 49152) (eqb reg 49153) (eqb reg 57344) byte b h
+
+-- As `Mmc3Hush`, for whatever level the line is at.
+abbrev Calm : (n : ℕ) → Mmc3 → Type 0
+Calm n b = Mmc3Hush n b.irq_pending b
+
+hush_put : (high q0 q1 q2 q3 q4 q5 q6 : Bool) (byte n : ℕ) (b : Mmc3)
+    → mmc3_test high q0 q1 q2 q3 q4 q5 q6 byte b ≡ true
+    → Calm n b
+    → Calm n (mmc3_put high q0 q1 q2 q3 q4 q5 q6 byte b)
+hush_put false _ _ _ _ _ _ _ byte n b h g = g
+hush_put true true _ _ _ _ _ _ byte n b h g =
+    let after : Calm n (wrote_select byte b) = (refl, g.1) in
+    subst (Calm n) (sym (selected byte b)) after
+hush_put true false true _ _ _ _ _ byte n b h g = (refl, g.1)
+hush_put true false false true _ _ _ _ byte n b h g = (refl, g.1)
+hush_put true false false false true _ _ _ byte n b h g =
+    let after : Calm n (wrote_protect byte b) = (refl, g.1) in
+    subst (Calm n) (sym (protected byte b)) after
+hush_put true false false false false true _ _ byte n b h g =
+    subst (Calm n) (sym (same_latch byte b h)) g
+hush_put true false false false false false true _ byte n b h g = absurd (cc only (h))
+hush_put true false false false false false false true byte n b h g = (refl, inl (inl refl))
+hush_put true false false false false false false false byte n b h g =
+    subst (Calm n) (sym (already_on b h)) g
+
+-- A counter that can't get to its end in `n` cycles still can't.
+pub mmc3_hushed : (n : ℕ) (b : Mmc3) (addr byte : ℕ) → mmc3_write_apart b addr byte ≡ true
+    → Mmc3Hush n b.irq_pending b
+    → let after = mmc3_cpu_write_board b addr byte in Mmc3Hush n after.irq_pending after
+unfolding mmc3_cpu_write_board
+mmc3_hushed n b addr byte h g =
+    let reg : ℕ = bit_and addr 57345 in
+    hush_put (leb 32768 addr) (eqb reg 32768) (eqb reg 32769) (eqb reg 40960) (eqb reg 40961)
+        (eqb reg 49152) (eqb reg 49153) (eqb reg 57344) byte n b h g
