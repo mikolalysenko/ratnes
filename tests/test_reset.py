@@ -51,6 +51,30 @@ def flag_log_rom():
     return ines(prg)
 
 
+def fme7_counter_rom():
+    """Mapper 69 with its counter of CPU cycles running, and the interrupt off."""
+    code = b"\x78"
+    for command, value in ((0x0E, 0xFF), (0x0F, 0xFF), (0x0D, 0x80)):
+        code += bytes([0xA9, command, 0x8D, 0x00, 0x80, 0xA9, value, 0x8D, 0x00, 0xA0])
+    end = 0xE000 + len(code)
+    page = bytearray(b"\xEA" * 8192)
+    page[:len(code) + 3] = code + bytes([0x4C, end & 0xFF, end >> 8])
+    page[0x1FFA:0x2000] = b"\x00\xE0" * 3
+    return nes2(bytes(page) * 16, bytes(8 * 1024), mapper=69)
+
+
+def sections(path):
+    """The parts of a save state by name; docs/savestate-format.md."""
+    with open(path, "rb") as saved:
+        state = saved.read()
+    found, at = {}, 6
+    while at < len(state):
+        size = int.from_bytes(state[at + 4:at + 8], "little")
+        found[state[at:at + 4].rstrip(b"\0").decode()] = state[at + 8:at + 8 + size]
+        at += 8 + size
+    return found
+
+
 def outer_bank_rom():
     """Mapper 37. Every start writes the 8 KiB page seen at $E000 to $20 plus the number of the
     start, then asks for the last game."""
@@ -192,6 +216,88 @@ class ResetTests(unittest.TestCase):
         path = self.rom(outer_bank_rom())
         self.assertEqual(self.reset_reply(path, 5, peek="0021 2")[2], "0707")
         self.assertEqual(self.reset_reply(path, 5, "--reset-wiring", "ignored", peek="0021 2")[2], "071F")
+
+    def held(self, path, cycles, *options, before=5):
+        """The parts of the state as a reset has fallen, and after `cycles` more with the button down;
+        with the frame, line and dot of each."""
+        names = [os.path.join(self.dir.name, name) for name in ("fell", "held")]
+        out = self.pipe(path, [f"step_n {before} 00 00", "step_cycles 1 00 00 reset", f"save {names[0]}",
+                               f"hold_reset {cycles}", f"save {names[1]}"], *options)
+        places = [[int(word) for word in line.split()[3:]] for line in out.split(b"\n") if line.startswith(b"ok cycles ")]
+        return [sections(name) for name in names], places
+
+    def test_only_a_famicoms_picture_goes_on_while_the_button_is_down(self):
+        # /RST low "holds CPU in reset state, during which all CPU pins (except pin 2) are in high
+        # impedance state", so the cartridge has no M2 to count. https://www.nesdev.org/wiki/CPU_pinout
+        # "Famicom ties this signal directly to the +5V rail, which is why the screen does not clear as you
+        # hold down the reset button." https://www.nesdev.org/wiki/PPU_pinout
+        cycles = 100000
+        for rom, name in ((nmi_count_rom(), "nmi.nes"), (fme7_counter_rom(), "fme7.nes")):
+            path = self.rom(rom, name)
+            for wiring in ("ignored", "front-loader"):
+                with self.subTest(rom=name, wiring=wiring):
+                    (fell, held), (start, end) = self.held(path, cycles, "--reset-wiring", wiring)
+                    self.assertEqual(end[1] - start[1], cycles)
+                    moved = {part for part in fell if fell[part] != held[part]}
+                    dots = (end[0] - start[0]) * 262 * 341 + (end[2] - start[2]) * 341 + end[3] - start[3]
+                    if wiring == "ignored":
+                        self.assertIn("PPU", moved)
+                        # A frame is counted from the line of the vertical blank, 21 lines before line 0.
+                        self.assertEqual(dots % (262 * 341), 3 * cycles % (262 * 341))
+                        self.assertEqual(end[0] - start[0], 3)
+                    else:
+                        self.assertNotIn("PPU", moved)
+                        self.assertEqual(dots, 0)
+                    self.assertFalse(moved & {"CPU", "APU", "DMA", "CART", "RAM", "PORT"}, moved)
+
+    def test_a_front_loader_starts_the_same_after_any_time(self):
+        path = self.rom(nmi_log_rom(True))
+        seen = set()
+        for cycles in (0, 1, 1000, 70001):
+            out = self.pipe(path, ["step_n 7 00 00", "step_cycles 1 00 00 reset", f"hold_reset {cycles}",
+                                   "step_n 9 00 00", "hash", "ppu", "peek 0000 40"])
+            lines = [line.split() for line in out.split(b"\n")]
+            place = next(words for words in lines if words[:2] == [b"ok", b"ppu"])
+            # Not the count of all cycles, which has the time with the button down in it.
+            seen.add((*place[2:5], place[6], next(words[-1] for words in lines if words[:2] == [b"ok", b"peek"])))
+        self.assertEqual(len(seen), 1, seen)
+
+    def test_an_nmi_while_the_button_is_down_never_runs(self):
+        # Measured on the 2A03's netlist (docs/compare-sweep.md, R3): "An NMI latched before `/RST` falls
+        # never runs", nor does one that falls while it is low.
+        path = self.rom(nmi_log_rom(False))
+        got = []
+        for cycles in (0, 29781, 60000):
+            out = self.pipe(path, ["step_n 5 00 00", "step_cycles 1000 00 00", "step_cycles 1 00 00 reset", "peek 0021 2",
+                                   f"hold_reset {cycles}", "step_cycles 3000 00 00", "peek 0021 2"],
+                            "--reset-wiring", "ignored")
+            got.append([line.split()[-1] for line in out.split(b"\n") if line.startswith(b"ok peek")])
+        for before, after in got:
+            self.assertEqual(before, after, got)
+            self.assertNotEqual(before, b"0000")
+
+    def test_run_holds_the_button_of_a_movie(self):
+        path = self.rom(nmi_log_rom(True))
+        movie = os.path.join(self.dir.name, "press.rnm")
+        with open(movie, "w", encoding="ascii") as out:
+            out.write("rnm 1\nregion ntsc\npower-on.ram fill:00\npower-on.alignment 0\nport0 gamepad\nport1 gamepad\n"
+                      "port2 none\n" + "f . ........ ........\n" * 6 + "f r ........ ........\n" + "f . ........ ........\n" * 5)
+        for wiring in ("ignored", "front-loader"):
+            for cycles in (0, 12345, 90000):
+                with self.subTest(wiring=wiring, cycles=cycles):
+                    ran, piped = (os.path.join(self.dir.name, name) for name in ("ran", "piped"))
+                    done = ratnes("run", path, "--movie", movie, "--force", "--frames", "12", "--save-state", ran,
+                                  "--reset-wiring", wiring, "--reset-hold", str(cycles))
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.pipe(path, ["step_n 6 00 00", "step_cycles 1 00 00 reset", f"hold_reset {cycles}", "step_n 6 00 00",
+                                     f"save {piped}"], "--reset-wiring", wiring, "--movie", movie, "--force")
+                    self.assertEqual(sections(ran), sections(piped))
+
+    def test_the_pipe_holds_only_a_line_that_is_low(self):
+        path = self.rom(nmi_count_rom())
+        out = self.pipe(path, ["step_n 1 00 00", "hold_reset 5", "hold_reset", "hold_reset x"])
+        self.assertIn(b"the reset line is not low", out)
+        self.assertIn(b"usage: hold_reset <count>", out)
 
     def test_options(self):
         path = self.rom(nmi_count_rom())
