@@ -1,0 +1,124 @@
+-- Between two events of the vertical blank.
+--
+-- The picture chip raises its blank flag in dot 1 of the first line of the vertical blank, and clears
+-- it in dot 1 of the pre-render line. In no other dot does its interrupt line move or does it count a
+-- blank. `dots_to_event` says how many dots there are at least before the next of the two.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+-- - https://www.nesdev.org/wiki/NMI
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Facts use
+    PpuBeamValid, ppu_tick_keeps_region, ppu_tick_preserves_beam_valid, ppu_tick_step, tick-flags,
+    tick_follows_next_pos
+from Rattle.ppu.specs.Ppu use ppu_nmi, ppu_tick
+from Rattle.ppu.specs.Timing use
+    dots_to_vblank, frame_dots, lines_for, next_pos, region_timing, vblank_start_pos
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, bit_and, cond, eqb, false, leb, not, refl, true, ◌&&◌
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+elim-bool : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+elim-bool true ht _ = ht refl
+elim-bool false _ hf = hf refl
+
+-- The dot that clears the flag, counted from the beginning of the frame.
+abbrev pub blank_end_pos : Region → ℕ
+blank_end_pos r = (region_timing r).pre_render_line * 341 + 1
+
+-- How many dots there are at least from dot `dot` of line `line` to the one that raises or clears the
+-- flag. A frame may leave out the last dot of the pre-render line.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+abbrev pub dots_to_event : Region → (line dot : ℕ) → ℕ
+dots_to_event r line dot =
+  let at = line * 341 + dot in
+  let raised = vblank_start_pos r in
+  let cleared = blank_end_pos r in
+  cond (leb at raised) (raised - at)
+    (cond (leb at cleared) (cleared - at)
+      (frame_dots r - at + raised - 1))
+
+no-event :
+  (r : Region) (l d : ℕ) → 0 < dots_to_event r l d
+  → let t = region_timing r in
+    ((eqb l t.pre_render_line && eqb d 1) ≡ false)
+    × ((eqb l t.vblank_start_line && eqb d 1) ≡ false)
+no-event Ntsc l d h = (grind only (h), grind only (h))
+no-event Pal l d h = (grind only (h), grind only (h))
+no-event Dendy l d h = (grind only (h), grind only (h))
+
+-- A dot brings the event nearer by no more than one.
+event-nears :
+  (r : Region) (l d : ℕ) (odd s : Bool)
+  → l < lines_for r → d < 341 → 0 < dots_to_event r l d
+  → let n = next_pos r l d odd s in
+    dots_to_event r l d ≤ dots_to_event r n.0 n.1 + 1
+event-nears Ntsc l d odd s hl hd h =
+  let skips = (region_timing Ntsc).odd_frame_skip && odd && eqb l 261 && eqb d 339 && s in
+  elim-bool skips
+    (λ on. grind only (on))
+    (λ off. grind only (hl, hd, h, off))
+event-nears Pal l d odd s hl hd h = grind only (hl, hd, h)
+event-nears Dendy l d odd s hl hd h = grind only (hl, hd, h)
+
+blank-nears :
+  (p : Ppu) (c : Cart) (vid : Video)
+  → PpuBeamValid p
+  → 0 < dots_to_event p.region p.scanline p.dot
+  → let q = (ppu_tick p c vid).0 in
+    dots_to_vblank q.region q.scanline q.dot < dots_to_vblank p.region p.scanline p.dot
+blank-nears p c vid hv h =
+  let q = (ppu_tick p c vid).0 in
+  let off = no-event p.region p.scanline p.dot h in
+  let hreg = ppu_tick_keeps_region p c vid in
+  let there : dots_to_vblank p.region q.scanline q.dot < dots_to_vblank p.region p.scanline p.dot =
+    elim (ppu_tick_step p c vid hv.0 hv.1).1 [
+      inl start ↦ absurd (grind only (off.1, start.0.0, start.0.1))
+      | inr rest ↦ elim rest.2 [
+          inl one ↦ omega (one)
+          | inr two ↦ omega (two.5)
+      ]
+    ] in
+  subst (λ (r : Region). dots_to_vblank r q.scanline q.dot < dots_to_vblank p.region p.scanline p.dot)
+    (sym hreg) there
+
+-- A dot that is not an event leaves the interrupt line and the count of blanks as they are, and
+-- brings the next vertical blank nearer.
+pub tick_between :
+  (p : Ppu) (c : Cart) (vid : Video)
+  → PpuBeamValid p
+  → 0 < dots_to_event p.region p.scanline p.dot
+  → let q = (ppu_tick p c vid).0 in
+    (ppu_nmi q ≡ ppu_nmi p)
+    × (q.vblanks ≡ p.vblanks)
+    × (q.region ≡ p.region)
+    × PpuBeamValid q
+    × (dots_to_event p.region p.scanline p.dot ≤ dots_to_event q.region q.scanline q.dot + 1)
+    × (dots_to_vblank q.region q.scanline q.dot < dots_to_vblank p.region p.scanline p.dot)
+tick_between p c vid hv h =
+  let q = (ppu_tick p c vid).0 in
+  let off = no-event p.region p.scanline p.dot h in
+  let f = tick-flags p c vid in
+  let hreg = ppu_tick_keeps_region p c vid in
+  let hblank : q.vblank ≡ p.vblank =
+    f.1 ∙ (λ i. cond (off.0 i) false (cond (off.1 i) (cond (not p.suppress_vbl) true p.vblank) p.vblank)) in
+  let hquiet : q.suppress_nmi ≡ p.suppress_nmi = f.2 ∙ ap (λ (b : Bool). cond b false p.suppress_nmi) off.0 in
+  let hcount : q.vblanks ≡ p.vblanks =
+    f.5 ∙ ap (λ (b : Bool). cond b ((p.vblanks + 1) % 18446744073709551616) p.vblanks) off.1 in
+  let on = q.rendering_active && q.skips_dot in
+  let n = next_pos p.region p.scanline p.dot p.odd_frame on in
+  let at = tick_follows_next_pos p c vid hv.0 hv.1 in
+  let near : dots_to_event p.region p.scanline p.dot ≤ dots_to_event p.region n.0 n.1 + 1 =
+    event-nears p.region p.scanline p.dot p.odd_frame on hv.0 hv.1 h in
+  let same : dots_to_event p.region n.0 n.1 ≡ dots_to_event q.region q.scanline q.dot =
+    λ i. dots_to_event (sym hreg i) (sym at i).0 (sym at i).1 in
+  ( (λ i. (hblank i && not (eqb (bit_and (f.0 i) 128) 0)) && not (hquiet i))
+  , hcount
+  , hreg
+  , ppu_tick_preserves_beam_valid p c vid hv
+  , subst (λ (x : ℕ). dots_to_event p.region p.scanline p.dot ≤ x + 1) same near
+  , blank-nears p c vid hv h
+  )

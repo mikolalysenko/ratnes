@@ -1,0 +1,282 @@
+-- The processor's pages of the cartridge's memory (`src/pages.rt`), and why plain memory on them is
+-- what the board gives.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/NROM
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Addressing use read_prg_ram, write_prg_ram
+from Rattle.cart.specs.Cart use cart_cpu_read, cart_cpu_write
+from Rattle.cart.specs.Deaf use cart_deaf
+from Rattle.cart.specs.Places use
+    page_of, ram_paged, ram_place_page, ram_read, ram_write, rom_paged, rom_place, rom_place_page,
+    rom_read
+from Rattle.cart.types use Board, Cart, Rom
+from Rattle.cpu.specs.Block use Env, env, paged, plain, put_wram, takes
+from Rattle.cpu.specs.Plain use
+    fits_in, in_pages, page_at, plain_beyond, plain_hole, plain_program, plain_work, put_in,
+    put_wram_high, takes_high
+from Rattle.cpu.types use block-Map as Map
+from Rattle.nes.specs.Blocks use Fits, Like
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, length, ltb, refl, true, ◌&&◌, ◌∷◌, ◌≡◌,
+    ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-none, set
+from std.Logic use inl, inr
+from std.Option use none-ne-some
+from std.Path use ap, subst, sym, ◌∙◌
+
+split : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+split true = inl refl
+split false = inr refl
+
+-- ============================================================================
+-- What `pages::covers` and `pages::find` say
+-- ============================================================================
+
+abbrev pub prg_length : Cart → ℕ
+prg_length c = length c.rom.prg
+
+-- A board that puts its program down by whole pages, and memories that 32 bits can count.
+abbrev pub Covered : Cart → Type 0
+Covered c =
+  (rom_paged c.board ≡ true)
+  × (0 < prg_length c)
+  × (prg_length c % 4096 ≡ 0)
+  × (prg_length c < 4294967295)
+  × (length c.prg_ram < 4294967295)
+
+-- Where cartridge RAM of `len` bytes has the page that begins `at` bytes after $6000. RAM that is not
+-- made of whole pages gets none (`cpu::block::NONE`).
+abbrev pub ram_place : (len at : ℕ) → ℕ
+ram_place len at = cond (ltb 0 len && eqb (len % 4096) 0) (at % len) 4294967295
+
+abbrev pub Table : Cart → Map → Type 0
+Table c m =
+  (m.prg ≡
+    rom_place c.board (prg_length c) 32768
+    ∷ rom_place c.board (prg_length c) 36864
+    ∷ rom_place c.board (prg_length c) 40960
+    ∷ rom_place c.board (prg_length c) 45056
+    ∷ rom_place c.board (prg_length c) 49152
+    ∷ rom_place c.board (prg_length c) 53248
+    ∷ rom_place c.board (prg_length c) 57344
+    ∷ rom_place c.board (prg_length c) 61440
+    ∷ [])
+  × (m.wram ≡ ram_place (length c.prg_ram) 0 ∷ ram_place (length c.prg_ram) 4096 ∷ [])
+  × (m.wram_writes ≡ ram_paged c.board)
+
+-- ============================================================================
+-- Reads
+-- ============================================================================
+
+eight :
+  (p : ℕ → ℕ) (i : ℕ) → i < 8
+  → get_elem? (p 32768 ∷ p 36864 ∷ p 40960 ∷ p 45056 ∷ p 49152 ∷ p 53248 ∷ p 57344 ∷ p 61440 ∷ []) i
+    ≡ Some (p (32768 + i * 4096))
+eight p i = elim i as (λ (n : ℕ). n < 8
+  → get_elem? (p 32768 ∷ p 36864 ∷ p 40960 ∷ p 45056 ∷ p 49152 ∷ p 53248 ∷ p 57344 ∷ p 61440 ∷ []) n
+    ≡ Some (p (32768 + n * 4096))) [
+  | zero ↦ λ _. refl
+  | suc zero ↦ λ _. refl
+  | suc (suc zero) ↦ λ _. refl
+  | suc (suc (suc zero)) ↦ λ _. refl
+  | suc (suc (suc (suc zero))) ↦ λ _. refl
+  | suc (suc (suc (suc (suc zero)))) ↦ λ _. refl
+  | suc (suc (suc (suc (suc (suc zero))))) ↦ λ _. refl
+  | suc (suc (suc (suc (suc (suc (suc zero)))))) ↦ λ _. refl
+  | suc (suc (suc (suc (suc (suc (suc (suc n))))))) ↦ λ bad. absurd (omega (bad))
+  ]
+
+two :
+  (p : ℕ → ℕ) (i : ℕ) → i < 2
+  → get_elem? (p 0 ∷ p 4096 ∷ []) i ≡ Some (p (i * 4096))
+two p i = elim i as (λ (n : ℕ). n < 2 → get_elem? (p 0 ∷ p 4096 ∷ []) n ≡ Some (p (n * 4096))) [
+  | zero ↦ λ _. refl
+  | suc zero ↦ λ _. refl
+  | suc (suc n) ↦ λ bad. absurd (omega (bad))
+  ]
+
+program-read :
+  (c : Cart) (m : Map) → Covered c → Table c m
+  → (ram : List ℕ) (k : Cart) (a v : ℕ) → Like c k
+  → ltb a 32768 ≡ false
+  → ltb a 65536 ≡ true
+  → plain (env c.rom.prg m) ram k.prg_ram a ≡ Some v
+  → cart_cpu_read k a ≡ Some v
+program-read c m hc ht ram k a v hk h2 h3 hv =
+  let e : Env = env c.rom.prg m in
+  let len : ℕ = prg_length c in
+  let b : Board = c.board in
+  let i : ℕ = (a / 4096) % 8 in
+  let ge : 32768 ≤ a = grind (h2) in
+  let lt : a < 65536 = grind (h3) in
+  let few : i < 8 = omega in
+  let at : 32768 + i * 4096 ≡ page_of a = omega (ge, lt) in
+  let found : get_elem? m.prg i ≡ Some (rom_place b len (page_of a)) =
+    ap (λ (l : List ℕ). get_elem? l i) ht.0
+    ∙ eight (rom_place b len) i few
+    ∙ ap (λ (x : ℕ). Some (rom_place b len x)) at in
+  let place : paged m.prg i a ≡ Some (rom_place b len a) =
+    page_at m.prg i a (rom_place b len (page_of a)) found
+    ∙ ap (λ (x : ℕ). Some x) (sym (rom_place_page b len a ge hc.1 hc.2)) in
+  let byte : get_elem? c.rom.prg (rom_place b len a) ≡ Some v =
+    sym (plain_program e ram k.prg_ram a h2 h3 ∙ ap (in_pages c.rom.prg) place) ∙ hv in
+  let hb : rom_paged k.board ≡ true = ap rom_paged hk.0 ∙ hc.0 in
+  let hl : 0 < length k.rom.prg = subst (λ (r : Rom). 0 < length r.prg) (sym hk.1) hc.1 in
+  let there : get_elem? k.rom.prg (rom_place k.board (length k.rom.prg) a)
+      ≡ get_elem? c.rom.prg (rom_place b len a) =
+    λ j. get_elem? (hk.1 j).prg (rom_place (hk.0 j) (length (hk.1 j).prg) a) in
+  rom_read k k.board a hb ge hl ∙ there ∙ byte
+
+-- Where a page of cartridge RAM lies, if it is made of whole pages.
+work-place :
+  (len a : ℕ) → 24576 ≤ a → (ltb 0 len && eqb (len % 4096) 0) ≡ true
+  → ram_place len (page_of a - 24576) + a % 4096 ≡ (a - 24576) % len
+work-place len a ge h =
+  let pos : 0 < len = grind (h) in
+  let whole : len % 4096 ≡ 0 = grind (h) in
+  ap (λ (b : Bool). cond b ((page_of a - 24576) % len) 4294967295 + a % 4096) h
+  ∙ sym (ram_place_page len a ge pos whole)
+
+no-work-place :
+  (len x j : ℕ) → (ltb 0 len && eqb (len % 4096) 0) ≡ false → len < 4294967295
+  → len ≤ ram_place len x + j
+no-work-place len x j h small =
+  let e : ram_place len x ≡ 4294967295 = ap (λ (b : Bool). cond b (x % len) 4294967295) h in
+  omega (e, small)
+
+work-found :
+  (c : Cart) (m : Map) → Table c m
+  → (a : ℕ) → 24576 ≤ a → a < 32768
+  → paged m.wram ((a / 4096) % 2) a
+    ≡ Some (ram_place (length c.prg_ram) (page_of a - 24576) + a % 4096)
+work-found c m ht a ge lt =
+  let len : ℕ = length c.prg_ram in
+  let i : ℕ = (a / 4096) % 2 in
+  let few : i < 2 = omega in
+  let at : i * 4096 ≡ page_of a - 24576 = omega (ge, lt) in
+  let found : get_elem? m.wram i ≡ Some (ram_place len (page_of a - 24576)) =
+    ap (λ (l : List ℕ). get_elem? l i) ht.1
+    ∙ two (ram_place len) i few
+    ∙ ap (λ (x : ℕ). Some (ram_place len x)) at in
+  page_at m.wram i a (ram_place len (page_of a - 24576)) found
+
+work-read :
+  (c : Cart) (m : Map) → Covered c → Table c m
+  → (ram : List ℕ) (k : Cart) (a v : ℕ) → Like c k
+  → ltb a 24576 ≡ false
+  → ltb a 32768 ≡ true
+  → plain (env c.rom.prg m) ram k.prg_ram a ≡ Some v
+  → cart_cpu_read k a ≡ Some v
+work-read c m hc ht ram k a v hk h1 h2 hv =
+  let e : Env = env c.rom.prg m in
+  let len : ℕ = length c.prg_ram in
+  let ge : 24576 ≤ a = grind (h1) in
+  let lt : a < 32768 = grind (h2) in
+  let at : ℕ = ram_place len (page_of a - 24576) + a % 4096 in
+  let byte : get_elem? k.prg_ram at ≡ Some v =
+    sym (plain_work e ram k.prg_ram a h1 h2 ∙ ap (in_pages k.prg_ram) (work-found c m ht a ge lt)) ∙ hv in
+  let hb : rom_paged k.board ≡ true = ap rom_paged hk.0 ∙ hc.0 in
+  elim (split (ltb 0 len && eqb (len % 4096) 0)) [
+    inl w ↦
+      let there : at ≡ (a - 24576) % length k.prg_ram =
+        work-place len a ge w ∙ ap (λ (n : ℕ). (a - 24576) % n) (sym hk.2) in
+      let some : eqb (length k.prg_ram) 0 ≡ false = grind (w, hk.2) in
+      let got : read_prg_ram k.prg_ram a ≡ Some v =
+        ap (λ (z : Bool). cond z None (get_elem? k.prg_ram ((a - 24576) % length k.prg_ram))) some
+        ∙ ap (get_elem? k.prg_ram) (sym there)
+        ∙ byte in
+      ram_read k k.board a hb ge lt ∙ got
+    | inr w ↦
+      let past : len ≤ at = no-work-place len (page_of a - 24576) (a % 4096) w hc.4 in
+      let far : length k.prg_ram ≤ at = subst (λ (n : ℕ). n ≤ at) (sym hk.2) past in
+      absurd (none-ne-some v (sym (get_elem?-eq-none k.prg_ram far) ∙ byte))
+  ]
+
+reads :
+  (c : Cart) (m : Map) → Covered c → Table c m
+  → (ram : List ℕ) (k : Cart) (a v : ℕ) → Like c k → 8192 ≤ a
+  → plain (env c.rom.prg m) ram k.prg_ram a ≡ Some v
+  → cart_cpu_read k a ≡ Some v
+reads c m hc ht ram k a v hk ha hv =
+  let e : Env = env c.rom.prg m in
+  let h0 : ltb a 8192 ≡ false = grind (ha) in
+  elim (split (ltb a 24576)) [
+    inl h1 ↦ absurd (none-ne-some v (sym (plain_hole e ram k.prg_ram a h0 h1) ∙ hv))
+    | inr h1 ↦
+      elim (split (ltb a 32768)) [
+        inl h2 ↦ work-read c m hc ht ram k a v hk h1 h2 hv
+        | inr h2 ↦
+          elim (split (ltb a 65536)) [
+            inl h3 ↦ program-read c m hc ht ram k a v hk h2 h3 hv
+            | inr h3 ↦ absurd (none-ne-some v (sym (plain_beyond e ram k.prg_ram a h3) ∙ hv))
+          ]
+      ]
+  ]
+
+-- ============================================================================
+-- Writes
+-- ============================================================================
+
+writes :
+  (c : Cart) (m : Map) → Covered c → Table c m
+  → (k : Cart) (a v : ℕ) → Like c k → 8192 ≤ a
+  → takes m k.prg_ram a ≡ true
+  → cart_cpu_write k a v ≡ record k { prg_ram = put_wram m k.prg_ram a v }
+writes c m hc ht k a v hk ha h =
+  let len : ℕ = length c.prg_ram in
+  let h0 : ltb a 8192 ≡ false = grind (ha) in
+  let g = takes_high m k.prg_ram a h0 h in
+  let ge : 24576 ≤ a = g.0 in
+  let lt : a < 32768 = g.1 in
+  let at : ℕ = ram_place len (page_of a - 24576) + a % 4096 in
+  let page : paged m.wram ((a / 4096) % 2) a ≡ Some at = work-found c m ht a ge lt in
+  let inside : at < length k.prg_ram =
+    let f : fits_in k.prg_ram (Some at) ≡ true = ap (fits_in k.prg_ram) (sym page) ∙ g.3 in
+    grind (f) in
+  let hb : ram_paged k.board ≡ true = ap ram_paged hk.0 ∙ sym ht.2 ∙ g.2 in
+  let put : put_wram m k.prg_ram a v ≡ set k.prg_ram at v =
+    put_wram_high m k.prg_ram a v h0 ∙ ap (λ (o : Option ℕ). put_in k.prg_ram o v) page in
+  let same : write_prg_ram k.prg_ram a v ≡ put_wram m k.prg_ram a v =
+    elim (split (ltb 0 len && eqb (len % 4096) 0)) [
+      inl w ↦
+        let there : at ≡ (a - 24576) % length k.prg_ram =
+          work-place len a ge w ∙ ap (λ (n : ℕ). (a - 24576) % n) (sym hk.2) in
+        let some : eqb (length k.prg_ram) 0 ≡ false = grind (w, hk.2) in
+        ap (λ (z : Bool). cond z k.prg_ram (set k.prg_ram ((a - 24576) % length k.prg_ram) v)) some
+        ∙ ap (λ (i : ℕ). set k.prg_ram i v) (sym there)
+        ∙ sym put
+      | inr w ↦
+        let past : len ≤ at = no-work-place len (page_of a - 24576) (a % 4096) w hc.4 in
+        absurd (omega (past, inside, hk.2))
+    ] in
+  ram_write k k.board a v hb ge lt ∙ ap (λ (r : List ℕ). record k { prg_ram = r }) same
+
+-- ============================================================================
+-- Both
+-- ============================================================================
+
+-- Plain memory on the pages that `find` finds is what the board gives.
+pub table_fits : (c : Cart) (m : Map) → Covered c → Table c m → Fits (env c.rom.prg m) c
+table_fits c m hc ht = (reads c m hc ht, writes c m hc ht)
+
+deaf-board : (c : Cart) (b : Board) → rom_paged b ≡ true → cart_deaf (record c { board = b }) ≡ true
+deaf-board c b h = elim b as (λ k. rom_paged k ≡ true → cart_deaf (record c { board = k }) ≡ true) [
+    Board.Nrom ↦ λ _. refl
+    | Board.Uxrom _ ↦ λ _. refl
+    | Board.Cnrom _ ↦ λ _. refl
+    | Board.Axrom _ ↦ λ _. refl
+    | Board.Bnrom _ ↦ λ _. refl
+    | Board.Nina001 _ ↦ λ _. refl
+    | Board.Gxrom _ ↦ λ _. refl
+    | Board.ColorDreams _ ↦ λ _. refl
+    | Board.Cprom _ ↦ λ _. refl
+    | Board.Camerica _ ↦ λ _. refl
+    | _ ↦ λ bad. absurd (cc only (bad))
+  ] h
+
+-- These boards hear nothing of the picture chip.
+pub covered_deaf : (c : Cart) → Covered c → cart_deaf c ≡ true
+covered_deaf c h = deaf-board c c.board h.0

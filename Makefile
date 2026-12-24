@@ -31,6 +31,7 @@ crates := cart=crates/cart/src/lib.rt,core,std \
           movie=crates/movie/src/lib.rt,core,std \
           search=crates/search/src/lib.rt,core,std \
           exact=crates/exact/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,search \
+          quick=crates/quick/src/lib.rt,core,std,cart,cpu,ppu,apu,nes \
           lift=crates/lift/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,movie
 
 fast: flags = -O3 --whole-program

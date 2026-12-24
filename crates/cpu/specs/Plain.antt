@@ -1,0 +1,204 @@
+-- Plain memory (`Block.antt`), by where an access goes.
+--
+-- Source: https://www.nesdev.org/wiki/CPU_memory_map
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Block use Env, paged, plain, put_ram, put_wram, read, status, takes
+from Rattle.cpu.types use block-Map as Map
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_elem?-eq-get_or, get_or-set_same, length, length-set, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+split : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+split true = inl refl
+split false = inr refl
+
+on : {A : Type 0} (b : Bool) (x y : A) → b ≡ true → cond b x y ≡ x
+on true x y _ = refl
+on false x y bad = absurd (grind_qf only (bad))
+
+off : {A : Type 0} (b : Bool) (x y : A) → b ≡ false → cond b x y ≡ y
+off false x y _ = refl
+off true x y bad = absurd (grind_qf only (bad))
+
+-- The byte at `at` of a page, if the page is there.
+abbrev pub in_pages : List ℕ → Option ℕ → Option ℕ
+in_pages bytes at = elim at as (λ _. Option ℕ) [
+  | some i ↦ get_elem? bytes i
+  | none ↦ none
+]
+
+-- ---------------------------------------------------------------------------
+-- Reads
+-- ---------------------------------------------------------------------------
+
+pub plain_low : (env : Env) (ram wram : List ℕ) (a : ℕ)
+    → ltb a 8192 ≡ true
+    → plain env ram wram a ≡ get_elem? ram (a % 2048)
+unfolding plain
+plain_low env ram wram a h = on (ltb a 8192) _ _ h
+
+pub plain_hole : (env : Env) (ram wram : List ℕ) (a : ℕ)
+    → ltb a 8192 ≡ false
+    → ltb a 24576 ≡ true
+    → plain env ram wram a ≡ none
+unfolding plain
+plain_hole env ram wram a h0 h1 = off (ltb a 8192) _ _ h0 ∙ on (ltb a 24576) _ _ h1
+
+pub plain_work : (env : Env) (ram wram : List ℕ) (a : ℕ)
+    → ltb a 24576 ≡ false
+    → ltb a 32768 ≡ true
+    → plain env ram wram a ≡ in_pages wram (paged env.map.wram ((a / 4096) % 2) a)
+unfolding plain
+plain_work env ram wram a h1 h2 =
+    let h0 : ltb a 8192 ≡ false = grind (h1) in
+    off (ltb a 8192) _ _ h0 ∙ off (ltb a 24576) _ _ h1 ∙ on (ltb a 32768) _ _ h2
+
+pub plain_program : (env : Env) (ram wram : List ℕ) (a : ℕ)
+    → ltb a 32768 ≡ false
+    → ltb a 65536 ≡ true
+    → plain env ram wram a ≡ in_pages env.prg (paged env.map.prg ((a / 4096) % 8) a)
+unfolding plain
+plain_program env ram wram a h2 h3 =
+    let h0 : ltb a 8192 ≡ false = grind (h2) in
+    let h1 : ltb a 24576 ≡ false = grind (h2) in
+    off (ltb a 8192) _ _ h0 ∙ off (ltb a 24576) _ _ h1 ∙ off (ltb a 32768) _ _ h2 ∙ on (ltb a 65536) _ _ h3
+
+pub plain_beyond : (env : Env) (ram wram : List ℕ) (a : ℕ)
+    → ltb a 65536 ≡ false
+    → plain env ram wram a ≡ none
+unfolding plain
+plain_beyond env ram wram a h3 =
+    let h0 : ltb a 8192 ≡ false = grind (h3) in
+    let h1 : ltb a 24576 ≡ false = grind (h3) in
+    let h2 : ltb a 32768 ≡ false = grind (h3) in
+    off (ltb a 8192) _ _ h0 ∙ off (ltb a 24576) _ _ h1 ∙ off (ltb a 32768) _ _ h2 ∙ off (ltb a 65536) _ _ h3
+
+-- Where nothing is known of the picture chip's status register, a read is one of plain memory.
+pub read_plain_only : (env : Env) (t : ℕ) (ram wram : List ℕ) (a : ℕ)
+    → env.map.status_until ≡ 0
+    → read env t ram wram a ≡ plain env ram wram a
+unfolding read status
+read_plain_only env t ram wram a h =
+    let e : (leb 8192 a && ltb a 16384 && eqb (a % 8) 2 && ltb t env.map.status_until) ≡ false = grind (h) in
+    off (leb 8192 a && ltb a 16384 && eqb (a % 8) 2 && ltb t env.map.status_until) _ _ e
+
+-- The page of an address, if the table has it.
+pub page_at : (pages : List ℕ) (i a page : ℕ)
+    → get_elem? pages i ≡ some page
+    → paged pages i a ≡ some (page + a % 4096)
+unfolding paged
+page_at pages i a page h =
+    ap (λ (o : Option ℕ). elim o as (λ _. Option ℕ) [ | some p ↦ some (p + a % 4096) | none ↦ none ]) h
+
+-- ---------------------------------------------------------------------------
+-- Writes
+-- ---------------------------------------------------------------------------
+
+abbrev pub fits_in : List ℕ → Option ℕ → Bool
+fits_in bytes at = elim at as (λ _. Bool) [
+  | some i ↦ ltb i (length bytes)
+  | none ↦ false
+]
+
+abbrev pub put_in : List ℕ → Option ℕ → ℕ → List ℕ
+put_in bytes at v = elim at as (λ _. List ℕ) [
+  | some i ↦ set bytes i v
+  | none ↦ bytes
+]
+
+-- A plain write above work RAM is one to a page of the cartridge's RAM that takes writes.
+pub takes_high : (map : Map) (wram : List ℕ) (a : ℕ)
+    → ltb a 8192 ≡ false
+    → takes map wram a ≡ true
+    → (24576 ≤ a)
+      × (a < 32768)
+      × (map.wram_writes ≡ true)
+      × (fits_in wram (paged map.wram ((a / 4096) % 2) a) ≡ true)
+unfolding takes
+takes_high map wram a h0 h =
+    let at = fits_in wram (paged map.wram ((a / 4096) % 2) a) in
+    let by : (b : Bool) → cond b at false ≡ true → (b ≡ true) × (at ≡ true) =
+      λ b. elim b as (λ c. cond c at false ≡ true → (c ≡ true) × (at ≡ true)) [
+        | true ↦ λ e. (refl, e)
+        | false ↦ λ bad. absurd (grind_qf only (bad))
+      ] in
+    let k = by (map.wram_writes && leb 24576 a && ltb a 32768) (sym (off (ltb a 8192) _ _ h0) ∙ h) in
+    (grind (k.0), grind (k.0), grind (k.0), k.1)
+
+pub put_ram_low : (ram : List ℕ) (a v : ℕ) → ltb a 8192 ≡ true → put_ram ram a v ≡ set ram (a % 2048) v
+unfolding put_ram
+put_ram_low ram a v h = on (ltb a 8192) _ _ h
+
+pub put_ram_as : (ram : List ℕ) (a v : ℕ) → cond (ltb a 8192) (set ram (a % 2048) v) ram ≡ put_ram ram a v
+unfolding put_ram
+put_ram_as ram a v = refl
+
+pub put_ram_length : (ram : List ℕ) (a v : ℕ) → length (put_ram ram a v) ≡ length ram
+unfolding put_ram
+put_ram_length ram a v =
+    elim (split (ltb a 8192)) [
+      | inl h ↦ ap length (on (ltb a 8192) _ ram h) ∙ length-set ram (a % 2048) v
+      | inr h ↦ ap length (off (ltb a 8192) _ ram h)
+    ]
+
+pub put_wram_low : (map : Map) (wram : List ℕ) (a v : ℕ) → ltb a 8192 ≡ true → put_wram map wram a v ≡ wram
+unfolding put_wram
+put_wram_low map wram a v h = on (ltb a 8192) wram _ h
+
+pub put_wram_high : (map : Map) (wram : List ℕ) (a v : ℕ)
+    → ltb a 8192 ≡ false
+    → put_wram map wram a v ≡ put_in wram (paged map.wram ((a / 4096) % 2) a) v
+unfolding put_wram
+put_wram_high map wram a v h = off (ltb a 8192) wram _ h
+
+put_in_length : (bytes : List ℕ) (at : Option ℕ) (v : ℕ) → length (put_in bytes at v) ≡ length bytes
+put_in_length bytes (some i) v = length-set bytes i v
+put_in_length bytes none v = refl
+
+pub put_wram_length : (map : Map) (wram : List ℕ) (a v : ℕ) → length (put_wram map wram a v) ≡ length wram
+put_wram_length map wram a v =
+    elim (split (ltb a 8192)) [
+      | inl h ↦ ap length (put_wram_low map wram a v h)
+      | inr h ↦
+          ap length (put_wram_high map wram a v h)
+          ∙ put_in_length wram (paged map.wram ((a / 4096) % 2) a) v
+    ]
+
+put_in_back : (bytes : List ℕ) (at : Option ℕ) (v : ℕ)
+    → fits_in bytes at ≡ true
+    → in_pages (put_in bytes at v) at ≡ some v
+put_in_back bytes (some i) v h =
+    let lt : i < length bytes = grind (h) in
+    let lt2 : i < length (set bytes i v) = subst (λ (n : ℕ). i < n) (sym (length-set bytes i v)) lt in
+    get_elem?-eq-get_or (set bytes i v) 0 lt2 ∙ ap (λ (b : ℕ). some b) (get_or-set_same bytes i v 0 lt)
+put_in_back bytes none v bad = absurd (grind_qf only (bad))
+
+-- What a plain write wrote can be read back.
+pub plain_back : (env : Env) (ram wram : List ℕ) (a v : ℕ)
+    → length ram ≡ 2048
+    → takes env.map wram a ≡ true
+    → plain env (put_ram ram a v) (put_wram env.map wram a v) a ≡ some v
+plain_back env ram wram a v hram ht =
+    elim (split (ltb a 8192)) [
+      | inl h0 ↦
+          let i = a % 2048 in
+          let lt : i < length ram = omega (hram) in
+          let lt2 : i < length (set ram i v) = subst (λ (n : ℕ). i < n) (sym (length-set ram i v)) lt in
+          plain_low env (put_ram ram a v) (put_wram env.map wram a v) a h0
+          ∙ ap (λ (r : List ℕ). get_elem? r i) (put_ram_low ram a v h0)
+          ∙ get_elem?-eq-get_or (set ram i v) 0 lt2
+          ∙ ap (λ (b : ℕ). some b) (get_or-set_same ram i v 0 lt)
+      | inr h0 ↦
+          let k = takes_high env.map wram a h0 ht in
+          let h1 : ltb a 24576 ≡ false = grind (k.0) in
+          let h2 : ltb a 32768 ≡ true = grind (k.1) in
+          let at = paged env.map.wram ((a / 4096) % 2) a in
+          plain_work env (put_ram ram a v) (put_wram env.map wram a v) a h1 h2
+          ∙ ap (λ (w : List ℕ). in_pages w at) (put_wram_high env.map wram a v h0)
+          ∙ put_in_back wram at v k.3
+    ]
