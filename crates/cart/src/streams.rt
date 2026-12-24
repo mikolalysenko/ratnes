@@ -1,0 +1,387 @@
+//! The levels of the sound chips over many cycles, from one change to the next.
+//!
+//! Each channel goes its own way, so that a stretch's changes are those of its
+//! channels put in order. The chip's state is left alone here: `many_sound`
+//! takes it through the same cycles in one step.
+#![dialect(Rust)]
+
+use crate::board::fme7_sound::{ssg_ramp, SSG_VRAM};
+use crate::board::mmc5::vram_byte;
+use crate::board::mmc5_sound::{mmc5_high, FIRST, FRAME, FRAME_CYCLES, HALF, MMC5_VRAM, SECOND};
+use crate::board::ntbank_n163::{n163_level_of, N163_VRAM};
+use crate::board::ntbank_vrc6::{vrc6_period, VRC6_VRAM};
+use crate::board::sound::{chip_byte, vram_word, Sound, CHIP};
+use crate::heard::{add, HeldSound};
+
+fn least(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+/// A wave of two levels. Its next change is after `next` cycles from the start
+/// of the stretch, `u32::MAX` if there is none.
+#[derive(Clone, Copy)]
+struct Wave {
+    next: u32,
+    /// The level that comes with the change, and its cycles.
+    level: u16,
+    cycles: u32,
+    /// The same for the change after it.
+    other: u16,
+    rest: u32,
+}
+
+const FLAT: Wave = Wave { next: u32::MAX, level: 0, cycles: 0, other: 0, rest: 0 };
+
+/// Takes the wave past its change and gives the level that it has then.
+fn turn(w: &mut Wave) -> u16 {
+    let was = *w;
+    *w = Wave { next: was.next + was.cycles, level: was.other, cycles: was.rest, other: was.level, rest: was.cycles };
+    was.level
+}
+
+// Nintendo MMC5. https://www.nesdev.org/wiki/MMC5_audio
+
+/// Cycles before the one with the next step of the envelopes.
+pub fn mmc5_room(vram: &[u8]) -> u32 {
+    if vram.len() < MMC5_VRAM { 0 } else { FRAME_CYCLES.saturating_sub(1 + vram_word(vram, FRAME)) as u32 }
+}
+
+/// `cycles`, no more than `mmc5_room`, from the level `now` on.
+pub fn mmc5(vram: &[u8], now: Sound, cycles: u32, out: &mut Vec<HeldSound>) {
+    let mut now = now;
+    let mut first = mmc5_wave(vram, FIRST);
+    let mut second = mmc5_wave(vram, SECOND);
+    let mut from: u32 = 0;
+    loop {
+        let at = least(first.next, second.next);
+        if at >= cycles {
+            break;
+        }
+        if at > from {
+            add(out, now, at - from);
+            from = at;
+        }
+        if first.next == at {
+            now.level = turn(&mut first);
+        }
+        if second.next == at {
+            now.second = turn(&mut second);
+        }
+    }
+    add(out, now, cycles - from);
+}
+
+/// The timers count in every second cycle.
+fn mmc5_wave(vram: &[u8], at: usize) -> Wave {
+    let control = vram_byte(vram, at);
+    let volume = if control & 0x10 != 0 { control & 0x0F } else { vram_byte(vram, at + 9) } as u16;
+    if vram_byte(vram, at + 6) == 0 || volume == 0 {
+        return FLAT;
+    }
+    let duty = control >> 6;
+    let place = vram_byte(vram, at + 5);
+    let high = mmc5_high(duty, place);
+    let mut alike: u32 = 1;
+    while alike < 8 && mmc5_high(duty, ((place & 0x07) + alike as u8) & 0x07) == high {
+        alike += 1;
+    }
+    let step = ((vram_word(vram, at + 1) & 0x07FF) as u32 + 1) * 2;
+    let half: u32 = if vram_byte(vram, HALF) != 0 { 1 } else { 0 };
+    let next = vram_word(vram, at + 3) as u32 * 2 + 1 - half + (alike - 1) * step;
+    let up = match duty { 0 => 1, 1 => 2, 2 => 4, _ => 6 } * step;
+    let down = 8 * step - up;
+    if high {
+        Wave { next, level: 0, cycles: down, other: volume, rest: up }
+    } else {
+        Wave { next, level: volume, cycles: up, other: 0, rest: down }
+    }
+}
+
+// Konami VRC6. https://www.nesdev.org/wiki/VRC6_audio
+
+/// Whether the chip is one that `vrc6` can tell about.
+pub fn vrc6_runs(vram: &[u8]) -> bool {
+    vram.len() >= VRC6_VRAM && chip_byte(vram, 9) & 0x01 == 0
+}
+
+struct Saw {
+    next: u32,
+    step: u32,
+    place: u8,
+    level: u8,
+    rate: u8,
+}
+
+pub fn vrc6(vram: &[u8], now: Sound, cycles: u32, out: &mut Vec<HeldSound>) {
+    let mut now = now;
+    let mut pulse = [vrc6_wave(vram, 0), vrc6_wave(vram, 1)];
+    let mut levels = [vrc6_pulse(vram, 0, &pulse[0]), vrc6_pulse(vram, 1, &pulse[1])];
+    let mut saw = vrc6_saw(vram);
+    let mut from: u32 = 0;
+    loop {
+        let at = least(least(pulse[0].next, pulse[1].next), saw.next);
+        if at >= cycles {
+            break;
+        }
+        if at > from {
+            add(out, now, at - from);
+            from = at;
+        }
+        if pulse[0].next == at {
+            levels[0] = turn(&mut pulse[0]);
+        }
+        if pulse[1].next == at {
+            levels[1] = turn(&mut pulse[1]);
+        }
+        if saw.next == at {
+            vrc6_saw_step(&mut saw);
+        }
+        now.level = levels[0] + levels[1] + (saw.level >> 3) as u16;
+    }
+    add(out, now, cycles - from);
+}
+
+fn vrc6_left(vram: &[u8], channel: usize) -> u32 {
+    vram_word(vram, CHIP + 10 + channel * 3) as u32
+}
+
+/// The level before the wave's first change.
+fn vrc6_pulse(vram: &[u8], channel: usize, wave: &Wave) -> u16 {
+    if wave.next != u32::MAX {
+        return wave.other;
+    }
+    let duty = chip_byte(vram, channel * 3);
+    let on = chip_byte(vram, channel * 3 + 2) & 0x80 != 0 && duty & 0x80 != 0;
+    if on { (duty & 0x0F) as u16 } else { 0 }
+}
+
+fn vrc6_wave(vram: &[u8], channel: usize) -> Wave {
+    let duty = chip_byte(vram, channel * 3);
+    let volume = (duty & 0x0F) as u16;
+    if chip_byte(vram, channel * 3 + 2) & 0x80 == 0 || duty & 0x80 != 0 || volume == 0 {
+        return FLAT;
+    }
+    let width = (duty >> 4) & 0x07;
+    let place = chip_byte(vram, 12 + channel * 3);
+    let high = place as u32 + width as u32 >= 15;
+    let mut alike: u32 = 1;
+    while alike < 16 && ((((place & 0x0F) as u32 + alike) & 0x0F) + width as u32 >= 15) == high {
+        alike += 1;
+    }
+    let step = vrc6_period(vram, channel) as u32 + 1;
+    let next = vrc6_left(vram, channel) + (alike - 1) * step;
+    let up = (width as u32 + 1) * step;
+    let down = 16 * step - up;
+    if high {
+        Wave { next, level: 0, cycles: down, other: volume, rest: up }
+    } else {
+        Wave { next, level: volume, cycles: up, other: 0, rest: down }
+    }
+}
+
+fn vrc6_saw(vram: &[u8]) -> Saw {
+    let on = chip_byte(vram, 8) & 0x80 != 0;
+    let rate = chip_byte(vram, 6) & 0x3F;
+    let level = chip_byte(vram, 19);
+    Saw {
+        next: if on && (rate != 0 || level != 0) { vrc6_left(vram, 2) } else { u32::MAX },
+        step: vrc6_period(vram, 2) as u32 + 1,
+        place: chip_byte(vram, 18) & 0x0F,
+        level,
+        rate,
+    }
+}
+
+fn vrc6_saw_step(saw: &mut Saw) {
+    if saw.place >= 13 {
+        saw.place = 0;
+        saw.level = 0;
+    } else {
+        if saw.place & 0x01 != 0 {
+            saw.level = saw.level.wrapping_add(saw.rate);
+        }
+        saw.place += 1;
+    }
+    saw.next += saw.step;
+}
+
+// Namco 163. https://www.nesdev.org/wiki/Namco_163_audio
+
+/// Unlike the others this takes the chip along, for its waves lie in the
+/// memory in which it keeps their phases. Gives false if `vram` is too short.
+pub fn n163(vram: &mut [u8], now: Sound, cycles: u32, out: &mut Vec<HeldSound>) -> bool {
+    let ram: &mut [u8; N163_VRAM] = match vram.first_chunk_mut::<N163_VRAM>() {
+        Some(ram) => ram,
+        None => return false,
+    };
+    let wait = 14u32.saturating_sub(ram[129] as u32);
+    if cycles <= wait {
+        ram[129] += cycles as u8;
+        add(out, now, cycles);
+        return true;
+    }
+    let mut now = now;
+    if wait > 0 {
+        add(out, now, wait);
+    }
+    let past = cycles - wait - 1;
+    let mut left = past / 15;
+    while left > 0 {
+        now.level = n163_level_of(n163_turn(ram));
+        add(out, now, 15);
+        left -= 1;
+    }
+    now.level = n163_level_of(n163_turn(ram));
+    add(out, now, 1 + past % 15);
+    ram[129] = (past % 15) as u8;
+    true
+}
+
+/// `n163_update`, and what the converter has from then on.
+fn n163_turn(ram: &mut [u8; N163_VRAM]) -> u8 {
+    let turn = ram[130] & 0x07;
+    let base = 0x78 - 8 * turn as usize;
+    let top = ram[base + 4] as u32;
+    let step = ram[base] as u32 + ram[base + 2] as u32 * 256 + (top & 0x03) * 65536;
+    let around = (256 - (top & 0xFC)) * 65536;
+    let mut phase = ram[base + 1] as u32 + ram[base + 3] as u32 * 256 + ram[base + 5] as u32 * 65536 + step;
+    if phase >= around {
+        phase %= around;
+    }
+    let position = ((phase >> 16) as usize + ram[base + 6] as usize) & 0xFF;
+    let pair = ram[position / 2];
+    let sample = if position & 1 == 0 { pair & 0x0F } else { pair >> 4 };
+    let held = sample + (ram[base + 7] & 0x0F) * 16;
+    let last = (ram[0x7F] >> 4) & 0x07;
+    ram[base + 1] = phase as u8;
+    ram[base + 3] = (phase >> 8) as u8;
+    ram[base + 5] = (phase >> 16) as u8;
+    ram[130] = if turn >= last { 0 } else { turn + 1 };
+    ram[131] = held;
+    held
+}
+
+// Sunsoft 5B. https://www.nesdev.org/wiki/Sunsoft_5B_audio
+
+/// A counter: the steps up to its next turn, and between two turns.
+#[derive(Clone, Copy)]
+struct Count {
+    next: u32,
+    period: u32,
+}
+
+/// What the chip's three channels look at.
+struct Ssg {
+    tones: [Count; 3],
+    noise: Count,
+    envelope: Count,
+    /// Of each channel: its volume register, and whether its tone and its
+    /// noise are off.
+    volume: [u8; 3],
+    no_tone: [bool; 3],
+    no_noise: [bool; 3],
+    outputs: u8,
+    shifter: u32,
+    shape: u8,
+    place: u8,
+}
+
+pub fn ssg_runs(vram: &[u8]) -> bool {
+    vram.len() >= SSG_VRAM
+}
+
+pub fn ssg(vram: &[u8], now: Sound, cycles: u32, out: &mut Vec<HeldSound>) {
+    let mut now = now;
+    // The first step is in the cycle after so many.
+    let wait = 15u32.saturating_sub(chip_byte(vram, 17) as u32);
+    let mut s = ssg_state(vram);
+    let mut from: u32 = 0;
+    loop {
+        let tones = least(s.tones[0].next, least(s.tones[1].next, s.tones[2].next));
+        let step = least(tones, least(s.noise.next, s.envelope.next));
+        if step >= 0x0800_0000 || wait + 16 * step >= cycles {
+            break;
+        }
+        let at = wait + 16 * step;
+        if at > from {
+            add(out, now, at - from);
+            from = at;
+        }
+        ssg_step(&mut s, step);
+        now.level = ssg_level(&s, 0);
+        now.second = ssg_level(&s, 1);
+        now.third = ssg_level(&s, 2);
+    }
+    add(out, now, cycles - from);
+}
+
+/// A counter that goes up and begins again as it gets to its period. If
+/// nobody hears it, it never turns.
+fn count(vram: &[u8], at: usize, period: u32, heard: bool) -> Count {
+    let now = vram_word(vram, CHIP + at) as u32;
+    let next = if now + 1 >= period { 0 } else { period - now - 1 };
+    Count { next: if heard { next } else { u32::MAX }, period: if period == 0 { 1 } else { period } }
+}
+
+fn ssg_state(vram: &[u8]) -> Ssg {
+    let off = chip_byte(vram, 7);
+    let volume = [chip_byte(vram, 8), chip_byte(vram, 9), chip_byte(vram, 10)];
+    let loud = [volume[0] & 0x1F != 0, volume[1] & 0x1F != 0, volume[2] & 0x1F != 0];
+    let no_tone = [off & 1 != 0, off & 2 != 0, off & 4 != 0];
+    let no_noise = [off & 8 != 0, off & 16 != 0, off & 32 != 0];
+    let hiss = loud[0] && !no_noise[0] || loud[1] && !no_noise[1] || loud[2] && !no_noise[2];
+    let ramps = (volume[0] | volume[1] | volume[2]) & 0x10 != 0;
+    let tone = |c: usize| count(vram, 18 + c * 2, vram_word(vram, CHIP + c * 2) as u32 & 0x0FFF, loud[c] && !no_tone[c]);
+    Ssg {
+        tones: [tone(0), tone(1), tone(2)],
+        noise: count(vram, 24, (chip_byte(vram, 6) & 0x1F) as u32, hiss),
+        envelope: count(vram, 26, vram_word(vram, CHIP + 11) as u32, ramps),
+        volume,
+        no_tone,
+        no_noise,
+        outputs: chip_byte(vram, 28),
+        shifter: chip_byte(vram, 29) as u32 + chip_byte(vram, 30) as u32 * 256 + (chip_byte(vram, 31) & 0x01) as u32 * 65536,
+        shape: chip_byte(vram, 13),
+        place: chip_byte(vram, 32) & 0x3F,
+    }
+}
+
+/// Everything that turns in this step.
+fn ssg_step(s: &mut Ssg, step: u32) {
+    let mut c: usize = 0;
+    while c < 3 {
+        if s.tones[c].next == step {
+            s.tones[c].next += s.tones[c].period;
+            s.outputs ^= 1 << c;
+        }
+        c += 1;
+    }
+    if s.noise.next == step {
+        s.noise.next += s.noise.period;
+        if s.outputs & 0x08 != 0 {
+            let bits = s.shifter;
+            let next = if bits >> 16 == (bits >> 13) & 1 { 1 } else { 0 };
+            s.shifter = (bits & 0xFFFF) << 1 | next;
+        }
+        s.outputs ^= 0x08;
+    }
+    if s.envelope.next == step {
+        s.envelope.next += s.envelope.period;
+        s.place = if s.place < 63 { s.place + 1 } else if s.shape & 0x09 == 0x08 { 0 } else { 32 };
+    }
+}
+
+fn ssg_level(s: &Ssg, c: usize) -> u16 {
+    let tone = s.no_tone[c] || s.outputs & (1 << c) != 0;
+    let noise = s.no_noise[c] || s.shifter & 0x10000 == 0;
+    let volume = s.volume[c];
+    if !tone || !noise {
+        0
+    } else if volume & 0x10 != 0 {
+        ssg_ramp(s.shape, s.place) as u16
+    } else if volume & 0x0F == 0 {
+        0
+    } else {
+        ((volume & 0x0F) * 2 + 1) as u16
+    }
+}

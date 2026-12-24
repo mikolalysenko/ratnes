@@ -1,6 +1,6 @@
 """How fast every game of a folder runs, and which are slow.
 
-    python3 -B tools/bench/sweep.py EXE [--frames N] [--below X] [--repeat N] [--seed S]
+    python3 -B tools/bench/sweep.py EXE [--race play] [--frames N] [--below X] [--repeat N] [--seed S]
     python3 -B tools/bench/sweep.py EXE --check compare-state [--part 1/8] ..
 
 Every game runs until it is X times as fast as real time, N times at most, and its best run
@@ -63,6 +63,7 @@ def main():
     parser.add_argument("--repeat", type=int, default=10)
     parser.add_argument("--yardstick", default="", help="as with speed.py, for the games that stay below X")
     parser.add_argument("--seed", default="5")
+    parser.add_argument("--race", default="quick", help="quick: no picture and no sound; draw: with a picture; play: with both")
     parser.add_argument("--check", default="", help="compare, compare-state or another mode of racecheck")
     parser.add_argument("--part", default="1/1", help="K/N: only each Nth game, from the Kth on")
     args = parser.parse_args()
@@ -86,7 +87,7 @@ def main():
                 print(f"       -  {archive.stem}: {wrong!r}", flush=True)
                 continue
             rom.write_bytes(data)
-            command = [args.exe, "quick", str(rom), str(args.frames), args.seed]
+            command = [args.exe, args.race, str(rom), str(args.frames), args.seed]
             times, words = timed(command, args.frames, archive.stem, args.repeat, args.below, yardstick)
             if times is None:
                 failed += 1

@@ -262,11 +262,14 @@ fn height(ctrl: u8) -> i32 {
     if ctrl & 0x20 != 0 { 16 } else { 8 }
 }
 
-/// What evaluation leaves of a line, when fewer than eight sprites are on it.
+/// What evaluation finds for a line.
 pub struct Found {
-    pub count: usize,
+    /// The sprites that the second memory has room for.
+    count: usize,
     last_in: bool,
     zero: bool,
+    /// The eighth of them, by its number in OAM.
+    eighth: usize,
 }
 
 /// Which of the eight sprites from byte `from` of OAM on are on the line `row`:
@@ -279,10 +282,9 @@ fn inside(oam: &[u8; 256], from: usize, row: u8, tall: u8) -> u64 {
     on.to_bitmask() & 0x1111_1111
 }
 
-/// Fills the second sprite memory for the next line. Gives a count of eight
-/// or more, and no promise about the memory, when there are that many.
+/// Fills the second sprite memory for the next line.
 pub fn evaluate(ppu: &mut Ppu) -> Found {
-    let mut found = Found { count: 0, last_in: false, zero: false };
+    let mut found = Found { count: 0, last_in: false, zero: false, eighth: 0 };
     let mut next = [0xFFu8; 32];
     let row = ppu.scanline as u8;
     let tall = height(ppu.ctrl_out) as u8;
@@ -291,10 +293,6 @@ pub fn evaluate(ppu: &mut Ppu) -> Found {
         let mut here = inside(&ppu.oam, k * 32, row, tall);
         while here != 0 {
             let at = k * 32 + here.trailing_zeros() as usize;
-            if found.count >= 7 {
-                found.count = 8;
-                return found;
-            }
             let to = found.count * 4;
             next[to] = ppu.oam[at];
             next[to + 1] = ppu.oam[at + 1];
@@ -304,6 +302,11 @@ pub fn evaluate(ppu: &mut Ppu) -> Found {
             found.zero = found.zero || at == 0;
             found.last_in = at == 252;
             here &= here - 1;
+            if found.count == 8 {
+                found.eighth = at / 4;
+                ppu.spr.secondary_oam = next;
+                return found;
+            }
         }
         k += 1;
     }
@@ -373,9 +376,6 @@ pub fn picture(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clock
         return 0;
     }
     let found = evaluate(ppu);
-    if found.count >= 8 {
-        return 0;
-    }
     let v = ppu.v;
     strike(ppu, cart, pages, v);
     // The last pixels are still on their way out.
@@ -636,6 +636,11 @@ fn spend_sprites(ppu: &mut Ppu) {
 
 /// The evaluation's own registers at dot 257.
 fn end_evaluation(ppu: &mut Ppu, found: &Found) {
+    if found.count == 8 {
+        ppu.spr.sprite0_in_next = found.zero;
+        end_crowded(ppu, found.eighth);
+        return;
+    }
     let open = found.count * 4;
     // The pair of dots in which the last sprite was done.
     let done = 64 + 3 * found.count;
@@ -650,6 +655,68 @@ fn end_evaluation(ppu: &mut Ppu, found: &Found) {
     ppu.spr.fetch_row = (ppu.scanline & 0xFF).wrapping_sub(ppu.oam[(92 - done) * 4] as u16);
     ppu.spr.fetch_tile = ppu.spr.secondary_oam[open];
     ppu.oam_addr = ((96 - done) * 4) as u8;
+}
+
+/// The same with the second memory full since sprite `eighth`. Evaluation goes
+/// on and takes the bytes of the later sprites for their lines askew. One that
+/// fits raises the overflow flag and ends it.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+fn end_crowded(ppu: &mut Ppu, eighth: usize) {
+    let row = ppu.scanline as u8;
+    let tall = height(ppu.ctrl_out) as u8;
+    // Each step takes a pair of dots; 96 of them fill the line.
+    let mut k: usize = eighth + 25;
+    let mut addr = (eighth as u8).wrapping_add(1).wrapping_mul(4);
+    let mut ended = eighth == 63;
+    let mut step: u8 = 0;
+    let mut copies = false;
+    let mut over = false;
+    let mut y: u8 = 0;
+    let mut copying = false;
+    while k < 96 {
+        if ended && step == 0 {
+            // Nothing is looked for any more.
+            if k <= 92 {
+                y = ppu.oam[addr.wrapping_add(4 * (92 - k) as u8) as usize];
+                copying = false;
+            }
+            addr = addr.wrapping_add(4 * (96 - k) as u8);
+            over = over || copies;
+            copies = false;
+            break;
+        }
+        let byte = ppu.oam[addr as usize] & (if addr & 3 == 2 { 0xE3 } else { 0xFF });
+        if k == 92 {
+            y = byte;
+            copying = step != 0;
+        }
+        over = over || copies;
+        copies = step != 0 || row >= byte && row - byte < tall;
+        if copies {
+            ended = true;
+            step = (step + 1) & 3;
+        }
+        let stays = copies && addr & 3 != 3;
+        let last = addr & 0xFC == 0xFC && !stays;
+        let low = if step != 0 || !ended && !last { addr.wrapping_add(1) & 3 } else { 0 };
+        addr = (if stays { addr & 0xFC } else { (addr & 0xFC).wrapping_add(4) }) | low;
+        ended = ended || last;
+        k += 1;
+    }
+    let first = ppu.spr.secondary_oam[0];
+    let from = (ppu.scanline & 0xFF).wrapping_sub(y as u16);
+    ppu.sprite_overflow = ppu.sprite_overflow || over;
+    ppu.sprite_overflow_pending = copies;
+    ppu.spr.oam2_addr = 0;
+    ppu.spr.oam2_overflow = false;
+    ppu.spr.eval_copy_step = step;
+    ppu.spr.eval_end = ended;
+    ppu.spr.eval_copies = copies;
+    ppu.spr.eval_from = 0;
+    ppu.spr.oam_read_latch = first;
+    ppu.spr.fetch_row = if copying { from | 0x8000 } else { from };
+    ppu.spr.fetch_tile = first;
+    ppu.oam_addr = addr;
 }
 
 /// Dots 2 to 256 of the line before the picture. Needs `settled` and

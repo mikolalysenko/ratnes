@@ -7,10 +7,9 @@
 
 use crate::{Apu, Levels};
 use crate::dmc::Dmc;
-use crate::many::{calm_cycles, run_timers};
+use crate::many::{calm_cycles, run_timers, shifted};
 use crate::noise::Noise;
 use crate::pulse::Pulse;
-use crate::triangle::Triangle;
 
 /// Levels that the chip put out in as many cycles in a row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,102 +46,134 @@ pub fn add(out: &mut Vec<Held>, levels: Levels, cycles: u32) {
     out.push(Held { levels, cycles });
 }
 
+/// When each channel's level changes next, in cycles from the start of a
+/// stretch in which only the timers run: `u32::MAX` if it doesn't.
+#[derive(Clone, Copy)]
+struct Changes {
+    pulse1: Wave,
+    pulse2: Wave,
+    triangle: u32,
+    noise: u32,
+    dmc: u32,
+}
+
+/// A pulse channel's wave: two levels, one after the other.
+#[derive(Clone, Copy)]
+struct Wave {
+    next: u32,
+    /// The level that comes with the change, and its cycles.
+    level: u8,
+    cycles: u32,
+    /// The same for the change after it.
+    other: u8,
+    rest: u32,
+}
+
 /// `many::run_timers` with the levels.
 fn timers(apu: &mut Apu, cycles: u32, out: &mut Vec<Held>) {
-    let mut left = cycles;
     let mut now = apu.levels();
-    while left > 0 {
-        let others = lasts(apu);
-        let triangle = triangle_lasts(&apu.triangle);
-        if triangle < others && triangle < left {
-            // Often only this one changes for a long time.
-            let n = least(others, left);
-            waves(apu, now, n, out);
-            run_timers(apu, n);
-            now = apu.levels();
-            left -= n;
-            continue;
+    let mut next = changes(apu);
+    let mut noise = apu.noise;
+    let mut dmc = apu.dmc;
+    let mut step: u32 = 0;
+    let mut from: u32 = 0;
+    loop {
+        let at = first(&next);
+        if at >= cycles {
+            break;
         }
-        let same = least(others, triangle);
-        if same >= left {
-            add(out, now, left);
-            run_timers(apu, left);
-            return;
+        if at > from {
+            add(out, now, at - from);
+            from = at;
         }
-        if same > 0 {
-            add(out, now, same);
+        if at == next.triangle {
+            step += 1;
+            now.triangle = apu.triangle.output_after(step);
+            next.triangle = at + apu.triangle.timer_period as u32 + 1;
         }
-        run_timers(apu, same + 1);
-        now = apu.levels();
-        add(out, now, 1);
-        left -= same + 1;
+        if at == next.pulse1.next {
+            now.pulse1 = turn(&mut next.pulse1);
+        }
+        if at == next.pulse2.next {
+            now.pulse2 = turn(&mut next.pulse2);
+        }
+        if at == next.noise {
+            now.noise = shift(&mut noise);
+            next.noise = at + noise_shifts(&noise) * noise.period_value() as u32;
+        }
+        if at == next.dmc {
+            dmc.clock_output_unit();
+            now.dmc = dmc.output();
+            next.dmc = if dmc_rests(&dmc) { u32::MAX } else { at + dmc.rate_value() as u32 };
+        }
     }
+    add(out, now, cycles - from);
+    run_timers(apu, cycles);
 }
 
-/// The levels of the next `cycles`, in which only the triangle's changes. It
-/// does so before they are over.
-fn waves(apu: &Apu, now: Levels, cycles: u32, out: &mut Vec<Held>) {
-    let t = &apu.triangle;
-    let first = t.timer_counter as u32;
-    if first > 0 {
-        add(out, now, first);
-    }
-    let period = t.timer_period as u32 + 1;
-    let mut levels = now;
-    let mut left = cycles - first;
-    let mut steps: u32 = 0;
-    while left > 0 {
-        steps += 1;
-        levels.triangle = t.output_after(steps);
-        let n = least(period, left);
-        out.push(Held { levels, cycles: n });
-        left -= n;
-    }
-}
-
-/// Cycles that leave all levels but the triangle channel's as they are, as
-/// long as only the timers run.
-fn lasts(apu: &Apu) -> u32 {
-    let one = pulse_lasts(&apu.pulse1, apu.swapped_duty);
-    let two = pulse_lasts(&apu.pulse2, apu.swapped_duty);
-    let halves = least(one, two);
-    // The pulse channels' timers run in each second cycle.
-    let pulses = if halves > 0x4000_0000 { u32::MAX } else { halves * 2 + (if apu.odd_cycle { 0 } else { 1 }) };
-    least(pulses, least(noise_lasts(&apu.noise), dmc_lasts(&apu.dmc)))
+fn first(next: &Changes) -> u32 {
+    least(least(next.pulse1.next, next.pulse2.next), least(next.triangle, least(next.noise, next.dmc)))
 }
 
 fn least(a: u32, b: u32) -> u32 {
     if a < b { a } else { b }
 }
 
-/// Clocks of a timer before it has gone round for the `k`th time.
-fn before(counter: u32, period: u32, k: u32) -> u32 {
-    counter + (k - 1) * period
-}
-
-/// Clocks of the timer that leave the level, `u32::MAX` if all do.
-fn pulse_lasts(p: &Pulse, swapped: bool) -> u32 {
-    if !p.length.is_active() || p.sweep.is_muting(p.timer_period) || p.envelope.output() == 0 {
-        return u32::MAX;
+fn changes(apu: &Apu) -> Changes {
+    let t = &apu.triangle;
+    let noise = &apu.noise;
+    let hisses = noise.length.is_active() && noise.envelope.output() != 0;
+    Changes {
+        pulse1: wave(&apu.pulse1, apu.swapped_duty, apu.odd_cycle),
+        pulse2: wave(&apu.pulse2, apu.swapped_duty, apu.odd_cycle),
+        triangle: if t.linear_counter > 0 && t.length.is_active() { t.timer_counter as u32 } else { u32::MAX },
+        noise: if hisses { noise.timer_counter as u32 + (noise_shifts(noise) - 1) * noise.period_value() as u32 } else { u32::MAX },
+        dmc: if dmc_rests(&apu.dmc) { u32::MAX } else { apu.dmc.timer_counter as u32 },
     }
-    before(p.timer_counter as u32, p.timer_period as u32 + 1, p.steps_alike(swapped))
 }
 
-fn triangle_lasts(t: &Triangle) -> u32 {
-    if t.linear_counter > 0 && t.length.is_active() { t.timer_counter as u32 } else { u32::MAX }
+/// The channel's timer runs in each second cycle, the next one if `odd`.
+/// https://www.nesdev.org/wiki/APU_Pulse
+fn wave(p: &Pulse, swapped: bool, odd: bool) -> Wave {
+    let volume = p.envelope.output();
+    if !p.length.is_active() || p.sweep.is_muting(p.timer_period) || volume == 0 {
+        return Wave { next: u32::MAX, level: 0, cycles: 0, other: 0, rest: 0 };
+    }
+    let step = (p.timer_period as u32 + 1) * 2;
+    let high = Pulse::high_steps(p.duty, swapped) * step;
+    let low = 8 * step - high;
+    let next = p.timer_counter as u32 * 2 + (if odd { 0 } else { 1 }) + (p.steps_alike(swapped) - 1) * step;
+    if p.output_for(swapped) != 0 {
+        Wave { next, level: 0, cycles: low, other: volume, rest: high }
+    } else {
+        Wave { next, level: volume, cycles: high, other: 0, rest: low }
+    }
 }
 
-/// Bits of the register that are like the lowest reach it unchanged.
+/// Takes the wave past its change and gives the level that it has then.
+fn turn(w: &mut Wave) -> u8 {
+    let was = *w;
+    *w = Wave { next: was.next + was.cycles, level: was.other, cycles: was.rest, other: was.level, rest: was.cycles };
+    was.level
+}
+
+/// Shifts of the register up to the first that may bring the other level: the
+/// bits that are like the lowest reach it unchanged.
 /// https://www.nesdev.org/wiki/APU_Noise
-fn noise_lasts(noise: &Noise) -> u32 {
-    if !noise.length.is_active() || noise.envelope.output() == 0 {
-        return u32::MAX;
-    }
+fn noise_shifts(noise: &Noise) -> u32 {
     let bits = noise.shift as u32;
     let other = if bits & 1 != 0 { !bits } else { bits };
-    before(noise.timer_counter as u32, noise.period_value() as u32, (other | 0x8000).trailing_zeros())
+    (other | 0x8000).trailing_zeros()
 }
 
-fn dmc_lasts(d: &Dmc) -> u32 {
-    if d.silence && d.sample_buffer.is_none() { u32::MAX } else { d.timer_counter as u32 }
+/// As many shifts, and the level after them.
+fn shift(noise: &mut Noise) -> u8 {
+    noise.shift = shifted(noise.shift as u32, noise.mode, noise_shifts(noise)) as u16;
+    noise.output()
+}
+
+/// Whether the output unit has nothing to shift out and nothing at hand.
+/// https://www.nesdev.org/wiki/APU_DMC
+fn dmc_rests(d: &Dmc) -> bool {
+    d.silence && d.sample_buffer.is_none()
 }
