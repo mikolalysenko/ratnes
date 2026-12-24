@@ -423,6 +423,42 @@ def check_inc_2007(rom):
     return problems + ([] if sorted(phases) == list("0123") else ["the phases are %s" % phases])
 
 
+# --- Writes to the PPU while M2 is high and the CPU's byte isn't on the bus yet ---
+
+def in_each_position(rom):
+    """The picture after 200 frames for each position of the PPU's clock against the CPU's."""
+    shown = [show(rom, 200, alignment=alignment).rows for alignment in range(4)]
+    return [[tuple(tuple(p) for p in row) for row in rows] for rows in shown]
+
+
+def one_of_four(found, what):
+    return [] if sorted(map(bool, found)) == [False] * 3 + [True] else ["%s in the positions %s" % (what, found)]
+
+
+def check_scroll_race(rom):
+    """A register is written in dot 257 of every third line, as `v` takes the scroll from `t`. In one position of
+    the clocks a dot ends between M2's rise and the CPU's byte, and the next line shows what the byte that was
+    on the bus says. The program's author: "It only occurs reliably on one of the four possible CPU-PPU
+    alignments." In another they saw it at times; docs/test-roms.md has the counts from a second console."""
+    found, problems = [], []
+    for alignment, rows in enumerate(in_each_position(rom)):
+        wrong = []
+        for top in range(0, 192, 8):
+            block = rows[top:top + 8]
+            usual = max(block, key=block.count)
+            wrong += [top + n for n in range(8) if block[n] != usual]
+        found.append(bool(wrong))
+        if wrong and wrong != list(range(wrong[0], 192, 3)):
+            problems.append("position %d: not every third line: %s" % (alignment, wrong))
+    return problems + one_of_four(found, "wrong lines")
+
+
+def check_monochrome_race(rom):
+    """$00 is written to $2101 all the time, so greyscale is on for as long as the $21 stays on the bus, and in one
+    position of the clocks a pixel catches it: white dots on black, or nothing."""
+    return one_of_four([any(max(p) > 0x80 for row in rows for p in row) for rows in in_each_position(rom)], "dots")
+
+
 class SuiteMatrix:
     """Runs what `checks` has a judge for and compares with the lines of `expected`. A judge takes the
     path of the ROM and gives a list of what is wrong."""
@@ -515,8 +551,13 @@ CHECKS = {
     FORUM + "mmc1atest/mmc1atest.nes": check_mmc1a,
     FORUM + "mmc1atest/mmc1atest-sn.nes": check_mmc1a,
     FORUM + "mmc3irqtest/mmc3irqtest.nes": check_mmc3_irq,
+    FORUM + "catcmono/catcmono.nes": check_monochrome_race,
     FORUM + "n163_soundram/n163_soundram.nes": check_n163_soundram,
     FORUM + "n163wraptest/n163wraptest.nes": check_n163_wrap,
+    FORUM + "ppu_2000_glitch/ppu_2000_glitch.nes": check_scroll_race,
+    FORUM + "ppu_2005_glitch/ppu_2005_glitch.nes": check_scroll_race,
+    FORUM + "ppu_2100_glitch/ppu_2100_glitch.nes": check_scroll_race,
+    FORUM + "ppu_2406_glitch/ppu_2406_glitch.nes": check_scroll_race,
     FORUM + "oamtest3/oam3.nes": check_oam3,
 }
 CHECKS.update({APU + "test_%d.nes" % n: (lambda rom, n=n: check_apu_2(rom, n)) for n in range(1, 12)})

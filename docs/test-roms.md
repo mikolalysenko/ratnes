@@ -282,7 +282,7 @@ asks for it. A program without such a rule stands there with the reason.
 | `nestests/` | Test of the MMC5's multiplier | MIT |
 | `MesenTests/` | Copies, kept in MesenCE's recordings, of tests from forums.nesdev.org: `test_apu_2`, `dma_sync_test`, `31_test`, the submapper tests, `vrctest`, `vrc6test` | `serom` is CC0; the others have none, their authors posted them for people to run |
 | `INC2007Alignment/` | 100thCoin's test of the extra writes of `INC $2007` | None; its readme is for people who run it on their consoles |
-| `nesdev-forum/` | Straight from the posts: `mmc1atest` (zlib), `mmc5ramsize`, `mmc3irqtest`, `n163_soundram`, `n163wraptest`, `apu_phase_reset`, `dma_sync_test`, `oamtest3`, `bxrom_512k_test` | None, except where named; the authors posted them for people to run |
+| `nesdev-forum/` | Straight from the posts: `mmc1atest` (zlib), `mmc5ramsize`, `mmc3irqtest`, `n163_soundram`, `n163wraptest`, `apu_phase_reset`, `dma_sync_test`, `oamtest3`, `bxrom_512k_test`, `ppu_2000_glitch` and its variants for `$2100`, `$2005` and `$2406`, `catcmono`, `emph2_sparkle_test` | None, except where named; the authors posted them for people to run |
 
 If the forum does not answer, the script says so and goes on, and the tests of those files are skipped. A file
 with other contents than expected is an error, as everywhere. Of MesenCE's recordings only the ROM is
@@ -297,7 +297,22 @@ position. The pulses behind it were read off the 2C02's netlist
 The netlist has no delays and leaves two races open, and there the program's table decides. Without the
 program, `tests/test_clock_edges.py` checks the same table.
 
-All 95 that are judged pass. Three of them needed something that no other test had asked for:
+Five of the forum's programs write to a PPU register while the CPU's byte isn't on the bus yet. Their authors
+saw the fault on consoles, and it depends on the position of the clocks. `ppu_2000_glitch` shows it
+[reliably in one position of four](https://forums.nesdev.org/viewtopic.php?p=112503#p112503) and at times in
+another. Its variants write to `$2100`, `$2005` and `$2406`.
+[`catcmono`](https://forums.nesdev.org/viewtopic.php?p=256431#p256431) shows dots, or nothing at all. ratnes
+runs each in all four positions and must show the fault in exactly one, and its pictures for `$2000` and `$2100`
+have the lines of [the two from a console](https://forums.nesdev.org/viewtopic.php?p=230462#p230462).
+
+[Fiskbit reset a console in batches of 30](https://forums.nesdev.org/viewtopic.php?p=231283#p231283) and
+counted the fault in 25 of 90 resets for `$2005`, 20 of 90 for `$2100`, 25 of 90 for `$2406` and 47 of 90 for
+`$2000`. Only in the last does the CPU have to raise a line that the open bus left low, and
+[one reading](https://forums.nesdev.org/viewtopic.php?p=231289#p231289) is that this takes longer, so that a second
+position sees the old byte. ratnes has no such second position. `emph2_sparkle_test` is not judged, because
+its blue emphasis goes off for half a dot and a colour of ratnes lasts whole dots.
+
+All 100 that are judged pass. Three of them needed something that no other test had asked for:
 
 - **`mmc3irqtest`**: a write to `$C001` sets the counter's high bits at once, and the next clock reloads the
   counter only if the clock before was not such a reload itself. With `$C000 = 0` and `$C001` written in

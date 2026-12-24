@@ -62,6 +62,19 @@ fetch() { # NAME URL COMMIT [SPARSE-PATH ...]
     echo "$name: fetched $commit"
 }
 
+unpack_7z() { # ARCHIVE DIR
+    if command -v 7z >/dev/null 2>&1; then
+        7z x -y -o"$2" "$1" >/dev/null
+    elif command -v 7za >/dev/null 2>&1; then
+        7za x -y -o"$2" "$1" >/dev/null
+    elif command -v bsdtar >/dev/null 2>&1; then
+        bsdtar -xf "$1" -C "$2"
+    else
+        echo "need 7z, 7za, or bsdtar to extract $1" >&2
+        exit 1
+    fi
+}
+
 fetch_7z() { # NAME URL SHA256
     local name=$1 url=$2 want=$3
     local dir=$dest/$name
@@ -83,16 +96,7 @@ fetch_7z() { # NAME URL SHA256
     fi
     rm -rf "$dir"
     mkdir -p "$dir"
-    if command -v 7z >/dev/null 2>&1; then
-        7z x -y -o"$dir" "$arc" >/dev/null
-    elif command -v 7za >/dev/null 2>&1; then
-        7za x -y -o"$dir" "$arc" >/dev/null
-    elif command -v bsdtar >/dev/null 2>&1; then
-        bsdtar -xf "$arc" -C "$dir"
-    else
-        echo "$name: need 7z, 7za, or bsdtar to extract $arc" >&2
-        exit 1
-    fi
+    unpack_7z "$arc" "$dir"
     printf '%s\n' "$want" > "$stamp"
     echo "$name: fetched $want"
 }
@@ -181,6 +185,9 @@ fetch_forum() { # NAME ATTACHMENT-ID SHA256 [FILE]: FILE names an attachment tha
     fi
     if [[ -n $file ]]; then
         mv "$arc" "$dir/$file"
+    elif [[ $(head -c 2 "$arc") == 7z ]]; then
+        unpack_7z "$arc" "$dir"
+        rm -f "$arc"
     else
         unpack "$arc" "$dir"
         rm -f "$arc"
@@ -225,3 +232,9 @@ fetch_forum apu_phase_reset 7496 ed071932973f4d41cdc94b079cba1208ac788ca09e72bde
 fetch_forum dma_sync_test 5896 395d7ca703d9244df5585d36b1155611753241315ed5212b3c23ee27df9ce578
 fetch_forum oamtest3 1537 bf93375d24a82d30e80e1f822e9c1f507ba3a950ca552e6d57bb1bd7353cf7c2
 fetch_forum bxrom_512k_test 2247 f533808987faf4ec81389eacbf6365db27f586ce3467d17ee364dd84023b0b32 bxrom_512k_test.nes
+fetch_forum ppu_2000_glitch 617 9c0ce9220962bd5cfff6268d8d4041cc44a1084d4fdbcd131e415bae6a1ea8d4
+fetch_forum ppu_2100_glitch 14219 6082e49efc785662433758af8301c4718f6ed2c1d80fd3db722641cc9dd966d1 ppu_2100_glitch.nes
+fetch_forum ppu_2005_glitch 14229 d81e5f890a219f4f3b3df5ea59a1e4f6f3082ca1dae4fef6821e923b6cea3b46 ppu_2005_glitch.nes
+fetch_forum ppu_2406_glitch 14228 bf52f744fca28e8a9f48e73760b638ce08355abb4b6e2b43565bae5b9898af1e ppu_2406_glitch.nes
+fetch_forum catcmono 18788 671d8e8af8c7545d2fd01dcd893bb4d0f065de1219b42374ef9b5a88b02b5972
+fetch_forum emph2_sparkle_test 18796 883af91614b6dd4e30287ca8489a21ab0a936c3d2d2048c2a3ac0c326721657d emph2_sparkle_test.nes
