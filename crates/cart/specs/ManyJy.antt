@@ -1,0 +1,567 @@
+-- J.Y. Company's ASIC in many clocks at once: its interrupt counter, when it counts the processor's cycles, and
+-- its multiplier. https://www.nesdev.org/wiki/J.Y._Company_ASIC
+--
+-- Before the counter is a prescaler of three or of eight bits, and both go up or both go down. The multiplier is
+-- done after some clocks and then stands still. The MMC3 beside the ASIC has its own clock: `ManyInner.antt`.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.cart.specs.Addressing use read_prg_ram
+from Rattle.cart.specs.Boards use mmc3_irq, mmc3_ppu_addr
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_along, iterate_append, iterate_each, iterate_fixed, iterate_is,
+    iterate_next, iterate_none, iterate_same_while
+from Rattle.cart.specs.Jy use
+    jy_calc_clock, jy_calc_new, jy_cpu_read, jy_has, jy_irq, jy_irq_clock, jy_irq_new, jy_irq_step, jy_irq_watch,
+    jy_mmc3_read, jy_moved, jy_on_mmc3, jy_port, jy_ppu_addr, jy_ppu_read_step, jy_read_rom, jy_wrapped
+from Rattle.cart.specs.ManyCounters use mmc3_clocks, mmc3_clocks_irq, quiet_forever
+from Rattle.cart.types use
+    board-jy-Jy as Jy,
+    board-jy_units-JyCalc as JyCalc,
+    board-jy_units-JyIrq as JyIrq
+from RattleGenerated.Prelude use
+    Bool, List, Option, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌||◌
+from native.Bits use bit_and-two-pow-sub-one
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- The interrupt counter
+-- ============================================================================
+
+abbrev timer_runs : JyIrq → Bool
+timer_runs t =
+    let way = bit_and t.mode 192 in
+    t.enabled && (eqb way 64 || eqb way 128)
+
+-- Whether it counts, and counts the processor's cycles.
+abbrev pub jy_counts : JyIrq → Bool
+jy_counts t = timer_runs t && eqb (bit_and t.mode 3) 0
+
+abbrev pub jy_up : JyIrq → Bool
+jy_up t = eqb (bit_and t.mode 192) 64
+
+-- Whether the prescaler has three bits.
+abbrev pub jy_short : JyIrq → Bool
+jy_short t = not (eqb (bit_and t.mode 4) 0)
+
+-- Counts of the prescaler before the one with which it goes round, and those since it did.
+abbrev pub jy_before : (short up : Bool) → (scaler : ℕ) → ℕ
+jy_before short up scaler =
+    cond short (cond up (7 - scaler % 8) (scaler % 8)) (cond up (255 - scaler % 256) (scaler % 256))
+
+abbrev pub jy_since : (short up : Bool) → (scaler : ℕ) → ℕ
+jy_since short up scaler =
+    cond short (cond up (scaler % 8) (7 - scaler % 8)) (cond up (scaler % 256) (255 - scaler % 256))
+
+-- Counts before the one that interrupts.
+abbrev pub jy_room : (short up : Bool) → (scaler count : ℕ) → ℕ
+jy_room short up scaler count =
+    let left = cond up (255 - count) count in
+    jy_before short up scaler + cond short (8 * left) (256 * left)
+
+abbrev pub jy_turns : (short : Bool) → (counts : ℕ) → ℕ
+jy_turns short counts = cond short (counts / 8) (counts / 256)
+
+-- `n` counts.
+abbrev pub jy_counted : (short up : Bool) → JyIrq → (n : ℕ) → JyIrq
+jy_counted short up t n =
+    let turns = jy_turns short (jy_since short up t.prescaler + n) in
+    record t {
+        prescaler = cond up ((t.prescaler + n) % 256) ((t.prescaler + 255 * n) % 256);
+        counter = cond up ((t.counter + turns) % 256) ((t.counter + 255 * turns) % 256);
+        pending = t.pending || ltb (jy_room short up t.prescaler t.counter) n;
+    }
+
+-- One count, by what the mode says.
+abbrev stepped : (short up : Bool) → JyIrq → JyIrq
+stepped short up t =
+    let scaled = jy_moved t.prescaler up in
+    let counted = jy_moved t.counter up in
+    cond (jy_wrapped scaled (cond short 7 255) up)
+        (record t {
+            prescaler = scaled;
+            counter = counted;
+            pending = cond (jy_wrapped counted 255 up) true t.pending;
+        })
+        (record t { prescaler = scaled })
+
+step_is : (t : JyIrq) → timer_runs t ≡ true → jy_irq_step t ≡ stepped (jy_short t) (jy_up t) t
+step_is t runs = if_true (stepped (jy_short t) (jy_up t) t) t runs
+
+low_3 : (x : ℕ) → bit_and x 7 ≡ x % 8
+low_3 x = let low = bit_and-two-pow-sub-one 3 x in omega
+
+low_8 : (x : ℕ) → bit_and x 255 ≡ x % 256
+low_8 x = let low = bit_and-two-pow-sub-one 8 x in omega
+
+late_line : (z pending past : Bool) → cond z true (pending || past) ≡ pending || (z || past)
+late_line true true past = refl
+late_line true false past = refl
+late_line false pending past = refl
+
+-- `z`: this count is the one that interrupts, or a later one that finds the counter at its end again.
+or_later : (r n : ℕ) (z : Bool) → (z ≡ true → r ≤ n) → (n ≡ r → z ≡ true) → ltb r (suc n) ≡ (z || ltb r n)
+or_later r n true past at_end =
+    let le : r ≤ n = past refl in
+    let after : r < suc n = omega only (le) in
+    grind only (after)
+or_later r n false past at_end =
+    elim (either (ltb r n)) [
+        inl more ↦
+            let over : r < n = grind only (more) in
+            let after : r < suc n = omega only (over) in
+            let now : ltb r (suc n) ≡ true = grind only (after) in
+            now ∙ sym more
+        | inr less ↦
+            let within : n ≤ r = grind only (less) in
+            let here : n ≡ r → false ≡ true = at_end in
+            let other : n ≡ r → n < r = λ e. let clash = here e in cc only (clash) in
+            let before : n < r =
+                elim (either (eqb n r)) [
+                    inl same ↦ let e : n ≡ r = grind only (same) in other e
+                    | inr apart ↦ let ne : n ≢ r = grind only (apart) in omega only (within, ne)
+                ] in
+            let now : ltb r (suc n) ≡ false = let le : suc n ≤ r = omega only (before) in grind only (le) in
+            now ∙ sym less
+    ]
+
+-- A count in numbers: `p` and `c` are the prescaler and the counter before it, `q` and `d` after it.
+one_count : (short up : Bool) (t : JyIrq) (p c q d r n : ℕ)
+    → q ≡ jy_moved p up
+    → (jy_wrapped (jy_moved p up) (cond short 7 255) up ≡ true
+        → (d ≡ jy_moved c up) × (ltb r (suc n) ≡ (jy_wrapped (jy_moved c up) 255 up || ltb r n)))
+    → (jy_wrapped (jy_moved p up) (cond short 7 255) up ≡ false → (d ≡ c) × (ltb r (suc n) ≡ ltb r n))
+    → record t { prescaler = q; counter = d; pending = t.pending || ltb r (suc n) }
+        ≡ stepped short up (record t { prescaler = p; counter = c; pending = t.pending || ltb r n })
+one_count short up t p c q d r n moved turn rest =
+    let put : (scaler count : ℕ) (line : Bool) → JyIrq =
+        λ (scaler count : ℕ) (line : Bool). record t { prescaler = scaler; counter = count; pending = line } in
+    let z : Bool = jy_wrapped (jy_moved c up) 255 up in
+    let round : JyIrq = put (jy_moved p up) (jy_moved c up) (cond z true (t.pending || ltb r n)) in
+    let stay : JyIrq = put (jy_moved p up) c (t.pending || ltb r n) in
+    elim (either (jy_wrapped (jy_moved p up) (cond short 7 255) up)) [
+        inl is ↦
+            let facts = turn is in
+            (λ i. put (moved i) (facts.0 i) (t.pending || facts.1 i))
+            ∙ ap (put (jy_moved p up) (jy_moved c up)) (sym (late_line z t.pending (ltb r n)))
+            ∙ sym (if_true round stay is)
+        | inr is ↦
+            let facts = rest is in
+            (λ i. put (moved i) (facts.0 i) (t.pending || facts.1 i)) ∙ sym (if_false round stay is)
+    ]
+
+no_later : (r n : ℕ) → n ≢ r → ltb r (suc n) ≡ ltb r n
+no_later r n other =
+    or_later r n false (λ clash. let below : r ≤ n = cc only (clash) in below) (λ e. absurd (other e))
+
+next_count : (short up : Bool) (t : JyIrq) (n : ℕ) → t.prescaler < 256 → t.counter < 256
+    → jy_counted short up t (suc n) ≡ stepped short up (jy_counted short up t n)
+next_count true true t n low high =
+    let a : ℕ = t.prescaler in
+    let b : ℕ = t.counter in
+    let p : ℕ = (a + n) % 256 in
+    let c : ℕ = (b + (a % 8 + n) / 8) % 256 in
+    let q : ℕ = (a + suc n) % 256 in
+    let d : ℕ = (b + (a % 8 + suc n) / 8) % 256 in
+    let r : ℕ = 7 - a % 8 + 8 * (255 - b) in
+    let x : ℕ = (p + 1) % 256 in
+    let y : ℕ = (c + 1) % 256 in
+    one_count true true t p c q d r n omega
+        (λ is.
+            let zero : bit_and x 7 ≡ 0 = grind only (is) in
+            let round : (a + n + 1) % 8 ≡ 0 = omega only (zero, low_3 x) in
+            ( omega only (round)
+            , or_later r n (eqb (bit_and y 255) 0)
+                (λ h.
+                    let end : bit_and y 255 ≡ 0 = grind only (h) in
+                    omega only (end, low_8 y, round, high))
+                (λ e.
+                    let end : bit_and y 255 ≡ 0 = omega only (e, low_8 y, high) in
+                    grind only (end))
+            ))
+        (λ is.
+            let some : bit_and x 7 ≢ 0 = grind only (is) in
+            let goes : (a + n + 1) % 8 ≢ 0 = omega only (some, low_3 x) in
+            let far : n ≢ r = omega only (goes) in
+            (omega only (goes), no_later r n far))
+next_count true false t n low high =
+    let a : ℕ = t.prescaler in
+    let b : ℕ = t.counter in
+    let p : ℕ = (a + 255 * n) % 256 in
+    let c : ℕ = (b + 255 * ((7 - a % 8 + n) / 8)) % 256 in
+    let q : ℕ = (a + 255 * suc n) % 256 in
+    let d : ℕ = (b + 255 * ((7 - a % 8 + suc n) / 8)) % 256 in
+    let r : ℕ = a % 8 + 8 * b in
+    let x : ℕ = (p + 255) % 256 in
+    let y : ℕ = (c + 255) % 256 in
+    one_count true false t p c q d r n omega
+        (λ is.
+            let zero : bit_and x 7 ≡ 7 = grind only (is) in
+            let round : (7 - a % 8 + n + 1) % 8 ≡ 0 = omega only (zero, low_3 x) in
+            ( omega only (round)
+            , or_later r n (eqb (bit_and y 255) 255)
+                (λ h.
+                    let end : bit_and y 255 ≡ 255 = grind only (h) in
+                    omega only (end, low_8 y, round, high))
+                (λ e.
+                    let end : bit_and y 255 ≡ 255 = omega only (e, low_8 y, high) in
+                    grind only (end))
+            ))
+        (λ is.
+            let some : bit_and x 7 ≢ 7 = grind only (is) in
+            let goes : (7 - a % 8 + n + 1) % 8 ≢ 0 = omega only (some, low_3 x) in
+            let far : n ≢ r = omega only (goes) in
+            (omega only (goes), no_later r n far))
+next_count false true t n low high =
+    let a : ℕ = t.prescaler in
+    let b : ℕ = t.counter in
+    let p : ℕ = (a + n) % 256 in
+    let c : ℕ = (b + (a % 256 + n) / 256) % 256 in
+    let q : ℕ = (a + suc n) % 256 in
+    let d : ℕ = (b + (a % 256 + suc n) / 256) % 256 in
+    let r : ℕ = 255 - a % 256 + 256 * (255 - b) in
+    let x : ℕ = (p + 1) % 256 in
+    let y : ℕ = (c + 1) % 256 in
+    one_count false true t p c q d r n omega
+        (λ is.
+            let zero : bit_and x 255 ≡ 0 = grind only (is) in
+            let round : (a + n + 1) % 256 ≡ 0 = omega only (zero, low_8 x) in
+            ( omega only (round)
+            , or_later r n (eqb (bit_and y 255) 0)
+                (λ h.
+                    let end : bit_and y 255 ≡ 0 = grind only (h) in
+                    omega only (end, low_8 y, round, high))
+                (λ e.
+                    let end : bit_and y 255 ≡ 0 = omega only (e, low_8 y, high) in
+                    grind only (end))
+            ))
+        (λ is.
+            let some : bit_and x 255 ≢ 0 = grind only (is) in
+            let goes : (a + n + 1) % 256 ≢ 0 = omega only (some, low_8 x) in
+            let far : n ≢ r = omega only (goes) in
+            (omega only (goes), no_later r n far))
+next_count false false t n low high =
+    let a : ℕ = t.prescaler in
+    let b : ℕ = t.counter in
+    let p : ℕ = (a + 255 * n) % 256 in
+    let c : ℕ = (b + 255 * ((255 - a % 256 + n) / 256)) % 256 in
+    let q : ℕ = (a + 255 * suc n) % 256 in
+    let d : ℕ = (b + 255 * ((255 - a % 256 + suc n) / 256)) % 256 in
+    let r : ℕ = a % 256 + 256 * b in
+    let x : ℕ = (p + 255) % 256 in
+    let y : ℕ = (c + 255) % 256 in
+    one_count false false t p c q d r n omega
+        (λ is.
+            let zero : bit_and x 255 ≡ 255 = grind only (is) in
+            let round : (255 - a % 256 + n + 1) % 256 ≡ 0 = omega only (zero, low_8 x) in
+            ( omega only (round)
+            , or_later r n (eqb (bit_and y 255) 255)
+                (λ h.
+                    let end : bit_and y 255 ≡ 255 = grind only (h) in
+                    omega only (end, low_8 y, round, high))
+                (λ e.
+                    let end : bit_and y 255 ≡ 255 = omega only (e, low_8 y, high) in
+                    grind only (end))
+            ))
+        (λ is.
+            let some : bit_and x 255 ≢ 255 = grind only (is) in
+            let goes : (255 - a % 256 + n + 1) % 256 ≢ 0 = omega only (some, low_8 x) in
+            let far : n ≢ r = omega only (goes) in
+            (omega only (goes), no_later r n far))
+
+or_false : (line : Bool) → (line || false) ≡ line
+or_false true = refl
+or_false false = refl
+
+same_line : (t : JyIrq) → record t { pending = t.pending || false } ≡ t
+same_line t = λ i. record t { pending = or_false t.pending i }
+
+no_count : (short up : Bool) (t : JyIrq) → t.prescaler < 256 → t.counter < 256 → jy_counted short up t 0 ≡ t
+no_count true true t low high =
+    let a : ℕ = t.prescaler in
+    let b : ℕ = t.counter in
+    let scaler : (a + 0) % 256 ≡ a = omega only (low) in
+    let count : (b + (a % 8 + 0) / 8) % 256 ≡ b = omega only (high) in
+    let line : ltb (7 - a % 8 + 8 * (255 - b)) 0 ≡ false = grind in
+    (λ i. record t { prescaler = scaler i; counter = count i; pending = t.pending || line i }) ∙ same_line t
+no_count true false t low high =
+    let a : ℕ = t.prescaler in
+    let b : ℕ = t.counter in
+    let scaler : (a + 255 * 0) % 256 ≡ a = omega only (low) in
+    let count : (b + 255 * ((7 - a % 8 + 0) / 8)) % 256 ≡ b = omega only (high) in
+    let line : ltb (a % 8 + 8 * b) 0 ≡ false = grind in
+    (λ i. record t { prescaler = scaler i; counter = count i; pending = t.pending || line i }) ∙ same_line t
+no_count false true t low high =
+    let a : ℕ = t.prescaler in
+    let b : ℕ = t.counter in
+    let scaler : (a + 0) % 256 ≡ a = omega only (low) in
+    let count : (b + (a % 256 + 0) / 256) % 256 ≡ b = omega only (high) in
+    let line : ltb (255 - a % 256 + 256 * (255 - b)) 0 ≡ false = grind in
+    (λ i. record t { prescaler = scaler i; counter = count i; pending = t.pending || line i }) ∙ same_line t
+no_count false false t low high =
+    let a : ℕ = t.prescaler in
+    let b : ℕ = t.counter in
+    let scaler : (a + 255 * 0) % 256 ≡ a = omega only (low) in
+    let count : (b + 255 * ((255 - a % 256 + 0) / 256)) % 256 ≡ b = omega only (high) in
+    let line : ltb (a % 256 + 256 * b) 0 ≡ false = grind in
+    (λ i. record t { prescaler = scaler i; counter = count i; pending = t.pending || line i }) ∙ same_line t
+
+-- ============================================================================
+-- Its clocks
+-- ============================================================================
+
+abbrev timer_clock : JyIrq → JyIrq
+timer_clock t = jy_irq_clock t 0
+
+pub jy_timer_clocks : (n : ℕ) → JyIrq → JyIrq
+jy_timer_clocks n t = iterate timer_clock n t
+
+both : (runs here : Bool) (x t : JyIrq) → cond here (cond runs x t) t ≡ cond (runs && here) x t
+both true true x t = refl
+both true false x t = refl
+both false true x t = refl
+both false false x t = refl
+
+clock_is : (t : JyIrq) → timer_clock t ≡ cond (jy_counts t) (stepped (jy_short t) (jy_up t) t) t
+clock_is t = both (timer_runs t) (eqb (bit_and t.mode 3) 0) (stepped (jy_short t) (jy_up t) t) t
+
+pub jy_timer_off : (n : ℕ) (t : JyIrq) → jy_counts t ≡ false → jy_timer_clocks n t ≡ t
+unfolding jy_timer_clocks
+jy_timer_off n t off =
+    iterate_fixed timer_clock t (clock_is t ∙ if_false (stepped (jy_short t) (jy_up t) t) t off) n
+
+pub jy_timer_counted : (n : ℕ) (t : JyIrq) → jy_counts t ≡ true → t.prescaler < 256 → t.counter < 256
+    → jy_timer_clocks n t ≡ jy_counted (jy_short t) (jy_up t) t n
+unfolding jy_timer_clocks
+jy_timer_counted n t on low high =
+    let after : ℕ → JyIrq = λ (k : ℕ). jy_counted (jy_short t) (jy_up t) t k in
+    let next : (k : ℕ) → after (suc k) ≡ timer_clock (after k) = λ k.
+        let x : JyIrq = after k in
+        next_count (jy_short t) (jy_up t) t k low high
+        ∙ sym (clock_is x ∙ if_true (stepped (jy_short x) (jy_up x) x) x on) in
+    sym (iterate_is timer_clock after t (no_count (jy_short t) (jy_up t) t low high) next n)
+
+abbrev in_bytes : JyIrq → Bool
+in_bytes t = ltb t.prescaler 256 && ltb t.counter 256
+
+-- Both are bytes in the code.
+abbrev pub jy_timer_quiet : JyIrq → ℕ
+jy_timer_quiet t =
+    cond (jy_counts t && not t.pending)
+        (cond (in_bytes t) (jy_room (jy_short t) (jy_up t) t.prescaler t.counter) 0)
+        quiet_forever
+
+line_stays : (t : JyIrq) → t.pending ≡ true → (timer_clock t).pending ≡ true
+line_stays t line = grind_qf only (line)
+
+quiet_counts : (t : JyIrq) (k : ℕ) → jy_counts t ≡ true → t.pending ≡ false
+    → k ≤ cond (in_bytes t) (jy_room (jy_short t) (jy_up t) t.prescaler t.counter) 0
+    → (jy_timer_clocks k t).pending ≡ t.pending
+unfolding jy_timer_clocks
+quiet_counts t k on idle le =
+    let room : ℕ = jy_room (jy_short t) (jy_up t) t.prescaler t.counter in
+    elim (either (in_bytes t)) [
+        inl bytes ↦
+            let low : t.prescaler < 256 = grind only (bytes) in
+            let high : t.counter < 256 = grind only (bytes) in
+            let within : k ≤ room = rw (if_true room 0 bytes) at le in
+            let early : ltb room k ≡ false = grind only (within) in
+            ap (λ (x : JyIrq). x.pending) (jy_timer_counted k t on low high)
+            ∙ ap (λ (late : Bool). t.pending || late) early
+            ∙ or_false t.pending
+        | inr other ↦
+            let none : k ≤ 0 = rw (if_false room 0 other) at le in
+            let zeroth : k ≡ 0 = omega only (none) in
+            ap (λ (n : ℕ). (iterate timer_clock n t).pending) zeroth
+            ∙ ap (λ (x : JyIrq). x.pending) (iterate_none timer_clock t)
+    ]
+
+pub jy_timer_quiet_holds : (t : JyIrq) (k : ℕ) → k ≤ jy_timer_quiet t
+    → (jy_timer_clocks k t).pending ≡ t.pending
+unfolding jy_timer_clocks
+jy_timer_quiet_holds t k le =
+    let calm : ℕ = cond (in_bytes t) (jy_room (jy_short t) (jy_up t) t.prescaler t.counter) 0 in
+    elim (either (jy_counts t)) [
+        inr off ↦ ap (λ (x : JyIrq). x.pending) (jy_timer_off k t off)
+        | inl on ↦
+            elim (either t.pending) [
+                inl line ↦
+                    iterate_same_while timer_clock (λ (x : JyIrq). x.pending) (λ (x : JyIrq). x.pending ≡ true)
+                        line_stays (λ x h. line_stays x h ∙ sym h) k t line
+                | inr idle ↦
+                    let both_so : jy_counts t && not t.pending ≡ true = λ i. on i && not (idle i) in
+                    quiet_counts t k on idle (rw (if_true calm quiet_forever both_so) at le)
+            ]
+    ]
+
+-- ============================================================================
+-- The multiplier
+-- ============================================================================
+
+pub jy_calc_clocks : (n : ℕ) → JyCalc → JyCalc
+jy_calc_clocks n c = iterate jy_calc_clock n c
+
+pub jy_calc_clocks_none : (c : JyCalc) → jy_calc_clocks 0 c ≡ c
+unfolding jy_calc_clocks
+jy_calc_clocks_none c = iterate_none jy_calc_clock c
+
+pub jy_calc_clocks_next : (n : ℕ) (c : JyCalc) → jy_calc_clocks (n + 1) c ≡ jy_calc_clock (jy_calc_clocks n c)
+unfolding jy_calc_clocks
+jy_calc_clocks_next n c = iterate_next jy_calc_clock n c
+
+-- With no bits left to do it does nothing more.
+still_calc : (c : JyCalc) → c.moved ≡ 0 → c.rest ≡ 0 → jy_calc_clock c ≡ c
+still_calc c moved rest =
+    let done : c ≡ record c { moved = 0; rest = 0 } = λ i. record c { moved = moved i; rest = rest i } in
+    ap jy_calc_clock done ∙ sym done
+
+pub jy_calc_clocks_done : (k n : ℕ) (c : JyCalc) → k ≤ n
+    → (jy_calc_clocks k c).moved ≡ 0 → (jy_calc_clocks k c).rest ≡ 0
+    → jy_calc_clocks n c ≡ jy_calc_clocks k c
+unfolding jy_calc_clocks
+jy_calc_clocks_done k n c le moved rest =
+    let d : JyCalc = iterate jy_calc_clock k c in
+    let split : n ≡ k + (n - k) = omega only (le) in
+    ap (λ (m : ℕ). iterate jy_calc_clock m c) split
+    ∙ iterate_append jy_calc_clock k (n - k) c
+    ∙ iterate_fixed jy_calc_clock d (still_calc d moved rest) (n - k)
+
+-- ============================================================================
+-- The board
+-- ============================================================================
+
+abbrev pub jy_own : Jy → Jy
+jy_own b = record b { timer = jy_irq_clock b.timer 0; calc = jy_calc_clock b.calc }
+
+abbrev pub jy_apart : (n : ℕ) → Jy → Jy
+jy_apart n b = record b { timer = jy_timer_clocks n b.timer; calc = jy_calc_clocks n b.calc }
+
+pub jy_apart_is : (n : ℕ) (b : Jy) → jy_apart n b ≡ iterate jy_own n b
+unfolding jy_timer_clocks jy_calc_clocks
+jy_apart_is n b =
+    let board : JyIrq × JyCalc → Jy = λ (s : JyIrq × JyCalc). record b { timer = s.0; calc = s.1 } in
+    ap board
+        (iterate_each timer_clock jy_calc_clock jy_timer_clocks jy_calc_clocks (λ _ _. refl) (λ _ _. refl)
+            n b.timer b.calc)
+    ∙ iterate_along (λ (s : JyIrq × JyCalc). (timer_clock s.0, jy_calc_clock s.1)) jy_own board (λ _. refl)
+        n (b.timer, b.calc)
+
+abbrev pub jy_rest : Jy → Jy
+jy_rest b = record b { timer = jy_irq_new; calc = jy_calc_new }
+
+abbrev pub jy_quiet : Jy → ℕ
+jy_quiet b = jy_timer_quiet b.timer
+
+pub jy_quiet_holds : (b : Jy) (k : ℕ) → k ≤ jy_quiet b → jy_irq (jy_apart k b) ≡ jy_irq b
+jy_quiet_holds b k le =
+    ap (λ (line : Bool). cond (jy_on_mmc3 b) (mmc3_irq b.mmc3) line) (jy_timer_quiet_holds b.timer k le)
+
+pub jy_inner_irq : (k : ℕ) (b : Jy) → jy_irq (record b { mmc3 = mmc3_clocks k b.mmc3 }) ≡ jy_irq b
+jy_inner_irq k b = ap (λ (line : Bool). cond (jy_on_mmc3 b) line b.timer.pending) (mmc3_clocks_irq k b.mmc3)
+
+-- ============================================================================
+-- The picture chip's accesses
+-- ============================================================================
+
+-- They can be what the counter counts, and then cycles aren't.
+same_mode : (t : JyIrq) (source : ℕ) → (jy_irq_clock t source).mode ≡ t.mode
+same_mode t source = grind_qf
+
+another : (t : JyIrq) (source : ℕ) → eqb (bit_and t.mode 3) source ≡ false → jy_irq_clock t source ≡ t
+another t source other = if_false (jy_irq_step t) t other
+
+two_sources : (t : JyIrq) (source : ℕ) → eqb 0 source ≡ false
+    → jy_irq_clock (jy_irq_clock t 0) source ≡ jy_irq_clock (jy_irq_clock t source) 0
+two_sources t source differ =
+    elim (either (eqb (bit_and t.mode 3) 0)) [
+        inl cycles ↦
+            let zero : bit_and t.mode 3 ≡ 0 = grind only (cycles) in
+            let other : (x : JyIrq) → x.mode ≡ t.mode → eqb (bit_and x.mode 3) source ≡ false = λ x same.
+                ap (λ (m : ℕ). eqb (bit_and m 3) source) same ∙ ap (λ (m : ℕ). eqb m source) zero ∙ differ in
+            another (jy_irq_clock t 0) source (other (jy_irq_clock t 0) (same_mode t 0))
+            ∙ ap (λ (x : JyIrq). jy_irq_clock x 0) (sym (another t source (other t refl)))
+        | inr other ↦
+            ap (λ (x : JyIrq). jy_irq_clock x source) (another t 0 other)
+            ∙ sym (another (jy_irq_clock t source) 0
+                (ap (λ (m : ℕ). eqb (bit_and m 3) 0) (same_mode t source) ∙ other))
+    ]
+
+abbrev seen : (high : Bool) → JyIrq → JyIrq
+seen high t = record t { a12 = high }
+
+through : (here runs round high : Bool) (a b t : JyIrq)
+    → cond here (cond runs (cond round (seen high a) (seen high b)) (seen high t)) (seen high t)
+        ≡ seen high (cond here (cond runs (cond round a b) t) t)
+through true true true high a b t = refl
+through true true false high a b t = refl
+through true false round high a b t = refl
+through false runs round high a b t = refl
+
+-- No count looks at the address line as it was last seen.
+clock_seen : (t : JyIrq) (high : Bool) → timer_clock (seen high t) ≡ seen high (timer_clock t)
+clock_seen t high =
+    let up : Bool = jy_up t in
+    let scaled : ℕ = jy_moved t.prescaler up in
+    let counted : ℕ = jy_moved t.counter up in
+    let line : Bool = cond (jy_wrapped counted 255 up) true t.pending in
+    let small : ℕ = cond (jy_short t) 7 255 in
+    through (eqb (bit_and t.mode 3) 0) (timer_runs t) (jy_wrapped scaled small up) high
+        (record t { prescaler = scaled; counter = counted; pending = line }) (record t { prescaler = scaled }) t
+
+line_as_seen : (t : JyIrq) → (timer_clock t).a12 ≡ t.a12
+line_as_seen t = grind_qf
+
+rises : (rise : Bool) (t : JyIrq)
+    → cond rise (jy_irq_clock (timer_clock t) 1) (timer_clock t) ≡ timer_clock (cond rise (jy_irq_clock t 1) t)
+rises true t = two_sources t 1 refl
+rises false t = refl
+
+watch_moves : (t : JyIrq) (addr : ℕ) → jy_irq_watch (timer_clock t) addr ≡ timer_clock (jy_irq_watch t addr)
+watch_moves t addr =
+    let high : Bool = not (eqb (bit_and addr 4096) 0) in
+    let d : JyIrq = timer_clock t in
+    ap (λ (line : Bool). seen high (cond (high && not line) (jy_irq_clock d 1) d)) (line_as_seen t)
+    ∙ ap (seen high) (rises (high && not t.a12) t)
+    ∙ sym (clock_seen (cond (high && not t.a12) (jy_irq_clock t 1) t) high)
+
+pub jy_own_addressed : (b : Jy) (addr : ℕ) → jy_ppu_addr (jy_own b) addr ≡ jy_own (jy_ppu_addr b addr)
+jy_own_addressed b addr =
+    ap (λ (t : JyIrq). record b { timer = t; calc = jy_calc_clock b.calc; mmc3 = mmc3_ppu_addr b.mmc3 addr })
+        (watch_moves b.timer addr)
+
+own_read : (b : Jy) (addr : ℕ) → jy_ppu_read_step (jy_own b) addr ≡ jy_own (jy_ppu_read_step b addr)
+own_read b addr =
+    let latches : ℕ = (jy_ppu_read_step b addr).latches in
+    ap (λ (t : JyIrq). record b { timer = t; calc = jy_calc_clock b.calc; latches = latches })
+        (two_sources b.timer 2 refl)
+
+pub jy_own_read : (b : Jy) (addr : ℕ)
+    → jy_ppu_read_step (jy_ppu_addr (jy_own b) addr) addr ≡ jy_own (jy_ppu_read_step (jy_ppu_addr b addr) addr)
+jy_own_read b addr =
+    ap (λ (x : Jy). jy_ppu_read_step x addr) (jy_own_addressed b addr) ∙ own_read (jy_ppu_addr b addr) addr
+
+-- ============================================================================
+-- What the program reads from $6000 on
+-- ============================================================================
+
+-- The ports of the multiplier are below that.
+abbrev high_read : Jy → (prg ram : List ℕ) → (addr : ℕ) → Option ℕ
+high_read b prg ram addr =
+    cond (jy_on_mmc3 b) (jy_mmc3_read b prg ram addr)
+    (cond (leb 32768 addr) (jy_read_rom b prg addr)
+        (cond (jy_has b 4 128) (jy_read_rom b prg addr) (read_prg_ram ram addr)))
+
+high_is : (b : Jy) (prg ram : List ℕ) (addr : ℕ) → 24576 ≤ addr
+    → jy_cpu_read b prg ram addr ≡ high_read b prg ram addr
+high_is b prg ram addr high =
+    let above : leb 24576 addr ≡ true = grind only (high) in
+    let low : Option ℕ = cond (jy_has b 4 128) (jy_read_rom b prg addr) (read_prg_ram ram addr) in
+    ap (λ (x : Option ℕ).
+            cond (jy_on_mmc3 b) (jy_mmc3_read b prg ram addr) (cond (leb 32768 addr) (jy_read_rom b prg addr) x))
+        (if_true low (jy_port b addr) above)
+
+pub jy_apart_read : (n : ℕ) (b : Jy) (prg ram : List ℕ) (addr : ℕ) → 24576 ≤ addr
+    → jy_cpu_read (jy_apart n b) prg ram addr ≡ jy_cpu_read b prg ram addr
+jy_apart_read n b prg ram addr high =
+    high_is (jy_apart n b) prg ram addr high ∙ sym (high_is b prg ram addr high)
