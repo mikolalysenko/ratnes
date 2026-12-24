@@ -1,0 +1,367 @@
+//! The chip's levels over many cycles, each with how long it was held.
+//!
+//! Most cycles leave every channel's level as it is. So the levels of a
+//! stretch of cycles are told in runs, and each channel goes from one change
+//! to its next in one step.
+#![dialect(Rust)]
+
+ghost { from Prim.Native.Nat use min };
+ghost { from native.List use replicate };
+
+use crate::{Apu, Levels};
+use crate::dmc::Dmc;
+use crate::many::{calm_cycles, run_timers, shifted};
+use crate::noise::Noise;
+use crate::pulse::Pulse;
+use crate::triangle::Triangle;
+
+/// Levels that the chip put out in as many cycles in a row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Held {
+    pub levels: Levels,
+    pub cycles: u32,
+}
+
+/// `many::advance`, which also tells `Apu::levels` after each of the cycles.
+pub fn record(apu: &mut Apu, cycles: u32, out: &mut Vec<Held>)
+    ensures valid { specs.ApuValid apu.new }
+    ensures sem { apu.new ≡ specs.apu_clocks cycles apu.old }
+    ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.levels_each cycles apu.old }
+{
+    let mut left = cycles;
+    while left > 0 {
+        let calm = calm_cycles(apu);
+        if calm == 0 {
+            apu.clock();
+            add(out, apu.levels(), 1);
+            left -= 1;
+        } else {
+            let n = if calm < left { calm } else { left };
+            timers(apu, n, out);
+            left -= n;
+        }
+    }
+}
+
+/// Another `cycles` with these levels.
+#[inline(always)]
+pub fn add(out: &mut Vec<Held>, levels: Levels, cycles: u32)
+    requires { cycles ≤ 0x8000_0000 }
+    ensures { specs.expand out.new ≡ specs.expand out.old ++ replicate cycles levels }
+{
+    let runs = out.len();
+    if runs > 0 {
+        let mut last = out[runs - 1];
+        if same(last.levels, levels) && last.cycles < 0x8000_0000 {
+            last.cycles += cycles;
+            out[runs - 1] = last;
+            return;
+        }
+    }
+    out.push(Held { levels, cycles });
+}
+
+#[inline(always)]
+fn same(a: Levels, b: Levels) -> bool
+    ensures { result ≡ true → a ≡ b }
+{
+    a.pulse1 == b.pulse1
+        && a.pulse2 == b.pulse2
+        && a.triangle == b.triangle
+        && a.noise == b.noise
+        && a.dmc == b.dmc
+}
+
+/// `many::run_timers` with the levels. A channel's `next` is the cycle that
+/// brings its next change, the stretch's first being 0, or `u32::MAX` if none
+/// does. The triangle changes most often, and so it has a loop of its own.
+fn timers(apu: &mut Apu, cycles: u32, out: &mut Vec<Held>)
+    requires short { cycles < 65536 }
+    requires calm { specs.Calm cycles apu.old }
+    ensures sem { apu.new ≡ specs.apu_clocks cycles apu.old }
+    ensures heard { specs.expand out.new ≡ specs.expand out.old ++ specs.levels_each cycles apu.old }
+{
+    let mut levels = apu.levels();
+    let mut pulse1 = wave(&apu.pulse1, apu.swapped_duty, apu.odd_cycle);
+    let mut pulse2 = wave(&apu.pulse2, apu.swapped_duty, apu.odd_cycle);
+    let mut triangle = slope(&apu.triangle);
+    let mut noise = hiss(&apu.noise);
+    let mut dmc = play(&apu.dmc);
+    let mut at = first(pulse1.next, pulse2.next, noise.next, dmc.next, cycles);
+    let mut told = climb(&mut triangle, &mut levels, 0, at, out);
+    while at < cycles {
+        if at > told {
+            add(out, levels, at - told);
+            told = at;
+        }
+        if at == pulse1.next {
+            levels.pulse1 = turn(&mut pulse1);
+        }
+        if at == pulse2.next {
+            levels.pulse2 = turn(&mut pulse2);
+        }
+        if at == triangle.next {
+            levels.triangle = step(&mut triangle);
+        }
+        if at == noise.next {
+            levels.noise = shift(&mut noise);
+        }
+        if at == dmc.next {
+            levels.dmc = bit(&mut dmc);
+        }
+        at = first(pulse1.next, pulse2.next, noise.next, dmc.next, cycles);
+        told = climb(&mut triangle, &mut levels, told, at, out);
+    }
+    add(out, levels, cycles - told);
+    run_timers(apu, cycles);
+}
+
+fn first(pulse1: u32, pulse2: u32, noise: u32, dmc: u32, cycles: u32) -> u32
+    ensures { result ≡ min (min pulse1 pulse2) (min noise (min dmc cycles)) }
+{
+    least(least(pulse1, pulse2), least(noise, least(dmc, cycles)))
+}
+
+fn least(a: u32, b: u32) -> u32
+    ensures { result ≡ min a b }
+{
+    if a < b { a } else { b }
+}
+
+/// A pulse channel's wave: two levels, one after the other.
+#[derive(Clone, Copy)]
+struct Wave {
+    next: u32,
+    /// The level that comes with the change, and its cycles.
+    level: u8,
+    cycles: u32,
+    /// The same for the change after it.
+    other: u8,
+    rest: u32,
+}
+
+/// The channel's timer runs in each second cycle, the next one if `odd`.
+/// https://www.nesdev.org/wiki/APU_Pulse
+fn wave(p: &Pulse, swapped: bool, odd: bool) -> Wave
+    ensures { result ≡ specs.wave_from p.now swapped odd }
+{
+    let volume = p.envelope.output();
+    if !p.length.is_active() || p.sweep.is_muting(p.timer_period) || volume == 0 {
+        return Wave { next: u32::MAX, level: 0, cycles: 0, other: 0, rest: 0 };
+    }
+    let step = (p.timer_period as u32 + 1) * 2;
+    let place = p.duty_pos as u32;
+    let second = second_change(p.duty, swapped);
+    let within = place > 0 && place < second;
+    let ahead = if within { second - place } else if place == 0 { 1 } else { 9 - place };
+    let next = p.timer_counter as u32 * 2 + (if odd { 0 } else { 1 }) + (ahead - 1) * step;
+    let inner = if p.duty == 3 { 0 } else { volume };
+    let outer = if p.duty == 3 { volume } else { 0 };
+    if within {
+        Wave { next, level: outer, cycles: (9 - second) * step, other: inner, rest: (second - 1) * step }
+    } else {
+        Wave { next, level: inner, cycles: (second - 1) * step, other: outer, rest: (9 - second) * step }
+    }
+}
+
+/// The wave has eight steps and changes twice: as step 1 begins, and as this
+/// one does.
+/// https://www.nesdev.org/wiki/APU_Pulse
+fn second_change(duty: u8, swapped: bool) -> u32
+    ensures { result ≡ specs.second_change duty swapped }
+{
+    match duty {
+        0 => 2,
+        1 => if swapped { 5 } else { 3 },
+        2 => if swapped { 3 } else { 5 },
+        _ => 3,
+    }
+}
+
+/// Takes the wave past its change and gives the level that it has then.
+fn turn(w: &mut Wave) -> u8
+    requires { w.old.next + w.old.cycles < 2 ^ 32 }
+    ensures sem { w.new ≡ specs.wave_turned w.old }
+    ensures level { result ≡ w.old.level }
+{
+    let was = *w;
+    *w = Wave { next: was.next + was.cycles, level: was.other, cycles: was.rest, other: was.level, rest: was.cycles };
+    was.level
+}
+
+/// The triangle, whose change is its sequencer's next step.
+/// https://www.nesdev.org/wiki/APU_Triangle
+#[derive(Clone, Copy)]
+struct Slope {
+    next: u32,
+    triangle: Triangle,
+}
+
+fn slope(t: &Triangle) -> Slope
+    ensures { result ≡ specs.slope_from t.now }
+{
+    let runs = t.linear_counter > 0 && t.length.is_active();
+    Slope { next: if runs { t.timer_counter as u32 } else { u32::MAX }, triangle: *t }
+}
+
+#[inline(always)]
+fn step(s: &mut Slope) -> u8
+    requires { s.old.next < 65536 }
+    ensures sem { s.new ≡ specs.slope_stepped s.old }
+    ensures level { result ≡ specs.triangle_output s.new.triangle }
+{
+    s.next += s.triangle.timer_period as u32 + 1;
+    s.triangle.step = (s.triangle.step + 1) & 0x1F;
+    s.triangle.output()
+}
+
+/// The triangle's steps before cycle `until`, up to which the other levels
+/// stay. The levels are told from cycle `from` on; the result says how far.
+fn climb(s: &mut Slope, levels: &mut Levels, from: u32, until: u32, out: &mut Vec<Held>) -> u32
+    requires order { from ≤ until }
+    requires short { until < 65536 }
+    requires later { from ≤ s.old.next }
+    ensures order { (from ≤ result) × (result ≤ until) }
+    ensures over { until ≤ s.new.next }
+    ensures others { specs.with_triangle levels.old levels.new.triangle ≡ levels.new }
+    ensures heard {
+        (t : types.triangle-Triangle)
+        → specs.Climbs t from levels.old.triangle s.old
+        → specs.Climbed t levels.old from out.old result levels.new s.new out.new
+    }
+{
+    let period = s.triangle.timer_period as u32 + 1;
+    // In variables of its own the loop is a quarter faster.
+    let mut current = *levels;
+    let mut place = s.triangle.step as u32;
+    let mut next = s.next;
+    let mut told = from;
+    while next < until {
+        if next > told {
+            add(out, current, next - told);
+            told = next;
+        }
+        place = (place + 1) & 0x1F;
+        current.triangle = Triangle::output_at(place);
+        next = told + period;
+        if place == 1 && until - told > 64 * period {
+            let count = (until - told - 1) / (32 * period);
+            waves(current, period, count, out);
+            told += count * (32 * period);
+            next = told + period;
+        }
+    }
+    s.next = next;
+    s.triangle.step = place as u8;
+    *levels = current;
+    told
+}
+
+/// `count` whole waves of the triangle from step 1 of its sequence on, each
+/// step `period` cycles long.
+fn waves(levels: Levels, period: u32, count: u32, out: &mut Vec<Held>)
+    requires { period ≤ 65536 }
+    ensures {
+        specs.expand out.new
+            ≡ specs.expand out.old
+                ++ specs.expand (specs.listed (specs.stair levels period) 1 (count * 32))
+    }
+{
+    let mut runs = [Held { levels, cycles: period }; 30];
+    let mut n: u32 = 0;
+    while n < 30 {
+        runs[n as usize] = wave_run(levels, period, n);
+        n += 1;
+    }
+    out.extend_repeating(&runs, count as usize);
+}
+
+/// Run `n` of a wave. The level stays for two steps at each end.
+/// https://www.nesdev.org/wiki/APU_Triangle
+#[inline(always)]
+fn wave_run(levels: Levels, period: u32, n: u32) -> Held
+    requires small { period ≤ 65536 }
+    requires within { n < 30 }
+    ensures { result ≡ specs.wave_run levels period n }
+{
+    let step = if n < 15 { n + 1 } else { n + 2 };
+    let cycles = if n == 14 || n == 29 { 2 * period } else { period };
+    let mut levels = levels;
+    levels.triangle = Triangle::output_at(step);
+    Held { levels, cycles }
+}
+
+/// The noise. As many `shifts` of its register, and no fewer, may bring the
+/// other level.
+#[derive(Clone, Copy)]
+struct Hiss {
+    next: u32,
+    shifts: u32,
+    noise: Noise,
+}
+
+fn hiss(noise: &Noise) -> Hiss
+    ensures { specs.Hisses noise.now 0 (specs.noise_output noise.now) result }
+{
+    let shifts = alike(noise.shift);
+    let wait = noise.timer_counter as u32 + (shifts - 1) * noise.period_value() as u32;
+    let hisses = noise.length.is_active() && noise.envelope.output() != 0;
+    Hiss { next: if hisses { wait } else { u32::MAX }, shifts, noise: *noise }
+}
+
+fn shift(h: &mut Hiss) -> u8
+    requires { h.old.next < 65536 }
+    ensures noise { h.new.noise ≡ specs.times specs.noise_clock_lfsr h.old.shifts h.old.noise }
+    ensures shifts { specs.Alike h.new.shifts h.new.noise.shift }
+    ensures next { h.new.next ≡ h.old.next + h.new.shifts * specs.noise_period_value h.new.noise }
+    ensures level { result ≡ specs.noise_output h.new.noise }
+{
+    h.noise.shift = shifted(h.noise.shift as u32, h.noise.mode, h.shifts) as u16;
+    h.shifts = alike(h.noise.shift);
+    h.next += h.shifts * h.noise.period_value() as u32;
+    h.noise.output()
+}
+
+/// How many of the register's digits, from the lowest on, are the same: they
+/// reach the output one after the other.
+/// https://www.nesdev.org/wiki/APU_Noise
+fn alike(register: u16) -> u32
+    requires { register < 32768 }
+    ensures { specs.Alike result register }
+{
+    let digits = register as u32;
+    let others = if digits & 1 != 0 { !digits } else { digits };
+    (others | 0x8000).trailing_zeros()
+}
+
+/// The DMC, whose level may change with its output unit's next step.
+/// https://www.nesdev.org/wiki/APU_DMC
+#[derive(Clone, Copy)]
+struct Play {
+    next: u32,
+    dmc: Dmc,
+}
+
+fn play(d: &Dmc) -> Play
+    ensures { result ≡ specs.play_from d.now }
+{
+    Play { next: if rests(d) { u32::MAX } else { d.timer_counter as u32 }, dmc: *d }
+}
+
+fn bit(p: &mut Play) -> u8
+    requires { p.old.next < 65536 }
+    ensures sem { p.new ≡ specs.play_stepped p.old }
+    ensures level { result ≡ specs.dmc_output p.new.dmc }
+{
+    p.dmc.clock_output_unit();
+    p.next = if rests(&p.dmc) { u32::MAX } else { p.next + p.dmc.rate_value() as u32 };
+    p.dmc.output()
+}
+
+/// Whether the output unit has nothing to shift out and nothing at hand.
+/// https://www.nesdev.org/wiki/APU_DMC
+fn rests(d: &Dmc) -> bool
+    ensures { result ≡ specs.dmc_rests d.now }
+{
+    d.silence && d.sample_buffer.is_none()
+}
