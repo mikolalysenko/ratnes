@@ -222,8 +222,9 @@ for any deterministic single-cycle function agreeing with `step`, `RunFrameExec`
 ## Frames by blocks (`crates/quick`)
 
 [`crates/quick`](../crates/quick/src/lib.rt) runs a frame without going through each cycle. The
-processor runs whole instructions (`cpu::block`) as long as every access is to plain memory, and the
-picture chip and the sound chip stay behind by as many cycles. `Nes::cycle` stays the reference:
+processor runs whole instructions (`cpu::block`) as long as every access is to plain memory or reads
+where nobody answers, and the picture chip and the sound chip stay behind by as many cycles.
+`Nes::cycle` stays the reference:
 `quick::run_frame` ensures `specs.nes_run_frame_post nes.old nes.new out.old out.new input`, the
 postcondition of `Nes::run_frame`, for every console, cartridge and input, and whatever `quick` holds
 from before.

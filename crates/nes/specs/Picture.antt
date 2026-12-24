@@ -14,6 +14,7 @@
 --
 -- Sources:
 -- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/Open_bus_behavior
 -- - https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
@@ -159,14 +160,19 @@ dots-apart q s h f step until x hq =
 abbrev pub elsewhere : ℕ → Bool
 elsewhere addr = ltb addr 8192 || leb 16416 addr
 
--- The byte on the bus: what the processor writes, or what memory answers.
-abbrev pub gives : List ℕ → Pins → Cart → Option ℕ
-gives ram pins c =
+-- What a read finds on the bus. Where nobody answers, `bus` is still there, the byte of the access
+-- before it.
+abbrev pub answered : (bus : ℕ) → Option ℕ → ℕ
+answered bus answer = elim answer [ Some byte ↦ byte | None ↦ bus ]
+
+-- The byte on the bus: what the processor writes, or what a read finds.
+abbrev pub gives : (bus : ℕ) → List ℕ → Pins → Cart → ℕ
+gives bus ram pins c =
   cond pins.write
-    (Some pins.«data»)
+    pins.«data»
     (cond (ltb pins.addr 8192)
-      (Some (get_or ram (pins.addr % 2048) 0))
-      (cart_cpu_read c pins.addr))
+      (get_or ram (pins.addr % 2048) 0)
+      (answered bus (cart_cpu_read c pins.addr)))
 
 -- What the access leaves in the cartridge.
 abbrev pub touched : Pins → (byte : ℕ) → Cart → Cart
@@ -189,9 +195,6 @@ accessed n pins byte input = record n {
   ports = ports_finish_bus n.ports 0 input.pads;
 }
 
-some-is : {A : Type 0} (x y : A) → Some x ≡ Some y → x ≡ y
-some-is x y h = grind_qf only (h)
-
 abbrev at-pins : ℕ → ℕ → Bool → Pins
 at-pins addr byte w = record { addr = addr; «data» = byte; write = w }
 
@@ -199,16 +202,16 @@ access-is :
   (n : Nes) (addr d byte : ℕ) (w low : Bool) (input : Input)
   → ltb addr 8192 ≡ low
   → (low || leb 16416 addr) ≡ true
-  → gives n.ram (at-pins addr d w) n.cart ≡ Some byte
+  → gives n.bus n.ram (at-pins addr d w) n.cart ≡ byte
   → perform_bus_access_spec n BusOwner.Cpu addr d w input
     ≡ (accessed n (at-pins addr d w) byte input, byte)
 access-is n addr d byte true true input hl _ h =
-  let e : d ≡ byte = some-is d byte h in
+  let e : d ≡ byte = h in
   subst (λ (b : ℕ). perform_bus_access_spec n BusOwner.Cpu addr d true input
       ≡ (accessed n (at-pins addr d true) b input, b)) e
     (rw hl refl)
 access-is n addr d byte true false input hl he h =
-  let e : d ≡ byte = some-is d byte h in
+  let e : d ≡ byte = h in
   let h1 : ltb addr 16384 ≡ false = grind (he) in
   let h2 : eqb addr 16404 ≡ false = grind (he) in
   let h3 : eqb addr 16406 ≡ false = grind (he) in
@@ -221,9 +224,9 @@ access-is n addr d byte false true input hl _ h =
   let h1 : eqb addr 16405 ≡ false = grind (hl) in
   let h2 : eqb addr 16406 ≡ false = grind (hl) in
   let h3 : eqb addr 16407 ≡ false = grind (hl) in
-  let g : Some (get_or n.ram (addr % 2048) 0) ≡ Some byte =
-    ap (λ (b : Bool). cond b (Some (get_or n.ram (addr % 2048) 0)) (cart_cpu_read n.cart addr)) (sym hl) ∙ h in
-  let e : get_or n.ram (addr % 2048) 0 ≡ byte = some-is (get_or n.ram (addr % 2048) 0) byte g in
+  let found : ℕ = get_or n.ram (addr % 2048) 0 in
+  let e : found ≡ byte =
+    ap (λ (b : Bool). cond b found (answered n.bus (cart_cpu_read n.cart addr))) (sym hl) ∙ h in
   subst (λ (b : ℕ). perform_bus_access_spec n BusOwner.Cpu addr d false input
       ≡ (accessed n (at-pins addr d false) b input, b)) e
     (rw (h1, h2, h3, hl) refl)
@@ -233,9 +236,12 @@ access-is n addr d byte false false input hl he h =
   let h2 : eqb addr 16406 ≡ false = grind (he) in
   let h3 : eqb addr 16407 ≡ false = grind (he) in
   let h4 : ltb addr 16416 ≡ false = grind (he) in
-  let g : cart_cpu_read n.cart addr ≡ Some byte =
-    ap (λ (b : Bool). cond b (Some (get_or n.ram (addr % 2048) 0)) (cart_cpu_read n.cart addr)) (sym hl) ∙ h in
-  rw (h1, h2, h3, hl, h0, h4, g) refl
+  let found : ℕ = answered n.bus (cart_cpu_read n.cart addr) in
+  let e : found ≡ byte =
+    ap (λ (b : Bool). cond b (get_or n.ram (addr % 2048) 0) found) (sym hl) ∙ h in
+  subst (λ (b : ℕ). perform_bus_access_spec n BusOwner.Cpu addr d false input
+      ≡ (accessed n (at-pins addr d false) b input, b)) e
+    (rw (h1, h2, h3, hl, h0, h4) refl)
 
 -- ============================================================================
 -- When things happen in the cycle
@@ -356,7 +362,7 @@ Hidden q q2 nes pins byte input =
   × (apu_dmc_request (apu_clock nes.apu) ≡ None)
   × (elsewhere pins.addr ≡ true)
   × q nes.cart
-  × ((k : Cart) → q k → gives nes.ram pins k ≡ Some byte)
+  × ((k : Cart) → q k → gives nes.bus nes.ram pins k ≡ byte)
   × Apart q (touched pins byte)
   × ((k : Cart) → q k → q2 (touched pins byte k))
   × Apart q2 cart_cpu_clock

@@ -2,7 +2,8 @@
 --
 -- `run` of `crates/cpu/src/block.rt` takes the processor through whole instructions on plain memory,
 -- and `steps` of `crates/cpu/specs/Block.antt` says cycle by cycle what that means. Where plain
--- memory is what the board puts on the bus (`Fits`), each of those cycles is a hidden one
+-- memory is what the board puts on the bus, and nothing is where a read goes nowhere (`Fits`), each of
+-- those cycles is a hidden one
 -- (`Picture.antt`): the picture chip can do its part later. `block_behind` says that of all of them
 -- at once, and `blocked` what the rest of the console is then.
 --
@@ -10,6 +11,7 @@
 --
 -- Sources:
 -- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/Open_bus_behavior
 -- - https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
@@ -23,23 +25,23 @@ from Rattle.cart.specs.Cart use
 from Rattle.cart.specs.Deaf use SameWork, Unmoved, cart_deaf, deaf_unmoved
 from Rattle.cart.types use Cart
 from Rattle.cpu.specs.Block use
-    Env, World, admitted, held_lines, plain, put_ram, put_wram, start, step, step_plain, step_read,
-    step_write, steps, steps_each, takes
+    Env, World, admitted, held_lines, nowhere, plain, put_ram, put_wram, start, step, step_plain,
+    step_read, step_write, steps, steps_each, takes
 from Rattle.cpu.specs.ClockFn use cpu_clock_fn, cpu_pins_fn
 from Rattle.cpu.specs.ClockHolds use
     after, extra_holds, held_holds, live_holds, never_interrupt, nmi_edge_holds, pins_exact_holds,
     pins_refines_holds, poll_i_holds, rdy_holds, rdy_write_holds, refines_holds, rel_no_poll_holds
 from Rattle.cpu.specs.Plain use
-    plain_back, plain_hole, plain_low, put_ram_as, put_ram_length, put_wram_length, put_wram_low,
-    read_plain_only, takes_high
+    nowhere_is, plain_hole, plain_low, put_ram_as, put_ram_length, put_wram_length, put_wram_low,
+    read_known, takes_high
 from Rattle.cpu.types use Cpu, Lines, Pins
 from Rattle.nes.specs.Clock use cpu_div
 from Rattle.nes.specs.Dma use dma_record_bus
 from Rattle.nes.specs.NesCycle use
     CpuClockOf, CpuPinsOf, RunFramePrefix, nes_cycle_post, nes_cycle_step, rf_snoc
 from Rattle.nes.specs.Picture use
-    Apart, DmaIdle, Hidden, Steady, cycle_behind, elsewhere, gives, lines_of, picture, side, stored,
-    touched
+    Apart, DmaIdle, Hidden, Steady, answered, cycle_behind, elsewhere, gives, lines_of, picture, side,
+    stored, touched
 from Rattle.nes.specs.Ports use ports_finish_bus, ports_tick
 from Rattle.nes.types use Input, Nes, Output, ports-Ports as Ports
 from RattleGenerated.Prelude use
@@ -95,13 +97,14 @@ pins_of c = (pins_refines_holds c, pins_exact_holds c)
 abbrev pub Like : Cart → Cart → Type 0
 Like c k = (k.board ≡ c.board) × (k.rom ≡ c.rom) × (length k.prg_ram ≡ length c.prg_ram)
 
--- A plain read of cartridge space gives what the board gives, and a plain write is all that the
--- board does.
+-- A plain read of cartridge space gives what the board gives, the board doesn't answer one that goes
+-- nowhere, and a plain write is all that it does.
 abbrev pub Fits : Env → Cart → Type 0
 Fits env c =
   ((ram : List ℕ) (k : Cart) (a v : ℕ) → Like c k → 8192 ≤ a
     → plain env ram k.prg_ram a ≡ Some v
     → cart_cpu_read k a ≡ Some v)
+  × ((k : Cart) (a : ℕ) → Like c k → nowhere env.map a ≡ true → cart_cpu_read k a ≡ None)
   × ((k : Cart) (a v : ℕ) → Like c k → 8192 ≤ a
     → takes env.map k.prg_ram a ≡ true
     → cart_cpu_write k a v ≡ record k { prg_ram = put_wram env.map k.prg_ram a v })
@@ -125,13 +128,9 @@ plain-elsewhere env ram wram a v h =
 -- What one cycle of a block leaves
 -- ============================================================================
 
--- The byte on the bus after a cycle that led to `z`: what a plain write wrote can be read back.
-abbrev pub last_byte : Env → World → ℕ
-last_byte env z = elim (plain env z.ram z.wram z.last) [ Some byte ↦ byte | None ↦ 0 ]
-
 abbrev pub seen : Nes → (last : ℕ) → (wrote : Bool) → (polled : ℕ) → World
 seen x last wrote polled = record {
-  cpu = x.cpu; ram = x.ram; wram = x.cart.prg_ram;
+  cpu = x.cpu; ram = x.ram; wram = x.cart.prg_ram; bus = x.bus;
   last = last; wrote = wrote; polled = polled;
 }
 
@@ -139,14 +138,14 @@ seen x last wrote polled = record {
 abbrev Went : Env → Bool → Nes → World → Pins → (byte : ℕ) → Type 0
 Went env nmi x z pins byte =
   (elsewhere pins.addr ≡ true)
-  × ((k : Cart) → SameWork x.cart k → gives x.ram pins k ≡ Some byte)
+  × ((k : Cart) → SameWork x.cart k → gives x.bus x.ram pins k ≡ byte)
   × ((k : Cart) → SameWork x.cart k → touched pins byte k ≡ record k { prg_ram = z.wram })
   × (stored x.ram pins byte ≡ z.ram)
   × (pins.addr ≡ z.last)
   × (pins.write ≡ z.wrote)
   × (admitted x.cpu byte ≡ true)
   × (z.cpu ≡ cpu_clock_fn x.cpu byte (held_lines env nmi))
-  × (last_byte env z ≡ byte)
+  × (z.bus ≡ byte)
   × (length z.ram ≡ length x.ram)
   × (length z.wram ≡ length x.cart.prg_ram)
 
@@ -160,29 +159,74 @@ deaf-as : (c k : Cart) → cart_deaf c ≡ true → k.board ≡ c.board → Unmo
 deaf-as c k hc hb =
   deaf_unmoved k (ap (λ (b : _). cart_deaf (record k { board = b })) hb ∙ hc)
 
+-- What a read finds, whether or not the picture chip has caught up.
+abbrev Finds : Nes → Pins → (byte : ℕ) → Type 0
+Finds x pins byte =
+  (elsewhere pins.addr ≡ true)
+  × ((k : Cart) → SameWork x.cart k → gives x.bus x.ram pins k ≡ byte)
+
+finds-memory :
+  (env : Env) (x : Nes) (pins : Pins) (d : ℕ)
+  → Fits env x.cart
+  → length x.ram ≡ 2048
+  → pins.write ≡ false
+  → plain env x.ram x.cart.prg_ram pins.addr ≡ Some d
+  → Finds x pins d
+finds-memory env x pins d hfits hram hw hd =
+  let a = pins.addr in
+  ( plain-elsewhere env x.ram x.cart.prg_ram a d hd
+  , λ k hk.
+      elim (cond_split (ltb a 8192)) [
+        inl h0 ↦
+          let lt : a % 2048 < length x.ram = omega (hram) in
+          let e : get_or x.ram (a % 2048) 0 ≡ d =
+            some-injective (get_or x.ram (a % 2048) 0) d
+              (sym (get_elem?-eq-get_or x.ram 0 lt) ∙ sym (plain_low env x.ram x.cart.prg_ram a h0) ∙ hd) in
+          rw (hw, h0) e
+        | inr h0 ↦
+          let ge : 8192 ≤ a = grind (h0) in
+          let found : plain env x.ram k.prg_ram a ≡ Some d =
+            ap (λ (w : List ℕ). plain env x.ram w a) hk.2 ∙ hd in
+          let e : answered x.bus (cart_cpu_read k a) ≡ d =
+            ap (answered x.bus) (hfits.0 x.ram k a d (same-like x.cart k hk) ge found) in
+          rw (hw, h0) e
+      ]
+  )
+
+finds-nothing :
+  (env : Env) (x : Nes) (pins : Pins)
+  → Fits env x.cart
+  → pins.write ≡ false
+  → nowhere env.map pins.addr ≡ true
+  → Finds x pins x.bus
+finds-nothing env x pins hfits hw h =
+  let a = pins.addr in
+  let at = nowhere_is env.map a h in
+  let h0 : ltb a 8192 ≡ false = grind (at.0) in
+  ( grind (at.0)
+  , λ k hk.
+      let e : answered x.bus (cart_cpu_read k a) ≡ x.bus =
+        ap (answered x.bus) (hfits.1 k a (same-like x.cart k hk) h) in
+      rw (hw, h0) e
+  )
+
 went-read :
   (env : Env) (nmi : Bool) (t : ℕ) (x : Nes) (last polled d : ℕ) (wrote : Bool) (pins : Pins)
   → cart_deaf x.cart ≡ true
   → Fits env x.cart
   → length x.ram ≡ 2048
   → pins.write ≡ false
-  → plain env x.ram x.cart.prg_ram pins.addr ≡ Some d
+  → cond (nowhere env.map pins.addr) (Some x.bus) (plain env x.ram x.cart.prg_ram pins.addr) ≡ Some d
   → admitted x.cpu d ≡ true
   → Went env nmi x (step_read env nmi t (seen x last wrote polled) pins.addr d) pins d
 went-read env nmi t x last polled d wrote pins hdeaf hfits hram hw hd ha =
   let a = pins.addr in
-  let hgives : (k : Cart) → SameWork x.cart k → gives x.ram pins k ≡ Some d = λ k hk.
-    elim (cond_split (ltb a 8192)) [
-      inl h0 ↦
-        let lt : a % 2048 < length x.ram = omega (hram) in
-        let e : Some (get_or x.ram (a % 2048) 0) ≡ Some d =
-          sym (get_elem?-eq-get_or x.ram 0 lt) ∙ sym (plain_low env x.ram x.cart.prg_ram a h0) ∙ hd in
-        rw (hw, h0) e
-      | inr h0 ↦
-        let ge : 8192 ≤ a = grind (h0) in
-        let found : plain env x.ram k.prg_ram a ≡ Some d =
-          ap (λ (w : List ℕ). plain env x.ram w a) hk.2 ∙ hd in
-        rw (hw, h0) (hfits.0 x.ram k a d (same-like x.cart k hk) ge found)
+  let which = cond_at (nowhere env.map a) (Some x.bus) (plain env x.ram x.cart.prg_ram a) in
+  let finds : Finds x pins d =
+    elim (cond_split (nowhere env.map a)) [
+      inl h ↦
+        subst (Finds x pins) (some-injective x.bus d (sym (which.0 h) ∙ hd)) (finds-nothing env x pins hfits hw h)
+      | inr h ↦ finds-memory env x pins d hfits hram hw (sym (which.1 h) ∙ hd)
     ] in
   let htouched : (k : Cart) → SameWork x.cart k → touched pins d k ≡ record k { prg_ram = x.cart.prg_ram } =
     λ k hk.
@@ -194,15 +238,15 @@ went-read env nmi t x last polled d wrote pins hdeaf hfits hram hw hd ha =
         ] in
       let quiet : touched pins d k ≡ cond (ltb a 8192) k (cart_cpu_read_ack k a d) = rw hw refl in
       quiet ∙ e ∙ work-is x.cart k hk in
-  ( plain-elsewhere env x.ram x.cart.prg_ram a d hd
-  , hgives
+  ( finds.0
+  , finds.1
   , htouched
   , rw hw refl
   , refl
   , hw
   , ha
   , refl
-  , ap (λ (o : Option ℕ). elim o as (λ _. ℕ) [ Some byte ↦ byte | None ↦ 0 ]) hd
+  , refl
   , refl
   , refl
   )
@@ -211,12 +255,11 @@ went-write :
   (env : Env) (nmi : Bool) (x : Nes) (last polled : ℕ) (wrote : Bool) (pins : Pins)
   → cart_deaf x.cart ≡ true
   → Fits env x.cart
-  → length x.ram ≡ 2048
   → pins.write ≡ true
   → takes env.map x.cart.prg_ram pins.addr ≡ true
   → admitted x.cpu pins.«data» ≡ true
   → Went env nmi x (step_write env nmi (seen x last wrote polled) pins.addr pins.«data») pins pins.«data»
-went-write env nmi x last polled wrote pins hdeaf hfits hram hw ht ha =
+went-write env nmi x last polled wrote pins hdeaf hfits hw ht ha =
   let a = pins.addr in
   let v = pins.«data» in
   let wram = x.cart.prg_ram in
@@ -244,7 +287,7 @@ went-write env nmi x last polled wrote pins hdeaf hfits hram hw ht ha =
           let open_ : takes env.map k.prg_ram a ≡ true =
             ap (λ (w : List ℕ). takes env.map w a) hk.2 ∙ ht in
           asks ∙ (cond_at (ltb a 8192) _ _).1 h0
-            ∙ hfits.1 k a v (same-like x.cart k hk) ge open_
+            ∙ hfits.2 k a v (same-like x.cart k hk) ge open_
             ∙ ap (λ (w : List ℕ). record k { prg_ram = put_wram env.map w a v }) hk.2
       ] in
   let hstored : stored x.ram pins v ≡ put_ram x.ram a v =
@@ -257,8 +300,7 @@ went-write env nmi x last polled wrote pins hdeaf hfits hram hw ht ha =
   , hw
   , ha
   , refl
-  , ap (λ (o : Option ℕ). elim o as (λ _. ℕ) [ Some byte ↦ byte | None ↦ 0 ])
-      (plain_back env x.ram wram a v hram ht)
+  , refl
   , put_ram_length x.ram a v
   , put_wram_length env.map wram a v
   )
@@ -304,8 +346,8 @@ deaf-apart c work s hc hs =
 
 -- Everything that a cycle of a block does which led the processor and its memory to `z`, but for the
 -- picture chip's part.
-abbrev pub moved : Env → Nes → World → Input → Nes
-moved env x z input = record x {
+abbrev pub moved : Nes → World → Input → Nes
+moved x z input = record x {
   counters = record x.counters {
     master = (x.counters.master + cpu_div x.region) % 2 ^ 64;
     cycles = (x.counters.cycles + 1) % 2 ^ 64;
@@ -314,8 +356,8 @@ moved env x z input = record x {
   apu = apu_clock x.apu;
   cart = record x.cart { prg_ram = z.wram };
   ram = z.ram;
-  bus = last_byte env z;
-  internal_bus = last_byte env z;
+  bus = z.bus;
+  internal_bus = z.bus;
   ports = ports_tick (ports_finish_bus x.ports 0 input.pads) x.apu.odd_cycle input.pads;
   dma = dma_record_bus x.dma z.last z.wrote;
   reset_held = false;
@@ -345,7 +387,7 @@ step-by :
   → out.want_audio ≡ false
   → Went env nmi x z (cpu_pins_fn x.cpu) byte
   → let y = picture k (x, out) in
-    let u = picture (suc k) (moved env x z input, out) in
+    let u = picture (suc k) (moved x z input, out) in
     nes_cycle_post y.0 u.0 y.1 u.1 input
 step-by env k x out input nmi z byte
     (hdeaf, hfits, hreset, hidle, hreq, hreq1, hirq, huntil, hram) hsteady haudio
@@ -378,7 +420,7 @@ step-by env k x out input nmi z byte
     haudio (pins_of x.cpu) (clock_of x.cpu z.cpu byte (lines_of x pins byte nmi) refl refl hadm next) in
   let cart_is : cart_cpu_clock (touched pins byte x.cart) ≡ c2 =
     ap cart_cpu_clock left ∙ (deaf-as c2 c2 hdeaf refl).0 in
-  let whole : side x pins byte z.cpu input ≡ moved env x z input =
+  let whole : side x pins byte z.cpu input ≡ moved x z input =
     λ i. record (side x pins byte z.cpu input) {
       cart = cart_is i;
       ram = hstored i;
@@ -398,7 +440,7 @@ pub step_behind :
   → out.want_audio ≡ false
   → step env nmi t (seen x last wrote polled) ≡ Some z
   → (let y = picture k (x, out) in
-     let u = picture (suc k) (moved env x z input, out) in
+     let u = picture (suc k) (moved x z input, out) in
      nes_cycle_post y.0 u.0 y.1 u.1 input)
     × (length z.ram ≡ length x.ram)
     × (length z.wram ≡ length x.cart.prg_ram)
@@ -407,7 +449,7 @@ step_behind env k t x out input nmi wrote last polled z hready hsteady haudio h 
   let w = seen x last wrote polled in
   let finish : (byte : ℕ) (y : World) → z ≡ y → Went env nmi x y pins byte
       → (let y0 = picture k (x, out) in
-         let u = picture (suc k) (moved env x z input, out) in
+         let u = picture (suc k) (moved x z input, out) in
          nes_cycle_post y0.0 u.0 y0.1 u.1 input)
         × (length z.ram ≡ length x.ram)
         × (length z.wram ≡ length x.cart.prg_ram) = λ byte y e g.
@@ -416,12 +458,12 @@ step_behind env k t x out input nmi wrote last polled z hready hsteady haudio h 
   elim (step_plain env nmi t w z h) [
     inl r ↦
       let d = r.1.0 in
-      let found = sym (read_plain_only env t x.ram x.cart.prg_ram pins.addr hready.7) ∙ r.1.1 in
+      let found = sym (read_known env t x.ram x.cart.prg_ram x.bus pins.addr hready.7) ∙ r.1.1 in
       finish d (step_read env nmi t w pins.addr d) r.1.3
         (went-read env nmi t x last polled d wrote pins hready.0 hready.1 hready.8 r.0 found r.1.2)
     | inr r ↦
       finish pins.«data» (step_write env nmi w pins.addr pins.«data») r.3
-        (went-write env nmi x last polled wrote pins hready.0 hready.1 hready.8 r.0 r.1 r.2)
+        (went-write env nmi x last polled wrote pins hready.0 hready.1 r.0 r.1 r.2)
   ]
 
 -- ============================================================================
@@ -439,8 +481,8 @@ ports_after (suc n) p a pads =
 
 -- The console after `n` cycles that led the processor and its memory to `w`, with the picture chip
 -- where it was.
-abbrev pub later : Env → (n : ℕ) → Nes → World → Input → Nes
-later env n nes w input = record nes {
+abbrev pub later : (n : ℕ) → Nes → World → Input → Nes
+later n nes w input = record nes {
   counters = record nes.counters {
     master = counted n (cpu_div nes.region) nes.counters.master;
     cycles = counted n 1 nes.counters.cycles;
@@ -449,23 +491,23 @@ later env n nes w input = record nes {
   apu = apu_clocks n nes.apu;
   cart = record nes.cart { prg_ram = w.wram };
   ram = w.ram;
-  bus = last_byte env w;
-  internal_bus = last_byte env w;
+  bus = w.bus;
+  internal_bus = w.bus;
   ports = ports_after n nes.ports nes.apu input.pads;
   dma = dma_record_bus nes.dma w.last w.wrote;
   reset_held = false;
 }
 
 -- No cycle leaves no last access behind.
-abbrev pub blocked : Env → (n : ℕ) → Nes → World → Input → Nes
-blocked env zero nes w input = nes
-blocked env (suc n) nes w input = later env (suc n) nes w input
+abbrev pub blocked : (n : ℕ) → Nes → World → Input → Nes
+blocked zero nes w input = nes
+blocked (suc n) nes w input = later (suc n) nes w input
 
 pub blocked_later :
-  (env : Env) (n : ℕ) (nes : Nes) (w : World) (input : Input) → 0 < n
-  → blocked env n nes w input ≡ later env n nes w input
-blocked_later env zero nes w input bad = absurd (omega (bad))
-blocked_later env (suc n) nes w input _ = refl
+  (n : ℕ) (nes : Nes) (w : World) (input : Input) → 0 < n
+  → blocked n nes w input ≡ later n nes w input
+blocked_later zero nes w input bad = absurd (omega (bad))
+blocked_later (suc n) nes w input _ = refl
 
 -- The console in front of a block of `n` cycles.
 abbrev pub Begins : Env → (n : ℕ) → Nes → Input → Type 0
@@ -492,25 +534,25 @@ Calm n nes nmi blanks =
     Steady x.0 x.1 nmi × ((picture (suc k) (y, out)).0.counters.vblanks ≡ blanks)
 
 moved-next :
-  (env : Env) (m : ℕ) (nes : Nes) (w z : World) (input : Input)
-  → moved env (blocked env m nes w input) z input ≡ blocked env (suc m) nes z input
-moved-next env zero nes w z input = refl
-moved-next env (suc m) nes w z input =
-  λ i. record (blocked env (suc (suc m)) nes z input) { apu = sym (apu_clocks-suc (suc m) nes.apu) i }
+  (m : ℕ) (nes : Nes) (w z : World) (input : Input)
+  → moved (blocked m nes w input) z input ≡ blocked (suc m) nes z input
+moved-next zero nes w z input = refl
+moved-next (suc m) nes w z input =
+  λ i. record (blocked (suc (suc m)) nes z input) { apu = sym (apu_clocks-suc (suc m) nes.apu) i }
 
 -- What a block doesn't touch.
 blocked-keeps :
-  (env : Env) (m : ℕ) (nes : Nes) (w : World) (input : Input)
-  → let y = blocked env m nes w input in
+  (m : ℕ) (nes : Nes) (w : World) (input : Input)
+  → let y = blocked m nes w input in
     (y.ppu ≡ nes.ppu) × (y.clock ≡ nes.clock) × (y.region ≡ nes.region)
     × (y.counters.vblanks ≡ nes.counters.vblanks)
-blocked-keeps env zero nes w input = (refl, refl, refl, refl)
-blocked-keeps env (suc m) nes w input = (refl, refl, refl, refl)
+blocked-keeps zero nes w input = (refl, refl, refl, refl)
+blocked-keeps (suc m) nes w input = (refl, refl, refl, refl)
 
 pub fits-as : (env : Env) (c k : Cart) → Like c k → Fits env c → Fits env k
 fits-as env c k h f =
   let on : (j : Cart) → Like k j → Like c j = λ j l. (l.0 ∙ h.0, l.1 ∙ h.1, l.2 ∙ h.2) in
-  (λ ram j a v l. f.0 ram j a v (on j l), λ j a v l. f.1 j a v (on j l))
+  (λ ram j a v l. f.0 ram j a v (on j l), λ j a l. f.1 j a (on j l), λ j a v l. f.2 j a v (on j l))
 
 -- A block keeps the sizes of the RAMs.
 abbrev pub Sizes : Nes → World → Type 0
@@ -521,7 +563,7 @@ ready-at :
   → Begins env n nes input
   → suc m ≤ n
   → Sizes nes w
-  → Ready env (blocked env m nes w input) input
+  → Ready env (blocked m nes w input) input
 ready-at env n zero nes w input (h0, h1, h2, h3, h4, h5, h6, h7) hm hs =
   (h0, h1, h2, h3, h4 0 omega, h4 1 hm, h5 0 omega, h6, h7)
 ready-at env n (suc m) nes w input (h0, h1, h2, h3, h4, h5, h6, h7) hm hs =
@@ -536,10 +578,10 @@ ready-at env n (suc m) nes w input (h0, h1, h2, h3, h4, h5, h6, h7) hm hs =
 -- `m` cycles later the block has led the processor and its memory to `w`, and the picture chip is
 -- behind by those as well. No vertical blank has begun.
 abbrev pub Along :
-  Env → Input → (blanks : ℕ) → (n0 : Nes) → (o0 : Output) → (j k : ℕ) → Nes → Output → (m : ℕ) → World
+  Input → (blanks : ℕ) → (n0 : Nes) → (o0 : Output) → (j k : ℕ) → Nes → Output → (m : ℕ) → World
   → Type 0
-Along env input blanks n0 o0 j k nes out m w =
-  let x = picture (m + k) (blocked env m nes w input, out) in
+Along input blanks n0 o0 j k nes out m w =
+  let x = picture (m + k) (blocked m nes w input, out) in
   RunFramePrefix nes_cycle_step blanks input (m + j) n0 o0 x.0 x.1
 
 one-more :
@@ -551,19 +593,19 @@ one-more :
   → out.want_audio ≡ false
   → suc m ≤ n
   → n + k ≤ q
-  → (m ≡ 0 → w ≡ start nes.cpu nes.ram nes.cart.prg_ram)
+  → (m ≡ 0 → w ≡ start nes.cpu nes.ram nes.cart.prg_ram nes.bus)
   → step env nmi (0 + m) w ≡ Some z
-  → Along env input blanks n0 o0 j k nes out m w × Sizes nes w
-  → Along env input blanks n0 o0 j k nes out (suc m) z × Sizes nes z
+  → Along input blanks n0 o0 j k nes out m w × Sizes nes w
+  → Along input blanks n0 o0 j k nes out (suc m) z × Sizes nes z
 one-more env n q m nes out input nmi blanks n0 o0 j k w z hb hc hv ha hm hq hw hstep (path, sizes) =
-  let x = blocked env m nes w input in
-  let keeps = blocked-keeps env m nes w input in
+  let x = blocked m nes w input in
+  let keeps = blocked-keeps m nes w input in
   let lt : m + k < q = omega (hm, hq) in
   let still = hc x out (m + k) lt keeps.0 keeps.1 keeps.2 (keeps.3 ∙ hv) in
   let from : step env nmi (0 + m) (seen x w.last w.wrote w.polled) ≡ Some z =
-    elim m as (λ i. (i ≡ 0 → w ≡ start nes.cpu nes.ram nes.cart.prg_ram)
+    elim m as (λ i. (i ≡ 0 → w ≡ start nes.cpu nes.ram nes.cart.prg_ram nes.bus)
         → step env nmi (0 + i) w ≡ Some z
-        → step env nmi (0 + i) (seen (blocked env i nes w input) w.last w.wrote w.polled) ≡ Some z) [
+        → step env nmi (0 + i) (seen (blocked i nes w input) w.last w.wrote w.polled) ≡ Some z) [
       zero ↦ λ e s.
         let e0 = e refl in
         let same : seen nes w.last w.wrote w.polled ≡ w =
@@ -571,30 +613,31 @@ one-more env n q m nes out input nmi blanks n0 o0 j k w z hb hc hv ha hm hq hw h
             cpu = ap (λ (v : World). v.cpu) (sym e0) i;
             ram = ap (λ (v : World). v.ram) (sym e0) i;
             wram = ap (λ (v : World). v.wram) (sym e0) i;
+            bus = ap (λ (v : World). v.bus) (sym e0) i;
           } in
         ap (step env nmi (0 + 0)) same ∙ s
       | suc i ↦ λ _ s. s
     ] hw hstep in
   let r = step_behind env (m + k) (0 + m) x out input nmi w.wrote w.last w.polled z
     (ready-at env n m nes w input hb hm sizes) still.0 ha from in
-  let next : moved env x z input ≡ blocked env (suc m) nes z input = moved-next env m nes w z input in
+  let next : moved x z input ≡ blocked (suc m) nes z input = moved-next m nes w z input in
   let y = picture (m + k) (x, out) in
-  let post : (let u = picture (suc (m + k)) (blocked env (suc m) nes z input, out) in
+  let post : (let u = picture (suc (m + k)) (blocked (suc m) nes z input, out) in
       nes_cycle_post y.0 u.0 y.1 u.1 input) =
     subst (λ (c : Nes). let u = picture (suc (m + k)) (c, out) in nes_cycle_post y.0 u.0 y.1 u.1 input)
       next r.0 in
-  let keeps2 = blocked-keeps env (suc m) nes z input in
-  let quiet = (hc (blocked env (suc m) nes z input) out (m + k) lt keeps2.0 keeps2.1 keeps2.2
+  let keeps2 = blocked-keeps (suc m) nes z input in
+  let quiet = (hc (blocked (suc m) nes z input) out (m + k) lt keeps2.0 keeps2.1 keeps2.2
     (keeps2.3 ∙ hv)).1 in
   let sized : Sizes nes z =
-    elim m as (λ i. (length z.ram ≡ length (blocked env i nes w input).ram)
-        → (length z.wram ≡ length (blocked env i nes w input).cart.prg_ram)
+    elim m as (λ i. (length z.ram ≡ length (blocked i nes w input).ram)
+        → (length z.wram ≡ length (blocked i nes w input).cart.prg_ram)
         → Sizes nes z) [
       zero ↦ λ a b. (a ∙ hb.7, b)
       | suc i ↦ λ a b. (a ∙ sizes.0, b ∙ sizes.1)
     ] r.1 r.2 in
   let P : ℕ → ℕ → Type 0 = λ a b.
-    let x1 = picture a (blocked env (suc m) nes z input, out) in
+    let x1 = picture a (blocked (suc m) nes z input, out) in
     RunFramePrefix nes_cycle_step blanks input b n0 o0 x1.0 x1.1 in
   let here : P (suc (m + k)) (suc (m + j)) = rf_snoc path post quiet in
   let there : P (suc m + k) (suc m + j) =
@@ -610,19 +653,19 @@ along :
   → out.want_audio ≡ false
   → m ≤ n
   → n + k ≤ q
-  → steps env nmi 0 m (start nes.cpu nes.ram nes.cart.prg_ram) ≡ Some w
+  → steps env nmi 0 m (start nes.cpu nes.ram nes.cart.prg_ram nes.bus) ≡ Some w
   → (let x = picture k (nes, out) in RunFramePrefix nes_cycle_step blanks input j n0 o0 x.0 x.1)
-  → Along env input blanks n0 o0 j k nes out m w × Sizes nes w
+  → Along input blanks n0 o0 j k nes out m w × Sizes nes w
 unfolding steps
 along env n q zero nes out input nmi blanks n0 o0 j k w hb hc hv ha hm hq hs path =
-  let e : start nes.cpu nes.ram nes.cart.prg_ram ≡ w = some-injective _ w hs in
+  let e : start nes.cpu nes.ram nes.cart.prg_ram nes.bus ≡ w = some-injective _ w hs in
   let P : ℕ → ℕ → Type 0 = λ a b.
     let x = picture a (nes, out) in RunFramePrefix nes_cycle_step blanks input b n0 o0 x.0 x.1 in
   let here : P (0 + k) (0 + j) =
     subst (λ (a : ℕ). P a (0 + j)) (sym (zero-add k)) (subst (P k) (sym (zero-add j)) path) in
   (here, (ap (λ (v : World). length v.ram) (sym e) ∙ hb.7, ap (λ (v : World). length v.wram) (sym e)))
 along env n q (suc m) nes out input nmi blanks n0 o0 j k w hb hc hv ha hm hq hs path =
-  let w0 = start nes.cpu nes.ram nes.cart.prg_ram in
+  let w0 = start nes.cpu nes.ram nes.cart.prg_ram nes.bus in
   let (y, y1, h0, h1, h2) = steps_each env nmi 0 m (suc m) w0 w omega hs in
   let same : y1 ≡ w = some-injective y1 w (sym h2 ∙ hs) in
   let first : m ≡ 0 → y ≡ w0 = λ e.
@@ -641,8 +684,8 @@ pub block_behind :
   → nes.counters.vblanks ≡ blanks
   → out.want_audio ≡ false
   → n + k ≤ q
-  → steps env nmi 0 n (start nes.cpu nes.ram nes.cart.prg_ram) ≡ Some w
+  → steps env nmi 0 n (start nes.cpu nes.ram nes.cart.prg_ram nes.bus) ≡ Some w
   → (let x = picture k (nes, out) in RunFramePrefix nes_cycle_step blanks input j n0 o0 x.0 x.1)
-  → Along env input blanks n0 o0 j k nes out n w × Sizes nes w
+  → Along input blanks n0 o0 j k nes out n w × Sizes nes w
 block_behind env n q nes out input nmi blanks n0 o0 j k w hb hc hv ha hq hs path =
   along env n q n nes out input nmi blanks n0 o0 j k w hb hc hv ha omega hq hs path
