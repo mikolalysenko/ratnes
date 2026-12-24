@@ -64,6 +64,47 @@ def _reset_81_rom():
     return _stub_rom(code)
 
 
+def _late_result_rom():
+    """Passes after some frames, and has another text a few cycles after its result."""
+    code = bytearray()
+    _write_bytes(code, 0x6000, [0x80])
+    _write_bytes(code, 0x6001, [0xDE, 0xB0, 0x61])
+    _write_bytes(code, 0x6004, b"before\x00")
+    code.extend((0xA2, 0x60, 0xA0, 0x00))              # LDX #$60, LDY #0
+    code.extend((0x88, 0xD0, 0xFD, 0xCA, 0xD0, 0xFA))  # DEY, BNE, DEX, BNE: about four frames
+    _write_bytes(code, 0x6000, [0x00])
+    _write_bytes(code, 0x6004, b"after\x00")
+    spin = 0x8000 + len(code)
+    code.extend((0x4C, spin & 0xFF, spin >> 8))
+    return _stub_rom(code)
+
+
+def _counting_reset_rom():
+    """Asks for a reset, and counts turns of 8 cycles until it comes. The text is the count in four
+    characters, each 40h and four bits."""
+    code = bytearray()
+    _write_bytes(code, 0x6000, [0x80])
+    _write_bytes(code, 0x6001, [0xDE, 0xB0, 0x61])
+    code.extend((0xA5, 0x00, 0xC9, 0xA5, 0xF0, 0x00))  # LDA $00, CMP #$A5, BEQ after_reset
+    branch = len(code)
+    _write_bytes(code, 0x0002, [0x00, 0x00])
+    _write_bytes(code, 0x0000, [0xA5])
+    _write_bytes(code, 0x6000, [0x81])
+    count = 0x8000 + len(code)
+    code.extend((0xE6, 0x02, 0xD0, 0xFC, 0xE6, 0x03))  # INC $02, BNE count, INC $03
+    code.extend((0x4C, count & 0xFF, count >> 8))
+    code[branch - 1] = len(code) - branch
+    for place, (cell, high) in enumerate(((3, True), (3, False), (2, True), (2, False))):
+        code.extend((0xA5, cell))
+        code.extend((0x4A,) * 4 if high else (0x29, 0x0F))  # LSR A four times, or AND #$0F
+        code.extend((0x09, 0x40, 0x8D, 0x04 + place, 0x60))  # ORA #$40, STA $6004 and on
+    _write_bytes(code, 0x6008, [0x00])
+    _write_bytes(code, 0x6000, [0x00])
+    spin = 0x8000 + len(code)
+    code.extend((0x4C, spin & 0xFF, spin >> 8))
+    return _stub_rom(code)
+
+
 class BlarggCli(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -99,6 +140,17 @@ class BlarggCli(unittest.TestCase):
         done = ratnes("run", self.rom(ines(b"")), "--blargg", "--cycles", 5000)
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertEqual(done.stdout.decode(), "status: no-signature\n")
+
+    def test_a_result_counts_from_the_cycle_that_writes_it(self):
+        done = ratnes("run", self.rom(_late_result_rom()), "--blargg")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.decode(), "status: 00\nbefore\n")
+
+    def test_the_reset_comes_a_fixed_time_after_the_wish(self):
+        # 150 ms are 268,466 cycles: 82A5h turns of 8 cycles, and 7 more in each 256th of them.
+        done = ratnes("run", self.rom(_counting_reset_rom()), "--blargg")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.decode(), "status: 00\nHBJE\n")
 
     def test_unsupported_board_exits_3(self):
         done = ratnes("run", self.rom(ines(b"", mapper=98)), "--blargg", "--cycles", 5000)

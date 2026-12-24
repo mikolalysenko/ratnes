@@ -23,6 +23,13 @@ where ratnes currently stands. The ratcheted expectation files under
 | `tests/expected/suites.txt` (programs of many authors, see [below](#test-programs-of-many-authors)) | 100 | 80 | 0 | 0 | 20 |
 | `tests/expected/suites_audio.txt` (their tests of sound) | 24 | 15 | 0 | 0 | 9 |
 
+The `$6000` protocol is the one that blargg's readme files describe: a signature at `$6001`, a status at
+`$6000` and a text at `$6004`. `ratnes run --blargg` looks at them at the end of each frame, and in a frame
+that ends with another status or signature, at each cycle. So a result, a timeout and the reset that a
+program asks for come in the cycle in which they are due, but a status that comes and goes again within one
+frame is not seen. A program that has ended leaves its result there, and one that asks for a reset waits
+for it.
+
 Note: `tests/expected/screen.txt` lists every ROM that never reports in memory, 175 of them.
 The 92 that `onscreen.txt`, `pictures.txt` or `audio.txt` judges are bare paths there; the 83 that nothing
 judges each carry a reason after a tab. `tools/matrix.sh` rewrites the file and keeps the

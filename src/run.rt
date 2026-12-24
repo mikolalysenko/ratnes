@@ -29,6 +29,35 @@ enum ResetState {
     Cooldown,
 }
 
+impl ResetState {
+    /// Whether nothing comes of it in `cycles` cycles in which the program shows the same: it stays
+    /// what it is, or just waits on.
+    fn rests(&self, now: Shown, cycles: u64) -> bool {
+        let asks = now.sig && now.status == 0x81;
+        match self {
+            ResetState::Idle => !asks,
+            ResetState::Waiting(left) => *left >= cycles,
+            ResetState::Holding(_) => false,
+            ResetState::Cooldown => asks,
+        }
+    }
+
+    /// What it is after so many cycles, if it `rests`.
+    fn later(self, cycles: u64) -> ResetState {
+        match self {
+            ResetState::Waiting(left) => ResetState::Waiting(left - cycles),
+            other => other,
+        }
+    }
+}
+
+/// What a program shows by blargg's protocol: whether its signature is there, and its status.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shown {
+    sig: bool,
+    status: u8,
+}
+
 pub struct Options {
     pub rom: String,
     /// Stop after this many frames, or cycles. Zero means no limit of that kind.
@@ -1907,6 +1936,11 @@ fn blargg_signature(prg_ram: &[u8]) -> bool {
         && prg_ram[3] == 0x61
 }
 
+fn shown(nes: &Nes) -> Shown {
+    let sig = blargg_signature(&nes.cart.prg_ram);
+    Shown { sig, status: if sig { nes.cart.prg_ram[0] } else { 0xFF } }
+}
+
 /// Reads the zero-terminated result string starting at $6004 (offset 4 of `prg_ram`).
 fn blargg_text(prg_ram: &[u8]) -> String {
     let mut out = String::new();
@@ -1976,6 +2010,29 @@ fn step_reset_state(state: ResetState, sig: bool, status: u8, delay: u64) -> (Re
     }
 }
 
+/// Whether the frame that ends with the next vertical blank stays within the limits for sure. The PPU
+/// counts one frame more at most on the way there.
+fn frame_fits(nes: &Nes, cycle_limit: u64, frame_limit: u64) -> bool {
+    (cycle_limit == 0 || nes.counters.cycles + max_frame_cycles(nes.region) <= cycle_limit)
+        && (frame_limit == 0 || nes.ppu.frame + 1 < frame_limit)
+}
+
+/// Runs a whole frame, unless the program shows something new at its end. Then the console stays as
+/// it was, for the caller to find the very cycle in which that comes.
+fn run_same_frame(nes: &mut Nes, fast: &mut crate::vt::Fast, now: Shown, out: &mut Output) -> bool {
+    let before = nes.clone();
+    crate::vt::run_frame(nes, fast, Input::none(), out);
+    if shown(nes) == now {
+        return true;
+    }
+    *nes = before;
+    false
+}
+
+/// The program is watched at the end of each frame, and in a frame in which it shows something new, at
+/// each cycle: a result or a wish to be reset counts from the cycle in which it is written. A status that
+/// comes and goes again within one frame is not seen. A program that has ended, or that waits for a
+/// reset, leaves it there.
 fn run_blargg(nes: &mut Nes, out: &mut Output, options: &Options) -> ExitCode {
     let cycle_limit = if options.cycles == 0 && options.frames == 0 {
         DEFAULT_BLARGG_CYCLES
@@ -1983,9 +2040,12 @@ fn run_blargg(nes: &mut Nes, out: &mut Output, options: &Options) -> ExitCode {
         options.cycles
     };
     let delay = reset_delay_cycles(nes);
+    let mut fast = crate::vt::Fast::new();
     let mut entry = options.pc;
     let mut reset_state = ResetState::Idle;
     let mut saw_sig = false;
+    // The frame to go through by cycles.
+    let mut slow = None;
 
     loop {
         if cycle_limit != 0 && nes.counters.cycles >= cycle_limit {
@@ -2000,25 +2060,34 @@ fn run_blargg(nes: &mut Nes, out: &mut Output, options: &Options) -> ExitCode {
                 entry = None;
             }
         }
-        let sig = blargg_signature(&nes.cart.prg_ram);
-        let status = if sig { nes.cart.prg_ram[0] } else { 0xFF };
-        if sig {
-            saw_sig = true;
-            if status < 0x80 {
-                let text = blargg_text(&nes.cart.prg_ram);
-                print_blargg_output(&format!("status: {:02X}\n", status), &text);
-                return if status == 0 {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(1)
-                };
-            }
+        let now = shown(nes);
+        saw_sig = saw_sig || now.sig;
+        if now.sig && now.status < 0x80 {
+            let text = blargg_text(&nes.cart.prg_ram);
+            print_blargg_output(&format!("status: {:02X}\n", now.status), &text);
+            return if now.status == 0 { ExitCode::SUCCESS } else { ExitCode::from(1) };
         }
-        let (next_state, reset_btn) = step_reset_state(reset_state, sig, status, delay);
+        let whole = slow != Some(nes.frames())
+            && entry.is_none()
+            && reset_state.rests(now, max_frame_cycles(nes.region))
+            && frame_fits(nes, cycle_limit, options.frames);
+        if whole {
+            let from = nes.counters.cycles;
+            if run_same_frame(nes, &mut fast, now, out) {
+                reset_state = reset_state.later(nes.counters.cycles - from);
+                continue;
+            }
+            slow = Some(nes.frames());
+        }
+        let (next_state, reset_btn) = step_reset_state(reset_state, now.sig, now.status, delay);
         reset_state = next_state;
         nes::vt::cycle(nes, Input { pads: [0, 0], reset: reset_btn }, out);
     }
+    blargg_timeout(nes, saw_sig)
+}
 
+/// The report on a program that has shown no result within the limits.
+fn blargg_timeout(nes: &Nes, saw_sig: bool) -> ExitCode {
     if saw_sig {
         let text = if blargg_signature(&nes.cart.prg_ram) {
             blargg_text(&nes.cart.prg_ram)
