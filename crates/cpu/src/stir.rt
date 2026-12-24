@@ -1,0 +1,95 @@
+//! Loops in which a program waits for the next frame and stirs a random
+//! number meanwhile. They are never at rest, so `block` can't skip them as it
+//! skips other waits, and a third of all instructions may be theirs.
+//!
+//! A round is known by its bytes. All rounds but the last are taken at once:
+//! only the number moves on. The last one runs as any code does, and leaves
+//! the registers and flags as if all had: so it has to fit in the budget whole.
+#![dialect(Rust)]
+
+use crate::block::{Mem, Regs, LONGEST};
+
+/// Called where a program has just jumped back to `r.pc`.
+#[inline(always)]
+pub(crate) fn stir(r: &mut Regs, m: &mut Mem) {
+    if r.pc >= 0x8000 && r.pc & 0xFFF <= 0xFDC {
+        let page = m.map.prg[((r.pc >> 12) & 7) as usize] as usize;
+        let at = page.wrapping_add((r.pc & 0xFFF) as usize);
+        if at.wrapping_add(35) < m.prg.len() {
+            let first = m.prg[at];
+            if first == 0xE6 {
+                count(r, m, at);
+            } else if first == 0xA5 && m.prg[at + 2] == 0x05 {
+                shift(r, m, at);
+            }
+        }
+    }
+}
+
+fn jumps_to(m: &Mem, at: usize, pc: u32) -> bool {
+    m.prg[at] == 0x4C && m.prg[at + 1] as u32 == pc & 0xFF && m.prg[at + 2] as u32 == pc >> 8
+}
+
+/// `inc x; clc; lda x; adc y; sta x; jmp` in 19 cycles: `x` grows by one more
+/// than `y`.
+fn count(r: &mut Regs, m: &mut Mem, at: usize) {
+    let x = m.prg[at + 1];
+    let y = m.prg[at + 6];
+    let known = m.prg[at + 2] == 0x18 && m.prg[at + 3] == 0xA5 && m.prg[at + 4] == x && m.prg[at + 5] == 0x65
+        && m.prg[at + 7] == 0x85 && m.prg[at + 8] == x && jumps_to(m, at + 9, r.pc);
+    if !known || x == y || r.t.wrapping_add(19 + LONGEST) > m.budget {
+        return;
+    }
+    let rounds = (m.budget - LONGEST - 19 - r.t) / 19;
+    let by = m.ram[y as usize] as u32 + 1;
+    m.ram[x as usize] = (m.ram[x as usize] as u32).wrapping_add(rounds.wrapping_mul(by)) as u8;
+    m.changed = true;
+    r.t = r.t.wrapping_add(rounds.wrapping_mul(19));
+}
+
+/// The bytes of a shift register's round, without its addresses.
+fn shifts(m: &Mem, at: usize, pc: u32) -> bool {
+    let a = m.prg[at + 1];
+    let b = m.prg[at + 3];
+    let test = m.prg[at + 4] == 0xD0 && m.prg[at + 5] == 4;
+    let first = m.prg[at + 10] == 0xA5 && m.prg[at + 11] == a && m.prg[at + 12] == 0x29 && m.prg[at + 13] == 2 && m.prg[at + 14] == 0x8D;
+    let second = m.prg[at + 17] == 0xA5 && m.prg[at + 18] == b && m.prg[at + 19] == 0x29 && m.prg[at + 20] == 2 && m.prg[at + 21] == 0x4D;
+    let same = m.prg[at + 15] == m.prg[at + 22] && m.prg[at + 16] == m.prg[at + 23];
+    let carry = m.prg[at + 24] == 0x18 && m.prg[at + 25] == 0xF0 && m.prg[at + 26] == 1 && m.prg[at + 27] == 0x38;
+    let turns = m.prg[at + 28] == 0x66 && m.prg[at + 29] == a && m.prg[at + 30] == 0x66 && m.prg[at + 31] == b;
+    test && first && second && same && carry && turns && jumps_to(m, at + 32, pc)
+}
+
+/// A register of sixteen bits in `a` and `b` that shifts right, and takes in
+/// the sum of bit 1 of both. 45 cycles, one more if that is 1, and four more
+/// if it is found empty and gets a new start.
+fn shift(r: &mut Regs, m: &mut Mem, at: usize) {
+    let pc = r.pc;
+    if !shifts(m, at, pc) {
+        return;
+    }
+    let a = m.prg[at + 1] as usize;
+    let b = m.prg[at + 3] as usize;
+    let mid = m.prg[at + 15] as usize | (m.prg[at + 16] as usize) << 8;
+    // Its branches stay in their pages, and its bytes are three.
+    let near = ((pc + 6) ^ (pc + 10)) & 0xFF00 == 0 && ((pc + 27) ^ (pc + 28)) & 0xFF00 == 0;
+    if !near || a == b || mid >= 0x800 || mid == a || mid == b {
+        return;
+    }
+    let mut x = m.ram[a] as u32;
+    let mut y = m.ram[b] as u32;
+    let mut kept = m.ram[mid];
+    let mut t = r.t;
+    while x | y != 0 && t.wrapping_add(46 + 50 + LONGEST) <= m.budget {
+        kept = (x & 2) as u8;
+        let bit = ((x ^ y) >> 1) & 1;
+        y = (y >> 1) | ((x & 1) << 7);
+        x = (x >> 1) | (bit << 7);
+        t = t.wrapping_add(45 + bit);
+    }
+    m.ram[a] = x as u8;
+    m.ram[b] = y as u8;
+    m.ram[mid] = kept;
+    m.changed = true;
+    r.t = t;
+}
