@@ -1,0 +1,706 @@
+-- Copies of games of the Famicom Disk System, in many clocks at once: `board/disk.rt` has the sources.
+--
+-- Most of them count to the end of a period and begin again. 303 counts down once, and 106 up to $FFFF, where it
+-- stays.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.cart.specs.Addressing use bank_offset
+from Rattle.cart.specs.Disk use
+    disk_clock_303, disk_cpu_clock, disk_cpu_read, disk_has_rom, disk_irq, disk_page, disk_period, disk_port,
+    disk_ram_shown
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_fixed, iterate_is, iterate_later, iterate_none, iterate_rests,
+    iterate_same, iterate_same_while, iterate_upto
+from Rattle.cart.specs.ManyCounters use quiet_forever
+from Rattle.cart.types use board-disk-Disk as Disk, board-disk-DiskKind as DiskKind
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌||◌
+from native.Bits use bit_and-two-pow, test_bit_def
+from native.List use get_elem?
+from native.Nat use mod-add-mod, mod-eq_of_lt, mod-lt, mod_self
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub disk_clocks : (n : ℕ) → Disk → Disk
+disk_clocks n b = iterate disk_cpu_clock n b
+
+pub disk_clocks_is : (n : ℕ) (b : Disk) → disk_clocks n b ≡ iterate disk_cpu_clock n b
+unfolding disk_clocks
+disk_clocks_is n b = refl
+
+pub disk_clocks_none : (b : Disk) → disk_clocks 0 b ≡ b
+unfolding disk_clocks
+disk_clocks_none b = iterate_none disk_cpu_clock b
+
+-- ============================================================================
+-- What the clock leaves alone
+-- ============================================================================
+
+abbrev pub disk_rest : Disk → Disk
+disk_rest b = record b { irq_on = false; irq_count = 0; irq_pending = false }
+
+rest_cond : (t : Bool) (x y b : Disk) → disk_rest x ≡ disk_rest b → disk_rest y ≡ disk_rest b
+    → disk_rest (cond t x y) ≡ disk_rest b
+rest_cond true x y b first second = first
+rest_cond false x y b first second = second
+
+own_rest : (b : Disk) → disk_rest (disk_cpu_clock b) ≡ disk_rest b
+own_rest b =
+    let on_end : Disk = record b { irq_on = false; irq_pending = true } in
+    let down : Disk = record b { irq_count = b.irq_count - 1 } in
+    let up : Disk = record b { irq_count = b.irq_count + 1 } in
+    let again : Disk = record b { irq_count = 0; irq_pending = true } in
+    let on : Disk = record b { irq_count = (b.irq_count + 1) % 65536 } in
+    elim b.kind as (λ (kind : DiskKind).
+        disk_rest (disk_cpu_clock (record b { kind = kind })) ≡ disk_rest (record b { kind = kind })) [
+        DiskKind.M303 ↦
+            let x : Disk = record b { kind = DiskKind.M303 } in
+            rest_cond b.irq_on
+                (cond (eqb b.irq_count 0) (record on_end { kind = DiskKind.M303 }) (record down { kind = DiskKind.M303 }))
+                x x
+                (rest_cond (eqb b.irq_count 0) (record on_end { kind = DiskKind.M303 })
+                    (record down { kind = DiskKind.M303 }) x refl refl)
+                refl
+        | DiskKind.M106 ↦
+            let x : Disk = record b { kind = DiskKind.M106 } in
+            rest_cond (eqb b.irq_count 65535) x (record up { kind = DiskKind.M106 }) x refl refl
+        | kind ↦
+            let x : Disk = record b { kind = kind } in
+            let last : Bool = leb (disk_period x) (b.irq_count + 1) in
+            rest_cond b.irq_on (cond last (record again { kind = kind }) (record on { kind = kind })) x x
+                (rest_cond last (record again { kind = kind }) (record on { kind = kind }) x refl refl)
+                refl
+    ]
+
+pub rest_disk : (n : ℕ) (b : Disk) → disk_rest (disk_clocks n b) ≡ disk_rest b
+unfolding disk_clocks
+rest_disk n b = iterate_same disk_cpu_clock disk_rest own_rest n b
+
+-- ============================================================================
+-- Counters with a period
+-- ============================================================================
+
+abbrev pub disk_rounds : Disk → Bool
+disk_rounds b = elim b.kind [ DiskKind.M303 ↦ false | DiskKind.M106 ↦ false | _ ↦ true ]
+
+-- `disk_cpu_clock` on these boards.
+abbrev round_clock : Disk → Disk
+round_clock b =
+    cond b.irq_on
+        (cond (leb (disk_period b) (b.irq_count + 1))
+            (record b { irq_count = 0; irq_pending = true })
+            (record b { irq_count = (b.irq_count + 1) % 65536 }))
+        b
+
+rounds_as : (b : Disk) → disk_rounds b ≡ true → disk_cpu_clock b ≡ round_clock b
+rounds_as b rounds =
+    elim b.kind as (λ (kind : DiskKind).
+        disk_rounds (record b { kind = kind }) ≡ true
+        → disk_cpu_clock (record b { kind = kind }) ≡ round_clock (record b { kind = kind })) [
+        DiskKind.M303 ↦ λ h. cc only (h)
+        | DiskKind.M106 ↦ λ h. cc only (h)
+        | _ ↦ λ _. refl
+    ] rounds
+
+pub period_fits : (b : Disk) → (0 < disk_period b) × (disk_period b ≤ 65536)
+period_fits b =
+    elim b.kind as (λ (kind : DiskKind).
+        (0 < disk_period (record b { kind = kind })) × (disk_period (record b { kind = kind }) ≤ 65536)) [
+        DiskKind.M40 ↦ (omega, omega)
+        | _ ↦ (omega, omega)
+    ]
+
+mod_next : (x p : ℕ) → 0 < p → (x + 1) % p ≡ cond (leb p (x % p + 1)) 0 (x % p + 1)
+mod_next x p some =
+    let y : ℕ = x % p in
+    let below : y < p = mod-lt x some in
+    sym (mod-add-mod x p 1)
+    ∙ elim (either (leb p (y + 1))) [
+        inl last ↦
+            let reached : p ≤ y + 1 = grind only (last) in
+            let whole : y + 1 ≡ p = omega only (below, reached) in
+            ap (λ (z : ℕ). z % p) whole ∙ mod_self p ∙ sym (if_true 0 (y + 1) last)
+        | inr goes ↦
+            let under : y + 1 < p = grind only (goes) in
+            mod-eq_of_lt under ∙ sym (if_false 0 (y + 1) goes)
+    ]
+
+-- A count at the end or, in no running board, above it begins again with the next clock.
+abbrev from_count : (count period : ℕ) → ℕ
+from_count count period = cond (leb period count) (period - 1) count
+
+abbrev round_at : Disk → (n : ℕ) → Disk
+round_at b n =
+    let period = disk_period b in
+    let to = from_count b.irq_count period + n in
+    record b { irq_count = to % period; irq_pending = b.irq_pending || leb period to }
+
+or_true : (p : Bool) → true ≡ (p || true)
+or_true true = refl
+or_true false = refl
+
+or_false : (p : Bool) → p ≡ (p || false)
+or_false true = refl
+or_false false = refl
+
+-- One more clock, for a count that `x` clocks have brought to `x % p`.
+round_step : (b : Disk) (x : ℕ) (line : Bool) → b.irq_on ≡ true → (p : ℕ) → 0 < p → p ≤ 65536
+    → disk_period b ≡ p
+    → round_clock (record b { irq_count = x % p; irq_pending = b.irq_pending || line })
+        ≡ record b {
+            irq_count = (x + 1) % p;
+            irq_pending = b.irq_pending || (line || leb p (x % p + 1));
+        }
+round_step b x line on p some fits period =
+    let y : ℕ = x % p in
+    let below : y < p = mod-lt x some in
+    let was : Bool = b.irq_pending || line in
+    let step : ℕ → Disk = λ (q : ℕ).
+        cond (leb q (y + 1))
+            (record b { irq_count = 0; irq_pending = true })
+            (record b { irq_count = (y + 1) % 65536; irq_pending = was }) in
+    if_true (step (disk_period b)) (record b { irq_count = y; irq_pending = was }) on
+    ∙ ap step period
+    ∙ elim (either (leb p (y + 1))) [
+        inl last ↦
+            let begins : (x + 1) % p ≡ 0 = mod_next x p some ∙ if_true 0 (y + 1) last in
+            let up : (b.irq_pending || (line || leb p (y + 1))) ≡ true =
+                ap (λ (t : Bool). b.irq_pending || (line || t)) last
+                ∙ ap (λ (t : Bool). b.irq_pending || t) (sym (or_true line))
+                ∙ sym (or_true b.irq_pending) in
+            if_true (record b { irq_count = 0; irq_pending = true })
+                (record b { irq_count = (y + 1) % 65536; irq_pending = was }) last
+            ∙ sym (λ i. record b { irq_count = begins i; irq_pending = up i })
+        | inr goes ↦
+            let under : y + 1 < p = grind only (goes) in
+            let narrow : (y + 1) % 65536 ≡ y + 1 = omega only (under, fits) in
+            let next : (x + 1) % p ≡ y + 1 = mod_next x p some ∙ if_false 0 (y + 1) goes in
+            let same : (b.irq_pending || (line || leb p (y + 1))) ≡ was =
+                ap (λ (t : Bool). b.irq_pending || (line || t)) goes
+                ∙ ap (λ (t : Bool). b.irq_pending || t) (sym (or_false line)) in
+            if_false (record b { irq_count = 0; irq_pending = true })
+                (record b { irq_count = (y + 1) % 65536; irq_pending = was }) goes
+            ∙ (λ i. record b { irq_count = (narrow ∙ sym next) i; irq_pending = sym same i })
+    ]
+
+-- The interrupt has come once the count got to the end of the period.
+came : (x p : ℕ) → 0 < p → (leb p x || leb p (x % p + 1)) ≡ leb p (x + 1)
+came x p some =
+    let below : x % p < p = mod-lt x some in
+    elim (either (leb p x)) [
+        inl past ↦
+            let reached : p ≤ x = grind only (past) in
+            let further : p ≤ x + 1 = omega only (reached) in
+            let one : leb p (x + 1) ≡ true = grind only (further) in
+            (λ i. past i || leb p (x % p + 1)) ∙ sym one
+        | inr before ↦
+            let under : x < p = grind only (before) in
+            let same : x % p ≡ x = mod-eq_of_lt under in
+            (λ i. before i || leb p (same i + 1))
+    ]
+
+round_first : (b : Disk) → b.irq_on ≡ true → (p : ℕ) → 0 < p → p ≤ 65536 → disk_period b ≡ p
+    → round_clock b
+        ≡ record b {
+            irq_count = (from_count b.irq_count p + 1) % p;
+            irq_pending = b.irq_pending || leb p (from_count b.irq_count p + 1);
+        }
+round_first b on p some fits period =
+    let c : ℕ = b.irq_count in
+    let step : ℕ → Disk = λ (q : ℕ).
+        cond (leb q (c + 1))
+            (record b { irq_count = 0; irq_pending = true })
+            (record b { irq_count = (c + 1) % 65536 }) in
+    let from : ℕ = from_count c p in
+    let either_way : (from ≡ c) × (c < p) ⊎ (from ≡ p - 1) × (p ≤ c) =
+        elim (either (leb p c)) [
+            inl high ↦ inr (if_true (p - 1) c high, grind only (high))
+            | inr low ↦ inl (if_false (p - 1) c low, grind only (low))
+        ] in
+    if_true (step (disk_period b)) b on
+    ∙ ap step period
+    ∙ elim (either (leb p (c + 1))) [
+        inl last ↦
+            let reached : p ≤ c + 1 = grind only (last) in
+            let end : from + 1 ≡ p =
+                elim either_way [ inl low ↦ omega only (low.0, low.1, reached) | inr high ↦ omega only (high.0, some) ] in
+            let begins : (from + 1) % p ≡ 0 = ap (λ (z : ℕ). z % p) end ∙ mod_self p in
+            let whole : p ≤ from + 1 = omega only (end) in
+            let there : leb p (from + 1) ≡ true = grind only (whole) in
+            let up : (b.irq_pending || leb p (from + 1)) ≡ true =
+                ap (λ (t : Bool). b.irq_pending || t) there ∙ sym (or_true b.irq_pending) in
+            if_true (record b { irq_count = 0; irq_pending = true }) (record b { irq_count = (c + 1) % 65536 }) last
+            ∙ sym (λ i. record b { irq_count = begins i; irq_pending = up i })
+        | inr goes ↦
+            let under : c + 1 < p = grind only (goes) in
+            let same : from ≡ c =
+                elim either_way [ inl low ↦ low.0 | inr high ↦ omega only (high.1, under) ] in
+            let short : from + 1 < p = omega only (same, under) in
+            let next : (from + 1) % p ≡ (c + 1) % 65536 = mod-eq_of_lt short ∙ omega only (same, under, fits) in
+            let not_yet : leb p (from + 1) ≡ false = grind only (short) in
+            let line : (b.irq_pending || leb p (from + 1)) ≡ b.irq_pending =
+                ap (λ (t : Bool). b.irq_pending || t) not_yet ∙ sym (or_false b.irq_pending) in
+            if_false (record b { irq_count = 0; irq_pending = true }) (record b { irq_count = (c + 1) % 65536 }) goes
+            ∙ sym (λ i. record b { irq_count = next i; irq_pending = line i })
+    ]
+
+pub disk_clocks_rounds : (n : ℕ) (b : Disk) → disk_rounds b ≡ true → b.irq_on ≡ true → 0 < n
+    → disk_clocks n b
+        ≡ record b {
+            irq_count = (from_count b.irq_count (disk_period b) + n) % disk_period b;
+            irq_pending = b.irq_pending || leb (disk_period b) (from_count b.irq_count (disk_period b) + n);
+        }
+unfolding disk_clocks
+disk_clocks_rounds n b rounds on some =
+    let p : ℕ = disk_period b in
+    let fits = period_fits b in
+    let from : ℕ = from_count b.irq_count p in
+    let first : round_at b 1 ≡ disk_cpu_clock b =
+        sym (round_first b on p fits.0 fits.1 refl) ∙ sym (rounds_as b rounds) in
+    let next : (k : ℕ) → round_at b (suc (suc k)) ≡ disk_cpu_clock (round_at b (suc k)) = λ k.
+        let x : ℕ = from + suc k in
+        let more : from + suc (suc k) ≡ x + 1 = omega in
+        (λ i. record b { irq_count = more i % p; irq_pending = b.irq_pending || leb p (more i) })
+        ∙ sym (λ i. record b { irq_count = (x + 1) % p; irq_pending = b.irq_pending || came x p fits.0 i })
+        ∙ sym (round_step b x (leb p x) on p fits.0 fits.1 refl)
+        ∙ sym (rounds_as (round_at b (suc k)) rounds) in
+    sym (iterate_later disk_cpu_clock (round_at b) b first next n some)
+
+pub disk_clocks_off : (n : ℕ) (b : Disk) → disk_rounds b ≡ true → b.irq_on ≡ false → disk_clocks n b ≡ b
+unfolding disk_clocks
+disk_clocks_off n b rounds off =
+    iterate_fixed disk_cpu_clock b (rounds_as b rounds ∙ if_false _ b off) n
+
+-- ============================================================================
+-- 303 and 106
+-- ============================================================================
+
+abbrev pub disk_303 : Disk → Bool
+disk_303 b = elim b.kind [ DiskKind.M303 ↦ true | _ ↦ false ]
+
+abbrev pub disk_106 : Disk → Bool
+disk_106 b = elim b.kind [ DiskKind.M106 ↦ true | _ ↦ false ]
+
+abbrev clock_106 : Disk → Disk
+clock_106 b = cond (eqb b.irq_count 65535) b (record b { irq_count = b.irq_count + 1 })
+
+as_303 : (b : Disk) → disk_303 b ≡ true → disk_cpu_clock b ≡ disk_clock_303 b
+as_303 b has =
+    elim b.kind as (λ (kind : DiskKind).
+        disk_303 (record b { kind = kind }) ≡ true
+        → disk_cpu_clock (record b { kind = kind }) ≡ disk_clock_303 (record b { kind = kind })) [
+        DiskKind.M303 ↦ λ _. refl
+        | _ ↦ λ h. cc only (h)
+    ] has
+
+as_106 : (b : Disk) → disk_106 b ≡ true → disk_cpu_clock b ≡ clock_106 b
+as_106 b has =
+    elim b.kind as (λ (kind : DiskKind).
+        disk_106 (record b { kind = kind }) ≡ true
+        → disk_cpu_clock (record b { kind = kind }) ≡ clock_106 (record b { kind = kind })) [
+        DiskKind.M106 ↦ λ _. refl
+        | _ ↦ λ h. cc only (h)
+    ] has
+
+pub disk_clocks_303 : (n : ℕ) (b : Disk) → disk_303 b ≡ true
+    → disk_clocks n b
+        ≡ cond b.irq_on
+            (cond (leb n b.irq_count)
+                (record b { irq_count = b.irq_count - n })
+                (record b { irq_on = false; irq_count = 0; irq_pending = true }))
+            b
+unfolding disk_clocks
+disk_clocks_303 n b has =
+    let down : ℕ → Disk = λ (k : ℕ). record b { irq_count = b.irq_count - k } in
+    let end : Disk = record b { irq_on = false; irq_count = 0; irq_pending = true } in
+    let after : Disk = cond (leb n b.irq_count) (down n) end in
+    elim (either b.irq_on) [
+        inr off ↦
+            iterate_fixed disk_cpu_clock b (as_303 b has ∙ if_false _ b off) n ∙ sym (if_false after b off)
+        | inl on ↦
+            let start : down 0 ≡ b =
+                let same : b.irq_count - 0 ≡ b.irq_count = omega in
+                ap (λ c. record b { irq_count = c }) same in
+            let upto : (k : ℕ) → k ≤ b.irq_count → down k ≡ iterate disk_cpu_clock k b =
+                iterate_upto disk_cpu_clock down b b.irq_count start
+                    (λ k le.
+                        let x : Disk = down k in
+                        let some : 0 < b.irq_count - k = omega only (le) in
+                        let positive : eqb (b.irq_count - k) 0 ≡ false = grind only (some) in
+                        let less : b.irq_count - suc k ≡ b.irq_count - k - 1 = omega in
+                        let next : Disk = record b { irq_count = b.irq_count - k - 1 } in
+                        let last : Disk = record x { irq_on = false; irq_pending = true } in
+                        ap (λ c. record b { irq_count = c }) less
+                        ∙ sym (if_false last next positive)
+                        ∙ sym (if_true (cond (eqb (b.irq_count - k) 0) last next) x on)
+                        ∙ sym (as_303 x has)) in
+            elim (either (leb n b.irq_count)) [
+                inl within ↦
+                    let le : n ≤ b.irq_count = grind only (within) in
+                    sym (upto n le) ∙ sym (if_true (down n) end within) ∙ sym (if_true after b on)
+                | inr past ↦
+                    let more : b.irq_count < n = grind only (past) in
+                    let whole : b.irq_count ≤ b.irq_count = omega in
+                    let none : b.irq_count - b.irq_count ≡ 0 = omega in
+                    let zeroth : eqb (b.irq_count - b.irq_count) 0 ≡ true = ap (λ c. eqb c 0) none in
+                    let x : Disk = down b.irq_count in
+                    let last : Disk = record x { irq_on = false; irq_pending = true } in
+                    let next : Disk = record x { irq_count = b.irq_count - b.irq_count - 1 } in
+                    let there : end ≡ disk_cpu_clock (iterate disk_cpu_clock b.irq_count b) =
+                        ap (λ c. record b { irq_on = false; irq_count = c; irq_pending = true }) (sym none)
+                        ∙ sym (if_true last next zeroth)
+                        ∙ sym (if_true (cond (eqb (b.irq_count - b.irq_count) 0) last next) x on)
+                        ∙ sym (as_303 x has)
+                        ∙ ap disk_cpu_clock (upto b.irq_count whole) in
+                    iterate_rests disk_cpu_clock b end b.irq_count n there (as_303 end has) more
+                    ∙ sym (if_false (down n) end past)
+                    ∙ sym (if_true after b on)
+            ]
+    ]
+
+abbrev top_106 : (to : ℕ) → ℕ
+top_106 to = cond (leb 65535 to) 65535 to
+
+pub disk_clocks_106 : (n : ℕ) (b : Disk) → disk_106 b ≡ true → b.irq_count < 65536
+    → disk_clocks n b ≡ record b { irq_count = cond (leb 65535 (b.irq_count + n)) 65535 (b.irq_count + n) }
+unfolding disk_clocks
+disk_clocks_106 n b has fits =
+    let up : ℕ → Disk = λ (k : ℕ). record b { irq_count = top_106 (b.irq_count + k) } in
+    let start : up 0 ≡ b =
+        let same : top_106 (b.irq_count + 0) ≡ b.irq_count =
+            elim (either (leb 65535 (b.irq_count + 0))) [
+                inl full ↦
+                    let reached : 65535 ≤ b.irq_count + 0 = grind only (full) in
+                    let whole : 65535 ≡ b.irq_count = omega only (reached, fits) in
+                    if_true 65535 (b.irq_count + 0) full ∙ whole
+                | inr room ↦
+                    let as_is : b.irq_count + 0 ≡ b.irq_count = omega in
+                    if_false 65535 (b.irq_count + 0) room ∙ as_is
+            ] in
+        ap (λ c. record b { irq_count = c }) same in
+    let next : (k : ℕ) → up (suc k) ≡ disk_cpu_clock (up k) = λ k.
+        let to : ℕ = b.irq_count + k in
+        let count : top_106 (b.irq_count + suc k) ≡ cond (eqb (top_106 to) 65535) (top_106 to) (top_106 to + 1) =
+            elim (either (leb 65535 to)) [
+                inl full ↦
+                    let reached : 65535 ≤ to = grind only (full) in
+                    let later : 65535 ≤ b.irq_count + suc k = omega only (reached) in
+                    let still : leb 65535 (b.irq_count + suc k) ≡ true = grind only (later) in
+                    let top : top_106 to ≡ 65535 = if_true 65535 to full in
+                    if_true 65535 (b.irq_count + suc k) still
+                    ∙ sym (λ i. cond (eqb (top i) 65535) (top i) (top i + 1))
+                | inr room ↦
+                    let under : to < 65535 = grind only (room) in
+                    let other : eqb to 65535 ≡ false = grind only (under) in
+                    let now : top_106 to ≡ to = if_false 65535 to room in
+                    let more : top_106 (b.irq_count + suc k) ≡ to + 1 =
+                        elim (either (leb 65535 (b.irq_count + suc k))) [
+                            inl last ↦
+                                let there : 65535 ≤ b.irq_count + suc k = grind only (last) in
+                                let whole : 65535 ≡ to + 1 = omega only (there, under) in
+                                if_true 65535 (b.irq_count + suc k) last ∙ whole
+                            | inr goes ↦
+                                let one : b.irq_count + suc k ≡ to + 1 = omega in
+                                if_false 65535 (b.irq_count + suc k) goes ∙ one
+                        ] in
+                    more
+                    ∙ sym (if_false to (to + 1) other)
+                    ∙ sym (λ i. cond (eqb (now i) 65535) (now i) (now i + 1))
+            ] in
+        let x : Disk = up k in
+        let either_way : (t : Bool) → record b { irq_count = cond t (top_106 to) (top_106 to + 1) }
+                ≡ cond t x (record x { irq_count = x.irq_count + 1 }) = λ t.
+            elim t as (λ (q : Bool). record b { irq_count = cond q (top_106 to) (top_106 to + 1) }
+                ≡ cond q x (record x { irq_count = x.irq_count + 1 })) [ true ↦ refl | false ↦ refl ] in
+        ap (λ c. record b { irq_count = c }) count ∙ either_way (eqb (top_106 to) 65535) ∙ sym (as_106 x has) in
+    sym (iterate_is disk_cpu_clock up b start next n)
+
+-- ============================================================================
+-- For how many clocks the line stays as it is
+-- ============================================================================
+
+-- What a count is below.
+abbrev pub disk_bound : Disk → ℕ
+disk_bound b = elim b.kind [ DiskKind.M303 ↦ 65536 | DiskKind.M106 ↦ 65536 | _ ↦ disk_period b ]
+
+-- For a counter that runs: until a line of the count changes, or until the interrupt.
+abbrev pub disk_calm : Disk → ℕ
+disk_calm b =
+    let line_12 = 4095 - b.irq_count % 4096 in
+    elim b.kind [
+        DiskKind.M40 ↦ line_12
+        | DiskKind.M40Multi ↦ line_12
+        | DiskKind.M50 ↦ line_12
+        | DiskKind.M42 ↦ cond (ltb b.irq_count 24576) 24575 32767 - b.irq_count
+        | DiskKind.M548 ↦ 639 - b.irq_count % 640
+        | DiskKind.M303 ↦ b.irq_count
+        | DiskKind.M106 ↦ cond (ltb b.irq_count 65535) (65534 - b.irq_count) quiet_forever
+        | _ ↦ cond b.irq_pending quiet_forever (disk_period b - 1 - b.irq_count)
+    ]
+
+abbrev pub disk_quiet : Disk → ℕ
+disk_quiet b = cond (ltb b.irq_count (disk_bound b)) (cond b.irq_on (disk_calm b) quiet_forever) 0
+
+-- Before the end of its period a counter only counts.
+rounds_wait : (b : Disk) → disk_rounds b ≡ true → b.irq_on ≡ true → (n : ℕ) → b.irq_count + n < disk_period b
+    → disk_clocks n b ≡ record b { irq_count = b.irq_count + n }
+unfolding disk_clocks
+rounds_wait b rounds on n below =
+    let p : ℕ = disk_period b in
+    let fits : p ≤ 65536 = (period_fits b).1 in
+    let up : ℕ → Disk = λ (k : ℕ). record b { irq_count = b.irq_count + k } in
+    let start : up 0 ≡ b =
+        let same : b.irq_count + 0 ≡ b.irq_count = omega in
+        ap (λ c. record b { irq_count = c }) same in
+    let whole : n ≤ n = omega in
+    sym (iterate_upto disk_cpu_clock up b n start
+        (λ k le.
+            let x : Disk = up k in
+            let c : ℕ = b.irq_count + k in
+            let under : c + 1 < p = omega only (le, below) in
+            let goes : leb p (c + 1) ≡ false = grind only (under) in
+            let next : b.irq_count + suc k ≡ (c + 1) % 65536 = omega only (under, fits) in
+            let again : Disk = record x { irq_count = 0; irq_pending = true } in
+            let further : Disk = record x { irq_count = (c + 1) % 65536 } in
+            ap (λ (y : ℕ). record b { irq_count = y }) next
+            ∙ sym (if_false again further goes)
+            ∙ sym (if_true (cond (leb p (c + 1)) again further) x on)
+            ∙ sym (rounds_as x rounds))
+        n whole)
+
+-- A bit of the count stays as it is until those below it are all 1.
+same_bit : (i x y : ℕ) → x / 2 ^ i % 2 ≡ y / 2 ^ i % 2 → bit_and x (2 ^ i) ≡ bit_and y (2 ^ i)
+same_bit i x y same =
+    bit_and-two-pow i x
+    ∙ ap (λ (t : Bool). cond t (2 ^ i) 0) (test_bit_def x i ∙ ap (λ c. eqb c 1) same ∙ sym (test_bit_def y i))
+    ∙ sym (bit_and-two-pow i y)
+
+calm_12 : (b : Disk) (k : ℕ) → disk_rounds b ≡ true → b.irq_on ≡ true → disk_period b ≡ 8192 → b.irq_count < 8192
+    → k ≤ 4095 - b.irq_count % 4096
+    → bit_and (disk_clocks k b).irq_count 4096 ≡ bit_and b.irq_count 4096
+calm_12 b k rounds on period fits le =
+    let below : b.irq_count + k < disk_period b = omega only (period, fits, le) in
+    let same : (b.irq_count + k) / 4096 % 2 ≡ b.irq_count / 4096 % 2 = omega only (le) in
+    ap (λ (x : Disk). bit_and x.irq_count 4096) (rounds_wait b rounds on k below)
+    ∙ same_bit 12 (b.irq_count + k) b.irq_count same
+
+calm_42 : (b : Disk) (k : ℕ) → disk_rounds b ≡ true → b.irq_on ≡ true → disk_period b ≡ 32768 → b.irq_count < 32768
+    → k ≤ cond (ltb b.irq_count 24576) 24575 32767 - b.irq_count
+    → leb 24576 (disk_clocks k b).irq_count ≡ leb 24576 b.irq_count
+calm_42 b k rounds on period fits le =
+    let c : ℕ = b.irq_count in
+    let top : ℕ = cond (ltb c 24576) 24575 32767 in
+    let seen : ℕ → Bool = λ (x : ℕ). leb 24576 x in
+    elim (either (ltb c 24576)) [
+        inl low ↦
+            let under : c < 24576 = grind only (low) in
+            let is : top ≡ 24575 = if_true 24575 32767 low in
+            let below : c + k < disk_period b = omega only (period, under, le, is) in
+            let still : c + k < 24576 = omega only (under, le, is) in
+            let then : leb 24576 (c + k) ≡ false = grind only (still) in
+            let now : leb 24576 c ≡ false = grind only (under) in
+            ap (λ (x : Disk). seen x.irq_count) (rounds_wait b rounds on k below) ∙ then ∙ sym now
+        | inr high ↦
+            let over : 24576 ≤ c = grind only (high) in
+            let is : top ≡ 32767 = if_false 24575 32767 high in
+            let below : c + k < disk_period b = omega only (period, fits, over, le, is) in
+            let still : 24576 ≤ c + k = omega only (over) in
+            let then : leb 24576 (c + k) ≡ true = grind only (still) in
+            let now : leb 24576 c ≡ true = grind only (over) in
+            ap (λ (x : Disk). seen x.irq_count) (rounds_wait b rounds on k below) ∙ then ∙ sym now
+    ]
+
+calm_548 : (b : Disk) (k : ℕ) → disk_rounds b ≡ true → b.irq_on ≡ true → disk_period b ≡ 40960 → b.irq_count < 40960
+    → k ≤ 639 - b.irq_count % 640
+    → (disk_clocks k b).irq_count / 640 ≡ b.irq_count / 640
+calm_548 b k rounds on period fits le =
+    let below : b.irq_count + k < disk_period b = omega only (period, fits, le) in
+    let same : (b.irq_count + k) / 640 ≡ b.irq_count / 640 = omega only (le) in
+    ap (λ (x : Disk). x.irq_count / 640) (rounds_wait b rounds on k below) ∙ same
+
+pending_kept : (x : Disk) → x.irq_pending ≡ true → (round_clock x).irq_pending ≡ true
+pending_kept x up = grind_qf only (up)
+
+rounds_kept : (x : Disk) → disk_rounds x ≡ true → disk_rounds (disk_cpu_clock x) ≡ true
+rounds_kept x rounds =
+    let by_kind : Disk → Bool = λ (y : Disk). disk_rounds (disk_rest y) in
+    ap by_kind (own_rest x) ∙ rounds
+
+calm_pending : (b : Disk) (k : ℕ) → disk_rounds b ≡ true → b.irq_on ≡ true → b.irq_count < disk_period b
+    → k ≤ cond b.irq_pending quiet_forever (disk_period b - 1 - b.irq_count)
+    → (disk_clocks k b).irq_pending ≡ b.irq_pending
+calm_pending b k rounds on fits le =
+    let p : ℕ = disk_period b in
+    let seen : Disk → Bool = λ (x : Disk). x.irq_pending in
+    elim (either b.irq_pending) [
+        inl up ↦
+            let both : Disk → Type 0 = λ (x : Disk). (x.irq_pending ≡ true) × (disk_rounds x ≡ true) in
+            let clock : (x : Disk) → both x → (disk_cpu_clock x).irq_pending ≡ true = λ x h.
+                ap seen (rounds_as x h.1) ∙ pending_kept x h.0 in
+            ap seen (disk_clocks_is k b)
+            ∙ iterate_same_while disk_cpu_clock seen both
+                (λ x h. (clock x h, rounds_kept x h.1)) (λ x h. clock x h ∙ sym h.0) k b (up, rounds)
+        | inr down ↦
+            let within : k ≤ p - 1 - b.irq_count =
+                subst (λ (m : ℕ). k ≤ m) (if_false quiet_forever (p - 1 - b.irq_count) down) le in
+            let below : b.irq_count + k < p = omega only (within, fits) in
+            ap seen (rounds_wait b rounds on k below)
+    ]
+
+-- The line by what it depends on.
+abbrev line_by : DiskKind → (on : Bool) → (count : ℕ) → (pending : Bool) → Bool
+line_by kind on count pending =
+    let line_12 = not (eqb (bit_and count 4096) 0) in
+    elim kind [
+        DiskKind.M40 ↦ line_12
+        | DiskKind.M40Multi ↦ line_12
+        | DiskKind.M50 ↦ line_12
+        | DiskKind.M42 ↦ leb 24576 count
+        | DiskKind.M106 ↦ on && eqb count 65535
+        | DiskKind.M548 ↦ eqb (bit_and (count / 640) 37) 37
+        | _ ↦ pending
+    ]
+
+abbrev line_of : DiskKind → Disk → Bool
+line_of kind b = line_by kind b.irq_on b.irq_count b.irq_pending
+
+line_after : (k : ℕ) (b : Disk) → disk_irq (disk_clocks k b) ≡ line_of b.kind (disk_clocks k b)
+line_after k b =
+    let d : Disk = disk_clocks k b in
+    λ i. line_of (rest_disk k b i).kind d
+
+calm_303 : (b : Disk) (k : ℕ) → disk_303 b ≡ true → b.irq_on ≡ true → k ≤ b.irq_count
+    → (disk_clocks k b).irq_pending ≡ b.irq_pending
+calm_303 b k has on le =
+    let down : Disk = record b { irq_count = b.irq_count - k } in
+    let end : Disk = record b { irq_on = false; irq_count = 0; irq_pending = true } in
+    let within : leb k b.irq_count ≡ true = grind only (le) in
+    ap (λ (x : Disk). x.irq_pending)
+        (disk_clocks_303 k b has ∙ if_true (cond (leb k b.irq_count) down end) b on ∙ if_true down end within)
+
+calm_106 : (b : Disk) (k : ℕ) → disk_106 b ≡ true → b.irq_count < 65536
+    → k ≤ cond (ltb b.irq_count 65535) (65534 - b.irq_count) quiet_forever
+    → eqb (disk_clocks k b).irq_count 65535 ≡ eqb b.irq_count 65535
+calm_106 b k has fits le =
+    let c : ℕ = b.irq_count in
+    let seen : Disk → Bool = λ (x : Disk). eqb x.irq_count 65535 in
+    ap seen (disk_clocks_106 k b has fits)
+    ∙ elim (either (ltb c 65535)) [
+        inl low ↦
+            let under : c < 65535 = grind only (low) in
+            let within : k ≤ 65534 - c = subst (λ (m : ℕ). k ≤ m) (if_true (65534 - c) quiet_forever low) le in
+            let still : c + k < 65535 = omega only (under, within) in
+            let goes : leb 65535 (c + k) ≡ false = grind only (still) in
+            let then : eqb (c + k) 65535 ≡ false = grind only (still) in
+            let now : eqb c 65535 ≡ false = grind only (under) in
+            ap (λ (x : ℕ). eqb x 65535) (if_false 65535 (c + k) goes) ∙ then ∙ sym now
+        | inr high ↦
+            let over : 65535 ≤ c = grind only (high) in
+            let whole : c ≡ 65535 = omega only (over, fits) in
+            let reached : 65535 ≤ c + k = omega only (over) in
+            let full : leb 65535 (c + k) ≡ true = grind only (reached) in
+            ap (λ (x : ℕ). eqb x 65535) (if_true 65535 (c + k) full ∙ sym whole)
+    ]
+
+on_106 : (b : Disk) (k : ℕ) → disk_106 b ≡ true → b.irq_count < 65536 → (disk_clocks k b).irq_on ≡ b.irq_on
+on_106 b k has fits = ap (λ (x : Disk). x.irq_on) (disk_clocks_106 k b has fits)
+
+calm_on : (b : Disk) (k : ℕ) → b.irq_on ≡ true → b.irq_count < disk_bound b → k ≤ disk_calm b
+    → line_of b.kind (disk_clocks k b) ≡ line_of b.kind b
+calm_on b k on fits le =
+    let bit : ℕ → Bool = λ (x : ℕ). not (eqb x 0) in
+    elim b.kind as (λ (kind : DiskKind).
+        b.irq_count < disk_bound (record b { kind = kind })
+        → k ≤ disk_calm (record b { kind = kind })
+        → line_of kind (disk_clocks k (record b { kind = kind })) ≡ line_of kind (record b { kind = kind })) [
+        DiskKind.M40 ↦ λ f h. ap bit (calm_12 (record b { kind = DiskKind.M40 }) k refl on refl f h)
+        | DiskKind.M40Multi ↦ λ f h. ap bit (calm_12 (record b { kind = DiskKind.M40Multi }) k refl on refl f h)
+        | DiskKind.M50 ↦ λ f h. ap bit (calm_12 (record b { kind = DiskKind.M50 }) k refl on refl f h)
+        | DiskKind.M42 ↦ λ f h. calm_42 (record b { kind = DiskKind.M42 }) k refl on refl f h
+        | DiskKind.M548 ↦ λ f h.
+            ap (λ (x : ℕ). eqb (bit_and x 37) 37) (calm_548 (record b { kind = DiskKind.M548 }) k refl on refl f h)
+        | DiskKind.M303 ↦ λ _ h. calm_303 (record b { kind = DiskKind.M303 }) k refl on h
+        | DiskKind.M106 ↦ λ f h.
+            let x : Disk = record b { kind = DiskKind.M106 } in
+            λ i. on_106 x k refl f i && calm_106 x k refl f h i
+        | kind ↦ λ f h. calm_pending (record b { kind = kind }) k refl on f h
+    ] fits le
+
+-- A counter that is off stands, but for 106's, which then has no line.
+calm_off : (b : Disk) (k : ℕ) → b.irq_on ≡ false → b.irq_count < disk_bound b
+    → line_of b.kind (disk_clocks k b) ≡ line_of b.kind b
+calm_off b k off fits =
+    elim b.kind as (λ (kind : DiskKind).
+        b.irq_count < disk_bound (record b { kind = kind })
+        → line_of kind (disk_clocks k (record b { kind = kind })) ≡ line_of kind (record b { kind = kind })) [
+        DiskKind.M106 ↦ λ f.
+            let x : Disk = record b { kind = DiskKind.M106 } in
+            let d : Disk = disk_clocks k x in
+            let shut : d.irq_on ≡ false = on_106 x k refl f ∙ off in
+            (λ i. shut i && eqb d.irq_count 65535) ∙ sym (λ i. off i && eqb b.irq_count 65535)
+        | DiskKind.M303 ↦ λ _.
+            let x : Disk = record b { kind = DiskKind.M303 } in
+            let after : Disk = cond (leb k x.irq_count)
+                (record x { irq_count = x.irq_count - k })
+                (record x { irq_on = false; irq_count = 0; irq_pending = true }) in
+            ap (λ (y : Disk). y.irq_pending) (disk_clocks_303 k x refl ∙ if_false after x off)
+        | kind ↦ λ _. ap (line_of kind) (disk_clocks_off k (record b { kind = kind }) refl off)
+    ] fits
+
+pub disk_quiet_holds : (b : Disk) (k : ℕ) → k ≤ disk_quiet b → disk_irq (disk_clocks k b) ≡ disk_irq b
+disk_quiet_holds b k le =
+    let calm : ℕ = cond b.irq_on (disk_calm b) quiet_forever in
+    elim (either (ltb b.irq_count (disk_bound b))) [
+        inl narrow ↦
+            let fits : b.irq_count < disk_bound b = grind only (narrow) in
+            let within : k ≤ calm = subst (λ (m : ℕ). k ≤ m) (if_true calm 0 narrow) le in
+            line_after k b ∙ elim (either b.irq_on) [
+                inl on ↦
+                    let few : k ≤ disk_calm b =
+                        subst (λ (m : ℕ). k ≤ m) (if_true (disk_calm b) quiet_forever on) within in
+                    calm_on b k on fits few
+                | inr off ↦ calm_off b k off fits
+            ]
+        | inr wide ↦
+            let never : k ≤ 0 = subst (λ (m : ℕ). k ≤ m) (if_false calm 0 wide) le in
+            let zeroth : k ≡ 0 = omega only (never) in
+            ap (λ n. disk_irq (disk_clocks n b)) zeroth ∙ ap disk_irq (disk_clocks_none b)
+    ]
+
+-- ============================================================================
+-- What the program reads from $6000 on
+-- ============================================================================
+
+-- 303 shows its interrupt at $4030.
+port_blind : (b : Disk) (addr : ℕ) → 24576 ≤ addr → disk_port b addr ≡ disk_port (disk_rest b) addr
+port_blind b addr high =
+    let elsewhere : eqb addr 16432 ≡ false = grind only (high) in
+    elim b.kind as (λ (kind : DiskKind).
+        disk_port (record b { kind = kind }) addr ≡ disk_port (disk_rest (record b { kind = kind })) addr) [
+        DiskKind.M303 ↦
+            if_false (Some (cond b.irq_pending 1 0)) None elsewhere
+            ∙ sym (if_false (Some (cond false 1 0)) None elsewhere)
+        | _ ↦ refl
+    ]
+
+read_blind : (b : Disk) (prg prg_ram : List ℕ) (addr : ℕ) → 24576 ≤ addr
+    → disk_cpu_read b prg prg_ram addr ≡ disk_cpu_read (disk_rest b) prg prg_ram addr
+read_blind b prg prg_ram addr high =
+    let rom : Option ℕ =
+        cond (disk_has_rom b addr && not (eqb (length prg) 0))
+            (get_elem? prg (bank_offset (length prg) 2048 (disk_page b addr) addr))
+            None in
+    let memory : Option ℕ =
+        elim (disk_ram_shown b addr) [
+            Some at ↦ cond (eqb (length prg_ram) 0) None (get_elem? prg_ram (at % length prg_ram))
+            | None ↦ rom
+        ] in
+    ap (λ (port : Option ℕ). elim port [ Some v ↦ Some v | None ↦ memory ]) (port_blind b addr high)
+
+pub disk_clocks_read : (n : ℕ) (b : Disk) (prg prg_ram : List ℕ) (addr : ℕ) → 24576 ≤ addr
+    → disk_cpu_read (disk_clocks n b) prg prg_ram addr ≡ disk_cpu_read b prg prg_ram addr
+disk_clocks_read n b prg prg_ram addr high =
+    read_blind (disk_clocks n b) prg prg_ram addr high
+    ∙ ap (λ (x : Disk). disk_cpu_read x prg prg_ram addr) (rest_disk n b)
+    ∙ sym (read_blind b prg prg_ram addr high)
