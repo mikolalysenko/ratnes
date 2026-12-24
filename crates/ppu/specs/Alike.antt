@@ -1,0 +1,617 @@
+-- Two cartridges that the PPU can't tell apart.
+--
+-- `r` relates two cartridges. If they give the same bytes on the PPU's bus, and each address, read
+-- and write there leaves them related (`LooksAlike r`), then a dot does the same to the PPU and to
+-- the video buffer with either of them, and leaves them related (`tick-alike`).
+--
+-- The console uses this where the CPU changes something in the cartridge that the PPU's bus has
+-- nothing to do with, such as a byte of its work RAM.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.cart.specs.Cart use
+    cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val, cart_ppu_write_cart, cart_ppu_write_ciram
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use
+    access_lands, at_addr, bg_ale_body, bg_ale_conflict, bg_ale_contended, bg_ale_plain, bg_bus_ale,
+    bg_bus_read, bg_fetch_addr, bg_fetch_body, bg_fetch_step, bg_idle_ale, bg_land_on_step,
+    bg_load_shifters, bg_names_ale, bg_names_ale_body, bg_names_read, bg_open_bus, bg_open_bus_body,
+    bg_raises_ale, bg_read_body, bg_read_under_access, bg_read_under_body, bg_shift, bg_starts_early,
+    bg_step_access, bg_stepped_v, bg_store_low_address, bg_tile_palette, bg_unused_body,
+    bg_unused_nt_fetch, bus_only, nt_addr, pt_addr
+from Rattle.ppu.specs.Pixel use pixel_step
+from Rattle.ppu.specs.Ppu use
+    dot_only, line_only, ppu_begin_dot, ppu_clear_flags, ppu_end_dot, ppu_line_body, ppu_open_bus,
+    ppu_picture_body, ppu_pre_render_body, ppu_prefetch_body, ppu_reload_v, ppu_sprite_fetch_body,
+    ppu_tick, ppu_tick_blank, ppu_tick_line, ppu_tick_mask, ppu_tick_picture, ppu_tick_pre_render,
+    ppu_tick_prefetch, ppu_tick_sprite_fetch, ppu_tick_sprite_latch, ppu_tick_visible,
+    ppu_tick_visible_d0, ppu_visible_body, ppu_visible_d0_body
+from Rattle.ppu.specs.Registers use
+    data_only, reg_finish_access, reg_finish_body, reg_inc_v_after_data, reg_store
+from Rattle.ppu.specs.Sprites use
+    fetch_only, reverse_bits, spr_apply_counting_reset, spr_fetch_body, spr_fetch_oam, spr_fetch_pattern,
+    spr_fetch_step, spr_pattern_addr, spr_pattern_body, spr_pre_render_step, spr_secondary_byte,
+    spr_show_secondary, spr_turn_rows, spr_visible_step, sprite_height_nat
+from Rattle.ppu.specs.Timing use
+    advance_dot_ppu, advance_dot_video, increment_x_v, increment_y_v, ppu_is_rendering, region_timing
+from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌
+from native.List use set
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub LooksAlike : (Cart → Cart → Type 0) → Type 0
+LooksAlike r =
+  ((c d : Cart) (a : ℕ) → r c d → r (cart_ppu_addr c a) (cart_ppu_addr d a))
+  × ((c d : Cart) (a : ℕ) → r c d → r (cart_ppu_read_state c a) (cart_ppu_read_state d a))
+  × ((c d : Cart) (a byte : ℕ) → r c d → r (cart_ppu_write_cart c a byte) (cart_ppu_write_cart d a byte))
+  × ((c d : Cart) (a : ℕ) (ciram : List ℕ) → r c d →
+      cart_ppu_read_val c a ciram ≡ cart_ppu_read_val d a ciram)
+  × ((c d : Cart) (a byte : ℕ) (ciram : List ℕ) → r c d →
+      cart_ppu_write_ciram c a byte ciram ≡ cart_ppu_write_ciram d a byte ciram)
+
+-- What a step of the PPU gives with two cartridges: the same, and cartridges that are related.
+abbrev pub Two : (Cart → Cart → Type 0) → (Ppu × Cart) → (Ppu × Cart) → Type 0
+Two r x y = (x.0 ≡ y.0) × r x.1 y.1
+
+abbrev pub Three :
+  {A : Type 0} → (Cart → Cart → Type 0) → (Ppu × Cart × A) → (Ppu × Cart × A) → Type 0
+Three r x y = (x.0 ≡ y.0) × r x.1 y.1 × (x.2 ≡ y.2)
+
+rel-cond :
+  (r : Cart → Cart → Type 0) (b : Bool) (c1 d1 c2 d2 : Cart) →
+  r c1 d1 → r c2 d2 → r (cond b c1 c2) (cond b d1 d2)
+rel-cond _ true _ _ _ _ h _ = h
+rel-cond _ false _ _ _ _ _ h = h
+
+two-cond :
+  (r : Cart → Cart → Type 0) (b : Bool) (x1 y1 x2 y2 : Ppu × Cart) →
+  Two r x1 y1 → Two r x2 y2 → Two r (cond b x1 x2) (cond b y1 y2)
+two-cond _ true _ _ _ _ h _ = h
+two-cond _ false _ _ _ _ _ h = h
+
+three-cond :
+  {A : Type 0} (r : Cart → Cart → Type 0) (b : Bool) (x1 y1 x2 y2 : Ppu × Cart × A) →
+  Three r x1 y1 → Three r x2 y2 → Three r (cond b x1 x2) (cond b y1 y2)
+three-cond _ true _ _ _ _ h _ = h
+three-cond _ false _ _ _ _ _ h = h
+
+-- One step after another.
+two-then :
+  (r : Cart → Cart → Type 0) (f : Ppu → Cart → (Ppu × Cart)) →
+  ((p : Ppu) (c d : Cart) → r c d → Two r (f p c) (f p d)) →
+  (x y : Ppu × Cart) → Two r x y → Two r (f x.0 x.1) (f y.0 y.1)
+two-then r f hf x y h = subst (λ p. Two r (f x.0 x.1) (f p y.1)) h.0 (hf x.0 x.1 y.1 h.1)
+
+three-then :
+  {A : Type 0} (r : Cart → Cart → Type 0) (f : Ppu → Cart → (Ppu × Cart × A)) →
+  ((p : Ppu) (c d : Cart) → r c d → Three r (f p c) (f p d)) →
+  (x y : Ppu × Cart) → Two r x y → Three r (f x.0 x.1) (f y.0 y.1)
+three-then r f hf x y h = subst (λ p. Three r (f x.0 x.1) (f p y.1)) h.0 (hf x.0 x.1 y.1 h.1)
+
+-- ---- The bus of a dot that renders ----
+
+store-low :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (at : ℕ) (c d : Cart) → r c d →
+  Two r (bg_store_low_address p at c) (bg_store_low_address p at d)
+store-low r h p at c d hr =
+  let byte = bit_and at 255 in
+  (ap (λ m. record (bg_store_low_address p at c).0 { ciram = m }) (h.4 c d at byte p.ciram hr),
+   h.2 c d at byte hr)
+
+ale-conflict :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (a : ℕ) (c d : Cart) → r c d →
+  Two r (bg_ale_conflict p a c) (bg_ale_conflict p a d)
+ale-conflict r h p a c d hr =
+  let at = bit_or (bit_and a 16128) p.bus_data in
+  let c1 = cart_ppu_addr c at in
+  let d1 = cart_ppu_addr d at in
+  let h1 = h.0 c d at hr in
+  (ap (λ v. record (bg_ale_conflict p a c).0 { bus_data = v; read_buffer = v }) (h.3 c1 d1 at p.ciram h1),
+   h.1 c1 d1 (bit_and at 16383) h1)
+
+ale-contended :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (a : ℕ) (c d : Cart) → r c d →
+  Two r (bg_ale_contended p a c) (bg_ale_contended p a d)
+ale-contended r h p a c d hr =
+  let at = bit_or (bit_and a 16128) (bit_and a p.io_latch) in
+  let s = store-low r h (record p { addr_latch = bit_and at 255 }) at (cart_ppu_addr c at)
+    (cart_ppu_addr d at) (h.0 c d at hr) in
+  (ap (λ (q : Ppu). record q { io_latch = p.io_latch }) s.0, s.1)
+
+ale-plain :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (a : ℕ) (c d : Cart) → r c d →
+  Two r (bg_ale_plain p a c) (bg_ale_plain p a d)
+ale-plain r h p a c d hr =
+  let low = bit_and a 255 in
+  let p1 = record p { addr_latch = low } in
+  let c1 = cart_ppu_addr c a in
+  let d1 = cart_ppu_addr d a in
+  let h1 = h.0 c d a hr in
+  two-cond r (eqb p.ppudata_read_pending 7) _ _ _ _
+    (store-low r h p1 a c1 d1 h1)
+    (two-cond r (eqb p.ppudata_read_pending 8) _ _ _ _
+      (ap (λ m. bg_step_access (record p1 { ciram = m })) (h.4 c1 d1 a low p.ciram h1),
+       h.2 c1 d1 a low h1)
+      (refl, h1))
+
+ale :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (addr : ℕ) (c d : Cart) → r c d →
+  Two r (bg_bus_ale p addr c) (bg_bus_ale p addr d)
+unfolding bg_ale_body
+ale r h p addr c d hr =
+  let a = bit_and addr 16383 in
+  let p1 = record p { bg = record p.bg { addr_high = (a / 256) % 256 } } in
+  let body : Two r (bg_ale_body p addr c) (bg_ale_body p addr d) =
+    two-cond r (eqb p.ppudata_read_pending 1) _ _ _ _
+      (ale-conflict r h p1 a c d hr)
+      (two-cond r (eqb p.ppudata_read_pending 7 && ltb 6 p.bg.next_access) _ _ _ _
+        (ale-contended r h p1 a c d hr)
+        (ale-plain r h p1 a c d hr)) in
+  (ap (bus_only p) body.0, body.1)
+
+names-ale :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (c d : Cart) → r c d →
+  Two r (bg_names_ale p c) (bg_names_ale p d)
+unfolding bg_names_ale_body
+names-ale r h p c d hr =
+  let a = nt_addr p.v in
+  let at = bit_or (bit_and a 16128) p.io_latch in
+  let p1 = record p { bg = record p.bg { addr_high = (a / 256) % 256 }; addr_latch = p.io_latch } in
+  let body : Two r (bg_names_ale_body p c) (bg_names_ale_body p d) =
+    two-cond r (not (eqb p.ppudata_read_pending 7)) _ _ _ _
+      (ale r h p a c d hr)
+      (store-low r h p1 at (cart_ppu_addr c at) (cart_ppu_addr d at) (h.0 c d at hr)) in
+  (ap (bus_only p) body.0, body.1)
+
+-- `bg_read_under_body` once memory has answered to the address of the dot before: with `first`.
+abbrev under : Ppu → ℕ → Bool → ℕ → Cart → (Ppu × Cart × ℕ)
+under p addr wrote first c1 =
+  let low = cond wrote p.addr_latch first in
+  let at = bit_or (bit_and addr 16128) low in
+  let ciram1 = cond wrote (cart_ppu_write_ciram c1 at first p.ciram) p.ciram in
+  let c2 = cond wrote (cart_ppu_write_cart c1 at first) c1 in
+  (record p { addr_latch = low; ciram = ciram1 },
+   cart_ppu_read_state c2 (bit_and at 16383), cart_ppu_read_val c2 at ciram1)
+
+under-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r →
+  (p : Ppu) (addr : ℕ) (wrote : Bool) (first : ℕ) (c d : Cart) → r c d →
+  Three r (under p addr wrote first c) (under p addr wrote first d)
+under-alike r h p addr true first c d hr =
+  let at = bit_or (bit_and addr 16128) p.addr_latch in
+  let c2 = cart_ppu_write_cart c at first in
+  let d2 = cart_ppu_write_cart d at first in
+  let h2 = h.2 c d at first hr in
+  let memory = h.4 c d at first p.ciram hr in
+  (ap (λ m. record p { addr_latch = p.addr_latch; ciram = m }) memory,
+   h.1 c2 d2 (bit_and at 16383) h2,
+   h.3 c2 d2 at (cart_ppu_write_ciram c at first p.ciram) h2 ∙ ap (cart_ppu_read_val d2 at) memory)
+under-alike r h p addr false first c d hr =
+  let at = bit_or (bit_and addr 16128) first in
+  (refl, h.1 c d (bit_and at 16383) hr, h.3 c d at p.ciram hr)
+
+read-under :
+  (r : Cart → Cart → Type 0) → LooksAlike r →
+  (p : Ppu) (addr : ℕ) (wrote : Bool) (c d : Cart) → r c d →
+  Three r (bg_read_under_access p addr wrote c) (bg_read_under_access p addr wrote d)
+unfolding bg_read_under_body
+read-under r h p addr wrote c d hr =
+  let before = bit_or ((p.bg.addr_high * 256) % 65536) p.addr_latch in
+  let first = cart_ppu_read_val c before p.ciram in
+  let c1 = cart_ppu_read_state c (bit_and before 16383) in
+  let d1 = cart_ppu_read_state d (bit_and before 16383) in
+  let same : Three r (under p addr wrote first c1) (under p addr wrote first d1) =
+    under-alike r h p addr wrote first c1 d1 (h.1 c d (bit_and before 16383) hr) in
+  let body : Three r (under p addr wrote first c1) (under p addr wrote (cart_ppu_read_val d before p.ciram) d1) =
+    subst (λ v. Three r (under p addr wrote first c1) (under p addr wrote v d1)) (h.3 c d before p.ciram hr) same in
+  (ap (λ (q : Ppu). record p { addr_latch = q.addr_latch; ciram = q.ciram }) body.0, body.1, body.2)
+
+-- The byte that a dot reads, after a write to `$2007` that ends in it.
+abbrev taken : ℕ → ℕ → Ppu → Cart → (Ppu × Cart × ℕ)
+taken addr at q c =
+  let wrote = eqb q.ppudata_read_pending 8 in
+  cond (eqb q.mask_delay 1 && not q.mask_next_active)
+    (q, c, bit_and (cond (q.bg.early && ltb addr 8192) q.v addr) 255)
+    (cond (wrote || bg_raises_ale q)
+      (bg_read_under_access q addr wrote c)
+      (q, cart_ppu_read_state c (bit_and at 16383), cart_ppu_read_val c at q.ciram))
+
+taken-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (addr at : ℕ) (q : Ppu) (c d : Cart) → r c d →
+  Three r (taken addr at q c) (taken addr at q d)
+taken-alike r h addr at q c d hr =
+  let wrote = eqb q.ppudata_read_pending 8 in
+  three-cond r (eqb q.mask_delay 1 && not q.mask_next_active) _ _ _ _
+    (refl, hr, refl)
+    (three-cond r (wrote || bg_raises_ale q) _ _ _ _
+      (read-under r h q addr wrote c d hr)
+      (refl, h.1 c d (bit_and at 16383) hr, h.3 c d at q.ciram hr))
+
+-- What the end of the read leaves in the PPU.
+abbrev kept : Bool → ℕ → Ppu → ℕ → Ppu
+kept writes at q byte =
+  let p1 = record q { bg = record q.bg { addr_high = (at / 256) % 256 }; bus_data = byte } in
+  let p2 = cond (eqb p1.ppudata_read_pending 1)
+    (record p1 { read_buffer = byte; v = increment_y_v (increment_x_v p1.v) })
+    p1 in
+  cond writes p1 (bg_step_access p2)
+
+read :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (addr : ℕ) (c d : Cart) → r c d →
+  Three r (bg_bus_read p addr c) (bg_bus_read p addr d)
+unfolding bg_read_body
+read r h p addr c d hr =
+  let at = bit_or (bit_and addr 16128) p.addr_latch in
+  let writes = eqb p.ppudata_read_pending 7 in
+  let wc : (Ppu × Cart) = cond writes (bg_store_low_address p at c) (p, c) in
+  let wd : (Ppu × Cart) = cond writes (bg_store_low_address p at d) (p, d) in
+  let hw : Two r wc wd = two-cond r writes _ _ _ _ (store-low r h p at c d hr) (refl, hr) in
+  let s = three-then r (taken addr at) (taken-alike r h addr at) wc wd hw in
+  ((λ i. bus_only p (kept writes at (s.0 i) (s.2 i))), s.1, s.2)
+
+names-read :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (c d : Cart) → r c d →
+  Three r (bg_names_read p c) (bg_names_read p d)
+names-read r h p c d hr =
+  let s = read r h p (nt_addr p.v) c d hr in
+  (ap (λ (q : Ppu). record q { io_latch = p.io_latch }) s.0, s.1, s.2)
+
+-- ---- The background's fetches ----
+
+-- What the last dot of a tile's fetches does with its byte.
+abbrev loaded : Ppu → ℕ → Ppu → ℕ → Ppu
+loaded p dot q byte =
+  let p1 = record q { bg = record q.bg { latch_hi = byte } } in
+  let p2 = cond (eqb p1.v_copy_delay 1)
+    (bg_land_on_step p1 dot)
+    (record p1 { v = cond (not (access_lands p)) (bg_stepped_v p1 dot) p1.v }) in
+  bg_load_shifters p2 (bg_tile_palette p2 p.v)
+
+fetch :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (dot : ℕ) (c d : Cart) → r c d →
+  Two r (bg_fetch_step p dot c) (bg_fetch_step p dot d)
+unfolding bg_fetch_body
+fetch r h p dot c d hr =
+  let step = bit_and dot 7 in
+  let high = bit_and ((pt_addr p + 8) % 65536) 16383 in
+  let s2 = names-read r h p c d hr in
+  let s4 = read r h p (at_addr p.v) c d hr in
+  let s6 = read r h p (pt_addr p) c d hr in
+  let s8 = read r h p high c d hr in
+  let body : Two r (bg_fetch_body p dot c) (bg_fetch_body p dot d) =
+    two-cond r (eqb step 1) _ _ _ _ (names-ale r h p c d hr)
+    (two-cond r (eqb step 2) _ _ _ _
+      ((λ i. record (s2.0 i) { bg = record (s2.0 i).bg { latch_nt = s2.2 i } }), s2.1)
+    (two-cond r (eqb step 3) _ _ _ _ (ale r h p (at_addr p.v) c d hr)
+    (two-cond r (eqb step 4) _ _ _ _
+      ((λ i. record (s4.0 i) { bg = record (s4.0 i).bg { latch_at = s4.2 i } }), s4.1)
+    (two-cond r (eqb step 5) _ _ _ _ (ale r h p (pt_addr p) c d hr)
+    (two-cond r (eqb step 6) _ _ _ _
+      ((λ i. record (s6.0 i) { bg = record (s6.0 i).bg { latch_lo = s6.2 i } }), s6.1)
+    (two-cond r (eqb step 7) _ _ _ _ (ale r h p high c d hr)
+      ((λ i. loaded p dot (s8.0 i) (s8.2 i)), s8.1))))))) in
+  (ap (bus_only p) body.0, body.1)
+
+unused :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (dot : ℕ) (c d : Cart) → r c d →
+  Two r (bg_unused_nt_fetch p dot c) (bg_unused_nt_fetch p dot d)
+unfolding bg_unused_body
+unused r h p dot c d hr =
+  let s = names-read r h p c d hr in
+  let body : Two r (bg_unused_body p dot c) (bg_unused_body p dot d) =
+    two-cond r (eqb (bit_and dot 1) 1) _ _ _ _ (names-ale r h p c d hr)
+      ((λ i. record (s.0 i) {
+          bg = record (s.0 i).bg { latch_nt = cond (eqb dot 338) (s.2 i) (s.0 i).bg.latch_nt } }),
+       s.1) in
+  (ap (bus_only p) body.0, body.1)
+
+idle :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (c d : Cart) → r c d →
+  Two r (bg_idle_ale p c) (bg_idle_ale p d)
+idle r h p c d hr =
+  let a = pt_addr p in
+  let rc = bg_bus_ale p a c in
+  let rd = bg_bus_ale p a d in
+  let s : Two r rc rd = ale r h p a c d hr in
+  let follows = eqb p.ppudata_read_pending 2 in
+  let byte : cart_ppu_read_val rc.1 a rc.0.ciram ≡ cart_ppu_read_val rd.1 a rd.0.ciram =
+    h.3 rc.1 rd.1 a rc.0.ciram s.1 ∙ ap (λ (q : Ppu). cart_ppu_read_val rd.1 a q.ciram) s.0 in
+  ((λ i. record (s.0 i) { bus_data = cond follows (byte i) (s.0 i).bus_data }),
+   rel-cond r follows _ _ _ _ (h.1 rc.1 rd.1 (bit_and a 16383) s.1) s.1)
+
+open-bus :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (dot : ℕ) (c d : Cart) → r c d →
+  Two r (bg_open_bus p dot c) (bg_open_bus p dot d)
+unfolding bg_open_bus_body
+open-bus r h p dot c d hr =
+  let addr = bg_fetch_addr p dot in
+  let body : Two r (bg_open_bus_body p dot c) (bg_open_bus_body p dot d) =
+    two-cond r (eqb (bit_and dot 1) 1) _ _ _ _
+      (ale r h p addr c d hr)
+      (refl, h.0 c d (bit_or (bit_and addr 16128) p.addr_latch) hr) in
+  (ap (bus_only p) body.0, body.1)
+
+maybe-open :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (dot : ℕ) (c d : Cart) → r c d →
+  Two r (ppu_open_bus p dot c) (ppu_open_bus p dot d)
+maybe-open r h p dot c d hr =
+  let s = two-cond r (bg_starts_early p) (bg_open_bus p dot c) (bg_open_bus p dot d) (p, c) (p, d)
+    (open-bus r h p dot c d hr) (refl, hr) in
+  (ap (bus_only p) s.0, s.1)
+
+-- ---- The sprites' fetches ----
+
+-- What the byte of a sprite's pattern leaves in the PPU.
+abbrev patterned : ℕ → Ppu → ℕ → Ppu
+patterned dot q byte =
+  let slot = bit_and ((dot - 1) / 8) 7 in
+  let step = bit_and (dot - 1) 7 in
+  let bits = cond (leb (sprite_height_nat q.ctrl_out) q.spr.fetch_row)
+    0
+    (cond (not (eqb (bit_and q.spr.fetch_attr 64) 0)) (reverse_bits byte) byte) in
+  record q { spr = record q.spr {
+    pat_lo = cond (eqb step 5) (set q.spr.pat_lo slot bits) q.spr.pat_lo;
+    pat_hi = cond (eqb step 5) q.spr.pat_hi (set q.spr.pat_hi slot bits);
+  } }
+
+pattern :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (dot : ℕ) (c d : Cart) → r c d →
+  Two r (spr_fetch_pattern p dot c) (spr_fetch_pattern p dot d)
+unfolding spr_pattern_body
+pattern r h p dot c d hr =
+  let step = bit_and (dot - 1) 7 in
+  let low = spr_pattern_addr p in
+  let addr = cond (ltb step 6) low (low + 8) in
+  let s = read r h p addr c d hr in
+  let body : Two r (spr_pattern_body p dot c) (spr_pattern_body p dot d) =
+    two-cond r (eqb (bit_and step 1) 0) _ _ _ _
+      (ale r h p addr c d hr)
+      ((λ i. patterned dot (s.0 i) (s.2 i)), s.1) in
+  (ap (fetch_only p) body.0, body.1)
+
+sprite :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (dot : ℕ) (c d : Cart) → r c d →
+  Two r (spr_fetch_step p dot c) (spr_fetch_step p dot d)
+unfolding spr_fetch_body
+sprite r h p dot c d hr =
+  let p1 = spr_fetch_oam p dot in
+  let p2 = record p1 { spr = record p1.spr {
+    is_zero = cond (eqb dot 257) (set p1.spr.is_zero 0 p1.spr.sprite0_in_next) p1.spr.is_zero;
+  } } in
+  let step = bit_and (dot - 1) 7 in
+  let meets = eqb dot 257 && access_lands p2 in
+  let n = names-ale r h p2 c d hr in
+  let s = names-read r h p2 c d hr in
+  let body : Two r (spr_fetch_body p dot c) (spr_fetch_body p dot d) =
+    two-cond r (eqb step 0) _ _ _ _
+      (ap (λ (q : Ppu). record q {
+         t = cond meets (bit_or (bit_and q.t 31712) (bit_and (bit_and q.v q.t) 1055)) q.t }) n.0,
+       n.1)
+      (two-cond r (eqb step 2) _ _ _ _ n
+        (two-cond r (eqb step 1) _ _ _ _
+          ((λ i. record (s.0 i) { bg = record (s.0 i).bg { latch_nt = s.2 i } }), s.1)
+          (two-cond r (eqb step 3) _ _ _ _
+            (s.0, s.1)
+            (pattern r h p2 dot c d hr)))) in
+  (ap (fetch_only p) body.0, body.1)
+
+-- ---- An access to `$2007` that goes on when rendering has stopped ----
+
+store :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (addr byte : ℕ) (c d : Cart) → r c d →
+  Two r (reg_store p addr byte c) (reg_store p addr byte d)
+store r h p addr byte c d hr =
+  let palette = leb 16128 addr in
+  (ap (λ m. record (reg_store p addr byte c).0 { ciram = cond palette p.ciram m })
+     (h.4 c d addr byte p.ciram hr),
+   rel-cond r palette _ _ _ _ hr (h.2 c d addr byte hr))
+
+step-v :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (c d : Cart) → r c d →
+  Two r (reg_inc_v_after_data p c) (reg_inc_v_after_data p d)
+step-v r h p c d hr =
+  (refl, h.0 c d (bit_and (reg_inc_v_after_data p c).0.v 16383) hr)
+
+finish :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (c d : Cart) → r c d →
+  Two r (reg_finish_access p c) (reg_finish_access p d)
+unfolding reg_finish_body
+finish r h p c d hr =
+  let bus = bit_and p.v 16383 in
+  let low = cond (bg_raises_ale p) (bit_and bus 255) p.addr_latch in
+  let addr = bit_or (bit_and bus 16128) low in
+  let p1 = bg_step_access (record p {
+    addr_latch = low;
+    bg = record p.bg { addr_high = (bus / 256) % 256 };
+  }) in
+  let at = cond (leb 16128 bus) bus addr in
+  let hread : Two r
+      (record p1 { read_buffer = cart_ppu_read_val c addr p1.ciram; bus_data = cart_ppu_read_val c addr p1.ciram },
+       cart_ppu_read_state c (bit_and addr 16383))
+      (record p1 { read_buffer = cart_ppu_read_val d addr p1.ciram; bus_data = cart_ppu_read_val d addr p1.ciram },
+       cart_ppu_read_state d (bit_and addr 16383)) =
+    (ap (λ v. record p1 { read_buffer = v; bus_data = v }) (h.3 c d addr p1.ciram hr),
+     h.1 c d (bit_and addr 16383) hr) in
+  let body : Two r (reg_finish_body p c) (reg_finish_body p d) =
+    two-cond r (eqb p.ppudata_read_pending 1) _ _ _ _
+      (two-then r reg_inc_v_after_data (step-v r h) _ _ hread)
+      (two-cond r (eqb p.ppudata_read_pending 7) _ _ _ _
+        (two-then r reg_inc_v_after_data (step-v r h) _ _ (store r h p1 at p1.io_latch c d hr))
+        (refl, hr)) in
+  (ap (data_only p) body.0, body.1)
+
+-- ---- The lines ----
+
+first-dot :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (c d : Cart) → r c d →
+  Two r (ppu_tick_visible_d0 p c) (ppu_tick_visible_d0 p d)
+unfolding ppu_visible_d0_body
+first-dot r h p c d hr =
+  let s = two-cond r (eqb p.scanline 0 && p.spr.counting_reset_pending)
+    (bg_unused_nt_fetch p 340 c) (bg_unused_nt_fetch p 340 d) (bg_idle_ale p c) (bg_idle_ale p d)
+    (unused r h p 340 c d hr) (idle r h p c d hr) in
+  let body : Two r (ppu_visible_d0_body p c) (ppu_visible_d0_body p d) =
+    two-cond r (not p.rendering_active) _ _ _ _ (refl, hr) (ap spr_show_secondary s.0, s.1) in
+  (ap (fetch_only p) body.0, body.1)
+
+picture-dot :
+  (r : Cart → Cart → Type 0) → LooksAlike r →
+  (p : Ppu) (dot : ℕ) (vid : Video) (c d : Cart) → r c d →
+  Three r (ppu_tick_picture p dot c vid) (ppu_tick_picture p dot d vid)
+unfolding ppu_picture_body
+picture-dot r h p dot vid c d hr =
+  let em = pixel_step p p.scanline dot vid in
+  let p1 = cond (eqb dot 1 && em.0.spr.counting_reset_pending) (spr_apply_counting_reset em.0) em.0 in
+  let s = fetch r h (bg_shift p1) dot c d hr in
+  let body : Three r (ppu_picture_body p dot c vid) (ppu_picture_body p dot d vid) =
+    three-cond r p.rendering_active _ _ _ _
+      (ap (λ (q : Ppu). spr_visible_step q dot) s.0, s.1, refl)
+      (refl, hr, refl) in
+  (ap (line_only p) body.0, body.1, body.2)
+
+sprite-dot :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (dot : ℕ) (c d : Cart) → r c d →
+  Two r (ppu_tick_sprite_fetch p dot c) (ppu_tick_sprite_fetch p dot d)
+unfolding ppu_sprite_fetch_body
+sprite-dot r h p dot c d hr =
+  let body : Two r (ppu_sprite_fetch_body p dot c) (ppu_sprite_fetch_body p dot d) =
+    two-cond r p.rendering_active _ _ _ _
+      (sprite r h (record p { oam_addr = 0 }) dot c d hr) (refl, hr) in
+  (ap (fetch_only p) body.0, body.1)
+
+prefetch-dot :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (dot : ℕ) (c d : Cart) → r c d →
+  Two r (ppu_tick_prefetch p dot c) (ppu_tick_prefetch p dot d)
+unfolding ppu_prefetch_body
+prefetch-dot r h p dot c d hr =
+  let s = two-cond r (leb dot 336)
+    (bg_fetch_step (bg_shift p) dot c) (bg_fetch_step (bg_shift p) dot d)
+    (bg_unused_nt_fetch p dot c) (bg_unused_nt_fetch p dot d)
+    (fetch r h (bg_shift p) dot c d hr) (unused r h p dot c d hr) in
+  let body : Two r (ppu_prefetch_body p dot c) (ppu_prefetch_body p dot d) =
+    two-cond r p.rendering_active _ _ _ _
+      (ap (λ (q : Ppu). record q { spr = record q.spr { oam_read_latch = spr_secondary_byte q } }) s.0, s.1)
+      (refl, hr) in
+  (ap (fetch_only p) body.0, body.1)
+
+visible :
+  (r : Cart → Cart → Type 0) → LooksAlike r →
+  (p : Ppu) (dot : ℕ) (vid : Video) (c d : Cart) → r c d →
+  Three r (ppu_tick_visible p dot c vid) (ppu_tick_visible p dot d vid)
+unfolding ppu_visible_body
+visible r h p dot vid c d hr =
+  let f : (Ppu × Video) = cond (leb dot 260) (pixel_step p p.scanline dot vid) (p, vid) in
+  let s0 = first-dot r h p c d hr in
+  let s1 = sprite-dot r h f.0 dot c d hr in
+  let s2 = prefetch-dot r h p dot c d hr in
+  let body : Three r (ppu_visible_body p dot c vid) (ppu_visible_body p dot d vid) =
+    three-cond r (eqb dot 0) _ _ _ _ (s0.0, s0.1, refl)
+      (three-cond r (leb dot 256) _ _ _ _ (picture-dot r h p dot vid c d hr)
+        (three-cond r (leb dot 320) _ _ _ _ (s1.0, s1.1, refl) (s2.0, s2.1, refl))) in
+  (ap (line_only p) body.0, body.1, body.2)
+
+pre-render :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (dot : ℕ) (c d : Cart) → r c d →
+  Two r (ppu_tick_pre_render p dot c) (ppu_tick_pre_render p dot d)
+unfolding ppu_pre_render_body
+pre-render r h p dot c d hr =
+  let p0 = ppu_clear_flags p dot in
+  let s = fetch r h (bg_shift p0) dot c d hr in
+  let body : Two r (ppu_pre_render_body p0 dot c) (ppu_pre_render_body p0 dot d) =
+    two-cond r (not p0.rendering_active) _ _ _ _ (refl, hr)
+      (two-cond r (eqb dot 0) _ _ _ _ (refl, hr)
+        (two-cond r (leb dot 256) _ _ _ _
+          (ap (λ (q : Ppu). spr_pre_render_step q dot) s.0, s.1)
+          (two-cond r (leb dot 320) _ _ _ _
+            (sprite-dot r h p0 dot c d hr)
+            (prefetch-dot r h p0 dot c d hr)))) in
+  (ap (fetch_only p0) body.0, body.1)
+
+blank :
+  (r : Cart → Cart → Type 0) → LooksAlike r →
+  (p : Ppu) (line dot : ℕ) (t : RegionTiming) (c d : Cart) → r c d →
+  Two r (ppu_tick_blank p line dot t c) (ppu_tick_blank p line dot t d)
+blank r h p line dot t c d hr =
+  let ends = eqb line t.post_render_line && ltb dot 2 && p.rendering_active in
+  let done = (ppu_tick_blank p line dot t c).0 in
+  let s = idle r h p c d hr in
+  (ap (λ (q : Ppu). record (fetch_only p (cond (ends && eqb dot 0) (spr_turn_rows q q.oam_addr true) p)) {
+       vblanks = done.vblanks;
+       vblank = done.vblank;
+       suppress_vbl = done.suppress_vbl;
+       oam_addr = done.oam_addr;
+     }) s.0,
+   rel-cond r ends _ _ _ _
+     (rel-cond r (eqb dot 0) _ _ _ _ s.1 (h.0 c d (bit_and p.v 16383) hr))
+     hr)
+
+-- What a dot does after an access to `$2007` that has gone on in it.
+abbrev line-dot : Bool → ℕ → ℕ → RegionTiming → Video → Ppu → Cart → (Ppu × Cart × Video)
+line-dot access line dot t vid p1 c =
+  let vis = ppu_tick_visible p1 dot c vid in
+  let pre = ppu_tick_pre_render p1 dot c in
+  let quiet = ppu_tick_blank p1 line dot t c in
+  let after = λ (x : Ppu) (b : Bool). ppu_tick_sprite_latch (ppu_reload_v x dot b access) dot
+    p1.spr.oam_read_latch (not (eqb p1.spr.eval_copy_step 0)) p1.oam_addr p1.spr.oam2_addr in
+  cond (ltb line t.visible_lines)
+    (let o = ppu_open_bus (after vis.0 false) dot vis.1 in (o.0, o.1, vis.2))
+    (cond (eqb line t.pre_render_line)
+      (let o = ppu_open_bus (after pre.0 true) dot pre.1 in (o.0, o.1, vid))
+      (quiet.0, quiet.1, vid))
+
+line-dot-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r →
+  (access : Bool) (line dot : ℕ) (t : RegionTiming) (vid : Video) (p1 : Ppu) (c d : Cart) → r c d →
+  Three r (line-dot access line dot t vid p1 c) (line-dot access line dot t vid p1 d)
+line-dot-alike r h access line dot t vid p1 c d hr =
+  let after = λ (x : Ppu) (b : Bool). ppu_tick_sprite_latch (ppu_reload_v x dot b access) dot
+    p1.spr.oam_read_latch (not (eqb p1.spr.eval_copy_step 0)) p1.oam_addr p1.spr.oam2_addr in
+  let opened = λ (b : Bool) (x : Ppu) (k : Cart). ppu_open_bus (after x b) dot k in
+  let vc = ppu_tick_visible p1 dot c vid in
+  let vd = ppu_tick_visible p1 dot d vid in
+  let sv : Three r vc vd = visible r h p1 dot vid c d hr in
+  let sp = pre-render r h p1 dot c d hr in
+  let sb = blank r h p1 line dot t c d hr in
+  let ov = two-then r (opened false) (λ x k l hk. maybe-open r h (after x false) dot k l hk)
+    (vc.0, vc.1) (vd.0, vd.1) (sv.0, sv.1) in
+  let op = two-then r (opened true) (λ x k l hk. maybe-open r h (after x true) dot k l hk)
+    (ppu_tick_pre_render p1 dot c) (ppu_tick_pre_render p1 dot d) sp in
+  three-cond r (ltb line t.visible_lines) _ _ _ _ (ov.0, ov.1, sv.2)
+    (three-cond r (eqb line t.pre_render_line) _ _ _ _ (op.0, op.1, refl) (sb.0, sb.1, refl))
+
+line-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r →
+  (p : Ppu) (line dot : ℕ) (t : RegionTiming) (vid : Video) (c d : Cart) → r c d →
+  Three r (ppu_tick_line p line dot t c vid) (ppu_tick_line p line dot t d vid)
+unfolding ppu_line_body
+line-alike r h p line dot t vid c d hr =
+  let access = access_lands p in
+  let late = ltb 0 p.ppudata_read_pending && not (ppu_is_rendering p) in
+  let fc : (Ppu × Cart) = cond late (reg_finish_access p c) (p, c) in
+  let fd : (Ppu × Cart) = cond late (reg_finish_access p d) (p, d) in
+  let hf : Two r fc fd = two-cond r late _ _ _ _ (finish r h p c d hr) (refl, hr) in
+  let body = three-then r (line-dot access line dot t vid) (line-dot-alike r h access line dot t vid)
+    fc fd hf in
+  (ap (dot_only p) body.0, body.1, body.2)
+
+mask-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r → (p : Ppu) (c d : Cart) → r c d →
+  Two r (ppu_tick_mask p c) (ppu_tick_mask p d)
+mask-alike r h p c d hr =
+  let stops = eqb p.mask_delay 1 && p.rendering_active && not p.mask_next_active in
+  (refl, rel-cond r stops _ _ _ _ (h.0 c d (bit_and (ppu_tick_mask p c).0.v 16383) hr) hr)
+
+-- A dot with either of two cartridges that look alike: the same PPU, cartridges that still look
+-- alike, and the same picture.
+pub tick-alike :
+  (r : Cart → Cart → Type 0) → LooksAlike r →
+  (p : Ppu) (vid : Video) (c d : Cart) → r c d →
+  Three r (ppu_tick p c vid) (ppu_tick p d vid)
+tick-alike r h p vid c d hr =
+  let t = region_timing p.region in
+  let lc = ppu_tick_line (ppu_begin_dot p) p.scanline p.dot t c vid in
+  let ld = ppu_tick_line (ppu_begin_dot p) p.scanline p.dot t d vid in
+  let s : Three r lc ld = line-alike r h (ppu_begin_dot p) p.scanline p.dot t vid c d hr in
+  let m = two-then r (λ x k. ppu_tick_mask (ppu_end_dot x p.oam_addr) k)
+    (λ x k l hk. mask-alike r h (ppu_end_dot x p.oam_addr) k l hk) (lc.0, lc.1) (ld.0, ld.1) (s.0, s.1) in
+  ((λ i. advance_dot_ppu (m.0 i) t), m.1, (λ i. advance_dot_video (m.0 i) t (s.2 i)))
