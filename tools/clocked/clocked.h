@@ -21,11 +21,15 @@
  * Only as much of the picture is followed as that takes: the address in the chip up to the last line of
  * sprite 0, and the background under it. After that the address counts as unknown until the program
  * sets it again, and using it before then is an error, not a guess.
+ * The sprite overflow flag is left out: bit 5 of a read of $2002 is always 0 here. That is a guess, and
+ * wrong in a frame that shows more than eight sprites in a line, so a program that uses the bit, or runs
+ * what such a read left on the bus, has to be checked on `ratnes`.
  *
  * https://www.nesdev.org/wiki/UxROM
  * https://www.nesdev.org/wiki/AxROM
  * https://www.nesdev.org/wiki/PPU_scrolling
  * https://www.nesdev.org/wiki/PPU_OAM#Sprite_0_hits
+ * https://www.nesdev.org/wiki/PPU_sprite_evaluation
  * https://www.nesdev.org/wiki/PPU_frame_timing
  * https://www.nesdev.org/wiki/CPU_interrupts
  * https://www.nesdev.org/wiki/DMA
@@ -106,6 +110,8 @@ typedef enum {
 typedef struct {
     uint8_t allow_ram_code;
     uint8_t unofficial;      /* run the unofficial opcodes too, but for the few that no two consoles agree on */
+    uint8_t open_bus;        /* run code at 4020 to 7FFF on boards with nothing there: it reads what is left on the bus */
+    uint64_t opened;         /* result: instructions run there, over all steps */
     uint32_t *exec;          /* [CK_MAX_PRG] times the instruction at this place was run */
     uint32_t *exec_ram;      /* [CK_RAM] the same for code in RAM */
     void (*watch)(void *user, const CkState *s, uint16_t pc, uint16_t addr, uint8_t old, uint8_t val);

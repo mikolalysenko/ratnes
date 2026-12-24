@@ -2,11 +2,13 @@
  * ckrun: replays a file of controller inputs on the machine of clocked.c.
  *
  *   ckrun ROM PADS [--dot-offset N] [--get-first 0|1] [--trace OUT] [--compare TRACE] [--save FRAME FILE] [--show N] [--ram-code]
- *         [--unofficial] [--watch LO-HI] [--reach B:AAAA[,B:AAAA]..]
+ *         [--unofficial] [--open-bus] [--watch LO-HI] [--reach B:AAAA[,B:AAAA]..]
  *
  * PADS has one line a frame, "p1 p2" in hex, A in bit 0 to Right in bit 7. A trace has 2,048 bytes of
  * RAM a frame, as `ratnes` has them at the start of each vertical blank (tools/compare/run.py).
- * With --ram-code the program may run code in RAM, with --unofficial also opcodes outside the official 151. With --compare it ends with status 1 at the first frame that differs, and says where.
+ * With --ram-code the program may run code in RAM, with --unofficial also opcodes outside the official 151.
+ * With --open-bus it may also run code at 4020 to 7FFF, where these boards have nothing.
+ * With --compare it ends with status 1 at the first frame that differs, and says where.
  * --watch prints every write that changes a byte of this part of RAM: frame, bank and address of the instruction, address, old and new
  * value. --reach prints the first frame in which the instruction at each of these places is run.
  */
@@ -52,6 +54,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--show") && more) show = atol(argv[++i]);
         else if (!strcmp(argv[i], "--ram-code")) run.allow_ram_code = 1;
         else if (!strcmp(argv[i], "--unofficial")) run.unofficial = 1;
+        else if (!strcmp(argv[i], "--open-bus")) run.open_bus = 1;
         else if (!strcmp(argv[i], "--reach") && more) reach = argv[++i];
         else if (!strcmp(argv[i], "--watch") && more) {
             unsigned lo, hi;
@@ -103,6 +106,7 @@ int main(int argc, char **argv) {
     double sec = (double)(clock() - began) / CLOCKS_PER_SEC;
     if (out) fclose(out);
     printf("%ld frames, %llu instructions, %.3f s", frame, (unsigned long long)run.instrs, sec);
+    if (run.opened) printf(", %llu of them where nothing is connected", (unsigned long long)run.opened);
     if (ref) printf(", %ld frames equal", same);
     printf("\n");
     return bad;

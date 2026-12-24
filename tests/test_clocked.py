@@ -8,6 +8,8 @@ controllers while a sample plays, and switches of the picture come at changing m
 A second program is for AxROM with character RAM: it draws tiles and names of its own, blanks the top of
 the picture, waits for sprite 0 and then moves the picture, runs a routine in RAM that switches banks
 and the nametable, and reads video memory back.
+
+The other two are for unofficial opcodes, and for code at addresses where nothing is connected.
 """
 import os
 import random
@@ -191,6 +193,38 @@ def odd_game(seed):
     return harness.ines(bytes(0x4000) + bytes(last), mapper=2)
 
 
+def open_game(seed):
+    """Every frame the handler jumps to an address between $5000 and $7FFF, where an AxROM board has nothing,
+    with registers and memory that depend on $34. The CPU then runs what is left on the bus, starting with the
+    upper byte of the address, until it gets to $8000 or BRK takes it out. $41 to $44 count how it came back."""
+    rnd = random.Random(seed)
+    lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
+    reset = asm(0xC000, [
+        h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20"),
+        ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
+        h("A2 00"), ("mem",), h("BD 00 C8 95 00 9D 00 03 A9 F8 9D 00 02 CA"), (0xD0, "mem"),
+        lda_sta(0, 0x2003), lda_sta(2, 0x4014),   # no sprite is on the picture, if a stray write shows it
+        lda_sta(0x40, 0x4017), lda_sta(0x90, 0x2000),
+        ("idle",), h("A5 1A 65 34 85 34"), (0x4C, "idle")])
+    nmi = asm(0xD000, [
+        h("48 E6 1A A2 FF 9A"), lda_sta(0x90, 0x2000), h("2C 02 20 A5 34"),
+        # the page: a table by the frame; the rest of the address and the registers: $34
+        h("A5 1A 29 3F A8 B9 00 CA 85 11 A5 34 85 10 0A 85 75 49 5A 29 1F AA A5 34 4A A8 A5 34 6C 10 00")])
+    back = lambda n: bytes([0xE6, 0x40 + n]) + h("A2 FF 9A 4C") + bytes([len(reset) - 9 & 0xFF, 0xC0])
+    pages = bytes(rnd.choice([p for p in range(0x50, 0x80) if p not in (0x52, 0x58, 0x5A, 0x5E, 0x5F, 0x62, 0x72)]) for _ in range(64))
+    low = bytearray(b"\xEA" * 0x4000)
+    low[0x20:0x20 + 8] = back(1)
+    high = bytearray(b"\xEA" * 0x4000)
+    fill = bytes(rnd.choice([0x75, 0x65, 0x6D, 0x4A, 0xE5, 0xC5, 0xD5, 0x29, 0x09, 0x35, 0x18, 0xA5, 0xB5, 0x95, 0x85, 0xF6, 0xE6, 0x06, 0x24, 0x2A, 0x90, 0x70, 0x05, 0x7D, 0x71, 0x08, 0x68, 0x48]) for _ in range(256))
+    for at, code in ((0xC000, reset), (0xC800, fill), (0xCA00, pages), (0xD000, nmi), (0xE000, back(2)), (0xE100, b"\x40"),
+                     (0xFFFA, h("00 D0 00 C0") + (h("00 E0") if seed % 2 else h("00 E1")))):
+        high[at - 0xC000:at - 0xC000 + len(code)] = code
+    image = bytearray(harness.ines(bytes(low + high), mapper=7))
+    image[7] |= 8   # NES 2.0: 8 KiB of character RAM and nothing at $6000
+    image[11] = 7
+    return bytes(image)
+
+
 def inputs(seed):
     """Buttons held for some frames; seldom Start, which makes long handlers."""
     rnd, out, now = random.Random(seed), [], [0, 0]
@@ -284,6 +318,33 @@ class ClockedTests(unittest.TestCase):
             self.compare(seed, seed % 3, seed % 2, odd_game, ["--unofficial"])
             ends.add(self.last[0x34])
         self.assertGreater(len(ends), 1)
+
+    def test_code_where_nothing_is_connected(self):
+        """Such a program often ends in an opcode that stops the processor, or in something the tool doesn't model.
+        So each one is compared up to the frame before."""
+        frames = opened = 0
+        rom, pads, trace = self.path("o.nes"), self.path("o.pads"), self.path("o.ram")
+        for seed in range(60):
+            with open(rom, "wb") as f:
+                f.write(open_game(seed))
+            phase = ["--dot-offset", str(seed % 3), "--get-first", str(seed // 3 % 2), "--ram-code", "--unofficial", "--open-bus"]
+            given = inputs(seed)[:60]
+            for attempt in range(2):
+                with open(pads, "w") as f:
+                    f.write("".join("%02X %02X\n" % p for p in given))
+                res = subprocess.run([self.tool, rom, pads, *phase], capture_output=True, text=True, timeout=120)
+                if res.stdout.startswith("frame "):
+                    given = given[:int(res.stdout.split()[1].rstrip(":"))]
+            with open(trace, "wb") as f:
+                f.write(self.theirs(rom, given, seed % 3, seed // 3 % 2))
+            res = subprocess.run([self.tool, rom, pads, *phase, "--compare", trace], capture_output=True, text=True, timeout=120)
+            self.assertEqual(res.returncode, 0, "seed %d: %s" % (seed, res.stdout + res.stderr))
+            self.assertIn("%d frames equal" % len(given), res.stdout)
+            frames += len(given)
+            if "nothing is connected" in res.stdout:
+                opened += int(res.stdout.split(" of them")[0].split()[-1])
+        self.assertGreater(frames, 400)
+        self.assertGreater(opened, 100000)
 
 
 if __name__ == "__main__":

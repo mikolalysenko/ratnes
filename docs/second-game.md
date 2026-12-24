@@ -180,6 +180,13 @@ character RAM, the tool is built with `-DCK_PICTURE`. It then keeps video memory
 picture chip's address down to the last line of sprite 0. What it doesn't know it refuses: a program
 that uses video memory further down the picture stops with an error instead of a guess.
 
+One thing it does guess: the sprite overflow flag always reads as 0. A program that uses this bit has to
+be checked on `ratnes`.
+
+With `--open-bus` a program may also run code at an address where the cartridge has nothing. The
+processor then executes [whatever the bus still carries](https://www.nesdev.org/wiki/Open_bus_behavior),
+so the tool follows every single access there, the idle ones of an instruction too.
+
 Two options of `ckrun` answer the questions that come up first with an unknown game. `--watch LO-HI`
 prints each instruction that changes a part of RAM, and `--reach BANK:ADDR` the first frame in which a
 place of the program is run.
@@ -189,9 +196,10 @@ place of the program is run.
 | Contra without input, and random input for one and for two players | 25,000 | 0 |
 | 162 programs made by `tests/test_clocked.py`, over all six power-on clock phases | 64,800 | 0 |
 | 12 AxROM programs of the same test, with sprite 0 and code in RAM, over all six phases | 4,800 | 0 |
+| 60 programs that run where nothing is connected, each up to an opcode that stops the processor or that the tool refuses, over all six phases | 681 | 0 |
 
 Compared are all 2,048 bytes of RAM at the start of every vertical blank, with those of `ratnes`. The
-suite repeats twelve of the 162 programs, and the twelve for AxROM. The tool runs about 40,000 Contra frames a second on one
+suite repeats twelve of the 162 programs, and all the others. The tool runs about 40,000 Contra frames a second on one
 core of an M-series Mac, because it does the waiting loop in one go.
 
 There is no bound for this game yet, proved or not. Open are the things that are open for Zelda, a

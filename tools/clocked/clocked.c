@@ -590,6 +590,162 @@ static void stir(uint32_t f, uint8_t *r, uint8_t *cf, uint64_t k) {
     *cf = (uint8_t)(sum >> 8);
 }
 
+/* ---- code where nothing is connected. Every read there finds the byte that the bus carried in the
+ * cycle before, so each access counts, the idle ones of an instruction too.
+ * https://www.nesdev.org/wiki/Open_bus_behavior and https://www.nesdev.org/6502_cpu.txt */
+static uint8_t bus_read(Ctx *c, uint8_t *bus, uint16_t a, uint64_t cyc) {
+    if (a >= 0x4020u && a < 0x8000u) return *bus;
+    if (a >= 0x4000u && a < 0x4020u) {
+        if (a == 0x4015u) { c->err = CK_UNMODELLED; c->r->err_addr = a; return 0; }
+        if (a != 0x4016u && a != 0x4017u) return *bus;
+        return *bus = (uint8_t)((*bus & 0xE0u) | (rd(c, a, cyc) & 0x1Fu));
+    }
+#ifdef CK_PICTURE
+    /* A register that can only be written gives the byte that last went over the chip's own pins. */
+    if (a >= 0x2000u && a < 0x4000u && (a & 7u) != 2u && (a & 7u) != 7u && (a & 7u) != 4u) return *bus = c->s->bus;
+#endif
+    return *bus = rd(c, a, cyc);
+}
+static void bus_write(Ctx *c, uint8_t *bus, uint16_t a, uint8_t v, uint64_t cyc) {
+    CkRun *r = c->r;
+    *bus = v;
+    if (a >= 0x2000u) { wr_io(c, a, v, cyc); return; }
+    a &= 0x7FFu;
+    if (r->watch && a >= r->watch_lo && a <= r->watch_hi) r->watch(r->user, c->s, c->s->pc, a, c->s->ram[a], v);
+    c->s->ram[a] = v;
+}
+
+/* One instruction. `*bus` is the byte that the cycle before left. Returns 1 for a taken branch in its page. */
+static int open_step(Ctx *c, uint8_t *bus) {
+    CkState *s = c->s;
+    uint64_t t = s->cyc;
+    uint16_t pc = s->pc, ad = 0;
+    uint8_t p = s->p, lo, hi, v = 0;
+    int early = 0;
+#define GET(a) bus_read(c, bus, (uint16_t)(a), t++)
+#define PUT(a, v) bus_write(c, bus, (uint16_t)(a), (uint8_t)(v), t++)
+#define SETNZ(v) (p = (uint8_t)((p & ~(N | Z)) | ((v) & N) | ((v) ? 0 : Z)))
+#define SETC(on) (p = (uint8_t)((p & ~C) | ((on) ? C : 0)))
+    uint8_t op = GET(pc++), row = op >> 5, form = op & 0x1Fu, kind = op & 3u;
+    c->r->opened++;
+    if (form == 0x12u || (form == 2u && row < 4u) || op == 0x8Bu || op == 0xABu || op == 0x93u || (op >= 0x9Bu && op <= 0x9Fu && op != 0x9Du) || op == 0xBBu) { c->err = CK_BAD_OPCODE; c->r->err_addr = op; return 0; }
+    if (form == 0x10u) {
+        static const uint8_t FLAG[4] = {N, V, C, Z};
+        int take = !(p & FLAG[row >> 1]) == !(row & 1u);
+        lo = GET(pc++);
+        if (take) {
+            uint16_t to = (uint16_t)(pc + (int8_t)lo);
+            GET(pc);
+            if ((to ^ pc) & 0xFF00u) GET((pc & 0xFF00u) | (to & 0xFFu)); else early = 1;
+            pc = to;
+        }
+    } else if (op == 0x00u) {
+        GET(pc++); PUT(0x100u | s->s--, pc >> 8); PUT(0x100u | s->s--, pc); PUT(0x100u | s->s--, p | B | U);
+        p |= I; lo = GET(0xFFFEu); hi = GET(0xFFFFu); pc = (uint16_t)(lo | hi << 8);
+    } else if (op == 0x20u) {
+        lo = GET(pc++); GET(0x100u | s->s); PUT(0x100u | s->s--, pc >> 8); PUT(0x100u | s->s--, pc); hi = GET(pc); pc = (uint16_t)(lo | hi << 8);
+    } else if (op == 0x40u) {
+        GET(pc); GET(0x100u | s->s); p = (uint8_t)((GET(0x100u | ++s->s) & ~B) | U); lo = GET(0x100u | ++s->s); hi = GET(0x100u | ++s->s); pc = (uint16_t)(lo | hi << 8);
+    } else if (op == 0x60u) {
+        GET(pc); GET(0x100u | s->s); lo = GET(0x100u | ++s->s); hi = GET(0x100u | ++s->s); pc = (uint16_t)(lo | hi << 8); GET(pc); pc++;
+    } else if (op == 0x4Cu) { lo = GET(pc++); hi = GET(pc); pc = (uint16_t)(lo | hi << 8);
+    } else if (op == 0x6Cu) {
+        lo = GET(pc++); hi = GET(pc); ad = (uint16_t)(lo | hi << 8); lo = GET(ad); hi = GET((ad & 0xFF00u) | ((ad + 1u) & 0xFFu)); pc = (uint16_t)(lo | hi << 8);
+    } else if ((form & 0x0Fu) == 8u || (form & 0x0Fu) == 0x0Au) {
+        GET(pc);
+        switch (op) {
+        case 0x08: PUT(0x100u | s->s--, p | B | U); break;
+        case 0x48: PUT(0x100u | s->s--, s->a); break;
+        case 0x28: GET(0x100u | s->s); p = (uint8_t)((GET(0x100u | ++s->s) & ~B) | U); break;
+        case 0x68: GET(0x100u | s->s); s->a = GET(0x100u | ++s->s); SETNZ(s->a); break;
+        case 0x18: p &= (uint8_t)~C; break;
+        case 0x38: p |= C; break;
+        case 0x58: c->err = CK_UNMODELLED; break;
+        case 0x78: p |= I; break;
+        case 0xB8: p &= (uint8_t)~V; break;
+        case 0xD8: p &= (uint8_t)~D; break;
+        case 0xF8: p |= D; break;
+        case 0x88: s->y--; SETNZ(s->y); break;
+        case 0xC8: s->y++; SETNZ(s->y); break;
+        case 0xCA: s->x--; SETNZ(s->x); break;
+        case 0xE8: s->x++; SETNZ(s->x); break;
+        case 0x98: s->a = s->y; SETNZ(s->a); break;
+        case 0xA8: s->y = s->a; SETNZ(s->y); break;
+        case 0x8A: s->a = s->x; SETNZ(s->a); break;
+        case 0xAA: s->x = s->a; SETNZ(s->x); break;
+        case 0xBA: s->x = s->s; SETNZ(s->x); break;
+        case 0x9A: s->s = s->x; break;
+        case 0x0A: SETC(s->a & 0x80u); s->a = (uint8_t)(s->a << 1); SETNZ(s->a); break;
+        case 0x2A: v = p & C; SETC(s->a & 0x80u); s->a = (uint8_t)(s->a << 1 | v); SETNZ(s->a); break;
+        case 0x4A: SETC(s->a & 1u); s->a >>= 1; SETNZ(s->a); break;
+        case 0x6A: v = p & C; SETC(s->a & 1u); s->a = (uint8_t)(s->a >> 1 | v << 7); SETNZ(s->a); break;
+        default: break; /* does nothing */
+        }
+    } else {
+        int imm = form == 0u || form == 2u || form == 9u || form == 0x0Bu;
+        int store = row == 4u && !imm, both = !imm && !store && row != 5u && kind >= 2u;
+        uint8_t ix = (row == 4u || row == 5u) && kind >= 2u ? s->y : s->x;
+        if (imm) v = GET(pc++);
+        else if (form == 1u || form == 3u) { lo = GET(pc++); GET(lo); lo = (uint8_t)(lo + s->x); hi = lo; lo = GET(hi); hi = GET((uint8_t)(hi + 1u)); ad = (uint16_t)(lo | hi << 8); }
+        else if (form >= 4u && form <= 7u) ad = GET(pc++);
+        else if (form >= 0x14u && form <= 0x17u) { ad = GET(pc++); GET(ad); ad = (uint8_t)(ad + ix); }
+        else {
+            uint16_t base;
+            uint8_t add = 0;
+            if (form == 0x11u || form == 0x13u) { v = GET(pc++); lo = GET(v); hi = GET((uint8_t)(v + 1u)); add = s->y; }
+            else { lo = GET(pc++); hi = GET(pc++); if (form >= 0x1Cu) add = ix; else if (form >= 0x10u) add = s->y; }
+            base = (uint16_t)(lo | hi << 8);
+            ad = (uint16_t)(base + add);
+            if (form >= 0x10u && (store || both || ((ad ^ base) & 0xFF00u))) GET((base & 0xFF00u) | (ad & 0xFFu));
+        }
+        if (store) PUT(ad, kind == 0u ? s->y : kind == 1u ? s->a : kind == 2u ? s->x : s->a & s->x);
+        else {
+            if (!imm) v = GET(ad);
+            if (both) {
+                uint8_t in = p & C;
+                PUT(ad, v);
+                switch (row) {
+                case 0: SETC(v & 0x80u); v = (uint8_t)(v << 1); break;
+                case 1: SETC(v & 0x80u); v = (uint8_t)(v << 1 | in); break;
+                case 2: SETC(v & 1u); v >>= 1; break;
+                case 3: SETC(v & 1u); v = (uint8_t)(v >> 1 | in << 7); break;
+                case 6: v--; break;
+                default: v++; break;
+                }
+                PUT(ad, v);
+                if (kind == 2u) SETNZ(v);
+            }
+            if (kind == 1u || (kind == 3u && !imm) || op == 0xEBu) {
+                uint8_t w = row == 7u ? (uint8_t)~v : v;
+                if (op == 0x89u) { }
+                else if (row == 0u) { s->a |= v; SETNZ(s->a); }
+                else if (row == 1u) { s->a &= v; SETNZ(s->a); }
+                else if (row == 2u) { s->a ^= v; SETNZ(s->a); }
+                else if (row == 5u) { s->a = v; if (kind == 3u) s->x = v; SETNZ(v); }
+                else if (row == 6u) { SETC(s->a >= v); SETNZ((uint8_t)(s->a - v)); }
+                else { unsigned sum = (unsigned)s->a + w + (p & C); p = (uint8_t)((p & ~V) | ((~(s->a ^ w) & (s->a ^ sum) & 0x80u) ? V : 0)); SETC(sum > 255u); s->a = (uint8_t)sum; SETNZ(s->a); }
+            } else if (kind == 3u) {
+                if (row <= 1u) { s->a &= v; SETNZ(s->a); SETC(s->a & 0x80u); }
+                else if (row == 2u) { s->a &= v; SETC(s->a & 1u); s->a >>= 1; SETNZ(s->a); }
+                else if (row == 3u) { s->a = (uint8_t)((s->a & v) >> 1 | (p & C) << 7); SETNZ(s->a); SETC(s->a & 0x40u); p = (uint8_t)((p & ~V) | (((s->a >> 6) ^ (s->a >> 5)) & 1u ? V : 0)); }
+                else { uint8_t q = s->a & s->x; SETC(q >= v); s->x = (uint8_t)(q - v); SETNZ(s->x); }
+            } else if (kind == 2u) { if (row == 5u) { s->x = v; SETNZ(v); }
+            } else if (row == 5u) { s->y = v; SETNZ(v); }
+            else if (op == 0x24u || op == 0x2Cu) p = (uint8_t)((p & ~(N | V | Z)) | (v & (N | V)) | (v & s->a ? 0 : Z));
+            else if (op == 0xC0u || op == 0xC4u || op == 0xCCu) { SETC(s->y >= v); SETNZ((uint8_t)(s->y - v)); }
+            else if (op == 0xE0u || op == 0xE4u || op == 0xECu) { SETC(s->x >= v); SETNZ((uint8_t)(s->x - v)); }
+        }
+    }
+#undef GET
+#undef PUT
+#undef SETNZ
+#undef SETC
+    s->p = p;
+    s->pc = pc;
+    s->cyc = t;
+    return early;
+}
+
 /* Runs until an NMI is to be taken (1), the vertical blank has begun without one (0), or an error. */
 static int run(Ctx *c) {
     const CkRom *rom = c->rom;
@@ -598,8 +754,8 @@ static int run(Ctx *c) {
     uint8_t *ram = s->ram;
     const uint8_t *high = rom->prg + high_at(rom, s), *low = rom->prg + low_at(rom, s);
     uint8_t a = s->a, x = s->x, y = s->y, sp = s->s, m, op, ng, zr, vf, cf, pid, io = 0, early;
-    uint16_t pc = s->pc, ad = 0, at, w_at[4];
-    uint8_t w_old[4], ramcode[3];
+    uint16_t pc = s->pc, ad = 0, at, w_at[4], opened = 0;
+    uint8_t w_old[4], ramcode[3], bus = 0;
     uint32_t nw;
     int taken = 0;
     uint64_t cyc = s->cyc, n = 0, ask = dmc_next(s), start, stop = quiet_until(c), w_cyc[4];
@@ -609,6 +765,21 @@ static int run(Ctx *c) {
         if (pc >= 0xC000u) code = high + (pc & 0x3FFFu);
         else if (pc >= 0x8000u) code = low + (pc & 0x3FFFu);
         else {
+            if (r->open_bus && pc >= 0x4020u) { /* rare, so it has a slow way of its own */
+                if (s->oam) { cyc += sprite_dma(s, cyc); s->oam = 0; }
+                if (pc != opened) bus = (uint8_t)(pc >> 8); /* whatever led here read this byte last */
+                SAVE;
+                at = pc;
+                early = (uint8_t)open_step(c, &bus);
+                a = s->a, x = s->x, y = s->y, sp = s->s, pc = opened = s->pc, cyc = s->cyc;
+                SETFLAGS(s->p);
+                low = rom->prg + low_at(rom, s), high = rom->prg + high_at(rom, s);
+                nw = 0, op = 0xEA, n++;
+                if (c->err) { r->err_pc = at; break; }
+                ask = dmc_next(s);
+                stop = quiet_until(c);
+                goto done;
+            }
             if (!(r->allow_ram_code && pc < 0x2000u)) { c->err = CK_PC_OPEN; r->err_pc = pc; break; }
             code = 0;
         }
@@ -740,6 +911,7 @@ static int run(Ctx *c) {
             ask = dmc_next(s);
             stop = quiet_until(c);
         }
+    done:
         if (cyc <= stop) continue;
         if (s->frame && !(s->seen & 2u)) { dots_to(s, 12u * (cyc - 1u) + 7u); plan(c); }
         for (uint32_t i = 0; i < nw; i++)
