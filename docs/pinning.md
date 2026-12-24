@@ -114,6 +114,7 @@ all reads and one all writes, and only the first position was right.
 | M2 rises, for a write to a register that follows the bus: `$2000`, `$2003`, `$2005`, `$2006` | 3 | the simulated chips in all four positions |
 | The CPU's byte is there, for the same registers | 4 | the same; in the position 4, 8, 12 a dot ends between the two and sees the byte that was on the bus before |
 | A write to `$2007` while the PPU renders (`read_at`) | 5 | the simulated chips: with 7, `INC $2007` leaves `v` a step away around dot 256; 6 was not tried |
+| The CPU reads a register of the cartridge that follows the PPU, such as the MMC5's `$5204` (`read_at`) | 5 | UNPINNED. The byte stays on the bus until M2 falls, at 10, so a change up to two dots later could still be seen; we know of no program or measurement that tells |
 | Greyscale from a write to `$2001`, in the picture (`byte_at`) | 5, or 6 if the byte before had bit 0 clear | `nmi_sync/demo_ntsc.nes`: its line begins at 80 and 81 in all four positions with 5 only |
 | M2 falls, for what waits for it: `$2001`'s other bits, `$2004`, `$2007` (`SEND_DELAY`) | 10 | AccuracyCoin in all four positions: neither 9 nor 11 passes |
 | The second write to `$2006` ends, for the copy of `t` to `v` (`COPY_DELAY`) | 11 | `split_scroll_test_v2` with its author's counts from 90 resets of a console; AccuracyCoin passes with 10 and with 11 |
@@ -161,6 +162,13 @@ in all 18 programs with random writes to `$2006`. `tests/test_clock_edges.py` an
 seven rows and three pictures changed, all in that position. The same 23 ns would also move `$2001`, which
 AccuracyCoin and blargg's `10-even_odd_timing` rule out. So on the chip `$2001`'s write still makes that dot
 and `$2006`'s doesn't. Why is not known; a longer way through the gates would do it.
+
+What `v` gets when the copy falls into the dot that steps it agrees with a console too. The author's
+`split_scroll_delay` moves its write by a random number of cycles, and they
+[listed](https://forums.nesdev.org/viewtopic.php?p=230336#p230336), from a video of a Famicom AV, where the
+picture went for each of 22 values. Of 4,000 pictures on ratnes, 1,000 from each position, 113 showed the
+fault. All of them went where the list says: `$0120` to `$01E0` and `$0300` to `$0380` to `$0100`, `$0200` to
+`$02E0` to `$0000`. `$0100` never fails, there as here. `$03A0` had no fault in this sample.
 
 ### What changed in each position
 
