@@ -2,12 +2,13 @@
 -- evaluated, and the next line writes over them (`worn` puts others in their place). So the state after a
 -- line doesn't depend on them, but for two things in which the old sprites still have a hand: the flag of
 -- sprite 0's hit and the sprites' last pixel (`line_forgets`). One line later the pixel is gone too
--- (`two_lines_forget`). Nor does a line change anything else but its place (`line_keeps`).
+-- (`two_lines_forget`). Nor does a line change anything else but its place (`line_keeps`) and the overflow
+-- flag (`next_overflow`), which stays up like that of the hit.
 -- References:
 -- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
 -- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.cart.specs.Cart use cart_ppu_read_val
 from Rattle.cart.types use Cart
 from Rattle.ppu.specs.Background use nt_addr, pt_addr
@@ -16,7 +17,7 @@ from Rattle.ppu.specs.Columns use take_column, tile_window
 from Rattle.ppu.specs.Counters use flags_same, next_fresh, resets_are
 from Rattle.ppu.specs.Ends use asked_at, restarted, take_names
 from Rattle.ppu.specs.Evaluation use
-    Found, evaluated, evaluated_by, found_on, look_at, look_at_all, on_line
+    Found, evaluated, evaluated_by, found_on, look_at, look_at_all, on_line, one_more, overflows, room_for
 from Rattle.ppu.specs.Front use sized_after
 from Rattle.ppu.specs.Lines use peeked
 from Rattle.ppu.specs.Loads use color_in, last_pixels, last_pixels_closed, take_sprite
@@ -25,7 +26,7 @@ from Rattle.ppu.specs.Pipeline use
     struck_after
 from Rattle.ppu.specs.Plain use column_read, plain_columns, plain_sprites, plain_window, sprite_read
 from Rattle.ppu.specs.Scroll use down_small, line_v, turn_small
-from Rattle.ppu.specs.Sprites use spr_show_secondary
+from Rattle.ppu.specs.Sprites use spr_in_range, spr_primary_byte, spr_show_secondary
 from Rattle.ppu.specs.Tiles use
     AfterColumns, Inside, Row, Wide, holds_wide, line_columns, line_wide, real_row, right_of, right_small,
     row_tile, run_holds, with_columns
@@ -33,7 +34,7 @@ from Rattle.ppu.specs.Timing use increment_y_v
 from Rattle.ppu.specs.Units use Window, chip, horizontal_v, not_reloaded, raise, reloaded_v, settled_is_chip, shots_of
 from Rattle.ppu.specs.Whole use Loaded, Ready, drawn_line, drawn_next, line_done, loads_at, next_ready, plain_rest
 from Rattle.ppu.types use Ppu, Video
-from RattleGenerated.Prelude use Bool, List, bit_and, cond, eqb, false, leb, refl, true
+from RattleGenerated.Prelude use Bool, List, bit_and, cond, eqb, false, leb, refl, true, ◌||◌
 from native.Bool use leb-eq-false_iff, leb-eq-true_iff
 from native.List use
     ext_get_or, get_or, get_or-set-ne, get_or-set_same, length, length-set, replicate, set
@@ -43,12 +44,14 @@ from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 -- ---- What a line writes over ----
 
 -- `p` with the registers that a line writes over as they are in `s`: the fetches', the evaluation's, the
--- eight sprites' and those on the pixels' way. The flag of sprite 0's hit is among them.
+-- eight sprites' and those on the pixels' way. The flags of sprite 0's hit and of the overflow are among
+-- them, though a line can only raise these.
 abbrev pub worn : Ppu → Ppu → Ppu
 worn p s = record p {
   addr_latch = s.addr_latch;
   bus_data = s.bus_data;
   sprite0_hit = s.sprite0_hit;
+  sprite_overflow = s.sprite_overflow;
   bg = record s.bg { early = p.bg.early; was_on = p.bg.was_on; next_access = p.bg.next_access };
   spr = record p.spr {
     secondary_oam = s.spr.secondary_oam;
@@ -149,6 +152,35 @@ pub found_by :
   (p q : Ppu) → p.oam ≡ q.oam → p.scanline ≡ q.scanline → p.ctrl_out ≡ q.ctrl_out → found_on p ≡ found_on q
 found_by p q = look-by 64 0 p q (0, replicate 32 255)
 
+more-by :
+  (k n j : ℕ) (p q : Ppu) → p.oam ≡ q.oam → p.scanline ≡ q.scanline → p.ctrl_out ≡ q.ctrl_out →
+  one_more k n j p ≡ one_more k n j q
+unfolding one_more
+more-by zero _ _ _ _ _ _ _ = refl
+more-by (suc k) n j p q h1 h2 h3 =
+  let rest = more-by k (n + 1) ((j + 1) % 4) p q h1 h2 h3 in
+  λ i. spr_in_range (h2 i) (spr_primary_byte (record q { oam = h1 i }) (4 * n + j)) (h3 i) || rest i
+
+flag-by :
+  (k n m : ℕ) (p q : Ppu) → p.oam ≡ q.oam → p.scanline ≡ q.scanline → p.ctrl_out ≡ q.ctrl_out →
+  overflows k n m p ≡ overflows k n m q
+unfolding overflows
+flag-by zero _ _ _ _ _ _ _ = refl
+flag-by (suc k) n m p q h1 h2 h3 =
+  let more = more-by k (n + 1) 0 p q h1 h2 h3 in
+  let one = flag-by k (n + 1) (m + 1) p q h1 h2 h3 in
+  let none = flag-by k (n + 1) m p q h1 h2 h3 in
+  λ i.
+    let x = record q { oam = h1 i; scanline = h2 i; ctrl_out = h3 i } in
+    cond (on_line x n) (cond (eqb m 7) (more i) (one i)) (none i)
+
+-- So does whether it takes a ninth sprite.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+pub overflow_by :
+  (p q : Ppu) → p.oam ≡ q.oam → p.scanline ≡ q.scanline → p.ctrl_out ≡ q.ctrl_out →
+  overflows 64 0 0 p ≡ overflows 64 0 0 q
+overflow_by p q = flag-by 64 0 0 p q
+
 row-same : (i : ℕ) (p s : Ppu) (c : Cart) → row_tile (worn p s) c (suc (suc i)) ≡ row_tile p c (suc (suc i))
 unfolding row_tile
 row-same _ _ _ _ = refl
@@ -223,27 +255,30 @@ shown-is p c vid h =
 
 half-same :
   (p s : Ppu) (c : Cart) (vid vid1 : Video) →
-  Row p c → Wide s → length p.pixel.out ≡ 2 → length s.pixel.out ≡ 2 →
+  Row p c → Wide s → length p.pixel.out ≡ 2 → length s.pixel.out ≡ 2 → s.sprite_overflow ≡ p.sprite_overflow →
   let y = (shown p c vid).0 in
   let z = (shown (worn p s) c vid1).0 in
   z ≡ old-sprites y z
 unfolding kept_at
-half-same p s c vid vid1 h hw hp hs =
+half-same p s c vid vid1 h hw hp hs hf =
   let q = worn p s in
   let x = turned p c vid in
   let z = turned q c vid1 in
   let w = (painted (plain_window q c) 256 1 q vid1).0 in
-  let made : Found → Window → List ℕ → Ppu = λ found k l.
-    let r = ended (chip q 257 (evaluated_by found q) (plain_columns 32 0 p c) w) in
+  let made : Found → Bool → Bool → Window → List ℕ → Ppu = λ found more flag k l.
+    let e = evaluated_by (room_for found.0) found.1 more (record q { sprite_overflow = flag }) in
+    let r = ended (chip q 257 e (plain_columns 32 0 p c) w) in
     record r { pixel = record r.pixel { tile_lo = k.0; tile_hi = k.1; attr_lo = k.2; attr_hi = k.3; out = l } } in
   let outs : pair z.pixel.out 0 0 ≡ pair x.pixel.out 0 0 =
     pair_twice s.pixel.out _ _ 0 0
     ∙ pair-same s.pixel.out p.pixel.out 0 0 hs hp
     ∙ sym (pair_twice p.pixel.out _ _ 0 0) in
   let found = found_by q p refl refl refl in
+  let more = overflow_by q p refl refl refl in
   let window = window-same p s c h hw in
   let parts : ended z ≡ old-sprites (ended x) (ended z) =
-    ap ended (columns-same p s c h hw q (evaluated q) w) ∙ (λ i. made (found i) (window i) (outs i)) in
+    ap ended (columns-same p s c h hw q (evaluated q) w)
+    ∙ (λ i. made (found i) (more i) (hf i) (window i) (outs i)) in
   let from_y = shown-is p c vid hp in
   let from_z = shown-is q c vid1 hs in
   from_z ∙ parts ∙ (λ i. old-sprites (sym from_y i) (sym from_z i))
@@ -436,10 +471,12 @@ loads-forget y z c hy hz same =
   ap (λ x. loaded c x (plain_columns 2 40 x c)) (all-loads y z c hy hz same)
   ∙ ap (loaded c (flags-on s z)) (columns-pass 2 40 s z c)
 
--- Registers that a line can start with in place of those of `p`: they have the sizes that they need.
+-- Registers that a line can start with in place of those of `p`: they have the sizes that they need, and
+-- say the same of the overflow.
 abbrev pub Spare : Ppu → Ppu → Type 0
 Spare p s =
   Wide s × EightSlots s × SameFlags p s × (length s.pixel.out ≡ 2) × (length s.spr.secondary_oam ≡ 32)
+  × (s.sprite_overflow ≡ p.sprite_overflow)
 
 -- The state after a line doesn't depend on the registers that the line has written over, but for these two
 -- things. The screen before the line is of no matter.
@@ -466,7 +503,7 @@ line_forgets p s c vid vid1 h slots two spare =
     ∙ ap (λ (r : Ppu). set r.spr.is_zero 0 b) (sym from_y) in
   let on : length x.0.spr.active ≡ 8 = ap (λ (r : Ppu). length r.spr.active) (loads-only 8 0 y c) ∙ slots_y.2 in
   line-is q c vid1
-  ∙ ap (λ r. line_done p.scanline (loads_at false r c)) (half-same p s c vid vid1 h spare.0 two spare.3)
+  ∙ ap (λ r. line_done p.scanline (loads_at false r c)) (half-same p s c vid vid1 h spare.0 two spare.3 spare.5)
   ∙ ap (line_done p.scanline) (loads-forget y z c slots_y slots_z same)
   ∙ done-same p.scanline x.0 x.1 z x.2 on slots_z.2
   ∙ ap (λ r. with_left r left) (sym (line-is p c vid))
@@ -676,22 +713,29 @@ line_keeps p c vid h =
   let z = whole (sprites-of (ended (turned p c vid)) s) in
   let e : q ≡ z =
     next-is p c vid ∙ ap whole (loads-only 8 0 y c) ∙ ap (λ x. whole (sprites-of x s)) from_y in
-  let over = loads-overflow 8 0 y c (ap (λ (x : Ppu). x.sprite_overflow_pending) from_y) in
-  let flag : z.sprite_overflow ≡ p.sprite_overflow =
-    ap (λ b. cond b true s.sprite_overflow) over.1
-    ∙ over.0
-    ∙ ap (λ (x : Ppu). x.sprite_overflow) from_y
-    ∙ ap (λ b. cond b true p.sprite_overflow) h.4 in
   let start : z.oam_addr ≡ 0 =
     ap (λ (x : Ppu). x.oam_addr) (sym e) ∙ (next_ready p c vid two).0.3 in
   let place : z.v ≡ line_v p.t p.v = ap (λ (x : Ppu). x.v) (sym e) ∙ next-v p c vid two h.1 in
   let same : z ≡ worn (line_on (rested p)) z =
-    λ i. record (worn (line_on (rested p)) z) {
-      sprite_overflow = flag i;
-      oam_addr = start i;
-      v = place i;
-    } in
+    λ i. record (worn (line_on (rested p)) z) { oam_addr = start i; v = place i } in
   e ∙ same ∙ (λ i. worn (line_on (sym (is-rested p c h) i)) (sym e i))
+
+-- A line raises the overflow flag if it takes a ninth sprite.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+pub next_overflow :
+  (p : Ppu) (c : Cart) (vid : Video) → Going p c →
+  (drawn_next p c vid).0.sprite_overflow ≡ cond (overflows 64 0 0 p) true p.sprite_overflow
+next_overflow p c vid h =
+  let y = (shown p c vid).0 in
+  let s = at-321 p c vid in
+  let more = overflows 64 0 0 p in
+  let from_y = shown-is p c vid h.0.7 in
+  let over = loads-overflow 8 0 y c (ap (λ (x : Ppu). x.sprite_overflow_pending) from_y) in
+  ap (λ (x : Ppu). x.sprite_overflow) (next-is p c vid)
+  ∙ ap (λ b. cond b true s.sprite_overflow) over.1
+  ∙ over.0
+  ∙ ap (λ (x : Ppu). x.sprite_overflow) from_y
+  ∙ ap (λ b. cond more true (cond b true p.sprite_overflow)) h.4
 
 -- ---- Two lines ----
 
@@ -711,14 +755,14 @@ pub line_itself :
   length p.spr.secondary_oam ≡ 32 →
   (drawn_line p c vid).0 ≡ with_left (drawn_line p c vid).0 (sprites_left p c)
 line_itself p c vid h slots two all =
-  line_forgets p p c vid vid h slots two (h.1, slots, (λ _. refl), two, all)
+  line_forgets p p c vid vid h slots two (h.1, slots, (λ _. refl), two, all, refl)
 
 pub next_itself :
   (p : Ppu) (c : Cart) (vid : Video) → Row p c → EightSlots p → length p.pixel.out ≡ 2 →
   length p.spr.secondary_oam ≡ 32 →
   (drawn_next p c vid).0 ≡ with_left (drawn_next p c vid).0 (sprites_left p c)
 next_itself p c vid h slots two all =
-  next_forgets p p c vid vid h slots two (h.1, slots, (λ _. refl), two, all)
+  next_forgets p p c vid vid h slots two (h.1, slots, (λ _. refl), two, all, refl)
 
 pixel-forgets :
   (p : Ppu) (c : Cart) (k : ℕ) (vid vid1 : Video) → Row p c → EightSlots p → length p.pixel.out ≡ 2 →
@@ -730,7 +774,7 @@ pixel-forgets p c k vid vid1 h slots two all =
   let windows : plain_window s c ≡ plain_window p c =
     λ i x. tile_window (columns-pass (x / 8) 0 p s c i) (x % 8) in
   let front = front_after 255 p in
-  line_forgets p s c vid vid1 h slots two (h.1, slots, (λ _. refl), two, all)
+  line_forgets p s c vid vid1 h slots two (h.1, slots, (λ _. refl), two, all, refl)
   ∙ ap (λ w. with_left r (struck_after w 1 s 256, front)) windows
   ∙ ap (λ b. with_left r (b, front)) (hit-forgets (plain_window p c) p k 256)
   ∙ sym (line_itself p c vid h slots two all)
