@@ -1,0 +1,91 @@
+//! The program of the Famicom Disk System, cycle by cycle.
+//!
+//! The adapter's watchdog counts the cycles that leave its RAM alone, which a
+//! block of instructions doesn't tell (`cart::disk_many`). So the processor
+//! runs one cycle at a time here, with nothing beside it but the memories and
+//! the watchdog. The rest follows after, as it does after a block.
+#![dialect(Rust)]
+
+use cart::{Board, Cart};
+use cart::disk_many;
+use cpu::{Cpu, Lines, Pins};
+use cpu::block::Ran;
+use nes::clock;
+use nes::{Input, Nes};
+use crate::lag;
+
+/// How far a run may go, and what the picture chip's status register reads as
+/// before cycle `until` of it.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub cycles: u32,
+    pub status: u8,
+    pub until: u32,
+}
+
+/// Runs the processor until an access that isn't plain or an interrupt of the
+/// watchdog, and what the adapter does meanwhile, but for its sound. `behind`
+/// is how far the console's sound chip is behind.
+pub fn run(nes: &mut Nes, limits: Limits, behind: u32, input: Input) -> Ran {
+    let lines = Lines { irq: nes.cart.irq() || nes.apu.irq(), nmi: nes.ppu.nmi(), rdy: true, reset: false };
+    let mut data: u8 = 0;
+    let ran = program(&mut nes.cpu, &mut nes.ram, &mut nes.cart, limits, lines, &mut data);
+    if ran.cycles == 0 {
+        return ran;
+    }
+    nes.bus = data;
+    nes.internal_bus = data;
+    nes.dma.record_bus(ran.last, ran.wrote);
+    lag::time(nes, ran.cycles, behind, input);
+    disk_many::beside(&mut nes.cart, ran.cycles);
+    ran
+}
+
+fn program(cpu: &mut Cpu, ram: &mut [u8; 2048], cart: &mut Cart, limits: Limits, lines: Lines, data: &mut u8) -> Ran {
+    let mut ran = Ran { cycles: 0, last: 0, wrote: false, polled: 0 };
+    let start = cart.rom.prg.len().wrapping_sub(0x2000);
+    let b = match &mut cart.board {
+        Board::Fds(b) => b,
+        _ => return ran,
+    };
+    while ran.cycles < limits.cycles {
+        let pins = cpu.pins();
+        let at = pins.addr as usize;
+        let mut used = false;
+        if at < 0x2000 {
+            *data = access(&mut ram[at & 0x7FF], pins);
+        } else if at >= 0x6000 && at < 0xE000 {
+            *data = access(&mut cart.prg_ram[at - 0x6000], pins);
+            used = true;
+        } else if at >= 0xE000 && !pins.write {
+            *data = cart.rom.prg[start + (at & 0x1FFF)];
+        } else if polls(&ran, limits, pins) {
+            *data = limits.status;
+            ran.polled = ran.cycles + 1;
+        } else {
+            return ran;
+        }
+        ran.cycles += 1;
+        ran.last = pins.addr;
+        ran.wrote = pins.write;
+        cpu.clock(*data, lines);
+        if disk_many::watch(b, used) {
+            return ran;
+        }
+    }
+    ran
+}
+
+#[inline(always)]
+fn access(byte: &mut u8, pins: Pins) -> u8 {
+    if pins.write {
+        *byte = pins.data;
+    }
+    *byte
+}
+
+/// Whether the access reads the picture chip's status register and nothing
+/// else can come of it. Two reads in a row are left to others.
+fn polls(ran: &Ran, limits: Limits, pins: Pins) -> bool {
+    !pins.write && pins.addr & 0xE007 == 0x2002 && ran.cycles < limits.until && ran.polled != ran.cycles
+}
