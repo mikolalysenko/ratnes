@@ -282,7 +282,8 @@ asks for it. A program without such a rule stands there with the reason.
 | `nestests/` | Test of the MMC5's multiplier | MIT |
 | `MesenTests/` | Copies, kept in MesenCE's recordings, of tests from forums.nesdev.org: `test_apu_2`, `dma_sync_test`, `31_test`, the submapper tests, `vrctest`, `vrc6test` | `serom` is CC0; the others have none, their authors posted them for people to run |
 | `INC2007Alignment/` | 100thCoin's test of the extra writes of `INC $2007` | None; its readme is for people who run it on their consoles |
-| `nesdev-forum/` | Straight from the posts: `mmc1atest` (zlib), `mmc5ramsize`, `mmc3irqtest`, `n163_soundram`, `n163wraptest`, `apu_phase_reset`, `dma_sync_test`, `oamtest3`, `bxrom_512k_test`, `ppu_2000_glitch` and its variants for `$2100`, `$2005` and `$2406`, `catcmono`, `emph2_sparkle_test`, `split_scroll_test`, `split_scroll_test_v2` | None, except where named; the authors posted them for people to run |
+| `2nd2006/` | fred's test of the second write to `$2006`, `2nd2006_next_level` | None; put up for people to run |
+| `nesdev-forum/` | Straight from the posts: `mmc1atest` (zlib), `mmc5ramsize`, `mmc3irqtest`, `n163_soundram`, `n163wraptest`, `apu_phase_reset`, `dma_sync_test`, `oamtest3`, `bxrom_512k_test`, `ppu_2000_glitch` and its variants for `$2100`, `$2005` and `$2406`, `catcmono`, `emph2_sparkle_test`, `256inc`, `split_scroll_test`, `split_scroll_test_v2` | None, except where named; the authors posted them for people to run |
 
 If the forum does not answer, the script says so and goes on, and the tests of those files are skipped. A file
 with other contents than expected is an error, as everywhere. Of MesenCE's recordings only the ROM is
@@ -310,6 +311,16 @@ positions and at 3F,38 in the fourth, as its author counted on a console
 ([pinning.md](pinning.md#2006-misses-a-dot-that-2001-still-makes)).
 `split_scroll_delay` hits the dot in which the PPU steps the address itself, and six pictures must go wrong the
 way they did on a console.
+
+`256inc` and `2nd2006_next_level` write to `$2006` around dot 256 too. Here a console's pictures are the expected
+values: Eugene.S recorded [both](https://forums.nesdev.org/viewtopic.php?p=230085#p230085)
+[programs](https://forums.nesdev.org/viewtopic.php?p=230105#p230105) on a Famicom AV, frame by frame. ratnes shows
+the same ten pictures in the same order, and the same two at each of the nine offsets, when the PPU starts one or
+two dots later (`--power-on-dot-offset 1`). With offset 0 the writes fall a dot elsewhere: a start that the
+recording doesn't show. In position 3 of the clocks `2nd2006_next_level` stays black. It waits for the vertical
+blank flag without an NMI in two frames in a row, a dot apart, and there only one dot has that, as in the first
+of the power-on states that blargg [measured](https://forums.nesdev.org/viewtopic.php?p=58523#p58523), whose NMI
+comes a dot sooner. No recording from a console in that state is known.
 
 [Fiskbit reset a console in batches of 30](https://forums.nesdev.org/viewtopic.php?p=231283#p231283) and
 counted the fault in 25 of 90 resets for `$2005`, 20 of 90 for `$2100`, 25 of 90 for `$2406` and 47 of 90 for

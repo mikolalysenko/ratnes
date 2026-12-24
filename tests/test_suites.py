@@ -54,11 +54,11 @@ def pad(buttons):
     return "".join(c if c in buttons else "." for c in "RLDUTSBA")
 
 
-def pad_movie(rom, frames, presses=(), resets=(), events=(), alignment=0):
+def pad_movie(rom, frames, presses=(), resets=(), events=(), alignment=0, dot_offset=0):
     """`.rnm` text for controller 1, with the letters of docs/movie-format.md (`T` is Start, `S` is
     Select). `presses` is (frame, buttons), each held for four frames. `events` is (cycle, buttons) for
     changes within a frame; a movie has either those or the frames. `alignment` is the position of the
-    PPU's clock against the CPU's."""
+    PPU's clock against the CPU's, `dot_offset` a start of the PPU some dots later."""
     pads = [pad("")] * frames
     for frame, buttons in presses:
         for n in range(frame, min(frames, frame + 4)):
@@ -66,7 +66,7 @@ def pad_movie(rom, frames, presses=(), resets=(), events=(), alignment=0):
     with open(rom, "rb") as source:
         sha = hashlib.sha256(source.read()).hexdigest()
     lines = ["rnm 1", "rom-sha256 " + sha, "region ntsc", "power-on.ram fill:00", "power-on.alignment %d" % alignment,
-             "port0 gamepad", "port1 gamepad", "port2 none"]
+             "power-on.dot-offset %d" % dot_offset, "port0 gamepad", "port1 gamepad", "port2 none"]
     if events:
         lines += ["e %d . %s ........" % (cycle, pad(buttons)) for cycle, buttons in events]
     else:
@@ -471,6 +471,53 @@ def split_rows(rom, line, cycle, alignment):
             for rows in pictures]
 
 
+def triangles(rom, frames, left, count, **moves):
+    """How wide the lit part of a tile is in each row of a line of equal triangles."""
+    rows = show(rom, frames, **moves).rows
+    back = tuple(rows[120][0])
+    lit = [sum(tuple(p) != back for p in row[left:left + 8 * count]) // count for row in rows[:14]]
+    return "".join(map(str, lit)).rstrip("0")
+
+
+def check_256inc(rom):
+    """The second write to $2006 comes around dot 256 of a line, in ten places by turns. A recording of a Famicom AV,
+    https://forums.nesdev.org/viewtopic.php?p=230085#p230085, repeats every ten frames: once the triangles begin
+    again (the write met the step of `v`), three frames later no row is doubled (the write came after it), and in the
+    other eight a row is (it came before). Where the ten places lie depends on the start, which the recording
+    doesn't tell; a PPU that starts a dot later gives the console's order."""
+    problems = []
+    for alignment in range(4):
+        seen = [triangles(rom, 90 + n, 0, 32, alignment=alignment, dot_offset=1) for n in range(10)]
+        at = seen.index("1212345678") if "1212345678" in seen else 0
+        if seen[at:] + seen[:at] != ["1212345678"] + 2 * ["122345678"] + ["12345678"] + 6 * ["122345678"]:
+            problems.append("position %d: %s" % (alignment, " ".join(seen)))
+    return problems
+
+
+def check_second_2006(rom):
+    """As 256inc, but the write alternates between two places, and each press of Right moves both by a dot. The
+    recording, https://forums.nesdev.org/viewtopic.php?p=230105#p230105, has these two pictures at each offset, with
+    the start as in `check_256inc`. The header asks for a bank that the file doesn't have, as the thread says. The
+    program first waits until it has seen the flag without an NMI in two frames in a row. In position 3 of the clocks
+    only one dot does that, so it waits for ever, and only the others are looked at."""
+    want = ("1245678", "1235678", "1234678", "1245678", "1232345678 1235678", "12345678 1234678",
+            "1212345678 12345678", "12345678", "12345678")
+    problems = []
+    with tempfile.TemporaryDirectory() as folder:
+        mended = os.path.join(folder, "a.nes")
+        with open(rom, "rb") as source, open(mended, "wb") as out:
+            image = source.read()
+            out.write(image[:4] + b"\x01" + image[5:])
+        for alignment in range(3):
+            for offset, both in enumerate(want):
+                presses = [(100 + 8 * n, "R") for n in range(offset)]
+                seen = {triangles(mended, 180 + n, 96, 8, presses=presses, alignment=alignment, dot_offset=1)
+                        for n in range(2)}
+                if " ".join(sorted(seen)) != both:
+                    problems.append("position %d, offset %d: %s" % (alignment, offset, " ".join(sorted(seen))))
+    return problems
+
+
 def check_split_scroll_delay(rom):
     """Writes $2006 at the end of a line after a random number of cycles, and moves the split by a row of tiles
     every four frames. If the copy meets the PPU's own step of `v` in dot 256, both get the bits that are set
@@ -621,6 +668,8 @@ CHECKS = {
     FORUM + "ppu_2100_glitch/ppu_2100_glitch.nes": check_scroll_race,
     FORUM + "ppu_2406_glitch/ppu_2406_glitch.nes": check_scroll_race,
     FORUM + "oamtest3/oam3.nes": check_oam3,
+    "2nd2006/roms/2nd2006_next_level.nes": check_second_2006,
+    FORUM + "2nd2006-256/256inc.nes": check_256inc,
     FORUM + "split_scroll_test/split_scroll_test/split_scroll_delay.nes": check_split_scroll_delay,
     FORUM + "split_scroll_test_v2/split_scroll_test_v2/split_scroll_test_v2.nes": check_split_scroll,
 }
@@ -662,7 +711,7 @@ class Forms(unittest.TestCase):
         for name in ("suites.txt", "suites_audio.txt"):
             judged, unjudged = load_expected(os.path.join(ROOT, "tests", "expected", name))
             listed |= set(judged) | set(unjudged)
-        for top in ("Famicom-Tests", "INC2007Alignment", "MesenTests", "nes-audio-tests", "nesdev-forum", "nestests"):
+        for top in ("2nd2006", "Famicom-Tests", "INC2007Alignment", "MesenTests", "nes-audio-tests", "nesdev-forum", "nestests"):
             for folder, _, files in os.walk(os.path.join(ROMS, top)):
                 for name in files:
                     rel = os.path.relpath(os.path.join(folder, name), ROMS).replace(os.sep, "/")
