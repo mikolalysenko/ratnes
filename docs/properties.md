@@ -71,7 +71,7 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 102 | 0 |
 | `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 186 | 0 |
 | `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 121 | 0 |
-| `crates/quick` | `run_frame` by whole blocks of instructions: for every console state, cartridge and input | 22 | 0 |
+| `crates/quick` | `run_frame` by whole blocks of instructions: for every console state, cartridge and input | 39 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 31 | 0 |
 | `crates/exact` | Exact breadth-first search, prefix replay, and its edge-replaying certificate checker | 87 | 0 |
 | `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge (`R1Console`, `R1Boundary`), RLFT v1/v2/v3 certificate checkers, and `--joint` contract-book verifier | 1003 | 0 |
@@ -101,11 +101,12 @@ processor runs whole instructions there while the picture chip and the sound chi
 they catch up when somebody looks. What it ensures is the postcondition of `Nes::run_frame`,
 `specs.nes_run_frame_post`, for every console, cartridge and input: the same number of cycles of the
 same `Nes::cycle`, and so the same console, picture and sound at the end of the frame. The checker
-proves it, with no axiom. Blocks run on NROM, UxROM, CNROM, AxROM, BNROM, NINA-001, GxROM, Color
-Dreams, CPROM and Camerica. On every other board it calls `Nes::cycle` for each cycle, and on these
-ten too where a block can't start: for an access to a chip's registers, during DMA, right before an
-interrupt line may move or a vertical blank begins, while reset is held, and whenever the sound is
-wanted. [semantics-nes.md](semantics-nes.md#frames-by-blocks-cratesquick) says how it is proved.
+proves it, with no axiom. Blocks run on NROM, MMC1, UxROM, CNROM, MMC3, AxROM, MMC2, MMC4, BNROM,
+NINA-001, GxROM, Color Dreams, CPROM and Camerica. On every other board it calls `Nes::cycle` for each
+cycle, and on these too where a block can't start: for an access to a chip's registers, during DMA,
+right before an interrupt line may move or a vertical blank begins, while reset is held, and whenever
+the sound is wanted. [semantics-nes.md](semantics-nes.md#frames-by-blocks-cratesquick) says how it is
+proved.
 
 The first theorem stated against a specification
 ([`crates/apu/proofs/Observability.antt`](../crates/apu/proofs/Observability.antt)): what the

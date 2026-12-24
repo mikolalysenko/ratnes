@@ -1,0 +1,663 @@
+-- Boards on which the program and the picture chip keep out of each other's way.
+--
+-- A cartridge has two sides: the program reads and writes on one bus, the picture chip on the other.
+-- On the boards of `two_sided` the picture chip can't tell what the program does at $6000-$7FFF
+-- (`worked`), and nothing that it does itself changes what the program finds (`Kept`), but for the
+-- interrupt line. So the processor can go ahead while the picture chip is behind
+-- (`crates/nes/specs/Picture.antt`), for as long as the line can't move (`Hush`).
+--
+-- The clock is taken apart as in `ManyParts.antt`: `own_clock` has nothing to do with the picture chip,
+-- and `cart_beside` waits for it.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/MMC1
+-- - https://www.nesdev.org/wiki/MMC2
+-- - https://www.nesdev.org/wiki/MMC3
+-- - https://www.nesdev.org/wiki/Category:Discrete_logic_mappers
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Addressing use bank_offset, write_chr
+from Rattle.cart.specs.Boards use
+    mmc1_ppu_write_chr, mmc3_clock_irq, mmc3_cpu_clock, mmc3_is_mcacc, mmc3_ppu_addr,
+    mmc3_watch_pulse, mmc3_watch_rise
+from Rattle.cart.specs.Cart use
+    cart_cpu_clock, cart_cpu_read_ack, cart_irq, cart_ppu_addr, cart_ppu_read_state,
+    cart_ppu_read_val, cart_ppu_write_cart, cart_ppu_write_chr, cart_ppu_write_ciram,
+    cart_snoop_vram
+from Rattle.cart.specs.Iterate use either, if_false, if_true, iterate_one
+from Rattle.cart.specs.Many use cart_clocks_none, cart_clocks_step
+from Rattle.cart.specs.ManyCounters use mmc1_clocks_eq, mmc3_clocks, mmc3_clocks_is
+from Rattle.cart.specs.ManyParts use
+    cart_apart, cart_beside, cart_clocks_parts, cart_in_parts, cart_sounded
+from Rattle.cart.types use
+    Board, Cart, Mirroring, board-mmc1-Mmc1 as Mmc1, board-mmc3-Mmc3 as Mmc3
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, length, ltb, min, not, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌,
+    ◌||◌
+from native.List use length-set, set
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- The boards that this is about.
+abbrev pub two_sided : Board → Bool
+two_sided board =
+    elim board [
+        Board.Nrom ↦ true
+        | Board.Mmc1 _ ↦ true
+        | Board.Uxrom _ ↦ true
+        | Board.Cnrom _ ↦ true
+        | Board.Mmc3 _ ↦ true
+        | Board.Axrom _ ↦ true
+        | Board.Bnrom _ ↦ true
+        | Board.Nina001 _ ↦ true
+        | Board.Gxrom _ ↦ true
+        | Board.ColorDreams _ ↦ true
+        | Board.Cprom _ ↦ true
+        | Board.Camerica _ ↦ true
+        | Board.Mmc24 _ ↦ true
+        | Board.Action53 _ ↦ true
+        | Board.Irem78 _ ↦ true
+        | Board.Unrom180 _ ↦ true
+        | Board.Menu _ ↦ true
+        | Board.Outer _ ↦ true
+        | _ ↦ false
+    ]
+
+-- ============================================================================
+-- What the program finds
+-- ============================================================================
+
+-- An MMC3 without its counter and what it knows of the picture chip's bus.
+abbrev mmc3_unheard : Mmc3 → Mmc3
+mmc3_unheard b = record b {
+    irq_counter = 0;
+    irq_reload = false;
+    irq_reload_held = false;
+    irq_pending = false;
+    a12_last = false;
+    a12_low_cycles = 0;
+}
+
+-- A board without what it heard on the picture chip's bus.
+abbrev pub unheard : Board → Board
+unheard board =
+    elim board [
+        Board.Mmc1 b ↦ Board.Mmc1 (record b { ppu_a12 = false })
+        | Board.Mmc3 b ↦ Board.Mmc3 (mmc3_unheard b)
+        | Board.Mmc24 b ↦ Board.Mmc24 (record b { latch0_fe = false; latch1_fe = false })
+        | other ↦ other
+    ]
+
+-- What doesn't look at that is the same on boards that differ in nothing else.
+pub seen_through : {X : Type 0} (f : Board → X) → ((b : Board) → f (unheard b) ≡ f b)
+    → (x y : Board) → unheard x ≡ unheard y → f x ≡ f y
+seen_through f blind x y h = sym (blind x) ∙ ap f h ∙ blind y
+
+-- An MMC1 ignores a write that comes right after another, and remembers for so many cycles that there
+-- was one. https://www.nesdev.org/wiki/MMC1#Consecutive-cycle_writes
+abbrev pub cooldown : Board → ℕ
+cooldown board = elim board [ Board.Mmc1 b ↦ b.write_cooldown | _ ↦ 0 ]
+
+abbrev pub cooling : (cycles : ℕ) → Board → Board
+cooling cycles board =
+    elim board [
+        Board.Mmc1 b ↦ Board.Mmc1 (record b { write_cooldown = cycles })
+        | other ↦ other
+    ]
+
+-- How much pattern RAM there is, where the program's side of the board goes by it.
+abbrev pub chr_seen : Cart → ℕ
+chr_seen c = elim c.board [ Board.Mmc1 _ ↦ length c.chr_ram | _ ↦ 0 ]
+
+-- `z` is `c`, but for what the picture chip may have done to it meanwhile.
+abbrev pub Kept : Cart → Cart → Type 0
+Kept c z =
+    (unheard z.board ≡ unheard c.board)
+    × (z.rom ≡ c.rom)
+    × (z.prg_ram ≡ c.prg_ram)
+    × (chr_seen z ≡ chr_seen c)
+
+pub kept_none : (c : Cart) → Kept c c
+kept_none c = (refl, refl, refl, refl)
+
+pub kept_on : (c k z : Cart) → Kept c k → Kept k z → Kept c z
+kept_on c k z h g = (g.0 ∙ h.0, g.1 ∙ h.1, g.2 ∙ h.2, g.3 ∙ h.3)
+
+pub kept_two_sided : (c z : Cart) → Kept c z → two_sided c.board ≡ true → two_sided z.board ≡ true
+kept_two_sided c z h t =
+    seen_through two_sided
+        (λ b. elim b as (λ k. two_sided (unheard k) ≡ two_sided k) [ Board.Mmc1 _ ↦ refl | _ ↦ refl ])
+        z.board c.board h.0
+    ∙ t
+
+pub kept_cooldown : (c z : Cart) → Kept c z → cooldown z.board ≡ cooldown c.board
+kept_cooldown c z h =
+    seen_through cooldown
+        (λ b. elim b as (λ k. cooldown (unheard k) ≡ cooldown k) [ Board.Mmc1 _ ↦ refl | _ ↦ refl ])
+        z.board c.board h.0
+
+-- ============================================================================
+-- What the program does
+-- ============================================================================
+
+-- All that a block of instructions does to a cartridge: bytes stored in its RAM, and an MMC1 that
+-- remembers a write.
+abbrev pub worked : (cycles : ℕ) → (work : List ℕ) → Cart → Cart
+worked cycles work c = record c { board = cooling cycles c.board; prg_ram = work }
+
+pub worked_none : (c : Cart) → worked (cooldown c.board) c.prg_ram c ≡ c
+worked_none c =
+    elim c.board as (λ (k : Board).
+        worked (cooldown k) c.prg_ram (record c { board = k }) ≡ record c { board = k }) [
+        Board.Mmc1 _ ↦ refl
+        | _ ↦ refl
+    ]
+
+pub worked_two_sided : (x : ℕ) (work : List ℕ) (c : Cart)
+    → two_sided c.board ≡ true → two_sided (worked x work c).board ≡ true
+worked_two_sided x work c t =
+    (elim c.board as (λ (k : Board). two_sided (cooling x k) ≡ two_sided k) [ Board.Mmc1 _ ↦ refl | _ ↦ refl ])
+    ∙ t
+
+cooled_unheard : (x : ℕ) (b : Board) → unheard (cooling x b) ≡ cooling x (unheard b)
+cooled_unheard x b =
+    elim b as (λ k. unheard (cooling x k) ≡ cooling x (unheard k)) [ Board.Mmc1 _ ↦ refl | _ ↦ refl ]
+
+chr_worked : (x : ℕ) (work : List ℕ) (c : Cart) → chr_seen (worked x work c) ≡ chr_seen c
+chr_worked x work c =
+    elim c.board as (λ (k : Board).
+        chr_seen (worked x work (record c { board = k })) ≡ chr_seen (record c { board = k })) [
+        Board.Mmc1 _ ↦ refl
+        | _ ↦ refl
+    ]
+
+pub kept_worked : (x : ℕ) (work : List ℕ) (c z : Cart) → Kept c z → Kept (worked x work c) (worked x work z)
+kept_worked x work c z h =
+    ( cooled_unheard x z.board ∙ ap (cooling x) h.0 ∙ sym (cooled_unheard x c.board)
+    , h.1
+    , refl
+    , chr_worked x work z ∙ h.3 ∙ sym (chr_worked x work c)
+    )
+
+-- A read does nothing to these boards, nor does what the program writes elsewhere.
+pub read_leaves : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true → cart_cpu_read_ack c a v ≡ c
+read_leaves c a v t =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → cart_cpu_read_ack (record c { board = k }) a v ≡ record c { board = k }) [
+        Board.Nrom ↦ λ s. cc only (s)
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+pub snoop_leaves : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true → cart_snoop_vram c a v ≡ c.vram
+snoop_leaves c a v t =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → cart_snoop_vram (record c { board = k }) a v ≡ c.vram) [
+        Board.Nrom ↦ λ s. cc only (s)
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+-- ============================================================================
+-- What the picture chip does, before or after the program's work
+-- ============================================================================
+
+pub worked_addr : (x : ℕ) (work : List ℕ) (c : Cart) (a : ℕ)
+    → cart_ppu_addr (worked x work c) a ≡ worked x work (cart_ppu_addr c a)
+worked_addr x work c a =
+    elim c.board as (λ (k : Board).
+        cart_ppu_addr (worked x work (record c { board = k })) a
+            ≡ worked x work (cart_ppu_addr (record c { board = k }) a)) [
+        Board.Mmc1 _ ↦ refl
+        | _ ↦ refl
+    ]
+
+pub worked_read_state : (x : ℕ) (work : List ℕ) (c : Cart) (a : ℕ)
+    → cart_ppu_read_state (worked x work c) a ≡ worked x work (cart_ppu_read_state c a)
+worked_read_state x work c a =
+    elim c.board as (λ (k : Board).
+        cart_ppu_read_state (worked x work (record c { board = k })) a
+            ≡ worked x work (cart_ppu_read_state (record c { board = k }) a)) [
+        Board.Mmc1 _ ↦ refl
+        | _ ↦ refl
+    ]
+
+pub worked_read_val : (x : ℕ) (work : List ℕ) (c : Cart) (a : ℕ) (ciram : List ℕ)
+    → cart_ppu_read_val (worked x work c) a ciram ≡ cart_ppu_read_val c a ciram
+worked_read_val x work c a ciram =
+    elim c.board as (λ (k : Board).
+        cart_ppu_read_val (worked x work (record c { board = k })) a ciram
+            ≡ cart_ppu_read_val (record c { board = k }) a ciram) [
+        Board.Mmc1 _ ↦ refl
+        | _ ↦ refl
+    ]
+
+pub worked_write_ciram : (x : ℕ) (work : List ℕ) (c : Cart) (a v : ℕ) (ciram : List ℕ)
+    → cart_ppu_write_ciram (worked x work c) a v ciram ≡ cart_ppu_write_ciram c a v ciram
+worked_write_ciram x work c a v ciram =
+    elim c.board as (λ (k : Board).
+        cart_ppu_write_ciram (worked x work (record c { board = k })) a v ciram
+            ≡ cart_ppu_write_ciram (record c { board = k }) a v ciram) [
+        Board.Mmc1 _ ↦ refl
+        | _ ↦ refl
+    ]
+
+pub worked_beside : (n x : ℕ) (work : List ℕ) (c : Cart)
+    → cart_beside n (worked x work c) ≡ worked x work (cart_beside n c)
+worked_beside n x work c =
+    elim c.board as (λ (k : Board).
+        cart_beside n (worked x work (record c { board = k }))
+            ≡ worked x work (cart_beside n (record c { board = k }))) [
+        Board.Mmc1 _ ↦ refl
+        | _ ↦ refl
+    ]
+
+-- A write on the picture chip's bus, as each of these boards takes it: to pattern RAM, to the
+-- cartridge's own nametables, or to nothing. `b` is the board once it has heard the address.
+abbrev in_patterns : ℕ → Bool
+in_patterns a = ltb (bit_and a 16383) 8192
+
+abbrev own_tables : Cart → Bool
+own_tables c = elim c.rom.header.mirroring as (λ _. Bool) [
+    Mirroring.FourScreen ↦ leb 4096 (length c.vram)
+    | _ ↦ false
+]
+
+abbrev with_pattern : Board → Cart → (a v : ℕ) → Cart
+with_pattern b c a v = record c {
+    board = b;
+    chr_ram = cart_ppu_write_chr b c.rom.chr c.chr_ram c.vram (bit_and a 16383) v;
+}
+
+abbrev with_table : Board → Cart → (a v : ℕ) → Cart
+with_table b c a v = record c {
+    board = b;
+    vram = set c.vram (bit_and (bit_and a 16383) 4095) v;
+}
+
+abbrev taken : Board → Cart → (a v : ℕ) → Cart
+taken b c a v =
+    cond (in_patterns a) (with_pattern b c a v)
+        (cond (own_tables c) (with_table b c a v) (record c { board = b }))
+
+taken_by : (p q : Bool) (P : Cart → Type 0) (x y z : Cart) → P x → P y → P z → P (cond p x (cond q y z))
+taken_by true _ P _ _ _ hx _ _ = hx
+taken_by false true P _ _ _ _ hy _ = hy
+taken_by false false P _ _ _ _ _ hz = hz
+
+taken_then : (p q : Bool) (f : Cart → Cart) (x y z : Cart)
+    → cond p (f x) (cond q (f y) (f z)) ≡ f (cond p x (cond q y z))
+taken_then true _ f x y z = refl
+taken_then false true f x y z = refl
+taken_then false false f x y z = refl
+
+-- The board when it has heard the address of a write.
+abbrev heard : Cart → (a : ℕ) → Board
+heard c a = (cart_ppu_addr c (bit_and a 16383)).board
+
+write_is : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true
+    → cart_ppu_write_cart c a v ≡ taken (heard c a) c a v
+write_is c a v t =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → cart_ppu_write_cart (record c { board = k }) a v
+            ≡ taken (heard (record c { board = k }) a) (record c { board = k }) a v) [
+        Board.Mmc1 _ ↦ λ _. refl
+        | Board.Mmc3 _ ↦ λ _. refl
+        | Board.Mmc24 _ ↦ λ _. refl
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+-- A write moves the board as its address by itself does.
+pub written_board : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true
+    → (cart_ppu_write_cart c a v).board ≡ (cart_ppu_addr c (bit_and a 16383)).board
+written_board c a v t =
+    let b : Board = heard c a in
+    ap (λ (z : Cart). z.board) (write_is c a v t)
+    ∙ taken_by (in_patterns a) (own_tables c) (λ (z : Cart). z.board ≡ b)
+        (with_pattern b c a v) (with_table b c a v) (record c { board = b }) refl refl refl
+
+cooled_write : (x : ℕ) (b : Board) (chr ram vram : List ℕ) (a v : ℕ)
+    → cart_ppu_write_chr (cooling x b) chr ram vram a v ≡ cart_ppu_write_chr b chr ram vram a v
+cooled_write x b chr ram vram a v =
+    elim b as (λ k. cart_ppu_write_chr (cooling x k) chr ram vram a v ≡ cart_ppu_write_chr k chr ram vram a v) [
+        Board.Mmc1 _ ↦ refl
+        | _ ↦ refl
+    ]
+
+taken_worked : (x : ℕ) (work : List ℕ) (b : Board) (c : Cart) (a v : ℕ)
+    → taken (cooling x b) (worked x work c) a v ≡ worked x work (taken b c a v)
+taken_worked x work b c a v =
+    (λ i. cond (in_patterns a)
+        (record c {
+            board = cooling x b;
+            prg_ram = work;
+            chr_ram = cooled_write x b c.rom.chr c.chr_ram c.vram (bit_and a 16383) v i;
+        })
+        (cond (own_tables c)
+            (worked x work (with_table b c a v))
+            (worked x work (record c { board = b }))))
+    ∙ taken_then (in_patterns a) (own_tables c) (worked x work)
+        (with_pattern b c a v) (with_table b c a v) (record c { board = b })
+
+pub worked_write_cart : (x : ℕ) (work : List ℕ) (c : Cart) (a v : ℕ) → two_sided c.board ≡ true
+    → cart_ppu_write_cart (worked x work c) a v ≡ worked x work (cart_ppu_write_cart c a v)
+worked_write_cart x work c a v t =
+    let after : heard (worked x work c) a ≡ cooling x (heard c a) =
+        ap (λ (k : Cart). k.board) (worked_addr x work c (bit_and a 16383)) in
+    write_is (worked x work c) a v (worked_two_sided x work c t)
+    ∙ ap (λ (b : Board). taken b (worked x work c) a v) after
+    ∙ taken_worked x work (heard c a) c a v
+    ∙ ap (worked x work) (sym (write_is c a v t))
+
+-- ============================================================================
+-- What the picture chip leaves for the program
+-- ============================================================================
+
+unheard_if : (t : Bool) (x y b : Mmc3)
+    → mmc3_unheard x ≡ mmc3_unheard b → mmc3_unheard y ≡ mmc3_unheard b
+    → mmc3_unheard (cond t x y) ≡ mmc3_unheard b
+unheard_if true x y b hx hy = hx
+unheard_if false x y b hx hy = hy
+
+rise_unheard : (b : Mmc3) (a12 : Bool) → mmc3_unheard (mmc3_watch_rise b a12) ≡ mmc3_unheard b
+unfolding mmc3_watch_rise mmc3_clock_irq
+rise_unheard b a12 =
+    let clocks : Bool = a12 && not b.a12_last && leb 3 b.a12_low_cycles in
+    let either_way : mmc3_unheard (cond clocks (mmc3_clock_irq b) b) ≡ mmc3_unheard b =
+        unheard_if clocks (mmc3_clock_irq b) b b refl refl in
+    unheard_if a12 (record (cond clocks (mmc3_clock_irq b) b) { a12_low_cycles = 0 })
+        (cond clocks (mmc3_clock_irq b) b) b either_way either_way
+
+pulse_unheard : (b : Mmc3) (a12 : Bool) → mmc3_unheard (mmc3_watch_pulse b a12) ≡ mmc3_unheard b
+unfolding mmc3_watch_pulse mmc3_clock_irq
+pulse_unheard b a12 =
+    let clocks : Bool = eqb b.a12_low_cycles 0 in
+    let clocked : Mmc3 = cond clocks (mmc3_clock_irq b) b in
+    unheard_if (b.a12_last && not a12)
+        (record clocked { a12_low_cycles = bit_and (clocked.a12_low_cycles + 1) 7 }) b b
+        (unheard_if clocks (mmc3_clock_irq b) b b refl refl)
+        refl
+
+addr_unheard : (b : Mmc3) (a : ℕ) → mmc3_unheard (mmc3_ppu_addr b a) ≡ mmc3_unheard b
+unfolding mmc3_ppu_addr
+addr_unheard b a =
+    let a12 : Bool = not (eqb (bit_and a 4096) 0) in
+    unheard_if (mmc3_is_mcacc b) (mmc3_watch_pulse b a12) (mmc3_watch_rise b a12) b
+        (pulse_unheard b a12) (rise_unheard b a12)
+
+clock_unheard : (b : Mmc3) → mmc3_unheard (mmc3_clocks 1 b) ≡ mmc3_unheard b
+unfolding mmc3_cpu_clock
+clock_unheard b =
+    ap mmc3_unheard (mmc3_clocks_is 1 b ∙ iterate_one mmc3_cpu_clock b)
+    ∙ unheard_if (not (mmc3_is_mcacc b) && not b.a12_last && ltb b.a12_low_cycles 8)
+        (record b { a12_low_cycles = b.a12_low_cycles + 1 }) b b refl refl
+
+pub kept_addr : (c : Cart) (a : ℕ) → two_sided c.board ≡ true → Kept c (cart_ppu_addr c a)
+kept_addr c a t =
+    ( elim c.board as (λ (k : Board). two_sided k ≡ true
+          → unheard (cart_ppu_addr (record c { board = k }) a).board ≡ unheard k) [
+          Board.Mmc1 _ ↦ λ _. refl
+          | Board.Mmc3 b ↦ λ _. ap Board.Mmc3 (addr_unheard b a)
+          | _ ↦ λ s. cc only (s)
+      ] t
+    , refl
+    , refl
+    , elim c.board as (λ (k : Board). two_sided k ≡ true
+          → chr_seen (cart_ppu_addr (record c { board = k }) a) ≡ chr_seen (record c { board = k })) [
+          Board.Mmc1 _ ↦ λ _. refl
+          | _ ↦ λ s. cc only (s)
+      ] t
+    )
+
+pub kept_read_state : (c : Cart) (a : ℕ) → two_sided c.board ≡ true → Kept c (cart_ppu_read_state c a)
+kept_read_state c a t =
+    ( elim c.board as (λ (k : Board). two_sided k ≡ true
+          → unheard (cart_ppu_read_state (record c { board = k }) a).board ≡ unheard k) [
+          Board.Mmc1 _ ↦ λ _. refl
+          | Board.Mmc3 b ↦ λ _. ap Board.Mmc3 (addr_unheard b a)
+          | Board.Mmc24 _ ↦ λ _. refl
+          | _ ↦ λ s. cc only (s)
+      ] t
+    , refl
+    , refl
+    , elim c.board as (λ (k : Board). two_sided k ≡ true
+          → chr_seen (cart_ppu_read_state (record c { board = k }) a) ≡ chr_seen (record c { board = k })) [
+          Board.Mmc1 _ ↦ λ _. refl
+          | _ ↦ λ s. cc only (s)
+      ] t
+    )
+
+pub kept_beside : (c : Cart) → two_sided c.board ≡ true → Kept c (cart_beside 1 c)
+kept_beside c t =
+    ( elim c.board as (λ (k : Board). two_sided k ≡ true
+          → unheard (cart_beside 1 (record c { board = k })).board ≡ unheard k) [
+          Board.Mmc3 b ↦ λ _. ap Board.Mmc3 (clock_unheard b)
+          | _ ↦ λ s. cc only (s)
+      ] t
+    , refl
+    , refl
+    , elim c.board as (λ (k : Board). two_sided k ≡ true
+          → chr_seen (cart_beside 1 (record c { board = k })) ≡ chr_seen (record c { board = k })) [
+          Board.Mmc1 _ ↦ λ _. refl
+          | _ ↦ λ s. cc only (s)
+      ] t
+    )
+
+-- Pattern RAM keeps its size.
+written_length : (chr ram : List ℕ) (size bank a v : ℕ) → length (write_chr chr ram size bank a v) ≡ length ram
+written_length chr ram size bank a v =
+    let put : List ℕ = set ram (bank_offset (length ram) size bank a) v in
+    let inner : length (cond (eqb (length ram) 0) ram put) ≡ length ram =
+        elim (eqb (length ram) 0) as (λ (t : Bool). length (cond t ram put) ≡ length ram) [
+            true ↦ refl
+            | false ↦ length-set ram (bank_offset (length ram) size bank a) v
+        ] in
+    elim (eqb (length chr) 0) as (λ (t : Bool).
+        length (cond t (cond (eqb (length ram) 0) ram put) ram) ≡ length ram) [
+        true ↦ inner
+        | false ↦ refl
+    ]
+
+mmc1_length : (b : Mmc1) (chr ram : List ℕ) (a v : ℕ) → length (mmc1_ppu_write_chr b chr ram a v) ≡ length ram
+mmc1_length b chr ram a v =
+    elim (eqb (bit_and b.control 16) 0) as (λ (t : Bool).
+        length (cond t
+            (write_chr chr ram 8192 (bit_and b.chr_bank0 30 / 2) a v)
+            (write_chr chr ram 4096 (bit_and (cond (ltb a 4096) b.chr_bank0 b.chr_bank1) 31) a v))
+            ≡ length ram) [
+        true ↦ written_length chr ram 8192 (bit_and b.chr_bank0 30 / 2) a v
+        | false ↦ written_length chr ram 4096 (bit_and (cond (ltb a 4096) b.chr_bank0 b.chr_bank1) 31) a v
+    ]
+
+pattern_seen : (b : Board) (c : Cart) (a v : ℕ)
+    → chr_seen (with_pattern b c a v) ≡ chr_seen (record c { board = b })
+pattern_seen b c a v =
+    elim b as (λ (k : Board). chr_seen (with_pattern k c a v) ≡ chr_seen (record c { board = k })) [
+        Board.Mmc1 m ↦ mmc1_length m c.rom.chr c.chr_ram (bit_and a 16383) v
+        | _ ↦ refl
+    ]
+
+pub kept_write_cart : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true → Kept c (cart_ppu_write_cart c a v)
+kept_write_cart c a v t =
+    let b : Board = heard c a in
+    let h : Kept c (cart_ppu_addr c (bit_and a 16383)) = kept_addr c (bit_and a 16383) t in
+    let there : Kept c (taken b c a v) =
+        taken_by (in_patterns a) (own_tables c) (Kept c)
+            (with_pattern b c a v) (with_table b c a v) (record c { board = b })
+            (h.0, refl, refl, pattern_seen b c a v ∙ h.3)
+            (h.0, refl, refl, h.3)
+            (h.0, refl, refl, h.3) in
+    let is = write_is c a v t in
+    ( ap (λ (z : Cart). unheard z.board) is ∙ there.0
+    , ap (λ (z : Cart). z.rom) is ∙ there.1
+    , ap (λ (z : Cart). z.prg_ram) is ∙ there.2
+    , ap chr_seen is ∙ there.3
+    )
+
+-- ============================================================================
+-- The board's own clock
+-- ============================================================================
+
+-- What a clock does that has nothing to do with the picture chip.
+abbrev pub own_clock : Cart → Cart
+own_clock c = cart_apart 1 (cart_sounded 1 c)
+
+-- With what waits for the picture chip it is the whole clock.
+pub clock_parts : (c : Cart) → two_sided c.board ≡ true → cart_cpu_clock c ≡ cart_beside 1 (own_clock c)
+clock_parts c t =
+    let known : cart_in_parts c ≡ true =
+        elim c.board as (λ (k : Board). two_sided k ≡ true
+            → cart_in_parts (record c { board = k }) ≡ true) [
+            Board.Nrom ↦ λ s. cc only (s)
+            | _ ↦ λ s. cc only (s)
+        ] t in
+    ap cart_cpu_clock (sym (cart_clocks_none c)) ∙ sym (cart_clocks_step 0 c) ∙ cart_clocks_parts 1 c known
+
+-- On these boards all that it does is to have an MMC1 forget.
+pub own_is : (c : Cart) → two_sided c.board ≡ true
+    → own_clock c ≡ worked (cooldown c.board - 1) c.prg_ram c
+own_is c t =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → own_clock (record c { board = k }) ≡ worked (cooldown k - 1) c.prg_ram (record c { board = k })) [
+        Board.Mmc1 b ↦ λ _. ap (λ (x : Mmc1). record c { board = Board.Mmc1 x }) (mmc1_clocks_eq 1 b)
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+-- The cartridge after one cycle of a block, but for what waits for the picture chip. `stirs` is whether
+-- the program wrote to it, and `work` what its RAM holds then.
+abbrev pub cart_next : (stirs : Bool) → (work : List ℕ) → Cart → Cart
+cart_next stirs work c = own_clock (worked (cond stirs 2 (cooldown c.board)) work c)
+
+-- The same after `n` cycles. `stirs` is about the last of them.
+abbrev pub cart_after : (n : ℕ) → (stirs : Bool) → (work : List ℕ) → Cart → Cart
+cart_after n stirs work c =
+    let d : Cart = cart_apart n c in
+    record d { board = cond stirs (cooling 1 d.board) d.board; prg_ram = work }
+
+pub after_is : (n : ℕ) (stirs : Bool) (work : List ℕ) (c : Cart) → two_sided c.board ≡ true
+    → cart_after n stirs work c ≡ worked (cond stirs 1 (cooldown c.board - n)) work c
+after_is n true work c t =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → cart_after n true work (record c { board = k }) ≡ worked 1 work (record c { board = k })) [
+        Board.Mmc1 b ↦ λ _.
+            ap (λ (x : Mmc1). record c { board = cooling 1 (Board.Mmc1 x); prg_ram = work }) (mmc1_clocks_eq n b)
+        | _ ↦ λ s. cc only (s)
+    ] t
+after_is n false work c t =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → cart_after n false work (record c { board = k })
+            ≡ worked (cooldown k - n) work (record c { board = k })) [
+        Board.Mmc1 b ↦ λ _.
+            ap (λ (x : Mmc1). record c { board = Board.Mmc1 x; prg_ram = work }) (mmc1_clocks_eq n b)
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+-- One cycle after a write is all that an MMC1 remembers.
+forgets : (n x : ℕ) (before stirs : Bool) → x ≤ 2 → (before ≡ true → 0 < n)
+    → cond stirs 2 (cond before 1 (x - n)) - 1 ≡ cond stirs 1 (x - suc n)
+forgets n x before true _ _ = refl
+forgets n x true false small some =
+    let h : 0 < n = some refl in
+    omega (small, h)
+forgets n x false false _ _ = omega
+
+next_worked : (n : ℕ) (before stirs : Bool) (old work : List ℕ) (c : Cart) → two_sided c.board ≡ true
+    → cooldown c.board ≤ 2 → (before ≡ true → 0 < n)
+    → cart_next stirs work (worked (cond before 1 (cooldown c.board - n)) old c)
+        ≡ worked (cond stirs 1 (cooldown c.board - suc n)) work c
+next_worked n before stirs old work c t few some =
+    elim c.board as (λ (k : Board). two_sided k ≡ true → cooldown k ≤ 2
+        → cart_next stirs work (worked (cond before 1 (cooldown k - n)) old (record c { board = k }))
+            ≡ worked (cond stirs 1 (cooldown k - suc n)) work (record c { board = k })) [
+        Board.Mmc1 b ↦ λ _ small.
+            let x : ℕ = cond stirs 2 (cond before 1 (b.write_cooldown - n)) in
+            ap (λ (m : Mmc1). record c { board = Board.Mmc1 m; prg_ram = work })
+                (mmc1_clocks_eq 1 (record b { write_cooldown = x }))
+            ∙ ap (λ (y : ℕ). record c { board = Board.Mmc1 (record b { write_cooldown = y }); prg_ram = work })
+                (forgets n b.write_cooldown before stirs small some)
+        | _ ↦ λ s _. cc only (s)
+    ] t few
+
+pub after_next : (n : ℕ) (before stirs : Bool) (old work : List ℕ) (c : Cart) → two_sided c.board ≡ true
+    → cooldown c.board ≤ 2 → (before ≡ true → 0 < n)
+    → cart_next stirs work (cart_after n before old c) ≡ cart_after (suc n) stirs work c
+after_next n before stirs old work c t few some =
+    ap (cart_next stirs work) (after_is n before old c t)
+    ∙ next_worked n before stirs old work c t few some
+    ∙ sym (after_is (suc n) stirs work c t)
+
+pub after_first : (stirs : Bool) (work : List ℕ) (c : Cart) → two_sided c.board ≡ true → cooldown c.board ≤ 2
+    → cart_next stirs work c ≡ cart_after 1 stirs work c
+after_first stirs work c t few =
+    let all : cooldown c.board - 0 ≡ cooldown c.board = omega in
+    let still : worked (cooldown c.board - 0) c.prg_ram c ≡ c =
+        ap (λ (x : ℕ). worked x c.prg_ram c) all ∙ worked_none c in
+    ap (cart_next stirs work) (sym still)
+    ∙ next_worked 0 false stirs c.prg_ram work c t few (λ bad. absurd (cc only (bad)))
+    ∙ sym (after_is 1 stirs work c t)
+
+-- ============================================================================
+-- Where the program finds its memory
+-- ============================================================================
+
+-- A board without what only the picture chip and the clock look at.
+abbrev pub bare : Board → Board
+bare board = cooling 0 (unheard board)
+
+pub bare_through : {X : Type 0} (f : Board → X) → ((b : Board) → f (bare b) ≡ f b)
+    → (x y : Board) → bare x ≡ bare y → f x ≡ f y
+bare_through f blind x y h = sym (blind x) ∙ ap f h ∙ blind y
+
+-- The same cartridge, but for that and for what is in its RAMs: every page is where it was.
+abbrev pub Like : Cart → Cart → Type 0
+Like c k =
+    (bare k.board ≡ bare c.board)
+    × (k.rom ≡ c.rom)
+    × (length k.prg_ram ≡ length c.prg_ram)
+    × (chr_seen k ≡ chr_seen c)
+
+pub like_on : (c k z : Cart) → Like c k → Like k z → Like c z
+like_on c k z h g = (g.0 ∙ h.0, g.1 ∙ h.1, g.2 ∙ h.2, g.3 ∙ h.3)
+
+pub like_back : (c k : Cart) → Like c k → Like k c
+like_back c k h = (sym h.0, sym h.1, sym h.2, sym h.3)
+
+pub kept_like : (c z : Cart) → Kept c z → Like c z
+kept_like c z h = (ap (cooling 0) h.0, h.1, ap length h.2, h.3)
+
+pub worked_like : (x : ℕ) (work : List ℕ) (c : Cart) → length work ≡ length c.prg_ram → Like c (worked x work c)
+worked_like x work c same =
+    ( elim c.board as (λ (k : Board). bare (cooling x k) ≡ bare k) [ Board.Mmc1 _ ↦ refl | _ ↦ refl ]
+    , refl
+    , same
+    , chr_worked x work c
+    )
+
+pub after_like : (n : ℕ) (stirs : Bool) (work : List ℕ) (c : Cart) → two_sided c.board ≡ true
+    → length work ≡ length c.prg_ram → Like c (cart_after n stirs work c)
+after_like n stirs work c t same =
+    let x : ℕ = cond stirs 1 (cooldown c.board - n) in
+    let h = worked_like x work c same in
+    let is = after_is n stirs work c t in
+    ( ap (λ (z : Cart). bare z.board) is ∙ h.0
+    , ap (λ (z : Cart). z.rom) is ∙ h.1
+    , same
+    , ap chr_seen is ∙ h.3
+    )
+
+pub after_two_sided : (n : ℕ) (stirs : Bool) (work : List ℕ) (c : Cart) → two_sided c.board ≡ true
+    → two_sided (cart_after n stirs work c).board ≡ true
+after_two_sided n stirs work c t =
+    ap (λ (z : Cart). two_sided z.board) (after_is n stirs work c t)
+    ∙ worked_two_sided (cond stirs 1 (cooldown c.board - n)) work c t
+
+pub after_few : (n : ℕ) (stirs : Bool) (work : List ℕ) (c : Cart) → two_sided c.board ≡ true
+    → cooldown c.board ≤ 2 → cooldown (cart_after n stirs work c).board ≤ 2
+after_few n stirs work c t few =
+    let x : ℕ = cond stirs 1 (cooldown c.board - n) in
+    let small : x ≤ 2 =
+        elim stirs as (λ (b : Bool). cond b 1 (cooldown c.board - n) ≤ 2) [
+            true ↦ omega
+            | false ↦ omega (few)
+        ] in
+    let kept : cooldown (cooling x c.board) ≤ 2 =
+        elim c.board as (λ (k : Board). cooldown (cooling x k) ≤ 2) [ Board.Mmc1 _ ↦ small | _ ↦ omega ] in
+    subst (λ (z : Cart). cooldown z.board ≤ 2) (sym (after_is n stirs work c t)) kept

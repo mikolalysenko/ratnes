@@ -238,10 +238,14 @@ nothing to do with the chip, the chip can do its dots later:
 
 `Hidden` says when. DMA is idle and the DMC asks for nothing, the access goes neither to a register
 nor to the chip, and nothing that the chip does on the cartridge's bus changes what the access finds
-there, or the other way round (`Apart`).
+there, or the other way round (`Apart`). The cartridge's clock goes in two parts
+([`ManyParts.antt`](../crates/cart/specs/ManyParts.antt)): what has to do with the chip's bus is part
+of `picture`, and the rest part of `side`.
 [`Blocks.antt`](../crates/nes/specs/Blocks.antt) says it of all the cycles of a block at once
 (`block_behind`), and [`Beam.antt`](../crates/nes/specs/Beam.antt) for how many cycles the chip's
-interrupt line holds still and no vertical blank begins (`calm_by`).
+interrupt line holds still and no vertical blank begins (`calm_by`). For how many the cartridge's line
+does is in [`Hush.antt`](../crates/cart/specs/Hush.antt): an MMC3 needs so many rises of the chip's
+address line 12 until its counter is at 0, and three cycles before each.
 
 In [`crates/quick/specs`](../crates/quick/specs/Behind.antt), `real owed behind nes out` is the
 console that `nes` stands for while the picture chip is `owed` cycles behind and the sound chip
@@ -249,9 +253,11 @@ console that `nes` stands for while the picture chip is `owed` cycles behind and
 leads from one such console to the next by cycles of `Nes::cycle` (`Went`), and only the last of a
 frame begins a vertical blank.
 
-A block can start on NROM, UxROM, CNROM, AxROM, BNROM, NINA-001, GxROM, Color Dreams, CPROM and
-Camerica, if program ROM is made of whole 4 KiB pages: these boards hear nothing but the processor's
-writes. Every other board goes by `Nes::cycle` alone.
+A block can start on NROM, MMC1, UxROM, CNROM, MMC3, AxROM, MMC2, MMC4, BNROM, NINA-001, GxROM,
+Color Dreams, CPROM and Camerica, if program ROM is made of whole 4 KiB pages. On these boards the
+program finds the same memory whatever the picture chip has done meanwhile, and the chip can't tell
+what the program does to cartridge RAM ([`Sides.antt`](../crates/cart/specs/Sides.antt)). Every other
+board goes by `Nes::cycle` alone.
 
 ## Lifting-theorem facts (issue #25, reduction R1 in [optimality.md](optimality.md))
 

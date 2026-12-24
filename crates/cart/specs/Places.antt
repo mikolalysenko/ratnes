@@ -1,33 +1,49 @@
--- Where boards with one plain bank register put the program.
+-- Where a board puts the program and cartridge RAM.
 --
--- On these boards a read at $8000 and up is a byte of program ROM, and its place goes by the address
--- and the board's bank register alone (`rom_place`). If program ROM is made of whole 4 KiB pages, a
--- page of the processor's is a page of it (`rom_place_page`), so eight places say it all. The same
--- holds for cartridge RAM at $6000.
+-- On the boards of `rom_paged` a read at $8000 and up is a byte of program ROM, and its place goes by
+-- the address and the board's bank registers alone (`rom_place`). If program ROM is made of whole
+-- 4 KiB pages, a page of the processor's is a page of it (`rom_place_page`), so eight places say it
+-- all. The same holds for cartridge RAM at $6000 (`ram_place`), while the board lets the program at it
+-- (`ram_open`, `ram_writes`).
+--
+-- None of this looks at what a board heard on the picture chip's bus (`bare` of `Sides.antt`).
 --
 -- Sources:
 -- - https://www.nesdev.org/wiki/NROM
 -- - https://www.nesdev.org/wiki/UxROM
+-- - https://www.nesdev.org/wiki/MMC1#Banks
+-- - https://www.nesdev.org/wiki/MMC2#Banks
+-- - https://www.nesdev.org/wiki/MMC3#Banks
+-- - https://www.nesdev.org/wiki/MMC4#Banks
 -- - https://www.nesdev.org/wiki/Category:Discrete_logic_mappers
 
-from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.cart.specs.Addressing use bank_offset, last_bank, read_prg_ram, write_prg_ram
-from Rattle.cart.specs.Cart use cart_cpu_read, cart_cpu_write
-from Rattle.cart.types use Board, Cart
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Addressing use bank_offset, last_bank, read_prg_ram, second_last_bank, write_prg_ram
+from Rattle.cart.specs.Boards use
+    mmc1_a17_direct, mmc1_active_chr_bank, mmc1_prg_ram_enabled_for, mmc1_prg_ram_offset,
+    mmc2_prg_bank, mmc3_cpu_write_board, mmc3_is_mmc6, mmc3_prg_bank
+from Rattle.cart.specs.Cart use cart_cpu_read, cart_cpu_write, cart_is_snrom
+from Rattle.cart.specs.Iterate use either, if_false, if_true
+from Rattle.cart.specs.Sides use Like, bare, bare_through, chr_seen, worked
+from Rattle.cart.types use
+    Board, Cart, Rom, board-mmc1-Mmc1 as Mmc1, board-mmc24-Mmc24 as Mmc24, board-mmc3-Mmc3 as Mmc3
 from RattleGenerated.Prelude use
-    Bool, List, None, cond, eqb, false, leb, length, ltb, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌
+    Bool, List, None, bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌,
+    ◌≡◌, ◌⊎◌, ◌||◌
 from native.Bits use bit_and-two-pow-sub-one
-from native.List use get_elem?
+from native.List use get_elem?, get_or, set
 from native.Nat use dvd_of_mod-eq-zero, mod-add-mod, mod-eq_of_lt, mod-lt, mod-mod_of_dvd
 from std.Logic use inl, inr
-from std.Path use ap, sym, ◌∙◌
+from std.Path use ap, subst, sym, ◌∙◌
 
 -- The boards that this is about.
 abbrev pub rom_paged : Board → Bool
 rom_paged b = elim b [
     Board.Nrom ↦ true
+    | Board.Mmc1 _ ↦ true
     | Board.Uxrom _ ↦ true
     | Board.Cnrom _ ↦ true
+    | Board.Mmc3 _ ↦ true
     | Board.Axrom _ ↦ true
     | Board.Bnrom _ ↦ true
     | Board.Nina001 _ ↦ true
@@ -35,62 +51,122 @@ rom_paged b = elim b [
     | Board.ColorDreams _ ↦ true
     | Board.Cprom _ ↦ true
     | Board.Camerica _ ↦ true
+    | Board.Mmc24 _ ↦ true
     | _ ↦ false
 ]
 
--- Those that do nothing but store what is written to $6000-$7FFF. NINA-001 has its registers there.
--- https://www.nesdev.org/wiki/INES_Mapper_034
-abbrev pub ram_paged : Board → Bool
-ram_paged b = elim b [
-    Board.Nrom ↦ true
-    | Board.Uxrom _ ↦ true
-    | Board.Cnrom _ ↦ true
-    | Board.Axrom _ ↦ true
-    | Board.Bnrom _ ↦ true
-    | Board.Gxrom _ ↦ true
-    | Board.ColorDreams _ ↦ true
-    | Board.Cprom _ ↦ true
-    | Board.Camerica _ ↦ true
-    | _ ↦ false
-]
+-- ============================================================================
+-- Program ROM
+-- ============================================================================
 
 -- A 16 KiB bank to choose at $8000, and the last one at $C000.
 abbrev pub upper_fixed : (len bank addr : ℕ) → ℕ
 upper_fixed len bank addr = bank_offset len 16384 (cond (ltb addr 49152) bank (last_bank len 16384)) addr
 
+-- The MMC1A is told apart by its mapper number.
+-- https://www.nesdev.org/wiki/INES_Mapper_155
+abbrev pub has_mmc1a : Cart → Bool
+has_mmc1a c = eqb c.rom.header.mapper 155
+
+-- The MMC1's banks of 16 KiB: the one that it chooses, and the one that stays at $8000 (mode 2) or at
+-- $C000 (mode 3). In program ROM of more than 256 KiB a pattern register chooses the half.
+abbrev pub mmc1_outer : Mmc1 → (len : ℕ) → ℕ
+mmc1_outer b len = cond (ltb 262144 len) (bit_and b.chr_bank0 16) 0
+
+abbrev pub mmc1_chosen : Mmc1 → (len : ℕ) → ℕ
+mmc1_chosen b len = bit_or (mmc1_outer b len) (bit_and b.prg_bank 15)
+
+abbrev pub mmc1_first : (mmc1a : Bool) → Mmc1 → (len : ℕ) → ℕ
+mmc1_first mmc1a b len =
+    cond (mmc1_a17_direct b mmc1a)
+        (bit_or (mmc1_outer b len) (bit_and (bit_and b.prg_bank 15) 8))
+        (mmc1_outer b len)
+
+abbrev pub mmc1_last : (mmc1a : Bool) → Mmc1 → (len : ℕ) → ℕ
+mmc1_last mmc1a b len =
+    cond (mmc1_a17_direct b mmc1a)
+        (bit_or (bit_or (mmc1_outer b len) (bit_and (bit_and b.prg_bank 15) 8)) 7)
+        (cond (ltb 262144 len) (bit_or (mmc1_outer b len) 15) (last_bank len 16384))
+
+abbrev pub mmc1_place : (mmc1a : Bool) → Mmc1 → (len addr : ℕ) → ℕ
+mmc1_place mmc1a b len addr =
+    let mode = bit_and (b.control / 4) 3 in
+    cond (leb mode 1)
+        (bank_offset len 32768 (mmc1_chosen b len / 2) addr)
+        (cond (eqb mode 2)
+            (bank_offset len 16384 (cond (leb 49152 addr) (mmc1_chosen b len) (mmc1_first mmc1a b len)) addr)
+            (bank_offset len 16384 (cond (ltb addr 49152) (mmc1_chosen b len) (mmc1_last mmc1a b len)) addr))
+
+-- The MMC2 has one bank of 8 KiB to choose, the MMC4 one of 16 KiB.
+abbrev pub mmc24_place : Mmc24 → (len addr : ℕ) → ℕ
+mmc24_place b len addr =
+    cond b.is_mmc4
+        (upper_fixed len b.prg_bank addr)
+        (bank_offset len 8192 (mmc2_prg_bank b len addr) addr)
+
 -- Where in `len` bytes of program ROM the board puts `addr`.
-abbrev pub rom_place : Board → (len addr : ℕ) → ℕ
-rom_place b len addr = elim b [
-    Board.Uxrom u ↦ upper_fixed len u.bank addr
+abbrev pub rom_place : (mmc1a : Bool) → Board → (len addr : ℕ) → ℕ
+rom_place mmc1a b len addr = elim b [
+    Board.Mmc1 u ↦ mmc1_place mmc1a u len addr
+    | Board.Uxrom u ↦ upper_fixed len u.bank addr
+    | Board.Mmc3 u ↦ bank_offset len 8192 (mmc3_prg_bank u len addr) addr
     | Board.Camerica u ↦ upper_fixed len u.prg_bank addr
     | Board.Axrom u ↦ bank_offset len 32768 u.prg_bank addr
     | Board.Bnrom u ↦ bank_offset len 32768 u.prg_bank addr
     | Board.Nina001 u ↦ bank_offset len 32768 u.prg_bank addr
     | Board.Gxrom u ↦ bank_offset len 32768 u.prg_bank addr
     | Board.ColorDreams u ↦ bank_offset len 32768 u.prg_bank addr
+    | Board.Mmc24 u ↦ mmc24_place u len addr
     | _ ↦ (addr - 32768) % len
 ]
 
--- ============================================================================
--- What the boards do
--- ============================================================================
+abbrev pub cart_rom_place : Cart → (addr : ℕ) → ℕ
+cart_rom_place c addr = rom_place (has_mmc1a c) c.board (length c.rom.prg) addr
+
+mmc1_reads :
+    (c : Cart) (b : Mmc1) (a : ℕ)
+    → leb 32768 a ≡ true
+    → eqb (length c.rom.prg) 0 ≡ false
+    → cart_cpu_read (record c { board = Board.Mmc1 b }) a
+        ≡ get_elem? c.rom.prg (mmc1_place (has_mmc1a c) b (length c.rom.prg) a)
+mmc1_reads c b a h0 h1 = rw (h0, h1) refl
+
+mmc24_reads :
+    (c : Cart) (b : Mmc24) (a : ℕ)
+    → leb 32768 a ≡ true
+    → eqb (length c.rom.prg) 0 ≡ false
+    → cart_cpu_read (record c { board = Board.Mmc24 b }) a
+        ≡ get_elem? c.rom.prg (mmc24_place b (length c.rom.prg) a)
+mmc24_reads c b a h0 h1 =
+    let len : ℕ = length c.rom.prg in
+    let small : ℕ = bank_offset len 8192 (mmc2_prg_bank b len a) a in
+    let large : ℕ = upper_fixed len b.prg_bank a in
+    rw (h0, h1)
+        (elim b.is_mmc4 as (λ (t : Bool).
+            cond t (get_elem? c.rom.prg large) (get_elem? c.rom.prg small)
+                ≡ get_elem? c.rom.prg (cond t large small)) [
+            true ↦ refl
+            | false ↦ refl
+        ])
 
 pub rom_read :
-    (c : Cart) (b : Board) (a : ℕ)
-    → rom_paged b ≡ true
+    (c : Cart) (a : ℕ)
+    → rom_paged c.board ≡ true
     → 32768 ≤ a
     → 0 < length c.rom.prg
-    → cart_cpu_read (record c { board = b }) a
-        ≡ get_elem? c.rom.prg (rom_place b (length c.rom.prg) a)
-rom_read c b a hb ha hl =
+    → cart_cpu_read c a ≡ get_elem? c.rom.prg (cart_rom_place c a)
+rom_read c a hb ha hl =
     let h0 : leb 32768 a ≡ true = grind (ha) in
     let h1 : eqb (length c.rom.prg) 0 ≡ false = grind (hl) in
-    elim b as (λ k. rom_paged k ≡ true
-        → cart_cpu_read (record c { board = k }) a
-            ≡ get_elem? c.rom.prg (rom_place k (length c.rom.prg) a)) [
+    let P : Board → Type 0 = λ k.
+        cart_cpu_read (record c { board = k }) a
+            ≡ get_elem? c.rom.prg (rom_place (has_mmc1a c) k (length c.rom.prg) a) in
+    elim c.board as (λ k. rom_paged k ≡ true → P k) [
         Board.Nrom ↦ λ _. rw (h0, h1) refl
+        | Board.Mmc1 b ↦ λ _. mmc1_reads c b a h0 h1
         | Board.Uxrom _ ↦ λ _. rw (h0, h1) refl
         | Board.Cnrom _ ↦ λ _. rw (h0, h1) refl
+        | Board.Mmc3 _ ↦ λ _. rw (h0, h1) refl
         | Board.Axrom _ ↦ λ _. rw (h0, h1) refl
         | Board.Bnrom _ ↦ λ _. rw (h0, h1) refl
         | Board.Nina001 _ ↦ λ _. rw (h0, h1) refl
@@ -98,6 +174,7 @@ rom_read c b a hb ha hl =
         | Board.ColorDreams _ ↦ λ _. rw (h0, h1) refl
         | Board.Cprom _ ↦ λ _. rw (h0, h1) refl
         | Board.Camerica _ ↦ λ _. rw (h0, h1) refl
+        | Board.Mmc24 b ↦ λ _. mmc24_reads c b a h0 h1
         | _ ↦ λ bad. absurd (cc only (bad))
     ] hb
 
@@ -112,8 +189,10 @@ low_read c b a hb hl =
     let h1 : leb 24576 a ≡ false = grind (hl) in
     elim b as (λ k. rom_paged k ≡ true → cart_cpu_read (record c { board = k }) a ≡ None) [
         Board.Nrom ↦ λ _. rw (h0, h1) refl
+        | Board.Mmc1 _ ↦ λ _. rw (h0, h1) refl
         | Board.Uxrom _ ↦ λ _. rw (h0, h1) refl
         | Board.Cnrom _ ↦ λ _. rw (h0, h1) refl
+        | Board.Mmc3 _ ↦ λ _. rw (h0, h1) refl
         | Board.Axrom _ ↦ λ _. rw (h0, h1) refl
         | Board.Bnrom _ ↦ λ _. rw (h0, h1) refl
         | Board.Nina001 _ ↦ λ _. rw (h0, h1) refl
@@ -121,59 +200,173 @@ low_read c b a hb hl =
         | Board.ColorDreams _ ↦ λ _. rw (h0, h1) refl
         | Board.Cprom _ ↦ λ _. rw (h0, h1) refl
         | Board.Camerica _ ↦ λ _. rw (h0, h1) refl
+        | Board.Mmc24 _ ↦ λ _. rw (h0, h1) refl
         | _ ↦ λ bad. absurd (cc only (bad))
     ] hb
+
+-- ============================================================================
+-- Cartridge RAM
+-- ============================================================================
+
+-- Whether an MMC1 lets the program at the RAM, whichever half of the pattern tables the picture chip is
+-- at. On SNROM the bank there counts too. https://www.nesdev.org/wiki/MMC1#SNROM
+abbrev pub mmc1_ram_open : (snrom mmc1a : Bool) → Mmc1 → Bool
+mmc1_ram_open snrom mmc1a b =
+    (mmc1a || eqb (bit_and b.prg_bank 16) 0)
+        && (not snrom
+            || (eqb (bit_and b.chr_bank0 16) 0
+                && (eqb (bit_and b.control 16) 0 || eqb (bit_and b.chr_bank1 16) 0)))
+
+-- What an MMC1's RAM goes by besides its registers: `cart_is_snrom`, and whether the bank comes from the
+-- line of a large pattern memory. (`chr_seen` is the size of pattern RAM.)
+abbrev pub snrom_seen : Cart → Bool
+snrom_seen c =
+    eqb (length c.rom.chr) 0
+        && leb (chr_seen c) 8192
+        && leb (length c.rom.prg) 262144
+        && leb (length c.prg_ram) 8192
+
+abbrev pub large_seen : Cart → Bool
+large_seen c = ltb 8192 (length c.rom.chr) || ltb 8192 (chr_seen c)
+
+-- Whether a read at $6000-$7FFF is one of cartridge RAM.
+abbrev pub opened : (snrom mmc1a : Bool) → Board → Bool
+opened snrom mmc1a board = elim board [
+    Board.Mmc1 b ↦ mmc1_ram_open snrom mmc1a b
+    | Board.Mmc3 b ↦ not (mmc3_is_mmc6 b) && b.prg_ram_enable
+    | _ ↦ true
+]
+
+abbrev pub ram_open : Cart → Bool
+ram_open c = opened (snrom_seen c) (has_mmc1a c) c.board
+
+-- Whether a write there does nothing but store the byte. NINA-001 has its registers there.
+-- https://www.nesdev.org/wiki/INES_Mapper_034
+abbrev pub ram_writes : Board → Bool
+ram_writes board = elim board [
+    Board.Mmc3 b ↦ not b.prg_ram_write_protect
+    | Board.Nina001 _ ↦ false
+    | _ ↦ true
+]
+
+-- Where in `len` bytes of cartridge RAM the board puts `addr`.
+abbrev pub ram_place : (large : Bool) → Board → (len addr : ℕ) → ℕ
+ram_place large board len addr = elim board [
+    Board.Mmc1 b ↦ mmc1_prg_ram_offset b len large addr
+    | _ ↦ (addr - 24576) % len
+]
+
+abbrev pub cart_ram_place : Cart → (addr : ℕ) → ℕ
+cart_ram_place c addr = ram_place (large_seen c) c.board (length c.prg_ram) addr
+
+lets_in : (snrom mmc1a : Bool) (b : Mmc1) → mmc1_ram_open snrom mmc1a b ≡ true
+    → mmc1_prg_ram_enabled_for b snrom mmc1a ≡ true
+lets_in snrom mmc1a b h =
+    let half : Bool = eqb (bit_and b.control 16) 0 || not b.ppu_a12 in
+    elim (either half) [
+        inl t ↦
+            let bank : mmc1_active_chr_bank b ≡ b.chr_bank0 = if_true b.chr_bank0 b.chr_bank1 t in
+            grind only (h, bank)
+        | inr f ↦
+            let bank : mmc1_active_chr_bank b ≡ b.chr_bank1 = if_false b.chr_bank0 b.chr_bank1 f in
+            grind only (h, bank, f)
+    ]
 
 pub ram_read :
-    (c : Cart) (b : Board) (a : ℕ)
-    → rom_paged b ≡ true
+    (c : Cart) (a : ℕ)
+    → rom_paged c.board ≡ true
+    → ram_open c ≡ true
     → 24576 ≤ a
     → a < 32768
-    → cart_cpu_read (record c { board = b }) a ≡ read_prg_ram c.prg_ram a
-ram_read c b a hb ha hl =
+    → 0 < length c.prg_ram
+    → cart_cpu_read c a ≡ get_elem? c.prg_ram (cart_ram_place c a)
+ram_read c a hb ho ha hl some =
     let h0 : leb 32768 a ≡ false = grind (hl) in
     let h1 : leb 24576 a ≡ true = grind (ha) in
-    elim b as (λ k. rom_paged k ≡ true
-        → cart_cpu_read (record c { board = k }) a ≡ read_prg_ram c.prg_ram a) [
-        Board.Nrom ↦ λ _. rw (h0, h1) refl
-        | Board.Uxrom _ ↦ λ _. rw (h0, h1) refl
-        | Board.Cnrom _ ↦ λ _. rw (h0, h1) refl
-        | Board.Axrom _ ↦ λ _. rw (h0, h1) refl
-        | Board.Bnrom _ ↦ λ _. rw (h0, h1) refl
-        | Board.Nina001 _ ↦ λ _. rw (h0, h1) refl
-        | Board.Gxrom _ ↦ λ _. rw (h0, h1) refl
-        | Board.ColorDreams _ ↦ λ _. rw (h0, h1) refl
-        | Board.Cprom _ ↦ λ _. rw (h0, h1) refl
-        | Board.Camerica _ ↦ λ _. rw (h0, h1) refl
-        | _ ↦ λ bad. absurd (cc only (bad))
-    ] hb
+    let h2 : eqb (length c.prg_ram) 0 ≡ false = grind (some) in
+    let P : Board → Type 0 = λ k.
+        cart_cpu_read (record c { board = k }) a
+            ≡ get_elem? c.prg_ram (cart_ram_place (record c { board = k }) a) in
+    elim c.board as (λ k. rom_paged k ≡ true → ram_open (record c { board = k }) ≡ true → P k) [
+        Board.Nrom ↦ λ _ _. rw (h0, h1, h2) refl
+        | Board.Mmc1 b ↦ λ _ o.
+            let open_ : mmc1_prg_ram_enabled_for b (cart_is_snrom c) (has_mmc1a c) ≡ true =
+                lets_in (cart_is_snrom c) (has_mmc1a c) b o in
+            rw (h0, h1, open_, h2) refl
+        | Board.Uxrom _ ↦ λ _ _. rw (h0, h1, h2) refl
+        | Board.Cnrom _ ↦ λ _ _. rw (h0, h1, h2) refl
+        | Board.Mmc3 b ↦ λ _ o.
+            let six : mmc3_is_mmc6 b ≡ false = grind only (o) in
+            let on : b.prg_ram_enable ≡ true = grind only (o) in
+            rw (h0, h1, six, on, h2) refl
+        | Board.Axrom _ ↦ λ _ _. rw (h0, h1, h2) refl
+        | Board.Bnrom _ ↦ λ _ _. rw (h0, h1, h2) refl
+        | Board.Nina001 _ ↦ λ _ _. rw (h0, h1, h2) refl
+        | Board.Gxrom _ ↦ λ _ _. rw (h0, h1, h2) refl
+        | Board.ColorDreams _ ↦ λ _ _. rw (h0, h1, h2) refl
+        | Board.Cprom _ ↦ λ _ _. rw (h0, h1, h2) refl
+        | Board.Camerica _ ↦ λ _ _. rw (h0, h1, h2) refl
+        | Board.Mmc24 _ ↦ λ _ _. rw (h0, h1, h2) refl
+        | _ ↦ λ bad _. absurd (cc only (bad))
+    ] hb ho
 
+mmc3_writes :
+    (c : Cart) (b : Mmc3) (a v : ℕ)
+    → ram_open (record c { board = Board.Mmc3 b }) ≡ true
+    → ram_writes (Board.Mmc3 b) ≡ true
+    → leb 32768 a ≡ false
+    → leb 24576 a ≡ true
+    → ltb a 32768 ≡ true
+    → eqb (length c.prg_ram) 0 ≡ false
+    → cart_cpu_write (record c { board = Board.Mmc3 b }) a v
+        ≡ record c { board = Board.Mmc3 b; prg_ram = set c.prg_ram ((a - 24576) % length c.prg_ram) v }
+unfolding mmc3_cpu_write_board
+mmc3_writes c b a v o w h0 h1 h2 h4 =
+    let six : mmc3_is_mmc6 b ≡ false = grind only (o) in
+    let on : b.prg_ram_enable ≡ true = grind only (o) in
+    let free : b.prg_ram_write_protect ≡ false = grind only (w) in
+    rw (h0, h1, h2, six, on, free, h4) refl
+
+-- An MMC1 remembers the write.
 pub ram_write :
-    (c : Cart) (b : Board) (a v : ℕ)
-    → ram_paged b ≡ true
+    (c : Cart) (a v : ℕ)
+    → rom_paged c.board ≡ true
+    → ram_open c ≡ true
+    → ram_writes c.board ≡ true
     → 24576 ≤ a
     → a < 32768
-    → cart_cpu_write (record c { board = b }) a v
-        ≡ record c { board = b; prg_ram = write_prg_ram c.prg_ram a v }
-ram_write c b a v hb ha hl =
+    → 0 < length c.prg_ram
+    → cart_cpu_write c a v ≡ worked 2 (set c.prg_ram (cart_ram_place c a) v) c
+ram_write c a v hb ho hw ha hl some =
     let h0 : leb 32768 a ≡ false = grind (hl) in
     let h1 : leb 24576 a ≡ true = grind (ha) in
     let h2 : ltb a 32768 ≡ true = grind (hl) in
     let h3 : leb 49152 a ≡ false = grind (hl) in
-    elim b as (λ k. ram_paged k ≡ true
-        → cart_cpu_write (record c { board = k }) a v
-            ≡ record c { board = k; prg_ram = write_prg_ram c.prg_ram a v }) [
-        Board.Nrom ↦ λ _. rw (h1, h2) refl
-        | Board.Uxrom _ ↦ λ _. rw (h0, h1, h2) refl
-        | Board.Cnrom _ ↦ λ _. rw (h0, h1, h2) refl
-        | Board.Axrom _ ↦ λ _. rw (h0, h1, h2) refl
-        | Board.Bnrom _ ↦ λ _. rw (h0, h1, h2) refl
-        | Board.Gxrom _ ↦ λ _. rw (h0, h1, h2) refl
-        | Board.ColorDreams _ ↦ λ _. rw (h0, h1, h2) refl
-        | Board.Cprom _ ↦ λ _. rw (h0, h1, h2) refl
-        | Board.Camerica _ ↦ λ _. rw (h3, h0, h1, h2) refl
-        | _ ↦ λ bad. absurd (cc only (bad))
-    ] hb
+    let h4 : eqb (length c.prg_ram) 0 ≡ false = grind (some) in
+    let h5 : leb 40960 a ≡ false = grind (hl) in
+    let P : Board → Type 0 = λ k.
+        cart_cpu_write (record c { board = k }) a v
+            ≡ worked 2 (set c.prg_ram (cart_ram_place (record c { board = k }) a) v) (record c { board = k }) in
+    elim c.board as (λ k. rom_paged k ≡ true → ram_open (record c { board = k }) ≡ true
+        → ram_writes k ≡ true → P k) [
+        Board.Nrom ↦ λ _ _ _. rw (h1, h2, h4) refl
+        | Board.Mmc1 b ↦ λ _ o _.
+            let open_ : mmc1_prg_ram_enabled_for b (cart_is_snrom c) (has_mmc1a c) ≡ true =
+                lets_in (cart_is_snrom c) (has_mmc1a c) b o in
+            rw (h0, h1, h2, open_, h4) refl
+        | Board.Uxrom _ ↦ λ _ _ _. rw (h0, h1, h2, h4) refl
+        | Board.Cnrom _ ↦ λ _ _ _. rw (h0, h1, h2, h4) refl
+        | Board.Mmc3 b ↦ λ _ o w. mmc3_writes c b a v o w h0 h1 h2 h4
+        | Board.Axrom _ ↦ λ _ _ _. rw (h0, h1, h2, h4) refl
+        | Board.Bnrom _ ↦ λ _ _ _. rw (h0, h1, h2, h4) refl
+        | Board.Gxrom _ ↦ λ _ _ _. rw (h0, h1, h2, h4) refl
+        | Board.ColorDreams _ ↦ λ _ _ _. rw (h0, h1, h2, h4) refl
+        | Board.Cprom _ ↦ λ _ _ _. rw (h0, h1, h2, h4) refl
+        | Board.Camerica _ ↦ λ _ _ _. rw (h3, h0, h1, h2, h4) refl
+        | Board.Mmc24 _ ↦ λ _ _ _. rw (h5, h1, h2, h4) refl
+        | Board.Nina001 _ ↦ λ _ _ bad. absurd (cc only (bad))
+        | _ ↦ λ bad _ _. absurd (cc only (bad))
+    ] hb ho hw
 
 -- ============================================================================
 -- Pages
@@ -202,6 +395,30 @@ page_back a = omega
 
 page_small : (a : ℕ) → a % 4096 < 4096
 page_small a = omega
+
+place_8k :
+    (len bank a : ℕ) → 0 < len → len % 4096 ≡ 0
+    → bank_offset len 8192 bank a ≡ bank_offset len 8192 bank (page_of a) + a % 4096
+place_8k len bank a hl hlen =
+    let j = a % 4096 in
+    let q = bank % (len / 8192) in
+    let x = q * 8192 + bit_and (page_of a) 8191 in
+    let m0 : bit_and (page_of a) 8191 ≡ page_of a % 8192 = bit_and-two-pow-sub-one 13 (page_of a) in
+    let m1 : bit_and a 8191 ≡ a % 8192 = bit_and-two-pow-sub-one 13 a in
+    let small : j < 4096 = page_small a in
+    let within : bit_and a 8191 ≡ bit_and (page_of a) 8191 + j = omega (m0, m1) in
+    let whole : x % 4096 ≡ 0 = omega (m0) in
+    let sum : q * 8192 + bit_and a 8191 ≡ x + j = omega (within) in
+    let few : a % len ≡ page_of a % len + j =
+        ap (λ (y : ℕ). y % len) (sym (page_back a)) ∙ in_page (page_of a) j len (page_whole a) small hl hlen in
+    let many : (q * 8192 + bit_and a 8191) % len ≡ x % len + j =
+        ap (λ (y : ℕ). y % len) sum ∙ in_page x j len whole small hl hlen in
+    elim (eqb (len / 8192) 0) as (λ none.
+        cond none (a % len) ((q * 8192 + bit_and a 8191) % len)
+        ≡ cond none (page_of a % len) (x % len) + j) [
+        true ↦ few
+        | false ↦ many
+    ]
 
 place_16k :
     (len bank a : ℕ) → 0 < len → len % 4096 ≡ 0
@@ -251,33 +468,117 @@ place_32k len bank a hl hlen =
         | false ↦ many
     ]
 
-side_split : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
-side_split true = inl refl
-side_split false = inr refl
-
--- An address and its page are on the same side of $C000.
-same_side : (a : ℕ) → ltb a 49152 ≡ ltb (page_of a) 49152
-same_side a =
-    elim (side_split (ltb a 49152)) [
+-- An address and its page are on the same side of a page's beginning.
+below : (edge a : ℕ) → edge % 4096 ≡ 0 → ltb a edge ≡ ltb (page_of a) edge
+below edge a whole =
+    elim (either (ltb a edge)) [
         inl h ↦
-            let n : a < 49152 = grind (h) in
-            let m : page_of a < 49152 = omega (n) in
-            let e : ltb (page_of a) 49152 ≡ true = grind (m) in
+            let n : a < edge = grind (h) in
+            let m : page_of a < edge = omega (n) in
+            let e : ltb (page_of a) edge ≡ true = grind (m) in
             h ∙ sym e
         | inr h ↦
-            let n : 49152 ≤ a = grind (h) in
-            let m : 49152 ≤ page_of a = omega (n) in
-            let e : ltb (page_of a) 49152 ≡ false = grind (m) in
+            let n : edge ≤ a = grind (h) in
+            let m : edge ≤ page_of a = omega (n, whole) in
+            let e : ltb (page_of a) edge ≡ false = grind (m) in
             h ∙ sym e
     ]
 
+above : (edge a : ℕ) → edge % 4096 ≡ 0 → leb edge a ≡ leb edge (page_of a)
+above edge a whole =
+    elim (either (leb edge a)) [
+        inl h ↦
+            let n : edge ≤ a = grind (h) in
+            let m : edge ≤ page_of a = omega (n, whole) in
+            let e : leb edge (page_of a) ≡ true = grind (m) in
+            h ∙ sym e
+        | inr h ↦
+            let n : a < edge = grind (h) in
+            let m : page_of a < edge = omega (n) in
+            let e : leb edge (page_of a) ≡ false = grind (m) in
+            h ∙ sym e
+    ]
+
+-- So a bank that goes by such a side goes for the whole page.
 place_fixed :
     (len bank a : ℕ) → 0 < len → len % 4096 ≡ 0
     → upper_fixed len bank a ≡ upper_fixed len bank (page_of a) + a % 4096
 place_fixed len bank a hl hlen =
     place_16k len (cond (ltb a 49152) bank (last_bank len 16384)) a hl hlen
     ∙ ap (λ (s : Bool). bank_offset len 16384 (cond s bank (last_bank len 16384)) (page_of a) + a % 4096)
-        (same_side a)
+        (below 49152 a refl)
+
+chosen_page : {x y z x1 y1 z1 : ℕ} (p q : Bool) (j : ℕ) → x ≡ x1 + j → y ≡ y1 + j → z ≡ z1 + j
+    → cond p x (cond q y z) ≡ cond p x1 (cond q y1 z1) + j
+chosen_page true _ j hx _ _ = hx
+chosen_page false true j _ hy _ = hy
+chosen_page false false j _ _ hz = hz
+
+either_page : {x y x1 y1 : ℕ} (p : Bool) (j : ℕ) → x ≡ x1 + j → y ≡ y1 + j
+    → cond p x y ≡ cond p x1 y1 + j
+either_page true j hx _ = hx
+either_page false j _ hy = hy
+
+mmc1_page :
+    (mmc1a : Bool) (b : Mmc1) (len a : ℕ) → 0 < len → len % 4096 ≡ 0
+    → mmc1_place mmc1a b len a ≡ mmc1_place mmc1a b len (page_of a) + a % 4096
+mmc1_page mmc1a b len a hl hlen =
+    let x : ℕ = mmc1_chosen b len in
+    let y : ℕ = mmc1_first mmc1a b len in
+    let z : ℕ = mmc1_last mmc1a b len in
+    let whole : bank_offset len 32768 (x / 2) a ≡ bank_offset len 32768 (x / 2) (page_of a) + a % 4096 =
+        place_32k len (x / 2) a hl hlen in
+    let two : bank_offset len 16384 (cond (leb 49152 a) x y) a
+        ≡ bank_offset len 16384 (cond (leb 49152 (page_of a)) x y) (page_of a) + a % 4096 =
+        place_16k len (cond (leb 49152 a) x y) a hl hlen
+        ∙ ap (λ (s : Bool). bank_offset len 16384 (cond s x y) (page_of a) + a % 4096) (above 49152 a refl) in
+    let three : bank_offset len 16384 (cond (ltb a 49152) x z) a
+        ≡ bank_offset len 16384 (cond (ltb (page_of a) 49152) x z) (page_of a) + a % 4096 =
+        place_16k len (cond (ltb a 49152) x z) a hl hlen
+        ∙ ap (λ (s : Bool). bank_offset len 16384 (cond s x z) (page_of a) + a % 4096) (below 49152 a refl) in
+    chosen_page (leb (bit_and (b.control / 4) 3) 1) (eqb (bit_and (b.control / 4) 3) 2) (a % 4096)
+        whole two three
+
+mmc3_page :
+    (b : Mmc3) (len a : ℕ) → 32768 ≤ a → 0 < len → len % 4096 ≡ 0
+    → bank_offset len 8192 (mmc3_prg_bank b len a) a
+        ≡ bank_offset len 8192 (mmc3_prg_bank b len (page_of a)) (page_of a) + a % 4096
+mmc3_page b len a ha hl hlen =
+    let slot : (a - 32768) / 8192 ≡ (page_of a - 32768) / 8192 = omega (ha) in
+    let bank_at : ℕ → ℕ = λ (s : ℕ).
+        let mode1 = not (eqb (bit_and b.bank_select 64) 0) in
+        cond (eqb s 0)
+            (cond mode1 (second_last_bank len 8192) (get_or b.regs 6 0))
+            (cond (eqb s 1)
+                (get_or b.regs 7 0)
+                (cond (eqb s 2)
+                    (cond mode1 (get_or b.regs 6 0) (second_last_bank len 8192))
+                    (last_bank len 8192))) in
+    place_8k len (mmc3_prg_bank b len a) a hl hlen
+    ∙ ap (λ (s : ℕ). bank_offset len 8192 (bank_at s) (page_of a) + a % 4096) slot
+
+mmc24_page :
+    (b : Mmc24) (len a : ℕ) → 0 < len → len % 4096 ≡ 0
+    → mmc24_place b len a ≡ mmc24_place b len (page_of a) + a % 4096
+mmc24_page b len a hl hlen =
+    let third : ℕ = cond (ltb (len / 8192) 3) 0 (len / 8192 - 3) in
+    let bank_at : (p q r : Bool) → ℕ = λ (p q r : Bool).
+        cond p b.prg_bank (cond q third (cond r (second_last_bank len 8192) (last_bank len 8192))) in
+    let small : bank_offset len 8192 (mmc2_prg_bank b len a) a
+        ≡ bank_offset len 8192 (mmc2_prg_bank b len (page_of a)) (page_of a) + a % 4096 =
+        place_8k len (mmc2_prg_bank b len a) a hl hlen
+        ∙ (λ i. bank_offset len 8192
+                (bank_at (below 40960 a refl i) (below 49152 a refl i) (below 57344 a refl i))
+                (page_of a)
+            + a % 4096) in
+    let large = place_fixed len b.prg_bank a hl hlen in
+    elim b.is_mmc4 as (λ (t : Bool).
+        cond t (upper_fixed len b.prg_bank a) (bank_offset len 8192 (mmc2_prg_bank b len a) a)
+        ≡ cond t (upper_fixed len b.prg_bank (page_of a))
+            (bank_offset len 8192 (mmc2_prg_bank b len (page_of a)) (page_of a)) + a % 4096) [
+        true ↦ large
+        | false ↦ small
+    ]
 
 place_flat :
     (len a : ℕ) → 32768 ≤ a → 0 < len → len % 4096 ≡ 0
@@ -291,27 +592,100 @@ place_flat len a ha hl hlen =
 
 -- What follows a page's beginning follows its place.
 pub rom_place_page :
-    (b : Board) (len a : ℕ) → 32768 ≤ a → 0 < len → len % 4096 ≡ 0
-    → rom_place b len a ≡ rom_place b len (page_of a) + a % 4096
-rom_place_page b len a ha hl hlen =
+    (mmc1a : Bool) (b : Board) (len a : ℕ) → 32768 ≤ a → 0 < len → len % 4096 ≡ 0
+    → rom_place mmc1a b len a ≡ rom_place mmc1a b len (page_of a) + a % 4096
+rom_place_page mmc1a b len a ha hl hlen =
     let flat = place_flat len a ha hl hlen in
-    elim b as (λ k. rom_place k len a ≡ rom_place k len (page_of a) + a % 4096) [
-        Board.Uxrom u ↦ place_fixed len u.bank a hl hlen
+    elim b as (λ k. rom_place mmc1a k len a ≡ rom_place mmc1a k len (page_of a) + a % 4096) [
+        Board.Mmc1 u ↦ mmc1_page mmc1a u len a hl hlen
+        | Board.Uxrom u ↦ place_fixed len u.bank a hl hlen
+        | Board.Mmc3 u ↦ mmc3_page u len a ha hl hlen
         | Board.Camerica u ↦ place_fixed len u.prg_bank a hl hlen
         | Board.Axrom u ↦ place_32k len u.prg_bank a hl hlen
         | Board.Bnrom u ↦ place_32k len u.prg_bank a hl hlen
         | Board.Nina001 u ↦ place_32k len u.prg_bank a hl hlen
         | Board.Gxrom u ↦ place_32k len u.prg_bank a hl hlen
         | Board.ColorDreams u ↦ place_32k len u.prg_bank a hl hlen
+        | Board.Mmc24 u ↦ mmc24_page u len a hl hlen
         | _ ↦ flat
     ]
 
-pub ram_place_page :
+flat_page :
     (len a : ℕ) → 24576 ≤ a → 0 < len → len % 4096 ≡ 0
     → (a - 24576) % len ≡ (page_of a - 24576) % len + a % 4096
-ram_place_page len a ha hl hlen =
+flat_page len a ha hl hlen =
     let j = a % 4096 in
     let x = page_of a - 24576 in
     let whole : x % 4096 ≡ 0 = omega (ha) in
     let sum : a - 24576 ≡ x + j = omega (ha) in
     ap (λ (y : ℕ). y % len) sum ∙ in_page x j len whole (page_small a) hl hlen
+
+pub ram_place_page :
+    (large : Bool) (b : Board) (len a : ℕ) → 24576 ≤ a → 0 < len → len % 4096 ≡ 0
+    → ram_place large b len a ≡ ram_place large b len (page_of a) + a % 4096
+ram_place_page large b len a ha hl hlen =
+    let flat = flat_page len a ha hl hlen in
+    let bank : (n : ℕ) → bank_offset len 8192 n a ≡ bank_offset len 8192 n (page_of a) + a % 4096 =
+        λ n. place_8k len n a hl hlen in
+    elim b as (λ k. ram_place large k len a ≡ ram_place large k len (page_of a) + a % 4096) [
+        Board.Mmc1 u ↦
+            chosen_page (ltb len 16384) (leb 32768 len) (a % 4096) flat
+                (bank (bit_and (u.chr_bank0 / 4) 3))
+                (either_page large (a % 4096)
+                    (bank (bit_and (u.chr_bank0 / 16) 1))
+                    (bank (bit_and (u.chr_bank0 / 8) 1)))
+        | _ ↦ flat
+    ]
+
+-- ============================================================================
+-- What a block of instructions and the picture chip leave as it was
+-- ============================================================================
+
+pub same_rom_paged : (c k : Cart) → Like c k → rom_paged k.board ≡ rom_paged c.board
+same_rom_paged c k h =
+    bare_through rom_paged
+        (λ b. elim b as (λ x. rom_paged (bare x) ≡ rom_paged x) [ Board.Mmc1 _ ↦ refl | _ ↦ refl ])
+        k.board c.board h.0
+
+pub same_rom_place : (c k : Cart) (a : ℕ) → Like c k → cart_rom_place k a ≡ cart_rom_place c a
+same_rom_place c k a h =
+    ap (λ (r : Rom). rom_place (eqb r.header.mapper 155) k.board (length r.prg) a) h.1
+    ∙ bare_through (λ (b : Board). rom_place (has_mmc1a c) b (length c.rom.prg) a)
+        (λ b. elim b as (λ x. rom_place (has_mmc1a c) (bare x) (length c.rom.prg) a
+            ≡ rom_place (has_mmc1a c) x (length c.rom.prg) a) [ Board.Mmc1 _ ↦ refl | _ ↦ refl ])
+        k.board c.board h.0
+
+pub same_ram_open : (c k : Cart) → Like c k → ram_open k ≡ ram_open c
+same_ram_open c k h =
+    (λ i. opened
+        (eqb (length (h.1 i).chr) 0
+            && leb (h.3 i) 8192
+            && leb (length (h.1 i).prg) 262144
+            && leb (h.2 i) 8192)
+        (eqb (h.1 i).header.mapper 155)
+        k.board)
+    ∙ bare_through (opened (snrom_seen c) (has_mmc1a c))
+        (λ b. elim b as (λ x.
+            opened (snrom_seen c) (has_mmc1a c) (bare x) ≡ opened (snrom_seen c) (has_mmc1a c) x) [
+            Board.Mmc1 _ ↦ refl
+            | _ ↦ refl
+        ])
+        k.board c.board h.0
+
+pub same_ram_writes : (c k : Cart) → Like c k → ram_writes k.board ≡ ram_writes c.board
+same_ram_writes c k h =
+    bare_through ram_writes
+        (λ b. elim b as (λ x. ram_writes (bare x) ≡ ram_writes x) [ Board.Mmc1 _ ↦ refl | _ ↦ refl ])
+        k.board c.board h.0
+
+pub same_ram_place : (c k : Cart) (a : ℕ) → Like c k → cart_ram_place k a ≡ cart_ram_place c a
+same_ram_place c k a h =
+    let len : ℕ = length c.prg_ram in
+    let large : Bool = large_seen c in
+    (λ i. ram_place (ltb 8192 (length (h.1 i).chr) || ltb 8192 (h.3 i)) k.board (h.2 i) a)
+    ∙ bare_through (λ (b : Board). ram_place large b len a)
+        (λ b. elim b as (λ x. ram_place large (bare x) len a ≡ ram_place large x len a) [
+            Board.Mmc1 _ ↦ refl
+            | _ ↦ refl
+        ])
+        k.board c.board h.0

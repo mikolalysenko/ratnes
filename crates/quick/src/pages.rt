@@ -1,7 +1,10 @@
 //! Where the processor finds the cartridge's memory, page by page.
 #![dialect(Rust)]
 
-use cart::board::{bank_offset, last_bank};
+use cart::board::mmc1::Mmc1;
+use cart::board::mmc24::Mmc24;
+use cart::board::mmc3::{Mmc3, Mmc3Revision};
+use cart::board::{bank_offset, last_bank, second_last_bank};
 use cart::{Board, Cart};
 use cpu::block::{Map, NONE};
 
@@ -24,28 +27,28 @@ pub fn covers(cart: &Cart) -> bool
     ensures sem { result ≡ true → specs.Covered cart.now }
 {
     let len = cart.rom.prg.len();
-    rom_paged(&cart.board) && len > 0 && len % 4096 == 0 && len < NONE as usize && cart.prg_ram.len() < NONE as usize
+    rom_paged(&cart.board) && len > 0 && len % 4096 == 0 && len < NONE as usize
+        && cart.prg_ram.len() < NONE as usize && cooldown(&cart.board) <= 2
 }
 
 fn rom_paged(board: &Board) -> bool
     ensures sem { result ≡ specs.rom_paged board.now }
 {
     match board {
-        Board::Nrom | Board::Uxrom(_) | Board::Cnrom(_) | Board::Axrom(_) | Board::Bnrom(_)
-        | Board::Nina001(_) | Board::Gxrom(_) | Board::ColorDreams(_) | Board::Cprom(_)
-        | Board::Camerica(_) => true,
+        Board::Nrom | Board::Mmc1(_) | Board::Uxrom(_) | Board::Cnrom(_) | Board::Mmc3(_)
+        | Board::Axrom(_) | Board::Bnrom(_) | Board::Nina001(_) | Board::Gxrom(_)
+        | Board::ColorDreams(_) | Board::Cprom(_) | Board::Camerica(_) | Board::Mmc24(_) => true,
         _ => false,
     }
 }
 
-/// Whether the board has no registers among cartridge RAM's addresses.
-fn ram_paged(board: &Board) -> bool
-    ensures sem { result ≡ specs.ram_paged board.now }
+/// For how many cycles an MMC1 still ignores writes.
+fn cooldown(board: &Board) -> u8
+    ensures sem { result ≡ specs.cooldown board.now }
 {
     match board {
-        Board::Nrom | Board::Uxrom(_) | Board::Cnrom(_) | Board::Axrom(_) | Board::Bnrom(_)
-        | Board::Gxrom(_) | Board::ColorDreams(_) | Board::Cprom(_) | Board::Camerica(_) => true,
-        _ => false,
+        Board::Mmc1(b) => b.write_cooldown,
+        _ => 0,
     }
 }
 
@@ -55,14 +58,13 @@ pub fn find(cart: &Cart, irq: bool) -> Map
     ensures table { specs.Table cart.now result }
     ensures rest { (result.irq ≡ irq) × (result.status_until ≡ 0) }
 {
-    let len = cart.prg_ram.len();
     Map {
         prg: [
             rom_page(cart, 0x8000), rom_page(cart, 0x9000), rom_page(cart, 0xA000), rom_page(cart, 0xB000),
             rom_page(cart, 0xC000), rom_page(cart, 0xD000), rom_page(cart, 0xE000), rom_page(cart, 0xF000),
         ],
-        wram: [ram_page(len, 0), ram_page(len, 0x1000)],
-        wram_writes: ram_paged(&cart.board),
+        wram: [ram_page(cart, 0x6000), ram_page(cart, 0x7000)],
+        wram_writes: ram_writes(&cart.board),
         // These boards answer nothing below 0x6000.
         hollow: true,
         top: 0x1_0000,
@@ -72,20 +74,25 @@ pub fn find(cart: &Cart, irq: bool) -> Map
     }
 }
 
+// Program ROM.
+
 /// Where program ROM has the page at `addr`.
 fn rom_page(cart: &Cart, addr: u16) -> u32
     requires covered { (32768 ≤ addr) × specs.Covered cart.now }
-    ensures sem { result ≡ specs.rom_place cart.now.board (specs.prg_length cart.now) addr }
+    ensures sem { result ≡ specs.cart_rom_place cart.now addr }
 {
     let len = cart.rom.prg.len();
     let at = match &cart.board {
+        Board::Mmc1(b) => mmc1_rom(b, cart.rom.header.mapper == 155, len, addr),
         Board::Uxrom(b) => upper_fixed(len, b.bank, addr),
+        Board::Mmc3(b) => bank_offset(len, 0x2000, mmc3_bank(b, len, addr), addr),
         Board::Camerica(b) => upper_fixed(len, b.prg_bank, addr),
         Board::Axrom(b) => bank_offset(len, 0x8000, b.prg_bank as usize, addr),
         Board::Bnrom(b) => bank_offset(len, 0x8000, b.prg_bank as usize, addr),
         Board::Nina001(b) => bank_offset(len, 0x8000, b.prg_bank as usize, addr),
         Board::Gxrom(b) => bank_offset(len, 0x8000, b.prg_bank as usize, addr),
         Board::ColorDreams(b) => bank_offset(len, 0x8000, b.prg_bank as usize, addr),
+        Board::Mmc24(b) => mmc24_rom(b, len, addr),
         _ => (addr - 0x8000) as usize % len,
     };
     at as u32
@@ -102,10 +109,202 @@ fn upper_fixed(len: usize, bank: u8, addr: u16) -> usize
     bank_offset(len, 0x4000, bank, addr)
 }
 
-/// Where cartridge RAM of `len` bytes has the page that begins `at` bytes after 0x6000.
-fn ram_page(len: usize, at: usize) -> u32
-    requires small { (len < 4294967295) × (at ≤ 4096) }
-    ensures sem { result ≡ specs.ram_place len at }
+/// One bank of 32 KiB, or two of 16 KiB of which one stays where it is.
+/// https://www.nesdev.org/wiki/MMC1#Banks
+fn mmc1_rom(b: &Mmc1, mmc1a: bool, len: usize, addr: u16) -> usize
+    requires some { 0 < len }
+    ensures inside { result < len }
+    ensures sem { result ≡ specs.mmc1_place mmc1a b.now len addr }
 {
-    if len > 0 && len % 4096 == 0 { (at % len) as u32 } else { NONE }
+    let mode = (b.control >> 2) & 3;
+    let chosen = mmc1_outer(b, len) | (b.prg_bank & 0x0F) as usize;
+    if mode <= 1 {
+        return bank_offset(len, 0x8000, chosen >> 1, addr);
+    }
+    if mode == 2 {
+        let bank = if addr >= 0xC000 { chosen } else { mmc1_first(b, mmc1a, len) };
+        return bank_offset(len, 0x4000, bank, addr);
+    }
+    let bank = if addr < 0xC000 { chosen } else { mmc1_last(b, mmc1a, len) };
+    bank_offset(len, 0x4000, bank, addr)
+}
+
+/// In program ROM of more than 256 KiB a pattern register chooses the half.
+/// https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM
+fn mmc1_outer(b: &Mmc1, len: usize) -> usize
+    ensures sem { result ≡ specs.mmc1_outer b.now len }
+{
+    if len > 0x40000 { (b.chr_bank0 & 0x10) as usize } else { 0 }
+}
+
+fn mmc1_first(b: &Mmc1, mmc1a: bool, len: usize) -> usize
+    ensures sem { result ≡ specs.mmc1_first mmc1a b.now len }
+{
+    let outer = mmc1_outer(b, len);
+    if mmc1a && (b.prg_bank & 0x10) != 0 { outer | ((b.prg_bank & 0x0F) & 0x08) as usize } else { outer }
+}
+
+fn mmc1_last(b: &Mmc1, mmc1a: bool, len: usize) -> usize
+    ensures sem { result ≡ specs.mmc1_last mmc1a b.now len }
+{
+    let outer = mmc1_outer(b, len);
+    if mmc1a && (b.prg_bank & 0x10) != 0 {
+        outer | ((b.prg_bank & 0x0F) & 0x08) as usize | 0x07
+    } else if len > 0x40000 {
+        outer | 0x0F
+    } else {
+        last_bank(len, 0x4000)
+    }
+}
+
+/// The bank of 8 KiB at `addr`. https://www.nesdev.org/wiki/MMC3#PRG_Banks
+fn mmc3_bank(b: &Mmc3, len: usize, addr: u16) -> usize
+    requires in_range { 32768 ≤ addr }
+    ensures sem { result ≡ specs.mmc3_prg_bank b.now len addr }
+{
+    let swapped = (b.bank_select & 0x40) != 0;
+    match (addr as usize - 0x8000) >> 13 {
+        0 => {
+            if swapped {
+                second_last_bank(len, 0x2000)
+            } else {
+                b.bank(6)
+            }
+        }
+        1 => b.bank(7),
+        2 => {
+            if swapped {
+                b.bank(6)
+            } else {
+                second_last_bank(len, 0x2000)
+            }
+        }
+        _ => last_bank(len, 0x2000),
+    }
+}
+
+/// The MMC2 has a bank of 8 KiB to choose, the MMC4 one of 16 KiB.
+/// https://www.nesdev.org/wiki/MMC2#Banks
+/// https://www.nesdev.org/wiki/MMC4#Banks
+fn mmc24_rom(b: &Mmc24, len: usize, addr: u16) -> usize
+    requires some { (0 < len) × (32768 ≤ addr) }
+    ensures inside { result < len }
+    ensures sem { result ≡ specs.mmc24_place b.now len addr }
+{
+    if b.is_mmc4 {
+        return upper_fixed(len, b.prg_bank, addr);
+    }
+    bank_offset(len, 0x2000, mmc2_bank(b, len, addr), addr)
+}
+
+fn mmc2_bank(b: &Mmc24, len: usize, addr: u16) -> usize
+    requires in_range { 32768 ≤ addr }
+    ensures sem { result ≡ specs.mmc2_prg_bank b.now len addr }
+{
+    if addr < 0xA000 {
+        b.prg_bank as usize
+    } else if addr < 0xC000 {
+        let banks = len / 0x2000;
+        if banks < 3 { 0 } else { banks - 3 }
+    } else if addr < 0xE000 {
+        second_last_bank(len, 0x2000)
+    } else {
+        last_bank(len, 0x2000)
+    }
+}
+
+// Cartridge RAM.
+
+/// Where cartridge RAM has the page at `addr`, if the program can use it by pages.
+fn ram_page(cart: &Cart, addr: u16) -> u32
+    requires inside { (24576 ≤ addr) × (specs.ram_length cart.now < 4294967295) }
+    ensures sem { result ≡ specs.ram_page cart.now addr }
+{
+    let len = cart.prg_ram.len();
+    if !ram_open(cart) || len == 0 || len % 4096 != 0 {
+        return NONE;
+    }
+    let at = match &cart.board {
+        Board::Mmc1(b) => mmc1_ram(b, len, cart.rom.chr.len() > 0x2000 || chr_seen(cart) > 0x2000, addr),
+        _ => (addr as usize - 0x6000) % len,
+    };
+    at as u32
+}
+
+/// Whether the board lets the program at cartridge RAM, whatever the picture chip does.
+fn ram_open(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.ram_open cart.now }
+{
+    match &cart.board {
+        Board::Mmc1(b) => mmc1_ram_open(b, snrom(cart), cart.rom.header.mapper == 155),
+        Board::Mmc3(b) => !is_mmc6(b) && b.prg_ram_enable,
+        _ => true,
+    }
+}
+
+/// On SNROM a pattern register closes the RAM too, one that the picture chip's address chooses.
+/// https://www.nesdev.org/wiki/MMC1#SNROM
+fn mmc1_ram_open(b: &Mmc1, snrom: bool, mmc1a: bool) -> bool
+    ensures sem { result ≡ specs.mmc1_ram_open snrom mmc1a b.now }
+{
+    (mmc1a || b.prg_bank & 0x10 == 0)
+        && (!snrom || b.chr_bank0 & 0x10 == 0 && (b.control & 0x10 == 0 || b.chr_bank1 & 0x10 == 0))
+}
+
+fn is_mmc6(b: &Mmc3) -> bool
+    ensures sem { result ≡ specs.mmc3_is_mmc6 b.now }
+{
+    match b.revision {
+        Mmc3Revision::Mmc6 => true,
+        _ => false,
+    }
+}
+
+/// Whether a write there does nothing but store the byte.
+fn ram_writes(board: &Board) -> bool
+    ensures sem { result ≡ specs.ram_writes board.now }
+{
+    match board {
+        Board::Mmc3(b) => !b.prg_ram_write_protect,
+        Board::Nina001(_) => false,
+        _ => true,
+    }
+}
+
+/// How much pattern RAM there is, where the program's side of the board goes by it.
+fn chr_seen(cart: &Cart) -> usize
+    ensures sem { result ≡ specs.chr_seen cart.now }
+{
+    match &cart.board {
+        Board::Mmc1(_) => cart.chr_ram.len(),
+        _ => 0,
+    }
+}
+
+fn snrom(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.snrom_seen cart.now }
+{
+    cart.rom.chr.is_empty()
+        && chr_seen(cart) <= 0x2000
+        && cart.rom.prg.len() <= 0x40000
+        && cart.prg_ram.len() <= 0x2000
+}
+
+/// Where an MMC1 has cartridge RAM's byte for `addr`: a pattern register chooses the bank.
+/// https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM
+/// https://www.nesdev.org/wiki/MMC1#SZROM
+fn mmc1_ram(b: &Mmc1, len: usize, large_chr: bool, addr: u16) -> usize
+    requires some { (0 < len) × (24576 ≤ addr) }
+    ensures inside { result < len }
+    ensures sem { result ≡ specs.mmc1_prg_ram_offset b.now len large_chr addr }
+{
+    if len < 0x4000 {
+        (addr as usize - 0x6000) % len
+    } else if len >= 0x8000 {
+        bank_offset(len, 0x2000, ((b.chr_bank0 >> 2) & 3) as usize, addr)
+    } else if large_chr {
+        bank_offset(len, 0x2000, ((b.chr_bank0 >> 4) & 1) as usize, addr)
+    } else {
+        bank_offset(len, 0x2000, ((b.chr_bank0 >> 3) & 1) as usize, addr)
+    }
 }

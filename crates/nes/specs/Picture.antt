@@ -4,7 +4,8 @@
 -- the rest of the dots. Where the access is to memory that the picture chip has nothing to do with,
 -- neither sees the other, and the chip can do its dots later:
 --
---   `picture k`  the dots of `k` cycles in which nobody accesses the chip;
+--   `picture k`  the dots of `k` cycles in which nobody accesses the chip, and after those of each the
+--                part of the board's clock that has to do with the chip's bus (`cart_beside`);
 --   `side`       everything else that such a cycle does.
 --
 -- `cycle_behind` says that a cycle of a console whose picture chip is `k` cycles behind is `side` on
@@ -22,6 +23,8 @@ from Rattle.apu.specs use apu_clock, apu_dmc_request, apu_irq, apu_levels, apu_r
 from Rattle.apu.specs.Dmc use dmc_is_active
 from Rattle.cart.specs.Cart use
     cart_cpu_clock, cart_cpu_read, cart_cpu_read_ack, cart_cpu_write, cart_irq, cart_reset, cart_snoop_vram
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.specs.Sides use own_clock
 from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
 from Rattle.cpu.types use Cpu, Lines, Pins
 from Rattle.nes.specs.Clock use cpu_div, ppu_div, timing_spec
@@ -139,6 +142,16 @@ dots-alike r h (suc f) step until p v w c d hr =
 -- two comes first.
 abbrev pub Apart : (Cart → Type 0) → (Cart → Cart) → Type 0
 Apart q s = LooksAlike (λ k d. q k × (d ≡ s k))
+
+-- The same of a chip that owes whole cycles. `q i` is what holds while it owes `i`.
+abbrev pub Aside : (ℕ → Cart → Type 0) → (Cart → Cart) → Type 0
+Aside q s =
+  ((i : ℕ) → Apart (q (suc i)) s)
+  × ((i : ℕ) (k : Cart) → q (suc i) k → cart_beside 1 (s k) ≡ s (cart_beside 1 k))
+
+-- One cycle later it owes one less.
+abbrev pub Runs : (ℕ → Cart → Type 0) → Type 0
+Runs q = (i : ℕ) (k : Cart) → q (suc i) k → q i (cart_beside 1 k)
 
 abbrev with-cart : (Cart → Cart) → Dots → Dots
 with-cart s x = (x.0, s x.1, x.2, x.3)
@@ -302,12 +315,15 @@ lines-by t ends at h =
 -- The dots of whole cycles, and everything else
 -- ============================================================================
 
--- The dots of a cycle in which nobody accesses the picture chip.
+-- The dots of a cycle in which nobody accesses the picture chip, and what waits for them.
 abbrev pub picture_cycle : Nes → Output → (Nes × Output)
 picture_cycle nes out =
   let d = (timing_spec nes.region).cpu_div in
   let r = run_ppu_spec nes d out in
-  (record r.0 { clock = record r.0.clock { ppu_wait = r.0.clock.ppu_wait - d } }, r.1)
+  (record r.0 {
+     clock = record r.0.clock { ppu_wait = r.0.clock.ppu_wait - d };
+     cart = cart_beside 1 r.0.cart;
+   }, r.1)
 
 unfoldable pub picture : ℕ → (Nes × Output) → (Nes × Output)
 picture zero x = x
@@ -323,7 +339,7 @@ side nes pins byte next input = record nes {
   };
   cpu = next;
   apu = apu_clock nes.apu;
-  cart = cart_cpu_clock (touched pins byte nes.cart);
+  cart = own_clock (touched pins byte nes.cart);
   ram = stored nes.ram pins byte;
   bus = byte;
   internal_bus = byte;
@@ -332,10 +348,10 @@ side nes pins byte next input = record nes {
   reset_held = false;
 }
 
--- The lines that the processor sees in it, if the picture chip's is `nmi`.
-abbrev pub lines_of : Nes → Pins → (byte : ℕ) → (nmi : Bool) → Lines
-lines_of nes pins byte nmi = record {
-  irq = apu_irq nes.apu || cart_irq (touched pins byte nes.cart);
+-- The lines that the processor sees in it, if the picture chip's is `nmi` and the board's `line`.
+abbrev pub lines_of : Nes → (nmi line : Bool) → Lines
+lines_of nes nmi line = record {
+  irq = apu_irq nes.apu || line;
   nmi = nmi;
   rdy = true;
   reset = false;
@@ -352,21 +368,27 @@ DmaIdle d =
   × (d.dmc_disable_delay ≡ 0)
   × (d.dmc_after_load ≡ 0)
 
--- A cycle that the picture chip can do its dots after. `q` is what the access finds in the
--- cartridge, `q2` what it leaves there. Both stay true while the chip uses the cartridge's bus.
-abbrev pub Hidden : (q q2 : Cart → Type 0) → Nes → Pins → (byte : ℕ) → Input → Type 0
-Hidden q q2 nes pins byte input =
+-- An access that may come before dots which the picture chip still owes. `q` is what it finds in the
+-- cartridge, `q2` what it leaves there, and both stay true while the chip uses the cartridge's bus.
+abbrev pub Passes : (q q2 : ℕ → Cart → Type 0) → Pins → (byte : ℕ) → Type 0
+Passes q q2 pins byte =
+  Aside q (touched pins byte)
+  × Runs q
+  × ((i : ℕ) (k : Cart) → q (suc i) k → q2 (suc i) (touched pins byte k))
+  × Aside q2 own_clock
+
+-- A cycle that the picture chip can do its dots after. The board's interrupt line is `line`.
+abbrev pub Hidden : (q q2 : ℕ → Cart → Type 0) → Nes → Pins → (byte : ℕ) → (line : Bool) → Input → Type 0
+Hidden q q2 nes pins byte line input =
   (input.reset ≡ false)
   × DmaIdle nes.dma
   × (apu_dmc_request nes.apu ≡ None)
   × (apu_dmc_request (apu_clock nes.apu) ≡ None)
   × (elsewhere pins.addr ≡ true)
-  × q nes.cart
-  × ((k : Cart) → q k → gives nes.bus nes.ram pins k ≡ byte)
-  × Apart q (touched pins byte)
-  × ((k : Cart) → q k → q2 (touched pins byte k))
-  × Apart q2 cart_cpu_clock
-  × ((k : Cart) → q2 k → cart_irq k ≡ cart_irq (touched pins byte nes.cart))
+  × ((k : Cart) → q 1 k → gives nes.bus nes.ram pins k ≡ byte)
+  × Passes q q2 pins byte
+  × ((k : Cart) → q2 1 k → cart_irq k ≡ line)
+  × ((k : Cart) → q2 1 k → cart_cpu_clock k ≡ cart_beside 1 (own_clock k))
 
 -- The picture chip's interrupt line is `nmi` all through the dots of the next cycle.
 abbrev pub Steady : Nes → Output → (nmi : Bool) → Type 0
@@ -514,17 +536,18 @@ Post old new out_new pins next b =
 
 -- A hidden cycle is `side`, and then the dots of a whole cycle.
 pub cycle_hidden :
-  (q q2 : Cart → Type 0) (nes : Nes) (out : Output) (input : Input)
-  (pins : Pins) (byte : ℕ) (nmi : Bool) (next : Cpu)
-  → Hidden q q2 nes pins byte input
+  (q q2 : ℕ → Cart → Type 0) (nes : Nes) (out : Output) (input : Input)
+  (pins : Pins) (byte : ℕ) (nmi line : Bool) (next : Cpu)
+  → q 1 nes.cart
+  → Hidden q q2 nes pins byte line input
   → Steady nes out nmi
   → out.want_audio ≡ false
   → CpuPinsOf nes.cpu pins
-  → CpuClockOf nes.cpu byte (lines_of nes pins byte nmi) next
+  → CpuClockOf nes.cpu byte (lines_of nes nmi line) next
   → let z = picture_cycle (side nes pins byte next input) out in
     nes_cycle_post nes z.0 out z.1 input
-cycle_hidden q q2 nes out input pins byte nmi next
-    (hreset, hidle, hreq, hreq1, hels, hq, hgives, hs, hq2, hclock, hirq) hsteady haudio hpins hcpu =
+cycle_hidden q q2 nes out input pins byte nmi line next hq
+    (hreset, hidle, hreq, hreq1, hels, hgives, (hs, _, hq2, hclock), hirq, hparts) hsteady haudio hpins hcpu =
   let t = timing_spec nes.region in
   let d = t.cpu_div in
   let step = ppu_div nes.region in
@@ -533,7 +556,10 @@ cycle_hidden q q2 nes out input pins byte nmi next
   let x0 : Dots = parts nes out in
   let x1 : Dots = with-cart s x0 in
   let y0 = dots step at 5 x0 in
-  let first = dots-apart q s hs 5 step at x0 hq in
+  let found : Apart (q 1) s = hs.0 0 in
+  let left : Apart (q2 1) own_clock = hclock.0 0 in
+  let hq1 : q2 1 (s nes.cart) = hq2 0 nes.cart hq in
+  let first = dots-apart (q 1) s found 5 step at x0 hq in
   let r1 = run_ppu_spec nes at out in
   let a = accessed r1.0 pins byte input in
   let ends = ppu_vblank_ends_next a.ppu in
@@ -575,31 +601,39 @@ cycle_hidden q q2 nes out input pins byte nmi next
   let e3 : z ≡ dots step d 5 x1 =
     ap (dots step d 5) e2
     ∙ dots-on 5 5 step at2 d x1 hat2 (fuel-enough nes.region nes.clock.ppu_wait d omega) in
-  let w = dots step d 5 (with-cart cart_cpu_clock x1) in
-  let e4 : w ≡ with-cart cart_cpu_clock (dots step d 5 x1) =
-    (dots-apart q2 cart_cpu_clock hclock 5 step d x1 (hq2 nes.cart hq)).0 in
-  let e5 : w ≡ with-cart cart_cpu_clock z = e4 ∙ ap (with-cart cart_cpu_clock) (sym e3) in
+  let w = dots step d 5 (with-cart own_clock x1) in
+  let whole = dots-apart (q2 1) own_clock left 5 step d x1 hq1 in
+  let e4 : w ≡ with-cart own_clock (dots step d 5 x1) = whole.0 in
+  let e5 : w ≡ with-cart own_clock z = e4 ∙ ap (with-cart own_clock) (sym e3) in
+  -- the board's clock
+  let v5 : Dots = dots step d 5 x1 in
+  let parts1 : cart_beside 1 (own_clock v5.1) ≡ cart_cpu_clock v5.1 = sym (hparts v5.1 whole.1) in
   -- the lines
   let hnmi : nmi1 ≡ nmi =
-    ap (λ (y : Dots). ppu_nmi y.0) (e2 ∙ (dots-apart q s hs 5 step at2 x0 hq).0) ∙ hsteady at2 hat2 in
-  let hcart : cart_irq r3.0.cart ≡ cart_irq (s nes.cart) =
+    ap (λ (y : Dots). ppu_nmi y.0) (e2 ∙ (dots-apart (q 1) s found 5 step at2 x0 hq).0) ∙ hsteady at2 hat2 in
+  let hcart : cart_irq r3.0.cart ≡ line =
     ap (λ (y : Dots). cart_irq y.1) e2
-    ∙ hirq (dots step at2 5 x1).1 (dots-apart q2 cart_cpu_clock hclock 5 step at2 x1 (hq2 nes.cart hq)).1 in
-  let hlast : last.3 ≡ lines_of nes pins byte nmi =
+    ∙ hirq (dots step at2 5 x1).1 (dots-apart (q2 1) own_clock left 5 step at2 x1 hq1).1 in
+  let hlast : last.3 ≡ lines_of nes nmi line =
     λ i. record { irq = apu_irq nes.apu || hcart i; nmi = hnmi i; rdy = true; reset = false } in
   -- the rest
-  let core : Dots → CoreState = λ (v : Dots). core_of (record (side nes pins byte next input) {
-    ppu = v.0;
-    cart = v.1;
-    clock = record nes.clock { ppu_wait = v.3 - d };
-  }) in
+  let core : Cart → Dots → CoreState = λ (c : Cart) (v : Dots).
+    core_of (record (side nes pins byte next input) {
+      ppu = v.0;
+      cart = c;
+      clock = record nes.clock { ppu_wait = v.3 - d };
+    }) in
+  let same : core (cart_beside 1 w.1) w ≡ core (cart_cpu_clock z.1) z =
+    ap (λ (v : Dots). core (cart_beside 1 v.1) v) e4
+    ∙ ap (λ (c : Cart). core c v5) parts1
+    ∙ ap (λ (v : Dots). core (cart_cpu_clock v.1) v) (sym e3) in
   let quiet : r5.1 ≡ last.1 =
     ap (λ (b : Bool). record r5.1 { audio = cond b (r5.1.audio ++ (apu_levels x.apu ∷ [])) r5.1.audio })
       (sym haudio) in
   let new = picture_cycle (side nes pins byte next input) out in
   let M = 2 ^ 64 in
   let all : Post nes new.0 new.1 pins next last =
-    ( ap core e5
+    ( same
     , ap (λ (v : Dots). record out { video = v.2 }) e5 ∙ quiet
     , refl
     , refl
@@ -617,55 +651,58 @@ cycle_hidden q q2 nes out input pins byte nmi next
 
 -- `side` and the dots of a cycle change places.
 side-cycle :
-  (q q2 : Cart → Type 0) (nes : Nes) (out : Output)
+  (q q2 : ℕ → Cart → Type 0) (i : ℕ) (nes : Nes) (out : Output)
   (pins : Pins) (byte : ℕ) (next : Cpu) (input : Input)
-  → q nes.cart
-  → Apart q (touched pins byte)
-  → ((k : Cart) → q k → q2 (touched pins byte k))
-  → Apart q2 cart_cpu_clock
+  → q (suc i) nes.cart
+  → Passes q q2 pins byte
   → let x = picture_cycle nes out in
     ((side x.0 pins byte next input, x.1) ≡ picture_cycle (side nes pins byte next input) out)
-    × q x.0.cart
-side-cycle q q2 nes out pins byte next input hq hs hq2 hclock =
+    × q i x.0.cart
+side-cycle q q2 i nes out pins byte next input hq (hs, hruns, hq2, hclock) =
   let d = (timing_spec nes.region).cpu_div in
   let step = ppu_div nes.region in
   let s = touched pins byte in
   let x0 : Dots = parts nes out in
-  let one = dots-apart q s hs 5 step d x0 hq in
-  let two = dots-apart q2 cart_cpu_clock hclock 5 step d (with-cart s x0) (hq2 nes.cart hq) in
-  let e : dots step d 5 (with-cart cart_cpu_clock (with-cart s x0))
-      ≡ with-cart cart_cpu_clock (with-cart s (dots step d 5 x0)) =
-    two.0 ∙ ap (with-cart cart_cpu_clock) one.0 in
+  let v0 : Dots = dots step d 5 x0 in
+  let one = dots-apart (q (suc i)) s (hs.0 i) 5 step d x0 hq in
+  let two = dots-apart (q2 (suc i)) own_clock (hclock.0 i) 5 step d (with-cart s x0) (hq2 i nes.cart hq) in
+  let e : dots step d 5 (with-cart own_clock (with-cart s x0)) ≡ with-cart own_clock (with-cart s v0) =
+    two.0 ∙ ap (with-cart own_clock) one.0 in
+  let after : cart_beside 1 (own_clock (s v0.1)) ≡ own_clock (s (cart_beside 1 v0.1)) =
+    hclock.1 i (s v0.1) (hq2 i v0.1 one.1) ∙ ap own_clock (hs.1 i v0.1 one.1) in
   let M = 2 ^ 64 in
   let n = side nes pins byte next input in
-  (ap (λ (v : Dots). (record n {
-         ppu = v.0;
-         cart = v.1;
-         clock = record nes.clock { ppu_wait = v.3 - d };
-         counters = record n.counters {
-           frames = (nes.counters.frames + (v.0.frame + M - nes.ppu.frame) % M) % M;
-           vblanks = (nes.counters.vblanks + (v.0.vblanks + M - nes.ppu.vblanks) % M) % M;
-         };
-       }, record out { video = v.2 })) (sym e),
-   one.1)
+  let done : Cart → Dots → (Nes × Output) = λ (c : Cart) (v : Dots).
+    (record n {
+       ppu = v.0;
+       cart = c;
+       clock = record nes.clock { ppu_wait = v.3 - d };
+       counters = record n.counters {
+         frames = (nes.counters.frames + (v.0.frame + M - nes.ppu.frame) % M) % M;
+         vblanks = (nes.counters.vblanks + (v.0.vblanks + M - nes.ppu.vblanks) % M) % M;
+       };
+     }, record out { video = v.2 }) in
+  (ap (λ (c : Cart). done c v0) (sym after) ∙ ap (λ (v : Dots). done (cart_beside 1 v.1) v) (sym e),
+   hruns i v0.1 one.1)
 
 -- … and so do `side` and the dots of any number of cycles.
 pub side_picture :
-  (q q2 : Cart → Type 0) (k : ℕ) (nes : Nes) (out : Output)
+  (q q2 : ℕ → Cart → Type 0) (k j : ℕ) (nes : Nes) (out : Output)
   (pins : Pins) (byte : ℕ) (next : Cpu) (input : Input)
-  → q nes.cart
-  → Apart q (touched pins byte)
-  → ((c : Cart) → q c → q2 (touched pins byte c))
-  → Apart q2 cart_cpu_clock
+  → q (k + j) nes.cart
+  → Passes q q2 pins byte
   → let x = picture k (nes, out) in
     ((side x.0 pins byte next input, x.1) ≡ picture k (side nes pins byte next input, out))
-    × q x.0.cart
+    × q j x.0.cart
 unfolding picture
-side_picture q q2 zero nes out pins byte next input hq hs hq2 hclock = (refl, hq)
-side_picture q q2 (suc k) nes out pins byte next input hq hs hq2 hclock =
+side_picture q q2 zero j nes out pins byte next input hq hp =
+  (refl, subst (λ (i : ℕ). q i nes.cart) (zero-add j) hq)
+side_picture q q2 (suc k) j nes out pins byte next input hq hp =
   let y = picture k (nes, out) in
-  let before = side_picture q q2 k nes out pins byte next input hq hs hq2 hclock in
-  let now = side-cycle q q2 y.0 y.1 pins byte next input before.1 hs hq2 hclock in
+  let turned : suc k + j ≡ k + suc j = omega in
+  let before = side_picture q q2 k (suc j) nes out pins byte next input
+    (subst (λ (i : ℕ). q i nes.cart) turned hq) hp in
+  let now = side-cycle q q2 j y.0 y.1 pins byte next input before.1 hp in
   (now.0 ∙ ap (λ (z : Nes × Output). picture_cycle z.0 z.1) before.0, now.1)
 
 -- The dots of whole cycles leave everything else as it is.
@@ -728,7 +765,7 @@ partway-cycle until nes out hu hf hv hy =
   let done : (frames blanks : ℕ) → Dots → (Nes × Output) = λ frames blanks v.
     (record nes {
        ppu = v.0;
-       cart = v.1;
+       cart = cart_beside 1 v.1;
        clock = record nes.clock { ppu_wait = v.3 - d };
        counters = record nes.counters { frames = frames; vblanks = blanks };
      }, record out { video = v.2 }) in
@@ -759,34 +796,27 @@ picture_partway k until nes out hu hf hv hy =
 
 -- A cycle of a console whose picture chip is `k` cycles behind.
 pub cycle_behind :
-  (q q2 : Cart → Type 0) (k : ℕ) (nes : Nes) (out : Output) (input : Input)
-  (pins : Pins) (byte : ℕ) (nmi : Bool) (next : Cpu)
-  → Hidden q q2 nes pins byte input
+  (q q2 : ℕ → Cart → Type 0) (k : ℕ) (nes : Nes) (out : Output) (input : Input)
+  (pins : Pins) (byte : ℕ) (nmi line : Bool) (next : Cpu)
+  → q (k + 1) nes.cart
+  → Hidden q q2 nes pins byte line input
   → (let x = picture k (nes, out) in Steady x.0 x.1 nmi)
   → out.want_audio ≡ false
   → CpuPinsOf nes.cpu pins
-  → CpuClockOf nes.cpu byte (lines_of nes pins byte nmi) next
+  → CpuClockOf nes.cpu byte (lines_of nes nmi line) next
   → let x = picture k (nes, out) in
     let z = picture (suc k) (side nes pins byte next input, out) in
     nes_cycle_post x.0 z.0 x.1 z.1 input
 unfolding picture
-cycle_behind q q2 k nes out input pins byte nmi next
-    (hreset, hidle, hreq, hreq1, hels, hq, hgives, hs, hq2, hclock, hirq) hsteady haudio hpins hcpu =
+cycle_behind q q2 k nes out input pins byte nmi line next hq hidden hsteady haudio hpins hcpu =
   let x = picture k (nes, out) in
   let kept = picture_rest k nes out in
-  let moved = side_picture q q2 k nes out pins byte next input hq hs hq2 hclock in
-  let s = touched pins byte in
-  let same : (c : Cart) → q2 c → cart_irq c ≡ cart_irq (s x.0.cart) =
-    λ c hc. hirq c hc ∙ sym (hirq (s x.0.cart) (hq2 x.0.cart moved.1)) in
+  let moved = side_picture q q2 k 1 nes out pins byte next input hq hidden.6 in
   let P : Nes → Type 0 = λ (n : Nes). Steady n x.1 nmi →
     (let z = picture_cycle (side n pins byte next input) x.1 in nes_cycle_post n z.0 x.1 z.1 input) in
-  let hlines : lines_of nes pins byte nmi ≡ lines_of (rest_as nes x.0) pins byte nmi =
-    ap (λ (b : Bool). record { irq = apu_irq nes.apu || b; nmi = nmi; rdy = true; reset = false })
-      (sym (hirq (s x.0.cart) (hq2 x.0.cart moved.1))) in
   let there : P (rest_as nes x.0) = λ hst.
-    cycle_hidden q q2 (rest_as nes x.0) x.1 input pins byte nmi next
-      (hreset, hidle, hreq, hreq1, hels, moved.1, hgives, hs, hq2, hclock, same) hst (kept.1 ∙ haudio) hpins
-      (subst (λ (l : Lines). CpuClockOf nes.cpu byte l next) hlines hcpu) in
+    cycle_hidden q q2 (rest_as nes x.0) x.1 input pins byte nmi line next moved.1 hidden hst
+      (kept.1 ∙ haudio) hpins hcpu in
   let here : P x.0 = subst P (sym kept.0) there in
   subst (λ (y : Nes × Output). let z = picture_cycle y.0 y.1 in nes_cycle_post x.0 z.0 x.1 z.1 input)
     moved.0 (here hsteady)

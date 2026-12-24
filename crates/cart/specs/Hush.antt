@@ -1,0 +1,353 @@
+-- How long a board's interrupt line stays as it is, whatever the picture chip does meanwhile.
+--
+-- An MMC3 counts the times that the picture chip's address line 12 rises after it was low for a while.
+-- `mmc3_rises` is how many of them it takes until the counter is at 0, and before each the line must
+-- have been low for three cycles (`a12_low_cycles`). So many cycles are quiet for certain
+-- (`mmc3_quiet`). The other boards of `two_sided` don't interrupt.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Boards use
+    mmc3_clock_irq, mmc3_cpu_clock, mmc3_irq_on_change, mmc3_is_mcacc, mmc3_ppu_addr,
+    mmc3_watch_pulse, mmc3_watch_rise
+from Rattle.cart.specs.Cart use
+    cart_irq, cart_ppu_addr, cart_ppu_read_state, cart_ppu_write_cart
+from Rattle.cart.specs.Iterate use either, if_false, if_true, iterate_one
+from Rattle.cart.specs.ManyCounters use mmc3_clocks, mmc3_clocks_is, quiet_forever
+from Rattle.cart.specs.ManyParts use cart_apart, cart_beside
+from Rattle.cart.specs.Sides use
+    cart_after, after_is, cooldown, own_clock, two_sided, worked, written_board
+from Rattle.cart.types use Board, Cart, board-mmc3-Mmc3 as Mmc3
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, ltb, min, not, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌, ⊤
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- The MMC3
+-- ============================================================================
+
+-- How many times the line has to rise until the counter is at 0.
+abbrev pub mmc3_rises : Mmc3 → ℕ
+mmc3_rises b = cond (eqb b.irq_counter 0 || b.irq_reload) (b.irq_latch + 1) b.irq_counter
+
+-- In `n` cycles the counter can't get to 0.
+abbrev pub Mmc3Waits : (n : ℕ) → Mmc3 → Type 0
+Mmc3Waits n b =
+    (mmc3_is_mcacc b ≡ false)
+    × (b.irq_counter < 256)
+    × (b.irq_latch < 256)
+    × (n + min b.a12_low_cycles 3 ≤ 3 * mmc3_rises b)
+
+-- The program has shut the interrupt off, or it is there already.
+abbrev Settled : Mmc3 → Type 0
+Settled b = (b.irq_enabled ≡ false) ⊎ (b.irq_pending ≡ true)
+
+-- For `n` cycles the interrupt line is `line`.
+abbrev pub Mmc3Hush : (n : ℕ) → (line : Bool) → Mmc3 → Type 0
+Mmc3Hush n line b = (b.irq_pending ≡ line) × (Settled b ⊎ Mmc3Waits n b)
+
+by_case : {A : Type 0} (P : A → Type 0) (t : Bool) (x y : A)
+    → (t ≡ true → P x) → (t ≡ false → P y) → P (cond t x y)
+by_case P true x y hx hy = hx refl
+by_case P false x y hx hy = hy refl
+
+shut_off : (fire on p : Bool) → on ≡ false → cond (fire && on) true p ≡ p
+shut_off true on p h = if_false true p h
+shut_off false on p h = refl
+
+pulled : (t p : Bool) → p ≡ true → cond t true p ≡ p
+pulled true p h = sym h
+pulled false p h = refl
+
+-- The counter after it has been clocked, and whether it takes the latch at the next clock.
+abbrev next_counter : Mmc3 → ℕ
+next_counter b = cond (eqb b.irq_counter 0 || b.irq_reload) b.irq_latch ((b.irq_counter + 255) % 256)
+
+abbrev next_reload : Mmc3 → Bool
+next_reload b = cond (eqb b.irq_counter 0 || b.irq_reload) false b.irq_reload
+
+-- One clock is one rise less, as long as that isn't the last.
+goes_down : (b : Mmc3) → b.irq_counter < 256 → b.irq_latch < 256 → 2 ≤ mmc3_rises b
+    → (next_counter b + 1 ≡ mmc3_rises b) × (next_counter b < 256) × (next_reload b ≡ false)
+goes_down b small few more =
+    elim (either (eqb b.irq_counter 0 || b.irq_reload)) [
+        inl h ↦
+            let next : next_counter b ≡ b.irq_latch = if_true b.irq_latch ((b.irq_counter + 255) % 256) h in
+            let left : mmc3_rises b ≡ b.irq_latch + 1 = if_true (b.irq_latch + 1) b.irq_counter h in
+            (omega (next, left), omega (next, few), if_true false b.irq_reload h)
+        | inr h ↦
+            let next : next_counter b ≡ (b.irq_counter + 255) % 256 =
+                if_false b.irq_latch ((b.irq_counter + 255) % 256) h in
+            let left : mmc3_rises b ≡ b.irq_counter = if_false (b.irq_latch + 1) b.irq_counter h in
+            let idle : b.irq_reload ≡ false = grind only (h) in
+            (omega (next, left, small, more), omega (next), if_false false b.irq_reload h ∙ idle)
+    ]
+
+-- A clock of the counter changes nothing of a line that is settled.
+settled_clock : (n : ℕ) (line : Bool) (b : Mmc3) (low : ℕ) → b.irq_pending ≡ line → Settled b
+    → Mmc3Hush n line (record (mmc3_clock_irq b) { a12_low_cycles = low })
+unfolding mmc3_clock_irq
+settled_clock n line b low pend (inl off) =
+    let fire : Bool = eqb (next_counter b) 0
+        && (not (mmc3_irq_on_change b) || not (eqb b.irq_counter 0) || b.irq_reload) in
+    (shut_off fire b.irq_enabled b.irq_pending off ∙ pend, inl (inl off))
+settled_clock n line b low pend (inr up) =
+    let fire : Bool = eqb (next_counter b) 0
+        && (not (mmc3_irq_on_change b) || not (eqb b.irq_counter 0) || b.irq_reload) in
+    let same : cond (fire && b.irq_enabled) true b.irq_pending ≡ b.irq_pending =
+        pulled (fire && b.irq_enabled) b.irq_pending up in
+    (same ∙ pend, inl (inr (same ∙ up)))
+
+-- Nor of one that waits, as the last rise isn't due.
+waiting_clock : (n : ℕ) (line : Bool) (b : Mmc3) → b.irq_pending ≡ line → 3 ≤ b.a12_low_cycles
+    → Mmc3Waits (suc n) b
+    → Mmc3Hush (suc n) line (record (mmc3_clock_irq b) { a12_low_cycles = 0 })
+unfolding mmc3_clock_irq
+waiting_clock n line b pend low (filters, small, few, room) =
+    let more : 2 ≤ mmc3_rises b = omega (low, room) in
+    let next = goes_down b small few more in
+    let none : eqb (next_counter b) 0 ≡ false = grind (next.0, more) in
+    let others : Bool = not (mmc3_irq_on_change b) || not (eqb b.irq_counter 0) || b.irq_reload in
+    let same : cond ((eqb (next_counter b) 0 && others) && b.irq_enabled) true b.irq_pending ≡ b.irq_pending =
+        ap (λ (t : Bool). cond ((t && others) && b.irq_enabled) true b.irq_pending) none in
+    let left : cond (eqb (next_counter b) 0 || next_reload b) (b.irq_latch + 1) (next_counter b)
+        ≡ next_counter b =
+        λ i. cond (none i || next.2 i) (b.irq_latch + 1) (next_counter b) in
+    (same ∙ pend, inr (filters, next.1, few, omega (room, low, left, next.0)))
+
+hush_addr3 : (n : ℕ) (line : Bool) (b : Mmc3) (a : ℕ) → Mmc3Hush (suc n) line b
+    → Mmc3Hush (suc n) line (mmc3_ppu_addr b a)
+unfolding mmc3_ppu_addr mmc3_watch_rise mmc3_watch_pulse
+hush_addr3 n line b a h =
+    let P : Mmc3 → Type 0 = Mmc3Hush (suc n) line in
+    let a12 : Bool = not (eqb (bit_and a 4096) 0) in
+    -- the MC-ACC
+    let ends : Bool = eqb b.a12_low_cycles 0 in
+    let pulse : Mmc3 = cond ends (mmc3_clock_irq b) b in
+    let pulses : mmc3_is_mcacc b ≡ true
+        → P (record pulse { a12_low_cycles = bit_and (pulse.a12_low_cycles + 1) 7 }) =
+        λ mcacc. elim h.1 [
+            inl settled ↦
+                by_case (λ (d : Mmc3). P (record d { a12_low_cycles = bit_and (d.a12_low_cycles + 1) 7 }))
+                    ends (mmc3_clock_irq b) b
+                    (λ _. settled_clock (suc n) line b (bit_and ((mmc3_clock_irq b).a12_low_cycles + 1) 7)
+                        h.0 settled)
+                    (λ _. (h.0, inl settled))
+            | inr waits ↦ absurd (cc only (mcacc, waits.0))
+        ] in
+    -- the others
+    let counts : Bool = a12 && not b.a12_last && leb 3 b.a12_low_cycles in
+    let clocked : Mmc3 = cond counts (mmc3_clock_irq b) b in
+    let high : P (record clocked { a12_low_cycles = 0 }) =
+        by_case (λ (d : Mmc3). P (record d { a12_low_cycles = 0 })) counts (mmc3_clock_irq b) b
+            (λ due. elim h.1 [
+                inl settled ↦ settled_clock (suc n) line b 0 h.0 settled
+                | inr waits ↦
+                    let low : 3 ≤ b.a12_low_cycles = grind only (due) in
+                    waiting_clock n line b h.0 low waits
+            ])
+            (λ _. elim h.1 [
+                inl settled ↦ (h.0, inl settled)
+                | inr waits ↦ (h.0, inr (waits.0, waits.1, waits.2, omega (waits.3)))
+            ]) in
+    let low : a12 ≡ false → P clocked = λ is_low.
+        by_case P counts (mmc3_clock_irq b) b
+            (λ due. absurd (grind only (due, is_low)))
+            (λ _. h) in
+    by_case P (mmc3_is_mcacc b)
+        (cond (b.a12_last && not a12)
+            (record pulse { a12_low_cycles = bit_and (pulse.a12_low_cycles + 1) 7 }) b)
+        (cond a12 (record clocked { a12_low_cycles = 0 }) clocked)
+        (λ mcacc. by_case P (b.a12_last && not a12)
+            (record pulse { a12_low_cycles = bit_and (pulse.a12_low_cycles + 1) 7 }) b
+            (λ _. pulses mcacc)
+            (λ _. h))
+        (λ _. by_case P a12 (record clocked { a12_low_cycles = 0 }) clocked (λ _. high) low)
+
+hush_clock3 : (n : ℕ) (line : Bool) (b : Mmc3) → Mmc3Hush (suc n) line b → Mmc3Hush n line (mmc3_clocks 1 b)
+unfolding mmc3_cpu_clock
+hush_clock3 n line b h =
+    let counts : Bool = not (mmc3_is_mcacc b) && not b.a12_last && ltb b.a12_low_cycles 8 in
+    let one : mmc3_clocks 1 b ≡ mmc3_cpu_clock b = mmc3_clocks_is 1 b ∙ iterate_one mmc3_cpu_clock b in
+    subst (Mmc3Hush n line) (sym one)
+        (by_case (Mmc3Hush n line) counts (record b { a12_low_cycles = b.a12_low_cycles + 1 }) b
+            (λ _. elim h.1 [
+                inl settled ↦ (h.0, inl settled)
+                | inr waits ↦ (h.0, inr (waits.0, waits.1, waits.2, omega (waits.3)))
+            ])
+            (λ _. elim h.1 [
+                inl settled ↦ (h.0, inl settled)
+                | inr waits ↦ (h.0, inr (waits.0, waits.1, waits.2, omega (waits.3)))
+            ]))
+
+-- ============================================================================
+-- A cartridge
+-- ============================================================================
+
+-- The interrupt line is `line` for as long as the board has at most `own` clocks of its own, and at most
+-- `beside` of those that go with the picture chip.
+abbrev pub Hush : (own beside : ℕ) → (line : Bool) → Cart → Type 0
+Hush own beside line c =
+    elim c.board [
+        Board.Mmc3 b ↦ Mmc3Hush beside line b
+        | _ ↦ (m : ℕ) → m < own → cart_irq (cart_apart m c) ≡ line
+    ]
+
+pub hush_line : (own beside : ℕ) (line : Bool) (c : Cart) → two_sided c.board ≡ true → 0 < own
+    → Hush own beside line c → cart_irq c ≡ line
+hush_line own beside line c t some h =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → Hush own beside line (record c { board = k }) → cart_irq (record c { board = k }) ≡ line) [
+        Board.Mmc3 _ ↦ λ _ g. g.0
+        | _ ↦ λ s g. cc only (s, g 0 some)
+    ] t h
+
+-- For less time it is so too.
+pub hush_less : (own own1 beside beside1 : ℕ) (line : Bool) (c : Cart) → two_sided c.board ≡ true
+    → own1 ≤ own → beside1 ≤ beside → Hush own beside line c → Hush own1 beside1 line c
+hush_less own own1 beside beside1 line c t le le1 h =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → Hush own beside line (record c { board = k }) → Hush own1 beside1 line (record c { board = k })) [
+        Board.Mmc3 _ ↦ λ _ g. (g.0, elim g.1 [
+            inl settled ↦ inl settled
+            | inr waits ↦ inr (waits.0, waits.1, waits.2, omega (waits.3, le1))
+        ])
+        | _ ↦ λ s g m few. cc only (s, g m (omega (few, le)))
+    ] t h
+
+-- On these boards it goes by the board alone.
+hush_board : (own beside : ℕ) (line : Bool) (c d : Cart) → two_sided c.board ≡ true → d.board ≡ c.board
+    → Hush own beside line c → Hush own beside line d
+hush_board own beside line c d t same h =
+    let moved : Hush own beside line (record d { board = c.board }) =
+        elim c.board as (λ (k : Board). two_sided k ≡ true
+            → Hush own beside line (record c { board = k }) → Hush own beside line (record d { board = k })) [
+            Board.Mmc3 _ ↦ λ _ g. g
+            | _ ↦ λ s g m few. cc only (s, g m few)
+        ] t h in
+    subst (λ (k : Board). Hush own beside line (record d { board = k })) (sym same) moved
+
+pub hush_addr : (own beside : ℕ) (line : Bool) (c : Cart) (a : ℕ) → two_sided c.board ≡ true
+    → Hush own (suc beside) line c → Hush own (suc beside) line (cart_ppu_addr c a)
+hush_addr own beside line c a t h =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → Hush own (suc beside) line (record c { board = k })
+        → Hush own (suc beside) line (cart_ppu_addr (record c { board = k }) a)) [
+        Board.Mmc3 b ↦ λ _ g. hush_addr3 beside line b a g
+        | _ ↦ λ s g m few. cc only (s, g m few)
+    ] t h
+
+pub hush_read_state : (own beside : ℕ) (line : Bool) (c : Cart) (a : ℕ) → two_sided c.board ≡ true
+    → Hush own (suc beside) line c → Hush own (suc beside) line (cart_ppu_read_state c a)
+hush_read_state own beside line c a t h =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → Hush own (suc beside) line (record c { board = k })
+        → Hush own (suc beside) line (cart_ppu_read_state (record c { board = k }) a)) [
+        Board.Mmc3 b ↦ λ _ g. hush_addr3 beside line b a g
+        | _ ↦ λ s g m few. cc only (s, g m few)
+    ] t h
+
+pub hush_write_cart : (own beside : ℕ) (line : Bool) (c : Cart) (a v : ℕ) → two_sided c.board ≡ true
+    → Hush own (suc beside) line c → Hush own (suc beside) line (cart_ppu_write_cart c a v)
+hush_write_cart own beside line c a v t h =
+    let d : Cart = cart_ppu_addr c (bit_and a 16383) in
+    let same : d.board ≡ (cart_ppu_write_cart c a v).board = sym (written_board c a v t) in
+    let known : two_sided d.board ≡ true =
+        elim c.board as (λ (k : Board). two_sided k ≡ true
+            → two_sided (cart_ppu_addr (record c { board = k }) (bit_and a 16383)).board ≡ true) [
+            Board.Nrom ↦ λ s. cc only (s)
+            | _ ↦ λ s. cc only (s)
+        ] t in
+    hush_board own (suc beside) line d (cart_ppu_write_cart c a v) known (sym same)
+        (hush_addr own beside line c (bit_and a 16383) t h)
+
+pub hush_beside : (own beside : ℕ) (line : Bool) (c : Cart) → two_sided c.board ≡ true
+    → Hush own (suc beside) line c → Hush own beside line (cart_beside 1 c)
+hush_beside own beside line c t h =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → Hush own (suc beside) line (record c { board = k })
+        → Hush own beside line (cart_beside 1 (record c { board = k }))) [
+        Board.Mmc3 b ↦ λ _ g. hush_clock3 beside line b g
+        | _ ↦ λ s g m few. cc only (s, g m few)
+    ] t h
+
+pub hush_worked : (own beside : ℕ) (line : Bool) (x : ℕ) (work : List ℕ) (c : Cart) → two_sided c.board ≡ true
+    → Hush own beside line c → Hush own beside line (worked x work c)
+hush_worked own beside line x work c t h =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → Hush own beside line (record c { board = k })
+        → Hush own beside line (worked x work (record c { board = k }))) [
+        Board.Mmc3 _ ↦ λ _ g. g
+        | _ ↦ λ s g m few. cc only (s, g m few)
+    ] t h
+
+pub hush_own : (own beside : ℕ) (line : Bool) (c : Cart) → two_sided c.board ≡ true
+    → Hush (suc own) beside line c → Hush own beside line (own_clock c)
+hush_own own beside line c t h =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → Hush (suc own) beside line (record c { board = k })
+        → Hush own beside line (own_clock (record c { board = k }))) [
+        Board.Mmc3 _ ↦ λ _ g. g
+        | _ ↦ λ s g m few. cc only (s, g m (omega (few)))
+    ] t h
+
+pub hush_after : (n own beside : ℕ) (line stirs : Bool) (work : List ℕ) (c : Cart) → two_sided c.board ≡ true
+    → Hush own beside line c → Hush (own - n) beside line (cart_after n stirs work c)
+hush_after n own beside line stirs work c t h =
+    let x : ℕ = cond stirs 1 (cooldown c.board - n) in
+    subst (Hush (own - n) beside line) (sym (after_is n stirs work c t))
+        (hush_worked (own - n) beside line x work c t
+            (hush_less own (own - n) beside beside line c t omega omega h))
+
+-- ============================================================================
+-- For how long
+-- ============================================================================
+
+abbrev pub mmc3_quiet : Mmc3 → ℕ
+mmc3_quiet b =
+    cond (b.irq_pending || not b.irq_enabled) quiet_forever
+        (cond (mmc3_is_mcacc b) 0 (3 * mmc3_rises b - min b.a12_low_cycles 3))
+
+-- Cycles for which the interrupt line of a board of `two_sided` stays as it is.
+abbrev pub cart_hush : Cart → ℕ
+cart_hush c = elim c.board [ Board.Mmc3 b ↦ mmc3_quiet b | _ ↦ quiet_forever ]
+
+-- The counter and its latch are bytes.
+abbrev pub hush_fits : Cart → Type 0
+hush_fits c = elim c.board [ Board.Mmc3 b ↦ (b.irq_counter < 256) × (b.irq_latch < 256) | _ ↦ ⊤ ]
+
+quiet_holds : (b : Mmc3) → b.irq_counter < 256 → b.irq_latch < 256 → 0 < mmc3_quiet b
+    → Mmc3Hush (mmc3_quiet b) b.irq_pending b
+quiet_holds b small few some =
+    elim (either (b.irq_pending || not b.irq_enabled)) [
+        inl h ↦ (refl, inl (elim (either b.irq_pending) [
+            inl up ↦ inr up
+            | inr down ↦ inl (grind only (h, down))
+        ]))
+        | inr h ↦
+            let rest : ℕ = cond (mmc3_is_mcacc b) 0 (3 * mmc3_rises b - min b.a12_low_cycles 3) in
+            let short : mmc3_quiet b ≡ rest = if_false quiet_forever rest h in
+            elim (either (mmc3_is_mcacc b)) [
+                inl mcacc ↦
+                    let none : rest ≡ 0 = if_true 0 (3 * mmc3_rises b - min b.a12_low_cycles 3) mcacc in
+                    absurd (omega (some, short, none))
+                | inr filters ↦
+                    let long : rest ≡ 3 * mmc3_rises b - min b.a12_low_cycles 3 =
+                        if_false 0 (3 * mmc3_rises b - min b.a12_low_cycles 3) filters in
+                    (refl, inr (filters, small, few, omega (some, short, long)))
+            ]
+    ]
+
+pub hush_holds : (c : Cart) → two_sided c.board ≡ true → hush_fits c → 0 < cart_hush c
+    → Hush (cart_hush c) (cart_hush c) (cart_irq c) c
+hush_holds c t fits some =
+    elim c.board as (λ (k : Board). two_sided k ≡ true → hush_fits (record c { board = k })
+        → 0 < cart_hush (record c { board = k })
+        → Hush (cart_hush (record c { board = k })) (cart_hush (record c { board = k }))
+            (cart_irq (record c { board = k })) (record c { board = k })) [
+        Board.Mmc3 b ↦ λ _ g more. quiet_holds b g.0 g.1 more
+        | _ ↦ λ s _ _ m few. cc only (s)
+    ] t fits some

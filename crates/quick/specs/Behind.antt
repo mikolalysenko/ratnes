@@ -10,11 +10,14 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌
 from Rattle.apu.specs use apu_dmc_request, apu_irq
 from Rattle.apu.specs.Many use Quiet, apu_clocks, apu_clocks-add
 from Rattle.apu.types use Apu
-from Rattle.cart.types use Dendy, Ntsc, Pal, Region
+from Rattle.cart.specs.Cart use cart_irq
+from Rattle.cart.specs.Hush use Hush, hush_after, hush_less
+from Rattle.cart.specs.Sides use after_few, after_like, after_two_sided, cart_after, cooldown, two_sided
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
 from Rattle.cpu.specs.Block use Env, World, env, start, steps
 from Rattle.nes.specs.Beam use Far, calm_by, picture_far
 from Rattle.nes.specs.Blocks use
-    Begins, Calm, blocked, blocked_later, block_behind, fits-as, later
+    Begins, Calm, blocked, blocked_later, block_behind, fits-as, later, stirs
 from Rattle.nes.specs.Clock use cpu_div, ppu_div, timing_spec
 from Rattle.nes.specs.NesCycle use
     RunFrameExec, RunFramePrefix, nes_cycle_step, reset_edge, rf_base, rf_done, rf_more, rf_snoc
@@ -22,10 +25,10 @@ from Rattle.nes.specs.Picture use DmaIdle, picture, picture_rest
 from Rattle.nes.types use Input, Nes, Output
 from Rattle.ppu.specs.Ppu use ppu_nmi
 from Rattle.ppu.specs.Timing use dots_to_vblank, frame_dots
-from Rattle.quick.specs.Pages use Covered, Table, covered_deaf, table_fits
+from Rattle.quick.specs.Pages use Covered, Table, covered_sides, table_fits
 from Rattle.quick.types use Quick
 from RattleGenerated.Prelude use
-    Bool, None, Some, cond, eqb, false, leb, length, not, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌
+    Bool, None, Some, cond, eqb, false, leb, length, not, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
 from native.Nat use mul-le-mul_right
 from std.Logic use inl, inr
 from std.Path use ap, subst, sym, ◌∙◌
@@ -48,7 +51,8 @@ pub real_none :
 unfolding picture
 real_none owed behind nes out ho hb = λ i. real (ho i) (hb i) nes out
 
--- For `left` cycles nobody but the processor has a say, whether or not the chips have caught up.
+-- For `left` cycles nobody but the processor has a say, whether or not the chips have caught up. The
+-- cartridge's interrupt line is `line` for so long.
 abbrev pub Ahead : Quick → Nes → Output → Input → Type 0
 Ahead q nes out input =
   (q.owed + q.left < 2 ^ 32)
@@ -56,7 +60,8 @@ Ahead q nes out input =
   × (nes.counters.vblanks < 2 ^ 64)
   × (0 < q.owed + q.left → Far ((q.owed + q.left) * (timing_spec nes.region).cpu_div) nes)
   × (0 < q.left
-      → Begins (env nes.cart.rom.prg q.map) q.left (settled q.behind nes) input
+      → ((line : Bool) × Begins (env nes.cart.rom.prg q.map) q.left (q.owed + q.left) line
+          (settled q.behind nes) input)
         × (out.want_audio ≡ false)
         × (nes.reset_held ≡ false))
 
@@ -238,21 +243,21 @@ prefix_ends (rf_snoc p step same) h ex = prefix_ends p omega (rf_more step same 
 -- ============================================================================
 
 -- What `look_ahead` of `src/lib.rt` finds out: the sound chip is quiet for `sound` cycles, the picture
--- chip for `beam`, and the pages are the cartridge's.
+-- chip for `beam` and the cartridge for `board`, and the pages are the cartridge's.
 pub looked :
-  (q : Quick) (nes : Nes) (out : Output) (input : Input) (sound beam : ℕ)
+  (q : Quick) (nes : Nes) (out : Output) (input : Input) (sound beam board : ℕ)
   → q.owed ≡ 0
   → q.behind ≡ 0
   → q.left < 2 ^ 32
   → nes.counters.vblanks < 2 ^ 64
-  → q.left ≤ sound
-  → q.left ≤ beam
+  → (q.left ≤ sound) × (q.left ≤ beam) × (q.left ≤ board)
   → Quiet sound nes.apu
   → (0 < sound → apu_dmc_request nes.apu ≡ None)
   → (0 < beam → Far (beam * (timing_spec nes.region).cpu_div) nes)
+  → (two_sided nes.cart.board ≡ true → 0 < board → Hush board board (cart_irq nes.cart) nes.cart)
   → Covered nes.cart
   → Table nes.cart q.map
-  → q.map.irq ≡ apu_irq nes.apu
+  → q.map.irq ≡ (apu_irq nes.apu || cart_irq nes.cart)
   → q.map.status_until ≡ 0
   → input.reset ≡ false
   → DmaIdle nes.dma
@@ -260,7 +265,8 @@ pub looked :
   → out.want_audio ≡ false
   → nes.reset_held ≡ false
   → Ahead q nes out input
-looked q nes out input sound beam ho hb hl hv hs hm quiet served beamed hc ht hirq hst hreset hdma hram ha hh =
+looked q nes out input sound beam board ho hb hl hv (hs, hm, hn) quiet served beamed hushed hc ht hirq hst
+    hreset hdma hram ha hh =
   let d : ℕ = (timing_spec nes.region).cpu_div in
   let e : Env = env nes.cart.rom.prg q.map in
   let far : 0 < q.owed + q.left → Far ((q.owed + q.left) * d) nes = λ some.
@@ -268,13 +274,18 @@ looked q nes out input sound beam ho hb hl hv hs hm quiet served beamed hc ht hi
     let most : q.owed + q.left ≤ beam = omega (ho, hm) in
     let less : (q.owed + q.left) * d ≤ beam * d = mul-le-mul_right d most in
     (f.0, omega (less, f.1)) in
-  let begins : 0 < q.left → Begins e q.left nes input = λ some.
-    ( covered_deaf nes.cart hc
+  let line : Bool = cart_irq nes.cart in
+  let sides : two_sided nes.cart.board ≡ true = covered_sides nes.cart hc in
+  let begins : 0 < q.left → Begins e q.left (q.owed + q.left) line nes input = λ some.
+    ( sides
+    , hc.5
+    , hush_less board q.left board (q.owed + q.left) line nes.cart sides hn (omega (ho, hn))
+        (hushed sides (omega (some, hn)))
     , table_fits nes.cart q.map hc ht
     , hreset
     , hdma
     , λ m h. (quiet m (omega (h, hs))).1 ∙ served (omega (some, hs))
-    , λ m h. (quiet m (omega (h, hs))).0 ∙ sym hirq
+    , λ m h. ap (λ (b : Bool). b || line) (quiet m (omega (h, hs))).0 ∙ sym hirq
     , hst
     , hram
     ) in
@@ -284,7 +295,9 @@ looked q nes out input sound beam ho hb hl hv hs hm quiet served beamed hc ht hi
   , omega (hb, hl)
   , hv
   , far
-  , λ some. (subst (λ (n : Nes). Begins e q.left n input) caught (begins some), ha, hh)
+  , λ some.
+      ( (line, subst (λ (n : Nes). Begins e q.left (q.owed + q.left) line n input) caught (begins some))
+      , ha, hh)
   )
 
 -- ============================================================================
@@ -314,9 +327,11 @@ Goes q nes out input q1 nes1 =
   × (to_go q1 nes1 input < to_go q nes input)
 
 begins-less :
-  (e : Env) (n m : ℕ) (nes : Nes) (input : Input) → n ≤ m → Begins e m nes input → Begins e n nes input
-begins-less e n m nes input hn (h0, h1, h2, h3, h4, h5, h6, h7) =
-  (h0, h1, h2, h3, λ k hk. h4 k (omega (hk, hn)), λ k hk. h5 k (omega (hk, hn)), h6, h7)
+  (e : Env) (n m q : ℕ) (line : Bool) (nes : Nes) (input : Input)
+  → n ≤ m → Begins e m q line nes input → Begins e n q line nes input
+begins-less e n m q line nes input hn (h0, h1, h2, h3, h4, h5, h6, h7, h8, h9) =
+  ( h0, h1, hush_less m n q q line nes.cart h0 hn omega h2, h3, h4, h5
+  , λ k hk. h6 k (omega (hk, hn)), λ k hk. h7 k (omega (hk, hn)), h8, h9)
 
 block-here :
   (q : Quick) (nes : Nes) (out : Output) (input : Input) (n : ℕ) (w : World)
@@ -336,17 +351,18 @@ block-here q nes out input n w (r0, r1, hv, hfar, hleft) h0 hn hs =
   let s : Nes = settled q.behind nes in
   let some : 0 < q.left = omega (h0, hn) in
   let hl = hleft some in
-  let hb : Begins e q.left s input = hl.0 in
-  let hr : nes.reset_held ≡ false = hl.2 in
   let total : ℕ = q.owed + q.left in
+  let line : Bool = hl.0.0 in
+  let hb : Begins e q.left total line s input = hl.0.1 in
+  let hr : nes.reset_held ≡ false = hl.2 in
   let far : Far (total * (timing_spec nes.region).cpu_div) nes = hfar (omega (some)) in
   let calm : Calm total s (ppu_nmi nes.ppu) nes.counters.vblanks = calm_by total s hv far in
   let x : Nes × Output = picture q.owed (s, out) in
   let count : x.0.counters.vblanks ≡ nes.counters.vblanks =
     (picture_far total q.owed s out omega hv far).2 in
   let nes1 : Nes = record (later n s w input) { apu = nes.apu; reset_held = nes.reset_held } in
-  let r = block_behind e n total s out input (ppu_nmi nes.ppu) nes.counters.vblanks x.0 x.1 0 q.owed w
-    (begins-less e n q.left s input hn hb) calm refl hl.1 (omega (hn)) hs rf_base in
+  let r = block_behind e n total line s out input (ppu_nmi nes.ppu) nes.counters.vblanks x.0 x.1 0 q.owed w
+    (begins-less e n q.left total line s input hn hb) calm refl hl.1 (omega (hn)) hs rf_base in
   let same : blocked n s w input ≡ settled (q.behind + n) nes1 =
     blocked_later n s w input h0
     ∙ (λ i. record (later n s w input) {
@@ -368,21 +384,28 @@ block-here q nes out input n w (r0, r1, hv, hfar, hleft) h0 hn hs =
     λ m. ap (apu_clocks m) (apu_clocks-add q.behind n nes.apu) ∙ sym (apu_clocks-add n m s.apu) in
   let far1 : Far (((q.owed + n) + (q.left - n)) * (timing_spec nes.region).cpu_div) nes1 =
     subst (λ (t : ℕ). Far (t * (timing_spec nes.region).cpu_div) nes) (sym all) far in
-  let begins1 : Begins e (q.left - n) (settled (q.behind + n) nes1) input =
-    ( hb.0
-    , fits-as e nes.cart (record nes.cart { prg_ram = w.wram }) (refl, refl, r.1.1) hb.1
-    , hb.2
-    , hb.3
-    , λ m hm. ap apu_dmc_request (onward m) ∙ hb.4 (n + m) (omega (hm, hn))
-    , λ m hm. ap apu_irq (onward m) ∙ hb.5 (n + m) (omega (hm, hn))
-    , hb.6
+  let c1 : Cart = cart_after n (stirs w) w.wram nes.cart in
+  let like = after_like n (stirs w) w.wram nes.cart hb.0 r.1.1 in
+  let sides1 : two_sided c1.board ≡ true = after_two_sided n (stirs w) w.wram nes.cart hb.0 in
+  let rest : ℕ = (q.owed + n) + (q.left - n) in
+  let begins1 : Begins e (q.left - n) rest line (settled (q.behind + n) nes1) input =
+    ( sides1
+    , after_few n (stirs w) w.wram nes.cart hb.0 hb.1
+    , hush_less (q.left - n) (q.left - n) total rest line c1 sides1 omega (omega (all))
+        (hush_after n q.left total line (stirs w) w.wram nes.cart hb.0 hb.2)
+    , fits-as e nes.cart c1 like hb.3
+    , hb.4
+    , hb.5
+    , λ m hm. ap apu_dmc_request (onward m) ∙ hb.6 (n + m) (omega (hm, hn))
+    , λ m hm. ap (λ (a : Apu). apu_irq a || line) (onward m) ∙ hb.7 (n + m) (omega (hm, hn))
+    , hb.8
     , r.1.0
     ) in
   ( ( omega (r0, hn)
     , omega (r1, hn)
     , hv
     , λ _. far1
-    , λ _. (begins1, hl.1, hr)
+    , λ _. ((line, begins1), hl.1, hr)
     )
   , went
   , refl

@@ -24,7 +24,7 @@ were needed.
 | `crates/cart/specs/Facts.antt` | Exported proofs of `Cart::new` and iNES/NES 2.0 header size theorems (importable by other crates as `Rattle.cart.specs.Facts`) | NROM, iNES, NES 2.0 |
 | `crates/cart/specs/Mmc1laws.antt` | Laws of the MMC1, stated and proved in plain arithmetic for other crates (`Rattle.cart.specs.Mmc1laws`): the serial port write by write and as five writes, the write with bit 7 set, ROM reads in PRG mode 3, 8 KiB of cartridge RAM as plain memory, and what leaves the registers alone | MMC1 |
 | `crates/cart/specs/Many.antt` and `Many*.antt` | `cart_cpu_clock` repeated `n` times (`cart_clocks`) and its closed form for each board with a clock, how long the interrupt line stays as it is (`cart_quiet`), and what clocks leave alone (`ManyReads`) | As for the boards |
-| `crates/cart/specs/Deaf.antt`, `Places.antt` | For `crates/quick`: the boards that hear nothing but the processor's writes (`cart_deaf`), and where ten of them put the program and the RAM at $6000 (`rom_place`) | As for the boards |
+| `crates/cart/specs/Sides.antt`, `Hush.antt`, `Places.antt` | For `crates/quick`: the boards on which the program and the picture chip keep out of each other's way (`two_sided`, `Kept`, `worked`), for how long their interrupt line stays as it is whatever the picture chip does (`Hush`, `cart_hush`), and where they put the program and the RAM at $6000 (`cart_rom_place`, `cart_ram_place`) | As for the boards |
 | `crates/cart/specs/Lib.antt` | Root module re-exporting all submodules and definitions (including `Facts`) | — |
 
 ### Coverage
