@@ -1,0 +1,515 @@
+-- The sprites of a line by their numbers in sprite memory. Evaluation copies the first eight that are on the
+-- next line into the secondary OAM, in the order of their numbers (`looks-find`), and what it leaves in the
+-- other places is a Y that is not on that line (`looks-free`). So what the next line shows of the sprites
+-- comes straight from sprite memory, once the numbers of those on it are known (`front_by_number`), and
+-- whether a ninth is taken from the number of the eighth (`over_by_number`, `few_by_number`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_OAM
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Choice use
+    and_false, cond_holds, cond_off, cond_on, elim_bool, eqb_no, eqb_yes, leb_no, leb_yes
+from Rattle.ppu.specs.Counters use sprite_pixel
+from Rattle.ppu.specs.Crowded use four_length
+from Rattle.ppu.specs.Evaluation use
+    Found, count_on_line, evaluated, few_pass, found_count, found_on, four_bytes, look_at_all, on_line, one_more,
+    overflows, room_for
+from Rattle.ppu.specs.Loads use sprite_bits, sprite_row
+from Rattle.ppu.specs.Search use look_passes, look_takes
+from Rattle.ppu.specs.SpriteLine use Sprite, entry_sprite, front_cut, front_of, sprite_color, sprite_shown
+from Rattle.ppu.specs.Sprites use reverse_bits, spr_in_range, sprite_height_nat, sprite_pattern_addr
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, bit_xor, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌
+from native.Bits use bit_and-two-pow-sub-one, bit_and_assoc
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use
+    get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length, length-replicate, length-set, replicate, set
+from native.Nat use zero-div
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Numbers ----
+
+-- That sprite `s` is on the line after `p`'s, with `i` others before it.
+abbrev pub Nth : Ppu → ℕ → ℕ → Type 0
+Nth p i s = (s < 64) × (on_line p s ≡ true) × (count_on_line s 0 p ≡ i)
+
+-- Sprite 0 is the first, if it is on the line.
+pub zero_first : (p : Ppu) → on_line p 0 ≡ true → Nth p 0 0
+unfolding count_on_line
+zero_first _ h = (omega, h, refl)
+
+-- One sprite more, counted at the end.
+pub count_more :
+  (k n : ℕ) (p : Ppu) → count_on_line (suc k) n p ≡ count_on_line k n p + cond (on_line p (n + k)) 1 0
+unfolding count_on_line
+count_more zero n p =
+  let last : ℕ → ℕ = λ a. cond (on_line p a) 1 0 in
+  let same : n ≡ n + zero = omega in
+  let turn : last n + 0 ≡ 0 + last n = omega in
+  turn ∙ (λ i. 0 + last (same i))
+count_more (suc k) n p =
+  let last : ℕ → ℕ = λ a. cond (on_line p a) 1 0 in
+  let rest = count_on_line k (n + 1) p in
+  let at : n + 1 + k ≡ n + suc k = omega in
+  let sum : last n + (rest + last (n + suc k)) ≡ last n + rest + last (n + suc k) = omega in
+  ap (λ m. last n + m) (count_more k (n + 1) p ∙ ap (λ a. rest + last a) at) ∙ sum
+
+-- As a search from sprite 0 on goes.
+pub count_next :
+  (n : ℕ) (p : Ppu) → count_on_line (suc n) 0 p ≡ count_on_line n 0 p + cond (on_line p n) 1 0
+count_next n p =
+  let at : 0 + n ≡ n = omega in
+  count_more n 0 p ∙ ap (λ a. count_on_line n 0 p + cond (on_line p a) 1 0) at
+
+-- ---- A sprite's place in the secondary OAM ----
+
+-- That entry `c` of the secondary OAM `l` has the four bytes of sprite `n`.
+-- https://www.nesdev.org/wiki/PPU_OAM#Byte_2
+abbrev Copy : Ppu → ℕ → ℕ → List ℕ → Type 0
+Copy p n c l =
+  (get_or l (4 * c + 0) 0 ≡ get_or p.oam (4 * n) 0)
+  × (get_or l (4 * c + 1) 0 ≡ get_or p.oam (4 * n + 1) 0)
+  × (get_or l (4 * c + 2) 0 ≡ bit_and (get_or p.oam (4 * n + 2) 0) 227)
+  × (get_or l (4 * c + 3) 0 ≡ get_or p.oam (4 * n + 3) 0)
+
+copy-made : (p : Ppu) (n c : ℕ) (l : List ℕ) → c < 8 → length l ≡ 32 → Copy p n c (four_bytes p n (4 * c) l)
+copy-made p n c l hc hl =
+  let place = 4 * c in
+  let b0 = get_or p.oam (4 * n) 0 in
+  let b1 = get_or p.oam (4 * n + 1) 0 in
+  let b2 = bit_and (get_or p.oam (4 * n + 2) 0) 227 in
+  let b3 = get_or p.oam (4 * n + 3) 0 in
+  let l1 = set l place b0 in
+  let l2 = set l1 (place + 1) b1 in
+  let l3 = set l2 (place + 2) b2 in
+  let l4 = set l3 (place + 3) b3 in
+  let s1 : length l1 ≡ 32 = length-set l place b0 ∙ hl in
+  let s2 : length l2 ≡ 32 = length-set l1 (place + 1) b1 ∙ s1 in
+  let s3 : length l3 ≡ 32 = length-set l2 (place + 2) b2 ∙ s2 in
+  let first : place + 0 ≡ place = omega in
+  (ap (λ k. get_or l4 k 0) first
+   ∙ get_or-set-ne l3 (place + 3) place b3 0 (λ e. omega (e))
+   ∙ get_or-set-ne l2 (place + 2) place b2 0 (λ e. omega (e))
+   ∙ get_or-set-ne l1 (place + 1) place b1 0 (λ e. omega (e))
+   ∙ get_or-set_same l place b0 0 (omega (hc, hl)),
+   get_or-set-ne l3 (place + 3) (place + 1) b3 0 (λ e. omega (e))
+   ∙ get_or-set-ne l2 (place + 2) (place + 1) b2 0 (λ e. omega (e))
+   ∙ get_or-set_same l1 (place + 1) b1 0 (omega (hc, s1)),
+   get_or-set-ne l3 (place + 3) (place + 2) b3 0 (λ e. omega (e))
+   ∙ get_or-set_same l2 (place + 2) b2 0 (omega (hc, s2)),
+   get_or-set_same l3 (place + 3) b3 0 (omega (hc, s3)))
+
+-- The four bytes go nowhere else.
+copy-apart :
+  (p : Ppu) (n place i : ℕ) (l : List ℕ) → (i < place) ⊎ (place + 4 ≤ i) →
+  get_or (four_bytes p n place l) i 0 ≡ get_or l i 0
+copy-apart p n place i l h =
+  let b0 = get_or p.oam (4 * n) 0 in
+  let b1 = get_or p.oam (4 * n + 1) 0 in
+  let b2 = bit_and (get_or p.oam (4 * n + 2) 0) 227 in
+  let l1 = set l place b0 in
+  let l2 = set l1 (place + 1) b1 in
+  let l3 = set l2 (place + 2) b2 in
+  get_or-set-ne l3 (place + 3) i (get_or p.oam (4 * n + 3) 0) 0 (λ e. omega (e, h))
+  ∙ get_or-set-ne l2 (place + 2) i b2 0 (λ e. omega (e, h))
+  ∙ get_or-set-ne l1 (place + 1) i b1 0 (λ e. omega (e, h))
+  ∙ get_or-set-ne l place i b0 0 (λ e. omega (e, h))
+
+-- ---- What the looks leave ----
+
+-- The secondary OAM after `k` looks from sprite `n` on, with `c` sprites in `l` before them.
+abbrev looks : ℕ → ℕ → ℕ → Ppu → List ℕ → List ℕ
+looks k n c p l = (look_at_all k n p (c, l)).1
+
+-- The sprites that are in it stay.
+looks-keep :
+  (k n c i : ℕ) (p : Ppu) (l : List ℕ) → i < 4 * c → get_or (looks k n c p l) i 0 ≡ get_or l i 0
+unfolding look_at_all
+looks-keep zero _ _ _ _ _ _ = refl
+looks-keep (suc k) n c i p l h =
+  let y = get_or p.oam (4 * n) 0 in
+  let rest : Found → ℕ = λ q. get_or (look_at_all k (n + 1) p q).1 i 0 in
+  elim_bool (on_line p n)
+    (λ e.
+      ap rest (look_takes p n c l e)
+      ∙ looks-keep k (n + 1) (c + 1) i p (four_bytes p n (4 * c) l) (omega (h))
+      ∙ copy-apart p n (4 * c) i l (inl h))
+    (λ e.
+      ap rest (look_passes p n c l e)
+      ∙ looks-keep k (n + 1) c i p (set l (4 * c) y) h
+      ∙ get_or-set-ne l (4 * c) i y 0 (λ e1. omega (e1, h)))
+
+-- A sprite on the line goes to the place after those before it, if there is room.
+looks-find :
+  (d k n c : ℕ) (p : Ppu) (l : List ℕ) → on_line p (n + d) ≡ true → c + count_on_line d n p < 8 →
+  length l ≡ 32 → Copy p (n + d) (c + count_on_line d n p) (looks (d + suc k) n c p l)
+unfolding look_at_all count_on_line
+looks-find zero k n c p l on hc hl =
+  let l1 = four_bytes p n (4 * c) l in
+  let at : n ≡ n + zero = omega in
+  let place : c ≡ c + 0 = omega in
+  let size : suc k ≡ zero + suc k = omega in
+  let few : c + 0 < 8 = hc in
+  let room : c < 8 = omega (few) in
+  let here : on_line p n ≡ true = ap (on_line p) at ∙ on in
+  let made = copy-made p n c l room hl in
+  let stays : (i : ℕ) → i < 4 * (c + 1) → get_or (looks k (n + 1) (c + 1) p l1) i 0 ≡ get_or l1 i 0 =
+    λ i. looks-keep k (n + 1) (c + 1) i p l1 in
+  let there : Copy p n c (looks k (n + 1) (c + 1) p l1) =
+    (stays (4 * c + 0) omega ∙ made.0, stays (4 * c + 1) omega ∙ made.1,
+     stays (4 * c + 2) omega ∙ made.2, stays (4 * c + 3) omega ∙ made.3) in
+  let whole : look_at_all k (n + 1) p (c + 1, l1) ≡ look_at_all (zero + suc k) n p (c, l) =
+    ap (look_at_all k (n + 1) p) (sym (look_takes p n c l here)) ∙ ap (λ m. look_at_all m n p (c, l)) size in
+  subst (λ (x : ℕ × ℕ × Found). Copy p x.0 x.1 x.2.1) (λ i. (at i, place i, whole i)) there
+looks-find (suc d) k n c p l on hc hl =
+  let y = get_or p.oam (4 * n) 0 in
+  let here : ℕ = cond (on_line p n) 1 0 in
+  let later = count_on_line d (n + 1) p in
+  let few : c + (here + later) < 8 = hc in
+  let at : n + 1 + d ≡ n + suc d = omega in
+  let size : suc (d + suc k) ≡ suc d + suc k = omega in
+  let on1 : on_line p (n + 1 + d) ≡ true = ap (on_line p) at ∙ on in
+  let goal : ℕ × ℕ × Found → Type 0 = λ x. Copy p x.0 x.1 x.2.1 in
+  elim_bool (on_line p n)
+    (λ e.
+      let l1 = four_bytes p n (4 * c) l in
+      let one : here ≡ 1 = ap (λ b. cond b 1 0) e in
+      let place : c + 1 + later ≡ c + (here + later) = omega (one) in
+      let whole : look_at_all (d + suc k) (n + 1) p (c + 1, l1) ≡ look_at_all (suc d + suc k) n p (c, l) =
+        ap (look_at_all (d + suc k) (n + 1) p) (sym (look_takes p n c l e))
+        ∙ ap (λ m. look_at_all m n p (c, l)) size in
+      let rest =
+        looks-find d k (n + 1) (c + 1) p l1 on1 (omega (few, one)) (four_length p n (4 * c) l ∙ hl) in
+      subst goal (λ i. (at i, place i, whole i)) rest)
+    (λ e.
+      let l1 = set l (4 * c) y in
+      let none : here ≡ 0 = ap (λ b. cond b 1 0) e in
+      let place : c + later ≡ c + (here + later) = omega (none) in
+      let whole : look_at_all (d + suc k) (n + 1) p (c, l1) ≡ look_at_all (suc d + suc k) n p (c, l) =
+        ap (look_at_all (d + suc k) (n + 1) p) (sym (look_passes p n c l e))
+        ∙ ap (λ m. look_at_all m n p (c, l)) size in
+      let rest = looks-find d k (n + 1) c p l1 on1 (omega (few, none)) (length-set l (4 * c) y ∙ hl) in
+      subst goal (λ i. (at i, place i, whole i)) rest)
+
+-- That `y` is a byte, and no Y of a sprite on the line.
+abbrev Off : Ppu → ℕ → Type 0
+Off p y = (y < 256) × (spr_in_range p.scanline y p.ctrl_out ≡ false)
+
+-- The places after the last sprite hold no other Y.
+looks-free :
+  (k n c : ℕ) (p : Ppu) (l : List ℕ) → ((i : ℕ) → get_or p.oam i 0 < 256) → length l ≡ 32 →
+  ((i : ℕ) → c ≤ i → i < 8 → Off p (get_or l (4 * i + 0) 0)) →
+  (i : ℕ) → c + count_on_line k n p ≤ i → i < 8 → Off p (get_or (looks k n c p l) (4 * i + 0) 0)
+unfolding look_at_all count_on_line
+looks-free zero _ c _ _ _ _ free i h1 h2 =
+  let past : c + 0 ≤ i = h1 in
+  free i (omega (past)) h2
+looks-free (suc k) n c p l bytes hl free i h1 h2 =
+  let y = get_or p.oam (4 * n) 0 in
+  let here : ℕ = cond (on_line p n) 1 0 in
+  let past : c + (here + count_on_line k (n + 1) p) ≤ i = h1 in
+  let goal : Found → Type 0 = λ q. Off p (get_or (look_at_all k (n + 1) p q).1 (4 * i + 0) 0) in
+  elim_bool (on_line p n)
+    (λ e.
+      let l1 = four_bytes p n (4 * c) l in
+      let one : here ≡ 1 = ap (λ b. cond b 1 0) e in
+      let still : (m : ℕ) → c + 1 ≤ m → m < 8 → Off p (get_or l1 (4 * m + 0) 0) = λ m h3 h4.
+        let above : 4 * c + 4 ≤ 4 * m + 0 = omega (h3) in
+        subst (Off p) (sym (copy-apart p n (4 * c) (4 * m + 0) l (inr above))) (free m (omega (h3)) h4) in
+      let rest =
+        looks-free k (n + 1) (c + 1) p l1 bytes (four_length p n (4 * c) l ∙ hl) still i (omega (past, one)) h2 in
+      subst goal (sym (look_takes p n c l e)) rest)
+    (λ e.
+      let l1 = set l (4 * c) y in
+      let none : here ≡ 0 = ap (λ b. cond b 1 0) e in
+      let still : (m : ℕ) → c ≤ m → m < 8 → Off p (get_or l1 (4 * m + 0) 0) = λ m h3 h4.
+        elim_bool (eqb m c)
+          (λ e1.
+            let same : m ≡ c = (eqb-eq-true_iff m c).0 e1 in
+            let at : 4 * m + 0 ≡ 4 * c = omega (same) in
+            let inside : 4 * c < length l = omega (same, h4, hl) in
+            let put : get_or l1 (4 * m + 0) 0 ≡ y =
+              ap (λ a. get_or l1 a 0) at ∙ get_or-set_same l (4 * c) y 0 inside in
+            subst (Off p) (sym put) (bytes (4 * n), e))
+          (λ e1.
+            let other : m ≢ c = (eqb-eq-false_iff m c).0 e1 in
+            let kept = get_or-set-ne l (4 * c) (4 * m + 0) y 0 (λ a. omega (a, other)) in
+            subst (Off p) (sym kept) (free m h3 h4)) in
+      let rest = looks-free k (n + 1) c p l1 bytes (length-set l (4 * c) y ∙ hl) still i (omega (past, none)) h2 in
+      subst goal (sym (look_passes p n c l e)) rest)
+
+-- ---- What the next line shows of them ----
+
+-- Sprite `s` of sprite memory as the line after `p`'s shows it, with the bytes that `c` answers with. Bits 2
+-- to 4 of its attributes are of no matter.
+-- https://www.nesdev.org/wiki/PPU_OAM
+abbrev pub oam_sprite : Ppu → Cart → ℕ → Sprite
+oam_sprite p c s =
+  let row = sprite_row p.scanline (get_or p.oam (4 * s) 0) in
+  let attr = get_or p.oam (4 * s + 2) 0 in
+  let a = sprite_pattern_addr p.ctrl_out row (get_or p.oam (4 * s + 1) 0) attr in
+  (get_or p.oam (4 * s + 3) 0,
+   sprite_bits p.ctrl_out row attr (cart_ppu_read_val c (bit_and a 16383) p.ciram),
+   sprite_bits p.ctrl_out row attr (cart_ppu_read_val c (bit_and (a + 8) 16383) p.ciram),
+   attr,
+   eqb s 0)
+
+-- A sprite with its attributes in four parts: whether it is upside down, whether its bits are the other way
+-- round, whether it is behind the background, and its palette.
+-- https://www.nesdev.org/wiki/PPU_OAM#Byte_2
+abbrev Parts : Type 0
+Parts = ℕ × ℕ × ℕ × ℕ
+
+abbrev parts_of : ℕ → Parts
+parts_of attr = (bit_and attr 128, bit_and attr 64, bit_and attr 32, bit_and attr 3)
+
+-- The two bytes of the row that the line after `p`'s shows, from the Y, the tile and those parts.
+abbrev row-of : Ppu → Cart → ℕ → ℕ → Parts → (ℕ × ℕ)
+row-of p c y tile m =
+  let row = sprite_row p.scanline y in
+  let fine = cond (not (eqb m.0 0)) (bit_xor row 15) row in
+  let a =
+    cond (not (eqb (bit_and p.ctrl_out 32) 0))
+      (bit_or (bit_or (bit_or ((bit_and tile 1 * 4096) % 65536) ((bit_and tile 254 * 16) % 65536))
+                ((bit_and fine 8 / 8 * 16) % 65536))
+        (bit_and fine 7))
+      (bit_or (bit_or (cond (not (eqb (bit_and p.ctrl_out 8) 0)) 4096 0) ((tile * 16) % 65536)) (bit_and fine 7)) in
+  let bits : ℕ → ℕ = λ byte.
+    cond (leb (sprite_height_nat p.ctrl_out) row) 0 (cond (not (eqb m.1 0)) (reverse_bits byte) byte) in
+  (bits (cart_ppu_read_val c (bit_and a 16383) p.ciram), bits (cart_ppu_read_val c (bit_and (a + 8) 16383) p.ciram))
+
+-- What the first slots show of a sprite that evaluation has found is what sprite memory says of it.
+abbrev pub SameSprite : Sprite → Sprite → Type 0
+SameSprite s t =
+  let place : ℕ × ℕ × ℕ = (s.0, s.1, s.2) in
+  let place1 : ℕ × ℕ × ℕ = (t.0, t.1, t.2) in
+  (place ≡ place1) × (bit_and s.3 32 ≡ bit_and t.3 32) × (bit_and s.3 3 ≡ bit_and t.3 3) × (s.4 ≡ t.4)
+
+same-shows :
+  (s t : Sprite) (j : ℕ) → SameSprite s t →
+  (sprite_color s j ≡ sprite_color t j) × (sprite_shown s j ≡ sprite_shown t j)
+same-shows s t j h =
+  (λ i. sprite_pixel (h.0 i).0 (h.0 i).1 (h.0 i).2 j,
+   λ i.
+     bit_or (bit_or (bit_or (cond (h.3 i) 32 0) (h.1 i / 2)) ((h.2 i * 4) % 256))
+       (sprite_pixel (h.0 i).0 (h.0 i).1 (h.0 i).2 j))
+
+-- The bits of the attributes that the secondary OAM doesn't have are not in any of the parts.
+kept-part :
+  (a b m : ℕ) → a ≡ bit_and b 227 → bit_and 227 m ≡ m → bit_and (bit_and a 227) m ≡ bit_and b m
+kept-part a b m h e =
+  ap (λ x. bit_and (bit_and x 227) m) h
+  ∙ bit_and_assoc (bit_and b 227) 227 m
+  ∙ ap (bit_and (bit_and b 227)) e
+  ∙ bit_and_assoc b 227 m
+  ∙ ap (bit_and b) e
+
+-- Only the first entry can be sprite 0, and it is if sprite 0 is on the line.
+first-is-zero : (p : Ppu) (i s : ℕ) → Nth p i s → (eqb i 0 && on_line p 0) ≡ eqb s 0
+unfolding count_on_line
+first-is-zero p i zero h =
+  let first : i ≡ 0 = sym h.2 in
+  λ k. eqb (first k) 0 && h.1 k
+first-is-zero p i (suc s) h =
+  let here : ℕ = cond (on_line p 0) 1 0 in
+  let sum : here + count_on_line s (0 + 1) p ≡ i = h.2 in
+  let later : false ≡ eqb (suc s) 0 = sym (eqb_no (suc s) 0 (λ e. omega (e))) in
+  elim_bool (on_line p 0)
+    (λ e.
+      let one : here ≡ 1 = ap (λ b. cond b 1 0) e in
+      let some : i ≢ 0 = λ z. omega (z, sum, one) in
+      (λ k. eqb_no i 0 some k && on_line p 0) ∙ later)
+    (λ e. ap (λ b. eqb i 0 && b) e ∙ and_false (eqb i 0) ∙ later)
+
+pub entry_is_sprite :
+  (p : Ppu) (c : Cart) (i s : ℕ) → i < 8 → Nth p i s →
+  SameSprite (entry_sprite (evaluated p) c i) (oam_sprite p c s)
+entry_is_sprite p c i s hi h =
+  let l0 = replicate 32 255 in
+  let l = (found_on p).1 in
+  let at : 0 + s ≡ s = omega in
+  let place : 0 + count_on_line s 0 p ≡ i = omega (h.2) in
+  let size : s + suc (63 - s) ≡ 64 = omega (h.0) in
+  let few : 0 + count_on_line s 0 p < 8 = omega (place, hi) in
+  let copy : Copy p s i l =
+    subst (λ (x : ℕ × ℕ × ℕ). Copy p x.0 x.1 (looks x.2 0 0 p l0)) (λ k. (at k, place k, size k))
+      (looks-find s (63 - s) 0 0 p l0 (ap (on_line p) at ∙ h.1) few (length-replicate 32 255)) in
+  let a = get_or l (4 * i + 2) 0 in
+  let b = get_or p.oam (4 * s + 2) 0 in
+  let part : (m : ℕ) → bit_and 227 m ≡ m → bit_and (bit_and a 227) m ≡ bit_and b m =
+    λ m. kept-part a b m copy.2 in
+  let behind : bit_and (bit_and a 227) 32 ≡ bit_and b 32 = part 32 refl in
+  let palette : bit_and (bit_and a 227) 3 ≡ bit_and b 3 = part 3 refl in
+  let parts : parts_of (bit_and a 227) ≡ parts_of b =
+    λ k. (part 128 refl k, part 64 refl k, behind k, palette k) in
+  (λ k. let r = row-of p c (copy.0 k) (copy.1 k) (parts k) in (copy.3 k, r.0, r.1),
+   behind, palette, first-is-zero p i s h)
+
+-- ---- Places without a sprite ----
+
+-- A Y that is not on the line has no row there.
+no-row :
+  (p : Ppu) (y : ℕ) → p.scanline < 256 → Off p y →
+  leb (sprite_height_nat p.ctrl_out) (sprite_row p.scanline y) ≡ true
+no-row p y hl off =
+  let line = p.scanline in
+  let tall = sprite_height_nat p.ctrl_out in
+  let row = sprite_row line y in
+  let most : tall ≤ 16 = cond_holds (λ n. n ≤ 16) (not (eqb (bit_and p.ctrl_out 32) 0)) 16 8 omega omega in
+  let whole : line % 256 ≡ line = omega (hl) in
+  let low : bit_and line 255 ≡ line = bit_and-two-pow-sub-one 8 line ∙ whole in
+  elim_bool (leb y line)
+    (λ e.
+      let above : y ≤ line = (leb-eq-true_iff y line).0 e in
+      let same : row ≡ line - y = omega (low, above, hl) in
+      let test : ltb (line - y) tall ≡ false = ap (λ b. b && ltb (line - y) tall) (sym e) ∙ off.1 in
+      let past : tall ≤ line - y = (ltb-eq-false_iff (line - y) tall).0 test in
+      leb_yes tall row (omega (same, past)))
+    (λ e.
+      let below : line < y = (leb-eq-false_iff y line).0 e in
+      leb_yes tall row (omega (low, below, off.0, most, hl)))
+
+no-pixel : (x j : ℕ) → sprite_pixel x 0 0 j ≡ 0
+no-pixel x j =
+  let bit = 7 + x - j in
+  let none : bit_and (0 / 2 ^ bit) 1 ≡ 0 = ap (λ a. bit_and a 1) (zero-div (2 ^ bit)) in
+  let clear : bit_or ((bit_and (0 / 2 ^ bit) 1 * 2) % 256) (bit_and (0 / 2 ^ bit) 1) ≡ 0 =
+    λ k. bit_or ((none k * 2) % 256) (none k) in
+  cond_holds (λ n. n ≡ 0) (leb x j && ltb j (x + 8)) _ 0 clear refl
+
+-- Places after the last sprite show nothing.
+pub entry_is_empty :
+  (p : Ppu) (c : Cart) (i j : ℕ) → p.scanline < 240 → ((a : ℕ) → get_or p.oam a 0 < 256) →
+  count_on_line 64 0 p ≤ i → i < 8 → sprite_color (entry_sprite (evaluated p) c i) j ≡ 0
+entry_is_empty p c i j hl bytes h1 h2 =
+  let l0 = replicate 32 255 in
+  let l = (found_on p).1 in
+  let line = p.scanline in
+  let tall = sprite_height_nat p.ctrl_out in
+  let past : 0 + count_on_line 64 0 p ≤ i = omega (h1) in
+  let far : leb 255 line ≡ false = leb_no 255 line (omega (hl)) in
+  let start : (m : ℕ) → 0 ≤ m → m < 8 → Off p (get_or l0 (4 * m + 0) 0) = λ m _ hm.
+    let inside : 4 * m + 0 < 32 = omega (hm) in
+    let y : get_or l0 (4 * m + 0) 0 ≡ 255 = get_or-replicate 255 0 32 inside in
+    let off : Off p 255 = (omega, ap (λ b. b && ltb (line - 255) tall) far) in
+    subst (Off p) (sym y) off in
+  let y = get_or l (4 * i + 0) 0 in
+  let free : Off p y = looks-free 64 0 0 p l0 bytes (length-replicate 32 255) start i past h2 in
+  let none = no-row p y (omega (hl)) free in
+  let row = sprite_row line y in
+  let attr = bit_and (get_or l (4 * i + 2) 0) 227 in
+  let a = sprite_pattern_addr p.ctrl_out row (get_or l (4 * i + 1) 0) attr in
+  let empty : (byte : ℕ) → sprite_bits p.ctrl_out row attr byte ≡ 0 = λ byte. cond_on (leb tall row) 0 _ none in
+  let lo = empty (cart_ppu_read_val c (bit_and a 16383) p.ciram) in
+  let hi = empty (cart_ppu_read_val c (bit_and (a + 8) 16383) p.ciram) in
+  let x = get_or l (4 * i + 3) 0 in
+  (λ k. sprite_pixel x (lo k) (hi k) j) ∙ no-pixel x j
+
+-- ---- From the numbers ----
+
+room-bounds : (a m : ℕ) → m ≡ room_for a → (m ≤ 8) × (m ≤ a) × (m < 8 → a ≤ m)
+room-bounds a m h =
+  elim_bool (ltb a 8)
+    (λ e.
+      let low : a < 8 = (ltb-eq-true_iff a 8).0 e in
+      let same : m ≡ a = h ∙ cond_on (ltb a 8) a 8 e in
+      (omega (same, low), omega (same), λ _. omega (same)))
+    (λ e.
+      let high : 8 ≤ a = (ltb-eq-false_iff a 8).0 e in
+      let full : m ≡ 8 = h ∙ cond_off (ltb a 8) a 8 e in
+      (omega (full), omega (full, high), λ less. omega (full, less)))
+
+-- What the next line shows of the sprites in column `j`, from the numbers of those on it: `m` of them, at
+-- most eight, with `who i` the one that has `i` others before it.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub front_by_number :
+  (p : Ppu) (c : Cart) (who : ℕ → ℕ) (m j : ℕ) → p.scanline < 240 → ((a : ℕ) → get_or p.oam a 0 < 256) →
+  m ≡ room_for (count_on_line 64 0 p) → ((i : ℕ) → i < m → Nth p i (who i)) →
+  front_of 8 0 (entry_sprite (evaluated p) c) j ≡ front_of m 0 (λ i. oam_sprite p c (who i)) j
+front_by_number p c who m j hl bytes hm nth =
+  let s : ℕ → Sprite = entry_sprite (evaluated p) c in
+  let t : ℕ → Sprite = λ i. oam_sprite p c (who i) in
+  let room = room-bounds (count_on_line 64 0 p) m hm in
+  let most : m ≤ 8 = room.0 in
+  let whole : 8 ≡ m + (8 - m) = omega (most) in
+  ap (λ k. front_of k 0 s j) whole
+  ∙ front_cut m (8 - m) 0 j s t
+      (λ i _ hi.
+        let mine : i < m = omega (hi) in
+        let small : i < 8 = omega (mine, most) in
+        same-shows (s i) (t i) j (entry_is_sprite p c i (who i) small (nth i mine)))
+      (λ i h1 h2.
+        let small : i < 8 = omega (h2, most) in
+        let less : m < 8 = omega (h1, small) in
+        let all : count_on_line 64 0 p ≤ i = omega (h1, room.2 less) in
+        entry_is_empty p c i j hl bytes all small)
+
+-- ---- A ninth sprite ----
+
+over-from :
+  (d k n c : ℕ) (p : Ppu) → on_line p (n + d) ≡ true → c + count_on_line d n p ≡ 7 →
+  overflows (d + suc k) n c p ≡ one_more k (n + d + 1) 0 p
+unfolding overflows count_on_line
+over-from zero k n c p on h =
+  let seven : c + 0 ≡ 7 = h in
+  let size : zero + suc k ≡ suc k = omega in
+  let at : n ≡ n + zero = omega in
+  let here : on_line p n ≡ true = ap (on_line p) at ∙ on in
+  let last : eqb c 7 ≡ true = eqb_yes c 7 (omega (seven)) in
+  let more = one_more k (n + 1) 0 p in
+  let rest : ℕ → Bool = λ a. overflows k (n + 1) a p in
+  ap (λ m. overflows m n c p) size
+  ∙ (λ i. cond (here i) (cond (last i) more (rest (c + 1))) (rest c))
+  ∙ (λ i. one_more k (at i + 1) 0 p)
+over-from (suc d) k n c p on h =
+  let here : ℕ = cond (on_line p n) 1 0 in
+  let later = count_on_line d (n + 1) p in
+  let seven : c + (here + later) ≡ 7 = h in
+  let size : suc d + suc k ≡ suc (d + suc k) = omega in
+  let at : n + 1 + d ≡ n + suc d = omega in
+  let on1 : on_line p (n + 1 + d) ≡ true = ap (on_line p) at ∙ on in
+  let more = one_more (d + suc k) (n + 1) 0 p in
+  let rest : ℕ → Bool = λ a. overflows (d + suc k) (n + 1) a p in
+  let end : one_more k (n + 1 + d + 1) 0 p ≡ one_more k (n + suc d + 1) 0 p = λ i. one_more k (at i + 1) 0 p in
+  elim_bool (on_line p n)
+    (λ e.
+      let one : here ≡ 1 = ap (λ b. cond b 1 0) e in
+      let sum : c + 1 + later ≡ 7 = omega (seven, one) in
+      let early : eqb c 7 ≡ false = eqb_no c 7 (λ z. omega (z, sum)) in
+      ap (λ m. overflows m n c p) size
+      ∙ (λ i. cond (e i) (cond (early i) more (rest (c + 1))) (rest c))
+      ∙ over-from d k (n + 1) (c + 1) p on1 sum
+      ∙ end)
+    (λ e.
+      let none : here ≡ 0 = ap (λ b. cond b 1 0) e in
+      let sum : c + later ≡ 7 = omega (seven, none) in
+      ap (λ m. overflows m n c p) size
+      ∙ (λ i. cond (e i) (cond (eqb c 7) more (rest (c + 1))) (rest c))
+      ∙ over-from d k (n + 1) c p on1 sum
+      ∙ end)
+
+-- With an eighth sprite on the line it is the search after that one that finds a ninth.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+pub over_by_number :
+  (p : Ppu) (s : ℕ) → Nth p 7 s → overflows 64 0 0 p ≡ one_more (64 - (s + 1)) (s + 1) 0 p
+over_by_number p s h =
+  let k = 64 - (s + 1) in
+  let size : 64 ≡ s + suc k = omega (h.0) in
+  let at : 0 + s ≡ s = omega in
+  let seven : 0 + count_on_line s 0 p ≡ 7 = omega (h.2) in
+  ap (λ m. overflows m 0 0 p) size
+  ∙ over-from s k 0 0 p (ap (on_line p) at ∙ h.1) seven
+  ∙ (λ i. one_more k (at i + 1) 0 p)
+
+-- Without one there is no search.
+pub few_by_number : (p : Ppu) → count_on_line 64 0 p < 8 → overflows 64 0 0 p ≡ false
+few_by_number p h =
+  let few : (found_on p).0 ≤ 7 = omega (found_count p, h) in
+  few_pass 64 0 p (0, replicate 32 255) few
