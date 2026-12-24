@@ -1,0 +1,89 @@
+//! One cycle without the picture chip.
+//!
+//! Where the processor's access is none of the picture chip's business, the chip can have that cycle's dots
+//! later. `specs/Apart.antt` proves that what is done here and then those dots are `Nes::cycle`.
+#![dialect(Rust)]
+
+use cart::Cart;
+use cpu::{Lines, Pins};
+use crate::clock;
+use crate::dma::BusOwner;
+use crate::{Input, Nes, Wires};
+
+/// Whether the picture chip may stay behind while the processor has this access. False is always allowed: it is the
+/// answer for a write that starts a sprite copy, and wherever a board has no better one.
+/// https://www.nesdev.org/wiki/CPU_memory_map
+pub fn waits(cart: &Cart, pins: Pins) -> bool
+    ensures sem { result ≡ specs.waits cart.now pins }
+{
+    let addr = pins.addr;
+    if addr < 0x4020 {
+        return (addr < 0x2000 || addr >= 0x4000) && addr != 0x4014;
+    }
+    if pins.write { cart::apart::write(cart, addr, pins.data) } else { cart::apart::read(cart, addr) }
+}
+
+/// Whether an access is to the sound chip.
+/// https://www.nesdev.org/wiki/APU_registers
+pub fn sounds(pins: Pins) -> bool
+    ensures sem { result ≡ specs.sounds pins }
+{
+    pins.addr >= 0x4000 && pins.addr < 0x4018 && pins.addr != 0x4016 && (pins.write || pins.addr == 0x4015)
+}
+
+/// A cycle with the access `pins`, but for the picture chip's dots and the sound chip's clock, which both come
+/// later. `odd` is whether it ends a get cycle, and `irq` the interrupt line.
+pub fn silent(nes: &mut Nes, pins: Pins, input: Input, odd: bool, irq: bool)
+    requires driven { specs.CpuPinsOf nes.old.cpu pins }
+    ensures sem { specs.Silent nes.old nes.new pins input odd irq }
+{
+    let nmi = nes.ppu.nmi();
+    let data = access(nes, pins, input);
+    nes.ports.tick(odd, input.pads);
+    cart::many::apart(&mut nes.cart, 1);
+    count(nes);
+    nes.cpu.clock(data, Lines { irq, nmi, rdy: true, reset: false });
+}
+
+/// The same with the sound chip's clock. The chip must have caught up.
+pub fn sounding(nes: &mut Nes, pins: Pins, input: Input)
+    requires driven { specs.CpuPinsOf nes.old.cpu pins }
+    ensures sem { specs.Sounding nes.old nes.new pins input }
+{
+    let nmi = nes.ppu.nmi();
+    let data = access(nes, pins, input);
+    let irq = nes.apu.irq() || nes.cart.irq();
+    nes.ports.tick(nes.apu.odd_cycle, input.pads);
+    cart::many::apart(&mut nes.cart, 1);
+    count(nes);
+    let asked = nes.apu.dmc_request();
+    let full = nes.apu.dmc.sample_buffer.is_some();
+    let bits = nes.apu.dmc.bits_remaining;
+    nes.apu.clock();
+    nes.update_dmc_after_apu(asked, full, bits);
+    nes.cpu.clock(data, Lines { irq, nmi, rdy: true, reset: false });
+}
+
+/// The processor's access, with nothing but standard controllers on the console's lines.
+fn access(nes: &mut Nes, pins: Pins, input: Input) -> u8
+    requires driven { specs.CpuPinsOf nes.old.cpu pins }
+    ensures sem { (nes.new, result) ≡ specs.access nes.old pins input }
+{
+    let lines = Wires { ports: [0, 0], ppu: 0, irq: false, gated: false };
+    nes.perform_bus_access(BusOwner::Cpu, pins.addr, pins.data, input, lines)
+}
+
+/// The cycle's place in the counters.
+fn count(nes: &mut Nes)
+    ensures sem {
+        nes.new ≡ record nes.old {
+            counters = record nes.old.counters {
+                master = (nes.old.counters.master + specs.cpu_div nes.old.region) % 2 ^ 64;
+                cycles = (nes.old.counters.cycles + 1) % 2 ^ 64;
+            };
+        }
+    }
+{
+    nes.counters.master = nes.counters.master.wrapping_add(clock::timing(nes.region).cpu_div);
+    nes.counters.cycles = nes.counters.cycles.wrapping_add(1);
+}

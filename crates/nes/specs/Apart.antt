@@ -1,0 +1,1211 @@
+-- A cycle whose access is none of the picture chip's business, whatever else it does.
+--
+-- The hidden cycles of `Picture.antt` find plain memory. This file has all the others that the picture
+-- chip can't notice: those that access the pads, the sound chip or nobody at all, and those that a board
+-- answers in its own way, where `crates/cart/specs/Apart.antt` says that the chip has no part in it.
+-- `step_apart` says of a console whose picture chip is `k` cycles behind that such a cycle is the access
+-- to the console as it stands and what else the cycle does (`ended`), and one more cycle that the chip
+-- is behind.
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/CPU_memory_map
+-- - https://www.nesdev.org/wiki/2A03
+-- - https://www.nesdev.org/wiki/Controller_reading
+-- - https://www.nesdev.org/wiki/DMA
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.apu.specs use
+    apu_clock, apu_dmc_request, apu_irq, apu_levels, apu_read_status, apu_write
+from Rattle.apu.specs.Dmc use dmc_is_active
+from Rattle.apu.types use Apu, Levels
+from Rattle.cart.specs.Apart use
+    OnAddr, OnClocks, OnRead, OnWrite, cart_read_apart, cart_write_apart, kept_read, kept_write_apart,
+    apart_two_sided, out_leaves, write_shows, write_stores, write_swaps, write_two_sided, written_hush,
+    written_irq, written_kept
+from Rattle.cart.specs.ApartChips use mmc3_shuts
+from Rattle.cart.specs.ApartPages use written_few, written_length
+from Rattle.cart.specs.Cart use
+    cart_cpu_clock, cart_cpu_read_ack, cart_cpu_write, cart_irq, cart_ppu_addr, cart_ppu_read_state,
+    cart_ppu_read_val, cart_ppu_write_cart, cart_ppu_write_ciram, cart_snoop_vram
+from Rattle.cart.specs.Hush use Hush, hush_addr, hush_beside, hush_line, hush_read_state, hush_write_cart
+from Rattle.cart.specs.ManyParts use cart_apart, cart_beside
+from Rattle.cart.specs.Sides use
+    Kept, clock_parts, cooldown, kept_addr, kept_beside, kept_cooldown, kept_none, kept_on, kept_read_state,
+    kept_two_sided, kept_write_cart, own_clock, own_is, read_leaves, snoop_leaves, two_sided, worked
+from Rattle.cart.types use Board, Cart
+from Rattle.cpu.types use Cpu, Lines, Pins
+from Rattle.nes.specs.Blocks use Meets, work-is, worked-aside
+from Rattle.nes.specs.Clock use cpu_div, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use access_at, is_data_read, is_ppu_status_read_for_spec, lines_moment
+from Rattle.nes.specs.Dma use
+    dma_note_dmc_output_empty, dma_record_bus, dma_start_dmc_abort, dma_start_dmc_reload
+from Rattle.nes.specs.MemoryMap use
+    CoreState, core_of, dma_on_4015_write, read_4015_val, read_cart_val, read_joy_val
+from Rattle.nes.specs.NesCycle use
+    CpuClockOf, CpuPinsOf, nes_cycle_body, nes_cycle_post, opt_is_none, opt_is_some, perform_bus_access_spec,
+    run_ppu_spec, takes_again, update_dmc_after_apu_spec
+from Rattle.nes.specs.Picture use
+    Apart, Aside, DmaIdle, Dots, Post, Runs, Steady, access-early, clocked, closing, dma-rests, dots, dots-apart,
+    dots-on, fuel-enough, lines-by, lines-early, lines_of, louder, note-rests, parts, pick, picture,
+    picture_cycle, picture_rest, rest_as, settling, stepped, with-cart
+from Rattle.nes.specs.Ports use ports_finish_bus, ports_read_port, ports_tick, ports_write
+from Rattle.nes.types use Input, Nes, Output, dma-BusOwner as BusOwner, dma-Dma as Dma
+from Rattle.ppu.specs.Ppu use ppu_blank_line, ppu_nmi, ppu_vblank_ends_next
+from Rattle.ppu.specs.Timing use ppu_is_rendering
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌∷◌, ◌≡◌,
+    ◌⊎◌, ◌||◌
+from native.List use get_or, length-set, set
+from native.Nat use zero-add
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+-- ============================================================================
+-- What the DMA unit learns from the sound chip
+-- ============================================================================
+
+-- `asks` and `asks1` are what the chip asks for before and after its clock, `emptied` whether that has
+-- emptied its buffer, and `reloaded` whether a byte has gone from there to its output.
+-- https://www.nesdev.org/wiki/DMA#DMC_DMA
+abbrev told-by : (asks asks1 : Option ℕ) → (emptied reloaded : Bool) → (after : Apu) → Dma → Dma
+told-by None (Some addr) emptied reloaded after d =
+  cond (not (eqb d.dmc_after_load 3) || d.unexpected_dmc_reload) (dma_start_dmc_reload d addr) d
+told-by None None emptied reloaded after d =
+  cond (emptied && not (eqb d.dmc_disable_delay 0))
+    (cond (eqb d.dmc_disable_delay 1)
+      (dma_start_dmc_abort d)
+      (dma_start_dmc_reload d after.dmc.current_address))
+    (cond emptied (dma_note_dmc_output_empty d after.odd_cycle (dmc_is_active after.dmc)) d)
+told-by (Some _) (Some addr) emptied reloaded after d =
+  cond (reloaded && not d.unexpected_dmc_reload) (dma_start_dmc_reload d addr) d
+told-by (Some _) None emptied reloaded after d = d
+
+abbrev pub dmc_told : Dma → (before after : Apu) → Dma
+dmc_told d before after =
+  told-by (apu_dmc_request before) (apu_dmc_request after)
+    (opt_is_some before.dmc.sample_buffer && opt_is_none after.dmc.sample_buffer)
+    (eqb before.dmc.bits_remaining 1 && eqb after.dmc.bits_remaining 8)
+    after d
+
+with-dma : Nes → Dma → Nes
+with-dma n d = record n { dma = d }
+
+-- `update_dmc_after_apu_spec` with its tests as arguments.
+abbrev update-by : Nes → (asks asks1 : Option ℕ) → (emptied reloaded : Bool) → Nes
+update-by n asks asks1 emptied reloaded = elim asks [
+    None ↦ elim asks1 [
+      Some addr ↦
+        cond (not (eqb n.dma.dmc_after_load 3) || n.dma.unexpected_dmc_reload)
+          (record n { dma = dma_start_dmc_reload n.dma addr })
+          n
+      | None ↦
+        cond (emptied && not (eqb n.dma.dmc_disable_delay 0))
+          (cond (eqb n.dma.dmc_disable_delay 1)
+            (record n { dma = dma_start_dmc_abort n.dma })
+            (record n { dma = dma_start_dmc_reload n.dma n.apu.dmc.current_address }))
+          (cond emptied
+            (record n { dma = dma_note_dmc_output_empty n.dma n.apu.odd_cycle (dmc_is_active n.apu.dmc) })
+            n)
+    ]
+    | Some _ ↦
+      cond (reloaded && not n.dma.unexpected_dmc_reload)
+        (elim asks1 [
+          Some addr ↦ record n { dma = dma_start_dmc_reload n.dma addr }
+          | None ↦ n
+        ])
+        n
+  ]
+
+choose :
+  (n : Nes) (b : Bool) (d e : Dma)
+  → cond b (record n { dma = d }) (record n { dma = e }) ≡ record n { dma = cond b d e }
+choose n true d e = refl
+choose n false d e = refl
+
+nothing : (n : Nes) (b : Bool) → cond b n n ≡ n
+nothing n true = refl
+nothing n false = refl
+
+update-told :
+  (n : Nes) (asks asks1 : Option ℕ) (emptied reloaded : Bool)
+  → update-by n asks asks1 emptied reloaded
+    ≡ record n { dma = told-by asks asks1 emptied reloaded n.apu n.dma }
+update-told n None (Some addr) emptied reloaded =
+  choose n (not (eqb n.dma.dmc_after_load 3) || n.dma.unexpected_dmc_reload) (dma_start_dmc_reload n.dma addr) n.dma
+update-told n None None emptied reloaded =
+  let stops : Dma = dma_start_dmc_abort n.dma in
+  let loads : Dma = dma_start_dmc_reload n.dma n.apu.dmc.current_address in
+  let notes : Dma = dma_note_dmc_output_empty n.dma n.apu.odd_cycle (dmc_is_active n.apu.dmc) in
+  let soon : Bool = eqb n.dma.dmc_disable_delay 1 in
+  let waiting : Bool = emptied && not (eqb n.dma.dmc_disable_delay 0) in
+  (λ i. cond waiting (choose n soon stops loads i) (choose n emptied notes n.dma i))
+  ∙ choose n waiting (cond soon stops loads) (cond emptied notes n.dma)
+update-told n (Some _) (Some addr) emptied reloaded =
+  choose n (reloaded && not n.dma.unexpected_dmc_reload) (dma_start_dmc_reload n.dma addr) n.dma
+update-told n (Some _) None emptied reloaded = nothing n (reloaded && not n.dma.unexpected_dmc_reload)
+
+pub told-is :
+  (n : Nes) (before : Apu)
+  → update_dmc_after_apu_spec n (apu_dmc_request before) (opt_is_some before.dmc.sample_buffer)
+      before.dmc.bits_remaining
+    ≡ record n { dma = dmc_told n.dma before n.apu }
+told-is n before =
+  update-told n (apu_dmc_request before) (apu_dmc_request n.apu)
+    (opt_is_some before.dmc.sample_buffer && opt_is_none n.apu.dmc.sample_buffer)
+    (eqb before.dmc.bits_remaining 1 && eqb n.apu.dmc.bits_remaining 8)
+
+-- It learns nothing while the chip asks for nothing.
+pub told_rests :
+  (d : Dma) (before after : Apu)
+  → DmaIdle d → apu_dmc_request before ≡ None → apu_dmc_request after ≡ None
+  → dmc_told d before after ≡ d
+told_rests d before after idle hb ha =
+  let emptied : Bool = opt_is_some before.dmc.sample_buffer && opt_is_none after.dmc.sample_buffer in
+  let reloaded : Bool = eqb before.dmc.bits_remaining 1 && eqb after.dmc.bits_remaining 8 in
+  let late : not (eqb d.dmc_disable_delay 0) ≡ false = rw (idle.4) refl in
+  (λ i. told-by (hb i) (ha i) emptied reloaded after d)
+  ∙ pick emptied (not (eqb d.dmc_disable_delay 0)) _ _ d late
+      (note-rests d after.odd_cycle (dmc_is_active after.dmc) idle)
+
+-- ============================================================================
+-- The access and the rest of the cycle
+-- ============================================================================
+
+-- `x` after an access that made of the console `r`, and `s` of the cartridge.
+abbrev pub done : Nes → (r : Nes) → (s : Cart → Cart) → Nes
+done x r s = record x {
+  ram = r.ram;
+  bus = r.bus;
+  internal_bus = r.internal_bus;
+  ports = r.ports;
+  dma = r.dma;
+  apu = r.apu;
+  cart = s x.cart;
+}
+
+-- Everything that the cycle does with this access, but for the picture chip's dots. `next` is the
+-- processor after it.
+abbrev pub beside : Nes → (r : Nes) → (s : Cart → Cart) → (next : Cpu) → Input → Nes
+beside nes r s next input = record nes {
+  counters = record nes.counters {
+    master = (nes.counters.master + cpu_div nes.region) % 2 ^ 64;
+    cycles = (nes.counters.cycles + 1) % 2 ^ 64;
+  };
+  cpu = next;
+  apu = apu_clock r.apu;
+  cart = own_clock (s nes.cart);
+  ram = r.ram;
+  bus = r.bus;
+  internal_bus = r.internal_bus;
+  ports = ports_tick r.ports r.apu.odd_cycle input.pads;
+  dma = dmc_told r.dma r.apu (apu_clock r.apu);
+  reset_held = false;
+}
+
+-- The access itself.
+abbrev pub access : Nes → Pins → Input → (Nes × ℕ)
+access x pins input = perform_bus_access_spec x BusOwner.Cpu pins.addr pins.«data» pins.write input
+
+-- It does the same to `nes` whatever the picture chip has done to that before, as long as `q` holds of
+-- the cartridge.
+abbrev pub Does : (q : Cart → Type 0) → Nes → Pins → Input → (r : Nes) → (byte : ℕ) → (s : Cart → Cart) → Type 0
+Does q nes pins input r byte s =
+  (x : Nes) → q x.cart → access (rest_as nes x) pins input ≡ (done (rest_as nes x) r s, byte)
+
+-- `s` may come before dots which the picture chip still owes, and the board's own clock as well. `q` is
+-- what holds of the cartridge before `s`, and `q2` after it.
+abbrev pub Lets : (q q2 : ℕ → Cart → Type 0) → (s : Cart → Cart) → Type 0
+Lets q q2 s =
+  Aside q s
+  × Runs q
+  × ((i : ℕ) (k : Cart) → q (suc i) k → q2 (suc i) (s k))
+  × Aside q2 own_clock
+
+-- Not one of the picture chip's registers.
+abbrev pub off_chip : ℕ → Bool
+off_chip addr = ltb addr 8192 || leb 16384 addr
+
+abbrev pub Quietly :
+  (q q2 : ℕ → Cart → Type 0) → Nes → (r : Nes) → Pins → (byte : ℕ) → (s : Cart → Cart) → (line : Bool) → Input
+  → Type 0
+Quietly q q2 nes r pins byte s line input =
+  (input.reset ≡ false)
+  × DmaIdle nes.dma
+  × (off_chip pins.addr ≡ true)
+  × Does (q 1) nes pins input r byte s
+  × Lets q q2 s
+  × ((k : Cart) → q2 1 k → cart_irq k ≡ line)
+  × ((k : Cart) → q2 1 k → cart_cpu_clock k ≡ cart_beside 1 (own_clock k))
+
+no-status :
+  (r : _) (w : Bool) (addr : ℕ) → off_chip addr ≡ true
+  → is_ppu_status_read_for_spec r BusOwner.Cpu w addr ≡ false
+no-status r w addr h = grind (h)
+
+no-second :
+  (t : _) (w : Bool) (addr : ℕ) (n : Nes) → off_chip addr ≡ true
+  → takes_again t BusOwner.Cpu w addr n ≡ false
+no-second t w addr n h =
+  let e : is_data_read BusOwner.Cpu w addr ≡ false = grind (h) in
+  rw e refl
+
+-- ============================================================================
+-- The cycle of a console whose picture chip has caught up
+-- ============================================================================
+
+-- It is `beside`, and then the dots of a whole cycle.
+hidden-apart :
+  (q q2 : ℕ → Cart → Type 0) (nes r : Nes) (out : Output) (input : Input)
+  (pins : Pins) (byte : ℕ) (s : Cart → Cart) (nmi line : Bool) (next : Cpu)
+  → q 1 nes.cart
+  → Quietly q q2 nes r pins byte s line input
+  → Steady nes out nmi
+  → CpuPinsOf nes.cpu pins
+  → CpuClockOf nes.cpu byte (lines_of r nmi line) next
+  → let z = picture_cycle (beside nes r s next input) out in
+    nes_cycle_post nes z.0 out (louder (apu_levels (apu_clock r.apu) ∷ []) z.1) input
+hidden-apart q q2 nes r out input pins byte s nmi line next hq
+    (hreset, hidle, hoff, hdoes, (hs, _, hq2, hclock), hirq, hparts) hsteady hpins hcpu =
+  let t = timing_spec nes.region in
+  let d = t.cpu_div in
+  let step = ppu_div nes.region in
+  let at = access_at t BusOwner.Cpu pins.write pins.addr (ppu_blank_line nes.ppu) (ppu_is_rendering nes.ppu) in
+  let x0 : Dots = parts nes out in
+  let x1 : Dots = with-cart s x0 in
+  let y0 = dots step at 5 x0 in
+  let found : Apart (q 1) s = hs.0 0 in
+  let left : Apart (q2 1) own_clock = hclock.0 0 in
+  let hq1 : q2 1 (s nes.cart) = hq2 0 nes.cart hq in
+  let first = dots-apart (q 1) s found 5 step at x0 hq in
+  let r1 = run_ppu_spec nes at out in
+  let a = done r1.0 r s in
+  let ends = ppu_vblank_ends_next a.ppu in
+  let at2 = lines_moment t false ends at in
+  let hat = access-early nes.region pins.write pins.addr (ppu_blank_line nes.ppu) (ppu_is_rendering nes.ppu) in
+  let htwo = lines-by t ends at hat in
+  let hlines = lines-early nes.region in
+  let hat2 : at2 ≤ d = omega (htwo.1, hlines) in
+  let r3 = run_ppu_spec a at2 r1.1 in
+  let r5 = run_ppu_spec r3.0 d r3.1 in
+  let x = clocked t input r5.0 in
+  let x2 : Nes = record x { dma = dmc_told x.dma r.apu x.apu } in
+  let nmi1 = ppu_nmi r3.0.ppu in
+  let irq1 = apu_irq r.apu || cart_irq r3.0.cart in
+  let last = closing nes BusOwner.Cpu input false byte irq1 nmi1 r5.1 x2 in
+  -- the body of the cycle
+  let b1 = ap (stepped nes pins input out) (dma-rests nes.dma pins.write nes.apu.odd_cycle hidle) in
+  let b2 = ap (λ (r2 : Nes × ℕ). settling nes BusOwner.Cpu input at
+        (is_ppu_status_read_for_spec nes.region BusOwner.Cpu pins.write pins.addr)
+        (takes_again t BusOwner.Cpu pins.write pins.addr r2.0) r1.1 r2)
+      (hdoes r1.0 first.1) in
+  let b3 = ap (λ (b : Bool). settling nes BusOwner.Cpu input at b
+        (takes_again t BusOwner.Cpu pins.write pins.addr a) r1.1 (a, byte))
+      (no-status nes.region pins.write pins.addr hoff) in
+  let b4 = ap (λ (b : Bool). settling nes BusOwner.Cpu input at false b r1.1 (a, byte))
+      (no-second t pins.write pins.addr a hoff) in
+  let b5 = ap (closing nes BusOwner.Cpu input input.reset byte irq1 nmi1 r5.1) (told-is x r.apu) in
+  let b6 = ap (λ (h : Bool). closing nes BusOwner.Cpu input h byte irq1 nmi1 r5.1 x2) hreset in
+  let body : nes_cycle_body nes pins pins.write input out ≡ last = b1 ∙ b2 ∙ b3 ∙ b4 ∙ b5 ∙ b6 in
+  -- its dots
+  let y2 = dots step at2 5 (with-cart s y0) in
+  let e1 : with-cart s y0 ≡ dots step at 5 x1 = sym first.0 in
+  let e2 : y2 ≡ dots step at2 5 x1 =
+    ap (dots step at2 5) e1
+    ∙ dots-on 5 5 step at at2 x1 htwo.0 (fuel-enough nes.region nes.clock.ppu_wait at2 hat2) in
+  let z = dots step d 5 y2 in
+  let e3 : z ≡ dots step d 5 x1 =
+    ap (dots step d 5) e2
+    ∙ dots-on 5 5 step at2 d x1 hat2 (fuel-enough nes.region nes.clock.ppu_wait d omega) in
+  let w = dots step d 5 (with-cart own_clock x1) in
+  let whole = dots-apart (q2 1) own_clock left 5 step d x1 hq1 in
+  let e4 : w ≡ with-cart own_clock (dots step d 5 x1) = whole.0 in
+  let e5 : w ≡ with-cart own_clock z = e4 ∙ ap (with-cart own_clock) (sym e3) in
+  -- the board's clock
+  let v5 : Dots = dots step d 5 x1 in
+  let parts1 : cart_beside 1 (own_clock v5.1) ≡ cart_cpu_clock v5.1 = sym (hparts v5.1 whole.1) in
+  -- the lines
+  let hnmi : nmi1 ≡ nmi =
+    ap (λ (y : Dots). ppu_nmi y.0) (e2 ∙ (dots-apart (q 1) s found 5 step at2 x0 hq).0) ∙ hsteady at2 hat2 in
+  let hcart : cart_irq r3.0.cart ≡ line =
+    ap (λ (y : Dots). cart_irq y.1) e2
+    ∙ hirq (dots step at2 5 x1).1 (dots-apart (q2 1) own_clock left 5 step at2 x1 hq1).1 in
+  let hlast : last.3 ≡ lines_of r nmi line =
+    λ i. record { irq = apu_irq r.apu || hcart i; nmi = hnmi i; rdy = true; reset = false } in
+  -- the rest
+  let after : Nes = beside nes r s next input in
+  let core : Cart → Dots → CoreState = λ (c : Cart) (v : Dots).
+    core_of (record after { ppu = v.0; cart = c; clock = record nes.clock { ppu_wait = v.3 - d } }) in
+  let same : core (cart_beside 1 w.1) w ≡ core (cart_cpu_clock z.1) z =
+    ap (λ (v : Dots). core (cart_beside 1 v.1) v) e4
+    ∙ ap (λ (c : Cart). core c v5) parts1
+    ∙ ap (λ (v : Dots). core (cart_cpu_clock v.1) v) (sym e3) in
+  let one : List Levels = apu_levels (apu_clock r.apu) ∷ [] in
+  let new : Nes × Output =
+    let z = picture_cycle after out in
+    (z.0, louder one z.1) in
+  let M = 2 ^ 64 in
+  let all : Post nes new.0 new.1 pins next last =
+    ( same
+    , ap (λ (v : Dots). louder one (record out { video = v.2 })) e5
+    , refl
+    , refl
+    , ap (λ (v : Dots). (nes.counters.frames + (v.0.frame + M - nes.ppu.frame) % M) % M) e5
+    , ap (λ (v : Dots). (nes.counters.vblanks + (v.0.vblanks + M - nes.ppu.vblanks) % M) % M) e5
+    , hpins
+    , refl
+    , subst (λ (l : Lines). CpuClockOf nes.cpu byte l next) (sym hlast) hcpu
+    ) in
+  (pins, pins.write, next, subst (Post nes new.0 new.1 pins next) (sym body) all)
+
+-- ============================================================================
+-- … and of one whose picture chip is behind
+-- ============================================================================
+
+-- `beside` and the dots of a cycle change places.
+beside-cycle :
+  (q q2 : ℕ → Cart → Type 0) (i : ℕ) (nes r : Nes) (out : Output)
+  (s : Cart → Cart) (next : Cpu) (input : Input)
+  → q (suc i) nes.cart
+  → Lets q q2 s
+  → let x = picture_cycle nes out in
+    ((beside x.0 r s next input, x.1) ≡ picture_cycle (beside nes r s next input) out)
+    × q i x.0.cart
+beside-cycle q q2 i nes r out s next input hq (hs, hruns, hq2, hclock) =
+  let d = (timing_spec nes.region).cpu_div in
+  let step = ppu_div nes.region in
+  let x0 : Dots = parts nes out in
+  let v0 : Dots = dots step d 5 x0 in
+  let one = dots-apart (q (suc i)) s (hs.0 i) 5 step d x0 hq in
+  let two = dots-apart (q2 (suc i)) own_clock (hclock.0 i) 5 step d (with-cart s x0) (hq2 i nes.cart hq) in
+  let e : dots step d 5 (with-cart own_clock (with-cart s x0)) ≡ with-cart own_clock (with-cart s v0) =
+    two.0 ∙ ap (with-cart own_clock) one.0 in
+  let after : cart_beside 1 (own_clock (s v0.1)) ≡ own_clock (s (cart_beside 1 v0.1)) =
+    hclock.1 i (s v0.1) (hq2 i v0.1 one.1) ∙ ap own_clock (hs.1 i v0.1 one.1) in
+  let M = 2 ^ 64 in
+  let n = beside nes r s next input in
+  let shown : Cart → Dots → (Nes × Output) = λ (c : Cart) (v : Dots).
+    (record n {
+       ppu = v.0;
+       cart = c;
+       clock = record nes.clock { ppu_wait = v.3 - d };
+       counters = record n.counters {
+         frames = (nes.counters.frames + (v.0.frame + M - nes.ppu.frame) % M) % M;
+         vblanks = (nes.counters.vblanks + (v.0.vblanks + M - nes.ppu.vblanks) % M) % M;
+       };
+     }, record out { video = v.2 }) in
+  (ap (λ (c : Cart). shown c v0) (sym after) ∙ ap (λ (v : Dots). shown (cart_beside 1 v.1) v) (sym e),
+   hruns i v0.1 one.1)
+
+beside-picture :
+  (q q2 : ℕ → Cart → Type 0) (k j : ℕ) (nes r : Nes) (out : Output)
+  (s : Cart → Cart) (next : Cpu) (input : Input)
+  → q (k + j) nes.cart
+  → Lets q q2 s
+  → let x = picture k (nes, out) in
+    ((beside x.0 r s next input, x.1) ≡ picture k (beside nes r s next input, out))
+    × q j x.0.cart
+unfolding picture
+beside-picture q q2 zero j nes r out s next input hq hp =
+  (refl, subst (λ (i : ℕ). q i nes.cart) (zero-add j) hq)
+beside-picture q q2 (suc k) j nes r out s next input hq hp =
+  let y = picture k (nes, out) in
+  let turned : suc k + j ≡ k + suc j = omega in
+  let before = beside-picture q q2 k (suc j) nes r out s next input
+    (subst (λ (i : ℕ). q i nes.cart) turned hq) hp in
+  let now = beside-cycle q q2 j y.0 r y.1 s next input before.1 hp in
+  (now.0 ∙ ap (λ (z : Nes × Output). picture_cycle z.0 z.1) before.0, now.1)
+
+pub apart_behind :
+  (q q2 : ℕ → Cart → Type 0) (k : ℕ) (nes r : Nes) (out : Output) (input : Input)
+  (pins : Pins) (byte : ℕ) (s : Cart → Cart) (nmi line : Bool) (next : Cpu)
+  → q (k + 1) nes.cart
+  → Quietly q q2 nes r pins byte s line input
+  → (let x = picture k (nes, out) in Steady x.0 x.1 nmi)
+  → CpuPinsOf nes.cpu pins
+  → CpuClockOf nes.cpu byte (lines_of r nmi line) next
+  → let x = picture k (nes, out) in
+    let z = picture (suc k) (beside nes r s next input, out) in
+    nes_cycle_post x.0 z.0 x.1 (louder (apu_levels (apu_clock r.apu) ∷ []) z.1) input
+unfolding picture
+apart_behind q q2 k nes r out input pins byte s nmi line next hq quietly hsteady hpins hcpu =
+  let x = picture k (nes, out) in
+  let kept = picture_rest k nes out in
+  let moved = beside-picture q q2 k 1 nes r out s next input hq quietly.4 in
+  let one : List Levels = apu_levels (apu_clock r.apu) ∷ [] in
+  let P : Nes → Type 0 = λ (n : Nes). Steady n x.1 nmi →
+    (let z = picture_cycle (beside n r s next input) x.1 in
+     nes_cycle_post n z.0 x.1 (louder one z.1) input) in
+  let there : P (rest_as nes x.0) = λ hst.
+    hidden-apart q q2 (rest_as nes x.0) r x.1 input pins byte s nmi line next moved.1 quietly hst hpins hcpu in
+  let here : P x.0 = subst P (sym kept.0) there in
+  subst (λ (y : Nes × Output).
+      let z = picture_cycle y.0 y.1 in nes_cycle_post x.0 z.0 x.1 (louder one z.1) input)
+    moved.0 (here hsteady)
+
+-- ============================================================================
+-- What the accesses do
+-- ============================================================================
+
+-- Whether the picture chip may stay behind while the processor has the access `pins`. The sprite copy,
+-- which a write to $4014 starts, is not looked at here.
+abbrev pub waits : Cart → Pins → Bool
+waits c pins =
+  cond (ltb pins.addr 16416)
+    (off_chip pins.addr && not (eqb pins.addr 16404))
+    (cond pins.write
+      (cart_write_apart c pins.addr pins.«data»)
+      (cart_read_apart c pins.addr))
+
+-- What it does to the cartridge.
+abbrev pub served : Pins → Cart → Cart
+served pins c = cond (pins.write && leb 16416 pins.addr) (cart_cpu_write c pins.addr pins.«data») c
+
+abbrev at : (addr byte : ℕ) → (w : Bool) → Pins
+at addr byte w = record { addr = addr; «data» = byte; write = w }
+
+-- What the bus has seen. `mask` has the pads that the access reads.
+abbrev over : Nes → (addr : ℕ) → (w : Bool) → (mask : ℕ) → Input → Nes
+over n addr w mask input = record n {
+  dma = dma_record_bus n.dma addr w;
+  ports = ports_finish_bus n.ports mask input.pads;
+}
+
+-- An access that leaves the cartridge alone.
+abbrev Found : Nes → Pins → Input → Type 0
+Found nes pins input =
+  (r : Nes) × (byte : ℕ)
+  × (length r.ram ≡ length nes.ram)
+  × Does (Kept nes.cart) nes pins input r byte (λ (c : Cart). c)
+
+found-pad :
+  (nes : Nes) (port v : ℕ) (input : Input) → port < 2 → Found nes (at (16406 + port) v false) input
+found-pad nes port v input few =
+  elim port as (λ (p : ℕ). p < 2 → Found nes (at (16406 + p) v false) input) [
+    zero ↦ λ _.
+      let byte : ℕ = read_joy_val nes 0 input.pads in
+      ( over (record nes { ports = (ports_read_port nes.ports 0 input.pads).0; bus = byte; internal_bus = byte })
+          16406 false 1 input
+      , byte, refl, λ x _. refl)
+    | suc zero ↦ λ _.
+      let byte : ℕ = read_joy_val nes 1 input.pads in
+      ( over (record nes { ports = (ports_read_port nes.ports 1 input.pads).0; bus = byte; internal_bus = byte })
+          16407 false 2 input
+      , byte, refl, λ x _. refl)
+    | suc (suc _) ↦ λ bad. absurd (omega (bad))
+  ] few
+
+found-cart :
+  (nes : Nes) (a v : ℕ) (input : Input)
+  → two_sided nes.cart.board ≡ true
+  → ltb a 16416 ≡ false
+  → cart_read_apart nes.cart a ≡ true
+  → Found nes (at a v false) input
+found-cart nes a v input two h t =
+  let h0 : ltb a 8192 ≡ false = grind (h) in
+  let h1 : ltb a 16384 ≡ false = grind (h) in
+  let h2 : eqb a 16405 ≡ false = grind (h) in
+  let h3 : eqb a 16406 ≡ false = grind (h) in
+  let h4 : eqb a 16407 ≡ false = grind (h) in
+  let byte : ℕ = read_cart_val nes a in
+  let r : Nes = over (record nes { bus = byte; internal_bus = byte }) a false 0 input in
+  ( r, byte, refl
+  , λ x k.
+      let there : ℕ = read_cart_val (rest_as nes x) a in
+      let same : there ≡ byte =
+        ap (λ (o : Option ℕ). elim o as (λ _. ℕ) [ Some b ↦ b | None ↦ nes.bus ]) (kept_read nes.cart x.cart a k t) in
+      let left : cart_cpu_read_ack x.cart a there ≡ x.cart =
+        read_leaves x.cart a there (kept_two_sided nes.cart x.cart k two) in
+      rw (h2, h3, h4, h0, h1, h) (λ i.
+        ( record (done (rest_as nes x) r (λ (c : Cart). c)) {
+            cart = left i;
+            bus = same i;
+            internal_bus = same i;
+          }
+        , same i))
+  )
+
+found-read :
+  (nes : Nes) (a v : ℕ) (input : Input)
+  → two_sided nes.cart.board ≡ true
+  → waits nes.cart (at a v false) ≡ true
+  → Found nes (at a v false) input
+found-read nes a v input two t =
+  elim (either (ltb a 16416)) [
+    inr h ↦ found-cart nes a v input two h (rw (h) at t)
+    | inl h ↦
+      elim (either (eqb a 16405)) [
+        inl e ↦
+          let is : a ≡ 16405 = grind (e) in
+          let byte : ℕ = read_4015_val nes in
+          subst (λ (b : ℕ). Found nes (at b v false) input) (sym is)
+            ( over (record nes { apu = (apu_read_status nes.apu).0; internal_bus = byte }) 16405 false 0 input
+            , byte, refl, λ x _. refl)
+        | inr n5 ↦
+          elim (either (eqb a 16406)) [
+            inl e ↦
+              let is : a ≡ 16406 = grind (e) in
+              subst (λ (b : ℕ). Found nes (at b v false) input) (sym is) (found-pad nes 0 v input omega)
+            | inr n6 ↦
+              elim (either (eqb a 16407)) [
+                inl e ↦
+                  let is : a ≡ 16407 = grind (e) in
+                  subst (λ (b : ℕ). Found nes (at b v false) input) (sym is) (found-pad nes 1 v input omega)
+                | inr n7 ↦
+                  elim (either (ltb a 8192)) [
+                    inl low ↦
+                      let byte : ℕ = get_or nes.ram (a % 2048) 0 in
+                      ( over (record nes { bus = byte; internal_bus = byte }) a false 0 input
+                      , byte, refl, λ x _. rw (n5, n6, n7, low) refl)
+                    | inr high ↦
+                      let off : (off_chip a && not (eqb a 16404)) ≡ true = rw (h) at t in
+                      let past : ltb a 16384 ≡ false = grind (off, high) in
+                      ( over (record nes { internal_bus = nes.bus }) a false 0 input
+                      , nes.bus, refl, λ x _. rw (n5, n6, n7, high, past, h) refl)
+                  ]
+              ]
+          ]
+      ]
+  ]
+
+-- The board has the processor's address and byte of every write, but these boards take no note of them.
+snooped : (c : Cart) (a v : ℕ) → two_sided c.board ≡ true → record c { vram = cart_snoop_vram c a v } ≡ c
+snooped c a v two = λ i. record c { vram = snoop_leaves c a v two i }
+
+-- A write below cartridge space whose decoded form is `made`, but for that.
+abbrev Written : Nes → (a v : ℕ) → Input → (made : Nes) → Type 0
+Written nes a v input made =
+  (x : Nes) → Kept nes.cart x.cart
+  → access (rest_as nes x) (at a v true) input
+    ≡ (record (done (rest_as nes x) (over made a true 0 input) (λ (c : Cart). c)) {
+        cart = record x.cart { vram = cart_snoop_vram x.cart a v };
+      }, v)
+
+from-written :
+  (nes : Nes) (a v : ℕ) (input : Input) (made : Nes)
+  → two_sided nes.cart.board ≡ true
+  → length made.ram ≡ length nes.ram
+  → Written nes a v input made
+  → Found nes (at a v true) input
+from-written nes a v input made two size all =
+  ( over made a true 0 input, v, size
+  , λ x k.
+      let same = snooped x.cart a v (kept_two_sided nes.cart x.cart k two) in
+      all x k ∙ (λ i. (record (done (rest_as nes x) (over made a true 0 input) (λ (c : Cart). c)) { cart = same i }, v))
+  )
+
+-- A write to the sound chip, but for the one that starts and stops its channels. `after` is the chip then.
+sounds-written :
+  (nes : Nes) (a v : ℕ) (input : Input) (after : Apu)
+  → apu_write nes.apu a v ≡ after
+  → ltb a 8192 ≡ false
+  → ltb a 16384 ≡ false
+  → eqb a 16404 ≡ false
+  → eqb a 16406 ≡ false
+  → eqb a 16405 ≡ false
+  → ltb a 16408 ≡ true
+  → Written nes a v input (record nes { bus = v; internal_bus = v; apu = after })
+sounds-written nes a v input after is high past n4 n6 n5 reg = λ x _.
+  let made : Nes = record nes { bus = v; internal_bus = v; apu = after } in
+  rw (high, past, n4, n6, n5, reg) (λ i.
+    ( record (done (rest_as nes x) (over made a true 0 input) (λ (c : Cart). c)) {
+        cart = record x.cart { vram = cart_snoop_vram x.cart a v };
+        apu = is i;
+      }
+    , v))
+
+found-write :
+  (nes : Nes) (a v : ℕ) (input : Input)
+  → two_sided nes.cart.board ≡ true
+  → ltb a 16416 ≡ true
+  → waits nes.cart (at a v true) ≡ true
+  → Found nes (at a v true) input
+found-write nes a v input two h t =
+  let off : (off_chip a && not (eqb a 16404)) ≡ true = rw (h) at t in
+  let n4 : eqb a 16404 ≡ false = grind (off) in
+  let under : leb 16416 a ≡ false = grind (h) in
+  let put : Nes = record nes { bus = v; internal_bus = v } in
+  elim (either (eqb a 16405)) [
+    inl e ↦
+      let is : a ≡ 16405 = grind (e) in
+      let sound : Apu = apu_write nes.apu 16405 v in
+      let dma : Dma =
+        dma_on_4015_write nes.dma (dmc_is_active nes.apu.dmc) (apu_dmc_request nes.apu)
+          (apu_dmc_request sound) v nes.apu.odd_cycle in
+      subst (λ (b : ℕ). Found nes (at b v true) input) (sym is)
+        (from-written nes 16405 v input (record put { apu = sound; dma = dma }) two refl (λ x _. refl))
+    | inr n5 ↦
+      elim (either (eqb a 16406)) [
+        inl e ↦
+          let is : a ≡ 16406 = grind (e) in
+          subst (λ (b : ℕ). Found nes (at b v true) input) (sym is)
+            (from-written nes 16406 v input (record put { ports = ports_write nes.ports v }) two refl (λ x k.
+              let same = out_leaves x.cart v (kept_two_sided nes.cart x.cart k two) in
+              λ i.
+                ( record (done (rest_as nes x)
+                    (over (record put { ports = ports_write nes.ports v }) 16406 true 0 input) (λ (c : Cart). c)) {
+                    cart = record (same i) { vram = cart_snoop_vram (same i) 16406 v };
+                  }
+                , v)))
+        | inr n6 ↦
+          elim (either (ltb a 8192)) [
+            inl low ↦
+              from-written nes a v input (record put { ram = set nes.ram (a % 2048) v }) two
+                (length-set nes.ram (a % 2048) v) (λ x _. rw (low) refl)
+            | inr high ↦
+              let past : ltb a 16384 ≡ false = grind (off, high) in
+              elim (either (ltb a 16408)) [
+                inl reg ↦
+                  let after : Apu = apu_write nes.apu a v in
+                  from-written nes a v input (record put { apu = after }) two refl
+                    (sounds-written nes a v input after refl high past n4 n6 n5 reg)
+                | inr none ↦
+                  from-written nes a v input put two refl (λ x _. rw (high, past, n4, n6, n5, none, under) refl)
+              ]
+          ]
+      ]
+  ]
+
+does-write :
+  (nes : Nes) (a v : ℕ) (input : Input)
+  → leb 16416 a ≡ true
+  → Does (Kept nes.cart) nes (at a v true) input
+      (over (record nes { bus = v; internal_bus = v }) a true 0 input) v (λ (c : Cart). cart_cpu_write c a v)
+does-write nes a v input h = λ x _.
+  let h0 : ltb a 8192 ≡ false = grind (h) in
+  let h1 : ltb a 16384 ≡ false = grind (h) in
+  let h2 : eqb a 16404 ≡ false = grind (h) in
+  let h3 : eqb a 16406 ≡ false = grind (h) in
+  let h4 : eqb a 16405 ≡ false = grind (h) in
+  let h5 : ltb a 16408 ≡ false = grind (h) in
+  rw (h0, h1, h2, h3, h4, h5, h) refl
+
+-- What it does to `nes` itself says what it does. The RAM keeps its size.
+abbrev Serves : Nes → Pins → Input → Type 0
+Serves nes pins input =
+  let y = access nes pins input in
+  Does (Kept nes.cart) nes pins input y.0 y.1 (served pins) × (length y.0.ram ≡ length nes.ram)
+
+own-answer :
+  (nes r : Nes) (pins : Pins) (input : Input) (byte : ℕ) (s : Cart → Cart)
+  → length r.ram ≡ length nes.ram
+  → Does (Kept nes.cart) nes pins input r byte s
+  → let y = access nes pins input in
+    Does (Kept nes.cart) nes pins input y.0 y.1 s × (length y.0.ram ≡ length nes.ram)
+own-answer nes r pins input byte s size all =
+  let here : access nes pins input ≡ (done nes r s, byte) = all nes (kept_none nes.cart) in
+  ( λ x k. all x k ∙ (λ i. (done (rest_as nes x) (sym here i).0 s, (sym here i).1))
+  , ap (λ (z : Nes × ℕ). length z.0.ram) here ∙ size
+  )
+
+served-as :
+  (a v : ℕ) (b : Bool) → leb 16416 a ≡ b
+  → served (at a v true) ≡ (λ (c : Cart). cond b (cart_cpu_write c a v) c)
+served-as a v b h = ap (λ (x : Bool) (c : Cart). cond x (cart_cpu_write c a v) c) h
+
+serves :
+  (nes : Nes) (pins : Pins) (input : Input)
+  → two_sided nes.cart.board ≡ true
+  → waits nes.cart pins ≡ true
+  → Serves nes pins input
+serves nes pins input two t =
+  let a : ℕ = pins.addr in
+  let v : ℕ = pins.«data» in
+  elim (either pins.write) [
+    inr reads ↦
+      let t0 : waits nes.cart (at a v false) ≡ true =
+        subst (λ (w : Bool). waits nes.cart (at a v w) ≡ true) reads t in
+      let f = found-read nes a v input two t0 in
+      let all : Serves nes (at a v false) input =
+        own-answer nes f.0 (at a v false) input f.1 (λ (c : Cart). c) f.2 f.3 in
+      subst (λ (w : Bool). Serves nes (at a v w) input) (sym reads) all
+    | inl writes ↦
+      let t1 : waits nes.cart (at a v true) ≡ true =
+        subst (λ (w : Bool). waits nes.cart (at a v w) ≡ true) writes t in
+      let y = access nes (at a v true) input in
+      let P : (Cart → Cart) → Type 0 = λ s.
+        Does (Kept nes.cart) nes (at a v true) input y.0 y.1 s × (length y.0.ram ≡ length nes.ram) in
+      let all : Serves nes (at a v true) input =
+        elim (either (ltb a 16416)) [
+          inl low ↦
+            let under : leb 16416 a ≡ false = grind (low) in
+            let f = found-write nes a v input two low t1 in
+            subst P (sym (served-as a v false under))
+              (own-answer nes f.0 (at a v true) input f.1 (λ (c : Cart). c) f.2 f.3)
+          | inr high ↦
+            let there : leb 16416 a ≡ true = grind (high) in
+            let r : Nes = over (record nes { bus = v; internal_bus = v }) a true 0 input in
+            subst P (sym (served-as a v true there))
+              (own-answer nes r (at a v true) input v (λ (c : Cart). cart_cpu_write c a v) refl
+                (does-write nes a v input there))
+        ] in
+      subst (λ (w : Bool). Serves nes (at a v w) input) (sym writes) all
+  ]
+
+-- What the rest of the console has of it.
+abbrev pub Leaves : Nes → Pins → Input → Type 0
+Leaves nes pins input =
+  let r = access nes pins input in
+  (r.0 ≡ done nes r.0 (served pins)) × (length r.0.ram ≡ length nes.ram)
+
+pub access_leaves :
+  (nes : Nes) (pins : Pins) (input : Input)
+  → two_sided nes.cart.board ≡ true
+  → waits nes.cart pins ≡ true
+  → Leaves nes pins input
+access_leaves nes pins input two t =
+  let all = serves nes pins input two t in
+  (ap (λ (z : Nes × ℕ). z.0) (all.0 nes (kept_none nes.cart)), all.1)
+
+-- ============================================================================
+-- What they find in the cartridge while the picture chip is behind
+-- ============================================================================
+
+waits_off : (c : Cart) (pins : Pins) → waits c pins ≡ true → off_chip pins.addr ≡ true
+waits_off c pins t =
+  elim (either (ltb pins.addr 16416)) [
+    inl low ↦
+      let off : (off_chip pins.addr && not (eqb pins.addr 16404)) ≡ true = rw (low) at t in
+      grind (off)
+    | inr high ↦ grind (high)
+  ]
+
+runs-on :
+  (c : Cart) (own : ℕ) (line : Bool) → two_sided c.board ≡ true → Runs (Meets c own line)
+runs-on c own line two = λ i k h.
+  let t = kept_two_sided c k h.0 two in
+  (kept_on c k (cart_beside 1 k) h.0 (kept_beside k t), hush_beside own i line k t h.1)
+
+clock-aside :
+  (c : Cart) (own : ℕ) (line : Bool) → two_sided c.board ≡ true → Aside (Meets c own line) own_clock
+clock-aside c own line two =
+  worked-aside c own line (cooldown c.board - 1) c.prg_ram own_clock two (λ k h.
+    own_is k (kept_two_sided c k h two) ∙ (λ i. worked (kept_cooldown c k h i - 1) (h.2 i) k))
+
+lets-none :
+  (c : Cart) (own : ℕ) (line : Bool) → two_sided c.board ≡ true
+  → Lets (Meets c own line) (Meets c own line) (λ (k : Cart). k)
+lets-none c own line two =
+  ( worked-aside c own line (cooldown c.board) c.prg_ram (λ (k : Cart). k) two (work-is c)
+  , runs-on c own line two
+  , λ i k h. h
+  , clock-aside c own line two
+  )
+
+write-aside :
+  (c : Cart) (own : ℕ) (line : Bool) (addr byte : ℕ)
+  → two_sided c.board ≡ true
+  → cart_write_apart c addr byte ≡ true
+  → Aside (Meets c own line) (λ (k : Cart). cart_cpu_write k addr byte)
+write-aside c own line addr byte two t =
+  let W : Cart → Cart = λ k. cart_cpu_write k addr byte in
+  let still : (k : Cart) → Kept c k → cart_write_apart k addr byte ≡ true = λ k h.
+    kept_write_apart c k addr byte h t in
+  ( λ i.
+      let Q : Cart → Type 0 = Meets c own line (suc i) in
+      let R : Cart → Cart → Type 0 = λ k d. Q k × (d ≡ W k) in
+      let one : (k d : Cart) (a : ℕ) → R k d → R (cart_ppu_addr k a) (cart_ppu_addr d a) = λ k d a h.
+        let s = kept_two_sided c k h.0.0 two in
+        ( (kept_on c k (cart_ppu_addr k a) h.0.0 (kept_addr k a s), hush_addr own i line k a s h.0.1)
+        , ap (λ (y : Cart). cart_ppu_addr y a) h.1 ∙ write_swaps (OnAddr a) k addr byte (still k h.0.0)) in
+      let two_ : (k d : Cart) (a : ℕ) → R k d → R (cart_ppu_read_state k a) (cart_ppu_read_state d a) = λ k d a h.
+        let s = kept_two_sided c k h.0.0 two in
+        ( ( kept_on c k (cart_ppu_read_state k a) h.0.0 (kept_read_state k a s)
+          , hush_read_state own i line k a s h.0.1)
+        , ap (λ (y : Cart). cart_ppu_read_state y a) h.1
+            ∙ write_swaps (OnRead a) k addr byte (still k h.0.0)) in
+      let three : (k d : Cart) (a v : ℕ) → R k d → R (cart_ppu_write_cart k a v) (cart_ppu_write_cart d a v) =
+        λ k d a v h.
+          let s = kept_two_sided c k h.0.0 two in
+          ( ( kept_on c k (cart_ppu_write_cart k a v) h.0.0 (kept_write_cart k a v s)
+            , hush_write_cart own i line k a v s h.0.1)
+          , ap (λ (y : Cart). cart_ppu_write_cart y a v) h.1
+              ∙ write_swaps (OnWrite a v) k addr byte (still k h.0.0)) in
+      let four : (k d : Cart) (a : ℕ) (ciram : List ℕ) → R k d
+          → cart_ppu_read_val k a ciram ≡ cart_ppu_read_val d a ciram = λ k d a ciram h.
+        sym (ap (λ (y : Cart). cart_ppu_read_val y a ciram) h.1
+          ∙ write_shows k addr byte a ciram (still k h.0.0)) in
+      let five : (k d : Cart) (a v : ℕ) (ciram : List ℕ) → R k d
+          → cart_ppu_write_ciram k a v ciram ≡ cart_ppu_write_ciram d a v ciram = λ k d a v ciram h.
+        sym (ap (λ (y : Cart). cart_ppu_write_ciram y a v ciram) h.1
+          ∙ write_stores k addr byte a v ciram (still k h.0.0)) in
+      (one, two_, three, four, five)
+  , λ i k h. write_swaps (OnClocks 1) k addr byte (still k h.0)
+  )
+
+lets-write :
+  (c : Cart) (own : ℕ) (line : Bool) (addr byte : ℕ)
+  → two_sided c.board ≡ true
+  → cart_write_apart c addr byte ≡ true
+  → 0 < own
+  → cart_irq c ≡ line
+  → let c2 = cart_cpu_write c addr byte in
+    Lets (Meets c own line) (Meets c2 own (cart_irq c2)) (λ (k : Cart). cart_cpu_write k addr byte)
+lets-write c own line addr byte two t some hl =
+  let c2 : Cart = cart_cpu_write c addr byte in
+  ( write-aside c own line addr byte two t
+  , runs-on c own line two
+  , λ i k h.
+      let hk : cart_irq k ≡ line = hush_line own (suc i) line k (kept_two_sided c k h.0 two) some h.1 in
+      ( written_kept c k addr byte h.0 t
+      , written_hush own (suc i) line c k addr byte h.0 t hl hk h.1)
+  , clock-aside c2 own (cart_irq c2) (write_two_sided c addr byte t)
+  )
+
+lets-served :
+  (c : Cart) (own : ℕ) (line : Bool) (pins : Pins)
+  → two_sided c.board ≡ true
+  → waits c pins ≡ true
+  → 0 < own
+  → cart_irq c ≡ line
+  → Lets (Meets c own line) (Meets (served pins c) own (cart_irq (served pins c))) (served pins)
+lets-served c own line pins two t some hl =
+  let a : ℕ = pins.addr in
+  let v : ℕ = pins.«data» in
+  let none : Lets (Meets c own line) (Meets c own (cart_irq c)) (λ (k : Cart). k) =
+    subst (λ (l : Bool). Lets (Meets c own line) (Meets c own l) (λ (k : Cart). k)) (sym hl)
+      (lets-none c own line two) in
+  let P : Pins → Type 0 = λ (p : Pins).
+    Lets (Meets c own line) (Meets (served p c) own (cart_irq (served p c))) (served p) in
+  elim (either pins.write) [
+    inr reads ↦ subst (λ (w : Bool). P (at a v w)) (sym reads) none
+    | inl writes ↦
+      let t1 : waits c (at a v true) ≡ true =
+        subst (λ (w : Bool). waits c (at a v w) ≡ true) writes t in
+      let all : P (at a v true) =
+        elim (either (ltb a 16416)) [
+          inl low ↦
+            let under : leb 16416 a ≡ false = grind (low) in
+            rw (under) none
+          | inr high ↦
+            let there : leb 16416 a ≡ true = grind (high) in
+            let test : cart_write_apart c a v ≡ true = rw (high) at t1 in
+            rw (there) (lets-write c own line a v two test some hl)
+        ] in
+      subst (λ (w : Bool). P (at a v w)) (sym writes) all
+  ]
+
+-- What holds of the cartridge after the access, whatever the picture chip still has to do with it.
+abbrev pub Served : Pins → (own beside : ℕ) → (line : Bool) → Cart → Type 0
+Served pins own beside line c =
+  let d : Cart = served pins c in
+  (two_sided d.board ≡ true)
+  × (d.rom ≡ c.rom)
+  × (length d.prg_ram ≡ length c.prg_ram)
+  × (cooldown c.board ≤ 2 → cooldown d.board ≤ 2)
+  × Hush own beside (cart_irq d) d
+  × (cart_irq c ≡ false → cart_irq d ≡ false)
+
+written-rom :
+  (c : Cart) (addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+  → (cart_cpu_write c addr byte).rom ≡ c.rom
+written-rom c addr byte t =
+  elim c.board as (λ (k : Board). cart_write_apart (record c { board = k }) addr byte ≡ true
+      → (cart_cpu_write (record c { board = k }) addr byte).rom ≡ c.rom) [
+    Board.Nrom ↦ λ s. cc only (s)
+    | _ ↦ λ s. cc only (s)
+  ] t
+
+served-write :
+  (c : Cart) (own beside : ℕ) (line : Bool) (addr byte : ℕ)
+  → cart_write_apart c addr byte ≡ true
+  → cart_irq c ≡ line
+  → Hush own beside line c
+  → Served (at addr byte true) own beside line c
+served-write c own beside line addr byte t hl hush =
+  let still : cart_irq c ≡ false → cart_irq (cart_cpu_write c addr byte) ≡ false = λ e.
+    written_irq c addr byte t ∙ ap (cond (mmc3_shuts addr) false) e ∙ either_false (mmc3_shuts addr) in
+  let test : (b : Bool) → leb 16416 addr ≡ b → Served (at addr byte true) own beside line c = λ b.
+    elim b as (λ (b : Bool). leb 16416 addr ≡ b → Served (at addr byte true) own beside line c) [
+      true ↦ λ h. rw (h)
+        ( write_two_sided c addr byte t
+        , written-rom c addr byte t
+        , written_length c addr byte t
+        , λ _. written_few c addr byte t
+        , written_hush own beside line c c addr byte (kept_none c) t hl hl hush
+        , still
+        )
+      | false ↦ λ h. rw (h)
+        ( apart_two_sided c addr byte t, refl, refl, λ few. few
+        , subst (λ (l : Bool). Hush own beside l c) (sym hl) hush, λ e. e)
+    ] in
+  test (leb 16416 addr) refl
+  where
+    either_false : (b : Bool) → cond b false false ≡ false
+    either_false true = refl
+    either_false false = refl
+
+pub served_holds :
+  (c : Cart) (own beside : ℕ) (line : Bool) (pins : Pins)
+  → two_sided c.board ≡ true
+  → waits c pins ≡ true
+  → cart_irq c ≡ line
+  → Hush own beside line c
+  → Served pins own beside line c
+served_holds c own beside line pins two t hl hush =
+  let a : ℕ = pins.addr in
+  let v : ℕ = pins.«data» in
+  let mine : Hush own beside (cart_irq c) c = subst (λ (l : Bool). Hush own beside l c) (sym hl) hush in
+  elim (either pins.write) [
+    inr reads ↦
+      subst (λ (w : Bool). Served (at a v w) own beside line c) (sym reads)
+        (two, refl, refl, λ few. few, mine, λ e. e)
+    | inl writes ↦
+      let t1 : waits c (at a v true) ≡ true =
+        subst (λ (w : Bool). waits c (at a v w) ≡ true) writes t in
+      let all : Served (at a v true) own beside line c =
+        elim (either (ltb a 16416)) [
+          inl low ↦
+            let under : leb 16416 a ≡ false = grind (low) in
+            rw (under) (two, refl, refl, λ few. few, mine, λ e. e)
+          | inr high ↦
+            let test : cart_write_apart c a v ≡ true = rw (high) at t1 in
+            served-write c own beside line a v test hl hush
+        ] in
+      subst (λ (w : Bool). Served (at a v w) own beside line c) (sym writes) all
+  ]
+
+-- ============================================================================
+-- All of it
+-- ============================================================================
+
+-- On these boards nothing of the clock is left to the sound chip's part.
+pub own_apart : (c : Cart) → two_sided c.board ≡ true → own_clock c ≡ cart_apart 1 c
+own_apart c two =
+  elim c.board as (λ (k : Board). two_sided k ≡ true
+      → own_clock (record c { board = k }) ≡ cart_apart 1 (record c { board = k })) [
+    Board.Mmc1 _ ↦ λ _. refl
+    | _ ↦ λ s. cc only (s)
+  ] two
+
+-- What is left to do for the cycle when `r` is the console after its access, but for the picture chip's
+-- dots. `next` is the processor after it.
+abbrev pub ended : (r : Nes) → (next : Cpu) → Input → Nes
+ended r next input = record r {
+  counters = record r.counters {
+    master = (r.counters.master + cpu_div r.region) % 2 ^ 64;
+    cycles = (r.counters.cycles + 1) % 2 ^ 64;
+  };
+  cpu = next;
+  apu = apu_clock r.apu;
+  cart = cart_apart 1 r.cart;
+  ports = ports_tick r.ports r.apu.odd_cycle input.pads;
+  dma = dmc_told r.dma r.apu (apu_clock r.apu);
+}
+
+-- The console in front of such a cycle, if the picture chip is `k` cycles behind. The board's interrupt
+-- line is `line` for `own` clocks more, if nobody writes to it.
+abbrev pub Alone : (own k : ℕ) → (line : Bool) → Nes → Input → Type 0
+Alone own k line x input =
+  (two_sided x.cart.board ≡ true)
+  × (0 < own)
+  × Hush own (k + 1) line x.cart
+  × (input.reset ≡ false)
+  × DmaIdle x.dma
+  × (x.reset_held ≡ false)
+
+-- A cycle whose access is none of the picture chip's business, of a console whose picture chip is `k`
+-- cycles behind.
+pub step_apart :
+  (own k : ℕ) (line : Bool) (x : Nes) (out : Output) (input : Input) (pins : Pins) (nmi : Bool) (next : Cpu)
+  → Alone own k line x input
+  → waits x.cart pins ≡ true
+  → (let y = picture k (x, out) in Steady y.0 y.1 nmi)
+  → CpuPinsOf x.cpu pins
+  → (let r = access x pins input in CpuClockOf x.cpu r.1 (lines_of r.0 nmi (cart_irq r.0.cart)) next)
+  → let r = access x pins input in
+    let y = picture k (x, out) in
+    let u = picture (suc k) (ended r.0 next input, out) in
+    nes_cycle_post y.0 u.0 y.1 (louder (apu_levels (apu_clock r.0.apu) ∷ []) u.1) input
+step_apart own k line x out input pins nmi next (two, some, hush, hreset, hidle, hheld) t hsteady hpins hcpu =
+  let c : Cart = x.cart in
+  let s : Cart → Cart = served pins in
+  let line2 : Bool = cart_irq (s c) in
+  let hl : cart_irq c ≡ line = hush_line own (k + 1) line c two some hush in
+  let r = access x pins input in
+  let all : Serves x pins input = serves x pins input two t in
+  let here : r.0 ≡ done x r.0 s = ap (λ (z : Nes × ℕ). z.0) (all.0 x (kept_none c)) in
+  let q : ℕ → Cart → Type 0 = Meets c own line in
+  let q2 : ℕ → Cart → Type 0 = Meets (s c) own line2 in
+  let two2 : two_sided (s c).board ≡ true = (served_holds c own (k + 1) line pins two t hl hush).0 in
+  let quietly : Quietly q q2 x r.0 pins r.1 s line2 input =
+    ( hreset, hidle, waits_off c pins t
+    , λ z h. all.0 z h.0
+    , lets-served c own line pins two t some hl
+    , λ d h. hush_line own 1 line2 d (kept_two_sided (s c) d h.0 two2) some h.1
+    , λ d h. clock_parts d (kept_two_sided (s c) d h.0 two2)
+    ) in
+  let irq : cart_irq r.0.cart ≡ line2 = ap (λ (n : Nes). cart_irq n.cart) here in
+  let clocked_ : CpuClockOf x.cpu r.1 (lines_of r.0 nmi line2) next =
+    subst (λ (l : Bool). CpuClockOf x.cpu r.1 (lines_of r.0 nmi l) next) irq hcpu in
+  let post = apart_behind q q2 k x r.0 out input pins r.1 s nmi line2 next (kept_none c, hush) quietly hsteady
+    hpins clocked_ in
+  let held : beside x r.0 s next input ≡ ended (done x r.0 s) next input = λ i.
+    record (ended (done x r.0 s) next input) {
+      reset_held = sym hheld i;
+      cart = own_apart (s c) two2 i;
+    } in
+  let whole : beside x r.0 s next input ≡ ended r.0 next input =
+    held ∙ ap (λ (n : Nes). ended n next input) (sym here) in
+  let y = picture k (x, out) in
+  subst (λ (n : Nes).
+      let u = picture (suc k) (n, out) in
+      nes_cycle_post y.0 u.0 y.1 (louder (apu_levels (apu_clock r.0.apu) ∷ []) u.1) input)
+    whole post
+
+-- ============================================================================
+-- An access that the sound chip has no part in either
+-- ============================================================================
+
+-- Whether an access is to the sound chip. https://www.nesdev.org/wiki/APU_registers
+abbrev pub sounds : Pins → Bool
+sounds pins =
+  leb 16384 pins.addr && ltb pins.addr 16408 && not (eqb pins.addr 16406)
+    && (pins.write || eqb pins.addr 16405)
+
+-- It does the same whatever sound chip the console has, and leaves that alone, and the DMA unit too, but
+-- that it notes what was on the bus.
+abbrev Deaf : Nes → Apu → Pins → Input → Type 0
+Deaf nes a pins input =
+  let r = access nes pins input in
+  (access (record nes { apu = a }) pins input ≡ (record r.0 { apu = a }, r.1))
+  × (r.0.apu ≡ nes.apu)
+  × (r.0.dma ≡ dma_record_bus nes.dma pins.addr pins.write)
+
+deaf-read :
+  (nes : Nes) (a : Apu) (addr v : ℕ) (input : Input)
+  → off_chip addr ≡ true → eqb addr 16405 ≡ false → Deaf nes a (at addr v false) input
+deaf-read nes a addr v input off n5 =
+  elim (either (eqb addr 16406)) [
+    inl e ↦
+      let is : addr ≡ 16406 = grind (e) in
+      subst (λ (b : ℕ). Deaf nes a (at b v false) input) (sym is) (refl, refl, refl)
+    | inr n6 ↦
+      elim (either (eqb addr 16407)) [
+        inl e ↦
+          let is : addr ≡ 16407 = grind (e) in
+          subst (λ (b : ℕ). Deaf nes a (at b v false) input) (sym is) (refl, refl, refl)
+        | inr n7 ↦
+          elim (either (ltb addr 8192)) [
+            inl low ↦ rw (n5, n6, n7, low) (refl, refl, refl)
+            | inr high ↦
+              let past : ltb addr 16384 ≡ false = grind (off, high) in
+              elim (either (ltb addr 16416)) [
+                inl open_ ↦ rw (n5, n6, n7, high, past, open_) (refl, refl, refl)
+                | inr board ↦ rw (n5, n6, n7, high, past, board) (refl, refl, refl)
+              ]
+          ]
+      ]
+  ]
+
+deaf-write :
+  (nes : Nes) (a : Apu) (addr v : ℕ) (input : Input)
+  → off_chip addr ≡ true → sounds (at addr v true) ≡ false → Deaf nes a (at addr v true) input
+deaf-write nes a addr v input off quiet =
+  elim (either (eqb addr 16406)) [
+    inl e ↦
+      let is : addr ≡ 16406 = grind (e) in
+      subst (λ (b : ℕ). Deaf nes a (at b v true) input) (sym is) (refl, refl, refl)
+    | inr n6 ↦
+      elim (either (ltb addr 8192)) [
+        inl low ↦ rw (low) (refl, refl, refl)
+        | inr high ↦
+          let past : ltb addr 16384 ≡ false = grind (off, high) in
+          let from : leb 16384 addr ≡ true = grind (past) in
+          let reg : ltb addr 16408 ≡ false = last (ltb addr 16408) (rw (from, n6) at quiet) in
+          let n4 : eqb addr 16404 ≡ false = grind (reg) in
+          let n5 : eqb addr 16405 ≡ false = grind (reg) in
+          elim (either (leb 16416 addr)) [
+            inl board ↦ rw (high, past, n4, n6, n5, reg, board) (refl, refl, refl)
+            | inr open_ ↦ rw (high, past, n4, n6, n5, reg, open_) (refl, refl, refl)
+          ]
+      ]
+  ]
+  where
+    last : (b : Bool) → (b && true && true) ≡ false → b ≡ false
+    last true h = h
+    last false _ = refl
+
+pub deaf :
+  (nes : Nes) (a : Apu) (pins : Pins) (input : Input)
+  → waits nes.cart pins ≡ true → sounds pins ≡ false → Deaf nes a pins input
+deaf nes a pins input t quiet =
+  let addr : ℕ = pins.addr in
+  let v : ℕ = pins.«data» in
+  let off : off_chip addr ≡ true = waits_off nes.cart pins t in
+  elim (either pins.write) [
+    inr reads ↦
+      let q0 : sounds (at addr v false) ≡ false =
+        subst (λ (w : Bool). sounds (at addr v w) ≡ false) reads quiet in
+      let n5 : eqb addr 16405 ≡ false =
+        elim (either (eqb addr 16405)) [
+          inl e ↦
+            let is : addr ≡ 16405 = grind (e) in
+            let bad : sounds (at 16405 v false) ≡ false =
+              subst (λ (b : ℕ). sounds (at b v false) ≡ false) is q0 in
+            cc only (bad)
+          | inr n ↦ n
+        ] in
+      subst (λ (w : Bool). Deaf nes a (at addr v w) input) (sym reads) (deaf-read nes a addr v input off n5)
+    | inl writes ↦
+      let q1 : sounds (at addr v true) ≡ false =
+        subst (λ (w : Bool). sounds (at addr v w) ≡ false) writes quiet in
+      subst (λ (w : Bool). Deaf nes a (at addr v w) input) (sym writes) (deaf-write nes a addr v input off q1)
+  ]
+
+-- What is left to do for such a cycle, if the sound chip's clock comes later as well. `odd` is whether
+-- the cycle ends a get cycle.
+abbrev pub passed : (r : Nes) → (next : Cpu) → (odd : Bool) → Input → Nes
+passed r next odd input = record r {
+  counters = record r.counters {
+    master = (r.counters.master + cpu_div r.region) % 2 ^ 64;
+    cycles = (r.counters.cycles + 1) % 2 ^ 64;
+  };
+  cpu = next;
+  cart = cart_apart 1 r.cart;
+  ports = ports_tick r.ports odd input.pads;
+}
+
+-- With a sound chip `a` that has caught up it is the same cycle.
+pub passed_is :
+  (nes : Nes) (a : Apu) (pins : Pins) (input : Input) (next : Cpu) (odd : Bool)
+  → waits nes.cart pins ≡ true
+  → sounds pins ≡ false
+  → DmaIdle nes.dma
+  → odd ≡ a.odd_cycle
+  → apu_dmc_request a ≡ None
+  → apu_dmc_request (apu_clock a) ≡ None
+  → ended (access (record nes { apu = a }) pins input).0 next input
+    ≡ record (passed (access nes pins input).0 next odd input) { apu = apu_clock a }
+passed_is nes a pins input next odd t quiet idle hodd h0 h1 =
+  let r = access nes pins input in
+  let d = deaf nes a pins input t quiet in
+  let still : DmaIdle r.0.dma = subst DmaIdle (sym d.2) idle in
+  let told : dmc_told r.0.dma a (apu_clock a) ≡ r.0.dma = told_rests r.0.dma a (apu_clock a) still h0 h1 in
+  ap (λ (z : Nes × ℕ). ended z.0 next input) d.0
+  ∙ (λ i. record (passed r.0 next odd input) {
+      apu = apu_clock a;
+      ports = ports_tick r.0.ports (sym hodd i) input.pads;
+      dma = told i;
+    })
+
+-- ============================================================================
+-- What `src/apart.rt` does
+-- ============================================================================
+
+abbrev pub Silent : Nes → Nes → Pins → Input → (odd irq : Bool) → Type 0
+Silent old new pins input odd irq =
+  let r = access old pins input in
+  (next : Cpu)
+  × CpuClockOf r.0.cpu r.1 (record { irq = irq; nmi = ppu_nmi old.ppu; rdy = true; reset = false }) next
+  × (new ≡ passed r.0 next odd input)
+
+abbrev pub Sounding : Nes → Nes → Pins → Input → Type 0
+Sounding old new pins input =
+  let r = access old pins input in
+  (next : Cpu)
+  × CpuClockOf r.0.cpu r.1 (lines_of r.0 (ppu_nmi old.ppu) (cart_irq r.0.cart)) next
+  × (new ≡ ended r.0 next input)
