@@ -1,12 +1,22 @@
 //! Many cycles of the sound chip at once.
+//!
+//! While no write is on its way through the chip and the frame counter is
+//! between two steps of its schedule, only the timers run, and what a timer
+//! has done after `n` clocks can be said without going through them.
 #![dialect(Rust)]
 
 use crate::Apu;
 use crate::dmc::Dmc;
 use crate::length::LengthCounter;
+use crate::noise::Noise;
+use crate::pulse::Pulse;
+use crate::triangle::Triangle;
 
 /// `Apu::clock`, `cycles` times.
-pub fn advance(apu: &mut Apu, cycles: u32) {
+pub fn advance(apu: &mut Apu, cycles: u32)
+    ensures valid { specs.ApuValid apu.new }
+    ensures sem { apu.new ≡ specs.apu_clocks cycles apu.old }
+{
     let mut left = cycles;
     while left > 0 {
         let calm = calm_cycles(apu);
@@ -21,15 +31,74 @@ pub fn advance(apu: &mut Apu, cycles: u32) {
     }
 }
 
-fn settled(length: &LengthCounter) -> bool {
+/// For how many cycles nothing but sound comes out of the chip if nothing
+/// touches it: the interrupt line, the DMC's request for a byte and its sample
+/// buffer stay as they are. `u32::MAX` if they do so for good, and 0 while the
+/// DMC waits for a byte.
+pub fn quiet(apu: &Apu) -> u32
+    ensures steady { specs.Quiet result apu.now }
+    ensures served { 0 < result → specs.apu_dmc_request apu.now ≡ None }
+{
+    let line = line_lasts(apu);
+    if apu.dmc.sample_buffer.is_none() {
+        return if apu.dmc.bytes_remaining > 0 { 0 } else { line };
+    }
+    let buffer = buffer_lasts(&apu.dmc);
+    if line < buffer { line } else { buffer }
+}
+
+/// For how many cycles the interrupt line stays as it is.
+/// https://www.nesdev.org/wiki/APU_Frame_Counter
+fn line_lasts(apu: &Apu) -> u32
+    ensures steady {
+        (k : ℕ) → k ≤ result →
+            specs.apu_irq (specs.apu_clocks k apu.now) ≡ specs.apu_irq apu.now
+    }
+{
+    let f = &apu.frame;
+    if f.irq_inhibit || apu.dmc.irq_flag {
+        // The frame counter has no say in it, and the DMC's flag only moves
+        // when a byte is supplied or a register written.
+        return u32::MAX;
+    }
+    if f.irq_flag {
+        // It stays up until a read of $4015 takes it away.
+        return if f.irq_clear_pending { 0 } else { u32::MAX };
+    }
+    if f.five_step && f.pending_mode.is_none() {
+        return u32::MAX;
+    }
+    let end: u32 = if f.pal { 33252 } else { 29828 };
+    // A restart puts the count back to 0, which only moves the end away.
+    let from = if f.five_step { 0 } else { f.cycle };
+    if from < end { end - from - 1 } else { 0 }
+}
+
+/// For how many cycles the DMC's sample buffer keeps what it holds: its output
+/// unit takes the byte with the last bit of the one before.
+/// https://www.nesdev.org/wiki/APU_DMC
+fn buffer_lasts(d: &Dmc) -> u32
+    ensures sem { result ≡ specs.buffer_lasts d.now }
+{
+    let bits = if d.bits_remaining == 0 { 1 } else { d.bits_remaining as u32 };
+    d.timer_counter as u32 + (bits - 1) * d.rate_value() as u32
+}
+
+/// Whether no write to the length counter is on its way.
+fn settled(length: &LengthCounter) -> bool
+    ensures sem { result ≡ true → specs.Settled length.now }
+{
     length.reload_pending == 0 && length.halt == length.halt_pending
 }
 
 /// For how many cycles only the timers run.
-fn calm_cycles(apu: &Apu) -> u32 {
+fn calm_cycles(apu: &Apu) -> u32
+    ensures calm { 0 < result → specs.Calm result apu.now }
+{
     let f = &apu.frame;
-    if f.irq_clear_pending || f.pending_mode.is_some() || !settled(&apu.pulse1.length)
-        || !settled(&apu.pulse2.length) || !settled(&apu.triangle.length) || !settled(&apu.noise.length)
+    if f.irq_clear_pending || f.pending_mode.is_some()
+        || !settled(&apu.pulse1.length) || !settled(&apu.pulse2.length)
+        || !settled(&apu.triangle.length) || !settled(&apu.noise.length)
     {
         return 0;
     }
@@ -37,7 +106,12 @@ fn calm_cycles(apu: &Apu) -> u32 {
 }
 
 /// The count at which the frame counter next does something.
-fn next_step(pal: bool, five: bool, now: u32) -> u32 {
+/// https://www.nesdev.org/wiki/APU_Frame_Counter
+fn next_step(pal: bool, five: bool, now: u32) -> u32
+    requires { now ≤ 41565 }
+    ensures sem { result ≡ specs.frame_next pal five now }
+    ensures later { now < result }
+{
     if pal {
         if now < 8313 { 8313 }
         else if now < 16627 { 16627 }
@@ -53,9 +127,35 @@ fn next_step(pal: bool, five: bool, now: u32) -> u32 {
     else { now + 1 }
 }
 
+/// `n` cycles in which only the timers run.
+fn run_timers(apu: &mut Apu, n: u32)
+    requires {
+        apu.old.frame.cycle + n
+            < specs.frame_next apu.old.frame.pal apu.old.frame.five_step apu.old.frame.cycle
+    }
+    ensures sem { apu.new ≡ specs.apu_run n apu.old }
+{
+    run_triangle(&mut apu.triangle, n);
+    run_noise(&mut apu.noise, n);
+    run_dmc(&mut apu.dmc, n);
+    // The pulse channels' timers run in each second cycle.
+    let half = if apu.odd_cycle { (n + 1) >> 1 } else { n >> 1 };
+    run_pulse(&mut apu.pulse1, half);
+    run_pulse(&mut apu.pulse2, half);
+    apu.frame.cycle += n;
+    if n & 1 == 1 {
+        apu.odd_cycle = !apu.odd_cycle;
+    }
+}
+
 /// A counter that goes from `now` to 0 and then to `top`: how often it does
 /// so in `n` steps, and where it ends.
-fn count_down(now: u32, top: u32, n: u32) -> (u32, u32) {
+fn count_down(now: u32, top: u32, n: u32) -> (u32, u32)
+    requires { top < 65536 }
+    ensures sem { result ≡ specs.count_down now top n }
+    ensures often { result.0 ≤ n }
+    ensures within { (result.1 ≤ now) ⊎ (result.1 ≤ top) }
+{
     if n <= now {
         return (0, now - n);
     }
@@ -67,75 +167,83 @@ fn count_down(now: u32, top: u32, n: u32) -> (u32, u32) {
     (1 + past / period, top - past % period)
 }
 
-fn run_timers(apu: &mut Apu, n: u32) {
-    let t = count_down(apu.triangle.timer_counter as u32, apu.triangle.timer_period as u32, n);
-    apu.triangle.timer_counter = t.1 as u16;
-    if apu.triangle.linear_counter > 0 && apu.triangle.length.is_active() {
-        apu.triangle.step = ((apu.triangle.step as u32 + t.0) & 0x1F) as u8;
-    }
-    let r = count_down(apu.noise.timer_counter as u32, apu.noise.period_value() as u32 - 1, n);
-    apu.noise.timer_counter = r.1 as u16;
-    apu.noise.shift = shifted(apu.noise.shift as u32, apu.noise.mode, r.0) as u16;
-    let d = count_down(apu.dmc.timer_counter as u32, apu.dmc.rate_value() as u32 - 1, n);
-    apu.dmc.timer_counter = d.1 as u16;
-    run_dmc(&mut apu.dmc, d.0);
-    let odd = (n + apu.odd_cycle as u32) >> 1;
-    let one = count_down(apu.pulse1.timer_counter as u32, apu.pulse1.timer_period as u32, odd);
-    apu.pulse1.timer_counter = one.1 as u16;
-    apu.pulse1.duty_pos = ((apu.pulse1.duty_pos as u32 + one.0) & 7) as u8;
-    let two = count_down(apu.pulse2.timer_counter as u32, apu.pulse2.timer_period as u32, odd);
-    apu.pulse2.timer_counter = two.1 as u16;
-    apu.pulse2.duty_pos = ((apu.pulse2.duty_pos as u32 + two.0) & 7) as u8;
-    apu.frame.cycle += n;
-    if n & 1 == 1 {
-        apu.odd_cycle = !apu.odd_cycle;
+/// `n` clocks of a pulse channel's timer.
+fn run_pulse(p: &mut Pulse, n: u32)
+    requires { n < 65536 }
+    ensures sem { p.new ≡ specs.times specs.pulse_clock_timer n p.old }
+{
+    let c = count_down(p.timer_counter as u32, p.timer_period as u32, n);
+    p.timer_counter = c.1 as u16;
+    p.duty_pos = ((p.duty_pos as u32 + c.0) & 7) as u8;
+}
+
+/// `n` clocks of the triangle channel's timer.
+fn run_triangle(t: &mut Triangle, n: u32)
+    requires { n < 65536 }
+    ensures sem { t.new ≡ specs.times specs.triangle_clock_timer n t.old }
+{
+    let c = count_down(t.timer_counter as u32, t.timer_period as u32, n);
+    t.timer_counter = c.1 as u16;
+    if t.linear_counter > 0 && t.length.is_active() {
+        t.step = ((t.step as u32 + c.0) & 0x1F) as u8;
     }
 }
 
-/// The noise register after `n` shifts, fourteen or nine at a time.
-fn shifted(from: u32, short: bool, n: u32) -> u32 {
+/// `n` clocks of the noise channel's timer.
+fn run_noise(noise: &mut Noise, n: u32)
+    ensures sem { noise.new ≡ specs.times specs.noise_clock_timer n noise.old }
+{
+    let c = count_down(noise.timer_counter as u32, noise.period_value() as u32 - 1, n);
+    noise.timer_counter = c.1 as u16;
+    noise.shift = shifted(noise.shift as u32, noise.mode, c.0) as u16;
+}
+
+/// The noise register after `n` shifts. As long as only bits of the old
+/// register reach the tap, many shifts are one: up to fourteen in the long
+/// mode and nine in the short one.
+/// https://www.nesdev.org/wiki/APU_Noise
+fn shifted(from: u32, short: bool, n: u32) -> u32
+    requires { from < 32768 }
+    ensures sem { result ≡ specs.times (specs.lfsr_step short) n from }
+    ensures bounded { result < 32768 }
+{
     let mut s = from;
     let mut left = n;
     if s == 0 && left > 0 {
         s = 0x4000;
         left -= 1;
     }
-    let step: u32 = if short { 9 } else { 14 };
-    while left >= step {
-        s = if short { (s >> 9) | (((s ^ (s >> 6)) & 0x1FF) << 6) } else { (s >> 14) | (((s ^ (s >> 1)) & 0x3FFF) << 1) };
-        left -= step;
-    }
+    let tap: u32 = if short { 6 } else { 1 };
     while left > 0 {
-        let tap = if short { s >> 6 } else { s >> 1 };
-        s = (s >> 1) | (((s ^ tap) & 1) << 14);
-        left -= 1;
+        let k = if left < 15 - tap { left } else { 15 - tap };
+        s = (s >> k) | (((s ^ (s >> tap)) << (15 - k)) & 0x7FFF);
+        left -= k;
     }
     s
 }
 
-fn run_dmc(d: &mut Dmc, n: u32) {
-    let mut left = n;
+/// `n` clocks of the DMC's timer.
+fn run_dmc(d: &mut Dmc, n: u32)
+    ensures sem { d.new ≡ specs.times specs.dmc_clock_timer n d.old }
+{
+    let c = count_down(d.timer_counter as u32, d.rate_value() as u32 - 1, n);
+    run_output_unit(d, c.0);
+    d.timer_counter = c.1 as u16;
+}
+
+/// `n` steps of the DMC's output unit. With no byte at hand and nothing left
+/// to shift out it only counts its bits, round and round.
+/// https://www.nesdev.org/wiki/APU_DMC
+fn run_output_unit(d: &mut Dmc, n: u32)
+    ensures sem { d.new ≡ specs.times specs.dmc_clock_output_unit n d.old }
+{
     if d.silence && d.sample_buffer.is_none() && d.shift_register == 0 && d.bits_remaining > 0 {
-        d.bits_remaining = 8 - ((8 - d.bits_remaining as u32 + left) & 7) as u8;
+        d.bits_remaining = 8 - ((8 - d.bits_remaining as u32 + (n & 7)) & 7) as u8;
         return;
     }
+    let mut left = n;
     while left > 0 {
-        if !d.silence {
-            if d.shift_register & 1 != 0 {
-                if d.output_level <= 125 { d.output_level += 2; }
-            } else if d.output_level >= 2 {
-                d.output_level -= 2;
-            }
-        }
-        d.shift_register >>= 1;
-        if d.bits_remaining > 0 { d.bits_remaining -= 1; }
-        if d.bits_remaining == 0 {
-            d.bits_remaining = 8;
-            match d.sample_buffer {
-                Some(byte) => { d.sample_buffer = None; d.shift_register = byte; d.silence = false; }
-                None => { d.silence = true; }
-            }
-        }
+        d.clock_output_unit();
         left -= 1;
     }
 }
