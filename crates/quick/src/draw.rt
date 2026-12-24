@@ -8,10 +8,13 @@
 //! written again.
 #![dialect(Rust)]
 
+use core::simd::prelude::*;
+use core::simd::ToBytes;
+
 use cart::{Cart, Region};
 use ppu::{palette, pixel, Ppu, Video};
 use crate::line;
-use crate::pages::Pages;
+use crate::pages::{Pages, ELSEWHERE};
 
 /// The bits of a byte, one in each of eight bytes, the highest first.
 const SPREAD: [u64; 256] = [
@@ -83,25 +86,39 @@ const SPREAD: [u64; 256] = [
 
 const ONES: u64 = 0x0101_0101_0101_0101;
 
-/// What the picture shows for each of the 32 colours in the palette.
+/// What the picture shows for each of the 32 colours in the palette: the
+/// background's half, the sprites' half, and the emphasis of them all.
 pub struct Colours {
-    shown: [u16; 32],
+    back: u8x16,
+    front: u8x16,
+    emphasis: u16x16,
 }
 
 impl Colours {
     pub fn new(ppu: &Ppu) -> Colours {
-        let mut shown = [0u16; 32];
+        let mut back = [0u8; 16];
+        let mut front = [0u8; 16];
         let mut n: usize = 0;
-        while n < 32 {
-            shown[n] = colour(ppu, n as u8);
+        while n < 16 {
+            back[n] = plain(ppu, n as u8);
+            front[n] = plain(ppu, n as u8 + 16);
             n += 1;
         }
-        Colours { shown }
+        Colours {
+            back: u8x16::from_array(back),
+            front: u8x16::from_array(front),
+            emphasis: u16x16::splat(palette::pack_pixel(0, ppu.mask_out)),
+        }
     }
 }
 
+/// A colour without the emphasis.
+fn plain(ppu: &Ppu, code: u8) -> u8 {
+    palette::grey(palette::read_color(&ppu.palette, code as u16, 0), ppu.pixel.mask)
+}
+
 fn colour(ppu: &Ppu, code: u8) -> u16 {
-    palette::pack_pixel(palette::grey(palette::read_color(&ppu.palette, code as u16, 0), ppu.pixel.mask), ppu.mask_out)
+    palette::pack_pixel(plain(ppu, code), ppu.mask_out)
 }
 
 /// Whether [`rest`] can draw from here: at the start of a fetch group of a
@@ -130,38 +147,79 @@ pub fn rest(ppu: &Ppu, cart: &Cart, pages: &Pages, colours: &Colours, video: &mu
     if from > 0 {
         waiting(ppu, from, &mut video.pixels, base);
     }
-    let row = &mut video.pixels[base..base + 256];
-    if ppu.mask_out & 0x08 == 0 {
-        let mut g = first;
-        while g < 32 {
-            put(row, g, mixed(0, front[g]), colours);
-            g += 1;
-        }
-    } else {
-        tiles(ppu, cart, pages, colours, first, &front, row);
+    let mut line = [0u64; 32];
+    if ppu.mask_out & 0x08 != 0 {
+        tiles(ppu, cart, pages, first, &mut line);
     }
+    let mut g = first;
+    while g < 32 {
+        line[g] = mixed(line[g], front[g]);
+        g += 1;
+    }
+    let row = &mut video.pixels[base..base + 256];
+    show(row, &line, first, colours);
     border(ppu, row, from);
 }
 
-/// The groups of eight pixels from `first` on, with the background.
-fn tiles(ppu: &Ppu, cart: &Cart, pages: &Pages, colours: &Colours, first: usize, front: &[u64; 34], row: &mut [u16]) {
+/// The background in the groups of eight pixels from `first` on.
+fn tiles(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, line: &mut [u64; 32]) {
     let fine = ppu.fine_x as u32 * 8;
     let mut left = loaded(ppu, 8);
     let mut right = loaded(ppu, 0);
-    let mut v = ppu.v;
+    let mut next = [0u64; 32];
+    if pages.odd || pages.extended || (pages.names[0] | pages.names[1] | pages.names[2] | pages.names[3]) & ELSEWHERE != 0 {
+        one_by_one(ppu, cart, pages, first, &mut next);
+    } else {
+        let split = 32 - (ppu.v & 0x1F) as usize;
+        let to = if first + split < 32 { first + split } else { 32 };
+        side(ppu, cart, pages, ppu.v, &mut next[first..to]);
+        side(ppu, cart, pages, (ppu.v & 0x7FE0) ^ 0x400, &mut next[to..32]);
+    }
     let mut g = first;
     while g < 32 {
         // Two shifts, as one by 64 is none.
-        let mut back = (left >> fine) | ((right << (56 - fine)) << 8);
-        if g == 0 && ppu.mask_out & 0x02 == 0 {
-            back = 0;
-        }
-        put(row, g, mixed(back, front[g]), colours);
+        line[g] = (left >> fine) | ((right << (56 - fine)) << 8);
         left = right;
+        right = next[g];
+        g += 1;
+    }
+    if ppu.mask_out & 0x02 == 0 {
+        line[0] = 0;
+    }
+}
+
+/// The columns from `v` on, on any board.
+fn one_by_one(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, next: &mut [u64; 32]) {
+    let mut v = ppu.v;
+    let mut g = first;
+    while g < 32 {
         let c = line::column(ppu, cart, pages, v);
-        right = codes(line::low(&c), line::high(&c), line::colours(&c));
+        next[g] = codes(line::low(&c), line::high(&c), line::colours(&c));
         v = line::right(v, 1);
         g += 1;
+    }
+}
+
+/// The columns from `v` on, as many as `next` has room for, all of one
+/// nametable of an ordinary board.
+fn side(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16, next: &mut [u64]) {
+    let page = pages.names[((v >> 10) & 3) as usize] as usize & 0x400;
+    let table = &ppu.ciram[page..page + 0x400];
+    let chr: &[u8] = if pages.chr_ram { &cart.chr_ram } else { &cart.rom.chr };
+    let banks = if ppu.ctrl_out & 0x10 != 0 { 4 } else { 0 };
+    let line = ((v >> 12) & 7) as usize;
+    let row = (v & 0x3E0) as usize;
+    let attrs = 0x3C0 | ((v >> 4) & 0x38) as usize;
+    let down = ((v >> 4) & 4) as u8;
+    let mut x = (v & 0x1F) as usize;
+    let mut i: usize = 0;
+    while i < next.len() {
+        let tile = table[row | (x & 0x1F)] as usize;
+        let attr = table[attrs | ((x >> 2) & 7)];
+        let at = pages.chr[banks | (tile >> 6)] as usize + ((tile & 0x3F) << 4 | line);
+        next[i] = codes(chr[at], chr[at + 8], (attr >> (down | (x & 2) as u8)) & 3);
+        x += 1;
+        i += 1;
     }
 }
 
@@ -225,14 +283,31 @@ fn mixed(back: u64, front: u64) -> u64 {
     (back & !mask) | (front & mask & (0x1F * ONES))
 }
 
-#[inline(always)]
-fn put(row: &mut [u16], g: usize, codes: u64, colours: &Colours) {
-    let eight = &mut row[g * 8..g * 8 + 8];
-    let mut i: usize = 0;
-    while i < 8 {
-        eight[i] = colours.shown[((codes >> (i * 8)) & 0x1F) as usize];
-        i += 1;
+/// Puts the line's groups from `first` on the screen, two at a time.
+fn show(row: &mut [u16], line: &[u64; 32], first: usize, colours: &Colours) {
+    let mut g = first;
+    if g & 1 != 0 {
+        // The group before it keeps its pixels.
+        let both = shades([0, line[g]], colours).to_array();
+        let mut i: usize = 8;
+        while i < 16 {
+            row[(g - 1) * 8 + i] = both[i];
+            i += 1;
+        }
+        g += 1;
     }
+    while g < 32 {
+        shades([line[g], line[g + 1]], colours).copy_to_slice(&mut row[g * 8..g * 8 + 16]);
+        g += 2;
+    }
+}
+
+/// The colours of sixteen pixels. A look-up past a table's end gives 0.
+#[inline(always)]
+fn shades(codes: [u64; 2], colours: &Colours) -> u16x16 {
+    let codes = u64x2::from_array(codes).to_le_bytes();
+    let shown = colours.back.swizzle_dyn(codes) | colours.front.swizzle_dyn(codes ^ u8x16::splat(0x10));
+    shown.cast::<u16>() | colours.emphasis
 }
 
 /// The pixels that have left the shift registers but not the chip.
