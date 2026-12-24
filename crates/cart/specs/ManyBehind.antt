@@ -1,0 +1,595 @@
+-- The VRC7's chip with cycles that it has not had. https://www.nesdev.org/wiki/VRC7_audio
+--
+-- A console may leave the chip behind until the program writes to it, and then bring the one channel up that
+-- the write is for. `vrc7_finished cycles ahead v` is the chip `v` after `cycles` more, of which channel `k`
+-- has had `ahead k` samples already. Here is that this goes on with the clock (`finished_on`), that a channel
+-- can have its samples first (`finished_reach`), and that a write to a channel that has had all of them can be
+-- before the others' (`finished_write`).
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.specs.Iterate use either, if_false, if_true
+from Rattle.cart.specs.ManyChannel use place_bounds, places_apart, settings_below, voice_place
+from Rattle.cart.specs.ManyChip use
+    Aside, Kept, Long, run_kept, run_none, run_past, runs_aside, runs_joined, runs_kept, runs_waved, vrc7_samples,
+    vrc7_samples_are, waved_aside, waved_kept, waved_length, waved_total
+from Rattle.cart.specs.ManyOpll use vrc7_clocks_control, vrc7_clocks_select
+from Rattle.cart.specs.ManySound use put_is_set, vrc7_clocks
+from Rattle.cart.specs.ManyVoice use channel_run, channels_run, channels_run_next, channels_run_none, waved
+from Rattle.cart.specs.ManyVrc7 use Plain, control_aside, samples_aside, vrc7_clocks_plain
+from Rattle.cart.specs.Opll use vrc7_hold, vrc7_key, vrc7_place, vrc7_register, vrc7_sound_write
+from Rattle.cart.specs.Sound use chip_byte, set_chip_byte
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, length, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≡◌, ◌≢◌,
+    ◌≤◌, ◌⊎◌
+from native.List use
+    get_or, get_or-set-ne, get_or-set_same, length-set, set, set-get_or, set-set, set_comm
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Channels that are ahead
+-- ============================================================================
+
+-- The samples that `cycles` more make.
+abbrev pub vrc7_due : (cycles : ℕ) → List ℕ → ℕ
+vrc7_due cycles v = (chip_byte v 11 + cycles) / 36
+
+-- Those of them that channel `k` has had.
+abbrev pub had : (ahead : List ℕ) → (k : ℕ) → ℕ
+had ahead k = get_or ahead k 0
+
+abbrev pub vrc7_finished : (cycles : ℕ) → (ahead : List ℕ) → List ℕ → List ℕ
+vrc7_finished cycles ahead v =
+    let due = vrc7_due cycles v in
+    set_chip_byte (waved due (channels_run (had ahead) due 6 v)) 11 ((chip_byte v 11 + cycles) % 36)
+
+-- No channel has had more than all.
+abbrev pub Bounded : (cycles : ℕ) → (ahead v : List ℕ) → Type 0
+Bounded cycles ahead v = (k : ℕ) → k < 6 → had ahead k ≤ vrc7_due cycles v
+
+runs_alike : (f g : ℕ → ℕ) (to k : ℕ) (v : List ℕ) → ((j : ℕ) → j < k → f j ≡ g j)
+    → channels_run f to k v ≡ channels_run g to k v
+runs_alike f g to zero v same = channels_run_none f to v ∙ sym (channels_run_none g to v)
+runs_alike f g to (suc k) v same =
+    channels_run_next f to k v
+    ∙ ap₂ (λ (a : ℕ) (u : List ℕ). channel_run k a to u) (same k omega)
+        (runs_alike f g to k v (λ j low. same j (omega only (low))))
+    ∙ sym (channels_run_next g to k v)
+
+-- Runs that end where they begin.
+no_run : (f : ℕ → ℕ) (k : ℕ) (v : List ℕ) → channels_run f 0 k v ≡ v
+no_run f zero v = channels_run_none f 0 v
+no_run f (suc k) v =
+    channels_run_next f 0 k v ∙ run_none k (f k) 0 (channels_run f 0 k v) omega ∙ no_run f k v
+
+-- ---- What stays of the chip ----
+
+finished_is : (n : ℕ) (ahead v : List ℕ)
+    → vrc7_finished n ahead v
+        ≡ set (waved (vrc7_due n v) (channels_run (had ahead) (vrc7_due n v) 6 v)) 4107 ((chip_byte v 11 + n) % 36)
+finished_is n ahead v =
+    put_is_set (waved (vrc7_due n v) (channels_run (had ahead) (vrc7_due n v) 6 v)) 4107 ((chip_byte v 11 + n) % 36)
+
+-- All but the last write.
+abbrev almost : (n : ℕ) → (ahead v : List ℕ) → List ℕ
+almost n ahead v = waved (vrc7_due n v) (channels_run (had ahead) (vrc7_due n v) 6 v)
+
+almost_kept : (n : ℕ) (ahead v : List ℕ) → Long v
+    → (length (almost n ahead v) ≡ length v) × Kept v (almost n ahead v)
+almost_kept n ahead v long =
+    let due : ℕ = vrc7_due n v in
+    let half : List ℕ = channels_run (had ahead) due 6 v in
+    let kept : (length half ≡ length v) × Kept v half = runs_kept (had ahead) due 6 v omega long in
+    ( waved_length due half ∙ kept.0
+    , λ i there. waved_kept due half i there ∙ kept.1 i there
+    )
+
+pub finished_length : (n : ℕ) (ahead v : List ℕ) → Long v → length (vrc7_finished n ahead v) ≡ length v
+finished_length n ahead v long =
+    ap length (finished_is n ahead v)
+    ∙ length-set (almost n ahead v) 4107 ((chip_byte v 11 + n) % 36)
+    ∙ (almost_kept n ahead v long).0
+
+pub finished_byte : (n : ℕ) (ahead v : List ℕ) (i : ℕ) → Long v → (i < 4107) ⊎ ((4112 ≤ i) × (i < 4130))
+    → mmc5_vram_byte (vrc7_finished n ahead v) i ≡ mmc5_vram_byte v i
+finished_byte n ahead v i long there =
+    let other : 4107 ≢ i = λ same. elim there [
+        inl before ↦ omega only (same, before)
+        | inr after ↦ omega only (same, after.0)
+    ] in
+    let kept : (i < 4108) ⊎ ((4112 ≤ i) × (i < 4130)) = elim there [
+        inl before ↦ inl (omega only (before))
+        | inr after ↦ inr after
+    ] in
+    ap (λ (u : List ℕ). mmc5_vram_byte u i) (finished_is n ahead v)
+    ∙ get_or-set-ne (almost n ahead v) 4107 i ((chip_byte v 11 + n) % 36) 0 other
+    ∙ (almost_kept n ahead v long).1 i kept
+
+pub finished_cycles : (n : ℕ) (ahead v : List ℕ) → Long v
+    → chip_byte (vrc7_finished n ahead v) 11 ≡ (chip_byte v 11 + n) % 36
+finished_cycles n ahead v long =
+    ap (λ (u : List ℕ). chip_byte u 11) (finished_is n ahead v)
+    ∙ get_or-set_same (almost n ahead v) 4107 ((chip_byte v 11 + n) % 36) 0
+        (omega only ((almost_kept n ahead v long).0, long))
+
+pub finished_plain : (n : ℕ) (ahead v : List ℕ) → Plain v → Plain (vrc7_finished n ahead v)
+finished_plain n ahead v plain =
+    ( omega only (finished_length n ahead v plain.0, plain.0)
+    , finished_byte n ahead v 4104 plain.0 (inl omega) ∙ plain.1
+    , finished_byte n ahead v 4106 plain.0 (inl omega) ∙ plain.2
+    , omega only (finished_cycles n ahead v plain.0)
+    )
+
+-- ---- The clock ----
+
+-- With no channel ahead it is the chip after its clocks.
+pub finished_fresh : (n : ℕ) (ahead v : List ℕ) → Plain v → ((k : ℕ) → k < 6 → had ahead k ≡ 0)
+    → vrc7_finished n ahead v ≡ vrc7_clocks n v
+finished_fresh n ahead v plain none =
+    let due : ℕ = vrc7_due n v in
+    let last : ℕ = (chip_byte v 11 + n) % 36 in
+    finished_is n ahead v
+    ∙ ap (λ (u : List ℕ). set (waved due u) 4107 last) (runs_alike (had ahead) (λ _. 0) due 6 v none)
+    ∙ ap (λ (u : List ℕ). set u 4107 last) (sym (vrc7_samples_are due v plain.0 plain.1))
+    ∙ sym (vrc7_clocks_plain n v plain)
+
+pub finished_none : (ahead v : List ℕ) → Plain v → vrc7_finished 0 ahead v ≡ v
+finished_none ahead v plain =
+    let c : ℕ = chip_byte v 11 in
+    let none : vrc7_due 0 v ≡ 0 = omega only (plain.3) in
+    let same : (c + 0) % 36 ≡ c = omega only (plain.3) in
+    finished_is 0 ahead v
+    ∙ ap₂ (λ (due last : ℕ). set (waved due (channels_run (had ahead) due 6 v)) 4107 last) none same
+    ∙ ap (λ (u : List ℕ). set u 4107 c) (no_run (had ahead) 6 v)
+    ∙ set-get_or v 4107 0
+
+pub finished_on : (n m : ℕ) (ahead v : List ℕ) → Plain v → Bounded n ahead v
+    → vrc7_finished (n + m) ahead v ≡ vrc7_clocks m (vrc7_finished n ahead v)
+finished_on n m ahead v plain bounded =
+    let c : ℕ = chip_byte v 11 in
+    let due : ℕ = vrc7_due n v in
+    let last : ℕ = (c + n) % 36 in
+    let more : ℕ = (last + m) / 36 in
+    let end : ℕ = (last + m) % 36 in
+    let half : List ℕ = channels_run (had ahead) due 6 v in
+    let halfway : Long half = omega only ((runs_kept (had ahead) due 6 v omega plain.0).0, plain.0) in
+    let u : List ℕ = almost n ahead v in
+    let w : List ℕ = vrc7_finished n ahead v in
+    let kept : (length u ≡ length v) × Kept v u = almost_kept n ahead v plain.0 in
+    let long : Long u = omega only (kept.0, plain.0) in
+    let quiet : chip_byte u 8 ≡ 0 = kept.1 4104 (inl omega) ∙ plain.1 in
+    let start : due + 0 ≡ due = omega in
+    let all : (c + (n + m)) / 36 ≡ due + more = omega in
+    let rest : (c + (n + m)) % 36 ≡ end = omega in
+    finished_is (n + m) ahead v
+    ∙ ap₂ (λ (d x : ℕ). set (waved d (channels_run (had ahead) d 6 v)) 4107 x) all rest
+    ∙ ap (λ (x : List ℕ). set x 4107 end) (sym
+        (vrc7_samples_are more u long quiet
+        ∙ ap (waved more) (runs_waved (λ _. 0) more 6 due half omega halfway)
+        ∙ ap (λ (a : ℕ). waved more (waved due (channels_run (λ _. a) (due + more) 6 half))) start
+        ∙ ap (λ (x : List ℕ). waved more (waved due x))
+            (runs_joined (had ahead) due (due + more) 6 v omega plain.0 bounded omega)
+        ∙ waved_total due more (channels_run (had ahead) (due + more) 6 v)
+            (omega only ((runs_kept (had ahead) (due + more) 6 v omega plain.0).0, plain.0))))
+    ∙ sym (vrc7_clocks_plain m w (finished_plain n ahead v plain)
+        ∙ ap (λ (x : ℕ). set (vrc7_samples ((x + m) / 36) w) 4107 ((x + m) % 36)) (finished_cycles n ahead v plain.0)
+        ∙ ap (λ (x : List ℕ). set x 4107 end)
+            (ap (vrc7_samples more) (finished_is n ahead v) ∙ samples_aside more u 4107 last long quiet omega omega)
+        ∙ set-set (vrc7_samples more u) 4107 last end)
+
+-- ---- One channel first ----
+
+abbrev moved : (from : ℕ → ℕ) → (k to : ℕ) → (j : ℕ) → ℕ
+moved from k to j = cond (eqb j k) to (from j)
+
+runs_reach : (from : ℕ → ℕ) (to k j : ℕ) (v : List ℕ) → k < 6 → j ≤ 6 → Long v → k < j
+    → channels_run (moved from k to) to j (channel_run k (from k) to v) ≡ channels_run from to j v
+runs_reach from to k zero v inside small long past = absurd (omega only (past))
+runs_reach from to k (suc j) v inside small long past =
+    let first : List ℕ = channel_run k (from k) to v in
+    elim (either (eqb j k)) [
+        inl here ↦
+            let same : j ≡ k = grind only (here) in
+            let before : (i : ℕ) → i < j → moved from k to i ≡ from i =
+                λ i low.
+                    let other : eqb i k ≡ false = grind only (low, same) in
+                    if_false to (from i) other in
+            channels_run_next (moved from k to) to j first
+            ∙ ap (λ (a : ℕ). channel_run j a to (channels_run (moved from k to) to j first)) (if_true to (from j) here)
+            ∙ run_none j to to (channels_run (moved from k to) to j first) omega
+            ∙ runs_alike (moved from k to) from to j first before
+            ∙ run_past from to j k (from k) to v (omega only (same)) inside long
+            ∙ ap (λ (i : ℕ). channel_run i (from i) to (channels_run from to j v)) (sym same)
+            ∙ sym (channels_run_next from to j v)
+        | inr other ↦
+            let apart : j ≢ k = grind only (other) in
+            channels_run_next (moved from k to) to j first
+            ∙ ap₂ (λ (a : ℕ) (u : List ℕ). channel_run j a to u) (if_false to (from j) other)
+                (runs_reach from to k j v inside (omega only (small)) long (omega only (past, apart)))
+            ∙ sym (channels_run_next from to j v)
+    ]
+
+set_had : (ahead : List ℕ) (k due j : ℕ) → k < length ahead → had (set ahead k due) j ≡ moved (had ahead) k due j
+set_had ahead k due j inside =
+    elim (either (eqb j k)) [
+        inl here ↦
+            let same : j ≡ k = grind only (here) in
+            ap (had (set ahead k due)) same
+            ∙ get_or-set_same ahead k due 0 inside
+            ∙ sym (if_true due (had ahead j) here)
+        | inr other ↦
+            let apart : k ≢ j = grind only (other) in
+            get_or-set-ne ahead k j due 0 apart ∙ sym (if_false due (had ahead j) other)
+    ]
+
+abbrev pub reached : (n : ℕ) → (k : ℕ) → (ahead v : List ℕ) → List ℕ
+reached n k ahead v = channel_run k (had ahead k) (vrc7_due n v) v
+
+pub reached_due : (n k : ℕ) (ahead v : List ℕ) → k < 6 → Long v → vrc7_due n (reached n k ahead v) ≡ vrc7_due n v
+reached_due n k ahead v inside long =
+    ap (λ (x : ℕ). (x + n) / 36) (run_kept k (had ahead k) (vrc7_due n v) v inside long 4107 (inl omega))
+
+pub finished_reach : (n k : ℕ) (ahead v : List ℕ) → k < 6 → length ahead ≡ 6 → Long v
+    → vrc7_finished n (set ahead k (vrc7_due n v)) (reached n k ahead v) ≡ vrc7_finished n ahead v
+finished_reach n k ahead v inside six long =
+    let due : ℕ = vrc7_due n v in
+    let u : List ℕ = reached n k ahead v in
+    let next : List ℕ = set ahead k due in
+    let there : k < length ahead = omega only (inside, six) in
+    let cycles : chip_byte u 11 ≡ chip_byte v 11 =
+        run_kept k (had ahead k) due v inside long 4107 (inl omega) in
+    ap (λ (x : ℕ). set_chip_byte (waved ((x + n) / 36) (channels_run (had next) ((x + n) / 36) 6 u)) 11 ((x + n) % 36))
+        cycles
+    ∙ ap (λ (x : List ℕ). set_chip_byte (waved due x) 11 ((chip_byte v 11 + n) % 36))
+        (runs_alike (had next) (moved (had ahead) k due) due 6 u (λ j low. set_had ahead k due j there)
+        ∙ runs_reach (had ahead) due k 6 v inside omega long inside)
+
+-- ============================================================================
+-- Writes to the chip
+-- ============================================================================
+
+-- Another byte of `vram` that no channel has to look at any more.
+finished_aside : (n : ℕ) (ahead v : List ℕ) (i x : ℕ) → Long v → 4107 ≢ i → (i < 4108) ⊎ (4112 ≤ i)
+    → ((j : ℕ) → j < 6 → (vrc7_due n v ≤ had ahead j) ⊎ Aside j i)
+    → vrc7_finished n ahead (set v i x) ≡ set (vrc7_finished n ahead v) i x
+finished_aside n ahead v i x long other out aside =
+    let due : ℕ = vrc7_due n v in
+    let last : ℕ = (chip_byte v 11 + n) % 36 in
+    let cycles : chip_byte (set v i x) 11 ≡ chip_byte v 11 =
+        get_or-set-ne v i 4107 x 0 (λ same. other (sym same)) in
+    finished_is n ahead (set v i x)
+    ∙ ap (λ (c : ℕ). set (waved ((c + n) / 36) (channels_run (had ahead) ((c + n) / 36) 6 (set v i x))) 4107 ((c + n) % 36))
+        cycles
+    ∙ ap (λ (u : List ℕ). set (waved due u) 4107 last) (runs_aside (had ahead) due 6 v i x omega long aside)
+    ∙ ap (λ (u : List ℕ). set u 4107 last) (waved_aside due (channels_run (had ahead) due 6 v) i x out)
+    ∙ set_comm (almost n ahead v) i 4107 x last (λ same. other (sym same))
+    ∙ ap (λ (u : List ℕ). set u i x) (sym (finished_is n ahead v))
+
+-- Channel `k` has had all of its samples.
+abbrev Ready : (n k : ℕ) → (ahead v : List ℕ) → Type 0
+Ready n k ahead v = (Long v) × (vrc7_due n v ≤ had ahead k)
+
+-- `i` is a byte that no other channel looks at, and not one of the counts.
+abbrev OwnByte : (k i : ℕ) → Type 0
+OwnByte k i = (4112 ≤ i) × ((j : ℕ) → j < 6 → j ≢ k → Aside j i)
+
+ready_after : (n k : ℕ) (ahead v : List ℕ) (i x : ℕ) → Ready n k ahead v → 4112 ≤ i
+    → Ready n k ahead (mmc5_set_vram_flag v i x)
+ready_after n k ahead v i x ready past =
+    let put : mmc5_set_vram_flag v i x ≡ set v i x = put_is_set v i x in
+    let long : length (mmc5_set_vram_flag v i x) ≡ length v = ap length put ∙ length-set v i x in
+    let other : i ≢ 4107 = λ same. omega only (same, past) in
+    let cycles : chip_byte (mmc5_set_vram_flag v i x) 11 ≡ chip_byte v 11 =
+        ap (λ (u : List ℕ). chip_byte u 11) put ∙ get_or-set-ne v i 4107 x 0 other in
+    (omega only (long, ready.0), omega only (cycles, ready.1))
+
+finished_put : (n k : ℕ) (ahead v : List ℕ) (i x : ℕ) → k < 6 → Ready n k ahead v → OwnByte k i
+    → vrc7_finished n ahead (mmc5_set_vram_flag v i x) ≡ mmc5_set_vram_flag (vrc7_finished n ahead v) i x
+finished_put n k ahead v i x inside ready own =
+    ap (vrc7_finished n ahead) (put_is_set v i x)
+    ∙ finished_aside n ahead v i x ready.0 (λ same. omega only (same, own.0)) (inr own.0)
+        (λ j low. elim (either (eqb j k)) [
+            inl here ↦
+                let same : j ≡ k = grind only (here) in
+                inl (omega only (ready.1, ap (had ahead) same))
+            | inr other ↦
+                let apart : j ≢ k = grind only (other) in
+                inr (own.1 j low apart)
+        ])
+    ∙ sym (put_is_set (vrc7_finished n ahead v) i x)
+
+-- The registers of a channel, and the bytes that a new note writes.
+own_low : (k : ℕ) → k < 6 → OwnByte k (4096 + (16 + k))
+own_low k inside =
+    ( omega
+    , λ j low apart.
+        ( inr omega
+        , λ m small same. omega only (same, (place_bounds j m low small).0, inside)
+        , λ i there same. elim there [
+            inl shared ↦ omega only (same, shared.1)
+            | inr own ↦ elim own [
+                inl first ↦ apart (omega only (same, first))
+                | inr more ↦ elim more [
+                    inl second ↦ omega only (same, second, inside)
+                    | inr third ↦ omega only (same, third, inside)
+                ]
+            ]
+        ])
+    )
+
+own_key : (k : ℕ) → k < 6 → OwnByte k (4096 + (22 + k))
+own_key k inside =
+    ( omega
+    , λ j low apart.
+        ( inr omega
+        , λ m small same. omega only (same, (place_bounds j m low small).0, inside)
+        , λ i there same. elim there [
+            inl shared ↦ omega only (same, shared.1)
+            | inr own ↦ elim own [
+                inl first ↦ omega only (same, first, low)
+                | inr more ↦ elim more [
+                    inl second ↦ apart (omega only (same, second))
+                    | inr third ↦ omega only (same, third, inside)
+                ]
+            ]
+        ])
+    )
+
+own_volume : (k : ℕ) → k < 6 → OwnByte k (4096 + (28 + k))
+own_volume k inside =
+    ( omega
+    , λ j low apart.
+        ( inr omega
+        , λ m small same. omega only (same, (place_bounds j m low small).0, inside)
+        , λ i there same. elim there [
+            inl shared ↦ omega only (same, shared.1)
+            | inr own ↦ elim own [
+                inl first ↦ omega only (same, first, low)
+                | inr more ↦ elim more [
+                    inl second ↦ omega only (same, second, low)
+                    | inr third ↦ apart (omega only (same, third))
+                ]
+            ]
+        ])
+    )
+
+own_part : (k side : ℕ) → k < 6 → side ≤ 1 → OwnByte k (4096 + (vrc7_place k side + 4))
+own_part k side inside s =
+    let m : ℕ = side * 5 + 4 in
+    let ten : ltb m 10 ≡ true = grind only (s) in
+    let place : voice_place k m ≡ 4096 + (vrc7_place k side + 4) =
+        if_true (4142 + k * 10 + m) (cond (ltb m 14) (4192 + k * 4 + m) (4116 + k * 2 + m)) ten ∙ omega in
+    ( omega
+    , λ j low apart.
+        ( inr omega
+        , λ i small same. apart (places_apart j k i m low inside small (omega only (s)) (same ∙ sym place)).0
+        , λ i there same. elim (settings_below j i low there) [
+            inl shared ↦ omega only (same, shared)
+            | inr own ↦ omega only (same, own.1)
+        ])
+    )
+
+pushed : (f : List ℕ → List ℕ) (t : Bool) (p q : List ℕ) → f (cond t p q) ≡ cond t (f p) (f q)
+pushed f true p q = refl
+pushed f false p q = refl
+
+finished_key : (n k : ℕ) (ahead v : List ℕ) (byte : ℕ) → k < 6 → Ready n k ahead v
+    → vrc7_finished n ahead (vrc7_key v k byte) ≡ vrc7_key (vrc7_finished n ahead v) k byte
+finished_key n k ahead v byte inside ready =
+    let w : List ℕ = vrc7_finished n ahead v in
+    let at : ℕ = 4096 + (22 + k) in
+    let first : ℕ = 4096 + (vrc7_place k 0 + 4) in
+    let second : ℕ = 4096 + (vrc7_place k 1 + 4) in
+    let was : mmc5_vram_byte w at ≡ mmc5_vram_byte v at =
+        finished_byte n ahead v at ready.0 (inr (omega, omega only (inside))) in
+    let v1 : List ℕ = mmc5_set_vram_flag v at byte in
+    let v2 : List ℕ = mmc5_set_vram_flag v1 first 0 in
+    let ready1 : Ready n k ahead v1 = ready_after n k ahead v at byte ready omega in
+    let ready2 : Ready n k ahead v2 = ready_after n k ahead v1 first 0 ready1 omega in
+    let kept : vrc7_finished n ahead v1 ≡ mmc5_set_vram_flag w at byte =
+        finished_put n k ahead v at byte inside ready (own_key k inside) in
+    let begun : vrc7_finished n ahead (mmc5_set_vram_flag v2 second 0)
+            ≡ mmc5_set_vram_flag (mmc5_set_vram_flag (mmc5_set_vram_flag w at byte) first 0) second 0 =
+        finished_put n k ahead v2 second 0 inside ready2 (own_part k 1 inside omega)
+        ∙ ap (λ (u : List ℕ). mmc5_set_vram_flag u second 0)
+            (finished_put n k ahead v1 first 0 inside ready1 (own_part k 0 inside omega)
+            ∙ ap (λ (u : List ℕ). mmc5_set_vram_flag u first 0) kept) in
+    pushed (vrc7_finished n ahead) (not (not (eqb (bit_and (mmc5_vram_byte v at) 16) 0)) && not (eqb (bit_and byte 16) 0))
+        (mmc5_set_vram_flag v2 second 0) v1
+    ∙ ap₂ (λ (a b : List ℕ).
+            cond (not (not (eqb (bit_and (mmc5_vram_byte v at) 16) 0)) && not (eqb (bit_and byte 16) 0)) a b) begun kept
+    ∙ ap (λ (x : ℕ).
+            cond (not (not (eqb (bit_and x 16) 0)) && not (eqb (bit_and byte 16) 0))
+                (mmc5_set_vram_flag (mmc5_set_vram_flag (mmc5_set_vram_flag w at byte) first 0) second 0)
+                (mmc5_set_vram_flag w at byte)) (sym was)
+
+-- Bits 4 and 5 of an address in $9000 to $9FFF make a write to the register that was selected.
+abbrev pub writes_data : (addr : ℕ) → Bool
+writes_data addr = not (eqb (bit_and addr 16) 0) && not (eqb (bit_and addr 32) 0)
+
+-- `vrc7_register` for a channel's register: number `block * 16 + k`, from 16 on.
+abbrev channel_write : (block k : ℕ) → List ℕ → (byte : ℕ) → List ℕ
+channel_write block k v byte =
+    cond (eqb block 1) (set_chip_byte v (16 + k) byte)
+        (cond (eqb block 2) (vrc7_key v k byte) (cond (eqb block 3) (set_chip_byte v (28 + k) byte) v))
+
+data_write : (v : List ℕ) (addr byte : ℕ) → eqb (addr / 4096) 9 ≡ true → writes_data addr ≡ true
+    → chip_byte v 10 ≡ 0 → 16 ≤ chip_byte v 9 → chip_byte v 9 % 16 < 6
+    → vrc7_sound_write v addr byte ≡ channel_write (chip_byte v 9 / 16) (chip_byte v 9 % 16) v byte
+data_write v addr byte ninth data_too held first inside =
+    let r : ℕ = chip_byte v 9 in
+    let there : (eqb (addr / 4096) 9 && not (eqb (bit_and addr 16) 0)) ≡ true = grind only (ninth, data_too) in
+    let free : eqb (chip_byte v 10) 0 ≡ true = grind only (held) in
+    let not_select : eqb (bit_and addr 32) 0 ≡ false = grind only (data_too) in
+    let past_patch : ltb r 8 ≡ false = grind only (first) in
+    let past_test : eqb r 15 ≡ false = grind only (first) in
+    let known : ltb (r % 16) 6 ≡ true = grind only (inside) in
+    if_true _ _ there
+    ∙ if_true _ _ free
+    ∙ if_false _ _ not_select
+    ∙ if_false _ _ past_patch
+    ∙ if_false _ _ past_test
+    ∙ if_true _ _ known
+
+finished_channel : (n block k : ℕ) (ahead v : List ℕ) (byte : ℕ) → k < 6 → Ready n k ahead v
+    → vrc7_finished n ahead (channel_write block k v byte) ≡ channel_write block k (vrc7_finished n ahead v) byte
+finished_channel n block k ahead v byte inside ready =
+    let f : List ℕ → List ℕ = vrc7_finished n ahead in
+    let low : List ℕ = set_chip_byte v (16 + k) byte in
+    let volume : List ℕ = set_chip_byte v (28 + k) byte in
+    let rest : List ℕ = cond (eqb block 3) volume v in
+    let third : f rest ≡ cond (eqb block 3) (set_chip_byte (f v) (28 + k) byte) (f v) =
+        pushed f (eqb block 3) volume v
+        ∙ ap (λ (x : List ℕ). cond (eqb block 3) x (f v))
+            (finished_put n k ahead v (4096 + (28 + k)) byte inside ready (own_volume k inside)) in
+    let second : f (cond (eqb block 2) (vrc7_key v k byte) rest)
+            ≡ cond (eqb block 2) (vrc7_key (f v) k byte) (cond (eqb block 3) (set_chip_byte (f v) (28 + k) byte) (f v)) =
+        pushed f (eqb block 2) (vrc7_key v k byte) rest
+        ∙ ap₂ (λ (x y : List ℕ). cond (eqb block 2) x y) (finished_key n k ahead v byte inside ready) third in
+    pushed f (eqb block 1) low (cond (eqb block 2) (vrc7_key v k byte) rest)
+    ∙ ap₂ (λ (x y : List ℕ). cond (eqb block 1) x y)
+        (finished_put n k ahead v (4096 + (16 + k)) byte inside ready (own_low k inside)) second
+
+pub finished_write : (n : ℕ) (ahead v : List ℕ) (addr byte : ℕ) → Plain v → eqb (addr / 4096) 9 ≡ true
+    → writes_data addr ≡ true → 16 ≤ chip_byte v 9 → chip_byte v 9 % 16 < 6
+    → vrc7_due n v ≤ had ahead (chip_byte v 9 % 16)
+    → vrc7_finished n ahead (vrc7_sound_write v addr byte) ≡ vrc7_sound_write (vrc7_finished n ahead v) addr byte
+finished_write n ahead v addr byte plain ninth data_too first inside ready =
+    let r : ℕ = chip_byte v 9 in
+    let w : List ℕ = vrc7_finished n ahead v in
+    let register : chip_byte w 9 ≡ r = finished_byte n ahead v 4105 plain.0 (inl omega) in
+    let held : chip_byte w 10 ≡ 0 = (finished_plain n ahead v plain).2 in
+    ap (vrc7_finished n ahead) (data_write v addr byte ninth data_too plain.2 first inside)
+    ∙ finished_channel n (r / 16) (r % 16) ahead v byte inside (plain.0, ready)
+    ∙ ap (λ (x : ℕ). channel_write (x / 16) (x % 16) w byte) (sym register)
+    ∙ sym (data_write w addr byte ninth data_too held (omega only (first, register)) (omega only (inside, register)))
+
+-- ---- The number of a register ----
+
+-- Clocks that nothing looks at while they last: `f` changes neither byte, and doesn't look at the first.
+select_passes : (f : List ℕ → List ℕ) (v : List ℕ) (addr byte : ℕ) → f (set v 4105 byte) ≡ set (f v) 4105 byte
+    → mmc5_vram_byte (f v) 4106 ≡ mmc5_vram_byte v 4106 → eqb (addr / 4096) 9 ≡ true → writes_data addr ≡ false
+    → f (vrc7_sound_write v addr byte) ≡ vrc7_sound_write (f v) addr byte
+select_passes f v addr byte select held ninth other =
+    let far : eqb (addr / 4096) 14 ≡ false = grind only (ninth) in
+    elim (either (eqb (bit_and addr 16) 0)) [
+        inl none ↦
+            let quiet : (eqb (addr / 4096) 9 && not (eqb (bit_and addr 16) 0)) ≡ false = grind only (none) in
+            let last : (eqb (addr / 4096) 14 && eqb (bit_and addr 16) 0) ≡ false = grind only (far) in
+            let nothing : (u : List ℕ) → vrc7_sound_write u addr byte ≡ u =
+                λ u. if_false _ _ quiet ∙ if_false _ _ last in
+            ap f (nothing v) ∙ sym (nothing (f v))
+        | inr some ↦
+            let on : (eqb (addr / 4096) 9 && not (eqb (bit_and addr 16) 0)) ≡ true = grind only (ninth, some) in
+            let selects : eqb (bit_and addr 32) 0 ≡ true = grind only (some, other) in
+            let chosen : (u : List ℕ)
+                    → vrc7_sound_write u addr byte ≡ cond (eqb (chip_byte u 10) 0) (set_chip_byte u 9 byte) u =
+                λ u.
+                    if_true _ _ on
+                    ∙ ap (λ (x : List ℕ). cond (eqb (chip_byte u 10) 0) x u)
+                        (if_true (set_chip_byte u 9 byte) (vrc7_register u byte) selects) in
+            ap f (chosen v)
+            ∙ pushed f (eqb (chip_byte v 10) 0) (set_chip_byte v 9 byte) v
+            ∙ ap (λ (x : List ℕ). cond (eqb (chip_byte v 10) 0) x (f v))
+                (ap f (put_is_set v 4105 byte) ∙ select ∙ sym (put_is_set (f v) 4105 byte))
+            ∙ ap (λ (x : ℕ). cond (eqb x 0) (set_chip_byte (f v) 9 byte) (f v)) (sym held)
+            ∙ sym (chosen (f v))
+    ]
+
+pub finished_select : (n : ℕ) (ahead v : List ℕ) (addr byte : ℕ) → Long v → eqb (addr / 4096) 9 ≡ true
+    → writes_data addr ≡ false
+    → vrc7_finished n ahead (vrc7_sound_write v addr byte) ≡ vrc7_sound_write (vrc7_finished n ahead v) addr byte
+finished_select n ahead v addr byte long =
+    select_passes (vrc7_finished n ahead) v addr byte
+        (finished_aside n ahead v 4105 byte long (λ same. omega only (same)) (inl omega)
+            (λ j low. inr (control_aside j 4105 low omega omega)))
+        (finished_byte n ahead v 4106 long (inl omega))
+
+pub clocks_select : (n : ℕ) (v : List ℕ) (addr byte : ℕ) → eqb (addr / 4096) 9 ≡ true → writes_data addr ≡ false
+    → vrc7_clocks n (vrc7_sound_write v addr byte) ≡ vrc7_sound_write (vrc7_clocks n v) addr byte
+clocks_select n v addr byte =
+    select_passes (vrc7_clocks n) v addr byte (vrc7_clocks_select n v byte) (vrc7_clocks_control n v 4106 omega)
+
+-- ---- What a write leaves ----
+
+-- The length, the test register, whether the chip is held, and the count of the cycles are the same.
+abbrev pub Calm : List ℕ → List ℕ → Type 0
+Calm v w =
+    (length w ≡ length v) × (chip_byte w 8 ≡ chip_byte v 8) × (chip_byte w 10 ≡ chip_byte v 10)
+        × (chip_byte w 11 ≡ chip_byte v 11)
+
+calm_same : (v : List ℕ) → Calm v v
+calm_same v = (refl, refl, refl, refl)
+
+calm_put : (v w : List ℕ) (i x : ℕ) → (i ≡ 4105) ⊎ (4112 ≤ i) → Calm v w → Calm v (mmc5_set_vram_flag w i x)
+calm_put v w i x out calm =
+    let put : mmc5_set_vram_flag w i x ≡ set w i x = put_is_set w i x in
+    let kept : (j : ℕ) → j ≢ 4105 → j < 4112 → mmc5_vram_byte (mmc5_set_vram_flag w i x) j ≡ mmc5_vram_byte w j =
+        λ j other below.
+            let apart : i ≢ j = λ same. elim out [
+                inl here ↦ other (sym same ∙ here)
+                | inr past ↦ omega only (same, past, below)
+            ] in
+            ap (λ (u : List ℕ). mmc5_vram_byte u j) put ∙ get_or-set-ne w i j x 0 apart in
+    ( ap length put ∙ length-set w i x ∙ calm.0
+    , kept 4104 (λ same. omega only (same)) omega ∙ calm.1
+    , kept 4106 (λ same. omega only (same)) omega ∙ calm.2
+    , kept 4107 (λ same. omega only (same)) omega ∙ calm.3
+    )
+
+calm_if : (t : Bool) (v a b : List ℕ) → Calm v a → Calm v b → Calm v (cond t a b)
+calm_if true v a b first second = first
+calm_if false v a b first second = second
+
+calm_key : (v : List ℕ) (k byte : ℕ) → Calm v (vrc7_key v k byte)
+calm_key v k byte =
+    let at : ℕ = 4096 + (22 + k) in
+    let first : ℕ = 4096 + (vrc7_place k 0 + 4) in
+    let second : ℕ = 4096 + (vrc7_place k 1 + 4) in
+    let v1 : List ℕ = mmc5_set_vram_flag v at byte in
+    let v2 : List ℕ = mmc5_set_vram_flag v1 first 0 in
+    let kept : Calm v v1 = calm_put v v at byte (inr omega) (calm_same v) in
+    calm_if (not (not (eqb (bit_and (mmc5_vram_byte v at) 16) 0)) && not (eqb (bit_and byte 16) 0)) v
+        (mmc5_set_vram_flag v2 second 0) v1
+        (calm_put v v2 second 0 (inr omega) (calm_put v v1 first 0 (inr omega) kept)) kept
+
+calm_channel : (block k : ℕ) (v : List ℕ) (byte : ℕ) → Calm v (channel_write block k v byte)
+calm_channel block k v byte =
+    let same : Calm v v = calm_same v in
+    calm_if (eqb block 1) v _ _ (calm_put v v (4096 + (16 + k)) byte (inr omega) same)
+        (calm_if (eqb block 2) v _ _ (calm_key v k byte)
+            (calm_if (eqb block 3) v _ _ (calm_put v v (4096 + (28 + k)) byte (inr omega) same) same))
+
+pub calm_write : (v : List ℕ) (addr byte : ℕ) → eqb (addr / 4096) 9 ≡ true → writes_data addr ≡ true
+    → chip_byte v 10 ≡ 0 → 16 ≤ chip_byte v 9 → chip_byte v 9 % 16 < 6 → Calm v (vrc7_sound_write v addr byte)
+calm_write v addr byte ninth data_too held first inside =
+    subst (Calm v) (sym (data_write v addr byte ninth data_too held first inside))
+        (calm_channel (chip_byte v 9 / 16) (chip_byte v 9 % 16) v byte)
+
+pub calm_select : (v : List ℕ) (addr byte : ℕ) → eqb (addr / 4096) 9 ≡ true → writes_data addr ≡ false
+    → Calm v (vrc7_sound_write v addr byte)
+calm_select v addr byte ninth other =
+    let same : Calm v v = calm_same v in
+    let far : eqb (addr / 4096) 14 ≡ false = grind only (ninth) in
+    let last : (eqb (addr / 4096) 14 && eqb (bit_and addr 16) 0) ≡ false = grind only (far) in
+    let rest : Calm v (cond (eqb (addr / 4096) 14 && eqb (bit_and addr 16) 0) (vrc7_hold v byte) v) =
+        subst (Calm v) (sym (if_false (vrc7_hold v byte) v last)) same in
+    elim (either (eqb (bit_and addr 32) 0)) [
+        inl selects ↦
+            calm_if (eqb (addr / 4096) 9 && not (eqb (bit_and addr 16) 0)) v _ _
+                (calm_if (eqb (chip_byte v 10) 0) v _ v
+                    (subst (Calm v) (sym (if_true (set_chip_byte v 9 byte) (vrc7_register v byte) selects))
+                        (calm_put v v 4105 byte (inl refl) same)) same)
+                rest
+        | inr writes ↦
+            let none : (eqb (addr / 4096) 9 && not (eqb (bit_and addr 16) 0)) ≡ false = grind only (writes, other) in
+            subst (Calm v) (sym (if_false _ _ none)) rest
+    ]
+
+pub calm_plain : (v w : List ℕ) → Plain v → Calm v w → Plain w
+calm_plain v w plain calm =
+    (omega only (plain.0, calm.0), calm.1 ∙ plain.1, calm.2 ∙ plain.2, omega only (plain.3, calm.3))
+
+pub calm_due : (n : ℕ) (v w : List ℕ) → Calm v w → vrc7_due n w ≡ vrc7_due n v
+calm_due n v w calm = ap (λ (x : ℕ). (x + n) / 36) calm.3
