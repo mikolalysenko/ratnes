@@ -11,8 +11,10 @@
 use core::simd::prelude::*;
 use core::simd::ToBytes;
 
-use cart::{Cart, Region};
+use cart::{Board, Cart, Region};
+use cart::board::mmc24::Mmc24;
 use ppu::{palette, pixel, Ppu, Video};
+use ppu::background::{at_addr, nt_addr};
 use crate::line;
 use crate::pages::{Pages, ELSEWHERE};
 
@@ -122,11 +124,11 @@ fn colour(ppu: &Ppu, code: u8) -> u16 {
 }
 
 /// Whether [`rest`] can draw from here: at the start of a fetch group of a
-/// line that is shown, on a board that switches no patterns within a line.
-/// The sprites have to be counting already. Needs `settled` and rendering on.
+/// line that is shown, on a board whose banks a line can be told by. The
+/// sprites have to be counting already. Needs `settled` and rendering on.
 pub fn can(ppu: &Ppu, cart: &Cart, pages: &Pages) -> bool {
     let start = ppu.dot & 7 == 1 && ppu.dot <= 249 || ppu.dot == 0;
-    start && ppu.scanline < 240 && !ppu.spr.counting_reset_pending && pages.plain && !pages.latched && !(pages.watched && !ordinary(ppu, cart, pages))
+    start && ppu.scanline < 240 && !ppu.spr.counting_reset_pending && pages.plain && !(pages.watched && !ordinary(ppu, cart, pages))
 }
 
 /// Whether a board that follows the reads takes the rest of the line for an
@@ -167,7 +169,9 @@ fn tiles(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, line: &mut [u64; 3
     let mut left = loaded(ppu, 8);
     let mut right = loaded(ppu, 0);
     let mut next = [0u64; 32];
-    if pages.odd || pages.extended || (pages.names[0] | pages.names[1] | pages.names[2] | pages.names[3]) & ELSEWHERE != 0 {
+    if let Board::Mmc24(b) = &cart.board {
+        switching(ppu, cart, pages, b, first, &mut next);
+    } else if pages.odd || pages.extended || (pages.names[0] | pages.names[1] | pages.names[2] | pages.names[3]) & ELSEWHERE != 0 {
         one_by_one(ppu, cart, pages, first, &mut next);
     } else {
         let split = 32 - (ppu.v & 0x1F) as usize;
@@ -195,6 +199,31 @@ fn one_by_one(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, next: &mut [u
     while g < 32 {
         let c = line::column(ppu, cart, pages, v);
         next[g] = codes(line::low(&c), line::high(&c), line::colours(&c));
+        v = line::right(v, 1);
+        g += 1;
+    }
+}
+
+/// The same on a board that has two banks for each half of the patterns and
+/// goes over to the other after a tile $FD or $FE.
+/// https://www.nesdev.org/wiki/MMC2#CHR_banking
+fn switching(ppu: &Ppu, cart: &Cart, pages: &Pages, b: &Mmc24, first: usize, next: &mut [u64; 32]) {
+    let high = ppu.ctrl_out & 0x10 != 0;
+    let line = (ppu.v >> 12) & 7;
+    let any = high || b.is_mmc4 || line == 0;
+    let mut second = if high { b.latch1_fe } else { b.latch0_fe };
+    let mut v = ppu.v;
+    let mut g = first;
+    while g < 32 {
+        let tile = line::name(ppu, cart, pages, nt_addr(v));
+        let attr = line::name(ppu, cart, pages, at_addr(v));
+        let at = (if high { 0x1000 } else { 0 }) | ((tile as u16) << 4) | line;
+        let lo = line::pattern_of(ppu, cart, pages, at, second);
+        let hi = line::pattern_of(ppu, cart, pages, at | 8, second);
+        next[g] = codes(lo, hi, (attr >> (((v >> 4) & 4) | (v & 2))) & 3);
+        if any && (tile == 0xFD || tile == 0xFE) {
+            second = tile == 0xFE;
+        }
         v = line::right(v, 1);
         g += 1;
     }
