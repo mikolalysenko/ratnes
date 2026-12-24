@@ -1,0 +1,626 @@
+-- The end of a line that renders, and the start of the next, in closed form. Dots 337 to 340 fetch a
+-- name twice that no tile uses, the sprites' counters start again, the beam goes to the next line or
+-- frame, and dot 0 of a line of the picture shows one more address. With `Lines`, `Loads` and this
+-- every dot of a line of the picture has a closed form (`line_of_picture`), and so have dots 257 to 340
+-- of the pre-render line (`rest_of_frame_dots`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_337-340
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
+-- - https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Background use
+    bg_ale_body, bg_names_ale_body, bg_read_body, bg_unused_body, bg_unused_nt_fetch, bus_only, nt_addr,
+    pt_addr
+from Rattle.ppu.specs.Choice use and_false, and_true, cond_off, cond_on, eqb_no, leb_no
+from Rattle.ppu.specs.Columns use
+    bus_address, fetched, fits_bus, line_window, nt_addr_small, picture_line, take_columns
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add
+from Rattle.ppu.specs.Lines use ahead_columns, peeked
+from Rattle.ppu.specs.Loads use
+    at_sprite, last_pixels, seen_sprites, sprite_of, take_sprite, take_sprites, unseen_sprites
+from Rattle.ppu.specs.Many use
+    advance_in_line, advance_over_line, advance_skipping, owned, ppu_dot, settled
+from Rattle.ppu.specs.Pixel use pixel_own_address
+from Rattle.ppu.specs.Ppu use
+    line_only, ppu_open_bus, ppu_pre_render_body, ppu_prefetch_body, ppu_sprite_latch_body,
+    ppu_tick_prefetch, ppu_tick_sprite_latch, ppu_tick_visible, ppu_visible_body, ppu_visible_d0_body
+from Rattle.ppu.specs.Sprites use
+    fetch_only, spr_apply_counting_reset, spr_counting_reset_steps, spr_only, spr_restart_secondary,
+    spr_show_secondary
+from Rattle.ppu.specs.Timing use
+    finish_frame_ppu, finish_frame_video, region_timing, skip_last_dot
+from Rattle.ppu.specs.Units use
+    Fetches, bus_still, chip, chip_settled, follows_units, judge_dots, moved_on, not_reloaded,
+    only_fetched, paint_dots, pre_is_late, pre_render_tick, raise, reload_is, reloaded_v,
+    settled_is_chip, take_row, visible_dot, visible_tick, what_follows, within_line
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, not, refl, true, ◌&&◌
+from native.List use get_or, set
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- ---- The names that no tile uses ----
+
+-- What the first dot of a fetch from `a` does to `f`: it shows the address.
+abbrev asking : ℕ → Ppu → Ppu
+asking a f = record f {
+  addr_latch = bit_and a 255;
+  bg = record f.bg { addr_high = (a / 256) % 256 };
+}
+
+-- What the second does, which reads `byte`, and keeps it as the next tile's name where `keeps` says so.
+abbrev answering : ℕ → ℕ → Bool → Ppu → Ppu
+answering a byte keeps f = record f {
+  bus_data = byte;
+  bg = record f.bg { addr_high = (a / 256) % 256; latch_nt = cond keeps byte f.bg.latch_nt };
+}
+
+-- `f` after each of the two dots, which also store what `v` was.
+abbrev pub asked_at : ℕ → Ppu → Ppu
+asked_at a f = owned (pixel_own_address f) (asking a f)
+
+abbrev answered : ℕ → ℕ → Bool → Ppu → Ppu
+answered a byte keeps f = owned (pixel_own_address f) (answering a byte keeps f)
+
+shown-raw :
+  (p e f s : Ppu) (d : ℕ) (c : Cart) → eqb (bit_and d 1) 1 ≡ true →
+  let a = bit_and (nt_addr f.v) 16383 in
+  bg_unused_nt_fetch (chip p d e f s) d c ≡ (chip p d e (asking a f) s, cart_ppu_addr c a)
+unfolding bg_unused_body bg_names_ale_body bg_ale_body
+shown-raw p e f s d c h =
+  let x = chip p d e f s in
+  ap (λ (r : Ppu × Cart). (bus_only x r.0, r.1)) (cond_on (eqb (bit_and d 1) 1) _ _ h)
+
+read-raw :
+  (p e f s : Ppu) (d : ℕ) (c : Cart) → eqb (bit_and d 1) 1 ≡ false →
+  let at = bit_or (bit_and (nt_addr f.v) 16128) f.addr_latch in
+  bg_unused_nt_fetch (chip p d e f s) d c
+    ≡ (chip p d e (answering at (cart_ppu_read_val c at p.ciram) (eqb d 338) f) s,
+       cart_ppu_read_state c (bit_and at 16383))
+unfolding bg_unused_body bg_read_body
+read-raw p e f s d c h =
+  let x = chip p d e f s in
+  ap (λ (r : Ppu × Cart). (bus_only x r.0, r.1)) (cond_off (eqb (bit_and d 1) 1) _ _ h)
+
+names-shown :
+  (p e f s : Ppu) (d : ℕ) (c : Cart) → eqb (bit_and d 1) 1 ≡ true →
+  let a = nt_addr f.v in
+  bg_unused_nt_fetch (chip p d e f s) d c ≡ (chip p d e (asking a f) s, cart_ppu_addr c a)
+names-shown p e f s d c h =
+  let fits = fits_bus (nt_addr f.v) (nt_addr_small f.v) in
+  shown-raw p e f s d c h ∙ (λ i. (chip p d e (asking (fits i) f) s, cart_ppu_addr c (fits i)))
+
+-- The address that the two halves of the bus make up.
+name-on-bus : (v : ℕ) → let a = nt_addr v in bit_or (bit_and a 16128) (bit_and a 255) ≡ a
+name-on-bus v =
+  let a = nt_addr v in
+  let fits = fits_bus a (nt_addr_small v) in
+  (λ i. bit_or (bit_and a 16128) (bit_and (sym fits i) 255)) ∙ bus_address a ∙ fits
+
+names-read :
+  (p e f s : Ppu) (d : ℕ) (c : Cart) → eqb (bit_and d 1) 1 ≡ false →
+  let a = nt_addr f.v in
+  f.addr_latch ≡ bit_and a 255 →
+  bg_unused_nt_fetch (chip p d e f s) d c
+    ≡ (chip p d e (answering a (cart_ppu_read_val c a p.ciram) (eqb d 338) f) s, cart_ppu_read_state c a)
+names-read p e f s d c h latch =
+  let a = nt_addr f.v in
+  let fits = fits_bus a (nt_addr_small f.v) in
+  let at : bit_or (bit_and a 16128) f.addr_latch ≡ a =
+    (λ i. bit_or (bit_and a 16128) (latch i)) ∙ name-on-bus f.v in
+  read-raw p e f s d c h
+  ∙ (λ i.
+      (chip p d e (answering (at i) (cart_ppu_read_val c (at i) p.ciram) (eqb d 338) f) s,
+       cart_ppu_read_state c (bit_and (at i) 16383)))
+  ∙ (λ i.
+      (chip p d e (answering a (cart_ppu_read_val c a p.ciram) (eqb d 338) f) s,
+       cart_ppu_read_state c (fits i)))
+
+-- The sprite unit goes on showing the secondary OAM.
+end-part :
+  (p e f s f1 : Ppu) (d : ℕ) (c c1 : Cart) → leb d 336 ≡ false → f.pixel.own ≡ f1.pixel.own →
+  bg_unused_nt_fetch (chip p d e f s) d c ≡ (chip p d e f1 s, c1) →
+  ppu_tick_prefetch (chip p d e f s) d c ≡ (chip p d (spr_show_secondary e) f1 s, c1)
+unfolding ppu_prefetch_body
+end-part p e f s f1 d c c1 h own names =
+  let x = chip p d e f s in
+  let whole : (Ppu × Cart) → (Ppu × Cart) = λ y. (fetch_only x (spr_show_secondary y.0), y.1) in
+  ap whole (cond_off (leb d 336) _ _ h ∙ names)
+  ∙ (λ i. (chip p d (spr_show_secondary e) (record f1 { pixel = record f1.pixel { own = own i } }) s, c1))
+
+-- ---- What follows the units ----
+
+-- The sprite unit's part of the state when its counters are to start again.
+abbrev pub awaits_restart : Ppu → Ppu
+awaits_restart e = record e { spr = record e.spr { counting_reset_pending = true } }
+
+-- The same when they have started: the secondary OAM's address is at its start.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub restarted : Ppu → Ppu
+restarted e = record e {
+  spr = record e.spr { oam2_addr = 0; oam2_overflow = false; counting_reset_pending = false };
+}
+
+-- The eight sprites' registers when their counters have started: a sprite at the left edge shows at
+-- once.
+-- https://www.nesdev.org/wiki/PPU_rendering#Preface
+abbrev pub restart_shots : Ppu → Ppu
+restart_shots s = spr_counting_reset_steps 8 0 s
+
+follows-338 :
+  (p e q f s : Ppu) (d : ℕ) (c : Cart) (pre : Bool) → q.scanline ≡ p.scanline → 337 ≤ d → d < 339 →
+  what_follows e d c pre (chip p d q f s) ≡ (chip p d (take_row e q d) f s, c)
+follows-338 p e q f s d c pre hs h1 h2 =
+  let not257 : eqb d 257 ≡ false = eqb_no d 257 (λ e1. omega (e1, h1)) in
+  let late : (pre && leb 280 d && leb d 304) ≡ false =
+    (λ i. pre && leb 280 d && leb_no d 304 (omega (h1)) i) ∙ and_false (pre && leb 280 d) in
+  follows_units p e q f s d c pre hs h2
+  ∙ (λ i. (chip p d (take_row e q d) (record f { v = not_reloaded pre d p.t f.v not257 late i }) s, c))
+
+-- Dot 339 settles that the counters start again.
+follows-339 :
+  (p e q f s : Ppu) (c : Cart) (pre : Bool) →
+  what_follows e 339 c pre (chip p 339 q f s) ≡ (chip p 339 (awaits_restart q) f s, c)
+unfolding ppu_sprite_latch_body
+follows-339 p e q f s c pre =
+  let x = chip p 339 q f s in
+  let rest : Ppu → (Ppu × Cart) = λ y.
+    ppu_open_bus (ppu_tick_sprite_latch y 339 e.spr.oam_read_latch (not (eqb e.spr.eval_copy_step 0))
+      e.oam_addr e.spr.oam2_addr) 339 c in
+  let late : (pre && leb 280 339 && leb 339 304) ≡ false = and_false (pre && leb 280 339) in
+  ap rest (reload_is x 339 pre refl refl refl)
+  ∙ (λ i. rest (record x { v = not_reloaded pre 339 p.t f.v refl late i }))
+  ∙ bus_still (chip p 339 (awaits_restart q) f s) 339 c refl
+
+counted-in-chip :
+  (n i : ℕ) (p : Ppu) (d : ℕ) (e f s : Ppu) →
+  spr_counting_reset_steps n i (chip p d e f s) ≡ chip p d e f (spr_counting_reset_steps n i s)
+counted-in-chip zero _ _ _ _ _ _ = refl
+counted-in-chip (suc n) i p d e f s =
+  let act = eqb (get_or s.spr.x i 0) 0 in
+  counted-in-chip n (i + 1) p d e f (record s { spr = record s.spr { active = set s.spr.active i act } })
+
+-- And dot 340 starts them.
+follows-340 :
+  (p e q f s : Ppu) (c : Cart) (pre : Bool) → q.spr.counting_reset_pending ≡ true →
+  what_follows e 340 c pre (chip p 340 q f s) ≡ (chip p 340 (restarted q) f (restart_shots s), c)
+unfolding ppu_sprite_latch_body
+follows-340 p e q f s c pre waits =
+  let x = chip p 340 q f s in
+  let rest : Ppu → (Ppu × Cart) = λ y.
+    ppu_open_bus (ppu_tick_sprite_latch y 340 e.spr.oam_read_latch (not (eqb e.spr.eval_copy_step 0))
+      e.oam_addr e.spr.oam2_addr) 340 c in
+  let late : (pre && leb 280 340 && leb 340 304) ≡ false = and_false (pre && leb 280 340) in
+  let started : Ppu → (Ppu × Cart) = λ y.
+    let y1 = spr_restart_secondary y in
+    ppu_open_bus (spr_only x (record y1 { spr = record y1.spr { counting_reset_pending = false } })) 340 c in
+  ap rest (reload_is x 340 pre refl refl refl)
+  ∙ (λ i. rest (record x { v = not_reloaded pre 340 p.t f.v refl late i }))
+  ∙ (λ i. ppu_open_bus (spr_only x (cond (waits i) (spr_apply_counting_reset x) x)) 340 c)
+  ∙ ap started (counted-in-chip 8 0 p 340 q f s)
+  ∙ bus_still (chip p 340 (restarted q) f (restart_shots s)) 340 c refl
+
+-- ---- One dot ----
+
+-- A dot of 337 to 340: `names` is what the background does in it, `follows` what comes after the units. At
+-- its end it stores what `v` was.
+end-dot :
+  (p : Ppu) → Fetches p →
+  (e f s f1 q2 s2 : Ppu) (d : ℕ) (c c1 : Cart) (vid : Video) → 337 ≤ d → f.pixel.own ≡ f1.pixel.own →
+  bg_unused_nt_fetch (chip p d (raise e) f s) d c ≡ (chip p d (raise e) f1 s, c1) →
+  ((pre : Bool) →
+    what_follows e d c1 pre (chip p d (spr_show_secondary (raise e)) f1 s) ≡ (chip p d q2 f1 s2, c1)) →
+  ppu_dot (chip p d e f s) c vid ≡ moved_on (chip p d q2 (owned (pixel_own_address f) f1) s2) c1 vid
+unfolding ppu_visible_body ppu_pre_render_body
+end-dot p hl e f s f1 q2 s2 d c c1 vid h own names follows =
+  let x = chip p d (raise e) f s in
+  let q = spr_show_secondary (raise e) in
+  let not0 : eqb d 0 ≡ false = eqb_no d 0 (λ e1. omega (e1, h)) in
+  let not256 : leb d 256 ≡ false = leb_no d 256 (omega (h)) in
+  let not320 : leb d 320 ≡ false = leb_no d 320 (omega (h)) in
+  let part = end-part p (raise e) f s f1 d c c1 (leb_no d 336 (omega (h))) own names in
+  elim hl
+  [ inl visible ↦
+      let whole : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ y. (line_only x y.0, y.1, y.2) in
+      visible_tick p e f s q f1 s q2 f1 s2 d c c1 vid vid visible
+        (ap whole
+          (cond_off (eqb d 0) _ _ not0 ∙ cond_off (leb d 256) _ _ not256 ∙ cond_off (leb d 320) _ _ not320
+           ∙ ap (λ (y : Ppu × Cart). (y.0, y.1, vid)) part))
+        (follows false)
+  | inr pre ↦
+      pre_render_tick p e f s q f1 s q2 f1 s2 d c c1 vid pre (omega (h))
+        (ap (only_fetched x)
+          (cond_off (eqb d 0) _ _ not0 ∙ cond_off (leb d 256) _ _ not256 ∙ cond_off (leb d 320) _ _ not320
+           ∙ part)
+         ∙ (λ i. (chip p d q (record f1 { pixel = record f1.pixel { own = own i } }) s, c1)))
+        (follows true)
+  ]
+
+-- ---- The end of a line ----
+
+-- What the two fetches bring, and the cartridge after them.
+abbrev pub unused_names : Ppu → Cart → ((ℕ × ℕ) × Cart)
+unused_names ppu c =
+  let a = nt_addr ppu.v in
+  let r1 = fetched a ppu.ciram c in
+  let r2 = fetched a ppu.ciram r1.1 in
+  ((r1.0, r2.0), r2.1)
+
+-- What the background keeps of them: the first is the last name that it has read.
+abbrev pub take_names : Ppu → (ℕ × ℕ) → Ppu
+take_names ppu k = record ppu {
+  addr_latch = bit_and (nt_addr ppu.v) 255;
+  bus_data = k.1;
+  pixel = record ppu.pixel { own = pixel_own_address ppu };
+  bg = record ppu.bg { latch_nt = k.0; addr_high = (nt_addr ppu.v / 256) % 256 };
+}
+
+-- That the frame ends with dot 339 of the pre-render line, which is so on the 2C02 in every other frame
+-- that renders.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+abbrev pub skips_last : Ppu → Bool
+skips_last p =
+  let t = region_timing p.region in
+  t.odd_frame_skip && p.odd_frame && eqb p.scanline t.pre_render_line && p.skips_dot
+
+skip-dot : (r : Region) → eqb 339 ((region_timing r).dots_per_line - 2) ≡ true
+skip-dot Ntsc = refl
+skip-dot Pal = refl
+skip-dot Dendy = refl
+
+skips-at-339 : (p e f s : Ppu) → skip_last_dot (region_timing p.region) (chip p 339 e f s) ≡ skips_last p
+skips-at-339 p e f s =
+  let t = region_timing p.region in
+  let a = t.odd_frame_skip && p.odd_frame && eqb p.scanline t.pre_render_line in
+  (λ i. a && skip-dot p.region i && (true && p.skips_dot)) ∙ (λ i. and_true a i && (true && p.skips_dot))
+
+-- The three dots before the last, with what the beam does left open.
+three-dots :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → Fetches p → p.dot ≡ 337 →
+  let a = nt_addr p.v in
+  let r = fetched a p.ciram c in
+  iter_dot 3 p c vid
+    ≡ moved_on (chip p 339 (awaits_restart (peeked p)) (take_names p (r.0, r.0)) p) (cart_ppu_addr r.1 a) vid
+unfolding iter_dot
+three-dots p c vid hs on hl hd =
+  let a = nt_addr p.v in
+  let r = fetched a p.ciram c in
+  let c1 = cart_ppu_addr c a in
+  let c2 = cart_ppu_read_state c1 a in
+  let e1 = spr_show_secondary (raise p) in
+  let f1 = asked_at a p in
+  let f2 = answered a r.0 true f1 in
+  let e2 = take_row e1 (spr_show_secondary (raise e1)) 338 in
+  let f3 = asked_at a f2 in
+  let start : p ≡ chip p 337 p p p = settled_is_chip p hs on ∙ (λ i. chip p (hd i) p p p) in
+  let one : ppu_dot (chip p 337 p p p) c vid ≡ (chip p 338 e1 f1 p, c1, vid) =
+    end-dot p hl p p p (asking a p) e1 p 337 c c1 vid omega refl
+      (names-shown p (raise p) p p 337 c refl)
+      (λ pre. follows-338 p p e1 (asking a p) p 337 c1 pre refl omega omega)
+    ∙ within_line p e1 f1 p 337 c1 vid omega in
+  let two : ppu_dot (chip p 338 e1 f1 p) c1 vid ≡ (chip p 339 e2 f2 p, c2, vid) =
+    end-dot p hl e1 f1 p (answering a r.0 true f1) e2 p 338 c1 c2 vid omega refl
+      (names-read p (raise e1) f1 p 338 c1 refl refl)
+      (λ pre.
+        follows-338 p e1 (spr_show_secondary (raise e1)) (answering a r.0 true f1) p 338 c2 pre refl omega omega)
+    ∙ within_line p e2 f2 p 338 c2 vid omega in
+  let three :
+    ppu_dot (chip p 339 e2 f2 p) c2 vid
+      ≡ moved_on (chip p 339 (awaits_restart (spr_show_secondary (raise e2))) f3 p) (cart_ppu_addr c2 a) vid =
+    end-dot p hl e2 f2 p (asking a f2) (awaits_restart (spr_show_secondary (raise e2))) p 339 c2
+      (cart_ppu_addr c2 a) vid omega refl (names-shown p (raise e2) f2 p 339 c2 refl)
+      (λ pre. follows-339 p e2 (spr_show_secondary (raise e2)) (asking a f2) p (cart_ppu_addr c2 a) pre) in
+  ap (λ q. iter_dot 3 q c vid) start
+  ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 2 y.0 y.1 y.2) one
+  ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 1 y.0 y.1 y.2) two
+  ∙ three
+
+-- The last, from what the three have left.
+last-dot :
+  (p : Ppu) → Fetches p → (e f s : Ppu) (c : Cart) (vid : Video) →
+  let a = nt_addr f.v in
+  let byte = cart_ppu_read_val c a p.ciram in
+  f.addr_latch ≡ bit_and a 255 → e.spr.counting_reset_pending ≡ true →
+  ppu_dot (chip p 340 e f s) c vid
+    ≡ moved_on
+        (chip p 340 (restarted (spr_show_secondary (raise e))) (answered a byte false f) (restart_shots s))
+        (cart_ppu_read_state c a) vid
+last-dot p hl e f s c vid latch waits =
+  let a = nt_addr f.v in
+  let c1 = cart_ppu_read_state c a in
+  let q = spr_show_secondary (raise e) in
+  let f1 = answering a (cart_ppu_read_val c a p.ciram) false f in
+  end-dot p hl e f s f1 (restarted q) (restart_shots s) 340 c c1 vid omega refl
+    (names-read p (raise e) f s 340 c refl latch) (λ pre. follows-340 p e q f1 s c1 pre waits)
+
+four-dots :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → Fetches p → p.dot ≡ 337 → skips_last p ≡ false →
+  let r = unused_names p c in
+  iter_dot 4 p c vid ≡ moved_on (chip p 340 (restarted (peeked p)) (take_names p r.0) (restart_shots p)) r.1 vid
+unfolding iter_dot
+four-dots p c vid hs on hl hd hskip =
+  let a = nt_addr p.v in
+  let r = fetched a p.ciram c in
+  let c3 = cart_ppu_addr r.1 a in
+  let e3 = awaits_restart (peeked p) in
+  let f3 = take_names p (r.0, r.0) in
+  let x = chip p 339 e3 f3 p in
+  let adv = advance_in_line p.region x vid (skips-at-339 p e3 f3 p ∙ hskip) omega in
+  let on_dot : moved_on x c3 vid ≡ (chip p 340 e3 f3 p, c3, vid) = λ i. (adv.0 i, c3, adv.1 i) in
+  iter_dot_add 3 1 p c vid
+  ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 1 y.0 y.1 y.2) (three-dots p c vid hs on hl hd ∙ on_dot)
+  ∙ last-dot p hl e3 f3 p c3 vid refl refl
+
+in-picture : (p : Ppu) → p.scanline < 240 → skips_last p ≡ false
+in-picture p hl =
+  let t = region_timing p.region in
+  let a = t.odd_frame_skip && p.odd_frame in
+  let no : eqb p.scanline t.pre_render_line ≡ false =
+    eqb_no p.scanline t.pre_render_line (λ e. omega (e, hl, pre_is_late p.region)) in
+  (λ i. a && no i && p.skips_dot) ∙ (λ i. and_false a i && p.skips_dot)
+
+more-lines : (r : Region) → 241 ≤ (region_timing r).lines_per_frame
+more-lines Ntsc = omega
+more-lines Pal = omega
+more-lines Dendy = omega
+
+pre-is-last :
+  (r : Region) → leb (region_timing r).lines_per_frame (((region_timing r).pre_render_line + 1) % 65536) ≡ true
+pre-is-last Ntsc = refl
+pre-is-last Pal = refl
+pre-is-last Dendy = refl
+
+-- Dots 337 to 340 of a line of the picture.
+pub end_of_line :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline < 240 → p.dot ≡ 337 →
+  let r = unused_names p c in
+  iter_dot 4 p c vid
+    ≡ (chip (record p { scanline = p.scanline + 1 }) 0 (restarted (peeked p)) (take_names p r.0) (restart_shots p),
+       r.1, vid)
+end_of_line p c vid hs on hl hd =
+  let r = unused_names p c in
+  let e = restarted (peeked p) in
+  let f = take_names p r.0 in
+  let s = restart_shots p in
+  let nl = (p.scanline + 1) % 65536 in
+  let lines = (region_timing p.region).lines_per_frame in
+  let goes_on : leb lines nl ≡ false = leb_no lines nl (omega (hl, more-lines p.region)) in
+  let next : nl ≡ p.scanline + 1 = omega (hl) in
+  let adv = advance_over_line p.region false (chip p 340 e f s) vid refl goes_on in
+  four-dots p c vid hs on (inl hl) hd (in-picture p hl)
+  ∙ (λ i. (adv.0 i, r.1, adv.1 i))
+  ∙ (λ i. (chip (record p { scanline = next i }) 0 e f s, r.1, vid))
+
+-- Dots 337 to 340 of the pre-render line: the frame is over.
+pub end_of_frame :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline ≡ (region_timing p.region).pre_render_line →
+  p.dot ≡ 337 → skips_last p ≡ false →
+  let r = unused_names p c in
+  iter_dot 4 p c vid
+    ≡ (finish_frame_ppu (chip p 340 (restarted (peeked p)) (take_names p r.0) (restart_shots p)), r.1,
+       finish_frame_video vid)
+end_of_frame p c vid hs on hl hd hskip =
+  let r = unused_names p c in
+  let x = chip p 340 (restarted (peeked p)) (take_names p r.0) (restart_shots p) in
+  let lines = (region_timing p.region).lines_per_frame in
+  let ends : leb lines ((p.scanline + 1) % 65536) ≡ true =
+    (λ i. leb lines ((hl i + 1) % 65536)) ∙ pre-is-last p.region in
+  let adv = advance_over_line p.region true x vid refl ends in
+  four-dots p c vid hs on (inr hl) hd hskip ∙ (λ i. (adv.0 i, r.1, adv.1 i))
+
+-- The same where the frame ends with dot 339. The next one starts with the read of the second name, and
+-- with the counters still waiting.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+pub end_of_short_frame :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline ≡ (region_timing p.region).pre_render_line →
+  p.dot ≡ 337 → skips_last p ≡ true →
+  let a = nt_addr p.v in
+  let r = fetched a p.ciram c in
+  iter_dot 3 p c vid
+    ≡ (finish_frame_ppu (chip p 339 (awaits_restart (peeked p)) (take_names p (r.0, r.0)) p), cart_ppu_addr r.1 a,
+       finish_frame_video vid)
+end_of_short_frame p c vid hs on hl hd hskip =
+  let r = fetched (nt_addr p.v) p.ciram c in
+  let e = awaits_restart (peeked p) in
+  let f = take_names p (r.0, r.0) in
+  let adv = advance_skipping p.region (chip p 339 e f p) vid (skips-at-339 p e f p ∙ hskip) in
+  three-dots p c vid hs on (inr hl) hd ∙ (λ i. (adv.0 i, cart_ppu_addr r.1 (nt_addr p.v), adv.1 i))
+
+-- ---- Dot 0 ----
+
+-- Dot 0 of a line of the picture shows the address of the pattern of the last name, and reads nothing.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
+pub first_dot :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline < 240 → p.dot ≡ 0 →
+  p.spr.counting_reset_pending ≡ false →
+  let a = bit_and (pt_addr p) 16383 in
+  iter_dot 1 p c vid ≡ (chip p 1 (spr_show_secondary (raise p)) (asked_at a p) p, cart_ppu_addr c a, vid)
+unfolding iter_dot ppu_visible_body ppu_visible_d0_body bg_ale_body
+first_dot p c vid hs on hl hd hr =
+  let a = bit_and (pt_addr p) 16383 in
+  let x = chip p 0 (raise p) p p in
+  let q = spr_show_secondary (raise p) in
+  let quiet : (eqb p.scanline 0 && p.spr.counting_reset_pending) ≡ false =
+    (λ i. eqb p.scanline 0 && hr i) ∙ and_false (eqb p.scanline 0) in
+  let whole : (Ppu × Cart) → (Ppu × Cart × Video) = λ y.
+    (line_only x (fetch_only x (spr_show_secondary y.0)), y.1, vid) in
+  let part : ppu_tick_visible x 0 c vid ≡ (chip p 0 q (asking a p) p, cart_ppu_addr c a, vid) =
+    ap whole (cond_off (eqb p.scanline 0 && p.spr.counting_reset_pending) _ _ quiet) in
+  let start : p ≡ chip p 0 p p p = settled_is_chip p hs on ∙ (λ i. chip p (hd i) p p p) in
+  ap (λ y. iter_dot 1 y c vid) start
+  ∙ visible_dot p p p p q (asking a p) p 0 c (cart_ppu_addr c a) vid vid hl refl omega refl part
+
+-- ---- A whole line of the picture ----
+
+sprites-keep :
+  (pre : Bool) (n i : ℕ) (p : Ppu) (c : Cart) →
+  let q = (take_sprites pre n i p c).0 in
+  (settled q ≡ settled p) × (q.rendering_active ≡ p.rendering_active) × (q.scanline ≡ p.scanline)
+    × (q.dot ≡ p.dot + n * 8)
+unfolding take_sprites
+sprites-keep _ zero _ _ _ = (refl, refl, refl, omega)
+sprites-keep pre (suc n) i p c =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  let r = sprite_of v1 p i c in
+  let p1 = take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i r.0 in
+  let k = sprites-keep pre n (i + 1) p1 r.1 in
+  (k.0, k.1, k.2, omega (k.3))
+
+-- Dots 257 to 340 of a line of the picture: the last four pixels go to the screen while the sprites'
+-- patterns are fetched, then the next line's first two tiles, and two names that no tile uses.
+-- https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+unfoldable pub rest_of_line : Ppu → Cart → Video → (Ppu × Cart × Video)
+rest_of_line p c vid =
+  let w = last_pixels p vid in
+  let s = take_sprites false 8 0 w.0 c in
+  let a = take_columns 2 40 s.0 s.1 in
+  let q = chip s.0 337 (peeked s.0) a.0 s.0 in
+  let n = unused_names q a.1 in
+  (chip (record q { scanline = p.scanline + 1 }) 0 (restarted (peeked q)) (take_names q n.0) (restart_shots q),
+   n.1, w.1)
+
+pub rest_of_line_dots :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline < 240 → p.dot ≡ 257 → at_sprite 0 p ≡ true →
+  iter_dot 84 p c vid ≡ rest_of_line p c vid
+unfolding rest_of_line
+rest_of_line_dots p c vid hs on hl hd ha =
+  let w = last_pixels p vid in
+  let s = take_sprites false 8 0 w.0 c in
+  let a = take_columns 2 40 s.0 s.1 in
+  let q = chip s.0 337 (peeked s.0) a.0 s.0 in
+  let n = unused_names q a.1 in
+  let k = sprites-keep false 8 0 w.0 c in
+  let hl1 : s.0.scanline < 240 = omega (k.2, hl) in
+  let done : ℕ → (Ppu × Cart × Video) = λ line.
+    (chip (record q { scanline = line + 1 }) 0 (restarted (peeked q)) (take_names q n.0) (restart_shots q),
+     n.1, w.1) in
+  iter_dot_add 64 20 p c vid
+  ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 20 y.0 y.1 y.2) (seen_sprites p c vid hs on hl hd ha)
+  ∙ iter_dot_add 16 4 s.0 s.1 w.1
+  ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 4 y.0 y.1 y.2)
+      (ahead_columns s.0 s.1 w.1 (k.0 ∙ hs) (k.1 ∙ on) (inl hl1) (omega (k.3, hd)))
+  ∙ end_of_line q a.1 w.1 (chip_settled s.0 337 (peeked s.0) a.0 s.0) refl hl1 refl
+  ∙ ap done k.2
+
+-- Dots 1 to 340 of a line of the picture with rendering on, but for the decay of the I/O latch. The
+-- sprites' evaluation is `judge_dots`; it has to leave the secondary OAM's address at its start, as it
+-- does unless a sprite is still being copied in dot 256.
+-- https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub line_of_picture :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline < 240 → p.dot ≡ 1 →
+  p.spr.counting_reset_pending ≡ false →
+  let r = take_columns 32 0 p c in
+  let w = paint_dots (line_window p c) 256 1 p vid in
+  let q = chip p 257 (judge_dots 256 1 p) r.0 w.0 in
+  at_sprite 0 q ≡ true →
+  iter_dot 340 p c vid ≡ rest_of_line q r.1 w.1
+line_of_picture p c vid hs on hl hd hr ha =
+  let r = take_columns 32 0 p c in
+  let w = paint_dots (line_window p c) 256 1 p vid in
+  let judged = judge_dots 256 1 p in
+  iter_dot_add 256 84 p c vid
+  ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 84 y.0 y.1 y.2) (picture_line p c vid hs on hl hd hr)
+  ∙ rest_of_line_dots (chip p 257 judged r.0 w.0) r.1 w.1 (chip_settled p 257 judged r.0 w.0) refl hl refl ha
+
+-- ---- The end of the pre-render line ----
+
+frame-keeps :
+  (pre : Bool) (n i : ℕ) (p : Ppu) (c : Cart) →
+  let q = (take_sprites pre n i p c).0 in
+  (skips_last q ≡ skips_last p) × (q.region ≡ p.region)
+unfolding take_sprites
+frame-keeps _ zero _ _ _ = (refl, refl)
+frame-keeps pre (suc n) i p c =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  let r = sprite_of v1 p i c in
+  frame-keeps pre n (i + 1) (take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i r.0) r.1
+
+-- The chip and the cartridge after dots 257 to 336 of the pre-render line.
+abbrev loaded : Ppu → Cart → (Ppu × Cart)
+loaded p c =
+  let s = take_sprites true 8 0 p c in
+  let a = take_columns 2 40 s.0 s.1 in
+  (chip s.0 337 (peeked s.0) a.0 s.0, a.1)
+
+loaded-keeps :
+  (p : Ppu) (c : Cart) → p.scanline ≡ (region_timing p.region).pre_render_line →
+  let q = (loaded p c).0 in
+  (q.scanline ≡ (region_timing q.region).pre_render_line) × (skips_last q ≡ skips_last p)
+loaded-keeps p c hl =
+  let k = sprites-keep true 8 0 p c in
+  let j = frame-keeps true 8 0 p c in
+  (k.2 ∙ hl ∙ (λ i. (region_timing (sym j.1 i)).pre_render_line), j.0)
+
+loads :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline ≡ (region_timing p.region).pre_render_line →
+  p.dot ≡ 257 → at_sprite 0 p ≡ true →
+  let r = loaded p c in
+  iter_dot 80 p c vid ≡ (r.0, r.1, vid)
+loads p c vid hs on hl hd ha =
+  let s = take_sprites true 8 0 p c in
+  let k = sprites-keep true 8 0 p c in
+  iter_dot_add 64 16 p c vid
+  ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 16 y.0 y.1 y.2) (unseen_sprites p c vid hs on hl hd ha)
+  ∙ ahead_columns s.0 s.1 vid (k.0 ∙ hs) (k.1 ∙ on) (inr (loaded-keeps p c hl).0) (omega (k.3, hd))
+
+-- Dots 257 to 340 of the pre-render line: the sprites that evaluation has left are fetched for line 0,
+-- `v` takes its row from `t`, and the frame is over.
+-- https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+unfoldable pub rest_of_frame : Ppu → Cart → Video → (Ppu × Cart × Video)
+rest_of_frame p c vid =
+  let a = loaded p c in
+  let n = unused_names a.0 a.1 in
+  (finish_frame_ppu (chip a.0 340 (restarted (peeked a.0)) (take_names a.0 n.0) (restart_shots a.0)), n.1,
+   finish_frame_video vid)
+
+pub rest_of_frame_dots :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline ≡ (region_timing p.region).pre_render_line →
+  p.dot ≡ 257 → at_sprite 0 p ≡ true → skips_last p ≡ false →
+  iter_dot 84 p c vid ≡ rest_of_frame p c vid
+unfolding rest_of_frame
+rest_of_frame_dots p c vid hs on hl hd ha hskip =
+  let s = take_sprites true 8 0 p c in
+  let a = loaded p c in
+  let k = loaded-keeps p c hl in
+  let still = chip_settled s.0 337 (peeked s.0) (take_columns 2 40 s.0 s.1).0 s.0 in
+  iter_dot_add 80 4 p c vid
+  ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 4 y.0 y.1 y.2) (loads p c vid hs on hl hd ha)
+  ∙ end_of_frame a.0 a.1 vid still refl k.0 refl (k.1 ∙ hskip)
+
+-- The same in a frame that is a dot shorter.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+unfoldable pub rest_of_short_frame : Ppu → Cart → Video → (Ppu × Cart × Video)
+rest_of_short_frame p c vid =
+  let a = loaded p c in
+  let at = nt_addr a.0.v in
+  let r = fetched at a.0.ciram a.1 in
+  (finish_frame_ppu (chip a.0 339 (awaits_restart (peeked a.0)) (take_names a.0 (r.0, r.0)) a.0),
+   cart_ppu_addr r.1 at, finish_frame_video vid)
+
+pub rest_of_short_frame_dots :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline ≡ (region_timing p.region).pre_render_line →
+  p.dot ≡ 257 → at_sprite 0 p ≡ true → skips_last p ≡ true →
+  iter_dot 83 p c vid ≡ rest_of_short_frame p c vid
+unfolding rest_of_short_frame
+rest_of_short_frame_dots p c vid hs on hl hd ha hskip =
+  let s = take_sprites true 8 0 p c in
+  let a = loaded p c in
+  let k = loaded-keeps p c hl in
+  let still = chip_settled s.0 337 (peeked s.0) (take_columns 2 40 s.0 s.1).0 s.0 in
+  iter_dot_add 80 3 p c vid
+  ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 3 y.0 y.1 y.2) (loads p c vid hs on hl hd ha)
+  ∙ end_of_short_frame a.0 a.1 vid still refl k.0 refl (k.1 ∙ hskip)

@@ -1,0 +1,576 @@
+-- The shift register in `stir.rt`: one round as its instructions do it, in four
+-- parts. `BlockRolling` puts rounds together.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow
+from native.Bool use all_below, eqb, eqb-eq-true_iff, ltb, of_all_below
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, not, true
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.cpu.types use block-Regs as Regs
+from Rattle.cpu.specs.Block use Env, calm
+from Rattle.cpu.specs.BlockStage use Went, implied, loaded, modified, stored
+from Rattle.cpu.specs.BlockStir use Apart, Lies, Rolls, rolled, rolled_ram
+from Rattle.cpu.specs.Ops use
+    bool_to_nat, flag_c, flag_z, is_zero, ror_carry, ror_p, ror_value, set_nz_p, with_flag
+from Rattle.cpu.crate.proofs.BlockBits use eqb_ne
+from Rattle.cpu.crate.proofs.BlockFlags use
+    Like, carry_set, like_here, like_then, same_c, same_calm, same_nz, shift_over, zero_set,
+    zero_stays
+from Rattle.cpu.crate.proofs.BlockKnown use
+    Byte, Rom, and_imm, beq, bne, branch_near, branch_stays, clc, eor_abs, four_rom, imply, jmp_abs,
+    jump_back, lda_zp, load_abs, load_imm, load_low, modify_low, ora_zp, rom_at, ror_zp, sec,
+    sta_abs, store_abs, then_went
+from Rattle.cpu.crate.proofs.BlockPlain use above, at_index, below
+from Rattle.cpu.crate.proofs.BlockRun use split_on
+from Rattle.cpu.crate.proofs.OpsProofs use flag_c_ror_p
+
+-- ---------------------------------------------------------------------------
+-- Its bytes
+-- ---------------------------------------------------------------------------
+
+-- `lda a; ora b; bne +4`, and the byte behind that.
+abbrev Starts : Env → ℕ → ℕ → ℕ → ℕ → Type 0
+Starts env pc a b z =
+    Rom env pc 0 165 × Rom env pc 1 a × Rom env pc 2 5 × Rom env pc 3 b × Rom env pc 4 208
+    × Rom env pc 5 4 × Rom env pc 6 z
+
+-- `lda a; and #2; sta mid; lda b; and #2; eor mid; clc`.
+abbrev Mixes : Env → ℕ → ℕ → ℕ → ℕ → Type 0
+Mixes env pc a b mid =
+    Rom env pc 10 165 × Rom env pc 11 a × Rom env pc 12 41 × Rom env pc 13 2 × Rom env pc 14 141
+    × Rom env pc 15 (mid % 256) × Rom env pc 16 (mid / 256) × Rom env pc 17 165 × Rom env pc 18 b
+    × Rom env pc 19 41 × Rom env pc 20 2 × Rom env pc 21 77 × Rom env pc 22 (mid % 256)
+    × Rom env pc 23 (mid / 256) × Rom env pc 24 24 × Rom env pc 25 240
+
+-- `beq +1; sec`, then `ror a; ror b; jmp`.
+abbrev Shifts : Env → ℕ → ℕ → ℕ → Type 0
+Shifts env pc a b =
+    Rom env pc 25 240 × Rom env pc 26 1 × Rom env pc 27 56 × Rom env pc 28 102 × Rom env pc 29 a
+    × Rom env pc 30 102 × Rom env pc 31 b × Rom env pc 32 76 × Rom env pc 33 (pc % 256)
+    × Rom env pc 34 (pc / 256)
+
+starting : (env : Env) (pc at a b mid : ℕ)
+    → Lies env pc at
+    → ((i v : ℕ) → get_elem? env.prg i ≡ some v → v < 256)
+    → (a < 256) × (b < 256)
+    → Rolls env.prg at pc a b mid
+    → (z : ℕ) × Starts env pc a b z
+starting env pc at a b mid hl hi (ha, hb) h =
+    let (a0, a1, a2, a3) = four_rom env pc at 0 (327845 + a * 256 + b * 16777216) 165 a 5 b hl omega
+      h.0 (omega, ha, omega, hb) omega in
+    let (_, _, b2, b3) = four_rom env pc at 2 (80740357 + b * 256) 5 b 208 4 hl omega
+      h.1 (omega, hb, omega, omega) omega in
+    let (z, hz) = at_index env.prg (at + 6) (omega hl.4) in
+    (z, (a0, a1, a2, a3, b2, b3, rom_at env pc at 6 z hl omega (hi (at + 6) z hz) hz))
+
+mixing : (env : Env) (pc at a b mid : ℕ)
+    → Lies env pc at
+    → (a < 256) × (b < 256) × (mid < 2048)
+    → Rolls env.prg at pc a b mid
+    → Mixes env pc a b mid
+mixing env pc at a b mid hl (ha, hb, hm) h =
+    let hlo : mid % 256 < 256 = omega in
+    let hhi : mid / 256 < 256 = omega hm in
+    let (a0, a1, a2, a3) = four_rom env pc at 10 (36241573 + a * 256) 165 a 41 2 hl omega
+      h.2 (omega, ha, omega, omega) omega in
+    let (b0, b1, b2, b3) = four_rom env pc at 14 (2768240781 + mid * 256)
+      141 (mid % 256) (mid / 256) 165 hl omega h.3 (omega, hlo, hhi, omega) omega in
+    let (c0, c1, c2, c3) = four_rom env pc at 18 (1291987200 + b) b 41 2 77 hl omega
+      h.4 (hb, omega, omega, omega) omega in
+    let (d0, d1, d2, d3) = four_rom env pc at 22 (4028104704 + mid)
+      (mid % 256) (mid / 256) 24 240 hl omega h.5 (hlo, hhi, omega, omega) omega in
+    (a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3)
+
+shifting : (env : Env) (pc at a b mid : ℕ)
+    → Lies env pc at
+    → (a < 256) × (b < 256) × (mid < 2048)
+    → Rolls env.prg at pc a b mid
+    → Shifts env pc a b
+shifting env pc at a b mid hl (ha, hb, hm) h =
+    let hp : pc < 65536 = hl.1 in
+    let hlo : mid % 256 < 256 = omega in
+    let hhi : mid / 256 < 256 = omega hm in
+    let (_, _, _, d3) = four_rom env pc at 22 (4028104704 + mid)
+      (mid % 256) (mid / 256) 24 240 hl omega h.5 (hlo, hhi, omega, omega) omega in
+    let (a0, a1, a2, a3) = four_rom env pc at 26 (6699009 + a * 16777216) 1 56 102 a hl omega
+      h.6 (omega, omega, omega, ha) omega in
+    let (_, _, _, b3) = four_rom env pc at 27 (1711302200 + a * 65536) 56 102 a 102 hl omega
+      h.7 (omega, omega, ha, omega) omega in
+    let (c0, c1, c2, c3) = four_rom env pc at 31 (19456 + b + pc * 65536)
+      b 76 (pc % 256) (pc / 256) hl omega h.8 (hb, omega, omega, omega hp) omega in
+    (d3, a0, a1, a2, a3, b3, c0, c1, c2, c3)
+
+-- ---------------------------------------------------------------------------
+-- The bits
+-- ---------------------------------------------------------------------------
+
+abbrev two_same : ℕ → Bool
+two_same x = eqb (bit_and x 2) (x / 2 % 2 * 2)
+
+two_all : all_below 256 two_same ≡ true
+two_all = refl
+
+two_bit : (x : ℕ) → x < 256 → bit_and x 2 ≡ x / 2 % 2 * 2
+two_bit x h = (eqb-eq-true_iff _ _).0 (of_all_below 256 two_same two_all x h)
+
+xor_two : (i j : ℕ) → i < 2 → j < 2 → bit_xor (j * 2) (i * 2) ≡ (i + j) % 2 * 2
+xor_two zero zero _ _ = refl
+xor_two zero (suc zero) _ _ = refl
+xor_two zero (suc (suc _)) _ h = absurd (omega h)
+xor_two (suc zero) zero _ _ = refl
+xor_two (suc zero) (suc zero) _ _ = refl
+xor_two (suc zero) (suc (suc _)) _ h = absurd (omega h)
+xor_two (suc (suc _)) _ h _ = absurd (omega h)
+
+-- What the program makes of bit 1 of both bytes.
+abbrev mixed : ℕ → ℕ → ℕ
+mixed x y = bit_xor (bit_and y 2) (bit_and x 2)
+
+mixed_is : (x y : ℕ) → x < 256 → y < 256 → mixed x y ≡ (x / 2 + y / 2) % 2 * 2
+mixed_is x y hx hy =
+    let e : (x / 2 % 2 + y / 2 % 2) % 2 * 2 ≡ (x / 2 + y / 2) % 2 * 2 = omega in
+    ap (λ n. bit_xor n (bit_and x 2)) (two_bit y hy)
+    ∙ ap (bit_xor (y / 2 % 2 * 2)) (two_bit x hx)
+    ∙ xor_two (x / 2 % 2) (y / 2 % 2) omega omega
+    ∙ e
+
+carry_digit : (x : ℕ) → bool_to_nat (ror_carry x) ≡ x % 2
+carry_digit x =
+    split_on (eqb (x % 2) 1)
+        (λ e.
+          let h : x % 2 ≡ 1 = (eqb-eq-true_iff (x % 2) 1).0 e in
+          ap bool_to_nat e ∙ sym h)
+        (λ e.
+          let h : x % 2 ≡ 0 = grind_qf only e in
+          ap bool_to_nat e ∙ sym h)
+
+ror_small : (x : ℕ) (c : Bool) → x < 256 → ror_value x c < 256
+ror_small x true h = omega h
+ror_small x false h = omega h
+
+like_ror : (p q x : ℕ) (c : Bool) → Like 124 p q → Like 124 p (ror_p q x c)
+like_ror p q x c h =
+    same_nz p (with_flag q 1 (ror_carry x)) (ror_value x c) (same_c p q (ror_carry x) h)
+
+-- ---------------------------------------------------------------------------
+-- Is it empty?
+-- ---------------------------------------------------------------------------
+
+abbrev started : Regs → ℕ → ℕ → ℕ → Regs
+started r b x y = record r {
+  a = bit_or x y; p = set_nz_p (set_nz_p r.p x) (bit_or x y); «data» = 4; addr_lo = b;
+  addr_hi = (r.pc + 10) / 256; pc = r.pc + 10; t = r.t + 9; last = r.pc + 6; code = 208;
+}
+
+like_started : (p x v : ℕ) → p < 256 → Like 124 p (set_nz_p (set_nz_p p x) v)
+like_started p x v h = same_nz p (set_nz_p p x) v (same_nz p p x (like_here 124 p h))
+
+roll_start : (env : Env) (a b x y z : ℕ) (r : Regs) (w m : List ℕ)
+    → Starts env r.pc a b z
+    → r.pc + 35 < 65536
+    → (r.pc + 10) / 256 ≡ (r.pc + 6) / 256
+    → calm env.map.irq r.p ≡ true
+    → r.p < 256
+    → Byte m a x
+    → Byte m b y
+    → (bit_or x y ≡ 0 → ⊥)
+    → Went env r m w (started r b x y) m w 0
+unfolding loaded
+roll_start env a b x y z r w m (b0, b1, b2, b3, b4, b5, b6) hpc hn hc hp hx hy hne =
+    let pc = r.pc in
+    let t = r.t in
+    let irq = env.map.irq in
+    let v = bit_or x y in
+    let hv : v < 256 = bit_or-lt-two-pow 8 x y hx.0 hy.0 in
+    let p1 = set_nz_p r.p x in
+    let p2 = set_nz_p p1 v in
+    let l1 : Like 124 r.p p1 = same_nz r.p r.p x (like_here 124 r.p hp) in
+    let l2 : Like 124 r.p p2 = same_nz r.p p1 v l1 in
+    let k1 : calm irq p1 ≡ true = same_calm irq r.p p1 hp l1 hc in
+    let k2 : calm irq p2 ≡ true = same_calm irq r.p p2 hp l2 hc in
+    let r1 : Regs = record r {
+      a = x; p = p1; addr_lo = a; pc = pc + 2; t = t + 3; last = a; code = 165;
+    } in
+    let r2 : Regs = record r1 {
+      a = v; p = p2; addr_lo = b; pc = pc + 4; t = t + 6; last = b; code = 5;
+    } in
+    let h1 : Went env r m w r1 m w 0 =
+      load_low env 165 10 pc t 0 0 a x r m w lda_zp hc (omega, omega, omega hpc) b0 b1 hx in
+    let h2 : Went env r1 m w r2 m w 0 =
+      load_low env 5 1 pc t 2 3 b y r1 m w ora_zp k1 (refl, refl, omega hpc) b2 b3 hy in
+    let hz : is_zero v ≡ false = eqb_ne (v % 256) 0 (λ e. hne (omega (e, hv))) in
+    let go : not (flag_z p2) ≡ true = ap not (zero_set p1 v ∙ hz) in
+    let h3 : Went env r2 m w (started r b x y) m w 0 =
+      branch_near env 208 68 pc t 4 6 4 z r2 m w bne k2 (refl, refl, omega hpc) b4 b5 b6 go
+        (omega, refl, omega hpc) hn in
+    then_went env r r1 (started r b x y) w m m m h1
+      (then_went env r1 r2 (started r b x y) w m m m h2 h3)
+
+-- ---------------------------------------------------------------------------
+-- The bit that comes in
+-- ---------------------------------------------------------------------------
+
+abbrev mixed_p : ℕ → ℕ → ℕ → ℕ
+mixed_p p x y =
+    with_flag
+      (set_nz_p (set_nz_p (set_nz_p (set_nz_p (set_nz_p p x) (bit_and x 2)) y) (bit_and y 2))
+        (mixed x y)) 1 false
+
+abbrev mixes : Regs → ℕ → ℕ → ℕ → ℕ → Regs
+mixes r pc mid x y = record r {
+  a = mixed x y; p = mixed_p r.p x y; addr_lo = mid % 256; addr_hi = mid / 256; pc = pc + 25;
+  t = r.t + 20; last = pc + 25; changed = true; code = 24;
+}
+
+like_mixed : (p x y : ℕ) → p < 256 → Like 124 p (mixed_p p x y)
+like_mixed p x y h =
+    let p1 = set_nz_p p x in
+    let p2 = set_nz_p p1 (bit_and x 2) in
+    let p3 = set_nz_p p2 y in
+    let p4 = set_nz_p p3 (bit_and y 2) in
+    same_c p (set_nz_p p4 (mixed x y)) false
+      (same_nz p p4 (mixed x y)
+        (same_nz p p3 (bit_and y 2)
+          (same_nz p p2 y
+            (same_nz p p1 (bit_and x 2) (same_nz p p x (like_here 124 p h))))))
+
+roll_mix : (env : Env) (pc a b mid x y : ℕ) (r : Regs) (w m : List ℕ)
+    → Mixes env pc a b mid
+    → r.pc ≡ pc + 10
+    → pc + 35 < 65536
+    → (mid ≡ b → ⊥) × (mid < 2048)
+    → calm env.map.irq r.p ≡ true
+    → r.p < 256
+    → length m ≡ 2048
+    → Byte m a x
+    → Byte m b y
+    → Went env r m w (mixes r pc mid x y) (set m mid (bit_and x 2)) w 0
+unfolding loaded stored implied
+roll_mix env pc a b mid x y r w m
+    (b10, b11, b12, b13, b14, b15, b16, b17, b18, b19, b20, b21, b22, b23, b24, b25)
+    hr hpc (hmb, hmid) hc hp hl hx hy =
+    let t = r.t in
+    let irq = env.map.irq in
+    let i = bit_and x 2 in
+    let j = bit_and y 2 in
+    let hi : i < 256 = omega (bit_and-le_left x 2, hx.0) in
+    let hj : j < 256 = omega (bit_and-le_left y 2, hy.0) in
+    let v = bit_xor j i in
+    let p1 = set_nz_p r.p x in
+    let p2 = set_nz_p p1 i in
+    let p3 = set_nz_p p2 y in
+    let p4 = set_nz_p p3 j in
+    let p5 = set_nz_p p4 v in
+    let l1 : Like 124 r.p p1 = same_nz r.p r.p x (like_here 124 r.p hp) in
+    let l2 : Like 124 r.p p2 = same_nz r.p p1 i l1 in
+    let l3 : Like 124 r.p p3 = same_nz r.p p2 y l2 in
+    let l4 : Like 124 r.p p4 = same_nz r.p p3 j l3 in
+    let l5 : Like 124 r.p p5 = same_nz r.p p4 v l4 in
+    let k1 : calm irq p1 ≡ true = same_calm irq r.p p1 hp l1 hc in
+    let k2 : calm irq p2 ≡ true = same_calm irq r.p p2 hp l2 hc in
+    let k3 : calm irq p3 ≡ true = same_calm irq r.p p3 hp l3 hc in
+    let k4 : calm irq p4 ≡ true = same_calm irq r.p p4 hp l4 hc in
+    let k5 : calm irq p5 ≡ true = same_calm irq r.p p5 hp l5 hc in
+    let m1 = set m mid i in
+    let hm1 : Byte m1 mid i = (hi, at_set_same m mid i (omega (hmid, hl))) in
+    let hy1 : Byte m1 b y = (hy.0, at_set_other m mid b i (λ e. hmb (sym e)) ∙ hy.1) in
+    let r1 : Regs = record r {
+      a = x; p = p1; addr_lo = a; pc = pc + 12; t = t + 3; last = a; code = 165;
+    } in
+    let r2 : Regs = record r1 {
+      a = i; p = p2; pc = pc + 14; t = t + 5; last = pc + 13; code = 41;
+    } in
+    let r3 : Regs = record r2 {
+      addr_lo = mid % 256; addr_hi = mid / 256; pc = pc + 17; t = t + 9; last = mid + 65536;
+      changed = true; code = 141;
+    } in
+    let r4 : Regs = record r3 {
+      a = y; p = p3; addr_lo = b; pc = pc + 19; t = t + 12; last = b; code = 165;
+    } in
+    let r5 : Regs = record r4 {
+      a = j; p = p4; pc = pc + 21; t = t + 14; last = pc + 20; code = 41;
+    } in
+    let r6 : Regs = record r5 {
+      a = v; p = p5; addr_lo = mid % 256; addr_hi = mid / 256; pc = pc + 24; t = t + 18; last = mid;
+      code = 77;
+    } in
+    let r7 = mixes r pc mid x y in
+    let h1 : Went env r m w r1 m w 0 =
+      load_low env 165 10 pc t 10 0 a x r m w lda_zp hc (hr, omega, omega hpc) b10 b11 hx in
+    let h2 : Went env r1 m w r2 m w 0 =
+      load_imm env 41 2 pc t 12 3 2 r1 m w and_imm k1 (refl, refl, omega hpc) b12 b13 in
+    let h3 : Went env r2 m w r3 m1 w 0 =
+      store_abs env 141 33 pc t 14 5 mid i r2 m w sta_abs k2 (refl, refl, omega hpc) hmid
+        b14 b15 b16 refl hi in
+    let h4 : Went env r3 m1 w r4 m1 w 0 =
+      load_low env 165 10 pc t 17 9 b y r3 m1 w lda_zp k2 (refl, refl, omega hpc) b17 b18 hy1 in
+    let h5 : Went env r4 m1 w r5 m1 w 0 =
+      load_imm env 41 2 pc t 19 12 2 r4 m1 w and_imm k3 (refl, refl, omega hpc) b19 b20 in
+    let h6 : Went env r5 m1 w r6 m1 w 0 =
+      load_abs env 77 3 pc t 21 14 mid i r5 m1 w eor_abs k4 (refl, refl, omega hpc) hmid
+        b21 b22 b23 hm1 in
+    let h7 : Went env r6 m1 w r7 m1 w 0 =
+      imply env 24 51 pc t 24 18 240 r6 m1 w clc k5 (refl, refl, omega hpc) b24 b25 in
+    then_went env r r1 r7 w m m m1 h1
+    (then_went env r1 r2 r7 w m m m1 h2
+    (then_went env r2 r3 r7 w m m1 m1 h3
+    (then_went env r3 r4 r7 w m1 m1 m1 h4
+    (then_went env r4 r5 r7 w m1 m1 m1 h5
+    (then_went env r5 r6 r7 w m1 m1 m1 h6 h7)))))
+
+-- ---------------------------------------------------------------------------
+-- Into the carry with it
+-- ---------------------------------------------------------------------------
+
+abbrev without : Regs → ℕ → Regs
+without r pc = record r {
+  pc = pc + 28; «data» = 1; addr_hi = (pc + 28) / 256; t = r.t + 3; last = pc + 27; code = 240;
+}
+
+roll_without : (env : Env) (pc a b : ℕ) (r : Regs) (w m : List ℕ)
+    → Shifts env pc a b
+    → r.pc ≡ pc + 25
+    → pc + 35 < 65536
+    → (pc + 28) / 256 ≡ (pc + 27) / 256
+    → calm env.map.irq r.p ≡ true
+    → flag_z r.p ≡ true
+    → Went env r m w (without r pc) m w 0
+roll_without env pc a b r w m h hr hpc hn hc hz =
+    branch_near env 240 69 pc r.t 25 0 1 56 r m w beq hc (hr, omega, omega hpc) h.0 h.1 h.2 hz
+        (omega, refl, omega hpc) hn
+
+abbrev with_bit : Regs → ℕ → Regs
+with_bit r pc = record r {
+  p = with_flag r.p 1 true; pc = pc + 28; t = r.t + 4; last = pc + 28; code = 56;
+}
+
+roll_with : (env : Env) (pc a b : ℕ) (r : Regs) (w m : List ℕ)
+    → Shifts env pc a b
+    → r.pc ≡ pc + 25
+    → pc + 35 < 65536
+    → calm env.map.irq r.p ≡ true
+    → flag_z r.p ≡ false
+    → Went env r m w (with_bit r pc) m w 0
+unfolding implied
+roll_with env pc a b r w m h hr hpc hc hz =
+    let r1 : Regs = record r { pc = pc + 27; t = r.t + 2; last = pc + 26; code = 240 } in
+    let h1 : Went env r m w r1 m w 0 =
+      branch_stays env 240 69 pc r.t 25 0 1 r m w beq hc (hr, omega, omega hpc) h.0 h.1 hz in
+    let h2 : Went env r1 m w (with_bit r pc) m w 0 =
+      imply env 56 55 pc r.t 27 2 102 r1 m w sec hc (refl, refl, omega hpc) h.2 h.3 in
+    then_went env r r1 (with_bit r pc) w m m m h1 h2
+
+-- ---------------------------------------------------------------------------
+-- The shift, and back
+-- ---------------------------------------------------------------------------
+
+abbrev shifted : Regs → ℕ → ℕ → ℕ → Bool → Regs
+shifted r pc x y c = record r {
+  p = ror_p (ror_p r.p x c) y (ror_carry x); «data» = ror_value y (ror_carry x);
+  addr_lo = pc % 256; pc = pc; t = r.t + 13; last = pc + 34; changed = true; code = 76;
+}
+
+roll_shift : (env : Env) (pc a b x y : ℕ) (c : Bool) (r : Regs) (w m : List ℕ)
+    → Shifts env pc a b
+    → r.pc ≡ pc + 28
+    → pc + 35 < 65536
+    → (a ≡ b → ⊥)
+    → calm env.map.irq r.p ≡ true
+    → r.p < 256
+    → flag_c r.p ≡ c
+    → Byte m a x
+    → Byte m b y
+    → Went env r m w (shifted r pc x y c)
+        (set (set m a (ror_value x c)) b (ror_value y (ror_carry x))) w 0
+unfolding modified
+roll_shift env pc a b x y c r w m (_, _, _, b28, b29, b30, b31, b32, b33, b34)
+    hr hpc hab hc hp hf hx hy =
+    let t = r.t in
+    let irq = env.map.irq in
+    let d = ror_carry x in
+    let x1 = ror_value x c in
+    let y1 = ror_value y d in
+    let p1 = ror_p r.p x c in
+    let p2 = ror_p p1 y d in
+    let l1 : Like 124 r.p p1 = like_ror r.p r.p x c (like_here 124 r.p hp) in
+    let l2 : Like 124 r.p p2 = like_ror r.p p1 y d l1 in
+    let k1 : calm irq p1 ≡ true = same_calm irq r.p p1 hp l1 hc in
+    let k2 : calm irq p2 ≡ true = same_calm irq r.p p2 hp l2 hc in
+    let m1 = set m a x1 in
+    let m2 = set m1 b y1 in
+    let hy1 : Byte m1 b y = (hy.0, at_set_other m a b x1 (λ e. hab (sym e)) ∙ hy.1) in
+    let r1 : Bool → Regs = λ s. record r {
+      p = ror_p r.p x s; «data» = ror_value x s; addr_lo = a; pc = pc + 30; t = t + 5;
+      last = a + 65536; changed = true; code = 102;
+    } in
+    let r2 : Bool → Regs = λ s. record (r1 c) {
+      p = ror_p p1 y s; «data» = ror_value y s; addr_lo = b; pc = pc + 32; t = t + 10;
+      last = b + 65536; code = 102;
+    } in
+    let r3 = shifted r pc x y c in
+    let h1 : Went env r m w (r1 c) m1 w 0 =
+      subst (λ s. Went env r m w (r1 s) (set m a (ror_value x s)) w 0) hf
+        (modify_low env 102 24 pc t 28 0 a x (ror_value x (flag_c r.p)) r m w ror_zp hc
+          (hr, omega, omega hpc) b28 b29 hx refl (ror_small x (flag_c r.p) hx.0)) in
+    let h2 : Went env (r1 c) m1 w (r2 d) m2 w 0 =
+      subst (λ s. Went env (r1 c) m1 w (r2 s) (set m1 b (ror_value y s)) w 0) (flag_c_ror_p r.p x c)
+        (modify_low env 102 24 pc t 30 5 b y (ror_value y (flag_c p1)) (r1 c) m1 w ror_zp k1
+          (refl, refl, omega hpc) b30 b31 hy1 refl (ror_small y (flag_c p1) hy.0)) in
+    let h3 : Went env (r2 d) m2 w r3 m2 w 0 =
+      jump_back env 76 71 pc t 32 10 (r2 d) m2 w jmp_abs k2 (refl, refl, omega hpc) b32 b33 b34 in
+    then_went env r (r1 c) r3 w m m1 m2 h1 (then_went env (r1 c) (r2 d) r3 w m1 m2 m2 h2 h3)
+
+-- ---------------------------------------------------------------------------
+-- A round
+-- ---------------------------------------------------------------------------
+
+-- The registers that a round leaves, still as the instructions have them.
+abbrev raw : Regs → ℕ → ℕ → ℕ → ℕ → ℕ → Regs
+raw r a p d h t = record r {
+  a = a; p = p; «data» = d; addr_lo = r.pc % 256; addr_hi = h; code = 76; t = t; last = r.pc + 34;
+  changed = true;
+}
+
+as_raw : (env : Env) (r : Regs) (w m n n1 : List ℕ) (a a1 p p1 d d1 h h1 t t1 : ℕ)
+    → a ≡ a1 → p ≡ p1 → d ≡ d1 → h ≡ h1 → t ≡ t1 → n ≡ n1
+    → Went env r m w (raw r a p d h t) n w 0
+    → Went env r m w (raw r a1 p1 d1 h1 t1) n1 w 0
+as_raw env r w m n n1 a a1 p p1 d d1 h h1 t t1 ea ep ed eh et en g =
+    subst (λ x. Went env r m w (raw r x p1 d1 h1 t1) n1 w 0) ea
+    (subst (λ x. Went env r m w (raw r a x d1 h1 t1) n1 w 0) ep
+    (subst (λ x. Went env r m w (raw r a p x h1 t1) n1 w 0) ed
+    (subst (λ x. Went env r m w (raw r a p d x t1) n1 w 0) eh
+    (subst (λ x. Went env r m w (raw r a p d h x) n1 w 0) et
+    (subst (λ x. Went env r m w (raw r a p d h t) x w 0) en g)))))
+
+-- What the last part leaves, as `rolled` says it: `q` are the flags that it
+-- began with.
+roll_ends : (env : Env) (a b mid x y bit q h t : ℕ) (c : Bool) (r : Regs) (w m n : List ℕ)
+    → r.p < 256
+    → Like 124 r.p q
+    → mixed x y ≡ (x / 2 + bit * 128) / 128 * 2
+    → ror_value x c ≡ x / 2 + bit * 128
+    → h ≡ cond (ltb (x / 2 + bit * 128) 128) ((r.pc + 28) / 256) (mid / 256)
+    → t ≡ r.t + (45 + bit)
+    → Went env r m w
+        (raw r (mixed x y) (ror_p (ror_p q x c) y (ror_carry x)) (ror_value y (ror_carry x)) h t)
+        (set (set n a (ror_value x c)) b (ror_value y (ror_carry x))) w 0
+    → Went env r m w
+        (rolled r mid (x / 2 + bit * 128) (y / 2 + x % 2 * 128) (y % 2) (r.t + (45 + bit)))
+        (set (set n a (x / 2 + bit * 128)) b (y / 2 + x % 2 * 128)) w 0
+roll_ends env a b mid x y bit q h t c r w m n hp hq ea ex eh et g =
+    let x2 = x / 2 + bit * 128 in
+    let y2 = y / 2 + x % 2 * 128 in
+    let y1 = ror_value y (ror_carry x) in
+    let ey : y1 ≡ y2 = ap (λ i. y / 2 + i * 128) (carry_digit x) in
+    let ep : ror_p (ror_p q x c) y (ror_carry x)
+             ≡ set_nz_p (with_flag r.p 1 (eqb (y % 2) 1)) y2 =
+      shift_over r.p (ror_p q x c) y1 (ror_carry y) hp (like_ror r.p q x c hq)
+      ∙ ap (set_nz_p (with_flag r.p 1 (ror_carry y))) ey in
+    let en : set (set n a (ror_value x c)) b y1 ≡ set (set n a x2) b y2 =
+      ap (λ i. set (set n a i) b y1) ex ∙ ap (set (set n a x2) b) ey in
+    as_raw env r w m (set (set n a (ror_value x c)) b y1) (set (set n a x2) b y2)
+        (mixed x y) (x2 / 128 * 2) (ror_p (ror_p q x c) y (ror_carry x))
+        (set_nz_p (with_flag r.p 1 (eqb (y % 2) 1)) y2) y1 y2 h
+        (cond (ltb x2 128) ((r.pc + 28) / 256) (mid / 256)) t (r.t + (45 + bit))
+        ea ep ey eh et en g
+
+pub roll_round : (env : Env) (at a b mid x y bit : ℕ) (r : Regs) (w m : List ℕ)
+    → Lies env r.pc at
+    → ((i v : ℕ) → get_elem? env.prg i ≡ some v → v < 256)
+    → (a < 256) × (b < 256)
+    → Rolls env.prg at r.pc a b mid
+    → Apart r.pc a b mid
+    → calm env.map.irq r.p ≡ true
+    → r.p < 256
+    → length m ≡ 2048
+    → Byte m a x
+    → Byte m b y
+    → (bit_or x y ≡ 0 → ⊥)
+    → bit ≡ (x / 2 + y / 2) % 2
+    → Went env r m w
+        (rolled r mid (x / 2 + bit * 128) (y / 2 + x % 2 * 128) (y % 2) (r.t + (45 + bit)))
+        (rolled_ram m a b mid (x / 2 + bit * 128) (y / 2 + x % 2 * 128) (bit_and x 2)) w 0
+roll_round env at a b mid x y bit r w m hl hi (ha, hb) hr (hab, hma, hmb, hmid, n1, n2)
+    hc hp hlen hx hy hne hbit =
+    let pc = r.pc in
+    let irq = env.map.irq in
+    let hpc : pc + 35 < 65536 = omega (hl.1, hl.2) in
+    let start = starting env pc at a b mid hl hi (ha, hb) hr in
+    let mix = mixing env pc at a b mid hl (ha, hb, hmid) hr in
+    let shift = shifting env pc at a b mid hl (ha, hb, hmid) hr in
+    let k = bit_and x 2 in
+    let m1 = set m mid k in
+    let x2 = x / 2 + bit * 128 in
+    let hx1 : Byte m1 a x = (hx.0, at_set_other m mid a k (λ e. hma (sym e)) ∙ hx.1) in
+    let hy1 : Byte m1 b y = (hy.0, at_set_other m mid b k (λ e. hmb (sym e)) ∙ hy.1) in
+    let r1 = started r b x y in
+    let l1 : Like 124 r.p r1.p = like_started r.p x (bit_or x y) hp in
+    let k1 : calm irq r1.p ≡ true = same_calm irq r.p r1.p hp l1 hc in
+    let r2 = mixes r1 pc mid x y in
+    let l2 : Like 124 r.p r2.p =
+      like_then 124 r.p r1.p r2.p l1 (like_mixed r1.p x y l1.0) in
+    let k2 : calm irq r2.p ≡ true = same_calm irq r.p r2.p hp l2 hc in
+    let g1 : Went env r m w r1 m w 0 =
+      roll_start env a b x y start.0 r w m start.1 hpc n1 hc hp hx hy hne in
+    let g2 : Went env r1 m w r2 m1 w 0 =
+      roll_mix env pc a b mid x y r1 w m mix refl hpc (hmb, hmid) k1 l1.0 hlen hx hy in
+    let g : Went env r m w r2 m1 w 0 = then_went env r r1 r2 w m m m1 g1 g2 in
+    let ev : mixed x y ≡ bit * 2 = mixed_is x y hx.0 hy.0 ∙ ap (λ i. i * 2) (sym hbit) in
+    let before = set_nz_p
+      (set_nz_p (set_nz_p (set_nz_p (set_nz_p r1.p x) (bit_and x 2)) y) (bit_and y 2))
+      (mixed x y) in
+    let zero_is : flag_z r2.p ≡ is_zero (mixed x y) =
+      zero_stays before false
+      ∙ zero_set (set_nz_p (set_nz_p (set_nz_p (set_nz_p r1.p x) (bit_and x 2)) y) (bit_and y 2))
+          (mixed x y) in
+    split_on (eqb bit 0)
+        (λ e.
+          let e0 : bit ≡ 0 = (eqb-eq-true_iff bit 0).0 e in
+          let hz : flag_z r2.p ≡ true =
+            zero_is ∙ ap is_zero (ev ∙ ap (λ i. i * 2) e0) in
+          let r3 = without r2 pc in
+          let g3 : Went env r2 m1 w r3 m1 w 0 =
+            roll_without env pc a b r2 w m1 shift refl hpc n2 k2 hz in
+          let hf : flag_c r3.p ≡ false = carry_set before false in
+          let r4 = shifted r3 pc x y false in
+          let m4 = set (set m1 a (ror_value x false)) b (ror_value y (ror_carry x)) in
+          let g4 : Went env r3 m1 w r4 m4 w 0 =
+            roll_shift env pc a b x y false r3 w m1 shift refl hpc hab k2 l2.0 hf hx1 hy1 in
+          let ea : bit * 2 ≡ x2 / 128 * 2 = omega (e0, hx.0) in
+          let ex : ror_value x false ≡ x2 = omega e0 in
+          let small : x2 < 128 = omega (e0, hx.0) in
+          let eh : (pc + 28) / 256 ≡ cond (ltb x2 128) ((pc + 28) / 256) (mid / 256) =
+            ap (λ s. cond s ((pc + 28) / 256) (mid / 256)) (sym (below x2 128 small)) in
+          let et : r.t + 9 + 20 + 3 + 13 ≡ r.t + (45 + bit) = omega e0 in
+          roll_ends env a b mid x y bit r2.p ((pc + 28) / 256) (r.t + 9 + 20 + 3 + 13) false r w m m1
+              hp l2 (ev ∙ ea) ex eh et
+              (then_went env r r2 r4 w m m1 m4 g (then_went env r2 r3 r4 w m1 m1 m4 g3 g4)))
+        (λ e.
+          let on : 0 < bit = grind_qf only e in
+          let e1 : bit ≡ 1 = omega (on, hbit) in
+          let hz : flag_z r2.p ≡ false =
+            zero_is ∙ ap is_zero (ev ∙ ap (λ i. i * 2) e1) in
+          let r3 = with_bit r2 pc in
+          let g3 : Went env r2 m1 w r3 m1 w 0 =
+            roll_with env pc a b r2 w m1 shift refl hpc k2 hz in
+          let l3 : Like 124 r.p r3.p = same_c r.p r2.p true l2 in
+          let k3 : calm irq r3.p ≡ true = same_calm irq r.p r3.p hp l3 hc in
+          let hf : flag_c r3.p ≡ true = carry_set r2.p true in
+          let r4 = shifted r3 pc x y true in
+          let m4 = set (set m1 a (ror_value x true)) b (ror_value y (ror_carry x)) in
+          let g4 : Went env r3 m1 w r4 m4 w 0 =
+            roll_shift env pc a b x y true r3 w m1 shift refl hpc hab k3 l3.0 hf hx1 hy1 in
+          let ea : bit * 2 ≡ x2 / 128 * 2 = omega (e1, hx.0) in
+          let ex : ror_value x true ≡ x2 = omega e1 in
+          let large : 128 ≤ x2 = omega e1 in
+          let eh : mid / 256 ≡ cond (ltb x2 128) ((pc + 28) / 256) (mid / 256) =
+            ap (λ s. cond s ((pc + 28) / 256) (mid / 256)) (sym (above x2 128 large)) in
+          let et : r.t + 9 + 20 + 4 + 13 ≡ r.t + (45 + bit) = omega e1 in
+          roll_ends env a b mid x y bit r3.p (mid / 256) (r.t + 9 + 20 + 4 + 13) true r w m m1
+              hp l3 (ev ∙ ea) ex eh et
+              (then_went env r r2 r4 w m m1 m4 g (then_went env r2 r3 r4 w m1 m1 m4 g3 g4)))

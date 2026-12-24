@@ -1,0 +1,356 @@
+-- A whole line of the picture as one step, for a cartridge whose answers the PPU's own fetches don't
+-- change (`PlainPicture`) and fewer than eight sprites on the next line. Every byte is read from the
+-- cartridge as it stands at dot 1, and the pixels, the sprites and the registers have closed forms in
+-- them (`whole_line`). The state after it is again one from which a line can be taken (`next_line`), and
+-- so is the one after the pre-render line (`plain_rest_of_frame`, `frame_ready`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use nt_addr, pt_addr
+from Rattle.ppu.specs.Choice use cond_holds
+from Rattle.ppu.specs.Columns use fetched, line_window, nt_addr_small, take_columns, tile_window
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add
+from Rattle.ppu.specs.Ends use
+    asked_at, awaits_restart, first_dot, rest_of_frame, rest_of_line, rest_of_short_frame, restart_shots,
+    restarted, take_names
+from Rattle.ppu.specs.Evaluation use Found, evaluated, found_on, line_of_few, look_at, look_at_all, on_line
+from Rattle.ppu.specs.Lines use peeked
+from Rattle.ppu.specs.Loads use last_pixels, last_pixels_closed, take_sprite, take_sprites
+from Rattle.ppu.specs.Many use settled
+from Rattle.ppu.specs.Pipeline use painted, pair_length
+from Rattle.ppu.specs.Plain use
+    OnBus, PlainPicture, on_bus_columns, on_bus_sprites, plain_columns, plain_fetch, plain_load,
+    plain_paint, plain_sprites, plain_take, plain_window, sprite_read
+from Rattle.ppu.specs.Sprites use spr_show_secondary
+from Rattle.ppu.specs.Timing use finish_frame_ppu, finish_frame_video
+from Rattle.ppu.specs.Units use Window, chip, chip_settled, paint_dots, raise, reloaded_v
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, List, bit_and, false, refl, true
+from native.Bits use bit_and-le_right
+from native.List use length, length-replicate, length-set, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Dots 257 to 340 ----
+
+-- What they fetch: the chip after the sprites and after the next line's first two columns, and the two
+-- names that no tile uses.
+abbrev pub Loaded : Type 0
+Loaded = Ppu × Ppu × ℕ × ℕ
+
+-- The loads on the pre-render line (`pre`) or another, and the cartridge after the first name and the
+-- second.
+abbrev loads-by : Bool → Ppu → Cart → (Loaded × Cart × Cart)
+loads-by pre p d =
+  let s = take_sprites pre 8 0 p d in
+  let a = take_columns 2 40 s.0 s.1 in
+  let r1 = fetched (nt_addr a.0.v) s.0.ciram a.1 in
+  let r2 = fetched (nt_addr a.0.v) s.0.ciram r1.1 in
+  ((s.0, a.0, r1.0, r2.0), r1.1, r2.1)
+
+-- The same with the bytes that `c` answers with when it is asked at once.
+abbrev pub loads_at : Bool → Ppu → Cart → Loaded
+loads_at pre p c =
+  let s = plain_sprites pre 8 0 p c in
+  let a = plain_columns 2 40 s c in
+  let name = cart_ppu_read_val c (nt_addr a.v) s.ciram in
+  (s, a, name, name)
+
+loads-plain :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (pre : Bool) (p : Ppu) (c d : Cart) → here c → here d →
+  let r = loads-by pre p d in
+  (r.0 ≡ loads_at pre p c) × here r.1 × here r.2
+loads-plain here plain pre p c d hc hd =
+  let s = take_sprites pre 8 0 p d in
+  let sprites = plain_load OnBus here plain pre 8 0 p c d hc hd (on_bus_sprites pre 8 0 p c) in
+  let a = take_columns 2 40 s.0 s.1 in
+  let columns = plain_take OnBus here plain 2 40 s.0 c s.1 hc sprites.1 (on_bus_columns 2 40 s.0 c) in
+  let both : a.0 ≡ plain_columns 2 40 (plain_sprites pre 8 0 p c) c =
+    columns.0 ∙ ap (λ x. plain_columns 2 40 x c) sprites.0 in
+  let at = nt_addr a.0.v in
+  let ciram = s.0.ciram in
+  let one = plain_fetch OnBus here plain at ciram c a.1 (nt_addr_small a.0.v) hc columns.1 in
+  let r1 = fetched at ciram a.1 in
+  let two = plain_fetch OnBus here plain at ciram c r1.1 (nt_addr_small a.0.v) hc one.1 in
+  let whole : (Ppu × Ppu) → Loaded = λ x.
+    let name = cart_ppu_read_val c (nt_addr x.1.v) x.0.ciram in
+    (x.0, x.1, name, name) in
+  ((λ i. (s.0, a.0, one.0 i, two.0 i)) ∙ (λ i. whole (sprites.0 i, both i)), one.1, two.1)
+
+-- The state at dot 0 of the line after `line`, when these have been fetched.
+abbrev pub line_done : ℕ → Loaded → Ppu
+line_done line x =
+  let q = chip x.0 337 (peeked x.0) x.1 x.0 in
+  chip (record q { scanline = line + 1 }) 0 (restarted (peeked q)) (take_names q (x.2, x.3)) (restart_shots q)
+
+-- The state at dot 0 of the next frame, and the same when this one was a dot shorter.
+abbrev pub frame_done : Loaded → Ppu
+frame_done x =
+  let q = chip x.0 337 (peeked x.0) x.1 x.0 in
+  finish_frame_ppu (chip q 340 (restarted (peeked q)) (take_names q (x.2, x.3)) (restart_shots q))
+
+abbrev pub frame_cut : Loaded → Ppu
+frame_cut x =
+  let q = chip x.0 337 (peeked x.0) x.1 x.0 in
+  finish_frame_ppu (chip q 339 (awaits_restart (peeked q)) (take_names q (x.2, x.2)) q)
+
+-- `rest_of_line` with the bytes that `c` answers with.
+unfoldable pub plain_rest : Ppu → Cart → Video → (Ppu × Video)
+plain_rest p c vid =
+  let w = last_pixels p vid in
+  (line_done p.scanline (loads_at false w.0 c), w.1)
+
+pub plain_rest_of_line :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d →
+  let r = rest_of_line p d vid in
+  let q = plain_rest p c vid in
+  (r.0 ≡ q.0) × here r.1 × (r.2 ≡ q.1)
+unfolding rest_of_line plain_rest
+plain_rest_of_line here plain p c d vid hc hd =
+  let r = loads-plain here plain false (last_pixels p vid).0 c d hc hd in
+  (ap (line_done p.scanline) r.0, r.2, refl)
+
+-- `rest_of_frame` and `rest_of_short_frame` with them.
+pub plain_rest_of_frame :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d →
+  let r = rest_of_frame p d vid in
+  (r.0 ≡ frame_done (loads_at true p c)) × here r.1 × (r.2 ≡ finish_frame_video vid)
+unfolding rest_of_frame
+plain_rest_of_frame here plain p c d vid hc hd =
+  let r = loads-plain here plain true p c d hc hd in
+  (ap frame_done r.0, r.2, refl)
+
+pub plain_rest_of_short_frame :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d →
+  let r = rest_of_short_frame p d vid in
+  (r.0 ≡ frame_cut (loads_at true p c)) × here r.1 × (r.2 ≡ finish_frame_video vid)
+unfolding rest_of_short_frame
+plain_rest_of_short_frame here plain p c d vid hc hd =
+  let x = loads-by true p d in
+  let r = loads-plain here plain true p c d hc hd in
+  let at = nt_addr x.0.1.v in
+  (ap frame_cut r.0, plain.0 x.1 at (nt_addr_small x.0.1.v) r.1, refl)
+
+-- ---- A line ----
+
+-- Dots 1 to 340 of a line of the picture, with the bytes that `c` answers with when it is asked at once.
+unfoldable pub drawn_line : Ppu → Cart → Video → (Ppu × Video)
+drawn_line p c vid =
+  let w = painted (plain_window p c) 256 1 p vid in
+  plain_rest (chip p 257 (evaluated p) (plain_columns 32 0 p c) w.0) c w.1
+
+-- What a line needs of the state besides its place, and leaves for the next: no register write or
+-- access is under way, the sprites' counters run, and both OAM addresses are at their start.
+abbrev pub Ready : Ppu → Type 0
+Ready p =
+  (settled p ≡ true) × (p.rendering_active ≡ true) × (p.spr.counting_reset_pending ≡ false)
+  × (p.oam_addr ≡ 0) × (p.spr.oam2_addr ≡ 0) × (p.spr.oam2_overflow ≡ false)
+  × (length p.spr.secondary_oam ≡ 32) × (length p.pixel.out ≡ 2)
+
+-- https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub whole_line :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c : Cart) (vid : Video) → here c →
+  Ready p → p.scanline < 240 → p.dot ≡ 1 → (found_on p).0 ≤ 7 →
+  let r = iter_dot 340 p c vid in
+  let q = drawn_line p c vid in
+  (r.0 ≡ q.0) × here r.1 × (r.2 ≡ q.1)
+unfolding drawn_line
+whole_line here plain p c vid hc ready hl hd few =
+  let asked = on_bus_columns 32 0 p c in
+  let r = take_columns 32 0 p c in
+  let w = paint_dots (line_window p c) 256 1 p vid in
+  let columns = plain_take OnBus here plain 32 0 p c c hc hc asked in
+  let paints = plain_paint OnBus here plain p c vid hc asked ready.7 in
+  let x = chip p 257 (evaluated p) r.0 w.0 in
+  let all : iter_dot 340 p c vid ≡ rest_of_line x r.1 w.1 =
+    line_of_few p c vid ready.0 ready.1 hl hd ready.2 ready.3 ready.4 ready.5 ready.6 few in
+  let rest = plain_rest_of_line here plain x c r.1 w.1 hc columns.1 in
+  let same : plain_rest x c w.1 ≡ drawn_line p c vid =
+    λ i. plain_rest (chip p 257 (evaluated p) (columns.0 i) (paints i).0) c (paints i).1 in
+  ((λ i. (all i).0) ∙ rest.0 ∙ (λ i. (same i).0),
+   subst here (λ i. (sym all i).1) rest.1,
+   (λ i. (all i).2) ∙ rest.2 ∙ (λ i. (same i).1))
+
+-- ---- What it leaves ----
+
+found-length : (k n : ℕ) (p : Ppu) (found : Found) → length (look_at_all k n p found).1 ≡ length found.1
+unfolding look_at_all
+found-length zero _ _ _ = refl
+found-length (suc k) n p found =
+  let put : (l : List ℕ) (i v : ℕ) → length l ≡ length found.1 → length (set l i v) ≡ length found.1 =
+    λ l i v h. length-set l i v ∙ h in
+  let one : length (look_at p n found).1 ≡ length found.1 =
+    cond_holds (λ (x : Found). length x.1 ≡ length found.1) (on_line p n) _ _
+      (put _ _ _ (put _ _ _ (put _ _ _ (put _ _ _ refl)))) (put _ _ _ refl) in
+  found-length k (n + 1) p (look_at p n found) ∙ one
+
+loads-keep :
+  (pre : Bool) (n i : ℕ) (p : Ppu) (c : Cart) →
+  let q = plain_sprites pre n i p c in
+  (q.spr.secondary_oam ≡ p.spr.secondary_oam) × (q.pixel.out ≡ p.pixel.out)
+    × (p.oam_addr ≡ 0 → q.oam_addr ≡ 0)
+unfolding plain_sprites
+loads-keep _ zero _ _ _ = (refl, refl, λ h. h)
+loads-keep pre (suc n) i p c =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  let q = take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i (sprite_read v1 p i c) in
+  let k = loads-keep pre n (i + 1) q c in
+  (k.0, k.1, λ _. k.2 refl)
+
+-- The sprites' fetches hold OAMADDR at 0.
+-- https://www.nesdev.org/wiki/PPU_registers#OAMADDR_-_Sprite_RAM_address_($2003_write)
+loads-end : (pre : Bool) (n i : ℕ) (p : Ppu) (c : Cart) → (plain_sprites pre (suc n) i p c).oam_addr ≡ 0
+unfolding plain_sprites
+loads-end pre n i p c =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  (loads-keep pre n (i + 1) (take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i (sprite_read v1 p i c)) c).2 refl
+
+line-ready :
+  (line : ℕ) (x : Loaded) →
+  x.0.oam_addr ≡ 0 → length x.0.spr.secondary_oam ≡ 32 → length x.0.pixel.out ≡ 2 → Ready (line_done line x)
+line-ready line x h1 h2 h3 =
+  let q = chip x.0 337 (peeked x.0) x.1 x.0 in
+  let n : ℕ × ℕ = (x.2, x.3) in
+  (chip_settled (record q { scanline = line + 1 }) 0 (restarted (peeked q)) (take_names q n) (restart_shots q),
+   refl, refl, h1, refl, refl, h2, h3)
+
+frame-ready :
+  (x : Loaded) →
+  x.0.oam_addr ≡ 0 → length x.0.spr.secondary_oam ≡ 32 → length x.0.pixel.out ≡ 2 → Ready (frame_done x)
+frame-ready x h1 h2 h3 =
+  let q = chip x.0 337 (peeked x.0) x.1 x.0 in
+  let n : ℕ × ℕ = (x.2, x.3) in
+  (chip_settled q 340 (restarted (peeked q)) (take_names q n) (restart_shots q),
+   refl, refl, h1, refl, refl, h2, h3)
+
+pub line_ready :
+  (p : Ppu) (c : Cart) (vid : Video) → length p.pixel.out ≡ 2 →
+  let q = (drawn_line p c vid).0 in
+  Ready q × (q.scanline ≡ p.scanline + 1) × (q.dot ≡ 0)
+unfolding drawn_line plain_rest
+line_ready p c vid h =
+  let w = painted (plain_window p c) 256 1 p vid in
+  let x = chip p 257 (evaluated p) (plain_columns 32 0 p c) w.0 in
+  let y = last_pixels x w.1 in
+  let k = loads-keep false 8 0 y.0 c in
+  let two : length x.pixel.out ≡ 2 = pair_length p.pixel.out _ _ ∙ h in
+  let left : length y.0.pixel.out ≡ 2 =
+    ap (λ (r : Ppu × Video). length r.0.pixel.out) (last_pixels_closed x w.1 two)
+    ∙ pair_length x.pixel.out 0 0 ∙ two in
+  let found : length (found_on p).1 ≡ 32 =
+    found-length 64 0 p (0, replicate 32 255) ∙ length-replicate 32 255 in
+  (line-ready p.scanline (loads_at false y.0 c) (loads-end false 7 0 y.0 c) (ap length k.0 ∙ found)
+     (ap length k.1 ∙ left),
+   refl, refl)
+
+-- After the pre-render line the picture's first line is as ready, and dot 0 of it is next.
+pub frame_ready :
+  (p : Ppu) (c : Cart) → length p.spr.secondary_oam ≡ 32 → length p.pixel.out ≡ 2 →
+  let q = frame_done (loads_at true p c) in
+  Ready q × (q.scanline ≡ 0) × (q.dot ≡ 0)
+frame_ready p c h1 h2 =
+  let k = loads-keep true 8 0 p c in
+  (frame-ready (loads_at true p c) (loads-end true 7 0 p c) (ap length k.0 ∙ h1)
+     (ap length k.1 ∙ h2),
+   refl, refl)
+
+-- ---- From one line to the next ----
+
+-- The same line and dot 0 of the next one, which shows one more address.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
+unfoldable pub drawn_next : Ppu → Cart → Video → (Ppu × Video)
+drawn_next p c vid =
+  let r = drawn_line p c vid in
+  let a = bit_and (pt_addr r.0) 16383 in
+  (chip r.0 1 (spr_show_secondary (raise r.0)) (asked_at a r.0) r.0, r.1)
+
+first-ready :
+  (p : Ppu) (a : ℕ) → Ready p → Ready (chip p 1 (spr_show_secondary (raise p)) (asked_at a p) p)
+first-ready p a h =
+  (chip_settled p 1 (spr_show_secondary (raise p)) (asked_at a p) p, refl, h.2, h.3, h.4, h.5, h.6, h.7)
+
+-- What `line_ready` says of dot 0, said of dot 1.
+pub next_ready :
+  (p : Ppu) (c : Cart) (vid : Video) → length p.pixel.out ≡ 2 →
+  let q = (drawn_next p c vid).0 in
+  Ready q × (q.scanline ≡ p.scanline + 1) × (q.dot ≡ 1)
+unfolding drawn_next
+next_ready p c vid h =
+  let q = (drawn_line p c vid).0 in
+  let left = line_ready p c vid h in
+  (first-ready q (bit_and (pt_addr q) 16383) left.0, left.1, refl)
+
+-- From dot 1 of a line to dot 1 of the next.
+pub next_line :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c : Cart) (vid : Video) → here c →
+  Ready p → p.scanline < 239 → p.dot ≡ 1 → (found_on p).0 ≤ 7 →
+  let r = iter_dot 341 p c vid in
+  let q = drawn_next p c vid in
+  (r.0 ≡ q.0) × here r.1 × (r.2 ≡ q.1) × (q.0.scanline ≡ p.scanline + 1) × (q.0.dot ≡ 1) × Ready q.0
+unfolding drawn_next
+next_line here plain p c vid hc ready hl hd few =
+  let r = iter_dot 340 p c vid in
+  let q = drawn_line p c vid in
+  let line = whole_line here plain p c vid hc ready (omega (hl)) hd few in
+  let left = line_ready p c vid ready.7 in
+  let a = bit_and (pt_addr q.0) 16383 in
+  let on_bus : a < 16384 = omega (bit_and-le_right (pt_addr q.0) 16383) in
+  let low : q.0.scanline < 240 = omega (left.1, hl) in
+  let all :
+    iter_dot 341 p c vid
+      ≡ (chip q.0 1 (spr_show_secondary (raise q.0)) (asked_at a q.0) q.0, cart_ppu_addr r.1 a, q.1) =
+    iter_dot_add 340 1 p c vid
+    ∙ (λ i. iter_dot 1 (line.0 i) r.1 (line.2 i))
+    ∙ first_dot q.0 r.1 q.1 left.0.0 left.0.1 low left.2 left.0.2 in
+  ((λ i. (all i).0), subst here (λ i. (sym all i).1) (plain.0 r.1 a on_bus line.1), (λ i. (all i).2),
+   left.1, refl, first-ready q.0 a left.0)
+
+-- Cartridges that answer alike make the same of a line.
+rest-alike :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d → plain_rest p c vid ≡ plain_rest p d vid
+rest-alike here plain p c d vid hc hd =
+  let a = plain_rest_of_line here plain p c d vid hc hd in
+  let b = plain_rest_of_line here plain p d d vid hd hd in
+  λ i. ((sym a.0 ∙ b.0) i, (sym a.2 ∙ b.2) i)
+
+pub columns_alike :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (n k : ℕ) (p : Ppu) (c d : Cart) → here c → here d → plain_columns n k p c ≡ plain_columns n k p d
+columns_alike here plain n k p c d hc hd =
+  sym (plain_take OnBus here plain n k p c d hc hd (on_bus_columns n k p c)).0
+  ∙ (plain_take OnBus here plain n k p d d hd hd (on_bus_columns n k p d)).0
+
+pub line_alike :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d → drawn_line p c vid ≡ drawn_line p d vid
+unfolding drawn_line
+line_alike here plain p c d vid hc hd =
+  let columns : (n : ℕ) → plain_columns n 0 p c ≡ plain_columns n 0 p d = λ n.
+    columns_alike here plain n 0 p c d hc hd in
+  let w = painted (plain_window p c) 256 1 p vid in
+  rest-alike here plain (chip p 257 (evaluated p) (plain_columns 32 0 p c) w.0) c d w.1 hc hd
+  ∙ (λ i.
+      let windows : ℕ → Window = λ x. tile_window (columns (x / 8) i) (x % 8) in
+      let k = painted windows 256 1 p vid in
+      plain_rest (chip p 257 (evaluated p) (columns 32 i) k.0) d k.1)
+
+pub next_alike :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d → drawn_next p c vid ≡ drawn_next p d vid
+unfolding drawn_next
+next_alike here plain p c d vid hc hd =
+  ap
+    (λ (r : Ppu × Video).
+      let a = bit_and (pt_addr r.0) 16383 in
+      (chip r.0 1 (spr_show_secondary (raise r.0)) (asked_at a r.0) r.0, r.1))
+    (line_alike here plain p c d vid hc hd)

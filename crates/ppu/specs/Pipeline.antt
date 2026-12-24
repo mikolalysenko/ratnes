@@ -1,0 +1,308 @@
+-- The way of the pixels over many dots in closed form (`paint_dots_closed`). What waited in the latches
+-- comes out first. After that every dot chooses one more pixel, from what the background's window and
+-- the sprites showed in the dot before it. So column `x` of a line comes from what they show in dot
+-- `x + 1`, and it reaches the screen in dot `x + 5`.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Preface
+-- - https://www.nesdev.org/wiki/PPU_sprite_priority
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ppu.specs.Choice use cond_off, elim_bool
+from Rattle.ppu.specs.Dark use show_dots
+from Rattle.ppu.specs.Palette use grey, pack_pixel, read_color
+from Rattle.ppu.specs.Pixel use is_border_pixel
+from Rattle.ppu.specs.Units use
+    Shots, Window, front_shown, mixed, paint_dot, paint_dots, shots_moved, shots_of, with_shots
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, List, cond, leb, refl, true, ◌&&◌
+from native.Bool use leb-eq-true_iff
+from native.List use
+    get_or, get_or-set-ne, get_or-set_same, length, length-set, set, set-get_or, set-set, set_comm
+from std.Logic use ◌≢◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- ---- The two latches ----
+
+one-not-zero : ◌≢◌ {A = ℕ} 1 0
+one-not-zero = λ e. omega (e)
+
+-- The two latches `l`, through which a pixel goes before its color is read, with `a` in the first and `b`
+-- in the second.
+abbrev pub pair : List ℕ → ℕ → ℕ → List ℕ
+pair l a b = set (set l 0 a) 1 b
+
+pub pair_first : (l : List ℕ) (a b : ℕ) → length l ≡ 2 → get_or (pair l a b) 0 0 ≡ a
+pair_first l a b h = get_or-set-ne (set l 0 a) 1 0 b 0 one-not-zero ∙ get_or-set_same l 0 a 0 (omega (h))
+
+pub pair_second : (l : List ℕ) (a b : ℕ) → length l ≡ 2 → get_or (pair l a b) 1 0 ≡ b
+pair_second l a b h = get_or-set_same (set l 0 a) 1 b 0 (omega (length-set l 0 a, h))
+
+pub pair_length : (l : List ℕ) (a b : ℕ) → length (pair l a b) ≡ length l
+pair_length l a b = length-set (set l 0 a) 1 b ∙ length-set l 0 a
+
+pub pair_twice : (l : List ℕ) (a b x y : ℕ) → pair (pair l a b) x y ≡ pair l x y
+pair_twice l a b x y =
+  ap (λ m. set m 1 y) (set_comm (set l 0 a) 1 0 b x one-not-zero ∙ ap (λ m. set m 1 b) (set-set l 0 a x))
+  ∙ set-set (set l 0 x) 1 b y
+
+-- ---- What each dot shows ----
+
+-- What the shift registers show in one dot, as the latches of the pixels keep it: the background's
+-- window, and the sprites' pixel.
+abbrev pub Kept : Type 0
+Kept = Window × ℕ
+
+abbrev pub kept_of : Ppu → Kept
+kept_of ppu =
+  ((ppu.pixel.tile_lo, ppu.pixel.tile_hi, ppu.pixel.attr_lo, ppu.pixel.attr_hi), ppu.pixel.sprite)
+
+abbrev pub with_kept : Ppu → Kept → Ppu
+with_kept ppu k = record ppu { pixel = record ppu.pixel {
+  tile_lo = k.0.0;
+  tile_hi = k.0.1;
+  attr_lo = k.0.2;
+  attr_hi = k.0.3;
+  sprite = k.1;
+} }
+
+-- The sprites' counters and shift registers `j` dots on.
+unfoldable pub shots_after : ℕ → Shots → Shots
+shots_after zero s = s
+shots_after (suc j) s = shots_after j (shots_moved s)
+
+-- The sprites' pixel in the `j`th dot from `ppu` on, counted from 0.
+abbrev pub front_after : ℕ → Ppu → ℕ
+front_after j ppu =
+  let s = shots_after j (shots_of ppu) in
+  front_shown (s.1, s.2, s.3, ppu.spr.attr, ppu.spr.is_zero)
+
+-- What the latches hold in the `j`th dot: at first what is in them, and then what the shift registers
+-- showed in the dot before.
+unfoldable pub kept_at : (ℕ → Window) → Ppu → ℕ → Kept
+kept_at _ ppu zero = kept_of ppu
+kept_at windows ppu (suc j) = (windows j, front_after j ppu)
+
+-- Whether the `j`th dot from dot `dot` on finds a hit of sprite 0, and the pixel that it chooses, as an
+-- address in the palette.
+abbrev pub chosen_at : (ℕ → Window) → ℕ → Ppu → ℕ → (Bool × ℕ)
+chosen_at windows dot ppu j =
+  let here = dot + j in
+  let inside = leb 2 here && leb here 257 in
+  let m = mixed (with_kept ppu (kept_at windows ppu j)) (here - 2) in
+  (inside && m.0, cond inside m.1 0)
+
+-- The pixels whose colors the `j`th dot reads: two that wait at first, and then those that the dots
+-- choose.
+unfoldable pub queued_at : (ℕ → Window) → ℕ → Ppu → ℕ → ℕ
+queued_at _ _ ppu zero = get_or ppu.pixel.out 0 0
+queued_at _ _ ppu (suc zero) = get_or ppu.pixel.out 1 0
+queued_at windows dot ppu (suc (suc j)) = (chosen_at windows dot ppu j).1
+
+-- The color that goes to the screen in the `j`th dot.
+unfoldable pub color_at : (ℕ → Window) → ℕ → Ppu → ℕ → ℕ
+color_at _ _ ppu zero = ppu.pixel.color
+color_at windows dot ppu (suc j) =
+  grey (read_color ppu.palette (queued_at windows dot ppu j) 0) ppu.pixel.mask
+
+-- The flag of sprite 0's hit after `n` dots.
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+unfoldable pub struck_after : (ℕ → Window) → ℕ → Ppu → ℕ → Bool
+struck_after _ _ ppu zero = ppu.sprite0_hit
+struck_after windows dot ppu (suc n) =
+  cond (chosen_at windows dot ppu n).0 true (struck_after windows dot ppu n)
+
+-- What dot `x + 5` puts into column `x`: the border of the picture, or the color of that dot.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub pixel_of : (ℕ → Window) → ℕ → Ppu → ℕ → ℕ
+pixel_of windows dot ppu x =
+  cond (is_border_pixel ppu.region ppu.scanline x) 15
+    (pack_pixel (color_at windows dot ppu (x + 5 - dot)) ppu.mask_out)
+
+-- `n` dots of the pixels from dot `dot` on, in the `j`th of which the background shows `windows j`.
+abbrev pub painted : (ℕ → Window) → ℕ → ℕ → Ppu → Video → (Ppu × Video)
+painted windows n dot ppu vid =
+  let k = kept_at windows ppu n in
+  (record (with_shots ppu (shots_after n (shots_of ppu))) {
+     sprite0_hit = struck_after windows dot ppu n;
+     pixel = record ppu.pixel {
+       tile_lo = k.0.0;
+       tile_hi = k.0.1;
+       attr_lo = k.0.2;
+       attr_hi = k.0.3;
+       sprite = k.1;
+       color = color_at windows dot ppu n;
+       out = set (set ppu.pixel.out 0 (queued_at windows dot ppu n)) 1 (queued_at windows dot ppu (suc n));
+     };
+   },
+   show_dots n dot ppu.scanline (pixel_of windows dot ppu) vid)
+
+-- ---- One dot later ----
+
+abbrev later : (ℕ → Window) → ℕ → Window
+later windows j = windows (suc j)
+
+kept-later :
+  (windows : ℕ → Window) (dot : ℕ) (p : Ppu) (vid : Video) (j : ℕ) →
+  let p1 = (paint_dot (windows 0) p dot vid).0 in
+  kept_at (later windows) p1 j ≡ kept_at windows p (suc j)
+unfolding kept_at shots_after
+kept-later _ _ _ _ zero = refl
+kept-later _ _ _ _ (suc _) = refl
+
+chosen-later :
+  (windows : ℕ → Window) (dot : ℕ) (p : Ppu) (vid : Video) (j : ℕ) →
+  let p1 = (paint_dot (windows 0) p dot vid).0 in
+  chosen_at (later windows) (dot + 1) p1 j ≡ chosen_at windows dot p (suc j)
+chosen-later windows dot p vid j =
+  let p1 = (paint_dot (windows 0) p dot vid).0 in
+  let here : dot + 1 + j ≡ dot + suc j = omega in
+  let kept = kept-later windows dot p vid j in
+  λ i.
+    let inside = leb 2 (here i) && leb (here i) 257 in
+    let m = mixed (with_kept p1 (kept i)) (here i - 2) in
+    (inside && m.0, cond inside m.1 0)
+
+-- What the first dot chooses, from the latches as they are.
+chosen-first :
+  (windows : ℕ → Window) (dot : ℕ) (p : Ppu) →
+  let inside = leb 2 dot && leb dot 257 in
+  let m = mixed p (dot - 2) in
+  chosen_at windows dot p 0 ≡ (inside && m.0, cond inside m.1 0)
+unfolding kept_at
+chosen-first windows dot p =
+  let here : dot + 0 ≡ dot = omega in
+  λ i.
+    let inside = leb 2 (here i) && leb (here i) 257 in
+    let m = mixed p (here i - 2) in
+    (inside && m.0, cond inside m.1 0)
+
+queued-later :
+  (windows : ℕ → Window) (dot : ℕ) (p : Ppu) (vid : Video) → length p.pixel.out ≡ 2 → (j : ℕ) →
+  let p1 = (paint_dot (windows 0) p dot vid).0 in
+  queued_at (later windows) (dot + 1) p1 j ≡ queued_at windows dot p (suc j)
+unfolding queued_at
+queued-later windows dot p vid h zero =
+  pair_first p.pixel.out (get_or p.pixel.out 1 0) (cond (leb 2 dot && leb dot 257) (mixed p (dot - 2)).1 0) h
+queued-later windows dot p vid h (suc zero) =
+  pair_second p.pixel.out (get_or p.pixel.out 1 0) (cond (leb 2 dot && leb dot 257) (mixed p (dot - 2)).1 0) h
+  ∙ ap (λ (r : Bool × ℕ). r.1) (sym (chosen-first windows dot p))
+queued-later windows dot p vid h (suc (suc j)) =
+  ap (λ (r : Bool × ℕ). r.1) (chosen-later windows dot p vid j)
+
+color-later :
+  (windows : ℕ → Window) (dot : ℕ) (p : Ppu) (vid : Video) → length p.pixel.out ≡ 2 → (j : ℕ) →
+  let p1 = (paint_dot (windows 0) p dot vid).0 in
+  color_at (later windows) (dot + 1) p1 j ≡ color_at windows dot p (suc j)
+unfolding color_at queued_at
+color-later _ _ _ _ _ zero = refl
+color-later windows dot p vid h (suc j) =
+  ap (λ a. grey (read_color p.palette a 0) p.pixel.mask) (queued-later windows dot p vid h j)
+
+struck-later :
+  (windows : ℕ → Window) (dot : ℕ) (p : Ppu) (vid : Video) (j : ℕ) →
+  let p1 = (paint_dot (windows 0) p dot vid).0 in
+  struck_after (later windows) (dot + 1) p1 j ≡ struck_after windows dot p (suc j)
+unfolding struck_after
+struck-later windows dot p vid zero =
+  ap (λ (r : Bool × ℕ). cond r.0 true p.sprite0_hit) (sym (chosen-first windows dot p))
+struck-later windows dot p vid (suc j) =
+  let chosen = chosen-later windows dot p vid j in
+  let before = struck-later windows dot p vid j in
+  λ i. cond (chosen i).0 true (before i)
+
+-- The screen depends on the pixels of the columns that the dots reach.
+pub show_dots_same :
+  (n dot line : ℕ) (v1 v2 : ℕ → ℕ) (vid : Video) →
+  ((x : ℕ) → dot ≤ x + 5 → x + 5 < dot + n → v1 x ≡ v2 x) →
+  show_dots n dot line v1 vid ≡ show_dots n dot line v2 vid
+show_dots_same zero _ _ _ _ _ _ = refl
+show_dots_same (suc n) dot line v1 v2 vid h =
+  let put : ℕ → Video = λ v. record vid { pixels = set vid.pixels (line * 256 + (dot - 5)) v } in
+  let vid1 = cond (leb 5 dot) (put (v1 (dot - 5))) vid in
+  let vid2 = cond (leb 5 dot) (put (v2 (dot - 5))) vid in
+  let first : vid1 ≡ vid2 =
+    elim_bool (leb 5 dot)
+      (λ e.
+        let far : 5 ≤ dot = (leb-eq-true_iff 5 dot).0 e in
+        ap (λ v. cond (leb 5 dot) (put v) vid) (h (dot - 5) (omega (far)) (omega (far))))
+      (λ e.
+        cond_off (leb 5 dot) (put (v1 (dot - 5))) vid e
+        ∙ sym (cond_off (leb 5 dot) (put (v2 (dot - 5))) vid e)) in
+  ap (show_dots n (dot + 1) line v1) first
+  ∙ show_dots_same n (dot + 1) line v1 v2 vid2 (λ x h1 h2. h x (omega (h1)) (omega (h2)))
+
+screen-later :
+  (n : ℕ) (windows : ℕ → Window) (dot : ℕ) (p : Ppu) (vid : Video) → length p.pixel.out ≡ 2 →
+  let r = paint_dot (windows 0) p dot vid in
+  show_dots n (dot + 1) p.scanline (pixel_of (later windows) (dot + 1) r.0) r.1
+    ≡ show_dots (suc n) dot p.scanline (pixel_of windows dot p) vid
+unfolding color_at
+screen-later n windows dot p vid h =
+  let r = paint_dot (windows 0) p dot vid in
+  let value = pixel_of windows dot p in
+  let shade : ℕ → ℕ → ℕ = λ x color.
+    cond (is_border_pixel p.region p.scanline x) 15 (pack_pixel color p.mask_out) in
+  let put : ℕ → Video = λ v. record vid { pixels = set vid.pixels (p.scanline * 256 + (dot - 5)) v } in
+  let vid1 = cond (leb 5 dot) (put (value (dot - 5))) vid in
+  let first : r.1 ≡ vid1 =
+    elim_bool (leb 5 dot)
+      (λ e.
+        let far : 5 ≤ dot = (leb-eq-true_iff 5 dot).0 e in
+        let start : 0 ≡ dot - 5 + 5 - dot = omega (far) in
+        ap (λ j. cond (leb 5 dot) (put (shade (dot - 5) (color_at windows dot p j))) vid) start)
+      (λ e.
+        cond_off (leb 5 dot) (put (shade (dot - 5) p.pixel.color)) vid e
+        ∙ sym (cond_off (leb 5 dot) (put (value (dot - 5))) vid e)) in
+  show_dots_same n (dot + 1) p.scanline (pixel_of (later windows) (dot + 1) r.0) value r.1
+    (λ x h1 h2.
+      let same : suc (x + 5 - (dot + 1)) ≡ x + 5 - dot = omega (h1) in
+      ap (shade x) (color-later windows dot p vid h (x + 5 - (dot + 1)) ∙ ap (color_at windows dot p) same))
+  ∙ ap (show_dots n (dot + 1) p.scanline value) first
+
+-- ---- Many dots ----
+
+pub paint_dots_closed :
+  (n dot : ℕ) (windows : ℕ → Window) (p : Ppu) (vid : Video) → length p.pixel.out ≡ 2 →
+  paint_dots windows n dot p vid ≡ painted windows n dot p vid
+unfolding paint_dots shots_after kept_at color_at struck_after queued_at
+paint_dots_closed zero dot windows p vid _ =
+  let out = p.pixel.out in
+  let same : set (set out 0 (get_or out 0 0)) 1 (get_or out 1 0) ≡ out =
+    ap (λ l. set l 1 (get_or out 1 0)) (set-get_or out 0 0) ∙ set-get_or out 1 0 in
+  λ i. (record p { pixel = record p.pixel { out = sym same i } }, vid)
+paint_dots_closed (suc n) dot windows p vid h =
+  let r = paint_dot (windows 0) p dot vid in
+  let p1 = r.0 in
+  let ws = later windows in
+  let out = p.pixel.out in
+  let a = get_or out 1 0 in
+  let b = cond (leb 2 dot && leb dot 257) (mixed p (dot - 2)).1 0 in
+  let h1 : length p1.pixel.out ≡ 2 = length-set (set out 0 a) 1 b ∙ length-set out 0 a ∙ h in
+  let kept = kept-later windows dot p vid n in
+  let hit = struck-later windows dot p vid n in
+  let color = color-later windows dot p vid h n in
+  let first = queued-later windows dot p vid h n in
+  let second = queued-later windows dot p vid h (suc n) in
+  let x = queued_at windows dot p (suc n) in
+  let y = queued_at windows dot p (suc (suc n)) in
+  let outs :
+    set (set p1.pixel.out 0 (queued_at ws (dot + 1) p1 n)) 1 (queued_at ws (dot + 1) p1 (suc n))
+      ≡ set (set out 0 x) 1 y =
+    (λ i. pair p1.pixel.out (first i) (second i)) ∙ pair_twice out a b x y in
+  let screen = screen-later n windows dot p vid h in
+  paint_dots_closed n (dot + 1) ws p1 r.1 h1
+  ∙ (λ i.
+      let k = kept i in
+      (record (with_shots p (shots_after (suc n) (shots_of p))) {
+         sprite0_hit = hit i;
+         pixel = record p.pixel {
+           tile_lo = k.0.0;
+           tile_hi = k.0.1;
+           attr_lo = k.0.2;
+           attr_hi = k.0.3;
+           sprite = k.1;
+           color = color i;
+           out = outs i;
+         };
+       },
+       screen i))

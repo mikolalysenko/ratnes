@@ -2,19 +2,22 @@
 -- cycles on the whole processor (`specs/Block.antt`): no interrupt is due, so the
 -- latches of the interrupt lines rest.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from native.Bool use
-    eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+    eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-false_iff,
+    ltb-eq-true_iff
+from native.List use get_elem?, length, length-set, set
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same
 from Rattle.cpu.types use
     Cpu, Exec, Fetch, IntKind, Interrupt, Jammed, Phase, Pins, block-Regs as Regs
 from Rattle.cpu.specs.Block use
-    Env, World, admitted, calm, hold, may_start, read, start, step, step_read, step_write, steps,
-    takes
+    Env, World, admitted, calm, hold, left, may_start, nowhere, paged, plain, put_ram, put_wram, read,
+    start, status, step, step_plain, step_read, step_write, steps, steps_each, takes
 from Rattle.cpu.specs.BlockStage use
     Fine, Stage, Went,
     advance, after_read, after_write, arrives, core_of, go, goes, mode_of, op_of, rest, seat_of,
@@ -263,6 +266,7 @@ world nmi irq ane lxa s = record {
   cpu = cpu_on nmi irq ane lxa s.core;
   ram = s.ram;
   wram = s.wram;
+  bus = s.bus;
   last = s.last % 65536;
   wrote = leb 65536 s.last;
   polled = s.polled;
@@ -281,13 +285,13 @@ step_with env nmi t w pins =
         (cond (takes env.map w.wram pins.addr && admitted w.cpu pins.«data»)
             (some (step_write env nmi w pins.addr pins.«data»))
             none)
-        (if_byte env nmi t w pins.addr (read env t w.ram w.wram pins.addr))
+        (if_byte env nmi t w pins.addr (read env t w.ram w.wram w.bus pins.addr))
 
 on_read : (env : Env) (nmi : Bool) (t : ℕ) (w : World) (pins : Pins) (a d : ℕ)
     → cpu_pins_fn w.cpu ≡ pins
     → pins.write ≡ false
     → pins.addr ≡ a
-    → read env t w.ram w.wram a ≡ some d
+    → read env t w.ram w.wram w.bus a ≡ some d
     → admitted w.cpu d ≡ true
     → step env nmi t w ≡ some (step_read env nmi t w a d)
 unfolding step
@@ -400,9 +404,9 @@ regs_from c = record {
   code = 0; t = 0; last = 0; polled = 0; changed = false;
 }
 
-abbrev pub stage_from : Cpu → List ℕ → List ℕ → Stage
-stage_from c ram wram =
-    stage (seat_of (ik_of_cpu c.int_kind) c.vec_nmi 0) (regs_from c) ram wram 0
+abbrev pub stage_from : Cpu → List ℕ → List ℕ → ℕ → Stage
+stage_from c ram wram bus =
+    record (stage (seat_of (ik_of_cpu c.int_kind) c.vec_nmi 0) (regs_from c) ram wram 0) { bus = bus }
 
 -- What `may_start` says, one by one.
 pub starts : (c : Cpu) (nmi irq : Bool) → may_start c nmi irq ≡ true
@@ -517,20 +521,20 @@ clock_first c nmi irq d h =
     ∙ ap (λ b. q false b c.run_irq) hrn
     ∙ ap (λ b. q false false b) hri
 
-first_there : (c : Cpu) (ram wram : List ℕ) (env : Env) (nmi : Bool) (s1 : Stage)
+first_there : (c : Cpu) (ram wram : List ℕ) (bus : ℕ) (env : Env) (nmi : Bool) (s1 : Stage)
     → may_start c nmi env.map.irq ≡ true
     → c.pc < 65536
-    → advance env 0 (stage_from c ram wram) ≡ some s1
-    → step env nmi 0 (start c ram wram)
+    → advance env 0 (stage_from c ram wram bus) ≡ some s1
+    → step env nmi 0 (start c ram wram bus)
       ≡ some (world nmi env.map.irq c.ane_const c.lxa_const s1)
 unfolding goes admitted
-first_there c ram wram env nmi s1 hs hpc h =
+first_there c ram wram bus env nmi s1 hs hpc h =
     let irq = env.map.irq in
-    let s = stage_from c ram wram in
-    let w = start c ram wram in
+    let s = stage_from c ram wram bus in
+    let w = start c ram wram bus in
     let to = world nmi irq c.ane_const c.lxa_const in
     let (hf, _, _, hr0, _, _, _) = starts c nmi irq hs in
-    let bus = ap (λ p. core_pins (record (abs_cpu c) { phase = ph_of_cpu p })) hf in
+    let same = ap (λ p. core_pins (record (abs_cpu c) { phase = ph_of_cpu p })) hf in
     elim (advance_did env 0 s s1 h) [
       | inl (a, d, hp, hr, hg, e) ↦
           let ea : c.pc ≡ a = ap bus_addr hp in
@@ -551,7 +555,7 @@ first_there c ram wram env nmi s1 hs hpc h =
               ]) hf
             ∙ ho in
           on_read env nmi 0 w (pins_of (abs_cpu c)) a d refl
-              (ap bus_write bus) (ap bus_addr bus ∙ ea) hr hd
+              (ap bus_write same) (ap bus_addr same ∙ ea) hr hd
           ∙ ap (λ k. some (record (step_read env nmi 0 w a d) { cpu = k }))
               (clock_first c nmi irq d hs
                 ∙ ap (cpu_on nmi irq c.ane_const c.lxa_const) (fetched c d hf ho))
@@ -570,36 +574,37 @@ first_there c ram wram env nmi s1 hs hpc h =
 abbrev then_step : Env → Bool → ℕ → Option World → Option World
 then_step env nmi t o = elim o [ | some w ↦ step env nmi t w | none ↦ none ]
 
-steps_there : (c : Cpu) (ram wram : List ℕ) (env : Env) (nmi : Bool) (n : ℕ) (s1 : Stage)
+steps_there : (c : Cpu) (ram wram : List ℕ) (bus : ℕ) (env : Env) (nmi : Bool) (n : ℕ) (s1 : Stage)
     → may_start c nmi env.map.irq ≡ true
     → c.pc < 65536
-    → CoreByteValid (stage_from c ram wram).core
-    → go env 0 (suc n) (stage_from c ram wram) ≡ some s1
-    → steps env nmi 0 (suc n) (start c ram wram)
+    → CoreByteValid (stage_from c ram wram bus).core
+    → go env 0 (suc n) (stage_from c ram wram bus) ≡ some s1
+    → steps env nmi 0 (suc n) (start c ram wram bus)
       ≡ some (world nmi env.map.irq c.ane_const c.lxa_const s1)
 unfolding steps
-steps_there c ram wram env nmi zero s1 hs hpc hv h =
-    let s = stage_from c ram wram in
+steps_there c ram wram bus env nmi zero s1 hs hpc hv h =
+    let s = stage_from c ram wram bus in
     let (m, h0, h1) = go_last env 0 zero s s1 h in
-    first_there c ram wram env nmi s1 hs hpc
+    first_there c ram wram bus env nmi s1 hs hpc
         (ap (advance env 0) (go_none env 0 s m h0) ∙ h1)
-steps_there c ram wram env nmi (suc n) s1 hs hpc hv h =
-    let s = stage_from c ram wram in
+steps_there c ram wram bus env nmi (suc n) s1 hs hpc hv h =
+    let s = stage_from c ram wram bus in
     let (m, h0, h1) = go_last env 0 (suc n) s s1 h in
-    ap (then_step env nmi (0 + suc n)) (steps_there c ram wram env nmi n m hs hpc hv h0)
+    ap (then_step env nmi (0 + suc n)) (steps_there c ram wram bus env nmi n m hs hpc hv h0)
     ∙ step_there env nmi c.ane_const c.lxa_const (0 + suc n) m s1
         (go_valid env 0 (suc n) s m hv h0) h1
 
-counted : (c : Cpu) (ram wram : List ℕ) (env : Env) (nmi : Bool) (n : ℕ) (s1 : Stage)
+counted : (c : Cpu) (ram wram : List ℕ) (bus : ℕ) (env : Env) (nmi : Bool) (n : ℕ) (s1 : Stage)
     → 0 < n
     → may_start c nmi env.map.irq ≡ true
     → c.pc < 65536
-    → CoreByteValid (stage_from c ram wram).core
-    → go env 0 n (stage_from c ram wram) ≡ some s1
-    → steps env nmi 0 n (start c ram wram)
+    → CoreByteValid (stage_from c ram wram bus).core
+    → go env 0 n (stage_from c ram wram bus) ≡ some s1
+    → steps env nmi 0 n (start c ram wram bus)
       ≡ some (world nmi env.map.irq c.ane_const c.lxa_const s1)
-counted c ram wram env nmi zero s1 hn _ _ _ _ = absurd (omega hn)
-counted c ram wram env nmi (suc n) s1 _ hs hpc hv h = steps_there c ram wram env nmi n s1 hs hpc hv h
+counted c ram wram bus env nmi zero s1 hn _ _ _ _ = absurd (omega hn)
+counted c ram wram bus env nmi (suc n) s1 _ hs hpc hv h =
+    steps_there c ram wram bus env nmi n s1 hs hpc hv h
 
 -- ---------------------------------------------------------------------------
 -- What `put_regs`, `put_phase` and `hold_lines` leave
@@ -661,33 +666,206 @@ held_there c r step nmi irq h =
        ∙ ap (λ b. held c r step nmi irq (cpu_phase_of (cond (eqb step 0) PhFetch PhExec))
               (cpu_int_kind_of (ik_of_cpu ik)) false false false b) hr)
 
+-- What a run leaves behind, with `byte` on the bus.
+abbrev pub ran : Cpu → Bool → Bool → List ℕ → List ℕ → Regs → ℕ → World
+ran c nmi irq ram wram r byte = record {
+  cpu = hold c nmi irq; ram = ram; wram = wram; bus = byte;
+  last = r.last % 65536; wrote = leb 65536 r.last; polled = r.polled;
+}
+
 -- Instructions in a row, as steps of the whole processor.
-pub run_there : (c : Cpu) (ram wram ram1 wram1 : List ℕ) (env : Env) (nmi : Bool)
+pub run_there : (c : Cpu) (ram wram ram1 wram1 : List ℕ) (bus : ℕ) (env : Env) (nmi : Bool)
     (r : Regs) (step : ℕ)
+    → bus < 256
     → may_start c nmi env.map.irq ≡ true
     → Fine (regs_from c)
     → Went env (regs_from c) ram wram r ram1 wram1 step
     → step ≤ 5
     → 0 < r.t
-    → steps env nmi 0 r.t (start c ram wram)
-      ≡ some (record {
-          cpu = hold (after_run c r step) nmi env.map.irq; ram = ram1; wram = wram1;
-          last = r.last % 65536; wrote = leb 65536 r.last; polled = r.polled;
-        })
+    → (byte : ℕ)
+      × (byte < 256)
+      × (nowhere env.map (r.last % 65536) ≡ false)
+      × (steps env nmi 0 r.t (start c ram wram bus)
+          ≡ some (ran (after_run c r step) nmi env.map.irq ram1 wram1 r byte))
 unfolding Went arrives
-run_there c ram wram ram1 wram1 env nmi r step hs hf h hstep ht =
+run_there c ram wram ram1 wram1 bus env nmi r step hbus hs hf h hstep ht =
     let kind = ik_of_cpu c.int_kind in
     let vec = c.vec_nmi in
     let irq = env.map.irq in
-    let (n, hn, k) = h kind vec in
+    let (n, byte, hn, hbyte, heard, k) = h kind vec bus hbus in
     let e : r.t ≡ n = omega hn in
     let e1 : ltb step 8 ≡ true = (ltb-eq-true_iff step 8).1 (omega hstep) in
     let e2 : rest step ≡ step = ap (λ b. cond b step 0) e1 in
-    ap (λ i. steps env nmi 0 i (start c ram wram)) e
-    ∙ counted c ram wram env nmi n (stage (seat_of kind vec r.code) r ram1 wram1 (rest step))
-        (omega (e, ht)) hs hf.5 (stage_valid kind vec (regs_from c) 0 0 hf omega omega) k
-    ∙ ap (λ i. some (world nmi irq c.ane_const c.lxa_const
-          (stage (seat_of kind vec r.code) r ram1 wram1 i))) e2
-    ∙ ap (λ x. some (record (world nmi irq c.ane_const c.lxa_const
-          (stage (seat_of kind vec r.code) r ram1 wram1 step)) { cpu = x }))
-        (held_there c r step nmi irq hs)
+    let after = λ (i : ℕ). record (stage (seat_of kind vec r.code) r ram1 wram1 i) { bus = byte } in
+    (byte, hbyte, heard (omega (e, ht)),
+     ap (λ i. steps env nmi 0 i (start c ram wram bus)) e
+     ∙ counted c ram wram bus env nmi n (after (rest step))
+         (omega (e, ht)) hs hf.5 (stage_valid kind vec (regs_from c) 0 0 hf omega omega) k
+     ∙ ap (λ i. some (world nmi irq c.ane_const c.lxa_const (after i))) e2
+     ∙ ap (λ x. some (record (world nmi irq c.ane_const c.lxa_const (after step)) { cpu = x }))
+         (held_there c r step nmi irq hs))
+
+-- ---------------------------------------------------------------------------
+-- What is on the bus after a run
+-- ---------------------------------------------------------------------------
+
+-- No plain memory lies among the picture chip's registers.
+plain_beside : (env : Env) (ram wram : List ℕ) (a d : ℕ)
+    → plain env ram wram a ≡ some d
+    → (leb 8192 a && ltb a 16384) ≡ false
+unfolding plain
+plain_beside env ram wram a d h =
+    split_on (ltb a 8192)
+        (λ e. grind_qf only e)
+        (λ e. split_on (ltb a 24576)
+            (λ f. absurd (grind_qf only (h, e, f)))
+            (λ f. grind_qf only f))
+
+plain_left : (env : Env) (ram wram : List ℕ) (a d : ℕ)
+    → plain env ram wram a ≡ some d
+    → left env ram wram a ≡ some d
+unfolding left
+plain_left env ram wram a d h =
+    ap (λ b. cond b (some env.map.status) (plain env ram wram a)) (plain_beside env ram wram a d h) ∙ h
+
+read_left : (env : Env) (t : ℕ) (ram wram : List ℕ) (bus a d : ℕ)
+    → read env t ram wram bus a ≡ some d
+    → nowhere env.map a ≡ false
+    → left env ram wram a ≡ some d
+unfolding read left status
+read_left env t ram wram bus a d h hn =
+    let x = plain env ram wram a in
+    split_on (status env t a)
+        (λ e.
+          let there : (leb 8192 a && ltb a 16384) ≡ true = fst_true _ _ (fst_true _ _ e) in
+          ap (λ b. cond b (some env.map.status) x) there
+          ∙ sym (ap (λ b. cond b (some env.map.status) (cond (nowhere env.map a) (some bus) x)) e)
+          ∙ h)
+        (λ e.
+          let was : x ≡ some d =
+            sym (ap (λ b. cond b (some env.map.status) (cond (nowhere env.map a) (some bus) x)) e
+                 ∙ ap (λ b. cond b (some bus) x) hn)
+            ∙ h in
+          plain_left env ram wram a d was)
+
+-- The byte written is where the page `o` puts it.
+abbrev fits : List ℕ → Option ℕ → Bool
+fits wram o = elim o [ | some at ↦ ltb at (length wram) | none ↦ false ]
+
+abbrev byte_in : List ℕ → Option ℕ → Option ℕ
+byte_in wram o = elim o [ | some at ↦ get_elem? wram at | none ↦ none ]
+
+abbrev put_in : List ℕ → ℕ → Option ℕ → List ℕ
+put_in wram d o = elim o [ | some at ↦ set wram at d | none ↦ wram ]
+
+put_there : (wram : List ℕ) (d : ℕ) (o : Option ℕ)
+    → fits wram o ≡ true → byte_in (put_in wram d o) o ≡ some d
+put_there wram d (some at) h =
+    at_set_same wram at d ((ltb-eq-true_iff at (length wram)).0 h)
+put_there wram d none bad = absurd (grind_qf only bad)
+
+write_left : (env : Env) (ram wram : List ℕ) (a d : ℕ)
+    → takes env.map wram a ≡ true
+    → length ram ≡ 2048
+    → left env (put_ram ram a d) (put_wram env.map wram a d) a ≡ some d
+unfolding takes put_ram put_wram plain
+write_left env ram wram a d h hl =
+    let ram1 = put_ram ram a d in
+    let wram1 = put_wram env.map wram a d in
+    let o : Option ℕ = paged env.map.wram ((a / 4096) % 2) a in
+    let b = env.map.wram_writes && leb 24576 a && ltb a 32768 in
+    split_on (ltb a 8192)
+        (λ e.
+          let em : ram1 ≡ set ram (a % 2048) d = ap (λ c. cond c (set ram (a % 2048) d) ram) e in
+          plain_left env ram1 wram1 a d
+            (ap (λ c. cond c (get_elem? ram1 (a % 2048))
+                (cond (ltb a 24576) none
+                (cond (ltb a 32768) (byte_in wram1 o)
+                (cond (ltb a 65536 && ltb a env.map.top) (byte_in env.prg (paged env.map.prg ((a / 4096) % 8) a)) none)))) e
+             ∙ ap (λ m. get_elem? m (a % 2048)) em
+             ∙ at_set_same ram (a % 2048) d (omega hl)))
+        (λ e. split_on b
+            (λ f.
+              let k : (24576 ≤ a) × (a < 32768) = grind_qf only f in
+              let e1 : ltb a 24576 ≡ false = (ltb-eq-false_iff a 24576).1 k.0 in
+              let e2 : ltb a 32768 ≡ true = (ltb-eq-true_iff a 32768).1 k.1 in
+              let hf : fits wram o ≡ true =
+                sym (ap (λ c. cond c true (cond b (fits wram o) false)) e
+                     ∙ ap (λ c. cond c (fits wram o) false) f)
+                ∙ h in
+              let em : wram1 ≡ put_in wram d o = ap (λ c. cond c wram (put_in wram d o)) e in
+              let far : Option ℕ = cond (ltb a 65536 && ltb a env.map.top)
+                (byte_in env.prg (paged env.map.prg ((a / 4096) % 8) a)) none in
+              let first : Option ℕ = get_elem? ram1 (a % 2048) in
+              plain_left env ram1 wram1 a d
+                (ap (λ c. cond c first (cond (ltb a 24576) none
+                      (cond (ltb a 32768) (byte_in wram1 o) far))) e
+                 ∙ ap (λ c. cond c none (cond (ltb a 32768) (byte_in wram1 o) far)) e1
+                 ∙ ap (λ c. cond c (byte_in wram1 o) far) e2
+                 ∙ ap (λ m. byte_in m o) em
+                 ∙ put_there wram d o hf))
+            (λ f.
+              let bad : false ≡ true =
+                sym (ap (λ c. cond c true (cond b (fits wram o) false)) e
+                     ∙ ap (λ c. cond c (fits wram o) false) f)
+                ∙ h in
+              absurd (grind_qf only bad)))
+
+put_length : (ram : List ℕ) (a d : ℕ) → length (put_ram ram a d) ≡ length ram
+unfolding put_ram
+put_length ram a d =
+    elim (ltb a 8192)
+      as (λ b. length (cond b (set ram (a % 2048) d) ram) ≡ length ram) [
+        | true ↦ length-set ram (a % 2048) d
+        | false ↦ refl
+      ]
+
+step_length : (env : Env) (nmi : Bool) (t : ℕ) (w z : World)
+    → step env nmi t w ≡ some z → length z.ram ≡ length w.ram
+step_length env nmi t w z h =
+    let pins = cpu_pins_fn w.cpu in
+    elim (step_plain env nmi t w z h) [
+      | inl (_, (_, _, _, e)) ↦ ap (λ (x : World). length x.ram) e
+      | inr (_, _, _, e) ↦
+          ap (λ (x : World). length x.ram) e ∙ put_length w.ram pins.addr pins.«data»
+    ]
+
+steps_length : (env : Env) (nmi : Bool) (n : ℕ) (w z : World)
+    → steps env nmi 0 n w ≡ some z → length z.ram ≡ length w.ram
+unfolding steps
+steps_length env nmi zero w z h = ap (λ (x : World). length x.ram) (sym (some-injective w z h))
+steps_length env nmi (suc n) w z h =
+    let (y, y1, h0, hs, h1) = steps_each env nmi 0 n (suc n) w z omega h in
+    let e : y1 ≡ z = some-injective y1 z (sym h1 ∙ h) in
+    ap (λ (x : World). length x.ram) (sym e)
+    ∙ step_length env nmi (0 + n) y y1 hs
+    ∙ steps_length env nmi n w y h0
+
+step_left : (env : Env) (nmi : Bool) (t : ℕ) (w z : World)
+    → step env nmi t w ≡ some z
+    → nowhere env.map z.last ≡ false
+    → length w.ram ≡ 2048
+    → left env z.ram z.wram z.last ≡ some z.bus
+step_left env nmi t w z h hn hl =
+    let pins = cpu_pins_fn w.cpu in
+    let says = λ (x : World). left env x.ram x.wram x.last ≡ some x.bus in
+    elim (step_plain env nmi t w z h) [
+      | inl (_, (d, hr, _, e)) ↦
+          subst says (sym e)
+            (read_left env t w.ram w.wram w.bus pins.addr d hr
+              (sym (ap (λ (x : World). nowhere env.map x.last) e) ∙ hn))
+      | inr (_, ht, _, e) ↦
+          subst says (sym e) (write_left env w.ram w.wram pins.addr pins.«data» ht hl)
+    ]
+
+pub steps_left : (env : Env) (nmi : Bool) (n : ℕ) (w z : World)
+    → steps env nmi 0 n w ≡ some z
+    → 0 < n
+    → nowhere env.map z.last ≡ false
+    → length w.ram ≡ 2048
+    → left env z.ram z.wram z.last ≡ some z.bus
+steps_left env nmi zero w z _ bad _ _ = absurd (omega bad)
+steps_left env nmi (suc n) w z h _ hn hl =
+    let (y, y1, h0, hs, h1) = steps_each env nmi 0 n (suc n) w z omega h in
+    let e : y1 ≡ z = some-injective y1 z (sym h1 ∙ h) in
+    step_left env nmi (0 + n) y z (hs ∙ ap some e) hn (steps_length env nmi n w y h0 ∙ hl)

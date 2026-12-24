@@ -3,8 +3,10 @@
 #![dialect(Rust)]
 
 use crate::{Board, Cart};
-use crate::board::latch::LatchKind;
+use crate::board::{ciram_index, Arrangement};
+use crate::board::latch::{Latch, LatchKind};
 use crate::board::paged::PagedKind;
+use crate::board::vrc5::{Vrc5, QTRAM};
 
 /// Whether what the picture chip reads depends on the reads just before, and
 /// neither on the time nor on any read of another tile.
@@ -17,6 +19,115 @@ pub fn follows(cart: &Cart) -> bool {
         Board::Vrc5(_) | Board::AutoChr(_) => true,
         _ => false,
     }
+}
+
+/// The bytes that the picture chip reads for the 32 columns of a line.
+pub struct Row {
+    pub names: [u8; 32],
+    pub attrs: [u8; 32],
+    pub lo: [u8; 32],
+    pub hi: [u8; 32],
+}
+
+impl Row {
+    pub fn new() -> Row {
+        Row { names: [0; 32], attrs: [0; 32], lo: [0; 32], hi: [0; 32] }
+    }
+}
+
+/// Reads the columns from `v` on for the board, their patterns from `table`,
+/// and leaves it as the reads would one by one. False, and nothing done, if
+/// it doesn't stand as at the start of an ordinary line.
+pub fn row(cart: &mut Cart, ciram: &[u8; 2048], v: u16, table: u16, row: &mut Row) -> bool {
+    let arrangement = cart.arrangement();
+    match &mut cart.board {
+        Board::Latch(b) => cart.rom.chr.is_empty() && latched(b, arrangement, &cart.chr_ram, ciram, v, table, row),
+        Board::Vrc5(b) => paired(b, arrangement, &cart.rom.chr, &cart.chr_ram, &cart.vram, ciram, v, row),
+        _ => false,
+    }
+}
+
+/// Mapper 96 takes the bank for the lower patterns from the name's address,
+/// where a whole line has the same two bits.
+/// https://www.nesdev.org/wiki/INES_Mapper_096
+fn latched(b: &mut Latch, arrangement: Arrangement, chr_ram: &[u8], ciram: &[u8; 2048], v: u16, table: u16, row: &mut Row) -> bool {
+    let bits = ((v >> 8) & 3) as u8;
+    let kind = match b.kind {
+        LatchKind::M96 => true,
+        _ => false,
+    };
+    if !kind || chr_ram.len() != 0x8000 || b.aux >= 4 && b.aux != 4 + bits {
+        return false;
+    }
+    let bank = (b.reg & 0x04) | (if table == 0 { bits } else { 0x03 });
+    let from = bank as usize * 0x1000;
+    let chr = &chr_ram[from..from + 0x1000];
+    let line = ((v >> 12) & 7) as usize;
+    let mut k: usize = 0;
+    while k < 32 {
+        let at = place(arrangement, v, k);
+        let tile = ciram[at];
+        row.names[k] = tile;
+        row.attrs[k] = ciram[attributes(at)];
+        row.lo[k] = chr[(tile as usize) << 4 | line];
+        row.hi[k] = chr[(tile as usize) << 4 | line | 8];
+        k += 1;
+    }
+    b.aux = bits;
+    true
+}
+
+/// The VRC5 takes a tile's bank from the byte of its own memory that goes
+/// with the name.
+/// https://www.nesdev.org/wiki/NES_2.0_Mapper_547
+fn paired(b: &mut Vrc5, arrangement: Arrangement, chr: &[u8], chr_ram: &[u8], vram: &[u8], ciram: &[u8; 2048], v: u16, row: &mut Row) -> bool {
+    let name = 0x2000 | (v & 0x0FFF);
+    // The board could take such a name for the attributes.
+    let far = v & 0x03C0 == 0x03C0;
+    if far || b.phase == 1 && b.last != name || vram.len() != QTRAM || chr_ram.len() != 0x2000 || chr.len() < 0x2_0000 {
+        return false;
+    }
+    let line = ((v >> 12) & 7) as usize;
+    let mut k: usize = 0;
+    while k < 32 {
+        let at = place(arrangement, v, k);
+        let tile = ciram[at] as usize;
+        let bank = vram[at];
+        row.names[k] = tile as u8;
+        row.attrs[k] = ciram[attributes(at)];
+        if bank & 0x40 != 0 {
+            // A row of a character: the ROM has one bit for each dot.
+            row.lo[k] = chr[(bank & 0x3F) as usize * 0x800 + ((tile & 0xFE) << 3 | line << 1 | tile & 1)];
+            row.hi[k] = if bank >= 0x80 { 0xFF } else { 0 };
+        } else {
+            let from = (bank & 1) as usize * 0x1000 + (tile << 4 | line);
+            row.lo[k] = chr_ram[from];
+            row.hi[k] = chr_ram[from | 8];
+        }
+        b.bank = bank;
+        k += 1;
+    }
+    let x = across(v, 31) as u16;
+    b.last = (name & 0x2BE0) | (x & 0x1F) | ((x & 0x20) << 5);
+    b.phase = 0;
+    true
+}
+
+/// The column of the two nametables side by side that is `k` after `v`'s.
+fn across(v: u16, k: usize) -> usize {
+    ((v & 0x1F) as usize | ((v >> 5) & 0x20) as usize) + k & 0x3F
+}
+
+/// Where the name of the column `k` after `v` lies in the console's video
+/// memory.
+fn place(arrangement: Arrangement, v: u16, k: usize) -> usize {
+    let x = across(v, k) as u16;
+    ciram_index(arrangement, 0x2000 | (v & 0x0BE0) | x & 0x1F | (x & 0x20) << 5)
+}
+
+/// Where the attributes for the name at `at` lie.
+fn attributes(at: usize) -> usize {
+    at & 0x400 | 0x3C0 | (at >> 4) & 0x38 | (at >> 2) & 7
 }
 
 /// Whether the board keeps in mind which of two tiles it saw last, though

@@ -1,0 +1,462 @@
+-- What the board sees of the PPU's own fetches. `PlainPicture` leaves open how a cartridge changes when it
+-- is shown an address or read, as long as its answers stay the same: a board may count lines, or watch one
+-- of the address lines. Which addresses it sees, and in which order, follows from the chip and those
+-- answers. So here is the cartridge after a line, or after many, as what these fetches make of the one
+-- before (`board_line`, `board_lines`). They depend on little of the chip: on `v` and `t`, the number of
+-- the line, sprite memory, the names and the control bits (`line_board_same`). `jump_board` says when a
+-- board is right after lines that were left out.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use at_addr, nt_addr, pt_addr
+from Rattle.ppu.specs.Columns use
+    Column, column_of, column_v, line_window, take_column, take_columns, tile_addr, tile_addr_high
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add, iter_dot_zero
+from Rattle.ppu.specs.Ends use first_dot, rest_of_line
+from Rattle.ppu.specs.Evaluation use Found, evaluated, found_on, line_of_few
+from Rattle.ppu.specs.Forget use Going, crossed, found_by, line_keeps, line_on, next_crosses, worn
+from Rattle.ppu.specs.Jump use
+    Starting, lines, lines_are_dots, lines_keep, on_row, place_on, row_found, start_going
+from Rattle.ppu.specs.Loads use SpriteBytes, entry_of, last_pixels, sprite_addr, sprite_of, take_sprite, take_sprites
+from Rattle.ppu.specs.Plain use
+    AsksColumns, AsksSprites, OnBus, PlainPicture, column_read, first_read, on_bus_columns, on_bus_sprites,
+    plain_column, plain_columns, plain_load, plain_sprite, plain_sprites, plain_take, sprite_read
+from Rattle.ppu.specs.Scroll use line_v, lines_small, lines_v
+from Rattle.ppu.specs.Units use chip, paint_dots, reloaded_v
+from Rattle.ppu.specs.Whole use
+    Ready, drawn_line, drawn_next, line_alike, line_ready, loads_at, plain_rest, whole_line
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, List, bit_and, eqb, false, refl
+from native.Bits use bit_and-le_right
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Fetches ----
+
+-- The cartridge after a fetch: it is shown the address, and read there in the next dot.
+-- https://www.nesdev.org/wiki/PPU_rendering#Preface
+abbrev pub asked : ℕ → Cart → Cart
+asked a d = cart_ppu_read_state (cart_ppu_addr d a) a
+
+-- After the four fetches of the column at `v`, whose tile is `name`.
+abbrev pub column_board : Ppu → ℕ → Cart → Cart
+column_board ppu name d =
+  asked (tile_addr_high ppu name)
+    (asked (bit_and (tile_addr ppu name) 16383) (asked (at_addr ppu.v) (asked (nt_addr ppu.v) d)))
+
+-- After those of sprite `i`, where `v` is `v1` from the first read on.
+abbrev pub sprite_board : ℕ → Ppu → ℕ → Cart → Cart
+sprite_board v1 ppu i d =
+  let a = sprite_addr ppu (entry_of ppu i) in
+  let first = cart_ppu_read_state (cart_ppu_addr d (nt_addr ppu.v)) (first_read ppu.v v1) in
+  asked (bit_and (a + 8) 16383) (asked (bit_and a 16383) (asked (nt_addr v1) first))
+
+-- `d` after `n` columns from column `k` on, and after `n` sprites from sprite `i` on, with the bytes that
+-- `c` answers with.
+unfoldable pub columns_board : ℕ → ℕ → Ppu → Cart → Cart → Cart
+columns_board zero _ _ _ d = d
+columns_board (suc n) k p c d =
+  let b = column_read p c in
+  columns_board n (k + 1) (take_column p b (eqb k 31)) c (column_board p b.0 d)
+
+unfoldable pub sprites_board : Bool → ℕ → ℕ → Ppu → Cart → Cart → Cart
+sprites_board _ zero _ _ _ d = d
+sprites_board pre (suc n) i p c d =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  let q = take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i (sprite_read v1 p i c) in
+  sprites_board pre n (i + 1) q c (sprite_board v1 p i d)
+
+pub board_columns :
+  (asks : ℕ → Type 0) (here : Cart → Type 0) → PlainPicture asks here →
+  (n k : ℕ) (p : Ppu) (c d : Cart) → here c → here d → AsksColumns asks n k p c →
+  (take_columns n k p d).1 ≡ columns_board n k p c d
+unfolding take_columns AsksColumns columns_board
+board_columns _ _ _ zero _ _ _ _ _ _ _ = refl
+board_columns asks here plain (suc n) k p c d hc hd ha =
+  let b = column_read p c in
+  let last = eqb k 31 in
+  let q = take_column p b last in
+  let r = column_of p d in
+  let one = plain_column asks here plain p c d hc hd ha.0 in
+  let board : r.1 ≡ column_board p b.0 d = ap (λ (x : Column). column_board p x.0 d) one.0 in
+  ap (λ (x : Column). (take_columns n (k + 1) (take_column p x last) r.1).1) one.0
+  ∙ board_columns asks here plain n (k + 1) q c r.1 hc one.1 ha.1
+  ∙ ap (columns_board n (k + 1) q c) board
+
+pub board_sprites :
+  (asks : ℕ → Type 0) (here : Cart → Type 0) → PlainPicture asks here →
+  (pre : Bool) (n i : ℕ) (p : Ppu) (c d : Cart) → here c → here d → AsksSprites asks pre n i p c →
+  (take_sprites pre n i p d).1 ≡ sprites_board pre n i p c d
+unfolding take_sprites AsksSprites sprites_board
+board_sprites _ _ _ _ zero _ _ _ _ _ _ _ = refl
+board_sprites asks here plain pre (suc n) i p c d hc hd ha =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  let next : SpriteBytes → Ppu = λ b. take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i b in
+  let r = sprite_of v1 p i d in
+  let one = plain_sprite asks here plain v1 p i c d hc hd ha.0 in
+  ap (λ (b : SpriteBytes). (take_sprites pre n (i + 1) (next b) r.1).1) one.0
+  ∙ board_sprites asks here plain pre n (i + 1) (next (sprite_read v1 p i c)) c r.1 hc one.1 ha.1
+
+-- ---- What the addresses depend on ----
+
+-- That two chips ask for the same columns: from the same place, with the same names and pattern table.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+abbrev pub SameTiles : Ppu → Ppu → Type 0
+SameTiles p q = (p.v ≡ q.v) × (p.ctrl_out ≡ q.ctrl_out) × (p.ciram ≡ q.ciram)
+
+tiles-on :
+  (n k : ℕ) (p q : Ppu) (c : Cart) → SameTiles p q → SameTiles (plain_columns n k p c) (plain_columns n k q c)
+unfolding plain_columns
+tiles-on zero _ _ _ _ h = h
+tiles-on (suc n) k p q c h =
+  let last = eqb k 31 in
+  tiles-on n (k + 1) (take_column p (column_read p c) last) (take_column q (column_read q c) last) c
+    (ap (column_v last) h.0, h.1, h.2)
+
+columns-same :
+  (n k : ℕ) (p q : Ppu) (c d : Cart) → SameTiles p q → columns_board n k p c d ≡ columns_board n k q c d
+unfolding columns_board
+columns-same zero _ _ _ _ _ _ = refl
+columns-same (suc n) k p q c d h =
+  let last = eqb k 31 in
+  let next : Ppu → Ppu = λ x. take_column x (column_read x c) last in
+  let on : ℕ → ℕ → List ℕ → Ppu = λ v ctrl names. record p { v = v; ctrl_out = ctrl; ciram = names } in
+  let shows : Ppu → Cart = λ x. column_board x (column_read x c).0 d in
+  columns-same n (k + 1) (next p) (next q) c (shows p) (ap (column_v last) h.0, h.1, h.2)
+  ∙ ap (columns_board n (k + 1) (next q) c) (λ i. shows (on (h.0 i) (h.1 i) (h.2 i)))
+
+-- That two chips ask for the same sprites: those that evaluation has found, on the same line.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+abbrev pub SameSprites : Ppu → Ppu → Type 0
+SameSprites p q =
+  (p.dot ≡ q.dot) × (p.t ≡ q.t) × (p.scanline ≡ q.scanline) × (p.spr.secondary_oam ≡ q.spr.secondary_oam)
+  × SameTiles p q
+
+abbrev after-sprite : Bool → ℕ → Ppu → Cart → Ppu
+after-sprite pre i p c =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i (sprite_read v1 p i c)
+
+after-same :
+  (pre : Bool) (i : ℕ) (p q : Ppu) (c : Cart) → SameSprites p q →
+  SameSprites (after-sprite pre i p c) (after-sprite pre i q c)
+after-same pre i p q c h =
+  let v : (after-sprite pre i p c).v ≡ (after-sprite pre i q c).v =
+    λ k. reloaded_v pre (h.0 k + 7) (h.1 k) (reloaded_v pre (h.0 k) (h.1 k) (h.4.0 k)) in
+  (ap (λ dot. dot + 8) h.0, h.1, h.2, h.3, (v, h.4.1, h.4.2))
+
+sprites-on :
+  (pre : Bool) (n i : ℕ) (p q : Ppu) (c : Cart) → SameSprites p q →
+  SameSprites (plain_sprites pre n i p c) (plain_sprites pre n i q c)
+unfolding plain_sprites
+sprites-on _ zero _ _ _ _ h = h
+sprites-on pre (suc n) i p q c h =
+  sprites-on pre n (i + 1) (after-sprite pre i p c) (after-sprite pre i q c) c (after-same pre i p q c h)
+
+sprites-same :
+  (pre : Bool) (n i : ℕ) (p q : Ppu) (c d : Cart) → SameSprites p q →
+  sprites_board pre n i p c d ≡ sprites_board pre n i q c d
+unfolding sprites_board
+sprites-same _ zero _ _ _ _ _ _ = refl
+sprites-same pre (suc n) i p q c d h =
+  let next : Ppu → Ppu = λ x. after-sprite pre i x c in
+  let shows : Ppu → Cart = λ x. sprite_board (reloaded_v pre x.dot x.t x.v) x i d in
+  let one : shows p ≡ shows q = λ k.
+    shows (record p {
+      dot = h.0 k;
+      t = h.1 k;
+      scanline = h.2 k;
+      v = h.4.0 k;
+      ctrl_out = h.4.1 k;
+      spr = record p.spr { secondary_oam = h.3 k };
+    }) in
+  sprites-same pre n (i + 1) (next p) (next q) c (shows p) (after-same pre i p q c h)
+  ∙ ap (sprites_board pre n (i + 1) (next q) c) one
+
+-- ---- A line ----
+
+-- `d` after dots 257 to 340: the sprites' fetches, the next line's first two columns, and the two names
+-- that no tile uses.
+abbrev pub loads_board : Bool → Ppu → Cart → Cart → Cart
+loads_board pre p c d =
+  let x = loads_at pre p c in
+  let a = nt_addr x.1.v in
+  asked a (asked a (columns_board 2 40 x.0 c (sprites_board pre 8 0 p c d)))
+
+pub loads_board_same :
+  (pre : Bool) (p q : Ppu) (c d : Cart) → SameSprites p q → loads_board pre p c d ≡ loads_board pre q c d
+loads_board_same pre p q c d h =
+  let s = plain_sprites pre 8 0 p c in
+  let s1 = plain_sprites pre 8 0 q c in
+  let d1 = sprites_board pre 8 0 p c d in
+  let sprites = sprites-on pre 8 0 p q c h in
+  let tiles = tiles-on 2 40 s s1 c sprites.4 in
+  let board : columns_board 2 40 s c d1 ≡ columns_board 2 40 s1 c (sprites_board pre 8 0 q c d) =
+    columns-same 2 40 s s1 c d1 sprites.4 ∙ ap (columns_board 2 40 s1 c) (sprites-same pre 8 0 p q c d h) in
+  λ i.
+    let a = nt_addr (tiles.0 i) in
+    asked a (asked a (board i))
+
+board-loads :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (pre : Bool) (p : Ppu) (c d : Cart) → here c → here d →
+  let s = take_sprites pre 8 0 p d in
+  let a = take_columns 2 40 s.0 s.1 in
+  asked (nt_addr a.0.v) (asked (nt_addr a.0.v) a.1) ≡ loads_board pre p c d
+board-loads here plain pre p c d hc hd =
+  let s = take_sprites pre 8 0 p d in
+  let on_bus = on_bus_sprites pre 8 0 p c in
+  let on_bus1 = on_bus_columns 2 40 s.0 c in
+  let sprites = plain_load OnBus here plain pre 8 0 p c d hc hd on_bus in
+  let columns = plain_take OnBus here plain 2 40 s.0 c s.1 hc sprites.1 on_bus1 in
+  let b1 = board_sprites OnBus here plain pre 8 0 p c d hc hd on_bus in
+  let b2 = board_columns OnBus here plain 2 40 s.0 c s.1 hc sprites.1 on_bus1 in
+  let ends : Ppu → Cart → Cart = λ a e. asked (nt_addr a.v) (asked (nt_addr a.v) e) in
+  (λ i. ends (columns.0 i) (b2 i))
+  ∙ (λ i. ends (plain_columns 2 40 (sprites.0 i) c) (columns_board 2 40 (sprites.0 i) c (b1 i)))
+
+pub board_rest_of_line :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d →
+  (rest_of_line p d vid).1 ≡ loads_board false p c d
+unfolding rest_of_line
+board_rest_of_line here plain p c d vid hc hd =
+  let q = (last_pixels p vid).0 in
+  board-loads here plain false q c d hc hd
+  ∙ loads_board_same false q p c d (refl, refl, refl, refl, (refl, refl, refl))
+
+-- `d` after dots 1 to 340 of a line of the picture from `p` on.
+unfoldable pub line_board : Ppu → Cart → Cart → Cart
+line_board p c d =
+  loads_board false (chip p 257 (evaluated p) (plain_columns 32 0 p c) p) c (columns_board 32 0 p c d)
+
+pub board_line :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c d : Cart) (vid : Video) → here c → here d →
+  Ready p → p.scanline < 240 → p.dot ≡ 1 → (found_on p).0 ≤ 7 →
+  (iter_dot 340 p d vid).1 ≡ line_board p c d
+unfolding line_board
+board_line here plain p c d vid hc hd ready hl dot few =
+  let on_bus = on_bus_columns 32 0 p c in
+  let r = take_columns 32 0 p d in
+  let w = paint_dots (line_window p d) 256 1 p vid in
+  let columns = plain_take OnBus here plain 32 0 p c d hc hd on_bus in
+  let seen = board_columns OnBus here plain 32 0 p c d hc hd on_bus in
+  let x : Ppu → Ppu → Ppu = λ f s. chip p 257 (evaluated p) f s in
+  let all : iter_dot 340 p d vid ≡ rest_of_line (x r.0 w.0) r.1 w.1 =
+    line_of_few p d vid ready.0 ready.1 hl dot ready.2 ready.3 ready.4 ready.5 ready.6 few in
+  (λ i. (all i).1)
+  ∙ board_rest_of_line here plain (x r.0 w.0) c r.1 w.1 hc columns.1
+  ∙ loads_board_same false (x r.0 w.0) (x r.0 p) c r.1 (refl, refl, refl, refl, (refl, refl, refl))
+  ∙ (λ i. loads_board false (x (columns.0 i) p) c (seen i))
+
+-- That two chips show a board the same line.
+abbrev pub SameLine : Ppu → Ppu → Type 0
+SameLine p q = (p.t ≡ q.t) × (p.scanline ≡ q.scanline) × (p.oam ≡ q.oam) × SameTiles p q
+
+pub line_board_same :
+  (p q : Ppu) (c d : Cart) → SameLine p q → line_board p c d ≡ line_board q c d
+unfolding line_board
+line_board_same p q c d h =
+  let x : Ppu → Ppu = λ r. chip r 257 (evaluated r) (plain_columns 32 0 r c) r in
+  let found : (found_on p).1 ≡ (found_on q).1 = ap (λ (f : Found). f.1) (found_by p q h.2 h.1 h.3.1) in
+  let tiles = tiles-on 32 0 p q c h.3 in
+  let same : SameSprites (x p) (x q) = (refl, h.0, h.1, found, (tiles.0, h.3.1, h.3.2)) in
+  loads_board_same false (x p) (x q) c (columns_board 32 0 p c d) same
+  ∙ ap (loads_board false (x q) c) (columns-same 32 0 p q c d h.3)
+
+-- ---- Many lines ----
+
+-- The address that dot 0 shows after a line from `p` on: that of the tile whose name was read last.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
+abbrev pub start_addr : Ppu → Cart → ℕ
+start_addr p c =
+  let q = record p { v = line_v p.t p.v } in
+  bit_and (tile_addr q (cart_ppu_read_val c (nt_addr q.v) q.ciram)) 16383
+
+line-name :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  let q = (drawn_line p c vid).0 in
+  q.bg.latch_nt ≡ cart_ppu_read_val c (nt_addr q.v) q.ciram
+unfolding drawn_line plain_rest
+line-name _ _ _ = refl
+
+shows-start :
+  (p : Ppu) (c : Cart) (vid : Video) → Going p c →
+  bit_and (pt_addr (drawn_line p c vid).0) 16383 ≡ start_addr p c
+shows-start p c vid h =
+  let y = (drawn_line p c vid).0 in
+  let same : crossed y ≡ worn (line_on p) (drawn_next p c vid).0 =
+    sym (next_crosses p c vid) ∙ line_keeps p c vid h in
+  let on : ℕ → ℕ → List ℕ → ℕ = λ v ctrl names.
+    bit_and (tile_addr (record p { v = v; ctrl_out = ctrl }) (cart_ppu_read_val c (nt_addr v) names)) 16383 in
+  ap (λ name. bit_and (tile_addr y name) 16383) (line-name p c vid)
+  ∙ (λ i. on (same i).v (same i).ctrl_out (same i).ciram)
+
+-- `d` after `n` lines from dot 1 on, each up to dot 1 of the next.
+unfoldable pub lines_board : ℕ → Ppu → Cart → Cart → Cart
+lines_board zero _ _ d = d
+lines_board (suc n) p c d =
+  let q = place_on n p in
+  cart_ppu_addr (line_board q c (lines_board n p c d)) (start_addr q c)
+
+pub lines_board_same :
+  (n : ℕ) (p q : Ppu) (c d : Cart) → SameLine p q → lines_board n p c d ≡ lines_board n q c d
+unfolding lines_board
+lines_board_same zero _ _ _ _ _ = refl
+lines_board_same (suc n) p q c d h =
+  let p1 = place_on n p in
+  let q1 = place_on n q in
+  let v : p1.v ≡ q1.v = λ i. lines_v n (h.0 i) (h.3.0 i) in
+  let same : SameLine p1 q1 = (h.0, ap (λ line. line + n) h.1, h.2, (v, h.3.1, h.3.2)) in
+  let line : line_board p1 c (lines_board n p c d) ≡ line_board q1 c (lines_board n q c d) =
+    line_board_same p1 q1 c (lines_board n p c d) same
+    ∙ ap (line_board q1 c) (lines_board_same n p q c d h) in
+  λ i.
+    let at = record p { t = h.0 i; v = v i; ctrl_out = h.3.1 i; ciram = h.3.2 i } in
+    cart_ppu_addr (line i) (start_addr at c)
+
+-- The line at the place `n` lines on, for a state that has come there.
+placed :
+  (n : ℕ) (p r : Ppu) (c d : Cart) → r ≡ worn (place_on n p) r → line_board r c d ≡ line_board (place_on n p) c d
+placed n p r c d at =
+  ap (λ x. line_board x c d) at
+  ∙ line_board_same (worn (place_on n p) r) (place_on n p) c d (refl, refl, refl, (refl, refl, refl))
+
+pub board_lines :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (n : ℕ) (p : Ppu) (c d : Cart) (vid : Video) → here c → here d → Going p c → p.scanline + n < 240 →
+  ((k : ℕ) → k < n → (found_on (on_row p k)).0 ≤ 7) →
+  (iter_dot (n * 341) p d vid).1 ≡ lines_board n p c d
+unfolding lines_board
+board_lines _ _ zero p _ d vid _ _ _ _ _ =
+  let no_dots : zero * 341 ≡ zero = omega in
+  let clean : iter_dot (zero * 341) p d vid ≡ (p, d, vid) =
+    ap (λ j. iter_dot j p d vid) no_dots ∙ iter_dot_zero p d vid in
+  λ i. (clean i).1
+board_lines here plain (suc n) p c d vid hc hd h hl few =
+  let m = n * 341 in
+  let r = iter_dot m p d vid in
+  let q = lines n p c vid in
+  let start : p.scanline + n < 240 = omega (hl) in
+  let sooner : (k : ℕ) → k < n → (found_on (on_row p k)).0 ≤ 7 = λ k hk. few k (omega (hk)) in
+  let before = lines_are_dots here plain n p c d vid hc hd h start sooner in
+  let board = board_lines here plain n p c d vid hc hd h start sooner in
+  let k = lines_keep n p c vid h in
+  let at : suc n * 341 ≡ m + 341 = omega in
+  let last : n < suc n = omega in
+  let line : q.0.scanline ≡ p.scanline + n = ap (λ (x : Ppu). x.scanline) k.1 in
+  let low : q.0.scanline < 240 = omega (line, hl) in
+  let here_few = row_found n p q.0 k.1 (few n last) in
+  let x = iter_dot 340 q.0 r.1 q.1 in
+  let y = drawn_line q.0 c q.1 in
+  let one = whole_line here plain q.0 r.1 q.1 before.1 k.0.0 low k.0.3 here_few in
+  let alike = line_alike here plain q.0 r.1 c q.1 before.1 hc in
+  let left = line_ready q.0 c q.1 k.0.0.7 in
+  let next : y.0.scanline < 240 = omega (left.1, line, hl) in
+  let seen : x.1 ≡ line_board q.0 c r.1 =
+    board_line here plain q.0 c r.1 q.1 hc before.1 k.0.0 low k.0.3 here_few in
+  let all : iter_dot (suc n * 341) p d vid ≡ iter_dot 341 q.0 r.1 q.1 =
+    ap (λ j. iter_dot j p d vid) at
+    ∙ iter_dot_add m 341 p d vid
+    ∙ (λ i. iter_dot 341 (before.0 i) r.1 (before.2 i)) in
+  let two : iter_dot 341 q.0 r.1 q.1 ≡ iter_dot 1 y.0 x.1 y.1 =
+    iter_dot_add 340 1 q.0 r.1 q.1
+    ∙ (λ i. iter_dot 1 (one.0 i) x.1 (one.2 i))
+    ∙ (λ i. iter_dot 1 (alike i).0 x.1 (alike i).1) in
+  let first = first_dot y.0 x.1 y.1 left.0.0 left.0.1 next left.2 left.0.2 in
+  let shows = shows-start q.0 c q.1 k.0 in
+  let place = placed n p q.0 c (lines_board n p c d) k.1 in
+  (λ i. (all i).1)
+  ∙ (λ i. (two i).1)
+  ∙ (λ i. (first i).1)
+  ∙ (λ i. cart_ppu_addr (seen i) (shows i))
+  ∙ (λ i. cart_ppu_addr (line_board q.0 c (board i)) (start_addr (k.1 i) c))
+  ∙ ap (λ x1. cart_ppu_addr x1 (start_addr (place_on n p) c)) place
+
+-- ---- From dot 0 on, and jumps ----
+
+-- `n + 1` lines from dot 0 on, up to dot 0 of the line after them.
+pub board_from_start :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (n : ℕ) (p : Ppu) (c d : Cart) (vid : Video) → here c → here d → Starting p c → p.scanline + n < 240 →
+  ((k : ℕ) → k < suc n → (found_on (on_row p k)).0 ≤ 7) →
+  (iter_dot (suc n * 341) p d vid).1
+    ≡ line_board (place_on n p) c (lines_board n p c (cart_ppu_addr d (bit_and (pt_addr p) 16383)))
+board_from_start here plain n p c d vid hc hd h hl few =
+  let a = bit_and (pt_addr p) 16383 in
+  let on_bus : a < 16384 = omega (bit_and-le_right (pt_addr p) 16383) in
+  let d1 = cart_ppu_addr d a in
+  let hd1 : here d1 = plain.0 d a on_bus hd in
+  let p1 = crossed p in
+  let going = start_going p c h in
+  let near : p.scanline < 240 = omega (hl) in
+  let m = n * 341 in
+  let at : suc n * 341 ≡ 1 + (m + 340) = omega in
+  let first : iter_dot 1 p d vid ≡ (p1, d1, vid) = first_dot p d vid h.0.0 h.0.1 near h.3 h.0.2 in
+  let few1 : (k : ℕ) → k < suc n → (found_on (on_row p1 k)).0 ≤ 7 = λ k hk.
+    subst (λ (x : Found). x.0 ≤ 7) (sym (found_by (on_row p1 k) (on_row p k) refl refl refl)) (few k hk) in
+  let sooner : (k : ℕ) → k < n → (found_on (on_row p1 k)).0 ≤ 7 = λ k hk. few1 k (omega (hk)) in
+  let r = iter_dot m p1 d1 vid in
+  let q = lines n p1 c vid in
+  let before = lines_are_dots here plain n p1 c d1 vid hc hd1 going hl sooner in
+  let board = board_lines here plain n p1 c d1 vid hc hd1 going hl sooner in
+  let k = lines_keep n p1 c vid going in
+  let line : q.0.scanline ≡ p.scanline + n = ap (λ (x : Ppu). x.scanline) k.1 in
+  let low : q.0.scanline < 240 = omega (line, hl) in
+  let last : n < suc n = omega in
+  let here_few = row_found n p1 q.0 k.1 (few1 n last) in
+  let all : iter_dot (suc n * 341) p d vid ≡ iter_dot 340 q.0 r.1 q.1 =
+    ap (λ j. iter_dot j p d vid) at
+    ∙ iter_dot_add 1 (m + 340) p d vid
+    ∙ (λ i. let x = first i in iter_dot (m + 340) x.0 x.1 x.2)
+    ∙ iter_dot_add m 340 p1 d1 vid
+    ∙ (λ i. iter_dot 340 (before.0 i) r.1 (before.2 i)) in
+  let same : SameLine p1 p = (refl, refl, refl, (refl, refl, refl)) in
+  (λ i. (all i).1)
+  ∙ board_line here plain q.0 c r.1 q.1 hc before.1 k.0.0 low k.0.3 here_few
+  ∙ ap (line_board q.0 c) board
+  ∙ placed n p1 q.0 c (lines_board n p1 c d1) k.1
+  ∙ line_board_same (place_on n p1) (place_on n p) c (lines_board n p1 c d1)
+      (refl, refl, refl, (refl, refl, refl))
+  ∙ ap (line_board (place_on n p) c) (lines_board_same n p1 p c d1 same)
+
+-- When the chip is put `n` lines on (`jump_from_start`), a board that watches the lines has to be put on as
+-- well: `e` has to be such that dot 0 there leaves it as the `n` lines would. Then it ends the same too.
+pub jump_board :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (n : ℕ) (p : Ppu) (c d e : Cart) (vid vid1 : Video) → here c → here d → here e → Starting p c →
+  p.scanline + n < 239 → ((k : ℕ) → k < suc (suc n) → (found_on (on_row p k)).0 ≤ 7) →
+  let j = place_on n p in
+  cart_ppu_addr e (bit_and (pt_addr j) 16383)
+    ≡ lines_board n p c (cart_ppu_addr d (bit_and (pt_addr p) 16383)) →
+  (iter_dot (suc (suc n) * 341) p d vid).1 ≡ (iter_dot 682 j e vid1).1
+unfolding lines_board lines_v
+jump_board here plain n p c d e vid vid1 hc hd he h hl few put =
+  let j = place_on n p in
+  let d1 = cart_ppu_addr d (bit_and (pt_addr p) 16383) in
+  let e1 = cart_ppu_addr e (bit_and (pt_addr j) 16383) in
+  let far : p.scanline + suc n < 240 = omega (hl) in
+  let far1 : p.scanline + n + 1 < 240 = omega (hl) in
+  let there : Starting j c = (h.0, (h.1.0, h.1.1, lines_small n p.t p.v h.1.2, h.1.3), h.2, h.3, h.4) in
+  let few1 : (k : ℕ) → k < 2 → (found_on (on_row j k)).0 ≤ 7 = λ k hk.
+    let line : p.scanline + n + k ≡ p.scanline + (n + k) = omega in
+    let less : n + k < suc (suc n) = omega (hk) in
+    subst (λ (x : Found). x.0 ≤ 7) (sym (found_by (on_row j k) (on_row p (n + k)) refl line refl))
+      (few (n + k) less) in
+  let whole = board_from_start here plain (suc n) p c d vid hc hd h far few in
+  let jumped = board_from_start here plain 1 j c e vid1 hc he there far1 few1 in
+  let on : Cart → Cart = λ x. cart_ppu_addr x (start_addr j c) in
+  let no_line : j.scanline + 0 ≡ j.scanline = omega in
+  let one : lines_board (suc n) p c d1 ≡ lines_board 1 j c e1 =
+    (λ i. on (line_board j c (sym put i)))
+    ∙ ap on (sym (line_board_same (place_on 0 j) j c e1 (refl, no_line, refl, (refl, refl, refl)))) in
+  let line1 : p.scanline + suc n ≡ p.scanline + n + 1 = omega in
+  let two : line_board (place_on (suc n) p) c (lines_board 1 j c e1)
+      ≡ line_board (place_on 1 j) c (lines_board 1 j c e1) =
+    line_board_same (place_on (suc n) p) (place_on 1 j) c (lines_board 1 j c e1)
+      (refl, line1, refl, (refl, refl, refl)) in
+  whole ∙ ap (line_board (place_on (suc n) p) c) one ∙ two ∙ sym jumped

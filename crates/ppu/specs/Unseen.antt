@@ -1,0 +1,285 @@
+-- The pre-render line from dot 2 on, in closed form. Nothing is cleared or evaluated on it, but the
+-- secondary OAM's address counts as if it were, and OAM shows that memory's first byte in the end
+-- (`passes`). The background fetches as in the picture (`unseen_line`, and for a plain cartridge
+-- `plain_unseen_line`). What comes after dot 256 is in `Ends` (`rest_of_frame_dots`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use at_addr, nt_addr
+from Rattle.ppu.specs.Choice use cond_holds, cond_out, eqb_no, leb_no, leb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Columns use
+    Column, at_addr_small, column_from_name, end_column, fetched, rest_of_column, settled_rest,
+    take_columns, tile_addr, tile_addr_high
+from Rattle.ppu.specs.Commute use iter_dot
+from Rattle.ppu.specs.Lines use sprite_column, sprite_dots_add
+from Rattle.ppu.specs.Many use settled
+from Rattle.ppu.specs.Plain use OnBus, PlainPicture, on_bus_columns, plain_columns, plain_fetch, plain_take
+from Rattle.ppu.specs.Sprites use
+    spr_inc_oam2_addr, spr_pre_render_body, spr_pre_render_step, spr_restart_secondary,
+    spr_secondary_byte
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.specs.Units use
+    chip, fetch_dots, raise, sprite_dot, sprite_dots, take_row, unseen_dots
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, not, refl, true, ◌&&◌, ◌||◌
+from native.Bits use bit_and-le_right, bit_or-lt-two-pow
+from native.List use get_or
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The sprite unit ----
+
+-- The sprite unit after dot 256 of the pre-render line. A sprite's fetch would take its row and tile
+-- from the first byte of secondary OAM, which OAM has shown since dot 65.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub passed : Ppu → Ppu
+passed p =
+  let first = get_or p.spr.secondary_oam 0 0 in
+  record p {
+    sprite_overflow = cond p.sprite_overflow_pending true p.sprite_overflow;
+    sprite_overflow_pending = false;
+    spr = record p.spr {
+      oam2_addr = 0;
+      oam2_overflow = false;
+      eval_copy_step = 0;
+      eval_end = false;
+      oam_read_latch = first;
+      fetch_row = (bit_and p.scanline 255 + 65536 - first) % 65536;
+      fetch_tile = first;
+    };
+  }
+
+-- The byte that OAM shows, and the row and the tile that a sprite's fetch would take.
+abbrev Shown : Type 0
+Shown = ℕ × ℕ × ℕ
+
+-- `e` in these dots: secondary OAM's address is `a`, and `o` says that it has wrapped.
+abbrev passing : Ppu → ℕ → Bool → ℕ → Bool → Shown → Ppu
+passing e a o s b r = record e {
+  sprite_overflow = cond e.sprite_overflow_pending true e.sprite_overflow;
+  sprite_overflow_pending = false;
+  spr = record e.spr {
+    oam2_addr = a;
+    oam2_overflow = o;
+    eval_copy_step = s;
+    eval_end = b;
+    oam_read_latch = r.0;
+    fetch_row = r.1;
+    fetch_tile = r.2;
+  };
+}
+
+-- `spr_pre_render_step` with its tests as arguments: `counts` for the address, `clears` for dots 1 to 64
+-- and `turns` for the dots after which the address starts over.
+abbrev pass : Bool → Bool → Bool → Ppu → Ppu
+pass counts clears turns x =
+  let p1 = cond counts (spr_inc_oam2_addr x) x in
+  let p2 = cond clears (record p1 { spr = record p1.spr { eval_copy_step = 0; eval_end = false } }) p1 in
+  let p3 = record p2 { spr = record p2.spr { oam_read_latch = cond clears 255 (spr_secondary_byte p2) } } in
+  record x { spr = (cond turns (spr_restart_secondary p3) p3).spr }
+
+-- One of dots 1 to 63.
+early-dot :
+  (e : Ppu) (a : ℕ) (o : Bool) (s : ℕ) (b : Bool) (r : Shown) (d : ℕ) → d < 64 →
+  (a1 : ℕ) × (o1 : Bool) × (r1 : Shown)
+    × (sprite_dot spr_pre_render_step (passing e a o s b r) d ≡ passing e a1 o1 0 false r1)
+unfolding spr_pre_render_body
+early-dot e a o s b r d hd =
+  let x = passing e a o s b r in
+  let even = eqb (bit_and d 1) 0 in
+  let takes = eqb (bit_and d 7) 2 in
+  let p1 = cond even (spr_inc_oam2_addr x) x in
+  let row = (bit_and e.scanline 255 + 65536 - r.0) % 65536 in
+  let new : ℕ × ℕ = (cond (not (eqb s 0)) (bit_or row 32768) row, 255) in
+  let old : ℕ × ℕ = (r.1, r.2) in
+  let k = cond takes new old in
+  let not64 : eqb d 64 ≡ false = eqb_no d 64 (λ q. omega (q, hd)) in
+  let not256 : eqb d 256 ≡ false = eqb_no d 256 (λ q. omega (q, hd)) in
+  let same : pass even true false x ≡ passing e p1.spr.oam2_addr p1.spr.oam2_overflow 0 false (255, r.1, r.2) =
+    cond_holds
+      (λ (q : Ppu).
+        record x { spr = record q.spr { eval_copy_step = 0; eval_end = false; oam_read_latch = 255 } }
+          ≡ passing e q.spr.oam2_addr q.spr.oam2_overflow 0 false (255, r.1, r.2))
+      even (spr_inc_oam2_addr x) x refl refl in
+  (p1.spr.oam2_addr, p1.spr.oam2_overflow, (255, k.0, k.1),
+   (λ i. take_row x
+      (pass (ltb_yes d 64 hd i && even) (leb_yes d 64 (omega (hd)) i) (not64 i || not256 i) x) d)
+   ∙ ap (λ q. take_row x q d) same
+   ∙ cond_out takes new old
+       (λ y. passing e p1.spr.oam2_addr p1.spr.oam2_overflow 0 false (255, y.0, y.1)) _ _ refl refl)
+
+early-dots :
+  (n : ℕ) (e : Ppu) (a : ℕ) (o : Bool) (s : ℕ) (b : Bool) (r : Shown) (d : ℕ) → d + suc n ≤ 64 →
+  (a1 : ℕ) × (o1 : Bool) × (r1 : Shown)
+    × (sprite_dots spr_pre_render_step (suc n) d (passing e a o s b r) ≡ passing e a1 o1 0 false r1)
+unfolding sprite_dots
+early-dots zero e a o s b r d h = early-dot e a o s b r d (omega (h))
+early-dots (suc n) e a o s b r d h =
+  let one = early-dot e a o s b r d (omega (h)) in
+  let rest = early-dots n e one.0 one.1 0 false one.2 (d + 1) (omega (h)) in
+  (rest.0, rest.1, rest.2, ap (sprite_dots spr_pre_render_step (suc n) (d + 1)) one.3 ∙ rest.3)
+
+-- Dot 64 starts the address over, and dot 65 shows the byte there.
+turned :
+  (e : Ppu) (a : ℕ) (o : Bool) (r : Shown) →
+  sprite_dots spr_pre_render_step 2 64 (passing e a o 0 false r)
+    ≡ passing e 0 false 0 false (get_or e.spr.secondary_oam 0 0, r.1, r.2)
+unfolding sprite_dots spr_pre_render_body
+turned _ _ _ _ = refl
+
+-- One of dots 66 to 255.
+late-dot :
+  (e : Ppu) (old : ℕ × ℕ) (d : ℕ) → 64 < d → d < 256 →
+  let first = get_or e.spr.secondary_oam 0 0 in
+  (k : ℕ × ℕ)
+  × (sprite_dot spr_pre_render_step (passing e 0 false 0 false (first, old.0, old.1)) d
+      ≡ passing e 0 false 0 false (first, k.0, k.1))
+unfolding spr_pre_render_body
+late-dot e old d h1 h2 =
+  let first = get_or e.spr.secondary_oam 0 0 in
+  let x = passing e 0 false 0 false (first, old.0, old.1) in
+  let even = eqb (bit_and d 1) 0 in
+  let takes = eqb (bit_and d 7) 2 in
+  let new : ℕ × ℕ = ((bit_and e.scanline 255 + 65536 - first) % 65536, first) in
+  let not64 : eqb d 64 ≡ false = eqb_no d 64 (λ q. omega (q, h1)) in
+  let not256 : eqb d 256 ≡ false = eqb_no d 256 (λ q. omega (q, h2)) in
+  (cond takes new old,
+   (λ i. take_row x (pass (ltb_no d 64 (omega (h1)) i && even) (leb_no d 64 h1 i) (not64 i || not256 i) x) d)
+   ∙ cond_out takes new old (λ y. passing e 0 false 0 false (first, y.0, y.1)) _ _ refl refl)
+
+late-dots :
+  (n : ℕ) (e : Ppu) (old : ℕ × ℕ) (d : ℕ) → 64 < d → d + n ≤ 256 →
+  let first = get_or e.spr.secondary_oam 0 0 in
+  (k : ℕ × ℕ)
+  × (sprite_dots spr_pre_render_step n d (passing e 0 false 0 false (first, old.0, old.1))
+      ≡ passing e 0 false 0 false (first, k.0, k.1))
+unfolding sprite_dots
+late-dots zero _ old _ _ _ = (old, refl)
+late-dots (suc n) e old d h1 h2 =
+  let one = late-dot e old d h1 (omega (h2)) in
+  let rest = late-dots n e one.0 (d + 1) (omega (h1)) (omega (h2)) in
+  (rest.0, ap (sprite_dots spr_pre_render_step n (d + 1)) one.1 ∙ rest.1)
+
+-- Dots 249 to 256: the last row is taken in the second.
+last-column :
+  (e : Ppu) (old : ℕ × ℕ) →
+  let first = get_or e.spr.secondary_oam 0 0 in
+  sprite_dots spr_pre_render_step 8 249 (passing e 0 false 0 false (first, old.0, old.1))
+    ≡ passing e 0 false 0 false (first, (bit_and e.scanline 255 + 65536 - first) % 65536, first)
+unfolding spr_pre_render_body
+last-column e old =
+  let first = get_or e.spr.secondary_oam 0 0 in
+  sprite_column spr_pre_render_step 249 (passing e 0 false 0 false (first, old.0, old.1)) refl
+
+-- The overflow flag that waits goes up in the first dot, whatever else happens.
+raised-at : (n dot : ℕ) (p : Ppu) →
+  sprite_dots spr_pre_render_step (suc n) dot p ≡ sprite_dots spr_pre_render_step (suc n) dot (raise p)
+unfolding sprite_dots
+raised-at _ _ _ = refl
+
+-- Dots 2 to 256 of the pre-render line, from any state.
+pub passes : (p : Ppu) → sprite_dots spr_pre_render_step 255 2 p ≡ passed p
+passes p =
+  let step = spr_pre_render_step in
+  let first = get_or p.spr.secondary_oam 0 0 in
+  let shown : Shown = (p.spr.oam_read_latch, p.spr.fetch_row, p.spr.fetch_tile) in
+  let x = passing p p.spr.oam2_addr p.spr.oam2_overflow p.spr.eval_copy_step p.spr.eval_end shown in
+  let early = early-dots 61 p p.spr.oam2_addr p.spr.oam2_overflow p.spr.eval_copy_step p.spr.eval_end shown 2 omega in
+  let y = passing p early.0 early.1 0 false early.2 in
+  let old : ℕ × ℕ = (early.2.1, early.2.2) in
+  let z = passing p 0 false 0 false (first, old.0, old.1) in
+  let late = late-dots 183 p old 66 omega omega in
+  raised-at 254 2 p
+  ∙ sprite_dots_add step 62 193 2 x
+  ∙ ap (sprite_dots step 193 64) early.3
+  ∙ sprite_dots_add step 2 191 64 y
+  ∙ ap (sprite_dots step 191 66) (turned p early.0 early.1 early.2)
+  ∙ sprite_dots_add step 183 8 66 z
+  ∙ ap (sprite_dots step 8 249) late.1
+  ∙ last-column p late.0
+
+-- ---- The line ----
+
+-- Dots 2 to 256 of the pre-render line with rendering on, but for the decay of the I/O latch. The address
+-- of the first name is on the bus since dot 1.
+-- https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+pub unseen_line :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true →
+  p.scanline ≡ (region_timing p.region).pre_render_line → p.dot ≡ 2 →
+  let b = rest_of_column 0 p c in
+  let r = take_columns 31 1 b.0 b.1 in
+  iter_dot 255 p c vid ≡ (chip p 257 (passed p) r.0 p, r.1, vid)
+unseen_line p c vid hs on hl hd =
+  let b = rest_of_column 0 p c in
+  let r = take_columns 31 1 b.0 b.1 in
+  let fetches : fetch_dots 255 2 p c ≡ r = settled_rest 31 0 p c hs on in
+  unseen_dots 255 p c vid hs on hl (omega (hd)) (omega (hd))
+  ∙ (λ i.
+      let x = fetch_dots 255 (hd i) p c in
+      (chip p (hd i + 255) (sprite_dots spr_pre_render_step 255 (hd i) p) x.0 p, x.1, vid))
+  ∙ (λ i.
+      let x = fetches i in
+      (chip p 257 (passes p i) x.0 p, x.1, vid))
+
+-- ---- For a plain cartridge ----
+
+-- The column at `v` when its first dot is over, with the bytes that `c` answers with when it is asked at
+-- once.
+abbrev pub read_from_name : Ppu → Cart → Column
+read_from_name ppu c =
+  let name = cart_ppu_read_val c (bit_or (bit_and (nt_addr ppu.v) 16128) ppu.addr_latch) ppu.ciram in
+  (name, cart_ppu_read_val c (at_addr ppu.v) ppu.ciram,
+   cart_ppu_read_val c (bit_and (tile_addr ppu name) 16383) ppu.ciram,
+   cart_ppu_read_val c (tile_addr_high ppu name) ppu.ciram)
+
+pub plain_from_name :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c d : Cart) → here c → here d → p.addr_latch < 256 →
+  let r = column_from_name p d in
+  (r.0 ≡ read_from_name p c) × here r.1
+plain_from_name here plain p c d hc hd hl =
+  let ciram = p.ciram in
+  let high = bit_and (nt_addr p.v) 16128 in
+  let at = bit_or high p.addr_latch in
+  let b1 : high < 16384 = omega (bit_and-le_right (nt_addr p.v) 16128) in
+  let b2 : bit_and at 16383 < 16384 = omega (bit_and-le_right at 16383) in
+  let first = plain.2 d c at ciram (bit_or-lt-two-pow 14 high p.addr_latch b1 (omega (hl))) hd hc in
+  let d1 = cart_ppu_read_state d (bit_and at 16383) in
+  let name = cart_ppu_read_val c at ciram in
+  let low : ℕ → ℕ = λ n. bit_and (tile_addr p n) 16383 in
+  let b3 : low name < 16384 = omega (bit_and-le_right (tile_addr p name) 16383) in
+  let b4 : tile_addr_high p name < 16384 = omega (bit_and-le_right ((tile_addr p name + 8) % 65536) 16383) in
+  let s2 = plain_fetch OnBus here plain (at_addr p.v) ciram c d1 (at_addr_small p.v) hc
+    (plain.1 d (bit_and at 16383) b2 hd) in
+  let r2 = fetched (at_addr p.v) ciram d1 in
+  let s3 = plain_fetch OnBus here plain (low name) ciram c r2.1 b3 hc s2.1 in
+  let r3 = fetched (low name) ciram r2.1 in
+  let s4 = plain_fetch OnBus here plain (tile_addr_high p name) ciram c r3.1 b4 hc s3.1 in
+  let rest : ℕ → (Column × Cart) = λ n.
+    let lo = fetched (low n) ciram r2.1 in
+    let hi = fetched (tile_addr_high p n) ciram lo.1 in
+    ((n, r2.0, lo.0, hi.0), hi.1) in
+  subst (λ n. let r = rest n in (r.0 ≡ read_from_name p c) × here r.1) (sym first)
+    ((λ i. (name, s2.0 i, s3.0 i, s4.0 i)), s4.1)
+
+-- The same dots of the pre-render line, where every byte is read from the cartridge as it stands at dot 2.
+pub plain_unseen_line :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c : Cart) (vid : Video) → here c →
+  settled p ≡ true → p.rendering_active ≡ true →
+  p.scanline ≡ (region_timing p.region).pre_render_line → p.dot ≡ 2 → p.addr_latch < 256 →
+  let r = iter_dot 255 p c vid in
+  let f = plain_columns 31 1 (end_column p (read_from_name p c) false) c in
+  (r.0 ≡ chip p 257 (passed p) f p) × here r.1 × (r.2 ≡ vid)
+plain_unseen_line here plain p c vid hc hs on hl hd ha =
+  let b = rest_of_column 0 p c in
+  let first = plain_from_name here plain p c c hc hc ha in
+  let more = plain_take OnBus here plain 31 1 b.0 c b.1 hc first.1 (on_bus_columns 31 1 b.0 c) in
+  let all = unseen_line p c vid hs on hl hd in
+  let same = more.0 ∙ ap (λ k. plain_columns 31 1 (end_column p k false) c) first.0 in
+  ((λ i. (all i).0) ∙ (λ i. chip p 257 (passed p) (same i) p), subst here (λ i. (sym all i).1) more.1,
+   (λ i. (all i).2))

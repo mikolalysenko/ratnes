@@ -1,0 +1,233 @@
+-- What the functions in `crates/cpu/src/stir.rt` promise: whole rounds, taken at
+-- once, of five loops in which a program waits for the next frame and stirs a
+-- random number meanwhile. A round changes registers, flags, latches and memory
+-- as its instructions do one by one (`Went` in `BlockStage`).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use cond, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+from Rattle.cpu.types use block-Map as Map, block-Regs as Regs
+from Rattle.cpu.specs.Block use Env, calm, env
+from Rattle.cpu.specs.BlockStage use Fine, Went
+from Rattle.cpu.specs.CycleStep use is_official_opcode
+from Rattle.cpu.specs.Ops use adc_p, set_nz_p, with_flag
+
+-- The 36 bytes of the program from `pc` on are in one page of ROM, from `at` on,
+-- and plain.
+abbrev pub Lies : Env → ℕ → ℕ → Type 0
+Lies env pc at =
+    (32768 ≤ pc) × (pc < 65536) × (pc % 4096 ≤ 4060)
+    × ((page : ℕ)
+      × (get_elem? env.map.prg ((pc / 4096) % 8) ≡ some page)
+      × (at ≡ page + pc % 4096))
+    × (at + 35 < length env.prg)
+    × (pc + 35 < env.map.top)
+
+-- Four bytes in a row, `i` after `at`, are those of `word`, the first lowest.
+abbrev pub Four : List ℕ → ℕ → ℕ → ℕ → Type 0
+Four prg at i word =
+    (get_elem? prg (at + i) ≡ some (word % 256))
+    × (get_elem? prg (at + (i + 1)) ≡ some (word / 256 % 256))
+    × (get_elem? prg (at + (i + 2)) ≡ some (word / 65536 % 256))
+    × (get_elem? prg (at + (i + 3)) ≡ some (word / 16777216))
+
+-- Whole rounds of a loop, or nothing at all.
+abbrev pub Stirred : Env → ℕ → Regs → List ℕ → Regs → List ℕ → Type 0
+Stirred env stop r0 ram0 r1 ram1 =
+    ((wram : List ℕ) → Went env r0 ram0 wram r1 ram1 wram 0)
+    × (r0.t ≤ r1.t)
+    × (r1.t ≤ stop + 8)
+    × (Fine r1 × (r1.code < 256))
+    × (calm env.map.irq r1.p ≡ true)
+    × (r0.t < r1.t → is_official_opcode r1.code ≡ true)
+    × (r1.changed ≡ false → (r1 ≡ r0) × (ram1 ≡ ram0))
+
+-- The same for a program that lies at `at` in `prg`, wherever the map has it.
+abbrev pub StirredAt : List ℕ → ℕ → ℕ → Regs → List ℕ → Regs → List ℕ → Type 0
+StirredAt prg at stop r0 ram0 r1 ram1 =
+    (map : Map) → Lies (env prg map) r0.pc at → calm map.irq r0.p ≡ true
+    → Stirred (env prg map) stop r0 ram0 r1 ram1
+
+-- ---------------------------------------------------------------------------
+-- A counter
+-- ---------------------------------------------------------------------------
+
+-- `inc x; clc; lda x; adc y; sta x; jmp`, from `pc` on, in 19 cycles:
+--   E6 x 18 A5 | x 65 y 85 | x 4C lo hi
+abbrev pub Counts : List ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Counts prg at pc x y =
+    Four prg at 0 (2769813734 + x * 256)
+    × Four prg at 4 (2231395584 + x + y * 65536)
+    × Four prg at 8 (19456 + x + pc * 65536)
+
+-- The registers after such rounds, in front of cycle `t`: the last `inc` has made
+-- `v` of the byte at `x`, and `w` is the one at `y`.
+abbrev pub counted : Regs → ℕ → ℕ → ℕ → Regs
+counted r v w t = record r {
+  a = (v + w) % 256; p = adc_p r.p v w false; «data» = v; addr_lo = r.pc % 256;
+  code = 76; t = t; last = r.pc + 11; changed = true;
+}
+
+-- What the last `inc` makes of `v` if `more` rounds come before it.
+abbrev pub counted_to : ℕ → ℕ → ℕ → ℕ
+counted_to v w more = (v + more * (w + 1) + 1) % 256
+
+-- ---------------------------------------------------------------------------
+-- A shift register
+-- ---------------------------------------------------------------------------
+
+-- Sixteen bits in `a` and `b` shift right, and the sum of bit 1 of both comes in.
+-- From `pc` on, with four bytes for the case that all are 0:
+--   A5 a 05 b | D0 04 .. .. | .. .. A5 a | 29 02 8D mid | mid A5 b 29 | 02 4D mid mid
+--   | 18 F0 01 38 | 66 a 66 b | 4C lo hi
+-- `lda a; ora b; bne +4; ..; lda a; and #2; sta mid; lda b; and #2; eor mid; clc;
+-- beq +1; sec; ror a; ror b; jmp`, in 45 cycles, or 46 if the sum is 1.
+abbrev pub Rolls : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Rolls prg at pc a b mid =
+    Four prg at 0 (327845 + a * 256 + b * 16777216)
+    × Four prg at 2 (80740357 + b * 256)
+    × Four prg at 10 (36241573 + a * 256)
+    × Four prg at 14 (2768240781 + mid * 256)
+    × Four prg at 18 (1291987200 + b)
+    × Four prg at 22 (4028104704 + mid)
+    × Four prg at 26 (6699009 + a * 16777216)
+    × Four prg at 27 (1711302200 + a * 65536)
+    × Four prg at 31 (19456 + b + pc * 65536)
+
+-- The three bytes that it changes are different ones, and both branches stay in
+-- their pages.
+abbrev pub Apart : ℕ → ℕ → ℕ → ℕ → Type 0
+Apart pc a b mid =
+    (a ≡ b → ⊥) × (mid ≡ a → ⊥) × (mid ≡ b → ⊥) × (mid < 2048)
+    × ((pc + 10) / 256 ≡ (pc + 6) / 256)
+    × ((pc + 28) / 256 ≡ (pc + 27) / 256)
+
+-- The registers after such rounds, in front of cycle `t`: the last has left `x`
+-- and `y`, and shifted out `c`. The bit that came in is the highest of `x`.
+abbrev pub rolled : Regs → ℕ → ℕ → ℕ → ℕ → ℕ → Regs
+rolled r mid x y c t = record r {
+  a = x / 128 * 2; p = set_nz_p (with_flag r.p 1 (eqb c 1)) y; «data» = y;
+  addr_lo = r.pc % 256;
+  addr_hi = cond (ltb x 128) ((r.pc + 28) / 256) (mid / 256);
+  code = 76; t = t; last = r.pc + 34; changed = true;
+}
+
+-- And work RAM: `k` is bit 1 of what the last round found at `a`.
+abbrev pub rolled_ram : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+rolled_ram ram a b mid x y k = set (set (set ram mid k) a x) b y
+
+-- What holds in front of each round: `x` and `y` are the register, in cycle `t`,
+-- and nothing has happened yet, or all that the last round left is known.
+abbrev pub Rolling :
+    List ℕ → ℕ → ℕ → Regs → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Rolling prg at stop r0 ram0 a b mid x y k c t =
+    (x < 256) × (y < 256) × (k < 256) × (c < 2) × (r0.t ≤ t) × (t ≤ stop + 8)
+    × (((t ≡ r0.t) × (get_elem? ram0 a ≡ some x) × (get_elem? ram0 b ≡ some y))
+      ⊎ ((r0.t < t)
+        × ((map : Map) (wram : List ℕ) → Lies (env prg map) r0.pc at → calm map.irq r0.p ≡ true
+          → Went (env prg map) r0 ram0 wram
+              (rolled r0 mid x y c t) (rolled_ram ram0 a b mid x y k) wram 0)))
+
+-- ---------------------------------------------------------------------------
+-- Loops that a branch keeps going
+-- ---------------------------------------------------------------------------
+
+-- Whether the branch `code` is gone after a load of `v`: `bpl`, `bmi`, `bne`, `beq`.
+abbrev pub Goes : ℕ → ℕ → Type 0
+Goes code v =
+    ((code ≡ 16) × (v < 128))
+    ⊎ ((code ≡ 48) × (128 ≤ v))
+    ⊎ ((code ≡ 208) × (v ≡ 0 → ⊥))
+    ⊎ ((code ≡ 240) × (v ≡ 0))
+
+-- `inc x; lda y; b.. back`, from `pc` on, in 11 cycles:
+--   E6 x A5 y | code FA
+abbrev pub Ticks : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Ticks prg at pc x y code =
+    Four prg at 0 (10813670 + x * 256 + y * 16777216)
+    × Four prg at 2 (4194304165 + y * 256 + code * 65536)
+    × ((pc + 6) / 256 ≡ pc / 256)
+
+-- The registers after such rounds, in front of cycle `t`: `u` is the byte at `y`.
+abbrev pub ticked : Regs → ℕ → ℕ → ℕ → ℕ → Regs
+ticked r y u code t = record r {
+  a = u; p = set_nz_p r.p u; «data» = 250; addr_lo = y; addr_hi = r.pc / 256; code = code; t = t;
+  last = r.pc + 6; changed = true;
+}
+
+-- `inc x; lda x; cmp #$80; rol x; lda y; b.. back`, from `pc` on, in 21 cycles:
+--   E6 x A5 x | C9 80 26 x | A5 y code F4
+abbrev pub Spins : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Spins prg at pc x y code =
+    Four prg at 0 (10813670 + x * 256 + x * 16777216)
+    × Four prg at 4 (2523337 + x * 16777216)
+    × Four prg at 8 (4093640869 + y * 256 + code * 65536)
+    × ((pc + 12) / 256 ≡ pc / 256)
+
+-- The registers after such rounds: the last has turned `c` round.
+abbrev pub spun : Regs → ℕ → ℕ → ℕ → ℕ → ℕ → Regs
+spun r y u code c t = record r {
+  a = u; p = set_nz_p (with_flag r.p 1 (eqb c 1)) u; «data» = 244; addr_lo = y;
+  addr_hi = r.pc / 256; code = code; t = t; last = r.pc + 12; changed = true;
+}
+
+-- What a round makes of `v`: one more, and turned.
+abbrev pub turned : ℕ → ℕ
+turned v = (v + 1) % 256 % 128 * 2 + (v + 1) % 256 / 128
+
+-- What holds in front of each round, as in `Rolling`: `v` is at `x`.
+abbrev pub Spinning :
+    List ℕ → ℕ → ℕ → Regs → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Spinning prg at stop r0 ram0 x y u code v c t =
+    (v < 256) × (c < 2) × (r0.t ≤ t) × (t ≤ stop + 8)
+    × (((t ≡ r0.t) × (get_elem? ram0 x ≡ some v))
+      ⊎ ((r0.t < t)
+        × ((map : Map) (wram : List ℕ) → Lies (env prg map) r0.pc at → calm map.irq r0.p ≡ true
+          → Went (env prg map) r0 ram0 wram (spun r0 y u code c t) (set ram0 x v) wram 0)))
+
+-- ---------------------------------------------------------------------------
+-- A loop that calls
+-- ---------------------------------------------------------------------------
+
+-- `jsr to; jmp pc`, from `pc` on:
+--   20 lo hi 4C | lo hi
+abbrev pub Jumps : List ℕ → ℕ → ℕ → ℕ → Type 0
+Jumps prg at pc to =
+    Four prg at 0 (1275068448 + to * 256)
+    × Four prg at 2 (19456 + to / 256 + pc * 65536)
+
+-- `lda x; asl; asl; clc; adc x; clc; adc #k; sta x; rts`:
+--   A5 x 0A 0A | 18 65 x 18 | 69 k 85 x | 60
+-- 34 cycles with the call and the jump.
+abbrev pub Fives : List ℕ → ℕ → ℕ → ℕ → Type 0
+Fives prg at x k =
+    Four prg at 0 (168427685 + x * 256)
+    × Four prg at 4 (402679064 + x * 65536)
+    × Four prg at 8 (8716393 + k * 256 + x * 16777216)
+    × Four prg at 9 (1610646784 + k + x * 65536)
+
+-- The registers after such rounds: the last has added `k` to `five`.
+abbrev pub fived : Regs → ℕ → ℕ → ℕ → Regs
+fived r five k t = record r {
+  a = (five + k) % 256; p = adc_p r.p five k false; addr_lo = r.pc % 256; code = 76; t = t;
+  last = r.pc + 5; changed = true;
+}
+
+-- And work RAM: the return address is still under the stack.
+abbrev pub fived_ram : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+fived_ram ram pc s x v =
+    set (set (set ram (256 + s) ((pc + 2) / 256)) (256 + (s + 255) % 256) ((pc + 2) % 256)) x v
+
+-- What holds in front of each round, as in `Rolling`: `v` is at `x`.
+abbrev pub Calling : Env → ℕ → Regs → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Calling env stop r0 ram0 x k five v t =
+    (v < 256) × (five < 256) × (r0.t ≤ t) × (t ≤ stop + 8)
+    × (((t ≡ r0.t) × (get_elem? ram0 x ≡ some v))
+      ⊎ ((r0.t < t) × (v ≡ (five + k) % 256)
+        × ((wram : List ℕ)
+          → Went env r0 ram0 wram (fived r0 five k t) (fived_ram ram0 r0.pc r0.s x v) wram 0)))

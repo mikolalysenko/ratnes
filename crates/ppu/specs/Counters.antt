@@ -1,0 +1,211 @@
+-- The sprites' counters from line to line. Dot 340 starts them (`restart_is_fresh`), so at dot 1 of the
+-- next line a slot's flag says whether its counter stands at 0 (`Fresh`), and a sprite at `x` shows in
+-- columns `x` to `x + 7` (`front_in_line`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Preface
+-- - https://www.nesdev.org/wiki/PPU_sprite_priority
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use pt_addr
+from Rattle.ppu.specs.Choice use elim_bool
+from Rattle.ppu.specs.Ends use asked_at, restart_shots, restarted, take_names
+from Rattle.ppu.specs.Evaluation use evaluated
+from Rattle.ppu.specs.Front use
+    Sized, fresh_wait, front_after_closed, front_first, shot_of, shot_pixel, sized_after
+from Rattle.ppu.specs.Lines use peeked
+from Rattle.ppu.specs.Loads use last_pixels, last_pixels_closed, take_sprite
+from Rattle.ppu.specs.Pipeline use front_after, painted, pair_length
+from Rattle.ppu.specs.Plain use plain_columns, plain_sprites, plain_window, sprite_read
+from Rattle.ppu.specs.Sprites use spr_counting_reset_steps, spr_show_secondary
+from Rattle.ppu.specs.Units use chip, raise, reloaded_v, shots_of
+from Rattle.ppu.specs.Whole use
+    Loaded, drawn_line, drawn_next, frame_done, line_done, loads_at, plain_rest
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff
+from native.List use ext_get_or, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Eight counters ----
+
+-- `on` where the flags of `n` slots from `i` on say whether their counters in `x` stand at 0.
+unfoldable pub fresh_flags : ℕ → ℕ → List ℕ → List Bool → List Bool
+fresh_flags zero _ _ on = on
+fresh_flags (suc n) i x on = fresh_flags n (i + 1) x (set on i (eqb (get_or x i 0) 0))
+
+pub resets_are :
+  (n i : ℕ) (s : Ppu) →
+  spr_counting_reset_steps n i s
+    ≡ record s { spr = record s.spr { active = fresh_flags n i s.spr.x s.spr.active } }
+unfolding fresh_flags
+resets_are zero _ _ = refl
+resets_are (suc n) i s =
+  let on = set s.spr.active i (eqb (get_or s.spr.x i 0) 0) in
+  resets_are n (i + 1) (record s { spr = record s.spr { active = on } })
+
+flags-length : (n i : ℕ) (x : List ℕ) (on : List Bool) → length (fresh_flags n i x on) ≡ length on
+unfolding fresh_flags
+flags-length zero _ _ _ = refl
+flags-length (suc n) i x on =
+  let v = eqb (get_or x i 0) 0 in
+  flags-length n (i + 1) x (set on i v) ∙ length-set on i v
+
+other-flag :
+  (n i j : ℕ) (x : List ℕ) (on : List Bool) → j < i →
+  get_or (fresh_flags n i x on) j false ≡ get_or on j false
+unfolding fresh_flags
+other-flag zero _ _ _ _ _ = refl
+other-flag (suc n) i j x on h =
+  let v = eqb (get_or x i 0) 0 in
+  other-flag n (i + 1) j x (set on i v) (omega (h)) ∙ get_or-set-ne on i j v false (λ e. omega (e, h))
+
+own-flag :
+  (n i j : ℕ) (x : List ℕ) (on : List Bool) → i ≤ j → j < i + n → j < length on →
+  get_or (fresh_flags n i x on) j false ≡ eqb (get_or x j 0) 0
+unfolding fresh_flags
+own-flag zero i j _ _ h1 h2 _ = absurd (omega (h1, h2))
+own-flag (suc n) i j x on h1 h2 h3 =
+  let v = eqb (get_or x i 0) 0 in
+  elim_bool (leb j i)
+    (λ e.
+      let at : j ≤ i = (leb-eq-true_iff j i).0 e in
+      let same : i ≡ j = omega (at, h1) in
+      other-flag n (i + 1) j x (set on i v) (omega (same))
+      ∙ ap (λ k. get_or (set on k (eqb (get_or x k 0) 0)) j false) same
+      ∙ get_or-set_same on j (eqb (get_or x j 0) 0) false h3)
+    (λ e.
+      let past : i < j = (leb-eq-false_iff j i).0 e in
+      own-flag n (i + 1) j x (set on i v) (omega (past)) (omega (h2)) (omega (length-set on i v, h3)))
+
+-- All eight flags are written, whatever was in them.
+pub flags_same :
+  (x : List ℕ) (on on1 : List Bool) → length on ≡ 8 → length on1 ≡ 8 →
+  fresh_flags 8 0 x on ≡ fresh_flags 8 0 x on1
+flags_same x on on1 h h1 =
+  let long : length (fresh_flags 8 0 x on) ≡ 8 = flags-length 8 0 x on ∙ h in
+  ext_get_or false (fresh_flags 8 0 x on) (fresh_flags 8 0 x on1) (long ∙ sym (flags-length 8 0 x on1 ∙ h1))
+    (λ j hj.
+      let small : j < 8 = omega (hj, long) in
+      own-flag 8 0 j x on omega small (omega (small, h))
+      ∙ sym (own-flag 8 0 j x on1 omega small (omega (small, h1))))
+
+-- The sprites' counters where a line starts: each slot's flag says whether its counter stands at 0.
+-- https://www.nesdev.org/wiki/PPU_rendering#Preface
+abbrev pub Fresh : Ppu → Type 0
+Fresh p =
+  Sized (shots_of p) × ((i : ℕ) → i < 8 → get_or p.spr.active i false ≡ eqb (get_or p.spr.x i 0) 0)
+
+pub restart_is_fresh : (s : Ppu) → Sized (shots_of s) → Fresh (restart_shots s)
+restart_is_fresh s h =
+  let x = s.spr.x in
+  let on = s.spr.active in
+  let eight : length on ≡ 8 = h.1 in
+  subst Fresh (sym (resets_are 8 0 s))
+    ((h.0, flags-length 8 0 x on ∙ eight, h.2, h.3),
+     (λ i hi. own-flag 8 0 i x on omega (omega (hi)) (omega (hi, eight))))
+
+-- ---- What the sprites show in such a line ----
+
+-- What a sprite at `x` with the pattern `lo`, `up` shows in column `j`: its eight pixels, from left to
+-- right, in columns `x` to `x + 7`.
+abbrev pub sprite_pixel : ℕ → ℕ → ℕ → ℕ → ℕ
+sprite_pixel x lo up j =
+  let bit = 7 + x - j in
+  cond (leb x j && ltb j (x + 8)) (bit_or ((bit_and (up / 2 ^ bit) 1 * 2) % 256) (bit_and (lo / 2 ^ bit) 1)) 0
+
+fresh-pixel : (x lo up j : ℕ) → shot_pixel (x, eqb x 0, lo, up) j ≡ sprite_pixel x lo up j
+fresh-pixel x lo up j = λ i. sprite_pixel (fresh_wait x lo up i) lo up j
+
+-- The pixel of `n` slots from `i` on in column `j`: the first that isn't transparent, as an address in
+-- the palette with the bits of its priority and of sprite 0.
+-- https://www.nesdev.org/wiki/PPU_sprite_priority
+unfoldable pub sprites_show : ℕ → ℕ → ℕ → Ppu → ℕ
+sprites_show zero _ _ _ = 0
+sprites_show (suc n) i j p =
+  let color = sprite_pixel (get_or p.spr.x i 0) (get_or p.spr.pat_lo i 0) (get_or p.spr.pat_hi i 0) j in
+  let attr = get_or p.spr.attr i 0 in
+  let zero_bit = cond (get_or p.spr.is_zero i false) 32 0 in
+  cond (not (eqb color 0))
+    (bit_or (bit_or (bit_or zero_bit (bit_and attr 32 / 2)) ((bit_and attr 3 * 4) % 256)) color)
+    (sprites_show n (i + 1) j p)
+
+slots-show :
+  (n i j : ℕ) (p : Ppu) → Fresh p → i + n ≤ 8 →
+  front_first n i j (shots_of p) p.spr.attr p.spr.is_zero ≡ sprites_show n i j p
+unfolding sprites_show
+slots-show zero _ _ _ _ _ = refl
+slots-show (suc n) i j p h hn =
+  let x = get_or p.spr.x i 0 in
+  let lo = get_or p.spr.pat_lo i 0 in
+  let up = get_or p.spr.pat_hi i 0 in
+  let attr = get_or p.spr.attr i 0 in
+  let zero_bit = cond (get_or p.spr.is_zero i false) 32 0 in
+  let pick : ℕ → ℕ → ℕ = λ color rest.
+    cond (not (eqb color 0))
+      (bit_or (bit_or (bit_or zero_bit (bit_and attr 32 / 2)) ((bit_and attr 3 * 4) % 256)) color)
+      rest in
+  let flag = h.1 i (omega (hn)) in
+  let color : shot_pixel (shot_of (shots_of p) i) j ≡ sprite_pixel x lo up j =
+    (λ k. shot_pixel (x, flag k, lo, up) j) ∙ fresh-pixel x lo up j in
+  let later = slots-show n (i + 1) j p h (omega (hn)) in
+  λ k. pick (color k) (later k)
+
+pub front_in_line : (j : ℕ) (p : Ppu) → Fresh p → front_after j p ≡ sprites_show 8 0 j p
+front_in_line j p h = front_after_closed j p h.0 ∙ slots-show 8 0 j p h omega
+
+-- ---- From line to line ----
+
+carried : (p e f s : Ppu) (d : ℕ) → Fresh s → Fresh (chip p d e f s)
+carried _ _ _ _ _ h = h
+
+loads-sized :
+  (pre : Bool) (n i : ℕ) (p : Ppu) (c : Cart) → Sized (shots_of p) → Sized (shots_of (plain_sprites pre n i p c))
+unfolding plain_sprites
+loads-sized _ zero _ _ _ h = h
+loads-sized pre (suc n) i p c h =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  let q = take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i (sprite_read v1 p i c) in
+  loads-sized pre n (i + 1) q c
+    (length-set p.spr.x i _ ∙ h.0, h.1, length-set p.spr.pat_lo i _ ∙ h.2, length-set p.spr.pat_hi i _ ∙ h.3)
+
+line-fresh : (line : ℕ) (x : Loaded) → Sized (shots_of x.0) → Fresh (line_done line x)
+line-fresh line x h =
+  let q = chip x.0 337 (peeked x.0) x.1 x.0 in
+  let n : ℕ × ℕ = (x.2, x.3) in
+  carried (record q { scanline = line + 1 }) (restarted (peeked q)) (take_names q n) (restart_shots q) 0
+    (restart_is_fresh q h)
+
+frame-fresh : (x : Loaded) → Sized (shots_of x.0) → Fresh (frame_done x)
+frame-fresh x h =
+  let q = chip x.0 337 (peeked x.0) x.1 x.0 in
+  let n : ℕ × ℕ = (x.2, x.3) in
+  carried q (restarted (peeked q)) (take_names q n) (restart_shots q) 340 (restart_is_fresh q h)
+
+-- Every line of the picture leaves the counters fresh, the pre-render line does, and dot 0 of the next
+-- line keeps them so.
+pub line_fresh :
+  (p : Ppu) (c : Cart) (vid : Video) → Sized (shots_of p) → length p.pixel.out ≡ 2 →
+  Fresh (drawn_line p c vid).0
+unfolding drawn_line plain_rest
+line_fresh p c vid h two =
+  let w = painted (plain_window p c) 256 1 p vid in
+  let x = chip p 257 (evaluated p) (plain_columns 32 0 p c) w.0 in
+  let y = last_pixels x w.1 in
+  let left : length x.pixel.out ≡ 2 = pair_length p.pixel.out _ _ ∙ two in
+  let same : shots_of y.0 ≡ shots_of x =
+    ap (λ (r : Ppu × Video). shots_of r.0) (last_pixels_closed x w.1 left) in
+  let drawn : Sized (shots_of y.0) = subst Sized (sym same) (sized_after 256 (shots_of p) h) in
+  line-fresh p.scanline (loads_at false y.0 c) (loads-sized false 8 0 y.0 c drawn)
+
+pub frame_fresh : (p : Ppu) (c : Cart) → Sized (shots_of p) → Fresh (frame_done (loads_at true p c))
+frame_fresh p c h = frame-fresh (loads_at true p c) (loads-sized true 8 0 p c h)
+
+pub next_fresh :
+  (p : Ppu) (c : Cart) (vid : Video) → Sized (shots_of p) → length p.pixel.out ≡ 2 →
+  Fresh (drawn_next p c vid).0
+unfolding drawn_next
+next_fresh p c vid h two =
+  let q = (drawn_line p c vid).0 in
+  let a = bit_and (pt_addr q) 16383 in
+  carried q (spr_show_secondary (raise q)) (asked_at a q) q 1 (line_fresh p c vid h two)

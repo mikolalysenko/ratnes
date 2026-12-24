@@ -1,0 +1,1058 @@
+-- The background of a line as a row of tiles. The shift registers hold two tiles side by side
+-- (`held_left`, `held_right`), and each column that is fetched moves them on by one (`next_holds`) while
+-- `v` goes a step to the right, for which there is a closed form (`right_of`). So with a plain cartridge
+-- the background's pixel of column `x` is pixel `x + fine_x` of a row of 33 tiles: the two that the
+-- registers hold at dot 1, and then the ones from `v` on (`row_tile`, `run_back`). With the sprites' pixel
+-- in front of it that is all that a part of a line shows (`run_chosen`) and a whole one (`line_dot`,
+-- `line_image`), and sprite 0 hits where the two meet (`run_struck`, `line_hit`). Afterwards the shift
+-- registers hold the last two tiles (`run_columns`, `line_columns`) and the pixels' registers the last
+-- pixels (`run_leaves`, `line_leaves`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+-- - https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+-- - https://www.nesdev.org/wiki/PPU_attribute_tables
+-- - https://www.nesdev.org/wiki/PPU_sprite_priority
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Choice use
+    and_false, below_eight, cond_holds, cond_off, cond_on, cond_out, elim_bool, eqb_no, eqb_yes, leb_no,
+    leb_yes, ltb_yes
+from Rattle.ppu.specs.Columns use
+    Column, column_colors, column_v, take_column, tile_addr, tile_addr_high, tile_window
+from Rattle.ppu.specs.Counters use Fresh, front_in_line, sprites_show
+from Rattle.ppu.specs.Dark use show_dots
+from Rattle.ppu.specs.Evaluation use evaluated
+from Rattle.ppu.specs.Loads use color_in, last_pixels, last_pixels_closed, leaving, take_sprite
+from Rattle.ppu.specs.Many use settled
+from Rattle.ppu.specs.Palette use pack_pixel
+from Rattle.ppu.specs.Pipeline use
+    chosen_at, color_at, front_after, kept_at, painted, pair, pair_first, pair_length, pair_second,
+    pixel_of, queued_at, shots_after, show_dots_same, struck_after, with_kept
+from Rattle.ppu.specs.Pixel use is_border_pixel, pixel_background, pixel_own_address
+from Rattle.ppu.specs.Plain use
+    column_read, plain_columns, plain_run_window, plain_sprites, plain_window, sprite_read
+from Rattle.ppu.specs.Timing use increment_x_v, increment_y_v
+from Rattle.ppu.specs.Units use Window, chip, mixed, reloaded_v, settled_is_chip, shots_of, with_shots
+from Rattle.ppu.specs.Whole use drawn_line, plain_rest
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, bit_xor, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.Bits use
+    bit_and-le_right, bit_and-one, bit_and-two-pow-sub-one, bit_and-zero, bit_and_run, bit_or-eq-add,
+    bit_or_comm, bit_xor-add-bit_and, mul-two-pow-bit_or, test_bit, test_bit-div-two-pow,
+    test_bit-mod-two-pow, test_bit-mul-two-pow-add_of_le, test_bit-mul-two-pow-add_of_lt
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use length
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Steps to the right ----
+
+-- At which of the 64 columns of two nametables side by side `v` stands.
+-- https://www.nesdev.org/wiki/PPU_scrolling#PPU_internal_registers
+abbrev pub across : ℕ → ℕ
+across v = bit_or (bit_and v 31) (bit_and (v / 32) 32)
+
+-- `v` after `k` steps to the right.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Coarse_X_increment
+abbrev pub right_of : ℕ → ℕ → ℕ
+right_of v k =
+  let a = across v + k in
+  bit_or (bit_or (bit_and v 31712) (bit_and a 31)) (bit_and a 32 * 32)
+
+-- The rows of `v` with column `a` of the 64.
+abbrev placed : ℕ → ℕ → ℕ
+placed v a = v / 2048 * 2048 + v / 32 % 32 * 32 + a % 32 + a / 32 % 2 * 1024
+
+below-two : (P : ℕ → Type 0) → P 0 → P 1 → (h : ℕ) → h < 2 → P h
+below-two _ p _ zero _ = p
+below-two _ _ p (suc zero) _ = p
+below-two _ _ _ (suc (suc n)) h = absurd (omega (h))
+
+across-is : (v : ℕ) → across v ≡ v % 32 + v / 1024 % 2 * 32
+across-is v =
+  let x = v % 32 in
+  let h = v / 1024 % 2 in
+  let low : bit_and v 31 ≡ x = bit_and-two-pow-sub-one 5 v in
+  let high : bit_and (v / 32) 32 ≡ h * 32 = omega (bit_and_run (v / 32) 32, bit_and-zero (v / 32)) in
+  let small : x < 32 = omega in
+  (λ i. bit_or (low i) (high i)) ∙ bit_or_comm x (h * 32) ∙ mul-two-pow-bit_or 5 h x small ∙ omega
+
+right-is : (v k : ℕ) → v < 32768 → right_of v k ≡ placed v (v % 32 + v / 1024 % 2 * 32 + k)
+right-is v k hv =
+  let b = v % 32 + v / 1024 % 2 * 32 + k in
+  let rows = v / 2048 * 64 + v / 32 % 32 in
+  let x = b % 32 in
+  let h = b / 32 % 2 in
+  let w = rows * 32 + x in
+  let e0 : across v + k ≡ b = ap (λ y. y + k) (across-is v) in
+  let e1 : bit_and v 31712 ≡ rows * 32 =
+    omega (bit_and_run v 31712, bit_and_run v 30720, bit_and-zero v, hv) in
+  let e2 : bit_and b 31 ≡ x = bit_and-two-pow-sub-one 5 b in
+  let e3 : bit_and b 32 * 32 ≡ h * 1024 = omega (bit_and_run b 32, bit_and-zero b) in
+  let small : x < 32 = omega in
+  let e4 : bit_or (rows * 32) x ≡ w = mul-two-pow-bit_or 5 rows x small in
+  let one : bit_and w 1024 ≡ 0 = omega (bit_and_run w 1024, bit_and-zero w) in
+  let two : h < 2 = omega in
+  let apart : bit_and w (h * 1024) ≡ 0 =
+    below-two (λ y. bit_and w (y * 1024) ≡ 0) (bit_and-zero w) one h two in
+  (λ i. bit_or (bit_or (bit_and v 31712) (bit_and (e0 i) 31)) (bit_and (e0 i) 32 * 32))
+  ∙ (λ i. bit_or (bit_or (e1 i) (e2 i)) (e3 i))
+  ∙ (λ i. bit_or (e4 i) (h * 1024))
+  ∙ bit_or-eq-add w (h * 1024) apart
+  ∙ omega
+
+-- A step at the end of a nametable's row goes to its start in the nametable beside it, and any other
+-- adds one.
+wraps :
+  (v : ℕ) → v < 32768 → v % 32 ≡ 31 →
+  increment_x_v v ≡ v / 2048 * 2048 + v / 32 % 32 * 32 + (1 - v / 1024 % 2) * 1024
+wraps v hv h =
+  let z = v - 31 in
+  let low : bit_and v 31 ≡ 31 = bit_and-two-pow-sub-one 5 v ∙ h in
+  let rest : bit_and v 65504 ≡ z = omega (bit_and_run v 65504, bit_and-zero v, hv, h) in
+  let on : bit_and z 1024 ≡ v / 1024 % 2 * 1024 = omega (bit_and_run z 1024, bit_and-zero z, h) in
+  let right = bit_and ((v + 1) % 65536) 32767 in
+  cond_on (eqb (bit_and v 31) 31) (bit_xor (bit_and v 65504) 1024) right (eqb_yes (bit_and v 31) 31 low)
+  ∙ ap (λ m. bit_xor m 1024) rest
+  ∙ omega (bit_xor-add-bit_and z 1024, on, h)
+
+moves : (v : ℕ) → v < 32768 → v % 32 < 31 → increment_x_v v ≡ v + 1
+moves v hv h =
+  let low : bit_and v 31 ≡ v % 32 = bit_and-two-pow-sub-one 5 v in
+  let right = bit_and ((v + 1) % 65536) 32767 in
+  let past : eqb (bit_and v 31) 31 ≡ false = eqb_no (bit_and v 31) 31 (λ e. omega (e, low, h)) in
+  cond_off (eqb (bit_and v 31) 31) (bit_xor (bit_and v 65504) 1024) right past
+  ∙ bit_and-two-pow-sub-one 15 ((v + 1) % 65536)
+  ∙ omega (hv, h)
+
+parts :
+  (r y x h : ℕ) → y < 32 → x < 32 → h < 2 →
+  let u = r * 2048 + y * 32 + x + h * 1024 in
+  (u / 2048 ≡ r) × (u / 32 % 32 ≡ y) × (u % 32 ≡ x) × (u / 1024 % 2 ≡ h)
+parts r y x h hy hx hh = (omega, omega, omega, omega)
+
+placed-next : (v a : ℕ) → v < 32768 → increment_x_v (placed v a) ≡ placed v (suc a)
+placed-next v a hv =
+  let r = v / 2048 in
+  let y = v / 32 % 32 in
+  let u = placed v a in
+  let k = parts r y (a % 32) (a / 32 % 2) omega omega omega in
+  let rows : r < 16 = omega (hv) in
+  let small : u < 32768 = omega (rows) in
+  elim_bool (ltb (a % 32) 31)
+    (λ e.
+      let less : a % 32 < 31 = (ltb-eq-true_iff (a % 32) 31).0 e in
+      moves u small (subst (λ x. x < 31) (sym k.2) less) ∙ omega (less))
+    (λ e.
+      let last : a % 32 ≡ 31 = omega ((ltb-eq-false_iff (a % 32) 31).0 e) in
+      wraps u small (k.2 ∙ last)
+      ∙ (λ i. k.0 i * 2048 + k.1 i * 32 + (1 - k.3 i) * 1024)
+      ∙ omega (last))
+
+pub right_next : (v k : ℕ) → v < 32768 → increment_x_v (right_of v k) ≡ right_of v (suc k)
+right_next v k hv =
+  let a = v % 32 + v / 1024 % 2 * 32 + k in
+  let one : suc a ≡ v % 32 + v / 1024 % 2 * 32 + suc k = omega in
+  ap increment_x_v (right-is v k hv) ∙ placed-next v a hv ∙ ap (placed v) one ∙ sym (right-is v (suc k) hv)
+
+pub right_zero : (v : ℕ) → v < 32768 → right_of v 0 ≡ v
+right_zero v hv =
+  let x = v % 32 in
+  let h = v / 1024 % 2 in
+  let e1 : (x + h * 32 + 0) % 32 ≡ x = omega in
+  let e2 : (x + h * 32 + 0) / 32 % 2 ≡ h = omega in
+  right-is v 0 hv
+  ∙ (λ i. v / 2048 * 2048 + v / 32 % 32 * 32 + e1 i + e2 i * 1024)
+  ∙ omega
+
+pub right_small : (v k : ℕ) → v < 32768 → right_of v k < 32768
+right_small v k hv =
+  let a = v % 32 + v / 1024 % 2 * 32 + k in
+  let rows : v / 2048 < 16 = omega (hv) in
+  subst (λ x. x < 32768) (sym (right-is v k hv)) (omega (rows))
+
+-- They stay in their row.
+pub right_rows :
+  (v k : ℕ) → v < 32768 →
+  let u = right_of v k in (u / 2048 ≡ v / 2048) × (u / 32 % 32 ≡ v / 32 % 32)
+right_rows v k hv =
+  let a = v % 32 + v / 1024 % 2 * 32 + k in
+  let e = right-is v k hv in
+  let is = parts (v / 2048) (v / 32 % 32) (a % 32) (a / 32 % 2) omega omega omega in
+  (ap (λ u. u / 2048) e ∙ is.0, ap (λ u. u / 32 % 32) e ∙ is.1)
+
+-- A step to the right stays in its row of attributes.
+row-stays : (v : ℕ) → v < 32768 → bit_and (increment_x_v v / 16) 4 ≡ bit_and (v / 16) 4
+row-stays v hv =
+  let four : (w : ℕ) → bit_and w 4 ≡ w / 4 % 2 * 4 = λ w. omega (bit_and_run w 4, bit_and-zero w) in
+  let w1 = increment_x_v v in
+  let same : w1 / 16 / 4 % 2 ≡ v / 16 / 4 % 2 =
+    elim_bool (ltb (v % 32) 31)
+      (λ e. let less : v % 32 < 31 = (ltb-eq-true_iff (v % 32) 31).0 e in omega (moves v hv less, less))
+      (λ e.
+        let last : v % 32 ≡ 31 = omega ((ltb-eq-false_iff (v % 32) 31).0 e) in
+        omega (wraps v hv last, last)) in
+  four (w1 / 16) ∙ ap (λ b. b * 4) same ∙ sym (four (v / 16))
+
+-- ---- Tiles ----
+
+-- A row of a tile as the shift registers hold it: the two bytes of its pattern, and the two bits of its
+-- palette, each once for every pixel.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub Tile : Type 0
+Tile = ℕ × ℕ × ℕ × ℕ
+
+-- A bit of the palette `colors` as the attributes' shift registers take it.
+abbrev pub filled : ℕ → ℕ → ℕ
+filled bit colors = cond (not (eqb (bit_and colors bit) 0)) 255 0
+
+-- The bytes of a column that is fetched at `v`, as a row of a tile.
+abbrev pub tile_of : Column → ℕ → Tile
+tile_of k v =
+  let colors = column_colors k.1 v v in
+  (k.2, k.3, filled 1 colors, filled 2 colors)
+
+-- What `c` answers with for the column at `v`.
+abbrev pub tile_at : Ppu → ℕ → Cart → Tile
+tile_at ppu v c = tile_of (column_read (record ppu { v = v }) c) v
+
+abbrev pub RealTile : Tile → Type 0
+RealTile t = (t.0 < 256) × (t.1 < 256) × (t.2 < 256) × (t.3 < 256)
+
+filled-small : (bit colors : ℕ) → filled bit colors < 256
+filled-small bit colors = cond_holds (λ x. x < 256) (not (eqb (bit_and colors bit) 0)) 255 0 omega omega
+
+-- ---- The shift registers ----
+
+-- That the background's shift registers hold the tiles `a` and `b` side by side.
+abbrev pub Holds : Ppu → Tile → Tile → Type 0
+Holds ppu a b =
+  (ppu.bg.shift_pat_lo ≡ a.0 * 256 + b.0) × (ppu.bg.shift_pat_hi ≡ a.1 * 256 + b.1)
+  × (ppu.bg.shift_at_lo ≡ a.2 * 256 + b.2) × (ppu.bg.shift_at_hi ≡ a.3 * 256 + b.3)
+
+-- The two tiles that they hold, whatever has been shifted into them.
+abbrev pub held_left : Ppu → Tile
+held_left ppu =
+  (ppu.bg.shift_pat_lo / 256, ppu.bg.shift_pat_hi / 256, ppu.bg.shift_at_lo / 256, ppu.bg.shift_at_hi / 256)
+
+abbrev pub held_right : Ppu → Tile
+held_right ppu =
+  (ppu.bg.shift_pat_lo % 256, ppu.bg.shift_pat_hi % 256, ppu.bg.shift_at_lo % 256, ppu.bg.shift_at_hi % 256)
+
+-- That these registers have 16 bits.
+abbrev pub Wide : Ppu → Type 0
+Wide ppu =
+  (ppu.bg.shift_pat_lo < 65536) × (ppu.bg.shift_pat_hi < 65536)
+  × (ppu.bg.shift_at_lo < 65536) × (ppu.bg.shift_at_hi < 65536)
+
+halves : (s : ℕ) → s ≡ s / 256 * 256 + s % 256
+halves s = omega
+
+upper-small : (s : ℕ) → s < 65536 → s / 256 < 256
+upper-small s h = omega (h)
+
+lower-small : (s : ℕ) → s % 256 < 256
+lower-small s = omega
+
+pub holds_held : (ppu : Ppu) → Holds ppu (held_left ppu) (held_right ppu)
+holds_held ppu =
+  (halves ppu.bg.shift_pat_lo, halves ppu.bg.shift_pat_hi, halves ppu.bg.shift_at_lo, halves ppu.bg.shift_at_hi)
+
+left-half : (s a b : ℕ) → s ≡ a * 256 + b → b < 256 → s / 256 ≡ a
+left-half s a b h hb = omega (h, hb)
+
+right-half : (s a b : ℕ) → s ≡ a * 256 + b → b < 256 → s % 256 ≡ b
+right-half s a b h hb = omega (h, hb)
+
+both-small : (s a b : ℕ) → s ≡ a * 256 + b → a < 256 → b < 256 → s < 65536
+both-small s a b h ha hb = omega (h, ha, hb)
+
+-- Registers that hold two tiles hold no others.
+pub held_is :
+  (ppu : Ppu) (a b : Tile) → Holds ppu a b → RealTile b → (held_left ppu ≡ a) × (held_right ppu ≡ b)
+held_is ppu a b h hb =
+  let l0 = left-half ppu.bg.shift_pat_lo a.0 b.0 h.0 hb.0 in
+  let l1 = left-half ppu.bg.shift_pat_hi a.1 b.1 h.1 hb.1 in
+  let l2 = left-half ppu.bg.shift_at_lo a.2 b.2 h.2 hb.2 in
+  let l3 = left-half ppu.bg.shift_at_hi a.3 b.3 h.3 hb.3 in
+  let r0 = right-half ppu.bg.shift_pat_lo a.0 b.0 h.0 hb.0 in
+  let r1 = right-half ppu.bg.shift_pat_hi a.1 b.1 h.1 hb.1 in
+  let r2 = right-half ppu.bg.shift_at_lo a.2 b.2 h.2 hb.2 in
+  let r3 = right-half ppu.bg.shift_at_hi a.3 b.3 h.3 hb.3 in
+  ((λ i. (l0 i, l1 i, l2 i, l3 i)), (λ i. (r0 i, r1 i, r2 i, r3 i)))
+
+pub holds_wide : (ppu : Ppu) (a b : Tile) → Holds ppu a b → RealTile a → RealTile b → Wide ppu
+holds_wide ppu a b h ha hb =
+  (both-small ppu.bg.shift_pat_lo a.0 b.0 h.0 ha.0 hb.0, both-small ppu.bg.shift_pat_hi a.1 b.1 h.1 ha.1 hb.1,
+   both-small ppu.bg.shift_at_lo a.2 b.2 h.2 ha.2 hb.2, both-small ppu.bg.shift_at_hi a.3 b.3 h.3 ha.3 hb.3)
+
+pushed : (s a b y : ℕ) → s ≡ a * 256 + b → b < 256 → y < 256 → bit_or ((s * 256) % 65536) y ≡ b * 256 + y
+pushed s a b y h hb hy =
+  let left : (s * 256) % 65536 ≡ b * 256 = omega (h, hb) in
+  ap (λ x. bit_or x y) left ∙ mul-two-pow-bit_or 8 b y hy
+
+-- A column that isn't the last of a line moves the tiles on by one.
+pub next_holds :
+  (q : Ppu) (a b : Tile) (k : Column) → Holds q a b → RealTile b → k.2 < 256 → k.3 < 256 → q.v < 32768 →
+  Holds (take_column q k false) b (tile_of k q.v)
+next_holds q a b k h hb h2 h3 hv =
+  let colors = column_colors k.1 q.v q.v in
+  let row : column_colors k.1 q.v (increment_x_v q.v) ≡ colors =
+    ap (λ r. bit_and (k.1 / 2 ^ bit_or r (bit_and q.v 2)) 3) (row-stays q.v hv) in
+  (pushed q.bg.shift_pat_lo a.0 b.0 k.2 h.0 hb.0 h2,
+   pushed q.bg.shift_pat_hi a.1 b.1 k.3 h.1 hb.1 h3,
+   ap (λ x. bit_or ((q.bg.shift_at_lo * 256) % 65536) (filled 1 x)) row
+   ∙ pushed q.bg.shift_at_lo a.2 b.2 (filled 1 colors) h.2 hb.2 (filled-small 1 colors),
+   ap (λ x. bit_or ((q.bg.shift_at_hi * 256) % 65536) (filled 2 x)) row
+   ∙ pushed q.bg.shift_at_hi a.3 b.3 (filled 2 colors) h.3 hb.3 (filled-small 2 colors))
+
+-- ---- A row of tiles ----
+
+-- The row of tiles that starts with the two in the registers and goes on from `v`.
+unfoldable pub row_tile : Ppu → Cart → ℕ → Tile
+row_tile p _ zero = held_left p
+row_tile p _ (suc zero) = held_right p
+row_tile p c (suc (suc i)) = tile_at p (right_of p.v i) c
+
+-- That the cartridge answers with bytes.
+abbrev pub Bytes : Ppu → Cart → Type 0
+Bytes p c = (a : ℕ) → a < 16384 → cart_ppu_read_val c a p.ciram < 256
+
+-- What such a row needs: answers that are bytes, shift registers of 16 bits and `v` of 15, as the chip's
+-- are, and no write to `$2001` that is still on its way to the pixels.
+abbrev pub Row : Ppu → Cart → Type 0
+Row p c = Bytes p c × Wide p × (p.v < 32768) × (p.out_wait ≡ 0)
+
+pub settled_shows : (p : Ppu) → settled p ≡ true → p.out_wait ≡ 0
+settled_shows p h = grind only (h)
+
+on-bus : (a : ℕ) → bit_and a 16383 < 16384
+on-bus a = omega (bit_and-le_right a 16383)
+
+real-read : (p : Ppu) (c : Cart) → Bytes p c → RealTile (tile_of (column_read p c) p.v)
+real-read p c h =
+  let k = column_read p c in
+  let low = tile_addr p k.0 in
+  let colors = column_colors k.1 p.v p.v in
+  (h (bit_and low 16383) (on-bus low),
+   h (bit_and ((low + 8) % 65536) 16383) (on-bus ((low + 8) % 65536)),
+   filled-small 1 colors, filled-small 2 colors)
+
+pub real_row : (p : Ppu) (c : Cart) → Bytes p c → Wide p → (i : ℕ) → RealTile (row_tile p c i)
+unfolding row_tile
+real_row p _ _ h zero =
+  (upper-small p.bg.shift_pat_lo h.0, upper-small p.bg.shift_pat_hi h.1, upper-small p.bg.shift_at_lo h.2,
+   upper-small p.bg.shift_at_hi h.3)
+real_row p _ _ _ (suc zero) =
+  (lower-small p.bg.shift_pat_lo, lower-small p.bg.shift_pat_hi, lower-small p.bg.shift_at_lo,
+   lower-small p.bg.shift_at_hi)
+real_row p c hc _ (suc (suc i)) = real-read (record p { v = right_of p.v i }) c hc
+
+one-more :
+  (n k : ℕ) (p : Ppu) (c : Cart) →
+  let q = plain_columns n k p c in
+  plain_columns (suc n) k p c ≡ take_column q (column_read q c) (eqb (k + n) 31)
+unfolding plain_columns
+one-more zero k p c =
+  let at : k ≡ k + zero = omega in
+  ap (λ j. take_column p (column_read p c) (eqb j 31)) at
+one-more (suc n) k p c =
+  let p1 = take_column p (column_read p c) (eqb k 31) in
+  let q = plain_columns n (k + 1) p1 c in
+  let at : k + 1 + n ≡ k + suc n = omega in
+  one-more n (k + 1) p1 c ∙ ap (λ j. take_column q (column_read q c) (eqb j 31)) at
+
+-- That none of the `n` columns from column `k` on is the last of a line's 32.
+abbrev pub Inside : ℕ → ℕ → Type 0
+Inside k n = (k + n ≤ 31) ⊎ (32 ≤ k)
+
+fewer : (k n : ℕ) → Inside k (suc n) → Inside k n
+fewer k n (inl h) = inl (omega (h))
+fewer _ _ (inr h) = inr h
+
+not-last : (k n : ℕ) → Inside k (suc n) → eqb (k + n) 31 ≡ false
+not-last k n (inl h) = eqb_no (k + n) 31 (λ e. omega (e, h))
+not-last k n (inr h) = eqb_no (k + n) 31 (λ e. omega (e, h))
+
+-- The registers after `n` columns hold the tiles `n` and `n + 1` of the row, and `v` is `n` steps on.
+abbrev pub AfterColumns : Ppu → Cart → ℕ → Ppu → Type 0
+AfterColumns p c n q =
+  Holds q (row_tile p c n) (row_tile p c (suc n))
+  × (q.v ≡ right_of p.v n) × (q.ctrl_out ≡ p.ctrl_out) × (q.ciram ≡ p.ciram)
+
+pub run_holds :
+  (n k : ℕ) (p : Ppu) (c : Cart) → Row p c → Inside k n → AfterColumns p c n (plain_columns n k p c)
+unfolding plain_columns row_tile
+run_holds zero _ p _ h _ = (holds_held p, sym (right_zero p.v h.2), refl, refl)
+run_holds (suc n) k p c h hk =
+  let q = plain_columns n k p c in
+  let now : AfterColumns p c n q = run_holds n k p c h (fewer k n hk) in
+  let v = right_of p.v n in
+  let bytes = column_read q c in
+  let same : bytes ≡ column_read (record p { v = v }) c =
+    λ i. column_read (record q { v = now.1 i; ctrl_out = now.2 i; ciram = now.3 i }) c in
+  let tile : tile_of bytes q.v ≡ tile_at p v c = λ i. tile_of (same i) (now.1 i) in
+  let answers : Bytes q c =
+    subst (λ (ciram : List ℕ). (x : ℕ) → x < 16384 → cart_ppu_read_val c x ciram < 256) (sym now.3) h.0 in
+  let real = real-read q c answers in
+  let small : q.v < 32768 = subst (λ x. x < 32768) (sym now.1) (right_small p.v n h.2) in
+  let left = row_tile p c n in
+  let right = row_tile p c (suc n) in
+  let q1 = take_column q bytes false in
+  let step : Holds q1 right (tile_of bytes q.v) =
+    next_holds q left right bytes now.0 (real_row p c h.0 h.1 (suc n)) real.0 real.1 small in
+  let whole : plain_columns (suc n) k p c ≡ q1 =
+    one-more n k p c ∙ ap (take_column q bytes) (not-last k n hk) in
+  subst (AfterColumns p c (suc n)) (sym whole)
+    (subst (Holds q1 right) tile step, ap increment_x_v now.1 ∙ right_next p.v n h.2, now.2, now.3)
+
+-- ---- One pixel of a tile ----
+
+abbrev digit : Bool → ℕ
+digit b = cond b 1 0
+
+bit-is : (n i : ℕ) → bit_and (n / 2 ^ i) 1 ≡ digit (test_bit n i)
+bit-is n i =
+  let at : i + 0 ≡ i = omega in
+  bit_and-one (n / 2 ^ i) ∙ ap digit (test_bit-div-two-pow i n 0 ∙ ap (test_bit n) at)
+
+-- What `fine_x` picks from the window that a shift register `s` shows in the `j`th dot of a column.
+shown-bit :
+  (s j f : ℕ) → j < 8 → f < 8 →
+  bit_and ((s / 2 ^ (8 - j)) % 256 / 2 ^ (7 - f)) 1 ≡ digit (test_bit s (15 - (j + f)))
+shown-bit s j f hj hf =
+  let w = s / 2 ^ (8 - j) in
+  let low : ltb (7 - f) 8 ≡ true = ltb_yes (7 - f) 8 omega in
+  let at : 8 - j + (7 - f) ≡ 15 - (j + f) = omega in
+  let bit : test_bit (w % 256) (7 - f) ≡ test_bit s (15 - (j + f)) =
+    test_bit-mod-two-pow 8 w (7 - f)
+    ∙ (λ i. low i && test_bit w (7 - f))
+    ∙ test_bit-div-two-pow (8 - j) s (7 - f)
+    ∙ ap (test_bit s) at in
+  bit-is (w % 256) (7 - f) ∙ ap digit bit
+
+left-bit : (a b m : ℕ) → b < 256 → m < 8 → test_bit (a * 256 + b) (15 - m) ≡ test_bit a (7 - m)
+left-bit a b m hb hm =
+  let far : 8 ≤ 15 - m = omega in
+  let at : 15 - m - 8 ≡ 7 - m = omega in
+  test_bit-mul-two-pow-add_of_le 8 a b (15 - m) hb far ∙ ap (test_bit a) at
+
+right-bit : (a b m : ℕ) → 8 ≤ m → m < 16 → test_bit (a * 256 + b) (15 - m) ≡ test_bit b (7 - (m - 8))
+right-bit a b m h1 h2 =
+  let near : 15 - m < 8 = omega in
+  let at : 15 - m ≡ 7 - (m - 8) = omega in
+  test_bit-mul-two-pow-add_of_lt 8 a b (15 - m) near ∙ ap (test_bit b) at
+
+bit-small :
+  (b : ℕ) →
+  ((bit_and b 1 * 2) % 256 ≡ bit_and b 1 * 2) × ((bit_and b 1 * 4) % 256 ≡ bit_and b 1 * 4)
+  × ((bit_and b 1 * 8) % 256 ≡ bit_and b 1 * 8)
+bit-small b =
+  let h = bit_and-le_right b 1 in
+  (omega (h), omega (h), omega (h))
+
+-- The color of pixel `i` of a tile's row, counted from the left, within its palette.
+-- https://www.nesdev.org/wiki/PPU_pattern_tables
+abbrev pub tile_color : Tile → ℕ → ℕ
+tile_color t i = bit_or (bit_and (t.1 / 2 ^ (7 - i)) 1 * 2) (bit_and (t.0 / 2 ^ (7 - i)) 1)
+
+-- Where the palette of that pixel starts.
+-- https://www.nesdev.org/wiki/PPU_palettes#Memory_Map
+abbrev pub tile_palette : Tile → ℕ → ℕ
+tile_palette t i = bit_or (bit_and (t.3 / 2 ^ (7 - i)) 1 * 8) (bit_and (t.2 / 2 ^ (7 - i)) 1 * 4)
+
+-- The background's pixel of column `x` where that is pixel `i` of the tile `t`: an address in the
+-- palette, or 0 where the tile is transparent, or the background is off or clipped.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub tile_pixel : Ppu → Tile → ℕ → ℕ → ℕ
+tile_pixel ppu t i x =
+  let color = tile_color t i in
+  cond (eqb (bit_and ppu.mask_out 8) 0 || eqb color 0 || (ltb x 8 && eqb (bit_and ppu.mask_out 2) 0))
+    0
+    (bit_or (tile_palette t i) color)
+
+fill-bit :
+  (colors bit i : ℕ) → i < 8 →
+  bit_and (filled bit colors / 2 ^ i) 1 ≡ digit (not (eqb (bit_and colors bit) 0))
+fill-bit colors bit i hi =
+  let on : bit_and (255 / 2 ^ i) 1 ≡ 1 =
+    below_eight (λ k. bit_and (255 / 2 ^ k) 1 ≡ 1) refl refl refl refl refl refl refl refl i hi in
+  let off : bit_and (0 / 2 ^ i) 1 ≡ 0 =
+    below_eight (λ k. bit_and (0 / 2 ^ k) 1 ≡ 0) refl refl refl refl refl refl refl refl i hi in
+  sym (cond_out (not (eqb (bit_and colors bit) 0)) 255 0 (λ y. bit_and (y / 2 ^ i) 1) 1 0 (sym on) (sym off))
+
+palette-is :
+  (colors : ℕ) → colors < 4 →
+  bit_or (digit (not (eqb (bit_and colors 2) 0)) * 8) (digit (not (eqb (bit_and colors 1) 0)) * 4) ≡ colors * 4
+palette-is zero _ = refl
+palette-is (suc zero) _ = refl
+palette-is (suc (suc zero)) _ = refl
+palette-is (suc (suc (suc zero))) _ = refl
+palette-is (suc (suc (suc (suc n)))) h = absurd (omega (h))
+
+two-bits : (a : ℕ) → bit_and a 3 < 4
+two-bits a = omega (bit_and-le_right a 3)
+
+-- A tile that has been fetched has one palette for all its pixels.
+-- https://www.nesdev.org/wiki/PPU_attribute_tables
+pub fetched_palette : (k : Column) (v i : ℕ) → tile_palette (tile_of k v) i ≡ column_colors k.1 v v * 4
+fetched_palette k v i =
+  let colors = column_colors k.1 v v in
+  let near : 7 - i < 8 = omega in
+  let up = fill-bit colors 2 (7 - i) near in
+  let lo = fill-bit colors 1 (7 - i) near in
+  (λ j. bit_or (up j * 8) (lo j * 4))
+  ∙ palette-is colors (two-bits (k.1 / 2 ^ bit_or (bit_and (v / 16) 4) (bit_and v 2)))
+
+-- That a window shows pixel `i` of the tile `t` where `fine_x` picks.
+abbrev ShowsTile : Ppu → Window → Tile → ℕ → Type 0
+ShowsTile ppu w t i =
+  let bit = 7 - bit_and ppu.pixel.fine_x 7 in
+  (bit_and (w.0 / 2 ^ bit) 1 ≡ bit_and (t.0 / 2 ^ (7 - i)) 1)
+  × (bit_and (w.1 / 2 ^ bit) 1 ≡ bit_and (t.1 / 2 ^ (7 - i)) 1)
+  × (bit_and (w.2 / 2 ^ bit) 1 ≡ bit_and (t.2 / 2 ^ (7 - i)) 1)
+  × (bit_and (w.3 / 2 ^ bit) 1 ≡ bit_and (t.3 / 2 ^ (7 - i)) 1)
+
+as-tile :
+  (ppu : Ppu) (w : Window) (t : Tile) (front i x : ℕ) → ppu.out_wait ≡ 0 → ShowsTile ppu w t i →
+  pixel_background (with_kept ppu (w, front)) x ≡ tile_pixel ppu t i x
+as-tile ppu w t front i x waits h =
+  let early = ppu.bg.early in
+  let clipped = ltb x 8 && eqb (bit_and ppu.mask_out 2) 0 in
+  let lo = bit_and (t.0 / 2 ^ (7 - i)) 1 in
+  let twice = (bit-small (t.1 / 2 ^ (7 - i))).0 in
+  let four = (bit-small (t.2 / 2 ^ (7 - i))).1 in
+  let eight = (bit-small (t.3 / 2 ^ (7 - i))).2 in
+  let out : ℕ → ℕ → ℕ → ℕ = λ on color colors.
+    cond (eqb (bit_and on 8) 0 || eqb color 0 || clipped) 0 (bit_or colors color) in
+  let mask : cond (early && eqb ppu.out_wait 1) ppu.mask ppu.mask_out ≡ ppu.mask_out =
+    (λ k. cond (early && eqb (waits k) 1) ppu.mask ppu.mask_out)
+    ∙ ap (λ b. cond b ppu.mask ppu.mask_out) (and_false early) in
+  (λ k. out (mask k) (bit_or ((h.1 k * 2) % 256) (h.0 k)) (bit_or ((h.3 k * 8) % 256) ((h.2 k * 4) % 256)))
+  ∙ (λ k. out ppu.mask_out (bit_or (twice k) lo) (bit_or (eight k) (four k)))
+
+-- In the `j`th dot of a column that is the left one of the two tiles, or where `fine_x` reaches into it
+-- the right one.
+shows-left :
+  (ppu q : Ppu) (a b : Tile) (j : ℕ) → Holds q a b → RealTile b → j + bit_and ppu.pixel.fine_x 7 < 8 →
+  ShowsTile ppu (tile_window q j) a (j + bit_and ppu.pixel.fine_x 7)
+shows-left ppu q a b j h hb hm =
+  let f = bit_and ppu.pixel.fine_x 7 in
+  let m = j + f in
+  let hj : j < 8 = omega (hm) in
+  let hf : f < 8 = omega (hm) in
+  let plane : (s x y : ℕ) → s ≡ x * 256 + y → y < 256 →
+      bit_and ((s / 2 ^ (8 - j)) % 256 / 2 ^ (7 - f)) 1 ≡ bit_and (x / 2 ^ (7 - m)) 1 =
+    λ s x y e hy.
+      shown-bit s j f hj hf
+      ∙ ap (λ z. digit (test_bit z (15 - m))) e
+      ∙ ap digit (left-bit x y m hy hm)
+      ∙ sym (bit-is x (7 - m)) in
+  (plane q.bg.shift_pat_lo a.0 b.0 h.0 hb.0, plane q.bg.shift_pat_hi a.1 b.1 h.1 hb.1,
+   plane q.bg.shift_at_lo a.2 b.2 h.2 hb.2, plane q.bg.shift_at_hi a.3 b.3 h.3 hb.3)
+
+shows-right :
+  (ppu q : Ppu) (a b : Tile) (j : ℕ) → Holds q a b → j < 8 → 8 ≤ j + bit_and ppu.pixel.fine_x 7 →
+  ShowsTile ppu (tile_window q j) b (j + bit_and ppu.pixel.fine_x 7 - 8)
+shows-right ppu q a b j h hj hm =
+  let f = bit_and ppu.pixel.fine_x 7 in
+  let m = j + f in
+  let hf : f < 8 = omega (bit_and-le_right ppu.pixel.fine_x 7) in
+  let below : m < 16 = omega (hj, hf) in
+  let plane : (s x y : ℕ) → s ≡ x * 256 + y →
+      bit_and ((s / 2 ^ (8 - j)) % 256 / 2 ^ (7 - f)) 1 ≡ bit_and (y / 2 ^ (7 - (m - 8))) 1 =
+    λ s x y e.
+      shown-bit s j f hj hf
+      ∙ ap (λ z. digit (test_bit z (15 - m))) e
+      ∙ ap digit (right-bit x y m hm below)
+      ∙ sym (bit-is y (7 - (m - 8))) in
+  (plane q.bg.shift_pat_lo a.0 b.0 h.0, plane q.bg.shift_pat_hi a.1 b.1 h.1,
+   plane q.bg.shift_at_lo a.2 b.2 h.2, plane q.bg.shift_at_hi a.3 b.3 h.3)
+
+-- What the background shows in the `x`th dot of a run of columns from column `k` on, in column `y` of the
+-- screen: pixel `x + fine_x` of the row of tiles.
+pub run_back :
+  (k x y front : ℕ) (ppu p : Ppu) (c : Cart) → ppu.out_wait ≡ 0 → Row p c → Inside k (x / 8) →
+  let at = x + bit_and ppu.pixel.fine_x 7 in
+  pixel_background (with_kept ppu (plain_run_window k p c x, front)) y
+    ≡ tile_pixel ppu (row_tile p c (at / 8)) (at % 8) y
+run_back k x y front ppu p c waits h hk =
+  let n = x / 8 in
+  let j = x % 8 in
+  let f = bit_and ppu.pixel.fine_x 7 in
+  let at = x + f in
+  let q = plain_columns n k p c in
+  let held = (run_holds n k p c h hk).0 in
+  let left = row_tile p c n in
+  let right = row_tile p c (suc n) in
+  let hj : j < 8 = omega in
+  let hf : f < 8 = omega (bit_and-le_right ppu.pixel.fine_x 7) in
+  elim_bool (ltb (j + f) 8)
+    (λ e.
+      let less : j + f < 8 = (ltb-eq-true_iff (j + f) 8).0 e in
+      let tile : n ≡ at / 8 = omega (less) in
+      let place : j + f ≡ at % 8 = omega (less) in
+      as-tile ppu (tile_window q j) left front (j + f) y waits
+        (shows-left ppu q left right j held (real_row p c h.0 h.1 (suc n)) less)
+      ∙ (λ i. tile_pixel ppu (row_tile p c (tile i)) (place i) y))
+    (λ e.
+      let more : 8 ≤ j + f = (ltb-eq-false_iff (j + f) 8).0 e in
+      let tile : suc n ≡ at / 8 = omega (more, hf) in
+      let place : j + f - 8 ≡ at % 8 = omega (more, hf) in
+      as-tile ppu (tile_window q j) right front (j + f - 8) y waits
+        (shows-right ppu q left right j held hj more)
+      ∙ (λ i. tile_pixel ppu (row_tile p c (tile i)) (place i) y))
+
+-- ---- What a run of columns shows ----
+
+-- Which of the background's pixel `back` and the sprites' pixel `front` shows in column `x`, as an address
+-- in the palette, and before it whether sprite 0 hits the background there.
+-- https://www.nesdev.org/wiki/PPU_sprite_priority
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+abbrev pub mix : ℕ → ℕ → ℕ → (Bool × ℕ)
+mix back front x =
+  (not (eqb back 0) && not (eqb (bit_and front 32) 0) && ltb x 255,
+   cond (eqb front 0 || (not (eqb back 0) && not (eqb (bit_and front 16) 0)))
+     back
+     (bit_or 16 (bit_and front 15)))
+
+-- The sprites' pixel `front` of column `x`, 0 if they are off or clipped.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub sprites_on : Ppu → ℕ → ℕ → ℕ
+sprites_on ppu front x =
+  cond (eqb (bit_and ppu.mask_out 16) 0 || (ltb x 8 && eqb (bit_and ppu.mask_out 4) 0)) 0 front
+
+-- The `x`th dot of a run of columns that `p` starts in column `first` of the screen, where `front` is what
+-- the sprites show.
+abbrev pub run_dot : Ppu → Cart → ℕ → ℕ → ℕ → (Bool × ℕ)
+run_dot p c first front x =
+  let at = x + bit_and p.pixel.fine_x 7 in
+  mix (tile_pixel p (row_tile p c (at / 8)) (at % 8) (first + x)) (sprites_on p front (first + x)) (first + x)
+
+pub run_chosen :
+  (k : ℕ) (p : Ppu) (c : Cart) → Row p c → (x : ℕ) → 8 * k + x < 256 →
+  chosen_at (plain_run_window k p c) (8 * k + 1) p (suc x) ≡ run_dot p c (8 * k) (front_after x p) x
+unfolding kept_at
+run_chosen k p c h x hx =
+  let front = front_after x p in
+  let dot = 8 * k + 1 + suc x in
+  let shown = mixed (with_kept p (plain_run_window k p c x, front)) in
+  let here : dot - 2 ≡ 8 * k + x = omega in
+  let first : leb 2 dot ≡ true = leb_yes 2 dot omega in
+  let last : leb dot 257 ≡ true = leb_yes dot 257 (omega (hx)) in
+  let inside : Inside k (x / 8) = inl (omega (hx)) in
+  let back = run_back k x (8 * k + x) front p p c h.3 h inside in
+  (λ i.
+    let in_line = first i && last i in
+    let m = shown (here i) in
+    (in_line && m.0, cond in_line m.1 0))
+  ∙ (λ i. mix (back i) (sprites_on p front (8 * k + x)) (8 * k + x))
+
+-- Whether sprite 0 has hit the background after the first dot of such a run, which judges the pixel that
+-- waits, and its next `n` dots.
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+unfoldable pub run_strikes : Ppu → Cart → ℕ → ℕ → Bool
+run_strikes p _ first zero = cond (leb 1 first && (mixed p (first - 1)).0) true p.sprite0_hit
+run_strikes p c first (suc x) =
+  cond (run_dot p c first (front_after x p) x).0 true (run_strikes p c first x)
+
+pub run_struck :
+  (k : ℕ) (p : Ppu) (c : Cart) → Row p c → (n : ℕ) → 8 * k + n ≤ 256 →
+  struck_after (plain_run_window k p c) (8 * k + 1) p (suc n) ≡ run_strikes p c (8 * k) n
+unfolding struck_after kept_at run_strikes
+run_struck k p c _ zero hn =
+  let first = 8 * k in
+  let here = first + 1 + zero in
+  let at : here - 2 ≡ first - 1 = omega in
+  let inside : (leb 2 here && leb here 257) ≡ leb 1 first =
+    elim_bool (leb 1 first)
+      (λ e.
+        let past : 1 ≤ first = (leb-eq-true_iff 1 first).0 e in
+        (λ i. leb_yes 2 here (omega (past)) i && leb_yes here 257 (omega (hn)) i) ∙ sym e)
+      (λ e.
+        let none : first < 1 = (leb-eq-false_iff 1 first).0 e in
+        (λ i. leb_no 2 here (omega (none)) i && leb here 257) ∙ sym e) in
+  λ i. cond (inside i && (mixed p (at i)).0) true p.sprite0_hit
+run_struck k p c h (suc x) hn =
+  let one = run_chosen k p c h x (omega (hn)) in
+  let before = run_struck k p c h x (omega (hn)) in
+  λ i. cond (one i).0 true (before i)
+
+-- ---- What a line shows ----
+
+-- Column `x` of the line that `p` starts at dot 1.
+abbrev pub line_dot : Ppu → Cart → ℕ → (Bool × ℕ)
+line_dot p c x =
+  let at = x + bit_and p.pixel.fine_x 7 in
+  mix (tile_pixel p (row_tile p c (at / 8)) (at % 8) x) (sprites_on p (sprites_show 8 0 x p) x) x
+
+pub line_chosen :
+  (p : Ppu) (c : Cart) → Row p c → Fresh p → (x : ℕ) → x < 256 →
+  chosen_at (plain_window p c) 1 p (suc x) ≡ line_dot p c x
+line_chosen p c h fresh x hx =
+  let at = x + bit_and p.pixel.fine_x 7 in
+  let back : ℕ → ℕ = λ y. tile_pixel p (row_tile p c (at / 8)) (at % 8) y in
+  let here : 8 * 0 + x ≡ x = omega in
+  let sprites = front_in_line x p fresh in
+  run_chosen 0 p c h x (omega (hx))
+  ∙ (λ i. mix (back (here i)) (sprites_on p (sprites i) (here i)) (here i))
+
+-- The color of column `x` on its way to the screen.
+pub line_color :
+  (p : Ppu) (c : Cart) → Row p c → Fresh p → (x : ℕ) → x < 256 →
+  color_at (plain_window p c) 1 p (suc (suc (suc (suc x)))) ≡ color_in p (line_dot p c x).1
+unfolding color_at queued_at
+line_color p c h fresh x hx = ap (λ (r : Bool × ℕ). color_in p r.1) (line_chosen p c h fresh x hx)
+
+-- Whether sprite 0 has hit the background in one of the first `n` columns, or before the line.
+unfoldable pub strikes : Ppu → Cart → ℕ → Bool
+strikes p _ zero = p.sprite0_hit
+strikes p c (suc x) = cond (line_dot p c x).0 true (strikes p c x)
+
+pub line_strikes :
+  (p : Ppu) (c : Cart) → Row p c → Fresh p → (n : ℕ) → n ≤ 256 →
+  struck_after (plain_window p c) 1 p (suc n) ≡ strikes p c n
+unfolding struck_after strikes
+line_strikes _ _ _ _ zero _ = refl
+line_strikes p c h fresh (suc x) hn =
+  let one = line_chosen p c h fresh x (omega (hn)) in
+  let before = line_strikes p c h fresh x (omega (hn)) in
+  λ i. cond (one i).0 true (before i)
+
+-- ---- The screen ----
+
+pub show_dots_add :
+  (m n dot line : ℕ) (value : ℕ → ℕ) (vid : Video) →
+  show_dots (m + n) dot line value vid ≡ show_dots n (dot + m) line value (show_dots m dot line value vid)
+show_dots_add zero n dot line value vid =
+  let e1 : zero + n ≡ n = omega in
+  let e2 : dot ≡ dot + zero = omega in
+  λ i. show_dots (e1 i) (e2 i) line value vid
+show_dots_add (suc m) n dot line value vid =
+  let e1 : suc m + n ≡ suc (m + n) = omega in
+  let e2 : dot + 1 + m ≡ dot + suc m = omega in
+  let vid1 = show_dots 1 dot line value vid in
+  ap (λ k. show_dots k dot line value vid) e1
+  ∙ show_dots_add m n (dot + 1) line value vid1
+  ∙ ap (λ d. show_dots n d line value (show_dots m (dot + 1) line value vid1)) e2
+
+-- What the line puts into column `x` of the screen.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub line_value : Ppu → Cart → ℕ → ℕ
+line_value p c x =
+  cond (is_border_pixel p.region p.scanline x) 15 (pack_pixel (color_in p (line_dot p c x).1) p.mask_out)
+
+below-four : (P : ℕ → Type 0) → P 0 → P 1 → P 2 → P 3 → (j : ℕ) → j < 4 → P j
+below-four _ p _ _ _ zero _ = p
+below-four _ _ p _ _ (suc zero) _ = p
+below-four _ _ _ p _ (suc (suc zero)) _ = p
+below-four _ _ _ _ p (suc (suc (suc zero))) _ = p
+below-four _ _ _ _ _ (suc (suc (suc (suc n)))) h = absurd (omega (h))
+
+-- The last four columns leave the chip after dot 256, with the colors that the row of tiles gives them.
+last-four :
+  (p e f : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → length p.pixel.out ≡ 2 → Row p c → Fresh p →
+  let q = chip p 257 e f (painted (plain_window p c) 256 1 p vid).0 in
+  (x : ℕ) → 252 ≤ x → x < 256 → leaving q (x - 252) ≡ color_in p (line_dot p c x).1
+unfolding color_at queued_at kept_at
+last-four p e f c vid hs on two h fresh x h1 h2 =
+  let windows = plain_window p c in
+  let q = chip p 257 e f (painted windows 256 1 p vid).0 in
+  let same = settled_is_chip p hs on in
+  let dot = line_dot p c in
+  let first = queued_at windows 1 p 256 in
+  let second = queued_at windows 1 p 257 in
+  let color : (at : ℕ) → color_in q at ≡ color_in p at = λ at. ap (λ z. color_in z at) (sym same) in
+  let at252 : leaving q 0 ≡ color_in p (dot 252).1 = line_color p c h fresh 252 omega in
+  let at253 : leaving q 1 ≡ color_in p (dot 253).1 =
+    ap (color_in q) (pair_first p.pixel.out first second two)
+    ∙ color first
+    ∙ ap (λ (r : Bool × ℕ). color_in p r.1) (line_chosen p c h fresh 253 omega) in
+  let at254 : leaving q 2 ≡ color_in p (dot 254).1 =
+    ap (color_in q) (pair_second p.pixel.out first second two)
+    ∙ color second
+    ∙ ap (λ (r : Bool × ℕ). color_in p r.1) (line_chosen p c h fresh 254 omega) in
+  let at255 : leaving q 3 ≡ color_in p (dot 255).1 =
+    color (mixed q 255).1
+    ∙ ap (λ z. color_in p (mixed (with_kept z (kept_at windows p 256)) 255).1) (sym same)
+    ∙ ap (λ (r : Bool × ℕ). color_in p r.1) (line_chosen p c h fresh 255 omega) in
+  let good : ℕ → Type 0 = λ y. leaving q (y - 252) ≡ color_in p (dot y).1 in
+  let at : 252 + (x - 252) ≡ x = omega (h1) in
+  subst good at (below-four (λ j. good (252 + j)) at252 at253 at254 at255 (x - 252) (omega (h1, h2)))
+
+-- All that a line puts on the screen: 256 columns in order, each with its own value.
+pub line_image :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → length p.pixel.out ≡ 2 → Row p c → Fresh p →
+  (drawn_line p c vid).1 ≡ show_dots 260 1 p.scanline (line_value p c) vid
+unfolding drawn_line plain_rest
+line_image p c vid hs on two h fresh =
+  let windows = plain_window p c in
+  let w = painted windows 256 1 p vid in
+  let f = plain_columns 32 0 p c in
+  let q = chip p 257 (evaluated p) f w.0 in
+  let value = line_value p c in
+  let shade : ℕ → ℕ → ℕ = λ x color.
+    cond (is_border_pixel p.region p.scanline x) 15 (pack_pixel color p.mask_out) in
+  let left : length q.pixel.out ≡ 2 = pair_length p.pixel.out _ _ ∙ two in
+  let late : ℕ → ℕ = λ x. shade x (leaving q (x - 252)) in
+  let picture = show_dots 256 1 p.scanline value vid in
+  let first : w.1 ≡ picture =
+    show_dots_same 256 1 p.scanline (pixel_of windows 1 p) value vid
+      (λ x h1 h2.
+        let at : x + 5 - 1 ≡ suc (suc (suc (suc x))) = omega in
+        ap (shade x) (ap (color_at windows 1 p) at ∙ line_color p c h fresh x (omega (h2)))) in
+  let rest : show_dots 4 257 p.scanline late picture ≡ show_dots 4 257 p.scanline value picture =
+    show_dots_same 4 257 p.scanline late value picture
+      (λ x h1 h2.
+        ap (shade x) (last-four p (evaluated p) f c vid hs on two h fresh x (omega (h1)) (omega (h2)))) in
+  ap (λ (r : Ppu × Video). r.1) (last_pixels_closed q w.1 left)
+  ∙ ap (show_dots 4 257 p.scanline late) first
+  ∙ rest
+  ∙ sym (show_dots_add 256 4 1 p.scanline value vid)
+
+-- ---- What is left in the pixels' registers ----
+
+-- What `m + 4` dots of the picture leave: the last window and the sprites' pixel beside it, the two pixels
+-- before that, and the color of the one before them.
+-- https://www.nesdev.org/wiki/PPU_rendering#Preface
+pub run_leaves :
+  (m k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Row p c → 8 * k + m + 4 ≤ 256 →
+  let n = suc (suc (suc m)) in
+  let w = plain_run_window k p c n in
+  let dot : ℕ → ℕ = λ x. (run_dot p c (8 * k) (front_after x p) x).1 in
+  (painted (plain_run_window k p c) (suc n) (8 * k + 1) p vid).0
+    ≡ record (with_shots p (shots_after (suc n) (shots_of p))) {
+        sprite0_hit = run_strikes p c (8 * k) n;
+        pixel = record p.pixel {
+          tile_lo = w.0;
+          tile_hi = w.1;
+          attr_lo = w.2;
+          attr_hi = w.3;
+          sprite = front_after n p;
+          color = color_in p (dot m);
+          out = pair p.pixel.out (dot (suc m)) (dot (suc (suc m)));
+        };
+      }
+unfolding kept_at queued_at color_at
+run_leaves m k p c vid h hm =
+  let n = suc (suc (suc m)) in
+  let w = plain_run_window k p c n in
+  let second : (Bool × ℕ) → ℕ = λ r. r.1 in
+  let a = ap second (run_chosen k p c h m (omega (hm))) in
+  let b1 = ap second (run_chosen k p c h (suc m) (omega (hm))) in
+  let b2 = ap second (run_chosen k p c h (suc (suc m)) (omega (hm))) in
+  let hit = run_struck k p c h n (omega (hm)) in
+  λ i. record (with_shots p (shots_after (suc n) (shots_of p))) {
+    sprite0_hit = hit i;
+    pixel = record p.pixel {
+      tile_lo = w.0;
+      tile_hi = w.1;
+      attr_lo = w.2;
+      attr_hi = w.3;
+      sprite = front_after n p;
+      color = color_in p (a i);
+      out = pair p.pixel.out (b1 i) (b2 i);
+    };
+  }
+
+-- What the shift registers show in the last dot of a column, while they hold a pair of tiles.
+abbrev pub last_window : Tile → Tile → Window
+last_window a b =
+  (((a.0 * 256 + b.0) / 2) % 256, ((a.1 * 256 + b.1) / 2) % 256, ((a.2 * 256 + b.2) / 2) % 256,
+   ((a.3 * 256 + b.3) / 2) % 256)
+
+-- The same for a whole line, at dot 257.
+pub line_leaves :
+  (p : Ppu) (c : Cart) (vid : Video) → Row p c → Fresh p →
+  let w = last_window (row_tile p c 31) (row_tile p c 32) in
+  (painted (plain_window p c) 256 1 p vid).0
+    ≡ record (with_shots p (shots_after 256 (shots_of p))) {
+        sprite0_hit = strikes p c 255;
+        pixel = record p.pixel {
+          tile_lo = w.0;
+          tile_hi = w.1;
+          attr_lo = w.2;
+          attr_hi = w.3;
+          sprite = sprites_show 8 0 255 p;
+          color = color_in p (line_dot p c 252).1;
+          out = pair p.pixel.out (line_dot p c 253).1 (line_dot p c 254).1;
+        };
+      }
+unfolding kept_at queued_at
+line_leaves p c vid h fresh =
+  let inside : Inside 0 31 = inl omega in
+  let held = (run_holds 31 0 p c h inside).0 in
+  let half : ℕ → ℕ = λ s. (s / 2) % 256 in
+  let second : (Bool × ℕ) → ℕ = λ r. r.1 in
+  let hit = line_strikes p c h fresh 255 omega in
+  let front = front_in_line 255 p fresh in
+  let color = line_color p c h fresh 252 omega in
+  let b1 = ap second (line_chosen p c h fresh 253 omega) in
+  let b2 = ap second (line_chosen p c h fresh 254 omega) in
+  λ i. record (with_shots p (shots_after 256 (shots_of p))) {
+    sprite0_hit = hit i;
+    pixel = record p.pixel {
+      tile_lo = half (held.0 i);
+      tile_hi = half (held.1 i);
+      attr_lo = half (held.2 i);
+      attr_hi = half (held.3 i);
+      sprite = front i;
+      color = color i;
+      out = pair p.pixel.out (b1 i) (b2 i);
+    };
+  }
+
+sprites-pass :
+  (pre : Bool) (n i : ℕ) (p : Ppu) (c : Cart) → (plain_sprites pre n i p c).sprite0_hit ≡ p.sprite0_hit
+unfolding plain_sprites
+sprites-pass _ zero _ _ _ = refl
+sprites-pass pre (suc n) i p c =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  sprites-pass pre n (i + 1) (take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i (sprite_read v1 p i c)) c
+
+-- The flag of sprite 0's hit after a line.
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+pub line_hit :
+  (p : Ppu) (c : Cart) (vid : Video) → length p.pixel.out ≡ 2 → Row p c → Fresh p →
+  (drawn_line p c vid).0.sprite0_hit ≡ strikes p c 255
+unfolding drawn_line plain_rest
+line_hit p c vid two h fresh =
+  let w = painted (plain_window p c) 256 1 p vid in
+  let q = chip p 257 (evaluated p) (plain_columns 32 0 p c) w.0 in
+  let left : length q.pixel.out ≡ 2 = pair_length p.pixel.out _ _ ∙ two in
+  sprites-pass false 8 0 (last_pixels q w.1).0 c
+  ∙ ap (λ (r : Ppu × Video). r.0.sprite0_hit) (last_pixels_closed q w.1 left)
+  ∙ line_strikes p c h fresh 255 omega
+
+-- ---- What is left in the background's registers ----
+
+-- `p` with what whole columns can change taken from `q`: `v`, the buses, the background's registers and
+-- `pixel.own`.
+abbrev columns-of : Ppu → Ppu → Ppu
+columns-of p q = record p {
+  v = q.v;
+  addr_latch = q.addr_latch;
+  bus_data = q.bus_data;
+  pixel = record p.pixel { own = q.pixel.own };
+  bg = record p.bg {
+    latch_nt = q.bg.latch_nt;
+    latch_at = q.bg.latch_at;
+    latch_lo = q.bg.latch_lo;
+    latch_hi = q.bg.latch_hi;
+    shift_pat_lo = q.bg.shift_pat_lo;
+    shift_pat_hi = q.bg.shift_pat_hi;
+    shift_at_lo = q.bg.shift_at_lo;
+    shift_at_hi = q.bg.shift_at_hi;
+    addr_high = q.bg.addr_high;
+  };
+}
+
+columns-only : (n k : ℕ) (p : Ppu) (c : Cart) → plain_columns n k p c ≡ columns-of p (plain_columns n k p c)
+unfolding plain_columns
+columns-only zero _ _ _ = refl
+columns-only (suc n) k p c = columns-only n (k + 1) (take_column p (column_read p c) (eqb k 31)) c
+
+-- `p` with `v1` and the registers that the column `k` leaves, whose fetches were at `v`: the shift
+-- registers hold it on the right and the tile `left` on the left.
+abbrev pub with_columns : Ppu → ℕ → ℕ → Tile → Column → Ppu
+with_columns p v v1 left k =
+  let at = record p { v = v } in
+  let high = tile_addr_high at k.0 in
+  let colors = column_colors k.1 v v1 in
+  record p {
+    v = v1;
+    addr_latch = bit_and high 255;
+    bus_data = k.3;
+    pixel = record p.pixel { own = pixel_own_address at };
+    bg = record p.bg {
+      latch_nt = k.0;
+      latch_at = k.1;
+      latch_lo = k.2;
+      latch_hi = k.3;
+      shift_pat_lo = left.0 * 256 + k.2;
+      shift_pat_hi = left.1 * 256 + k.3;
+      shift_at_lo = left.2 * 256 + filled 1 colors;
+      shift_at_hi = left.3 * 256 + filled 2 colors;
+      addr_high = (high / 256) % 256;
+    };
+  }
+
+-- A column more, whatever it does to `v`.
+after-column :
+  (p q : Ppu) (a b : Tile) (k : Column) (last : Bool) →
+  Holds q a b → RealTile b → k.2 < 256 → k.3 < 256 → q ≡ columns-of p q →
+  take_column q k last ≡ with_columns p q.v (column_v last q.v) b k
+after-column p q a b k last h hb h2 h3 rest =
+  let v1 = column_v last q.v in
+  let colors = column_colors k.1 q.v v1 in
+  let e0 = pushed q.bg.shift_pat_lo a.0 b.0 k.2 h.0 hb.0 h2 in
+  let e1 = pushed q.bg.shift_pat_hi a.1 b.1 k.3 h.1 hb.1 h3 in
+  let e2 = pushed q.bg.shift_at_lo a.2 b.2 (filled 1 colors) h.2 hb.2 (filled-small 1 colors) in
+  let e3 = pushed q.bg.shift_at_hi a.3 b.3 (filled 2 colors) h.3 hb.3 (filled-small 2 colors) in
+  (λ i. record (take_column q k last) { bg = record (take_column q k last).bg {
+    shift_pat_lo = e0 i;
+    shift_pat_hi = e1 i;
+    shift_at_lo = e2 i;
+    shift_at_hi = e3 i;
+  } })
+  ∙ ap (λ (x : Ppu). with_columns x q.v v1 b k) rest
+
+-- The background's registers and `v` after `n + 1` columns, of which only the last can be the last of a
+-- line: that one takes its palette by the row to which `v` has gone on.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Wrapping_around
+pub run_columns :
+  (n k : ℕ) (p : Ppu) (c : Cart) → Row p c → Inside k n →
+  let v = right_of p.v n in
+  plain_columns (suc n) k p c
+    ≡ with_columns p v (column_v (eqb (k + n) 31) v) (row_tile p c (suc n))
+        (column_read (record p { v = v }) c)
+run_columns n k p c h hk =
+  let q = plain_columns n k p c in
+  let now : AfterColumns p c n q = run_holds n k p c h hk in
+  let last = eqb (k + n) 31 in
+  let bytes = column_read q c in
+  let same : bytes ≡ column_read (record p { v = right_of p.v n }) c =
+    λ i. column_read (record q { v = now.1 i; ctrl_out = now.2 i; ciram = now.3 i }) c in
+  let answers : Bytes q c =
+    subst (λ (ciram : List ℕ). (x : ℕ) → x < 16384 → cart_ppu_read_val c x ciram < 256) (sym now.3) h.0 in
+  let real = real-read q c answers in
+  let right = row_tile p c (suc n) in
+  one-more n k p c
+  ∙ after-column p q (row_tile p c n) right bytes last now.0 (real_row p c h.0 h.1 (suc n)) real.0 real.1
+      (columns-only n k p c)
+  ∙ (λ i. with_columns p (now.1 i) (column_v last (now.1 i)) right (same i))
+
+-- The same after the 32 columns of a line.
+pub line_columns :
+  (p : Ppu) (c : Cart) → Row p c →
+  let v = right_of p.v 31 in
+  plain_columns 32 0 p c
+    ≡ with_columns p v (increment_y_v (right_of p.v 32)) (row_tile p c 32) (column_read (record p { v = v }) c)
+line_columns p c h =
+  let v = right_of p.v 31 in
+  let bytes = column_read (record p { v = v }) c in
+  let inside : Inside 0 31 = inl omega in
+  run_columns 31 0 p c h inside
+  ∙ ap (λ v1. with_columns p v (increment_y_v v1) (row_tile p c 32) bytes) (right_next p.v 31 h.2)
+
+-- The shift registers still have 16 bits then.
+pub line_wide : (p : Ppu) (c : Cart) → Row p c → Wide (plain_columns 32 0 p c)
+line_wide p c h =
+  let v = right_of p.v 31 in
+  let k = column_read (record p { v = v }) c in
+  let left = row_tile p c 32 in
+  let colors = column_colors k.1 v (increment_y_v (right_of p.v 32)) in
+  let low = filled 1 colors in
+  let high = filled 2 colors in
+  let real = real-read (record p { v = v }) c h.0 in
+  let wide = real_row p c h.0 h.1 32 in
+  subst Wide (sym (line_columns p c h))
+    (both-small (left.0 * 256 + k.2) left.0 k.2 refl wide.0 real.0,
+     both-small (left.1 * 256 + k.3) left.1 k.3 refl wide.1 real.1,
+     both-small (left.2 * 256 + low) left.2 low refl wide.2 (filled-small 1 colors),
+     both-small (left.3 * 256 + high) left.3 high refl wide.3 (filled-small 2 colors))

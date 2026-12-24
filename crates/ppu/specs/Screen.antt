@@ -1,0 +1,322 @@
+-- The screen of a caller who leaves out pixels because nobody looks at them. A dot depends on the
+-- screen through nothing but the count of frames (`ticks_alike`), and no frame ends within the picture
+-- (`frames_in_picture`). So for such a caller a stretch of the picture is right once the chip and the
+-- cartridge are (`unseen_in_picture`).
+-- Reference:
+-- - https://www.nesdev.org/wiki/PPU_frame_timing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Choice use and_false, cond_holds, cond_off, cond_on, elim_bool, eqb_no, leb_no
+from Rattle.ppu.specs.Commute use OwedDots, idle, iter_dot, ticks_are_dots
+from Rattle.ppu.specs.Facts use ppu_tick_indep_video, tick_follows_next_pos
+from Rattle.ppu.specs.Latch use reg_tick_decay
+from Rattle.ppu.specs.Many use
+    decay_dots, decay_is_fade, iter_tick, latch_of, owned, ppu_dot, tick_is_dot, with_latch
+from Rattle.ppu.specs.Pixel use pixel_own_address, pixel_show, pixel_step, pixel_step_body
+from Rattle.ppu.specs.Ppu use
+    ppu_count_waits, ppu_end_dot, ppu_line_body, ppu_picture_body, ppu_tick, ppu_tick_line, ppu_tick_mask,
+    ppu_tick_visible, ppu_visible_body
+from Rattle.ppu.specs.Stretches use decay_dots_latch, fades
+from Rattle.ppu.specs.Timing use
+    advance_dot_ppu, advance_dot_video, finish_frame_ppu, finish_frame_video, lines_for, next_pos,
+    region_timing, skip_last_dot
+from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use Bool, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The count of frames ----
+
+-- The screen's count of frames after a dot that takes the chip's `odd_frame` from `old` to `new`, where
+-- it was `n`: the end of a frame, and nothing else, moves both on.
+abbrev pub count_frame : Bool → Bool → ℕ → ℕ
+count_frame old new n =
+  cond old (cond new n ((n + 1) % 4294967296)) (cond new ((n + 1) % 4294967296) n)
+
+count-stays : (odd : Bool) (n : ℕ) → count_frame odd odd n ≡ n
+count-stays true _ = refl
+count-stays false _ = refl
+
+count-ends : (odd : Bool) (n : ℕ) → (n + 1) % 4294967296 ≡ count_frame odd (not odd) n
+count-ends true _ = refl
+count-ends false _ = refl
+
+count-either :
+  (b : Bool) (q1 q2 : Ppu) (v1 v2 : Video) (odd : Bool) (n : ℕ) →
+  v1.frames ≡ count_frame odd q1.odd_frame n → v2.frames ≡ count_frame odd q2.odd_frame n →
+  (cond b v1 v2).frames ≡ count_frame odd (cond b q1 q2).odd_frame n
+count-either true _ _ _ _ _ _ h _ = h
+count-either false _ _ _ _ _ _ _ h = h
+
+advance-count :
+  (q : Ppu) (t : RegionTiming) (vid : Video) →
+  (advance_dot_video q t vid).frames ≡ count_frame q.odd_frame (advance_dot_ppu q t).odd_frame vid.frames
+advance-count q t vid =
+  let odd = q.odd_frame in
+  let n = vid.frames in
+  let nd = (q.dot + 1) % 65536 in
+  let nl = (q.scanline + 1) % 65536 in
+  let top = finish_frame_ppu q in
+  let counted = finish_frame_video vid in
+  let down : Ppu = record q { dot = 0; scanline = nl } in
+  let on : Ppu = record q { dot = nd } in
+  let last = leb t.lines_per_frame nl in
+  let ends = leb t.dots_per_line nd in
+  let stays = sym (count-stays odd n) in
+  count-either (skip_last_dot t q) top (cond ends (cond last top down) on)
+    counted (cond ends (cond last counted vid) vid) odd n (count-ends odd n)
+    (count-either ends (cond last top down) on (cond last counted vid) vid odd n
+      (count-either last top down counted vid odd n (count-ends odd n) stays)
+      stays)
+
+-- ---- A dot writes pixels only ----
+
+pixel-frames : (p : Ppu) (y dot : ℕ) (vid : Video) → (pixel_step p y dot vid).1.frames ≡ vid.frames
+unfolding pixel_step_body
+pixel-frames p y dot vid =
+  cond_holds (λ (v : Video). v.frames ≡ vid.frames) (leb 5 dot) (pixel_show p y (dot - 5) vid) vid refl refl
+
+visible-frames :
+  (p : Ppu) (dot : ℕ) (c : Cart) (vid : Video) → (ppu_tick_visible p dot c vid).2.frames ≡ vid.frames
+unfolding ppu_visible_body ppu_picture_body
+visible-frames p dot c vid =
+  let Keeps : (Ppu × Cart × Video) → Type 0 = λ r. r.2.frames ≡ vid.frames in
+  let shown = pixel-frames p p.scanline dot vid in
+  let picture : (ppu_picture_body p dot c vid).2.frames ≡ vid.frames =
+    cond_holds Keeps p.rendering_active _ _ shown shown in
+  let late : (cond (leb dot 260) (pixel_step p p.scanline dot vid) (p, vid)).1.frames ≡ vid.frames =
+    cond_holds (λ (r : Ppu × Video). r.1.frames ≡ vid.frames) (leb dot 260) _ _ shown refl in
+  let body : (ppu_visible_body p dot c vid).2.frames ≡ vid.frames =
+    cond_holds Keeps (eqb dot 0) _ _ refl
+      (cond_holds Keeps (leb dot 256) _ _ picture
+        (cond_holds Keeps (leb dot 320) _ _ late refl)) in
+  body
+
+line-frames :
+  (p : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid : Video) →
+  (ppu_tick_line p line dot t c vid).2.frames ≡ vid.frames
+unfolding ppu_line_body
+line-frames p line dot t c vid =
+  let Keeps : (Ppu × Cart × Video) → Type 0 = λ r. r.2.frames ≡ vid.frames in
+  let body : (ppu_line_body p line dot t c vid).2.frames ≡ vid.frames =
+    cond_holds Keeps (ltb line t.visible_lines) _ _ (visible-frames p dot c vid)
+      (cond_holds Keeps (eqb line t.pre_render_line) _ _ refl refl) in
+  body
+
+dot-count :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  let r = ppu_dot p c vid in
+  r.2.frames ≡ count_frame p.odd_frame r.0.odd_frame vid.frames
+unfolding ppu_dot
+dot-count p c vid =
+  let t = region_timing p.region in
+  let r = ppu_tick_line (ppu_count_waits p) p.scanline p.dot t c vid in
+  let e = ppu_end_dot r.0 p.oam_addr r.1 in
+  let q = (ppu_tick_mask (owned (pixel_own_address p) e.0) e.1).0 in
+  advance-count q t r.2
+  ∙ ap (count_frame p.odd_frame (advance_dot_ppu q t).odd_frame)
+      (line-frames (ppu_count_waits p) p.scanline p.dot t c vid)
+
+-- The screen's count of frames goes with the chip's `odd_frame`.
+pub tick_count :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  let r = ppu_tick p c vid in
+  r.2.frames ≡ count_frame p.odd_frame r.0.odd_frame vid.frames
+tick_count p c vid =
+  let q = reg_tick_decay p in
+  let e = tick_is_dot p c vid in
+  let odd : q.odd_frame ≡ p.odd_frame = ap (λ (x : Ppu). x.odd_frame) (decay_is_fade p) in
+  let new = (ppu_dot q c vid).0.odd_frame in
+  ap (λ (r : Ppu × Cart × Video). r.2.frames) e
+  ∙ dot-count q c vid
+  ∙ ap (λ (b : Bool). count_frame b new vid.frames) odd
+  ∙ ap (λ (r : Ppu × Cart × Video). count_frame p.odd_frame r.0.odd_frame vid.frames) (sym e)
+
+-- ---- States that differ in pixels only ----
+
+abbrev pub Alike : (Ppu × Cart × Video) → (Ppu × Cart × Video) → Type 0
+Alike a b = (a.0 ≡ b.0) × (a.1 ≡ b.1) × (a.2.frames ≡ b.2.frames)
+
+pub tick_alike :
+  (a b : Ppu × Cart × Video) → Alike a b → Alike (ppu_tick a.0 a.1 a.2) (ppu_tick b.0 b.1 b.2)
+tick_alike a b h =
+  let e : ppu_tick a.0 a.1 a.2 ≡ ppu_tick b.0 b.1 a.2 = λ i. ppu_tick (h.0 i) (h.1 i) a.2 in
+  let s = ppu_tick_indep_video b.0 b.1 a.2 b.2 in
+  let count : Ppu → ℕ → ℕ = λ q n. count_frame b.0.odd_frame q.odd_frame n in
+  (ap (λ (r : Ppu × Cart × Video). r.0) e ∙ s.0,
+   ap (λ (r : Ppu × Cart × Video). r.1) e ∙ s.1,
+   ap (λ (r : Ppu × Cart × Video). r.2.frames) e
+   ∙ tick_count b.0 b.1 a.2
+   ∙ (λ i. count (s.0 i) (h.2 i))
+   ∙ sym (tick_count b.0 b.1 b.2))
+
+-- Ticks lead from states that differ in pixels only to such states again.
+pub ticks_alike :
+  (n : ℕ) (a b : Ppu × Cart × Video) → Alike a b →
+  Alike (iter_tick n a.0 a.1 a.2) (iter_tick n b.0 b.1 b.2)
+unfolding iter_tick
+ticks_alike zero _ _ h = h
+ticks_alike (suc n) a b h =
+  ticks_alike n (ppu_tick a.0 a.1 a.2) (ppu_tick b.0 b.1 b.2) (tick_alike a b h)
+
+-- The chip and the cartridge don't depend on the screen at all.
+pub ticks_indep :
+  (n : ℕ) (p : Ppu) (c : Cart) (v1 v2 : Video) →
+  let r = iter_tick n p c v1 in
+  let s = iter_tick n p c v2 in
+  (r.0 ≡ s.0) × (r.1 ≡ s.1)
+unfolding iter_tick
+ticks_indep zero _ _ _ _ = (refl, refl)
+ticks_indep (suc n) p c v1 v2 =
+  let r = ppu_tick p c v1 in
+  let s = ppu_tick p c v2 in
+  let e = ppu_tick_indep_video p c v1 v2 in
+  let one : iter_tick n r.0 r.1 r.2 ≡ iter_tick n s.0 s.1 r.2 = λ i. iter_tick n (e.0 i) (e.1 i) r.2 in
+  let rest = ticks_indep n s.0 s.1 r.2 s.2 in
+  (ap (λ (x : Ppu × Cart × Video). x.0) one ∙ rest.0, ap (λ (x : Ppu × Cart × Video). x.1) one ∙ rest.1)
+
+-- ---- Within the picture ----
+
+-- The beam after a dot that isn't skipped: `nd` and `nl` are the next dot and the next line, and
+-- `wraps` says that the frame ends with this line.
+abbrev beam-on : Bool → ℕ → ℕ → ℕ → Bool → (ℕ × ℕ × Bool)
+beam-on wraps nl nd line odd = cond (leb 341 nd) (cond wraps (0, 0, not odd) (nl, 0, odd)) (line, nd, odd)
+
+abbrev beam-from : Bool → ℕ → ℕ → ℕ → ℕ → Bool → Bool → (ℕ × ℕ × Bool)
+beam-from skips pre lines line dot odd on =
+  let nl = (line + 1) % 65536 in
+  cond (skips && odd && eqb line pre && eqb dot 339 && on)
+    (0, 0, not odd)
+    (beam-on (leb lines nl) nl ((dot + 1) % 65536) line odd)
+
+no-end :
+  (skips : Bool) (pre lines line dot : ℕ) (odd on : Bool) →
+  240 < pre → 240 < lines → line < 240 → dot < 341 →
+  beam-from skips pre lines line dot odd on ≡ beam-on false (line + 1) (dot + 1) line odd
+no-end skips pre lines line dot odd on hp hs hl hd =
+  let nl = (line + 1) % 65536 in
+  let nd = (dot + 1) % 65536 in
+  let e1 : nl ≡ line + 1 = omega (hl) in
+  let e2 : nd ≡ dot + 1 = omega (hd) in
+  let other : eqb line pre ≡ false = eqb_no line pre (λ e. omega (e, hl, hp)) in
+  let last : leb lines nl ≡ false = leb_no lines nl (omega (e1, hl, hs)) in
+  let stays : (skips && odd && eqb line pre && eqb dot 339 && on) ≡ false =
+    (λ i. skips && odd && other i && eqb dot 339 && on)
+    ∙ (λ i. and_false (skips && odd) i && eqb dot 339 && on) in
+  cond_off (skips && odd && eqb line pre && eqb dot 339 && on) _ _ stays
+  ∙ (λ i. beam-on (last i) (e1 i) (e2 i) line odd)
+
+picture-beam :
+  (r : Region) (line dot : ℕ) (odd on : Bool) → line < 240 → dot < 341 →
+  next_pos r line dot odd on ≡ beam-on false (line + 1) (dot + 1) line odd
+picture-beam Ntsc line dot odd on hl hd = no-end true 261 262 line dot odd on omega omega hl hd
+picture-beam Pal line dot odd on hl hd = no-end false 311 312 line dot odd on omega omega hl hd
+picture-beam Dendy line dot odd on hl hd = no-end false 311 312 line dot odd on omega omega hl hd
+
+line-within : (r : Region) (line : ℕ) → line < 240 → line < lines_for r
+line-within Ntsc line h =
+  let less : line < 262 = omega (h) in
+  less
+line-within Pal line h =
+  let less : line < 312 = omega (h) in
+  less
+line-within Dendy line h =
+  let less : line < 312 = omega (h) in
+  less
+
+-- The beam `n` is one dot on from `line` and `dot`, and in the same frame.
+abbrev OneOn : ℕ → ℕ → Bool → (ℕ × ℕ × Bool) → Type 0
+OneOn line dot odd n = (n.2 ≡ odd) × (n.1 < 341) × (n.0 * 341 + n.1 ≡ line * 341 + dot + 1)
+
+one-on : (line dot : ℕ) (odd : Bool) → dot < 341 → OneOn line dot odd (beam-on false (line + 1) (dot + 1) line odd)
+one-on line dot odd hd =
+  let Fits = OneOn line dot odd in
+  let ends = leb 341 (dot + 1) in
+  let down : ℕ × ℕ × Bool = (line + 1, 0, odd) in
+  let along : ℕ × ℕ × Bool = (line, dot + 1, odd) in
+  elim_bool ends
+    (λ h.
+      let last : dot ≡ 340 = omega (hd, (leb-eq-true_iff 341 (dot + 1)).0 h) in
+      let small : 0 < 341 = omega in
+      let sum : (line + 1) * 341 + 0 ≡ line * 341 + dot + 1 = omega (last) in
+      let fits : Fits down = (refl, small, sum) in
+      subst Fits (sym (cond_on ends down along h)) fits)
+    (λ h.
+      let small : dot + 1 < 341 = (leb-eq-false_iff 341 (dot + 1)).0 h in
+      let sum : line * 341 + (dot + 1) ≡ line * 341 + dot + 1 = omega in
+      let fits : Fits along = (refl, small, sum) in
+      subst Fits (sym (cond_off ends down along h)) fits)
+
+in-picture :
+  (p : Ppu) (c : Cart) (vid : Video) → p.scanline < 240 → p.dot < 341 →
+  let r = ppu_tick p c vid in
+  (r.2.frames ≡ vid.frames)
+    × (r.0.dot < 341)
+    × (r.0.scanline * 341 + r.0.dot ≡ p.scanline * 341 + p.dot + 1)
+in-picture p c vid hl hd =
+  let q = (ppu_tick p c vid).0 in
+  let beam = tick_follows_next_pos p c vid (line-within p.region p.scanline hl) hd
+    ∙ picture-beam p.region p.scanline p.dot p.odd_frame (q.rendering_active && q.skips_dot) hl hd in
+  let on : OneOn p.scanline p.dot p.odd_frame (q.scanline, q.dot, q.odd_frame) =
+    subst (OneOn p.scanline p.dot p.odd_frame) (sym beam) (one-on p.scanline p.dot p.odd_frame hd) in
+  (tick_count p c vid
+     ∙ ap (λ (b : Bool). count_frame p.odd_frame b vid.frames) on.0
+     ∙ count-stays p.odd_frame vid.frames,
+   on.1,
+   on.2)
+
+line-of-room : (l d n : ℕ) → l * 341 + d + suc n ≤ 81840 → l < 240
+line-of-room l d n h = omega (h)
+
+room-after :
+  (l d l1 d1 n : ℕ) → l1 * 341 + d1 ≡ l * 341 + d + 1 → l * 341 + d + suc n ≤ 81840 → l1 * 341 + d1 + n ≤ 81840
+room-after l d l1 d1 n e h = omega (e, h)
+
+-- No frame ends in the 240 lines of the picture, which have 81840 dots.
+pub frames_in_picture :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  p.dot < 341 → p.scanline * 341 + p.dot + n ≤ 81840 →
+  (iter_tick n p c vid).2.frames ≡ vid.frames
+unfolding iter_tick
+frames_in_picture zero _ _ _ _ _ = refl
+frames_in_picture (suc n) p c vid hd room =
+  let r = ppu_tick p c vid in
+  let one = in-picture p c vid (line-of-room p.scanline p.dot n room) hd in
+  let left = room-after p.scanline p.dot r.0.scanline r.0.dot n one.2 room in
+  frames_in_picture n r.0 r.1 r.2 one.1 left ∙ one.0
+
+-- ---- A caller who draws nothing ----
+
+-- `n` ticks lead from `old` to `new` but for the pixels, where the caller owes the latch `k` dots of
+-- decay before them and `k + n` after them. `vid` is any screen with the right count of frames.
+abbrev pub OwedUnseen : ℕ → (Ppu × Cart × Video) → (Ppu × Cart × Video) → Type 0
+OwedUnseen n old new =
+  (k : ℕ) (vid : Video) → vid.frames ≡ old.2.frames →
+  Alike (iter_tick n (decay_dots k old.0) old.1 vid) (decay_dots (k + n) new.0, new.1, new.2)
+
+pub owed_unseen : (n : ℕ) (old new : Ppu × Cart × Video) → OwedDots n old new → OwedUnseen n old new
+owed_unseen n old new h k vid same =
+  let q = decay_dots k old.0 in
+  let a = ticks_alike n (q, old.1, vid) (q, old.1, old.2) (refl, refl, same) in
+  let e = h k in
+  (a.0 ∙ ap (λ (r : Ppu × Cart × Video). r.0) e,
+   a.1 ∙ ap (λ (r : Ppu × Cart × Video). r.1) e,
+   a.2 ∙ ap (λ (r : Ppu × Cart × Video). r.2.frames) e)
+
+-- A stretch of the picture without its pixels: `q` and `d` are the chip and the cartridge that the
+-- closed forms give, for whatever screen `vid1`, and the caller's own screen `vid` stays as it is.
+pub unseen_in_picture :
+  (n : ℕ) (p q : Ppu) (c d : Cart) (vid vid1 : Video) →
+  idle p ≡ true → p.dot < 341 → p.scanline * 341 + p.dot + n ≤ 81840 →
+  (iter_dot n p c vid1).0 ≡ q → (iter_dot n p c vid1).1 ≡ d →
+  OwedUnseen n (p, c, vid) (q, d, vid)
+unseen_in_picture n p q c d vid vid1 h hd room chip cart k vid2 same =
+  let s = fades k p.latch_decay_dots (latch_of p) in
+  let e = ticks_are_dots n k p c vid1 h in
+  let same1 = ticks_indep n (decay_dots k p) c vid2 vid1 in
+  (same1.0 ∙ ap (λ (r : Ppu × Cart × Video). r.0) e ∙ ap (decay_dots (k + n)) chip,
+   same1.1 ∙ ap (λ (r : Ppu × Cart × Video). r.1) e ∙ cart,
+   ap (λ (x : Ppu). (iter_tick n x c vid2).2.frames) (decay_dots_latch k p)
+   ∙ frames_in_picture n (with_latch p s) c vid2 hd room
+   ∙ same)
