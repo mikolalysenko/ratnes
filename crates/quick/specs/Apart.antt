@@ -1,0 +1,572 @@
+-- A cycle that the picture chip has no part in, of a console whose chips are behind.
+--
+-- `src/apart.rt` takes the processor through the cycle of an access that is none of the picture chip's
+-- business: `step_apart` of `crates/nes/specs/Apart.antt` says that the chip is then behind by one cycle
+-- more. The sound chip is too, where it has no part in the access either (`silent-goes`), and catches up
+-- first where it has (`sounding-goes`). The access may have moved the program's banks. So what `Ahead` says
+-- but for the pages (`Nearly`) is true after the cycle, and all of it when they have been found again
+-- (`alone_goes`).
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.apu.specs use apu_clock, apu_dmc_request, apu_irq, apu_levels
+from Rattle.apu.specs.Held use expand, levels-add, levels_each
+from Rattle.apu.specs.Many use Quiet, apu_clocks, apu_clocks-add
+from Rattle.apu.types use Apu, Levels, held-Held as Held
+from Rattle.cart.specs.Cart use cart_irq
+from Rattle.cart.specs.Hush use Hush, hush_less, hush_line, hush_own
+from Rattle.cart.specs.ManyParts use cart_apart
+from Rattle.cart.specs.Sides use Like, cooldown, cooling, own_is, two_sided, worked, worked_like, worked_two_sided
+from Rattle.cart.types use Board, Cart
+from Rattle.cpu.specs.Block use Env, env, nowhere, plain, put_wram, takes
+from Rattle.cpu.types use Cpu, Pins, block-Map as Map
+from Rattle.nes.specs.Apart use
+    Alone, Leaves, Served, Silent, Sounding, access, access_leaves, deaf, done, ended, own_apart, passed,
+    passed_is, served, served_holds, sounds, step_apart, waits
+from Rattle.nes.specs.Beam use Far, calm_by
+from Rattle.nes.specs.Blocks use Begins, Calm, Fits, fits-as, louder_more, louder_none
+from Rattle.nes.specs.Clock use timing_spec
+from Rattle.nes.specs.NesCycle use CpuClockOf, CpuPinsOf, nes_cycle_step
+from Rattle.nes.specs.Picture use DmaIdle, Steady, lines_of, louder, picture, picture_louder
+from Rattle.nes.types use Input, Nes, Output
+from Rattle.ppu.specs.Ppu use ppu_nmi
+from Rattle.quick.specs.Behind use Ahead, Goes, Went, real, settled, to_go, told, went_one
+from Rattle.quick.specs.Pages use Covered, Table, table_fits
+from Rattle.quick.types use Quick
+from RattleGenerated.Prelude use
+    Bool, List, None, [], cond, false, leb, length, refl, true, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from native.Nat use mul-le-mul_right
+from std.List use append_assoc, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- What `Ahead` says but for the program's pages
+-- ============================================================================
+
+-- `Begins` for `own` cycles, but that nothing is said of where plain memory lies. `irq` is the interrupt
+-- line.
+abbrev pub Rests : (own beside : ℕ) → (line irq : Bool) → Nes → Input → Type 0
+Rests own beside line irq x input =
+  (two_sided x.cart.board ≡ true)
+  × (cooldown x.cart.board ≤ 2)
+  × Hush own beside line x.cart
+  × (input.reset ≡ false)
+  × DmaIdle x.dma
+  × ((m : ℕ) → m ≤ own → apu_dmc_request (apu_clocks m x.apu) ≡ None)
+  × ((m : ℕ) → m ≤ own → (apu_irq (apu_clocks m x.apu) || line) ≡ irq)
+  × (length x.ram ≡ 2048)
+
+abbrev pub Nearly : Quick → Nes → Input → Type 0
+Nearly q nes input =
+  (q.owed + q.left < 2 ^ 32)
+  × (q.behind + q.left < 2 ^ 32)
+  × (nes.counters.vblanks < 2 ^ 64)
+  × (0 < q.owed + q.left → Far ((q.owed + q.left) * (timing_spec nes.region).cpu_div) nes)
+  × (0 < q.left
+      → ((line : Bool) × Rests q.left (q.owed + q.left) line q.map.irq (settled q.behind nes) input)
+        × (nes.reset_held ≡ false))
+
+abbrev Mapped : Quick → Cart → Type 0
+Mapped q c = Fits (env c.rom.prg q.map) c × (q.map.status_until ≡ 0)
+
+nearly-ahead :
+  (q : Quick) (nes : Nes) (input : Input)
+  → Nearly q nes input
+  → (0 < q.left → Mapped q nes.cart)
+  → Ahead q nes input
+nearly-ahead q nes input (h0, h1, h2, h3, h4) pages =
+  ( h0, h1, h2, h3
+  , λ some.
+      let r = h4 some in
+      let p = pages some in
+      let line : Bool = r.0.0 in
+      let rests : Rests q.left (q.owed + q.left) line q.map.irq (settled q.behind nes) input = r.0.1 in
+      let begins : Begins (env nes.cart.rom.prg q.map) q.left (q.owed + q.left) line (settled q.behind nes) input =
+        ( rests.0, rests.1, rests.2, p.0, rests.3, rests.4, rests.5, rests.6, p.1, rests.7 ) in
+      ((line, begins), r.1)
+  )
+
+-- What `look_again` of `src/apart.rt` finds out: where the pages of `c` lie, or that they can't be mapped.
+abbrev pub Again : Cart → Quick → Quick → Type 0
+Again c q q1 =
+  (q1 ≡ record q { map = q1.map; left = q1.left })
+  × (q1.left ≤ q.left)
+  × (q1.map.irq ≡ q.map.irq)
+  × (0 < q1.left → Covered c × Table c q1.map × (q1.map.status_until ≡ 0))
+
+nearly-less :
+  (q : Quick) (map : Map) (left : ℕ) (nes : Nes) (input : Input)
+  → left ≤ q.left
+  → map.irq ≡ q.map.irq
+  → Nearly q nes input
+  → Nearly (record q { map = map; left = left }) nes input
+nearly-less q map left nes input less same (h0, h1, h2, h3, h4) =
+  let d : ℕ = (timing_spec nes.region).cpu_div in
+  let total : ℕ = q.owed + q.left in
+  let most : q.owed + left ≤ total = omega (less) in
+  ( omega (h0, less)
+  , omega (h1, less)
+  , h2
+  , λ some.
+      let far : Far (total * d) nes = h3 (omega (some, less)) in
+      let short : (q.owed + left) * d ≤ total * d = mul-le-mul_right d most in
+      (far.0, omega (short, far.1))
+  , λ some.
+      let r = h4 (omega (some, less)) in
+      let line : Bool = r.0.0 in
+      let rests : Rests q.left total line q.map.irq (settled q.behind nes) input = r.0.1 in
+      let less_rests : Rests left (q.owed + left) line map.irq (settled q.behind nes) input =
+        ( rests.0
+        , rests.1
+        , hush_less q.left left total (q.owed + left) line nes.cart rests.0 less most rests.2
+        , rests.3
+        , rests.4
+        , λ m h. rests.5 m (omega (h, less))
+        , λ m h. rests.6 m (omega (h, less)) ∙ sym same
+        , rests.7
+        ) in
+      ((line, less_rests), r.1)
+  )
+
+-- ============================================================================
+-- The cartridge
+-- ============================================================================
+
+few-cooled : (x : ℕ) (b : Board) → x ≤ 2 → cooldown (cooling x b) ≤ 2
+few-cooled x b small = elim b as (λ (k : Board). cooldown (cooling x k) ≤ 2) [ Board.Mmc1 _ ↦ small | _ ↦ omega ]
+
+irq-apart : (c : Cart) → two_sided c.board ≡ true → cart_irq (cart_apart 1 c) ≡ cart_irq c
+irq-apart c two =
+  elim c.board as (λ (k : Board). two_sided k ≡ true
+      → cart_irq (cart_apart 1 (record c { board = k })) ≡ cart_irq (record c { board = k })) [
+    Board.Nrom ↦ λ s. cc only (s)
+    | _ ↦ λ s. cc only (s)
+  ] two
+
+-- After the board's own clock.
+abbrev Ticked : (own beside : ℕ) → (line : Bool) → Cart → Type 0
+Ticked own beside line c =
+  let z : Cart = cart_apart 1 c in
+  (two_sided z.board ≡ true) × (cooldown z.board ≤ 2) × Hush own beside line z × Like c z
+
+ticked :
+  (own beside : ℕ) (line : Bool) (c : Cart)
+  → two_sided c.board ≡ true
+  → cooldown c.board ≤ 2
+  → Hush (suc own) beside line c
+  → Ticked own beside line c
+ticked own beside line c two few hush =
+  let x : ℕ = cooldown c.board - 1 in
+  let is : cart_apart 1 c ≡ worked x c.prg_ram c = sym (own_apart c two) ∙ own_is c two in
+  let small : x ≤ 2 = omega (few) in
+  ( ap (λ (z : Cart). two_sided z.board) is ∙ worked_two_sided x c.prg_ram c two
+  , subst (λ (z : Cart). cooldown z.board ≤ 2) (sym is) (few-cooled x c.board small)
+  , subst (Hush own beside line) (own_apart c two) (hush_own own beside line c two hush)
+  , subst (Like c) (sym is) (worked_like x c.prg_ram c refl)
+  )
+
+-- The interrupt line is no part of where the pages lie.
+fits-line :
+  (prg : List ℕ) (m : Map) (b : Bool) (c : Cart)
+  → Fits (env prg m) c → Fits (env prg (record m { irq = b })) c
+unfolding plain nowhere takes put_wram
+fits-line prg m b c h = h
+
+-- ============================================================================
+-- The cycle
+-- ============================================================================
+
+-- The console that `nes` stands for has had that cycle, and still owes its dots.
+cycle-goes :
+  (q : Quick) (nes : Nes) (out : Output) (input : Input) (pins : Pins) (next : Cpu)
+  → Ahead q nes input
+  → 0 < q.left
+  → waits nes.cart pins ≡ true
+  → CpuPinsOf nes.cpu pins
+  → (let r = access (settled q.behind nes) pins input in
+     CpuClockOf nes.cpu r.1 (lines_of r.0 (ppu_nmi nes.ppu) (cart_irq r.0.cart)) next)
+  → let r = access (settled q.behind nes) pins input in
+    let o = louder (levels_each q.behind nes.apu) (told q.heard out) in
+    Went input (real q nes out)
+      (picture (suc q.owed) (ended r.0 next input, louder (apu_levels (apu_clock r.0.apu) ∷ []) o))
+cycle-goes q nes out input pins next (r0, r1, hv, hfar, hleft) some t hpins hcpu =
+  let s : Nes = settled q.behind nes in
+  let e : Env = env nes.cart.rom.prg q.map in
+  let hl = hleft some in
+  let total : ℕ = q.owed + q.left in
+  let line : Bool = hl.0.0 in
+  let hb : Begins e q.left total line s input = hl.0.1 in
+  let o : Output = louder (levels_each q.behind nes.apu) (told q.heard out) in
+  let far : Far (total * (timing_spec nes.region).cpu_div) nes = hfar (omega (some)) in
+  let calm : Calm total s (ppu_nmi nes.ppu) nes.counters.vblanks = calm_by total s hv far in
+  let steady : (let y = picture q.owed (s, o) in Steady y.0 y.1 (ppu_nmi nes.ppu)) =
+    (calm s o q.owed (omega (some)) refl refl refl refl).0 in
+  let alone : Alone q.left q.owed line s input =
+    ( hb.0
+    , some
+    , hush_less q.left q.left total (q.owed + 1) line nes.cart hb.0 omega (omega (some)) hb.2
+    , hb.4
+    , hb.5
+    , hl.1
+    ) in
+  let r = access s pins input in
+  let one : List Levels = apu_levels (apu_clock r.0.apu) ∷ [] in
+  let post = step_apart q.left q.owed line s o input pins (ppu_nmi nes.ppu) next alone t steady hpins hcpu in
+  let x : Nes × Output = real q nes out in
+  let u : Nes × Output = picture (suc q.owed) (ended r.0 next input, o) in
+  let v : Nes × Output = picture (suc q.owed) (ended r.0 next input, louder one o) in
+  let sound : (u.0, louder one u.1) ≡ v = sym (picture_louder (suc q.owed) (ended r.0 next input) o one) in
+  went_one input x v (subst (λ (y : Nes × Output). nes_cycle_step x.0 x.1 input y.0 y.1) sound post)
+
+-- `n` with everything that the cycle leaves alone from `nes`, and with the cartridge `c`.
+abbrev left-from : Nes → (n : Nes) → Cart → Nes
+left-from nes n c = record n {
+  counters = record n.counters { vblanks = nes.counters.vblanks };
+  ppu = nes.ppu;
+  clock = nes.clock;
+  region = nes.region;
+  reset_held = nes.reset_held;
+  cart = c;
+}
+
+-- What stays true of it. For the sound chip and the DMA unit it is a premise.
+nearly-after :
+  (q q1 : Quick) (nes n : Nes) (input : Input) (pins : Pins)
+  → Ahead q nes input
+  → 0 < q.left
+  → waits nes.cart pins ≡ true
+  → q1.owed ≡ q.owed + 1
+  → q1.left < q.left
+  → q1.behind ≤ q.behind + 1
+  → length n.ram ≡ 2048
+  → (0 < q1.left
+      → DmaIdle n.dma
+        × ((m : ℕ) → m ≤ q1.left → apu_dmc_request (apu_clocks m (apu_clocks q1.behind n.apu)) ≡ None)
+        × ((m : ℕ) → m ≤ q1.left
+            → (apu_irq (apu_clocks m (apu_clocks q1.behind n.apu)) || cart_irq (served pins nes.cart))
+              ≡ q1.map.irq))
+  → let n1 = left-from nes n (cart_apart 1 (served pins nes.cart)) in
+    Nearly q1 n1 input
+    × (n1.counters.vblanks ≡ nes.counters.vblanks)
+    × (to_go q1 n1 input < to_go q nes input)
+nearly-after q q1 nes n input pins (r0, r1, hv, hfar, hleft) some t howed hless hbehind hram hrest =
+  let hl = hleft some in
+  let c : Cart = nes.cart in
+  let d : Cart = served pins c in
+  let total : ℕ = q.owed + q.left in
+  let line : Bool = hl.0.0 in
+  let line1 : Bool = cart_irq d in
+  let hb : Begins (env nes.cart.rom.prg q.map) q.left total line (settled q.behind nes) input = hl.0.1 in
+  let hc : cart_irq c ≡ line = hush_line q.left total line c hb.0 some hb.2 in
+  let sv : Served pins q.left total line c = served_holds c q.left total line pins hb.0 t hc hb.2 in
+  let e : q.left ≡ suc (q.left - 1) = omega (some) in
+  let hush : Hush (suc (q.left - 1)) total line1 d = subst (λ (k : ℕ). Hush k total line1 d) e sv.4 in
+  let tk : Ticked (q.left - 1) total line1 d = ticked (q.left - 1) total line1 d sv.0 (sv.3 hb.1) hush in
+  let most : q1.owed + q1.left ≤ total = omega (howed, hless) in
+  let within : q1.left ≤ q.left - 1 = omega (hless) in
+  let div : ℕ = (timing_spec nes.region).cpu_div in
+  let far : Far (total * div) nes = hfar (omega (some)) in
+  let less : (q1.owed + q1.left) * div ≤ total * div = mul-le-mul_right div most in
+  let n1 : Nes = left-from nes n (cart_apart 1 d) in
+  let rests : 0 < q1.left → Rests q1.left (q1.owed + q1.left) line1 q1.map.irq (settled q1.behind n1) input = λ more.
+    let h = hrest more in
+    ( tk.0
+    , tk.1
+    , hush_less (q.left - 1) q1.left total (q1.owed + q1.left) line1 (cart_apart 1 d) tk.0 within most tk.2
+    , hb.4
+    , h.0
+    , h.1
+    , h.2
+    , hram
+    ) in
+  ( ( omega (howed, hless, r0)
+    , omega (hbehind, hless, r1)
+    , hv
+    , λ _. (far.0, omega (less, far.1))
+    , λ more. ((line1, rests more), hl.1)
+    )
+  , refl
+  , omega (hless)
+  )
+
+-- A write to the cartridge.
+abbrev pub on_board : Pins → Bool
+on_board pins = pins.write && leb 16416 pins.addr
+
+-- For `left` cycles the sound chip still leaves the others alone.
+abbrev pub Undisturbed : (left : ℕ) → Nes → Type 0
+Undisturbed left nes =
+  (0 < left → DmaIdle nes.dma × (apu_dmc_request nes.apu ≡ None)) × Quiet left nes.apu
+
+-- What the cycle of the access `pins` makes of the two, whoever `listens`. Where the program's pages lie
+-- after it is not said.
+abbrev pub Passed : Quick → Nes → Pins → Input → (listens : Bool) → Quick → Nes → Type 0
+Passed q nes pins input listens q1 nes1 =
+  Nearly q1 nes1 input
+  × (nes1.counters.vblanks ≡ nes.counters.vblanks)
+  × (to_go q1 nes1 input < to_go q nes input)
+  × ((out : Output) → out.want_audio ≡ listens → Went input (real q nes out) (real q1 nes1 out))
+  × (nes1.cart ≡ cart_apart 1 (served pins nes.cart))
+  × (q1.map ≡ record q.map { irq = q1.map.irq })
+
+-- ============================================================================
+-- Without the sound chip
+-- ============================================================================
+
+pub silent_goes :
+  (q : Quick) (nes nes1 : Nes) (input : Input) (pins : Pins) (odd listens : Bool)
+  → Ahead q nes input
+  → 0 < q.left
+  → waits nes.cart pins ≡ true
+  → sounds pins ≡ false
+  → (on_board pins ≡ true → cart_irq nes.cart ≡ false)
+  → CpuPinsOf nes.cpu pins
+  → odd ≡ (apu_clocks q.behind nes.apu).odd_cycle
+  → Silent nes nes1 pins input odd q.map.irq
+  → Passed q nes pins input listens
+      (record q { owed = q.owed + 1; behind = q.behind + 1; left = q.left - 1 }) nes1
+silent_goes q nes nes1 input pins odd listens h some t quiet hdown hpins hodd (next, hcpu, hnes) =
+  let q1 : Quick = record q { owed = q.owed + 1; behind = q.behind + 1; left = q.left - 1 } in
+  let hl = h.4 some in
+  let c : Cart = nes.cart in
+  let d : Cart = served pins c in
+  let total : ℕ = q.owed + q.left in
+  let line : Bool = hl.0.0 in
+  let s : Nes = settled q.behind nes in
+  let hb : Begins (env nes.cart.rom.prg q.map) q.left total line s input = hl.0.1 in
+  let hc : cart_irq c ≡ line = hush_line q.left total line c hb.0 some hb.2 in
+  let a : Apu = apu_clocks q.behind nes.apu in
+  -- the access to the console as it stands, and to the one whose sound chip has caught up
+  let r = access nes pins input in
+  let rs = access s pins input in
+  let df = deaf nes a pins input t quiet in
+  let lv : Leaves nes pins input = access_leaves nes pins input hb.0 t in
+  let line1 : cart_irq d ≡ line = still c pins line (served_holds c q.left total line pins hb.0 t hc hb.2).5 hc hdown in
+  let hcart : r.0.cart ≡ d = ap (λ (n : Nes). n.cart) lv.0 in
+  let hirq : (apu_irq rs.0.apu || cart_irq rs.0.cart) ≡ q.map.irq =
+    ap (λ (z : Nes × ℕ). apu_irq z.0.apu || cart_irq z.0.cart) df.0
+    ∙ ap (λ (k : Cart). apu_irq a || cart_irq k) hcart
+    ∙ ap (λ (b : Bool). apu_irq a || b) line1
+    ∙ hb.7 0 omega in
+  let nmi : Bool = ppu_nmi nes.ppu in
+  let hcpu1 : CpuClockOf nes.cpu rs.1 (lines_of rs.0 nmi (cart_irq rs.0.cart)) next =
+    subst (λ (z : Cpu × ℕ × Bool).
+        CpuClockOf z.0 z.1 (record { irq = z.2; nmi = nmi; rdy = true; reset = false }) next)
+      (λ i. ((lv.0 i).cpu, (sym df.0 i).1, sym hirq i)) hcpu in
+  -- the new console
+  let n1 : Nes = passed (done nes r.0 (served pins)) next odd input in
+  let to1 : nes1 ≡ n1 = hnes ∙ ap (λ (n : Nes). passed n next odd input) lv.0 in
+  let onward : (m : ℕ) → apu_clocks m (apu_clocks (q.behind + 1) r.0.apu) ≡ apu_clocks (1 + m) a = λ m.
+    ap (λ (b : Apu). apu_clocks m (apu_clocks (q.behind + 1) b)) df.1
+    ∙ ap (apu_clocks m) (apu_clocks-add q.behind 1 nes.apu)
+    ∙ sym (apu_clocks-add 1 m a) in
+  let near = nearly-after q q1 nes n1 input pins h some t refl (omega (some)) omega (lv.1 ∙ hb.9) (λ more.
+    ( subst DmaIdle (sym df.2) hb.5
+    , λ m hm. ap apu_dmc_request (onward m) ∙ hb.6 (1 + m) (omega (hm, some))
+    , λ m hm. (λ i. apu_irq (onward m i) || line1 i) ∙ hb.7 (1 + m) (omega (hm, some))
+    )) in
+  let there : Nearly q1 nes1 input
+      × (nes1.counters.vblanks ≡ nes.counters.vblanks)
+      × (to_go q1 nes1 input < to_go q nes input) =
+    subst (λ (n : Nes). Nearly q1 n input
+        × (n.counters.vblanks ≡ nes.counters.vblanks)
+        × (to_go q1 n input < to_go q nes input)) (sym to1) near in
+  -- the console that it stands for
+  let apu1 : nes1.apu ≡ nes.apu = ap (λ (n : Nes). n.apu) hnes ∙ df.1 in
+  let caught : apu_clocks (q.behind + 1) nes1.apu ≡ apu_clock a =
+    ap (apu_clocks (q.behind + 1)) apu1 ∙ apu_clocks-add q.behind 1 nes.apu in
+  let same : ended rs.0 next input ≡ settled (q.behind + 1) nes1 =
+    passed_is nes a pins input next odd t quiet hb.5 hodd (hb.6 0 omega) (hb.6 1 some)
+    ∙ (λ i. record (sym hnes i) { apu = sym caught i }) in
+  let went : (out : Output) → out.want_audio ≡ listens → Went input (real q nes out) (real q1 nes1 out) = λ out _.
+    let mine : Output = told q.heard out in
+    let before : List Levels = levels_each q.behind nes.apu in
+    let o : Output = louder before mine in
+    let turned : suc q.owed ≡ q.owed + 1 = omega in
+    let level : List Levels = apu_levels (apu_clock a) ∷ [] in
+    let sound : louder (apu_levels (apu_clock rs.0.apu) ∷ []) o ≡ louder (levels_each (q.behind + 1) nes1.apu) mine =
+      ap (λ (z : Nes × ℕ). louder (apu_levels (apu_clock z.0.apu) ∷ []) o) df.0
+      ∙ louder_more before level mine
+      ∙ ap (λ (ls : List Levels). louder ls mine)
+          (sym (levels-add q.behind 1 nes.apu) ∙ ap (levels_each (q.behind + 1)) (sym apu1)) in
+    let ends : picture (suc q.owed) (ended rs.0 next input, louder (apu_levels (apu_clock rs.0.apu) ∷ []) o)
+        ≡ real q1 nes1 out = λ i. picture (turned i) (same i, sound i) in
+    subst (Went input (real q nes out)) ends (cycle-goes q nes out input pins next h some t hpins hcpu1) in
+  (there.0, there.1, there.2, went, ap (λ (n : Nes). n.cart) to1, refl)
+  where
+    split : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+    split true = inl refl
+    split false = inr refl
+
+    -- Nobody has moved the board's interrupt line.
+    still :
+      (c : Cart) (pins : Pins) (line : Bool)
+      → (cart_irq c ≡ false → cart_irq (served pins c) ≡ false)
+      → cart_irq c ≡ line
+      → (on_board pins ≡ true → cart_irq c ≡ false)
+      → cart_irq (served pins c) ≡ line
+    still c pins line keeps hc hdown =
+      elim (split (on_board pins)) [
+        inl there ↦ keeps (hdown there) ∙ sym (hdown there) ∙ hc
+        | inr none ↦ ap cart_irq (left c none) ∙ hc
+      ]
+      where
+        left : (c : Cart) → on_board pins ≡ false → served pins c ≡ c
+        left c h = rw (h) refl
+
+-- ============================================================================
+-- With the sound chip
+-- ============================================================================
+
+-- The level of the cycle comes after those of the cycles that the chip was behind.
+one-more :
+  (listens : Bool) (heard heard1 : List Held) (before : List Levels) (l : Levels) (out : Output)
+  → out.want_audio ≡ listens
+  → expand heard1 ≡ cond listens ((expand heard ++ before) ++ (l ∷ [])) (expand heard)
+  → louder (l ∷ []) (louder before (told heard out)) ≡ told heard1 out
+one-more listens heard heard1 before l out wants more =
+  let mine : List Levels = out.audio ++ expand heard in
+  let sum : (b : Bool)
+      → cond b (mine ++ (before ++ (l ∷ []))) mine
+        ≡ out.audio ++ cond b ((expand heard ++ before) ++ (l ∷ [])) (expand heard) = λ b.
+    elim b as (λ (b : Bool).
+        cond b (mine ++ (before ++ (l ∷ []))) mine
+        ≡ out.audio ++ cond b ((expand heard ++ before) ++ (l ∷ [])) (expand heard)) [
+      true ↦
+        append_assoc out.audio (expand heard) (before ++ (l ∷ []))
+        ∙ ap (λ (s : List Levels). out.audio ++ s) (sym (append_assoc (expand heard) before (l ∷ [])))
+      | false ↦ refl
+    ] in
+  let all : cond out.want_audio (mine ++ (before ++ (l ∷ []))) mine ≡ out.audio ++ expand heard1 =
+    sum out.want_audio
+    ∙ ap (λ (b : Bool). out.audio ++ cond b ((expand heard ++ before) ++ (l ∷ [])) (expand heard)) wants
+    ∙ ap (λ (s : List Levels). out.audio ++ s) (sym more) in
+  louder_more before (l ∷ []) (told heard out) ∙ (λ i. record out { audio = all i })
+
+pub sounding_goes :
+  (q q1 : Quick) (nes nes1 : Nes) (input : Input) (pins : Pins) (listens : Bool)
+  → Ahead q nes input
+  → 0 < q.left
+  → waits nes.cart pins ≡ true
+  → CpuPinsOf nes.cpu pins
+  → Sounding (settled q.behind nes) nes1 pins input
+  → (q1.owed ≡ q.owed + 1) × (q1.behind ≡ 0) × (q1.left ≤ q.left - 1)
+  → expand q1.heard
+      ≡ cond listens ((expand q.heard ++ levels_each q.behind nes.apu) ++ (apu_levels nes1.apu ∷ []))
+          (expand q.heard)
+  → Undisturbed q1.left nes1
+  → q1.map ≡ record q.map { irq = apu_irq nes1.apu || cart_irq nes1.cart }
+  → Passed q nes pins input listens q1 nes1
+sounding_goes q q1 nes nes1 input pins listens h some t hpins (next, hcpu, hnes) (howed, hbehind, hless) more
+    (hidle, hquiet) hmap =
+  let hl = h.4 some in
+  let c : Cart = nes.cart in
+  let d : Cart = served pins c in
+  let total : ℕ = q.owed + q.left in
+  let line : Bool = hl.0.0 in
+  let s : Nes = settled q.behind nes in
+  let hb : Begins (env nes.cart.rom.prg q.map) q.left total line s input = hl.0.1 in
+  let hc : cart_irq c ≡ line = hush_line q.left total line c hb.0 some hb.2 in
+  let two : two_sided d.board ≡ true = (served_holds c q.left total line pins hb.0 t hc hb.2).0 in
+  let r = access s pins input in
+  let lv : Leaves s pins input = access_leaves s pins input hb.0 t in
+  -- the new console
+  let n1 : Nes = ended (done s r.0 (served pins)) next input in
+  let to1 : nes1 ≡ n1 = hnes ∙ ap (λ (n : Nes). ended n next input) lv.0 in
+  let apu1 : n1.apu ≡ nes1.apu = ap (λ (n : Nes). n.apu) (sym to1) in
+  let cart1 : nes1.cart ≡ cart_apart 1 d = ap (λ (n : Nes). n.cart) to1 in
+  let onward : (m : ℕ) → apu_clocks m (apu_clocks q1.behind n1.apu) ≡ apu_clocks m nes1.apu = λ m i.
+    apu_clocks m (apu_clocks (hbehind i) (apu1 i)) in
+  let line1 : cart_irq d ≡ cart_irq nes1.cart = sym (irq-apart d two) ∙ ap cart_irq (sym cart1) in
+  let hirq : (apu_irq nes1.apu || cart_irq nes1.cart) ≡ q1.map.irq = ap (λ (m : Map). m.irq) (sym hmap) in
+  let near = nearly-after q q1 nes n1 input pins h some t howed (omega (hless, some)) (omega (hbehind)) (lv.1 ∙ hb.9)
+    (λ left.
+      let i = hidle left in
+      ( subst (λ (n : Nes). DmaIdle n.dma) to1 i.0
+      , λ m hm. ap apu_dmc_request (onward m) ∙ (hquiet m hm).1 ∙ i.1
+      , λ m hm.
+          (λ j. apu_irq (onward m j) || line1 j)
+          ∙ ap (λ (b : Bool). b || cart_irq nes1.cart) (hquiet m hm).0
+          ∙ hirq
+      )) in
+  let there : Nearly q1 nes1 input
+      × (nes1.counters.vblanks ≡ nes.counters.vblanks)
+      × (to_go q1 nes1 input < to_go q nes input) =
+    subst (λ (n : Nes). Nearly q1 n input
+        × (n.counters.vblanks ≡ nes.counters.vblanks)
+        × (to_go q1 n input < to_go q nes input)) (sym to1) near in
+  -- the console that it stands for
+  let hcpu1 : CpuClockOf nes.cpu r.1 (lines_of r.0 (ppu_nmi nes.ppu) (cart_irq r.0.cart)) next =
+    subst (λ (p : Cpu). CpuClockOf p r.1 (lines_of r.0 (ppu_nmi nes.ppu) (cart_irq r.0.cart)) next)
+      (ap (λ (n : Nes). n.cpu) lv.0) hcpu in
+  let same : ended r.0 next input ≡ settled q1.behind nes1 =
+    λ i. record (sym hnes i) { apu = apu_clocks (sym hbehind i) (sym hnes i).apu } in
+  let went : (out : Output) → out.want_audio ≡ listens → Went input (real q nes out) (real q1 nes1 out) = λ out wants.
+    let before : List Levels = levels_each q.behind nes.apu in
+    let o : Output = louder before (told q.heard out) in
+    let turned : suc q.owed ≡ q1.owed = omega (howed) in
+    let sound : louder (apu_levels (apu_clock r.0.apu) ∷ []) o
+        ≡ louder (levels_each q1.behind nes1.apu) (told q1.heard out) =
+      ap (λ (n : Nes). louder (apu_levels n.apu ∷ []) o) (sym hnes)
+      ∙ one-more listens q.heard q1.heard before (apu_levels nes1.apu) out wants more
+      ∙ sym (louder_none (told q1.heard out))
+      ∙ ap (λ (b : ℕ). louder (levels_each b nes1.apu) (told q1.heard out)) (sym hbehind) in
+    let ends : picture (suc q.owed) (ended r.0 next input, louder (apu_levels (apu_clock r.0.apu) ∷ []) o)
+        ≡ real q1 nes1 out = λ i. picture (turned i) (same i, sound i) in
+    subst (Went input (real q nes out)) ends (cycle-goes q nes out input pins next h some t hpins hcpu1) in
+  let kept : q1.map ≡ record q.map { irq = q1.map.irq } =
+    hmap ∙ (λ i. record q.map { irq = hirq i }) in
+  (there.0, there.1, there.2, went, cart1, kept)
+
+-- ============================================================================
+-- All of it
+-- ============================================================================
+
+abbrev pub AloneGoes : Quick → Nes → Input → (listens : Bool) → Quick → Nes → Type 0
+AloneGoes q nes input listens q1 nes1 =
+  (out : Output) → out.want_audio ≡ listens → Goes q nes out input q1 nes1
+
+-- An access that isn't a write to the cartridge leaves the pages where they are.
+pub alone_stays :
+  (q q1 : Quick) (nes nes1 : Nes) (input : Input) (pins : Pins) (listens : Bool)
+  → Ahead q nes input
+  → 0 < q.left
+  → on_board pins ≡ false
+  → Passed q nes pins input listens q1 nes1
+  → AloneGoes q nes input listens q1 nes1
+alone_stays q q1 nes nes1 input pins listens h some none (near, count, less, went, hcart, hmap) = λ out wants.
+  let hl = h.4 some in
+  let c : Cart = nes.cart in
+  let total : ℕ = q.owed + q.left in
+  let line : Bool = hl.0.0 in
+  let hb : Begins (env c.rom.prg q.map) q.left total line (settled q.behind nes) input = hl.0.1 in
+  let same : served pins c ≡ c = rw (none) refl in
+  let z : Cart = cart_apart 1 c in
+  let to : nes1.cart ≡ z = hcart ∙ ap (cart_apart 1) same in
+  let is : z ≡ worked (cooldown c.board - 1) c.prg_ram c = sym (own_apart c hb.0) ∙ own_is c hb.0 in
+  let like : Like c z = subst (Like c) (sym is) (worked_like (cooldown c.board - 1) c.prg_ram c refl) in
+  let there : Fits (env c.rom.prg q1.map) z =
+    subst (λ (m : Map). Fits (env c.rom.prg m) z) (sym hmap)
+      (fits-line c.rom.prg q.map q1.map.irq z (fits-as (env c.rom.prg q.map) c z like hb.3)) in
+  let mapped : Mapped q1 nes1.cart =
+    ( subst (λ (k : Cart). Fits (env k.rom.prg q1.map) k) (sym to) there
+    , ap (λ (m : Map). m.status_until) hmap ∙ hb.8
+    ) in
+  (nearly-ahead q1 nes1 input near (λ _. mapped), went out wants, count, less)
+
+-- After one that is, they have to be found again.
+pub alone_moves :
+  (q q1 q2 : Quick) (nes nes1 : Nes) (input : Input) (pins : Pins) (listens : Bool)
+  → Passed q nes pins input listens q1 nes1
+  → Again nes1.cart q1 q2
+  → AloneGoes q nes input listens q2 nes1
+alone_moves q q1 q2 nes nes1 input pins listens (near, count, less, went, hcart, hmap) (only, fewer, line, found) =
+  λ out wants.
+    let to : Quick = record q1 { map = q2.map; left = q2.left } in
+    let near2 : Nearly to nes1 input = nearly-less q1 q2.map q2.left nes1 input fewer line near in
+    let mapped : 0 < q2.left → Mapped to nes1.cart = λ some.
+      let f = found some in
+      (table_fits nes1.cart q2.map f.0 f.1, f.2) in
+    let goes : Goes q nes out input to nes1 =
+      (nearly-ahead to nes1 input near2 mapped, went out wants, count, omega (less, fewer)) in
+    subst (λ (x : Quick). Goes q nes out input x nes1) (sym only) goes
