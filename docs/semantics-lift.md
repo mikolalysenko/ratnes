@@ -1669,8 +1669,14 @@ Numbers are little endian. Past the end of the file everything reads as 0.
 | Console | NMI enabled, vblank, NMI pending, NMI inhibited, strobe `u8` each (0, 1, or 2 for either); two shift registers as value and mask; DMC active `u8`; cycles until a frame can end `u32` |
 | RAM | count `u16`, then the changes: address `u16`, value `u8`, mask `u8` |
 | Price | `g` `u32` |
-| Sets | count `u16`, then cell `u16`, set `u32` |
+| Sets | count `u16`, then cell `u16`, set `u32`, in the order of the cells |
 | Relations | count `u16`, then cell `u16`, cell `u16`, relation `u32` |
+
+`liftcheck` looks a set up by its cell with a binary search
+(`crates/lift/src/typed_hint.rt`), so it may miss one that is out of order. Then it can
+refuse a row that is right, but never accept one that is wrong. Only the mark of a
+[stray](#several-books-that-share-a-table-with---joint-file) exit may stand before the
+others.
 
 RAM is told by its changes from another row: from the row before in a listing,
 from the contract's own entry for its first row and its exits, from the entry
