@@ -1,0 +1,126 @@
+//! Timers of boards in many cycles at once: how long the second cartridge of a dual Sunsoft 4 answers or a flash
+//! chip is busy, the counters of mappers 417 and 330, and that of Konami's adapter with its VRC5.
+//!
+//! What one cycle does, with its sources, is in `board/ntbank_write.rt` and `board/vrc5.rt`.
+//! `specs/ManyTimers.antt` has why this comes to the same.
+#![dialect(Rust)]
+
+use crate::board::ntbank::{Ntbank, NtbankKind};
+use crate::board::vrc5::Vrc5;
+use crate::many::FOREVER;
+
+// ---- 1024 cycles for each unit of `irq_scaler` ----
+
+/// Cycles until the chip answers no more, or is busy no more.
+fn licence_left(b: &Ntbank) -> u32
+    ensures sem { result ≡ specs.licence_left b.now }
+{
+    if b.irq_scaler == 0 {
+        return 0;
+    }
+    let had = if b.irq_count <= 1023 { b.irq_count as u32 } else { 1023 };
+    (b.irq_scaler as u32 - 1) * 1024 + (1024 - had)
+}
+
+/// It never interrupts. In so many cycles the program doesn't come to read anything else either.
+pub fn quiet_licence(b: &Ntbank) -> u32
+    ensures sem { result ≡ specs.licence_quiet b.now }
+{
+    if b.irq_scaler == 0 { FOREVER } else { licence_left(b) - 1 }
+}
+
+pub fn clock_licence(b: &mut Ntbank, n: u32)
+    ensures sem { b.new ≡ specs.licence_clocks n b.old }
+{
+    if n == 0 || b.irq_scaler == 0 {
+        return;
+    }
+    let left = licence_left(b);
+    let rest = if n <= left { left - n } else { 0 };
+    b.irq_scaler = ((rest + 1023) / 1024) as u16;
+    b.irq_count = ((1024 - rest % 1024) % 1024) as u16;
+}
+
+// ---- Mapper 417 ----
+
+/// Cycles that only count, before the one that begins again at 0.
+fn wait_417(b: &Ntbank) -> u32
+    ensures sem { result ≡ specs.wait_417 b.now }
+{
+    let top = match b.kind {
+        NtbankKind::M417Long => 4095,
+        _ => 1023,
+    };
+    if b.irq_count <= top { (top - b.irq_count) as u32 } else { 0 }
+}
+
+pub fn quiet_417(b: &Ntbank) -> u32
+    ensures sem { result ≡ specs.quiet_417 b.now }
+{
+    if b.irq_pending || b.irq_ctl == 0 { FOREVER } else { wait_417(b) }
+}
+
+pub fn clock_417(b: &mut Ntbank, n: u32)
+    ensures sem { b.new ≡ specs.clocks_417 n b.old }
+{
+    let mut left = n;
+    while left > 0 {
+        let wait = wait_417(b);
+        if left <= wait {
+            b.irq_count += left as u16;
+            return;
+        }
+        b.irq_count = 0;
+        b.irq_pending = b.irq_pending || b.irq_ctl != 0;
+        left -= wait + 1;
+    }
+}
+
+// ---- Mapper 330 ----
+
+pub fn quiet_330(b: &Ntbank) -> u32
+    ensures sem { result ≡ specs.quiet_330 b.now }
+{
+    if b.irq_pending || b.irq_count < 0x8000 { FOREVER } else { 0xFFFF - b.irq_count as u32 }
+}
+
+pub fn clock_330(b: &mut Ntbank, n: u32)
+    ensures sem { b.new ≡ specs.clocks_330 n b.old }
+{
+    if b.irq_count < 0x8000 {
+        return;
+    }
+    if n <= 0xFFFF - b.irq_count as u32 {
+        b.irq_count += n as u16;
+    } else {
+        b.irq_count = 0;
+        b.irq_pending = true;
+    }
+}
+
+// ---- Konami's adapter ----
+
+pub fn quiet_vrc5(b: &Vrc5) -> u32
+    ensures sem { result ≡ specs.vrc5_quiet b.now }
+{
+    if b.irq_pending || !b.irq_on { FOREVER } else { 0xFFFF - b.irq_count as u32 }
+}
+
+pub fn clock_vrc5(b: &mut Vrc5, n: u32)
+    ensures sem { b.new ≡ specs.vrc5_clocks n b.old }
+{
+    if !b.irq_on {
+        return;
+    }
+    let mut left = n;
+    while left > 0 {
+        let wait = 0xFFFF - b.irq_count as u32;
+        if left <= wait {
+            b.irq_count += left as u16;
+            return;
+        }
+        b.irq_count = b.latch();
+        b.irq_pending = true;
+        left -= wait + 1;
+    }
+}

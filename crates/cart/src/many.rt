@@ -16,6 +16,7 @@ use crate::board::paged::{Paged, PagedKind};
 use crate::board::vrc24::{Vrc24, Vrc24Variant};
 use crate::many_rambo;
 use crate::many_sound;
+use crate::many_timers;
 
 /// More than any block's length.
 pub(crate) const FOREVER: u32 = 100_000;
@@ -25,20 +26,9 @@ pub fn known(cart: &Cart) -> bool
     ensures sem { result ≡ specs.cart_known cart.now }
 {
     match &cart.board {
-        Board::Vrc24(_) | Board::Fme7(_) | Board::Fcg(_) => true,
-        Board::Ntbank(b) => known_ntbank(b),
+        Board::Vrc24(_) | Board::Fme7(_) | Board::Fcg(_) | Board::Ntbank(_) | Board::Vrc5(_) => true,
         Board::Paged(b) => known_paged(b),
         _ => false,
-    }
-}
-
-fn known_ntbank(b: &Ntbank) -> bool
-    ensures sem { result ≡ specs.ntbank_known b.now }
-{
-    match b.kind {
-        NtbankKind::Sunsoft4Dual | NtbankKind::Unrom512 | NtbankKind::Gtrom | NtbankKind::M417
-        | NtbankKind::M417Long | NtbankKind::M330 => false,
-        _ => true,
     }
 }
 
@@ -81,8 +71,9 @@ fn still(cart: &Cart) -> bool
 }
 
 /// Cycles from now in which the board's own counter leaves its interrupt line
-/// alone, if the program does. 0 says nothing, which is so for a board that
-/// is not `in_parts`, and for the MMC5.
+/// alone, if the program does. What the program reads from $6000 on stays as it
+/// is too (`cart_quiet_cpu_read` in `specs/ManyReads.antt`). 0 says nothing,
+/// which is so for a board that is not `in_parts`, and for the MMC5.
 pub fn quiet(cart: &Cart) -> u32
     ensures sem { result ≡ specs.cart_quiet cart.now }
     ensures calm {
@@ -100,6 +91,7 @@ pub fn quiet(cart: &Cart) -> u32
         Board::Fcg(b) => quiet_fcg(b),
         Board::Ntbank(b) => quiet_ntbank(b),
         Board::Paged(b) => quiet_paged(b),
+        Board::Vrc5(b) => many_timers::quiet_vrc5(b),
         _ => 0,
     }
 }
@@ -161,13 +153,11 @@ fn clock_each(cart: &mut Cart, n: u32)
 pub fn in_parts(cart: &Cart) -> bool
     ensures sem { result ≡ specs.cart_in_parts cart.now }
 {
-    if still(cart) || known(cart) {
-        return true;
-    }
     match &cart.board {
-        Board::Mmc1(_) | Board::Mmc3(_) | Board::Mmc5(_) | Board::Txsrom(_) | Board::Mmc3x(_) | Board::Mmc3Port(_)
-        | Board::Mmc3Ext(_) | Board::Mmc3Multi(_) | Board::Paged(_) => true,
-        _ => false,
+        Board::Exp(_) | Board::Mmc3Clone(_) | Board::Counted(_) | Board::Mmc1Multi(_) | Board::MultiChip(_)
+        | Board::Mmc3Vram(_) | Board::Tilebank(_) | Board::Pic(_) | Board::Mmc3Chip(_) | Board::Jy(_)
+        | Board::RamCart(_) | Board::Fds(_) | Board::VrcClone(_) | Board::Event(_) | Board::Disk(_) => false,
+        _ => true,
     }
 }
 
@@ -185,7 +175,7 @@ pub fn mixes(cart: &Cart) -> bool
 }
 
 /// The counters that have nothing to do with the picture chip. It does nothing on a board that has none, or
-/// that is not `known`.
+/// that is not `in_parts`.
 pub fn apart(cart: &mut Cart, n: u32)
     ensures sem { cart.new ≡ specs.cart_apart n cart.old }
 {
@@ -194,16 +184,13 @@ pub fn apart(cart: &mut Cart, n: u32)
         Board::Vrc24(b) => clock_vrc24(b, n),
         Board::Fme7(b) => clock_fme7(b, n),
         Board::Fcg(b) => clock_fcg(b, n),
-        Board::Ntbank(b) => {
-            if known_ntbank(b) {
-                clock_ntbank(b, n);
-            }
-        }
+        Board::Ntbank(b) => clock_ntbank(b, n),
         Board::Paged(b) => {
             if known_paged(b) {
                 clock_paged(b, n);
             }
         }
+        Board::Vrc5(b) => many_timers::clock_vrc5(b, n),
         _ => {}
     }
 }
@@ -438,8 +425,10 @@ fn quiet_ntbank(b: &Ntbank) -> u32
         NtbankKind::Vrc6a | NtbankKind::Vrc6b | NtbankKind::Vrc7 | NtbankKind::Vrc7a | NtbankKind::Vrc7b => {
             quiet_vrc(b)
         }
-        NtbankKind::Sunsoft4 | NtbankKind::M218 | NtbankKind::M326 => FOREVER,
-        _ => 0,
+        NtbankKind::Sunsoft4Dual | NtbankKind::Unrom512 | NtbankKind::Gtrom => many_timers::quiet_licence(b),
+        NtbankKind::M417 | NtbankKind::M417Long => many_timers::quiet_417(b),
+        NtbankKind::M330 => many_timers::quiet_330(b),
+        _ => FOREVER,
     }
 }
 
@@ -451,19 +440,10 @@ fn clock_ntbank(b: &mut Ntbank, n: u32)
         NtbankKind::Vrc6a | NtbankKind::Vrc6b | NtbankKind::Vrc7 | NtbankKind::Vrc7a | NtbankKind::Vrc7b => {
             clock_vrc(b, n);
         }
-        NtbankKind::Sunsoft4 | NtbankKind::M218 | NtbankKind::M326 => {}
-        _ => clock_ntbank_each(b, n),
-    }
-}
-
-/// `Ntbank::cpu_clock`, `n` times, one by one.
-fn clock_ntbank_each(b: &mut Ntbank, n: u32)
-    ensures sem { b.new ≡ specs.ntbank_clocks n b.old }
-{
-    let mut i: u32 = 0;
-    while i < n {
-        b.cpu_clock();
-        i += 1;
+        NtbankKind::Sunsoft4Dual | NtbankKind::Unrom512 | NtbankKind::Gtrom => many_timers::clock_licence(b, n),
+        NtbankKind::M417 | NtbankKind::M417Long => many_timers::clock_417(b, n),
+        NtbankKind::M330 => many_timers::clock_330(b, n),
+        _ => {}
     }
 }
 
