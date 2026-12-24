@@ -637,6 +637,8 @@ The scratch block was then removed so `crates/nes/proofs/Theorems.antt` is byte-
   `specs.mmc3_restart_irq` and `Mmc3::irq_reload_held`; `tests/test_mmc3_reload.py` holds a
   recorded picture of a Sharp MMC3B against it. The sub-cycle phase of M2's falling edge
   remains `UNPINNED` because `cart.cpu_clock()` runs once per CPU cycle in `crates/nes/src/lib.rt`.
+  The filter on A12 takes three falls of M2 since December 2026, as the chip does
+  ([pinning.md](pinning.md#the-mmc3s-filter-on-a12-a12_low_threshold)).
 - **Item 7 (PPU open bus when no CHR):** Requires changing `Cart::ppu_read` from `u8` to
   `Option<u8>`, updating `crates/ppu` (outside lane scope), and conflicts with
   `test_nrom_16k_mirroring_ram_chr_and_zero_chr`.
