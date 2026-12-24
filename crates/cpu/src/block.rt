@@ -12,6 +12,7 @@ ghost { from std.Option use some };
 
 use crate::block_ops::{branches, implied, load, modify, stored};
 use crate::decode;
+use crate::stir::stir;
 use crate::{Cpu, Phase};
 
 /// A page that `run` may not touch.
@@ -32,6 +33,9 @@ pub struct Map {
     pub wram: [u32; 2],
     /// Whether cartridge RAM takes writes.
     pub wram_writes: bool,
+    /// Whether nothing is at 0x4020 to 0x5FFF: a read there changes nothing,
+    /// and gives what was on the bus.
+    pub hollow: bool,
     /// Whether the interrupt line is held low through the whole run.
     pub irq: bool,
     /// What the picture chip's status register reads as before cycle
@@ -468,6 +472,9 @@ fn indexed(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map:
         return reach(r, ram, prg, wram, map, op, at, kind, bytes, step, last);
     }
     let early = (base & 0xFF00) | (sum & 0xFF);
+    if kind == READ && map.hollow && early >= 0x4020 && early < 0x6000 {
+        return past_nothing(r, ram, prg, wram, map, op, at, base >> 8, bytes, step, last);
+    }
     if look(ram, prg, wram, map, early) == MISS {
         r.addr_hi = base >> 8;
         return held(r, bytes, step, last);
@@ -477,6 +484,34 @@ fn indexed(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map:
         r.data = stored(r, op);
     }
     reach(r, ram, prg, wram, map, op, at, kind, bytes, step + 1, early)
+}
+
+/// A load that needs the carry, and whose read before it goes nowhere: whatever
+/// byte that gives, the next one takes its place. Games count down from 0x5FFF.
+/// Both reads happen or neither.
+/// https://www.nesdev.org/wiki/Open_bus_behavior
+fn past_nothing(r: &mut Regs, ram: &[u8; 2048], prg: &[u8], wram: &[u8], map: &Map, op: u8, at: u32, high: u32, bytes: u32, step: u32, last: u32) -> u32
+    requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    requires small { (at < 65536) × (1 ≤ step) × (step ≤ 4) }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ step) }
+    ensures arrive {
+        specs.block_stage.PastNothing (specs.block.env prg.now map.now) op at step
+            (record (specs.block_stage.mid r.old bytes step last) { addr_hi = high })
+            ram.now wram.now r.new result
+    }
+    ensures kept {
+        (irq : Bool)
+        → specs.block_stage.Kept irq 8 r.old ram.now wram.now r.new ram.now wram.now
+    }
+{
+    let v = look(ram, prg, wram, map, at);
+    if v == MISS {
+        r.addr_hi = high;
+        return held(r, bytes, step, last);
+    }
+    r.addr_hi = at >> 8;
+    load(r, op, v);
+    done(r, bytes, step + 2, at)
 }
 
 /// The address is in the zero page at `lo` with X added.
@@ -1017,6 +1052,7 @@ fn rounds(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: 
         end = stretch(r, ram, prg, wram, map, stop);
         if end == BACK {
             turn(r, &mut mark, map, stop);
+            stir(r, ram, prg, map, stop);
         }
     }
     if end == UNBEGUN { WHOLE } else { end }
@@ -1051,7 +1087,9 @@ fn put_phase(cpu: &mut Cpu, code: u32, step: u32)
 /// The processor has to stand where [`ready`] allows, with `map.irq` for its
 /// interrupt line. After a run of at least one cycle [`hold_lines`] sets what
 /// the lines leave behind: then processor and memory are what the same number
-/// of cycles of `pins` and `clock` make of them.
+/// of cycles of `pins` and `clock` make of them. The byte of the last access,
+/// which stays on the bus, is what `left` in `specs/Block.antt` finds at its
+/// address.
 pub fn run(cpu: &mut Cpu, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, budget: u32) -> Ran
     requires { specs.block.calm map.now.irq cpu.old.p ≡ true }
     ensures within { result.cycles ≤ budget }
@@ -1060,15 +1098,21 @@ pub fn run(cpu: &mut Cpu, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map
         → (cpu.new ≡ cpu.old) × (ram.new ≡ ram.old) × (wram.new ≡ wram.old)
     }
     ensures same {
-        (nmi : Bool)
+        (nmi : Bool) (bus : ℕ)
+        → bus < 256
         → specs.block.may_start cpu.old nmi map.now.irq ≡ true
         → 0 < result.cycles
-        → specs.block.Runs (specs.block.env prg.now map.now) nmi result.cycles
-            cpu.old ram.old wram.old
-            (record {
-                cpu = specs.block.hold cpu.new nmi map.now.irq; ram = ram.new; wram = wram.new;
-                last = result.last; wrote = result.wrote; polled = result.polled
-            })
+        → (byte : ℕ)
+          × (byte < 256)
+          × (specs.block.left (specs.block.env prg.now map.now) ram.new wram.new result.last
+              ≡ some byte)
+          × specs.block.Runs (specs.block.env prg.now map.now) nmi result.cycles
+              cpu.old ram.old wram.old bus
+              (record {
+                  cpu = specs.block.hold cpu.new nmi map.now.irq; ram = ram.new; wram = wram.new;
+                  bus = byte;
+                  last = result.last; wrote = result.wrote; polled = result.polled
+              })
     }
 {
     let mut r = regs_of(cpu);
