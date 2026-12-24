@@ -115,6 +115,20 @@ differences that ratnes currently fixes to the commonest NTSC console:
   first time during vblank lost sprites 6 and 7 to copies of sprites 0 and 1, in all four clock
   alignments, and one that had rendered a frame before loading OAM lost nothing. With 0 the copy
   changes nothing, so ratnes never shows it. `UNPINNED`: the value on a console is not known.
+- Palette entries that change when rendering is turned off or on in the middle of the picture. **Not
+  modelled.** The palette's address changes at once with the end of rendering; if that falls into the second
+  half of a dot, while an entry is being read, cells of the newly chosen entry can take bits of the old one
+  ([`PPU_signals`](https://www.nesdev.org/wiki/PPU_signals),
+  [`Errata`](https://www.nesdev.org/wiki/Errata)). It needs `v & $3F00 = $3F00`, or `v & $3C00 = $3C00`
+  during an attribute fetch, and one of the four clock positions. What comes out is not a rule one could
+  compute: [one owner's list](https://forums.nesdev.org/viewtopic.php?p=280966#p280966) has whole entries
+  copied, but also single bits, so that a colour appeared that no entry had held. On
+  [another console](https://forums.nesdev.org/viewtopic.php?p=281083#p281083) other entries changed, and on
+  [a third](https://forums.nesdev.org/viewtopic.php?p=274007#p274007) the fault went away while the machine
+  stayed on. ratnes keeps the palette as it was written.
+- Reads of the palette through `$2007`, which on some consoles return wrong bytes in one of the four clock
+  positions ([`PPU_registers`](https://www.nesdev.org/wiki/PPU_registers#Reading_palette_RAM)). **Not
+  modelled**: the page doesn't say what is read instead. ratnes returns the entry.
 - When a PPU register is sampled within the CPU cycle. That is no parameter on NTSC: each kind of access has
   its own instant (`Timing` in `crates/nes/src/clock.rt`, `access_at` in `crates/nes/src/lib.rt`), `Moment`
   tells the PPU where in its dot M2 rises and falls and the CPU's byte arrives, and the effects follow in all
