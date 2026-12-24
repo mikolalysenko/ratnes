@@ -1,0 +1,1020 @@
+-- Laws of the MMC1 (iNES mapper 1): what the definitions in `specs/Boards.antt` come to, in plain
+-- arithmetic. The code in `src/board/mmc1.rt` is proved equal to those definitions, so a law about
+-- them is one about the code.
+--
+-- Every law stands here with its proof. The file is in `specs/` and not in `proofs/`, because other
+-- crates can import only the former, as `Rattle.cart.specs.Mmc1laws`.
+--
+-- What leaves the registers alone:
+--   one CPU cycle, a PPU address, a CPU write below 8000h (`mmc1_clock_is`, `mmc1_ppu_addr_is`,
+--   `mmc1_low_write_is`); any accesses but CPU writes at 8000h and above (`mmc1_run_keeps`).
+-- The serial port:
+--   one of the first four writes (`mmc1_serial_shift`), the fifth (`mmc1_serial_load`), a write in
+--   the cycle after another (`mmc1_serial_ignored`); all five with the cycles between them
+--   (`mmc1_five_writes`), and with anything between them that leaves the registers alone
+--   (`mmc1_serial_five`); which addresses mean which register (`mmc1_load_control` and three more).
+-- A write with bit 7 set: `mmc1_reset_write`, `mmc1_reset_mode`.
+-- Program ROM in mode 3: `mmc1_read_switched`, `mmc1_read_fixed`, and 32 KB in `mmc1_read_flat`.
+-- Cartridge RAM of 8 KB as plain memory:
+--   `mmc1_ram_read`, `mmc1_ram_write`, `mmc1_ram_read_back`, `mmc1_ram_read_other`; when it answers
+--   (`Mmc1RamOn`, and in terms of the registers alone `Mmc1RamOpen`).
+-- The chip in a cartridge: `mmc1_cart_run`, `mmc1_rom_stays`, `mmc1_cart_ppu_read_state`.
+--
+-- Some laws ask for `b.shift ≤ 31`. It holds in every state: it is the struct's invariant `shift_ok`.
+--
+-- Hardware: https://www.nesdev.org/wiki/MMC1. `tests/test_cart.py` and `tests/test_board_mmc1.py`
+-- pin the order of the bits, the write that is lost, the bank modes, when the RAM answers, that of the
+-- five addresses only the last one matters, and what a write with bit 7 set does.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Addressing use bank_offset
+from Rattle.cart.specs.Boards use
+    mmc1_active_chr_bank, mmc1_cpu_clock, mmc1_cpu_read_for, mmc1_cpu_write_board,
+    mmc1_cpu_write_ram_for, mmc1_ppu_addr, mmc1_ppu_write_chr, mmc1_prg_ram_enabled_for,
+    mmc1_prg_ram_offset, nrom_cpu_read
+from Rattle.cart.specs.Cart use cart_cpu_read, cart_is_snrom, cart_ppu_addr, cart_ppu_read_state
+from Rattle.cart.specs.Theorems use
+    Access, CpuClock, CpuRead, CpuWrite, PpuAddr, PpuRead, PpuWrite, run_accesses, step_access
+from Rattle.cart.types use Board, Cart, Mirroring, board-mmc1-Mmc1 as Mmc1
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌∷◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌||◌, ◌⊎◌, ⊤
+from native.Bits use
+    bit_and-bit_or_distrib_right, bit_and-bit_or_self, bit_and-two-pow-sub-one, bit_and_comm,
+    bit_or-div-two-pow, bit_or-zero, bit_or_comm, mul-two-pow-bit_or, zero-bit_or
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or-set-ne, get_or-set_same, length-set, set
+from native.Nat use mod-eq_of_lt
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+bool_split : (t : Bool) → (t ≡ true) ⊎ (t ≡ false)
+bool_split true = inl refl
+bool_split false = inr refl
+
+-- ============================================================================
+-- Words for the statements
+-- ============================================================================
+
+-- The chip after `n` CPU cycles.
+abbrev pub mmc1_clocks : (n : ℕ) → Mmc1 → Mmc1
+mmc1_clocks zero b = b
+mmc1_clocks (suc n) b = mmc1_clocks n (mmc1_cpu_clock b)
+
+-- A CPU write, and `n` CPU cycles. The first of them ends the cycle of the write itself, so with
+-- `n = 1` the next access is one in the very next cycle.
+abbrev pub mmc1_write_wait : Mmc1 → (addr byte n : ℕ) → Mmc1
+mmc1_write_wait b addr byte n = mmc1_clocks n (mmc1_cpu_write_board b addr byte)
+
+-- `a` has the registers of `b`. What may differ is `write_cooldown`, which says only whether the
+-- next write counts, and `ppu_a12`, the last level of that PPU address line.
+abbrev pub Mmc1SameRegs : Mmc1 → Mmc1 → Type 0
+Mmc1SameRegs a b =
+    (a.shift ≡ b.shift)
+    × (a.count ≡ b.count)
+    × (a.control ≡ b.control)
+    × (a.chr_bank0 ≡ b.chr_bank0)
+    × (a.chr_bank1 ≡ b.chr_bank1)
+    × (a.prg_bank ≡ b.prg_bank)
+
+-- `value` in the register that bits 13 and 14 of the address select.
+abbrev pub mmc1_load : Mmc1 → (addr value : ℕ) → Mmc1
+mmc1_load b addr value =
+    let reg = bit_and (addr / 8192) 3 in
+    cond (eqb reg 0) (record b { control = value })
+        (cond (eqb reg 1) (record b { chr_bank0 = value })
+            (cond (eqb reg 2) (record b { chr_bank1 = value })
+                (record b { prg_bank = value })))
+
+-- The low bits of five bytes as one number, the first byte's bit the lowest.
+abbrev pub mmc1_five_bits : (d0 d1 d2 d3 d4 : ℕ) → ℕ
+mmc1_five_bits d0 d1 d2 d3 d4 =
+    d0 % 2 + 2 * (d1 % 2) + 4 * (d2 % 2) + 8 * (d3 % 2) + 16 * (d4 % 2)
+
+-- A write that the serial port takes in: at 8000h or above, with bit 7 clear, and not in the cycle
+-- after another write.
+abbrev pub Mmc1SerialWrite : Mmc1 → (addr byte : ℕ) → Type 0
+Mmc1SerialWrite b addr byte =
+    (32768 ≤ addr) × (bit_and byte 128 ≡ 0) × (b.write_cooldown ≡ 0)
+
+-- ============================================================================
+-- What leaves the registers alone
+-- ============================================================================
+
+pub mmc1_same_refl : (b : Mmc1) → Mmc1SameRegs b b
+mmc1_same_refl b = (refl, refl, refl, refl, refl, refl)
+
+pub mmc1_same_trans :
+    (a b c : Mmc1) → Mmc1SameRegs a b → Mmc1SameRegs b c → Mmc1SameRegs a c
+mmc1_same_trans a b c p q =
+    (p.0 ∙ q.0, p.1 ∙ q.1, p.2 ∙ q.2, p.3 ∙ q.3, p.4 ∙ q.4, p.5 ∙ q.5)
+
+-- A state that is `b` but for the two other fields has its registers.
+same_but :
+    (a b : Mmc1) (cooldown : ℕ) (line : Bool)
+    → a ≡ record b { write_cooldown = cooldown; ppu_a12 = line }
+    → Mmc1SameRegs a b
+same_but a b cooldown line e =
+    ( ap (λ x. x.shift) e
+    , ap (λ x. x.count) e
+    , ap (λ x. x.control) e
+    , ap (λ x. x.chr_bank0) e
+    , ap (λ x. x.chr_bank1) e
+    , ap (λ x. x.prg_bank) e
+    )
+
+-- One CPU cycle.
+pub mmc1_clock_is :
+    (b : Mmc1) → mmc1_cpu_clock b ≡ record b { write_cooldown = b.write_cooldown - 1 }
+mmc1_clock_is b =
+    elim (bool_split (ltb 0 b.write_cooldown)) [
+        inl h ↦ rw h refl
+        | inr h ↦
+            let still : b.write_cooldown ≡ b.write_cooldown - 1 = grind in
+            rw h (ap (λ w. record b { write_cooldown = w }) still)
+    ]
+
+pub mmc1_clocks_are :
+    (n : ℕ) (b : Mmc1) → mmc1_clocks n b ≡ record b { write_cooldown = b.write_cooldown - n }
+mmc1_clocks_are zero b =
+    let still : b.write_cooldown ≡ b.write_cooldown - 0 = omega in
+    ap (λ w. record b { write_cooldown = w }) still
+mmc1_clocks_are (suc n) b =
+    let less : b.write_cooldown - 1 - n ≡ b.write_cooldown - suc n = omega in
+    mmc1_clocks_are n (mmc1_cpu_clock b)
+    ∙ ap (λ x. record x { write_cooldown = x.write_cooldown - n }) (mmc1_clock_is b)
+    ∙ ap (λ w. record b { write_cooldown = w }) less
+
+-- The PPU's address.
+pub mmc1_ppu_addr_is :
+    (b : Mmc1) (addr : ℕ)
+    → mmc1_ppu_addr b addr ≡ record b { ppu_a12 = not (eqb (bit_and addr 4096) 0) }
+mmc1_ppu_addr_is b addr = refl
+
+-- A CPU write below 8000h only starts the cooldown. (The console passes on to a cartridge what is
+-- written at 4020h and above, so a write to the console's own RAM does not come here at all.)
+pub mmc1_low_write_is :
+    (b : Mmc1) (addr byte : ℕ)
+    → addr < 32768
+    → mmc1_cpu_write_board b addr byte ≡ record b { write_cooldown = 2 }
+mmc1_low_write_is b addr byte h =
+    let low : leb 32768 addr ≡ false = grind in
+    rw low refl
+
+-- What one access does to the chip, as `step_access` does it to a cartridge (`mmc1_cart_run`).
+abbrev pub mmc1_access : Mmc1 → Access → Mmc1
+mmc1_access b (CpuRead _) = b
+mmc1_access b (CpuWrite addr byte) = mmc1_cpu_write_board b addr byte
+mmc1_access b (PpuRead addr _) = mmc1_ppu_addr b (bit_and addr 16383)
+mmc1_access b (PpuWrite addr _ _) = mmc1_ppu_addr b (bit_and addr 16383)
+mmc1_access b (PpuAddr addr) = mmc1_ppu_addr b addr
+mmc1_access b CpuClock = mmc1_cpu_clock b
+
+abbrev pub mmc1_run : Mmc1 → List Access → Mmc1
+mmc1_run b [] = b
+mmc1_run b (op ∷ ops) = mmc1_run (mmc1_access b op) ops
+
+-- Any access but a CPU write at 8000h or above.
+abbrev pub NoRomWrite : Access → Type 0
+NoRomWrite (CpuRead _) = ⊤
+NoRomWrite (CpuWrite addr _) = addr < 32768
+NoRomWrite (PpuRead _ _) = ⊤
+NoRomWrite (PpuWrite _ _ _) = ⊤
+NoRomWrite (PpuAddr _) = ⊤
+NoRomWrite CpuClock = ⊤
+
+abbrev pub NoRomWrites : List Access → Type 0
+NoRomWrites [] = ⊤
+NoRomWrites (op ∷ ops) = NoRomWrite op × NoRomWrites ops
+
+pub mmc1_access_keeps :
+    (b : Mmc1) (op : Access) → NoRomWrite op → Mmc1SameRegs (mmc1_access b op) b
+mmc1_access_keeps b (CpuRead _) _ = mmc1_same_refl b
+mmc1_access_keeps b (CpuWrite addr byte) h =
+    same_but (mmc1_cpu_write_board b addr byte) b 2 b.ppu_a12 (mmc1_low_write_is b addr byte h)
+mmc1_access_keeps b (PpuRead _ _) _ = (refl, refl, refl, refl, refl, refl)
+mmc1_access_keeps b (PpuWrite _ _ _) _ = (refl, refl, refl, refl, refl, refl)
+mmc1_access_keeps b (PpuAddr _) _ = (refl, refl, refl, refl, refl, refl)
+mmc1_access_keeps b CpuClock _ =
+    same_but (mmc1_cpu_clock b) b (b.write_cooldown - 1) b.ppu_a12 (mmc1_clock_is b)
+
+-- So the registers, and with them the selected banks, change only by writes at 8000h and above.
+pub mmc1_run_keeps :
+    (b : Mmc1) (ops : List Access) → NoRomWrites ops → Mmc1SameRegs (mmc1_run b ops) b
+mmc1_run_keeps b [] _ = mmc1_same_refl b
+mmc1_run_keeps b (op ∷ ops) h =
+    let next = mmc1_access b op in
+    mmc1_same_trans (mmc1_run next ops) next b
+        (mmc1_run_keeps next ops h.1) (mmc1_access_keeps b op h.0)
+
+-- ============================================================================
+-- The serial port
+-- ============================================================================
+
+-- The byte's lowest bit comes into the shift register from above.
+shifted_in :
+    (s byte : ℕ) → s ≤ 31 → bit_or (s / 2) ((bit_and byte 1) * 16) ≡ s / 2 + 16 * (byte % 2)
+shifted_in s byte hs =
+    let low : bit_and byte 1 ≡ byte % 2 = bit_and-two-pow-sub-one 1 byte in
+    let fits : s / 2 < 16 = omega in
+    let turned : (byte % 2) * 16 + s / 2 ≡ s / 2 + 16 * (byte % 2) = omega in
+    ap (λ d. bit_or (s / 2) (d * 16)) low
+    ∙ bit_or_comm (s / 2) ((byte % 2) * 16)
+    ∙ mul-two-pow-bit_or 4 (byte % 2) (s / 2) fits
+    ∙ turned
+
+-- One of the first four writes.
+pub mmc1_serial_shift :
+    (b : Mmc1) (addr byte : ℕ)
+    → Mmc1SerialWrite b addr byte
+    → b.count < 4
+    → b.shift ≤ 31
+    → mmc1_cpu_write_board b addr byte
+      ≡ record b {
+          shift = b.shift / 2 + 16 * (byte % 2);
+          count = b.count + 1;
+          write_cooldown = 2;
+      }
+mmc1_serial_shift b addr byte h hc hs =
+    let hw : b.write_cooldown ≡ 0 = h.2 in
+    let ha : 32768 ≤ addr = h.0 in
+    let rom : leb 32768 addr ≡ true = grind in
+    let ready : ltb 0 b.write_cooldown ≡ false = grind in
+    let more : eqb b.count 4 ≡ false = grind in
+    rw (rom, h.1, ready, more, shifted_in b.shift byte hs) refl
+
+-- The fifth.
+pub mmc1_serial_load :
+    (b : Mmc1) (addr byte : ℕ)
+    → Mmc1SerialWrite b addr byte
+    → b.count ≡ 4
+    → b.shift ≤ 31
+    → mmc1_cpu_write_board b addr byte
+      ≡ mmc1_load (record b { shift = 0; count = 0; write_cooldown = 2 })
+          addr (b.shift / 2 + 16 * (byte % 2))
+mmc1_serial_load b addr byte h hc hs =
+    let hw : b.write_cooldown ≡ 0 = h.2 in
+    let ha : 32768 ≤ addr = h.0 in
+    let rom : leb 32768 addr ≡ true = grind in
+    let ready : ltb 0 b.write_cooldown ≡ false = grind in
+    let full : eqb b.count 4 ≡ true = grind in
+    let fits : b.shift / 2 + 16 * (byte % 2) < 32 = omega in
+    let whole : bit_and (b.shift / 2 + 16 * (byte % 2)) 31 ≡ b.shift / 2 + 16 * (byte % 2) =
+            bit_and-two-pow-sub-one 5 (b.shift / 2 + 16 * (byte % 2)) ∙ mod-eq_of_lt fits in
+    rw (rom, h.1, ready, full, shifted_in b.shift byte hs, whole) refl
+
+-- A write in the cycle after another one is not taken in, as the second write of an instruction
+-- that reads, changes and writes back.
+pub mmc1_serial_ignored :
+    (b : Mmc1) (addr byte : ℕ)
+    → bit_and byte 128 ≡ 0
+    → 0 < b.write_cooldown
+    → mmc1_cpu_write_board b addr byte ≡ record b { write_cooldown = 2 }
+mmc1_serial_ignored b addr byte h7 hw =
+    let busy : ltb 0 b.write_cooldown ≡ true = grind in
+    elim (bool_split (leb 32768 addr)) [
+        inl rom ↦ rw (rom, h7, busy) refl
+        | inr low ↦ rw low refl
+    ]
+
+-- Which register an address selects.
+pub mmc1_load_control :
+    (b : Mmc1) (addr value : ℕ)
+    → 32768 ≤ addr → addr < 40960
+    → mmc1_load b addr value ≡ record b { control = value }
+mmc1_load_control b addr value lo hi =
+    let place : addr / 8192 % 4 ≡ 0 = omega in
+    let reg : bit_and (addr / 8192) 3 ≡ 0 = bit_and-two-pow-sub-one 2 (addr / 8192) ∙ place in
+    rw reg refl
+
+pub mmc1_load_chr_bank0 :
+    (b : Mmc1) (addr value : ℕ)
+    → 40960 ≤ addr → addr < 49152
+    → mmc1_load b addr value ≡ record b { chr_bank0 = value }
+mmc1_load_chr_bank0 b addr value lo hi =
+    let place : addr / 8192 % 4 ≡ 1 = omega in
+    let reg : bit_and (addr / 8192) 3 ≡ 1 = bit_and-two-pow-sub-one 2 (addr / 8192) ∙ place in
+    rw reg refl
+
+pub mmc1_load_chr_bank1 :
+    (b : Mmc1) (addr value : ℕ)
+    → 49152 ≤ addr → addr < 57344
+    → mmc1_load b addr value ≡ record b { chr_bank1 = value }
+mmc1_load_chr_bank1 b addr value lo hi =
+    let place : addr / 8192 % 4 ≡ 2 = omega in
+    let reg : bit_and (addr / 8192) 3 ≡ 2 = bit_and-two-pow-sub-one 2 (addr / 8192) ∙ place in
+    rw reg refl
+
+pub mmc1_load_prg_bank :
+    (b : Mmc1) (addr value : ℕ)
+    → 57344 ≤ addr → addr < 65536
+    → mmc1_load b addr value ≡ record b { prg_bank = value }
+mmc1_load_prg_bank b addr value lo hi =
+    let place : addr / 8192 % 4 ≡ 3 = omega in
+    let reg : bit_and (addr / 8192) 3 ≡ 3 = bit_and-two-pow-sub-one 2 (addr / 8192) ∙ place in
+    rw reg refl
+
+-- A program sends a number by writing it, and then its halves.
+pub mmc1_five_bits_of :
+    (value : ℕ)
+    → mmc1_five_bits value (value / 2) (value / 4) (value / 8) (value / 16) ≡ value % 32
+mmc1_five_bits_of value = omega
+
+-- ---- Five writes, whatever leaves the registers alone between them
+
+-- `c`, a state on the way, has taken in `n` bits, which stand in `s`; its four registers are still
+-- those of `b`. One write more, and then any steps that leave the registers alone.
+one_more :
+    (b c next : Mmc1) (n n' s s' addr byte : ℕ)
+    → Mmc1SameRegs c (record b { shift = s; count = n })
+    → Mmc1SerialWrite c addr byte
+    → n < 4 → s ≤ 31 → n + 1 ≡ n' → s / 2 + 16 * (byte % 2) ≡ s'
+    → Mmc1SameRegs next (mmc1_cpu_write_board c addr byte)
+    → Mmc1SameRegs next (record b { shift = s'; count = n' })
+one_more b c next n n' s s' addr byte held ok hn hs en es after =
+    let e0 : c.shift ≡ s = held.0 in
+    let e1 : c.count ≡ n = held.1 in
+    let hc : c.count < 4 = omega in
+    let hb : c.shift ≤ 31 = omega in
+    let written : Mmc1SameRegs next (record c {
+            shift = c.shift / 2 + 16 * (byte % 2);
+            count = c.count + 1;
+            write_cooldown = 2;
+        }) = subst (λ x. Mmc1SameRegs next x) (mmc1_serial_shift c addr byte ok hc hb) after in
+    ( written.0 ∙ ap (λ x. x / 2 + 16 * (byte % 2)) e0 ∙ es
+    , written.1 ∙ ap (λ x. x + 1) e1 ∙ en
+    , written.2 ∙ held.2
+    , written.3 ∙ held.3
+    , written.4 ∙ held.4
+    , written.5 ∙ held.5
+    )
+
+-- Loading the same value into the same registers.
+load_same :
+    (r0 r1 r2 : Bool) (a b : Mmc1) (v w : ℕ)
+    → Mmc1SameRegs a b
+    → v ≡ w
+    → Mmc1SameRegs
+        (cond r0 (record a { control = v }) (cond r1 (record a { chr_bank0 = v })
+            (cond r2 (record a { chr_bank1 = v }) (record a { prg_bank = v }))))
+        (cond r0 (record b { control = w }) (cond r1 (record b { chr_bank0 = w })
+            (cond r2 (record b { chr_bank1 = w }) (record b { prg_bank = w }))))
+load_same true _ _ a b v w h e = (h.0, h.1, e, h.3, h.4, h.5)
+load_same false true _ a b v w h e = (h.0, h.1, h.2, e, h.4, h.5)
+load_same false false true a b v w h e = (h.0, h.1, h.2, h.3, e, h.5)
+load_same false false false a b v w h e = (h.0, h.1, h.2, h.3, h.4, e)
+
+the_fifth :
+    (b c next : Mmc1) (s value addr byte : ℕ)
+    → b.shift ≡ 0 → b.count ≡ 0
+    → Mmc1SameRegs c (record b { shift = s; count = 4 })
+    → Mmc1SerialWrite c addr byte
+    → s ≤ 31 → s / 2 + 16 * (byte % 2) ≡ value
+    → Mmc1SameRegs next (mmc1_cpu_write_board c addr byte)
+    → Mmc1SameRegs next (mmc1_load b addr value)
+the_fifth b c next s value addr byte b0 b1 held ok hs es after =
+    let e0 : c.shift ≡ s = held.0 in
+    let hb : c.shift ≤ 31 = omega in
+    let cleared : Mmc1 = record c { shift = 0; count = 0; write_cooldown = 2 } in
+    let sent : ℕ = c.shift / 2 + 16 * (byte % 2) in
+    let written : Mmc1SameRegs next (mmc1_load cleared addr sent) =
+            subst (λ x. Mmc1SameRegs next x) (mmc1_serial_load c addr byte ok held.1 hb) after in
+    let reg = bit_and (addr / 8192) 3 in
+    mmc1_same_trans next (mmc1_load cleared addr sent) (mmc1_load b addr value) written
+        (load_same (eqb reg 0) (eqb reg 1) (eqb reg 2) cleared b sent value
+            (sym b0, sym b1, held.2, held.3, held.4, held.5)
+            (ap (λ x. x / 2 + 16 * (byte % 2)) e0 ∙ es))
+
+-- Five writes that the port takes in, from an empty port. `b1` to `b4` are the states in which the
+-- next write finds the chip, and `b5` is any state after the fifth: each has the registers that the
+-- write before it left. Of the five addresses only the last one matters.
+pub mmc1_serial_five :
+    (b0 b1 b2 b3 b4 b5 : Mmc1) (a0 a1 a2 a3 a4 d0 d1 d2 d3 d4 : ℕ)
+    → b0.shift ≡ 0
+    → b0.count ≡ 0
+    → Mmc1SerialWrite b0 a0 d0 → Mmc1SameRegs b1 (mmc1_cpu_write_board b0 a0 d0)
+    → Mmc1SerialWrite b1 a1 d1 → Mmc1SameRegs b2 (mmc1_cpu_write_board b1 a1 d1)
+    → Mmc1SerialWrite b2 a2 d2 → Mmc1SameRegs b3 (mmc1_cpu_write_board b2 a2 d2)
+    → Mmc1SerialWrite b3 a3 d3 → Mmc1SameRegs b4 (mmc1_cpu_write_board b3 a3 d3)
+    → Mmc1SerialWrite b4 a4 d4 → Mmc1SameRegs b5 (mmc1_cpu_write_board b4 a4 d4)
+    → Mmc1SameRegs b5 (mmc1_load b0 a4 (mmc1_five_bits d0 d1 d2 d3 d4))
+mmc1_serial_five b0 b1 b2 b3 b4 b5 a0 a1 a2 a3 a4 d0 d1 d2 d3 d4 hs hc c0 r0 c1 r1 c2 r2 c3 r3 c4 r4 =
+    let s1 = 16 * (d0 % 2) in
+    let s2 = 8 * (d0 % 2) + 16 * (d1 % 2) in
+    let s3 = 4 * (d0 % 2) + 8 * (d1 % 2) + 16 * (d2 % 2) in
+    let s4 = 2 * (d0 % 2) + 4 * (d1 % 2) + 8 * (d2 % 2) + 16 * (d3 % 2) in
+    let h1 : Mmc1SameRegs b1 (record b0 { shift = s1; count = 1 }) =
+            one_more b0 b0 b1 0 1 0 s1 a0 d0 (hs, hc, refl, refl, refl, refl) c0
+                omega omega omega omega r0 in
+    let h2 : Mmc1SameRegs b2 (record b0 { shift = s2; count = 2 }) =
+            one_more b0 b1 b2 1 2 s1 s2 a1 d1 h1 c1 omega omega omega omega r1 in
+    let h3 : Mmc1SameRegs b3 (record b0 { shift = s3; count = 3 }) =
+            one_more b0 b2 b3 2 3 s2 s3 a2 d2 h2 c2 omega omega omega omega r2 in
+    let h4 : Mmc1SameRegs b4 (record b0 { shift = s4; count = 4 }) =
+            one_more b0 b3 b4 3 4 s3 s4 a3 d3 h3 c3 omega omega omega omega r3 in
+    the_fifth b0 b4 b5 s4 (mmc1_five_bits d0 d1 d2 d3 d4) a4 d4 hs hc h4 c4 omega omega r4
+
+-- ---- Five writes with nothing but time between them
+
+-- Every CPU write that reaches the chip starts the cooldown, and none touches the PPU's line.
+write_arms :
+    (b : Mmc1) (addr byte : ℕ)
+    → ((mmc1_cpu_write_board b addr byte).write_cooldown ≡ 2)
+      × ((mmc1_cpu_write_board b addr byte).ppu_a12 ≡ b.ppu_a12)
+write_arms b addr byte = grind_qf
+
+load_rest :
+    (b : Mmc1) (addr value : ℕ)
+    → ((mmc1_load b addr value).write_cooldown ≡ b.write_cooldown)
+      × ((mmc1_load b addr value).ppu_a12 ≡ b.ppu_a12)
+load_rest b addr value = grind_qf
+
+-- A write and two cycles or more: the registers are as the write left them, and the port takes the
+-- next write in.
+pub mmc1_waited :
+    (b : Mmc1) (addr byte n : ℕ)
+    → 2 ≤ n
+    → Mmc1SameRegs (mmc1_write_wait b addr byte n) (mmc1_cpu_write_board b addr byte)
+      × ((mmc1_write_wait b addr byte n).write_cooldown ≡ 0)
+      × ((mmc1_write_wait b addr byte n).ppu_a12 ≡ b.ppu_a12)
+mmc1_waited b addr byte n hn =
+    let put = mmc1_cpu_write_board b addr byte in
+    let later : mmc1_clocks n put ≡ record put { write_cooldown = put.write_cooldown - n } =
+            mmc1_clocks_are n put in
+    let arms = write_arms b addr byte in
+    let two : put.write_cooldown ≡ 2 = arms.0 in
+    let over : put.write_cooldown - n ≡ 0 = omega in
+    ( same_but (mmc1_clocks n put) put (put.write_cooldown - n) put.ppu_a12 later
+    , ap (λ x. x.write_cooldown) later ∙ over
+    , ap (λ x. x.ppu_a12) later ∙ arms.1
+    )
+
+-- States that agree in every field are one.
+same_state :
+    (a b : Mmc1)
+    → Mmc1SameRegs a b
+    → a.write_cooldown ≡ b.write_cooldown
+    → a.ppu_a12 ≡ b.ppu_a12
+    → a ≡ b
+same_state a b r w p = λ i. record {
+    shift = r.0 i;
+    count = r.1 i;
+    control = r.2 i;
+    chr_bank0 = r.3 i;
+    chr_bank1 = r.4 i;
+    prg_bank = r.5 i;
+    write_cooldown = w i;
+    ppu_a12 = p i;
+}
+
+-- Five writes with bit 7 clear, none in the cycle after another, from an empty port: the five low
+-- bits are in the register that the last address selects, and nothing else has changed.
+pub mmc1_five_writes :
+    (b : Mmc1) (a0 a1 a2 a3 a4 d0 d1 d2 d3 d4 n0 n1 n2 n3 n4 : ℕ)
+    → b.shift ≡ 0 → b.count ≡ 0 → b.write_cooldown ≡ 0
+    → 32768 ≤ a0 → 32768 ≤ a1 → 32768 ≤ a2 → 32768 ≤ a3 → 32768 ≤ a4
+    → bit_and d0 128 ≡ 0 → bit_and d1 128 ≡ 0 → bit_and d2 128 ≡ 0 → bit_and d3 128 ≡ 0
+    → bit_and d4 128 ≡ 0
+    → 2 ≤ n0 → 2 ≤ n1 → 2 ≤ n2 → 2 ≤ n3 → 2 ≤ n4
+    → let b1 = mmc1_write_wait b a0 d0 n0 in
+      let b2 = mmc1_write_wait b1 a1 d1 n1 in
+      let b3 = mmc1_write_wait b2 a2 d2 n2 in
+      let b4 = mmc1_write_wait b3 a3 d3 n3 in
+      mmc1_write_wait b4 a4 d4 n4 ≡ mmc1_load b a4 (mmc1_five_bits d0 d1 d2 d3 d4)
+mmc1_five_writes b a0 a1 a2 a3 a4 d0 d1 d2 d3 d4 n0 n1 n2 n3 n4 hs hc hw
+    p0 p1 p2 p3 p4 q0 q1 q2 q3 q4 m0 m1 m2 m3 m4 =
+    let b1 = mmc1_write_wait b a0 d0 n0 in
+    let b2 = mmc1_write_wait b1 a1 d1 n1 in
+    let b3 = mmc1_write_wait b2 a2 d2 n2 in
+    let b4 = mmc1_write_wait b3 a3 d3 n3 in
+    let b5 = mmc1_write_wait b4 a4 d4 n4 in
+    let w0 = mmc1_waited b a0 d0 n0 m0 in
+    let w1 = mmc1_waited b1 a1 d1 n1 m1 in
+    let w2 = mmc1_waited b2 a2 d2 n2 m2 in
+    let w3 = mmc1_waited b3 a3 d3 n3 m3 in
+    let w4 = mmc1_waited b4 a4 d4 n4 m4 in
+    let value = mmc1_five_bits d0 d1 d2 d3 d4 in
+    let rest = load_rest b a4 value in
+    same_state b5 (mmc1_load b a4 value)
+        (mmc1_serial_five b b1 b2 b3 b4 b5 a0 a1 a2 a3 a4 d0 d1 d2 d3 d4 hs hc
+            (p0, q0, hw) w0.0 (p1, q1, w0.1) w1.0 (p2, q2, w1.1) w2.0
+            (p3, q3, w2.1) w3.0 (p4, q4, w3.1) w4.0)
+        (w4.1 ∙ sym hw ∙ sym rest.0)
+        (w4.2 ∙ w3.2 ∙ w2.2 ∙ w1.2 ∙ w0.2 ∙ sym rest.1)
+
+-- ============================================================================
+-- A write with bit 7 set
+-- ============================================================================
+
+-- Whatever the port holds and however soon after another write.
+pub mmc1_reset_write :
+    (b : Mmc1) (addr byte : ℕ)
+    → 32768 ≤ addr
+    → bit_and byte 128 ≢ 0
+    → mmc1_cpu_write_board b addr byte
+      ≡ record b { shift = 0; count = 0; control = bit_or b.control 12; write_cooldown = 2 }
+mmc1_reset_write b addr byte ha h7 =
+    let rom : leb 32768 addr ≡ true = grind in
+    let high : eqb (bit_and byte 128) 0 ≡ false = grind in
+    rw (rom, high) refl
+
+reset_control :
+    (control : ℕ)
+    → (bit_and (bit_or control 12 / 4) 3 ≡ 3)
+      × (bit_and (bit_or control 12) 3 ≡ bit_and control 3)
+      × (bit_and (bit_or control 12) 16 ≡ bit_and control 16)
+reset_control control =
+    ( ap (λ x. bit_and x 3) (bit_or-div-two-pow 2 control 12 ∙ bit_or_comm (control / 4) 3)
+      ∙ bit_and_comm (bit_or 3 (control / 4)) 3
+      ∙ bit_and-bit_or_self 3 (control / 4)
+    , bit_and-bit_or_distrib_right control 12 3 ∙ bit_or-zero (bit_and control 3)
+    , bit_and-bit_or_distrib_right control 12 16 ∙ bit_or-zero (bit_and control 16)
+    )
+
+-- The program mode (control bits 2 and 3) is 3 then. The nametable arrangement (bits 0 and 1) and
+-- the CHR mode (bit 4) are what they were.
+pub mmc1_reset_mode :
+    (b : Mmc1) (addr byte : ℕ)
+    → 32768 ≤ addr
+    → bit_and byte 128 ≢ 0
+    → let after = mmc1_cpu_write_board b addr byte in
+      (bit_and (after.control / 4) 3 ≡ 3)
+      × (bit_and after.control 3 ≡ bit_and b.control 3)
+      × (bit_and after.control 16 ≡ bit_and b.control 16)
+mmc1_reset_mode b addr byte ha h7 =
+    subst
+        (λ x. (bit_and (x.control / 4) 3 ≡ 3)
+            × (bit_and x.control 3 ≡ bit_and b.control 3)
+            × (bit_and x.control 16 ≡ bit_and b.control 16))
+        (sym (mmc1_reset_write b addr byte ha h7))
+        (reset_control b.control)
+
+-- ============================================================================
+-- Program ROM in mode 3
+-- ============================================================================
+
+-- Where a byte of a 16 KB bank lies in an image of `n` banks.
+bank_start :
+    (n bank addr : ℕ)
+    → 0 < n
+    → bank_offset (n * 16384) 16384 bank addr ≡ (bank % n) * 16384 + addr % 16384
+bank_start n bank addr hn =
+    let banks : n * 16384 / 16384 ≡ n = omega in
+    let filled : eqb n 0 ≡ false = grind in
+    let within : bit_and addr 16383 ≡ addr % 16384 = bit_and-two-pow-sub-one 14 addr in
+    let fits : (bank % n) * 16384 + addr % 16384 < n * 16384 = omega in
+    rw (banks, filled, within) (mod-eq_of_lt fits)
+
+read_mode3 :
+    (b : Mmc1) (prg ram : List ℕ) (large_chr snrom : Bool) (n addr : ℕ)
+    → 0 < n
+    → n ≤ 16
+    → length prg ≡ n * 16384
+    → bit_and (b.control / 4) 3 ≡ 3
+    → 32768 ≤ addr
+    → mmc1_cpu_read_for b prg ram large_chr snrom false addr
+      ≡ get_elem? prg
+          (bank_offset (n * 16384) 16384
+            (cond (ltb addr 49152) (bit_and b.prg_bank 15) (n - 1)) addr)
+read_mode3 b prg ram large_chr snrom n addr hn h16 hlen hmode ha =
+    let rom : leb 32768 addr ≡ true = grind in
+    let filled : eqb (n * 16384) 0 ≡ false = grind in
+    let small : ltb 262144 (n * 16384) ≡ false = grind in
+    let banks : n * 16384 / 16384 ≡ n = omega in
+    let some_bank : eqb n 0 ≡ false = grind in
+    rw (rom, hlen, filled, hmode, small, zero-bit_or (bit_and b.prg_bank 15), banks, some_bank) refl
+
+-- An image of `n` banks of 16 KB, up to 256 KB; `n` need not be a power of two. (A larger one takes
+-- its half from a CHR register, and an MMC1A can move the fixed bank: neither is said here.)
+--
+-- 8000h-BFFFh: the bank that the register selects. The second half says that the byte is there: a
+-- read of ROM is never open bus.
+pub mmc1_read_switched :
+    (b : Mmc1) (prg ram : List ℕ) (large_chr snrom : Bool) (n addr : ℕ)
+    → 0 < n
+    → n ≤ 16
+    → length prg ≡ n * 16384
+    → bit_and (b.control / 4) 3 ≡ 3
+    → 32768 ≤ addr
+    → addr < 49152
+    → let place = (bit_and b.prg_bank 15 % n) * 16384 + (addr - 32768) in
+      (mmc1_cpu_read_for b prg ram large_chr snrom false addr ≡ get_elem? prg place)
+      × (place < length prg)
+mmc1_read_switched b prg ram large_chr snrom n addr hn h16 hlen hmode lo hi =
+    let bank = bit_and b.prg_bank 15 in
+    let half : ltb addr 49152 ≡ true = grind in
+    let off : addr % 16384 ≡ addr - 32768 = omega in
+    let at_place : bank_offset (n * 16384) 16384 (cond (ltb addr 49152) bank (n - 1)) addr
+              ≡ (bank % n) * 16384 + (addr - 32768) =
+            ap (λ t. bank_offset (n * 16384) 16384 (cond t bank (n - 1)) addr) half
+            ∙ bank_start n bank addr hn
+            ∙ ap (λ o. (bank % n) * 16384 + o) off in
+    ( read_mode3 b prg ram large_chr snrom n addr hn h16 hlen hmode lo ∙ ap (get_elem? prg) at_place
+    , omega
+    )
+
+-- C000h-FFFFh: the last bank.
+pub mmc1_read_fixed :
+    (b : Mmc1) (prg ram : List ℕ) (large_chr snrom : Bool) (n addr : ℕ)
+    → 0 < n
+    → n ≤ 16
+    → length prg ≡ n * 16384
+    → bit_and (b.control / 4) 3 ≡ 3
+    → 49152 ≤ addr
+    → addr < 65536
+    → let place = (n - 1) * 16384 + (addr - 49152) in
+      (mmc1_cpu_read_for b prg ram large_chr snrom false addr ≡ get_elem? prg place)
+      × (place < length prg)
+mmc1_read_fixed b prg ram large_chr snrom n addr hn h16 hlen hmode lo hi =
+    let bank = bit_and b.prg_bank 15 in
+    let half : ltb addr 49152 ≡ false = grind in
+    let off : addr % 16384 ≡ addr - 49152 = omega in
+    let last_one : n - 1 < n = omega in
+    let rom : 32768 ≤ addr = omega in
+    let at_place : bank_offset (n * 16384) 16384 (cond (ltb addr 49152) bank (n - 1)) addr
+              ≡ (n - 1) * 16384 + (addr - 49152) =
+            ap (λ t. bank_offset (n * 16384) 16384 (cond t bank (n - 1)) addr) half
+            ∙ bank_start n (n - 1) addr hn
+            ∙ ap (λ k. k * 16384 + addr % 16384) (mod-eq_of_lt last_one)
+            ∙ ap (λ o. (n - 1) * 16384 + o) off in
+    ( read_mode3 b prg ram large_chr snrom n addr hn h16 hlen hmode rom ∙ ap (get_elem? prg) at_place
+    , omega
+    )
+
+-- 32 KB with the first bank selected, as in `mmc1_new`: ROM reads as on a board without a mapper.
+pub mmc1_read_flat :
+    (b : Mmc1) (prg ram : List ℕ) (large_chr snrom : Bool) (addr : ℕ)
+    → length prg ≡ 32768
+    → bit_and (b.control / 4) 3 ≡ 3
+    → bit_and b.prg_bank 15 % 2 ≡ 0
+    → 32768 ≤ addr
+    → addr < 65536
+    → mmc1_cpu_read_for b prg ram large_chr snrom false addr ≡ nrom_cpu_read prg ram addr
+mmc1_read_flat b prg ram large_chr snrom addr hlen hmode hbank lo hi =
+    let rom : leb 32768 addr ≡ true = grind in
+    let fits : addr - 32768 < 32768 = omega in
+    let plain : nrom_cpu_read prg ram addr ≡ get_elem? prg (addr - 32768) =
+            rw (rom, hlen) (ap (get_elem? prg) (mod-eq_of_lt fits)) in
+    elim (bool_split (ltb addr 49152)) [
+        inl h ↦
+            let below : addr < 49152 = grind in
+            let place : (bit_and b.prg_bank 15 % 2) * 16384 + (addr - 32768) ≡ addr - 32768 = omega in
+            (mmc1_read_switched b prg ram large_chr snrom 2 addr omega omega hlen hmode lo below).0
+            ∙ ap (get_elem? prg) place
+            ∙ sym plain
+        | inr h ↦
+            let above : 49152 ≤ addr = grind in
+            let place : (2 - 1) * 16384 + (addr - 49152) ≡ addr - 32768 = omega in
+            (mmc1_read_fixed b prg ram large_chr snrom 2 addr omega omega hlen hmode above hi).0
+            ∙ ap (get_elem? prg) place
+            ∙ sym plain
+    ]
+
+-- ============================================================================
+-- Cartridge RAM of 8 KB as plain memory
+-- ============================================================================
+
+-- What it takes for the RAM to answer: bit 4 of the bank register clear, and on a board wired as
+-- SNROM also bit 4 of the CHR register that the last PPU address selects.
+-- https://www.nesdev.org/wiki/MMC1#SNROM
+abbrev pub Mmc1RamOn : Mmc1 → (snrom : Bool) → Type 0
+Mmc1RamOn b snrom =
+    (bit_and b.prg_bank 16 ≡ 0)
+    × (snrom ≡ true → bit_and (mmc1_active_chr_bank b) 16 ≡ 0)
+
+-- That is all it takes, on an MMC1A too, and an MMC1 needs all of it.
+pub mmc1_ram_on_enables :
+    (b : Mmc1) (snrom mmc1a : Bool)
+    → Mmc1RamOn b snrom
+    → mmc1_prg_ram_enabled_for b snrom mmc1a ≡ true
+mmc1_ram_on_enables b true true h = rw (h.1 refl) refl
+mmc1_ram_on_enables b true false h = rw (h.0, h.1 refl) refl
+mmc1_ram_on_enables b false true h = refl
+mmc1_ram_on_enables b false false h = rw h.0 refl
+
+pub mmc1_ram_on_needed :
+    (b : Mmc1) (snrom : Bool)
+    → mmc1_prg_ram_enabled_for b snrom false ≡ true
+    → Mmc1RamOn b snrom
+mmc1_ram_on_needed b snrom h = grind_qf
+
+-- The same said of the registers alone, so that the PPU's address does not matter: with CHR banks
+-- of 8 KB (control bit 4 clear) only the first CHR register counts.
+abbrev pub Mmc1RamOpen : Mmc1 → (snrom : Bool) → Type 0
+Mmc1RamOpen b snrom =
+    (bit_and b.prg_bank 16 ≡ 0)
+    × (snrom ≡ true
+        → (bit_and b.chr_bank0 16 ≡ 0)
+          × ((bit_and b.control 16 ≡ 0) ⊎ (bit_and b.chr_bank1 16 ≡ 0)))
+
+either_bank :
+    (t : Bool) (x y : ℕ) → bit_and x 16 ≡ 0 → bit_and y 16 ≡ 0 → bit_and (cond t x y) 16 ≡ 0
+either_bank true _ _ p _ = p
+either_bank false _ _ _ q = q
+
+-- So the RAM stays on for as long as the registers stay.
+pub mmc1_ram_open_on :
+    (b c : Mmc1) (snrom : Bool)
+    → Mmc1RamOpen b snrom
+    → Mmc1SameRegs c b
+    → Mmc1RamOn c snrom
+mmc1_ram_open_on b c snrom open_b same =
+    ( ap (λ x. bit_and x 16) same.5 ∙ open_b.0
+    , λ s.
+        let chr = open_b.1 s in
+        let first : bit_and c.chr_bank0 16 ≡ 0 = ap (λ x. bit_and x 16) same.3 ∙ chr.0 in
+        elim chr.1 [
+            inl eight ↦
+                let mode : bit_and c.control 16 ≡ 0 = ap (λ x. bit_and x 16) same.2 ∙ eight in
+                rw mode first
+            | inr clear ↦
+                let second : bit_and c.chr_bank1 16 ≡ 0 = ap (λ x. bit_and x 16) same.4 ∙ clear in
+                either_bank (eqb (bit_and c.control 16) 0 || not c.ppu_a12)
+                    c.chr_bank0 c.chr_bank1 first second
+        ]
+    )
+
+ram_place :
+    (b : Mmc1) (ram : List ℕ) (large_chr : Bool) (addr : ℕ)
+    → length ram ≡ 8192
+    → addr < 32768
+    → mmc1_prg_ram_offset b (length ram) large_chr addr ≡ addr - 24576
+ram_place b ram large_chr addr hlen hi =
+    let fits : addr - 24576 < 8192 = omega in
+    rw hlen (mod-eq_of_lt fits)
+
+read_on :
+    (b : Mmc1) (prg ram : List ℕ) (large_chr snrom mmc1a : Bool) (addr : ℕ)
+    → length ram ≡ 8192
+    → mmc1_prg_ram_enabled_for b snrom mmc1a ≡ true
+    → 24576 ≤ addr
+    → addr < 32768
+    → mmc1_cpu_read_for b prg ram large_chr snrom mmc1a addr ≡ get_elem? ram (addr - 24576)
+read_on b prg ram large_chr snrom mmc1a addr hlen enabled lo hi =
+    let below : leb 32768 addr ≡ false = grind in
+    let above : leb 24576 addr ≡ true = grind in
+    let filled : eqb (length ram) 0 ≡ false = grind in
+    rw (below, above, enabled, filled, ram_place b ram large_chr addr hlen hi) refl
+
+write_on :
+    (b : Mmc1) (ram : List ℕ) (large_chr snrom mmc1a : Bool) (addr byte : ℕ)
+    → length ram ≡ 8192
+    → mmc1_prg_ram_enabled_for b snrom mmc1a ≡ true
+    → 24576 ≤ addr
+    → addr < 32768
+    → mmc1_cpu_write_ram_for b ram large_chr snrom mmc1a addr byte ≡ set ram (addr - 24576) byte
+write_on b ram large_chr snrom mmc1a addr byte hlen enabled lo hi =
+    let below : ltb addr 32768 ≡ true = grind in
+    let above : leb 24576 addr ≡ true = grind in
+    let filled : eqb (length ram) 0 ≡ false = grind in
+    rw (above, below, enabled, filled, ram_place b ram large_chr addr hlen hi) refl
+
+-- While the RAM is on, address 6000h + i reads and writes its byte i.
+pub mmc1_ram_read :
+    (b : Mmc1) (prg ram : List ℕ) (large_chr snrom mmc1a : Bool) (addr : ℕ)
+    → length ram ≡ 8192
+    → Mmc1RamOn b snrom
+    → 24576 ≤ addr
+    → addr < 32768
+    → mmc1_cpu_read_for b prg ram large_chr snrom mmc1a addr ≡ get_elem? ram (addr - 24576)
+mmc1_ram_read b prg ram large_chr snrom mmc1a addr hlen on lo hi =
+    read_on b prg ram large_chr snrom mmc1a addr hlen (mmc1_ram_on_enables b snrom mmc1a on) lo hi
+
+pub mmc1_ram_write :
+    (b : Mmc1) (ram : List ℕ) (large_chr snrom mmc1a : Bool) (addr byte : ℕ)
+    → length ram ≡ 8192
+    → Mmc1RamOn b snrom
+    → 24576 ≤ addr
+    → addr < 32768
+    → mmc1_cpu_write_ram_for b ram large_chr snrom mmc1a addr byte ≡ set ram (addr - 24576) byte
+mmc1_ram_write b ram large_chr snrom mmc1a addr byte hlen on lo hi =
+    write_on b ram large_chr snrom mmc1a addr byte hlen (mmc1_ram_on_enables b snrom mmc1a on) lo hi
+
+-- No write changes the size, so these laws apply again after it.
+pub mmc1_ram_length :
+    (b : Mmc1) (ram : List ℕ) (large_chr snrom mmc1a : Bool) (addr byte : ℕ)
+    → length (mmc1_cpu_write_ram_for b ram large_chr snrom mmc1a addr byte) ≡ length ram
+mmc1_ram_length b ram large_chr snrom mmc1a addr byte =
+    either_length
+        (leb 24576 addr && ltb addr 32768 && mmc1_prg_ram_enabled_for b snrom mmc1a
+            && not (eqb (length ram) 0))
+        ram (mmc1_prg_ram_offset b (length ram) large_chr addr) byte
+  where
+    either_length :
+        (t : Bool) (l : List ℕ) (i v : ℕ) → length (cond t (set l i v) l) ≡ length l
+    either_length true l i v = length-set l i v
+    either_length false l i v = refl
+
+-- A read after a write at the same address gives the byte. The chip may have moved on from `b` to
+-- `c` between the two; on both occasions the RAM must be on.
+pub mmc1_ram_read_back :
+    (b c : Mmc1) (prg ram : List ℕ) (large_chr snrom mmc1a : Bool) (addr byte : ℕ)
+    → length ram ≡ 8192
+    → Mmc1RamOn b snrom
+    → Mmc1RamOn c snrom
+    → 24576 ≤ addr
+    → addr < 32768
+    → mmc1_cpu_read_for c prg (mmc1_cpu_write_ram_for b ram large_chr snrom mmc1a addr byte)
+        large_chr snrom mmc1a addr
+      ≡ Some byte
+mmc1_ram_read_back b c prg ram large_chr snrom mmc1a addr byte hlen on_b on_c lo hi =
+    let i = addr - 24576 in
+    let inside : i < length ram = omega in
+    let same_size : length (set ram i byte) ≡ 8192 = length-set ram i byte ∙ hlen in
+    let inside' : i < length (set ram i byte) = omega in
+    ap (λ r. mmc1_cpu_read_for c prg r large_chr snrom mmc1a addr)
+        (mmc1_ram_write b ram large_chr snrom mmc1a addr byte hlen on_b lo hi)
+    ∙ mmc1_ram_read c prg (set ram i byte) large_chr snrom mmc1a addr same_size on_c lo hi
+    ∙ get_elem?-eq-get_or (set ram i byte) 0 inside'
+    ∙ ap Some (get_or-set_same ram i byte 0 inside)
+
+-- Another byte of the list.
+other_byte :
+    (ram : List ℕ) (i j byte : ℕ)
+    → i ≢ j
+    → j < length ram
+    → get_elem? (set ram i byte) j ≡ get_elem? ram j
+other_byte ram i j byte hne hj =
+    let same_size : length (set ram i byte) ≡ length ram = length-set ram i byte in
+    let hj' : j < length (set ram i byte) = omega in
+    get_elem?-eq-get_or (set ram i byte) 0 hj'
+    ∙ ap Some (get_or-set-ne ram i j byte 0 hne)
+    ∙ sym (get_elem?-eq-get_or ram 0 hj)
+
+-- A read at `a` depends on no byte of the RAM but the one at `a - 6000h`.
+read_other :
+    (c : Mmc1) (prg ram : List ℕ) (large_chr snrom mmc1a : Bool) (i byte a : ℕ)
+    → length ram ≡ 8192
+    → (24576 ≤ a → i ≢ a - 24576)
+    → mmc1_cpu_read_for c prg (set ram i byte) large_chr snrom mmc1a a
+      ≡ mmc1_cpu_read_for c prg ram large_chr snrom mmc1a a
+read_other c prg ram large_chr snrom mmc1a i byte a hlen hne =
+    let same_size : length (set ram i byte) ≡ 8192 = length-set ram i byte ∙ hlen in
+    elim (bool_split (leb 32768 a)) [
+        inl rom ↦ rw rom refl
+        | inr hi ↦
+            elim (bool_split (leb 24576 a)) [
+                inr low ↦ rw (hi, low) refl
+                | inl lo ↦
+                    elim (bool_split (mmc1_prg_ram_enabled_for c snrom mmc1a)) [
+                        inr off ↦ rw (hi, lo, off) refl
+                        | inl enabled ↦
+                            let above : 24576 ≤ a = grind in
+                            let below : a < 32768 = grind in
+                            let inside : a - 24576 < length ram = omega in
+                            read_on c prg (set ram i byte) large_chr snrom mmc1a a same_size enabled
+                                above below
+                            ∙ other_byte ram i (a - 24576) byte (hne above) inside
+                            ∙ sym (read_on c prg ram large_chr snrom mmc1a a hlen enabled above below)
+                    ]
+            ]
+    ]
+
+-- A read at any other address gives after the write what it gave before, whether or not the RAM is
+-- on, and in ROM too.
+pub mmc1_ram_read_other :
+    (b c : Mmc1) (prg ram : List ℕ) (large_chr snrom mmc1a : Bool) (addr byte a : ℕ)
+    → length ram ≡ 8192
+    → a ≢ addr
+    → mmc1_cpu_read_for c prg (mmc1_cpu_write_ram_for b ram large_chr snrom mmc1a addr byte)
+        large_chr snrom mmc1a a
+      ≡ mmc1_cpu_read_for c prg ram large_chr snrom mmc1a a
+mmc1_ram_read_other b c prg ram large_chr snrom mmc1a addr byte a hlen hne =
+    elim (bool_split (leb 24576 addr)) [
+        inr low ↦ rw low refl
+        | inl lo ↦
+            elim (bool_split (ltb addr 32768)) [
+                inr rom ↦ rw (lo, rom) refl
+                | inl hi ↦
+                    elim (bool_split (mmc1_prg_ram_enabled_for b snrom mmc1a)) [
+                        inr off ↦ rw (lo, hi, off) refl
+                        | inl enabled ↦
+                            let above : 24576 ≤ addr = grind in
+                            let below : addr < 32768 = grind in
+                            let apart : 24576 ≤ a → addr - 24576 ≢ a - 24576 = λ ha e. hne omega in
+                            ap (λ r. mmc1_cpu_read_for c prg r large_chr snrom mmc1a a)
+                                (write_on b ram large_chr snrom mmc1a addr byte hlen enabled above below)
+                            ∙ read_other c prg ram large_chr snrom mmc1a (addr - 24576) byte a hlen apart
+                    ]
+            ]
+    ]
+
+-- ============================================================================
+-- The chip in a cartridge
+-- ============================================================================
+
+-- A field on which both sides of a `cond` agree.
+either :
+    {A B : Type 0} (t : Bool) (x y : A) (f : A → B) (z : B)
+    → f x ≡ z
+    → f y ≡ z
+    → f (cond t x y) ≡ z
+either true _ _ _ _ p _ = p
+either false _ _ _ _ _ q = q
+
+step_on :
+    (c : Cart) (b : Mmc1) (op : Access)
+    → let d = step_access (record c { board = Board.Mmc1 b }) op in
+      (d.board ≡ Board.Mmc1 (mmc1_access b op)) × (d.rom ≡ c.rom)
+step_on c b (CpuRead _) = (refl, refl)
+step_on c b (CpuWrite _ _) = (refl, refl)
+step_on c b (PpuRead _ _) = (refl, refl)
+step_on c b (PpuWrite addr byte _) =
+    let masked = bit_and addr 16383 in
+    let after = mmc1_ppu_addr b masked in
+    let low = ltb masked 8192 in
+    let own : Bool = elim c.rom.header.mirroring as (λ _. Bool) [
+        Mirroring.Horizontal ↦ false
+        | Mirroring.Vertical ↦ false
+        | Mirroring.FourScreen ↦ leb 4096 (length c.vram)
+    ] in
+    let x : Cart = record c {
+        board = Board.Mmc1 after;
+        chr_ram = mmc1_ppu_write_chr after c.rom.chr c.chr_ram masked byte;
+    } in
+    let y : Cart = record c { board = Board.Mmc1 after; vram = set c.vram (bit_and masked 4095) byte } in
+    let z : Cart = record c { board = Board.Mmc1 after } in
+    ( either low x (cond own y z) (λ d. d.board) (Board.Mmc1 after) refl
+        (either own y z (λ d. d.board) (Board.Mmc1 after) refl refl)
+    , either low x (cond own y z) (λ d. d.rom) c.rom refl
+        (either own y z (λ d. d.rom) c.rom refl refl)
+    )
+step_on c b (PpuAddr _) = (refl, refl)
+step_on c b CpuClock = (refl, refl)
+
+-- The chip in a cartridge goes through the states of `mmc1_run`, and the ROM stays.
+pub mmc1_cart_step :
+    (c : Cart) (b : Mmc1) (op : Access)
+    → c.board ≡ Board.Mmc1 b
+    → ((step_access c op).board ≡ Board.Mmc1 (mmc1_access b op))
+      × ((step_access c op).rom ≡ c.rom)
+mmc1_cart_step c b op p =
+    let same : record c { board = Board.Mmc1 b } ≡ c = λ i. record c { board = sym p i } in
+    subst (λ d. ((step_access d op).board ≡ Board.Mmc1 (mmc1_access b op))
+            × ((step_access d op).rom ≡ c.rom))
+        same (step_on c b op)
+
+pub mmc1_cart_run :
+    (c : Cart) (b : Mmc1) (ops : List Access)
+    → c.board ≡ Board.Mmc1 b
+    → ((run_accesses c ops).board ≡ Board.Mmc1 (mmc1_run b ops))
+      × ((run_accesses c ops).rom ≡ c.rom)
+mmc1_cart_run c b [] p = (p, refl)
+mmc1_cart_run c b (op ∷ ops) p =
+    let step = mmc1_cart_step c b op p in
+    let rest = mmc1_cart_run (step_access c op) (mmc1_access b op) ops step.0 in
+    (rest.0, rest.1 ∙ step.1)
+
+-- A read of ROM depends on the registers and the image alone.
+pub mmc1_rom_read_same :
+    (a b : Mmc1) (prg ram ram' : List ℕ) (large_chr large_chr' snrom snrom' mmc1a : Bool) (addr : ℕ)
+    → Mmc1SameRegs a b
+    → 32768 ≤ addr
+    → mmc1_cpu_read_for a prg ram large_chr snrom mmc1a addr
+      ≡ mmc1_cpu_read_for b prg ram' large_chr' snrom' mmc1a addr
+mmc1_rom_read_same a b prg ram ram' large_chr large_chr' snrom snrom' mmc1a addr h ha =
+    let rom : leb 32768 addr ≡ true = grind in
+    rw (rom, h.2, h.3, h.5) refl
+
+-- Until the program writes at 8000h or above, it reads the same bytes there.
+pub mmc1_rom_stays :
+    (c : Cart) (b : Mmc1) (ops : List Access) (addr : ℕ)
+    → c.board ≡ Board.Mmc1 b
+    → NoRomWrites ops
+    → 32768 ≤ addr
+    → cart_cpu_read (run_accesses c ops) addr ≡ cart_cpu_read c addr
+mmc1_rom_stays c b ops addr p quiet ha =
+    let d = run_accesses c ops in
+    let run = mmc1_cart_run c b ops p in
+    let after : Mmc1 = mmc1_run b ops in
+    let big_c = ltb 8192 (length c.rom.chr) || ltb 8192 (length c.chr_ram) in
+    let big_d = ltb 8192 (length d.rom.chr) || ltb 8192 (length d.chr_ram) in
+    let now : cart_cpu_read d addr
+              ≡ mmc1_cpu_read_for after d.rom.prg d.prg_ram big_d (cart_is_snrom d)
+                  (eqb d.rom.header.mapper 155) addr =
+            rw run.0 refl in
+    let image : mmc1_cpu_read_for after d.rom.prg d.prg_ram big_d (cart_is_snrom d)
+                  (eqb d.rom.header.mapper 155) addr
+              ≡ mmc1_cpu_read_for after c.rom.prg d.prg_ram big_d (cart_is_snrom d)
+                  (eqb c.rom.header.mapper 155) addr =
+            ap (λ r. mmc1_cpu_read_for after r.prg d.prg_ram big_d (cart_is_snrom d)
+                (eqb r.header.mapper 155) addr) run.1 in
+    let before : cart_cpu_read c addr
+              ≡ mmc1_cpu_read_for b c.rom.prg c.prg_ram big_c (cart_is_snrom c)
+                  (eqb c.rom.header.mapper 155) addr =
+            rw p refl in
+    now
+    ∙ image
+    ∙ mmc1_rom_read_same after b c.rom.prg d.prg_ram c.prg_ram big_d big_c (cart_is_snrom d)
+        (cart_is_snrom c) (eqb c.rom.header.mapper 155) addr (mmc1_run_keeps b ops quiet) ha
+    ∙ sym before
+
+-- The console makes a PPU read by `cart_ppu_read_state`, which for this chip is no more than the
+-- read's address. (`PpuAddr` and `PpuWrite` in `mmc1_cart_step` are the PPU's two other steps.)
+pub mmc1_cart_ppu_read_state :
+    (c : Cart) (b : Mmc1) (addr : ℕ)
+    → c.board ≡ Board.Mmc1 b
+    → cart_ppu_read_state c addr ≡ cart_ppu_addr c addr
+mmc1_cart_ppu_read_state c b addr p =
+    let same : record c { board = Board.Mmc1 b } ≡ c = λ i. record c { board = sym p i } in
+    subst (λ d. cart_ppu_read_state d addr ≡ cart_ppu_addr d addr) same refl

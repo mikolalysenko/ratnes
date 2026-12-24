@@ -96,6 +96,7 @@ typedef struct {
 
     /* results of the last step */
     uint64_t instrs, cycles;
+    uint64_t in_blocks;     /* instructions so far, over all steps, that ran in translated code (trans.inc) */
     uint32_t frames;        /* frames the step took: 1, or more if the handler overran.
                                After bk_init: the frame in which the idle loop was reached. */
     uint32_t late;          /* cycles of the next frame that the step used up, if it was cut */

@@ -55,7 +55,16 @@ cases of 500 steps each, from all 32 levels, with random input on both controlle
 started from states that no run contains. All 1,500,000 steps agree, except for one byte of the
 stack where that program writes 0 instead of the processor status.
 
-The tool runs about 150,000 Zelda steps a second on one core of an M-series Mac.
+The tool runs about 100,000 Zelda steps a second on one core of an M-series Mac, and more than four
+times as many with the game's program translated:
+
+- `tools/banked/translate.py` turns the parts of a program that a run has used into C, one function for
+  each block of instructions, with the bank as part of a block's place. `make CODE=FILE.inc` builds the
+  tools with it. The output is made from the game, so it stays out of this repository.
+- Nothing depends on that list being complete or right: at a place without a translation the
+  interpreter goes on, and code in cartridge RAM is compared with the translated copy at every step.
+- The Zelda run above gives the same 2,048 bytes after every step that way too. The test does the
+  same with small programs, among them one that changes its own code in cartridge RAM.
 
 ## A published run that depends on the clock phase
 
@@ -63,21 +72,24 @@ TASVideos movie 3232 completes Zelda in the emulator it was made for. Whether it
 depends on how the clocks stand to each other at power-on. NTSC has six such phases there
 (`--power-on-get-first` 0 or 1, `--power-on-dot-offset` 0 to 2):
 
-- **At one of the six (1 and 0) the movie reaches the ending without any change,** 80,353 frames after
-  the first press of Start.
-- **At the default (0 and 0) it loses the game.** It is in step for 55,009 frames. In the next one the
+- **At two of the six (1 and 0, 1 and 1) the movie reaches the ending without any change,** both times
+  80,353 frames after the first press of Start.
+- **At the other four, the default (0 and 0) among them, it never gets to level 9.** The default was
+  looked at closely, on two versions of December 23, before and after `ratnes` moved the picture
+  chip's start by six dots, with the same outcome: in step for 55,009 frames, and in the next one the
   DMA of the sample channel hits two reads of the controller. The game reads the controller until two
   passes agree, so it reads again, overruns the frame, and every later input arrives one step early.
-  Mesen 2.1.1 loses the same run in the same room. One input frame inserted at that point repairs
-  it: `ratnes` then reaches the ending at this phase too.
-- **At the other four it never gets to level 9.** Where it first goes wrong there has not been looked at.
+  Mesen 2.1.1 loses the same run in the same room. One input frame inserted at that point repairs it:
+  `ratnes` then reaches the ending at this phase too. Where the other three first go wrong has not
+  been looked at.
 
 So nothing here says that the movie fails on a console: a console can power on in any phase. All of
 this was tested with RAM filled with zeros at power-on and with the Collector's Edition image, not
 with the one that the movie names.
 
-An earlier version of this page said that the movie reaches the ending at none of the six. That was
-wrong: the sweep stopped with the movie's last frame, and the ending comes seven frames later.
+Earlier versions of this page gave other counts. "None of the six" was wrong: that sweep stopped with
+the movie's last frame, and the ending comes seven frames later. "One of the six" was right for
+`ratnes` as it was then; since the change of the start, a second phase gets there.
 
 ## Looking for a faster run
 
@@ -90,6 +102,17 @@ they know nothing about a game.
 - `layers` runs the whole game, objects included, from a saved state. It goes step by step, keeps
   one state for each value of the player's bytes, and uses that table to drop what comes too late.
   What it finds is replayed from the start. What it doesn't find proves nothing.
+
+Some lessons from using them on room after room:
+
+- A table without the game's objects is no lower bound. An enemy's hit pushes the player four pixels a
+  step, where walking makes one and a half: some hits are worth their price.
+- The time of arrival decides what the enemies do. So a search has to start from many arrival times at
+  once and must not take two of them for the same (`--apart`), even where the player stands alike.
+- It pays to allow little lost time first and more only if nothing is found. The search then covers all
+  states within that limit, instead of guessing which ones to keep.
+- What a fight costs only a game's own rules can estimate. They come from a file that `layers` is built
+  with (`-DGAME`), and that is not part of this repository.
 
 The first stretches tried are at the start of movie 3232. Replayed from power-on, `ratnes` enters the
 third dungeon at frame 1,455, and the movie at 1,465. In the model the lead is still 9 frames when the

@@ -12,11 +12,14 @@ that the file was made for falls out of step with its input for good. In a "poll
 uses up a record (`--polls`), and in a "vsync" file every frame, whether the game reads or not
 (`--vsync`).
 
-    console_replay.py RATNES ROM FILE.r08 [--polls | --vsync] [--skip N] [--pictures DIR --at 0.25,0.5,1]
+    console_replay.py RATNES ROM FILE.r08 [--polls | --vsync] [--skip N]
+        [--get-first 0|1] [--dot-offset 0..2] [--pictures DIR --at 0.25,0.5,1]
 
 prints one JSON object. Where the first record belongs is not in the file: the people who play such
 files on consoles set it by hand, as a count of blank records before it or of records to leave out.
 `--skip` does both; a game that needs another one than 0 goes wrong within its first menus.
+A console also wakes with its two clocks in one of several phases by chance (docs/nondeterminism.md),
+and a file may play through in some of them only: `--get-first` and `--dot-offset` choose one of six.
 ROM may be a zip with one image in it. No replay file is part of this
 repository.
 """
@@ -102,16 +105,22 @@ class Player:
             raise RuntimeError(f"{command}: {reply}")
 
 
+def start_state(ram: str, alignment: int, get_first: int, dot_offset: int) -> str:
+    """A movie without frames that has the console's state at power-on."""
+    return (_make_rnm_power_on("ntsc", ram, alignment, 0xEE, 0xFF)
+            + f"power-on.get-first {get_first}\npower-on.dot-offset {dot_offset}\n")
+
+
 def play(ratnes: str, rom: str, pads: Sequence[Tuple[int, int]], *, kind: str = "frame",
          pictures: Optional[str] = None, at: Sequence[float] = (), after: int = 0, alignment: int = 0,
-         ram: str = "fill:00", max_frames: int = 2_000_000) -> dict:
+         get_first: int = 0, dot_offset: int = 0, ram: str = "fill:00", max_frames: int = 2_000_000) -> dict:
     """Plays `pads` to the end and `after` frames more. `kind`: what uses up a record, "frame", "polls"
     or "vsync". `at`: the parts of the file, from 0 to 1, after which a picture is taken; one more is
     taken at the end."""
     with tempfile.TemporaryDirectory(prefix="ratnes_r08_") as folder:
         start = os.path.join(folder, "start.rnm")
         with open(start, "w", encoding="ascii") as f:
-            f.write(_make_rnm_power_on("ntsc", ram, alignment, 0xEE, 0xFF))
+            f.write(start_state(ram, alignment, get_first, dot_offset))
         pipe = PipeDriver(ratnes, _extract_rom_to_tmp(rom, folder), start)
         try:
             player = Player(pipe)
@@ -155,6 +164,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--skip", type=int, default=0, help="records to leave out at the start; below 0, blank ones to put before them")
     p.add_argument("--after", type=int, default=600, help="frames to run on with nothing pressed")
     p.add_argument("--alignment", type=int, default=0)
+    p.add_argument("--get-first", type=int, choices=(0, 1), default=0)
+    p.add_argument("--dot-offset", type=int, default=0)
     p.add_argument("--ram", default="fill:00")
     p.add_argument("--pictures", help="folder for pictures, PNG files")
     p.add_argument("--at", default="", help="parts of the file after which to take one")
@@ -163,7 +174,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pads = records(f.read(), a.skip)
     at = [float(x) for x in a.at.split(",") if x]
     print(json.dumps(play(a.ratnes, a.rom, pads, kind=a.kind, pictures=a.pictures, at=at,
-                          after=a.after, alignment=a.alignment, ram=a.ram)))
+                          after=a.after, alignment=a.alignment, get_first=a.get_first,
+                          dot_offset=a.dot_offset, ram=a.ram)))
     return 0
 
 

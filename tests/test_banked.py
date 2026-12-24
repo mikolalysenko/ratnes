@@ -154,6 +154,31 @@ def page_branches():
     return image([b"\x60"], {0xC000: reset, 0xD000: bytes(code)}, nmi=0xD000)
 
 
+def as_nrom(rom):
+    """The same program without a mapper: bank 0 at $8000 and the last at $C000, no cartridge RAM."""
+    rom = bytearray(rom)
+    assert rom[4] == 2
+    rom[6] &= 0x0F
+    return bytes(rom)
+
+
+def patching_game():
+    """The routine in cartridge RAM changes the operand of its own first instruction. And cartridge RAM
+    is switched off for a store and a load, which then reads the open bus: $62."""
+    ram_code = bytes([0xE6, 0x30, 0xEE, 0x01, 0x61, 0xA5, 0x30, 0x60])  # INC $30..; INC $6101; LDA $30; RTS
+    reset = START
+    for i, b in enumerate(ram_code):
+        reset += bytes([0xA9, b, 0x8D, i, 0x61])
+    reset += bytes([0xA9, 0x80, 0x8D, 0x00, 0x20])
+    idle = 0xC000 + len(reset)
+    reset += bytes([0x4C, idle & 0xFF, idle >> 8])
+    nmi = bytes([0xA9, 0x00, 0x8D, 0x00, 0x20, 0x20, 0x00, 0x61])
+    nmi += bytes([0xA9, 0x10, 0x20, 0x00, 0xFF, 0xEE, 0x00, 0x62, 0xAD, 0x00, 0x62, 0x18, 0x65, 0x20, 0x85, 0x20])
+    nmi += bytes([0xA9, 0x00, 0x20, 0x00, 0xFF, 0xEE, 0x00, 0x62, 0xAD, 0x00, 0x62, 0x85, 0x21])
+    nmi += bytes([0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40])
+    return image([b"\x60"], {0xC000: reset, 0xD000: nmi}, nmi=0xD000)
+
+
 def rooms_game():
     """$10 = the player's place 0-5, $11 = the room, $12 = steps left of the change to the next room.
     Right moves one place a step; the sixth place is the next room. Between places 3 and 4 is a gate
@@ -211,6 +236,16 @@ def rooms_steps(ram, gate):
     return steps
 
 
+GAME_FILE = """
+static int even; /* an extra condition for the goal: the counter $42 is even */
+static int game_option(const char *o, char *v) { if (strcmp(o, "--even")) return 0; even = atoi(v); return 1; }
+static int game_goal(const uint8_t *ram) { return !even || !(ram[0x42] & 1); }
+static int game_keep(const uint8_t *ram) { return ram[0x11] < 3; }
+static uint32_t game_rest(const uint8_t *ram, uint32_t rest) { (void)ram; return rest; }
+static void game_show(const uint8_t *ram) { printf(" | place %d", ram[0x10]); }
+"""
+
+
 class Banked(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -262,6 +297,37 @@ class Banked(unittest.TestCase):
                     seen.append((out, f.read()))
             self.assertEqual(seen[0], seen[1], name)
 
+    def test_translated_code_agrees(self):
+        # Programs made into C by translate.py, from the places seen in two steps only, against the interpreter.
+        import random
+        rnd = random.Random(11)
+        pads = self.path("rnd.txt", b"".join(b"%02x %02x\n" % (rnd.randrange(256), rnd.randrange(256)) for _ in range(400)))
+        games = [("banks", bank_game(), 0.99), ("nest", nesting_game(29700), 0.9), ("pages", page_branches(), 0.9), ("patch", patching_game(), 0.0)]
+        games += [("op%d" % seed, every_opcode(seed), 0.9) for seed in range(3)]
+        games += [("nrom", as_nrom(every_opcode(5)), 0.9), ("nrom2", as_nrom(page_branches()), 0.9)]
+        for name, rom, least in games:
+            path = self.path(name + ".nes", rom)
+            cover, first, code = (os.path.join(self.dir.name, name + end) for end in (".cover", ".first", ".inc"))
+            rc, out = self.run_tool(path, "--pads", pads, "--steps", "2", "--cover", cover, "--save", first)
+            self.assertEqual(rc, 0, out)
+            wram = [] if name.startswith("nrom") else ["--wram", first]
+            subprocess.run([sys.executable, os.path.join(ROOT, "tools", "banked", "translate.py"), path, "--cover", cover, "--out", code, *wram],
+                           check=True, stdout=subprocess.DEVNULL)
+            built = os.path.join(self.dir.name, name)
+            subprocess.run(["make", "-s", "-C", os.path.join(ROOT, "tools", "banked"), "OUT=" + built, "CODE=" + code,
+                            "CFLAGS=-O2 -Wall -Wextra -Werror -std=gnu11", built + "/banked"], check=True)
+            seen = []
+            for tool in (self.tool, os.path.join(built, "banked")):
+                state = os.path.join(self.dir.name, "state.bin")
+                r = subprocess.run([tool, "run", path, "--pads", pads, "--steps", "300", "--save", state], capture_output=True, text=True, timeout=120)
+                self.assertEqual(r.returncode, 0, name + r.stdout)
+                share = re.search(r"translated code: (\d+) of these instructions\n", r.stdout)
+                with open(state, "rb") as f:
+                    seen.append((r.stdout.replace(share.group(0), "") if share else r.stdout, f.read()))
+            self.assertEqual(seen[0], seen[1], name)
+            total = int(re.search(r"instructions (\d+), cycles", seen[0][0]).group(1))
+            self.assertGreaterEqual(int(share.group(1)), least * total, name)
+
     def test_branches_across_a_page(self):
         rc, out = self.run_tool(self.path("pages.nes", page_branches()), "--steps", "5", "--peek", "7E")
         self.assertEqual(rc, 0, out)
@@ -301,6 +367,136 @@ class Banked(unittest.TestCase):
             with open(pads) as f:
                 self.assertEqual(len(f.read().split("\n")) - 1, real)
         self.assertGreater(len(waits), 2)                  # the gate cost something, and not always the same
+
+    def rooms(self):
+        """The rooms game's image and a maker of states: values for RAM bytes into a state in play."""
+        rom, start = self.path("rooms.nes", rooms_game()), os.path.join(self.dir.name, "rooms.start")
+        rc, out = self.run_tool(rom, "--steps", "1", "--save", start)
+        self.assertEqual(rc, 0, out)
+        with open(start, "rb") as f:
+            plain = f.read()
+
+        def state(name, **ram):
+            b = bytearray(plain)
+            for at, value in {"x10": 0, "x11": 0, "x12": 0, "x42": 0, **ram}.items():
+                b[int(at[1:], 16)] = value
+            return self.path(name, bytes(b))
+        return rom, state
+
+    def found(self, out):
+        """(start, steps to the goal, frames until control, total) of each result of layers --best."""
+        return [tuple(map(int, m)) for m in re.findall(
+            r"from start (\d+), reached after (\d+) steps, \d+ frames; control again after \d+ steps, (\d+) frames, and with the steps to go from there (\d+)", out)]
+
+    def test_layers_reports_several_goals(self):
+        rom, state = self.rooms()
+        table, pads, end = (os.path.join(self.dir.name, n) for n in ("more.go", "more.pads", "more.st"))
+        start = state("more.start", x42=12)                    # the gate is open when the player gets there: 6 steps
+        common = ["--play", "12=00", "--pads", "00,80", "--key", "10,11"]
+        rc, out = self.other_tool("walk", rom, "--load", start, *common, "--room", "11", "--rooms", "0,1", "--goal", "11=02", "--put", "40=00", "--out", table)
+        self.assertEqual(rc, 0, out)
+        search = ["layers", rom, "--load", start, *common, "--goal", "11=01", "--go", table, "--go-key", "10,11", "--then", "--out", pads, "--save", end]
+        # 6 steps to the next room, 5 until the player has control there, 6 more to the end of that room. The limit is one
+        # frame above that; after the first goal it opens, so that three later arrivals follow.
+        rc, out = self.other_tool(*search, "--best", "4", "--after", "3", "--max", "18")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.found(out), [(1, 6 + n, 11 + n, 17 + n) for n in range(4)])
+        for n in range(4):
+            with open("%s.%d" % (pads, n + 1)) as f:
+                self.assertEqual(len(f.read().split("\n")) - 1, 11 + n)
+            with open("%s.%d" % (end, n + 1), "rb") as f:
+                ram = f.read(2048)
+            self.assertEqual((ram[0x10], ram[0x11], ram[0x12], ram[0x42]), (0, 1, 0, 12 + 11 + n))
+        rc, out = self.other_tool(*search, "--best", "4", "--max", "18")
+        self.assertEqual(self.found(out), [(1, 6, 11, 17), (1, 7, 12, 18)])   # without --after the limit holds
+        rc, out = self.other_tool(*search, "--best", "4", "--vary", "42", "--max", "16")
+        self.assertEqual(rc, 3, out)
+
+    def test_layers_keeps_starts_apart(self):
+        # From the first start the gate is shut on arrival, from the second, a frame later, it is open. By the
+        # key both are at the same places, and the first is ahead.
+        rom, state = self.rooms()
+        search = ["layers", rom, "--load", state("shut.st", x42=4) + "@0", "--load", state("open.st", x42=12) + "@1", "--play", "12=00", "--pads", "00,80",
+                  "--key", "10,11", "--goal", "11=01", "--then", "--best", "2", "--max", "60"]
+        rc, out = self.other_tool(*search)
+        self.assertEqual((rc, self.found(out)[0]), (0, (1, 14, 19, 19)), out)
+        rc, out = self.other_tool(*search, "--apart")
+        self.assertEqual((rc, self.found(out)[0]), (0, (2, 6, 12, 12)), out)
+        rc, out = self.other_tool(*search, "--set", "42=0C")       # changes both starts
+        self.assertEqual((rc, self.found(out)[0]), (0, (1, 6, 11, 11)), out)
+        rc, out = self.other_tool(*search, "--key", "42:08")       # one more byte of the key: only bit 3 counts
+        self.assertEqual((rc, self.found(out)[0]), (0, (2, 6, 12, 12)), out)
+
+    def test_layers_with_a_table_for_other_bytes(self):
+        # The table holds only states without the object $40. The game's states have it: they are lost, or looked up as if they hadn't.
+        rom, state = self.rooms()
+        table, start = os.path.join(self.dir.name, "alt.go"), state("alt.st", x42=12)
+        common = ["--load", start, "--play", "12=00", "--pads", "00,80", "--key", "10,11,40", "--goal", "11=01"]
+        rc, out = self.other_tool("walk", rom, *common, "--room", "11", "--rooms", "0", "--put", "40=00", "--out", table)
+        self.assertEqual(rc, 0, out)
+        search = ["layers", rom, *common, "--go", table, "--go-key", "10,11,40", "--max", "6"]
+        rc, out = self.other_tool(*search, "--go-alt", "40=00")
+        self.assertIn("reached after 6 steps", out)
+        rc, out = self.other_tool(*search, "--lost", "2")
+        self.assertEqual(rc, 3, out)
+        rc, out = self.other_tool(*search, "--lost", "9")
+        self.assertIn("reached after 6 steps", out)
+
+    def test_layers_thins_and_stops(self):
+        rom, state = self.rooms()
+        pads = os.path.join(self.dir.name, "stop.pads")
+        search = ["layers", rom, "--load", state("thin.st", x42=12), "--play", "12=00", "--pads", "80,00", "--key", "10,11", "--goal", "11=02", "--max", "60"]
+        steps = lambda out: int(re.search(r"(\d+) steps run", out).group(1))
+        rc, all_ = self.other_tool(*search)
+        rc, thin = self.other_tool(*search, "--niche", "40", "--per", "1")  # one state a layer: the first of equal rank, who went right
+        want = "reached after %d steps" % rooms_steps({0x10: 0, 0x11: 0, 0x12: 0, 0x42: 12}, 1)
+        self.assertIn(want, thin)
+        self.assertIn(want, all_)
+        self.assertLess(steps(thin), steps(all_))
+        rc, out = self.other_tool(*search, "--stop", "4", "--out", pads)
+        self.assertIn("reached after 4 steps", out)
+        with open(pads) as f:
+            self.assertEqual(f.read(), "80 00\n" * 4)
+
+    def test_layers_with_a_game_file(self):
+        rom, state = self.rooms()
+        tool = os.path.join(self.dir.name, "layers_game")
+        game = self.path("game.inc", GAME_FILE.encode())
+        subprocess.run(["cc", "-O1", "-std=gnu11", "-DGAME=\"%s\"" % game, "-o", tool, "layers.c", "banked.c"], cwd=os.path.join(ROOT, "tools", "banked"), check=True)
+        for count in (12, 13):                                 # 17 steps to room 2, and one more if the counter is odd then
+            search = [tool, rom, "--load", state("game.st", x42=count, x40=0), "--play", "12=00", "--pads", "00,80", "--key", "10,11", "--goal", "11=02",
+                      "--max", "60", "--progress", "3"]
+            for even in (0, 1):
+                out = subprocess.run([*search, "--even", str(even)], capture_output=True, text=True, timeout=120).stdout
+                self.assertIn("reached after %d steps" % (17 + (even and (count + 17) % 2)), out)
+                self.assertIn(" | place ", out)
+
+    def test_walk_with_rooms_that_change(self):
+        # The gate is shut in a base with the counter at 8, and open with 0.
+        rom, state = self.rooms()
+        table, places = os.path.join(self.dir.name, "base.go"), os.path.join(self.dir.name, "base.map")
+        start, shut, open_ = state("w0.st"), state("w1.st", x11=1, x42=8), state("w2.st", x11=1)
+        walk = ["walk", rom, "--load", start, "--play", "12=00", "--pads", "00,80", "--key", "10,11", "--room", "11", "--rooms", "0,1", "--goal", "11=02", "--out", table]
+        rc, out = self.other_tool(*walk, "--base", shut)
+        self.assertEqual(rc, 3, out)
+        rc, out = self.other_tool(*walk, "--base", open_)
+        self.assertIn("from the start: 0 + 17 steps", out)
+        rc, out = self.other_tool(*walk, "--base", shut, "--base", open_ + "@10:FF=03", "--map", places, "--at", "11,10")
+        self.assertIn("from the start: 0 + 17 steps", out)     # open for a player who stands at the gate
+        with open(places, "rb") as f:
+            got = f.read()
+        got = {(got[i + 1], got[i + 2]): int.from_bytes(got[i + 4:i + 8], "little") for i in range(0, len(got), 8)}
+        self.assertEqual(got, {(room, place): rooms_steps({0x10: place, 0x11: room, 0x12: 0, 0x42: 0}, 0) for room in (0, 1) for place in range(6)})
+        for place, want in ((5, 0), (4, 3)):                   # the way out of room 0 is from place 5
+            rc, out = self.other_tool(*walk, "--base", open_, "--must", "00:10=%02X" % place)
+            self.assertEqual(rc, want, out)
+        # From place 3 on nobody comes to the places before it, unless the walk starts there too.
+        size = []
+        walk[3] = state("w3.st", x10=3)
+        for more in ([], ["--from", state("w4.st", x10=1)]):
+            rc, out = self.other_tool(*walk, "--base", open_, *more)
+            size.append(os.path.getsize(table) // 12)
+        self.assertEqual(size, [9, 11])
 
     def test_code_below_2000_stops_the_run(self):
         banks = [bytes([0x4C, 0x00, 0x03])]

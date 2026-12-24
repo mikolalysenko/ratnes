@@ -42,9 +42,16 @@ which builds `//:ratnes`, `//tools/cpucheck`, `//tools/cartcheck`, `//tools/ppuc
 To run it on your working tree without touching your branch:
 
 ```sh
-tools/prove.sh NAME          # pushes to proof/NAME; stops after the proof build (~3–5 min)
-tools/prove.sh --test NAME   # pushes to try/NAME; proofs plus full test suite (~5–10 min)
+tools/prove.sh NAME          # pushes to proof/NAME; stops after the proof build (~4–14 min)
+tools/prove.sh --test NAME   # pushes to try/NAME; proofs plus full test suite (~11 min more)
 ```
+
+The time depends on what you changed. A run of `main` proves everything and publishes each crate's
+results; a run of another branch takes those of every crate whose own files, and those of the crates
+below it, are the same as on `main` ([`tools/proof_cache.py`](../tools/proof_cache.py)). So an edit of
+`crates/lift` leaves only `lift` and the programs to prove, and an edit of `crates/cart` also `ppu`,
+`nes`, `exact` and `lift`. The log's step "Take the proof results that main published" lists what was
+taken. After a change to the pinned tools or to `check.yml` nothing is, until `main` has run with it.
 
 `NAME` is lowercase letters, digits and dashes. The script snapshots tracked and untracked
 (non-ignored) files into a detached commit, rejects binary files, ROM extensions (`.nes`, `.fds`,
@@ -58,9 +65,8 @@ multiple modules fail so early errors are not truncated.
 
 Run `tools/builder.sh dev` first when the shared builder lock is free to catch syntax and type
 errors in seconds; when the lock is busy it has taken 4–7 minutes in practice, while
-`tools/prove.sh` runs independently on GitHub Actions in about 3–5 minutes (batch changes rather
-than running one proof per edit, and never run two `tools/prove.sh` calls for the same `NAME`
-at once).
+`tools/prove.sh` runs independently on GitHub Actions (batch changes rather than running one proof
+per edit, and never run two `tools/prove.sh` calls for the same `NAME` at once).
 
 ### Trying a proof while you write it
 
