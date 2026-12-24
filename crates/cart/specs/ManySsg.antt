@@ -1,0 +1,1152 @@
+-- What the Sunsoft 5B's sound is after many clocks. https://www.nesdev.org/wiki/Sunsoft_5B_audio
+--
+-- With each sixteenth clock five counters go up, and at its period each begins again and does one thing:
+-- three turn a tone's output over, one turns the noise's over, whose shift register moves as it falls,
+-- and one takes the envelope on. No counter looks at another's work, so that each is worked out by itself.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_is, iterate_keeps, iterate_next, iterate_none, iterate_one,
+    iterate_step
+from Rattle.cart.specs.ManyCells use
+    apart, before_due, both, byte_at, byte_put, cells_33, climb, climb_fits, climbed, cond_out, dues, front_size,
+    high, high_word, kept, low, low_word, rem_next, word_after, word_at, word_back, word_put
+from Rattle.cart.specs.ManySound use byte_wait, ssg_clocks, ssg_clocks_is
+from Rattle.cart.specs.Sound use
+    chip_byte, count_up, is_due, set_chip_byte, set_vram_word, ssg_clock, ssg_envelope, ssg_noise, ssg_shift,
+    ssg_tone, vram_word
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_xor, cond, eqb, false, leb, length, ltb, not, refl, true, ◌%◌, ◌*◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from native.Bits use
+    bit_and-le_right, bit_and-two-pow, bit_and-two-pow-sub-one, bit_xor-zero, bit_xor_assoc, bit_xor_cancel_right, bit_xor_comm,
+    test_bit, test_bit-bit_xor
+from native.List use drop, get_or, set, take
+from std.Bool use beq
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- The specification's functions on `front ++ t`: the chip's own bytes are `t`
+-- ============================================================================
+
+-- A counter whose number is `w`, one time more.
+abbrev up : (period w : ℕ) → ℕ
+up period w = cond (leb period (w + 1)) 0 (w + 1)
+
+abbrev upped : (t : List ℕ) (k period w : ℕ) → List ℕ
+upped t k period w = set (set t k (low (up period w))) (k + 1) (high (up period w))
+
+count_at : (front t : List ℕ) (k period w : ℕ) → length front ≡ 4096
+    → get_or t (k + 1) 0 * 256 + get_or t k 0 ≡ w
+    → (is_due (front ++ t) (4096 + k) period ≡ leb period (w + 1))
+        × (count_up (front ++ t) (4096 + k) period ≡ front ++ upped t k period w)
+count_at front t k period w size is =
+    let read : vram_word (front ++ t) (4096 + k) ≡ w = word_at front t k size ∙ is in
+    ( (λ i. leb period (read i + 1))
+    , (λ i. set_vram_word (front ++ t) (4096 + k) (cond (leb period (read i + 1)) 0 (read i + 1)))
+        ∙ word_put front t k (up period w) size
+    )
+
+-- A tone, with its period and its counter's place worked out.
+abbrev tone_with : (v : List ℕ) (at period mask : ℕ) → List ℕ
+tone_with v at period mask =
+    let counted = count_up v at period in
+    cond (is_due v at period) (set_chip_byte counted 28 (bit_xor (chip_byte counted 28) mask)) counted
+
+tone_at : (front t : List ℕ) (k period mask w : ℕ) → length front ≡ 4096
+    → get_or t (k + 1) 0 * 256 + get_or t k 0 ≡ w
+    → tone_with (front ++ t) (4096 + k) period mask
+        ≡ cond (leb period (w + 1))
+            (front ++ set (upped t k period w) 28 (bit_xor (get_or (upped t k period w) 28 0) mask))
+            (front ++ upped t k period w)
+tone_at front t k period mask w size is =
+    let u : List ℕ = upped t k period w in
+    let now : (is_due (front ++ t) (4096 + k) period ≡ leb period (w + 1))
+            × (count_up (front ++ t) (4096 + k) period ≡ front ++ u) = count_at front t k period w size is in
+    let over : set_chip_byte (front ++ u) 28 (bit_xor (chip_byte (front ++ u) 28) mask)
+            ≡ front ++ set u 28 (bit_xor (get_or u 28 0) mask) =
+        ap (λ b. set_chip_byte (front ++ u) 28 (bit_xor b mask)) (byte_at front u 28 size)
+        ∙ byte_put front u 28 (bit_xor (get_or u 28 0) mask) size in
+    (λ i. cond (now.0 i) (set_chip_byte (now.1 i) 28 (bit_xor (chip_byte (now.1 i) 28) mask)) (now.1 i))
+    ∙ ap (λ x. cond (leb period (w + 1)) x (front ++ u)) over
+
+-- The shift register's three bytes.
+abbrev Three : Type 0
+Three = ℕ × (ℕ × ℕ)
+
+abbrev pub shifted : ℕ × (ℕ × ℕ) → ℕ × (ℕ × ℕ)
+shifted s =
+    let next = cond (eqb (bit_and s.1.1 1) (bit_and (s.1.0 / 32) 1)) 1 0 in
+    (bit_and s.0 127 * 2 + next, (bit_and s.1.0 127 * 2 + s.0 / 128, s.1.0 / 128))
+
+shift_at : (front u : List ℕ) → length front ≡ 4096
+    → ssg_shift (front ++ u)
+        ≡ front ++ set (set (set u 29 (shifted (get_or u 29 0, (get_or u 30 0, get_or u 31 0))).0)
+            30 (shifted (get_or u 29 0, (get_or u 30 0, get_or u 31 0))).1.0)
+            31 (shifted (get_or u 29 0, (get_or u 30 0, get_or u 31 0))).1.1
+shift_at front u size =
+    let v : List ℕ = front ++ u in
+    let s : Three = shifted (get_or u 29 0, (get_or u 30 0, get_or u 31 0)) in
+    let write : Three → List ℕ = λ x. set_chip_byte (set_chip_byte (set_chip_byte v 29 x.0) 30 x.1.0) 31 x.1.1 in
+    let read : write (shifted (chip_byte v 29, (chip_byte v 30, chip_byte v 31))) ≡ write s =
+        λ i. write (shifted (byte_at front u 29 size i, (byte_at front u 30 size i, byte_at front u 31 size i))) in
+    read
+    ∙ ap (λ w. set_chip_byte (set_chip_byte w 30 s.1.0) 31 s.1.1) (byte_put front u 29 s.0 size)
+    ∙ ap (λ w. set_chip_byte w 31 s.1.1) (byte_put front (set u 29 s.0) 30 s.1.0 size)
+    ∙ byte_put front (set (set u 29 s.0) 30 s.1.0) 31 s.1.1 size
+
+-- ============================================================================
+-- The numbers
+-- ============================================================================
+
+-- Registers `r`, the clocks by sixteen, five counters, the outputs, the shift register, the envelope's place.
+abbrev cells : (r : ℕ → ℕ) (at w0 w1 w2 w3 w4 o : ℕ) (s : Three) (e : ℕ) (rest : List ℕ) → List ℕ
+cells r at w0 w1 w2 w3 w4 o s e rest =
+    r 0 ∷ r 1 ∷ r 2 ∷ r 3 ∷ r 4 ∷ r 5 ∷ r 6 ∷ r 7 ∷ r 8 ∷ r 9 ∷ r 10 ∷ r 11 ∷ r 12 ∷ r 13 ∷ r 14 ∷ r 15 ∷ r 16
+    ∷ at ∷ low w0 ∷ high w0 ∷ low w1 ∷ high w1 ∷ low w2 ∷ high w2 ∷ low w3 ∷ high w3 ∷ low w4 ∷ high w4
+    ∷ o ∷ s.0 ∷ s.1.0 ∷ s.1.1 ∷ e ∷ rest
+
+abbrev tone_period : (r : ℕ → ℕ) (channel : ℕ) → ℕ
+tone_period r channel = bit_and (r (channel * 2 + 1) * 256 + r (channel * 2)) 4095
+
+abbrev noise_period : (r : ℕ → ℕ) → ℕ
+noise_period r = bit_and (r 6) 31
+
+abbrev envelope_period : (r : ℕ → ℕ) → ℕ
+envelope_period r = r 12 * 256 + r 11
+
+tone_0 : (front : List ℕ) (r : ℕ → ℕ) (at w0 w1 w2 w3 w4 o : ℕ) (s : Three) (e : ℕ) (rest : List ℕ)
+    → length front ≡ 4096 → w0 < 65536
+    → ssg_tone (front ++ cells r at w0 w1 w2 w3 w4 o s e rest) 0 1
+        ≡ front ++ cells r at (up (tone_period r 0) w0) w1 w2 w3 w4
+            (cond (leb (tone_period r 0) (w0 + 1)) (bit_xor o 1) o) s e rest
+tone_0 front r at w0 w1 w2 w3 w4 o s e rest size small =
+    let t : List ℕ = cells r at w0 w1 w2 w3 w4 o s e rest in
+    ap (λ p. tone_with (front ++ t) 4114 (bit_and p 4095) 1) (word_at front t 0 size)
+    ∙ tone_at front t 18 (tone_period r 0) 1 w0 size (word_back w0 small)
+    ∙ cond_out front (λ x. cells r at (up (tone_period r 0) w0) w1 w2 w3 w4 x s e rest)
+        (leb (tone_period r 0) (w0 + 1)) (bit_xor o 1) o
+
+tone_1 : (front : List ℕ) (r : ℕ → ℕ) (at w0 w1 w2 w3 w4 o : ℕ) (s : Three) (e : ℕ) (rest : List ℕ)
+    → length front ≡ 4096 → w1 < 65536
+    → ssg_tone (front ++ cells r at w0 w1 w2 w3 w4 o s e rest) 1 2
+        ≡ front ++ cells r at w0 (up (tone_period r 1) w1) w2 w3 w4
+            (cond (leb (tone_period r 1) (w1 + 1)) (bit_xor o 2) o) s e rest
+tone_1 front r at w0 w1 w2 w3 w4 o s e rest size small =
+    let t : List ℕ = cells r at w0 w1 w2 w3 w4 o s e rest in
+    ap (λ p. tone_with (front ++ t) 4116 (bit_and p 4095) 2) (word_at front t 2 size)
+    ∙ tone_at front t 20 (tone_period r 1) 2 w1 size (word_back w1 small)
+    ∙ cond_out front (λ x. cells r at w0 (up (tone_period r 1) w1) w2 w3 w4 x s e rest)
+        (leb (tone_period r 1) (w1 + 1)) (bit_xor o 2) o
+
+tone_2 : (front : List ℕ) (r : ℕ → ℕ) (at w0 w1 w2 w3 w4 o : ℕ) (s : Three) (e : ℕ) (rest : List ℕ)
+    → length front ≡ 4096 → w2 < 65536
+    → ssg_tone (front ++ cells r at w0 w1 w2 w3 w4 o s e rest) 2 4
+        ≡ front ++ cells r at w0 w1 (up (tone_period r 2) w2) w3 w4
+            (cond (leb (tone_period r 2) (w2 + 1)) (bit_xor o 4) o) s e rest
+tone_2 front r at w0 w1 w2 w3 w4 o s e rest size small =
+    let t : List ℕ = cells r at w0 w1 w2 w3 w4 o s e rest in
+    ap (λ p. tone_with (front ++ t) 4118 (bit_and p 4095) 4) (word_at front t 4 size)
+    ∙ tone_at front t 22 (tone_period r 2) 4 w2 size (word_back w2 small)
+    ∙ cond_out front (λ x. cells r at w0 w1 (up (tone_period r 2) w2) w3 w4 x s e rest)
+        (leb (tone_period r 2) (w2 + 1)) (bit_xor o 4) o
+
+-- `A` keeps the outputs and the shift register.
+noise_cases : (front : List ℕ) (A : ℕ → Three → List ℕ) (due falls : Bool) (o p : ℕ) (s z : Three)
+    → cond due (cond falls (front ++ A p z) (front ++ A p s)) (front ++ A o s)
+        ≡ front ++ A (cond due p o) (cond due (cond falls z s) s)
+noise_cases front A true true o p s z = refl
+noise_cases front A true false o p s z = refl
+noise_cases front A false falls o p s z = refl
+
+noise_at : (front : List ℕ) (r : ℕ → ℕ) (at w0 w1 w2 w3 w4 o : ℕ) (s : Three) (e : ℕ) (rest : List ℕ)
+    → length front ≡ 4096 → w3 < 65536
+    → ssg_noise (front ++ cells r at w0 w1 w2 w3 w4 o s e rest)
+        ≡ front ++ cells r at w0 w1 w2 (up (noise_period r) w3) w4
+            (cond (leb (noise_period r) (w3 + 1)) (bit_xor o 8) o)
+            (cond (leb (noise_period r) (w3 + 1)) (cond (not (eqb (bit_and o 8) 0)) (shifted s) s) s) e rest
+noise_at front r at w0 w1 w2 w3 w4 o s e rest size small =
+    let t : List ℕ = cells r at w0 w1 w2 w3 w4 o s e rest in
+    let P : ℕ = noise_period r in
+    let u : List ℕ = cells r at w0 w1 w2 (up P w3) w4 o s e rest in
+    let z : List ℕ = cells r at w0 w1 w2 (up P w3) w4 (bit_xor o 8) s e rest in
+    let after : (due : Bool) (v : List ℕ) → List ℕ = λ due v.
+        cond due
+            (cond (not (eqb (bit_and (chip_byte v 28) 8) 0))
+                (ssg_shift (set_chip_byte v 28 (bit_xor (chip_byte v 28) 8)))
+                (set_chip_byte v 28 (bit_xor (chip_byte v 28) 8)))
+            v in
+    let now : (is_due (front ++ t) 4120 P ≡ leb P (w3 + 1)) × (count_up (front ++ t) 4120 P ≡ front ++ u) =
+        count_at front t 24 P w3 size (word_back w3 small) in
+    let turned_over : set_chip_byte (front ++ u) 28 (bit_xor (chip_byte (front ++ u) 28) 8) ≡ front ++ z =
+        ap (λ b. set_chip_byte (front ++ u) 28 (bit_xor b 8)) (byte_at front u 28 size)
+        ∙ byte_put front u 28 (bit_xor o 8) size in
+    (λ i. after (is_due (front ++ t) 4120 (bit_and (byte_at front t 6 size i) 31))
+        (count_up (front ++ t) 4120 (bit_and (byte_at front t 6 size i) 31)))
+    ∙ (λ i. after (now.0 i) (now.1 i))
+    ∙ (λ i. cond (leb P (w3 + 1))
+        (cond (not (eqb (bit_and (byte_at front u 28 size i) 8) 0)) (ssg_shift (turned_over i)) (turned_over i))
+        (front ++ u))
+    ∙ ap (λ x. cond (leb P (w3 + 1)) (cond (not (eqb (bit_and o 8) 0)) x (front ++ z)) (front ++ u))
+        (shift_at front z size)
+    ∙ noise_cases front (λ x y. cells r at w0 w1 w2 (up P w3) w4 x y e rest)
+        (leb P (w3 + 1)) (not (eqb (bit_and o 8) 0)) o (bit_xor o 8) s (shifted s)
+
+-- One step of the envelope, whose shape is register 13.
+abbrev place_turn : (shape place : ℕ) → ℕ
+place_turn shape place =
+    cond (eqb (bit_and place 63) 63) (cond (eqb (bit_and shape 9) 8) 0 32) (bit_and place 63 + 1)
+
+envelope_at : (front : List ℕ) (r : ℕ → ℕ) (at w0 w1 w2 w3 w4 o : ℕ) (s : Three) (e : ℕ) (rest : List ℕ)
+    → length front ≡ 4096 → w4 < 65536
+    → ssg_envelope (front ++ cells r at w0 w1 w2 w3 w4 o s e rest)
+        ≡ front ++ cells r at w0 w1 w2 w3 (up (envelope_period r) w4) o s
+            (cond (leb (envelope_period r) (w4 + 1)) (place_turn (r 13) e) e) rest
+envelope_at front r at w0 w1 w2 w3 w4 o s e rest size small =
+    let t : List ℕ = cells r at w0 w1 w2 w3 w4 o s e rest in
+    let P : ℕ = envelope_period r in
+    let u : List ℕ = cells r at w0 w1 w2 w3 (up P w4) o s e rest in
+    let after : (due : Bool) (v : List ℕ) → List ℕ = λ due v.
+        cond due (set_chip_byte v 32 (place_turn (chip_byte v 13) (chip_byte v 32))) v in
+    let now : (is_due (front ++ t) 4122 P ≡ leb P (w4 + 1)) × (count_up (front ++ t) 4122 P ≡ front ++ u) =
+        count_at front t 26 P w4 size (word_back w4 small) in
+    let moved : set_chip_byte (front ++ u) 32 (place_turn (chip_byte (front ++ u) 13) (chip_byte (front ++ u) 32))
+            ≡ front ++ set u 32 (place_turn (r 13) e) =
+        (λ i. set_chip_byte (front ++ u) 32 (place_turn (byte_at front u 13 size i) (byte_at front u 32 size i)))
+        ∙ byte_put front u 32 (place_turn (r 13) e) size in
+    (λ i. after (is_due (front ++ t) 4122 (word_at front t 11 size i)) (count_up (front ++ t) 4122 (word_at front t 11 size i)))
+    ∙ (λ i. after (now.0 i) (now.1 i))
+    ∙ ap (λ x. cond (leb P (w4 + 1)) x (front ++ u)) moved
+    ∙ cond_out front (λ x. cells r at w0 w1 w2 w3 (up P w4) o s x rest) (leb P (w4 + 1)) (place_turn (r 13) e) e
+
+-- ============================================================================
+-- The outputs, each turned over or not
+-- ============================================================================
+
+abbrev mark : (k : ℕ) → Bool → ℕ
+mark k b = cond b k 0
+
+abbrev outputs : (o : ℕ) (b0 b1 b2 b3 : Bool) → ℕ
+outputs o b0 b1 b2 b3 = bit_xor (bit_xor (bit_xor (bit_xor o (mark 1 b0)) (mark 2 b1)) (mark 4 b2)) (mark 8 b3)
+
+swap : (a b c : ℕ) → bit_xor (bit_xor a b) c ≡ bit_xor (bit_xor a c) b
+swap a b c = bit_xor_assoc a b c ∙ ap (bit_xor a) (bit_xor_comm b c) ∙ sym (bit_xor_assoc a c b)
+
+flip : (a k : ℕ) (b : Bool) → bit_xor (bit_xor a (mark k b)) k ≡ bit_xor a (mark k (not b))
+flip a k true = bit_xor_cancel_right a k ∙ sym (bit_xor-zero a)
+flip a k false = ap (λ x. bit_xor x k) (bit_xor-zero a)
+
+flip_0 : (o : ℕ) (b0 b1 b2 b3 : Bool) → bit_xor (outputs o b0 b1 b2 b3) 1 ≡ outputs o (not b0) b1 b2 b3
+flip_0 o b0 b1 b2 b3 =
+    swap (bit_xor (bit_xor (bit_xor o (mark 1 b0)) (mark 2 b1)) (mark 4 b2)) (mark 8 b3) 1
+    ∙ ap (λ x. bit_xor x (mark 8 b3)) (swap (bit_xor (bit_xor o (mark 1 b0)) (mark 2 b1)) (mark 4 b2) 1)
+    ∙ ap (λ x. bit_xor (bit_xor x (mark 4 b2)) (mark 8 b3)) (swap (bit_xor o (mark 1 b0)) (mark 2 b1) 1)
+    ∙ ap (λ x. bit_xor (bit_xor (bit_xor x (mark 2 b1)) (mark 4 b2)) (mark 8 b3)) (flip o 1 b0)
+
+flip_1 : (o : ℕ) (b0 b1 b2 b3 : Bool) → bit_xor (outputs o b0 b1 b2 b3) 2 ≡ outputs o b0 (not b1) b2 b3
+flip_1 o b0 b1 b2 b3 =
+    swap (bit_xor (bit_xor (bit_xor o (mark 1 b0)) (mark 2 b1)) (mark 4 b2)) (mark 8 b3) 2
+    ∙ ap (λ x. bit_xor x (mark 8 b3)) (swap (bit_xor (bit_xor o (mark 1 b0)) (mark 2 b1)) (mark 4 b2) 2)
+    ∙ ap (λ x. bit_xor (bit_xor x (mark 4 b2)) (mark 8 b3)) (flip (bit_xor o (mark 1 b0)) 2 b1)
+
+flip_2 : (o : ℕ) (b0 b1 b2 b3 : Bool) → bit_xor (outputs o b0 b1 b2 b3) 4 ≡ outputs o b0 b1 (not b2) b3
+flip_2 o b0 b1 b2 b3 =
+    swap (bit_xor (bit_xor (bit_xor o (mark 1 b0)) (mark 2 b1)) (mark 4 b2)) (mark 8 b3) 4
+    ∙ ap (λ x. bit_xor x (mark 8 b3)) (flip (bit_xor (bit_xor o (mark 1 b0)) (mark 2 b1)) 4 b2)
+
+flip_3 : (o : ℕ) (b0 b1 b2 b3 : Bool) → bit_xor (outputs o b0 b1 b2 b3) 8 ≡ outputs o b0 b1 b2 (not b3)
+flip_3 o b0 b1 b2 b3 = flip (bit_xor (bit_xor (bit_xor o (mark 1 b0)) (mark 2 b1)) (mark 4 b2)) 8 b3
+
+-- Turned over if `z`.
+cond_flip : (F : Bool → ℕ) (k : ℕ) (b z : Bool) → bit_xor (F b) k ≡ F (not b)
+    → cond z (bit_xor (F b) k) (F b) ≡ F (cond z (not b) b)
+cond_flip F k b true same = same
+cond_flip F k b false same = refl
+
+-- The noise's output is bit 3, which no tone touches.
+mark_0 : (b : Bool) → test_bit (mark 1 b) 3 ≡ false
+unfolding test_bit
+mark_0 true = refl
+mark_0 false = refl
+
+mark_1 : (b : Bool) → test_bit (mark 2 b) 3 ≡ false
+unfolding test_bit
+mark_1 true = refl
+mark_1 false = refl
+
+mark_2 : (b : Bool) → test_bit (mark 4 b) 3 ≡ false
+unfolding test_bit
+mark_2 true = refl
+mark_2 false = refl
+
+mark_3 : (b : Bool) → test_bit (mark 8 b) 3 ≡ b
+unfolding test_bit
+mark_3 true = refl
+mark_3 false = refl
+
+kept_bit : (a m : ℕ) → test_bit m 3 ≡ false → test_bit (bit_xor a m) 3 ≡ test_bit a 3
+kept_bit a m off = test_bit-bit_xor a m 3 ∙ ap (λ x. not (beq (test_bit a 3) x)) off ∙ plain (test_bit a 3)
+  where
+    plain : (t : Bool) → not (beq t false) ≡ t
+    plain true = refl
+    plain false = refl
+
+-- The noise is high, if it began as `f` and has been turned over or not.
+abbrev high_now : (f b : Bool) → Bool
+high_now f b = cond b (not f) f
+
+noise_bit : (o : ℕ) (b0 b1 b2 b3 : Bool)
+    → test_bit (outputs o b0 b1 b2 b3) 3 ≡ high_now (test_bit o 3) b3
+noise_bit o b0 b1 b2 b3 =
+    let x : ℕ = bit_xor (bit_xor (bit_xor o (mark 1 b0)) (mark 2 b1)) (mark 4 b2) in
+    let same : test_bit x 3 ≡ test_bit o 3 =
+        kept_bit (bit_xor (bit_xor o (mark 1 b0)) (mark 2 b1)) (mark 4 b2) (mark_2 b2)
+        ∙ kept_bit (bit_xor o (mark 1 b0)) (mark 2 b1) (mark_1 b1)
+        ∙ kept_bit o (mark 1 b0) (mark_0 b0) in
+    test_bit-bit_xor x (mark 8 b3) 3
+    ∙ (λ i. not (beq (same i) (mark_3 b3 i)))
+    ∙ by_case (test_bit o 3) b3
+  where
+    by_case : (t b : Bool) → not (beq t b) ≡ high_now t b
+    by_case true true = refl
+    by_case true false = refl
+    by_case false true = refl
+    by_case false false = refl
+
+set_bit : (x : ℕ) → not (eqb (bit_and x 8) 0) ≡ test_bit x 3
+set_bit x = ap (λ y. not (eqb y 0)) (bit_and-two-pow 3 x) ∙ by_case (test_bit x 3)
+  where
+    by_case : (t : Bool) → not (eqb (cond t 8 0) 0) ≡ t
+    by_case true = refl
+    by_case false = refl
+
+-- ============================================================================
+-- The clock
+-- ============================================================================
+
+-- Three tones, each with its counter and whether its output is turned over; the noise, with its shift
+-- register too; the envelope.
+abbrev Tone : Type 0
+Tone = ℕ × Bool
+
+abbrev Noise : Type 0
+Noise = ℕ × (Bool × Three)
+
+abbrev Chip : Type 0
+Chip = Tone × (Tone × (Tone × (Noise × (ℕ × ℕ))))
+
+abbrev put_chip : (front : List ℕ) (r : ℕ → ℕ) (o : ℕ) (rest : List ℕ) (at : ℕ) → Chip → List ℕ
+put_chip front r o rest at s =
+    front ++ cells r at s.0.0 s.1.0.0 s.1.1.0.0 s.1.1.1.0.0 s.1.1.1.1.0
+        (outputs o s.0.1 s.1.0.1 s.1.1.0.1 s.1.1.1.0.1.0) s.1.1.1.0.1.1 s.1.1.1.1.1 rest
+
+-- `f` is whether the noise was high at first.
+abbrev noise_turn : (f : Bool) → Bool × Three → Bool × Three
+noise_turn f x = (not x.0, cond (high_now f x.0) (shifted x.1) x.1)
+
+abbrev step_chip : (r : ℕ → ℕ) (o : ℕ) → Chip → Chip
+step_chip r o =
+    apart (climb (tone_period r 0) not)
+        (apart (climb (tone_period r 1) not)
+            (apart (climb (tone_period r 2) not)
+                (apart (climb (noise_period r) (noise_turn (test_bit o 3)))
+                    (climb (envelope_period r) (place_turn (r 13))))))
+
+abbrev Fits : Chip → Type 0
+Fits s =
+    (s.0.0 < 65536) × (s.1.0.0 < 65536) × (s.1.1.0.0 < 65536) × (s.1.1.1.0.0 < 65536) × (s.1.1.1.1.0 < 65536)
+
+noise_pair : (due b h : Bool) (z : Three)
+    → ◌≡◌ {A = Bool × Three}
+        (cond due (not b) b, cond due (cond h (shifted z) z) z) (cond due (not b, cond h (shifted z) z) (b, z))
+noise_pair true b h z = refl
+noise_pair false b h z = refl
+
+-- One sixteenth clock.
+five_chip : (front : List ℕ) (r : ℕ → ℕ) (o : ℕ) (rest : List ℕ) (at : ℕ)
+    → length front ≡ 4096
+    → (s : Chip) → Fits s
+    → ssg_envelope (ssg_noise (ssg_tone (ssg_tone (ssg_tone (put_chip front r o rest at s) 0 1) 1 2) 2 4))
+        ≡ put_chip front r o rest at (step_chip r o s)
+five_chip front r o rest at size s fits =
+    let w0 : ℕ = s.0.0 in
+    let b0 : Bool = s.0.1 in
+    let w1 : ℕ = s.1.0.0 in
+    let b1 : Bool = s.1.0.1 in
+    let w2 : ℕ = s.1.1.0.0 in
+    let b2 : Bool = s.1.1.0.1 in
+    let w3 : ℕ = s.1.1.1.0.0 in
+    let b3 : Bool = s.1.1.1.0.1.0 in
+    let z : Three = s.1.1.1.0.1.1 in
+    let w4 : ℕ = s.1.1.1.1.0 in
+    let e : ℕ = s.1.1.1.1.1 in
+    let d0 : Bool = leb (tone_period r 0) (w0 + 1) in
+    let d1 : Bool = leb (tone_period r 1) (w1 + 1) in
+    let d2 : Bool = leb (tone_period r 2) (w2 + 1) in
+    let d3 : Bool = leb (noise_period r) (w3 + 1) in
+    let v0 : ℕ = up (tone_period r 0) w0 in
+    let v1 : ℕ = up (tone_period r 1) w1 in
+    let v2 : ℕ = up (tone_period r 2) w2 in
+    let v3 : ℕ = up (noise_period r) w3 in
+    let v4 : ℕ = up (envelope_period r) w4 in
+    let e1 : ℕ = cond (leb (envelope_period r) (w4 + 1)) (place_turn (r 13) e) e in
+    let c0 : Bool = cond d0 (not b0) b0 in
+    let c1 : Bool = cond d1 (not b1) b1 in
+    let c2 : Bool = cond d2 (not b2) b2 in
+    let c3 : Bool = cond d3 (not b3) b3 in
+    let o3 : ℕ = outputs o c0 c1 c2 b3 in
+    let y : Three = cond d3 (cond (high_now (test_bit o 3) b3) (shifted z) z) z in
+    let first : ssg_tone (put_chip front r o rest at s) 0 1
+            ≡ front ++ cells r at v0 w1 w2 w3 w4 (outputs o c0 b1 b2 b3) z e rest =
+        tone_0 front r at w0 w1 w2 w3 w4 (outputs o b0 b1 b2 b3) z e rest size fits.0
+        ∙ ap (λ x. front ++ cells r at v0 w1 w2 w3 w4 x z e rest)
+            (cond_flip (λ b. outputs o b b1 b2 b3) 1 b0 d0 (flip_0 o b0 b1 b2 b3)) in
+    let second : ssg_tone (front ++ cells r at v0 w1 w2 w3 w4 (outputs o c0 b1 b2 b3) z e rest) 1 2
+            ≡ front ++ cells r at v0 v1 w2 w3 w4 (outputs o c0 c1 b2 b3) z e rest =
+        tone_1 front r at v0 w1 w2 w3 w4 (outputs o c0 b1 b2 b3) z e rest size fits.1
+        ∙ ap (λ x. front ++ cells r at v0 v1 w2 w3 w4 x z e rest)
+            (cond_flip (λ b. outputs o c0 b b2 b3) 2 b1 d1 (flip_1 o c0 b1 b2 b3)) in
+    let third : ssg_tone (front ++ cells r at v0 v1 w2 w3 w4 (outputs o c0 c1 b2 b3) z e rest) 2 4
+            ≡ front ++ cells r at v0 v1 v2 w3 w4 o3 z e rest =
+        tone_2 front r at v0 v1 w2 w3 w4 (outputs o c0 c1 b2 b3) z e rest size fits.2
+        ∙ ap (λ x. front ++ cells r at v0 v1 v2 w3 w4 x z e rest)
+            (cond_flip (λ b. outputs o c0 c1 b b3) 4 b2 d2 (flip_2 o c0 c1 b2 b3)) in
+    let falls : not (eqb (bit_and o3 8) 0) ≡ high_now (test_bit o 3) b3 = set_bit o3 ∙ noise_bit o c0 c1 c2 b3 in
+    let fourth : ssg_noise (front ++ cells r at v0 v1 v2 w3 w4 o3 z e rest)
+            ≡ front ++ cells r at v0 v1 v2 v3 w4 (outputs o c0 c1 c2 c3) y e rest =
+        noise_at front r at v0 v1 v2 w3 w4 o3 z e rest size fits.3
+        ∙ (λ i. front ++ cells r at v0 v1 v2 v3 w4
+            (cond_flip (λ b. outputs o c0 c1 c2 b) 8 b3 d3 (flip_3 o c0 c1 c2 b3) i)
+            (cond d3 (cond (falls i) (shifted z) z) z) e rest) in
+    ap (λ u. ssg_envelope (ssg_noise (ssg_tone (ssg_tone u 1 2) 2 4))) first
+    ∙ ap (λ u. ssg_envelope (ssg_noise (ssg_tone u 2 4))) second
+    ∙ ap (λ u. ssg_envelope (ssg_noise u)) third
+    ∙ ap ssg_envelope fourth
+    ∙ envelope_at front r at v0 v1 v2 v3 w4 (outputs o c0 c1 c2 c3) y e rest size fits.4
+    ∙ ap (λ (x : Bool × Three). front ++ cells r at v0 v1 v2 v3 v4 (outputs o c0 c1 c2 x.0) x.1 e1 rest)
+        (noise_pair d3 b3 (high_now (test_bit o 3) b3) z)
+
+-- The CPU's clocks by sixteen, and the rest.
+abbrev put_all : (front : List ℕ) (r : ℕ → ℕ) (o : ℕ) (rest : List ℕ) → ℕ × Chip → List ℕ
+put_all front r o rest x = put_chip front r o rest x.0 x.1
+
+clock_chip : (front : List ℕ) (r : ℕ → ℕ) (o : ℕ) (rest : List ℕ)
+    → length front ≡ 4096
+    → (x : ℕ × Chip) → Fits x.1
+    → ssg_clock (put_all front r o rest x) ≡ put_all front r o rest (climb 16 (step_chip r o) x)
+clock_chip front r o rest size x fits =
+    let at : ℕ = x.0 in
+    let s : Chip = x.1 in
+    let v : List ℕ = put_chip front r o rest at s in
+    let t : List ℕ =
+        cells r at s.0.0 s.1.0.0 s.1.1.0.0 s.1.1.1.0.0 s.1.1.1.1.0
+            (outputs o s.0.1 s.1.0.1 s.1.1.0.1 s.1.1.1.0.1.0) s.1.1.1.0.1.1 s.1.1.1.1.1 rest in
+    let begun : ssg_envelope (ssg_noise (ssg_tone (ssg_tone (ssg_tone (set_chip_byte v 17 0) 0 1) 1 2) 2 4))
+            ≡ put_chip front r o rest 0 (step_chip r o s) =
+        ap (λ u. ssg_envelope (ssg_noise (ssg_tone (ssg_tone (ssg_tone u 0 1) 1 2) 2 4))) (byte_put front t 17 0 size)
+        ∙ five_chip front r o rest 0 size s fits in
+    (λ i. cond (ltb (byte_at front t 17 size i) 15) (set_chip_byte v 17 (byte_at front t 17 size i + 1))
+        (ssg_envelope (ssg_noise (ssg_tone (ssg_tone (ssg_tone (set_chip_byte v 17 0) 0 1) 1 2) 2 4))))
+    ∙ (λ i. cond (ltb at 15) (byte_put front t 17 (at + 1) size i) (begun i))
+    ∙ elim (either (leb 16 (at + 1))) [
+        inl due ↦
+            let no : ltb at 15 ≡ false = grind only (due) in
+            if_false (put_chip front r o rest (at + 1) s) (put_chip front r o rest 0 (step_chip r o s)) no
+            ∙ (λ i. put_chip front r o rest (sym (if_true 0 (at + 1) due) i) (sym (if_true (step_chip r o s) s due) i))
+        | inr early ↦
+            let goes : ltb at 15 ≡ true = grind only (early) in
+            if_true (put_chip front r o rest (at + 1) s) (put_chip front r o rest 0 (step_chip r o s)) goes
+            ∙ (λ i. put_chip front r o rest (sym (if_false 0 (at + 1) early) i) (sym (if_false (step_chip r o s) s early) i))
+    ]
+
+-- ============================================================================
+-- Many steps of each
+-- ============================================================================
+
+masked_1 : (x : ℕ) → bit_and x 1 ≡ x % 2
+masked_1 x = bit_and-two-pow-sub-one 1 x
+
+even_next : (d : ℕ) → eqb (bit_and (suc d) 1) 0 ≡ not (eqb (bit_and d 1) 0)
+even_next d =
+    let now : bit_and d 1 ≡ d % 2 = masked_1 d in
+    let next : bit_and (suc d) 1 ≡ suc d % 2 = masked_1 (suc d) in
+    let small : bit_and d 1 < 2 = omega only (now) in
+    let sum : bit_and (suc d) 1 ≡ 1 - bit_and d 1 = omega only (now, next) in
+    grind_qf only (small, sum)
+
+-- `not`, so many times.
+nots : (d : ℕ) (b : Bool) → iterate not d b ≡ cond (eqb (bit_and d 1) 0) b (not b)
+nots d b =
+    sym (iterate_is not (λ k. cond (eqb (bit_and k 1) 0) b (not b)) b refl
+        (λ k. ap (λ z. cond z b (not b)) (even_next k) ∙ turn (eqb (bit_and k 1) 0) b) d)
+  where
+    turn : (z c : Bool) → cond (not z) c (not c) ≡ not (cond z c (not c))
+    turn true true = refl
+    turn true false = refl
+    turn false true = refl
+    turn false false = refl
+
+-- The shift register moves at each fall: at each other time, beginning with the first if the noise was high.
+fall_next : (f : Bool) (d : ℕ)
+    → (suc d + cond f 1 0) / 2
+        ≡ (d + cond f 1 0) / 2 + cond (high_now f (cond (eqb (bit_and d 1) 0) false true)) 1 0
+fall_next f d =
+    let now : bit_and d 1 ≡ d % 2 = masked_1 d in
+    elim (either (eqb (bit_and d 1) 0)) [
+        inl even ↦
+            let none : d % 2 ≡ 0 = grind only (even, now) in
+            by_even f none ∙ sym (ap (λ z. (d + cond f 1 0) / 2 + cond (high_now f (cond z false true)) 1 0) even)
+        | inr odd ↦
+            let some : d % 2 ≡ 1 =
+                let small : d % 2 < 2 = omega in
+                grind only (odd, now, small) in
+            by_odd f some ∙ sym (ap (λ z. (d + cond f 1 0) / 2 + cond (high_now f (cond z false true)) 1 0) odd)
+    ]
+  where
+    by_even : (g : Bool) → d % 2 ≡ 0 → (suc d + cond g 1 0) / 2 ≡ (d + cond g 1 0) / 2 + cond (high_now g false) 1 0
+    by_even true none = omega only (none)
+    by_even false none = omega only (none)
+
+    by_odd : (g : Bool) → d % 2 ≡ 1 → (suc d + cond g 1 0) / 2 ≡ (d + cond g 1 0) / 2 + cond (high_now g true) 1 0
+    by_odd true some = omega only (some)
+    by_odd false some = omega only (some)
+
+more_shifts : (m : ℕ) (z : Three) (h : Bool)
+    → iterate shifted (m + cond h 1 0) z ≡ cond h (shifted (iterate shifted m z)) (iterate shifted m z)
+more_shifts m z true = iterate_next shifted m z
+more_shifts m z false =
+    let none : m + 0 ≡ m = omega in
+    ap (λ k. iterate shifted k z) none
+
+noises : (f : Bool) (d : ℕ) (z : Three)
+    → iterate (noise_turn f) d (false, z)
+        ≡ (cond (eqb (bit_and d 1) 0) false true, iterate shifted ((d + cond f 1 0) / 2) z)
+noises f d z = sym (iterate_is (noise_turn f) at (false, z) (start f) next d)
+  where
+    at : ℕ → Bool × Three
+    at k = (cond (eqb (bit_and k 1) 0) false true, iterate shifted ((k + cond f 1 0) / 2) z)
+
+    start : (g : Bool)
+        → ◌≡◌ {A = Bool × Three}
+            (cond (eqb (bit_and 0 1) 0) false true, iterate shifted ((0 + cond g 1 0) / 2) z) (false, z)
+    start true = λ i. (false, iterate_none shifted z i)
+    start false = λ i. (false, iterate_none shifted z i)
+
+    over : (b : Bool) → cond (not b) false true ≡ not (cond b false true)
+    over true = refl
+    over false = refl
+
+    next : (k : ℕ) → at (suc k) ≡ noise_turn f (at k)
+    next k =
+        let b : Bool = cond (eqb (bit_and k 1) 0) false true in
+        let m : ℕ = (k + cond f 1 0) / 2 in
+        λ i. ( (ap (λ e. cond e false true) (even_next k) ∙ over (eqb (bit_and k 1) 0)) i
+            , (ap (λ j. iterate shifted j z) (fall_next f k) ∙ more_shifts m z (high_now f b)) i)
+
+-- Where the envelope is: it goes on to 63, and then around all of it or its second half.
+abbrev pub goto : (whole : Bool) (to : ℕ) → ℕ
+goto whole to = cond (ltb to 64) to (cond whole (to % 64) (32 + to % 32))
+
+goto_next : (whole : Bool) (to : ℕ)
+    → goto whole (to + 1) ≡ cond (eqb (goto whole to) 63) (cond whole 0 32) (goto whole to + 1)
+goto_next whole to =
+    let a : (to + 1) % 64 ≡ cond (eqb (to % 64 + 1) 64) 0 (to % 64 + 1) = rem_next to 64 omega in
+    let b : (to + 1) % 32 ≡ cond (eqb (to % 32 + 1) 32) 0 (to % 32 + 1) = rem_next to 32 omega in
+    let less : to % 64 < 64 = omega in
+    let few : to % 32 < 32 = omega in
+    elim (either (ltb (to + 1) 64)) [
+        inl early ↦ grind_qf only (early)
+        | inr late ↦ elim (either (ltb to 64)) [
+            inl last ↦
+                let there : to ≡ 63 = grind only (late, last) in
+                ap (λ x. goto whole (x + 1)) there ∙ at_end whole
+                ∙ sym (ap (λ x. cond (eqb (goto whole x) 63) (cond whole 0 32) (goto whole x + 1)) there)
+            | inr past ↦ around_it whole late past a b less few
+        ]
+    ]
+  where
+    at_end : (all : Bool) → goto all (63 + 1) ≡ cond (eqb (goto all 63) 63) (cond all 0 32) (goto all 63 + 1)
+    at_end true = refl
+    at_end false = refl
+
+    around_it : (all : Bool) → ltb (to + 1) 64 ≡ false → ltb to 64 ≡ false
+        → (to + 1) % 64 ≡ cond (eqb (to % 64 + 1) 64) 0 (to % 64 + 1)
+        → (to + 1) % 32 ≡ cond (eqb (to % 32 + 1) 32) 0 (to % 32 + 1)
+        → to % 64 < 64 → to % 32 < 32
+        → goto all (to + 1) ≡ cond (eqb (goto all to) 63) (cond all 0 32) (goto all to + 1)
+    around_it true late past a b less few = grind_qf only (late, past, a, less)
+    around_it false late past a b less few = grind_qf only (late, past, b, few)
+
+goto_small : (whole : Bool) (to : ℕ) → goto whole to < 64
+goto_small whole to =
+    let less : to % 64 < 64 = omega in
+    let few : to % 32 < 32 = omega in
+    by_case whole less few
+  where
+    by_case : (all : Bool) → to % 64 < 64 → to % 32 < 32 → goto all to < 64
+    by_case true less few = grind_qf only (less)
+    by_case false less few = grind_qf only (few)
+
+masked_63 : (x : ℕ) → x < 64 → bit_and x 63 ≡ x
+masked_63 x small = omega (bit_and-two-pow-sub-one 6 x, small)
+
+-- The envelope's place after `times` steps, at least one.
+abbrev pub place_to : (shape place times : ℕ) → ℕ
+place_to shape place times = goto (eqb (bit_and shape 9) 8) (bit_and place 63 + times)
+
+places : (shape d e : ℕ) → iterate (place_turn shape) d e ≡ cond (eqb d 0) e (place_to shape e d)
+places shape zero e = iterate_none (place_turn shape) e
+places shape (suc d) e =
+    let some : eqb (suc d) 0 ≡ false = grind in
+    counted d ∙ sym (if_false e (place_to shape e (suc d)) some)
+  where
+    whole : Bool
+    whole = eqb (bit_and shape 9) 8
+
+    p : ℕ
+    p = bit_and e 63
+
+    counted : (k : ℕ) → iterate (place_turn shape) (suc k) e ≡ goto whole (p + suc k)
+    counted zero =
+        let small : p < 64 = omega only (bit_and-two-pow-sub-one 6 e) in
+        let here : goto whole p ≡ p =
+            let goes : ltb p 64 ≡ true = grind only (small) in
+            if_true p (cond whole (p % 64) (32 + p % 32)) goes in
+        iterate_one (place_turn shape) e
+        ∙ ap (λ x. cond (eqb x 63) (cond whole 0 32) (x + 1)) (sym here)
+        ∙ sym (goto_next whole p)
+    counted (suc k) =
+        let more : p + suc (suc k) ≡ p + suc k + 1 = omega in
+        let x : ℕ = goto whole (p + suc k) in
+        iterate_step (place_turn shape) (suc k) e
+        ∙ ap (place_turn shape) (counted k)
+        ∙ ap (λ m. cond (eqb m 63) (cond whole 0 32) (m + 1)) (masked_63 x (goto_small whole (p + suc k)))
+        ∙ sym (goto_next whole (p + suc k))
+        ∙ ap (goto whole) (sym more)
+
+-- The chip after `k` steps.
+abbrev after_steps : (r : ℕ → ℕ) (o k : ℕ) → Chip → Chip
+after_steps r o k s =
+    ( (word_after s.0.0 (tone_period r 0) k, iterate not (dues s.0.0 (tone_period r 0) k) s.0.1)
+    , ( (word_after s.1.0.0 (tone_period r 1) k, iterate not (dues s.1.0.0 (tone_period r 1) k) s.1.0.1)
+      , ( (word_after s.1.1.0.0 (tone_period r 2) k, iterate not (dues s.1.1.0.0 (tone_period r 2) k) s.1.1.0.1)
+        , ( ( word_after s.1.1.1.0.0 (noise_period r) k
+            , iterate (noise_turn (test_bit o 3)) (dues s.1.1.1.0.0 (noise_period r) k) s.1.1.1.0.1
+            )
+          , ( word_after s.1.1.1.1.0 (envelope_period r) k
+            , iterate (place_turn (r 13)) (dues s.1.1.1.1.0 (envelope_period r) k) s.1.1.1.1.1
+            )
+          )
+        )
+      )
+    )
+
+run_steps : (r : ℕ → ℕ) (o k : ℕ) (s : Chip) → iterate (step_chip r o) k s ≡ after_steps r o k s
+run_steps r o k s =
+    let F : Bool = test_bit o 3 in
+    let f0 : Tone → Tone = climb (tone_period r 0) not in
+    let f1 : Tone → Tone = climb (tone_period r 1) not in
+    let f2 : Tone → Tone = climb (tone_period r 2) not in
+    let f3 : Noise → Noise = climb (noise_period r) (noise_turn F) in
+    let f4 : ℕ × ℕ → ℕ × ℕ = climb (envelope_period r) (place_turn (r 13)) in
+    both f0 (apart f1 (apart f2 (apart f3 f4))) k s.0 s.1
+    ∙ (λ i. (iterate f0 k s.0, both f1 (apart f2 (apart f3 f4)) k s.1.0 s.1.1 i))
+    ∙ (λ i. (iterate f0 k s.0, (iterate f1 k s.1.0, both f2 (apart f3 f4) k s.1.1.0 s.1.1.1 i)))
+    ∙ (λ i. (iterate f0 k s.0, (iterate f1 k s.1.0, (iterate f2 k s.1.1.0, both f3 f4 k s.1.1.1.0 s.1.1.1.1 i))))
+    ∙ (λ i.
+        ( climbed (tone_period r 0) not s.0.0 s.0.1 k i
+        , ( climbed (tone_period r 1) not s.1.0.0 s.1.0.1 k i
+          , ( climbed (tone_period r 2) not s.1.1.0.0 s.1.1.0.1 k i
+            , ( climbed (noise_period r) (noise_turn F) s.1.1.1.0.0 s.1.1.1.0.1 k i
+              , climbed (envelope_period r) (place_turn (r 13)) s.1.1.1.1.0 s.1.1.1.1.1 k i
+              )
+            )
+          )
+        ))
+
+-- ============================================================================
+-- What `src/many_sound.rs` does
+-- ============================================================================
+
+-- A counter after `steps` steps, and how often it has begun again.
+abbrev pub ssg_counted : (v : List ℕ) (at period steps : ℕ) → List ℕ
+ssg_counted v at period steps = set_vram_word v at (word_after (vram_word v at) period steps)
+
+abbrev pub ssg_dues : (v : List ℕ) (at period steps : ℕ) → ℕ
+ssg_dues v at period steps = dues (vram_word v at) period steps
+
+abbrev pub ssg_tone_run : (v : List ℕ) (channel mask steps : ℕ) → List ℕ
+ssg_tone_run v channel mask steps =
+    let period = bit_and (vram_word v (4096 + channel * 2)) 4095 in
+    let at = 4114 + channel * 2 in
+    let u = ssg_counted v at period steps in
+    cond (eqb (bit_and (ssg_dues v at period steps) 1) 0) u (set_chip_byte u 28 (bit_xor (chip_byte u 28) mask))
+
+-- The shift register after `times` steps.
+pub shift_to : (times lowest middle highest : ℕ) → ℕ × (ℕ × ℕ)
+shift_to times lowest middle highest = iterate shifted times (lowest, (middle, highest))
+
+pub shift_to_none : (lowest middle highest : ℕ) → shift_to 0 lowest middle highest ≡ (lowest, (middle, highest))
+unfolding shift_to
+shift_to_none lowest middle highest = iterate_none shifted (lowest, (middle, highest))
+
+pub shift_to_next : (n lowest middle highest : ℕ)
+    → shift_to (n + 1) lowest middle highest ≡ shifted (shift_to n lowest middle highest)
+unfolding shift_to
+shift_to_next n lowest middle highest = iterate_next shifted n (lowest, (middle, highest))
+
+-- The three as one number of 17 bits, and its step.
+abbrev pub bits_of : ℕ × (ℕ × ℕ) → ℕ
+bits_of s = s.0 + s.1.0 * 256 + bit_and s.1.1 1 * 65536
+
+abbrev pub bits_next : ℕ → ℕ
+bits_next x = x % 65536 * 2 + cond (eqb (x / 65536) (x / 8192 % 2)) 1 0
+
+bits_sum : (a b e : ℕ) → a < 256 → b < 256
+    → bit_and a 127 * 2 + e + (bit_and b 127 * 2 + a / 128) * 256 + bit_and (b / 128) 1 * 65536
+        ≡ (a + b * 256) * 2 + e
+bits_sum a b e small few =
+    omega only
+        ( small, few, bit_and-two-pow-sub-one 7 a, bit_and-two-pow-sub-one 7 b, bit_and-two-pow-sub-one 1 (b / 128)
+        )
+
+pub bits_step : (s : ℕ × (ℕ × ℕ)) → s.0 < 256 → s.1.0 < 256 → bits_of (shifted s) ≡ bits_next (bits_of s)
+bits_step s small few =
+    let a : ℕ = s.0 in
+    let b : ℕ = s.1.0 in
+    let h : ℕ = bit_and s.1.1 1 in
+    let tap : ℕ = bit_and (b / 32) 1 in
+    let bit : h ≡ s.1.1 % 2 = masked_1 s.1.1 in
+    let same : tap ≡ b / 32 % 2 = masked_1 (b / 32) in
+    let lower : bits_of s % 65536 ≡ a + b * 256 = omega only (small, few, bit) in
+    let top : bits_of s / 65536 ≡ h = omega only (small, few, bit) in
+    let tapped : bits_of s / 8192 % 2 ≡ tap = omega only (small, few, bit, same) in
+    bits_sum a b (cond (eqb h tap) 1 0) small few
+    ∙ sym (λ i. lower i * 2 + cond (eqb (top i) (tapped i)) 1 0)
+
+-- They stay bytes, and after a step the last one is a bit.
+abbrev Bytes : Three → Type 0
+Bytes s = (s.0 < 256) × (s.1.0 < 256)
+
+shifted_bytes : (s : Three) → Bytes s → Bytes (shifted s)
+shifted_bytes s small =
+    let next : ℕ = cond (eqb (bit_and s.1.1 1) (bit_and (s.1.0 / 32) 1)) 1 0 in
+    let bit : next ≤ 1 = grind_qf only in
+    let lower : bit_and s.0 127 ≤ 127 = bit_and-le_right s.0 127 in
+    let upper : bit_and s.1.0 127 ≤ 127 = bit_and-le_right s.1.0 127 in
+    (omega only (bit, lower), omega only (upper, small.0))
+
+pub shift_to_bytes : (n lowest middle highest : ℕ) → lowest < 256 → middle < 256
+    → ((shift_to n lowest middle highest).0 < 256) × ((shift_to n lowest middle highest).1.0 < 256)
+unfolding shift_to
+shift_to_bytes n lowest middle highest small few =
+    iterate_keeps shifted Bytes shifted_bytes n (lowest, (middle, highest)) (small, few)
+
+pub bits_back : (times lowest middle highest : ℕ) → 0 < times → lowest < 256 → middle < 256
+    → (bits_of (shift_to times lowest middle highest) % 256 ≡ (shift_to times lowest middle highest).0)
+        × (bits_of (shift_to times lowest middle highest) / 256 % 256 ≡ (shift_to times lowest middle highest).1.0)
+        × (bits_of (shift_to times lowest middle highest) / 65536 ≡ (shift_to times lowest middle highest).1.1)
+bits_back times lowest middle highest some small few =
+    let s : Three = shift_to times lowest middle highest in
+    let z : Three = shift_to (times - 1) lowest middle highest in
+    let bytes : Bytes s = shift_to_bytes times lowest middle highest small few in
+    let before : Bytes z = shift_to_bytes (times - 1) lowest middle highest small few in
+    let whole : times ≡ times - 1 + 1 = omega only (some) in
+    let last : s ≡ shifted z =
+        ap (λ k. shift_to k lowest middle highest) whole ∙ shift_to_next (times - 1) lowest middle highest in
+    let bit : s.1.1 ≡ z.1.0 / 128 = ap (λ (x : Three). x.1.1) last in
+    let top : bit_and s.1.1 1 ≡ s.1.1 = omega only (masked_1 s.1.1, bit, before.1) in
+    ( omega only (bytes.0, bytes.1, top)
+    , omega only (bytes.0, bytes.1, top)
+    , omega only (bytes.0, bytes.1, top)
+    )
+
+abbrev pub ssg_shift_run : (v : List ℕ) (times : ℕ) → List ℕ
+ssg_shift_run v times =
+    let s = shift_to times (chip_byte v 29) (chip_byte v 30) (chip_byte v 31) in
+    cond (eqb times 0) v (set_chip_byte (set_chip_byte (set_chip_byte v 29 s.0) 30 s.1.0) 31 s.1.1)
+
+abbrev pub ssg_noise_run : (v : List ℕ) (steps : ℕ) → List ℕ
+ssg_noise_run v steps =
+    let period = bit_and (chip_byte v 6) 31 in
+    let d = ssg_dues v 4120 period steps in
+    let u = ssg_counted v 4120 period steps in
+    let was = chip_byte u 28 in
+    let moved = ssg_shift_run u ((d + bit_and (was / 8) 1) / 2) in
+    cond (eqb (bit_and d 1) 0) moved (set_chip_byte moved 28 (bit_xor was 8))
+
+abbrev pub ssg_envelope_run : (v : List ℕ) (steps : ℕ) → List ℕ
+ssg_envelope_run v steps =
+    let period = vram_word v 4107 in
+    let d = ssg_dues v 4122 period steps in
+    let u = ssg_counted v 4122 period steps in
+    cond (eqb d 0) u (set_chip_byte u 32 (place_to (chip_byte u 13) (chip_byte u 32) d))
+
+abbrev pub ssg_run : (v : List ℕ) (steps : ℕ) → List ℕ
+ssg_run v steps =
+    ssg_envelope_run
+        (ssg_noise_run
+            (ssg_tone_run (ssg_tone_run (ssg_tone_run v 0 1 steps) 1 2 steps) 2 4 steps) steps) steps
+
+-- The same on `front ++ t`.
+abbrev gone : (t : List ℕ) (k period w steps : ℕ) → List ℕ
+gone t k period w steps =
+    set (set t k (low (word_after w period steps))) (k + 1) (high (word_after w period steps))
+
+counted_at : (front t : List ℕ) (k period w steps : ℕ) → length front ≡ 4096
+    → get_or t (k + 1) 0 * 256 + get_or t k 0 ≡ w
+    → (ssg_dues (front ++ t) (4096 + k) period steps ≡ dues w period steps)
+        × (ssg_counted (front ++ t) (4096 + k) period steps ≡ front ++ gone t k period w steps)
+counted_at front t k period w steps size is =
+    let read : vram_word (front ++ t) (4096 + k) ≡ w = word_at front t k size ∙ is in
+    ( (λ i. dues (read i) period steps)
+    , (λ i. set_vram_word (front ++ t) (4096 + k) (word_after (read i) period steps))
+        ∙ word_put front t k (word_after w period steps) size
+    )
+
+abbrev tone_run_with : (v : List ℕ) (at period mask steps : ℕ) → List ℕ
+tone_run_with v at period mask steps =
+    let u = ssg_counted v at period steps in
+    cond (eqb (bit_and (ssg_dues v at period steps) 1) 0) u (set_chip_byte u 28 (bit_xor (chip_byte u 28) mask))
+
+tone_run_at : (front t : List ℕ) (k period mask w steps : ℕ) → length front ≡ 4096
+    → get_or t (k + 1) 0 * 256 + get_or t k 0 ≡ w
+    → tone_run_with (front ++ t) (4096 + k) period mask steps
+        ≡ cond (eqb (bit_and (dues w period steps) 1) 0)
+            (front ++ gone t k period w steps)
+            (front ++ set (gone t k period w steps) 28 (bit_xor (get_or (gone t k period w steps) 28 0) mask))
+tone_run_at front t k period mask w steps size is =
+    let u : List ℕ = gone t k period w steps in
+    let even : Bool = eqb (bit_and (dues w period steps) 1) 0 in
+    let now : (ssg_dues (front ++ t) (4096 + k) period steps ≡ dues w period steps)
+            × (ssg_counted (front ++ t) (4096 + k) period steps ≡ front ++ u) =
+        counted_at front t k period w steps size is in
+    let over : set_chip_byte (front ++ u) 28 (bit_xor (chip_byte (front ++ u) 28) mask)
+            ≡ front ++ set u 28 (bit_xor (get_or u 28 0) mask) =
+        ap (λ b. set_chip_byte (front ++ u) 28 (bit_xor b mask)) (byte_at front u 28 size)
+        ∙ byte_put front u 28 (bit_xor (get_or u 28 0) mask) size in
+    (λ i. cond (eqb (bit_and (now.0 i) 1) 0) (now.1 i)
+        (set_chip_byte (now.1 i) 28 (bit_xor (chip_byte (now.1 i) 28) mask)))
+    ∙ ap (λ x. cond even (front ++ u) x) over
+
+-- Turned over `d` times.
+flipped : (F : Bool → ℕ) (k : ℕ) (b : Bool) (d : ℕ) → bit_xor (F b) k ≡ F (not b)
+    → cond (eqb (bit_and d 1) 0) (F b) (bit_xor (F b) k) ≡ F (iterate not d b)
+flipped F k b d same = by_case (eqb (bit_and d 1) 0) ∙ ap F (sym (nots d b))
+  where
+    by_case : (z : Bool) → cond z (F b) (bit_xor (F b) k) ≡ F (cond z b (not b))
+    by_case true = refl
+    by_case false = same
+
+ran_0 : (front : List ℕ) (r : ℕ → ℕ) (at w0 w1 w2 w3 w4 o : ℕ) (s : Three) (e : ℕ) (rest : List ℕ) (k : ℕ)
+    → length front ≡ 4096 → w0 < 65536
+    → ssg_tone_run (front ++ cells r at w0 w1 w2 w3 w4 o s e rest) 0 1 k
+        ≡ front ++ cells r at (word_after w0 (tone_period r 0) k) w1 w2 w3 w4
+            (cond (eqb (bit_and (dues w0 (tone_period r 0) k) 1) 0) o (bit_xor o 1)) s e rest
+ran_0 front r at w0 w1 w2 w3 w4 o s e rest k size small =
+    let t : List ℕ = cells r at w0 w1 w2 w3 w4 o s e rest in
+    ap (λ p. tone_run_with (front ++ t) 4114 (bit_and p 4095) 1 k) (word_at front t 0 size)
+    ∙ tone_run_at front t 18 (tone_period r 0) 1 w0 k size (word_back w0 small)
+    ∙ cond_out front (λ x. cells r at (word_after w0 (tone_period r 0) k) w1 w2 w3 w4 x s e rest)
+        (eqb (bit_and (dues w0 (tone_period r 0) k) 1) 0) o (bit_xor o 1)
+
+ran_1 : (front : List ℕ) (r : ℕ → ℕ) (at w0 w1 w2 w3 w4 o : ℕ) (s : Three) (e : ℕ) (rest : List ℕ) (k : ℕ)
+    → length front ≡ 4096 → w1 < 65536
+    → ssg_tone_run (front ++ cells r at w0 w1 w2 w3 w4 o s e rest) 1 2 k
+        ≡ front ++ cells r at w0 (word_after w1 (tone_period r 1) k) w2 w3 w4
+            (cond (eqb (bit_and (dues w1 (tone_period r 1) k) 1) 0) o (bit_xor o 2)) s e rest
+ran_1 front r at w0 w1 w2 w3 w4 o s e rest k size small =
+    let t : List ℕ = cells r at w0 w1 w2 w3 w4 o s e rest in
+    ap (λ p. tone_run_with (front ++ t) 4116 (bit_and p 4095) 2 k) (word_at front t 2 size)
+    ∙ tone_run_at front t 20 (tone_period r 1) 2 w1 k size (word_back w1 small)
+    ∙ cond_out front (λ x. cells r at w0 (word_after w1 (tone_period r 1) k) w2 w3 w4 x s e rest)
+        (eqb (bit_and (dues w1 (tone_period r 1) k) 1) 0) o (bit_xor o 2)
+
+ran_2 : (front : List ℕ) (r : ℕ → ℕ) (at w0 w1 w2 w3 w4 o : ℕ) (s : Three) (e : ℕ) (rest : List ℕ) (k : ℕ)
+    → length front ≡ 4096 → w2 < 65536
+    → ssg_tone_run (front ++ cells r at w0 w1 w2 w3 w4 o s e rest) 2 4 k
+        ≡ front ++ cells r at w0 w1 (word_after w2 (tone_period r 2) k) w3 w4
+            (cond (eqb (bit_and (dues w2 (tone_period r 2) k) 1) 0) o (bit_xor o 4)) s e rest
+ran_2 front r at w0 w1 w2 w3 w4 o s e rest k size small =
+    let t : List ℕ = cells r at w0 w1 w2 w3 w4 o s e rest in
+    ap (λ p. tone_run_with (front ++ t) 4118 (bit_and p 4095) 4 k) (word_at front t 4 size)
+    ∙ tone_run_at front t 22 (tone_period r 2) 4 w2 k size (word_back w2 small)
+    ∙ cond_out front (λ x. cells r at w0 w1 (word_after w2 (tone_period r 2) k) w3 w4 x s e rest)
+        (eqb (bit_and (dues w2 (tone_period r 2) k) 1) 0) o (bit_xor o 4)
+
+-- The shift register's three bytes, where no step leaves them as they are.
+shift_run_at : (front u : List ℕ) (times : ℕ) → length front ≡ 4096
+    → ssg_shift_run (front ++ u) times
+        ≡ cond (eqb times 0) (front ++ u)
+            (front ++ set (set (set u 29 (shift_to times (get_or u 29 0) (get_or u 30 0) (get_or u 31 0)).0)
+                30 (shift_to times (get_or u 29 0) (get_or u 30 0) (get_or u 31 0)).1.0)
+                31 (shift_to times (get_or u 29 0) (get_or u 30 0) (get_or u 31 0)).1.1)
+shift_run_at front u times size =
+    let v : List ℕ = front ++ u in
+    let s : Three = shift_to times (get_or u 29 0) (get_or u 30 0) (get_or u 31 0) in
+    let write : Three → List ℕ = λ x. set_chip_byte (set_chip_byte (set_chip_byte v 29 x.0) 30 x.1.0) 31 x.1.1 in
+    let written : write s ≡ front ++ set (set (set u 29 s.0) 30 s.1.0) 31 s.1.1 =
+        ap (λ w. set_chip_byte (set_chip_byte w 30 s.1.0) 31 s.1.1) (byte_put front u 29 s.0 size)
+        ∙ ap (λ w. set_chip_byte w 31 s.1.1) (byte_put front (set u 29 s.0) 30 s.1.0 size)
+        ∙ byte_put front (set (set u 29 s.0) 30 s.1.0) 31 s.1.1 size in
+    (λ i. cond (eqb times 0) v
+        (write (shift_to times (byte_at front u 29 size i) (byte_at front u 30 size i) (byte_at front u 31 size i))))
+    ∙ ap (λ x. cond (eqb times 0) v x) written
+
+shift_out : (front : List ℕ) (A : Three → List ℕ) (times : ℕ) (s : Three)
+    → cond (eqb times 0) (front ++ A s) (front ++ A (shift_to times s.0 s.1.0 s.1.1))
+        ≡ front ++ A (iterate shifted times s)
+unfolding shift_to
+shift_out front A zero s = ap (λ x. front ++ A x) (sym (iterate_none shifted s))
+shift_out front A (suc m) s =
+    let some : eqb (suc m) 0 ≡ false = grind in
+    if_false (front ++ A s) (front ++ A (iterate shifted (suc m) s)) some
+
+was_bit : (x : ℕ) → bit_and (x / 8) 1 ≡ cond (test_bit x 3) 1 0
+unfolding test_bit
+was_bit x =
+    let y : ℕ = x / 8 % 2 in
+    let small : y < 2 = omega in
+    masked_1 (x / 8) ∙ grind_qf only (small)
+
+ran_3 : (front : List ℕ) (r : ℕ → ℕ) (at w0 w1 w2 w3 w4 o : ℕ) (s : Three) (e : ℕ) (rest : List ℕ) (k : ℕ)
+    → length front ≡ 4096 → w3 < 65536
+    → ssg_noise_run (front ++ cells r at w0 w1 w2 w3 w4 o s e rest) k
+        ≡ front ++ cells r at w0 w1 w2 (word_after w3 (noise_period r) k) w4
+            (cond (eqb (bit_and (dues w3 (noise_period r) k) 1) 0) o (bit_xor o 8))
+            (iterate shifted ((dues w3 (noise_period r) k + bit_and (o / 8) 1) / 2) s) e rest
+ran_3 front r at w0 w1 w2 w3 w4 o s e rest k size small =
+    let t : List ℕ = cells r at w0 w1 w2 w3 w4 o s e rest in
+    let P : ℕ = noise_period r in
+    let d : ℕ = dues w3 P k in
+    let m : ℕ = (d + bit_and (o / 8) 1) / 2 in
+    let even : Bool = eqb (bit_and d 1) 0 in
+    let A : ℕ → Three → List ℕ = λ x y. cells r at w0 w1 w2 (word_after w3 P k) w4 x y e rest in
+    let u : List ℕ = A o s in
+    let done : List ℕ = A o (iterate shifted m s) in
+    let after : (times : ℕ) (v : List ℕ) → List ℕ = λ times v.
+        cond (eqb (bit_and times 1) 0)
+            (ssg_shift_run v ((times + bit_and (chip_byte v 28 / 8) 1) / 2))
+            (set_chip_byte (ssg_shift_run v ((times + bit_and (chip_byte v 28 / 8) 1) / 2)) 28
+                (bit_xor (chip_byte v 28) 8)) in
+    let now : (ssg_dues (front ++ t) 4120 P k ≡ d) × (ssg_counted (front ++ t) 4120 P k ≡ front ++ u) =
+        counted_at front t 24 P w3 k size (word_back w3 small) in
+    let moved : ssg_shift_run (front ++ u) m ≡ front ++ done =
+        shift_run_at front u m size ∙ shift_out front (A o) m s in
+    (λ i. after (ssg_dues (front ++ t) 4120 (bit_and (byte_at front t 6 size i) 31) k)
+        (ssg_counted (front ++ t) 4120 (bit_and (byte_at front t 6 size i) 31) k))
+    ∙ (λ i. after (now.0 i) (now.1 i))
+    ∙ (λ i. cond even
+        (ssg_shift_run (front ++ u) ((d + bit_and (byte_at front u 28 size i / 8) 1) / 2))
+        (set_chip_byte (ssg_shift_run (front ++ u) ((d + bit_and (byte_at front u 28 size i / 8) 1) / 2)) 28
+            (bit_xor (byte_at front u 28 size i) 8)))
+    ∙ (λ i. cond even (moved i) (set_chip_byte (moved i) 28 (bit_xor o 8)))
+    ∙ ap (λ x. cond even (front ++ done) x) (byte_put front done 28 (bit_xor o 8) size)
+    ∙ cond_out front (λ x. A x (iterate shifted m s)) even o (bit_xor o 8)
+
+ran_4 : (front : List ℕ) (r : ℕ → ℕ) (at w0 w1 w2 w3 w4 o : ℕ) (s : Three) (e : ℕ) (rest : List ℕ) (k : ℕ)
+    → length front ≡ 4096 → w4 < 65536
+    → ssg_envelope_run (front ++ cells r at w0 w1 w2 w3 w4 o s e rest) k
+        ≡ front ++ cells r at w0 w1 w2 w3 (word_after w4 (envelope_period r) k) o s
+            (iterate (place_turn (r 13)) (dues w4 (envelope_period r) k) e) rest
+ran_4 front r at w0 w1 w2 w3 w4 o s e rest k size small =
+    let t : List ℕ = cells r at w0 w1 w2 w3 w4 o s e rest in
+    let P : ℕ = envelope_period r in
+    let d : ℕ = dues w4 P k in
+    let A : ℕ → List ℕ = λ x. cells r at w0 w1 w2 w3 (word_after w4 P k) o s x rest in
+    let u : List ℕ = A e in
+    let after : (times : ℕ) (v : List ℕ) → List ℕ = λ times v.
+        cond (eqb times 0) v (set_chip_byte v 32 (place_to (chip_byte v 13) (chip_byte v 32) times)) in
+    let now : (ssg_dues (front ++ t) 4122 P k ≡ d) × (ssg_counted (front ++ t) 4122 P k ≡ front ++ u) =
+        counted_at front t 26 P w4 k size (word_back w4 small) in
+    let moved : set_chip_byte (front ++ u) 32 (place_to (chip_byte (front ++ u) 13) (chip_byte (front ++ u) 32) d)
+            ≡ front ++ set u 32 (place_to (r 13) e d) =
+        (λ i. set_chip_byte (front ++ u) 32 (place_to (byte_at front u 13 size i) (byte_at front u 32 size i) d))
+        ∙ byte_put front u 32 (place_to (r 13) e d) size in
+    (λ i. after (ssg_dues (front ++ t) 4122 (word_at front t 11 size i) k)
+        (ssg_counted (front ++ t) 4122 (word_at front t 11 size i) k))
+    ∙ (λ i. after (now.0 i) (now.1 i))
+    ∙ ap (λ x. cond (eqb d 0) (front ++ u) x) moved
+    ∙ cond_out front A (eqb d 0) e (place_to (r 13) e d)
+    ∙ ap (λ x. front ++ A x) (sym (places (r 13) d e))
+
+-- ... and on the numbers, with no output turned over yet.
+abbrev Words : Type 0
+Words = ℕ × (ℕ × (ℕ × (ℕ × ℕ)))
+
+abbrev at_first : (w : Words) (z : Three) (e : ℕ) → Chip
+at_first w z e =
+    ((w.0, false), ((w.1.0, false), ((w.1.1.0, false), ((w.1.1.1.0, (false, z)), (w.1.1.1.1, e)))))
+
+run_chip : (front : List ℕ) (r : ℕ → ℕ) (o : ℕ) (rest : List ℕ) (at : ℕ) (w : Words) (z : Three) (e k : ℕ)
+    → length front ≡ 4096
+    → Fits (at_first w z e)
+    → ssg_run (put_chip front r o rest at (at_first w z e)) k
+        ≡ put_chip front r o rest at (after_steps r o k (at_first w z e))
+run_chip front r o rest at w z e k size fits =
+    let w0 : ℕ = w.0 in
+    let w1 : ℕ = w.1.0 in
+    let w2 : ℕ = w.1.1.0 in
+    let w3 : ℕ = w.1.1.1.0 in
+    let w4 : ℕ = w.1.1.1.1 in
+    let F : Bool = test_bit o 3 in
+    let d0 : ℕ = dues w0 (tone_period r 0) k in
+    let d1 : ℕ = dues w1 (tone_period r 1) k in
+    let d2 : ℕ = dues w2 (tone_period r 2) k in
+    let d3 : ℕ = dues w3 (noise_period r) k in
+    let v0 : ℕ = word_after w0 (tone_period r 0) k in
+    let v1 : ℕ = word_after w1 (tone_period r 1) k in
+    let v2 : ℕ = word_after w2 (tone_period r 2) k in
+    let v3 : ℕ = word_after w3 (noise_period r) k in
+    let v4 : ℕ = word_after w4 (envelope_period r) k in
+    let c0 : Bool = iterate not d0 false in
+    let c1 : Bool = iterate not d1 false in
+    let c2 : Bool = iterate not d2 false in
+    let c3 : Bool = cond (eqb (bit_and d3 1) 0) false true in
+    let o3 : ℕ = outputs o c0 c1 c2 false in
+    let e1 : ℕ = iterate (place_turn (r 13)) (dues w4 (envelope_period r) k) e in
+    let y : Three = iterate shifted ((d3 + cond F 1 0) / 2) z in
+    let first : ssg_tone_run (put_chip front r o rest at (at_first w z e)) 0 1 k
+            ≡ front ++ cells r at v0 w1 w2 w3 w4 (outputs o c0 false false false) z e rest =
+        ran_0 front r at w0 w1 w2 w3 w4 (outputs o false false false false) z e rest k size fits.0
+        ∙ ap (λ x. front ++ cells r at v0 w1 w2 w3 w4 x z e rest)
+            (flipped (λ b. outputs o b false false false) 1 false d0 (flip_0 o false false false false)) in
+    let second : ssg_tone_run (front ++ cells r at v0 w1 w2 w3 w4 (outputs o c0 false false false) z e rest) 1 2 k
+            ≡ front ++ cells r at v0 v1 w2 w3 w4 (outputs o c0 c1 false false) z e rest =
+        ran_1 front r at v0 w1 w2 w3 w4 (outputs o c0 false false false) z e rest k size fits.1
+        ∙ ap (λ x. front ++ cells r at v0 v1 w2 w3 w4 x z e rest)
+            (flipped (λ b. outputs o c0 b false false) 2 false d1 (flip_1 o c0 false false false)) in
+    let third : ssg_tone_run (front ++ cells r at v0 v1 w2 w3 w4 (outputs o c0 c1 false false) z e rest) 2 4 k
+            ≡ front ++ cells r at v0 v1 v2 w3 w4 o3 z e rest =
+        ran_2 front r at v0 v1 w2 w3 w4 (outputs o c0 c1 false false) z e rest k size fits.2
+        ∙ ap (λ x. front ++ cells r at v0 v1 v2 w3 w4 x z e rest)
+            (flipped (λ b. outputs o c0 c1 b false) 4 false d2 (flip_2 o c0 c1 false false)) in
+    let was : bit_and (o3 / 8) 1 ≡ cond F 1 0 =
+        was_bit o3 ∙ ap (λ x. cond x 1 0) (noise_bit o c0 c1 c2 false) in
+    let over : cond (eqb (bit_and d3 1) 0) o3 (bit_xor o3 8) ≡ outputs o c0 c1 c2 c3 =
+        by_case o3 (λ b. outputs o c0 c1 c2 b) (flip_3 o c0 c1 c2 false) (eqb (bit_and d3 1) 0) in
+    let fourth : ssg_noise_run (front ++ cells r at v0 v1 v2 w3 w4 o3 z e rest) k
+            ≡ front ++ cells r at v0 v1 v2 v3 w4 (outputs o c0 c1 c2 c3) y e rest =
+        ran_3 front r at v0 v1 v2 w3 w4 o3 z e rest k size fits.3
+        ∙ (λ i. front ++ cells r at v0 v1 v2 v3 w4 (over i) (iterate shifted ((d3 + was i) / 2) z) e rest) in
+    ap (λ u. ssg_envelope_run (ssg_noise_run (ssg_tone_run (ssg_tone_run u 1 2 k) 2 4 k) k) k) first
+    ∙ ap (λ u. ssg_envelope_run (ssg_noise_run (ssg_tone_run u 2 4 k) k) k) second
+    ∙ ap (λ u. ssg_envelope_run (ssg_noise_run u k) k) third
+    ∙ ap (λ u. ssg_envelope_run u k) fourth
+    ∙ ran_4 front r at v0 v1 v2 v3 w4 (outputs o c0 c1 c2 c3) y e rest k size fits.4
+    ∙ ap (λ (x : Bool × Three). front ++ cells r at v0 v1 v2 v3 v4 (outputs o c0 c1 c2 x.0) x.1 e1 rest)
+        (sym (noises F d3 z))
+  where
+    by_case : (now : ℕ) (G : Bool → ℕ) → bit_xor (G false) 8 ≡ G true → (even : Bool)
+        → cond even (G false) (bit_xor (G false) 8) ≡ G (cond even false true)
+    by_case now G same true = refl
+    by_case now G same false = same
+
+-- ============================================================================
+-- The two are equal
+-- ============================================================================
+
+abbrev registers : (v : List ℕ) → ℕ → ℕ
+registers v k = get_or v (4096 + k) 0
+
+abbrev word_in : (v : List ℕ) (i : ℕ) → ℕ
+word_in v i = get_or v (i + 1) 0 * 256 + get_or v i 0
+
+abbrev words : (v : List ℕ) → Words
+words v = (word_in v 4114, (word_in v 4116, (word_in v 4118, (word_in v 4120, word_in v 4122))))
+
+abbrev three : (v : List ℕ) → Three
+three v = (get_or v 4125 0, (get_or v 4126 0, get_or v 4127 0))
+
+as_chip : (v : List ℕ) → 4129 ≤ length v → ((i : ℕ) → get_or v i 0 < 256)
+    → v ≡ put_chip (take 4096 v) (registers v) (get_or v 4124 0) (drop 4129 v) (get_or v 4113 0)
+        (at_first (words v) (three v) (get_or v 4128 0))
+as_chip v long bytes =
+    let r : ℕ → ℕ = registers v in
+    let o : ℕ = get_or v 4124 0 in
+    let l : (i : ℕ) → low (word_in v i) ≡ get_or v i 0 = λ i. low_word (get_or v i 0) (get_or v (i + 1) 0) (bytes i) in
+    let h : (i : ℕ) → high (word_in v i) ≡ get_or v (i + 1) 0 =
+        λ i. high_word (get_or v i 0) (get_or v (i + 1) 0) (bytes i) (bytes (i + 1)) in
+    let plain : outputs o false false false false ≡ o =
+        bit_xor-zero (bit_xor (bit_xor (bit_xor o 0) 0) 0)
+        ∙ bit_xor-zero (bit_xor (bit_xor o 0) 0)
+        ∙ bit_xor-zero (bit_xor o 0)
+        ∙ bit_xor-zero o in
+    cells_33 v long
+    ∙ sym (λ i. take 4096 v
+        ++ (r 0 ∷ r 1 ∷ r 2 ∷ r 3 ∷ r 4 ∷ r 5 ∷ r 6 ∷ r 7 ∷ r 8 ∷ r 9 ∷ r 10 ∷ r 11 ∷ r 12 ∷ r 13 ∷ r 14 ∷ r 15
+            ∷ r 16 ∷ get_or v 4113 0
+            ∷ l 4114 i ∷ h 4114 i ∷ l 4116 i ∷ h 4116 i ∷ l 4118 i ∷ h 4118 i ∷ l 4120 i ∷ h 4120 i
+            ∷ l 4122 i ∷ h 4122 i ∷ plain i
+            ∷ get_or v 4125 0 ∷ get_or v 4126 0 ∷ get_or v 4127 0 ∷ get_or v 4128 0 ∷ drop 4129 v))
+
+pub ssg_clocks_run : (n : ℕ) (v : List ℕ) → 4129 ≤ length v → ((i : ℕ) → get_or v i 0 < 256)
+    → ssg_clocks n v
+        ≡ ssg_run (set_chip_byte v 17 (word_after (chip_byte v 17) 16 n)) (dues (chip_byte v 17) 16 n)
+ssg_clocks_run n v long bytes =
+    let front : List ℕ = take 4096 v in
+    let r : ℕ → ℕ = registers v in
+    let o : ℕ = get_or v 4124 0 in
+    let rest : List ℕ = drop 4129 v in
+    let at : ℕ = get_or v 4113 0 in
+    let s : Chip = at_first (words v) (three v) (get_or v 4128 0) in
+    let size : length front ≡ 4096 = front_size v (omega only (long)) in
+    let same : v ≡ put_chip front r o rest at s = as_chip v long bytes in
+    let small : (i : ℕ) → word_in v i < 65536 = λ i. omega only (bytes i, bytes (i + 1)) in
+    let fits : Fits s = (small 4114, small 4116, small 4118, small 4120, small 4122) in
+    let later : ℕ = word_after at 16 n in
+    let k : ℕ = dues at 16 n in
+    let t : List ℕ =
+        cells r at (word_in v 4114) (word_in v 4116) (word_in v 4118) (word_in v 4120) (word_in v 4122)
+            (outputs o false false false false) (three v) (get_or v 4128 0) rest in
+    ssg_clocks_is n v
+    ∙ ap (iterate ssg_clock n) same
+    ∙ kept ssg_clock (put_all front r o rest) (climb 16 (step_chip r o)) (λ (x : ℕ × Chip). Fits x.1)
+        (λ x ok. keeps r o x ok (λ i. bytes (4096 + i))) (clock_chip front r o rest size) n (at, s) fits
+    ∙ ap (put_all front r o rest) (climbed 16 (step_chip r o) at s n)
+    ∙ ap (put_chip front r o rest later) (run_steps r o k s)
+    ∙ sym (run_chip front r o rest later (words v) (three v) (get_or v 4128 0) k size fits)
+    ∙ sym (ap (λ u. ssg_run u k) (byte_put front t 17 later size))
+    ∙ ap (λ u. ssg_run (set_chip_byte u 17 later) k) (sym same)
+  where
+    tone_fits : (r : ℕ → ℕ) (channel : ℕ) → tone_period r channel < 65536
+    tone_fits r channel =
+        omega only (bit_and-two-pow-sub-one 12 (r (channel * 2 + 1) * 256 + r (channel * 2)))
+
+    keeps : (r : ℕ → ℕ) (o : ℕ) (x : ℕ × Chip) → Fits x.1 → ((i : ℕ) → r i < 256)
+        → Fits (climb 16 (step_chip r o) x).1
+    keeps r o x ok regs =
+        let noise_fits : noise_period r < 65536 = omega only (bit_and-two-pow-sub-one 5 (r 6)) in
+        let envelope_fits : envelope_period r < 65536 = omega only (regs 11, regs 12) in
+        let stepped : Fits (step_chip r o x.1) =
+            ( climb_fits x.1.0.0 (tone_period r 0) (tone_fits r 0)
+            , climb_fits x.1.1.0.0 (tone_period r 1) (tone_fits r 1)
+            , climb_fits x.1.1.1.0.0 (tone_period r 2) (tone_fits r 2)
+            , climb_fits x.1.1.1.1.0.0 (noise_period r) noise_fits
+            , climb_fits x.1.1.1.1.1.0 (envelope_period r) envelope_fits
+            ) in
+        by_case (leb 16 (x.0 + 1)) stepped
+      where
+        by_case : (due : Bool) → Fits (step_chip r o x.1) → Fits (cond due (step_chip r o x.1) x.1)
+        by_case true done = done
+        by_case false done = ok
+
+-- As `src/many_sound.rs` counts: the clocks before a step, the one with it, and the rest.
+pub ssg_clocks_late : (n : ℕ) (v : List ℕ) → 4129 ≤ length v → ((i : ℕ) → get_or v i 0 < 256)
+    → byte_wait v 4113 15 < n
+    → ssg_clocks n v
+        ≡ ssg_run (set_chip_byte v 17 ((n - byte_wait v 4113 15 - 1) % 16)) (1 + (n - byte_wait v 4113 15 - 1) / 16)
+ssg_clocks_late n v long bytes more =
+    let at : ℕ = get_or v 4113 0 in
+    let w : ℕ = byte_wait v 4113 15 in
+    let same : before_due at 16 ≡ w = grind_qf only in
+    let late : leb n (before_due at 16) ≡ false =
+        let over : leb n w ≡ false = grind only (more) in
+        ap (leb n) same ∙ over in
+    let times : dues at 16 n ≡ 1 + (n - w - 1) / 16 =
+        if_false 0 (1 + (n - before_due at 16 - 1) / 16) late ∙ ap (λ d. 1 + (n - d - 1) / 16) same in
+    let rest : word_after at 16 n ≡ (n - w - 1) % 16 =
+        if_false (at + n) ((n - before_due at 16 - 1) % 16) late ∙ ap (λ d. (n - d - 1) % 16) same in
+    ssg_clocks_run n v long bytes ∙ (λ i. ssg_run (set_chip_byte v 17 (rest i)) (times i))
