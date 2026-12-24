@@ -1,0 +1,169 @@
+//! The operations of [`crate::block`], on registers kept as words.
+//! Each does what its namesake in `ops.rt` does, without branches on data.
+//! Only the official ones (`decode::OFFICIAL_MODE`), and SAX, which the
+//! specification of the stores has among them.
+#![dialect(Rust)]
+
+use crate::block::Regs;
+use crate::decode;
+
+#[inline(always)]
+fn set_nz(p: u32, v: u32) -> u32
+    requires { (p < 256) × (v < 256) }
+    ensures { result ≡ specs.ops.set_nz_p p v }
+{
+    (p & 0x7D) | (v & 0x80) | (((v.wrapping_sub(1) >> 8) & 1) << 1)
+}
+
+#[inline(always)]
+fn add(r: &mut Regs, v: u32)
+    requires { (r.old.a < 256) × (r.old.p < 256) × (v < 256) }
+    ensures {
+        r.new ≡ record r.old {
+            a = specs.ops.adc_value r.old.a v (specs.ops.flag_c r.old.p);
+            p = specs.ops.adc_p r.old.p r.old.a v (specs.ops.flag_c r.old.p)
+        }
+    }
+{
+    let sum = r.a.wrapping_add(v).wrapping_add(r.p & 1);
+    let res = sum & 0xFF;
+    let over = (!(r.a ^ v) & (r.a ^ res) & 0x80) >> 1;
+    r.a = res;
+    r.p = set_nz((r.p & 0xBE) | (sum >> 8) | over, res);
+}
+
+#[inline(always)]
+fn compare(r: &mut Regs, reg: u32, v: u32)
+    requires { (r.old.p < 256) × (reg < 256) × (v < 256) }
+    ensures { r.new ≡ record r.old { p = specs.ops.cmp_p r.old.p reg v } }
+{
+    let diff = reg.wrapping_sub(v);
+    r.p = set_nz((r.p & 0xFE) | (((diff >> 8) & 1) ^ 1), diff & 0xFF);
+}
+
+/// The operation of an instruction that reads, on the byte read.
+#[inline(always)]
+pub fn load(r: &mut Regs, op: u8, v: u32)
+    requires { specs.block_stage.Fine r.old × (v < 256) }
+    ensures { r.new ≡ specs.block_stage.loaded op r.old v }
+{
+    match op {
+        decode::OP_LDA => { r.a = v; r.p = set_nz(r.p, v); }
+        decode::OP_LDX => { r.x = v; r.p = set_nz(r.p, v); }
+        decode::OP_LDY => { r.y = v; r.p = set_nz(r.p, v); }
+        decode::OP_AND => { r.a &= v; r.p = set_nz(r.p, r.a); }
+        decode::OP_ORA => { r.a |= v; r.p = set_nz(r.p, r.a); }
+        decode::OP_EOR => { r.a ^= v; r.p = set_nz(r.p, r.a); }
+        decode::OP_ADC => add(r, v),
+        decode::OP_SBC => add(r, v ^ 0xFF),
+        decode::OP_CMP => { let a = r.a; compare(r, a, v); }
+        decode::OP_CPX => { let x = r.x; compare(r, x, v); }
+        decode::OP_CPY => { let y = r.y; compare(r, y, v); }
+        decode::OP_BIT => {
+            let zero = (((r.a & v).wrapping_sub(1) >> 8) & 1) << 1;
+            r.p = (r.p & 0x3D) | (v & 0xC0) | zero;
+        }
+        _ => {}
+    }
+}
+
+/// The byte that a store puts into memory.
+#[inline(always)]
+pub fn stored(r: &Regs, op: u8) -> u32
+    requires { specs.block_stage.Fine r.now }
+    ensures { (result ≡ specs.block_stage.stored op r.now) × (result < 256) }
+{
+    match op {
+        decode::OP_STA => r.a,
+        decode::OP_STX => r.x,
+        decode::OP_STY => r.y,
+        decode::OP_SAX => r.a & r.x,
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+fn shift(r: &mut Regs, v: u32, carry: u32) -> u32
+    requires { (r.old.p < 256) × (v < 256) × (carry < 2) }
+    ensures {
+        (r.new ≡ record r.old {
+            p = specs.ops.set_nz_p (specs.ops.with_flag r.old.p 1 (eqb carry 1)) v
+        })
+        × (result ≡ v)
+    }
+{
+    r.p = set_nz((r.p & 0xFE) | carry, v);
+    v
+}
+
+/// The operation of an instruction that changes a byte of memory: gives the
+/// new byte.
+pub fn modify(r: &mut Regs, op: u8, v: u32) -> u32
+    requires { (r.old.p < 256) × (v < 256) }
+    ensures {
+        (r.new ≡ (specs.block_stage.modified op r.old v).0)
+        × (result ≡ (specs.block_stage.modified op r.old v).1)
+        × (result < 256)
+    }
+{
+    match op {
+        decode::OP_INC => { let w = v.wrapping_add(1) & 0xFF; r.p = set_nz(r.p, w); w }
+        decode::OP_DEC => { let w = v.wrapping_sub(1) & 0xFF; r.p = set_nz(r.p, w); w }
+        decode::OP_ASL => shift(r, (v << 1) & 0xFF, v >> 7),
+        decode::OP_LSR => shift(r, v >> 1, v & 1),
+        decode::OP_ROL => { let w = ((v << 1) & 0xFF) | (r.p & 1); shift(r, w, v >> 7) }
+        decode::OP_ROR => { let w = (v >> 1) | ((r.p & 1) << 7); shift(r, w, v & 1) }
+        _ => v,
+    }
+}
+
+/// The operation of an instruction without an operand.
+#[inline(always)]
+pub fn implied(r: &mut Regs, op: u8)
+    requires { specs.block_stage.Fine r.old }
+    ensures { r.new ≡ specs.block_stage.implied op r.old }
+{
+    match op {
+        decode::OP_INX => { r.x = r.x.wrapping_add(1) & 0xFF; r.p = set_nz(r.p, r.x); }
+        decode::OP_INY => { r.y = r.y.wrapping_add(1) & 0xFF; r.p = set_nz(r.p, r.y); }
+        decode::OP_DEX => { r.x = r.x.wrapping_sub(1) & 0xFF; r.p = set_nz(r.p, r.x); }
+        decode::OP_DEY => { r.y = r.y.wrapping_sub(1) & 0xFF; r.p = set_nz(r.p, r.y); }
+        decode::OP_TAX => { r.x = r.a; r.p = set_nz(r.p, r.x); }
+        decode::OP_TAY => { r.y = r.a; r.p = set_nz(r.p, r.y); }
+        decode::OP_TXA => { r.a = r.x; r.p = set_nz(r.p, r.a); }
+        decode::OP_TYA => { r.a = r.y; r.p = set_nz(r.p, r.a); }
+        decode::OP_TSX => { r.x = r.s; r.p = set_nz(r.p, r.x); }
+        decode::OP_TXS => { r.s = r.x; }
+        decode::OP_CLC => { r.p &= 0xFE; }
+        decode::OP_SEC => { r.p |= 0x01; }
+        decode::OP_CLI => { r.p &= 0xFB; }
+        decode::OP_SEI => { r.p |= 0x04; }
+        decode::OP_CLD => { r.p &= 0xF7; }
+        decode::OP_SED => { r.p |= 0x08; }
+        decode::OP_CLV => { r.p &= 0xBF; }
+        decode::OP_ASL | decode::OP_LSR | decode::OP_ROL | decode::OP_ROR => {
+            let a = r.a;
+            r.a = modify(r, op, a);
+        }
+        _ => {}
+    }
+}
+
+/// Whether a branch is taken. The operations go in pairs, clear then set,
+/// for N, V, C and, the other way around, for Z.
+#[inline(always)]
+pub fn branches(p: u32, op: u8) -> bool
+    requires { (p < 256) × (62 ≤ op) × (op ≤ 69) }
+    ensures { result ≡ specs.ops.branch_cond op p }
+{
+    match op {
+        decode::OP_BPL => p & 0x80 == 0,
+        decode::OP_BMI => p & 0x80 != 0,
+        decode::OP_BVC => p & 0x40 == 0,
+        decode::OP_BVS => p & 0x40 != 0,
+        decode::OP_BCC => p & 0x01 == 0,
+        decode::OP_BCS => p & 0x01 != 0,
+        decode::OP_BNE => p & 0x02 == 0,
+        _ => p & 0x02 != 0,
+    }
+}

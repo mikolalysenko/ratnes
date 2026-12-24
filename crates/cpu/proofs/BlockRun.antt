@@ -1,0 +1,408 @@
+-- Lemmas on the cycles of a run (`specs/BlockStage.antt`): how they chain, what
+-- one access makes of a stage, and how an instruction ends.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
+from native.List use length, length-set, set, set-set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use block-Map as Map, block-Regs as Regs
+from Rattle.cpu.specs.Block use Env, calm, paged, plain, put_ram, put_wram, read, status, takes
+from Rattle.cpu.specs.BlockStage use
+    Loads, Modifies, Reads, Seat, Stage, Stores,
+    act, advance, after_read, after_write, arrives, core_of, core_on, go, goes,
+    loaded, modified, stage, stage_on, steady, stored
+from Rattle.cpu.specs.CycleStep use
+    Core, PhExec, PhFetch, core_clock_official, core_pins, exec_read_spec, exec_rmw_spec,
+    finish_spec, is_official_exec
+from Rattle.cpu.specs.Cycles use Read, Write
+
+pub split_on : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+split_on true f _ = f refl
+split_on false _ g = g refl
+
+-- ---------------------------------------------------------------------------
+-- Cycles in a row
+-- ---------------------------------------------------------------------------
+
+abbrev then_advance : Env → ℕ → Option Stage → Option Stage
+then_advance env t o = elim o [ | some s ↦ advance env t s | none ↦ none ]
+
+pub go_next : (env : Env) (t n : ℕ) (s s1 : Stage)
+    → go env t n s ≡ some s1
+    → go env t (suc n) s ≡ advance env (t + n) s1
+unfolding go
+go_next env t n s s1 h = ap (then_advance env (t + n)) h
+
+pub go_append : (env : Env) (t n m : ℕ) (s s1 : Stage)
+    → go env t n s ≡ some s1
+    → go env t (n + m) s ≡ go env (t + n) m s1
+unfolding go
+go_append env t n zero s s1 h =
+    let e : n + zero ≡ n = omega in
+    ap (λ i. go env t i s) e ∙ h
+go_append env t n (suc m) s s1 h =
+    let e : n + suc m ≡ suc (n + m) = omega in
+    let e1 : t + (n + m) ≡ t + n + m = omega in
+    ap (λ i. go env t i s) e
+    ∙ ap (then_advance env (t + (n + m))) (go_append env t n m s s1 h)
+    ∙ ap (λ u. then_advance env u (go env (t + n) m s1)) e1
+
+pub arrives_here : (env : Env) (t : ℕ) (s : Stage) → arrives env t s t s
+unfolding arrives go
+arrives_here env t s = (zero, omega, refl)
+
+pub arrives_next : (env : Env) (t t1 : ℕ) (s s1 s2 : Stage)
+    → arrives env t s t1 s1
+    → advance env t1 s1 ≡ some s2
+    → arrives env t s (t1 + 1) s2
+unfolding arrives
+arrives_next env t t1 s s1 s2 (n, ht, h) ha =
+    (suc n, omega ht, go_next env t n s s1 h ∙ ap (λ u. advance env u s1) (sym ht) ∙ ha)
+
+pub arrives_trans : (env : Env) (t t1 t2 : ℕ) (s s1 s2 : Stage)
+    → arrives env t s t1 s1
+    → arrives env t1 s1 t2 s2
+    → arrives env t s t2 s2
+unfolding arrives
+arrives_trans env t t1 t2 s s1 s2 (n, ht, h) (m, hu, k) =
+    (n + m, omega (ht, hu),
+     go_append env t n m s s1 h ∙ ap (λ u. go env u m s1) (sym ht) ∙ k)
+
+-- One cycle.
+pub arrives_once : (env : Env) (t : ℕ) (s s1 : Stage)
+    → advance env t s ≡ some s1
+    → arrives env t s (t + 1) s1
+arrives_once env t s s1 h = arrives_next env t t s s s1 (arrives_here env t s) h
+
+-- The end said otherwise.
+pub arrives_at : (env : Env) (t t1 t2 : ℕ) (s s1 s2 : Stage)
+    → arrives env t s t1 s1 → t1 ≡ t2 → s1 ≡ s2 → arrives env t s t2 s2
+arrives_at env t t1 t2 s s1 s2 h ht hs =
+    subst (λ u. arrives env t s u s2) ht (subst (λ x. arrives env t s t1 x) hs h)
+
+-- In front of a later cycle an instruction is in its middle.
+pub in_middle : (q : Seat) (r : Regs) (ram wram : List ℕ) (step : ℕ)
+    → 1 ≤ step → stage_on q r ram wram step ≡ stage q r ram wram step
+in_middle q r ram wram step h =
+    let e : eqb step 0 ≡ false = grind_qf only h in
+    ap (λ b. record (stage_on q r ram wram step) {
+          core = record (core_on q r step) { phase = cond b PhFetch PhExec } })
+        (sym e)
+
+-- ---------------------------------------------------------------------------
+-- One access
+-- ---------------------------------------------------------------------------
+
+abbrev if_goes : Env → ℕ → Stage → ℕ → Option ℕ → Option Stage
+if_goes env t s a o = elim o [
+  | some d ↦ cond (goes env s.core d) (some (after_read env t s a d)) none
+  | none ↦ none
+]
+
+pub act_read : (env : Env) (t : ℕ) (s : Stage) (a d : ℕ)
+    → read env t s.ram s.wram a ≡ some d
+    → goes env s.core d ≡ true
+    → act env t s (Read a) ≡ some (after_read env t s a d)
+unfolding act
+act_read env t s a d hr hg =
+    ap (if_goes env t s a) hr
+    ∙ ap (λ b. cond b (some (after_read env t s a d)) none) hg
+
+pub act_write : (env : Env) (t : ℕ) (s : Stage) (a d : ℕ)
+    → takes env.map s.wram a ≡ true
+    → goes env s.core d ≡ true
+    → act env t s (Write a d) ≡ some (after_write env s a d)
+unfolding act
+act_write env t s a d ht hg =
+    ap (λ b. cond (b && goes env s.core d) (some (after_write env s a d)) none) ht
+    ∙ ap (λ b. cond b (some (after_write env s a d)) none) hg
+
+-- The status register is no plain memory.
+pub plain_unpolled : (env : Env) (t : ℕ) (ram wram : List ℕ) (a d : ℕ)
+    → plain env ram wram a ≡ some d
+    → status env t a ≡ false
+unfolding plain status
+plain_unpolled env t ram wram a d h =
+    split_on (ltb a 8192) (λ e. grind_qf only e)
+        (λ e. split_on (ltb a 24576)
+            (λ f. absurd (grind_qf only (h, e, f)))
+            (λ f. grind_qf only f))
+
+pub plain_read : (env : Env) (t : ℕ) (ram wram : List ℕ) (a d : ℕ)
+    → plain env ram wram a ≡ some d
+    → read env t ram wram a ≡ some d
+unfolding read
+plain_read env t ram wram a d h =
+    ap (λ b. cond b (some env.map.status) (plain env ram wram a)) (plain_unpolled env t ram wram a d h)
+    ∙ h
+
+pub goes_on : (env : Env) (q : Seat) (r : Regs) (step d : ℕ)
+    → steady env q r.p ≡ true
+    → d < 256
+    → goes env (core_on q r step) d ≡ true
+unfolding goes steady
+goes_on env q r step d hs hd =
+    ap (λ b. b && (calm env.map.irq r.p && is_official_exec q.mode q.op))
+        ((ltb-eq-true_iff d 256).1 hd)
+    ∙ hs
+
+-- ---------------------------------------------------------------------------
+-- One access of an instruction whose opcode is in
+-- ---------------------------------------------------------------------------
+
+-- The stage after an access at `last` that leads to the core `c`.
+abbrev pub then_at : Regs → Core → List ℕ → List ℕ → ℕ → Stage
+then_at r c ram wram last = record { core = c; ram = ram; wram = wram; last = last; polled = r.polled }
+
+pub on_read : (env : Env) (q : Seat) (r : Regs) (ram wram : List ℕ) (step a d : ℕ) (c : Core)
+    → core_pins (core_on q r step) ≡ Read a
+    → Reads env ram wram a d
+    → steady env q r.p ≡ true
+    → core_clock_official (core_on q r step) d ≡ c
+    → arrives env r.t (stage_on q r ram wram step) (r.t + 1) (then_at r c ram wram a)
+unfolding advance
+on_read env q r ram wram step a d c hp hd hs hc =
+    let s = stage_on q r ram wram step in
+    arrives_once env r.t s (then_at r c ram wram a)
+        (ap (act env r.t s) hp
+         ∙ act_read env r.t s a d (plain_read env r.t ram wram a d hd.1) (goes_on env q r step d hs hd.0)
+         ∙ ap (λ b. some (record (after_read env r.t s a d) { polled = cond b (r.t + 1) r.polled }))
+             (plain_unpolled env r.t ram wram a d hd.1)
+         ∙ ap (λ x. some (then_at r x ram wram a)) hc)
+
+-- A read of the status register.
+pub on_poll : (env : Env) (q : Seat) (r : Regs) (ram wram : List ℕ) (step a : ℕ) (c : Core)
+    → core_pins (core_on q r step) ≡ Read a
+    → status env r.t a ≡ true
+    → env.map.status < 256
+    → steady env q r.p ≡ true
+    → core_clock_official (core_on q r step) env.map.status ≡ c
+    → arrives env r.t (stage_on q r ram wram step) (r.t + 1)
+        (record (then_at r c ram wram a) { polled = r.t + 1 })
+unfolding advance read
+on_poll env q r ram wram step a c hp hst hd hs hc =
+    let s = stage_on q r ram wram step in
+    let d = env.map.status in
+    let hr : read env r.t ram wram a ≡ some d =
+      ap (λ b. cond b (some d) (plain env ram wram a)) hst in
+    arrives_once env r.t s (record (then_at r c ram wram a) { polled = r.t + 1 })
+        (ap (act env r.t s) hp
+         ∙ act_read env r.t s a d hr (goes_on env q r step d hs hd)
+         ∙ ap (λ b. some (record (after_read env r.t s a d) { polled = cond b (r.t + 1) r.polled })) hst
+         ∙ ap (λ x. some (record (then_at r x ram wram a) { polled = r.t + 1 })) hc)
+
+pub on_write : (env : Env) (q : Seat) (r : Regs) (ram wram : List ℕ) (step a v : ℕ) (c : Core)
+    → core_pins (core_on q r step) ≡ Write a v
+    → takes env.map wram a ≡ true
+    → v < 256
+    → steady env q r.p ≡ true
+    → core_clock_official (core_on q r step) v ≡ c
+    → arrives env r.t (stage_on q r ram wram step) (r.t + 1)
+        (then_at r c (put_ram ram a v) (put_wram env.map wram a v) (a + 65536))
+unfolding advance
+on_write env q r ram wram step a v c hp ht hv hs hc =
+    let s = stage_on q r ram wram step in
+    let after = λ (x : Core).
+      then_at r x (put_ram ram a v) (put_wram env.map wram a v) (a + 65536) in
+    arrives_once env r.t s (after c)
+        (ap (act env r.t s) hp
+         ∙ act_write env r.t s a v ht (goes_on env q r step v hs hv)
+         ∙ ap (λ x. some (after x)) hc)
+
+-- ---------------------------------------------------------------------------
+-- What the operations leave alone
+-- ---------------------------------------------------------------------------
+
+abbrev like_load : Seat → Regs → Core → Core → Type 0
+like_load q r c l =
+    finish_spec c ≡ core_of q (record r { a = l.a; x = l.x; y = l.y; p = l.p }) 0
+
+cond_load : (q : Seat) (r : Regs) (b : Bool) (c c1 l l1 : Core)
+    → like_load q r c l → like_load q r c1 l1 → like_load q r (cond b c c1) (cond b l l1)
+cond_load _ _ true _ _ _ _ h _ = h
+cond_load _ _ false _ _ _ _ _ h = h
+
+pub load_shape : (q : Seat) (r : Regs) (step d : ℕ)
+    → finish_spec (exec_read_spec (core_on q r step) d) ≡ core_of q (loaded q.op r d) 0
+unfolding loaded
+load_shape q r step d =
+    cond_load q r (eqb q.op 0) _ _ _ _ refl
+    (cond_load q r (eqb q.op 1) _ _ _ _ refl
+    (cond_load q r (eqb q.op 2) _ _ _ _ refl
+    (cond_load q r (eqb q.op 3) _ _ _ _ refl
+    (cond_load q r (eqb q.op 4) _ _ _ _ refl
+    (cond_load q r (eqb q.op 5) _ _ _ _ refl
+    (cond_load q r (eqb q.op 6) _ _ _ _ refl
+    (cond_load q r (eqb q.op 7) _ _ _ _ refl
+    (cond_load q r (eqb q.op 8) _ _ _ _ refl
+    (cond_load q r (eqb q.op 9) _ _ _ _ refl
+    (cond_load q r (eqb q.op 10) _ _ _ _ refl
+    (cond_load q r (eqb q.op 11) _ _ _ _ refl
+    (cond_load q r (eqb q.op 12) _ _ _ _ refl refl))))))))))))
+
+abbrev like_modify : Seat → Regs → ℕ → Core × ℕ → Core × ℕ → Type 0
+like_modify q r step o l =
+    record o.0 { bus_data = o.1; step = step }
+        ≡ core_on q (record r { p = l.0.p; «data» = l.1 }) step
+
+cond_modify : (q : Seat) (r : Regs) (step : ℕ) (b : Bool) (c c1 l l1 : Core × ℕ)
+    → like_modify q r step c l → like_modify q r step c1 l1
+    → like_modify q r step (cond b c c1) (cond b l l1)
+cond_modify _ _ _ true _ _ _ _ h _ = h
+cond_modify _ _ _ false _ _ _ _ _ h = h
+
+pub modify_shape : (q : Seat) (r : Regs) (k step d : ℕ)
+    → (let o = exec_rmw_spec (core_on q (record r { «data» = d }) k) d in
+       record o.0 { bus_data = o.1; step = step })
+      ≡ core_on q (record r { p = (modified q.op r d).0.p; «data» = (modified q.op r d).1 }) step
+unfolding modified
+modify_shape q r k step d =
+    cond_modify q r step (eqb q.op 21) _ _ _ _ refl
+    (cond_modify q r step (eqb q.op 22) _ _ _ _ refl
+    (cond_modify q r step (eqb q.op 23) _ _ _ _ refl
+    (cond_modify q r step (eqb q.op 24) _ _ _ _ refl
+    (cond_modify q r step (eqb q.op 25) _ _ _ _ refl
+    (cond_modify q r step (eqb q.op 26) _ _ _ _ refl refl)))))
+
+-- ---------------------------------------------------------------------------
+-- The ends of instructions
+-- ---------------------------------------------------------------------------
+
+pub load_end : (env : Env) (q : Seat) (r : Regs) (ram wram : List ℕ) (step a d : ℕ)
+    → Loads q r step a
+    → Reads env ram wram a d
+    → steady env q r.p ≡ true
+    → arrives env r.t (stage_on q r ram wram step) (r.t + 1)
+        (then_at r (core_of q (loaded q.op r d) 0) ram wram a)
+load_end env q r ram wram step a d h hd hs =
+    on_read env q r ram wram step a d (core_of q (loaded q.op r d) 0) h.0 hd hs
+        (h.1 d ∙ load_shape q r step d)
+
+pub poll_end : (env : Env) (q : Seat) (r : Regs) (ram wram : List ℕ) (step a : ℕ)
+    → Loads q r step a
+    → status env r.t a ≡ true
+    → env.map.status < 256
+    → steady env q r.p ≡ true
+    → arrives env r.t (stage_on q r ram wram step) (r.t + 1)
+        (record (then_at r (core_of q (loaded q.op r env.map.status) 0) ram wram a) {
+          polled = r.t + 1;
+        })
+poll_end env q r ram wram step a h hst hd hs =
+    on_poll env q r ram wram step a (core_of q (loaded q.op r env.map.status) 0) h.0 hst hd hs
+        (h.1 env.map.status ∙ load_shape q r step env.map.status)
+
+pub store_end : (env : Env) (q : Seat) (r : Regs) (ram wram : List ℕ) (step a : ℕ)
+    → Stores q r step a
+    → takes env.map wram a ≡ true
+    → stored q.op r < 256
+    → steady env q r.p ≡ true
+    → arrives env r.t (stage_on q r ram wram step) (r.t + 1)
+        (then_at r (core_of q r 0)
+          (put_ram ram a (stored q.op r)) (put_wram env.map wram a (stored q.op r)) (a + 65536))
+store_end env q r ram wram step a h ht hv hs =
+    on_write env q r ram wram step a (stored q.op r) (core_of q r 0) h.0 ht hv hs
+        (h.1 (stored q.op r))
+
+-- Two writes to one address.
+put_ram_twice : (ram : List ℕ) (a v w : ℕ) → put_ram (put_ram ram a v) a w ≡ put_ram ram a w
+unfolding put_ram
+put_ram_twice ram a v w =
+    split_on (ltb a 8192)
+        (λ e.
+          let h1 : put_ram ram a v ≡ set ram (a % 2048) v =
+            ap (λ b. cond b (set ram (a % 2048) v) ram) e in
+          ap (λ b. cond b (set (put_ram ram a v) (a % 2048) w) (put_ram ram a v)) e
+          ∙ ap (λ m. set m (a % 2048) w) h1
+          ∙ set-set ram (a % 2048) v w
+          ∙ sym (ap (λ b. cond b (set ram (a % 2048) w) ram) e))
+        (λ e.
+          let h1 : put_ram ram a v ≡ ram = ap (λ b. cond b (set ram (a % 2048) v) ram) e in
+          ap (λ b. cond b (set (put_ram ram a v) (a % 2048) w) (put_ram ram a v)) e
+          ∙ h1
+          ∙ sym (ap (λ b. cond b (set ram (a % 2048) w) ram) e))
+
+abbrev put_at : List ℕ → ℕ → Option ℕ → List ℕ
+put_at wram v o = elim o [ | some at ↦ set wram at v | none ↦ wram ]
+
+put_at_twice : (wram : List ℕ) (v w : ℕ) (o : Option ℕ)
+    → put_at (put_at wram v o) w o ≡ put_at wram w o
+put_at_twice wram v w (some at) = set-set wram at v w
+put_at_twice wram v w none = refl
+
+put_wram_twice : (map : Map) (wram : List ℕ) (a v w : ℕ)
+    → put_wram map (put_wram map wram a v) a w ≡ put_wram map wram a w
+unfolding put_wram
+put_wram_twice map wram a v w =
+    let o : Option ℕ = paged map.wram ((a / 4096) % 2) a in
+    elim (ltb a 8192)
+        as (λ b.
+          cond b (cond b wram (put_at wram v o)) (put_at (cond b wram (put_at wram v o)) w o)
+          ≡ cond b wram (put_at wram w o)) [
+      | true ↦ refl
+      | false ↦ put_at_twice wram v w o
+    ]
+
+abbrev fits : List ℕ → Option ℕ → Bool
+fits wram o = elim o [ | some at ↦ ltb at (length wram) | none ↦ false ]
+
+fits_after : (wram : List ℕ) (v : ℕ) (o p : Option ℕ) → fits (put_at wram v o) p ≡ fits wram p
+fits_after wram v (some at) (some b) = ap (ltb b) (length-set wram at v)
+fits_after wram v (some at) none = refl
+fits_after wram v none p = refl
+
+-- A write leaves what else can be written alone.
+pub takes_after : (map : Map) (wram : List ℕ) (a v b : ℕ)
+    → takes map (put_wram map wram a v) b ≡ takes map wram b
+unfolding takes put_wram
+takes_after map wram a v b =
+    ap (λ f. cond (ltb b 8192) true
+            (cond (map.wram_writes && leb 24576 b && ltb b 32768) f false))
+        (elim (ltb a 8192)
+          as (λ c. fits (cond c wram (put_at wram v (paged map.wram ((a / 4096) % 2) a)))
+                (paged map.wram ((b / 4096) % 2) b)
+              ≡ fits wram (paged map.wram ((b / 4096) % 2) b)) [
+            | true ↦ refl
+            | false ↦ fits_after wram v _ _
+          ])
+
+pub modify_end : (env : Env) (q : Seat) (r : Regs) (ram wram : List ℕ) (step a d : ℕ)
+    → Modifies q r step a
+    → Reads env ram wram a d
+    → takes env.map wram a ≡ true
+    → (modified q.op r d).1 < 256
+    → steady env q r.p ≡ true
+    → steady env q (modified q.op r d).0.p ≡ true
+    → arrives env r.t (stage_on q r ram wram step) (r.t + 1 + 1 + 1)
+        (then_at r
+          (core_of q (record r { p = (modified q.op r d).0.p; «data» = (modified q.op r d).1 }) 0)
+          (put_ram ram a (modified q.op r d).1) (put_wram env.map wram a (modified q.op r d).1)
+          (a + 65536))
+modify_end env q r ram wram step a d h hd ht hv hs hs1 =
+    let v = (modified q.op r d).1 in
+    let p1 = (modified q.op r d).0.p in
+    let ra : Regs = record r { «data» = d; t = r.t + 1; last = a } in
+    let rb : Regs = record r { p = p1; «data» = v; t = r.t + 1 + 1; last = a + 65536 } in
+    let ram1 = put_ram ram a d in
+    let wram1 = put_wram env.map wram a d in
+    let s0 = stage_on q r ram wram step in
+    let s1 = stage_on q ra ram wram (step + 1) in
+    let s2 = stage_on q rb ram1 wram1 (step + 2) in
+    let s3 = λ (m w : List ℕ). then_at r (core_of q rb 0) m w (a + 65536) in
+    let h1 : arrives env r.t s0 (r.t + 1) s1 =
+      on_read env q r ram wram step a d (core_on q ra (step + 1)) h.0 hd hs (h.1 d) in
+    let h2 : arrives env (r.t + 1) s1 (r.t + 1 + 1) s2 =
+      on_write env q ra ram wram (step + 1) a d (core_on q rb (step + 2)) (h.2 d) ht hd.0 hs
+          (h.3 d d ∙ modify_shape q r (step + 1) (step + 2) d) in
+    let h3 : arrives env (r.t + 1 + 1) s2 (r.t + 1 + 1 + 1)
+        (s3 (put_ram ram1 a v) (put_wram env.map wram1 a v)) =
+      on_write env q rb ram1 wram1 (step + 2) a v (core_of q rb 0) (h.4 p1 v)
+          (takes_after env.map wram a d a ∙ ht) hv hs1 (h.5 p1 v v) in
+    arrives_at env r.t (r.t + 1 + 1 + 1) (r.t + 1 + 1 + 1) s0 _ _
+        (arrives_trans env r.t (r.t + 1) (r.t + 1 + 1 + 1) s0 s1 _ h1
+          (arrives_trans env (r.t + 1) (r.t + 1 + 1) (r.t + 1 + 1 + 1) s1 s2 _ h2 h3))
+        refl
+        (ap (λ m. s3 m (put_wram env.map wram1 a v)) (put_ram_twice ram a d v)
+         ∙ ap (λ w. s3 (put_ram ram a v) w) (put_wram_twice env.map wram a d v))

@@ -1,0 +1,693 @@
+-- From the cycles of a run on a `Core` (`specs/BlockStage.antt`) to the same
+-- cycles on the whole processor (`specs/Block.antt`): no interrupt is due, so the
+-- latches of the interrupt lines rest.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use
+    eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use
+    Cpu, Exec, Fetch, IntKind, Interrupt, Jammed, Phase, Pins, block-Regs as Regs
+from Rattle.cpu.specs.Block use
+    Env, World, admitted, calm, hold, may_start, read, start, step, step_read, step_write, steps,
+    takes
+from Rattle.cpu.specs.BlockStage use
+    Fine, Stage, Went,
+    advance, after_read, after_write, arrives, core_of, go, goes, mode_of, op_of, rest, seat_of,
+    stage
+from Rattle.cpu.specs.ClockFn use
+    cpu_clock_fn, cpu_int_kind_of, cpu_int_kind_of_roundtrip, cpu_of_live, cpu_phase_of,
+    cpu_phase_of_roundtrip, cpu_pins_fn, ik_of_cpu_roundtrip, next_rdy_dropped
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuIntKind, CpuPhase, IKBrk, PhExec, PhFetch, PhInterrupt, PhJammed,
+    bus_addr, bus_write, core_clock_official, core_pins, core_pins_data_exact, exec_clock,
+    is_official_exec, is_official_opcode
+from Rattle.cpu.specs.Instructions use Instr, decode_official, mode_tag, op_tag, wrap16_add
+from Rattle.cpu.specs.Interrupts use
+    IntLatches, LinesState, poll_or_spec, poll_spec, sample_lines_spec
+from Rattle.cpu.specs.Live use
+    LiveCpu, exec_clock_live, finish_live, int_clock_live, is_fetch, live_step_official
+from Rattle.cpu.specs.LiveFacts use
+    abs_cpu, core_pins_data_exact_write, exec_clock_ends, ik_of_cpu, lat_of_cpu, ph_of_cpu
+from Rattle.cpu.specs.Ops use flag_bit
+from Rattle.cpu.specs.Range use CoreByteValid, core_pins_addr_lt
+from Rattle.cpu.crate.proofs.BlockBits use fst_true, snd_true
+from Rattle.cpu.crate.proofs.BlockFine use advance_did, go_last, go_none, go_valid, stage_valid
+from Rattle.cpu.crate.proofs.BlockRun use split_on
+
+-- ---------------------------------------------------------------------------
+-- The latches at rest
+-- ---------------------------------------------------------------------------
+
+-- What a cycle leaves in the latches when nothing is due.
+abbrev quiet : Bool → Bool → IntLatches
+quiet nmi irq = record {
+  nmi_prev = nmi; nmi_pending = false; irq_line = irq;
+  run_nmi = false; run_irq = false; reset_prev = false;
+}
+
+sampled : (nmi irq : Bool)
+    → sample_lines_spec (quiet nmi irq)
+        (record { rdy = true; reset = false; irq = irq; nmi = nmi }) ≡ quiet nmi irq
+sampled true irq = refl
+sampled false irq = refl
+
+masked : (irq f : Bool) → cond irq f true ≡ true → (irq && not f) ≡ false
+masked true f h = ap not h
+masked false f h = refl
+
+abbrev decided : Bool → Bool → Bool → IntLatches
+decided nmi irq b = record (quiet nmi irq) { run_irq = b }
+
+polled_quiet : (nmi irq : Bool) (p : ℕ) → calm irq p ≡ true
+    → poll_spec (quiet nmi irq) p ≡ quiet nmi irq
+unfolding calm
+polled_quiet nmi irq p h = ap (decided nmi irq) (masked irq (flag_bit p 4) h)
+
+polled_or_quiet : (nmi irq : Bool) (p : ℕ) → calm irq p ≡ true
+    → poll_or_spec (quiet nmi irq) p ≡ quiet nmi irq
+unfolding calm
+polled_or_quiet nmi irq p h =
+    ap (λ b. decided nmi irq (cond b true false)) (masked irq (flag_bit p 4) h)
+
+abbrev live : Core → IntLatches → LiveCpu
+live c lat = record { core = c; lat = lat }
+
+abbrev live_at : Core → IntLatches → CpuPhase → ℕ → LiveCpu
+live_at c lat p n = record { core = record c { phase = p; step = n }; lat = lat }
+
+-- The end of an instruction, with nothing due: an opcode fetch comes next.
+finished : (nmi irq : Bool) (c : Core)
+    → c.phase ≡ PhFetch
+    → c.step ≡ 0
+    → finish_live c (quiet nmi irq) ≡ live c (quiet nmi irq)
+finished nmi irq c hp hs =
+    ap (λ p. live_at c (quiet nmi irq) p 0) (sym hp)
+    ∙ ap (live_at c (quiet nmi irq) c.phase) (sym hs)
+
+abbrev settle : Core → IntLatches → CpuPhase → LiveCpu
+settle c lat p = cond (is_fetch p) (finish_live c lat) (live c lat)
+
+settled : (nmi irq : Bool) (c : Core) (lat : IntLatches)
+    → lat ≡ quiet nmi irq
+    → (c.phase ≡ PhExec) ⊎ ((c.phase ≡ PhFetch) × (c.step ≡ 0))
+    → settle c lat c.phase ≡ live c (quiet nmi irq)
+settled nmi irq c lat hl (inl hp) =
+    ap (λ l. settle c l c.phase) hl ∙ ap (settle c (quiet nmi irq)) hp
+settled nmi irq c lat hl (inr (hp, hs)) =
+    ap (λ l. settle c l c.phase) hl ∙ ap (settle c (quiet nmi irq)) hp ∙ finished nmi irq c hp hs
+
+-- A taken branch into another page is over with its third cycle.
+branch_over : (c : Core) (d : ℕ)
+    → c.phase ≡ PhExec
+    → eqb c.mode 25 ≡ true
+    → eqb c.step 1 ≡ false
+    → eqb c.step 2 ≡ false
+    → (exec_clock c d).phase ≡ PhExec
+    → ⊥
+branch_over c d hp hm h1 h2 h =
+    let em : c.mode ≡ 25 = (eqb-eq-true_iff c.mode 25).0 hm in
+    let there : (exec_clock (record c { mode = 25 }) d).phase ≡ PhExec =
+      ap (λ m. (exec_clock (record c { mode = m }) d).phase) (sym em) ∙ h in
+    grind_qf only (there, h1, h2)
+
+exec_quiet : (nmi irq : Bool) (c : Core) (d : ℕ)
+    → c.phase ≡ PhExec
+    → calm irq c.p ≡ true
+    → exec_clock_live c (quiet nmi irq) d ≡ live (exec_clock c d) (quiet nmi irq)
+exec_quiet nmi irq c d hp hc =
+    let q = quiet nmi irq in
+    let c1 = exec_clock c d in
+    let ends = exec_clock_ends c d hp in
+    let polls = polled_quiet nmi irq c.p hc in
+    let first = settle c1 (poll_spec q c.p) c1.phase in
+    let second = settle c1 q c1.phase in
+    let third = finish_live c1 (poll_or_spec q c.p) in
+    let other = cond (is_fetch c1.phase) (finish_live c1 (poll_spec q c.p)) (live c1 q) in
+    let branch = cond (eqb c.step 1) first (cond (eqb c.step 2) second third) in
+    split_on (eqb c.mode 25)
+        (λ hm.
+          ap (λ b. cond b branch other) hm
+          ∙ split_on (eqb c.step 1)
+              (λ h1.
+                ap (λ b. cond b first (cond (eqb c.step 2) second third)) h1
+                ∙ settled nmi irq c1 (poll_spec q c.p) polls ends)
+              (λ h1.
+                ap (λ b. cond b first (cond (eqb c.step 2) second third)) h1
+                ∙ split_on (eqb c.step 2)
+                    (λ h2.
+                      ap (λ b. cond b second third) h2
+                      ∙ settled nmi irq c1 q refl ends)
+                    (λ h2.
+                      ap (λ b. cond b second third) h2
+                      ∙ ap (finish_live c1) (polled_or_quiet nmi irq c.p hc)
+                      ∙ elim ends [
+                        | inl bad ↦ absurd (branch_over c d hp hm h1 h2 bad)
+                        | inr (h, k) ↦ finished nmi irq c1 h k
+                      ])))
+        (λ hm.
+          ap (λ b. cond b branch other) hm
+          ∙ elim ends [
+            | inl h ↦
+                ap (λ p. cond (is_fetch p) (finish_live c1 (poll_spec q c.p)) (live c1 q)) h
+            | inr (h, k) ↦
+                ap (λ p. cond (is_fetch p) (finish_live c1 (poll_spec q c.p)) (live c1 q)) h
+                ∙ ap (finish_live c1) polls
+                ∙ finished nmi irq c1 h k
+          ])
+
+-- ---------------------------------------------------------------------------
+-- One cycle of the processor
+-- ---------------------------------------------------------------------------
+
+-- The two phases of a run.
+abbrev Runs_in : CpuPhase → Type 0
+Runs_in p = (p ≡ PhFetch) ⊎ (p ≡ PhExec)
+
+abbrev by_phase : Core → IntLatches → ℕ → LinesState → CpuPhase → LiveCpu
+by_phase c lat d ls p = elim p [
+  | PhFetch ↦ record { core = core_clock_official c d; lat = sample_lines_spec lat ls }
+  | PhExec ↦
+      let m = exec_clock_live c lat d in
+      record { core = m.core; lat = sample_lines_spec m.lat ls }
+  | PhInterrupt ↦ int_clock_live c lat d ls
+  | PhJammed ↦ record { core = c; lat = sample_lines_spec lat ls }
+]
+
+abbrev lines_at : Bool → Bool → LinesState
+lines_at nmi irq = record { rdy = true; reset = false; irq = irq; nmi = nmi }
+
+-- The clock of `CycleStep` outside a fetch and an interrupt.
+exec_clocks : (c : Core) (d : ℕ) → c.phase ≡ PhExec → exec_clock c d ≡ core_clock_official c d
+exec_clocks c d hp =
+    sym (ap (λ p. core_clock_official (record c { phase = p }) d) hp
+         ∙ ap (λ p. exec_clock (record c { phase = p }) d) (sym hp))
+
+live_quiet : (nmi irq : Bool) (c : Core) (d : ℕ)
+    → Runs_in c.phase
+    → calm irq c.p ≡ true
+    → live_step_official (live c (quiet nmi irq)) d (lines_at nmi irq)
+      ≡ live (core_clock_official c d) (quiet nmi irq)
+live_quiet nmi irq c d (inl hp) hc =
+    ap (by_phase c (quiet nmi irq) d (lines_at nmi irq)) hp
+    ∙ ap (live (core_clock_official c d)) (sampled nmi irq)
+live_quiet nmi irq c d (inr hp) hc =
+    ap (by_phase c (quiet nmi irq) d (lines_at nmi irq)) hp
+    ∙ ap (λ (m : LiveCpu). live m.core (sample_lines_spec m.lat (lines_at nmi irq)))
+        (exec_quiet nmi irq c d hp hc)
+    ∙ ap (live (exec_clock c d)) (sampled nmi irq)
+    ∙ ap (λ x. live x (quiet nmi irq)) (exec_clocks c d hp)
+
+-- The processor of a core at rest.
+abbrev cpu_on : Bool → Bool → ℕ → ℕ → Core → Cpu
+cpu_on nmi irq ane lxa c = cpu_of_live c (quiet nmi irq) ane lxa false
+
+abbrev core_with : Core → CpuPhase → CpuIntKind → Core
+core_with c p k = record c { phase = p; int_kind = k }
+
+core_there : (nmi irq : Bool) (ane lxa : ℕ) (c : Core) → abs_cpu (cpu_on nmi irq ane lxa c) ≡ c
+core_there nmi irq ane lxa c =
+    ap (λ p. core_with c p (ik_of_cpu (cpu_int_kind_of c.int_kind))) (cpu_phase_of_roundtrip c.phase)
+    ∙ ap (core_with c c.phase) (cpu_int_kind_of_roundtrip c.int_kind)
+
+never_dropped : (b : Bool) → cond b false false ≡ false
+never_dropped true = refl
+never_dropped false = refl
+
+dropped_none : (c : Core) → Runs_in c.phase → next_rdy_dropped c false true false false ≡ false
+dropped_none c (inl hp) = ap (λ p. next_rdy_dropped (record c { phase = p }) false true false false) hp
+dropped_none c (inr hp) =
+    let ab = (eqb c.mode 14 || eqb c.mode 17) && eqb c.step 3 in
+    let izy = eqb c.mode 23 && eqb c.step 4 in
+    ap (λ p. next_rdy_dropped (record c { phase = p }) false true false false) hp
+    ∙ never_dropped (ab || izy)
+
+-- A cycle from the core and the latches.
+abbrev clocked : Bool → Bool → ℕ → ℕ → ℕ → Core → Cpu
+clocked nmi irq ane lxa d k =
+    let st = live_step_official (live k (quiet nmi irq)) d (lines_at nmi irq) in
+    cpu_of_live st.core (record st.lat { reset_prev = false }) ane lxa
+        (next_rdy_dropped k false true false false)
+
+clock_there : (nmi irq : Bool) (ane lxa : ℕ) (c : Core) (d : ℕ)
+    → Runs_in c.phase
+    → calm irq c.p ≡ true
+    → cpu_clock_fn (cpu_on nmi irq ane lxa c) d
+        (record { irq = irq; nmi = nmi; rdy = true; reset = false })
+      ≡ cpu_on nmi irq ane lxa (core_clock_official c d)
+clock_there nmi irq ane lxa c d hp hc =
+    ap (clocked nmi irq ane lxa d) (core_there nmi irq ane lxa c)
+    ∙ ap (λ (st : LiveCpu). cpu_of_live st.core (record st.lat { reset_prev = false }) ane lxa
+          (next_rdy_dropped c false true false false)) (live_quiet nmi irq c d hp hc)
+    ∙ ap (cpu_of_live (core_clock_official c d) (quiet nmi irq) ane lxa) (dropped_none c hp)
+
+abbrev pins_of : Core → Pins
+pins_of k = record {
+  addr = bus_addr (core_pins k); «data» = core_pins_data_exact k; write = bus_write (core_pins k);
+}
+
+pins_there : (nmi irq : Bool) (ane lxa : ℕ) (c : Core)
+    → cpu_pins_fn (cpu_on nmi irq ane lxa c) ≡ pins_of c
+pins_there nmi irq ane lxa c = ap pins_of (core_there nmi irq ane lxa c)
+
+-- ---------------------------------------------------------------------------
+-- One step
+-- ---------------------------------------------------------------------------
+
+abbrev world : Bool → Bool → ℕ → ℕ → Stage → World
+world nmi irq ane lxa s = record {
+  cpu = cpu_on nmi irq ane lxa s.core;
+  ram = s.ram;
+  wram = s.wram;
+  last = s.last % 65536;
+  wrote = leb 65536 s.last;
+  polled = s.polled;
+}
+
+-- What `step` does with the pins.
+abbrev if_byte : Env → Bool → ℕ → World → ℕ → Option ℕ → Option World
+if_byte env nmi t w a o = elim o [
+  | some d ↦ cond (admitted w.cpu d) (some (step_read env nmi t w a d)) none
+  | none ↦ none
+]
+
+abbrev step_with : Env → Bool → ℕ → World → Pins → Option World
+step_with env nmi t w pins =
+    cond pins.write
+        (cond (takes env.map w.wram pins.addr && admitted w.cpu pins.«data»)
+            (some (step_write env nmi w pins.addr pins.«data»))
+            none)
+        (if_byte env nmi t w pins.addr (read env t w.ram w.wram pins.addr))
+
+on_read : (env : Env) (nmi : Bool) (t : ℕ) (w : World) (pins : Pins) (a d : ℕ)
+    → cpu_pins_fn w.cpu ≡ pins
+    → pins.write ≡ false
+    → pins.addr ≡ a
+    → read env t w.ram w.wram a ≡ some d
+    → admitted w.cpu d ≡ true
+    → step env nmi t w ≡ some (step_read env nmi t w a d)
+unfolding step
+on_read env nmi t w pins a d hp hw ha hr hd =
+    let one : Pins = record { addr = a; «data» = pins.«data»; write = false } in
+    let same : cpu_pins_fn w.cpu ≡ one =
+      hp
+      ∙ ap (λ n. record pins { addr = n }) ha
+      ∙ ap (λ b. record pins { addr = a; write = b }) hw in
+    ap (step_with env nmi t w) same
+    ∙ ap (if_byte env nmi t w a) hr
+    ∙ ap (λ b. cond b (some (step_read env nmi t w a d)) none) hd
+
+on_write : (env : Env) (nmi : Bool) (t : ℕ) (w : World) (pins : Pins) (a d : ℕ)
+    → cpu_pins_fn w.cpu ≡ pins
+    → pins.write ≡ true
+    → pins.addr ≡ a
+    → pins.«data» ≡ d
+    → takes env.map w.wram a ≡ true
+    → admitted w.cpu d ≡ true
+    → step env nmi t w ≡ some (step_write env nmi w a d)
+unfolding step
+on_write env nmi t w pins a d hp hw ha hv ht hd =
+    let one : Pins = record { addr = a; «data» = d; write = true } in
+    let same : cpu_pins_fn w.cpu ≡ one =
+      hp
+      ∙ ap (λ n. record pins { addr = n }) ha
+      ∙ ap (λ n. record pins { addr = a; «data» = n }) hv
+      ∙ ap (λ b. record one { write = b }) hw in
+    ap (step_with env nmi t w) same
+    ∙ ap (λ b. cond (b && admitted w.cpu d) (some (step_write env nmi w a d)) none) ht
+    ∙ ap (λ b. cond b (some (step_write env nmi w a d)) none) hd
+
+-- `goes` in the terms of the whole processor.
+phases : (p : CpuPhase) (x y : Bool)
+    → elim p as (λ _. Bool) [ | PhFetch ↦ x | PhExec ↦ y | _ ↦ false ] ≡ true
+    → elim (cpu_phase_of p) as (λ _. Bool) [ | Fetch ↦ x | Exec ↦ y | _ ↦ false ] ≡ true
+phases PhFetch x y h = h
+phases PhExec x y h = h
+phases PhInterrupt x y h = absurd (grind_qf only h)
+phases PhJammed x y h = absurd (grind_qf only h)
+
+runs_in : (p : CpuPhase) (x y : Bool)
+    → elim p as (λ _. Bool) [ | PhFetch ↦ x | PhExec ↦ y | _ ↦ false ] ≡ true
+    → Runs_in p
+runs_in PhFetch x y h = inl refl
+runs_in PhExec x y h = inr refl
+runs_in PhInterrupt x y h = absurd (grind_qf only h)
+runs_in PhJammed x y h = absurd (grind_qf only h)
+
+goes_there : (env : Env) (nmi irq : Bool) (ane lxa : ℕ) (c : Core) (d : ℕ)
+    → goes env c d ≡ true
+    → Runs_in c.phase × (calm env.map.irq c.p ≡ true)
+      × (admitted (cpu_on nmi irq ane lxa c) d ≡ true)
+unfolding goes admitted
+goes_there env nmi irq ane lxa c d h =
+    let k = snd_true _ _ h in
+    let j = snd_true _ _ k in
+    (runs_in c.phase (is_official_opcode d) (is_official_exec c.mode c.op) j,
+     fst_true _ _ k,
+     phases c.phase (is_official_opcode d) (is_official_exec c.mode c.op) j)
+
+pub step_there : (env : Env) (nmi : Bool) (ane lxa t : ℕ) (s s1 : Stage)
+    → CoreByteValid s.core
+    → advance env t s ≡ some s1
+    → step env nmi t (world nmi env.map.irq ane lxa s) ≡ some (world nmi env.map.irq ane lxa s1)
+step_there env nmi ane lxa t s s1 hv h =
+    let irq = env.map.irq in
+    let w = world nmi irq ane lxa s in
+    let to = world nmi irq ane lxa in
+    elim (advance_did env t s s1 h) [
+      | inl (a, d, hp, hr, hg, e) ↦
+          let (hi, hc, hd) = goes_there env nmi irq ane lxa s.core d hg in
+          let ea : bus_addr (core_pins s.core) ≡ a = ap bus_addr hp in
+          let small : a < 65536 = omega (ea, core_pins_addr_lt s.core hv) in
+          let e1 : a ≡ a % 65536 = omega small in
+          let e2 : false ≡ leb 65536 a = sym ((leb-eq-false_iff 65536 a).1 small) in
+          on_read env nmi t w (pins_of s.core) a d (pins_there nmi irq ane lxa s.core)
+              (ap bus_write hp) ea hr hd
+          ∙ ap (λ c. some (record (step_read env nmi t w a d) { cpu = c }))
+              (clock_there nmi irq ane lxa s.core d hi hc)
+          ∙ ap (λ n. some (record (to (after_read env t s a d)) { last = n; wrote = false })) e1
+          ∙ ap (λ b. some (record (to (after_read env t s a d)) { wrote = b })) e2
+          ∙ ap (λ x. some (to x)) (sym e)
+      | inr (a, d, hp, ht, hg, e) ↦
+          let (hi, hc, hd) = goes_there env nmi irq ane lxa s.core d hg in
+          let ea : bus_addr (core_pins s.core) ≡ a = ap bus_addr hp in
+          let small : a < 65536 = omega (ea, core_pins_addr_lt s.core hv) in
+          let e1 : a ≡ (a + 65536) % 65536 = omega small in
+          let e2 : true ≡ leb 65536 (a + 65536) =
+            sym ((leb-eq-true_iff 65536 (a + 65536)).1 omega) in
+          on_write env nmi t w (pins_of s.core) a d (pins_there nmi irq ane lxa s.core)
+              (ap bus_write hp) ea (core_pins_data_exact_write s.core a d hp) ht hd
+          ∙ ap (λ c. some (record (step_write env nmi w a d) { cpu = c }))
+              (clock_there nmi irq ane lxa s.core d hi hc)
+          ∙ ap (λ n. some (record (to (after_write env s a d)) { last = n; wrote = true })) e1
+          ∙ ap (λ b. some (record (to (after_write env s a d)) { wrote = b })) e2
+          ∙ ap (λ x. some (to x)) (sym e)
+    ]
+
+-- ---------------------------------------------------------------------------
+-- The first step
+-- ---------------------------------------------------------------------------
+
+-- The registers of the processor, as `regs_of` in `block.rt` takes them.
+abbrev pub regs_from : Cpu → Regs
+regs_from c = record {
+  a = c.a; x = c.x; y = c.y; s = c.s; p = c.p; pc = c.pc;
+  ptr = c.ptr; addr_lo = c.addr_lo; addr_hi = c.addr_hi; «data» = c.«data»; crossed = c.crossed;
+  code = 0; t = 0; last = 0; polled = 0; changed = false;
+}
+
+abbrev pub stage_from : Cpu → List ℕ → List ℕ → Stage
+stage_from c ram wram =
+    stage (seat_of (ik_of_cpu c.int_kind) c.vec_nmi 0) (regs_from c) ram wram 0
+
+-- What `may_start` says, one by one.
+pub starts : (c : Cpu) (nmi irq : Bool) → may_start c nmi irq ≡ true
+    → (c.phase ≡ Fetch) × (c.nmi_pending ≡ false) × ((nmi && not c.nmi_prev) ≡ false)
+      × (c.reset_prev ≡ false) × (c.run_nmi ≡ false) × (c.run_irq ≡ false)
+      × (calm irq c.p ≡ true)
+unfolding may_start
+starts c nmi irq h =
+    let h6 = fst_true _ _ h in
+    let h5 = fst_true _ _ h6 in
+    let h4 = fst_true _ _ h5 in
+    let h3 = fst_true _ _ h4 in
+    let h2 = fst_true _ _ h3 in
+    let off : (b : Bool) → not b ≡ true → b ≡ false =
+      λ b. elim b as (λ x. not x ≡ true → x ≡ false) [
+        | true ↦ λ bad. absurd (grind_qf only bad)
+        | false ↦ λ _. refl
+      ] in
+    let fetch : (p : Phase)
+        → elim p as (λ _. Bool) [ | Fetch ↦ true | _ ↦ false ] ≡ true → p ≡ Fetch =
+      λ p. elim p as (λ x. elim x as (λ _. Bool) [ | Fetch ↦ true | _ ↦ false ] ≡ true → x ≡ Fetch) [
+        | Fetch ↦ λ _. refl
+        | Exec ↦ λ bad. absurd (grind_qf only bad)
+        | Interrupt ↦ λ bad. absurd (grind_qf only bad)
+        | Jammed ↦ λ bad. absurd (grind_qf only bad)
+      ] in
+    (fetch c.phase (fst_true _ _ h2), off c.nmi_pending (snd_true _ _ h2),
+     off (nmi && not c.nmi_prev) (snd_true _ _ h3), off c.reset_prev (snd_true _ _ h4),
+     off c.run_nmi (snd_true _ _ h5), off c.run_irq (snd_true _ _ h6), snd_true _ _ h)
+
+-- In front of an opcode fetch, with anything in what the fetch overwrites.
+abbrev idle : Cpu → ℕ → ℕ → ℕ → ℕ → Core
+idle c o m p n = record (abs_cpu c) { phase = PhFetch; opcode = o; mode = m; op = p; step = n }
+
+abbrev decoded : Cpu → ℕ → Core → Option Instr → Core
+decoded c d k o = elim o [
+  | some instr ↦
+      let m = mode_tag instr.mode instr.op in
+      let p = op_tag instr.op in
+      let c1 : Core = record (idle c 0 0 0 0) {
+        opcode = d; mode = m; op = p; pc = wrap16_add c.pc 1; step = 1;
+      } in
+      cond (eqb m 33) (record c1 { phase = PhInterrupt; int_kind = IKBrk; vec_nmi = false })
+                      (record c1 { phase = PhExec })
+  | none ↦ k
+]
+
+fetches : (c : Cpu) (d o m p n : ℕ)
+    → core_clock_official (idle c o m p n) d
+      ≡ decoded c d (idle c o m p n) (decode_official d)
+fetches c d o m p n = refl
+
+official_in : (d : ℕ) → is_official_opcode d ≡ true → (i : Instr) × (decode_official d ≡ some i)
+official_in d h = named (decode_official d) refl h
+  where
+    named : (o : Option Instr) → decode_official d ≡ o
+        → elim o as (λ _. Bool) [ | some _ ↦ true | none ↦ false ] ≡ true
+        → (i : Instr) × (decode_official d ≡ some i)
+    named (some i) e _ = (i, e)
+    named none _ bad = absurd (grind_qf only bad)
+
+-- The opcode fetch forgets what came before.
+fetched : (c : Cpu) (d : ℕ)
+    → c.phase ≡ Fetch
+    → is_official_opcode d ≡ true
+    → core_clock_official (abs_cpu c) d
+      ≡ core_clock_official (core_of (seat_of (ik_of_cpu c.int_kind) c.vec_nmi 0) (regs_from c) 0) d
+fetched c d hf ho =
+    let (i, hi) = official_in d ho in
+    let k = idle c c.opcode c.seq.mode c.seq.op c.seq.step in
+    let k0 = idle c 0 (mode_of 0) (op_of 0) 0 in
+    ap (λ p. core_clock_official (record (abs_cpu c) { phase = ph_of_cpu p }) d) hf
+    ∙ fetches c d c.opcode c.seq.mode c.seq.op c.seq.step
+    ∙ ap (decoded c d k) hi
+    ∙ sym (ap (decoded c d k0) hi)
+    ∙ sym (fetches c d 0 (mode_of 0) (op_of 0) 0)
+
+abbrev drops : Core → Bool → CpuPhase → Bool
+drops k old p = elim p [
+  | PhFetch ↦ false
+  | PhExec ↦
+      let ab = (eqb k.mode 14 || eqb k.mode 17) && eqb k.step 3 in
+      let izy = eqb k.mode 23 && eqb k.step 4 in
+      cond (ab || izy) false old
+  | PhInterrupt ↦ old
+  | PhJammed ↦ old
+]
+
+abbrev latches : Bool → Bool → Bool → Bool → Bool → IntLatches
+latches nmi irq np rn ri = record {
+  nmi_prev = nmi; nmi_pending = np; irq_line = irq; run_nmi = rn; run_irq = ri; reset_prev = false;
+}
+
+clock_first : (c : Cpu) (nmi irq : Bool) (d : ℕ)
+    → may_start c nmi irq ≡ true
+    → cpu_clock_fn c d (record { irq = irq; nmi = nmi; rdy = true; reset = false })
+      ≡ cpu_on nmi irq c.ane_const c.lxa_const (core_clock_official (abs_cpu c) d)
+clock_first c nmi irq d h =
+    let (hf, hn, hedge, _, hrn, hri, _) = starts c nmi irq h in
+    let k = abs_cpu c in
+    let k1 = core_clock_official k d in
+    let build = λ (lat : IntLatches) (b : Bool). cpu_of_live k1 lat c.ane_const c.lxa_const b in
+    let drop = drops k c.rdy_dropped (ph_of_cpu c.phase) in
+    let q = λ (np rn ri : Bool). build (latches nmi irq np rn ri) false in
+    ap (λ p.
+        let st = by_phase k (lat_of_cpu c) d (lines_at nmi irq) (ph_of_cpu p) in
+        cpu_of_live st.core (record st.lat { reset_prev = false }) c.ane_const c.lxa_const drop) hf
+    ∙ ap (λ p. build (latches nmi irq (cond (nmi && not c.nmi_prev) true c.nmi_pending)
+          c.run_nmi c.run_irq) (drops k c.rdy_dropped (ph_of_cpu p))) hf
+    ∙ ap (λ b. q (cond b true c.nmi_pending) c.run_nmi c.run_irq) hedge
+    ∙ ap (λ b. q b c.run_nmi c.run_irq) hn
+    ∙ ap (λ b. q false b c.run_irq) hrn
+    ∙ ap (λ b. q false false b) hri
+
+first_there : (c : Cpu) (ram wram : List ℕ) (env : Env) (nmi : Bool) (s1 : Stage)
+    → may_start c nmi env.map.irq ≡ true
+    → c.pc < 65536
+    → advance env 0 (stage_from c ram wram) ≡ some s1
+    → step env nmi 0 (start c ram wram)
+      ≡ some (world nmi env.map.irq c.ane_const c.lxa_const s1)
+unfolding goes admitted
+first_there c ram wram env nmi s1 hs hpc h =
+    let irq = env.map.irq in
+    let s = stage_from c ram wram in
+    let w = start c ram wram in
+    let to = world nmi irq c.ane_const c.lxa_const in
+    let (hf, _, _, hr0, _, _, _) = starts c nmi irq hs in
+    let bus = ap (λ p. core_pins (record (abs_cpu c) { phase = ph_of_cpu p })) hf in
+    elim (advance_did env 0 s s1 h) [
+      | inl (a, d, hp, hr, hg, e) ↦
+          let ea : c.pc ≡ a = ap bus_addr hp in
+          let small : a < 65536 = omega (ea, hpc) in
+          let e1 : a ≡ a % 65536 = omega small in
+          let e2 : false ≡ leb 65536 a = sym ((leb-eq-false_iff 65536 a).1 small) in
+          let ho : is_official_opcode d ≡ true = snd_true _ _ (snd_true _ _ hg) in
+          let hd : admitted c d ≡ true =
+            ap (λ b. not b && elim c.phase as (λ _. Bool) [
+                | Fetch ↦ is_official_opcode d
+                | Exec ↦ is_official_exec c.seq.mode c.seq.op
+                | _ ↦ false
+              ]) hr0
+            ∙ ap (λ (p : Phase). elim p as (λ _. Bool) [
+                | Fetch ↦ is_official_opcode d
+                | Exec ↦ is_official_exec c.seq.mode c.seq.op
+                | _ ↦ false
+              ]) hf
+            ∙ ho in
+          on_read env nmi 0 w (pins_of (abs_cpu c)) a d refl
+              (ap bus_write bus) (ap bus_addr bus ∙ ea) hr hd
+          ∙ ap (λ k. some (record (step_read env nmi 0 w a d) { cpu = k }))
+              (clock_first c nmi irq d hs
+                ∙ ap (cpu_on nmi irq c.ane_const c.lxa_const) (fetched c d hf ho))
+          ∙ ap (λ n. some (record (to (after_read env 0 s a d)) { last = n; wrote = false })) e1
+          ∙ ap (λ b. some (record (to (after_read env 0 s a d)) { wrote = b })) e2
+          ∙ ap (λ x. some (to x)) (sym e)
+      | inr (a, d, hp, _, _, _) ↦
+          let bad : false ≡ true = ap bus_write hp in
+          absurd (grind_qf only bad)
+    ]
+
+-- ---------------------------------------------------------------------------
+-- All of them
+-- ---------------------------------------------------------------------------
+
+abbrev then_step : Env → Bool → ℕ → Option World → Option World
+then_step env nmi t o = elim o [ | some w ↦ step env nmi t w | none ↦ none ]
+
+steps_there : (c : Cpu) (ram wram : List ℕ) (env : Env) (nmi : Bool) (n : ℕ) (s1 : Stage)
+    → may_start c nmi env.map.irq ≡ true
+    → c.pc < 65536
+    → CoreByteValid (stage_from c ram wram).core
+    → go env 0 (suc n) (stage_from c ram wram) ≡ some s1
+    → steps env nmi 0 (suc n) (start c ram wram)
+      ≡ some (world nmi env.map.irq c.ane_const c.lxa_const s1)
+unfolding steps
+steps_there c ram wram env nmi zero s1 hs hpc hv h =
+    let s = stage_from c ram wram in
+    let (m, h0, h1) = go_last env 0 zero s s1 h in
+    first_there c ram wram env nmi s1 hs hpc
+        (ap (advance env 0) (go_none env 0 s m h0) ∙ h1)
+steps_there c ram wram env nmi (suc n) s1 hs hpc hv h =
+    let s = stage_from c ram wram in
+    let (m, h0, h1) = go_last env 0 (suc n) s s1 h in
+    ap (then_step env nmi (0 + suc n)) (steps_there c ram wram env nmi n m hs hpc hv h0)
+    ∙ step_there env nmi c.ane_const c.lxa_const (0 + suc n) m s1
+        (go_valid env 0 (suc n) s m hv h0) h1
+
+counted : (c : Cpu) (ram wram : List ℕ) (env : Env) (nmi : Bool) (n : ℕ) (s1 : Stage)
+    → 0 < n
+    → may_start c nmi env.map.irq ≡ true
+    → c.pc < 65536
+    → CoreByteValid (stage_from c ram wram).core
+    → go env 0 n (stage_from c ram wram) ≡ some s1
+    → steps env nmi 0 n (start c ram wram)
+      ≡ some (world nmi env.map.irq c.ane_const c.lxa_const s1)
+counted c ram wram env nmi zero s1 hn _ _ _ _ = absurd (omega hn)
+counted c ram wram env nmi (suc n) s1 _ hs hpc hv h = steps_there c ram wram env nmi n s1 hs hpc hv h
+
+-- ---------------------------------------------------------------------------
+-- What `put_regs`, `put_phase` and `hold_lines` leave
+-- ---------------------------------------------------------------------------
+
+abbrev held : Cpu → Regs → ℕ → Bool → Bool
+    → Phase → IntKind → Bool → Bool → Bool → Bool → Cpu
+held c r step nmi irq ph ik np rn ri rp = record {
+  a = r.a; x = r.x; y = r.y; s = r.s; p = r.p; pc = r.pc;
+  ane_const = c.ane_const; lxa_const = c.lxa_const;
+  phase = ph; opcode = r.code;
+  seq = record { mode = mode_of r.code; op = op_of r.code; step = step };
+  ptr = r.ptr; addr_lo = r.addr_lo; addr_hi = r.addr_hi; «data» = r.«data»; crossed = r.crossed;
+  int_kind = ik; vec_nmi = c.vec_nmi;
+  nmi_prev = nmi; nmi_pending = np; irq_line = irq; run_nmi = rn; run_irq = ri; reset_prev = rp;
+  rdy_dropped = false;
+}
+
+phase_after : (b : Bool) → cond b Fetch Exec ≡ cpu_phase_of (cond b PhFetch PhExec)
+phase_after true = refl
+phase_after false = refl
+
+-- The processor after `put_phase`, and after `put_regs` and `put_phase`.
+abbrev pub phased : Cpu → Regs → ℕ → Cpu
+phased c r step = record c {
+  opcode = r.code;
+  seq = record { mode = mode_of r.code; op = op_of r.code; step = step };
+  phase = cond (eqb step 0) Fetch Exec;
+  rdy_dropped = false;
+}
+
+abbrev pub after_run : Cpu → Regs → ℕ → Cpu
+after_run c r step = phased (record c {
+  a = r.a; x = r.x; y = r.y; s = r.s; p = r.p; pc = r.pc;
+  ptr = r.ptr; addr_lo = r.addr_lo; addr_hi = r.addr_hi; «data» = r.«data»; crossed = r.crossed;
+}) r step
+
+held_there : (c : Cpu) (r : Regs) (step : ℕ) (nmi irq : Bool)
+    → may_start c nmi irq ≡ true
+    → cpu_on nmi irq c.ane_const c.lxa_const
+        (core_of (seat_of (ik_of_cpu c.int_kind) c.vec_nmi r.code) r step)
+      ≡ hold (after_run c r step) nmi irq
+held_there c r step nmi irq h =
+    let (_, hn, _, hr, hrn, hri, _) = starts c nmi irq h in
+    let ph = cond (eqb step 0) Fetch Exec in
+    let ik = c.int_kind in
+    sym
+      (ap (λ p. held c r step nmi irq p ik c.nmi_pending c.run_nmi c.run_irq c.reset_prev)
+          (phase_after (eqb step 0))
+       ∙ ap (λ i. held c r step nmi irq (cpu_phase_of (cond (eqb step 0) PhFetch PhExec)) i
+              c.nmi_pending c.run_nmi c.run_irq c.reset_prev)
+          (sym (ik_of_cpu_roundtrip ik))
+       ∙ ap (λ b. held c r step nmi irq (cpu_phase_of (cond (eqb step 0) PhFetch PhExec))
+              (cpu_int_kind_of (ik_of_cpu ik)) b c.run_nmi c.run_irq c.reset_prev) hn
+       ∙ ap (λ b. held c r step nmi irq (cpu_phase_of (cond (eqb step 0) PhFetch PhExec))
+              (cpu_int_kind_of (ik_of_cpu ik)) false b c.run_irq c.reset_prev) hrn
+       ∙ ap (λ b. held c r step nmi irq (cpu_phase_of (cond (eqb step 0) PhFetch PhExec))
+              (cpu_int_kind_of (ik_of_cpu ik)) false false b c.reset_prev) hri
+       ∙ ap (λ b. held c r step nmi irq (cpu_phase_of (cond (eqb step 0) PhFetch PhExec))
+              (cpu_int_kind_of (ik_of_cpu ik)) false false false b) hr)
+
+-- Instructions in a row, as steps of the whole processor.
+pub run_there : (c : Cpu) (ram wram ram1 wram1 : List ℕ) (env : Env) (nmi : Bool)
+    (r : Regs) (step : ℕ)
+    → may_start c nmi env.map.irq ≡ true
+    → Fine (regs_from c)
+    → Went env (regs_from c) ram wram r ram1 wram1 step
+    → step ≤ 5
+    → 0 < r.t
+    → steps env nmi 0 r.t (start c ram wram)
+      ≡ some (record {
+          cpu = hold (after_run c r step) nmi env.map.irq; ram = ram1; wram = wram1;
+          last = r.last % 65536; wrote = leb 65536 r.last; polled = r.polled;
+        })
+unfolding Went arrives
+run_there c ram wram ram1 wram1 env nmi r step hs hf h hstep ht =
+    let kind = ik_of_cpu c.int_kind in
+    let vec = c.vec_nmi in
+    let irq = env.map.irq in
+    let (n, hn, k) = h kind vec in
+    let e : r.t ≡ n = omega hn in
+    let e1 : ltb step 8 ≡ true = (ltb-eq-true_iff step 8).1 (omega hstep) in
+    let e2 : rest step ≡ step = ap (λ b. cond b step 0) e1 in
+    ap (λ i. steps env nmi 0 i (start c ram wram)) e
+    ∙ counted c ram wram env nmi n (stage (seat_of kind vec r.code) r ram1 wram1 (rest step))
+        (omega (e, ht)) hs hf.5 (stage_valid kind vec (regs_from c) 0 0 hf omega omega) k
+    ∙ ap (λ i. some (world nmi irq c.ane_const c.lxa_const
+          (stage (seat_of kind vec r.code) r ram1 wram1 i))) e2
+    ∙ ap (λ x. some (record (world nmi irq c.ane_const c.lxa_const
+          (stage (seat_of kind vec r.code) r ram1 wram1 step)) { cpu = x }))
+        (held_there c r step nmi irq hs)
