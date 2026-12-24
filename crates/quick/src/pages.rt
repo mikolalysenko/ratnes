@@ -8,6 +8,7 @@ use cart::board::read_chr;
 use cpu::Pins;
 use cpu::block::{Map, NONE};
 use cart::{own, plain, rules};
+use ppu::{many, timing, Ppu};
 
 /// Marks a pattern page in the console's video memory, or a nametable in
 /// character memory.
@@ -59,6 +60,10 @@ pub struct Pages {
     pub extended: bool,
     /// Whether the board's clock may change the program's banks.
     pub turns: bool,
+    /// Whether `refresh_wide` will do.
+    wide: bool,
+    /// Whether the picture's pages may have changed since they were read.
+    stale: bool,
     /// Whether the board hears writes to the controllers.
     pub hears_out: bool,
     /// Whether the program's banks follow the picture chip's address now.
@@ -124,6 +129,8 @@ impl Pages {
             steady: true,
             extended: false,
             turns: false,
+            wide: rules::wide_banks(cart) && cart.rom.prg.len() & 0x1FFF == 0 && cart.rom.prg.len() <= 0x10_0000,
+            stale: true,
             hears_out: plain::hears_out(cart),
             looks: false,
             rests: false,
@@ -147,7 +154,7 @@ impl Pages {
     /// Reads the cartridge's banks again.
     pub fn refresh(&mut self, cart: &Cart) {
         self.refresh_program(cart);
-        self.refresh_picture(cart);
+        self.stale = true;
     }
 
     /// The same after a write that may have left the program's as they were.
@@ -155,7 +162,16 @@ impl Pages {
         if !keeps {
             self.refresh_program(cart);
         }
-        self.refresh_picture(cart);
+        self.stale = true;
+    }
+
+    /// Reads the picture's banks again if they may have changed and the
+    /// picture chip may fetch something before the next event.
+    pub fn ready(&mut self, cart: &Cart, ppu: &Ppu) {
+        if self.stale && !many::rests(ppu) || self.stale && ppu.scanline + 1 == timing::region_timing(ppu.region).pre_render_line {
+            self.refresh_picture(cart);
+            self.stale = false;
+        }
     }
 
     /// Whether the program's access has to do with the picture chip, or with
@@ -196,11 +212,10 @@ impl Pages {
             self.refresh_written(cart);
             return;
         }
-        let whole = cart.rom.prg.len() & 0xFFF == 0;
-        let mut i: usize = 0;
-        while i < 8 {
-            self.map.prg[i] = if whole && (steady >> i) & 1 != 0 { self.page(cart, 0x8000 + ((i as u16) << 12), 0) } else { NONE };
-            i += 1;
+        if self.wide && steady == 0xFF {
+            self.refresh_wide(cart);
+        } else {
+            self.refresh_each(cart, steady);
         }
         let whole_ram = cart.prg_ram.len() & 0xFFF == 0 && (self.rests || rules::steady_ram(cart));
         self.map.wram[0] = if whole_ram { self.page(cart, 0x6000, 1) } else { NONE };
@@ -209,6 +224,41 @@ impl Pages {
         if self.watched && self.map.prg[7] != cart.rom.prg.len() as u32 - 0x1000 {
             // Reads of the interrupts' addresses count, see `program`.
             self.map.prg[7] = NONE;
+        }
+    }
+
+    /// The program's banks where they are of 8 KiB or more, and the ROM has
+    /// 1 MiB at most.
+    fn refresh_wide(&mut self, cart: &Cart) {
+        let mut i: usize = 0;
+        while i < 8 {
+            let at = match cart::pages::read_with(cart, &self.prg_low, &self.ram_low, 0x8000 + ((i as u16) << 12)) {
+                Some(low) => (low as u32) << 12,
+                None => NONE,
+            };
+            self.map.prg[i] = at;
+            self.map.prg[i + 1] = if at == NONE { NONE } else { at | 0x1000 };
+            i += 2;
+        }
+    }
+
+    fn refresh_each(&mut self, cart: &Cart, steady: u8) {
+        let whole = cart.rom.prg.len() & 0xFFF == 0;
+        let pairs = match &cart.board {
+            Board::Mmc5(_) => cart.rom.prg.len() & 0x1FFF == 0 && steady == 0xFF,
+            _ => false,
+        };
+        let mut i: usize = 0;
+        while i < 8 {
+            self.map.prg[i] = if pairs && i & 1 != 0 {
+                // The other half of a bank of 8 KiB.
+                if self.map.prg[i - 1] == NONE { NONE } else { self.map.prg[i - 1] | 0x1000 }
+            } else if whole && (steady >> i) & 1 != 0 {
+                self.page(cart, 0x8000 + ((i as u16) << 12), 0)
+            } else {
+                NONE
+            };
+            i += 1;
         }
     }
 
