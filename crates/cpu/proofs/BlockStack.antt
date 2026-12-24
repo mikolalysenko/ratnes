@@ -1,0 +1,235 @@
+-- The instructions that use the stack, cycle by cycle (`exec_clock_special` in
+-- `specs/CycleStep.antt`).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use block-Regs as Regs
+from Rattle.cpu.specs.Block use Env, calm, plain, put_ram
+from Rattle.cpu.specs.BlockStage use
+    Began, Reads, Seat, Stage, arrives, core_of, core_on, mid, stage_on, steady
+from Rattle.cpu.specs.CycleStep use core_clock_official, core_pins, finish_spec, is_official_exec
+from Rattle.cpu.specs.Cycles use Write
+from Rattle.cpu.specs.Instructions use hi8, lo8, pull_s, push_s, stack_addr, u16_of
+from Rattle.cpu.specs.Ops use norm_p, set_nz_p, with_flag
+from Rattle.cpu.crate.proofs.BlockModes use ends_at, past, pc1, pc2, read_then, step_pc, write_then
+from Rattle.cpu.crate.proofs.BlockPlain use above, no, put_low_wram, takes_ram
+from Rattle.cpu.crate.proofs.BlockRun use on_read, on_write
+
+-- A write in the zero page or on the stack leaves cartridge RAM alone.
+push_then : (env : Env) (q : Seat) (r r1 : Regs) (ram wram : List ℕ)
+    (step step1 a v t2 : ℕ) (s2 : Stage)
+    → a < 8192
+    → core_pins (core_on q r step) ≡ Write a v
+    → v < 256
+    → steady env q r.p ≡ true
+    → core_clock_official (core_on q r step) v ≡ core_on q r1 step1
+    → arrives env (r.t + 1) (stage_on q (past r r1 (a + 65536)) (put_ram ram a v) wram step1) t2 s2
+    → arrives env r.t (stage_on q r ram wram step) t2 s2
+push_then env q r r1 ram wram step step1 a v t2 s2 ha hp hv hs hc h =
+    write_then env q r r1 ram wram step step1 a v t2 s2 hp (takes_ram env.map wram a ha) hv hs hc
+        (subst (λ w. arrives env (r.t + 1)
+                (stage_on q (past r r1 (a + 65536)) (put_ram ram a v) w step1) t2 s2)
+          (sym (put_low_wram env.map wram a v ha)) h)
+
+-- What lies above the work RAM doesn't see a push.
+pub plain_high : (env : Env) (ram ram1 wram : List ℕ) (a : ℕ)
+    → 8192 ≤ a → plain env ram1 wram a ≡ plain env ram wram a
+unfolding plain
+plain_high env ram ram1 wram a h =
+    no (ltb a 8192) _ _ _ (above a 8192 h) (sym (no (ltb a 8192) _ _ _ (above a 8192 h) refl))
+
+-- JSR
+pub jsr_began : (env : Env) (op to v : ℕ) (r0 : Regs) (ram wram : List ℕ)
+    → to < 65536
+    → 8192 ≤ pc2 r0
+    → plain env ram wram (pc1 r0) ≡ some (to % 256)
+    → plain env ram wram (pc2 r0) ≡ some (to / 256)
+    → Reads env ram wram (stack_addr r0.s) v
+    → Began env 28 op r0 ram wram
+        (record r0 {
+          addr_lo = to % 256; pc = to; s = push_s (push_s r0.s); t = r0.t + 6; last = pc2 r0;
+        })
+        (put_ram (put_ram ram (stack_addr r0.s) (hi8 (pc2 r0)))
+          (stack_addr (push_s r0.s)) (lo8 (pc2 r0)))
+        wram 0
+unfolding Began
+jsr_began env op to v r0 ram wram hlt hb h1 h2 hv q0 hs =
+    let q : Seat = record q0 { mode = 28; op = op } in
+    let s1 = push_s r0.s in
+    let s2 = push_s s1 in
+    let hi = hi8 (pc2 r0) in
+    let lo = lo8 (pc2 r0) in
+    let ram1 = put_ram ram (stack_addr r0.s) hi in
+    let ram2 = put_ram ram1 (stack_addr s1) lo in
+    let r = mid r0 1 1 r0.pc in
+    let ra : Regs = record r { addr_lo = to % 256; pc = pc2 r0 } in
+    let rb = past r ra (pc1 r0) in
+    let rc = past rb rb (stack_addr r0.s) in
+    let rd = past rc (record rc { s = s1 }) (stack_addr r0.s + 65536) in
+    let re = past rd (record rd { s = s2 }) (stack_addr s1 + 65536) in
+    let rf : Regs = record re { pc = to } in
+    let h3 : plain env ram2 wram (pc2 r0) ≡ some (to / 256) =
+      plain_high env ram ram2 wram (pc2 r0) hb ∙ h2 in
+    let hw : u16_of (to % 256) (to / 256) ≡ to = omega hlt in
+    ends_at env (r0.t + 1) (re.t + 1) (pc2 r0) _ q re rf _ ram2 wram
+        (read_then env q r ra ram wram 1 2 (pc1 r0) (to % 256) _ _ refl (omega, h1) hs
+          (ap (λ pc. core_on q (record ra { pc = pc }) 2) (step_pc r0.pc 1))
+        (read_then env q rb rb ram wram 2 3 (stack_addr r0.s) v _ _ refl hv hs refl
+        (push_then env q rc (record rc { s = s1 }) ram wram 3 4 (stack_addr r0.s) hi _ _
+          omega refl omega hs refl
+        (push_then env q rd (record rd { s = s2 }) ram1 wram 4 5 (stack_addr s1) lo _ _
+          omega refl omega hs refl
+        (on_read env q re ram2 wram 5 (pc2 r0) (to / 256) (core_of q rf 0) refl (omega hlt, h3) hs
+          (ap (λ pc. core_of q (record re { pc = pc }) 0) hw))))))
+        (ap (λ t. record rf { t = t; last = pc2 r0 }) omega)
+
+-- RTS
+pub rts_began : (env : Env) (op v w lo hi to x : ℕ) (r0 : Regs) (ram wram : List ℕ)
+    → Reads env ram wram (pc1 r0) v
+    → Reads env ram wram (stack_addr r0.s) w
+    → Reads env ram wram (stack_addr (pull_s r0.s)) lo
+    → Reads env ram wram (stack_addr (pull_s (pull_s r0.s))) hi
+    → to ≡ u16_of lo hi
+    → Reads env ram wram to x
+    → Began env 29 op r0 ram wram
+        (record r0 {
+          s = pull_s (pull_s r0.s); addr_lo = lo; pc = (to + 1) % 65536; t = r0.t + 6; last = to;
+        }) ram wram 0
+unfolding Began
+rts_began env op v w lo hi to x r0 ram wram hv hw hl hh ht hx q0 hs =
+    let q : Seat = record q0 { mode = 29; op = op } in
+    let s1 = pull_s r0.s in
+    let s2 = pull_s s1 in
+    let r = mid r0 1 1 r0.pc in
+    let ra = past r r (pc1 r0) in
+    let rb = past ra (record ra { s = s1 }) (stack_addr r0.s) in
+    let rc = past rb (record rb { addr_lo = lo; s = s2 }) (stack_addr s1) in
+    let rd = past rc (record rc { pc = to }) (stack_addr s2) in
+    let re : Regs = record rd { pc = (to + 1) % 65536 } in
+    ends_at env (r0.t + 1) (rd.t + 1) to _ q rd re _ ram wram
+        (read_then env q r r ram wram 1 2 (pc1 r0) v _ _ refl hv hs refl
+        (read_then env q ra (record ra { s = s1 }) ram wram 2 3 (stack_addr r0.s) w _ _ refl hw hs refl
+        (read_then env q rb (record rb { addr_lo = lo; s = s2 }) ram wram 3 4 (stack_addr s1) lo _ _
+          refl hl hs refl
+        (read_then env q rc (record rc { pc = to }) ram wram 4 5 (stack_addr s2) hi _ _ refl hh hs
+          (ap (λ pc. core_on q (record rc { pc = pc }) 5) (sym ht))
+        (on_read env q rd ram wram 5 to x (core_of q re 0) refl hx hs refl)))))
+        (ap (λ t. record re { t = t; last = to }) omega)
+
+-- RTI, with the interrupt line high.
+quiet : (env : Env) (q : Seat) (p p1 : ℕ)
+    → env.map.irq ≡ false → steady env q p ≡ true → steady env q p1 ≡ true
+unfolding steady calm
+quiet env q p p1 hi h =
+    let e : (cond env.map.irq (eqb ((p / 4) % 2) 1) true && is_official_exec q.mode q.op)
+        ≡ is_official_exec q.mode q.op =
+      ap (λ b. cond b (eqb ((p / 4) % 2) 1) true && is_official_exec q.mode q.op) hi in
+    ap (λ b. cond b (eqb ((p1 / 4) % 2) 1) true && is_official_exec q.mode q.op) hi ∙ sym e ∙ h
+
+pub rti_began : (env : Env) (op v w d lo hi to : ℕ) (r0 : Regs) (ram wram : List ℕ)
+    → env.map.irq ≡ false
+    → Reads env ram wram (pc1 r0) v
+    → Reads env ram wram (stack_addr r0.s) w
+    → Reads env ram wram (stack_addr (pull_s r0.s)) d
+    → Reads env ram wram (stack_addr (pull_s (pull_s r0.s))) lo
+    → Reads env ram wram (stack_addr (pull_s (pull_s (pull_s r0.s)))) hi
+    → to ≡ u16_of lo hi
+    → Began env 30 op r0 ram wram
+        (record r0 {
+          p = norm_p d; s = pull_s (pull_s (pull_s r0.s)); addr_lo = lo; pc = to;
+          t = r0.t + 6; last = stack_addr (pull_s (pull_s (pull_s r0.s)));
+        }) ram wram 0
+unfolding Began
+rti_began env op v w d lo hi to r0 ram wram hi0 hv hw hd hl hh ht q0 hs =
+    let q : Seat = record q0 { mode = 30; op = op } in
+    let s1 = pull_s r0.s in
+    let s2 = pull_s s1 in
+    let s3 = pull_s s2 in
+    let r = mid r0 1 1 r0.pc in
+    let ra = past r r (pc1 r0) in
+    let rb = past ra (record ra { s = s1 }) (stack_addr r0.s) in
+    let rc = past rb (record rb { p = norm_p d; s = s2 }) (stack_addr s1) in
+    let rd = past rc (record rc { addr_lo = lo; s = s3 }) (stack_addr s2) in
+    let re : Regs = record rd { pc = to } in
+    let hq : steady env q (norm_p d) ≡ true = quiet env q r0.p (norm_p d) hi0 hs in
+    ends_at env (r0.t + 1) (rd.t + 1) (stack_addr s3) _ q rd re _ ram wram
+        (read_then env q r r ram wram 1 2 (pc1 r0) v _ _ refl hv hs refl
+        (read_then env q ra (record ra { s = s1 }) ram wram 2 3 (stack_addr r0.s) w _ _ refl hw hs refl
+        (read_then env q rb (record rb { p = norm_p d; s = s2 }) ram wram 3 4 (stack_addr s1) d _ _
+          refl hd hs refl
+        (read_then env q rc (record rc { addr_lo = lo; s = s3 }) ram wram 4 5 (stack_addr s2) lo _ _
+          refl hl hq refl
+        (on_read env q rd ram wram 5 (stack_addr s3) hi (core_of q re 0) refl hh hq
+          (ap (λ pc. core_of q (record rd { pc = pc }) 0) (sym ht)))))))
+        (ap (λ t. record re { t = t; last = stack_addr s3 }) omega)
+
+-- PHA and PHP
+abbrev pub pushed : ℕ → Regs → ℕ
+pushed op r = cond (eqb op 59) (with_flag (with_flag r.p 32 true) 16 true) r.a
+
+pub push_began : (env : Env) (op v x : ℕ) (r0 : Regs) (ram wram : List ℕ)
+    → Reads env ram wram (pc1 r0) v
+    → x ≡ pushed op r0
+    → x < 256
+    → Began env 31 op r0 ram wram
+        (record r0 {
+          «data» = x; s = push_s r0.s; pc = pc1 r0; t = r0.t + 3; last = stack_addr r0.s + 65536;
+        }) (put_ram ram (stack_addr r0.s) x) wram 0
+unfolding Began
+push_began env op v x r0 ram wram hv hx hlt q0 hs =
+    let q : Seat = record q0 { mode = 31; op = op } in
+    let a = stack_addr r0.s in
+    let r = mid r0 1 1 r0.pc in
+    let ra = past r (record r { «data» = x }) (pc1 r0) in
+    let rb : Regs = record ra { s = push_s r0.s } in
+    let ha : a < 8192 = omega in
+    ends_at env (r0.t + 1) (ra.t + 1) (a + 65536) _ q ra rb _ (put_ram ram a x) wram
+        (read_then env q r (record r { «data» = x }) ram wram 1 2 (pc1 r0) v _ _ refl hv hs
+          (ap (λ y. core_on q (record r { «data» = y }) 2) (sym hx))
+        (subst (λ w. arrives env ra.t (stage_on q ra ram wram 2) (ra.t + 1) (record {
+                core = core_of q rb 0; ram = put_ram ram a x; wram = w; last = a + 65536;
+                polled = ra.polled;
+              }))
+          (put_low_wram env.map wram a x ha)
+          (on_write env q ra ram wram 2 a x (core_of q rb 0) refl (takes_ram env.map wram a ha)
+            hlt hs refl)))
+        (ap (λ t. record rb { t = t; last = a + 65536 }) omega)
+
+-- PLA and PLP
+abbrev pub pulled : ℕ → Regs → ℕ → Regs
+pulled op r d = record r {
+  a = cond (eqb op 61) r.a d;
+  p = cond (eqb op 61) (norm_p d) (set_nz_p r.p d);
+}
+
+pull_shape : (q : Seat) (r : Regs) (d : ℕ) (b : Bool)
+    → finish_spec (cond b (record (core_on q r 3) { p = norm_p d })
+          (record (core_on q r 3) { a = d; p = set_nz_p r.p d }))
+      ≡ core_of q (record r { a = cond b r.a d; p = cond b (norm_p d) (set_nz_p r.p d) }) 0
+pull_shape q r d true = refl
+pull_shape q r d false = refl
+
+pub pull_began : (env : Env) (op v w d : ℕ) (r0 : Regs) (ram wram : List ℕ)
+    → Reads env ram wram (pc1 r0) v
+    → Reads env ram wram (stack_addr r0.s) w
+    → Reads env ram wram (stack_addr (pull_s r0.s)) d
+    → Began env 32 op r0 ram wram
+        (mid (record (pulled op r0 d) { s = pull_s r0.s }) 1 4 (stack_addr (pull_s r0.s))) ram wram 0
+unfolding Began
+pull_began env op v w d r0 ram wram hv hw hd q0 hs =
+    let q : Seat = record q0 { mode = 32; op = op } in
+    let s1 = pull_s r0.s in
+    let r = mid r0 1 1 r0.pc in
+    let ra = past r r (pc1 r0) in
+    let rb = past ra (record ra { s = s1 }) (stack_addr r0.s) in
+    let rc = pulled op rb d in
+    ends_at env (r0.t + 1) (rb.t + 1) (stack_addr s1) _ q rb rc _ ram wram
+        (read_then env q r r ram wram 1 2 (pc1 r0) v _ _ refl hv hs refl
+        (read_then env q ra (record ra { s = s1 }) ram wram 2 3 (stack_addr r0.s) w _ _ refl hw hs refl
+        (on_read env q rb ram wram 3 (stack_addr s1) d (core_of q rc 0) refl hd hs
+          (pull_shape q rb d (eqb op 61)))))
+        (ap (λ t. record rc { t = t; last = stack_addr s1 }) omega)
