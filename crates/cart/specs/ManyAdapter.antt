@@ -1,0 +1,813 @@
+-- The Famicom Disk System's timer, watchdog and drive after many clocks, as `src/disk_many.rt` works them out.
+-- https://www.nesdev.org/wiki/Family_Computer_Disk_System
+--
+-- That the three have nothing to do with one another, nor with the sound unit, is in `FdsParts.antt`.
+
+from Prim.Native.Nat use min, suc, zero, ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.specs.Fds use
+    fds_arrive, fds_at, fds_clock_link, fds_clock_timer, fds_clock_watchdog, fds_cpu_clock_vram, fds_drive_go,
+    fds_go_on, fds_irq, fds_is_protected, fds_link_load, fds_mask, fds_misc_word, fds_next_crc, fds_next_out,
+    fds_read_bit, fds_send_bit, fds_take_bit, fds_transfers, fds_turns, fds_write_bit
+from Rattle.cart.specs.FdsParts use
+    either_way, fds_bit, fds_link_clock, fds_linked, fds_own, fds_own_each, fds_own_parts, fds_thirds, fds_timed,
+    fds_watched, link_own
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_append, iterate_calm, iterate_first, iterate_fixed, iterate_none,
+    iterate_step
+from Rattle.cart.specs.ManyCounters use quiet_forever
+from Rattle.cart.types use
+    Board, Cart, board-fds-Fds as Fds, board-fds_drive-FdsDrive as FdsDrive, board-fds_drive-FdsLink as FdsLink
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_xor, cond, eqb, false, leb, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌≡◌, ◌≤◌, ◌||◌
+from native.Nat use mod-eq_of_lt, mod-lt, mod_self, suc-mod
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- The timer
+-- ============================================================================
+
+-- Theorem: it stands still unless bit 1 of $4022 has started it.
+pub timer_off : (n : ℕ) (b : Fds) → b.timer_on ≡ false → fds_timed n b ≡ b
+timer_off n b off = iterate_fixed fds_clock_timer b (if_false _ b off) n
+
+timer_steps : (b : Fds) → b.timer_on ≡ true → 0 < b.count → fds_clock_timer b ≡ record b { count = b.count - 1 }
+timer_steps b on some =
+    let more : eqb b.count 0 ≡ false = grind only (some) in
+    if_true _ b on ∙ if_false _ (record b { count = b.count - 1 }) more
+
+-- As it interrupts it starts again, or stops.
+abbrev pub timer_rung : Fds → Fds
+timer_rung b = record b { timer_irq = true; count = b.reload; timer_on = b.timer_repeats }
+
+timer_rings : (b : Fds) → b.timer_on ≡ true → b.count ≡ 0 → fds_clock_timer b ≡ timer_rung b
+timer_rings b on none =
+    let over : eqb b.count 0 ≡ true = grind only (none) in
+    if_true _ b on ∙ if_true (timer_rung b) _ over
+
+-- Theorem: up to there it counts down.
+pub timer_counts : (n : ℕ) (b : Fds) → b.timer_on ≡ true → n ≤ b.count
+    → fds_timed n b ≡ record b { count = b.count - n }
+timer_counts zero b on le =
+    let all : b.count ≡ b.count - 0 = omega in
+    iterate_none fds_clock_timer b ∙ (λ i. record b { count = all i })
+timer_counts (suc n) b on le =
+    let some : 0 < b.count - n = omega only (le) in
+    let less : b.count - n - 1 ≡ b.count - suc n = omega in
+    iterate_step fds_clock_timer n b
+    ∙ ap fds_clock_timer (timer_counts n b on (omega only (le)))
+    ∙ timer_steps (record b { count = b.count - n }) on some
+    ∙ (λ i. record b { count = less i })
+
+-- One that starts again goes round and round.
+timer_rounds : (n : ℕ) (b : Fds) → b.timer_on ≡ true → b.timer_repeats ≡ true → b.timer_irq ≡ true
+    → b.count ≡ b.reload
+    → fds_timed n b ≡ record b { count = b.reload - n % (b.reload + 1) }
+timer_rounds zero b on again irq full =
+    let none : 0 % (b.reload + 1) ≡ 0 = mod-eq_of_lt omega in
+    let all : b.count ≡ b.reload - 0 % (b.reload + 1) = omega only (full, none) in
+    iterate_none fds_clock_timer b ∙ (λ i. record b { count = all i })
+timer_rounds (suc n) b on again irq full =
+    let r : ℕ = n % (b.reload + 1) in
+    let low : r < b.reload + 1 = mod-lt n omega in
+    let next : suc n % (b.reload + 1) ≡ suc r % (b.reload + 1) = suc-mod n (b.reload + 1) in
+    let x : Fds = record b { count = b.reload - r } in
+    iterate_step fds_clock_timer n b
+    ∙ ap fds_clock_timer (timer_rounds n b on again irq full)
+    ∙ elim (either (eqb r b.reload)) [
+        inl last ↦
+            let there : r ≡ b.reload = grind only (last) in
+            let whole : suc r ≡ b.reload + 1 = omega only (there) in
+            let over : suc r % (b.reload + 1) ≡ 0 =
+                ap (λ (k : ℕ). k % (b.reload + 1)) whole ∙ mod_self (b.reload + 1) in
+            let none : b.reload - r ≡ 0 = omega only (there) in
+            let start : b.reload ≡ b.reload - suc n % (b.reload + 1) = omega only (next, over) in
+            timer_rings x on none
+            ∙ (λ i. record b { timer_irq = sym irq i; count = start i; timer_on = (again ∙ sym on) i })
+        | inr before ↦
+            let less : r < b.reload = grind only (before, low) in
+            let some : 0 < b.reload - r = omega only (less) in
+            let on_by : suc r % (b.reload + 1) ≡ suc r = mod-eq_of_lt (omega only (less)) in
+            let count : b.reload - r - 1 ≡ b.reload - suc n % (b.reload + 1) = omega only (next, on_by) in
+            timer_steps x on some ∙ (λ i. record b { count = count i })
+    ]
+
+timer_over : (n : ℕ) (b : Fds) → b.timer_on ≡ true → b.count < n
+    → fds_timed n b ≡ fds_timed (n - b.count - 1) (timer_rung b)
+timer_over n b on more =
+    let m : ℕ = n - b.count - 1 in
+    let parts : n ≡ suc b.count + m = omega only (more) in
+    let none : b.count - b.count ≡ 0 = omega in
+    ap (λ (k : ℕ). fds_timed k b) parts
+    ∙ iterate_append fds_clock_timer (suc b.count) m b
+    ∙ ap (fds_timed m)
+        (iterate_step fds_clock_timer b.count b
+        ∙ ap fds_clock_timer (timer_counts b.count b on omega)
+        ∙ timer_rings (record b { count = b.count - b.count }) on none)
+
+-- Theorem: what it has after that, once and again.
+pub timer_once : (n : ℕ) (b : Fds) → b.timer_on ≡ true → b.count < n → b.timer_repeats ≡ false
+    → fds_timed n b ≡ timer_rung b
+timer_once n b on more once = timer_over n b on more ∙ timer_off (n - b.count - 1) (timer_rung b) once
+
+pub timer_again : (n : ℕ) (b : Fds) → b.timer_on ≡ true → b.count < n → b.timer_repeats ≡ true
+    → fds_timed n b ≡ record (timer_rung b) { count = b.reload - (n - b.count - 1) % (b.reload + 1) }
+timer_again n b on more again =
+    timer_over n b on more ∙ timer_rounds (n - b.count - 1) (timer_rung b) again again refl refl
+
+-- ============================================================================
+-- The watchdog
+-- ============================================================================
+
+-- Bit 0 of $4023 has it run, and bit 7 has it interrupt.
+abbrev pub fds_watches : Fds → Bool
+fds_watches b = not (eqb (bit_and b.enable 1) 0)
+
+abbrev pub fds_bites : Fds → Bool
+fds_bites b = not (eqb (bit_and b.enable 128) 0)
+
+-- `fds_clock_watchdog` by what it looks at.
+abbrev watch_by : (on used last none armed : Bool) → Fds → Fds
+watch_by on used last none armed b =
+    let c : Fds = record b { row = cond used b.row (cond last 0 (b.row + 1)); used_ram = false } in
+    cond on
+        (cond (not used && last) (record c { watch = 3245 })
+        (cond none
+            (cond armed (record c { watch = 4095; watch_irq = true }) (record c { watch = 4095 }))
+            (record c { watch = b.watch - 1 })))
+        (record b { used_ram = false })
+
+-- Theorem: with bit 0 clear it stands still.
+pub watch_off : (n : ℕ) (b : Fds) → fds_watches b ≡ false → b.used_ram ≡ false → fds_watched n b ≡ b
+watch_off n b off alone =
+    iterate_fixed fds_clock_watchdog b (if_false _ _ off ∙ (λ i. record b { used_ram = sym alone i })) n
+
+-- One clock with the RAM left alone: a row more, or the end of a round.
+watch_counts : (b : Fds) → fds_watches b ≡ true → b.used_ram ≡ false → b.row < 127 → 0 < b.watch
+    → fds_clock_watchdog b ≡ record b { row = b.row + 1; watch = b.watch - 1 }
+watch_counts b on alone low some =
+    let more : leb 127 b.row ≡ false = grind only (low) in
+    let left : eqb b.watch 0 ≡ false = grind only (some) in
+    (λ i. watch_by (on i) (alone i) (more i) (left i) (fds_bites b) b)
+    ∙ (λ i. record b { row = b.row + 1; watch = b.watch - 1; used_ram = sym alone i })
+
+abbrev pub watch_bitten : Fds → Bool
+watch_bitten b = cond (fds_bites b) true b.watch_irq
+
+watch_bites : (b : Fds) → fds_watches b ≡ true → b.used_ram ≡ false → b.row < 127 → b.watch ≡ 0
+    → fds_clock_watchdog b ≡ record b { row = b.row + 1; watch = 4095; watch_irq = watch_bitten b }
+watch_bites b on alone low none =
+    let more : leb 127 b.row ≡ false = grind only (low) in
+    let over : eqb b.watch 0 ≡ true = grind only (none) in
+    (λ i. watch_by (on i) (alone i) (more i) (over i) (fds_bites b) b)
+    ∙ armed (fds_bites b)
+    ∙ (λ i. record b { row = b.row + 1; watch = 4095; watch_irq = watch_bitten b; used_ram = sym alone i })
+  where
+    armed : (t : Bool)
+        → cond t
+            (record b { row = b.row + 1; used_ram = false; watch = 4095; watch_irq = true })
+            (record b { row = b.row + 1; used_ram = false; watch = 4095 })
+            ≡ record b { row = b.row + 1; used_ram = false; watch = 4095; watch_irq = cond t true b.watch_irq }
+    armed true = refl
+    armed false = refl
+
+watch_round : (b : Fds) → fds_watches b ≡ true → b.used_ram ≡ false → 127 ≤ b.row
+    → fds_clock_watchdog b ≡ record b { row = 0; watch = 3245 }
+watch_round b on alone full =
+    let last : leb 127 b.row ≡ true = grind only (full) in
+    (λ i. watch_by (on i) (alone i) (last i) (eqb b.watch 0) (fds_bites b) b)
+    ∙ (λ i. record b { row = 0; watch = 3245; used_ram = sym alone i })
+
+-- Theorem: within a round it counts down.
+pub watch_down : (n : ℕ) (b : Fds) → fds_watches b ≡ true → b.used_ram ≡ false → n ≤ 127 - b.row → n ≤ b.watch
+    → fds_watched n b ≡ record b { row = b.row + n; watch = b.watch - n }
+watch_down zero b on alone room le =
+    let row : b.row ≡ b.row + 0 = omega in
+    let all : b.watch ≡ b.watch - 0 = omega in
+    iterate_none fds_clock_watchdog b ∙ (λ i. record b { row = row i; watch = all i })
+watch_down (suc n) b on alone room le =
+    let low : b.row + n < 127 = omega only (room) in
+    let some : 0 < b.watch - n = omega only (le) in
+    let row : b.row + n + 1 ≡ b.row + suc n = omega in
+    let less : b.watch - n - 1 ≡ b.watch - suc n = omega in
+    iterate_step fds_clock_watchdog n b
+    ∙ ap fds_clock_watchdog (watch_down n b on alone (omega only (room)) (omega only (le)))
+    ∙ watch_counts (record b { row = b.row + n; watch = b.watch - n }) on alone low some
+    ∙ (λ i. record b { row = row i; watch = less i })
+
+-- Theorem: and if that goes past 0 it interrupts, and goes on from 4,095.
+pub watch_past : (n : ℕ) (b : Fds) → fds_watches b ≡ true → b.used_ram ≡ false → n ≤ 127 - b.row → b.watch < n
+    → fds_watched n b
+        ≡ record b { row = b.row + n; watch = 4095 - (n - b.watch - 1); watch_irq = watch_bitten b }
+watch_past n b on alone room past =
+    let w : ℕ = b.watch in
+    let m : ℕ = n - w - 1 in
+    let parts : n ≡ suc w + m = omega only (past) in
+    let low : b.row + w < 127 = omega only (room, past) in
+    let none : w - w ≡ 0 = omega in
+    let y : Fds = record b { row = b.row + w + 1; watch = 4095; watch_irq = watch_bitten b } in
+    let row : b.row + w + 1 + m ≡ b.row + n = omega only (parts) in
+    ap (λ (k : ℕ). fds_watched k b) parts
+    ∙ iterate_append fds_clock_watchdog (suc w) m b
+    ∙ ap (fds_watched m)
+        (iterate_step fds_clock_watchdog w b
+        ∙ ap fds_clock_watchdog (watch_down w b on alone (omega only (low)) omega)
+        ∙ watch_bites (record b { row = b.row + w; watch = w - w }) on alone low none)
+    ∙ watch_down m y on alone (omega only (room, parts)) (omega only (room, parts))
+    ∙ (λ i. record y { row = row i; watch = 4095 - m })
+
+watch_rounds : (n : ℕ) (b : Fds) → fds_watches b ≡ true → b.used_ram ≡ false → b.row ≡ 0 → b.watch ≡ 3245
+    → fds_watched n b ≡ record b { row = n % 128; watch = 3245 - n % 128 }
+watch_rounds zero b on alone first full =
+    iterate_none fds_clock_watchdog b ∙ (λ i. record b { row = first i; watch = full i })
+watch_rounds (suc n) b on alone first full =
+    let x : Fds = record b { row = n % 128; watch = 3245 - n % 128 } in
+    iterate_step fds_clock_watchdog n b
+    ∙ ap fds_clock_watchdog (watch_rounds n b on alone first full)
+    ∙ elim (either (leb 127 (n % 128))) [
+        inl last ↦
+            let there : 127 ≤ n % 128 = grind only (last) in
+            let row : 0 ≡ suc n % 128 = omega only (there) in
+            let watch : 3245 ≡ 3245 - suc n % 128 = omega only (row) in
+            watch_round x on alone there ∙ (λ i. record b { row = row i; watch = watch i })
+        | inr before ↦
+            let low : n % 128 < 127 = grind only (before) in
+            let row : n % 128 + 1 ≡ suc n % 128 = omega only (low) in
+            let watch : 3245 - n % 128 - 1 ≡ 3245 - suc n % 128 = omega only (row) in
+            watch_counts x on alone low (omega only (low)) ∙ (λ i. record b { row = row i; watch = watch i })
+    ]
+
+-- Theorem: from the end of a round on it never gets far.
+pub watch_over : (n : ℕ) (b : Fds) → fds_watches b ≡ true → b.used_ram ≡ false → 127 ≤ b.row → 0 < n
+    → fds_watched n b ≡ record b { row = (n - 1) % 128; watch = 3245 - (n - 1) % 128 }
+watch_over n b on alone full some =
+    let parts : n ≡ suc (n - 1) = omega only (some) in
+    ap (λ (k : ℕ). fds_watched k b) parts
+    ∙ iterate_first fds_clock_watchdog (n - 1) b
+    ∙ ap (fds_watched (n - 1)) (watch_round b on alone full)
+    ∙ watch_rounds (n - 1) (record b { row = 0; watch = 3245 }) on alone refl refl
+
+watch_kept : (n : ℕ) (b : Fds) → fds_watches b ≡ true → b.used_ram ≡ false → n ≤ 127 - b.row
+    → let c : Fds = fds_watched n b in
+      (fds_watches c ≡ true) × (c.used_ram ≡ false) × (c.row ≡ b.row + n)
+watch_kept n b on alone room =
+    elim (either (leb n b.watch)) [
+        inl within ↦
+            let is = watch_down n b on alone room (grind only (within)) in
+            (ap fds_watches is ∙ on, ap (λ (k : Fds). k.used_ram) is ∙ alone, ap (λ (k : Fds). k.row) is)
+        | inr past ↦
+            let is = watch_past n b on alone room (grind only (past)) in
+            (ap fds_watches is ∙ on, ap (λ (k : Fds). k.used_ram) is ∙ alone, ap (λ (k : Fds). k.row) is)
+    ]
+
+-- Theorem: cycles that have the end of the round in them.
+pub watch_whole : (n : ℕ) (b : Fds) → fds_watches b ≡ true → b.used_ram ≡ false → 127 - b.row < n
+    → fds_watched n b
+        ≡ record (fds_watched (127 - b.row) b) {
+            row = (n - (127 - b.row) - 1) % 128;
+            watch = 3245 - (n - (127 - b.row) - 1) % 128;
+        }
+watch_whole n b on alone past =
+    let first : ℕ = 127 - b.row in
+    let parts : n ≡ first + (n - first) = omega only (past) in
+    let kept = watch_kept first b on alone omega in
+    ap (λ (k : ℕ). fds_watched k b) parts
+    ∙ iterate_append fds_clock_watchdog first (n - first) b
+    ∙ watch_over (n - first) (fds_watched first b) kept.0 kept.1 (omega only (kept.2)) (omega only (past))
+
+-- Theorem: after a clock the program's access is forgotten.
+pub watch_forgets : (b : Fds) → (fds_clock_watchdog b).used_ram ≡ false
+watch_forgets b = grind_qf
+
+-- ============================================================================
+-- The drive
+-- ============================================================================
+
+-- Between two bits there is only the time that goes by.
+link_waits : (misc v : List ℕ) (b : Fds) → b.link.thirds < 53
+    → fds_link_clock misc (b, v) ≡ (fds_thirds (b.link.thirds + 3) b, v)
+link_waits misc v b early =
+    let none : leb 53 b.link.thirds ≡ false = grind only (early) in
+    let bit : ℕ = cond (fds_transfers b) (fds_next_out b.link b.control) 0 in
+    let kept : fds_cpu_clock_vram b misc v ≡ v =
+        ap (λ (t : Bool). cond (t && eqb (bit_and b.control 4) 0) (fds_write_bit b.drive b.control misc v bit) v)
+            none in
+    ap (λ (w : List ℕ). (fds_clock_link b misc w, w)) kept
+    ∙ (λ i. (if_false (fds_bit misc v b) (fds_thirds (b.link.thirds + 3) b) none i, v))
+
+-- Theorem: up to the next bit.
+pub link_wait : (n : ℕ) (misc v : List ℕ) (b : Fds) → 3 * n ≤ 55 - b.link.thirds
+    → fds_linked n misc (b, v) ≡ (fds_thirds (b.link.thirds + 3 * n) b, v)
+link_wait zero misc v b early =
+    let all : b.link.thirds ≡ b.link.thirds + 3 * 0 = omega in
+    iterate_none (fds_link_clock misc) (b, v) ∙ (λ i. (fds_thirds (all i) b, v))
+link_wait (suc n) misc v b early =
+    let t : ℕ = b.link.thirds + 3 * n in
+    let more : t + 3 ≡ b.link.thirds + 3 * suc n = omega in
+    iterate_step (fds_link_clock misc) n (b, v)
+    ∙ ap (fds_link_clock misc) (link_wait n misc v b (omega only (early)))
+    ∙ link_waits misc v (fds_thirds t b) (omega only (early))
+    ∙ (λ i. (fds_thirds (more i) b, v))
+
+-- Those before the next bit is over.
+abbrev pub fds_to_bit : FdsLink → ℕ
+fds_to_bit l = cond (leb 53 l.thirds) 0 ((55 - l.thirds) / 3)
+
+pub to_bit_room : (l : FdsLink) → 3 * fds_to_bit l ≤ 55 - l.thirds
+to_bit_room l =
+    elim (either (leb 53 l.thirds)) [
+        inl due ↦ omega only (if_true 0 ((55 - l.thirds) / 3) due)
+        | inr early ↦ omega only (if_false 0 ((55 - l.thirds) / 3) early)
+    ]
+
+-- Theorem: and with the clock that ends it.
+pub link_next : (n : ℕ) (misc v : List ℕ) (b : Fds) → fds_to_bit b.link < n
+    → fds_linked n misc (b, v)
+        ≡ fds_linked (n - (fds_to_bit b.link + 1)) misc
+            (fds_link_clock misc (fds_thirds (b.link.thirds + 3 * fds_to_bit b.link) b, v))
+link_next n misc v b more =
+    let wait : ℕ = fds_to_bit b.link in
+    let parts : n ≡ suc wait + (n - (wait + 1)) = omega only (more) in
+    ap (λ (k : ℕ). fds_linked k misc (b, v)) parts
+    ∙ iterate_append (fds_link_clock misc) (suc wait) (n - (wait + 1)) (b, v)
+    ∙ ap (fds_linked (n - (wait + 1)) misc)
+        (iterate_step (fds_link_clock misc) wait (b, v)
+        ∙ ap (fds_link_clock misc) (link_wait wait misc v b (to_bit_room b.link)))
+
+-- With the motor off and the head at the first track, and no byte to take or to send, that is all there ever is.
+abbrev pub fds_still : Fds → Bool
+fds_still b = not (fds_transfers b) && eqb b.drive.head 0 && not (fds_turns b.drive b.control)
+
+abbrev pub fds_rests : Fds → Bool
+fds_rests b = fds_still b && ltb b.link.thirds 56
+
+-- `fds_drive_go` by what it looks at.
+abbrev go_by : (head : ℕ) (turns : Bool) → FdsDrive → (misc : List ℕ) → FdsDrive
+go_by head turns d misc =
+    cond (eqb head 2 || eqb head 3) (fds_go_on d misc turns)
+    (cond (eqb head 4) (fds_arrive d turns)
+    (cond (not turns) (record d { head = 0 })
+    (cond (eqb head 1) (fds_arrive d turns)
+        (record d { head = 1; wait = fds_misc_word misc 2 * 8 }))))
+
+rest_once : (misc v : List ℕ) (b : Fds) → fds_still b ≡ true → b.link.thirds < 56
+    → fds_link_clock misc (b, v) ≡ (fds_thirds ((b.link.thirds + 3) % 56) b, v)
+rest_once misc v b still young =
+    let quiet : fds_transfers b ≡ false = grind_qf only (still) in
+    let home : b.drive.head ≡ 0 = grind_qf only (still) in
+    let stopped : fds_turns b.drive b.control ≡ false = grind_qf only (still) in
+    let bit : ℕ = cond (fds_transfers b) (fds_next_out b.link b.control) 0 in
+    let at : ℕ = 4352 + fds_at b.drive in
+    let write : fds_write_bit b.drive b.control misc v bit ≡ v =
+        ap (λ (h : ℕ).
+                cond (eqb h 2 && fds_turns b.drive b.control && not (fds_is_protected b.drive misc)
+                        && not (eqb bit (fds_read_bit b.drive b.control misc v)))
+                    (mmc5_set_vram_flag v at (bit_xor (mmc5_vram_byte v at) (fds_mask b.drive)))
+                    v)
+            home in
+    let kept : fds_cpu_clock_vram b misc v ≡ v =
+        same_either (leb 53 b.link.thirds && eqb (bit_and b.control 4) 0) write in
+    let drive : fds_drive_go b.drive b.control misc ≡ b.drive =
+        (λ i. go_by (home i) (stopped i) b.drive misc) ∙ (λ i. record b.drive { head = sym home i }) in
+    ap (λ (w : List ℕ). (fds_clock_link b misc w, w)) kept
+    ∙ elim (either (leb 53 b.link.thirds)) [
+        inl due ↦
+            let late : 53 ≤ b.link.thirds = grind only (due) in
+            let within : ltb 55 b.link.thirds ≡ false = grind only (young) in
+            let t : cond (ltb 55 b.link.thirds) 0 (b.link.thirds - 53) ≡ (b.link.thirds + 3) % 56 =
+                if_false 0 (b.link.thirds - 53) within ∙ omega only (late, young) in
+            let begun : FdsLink =
+                record b.link { thirds = cond (ltb 55 b.link.thirds) 0 (b.link.thirds - 53) } in
+            let link : (fds_bit misc v b).link ≡ begun = if_false _ begun quiet in
+            (λ i. (if_true (fds_bit misc v b) (fds_thirds (b.link.thirds + 3) b) due i, v))
+            ∙ (λ i. (record b { link = link i; drive = drive i }, v))
+            ∙ (λ i. (fds_thirds (t i) b, v))
+        | inr early ↦
+            let soon : b.link.thirds < 53 = grind only (early) in
+            let t : b.link.thirds + 3 ≡ (b.link.thirds + 3) % 56 = omega only (soon) in
+            λ i. ((if_false (fds_bit misc v b) (fds_thirds (b.link.thirds + 3) b) early
+                ∙ (λ j. fds_thirds (t j) b)) i, v)
+    ]
+  where
+    same_either : (t : Bool) → {x : List ℕ} → x ≡ v → cond t x v ≡ v
+    same_either true same = same
+    same_either false same = refl
+
+-- Theorem: a drive at rest.
+pub link_rest : (n : ℕ) (misc v : List ℕ) (b : Fds) → fds_rests b ≡ true
+    → fds_linked n misc (b, v) ≡ (fds_thirds ((b.link.thirds + 3 * n) % 56) b, v)
+link_rest n misc v b rests = go n
+  where
+    still : fds_still b ≡ true
+    still = grind_qf only (rests)
+
+    young : b.link.thirds < 56
+    young = grind only (rests)
+
+    go : (n : ℕ) → fds_linked n misc (b, v) ≡ (fds_thirds ((b.link.thirds + 3 * n) % 56) b, v)
+    go zero =
+        let all : b.link.thirds ≡ (b.link.thirds + 3 * 0) % 56 = omega only (young) in
+        iterate_none (fds_link_clock misc) (b, v) ∙ (λ i. (fds_thirds (all i) b, v))
+    go (suc n) =
+        let more : ((b.link.thirds + 3 * n) % 56 + 3) % 56 ≡ (b.link.thirds + 3 * suc n) % 56 = omega in
+        iterate_step (fds_link_clock misc) n (b, v)
+        ∙ ap (fds_link_clock misc) (go n)
+        ∙ rest_once misc v (fds_thirds ((b.link.thirds + 3 * n) % 56) b) still omega
+        ∙ (λ i. (fds_thirds (more i) b, v))
+
+-- ============================================================================
+-- All three, in a cartridge
+-- ============================================================================
+
+-- Theorem: the program's access is in the first clock's cycle, which is the watchdog's matter only.
+pub fds_own_first : (n : ℕ) (misc : List ℕ) (b : Fds) (v : List ℕ) → 0 < n
+    → iterate (fds_own misc) n (b, v)
+        ≡ fds_linked n misc (fds_watched (n - 1) (fds_clock_watchdog (fds_timed n b)), v)
+fds_own_first n misc b v some =
+    let parts : n ≡ suc (n - 1) = omega only (some) in
+    fds_own_parts n misc b v
+    ∙ ap (λ (x : Fds). fds_linked n misc (x, v))
+        (ap (λ (k : ℕ). fds_watched k (fds_timed n b)) parts
+        ∙ iterate_first fds_clock_watchdog (n - 1) (fds_timed n b))
+
+-- `n` clocks of a disk system but for its sound unit's.
+abbrev pub cart_disked : (n : ℕ) → Cart → Cart
+cart_disked n c =
+    elim c.board [
+        Board.Fds b ↦
+            let s : Fds × List ℕ = iterate (fds_own c.rom.misc) n (b, c.vram) in
+            record c { board = Board.Fds s.0; vram = s.1 }
+        | _ ↦ c
+    ]
+
+-- And without the watchdog's, which has to do with the program's accesses.
+abbrev pub cart_disk_beside : (n : ℕ) → Cart → Cart
+cart_disk_beside n c =
+    elim c.board [
+        Board.Fds b ↦
+            let s : Fds × List ℕ = fds_linked n c.rom.misc (fds_timed n b, c.vram) in
+            record c { board = Board.Fds s.0; vram = s.1 }
+        | _ ↦ c
+    ]
+
+-- ============================================================================
+-- When it interrupts
+-- ============================================================================
+
+-- The cycles before the timer interrupts, and before the watchdog can, whatever the program does with the RAM.
+abbrev pub timer_quiet : Fds → ℕ
+timer_quiet b = cond b.timer_on b.count quiet_forever
+
+abbrev pub watch_quiet : Fds → ℕ
+watch_quiet b = cond (fds_watches b && fds_bites b) (min b.watch 3245) quiet_forever
+
+-- The bits before the one that sets the flag. Reading, a 1 has to end the gap first. No program gets past seven bits,
+-- and nothing is said of a state that has.
+abbrev bits_left : (writes : Bool) → FdsLink → ℕ
+bits_left writes l =
+    cond writes (cond (eqb l.bits 0) 0 (8 - l.bits)) (cond l.marked (7 - l.bits) (8 - l.bits))
+
+abbrev byte_quiet : (writes : Bool) → FdsLink → ℕ
+byte_quiet writes l =
+    cond (ltb 7 l.bits) 0 (fds_to_bit l + bits_left writes l * 18)
+
+abbrev pub fds_link_quiet : Fds → ℕ
+fds_link_quiet b =
+    cond (eqb (bit_and b.control 128) 0 || not (fds_transfers b)) quiet_forever
+        (byte_quiet (eqb (bit_and b.control 4) 0) b.link)
+
+abbrev pub fds_quiet : Fds → ℕ
+fds_quiet b = cond (fds_irq b) quiet_forever (min (min (timer_quiet b) (watch_quiet b)) (fds_link_quiet b))
+
+timer_calm : (b : Fds) → 0 < timer_quiet b
+    → ((fds_clock_timer b).timer_irq ≡ b.timer_irq) × (timer_quiet b ≤ timer_quiet (fds_clock_timer b) + 1)
+timer_calm b some = grind_qf only (some)
+
+watch_calm : (b : Fds) → 0 < watch_quiet b
+    → ((fds_clock_watchdog b).watch_irq ≡ b.watch_irq) × (watch_quiet b ≤ watch_quiet (fds_clock_watchdog b) + 1)
+watch_calm b some = grind_qf only (some)
+
+-- A bit on its way out, and one that came in, if the byte isn't done with it.
+sent : (l : FdsLink) (control : ℕ) → 0 < l.bits
+    → ((fds_send_bit l control).flag ≡ l.flag)
+        × ((fds_send_bit l control).bits ≡ cond (leb 7 l.bits) 0 (l.bits + 1))
+        × ((fds_send_bit l control).thirds ≡ l.thirds)
+sent l control some =
+    let begun : eqb l.bits 0 ≡ false = grind only (some) in
+    let same : fds_link_load l control ≡ l = if_false _ l begun in
+    ( ap (λ (m : FdsLink). m.flag) same
+    , ap (λ (m : FdsLink). cond (leb 7 m.bits) 0 (m.bits + 1)) same
+    , ap (λ (m : FdsLink). m.thirds) same
+    )
+
+abbrev to_take : FdsLink → ℕ
+to_take l = bits_left false l
+
+taken : (l : FdsLink) (bit : ℕ) → 0 < to_take l → l.bits ≤ 7
+    → ((fds_take_bit l bit).flag ≡ l.flag)
+        × ((fds_take_bit l bit).thirds ≡ l.thirds)
+        × ((fds_take_bit l bit).bits ≤ 7)
+        × (to_take l ≤ to_take (fds_take_bit l bit) + 1)
+taken l bit some few =
+    elim (either l.marked) [
+        inl on ↦
+            let left : to_take l ≡ 7 - l.bits = if_true (7 - l.bits) (8 - l.bits) on in
+            let low : l.bits < 7 = omega only (left, some) in
+            let more : leb 7 l.bits ≡ false = grind only (low) in
+            let m : FdsLink = record l {
+                crc = fds_next_crc l.crc bit;
+                shifter = l.shifter / 2 + cond (not (eqb bit 0)) 128 0;
+                bits = l.bits + 1;
+            } in
+            let is : fds_take_bit l bit ≡ m = if_true _ _ on ∙ if_false _ m more in
+            let then : to_take (fds_take_bit l bit) ≡ 7 - (l.bits + 1) =
+                ap to_take is ∙ if_true (7 - (l.bits + 1)) (8 - (l.bits + 1)) on in
+            ( ap (λ (k : FdsLink). k.flag) is
+            , ap (λ (k : FdsLink). k.thirds) is
+            , omega only (ap (λ (k : FdsLink). k.bits) is, low)
+            , omega only (left, then)
+            )
+        | inr gap ↦
+            let left : to_take l ≡ 8 - l.bits = if_false (7 - l.bits) (8 - l.bits) gap in
+            elim (either (not (eqb bit 0))) [
+                inl one ↦
+                    let m : FdsLink = record l { marked = true; crc = fds_next_crc 0 1 } in
+                    let is : fds_take_bit l bit ≡ m = if_false _ _ gap ∙ if_true m l one in
+                    let then : to_take (fds_take_bit l bit) ≡ 7 - l.bits = ap to_take is in
+                    ( ap (λ (k : FdsLink). k.flag) is
+                    , ap (λ (k : FdsLink). k.thirds) is
+                    , omega only (ap (λ (k : FdsLink). k.bits) is, few)
+                    , omega only (left, then)
+                    )
+                | inr other ↦
+                    let is : fds_take_bit l bit ≡ l = if_false _ _ gap ∙ if_false _ l other in
+                    ( ap (λ (k : FdsLink). k.flag) is
+                    , ap (λ (k : FdsLink). k.thirds) is
+                    , omega only (ap (λ (k : FdsLink). k.bits) is, few)
+                    , omega only (ap to_take is)
+                    )
+            ]
+    ]
+
+-- Where a bit is over, the next one is seventeen clocks away at least.
+abbrev begun : FdsLink → FdsLink
+begun l = record l { thirds = cond (ltb 55 l.thirds) 0 (l.thirds - 53) }
+
+begun_low : (l : FdsLink) → 53 ≤ l.thirds → (begun l).thirds ≤ 2
+begun_low l late =
+    elim (either (ltb 55 l.thirds)) [
+        inl past ↦ omega only (if_true 0 (l.thirds - 53) past)
+        | inr within ↦
+            let small : l.thirds ≤ 55 = grind only (within) in
+            omega only (if_false 0 (l.thirds - 53) within, small)
+    ]
+
+after_bit : (writes : Bool) (l : FdsLink) → l.thirds ≤ 2 → l.bits ≤ 7
+    → 17 + bits_left writes l * 18 ≤ byte_quiet writes l
+after_bit writes l early few =
+    let more : ℕ = bits_left writes l * 18 in
+    let low : ltb 7 l.bits ≡ false = grind only (few) in
+    let none : leb 53 l.thirds ≡ false = grind only (early) in
+    let is : byte_quiet writes l ≡ (55 - l.thirds) / 3 + more =
+        if_false 0 (fds_to_bit l + more) low
+        ∙ ap (λ (k : ℕ). k + more) (if_false 0 ((55 - l.thirds) / 3) none) in
+    omega only (is, early)
+
+bit_calm : (writes : Bool) (l : FdsLink) (control bit : ℕ) → 53 ≤ l.thirds → l.bits ≤ 7 → 0 < bits_left writes l
+    → let m : FdsLink = cond writes (fds_send_bit (begun l) control) (fds_take_bit (begun l) bit) in
+      (m.flag ≡ l.flag) × (bits_left writes l * 18 ≤ byte_quiet writes m + 1)
+bit_calm true l control bit late few some =
+    let m : FdsLink = fds_send_bit (begun l) control in
+    let begins : eqb l.bits 0 ≡ false =
+        elim (either (eqb l.bits 0)) [
+            inl none ↦ absurd (omega only (some, if_true 0 (8 - l.bits) none))
+            | inr other ↦ other
+        ] in
+    let nonzero : 0 < l.bits = grind only (begins) in
+    let is = sent (begun l) control nonzero in
+    let low : m.thirds ≤ 2 = omega only (is.2, begun_low l late) in
+    let old : bits_left true l ≡ 8 - l.bits = if_false 0 (8 - l.bits) begins in
+    let then : (m.bits ≤ 7) × (bits_left true l ≤ bits_left true m + 1) =
+        elim (either (leb 7 l.bits)) [
+            inl last ↦
+                let seven : 7 ≤ l.bits = grind only (last) in
+                let none : m.bits ≡ 0 = is.1 ∙ if_true 0 (l.bits + 1) last in
+                (omega only (none), omega only (old, seven))
+            | inr before ↦
+                let next : m.bits ≡ l.bits + 1 = is.1 ∙ if_false 0 (l.bits + 1) before in
+                let less : l.bits < 7 = grind only (before) in
+                let goes : eqb m.bits 0 ≡ false = grind only (next) in
+                (omega only (next, less), omega only (old, next, if_false 0 (8 - m.bits) goes))
+        ] in
+    (is.0, omega only (after_bit true m low then.0, then.1))
+bit_calm false l control bit late few some =
+    let m : FdsLink = fds_take_bit (begun l) bit in
+    let is = taken (begun l) bit some few in
+    let low : m.thirds ≤ 2 = omega only (is.1, begun_low l late) in
+    (is.0, omega only (after_bit false m low is.2, is.3))
+
+-- Bit 7 of $4025 has the flag interrupt.
+abbrev fds_asks : Fds → Bool
+fds_asks b = not (eqb (bit_and b.control 128) 0)
+
+link_calm : (b : Fds) (misc v : List ℕ) → 0 < fds_link_quiet b
+    → (((fds_clock_link b misc v).link.flag && fds_asks b) ≡ (b.link.flag && fds_asks b))
+        × (fds_link_quiet b ≤ fds_link_quiet (fds_clock_link b misc v) + 1)
+link_calm b misc v some =
+    let c : Fds = fds_clock_link b misc v in
+    let writes : Bool = eqb (bit_and b.control 4) 0 in
+    let bit : ℕ = fds_read_bit b.drive b.control misc v in
+    let m : FdsLink = cond writes (fds_send_bit (begun b.link) b.control) (fds_take_bit (begun b.link) bit) in
+    let control : c.control ≡ b.control = ap (λ (k : Fds). k.control) (sym (link_own b misc v)) in
+    let calm : Bool = eqb (bit_and b.control 128) 0 || not (fds_transfers b) in
+    let same : fds_link_quiet c ≡ cond calm quiet_forever (byte_quiet writes c.link) =
+        ap (λ (x : ℕ).
+                cond (eqb (bit_and x 128) 0 || not (not (eqb (bit_and x 64) 0) && not (eqb (bit_and x 6) 6)))
+                    quiet_forever (byte_quiet (eqb (bit_and x 4) 0) c.link))
+            control in
+    elim (either (eqb (bit_and b.control 128) 0)) [
+        inl deaf ↦
+            let mute : (f : Bool) → (f && fds_asks b) ≡ false =
+                λ f. ap (λ (t : Bool). f && not t) deaf ∙ never f in
+            let forever : calm ≡ true = ap (λ (t : Bool). t || not (fds_transfers b)) deaf in
+            ( mute c.link.flag ∙ sym (mute b.link.flag)
+            , omega only (same, if_true quiet_forever (byte_quiet writes c.link) forever,
+                if_true quiet_forever (byte_quiet writes b.link) forever)
+            )
+        | inr asks ↦
+            elim (either (fds_transfers b)) [
+                inl goes ↦
+                    let busy : calm ≡ false = λ i. asks i || not (goes i) in
+                    let old : fds_link_quiet b ≡ byte_quiet writes b.link = if_false quiet_forever _ busy in
+                    let new : fds_link_quiet c ≡ byte_quiet writes c.link = same ∙ if_false quiet_forever _ busy in
+                    let few : ltb 7 b.link.bits ≡ false =
+                        elim (either (ltb 7 b.link.bits)) [
+                            inl past ↦ absurd (omega only (some, old, if_true {A = ℕ} 0 _ past))
+                            | inr low ↦ low
+                        ] in
+                    let seven : b.link.bits ≤ 7 = grind only (few) in
+                    let count : byte_quiet writes b.link ≡ fds_to_bit b.link + bits_left writes b.link * 18 =
+                        if_false 0 _ few in
+                    elim (either (leb 53 b.link.thirds)) [
+                        inl due ↦
+                            let late : 53 ≤ b.link.thirds = grind only (due) in
+                            let none : fds_to_bit b.link ≡ 0 = if_true 0 _ due in
+                            let more : 0 < bits_left writes b.link = omega only (some, old, count, none) in
+                            let step = bit_calm writes b.link b.control bit late seven more in
+                            let link : c.link ≡ m =
+                                ap (λ (k : Fds). k.link)
+                                    (if_true (fds_bit misc v b) (fds_thirds (b.link.thirds + 3) b) due)
+                                ∙ if_true m (begun b.link) goes in
+                            ( ap (λ (f : Bool). f && fds_asks b) (ap (λ (l : FdsLink). l.flag) link ∙ step.0)
+                            , omega only (old, count, none, new, ap (byte_quiet writes) link, step.1)
+                            )
+                        | inr early ↦
+                            let soon : b.link.thirds < 53 = grind only (early) in
+                            let link : c.link ≡ record b.link { thirds = b.link.thirds + 3 } =
+                                ap (λ (k : Fds). k.link)
+                                    (if_false (fds_bit misc v b) (fds_thirds (b.link.thirds + 3) b) early) in
+                            ( ap (λ (l : FdsLink). l.flag && fds_asks b) link
+                            , omega only (old, new, ap (byte_quiet writes) link, a_third_more writes b.link soon seven)
+                            )
+                    ]
+                | inr rests ↦
+                    let forever : calm ≡ true = λ i. asks i || not (rests i) in
+                    let flag : c.link.flag ≡ b.link.flag =
+                        either_way (λ (k : Fds). k.link.flag) (leb 53 b.link.thirds)
+                            (fds_bit misc v b) (fds_thirds (b.link.thirds + 3) b) b.link.flag
+                            (ap (λ (l : FdsLink). l.flag) (if_false m (begun b.link) rests)) refl in
+                    ( ap (λ (f : Bool). f && fds_asks b) flag
+                    , omega only (same, if_true quiet_forever (byte_quiet writes c.link) forever,
+                        if_true quiet_forever (byte_quiet writes b.link) forever)
+                    )
+            ]
+    ]
+  where
+    never : (f : Bool) → (f && false) ≡ false
+    never true = refl
+    never false = refl
+
+    a_third_more : (writes : Bool) (l : FdsLink) → l.thirds < 53 → l.bits ≤ 7
+        → byte_quiet writes l ≤ byte_quiet writes (record l { thirds = l.thirds + 3 }) + 1
+    a_third_more writes l soon seven =
+        let more : ℕ = bits_left writes l * 18 in
+        let few : ltb 7 l.bits ≡ false = grind only (seven) in
+        let early : leb 53 l.thirds ≡ false = grind only (soon) in
+        let old : byte_quiet writes l ≡ (55 - l.thirds) / 3 + more =
+            if_false 0 (fds_to_bit l + more) few
+            ∙ ap (λ (k : ℕ). k + more) (if_false 0 ((55 - l.thirds) / 3) early) in
+        let wait : ℕ = fds_to_bit (record l { thirds = l.thirds + 3 }) in
+        let new : byte_quiet writes (record l { thirds = l.thirds + 3 }) ≡ wait + more = if_false 0 (wait + more) few in
+        elim (either (leb 53 (l.thirds + 3))) [
+            inl next ↦
+                let near : 53 ≤ l.thirds + 3 = grind only (next) in
+                omega only (old, new, if_true 0 ((55 - (l.thirds + 3)) / 3) next, near)
+            | inr later ↦
+                let far : l.thirds + 3 < 53 = grind only (later) in
+                omega only (old, new, if_false 0 ((55 - (l.thirds + 3)) / 3) later, far)
+        ]
+
+-- Whatever interrupts goes on doing so.
+timer_stays : (b : Fds) → b.timer_irq ≡ true → (fds_clock_timer b).timer_irq ≡ true
+timer_stays b rings = grind_qf only (rings)
+
+watch_stays : (b : Fds) → b.watch_irq ≡ true → (fds_clock_watchdog b).watch_irq ≡ true
+watch_stays b rings = grind_qf only (rings)
+
+flag_stays : (b : Fds) (misc v : List ℕ) → b.link.flag ≡ true → (fds_clock_link b misc v).link.flag ≡ true
+flag_stays b misc v rings = grind_qf only (rings)
+
+one_of : (x y z p q r : Bool) → (x ≡ true → p ≡ true) → (y ≡ true → q ≡ true) → (z ≡ true → r ≡ true)
+    → (x || y || z) ≡ true → (p || q || r) ≡ true
+one_of true y z p q r first second third some = ap (λ (t : Bool). t || q || r) (first refl)
+one_of false true z p q r first second third some =
+    ap (λ (t : Bool). p || t || r) (second refl) ∙ in_the_middle p
+  where
+    in_the_middle : (t : Bool) → (t || true || r) ≡ true
+    in_the_middle true = refl
+    in_the_middle false = refl
+one_of false false true p q r first second third some =
+    ap (λ (t : Bool). p || q || t) (third refl) ∙ at_the_end p q
+  where
+    at_the_end : (t u : Bool) → (t || u || true) ≡ true
+    at_the_end true u = refl
+    at_the_end false true = refl
+    at_the_end false false = refl
+one_of false false false p q r first second third some = absurd (cc only (some))
+
+none_of : (x y z : Bool) → (x || y || z) ≡ false → (x ≡ false) × (y ≡ false) × (z ≡ false)
+none_of true y z none = absurd (cc only (none))
+none_of false true z none = absurd (cc only (none))
+none_of false false z none = (refl, refl, none)
+
+-- Theorem: a cycle in which the adapter leaves the interrupt line alone, whether the program has just had to do with
+-- the RAM or not. `fds_quiet` doesn't look at `used_ram`.
+pub fds_quiet_step : (misc : List ℕ) (s : Fds × List ℕ) → 0 < fds_quiet s.0
+    → (fds_irq (fds_own misc s).0 ≡ fds_irq s.0) × (fds_quiet s.0 ≤ fds_quiet (fds_own misc s).0 + 1)
+fds_quiet_step misc s some =
+    let b : Fds = s.0 in
+    let v : List ℕ = s.1 in
+    let w : List ℕ = fds_cpu_clock_vram b misc v in
+    let c : Fds = (fds_own misc s).0 in
+    let l : Fds = fds_clock_link b misc w in
+    let each = fds_own_each misc b v in
+    let control : c.control ≡ b.control = ap (λ (k : Fds). k.control) each.3 in
+    let enable : c.enable ≡ b.enable = ap (λ (k : Fds). k.enable) each.3 in
+    let timer : c.timer_irq ≡ (fds_clock_timer b).timer_irq = ap (λ (k : Fds). k.timer_irq) each.0 in
+    let watch : c.watch_irq ≡ (fds_clock_watchdog b).watch_irq = ap (λ (k : Fds). k.watch_irq) each.1 in
+    let link : c.link ≡ l.link = ap (λ (k : Fds). k.link) each.2 in
+    let asks : fds_asks c ≡ fds_asks b = ap (λ (x : ℕ). not (eqb (bit_and x 128) 0)) control in
+    let rest_b : ℕ = min (min (timer_quiet b) (watch_quiet b)) (fds_link_quiet b) in
+    let rest_c : ℕ = min (min (timer_quiet c) (watch_quiet c)) (fds_link_quiet c) in
+    elim (either (fds_irq b)) [
+        inl rings ↦
+            let still : fds_irq c ≡ true =
+                one_of b.timer_irq b.watch_irq (b.link.flag && fds_asks b)
+                    c.timer_irq c.watch_irq (c.link.flag && fds_asks c)
+                    (λ on. timer ∙ timer_stays b on)
+                    (λ on. watch ∙ watch_stays b on)
+                    (λ on.
+                        let flag : b.link.flag ≡ true = grind only (on) in
+                        let there : fds_asks b ≡ true = grind only (on) in
+                        λ i. ((ap (λ (x : FdsLink). x.flag) link ∙ flag_stays b misc w flag) i) && (asks ∙ there) i)
+                    rings in
+            ( still ∙ sym rings
+            , omega only (if_true quiet_forever rest_b rings, if_true quiet_forever rest_c still)
+            )
+        | inr silent ↦
+            let none = none_of b.timer_irq b.watch_irq (b.link.flag && fds_asks b) silent in
+            let old : fds_quiet b ≡ rest_b = if_false quiet_forever rest_b silent in
+            let first = timer_calm b (omega only (some, old)) in
+            let second = watch_calm b (omega only (some, old)) in
+            let third = link_calm b misc w (omega only (some, old)) in
+            let still : fds_irq c ≡ false =
+                λ i. (timer ∙ first.0 ∙ none.0) i || (watch ∙ second.0 ∙ none.1) i
+                    || (ap (λ (x : FdsLink). x.flag && fds_asks c) link
+                        ∙ ap (λ (t : Bool). l.link.flag && t) asks ∙ third.0 ∙ none.2) i in
+            let timers : timer_quiet c ≡ timer_quiet (fds_clock_timer b) = ap timer_quiet each.0 in
+            let watches : watch_quiet c ≡ watch_quiet (fds_clock_watchdog b) =
+                ap (λ (e : ℕ).
+                        cond (not (eqb (bit_and e 1) 0) && not (eqb (bit_and e 128) 0)) (min c.watch 3245)
+                            quiet_forever)
+                    enable
+                ∙ ap watch_quiet each.1 in
+            let links : fds_link_quiet c ≡ fds_link_quiet l =
+                ap (λ (x : ℕ).
+                        cond (eqb (bit_and x 128) 0
+                                || not (not (eqb (bit_and x 64) 0) && not (eqb (bit_and x 6) 6)))
+                            quiet_forever (byte_quiet (eqb (bit_and x 4) 0) c.link))
+                    control
+                ∙ ap fds_link_quiet each.2 in
+            ( still ∙ sym silent
+            , omega only (old, if_false quiet_forever rest_c still, timers, watches, links, first.1, second.1, third.1)
+            )
+    ]
+
+-- Theorem: `src/disk_many.rt` says how long that lasts.
+pub fds_quiet_holds : (n : ℕ) (misc : List ℕ) (b : Fds) (v : List ℕ) → n ≤ fds_quiet b
+    → fds_irq (iterate (fds_own misc) n (b, v)).0 ≡ fds_irq b
+fds_quiet_holds n misc b v le =
+    iterate_calm (fds_own misc) (λ (s : Fds × List ℕ). fds_irq s.0) (λ (s : Fds × List ℕ). fds_quiet s.0)
+        (fds_quiet_step misc) n (b, v) le

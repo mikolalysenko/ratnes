@@ -1,0 +1,501 @@
+-- The disk system's clock in two parts. https://www.nesdev.org/wiki/Family_Computer_Disk_System
+--
+-- The timer, the watchdog and the drive have nothing to do with the sound unit, so its clocks can come before theirs:
+-- `fds_clocks_split`. What the drive writes lies behind the unit's samples and its table.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.specs.Fds use
+    fds_at, fds_clock_link, fds_clock_timer, fds_clock_watchdog, fds_cpu_clock, fds_cpu_clock_vram, fds_drive_go,
+    fds_is_protected, fds_is_ready, fds_mask, fds_next_out, fds_read_bit, fds_send_bit, fds_take_bit, fds_transfers,
+    fds_write_bit
+from Rattle.cart.specs.FdsSound use
+    fds_clock_envelopes, fds_entry, fds_latch, fds_place, fds_sound_clock, fds_step_table, fds_step_wave
+from Rattle.cart.specs.Iterate use iterate, iterate_along, iterate_split
+from Rattle.cart.specs.ManyFds use fds_sound_on, fds_sounded, table_by, table_goes
+from Rattle.cart.specs.Sound use chip_byte
+from Rattle.cart.types use
+    board-fds-Fds as Fds,
+    board-fds_drive-FdsDrive as FdsDrive,
+    board-fds_drive-FdsLink as FdsLink,
+    board-fds_sound-FdsSound as FdsSound
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_xor, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌,
+    ◌≤◌
+from native.Bits use bit_and-le_right
+from native.List use get_or-set-ne, set
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- The parts
+-- ============================================================================
+
+-- A clock of the board and of `Cart::vram`, where the drive writes.
+abbrev pub fds_whole : (misc : List ℕ) → Fds × List ℕ → Fds × List ℕ
+fds_whole misc s =
+    let v : List ℕ = fds_cpu_clock_vram s.0 misc s.1 in
+    (fds_cpu_clock s.0 misc v, v)
+
+-- All of it but the sound unit's.
+abbrev pub fds_own : (misc : List ℕ) → Fds × List ℕ → Fds × List ℕ
+fds_own misc s =
+    let v : List ℕ = fds_cpu_clock_vram s.0 misc s.1 in
+    (fds_clock_link (fds_clock_watchdog (fds_clock_timer s.0)) misc v, v)
+
+-- The sound unit's.
+abbrev pub fds_unit : Fds × List ℕ → Fds × List ℕ
+fds_unit s = (record s.0 { sound = fds_sound_clock s.0.sound (fds_sound_on s.0) s.1 }, s.1)
+
+-- ============================================================================
+-- Choices
+-- ============================================================================
+
+in_choice : {A B : Type 0} (f : A → B) (t : Bool) (x y : A) → cond t (f x) (f y) ≡ f (cond t x y)
+in_choice f true x y = refl
+in_choice f false x y = refl
+
+in_timer : {A B : Type 0} (f : A → B) (t u : Bool) (x y z : A)
+    → cond t (cond u (f x) (f y)) (f z) ≡ f (cond t (cond u x y) z)
+in_timer f true true x y z = refl
+in_timer f true false x y z = refl
+in_timer f false u x y z = refl
+
+in_watchdog : {A B : Type 0} (f : A → B) (t u k j : Bool) (p q r x y : A)
+    → cond t (cond u (f p) (cond k (cond j (f q) (f r)) (f x))) (f y) ≡ f (cond t (cond u p (cond k (cond j q r) x)) y)
+in_watchdog f true true k j p q r x y = refl
+in_watchdog f true false true true p q r x y = refl
+in_watchdog f true false true false p q r x y = refl
+in_watchdog f true false false j p q r x y = refl
+in_watchdog f false u k j p q r x y = refl
+
+-- What all ways have in common.
+pub either_way : {A B : Type 0} (f : A → B) (t : Bool) (x y : A) (e : B) → f x ≡ e → f y ≡ e → f (cond t x y) ≡ e
+either_way f true x y e first second = first
+either_way f false x y e first second = second
+
+-- ============================================================================
+-- The adapter leaves the sound unit alone
+-- ============================================================================
+
+timer_apart : (x : FdsSound) (b : Fds)
+    → fds_clock_timer (record b { sound = x }) ≡ record (fds_clock_timer b) { sound = x }
+timer_apart x b =
+    in_timer (λ (k : Fds). record k { sound = x }) b.timer_on (eqb b.count 0)
+        (record b { timer_irq = true; count = b.reload; timer_on = b.timer_repeats })
+        (record b { count = b.count - 1 })
+        b
+
+watchdog_apart : (x : FdsSound) (b : Fds)
+    → fds_clock_watchdog (record b { sound = x }) ≡ record (fds_clock_watchdog b) { sound = x }
+watchdog_apart x b =
+    let row : ℕ = cond b.used_ram b.row (cond (leb 127 b.row) 0 (b.row + 1)) in
+    let c : Fds = record b { row = row; used_ram = false } in
+    in_watchdog (λ (k : Fds). record k { sound = x }) (not (eqb (bit_and b.enable 1) 0))
+        (not b.used_ram && leb 127 b.row) (eqb b.watch 0) (not (eqb (bit_and b.enable 128) 0))
+        (record c { watch = 3245 })
+        (record c { watch = 4095; watch_irq = true })
+        (record c { watch = 4095 })
+        (record c { watch = b.watch - 1 })
+        (record b { used_ram = false })
+
+link_apart : (x : FdsSound) (b : Fds) (misc v : List ℕ)
+    → fds_clock_link (record b { sound = x }) misc v ≡ record (fds_clock_link b misc v) { sound = x }
+link_apart x b misc v = in_choice (λ (k : Fds). record k { sound = x }) (leb 53 b.link.thirds) _ _
+
+-- All three.
+adapter_apart : (x : FdsSound) (b : Fds) (misc v : List ℕ)
+    → fds_clock_link (fds_clock_watchdog (fds_clock_timer (record b { sound = x }))) misc v
+        ≡ record (fds_clock_link (fds_clock_watchdog (fds_clock_timer b)) misc v) { sound = x }
+adapter_apart x b misc v =
+    ap (λ (k : Fds). fds_clock_link (fds_clock_watchdog k) misc v) (timer_apart x b)
+    ∙ ap (λ (k : Fds). fds_clock_link k misc v) (watchdog_apart x (fds_clock_timer b))
+    ∙ link_apart x (fds_clock_watchdog (fds_clock_timer b)) misc v
+
+adapter_sound : (b : Fds) (misc v : List ℕ)
+    → (fds_clock_link (fds_clock_watchdog (fds_clock_timer b)) misc v).sound ≡ b.sound
+adapter_sound b misc v = ap (λ (k : Fds). k.sound) (adapter_apart b.sound b misc v)
+
+-- None of them switches it on or off.
+timer_enable : (b : Fds) → (fds_clock_timer b).enable ≡ b.enable
+timer_enable b =
+    either_way (λ (k : Fds). k.enable) b.timer_on
+        (cond (eqb b.count 0)
+            (record b { timer_irq = true; count = b.reload; timer_on = b.timer_repeats })
+            (record b { count = b.count - 1 }))
+        b b.enable
+        (either_way (λ (k : Fds). k.enable) (eqb b.count 0)
+            (record b { timer_irq = true; count = b.reload; timer_on = b.timer_repeats })
+            (record b { count = b.count - 1 })
+            b.enable refl refl)
+        refl
+
+watchdog_enable : (b : Fds) → (fds_clock_watchdog b).enable ≡ b.enable
+watchdog_enable b = grind_qf
+
+link_enable : (b : Fds) (misc v : List ℕ) → (fds_clock_link b misc v).enable ≡ b.enable
+link_enable b misc v = grind_qf
+
+adapter_on : (b : Fds) (misc v : List ℕ)
+    → fds_sound_on (fds_clock_link (fds_clock_watchdog (fds_clock_timer b)) misc v) ≡ fds_sound_on b
+adapter_on b misc v =
+    ap (λ (e : ℕ). not (eqb (bit_and e 2) 0))
+        (link_enable (fds_clock_watchdog (fds_clock_timer b)) misc v
+        ∙ watchdog_enable (fds_clock_timer b)
+        ∙ timer_enable b)
+
+-- ============================================================================
+-- The sound unit sees nothing of the drive
+-- ============================================================================
+
+set_apart : (v : List ℕ) (at x i : ℕ) → i < 96 → 4352 ≤ at
+    → chip_byte (mmc5_set_vram_flag v at x) i ≡ chip_byte v i
+set_apart v at x i low behind =
+    either_way (λ (u : List ℕ). chip_byte u i) (ltb at (length v)) (set v at x) v (chip_byte v i)
+        (get_or-set-ne v at (4096 + i) x 0 (λ same. omega only (same, low, behind))) refl
+
+bit_apart : (d : FdsDrive) (control : ℕ) (misc v : List ℕ) (bit i : ℕ) → i < 96
+    → chip_byte (fds_write_bit d control misc v bit) i ≡ chip_byte v i
+bit_apart d control misc v bit i low =
+    let at : ℕ = 4352 + fds_at d in
+    let byte : ℕ = bit_xor (mmc5_vram_byte v at) (fds_mask d) in
+    either_way (λ (u : List ℕ). chip_byte u i)
+        (fds_is_ready d control && not (fds_is_protected d misc) && not (eqb bit (fds_read_bit d control misc v)))
+        (mmc5_set_vram_flag v at byte) v (chip_byte v i) (set_apart v at byte i low omega) refl
+
+-- What the drive writes is none of the unit's bytes.
+written_apart : (b : Fds) (misc v : List ℕ) (i : ℕ) → i < 96
+    → chip_byte (fds_cpu_clock_vram b misc v) i ≡ chip_byte v i
+written_apart b misc v i low =
+    let bit : ℕ = cond (fds_transfers b) (fds_next_out b.link b.control) 0 in
+    either_way (λ (u : List ℕ). chip_byte u i) (leb 53 b.link.thirds && eqb (bit_and b.control 4) 0)
+        (fds_write_bit b.drive b.control misc v bit) v (chip_byte v i)
+        (bit_apart b.drive b.control misc v bit i low) refl
+
+table_sees : (s : FdsSound) (v w : List ℕ) → ((i : ℕ) → i < 96 → chip_byte v i ≡ chip_byte w i)
+    → fds_step_table s v ≡ fds_step_table s w
+table_sees s v w same =
+    let inside : 64 + fds_entry s < 96 = omega only (bit_and-le_right (s.table_at / 8192) 31) in
+    ap (λ (x : ℕ). cond (table_goes s) (table_by s (bit_and x 7)) s) (same (64 + fds_entry s) inside)
+
+latch_sees : (s : FdsSound) (v w : List ℕ) → ((i : ℕ) → i < 96 → chip_byte v i ≡ chip_byte w i)
+    → fds_latch s v ≡ fds_latch s w
+latch_sees s v w same =
+    let inside : fds_place s < 96 = omega only (bit_and-le_right (s.wave_at / 262144) 63) in
+    ap (λ (x : ℕ).
+            record s {
+                sample = cond (eqb (bit_and s.master 128) 0) (bit_and x 63) s.sample;
+                loud = cond (eqb (fds_place s) 0) s.volume.gain s.loud;
+            })
+        (same (fds_place s) inside)
+
+pub unit_sees : (s : FdsSound) (on : Bool) (v w : List ℕ) → ((i : ℕ) → i < 96 → chip_byte v i ≡ chip_byte w i)
+    → fds_sound_clock s on v ≡ fds_sound_clock s on w
+unit_sees s true v w same =
+    let moves : Bool = eqb (bit_and s.cycle 15) 15 in
+    let shaped : FdsSound = fds_clock_envelopes (record s { cycle = cond (leb 31 s.cycle) 0 (s.cycle + 1) }) in
+    latch_sees (cond moves (fds_step_wave (fds_step_table shaped v)) shaped) v w same
+    ∙ ap (λ (x : FdsSound). fds_latch (cond moves (fds_step_wave x) shaped) w) (table_sees shaped v w same)
+unit_sees s false v w same = refl
+
+-- ============================================================================
+-- In any order
+-- ============================================================================
+
+-- The unit's clock comes first.
+unit_first : (misc : List ℕ) (s : Fds × List ℕ) → fds_whole misc s ≡ fds_own misc (fds_unit s)
+unit_first misc s =
+    let w : List ℕ = fds_cpu_clock_vram s.0 misc s.1 in
+    let sees : fds_sound_clock s.0.sound (fds_sound_on s.0) w ≡ fds_sound_clock s.0.sound (fds_sound_on s.0) s.1 =
+        unit_sees s.0.sound (fds_sound_on s.0) w s.1 (written_apart s.0 misc s.1) in
+    λ i. (fds_clock_link (fds_clock_watchdog (fds_clock_timer (record s.0 { sound = sees i }))) misc w, w)
+
+unit_swap : (misc : List ℕ) (s : Fds × List ℕ) → fds_unit (fds_own misc s) ≡ fds_own misc (fds_unit s)
+unit_swap misc s =
+    let b : Fds = s.0 in
+    let w : List ℕ = fds_cpu_clock_vram b misc s.1 in
+    let t : Fds = fds_clock_link (fds_clock_watchdog (fds_clock_timer b)) misc w in
+    let next : FdsSound = fds_sound_clock b.sound (fds_sound_on b) s.1 in
+    let same : fds_sound_clock t.sound (fds_sound_on t) w ≡ next =
+        (λ i. fds_sound_clock (adapter_sound b misc w i) (adapter_on b misc w i) w)
+        ∙ unit_sees b.sound (fds_sound_on b) w s.1 (written_apart b misc s.1) in
+    (λ i. (record t { sound = same i }, w)) ∙ (λ i. (sym (adapter_apart next b misc w) i, w))
+
+units : (n : ℕ) (b : Fds) (v : List ℕ) → iterate fds_unit n (b, v) ≡ (fds_sounded n b v, v)
+units n b v =
+    sym (iterate_along (λ (x : FdsSound). fds_sound_clock x (fds_sound_on b) v) fds_unit
+        (λ (x : FdsSound). (record b { sound = x }, v)) (λ x. refl) n b.sound)
+
+-- Theorem: `n` clocks are `n` of the sound unit and then `n` of all the rest.
+pub fds_clocks_split : (n : ℕ) (misc : List ℕ) (b : Fds) (v : List ℕ)
+    → iterate (fds_whole misc) n (b, v) ≡ iterate (fds_own misc) n (fds_sounded n b v, v)
+fds_clocks_split n misc b v =
+    iterate_split (fds_whole misc) (fds_own misc) fds_unit (unit_first misc) (unit_swap misc) n (b, v)
+    ∙ ap (iterate (fds_own misc) n) (units n b v)
+
+-- Theorem: the rest can come first as well, and any number of the one between any number of the other.
+pub fds_sounded_own : (n m : ℕ) (misc : List ℕ) (b : Fds) (v : List ℕ)
+    → (fds_sounded m (iterate (fds_own misc) n (b, v)).0 (iterate (fds_own misc) n (b, v)).1,
+        (iterate (fds_own misc) n (b, v)).1)
+        ≡ iterate (fds_own misc) n (fds_sounded m b v, v)
+fds_sounded_own n m misc b v =
+    let s : Fds × List ℕ = iterate (fds_own misc) n (b, v) in
+    sym (units m s.0 s.1)
+    ∙ iterate_along (fds_own misc) (fds_own misc) (iterate fds_unit m)
+        (λ x. sym (iterate_along fds_unit fds_unit (fds_own misc) (λ y. sym (unit_swap misc y)) m x)) n (b, v)
+    ∙ ap (iterate (fds_own misc) n) (units m b v)
+
+-- ============================================================================
+-- The rest has three parts itself
+-- ============================================================================
+
+-- The drive, and the bits that go between it and the adapter, with the memory for what is written.
+abbrev pub fds_link_clock : (misc : List ℕ) → Fds × List ℕ → Fds × List ℕ
+fds_link_clock misc s =
+    let v : List ℕ = fds_cpu_clock_vram s.0 misc s.1 in
+    (fds_clock_link s.0 misc v, v)
+
+abbrev pub fds_linked : (n : ℕ) (misc : List ℕ) → Fds × List ℕ → Fds × List ℕ
+fds_linked n misc s = iterate (fds_link_clock misc) n s
+
+-- The timer, and the watchdog.
+abbrev pub fds_timed : (n : ℕ) → Fds → Fds
+fds_timed n b = iterate fds_clock_timer n b
+
+abbrev pub fds_watched : (n : ℕ) → Fds → Fds
+fds_watched n b = iterate fds_clock_watchdog n b
+
+-- `b` with what is the timer's, the watchdog's or the drive's own in `x`.
+abbrev pub timer_of : (x b : Fds) → Fds
+timer_of x b = record b { timer_irq = x.timer_irq; count = x.count; timer_on = x.timer_on }
+
+abbrev pub watch_of : (x b : Fds) → Fds
+watch_of x b = record b { row = x.row; watch = x.watch; watch_irq = x.watch_irq; used_ram = x.used_ram }
+
+abbrev pub link_of : (x b : Fds) → Fds
+link_of x b = record b { link = x.link; drive = x.drive }
+
+both_ways : {A : Type 0} (P : A → Type 0) (t : Bool) (x y : A) → P x → P y → P (cond t x y)
+both_ways P true x y first second = first
+both_ways P false x y first second = second
+
+-- Each changes nothing else.
+timer_own : (b : Fds) → timer_of (fds_clock_timer b) b ≡ fds_clock_timer b
+timer_own b =
+    let P : Fds → Type 0 = λ k. timer_of k b ≡ k in
+    both_ways P b.timer_on
+        (cond (eqb b.count 0)
+            (record b { timer_irq = true; count = b.reload; timer_on = b.timer_repeats })
+            (record b { count = b.count - 1 }))
+        b
+        (both_ways P (eqb b.count 0)
+            (record b { timer_irq = true; count = b.reload; timer_on = b.timer_repeats })
+            (record b { count = b.count - 1 })
+            refl refl)
+        refl
+
+watch_own : (b : Fds) → watch_of (fds_clock_watchdog b) b ≡ fds_clock_watchdog b
+watch_own b =
+    let P : Fds → Type 0 = λ k. watch_of k b ≡ k in
+    let c : Fds = record b { row = cond b.used_ram b.row (cond (leb 127 b.row) 0 (b.row + 1)); used_ram = false } in
+    let bitten : Fds =
+        cond (not (eqb (bit_and b.enable 128) 0)) (record c { watch = 4095; watch_irq = true })
+            (record c { watch = 4095 }) in
+    let goes : Fds = cond (eqb b.watch 0) bitten (record c { watch = b.watch - 1 }) in
+    both_ways P (not (eqb (bit_and b.enable 1) 0))
+        (cond (not b.used_ram && leb 127 b.row) (record c { watch = 3245 }) goes)
+        (record b { used_ram = false })
+        (both_ways P (not b.used_ram && leb 127 b.row) (record c { watch = 3245 }) goes refl
+            (both_ways P (eqb b.watch 0) bitten (record c { watch = b.watch - 1 })
+                (both_ways P (not (eqb (bit_and b.enable 128) 0)) (record c { watch = 4095; watch_irq = true })
+                    (record c { watch = 4095 }) refl refl)
+                refl))
+        refl
+
+-- The clock in which a bit is over, and any other.
+abbrev pub fds_bit : (misc v : List ℕ) → Fds → Fds
+fds_bit misc v b =
+    let begun : FdsLink = record b.link { thirds = cond (ltb 55 b.link.thirds) 0 (b.link.thirds - 53) } in
+    record b {
+        link =
+            cond (fds_transfers b)
+                (cond (eqb (bit_and b.control 4) 0)
+                    (fds_send_bit begun b.control)
+                    (fds_take_bit begun (fds_read_bit b.drive b.control misc v)))
+                begun;
+        drive = fds_drive_go b.drive b.control misc;
+    }
+
+abbrev pub fds_thirds : (thirds : ℕ) → Fds → Fds
+fds_thirds thirds b = record b { link = record b.link { thirds = thirds } }
+
+pub link_own : (b : Fds) (misc v : List ℕ) → link_of (fds_clock_link b misc v) b ≡ fds_clock_link b misc v
+link_own b misc v =
+    both_ways (λ (k : Fds). link_of k b ≡ k) (leb 53 b.link.thirds)
+        (fds_bit misc v b) (fds_thirds (b.link.thirds + 3) b) refl refl
+
+-- And none looks at what the others change.
+timer_past : (f : Fds → Fds)
+    → ((b : Fds) → fds_clock_timer (f b)
+        ≡ cond b.timer_on
+            (cond (eqb b.count 0)
+                (f (record b { timer_irq = true; count = b.reload; timer_on = b.timer_repeats }))
+                (f (record b { count = b.count - 1 })))
+            (f b))
+    → (b : Fds) → fds_clock_timer (f b) ≡ f (fds_clock_timer b)
+timer_past f through b =
+    through b
+    ∙ in_timer f b.timer_on (eqb b.count 0)
+        (record b { timer_irq = true; count = b.reload; timer_on = b.timer_repeats })
+        (record b { count = b.count - 1 })
+        b
+
+watch_past : (f : Fds → Fds)
+    → ((b : Fds) →
+        let c : Fds =
+            record b { row = cond b.used_ram b.row (cond (leb 127 b.row) 0 (b.row + 1)); used_ram = false } in
+        fds_clock_watchdog (f b)
+            ≡ cond (not (eqb (bit_and b.enable 1) 0))
+                (cond (not b.used_ram && leb 127 b.row)
+                    (f (record c { watch = 3245 }))
+                    (cond (eqb b.watch 0)
+                        (cond (not (eqb (bit_and b.enable 128) 0))
+                            (f (record c { watch = 4095; watch_irq = true }))
+                            (f (record c { watch = 4095 })))
+                        (f (record c { watch = b.watch - 1 }))))
+                (f (record b { used_ram = false })))
+    → (b : Fds) → fds_clock_watchdog (f b) ≡ f (fds_clock_watchdog b)
+watch_past f through b =
+    let c : Fds = record b { row = cond b.used_ram b.row (cond (leb 127 b.row) 0 (b.row + 1)); used_ram = false } in
+    through b
+    ∙ in_watchdog f (not (eqb (bit_and b.enable 1) 0)) (not b.used_ram && leb 127 b.row) (eqb b.watch 0)
+        (not (eqb (bit_and b.enable 128) 0))
+        (record c { watch = 3245 })
+        (record c { watch = 4095; watch_irq = true })
+        (record c { watch = 4095 })
+        (record c { watch = b.watch - 1 })
+        (record b { used_ram = false })
+
+link_past : (f : Fds → Fds) (misc v : List ℕ)
+    → ((b : Fds) → fds_clock_link (f b) misc v
+        ≡ cond (leb 53 b.link.thirds) (f (fds_bit misc v b)) (f (fds_thirds (b.link.thirds + 3) b)))
+    → (b : Fds) → fds_clock_link (f b) misc v ≡ f (fds_clock_link b misc v)
+link_past f misc v through b =
+    through b ∙ in_choice f (leb 53 b.link.thirds) (fds_bit misc v b) (fds_thirds (b.link.thirds + 3) b)
+
+-- Two steps that look at nothing and change nothing of each other's can be in either order. `F x b` is `b` with
+-- what is `f`'s own from `x`, and `G` is that for `g`.
+apart_swap : {A : Type 0} (f g : A → A) (F G : A → A → A)
+    → ((b : A) → F (f b) b ≡ f b)
+    → ((b : A) → G (g b) b ≡ g b)
+    → ((x b : A) → f (G x b) ≡ G x (f b))
+    → ((x b : A) → g (F x b) ≡ F x (g b))
+    → ((x y b : A) → F x (G y b) ≡ G y (F x b))
+    → (b : A) → f (g b) ≡ g (f b)
+apart_swap f g F G own_f own_g f_past g_past either_order b =
+    ap f (sym (own_g b))
+    ∙ f_past (g b) b
+    ∙ ap (G (g b)) (sym (own_f b))
+    ∙ sym (either_order (f b) (g b) b)
+    ∙ ap (F (f b)) (own_g b)
+    ∙ sym (g_past (f b) b)
+    ∙ ap g (own_f b)
+
+pub fds_timer_watch : (b : Fds) → fds_clock_timer (fds_clock_watchdog b) ≡ fds_clock_watchdog (fds_clock_timer b)
+fds_timer_watch b =
+    apart_swap fds_clock_timer fds_clock_watchdog timer_of watch_of timer_own watch_own
+        (λ x. timer_past (watch_of x) (λ _. refl))
+        (λ x. watch_past (timer_of x) (λ _. refl))
+        (λ _ _ _. refl) b
+
+-- With the memory.
+abbrev timer_too : Fds × List ℕ → Fds × List ℕ
+timer_too s = (fds_clock_timer s.0, s.1)
+
+abbrev watch_too : Fds × List ℕ → Fds × List ℕ
+watch_too s = (fds_clock_watchdog s.0, s.1)
+
+abbrev link_with : (x s : Fds × List ℕ) → Fds × List ℕ
+link_with x s = (link_of x.0 s.0, x.1)
+
+link_with_own : (misc : List ℕ) (s : Fds × List ℕ) → link_with (fds_link_clock misc s) s ≡ fds_link_clock misc s
+link_with_own misc s =
+    let v : List ℕ = fds_cpu_clock_vram s.0 misc s.1 in
+    λ i. (link_own s.0 misc v i, v)
+
+pub fds_timer_link : (misc : List ℕ) (s : Fds × List ℕ)
+    → timer_too (fds_link_clock misc s) ≡ fds_link_clock misc (timer_too s)
+fds_timer_link misc s =
+    apart_swap timer_too (fds_link_clock misc) (λ x t. (timer_of x.0 t.0, t.1)) link_with
+        (λ t i. (timer_own t.0 i, t.1))
+        (link_with_own misc)
+        (λ x t i. (timer_past (link_of x.0) (λ _. refl) t.0 i, x.1))
+        (λ x t.
+            let v : List ℕ = fds_cpu_clock_vram t.0 misc t.1 in
+            λ i. (link_past (timer_of x.0) misc v (λ _. refl) t.0 i, v))
+        (λ _ _ _. refl) s
+
+pub fds_watch_link : (misc : List ℕ) (s : Fds × List ℕ)
+    → watch_too (fds_link_clock misc s) ≡ fds_link_clock misc (watch_too s)
+fds_watch_link misc s =
+    apart_swap watch_too (fds_link_clock misc) (λ x t. (watch_of x.0 t.0, t.1)) link_with
+        (λ t i. (watch_own t.0 i, t.1))
+        (link_with_own misc)
+        (λ x t i. (watch_past (link_of x.0) (λ _. refl) t.0 i, x.1))
+        (λ x t.
+            let v : List ℕ = fds_cpu_clock_vram t.0 misc t.1 in
+            λ i. (link_past (watch_of x.0) misc v (λ _. refl) t.0 i, v))
+        (λ _ _ _. refl) s
+
+-- What the drive writes is no matter of the other two.
+same_written : (misc v : List ℕ) (b : Fds)
+    → fds_cpu_clock_vram b misc v ≡ fds_cpu_clock_vram (fds_clock_watchdog (fds_clock_timer b)) misc v
+same_written misc v b =
+    ap (λ (k : Fds). fds_cpu_clock_vram k misc v) (timer_own b)
+    ∙ ap (λ (k : Fds). fds_cpu_clock_vram k misc v) (watch_own (fds_clock_timer b))
+
+-- Theorem: `n` clocks of the rest are `n` of each of its parts.
+pub fds_own_parts : (n : ℕ) (misc : List ℕ) (b : Fds) (v : List ℕ)
+    → iterate (fds_own misc) n (b, v) ≡ fds_linked n misc (fds_watched n (fds_timed n b), v)
+fds_own_parts n misc b v =
+    iterate_split (fds_own misc) (fds_link_clock misc) (λ (s : Fds × List ℕ). watch_too (timer_too s))
+        (λ s. ap (λ (w : List ℕ). (fds_clock_link (fds_clock_watchdog (fds_clock_timer s.0)) misc w, w))
+            (same_written misc s.1 s.0))
+        (λ s. ap watch_too (fds_timer_link misc s) ∙ fds_watch_link misc (timer_too s))
+        n (b, v)
+    ∙ ap (fds_linked n misc)
+        (sym (iterate_along (λ (k : Fds). fds_clock_watchdog (fds_clock_timer k))
+            (λ (s : Fds × List ℕ). watch_too (timer_too s)) (λ (k : Fds). (k, v)) (λ _. refl) n b)
+        ∙ ap (λ (k : Fds). (k, v))
+            (iterate_split (λ (k : Fds). fds_clock_watchdog (fds_clock_timer k)) fds_clock_watchdog fds_clock_timer
+                (λ _. refl) fds_timer_watch n b))
+
+-- Theorem: what a clock of the rest leaves of each of them, and that there is nothing else.
+pub fds_own_each : (misc : List ℕ) (b : Fds) (v : List ℕ)
+    → let c : Fds = (fds_own misc (b, v)).0 in
+      (timer_of c b ≡ fds_clock_timer b)
+      × (watch_of c b ≡ fds_clock_watchdog b)
+      × (link_of c b ≡ fds_clock_link b misc (fds_cpu_clock_vram b misc v))
+      × (c ≡ link_of c (watch_of c (timer_of c b)))
+fds_own_each misc b v =
+    let w : List ℕ = fds_cpu_clock_vram b misc v in
+    let t : Fds = fds_clock_timer b in
+    let k : Fds = fds_clock_watchdog t in
+    let c : Fds = fds_clock_link k misc w in
+    let l : Fds = fds_clock_link b misc w in
+    let both : c ≡ watch_of k (timer_of t l) =
+        ap (λ (x : Fds). fds_clock_link x misc w) (sym (watch_own t))
+        ∙ link_past (watch_of k) misc w (λ _. refl) t
+        ∙ ap (λ (x : Fds). watch_of k (fds_clock_link x misc w)) (sym (timer_own b))
+        ∙ ap (watch_of k) (link_past (timer_of t) misc w (λ _. refl) b) in
+    let all : c ≡ watch_of k (timer_of t (link_of l b)) =
+        both ∙ ap (λ (x : Fds). watch_of k (timer_of t x)) (sym (link_own b misc w)) in
+    ( ap (λ (x : Fds). timer_of x b) (sym (link_own k misc w))
+        ∙ ap (λ (x : Fds). timer_of x b) (sym (watch_own t))
+        ∙ timer_own b
+    , ap (λ (x : Fds). watch_of x b) (sym (link_own k misc w))
+        ∙ ap (λ (x : Fds). watch_of (fds_clock_watchdog x) b) (sym (timer_own b))
+        ∙ ap (λ (x : Fds). watch_of x b) (watch_past (timer_of t) (λ _. refl) b)
+        ∙ watch_own b
+    , ap (λ (x : Fds). link_of x b) both ∙ link_own b misc w
+    , all ∙ ap (λ (x : Fds). link_of x (watch_of x (timer_of x b))) (sym all)
+    )

@@ -1,0 +1,299 @@
+-- What has nothing to do with the disk system's timer, watchdog and drive, and what not with its sound unit.
+-- https://www.nesdev.org/wiki/Family_Computer_Disk_System
+--
+-- `fds_own` is a clock of the first three, and `fds_sounded n` are `n` of the unit's (`FdsParts.antt`). The drive
+-- writes from byte 4,352 of `Cart::vram` on, and the unit looks at the 96 from 4,096 on.
+
+from Prim.Native.Nat use ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.specs.Fds use
+    fds_at, fds_clock_link, fds_clock_timer, fds_clock_watchdog, fds_cpu_clock_vram, fds_cpu_read, fds_cpu_read_ack,
+    fds_cpu_write_reg, fds_drive_go, fds_is_protected, fds_is_ready, fds_mask, fds_next_out, fds_read_bit,
+    fds_send_bit, fds_take_bit, fds_transfers, fds_write_bit, fds_write_disk, fds_write_enable
+from Rattle.cart.specs.FdsParts use
+    either_way, fds_own, fds_own_each, fds_thirds, link_of, timer_of, unit_sees, watch_of
+from Rattle.cart.specs.FdsSound use fds_entry, fds_sound_write, fds_sound_write_vram
+from Rattle.cart.specs.Iterate use either, if_false, if_true, iterate, iterate_along, iterate_same
+from Rattle.cart.specs.ManyFds use fds_ran, fds_sound_on, fds_sounded
+from Rattle.cart.specs.Sound use chip_byte
+from Rattle.cart.types use
+    board-fds-Fds as Fds,
+    board-fds_drive-FdsDrive as FdsDrive,
+    board-fds_drive-FdsLink as FdsLink,
+    board-fds_sound-FdsSound as FdsSound
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_xor, cond, eqb, false, leb, length, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌,
+    ◌≡◌, ◌≢◌, ◌≤◌, ◌||◌
+from native.List use get_or, get_or-set-ne, length-set, set, set_comm
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- What timer, watchdog and drive change
+-- ============================================================================
+
+-- `b` with all of `x` that a clock of theirs can change.
+abbrev pub fds_carried : (x b : Fds) → Fds
+fds_carried x b = link_of x (watch_of x (timer_of x b))
+
+-- Theorem: what doesn't look at that is the same after any number of them.
+pub fds_own_same : {X : Type 0} (g : Fds → X)
+    → ((x b : Fds) → g (fds_carried x b) ≡ g b)
+    → (n : ℕ) (misc : List ℕ) (b : Fds) (v : List ℕ) → g (iterate (fds_own misc) n (b, v)).0 ≡ g b
+fds_own_same g blind n misc b v =
+    iterate_same (fds_own misc) (λ (s : Fds × List ℕ). g s.0)
+        (λ s. ap g (fds_own_each misc s.0 s.1).3 ∙ blind (fds_own misc s).0 s.0) n (b, v)
+
+-- A clock leaves the bytes alone, or writes one of those from 4,352 on.
+one_byte : {X : Type 0} (f : List ℕ → X) (e : X) (b : Fds) (misc v : List ℕ)
+    → ((at x : ℕ) → 4352 ≤ at → f (set v at x) ≡ e)
+    → f v ≡ e
+    → f (fds_cpu_clock_vram b misc v) ≡ e
+one_byte f e b misc v written kept =
+    let bit : ℕ = cond (fds_transfers b) (fds_next_out b.link b.control) 0 in
+    let at : ℕ = 4352 + fds_at b.drive in
+    let byte : ℕ = bit_xor (mmc5_vram_byte v at) (fds_mask b.drive) in
+    either_way f (leb 53 b.link.thirds && eqb (bit_and b.control 4) 0)
+        (fds_write_bit b.drive b.control misc v bit) v e
+        (either_way f
+            (fds_is_ready b.drive b.control && not (fds_is_protected b.drive misc)
+                && not (eqb bit (fds_read_bit b.drive b.control misc v)))
+            (mmc5_set_vram_flag v at byte) v e
+            (either_way f (ltb at (length v)) (set v at byte) v e (written at byte omega) kept)
+            kept)
+        kept
+
+pub fds_own_length : (n : ℕ) (misc : List ℕ) (b : Fds) (v : List ℕ)
+    → length (iterate (fds_own misc) n (b, v)).1 ≡ length v
+fds_own_length n misc b v =
+    iterate_same (fds_own misc) (λ (s : Fds × List ℕ). length s.1)
+        (λ s. one_byte (λ (u : List ℕ). length u) (length s.1) s.0 misc s.1 (λ at x _. length-set s.1 at x) refl)
+        n (b, v)
+
+pub fds_own_byte : (n : ℕ) (misc : List ℕ) (b : Fds) (v : List ℕ) (i : ℕ) → i < 4352
+    → get_or (iterate (fds_own misc) n (b, v)).1 i 0 ≡ get_or v i 0
+fds_own_byte n misc b v i low =
+    iterate_same (fds_own misc) (λ (s : Fds × List ℕ). get_or s.1 i 0)
+        (λ s. one_byte (λ (u : List ℕ). get_or u i 0) (get_or s.1 i 0) s.0 misc s.1
+            (λ at x far. get_or-set-ne s.1 at i x 0 (λ same. omega only (same, low, far))) refl)
+        n (b, v)
+
+-- The drive looks at none of the bytes before those.
+bit_sees : (d : FdsDrive) (control : ℕ) (misc v : List ℕ) (i x : ℕ) → i < 4352
+    → fds_read_bit d control misc (set v i x) ≡ fds_read_bit d control misc v
+bit_sees d control misc v i x low =
+    ap (λ (y : ℕ).
+            cond (fds_is_ready d control
+                    && not (eqb (bit_and (bit_xor (mmc5_vram_byte misc (fds_at d)) y) (fds_mask d)) 0))
+                1 0)
+        (get_or-set-ne v i (4352 + fds_at d) x 0 (λ same. omega only (same, low)))
+
+written_first : (b : Fds) (misc v : List ℕ) (i x : ℕ) → i < 4352
+    → fds_cpu_clock_vram b misc (set v i x) ≡ set (fds_cpu_clock_vram b misc v) i x
+written_first b misc v i x low =
+    let d : FdsDrive = b.drive in
+    let bit : ℕ = cond (fds_transfers b) (fds_next_out b.link b.control) 0 in
+    let at : ℕ = 4352 + fds_at d in
+    let apart : i ≢ at = λ same. omega only (same, low) in
+    let here : mmc5_vram_byte (set v i x) at ≡ mmc5_vram_byte v at = get_or-set-ne v i at x 0 apart in
+    let goes : Bool = leb 53 b.link.thirds && eqb (bit_and b.control 4) 0 in
+    let writes : ℕ → Bool = λ (old : ℕ).
+        fds_is_ready d b.control && not (fds_is_protected d misc) && not (eqb bit old) in
+    let u : List ℕ = set v i x in
+    (λ j.
+        cond goes
+            (cond (writes (bit_sees d b.control misc v i x low j))
+                (cond (ltb at (length-set v i x j)) (set u at (bit_xor (here j) (fds_mask d))) u)
+                u)
+            u)
+    ∙ inside goes (writes (fds_read_bit d b.control misc v)) (ltb at (length v)) at
+        (bit_xor (mmc5_vram_byte v at) (fds_mask d)) apart
+  where
+    inside : (p q r : Bool) (at byte : ℕ) → i ≢ at
+        → cond p (cond q (cond r (set (set v i x) at byte) (set v i x)) (set v i x)) (set v i x)
+            ≡ set (cond p (cond q (cond r (set v at byte) v) v) v) i x
+    inside true true true at byte apart = set_comm v i at x byte apart
+    inside true true false at byte apart = refl
+    inside true false r at byte apart = refl
+    inside false q r at byte apart = refl
+
+link_sees : (b : Fds) (misc v : List ℕ) (i x : ℕ) → i < 4352
+    → fds_clock_link b misc (set v i x) ≡ fds_clock_link b misc v
+link_sees b misc v i x low =
+    let begun : FdsLink = record b.link { thirds = cond (ltb 55 b.link.thirds) 0 (b.link.thirds - 53) } in
+    ap (λ (bit : ℕ).
+            cond (leb 53 b.link.thirds)
+                (record b {
+                    link =
+                        cond (fds_transfers b)
+                            (cond (eqb (bit_and b.control 4) 0)
+                                (fds_send_bit begun b.control)
+                                (fds_take_bit begun bit))
+                            begun;
+                    drive = fds_drive_go b.drive b.control misc;
+                })
+                (fds_thirds (b.link.thirds + 3) b))
+        (bit_sees b.drive b.control misc v i x low)
+
+own_set : (misc : List ℕ) (i x : ℕ) → i < 4352 → (s : Fds × List ℕ)
+    → ((fds_own misc s).0, set (fds_own misc s).1 i x) ≡ fds_own misc (s.0, set s.1 i x)
+own_set misc i x low s =
+    let w : List ℕ = fds_cpu_clock_vram s.0 misc s.1 in
+    let k : Fds = fds_clock_watchdog (fds_clock_timer s.0) in
+    (λ j. (sym (link_sees k misc w i x low) j, set w i x))
+    ∙ ap (λ (u : List ℕ). (fds_clock_link k misc u, u)) (sym (written_first s.0 misc s.1 i x low))
+
+-- Theorem: a write to one of them can come before their clocks or after them.
+pub fds_own_set : (n : ℕ) (misc : List ℕ) (b : Fds) (v : List ℕ) (i x : ℕ) → i < 4352
+    → iterate (fds_own misc) n (b, set v i x)
+        ≡ ((iterate (fds_own misc) n (b, v)).0, set (iterate (fds_own misc) n (b, v)).1 i x)
+fds_own_set n misc b v i x low =
+    sym (iterate_along (fds_own misc) (fds_own misc) (λ (s : Fds × List ℕ). (s.0, set s.1 i x))
+        (own_set misc i x low) n (b, v))
+
+-- What the program reads from $6000 on has to do with none of all this.
+pub fds_read_high : (b d : Fds) (prg ram misc v w : List ℕ) (addr : ℕ) → 24576 ≤ addr
+    → fds_cpu_read b prg ram misc v addr ≡ fds_cpu_read d prg ram misc w addr
+fds_read_high b d prg ram misc v w addr high =
+    let first : ltb addr 16448 ≡ false = grind only (high) in
+    let second : ltb addr 24576 ≡ false = grind only (high) in
+    if_false _ _ first ∙ if_false _ _ second ∙ sym (if_false _ _ second) ∙ sym (if_false _ _ first)
+
+-- ============================================================================
+-- What the sound unit has to do with
+-- ============================================================================
+
+pub fds_sounded_set : (n : ℕ) (b : Fds) (v : List ℕ) (i x : ℕ) → i < 4096
+    → fds_sounded n b (set v i x) ≡ fds_sounded n b v
+fds_sounded_set n b v i x low =
+    let same : (k : ℕ) → k < 96 → chip_byte (set v i x) k ≡ chip_byte v k =
+        λ k _. get_or-set-ne v i (4096 + k) x 0 (λ e. omega only (e, low)) in
+    ap (λ (f : FdsSound → FdsSound). record b { sound = iterate f n b.sound })
+        (λ j s. unit_sees s (fds_sound_on b) (set v i x) v same j)
+
+-- The program's accesses to it: its ports are $4040 to $4097, and bit 1 of $4023 switches it on. All up to $5FFF are
+-- taken for the ports.
+abbrev pub fds_sounds_at : (addr : ℕ) → Bool
+fds_sounds_at addr = (leb 16448 addr && ltb addr 24576) || eqb addr 16419
+
+pub fds_read_beside : (n : ℕ) (b : Fds) (prg ram misc v : List ℕ) (addr : ℕ) → fds_sounds_at addr ≡ false
+    → fds_cpu_read (fds_sounded n b v) prg ram misc v addr ≡ fds_cpu_read b prg ram misc v addr
+fds_read_beside n b prg ram misc v addr other =
+    elim (either (ltb addr 16448)) [
+        inl low ↦ if_true _ _ low ∙ sym (if_true _ _ low)
+        | inr high ↦
+            let past : ltb addr 24576 ≡ false = grind only (other, high) in
+            if_false _ _ high ∙ if_false _ _ past ∙ sym (if_false _ _ past) ∙ sym (if_false _ _ high)
+    ]
+
+pub fds_unwritten : (s : FdsSound) (v : List ℕ) (addr byte : ℕ) → fds_sounds_at addr ≡ false
+    → fds_sound_write_vram s v addr byte ≡ v
+fds_unwritten s v addr byte other =
+    let samples : (leb 16448 addr && ltb addr 16512) ≡ false = grind only (other) in
+    let entry : eqb addr 16520 ≡ false = grind only (other) in
+    if_false _ _ samples
+    ∙ (λ i.
+        cond (entry i && not (eqb (bit_and s.bend_high 128) 0))
+            (mmc5_set_vram_flag v (4160 + fds_entry s) (bit_and byte 7))
+            v)
+
+-- A step of the adapter's that leaves the unit and $4023 alone can be before the unit's clocks or after them.
+passes : (f : Fds → Fds)
+    → ((x : FdsSound) (b : Fds) → f (record b { sound = x }) ≡ record (f b) { sound = x })
+    → ((b : Fds) → (f b).enable ≡ b.enable)
+    → (n : ℕ) (b : Fds) (v : List ℕ) → f (fds_sounded n b v) ≡ fds_sounded n (f b) v
+passes f apart kept n b v =
+    let sound : (f b).sound ≡ b.sound = ap (λ (k : Fds). k.sound) (apart b.sound b) in
+    apart (fds_ran n (fds_sound_on b) v b.sound) b
+    ∙ (λ i. record (f b) { sound = fds_ran n (not (eqb (bit_and (sym (kept b) i) 2) 0)) v (sym sound i) })
+
+if_apart : (f : Fds → Fds) (t : Bool) (p q x y : Fds) → p ≡ f x → q ≡ f y → cond t p q ≡ f (cond t x y)
+if_apart f true p q x y first second = first
+if_apart f false p q x y first second = second
+
+if_kept : (t : Bool) (x y b : Fds) → x.enable ≡ b.enable → y.enable ≡ b.enable → (cond t x y).enable ≡ b.enable
+if_kept t x y b = either_way (λ (k : Fds). k.enable) t x y b.enable
+
+pub fds_ack_beside : (n : ℕ) (b : Fds) (v : List ℕ) (addr : ℕ)
+    → fds_cpu_read_ack (fds_sounded n b v) addr ≡ fds_sounded n (fds_cpu_read_ack b addr) v
+fds_ack_beside n b v addr =
+    let ram : Bool = leb 24576 addr && ltb addr 57344 in
+    passes (λ (k : Fds). fds_cpu_read_ack k addr)
+        (λ x k.
+            let f : Fds → Fds = λ (y : Fds). record y { sound = x } in
+            if_apart f ram _ _ _ _ refl
+                (if_apart f (eqb addr 16432) _ _ _ _ refl (if_apart f (eqb addr 16433) _ _ _ _ refl refl)))
+        (λ k. if_kept ram _ _ k refl (if_kept (eqb addr 16432) _ _ k refl (if_kept (eqb addr 16433) _ _ k refl refl)))
+        n b v
+
+-- `fds_cpu_write_reg` at an address that isn't the unit's.
+abbrev port_written : Fds → (addr byte : ℕ) → Fds
+port_written b addr byte =
+    cond (eqb addr 16416) (record b { reload = bit_and b.reload 65280 + byte })
+    (cond (eqb addr 16417) (record b { reload = byte * 256 % 65536 + bit_and b.reload 255 })
+    (cond (not (eqb (bit_and b.enable 1) 0)) (fds_write_disk b addr byte)
+        b))
+
+abbrev beside_written : Fds → (addr byte : ℕ) → Fds
+beside_written b addr byte =
+    cond (leb 24576 addr) (record b { used_ram = ltb addr 57344 }) (port_written b addr byte)
+
+write_is : (b : Fds) (addr byte : ℕ) → fds_sounds_at addr ≡ false
+    → fds_cpu_write_reg b addr byte ≡ beside_written b addr byte
+write_is b addr byte other =
+    elim (either (leb 24576 addr)) [
+        inl high ↦ if_true _ _ high ∙ sym (if_true _ _ high)
+        | inr low ↦
+            let ports : leb 16448 addr ≡ false = grind only (other, low) in
+            let enables : eqb addr 16419 ≡ false = grind only (other) in
+            λ i.
+                cond (leb 24576 addr) (record b { used_ram = ltb addr 57344 })
+                (cond (eqb addr 16416) (record b { reload = bit_and b.reload 65280 + byte })
+                (cond (eqb addr 16417) (record b { reload = byte * 256 % 65536 + bit_and b.reload 255 })
+                (cond (enables i) (fds_write_enable b byte)
+                (cond (ports i) (record b { sound = fds_sound_write b.sound addr byte })
+                (cond (not (eqb (bit_and b.enable 1) 0)) (fds_write_disk b addr byte)
+                    b)))))
+    ]
+
+disk_apart : (x : FdsSound) (b : Fds) (addr byte : ℕ)
+    → fds_write_disk (record b { sound = x }) addr byte ≡ record (fds_write_disk b addr byte) { sound = x }
+disk_apart x b addr byte =
+    let f : Fds → Fds = λ (y : Fds). record y { sound = x } in
+    if_apart f (eqb addr 16418) _ _ _ _ (if_apart f (not (eqb (bit_and byte 2) 0)) _ _ _ _ refl refl)
+        (if_apart f (eqb addr 16420) _ _ _ _ refl
+        (if_apart f (eqb addr 16421) _ _ _ _
+            (if_apart f (not (fds_transfers (record b { control = byte }))) _ _ _ _ refl refl)
+        (if_apart f (eqb addr 16422) _ _ _ _ refl refl)))
+
+disk_kept : (b : Fds) (addr byte : ℕ) → (fds_write_disk b addr byte).enable ≡ b.enable
+disk_kept b addr byte =
+    if_kept (eqb addr 16418) _ _ b (if_kept (not (eqb (bit_and byte 2) 0)) _ _ b refl refl)
+        (if_kept (eqb addr 16420) _ _ b refl
+        (if_kept (eqb addr 16421) _ _ b
+            (if_kept (not (fds_transfers (record b { control = byte }))) _ _ b refl refl)
+        (if_kept (eqb addr 16422) _ _ b refl refl)))
+
+beside_apart : (x : FdsSound) (b : Fds) (addr byte : ℕ)
+    → beside_written (record b { sound = x }) addr byte ≡ record (beside_written b addr byte) { sound = x }
+beside_apart x b addr byte =
+    let f : Fds → Fds = λ (y : Fds). record y { sound = x } in
+    if_apart f (leb 24576 addr) _ _ _ _ refl
+        (if_apart f (eqb addr 16416) _ _ _ _ refl
+        (if_apart f (eqb addr 16417) _ _ _ _ refl
+        (if_apart f (not (eqb (bit_and b.enable 1) 0)) _ _ _ _ (disk_apart x b addr byte) refl)))
+
+beside_kept : (b : Fds) (addr byte : ℕ) → (beside_written b addr byte).enable ≡ b.enable
+beside_kept b addr byte =
+    if_kept (leb 24576 addr) _ _ b refl
+        (if_kept (eqb addr 16416) _ _ b refl
+        (if_kept (eqb addr 16417) _ _ b refl
+        (if_kept (not (eqb (bit_and b.enable 1) 0)) _ _ b (disk_kept b addr byte) refl)))
+
+pub fds_write_beside : (n : ℕ) (b : Fds) (v : List ℕ) (addr byte : ℕ) → fds_sounds_at addr ≡ false
+    → fds_cpu_write_reg (fds_sounded n b v) addr byte ≡ fds_sounded n (fds_cpu_write_reg b addr byte) v
+fds_write_beside n b v addr byte other =
+    write_is (fds_sounded n b v) addr byte other
+    ∙ passes (λ (k : Fds). beside_written k addr byte) (λ x k. beside_apart x k addr byte)
+        (λ k. beside_kept k addr byte) n b v
+    ∙ ap (λ (k : Fds). fds_sounded n k v) (sym (write_is b addr byte other))

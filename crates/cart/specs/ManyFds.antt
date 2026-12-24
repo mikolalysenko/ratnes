@@ -8,7 +8,7 @@ from Rattle.cart.specs.FdsSound use
     fds_bent, fds_clock_envelopes, fds_entry, fds_envelope_clock, fds_factor, fds_latch, fds_place, fds_sound_clock,
     fds_step_table, fds_step_wave
 from Rattle.cart.specs.Iterate use
-    either, if_false, if_true, iterate, iterate_first, iterate_none, iterate_one, iterate_step
+    either, if_false, if_true, iterate, iterate_append, iterate_first, iterate_none, iterate_one, iterate_step
 from Rattle.cart.specs.Sound use chip_byte
 from Rattle.cart.types use
     board-fds-Fds as Fds,
@@ -31,6 +31,14 @@ fds_ran n on v s = iterate (λ (x : FdsSound). fds_sound_clock x on v) n s
 
 abbrev pub fds_sounded : (n : ℕ) → Fds → (v : List ℕ) → Fds
 fds_sounded n b v = record b { sound = fds_ran n (fds_sound_on b) v b.sound }
+
+-- `m` of `left` cycles, and then the others.
+pub fds_ran_on : (m left : ℕ) (on : Bool) (v : List ℕ) (s : FdsSound) → m ≤ left
+    → fds_ran (left - m) on v (fds_ran m on v s) ≡ fds_ran left on v s
+fds_ran_on m left on v s within =
+    let whole : m + (left - m) ≡ left = omega only (within) in
+    sym (iterate_append (λ (x : FdsSound). fds_sound_clock x on v) m (left - m) s)
+    ∙ ap (λ (k : ℕ). fds_ran k on v s) whole
 
 -- ============================================================================
 -- What `src/many_fds.rt` works out
@@ -475,6 +483,107 @@ fds_later (suc i) s v low calm =
 
 pub fds_passed_is : (s : FdsSound) (n : ℕ) (x : FdsSound) → FdsLater s n x → fds_passed s n x ≡ x
 fds_passed_is s n x later = λ k. fds_counted (sym later.0 k) (sym later.1 k) (sym later.2 k) x
+
+-- ============================================================================
+-- From move to move
+-- ============================================================================
+
+-- The next move is in cycle `at`. The counters are already what they will be after all `n`; everything else is as
+-- it is before that cycle, or after the last if there is none.
+abbrev pub FdsMoving : (s0 : FdsSound) (v : List ℕ) (n at : ℕ) (s : FdsSound) → Type 0
+FdsMoving s0 v n at s =
+    ((s0.cycle + at) % 16 ≡ 15) × (at < n + 16) × (s ≡ fds_passed s0 n (fds_ran (min at n) true v s0))
+
+-- Up to the first move the converter takes one sample.
+pub fds_unmoved : (k : ℕ) (s : FdsSound) (v : List ℕ) → 0 < k → k ≤ 15 - s.cycle % 16 → k ≤ fds_calm s
+    → fds_ran k true v s ≡ fds_passed s k (fds_latch s v)
+fds_unmoved k s v some early room =
+    let bits : bit_and s.cycle 15 ≡ s.cycle % 16 = bit_and-two-pow-sub-one 4 s.cycle in
+    let less : bit_and s.cycle 15 < 15 = omega only (bits, some, early) in
+    let waits : eqb (bit_and s.cycle 15) 15 ≡ false = grind only (less) in
+    fds_begins k s v some room (subst (λ (b : Bool). k ≤ cond b 16 (15 - s.cycle % 16)) (sym waits) early)
+    ∙ ap (fds_passed s k) (if_false (fds_move s v) (fds_latch s v) waits)
+
+pub fds_moving_first : (s0 : FdsSound) (v : List ℕ) (n wait : ℕ) (s : FdsSound)
+    → 0 < n → n ≤ fds_calm s0
+    → wait ≡ 15 - bit_and s0.cycle 15
+    → (0 < wait → s ≡ fds_latch (fds_passed s0 n s0) v)
+    → (wait ≡ 0 → s ≡ fds_passed s0 n s0)
+    → FdsMoving s0 v n wait s
+fds_moving_first s0 v n wait s some calm is taken untaken =
+    let bits : bit_and s0.cycle 15 ≡ s0.cycle % 16 = bit_and-two-pow-sub-one 4 s0.cycle in
+    (omega only (is, bits), omega only (is), by_wait wait taken untaken refl)
+  where
+    by_wait : (w : ℕ) → (0 < w → s ≡ fds_latch (fds_passed s0 n s0) v) → (w ≡ 0 → s ≡ fds_passed s0 n s0) → w ≡ wait
+        → s ≡ fds_passed s0 n (fds_ran (min wait n) true v s0)
+    by_wait zero early late same =
+        let none : 0 ≡ min wait n = omega only (same) in
+        late refl
+        ∙ ap (fds_passed s0 n)
+            (sym (iterate_none (λ (x : FdsSound). fds_sound_clock x true v) s0)
+            ∙ ap (λ (k : ℕ). fds_ran k true v s0) none)
+    by_wait (suc w) early late same =
+        let bits : bit_and s0.cycle 15 ≡ s0.cycle % 16 = bit_and-two-pow-sub-one 4 s0.cycle in
+        early omega
+        ∙ ap (fds_passed s0 n)
+            (sym (fds_unmoved (min wait n) s0 v (omega only (same, some)) (omega only (is, bits)) (omega only (calm))))
+
+-- What the move in cycle `at` brings: all up to the next one have it.
+pub fds_moved : (s0 : FdsSound) (v : List ℕ) (n at j : ℕ) → n ≤ fds_calm s0 → s0.cycle < 32 → (s0.cycle + at) % 16 ≡ 15
+    → 0 < j → j ≤ 16 → at + j ≤ n
+    → fds_ran (at + j) true v s0
+        ≡ fds_passed (fds_ran at true v s0) j (fds_move (fds_ran at true v s0) v)
+fds_moved s0 v n at j calm low due some few within =
+    let y : FdsSound = fds_ran at true v s0 in
+    let later : FdsLater s0 at y = fds_later at s0 v low (omega only (calm, within)) in
+    let bits : bit_and y.cycle 15 ≡ y.cycle % 16 = bit_and-two-pow-sub-one 4 y.cycle in
+    let last : bit_and y.cycle 15 ≡ 15 = omega only (bits, later.2, due) in
+    let moves : eqb (bit_and y.cycle 15) 15 ≡ true = grind only (last) in
+    iterate_append (λ (x : FdsSound). fds_sound_clock x true v) at j s0
+    ∙ fds_begins j y v some (fds_calm_later s0 at j y low later (omega only (calm, within)))
+        (subst (λ (b : Bool). j ≤ cond b 16 (15 - y.cycle % 16)) (sym moves) few)
+    ∙ ap (fds_passed y j) (if_true (fds_move y v) (fds_latch y v) moves)
+
+-- What the program has after it.
+pub fds_move_brings : (s0 : FdsSound) (v : List ℕ) (n at : ℕ) (s : FdsSound) → at < n → FdsMoving s0 v n at s
+    → fds_move s v ≡ fds_passed s0 n (fds_move (fds_ran at true v s0) v)
+fds_move_brings s0 v n at s early so_far =
+    let y : FdsSound = fds_ran at true v s0 in
+    let z : FdsSound = fds_passed s0 n y in
+    let here : min at n ≡ at = omega only (early) in
+    ap (λ (w : FdsSound). fds_move w v)
+        (so_far.2 ∙ ap (λ (k : ℕ). fds_passed s0 n (fds_ran k true v s0)) here)
+    ∙ fds_move_counted z.volume.part z.bend.part z.cycle y v
+
+-- One move later.
+pub fds_moving_on : (s0 : FdsSound) (v : List ℕ) (n at : ℕ) (s s' : FdsSound)
+    → 0 < n → n ≤ fds_calm s0 → at < n
+    → s' ≡ fds_move s v
+    → FdsMoving s0 v n at s
+    → FdsMoving s0 v n (at + 16) s'
+fds_moving_on s0 v n at s s' some calm early next so_far =
+    let low : s0.cycle < 32 = fds_calm_cycle s0 n some calm in
+    let j : ℕ = min (at + 16) n - at in
+    let to : at + j ≡ min (at + 16) n = omega only (early) in
+    ( omega only (so_far.0)
+    , omega only (early)
+    , next
+        ∙ fds_move_brings s0 v n at s early so_far
+        ∙ ap (fds_passed s0 n)
+            (sym (fds_moved s0 v n at j calm low so_far.0 (omega only (early)) (omega only (early)) (omega only (to))))
+        ∙ ap (λ (k : ℕ). fds_passed s0 n (fds_ran k true v s0)) to
+    )
+
+-- After the last one.
+pub fds_moving_ends : (s0 : FdsSound) (v : List ℕ) (n at : ℕ) (s : FdsSound)
+    → 0 < n → n ≤ fds_calm s0 → n ≤ at → FdsMoving s0 v n at s
+    → s ≡ fds_ran n true v s0
+fds_moving_ends s0 v n at s some calm late so_far =
+    let low : s0.cycle < 32 = fds_calm_cycle s0 n some calm in
+    let here : min at n ≡ n = omega only (late) in
+    so_far.2
+    ∙ ap (λ (k : ℕ). fds_passed s0 n (fds_ran k true v s0)) here
+    ∙ fds_passed_is s0 n (fds_ran n true v s0) (fds_later n s0 v low calm)
 
 -- ============================================================================
 -- Switched off

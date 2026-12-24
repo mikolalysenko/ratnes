@@ -1,0 +1,189 @@
+//! The Famicom Disk System's RAM adapter and its drive, many cycles at once. `many_fds.rt` has the sound unit's.
+//!
+//! The timer, the watchdog and the drive have nothing to do with one another, nor with the sound unit, so that each
+//! can have its cycles by itself: `specs/FdsParts.antt`.
+//! https://www.nesdev.org/wiki/Family_Computer_Disk_System
+#![dialect(Rust)]
+
+use crate::{Board, Cart};
+use crate::board::fds::Fds;
+use crate::board::fds_drive::HOME;
+use crate::many::FOREVER;
+use crate::many_fds;
+use crate::streams::least;
+
+/// What the watchdog starts from when the refresh has gone round.
+const ROUND: u32 = 3245;
+/// What it starts from otherwise.
+const FIRST: u32 = 4095;
+/// The least cycles between two bits of the disk: they are 56 thirds apart.
+const BIT: u32 = 18;
+
+/// Cycles from now in which the adapter leaves the interrupt line alone, whatever the program does with the RAM.
+pub fn quiet(b: &Fds) -> u32
+    ensures sem { result ≡ specs.fds_quiet b.now }
+{
+    if b.irq() {
+        return FOREVER;
+    }
+    let timer = if b.timer_on { b.count as u32 } else { FOREVER };
+    let watches = (b.enable & 0x01) != 0 && (b.enable & 0x80) != 0;
+    let watch = if watches { least(b.watch as u32, ROUND) } else { FOREVER };
+    least(least(timer, watch), link_quiet(b))
+}
+
+/// Until the disk has had its next byte, at the earliest. No program gets past seven bits, and nothing is said of a
+/// state that has.
+fn link_quiet(b: &Fds) -> u32
+    ensures sem { result ≡ specs.fds_link_quiet b.now }
+{
+    if (b.control & 0x80) == 0 || !b.transfers() {
+        return FOREVER;
+    }
+    let bits = b.link.bits as u32;
+    if bits > 7 {
+        return 0;
+    }
+    let more = if (b.control & 0x04) == 0 {
+        if bits == 0 { 0 } else { 8 - bits }
+    } else if b.link.marked {
+        7 - bits
+    } else {
+        // The mark comes first. A program that turned from writing to reading has some of the bits already.
+        8 - bits
+    };
+    to_bit(b) + more * BIT
+}
+
+/// Cycles before the one with the next bit.
+fn to_bit(b: &Fds) -> u32
+    ensures sem { result ≡ specs.fds_to_bit b.now.link }
+{
+    let thirds = b.link.thirds as u32;
+    if thirds >= 53 { 0 } else { (55 - thirds) / 3 }
+}
+
+/// `Cart::cpu_clock`, `n` times, but for the sound unit. The program's access belongs to the first of the cycles, and
+/// there is none in the others.
+pub fn clock(cart: &mut Cart, n: u32)
+    ensures sem { cart.new ≡ specs.cart_disked n cart.old }
+{
+    if let Board::Fds(b) = &mut cart.board {
+        timer(b, n);
+        if n > 0 {
+            b.clock_watchdog();
+            unwatched(b, n - 1);
+        }
+        link(b, &cart.rom.misc, &mut cart.vram, n);
+    }
+}
+
+/// The part of `n` cycles that has nothing to do with the program's accesses: the timer, and the disk.
+pub fn beside(cart: &mut Cart, n: u32)
+    ensures sem { cart.new ≡ specs.cart_disk_beside n cart.old }
+{
+    if let Board::Fds(b) = &mut cart.board {
+        timer(b, n);
+        link(b, &cart.rom.misc, &mut cart.vram, n);
+    }
+}
+
+fn timer(b: &mut Fds, n: u32)
+    ensures sem { b.new ≡ specs.fds_timed n b.old }
+{
+    if !b.timer_on {
+        return;
+    }
+    let count = b.count as u32;
+    if n <= count {
+        b.count = (count - n) as u16;
+        return;
+    }
+    let left = n - count - 1;
+    b.timer_irq = true;
+    b.timer_on = b.timer_repeats;
+    b.count = if b.timer_repeats { b.reload - (left % (b.reload as u32 + 1)) as u16 } else { b.reload };
+}
+
+/// The watchdog's part of `n` cycles that leave the RAM alone.
+fn unwatched(b: &mut Fds, n: u32)
+    requires alone { b.old.used_ram ≡ false }
+    ensures sem { b.new ≡ specs.fds_watched n b.old }
+{
+    if (b.enable & 0x01) == 0 {
+        return;
+    }
+    let first = 127u32.saturating_sub(b.row as u32);
+    if n <= first {
+        count_down(b, n);
+        return;
+    }
+    count_down(b, first);
+    // From here on it never gets far.
+    let left = (n - first - 1) % 128;
+    b.row = left as u8;
+    b.watch = (ROUND - left) as u16;
+}
+
+/// The same of cycles that don't end a round of the refresh.
+fn count_down(b: &mut Fds, n: u32)
+    requires alone { b.old.used_ram ≡ false }
+    requires watches { specs.fds_watches b.old ≡ true }
+    requires within { n ≤ 127 - b.old.row }
+    ensures sem { b.new ≡ specs.fds_watched n b.old }
+{
+    b.row = (b.row as u32 + n) as u8;
+    let left = b.watch as u32;
+    if n <= left {
+        b.watch = (left - n) as u16;
+        return;
+    }
+    b.watch = (FIRST - (n - left - 1)) as u16;
+    if (b.enable & 0x80) != 0 {
+        b.watch_irq = true;
+    }
+}
+
+fn link(b: &mut Fds, misc: &[u8], vram: &mut [u8], n: u32)
+    ensures sem { (b.new, vram.new) ≡ specs.fds_linked n misc.now (b.old, vram.old) }
+{
+    let mut left = n;
+    while left > 0 {
+        if rests(b) {
+            b.link.thirds = ((b.link.thirds as u32 + 3 * (left % 56)) % 56) as u8;
+            return;
+        }
+        let wait = to_bit(b);
+        if left <= wait {
+            b.link.thirds += (3 * left) as u8;
+            return;
+        }
+        b.link.thirds += (3 * wait) as u8;
+        b.cpu_clock_vram(misc, vram);
+        b.clock_link(misc, vram);
+        left -= wait + 1;
+    }
+}
+
+/// Whether the drive stands still and nothing goes over, so that only the time does.
+fn rests(b: &Fds) -> bool
+    ensures sem { result ≡ specs.fds_rests b.now }
+{
+    !b.transfers() && b.drive.head == HOME && !b.drive.turns(b.control) && b.link.thirds < 56
+}
+
+/// The sound unit's part.
+/// https://www.nesdev.org/wiki/FDS_audio
+pub fn sound(b: &mut Fds, vram: &[u8], n: u32)
+    ensures sem { b.new ≡ specs.fds_sounded n b.old vram.now }
+{
+    let on = (b.enable & 0x02) != 0;
+    many_fds::clock(&mut b.sound, on, vram, n);
+}
+
+/// Whether an access may touch the sound unit: its registers, and its switch.
+pub fn sounds_at(addr: u16) -> bool
+    ensures sem { result ≡ specs.fds_sounds_at addr }
+{
+    addr >= 0x4040 && addr < 0x6000 || addr == 0x4023
+}
