@@ -1,0 +1,175 @@
+-- The lifted machine for a cartridge that switches program banks.
+-- A switch changes one thing only: which flat 32 KB image the CPU sees at 8000h to
+-- FFFFh. Between two switches the machine of Machine.antt runs on the image now in
+-- view. So a state here is a state of that machine and the registers of the cartridge's
+-- chip, and a step is a step of that machine on the view that those registers give.
+-- What a chip does is a parameter, the record `Chip`. UNROM (mapper 2) is the first
+-- instance and stands at the end.
+-- https://www.nesdev.org/wiki/Mapper
+-- https://www.nesdev.org/wiki/CPU_memory_map
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Boards use uxrom_cpu_read, uxrom_cpu_write_board
+from Rattle.cart.types use Board, board-uxrom-Uxrom as Uxrom
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use Instr, Mem, decode_official
+from Rattle.lift.specs.Machine use
+    BytesValid, EvInstr, EvIrq, EvNmi, EvTick, GoalPred, LEvent, LState, LStep, MemAgrees, Pads,
+    PadsValid, cpu_trace_instr, finish_instr_state, frames_after_start, l_power_on
+from Rattle.lift.specs.R1 use IsNromPowerOn'
+from Rattle.lift.specs.Safety use Check, SafeAt
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], length, not, true, ◌+◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.Option use some
+
+-- ============================================================================
+-- The chip
+-- ============================================================================
+
+-- The list f 0, f 1, .., f (n - 1).
+unfoldable pub table : (ℕ → ℕ) → ℕ → List ℕ
+table f zero = []
+table f (suc n) = f 0 ∷ table (λ i. f (suc i)) n
+
+-- A cartridge chip as the CPU meets it. The first argument of `op` and `seen` is the
+-- whole program image.
+pub record Chip : Type 1 where
+    -- The chip's registers. What no operation changes, such as whether the board has bus
+    -- conflicts, is a register too.
+    pub Reg : Type 0
+    -- What one bus operation of the CPU does to them, the end of its cycle included. The
+    -- image counts because on some boards the ROM drives the bus against a store.
+    -- https://www.nesdev.org/wiki/Bus_conflict
+    pub op : List ℕ → Reg → BusOp → Reg
+    -- What is left of them when an instruction is over. It is the identity for a chip
+    -- that only holds a bank number. One that ignores a store in the cycle after another
+    -- store forgets that store here.
+    -- https://www.nesdev.org/wiki/MMC1#Consecutive-cycle_writes
+    pub rest : Reg → Reg
+    -- The byte that the CPU reads at 8000h + i, for i below 8000h.
+    pub seen : List ℕ → Reg → ℕ → ℕ
+
+-- The flat 32 KB image in view. It stays shut: whoever needs a byte of it uses
+-- proofs/BankView.antt, and nothing ever counts to 32768.
+unfoldable pub view : (k : Chip) → List ℕ → k.Reg → List ℕ
+view k img r = table (k.seen img r) 32768
+
+-- The registers after a row of bus operations, each done under the bank that the one
+-- before it left. An instruction that reads, changes and writes back stores twice, and
+-- both stores count.
+-- https://www.nesdev.org/6502_cpu.txt
+abbrev pub port : (k : Chip) → List ℕ → k.Reg → List BusOp → k.Reg
+port k img r [] = r
+port k img r (x ∷ xs) = port k img (k.op img r x) xs
+
+-- ============================================================================
+-- States, steps and runs
+-- ============================================================================
+
+-- Every step below is written as an update of the old state, so that one field more (the
+-- 8 KB of cartridge RAM that some boards have) would be carried along by itself.
+pub record BState (k : Chip) : Type 0 where
+    pub st : LState     -- the state of the lifted machine
+    pub cart : k.Reg    -- the chip's registers between two instructions
+
+abbrev pub bank_power_on : (k : Chip) → List ℕ → k.Reg → BState k
+bank_power_on k img b = record { st = l_power_on (view k img b); cart = b }
+
+abbrev pub bank_instr : (k : Chip) → List ℕ → BState k → Pads → Mem → Instr → ℕ → ℕ → BState k
+bank_instr k img s pads mem i dmc_s0 dmc_s1 = record s {
+    st = finish_instr_state s.st pads mem i dmc_s0 dmc_s1;
+    cart = k.rest (port k img s.cart (cpu_trace_instr s.st.regs mem i))
+}
+
+-- An instruction: `StepInstr` on the image in view. One view serves the whole
+-- instruction, because no official instruction reads after it has stored at 8000h or
+-- above (proved in proofs/R1Calm.antt).
+abbrev pub BStepInstr : (k : Chip) → List ℕ → BState k → Pads → BState k → Type 0
+BStepInstr k img s pads s' =
+    PadsValid pads
+    × ((mem : Mem) × (i : Instr) × (dmc_s0 : ℕ) × (dmc_s1 : ℕ)
+       × MemAgrees (view k img s.cart) s.st pads mem
+       × (decode_official (mem s.st.regs.pc) ≡ some i)
+       × (s' ≡ bank_instr k img s pads mem i dmc_s0 dmc_s1))
+
+-- A tick, an NMI and an IRQ: the step of `LStep` on the image in view. The chip is left
+-- alone, since an interrupt stores nothing but three bytes on the stack.
+abbrev pub BStepOther : (k : Chip) → List ℕ → BState k → LEvent → BState k → Type 0
+BStepOther k img s e s' =
+    (t : LState) × LStep (view k img s.cart) s.st e t × (s' ≡ record s { st = t })
+
+abbrev pub BStep : (k : Chip) → List ℕ → BState k → LEvent → BState k → Type 0
+BStep k img s (EvInstr pads) s' = BStepInstr k img s pads s'
+BStep k img s EvTick s' = BStepOther k img s EvTick s'
+BStep k img s EvNmi s' = BStepOther k img s EvNmi s'
+BStep k img s EvIrq s' = BStepOther k img s EvIrq s'
+
+pub data BRun (k : Chip) (img : List ℕ) : BState k → List LEvent → BState k → Type 0 where
+    brun_nil : {s : BState k} → BRun k img s [] s
+    brun_cons : {s t u : BState k} {e : LEvent} {es : List LEvent}
+        → BStep k img s e t
+        → BRun k img t es u
+        → BRun k img s (e ∷ es) u
+
+-- A run from power-on, with `b` in the chip's registers. Which bank a chip shows at
+-- power-on differs from console to console, so `b` is a parameter everywhere.
+abbrev pub BankPath : (k : Chip) → List ℕ → k.Reg → List LEvent → BState k → Type 0
+BankPath k img b es s = BRun k img (bank_power_on k img b) es s
+
+-- ============================================================================
+-- The bound that a certificate has to show
+-- ============================================================================
+
+-- As `GameBoundSafe`: a run that reaches the goal takes `d` frames, and before that every
+-- instruction passes the check, read from the image in view.
+abbrev pub BankBoundSafe : (k : Chip) → Check → List ℕ → k.Reg → GoalPred → ℕ → Bool → Type 0
+BankBoundSafe k check img b g d wait =
+    (es : List LEvent) (s : BState k) → BankPath k img b es s →
+    (g s.st.ram ≡ true → d ≤ frames_after_start (not wait) es)
+    × (frames_after_start (not wait) es < d → SafeAt check (view k img s.cart) s.st)
+
+-- ============================================================================
+-- The console at power-on
+-- ============================================================================
+
+-- The console with a board without a chip in place of its own, and `prg` for its image.
+abbrev pub flattened : List ℕ → Nes → Nes
+flattened prg n = record n { cart = record n.cart {
+    board = Board.Nrom; rom = record n.cart.rom { prg = prg }
+} }
+
+-- All but the board and the program image is as the predicate for NROM says, by naming that
+-- predicate, so the two cannot drift apart. What the board has to be is said beside it.
+abbrev pub IsBankPowerOn : (k : Chip) → List ℕ → k.Reg → Nes → Type 0
+IsBankPowerOn k img b n =
+    (0 < length img) × BytesValid img × (n.cart.rom.prg ≡ img)
+    × IsNromPowerOn' (view k img b) (flattened (view k img b) n)
+
+-- ============================================================================
+-- UNROM (mapper 2)
+-- ============================================================================
+
+-- One register. A store at 8000h or above sets the 16 KB bank at 8000h, and the last 16 KB
+-- stay at C000h. With bus conflicts the bank is the stored byte AND the byte that the ROM
+-- shows there before the store. Reads and stores are the board's own, so nothing is
+-- said twice. (Cartridge RAM counts for neither at 8000h or above, hence the `[]`.)
+-- https://www.nesdev.org/wiki/UxROM
+-- https://www.nesdev.org/wiki/Bus_conflict
+abbrev pub unrom_op : List ℕ → Uxrom → BusOp → Uxrom
+unrom_op img r (Read _) = r
+unrom_op img r (Write a v) = uxrom_cpu_write_board r img [] a v
+
+abbrev pub byte_of : Option ℕ → ℕ
+byte_of (Some v) = v
+byte_of None = 0
+
+abbrev pub unrom : Chip
+unrom = record {
+    Reg = Uxrom;
+    op = unrom_op;
+    rest = λ r. r;
+    seen = λ img r i. byte_of (uxrom_cpu_read r img [] (32768 + i))
+}
+
+abbrev pub IsUnromPowerOn : List ℕ → Uxrom → Nes → Type 0
+IsUnromPowerOn img b n = (n.cart.board ≡ Board.Uxrom b) × IsBankPowerOn unrom img b n

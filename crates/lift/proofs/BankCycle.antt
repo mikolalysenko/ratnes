@@ -1,0 +1,209 @@
+-- A cartridge through one console cycle. A statement `p` holds of it at the start. If only the
+-- CPU's own store and the end of the cycle can change what `p` says (`Passive`), then it is
+-- enough to know what these two do. Mirrors Mmc1Held, for any statement and with stores.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+from Prim.Native.Nat use ℕ, bit_and, suc, zero, ◌+◌, ◌≤◌
+from Rattle.cart.specs.Cart use
+    cart_cpu_clock, cart_cpu_read_ack, cart_cpu_write, cart_out_write, cart_snoop_vram
+from Rattle.cart.types use Cart
+from Rattle.cpu.types use Pins
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Slice use
+    access, actor, finish, first, instant, last, late, lines, moment, retaken, second, updated
+from Rattle.nes.specs.Clock use is_pal, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use is_ppu_status_read_for_spec
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.specs.MemoryMap use ppu_moment, read_cart_val
+from Rattle.nes.specs.NesCycle use
+    perform_bus_access_spec, read_cpu_spec, read_dma_bus_spec, read_external_spec,
+    run_ppu_loop_spec, run_ppu_spec, write_spec
+from Rattle.nes.types use Input, Nes, Output, dma-BusOwner as Owner
+from Rattle.ppu.specs.Facts use BusKeeps, read-reg-cart, tick-cart, write-reg-cart
+from Rattle.ppu.specs.Ppu use ppu_tick
+from Rattle.ppu.specs.Registers use some_moment
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym
+
+-- Nobody changes what `q` says but the CPU's own store into the cartridge and the end of the
+-- cycle: not the PPU, not a read, not a byte written to the console's own ports.
+pub record Passive (q : Cart → Type 0) : Type 0 where
+    pub bus : BusKeeps q
+    pub ack : (c : Cart) (a v : ℕ) → q c → q (cart_cpu_read_ack c a v)
+    pub out : (c : Cart) (v : ℕ) → q c → q (cart_out_write c v)
+    pub snoop : (c : Cart) (a v : ℕ) → q c → q (record c { vram = cart_snoop_vram c a v })
+
+-- The CPU stores into the cartridge in this access.
+abbrev pub Stores : Owner → Bool → ℕ → Type 0
+Stores o w x = (o ≡ Owner.Cpu) × (w ≡ true) × (16416 ≤ x)
+
+external : (p : Cart → Type 0) → Passive p → (a : Nes) (x : ℕ) → p a.cart →
+    p (read_external_spec a x).0.cart
+external p P a x h = elim (cases-bit (ltb x 8192)) [
+    inl ram ↦ rw ram h
+  | inr r ↦ elim (cases-bit (ltb x 16384)) [
+      inl ppu ↦ rw (r, ppu) (read-reg-cart p P.bus a.ppu (bit_and x 7)
+          (ppu_moment a.region a.clock) a.cart h)
+    | inr q ↦ elim (cases-bit (ltb x 16416)) [
+        inl open-bus ↦ rw (r, q, open-bus) h
+      | inr cart ↦ rw (r, q, cart) (P.ack a.cart x (read_cart_val a x) h)
+      ]
+    ]
+  ]
+
+read : (p : Cart → Type 0) → Passive p → (a : Nes) (x : ℕ) (i : Input) → p a.cart →
+    p (read_cpu_spec a x i).0.cart
+read p P a x i h = elim (cases-bit (eqb x 16405)) [
+    inl status ↦ rw status h
+  | inr s ↦ elim (cases-bit (eqb x 16406)) [
+      inl pad ↦ rw (s, pad) h
+    | inr t ↦ elim (cases-bit (eqb x 16407)) [
+        inl pad ↦ rw (s, t, pad) h
+      | inr q ↦ elim (cases-bit (ltb x 8192)) [
+          inl ram ↦ rw (s, t, q, ram) h
+        | inr r ↦ elim (cases-bit (ltb x 16384)) [
+            inl ppu ↦ rw (s, t, q, r, ppu) (read-reg-cart p P.bus a.ppu
+                (bit_and x 7) (ppu_moment a.region a.clock) a.cart h)
+          | inr d ↦ elim (cases-bit (ltb x 16416)) [
+              inl open-bus ↦ rw (s, t, q, r, d, open-bus) h
+            | inr cart ↦ rw (s, t, q, r, d, cart) (P.ack a.cart x (read_cart_val a x) h)
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+
+-- A store below 4020h goes to the console's own memory and ports.
+write : (p : Cart → Type 0) → Passive p → (a : Nes) (x v : ℕ) (i : Input) →
+    leb 16416 x ≡ false → p a.cart → p (write_spec a x v i).cart
+write p P a x v i low h = elim (cases-bit (ltb x 8192)) [
+    inl ram ↦ rw ram (P.snoop a.cart x v h)
+  | inr r ↦ elim (cases-bit (ltb x 16384)) [
+      inl ppu ↦
+        let z = write-reg-cart p P.bus a.ppu (bit_and x 7) v a.bus (ppu_moment a.region a.clock)
+            a.cart h in
+        rw (r, ppu) (P.snoop _ x v z)
+    | inr t ↦ elim (cases-bit (eqb x 16404)) [
+        inl oam ↦ rw (r, t, oam) (P.snoop a.cart 16404 v h)
+      | inr o ↦ elim (cases-bit (eqb x 16406)) [
+          inl pad ↦ rw (r, t, o, pad)
+            (P.snoop (cart_out_write a.cart v) 16406 v (P.out a.cart v h))
+        | inr j ↦ elim (cases-bit (eqb x 16405)) [
+            inl status ↦ rw (r, t, o, j, status) (P.snoop a.cart 16405 v h)
+          | inr d ↦ elim (cases-bit (ltb x 16408)) [
+              inl reg ↦ rw (r, t, o, j, d, reg) (P.snoop a.cart x v h)
+            | inr k ↦ rw (r, t, o, j, d, k, low) (P.snoop a.cart x v h)
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+
+-- A store at 4020h or above goes to the cartridge and nowhere else.
+stored : (a : Nes) (x v : ℕ) (i : Input) → 16416 ≤ x →
+    (write_spec a x v i).cart ≡ cart_cpu_write a.cart x v
+stored a x v i high =
+    let r : ltb x 8192 ≡ false = grind only high in
+    let t : ltb x 16384 ≡ false = grind only high in
+    let o : eqb x 16404 ≡ false = grind only high in
+    let j : eqb x 16406 ≡ false = grind only high in
+    let d : eqb x 16405 ≡ false = grind only high in
+    let k : ltb x 16408 ≡ false = grind only high in
+    let on : leb 16416 x ≡ true = grind only high in
+    rw (r, t, o, j, d, k, on) refl
+
+dma : (p : Cart → Type 0) → Passive p → (a : Nes) (x y : ℕ) (i : Input) (dmc : Bool) → p a.cart →
+    p (read_dma_bus_spec a x y i dmc).0.cart
+dma p P a x y i dmc h =
+    let active = not (is_pal a.region) && leb 16384 y && leb y 16415 in
+    let reg = bit_and x 31 in
+    let old = external p P a x h in
+    elim (cases-bit dmc) [
+      inl on ↦ elim (cases-bit (active && eqb reg 21)) [
+          inl status ↦ rw (on, status) old
+        | inr s ↦ elim (cases-bit (active && (eqb reg 22 || eqb reg 23))) [
+            inl pad ↦ rw (on, s, pad) old
+          | inr bus ↦ rw (on, s, bus) old ] ]
+    | inr off ↦ elim (cases-bit (active && eqb reg 21)) [
+          inl status ↦ rw (off, status) old
+        | inr s ↦ elim (cases-bit (active && (eqb reg 22 || eqb reg 23))) [
+            inl pad ↦ rw (off, s, pad) old
+          | inr bus ↦ rw (off, s, bus) old ] ]
+    ]
+
+-- The access of a cycle, whoever has the bus: `p` before it, `q` after it.
+traffic : (p q : Cart → Type 0) → Passive p → (n : Nes) (o : Owner) (x v : ℕ) (w : Bool) (i : Input) →
+    (Stores o w x → (c : Cart) → p c → q (cart_cpu_write c x v)) →
+    ((Stores o w x → ⊥) → (c : Cart) → p c → q c) →
+    p n.cart → q (perform_bus_access_spec n o x v w i).0.cart
+traffic p q P n Owner.Cpu x v false i store other h =
+    other (λ s. grind only s.1) (read_cpu_spec n x i).0.cart (read p P n x i h)
+traffic p q P n Owner.Cpu x v true i store other h = elim (cases-bit (leb 16416 x)) [
+    inl on ↦
+      let high : 16416 ≤ x = grind only on in
+      subst q (sym (stored n x v i high)) (store (refl, refl, high) n.cart h)
+  | inr low ↦
+      other (λ s. absurd (grind only (s.2, low))) (write_spec n x v i).cart (write p P n x v i low h)
+  ]
+traffic p q P n Owner.HaltRepeat x v w i store other h =
+    let no : Stores Owner.HaltRepeat w x → ⊥ = λ s. grind only s.0 in
+    elim (cases-bit (is_pal n.region && leb 8192 x && ltb x 16416)) [
+      inl sup ↦ rw sup (other no n.cart h)
+    | inr pass ↦ rw pass (other no (read_cpu_spec n x i).0.cart (read p P n x i h))
+    ]
+traffic p q P n (Owner.OamWrite d) x v w i store other h =
+    other (λ s. grind only s.0) _
+        (P.snoop _ 8196 d (write-reg-cart p P.bus n.ppu 4 d d some_moment n.cart h))
+traffic p q P n (Owner.OamRead d) x v w i store other h =
+    other (λ s. grind only s.0) (read_dma_bus_spec n d x i false).0.cart (dma p P n d x i false h)
+traffic p q P n (Owner.DmcRead d) x v w i store other h =
+    other (λ s. grind only s.0) (read_dma_bus_spec n d x i true).0.cart (dma p P n d x i true h)
+
+loop : (p : Cart → Type 0) → Passive p → (u : Ppu) (c : Cart) (v : Video) (w d t k : ℕ) → p c →
+    p (run_ppu_loop_spec u c v w d t k).1
+loop p P u c v w d t zero h = h
+loop p P u c v w d t (suc k) h = elim (cases-bit (leb w t)) [
+    inr stop ↦ rw stop h
+  | inl run ↦
+    let s = ppu_tick u c v in
+    rw run (loop p P s.0 s.1 s.2 (w + d) d t k (tick-cart p P.bus u c v h))
+  ]
+
+slice : (p : Cart → Type 0) → Passive p → (n : Nes) (o : Output) (t : ℕ) → p n.cart →
+    p (run_ppu_spec n t o).0.cart
+slice p P n o t h = loop p P n.ppu n.cart o.video n.clock.ppu_wait (ppu_div n.region) t 5 h
+
+-- The dots before the access of the cycle.
+pub pre : (p : Cart → Type 0) → Passive p → (a : Nes) (f : Pins) (o : Output) → p a.cart →
+    p (first a f o).0.cart
+pre p P a f o h =
+    let n = record a { dma = (dma_step a.dma f.write a.apu.odd_cycle).0 } in
+    slice p P n o (instant a f) h
+
+sample : (p : Cart → Type 0) (n : Nes) (k : Owner) (v : ℕ) (test again : Bool) →
+    p n.cart → p (updated n k v test again).0.cart
+sample p n k v false false h = h
+sample p n k v false true h = h
+sample p n k v true _ h = h
+
+-- `p` holds at the start, `q` after the access, `r` after the end of the cycle.
+pub cycle : (p q r : Cart → Type 0) → Passive p → Passive q → (a : Nes) (f : Pins) (i : Input) (o : Output) →
+    (Stores (actor a f) f.write f.addr → (c : Cart) → p c → q (cart_cpu_write c f.addr f.«data»)) →
+    ((Stores (actor a f) f.write f.addr → ⊥) → (c : Cart) → p c → q c) →
+    ((c : Cart) → q c → r (cart_cpu_clock c)) →
+    i.reset ≡ false → p a.cart → r (finish a f i o).cart
+cycle p q r P Q a f i o store other clock off h =
+    let t = timing_spec a.region in
+    let x = (first a f o).0 in
+    let v = (lines a f i o).0 in
+    let u = (second a f i o).0 in
+    let z = late a f i o in
+    let a1 = traffic p q P x (actor a f) f.addr f.«data» f.write i store other (pre p P a f o h) in
+    let a2 = slice q Q (access a f i o).0 (first a f o).1 (moment a f i o) a1 in
+    let a3 = sample q u (actor a f) (access a f i o).1
+        (is_ppu_status_read_for_spec a.region (actor a f) f.write f.addr) (retaken a f i o) a2 in
+    let a4 = slice q Q v (second a f i o).1 t.cpu_div a3 in
+    subst (λ n. r n.cart) (sym (last a f i o off)) (clock z.cart a4)

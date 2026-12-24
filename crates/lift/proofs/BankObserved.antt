@@ -1,0 +1,147 @@
+-- From the calls of the real cycle interface to a run of the machine with a chip. Mirrors
+-- R1Observed, without its labels: the run of the model has the console's RAM outside the stack
+-- at the end of the frame, and it takes no more frames than the console did.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.BankFlight use
+    Closed, Family, Flight, commit, finished, launch, look, suspended, unfinished
+from Rattle.lift.crate.proofs.R1Calls use Clock, logged, machine, one
+from Rattle.lift.crate.proofs.R1Clock use budget-grows, cases-bit, from-credit
+from Rattle.lift.crate.proofs.R1PriceAt use cost
+from Rattle.lift.crate.proofs.R1Step use no-input
+from Rattle.lift.crate.proofs.R1Sublevel use Raw, grows, price
+from Rattle.lift.crate.proofs.R1Wrap use Matches, one as move
+from Rattle.lift.crate.proofs.MachineProofs use frames_after_start_true_eq_count_ticks
+from Rattle.lift.specs.Bank use BRun, BState, Chip, brun_nil, view
+from Rattle.lift.specs.Machine use LEvent, frames_after_start
+from Rattle.lift.specs.R1 use
+    Aligned, Check, Good, Legal, LegalInput, Point, SafeAt, SameData, budget, changed, first, next,
+    released, reserve, retiring, root
+from Rattle.nes.specs.NesCycle use nes_cycle_hooks, nes_cycle_post
+from Rattle.nes.types use Input, Nes, Output
+from RattleGenerated.Prelude use Bool, List, [], false, not, true, ◌∷◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- What a certificate says of every run that has not used up the bound.
+abbrev pub Protected : (k : Chip) → Check → List ℕ → BState k → ℕ → Bool → Type 0
+Protected k check img seed d wait =
+    (es : List LEvent) (s : BState k) → BRun k img seed es s →
+    frames_after_start (not wait) es < d → SafeAt check (view k img s.cart) s.st
+
+pub record Projection (k : Chip) (img : List ℕ) (seed : BState k) (wait : Bool)
+    (z : Nes) (bound : ℕ) : Type 0 where
+    pub es : List LEvent
+    pub s : BState k
+    pub path : BRun k img seed es s
+    pub same : SameData s.st.ram z.ram
+    pub paid : frames_after_start (not wait) es ≤ bound
+
+-- `a` is the console with counters that never wrap, `b` the real one.
+pub record Active {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
+    (F : Family k check clock img n) (seed : BState k) (a b : Point) (i : Input) : Type 0 where
+    pub f : Flight F seed a i
+    pub same : Matches a b
+
+below : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
+    {F : Family k check clock img n} {seed : BState k} (wait : Bool) (a : Point) (i : Input)
+    (f : Flight F seed a i) → frames_after_start (not wait) f.events ≤ price wait a i
+below false a i f =
+    omega only (frames_after_start_true_eq_count_ticks f.events, f.paid.0, f.moved_on.0)
+below true a i f =
+    let t = reserve f.origin.meter (first f.past i) in
+    omega only (from-credit f.events t f.paid, budget-grows t (reserve a.meter i) f.moved_on)
+
+good : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
+    {F : Family k check clock img n} {seed : BState k} {limit : ℕ} {wait : Bool} →
+    Protected k check img seed limit wait → {a b : Point} {i : Input} →
+    (v : Active F seed a b i) (ok : LegalInput i) (j : Input) (later : LegalInput j) →
+    price wait b i < limit → Good (look v.f ok j later)
+good {F = F} {limit = limit} {wait = wait} safe {a} {b} {i} v ok j later cheap =
+    let low : price wait a i < limit =
+        subst (λ t. budget (not wait) (reserve t i) < limit) v.same.3 cheap in
+    F.allowed v.f.old.cart (look v.f ok j later) v.f.chip
+        (safe v.f.events v.f.old v.f.path (omega only (below wait a i v.f, low)))
+
+advance : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
+    {F : Family k check clock img n} {seed : BState k} {a b : Point} {i : Input} →
+    (v : Active F seed a b i) (ok : LegalInput i) (j : Input) (later : LegalInput j) →
+    Good (look v.f ok j later) → (z : Nes) (y : Output) → nes_cycle_post b.n z b.out y i →
+    Active F seed (next (nes_cycle_hooks (machine clock)) a i) (logged b i z y) j
+advance {clock = clock} {F = F} {a = a} {b = b} {i = i} v ok j later pass z y called =
+    let h = nes_cycle_hooks (machine clock) in
+    let u = look v.f ok j later in
+    let same = (move h a b i (logged b i z y) v.same (one clock b i z y
+        (called, F.sound v.f.old.cart u pass b z y v.same called))).0 in
+    elim (cases-bit (retiring u)) [
+      inl done ↦ record { f = commit v.f ok j later (pass, done); same = same }
+    | inr wait ↦ record { f = suspended v.f ok j later pass wait; same = same } ]
+
+last : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
+    {F : Family k check clock img n} {seed : BState k} (wait : Bool) {a b : Point} {i : Input} →
+    (v : Active F seed a b i) (ok : LegalInput i) (z : Nes) (y : Output) →
+    nes_cycle_post b.n z b.out y i → Good (look v.f ok released no-input) → changed b.n z ≡ true →
+    Projection k img seed wait z (price wait b i)
+last {k} {check} {clock} {img} {n} {F} {seed} wait {a} {b} {i} v ok z y called pass tick =
+    let h = nes_cycle_hooks (machine clock) in
+    let u = look v.f ok released no-input in
+    let exact = move h a b i (logged b i z y) v.same (one clock b i z y
+        (called, F.sound v.f.old.cart u pass b z y v.same called)) in
+    let end = exact.1 ∙ tick in
+    let eq : price wait a i ≡ price wait b i =
+        ap (λ t. budget (not wait) (reserve t i)) (sym v.same.3) in
+    let c : Closed k img seed (next h a i) = elim (cases-bit (retiring u)) [
+        inl done ↦ finished v.f ok end (pass, done)
+      | inr ongoing ↦ unfinished v.f ok end pass ongoing ] in
+    record {
+        es = c.0; s = c.1; path = c.2;
+        same = subst (SameData c.1.st.ram) (ap (λ x. x.ram) (sym exact.0.0)) c.5;
+        paid = omega only (eq, cost h a i wait c.0 end c.3 c.4)
+    }
+
+-- The next input is not known yet, so the run stands ready for each.
+abbrev pub Ready : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes} →
+    Family k check clock img n → BState k → Point → Point → Type 0
+Ready F seed a b = (i : Input) → LegalInput i → Active F seed a b i
+
+walk : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
+    {F : Family k check clock img n} {seed : BState k} {limit : ℕ} (wait : Bool) →
+    Protected k check img seed limit wait → (a b : Point) (xs : List Input) (c : Point)
+    (j : Input) (z : Nes) (y : Output) → Ready F seed a b → Legal xs → LegalInput j →
+    Raw b xs c → nes_cycle_post c.n z c.out y j → price wait c j < limit → changed c.n z ≡ true →
+    Projection k img seed wait z (price wait c j)
+walk {F = F} {seed = seed} wait safe a b [] c j z y ready legal ok same call low tick =
+    let v = subst (λ t. Ready F seed a t) same ready j ok in
+    last wait v ok z y call (good {wait = wait} safe v ok released no-input low) tick
+walk {clock = clock} {F = F} {seed = seed} {limit = limit} wait safe a b (i ∷ xs) c j z y
+    ready legal ok path call low tick =
+    let h = nes_cycle_hooks (machine clock) in
+    let cheap : price wait b i < limit =
+        omega only (grows wait b i path.0 path.1 xs c j path.3, low) in
+    let v = ready i legal.0 in
+    let onward : Ready F seed (next h a i) (logged b i path.0 path.1) =
+        λ e yes. advance v legal.0 e yes (good {wait = wait} safe v legal.0 e yes cheap)
+            path.0 path.1 path.2 in
+    walk {F = F} wait safe (next h a i) (logged b i path.0 path.1) xs c j z y onward
+        legal.1 ok path.3 call low tick
+
+-- The console `n` at power-on stands where the machine's run begins.
+abbrev pub Starts : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {anchor : Nes} →
+    Family k check clock img anchor → BState k → Nes → Type 0
+Starts {k} {check} {clock} {img} F seed n =
+    (n.counters.vblanks ≡ 0) × F.Carries n seed.cart
+    × ((i : Input) → LegalInput i →
+        Aligned (F.dep seed.cart).model (view k img seed.cart) n i seed.st)
+
+pub project : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {anchor : Nes}
+    (F : Family k check clock img anchor) {seed : BState k} {limit : ℕ} (wait : Bool) →
+    Protected k check img seed limit wait → (n : Nes) → Starts F seed n → (o : Output)
+    (xs : List Input) (c : Point) (j : Input) (z : Nes) (y : Output) →
+    Legal xs → LegalInput j → Raw (root n o) xs c → nes_cycle_post c.n z c.out y j →
+    price wait c j < limit → changed c.n z ≡ true → Projection k img seed wait z (price wait c j)
+project F {seed} wait safe n on o xs c j z y legal ok path call low tick =
+    let begin : Ready F seed (root n o) (root n o) = λ i yes. record {
+        f = launch (root n o) i seed [] brun_nil on.1 (on.2 i yes)
+            (refl, omega, λ bad. grind only bad);
+        same = (refl, refl, rw on.0 refl, refl)
+    } in
+    walk {F = F} wait safe (root n o) (root n o) xs c j z y begin legal ok path call low tick
