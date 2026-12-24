@@ -1,0 +1,330 @@
+-- Cartridges whose answers the PPU's own fetches don't change. Then the bytes of all columns of a line
+-- can be read beforehand, each from the cartridge as it stands (`plain_column`, `plain_take`), and a
+-- line of the picture has a closed form in them (`plain_line`), as has a part of it (`plain_run`). The
+-- same goes for the sprites' fetches (`plain_sprite`, `plain_load`).
+--
+-- Most boards don't watch the PPU's address bus at all (`unmoved_is_plain`). A board that counts the
+-- lines on it, as the MMC3 does, changes with every address but answers the same. One that switches
+-- banks where a tile is fetched, as the MMC2 does, is plain as long as those addresses don't come.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+-- - https://www.nesdev.org/wiki/MMC2#CHR_banking
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use at_addr, nt_addr
+from Rattle.ppu.specs.Columns use
+    Column, at_addr_small, column_of, fetched, line_window, nt_addr_small, paint_dots_same, picture_columns,
+    picture_line, run_window, take_column, take_columns, tile_addr, tile_addr_high, tile_window
+from Rattle.ppu.specs.Commute use iter_dot
+from Rattle.ppu.specs.Loads use
+    SpriteBytes, entry_of, sprite_addr, sprite_of, take_sprite, take_sprites
+from Rattle.ppu.specs.Many use settled
+from Rattle.ppu.specs.Pipeline use paint_dots_closed, painted
+from Rattle.ppu.specs.Units use Window, chip, judge_dots, paint_dots, reloaded_v
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, List, bit_and, bit_or, eqb, false, refl, true, ◌&&◌
+from native.Bits use bit_and-le_right, bit_or-lt-two-pow
+from native.List use length
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Plain cartridges ----
+
+-- That a cartridge in one of the states `here` stays in them while the PPU shows and reads addresses of
+-- `asks`, and that all of those states answer alike at such an address.
+abbrev pub PlainPicture : (ℕ → Type 0) → (Cart → Type 0) → Type 0
+PlainPicture asks here =
+  ((c : Cart) (a : ℕ) → asks a → here c → here (cart_ppu_addr c a))
+  × ((c : Cart) (a : ℕ) → asks a → here c → here (cart_ppu_read_state c a))
+  × ((c d : Cart) (a : ℕ) (ciram : List ℕ) → asks a → here c → here d →
+      cart_ppu_read_val c a ciram ≡ cart_ppu_read_val d a ciram)
+
+-- Every address that the PPU can put out.
+-- https://www.nesdev.org/wiki/PPU_memory_map
+abbrev pub OnBus : ℕ → Type 0
+OnBus a = a < 16384
+
+-- A cartridge that shown addresses and reads leave as it is.
+abbrev pub Unmoved : (ℕ → Type 0) → Cart → Type 0
+Unmoved asks c =
+  ((a : ℕ) → asks a → cart_ppu_addr c a ≡ c) × ((a : ℕ) → asks a → cart_ppu_read_state c a ≡ c)
+
+pub unmoved_is_plain :
+  (asks : ℕ → Type 0) (c : Cart) → Unmoved asks c → PlainPicture asks (λ d. d ≡ c)
+unmoved_is_plain asks c h =
+  ((λ d a ha e. ap (λ x. cart_ppu_addr x a) e ∙ h.0 a ha),
+   (λ d a ha e. ap (λ x. cart_ppu_read_state x a) e ∙ h.1 a ha),
+   (λ d1 d2 a ciram _ e1 e2. ap (λ x. cart_ppu_read_val x a ciram) (e1 ∙ sym e2)))
+
+-- ---- A column ----
+
+-- The four bytes of the column at `v`, as cartridge `c` answers when it is asked at once.
+abbrev pub column_read : Ppu → Cart → Column
+column_read ppu c =
+  let name = cart_ppu_read_val c (nt_addr ppu.v) ppu.ciram in
+  (name, cart_ppu_read_val c (at_addr ppu.v) ppu.ciram,
+   cart_ppu_read_val c (bit_and (tile_addr ppu name) 16383) ppu.ciram,
+   cart_ppu_read_val c (tile_addr_high ppu name) ppu.ciram)
+
+-- That `asks` has the four addresses of the column at `v`, whose tile is `name`.
+abbrev pub AsksColumn : (ℕ → Type 0) → Ppu → ℕ → Type 0
+AsksColumn asks ppu name =
+  asks (nt_addr ppu.v) × asks (at_addr ppu.v) × asks (bit_and (tile_addr ppu name) 16383)
+  × asks (tile_addr_high ppu name)
+
+pub plain_fetch :
+  (asks : ℕ → Type 0) (here : Cart → Type 0) → PlainPicture asks here →
+  (a : ℕ) (ciram : List ℕ) (c d : Cart) → asks a → here c → here d →
+  let r = fetched a ciram d in
+  (r.0 ≡ cart_ppu_read_val c a ciram) × here r.1
+plain_fetch _ _ plain a ciram c d ha hc hd =
+  let d1 = cart_ppu_addr d a in
+  let h1 = plain.0 d a ha hd in
+  (plain.2 d1 c a ciram ha h1 hc, plain.1 d1 a ha h1)
+
+-- What a cartridge `d` answers during the column is what `c` answers when it is asked at once.
+pub plain_column :
+  (asks : ℕ → Type 0) (here : Cart → Type 0) → PlainPicture asks here →
+  (ppu : Ppu) (c d : Cart) → here c → here d → AsksColumn asks ppu (column_read ppu c).0 →
+  let r = column_of ppu d in
+  (r.0 ≡ column_read ppu c) × here r.1
+plain_column asks here plain ppu c d hc hd ha =
+  let k = column_read ppu c in
+  let ciram = ppu.ciram in
+  let low : ℕ → ℕ = λ name. bit_and (tile_addr ppu name) 16383 in
+  let r1 = fetched (nt_addr ppu.v) ciram d in
+  let s1 = plain_fetch asks here plain (nt_addr ppu.v) ciram c d ha.0 hc hd in
+  let r2 = fetched (at_addr ppu.v) ciram r1.1 in
+  let s2 = plain_fetch asks here plain (at_addr ppu.v) ciram c r1.1 ha.1 hc s1.1 in
+  let r3 = fetched (low k.0) ciram r2.1 in
+  let s3 = plain_fetch asks here plain (low k.0) ciram c r2.1 ha.2 hc s2.1 in
+  let s4 = plain_fetch asks here plain (tile_addr_high ppu k.0) ciram c r3.1 ha.3 hc s3.1 in
+  let rest : ℕ → (Column × Cart) = λ name.
+    let lo = fetched (low name) ciram r2.1 in
+    let hi = fetched (tile_addr_high ppu name) ciram lo.1 in
+    ((name, r2.0, lo.0, hi.0), hi.1) in
+  subst (λ name. let r = rest name in (r.0 ≡ k) × here r.1) (sym s1.0)
+    ((λ i. (k.0, s2.0 i, s3.0 i, s4.0 i)), s4.1)
+
+-- ---- Many columns ----
+
+-- `n` columns of the background from column `k` of a line on, with the bytes that `c` answers with.
+unfoldable pub plain_columns : ℕ → ℕ → Ppu → Cart → Ppu
+plain_columns zero _ p _ = p
+plain_columns (suc n) k p c = plain_columns n (k + 1) (take_column p (column_read p c) (eqb k 31)) c
+
+-- That `asks` has the addresses of all these columns.
+unfoldable pub AsksColumns : (ℕ → Type 0) → ℕ → ℕ → Ppu → Cart → Type 0
+AsksColumns _ zero _ _ _ = Unit
+AsksColumns asks (suc n) k p c =
+  AsksColumn asks p (column_read p c).0
+  × AsksColumns asks n (k + 1) (take_column p (column_read p c) (eqb k 31)) c
+
+on-bus-column : (p : Ppu) (name : ℕ) → AsksColumn OnBus p name
+on-bus-column p name =
+  let b3 : bit_and (tile_addr p name) 16383 < 16384 = omega (bit_and-le_right (tile_addr p name) 16383) in
+  let high = (tile_addr p name + 8) % 65536 in
+  let b4 : bit_and high 16383 < 16384 = omega (bit_and-le_right high 16383) in
+  (nt_addr_small p.v, at_addr_small p.v, b3, b4)
+
+pub on_bus_columns : (n k : ℕ) (p : Ppu) (c : Cart) → AsksColumns OnBus n k p c
+unfolding AsksColumns
+on_bus_columns zero _ _ _ = tt
+on_bus_columns (suc n) k p c =
+  (on-bus-column p (column_read p c).0, on_bus_columns n (k + 1) (take_column p (column_read p c) (eqb k 31)) c)
+
+-- The first of many columns.
+asks-fewer :
+  (asks : ℕ → Type 0) (m n k : ℕ) (p : Ppu) (c : Cart) → m ≤ n → AsksColumns asks n k p c →
+  AsksColumns asks m k p c
+unfolding AsksColumns
+asks-fewer _ zero _ _ _ _ _ _ = tt
+asks-fewer _ (suc m) zero _ _ _ h _ = absurd (omega (h))
+asks-fewer asks (suc m) (suc n) k p c h ha =
+  (ha.0, asks-fewer asks m n (k + 1) (take_column p (column_read p c) (eqb k 31)) c (omega (h)) ha.1)
+
+pub plain_take :
+  (asks : ℕ → Type 0) (here : Cart → Type 0) → PlainPicture asks here →
+  (n k : ℕ) (p : Ppu) (c d : Cart) → here c → here d → AsksColumns asks n k p c →
+  let r = take_columns n k p d in
+  (r.0 ≡ plain_columns n k p c) × here r.1
+unfolding take_columns plain_columns AsksColumns
+plain_take _ _ _ zero _ _ _ _ _ hd _ = (refl, hd)
+plain_take asks here plain (suc n) k p c d hc hd ha =
+  let r = column_of p d in
+  let one = plain_column asks here plain p c d hc hd ha.0 in
+  let next : Column → Ppu = λ x. take_column p x (eqb k 31) in
+  let q = next (column_read p c) in
+  subst (λ x. let s = take_columns n (k + 1) (next x) r.1 in (s.0 ≡ plain_columns n (k + 1) q c) × here s.1)
+    (sym one.0) (plain_take asks here plain n (k + 1) q c r.1 hc one.1 ha.1)
+
+-- ---- A part of a line ----
+
+-- What the pixels see of the background in the `x`th dot of a run of columns from column `k` on, when `c`
+-- answers.
+abbrev pub plain_run_window : ℕ → Ppu → Cart → ℕ → Window
+plain_run_window k p c x = tile_window (plain_columns (x / 8) k p c) (x % 8)
+
+-- The pixels of `n` columns, painted from bytes that are read beforehand.
+pub plain_run_paint :
+  (asks : ℕ → Type 0) (here : Cart → Type 0) → PlainPicture asks here →
+  (n k dot : ℕ) (p : Ppu) (c : Cart) (vid : Video) → here c → AsksColumns asks n k p c →
+  length p.pixel.out ≡ 2 →
+  paint_dots (run_window k p c) (n * 8) dot p vid ≡ painted (plain_run_window k p c) (n * 8) dot p vid
+plain_run_paint asks here plain n k dot p c vid hc ha hout =
+  let shows : (x : ℕ) → x < n * 8 → run_window k p c x ≡ plain_run_window k p c x =
+    λ x hx.
+      let m = x / 8 in
+      let less : m ≤ n = omega (hx) in
+      let some = plain_take asks here plain m k p c c hc hc (asks-fewer asks m n k p c less ha) in
+      ap (λ q. tile_window q (x % 8)) some.0 in
+  paint_dots_same (n * 8) dot (run_window k p c) (plain_run_window k p c) p vid shows
+  ∙ paint_dots_closed (n * 8) dot (plain_run_window k p c) p vid hout
+
+-- `n` columns of the picture from column `k` on, but for the decay of the I/O latch.
+pub plain_run :
+  (asks : ℕ → Type 0) (here : Cart → Type 0) → PlainPicture asks here →
+  (n k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → here c → AsksColumns asks n k p c →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline < 240 → k + n ≤ 32 → p.dot ≡ 8 * k + 1 →
+  (eqb p.dot 1 && p.spr.counting_reset_pending) ≡ false → length p.pixel.out ≡ 2 →
+  let w = painted (plain_run_window k p c) (n * 8) p.dot p vid in
+  let r = iter_dot (n * 8) p c vid in
+  (r.0 ≡ chip p (p.dot + n * 8) (judge_dots (n * 8) p.dot p) (plain_columns n k p c) w.0) × here r.1 × (r.2 ≡ w.1)
+plain_run asks here plain n k p c vid hc ha hs on hl hk hd hr hout =
+  let judged = judge_dots (n * 8) p.dot p in
+  let r = take_columns n k p c in
+  let w = paint_dots (run_window k p c) (n * 8) p.dot p vid in
+  let whole = picture_columns n k p c vid hs on hl hk hd hr in
+  let back = plain_take asks here plain n k p c c hc hc ha in
+  let paints = plain_run_paint asks here plain n k p.dot p c vid hc ha hout in
+  ((λ i. (whole i).0) ∙ (λ i. chip p (p.dot + n * 8) judged (back.0 i) (paints i).0),
+   subst here (λ i. (sym whole i).1) back.1,
+   (λ i. (whole i).2) ∙ (λ i. (paints i).1))
+
+-- ---- A line ----
+
+-- What the pixels see of the background in the dot that shows column `x` of a line's 256, when `c`
+-- answers.
+abbrev pub plain_window : Ppu → Cart → ℕ → Window
+plain_window p c x = plain_run_window 0 p c x
+
+-- The pixels of a line, painted from bytes that are read beforehand.
+pub plain_paint :
+  (asks : ℕ → Type 0) (here : Cart → Type 0) → PlainPicture asks here →
+  (p : Ppu) (c : Cart) (vid : Video) → here c → AsksColumns asks 32 0 p c → length p.pixel.out ≡ 2 →
+  paint_dots (line_window p c) 256 1 p vid ≡ painted (plain_window p c) 256 1 p vid
+plain_paint asks here plain p c vid hc ha hout = plain_run_paint asks here plain 32 0 1 p c vid hc ha hout
+
+-- A whole line of the picture with rendering on, from dot 1 to dot 256, but for the decay of the I/O
+-- latch. All its bytes are read from the cartridge as it stands at dot 1.
+pub plain_line :
+  (asks : ℕ → Type 0) (here : Cart → Type 0) → PlainPicture asks here →
+  (p : Ppu) (c : Cart) (vid : Video) → here c → AsksColumns asks 32 0 p c →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline < 240 → p.dot ≡ 1 →
+  p.spr.counting_reset_pending ≡ false → length p.pixel.out ≡ 2 →
+  let w = painted (plain_window p c) 256 1 p vid in
+  let r = iter_dot 256 p c vid in
+  (r.0 ≡ chip p 257 (judge_dots 256 1 p) (plain_columns 32 0 p c) w.0) × here r.1 × (r.2 ≡ w.1)
+plain_line asks here plain p c vid hc ha hs on hl hd hr hout =
+  let judged = judge_dots 256 1 p in
+  let r = take_columns 32 0 p c in
+  let w = paint_dots (line_window p c) 256 1 p vid in
+  let whole = picture_line p c vid hs on hl hd hr in
+  let back = plain_take asks here plain 32 0 p c c hc hc ha in
+  let paints = plain_paint asks here plain p c vid hc ha hout in
+  ((λ i. (whole i).0) ∙ (λ i. chip p 257 judged (back.0 i) (paints i).0),
+   subst here (λ i. (sym whole i).1) back.1,
+   (λ i. (whole i).2) ∙ (λ i. (paints i).1))
+
+-- ---- The sprites' fetches ----
+
+-- Where the first of a sprite's fetches reads, if `v` goes from `v` to `v1` between its two halves.
+abbrev pub first_read : ℕ → ℕ → ℕ
+first_read v v1 = bit_or (bit_and (nt_addr v1) 16128) (bit_and (nt_addr v) 255)
+
+-- What the fetches of sprite `i` bring, as cartridge `c` answers when it is asked at once.
+abbrev pub sprite_read : ℕ → Ppu → ℕ → Cart → SpriteBytes
+sprite_read v1 ppu i c =
+  let a = sprite_addr ppu (entry_of ppu i) in
+  (cart_ppu_read_val c (first_read ppu.v v1) ppu.ciram,
+   cart_ppu_read_val c (bit_and a 16383) ppu.ciram,
+   cart_ppu_read_val c (bit_and (a + 8) 16383) ppu.ciram)
+
+-- That `asks` has the addresses of sprite `i`.
+abbrev pub AsksSprite : (ℕ → Type 0) → ℕ → Ppu → ℕ → Type 0
+AsksSprite asks v1 ppu i =
+  let a = sprite_addr ppu (entry_of ppu i) in
+  asks (nt_addr ppu.v) × asks (first_read ppu.v v1) × asks (nt_addr v1) × asks (bit_and a 16383)
+  × asks (bit_and (a + 8) 16383)
+
+pub plain_sprite :
+  (asks : ℕ → Type 0) (here : Cart → Type 0) → PlainPicture asks here →
+  (v1 : ℕ) (ppu : Ppu) (i : ℕ) (c d : Cart) → here c → here d → AsksSprite asks v1 ppu i →
+  let r = sprite_of v1 ppu i d in
+  (r.0 ≡ sprite_read v1 ppu i c) × here r.1
+plain_sprite asks here plain v1 ppu i c d hc hd ha =
+  let ciram = ppu.ciram in
+  let at = first_read ppu.v v1 in
+  let a = sprite_addr ppu (entry_of ppu i) in
+  let d1 = cart_ppu_addr d (nt_addr ppu.v) in
+  let h1 = plain.0 d (nt_addr ppu.v) ha.0 hd in
+  let name = plain.2 d1 c at ciram ha.1 h1 hc in
+  let d2 = cart_ppu_read_state d1 at in
+  let s2 = plain_fetch asks here plain (nt_addr v1) ciram c d2 ha.2 hc (plain.1 d1 at ha.1 h1) in
+  let r2 = fetched (nt_addr v1) ciram d2 in
+  let s3 = plain_fetch asks here plain (bit_and a 16383) ciram c r2.1 ha.3 hc s2.1 in
+  let r3 = fetched (bit_and a 16383) ciram r2.1 in
+  let s4 = plain_fetch asks here plain (bit_and (a + 8) 16383) ciram c r3.1 ha.4 hc s3.1 in
+  ((λ k. (name k, s3.0 k, s4.0 k)), s4.1)
+
+-- `n` sprites from sprite `i` on, with the bytes that `c` answers with.
+unfoldable pub plain_sprites : Bool → ℕ → ℕ → Ppu → Cart → Ppu
+plain_sprites _ zero _ p _ = p
+plain_sprites pre (suc n) i p c =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  plain_sprites pre n (i + 1) (take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i (sprite_read v1 p i c)) c
+
+unfoldable pub AsksSprites : (ℕ → Type 0) → Bool → ℕ → ℕ → Ppu → Cart → Type 0
+AsksSprites _ _ zero _ _ _ = Unit
+AsksSprites asks pre (suc n) i p c =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  AsksSprite asks v1 p i
+  × AsksSprites asks pre n (i + 1)
+      (take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i (sprite_read v1 p i c)) c
+
+on-bus-sprite : (v1 : ℕ) (p : Ppu) (i : ℕ) → AsksSprite OnBus v1 p i
+on-bus-sprite v1 p i =
+  let a = sprite_addr p (entry_of p i) in
+  let b1 : bit_and (nt_addr v1) 16128 < 16384 = omega (bit_and-le_right (nt_addr v1) 16128) in
+  let b2 : bit_and (nt_addr p.v) 255 < 16384 = omega (bit_and-le_right (nt_addr p.v) 255) in
+  let b3 : bit_and a 16383 < 16384 = omega (bit_and-le_right a 16383) in
+  let b4 : bit_and (a + 8) 16383 < 16384 = omega (bit_and-le_right (a + 8) 16383) in
+  (nt_addr_small p.v, bit_or-lt-two-pow 14 (bit_and (nt_addr v1) 16128) (bit_and (nt_addr p.v) 255) b1 b2,
+   nt_addr_small v1, b3, b4)
+
+pub on_bus_sprites : (pre : Bool) (n i : ℕ) (p : Ppu) (c : Cart) → AsksSprites OnBus pre n i p c
+unfolding AsksSprites
+on_bus_sprites _ zero _ _ _ = tt
+on_bus_sprites pre (suc n) i p c =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  (on-bus-sprite v1 p i,
+   on_bus_sprites pre n (i + 1)
+     (take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i (sprite_read v1 p i c)) c)
+
+pub plain_load :
+  (asks : ℕ → Type 0) (here : Cart → Type 0) → PlainPicture asks here →
+  (pre : Bool) (n i : ℕ) (p : Ppu) (c d : Cart) → here c → here d → AsksSprites asks pre n i p c →
+  let r = take_sprites pre n i p d in
+  (r.0 ≡ plain_sprites pre n i p c) × here r.1
+unfolding take_sprites plain_sprites AsksSprites
+plain_load _ _ _ _ zero _ _ _ _ _ hd _ = (refl, hd)
+plain_load asks here plain pre (suc n) i p c d hc hd ha =
+  let v1 = reloaded_v pre p.dot p.t p.v in
+  let r = sprite_of v1 p i d in
+  let one = plain_sprite asks here plain v1 p i c d hc hd ha.0 in
+  let next : SpriteBytes → Ppu = λ b. take_sprite v1 (reloaded_v pre (p.dot + 7) p.t v1) p i b in
+  let q = next (sprite_read v1 p i c) in
+  subst (λ b. let s = take_sprites pre n (i + 1) (next b) r.1 in (s.0 ≡ plain_sprites pre n (i + 1) q c) × here s.1)
+    (sym one.0) (plain_load asks here plain pre n (i + 1) q c r.1 hc one.1 ha.1)

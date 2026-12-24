@@ -1,0 +1,993 @@
+-- The background's eight dots for one column of tiles in closed form, and then whole columns. Four
+-- fetches bring the bytes of a column, and in the last dot the shift registers take them and `v` steps
+-- (`column_dots`). In the dots between, the registers show a window that moves down by one bit in each
+-- dot (`column_windows`). `picture_column` puts the other units beside it, for eight dots of the picture.
+-- The palette of a column is picked by the column bit of `v` before its step and by the row bit after
+-- it, which is another row only where the last column of a line steps `v` down.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+-- - https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use
+    access_lands, at_addr, bg_ale_body, bg_bus_ale, bg_bus_read, bg_fetch_body, bg_land_on_step,
+    bg_load_shifters, bg_names_ale, bg_names_ale_body, bg_names_read, bg_read_body, bg_shift,
+    bg_stepped_v, bg_tile_palette, bus_only, nt_addr
+from Rattle.ppu.specs.Choice use and_false, below_eight, elim_bool, eqb_no, eqb_yes
+from Rattle.ppu.specs.Commute use iter_dot
+from Rattle.ppu.specs.Many use owned, settled
+from Rattle.ppu.specs.Pixel use pixel_own_address
+from Rattle.ppu.specs.Timing use increment_x_v, increment_y_v
+from Rattle.ppu.specs.Units use
+    Window, chip, fetch_dot, fetch_dots, fetched_in_chip, judge_dots, paint_dot, paint_dots,
+    picture_dots, settled_is_chip, window_of
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, List, bit_and, bit_or, cond, eqb, false, not, refl, true, ◌&&◌
+from native.Bits use
+    bit_and-le_right, bit_and-two-pow-sub-one, bit_and-zero, bit_and_assoc, bit_and_run,
+    bit_or-add-bit_and, bit_or-lt-two-pow, le-bit_or_left, mul-two-pow-bit_or
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from native.Nat use mod-eq_of_lt
+from std.Logic use ◌≢◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- ---- A column ----
+
+-- The address of the low pattern byte of tile `name`, in the row that `v` names.
+-- https://www.nesdev.org/wiki/PPU_pattern_tables#Addressing
+abbrev pub tile_addr : Ppu → ℕ → ℕ
+tile_addr ppu name =
+  bit_or
+    (bit_or (cond (not (eqb (bit_and ppu.ctrl_out 16) 0)) 4096 0) ((name * 16) % 65536))
+    (bit_and (ppu.v / 4096) 7)
+
+abbrev pub tile_addr_high : Ppu → ℕ → ℕ
+tile_addr_high ppu name = bit_and ((tile_addr ppu name + 8) % 65536) 16383
+
+-- One fetch from `a`: the cartridge sees the address in one dot and the read in the next. The byte, and
+-- the cartridge after it.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub fetched : ℕ → List ℕ → Cart → (ℕ × Cart)
+fetched a ciram c =
+  let c1 = cart_ppu_addr c a in
+  (cart_ppu_read_val c1 a ciram, cart_ppu_read_state c1 a)
+
+-- The four bytes of a column: the tile's number, its attributes, and the two bytes of its pattern.
+abbrev pub Column : Type 0
+Column = ℕ × ℕ × ℕ × ℕ
+
+abbrev column-at : ℕ → ℕ → (ℕ → ℕ) → (ℕ → ℕ) → List ℕ → Cart → (Column × Cart)
+column-at a1 a2 a3 a4 ciram c =
+  let name = fetched a1 ciram c in
+  let attr = fetched a2 ciram name.1 in
+  let lo = fetched (a3 name.0) ciram attr.1 in
+  let hi = fetched (a4 name.0) ciram lo.1 in
+  ((name.0, attr.0, lo.0, hi.0), hi.1)
+
+-- What the chip fetches for the column at `v`, and the cartridge after the four fetches.
+abbrev pub column_of : Ppu → Cart → (Column × Cart)
+column_of ppu c =
+  column-at (nt_addr ppu.v) (at_addr ppu.v) (λ name. bit_and (tile_addr ppu name) 16383)
+    (tile_addr_high ppu) ppu.ciram c
+
+-- The two palette bits of a column with attributes `attr`: the column within the attribute byte comes
+-- from `v` as it was, and the row from `v1`, as it is after its step.
+-- https://www.nesdev.org/wiki/PPU_attribute_tables
+abbrev pub column_colors : ℕ → ℕ → ℕ → ℕ
+column_colors attr v v1 = bit_and (attr / 2 ^ bit_or (bit_and (v1 / 16) 4) (bit_and v 2)) 3
+
+-- `v` after a column, of which the `last` one of a line also steps down.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Wrapping_around
+abbrev pub column_v : Bool → ℕ → ℕ
+column_v last v = cond last (increment_y_v (increment_x_v v)) (increment_x_v v)
+
+-- `ppu` after the eight dots in which it has fetched the column `k`: the shift registers have moved by
+-- eight and hold the column in their lower halves, the latches keep the bytes, the buses the last
+-- fetch, and `v` is at the next column.
+abbrev pub take_column : Ppu → Column → Bool → Ppu
+take_column ppu k last =
+  let high = tile_addr_high ppu k.0 in
+  let v1 = column_v last ppu.v in
+  let colors = column_colors k.1 ppu.v v1 in
+  record ppu {
+    v = v1;
+    addr_latch = bit_and high 255;
+    bus_data = k.3;
+    pixel = record ppu.pixel { own = pixel_own_address ppu };
+    bg = record ppu.bg {
+      latch_nt = k.0;
+      latch_at = k.1;
+      latch_lo = k.2;
+      latch_hi = k.3;
+      shift_pat_lo = bit_or ((ppu.bg.shift_pat_lo * 256) % 65536) k.2;
+      shift_pat_hi = bit_or ((ppu.bg.shift_pat_hi * 256) % 65536) k.3;
+      shift_at_lo = bit_or ((ppu.bg.shift_at_lo * 256) % 65536) (cond (not (eqb (bit_and colors 1) 0)) 255 0);
+      shift_at_hi = bit_or ((ppu.bg.shift_at_hi * 256) % 65536) (cond (not (eqb (bit_and colors 2) 0)) 255 0);
+      addr_high = (high / 256) % 256;
+    };
+  }
+
+-- ---- Addresses ----
+
+-- The address that the upper pins and the latch outside put together.
+-- https://www.nesdev.org/wiki/PPU_pinout
+pub bus_address : (a : ℕ) → bit_or (bit_and a 16128) (bit_and (bit_and a 16383) 255) ≡ bit_and a 16383
+bus_address a =
+  let at : bit_and a 16383 ≡ a % 16384 = bit_and-two-pow-sub-one 14 a in
+  let hi : bit_and a 16128 ≡ a % 16384 / 256 * 256 = omega (bit_and_run a 16128, bit_and-zero a) in
+  let lo : bit_and (bit_and a 16383) 255 ≡ a % 256 =
+    bit_and-two-pow-sub-one 8 (bit_and a 16383) ∙ omega (at) in
+  let small : a % 256 < 256 = omega in
+  (λ i. bit_or (hi i) (lo i))
+  ∙ mul-two-pow-bit_or 8 (a % 16384 / 256) (a % 256) small
+  ∙ omega (at)
+
+pub on_bus_twice : (a : ℕ) → bit_and (bit_and a 16383) 16383 ≡ bit_and a 16383
+on_bus_twice a = bit_and_assoc a 16383 16383
+
+pub fits_bus : (a : ℕ) → a < 16384 → bit_and a 16383 ≡ a
+fits_bus a h = bit_and-two-pow-sub-one 14 a ∙ mod-eq_of_lt h
+
+pub nt_addr_small : (v : ℕ) → nt_addr v < 16384
+nt_addr_small v =
+  let b : bit_and v 4095 < 16384 = omega (bit_and-le_right v 4095) in
+  bit_or-lt-two-pow 14 8192 (bit_and v 4095) omega b
+
+pub at_addr_small : (v : ℕ) → at_addr v < 16384
+at_addr_small v =
+  let b1 : bit_and v 3072 < 16384 = omega (bit_and-le_right v 3072) in
+  let b2 : bit_and (v / 16) 56 < 16384 = omega (bit_and-le_right (v / 16) 56) in
+  let b3 : bit_and (v / 4) 7 < 16384 = omega (bit_and-le_right (v / 4) 7) in
+  let a1 : bit_or 9152 (bit_and v 3072) < 16384 = bit_or-lt-two-pow 14 9152 (bit_and v 3072) omega b1 in
+  let a2 : bit_or (bit_or 9152 (bit_and v 3072)) (bit_and (v / 16) 56) < 16384 =
+    bit_or-lt-two-pow 14 (bit_or 9152 (bit_and v 3072)) (bit_and (v / 16) 56) a1 b2 in
+  bit_or-lt-two-pow 14 (bit_or (bit_or 9152 (bit_and v 3072)) (bit_and (v / 16) 56)) (bit_and (v / 4) 7) a2 b3
+
+-- ---- The shift registers ----
+
+-- What one dot does to a shift register whatever comes in at its low end.
+abbrev Shifts : (ℕ → ℕ) → Type 0
+Shifts g = (y : ℕ) → ((y * 2) % 65536 ≤ g y) × (g y ≤ (y * 2) % 65536 + 1)
+
+abbrev shift-zeros : ℕ → ℕ
+shift-zeros y = (y * 2) % 65536
+
+abbrev shift-ones : ℕ → ℕ
+shift-ones y = bit_or ((y * 2) % 65536) 1
+
+abbrev shift-same : ℕ → ℕ
+shift-same y = bit_or ((y * 2) % 65536) (bit_and y 1)
+
+zeros-shift : Shifts shift-zeros
+zeros-shift y = (omega, omega)
+
+ones-shift : Shifts shift-ones
+ones-shift y =
+  let a = (y * 2) % 65536 in
+  (le-bit_or_left a 1, omega (bit_or-add-bit_and a 1))
+
+same-shift : Shifts shift-same
+same-shift y =
+  let a = (y * 2) % 65536 in
+  let b = bit_and y 1 in
+  (le-bit_or_left a b, omega (bit_or-add-bit_and a b, bit_and-le_right y 1))
+
+abbrev shifted-by : ℕ → (ℕ → ℕ) → ℕ → ℕ
+shifted-by zero _ x = x
+shifted-by (suc j) g x = shifted-by j g (g x)
+
+-- After `j` shifts of `x`, what stands above the bits that have come in.
+shift-1 : (g : ℕ → ℕ) → Shifts g → (x : ℕ) → g x / 2 ≡ (x * 2) % 65536 / 2
+shift-1 g h x = omega ((h x).0, (h x).1)
+
+shift-2 :
+  (g : ℕ → ℕ) → Shifts g → (x y : ℕ) → y / 2 ≡ (x * 2) % 65536 / 2 → g y / 4 ≡ (x * 4) % 65536 / 4
+shift-2 g h x y e = omega ((h y).0, (h y).1, e)
+
+shift-3 :
+  (g : ℕ → ℕ) → Shifts g → (x y : ℕ) → y / 4 ≡ (x * 4) % 65536 / 4 → g y / 8 ≡ (x * 8) % 65536 / 8
+shift-3 g h x y e = omega ((h y).0, (h y).1, e)
+
+shift-4 :
+  (g : ℕ → ℕ) → Shifts g → (x y : ℕ) → y / 8 ≡ (x * 8) % 65536 / 8 → g y / 16 ≡ (x * 16) % 65536 / 16
+shift-4 g h x y e = omega ((h y).0, (h y).1, e)
+
+shift-5 :
+  (g : ℕ → ℕ) → Shifts g → (x y : ℕ) → y / 16 ≡ (x * 16) % 65536 / 16 → g y / 32 ≡ (x * 32) % 65536 / 32
+shift-5 g h x y e = omega ((h y).0, (h y).1, e)
+
+shift-6 :
+  (g : ℕ → ℕ) → Shifts g → (x y : ℕ) → y / 32 ≡ (x * 32) % 65536 / 32 → g y / 64 ≡ (x * 64) % 65536 / 64
+shift-6 g h x y e = omega ((h y).0, (h y).1, e)
+
+shift-7 :
+  (g : ℕ → ℕ) → Shifts g → (x y : ℕ) → y / 64 ≡ (x * 64) % 65536 / 64 → g y / 128 ≡ (x * 128) % 65536 / 128
+shift-7 g h x y e = omega ((h y).0, (h y).1, e)
+
+shift-8 :
+  (g : ℕ → ℕ) → Shifts g → (x y : ℕ) → y / 128 ≡ (x * 128) % 65536 / 128 →
+  g y / 256 ≡ (x * 256) % 65536 / 256
+shift-8 g h x y e = omega ((h y).0, (h y).1, e)
+
+-- After eight dots the lower half is in the upper one.
+eight-shifts :
+  (g : ℕ → ℕ) → Shifts g → (x : ℕ) → bit_and (shifted-by 8 g x) 65280 ≡ (x * 256) % 65536
+eight-shifts g h x =
+  let y1 = g x in
+  let y2 = g y1 in
+  let y3 = g y2 in
+  let y4 = g y3 in
+  let y5 = g y4 in
+  let y6 = g y5 in
+  let y7 = g y6 in
+  let y8 = g y7 in
+  let a4 = shift-4 g h x y3 (shift-3 g h x y2 (shift-2 g h x y1 (shift-1 g h x))) in
+  let a8 = shift-8 g h x y7 (shift-7 g h x y6 (shift-6 g h x y5 (shift-5 g h x y4 a4))) in
+  let e : bit_and y8 65280 ≡ (x * 256) % 65536 =
+    omega (a8, (h y7).1, bit_and_run y8 65280, bit_and-zero y8) in
+  e
+
+-- And after seven all of it but its lowest bit is.
+seven-shifts :
+  (g : ℕ → ℕ) → Shifts g → (x : ℕ) → bit_and (shifted-by 7 g x) 65280 ≡ (x * 128) % 65536 / 256 * 256
+seven-shifts g h x =
+  let y1 = g x in
+  let y2 = g y1 in
+  let y3 = g y2 in
+  let y4 = g y3 in
+  let y5 = g y4 in
+  let y6 = g y5 in
+  let y7 = g y6 in
+  let a4 = shift-4 g h x y3 (shift-3 g h x y2 (shift-2 g h x y1 (shift-1 g h x))) in
+  let a7 = shift-7 g h x y6 (shift-6 g h x y5 (shift-5 g h x y4 a4)) in
+  let e : bit_and y7 65280 ≡ (x * 128) % 65536 / 256 * 256 =
+    omega (a7, (h y6).1, bit_and_run y7 65280, bit_and-zero y7) in
+  e
+
+-- After `j` dots of a tile the upper half is a window that has moved down by `j`.
+moved-window :
+  (g : ℕ → ℕ) → Shifts g → (x j : ℕ) → j < 8 →
+  (shifted-by j g x / 256) % 256 ≡ (x / 2 ^ (8 - j)) % 256
+moved-window g h x =
+  let y1 = g x in
+  let y2 = g y1 in
+  let y3 = g y2 in
+  let y4 = g y3 in
+  let y5 = g y4 in
+  let y6 = g y5 in
+  let y7 = g y6 in
+  let a1 = shift-1 g h x in
+  let a2 = shift-2 g h x y1 a1 in
+  let a3 = shift-3 g h x y2 a2 in
+  let a4 = shift-4 g h x y3 a3 in
+  let a5 = shift-5 g h x y4 a4 in
+  let a6 = shift-6 g h x y5 a5 in
+  let a7 = shift-7 g h x y6 a6 in
+  let w1 : (y1 / 256) % 256 ≡ (x / 128) % 256 = omega (a1) in
+  let w2 : (y2 / 256) % 256 ≡ (x / 64) % 256 = omega (a2) in
+  let w3 : (y3 / 256) % 256 ≡ (x / 32) % 256 = omega (a3) in
+  let w4 : (y4 / 256) % 256 ≡ (x / 16) % 256 = omega (a4) in
+  let w5 : (y5 / 256) % 256 ≡ (x / 8) % 256 = omega (a5) in
+  let w6 : (y6 / 256) % 256 ≡ (x / 4) % 256 = omega (a6) in
+  let w7 : (y7 / 256) % 256 ≡ (x / 2) % 256 = omega (a7) in
+  below_eight (λ j. (shifted-by j g x / 256) % 256 ≡ (x / 2 ^ (8 - j)) % 256) refl w1 w2 w3 w4 w5 w6 w7
+
+-- ---- The eight steps ----
+
+-- The background of `f` in the chip `p`.
+abbrev own : Ppu → Ppu → Ppu
+own p f = chip p p.dot p f p
+
+-- The chip after a dot that puts out the address `at`, and after one that reads `byte` from it.
+abbrev with-address : ℕ → Ppu → Ppu
+with-address at q = record (bg_shift q) {
+  addr_latch = bit_and at 255;
+  bg = record (bg_shift q).bg { addr_high = (at / 256) % 256 };
+}
+
+abbrev with-byte : ℕ → ℕ → Ppu → Ppu
+with-byte at byte q = record (bg_shift q) {
+  bus_data = byte;
+  bg = record (bg_shift q).bg { addr_high = (at / 256) % 256 };
+}
+
+abbrev Keep : Type 0
+Keep = ℕ → Ppu → Ppu
+
+abbrev keep-name : Keep
+keep-name byte q = record q { bg = record q.bg { latch_nt = byte } }
+
+abbrev keep-attr : Keep
+keep-attr byte q = record q { bg = record q.bg { latch_at = byte } }
+
+abbrev keep-lo : Keep
+keep-lo byte q = record q { bg = record q.bg { latch_lo = byte } }
+
+abbrev keep-hi : ℕ → Keep
+keep-hi v1 byte q =
+  let p2 = record q { v = v1; bg = record q.bg { latch_hi = byte } } in
+  bg_load_shifters p2 (column_colors q.bg.latch_at q.v v1)
+
+abbrev shows : ℕ → Ppu → Cart → (Ppu × Cart)
+shows at q c = (with-address at q, cart_ppu_addr c at)
+
+abbrev reads : Keep → ℕ → ℕ → Ppu → Cart → (Ppu × Cart)
+reads keep at seen q c =
+  let byte = cart_ppu_read_val c at q.ciram in
+  (keep byte (with-byte at byte q), cart_ppu_read_state c seen)
+
+-- A read of `a`, of which the latch outside holds the low half.
+abbrev reads-latched : Keep → ℕ → Ppu → Cart → (Ppu × Cart)
+reads-latched keep a q c =
+  let at = bit_or (bit_and a 16128) q.addr_latch in
+  reads keep at (bit_and at 16383) q c
+
+-- A dot also stores what `v` was as it began.
+abbrev owning : Ppu → (Ppu × Cart) → (Ppu × Cart)
+owning q r = (owned (pixel_own_address q) r.0, r.1)
+
+-- What the background does in a dot at the place `step` of a tile.
+abbrev fetch-at : ℕ → Ppu → ℕ → Cart → (Ppu × Cart)
+fetch-at step q dot c =
+  let r =
+    cond (eqb step 1) (shows (bit_and (nt_addr q.v) 16383) q c)
+    (cond (eqb step 2) (reads-latched keep-name (nt_addr q.v) q c)
+    (cond (eqb step 3) (shows (bit_and (at_addr q.v) 16383) q c)
+    (cond (eqb step 4) (reads-latched keep-attr (at_addr q.v) q c)
+    (cond (eqb step 5) (shows (bit_and (tile_addr q q.bg.latch_nt) 16383) q c)
+    (cond (eqb step 6) (reads-latched keep-lo (tile_addr q q.bg.latch_nt) q c)
+    (cond (eqb step 7) (shows (bit_and (tile_addr_high q q.bg.latch_nt) 16383) q c)
+      (reads-latched (keep-hi (bg_stepped_v q dot)) (tile_addr_high q q.bg.latch_nt) q c))))))) in
+  owning q (bus_only (bg_shift q) r.0, r.1)
+
+-- An address dot and a read, while no access to `$2007` is under way and rendering stays on.
+quiet-ale :
+  (p f : Ppu) (addr : ℕ) (c : Cart) →
+  bg_bus_ale (bg_shift (own p f)) addr c ≡ shows (bit_and addr 16383) (own p f) c
+unfolding bg_ale_body
+quiet-ale _ _ _ _ = refl
+
+quiet-read :
+  (p f : Ppu) (addr : ℕ) (c : Cart) →
+  let at = bit_or (bit_and addr 16128) f.addr_latch in
+  let byte = cart_ppu_read_val c at p.ciram in
+  bg_bus_read (bg_shift (own p f)) addr c
+    ≡ (with-byte at byte (own p f), cart_ppu_read_state c (bit_and at 16383), byte)
+unfolding bg_read_body
+quiet-read _ _ _ _ = refl
+
+by-step :
+  (p f : Ppu) (dot : ℕ) (c : Cart) → fetch_dot (own p f) dot c ≡ fetch-at (bit_and dot 7) (own p f) dot c
+unfolding bg_fetch_body bg_names_ale_body
+by-step p f dot c =
+  let q = own p f in
+  let s = bg_shift q in
+  let step = bit_and dot 7 in
+  let a1 = nt_addr f.v in
+  let a2 = at_addr f.v in
+  let a3 = tile_addr q f.bg.latch_nt in
+  let a4 = tile_addr_high q f.bg.latch_nt in
+  let b1 : bg_names_ale s c ≡ shows (bit_and a1 16383) q c =
+    ap (λ (r : Ppu × Cart). (bus_only s r.0, r.1)) (quiet-ale p f a1 c) in
+  let b2 : (let r = bg_names_read s c in (keep-name r.2 r.0, r.1)) ≡ reads-latched keep-name a1 q c =
+    ap (λ (r : Ppu × Cart × ℕ). (keep-name r.2 (record r.0 { io_latch = s.io_latch }), r.1)) (quiet-read p f a1 c) in
+  let b3 : bg_bus_ale s a2 c ≡ shows (bit_and a2 16383) q c = quiet-ale p f a2 c in
+  let b4 : (let r = bg_bus_read s a2 c in (keep-attr r.2 r.0, r.1)) ≡ reads-latched keep-attr a2 q c =
+    ap (λ (r : Ppu × Cart × ℕ). (keep-attr r.2 r.0, r.1)) (quiet-read p f a2 c) in
+  let b5 : bg_bus_ale s a3 c ≡ shows (bit_and a3 16383) q c = quiet-ale p f a3 c in
+  let b6 : (let r = bg_bus_read s a3 c in (keep-lo r.2 r.0, r.1)) ≡ reads-latched keep-lo a3 q c =
+    ap (λ (r : Ppu × Cart × ℕ). (keep-lo r.2 r.0, r.1)) (quiet-read p f a3 c) in
+  let b7 : bg_bus_ale s a4 c ≡ shows (bit_and a4 16383) q c = quiet-ale p f a4 c in
+  let end : (Ppu × Cart × ℕ) → (Ppu × Cart) = λ r.
+    let p1 = record r.0 { bg = record r.0.bg { latch_hi = r.2 } } in
+    let p2 = cond (eqb p1.v_copy_delay 1)
+      (bg_land_on_step p1 dot)
+      (record p1 { v = cond (not (access_lands s)) (bg_stepped_v p1 dot) p1.v }) in
+    (bg_load_shifters p2 (bg_tile_palette p2 f.v), r.1) in
+  let b8 : end (bg_bus_read s a4 c) ≡ reads-latched (keep-hi (bg_stepped_v q dot)) a4 q c =
+    ap end (quiet-read p f a4 c) in
+  λ i.
+    let r =
+      cond (eqb step 1) (b1 i)
+      (cond (eqb step 2) (b2 i)
+      (cond (eqb step 3) (b3 i)
+      (cond (eqb step 4) (b4 i)
+      (cond (eqb step 5) (b5 i)
+      (cond (eqb step 6) (b6 i)
+      (cond (eqb step 7) (b7 i) (b8 i))))))) in
+    owning q (bus_only s r.0, r.1)
+
+-- One dot of the background's fetches in a chip that renders, while no access to `$2007` is under way:
+-- the shift registers move, and by the dot's place in the column an address goes out or the byte at the
+-- last one comes in. The eighth dot also takes the column into the shift registers and `v` on.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+pub fetch_by_step :
+  (p f : Ppu) (dot : ℕ) (c : Cart) →
+  let q = chip p p.dot p f p in
+  fetch_dot q dot c ≡ fetch-at (bit_and dot 7) q dot c
+fetch_by_step = by-step
+
+read-from :
+  (keep : Keep) (a : ℕ) (q : Ppu) (c : Cart) → q.addr_latch ≡ bit_and (bit_and a 16383) 255 →
+  reads-latched keep a q c ≡ reads keep (bit_and a 16383) (bit_and a 16383) q c
+read-from keep a q c h =
+  let e : bit_or (bit_and a 16128) q.addr_latch ≡ bit_and a 16383 =
+    ap (bit_or (bit_and a 16128)) h ∙ bus_address a in
+  ap (λ at. reads keep at (bit_and at 16383) q c) e
+  ∙ ap (λ seen. reads keep (bit_and a 16383) seen q c) (on_bus_twice a)
+
+-- Rendering doesn't go off in a settled chip, so `v` steps as at every tile's end.
+stepped : (p f : Ppu) (dot : ℕ) → bg_stepped_v (own p f) dot ≡ column_v (eqb dot 256) f.v
+stepped p f dot =
+  let off = bg_stepped_v (record (own p f) {
+    mask_delay = 1; mask_next_active = false; bg = record (own p f).bg { early = true };
+  }) dot in
+  λ i. cond (not (and_false p.bg.early i && not p.mask_next_active)) (column_v (eqb dot 256) f.v) off
+
+-- The place of a dot in the eight of a column.
+pub place_of : (dot j : ℕ) → dot % 8 ≡ j → bit_and dot 7 ≡ j
+place_of dot j h = bit_and-two-pow-sub-one 3 dot ∙ h
+
+-- ---- The eight dots ----
+
+-- The eight dots with the addresses as the bus shows them.
+column-raw :
+  (k : ℕ) (p f : Ppu) (c : Cart) →
+  let q = own p f in
+  let r = column-at (bit_and (nt_addr f.v) 16383) (bit_and (at_addr f.v) 16383)
+    (λ name. bit_and (tile_addr q name) 16383) (λ name. bit_and (tile_addr_high q name) 16383) p.ciram c in
+  let high = bit_and (tile_addr_high q r.0.0) 16383 in
+  let done = take_column q r.0 (eqb k 31) in
+  fetch_dots 8 (8 * k + 1) q c
+    ≡ (record done {
+         addr_latch = bit_and high 255;
+         bg = record done.bg { addr_high = (high / 256) % 256 };
+       }, r.1)
+unfolding fetch_dots
+column-raw k p f c =
+  let d = 8 * k + 1 in
+  let q = own p f in
+  let go : ℕ → ℕ → (Ppu × Cart) → (Ppu × Cart) = λ n dot r. fetch_dots n dot r.0 r.1 in
+  let at1 = bit_and (nt_addr f.v) 16383 in
+  let at2 = bit_and (at_addr f.v) 16383 in
+  let x1 = owning q (shows at1 q c) in
+  let x2 = owning x1.0 (reads keep-name at1 at1 x1.0 x1.1) in
+  let name = cart_ppu_read_val x1.1 at1 p.ciram in
+  let x3 = owning x2.0 (shows at2 x2.0 x2.1) in
+  let x4 = owning x3.0 (reads keep-attr at2 at2 x3.0 x3.1) in
+  let attr = cart_ppu_read_val x3.1 at2 p.ciram in
+  let at3 = bit_and (tile_addr q name) 16383 in
+  let x5 = owning x4.0 (shows at3 x4.0 x4.1) in
+  let x6 = owning x5.0 (reads keep-lo at3 at3 x5.0 x5.1) in
+  let lo = cart_ppu_read_val x5.1 at3 p.ciram in
+  let at4 = bit_and (tile_addr_high q name) 16383 in
+  let x7 = owning x6.0 (shows at4 x6.0 x6.1) in
+  let hi = cart_ppu_read_val x7.1 at4 p.ciram in
+  let d1 = d + 1 in
+  let d2 = d1 + 1 in
+  let d3 = d2 + 1 in
+  let d4 = d3 + 1 in
+  let d5 = d4 + 1 in
+  let d6 = d5 + 1 in
+  let d7 = d6 + 1 in
+  let s0 : bit_and d 7 ≡ 1 = place_of d 1 omega in
+  let s1 : bit_and d1 7 ≡ 2 = place_of d1 2 omega in
+  let s2 : bit_and d2 7 ≡ 3 = place_of d2 3 omega in
+  let s3 : bit_and d3 7 ≡ 4 = place_of d3 4 omega in
+  let s4 : bit_and d4 7 ≡ 5 = place_of d4 5 omega in
+  let s5 : bit_and d5 7 ≡ 6 = place_of d5 6 omega in
+  let s6 : bit_and d6 7 ≡ 7 = place_of d6 7 omega in
+  let s7 : bit_and d7 7 ≡ 0 = place_of d7 0 omega in
+  let last = eqb k 31 in
+  let ends : eqb d7 256 ≡ last =
+    elim_bool last
+      (λ e.
+        let is : k ≡ 31 = (eqb-eq-true_iff k 31).0 e in
+        eqb_yes d7 256 (omega (is)) ∙ sym e)
+      (λ e.
+        let ne : k ≢ 31 = (eqb-eq-false_iff k 31).0 e in
+        eqb_no d7 256 (λ e1. ne (omega (e1))) ∙ sym e) in
+  let v1 = column_v last f.v in
+  let x8 = owning x7.0 (reads (keep-hi v1) at4 at4 x7.0 x7.1) in
+  let colors = column_colors attr f.v v1 in
+  let t1 : fetch_dot q d c ≡ x1 = by-step p f d c ∙ ap (λ s. fetch-at s q d c) s0 in
+  let t2 : fetch_dot x1.0 d1 x1.1 ≡ x2 =
+    by-step p x1.0 d1 x1.1
+    ∙ ap (λ s. fetch-at s x1.0 d1 x1.1) s1
+    ∙ ap (owning x1.0) (read-from keep-name (nt_addr f.v) x1.0 x1.1 refl) in
+  let t3 : fetch_dot x2.0 d2 x2.1 ≡ x3 = by-step p x2.0 d2 x2.1 ∙ ap (λ s. fetch-at s x2.0 d2 x2.1) s2 in
+  let t4 : fetch_dot x3.0 d3 x3.1 ≡ x4 =
+    by-step p x3.0 d3 x3.1
+    ∙ ap (λ s. fetch-at s x3.0 d3 x3.1) s3
+    ∙ ap (owning x3.0) (read-from keep-attr (at_addr f.v) x3.0 x3.1 refl) in
+  let t5 : fetch_dot x4.0 d4 x4.1 ≡ x5 = by-step p x4.0 d4 x4.1 ∙ ap (λ s. fetch-at s x4.0 d4 x4.1) s4 in
+  let t6 : fetch_dot x5.0 d5 x5.1 ≡ x6 =
+    by-step p x5.0 d5 x5.1
+    ∙ ap (λ s. fetch-at s x5.0 d5 x5.1) s5
+    ∙ ap (owning x5.0) (read-from keep-lo (tile_addr q name) x5.0 x5.1 refl) in
+  let t7 : fetch_dot x6.0 d6 x6.1 ≡ x7 = by-step p x6.0 d6 x6.1 ∙ ap (λ s. fetch-at s x6.0 d6 x6.1) s6 in
+  let t8 : fetch_dot x7.0 d7 x7.1 ≡ x8 =
+    by-step p x7.0 d7 x7.1
+    ∙ ap (λ s. fetch-at s x7.0 d7 x7.1) s7
+    ∙ ap (λ v. owning x7.0 (reads-latched (keep-hi v) (tile_addr_high q name) x7.0 x7.1))
+        (stepped p x7.0 d7 ∙ ap (λ b. column_v b f.v) ends)
+    ∙ ap (owning x7.0) (read-from (keep-hi v1) (tile_addr_high q name) x7.0 x7.1 refl) in
+  let e1 = eight-shifts shift-zeros zeros-shift f.bg.shift_pat_lo in
+  let e2 = eight-shifts shift-ones ones-shift f.bg.shift_pat_hi in
+  let e3 = eight-shifts shift-same same-shift f.bg.shift_at_lo in
+  let e4 = eight-shifts shift-same same-shift f.bg.shift_at_hi in
+  ap (go 7 d1) t1
+  ∙ ap (go 6 d2) t2
+  ∙ ap (go 5 d3) t3
+  ∙ ap (go 4 d4) t4
+  ∙ ap (go 3 d5) t5
+  ∙ ap (go 2 d6) t6
+  ∙ ap (go 1 d7) t7
+  ∙ t8
+  ∙ (λ i. (record x8.0 { bg = record x8.0.bg {
+        shift_pat_lo = bit_or (e1 i) lo;
+        shift_pat_hi = bit_or (e2 i) hi;
+        shift_at_lo = bit_or (e3 i) (cond (not (eqb (bit_and colors 1) 0)) 255 0);
+        shift_at_hi = bit_or (e4 i) (cond (not (eqb (bit_and colors 2) 0)) 255 0);
+      } }, x8.1))
+
+-- The eight dots of the background from dot 8k+1 of a line on: it fetches the four bytes of the column
+-- at `v` and takes them.
+pub column_dots :
+  (k : ℕ) (p f : Ppu) (c : Cart) →
+  let q = chip p p.dot p f p in
+  let r = column_of q c in
+  fetch_dots 8 (8 * k + 1) q c ≡ (take_column q r.0 (eqb k 31), r.1)
+column_dots k p f c =
+  let q = own p f in
+  let e1 = fits_bus (nt_addr f.v) (nt_addr_small f.v) in
+  let e2 = fits_bus (at_addr f.v) (at_addr_small f.v) in
+  let e4 : (name : ℕ) → bit_and (tile_addr_high q name) 16383 ≡ tile_addr_high q name =
+    λ name. on_bus_twice ((tile_addr q name + 8) % 65536) in
+  column-raw k p f c
+  ∙ (λ i.
+      let r = column-at (e1 i) (e2 i) (λ name. bit_and (tile_addr q name) 16383) (λ name. e4 name i) p.ciram c in
+      let done = take_column q r.0 (eqb k 31) in
+      (record done {
+         addr_latch = bit_and (e4 r.0.0 i) 255;
+         bg = record done.bg { addr_high = (e4 r.0.0 i / 256) % 256 };
+       }, r.1))
+
+-- The same for a settled chip that renders.
+pub settled_column :
+  (k : ℕ) (p : Ppu) (c : Cart) → settled p ≡ true → p.rendering_active ≡ true → p.dot ≡ 8 * k + 1 →
+  fetch_dots 8 p.dot p c ≡ (let r = column_of p c in (take_column p r.0 (eqb k 31), r.1))
+settled_column k p c hs on hd =
+  let same = settled_is_chip p hs on in
+  (λ i. fetch_dots 8 (hd i) (same i) c)
+  ∙ column_dots k p p c
+  ∙ ap (λ x. let r = column_of x c in (take_column x r.0 (eqb k 31), r.1)) (sym same)
+
+-- ---- The last seven dots of a column ----
+
+abbrev rest-at : ℕ → (ℕ → ℕ) → (ℕ → ℕ) → Ppu → Cart → (Column × Cart)
+rest-at a2 a3 a4 ppu c =
+  let at = bit_or (bit_and (nt_addr ppu.v) 16128) ppu.addr_latch in
+  let name = cart_ppu_read_val c at ppu.ciram in
+  let attr = fetched a2 ppu.ciram (cart_ppu_read_state c (bit_and at 16383)) in
+  let lo = fetched (a3 name) ppu.ciram attr.1 in
+  let hi = fetched (a4 name) ppu.ciram lo.1 in
+  ((name, attr.0, lo.0, hi.0), hi.1)
+
+-- What the chip fetches for the column at `v` when its first dot is over, which has put the low half of
+-- an address into the latch outside, and the cartridge after that.
+abbrev pub column_from_name : Ppu → Cart → (Column × Cart)
+column_from_name ppu c =
+  rest-at (at_addr ppu.v) (λ name. bit_and (tile_addr ppu name) 16383) (tile_addr_high ppu) ppu c
+
+-- What stands in the upper half of a shift register after seven more dots, the lower half being loaded.
+abbrev pub seven_on : ℕ → ℕ
+seven_on x = (x * 128) % 65536 / 256 * 256
+
+-- `ppu` after the last seven dots of a column, whose bytes are `k`.
+abbrev pub end_column : Ppu → Column → Bool → Ppu
+end_column ppu k last =
+  let high = tile_addr_high ppu k.0 in
+  let v1 = column_v last ppu.v in
+  let colors = column_colors k.1 ppu.v v1 in
+  record ppu {
+    v = v1;
+    addr_latch = bit_and high 255;
+    bus_data = k.3;
+    pixel = record ppu.pixel { own = pixel_own_address ppu };
+    bg = record ppu.bg {
+      latch_nt = k.0;
+      latch_at = k.1;
+      latch_lo = k.2;
+      latch_hi = k.3;
+      shift_pat_lo = bit_or (seven_on ppu.bg.shift_pat_lo) k.2;
+      shift_pat_hi = bit_or (seven_on ppu.bg.shift_pat_hi) k.3;
+      shift_at_lo = bit_or (seven_on ppu.bg.shift_at_lo) (cond (not (eqb (bit_and colors 1) 0)) 255 0);
+      shift_at_hi = bit_or (seven_on ppu.bg.shift_at_hi) (cond (not (eqb (bit_and colors 2) 0)) 255 0);
+      addr_high = (high / 256) % 256;
+    };
+  }
+
+-- Those dots of column `k`, and the cartridge after them.
+abbrev pub rest_of_column : ℕ → Ppu → Cart → (Ppu × Cart)
+rest_of_column k ppu c =
+  let r = column_from_name ppu c in
+  (end_column ppu r.0 (eqb k 31), r.1)
+
+rest-raw :
+  (k : ℕ) (p f : Ppu) (c : Cart) →
+  let q = own p f in
+  let r = rest-at (bit_and (at_addr f.v) 16383) (λ name. bit_and (tile_addr q name) 16383)
+    (λ name. bit_and (tile_addr_high q name) 16383) q c in
+  let high = bit_and (tile_addr_high q r.0.0) 16383 in
+  let done = end_column q r.0 (eqb k 31) in
+  fetch_dots 7 (8 * k + 2) q c
+    ≡ (record done {
+         addr_latch = bit_and high 255;
+         bg = record done.bg { addr_high = (high / 256) % 256 };
+       }, r.1)
+unfolding fetch_dots
+rest-raw k p f c =
+  let d1 = 8 * k + 2 in
+  let q = own p f in
+  let go : ℕ → ℕ → (Ppu × Cart) → (Ppu × Cart) = λ n dot r. fetch_dots n dot r.0 r.1 in
+  let at1 = bit_or (bit_and (nt_addr f.v) 16128) f.addr_latch in
+  let at2 = bit_and (at_addr f.v) 16383 in
+  let x2 = owning q (reads keep-name at1 (bit_and at1 16383) q c) in
+  let name = cart_ppu_read_val c at1 p.ciram in
+  let x3 = owning x2.0 (shows at2 x2.0 x2.1) in
+  let x4 = owning x3.0 (reads keep-attr at2 at2 x3.0 x3.1) in
+  let attr = cart_ppu_read_val x3.1 at2 p.ciram in
+  let at3 = bit_and (tile_addr q name) 16383 in
+  let x5 = owning x4.0 (shows at3 x4.0 x4.1) in
+  let x6 = owning x5.0 (reads keep-lo at3 at3 x5.0 x5.1) in
+  let lo = cart_ppu_read_val x5.1 at3 p.ciram in
+  let at4 = bit_and (tile_addr_high q name) 16383 in
+  let x7 = owning x6.0 (shows at4 x6.0 x6.1) in
+  let hi = cart_ppu_read_val x7.1 at4 p.ciram in
+  let d2 = d1 + 1 in
+  let d3 = d2 + 1 in
+  let d4 = d3 + 1 in
+  let d5 = d4 + 1 in
+  let d6 = d5 + 1 in
+  let d7 = d6 + 1 in
+  let s1 : bit_and d1 7 ≡ 2 = place_of d1 2 omega in
+  let s2 : bit_and d2 7 ≡ 3 = place_of d2 3 omega in
+  let s3 : bit_and d3 7 ≡ 4 = place_of d3 4 omega in
+  let s4 : bit_and d4 7 ≡ 5 = place_of d4 5 omega in
+  let s5 : bit_and d5 7 ≡ 6 = place_of d5 6 omega in
+  let s6 : bit_and d6 7 ≡ 7 = place_of d6 7 omega in
+  let s7 : bit_and d7 7 ≡ 0 = place_of d7 0 omega in
+  let last = eqb k 31 in
+  let ends : eqb d7 256 ≡ last =
+    elim_bool last
+      (λ e.
+        let is : k ≡ 31 = (eqb-eq-true_iff k 31).0 e in
+        eqb_yes d7 256 (omega (is)) ∙ sym e)
+      (λ e.
+        let ne : k ≢ 31 = (eqb-eq-false_iff k 31).0 e in
+        eqb_no d7 256 (λ e1. ne (omega (e1))) ∙ sym e) in
+  let v1 = column_v last f.v in
+  let x8 = owning x7.0 (reads (keep-hi v1) at4 at4 x7.0 x7.1) in
+  let colors = column_colors attr f.v v1 in
+  let t2 : fetch_dot q d1 c ≡ x2 = by-step p f d1 c ∙ ap (λ s. fetch-at s q d1 c) s1 in
+  let t3 : fetch_dot x2.0 d2 x2.1 ≡ x3 = by-step p x2.0 d2 x2.1 ∙ ap (λ s. fetch-at s x2.0 d2 x2.1) s2 in
+  let t4 : fetch_dot x3.0 d3 x3.1 ≡ x4 =
+    by-step p x3.0 d3 x3.1
+    ∙ ap (λ s. fetch-at s x3.0 d3 x3.1) s3
+    ∙ ap (owning x3.0) (read-from keep-attr (at_addr f.v) x3.0 x3.1 refl) in
+  let t5 : fetch_dot x4.0 d4 x4.1 ≡ x5 = by-step p x4.0 d4 x4.1 ∙ ap (λ s. fetch-at s x4.0 d4 x4.1) s4 in
+  let t6 : fetch_dot x5.0 d5 x5.1 ≡ x6 =
+    by-step p x5.0 d5 x5.1
+    ∙ ap (λ s. fetch-at s x5.0 d5 x5.1) s5
+    ∙ ap (owning x5.0) (read-from keep-lo (tile_addr q name) x5.0 x5.1 refl) in
+  let t7 : fetch_dot x6.0 d6 x6.1 ≡ x7 = by-step p x6.0 d6 x6.1 ∙ ap (λ s. fetch-at s x6.0 d6 x6.1) s6 in
+  let t8 : fetch_dot x7.0 d7 x7.1 ≡ x8 =
+    by-step p x7.0 d7 x7.1
+    ∙ ap (λ s. fetch-at s x7.0 d7 x7.1) s7
+    ∙ ap (λ v. owning x7.0 (reads-latched (keep-hi v) (tile_addr_high q name) x7.0 x7.1))
+        (stepped p x7.0 d7 ∙ ap (λ b. column_v b f.v) ends)
+    ∙ ap (owning x7.0) (read-from (keep-hi v1) (tile_addr_high q name) x7.0 x7.1 refl) in
+  let e1 = seven-shifts shift-zeros zeros-shift f.bg.shift_pat_lo in
+  let e2 = seven-shifts shift-ones ones-shift f.bg.shift_pat_hi in
+  let e3 = seven-shifts shift-same same-shift f.bg.shift_at_lo in
+  let e4 = seven-shifts shift-same same-shift f.bg.shift_at_hi in
+  ap (go 6 d2) t2
+  ∙ ap (go 5 d3) t3
+  ∙ ap (go 4 d4) t4
+  ∙ ap (go 3 d5) t5
+  ∙ ap (go 2 d6) t6
+  ∙ ap (go 1 d7) t7
+  ∙ t8
+  ∙ (λ i. (record x8.0 { bg = record x8.0.bg {
+        shift_pat_lo = bit_or (e1 i) lo;
+        shift_pat_hi = bit_or (e2 i) hi;
+        shift_at_lo = bit_or (e3 i) (cond (not (eqb (bit_and colors 1) 0)) 255 0);
+        shift_at_hi = bit_or (e4 i) (cond (not (eqb (bit_and colors 2) 0)) 255 0);
+      } }, x8.1))
+
+-- The last seven dots of the background's eight in column `k`, whatever address is on the bus.
+pub rest_dots :
+  (k : ℕ) (p f : Ppu) (c : Cart) →
+  let q = chip p p.dot p f p in
+  fetch_dots 7 (8 * k + 2) q c ≡ rest_of_column k q c
+rest_dots k p f c =
+  let q = own p f in
+  let e2 = fits_bus (at_addr f.v) (at_addr_small f.v) in
+  let e4 : (name : ℕ) → bit_and (tile_addr_high q name) 16383 ≡ tile_addr_high q name =
+    λ name. on_bus_twice ((tile_addr q name + 8) % 65536) in
+  rest-raw k p f c
+  ∙ (λ i.
+      let r = rest-at (e2 i) (λ name. bit_and (tile_addr q name) 16383) (λ name. e4 name i) q c in
+      let done = end_column q r.0 (eqb k 31) in
+      (record done {
+         addr_latch = bit_and (e4 r.0.0 i) 255;
+         bg = record done.bg { addr_high = (e4 r.0.0 i / 256) % 256 };
+       }, r.1))
+
+-- ---- What the shift registers show ----
+
+-- What the pixels see of the background in the `j`th dot of a tile's eight, from the shift registers as
+-- they were before the first.
+-- https://www.nesdev.org/wiki/PPU_rendering
+abbrev pub tile_window : Ppu → ℕ → Window
+tile_window ppu j =
+  let by = 2 ^ (8 - j) in
+  ((ppu.bg.shift_pat_lo / by) % 256, (ppu.bg.shift_pat_hi / by) % 256,
+   (ppu.bg.shift_at_lo / by) % 256, (ppu.bg.shift_at_hi / by) % 256)
+
+abbrev Registers : Type 0
+Registers = ℕ × ℕ × ℕ × ℕ
+
+abbrev registers : Ppu → Registers
+registers ppu = (ppu.bg.shift_pat_lo, ppu.bg.shift_pat_hi, ppu.bg.shift_at_lo, ppu.bg.shift_at_hi)
+
+abbrev registers-by : ℕ → Registers → Registers
+registers-by j s =
+  (shifted-by j shift-zeros s.0, shifted-by j shift-ones s.1, shifted-by j shift-same s.2,
+   shifted-by j shift-same s.3)
+
+abbrev window-from : Registers → Window
+window-from s = ((s.0 / 256) % 256, (s.1 / 256) % 256, (s.2 / 256) % 256, (s.3 / 256) % 256)
+
+-- In the first seven dots of a tile the shift registers only shift.
+only-shifts :
+  (p f : Ppu) (dot : ℕ) (c : Cart) (step : ℕ) → step < 8 → 1 ≤ step →
+  registers (fetch-at step (own p f) dot c).0 ≡ registers-by 1 (registers f)
+only-shifts p f dot c =
+  below_eight (λ step. 1 ≤ step → registers (fetch-at step (own p f) dot c).0 ≡ registers-by 1 (registers f))
+    (λ h. absurd (omega (h)))
+    (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl)
+
+registers-after :
+  (j k step : ℕ) (p f : Ppu) (c : Cart) → 1 ≤ step → step + j ≤ 8 →
+  registers (fetch_dots j (8 * k + step) (own p f) c).0 ≡ registers-by j (registers f)
+unfolding fetch_dots
+registers-after zero _ _ _ _ _ _ _ = refl
+registers-after (suc j) k step p f c h1 h2 =
+  let d = 8 * k + step in
+  let below : step < 8 = omega (h2) in
+  let r = fetch_dot (own p f) d c in
+  let at : bit_and d 7 ≡ step = place_of d step (omega (below)) in
+  let one : registers r.0 ≡ registers-by 1 (registers f) =
+    ap (λ (x : Ppu × Cart). registers x.0) (by-step p f d c ∙ ap (λ s. fetch-at s (own p f) d c) at)
+    ∙ only-shifts p f d c step below h1 in
+  let keeps : r.0 ≡ own p r.0 = ap (λ (x : Ppu × Cart). x.0) (fetched_in_chip p p f p p.dot d c) in
+  let next : d + 1 ≡ 8 * k + (step + 1) = omega in
+  (λ i. registers (fetch_dots j (next i) (keeps i) r.1).0)
+  ∙ registers-after j k (step + 1) p r.0 r.1 omega (omega (h2))
+  ∙ ap (registers-by j) one
+
+-- Until the last dot of column `k`, whose place in the column is 8, the window only moves: this is what
+-- shows `j` dots after the one with the place `step`.
+pub part_windows :
+  (k step j : ℕ) (p f : Ppu) (c : Cart) → 1 ≤ step → step + j ≤ 8 →
+  let q = chip p p.dot p f p in
+  window_of (fetch_dots j (8 * k + step) q c).0 ≡ tile_window q j
+part_windows k step j p f c h1 h2 =
+  let h : j < 8 = omega (h1, h2) in
+  let m1 = moved-window shift-zeros zeros-shift f.bg.shift_pat_lo j h in
+  let m2 = moved-window shift-ones ones-shift f.bg.shift_pat_hi j h in
+  let m3 = moved-window shift-same same-shift f.bg.shift_at_lo j h in
+  let m4 = moved-window shift-same same-shift f.bg.shift_at_hi j h in
+  ap window-from (registers-after j k step p f c h1 h2)
+  ∙ (λ i. (m1 i, m2 i, m3 i, m4 i))
+
+pub column_windows :
+  (k j : ℕ) (p f : Ppu) (c : Cart) → j < 8 →
+  let q = chip p p.dot p f p in
+  window_of (fetch_dots j (8 * k + 1) q c).0 ≡ tile_window q j
+column_windows k j p f c h = part_windows k 1 j p f c omega (omega (h))
+
+-- ---- Many columns ----
+
+pub fetch_dots_add :
+  (m n dot : ℕ) (p : Ppu) (c : Cart) →
+  fetch_dots (m + n) dot p c ≡ (let r = fetch_dots m dot p c in fetch_dots n (dot + m) r.0 r.1)
+unfolding fetch_dots
+fetch_dots_add zero n dot p c =
+  let e1 : zero + n ≡ n = omega in
+  let e2 : dot ≡ dot + zero = omega in
+  λ i. fetch_dots (e1 i) (e2 i) p c
+fetch_dots_add (suc m) n dot p c =
+  let e1 : suc m + n ≡ suc (m + n) = omega in
+  let e2 : dot + 1 + m ≡ dot + suc m = omega in
+  let r = fetch_dot p dot c in
+  let r1 = fetch_dots m (dot + 1) r.0 r.1 in
+  ap (λ x. fetch_dots x dot p c) e1
+  ∙ fetch_dots_add m n (dot + 1) r.0 r.1
+  ∙ ap (λ x. fetch_dots n x r1.0 r1.1) e2
+
+-- `n` columns of the background from column `k` of a line on. The last of the 32 steps `v` down.
+unfoldable pub take_columns : ℕ → ℕ → Ppu → Cart → (Ppu × Cart)
+take_columns zero _ p c = (p, c)
+take_columns (suc n) k p c =
+  let r = column_of p c in
+  take_columns n (k + 1) (take_column p r.0 (eqb k 31)) r.1
+
+pub columns_dots :
+  (n k : ℕ) (p f : Ppu) (c : Cart) →
+  let q = chip p p.dot p f p in
+  fetch_dots (n * 8) (8 * k + 1) q c ≡ take_columns n k q c
+unfolding take_columns fetch_dots
+columns_dots zero k p f c =
+  let e : zero * 8 ≡ zero = omega in
+  ap (λ x. fetch_dots x (8 * k + 1) (own p f) c) e
+columns_dots (suc n) k p f c =
+  let q = own p f in
+  let e1 : suc n * 8 ≡ 8 + n * 8 = omega in
+  let e2 : 8 * k + 1 + 8 ≡ 8 * (k + 1) + 1 = omega in
+  let r = column_of q c in
+  let q1 = take_column q r.0 (eqb k 31) in
+  ap (λ x. fetch_dots x (8 * k + 1) q c) e1
+  ∙ fetch_dots_add 8 (n * 8) (8 * k + 1) q c
+  ∙ ap (λ (x : Ppu × Cart). fetch_dots (n * 8) (8 * k + 1 + 8) x.0 x.1) (column_dots k p f c)
+  ∙ ap (λ x. fetch_dots (n * 8) x q1 r.1) e2
+  ∙ columns_dots n (k + 1) p q1 r.1
+
+columns-in-chip :
+  (n k : ℕ) (p f : Ppu) (c : Cart) →
+  (take_columns n k (own p f) c).0 ≡ own p (take_columns n k (own p f) c).0
+unfolding take_columns
+columns-in-chip zero _ _ _ _ = refl
+columns-in-chip (suc n) k p f c =
+  let r = column_of (own p f) c in
+  columns-in-chip n (k + 1) p (take_column (own p f) r.0 (eqb k 31)) r.1
+
+-- What the pixels see of the background `j` dots into the `n`th column from column `k` on. In a line of
+-- the picture that is dot 8(k+n)+j+1, and what they show then is column 8(k+n)+j of the screen.
+pub columns_windows :
+  (k n j : ℕ) (p f : Ppu) (c : Cart) → j < 8 →
+  let q = chip p p.dot p f p in
+  window_of (fetch_dots (n * 8 + j) (8 * k + 1) q c).0 ≡ tile_window (take_columns n k q c).0 j
+columns_windows k n j p f c hj =
+  let q = own p f in
+  let r = take_columns n k q c in
+  let keeps : r.0 ≡ own p r.0 = columns-in-chip n k p f c in
+  let there : 8 * k + 1 + n * 8 ≡ 8 * (k + n) + 1 = omega in
+  ap (λ (x : Ppu × Cart). window_of x.0) (fetch_dots_add (n * 8) j (8 * k + 1) q c)
+  ∙ ap (λ (x : Ppu × Cart). window_of (fetch_dots j (8 * k + 1 + n * 8) x.0 x.1).0) (columns_dots n k p f c)
+  ∙ (λ i. window_of (fetch_dots j (there i) (keeps i) r.1).0)
+  ∙ column_windows (k + n) j p r.0 r.1 hj
+  ∙ ap (λ x. tile_window x j) (sym keeps)
+
+-- `n` columns from column `k` on, for a settled chip that renders.
+pub settled_columns :
+  (n k : ℕ) (p : Ppu) (c : Cart) → settled p ≡ true → p.rendering_active ≡ true → p.dot ≡ 8 * k + 1 →
+  fetch_dots (n * 8) p.dot p c ≡ take_columns n k p c
+settled_columns n k p c hs on hd =
+  let same = settled_is_chip p hs on in
+  (λ i. fetch_dots (n * 8) (hd i) (same i) c)
+  ∙ columns_dots n k p p c
+  ∙ ap (λ x. take_columns n k x c) (sym same)
+
+-- The rest of column `k` from its second dot on, and then `n` more.
+pub settled_rest :
+  (n k : ℕ) (p : Ppu) (c : Cart) → settled p ≡ true → p.rendering_active ≡ true →
+  let b = rest_of_column k p c in
+  fetch_dots (7 + n * 8) (8 * k + 2) p c ≡ take_columns n (k + 1) b.0 b.1
+settled_rest n k p c hs on =
+  let same = settled_is_chip p hs on in
+  let b = rest_of_column k (own p p) c in
+  let there : 8 * k + 2 + 7 ≡ 8 * (k + 1) + 1 = omega in
+  (λ i. fetch_dots (7 + n * 8) (8 * k + 2) (same i) c)
+  ∙ fetch_dots_add 7 (n * 8) (8 * k + 2) (own p p) c
+  ∙ ap (λ (x : Ppu × Cart). fetch_dots (n * 8) (8 * k + 2 + 7) x.0 x.1) (rest_dots k p p c)
+  ∙ (λ i. fetch_dots (n * 8) (there i) b.0 b.1)
+  ∙ columns_dots n (k + 1) p b.0 b.1
+  ∙ ap (λ x. let b1 = rest_of_column k x c in take_columns n (k + 1) b1.0 b1.1) (sym same)
+
+-- ---- The picture ----
+
+-- Dots of the pixels in which the shift registers show the same.
+pub paint_dots_same :
+  (n dot : ℕ) (w1 w2 : ℕ → Window) (p : Ppu) (vid : Video) → ((j : ℕ) → j < n → w1 j ≡ w2 j) →
+  paint_dots w1 n dot p vid ≡ paint_dots w2 n dot p vid
+unfolding paint_dots
+paint_dots_same zero _ _ _ _ _ _ = refl
+paint_dots_same (suc n) dot w1 w2 p vid h =
+  let first : w1 0 ≡ w2 0 = h 0 omega in
+  let r = paint_dot (w2 0) p dot vid in
+  ap (λ w. let r = paint_dot w p dot vid in paint_dots (λ j. w1 (suc j)) n (dot + 1) r.0 r.1) first
+  ∙ paint_dots_same n (dot + 1) (λ j. w1 (suc j)) (λ j. w2 (suc j)) r.0 r.1 (λ j hj. h (suc j) (omega (hj)))
+
+-- Eight dots of the picture with rendering on, from dot 8k+1 on, but for the decay of the I/O latch.
+pub picture_column :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline < 240 → k < 32 → p.dot ≡ 8 * k + 1 →
+  (eqb p.dot 1 && p.spr.counting_reset_pending) ≡ false →
+  let r = column_of p c in
+  let w = paint_dots (tile_window p) 8 p.dot p vid in
+  iter_dot 8 p c vid
+    ≡ (chip p (p.dot + 8) (judge_dots 8 p.dot p) (take_column p r.0 (eqb k 31)) w.0, r.1, w.1)
+picture_column k p c vid hs on hl hk hd hr =
+  let same = settled_is_chip p hs on in
+  let judged = judge_dots 8 p.dot p in
+  let fetches = settled_column k p c hs on hd in
+  let shows : (j : ℕ) → j < 8 → window_of (fetch_dots j p.dot p c).0 ≡ tile_window p j =
+    λ j hj.
+      (λ i. window_of (fetch_dots j (hd i) (same i) c).0)
+      ∙ column_windows k j p p c hj
+      ∙ ap (λ x. tile_window x j) (sym same) in
+  let paints = paint_dots_same 8 p.dot (λ j. window_of (fetch_dots j p.dot p c).0) (tile_window p) p vid shows in
+  picture_dots 8 p c vid hs on hl (omega (hd)) (omega (hd, hk)) hr
+  ∙ (λ i.
+      let r = fetches i in
+      let w = paints i in
+      (chip p (p.dot + 8) judged r.0 w.0, r.1, w.1))
+
+-- What the pixels see of the background in the `x`th dot of a run of columns from column `k` on: the tile
+-- of that dot is the one that the `x / 8` columns fetched before it leave in the shift registers.
+abbrev pub run_window : ℕ → Ppu → Cart → ℕ → Window
+run_window k p c x = tile_window (take_columns (x / 8) k p c).0 (x % 8)
+
+-- `n` columns of the picture with rendering on, from column `k` on, but for the decay of the I/O latch.
+pub picture_columns :
+  (n k : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline < 240 → k + n ≤ 32 → p.dot ≡ 8 * k + 1 →
+  (eqb p.dot 1 && p.spr.counting_reset_pending) ≡ false →
+  let r = take_columns n k p c in
+  let w = paint_dots (run_window k p c) (n * 8) p.dot p vid in
+  iter_dot (n * 8) p c vid ≡ (chip p (p.dot + n * 8) (judge_dots (n * 8) p.dot p) r.0 w.0, r.1, w.1)
+picture_columns n k p c vid hs on hl hk hd hr =
+  let same = settled_is_chip p hs on in
+  let back = sym same in
+  let judged = judge_dots (n * 8) p.dot p in
+  let fetches = settled_columns n k p c hs on hd in
+  let shows : (x : ℕ) → x < n * 8 → window_of (fetch_dots x p.dot p c).0 ≡ run_window k p c x =
+    λ x _.
+      let split : x ≡ x / 8 * 8 + x % 8 = omega in
+      (λ i. window_of (fetch_dots (split i) (hd i) (same i) c).0)
+      ∙ columns_windows k (x / 8) (x % 8) p p c omega
+      ∙ ap (λ q. run_window k q c x) back in
+  let paints =
+    paint_dots_same (n * 8) p.dot (λ j. window_of (fetch_dots j p.dot p c).0) (run_window k p c) p vid shows in
+  picture_dots (n * 8) p c vid hs on hl (omega (hd)) (omega (hd, hk)) hr
+  ∙ (λ i.
+      let r = fetches i in
+      let w = paints i in
+      (chip p (p.dot + n * 8) judged r.0 w.0, r.1, w.1))
+
+-- What the pixels see of the background in the dot that shows column `x` of a line's 256.
+abbrev pub line_window : Ppu → Cart → ℕ → Window
+line_window p c x = run_window 0 p c x
+
+-- A whole line of the picture with rendering on, from dot 1 to dot 256, but for the decay of the I/O
+-- latch.
+pub picture_line :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.rendering_active ≡ true → p.scanline < 240 → p.dot ≡ 1 →
+  p.spr.counting_reset_pending ≡ false →
+  let r = take_columns 32 0 p c in
+  let w = paint_dots (line_window p c) 256 1 p vid in
+  iter_dot 256 p c vid ≡ (chip p 257 (judge_dots 256 1 p) r.0 w.0, r.1, w.1)
+picture_line p c vid hs on hl hd hr =
+  let r = take_columns 32 0 p c in
+  let quiet : (eqb p.dot 1 && p.spr.counting_reset_pending) ≡ false =
+    (λ i. eqb p.dot 1 && hr i) ∙ and_false (eqb p.dot 1) in
+  picture_columns 32 0 p c vid hs on hl omega hd quiet
+  ∙ (λ i.
+      let w = paint_dots (line_window p c) 256 (hd i) p vid in
+      (chip p (hd i + 256) (judge_dots 256 (hd i) p) r.0 w.0, r.1, w.1))
