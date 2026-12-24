@@ -1,0 +1,772 @@
+-- The VRC7's channels in numbers, as `src/many_opll.rt` has them. https://www.nesdev.org/wiki/VRC7_audio
+--
+-- `Opll.antt` has the chip in bytes of `Cart::vram`. While nobody writes to it a channel is its settings (`Tunes`)
+-- and what each sample changes (`Voice`): here is what a sample makes of those, what many make of them while the
+-- settings stay, and where the slow waves are. `ManyChip.antt` shows that this is what `Opll.antt` says.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_append, iterate_none, iterate_one, iterate_step
+from Rattle.cart.specs.Opll use
+    opll_carrier, opll_drop, opll_fall, opll_feedback, opll_modulator, opll_moves, opll_rise, opll_scaling, opll_span,
+    opll_step, opll_tremolo, vrc7_attack_rate, vrc7_block, vrc7_envelope, vrc7_fall_rate, vrc7_frequency,
+    vrc7_last, vrc7_patch, vrc7_place
+from Rattle.cart.specs.Sound use chip_byte, set_chip_byte, set_vram_word, vram_word
+from Rattle.cart.types use
+    many_opll-Side as Side,
+    many_opll-Tune as Tune,
+    many_opll-Tunes as Tunes,
+    many_opll-Voice as Voice,
+    many_opll-Waves as Waves
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌,
+    ◌≢◌, ◌≤◌, ◌||◌, ◌⊎◌, ◌∷◌
+from native.Bits use bit_and-two-pow-sub-one, bit_and-zero
+from native.List use get_or
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- The slow waves
+-- ============================================================================
+
+abbrev pub waves_of : List ℕ → Waves
+waves_of vram = record { number = vram_word vram 4108; tremolo = chip_byte vram 14; vibrato = chip_byte vram 15 }
+
+-- The next sample's number, and where the waves are in it.
+abbrev pub wave_next : Waves → Waves
+wave_next w =
+    let number = bit_and (w.number + 1) 32767 in
+    record {
+        number = number;
+        tremolo = cond (eqb (number % 64) 0) (cond (leb 209 w.tremolo) 0 (w.tremolo + 1)) w.tremolo;
+        vibrato = cond (eqb (number % 1024) 0) (bit_and (bit_and w.vibrato 7 + 1) 7) w.vibrato;
+    }
+
+pub waves_after : (count : ℕ) → Waves → Waves
+waves_after count w = iterate wave_next count w
+
+pub waves_after_is : (count : ℕ) (w : Waves) → waves_after count w ≡ iterate wave_next count w
+unfolding waves_after
+waves_after_is count w = refl
+
+pub waves_after_none : (w : Waves) → waves_after 0 w ≡ w
+waves_after_none w = waves_after_is 0 w ∙ iterate_none wave_next w
+
+abbrev pub waves_put : List ℕ → Waves → List ℕ
+waves_put vram w = set_chip_byte (set_chip_byte (set_vram_word vram 4108 w.number) 14 w.tremolo) 15 w.vibrato
+
+-- What the channels share, `count` samples on.
+abbrev pub waved : (count : ℕ) → List ℕ → List ℕ
+waved count vram = cond (eqb count 0) vram (waves_put vram (waves_after count (waves_of vram)))
+
+pub waves_total : (a n : ℕ) (w : Waves) → waves_after n (waves_after a w) ≡ waves_after (a + n) w
+waves_total a n w =
+    waves_after_is n (waves_after a w)
+    ∙ ap (iterate wave_next n) (waves_after_is a w)
+    ∙ sym (iterate_append wave_next a n w)
+    ∙ sym (waves_after_is (a + n) w)
+
+pub waves_after_next : (n : ℕ) (w : Waves) → waves_after (suc n) w ≡ wave_next (waves_after n w)
+waves_after_next n w = waves_after_is (suc n) w ∙ iterate_step wave_next n w ∙ ap wave_next (sym (waves_after_is n w))
+
+-- The next sample and `more` after it, if none of those is a multiple of 64.
+abbrev pub wave_on : (more : ℕ) → Waves → Waves
+wave_on more w = record (wave_next w) { number = (wave_next w).number + more }
+
+fifteen_bits : (x : ℕ) → bit_and x 32767 ≡ x % 32768
+fifteen_bits x = bit_and-two-pow-sub-one 15 x
+
+wave_stays : (more : ℕ) (w : Waves) → (wave_next w).number % 64 + suc more < 64 → wave_next (wave_on more w) ≡ wave_on (suc more) w
+wave_stays more w early =
+    let first : ℕ = (wave_next w).number in
+    let below : first < 32768 = omega only (fifteen_bits (w.number + 1)) in
+    let next : bit_and (first + more + 1) 32767 ≡ first + suc more =
+        fifteen_bits (first + more + 1) ∙ omega only (below, early) in
+    let slow : eqb (bit_and (first + more + 1) 32767 % 64) 0 ≡ false =
+        let some : (first + suc more) % 64 ≢ 0 = λ none. omega only (none, early) in
+        ap (λ (x : ℕ). eqb (x % 64) 0) next ∙ grind only (some) in
+    let slower : eqb (bit_and (first + more + 1) 32767 % 1024) 0 ≡ false =
+        let some : (first + suc more) % 1024 ≢ 0 = λ none. omega only (none, early) in
+        ap (λ (x : ℕ). eqb (x % 1024) 0) next ∙ grind only (some) in
+    let on : Waves = wave_on more w in
+    λ i. record {
+        number = next i;
+        tremolo = if_false (cond (leb 209 on.tremolo) 0 (on.tremolo + 1)) on.tremolo slow i;
+        vibrato = if_false (bit_and (bit_and on.vibrato 7 + 1) 7) on.vibrato slower i;
+    }
+
+pub wave_stretch : (more : ℕ) (w : Waves) → (wave_next w).number % 64 + more < 64
+    → iterate wave_next (suc more) w ≡ wave_on more w
+wave_stretch zero w early =
+    let same : (wave_next w).number ≡ (wave_next w).number + 0 = omega in
+    iterate_one wave_next w ∙ ap (λ (x : ℕ). record (wave_next w) { number = x }) same
+wave_stretch (suc more) w early =
+    iterate_step wave_next (suc more) w
+    ∙ ap wave_next (wave_stretch more w (omega only (early)))
+    ∙ wave_stays more w early
+
+-- A loop that goes on by stretches.
+pub waves_after_stretch : (left some : ℕ) (w : Waves) → 0 < some → some ≤ left
+    → some ≤ 64 - (wave_next w).number % 64
+    → waves_after (left - some) (wave_on (some - 1) w) ≡ waves_after left w
+waves_after_stretch left some w one within early =
+    let more : ℕ = some - 1 in
+    let count : suc more ≡ some = omega only (one) in
+    let whole : suc more + (left - some) ≡ left = omega only (one, within) in
+    waves_after_is (left - some) (wave_on more w)
+    ∙ ap (iterate wave_next (left - some)) (sym (wave_stretch more w (omega only (one, early))))
+    ∙ sym (iterate_append wave_next (suc more) (left - some) w)
+    ∙ ap (λ (k : ℕ). iterate wave_next k w) whole
+    ∙ sym (waves_after_is left w)
+
+-- ============================================================================
+-- A channel's settings
+-- ============================================================================
+
+-- The bits that are clear in the samples that may have an envelope fall at `rate`.
+abbrev pub opll_rest : (rate : ℕ) → ℕ
+opll_rest rate =
+    let speed = rate / 4 in
+    cond (eqb speed 0) 4294967295 (cond (ltb 12 speed) 0 (opll_span speed - 1))
+
+abbrev pub opll_rests : (falls : List ℕ) → List ℕ
+opll_rests falls =
+    opll_rest (get_or falls 0 0) ∷ opll_rest (get_or falls 1 0) ∷ opll_rest (get_or falls 2 0)
+        ∷ opll_rest (get_or falls 3 0) ∷ []
+
+-- `opll_drop` at a rate of four times `speed` and `more`, and `opll_rest` there.
+abbrev drop_by : (speed more number : ℕ) → ℕ
+drop_by speed more number =
+    let fours = number / 4 % 4 * 2 in
+    let span = opll_span speed in
+    cond (eqb speed 0) 0
+    (cond (eqb speed 15) 2
+    (cond (eqb speed 14) (1 + opll_moves more fours)
+    (cond (eqb speed 13) (opll_moves more (fours + number % 2))
+    (cond (eqb (number % span) 0) (opll_moves more (number / span % 8)) 0))))
+
+abbrev rest_by : (speed : ℕ) → ℕ
+rest_by speed = cond (eqb speed 0) 4294967295 (cond (ltb 12 speed) 0 (opll_span speed - 1))
+
+at_span : (k number moves : ℕ) → eqb (bit_and number (2 ^ k - 1)) 0 ≡ false
+    → cond (eqb (number % 2 ^ k) 0) moves 0 ≡ 0
+at_span k number moves some =
+    if_false moves 0 (ap (λ (r : ℕ). eqb r 0) (sym (bit_and-two-pow-sub-one k number)) ∙ some)
+
+by_speed : (speed more number : ℕ) → eqb (bit_and number (rest_by speed)) 0 ≡ false → drop_by speed more number ≡ 0
+by_speed zero more number some = refl
+by_speed (suc zero) more number some =
+    at_span 12 number (opll_moves more (number / 4096 % 8)) some
+by_speed (suc (suc zero)) more number some =
+    at_span 11 number (opll_moves more (number / 2048 % 8)) some
+by_speed (suc (suc (suc zero))) more number some =
+    at_span 10 number (opll_moves more (number / 1024 % 8)) some
+by_speed (suc (suc (suc (suc zero)))) more number some =
+    at_span 9 number (opll_moves more (number / 512 % 8)) some
+by_speed (suc (suc (suc (suc (suc zero))))) more number some =
+    at_span 8 number (opll_moves more (number / 256 % 8)) some
+by_speed (suc (suc (suc (suc (suc (suc zero)))))) more number some =
+    at_span 7 number (opll_moves more (number / 128 % 8)) some
+by_speed (suc (suc (suc (suc (suc (suc (suc zero))))))) more number some =
+    at_span 6 number (opll_moves more (number / 64 % 8)) some
+by_speed (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) more number some =
+    at_span 5 number (opll_moves more (number / 32 % 8)) some
+by_speed (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) more number some =
+    at_span 4 number (opll_moves more (number / 16 % 8)) some
+by_speed (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) more number some =
+    at_span 3 number (opll_moves more (number / 8 % 8)) some
+by_speed (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) more number some =
+    at_span 2 number (opll_moves more (number / 4 % 8)) some
+by_speed (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) more number some =
+    at_span 1 number (opll_moves more (number / 2 % 8)) some
+by_speed (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc over))))))))))))) more number some =
+    let speed : ℕ = suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc over)))))))))))) in
+    let far : 12 < speed = omega in
+    let fast : ltb 12 speed ≡ true = grind only (far) in
+    let later : eqb speed 0 ≡ false = grind only (far) in
+    let none : rest_by speed ≡ 0 =
+        if_false 4294967295 (cond (ltb 12 speed) 0 (opll_span speed - 1)) later ∙ if_true 0 (opll_span speed - 1) fast in
+    let all : bit_and number (rest_by speed) ≡ 0 = ap (bit_and number) none ∙ bit_and-zero number in
+    absurd (grind only (all, some))
+
+-- In all other samples an envelope that falls at `rate` stays.
+pub rest_drop : (rate number : ℕ) → eqb (bit_and number (opll_rest rate)) 0 ≡ false → opll_drop rate number ≡ 0
+rest_drop rate number some = by_speed (rate / 4) (rate % 4) number some
+
+-- So the code can tell by `rests`, without `opll_fall`.
+pub fall_rests : (falls rests : List ℕ) (number envelope part : ℕ) → part < 4 → envelope < 128
+    → rests ≡ opll_rests falls → bit_and number (get_or rests part 0) ≢ 0
+    → opll_fall envelope (get_or falls part 0) number ≡ envelope
+fall_rests falls rests number envelope part small low is some =
+    let rate : ℕ = get_or falls part 0 in
+    let rest : get_or rests part 0 ≡ opll_rest rate = ap (λ (l : List ℕ). get_or l part 0) is ∙ at part small in
+    let stays : eqb (bit_and number (get_or rests part 0)) 0 ≡ false = grind only (some) in
+    let none : opll_drop rate number ≡ 0 =
+        rest_drop rate number (ap (λ (x : ℕ). eqb (bit_and number x) 0) (sym rest) ∙ stays) in
+    let under : ltb 127 (envelope + 0) ≡ false = grind only (low) in
+    let same : envelope + 0 ≡ envelope = omega in
+    ap (λ (d : ℕ). cond (ltb 127 (envelope + d)) 127 (envelope + d)) none
+    ∙ if_false 127 (envelope + 0) under
+    ∙ same
+  where
+    at : (p : ℕ) → p < 4 → get_or (opll_rests falls) p 0 ≡ opll_rest (get_or falls p 0)
+    at zero small = refl
+    at (suc zero) small = refl
+    at (suc (suc zero)) small = refl
+    at (suc (suc (suc zero))) small = refl
+    at (suc (suc (suc (suc p)))) small = absurd (omega only (small))
+
+abbrev pub tune_step : List ℕ → (channel side vibrato : ℕ) → ℕ
+tune_step vram channel side vibrato =
+    let flags = vrc7_patch vram channel side in
+    opll_step (vrc7_frequency vram channel) (vrc7_block vram channel) flags
+        (cond (not (eqb (bit_and flags 64) 0)) (bit_and vibrato 7) 0)
+
+abbrev pub tune_level : List ℕ → (channel side tremolo : ℕ) → ℕ
+tune_level vram channel side tremolo =
+    let level = vrc7_patch vram channel (2 + side) in
+    let own = cond (eqb side 0) (2 * bit_and level 63) (8 * bit_and (chip_byte vram (28 + channel)) 15) in
+    let scaling = opll_scaling (level / 64) (vrc7_frequency vram channel) (vrc7_block vram channel) in
+    let shakes = not (eqb (bit_and (vrc7_patch vram channel side) 128) 0) in
+    own + scaling + cond shakes (opll_tremolo tremolo) 0
+
+abbrev pub tune_falls : List ℕ → (channel side : ℕ) → List ℕ
+tune_falls vram channel side =
+    vrc7_fall_rate vram channel side 0 ∷ vrc7_fall_rate vram channel side 1 ∷ vrc7_fall_rate vram channel side 2
+        ∷ vrc7_fall_rate vram channel side 3 ∷ []
+
+abbrev pub tune_of : List ℕ → (channel side : ℕ) → Waves → Tune
+tune_of vram channel side w = record {
+    step = tune_step vram channel side w.vibrato;
+    rise = vrc7_attack_rate vram channel side;
+    falls = tune_falls vram channel side;
+    rests = opll_rests (tune_falls vram channel side);
+    sustain = vrc7_patch vram channel (6 + side) / 16;
+    level = tune_level vram channel side w.tremolo;
+    released = eqb side 1 && eqb (bit_and (chip_byte vram (22 + channel)) 16) 0;
+    half = not (eqb (bit_and (vrc7_patch vram channel 3) (cond (eqb side 0) 8 16)) 0);
+}
+
+abbrev pub tunes_of : List ℕ → (channel : ℕ) → Waves → Tunes
+tunes_of vram channel w = record {
+    a = tune_of vram channel 0 w;
+    b = tune_of vram channel 1 w;
+    feedback = bit_and (vrc7_patch vram channel 3) 7;
+}
+
+-- ============================================================================
+-- What the samples change
+-- ============================================================================
+
+abbrev pub side_of : List ℕ → (channel side : ℕ) → Side
+side_of vram channel side =
+    let at = vrc7_place channel side in
+    record {
+        phase = bit_and (chip_byte vram (at + 2)) 7 * 65536 + vram_word vram (4096 + at);
+        envelope = vrc7_envelope vram channel side;
+        part = bit_and (chip_byte vram (at + 4)) 3;
+    }
+
+abbrev pub voice_of : List ℕ → (channel : ℕ) → Voice
+voice_of vram channel = record {
+    a = side_of vram channel 0;
+    b = side_of vram channel 1;
+    last = vrc7_last vram channel 0;
+    before = vrc7_last vram channel 1;
+}
+
+abbrev pub side_put : List ℕ → (channel side : ℕ) → Side → List ℕ
+side_put vram channel side s =
+    let at = vrc7_place channel side in
+    let turned = set_chip_byte (set_vram_word vram (4096 + at) (bit_and s.phase 65535)) (at + 2) (s.phase / 65536 % 256) in
+    set_chip_byte (set_chip_byte turned (at + 3) ((127 - s.envelope) % 256)) (at + 4) s.part
+
+abbrev pub voice_put : List ℕ → (channel : ℕ) → Voice → (output : ℕ) → List ℕ
+voice_put vram channel v output =
+    let at = 4096 + 106 + channel * 4 in
+    let sides = side_put (side_put vram channel 0 v.a) channel 1 v.b in
+    let lasts = set_vram_word (set_vram_word sides at ((v.last + 2048) % 4096)) (at + 2) ((v.before + 2048) % 4096) in
+    set_vram_word lasts (4096 + 34 + channel * 2) ((output + 256) % 512)
+
+-- ============================================================================
+-- A sample
+-- ============================================================================
+
+abbrev pub side_part : Tune → Side → ℕ
+side_part t s =
+    cond (eqb s.part 1 && eqb s.envelope 0) 2 (cond (eqb s.part 2 && eqb (s.envelope / 8) t.sustain) 3 s.part)
+
+abbrev pub side_next : Tune → (number : ℕ) → Side → Side
+side_next t number s =
+    let part = side_part t s in
+    record {
+        phase = bit_and (s.phase + t.step) 524287;
+        envelope = cond (eqb part 1 && not t.released)
+            (opll_rise s.envelope t.rise number)
+            (opll_fall s.envelope (get_or t.falls part 0) number);
+        part = part;
+    }
+
+abbrev pub side_begun : Tune → Side → Side
+side_begun t s = record {
+    phase = 0;
+    envelope = cond (leb 60 t.rise) 0 s.envelope;
+    part = cond (leb 60 t.rise) 2 1;
+}
+
+abbrev pub side_attenuation : Tune → Side → ℕ
+side_attenuation t s = let sum = t.level + s.envelope in cond (ltb 127 sum) 127 sum
+
+-- The modulator's output, and the one before it.
+abbrev pub voice_heard : Tunes → Voice → Voice
+voice_heard t v = record v {
+    last = opll_modulator (v.a.phase / 512 + opll_feedback t.feedback v.last v.before) t.a.half
+        (side_attenuation t.a v.a) (leb 124 v.a.envelope);
+    before = v.last;
+}
+
+-- Whether a new note begins.
+abbrev pub voice_begins : Tunes → Side → Bool
+voice_begins t b = not t.b.released && eqb b.part 0 && leb 124 b.envelope
+
+abbrev pub voice_carried : Tunes → (number : ℕ) → Voice → Voice
+voice_carried t number v =
+    let begins = voice_begins t v.b in
+    record v {
+        a = cond begins (side_begun t.a v.a) v.a;
+        b = side_next t.b number (cond begins (side_begun t.b v.b) v.b);
+    }
+
+abbrev pub voice_output : Tunes → Voice → ℕ
+voice_output t v =
+    opll_carrier (v.b.phase / 512 + 2 * v.last) t.b.half (side_attenuation t.b v.b) (leb 124 v.b.envelope)
+
+abbrev pub voice_next : Tunes → (number : ℕ) → Voice → Voice
+voice_next t number v = voice_carried t number (voice_heard t (record v { a = side_next t.a number v.a }))
+
+-- The same but for a modulator's output that nothing will hear.
+abbrev pub voice_quick : Tunes → (number : ℕ) → Voice → Voice
+voice_quick t number v =
+    let moved : Voice = record v { a = side_next t.a number v.a } in
+    let none = eqb t.feedback 0 in
+    voice_carried t number (record moved {
+        last = cond none v.last (voice_heard t moved).last;
+        before = cond none v.before v.last;
+    })
+
+-- ============================================================================
+-- Many samples while the settings stay
+-- ============================================================================
+
+pub voice_run : Tunes → (first count : ℕ) → Voice → Voice
+voice_run t first zero v = v
+voice_run t first (suc n) v = voice_next t (first + n) (voice_run t first n v)
+
+pub voice_run_none : (t : Tunes) (first : ℕ) (v : Voice) → voice_run t first 0 v ≡ v
+unfolding voice_run
+voice_run_none t first v = refl
+
+pub voice_run_next : (t : Tunes) (first n : ℕ) (v : Voice)
+    → voice_run t first (suc n) v ≡ voice_next t (first + n) (voice_run t first n v)
+unfolding voice_run
+voice_run_next t first n v = refl
+
+pub voice_run_append : (t : Tunes) (first n m : ℕ) (v : Voice)
+    → voice_run t first (n + m) v ≡ voice_run t (first + n) m (voice_run t first n v)
+voice_run_append t first n zero v =
+    let none : n + zero ≡ n = omega in
+    ap (λ (k : ℕ). voice_run t first k v) none ∙ sym (voice_run_none t (first + n) (voice_run t first n v))
+voice_run_append t first n (suc m) v =
+    let more : n + suc m ≡ suc (n + m) = omega in
+    let place : first + (n + m) ≡ first + n + m = omega in
+    ap (λ (k : ℕ). voice_run t first k v) more
+    ∙ voice_run_next t first (n + m) v
+    ∙ ap₂ (voice_next t) place (voice_run_append t first n m v)
+    ∙ sym (voice_run_next t (first + n) m (voice_run t first n v))
+
+-- ---- Operators at rest ----
+
+abbrev pub side_still : Tune → Side → Bool
+side_still t s =
+    eqb s.envelope 127 && (not (eqb s.part 1) || t.released) && (not (eqb s.part 2) || not (eqb t.sustain 15))
+
+abbrev pub voice_still : Tunes → Voice → Bool
+voice_still t v = side_still t.a v.a && side_still t.b v.b && (t.b.released || not (eqb v.b.part 0))
+
+abbrev pub side_turned : Tune → (count : ℕ) → Side → Side
+side_turned t count s = record s { phase = bit_and (s.phase + count * t.step) 524287 }
+
+silent_fall : (e rate counter : ℕ) → e ≡ 127 → opll_fall e rate counter ≡ 127
+silent_fall e rate counter is =
+    ap (λ (x : ℕ). opll_fall x rate counter) is ∙ capped (opll_drop rate counter)
+  where
+    capped : (d : ℕ) → cond (ltb 127 (127 + d)) 127 (127 + d) ≡ 127
+    capped zero = refl
+    capped (suc d) =
+        let past : 127 < 127 + suc d = omega in
+        let over : ltb 127 (127 + suc d) ≡ true = grind only (past) in
+        if_true 127 (127 + suc d) over
+
+-- The part of an operator at rest, whatever its settings.
+part_rests : (envelope part sustain : ℕ) (released : Bool)
+    → (eqb envelope 127 && (not (eqb part 1) || released) && (not (eqb part 2) || not (eqb sustain 15))) ≡ true
+    → (envelope ≡ 127)
+        × (cond (eqb part 1 && eqb envelope 0) 2 (cond (eqb part 2 && eqb (envelope / 8) sustain) 3 part) ≡ part)
+        × ((eqb part 1 && not released) ≡ false)
+part_rests envelope part sustain released rests =
+    let full : envelope ≡ 127 = grind_qf only (rests) in
+    let eighths : envelope / 8 ≡ 15 = omega only (full) in
+    ( full
+    , grind_qf only (rests, full, eighths)
+    , grind_qf only (rests)
+    )
+
+fall_or_rise : (up : Bool) (rise fall : ℕ) → up ≡ false → fall ≡ 127 → cond up rise fall ≡ 127
+fall_or_rise up rise fall down is = if_false rise fall down ∙ is
+
+side_rests : (t : Tune) (number : ℕ) (s : Side) → side_still t s ≡ true
+    → side_next t number s ≡ record s { phase = bit_and (s.phase + t.step) 524287 }
+side_rests t number s rests =
+    let known : (s.envelope ≡ 127) × (side_part t s ≡ s.part) × ((eqb s.part 1 && not t.released) ≡ false) =
+        part_rests s.envelope s.part t.sustain t.released rests in
+    let part : ℕ = side_part t s in
+    let down : (eqb part 1 && not t.released) ≡ false =
+        ap (λ (p : ℕ). eqb p 1 && not t.released) known.1 ∙ known.2 in
+    let envelope : (side_next t number s).envelope ≡ s.envelope =
+        fall_or_rise (eqb part 1 && not t.released) (opll_rise s.envelope t.rise number)
+            (opll_fall s.envelope (get_or t.falls part 0) number) down
+            (silent_fall s.envelope (get_or t.falls part 0) number known.0)
+        ∙ sym known.0 in
+    λ i. record { phase = bit_and (s.phase + t.step) 524287; envelope = envelope i; part = known.1 i }
+
+all_true : (a b c : Bool) → (a && b && c) ≡ true → (a ≡ true) × (b ≡ true) × (c ≡ true)
+all_true a b c all = (grind_qf only (all), grind_qf only (all), grind_qf only (all))
+
+-- A sample of a channel at rest: its phases go on, and its modulator puts out nothing.
+abbrev voice_rested : Tunes → Voice → Voice
+voice_rested t v = record {
+    a = record v.a { phase = bit_and (v.a.phase + t.a.step) 524287 };
+    b = record v.b { phase = bit_and (v.b.phase + t.b.step) 524287 };
+    last = 2048;
+    before = v.last;
+}
+
+voice_rests : (t : Tunes) (number : ℕ) (v : Voice) → voice_still t v ≡ true → voice_next t number v ≡ voice_rested t v
+voice_rests t number v rests =
+    let parts : (side_still t.a v.a ≡ true) × (side_still t.b v.b ≡ true) × ((t.b.released || not (eqb v.b.part 0)) ≡ true) =
+        all_true (side_still t.a v.a) (side_still t.b v.b) (t.b.released || not (eqb v.b.part 0)) rests in
+    let first : side_next t.a number v.a ≡ (voice_rested t v).a = side_rests t.a number v.a parts.0 in
+    let second : side_next t.b number v.b ≡ (voice_rested t v).b = side_rests t.b number v.b parts.1 in
+    let full : v.a.envelope ≡ 127 = (part_rests v.a.envelope v.a.part t.a.sustain t.a.released parts.0).0 in
+    let quiet : leb 124 v.a.envelope ≡ true = ap (leb 124) full in
+    let stays : voice_begins t v.b ≡ false = no_note t.b.released (eqb v.b.part 0) (leb 124 v.b.envelope) parts.2 in
+    ap (λ (a : Side). voice_carried t number (voice_heard t (record v { a = a }))) first
+    ∙ (λ i. record {
+        a = cond (stays i) (side_begun t.a (voice_rested t v).a) (voice_rested t v).a;
+        b = side_next t.b number (cond (stays i) (side_begun t.b v.b) v.b);
+        last = opll_modulator ((voice_rested t v).a.phase / 512 + opll_feedback t.feedback v.last v.before) t.a.half
+            (side_attenuation t.a (voice_rested t v).a) (quiet i);
+        before = v.last;
+    })
+    ∙ (λ i. record { a = (voice_rested t v).a; b = second i; last = 2048; before = v.last })
+  where
+    no_note : (released none loud : Bool) → (released || not none) ≡ true → (not released && none && loud) ≡ false
+    no_note released none loud rests = grind_qf only (rests)
+
+nineteen_bits : (x : ℕ) → bit_and x 524287 ≡ x % 524288
+nineteen_bits x = bit_and-two-pow-sub-one 19 x
+
+phase_on : (phase step n : ℕ)
+    → bit_and (bit_and (phase + n * step) 524287 + step) 524287 ≡ bit_and (phase + suc n * step) 524287
+phase_on phase step n =
+    let more : suc n * step ≡ n * step + step = omega in
+    let y : ℕ = n * step in
+    nineteen_bits (bit_and (phase + y) 524287 + step)
+    ∙ ap (λ (x : ℕ). (x + step) % 524288) (nineteen_bits (phase + y))
+    ∙ added (phase + y) step
+    ∙ ap (λ (x : ℕ). x % 524288) (added_later ∙ ap (λ (x : ℕ). phase + x) (sym more))
+    ∙ sym (nineteen_bits (phase + suc n * step))
+  where
+    added : (x s : ℕ) → (x % 524288 + s) % 524288 ≡ (x + s) % 524288
+    added x s = omega
+    added_later : phase + n * step + step ≡ phase + (n * step + step)
+    added_later = omega
+
+-- So many of them.
+abbrev pub voice_turned : Tunes → (count before : ℕ) → Voice → Voice
+voice_turned t count before v = record {
+    a = side_turned t.a count v.a;
+    b = side_turned t.b count v.b;
+    last = 2048;
+    before = before;
+}
+
+abbrev before_last : (n last : ℕ) → ℕ
+before_last n last = cond (eqb n 0) last 2048
+
+not_first : (n : ℕ) → eqb (suc n) 0 ≡ false
+not_first n =
+    let some : 0 < suc n = omega in
+    grind only (some)
+
+turned_run : (t : Tunes) (first n : ℕ) (v : Voice) → voice_still t v ≡ true
+    → voice_run t first (suc n) v ≡ voice_turned t (suc n) (before_last n v.last) v
+turned_run t first zero v rests =
+    let one : (step : ℕ) → step ≡ 1 * step = λ step. omega in
+    voice_run_next t first zero v
+    ∙ ap (voice_next t (first + zero)) (voice_run_none t first v)
+    ∙ voice_rests t (first + zero) v rests
+    ∙ (λ i. record {
+        a = record v.a { phase = bit_and (v.a.phase + one t.a.step i) 524287 };
+        b = record v.b { phase = bit_and (v.b.phase + one t.b.step i) 524287 };
+        last = 2048;
+        before = v.last;
+    })
+turned_run t first (suc n) v rests =
+    let later : eqb (suc n) 0 ≡ false = not_first n in
+    voice_run_next t first (suc n) v
+    ∙ ap (voice_next t (first + suc n)) (turned_run t first n v rests)
+    ∙ voice_rests t (first + suc n) (voice_turned t (suc n) (before_last n v.last) v) rests
+    ∙ (λ i. record {
+        a = record v.a { phase = phase_on v.a.phase t.a.step (suc n) i };
+        b = record v.b { phase = phase_on v.b.phase t.b.step (suc n) i };
+        last = 2048;
+        before = sym (if_false v.last 2048 later) i;
+    })
+
+-- Two or more leave nothing of what the modulator put out before.
+pub voice_run_still : (t : Tunes) (first count : ℕ) (v : Voice) → voice_still t v ≡ true → 2 ≤ count
+    → voice_run t first count v ≡ voice_turned t count 2048 v
+voice_run_still t first zero v rests some = absurd (omega only (some))
+voice_run_still t first (suc zero) v rests some = absurd (omega only (some))
+voice_run_still t first (suc (suc n)) v rests some =
+    turned_run t first (suc n) v rests
+    ∙ ap (λ (b : ℕ). voice_turned t (suc (suc n)) b v) (if_false v.last 2048 (not_first n))
+
+-- ---- Outputs that nothing hears ----
+
+-- The operators are the same, and so is the rest or nothing hears it.
+abbrev pub Near : Tunes → Voice → Voice → Type 0
+Near t v s = (v.a ≡ s.a) × (v.b ≡ s.b) × ((v ≡ s) ⊎ (t.feedback ≡ 0))
+
+pub near_same : (t : Tunes) (v s : Voice) → v ≡ s → Near t v s
+near_same t v s same = (ap (λ (x : Voice). x.a) same, ap (λ (x : Voice). x.b) same, inl same)
+
+-- What a sample makes of the operators.
+abbrev next_a : Tunes → (number : ℕ) → (a b : Side) → Side
+next_a t number a b = cond (voice_begins t b) (side_begun t.a (side_next t.a number a)) (side_next t.a number a)
+
+abbrev next_b : Tunes → (number : ℕ) → (b : Side) → Side
+next_b t number b = side_next t.b number (cond (voice_begins t b) (side_begun t.b b) b)
+
+pub near_quick : (t : Tunes) (number : ℕ) (v s : Voice) → Near t v s → Near t (voice_quick t number v) (voice_next t number s)
+near_quick t number v s near =
+    ( ap₂ (next_a t number) near.0 near.1
+    , ap (next_b t number) near.1
+    , elim (either (eqb t.feedback 0)) [
+        inl free ↦
+            let none : t.feedback ≡ 0 = grind only (free) in
+            inr none
+        | inr back ↦ elim near.2 [
+            inl same ↦
+                let last : ℕ = (voice_next t number v).last in
+                inl ((λ i. record (voice_next t number v) {
+                        last = if_false v.last last back i;
+                        before = if_false v.before v.last back i;
+                    })
+                    ∙ ap (voice_next t number) same)
+            | inr none ↦
+                let some : t.feedback ≢ 0 = grind only (back) in
+                absurd (some none)
+        ]
+    ])
+
+no_feedback : (level last before : ℕ) → level ≡ 0 → opll_feedback level last before ≡ 0
+no_feedback level last before none = ap (λ (x : ℕ). opll_feedback x last before) none
+
+pub near_two : (t : Tunes) (number after : ℕ) (v s : Voice) → Near t v s
+    → voice_next t after (voice_next t number v) ≡ voice_next t after (voice_next t number s)
+near_two t number after v s near =
+    elim near.2 [
+        inl same ↦ ap (λ (x : Voice). voice_next t after (voice_next t number x)) same
+        | inr none ↦
+            let first : (voice_next t number v).last ≡ (voice_next t number s).last =
+                λ i. opll_modulator
+                    ((side_next t.a number (near.0 i)).phase / 512
+                        + (no_feedback t.feedback v.last v.before none ∙ sym (no_feedback t.feedback s.last s.before none)) i)
+                    t.a.half (side_attenuation t.a (side_next t.a number (near.0 i)))
+                    (leb 124 (side_next t.a number (near.0 i)).envelope) in
+            let a : (voice_next t number v).a ≡ (voice_next t number s).a = ap₂ (next_a t number) near.0 near.1 in
+            let b : (voice_next t number v).b ≡ (voice_next t number s).b = ap (next_b t number) near.1 in
+            λ i. record {
+                a = next_a t after (a i) (b i);
+                b = next_b t after (b i);
+                last = opll_modulator
+                    ((side_next t.a after (a i)).phase / 512
+                        + (no_feedback t.feedback (voice_next t number v).last (voice_next t number v).before none
+                            ∙ sym (no_feedback t.feedback (voice_next t number s).last (voice_next t number s).before none)) i)
+                    t.a.half (side_attenuation t.a (side_next t.a after (a i)))
+                    (leb 124 (side_next t.a after (a i)).envelope);
+                before = first i;
+            }
+    ]
+
+-- ---- How a loop over `count` samples ends ----
+
+-- The rest at once, from a channel at rest.
+pub run_rests : (t : Tunes) (first n count : ℕ) (v s : Voice) → Near t v (voice_run t first n s)
+    → voice_still t v ≡ true → n + 2 ≤ count
+    → voice_turned t (count - n) 2048 v ≡ voice_run t first count s
+run_rests t first n count v s near rests more =
+    let u : Voice = voice_run t first n s in
+    let whole : n + (count - n) ≡ count = omega only (more) in
+    let there : voice_still t u ≡ true =
+        sym (ap₂ (λ (a b : Side). side_still t.a a && side_still t.b b && (t.b.released || not (eqb b.part 0)))
+            near.0 near.1)
+        ∙ rests in
+    ap₂ (λ (a b : Side). record {
+            a = side_turned t.a (count - n) a;
+            b = side_turned t.b (count - n) b;
+            last = 2048;
+            before = 2048;
+        }) near.0 near.1
+    ∙ sym (voice_run_still t (first + n) (count - n) u there (omega only (more)))
+    ∙ sym (voice_run_append t first n (count - n) s)
+    ∙ ap (λ (k : ℕ). voice_run t first k s) whole
+
+-- The last two.
+pub run_two : (t : Tunes) (first n count : ℕ) (v s : Voice) → Near t v (voice_run t first n s) → n + 2 ≡ count
+    → voice_next t (first + (n + 1)) (voice_next t (first + n) v) ≡ voice_run t first count s
+run_two t first n count v s near whole =
+    let one : n + 1 ≡ suc n = omega in
+    let two : suc (suc n) ≡ count = omega only (whole) in
+    near_two t (first + n) (first + (n + 1)) v (voice_run t first n s) near
+    ∙ ap (λ (k : ℕ). voice_next t (first + k) (voice_next t (first + n) (voice_run t first n s))) one
+    ∙ ap (voice_next t (first + suc n)) (sym (voice_run_next t first n s))
+    ∙ sym (voice_run_next t first (suc n) s)
+    ∙ ap (λ (k : ℕ). voice_run t first k s) two
+
+-- One alone.
+pub run_one : (t : Tunes) (first n count : ℕ) (v s : Voice) → n ≡ 0 → v ≡ s → count ≡ 1
+    → voice_next t (first + n) v ≡ voice_run t first count s
+run_one t first n count v s none same one =
+    ap₂ (λ (k : ℕ) (x : Voice). voice_next t (first + k) x) none same
+    ∙ ap (voice_next t (first + 0)) (sym (voice_run_none t first s))
+    ∙ sym (voice_run_next t first 0 s)
+    ∙ ap (λ (k : ℕ). voice_run t first k s) (sym one)
+
+-- ============================================================================
+-- Samples of a channel in a list, while the settings there stay
+-- ============================================================================
+
+-- `n` samples after the first `from`, which are counted from where the slow waves are at `w`.
+pub voice_from : List ℕ → (channel : ℕ) → Waves → (from n : ℕ) → Voice → Voice
+voice_from vram channel w from zero v = v
+voice_from vram channel w from (suc n) v =
+    let now = waves_after (from + suc n) w in
+    voice_next (tunes_of vram channel now) now.number (voice_from vram channel w from n v)
+
+pub voice_from_none : (vram : List ℕ) (channel : ℕ) (w : Waves) (from : ℕ) (v : Voice)
+    → voice_from vram channel w from 0 v ≡ v
+unfolding voice_from
+voice_from_none vram channel w from v = refl
+
+pub voice_from_next : (vram : List ℕ) (channel : ℕ) (w : Waves) (from n : ℕ) (v : Voice)
+    → voice_from vram channel w from (suc n) v
+        ≡ voice_next (tunes_of vram channel (waves_after (from + suc n) w)) (waves_after (from + suc n) w).number
+            (voice_from vram channel w from n v)
+unfolding voice_from
+voice_from_next vram channel w from n v = refl
+
+pub voice_from_append : (vram : List ℕ) (channel : ℕ) (w : Waves) (from n m : ℕ) (v : Voice)
+    → voice_from vram channel w (from + n) m (voice_from vram channel w from n v)
+        ≡ voice_from vram channel w from (n + m) v
+voice_from_append vram channel w from n zero v =
+    let none : n ≡ n + zero = omega in
+    voice_from_none vram channel w (from + n) (voice_from vram channel w from n v)
+    ∙ ap (λ (k : ℕ). voice_from vram channel w from k v) none
+voice_from_append vram channel w from n (suc m) v =
+    let more : suc (n + m) ≡ n + suc m = omega in
+    let place : from + n + suc m ≡ from + suc (n + m) = omega in
+    voice_from_next vram channel w (from + n) m (voice_from vram channel w from n v)
+    ∙ ap₂ (λ (k : ℕ) (x : Voice).
+            voice_next (tunes_of vram channel (waves_after k w)) (waves_after k w).number x)
+        place (voice_from_append vram channel w from n m v)
+    ∙ sym (voice_from_next vram channel w from (n + m) v)
+    ∙ ap (λ (k : ℕ). voice_from vram channel w from k v) more
+
+-- `some` more, in which the slow waves stay: the settings are those of the first of them.
+pub voice_from_stretch : (vram : List ℕ) (channel : ℕ) (w : Waves) (from n some : ℕ) (v : Voice)
+    → some ≤ 64 - (wave_next (waves_after (from + n) w)).number % 64
+    → voice_from vram channel w from (n + some) v
+        ≡ voice_run (tunes_of vram channel (wave_next (waves_after (from + n) w)))
+            (wave_next (waves_after (from + n) w)).number some (voice_from vram channel w from n v)
+voice_from_stretch vram channel w from n zero v early =
+    let none : n + zero ≡ n = omega in
+    ap (λ (k : ℕ). voice_from vram channel w from k v) none
+    ∙ sym (voice_run_none (tunes_of vram channel (wave_next (waves_after (from + n) w)))
+        (wave_next (waves_after (from + n) w)).number (voice_from vram channel w from n v))
+voice_from_stretch vram channel w from n (suc j) v early =
+    let more : n + suc j ≡ suc (n + j) = omega in
+    let place : from + suc (n + j) ≡ from + n + suc j = omega in
+    let begun : Waves = waves_after (from + n) w in
+    let t : Tunes = tunes_of vram channel (wave_next begun) in
+    let first : ℕ = (wave_next begun).number in
+    let now : waves_after (from + suc (n + j)) w ≡ wave_on j begun =
+        ap (λ (k : ℕ). waves_after k w) place
+        ∙ sym (waves_total (from + n) (suc j) w)
+        ∙ waves_after_is (suc j) begun
+        ∙ wave_stretch j begun (omega only (early)) in
+    ap (λ (k : ℕ). voice_from vram channel w from k v) more
+    ∙ voice_from_next vram channel w from (n + j) v
+    ∙ ap₂ (λ (u : Waves) (x : Voice). voice_next (tunes_of vram channel u) u.number x) now
+        (voice_from_stretch vram channel w from n j v (omega only (early)))
+    ∙ sym (voice_run_next t first j (voice_from vram channel w from n v))
+
+-- A stretch of `some` samples when `left` are left up to the `to`th.
+pub voice_goes : (vram : List ℕ) (channel from to left some : ℕ) (w : Waves) (v : Voice)
+    → left ≤ to - from → 0 < some → some ≤ left
+    → some ≤ 64 - (wave_next (waves_after (to - left) w)).number % 64
+    → (wave_on (some - 1) (waves_after (to - left) w) ≡ waves_after (to - (left - some)) w)
+        × (voice_run (tunes_of vram channel (wave_next (waves_after (to - left) w)))
+                (wave_next (waves_after (to - left) w)).number some (voice_from vram channel w from (to - from - left) v)
+            ≡ voice_from vram channel w from (to - from - (left - some)) v)
+voice_goes vram channel from to left some w v within one few early =
+    let begun : ℕ = to - from - left in
+    let place : from + begun ≡ to - left = omega only (within, one, few) in
+    let more : begun + some ≡ to - from - (left - some) = omega only (within, one, few) in
+    let past : to - left + suc (some - 1) ≡ to - (left - some) = omega only (within, one, few) in
+    let there : some ≤ 64 - (wave_next (waves_after (from + begun) w)).number % 64 =
+        subst (λ (k : ℕ). some ≤ 64 - (wave_next (waves_after k w)).number % 64) (sym place) early in
+    ( sym (wave_stretch (some - 1) (waves_after (to - left) w) (omega only (early, one)))
+        ∙ sym (waves_after_is (suc (some - 1)) (waves_after (to - left) w))
+        ∙ waves_total (to - left) (suc (some - 1)) w
+        ∙ ap (λ (k : ℕ). waves_after k w) past
+    , ap (λ (k : ℕ).
+            voice_run (tunes_of vram channel (wave_next (waves_after k w))) (wave_next (waves_after k w)).number some
+                (voice_from vram channel w from begun v)) (sym place)
+        ∙ sym (voice_from_stretch vram channel w from begun some v there)
+        ∙ ap (λ (k : ℕ). voice_from vram channel w from k v) more
+    )
+
+-- Channel `channel` in its samples up to the `to`th, of which it has had `from`. The slow waves have had none yet.
+abbrev pub channel_run : (channel from to : ℕ) → List ℕ → List ℕ
+channel_run channel from to vram =
+    let w = waves_of vram in
+    let v = voice_from vram channel w from (to - from) (voice_of vram channel) in
+    cond (leb to from) vram (voice_put vram channel v (voice_output (tunes_of vram channel (waves_after to w)) v))
+
+-- The first `count` channels up to their `to`th sample. Channel `k` has had `from k` of them.
+pub channels_run : (from : ℕ → ℕ) → (to count : ℕ) → List ℕ → List ℕ
+channels_run from to zero vram = vram
+channels_run from to (suc k) vram = channel_run k (from k) to (channels_run from to k vram)
+
+pub channels_run_none : (from : ℕ → ℕ) (to : ℕ) (vram : List ℕ) → channels_run from to 0 vram ≡ vram
+unfolding channels_run
+channels_run_none from to vram = refl
+
+pub channels_run_next : (from : ℕ → ℕ) (to k : ℕ) (vram : List ℕ)
+    → channels_run from to (suc k) vram ≡ channel_run k (from k) to (channels_run from to k vram)
+unfolding channels_run
+channels_run_next from to k vram = refl

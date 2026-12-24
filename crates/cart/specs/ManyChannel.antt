@@ -1,0 +1,1235 @@
+-- One channel of the VRC7, from its bytes to the numbers of `ManyVoice.antt` and back.
+-- https://www.nesdev.org/wiki/VRC7_audio
+--
+-- A channel has sixteen bytes of its own. `cells channel xs v` is `v` with the bytes `xs` there: what the
+-- specification reads of such a list it reads of `xs`, and what it writes it writes to `xs`. So a sample is
+-- worked out on sixteen bytes, whatever the channel, and comes out as `voice_next`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.specs.Iterate use either, if_false, if_true
+from Rattle.cart.specs.ManyAlike use Alike, Between
+from Rattle.cart.specs.ManyBank use
+    Different, bank, bank_kept, bank_own, bank_seen, bank_wrote, own, own_sixteen
+from Rattle.cart.specs.ManyCells use high, low
+from Rattle.cart.specs.ManyOpll use attack_alike, block_alike, fall_alike, frequency_alike, patch_alike
+from Rattle.cart.specs.ManyVoice use
+    opll_rests, side_attenuation, side_begun, side_next, side_of, side_part, side_put, tune_falls, tune_of,
+    tunes_of, voice_begins, voice_carried, voice_heard, voice_next, voice_of, voice_output, voice_put, waves_of
+from Rattle.cart.specs.Opll use
+    opll_carrier, opll_drop, opll_exp, opll_exp_table, opll_fall, opll_feedback, opll_logsin, opll_modulator,
+    opll_part, opll_rise,
+    opll_scaling, opll_size, opll_step, opll_tremolo, vrc7_attack_rate, vrc7_attenuation, vrc7_begin, vrc7_block,
+    vrc7_carry, vrc7_channel, vrc7_envelope, vrc7_fall_rate, vrc7_frequency, vrc7_last, vrc7_modulate, vrc7_move,
+    vrc7_patch, vrc7_phase, vrc7_place, vrc7_set_envelope, vrc7_silent, vrc7_start, vrc7_turn
+from Rattle.cart.specs.Sound use chip_byte, set_chip_byte, set_vram_word, vram_word
+from Rattle.cart.types use
+    many_opll-Side as Side,
+    many_opll-Tune as Tune,
+    many_opll-Tunes as Tunes,
+    many_opll-Voice as Voice,
+    many_opll-Waves as Waves
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌,
+    ◌<◌, ◌≡◌, ◌≤◌, ◌||◌, ◌⊎◌, ◌∷◌
+from native.Bits use bit_and-le_right, bit_and-two-pow-sub-one
+from native.List use get_or, get_or-set-ne, length-set, set, set-get_or
+from native.Nat use div-le_self
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, sym, ◌∙◌
+
+-- ============================================================================
+-- Numbers and their bytes
+-- ============================================================================
+
+two_bits : (x : ℕ) → bit_and x 3 ≡ x % 4
+two_bits x = bit_and-two-pow-sub-one 2 x
+
+three_bits : (x : ℕ) → bit_and x 7 ≡ x % 8
+three_bits x = bit_and-two-pow-sub-one 3 x
+
+seven_bits : (x : ℕ) → bit_and x 127 ≡ x % 128
+seven_bits x = bit_and-two-pow-sub-one 7 x
+
+eight_bits : (x : ℕ) → bit_and x 255 ≡ x % 256
+eight_bits x = bit_and-two-pow-sub-one 8 x
+
+sixteen_bits : (x : ℕ) → bit_and x 65535 ≡ x % 65536
+sixteen_bits x = bit_and-two-pow-sub-one 16 x
+
+nineteen_bits : (x : ℕ) → bit_and x 524287 ≡ x % 524288
+nineteen_bits x = bit_and-two-pow-sub-one 19 x
+
+-- The three bytes of a phase don't show whether it has gone round.
+low_phase : (x : ℕ) → bit_and x 65535 ≡ bit_and (bit_and x 524287) 65535
+low_phase x = omega only (sixteen_bits x, sixteen_bits (bit_and x 524287), nineteen_bits x)
+
+high_phase : (x : ℕ) → bit_and (x / 65536) 7 % 256 ≡ bit_and x 524287 / 65536 % 256
+high_phase x = omega only (three_bits (x / 65536), nineteen_bits x)
+
+phase_back : (p : ℕ) → p < 524288
+    → bit_and (p / 65536 % 256) 7 * 65536 + (high (bit_and p 65535) * 256 + low (bit_and p 65535)) ≡ p
+phase_back p small =
+    omega only (three_bits (p / 65536 % 256), sixteen_bits p, eight_bits (bit_and p 65535), small)
+
+phase_top : (p : ℕ) → p < 524288
+    → bit_and (p / 65536 % 256) 7 * 128 + high (bit_and p 65535) / 2 ≡ p / 512
+phase_top p small = omega only (three_bits (p / 65536 % 256), sixteen_bits p, small)
+
+envelope_back : (e : ℕ) → e ≤ 127 → 127 - bit_and ((127 - e) % 256) 127 ≡ e
+envelope_back e small = omega only (seven_bits ((127 - e) % 256), small)
+
+part_back : (p : ℕ) → p ≤ 3 → bit_and p 3 ≡ p
+part_back p small = omega only (two_bits p, small)
+
+last_back : (w : ℕ) → w < 4096
+    → (high ((w + 2048) % 4096) * 256 + low ((w + 2048) % 4096) + 2048) % 4096 ≡ w
+last_back w small = omega only (eight_bits ((w + 2048) % 4096), small)
+
+-- ============================================================================
+-- What the numbers of a voice are less than
+-- ============================================================================
+
+abbrev pub SideFits : Side → Type 0
+SideFits s = (s.phase < 524288) × (s.envelope ≤ 127) × (s.part ≤ 3)
+
+abbrev pub Fits : Voice → Type 0
+Fits v = (SideFits v.a) × (SideFits v.b) × (v.last < 4096) × (v.before < 4096)
+
+-- What the bytes of a voice give, whatever they are.
+abbrev pub Rough : Voice → Type 0
+Rough v =
+    (v.a.envelope ≤ 127) × (v.a.part ≤ 3) × (v.b.envelope ≤ 127) × (v.b.part ≤ 3) × (v.last < 4096)
+        × (v.before < 4096)
+
+pub voice_rough : (v : List ℕ) (channel : ℕ) → Rough (voice_of v channel)
+voice_rough v channel =
+    ( omega
+    , bit_and-le_right (chip_byte v (vrc7_place channel 0 + 4)) 3
+    , omega
+    , bit_and-le_right (chip_byte v (vrc7_place channel 1 + 4)) 3
+    , omega
+    , omega
+    )
+
+pub fits_rough : (v : Voice) → Fits v → Rough v
+fits_rough v fits = (fits.0.1, fits.0.2, fits.1.1, fits.1.2, fits.2, fits.3)
+
+part_small : (first second : Bool) (part : ℕ) → part ≤ 3 → cond first 2 (cond second 3 part) ≤ 3
+part_small true second part small = omega
+part_small false true part small = omega
+part_small false false part small = small
+
+at_most : (b : Bool) (x y top : ℕ) → x ≤ top → y ≤ top → cond b x y ≤ top
+at_most true x y top first second = first
+at_most false x y top first second = second
+
+rise_small : (e rate number : ℕ) → e ≤ 127 → opll_rise e rate number ≤ 127
+rise_small e rate number small =
+    let part : ℕ = opll_part rate number in
+    at_most (eqb part 0 || eqb e 0) e (e - e / 2 ^ part - 1) 127 small (omega only (small))
+
+fall_small : (e rate number : ℕ) → opll_fall e rate number ≤ 127
+fall_small e rate number = capped (e + opll_drop rate number)
+  where
+    capped : (x : ℕ) → cond (ltb 127 x) 127 x ≤ 127
+    capped x = elim (either (ltb 127 x)) [
+        inl over ↦ omega only (if_true 127 x over)
+        | inr under ↦
+            let small : x ≤ 127 = grind only (under) in
+            omega only (if_false 127 x under, small)
+    ]
+
+pub side_next_fits : (t : Tune) (number : ℕ) (s : Side) → s.envelope ≤ 127 → s.part ≤ 3 → SideFits (side_next t number s)
+side_next_fits t number s envelope part =
+    ( omega only (bit_and-le_right (s.phase + t.step) 524287)
+    , at_most (eqb (side_part t s) 1 && not t.released) (opll_rise s.envelope t.rise number)
+        (opll_fall s.envelope (get_or t.falls (side_part t s) 0) number) 127
+        (rise_small s.envelope t.rise number envelope)
+        (fall_small s.envelope (get_or t.falls (side_part t s) 0) number)
+    , part_small (eqb s.part 1 && eqb s.envelope 0) (eqb s.part 2 && eqb (s.envelope / 8) t.sustain) s.part part
+    )
+
+side_begun_fits : (t : Tune) (s : Side) → s.envelope ≤ 127 → SideFits (side_begun t s)
+side_begun_fits t s envelope =
+    ( omega
+    , at_most (leb 60 t.rise) 0 s.envelope 127 omega envelope
+    , at_most (leb 60 t.rise) 2 1 3 omega omega
+    )
+
+either_fits : (b : Bool) (s r : Side) → SideFits s → SideFits r → SideFits (cond b s r)
+either_fits true s r first second = first
+either_fits false s r first second = second
+
+size_small : (phase : ℕ) (half : Bool) (attenuation : ℕ) → opll_size phase half attenuation ≤ 4094
+size_small phase half attenuation =
+    let place : ℕ = bit_and phase 255 in
+    let index : ℕ = cond (not (eqb (bit_and phase 256) 0)) (255 - place) place in
+    let sum : ℕ = opll_logsin index + 16 * attenuation in
+    let halvings : ℕ = sum / 256 in
+    let whole : ℕ = (opll_exp (255 - sum % 256) + 1024) * 2 in
+    let most : whole ≤ 4094 = omega only (bit_and-le_right (get_or opll_exp_table (255 - sum % 256) 0) 1023) in
+    let less : whole / 2 ^ halvings ≤ 4094 = omega only (div-le_self whole (2 ^ halvings), most) in
+    at_most (half && not (eqb (bit_and phase 512) 0)) 0 (cond (ltb halvings 12) (whole / 2 ^ halvings) 0) 4094 omega
+        (at_most (ltb halvings 12) (whole / 2 ^ halvings) 0 4094 less omega)
+
+modulator_small : (phase : ℕ) (half : Bool) (attenuation : ℕ) (silent : Bool)
+    → opll_modulator phase half attenuation silent < 4096
+modulator_small phase half attenuation silent =
+    let size : ℕ = opll_size phase half attenuation / 2 in
+    let small : size ≤ 2047 = omega only (size_small phase half attenuation) in
+    let most : opll_modulator phase half attenuation silent ≤ 4095 =
+        at_most silent 2048 (cond (not (eqb (bit_and phase 512) 0)) (2047 - size) (2048 + size)) 4095 omega
+            (at_most (not (eqb (bit_and phase 512) 0)) (2047 - size) (2048 + size) 4095 omega (omega only (small))) in
+    omega only (most)
+
+heard_small : (t : Tunes) (v : Voice) → (voice_heard t v).last < 4096
+heard_small t v =
+    modulator_small (v.a.phase / 512 + opll_feedback t.feedback v.last v.before) t.a.half
+        (side_attenuation t.a v.a) (leb 124 v.a.envelope)
+
+pub next_fits : (t : Tunes) (number : ℕ) (v : Voice) → Rough v → Fits (voice_next t number v)
+next_fits t number v rough =
+    let a : Side = side_next t.a number v.a in
+    let first : SideFits a = side_next_fits t.a number v.a rough.0 rough.1 in
+    let begins : Bool = voice_begins t v.b in
+    let b : Side = cond begins (side_begun t.b v.b) v.b in
+    let second : (b.envelope ≤ 127) × (b.part ≤ 3) = begun begins in
+    ( either_fits begins (side_begun t.a a) a (side_begun_fits t.a a first.1) first
+    , side_next_fits t.b number b second.0 second.1
+    , heard_small t (record v { a = a })
+    , rough.4
+    )
+  where
+    begun : (begins : Bool)
+        → ((cond begins (side_begun t.b v.b) v.b).envelope ≤ 127) × ((cond begins (side_begun t.b v.b) v.b).part ≤ 3)
+    begun true = ((side_begun_fits t.b v.b rough.2).1, (side_begun_fits t.b v.b rough.2).2)
+    begun false = (rough.2, rough.3)
+
+-- ============================================================================
+-- Where a channel's bytes are
+-- ============================================================================
+
+-- Five for the modulator and five for the carrier, the modulator's last two outputs, and the channel's output.
+abbrev pub voice_place : (channel j : ℕ) → ℕ
+voice_place channel j =
+    cond (ltb j 10) (4142 + channel * 10 + j) (cond (ltb j 14) (4192 + channel * 4 + j) (4116 + channel * 2 + j))
+
+abbrev Zone : (channel j : ℕ) → Type 0
+Zone channel j =
+    ((j < 10) × (voice_place channel j ≡ 4142 + channel * 10 + j))
+        ⊎ (((10 ≤ j) × (j < 14) × (voice_place channel j ≡ 4192 + channel * 4 + j))
+            ⊎ ((14 ≤ j) × (voice_place channel j ≡ 4116 + channel * 2 + j)))
+
+zone : (channel j : ℕ) → Zone channel j
+zone channel j =
+    let one : ℕ = 4142 + channel * 10 + j in
+    let two : ℕ = 4192 + channel * 4 + j in
+    let three : ℕ = 4116 + channel * 2 + j in
+    elim (either (ltb j 10)) [
+        inl first ↦
+            let below : j < 10 = grind only (first) in
+            inl (below, if_true one (cond (ltb j 14) two three) first)
+        | inr rest ↦
+            let from : 10 ≤ j = grind only (rest) in
+            let past : voice_place channel j ≡ cond (ltb j 14) two three = if_false one (cond (ltb j 14) two three) rest in
+            elim (either (ltb j 14)) [
+                inl second ↦
+                    let below : j < 14 = grind only (second) in
+                    inr (inl (from, below, past ∙ if_true two three second))
+                | inr last ↦
+                    let after : 14 ≤ j = grind only (last) in
+                    inr (inr (after, past ∙ if_false two three last))
+            ]
+    ]
+
+-- All of the channels' places are different.
+pub places_apart : (a b i j : ℕ) → a < 6 → b < 6 → i < 16 → j < 16 → voice_place a i ≡ voice_place b j
+    → (a ≡ b) × (i ≡ j)
+places_apart a b i j a6 b6 i16 j16 same =
+    elim (zone a i) [
+        inl p ↦ elim (zone b j) [
+            inl q ↦
+                let e : 4142 + a * 10 + i ≡ 4142 + b * 10 + j = sym p.1 ∙ same ∙ q.1 in
+                (omega only (e, p.0, q.0), omega only (e, p.0, q.0))
+            | inr more ↦ elim more [
+                inl q ↦
+                    let e : 4142 + a * 10 + i ≡ 4192 + b * 4 + j = sym p.1 ∙ same ∙ q.2 in
+                    absurd (omega only (e, p.0, q.0, a6))
+                | inr q ↦
+                    let e : 4142 + a * 10 + i ≡ 4116 + b * 2 + j = sym p.1 ∙ same ∙ q.1 in
+                    absurd (omega only (e, b6, j16))
+            ]
+        ]
+        | inr rest ↦ elim rest [
+            inl p ↦ elim (zone b j) [
+                inl q ↦
+                    let e : 4192 + a * 4 + i ≡ 4142 + b * 10 + j = sym p.2 ∙ same ∙ q.1 in
+                    absurd (omega only (e, p.0, q.0, b6))
+                | inr more ↦ elim more [
+                    inl q ↦
+                        let e : 4192 + a * 4 + i ≡ 4192 + b * 4 + j = sym p.2 ∙ same ∙ q.2 in
+                        (omega only (e, p.0, p.1, q.0, q.1), omega only (e, p.0, p.1, q.0, q.1))
+                    | inr q ↦
+                        let e : 4192 + a * 4 + i ≡ 4116 + b * 2 + j = sym p.2 ∙ same ∙ q.1 in
+                        absurd (omega only (e, b6, j16))
+                ]
+            ]
+            | inr p ↦ elim (zone b j) [
+                inl q ↦
+                    let e : 4116 + a * 2 + i ≡ 4142 + b * 10 + j = sym p.1 ∙ same ∙ q.1 in
+                    absurd (omega only (e, a6, i16))
+                | inr more ↦ elim more [
+                    inl q ↦
+                        let e : 4116 + a * 2 + i ≡ 4192 + b * 4 + j = sym p.1 ∙ same ∙ q.2 in
+                        absurd (omega only (e, a6, i16))
+                    | inr q ↦
+                        let e : 4116 + a * 2 + i ≡ 4116 + b * 2 + j = sym p.1 ∙ same ∙ q.1 in
+                        (omega only (e, p.0, q.0, i16, j16), omega only (e, p.0, q.0, i16, j16))
+                ]
+            ]
+        ]
+    ]
+
+pub place_bounds : (channel j : ℕ) → channel < 6 → j < 16
+    → (4130 ≤ voice_place channel j) × (voice_place channel j < 4226)
+place_bounds channel j inside small =
+    elim (zone channel j) [
+        inl p ↦ (omega only (p.1), omega only (p.0, p.1, inside))
+        | inr rest ↦ elim rest [
+            inl p ↦ (omega only (p.2), omega only (p.1, p.2, inside))
+            | inr p ↦ (omega only (p.0, p.1), omega only (p.1, inside, small))
+        ]
+    ]
+
+-- ============================================================================
+-- Lists with the same settings
+-- ============================================================================
+
+-- The patch that a program can write and the test register, and the channel's three registers.
+abbrev pub Settings : (channel : ℕ) → ℕ → Type 0
+Settings channel i =
+    ((4096 ≤ i) × (i < 4105)) ⊎ ((i ≡ 4112 + channel) ⊎ ((i ≡ 4118 + channel) ⊎ (i ≡ 4124 + channel)))
+
+abbrev pub SameSettings : (channel : ℕ) → List ℕ → List ℕ → Type 0
+SameSettings channel v w = (i : ℕ) → Settings channel i → mmc5_vram_byte w i ≡ mmc5_vram_byte v i
+
+-- What is equal wherever a channel can look.
+pub settings_below : (channel i : ℕ) → channel < 6 → Settings channel i → (i < 4105) ⊎ ((4112 ≤ i) × (i < 4130))
+settings_below channel i inside there =
+    elim there [
+        inl shared ↦ inl shared.1
+        | inr own ↦ inr (elim own [
+            inl low ↦ (omega only (low), omega only (low, inside))
+            | inr more ↦ elim more [
+                inl key ↦ (omega only (key), omega only (key, inside))
+                | inr volume ↦ (omega only (volume), omega only (volume, inside))
+            ]
+        ])
+    ]
+
+abbrev Never : ℕ → Type 0
+Never i = i < 0
+
+settings_alike : (channel : ℕ) → Alike (SameSettings channel) (Settings channel) Never
+settings_alike channel = (λ v w i there same. same i there, λ v w i x there same. absurd (omega only (there)))
+
+shared_there : (channel : ℕ) → Between (Settings channel) 4096 4105
+shared_there channel i first past = inl (first, past)
+
+low_there : (channel : ℕ) → Settings channel (4096 + (16 + channel))
+low_there channel = inr (inl omega)
+
+key_there : (channel : ℕ) → Settings channel (4096 + (22 + channel))
+key_there channel = inr (inr (inl omega))
+
+volume_there : (channel : ℕ) → Settings channel (4096 + (28 + channel))
+volume_there channel = inr (inr (inr omega))
+
+abbrev level_of : (side level volume frequency block flags tremolo : ℕ) → ℕ
+level_of side level volume frequency block flags tremolo =
+    cond (eqb side 0) (2 * bit_and level 63) (8 * bit_and volume 15) + opll_scaling (level / 64) frequency block
+        + cond (not (eqb (bit_and flags 128) 0)) (opll_tremolo tremolo) 0
+
+pub patch_same : (v w : List ℕ) (channel index : ℕ) → index < 8 → SameSettings channel v w
+    → vrc7_patch w channel index ≡ vrc7_patch v channel index
+patch_same v w channel index small same =
+    patch_alike (SameSettings channel) (Settings channel) Never (settings_alike channel) channel (shared_there channel)
+        (low_there channel) (key_there channel) (volume_there channel) v w index small same
+
+pub tune_same : (v w : List ℕ) (channel side : ℕ) (u : Waves) → side ≤ 1 → SameSettings channel v w
+    → tune_of w channel side u ≡ tune_of v channel side u
+tune_same v w channel side u s same =
+    let R : List ℕ → List ℕ → Type 0 = SameSettings channel in
+    let S : ℕ → Type 0 = Settings channel in
+    let alike : Alike R S Never = settings_alike channel in
+    let shared : Between S 4096 4105 = shared_there channel in
+    let low_at : S (4096 + (16 + channel)) = low_there channel in
+    let key_at : S (4096 + (22 + channel)) = key_there channel in
+    let volume_at : S (4096 + (28 + channel)) = volume_there channel in
+    let flags : vrc7_patch w channel side ≡ vrc7_patch v channel side =
+        patch_same v w channel side (omega only (s)) same in
+    let level : vrc7_patch w channel (2 + side) ≡ vrc7_patch v channel (2 + side) =
+        patch_same v w channel (2 + side) (omega only (s)) same in
+    let sustain : vrc7_patch w channel (6 + side) ≡ vrc7_patch v channel (6 + side) =
+        patch_same v w channel (6 + side) (omega only (s)) same in
+    let shape : vrc7_patch w channel 3 ≡ vrc7_patch v channel 3 = patch_same v w channel 3 omega same in
+    let volume : chip_byte w (28 + channel) ≡ chip_byte v (28 + channel) = same (4096 + (28 + channel)) volume_at in
+    let key : chip_byte w (22 + channel) ≡ chip_byte v (22 + channel) = same (4096 + (22 + channel)) key_at in
+    let frequency : vrc7_frequency w channel ≡ vrc7_frequency v channel =
+        frequency_alike R S Never alike channel shared low_at key_at volume_at v w same in
+    let block : vrc7_block w channel ≡ vrc7_block v channel =
+        block_alike R S Never alike channel shared low_at key_at volume_at v w same in
+    let attack : vrc7_attack_rate w channel side ≡ vrc7_attack_rate v channel side =
+        attack_alike R S Never alike channel shared low_at key_at volume_at v w side s same in
+    let fall : (part : ℕ) → vrc7_fall_rate w channel side part ≡ vrc7_fall_rate v channel side part =
+        λ part. fall_alike R S Never alike channel shared low_at key_at volume_at v w side part s same in
+    let falls : tune_falls w channel side ≡ tune_falls v channel side =
+        λ i. fall 0 i ∷ fall 1 i ∷ fall 2 i ∷ fall 3 i ∷ [] in
+    λ i. record {
+        step = opll_step (frequency i) (block i) (flags i) (cond (not (eqb (bit_and (flags i) 64) 0)) (bit_and u.vibrato 7) 0);
+        rise = attack i;
+        falls = falls i;
+        rests = opll_rests (falls i);
+        sustain = sustain i / 16;
+        level = level_of side (level i) (volume i) (frequency i) (block i) (flags i) u.tremolo;
+        released = eqb side 1 && eqb (bit_and (key i) 16) 0;
+        half = not (eqb (bit_and (shape i) (cond (eqb side 0) 8 16)) 0);
+    }
+
+pub tunes_same : (v w : List ℕ) (channel : ℕ) (u : Waves) → SameSettings channel v w
+    → tunes_of w channel u ≡ tunes_of v channel u
+tunes_same v w channel u same =
+    λ i. record {
+        a = tune_same v w channel 0 u omega same i;
+        b = tune_same v w channel 1 u omega same i;
+        feedback = bit_and (patch_same v w channel 3 omega same i) 7;
+    }
+
+-- ============================================================================
+-- The specification's steps while the test register is 0
+-- ============================================================================
+
+abbrev phase_put : List ℕ → (channel side phase : ℕ) → List ℕ
+phase_put u channel side p =
+    let at = vrc7_place channel side in
+    set_chip_byte (set_vram_word u (4096 + at) (bit_and p 65535)) (at + 2) (p / 65536 % 256)
+
+abbrev move_put : List ℕ → (channel side part envelope : ℕ) → List ℕ
+move_put u channel side part envelope =
+    vrc7_set_envelope (set_chip_byte u (vrc7_place channel side + 4) part) channel side envelope
+
+turn_is : (u : List ℕ) (channel side : ℕ) → chip_byte u 8 ≡ 0
+    → vrc7_turn u channel side
+        ≡ phase_put u channel side
+            (bit_and ((side_of u channel side).phase + (tune_of u channel side (waves_of u)).step) 524287)
+turn_is u channel side test =
+    let at : ℕ = vrc7_place channel side in
+    let sum : ℕ = (side_of u channel side).phase + (tune_of u channel side (waves_of u)).step in
+    let next : cond (not (eqb (bit_and (chip_byte u 8) 4) 0)) 0 sum ≡ sum =
+        ap (λ (x : ℕ). cond (not (eqb (bit_and x 4) 0)) 0 sum) test in
+    ap (λ (x : ℕ). set_chip_byte (set_vram_word u (4096 + at) (bit_and x 65535)) (at + 2) (bit_and (x / 65536) 7 % 256)) next
+    ∙ ap₂ (λ (l h : ℕ). set_chip_byte (set_vram_word u (4096 + at) l) (at + 2) h) (low_phase sum) (high_phase sum)
+
+fall_is : (u : List ℕ) (channel side part : ℕ) → part ≤ 3
+    → vrc7_fall_rate u channel side part ≡ get_or (tune_falls u channel side) part 0
+fall_is u channel side zero small = refl
+fall_is u channel side (suc zero) small = refl
+fall_is u channel side (suc (suc zero)) small = refl
+fall_is u channel side (suc (suc (suc zero))) small = refl
+fall_is u channel side (suc (suc (suc (suc part)))) small = absurd (omega only (small))
+
+move_is : (u : List ℕ) (channel side : ℕ) → chip_byte u 8 ≡ 0
+    → vrc7_move u channel side
+        ≡ move_put u channel side
+            (side_next (tune_of u channel side (waves_of u)) (vram_word u 4108) (side_of u channel side)).part
+            (side_next (tune_of u channel side (waves_of u)) (vram_word u 4108) (side_of u channel side)).envelope
+move_is u channel side test =
+    let t : Tune = tune_of u channel side (waves_of u) in
+    let s : Side = side_of u channel side in
+    let part : ℕ = side_part t s in
+    let number : ℕ = vram_word u 4108 in
+    let small : part ≤ 3 =
+        part_small (eqb s.part 1 && eqb s.envelope 0) (eqb s.part 2 && eqb (s.envelope / 8) t.sustain) s.part
+            (bit_and-le_right (chip_byte u (vrc7_place channel side + 4)) 3) in
+    let rate : vrc7_fall_rate u channel side part ≡ get_or t.falls part 0 = fall_is u channel side part small in
+    ap₂ (λ (x f : ℕ). move_put u channel side part
+            (cond (not (eqb (bit_and x 8) 0)) s.envelope
+                (cond (eqb part 1 && not t.released) (opll_rise s.envelope t.rise number) (opll_fall s.envelope f number))))
+        test rate
+
+loud_is : (u : List ℕ) (channel side : ℕ) → chip_byte u 8 ≡ 0
+    → vrc7_attenuation u channel side ≡ side_attenuation (tune_of u channel side (waves_of u)) (side_of u channel side)
+loud_is u channel side test =
+    let t : Tune = tune_of u channel side (waves_of u) in
+    let s : Side = side_of u channel side in
+    ap (λ (x : ℕ).
+        let sum = t.level + cond (not (eqb (bit_and x 1) 0)) 0 s.envelope in
+        cond (ltb 127 sum) 127 sum) test
+
+silent_is : (u : List ℕ) (channel side : ℕ) → chip_byte u 8 ≡ 0
+    → vrc7_silent u channel side ≡ leb 124 (side_of u channel side).envelope
+silent_is u channel side test =
+    ap (λ (x : ℕ). eqb (bit_and x 1) 0 && leb 124 (vrc7_envelope u channel side)) test
+
+feedback_is : (shape last before : ℕ) → opll_feedback shape last before ≡ opll_feedback (bit_and shape 7) last before
+feedback_is shape last before =
+    let same : bit_and shape 7 ≡ bit_and (bit_and shape 7) 7 =
+        omega only (three_bits shape, three_bits (bit_and shape 7)) in
+    ap (λ (f : ℕ). cond (eqb f 0) 0 (bit_and ((last + before) / 2 ^ (8 - f) + 8192 - 4096 / 2 ^ (8 - f)) 1023)) same
+
+-- The rest of `vrc7_modulate` and of `vrc7_carry`, once the operator has gone on.
+abbrev heard_out : List ℕ → (channel : ℕ) → List ℕ
+heard_out moved channel =
+    let shape = vrc7_patch moved channel 3 in
+    let last = vrc7_last moved channel 0 in
+    let phase = vrc7_phase moved channel 0 + opll_feedback shape last (vrc7_last moved channel 1) in
+    let output =
+        opll_modulator phase (not (eqb (bit_and shape 8) 0)) (vrc7_attenuation moved channel 0) (vrc7_silent moved channel 0) in
+    let at = 4096 + 106 + channel * 4 in
+    set_vram_word (set_vram_word moved (at + 2) ((last + 2048) % 4096)) at ((output + 2048) % 4096)
+
+abbrev carried_out : List ℕ → (channel : ℕ) → List ℕ
+carried_out moved channel =
+    let shape = vrc7_patch moved channel 3 in
+    let phase = vrc7_phase moved channel 1 + 2 * vrc7_last moved channel 0 in
+    let output =
+        opll_carrier phase (not (eqb (bit_and shape 16) 0)) (vrc7_attenuation moved channel 1) (vrc7_silent moved channel 1) in
+    set_vram_word moved (4096 + 34 + channel * 2) ((output + 256) % 512)
+
+-- ============================================================================
+-- Sixteen bytes
+-- ============================================================================
+
+abbrev pub cells : (channel : ℕ) → List ℕ → List ℕ → List ℕ
+cells channel xs v = bank (voice_place channel) 0 xs v
+
+abbrev side_in : List ℕ → (side : ℕ) → Side
+side_in xs side = record {
+    phase = bit_and (get_or xs (side * 5 + 2) 0) 7 * 65536
+        + (get_or xs (side * 5 + 1) 0 * 256 + get_or xs (side * 5 + 0) 0);
+    envelope = 127 - bit_and (get_or xs (side * 5 + 3) 0) 127;
+    part = bit_and (get_or xs (side * 5 + 4) 0) 3;
+}
+
+abbrev last_in : List ℕ → (before : ℕ) → ℕ
+last_in xs before = (get_or xs (10 + (before * 2 + 1)) 0 * 256 + get_or xs (10 + (before * 2 + 0)) 0 + 2048) % 4096
+
+abbrev top_in : List ℕ → (side : ℕ) → ℕ
+top_in xs side = bit_and (get_or xs (side * 5 + 2) 0) 7 * 128 + get_or xs (side * 5 + 1) 0 / 2
+
+abbrev voice_in : List ℕ → Voice
+voice_in xs = record { a = side_in xs 0; b = side_in xs 1; last = last_in xs 0; before = last_in xs 1 }
+
+abbrev phased : (side phase : ℕ) → List ℕ → List ℕ
+phased side p xs =
+    set (set (set xs (side * 5 + 0) (low (bit_and p 65535))) (side * 5 + 1) (high (bit_and p 65535)))
+        (side * 5 + 2) (p / 65536 % 256)
+
+abbrev advanced : Tune → (number side : ℕ) → List ℕ → List ℕ
+advanced t number side xs =
+    let s = side_next t number (side_in xs side) in
+    set (set (phased side s.phase xs) (side * 5 + 4) s.part) (side * 5 + 3) ((127 - s.envelope) % 256)
+
+abbrev started_all : (sudden : Bool) → (side : ℕ) → List ℕ → List ℕ
+started_all sudden side xs =
+    set (set (set (set xs (side * 5 + 0) 0) (side * 5 + 1) 0) (side * 5 + 2) 0) (side * 5 + 4) (cond sudden 2 1)
+
+abbrev started : Tune → (side : ℕ) → List ℕ → List ℕ
+started t side xs =
+    let sudden = leb 60 t.rise in
+    let on = started_all sudden side xs in
+    set on (side * 5 + 3) (cond sudden 127 (get_or on (side * 5 + 3) 0))
+
+abbrev told : (output : ℕ) → List ℕ → List ℕ
+told o xs =
+    set (set (set (set xs (10 + 2) (low ((last_in xs 0 + 2048) % 4096))) (10 + 3) (high ((last_in xs 0 + 2048) % 4096)))
+        (10 + 0) (low ((o + 2048) % 4096))) (10 + 1) (high ((o + 2048) % 4096))
+
+abbrev sent : (output : ℕ) → List ℕ → List ℕ
+sent o xs = set (set xs (14 + 0) (low ((o + 256) % 512))) (14 + 1) (high ((o + 256) % 512))
+
+abbrev modulator_in : Tunes → List ℕ → ℕ
+modulator_in t xs =
+    opll_modulator (top_in xs 0 + opll_feedback t.feedback (last_in xs 0) (last_in xs 1)) t.a.half
+        (side_attenuation t.a (side_in xs 0)) (leb 124 (side_in xs 0).envelope)
+
+abbrev carrier_in : Tunes → List ℕ → ℕ
+carrier_in t xs =
+    opll_carrier (top_in xs 1 + 2 * last_in xs 0) t.b.half (side_attenuation t.b (side_in xs 1))
+        (leb 124 (side_in xs 1).envelope)
+
+abbrev sixteen : (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 : ℕ) → List ℕ
+sixteen x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 =
+    x0 ∷ x1 ∷ x2 ∷ x3 ∷ x4 ∷ x5 ∷ x6 ∷ x7 ∷ x8 ∷ x9 ∷ x10 ∷ x11 ∷ x12 ∷ x13 ∷ x14 ∷ x15 ∷ []
+
+-- A voice's bytes, but for those of the carrier and of the output.
+abbrev halfway : Voice → (b0 b1 b2 b3 b4 o0 o1 : ℕ) → List ℕ
+halfway h b0 b1 b2 b3 b4 o0 o1 =
+    sixteen (low (bit_and h.a.phase 65535)) (high (bit_and h.a.phase 65535)) (h.a.phase / 65536 % 256)
+        ((127 - h.a.envelope) % 256) h.a.part b0 b1 b2 b3 b4
+        (low ((h.last + 2048) % 4096)) (high ((h.last + 2048) % 4096))
+        (low ((h.before + 2048) % 4096)) (high ((h.before + 2048) % 4096)) o0 o1
+
+abbrev settled : Voice → (o0 o1 : ℕ) → List ℕ
+settled h o0 o1 =
+    halfway h (low (bit_and h.b.phase 65535)) (high (bit_and h.b.phase 65535)) (h.b.phase / 65536 % 256)
+        ((127 - h.b.envelope) % 256) h.b.part o0 o1
+
+-- All of the bytes that `voice_put` writes.
+abbrev pub laid : Voice → (output : ℕ) → List ℕ
+laid h output = settled h (low ((output + 256) % 512)) (high ((output + 256) % 512))
+
+-- What `vrc7_modulate` makes of a voice; `voice_next` is `voice_carried` after it.
+abbrev modulated : Tunes → (number : ℕ) → Voice → Voice
+modulated t number h = voice_heard t (record h { a = side_next t.a number h.a })
+
+begun_byte : (sudden : Bool) (e : ℕ) → cond sudden 127 ((127 - e) % 256) ≡ (127 - cond sudden 0 e) % 256
+begun_byte true e = refl
+begun_byte false e = refl
+
+begun_side : (sudden : Bool) (x : ℕ)
+    → ◌≡◌ {A = Side}
+        (record { phase = 0; envelope = 127 - bit_and (cond sudden 127 x) 127; part = bit_and (cond sudden 2 1) 3 })
+        (record { phase = 0; envelope = cond sudden 0 (127 - bit_and x 127); part = cond sudden 2 1 })
+begun_side true x = refl
+begun_side false x = refl
+
+mod _ (v : List ℕ) (channel : ℕ) (inside : channel < 6) (long : 4226 ≤ length v) where
+
+    differ : Different (voice_place channel) 16
+    differ i j first second other same = other (places_apart channel channel i j inside inside first second same).1
+
+    seen : (xs : List ℕ) (i j : ℕ) → length xs ≡ 16 → j < 16 → i ≡ voice_place channel j
+        → mmc5_vram_byte (cells channel xs v) i ≡ get_or xs j 0
+    seen xs i j size small there =
+        let within : voice_place channel j < length v = omega only ((place_bounds channel j inside small).1, long) in
+        bank_seen (voice_place channel) 16 xs v i j differ size small there within
+
+    wrote : (xs : List ℕ) (i j y : ℕ) → length xs ≡ 16 → j < 16 → i ≡ voice_place channel j
+        → mmc5_set_vram_flag (cells channel xs v) i y ≡ cells channel (set xs j y) v
+    wrote xs i j y size small there = bank_wrote (voice_place channel) 16 xs v i j y differ size small there
+
+    -- The channel's bytes are behind all of the settings.
+    pub unmoved : (xs : List ℕ) (i : ℕ) → length xs ≡ 16 → i < 4130
+        → mmc5_vram_byte (cells channel xs v) i ≡ mmc5_vram_byte v i
+    unmoved xs i size before =
+        bank_kept (voice_place channel) xs v i (λ j from past same.
+            let first : 4130 ≤ voice_place channel j = (place_bounds channel j inside (omega only (size, past))).0 in
+            omega only (same, first, before))
+
+    -- ---- Places ----
+
+    on_side : (side k i : ℕ) → side ≤ 1 → k < 5 → i ≡ 4142 + channel * 10 + (side * 5 + k)
+        → i ≡ voice_place channel (side * 5 + k)
+    on_side side k i s small there =
+        let j : ℕ = side * 5 + k in
+        let below : side * 5 + k < 10 = omega only (s, small) in
+        let first : ltb (side * 5 + k) 10 ≡ true = grind only (below) in
+        there
+        ∙ sym (if_true (4142 + channel * 10 + j) (cond (ltb j 14) (4192 + channel * 4 + j) (4116 + channel * 2 + j)) first)
+
+    on_last : (k i : ℕ) → k < 4 → i ≡ 4202 + channel * 4 + k → i ≡ voice_place channel (10 + k)
+    on_last k i small there =
+        let j : ℕ = 10 + k in
+        let far : 10 ≤ 10 + k = omega in
+        let past : ltb (10 + k) 10 ≡ false = grind only (far) in
+        let below : 10 + k < 14 = omega only (small) in
+        let second : ltb (10 + k) 14 ≡ true = grind only (below) in
+        let same : i ≡ 4192 + channel * 4 + (10 + k) = omega only (there) in
+        same
+        ∙ sym (if_true (4192 + channel * 4 + j) (4116 + channel * 2 + j) second)
+        ∙ sym (if_false (4142 + channel * 10 + j) (cond (ltb j 14) (4192 + channel * 4 + j) (4116 + channel * 2 + j)) past)
+
+    on_output : (k i : ℕ) → i ≡ 4130 + channel * 2 + k → i ≡ voice_place channel (14 + k)
+    on_output k i there =
+        let j : ℕ = 14 + k in
+        let far : 14 ≤ 14 + k = omega in
+        let past : ltb (14 + k) 10 ≡ false = grind only (far) in
+        let last : ltb (14 + k) 14 ≡ false = grind only (far) in
+        let same : i ≡ 4116 + channel * 2 + (14 + k) = omega only (there) in
+        same
+        ∙ sym (if_false (4192 + channel * 4 + j) (4116 + channel * 2 + j) last)
+        ∙ sym (if_false (4142 + channel * 10 + j) (cond (ltb j 14) (4192 + channel * 4 + j) (4116 + channel * 2 + j)) past)
+
+    -- ---- Reads ----
+
+    seen_side : (xs : List ℕ) (side k i : ℕ) → length xs ≡ 16 → side ≤ 1 → k < 5
+        → i ≡ 4142 + channel * 10 + (side * 5 + k)
+        → mmc5_vram_byte (cells channel xs v) i ≡ get_or xs (side * 5 + k) 0
+    seen_side xs side k i size s small there =
+        seen xs i (side * 5 + k) size (omega only (s, small)) (on_side side k i s small there)
+
+    seen_last : (xs : List ℕ) (k i : ℕ) → length xs ≡ 16 → k < 4 → i ≡ 4202 + channel * 4 + k
+        → mmc5_vram_byte (cells channel xs v) i ≡ get_or xs (10 + k) 0
+    seen_last xs k i size small there = seen xs i (10 + k) size (omega only (small)) (on_last k i small there)
+
+    side_seen : (xs : List ℕ) (side : ℕ) → length xs ≡ 16 → side ≤ 1
+        → side_of (cells channel xs v) channel side ≡ side_in xs side
+    side_seen xs side size s =
+        let at : ℕ = vrc7_place channel side in
+        λ i. record {
+            phase = bit_and (seen_side xs side 2 (4096 + (at + 2)) size s omega omega i) 7 * 65536
+                + (seen_side xs side 1 (4096 + at + 1) size s omega omega i * 256
+                    + seen_side xs side 0 (4096 + at) size s omega omega i);
+            envelope = 127 - bit_and (seen_side xs side 3 (4096 + (at + 3)) size s omega omega i) 127;
+            part = bit_and (seen_side xs side 4 (4096 + (at + 4)) size s omega omega i) 3;
+        }
+
+    top_seen : (xs : List ℕ) (side : ℕ) → length xs ≡ 16 → side ≤ 1
+        → vrc7_phase (cells channel xs v) channel side ≡ top_in xs side
+    top_seen xs side size s =
+        let at : ℕ = vrc7_place channel side in
+        ap₂ (λ (h l : ℕ). bit_and h 7 * 128 + l / 2)
+            (seen_side xs side 2 (4096 + (at + 2)) size s omega omega)
+            (seen_side xs side 1 (4096 + (at + 1)) size s omega omega)
+
+    last_seen : (xs : List ℕ) (before : ℕ) → length xs ≡ 16 → before ≤ 1
+        → vrc7_last (cells channel xs v) channel before ≡ last_in xs before
+    last_seen xs before size b =
+        let at : ℕ = 4096 + 106 + channel * 4 + before * 2 in
+        ap₂ (λ (h l : ℕ). (h * 256 + l + 2048) % 4096)
+            (seen_last xs (before * 2 + 1) (at + 1) size (omega only (b)) omega)
+            (seen_last xs (before * 2 + 0) at size (omega only (b)) omega)
+
+    pub voice_seen : (xs : List ℕ) → length xs ≡ 16 → voice_of (cells channel xs v) channel ≡ voice_in xs
+    voice_seen xs size = λ i. record {
+        a = side_seen xs 0 size omega i;
+        b = side_seen xs 1 size omega i;
+        last = last_seen xs 0 size omega i;
+        before = last_seen xs 1 size omega i;
+    }
+
+    pub waves_seen : (xs : List ℕ) → length xs ≡ 16 → waves_of (cells channel xs v) ≡ waves_of v
+    waves_seen xs size = λ i. record {
+        number = unmoved xs 4109 size omega i * 256 + unmoved xs 4108 size omega i;
+        tremolo = unmoved xs 4110 size omega i;
+        vibrato = unmoved xs 4111 size omega i;
+    }
+
+    -- So all of the channels have the settings that they had.
+    pub same_settings : (other : ℕ) (xs : List ℕ) → other < 6 → length xs ≡ 16
+        → SameSettings other v (cells channel xs v)
+    same_settings other xs known size i there =
+        elim (settings_below other i known there) [
+            inl first ↦ unmoved xs i size (omega only (first))
+            | inr second ↦ unmoved xs i size second.1
+        ]
+
+    tune_seen : (xs : List ℕ) (side : ℕ) → length xs ≡ 16 → side ≤ 1
+        → tune_of (cells channel xs v) channel side (waves_of (cells channel xs v)) ≡ tune_of v channel side (waves_of v)
+    tune_seen xs side size s =
+        ap (tune_of (cells channel xs v) channel side) (waves_seen xs size)
+        ∙ tune_same v (cells channel xs v) channel side (waves_of v) s (same_settings channel xs inside size)
+
+    number_seen : (xs : List ℕ) → length xs ≡ 16 → vram_word (cells channel xs v) 4108 ≡ vram_word v 4108
+    number_seen xs size = λ i. unmoved xs 4109 size omega i * 256 + unmoved xs 4108 size omega i
+
+    shape_seen : (xs : List ℕ) → length xs ≡ 16 → vrc7_patch (cells channel xs v) channel 3 ≡ vrc7_patch v channel 3
+    shape_seen xs size = patch_same v (cells channel xs v) channel 3 omega (same_settings channel xs inside size)
+
+    -- ---- Writes ----
+
+    wrote_side : (xs : List ℕ) (side k i y : ℕ) → length xs ≡ 16 → side ≤ 1 → k < 5
+        → i ≡ 4142 + channel * 10 + (side * 5 + k)
+        → mmc5_set_vram_flag (cells channel xs v) i y ≡ cells channel (set xs (side * 5 + k) y) v
+    wrote_side xs side k i y size s small there =
+        wrote xs i (side * 5 + k) y size (omega only (s, small)) (on_side side k i s small there)
+
+    phased_size : (xs : List ℕ) (side p : ℕ) → length xs ≡ 16 → length (phased side p xs) ≡ 16
+    phased_size xs side p size =
+        let l : ℕ = low (bit_and p 65535) in
+        let h : ℕ = high (bit_and p 65535) in
+        let xs1 : List ℕ = set xs (side * 5 + 0) l in
+        let xs2 : List ℕ = set xs1 (side * 5 + 1) h in
+        length-set xs2 (side * 5 + 2) (p / 65536 % 256) ∙ length-set xs1 (side * 5 + 1) h
+        ∙ length-set xs (side * 5 + 0) l ∙ size
+
+    phase_on : (xs : List ℕ) (side p : ℕ) → length xs ≡ 16 → side ≤ 1
+        → phase_put (cells channel xs v) channel side p ≡ cells channel (phased side p xs) v
+    phase_on xs side p size s =
+        let at : ℕ = vrc7_place channel side in
+        let l : ℕ = low (bit_and p 65535) in
+        let h : ℕ = high (bit_and p 65535) in
+        let t : ℕ = p / 65536 % 256 in
+        let xs1 : List ℕ = set xs (side * 5 + 0) l in
+        let xs2 : List ℕ = set xs1 (side * 5 + 1) h in
+        let size1 : length xs1 ≡ 16 = length-set xs (side * 5 + 0) l ∙ size in
+        let size2 : length xs2 ≡ 16 = length-set xs1 (side * 5 + 1) h ∙ size1 in
+        ap (λ (u : List ℕ). mmc5_set_vram_flag (mmc5_set_vram_flag u (4096 + at + 1) h) (4096 + (at + 2)) t)
+            (wrote_side xs side 0 (4096 + at) l size s omega omega)
+        ∙ ap (λ (u : List ℕ). mmc5_set_vram_flag u (4096 + (at + 2)) t)
+            (wrote_side xs1 side 1 (4096 + at + 1) h size1 s omega omega)
+        ∙ wrote_side xs2 side 2 (4096 + (at + 2)) t size2 s omega omega
+
+    move_on : (xs : List ℕ) (side part envelope : ℕ) → length xs ≡ 16 → side ≤ 1
+        → move_put (cells channel xs v) channel side part envelope
+            ≡ cells channel (set (set xs (side * 5 + 4) part) (side * 5 + 3) ((127 - envelope) % 256)) v
+    move_on xs side part envelope size s =
+        let at : ℕ = vrc7_place channel side in
+        let e : ℕ = (127 - envelope) % 256 in
+        let xs1 : List ℕ = set xs (side * 5 + 4) part in
+        let size1 : length xs1 ≡ 16 = length-set xs (side * 5 + 4) part ∙ size in
+        ap (λ (u : List ℕ). mmc5_set_vram_flag u (4096 + (at + 3)) e)
+            (wrote_side xs side 4 (4096 + (at + 4)) part size s omega omega)
+        ∙ wrote_side xs1 side 3 (4096 + (at + 3)) e size1 s omega omega
+
+    word_on : (xs : List ℕ) (k i w : ℕ) → length xs ≡ 16 → k + 1 < 4 → i ≡ 4202 + channel * 4 + k
+        → set_vram_word (cells channel xs v) i w ≡ cells channel (set (set xs (10 + k) (low w)) (10 + (k + 1)) (high w)) v
+    word_on xs k i w size small there =
+        let xs1 : List ℕ = set xs (10 + k) (low w) in
+        let size1 : length xs1 ≡ 16 = length-set xs (10 + k) (low w) ∙ size in
+        ap (λ (u : List ℕ). mmc5_set_vram_flag u (i + 1) (high w))
+            (wrote xs i (10 + k) (low w) size (omega only (small)) (on_last k i (omega only (small)) there))
+        ∙ wrote xs1 (i + 1) (10 + (k + 1)) (high w) size1 (omega only (small))
+            (on_last (k + 1) (i + 1) small (omega only (there)))
+
+    sent_on : (xs : List ℕ) (o : ℕ) → length xs ≡ 16
+        → set_vram_word (cells channel xs v) (4096 + 34 + channel * 2) ((o + 256) % 512) ≡ cells channel (sent o xs) v
+    sent_on xs o size =
+        let at : ℕ = 4096 + 34 + channel * 2 in
+        let w : ℕ = (o + 256) % 512 in
+        let xs1 : List ℕ = set xs (14 + 0) (low w) in
+        let size1 : length xs1 ≡ 16 = length-set xs (14 + 0) (low w) ∙ size in
+        ap (λ (u : List ℕ). mmc5_set_vram_flag u (at + 1) (high w))
+            (wrote xs at (14 + 0) (low w) size omega (on_output 0 at omega))
+        ∙ wrote xs1 (at + 1) (14 + 1) (high w) size1 omega (on_output 1 (at + 1) omega)
+
+    -- ------------------------------------------------------------------------
+    -- `voice_put`, and what it leaves
+    -- ------------------------------------------------------------------------
+
+    pub cells_own : cells channel (own (voice_place channel) 0 16 v) v ≡ v
+    cells_own = bank_own (voice_place channel) 0 16 v
+
+    side_on : (xs : List ℕ) (side : ℕ) (s : Side) → length xs ≡ 16 → side ≤ 1
+        → side_put (cells channel xs v) channel side s
+            ≡ cells channel (set (set (phased side s.phase xs) (side * 5 + 3) ((127 - s.envelope) % 256)) (side * 5 + 4) s.part) v
+    side_on xs side s size known =
+        let at : ℕ = vrc7_place channel side in
+        let e : ℕ = (127 - s.envelope) % 256 in
+        let xs1 : List ℕ = phased side s.phase xs in
+        let size1 : length xs1 ≡ 16 = phased_size xs side s.phase size in
+        let xs2 : List ℕ = set xs1 (side * 5 + 3) e in
+        let size2 : length xs2 ≡ 16 = length-set xs1 (side * 5 + 3) e ∙ size1 in
+        ap (λ (u : List ℕ). mmc5_set_vram_flag (mmc5_set_vram_flag u (4096 + (at + 3)) e) (4096 + (at + 4)) s.part)
+            (phase_on xs side s.phase size known)
+        ∙ ap (λ (u : List ℕ). mmc5_set_vram_flag u (4096 + (at + 4)) s.part)
+            (wrote_side xs1 side 3 (4096 + (at + 3)) e size1 known omega omega)
+        ∙ wrote_side xs2 side 4 (4096 + (at + 4)) s.part size2 known omega omega
+
+    -- Every list is one of these.
+    own_is : cells channel
+            (sixteen (get_or v (voice_place channel 0) 0) (get_or v (voice_place channel 1) 0)
+                (get_or v (voice_place channel 2) 0) (get_or v (voice_place channel 3) 0)
+                (get_or v (voice_place channel 4) 0) (get_or v (voice_place channel 5) 0)
+                (get_or v (voice_place channel 6) 0) (get_or v (voice_place channel 7) 0)
+                (get_or v (voice_place channel 8) 0) (get_or v (voice_place channel 9) 0)
+                (get_or v (voice_place channel 10) 0) (get_or v (voice_place channel 11) 0)
+                (get_or v (voice_place channel 12) 0) (get_or v (voice_place channel 13) 0)
+                (get_or v (voice_place channel 14) 0) (get_or v (voice_place channel 15) 0)) v
+        ≡ v
+    own_is = ap (λ (xs : List ℕ). cells channel xs v) (sym (own_sixteen (voice_place channel) v)) ∙ cells_own
+
+    put_on : (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 : ℕ) (h : Voice) (o : ℕ)
+        → voice_put (cells channel (sixteen x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15) v) channel h o
+            ≡ cells channel (laid h o) v
+    put_on x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 h o =
+        let a : Side = h.a in
+        let b : Side = h.b in
+        let at : ℕ = 4096 + 106 + channel * 4 in
+        let out : ℕ = 4096 + 34 + channel * 2 in
+        let l : ℕ = (h.last + 2048) % 4096 in
+        let m : ℕ = (h.before + 2048) % 4096 in
+        let w : ℕ = (o + 256) % 512 in
+        let xs1 : List ℕ =
+            sixteen (low (bit_and a.phase 65535)) (high (bit_and a.phase 65535)) (a.phase / 65536 % 256)
+                ((127 - a.envelope) % 256) a.part x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 in
+        let xs2 : List ℕ =
+            sixteen (low (bit_and a.phase 65535)) (high (bit_and a.phase 65535)) (a.phase / 65536 % 256)
+                ((127 - a.envelope) % 256) a.part (low (bit_and b.phase 65535)) (high (bit_and b.phase 65535))
+                (b.phase / 65536 % 256) ((127 - b.envelope) % 256) b.part x10 x11 x12 x13 x14 x15 in
+        let xs3 : List ℕ =
+            sixteen (low (bit_and a.phase 65535)) (high (bit_and a.phase 65535)) (a.phase / 65536 % 256)
+                ((127 - a.envelope) % 256) a.part (low (bit_and b.phase 65535)) (high (bit_and b.phase 65535))
+                (b.phase / 65536 % 256) ((127 - b.envelope) % 256) b.part (low l) (high l) x12 x13 x14 x15 in
+        ap (λ (u : List ℕ). set_vram_word (set_vram_word (set_vram_word (side_put u channel 1 b) at l) (at + 2) m) out w)
+            (side_on (sixteen x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15) 0 a refl omega)
+        ∙ ap (λ (u : List ℕ). set_vram_word (set_vram_word (set_vram_word u at l) (at + 2) m) out w)
+            (side_on xs1 1 b refl omega)
+        ∙ ap (λ (u : List ℕ). set_vram_word (set_vram_word u (at + 2) m) out w) (word_on xs2 0 at l refl omega omega)
+        ∙ ap (λ (u : List ℕ). set_vram_word u out w) (word_on xs3 2 (at + 2) m refl omega omega)
+        ∙ sent_on (settled h x14 x15) o refl
+
+    pub put_is : (h : Voice) (o : ℕ) → voice_put v channel h o ≡ cells channel (laid h o) v
+    put_is h o =
+        ap (λ (u : List ℕ). voice_put u channel h o) (sym own_is)
+        ∙ put_on (get_or v (voice_place channel 0) 0) (get_or v (voice_place channel 1) 0)
+            (get_or v (voice_place channel 2) 0) (get_or v (voice_place channel 3) 0)
+            (get_or v (voice_place channel 4) 0) (get_or v (voice_place channel 5) 0)
+            (get_or v (voice_place channel 6) 0) (get_or v (voice_place channel 7) 0)
+            (get_or v (voice_place channel 8) 0) (get_or v (voice_place channel 9) 0)
+            (get_or v (voice_place channel 10) 0) (get_or v (voice_place channel 11) 0)
+            (get_or v (voice_place channel 12) 0) (get_or v (voice_place channel 13) 0)
+            (get_or v (voice_place channel 14) 0) (get_or v (voice_place channel 15) 0) h o
+
+    -- The numbers can be read back.
+    pub laid_back : (h : Voice) (o : ℕ) → Fits h → voice_of (cells channel (laid h o) v) channel ≡ h
+    laid_back h o fits =
+        voice_seen (laid h o) refl
+        ∙ (λ i. record {
+            a = record {
+                phase = phase_back h.a.phase fits.0.0 i;
+                envelope = envelope_back h.a.envelope fits.0.1 i;
+                part = part_back h.a.part fits.0.2 i;
+            };
+            b = record {
+                phase = phase_back h.b.phase fits.1.0 i;
+                envelope = envelope_back h.b.envelope fits.1.1 i;
+                part = part_back h.b.part fits.1.2 i;
+            };
+            last = last_back h.last fits.2 i;
+            before = last_back h.before fits.3 i;
+        })
+
+    pub own_voice : voice_in
+            (sixteen (get_or v (voice_place channel 0) 0) (get_or v (voice_place channel 1) 0)
+                (get_or v (voice_place channel 2) 0) (get_or v (voice_place channel 3) 0)
+                (get_or v (voice_place channel 4) 0) (get_or v (voice_place channel 5) 0)
+                (get_or v (voice_place channel 6) 0) (get_or v (voice_place channel 7) 0)
+                (get_or v (voice_place channel 8) 0) (get_or v (voice_place channel 9) 0)
+                (get_or v (voice_place channel 10) 0) (get_or v (voice_place channel 11) 0)
+                (get_or v (voice_place channel 12) 0) (get_or v (voice_place channel 13) 0)
+                (get_or v (voice_place channel 14) 0) (get_or v (voice_place channel 15) 0))
+        ≡ voice_of v channel
+    own_voice =
+        sym (voice_seen
+            (sixteen (get_or v (voice_place channel 0) 0) (get_or v (voice_place channel 1) 0)
+                (get_or v (voice_place channel 2) 0) (get_or v (voice_place channel 3) 0)
+                (get_or v (voice_place channel 4) 0) (get_or v (voice_place channel 5) 0)
+                (get_or v (voice_place channel 6) 0) (get_or v (voice_place channel 7) 0)
+                (get_or v (voice_place channel 8) 0) (get_or v (voice_place channel 9) 0)
+                (get_or v (voice_place channel 10) 0) (get_or v (voice_place channel 11) 0)
+                (get_or v (voice_place channel 12) 0) (get_or v (voice_place channel 13) 0)
+                (get_or v (voice_place channel 14) 0) (get_or v (voice_place channel 15) 0)) refl)
+        ∙ ap (λ (u : List ℕ). voice_of u channel) own_is
+
+    -- ------------------------------------------------------------------------
+    -- A sample
+    -- ------------------------------------------------------------------------
+
+    mod _ (test : chip_byte v 8 ≡ 0) where
+
+        still_plain : (xs : List ℕ) → length xs ≡ 16 → chip_byte (cells channel xs v) 8 ≡ 0
+        still_plain xs size = unmoved xs 4104 size omega ∙ test
+
+        phased_other : (xs : List ℕ) (side p k : ℕ) → 2 < k
+            → get_or (phased side p xs) (side * 5 + k) 0 ≡ get_or xs (side * 5 + k) 0
+        phased_other xs side p k behind =
+            let l : ℕ = low (bit_and p 65535) in
+            let h : ℕ = high (bit_and p 65535) in
+            let j : ℕ = side * 5 + k in
+            let xs1 : List ℕ = set xs (side * 5 + 0) l in
+            let xs2 : List ℕ = set xs1 (side * 5 + 1) h in
+            get_or-set-ne xs2 (side * 5 + 2) j (p / 65536 % 256) 0 (λ e. omega only (e, behind))
+            ∙ get_or-set-ne xs1 (side * 5 + 1) j h 0 (λ e. omega only (e, behind))
+            ∙ get_or-set-ne xs (side * 5 + 0) j l 0 (λ e. omega only (e, behind))
+
+        advance_on : (xs : List ℕ) (side : ℕ) → length xs ≡ 16 → side ≤ 1
+            → vrc7_move (vrc7_turn (cells channel xs v) channel side) channel side
+                ≡ cells channel (advanced (tune_of v channel side (waves_of v)) (vram_word v 4108) side xs) v
+        advance_on xs side size s =
+            let t : Tune = tune_of v channel side (waves_of v) in
+            let number : ℕ = vram_word v 4108 in
+            let p : ℕ = bit_and ((side_in xs side).phase + t.step) 524287 in
+            let ys : List ℕ = phased side p xs in
+            let size_ys : length ys ≡ 16 = phased_size xs side p size in
+            let u : List ℕ = cells channel xs v in
+            let w : List ℕ = cells channel ys v in
+            let turned : vrc7_turn u channel side ≡ w =
+                turn_is u channel side (still_plain xs size)
+                ∙ ap₂ (λ (r : Side) (q : Tune). phase_put u channel side (bit_and (r.phase + q.step) 524287))
+                    (side_seen xs side size s) (tune_seen xs side size s)
+                ∙ phase_on xs side p size s in
+            let envelope : (side_of w channel side).envelope ≡ (side_in xs side).envelope =
+                ap (λ (r : Side). r.envelope) (side_seen ys side size_ys s)
+                ∙ ap (λ (x : ℕ). 127 - bit_and x 127) (phased_other xs side p 3 omega) in
+            let part : (side_of w channel side).part ≡ (side_in xs side).part =
+                ap (λ (r : Side). r.part) (side_seen ys side size_ys s)
+                ∙ ap (λ (x : ℕ). bit_and x 3) (phased_other xs side p 4 omega) in
+            let now : side_of w channel side
+                    ≡ record (side_in xs side) { phase = (side_of w channel side).phase } =
+                λ i. record { phase = (side_of w channel side).phase; envelope = envelope i; part = part i } in
+            let next : Side = side_next t number (side_in xs side) in
+            ap (λ (x : List ℕ). vrc7_move x channel side) turned
+            ∙ move_is w channel side (still_plain ys size_ys)
+            ∙ (λ i. move_put w channel side
+                (side_next (tune_seen ys side size_ys s i) (number_seen ys size_ys i) (now i)).part
+                (side_next (tune_seen ys side size_ys s i) (number_seen ys size_ys i) (now i)).envelope)
+            ∙ move_on ys side next.part next.envelope size_ys s
+
+        hear_on : (xs : List ℕ) → length xs ≡ 16
+            → heard_out (cells channel xs v) channel
+                ≡ cells channel (told (modulator_in (tunes_of v channel (waves_of v)) xs) xs) v
+        hear_on xs size =
+            let t : Tunes = tunes_of v channel (waves_of v) in
+            let u : List ℕ = cells channel xs v in
+            let at : ℕ = 4096 + 106 + channel * 4 in
+            let shape : vrc7_patch u channel 3 ≡ vrc7_patch v channel 3 = shape_seen xs size in
+            let last : vrc7_last u channel 0 ≡ last_in xs 0 = last_seen xs 0 size omega in
+            let before : vrc7_last u channel 1 ≡ last_in xs 1 = last_seen xs 1 size omega in
+            let back : opll_feedback (vrc7_patch u channel 3) (vrc7_last u channel 0) (vrc7_last u channel 1)
+                    ≡ opll_feedback t.feedback (last_in xs 0) (last_in xs 1) =
+                (λ i. opll_feedback (shape i) (last i) (before i))
+                ∙ feedback_is (vrc7_patch v channel 3) (last_in xs 0) (last_in xs 1) in
+            let loud : vrc7_attenuation u channel 0 ≡ side_attenuation t.a (side_in xs 0) =
+                loud_is u channel 0 (still_plain xs size)
+                ∙ ap₂ side_attenuation (tune_seen xs 0 size omega) (side_seen xs 0 size omega) in
+            let silent : vrc7_silent u channel 0 ≡ leb 124 (side_in xs 0).envelope =
+                silent_is u channel 0 (still_plain xs size)
+                ∙ ap (λ (s : Side). leb 124 s.envelope) (side_seen xs 0 size omega) in
+            let output : opll_modulator
+                        (vrc7_phase u channel 0
+                            + opll_feedback (vrc7_patch u channel 3) (vrc7_last u channel 0) (vrc7_last u channel 1))
+                        (not (eqb (bit_and (vrc7_patch u channel 3) 8) 0)) (vrc7_attenuation u channel 0)
+                        (vrc7_silent u channel 0)
+                    ≡ modulator_in t xs =
+                λ i. opll_modulator (top_seen xs 0 size omega i + back i) (not (eqb (bit_and (shape i) 8) 0)) (loud i)
+                    (silent i) in
+            let m : ℕ = (last_in xs 0 + 2048) % 4096 in
+            let o : ℕ = (modulator_in t xs + 2048) % 4096 in
+            let xs1 : List ℕ = set xs (10 + 2) (low m) in
+            let xs2 : List ℕ = set xs1 (10 + 3) (high m) in
+            let size2 : length xs2 ≡ 16 =
+                length-set xs1 (10 + 3) (high m) ∙ length-set xs (10 + 2) (low m) ∙ size in
+            ap₂ (λ (l r : ℕ). set_vram_word (set_vram_word u (at + 2) ((l + 2048) % 4096)) at ((r + 2048) % 4096))
+                last output
+            ∙ ap (λ (x : List ℕ). set_vram_word x at o) (word_on xs 2 (at + 2) m size omega omega)
+            ∙ word_on xs2 0 at o size2 omega omega
+
+        finish_on : (xs : List ℕ) → length xs ≡ 16
+            → carried_out (cells channel xs v) channel
+                ≡ cells channel (sent (carrier_in (tunes_of v channel (waves_of v)) xs) xs) v
+        finish_on xs size =
+            let t : Tunes = tunes_of v channel (waves_of v) in
+            let u : List ℕ = cells channel xs v in
+            let shape : vrc7_patch u channel 3 ≡ vrc7_patch v channel 3 = shape_seen xs size in
+            let last : vrc7_last u channel 0 ≡ last_in xs 0 = last_seen xs 0 size omega in
+            let loud : vrc7_attenuation u channel 1 ≡ side_attenuation t.b (side_in xs 1) =
+                loud_is u channel 1 (still_plain xs size)
+                ∙ ap₂ side_attenuation (tune_seen xs 1 size omega) (side_seen xs 1 size omega) in
+            let silent : vrc7_silent u channel 1 ≡ leb 124 (side_in xs 1).envelope =
+                silent_is u channel 1 (still_plain xs size)
+                ∙ ap (λ (s : Side). leb 124 s.envelope) (side_seen xs 1 size omega) in
+            let output : opll_carrier (vrc7_phase u channel 1 + 2 * vrc7_last u channel 0)
+                        (not (eqb (bit_and (vrc7_patch u channel 3) 16) 0)) (vrc7_attenuation u channel 1)
+                        (vrc7_silent u channel 1)
+                    ≡ carrier_in t xs =
+                λ i. opll_carrier (top_seen xs 1 size omega i + 2 * last i) (not (eqb (bit_and (shape i) 16) 0)) (loud i)
+                    (silent i) in
+            ap (λ (r : ℕ). set_vram_word u (4096 + 34 + channel * 2) ((r + 256) % 512)) output
+            ∙ sent_on xs (carrier_in t xs) size
+
+        start_on : (xs : List ℕ) (side : ℕ) → length xs ≡ 16 → side ≤ 1
+            → vrc7_start (cells channel xs v) channel side
+                ≡ cells channel (started (tune_of v channel side (waves_of v)) side xs) v
+        start_on xs side size s =
+            let t : Tune = tune_of v channel side (waves_of v) in
+            let u : List ℕ = cells channel xs v in
+            let at : ℕ = vrc7_place channel side in
+            let sudden : Bool = leb 60 t.rise in
+            let part : ℕ = cond sudden 2 1 in
+            let xs1 : List ℕ = set xs (side * 5 + 0) 0 in
+            let xs2 : List ℕ = set xs1 (side * 5 + 1) 0 in
+            let xs3 : List ℕ = set xs2 (side * 5 + 2) 0 in
+            let xs4 : List ℕ = set xs3 (side * 5 + 4) part in
+            let size1 : length xs1 ≡ 16 = length-set xs (side * 5 + 0) 0 ∙ size in
+            let size2 : length xs2 ≡ 16 = length-set xs1 (side * 5 + 1) 0 ∙ size1 in
+            let size3 : length xs3 ≡ 16 = length-set xs2 (side * 5 + 2) 0 ∙ size2 in
+            let size4 : length xs4 ≡ 16 = length-set xs3 (side * 5 + 4) part ∙ size3 in
+            let begun : set_chip_byte (set_chip_byte (set_vram_word u (4096 + at) 0) (at + 2) 0) (at + 4) part
+                    ≡ cells channel xs4 v =
+                ap (λ (x : List ℕ). mmc5_set_vram_flag (mmc5_set_vram_flag (mmc5_set_vram_flag x (4096 + at + 1) 0)
+                        (4096 + (at + 2)) 0) (4096 + (at + 4)) part)
+                    (wrote_side xs side 0 (4096 + at) 0 size s omega omega)
+                ∙ ap (λ (x : List ℕ). mmc5_set_vram_flag (mmc5_set_vram_flag x (4096 + (at + 2)) 0) (4096 + (at + 4)) part)
+                    (wrote_side xs1 side 1 (4096 + at + 1) 0 size1 s omega omega)
+                ∙ ap (λ (x : List ℕ). mmc5_set_vram_flag x (4096 + (at + 4)) part)
+                    (wrote_side xs2 side 2 (4096 + (at + 2)) 0 size2 s omega omega)
+                ∙ wrote_side xs3 side 4 (4096 + (at + 4)) part size3 s omega omega in
+            let rate : leb 60 (vrc7_attack_rate u channel side) ≡ sudden =
+                ap (λ (q : Tune). leb 60 q.rise) (tune_seen xs side size s) in
+            ap (λ (b : Bool).
+                    let begun = set_chip_byte (set_chip_byte (set_vram_word u (4096 + at) 0) (at + 2) 0) (at + 4) (cond b 2 1) in
+                    cond b (vrc7_set_envelope begun channel side 0) begun) rate
+            ∙ ap (λ (x : List ℕ). cond sudden (vrc7_set_envelope x channel side 0) x) begun
+            ∙ ending sudden xs4 size4
+          where
+            ending : (b : Bool) (ys : List ℕ) → length ys ≡ 16
+                → cond b (vrc7_set_envelope (cells channel ys v) channel side 0) (cells channel ys v)
+                    ≡ cells channel (set ys (side * 5 + 3) (cond b 127 (get_or ys (side * 5 + 3) 0))) v
+            ending true ys long =
+                wrote_side ys side 3 (4096 + (vrc7_place channel side + 3)) 127 long s omega omega
+            ending false ys long =
+                ap (λ (zs : List ℕ). cells channel zs v) (sym (set-get_or ys (side * 5 + 3) 0))
+
+        started_size : (t : Tune) (xs : List ℕ) (side : ℕ) → length xs ≡ 16 → length (started t side xs) ≡ 16
+        started_size t xs side size =
+            let sudden : Bool = leb 60 t.rise in
+            let xs1 : List ℕ = set xs (side * 5 + 0) 0 in
+            let xs2 : List ℕ = set xs1 (side * 5 + 1) 0 in
+            let xs3 : List ℕ = set xs2 (side * 5 + 2) 0 in
+            let on : List ℕ = set xs3 (side * 5 + 4) (cond sudden 2 1) in
+            length-set on (side * 5 + 3) (cond sudden 127 (get_or on (side * 5 + 3) 0))
+            ∙ length-set xs3 (side * 5 + 4) (cond sudden 2 1) ∙ length-set xs2 (side * 5 + 2) 0
+            ∙ length-set xs1 (side * 5 + 1) 0 ∙ length-set xs (side * 5 + 0) 0 ∙ size
+
+        begin_on : (xs : List ℕ) → length xs ≡ 16
+            → vrc7_begin (cells channel xs v) channel
+                ≡ cond (voice_begins (tunes_of v channel (waves_of v)) (side_in xs 1))
+                    (cells channel (started (tune_of v channel 1 (waves_of v)) 1
+                        (started (tune_of v channel 0 (waves_of v)) 0 xs)) v)
+                    (cells channel xs v)
+        begin_on xs size =
+            let u : List ℕ = cells channel xs v in
+            let first : List ℕ = started (tune_of v channel 0 (waves_of v)) 0 xs in
+            let size1 : length first ≡ 16 = started_size (tune_of v channel 0 (waves_of v)) xs 0 size in
+            let key : chip_byte u (22 + channel) ≡ chip_byte v (22 + channel) =
+                unmoved xs (4096 + (22 + channel)) size (omega only (inside)) in
+            let side : side_of u channel 1 ≡ side_in xs 1 = side_seen xs 1 size omega in
+            let begins : (not (eqb (bit_and (chip_byte u (22 + channel)) 16) 0) && eqb (side_of u channel 1).part 0
+                        && leb 124 (side_of u channel 1).envelope)
+                    ≡ voice_begins (tunes_of v channel (waves_of v)) (side_in xs 1) =
+                ap₂ (λ (k : ℕ) (s : Side). not (eqb (bit_and k 16) 0) && eqb s.part 0 && leb 124 s.envelope) key side in
+            let both : vrc7_start (vrc7_start u channel 0) channel 1
+                    ≡ cells channel (started (tune_of v channel 1 (waves_of v)) 1 first) v =
+                ap (λ (x : List ℕ). vrc7_start x channel 1) (start_on xs 0 size omega) ∙ start_on first 1 size1 omega in
+            ap₂ (λ (b : Bool) (x : List ℕ). cond b x u) begins both
+
+        modulate_on : (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 : ℕ)
+            → vrc7_modulate (cells channel (sixteen x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15) v) channel
+                ≡ cells channel
+                    (halfway (modulated (tunes_of v channel (waves_of v)) (vram_word v 4108)
+                            (voice_in (sixteen x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15)))
+                        x5 x6 x7 x8 x9 x14 x15) v
+        modulate_on x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 =
+            let t : Tunes = tunes_of v channel (waves_of v) in
+            let n : ℕ = vram_word v 4108 in
+            let xs : List ℕ = sixteen x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 in
+            let h : Voice = voice_in xs in
+            let a : Side = side_next t.a n h.a in
+            let zs : List ℕ = advanced t.a n 0 xs in
+            let fits : SideFits a = side_next_fits t.a n h.a omega (bit_and-le_right x4 3) in
+            let output : modulator_in t zs ≡ (modulated t n h).last =
+                λ i. opll_modulator (phase_top a.phase fits.0 i + opll_feedback t.feedback h.last h.before) t.a.half
+                    (side_attenuation t.a (record a { envelope = envelope_back a.envelope fits.1 i }))
+                    (leb 124 (envelope_back a.envelope fits.1 i)) in
+            ap (λ (u : List ℕ). heard_out u channel) (advance_on xs 0 refl omega)
+            ∙ hear_on zs refl
+            ∙ ap (λ (o : ℕ). cells channel (told o zs) v) output
+
+        ending_on : (w : Voice) (o0 o1 : ℕ) → SideFits w.b → w.last < 4096
+            → carried_out (cells channel (settled w o0 o1) v) channel
+                ≡ cells channel (laid w (voice_output (tunes_of v channel (waves_of v)) w)) v
+        ending_on w o0 o1 fits small =
+            let t : Tunes = tunes_of v channel (waves_of v) in
+            let zs : List ℕ = settled w o0 o1 in
+            let output : carrier_in t zs ≡ voice_output t w =
+                λ i. opll_carrier (phase_top w.b.phase fits.0 i + 2 * last_back w.last small i) t.b.half
+                    (side_attenuation t.b (record w.b { envelope = envelope_back w.b.envelope fits.1 i }))
+                    (leb 124 (envelope_back w.b.envelope fits.1 i)) in
+            finish_on zs refl ∙ ap (λ (o : ℕ). cells channel (sent o zs) v) output
+
+        carry_on : (h : Voice) (b0 b1 b2 b3 b4 o0 o1 : ℕ) → h.last < 4096
+            → vrc7_carry (cells channel (halfway h b0 b1 b2 b3 b4 o0 o1) v) channel
+                ≡ cells channel
+                    (laid
+                        (voice_carried (tunes_of v channel (waves_of v)) (vram_word v 4108)
+                            (record h { b = side_in (halfway h b0 b1 b2 b3 b4 o0 o1) 1 }))
+                        (voice_output (tunes_of v channel (waves_of v))
+                            (voice_carried (tunes_of v channel (waves_of v)) (vram_word v 4108)
+                                (record h { b = side_in (halfway h b0 b1 b2 b3 b4 o0 o1) 1 })))) v
+        carry_on h b0 b1 b2 b3 b4 o0 o1 small =
+            let t : Tunes = tunes_of v channel (waves_of v) in
+            let n : ℕ = vram_word v 4108 in
+            let ys : List ℕ = halfway h b0 b1 b2 b3 b4 o0 o1 in
+            let b : Side = side_in ys 1 in
+            let c : Voice = record h { b = b } in
+            let first : List ℕ = started t.b 1 (started t.a 0 ys) in
+            let envelope : b.envelope ≤ 127 = omega in
+            let part : b.part ≤ 3 = bit_and-le_right b4 3 in
+            elim (either (voice_begins t b)) [
+                inl begins ↦
+                    let sudden : Bool = leb 60 t.a.rise in
+                    let begun : Side = side_begun t.b b in
+                    let w : Voice = record h { a = side_begun t.a h.a; b = side_next t.b n begun } in
+                    let fits : SideFits w.b =
+                        side_next_fits t.b n begun (side_begun_fits t.b b envelope).1 (side_begun_fits t.b b envelope).2 in
+                    let same : voice_carried t n c ≡ w =
+                        λ i. record h {
+                            a = if_true (side_begun t.a h.a) h.a begins i;
+                            b = side_next t.b n (if_true (side_begun t.b b) b begins i);
+                        } in
+                    let bytes : advanced t.b n 1 first ≡ settled w o0 o1 =
+                        ap₂ (λ (e : ℕ) (s : Side).
+                                let q = side_next t.b n s in
+                                sixteen 0 0 0 e (cond sudden 2 1)
+                                    (low (bit_and q.phase 65535)) (high (bit_and q.phase 65535)) (q.phase / 65536 % 256)
+                                    ((127 - q.envelope) % 256) q.part
+                                    (low ((h.last + 2048) % 4096)) (high ((h.last + 2048) % 4096))
+                                    (low ((h.before + 2048) % 4096)) (high ((h.before + 2048) % 4096)) o0 o1)
+                            (begun_byte sudden h.a.envelope) (begun_side (leb 60 t.b.rise) b3) in
+                    ap (λ (u : List ℕ). carried_out (vrc7_move (vrc7_turn u channel 1) channel 1) channel)
+                        (begin_on ys refl ∙ if_true (cells channel first v) (cells channel ys v) begins)
+                    ∙ ap (λ (u : List ℕ). carried_out u channel) (advance_on first 1 refl omega)
+                    ∙ ap (λ (x : List ℕ). carried_out (cells channel x v) channel) bytes
+                    ∙ ending_on w o0 o1 fits small
+                    ∙ ap (λ (x : Voice). cells channel (laid x (voice_output t x)) v) (sym same)
+                | inr stays ↦
+                    let w : Voice = record h { b = side_next t.b n b } in
+                    let same : voice_carried t n c ≡ w =
+                        λ i. record h {
+                            a = if_false (side_begun t.a h.a) h.a stays i;
+                            b = side_next t.b n (if_false (side_begun t.b b) b stays i);
+                        } in
+                    ap (λ (u : List ℕ). carried_out (vrc7_move (vrc7_turn u channel 1) channel 1) channel)
+                        (begin_on ys refl ∙ if_false (cells channel first v) (cells channel ys v) stays)
+                    ∙ ap (λ (u : List ℕ). carried_out u channel) (advance_on ys 1 refl omega)
+                    ∙ ending_on w o0 o1 (side_next_fits t.b n b envelope part) small
+                    ∙ ap (λ (x : Voice). cells channel (laid x (voice_output t x)) v) (sym same)
+            ]
+
+        -- A sample of the channel is `voice_next` of its numbers.
+        pub channel_is : vrc7_channel v channel
+            ≡ cells channel
+                (laid (voice_next (tunes_of v channel (waves_of v)) (vram_word v 4108) (voice_of v channel))
+                    (voice_output (tunes_of v channel (waves_of v))
+                        (voice_next (tunes_of v channel (waves_of v)) (vram_word v 4108) (voice_of v channel)))) v
+        channel_is =
+            let t : Tunes = tunes_of v channel (waves_of v) in
+            let n : ℕ = vram_word v 4108 in
+            let x : ℕ → ℕ = λ k. get_or v (voice_place channel k) 0 in
+            let xs : List ℕ = sixteen (x 0) (x 1) (x 2) (x 3) (x 4) (x 5) (x 6) (x 7) (x 8) (x 9) (x 10) (x 11) (x 12) (x 13)
+                    (x 14) (x 15) in
+            let h : Voice = modulated t n (voice_in xs) in
+            let small : h.last < 4096 = heard_small t (record (voice_in xs) { a = side_next t.a n (voice_in xs).a }) in
+            ap (λ (u : List ℕ). vrc7_channel u channel) (sym own_is)
+            ∙ ap (λ (u : List ℕ). vrc7_carry u channel)
+                (modulate_on (x 0) (x 1) (x 2) (x 3) (x 4) (x 5) (x 6) (x 7) (x 8) (x 9) (x 10) (x 11) (x 12) (x 13) (x 14) (x 15))
+            ∙ carry_on h (x 5) (x 6) (x 7) (x 8) (x 9) (x 14) (x 15) small
+            ∙ ap (λ (w : Voice). cells channel (laid (voice_next t n w) (voice_output t (voice_next t n w))) v) own_voice
+
+-- ============================================================================
+-- Lists with the same bytes of a channel
+-- ============================================================================
+
+pub voice_same : (v w : List ℕ) (channel : ℕ) → channel < 6 → 4226 ≤ length v → 4226 ≤ length w
+    → ((j : ℕ) → j < 16 → get_or w (voice_place channel j) 0 ≡ get_or v (voice_place channel j) 0)
+    → voice_of w channel ≡ voice_of v channel
+voice_same v w channel inside long longer same =
+    sym (own_voice w channel inside longer)
+    ∙ (λ i. voice_in
+        (sixteen (same 0 omega i) (same 1 omega i) (same 2 omega i) (same 3 omega i) (same 4 omega i) (same 5 omega i)
+            (same 6 omega i) (same 7 omega i) (same 8 omega i) (same 9 omega i) (same 10 omega i) (same 11 omega i)
+            (same 12 omega i) (same 13 omega i) (same 14 omega i) (same 15 omega i)))
+    ∙ own_voice v channel inside long

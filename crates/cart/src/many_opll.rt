@@ -1,0 +1,466 @@
+//! Many samples of the FM chip on Konami's VRC7. https://www.nesdev.org/wiki/VRC7_audio
+//!
+//! Between two writes to it a channel's settings stay, the channels have nothing to do with each
+//! other, and only the last sample of a carrier is heard. A modulator that feeds back into itself has
+//! to be run through. Does what `vrc7_sample` does, in the same bytes: `specs/ManyVoice.antt` has
+//! what each function here is, and `specs/ManyChip.antt` that together they are the chip.
+#![dialect(Rust)]
+
+use crate::board::opll::{
+    opll_carrier, opll_fall, opll_feedback, opll_modulator, opll_rise, opll_scaling, opll_span, opll_step,
+    opll_tremolo,
+};
+use crate::board::sound::{chip_byte, set_chip_byte, set_vram_word, vram_word, CHIP};
+use crate::board::vrc7_sound::{
+    vrc7_attack_rate, vrc7_block, vrc7_envelope, vrc7_fall_rate, vrc7_frequency, vrc7_last, vrc7_patch, vrc7_place,
+    CYCLES, HELD, HIGH, LASTS, OUTPUTS, SAMPLES, TEST, TREMOLO, VIBRATO, VOLUME, VRC7_VRAM,
+};
+
+/// The phases go round after this.
+const TURN: usize = 0x7_FFFF;
+/// No sample has none of these bits.
+const NEVER: usize = 0xFFFF_FFFF;
+
+/// What the channels share: the number of the last sample, and where the two slow waves are.
+#[derive(Clone, Copy)]
+struct Waves {
+    number: usize,
+    tremolo: u8,
+    vibrato: u8,
+    ghost number_ok: { number < 65536 },
+}
+
+/// What an operator has from the registers and from the slow waves.
+#[derive(Clone, Copy)]
+struct Tune {
+    step: usize,
+    /// The rate at which the envelope rises, and the one at which it falls in each part.
+    rise: usize,
+    falls: [usize; 4],
+    /// Which samples may have it fall: those with none of these bits.
+    rests: [usize; 4],
+    sustain: usize,
+    /// The attenuation but for the envelope.
+    level: usize,
+    released: bool,
+    half: bool,
+    ghost step_ok: { step < 1048576 },
+    ghost rise_ok: { rise < 64 },
+    ghost level_ok: { level < 256 },
+    ghost rests_ok: { rests ≡ specs.opll_rests falls },
+}
+
+/// What each sample changes of an operator.
+#[derive(Clone, Copy)]
+struct Side {
+    phase: usize,
+    envelope: usize,
+    part: u8,
+    ghost phase_ok: { phase < 524288 },
+    ghost envelope_ok: { envelope < 128 },
+    ghost part_ok: { part < 4 },
+}
+
+/// A channel's settings: its modulator's, its carrier's, and how far the modulator feeds back into itself.
+#[derive(Clone, Copy)]
+struct Tunes {
+    a: Tune,
+    b: Tune,
+    feedback: u8,
+}
+
+/// A channel: its two operators, and the last two outputs of the modulator.
+#[derive(Clone, Copy)]
+struct Voice {
+    a: Side,
+    b: Side,
+    last: usize,
+    before: usize,
+    ghost last_ok: { last < 4096 },
+    ghost before_ok: { before < 4096 },
+}
+
+// ---- The slow waves ----
+
+fn waves_now(vram: &[u8]) -> Waves
+    ensures sem { result ≡ specs.waves_of vram.now }
+{
+    Waves { number: vram_word(vram, CHIP + SAMPLES), tremolo: chip_byte(vram, TREMOLO), vibrato: chip_byte(vram, VIBRATO) }
+}
+
+/// Where they are in the next sample.
+fn wave(w: Waves) -> Waves
+    ensures counted { result.number < 32768 }
+    ensures sem { result ≡ specs.wave_next w }
+{
+    let number = (w.number + 1) & 0x7FFF;
+    let tremolo = if number % 64 != 0 {
+        w.tremolo
+    } else if w.tremolo >= 209 {
+        0
+    } else {
+        w.tremolo + 1
+    };
+    let vibrato = if number % 1024 != 0 { w.vibrato } else { ((w.vibrato & 0x07) + 1) & 0x07 };
+    Waves { number, tremolo, vibrato }
+}
+
+/// Where they are `count` samples on. They stay between two that are multiples of 64.
+fn pass(from: Waves, count: u32) -> Waves
+    ensures sem { result ≡ specs.waves_after count from }
+{
+    let mut w = from;
+    let mut left = count as usize;
+    while left > 0 {
+        w = wave(w);
+        let room = 64 - w.number % 64;
+        let some = if room < left { room } else { left };
+        w.number += some - 1;
+        left -= some;
+    }
+    w
+}
+
+/// The counts that the channels share, `count` samples on.
+pub fn waves(vram: &mut [u8], count: u32)
+    ensures sem { vram.new ≡ specs.waved count vram.old }
+{
+    if count == 0 {
+        return;
+    }
+    let w = pass(waves_now(vram), count);
+    set_vram_word(vram, CHIP + SAMPLES, w.number);
+    set_chip_byte(vram, TREMOLO, w.tremolo);
+    set_chip_byte(vram, VIBRATO, w.vibrato);
+}
+
+// ---- A channel's settings ----
+
+/// The bits that are clear in the samples that may have an envelope fall at `rate`.
+fn rest_of(rate: usize) -> usize
+    ensures sem { result ≡ specs.opll_rest rate }
+{
+    let speed = rate / 4;
+    if speed == 0 {
+        NEVER
+    } else if speed > 12 {
+        0
+    } else {
+        opll_span(speed) - 1
+    }
+}
+
+fn level(vram: &[u8], channel: usize, side: usize, tremolo: u8) -> usize
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures small { result < 256 }
+    ensures sem { result ≡ specs.tune_level vram.now channel side tremolo }
+{
+    let level = vrc7_patch(vram, channel, 2 + side);
+    let own = if side == 0 {
+        2 * (level & 0x3F) as usize
+    } else {
+        8 * (chip_byte(vram, VOLUME + channel) & 0x0F) as usize
+    };
+    let scaling = opll_scaling(level >> 6, vrc7_frequency(vram, channel), vrc7_block(vram, channel));
+    let shakes = (vrc7_patch(vram, channel, side) & 0x80) != 0;
+    own + scaling + if shakes { opll_tremolo(tremolo as usize) } else { 0 }
+}
+
+fn step(vram: &[u8], channel: usize, side: usize, vibrato: u8) -> usize
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures small { result < 1048576 }
+    ensures sem { result ≡ specs.tune_step vram.now channel side vibrato }
+{
+    let flags = vrc7_patch(vram, channel, side);
+    let swing = if (flags & 0x40) != 0 { (vibrato & 0x07) as usize } else { 0 };
+    opll_step(vrc7_frequency(vram, channel), vrc7_block(vram, channel), flags, swing)
+}
+
+fn tune(vram: &[u8], channel: usize, side: usize, w: Waves) -> Tune
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures sem { result ≡ specs.tune_of vram.now channel side w }
+{
+    let falls = [
+        vrc7_fall_rate(vram, channel, side, 0),
+        vrc7_fall_rate(vram, channel, side, 1),
+        vrc7_fall_rate(vram, channel, side, 2),
+        vrc7_fall_rate(vram, channel, side, 3),
+    ];
+    let half = if side == 0 { 0x08 } else { 0x10 };
+    Tune {
+        step: step(vram, channel, side, w.vibrato),
+        rise: vrc7_attack_rate(vram, channel, side),
+        falls,
+        rests: [rest_of(falls[0]), rest_of(falls[1]), rest_of(falls[2]), rest_of(falls[3])],
+        sustain: (vrc7_patch(vram, channel, 6 + side) >> 4) as usize,
+        level: level(vram, channel, side, w.tremolo),
+        released: side == 1 && (chip_byte(vram, HIGH + channel) & 0x10) == 0,
+        half: (vrc7_patch(vram, channel, 3) & half) != 0,
+    }
+}
+
+fn tunes(vram: &[u8], channel: usize, w: Waves) -> Tunes
+    requires inside { channel < 6 }
+    ensures sem { result ≡ specs.tunes_of vram.now channel w }
+{
+    Tunes {
+        a: tune(vram, channel, 0, w),
+        b: tune(vram, channel, 1, w),
+        feedback: vrc7_patch(vram, channel, 3) & 0x07,
+    }
+}
+
+// ---- What the samples change ----
+
+fn side_of(vram: &[u8], channel: usize, side: usize) -> Side
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures sem { result ≡ specs.side_of vram.now channel side }
+{
+    let at = vrc7_place(channel, side);
+    let upper = (chip_byte(vram, at + 2) & 0x07) as usize;
+    Side {
+        phase: upper * 65536 + vram_word(vram, CHIP + at),
+        envelope: vrc7_envelope(vram, channel, side),
+        part: chip_byte(vram, at + 4) & 0x03,
+    }
+}
+
+fn voice_of(vram: &[u8], channel: usize) -> Voice
+    requires inside { channel < 6 }
+    ensures sem { result ≡ specs.voice_of vram.now channel }
+{
+    Voice {
+        a: side_of(vram, channel, 0),
+        b: side_of(vram, channel, 1),
+        last: vrc7_last(vram, channel, 0),
+        before: vrc7_last(vram, channel, 1),
+    }
+}
+
+fn put_side(vram: &mut [u8], channel: usize, side: usize, s: &Side)
+    requires inside { channel < 6 }
+    requires known_side { side < 2 }
+    ensures sem { vram.new ≡ specs.side_put vram.old channel side s.now }
+{
+    let at = vrc7_place(channel, side);
+    set_vram_word(vram, CHIP + at, s.phase & 0xFFFF);
+    set_chip_byte(vram, at + 2, (s.phase / 65536) as u8);
+    set_chip_byte(vram, at + 3, (127 - s.envelope) as u8);
+    set_chip_byte(vram, at + 4, s.part);
+}
+
+fn put_voice(vram: &mut [u8], channel: usize, v: &Voice, output: usize)
+    requires inside { channel < 6 }
+    requires small { output < 512 }
+    ensures sem { vram.new ≡ specs.voice_put vram.old channel v.now output }
+{
+    put_side(vram, channel, 0, &v.a);
+    put_side(vram, channel, 1, &v.b);
+    let at = CHIP + LASTS + channel * 4;
+    set_vram_word(vram, at, (v.last + 2048) % 4096);
+    set_vram_word(vram, at + 2, (v.before + 2048) % 4096);
+    set_vram_word(vram, CHIP + OUTPUTS + channel * 2, (output + 256) % 512);
+}
+
+// ---- A sample ----
+
+/// An operator goes on by sample `number`.
+#[inline(always)]
+fn advance(s: &mut Side, t: &Tune, number: usize)
+    ensures sem { s.new ≡ specs.side_next t.now number s.old }
+{
+    s.phase = (s.phase + t.step) & TURN;
+    if s.part == 1 && s.envelope == 0 {
+        s.part = 2;
+    } else if s.part == 2 && s.envelope / 8 == t.sustain {
+        s.part = 3;
+    }
+    let part = s.part as usize;
+    if part == 1 && !t.released {
+        s.envelope = opll_rise(s.envelope, t.rise, number);
+    } else if (number & t.rests[part]) == 0 {
+        s.envelope = opll_fall(s.envelope, t.falls[part], number);
+    }
+}
+
+/// Its attack begins, or is over at once if it is of the fastest.
+fn start(s: &mut Side, t: &Tune)
+    ensures sem { s.new ≡ specs.side_begun t.now s.old }
+{
+    s.phase = 0;
+    if t.rise >= 60 {
+        s.part = 2;
+        s.envelope = 0;
+    } else {
+        s.part = 1;
+    }
+}
+
+#[inline(always)]
+fn attenuation(s: &Side, t: &Tune) -> usize
+    ensures small { result < 128 }
+    ensures sem { result ≡ specs.side_attenuation t.now s.now }
+{
+    let sum = t.level + s.envelope;
+    if sum > 127 { 127 } else { sum }
+}
+
+/// What the modulator puts out.
+#[inline(always)]
+fn hear(v: &mut Voice, t: &Tunes)
+    ensures sem { v.new ≡ specs.voice_heard t.now v.old }
+{
+    let phase = v.a.phase / 512 + opll_feedback(t.feedback, v.last, v.before);
+    let output = opll_modulator(phase, t.a.half, attenuation(&v.a, &t.a), v.a.envelope >= 124);
+    v.before = v.last;
+    v.last = output;
+}
+
+/// The carrier's part of sample `number`. A new note begins when it has fallen silent.
+#[inline(always)]
+fn carry(v: &mut Voice, t: &Tunes, number: usize)
+    ensures sem { v.new ≡ specs.voice_carried t.now number v.old }
+{
+    if !t.b.released && v.b.part == 0 && v.b.envelope >= 124 {
+        start(&mut v.a, &t.a);
+        start(&mut v.b, &t.b);
+    }
+    advance(&mut v.b, &t.b, number);
+}
+
+/// What the carrier puts out.
+fn output(v: &Voice, t: &Tunes) -> usize
+    ensures small { result < 512 }
+    ensures sem { result ≡ specs.voice_output t.now v.now }
+{
+    opll_carrier(v.b.phase / 512 + 2 * v.last, t.b.half, attenuation(&v.b, &t.b), v.b.envelope >= 124)
+}
+
+/// Sample `number` of a channel.
+fn sample(v: &mut Voice, t: &Tunes, number: usize)
+    ensures sem { v.new ≡ specs.voice_next t.now number v.old }
+{
+    advance(&mut v.a, &t.a, number);
+    hear(v, t);
+    carry(v, t, number);
+}
+
+/// The same but for a modulator's output that nothing will hear.
+#[inline(always)]
+fn quick(v: &mut Voice, t: &Tunes, number: usize)
+    ensures sem { v.new ≡ specs.voice_quick t.now number v.old }
+{
+    advance(&mut v.a, &t.a, number);
+    if t.feedback != 0 {
+        hear(v, t);
+    }
+    carry(v, t, number);
+}
+
+// ---- Many samples ----
+
+/// Whether nothing but the phase will move until the next write.
+#[inline(always)]
+fn still(s: &Side, t: &Tune) -> bool
+    ensures sem { result ≡ specs.side_still t.now s.now }
+{
+    s.envelope == 127 && (s.part != 1 || t.released) && (s.part != 2 || t.sustain != 15)
+}
+
+#[inline(always)]
+fn all_still(v: &Voice, t: &Tunes) -> bool
+    ensures sem { result ≡ specs.voice_still t.now v.now }
+{
+    still(&v.a, &t.a) && still(&v.b, &t.b) && (t.b.released || v.b.part != 0)
+}
+
+/// `count` samples of an operator that is still.
+fn turn(s: &mut Side, t: &Tune, count: usize)
+    requires few { count ≤ 64 }
+    ensures sem { s.new ≡ specs.side_turned t.now count s.old }
+{
+    s.phase = (s.phase + count * t.step) & TURN;
+}
+
+/// `count` samples, the first with number `first`, in which the settings stay.
+fn go_on(v: &mut Voice, t: &Tunes, first: usize, count: usize)
+    requires few { count ≤ 64 }
+    requires counted { first < 32768 }
+    ensures sem { v.new ≡ specs.voice_run t.now first count v.old }
+{
+    let mut n: usize = 0;
+    while n + 2 < count {
+        if all_still(v, t) {
+            // The modulator puts out nothing.
+            turn(&mut v.a, &t.a, count - n);
+            turn(&mut v.b, &t.b, count - n);
+            v.last = 2048;
+            v.before = 2048;
+            return;
+        }
+        quick(v, t, first + n);
+        n += 1;
+    }
+    if n + 2 == count {
+        sample(v, t, first + n);
+        n += 1;
+    }
+    if n < count {
+        sample(v, t, first + n);
+    }
+}
+
+/// Samples of one channel, up to the `to`th from those that the shared counts have had. It has had
+/// `from` of them already.
+pub fn run(vram: &mut [u8], channel: usize, from: u32, to: u32)
+    requires inside { channel < 6 }
+    ensures sem { vram.new ≡ specs.channel_run channel from to vram.old }
+{
+    if to <= from {
+        return;
+    }
+    let mut w = pass(waves_now(vram), from);
+    let mut v = voice_of(vram, channel);
+    let mut heard: usize = 0;
+    let mut left = (to - from) as usize;
+    while left > 0 {
+        // The tremolo moves with every 64th sample.
+        w = wave(w);
+        let t = tunes(vram, channel, w);
+        let room = 64 - w.number % 64;
+        let some = if room < left { room } else { left };
+        go_on(&mut v, &t, w.number, some);
+        heard = output(&v, &t);
+        w.number += some - 1;
+        left -= some;
+    }
+    put_voice(vram, channel, &v, heard);
+}
+
+/// Whether the chip runs, with nothing tested, and its cycles are counted as they are from power-on.
+pub fn plain(vram: &[u8]) -> bool
+    ensures sem { result ≡ specs.vrc7_plain vram.now }
+{
+    vram.len() >= VRC7_VRAM && chip_byte(vram, TEST) == 0 && chip_byte(vram, HELD) == 0 && chip_byte(vram, CYCLES) <= 35
+}
+
+/// `vrc7_sample`, `count` times, on a chip whose test register is 0.
+pub fn samples(vram: &mut [u8], count: u32)
+    requires long { 4226 ≤ length vram.old }
+    requires untested { specs.chip_byte vram.old 8 ≡ 0 }
+    ensures sem { vram.new ≡ specs.vrc7_samples count vram.old }
+{
+    if count == 0 {
+        return;
+    }
+    let mut channel: usize = 0;
+    while channel < 6 {
+        run(vram, channel, 0, count);
+        channel += 1;
+    }
+    waves(vram, count);
+}

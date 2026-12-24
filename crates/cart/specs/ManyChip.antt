@@ -1,0 +1,772 @@
+-- The VRC7's chip, many samples at once. https://www.nesdev.org/wiki/VRC7_audio
+--
+-- `ManyChannel.antt` has one channel's sample in numbers. The channels have no byte in common, and share only
+-- the slow waves, which no channel moves. So each channel can have all of its samples before the next one has
+-- its first, and the waves can have theirs last (`vrc7_samples_are`). Channels that are ahead of the others
+-- by some samples need no more than the rest of them (`runs_joined`).
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.specs.Iterate use either, if_false, if_true, iterate, iterate_none, iterate_step
+from Rattle.cart.specs.ManyBank use
+    Different, bank, bank_again, bank_beside, bank_kept, bank_length, bank_own, bank_seen, bank_swap, bank_wrote,
+    own_four
+from Rattle.cart.specs.ManyCells use high, low, word_back
+from Rattle.cart.specs.ManyChannel use
+    Fits, Rough, SameSettings, Settings, cells, channel_is, fits_rough, laid, laid_back, next_fits, place_bounds,
+    places_apart, put_is, same_settings, settings_below, tunes_same, unmoved, voice_place, voice_rough, voice_same,
+    waves_seen
+from Rattle.cart.specs.ManyVoice use
+    channel_run, channels_run, channels_run_next, channels_run_none, tunes_of, voice_from, voice_from_append,
+    voice_from_next, voice_from_none, voice_next, voice_of, voice_output, wave_next, waved, waves_after,
+    waves_after_next, waves_after_none, waves_of, waves_put, waves_total
+from Rattle.cart.specs.Opll use vrc7_channel, vrc7_sample, vrc7_waves
+from Rattle.cart.specs.Sound use chip_byte, set_chip_byte, set_vram_word, vram_word
+from Rattle.cart.types use
+    many_opll-Tunes as Tunes,
+    many_opll-Voice as Voice,
+    many_opll-Waves as Waves
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, leb, length, not, refl, true, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌,
+    ◌≢◌, ◌≤◌, ◌||◌, ◌⊎◌, ◌∷◌
+from native.Bits use bit_and-le_right
+from native.List use get_or, get_or-set-ne, length-set, set, set-get_or
+from std.Logic use inl, inr
+from std.Path use ap, ap₂, subst, sym, ◌∙◌
+
+abbrev pub Long : List ℕ → Type 0
+Long v = 4226 ≤ length v
+
+-- What no sample changes: the registers, and the counts other than the slow waves'.
+abbrev pub Kept : List ℕ → List ℕ → Type 0
+Kept v w = (i : ℕ) → (i < 4108) ⊎ ((4112 ≤ i) × (i < 4130)) → mmc5_vram_byte w i ≡ mmc5_vram_byte v i
+
+pub kept_settings : (v w : List ℕ) (channel : ℕ) → channel < 6 → Kept v w → SameSettings channel v w
+kept_settings v w channel inside kept i there =
+    kept i (elim (settings_below channel i inside there) [
+        inl first ↦ inl (omega only (first))
+        | inr second ↦ inr second
+    ])
+
+-- ============================================================================
+-- The slow waves' four bytes
+-- ============================================================================
+
+abbrev wave_place : ℕ → ℕ
+wave_place j = 4108 + j
+
+wave_differ : Different wave_place 4
+wave_differ i j first second other same = other (omega only (same))
+
+abbrev wave_bytes : Waves → List ℕ
+wave_bytes w = low w.number ∷ high w.number ∷ w.tremolo ∷ w.vibrato ∷ []
+
+abbrev wave_cells : List ℕ → List ℕ → List ℕ
+wave_cells xs v = bank wave_place 0 xs v
+
+own_waves : (v : List ℕ)
+    → wave_cells (get_or v 4108 0 ∷ get_or v 4109 0 ∷ get_or v 4110 0 ∷ get_or v 4111 0 ∷ []) v ≡ v
+own_waves v = ap (λ (xs : List ℕ). wave_cells xs v) (sym (own_four wave_place v)) ∙ bank_own wave_place 0 4 v
+
+put_four : (v : List ℕ) (x0 x1 x2 x3 : ℕ) (w : Waves)
+    → waves_put (wave_cells (x0 ∷ x1 ∷ x2 ∷ x3 ∷ []) v) w ≡ wave_cells (wave_bytes w) v
+put_four v x0 x1 x2 x3 w =
+    let l : ℕ = low w.number in
+    let h : ℕ = high w.number in
+    ap (λ (u : List ℕ).
+            mmc5_set_vram_flag (mmc5_set_vram_flag (mmc5_set_vram_flag u 4109 h) 4110 w.tremolo) 4111 w.vibrato)
+        (bank_wrote wave_place 4 (x0 ∷ x1 ∷ x2 ∷ x3 ∷ []) v 4108 0 l wave_differ refl omega refl)
+    ∙ ap (λ (u : List ℕ). mmc5_set_vram_flag (mmc5_set_vram_flag u 4110 w.tremolo) 4111 w.vibrato)
+        (bank_wrote wave_place 4 (l ∷ x1 ∷ x2 ∷ x3 ∷ []) v 4109 1 h wave_differ refl omega refl)
+    ∙ ap (λ (u : List ℕ). mmc5_set_vram_flag u 4111 w.vibrato)
+        (bank_wrote wave_place 4 (l ∷ h ∷ x2 ∷ x3 ∷ []) v 4110 2 w.tremolo wave_differ refl omega refl)
+    ∙ bank_wrote wave_place 4 (l ∷ h ∷ w.tremolo ∷ x3 ∷ []) v 4111 3 w.vibrato wave_differ refl omega refl
+
+waves_put_is : (v : List ℕ) (w : Waves) → waves_put v w ≡ wave_cells (wave_bytes w) v
+waves_put_is v w =
+    ap (λ (u : List ℕ). waves_put u w) (sym (own_waves v))
+    ∙ put_four v (get_or v 4108 0) (get_or v 4109 0) (get_or v 4110 0) (get_or v 4111 0) w
+
+waves_back : (v : List ℕ) (w : Waves) → Long v → w.number < 65536 → waves_of (wave_cells (wave_bytes w) v) ≡ w
+waves_back v w long small =
+    let seen : (j : ℕ) → j < 4 → mmc5_vram_byte (wave_cells (wave_bytes w) v) (4108 + j) ≡ get_or (wave_bytes w) j 0 =
+        λ j below. bank_seen wave_place 4 (wave_bytes w) v (4108 + j) j wave_differ refl below refl
+            (omega only (long, below)) in
+    let number : vram_word (wave_cells (wave_bytes w) v) 4108 ≡ w.number =
+        ap₂ (λ (h l : ℕ). h * 256 + l) (seen 1 omega) (seen 0 omega) ∙ word_back w.number small in
+    λ i. record { number = number i; tremolo = seen 2 omega i; vibrato = seen 3 omega i }
+
+beside_waves : (v xs : List ℕ) (i : ℕ) → length xs ≡ 4 → (i < 4108) ⊎ (4112 ≤ i)
+    → mmc5_vram_byte (wave_cells xs v) i ≡ mmc5_vram_byte v i
+beside_waves v xs i size out =
+    bank_kept wave_place xs v i (λ j from past same.
+        elim out [
+            inl before ↦ omega only (same, before)
+            | inr after ↦ omega only (same, after, past, size)
+        ])
+
+waves_length : (v xs : List ℕ) → Long v → Long (wave_cells xs v)
+waves_length v xs long = omega only (long, bank_length wave_place 0 xs v)
+
+waves_voice : (v xs : List ℕ) (channel : ℕ) → channel < 6 → Long v → length xs ≡ 4
+    → voice_of (wave_cells xs v) channel ≡ voice_of v channel
+waves_voice v xs channel inside long size =
+    voice_same v (wave_cells xs v) channel inside long (waves_length v xs long)
+        (λ j small. beside_waves v xs (voice_place channel j) size
+            (inr (omega only ((place_bounds channel j inside small).0))))
+
+-- The waves' bytes and a channel's can be written in either order.
+waves_pass : (v xs ys : List ℕ) (channel : ℕ) → channel < 6 → length xs ≡ 4 → length ys ≡ 16
+    → wave_cells xs (cells channel ys v) ≡ cells channel ys (wave_cells xs v)
+waves_pass v xs ys channel inside four size =
+    bank_swap wave_place (voice_place channel) 0 0 xs ys v (λ j from past k first last same.
+        let bound : 4130 ≤ voice_place channel k = (place_bounds channel k inside (omega only (last, size))).0 in
+        omega only (same, bound, past, four))
+
+-- ---- `waved` ----
+
+waved_is : (n : ℕ) (v : List ℕ) → 0 < n → waved n v ≡ wave_cells (wave_bytes (waves_after n (waves_of v))) v
+waved_is n v some =
+    let more : eqb n 0 ≡ false = grind only (some) in
+    if_false v (waves_put v (waves_after n (waves_of v))) more ∙ waves_put_is v (waves_after n (waves_of v))
+
+after_small : (n : ℕ) (w : Waves) → 0 < n → (waves_after n w).number < 65536
+after_small zero w some = absurd (omega only (some))
+after_small (suc n) w some =
+    let last : ℕ = (waves_after n w).number in
+    let next : (waves_after (suc n) w).number ≡ bit_and (last + 1) 32767 =
+        ap (λ (u : Waves). u.number) (waves_after_next n w) in
+    omega only (next, bit_and-le_right (last + 1) 32767)
+
+pub waved_length : (n : ℕ) (v : List ℕ) → length (waved n v) ≡ length v
+waved_length zero v = refl
+waved_length (suc n) v =
+    ap length (waved_is (suc n) v omega)
+    ∙ bank_length wave_place 0 (wave_bytes (waves_after (suc n) (waves_of v))) v
+
+pub waved_beside : (n : ℕ) (v : List ℕ) (i : ℕ) → (i < 4108) ⊎ (4112 ≤ i)
+    → mmc5_vram_byte (waved n v) i ≡ mmc5_vram_byte v i
+waved_beside zero v i out = refl
+waved_beside (suc n) v i out =
+    ap (λ (u : List ℕ). mmc5_vram_byte u i) (waved_is (suc n) v omega)
+    ∙ beside_waves v (wave_bytes (waves_after (suc n) (waves_of v))) i refl out
+
+pub waved_kept : (n : ℕ) (v : List ℕ) → Kept v (waved n v)
+waved_kept n v i there =
+    waved_beside n v i (elim there [
+        inl first ↦ inl first
+        | inr second ↦ inr second.0
+    ])
+
+pub waved_waves : (n : ℕ) (v : List ℕ) → Long v → waves_of (waved n v) ≡ waves_after n (waves_of v)
+waved_waves zero v long = sym (waves_after_none (waves_of v))
+waved_waves (suc n) v long =
+    ap waves_of (waved_is (suc n) v omega)
+    ∙ waves_back v (waves_after (suc n) (waves_of v)) long (after_small (suc n) (waves_of v) omega)
+
+pub waved_voice : (n : ℕ) (v : List ℕ) (channel : ℕ) → channel < 6 → Long v
+    → voice_of (waved n v) channel ≡ voice_of v channel
+waved_voice zero v channel inside long = refl
+waved_voice (suc n) v channel inside long =
+    ap (λ (u : List ℕ). voice_of u channel) (waved_is (suc n) v omega)
+    ∙ waves_voice v (wave_bytes (waves_after (suc n) (waves_of v))) channel inside long refl
+
+pub waved_total : (m n : ℕ) (v : List ℕ) → Long v → waved n (waved m v) ≡ waved (m + n) v
+waved_total zero n v long =
+    let none : n ≡ 0 + n = omega in
+    ap (λ (k : ℕ). waved k v) none
+waved_total (suc m) zero v long =
+    let none : suc m ≡ suc m + 0 = omega in
+    ap (λ (k : ℕ). waved k v) none
+waved_total (suc m) (suc n) v long =
+    let w : Waves = waves_of v in
+    let first : List ℕ = wave_bytes (waves_after (suc m) w) in
+    let u : List ℕ = wave_cells first v in
+    ap (waved (suc n)) (waved_is (suc m) v omega)
+    ∙ waved_is (suc n) u omega
+    ∙ ap (λ (x : Waves). wave_cells (wave_bytes (waves_after (suc n) x)) u)
+        (waves_back v (waves_after (suc m) w) long (after_small (suc m) w omega))
+    ∙ bank_again wave_place 4 0 first (wave_bytes (waves_after (suc n) (waves_after (suc m) w))) v wave_differ omega refl
+    ∙ ap (λ (x : Waves). wave_cells (wave_bytes x) v) (waves_total (suc m) (suc n) w)
+    ∙ sym (waved_is (suc m + suc n) v omega)
+
+waved_long : (n : ℕ) (v : List ℕ) → Long v → Long (waved n v)
+waved_long n v long = omega only (long, waved_length n v)
+
+-- ============================================================================
+-- Runs of one channel
+-- ============================================================================
+
+abbrev run_voice : List ℕ → (channel from to : ℕ) → Voice
+run_voice v channel from to = voice_from v channel (waves_of v) from (to - from) (voice_of v channel)
+
+abbrev run_bytes : List ℕ → (channel from to : ℕ) → List ℕ
+run_bytes v channel from to =
+    laid (run_voice v channel from to)
+        (voice_output (tunes_of v channel (waves_after to (waves_of v))) (run_voice v channel from to))
+
+pub run_none : (channel from to : ℕ) (v : List ℕ) → to ≤ from → channel_run channel from to v ≡ v
+run_none channel from to v none =
+    let past : leb to from ≡ true = grind only (none) in
+    if_true v _ past
+
+run_is : (channel from to : ℕ) (v : List ℕ) → channel < 6 → Long v → from < to
+    → channel_run channel from to v ≡ cells channel (run_bytes v channel from to) v
+run_is channel from to v inside long some =
+    let more : leb to from ≡ false = grind only (some) in
+    if_false v _ more
+    ∙ put_is v channel inside long (run_voice v channel from to)
+        (voice_output (tunes_of v channel (waves_after to (waves_of v))) (run_voice v channel from to))
+
+-- What a run looks at.
+abbrev SameNumbers : (channel : ℕ) → List ℕ → List ℕ → Type 0
+SameNumbers channel v w =
+    (SameSettings channel v w) × (waves_of w ≡ waves_of v) × (voice_of w channel ≡ voice_of v channel)
+
+pub from_same : (v w : List ℕ) (channel : ℕ) (u : Waves) (from n : ℕ) (s : Voice) → SameSettings channel v w
+    → voice_from w channel u from n s ≡ voice_from v channel u from n s
+from_same v w channel u from zero s same =
+    voice_from_none w channel u from s ∙ sym (voice_from_none v channel u from s)
+from_same v w channel u from (suc n) s same =
+    let now : Waves = waves_after (from + suc n) u in
+    voice_from_next w channel u from n s
+    ∙ ap₂ (λ (t : Tunes) (x : Voice). voice_next t now.number x) (tunes_same v w channel now same)
+        (from_same v w channel u from n s same)
+    ∙ sym (voice_from_next v channel u from n s)
+
+bytes_same : (v w : List ℕ) (channel from to : ℕ) → SameNumbers channel v w
+    → run_bytes w channel from to ≡ run_bytes v channel from to
+bytes_same v w channel from to same =
+    let voice : run_voice w channel from to ≡ run_voice v channel from to =
+        ap₂ (λ (u : Waves) (s : Voice). voice_from w channel u from (to - from) s) same.1 same.2
+        ∙ from_same v w channel (waves_of v) from (to - from) (voice_of v channel) same.0 in
+    let tunes : tunes_of w channel (waves_after to (waves_of w)) ≡ tunes_of v channel (waves_after to (waves_of v)) =
+        ap (λ (u : Waves). tunes_of w channel (waves_after to u)) same.1
+        ∙ tunes_same v w channel (waves_after to (waves_of v)) same.0 in
+    ap₂ (λ (h : Voice) (t : Tunes). laid h (voice_output t h)) voice tunes
+
+cells_long : (v xs : List ℕ) (channel : ℕ) → Long v → Long (cells channel xs v)
+cells_long v xs channel long = omega only (long, bank_length (voice_place channel) 0 xs v)
+
+pub run_length : (channel from to : ℕ) (v : List ℕ) → channel < 6 → Long v
+    → length (channel_run channel from to v) ≡ length v
+run_length channel from to v inside long =
+    elim (either (leb to from)) [
+        inl past ↦ ap length (if_true v _ past)
+        | inr more ↦
+            let some : from < to = grind only (more) in
+            ap length (run_is channel from to v inside long some)
+            ∙ bank_length (voice_place channel) 0 (run_bytes v channel from to) v
+    ]
+
+pub run_kept : (channel from to : ℕ) (v : List ℕ) → channel < 6 → Long v → Kept v (channel_run channel from to v)
+run_kept channel from to v inside long i there =
+    elim (either (leb to from)) [
+        inl past ↦ ap (λ (u : List ℕ). mmc5_vram_byte u i) (if_true v _ past)
+        | inr more ↦
+            let some : from < to = grind only (more) in
+            let before : i < 4130 = elim there [
+                inl first ↦ omega only (first)
+                | inr second ↦ second.1
+            ] in
+            ap (λ (u : List ℕ). mmc5_vram_byte u i) (run_is channel from to v inside long some)
+            ∙ unmoved v channel inside long (run_bytes v channel from to) i refl before
+    ]
+
+-- ---- Two channels ----
+
+other_channel : (v : List ℕ) (a b : ℕ) (xs : List ℕ) → a < 6 → b < 6 → a ≢ b → Long v → length xs ≡ 16
+    → SameNumbers a v (cells b xs v)
+other_channel v a b xs a6 b6 apart long size =
+    ( same_settings v b b6 long a xs a6 size
+    , waves_seen v b b6 long xs size
+    , voice_same v (cells b xs v) a a6 long (cells_long v xs b long)
+        (λ j small. bank_kept (voice_place b) xs v (voice_place a j) (λ k from past same.
+            apart (sym (places_apart b a k j b6 a6 (omega only (size, past)) small same).0)))
+    )
+
+cells_pass : (v xs ys : List ℕ) (a b : ℕ) → a < 6 → b < 6 → a ≢ b → length xs ≡ 16 → length ys ≡ 16
+    → cells a xs (cells b ys v) ≡ cells b ys (cells a xs v)
+cells_pass v xs ys a b a6 b6 apart sizex sizey =
+    bank_swap (voice_place a) (voice_place b) 0 0 xs ys v (λ j from past k first last same.
+        apart (sym (places_apart b a k j b6 a6 (omega only (last, sizey)) (omega only (past, sizex)) same).0))
+
+pub runs_pass : (a b from to start end : ℕ) (v : List ℕ) → a < 6 → b < 6 → a ≢ b → Long v
+    → channel_run a from to (channel_run b start end v) ≡ channel_run b start end (channel_run a from to v)
+runs_pass a b from to start end v a6 b6 apart long =
+    elim (either (leb to from)) [
+        inl past ↦
+            let none : to ≤ from = grind only (past) in
+            run_none a from to (channel_run b start end v) none
+            ∙ ap (channel_run b start end) (sym (run_none a from to v none))
+        | inr more ↦ elim (either (leb end start)) [
+            inl past ↦
+                let none : end ≤ start = grind only (past) in
+                ap (channel_run a from to) (run_none b start end v none)
+                ∙ sym (run_none b start end (channel_run a from to v) none)
+            | inr further ↦
+                let some : from < to = grind only (more) in
+                let any : start < end = grind only (further) in
+                let other : b ≢ a = λ same. apart (sym same) in
+                let xs : List ℕ = run_bytes v a from to in
+                let ys : List ℕ = run_bytes v b start end in
+                ap (channel_run a from to) (run_is b start end v b6 long any)
+                ∙ run_is a from to (cells b ys v) a6 (cells_long v ys b long) some
+                ∙ ap (λ (x : List ℕ). cells a x (cells b ys v))
+                    (bytes_same v (cells b ys v) a from to (other_channel v a b ys a6 b6 apart long refl))
+                ∙ cells_pass v xs ys a b a6 b6 apart refl refl
+                ∙ sym (ap (λ (x : List ℕ). cells b x (cells a xs v))
+                    (bytes_same v (cells a xs v) b start end (other_channel v b a xs b6 a6 other long refl)))
+                ∙ sym (run_is b start end (cells a xs v) b6 (cells_long v xs a long) any)
+                ∙ sym (ap (channel_run b start end) (run_is a from to v a6 long some))
+        ]
+    ]
+
+-- ---- One run after another ----
+
+from_rough : (v : List ℕ) (channel : ℕ) (w : Waves) (from n : ℕ) (s : Voice) → Rough s
+    → Rough (voice_from v channel w from n s)
+from_rough v channel w from zero s rough =
+    subst Rough (sym (voice_from_none v channel w from s)) rough
+from_rough v channel w from (suc n) s rough =
+    let now : Waves = waves_after (from + suc n) w in
+    let last : Voice = voice_from v channel w from n s in
+    let t : Tunes = tunes_of v channel now in
+    subst Rough (sym (voice_from_next v channel w from n s))
+        (fits_rough (voice_next t now.number last)
+            (next_fits t now.number last (from_rough v channel w from n s rough)))
+
+from_fits : (v : List ℕ) (channel : ℕ) (w : Waves) (from n : ℕ) (s : Voice) → Rough s → 0 < n
+    → Fits (voice_from v channel w from n s)
+from_fits v channel w from zero s rough some = absurd (omega only (some))
+from_fits v channel w from (suc n) s rough some =
+    let now : Waves = waves_after (from + suc n) w in
+    subst Fits (sym (voice_from_next v channel w from n s))
+        (next_fits (tunes_of v channel now) now.number (voice_from v channel w from n s)
+            (from_rough v channel w from n s rough))
+
+pub runs_join : (channel a b c : ℕ) (v : List ℕ) → channel < 6 → Long v → a ≤ b → b ≤ c
+    → channel_run channel b c (channel_run channel a b v) ≡ channel_run channel a c v
+runs_join k a b c v inside long first second =
+    elim (either (leb b a)) [
+        inl past ↦
+            let none : b ≤ a = grind only (past) in
+            let same : b ≡ a = omega only (none, first) in
+            ap (channel_run k b c) (if_true v _ past) ∙ ap (λ (x : ℕ). channel_run k x c v) same
+        | inr more ↦ elim (either (leb c b)) [
+            inl past ↦
+                let none : c ≤ b = grind only (past) in
+                let same : b ≡ c = omega only (none, second) in
+                run_none k b c (channel_run k a b v) none ∙ ap (λ (x : ℕ). channel_run k a x v) same
+            | inr further ↦
+                let some : a < b = grind only (more) in
+                let any : b < c = grind only (further) in
+                let all : a < c = omega only (some, any) in
+                let w : Waves = waves_of v in
+                let s : Voice = voice_of v k in
+                let h : Voice = run_voice v k a b in
+                let o : ℕ = voice_output (tunes_of v k (waves_after b w)) h in
+                let u : List ℕ = cells k (laid h o) v in
+                let fits : Fits h = from_fits v k w a (b - a) s (voice_rough v k) (omega only (some)) in
+                let settings : SameSettings k v u = same_settings v k inside long k (laid h o) inside refl in
+                let waves : waves_of u ≡ w = waves_seen v k inside long (laid h o) refl in
+                let there : b ≡ a + (b - a) = omega only (first) in
+                let count : b - a + (c - b) ≡ c - a = omega only (first, second) in
+                let voice : run_voice u k b c ≡ run_voice v k a c =
+                    ap₂ (λ (x : Waves) (y : Voice). voice_from u k x b (c - b) y) waves (laid_back v k inside long h o fits)
+                    ∙ from_same v u k w b (c - b) h settings
+                    ∙ ap (λ (x : ℕ). voice_from v k w x (c - b) h) there
+                    ∙ voice_from_append v k w a (b - a) (c - b) s
+                    ∙ ap (λ (x : ℕ). voice_from v k w a x s) count in
+                let tunes : tunes_of u k (waves_after c (waves_of u)) ≡ tunes_of v k (waves_after c w) =
+                    ap (λ (x : Waves). tunes_of u k (waves_after c x)) waves
+                    ∙ tunes_same v u k (waves_after c w) settings in
+                ap (channel_run k b c) (run_is k a b v inside long some)
+                ∙ run_is k b c u inside (cells_long v (laid h o) k long) any
+                ∙ ap₂ (λ (x : Voice) (t : Tunes). cells k (laid x (voice_output t x)) u) voice tunes
+                ∙ bank_again (voice_place k) 16 0 (laid h o) (run_bytes v k a c) v
+                    (λ i j low1 low2 other same. other (places_apart k k i j inside inside low1 low2 same).1) omega refl
+                ∙ sym (run_is k a c v inside long all)
+        ]
+    ]
+
+-- ---- After samples of the slow waves ----
+
+from_waved : (v : List ℕ) (channel m from n : ℕ) (w : Waves) (s : Voice)
+    → voice_from v channel (waves_after m w) from n s ≡ voice_from v channel w (m + from) n s
+from_waved v channel m from zero w s =
+    voice_from_none v channel (waves_after m w) from s ∙ sym (voice_from_none v channel w (m + from) s)
+from_waved v channel m from (suc n) w s =
+    let place : m + (from + suc n) ≡ m + from + suc n = omega in
+    voice_from_next v channel (waves_after m w) from n s
+    ∙ ap₂ (λ (x : Waves) (y : Voice). voice_next (tunes_of v channel x) x.number y)
+        (waves_total m (from + suc n) w ∙ ap (λ (k : ℕ). waves_after k w) place)
+        (from_waved v channel m from n w s)
+    ∙ sym (voice_from_next v channel w (m + from) n s)
+
+waved_bytes : (v : List ℕ) (channel m from to : ℕ) → channel < 6 → Long v
+    → run_bytes (waved m v) channel from to ≡ run_bytes v channel (m + from) (m + to)
+waved_bytes v k m from to inside long =
+    let w : Waves = waves_of v in
+    let u : List ℕ = waved m v in
+    let settings : SameSettings k v u = kept_settings v u k inside (waved_kept m v) in
+    let count : to - from ≡ m + to - (m + from) = omega in
+    let voice : run_voice u k from to ≡ run_voice v k (m + from) (m + to) =
+        ap₂ (λ (x : Waves) (y : Voice). voice_from u k x from (to - from) y) (waved_waves m v long)
+            (waved_voice m v k inside long)
+        ∙ from_same v u k (waves_after m w) from (to - from) (voice_of v k) settings
+        ∙ from_waved v k m from (to - from) w (voice_of v k)
+        ∙ ap (λ (x : ℕ). voice_from v k w (m + from) x (voice_of v k)) count in
+    let tunes : tunes_of u k (waves_after to (waves_of u)) ≡ tunes_of v k (waves_after (m + to) w) =
+        ap (λ (x : Waves). tunes_of u k (waves_after to x)) (waved_waves m v long)
+        ∙ tunes_same v u k (waves_after to (waves_after m w)) settings
+        ∙ ap (tunes_of v k) (waves_total m to w) in
+    ap₂ (λ (x : Voice) (t : Tunes). laid x (voice_output t x)) voice tunes
+
+waved_cells : (v xs : List ℕ) (channel m : ℕ) → channel < 6 → Long v → length xs ≡ 16
+    → waved m (cells channel xs v) ≡ cells channel xs (waved m v)
+waved_cells v xs k zero inside long size = refl
+waved_cells v xs k (suc m) inside long size =
+    waved_is (suc m) (cells k xs v) omega
+    ∙ ap (λ (x : Waves). wave_cells (wave_bytes (waves_after (suc m) x)) (cells k xs v)) (waves_seen v k inside long xs size)
+    ∙ waves_pass v (wave_bytes (waves_after (suc m) (waves_of v))) xs k inside refl size
+    ∙ ap (cells k xs) (sym (waved_is (suc m) v omega))
+
+pub run_waved : (channel from to m : ℕ) (v : List ℕ) → channel < 6 → Long v
+    → channel_run channel from to (waved m v) ≡ waved m (channel_run channel (m + from) (m + to) v)
+run_waved k from to m v inside long =
+    elim (either (leb to from)) [
+        inl past ↦
+            let none : to ≤ from = grind only (past) in
+            let still : m + to ≤ m + from = omega only (none) in
+            run_none k from to (waved m v) none ∙ ap (waved m) (sym (run_none k (m + from) (m + to) v still))
+        | inr more ↦
+            let some : from < to = grind only (more) in
+            let still : m + from < m + to = omega only (some) in
+            run_is k from to (waved m v) inside (waved_long m v long) some
+            ∙ ap (λ (x : List ℕ). cells k x (waved m v)) (waved_bytes v k m from to inside long)
+            ∙ sym (waved_cells v (run_bytes v k (m + from) (m + to)) k m inside long refl)
+            ∙ ap (waved m) (sym (run_is k (m + from) (m + to) v inside long still))
+    ]
+
+-- ---- A byte that has nothing to do with it ----
+
+-- Channel `channel` neither looks at `i` nor changes it, and nor do the slow waves.
+abbrev pub Aside : (channel i : ℕ) → Type 0
+Aside channel i =
+    ((i < 4108) ⊎ (4112 ≤ i)) × ((k : ℕ) → k < 16 → voice_place channel k ≢ i)
+        × ((k : ℕ) → Settings channel k → k ≢ i)
+
+set_waves : (v : List ℕ) (i x : ℕ) → (i < 4108) ⊎ (4112 ≤ i) → waves_of (set v i x) ≡ waves_of v
+set_waves v i x out =
+    let other : (k : ℕ) → 4108 ≤ k → k < 4112 → get_or (set v i x) k 0 ≡ get_or v k 0 =
+        λ k from past. get_or-set-ne v i k x 0 (λ same. elim out [
+            inl before ↦ omega only (same, before, from)
+            | inr after ↦ omega only (same, after, past)
+        ]) in
+    λ j. record {
+        number = other 4109 omega omega j * 256 + other 4108 omega omega j;
+        tremolo = other 4110 omega omega j;
+        vibrato = other 4111 omega omega j;
+    }
+
+set_long : (v : List ℕ) (i x : ℕ) → Long v → Long (set v i x)
+set_long v i x long = omega only (long, length-set v i x)
+
+aside_same : (v : List ℕ) (channel i x : ℕ) → channel < 6 → Long v → Aside channel i
+    → SameNumbers channel v (set v i x)
+aside_same v channel i x inside long aside =
+    ( λ k there. get_or-set-ne v i k x 0 (λ same. aside.2 k there (sym same))
+    , set_waves v i x aside.0
+    , voice_same v (set v i x) channel inside long (set_long v i x long)
+        (λ j small. get_or-set-ne v i (voice_place channel j) x 0 (λ same. aside.1 j small (sym same)))
+    )
+
+pub run_aside : (channel from to : ℕ) (v : List ℕ) (i x : ℕ) → channel < 6 → Long v → Aside channel i
+    → channel_run channel from to (set v i x) ≡ set (channel_run channel from to v) i x
+run_aside k from to v i x inside long aside =
+    elim (either (leb to from)) [
+        inl past ↦
+            let none : to ≤ from = grind only (past) in
+            run_none k from to (set v i x) none ∙ ap (λ (u : List ℕ). set u i x) (sym (run_none k from to v none))
+        | inr more ↦
+            let some : from < to = grind only (more) in
+            run_is k from to (set v i x) inside (set_long v i x long) some
+            ∙ ap (λ (xs : List ℕ). cells k xs (set v i x))
+                (bytes_same v (set v i x) k from to (aside_same v k i x inside long aside))
+            ∙ sym (bank_beside (voice_place k) 0 (run_bytes v k from to) v i x
+                (λ j first last. aside.1 j (omega only (last))))
+            ∙ ap (λ (u : List ℕ). set u i x) (sym (run_is k from to v inside long some))
+    ]
+
+pub waved_aside : (n : ℕ) (v : List ℕ) (i x : ℕ) → (i < 4108) ⊎ (4112 ≤ i)
+    → waved n (set v i x) ≡ set (waved n v) i x
+waved_aside zero v i x out = refl
+waved_aside (suc n) v i x out =
+    let w : Waves = waves_after (suc n) (waves_of v) in
+    waved_is (suc n) (set v i x) omega
+    ∙ ap (λ (u : Waves). wave_cells (wave_bytes (waves_after (suc n) u)) (set v i x)) (set_waves v i x out)
+    ∙ sym (bank_beside wave_place 0 (wave_bytes w) v i x (λ j first last same.
+        elim out [
+            inl before ↦ omega only (same, before)
+            | inr after ↦ omega only (same, after, last)
+        ]))
+    ∙ ap (λ (u : List ℕ). set u i x) (sym (waved_is (suc n) v omega))
+
+-- ============================================================================
+-- Runs of several channels
+-- ============================================================================
+
+pub runs_kept : (from : ℕ → ℕ) (to k : ℕ) (v : List ℕ) → k ≤ 6 → Long v
+    → (length (channels_run from to k v) ≡ length v) × Kept v (channels_run from to k v)
+runs_kept from to zero v small long =
+    let none : channels_run from to 0 v ≡ v = channels_run_none from to v in
+    (ap length none, λ i there. ap (λ (u : List ℕ). mmc5_vram_byte u i) none)
+runs_kept from to (suc k) v small long =
+    let before : (length (channels_run from to k v) ≡ length v) × Kept v (channels_run from to k v) =
+        runs_kept from to k v (omega only (small)) long in
+    let u : List ℕ = channels_run from to k v in
+    let longer : Long u = omega only (long, before.0) in
+    let next : channels_run from to (suc k) v ≡ channel_run k (from k) to u = channels_run_next from to k v in
+    ( ap length next ∙ run_length k (from k) to u (omega only (small)) longer ∙ before.0
+    , λ i there.
+        ap (λ (x : List ℕ). mmc5_vram_byte x i) next
+        ∙ run_kept k (from k) to u (omega only (small)) longer i there
+        ∙ before.1 i there
+    )
+
+pub runs_long : (from : ℕ → ℕ) (to k : ℕ) (v : List ℕ) → k ≤ 6 → Long v → Long (channels_run from to k v)
+runs_long from to k v small long = omega only (long, (runs_kept from to k v small long).0)
+
+pub runs_waved : (from : ℕ → ℕ) (to k m : ℕ) (v : List ℕ) → k ≤ 6 → Long v
+    → channels_run from to k (waved m v) ≡ waved m (channels_run (λ j. m + from j) (m + to) k v)
+runs_waved from to zero m v small long =
+    channels_run_none from to (waved m v)
+    ∙ ap (waved m) (sym (channels_run_none (λ j. m + from j) (m + to) v))
+runs_waved from to (suc k) m v small long =
+    let less : k ≤ 6 = omega only (small) in
+    channels_run_next from to k (waved m v)
+    ∙ ap (channel_run k (from k) to) (runs_waved from to k m v less long)
+    ∙ run_waved k (from k) to m (channels_run (λ j. m + from j) (m + to) k v) (omega only (small))
+        (runs_long (λ j. m + from j) (m + to) k v less long)
+    ∙ ap (waved m) (sym (channels_run_next (λ j. m + from j) (m + to) k v))
+
+-- A run of a later channel can be before those of the first ones.
+pub run_past : (from : ℕ → ℕ) (to k j a b : ℕ) (v : List ℕ) → k ≤ j → j < 6 → Long v
+    → channels_run from to k (channel_run j a b v) ≡ channel_run j a b (channels_run from to k v)
+run_past from to zero j a b v behind inside long =
+    channels_run_none from to (channel_run j a b v)
+    ∙ ap (channel_run j a b) (sym (channels_run_none from to v))
+run_past from to (suc k) j a b v behind inside long =
+    let less : k ≤ 6 = omega only (behind, inside) in
+    let other : k ≢ j = λ same. omega only (same, behind) in
+    channels_run_next from to k (channel_run j a b v)
+    ∙ ap (channel_run k (from k) to) (run_past from to k j a b v (omega only (behind)) inside long)
+    ∙ runs_pass k j (from k) to a b (channels_run from to k v) (omega only (behind, inside)) inside other
+        (runs_long from to k v less long)
+    ∙ ap (channel_run j a b) (sym (channels_run_next from to k v))
+
+-- Channels that have had their samples up to one place, each from its own, and then those up to another.
+pub runs_joined : (from : ℕ → ℕ) (middle to k : ℕ) (v : List ℕ) → k ≤ 6 → Long v
+    → ((j : ℕ) → j < k → from j ≤ middle) → middle ≤ to
+    → channels_run (λ _. middle) to k (channels_run from middle k v) ≡ channels_run from to k v
+runs_joined from middle to zero v small long first second =
+    channels_run_none (λ _. middle) to (channels_run from middle 0 v)
+    ∙ channels_run_none from middle v
+    ∙ sym (channels_run_none from to v)
+runs_joined from middle to (suc k) v small long first second =
+    let less : k ≤ 6 = omega only (small) in
+    let inside : k < 6 = omega only (small) in
+    let half : List ℕ = channels_run from middle k v in
+    let halfway : Long half = runs_long from middle k v less long in
+    ap (channels_run (λ _. middle) to (suc k)) (channels_run_next from middle k v)
+    ∙ channels_run_next (λ _. middle) to k (channel_run k (from k) middle half)
+    ∙ ap (channel_run k middle to) (run_past (λ _. middle) to k k (from k) middle half omega inside halfway)
+    ∙ runs_join k (from k) middle to (channels_run (λ _. middle) to k half) inside
+        (runs_long (λ _. middle) to k half less halfway) (first k omega) second
+    ∙ ap (channel_run k (from k) to)
+        (runs_joined from middle to k v less long (λ j low. first j (omega only (low))) second)
+    ∙ sym (channels_run_next from to k v)
+
+-- Channels that have nothing more to run may look at the byte.
+pub runs_aside : (from : ℕ → ℕ) (to k : ℕ) (v : List ℕ) (i x : ℕ) → k ≤ 6 → Long v
+    → ((j : ℕ) → j < k → (to ≤ from j) ⊎ Aside j i)
+    → channels_run from to k (set v i x) ≡ set (channels_run from to k v) i x
+runs_aside from to zero v i x small long aside =
+    channels_run_none from to (set v i x) ∙ ap (λ (u : List ℕ). set u i x) (sym (channels_run_none from to v))
+runs_aside from to (suc k) v i x small long aside =
+    let less : k ≤ 6 = omega only (small) in
+    let half : List ℕ = channels_run from to k v in
+    channels_run_next from to k (set v i x)
+    ∙ ap (channel_run k (from k) to)
+        (runs_aside from to k v i x less long (λ j low. aside j (omega only (low))))
+    ∙ elim (aside k omega) [
+        inl none ↦
+            run_none k (from k) to (set half i x) none
+            ∙ ap (λ (u : List ℕ). set u i x) (sym (run_none k (from k) to half none))
+        | inr free ↦ run_aside k (from k) to half i x (omega only (small)) (runs_long from to k v less long) free
+    ]
+    ∙ ap (λ (u : List ℕ). set u i x) (sym (channels_run_next from to k v))
+
+-- ============================================================================
+-- `vrc7_sample`
+-- ============================================================================
+
+-- `vrc7_waves`, with the test register by itself.
+abbrev waves_with : (test : ℕ) → List ℕ → (samples : ℕ) → List ℕ
+waves_with test vram samples =
+    let quick = not (eqb (bit_and test 8) 0) in
+    let place = chip_byte vram 14 in
+    let shaken =
+        cond (quick || eqb (samples % 64) 0) (set_chip_byte vram 14 (cond (leb 209 place) 0 (place + 1))) vram in
+    let swung = bit_and (chip_byte shaken 15) 7 in
+    cond (not (eqb (bit_and test 2) 0)) (set_chip_byte (set_chip_byte vram 14 0) 15 0)
+        (cond (quick || eqb (samples % 1024) 0) (set_chip_byte shaken 15 (bit_and (swung + 1) 7)) shaken)
+
+-- A write that may be left out.
+may_write : (v xs : List ℕ) (b : Bool) (j y : ℕ) → length xs ≡ 4 → j < 4
+    → cond b (mmc5_set_vram_flag (wave_cells xs v) (4108 + j) y) (wave_cells xs v)
+        ≡ wave_cells (set xs j (cond b y (get_or xs j 0))) v
+may_write v xs true j y size small = bank_wrote wave_place 4 xs v (4108 + j) j y wave_differ size small refl
+may_write v xs false j y size small = ap (λ (zs : List ℕ). wave_cells zs v) (sym (set-get_or xs j 0))
+
+begun_four : (v : List ℕ) (x0 x1 x2 x3 : ℕ) → Long v → chip_byte v 8 ≡ 0
+    → vrc7_waves (set_vram_word (wave_cells (x0 ∷ x1 ∷ x2 ∷ x3 ∷ []) v) 4108 (bit_and (x1 * 256 + x0 + 1) 32767))
+            (bit_and (x1 * 256 + x0 + 1) 32767)
+        ≡ wave_cells (wave_bytes (wave_next (record { number = x1 * 256 + x0; tremolo = x2; vibrato = x3 }))) v
+begun_four v x0 x1 x2 x3 long test =
+    let n : ℕ = bit_and (x1 * 256 + x0 + 1) 32767 in
+    let xs : List ℕ = low n ∷ high n ∷ x2 ∷ x3 ∷ [] in
+    let u : List ℕ = wave_cells xs v in
+    let slow : Bool = eqb (n % 64) 0 in
+    let slower : Bool = eqb (n % 1024) 0 in
+    let next : ℕ = cond (leb 209 x2) 0 (x2 + 1) in
+    let ys : List ℕ = low n ∷ high n ∷ cond slow next x2 ∷ x3 ∷ [] in
+    let counted : set_vram_word (wave_cells (x0 ∷ x1 ∷ x2 ∷ x3 ∷ []) v) 4108 n ≡ u =
+        ap (λ (w : List ℕ). mmc5_set_vram_flag w 4109 (high n))
+            (bank_wrote wave_place 4 (x0 ∷ x1 ∷ x2 ∷ x3 ∷ []) v 4108 0 (low n) wave_differ refl omega refl)
+        ∙ bank_wrote wave_place 4 (low n ∷ x1 ∷ x2 ∷ x3 ∷ []) v 4109 1 (high n) wave_differ refl omega refl in
+    let zero_there : chip_byte u 8 ≡ 0 = beside_waves v xs 4104 refl (inl omega) ∙ test in
+    let place : chip_byte u 14 ≡ x2 =
+        bank_seen wave_place 4 xs v 4110 2 wave_differ refl omega refl (omega only (long)) in
+    let swing : chip_byte (wave_cells ys v) 15 ≡ x3 =
+        bank_seen wave_place 4 ys v 4111 3 wave_differ refl omega refl (omega only (long)) in
+    let shaken : cond slow (set_chip_byte u 14 (cond (leb 209 (chip_byte u 14)) 0 (chip_byte u 14 + 1))) u
+            ≡ wave_cells ys v =
+        ap (λ (p : ℕ). cond slow (set_chip_byte u 14 (cond (leb 209 p) 0 (p + 1))) u) place
+        ∙ may_write v xs slow 2 next refl omega in
+    ap (λ (w : List ℕ). vrc7_waves w n) counted
+    ∙ ap (λ (t : ℕ). waves_with t u n) zero_there
+    ∙ ap (λ (w : List ℕ). cond slower (set_chip_byte w 15 (bit_and (bit_and (chip_byte w 15) 7 + 1) 7)) w) shaken
+    ∙ ap (λ (p : ℕ). cond slower (set_chip_byte (wave_cells ys v) 15 (bit_and (bit_and p 7 + 1) 7)) (wave_cells ys v))
+        swing
+    ∙ may_write v ys slower 3 (bit_and (bit_and x3 7 + 1) 7) refl omega
+
+abbrev begun : List ℕ → List ℕ
+begun v =
+    let samples = bit_and (vram_word v 4108 + 1) 32767 in
+    vrc7_waves (set_vram_word v 4108 samples) samples
+
+begun_is : (v : List ℕ) → Long v → chip_byte v 8 ≡ 0 → begun v ≡ waved 1 v
+begun_is v long test =
+    let w : Waves = waves_of v in
+    ap (λ (u : List ℕ). vrc7_waves (set_vram_word u 4108 (bit_and (w.number + 1) 32767)) (bit_and (w.number + 1) 32767))
+        (sym (own_waves v))
+    ∙ begun_four v (get_or v 4108 0) (get_or v 4109 0) (get_or v 4110 0) (get_or v 4111 0) long test
+    ∙ ap (λ (x : Waves). wave_cells (wave_bytes x) v)
+        (sym (waves_after_next 0 w ∙ ap wave_next (waves_after_none w)))
+    ∙ sym (waved_is 1 v omega)
+
+-- A channel's sample after the waves', and before it.
+sampled : (v : List ℕ) (k : ℕ) → k < 6 → Long v → chip_byte v 8 ≡ 0
+    → vrc7_channel (waved 1 v) k ≡ waved 1 (channel_run k 0 1 v)
+sampled v k inside long test =
+    let w : Waves = waves_of v in
+    let u : List ℕ = waved 1 v in
+    let settings : SameSettings k v u = kept_settings v u k inside (waved_kept 1 v) in
+    let quiet : chip_byte u 8 ≡ 0 = waved_kept 1 v 4104 (inl omega) ∙ test in
+    let now : Waves = waves_after 1 w in
+    let t : Tunes = tunes_of v k now in
+    let s : Voice = voice_of v k in
+    let waves : waves_of u ≡ now = waved_waves 1 v long in
+    let tunes : tunes_of u k (waves_of u) ≡ t = ap (tunes_of u k) waves ∙ tunes_same v u k now settings in
+    let number : vram_word u 4108 ≡ now.number = ap (λ (x : Waves). x.number) waves in
+    let voice : voice_of u k ≡ s = waved_voice 1 v k inside long in
+    let next : voice_next t now.number s ≡ run_voice v k 0 1 =
+        ap (voice_next t now.number) (sym (voice_from_none v k w 0 s)) ∙ sym (voice_from_next v k w 0 0 s) in
+    channel_is u k inside (waved_long 1 v long) quiet
+    ∙ (λ i. cells k
+        (laid (voice_next (tunes i) (number i) (voice i)) (voice_output (tunes i) (voice_next (tunes i) (number i) (voice i))))
+        u)
+    ∙ ap (λ (x : Voice). cells k (laid x (voice_output t x)) u) next
+    ∙ sym (waved_cells v (run_bytes v k 0 1) k 1 inside long refl)
+    ∙ ap (waved 1) (sym (run_is k 0 1 v inside long omega))
+
+sample_so_far : (v : List ℕ) (k : ℕ) (u : List ℕ) → k < 6 → Long v → chip_byte v 8 ≡ 0
+    → u ≡ waved 1 (channels_run (λ _. 0) 1 k v)
+    → vrc7_channel u k ≡ waved 1 (channels_run (λ _. 0) 1 (suc k) v)
+sample_so_far v k u inside long test so_far =
+    let half : List ℕ = channels_run (λ _. 0) 1 k v in
+    let kept : (length half ≡ length v) × Kept v half = runs_kept (λ _. 0) 1 k v (omega only (inside)) long in
+    ap (λ (x : List ℕ). vrc7_channel x k) so_far
+    ∙ sampled half k inside (omega only (long, kept.0)) (kept.1 4104 (inl omega) ∙ test)
+    ∙ ap (waved 1) (sym (channels_run_next (λ _. 0) 1 k v))
+
+pub sample_is : (v : List ℕ) → Long v → chip_byte v 8 ≡ 0
+    → vrc7_sample v ≡ waved 1 (channels_run (λ _. 0) 1 6 v)
+sample_is v long test =
+    let v0 : List ℕ = begun v in
+    let v1 : List ℕ = vrc7_channel v0 0 in
+    let v2 : List ℕ = vrc7_channel v1 1 in
+    let v3 : List ℕ = vrc7_channel v2 2 in
+    let v4 : List ℕ = vrc7_channel v3 3 in
+    let v5 : List ℕ = vrc7_channel v4 4 in
+    let none : v0 ≡ waved 1 (channels_run (λ _. 0) 1 0 v) =
+        begun_is v long test ∙ ap (waved 1) (sym (channels_run_none (λ _. 0) 1 v)) in
+    sample_so_far v 5 v5 omega long test
+        (sample_so_far v 4 v4 omega long test
+            (sample_so_far v 3 v3 omega long test
+                (sample_so_far v 2 v2 omega long test
+                    (sample_so_far v 1 v1 omega long test (sample_so_far v 0 v0 omega long test none)))))
+
+-- ============================================================================
+-- Many samples
+-- ============================================================================
+
+pub vrc7_samples : (count : ℕ) → List ℕ → List ℕ
+vrc7_samples count v = iterate vrc7_sample count v
+
+pub vrc7_samples_is : (count : ℕ) (v : List ℕ) → vrc7_samples count v ≡ iterate vrc7_sample count v
+unfolding vrc7_samples
+vrc7_samples_is count v = refl
+
+pub vrc7_samples_none : (v : List ℕ) → vrc7_samples 0 v ≡ v
+vrc7_samples_none v = vrc7_samples_is 0 v ∙ iterate_none vrc7_sample v
+
+no_runs : (k : ℕ) (v : List ℕ) → channels_run (λ _. 0) 0 k v ≡ v
+no_runs zero v = channels_run_none (λ _. 0) 0 v
+no_runs (suc k) v =
+    channels_run_next (λ _. 0) 0 k v ∙ run_none k 0 0 (channels_run (λ _. 0) 0 k v) omega ∙ no_runs k v
+
+pub vrc7_samples_are : (n : ℕ) (v : List ℕ) → Long v → chip_byte v 8 ≡ 0
+    → vrc7_samples n v ≡ waved n (channels_run (λ _. 0) n 6 v)
+vrc7_samples_are zero v long test =
+    vrc7_samples_none v ∙ sym (no_runs 6 v)
+vrc7_samples_are (suc n) v long test =
+    let half : List ℕ = channels_run (λ _. 0) n 6 v in
+    let kept : (length half ≡ length v) × Kept v half = runs_kept (λ _. 0) n 6 v omega long in
+    let halfway : Long half = omega only (long, kept.0) in
+    let u : List ℕ = waved n half in
+    let quiet : chip_byte u 8 ≡ 0 = waved_kept n half 4104 (inl omega) ∙ kept.1 4104 (inl omega) ∙ test in
+    let none : n + 0 ≡ n = omega in
+    let one : n + 1 ≡ suc n = omega in
+    vrc7_samples_is (suc n) v
+    ∙ iterate_step vrc7_sample n v
+    ∙ ap vrc7_sample (sym (vrc7_samples_is n v) ∙ vrc7_samples_are n v long test)
+    ∙ sample_is u (waved_long n half halfway) quiet
+    ∙ ap (waved 1) (runs_waved (λ _. 0) 1 6 n half omega halfway)
+    ∙ ap₂ (λ (a b : ℕ). waved 1 (waved n (channels_run (λ _. a) b 6 half))) none one
+    ∙ ap (λ (x : List ℕ). waved 1 (waved n x))
+        (runs_joined (λ _. 0) n (suc n) 6 v omega long (λ j low. omega) omega)
+    ∙ waved_total n 1 (channels_run (λ _. 0) (suc n) 6 v) (runs_long (λ _. 0) (suc n) 6 v omega long)
+    ∙ ap (λ (k : ℕ). waved k (channels_run (λ _. 0) (suc n) 6 v)) one
