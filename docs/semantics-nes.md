@@ -247,6 +247,13 @@ interrupt line holds still and no vertical blank begins (`calm_by`). For how man
 does is in [`Hush.antt`](../crates/cart/specs/Hush.antt): an MMC3 needs so many rises of the chip's
 address line 12 until its counter is at 0, and three cycles before each.
 
+The dots that the chip owes needn't go from cycle to cycle.
+[`Dots.antt`](../crates/nes/specs/Dots.antt) says how many of them can come at once: as many as the
+board's clock can wait for (`CanWait`, `picture_skips`). On every board but the MMC3 and the MMC5 that
+clock has nothing to do with the chip's bus, and all of them can (`picture_at_once`). `quick` does
+those of the lines after the picture, and with rendering off those of the others, in closed form
+([`Stretches.antt`](../crates/ppu/specs/Stretches.antt)).
+
 In [`crates/quick/specs`](../crates/quick/specs/Behind.antt), `real owed behind nes out` is the
 console that `nes` stands for while the picture chip is `owed` cycles behind and the sound chip
 `behind`. Each step of the loop, a block or a single `Nes::cycle` after both chips have caught up,

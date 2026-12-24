@@ -29,7 +29,7 @@ specification counts):
 | `crates/movie` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `Time.antt`, `Rnm.antt`, `Fm2.antt`, … |
 | `crates/ppu` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `StateCodec.antt`, `Theorems.antt`, … |
 | `crates/nes` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `Theorems.antt`, … |
-| `crates/quick` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `Lag.antt`, `Run.antt` |
+| `crates/quick` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `Dots.antt`, `Lag.antt`, `Run.antt` |
 | `crates/search` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `TableFunctional.antt`, … |
 | `crates/exact` | `#![total]` | 0 | `proofs/Lib.antt`, `Invariants.antt`, `Direct.antt`, … |
 | `crates/lift` | `#![total]` | 0 | `proofs/Lib.antt`, `R1Console.antt`, `CertCheckProofs.antt`, `TypedJoint.antt`, … |

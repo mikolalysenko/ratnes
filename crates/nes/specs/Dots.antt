@@ -1,0 +1,473 @@
+-- Many of the picture chip's dots at once, while it is behind.
+--
+-- `picture k` goes from cycle to cycle: the dots of one, and then what the board's clock does beside
+-- them. Where that clock can wait for the dots of later cycles (`CanWait`), any number of those can
+-- come first, and then as many cycles are over as they have reached into (`picture_skips`). So a
+-- function that does many dots in one step (`crates/ppu/specs/Many.antt`) can stand in for them. On
+-- most boards the clock has nothing to do with the chip's bus, and all the dots that the chip owes
+-- come first (`picture_at_once`).
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/Cycle_reference_chart
+-- - https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.cart.specs.ManyParts use cart_beside, cart_beside_apart, cart_beside_append, cart_mixes
+from Rattle.cart.specs.Sides use cart_beside_none
+from Rattle.cart.types use Board, Cart, Dendy, Ntsc, Pal, Region
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.NesCycle use run_ppu_spec
+from Rattle.nes.specs.Picture use Dots, dots, picture, picture_add, picture_cycle, picture_partway
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Facts use ppu_tick_frame_fits, ppu_tick_keeps_board, tick-flags
+from Rattle.ppu.specs.Many use iter_tick, iter_tick_one, iter_tick_suc, iter_tick_zero
+from Rattle.ppu.specs.Ppu use keeps_board, ppu_tick
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, cond, eqb, false, leb, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+either : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+either true = inl refl
+either false = inr refl
+
+one-of : {A : Type 0} (b : Bool) (x y : A) (P : A → Type 0) → P x → P y → P (cond b x y)
+one-of true _ _ _ px _ = px
+one-of false _ _ _ _ py = py
+
+-- ============================================================================
+-- The counts of frames and vertical blanks
+-- ============================================================================
+
+-- They are numbers of 64 bits.
+abbrev pub Counts : (frames vblanks : ℕ) → Type 0
+Counts frames vblanks = (frames < 2 ^ 64) × (vblanks < 2 ^ 64)
+
+-- The console's count `a`, after the chip's own has gone from `p` to `q`.
+abbrev pub counted_on : (a p q : ℕ) → ℕ
+counted_on a p q = (a + (q + 2 ^ 64 - p) % 2 ^ 64) % 2 ^ 64
+
+counted-none : (a p : ℕ) → a < 2 ^ 64 → counted_on a p p ≡ a
+counted-none a p h = omega (h)
+
+counted-twice :
+  (a p q r : ℕ) → p < 2 ^ 64 → q < 2 ^ 64
+  → counted_on (counted_on a p q) q r ≡ counted_on a p r
+counted-twice a p q r hp hq = omega (hp, hq)
+
+tick-counts :
+  (p : Ppu) (c : Cart) (vid : Video) → Counts p.frame p.vblanks
+  → (let q = (ppu_tick p c vid).0 in Counts q.frame q.vblanks)
+tick-counts p c vid h =
+  let t = region_timing p.region in
+  let starts = eqb p.scanline t.vblank_start_line && eqb p.dot 1 in
+  let more : (p.vblanks + 1) % 2 ^ 64 < 2 ^ 64 = omega in
+  let fits : ℕ → Type 0 = λ n. n < 2 ^ 64 in
+  ( ppu_tick_frame_fits p c vid h.0
+  , subst fits (sym (tick-flags p c vid).5) (one-of starts ((p.vblanks + 1) % 2 ^ 64) p.vblanks fits more h.1)
+  )
+
+one-counts :
+  (p : Ppu) (c : Cart) (vid : Video) → Counts p.frame p.vblanks
+  → (let q = (iter_tick 1 p c vid).0 in Counts q.frame q.vblanks)
+one-counts p c vid h =
+  subst (λ (r : Ppu × Cart × Video). Counts r.0.frame r.0.vblanks) (sym (iter_tick_one p c vid))
+    (tick-counts p c vid h)
+
+-- ============================================================================
+-- The board's clock beside the dots
+-- ============================================================================
+
+-- It can wait until the first `n` dots are done, or fewer of them.
+abbrev pub CanWait : ℕ → Ppu → Cart → Video → Type 0
+CanWait n p c vid =
+  (m j : ℕ) → m ≤ n
+  → (let r = iter_tick m p c vid in iter_tick m p (cart_beside j c) vid ≡ (r.0, cart_beside j r.1, r.2))
+
+-- Then it can also wait until the others are done when the first one is.
+waits-on :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → CanWait (suc n) p c vid
+  → (let q = iter_tick 1 p c vid in CanWait n q.0 q.1 q.2)
+waits-on n p c vid h =
+  let q = ppu_tick p c vid in
+  let rest : CanWait n q.0 q.1 q.2 = λ m j few.
+    let one = iter_tick_one p c vid in
+    let first : ppu_tick p (cart_beside j c) vid ≡ (q.0, cart_beside j q.1, q.2) =
+      sym (iter_tick_one p (cart_beside j c) vid)
+      ∙ h 1 j omega
+      ∙ ap (λ (r : Ppu × Cart × Video). (r.0, cart_beside j r.1, r.2)) one in
+    sym (ap (λ (r : Ppu × Cart × Video). iter_tick m r.0 r.1 r.2) first)
+    ∙ sym (iter_tick_suc m p (cart_beside j c) vid)
+    ∙ h (suc m) j (omega (few))
+    ∙ ap (λ (r : Ppu × Cart × Video). (r.0, cart_beside j r.1, r.2)) (iter_tick_suc m p c vid) in
+  subst (λ (r : Ppu × Cart × Video). CanWait n r.0 r.1 r.2) (sym (iter_tick_one p c vid)) rest
+
+-- And so can what is left of it when some of it is done.
+waits-later :
+  (n i : ℕ) (p : Ppu) (c : Cart) (vid : Video) → CanWait n p c vid → CanWait n p (cart_beside i c) vid
+waits-later n i p c vid h m j few =
+  let r = iter_tick m p c vid in
+  ap (λ (k : Cart). iter_tick m p k vid) (sym (cart_beside_append i j c))
+  ∙ h m (i + j) few
+  ∙ ap (λ (k : Cart). (r.0, k, r.2)) (cart_beside_append i j r.1)
+  ∙ sym (ap (λ (s : Ppu × Cart × Video). (s.0, cart_beside j s.1, s.2)) (h m i few))
+
+-- ============================================================================
+-- Dots first, and cycles over
+-- ============================================================================
+
+-- The console when dots have made `r` of the chip, the cartridge and the picture, and the next one is
+-- `wait` master clocks away.
+abbrev pub after_dots : Nes → Output → (wait : ℕ) → (Ppu × Cart × Video) → (Nes × Output)
+after_dots nes out wait r =
+  ( record nes {
+      ppu = r.0;
+      cart = r.1;
+      clock = record nes.clock { ppu_wait = wait };
+      counters = record nes.counters {
+        frames = counted_on nes.counters.frames nes.ppu.frame r.0.frame;
+        vblanks = counted_on nes.counters.vblanks nes.ppu.vblanks r.0.vblanks;
+      };
+    }
+  , record out { video = r.2 }
+  )
+
+-- `n` more dots.
+abbrev pub ahead : ℕ → (Nes × Output) → (Nes × Output)
+ahead n x =
+  after_dots x.0 x.1 (x.0.clock.ppu_wait + n * ppu_div x.0.region) (iter_tick n x.0.ppu x.0.cart x.1.video)
+
+-- `i` cycles over, and no dot in them.
+abbrev pub over : ℕ → (Nes × Output) → (Nes × Output)
+over i x =
+  ( record x.0 {
+      cart = cart_beside i x.0.cart;
+      clock = record x.0.clock { ppu_wait = x.0.clock.ppu_wait - i * (timing_spec x.0.region).cpu_div };
+    }
+  , x.1
+  )
+
+positive : (r : Region) → 0 < ppu_div r
+positive Ntsc = omega
+positive Pal = omega
+positive Dendy = omega
+
+no-dots : (step until fuel : ℕ) (x : Dots) → until < x.3 → dots step until fuel x ≡ x
+no-dots step until zero x h = refl
+no-dots step until (suc fuel) x h =
+  let late : leb x.3 until ≡ false = grind (h) in
+  rw late refl
+
+-- A catch-up to just where the next dot is does that one.
+single : (x : Nes × Output) → run_ppu_spec x.0 x.0.clock.ppu_wait x.1 ≡ ahead 1 x
+single x =
+  let nes = x.0 in
+  let w = nes.clock.ppu_wait in
+  let step = ppu_div nes.region in
+  let r = ppu_tick nes.ppu nes.cart x.1.video in
+  let start : Dots = (nes.ppu, nes.cart, x.1.video, w) in
+  let next : Dots = (r.0, r.1, r.2, w + step) in
+  let due : leb w w ≡ true = grind in
+  let one : dots step w 5 start ≡ next =
+    ap (λ (b : Bool). cond b (dots step w 4 next) start) due
+    ∙ no-dots step w 4 next (omega (positive nes.region)) in
+  let at : w + step ≡ w + 1 * step = omega in
+  ap (λ (v : Dots). after_dots nes x.1 v.3 (v.0, v.1, v.2)) one
+  ∙ (λ i. after_dots nes x.1 (at i) (sym (iter_tick_one nes.ppu nes.cart x.1.video) i))
+
+-- A cycle whose first dot would come after it.
+idle-cycle :
+  (x : Nes × Output) → Counts x.0.counters.frames x.0.counters.vblanks
+  → (timing_spec x.0.region).cpu_div < x.0.clock.ppu_wait
+  → picture_cycle x.0 x.1 ≡ over 1 x
+idle-cycle x fits late =
+  let nes = x.0 in
+  let d = (timing_spec nes.region).cpu_div in
+  let w = nes.clock.ppu_wait in
+  let start : Dots = (nes.ppu, nes.cart, x.1.video, w) in
+  let ended : Dots → (Nes × Output) = λ v.
+    let y = after_dots nes x.1 (v.3 - d) (v.0, v.1, v.2) in
+    (record y.0 { cart = cart_beside 1 y.0.cart }, y.1) in
+  let frames = counted-none nes.counters.frames nes.ppu.frame fits.0 in
+  let vblanks = counted-none nes.counters.vblanks nes.ppu.vblanks fits.1 in
+  let at : w - d ≡ w - 1 * d = omega in
+  ap ended (no-dots (ppu_div nes.region) d 5 start late)
+  ∙ (λ i.
+      ( record nes {
+          cart = cart_beside 1 nes.cart;
+          clock = record nes.clock { ppu_wait = at i };
+          counters = record nes.counters { frames = frames i; vblanks = vblanks i };
+        }
+      , x.1
+      ))
+
+first-cycle : (l : ℕ) (x : Nes × Output) → picture (suc l) x ≡ picture l (picture_cycle x.0 x.1)
+unfolding picture
+first-cycle l x =
+  let one : suc l ≡ l + 1 = omega in
+  ap (λ (i : ℕ). picture i x) one ∙ picture_add l 1 x
+
+over-none : (x : Nes × Output) → over 0 x ≡ x
+over-none x =
+  let at : x.0.clock.ppu_wait - 0 * (timing_spec x.0.region).cpu_div ≡ x.0.clock.ppu_wait = omega in
+  λ i.
+    ( record x.0 { cart = cart_beside_none x.0.cart i; clock = record x.0.clock { ppu_wait = at i } }
+    , x.1
+    )
+
+over-twice : (i : ℕ) (x : Nes × Output) → over i (over 1 x) ≡ over (suc i) x
+over-twice i x =
+  let d = (timing_spec x.0.region).cpu_div in
+  let w = x.0.clock.ppu_wait in
+  let c = x.0.cart in
+  let at : w - 1 * d - i * d ≡ w - suc i * d = omega in
+  let next : 1 + i ≡ suc i = omega in
+  let both : cart_beside i (cart_beside 1 c) ≡ cart_beside (suc i) c =
+    sym (cart_beside_append 1 i c) ∙ ap (λ (k : ℕ). cart_beside k c) next in
+  λ j. (record x.0 { cart = both j; clock = record x.0.clock { ppu_wait = at j } }, x.1)
+
+-- Cycles that are over before the next dot.
+cycles-over :
+  (i l : ℕ) (x : Nes × Output) → Counts x.0.counters.frames x.0.counters.vblanks
+  → i * (timing_spec x.0.region).cpu_div < x.0.clock.ppu_wait
+  → picture (i + l) x ≡ picture l (over i x)
+cycles-over zero l x fits h =
+  let none : zero + l ≡ l = omega in
+  ap (λ (k : ℕ). picture k x) none ∙ ap (picture l) (sym (over-none x))
+cycles-over (suc i) l x fits h =
+  let d = (timing_spec x.0.region).cpu_div in
+  let w = x.0.clock.ppu_wait in
+  let first : suc i + l ≡ suc (i + l) = omega in
+  let late : d < w = omega (h) in
+  let left : i * d < w - 1 * d = omega (h) in
+  ap (λ (k : ℕ). picture k x) first
+  ∙ first-cycle (i + l) x
+  ∙ ap (picture (i + l)) (idle-cycle x fits late)
+  ∙ cycles-over i l (over 1 x) fits left
+  ∙ ap (picture l) (over-twice i x)
+
+ahead-over :
+  (n i : ℕ) (x : Nes × Output) → CanWait n x.0.ppu x.0.cart x.1.video
+  → i * (timing_spec x.0.region).cpu_div ≤ x.0.clock.ppu_wait
+  → ahead n (over i x) ≡ over i (ahead n x)
+ahead-over n i x waits h =
+  let d = (timing_spec x.0.region).cpu_div in
+  let w = x.0.clock.ppu_wait in
+  let step = ppu_div x.0.region in
+  let r = iter_tick n x.0.ppu x.0.cart x.1.video in
+  let at : w - i * d + n * step ≡ w + n * step - i * d = omega (h) in
+  ap (after_dots (over i x).0 x.1 (w - i * d + n * step)) (waits n i omega)
+  ∙ (λ j. after_dots (over i x).0 x.1 (at j) (r.0, cart_beside i r.1, r.2))
+
+ahead-on :
+  (n : ℕ) (x : Nes × Output) → Counts x.0.ppu.frame x.0.ppu.vblanks
+  → ahead n (ahead 1 x) ≡ ahead (suc n) x
+ahead-on n x chip =
+  let nes = x.0 in
+  let w = nes.clock.ppu_wait in
+  let step = ppu_div nes.region in
+  let q = iter_tick 1 nes.ppu nes.cart x.1.video in
+  let r = iter_tick n q.0 q.1 q.2 in
+  let hq = one-counts nes.ppu nes.cart x.1.video chip in
+  let at : w + 1 * step + n * step ≡ w + suc n * step = omega in
+  let frames = counted-twice nes.counters.frames nes.ppu.frame q.0.frame r.0.frame chip.0 hq.0 in
+  let vblanks = counted-twice nes.counters.vblanks nes.ppu.vblanks q.0.vblanks r.0.vblanks chip.1 hq.1 in
+  let same : r ≡ iter_tick (suc n) nes.ppu nes.cart x.1.video =
+    ap (λ (t : Ppu × Cart × Video). iter_tick n t.0 t.1 t.2) (iter_tick_one nes.ppu nes.cart x.1.video)
+    ∙ sym (iter_tick_suc n nes.ppu nes.cart x.1.video) in
+  (λ i.
+    ( record nes {
+        ppu = r.0;
+        cart = r.1;
+        clock = record nes.clock { ppu_wait = at i };
+        counters = record nes.counters { frames = frames i; vblanks = vblanks i };
+      }
+    , record x.1 { video = r.2 }
+    ))
+  ∙ ap (after_dots nes x.1 (w + suc n * step)) same
+
+ahead-fits :
+  (n : ℕ) (x : Nes × Output) → Counts (ahead n x).0.counters.frames (ahead n x).0.counters.vblanks
+ahead-fits n x = (omega, omega)
+
+-- The next dot can come first if it is in the first cycle.
+due-now :
+  (l : ℕ) (x : Nes × Output) → Counts x.0.ppu.frame x.0.ppu.vblanks
+  → x.0.clock.ppu_wait ≤ (timing_spec x.0.region).cpu_div
+  → picture (suc l) x ≡ picture (suc l) (ahead 1 x)
+due-now l x chip h =
+  let nes = x.0 in
+  let w = nes.clock.ppu_wait in
+  let y = run_ppu_spec nes w x.1 in
+  let same : y ≡ ahead 1 x = single x in
+  let counts : Counts y.0.ppu.frame y.0.ppu.vblanks =
+    subst (λ (z : Nes × Output). Counts z.0.ppu.frame z.0.ppu.vblanks) (sym same)
+      (one-counts nes.ppu nes.cart x.1.video chip) in
+  let next : suc l ≡ l + 1 = omega in
+  ap (λ (k : ℕ). picture k x) next
+  ∙ sym (picture_partway l w nes x.1 h chip.0 chip.1 counts)
+  ∙ ap (picture (l + 1)) same
+  ∙ ap (λ (k : ℕ). picture k (ahead 1 x)) (sym next)
+
+-- Or in a later one, if the board's clock can wait for it.
+dot-first :
+  (l : ℕ) (x : Nes × Output)
+  → Counts x.0.ppu.frame x.0.ppu.vblanks
+  → Counts x.0.counters.frames x.0.counters.vblanks
+  → CanWait 1 x.0.ppu x.0.cart x.1.video
+  → x.0.clock.ppu_wait ≤ suc l * (timing_spec x.0.region).cpu_div
+  → picture (suc l) x ≡ picture (suc l) (ahead 1 x)
+dot-first zero x chip fits waits h = due-now zero x chip (omega (h))
+dot-first (suc l) x chip fits waits h =
+  let d = (timing_spec x.0.region).cpu_div in
+  let w = x.0.clock.ppu_wait in
+  elim (either (leb w d)) [
+    inl soon ↦ due-now (suc l) x chip (grind (soon))
+    | inr not-yet ↦
+      let late : d < w = grind (not-yet) in
+      let still : d < w + 1 * ppu_div x.0.region = omega (late) in
+      let after : 1 * d ≤ w = omega (late) in
+      let left : w - 1 * d ≤ suc l * d = omega (h) in
+      first-cycle (suc l) x
+      ∙ ap (picture (suc l)) (idle-cycle x fits late)
+      ∙ dot-first l (over 1 x) chip fits (waits-later 1 1 x.0.ppu x.0.cart x.1.video waits) left
+      ∙ ap (picture (suc l)) (ahead-over 1 1 x waits after ∙ sym (idle-cycle (ahead 1 x) (ahead-fits 1 x) still))
+      ∙ sym (first-cycle (suc l) (ahead 1 x))
+  ]
+
+-- And so can all those that the cycles have.
+dots-first :
+  (n l : ℕ) (x : Nes × Output)
+  → Counts x.0.ppu.frame x.0.ppu.vblanks
+  → Counts x.0.counters.frames x.0.counters.vblanks
+  → CanWait (suc n) x.0.ppu x.0.cart x.1.video
+  → x.0.clock.ppu_wait + n * ppu_div x.0.region ≤ suc l * (timing_spec x.0.region).cpu_div
+  → picture (suc l) x ≡ picture (suc l) (ahead (suc n) x)
+dots-first zero l x chip fits waits h = dot-first l x chip fits waits (omega (h))
+dots-first (suc n) l x chip fits waits h =
+  let step = ppu_div x.0.region in
+  let w = x.0.clock.ppu_wait in
+  let d = (timing_spec x.0.region).cpu_div in
+  let one : CanWait 1 x.0.ppu x.0.cart x.1.video = λ m j few. waits m j (omega (few)) in
+  let first : w ≤ suc l * d = omega (h) in
+  let rest : w + 1 * step + n * step ≤ suc l * d = omega (h) in
+  dot-first l x chip fits one first
+  ∙ dots-first n l (ahead 1 x) (one-counts x.0.ppu x.0.cart x.1.video chip) (ahead-fits 1 x)
+      (waits-on (suc n) x.0.ppu x.0.cart x.1.video waits) rest
+  ∙ ap (picture (suc l)) (ahead-on (suc n) x chip)
+
+-- `n + 1` dots at once, the last of which is in the `i + l` cycles that the chip owes: of these `i`
+-- are over if the dot after them comes later.
+pub picture_skips :
+  (n i l : ℕ) (x : Nes × Output)
+  → Counts x.0.ppu.frame x.0.ppu.vblanks
+  → Counts x.0.counters.frames x.0.counters.vblanks
+  → CanWait (suc n) x.0.ppu x.0.cart x.1.video
+  → 0 < i + l
+  → x.0.clock.ppu_wait + n * ppu_div x.0.region ≤ (i + l) * (timing_spec x.0.region).cpu_div
+  → i * (timing_spec x.0.region).cpu_div < x.0.clock.ppu_wait + suc n * ppu_div x.0.region
+  → picture (i + l) x ≡ picture l (over i (ahead (suc n) x))
+picture_skips n i l x chip fits waits some last next =
+  let step = ppu_div x.0.region in
+  let d = (timing_spec x.0.region).cpu_div in
+  let w = x.0.clock.ppu_wait in
+  let k = i + l - 1 in
+  let e : suc k ≡ i + l = omega (some) in
+  let within : w + n * step ≤ suc k * d = subst (λ (m : ℕ). w + n * step ≤ m * d) (sym e) last in
+  let first : picture (i + l) x ≡ picture (i + l) (ahead (suc n) x) =
+    subst (λ (m : ℕ). picture m x ≡ picture m (ahead (suc n) x)) e (dots-first n k x chip fits waits within) in
+  first ∙ cycles-over i l (ahead (suc n) x) (ahead-fits (suc n) x) next
+
+-- ============================================================================
+-- Boards whose clock has nothing to do with the chip's bus
+-- ============================================================================
+
+mixes-kept : (c k : Cart) → keeps_board c k → cart_mixes c ≡ false → cart_mixes k ≡ false
+mixes-kept c k =
+  elim k.board as (λ (b : Board).
+      keeps_board c (record k { board = b }) → cart_mixes c ≡ false → cart_mixes (record k { board = b }) ≡ false) [
+    Board.Mmc3 b ↦
+      elim c.board as (λ (a : Board).
+          keeps_board (record c { board = a }) (record k { board = Board.Mmc3 b })
+          → cart_mixes (record c { board = a }) ≡ false → true ≡ false) [
+        Board.Mmc3 _ ↦ λ _ none. none
+        | _ ↦ λ same _. grind (same)
+      ]
+    | Board.Mmc5 b ↦
+      elim c.board as (λ (a : Board).
+          keeps_board (record c { board = a }) (record k { board = Board.Mmc5 b })
+          → cart_mixes (record c { board = a }) ≡ false → true ≡ false) [
+        Board.Mmc5 _ ↦ λ _ none. none
+        | _ ↦ λ same _. grind (same)
+      ]
+    | _ ↦ λ _ _. refl
+  ]
+
+ticks-mix :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → cart_mixes c ≡ false
+  → cart_mixes (iter_tick n p c vid).1 ≡ false
+ticks-mix zero p c vid none =
+  subst (λ (r : Ppu × Cart × Video). cart_mixes r.1 ≡ false) (sym (iter_tick_zero p c vid)) none
+ticks-mix (suc n) p c vid none =
+  let r = ppu_tick p c vid in
+  subst (λ (r : Ppu × Cart × Video). cart_mixes r.1 ≡ false) (sym (iter_tick_suc n p c vid))
+    (ticks-mix n r.0 r.1 r.2 (mixes-kept c r.1 (ppu_tick_keeps_board p c vid) none))
+
+pub apart_waits :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → cart_mixes c ≡ false → CanWait n p c vid
+apart_waits n p c vid none m j few =
+  let r = iter_tick m p c vid in
+  ap (λ (k : Cart). iter_tick m p k vid) (cart_beside_apart j c none)
+  ∙ ap (λ (k : Cart). (r.0, k, r.2)) (sym (cart_beside_apart j r.1 (ticks-mix m p c vid none)))
+
+-- All `n` dots of `k` cycles at once.
+pub picture_at_once :
+  (k n : ℕ) (x : Nes × Output)
+  → Counts x.0.ppu.frame x.0.ppu.vblanks
+  → Counts x.0.counters.frames x.0.counters.vblanks
+  → cart_mixes x.0.cart ≡ false
+  → 0 < k
+  → (let w = x.0.clock.ppu_wait in
+     let step = ppu_div x.0.region in
+     let clocks = k * (timing_spec x.0.region).cpu_div in
+     (n ≡ 0) ⊎ (w + n * step ≤ clocks + step)
+     → clocks < w + n * step
+     → picture k x ≡ after_dots x.0 x.1 (w + n * step - clocks) (iter_tick n x.0.ppu x.0.cart x.1.video))
+unfolding picture
+picture_at_once k zero x chip fits none some _ next =
+  let nes = x.0 in
+  let d = (timing_spec nes.region).cpu_div in
+  let w = nes.clock.ppu_wait in
+  let step = ppu_div nes.region in
+  let start : Ppu × Cart × Video = (nes.ppu, nes.cart, x.1.video) in
+  let all : k ≡ k + 0 = omega in
+  let late : k * d < w = omega (next) in
+  let at : w - k * d ≡ w + 0 * step - k * d = omega in
+  let frames = counted-none nes.counters.frames nes.ppu.frame fits.0 in
+  let vblanks = counted-none nes.counters.vblanks nes.ppu.vblanks fits.1 in
+  ap (λ (m : ℕ). picture m x) all
+  ∙ cycles-over k 0 x fits late
+  ∙ (λ i.
+      ( record nes {
+          cart = cart_beside_apart k nes.cart none i;
+          clock = record nes.clock { ppu_wait = at i };
+          counters = record nes.counters { frames = sym frames i; vblanks = sym vblanks i };
+        }
+      , x.1
+      ))
+  ∙ ap (after_dots nes x.1 (w + 0 * step - k * d)) (sym (iter_tick_zero nes.ppu nes.cart x.1.video))
+picture_at_once k (suc n) x chip fits none some all next =
+  let nes = x.0 in
+  let d = (timing_spec nes.region).cpu_div in
+  let w = nes.clock.ppu_wait in
+  let step = ppu_div nes.region in
+  let r = iter_tick (suc n) nes.ppu nes.cart x.1.video in
+  let e : k ≡ k + 0 = omega in
+  let last : w + n * step ≤ k * d = elim all [ inl none_left ↦ absurd (omega (none_left)) | inr h ↦ omega (h) ] in
+  let last_of : w + n * step ≤ (k + 0) * d = subst (λ (m : ℕ). w + n * step ≤ m * d) e last in
+  let waits = apart_waits (suc n) nes.ppu nes.cart x.1.video none in
+  let after = ticks-mix (suc n) nes.ppu nes.cart x.1.video none in
+  ap (λ (m : ℕ). picture m x) e
+  ∙ picture_skips n k 0 x chip fits waits (omega (some)) last_of next
+  ∙ (λ i. after_dots nes x.1 (w + suc n * step - k * d) (r.0, cart_beside_apart k r.1 after i, r.2))
