@@ -7,6 +7,9 @@ https://forums.nesdev.org/viewtopic.php?t=23543; https://www.nesdev.org/wiki/DMA
 dmc_dma_start_test_v2 was measured on two consoles: an AV Famicom with an RP2A03H, and a first Famicom whose RP2A03
 has no letter. That chip never adds the transfer after the end of a sample
 (`power-on.unexpected-dmc-reload 0`), and the pads there see a clock in every read cycle (`--console famicom`).
+
+Four of the programs were also run on a Dendy's chips, a UA6527P with a UA6538 and a TA-03NP1 with a TA-02NP, which see
+the end of a sample one APU cycle later: https://forums.nesdev.org/viewtopic.php?p=286151#p286151 has the pictures.
 """
 import os
 import tempfile
@@ -127,29 +130,43 @@ def check_start(rom):
         return [problem for job in jobs for problem in job.result()]
 
 
-def check_offsets(rows):
-    """The tables of the two "stop" programs: the cycles lost, wanted and found, for each place of the write."""
+def check_offsets(rows, on_dendy):
+    """The tables of the two "stop" programs: the cycles lost, found and wanted, for each place of the write."""
     def check(rom):
-        tiles = show(rom, 900).tiles
-        got = [(row[12], row[20]) for row in tiles[4:16]]
-        problems = [] if got == [(n, n) for n in rows] else ["cycles %s" % got]
-        return problems if list(tiles[17][4:11]) == PASSED else [*problems, "no PASSED!"]
+        problems = []
+        for region, want in (("ntsc", rows), ("dendy", on_dendy)):
+            tiles = show(rom, 900, ("--region", region)).tiles
+            got = [(row[12], row[20]) for row in tiles[4:16]]
+            if got != list(zip(want, rows)):
+                problems.append("%s: cycles %s" % (region, got))
+            # The program knows the RP2A03's table only.
+            if (list(tiles[17][4:11]) == PASSED) != (want == rows):
+                problems.append("%s: the wrong verdict" % region)
+        return problems
     return check
 
 
 def check_status(rom):
     # "00000 11111" on a console: https://forums.nesdev.org/viewtopic.php?p=284495#p284495
-    got = [row[12] for row in show(rom, 900).tiles[4:14]]
-    return [] if got == [0] * 5 + [1] * 5 else ["%s" % got]
+    problems = []
+    for region, zeros in (("ntsc", 5), ("dendy", 3)):
+        got = [row[12] for row in show(rom, 900, ("--region", region)).tiles[4:14]]
+        if got != [0] * zeros + [1] * (10 - zeros):
+            problems.append("%s: %s" % (region, got))
+    return problems
 
 
 def check_activation(rom):
     # The picture in https://forums.nesdev.org/viewtopic.php?p=275132#p275132: 21 bytes $40, then a $10 in every
     # 32, and 0 between them.
-    tiles = [n for row in show(rom, 900).tiles[7:23] for n in row]
-    got = [16 * high + low for high, low in zip(tiles[::2], tiles[1::2])]
-    want = [0x40] * 21 + [0x10 if n % 32 == 0 else 0 for n in range(len(got) - 21)]
-    return [] if got == want else [" ".join("%02X" % n for n in got[:64])]
+    # A Dendy's is the same.
+    problems = []
+    for region in ("ntsc", "dendy"):
+        tiles = [n for row in show(rom, 900, ("--region", region)).tiles[7:23] for n in row]
+        got = [16 * high + low for high, low in zip(tiles[::2], tiles[1::2])]
+        if got != [0x40] * 21 + [0x10 if n % 32 == 0 else 0 for n in range(len(got) - 21)]:
+            problems.append("%s: %s" % (region, " ".join("%02X" % n for n in got[:64])))
+    return problems
 
 
 def check_irq(rom):
@@ -173,9 +190,9 @@ def check_irq(rom):
 CHECKS = {
     FORUM + "apu_register_activation_test/apu_register_activation_test.nes": check_activation,
     FORUM + "dmc_dma_explicit_stop_test/dmc_dma_explicit_stop_test.nes": check_offsets(
-        (4, 4, 4, 4, 3, 4, 1, 1, 0, 0, 0, 0)),
+        (4, 4, 4, 4, 3, 4, 1, 1, 0, 0, 0, 0), (4, 4, 4, 4, 3, 4, 1, 1, 0, 0, 0, 0)),
     FORUM + "dmc_dma_implicit_stop_test/dmc_dma_implicit_stop_test.nes": check_offsets(
-        (0, 0, 0, 0, 4, 4, 1, 1, 0, 0, 0, 0)),
+        (0, 0, 0, 0, 4, 4, 1, 1, 0, 0, 0, 0), (0, 0, 0, 0, 0, 0, 4, 4, 1, 1, 0, 0)),
     FORUM + "dmc_dma_start_test_v2/dmc_dma_start_test_v2/dmc_dma_start_test_v2.nes": check_start,
     FORUM + "dmc_dma_status_test/dmc_dma_status_test.nes": check_status,
     FORUM + "dmc_irq/dmc_irq.nes": check_irq,

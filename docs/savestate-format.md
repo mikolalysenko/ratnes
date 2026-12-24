@@ -132,7 +132,7 @@ Owner: `crates/nes/src/state.rt`.
 11. *(save only)* `ports.polled`: `bool`
 12. `dma.oam_page`: `u8`, `oam_offset`: `u8`, `oam_pending`: `bool`, `oam_active`: `bool`, `oam_latch`: `u8`, `oam_have_byte`: `bool`
 13. `dma.dmc_phase`: `u8` (`0` = Idle, `1` = Delay, `2` = Halt, `3` = HaltNow, `4` = Dummy, `5` = Read, `6` = Abort)
-14. `dma.dmc_delay`: `u8`, `dmc_addr`: `u16`, `dmc_wait_get`: `bool`, `dmc_enable_delay`: `u8` (`<= 3`), `dmc_disable_delay`: `u8` (`<= 3`), `dmc_after_load`: `u8` (`<= 3`), `unexpected_dmc_reload`: `bool`
+14. `dma.dmc_delay`: `u8`, `dmc_addr`: `u16`, `dmc_wait_get`: `bool`, `dmc_enable_delay`: `u8` (`<= 3`), `dmc_disable_delay`: `u8` (`<= 3`), `dmc_after_load`: `u8` (`<= 5`, over 3 only on a Dendy), `unexpected_dmc_reload`: `bool`
 15. `dma.prev_read`: `Option<u16>`
 16. `reset_held`: `bool`
 

@@ -145,6 +145,6 @@ differences that ratnes currently fixes to the commonest NTSC console:
   [semantics-nes.md](semantics-nes.md)).
 - `SH*` (`$93`/`$9B`/`$9C`/`$9E`/`$9F`) high-byte corruption formula (AND with `A & X & (H + 1)`).
 - `$4016`/`$4017` open-bus upper 3 bits (bits 7–5 open bus, bits 4–0 driven).
-- Dendy clone UA6527P / UM6561xx-2 DMC status bit cleared 1 APU cycle later than on RP2A03
-  ([`CPU_variants`](https://www.nesdev.org/wiki/CPU_variants): cause is not known and DMC IRQ
-  delay is only suspected; `UNPINNED`, currently follows RP2A03).
+- Whether a Dendy's CPU, which sees the end of a DMC sample one APU cycle later than an RP2A03
+  ([semantics-apu.md](semantics-apu.md#the-end-of-a-sample-on-a-dendy)), also raises the DMC's interrupt later:
+  [`CPU_variants`](https://www.nesdev.org/wiki/CPU_variants) only suspects it. It follows the RP2A03 here.

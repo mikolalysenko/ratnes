@@ -63,16 +63,22 @@ for a byte (`request-steady`, `request-comes`). `crates/quick` calls `many`.
   - `docs/savestate-format.md` should note the trailing `swapped_duty: bool` byte in the
     `"APU\0"` section.
 
-## Dendy / clone DMC status bit quirk (`UNPINNED`, not implemented)
+## The end of a sample on a Dendy
 
 - **Wiki source:** [CPU_variants](https://www.nesdev.org/wiki/CPU_variants) (under `UA6527P`
   and `UM6561xx-2`): *"DMC status bit is cleared 1 APU cycle later than on RP2A03 CPUs. The
   cause is not known. This changes the timing for DMC DMA implicit-stop glitches (the sample
   must be started 1 APU cycle earlier to trigger the glitches), and it is suspected that it
   delays DMC IRQ by 1 APU cycle."*
-- **Status:** Because NESdev states the hardware cause is unknown and the DMC IRQ effect is
-  only suspected, no speculative mechanism is implemented; `crates/apu` retains RP2A03 DMC
-  status timing across all regions (`UNPINNED`).
+- **Measured:** [pictures](https://forums.nesdev.org/viewtopic.php?p=286151#p286151) of four of Fiskbit's
+  programs on a UA6527P and on a TA-03NP1. Against an RP2A03, the status bit falls two cycles later, both
+  implicit-stop cases come from a sample started two cycles earlier, and an explicit stop is the same.
+- **Here:** with `Region::Dendy`, `Dma::end_late` lets `dmc_after_load` count from 5 instead of 3, and
+  `$4015` keeps bit 4 while it is 3 or more. One delay gives all four pictures
+  (`tests/test_suites_dma.py`), and `tests/test_dendy_sample_end.py` checks it with programs of its own.
+- **`UNPINNED`:** the DMC's interrupt, which comes as on an RP2A03; `$4015` read by a DMA in those two
+  cycles; and the chips of this kind in consoles that aren't a Dendy (`UM6561`, `T1818P`), which have no
+  setting of their own.
 
 ## Spec-review findings (issue #22)
 
