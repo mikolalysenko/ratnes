@@ -757,7 +757,7 @@ def check_comparison(issues, root, m):
 def check_properties(issues, root, m):
     rel = "docs/properties.md"
     text = read_text(os.path.join(root, rel))
-    for cname in ("cpu", "apu", "cart", "movie", "ppu", "nes", "search", "exact", "lift"):
+    for cname in ("cpu", "apu", "cart", "movie", "ppu", "nes", "quick", "search", "exact", "lift"):
         if f"crate.{cname}.fns" not in m:
             continue
         check_regex(

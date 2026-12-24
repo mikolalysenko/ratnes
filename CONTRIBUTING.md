@@ -172,7 +172,7 @@ and CI enforce these invariants automatically:
   `test_rules.py` enforces ≤ 100), use `for`/`while`/`if`/`match` without guards or `&mut`
   capturing closures, and use explicit `wrapping_add` / `wrapping_sub` / bitmasks where
   hardware wraps (unchecked overflow aborts with `SIGILL` in Rattle's Rust dialect).
-- **Proved code stays proved.** All 9 machine crates carry `#![total]` with `0 #[partial]` and
+- **Proved code stays proved.** All 10 machine crates carry `#![total]` with `0 #[partial]` and
   `0` axioms. Do not remove contracts, weaken postconditions, add axioms, or mark functions
   `#[partial]` to work around a proof failure. See [docs/proving.md](docs/proving.md) and
   [docs/semantics.md](docs/semantics.md).

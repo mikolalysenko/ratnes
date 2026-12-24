@@ -27,6 +27,7 @@ no `BUILD.bazel` changes were needed.
 | `crates/ppu/specs/Facts.antt`, `Range.antt` | Exported PPU proof terms and beam/range helpers consumed by `crates/nes` and `crates/lift` | — |
 | `crates/ppu/specs/Stretches.antt`, `Many.antt`, `Dark.antt`, `Decay.antt` | What `many.rt` promises: many dots without a fetch as one step | [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering) |
 | `crates/ppu/specs/Whole.antt`, `Lines.antt`, `Unseen.antt`, `Ends.antt`, `Jump.antt` and the units below them | Lines with rendering on in closed form; see [Lines at once](#lines-at-once) | [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering), [PPU sprite evaluation](https://www.nesdev.org/wiki/PPU_sprite_evaluation) |
+| `crates/ppu/specs/Lookalikes.antt`, `Events.antt` | For `crates/quick`: a dot does the same with two cartridges that look alike on the PPU's bus (`tick-alike`), and in the dots between two events of the vertical blank the interrupt line and the count of blanks hold still (`tick_between`) | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing) |
 | `crates/ppu/specs/Lib.antt` | Root module re-exporting all submodules and definitions | — |
 
 Cartridge nametable/CHR reads and writes reuse `Rattle.cart.specs.Cart` directly

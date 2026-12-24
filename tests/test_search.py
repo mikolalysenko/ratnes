@@ -67,7 +67,8 @@ def compile_driver(exe, libs, name, src, out):
         f"movie={ROOT}/crates/movie/src/lib.rt,core,std",
         f"search={ROOT}/crates/search/src/lib.rt,core,std",
         f"exact={ROOT}/crates/exact/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,search",
-        f"{name}={src},core,std,search,exact,cart,nes,movie,cpu,ppu",
+        f"quick={ROOT}/crates/quick/src/lib.rt,core,std,cart,cpu,ppu,apu,nes",
+        f"{name}={src},core,std,search,exact,cart,nes,quick,movie,cpu,ppu",
     ]
     build = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if build.returncode != 0:

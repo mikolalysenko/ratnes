@@ -38,7 +38,7 @@ Works, for this game (an NROM cartridge on an NTSC console with one controller):
 Verified:
 
 - [x] `cycle` is total: for every state, every cartridge and every input it returns and does
-      not panic, and `run_frame` returns (#10). All nine crates are proved total with no
+      not panic, and `run_frame` returns (#10). All ten crates are proved total with no
       exemption.
 - [ ] Equal state keys give equal futures, as a theorem and not only as a test.
 - [x] `cycle` computes the specification needed for R1 and exact search (#11): `CPU7/8`
@@ -71,6 +71,7 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 102 | 0 |
 | `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 186 | 0 |
 | `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 121 | 0 |
+| `crates/quick` | `run_frame` by whole blocks of instructions: for every console state, cartridge and input | 22 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 31 | 0 |
 | `crates/exact` | Exact breadth-first search, prefix replay, and its edge-replaying certificate checker | 87 | 0 |
 | `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge (`R1Console`, `R1Boundary`), RLFT v1/v2/v3 certificate checkers, and `--joint` contract-book verifier | 1003 | 0 |
@@ -93,6 +94,18 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 | `crates/movie` | `.rnm` and FM2 parsers and writers proved equal to written codecs, with exact `.rnm` and FM2 round-trip theorems; exact time arithmetic (`crystal_hz`, `from_master`, `for_region`, `millis_truncated`) and `h:mm:ss.mmm` formatter (`format_hms_ms`) with canonical rational uniqueness, truncation bounds, and formatter round-trip/injectivity ([semantics-movie.md](semantics-movie.md)) | SHA-256 and MD5 compression/digest functions are total and tested only |
 | `crates/exact` | Verified single-frame exhaustive BFS solver, full-state edge-replaying certificate checker (`6` postconditions), proved prefix inspection/replay, per-cycle input reduction, and `Direct.Answer` quantifying over raw `nes_run_frame_post` competitors with no CPU premise when the sequencer monitor passes ([semantics-search.md](semantics-search.md)) | Unproved host CLI/movie loading wrapper |
 | `crates/lift` | Lifted machine **L**, proved interpreter, bit-level abstract step; **Theorem R1 discharged on `main`** (`R1Console.lower`/`.exact`, `R1Choices.span` incl. whole-dot lead `0..8` and GET/PUT parity, `R1Seeded` across all 65,536 initial shift pairs, `R1Interval.checked`/`.tight`, `R1Boundary`, itineraries/deadline bands/checkpoints `R257`–`R333`, no `Chips` premise; [semantics-r1.md](semantics-r1.md)); **Theorem R3** across **RLFT v1, v2, and v3** (`GridTrack`, `GF_FREEZE`, `KIND_ZERO`, `RBLK v2`, `--observe`, `witness --visits`) plus proved **book-of-contracts** and **`--joint`** multi-book rely-guarantee checker ([semantics-lift.md](semantics-lift.md)); CI proof-checked `liftcheck` (run `50776528171`, `a3e7451`, SHA-256 `7c565ded…`) accepted `168` frames from Start for any initial shift registers (`R314`, `15,718,281` members), and that of run `51296230051` (`d0083dd`, SHA-256 `6ffb940e…`) **`358` frames** by a certificate for `152` frames and a contract book for `206` more (gap `17,468`; earlier joint bracket `[165, 17826]` in one run, full milestone log in [optimality.md](optimality.md)) | Scope of `R1Console`/`R1Choices`: NTSC NROM, CPU RAM filled with `0`, Reset off, standard US NES controllers, unproved host CLI wrapper (`tools/liftcheck`) |
+
+**A faster way to the same console** ([`crates/quick`](../crates/quick/src/lib.rt)). `ratnes run`,
+`search` and the frame steps of `pipe` that play no sound run their frames by `quick::run_frame`. The
+processor runs whole instructions there while the picture chip and the sound chip stay behind, and
+they catch up when somebody looks. What it ensures is the postcondition of `Nes::run_frame`,
+`specs.nes_run_frame_post`, for every console, cartridge and input: the same number of cycles of the
+same `Nes::cycle`, and so the same console, picture and sound at the end of the frame. The checker
+proves it, with no axiom. Blocks run on NROM, UxROM, CNROM, AxROM, BNROM, NINA-001, GxROM, Color
+Dreams, CPROM and Camerica. On every other board it calls `Nes::cycle` for each cycle, and on these
+ten too where a block can't start: for an access to a chip's registers, during DMA, right before an
+interrupt line may move or a vertical blank begins, while reset is held, and whenever the sound is
+wanted. [semantics-nes.md](semantics-nes.md#frames-by-blocks-cratesquick) says how it is proved.
 
 The first theorem stated against a specification
 ([`crates/apu/proofs/Observability.antt`](../crates/apu/proofs/Observability.antt)): what the

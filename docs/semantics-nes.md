@@ -85,6 +85,9 @@ Hardware sources for console variants:
   `nes_cycle_post_to_step_core`, `run_frame_exec_matches_iter`,
   `console_preserves_nrom_board_direct`, and all R1 field lemmas so downstream crates
   (`crates/exact`, `crates/lift`) can import them directly.
+- [`Picture.antt`](../crates/nes/specs/Picture.antt), [`Blocks.antt`](../crates/nes/specs/Blocks.antt)
+  and [`Beam.antt`](../crates/nes/specs/Beam.antt) in `crates/nes/specs`: cycles whose dots the picture
+  chip does later; see [Frames by blocks](#frames-by-blocks-cratesquick).
 - [`crates/nes/proofs/Theorems.antt`](../crates/nes/proofs/Theorems.antt): thin re-export of
   `Rattle.nes.specs.Facts` under the legacy module path.
 - [`crates/nes/proofs/Invariants.antt`](../crates/nes/proofs/Invariants.antt): loop invariants
@@ -215,6 +218,39 @@ for any deterministic single-cycle function agreeing with `step`, `RunFrameExec`
   `internal_bus = 0`, `reset_held = false`, `cpu.ane_const = config.ane_magic`,
   `cpu.lxa_const = config.lxa_magic`, `bit_and cpu.p 0x30 = 0x20`, `length ram = 2048`, and
   `is_ram_fill_zero config.ram = true → ram = zero_ram`.
+
+## Frames by blocks (`crates/quick`)
+
+[`crates/quick`](../crates/quick/src/lib.rt) runs a frame without going through each cycle. The
+processor runs whole instructions (`cpu::block`) as long as every access is to plain memory, and the
+picture chip and the sound chip stay behind by as many cycles. `Nes::cycle` stays the reference:
+`quick::run_frame` ensures `specs.nes_run_frame_post nes.old nes.new out.old out.new input`, the
+postcondition of `Nes::run_frame`, for every console, cartridge and input, and whatever `quick` holds
+from before.
+
+It rests on one fact about the console, `cycle_behind` in
+[`Picture.antt`](../crates/nes/specs/Picture.antt). `picture k` is the dots of `k` cycles in which
+nobody accesses the picture chip, and `side` is everything else that a cycle does. If the access has
+nothing to do with the chip, the chip can do its dots later:
+
+    cycle (picture k nes) = picture (k + 1) (side nes)
+
+`Hidden` says when. DMA is idle and the DMC asks for nothing, the access goes neither to a register
+nor to the chip, and nothing that the chip does on the cartridge's bus changes what the access finds
+there, or the other way round (`Apart`).
+[`Blocks.antt`](../crates/nes/specs/Blocks.antt) says it of all the cycles of a block at once
+(`block_behind`), and [`Beam.antt`](../crates/nes/specs/Beam.antt) for how many cycles the chip's
+interrupt line holds still and no vertical blank begins (`calm_by`).
+
+In [`crates/quick/specs`](../crates/quick/specs/Behind.antt), `real owed behind nes out` is the
+console that `nes` stands for while the picture chip is `owed` cycles behind and the sound chip
+`behind`. Each step of the loop, a block or a single `Nes::cycle` after both chips have caught up,
+leads from one such console to the next by cycles of `Nes::cycle` (`Went`), and only the last of a
+frame begins a vertical blank.
+
+A block can start on NROM, UxROM, CNROM, AxROM, BNROM, NINA-001, GxROM, Color Dreams, CPROM and
+Camerica, if program ROM is made of whole 4 KiB pages: these boards hear nothing but the processor's
+writes. Every other board goes by `Nes::cycle` alone.
 
 ## Lifting-theorem facts (issue #25, reduction R1 in [optimality.md](optimality.md))
 

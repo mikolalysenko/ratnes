@@ -50,6 +50,7 @@ CRATE_DEPS: dict[str, set[str]] = {
     "movie": set(),
     "search": set(),
     "exact": {"cart", "cpu", "ppu", "apu", "nes", "search"},
+    "quick": {"cart", "cpu", "ppu", "apu", "nes"},
     "lift": {"cart", "cpu", "ppu", "apu", "nes", "movie"},
 }
 
@@ -61,8 +62,8 @@ TARGET_CRATES: dict[str, set[str]] = {
     "ppucheck": {"cart", "ppu"},
     "statecheck": {"cart", "cpu", "ppu", "apu", "nes", "search"},
     "liftcheck": {"cart", "cpu", "ppu", "apu", "nes", "movie", "lift"},
-    "dev": {"cart", "cpu", "ppu", "apu", "nes", "movie", "search", "exact"},
-    "fast": {"cart", "cpu", "ppu", "apu", "nes", "movie", "search", "exact"},
+    "dev": {"cart", "cpu", "ppu", "apu", "nes", "movie", "search", "exact", "quick"},
+    "fast": {"cart", "cpu", "ppu", "apu", "nes", "movie", "search", "exact", "quick"},
 }
 
 TARGET_OUTPUTS: dict[str, tuple[str, str]] = {

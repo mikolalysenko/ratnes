@@ -18,7 +18,7 @@ cycles without going through them one at a time. `Apu::clock` stays the referenc
 The laws that other crates may import are in
 [crates/apu/specs/Many.antt](../crates/apu/specs/Many.antt): how stretches add up
 (`apu_clocks-add`), when the interrupt line rises (`irq-steady`, `irq-rises`) and when the DMC asks
-for a byte (`request-steady`, `request-comes`). Nothing in the emulator calls `many` yet.
+for a byte (`request-steady`, `request-comes`). `crates/quick` calls `many`.
 
 ## Dendy / clone CPU pulse duty swap (`Apu::swapped_duty`)
 

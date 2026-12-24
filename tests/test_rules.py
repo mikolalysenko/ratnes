@@ -70,6 +70,7 @@ def functions(path):
 # goes down; a crate is added when its proof is merged. See docs/proving.md.
 PROVED_TOTAL = {"cpu": 0, "apu": 0, "cart": 0, "movie": 0, "ppu": 0, "nes": 0, "search": 0, "lift": 0}
 PROVED_TOTAL["exact"] = 0
+PROVED_TOTAL["quick"] = 0
 
 
 # Statements in a `specs/Theorems.antt` that are not claims of their own: other theorems take them
