@@ -1,0 +1,186 @@
+-- Dots that the cartridge has no part in, on a board whose clock acts on what the picture chip's accesses
+-- act on (`src/lag.rt`).
+--
+-- Such a board's clock has its order beside the dots (`crates/nes/specs/Dots.antt`). But where the chip
+-- leaves the cartridge alone, the clock can wait for the dots (`Waits`): in the lines after the picture,
+-- and with rendering off (`waits_blank`, `waits_dark`). So the dots of many cycles come first, and then
+-- the cycles are over that they have reached into (`rest_skips`).
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+-- - https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.Dots use CanWait, Counts, after_dots, over, picture_skips
+from Rattle.nes.specs.Picture use picture, picture_add, picture_cycle
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Dark use
+    Before, DarkKind, DarkRun, Edge, Picture, Rest, dark_dots, dark_to, dark_video
+from Rattle.ppu.specs.Many use BlankRun, blank_dots, blank_to, decay_dots, iter_tick, iter_tick_zero, settled
+from Rattle.ppu.specs.Stretches use blank_count, blank_count_runs, dark_count, dark_count_runs, dark_kind
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.Lag use Unheard
+from RattleGenerated.Prelude use Bool, false, refl, true, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- That the clock of whatever board can wait until the first `n` dots are done, or fewer of them.
+abbrev pub Waits : ℕ → Ppu → Video → Type 0
+Waits n p vid = (c : Cart) → CanWait n p c vid
+
+-- It can if these dots do the same beside every cartridge and leave it as it is.
+abbrev Alone : ℕ → Ppu → Video → Type 0
+Alone m p vid = (q : Ppu) × (shown : Video) × ((c : Cart) → iter_tick m p c vid ≡ (q, c, shown))
+
+alone-waits : (n : ℕ) (p : Ppu) (vid : Video) → ((m : ℕ) → m ≤ n → Alone m p vid) → Waits n p vid
+alone-waits n p vid h c m j few =
+  let a = h m few in
+  a.2 (cart_beside j c) ∙ sym (ap (λ (r : Ppu × Cart × Video). (r.0, cart_beside j r.1, r.2)) (a.2 c))
+
+pub waits_none : (p : Ppu) (vid : Video) → Waits 0 p vid
+waits_none p vid = alone-waits 0 p vid (λ m few.
+  let none : 0 ≡ m = omega (few) in
+  subst (λ (k : ℕ). Alone k p vid) none (p, vid, λ c. iter_tick_zero p c vid))
+
+-- ---- After the picture ----
+
+blank-fewer :
+  (r : Region) (on : Bool) (line dot m n : ℕ) → m ≤ n → BlankRun r on line dot n → BlankRun r on line dot m
+blank-fewer _ _ _ _ _ _ few h =
+  ( h.0
+  , h.1
+  , omega (h.2, few)
+  , elim h.3 [ inl a ↦ inl a | inr b ↦ inr (omega (b, few)) ]
+  , h.4
+  , elim h.5 [
+      inl a ↦ inl a
+      | inr b ↦ inr (elim b [ inl x ↦ inl (omega (x, few)) | inr y ↦ inr (y.0, omega (y.1, few)) ])
+    ]
+  )
+
+none-or-some : (n : ℕ) → (0 ≡ n) ⊎ (0 < n)
+none-or-some zero = inl refl
+none-or-some (suc n) = inr omega
+
+pub waits_blank :
+  (p : Ppu) (left : ℕ) (vid : Video)
+  → settled p ≡ true → p.sprite_overflow_pending ≡ false
+  → 240 ≤ p.scanline → p.scanline < (region_timing p.region).pre_render_line → p.dot < 341
+  → Waits (blank_count (region_timing p.region) p.rendering_active p.scanline p.dot left) p vid
+waits_blank p left vid hs ho hl hpre hd =
+  let n : ℕ = blank_count (region_timing p.region) p.rendering_active p.scanline p.dot left in
+  elim (none-or-some n) [
+    inl none ↦ subst (λ (k : ℕ). Waits k p vid) none (waits_none p vid)
+    | inr some ↦
+      let run : BlankRun p.region p.rendering_active p.scanline p.dot n =
+        blank_count_runs p.region p.rendering_active p.scanline p.dot left hl hpre hd some in
+      alone-waits n p vid (λ m few.
+        ( decay_dots m (blank_to m p)
+        , vid
+        , λ c. blank_dots m p c vid hs ho
+            (blank-fewer p.region p.rendering_active p.scanline p.dot m n few run)
+        ))
+  ]
+
+-- ---- With rendering off ----
+
+dark-fewer :
+  (kind : DarkKind) (r : Region) (line dot m n : ℕ) → m ≤ n → DarkRun kind r line dot n
+  → DarkRun kind r line dot m
+dark-fewer Picture _ _ _ _ _ few h = (h.0, h.1, omega (h.2, few))
+dark-fewer Edge _ _ _ _ _ few h = (h.0, h.1, omega (h.2, few))
+dark-fewer Rest _ _ _ _ _ few h =
+  (h.0, omega (h.1, few), elim h.2 [ inl a ↦ inl (omega (a, few)) | inr b ↦ inr b ])
+dark-fewer Before _ _ _ _ _ few h =
+  (h.0, omega (h.1, few), elim h.2 [ inl a ↦ inl (omega (a, few)) | inr b ↦ inr b ])
+
+pub waits_dark :
+  (p : Ppu) (left : ℕ) (vid : Video)
+  → settled p ≡ true → p.sprite_overflow_pending ≡ false → p.rendering_active ≡ false
+  → (p.scanline < 240) ⊎ (p.scanline ≡ (region_timing p.region).pre_render_line)
+  → Waits (dark_count p left) p vid
+waits_dark p left vid hs ho off line =
+  let n : ℕ = dark_count p left in
+  let kind : DarkKind = dark_kind p.scanline p.dot in
+  elim (none-or-some n) [
+    inl none ↦ subst (λ (k : ℕ). Waits k p vid) none (waits_none p vid)
+    | inr some ↦
+      let run = dark_count_runs p left off line some in
+      alone-waits n p vid (λ m few.
+        ( decay_dots m (dark_to kind m p)
+        , dark_video kind m p vid
+        , λ c. dark_dots m kind p c vid hs ho run.0
+            (dark-fewer kind p.region p.scanline p.dot m n few run.1) run.2
+        ))
+  ]
+
+-- ---- The cycles after them ----
+
+-- What the code finds out by numbers alone: `owed` dots are in the `left` cycles, `n` of them are done,
+-- and `i` cycles are over before the next one. A dot is `step` master clocks and a cycle `d`.
+-- https://www.nesdev.org/wiki/Cycle_reference_chart
+pub rest_counts :
+  (r : Region) (w n owed left i : ℕ) →
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  0 < n → n ≤ owed → (owed ≡ 0) ⊎ (w + owed * step ≤ left * d + step) → i ≤ (w + n * step - 1) / d
+  → (w + n * step ≤ left * d + step) × (i * d < w + n * step)
+rest_counts Ntsc w n owed left i some few last h =
+  let in_all : (owed ≡ 0) ⊎ (w + owed * 4 ≤ left * 12 + 4) = last in
+  let reached : i ≤ (w + n * 4 - 1) / 12 = h in
+  let one : w + n * 4 ≤ left * 12 + 4 =
+    elim in_all [ inl none ↦ absurd (omega (none, few, some)) | inr most ↦ omega (most, few) ] in
+  let two : i * 12 < w + n * 4 = omega (reached, some) in
+  (one, two)
+rest_counts Pal w n owed left i some few last h =
+  let in_all : (owed ≡ 0) ⊎ (w + owed * 5 ≤ left * 16 + 5) = last in
+  let reached : i ≤ (w + n * 5 - 1) / 16 = h in
+  let one : w + n * 5 ≤ left * 16 + 5 =
+    elim in_all [ inl none ↦ absurd (omega (none, few, some)) | inr most ↦ omega (most, few) ] in
+  let two : i * 16 < w + n * 5 = omega (reached, some) in
+  (one, two)
+rest_counts Dendy w n owed left i some few last h =
+  let in_all : (owed ≡ 0) ⊎ (w + owed * 5 ≤ left * 15 + 5) = last in
+  let reached : i ≤ (w + n * 5 - 1) / 15 = h in
+  let one : w + n * 5 ≤ left * 15 + 5 =
+    elim in_all [ inl none ↦ absurd (omega (none, few, some)) | inr most ↦ omega (most, few) ] in
+  let two : i * 15 < w + n * 5 = omega (reached, some) in
+  (one, two)
+
+-- One cycle, and then the others.
+pub next_cycle : (l : ℕ) (x : Nes × Output) → picture l (picture_cycle x.0 x.1) ≡ picture (l + 1) x
+unfolding picture
+next_cycle l x = sym (picture_add l 1 x)
+
+-- `n` such dots, the last of which is in the `left` cycles that the chip owes. Of these `i` are over if
+-- the dot after them comes later.
+pub rest_skips :
+  (n i left : ℕ) (x : Nes × Output) (q : Ppu) (shown : Video)
+  → Counts x.0.ppu.frame x.0.ppu.vblanks
+  → Counts x.0.counters.frames x.0.counters.vblanks
+  → Unheard n x.0.ppu q x.1.video shown
+  → Waits n x.0.ppu x.1.video
+  → 0 < n → i ≤ left → 0 < left
+  → (let w = x.0.clock.ppu_wait in
+     let step = ppu_div x.0.region in
+     let d = (timing_spec x.0.region).cpu_div in
+     w + n * step ≤ left * d + step → i * d < w + n * step
+     → picture left x ≡ picture (left - i) (over i (after_dots x.0 x.1 (w + n * step) (q, x.0.cart, shown))))
+rest_skips zero _ _ _ _ _ _ _ _ _ none _ _ _ _ = absurd (omega (none))
+rest_skips (suc n) i left x q shown chip fits dots waits _ few some last next =
+  let nes = x.0 in
+  let w = nes.clock.ppu_wait in
+  let step = ppu_div nes.region in
+  let d = (timing_spec nes.region).cpu_div in
+  let l = left - i in
+  let all : left ≡ i + l = omega (few) in
+  let within : w + n * step ≤ (i + l) * d =
+    subst (λ (m : ℕ). w + n * step ≤ m * d) all (omega (last)) in
+  ap (λ (m : ℕ). picture m x) all
+  ∙ picture_skips n i l x chip fits (waits nes.cart) (omega (some)) within next
+  ∙ ap (λ (r : Ppu × Cart × Video). picture l (over i (after_dots nes x.1 (w + suc n * step) r))) (dots nes.cart)
