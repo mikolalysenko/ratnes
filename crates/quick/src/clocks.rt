@@ -1,0 +1,106 @@
+//! When the cartridge's processor clock falls between the picture's dots.
+//!
+//! An MMC3 watches address line 12 of the picture chip and measures in processor cycles how long it
+//! was low, so the order of the two matters to it. In a line of the picture it has to hear of a few
+//! dots only: between two patterns in the upper half the address line is low for the four dots in
+//! which a name and its attributes are read, and that is too short to count.
+//! https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+#![dialect(Rust)]
+
+use cart::{many, Board, Cart};
+
+/// How the processor's cycles lie in a line: its dot `from` is `wait` master clocks away, every other
+/// one comes `step` after the one before it, and a cycle is over every `length` from now on.
+/// https://www.nesdev.org/wiki/Cycle_reference_chart
+pub struct Beat {
+    pub wait: u32,
+    pub step: u32,
+    pub length: u32,
+    pub from: u32,
+}
+
+/// How far the board is in a line: the dots before `at` are behind it, and it has had the `given`
+/// cycles that are over before the last of them.
+struct Way {
+    at: u32,
+    given: u32,
+}
+
+/// Whether the board is an MMC3 that counts cycles. The MC-ACC counts how often the address line falls,
+/// so it would have to hear of every pattern.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+pub fn follows(cart: &Cart) -> bool
+    ensures sem { result ≡ true → specs.Counted cart.now }
+{
+    match &cart.board {
+        Board::Mmc3(b) => !b.is_mcacc(),
+        _ => false,
+    }
+}
+
+/// A line of the picture with rendering on, from dot `beat.from` on, as the board sees it. `tiles` and
+/// `sprites` say whose patterns are in the upper half. At its end `cycles` are over.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub fn line(cart: &mut Cart, beat: &Beat, tiles: bool, sprites: &[bool; 8], cycles: u32)
+    requires regular { specs.Regular beat.now }
+    requires enough { specs.past beat.now 341 ≤ cycles }
+    ensures sem { cart.new ≡ specs.line_over beat.now tiles (specs.flags sprites.now) cycles cart.old }
+{
+    let mut way = Way { at: beat.from, given: 0 };
+    turn(cart, &mut way, beat, beat.from == 0, 0, tiles);
+    turn(cart, &mut way, beat, true, 1, false);
+    turn(cart, &mut way, beat, tiles, 5, true);
+    // Between two sprites in the upper half it stays there.
+    let mut up = tiles;
+    let mut i: u32 = 0;
+    while i < 8 {
+        let high = sprites[i as usize];
+        turn(cart, &mut way, beat, up && !high, 8 * i + 257, false);
+        turn(cart, &mut way, beat, high && !up, 8 * i + 261, true);
+        up = high;
+        i += 1;
+    }
+    turn(cart, &mut way, beat, up, 321, false);
+    turn(cart, &mut way, beat, tiles, 325, true);
+    turn(cart, &mut way, beat, tiles, 337, false);
+    many::beside(cart, cycles - way.given);
+}
+
+/// If `on`, address line 12 goes up (`high`) or down in dot `dot`. The cycles that are over by then come
+/// first.
+#[inline(always)]
+fn turn(cart: &mut Cart, way: &mut Way, beat: &Beat, on: bool, dot: u32, high: bool)
+    requires regular { specs.Regular beat.now }
+    requires inside { dot < 341 }
+    requires ahead { on ≡ true → (beat.now.from ≤ dot) × (way.old.at ≤ dot + 1) }
+    requires given { way.old.given ≡ specs.past beat.now way.old.at }
+    ensures given { way.new.given ≡ specs.past beat.now way.new.at }
+    ensures sem {
+        (way.new.at, cart.new) ≡ specs.turn_if beat.now on dot high (way.old.at, cart.old)
+    }
+{
+    if !on {
+        return;
+    }
+    let given = before(beat, dot - beat.from);
+    many::beside(cart, given - way.given);
+    cart.ppu_addr(if high { 0x1000 } else { 0 });
+    way.at = dot + 1;
+    way.given = given;
+}
+
+/// How many cycles are over before the dot that comes `n` after the next one.
+#[inline(always)]
+fn before(beat: &Beat, n: u32) -> u32
+    requires regular { specs.Regular beat.now }
+    requires inside { n < 341 }
+    ensures sem { result ≡ specs.before beat.now n }
+{
+    let clocks = beat.wait + n * beat.step - 1;
+    // Division by a number that the compiler knows is quick.
+    match beat.length {
+        12 => clocks / 12,
+        15 => clocks / 15,
+        _ => clocks / 16,
+    }
+}

@@ -272,11 +272,20 @@ board's clock can wait for (`CanWait`, `picture_skips`). On every board but the 
 clock has nothing to do with the chip's bus, and all of them can (`picture_at_once`). `quick` does
 those of the lines after the picture, and with rendering off those of the others, in closed form
 ([`Stretches.antt`](../crates/ppu/specs/Stretches.antt)). With rendering on a line of the picture is one
-step ([`line.rt`](../crates/quick/src/line.rt)), but not on the MMC3 and the MMC5, which count what the
-chip reads. [`Given.antt`](../crates/ppu/specs/Given.antt) says what such a line leaves in the chip and on
+step ([`line.rt`](../crates/quick/src/line.rt)), but not on the MMC5, which counts what the chip reads.
+[`Given.antt`](../crates/ppu/specs/Given.antt) says what such a line leaves in the chip and on
 the screen for bytes that are read beforehand (`line_given`). `quick` reads them where the board has them
 ([`Look.antt`](../crates/quick/specs/Look.antt)), draws the pixels
 ([`Draw.antt`](../crates/quick/specs/Draw.antt)) and finds out whether sprite 0 meets the background.
+
+The MMC3 counts the rises of the chip's address line 12, and only those that come after some cycles of
+the processor in which the line was low. So there the cycles have to come in their places within the
+line. [`Woven.antt`](../crates/nes/specs/Woven.antt) writes cycles with dots in them as dots with cycles
+in between (`picture_woven`). A board that only looks at that address line leaves the chip and the
+screen as they are without it, and of the 341 dots of a line it notices some twenty, in which the line
+may change ([`Watch.antt`](../crates/ppu/specs/Watch.antt)).
+[`Clocks.antt`](../crates/quick/specs/Clocks.antt) says how many cycles are over at each of them, and
+[`clocks.rt`](../crates/quick/src/clocks.rt) goes through them.
 
 The sound chip's cycles come at once in the same way
 ([`Held.antt`](../crates/apu/specs/Held.antt)): `apu_clocks` says what they leave, and `levels_each`
