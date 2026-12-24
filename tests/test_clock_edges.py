@@ -30,7 +30,10 @@ pre-render line's copy of the vertical bits of `t` into `v`, with the nametable 
 second program and the first position alone, the last copy, in dot 304, falls between M2's rise and the
 CPU's byte: the PPU copies the nametable of the byte that was on the bus, $20, and draws the frame from
 nametable 0. It is the race that https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition describes for
-dot 257, with bit 1. *Double Dragon* runs into it.
+dot 257, with bit 1. *Double Dragon* runs into it. `42` reads $2004 and then $2002, twelve times, while
+sprites are evaluated, and its eight programs begin a cycle apart. The low five bits of $2002 come from the
+latch behind the PPU's data pins, which follows OAM until the PPU sees M2 fall: in three of the positions
+they are often not those of the byte that $2004 returned.
 
 `ConsoleTests` runs blargg's programs whose output depends on the position, for which the programs
 themselves list what consoles print.
@@ -163,7 +166,7 @@ class ChipTests(unittest.TestCase):
                     got = run.result()[RESULTS : RESULTS + len(want)]
                     self.assertEqual(got.hex(), want.hex())
         self.assertEqual({group for group, *_ in rows}, set(
-            "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr all 1o 3v 3s w3 134 le 7rr 7rww 7rrww v304".split()))
+            "r7 w7 r4 w6 w5 w0 w1 r2 67 17 14 rr all 1o 3v 3s w3 134 le 7rr 7rww 7rrww v304 42".split()))
 
 
 # Where `bank_switcher` writes to its board, and the bank that comes in.
