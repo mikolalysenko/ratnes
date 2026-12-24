@@ -393,7 +393,8 @@ class CartTests(unittest.TestCase):
 
     def test_nrom_16k_mirroring_ram_chr_and_zero_chr(self):
         prg = tagged_banks(1, 16384)
-        # No CHR ROM and no CHR RAM (NES 2.0) -> reads return 00 without panic.
+        # No CHR ROM and no CHR RAM (NES 2.0): the data pins keep the low byte of the address.
+        # https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus
         img = nes2(prg, mapper=0, prg_ram_shift=0, chr_ram_shift=0)
         out = self.check_cmds(img, [
             "r 6000",
@@ -404,6 +405,8 @@ class CartTests(unittest.TestCase):
             "pr 0000",
             "pw 0000 55",
             "pr 0000",
+            "pr 1234",
+            "pr 0FFF",
         ])
         self.assertEqual(out, [
             "--",
@@ -413,6 +416,8 @@ class CartTests(unittest.TestCase):
             f"{byte_at(0, 0x3FFF):02X}",
             "00",
             "00",
+            "34",
+            "FF",
         ])
 
     def test_nrom_32k_and_four_screen(self):

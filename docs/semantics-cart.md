@@ -647,9 +647,9 @@ The scratch block was then removed so `crates/nes/proofs/Theorems.antt` is byte-
   remains `UNPINNED` because `cart.cpu_clock()` runs once per CPU cycle in `crates/nes/src/lib.rt`.
   The filter on A12 takes three falls of M2 since December 2026, as the chip does
   ([pinning.md](pinning.md#the-mmc3s-filter-on-a12-a12_low_threshold)).
-- **Item 7 (PPU open bus when no CHR):** Requires changing `Cart::ppu_read` from `u8` to
-  `Option<u8>`, updating `crates/ppu` (outside lane scope), and conflicts with
-  `test_nrom_16k_mirroring_ram_chr_and_zero_chr`.
+- **Item 7 (PPU open bus when no CHR):** Done since: `read_chr` gives the low byte of the address, which the
+  PPU's shared pins still hold
+  ([`Open_bus_behavior`](https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus)). It was 0 before.
 - **Item 8 (`flags6` bit 3 mapper-specific):** Conflicts with existing tests
   `test_four_screen_vram_zero_init_mirror_and_override`, `test_nrom_32k_and_four_screen`,
   and `test_info_nes2_all_fields` in `tests/test_cart.py`.
