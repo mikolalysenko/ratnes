@@ -1,0 +1,874 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Draw ⦃this_target : ThisTarget⦄ where
+
+-- `src/draw.rt`: the pixels of a line, many at a time.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.types use Cart, Region, Dendy, Ntsc, Pal
+from Rattle.core.specs.Numbers.Simd use bools
+from Rattle.ppu.specs.Choice use
+    and_false, below_eight, cond_holds, cond_same, elim_bool, eqb_no, eqb_yes, leb_no, leb_yes, ltb_no,
+    ltb_yes
+from Rattle.ppu.specs.Counters use sprite_pixel, sprites_show
+from Rattle.ppu.specs.Loads use color_in
+from Rattle.ppu.specs.Palette use grey, mirror_index, pack_pixel
+from Rattle.ppu.specs.Pixel use is_border_pixel
+from Rattle.ppu.specs.Tiles use held_left, held_right, row_tile, sprites_on, tile_palette
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.crate.needs use
+    draw-border-loop-x-preserved-goal, draw-border-returns-clause-sem-goal,
+    draw-colors-returns-clause-sem-goal, draw-held-returns-clause-sem-goal,
+    draw-hide-returns-clause-sem-goal, draw-impl-Row-new-returns-clause-filled-goal,
+    draw-impl-Row-put-returns-clause-sem-goal, draw-line-paint-requires-clause-small-goal,
+    draw-line-show-requires-clause-empty-goal,
+    draw-mixed-returns-clause-sem-goal, draw-opaque-returns-clause-sem-goal,
+    draw-paint-loop-x-preserved-goal, draw-paint-returns-clause-sem-goal,
+    draw-pixels-returns-clause-sem-goal, draw-put-returns-clause-sem-goal,
+    draw-shades-returns-clause-sem-goal, draw-show-returns-clause-sem-goal,
+    draw-sprite-returns-clause-sem-goal, draw-sprite-returns-then-hi-eq0-clause-sem-goal,
+    draw-sprites-loop-i-init-goal, draw-sprites-loop-i-preserved-goal, draw-sprites-returns-clause-sem-goal
+from Rattle.quick.crate.proofs.Lanes use
+    Flags, Vector, all_lanes, as_flags, as_lanes, equal_lanes, from_lanes, map_lanes, other_flags,
+    own_lanes, pick_lanes, written, zip_flags, zip_lanes
+from Rattle.quick.crate.proofs.Look use element
+from Rattle.quick.specs.Draw use
+    Part, at, border_value, code, column_code, fine, mix_code, one_bit, over, paint_value, part_more,
+    picked, sprite_over, sprites_first, sprites_none, two_bits, visible
+from RattleGenerated.Prelude use
+    Bool, List, Some, [], bit_and, bit_or, bit_xor, cond, eqb, false, leb, length, ltb, not, refl, true,
+    ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌
+from RattleIntegers.Integer use modulo, pos
+from native.Bits use
+    bit_and-le_right, bit_and-two-pow-sub-one, bit_and_assoc, bit_or-lt-two-pow, bit_or-zero, test_bit,
+    zero-bit_or
+from native.List use
+    drop, get_elem?, get_or, get_or-eq_default, get_or-replicate, get_or-set-ne, get_or-set_same,
+    length-replicate, replicate, set, take
+from native.Nat use mod-eq_of_lt, zero-div
+from std.List use ◌++◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Small helpers ----
+
+-- What lies under and what goes on top may each be replaced by something equal.
+over_same :
+  (first : ℕ) (f g u w : ℕ → ℕ) (j : ℕ) → ((i : ℕ) → i < 8 → f i ≡ g i) → u j ≡ w j
+  → over first f u j ≡ over first g w j
+over_same first f g u w j top under =
+  let pick : Bool → Bool → ℕ → ℕ → ℕ = λ a b x y. cond (a && b) x y in
+  elim_bool (leb first j)
+    (λ e.
+      elim_bool (ltb j (first + 8))
+        (λ d.
+          let low : first ≤ j = grind (e) in
+          let high : j < first + 8 = grind (d) in
+          (λ i. pick (e i) (d i) (f (j - first)) (u j))
+          ∙ top (j - first) (omega (low, high))
+          ∙ (λ i. pick (sym e i) (sym d i) (g (j - first)) (w j)))
+        (λ d.
+          (λ i. pick (e i) (d i) (f (j - first)) (u j))
+          ∙ under
+          ∙ (λ i. pick (sym e i) (sym d i) (g (j - first)) (w j))))
+    (λ e.
+      (λ i. pick (e i) (ltb j (first + 8)) (f (j - first)) (u j))
+      ∙ under
+      ∙ (λ i. pick (sym e i) (ltb j (first + 8)) (g (j - first)) (w j)))
+
+-- Inside the eight places there is what goes on top, and outside of them what was there.
+over_in :
+  (first : ℕ) (f u : ℕ → ℕ) (j : ℕ) → first ≤ j → j < first + 8 → over first f u j ≡ f (j - first)
+over_in first f u j low high =
+  λ i. cond (leb_yes first j low i && ltb_yes j (first + 8) high i) (f (j - first)) (u j)
+
+over_past : (first : ℕ) (f u : ℕ → ℕ) (j : ℕ) → first + 8 ≤ j → over first f u j ≡ u j
+over_past first f u j h =
+  (λ i. cond (leb first j && ltb_no j (first + 8) h i) (f (j - first)) (u j))
+  ∙ ap (λ (b : Bool). cond b (f (j - first)) (u j)) (and_false (leb first j))
+
+over_before : (first : ℕ) (f u : ℕ → ℕ) (j : ℕ) → j < first → over first f u j ≡ u j
+over_before first f u j h =
+  λ i. cond (leb_no first j h i && ltb j (first + 8)) (f (j - first)) (u j)
+
+blank_row : (n i : ℕ) → at (replicate n 0) i ≡ 0
+blank_row n i =
+  let zeros : List ℕ = replicate n 0 in
+  let size : length zeros ≡ n = length-replicate n 0 in
+  elim_bool (ltb i n)
+    (λ e. let h : i < n = grind (e) in get_or-replicate 0 0 n h)
+    (λ e. let h : n ≤ i = grind (e) in get_or-eq_default zeros 0 (omega (size, h)))
+
+below_sixteen :
+  (P : ℕ → Type 0) → P 0 → P 1 → P 2 → P 3 → P 4 → P 5 → P 6 → P 7
+  → P 8 → P 9 → P 10 → P 11 → P 12 → P 13 → P 14 → P 15 → (j : ℕ) → j < 16 → P j
+below_sixteen P a0 a1 a2 a3 a4 a5 a6 a7 b0 b1 b2 b3 b4 b5 b6 b7 j h =
+  elim_bool (ltb j 8)
+    (λ e. let low : j < 8 = grind (e) in below_eight P a0 a1 a2 a3 a4 a5 a6 a7 j low)
+    (λ e.
+      let high : 8 ≤ j = grind (e) in
+      let back : 8 + (j - 8) ≡ j = omega (high) in
+      subst P back
+        (below_eight (λ (i : ℕ). P (8 + i)) b0 b1 b2 b3 b4 b5 b6 b7 (j - 8) (omega (h, high))))
+
+-- ---- Eight pixels ----
+
+pub draw-put-returns-clause-sem {𝓁} : draw-put-returns-clause-sem-goal {𝓁}
+draw-put-returns-clause-sem known =
+  let xs : List ℕ = known.args.codes.old in
+  let v : List ℕ = known.args.eight in
+  let n : ℕ = known.args.at in
+  let made : known.args.codes.new ≡ take n xs ++ (v ++ drop 8 (drop n xs)) =
+    grind_qf only (known.checked_subslice.ensures.picks, known.copy_to_slice.ensures.value, known.end-value) in
+  λ j.
+    ap (λ (ys : List ℕ). get_or ys j 0) made
+    ∙ written 8 n xs v known.ranges.eight-length (omega (known.requires.room, known.ranges.codes-length)) j
+
+abbrev bits : List ℕ
+bits = 128 ∷ 64 ∷ 32 ∷ 16 ∷ 8 ∷ 4 ∷ 2 ∷ 1 ∷ []
+
+bit_lanes : Vector 8 bits (λ i. 2 ^ (7 - i))
+bit_lanes =
+  ( refl
+  , below_eight (λ (i : ℕ). get_or bits i 0 ≡ 2 ^ (7 - i)) refl refl refl refl refl refl refl refl
+  )
+
+-- Whether the bit is there, as a mask gives it.
+abbrev masked : (x m i : ℕ) → ℕ
+masked x m i = cond (eqb (bit_and x (2 ^ (7 - i))) 0) 0 m
+
+power : (i : ℕ) → i < 8 → 0 < 2 ^ (7 - i)
+power =
+  below_eight (λ (i : ℕ). 0 < 2 ^ (7 - i)) omega omega omega omega omega omega omega omega
+
+pub draw-pixels-returns-clause-sem {𝓁} : draw-pixels-returns-clause-sem-goal {𝓁}
+draw-pixels-returns-clause-sem known =
+  let lo : ℕ = known.args.lo in
+  let hi : ℕ = known.args.hi in
+  let mask : Vector 8 known.from_array-bits.result (λ i. 2 ^ (7 - i)) =
+    as_lanes known.from_array-bits.ensures.value bit_lanes in
+  let none : Vector 8 known.splat-none.result (λ _. 0) =
+    as_lanes known.splat-none.ensures.value (all_lanes 8 0) in
+  let l1 : Vector 8 known.splat.result (λ _. lo) = as_lanes known.splat.ensures.value (all_lanes 8 lo) in
+  let l2 : Vector 8 known.bitand.result (λ i. bit_and lo (2 ^ (7 - i))) =
+    as_lanes known.bitand.ensures.value
+      (zip_lanes bit_and 8 known.splat.result known.from_array-bits.result (λ _. lo) (λ i. 2 ^ (7 - i)) l1 mask) in
+  let l3 : Flags 8 (bools known.simd_eq.result) (λ i. eqb (bit_and lo (2 ^ (7 - i))) 0) =
+    as_flags known.simd_eq.ensures.value
+      (equal_lanes 8 known.bitand.result known.splat-none.result (λ i. bit_and lo (2 ^ (7 - i))) (λ _. 0) l2 none) in
+  let l4 : Vector 8 known.splat-2.result (λ _. 1) = as_lanes known.splat-2.ensures.value (all_lanes 8 1) in
+  let one : Vector 8 known.select-one.result (masked lo 1) =
+    as_lanes known.select-one.ensures.value
+      (pick_lanes 8 (bools known.simd_eq.result) known.splat-none.result known.splat-2.result
+        (λ i. eqb (bit_and lo (2 ^ (7 - i))) 0) (λ _. 0) (λ _. 1) l3 none l4) in
+  let h1 : Vector 8 known.splat-3.result (λ _. hi) = as_lanes known.splat-3.ensures.value (all_lanes 8 hi) in
+  let h2 : Vector 8 known.bitand-2.result (λ i. bit_and hi (2 ^ (7 - i))) =
+    as_lanes known.bitand-2.ensures.value
+      (zip_lanes bit_and 8 known.splat-3.result known.from_array-bits.result (λ _. hi) (λ i. 2 ^ (7 - i)) h1 mask) in
+  let h3 : Flags 8 (bools known.simd_eq-2.result) (λ i. eqb (bit_and hi (2 ^ (7 - i))) 0) =
+    as_flags known.simd_eq-2.ensures.value
+      (equal_lanes 8 known.bitand-2.result known.splat-none.result (λ i. bit_and hi (2 ^ (7 - i))) (λ _. 0) h2 none) in
+  let h4 : Vector 8 known.splat-4.result (λ _. 2) = as_lanes known.splat-4.ensures.value (all_lanes 8 2) in
+  let two : Vector 8 known.select-two.result (masked hi 2) =
+    as_lanes known.select-two.ensures.value
+      (pick_lanes 8 (bools known.simd_eq-2.result) known.splat-none.result known.splat-4.result
+        (λ i. eqb (bit_and hi (2 ^ (7 - i))) 0) (λ _. 0) (λ _. 2) h3 none h4) in
+  let whole : Vector 8 known.bitor.result (λ i. bit_or (masked hi 2 i) (masked lo 1 i)) =
+    as_lanes known.bitor.ensures.value
+      (zip_lanes bit_or 8 known.select-two.result known.select-one.result (masked hi 2) (masked lo 1) two one) in
+  λ i h.
+    let some : 0 < 2 ^ (7 - i) = power i h in
+    let same : bit_and (lo / 2 ^ (7 - i)) 1 * 1 ≡ bit_and (lo / 2 ^ (7 - i)) 1 = omega in
+    whole.1 i h ∙ (λ k. bit_or (picked hi (7 - i) 2 some k) ((picked lo (7 - i) 1 some ∙ same) k))
+
+pub draw-opaque-returns-clause-sem {𝓁} : draw-opaque-returns-clause-sem-goal {𝓁}
+draw-opaque-returns-clause-sem known =
+  let color : List ℕ = known.args.color in
+  let more : List ℕ = known.args.more in
+  let c : Vector 8 color (at color) = own_lanes 8 color known.ranges.color-length in
+  let m : Vector 8 more (at more) = own_lanes 8 more known.ranges.more-length in
+  let none : Vector 8 known.splat-none.result (λ _. 0) =
+    as_lanes known.splat-none.ensures.value (all_lanes 8 0) in
+  let clear : Flags 8 (bools known.simd_eq.result) (λ i. eqb (at color i) 0) =
+    as_flags known.simd_eq.ensures.value
+      (equal_lanes 8 color known.splat-none.result (at color) (λ _. 0) c none) in
+  let both : Vector 8 known.bitor.result (λ i. bit_or (at more i) (at color i)) =
+    as_lanes known.bitor.ensures.value (zip_lanes bit_or 8 more color (at more) (at color) m c) in
+  let all : Vector 8 known.select.result (λ i. visible (at color i) (at more i)) =
+    as_lanes known.select.ensures.value
+      (pick_lanes 8 (bools known.simd_eq.result) known.splat-none.result known.bitor.result
+        (λ i. eqb (at color i) 0) (λ _. 0) (λ i. bit_or (at more i) (at color i)) clear none both) in
+  all.1
+
+-- The two bits of the palette, two places further up.
+palette_bits :
+  (a b : Bool)
+  → bit_or (cond b 1 0 * 2) (cond a 1 0) * 2 ^ (2 % 8) % 2 ^ 8 ≡ bit_or (cond b 1 0 * 8) (cond a 1 0 * 4)
+palette_bits true true = refl
+palette_bits true false = refl
+palette_bits false true = refl
+palette_bits false false = refl
+
+pub draw-held-returns-clause-sem {𝓁} : draw-held-returns-clause-sem-goal {𝓁}
+draw-held-returns-clause-sem known =
+  let lo : ℕ = known.args.lo in
+  let hi : ℕ = known.args.hi in
+  let a : ℕ = known.args.pal_lo in
+  let b : ℕ = known.args.pal_hi in
+  let up : Vector 8 known.splat.result (λ _. 2) = as_lanes known.splat.ensures.value (all_lanes 8 2) in
+  let pal : Vector 8 known.pixels-2.result (two_bits a b) =
+    (known.pixels-2.range-length, known.pixels-2.ensures.sem) in
+  let moved : Vector 8 known.shl.result (λ i. two_bits a b i * 2 ^ (2 % 8) % 2 ^ 8) =
+    as_lanes known.shl.ensures.value
+      (zip_lanes (λ x y. x * 2 ^ (y % 8) % 2 ^ 8) 8 known.pixels-2.result known.splat.result
+        (two_bits a b) (λ _. 2) pal up) in
+  λ i h.
+    let k : ℕ = 7 - i in
+    let palette : two_bits a b i * 2 ^ (2 % 8) % 2 ^ 8 ≡ tile_palette (lo, hi, a, b) i =
+      (λ j. bit_or (one_bit b k j * 2) (one_bit a k j) * 2 ^ (2 % 8) % 2 ^ 8)
+      ∙ palette_bits (test_bit a k) (test_bit b k)
+      ∙ (λ j. bit_or (sym (one_bit b k) j * 8) (sym (one_bit a k) j * 4)) in
+    known.opaque.ensures.sem i h
+    ∙ (λ j. visible (known.pixels.ensures.sem i h j) ((moved.1 i h ∙ palette) j))
+
+-- ---- The row of tiles ----
+
+pub draw-impl-Row-put-returns-clause-sem {𝓁} : draw-impl-Row-put-returns-clause-sem-goal {𝓁}
+draw-impl-Row-put-returns-clause-sem known =
+  let old : List ℕ = known.args.self.old.codes in
+  let lo : ℕ = known.args.lo in
+  let hi : ℕ = known.args.hi in
+  let colors : ℕ = known.args.colors in
+  let more : Vector 8 known.splat.result (λ _. colors * 4) =
+    as_lanes known.splat.ensures.value (all_lanes 8 (colors * 4)) in
+  let eight : (i : ℕ) → i < 8 → at known.opaque.result i ≡ column_code lo hi colors i = λ i h.
+    known.opaque.ensures.sem i h
+    ∙ (λ j. visible (known.pixels.ensures.sem i h j) (more.1 i h j)) in
+  λ j.
+    (λ i. at (known.end-self i).codes j)
+    ∙ known.put.ensures.sem j
+    ∙ over_same (8 * known.args.k + 16) (at known.opaque.result) (column_code lo hi colors) (at old) (at old) j
+        eight refl
+
+pub draw-impl-Row-new-returns-clause-filled {𝓁} : draw-impl-Row-new-returns-clause-filled-goal {𝓁}
+unfolding row_tile
+draw-impl-Row-new-returns-clause-filled known c j hj =
+  let p : Ppu = known.args.ppu.now in
+  let left : List ℕ = known.held-left.result in
+  let right : List ℕ = known.held-right.result in
+  let first : List ℕ = known.borrow-put.new in
+  let whole : (known.args.ppu.now.bg.shift_pat_lo / 2 ^ 8 % 2 ^ 8, known.args.ppu.now.bg.shift_pat_hi / 2 ^ 8 % 2 ^ 8,
+      known.args.ppu.now.bg.shift_at_lo / 2 ^ 8 % 2 ^ 8, known.args.ppu.now.bg.shift_at_hi / 2 ^ 8 % 2 ^ 8)
+      ≡ held_left p =
+    let r = known.ranges in
+    let a : p.bg.shift_pat_lo / 2 ^ 8 % 2 ^ 8 ≡ p.bg.shift_pat_lo / 256 = omega (r.ppu-bg-shift_pat_lo) in
+    let b : p.bg.shift_pat_hi / 2 ^ 8 % 2 ^ 8 ≡ p.bg.shift_pat_hi / 256 = omega (r.ppu-bg-shift_pat_hi) in
+    let c : p.bg.shift_at_lo / 2 ^ 8 % 2 ^ 8 ≡ p.bg.shift_at_lo / 256 = omega (r.ppu-bg-shift_at_lo) in
+    let d : p.bg.shift_at_hi / 2 ^ 8 % 2 ^ 8 ≡ p.bg.shift_at_hi / 256 = omega (r.ppu-bg-shift_at_hi) in
+    λ i. (a i, b i, c i, d i) in
+  elim_bool (ltb j 8)
+    (λ e.
+      let low : j < 8 = grind (e) in
+      let tile : j / 8 ≡ 0 = omega (low) in
+      let pixel : j - 0 ≡ j % 8 = omega (low) in
+      known.put-2.ensures.sem j
+      ∙ over_before 8 (at right) (at first) j low
+      ∙ known.put.ensures.sem j
+      ∙ over_in 0 (at left) (at (replicate 272 0)) j omega low
+      ∙ known.held-left.ensures.sem (j - 0) (omega (low))
+      ∙ (λ i. code (whole i) (pixel i))
+      ∙ ap (λ (t : ℕ). code (row_tile p c t) (j % 8)) (sym tile))
+    (λ e.
+      let high : 8 ≤ j = grind (e) in
+      let below : j < 8 + 8 = omega (hj) in
+      let tile : j / 8 ≡ 1 = omega (high, below) in
+      let pixel : j - 8 ≡ j % 8 = omega (high, below) in
+      known.put-2.ensures.sem j
+      ∙ over_in 8 (at right) (at first) j high below
+      ∙ known.held-right.ensures.sem (j - 8) (omega (high, below))
+      ∙ ap (code (held_right p)) pixel
+      ∙ ap (λ (t : ℕ). code (row_tile p c t) (j % 8)) (sym tile))
+
+-- ---- The sprites ----
+
+dark_pixel : (x j : ℕ) → sprite_pixel x 0 0 j ≡ 0
+dark_pixel x j =
+  let bit : ℕ = 7 + x - j in
+  let here : Bool = leb x j && ltb j (x + 8) in
+  (λ i. cond here (bit_or ((bit_and (zero-div (2 ^ bit) i) 1 * 2) % 256) (bit_and (zero-div (2 ^ bit) i) 1)) 0)
+  ∙ cond_same here 0
+
+pub draw-sprite-returns-then-hi-eq0-clause-sem {𝓁} : draw-sprite-returns-then-hi-eq0-clause-sem-goal {𝓁}
+draw-sprite-returns-then-hi-eq0-clause-sem known j =
+  let p : Ppu = known.args.ppu.now in
+  let i : ℕ = known.args.i in
+  let old : List ℕ = known.args.front.old in
+  let x : ℕ = get_or p.spr.x i 0 in
+  let lo : get_or p.spr.pat_lo i 0 ≡ 0 =
+    element p.spr.pat_lo i known.element-ppu-spr-pat_lo.value known.element-ppu-spr-pat_lo.is
+    ∙ known.if-lo-eq0.is in
+  let hi : get_or p.spr.pat_hi i 0 ≡ 0 =
+    element p.spr.pat_hi i known.element-ppu-spr-pat_hi.value known.element-ppu-spr-pat_hi.is
+    ∙ known.if-hi-eq0.is in
+  let attr : ℕ = get_or p.spr.attr i 0 in
+  let zero_bit : ℕ = cond (get_or p.spr.is_zero i false) 32 0 in
+  let more : ℕ = bit_or (bit_or zero_bit (bit_and attr 32 / 2)) ((bit_and attr 3 * 4) % 256) in
+  let dark : sprite_pixel x (get_or p.spr.pat_lo i 0) (get_or p.spr.pat_hi i 0) j ≡ 0 =
+    (λ k. sprite_pixel x (lo k) (hi k) j) ∙ dark_pixel x j in
+  (λ k. at (known.end-front k) j)
+  ∙ (λ k. cond (not (eqb (sym dark k) 0)) (bit_or more (sym dark k)) (at old j))
+
+flag : (xs : List Bool) (i : ℕ) (v : Bool) → get_elem? xs i ≡ Some v → get_or xs i false ≡ v
+flag [] i v h = absurd (cc only (h))
+flag (x ∷ xs) zero v h = cc only (h)
+flag (x ∷ xs) (suc i) v h = flag xs i v h
+
+flip_cond : (b : Bool) (x y : ℕ) → cond b x y ≡ cond (not b) y x
+flip_cond true _ _ = refl
+flip_cond false _ _ = refl
+
+-- Eight pixels of a sprite, put before what is there, are the sprite's pixels everywhere.
+sprite_put :
+  (x lo hi more : ℕ) (old : ℕ → ℕ) (j : ℕ)
+  → over x (λ i. cond (eqb (two_bits lo hi i) 0) (old (x + i)) (bit_or more (two_bits lo hi i))) old j
+      ≡ cond (not (eqb (sprite_pixel x lo hi j) 0)) (bit_or more (sprite_pixel x lo hi j)) (old j)
+sprite_put x lo hi more old j =
+  let eight : ℕ → ℕ = λ i. cond (eqb (two_bits lo hi i) 0) (old (x + i)) (bit_or more (two_bits lo hi i)) in
+  let bit : ℕ = 7 + x - j in
+  let two : ℕ = (bit_and (hi / 2 ^ bit) 1 * 2) % 256 in
+  let one : ℕ = bit_and (lo / 2 ^ bit) 1 in
+  let result : ℕ → ℕ = λ color. cond (not (eqb color 0)) (bit_or more color) (old j) in
+  let away : sprite_pixel x lo hi j ≡ 0 → over x eight old j ≡ old j
+      → over x eight old j ≡ result (sprite_pixel x lo hi j) = λ dark same. same ∙ ap result (sym dark) in
+  elim_bool (leb x j)
+    (λ e.
+      elim_bool (ltb j (x + 8))
+        (λ d.
+          let low : x ≤ j = grind (e) in
+          let high : j < x + 8 = grind (d) in
+          let k : ℕ = j - x in
+          let places : 7 - k ≡ bit = omega (low, high) in
+          let fits : bit_and (hi / 2 ^ bit) 1 * 2 ≡ two = omega (bit_and-le_right (hi / 2 ^ bit) 1) in
+          let back : x + k ≡ j = omega (low) in
+          let color : two_bits lo hi k ≡ sprite_pixel x lo hi j =
+            (λ i. bit_or (bit_and (hi / 2 ^ places i) 1 * 2) (bit_and (lo / 2 ^ places i) 1))
+            ∙ (λ i. bit_or (fits i) one)
+            ∙ (λ i. cond (sym e i && sym d i) (bit_or two one) 0) in
+          over_in x eight old j low high
+          ∙ (λ i. cond (eqb (color i) 0) (old (back i)) (bit_or more (color i)))
+          ∙ flip_cond (eqb (sprite_pixel x lo hi j) 0) (old j) (bit_or more (sprite_pixel x lo hi j)))
+        (λ d.
+          let high : x + 8 ≤ j = grind (d) in
+          away (λ i. cond (e i && d i) (bit_or two one) 0) (over_past x eight old j high)))
+    (λ e.
+      let low : j < x = grind (e) in
+      away (λ i. cond (e i && ltb j (x + 8)) (bit_or two one) 0) (over_before x eight old j low))
+
+pub draw-sprite-returns-clause-sem {𝓁} : draw-sprite-returns-clause-sem-goal {𝓁}
+draw-sprite-returns-clause-sem known j =
+  let p : Ppu = known.args.ppu.now in
+  let i : ℕ = known.args.i in
+  let old : List ℕ = known.args.front.old in
+  let lo : ℕ = known.element-ppu-spr-pat_lo.value in
+  let hi : ℕ = known.element-ppu-spr-pat_hi.value in
+  let attr : ℕ = known.element-ppu-spr-attr.value in
+  let x : ℕ = known.x.result in
+  let more : ℕ = known.more.result in
+  let color : ℕ → ℕ = two_bits lo hi in
+  let room : x + 8 ≤ length old = omega (known.x.is, known.ranges.front-length, known.ranges-ppu-spr-x.value) in
+  let c : Vector 8 known.pixels-color.result color =
+    (known.pixels-color.range-length, known.pixels-color.ensures.sem) in
+  let under : Vector 8 known.from_slice-under.result (λ i. at old (x + i)) =
+    as_lanes (grind_qf only (known.checked_subslice.ensures.picks, known.from_slice-under.ensures.value))
+      (from_lanes 8 x old room) in
+  let none : Vector 8 known.splat.result (λ _. 0) = as_lanes known.splat.ensures.value (all_lanes 8 0) in
+  let clear : Flags 8 (bools known.simd_eq.result) (λ i. eqb (color i) 0) =
+    as_flags known.simd_eq.ensures.value
+      (equal_lanes 8 known.pixels-color.result known.splat.result color (λ _. 0) c none) in
+  let m : Vector 8 known.splat-2.result (λ _. more) = as_lanes known.splat-2.ensures.value (all_lanes 8 more) in
+  let both : Vector 8 known.bitor.result (λ i. bit_or more (color i)) =
+    as_lanes known.bitor.ensures.value
+      (zip_lanes bit_or 8 known.splat-2.result known.pixels-color.result (λ _. more) color m c) in
+  let eight : Vector 8 known.select-shown.result
+      (λ i. cond (eqb (color i) 0) (at old (x + i)) (bit_or more (color i))) =
+    as_lanes known.select-shown.ensures.value
+      (pick_lanes 8 (bools known.simd_eq.result) known.from_slice-under.result known.bitor.result
+        (λ i. eqb (color i) 0) (λ i. at old (x + i)) (λ i. bit_or more (color i)) clear under both) in
+  let slot_x : x ≡ get_or p.spr.x i 0 =
+    known.x.is ∙ sym (element p.spr.x i known.element-ppu-spr-x.value known.element-ppu-spr-x.is) in
+  let slot_lo : lo ≡ get_or p.spr.pat_lo i 0 = sym (element p.spr.pat_lo i lo known.element-ppu-spr-pat_lo.is) in
+  let slot_hi : hi ≡ get_or p.spr.pat_hi i 0 = sym (element p.spr.pat_hi i hi known.element-ppu-spr-pat_hi.is) in
+  let slot_attr : attr ≡ get_or p.spr.attr i 0 = sym (element p.spr.attr i attr known.element-ppu-spr-attr.is) in
+  let first : known.if-is_zero.zero ≡ cond (get_or p.spr.is_zero i false) 32 0 =
+    let is = flag p.spr.is_zero i known.element-ppu-spr-is_zero.value known.element-ppu-spr-is_zero.is in
+    elim known.if-is_zero.branch [
+      inl way ↦ way.zero-is ∙ (λ k. cond (sym (is ∙ way.if-is_zero.is) k) 32 0)
+      | inr way ↦ way.zero-is ∙ (λ k. cond (sym (is ∙ way.if-is_zero.is) k) 32 0)
+    ] in
+  let fits : bit_and attr 3 * 4 ≡ (bit_and attr 3 * 4) % 256 = omega (bit_and-le_right attr 3) in
+  let bits_more :
+      more ≡ bit_or (bit_or (cond (get_or p.spr.is_zero i false) 32 0) (bit_and (get_or p.spr.attr i 0) 32 / 2))
+        ((bit_and (get_or p.spr.attr i 0) 3 * 4) % 256) =
+    known.more.is
+    ∙ (λ k. bit_or (bit_or (first k) (bit_and attr 32 / 2)) (fits k))
+    ∙ (λ k.
+        bit_or (bit_or (cond (get_or p.spr.is_zero i false) 32 0) (bit_and (slot_attr k) 32 / 2))
+          ((bit_and (slot_attr k) 3 * 4) % 256)) in
+  known.put.ensures.sem j
+  ∙ over_same x (at known.select-shown.result) (λ i. cond (eqb (color i) 0) (at old (x + i)) (bit_or more (color i)))
+      (at old) (at old) j eight.1 refl
+  ∙ sprite_put x lo hi more (at old) j
+  ∙ (λ k.
+      let pixel : ℕ = sprite_pixel (slot_x k) (slot_lo k) (slot_hi k) j in
+      cond (not (eqb pixel 0)) (bit_or (bits_more k) pixel) (at old j))
+
+pub draw-sprites-loop-i-init {𝓁} : draw-sprites-loop-i-init-goal {𝓁}
+draw-sprites-loop-i-init known =
+  (omega, λ j. known.requires.empty j ∙ sym (sprites_none 8 j known.args.ppu.now))
+
+pub draw-sprites-loop-i-preserved {𝓁} : draw-sprites-loop-i-preserved-goal {𝓁}
+draw-sprites-loop-i-preserved known =
+  let p : Ppu = known.args.ppu.now in
+  let i : ℕ = known.i.result in
+  let before = known.loop-i.invariant in
+  let one : i + 1 ≡ known.loop-i.i = omega (known.i.is, known.loop-i-test.is) in
+  let rest : suc (8 - known.loop-i.i) ≡ 8 - i = omega (one, before.0) in
+  ( omega (one, before.0)
+  , λ j.
+      known.sprite.ensures.sem j
+      ∙ ap (sprite_over p i j) (before.1 j)
+      ∙ (λ k. sprite_over p i j (sprites_show (8 - known.loop-i.i) (sym one k) j p))
+      ∙ sym (sprites_first (8 - known.loop-i.i) i j p)
+      ∙ (λ k. sprites_show (rest k) i j p)
+  )
+
+pub draw-sprites-returns-clause-sem {𝓁} : draw-sprites-returns-clause-sem-goal {𝓁}
+draw-sprites-returns-clause-sem known j =
+  let p : Ppu = known.args.ppu.now in
+  let none : known.loop-i.i ≡ 0 = omega (known.loop-i-test.is) in
+  (λ k. at (known.end-front k) j)
+  ∙ known.loop-i.invariant.1 j
+  ∙ (λ k. sprites_show (8 - none k) (none k) j p)
+
+pub draw-show-returns-clause-sem {𝓁} : draw-show-returns-clause-sem-goal {𝓁}
+draw-show-returns-clause-sem known x =
+  let p : Ppu = known.args.ppu.now in
+  let m : ℕ = p.mask_out in
+  let all : ℕ = sprites_show 8 0 x p in
+  let pick : Bool → Bool → Bool → ℕ = λ off near clip. cond (off || (near && clip)) 0 all in
+  let on : false ≡ eqb (bit_and m 16) 0 = sym (eqb_no (bit_and m 16) 0 known.if-mask_out-eq0.is) in
+  elim known.if-mask_out-eq0-2.branch [
+    inl way ↦
+      let clip : true ≡ eqb (bit_and m 4) 0 = sym (eqb_yes (bit_and m 4) 0 way.if-mask_out-eq0-2.is) in
+      let zeros : Vector 8 way.splat.result (λ _. 0) = as_lanes way.splat.ensures.value (all_lanes 8 0) in
+      let there : List ℕ = known.borrow-sprites.new in
+      elim_bool (ltb x 8)
+        (λ e.
+          let near : x < 8 = grind (e) in
+          way.put.ensures.sem x
+          ∙ over_in 0 (at way.splat.result) (at there) x omega (omega (near))
+          ∙ zeros.1 (x - 0) (omega (near))
+          ∙ (λ i. pick (on i) (sym e i) (clip i)))
+        (λ e.
+          let far : 8 ≤ x = grind (e) in
+          way.put.ensures.sem x
+          ∙ over_past 0 (at way.splat.result) (at there) x (omega (far))
+          ∙ known.sprites.ensures.sem x
+          ∙ (λ i. pick (on i) (sym e i) (clip i)))
+    | inr way ↦
+      let clip : false ≡ eqb (bit_and m 4) 0 = sym (eqb_no (bit_and m 4) 0 way.if-mask_out-eq0-2.is) in
+      (λ i. at (way.end-front i) x)
+      ∙ known.sprites.ensures.sem x
+      ∙ (λ i. cond (sym (and_false (ltb x 8)) i) 0 all)
+      ∙ (λ i. pick (on i) (ltb x 8) (clip i))
+  ]
+
+-- ---- The background where it is on ----
+
+pub draw-hide-returns-clause-sem {𝓁} : draw-hide-returns-clause-sem-goal {𝓁}
+draw-hide-returns-clause-sem known x =
+  let p : Ppu = known.args.ppu.now in
+  let m : ℕ = p.mask_out in
+  let n : ℕ = fine p in
+  let j : ℕ = x + n in
+  let old : List ℕ = known.args.codes.old in
+  let pick : Bool → Bool → Bool → ℕ = λ off near clip. cond (off || (near && clip)) 0 (at old j) in
+  elim known.if-mask_out-eq0.branch [
+    inl way ↦
+      let off : true ≡ eqb (bit_and m 8) 0 = sym (eqb_yes (bit_and m 8) 0 way.if-mask_out-eq0.is) in
+      (λ i. at (way.end-codes i) j)
+      ∙ blank_row 272 j
+      ∙ (λ i. pick (off i) (ltb x 8) (eqb (bit_and m 2) 0))
+    | inr way ↦
+      let on : false ≡ eqb (bit_and m 8) 0 = sym (eqb_no (bit_and m 8) 0 way.if-mask_out-eq0.is) in
+      elim way.if-mask_out-eq0-else-mask_out-eq0.branch [
+        inl way ↦
+          let clip : true ≡ eqb (bit_and m 2) 0 =
+            sym (eqb_yes (bit_and m 2) 0 way.if-mask_out-eq0-else-mask_out-eq0.is) in
+          let zeros : Vector 8 way.splat.result (λ _. 0) = as_lanes way.splat.ensures.value (all_lanes 8 0) in
+          elim_bool (ltb x 8)
+            (λ e.
+              let near : x < 8 = grind (e) in
+              way.put.ensures.sem j
+              ∙ over_in n (at way.splat.result) (at old) j omega (omega (near))
+              ∙ zeros.1 (j - n) (omega (near))
+              ∙ (λ i. pick (on i) (sym e i) (clip i)))
+            (λ e.
+              let far : 8 ≤ x = grind (e) in
+              way.put.ensures.sem j
+              ∙ over_past n (at way.splat.result) (at old) j (omega (far))
+              ∙ (λ i. pick (on i) (sym e i) (clip i)))
+        | inr way ↦
+          let clip : false ≡ eqb (bit_and m 2) 0 =
+            sym (eqb_no (bit_and m 2) 0 way.if-mask_out-eq0-else-mask_out-eq0.is) in
+          (λ i. at (way.end-codes i) j)
+          ∙ (λ i. cond (sym (and_false (ltb x 8)) i) 0 (at old j))
+          ∙ (λ i. pick (on i) (ltb x 8) (clip i))
+      ]
+  ]
+
+-- ---- The colors ----
+
+plain_index : (i : ℕ) → i < 16 → mirror_index i ≡ i
+plain_index =
+  below_sixteen (λ (i : ℕ). mirror_index i ≡ i)
+    refl refl refl refl refl refl refl refl refl refl refl refl refl refl refl refl
+
+abbrev own : List ℕ
+own = 0 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ 0 ∷ 1 ∷ 1 ∷ 1 ∷ []
+
+own_index :
+  (f : ℕ → ℕ) (i : ℕ) → i < 16
+  → cond (eqb (at own i) 0) (f (0 + i)) (f (16 + i)) ≡ f (mirror_index (16 + i))
+own_index f =
+  below_sixteen (λ (i : ℕ). cond (eqb (at own i) 0) (f (0 + i)) (f (16 + i)) ≡ f (mirror_index (16 + i)))
+    refl refl refl refl refl refl refl refl refl refl refl refl refl refl refl refl
+
+pub draw-colors-returns-clause-sem {𝓁} : draw-colors-returns-clause-sem-goal {𝓁}
+draw-colors-returns-clause-sem known =
+  let p : Ppu = known.args.ppu.now in
+  let m : ℕ = p.pixel.mask in
+  let pal : List ℕ = p.palette in
+  let mask : ℕ = known.if-mask-ne0.value in
+  let tint : (y : ℕ) → bit_and y mask ≡ grey (bit_and y 63) m = λ y.
+    elim known.if-mask-ne0.branch [
+      inl way ↦
+        ap (bit_and y) way.value-is
+        ∙ sym (bit_and_assoc y 63 48)
+        ∙ (λ i. cond (not (sym (eqb_no (bit_and m 1) 0 way.if-mask-ne0.is) i)) (bit_and (bit_and y 63) 48) (bit_and y 63))
+      | inr way ↦
+        ap (bit_and y) way.value-is
+        ∙ (λ i. cond (not (sym (eqb_yes (bit_and m 1) 0 way.if-mask-ne0.is) i)) (bit_and (bit_and y 63) 48) (bit_and y 63))
+    ] in
+  let shade : ℕ → ℕ = λ a. bit_and (at pal a) mask in
+  let shown : Vector 16 known.splat-shown.result (λ _. mask) =
+    as_lanes known.splat-shown.ensures.value (all_lanes 16 mask) in
+  let b1 : Vector 16 known.from_slice.result (λ i. at pal (0 + i)) =
+    as_lanes (grind_qf only (known.checked_subslice.ensures.picks, known.from_slice.ensures.value))
+      (from_lanes 16 0 pal (omega (known.ranges.ppu-palette-length))) in
+  let f1 : Vector 16 known.from_slice-2.result (λ i. at pal (16 + i)) =
+    as_lanes (grind_qf only (known.checked_subslice-2.ensures.picks, known.from_slice-2.ensures.value))
+      (from_lanes 16 16 pal (omega (known.ranges.ppu-palette-length))) in
+  let b2 : Vector 16 known.bitand-back.result (λ i. shade (0 + i)) =
+    as_lanes known.bitand-back.ensures.value
+      (zip_lanes bit_and 16 known.from_slice.result known.splat-shown.result (λ i. at pal (0 + i)) (λ _. mask) b1 shown) in
+  let f2 : Vector 16 known.bitand-front.result (λ i. shade (16 + i)) =
+    as_lanes known.bitand-front.ensures.value
+      (zip_lanes bit_and 16 known.from_slice-2.result known.splat-shown.result (λ i. at pal (16 + i)) (λ _. mask) f1 shown) in
+  let o : Vector 16 known.from_array.result (at own) = as_lanes known.from_array.ensures.value (own_lanes 16 own refl) in
+  let none : Vector 16 known.splat.result (λ _. 0) = as_lanes known.splat.ensures.value (all_lanes 16 0) in
+  let shared : Flags 16 (bools known.simd_eq-shared.result) (λ i. eqb (at own i) 0) =
+    as_flags known.simd_eq-shared.ensures.value
+      (equal_lanes 16 known.from_array.result known.splat.result (at own) (λ _. 0) o none) in
+  let f3 : Vector 16 known.select.result (λ i. cond (eqb (at own i) 0) (shade (0 + i)) (shade (16 + i))) =
+    as_lanes known.select.ensures.value
+      (pick_lanes 16 (bools known.simd_eq-shared.result) known.bitand-back.result known.bitand-front.result
+        (λ i. eqb (at own i) 0) (λ i. shade (0 + i)) (λ i. shade (16 + i)) shared b2 f2) in
+  let e : Vector 16 known.splat-2.result (λ _. known.pack_pixel.result) =
+    as_lanes known.splat-2.ensures.value (all_lanes 16 known.pack_pixel.result) in
+  ( λ i h.
+      let start : 0 + i ≡ i = omega in
+      b2.1 i h ∙ ap shade (start ∙ sym (plain_index i h)) ∙ tint (at pal (mirror_index i))
+  , λ i h. f3.1 i h ∙ own_index shade i h ∙ tint (at pal (mirror_index (16 + i)))
+  , λ i h. e.1 i h ∙ known.pack_pixel.ensures.sem ∙ bit_or-zero ((bit_and p.mask_out 224 * 2) % 65536)
+  )
+
+pub draw-mixed-returns-clause-sem {𝓁} : draw-mixed-returns-clause-sem-goal {𝓁}
+draw-mixed-returns-clause-sem known =
+  let back : List ℕ = known.args.back in
+  let front : List ℕ = known.args.front in
+  let b : Vector 16 back (at back) = own_lanes 16 back known.ranges.back-length in
+  let f : Vector 16 front (at front) = own_lanes 16 front known.ranges.front-length in
+  let none : Vector 16 known.splat-none.result (λ _. 0) =
+    as_lanes known.splat-none.ensures.value (all_lanes 16 0) in
+  let sixteen : Vector 16 known.splat.result (λ _. 16) = as_lanes known.splat.ensures.value (all_lanes 16 16) in
+  let l1 : Vector 16 known.bitand.result (λ i. bit_and (at front i) 16) =
+    as_lanes known.bitand.ensures.value (zip_lanes bit_and 16 front known.splat.result (at front) (λ _. 16) f sixteen) in
+  let late : Flags 16 (bools known.simd_ne-late.result) (λ i. not (eqb (bit_and (at front i) 16) 0)) =
+    as_flags known.simd_ne-late.ensures.value
+      (other_flags 16 _ (λ i. eqb (bit_and (at front i) 16) 0)
+        (equal_lanes 16 known.bitand.result known.splat-none.result (λ i. bit_and (at front i) 16) (λ _. 0) l1 none)) in
+  let clear : Flags 16 (bools known.simd_eq.result) (λ i. eqb (at front i) 0) =
+    as_flags known.simd_eq.ensures.value
+      (equal_lanes 16 front known.splat-none.result (at front) (λ _. 0) f none) in
+  let there : Flags 16 (bools known.simd_ne.result) (λ i. not (eqb (at back i) 0)) =
+    as_flags known.simd_ne.ensures.value
+      (other_flags 16 _ (λ i. eqb (at back i) 0)
+        (equal_lanes 16 back known.splat-none.result (at back) (λ _. 0) b none)) in
+  let covered : Flags 16 (bools known.bitand-2.result)
+      (λ i. not (eqb (at back i) 0) && not (eqb (bit_and (at front i) 16) 0)) =
+    as_flags known.bitand-2.ensures.value
+      (zip_flags (λ x y. x && y) 16 (bools known.simd_ne.result) (bools known.simd_ne-late.result)
+        (λ i. not (eqb (at back i) 0)) (λ i. not (eqb (bit_and (at front i) 16) 0)) there late) in
+  let hidden : Flags 16 (bools known.bitor-hidden.result)
+      (λ i. eqb (at front i) 0 || (not (eqb (at back i) 0) && not (eqb (bit_and (at front i) 16) 0))) =
+    as_flags known.bitor-hidden.ensures.value
+      (zip_flags (λ x y. x || y) 16 (bools known.simd_eq.result) (bools known.bitand-2.result)
+        (λ i. eqb (at front i) 0) (λ i. not (eqb (at back i) 0) && not (eqb (bit_and (at front i) 16) 0)) clear covered) in
+  let s1 : Vector 16 known.splat-2.result (λ _. 16) = as_lanes known.splat-2.ensures.value (all_lanes 16 16) in
+  let s2 : Vector 16 known.splat-3.result (λ _. 15) = as_lanes known.splat-3.ensures.value (all_lanes 16 15) in
+  let s3 : Vector 16 known.bitand-3.result (λ i. bit_and (at front i) 15) =
+    as_lanes known.bitand-3.ensures.value (zip_lanes bit_and 16 front known.splat-3.result (at front) (λ _. 15) f s2) in
+  let s4 : Vector 16 known.bitor.result (λ i. bit_or 16 (bit_and (at front i) 15)) =
+    as_lanes known.bitor.ensures.value
+      (zip_lanes bit_or 16 known.splat-2.result known.bitand-3.result (λ _. 16) (λ i. bit_and (at front i) 15) s1 s3) in
+  let all : Vector 16 known.select.result (λ i. mix_code (at back i) (at front i)) =
+    as_lanes known.select.ensures.value
+      (pick_lanes 16 (bools known.bitor-hidden.result) back known.bitor.result
+        (λ i. eqb (at front i) 0 || (not (eqb (at back i) 0) && not (eqb (bit_and (at front i) 16) 0)))
+        (at back) (λ i. bit_or 16 (bit_and (at front i) 15)) hidden b s4) in
+  all.1
+
+flip_low : (c : ℕ) → c < 16 → bit_xor c 16 ≡ 16 + c
+flip_low =
+  below_sixteen (λ (c : ℕ). bit_xor c 16 ≡ 16 + c)
+    refl refl refl refl refl refl refl refl refl refl refl refl refl refl refl refl
+
+flip_high : (d : ℕ) → d < 16 → bit_xor (16 + d) 16 ≡ d
+flip_high =
+  below_sixteen (λ (d : ℕ). bit_xor (16 + d) 16 ≡ d)
+    refl refl refl refl refl refl refl refl refl refl refl refl refl refl refl refl
+
+color_small : (p : Ppu) (a : ℕ) → color_in p a < 64
+color_small p a =
+  let y : ℕ = bit_and (at p.palette (mirror_index a)) 63 in
+  let b : Bool = not (eqb (bit_and p.pixel.mask 1) 0) in
+  cond_holds (λ (z : ℕ). z < 64) b (bit_and y 48) y
+    (omega (bit_and-le_right y 48)) (omega (bit_and-le_right (at p.palette (mirror_index a)) 63))
+
+pub draw-shades-returns-clause-sem {𝓁} : draw-shades-returns-clause-sem-goal {𝓁}
+draw-shades-returns-clause-sem known p k i h low =
+  let codes : List ℕ = known.args.codes in
+  let back : List ℕ = known.args.colors.now.back in
+  let front : List ℕ = known.args.colors.now.front in
+  let emphasis : List ℕ = known.args.colors.now.emphasis in
+  let c : ℕ = at codes i in
+  let l0 : Vector 16 codes (at codes) = own_lanes 16 codes known.ranges.codes-length in
+  let l1 : Vector 16 known.swizzle_dyn.result (λ i. get_or back (at codes i) 0) =
+    as_lanes known.swizzle_dyn.ensures.value (map_lanes (λ a. get_or back a 0) 16 codes (at codes) l0) in
+  let s : Vector 16 known.splat.result (λ _. 16) = as_lanes known.splat.ensures.value (all_lanes 16 16) in
+  let l2 : Vector 16 known.bitxor.result (λ i. bit_xor (at codes i) 16) =
+    as_lanes known.bitxor.ensures.value (zip_lanes bit_xor 16 codes known.splat.result (at codes) (λ _. 16) l0 s) in
+  let l3 : Vector 16 known.swizzle_dyn-2.result (λ i. get_or front (bit_xor (at codes i) 16) 0) =
+    as_lanes known.swizzle_dyn-2.ensures.value
+      (map_lanes (λ a. get_or front a 0) 16 known.bitxor.result (λ i. bit_xor (at codes i) 16) l2) in
+  let l4 : Vector 16 known.bitor-shown.result
+      (λ i. bit_or (get_or back (at codes i) 0) (get_or front (bit_xor (at codes i) 16) 0)) =
+    as_lanes known.bitor-shown.ensures.value
+      (zip_lanes bit_or 16 known.swizzle_dyn.result known.swizzle_dyn-2.result
+        (λ i. get_or back (at codes i) 0) (λ i. get_or front (bit_xor (at codes i) 16) 0) l1 l3) in
+  let l5 : Vector 16 known.cast.result
+      (λ i. bit_or (get_or back (at codes i) 0) (get_or front (bit_xor (at codes i) 16) 0) % 2 ^ 16) =
+    as_lanes known.cast.ensures.value
+      (map_lanes (λ x. modulo (pos x) (2 ^ 16)) 16 known.bitor-shown.result
+        (λ i. bit_or (get_or back (at codes i) 0) (get_or front (bit_xor (at codes i) 16) 0)) l4) in
+  let l6 : Vector 16 emphasis (at emphasis) = own_lanes 16 emphasis known.ranges.colors-emphasis-length in
+  let l7 : Vector 16 known.bitor.result (λ i. bit_or (at emphasis i)
+      (bit_or (get_or back (at codes i) 0) (get_or front (bit_xor (at codes i) 16) 0) % 2 ^ 16)) =
+    as_lanes known.bitor.ensures.value
+      (zip_lanes bit_or 16 emphasis known.cast.result (at emphasis)
+        (λ i. bit_or (get_or back (at codes i) 0) (get_or front (bit_xor (at codes i) 16) 0) % 2 ^ 16) l6 l5) in
+  let color : ℕ = color_in p c in
+  let found : bit_or (get_or back c 0) (get_or front (bit_xor c 16) 0) ≡ color =
+    elim_bool (ltb c 16)
+      (λ e.
+        let near : c < 16 = grind (e) in
+        let past : length front ≤ 16 + c = omega (known.ranges.colors-front-length) in
+        (λ j. bit_or (k.0 c near j) ((ap (at front) (flip_low c near) ∙ get_or-eq_default front 0 past) j))
+        ∙ bit_or-zero color)
+      (λ e.
+        let far : 16 ≤ c = grind (e) in
+        let d : ℕ = c - 16 in
+        let there : 16 + d ≡ c = omega (far) in
+        let past : length back ≤ c = omega (known.ranges.colors-back-length, far) in
+        let small : d < 16 = omega (low) in
+        let place : bit_xor c 16 ≡ d = (λ j. bit_xor (sym there j) 16) ∙ flip_high d small in
+        (λ j. bit_or (get_or-eq_default back 0 past j) ((ap (at front) place ∙ k.1 d small ∙ ap (color_in p) there) j))
+        ∙ zero-bit_or color) in
+  let small : color < 64 = color_small p c in
+  let wide : color % 2 ^ 16 ≡ color = mod-eq_of_lt (omega (small)) in
+  let whole : color ≡ bit_and color 63 = sym (bit_and-two-pow-sub-one 6 color ∙ mod-eq_of_lt (omega (small))) in
+  l7.1 i h
+  ∙ (λ j. bit_or (k.2 i h j) ((ap (λ (x : ℕ). x % 2 ^ 16) found ∙ wide ∙ whole) j))
+
+-- ---- The line ----
+
+pub draw-line-show-requires-clause-empty {𝓁} : draw-line-show-requires-clause-empty-goal {𝓁}
+draw-line-show-requires-clause-empty known i = blank_row 272 i
+
+pub draw-line-paint-requires-clause-small {𝓁} : draw-line-paint-requires-clause-small-goal {𝓁}
+draw-line-paint-requires-clause-small known x hx =
+  let p : Ppu = known.args.ppu.now in
+  let old : ℕ = at known.args.back.old.codes (x + fine p) in
+  let off : Bool = eqb (bit_and p.mask_out 8) 0 || (ltb x 8 && eqb (bit_and p.mask_out 2) 0) in
+  subst (λ (y : ℕ). y < 32) (sym (known.hide.ensures.sem x))
+    (cond_holds (λ (y : ℕ). y < 32) off 0 old omega (known.requires.small x hx))
+
+pub draw-paint-loop-x-preserved {𝓁} : draw-paint-loop-x-preserved-goal {𝓁}
+draw-paint-loop-x-preserved known =
+  let p : Ppu = known.args.ppu.now in
+  let back : List ℕ = known.args.back.now in
+  let front : List ℕ = known.args.front.now in
+  let x : ℕ = known.loop-x.x in
+  let n : ℕ = known.fine.result in
+  let old : List ℕ = known.loop-x.video-pixels in
+  let new : List ℕ = known.borrow-checked_subslice.new in
+  let before = known.loop-x.invariant in
+  let y : ℕ = p.scanline * 256 + x in
+  let v : List ℕ = known.shades.result in
+  let most : x ≤ 240 = omega (before.0, before.1, known.loop-x-test.is) in
+  let small : n ≤ 7 = omega (known.fine.is, bit_and-le_right p.pixel.fine_x 7) in
+  let start : known.base.result + x ≡ y = omega (known.base.is) in
+  let made : new ≡ take (known.base.result + x) old ++ (v ++ drop 16 (drop (known.base.result + x) old)) =
+    grind_qf only (known.checked_subslice-3.ensures.picks, known.copy_to_slice.ensures.value, known.end-value) in
+  let room : y + 16 ≤ length old =
+    omega (known.requires.inside, most, known.ranges-loop-x.video-pixels-length) in
+  let put : (j : ℕ) → at new j ≡ cond (leb y j && ltb j (y + 16)) (at v (j - y)) (at old j) = λ j.
+    (λ i. at ((made ∙ (λ i. take (start i) old ++ (v ++ drop 16 (drop (start i) old)))) i) j)
+    ∙ written 16 y old v known.shades.range-length room j in
+  let behind : Vector 16 known.from_slice-behind.result (λ i. at back (x + n + i)) =
+    as_lanes (grind_qf only (known.checked_subslice.ensures.picks, known.from_slice-behind.ensures.value))
+      (from_lanes 16 (x + n) back (omega (most, small, known.ranges.back-length))) in
+  let ahead : Vector 16 known.from_slice-before.result (λ i. at front (x + i)) =
+    as_lanes (grind_qf only (known.checked_subslice-2.ensures.picks, known.from_slice-before.ensures.value))
+      (from_lanes 16 x front (omega (most, known.ranges.front-length))) in
+  let is : (i : ℕ) → i < 16 → at v i ≡ paint_value p back front (x + i) = λ i hi.
+    let place : x + n + i ≡ x + i + fine p = omega (known.fine.is) in
+    let mixed : at known.mixed.result i ≡ mix_code (at back (x + i + fine p)) (at front (x + i)) =
+      known.mixed.ensures.sem i hi
+      ∙ (λ j. mix_code ((behind.1 i hi ∙ ap (at back) place) j) (ahead.1 i hi j)) in
+    let b : ℕ = at back (x + i + fine p) in
+    let f : ℕ = at front (x + i) in
+    let low : bit_and f 15 < 2 ^ 5 = omega (bit_and-le_right f 15) in
+    let address : mix_code b f < 32 =
+      cond_holds (λ (a : ℕ). a < 32)
+        (eqb f 0 || (not (eqb b 0) && not (eqb (bit_and f 16) 0))) b (bit_or 16 (bit_and f 15))
+        (known.requires.small (x + i) (omega (most, hi)))
+        (bit_or-lt-two-pow 5 16 (bit_and f 15) omega low) in
+    known.shades.ensures.sem p known.colors-colors.ensures.sem i hi
+      (subst (λ (a : ℕ). a < 32) (sym mixed) address)
+    ∙ ap (λ (a : ℕ). pack_pixel (color_in p a) p.mask_out) mixed in
+  let v0 : Video = known.args.video.old in
+  let w : Video = record { pixels = old; frames = v0.frames; } in
+  let z : Video = record { pixels = new; frames = v0.frames; } in
+  let more = part_more p.scanline x 16 (paint_value p back front) (at v) v0 w z before.2 put is refl in
+  ( omega (known.x.is, most)
+  , omega (known.x.is, before.1)
+  , subst (λ (n : ℕ). Part p.scanline n (paint_value p back front) v0 z) (sym known.x.is) more
+  )
+
+pub draw-paint-returns-clause-sem {𝓁} : draw-paint-returns-clause-sem-goal {𝓁}
+draw-paint-returns-clause-sem known =
+  let p : Ppu = known.args.ppu.now in
+  let value : ℕ → ℕ = paint_value p known.args.back.now known.args.front.now in
+  let before = known.loop-x.invariant in
+  let done : known.loop-x.x ≡ 256 = omega (before.0, known.loop-x-test.is) in
+  let v0 : Video = known.args.video.old in
+  let w : Video = record { pixels = known.loop-x.video-pixels; frames = v0.frames; } in
+  subst (λ (z : Video). Part p.scanline 256 value v0 z) (sym known.end-video)
+    (subst (λ (n : ℕ). Part p.scanline n value v0 w) done before.2)
+
+-- ---- The edge ----
+
+edge_at : (r : Region) (y x : ℕ) → r ≢ Ntsc → is_border_pixel r y x ≡ (eqb y 0 || ltb x 2 || leb 254 x)
+edge_at Ntsc _ _ h = absurd (h refl)
+edge_at Pal _ _ _ = refl
+edge_at Dendy _ _ _ = refl
+
+pub draw-border-loop-x-preserved {𝓁} : draw-border-loop-x-preserved-goal {𝓁}
+draw-border-loop-x-preserved known =
+  let p : Ppu = known.args.ppu.now in
+  let x : ℕ = known.loop-x.x in
+  let y : ℕ = p.scanline in
+  let v0 : Video = known.args.video.old in
+  let old : List ℕ = known.loop-x.video-pixels in
+  let new : List ℕ = known.after-if-scanline-eq0.video-pixels in
+  let w : Video = record { pixels = old; frames = v0.frames; } in
+  let z : Video = record { pixels = new; frames = v0.frames; } in
+  let before = known.loop-x.invariant in
+  let value : ℕ → ℕ = border_value p v0 in
+  let place : known.base.result + x ≡ y * 256 + x = omega (known.base.is) in
+  let other : p.region ≢ Ntsc = λ e.
+    elim known.in_default.is [
+      inl way ↦ absurd (cc only (e, way.is))
+      | inr way ↦ absurd (cc only (e, way.is))
+    ] in
+  let test : is_border_pixel p.region y x ≡ (eqb y 0 || ltb x 2 || leb 254 x) = edge_at p.region y x other in
+  let there : at old (y * 256 + x) ≡ at v0.pixels (y * 256 + x) = before.1.1 (y * 256 + x) (inr omega) in
+  let size : y * 256 + x < length old =
+    omega (known.requires.inside, known.loop-x-test.is, known.ranges-loop-x.video-pixels-length) in
+  let step : ((j : ℕ) → j ≢ y * 256 + x → at new j ≡ at old j) × (at new (y * 256 + x) ≡ value x) =
+    elim known.after-if-scanline-eq0.branch [
+      inl way ↦
+        let on : (eqb y 0 || ltb x 2 || leb 254 x) ≡ true =
+          elim way.after-if-scanline-eq0-2.branch [
+            inl way ↦
+              elim way.after-if-scanline-eq0-3.branch [
+                inl way ↦ grind (way.if-scanline-eq0.is)
+                | inr way ↦ grind (way.if-x-lt2.is)
+              ]
+            | inr way ↦ grind (way.if-x-ge254.is)
+          ] in
+        let made : new ≡ set old (y * 256 + x) 15 = way.video-pixels-is ∙ ap (λ (i : ℕ). set old i 15) place in
+        ( λ j hj. ap (λ (l : List ℕ). at l j) made ∙ get_or-set-ne old (y * 256 + x) j 15 0 (λ e. hj (sym e))
+        , ap (λ (l : List ℕ). at l (y * 256 + x)) made
+          ∙ get_or-set_same old (y * 256 + x) 15 0 size
+          ∙ (λ i. cond (sym (test ∙ on) i) 15 (at v0.pixels (y * 256 + x)))
+        )
+      | inr way ↦
+        let off : (eqb y 0 || ltb x 2 || leb 254 x) ≡ false =
+          grind (way.if-scanline-eq0.is, way.if-x-lt2.is, way.if-x-ge254.is) in
+        ( λ j _. ap (λ (l : List ℕ). at l j) way.video-pixels-is
+        , ap (λ (l : List ℕ). at l (y * 256 + x)) way.video-pixels-is
+          ∙ there
+          ∙ (λ i. cond (sym (test ∙ off) i) 15 (at v0.pixels (y * 256 + x)))
+        )
+    ] in
+  ( omega (known.x.is, known.loop-x-test.is)
+  , subst (λ (n : ℕ). Part y n value v0 z) (sym known.x.is)
+      ( λ i hi.
+          elim_bool (eqb i x)
+            (λ e.
+              let same : i ≡ x = grind (e) in
+              subst (λ (k : ℕ). at new (y * 256 + k) ≡ value k) (sym same) step.1)
+            (λ e.
+              let older : i < x = grind (e, hi) in
+              step.0 (y * 256 + i) (λ s. absurd (omega (s, older))) ∙ before.1.0 i older)
+      , λ i hi.
+          elim hi [
+            inl low ↦ step.0 i (λ s. absurd (omega (s, low))) ∙ before.1.1 i (inl low)
+            | inr high ↦ step.0 i (λ s. absurd (omega (s, high))) ∙ before.1.1 i (inr (omega (high)))
+          ]
+      , refl
+      )
+  )
+
+pub draw-border-returns-clause-sem {𝓁} : draw-border-returns-clause-sem-goal {𝓁}
+draw-border-returns-clause-sem known =
+  let p : Ppu = known.args.ppu.now in
+  let v0 : Video = known.args.video.old in
+  let value : ℕ → ℕ = border_value p v0 in
+  let before = known.loop-x.invariant in
+  let done : known.loop-x.x ≡ 256 = omega (before.0, known.loop-x-test.is) in
+  let w : Video = record { pixels = known.loop-x.video-pixels; frames = v0.frames; } in
+  subst (λ (z : Video). Part p.scanline 256 value v0 z) (sym known.end-video)
+    (subst (λ (n : ℕ). Part p.scanline n value v0 w) done before.1)
