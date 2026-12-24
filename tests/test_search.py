@@ -15,6 +15,7 @@ from pathlib import Path
 
 import harness
 from cart_helpers import nes2
+from test_host import make_rom
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -355,6 +356,48 @@ fn board_checks(n: &Nes) -> bool {
     ok
 }
 
+// Every board that there is, on its own and after writes that its registers take: two consoles are the same exactly
+// where their saved states are.
+fn every_board(n: &Nes) -> bool {
+    let mut boards = 0;
+    let mut apart = 0;
+    let mut ok = true;
+    for mapper in 0u16..4096 {
+        let mut rom = n.cart.rom.clone();
+        rom.header.mapper = mapper;
+        let first = match cart::Cart::new(rom) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        boards += 1;
+        let mut a = n.clone();
+        a.cart = first;
+        let mut b = a.clone();
+        let mut moved = false;
+        for addr in [0x4100u16, 0x4803, 0x5000, 0x5105, 0x6000, 0x7FFF, 0x8000, 0x8001, 0xA001, 0xB000, 0xC000, 0xE001, 0xFFFF] {
+            if !equal(&a, &b) {
+                ok = false;
+                eprintln!("mapper {} is not the same as its copy", mapper);
+            }
+            b.cart.cpu_write(addr, 0xA7 ^ (addr >> 8) as u8);
+            let (mut x, mut y) = (Vec::new(), Vec::new());
+            a.save(&mut x);
+            b.save(&mut y);
+            if equal(&a, &b) != (x == y) {
+                ok = false;
+                eprintln!("mapper {} after a write to {:04X}", mapper, addr);
+            }
+            moved |= x != y;
+            a = b.clone();
+        }
+        if moved {
+            apart += 1;
+        }
+    }
+    // Few boards have nothing that these writes change.
+    ok && boards > 550 && apart * 10 > boards * 9
+}
+
 fn inspect(label: &str, ok: bool) -> bool {
     if !ok {
         eprintln!("FAIL {}", label);
@@ -464,6 +507,7 @@ fn replay_checks() -> bool {
     let mut ok = inspect("chip and port comparisons", comparisons(&start));
     ok &= inspect("console comparisons", more_comparisons(&start));
     ok &= inspect("cartridge comparisons", board_checks(&start));
+    ok &= inspect("a comparison for every board", every_board(&start));
     ok &= inspect("replayed edge targets", edge_checks(&start));
     ok &= inspect("generated and replayed graphs", both_passes(&start));
     ok &= inspect("frame wrap and output independence", rollover(&start));
@@ -1463,6 +1507,20 @@ class SearchTests(unittest.TestCase):
         self.assertIn("peek 0010=03\n", r_out)
         self.assertIn("peek 0011=00\n", r_out)
         self.assertIn("peek 0012=00\n", r_out)
+
+    def test_boards_without_a_comparison_of_their_own(self):
+        """A program that never writes the goal's byte: one frame, one move and a proof that there is none."""
+        with tempfile.TemporaryDirectory() as t:
+            movie = os.path.join(t, "empty.rnm")
+            write_empty_rnm(movie, frames=0)
+            for mapper in (0, 5, 19, 28, 90, 180):
+                rom = os.path.join(t, f"{mapper}.nes")
+                with open(rom, "wb") as f:
+                    f.write(make_rom(bytes.fromhex("4c0080"), prg_banks=2, mapper=mapper))
+                done = harness.ratnes("search", rom, "--start-movie", movie, "--start-frames", 0, "--buttons", "-",
+                              "--goal", "eq:0010:01", "--max-depth", 1)
+                self.assertNotIn(b"no verdict", done.stdout + done.stderr, mapper)
+                self.assertIn(b"none within depth 1", done.stdout, mapper)
 
     def test_unreachable_returns_none(self):
         proc = harness.ratnes(
