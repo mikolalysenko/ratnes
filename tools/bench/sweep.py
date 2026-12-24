@@ -1,9 +1,11 @@
 """How fast every game of a folder runs, and which are slow.
 
     python3 -B tools/bench/sweep.py EXE [--frames N] [--below X] [--repeat N] [--seed S]
+    python3 -B tools/bench/sweep.py EXE --check compare-state [--part 1/8] ..
 
 Every game runs until it is X times as fast as real time, N times at most, and its best run
-counts.
+counts. With --check, every game is run once the fast way and the slow way instead, and the
+games in which they differ are listed.
 """
 import argparse
 import os
@@ -36,6 +38,23 @@ def timed(command, frames, name, repeat, enough, yardstick):
     return frames / spent / (speed.PAL if "(Europe)" in name else speed.NTSC), words
 
 
+def check(args, archives, folder, temp):
+    """Runs `racecheck MODE` on each game and prints those that don't end well."""
+    rom, wrong, ran = Path(temp) / "game.nes", 0, 0
+    for archive in archives:
+        try:
+            rom.write_bytes(speed.image(archive))
+        except (IndexError, OSError):
+            continue
+        _, done = speed.cpu_seconds([args.exe, args.check, str(rom), str(args.frames), args.seed])
+        said = (done.stdout + done.stderr).decode(errors="replace").strip()
+        ran += 1
+        if done.returncode != 0 or "same for" not in said:
+            wrong += 1
+            print(f"{archive.stem}: exit {done.returncode}: {said[:300]}", flush=True)
+    print(f"{ran} games ran, {wrong} not the same")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("exe")
@@ -44,9 +63,17 @@ def main():
     parser.add_argument("--repeat", type=int, default=10)
     parser.add_argument("--yardstick", default="", help="as with speed.py, for the games that stay below X")
     parser.add_argument("--seed", default="5")
+    parser.add_argument("--check", default="", help="compare, compare-state or another mode of racecheck")
+    parser.add_argument("--part", default="1/1", help="K/N: only each Nth game, from the Kth on")
     args = parser.parse_args()
     folder = Path(os.environ.get("RATNES_GAMES", "/games")) / "nes-zips"
     archives = [a for a in sorted(folder.glob("*.zip")) if not any(w in a.stem for w in UNLICENSED)]
+    part, parts = (int(n) for n in args.part.split("/"))
+    archives = archives[part - 1::parts]
+    if args.check:
+        with tempfile.TemporaryDirectory() as temp:
+            check(args, archives, folder, temp)
+        return
     speeds, failed = {}, 0
     with tempfile.TemporaryDirectory() as temp:
         speed.pin()
