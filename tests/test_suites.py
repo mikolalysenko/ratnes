@@ -425,23 +425,30 @@ def check_inc_2007(rom):
 
 # --- Writes to the PPU while M2 is high and the CPU's byte isn't on the bus yet ---
 
-def in_each_position(rom):
+def in_each_position(rom, *args):
     """The picture after 200 frames for each position of the PPU's clock against the CPU's."""
-    shown = [show(rom, 200, alignment=alignment).rows for alignment in range(4)]
+    shown = [show(rom, 200, args, alignment=alignment).rows for alignment in range(4)]
     return [[tuple(tuple(p) for p in row) for row in rows] for rows in shown]
 
 
-def one_of_four(found, what):
-    return [] if sorted(map(bool, found)) == [False] * 3 + [True] else ["%s in the positions %s" % (what, found)]
+def in_positions(found, what, count):
+    return [] if sum(map(bool, found)) == count else ["%s in the positions %s" % (what, found)]
 
 
 def check_scroll_race(rom):
     """A register is written in dot 257 of every third line, as `v` takes the scroll from `t`. In one position of
     the clocks a dot ends between M2's rise and the CPU's byte, and the next line shows what the byte that was
     on the bus says. The program's author: "It only occurs reliably on one of the four possible CPU-PPU
-    alignments." In another they saw it at times; docs/test-roms.md has the counts from a second console."""
+    alignments." In another they saw it at times; docs/test-roms.md has the counts from a second console: half of
+    all resets for $2000, where the CPU has to raise a bit, and a quarter for the others. So it must be with
+    `--slow-rise on`."""
+    raises = "ppu_2000" in rom
+    return scroll_race(rom, 1) + scroll_race(rom, 2 if raises else 1, "--slow-rise", "on")
+
+
+def scroll_race(rom, count, *args):
     found, problems = [], []
-    for alignment, rows in enumerate(in_each_position(rom)):
+    for alignment, rows in enumerate(in_each_position(rom, *args)):
         wrong = []
         for top in range(0, 192, 8):
             block = rows[top:top + 8]
@@ -450,13 +457,17 @@ def check_scroll_race(rom):
         found.append(bool(wrong))
         if wrong and wrong != list(range(wrong[0], 192, 3)):
             problems.append("position %d: not every third line: %s" % (alignment, wrong))
-    return problems + one_of_four(found, "wrong lines")
+    return problems + in_positions(found, "wrong lines" + " ".join(("",) + args), count)
 
 
 def check_monochrome_race(rom):
     """$00 is written to $2101 all the time, so greyscale is on for as long as the $21 stays on the bus, and in one
     position of the clocks a pixel catches it: white dots on black, or nothing."""
-    return one_of_four([any(max(p) > 0x80 for row in rows for p in row) for rows in in_each_position(rom)], "dots")
+    problems = []
+    for args in ((), ("--slow-rise", "on")):
+        shown = [any(max(p) > 0x80 for row in rows for p in row) for rows in in_each_position(rom, *args)]
+        problems += in_positions(shown, "dots" + " ".join(("",) + args), 1)
+    return problems
 
 
 class SuiteMatrix:

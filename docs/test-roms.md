@@ -309,7 +309,8 @@ have the lines of [the two from a console](https://forums.nesdev.org/viewtopic.p
 counted the fault in 25 of 90 resets for `$2005`, 20 of 90 for `$2100`, 25 of 90 for `$2406` and 47 of 90 for
 `$2000`. Only in the last does the CPU have to raise a line that the open bus left low, and
 [one reading](https://forums.nesdev.org/viewtopic.php?p=231289#p231289) is that this takes longer, so that a second
-position sees the old byte. ratnes has no such second position. `emph2_sparkle_test` is not judged, because
+position sees the old byte. With `--slow-rise on` ratnes has that second position, for `$2000` and for none of
+the other four; it is off by default. `emph2_sparkle_test` is not judged, because
 its blue emphasis goes off for half a dot and a colour of ratnes lasts whole dots.
 
 All 100 that are judged pass. Three of them needed something that no other test had asked for:

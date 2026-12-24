@@ -34,6 +34,8 @@ pub struct Moment {
     /// what was on the data bus before.
     pub open_at_rise: bool,
     pub open_at_value: bool,
+    /// The same when a bit that the CPU raises slowly has got there (`Ppu::slow_rise`).
+    pub open_at_high: bool,
     /// Whether M2 falls at a time when a switch of rendering turns the PPU to another row of OAM.
     pub row_turns: bool,
     /// Whether another dot begins while the PPU's latch still follows what it drives for the CPU.
@@ -47,7 +49,7 @@ pub struct Moment {
 pub fn some_moment() -> Moment
     ensures sem { result ≡ specs.some_moment }
 {
-    Moment { starts: 2, middles: 2, missed: 1, open_at_rise: false, open_at_value: false, row_turns: false, follows: false }
+    Moment { starts: 2, middles: 2, missed: 1, open_at_rise: false, open_at_value: false, open_at_high: false, row_turns: false, follows: false }
 }
 
 /// Advances the per-bit I/O latch decay timers by one dot.
@@ -190,7 +192,7 @@ pub fn write_with_bus(
             }
             ppu.ctrl = data;
             ppu.out_wait = mask_wait(moment);
-            ppu.t = with_names(ppu.t, seen(data, prev_bus, moment));
+            ppu.t = with_names(ppu.t, seen(data, prev_bus, moment, ppu.slow_rise));
             reload_again(ppu);
             ppu.t = with_names(ppu.t, data);
         }
@@ -199,7 +201,7 @@ pub fn write_with_bus(
                 return;
             }
             ppu.mask = data;
-            ppu.pixel.mask = shown(data, prev_bus, moment);
+            ppu.pixel.mask = shown(data, prev_bus, moment, ppu.slow_rise);
             ppu.out_wait = mask_wait(moment);
             ppu.bg.early = moment.starts > moment.middles;
             ppu.spr.row_turns = ppu.spr.addr_copies && moment.row_turns;
@@ -427,7 +429,7 @@ fn write_scroll(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     if ppu.warming_up {
         return;
     }
-    let first = seen(data, before, moment);
+    let first = seen(data, before, moment, ppu.slow_rise);
     if !ppu.w {
         ppu.pixel.fine_x = first & 0x07;
         ppu.fine_x = data & 0x07;
@@ -448,10 +450,24 @@ fn write_scroll(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
 /// of the clocks a dot ends in between, and sees what was on the bus before (`before`, `$20` for
 /// `STA $2005`).
 /// https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition
-fn seen(data: u8, before: u8, moment: Moment) -> u8
-    ensures sem { result ≡ specs.reg_seen «data» before moment }
+///
+/// "The CPU/PPU's pulldowns are a little stronger than its pullups." If the CPU takes past the end of
+/// the next position's dot to raise a bit (`slow`), the bit is still low there. On one console 47 of
+/// 90 resets showed the fault of `$2000`, where a bit has to rise, and 20 to 25 of 90 the faults
+/// where none has to. blargg saw it in two of the four positions, and reliably in one of them.
+/// https://forums.nesdev.org/viewtopic.php?p=231289#p231289
+/// https://forums.nesdev.org/viewtopic.php?p=231283#p231283
+/// https://forums.nesdev.org/viewtopic.php?p=112424#p112424
+fn seen(data: u8, before: u8, moment: Moment, slow: bool) -> u8
+    ensures sem { result ≡ specs.reg_seen «data» before moment slow }
 {
-    if moment.open_at_rise && !moment.open_at_value { before } else { data }
+    if moment.open_at_rise && !moment.open_at_value {
+        before
+    } else if slow && moment.open_at_value && !moment.open_at_high {
+        data & before
+    } else {
+        data
+    }
 }
 
 /// The byte of a write to `$2001` that the picture shows in the dot in which it gets there. The
@@ -462,10 +478,18 @@ fn seen(data: u8, before: u8, moment: Moment) -> u8
 /// one position shows the byte before.
 /// https://github.com/christopherpow/nes-test-roms/tree/master/nmi_sync
 /// https://forums.nesdev.org/viewtopic.php?p=256431#p256431
-fn shown(data: u8, before: u8, moment: Moment) -> u8
-    ensures sem { result ≡ specs.reg_shown «data» before moment }
+///
+/// Bits that rise slowly (`slow`) are late here as in `seen`. UNPINNED.
+fn shown(data: u8, before: u8, moment: Moment, slow: bool) -> u8
+    ensures sem { result ≡ specs.reg_shown «data» before moment slow }
 {
-    if !moment.open_at_rise && moment.open_at_value { before } else { data }
+    if !moment.open_at_rise && moment.open_at_value {
+        before
+    } else if slow && !moment.open_at_value && moment.open_at_high {
+        data & before
+    } else {
+        data
+    }
 }
 
 /// `t` with the nametable from a write to `$2000`.
@@ -531,7 +555,7 @@ fn write_addr(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     if ppu.warming_up {
         return;
     }
-    let first = seen(data, before, moment);
+    let first = seen(data, before, moment, ppu.slow_rise);
     if !ppu.w {
         ppu.t = (ppu.t & 0x00FF) | (((first & 0x3F) as u16) << 8);
         reload_again(ppu);

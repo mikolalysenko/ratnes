@@ -29,6 +29,7 @@ struct Options {
     ppu_warmup: Option<String>,
     ppu: Option<String>,
     oam_addr_copies: Option<String>,
+    slow_rise: Option<String>,
     reset_wiring: Option<String>,
     reset_dot_offset: Option<String>,
     power_on_get_first: Option<String>,
@@ -48,7 +49,7 @@ struct Session {
     power_on_palette: Option<u8>,
     ppu_warmup: Option<bool>,
     chip: Option<nes::Chip>,
-    oam_addr_copies: Option<bool>,
+    slow_bits: SlowBits,
     reset: crate::run::ResetOverrides,
     loaded_movie: Option<Movie>,
     movie_cursor: usize,
@@ -71,7 +72,8 @@ pub fn command(args: &[String]) -> ExitCode {
     let options = match parse_args(args) {
         Some(opts) => opts,
         None => {
-            crate::say("usage: ratnes pipe ROM [--region ntsc|pal|dendy] [--power-on-palette zero|blargg-nes] [--ppu-warmup on|off] [--ppu 2c02g|2c02e|2c03] [--oam-addr-copies on|off] [--reset-wiring front-loader|ignored] [--reset-dot-offset N] [--power-on-get-first 0|1] [--power-on-dot-offset N]");
+            crate::say("usage: ratnes pipe ROM [--region ntsc|pal|dendy] [--power-on-palette zero|blargg-nes] [--ppu-warmup on|off] [--ppu 2c02g|2c02e|2c03] [--oam-addr-copies on|off] [--slow-rise on|off] \
+                [--reset-wiring front-loader|ignored] [--reset-dot-offset N] [--power-on-get-first 0|1] [--power-on-dot-offset N]");
             crate::say(" [--movie FILE] [--force] [--record FILE.rnm] [--save-ram FILE] [--fds-bios FILE]\n");
             return ExitCode::FAILURE;
         }
@@ -91,7 +93,7 @@ pub fn command(args: &[String]) -> ExitCode {
 
 fn parse_args(args: &[String]) -> Option<Options> {
     let mut opts = Options {
-        rom: String::new(), region: None, power_on_palette: None, ppu_warmup: None, ppu: None, oam_addr_copies: None, reset_wiring: None, reset_dot_offset: None,
+        rom: String::new(), region: None, power_on_palette: None, ppu_warmup: None, ppu: None, oam_addr_copies: None, slow_rise: None, reset_wiring: None, reset_dot_offset: None,
         power_on_get_first: None,
         power_on_dot_offset: None, movie: None, force: false, record: None, save_ram: None, fds_bios: None,
     };
@@ -101,7 +103,7 @@ fn parse_args(args: &[String]) -> Option<Options> {
         if arg == "--force" {
             opts.force = true;
         } else if arg == "--region" || arg == "--power-on-palette" || arg == "--power-on-get-first"
-            || arg == "--ppu-warmup" || arg == "--ppu" || arg == "--oam-addr-copies" || arg == "--reset-wiring"
+            || arg == "--ppu-warmup" || arg == "--ppu" || arg == "--oam-addr-copies" || arg == "--slow-rise" || arg == "--reset-wiring"
             || arg == "--reset-dot-offset" || arg == "--power-on-dot-offset" || arg == "--movie"
             || arg == "--record" || arg == "--save-ram" || arg == "--fds-bios" {
             i += 1;
@@ -118,6 +120,8 @@ fn parse_args(args: &[String]) -> Option<Options> {
                 opts.ppu = Some(args[i].clone());
             } else if arg == "--oam-addr-copies" {
                 opts.oam_addr_copies = Some(args[i].clone());
+            } else if arg == "--slow-rise" {
+                opts.slow_rise = Some(args[i].clone());
             } else if arg == "--reset-wiring" {
                 opts.reset_wiring = Some(args[i].clone());
             } else if arg == "--reset-dot-offset" {
@@ -176,7 +180,7 @@ fn init_session(options: &Options) -> Option<Session> {
         Ok(p) => p,
         Err(()) => return None,
     };
-    let (ppu_warmup, oam_addr_copies, reset) = match console_options(options) {
+    let (ppu_warmup, slow_bits, reset) = match console_options(options) {
         Ok(c) => c,
         Err(()) => return None,
     };
@@ -209,7 +213,7 @@ fn init_session(options: &Options) -> Option<Session> {
     crate::run::apply_power_on_palette(&mut nes, effective_palette);
     crate::run::apply_ppu_warmup(&mut nes, ppu_warmup);
     crate::run::apply_ppu_chip(&mut nes, chip);
-    crate::run::apply_oam_addr_copies(&mut nes, oam_addr_copies);
+    apply_slow_bits(&mut nes, slow_bits);
     crate::run::apply_reset_overrides(&mut nes, reset);
     if let Some(ref path) = options.save_ram {
         if crate::run::load_save_ram(path, &mut nes).is_err() {
@@ -228,7 +232,7 @@ fn init_session(options: &Options) -> Option<Session> {
         power_on_palette: effective_palette,
         ppu_warmup,
         chip,
-        oam_addr_copies,
+        slow_bits,
         reset,
         loaded_movie,
         movie_cursor: 0,
@@ -276,23 +280,41 @@ fn chip_option(options: &Options) -> Result<Option<nes::Chip>, ()> {
     Ok(chip)
 }
 
-fn oam_copies_option(options: &Options) -> Result<Option<bool>, ()> {
+/// What a write to the PPU does while the CPU's byte is still on its way: `--oam-addr-copies` and
+/// `--slow-rise`.
+#[derive(Clone, Copy)]
+struct SlowBits {
+    copies: Option<bool>,
+    rise: Option<bool>,
+}
+
+fn apply_slow_bits(nes: &mut Nes, bits: SlowBits) {
+    crate::run::apply_oam_addr_copies(nes, bits.copies);
+    crate::run::apply_slow_rise(nes, bits.rise);
+}
+
+fn slow_bits_option(options: &Options) -> Result<SlowBits, ()> {
     let copies = crate::run::parse_oam_addr_copies(options.oam_addr_copies.as_deref())?;
+    let rise = crate::run::parse_slow_rise(options.slow_rise.as_deref())?;
+    // A movie has no field for either, so the recording would not replay.
     if options.record.is_some() && copies == Some(true) {
-        // A movie has no field for it, so the recording would not replay.
         crate::say("ratnes: --record cannot be used with --oam-addr-copies on\n");
         return Err(());
     }
-    Ok(copies)
+    if options.record.is_some() && rise == Some(true) {
+        crate::say("ratnes: --record cannot be used with --slow-rise on\n");
+        return Err(());
+    }
+    Ok(SlowBits { copies, rise })
 }
 
-/// Whether the PPU warms up, whether writes to `$2003` copy rows of OAM, and what a reset does to
-/// the PPU.
-fn console_options(options: &Options) -> Result<(Option<bool>, Option<bool>, crate::run::ResetOverrides), ()> {
+/// Whether the PPU warms up, what a write to it does before the CPU's byte is there, and what a
+/// reset does to it.
+fn console_options(options: &Options) -> Result<(Option<bool>, SlowBits, crate::run::ResetOverrides), ()> {
     let ppu_warmup = warmup_option(options)?;
-    let copies = oam_copies_option(options)?;
+    let bits = slow_bits_option(options)?;
     let reset = reset_options(options)?;
-    Ok((ppu_warmup, copies, reset))
+    Ok((ppu_warmup, bits, reset))
 }
 
 fn reset_options(options: &Options) -> Result<crate::run::ResetOverrides, ()> {
@@ -962,7 +984,7 @@ fn power_cycle(s: &mut Session) -> bool {
     crate::run::apply_power_on_palette(&mut s.nes, s.power_on_palette);
     crate::run::apply_ppu_warmup(&mut s.nes, s.ppu_warmup);
     crate::run::apply_ppu_chip(&mut s.nes, s.chip);
-    crate::run::apply_oam_addr_copies(&mut s.nes, s.oam_addr_copies);
+    apply_slow_bits(&mut s.nes, s.slow_bits);
     crate::run::apply_reset_overrides(&mut s.nes, s.reset);
     if keep_nvram {
         crate::run::restore_nvram(&mut s.nes, &saved);
