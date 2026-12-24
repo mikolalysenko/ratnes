@@ -2,16 +2,17 @@
 -- one access makes of a stage, and how an instruction ends.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
-from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
+from native.Bool use eqb, leb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
 from native.List use length, length-set, set, set-set
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List
-from std.Option use Option, none, some
+from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from Rattle.cpu.types use block-Map as Map, block-Regs as Regs
-from Rattle.cpu.specs.Block use Env, calm, paged, plain, put_ram, put_wram, read, status, takes
+from Rattle.cpu.specs.Block use
+    Env, calm, nowhere, paged, plain, put_ram, put_wram, read, status, takes
 from Rattle.cpu.specs.BlockStage use
-    Loads, Modifies, Reads, Seat, Stage, Stores,
+    Heard, Loads, Modifies, Reads, Seat, Stage, Stores,
     act, advance, after_read, after_write, arrives, core_of, core_on, go, goes,
     loaded, modified, stage, stage_on, steady, stored
 from Rattle.cpu.specs.CycleStep use
@@ -52,30 +53,44 @@ go_append env t n (suc m) s s1 h =
 
 pub arrives_here : (env : Env) (t : ℕ) (s : Stage) → arrives env t s t s
 unfolding arrives go
-arrives_here env t s = (zero, omega, refl)
+arrives_here env t s b hb = (zero, b, omega, hb, λ bad. absurd (omega bad), refl)
 
-pub arrives_next : (env : Env) (t t1 : ℕ) (s s1 s2 : Stage)
-    → arrives env t s t1 s1
-    → advance env t1 s1 ≡ some s2
-    → arrives env t s (t1 + 1) s2
-unfolding arrives
-arrives_next env t t1 s s1 s2 (n, ht, h) ha =
-    (suc n, omega ht, go_next env t n s s1 h ∙ ap (λ u. advance env u s1) (sym ht) ∙ ha)
+-- The last of `n` cycles to `s` and `m` more to `s1` was heard.
+last_heard : (env : Env) (t n m : ℕ) (s s1 : Stage)
+    → (0 < n → Heard env s)
+    → (0 < m → Heard env s1)
+    → go env t m s ≡ some s1
+    → 0 < n + m
+    → Heard env s1
+unfolding go
+last_heard env t n zero s s1 h _ hg hn =
+    subst (λ (x : Stage). Heard env x) (some-injective s s1 hg) (h (omega hn))
+last_heard env t n (suc m) s s1 _ h _ _ = h omega
 
 pub arrives_trans : (env : Env) (t t1 t2 : ℕ) (s s1 s2 : Stage)
     → arrives env t s t1 s1
     → arrives env t1 s1 t2 s2
     → arrives env t s t2 s2
 unfolding arrives
-arrives_trans env t t1 t2 s s1 s2 (n, ht, h) (m, hu, k) =
-    (n + m, omega (ht, hu),
-     go_append env t n m s s1 h ∙ ap (λ u. go env u m s1) (sym ht) ∙ k)
+arrives_trans env t t1 t2 s s1 s2 h k b hb =
+    let (n, b1, ht, hb1, hl, g) = h b hb in
+    let (m, b2, hu, hb2, hl1, j) = k b1 hb1 in
+    let x : Stage = record s { bus = b } in
+    let y : Stage = record s1 { bus = b1 } in
+    let z : Stage = record s2 { bus = b2 } in
+    (n + m, b2, omega (ht, hu), hb2, last_heard env t1 n m y z hl hl1 j,
+     go_append env t n m x y g ∙ ap (λ u. go env u m y) (sym ht) ∙ j)
 
--- One cycle.
-pub arrives_once : (env : Env) (t : ℕ) (s s1 : Stage)
-    → advance env t s ≡ some s1
+-- One cycle, with `d` on the bus after it.
+pub arrives_once : (env : Env) (t d : ℕ) (s s1 : Stage)
+    → d < 256
+    → Heard env s1
+    → ((b : ℕ) → advance env t (record s { bus = b }) ≡ some (record s1 { bus = d }))
     → arrives env t s (t + 1) s1
-arrives_once env t s s1 h = arrives_next env t t s s s1 (arrives_here env t s) h
+unfolding arrives go
+arrives_once env t d s s1 hd hl h b hb =
+    let e : t + zero ≡ t = omega in
+    (1, d, refl, hd, λ _. hl, ap (λ u. advance env u (record s { bus = b })) e ∙ h b)
 
 -- The end said otherwise.
 pub arrives_at : (env : Env) (t t1 t2 : ℕ) (s s1 s2 : Stage)
@@ -103,7 +118,7 @@ if_goes env t s a o = elim o [
 ]
 
 pub act_read : (env : Env) (t : ℕ) (s : Stage) (a d : ℕ)
-    → read env t s.ram s.wram a ≡ some d
+    → read env t s.ram s.wram s.bus a ≡ some d
     → goes env s.core d ≡ true
     → act env t s (Read a) ≡ some (after_read env t s a d)
 unfolding act
@@ -131,13 +146,96 @@ plain_unpolled env t ram wram a d h =
             (λ f. absurd (grind_qf only (h, e, f)))
             (λ f. grind_qf only f))
 
-pub plain_read : (env : Env) (t : ℕ) (ram wram : List ℕ) (a d : ℕ)
+-- Somebody answers below 0x4020 and from 0x6000 on, and all plain memory is there.
+answered_low : (map : Map) (a : ℕ) → a < 16416 → nowhere map a ≡ false
+unfolding nowhere
+answered_low map a h = grind_qf only h
+
+answered_high : (map : Map) (a : ℕ) → 24576 ≤ a → nowhere map a ≡ false
+unfolding nowhere
+answered_high map a h = grind_qf only h
+
+plain_place : (env : Env) (ram wram : List ℕ) (a d : ℕ)
     → plain env ram wram a ≡ some d
-    → read env t ram wram a ≡ some d
+    → (a < 65536) × (nowhere env.map a ≡ false)
+unfolding plain
+plain_place env ram wram a d h =
+    split_on (ltb a 8192)
+        (λ e.
+          let low : a < 8192 = (ltb-eq-true_iff a 8192).0 e in
+          (omega low, answered_low env.map a (omega low)))
+        (λ e. split_on (ltb a 24576)
+            (λ f. absurd (grind_qf only (h, e, f)))
+            (λ f.
+              let high : nowhere env.map a ≡ false =
+                answered_high env.map a ((ltb-eq-false_iff a 24576).0 f) in
+              split_on (ltb a 65536)
+                (λ g. ((ltb-eq-true_iff a 65536).0 g, high))
+                (λ g.
+                  let end : 65536 ≤ a = (ltb-eq-false_iff a 65536).0 g in
+                  let g1 : ltb a 32768 ≡ false = (ltb-eq-false_iff a 32768).1 (omega end) in
+                  absurd (grind_qf only (h, e, f, g1, g)))))
+
+pub plain_heard : (env : Env) (ram wram : List ℕ) (a d : ℕ)
+    → plain env ram wram a ≡ some d
+    → nowhere env.map (a % 65536) ≡ false
+plain_heard env ram wram a d h =
+    let k = plain_place env ram wram a d h in
+    let small : a < 65536 = k.0 in
+    let e : a % 65536 ≡ a = omega small in
+    ap (nowhere env.map) e ∙ k.1
+
+pub status_heard : (env : Env) (t a : ℕ)
+    → status env t a ≡ true
+    → nowhere env.map (a % 65536) ≡ false
+unfolding status
+status_heard env t a h =
+    let k : a < 16384 = grind_qf only h in
+    answered_low env.map (a % 65536) (omega k)
+
+pub takes_heard : (map : Map) (wram : List ℕ) (a : ℕ)
+    → takes map wram a ≡ true
+    → nowhere map ((a + 65536) % 65536) ≡ false
+unfolding takes
+takes_heard map wram a h =
+    split_on (ltb a 8192)
+        (λ e.
+          let low : a < 8192 = (ltb-eq-true_iff a 8192).0 e in
+          answered_low map ((a + 65536) % 65536) (omega low))
+        (λ e. split_on (map.wram_writes && leb 24576 a && ltb a 32768)
+            (λ f.
+              let k : (24576 ≤ a) × (a < 32768) = grind_qf only f in
+              answered_high map ((a + 65536) % 65536) (omega (k.0, k.1)))
+            (λ f. absurd (grind_qf only (h, e, f))))
+
+pub plain_read : (env : Env) (t : ℕ) (ram wram : List ℕ) (bus a d : ℕ)
+    → plain env ram wram a ≡ some d
+    → read env t ram wram bus a ≡ some d
 unfolding read
-plain_read env t ram wram a d h =
-    ap (λ b. cond b (some env.map.status) (plain env ram wram a)) (plain_unpolled env t ram wram a d h)
+plain_read env t ram wram bus a d h =
+    let x = plain env ram wram a in
+    ap (λ b. cond b (some env.map.status) (cond (nowhere env.map a) (some bus) x))
+        (plain_unpolled env t ram wram a d h)
+    ∙ ap (λ b. cond b (some bus) x) (plain_place env ram wram a d h).1
     ∙ h
+
+-- What is read where nobody answers.
+nowhere_unpolled : (env : Env) (t a : ℕ) → nowhere env.map a ≡ true → status env t a ≡ false
+unfolding nowhere status
+nowhere_unpolled env t a h =
+    let k : 16416 ≤ a = grind_qf only h in
+    let e : ltb a 16384 ≡ false = (ltb-eq-false_iff a 16384).1 (omega k) in
+    grind_qf only e
+
+nowhere_read : (env : Env) (t : ℕ) (ram wram : List ℕ) (bus a : ℕ)
+    → nowhere env.map a ≡ true
+    → read env t ram wram bus a ≡ some bus
+unfolding read
+nowhere_read env t ram wram bus a h =
+    let x = plain env ram wram a in
+    ap (λ b. cond b (some env.map.status) (cond (nowhere env.map a) (some bus) x))
+        (nowhere_unpolled env t a h)
+    ∙ ap (λ b. cond b (some bus) x) h
 
 pub goes_on : (env : Env) (q : Seat) (r : Regs) (step d : ℕ)
     → steady env q r.p ≡ true
@@ -155,7 +253,9 @@ goes_on env q r step d hs hd =
 
 -- The stage after an access at `last` that leads to the core `c`.
 abbrev pub then_at : Regs → Core → List ℕ → List ℕ → ℕ → Stage
-then_at r c ram wram last = record { core = c; ram = ram; wram = wram; last = last; polled = r.polled }
+then_at r c ram wram last = record {
+  core = c; ram = ram; wram = wram; bus = 0; last = last; polled = r.polled;
+}
 
 pub on_read : (env : Env) (q : Seat) (r : Regs) (ram wram : List ℕ) (step a d : ℕ) (c : Core)
     → core_pins (core_on q r step) ≡ Read a
@@ -166,12 +266,40 @@ pub on_read : (env : Env) (q : Seat) (r : Regs) (ram wram : List ℕ) (step a d 
 unfolding advance
 on_read env q r ram wram step a d c hp hd hs hc =
     let s = stage_on q r ram wram step in
-    arrives_once env r.t s (then_at r c ram wram a)
-        (ap (act env r.t s) hp
-         ∙ act_read env r.t s a d (plain_read env r.t ram wram a d hd.1) (goes_on env q r step d hs hd.0)
-         ∙ ap (λ b. some (record (after_read env r.t s a d) { polled = cond b (r.t + 1) r.polled }))
-             (plain_unpolled env r.t ram wram a d hd.1)
-         ∙ ap (λ x. some (then_at r x ram wram a)) hc)
+    arrives_once env r.t d s (then_at r c ram wram a) hd.0 (plain_heard env ram wram a d hd.1)
+        (λ b.
+          let x : Stage = record s { bus = b } in
+          ap (act env r.t x) hp
+          ∙ act_read env r.t x a d (plain_read env r.t ram wram b a d hd.1)
+              (goes_on env q r step d hs hd.0)
+          ∙ ap (λ p. some (record (after_read env r.t x a d) { polled = cond p (r.t + 1) r.polled }))
+              (plain_unpolled env r.t ram wram a d hd.1)
+          ∙ ap (λ y. some (record (then_at r y ram wram a) { bus = d })) hc)
+
+-- A read that nobody answers, and what comes after it.
+pub on_nowhere : (env : Env) (q : Seat) (r : Regs) (ram wram : List ℕ) (step a t2 : ℕ) (c : Core)
+    (s2 : Stage)
+    → core_pins (core_on q r step) ≡ Read a
+    → nowhere env.map a ≡ true
+    → steady env q r.p ≡ true
+    → ((d : ℕ) → core_clock_official (core_on q r step) d ≡ c)
+    → r.t + 1 < t2
+    → arrives env (r.t + 1) (then_at r c ram wram a) t2 s2
+    → arrives env r.t (stage_on q r ram wram step) t2 s2
+unfolding advance go arrives
+on_nowhere env q r ram wram step a t2 c s2 hp hn hs hc ht h b hb =
+    let x : Stage = record (stage_on q r ram wram step) { bus = b } in
+    let y : Stage = record (then_at r c ram wram a) { bus = b } in
+    let (n, b1, hu, hb1, hl, g) = h b hb in
+    let e : r.t + zero ≡ r.t = omega in
+    let first : advance env r.t x ≡ some y =
+      ap (act env r.t x) hp
+      ∙ act_read env r.t x a b (nowhere_read env r.t ram wram b a hn) (goes_on env q r step b hs hb)
+      ∙ ap (λ p. some (record (after_read env r.t x a b) { polled = cond p (r.t + 1) r.polled }))
+          (nowhere_unpolled env r.t a hn)
+      ∙ ap (λ z. some (record y { core = z })) (hc b) in
+    (1 + n, b1, omega hu, hb1, λ _. hl (omega (hu, ht)),
+     go_append env r.t 1 n x y (ap (λ u. advance env u x) e ∙ first) ∙ g)
 
 -- A read of the status register.
 pub on_poll : (env : Env) (q : Seat) (r : Regs) (ram wram : List ℕ) (step a : ℕ) (c : Core)
@@ -186,13 +314,17 @@ unfolding advance read
 on_poll env q r ram wram step a c hp hst hd hs hc =
     let s = stage_on q r ram wram step in
     let d = env.map.status in
-    let hr : read env r.t ram wram a ≡ some d =
-      ap (λ b. cond b (some d) (plain env ram wram a)) hst in
-    arrives_once env r.t s (record (then_at r c ram wram a) { polled = r.t + 1 })
-        (ap (act env r.t s) hp
-         ∙ act_read env r.t s a d hr (goes_on env q r step d hs hd)
-         ∙ ap (λ b. some (record (after_read env r.t s a d) { polled = cond b (r.t + 1) r.polled })) hst
-         ∙ ap (λ x. some (record (then_at r x ram wram a) { polled = r.t + 1 })) hc)
+    let hr : (b : ℕ) → read env r.t ram wram b a ≡ some d =
+      λ b. ap (λ c. cond c (some d) (cond (nowhere env.map a) (some b) (plain env ram wram a))) hst in
+    arrives_once env r.t d s (record (then_at r c ram wram a) { polled = r.t + 1 }) hd
+        (status_heard env r.t a hst)
+        (λ b.
+          let x : Stage = record s { bus = b } in
+          ap (act env r.t x) hp
+          ∙ act_read env r.t x a d (hr b) (goes_on env q r step d hs hd)
+          ∙ ap (λ p. some (record (after_read env r.t x a d) { polled = cond p (r.t + 1) r.polled }))
+              hst
+          ∙ ap (λ y. some (record (then_at r y ram wram a) { bus = d; polled = r.t + 1 })) hc)
 
 pub on_write : (env : Env) (q : Seat) (r : Regs) (ram wram : List ℕ) (step a v : ℕ) (c : Core)
     → core_pins (core_on q r step) ≡ Write a v
@@ -207,10 +339,12 @@ on_write env q r ram wram step a v c hp ht hv hs hc =
     let s = stage_on q r ram wram step in
     let after = λ (x : Core).
       then_at r x (put_ram ram a v) (put_wram env.map wram a v) (a + 65536) in
-    arrives_once env r.t s (after c)
-        (ap (act env r.t s) hp
-         ∙ act_write env r.t s a v ht (goes_on env q r step v hs hv)
-         ∙ ap (λ x. some (after x)) hc)
+    arrives_once env r.t v s (after c) hv (takes_heard env.map wram a ht)
+        (λ b.
+          let x : Stage = record s { bus = b } in
+          ap (act env r.t x) hp
+          ∙ act_write env r.t x a v ht (goes_on env q r step v hs hv)
+          ∙ ap (λ y. some (record (after y) { bus = v })) hc)
 
 -- ---------------------------------------------------------------------------
 -- What the operations leave alone
