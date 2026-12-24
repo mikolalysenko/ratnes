@@ -1,0 +1,394 @@
+-- The boards of `Mmc3chip`, an MMC3 with one more chip beside it, in many clocks at once. `board/mmc3chip.rt`
+-- lists the sources.
+--
+-- A flash chip is busy for `timer` more clocks, and as long the program reads its state. 594's decoder adds the
+-- rate of its samples to `timer` in each clock, and takes a byte out of its queue when that comes to a second.
+-- The MMC3 has a clock of its own, which has nothing to do with this one: `ManyInner.antt`.
+
+from Prim.Native.Nat use suc, ℕ
+from Rattle.cart.specs.Addressing use bank_offset
+from Rattle.cart.specs.Boards use mmc3_cpu_clock, mmc3_irq, mmc3_ppu_addr, mmc5_vram_byte
+from Rattle.cart.specs.Iterate use
+    either, if_false, if_true, iterate, iterate_along, iterate_is, iterate_next, iterate_none, iterate_same
+from Rattle.cart.specs.ManyCounters use quiet_forever
+from Rattle.cart.specs.Mmc3chip use
+    mmc3chip_chip_address, mmc3chip_clock_594, mmc3chip_cpu_clock, mmc3chip_cpu_read, mmc3chip_identity,
+    mmc3chip_irq, mmc3chip_low_page, mmc3chip_ppu_addr, mmc3chip_prg_page, mmc3chip_reg, mmc3chip_rewritable,
+    mmc3chip_turning
+from Rattle.cart.types use
+    board-mmc3-Mmc3 as Mmc3,
+    board-mmc3chip-Mmc3Chip as Mmc3Chip,
+    board-mmc3chip-Mmc3ChipKind as Mmc3ChipKind
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, bit_and, bit_or, bit_xor, cond, eqb, false, leb, length, ltb, not, refl, true,
+    ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
+from native.Nat use suc-mul
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub mmc3chip_decodes : Mmc3Chip → Bool
+mmc3chip_decodes b = elim b.kind [ Mmc3ChipKind.M594 ↦ true | _ ↦ false ]
+
+abbrev less_by : (busy : Bool) → Mmc3Chip → Mmc3Chip
+less_by busy b = cond busy (record b { timer = b.timer - 1 }) b
+
+abbrev less_busy : Mmc3Chip → Mmc3Chip
+less_busy b = less_by (ltb 0 b.timer) b
+
+-- What 594 adds in each clock: the bytes of a second.
+abbrev pub rate_594 : Mmc3Chip → ℕ
+rate_594 b =
+    let mode = bit_and (mmc3chip_reg b 3) 192 in
+    cond (eqb mode 0) 2000 (cond (eqb mode 64) 4000 (cond (eqb mode 128) 8000 16000))
+
+-- 594's clock, once its timer has gone up to `x`: whether that is less than a second, and whether there is a byte
+-- to take.
+abbrev decoded : (below some : Bool) → Mmc3Chip → (x : ℕ) → Mmc3Chip
+decoded below some b x =
+    cond below
+        (record b { timer = x })
+    (cond some
+        (record b { timer = x - 1789773; count = b.count - 1 })
+        (record b { timer = x - 1789773 }))
+
+abbrev pub mmc3chip_own : Mmc3Chip → Mmc3Chip
+mmc3chip_own b = elim b.kind [ Mmc3ChipKind.M594 ↦ mmc3chip_clock_594 b | _ ↦ less_busy b ]
+
+abbrev pub mmc3chip_inner : (f : Mmc3 → Mmc3) → Mmc3Chip → Mmc3Chip
+mmc3chip_inner f b = record b { mmc3 = f b.mmc3 }
+
+as_594 : (b : Mmc3Chip) → mmc3chip_decodes b ≡ true → mmc3chip_own b ≡ mmc3chip_clock_594 b
+as_594 b is =
+    elim b.kind as (λ (kind : Mmc3ChipKind).
+        mmc3chip_decodes (record b { kind = kind }) ≡ true
+        → mmc3chip_own (record b { kind = kind }) ≡ mmc3chip_clock_594 (record b { kind = kind })) [
+        Mmc3ChipKind.M594 ↦ λ _. refl
+        | _ ↦ λ h. cc only (h)
+    ] is
+
+as_busy : (b : Mmc3Chip) → mmc3chip_decodes b ≡ false → mmc3chip_own b ≡ less_busy b
+as_busy b other =
+    elim b.kind as (λ (kind : Mmc3ChipKind).
+        mmc3chip_decodes (record b { kind = kind }) ≡ false
+        → mmc3chip_own (record b { kind = kind }) ≡ less_busy (record b { kind = kind })) [
+        Mmc3ChipKind.M594 ↦ λ h. cc only (h)
+        | _ ↦ λ _. refl
+    ] other
+
+-- ============================================================================
+-- What the clock leaves alone
+-- ============================================================================
+
+abbrev pub mmc3chip_rest : Mmc3Chip → Mmc3Chip
+mmc3chip_rest b = record b { timer = 0; count = 0 }
+
+rest_decoded : (below some : Bool) (b : Mmc3Chip) (x : ℕ)
+    → mmc3chip_rest (decoded below some b x) ≡ mmc3chip_rest b
+rest_decoded true some b x = refl
+rest_decoded false true b x = refl
+rest_decoded false false b x = refl
+
+rest_less : (busy : Bool) (b : Mmc3Chip) → mmc3chip_rest (less_by busy b) ≡ mmc3chip_rest b
+rest_less true b = refl
+rest_less false b = refl
+
+own_rest : (b : Mmc3Chip) → mmc3chip_rest (mmc3chip_own b) ≡ mmc3chip_rest b
+own_rest b =
+    elim (either (mmc3chip_decodes b)) [
+        inl is ↦
+            let sum : ℕ = (b.timer + rate_594 b) % 4294967296 in
+            ap mmc3chip_rest (as_594 b is) ∙ rest_decoded (ltb sum 1789773) (ltb 0 b.count) b sum
+        | inr other ↦ ap mmc3chip_rest (as_busy b other) ∙ rest_less (ltb 0 b.timer) b
+    ]
+
+pub mmc3chip_clocks : (n : ℕ) → Mmc3Chip → Mmc3Chip
+mmc3chip_clocks n b = iterate mmc3chip_own n b
+
+pub mmc3chip_clocks_is : (n : ℕ) (b : Mmc3Chip) → mmc3chip_clocks n b ≡ iterate mmc3chip_own n b
+unfolding mmc3chip_clocks
+mmc3chip_clocks_is n b = refl
+
+pub mmc3chip_clocks_none : (b : Mmc3Chip) → mmc3chip_clocks 0 b ≡ b
+unfolding mmc3chip_clocks
+mmc3chip_clocks_none b = iterate_none mmc3chip_own b
+
+pub rest_mmc3chip : (n : ℕ) (b : Mmc3Chip) → mmc3chip_rest (mmc3chip_clocks n b) ≡ mmc3chip_rest b
+unfolding mmc3chip_clocks
+rest_mmc3chip n b = iterate_same mmc3chip_own mmc3chip_rest own_rest n b
+
+-- ============================================================================
+-- The MMC3 beside it
+-- ============================================================================
+
+pub mmc3chip_clock_is : (b : Mmc3Chip) → mmc3chip_cpu_clock b ≡ mmc3chip_inner mmc3_cpu_clock (mmc3chip_own b)
+mmc3chip_clock_is b =
+    let same : (mmc3chip_own b).mmc3 ≡ b.mmc3 = ap (λ (x : Mmc3Chip). x.mmc3) (own_rest b) in
+    ap (λ (chip : Mmc3). record (mmc3chip_own b) { mmc3 = mmc3_cpu_clock chip }) (sym same)
+
+inner_decoded : (below some : Bool) (f : Mmc3 → Mmc3) (b : Mmc3Chip) (x : ℕ)
+    → decoded below some (mmc3chip_inner f b) x ≡ mmc3chip_inner f (decoded below some b x)
+inner_decoded true some f b x = refl
+inner_decoded false true f b x = refl
+inner_decoded false false f b x = refl
+
+inner_less : (busy : Bool) (f : Mmc3 → Mmc3) (b : Mmc3Chip)
+    → less_by busy (mmc3chip_inner f b) ≡ mmc3chip_inner f (less_by busy b)
+inner_less true f b = refl
+inner_less false f b = refl
+
+pub mmc3chip_own_inner : (f : Mmc3 → Mmc3) (b : Mmc3Chip)
+    → mmc3chip_own (mmc3chip_inner f b) ≡ mmc3chip_inner f (mmc3chip_own b)
+mmc3chip_own_inner f b =
+    elim (either (mmc3chip_decodes b)) [
+        inl is ↦
+            let sum : ℕ = (b.timer + rate_594 b) % 4294967296 in
+            as_594 (mmc3chip_inner f b) is
+            ∙ inner_decoded (ltb sum 1789773) (ltb 0 b.count) f b sum
+            ∙ ap (mmc3chip_inner f) (sym (as_594 b is))
+        | inr other ↦
+            as_busy (mmc3chip_inner f b) other
+            ∙ inner_less (ltb 0 b.timer) f b
+            ∙ ap (mmc3chip_inner f) (sym (as_busy b other))
+    ]
+
+pub mmc3chip_clocks_inner : (n : ℕ) (f : Mmc3 → Mmc3) (b : Mmc3Chip)
+    → mmc3chip_clocks n (mmc3chip_inner f b) ≡ mmc3chip_inner f (mmc3chip_clocks n b)
+unfolding mmc3chip_clocks
+mmc3chip_clocks_inner n f b =
+    sym (iterate_along mmc3chip_own mmc3chip_own (mmc3chip_inner f) (λ x. sym (mmc3chip_own_inner f x)) n b)
+
+pub mmc3chip_own_addressed : (b : Mmc3Chip) (addr : ℕ)
+    → mmc3chip_ppu_addr (mmc3chip_own b) addr ≡ mmc3chip_own (mmc3chip_ppu_addr b addr)
+mmc3chip_own_addressed b addr = sym (mmc3chip_own_inner (λ (chip : Mmc3). mmc3_ppu_addr chip addr) b)
+
+-- ============================================================================
+-- A flash chip that is busy
+-- ============================================================================
+
+pub mmc3chip_clocks_busy : (n : ℕ) (b : Mmc3Chip) → mmc3chip_decodes b ≡ false
+    → mmc3chip_clocks n b ≡ record b { timer = b.timer - n }
+unfolding mmc3chip_clocks
+mmc3chip_clocks_busy n b other =
+    let left : ℕ → Mmc3Chip = λ (k : ℕ). record b { timer = b.timer - k } in
+    let start : left 0 ≡ b =
+        let same : b.timer - 0 ≡ b.timer = omega in
+        ap (λ t. record b { timer = t }) same in
+    let next : (k : ℕ) → left (suc k) ≡ mmc3chip_own (left k) = λ k.
+        let t : ℕ = b.timer - k in
+        let less : b.timer - suc k ≡ t - 1 = omega in
+        ap (λ x. record b { timer = x }) less
+        ∙ elim (either (ltb 0 t)) [
+            inl some ↦ sym (if_true (record b { timer = t - 1 }) (record b { timer = t }) some)
+            | inr none ↦
+                let zeroth : t ≤ 0 = grind only (none) in
+                let stays : t - 1 ≡ t = omega only (zeroth) in
+                ap (λ x. record b { timer = x }) stays
+                ∙ sym (if_false (record b { timer = t - 1 }) (record b { timer = t }) none)
+        ]
+        ∙ sym (as_busy (left k) other) in
+    sym (iterate_is mmc3chip_own left b start next n)
+
+-- ============================================================================
+-- 594's decoder
+-- ============================================================================
+
+at_most : (p q r : Bool) → cond p 2000 (cond q 4000 (cond r 8000 16000)) ≤ 16000
+at_most true q r = omega
+at_most false true r = omega
+at_most false false true = omega
+at_most false false false = omega
+
+-- Where a timer that has gone up to `sum` stands, and what is left in the queue.
+abbrev pub after_594 : Mmc3Chip → (sum : ℕ) → Mmc3Chip
+after_594 b sum = record b { timer = sum % 1789773; count = b.count - sum / 1789773 }
+
+step_594 : (b : Mmc3Chip) (x : ℕ) → mmc3chip_clock_594 (after_594 b x) ≡ after_594 b (x + rate_594 b)
+step_594 b x =
+    let r : ℕ = rate_594 b in
+    let t : ℕ = x % 1789773 in
+    let c : ℕ = b.count - x / 1789773 in
+    let small : r ≤ 16000 =
+        let mode : ℕ = bit_and (mmc3chip_reg b 3) 192 in
+        at_most (eqb mode 0) (eqb mode 64) (eqb mode 128) in
+    let wide : (t + r) % 4294967296 ≡ t + r = omega only (small) in
+    let put : (time count : ℕ) → Mmc3Chip = λ (time count : ℕ). record b { timer = time; count = count } in
+    let last : ℕ → Mmc3Chip = λ (s : ℕ). cond (ltb 0 c) (put (s - 1789773) (c - 1)) (put (s - 1789773) c) in
+    let by_sum : ℕ → Mmc3Chip = λ (s : ℕ). cond (ltb s 1789773) (put s c) (last s) in
+    ap by_sum wide ∙ elim (either (ltb (t + r) 1789773)) [
+        inl below ↦
+            let under : t + r < 1789773 = grind only (below) in
+            let time : t + r ≡ (x + r) % 1789773 = omega only (under) in
+            let left : c ≡ b.count - (x + r) / 1789773 = omega only (under) in
+            if_true (put (t + r) c) (last (t + r)) below ∙ (λ i. put (time i) (left i))
+        | inr over ↦
+            let past : 1789773 ≤ t + r = grind only (over) in
+            let time : t + r - 1789773 ≡ (x + r) % 1789773 = omega only (past, small) in
+            if_false (put (t + r) c) (last (t + r)) over
+            ∙ elim (either (ltb 0 c)) [
+                inl some ↦
+                    let left : c - 1 ≡ b.count - (x + r) / 1789773 = omega only (past, small) in
+                    if_true (put (t + r - 1789773) (c - 1)) (put (t + r - 1789773) c) some
+                    ∙ (λ i. put (time i) (left i))
+                | inr none ↦
+                    let empty : c ≤ 0 = grind only (none) in
+                    let left : c ≡ b.count - (x + r) / 1789773 = omega only (past, small, empty) in
+                    if_false (put (t + r - 1789773) (c - 1)) (put (t + r - 1789773) c) none
+                    ∙ (λ i. put (time i) (left i))
+            ]
+    ]
+
+pub mmc3chip_clocks_594 : (n : ℕ) (b : Mmc3Chip) → mmc3chip_decodes b ≡ true → b.timer < 1789773
+    → mmc3chip_clocks n b ≡ after_594 b (b.timer + n * rate_594 b)
+unfolding mmc3chip_clocks
+mmc3chip_clocks_594 n b is fits =
+    let r : ℕ = rate_594 b in
+    let at_clock : ℕ → Mmc3Chip = λ (k : ℕ). after_594 b (b.timer + k * r) in
+    let start : at_clock 0 ≡ b =
+        let time : (b.timer + 0 * r) % 1789773 ≡ b.timer = omega only (fits) in
+        let left : b.count - (b.timer + 0 * r) / 1789773 ≡ b.count = omega only (fits) in
+        λ i. record b { timer = time i; count = left i } in
+    let next : (k : ℕ) → at_clock (suc k) ≡ mmc3chip_own (at_clock k) = λ k.
+        let turn : suc k * r ≡ k * r + r = suc-mul k r in
+        let more : b.timer + suc k * r ≡ b.timer + k * r + r = omega only (turn) in
+        ap (after_594 b) more ∙ sym (step_594 b (b.timer + k * r)) ∙ sym (as_594 (at_clock k) is) in
+    sym (iterate_is mmc3chip_own at_clock b start next n)
+
+-- One by one, for a timer above a second, which only a save state can have.
+pub mmc3chip_clocks_next : (n : ℕ) (b : Mmc3Chip) → mmc3chip_decodes b ≡ true
+    → mmc3chip_clocks (n + 1) b ≡ mmc3chip_clock_594 (mmc3chip_clocks n b)
+mmc3chip_clocks_next n b is =
+    let after : mmc3chip_decodes (mmc3chip_clocks n b) ≡ true = ap mmc3chip_decodes (rest_mmc3chip n b) ∙ is in
+    mmc3chip_clocks_is (n + 1) b
+    ∙ iterate_next mmc3chip_own n b
+    ∙ ap mmc3chip_own (sym (mmc3chip_clocks_is n b))
+    ∙ as_594 (mmc3chip_clocks n b) after
+
+-- ============================================================================
+-- What the program reads from $6000 on
+-- ============================================================================
+
+abbrev pub mmc3chip_timed : Mmc3Chip → Bool
+mmc3chip_timed b = mmc3chip_rewritable b && ltb 0 b.timer
+
+-- The line is the MMC3's.
+abbrev pub mmc3chip_quiet : Mmc3Chip → ℕ
+mmc3chip_quiet b = cond (mmc3chip_timed b) (b.timer - 1) quiet_forever
+
+pub mmc3chip_quiet_holds : (b : Mmc3Chip) (k : ℕ) → mmc3chip_irq (mmc3chip_clocks k b) ≡ mmc3chip_irq b
+mmc3chip_quiet_holds b k = ap (λ (x : Mmc3Chip). mmc3_irq x.mmc3) (rest_mmc3chip k b)
+
+-- `mmc3chip_cpu_read` from there on, by whether the chip is busy.
+abbrev flash_by : (busy : Bool) → Mmc3Chip → (prg vram : List ℕ) → (addr : ℕ) → ℕ
+flash_by busy b prg vram addr =
+    let at = mmc3chip_chip_address b (length prg) addr in
+    cond busy
+        (bit_or (mmc3chip_reg b 2) (cond (eqb (mmc5_vram_byte vram 0) 0) (mmc3chip_turning b at) 0))
+    (cond (not (eqb (mmc3chip_reg b 1) 0))
+        (mmc3chip_identity b at)
+        (bit_xor (mmc5_vram_byte prg at) (mmc5_vram_byte vram (at + 1))))
+
+abbrev low_594 : Mmc3Chip → (prg : List ℕ) → (addr : ℕ) → Option ℕ
+low_594 b prg addr =
+    cond (eqb (length prg) 0) None (get_elem? prg (bank_offset (length prg) 8192 (mmc3chip_low_page b) addr))
+
+abbrev queue_594 : Mmc3Chip → (addr : ℕ) → Option ℕ
+queue_594 b addr =
+    let bus = bit_and ((addr / 256) % 256) 191 in
+    cond (eqb (bit_and addr 61441) 20481) (cond (leb 512 b.count) (Some bus) (Some (bit_or bus 64))) None
+
+abbrev rom_by : (busy : Bool) → Mmc3Chip → (prg vram : List ℕ) → (addr : ℕ) → Option ℕ
+rom_by busy b prg vram addr =
+    let page = mmc3chip_prg_page b (bit_and (addr / 8192) 3) in
+    cond (eqb (length prg) 0)
+        None
+        (cond (mmc3chip_rewritable b)
+            (Some (flash_by busy b prg vram addr))
+            (get_elem? prg (bank_offset (length prg) 8192 page addr)))
+
+abbrev read_by : (busy : Bool) → Mmc3Chip → (prg vram : List ℕ) → (addr : ℕ) → Option ℕ
+read_by busy b prg vram addr =
+    cond (leb 32768 addr)
+        (rom_by busy b prg vram addr)
+        (elim b.kind [ Mmc3ChipKind.M594 ↦ low_594 b prg addr | _ ↦ None ])
+
+read_is : (b : Mmc3Chip) (prg vram : List ℕ) (addr : ℕ) → 24576 ≤ addr
+    → mmc3chip_cpu_read b prg vram addr ≡ read_by (ltb 0 b.timer) b prg vram addr
+read_is b prg vram addr high =
+    let above : leb 24576 addr ≡ true = grind only (high) in
+    elim b.kind as (λ (kind : Mmc3ChipKind).
+        mmc3chip_cpu_read (record b { kind = kind }) prg vram addr
+            ≡ read_by (ltb 0 b.timer) (record b { kind = kind }) prg vram addr) [
+        Mmc3ChipKind.M594 ↦
+            let d : Mmc3Chip = record b { kind = Mmc3ChipKind.M594 } in
+            ap (λ (low : Option ℕ). cond (leb 32768 addr) (rom_by (ltb 0 b.timer) d prg vram addr) low)
+                (if_true (low_594 d prg addr) (queue_594 d addr) above)
+        | _ ↦ refl
+    ]
+
+-- Only a flash chip's state is read.
+never_busy : (b : Mmc3Chip) (one other : Bool) (prg vram : List ℕ) (addr : ℕ) → mmc3chip_rewritable b ≡ false
+    → read_by one b prg vram addr ≡ read_by other b prg vram addr
+never_busy b one other prg vram addr plain =
+    elim b.kind as (λ (kind : Mmc3ChipKind).
+        mmc3chip_rewritable (record b { kind = kind }) ≡ false
+        → read_by one (record b { kind = kind }) prg vram addr
+            ≡ read_by other (record b { kind = kind }) prg vram addr) [
+        Mmc3ChipKind.M594 ↦ λ _. refl
+        | Mmc3ChipKind.M292 ↦ λ _. refl
+        | _ ↦ λ h. cc only (h)
+    ] plain
+
+flash_only : (b : Mmc3Chip) → mmc3chip_rewritable b ≡ true → mmc3chip_decodes b ≡ false
+flash_only b flash =
+    elim b.kind as (λ (kind : Mmc3ChipKind).
+        mmc3chip_rewritable (record b { kind = kind }) ≡ true
+        → mmc3chip_decodes (record b { kind = kind }) ≡ false) [
+        Mmc3ChipKind.M594 ↦ λ h. cc only (h)
+        | _ ↦ λ _. refl
+    ] flash
+
+still_busy : (n : ℕ) (b : Mmc3Chip) → mmc3chip_rewritable b ≡ true
+    → (mmc3chip_timed b ≡ false) ⊎ (n ≤ mmc3chip_quiet b)
+    → ltb 0 (mmc3chip_clocks n b).timer ≡ ltb 0 b.timer
+still_busy n b flash holds =
+    let goes : ltb 0 (mmc3chip_clocks n b).timer ≡ ltb 0 (b.timer - n) =
+        ap (λ (x : Mmc3Chip). ltb 0 x.timer) (mmc3chip_clocks_busy n b (flash_only b flash)) in
+    goes ∙ elim (either (ltb 0 b.timer)) [
+        inr idle ↦
+            let none : b.timer ≤ 0 = grind only (idle) in
+            let after : b.timer - n ≤ 0 = omega only (none) in
+            let still : ltb 0 (b.timer - n) ≡ false = grind only (after) in
+            still ∙ sym idle
+        | inl busy ↦
+            let some : 0 < b.timer = grind only (busy) in
+            let timed : mmc3chip_timed b ≡ true = λ i. flash i && busy i in
+            let within : n ≤ b.timer - 1 =
+                elim holds [
+                    inl other ↦
+                        let clash : true ≡ false = sym timed ∙ other in
+                        cc only (clash)
+                    | inr le ↦ subst (λ (m : ℕ). n ≤ m) (if_true (b.timer - 1) quiet_forever timed) le
+                ] in
+            let left : 0 < b.timer - n = omega only (some, within) in
+            let still : ltb 0 (b.timer - n) ≡ true = grind only (left) in
+            still ∙ sym busy
+    ]
+
+pub mmc3chip_clocks_read : (n : ℕ) (b : Mmc3Chip) (prg vram : List ℕ) (addr : ℕ) → 24576 ≤ addr
+    → (mmc3chip_timed b ≡ false) ⊎ (n ≤ mmc3chip_quiet b)
+    → mmc3chip_cpu_read (mmc3chip_clocks n b) prg vram addr ≡ mmc3chip_cpu_read b prg vram addr
+mmc3chip_clocks_read n b prg vram addr high holds =
+    let d : Mmc3Chip = mmc3chip_clocks n b in
+    let busy : ltb 0 d.timer ≡ ltb 0 b.timer ⊎ mmc3chip_rewritable b ≡ false =
+        elim (either (mmc3chip_rewritable b)) [
+            inl flash ↦ inl (still_busy n b flash holds)
+            | inr plain ↦ inr plain
+        ] in
+    read_is d prg vram addr high
+    ∙ ap (λ (x : Mmc3Chip). read_by (ltb 0 d.timer) x prg vram addr) (rest_mmc3chip n b)
+    ∙ elim busy [
+        inl same ↦ ap (λ (t : Bool). read_by t b prg vram addr) same
+        | inr plain ↦ never_busy b (ltb 0 d.timer) (ltb 0 b.timer) prg vram addr plain
+    ]
+    ∙ sym (read_is b prg vram addr high)
