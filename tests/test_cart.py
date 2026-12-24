@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from cart_helpers import byte_at, info_cmd, nes2, parse_info, run_cartcheck, tagged_banks
-from harness import ines
+from harness import ines, ratnes
 
 INFO_KEYS = [
     "format",
@@ -163,6 +163,46 @@ class CartTests(unittest.TestCase):
         self.assertEqual(info["mapper"], "1")
         self.assertEqual(info["prg_rom"], "16384")
         self.assertEqual(info["chr_rom"], "0")
+
+    def test_ines_without_prg_whose_length_leaves_8_kib(self):
+        # iNES 1.0 can't say 8 KiB, so such a file has 0 units of PRG ROM:
+        # https://www.nesdev.org/wiki/NROM (Galaxian)
+        prg = bytearray(b"\xEA" * 8192)
+        # LDA #$5A; STA $00; JMP $E004
+        prg[:7] = bytes([0xA9, 0x5A, 0x85, 0x00, 0x4C, 0x04, 0xE0])
+        prg[0x1FFA:] = bytes([0x00, 0xE0] * 3)
+        for flags6, chr_units, sizes in (
+            (0x01, 1, ("8192", "0", "0")),
+            (0x02, 2, ("0", "8192", "0")),
+            (0x00, 0, ("8192", "0", "8192")),
+        ):
+            header = bytes([0x4E, 0x45, 0x53, 0x1A, 0, chr_units, flags6]) + bytes(9)
+            path = self.write_rom(header + bytes(prg) + bytes(chr_units * 8192), "small.nes")
+            done = info_cmd(path)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            info = dict(parse_info(done.stdout))
+            self.assertEqual(info["format"], "ines")
+            self.assertEqual(info["prg_rom"], "8192")
+            self.assertEqual(info["chr_rom"], str(chr_units * 8192))
+            self.assertEqual((info["prg_ram"], info["prg_nvram"], info["chr_ram"]), sizes)
+            # The CPU sees the 8 KiB four times, the vectors at the end of each.
+            done = ratnes("run", path, "--cycles", "1000", "--peek", "0000")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn(b"5A", done.stdout)
+
+    def test_ines_without_prg_of_another_length_is_refused(self):
+        plain = [0x4E, 0x45, 0x53, 0x1A, 0, 1, 0, 0]
+        rest = bytes(16384)
+        for name, data in (
+            ("short", bytes(plain) + bytes(8) + rest[:-1]),
+            ("long", bytes(plain) + bytes(8) + rest + b"\x00"),
+            ("trainer", bytes(plain[:6] + [0x04, 0]) + bytes(8) + bytes(512) + rest),
+            ("byte_15", bytes(plain) + bytes(7) + b"\x01" + rest),
+            ("nes2", bytes(plain[:7] + [0x08]) + bytes(8) + rest),
+        ):
+            done = info_cmd(self.write_rom(data, "refused.nes"))
+            self.assertNotEqual(done.returncode, 0, name)
+            self.assertIn(b"no PRG", done.stderr, name)
 
     def test_info_nes2_all_fields(self):
         prg = tagged_banks(1, 16384)

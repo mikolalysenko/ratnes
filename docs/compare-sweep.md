@@ -743,8 +743,12 @@ of 600 frames). Without the entry it would read `0` as 256 banks (`NesHeader::Ge
 refuse the file as too short. Judgment: the header is malformed, NESdev defines no
 meaning for `0`, and Mesen's success comes from a database, not from the header, so ratnes's
 refusal follows the documented format. Inferring PRG size from the file length (file size − 16 −
-CHR) would load it; whether ratnes should is a loader policy for `crates/cart`, not a hardware
-question.
+CHR) would load it; whether ratnes should is a loader policy, not a hardware question.
+
+*Settled since:* the [NROM page](https://www.nesdev.org/wiki/NROM) says that *Galaxian* has 8 KiB of
+PRG ROM and that only NES 2.0 can say so. The host ([`src/image.rt`](../src/image.rt)) now reads a
+plain iNES 1.0 image with 0 PRG banks as if it had that NES 2.0 header, if the file's length leaves
+exactly 8 KiB, and the game starts and plays. `cart::parse` still follows the format and refuses it.
 
 <!-- SWEEP3-LEADS-END -->
 
@@ -942,7 +946,7 @@ for the boot sweep.
 |---:|---|---|---|:-:|---|---|
 | 0 | F-1 Race (Japan) (Beta) | identical | identical | (a) | — |  |
 | 0 | F1 Race (Japan) | identical | identical | (a) | — |  |
-| 0 | Galaxian (Japan) (Rev A) | not run | not run | (d) | load, I1 | ratnes refuses the iNES header (0 PRG banks) |
+| 0 | Galaxian (Japan) (Rev A) | not run | not run | (d) | load, I1 | ratnes refused the iNES header (0 PRG banks); it loads now |
 | 0 | Lot Lot (Japan) | stack_only | stack_only | (a) | — |  |
 | 1 | Dragon Quest IV - Michibikareshi Monotachi (Japan) (Rev 1) | differs from 3 | differs from 22, final equal | (d) | frame 8, N1 | full digests equal to frame 7 |
 | 1 | Dragon Warrior III (USA) | differs from 3 | differs from 3 | (d) | frame 2, N1 | PC digests equal to frame 1, window from frame 1 |
