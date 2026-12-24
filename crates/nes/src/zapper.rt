@@ -1,0 +1,91 @@
+//! Nintendo's light gun, the Zapper: a light sensor with a filter behind it, and a trigger with a
+//! capacitor. It stands outside the console: a host calls `Zapper::clock` once after every CPU
+//! cycle, with the light that has come in, and gives `Zapper::line` for its port to the next
+//! `Nes::cycle_lines`.
+//! https://www.nesdev.org/wiki/Zapper
+#![dialect(Rust)]
+
+/// The sensor collects light, "whose voltage drains out exponentially over the course of several
+/// scanlines, and the light bit is active while the voltage is above a threshold". What the gun's
+/// chip has at its output is "a hysteretic buffer", so there are two thresholds.
+/// https://www.nesdev.org/wiki/Zapper
+/// https://forums.nesdev.org/viewtopic.php?p=127782#p127782
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Zapper {
+    /// In each CPU cycle one part in `leak` of the charge drains away. The resistor and the
+    /// capacitor in the gun set it, and guns differ by up to 20 %.
+    pub leak: u32,
+    /// CPU cycles for which the trigger's line stays up after its switch has opened.
+    pub hold: u32,
+    pub charge: u32,
+    /// Whether the sensor reports light.
+    pub lit: bool,
+    /// CPU cycles for which the trigger's line will still be up.
+    pub pulled: u32,
+}
+
+/// The charge from which on the sensor reports light, and the one below which it stops. How far they
+/// are apart was fitted together with the numbers in `src/zapper.rt` (UNPINNED alone).
+pub const LIT: u32 = 0x10_0000;
+pub const DARK: u32 = 0x9600;
+
+impl Zapper {
+    pub fn power_on(leak: u32, hold: u32) -> Zapper
+        ensures sem { result ≡ specs.zapper_power_on leak hold }
+    {
+        Zapper { leak, hold, charge: 0, lit: false, pulled: 0 }
+    }
+
+    /// The word for the gun's port in `Nes::cycle_lines`: D3 is high while there is no light, D4
+    /// while the trigger is half pulled, and there is no controller on D0.
+    /// https://www.nesdev.org/wiki/Zapper#Output_($4016/$4017_read)
+    pub fn line(&self) -> u16
+        ensures sem { result ≡ specs.zapper_line self.now }
+    {
+        let dark = if self.lit { 0 } else { 0x08 };
+        let trigger = if self.pulled > 0 { 0x10 } else { 0 };
+        crate::UNPLUGGED | dark | trigger
+    }
+
+    /// The report of the Vs. System's gun, which answers as a controller does, with Up always
+    /// held, Left for light and Right for the trigger.
+    /// https://www.nesdev.org/wiki/Zapper#Output_($4016/$4017_read)
+    pub fn report(&self) -> u8
+        ensures sem { result ≡ specs.zapper_report self.now }
+    {
+        let light = if self.lit { 0x40 } else { 0 };
+        let trigger = if self.pulled > 0 { 0x80 } else { 0 };
+        0x10 | light | trigger
+    }
+
+    /// One CPU cycle, in which `light` came in. `closed` says that the trigger's switch is closed,
+    /// which it is halfway through a pull.
+    pub fn clock(&mut self, light: u32, closed: bool)
+        ensures sem { self.new ≡ specs.zapper_clock self.old light closed }
+    {
+        self.collect(light);
+        if closed {
+            self.pulled = self.hold;
+        } else if self.pulled > 0 {
+            self.pulled -= 1;
+        }
+    }
+
+    fn collect(&mut self, light: u32)
+        ensures sem { self.new ≡ specs.zapper_collect self.old light }
+    {
+        self.charge = drained(self.charge, self.leak).saturating_add(light);
+        if self.charge >= LIT {
+            self.lit = true;
+        } else if self.charge < DARK {
+            self.lit = false;
+        }
+    }
+}
+
+/// What is left of a charge after one CPU cycle. With `leak` 0 nothing drains.
+fn drained(charge: u32, leak: u32) -> u32
+    ensures sem { result ≡ specs.zapper_drained charge leak }
+{
+    if leak == 0 { charge } else { charge - charge / leak }
+}

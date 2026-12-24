@@ -131,23 +131,20 @@ fn is_known_fm2_key(key: &str) -> bool {
         || key == "subtitle"
 }
 
-fn check_rnm_header_line(key: &str, value: &str, line_no: usize, known: u8) -> Option<ReplayIssue> {
-    if key == "fourscore" && value == "1" {
-        return Some(ReplayIssue { line: line_no, reason: String::from("four-player adapter (fourscore)") });
-    }
+fn check_rnm_header_line(key: &str, value: &str, line_no: usize, known: u8, four: bool) -> Option<ReplayIssue> {
     if key == "fds" && value == "1" && (known & movie::CMD_FDS_INSERT) == 0 {
         return Some(ReplayIssue { line: line_no, reason: String::from("Famicom Disk System (fds)") });
     }
     if key == "savestate" {
         return Some(ReplayIssue { line: line_no, reason: String::from("savestate start") });
     }
-    if key == "port0" && value != "none" && value != "gamepad" {
+    if key == "port0" && value != "none" && value != "gamepad" && value != "zapper" {
         return Some(ReplayIssue { line: line_no, reason: format!("unsupported port0 device '{}'", value) });
     }
-    if key == "port1" && value != "none" && value != "gamepad" {
+    if key == "port1" && value != "none" && value != "gamepad" && value != "zapper" {
         return Some(ReplayIssue { line: line_no, reason: format!("unsupported port1 device '{}'", value) });
     }
-    if key == "port2" && value != "none" {
+    if key == "port2" && value != "none" && !(four && value == "other:3") {
         return Some(ReplayIssue { line: line_no, reason: format!("expansion device '{}'", value) });
     }
     if key == "extra" {
@@ -159,10 +156,7 @@ fn check_rnm_header_line(key: &str, value: &str, line_no: usize, known: u8) -> O
     None
 }
 
-fn check_fm2_header_line(key: &str, value: &str, line_no: usize, known: u8) -> Option<ReplayIssue> {
-    if key == "fourscore" && value == "1" {
-        return Some(ReplayIssue { line: line_no, reason: String::from("four-player adapter (fourscore)") });
-    }
+fn check_fm2_header_line(key: &str, value: &str, line_no: usize, known: u8, four: bool) -> Option<ReplayIssue> {
     if key == "FDS" && value == "1" && (known & movie::CMD_FDS_INSERT) == 0 {
         return Some(ReplayIssue { line: line_no, reason: String::from("Famicom Disk System (fds)") });
     }
@@ -170,19 +164,20 @@ fn check_fm2_header_line(key: &str, value: &str, line_no: usize, known: u8) -> O
         return Some(ReplayIssue { line: line_no, reason: String::from("savestate start") });
     }
     if key == "port0" {
-        let ok = match crate::number(value, 10) { Some(id) => id <= 1, None => false };
+        let ok = match crate::number(value, 10) { Some(id) => id <= 2, None => false };
         if !ok {
             return Some(ReplayIssue { line: line_no, reason: format!("unsupported port0 device '{}'", value) });
         }
     }
     if key == "port1" {
-        let ok = match crate::number(value, 10) { Some(id) => id <= 1, None => false };
+        let ok = match crate::number(value, 10) { Some(id) => id <= 2, None => false };
         if !ok {
             return Some(ReplayIssue { line: line_no, reason: format!("unsupported port1 device '{}'", value) });
         }
     }
     if key == "port2" {
-        let ok = match crate::number(value, 10) { Some(id) => id == 0, None => false };
+        // FCEUX has the Famicom's four-player adapter as device 3, and its movies name it beside the Four Score.
+        let ok = match crate::number(value, 10) { Some(id) => id == 0 || (four && id == 3), None => false };
         if !ok {
             return Some(ReplayIssue { line: line_no, reason: format!("expansion device '{}'", value) });
         }
@@ -262,7 +257,7 @@ pub(crate) fn find_replay_issue(m: &Movie, bytes: &[u8], is_fm2: bool, known: u8
                 }
             } else if !in_body {
                 let (key, value) = split_first_space(line);
-                if let Some(issue) = check_fm2_header_line(key, value, line_no, known) {
+                if let Some(issue) = check_fm2_header_line(key, value, line_no, known, m.header.fourscore) {
                     return Some(issue);
                 }
             }
@@ -275,7 +270,7 @@ pub(crate) fn find_replay_issue(m: &Movie, bytes: &[u8], is_fm2: bool, known: u8
                 in_body = true;
                 event_lines.push(line_no);
             } else if !in_body {
-                if let Some(issue) = check_rnm_header_line(key, value, line_no, known) {
+                if let Some(issue) = check_rnm_header_line(key, value, line_no, known, m.header.fourscore) {
                     return Some(issue);
                 }
             }
@@ -295,7 +290,11 @@ fn check_body_issues(
     let mut i = 0;
     while i < m.frames.len() {
         let line_no = if i < frame_lines.len() { frame_lines[i] } else { 0 };
-        if m.raw_ports_for(i).is_some() {
+        if crate::plugged::asked_by(m) {
+            if let Err(reason) = crate::plugged::hands_in(m, i) {
+                return Some(ReplayIssue { line: line_no, reason: String::from(reason) });
+            }
+        } else if m.raw_ports_for(i).is_some() {
             let reason = if is_fm2 { "raw port frame" } else { "raw port frame (fraw)" };
             return Some(ReplayIssue { line: line_no, reason: String::from(reason) });
         }
@@ -309,6 +308,12 @@ fn check_body_issues(
     while j < m.events.len() {
         let line_no = if j < event_lines.len() { event_lines[j] } else { 0 };
         let ev = m.events[j];
+        if crate::plugged::asked_by(m) {
+            return Some(ReplayIssue {
+                line: line_no,
+                reason: String::from("cycle event in a movie with a light gun or four controllers"),
+            });
+        }
         if m.header.ports[0] == PortDevice::None && ev.pads[0] != 0 {
             return Some(ReplayIssue {
                 line: line_no,

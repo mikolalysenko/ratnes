@@ -1,0 +1,174 @@
+//! `--zapper`: light guns plugged into the console, aimed as a script or a movie says. The gun's own parts are
+//! `nes::zapper`; here are the television and the spot that the gun sees of it.
+//! https://www.nesdev.org/wiki/Zapper
+#![dialect(Rust)]
+
+use nes::zapper::Zapper;
+use cart::Region;
+use nes::{Nes, Output};
+
+/// Where a gun points, and whether its trigger is held.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Aim {
+    /// The pixel in the middle of what the gun sees, or `None` if it points away from the screen.
+    pub at: Option<(u16, u16)>,
+    pub pull: bool,
+}
+
+pub const AWAY: Aim = Aim { at: None, pull: false };
+
+/// From the start of `frame` on, the gun is held as in `aim`.
+#[derive(Clone, Copy)]
+pub struct Turn {
+    pub frame: u64,
+    pub aim: Aim,
+}
+
+/// Where a gun is plugged in. The Famicom's sits on the expansion port, beside the second controller, and is
+/// read as if it were in port 2. https://www.nesdev.org/wiki/Zapper#Output_($4016/$4017_read)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Socket {
+    Port1,
+    Port2,
+    Expansion,
+}
+
+/// The gun sees a circle whose radius is 8.4 lines, and a pixel is 8/7 as wide as a line is high: a pixel is in it
+/// if 64 dx^2 + 49 dy^2 is at most this. UNPINNED one by one, as are the four numbers below and
+/// `nes::zapper::DARK`: they were fitted together to one console with one gun and one television, for which the thread
+/// gives how many lines the light stays on for 45 colours. `tests/test_zapper.py` has that table.
+/// https://forums.nesdev.org/viewtopic.php?p=127780#p127780
+const SPOT: u32 = 3_490;
+/// How much a full red, green or blue of a pixel gives, of the 65,025ths that `light` divides by.
+const RED: u32 = 783;
+const GREEN: u32 = 1_471;
+const BLUE: u32 = 834;
+/// CPU cycles in which the sensor's charge falls to 1/e.
+const LEAK: u32 = 261;
+
+/// CPU cycles for which the trigger's line stays up after a pull: 5 frames, as "it's usually 5 for a normal pull".
+/// https://forums.nesdev.org/viewtopic.php?p=127780#p127780
+const HOLD: u32 = 148_900;
+
+pub struct Gun {
+    zapper: Zapper,
+    socket: Socket,
+    turns: Vec<Turn>,
+    next: usize,
+    aim: Aim,
+    /// What each of the PPU's 512 pixel values gives.
+    light: Vec<u32>,
+}
+
+impl Gun {
+    pub fn new(socket: Socket, turns: Vec<Turn>, region: Region) -> Gun {
+        let mut light: Vec<u32> = Vec::with_capacity(512);
+        let mut value: u16 = 0;
+        while value < 512 {
+            light.push(brightness(value, region));
+            value += 1;
+        }
+        Gun { zapper: Zapper::power_on(LEAK, HOLD), socket, turns, next: 0, aim: AWAY, light }
+    }
+
+    /// Adds what the gun puts on the ports.
+    pub fn drive(&self, ports: &mut [u16; 2]) {
+        match self.socket {
+            Socket::Port1 => ports[0] |= self.zapper.line(),
+            Socket::Port2 => ports[1] |= self.zapper.line(),
+            Socket::Expansion => ports[1] |= self.zapper.line() & !nes::UNPLUGGED,
+        }
+    }
+
+    /// One CPU cycle that has just run, in `frame`; it began with the PPU at `from`, a line and a dot.
+    pub fn clock(&mut self, nes: &Nes, from: (u16, u16), frame: u64, out: &Output) {
+        let held = self.aim.pull;
+        while self.next < self.turns.len() && self.turns[self.next].frame <= frame {
+            self.aim = self.turns[self.next].aim;
+            self.next += 1;
+        }
+        // The switch is closed halfway through a pull, for much less than the line then stays up.
+        let closed = self.aim.pull && !held;
+        self.zapper.clock(self.seen(nes, from, out), closed);
+    }
+
+    /// The light of the pixels that the PPU put out in this cycle, as far as the gun sees them. The pixel of
+    /// column x comes in dot x + 5 (`ppu::pixel::step`).
+    fn seen(&self, nes: &Nes, from: (u16, u16), out: &Output) -> u32 {
+        let (x0, y0) = match self.aim.at {
+            Some(at) => at,
+            None => return 0,
+        };
+        let (line, dot) = from;
+        if line >= 240 || nes.ppu.scanline != line || line + 10 <= y0 || line >= y0 + 10 {
+            return 0;
+        }
+        let dy = apart(line, y0);
+        let mut sum = 0;
+        let mut d = dot;
+        while d < nes.ppu.dot {
+            if d >= 5 && d < 261 {
+                let dx = apart(d - 5, x0);
+                if 64 * dx * dx + 49 * dy * dy <= SPOT {
+                    let pixel = out.video.pixels[line as usize * 256 + (d - 5) as usize];
+                    sum += self.light[(pixel & 0x1FF) as usize];
+                }
+            }
+            d += 1;
+        }
+        sum
+    }
+}
+
+fn apart(a: u16, b: u16) -> u32 {
+    if a > b { (a - b) as u32 } else { (b - a) as u32 }
+}
+
+/// The light of a pixel in the units of `nes::zapper::LIT`. A tube's light goes about with the square of the signal.
+fn brightness(value: u16, region: Region) -> u32 {
+    let (r, g, b) = crate::png::pixel_to_rgb(value, region);
+    let (r, g, b) = (r as u32, g as u32, b as u32);
+    (RED * r * r + GREEN * g * g + BLUE * b * b) >> 10
+}
+
+/// Reads `SOCKET:[FRAME=]AIM[+][,...]`: the socket is `1`, `2` or `expansion`, an aim is `X/Y` in pixels or `away`,
+/// a `+` pulls the trigger, and the frames ascend.
+pub fn parse(text: &str) -> Option<(Socket, Vec<Turn>)> {
+    let colon = text.find(':')?;
+    let socket = match &text[..colon] {
+        "1" => Socket::Port1,
+        "2" => Socket::Port2,
+        "expansion" => Socket::Expansion,
+        _ => return None,
+    };
+    let mut turns: Vec<Turn> = Vec::new();
+    for part in text[colon + 1..].split(',') {
+        let turn = parse_turn(part)?;
+        if let Some(last) = turns.last() {
+            if turn.frame <= last.frame {
+                return None;
+            }
+        }
+        turns.push(turn);
+    }
+    Some((socket, turns))
+}
+
+fn parse_turn(part: &str) -> Option<Turn> {
+    let (frame, rest) = match part.find('=') {
+        Some(at) => (crate::number(&part[..at], 10)?, &part[at + 1..]),
+        None => (0, part),
+    };
+    let pull = rest.ends_with("+");
+    let place = if pull { &rest[..rest.len() - 1] } else { rest };
+    if place == "away" {
+        return Some(Turn { frame, aim: Aim { at: None, pull } });
+    }
+    let slash = place.find('/')?;
+    let x = crate::number(&place[..slash], 10)?;
+    let y = crate::number(&place[slash + 1..], 10)?;
+    if x > 255 || y > 239 {
+        return None;
+    }
+    Some(Turn { frame, aim: Aim { at: Some((x as u16, y as u16)), pull } })
+}

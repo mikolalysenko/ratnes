@@ -132,31 +132,12 @@ fn write_blank_lead_frame(movie: &Movie, out: &mut String)
     ensures sem { out.new ≡ out.old ++ specs.fm2_encode_lead_frame movie.now }
 {
     if movie.header.fourscore {
-        let (l0, l1, l2) = match movie.raw_ports_for(0) {
-            Some(raw) => (raw.port0.len(), raw.port1.len(), raw.port2.len()),
-            None => (16, 8, 4),
-        };
-        let p0 = repeat_dot(l0);
-        let p1 = repeat_dot(l1);
-        let p2 = repeat_dot(l2);
-        out.push_str(&format!("|0|{}|{}|{}|\n", p0, p1, p2));
+        out.push_str("|0|........|........|........|........||\n");
     } else {
         let p0 = encode_port(movie.header.ports[0], 0, false);
         let p1 = encode_port(movie.header.ports[1], 0, false);
         out.push_str(&format!("|0|{}|{}||\n", p0, p1));
     }
-}
-
-fn repeat_dot(count: usize) -> String
-    ensures sem { result ≡ specs.repeat_byte count specs.byte_dot }
-{
-    let mut s = String::with_capacity(count);
-    let mut i = 0;
-    while i < count {
-        s.push('.');
-        i += 1;
-    }
-    s
 }
 
 fn write_header(h: &Header, out: &mut String)
@@ -449,7 +430,7 @@ fn parse_frame_line(
         ]
     }
 {
-    let (cmd_str, p0_str, p1_str, p2_str) = split_pipe_fields(line, line_no)?;
+    let (cmd_str, p0_str, p1_str, p2_str) = split_pipe_fields(line, movie.header.fourscore, line_no)?;
     let cmd_val = match parse_u32(cmd_str) {
         Some(v) => {
             if v <= 0xFF {
@@ -496,7 +477,7 @@ fn parse_frame_line(
 
     if !*dropped_first {
         *dropped_first = true;
-        return check_lead_frame(pads, need_raw, p0_str, p1_str, p2_str, line_no);
+        return check_lead_frame(&movie.header, pads, need_raw, p0_str, p1_str, p2_str, line_no);
     }
 
     let frame_index = movie.frames.len();
@@ -517,14 +498,18 @@ fn parse_frame_line(
     Ok(())
 }
 
+/// The four fields of an input line. With a four-player adapter FCEUX writes a field for each pad,
+/// `|commands|pad1|pad2|pad3|pad4|port2|`, and the last of the four here is then everything after
+/// the second pad. https://fceux.com/web/FM2.html
 fn split_pipe_fields<'a>(
     line: &'a str,
+    fourscore: bool,
     line_no: usize,
 ) -> Result<(&'a str, &'a str, &'a str, &'a str), MovieError>
     ensures sem {
         elim result [
-          Ok p ↦ specs.fm2_split_pipes line.now ≡ Some (p.0.now, p.1.now, p.2.now, p.3.now)
-        | Err _ ↦ specs.fm2_split_pipes line.now ≡ None
+          Ok p ↦ specs.fm2_split_pipes fourscore line.now ≡ Some (p.0.now, p.1.now, p.2.now, p.3.now)
+        | Err _ ↦ specs.fm2_split_pipes fourscore line.now ≡ None
         ]
     }
 {
@@ -548,13 +533,14 @@ fn split_pipe_fields<'a>(
         Some(p) => p,
         None => return Err(MovieError::at(line_no, "input line must have exactly 5 '|' separators")),
     };
-    if contains_byte(p2.as_bytes(), b'|') {
+    if !fourscore && contains_byte(p2.as_bytes(), b'|') {
         return Err(MovieError::at(line_no, "too many '|' separators in input line"));
     }
     Ok((cmd, p0, p1, p2))
 }
 
 fn check_lead_frame(
+    header: &Header,
     pads: [u8; 2],
     need_raw: bool,
     p0_str: &str,
@@ -564,8 +550,8 @@ fn check_lead_frame(
 ) -> Result<(), MovieError>
     ensures sem {
         elim result [
-          Ok _ ↦ specs.fm2_lead_frame_ok pads need_raw p0_str.now p1_str.now p2_str.now ≡ true
-        | Err _ ↦ specs.fm2_lead_frame_ok pads need_raw p0_str.now p1_str.now p2_str.now ≡ false
+          Ok _ ↦ specs.fm2_lead_frame_ok header.now pads need_raw p0_str.now p1_str.now p2_str.now ≡ true
+        | Err _ ↦ specs.fm2_lead_frame_ok header.now pads need_raw p0_str.now p1_str.now p2_str.now ≡ false
         ]
     }
 {
@@ -577,13 +563,54 @@ fn check_lead_frame(
             "first FM2 frame has buttons pressed; cannot drop power-on lead frame",
         ));
     }
-    if need_raw && (has_button_char(p0_str) || has_button_char(p1_str) || has_button_char(p2_str)) {
+    if need_raw && lead_input(header, p0_str, p1_str, p2_str) {
         return Err(MovieError::at(
             line_no,
             "first FM2 frame has input on raw port; cannot drop power-on lead frame",
         ));
     }
     Ok(())
+}
+
+/// Whether somebody presses something in the fields of the frame that FCEUX puts before the first.
+fn lead_input(header: &Header, p0: &str, p1: &str, p2: &str) -> bool
+    ensures sem { result ≡ specs.fm2_lead_input header.now p0.now p1.now p2.now }
+{
+    if header.fourscore {
+        has_button_char(p0) || has_button_char(p1) || has_button_char(p2)
+    } else {
+        port_input(header.ports[0], p0) || port_input(header.ports[1], p1) || has_button_char(p2)
+    }
+}
+
+/// A light gun's field is never blank, since it says where the gun points: what counts is its trigger.
+fn port_input(device: PortDevice, field: &str) -> bool
+    ensures sem { result ≡ specs.fm2_port_input device field.now }
+{
+    match device {
+        PortDevice::Zapper => trigger_pulled(field),
+        _ => has_button_char(field),
+    }
+}
+
+/// `X Y TRIGGER ...`, https://fceux.com/web/FM2.html
+fn trigger_pulled(field: &str) -> bool
+    ensures sem { result ≡ specs.fm2_trigger 0 field.now }
+{
+    let bytes = field.as_bytes();
+    let mut spaces: u8 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = bytes[i];
+        if spaces == 2 {
+            return ch != b'0';
+        }
+        if ch == b' ' {
+            spaces += 1;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn has_button_char(field: &str) -> bool
@@ -593,7 +620,7 @@ fn has_button_char(field: &str) -> bool
     let mut i = 0;
     while i < bytes.len() {
         let ch = bytes[i];
-        if ch != b'.' && ch != b' ' {
+        if ch != b'.' && ch != b' ' && ch != b'|' {
             return true;
         }
         i += 1;

@@ -300,7 +300,7 @@ class MovieFormats(unittest.TestCase):
 
         zap_fm2 = (
             b"version 3\nport0 1\nport1 2\nport2 0\n"
-            b"|0|........|||\n"
+            b"|0|........|012 034 0 0 0||\n"
             b"|0|........|120 080 1 0||\n"
         )
         zsrc = self.write("zap.fm2", zap_fm2)
@@ -441,6 +441,7 @@ class MovieFormats(unittest.TestCase):
             ("bare_cr", b"version 3\rcomment x\n"),
             ("lead_frame_btn", b"version 3\nport0 1\nport1 0\nport2 0\n|0|.......A|||\n"),
             ("lead_frame_power_btn", b"version 3\nport0 1\nport1 0\nport2 0\n|2|.......A|||\n"),
+            ("lead_frame_trigger", b"version 3\nport0 1\nport1 2\nport2 0\n|0|........|012 034 1 0 0||\n"),
             ("lead_frame_fourscore_btn", b"version 3\nfourscore 1\nport2 0\n|0|R...............|........|....|\n"),
         ]
         for name, data in bad_cases:

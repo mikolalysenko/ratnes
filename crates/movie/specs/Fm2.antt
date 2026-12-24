@@ -158,17 +158,20 @@ fm2_encode_header h =
   ++ fm2_encode_comments h.comments
   ++ fm2_encode_subtitles h.subtitles
 
+-- The blank frame of a movie with a four-player adapter: `|0|` and the fields of four pads, eight
+-- dots each, and the empty one of the expansion port.
+abbrev pub fm2_four_lead : List ℕ
+fm2_four_lead =
+  [ byte_pipe, 48, byte_pipe ]
+    ++ repeat_byte 8 byte_dot ++ [ byte_pipe ]
+    ++ repeat_byte 8 byte_dot ++ [ byte_pipe ]
+    ++ repeat_byte 8 byte_dot ++ [ byte_pipe ]
+    ++ repeat_byte 8 byte_dot ++ [ byte_pipe, byte_pipe, byte_lf ]
+
 abbrev pub fm2_encode_lead_frame : Movie → List ℕ
 fm2_encode_lead_frame m =
   cond m.header.fourscore
-    (let (l0, l1, l2) : ℕ × ℕ × ℕ = elim (raw_ports_for_spec m.raw_ports 0) [
-       Some raw ↦ (length raw.port0, length raw.port1, length raw.port2)
-     | None ↦ (16, 8, 4)
-     ] in
-     [ byte_pipe, 48, byte_pipe ]
-       ++ repeat_byte l0 byte_dot ++ [ byte_pipe ]
-       ++ repeat_byte l1 byte_dot ++ [ byte_pipe ]
-       ++ repeat_byte l2 byte_dot ++ [ byte_pipe, byte_lf ])
+    fm2_four_lead
     ([ byte_pipe, 48, byte_pipe ]
        ++ fm2_encode_port (get_or m.header.ports 0 PortDevice.None) 0 false ++ [ byte_pipe ]
        ++ fm2_encode_port (get_or m.header.ports 1 PortDevice.None) 0 false ++ [ byte_pipe, byte_pipe, byte_lf ])
@@ -460,20 +463,43 @@ fm2_decode_header_line st line =
     })))))))))))))))))))))
   ]
 
-abbrev pub fm2_split_pipes : List ℕ → Option (List ℕ × List ℕ × List ℕ × List ℕ)
-fm2_split_pipes line =
+-- The fields of an input line. With a four-player adapter the last one is everything after the
+-- second pad, `pad3|pad4|port2`.
+abbrev pub fm2_split_pipes : (fourscore : Bool) → List ℕ → Option (List ℕ × List ℕ × List ℕ × List ℕ)
+fm2_split_pipes fourscore line =
   elim (strip_prefix_bytes [ byte_pipe ] line) [ None ↦ None | Some r0 ↦
   elim (strip_suffix_byte byte_pipe r0) [ None ↦ None | Some r1 ↦
   elim (split_once_byte byte_pipe r1) [ None ↦ None | Some a ↦
   elim (split_once_byte byte_pipe a.1) [ None ↦ None | Some b ↦
   elim (split_once_byte byte_pipe b.1) [ None ↦ None | Some c ↦
-    cond (contains_byte_spec byte_pipe c.1) None (Some (a.0, b.0, c.0, c.1))
+    cond (not fourscore && contains_byte_spec byte_pipe c.1) None (Some (a.0, b.0, c.0, c.1))
   ] ] ] ] ]
 
 abbrev pub has_button_char_spec : List ℕ → Bool
 has_button_char_spec [] = false
 has_button_char_spec (ch ∷ rest) =
-  (not (eqb ch byte_dot) && not (eqb ch byte_space)) || has_button_char_spec rest
+  (not (eqb ch byte_dot) && not (eqb ch byte_space) && not (eqb ch byte_pipe)) || has_button_char_spec rest
+
+-- Whether a light gun's field, `X Y TRIGGER ...`, has its trigger pulled: `spaces` of the two before
+-- it have gone by.
+abbrev pub fm2_trigger : (spaces : ℕ) → List ℕ → Bool
+fm2_trigger _ [] = false
+fm2_trigger spaces (ch ∷ rest) =
+  cond (eqb spaces 2) (not (eqb ch 48))
+    (fm2_trigger (cond (eqb ch byte_space) (spaces + 1) spaces) rest)
+
+abbrev pub fm2_port_input : PortDevice → List ℕ → Bool
+fm2_port_input PortDevice.Zapper s = fm2_trigger 0 s
+fm2_port_input _ s = has_button_char_spec s
+
+-- Whether somebody presses something in the fields of the frame that FCEUX puts before the first.
+abbrev pub fm2_lead_input : Header → (p0 p1 p2 : List ℕ) → Bool
+fm2_lead_input h p0 p1 p2 =
+  cond h.fourscore
+    (has_button_char_spec p0 || has_button_char_spec p1 || has_button_char_spec p2)
+    (fm2_port_input (get_or h.ports 0 PortDevice.None) p0
+      || fm2_port_input (get_or h.ports 1 PortDevice.None) p1
+      || has_button_char_spec p2)
 
 abbrev pub fm2_decode_port : PortDevice → List ℕ → Option (Option ℕ)
 fm2_decode_port PortDevice.Gamepad s =
@@ -484,7 +510,7 @@ fm2_decode_port _ _ = Some None
 
 abbrev pub fm2_decode_frame_line : Fm2State → List ℕ → Option Fm2State
 fm2_decode_frame_line st line =
-  elim (fm2_split_pipes line) [ None ↦ None | Some fields ↦
+  elim (fm2_split_pipes st.movie.header.fourscore line) [ None ↦ None | Some fields ↦
     let cmd_str = fields.0 in
     let p0_str = fields.1 in
     let p1_str = fields.2 in
@@ -511,7 +537,7 @@ fm2_decode_frame_line st line =
         let need_raw = pr.2 in
         cond (not st.dropped_first)
           (cond (not (eqb p0 0) || not (eqb p1 0)) None
-            (cond (need_raw && (has_button_char_spec p0_str || has_button_char_spec p1_str || has_button_char_spec p2_str))
+            (cond (need_raw && fm2_lead_input st.movie.header p0_str p1_str p2_str)
               None
               (Some (record {
                 movie = st.movie; saw_version = st.saw_version; saw_pal = st.saw_pal;
@@ -580,11 +606,11 @@ fm2_decode bs =
     (fm2_decode_lines init_fm2_state (split_lines_spec bs))
 
 -- Thin wrappers used by `ensures sem` on internal `fm2.rt` helpers (no duplication).
-abbrev pub fm2_lead_frame_ok : List ℕ → Bool → List ℕ → List ℕ → List ℕ → Bool
-fm2_lead_frame_ok pads need_raw p0 p1 p2 =
+abbrev pub fm2_lead_frame_ok : Header → List ℕ → Bool → List ℕ → List ℕ → List ℕ → Bool
+fm2_lead_frame_ok h pads need_raw p0 p1 p2 =
   eqb (get_or pads 0 0) 0
   && eqb (get_or pads 1 0) 0
-  && not (need_raw && (has_button_char_spec p0 || has_button_char_spec p1 || has_button_char_spec p2))
+  && not (need_raw && fm2_lead_input h p0 p1 p2)
 
 abbrev pub fm2_mk_header_state : Header → Bool → Bool → Bool → Fm2State
 fm2_mk_header_state h sv sp sd =
@@ -656,6 +682,13 @@ Fm2RawFieldValid s =
   × (line_clean_b s ≡ true)
   × (contains_byte_spec byte_pipe s ≡ false)
 
+-- The last field, which with a four-player adapter has separators of its own.
+abbrev pub Fm2RawRestValid : (fourscore : Bool) → List ℕ → Type 0
+Fm2RawRestValid fourscore s =
+  (is_utf8 s ≡ true)
+  × (line_clean_b s ≡ true)
+  × ((not fourscore && contains_byte_spec byte_pipe s) ≡ false)
+
 abbrev pub Fm2PortDeviceValid : PortDevice → Type 0
 Fm2PortDeviceValid (PortDevice.Other id) = (5 ≤ id) × (id < 2 ^ 32)
 Fm2PortDeviceValid _ = Unit {0}
@@ -678,7 +711,7 @@ Fm2RawPortValid h frames_len r =
   (r.frame < frames_len)
   × Fm2RawFieldValid r.port0
   × Fm2RawFieldValid r.port1
-  × Fm2RawFieldValid r.port2
+  × Fm2RawRestValid h.fourscore r.port2
   × (Fm2NeedsRaw h ≡ true)
   × elim h.fourscore [
       true ↦ Unit {0}

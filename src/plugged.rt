@@ -1,0 +1,223 @@
+//! What is plugged into the controller ports besides two standard controllers: light guns, an adapter for four
+//! controllers, the Arkanoid controller. Movies name the first two; options name all three.
+#![dialect(Rust)]
+
+use crate::vaus::Paddle;
+use crate::zapper::{Aim, Gun, Socket, Turn};
+use movie::{Movie, PortDevice};
+use nes::fourpads::{Adapter, FourPads};
+use cart::Region;
+use nes::{Input, Nes, Output};
+
+/// What a frame says beyond `movie::Frame`: all four pads, and where the guns in the two ports point.
+#[derive(Clone, Copy)]
+pub struct Hands {
+    pub pads: [u8; 4],
+    pub aims: [Option<Aim>; 2],
+}
+
+pub struct Plugged {
+    paddle: Option<Paddle>,
+    guns: Vec<Gun>,
+    adapter: Option<FourPads>,
+    /// The buttons of the four controllers in each frame of a movie that has more than two of them or a gun.
+    frames: Vec<[u8; 4]>,
+}
+
+/// Whether a movie has something other than standard controllers.
+pub fn asked_by(m: &Movie) -> bool {
+    m.header.fourscore || m.header.ports[0] == PortDevice::Zapper || m.header.ports[1] == PortDevice::Zapper
+}
+
+pub fn parse_adapter(name: &str) -> Option<Adapter> {
+    match name {
+        "four-score" => Some(Adapter::FourScore),
+        "hori" => Some(Adapter::Hori),
+        "simple" => Some(Adapter::Simple),
+        _ => None,
+    }
+}
+
+impl Plugged {
+    pub fn nothing() -> Plugged {
+        Plugged { paddle: None, guns: Vec::new(), adapter: None, frames: Vec::new() }
+    }
+
+    /// What the options and the movie plug in. `find_replay_issue` has been through the movie.
+    pub fn new(vaus: &Option<String>, guns: &[String], adapter: Adapter, movie: Option<&Movie>, gated: bool, region: Region) -> Plugged {
+        let mut plugged = Plugged::nothing();
+        if let Some(ref text) = *vaus {
+            plugged.paddle = crate::vaus::parse(text);
+        }
+        for text in guns {
+            if let Some((socket, turns)) = crate::zapper::parse(text) {
+                plugged.guns.push(Gun::new(socket, turns, region));
+            }
+        }
+        if let Some(m) = movie {
+            plugged.follow(m, adapter, gated, region);
+        }
+        plugged
+    }
+
+    fn follow(&mut self, m: &Movie, adapter: Adapter, gated: bool, region: Region) {
+        if !asked_by(m) {
+            return;
+        }
+        self.frames = Vec::with_capacity(m.frames.len());
+        let mut turns: [Vec<Turn>; 2] = [Vec::new(), Vec::new()];
+        for i in 0..m.frames.len() {
+            let hands = match hands_in(m, i) {
+                Ok(hands) => hands,
+                Err(_) => Hands { pads: [0; 4], aims: [None, None] },
+            };
+            self.frames.push(hands.pads);
+            for port in 0..2 {
+                if let Some(aim) = hands.aims[port] {
+                    turns[port].push(Turn { frame: i as u64, aim });
+                }
+            }
+        }
+        if m.header.fourscore {
+            self.adapter = Some(FourPads::power_on(adapter, gated));
+            return;
+        }
+        let [first, second] = turns;
+        if m.header.ports[0] == PortDevice::Zapper {
+            self.guns.push(Gun::new(Socket::Port1, first, region));
+        }
+        if m.header.ports[1] == PortDevice::Zapper {
+            self.guns.push(Gun::new(Socket::Port2, second, region));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paddle.is_none() && self.guns.is_empty() && self.adapter.is_none()
+    }
+
+    /// The buttons of the first two controllers in `frame`, of which `movie::Frame` has none if a line names others.
+    pub fn first_two(&self, frame: u64, said: [u8; 2]) -> [u8; 2] {
+        if self.frames.is_empty() {
+            return said;
+        }
+        let pads = self.buttons(frame);
+        [pads[0], pads[1]]
+    }
+
+    fn buttons(&self, frame: u64) -> [u8; 4] {
+        let at = frame as usize;
+        if at < self.frames.len() { self.frames[at] } else { [0; 4] }
+    }
+
+    /// One CPU cycle of the console, in `frame`, with all of it plugged in.
+    pub fn cycle(&mut self, nes: &mut Nes, fast: &crate::vt::Fast, input: Input, frame: u64, out: &mut Output) {
+        let mut ports = [0u16; 2];
+        let mut input = input;
+        if let Some(ref mut paddle) = self.paddle {
+            paddle.drive(frame, &mut ports);
+        }
+        for gun in &self.guns {
+            gun.drive(&mut ports);
+        }
+        if let Some(ref adapter) = self.adapter {
+            let lines = adapter.lines();
+            ports[0] |= lines[0];
+            ports[1] |= lines[1];
+            // All four controllers are in the adapter, except where it only adds two.
+            if adapter.adapter != Adapter::Simple {
+                input.pads = [0, 0];
+            }
+        }
+        let from = (nes.ppu.scanline, nes.ppu.dot);
+        crate::vt::cycle_with(nes, fast, input, ports, out);
+        if let Some(ref mut paddle) = self.paddle {
+            paddle.clock(nes);
+        }
+        for gun in &mut self.guns {
+            gun.clock(nes, from, frame, out);
+        }
+        let pads = self.buttons(frame);
+        if let Some(ref mut adapter) = self.adapter {
+            let read = ports_read(nes, adapter.gated);
+            adapter.clock(pads, nes.ports.out_strobe, read);
+        }
+    }
+}
+
+/// Which ports the last cycle read. Where M2 gates /OE, `Ports::oe` is over with the cycle, and the address says it.
+fn ports_read(nes: &Nes, gated: bool) -> u8 {
+    if !gated {
+        return nes.ports.oe;
+    }
+    match nes.dma.prev_read {
+        Some(0x4016) => 1,
+        Some(0x4017) => 2,
+        _ => 0,
+    }
+}
+
+/// What the lines of frame `i` say, or what is wrong with them.
+/// https://fceux.com/web/FM2.html
+pub fn hands_in(m: &Movie, i: usize) -> Result<Hands, &'static str> {
+    let own = m.frames[i].pads;
+    let mut hands = Hands { pads: [own[0], own[1], 0, 0], aims: [None, None] };
+    if !asked_by(m) {
+        return Ok(hands);
+    }
+    // Every frame of such a movie has one, so the i-th is this frame's.
+    if i >= m.raw_ports.len() || m.raw_ports[i].frame != i {
+        return Err("a movie with a light gun or four controllers (fourscore) needs every frame as fraw");
+    }
+    let raw = &m.raw_ports[i];
+    if m.header.fourscore {
+        hands.pads = four_pads(&raw.port0, &raw.port1, &raw.port2).ok_or("fourscore: four gamepad fields expected")?;
+        return Ok(hands);
+    }
+    let fields: [&str; 2] = [&raw.port0, &raw.port1];
+    for port in 0..2 {
+        match m.header.ports[port] {
+            PortDevice::Zapper => {
+                hands.aims[port] = Some(aim(fields[port]).ok_or("zapper: X Y and the trigger expected")?);
+            }
+            PortDevice::Gamepad => hands.pads[port] = buttons(fields[port]).ok_or("gamepad field expected")?,
+            _ => {}
+        }
+    }
+    Ok(hands)
+}
+
+/// The fields of four pads; the last two stand in one with the expansion port's, `pad3|pad4|port2`.
+fn four_pads(first: &str, second: &str, rest: &str) -> Option<[u8; 4]> {
+    let bar = rest.find('|')?;
+    let tail = &rest[bar + 1..];
+    let end = tail.find('|')?;
+    Some([buttons(first)?, buttons(second)?, buttons(&rest[..bar])?, buttons(&tail[..end])?])
+}
+
+/// `RLDUTSBA`, with `.` or a space for a button that is up.
+fn buttons(field: &str) -> Option<u8> {
+    let names = b"RLDUTSBA";
+    let bytes = field.as_bytes();
+    if bytes.len() != 8 {
+        return None;
+    }
+    let mut pad = 0;
+    for i in 0..8 {
+        if bytes[i] == names[i] {
+            pad |= 0x80 >> i;
+        } else if bytes[i] != b'.' && bytes[i] != b' ' {
+            return None;
+        }
+    }
+    Some(pad)
+}
+
+/// `X Y B Q Z`: the pixel, whether the trigger is pulled, and two numbers of FCEUX's own model of the gun.
+fn aim(field: &str) -> Option<Aim> {
+    let mut parts = field.split(' ');
+    let x = crate::number(parts.next()?, 10)?;
+    let y = crate::number(parts.next()?, 10)?;
+    let pull = crate::number(parts.next()?, 10)? & 1 != 0;
+    let at = if x < 256 && y < 240 { Some((x as u16, y as u16)) } else { None };
+    Some(Aim { at, pull })
+}

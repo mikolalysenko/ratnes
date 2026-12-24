@@ -1,0 +1,109 @@
+//! Adapters that bring the reports of four standard controllers to the console: the NES's Four
+//! Score, the Famicom's 4 Players Adapter by Hori, and the plain plugs with two sockets that
+//! games call for as a "JoyPair" or "Twin Adapter". An adapter stands outside the console: a host
+//! calls `FourPads::clock` once after every CPU cycle and gives `FourPads::lines` as the ports of
+//! the next `Nes::cycle_lines`.
+//! https://www.nesdev.org/wiki/Four_player_adapters
+#![dialect(Rust)]
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Adapter {
+    /// In both ports of an NES, switched to four controllers. It answers on D0.
+    /// https://www.nesdev.org/wiki/Four_player_adapters#Four_Score
+    FourScore,
+    /// On the Famicom's expansion port, switched to four controllers. It answers on D1, beside the
+    /// console's own two.
+    /// https://www.nesdev.org/wiki/Four_player_adapters#Hori_4_Players_Adapter
+    Hori,
+    /// Two controllers on the expansion port, the third and the fourth. They answer on D1.
+    /// https://www.nesdev.org/wiki/Four_player_adapters#%22Simple%22_Famicom_adapters
+    Simple,
+}
+
+/// The two shift registers, one for $4016 and one for $4017.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FourPads {
+    pub adapter: Adapter,
+    /// Whether the console passes /OE on only while M2 is high (`Wires::gated`).
+    pub gated: bool,
+    /// What is still to be read on each port, 24 bits with the next one lowest. Ones follow.
+    pub shift: [u32; 2],
+    /// OUT0 and the mask of the ports that were read, as they were in the last cycle.
+    pub strobe: bool,
+    pub reads: u8,
+}
+
+impl FourPads {
+    /// UNPINNED: the registers at power-on, taken as zero.
+    pub fn power_on(adapter: Adapter, gated: bool) -> FourPads
+        ensures sem { result ≡ specs.four_power_on adapter gated }
+    {
+        FourPads { adapter, gated, shift: [0, 0], strobe: false, reads: 0 }
+    }
+
+    /// The ports for `Nes::cycle_lines`. The Four Score sits where the controllers would be; the
+    /// others leave the console's own alone.
+    pub fn lines(&self) -> [u16; 2]
+        ensures sem { result ≡ specs.four_lines self.now }
+    {
+        [level(self.adapter, self.shift[0]), level(self.adapter, self.shift[1])]
+    }
+
+    /// One CPU cycle, with OUT0 as the cycle left it and the mask of the ports that it read (bit 0
+    /// = $4016, bit 1 = $4017). While OUT0 is high the registers follow the buttons; otherwise the
+    /// end of a read shifts its port's.
+    /// https://www.nesdev.org/wiki/Four_player_adapters#Hardware
+    pub fn clock(&mut self, pads: [u8; 4], out0: bool, reads: u8)
+        ensures sem { self.new ≡ specs.four_clock self.old pads out0 reads }
+    {
+        if out0 || self.strobe {
+            self.shift = [
+                report(self.adapter, false, pads[0], pads[2]),
+                report(self.adapter, true, pads[1], pads[3]),
+            ];
+        } else {
+            let ended = if self.gated { reads } else { self.reads & !reads };
+            if ended & 1 != 0 {
+                self.shift[0] = shifted(self.shift[0]);
+            }
+            if ended & 2 != 0 {
+                self.shift[1] = shifted(self.shift[1]);
+            }
+        }
+        self.strobe = out0;
+        self.reads = reads;
+    }
+}
+
+/// The register after a read: a one comes in behind.
+fn shifted(shift: u32) -> u32
+    ensures sem { result ≡ specs.four_shifted shift }
+{
+    (shift >> 1) | 0x80_0000
+}
+
+/// What the register of one port has to say, first bit lowest: `near` is the controller of the
+/// first pair on it and `far` that of the second, and after them comes the adapter's signature,
+/// a one in the 19th place on one port and in the 20th on the other. `second` is $4017.
+/// https://www.nesdev.org/wiki/Four_player_adapters#Report_2
+fn report(adapter: Adapter, second: bool, near: u8, far: u8) -> u32
+    ensures sem { result ≡ specs.four_report adapter second near far }
+{
+    let signature: u32 = match adapter {
+        Adapter::FourScore => if second { 0x04_0000 } else { 0x08_0000 },
+        Adapter::Hori => if second { 0x08_0000 } else { 0x04_0000 },
+        Adapter::Simple => return 0xFF_FF00 | far as u32,
+    };
+    signature | ((far as u32) << 8) | near as u32
+}
+
+/// The word for `Wires::ports` that brings a register's lowest bit to the adapter's line.
+fn level(adapter: Adapter, shift: u32) -> u16
+    ensures sem { result ≡ specs.four_level adapter shift }
+{
+    let one = shift & 1 != 0;
+    match adapter {
+        Adapter::FourScore => if one { crate::UNPLUGGED | crate::FIRST } else { crate::UNPLUGGED },
+        _ => if one { 0x02 } else { 0 },
+    }
+}

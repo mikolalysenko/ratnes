@@ -139,6 +139,10 @@ pub struct Options {
     pub reset_hold: u64,
     /// Plug in an Arkanoid controller and turn its knob (`src/vaus.rt`).
     pub vaus: Option<String>,
+    /// Plug in light guns and aim them (`src/zapper.rt`).
+    pub zappers: Vec<String>,
+    /// Which adapter a movie with four controllers is played on (`src/plugged.rt`).
+    pub four_player: Option<String>,
     /// The program of the Famicom Disk System's RAM adapter, for disk images (`src/fds.rt`).
     pub fds_bios: Option<String>,
     pub save_disk: Option<String>,
@@ -192,6 +196,8 @@ impl Options {
             reset_dot_offset: None,
             reset_hold: 0,
             vaus: None,
+            zappers: Vec::new(),
+            four_player: None,
             fds_bios: None,
             save_disk: None,
             panel: None,
@@ -221,7 +227,7 @@ struct RunState {
     coverage: Option<crate::coverage::Coverage>,
     tracker: crate::events::SplitTracker,
     intervals: Vec<crate::events::IntervalSpec>,
-    paddle: Option<crate::vaus::Paddle>,
+    plugged: crate::plugged::Plugged,
     cabinet: Option<crate::vs::Cabinet>,
     disks: crate::fds::Changes,
 }
@@ -368,6 +374,9 @@ fn resolve_overrides(options: &Options, loaded_movie: Option<&Movie>) -> Result<
         options.reset_dot_offset.as_deref())?;
     if options.vaus.is_some() && reset.pads.wired {
         crate::say("ratnes: --vaus cannot be used with --console famicom\n");
+        return Err(());
+    }
+    if !devices_fit(options, loaded_movie, reset.pads.wired) {
         return Err(());
     }
     if options.record.is_some() && !may_record(against_recording(options, reset, ppu_warmup, chip, oam_addr_copies, slow_rise)) {
@@ -916,7 +925,7 @@ fn validate_options(options: &Options) -> bool {
             return false;
         }
     }
-    validate_disk(options) && validate_vaus(options) && validate_panel(options)
+    validate_disk(options) && validate_vaus(options) && validate_zappers(options) && validate_panel(options)
 }
 
 /// The commands in a movie's frames that this game's console has a use for.
@@ -993,6 +1002,67 @@ fn validate_vaus(options: &Options) -> bool {
     }
     if options.blargg || options.save_state.is_some() || options.save_key.is_some() || options.record.is_some() {
         crate::say("ratnes: --vaus cannot be used with --blargg, --save-state, --save-key or --record\n");
+        return false;
+    }
+    true
+}
+
+/// The guns stand outside the console, as the Arkanoid controller does.
+fn validate_zappers(options: &Options) -> bool {
+    for text in &options.zappers {
+        if crate::zapper::parse(text).is_none() {
+            crate::say("ratnes: --zapper expects 1|2|expansion:[FRAME=]X/Y|away[+][,...], frames ascending, X 0-255, Y 0-239\n");
+            return false;
+        }
+    }
+    if let Some(ref name) = options.four_player {
+        if crate::plugged::parse_adapter(name).is_none() {
+            crate::say("ratnes: --four-player expects four-score, hori or simple\n");
+            return false;
+        }
+    }
+    if !options.zappers.is_empty() && (options.blargg || options.panel.is_some()) {
+        crate::say("ratnes: --zapper cannot be used with --blargg or --panel\n");
+        return false;
+    }
+    true
+}
+
+/// The adapter for a movie with four controllers. A Famicom has no ports for a Four Score.
+fn adapter_for(options: &Options, wired: bool) -> nes::fourpads::Adapter {
+    match options.four_player {
+        Some(ref name) => crate::plugged::parse_adapter(name).unwrap_or(nes::fourpads::Adapter::FourScore),
+        None => if wired { nes::fourpads::Adapter::Simple } else { nes::fourpads::Adapter::FourScore },
+    }
+}
+
+/// Whether the console has the ports for what the options and the movie plug in, and whether the files that were
+/// asked for can hold it: a state, a key and a recording have no guns and no adapter.
+fn devices_fit(options: &Options, movie: Option<&Movie>, wired: bool) -> bool {
+    let asked = match movie {
+        Some(m) => crate::plugged::asked_by(m),
+        None => false,
+    };
+    let four = match movie {
+        Some(m) => m.header.fourscore,
+        None => false,
+    };
+    if options.four_player.is_some() && !four {
+        crate::say("ratnes: --four-player needs a --movie with four controllers\n");
+        return false;
+    }
+    if four && wired && adapter_for(options, wired) == nes::fourpads::Adapter::FourScore {
+        crate::say("ratnes: --console famicom has no ports for a Four Score\n");
+        return false;
+    }
+    if wired && (asked && !four || options.zappers.iter().any(|z| !z.starts_with("expansion:"))) {
+        crate::say("ratnes: --console famicom takes a light gun only as --zapper expansion:...\n");
+        return false;
+    }
+    if (asked || !options.zappers.is_empty())
+        && (options.save_state.is_some() || options.save_key.is_some() || options.record.is_some())
+    {
+        crate::say("ratnes: --save-state, --save-key and --record cannot hold a light gun or a four-player adapter\n");
         return false;
     }
     true
@@ -1319,6 +1389,7 @@ fn new_run_state(
     split_specs: Vec<crate::events::SplitSpec>,
     intervals: Vec<crate::events::IntervalSpec>,
     pads: crate::console::Pads,
+    loaded_movie: Option<&Movie>,
 ) -> RunState {
     let timing = nes::clock::timing(nes.region);
     let resampler = if options.wav.is_some() {
@@ -1343,10 +1414,8 @@ fn new_run_state(
         coverage: if options.coverage.is_some() { Some(crate::coverage::Coverage::new()) } else { None },
         tracker: crate::events::SplitTracker::new(split_specs),
         intervals,
-        paddle: match options.vaus {
-            Some(ref text) => crate::vaus::parse(text),
-            None => None,
-        },
+        plugged: crate::plugged::Plugged::new(
+            &options.vaus, &options.zappers, adapter_for(options, pads.wired), loaded_movie, pads.wired, nes.region),
         cabinet: crate::vs::cabinet(image, nes.cart.rom.header.nes2, &options.panel),
         disks: match options.disk {
             Some(ref text) => crate::fds::Changes::parse(text).unwrap_or(crate::fds::Changes::none()),
@@ -1364,12 +1433,12 @@ fn frame_commands(nes: &mut Nes, state: &mut RunState, bits: u8) {
     }
 }
 
-/// One cycle of the console, with an arcade's panel or the Arkanoid controller if there is one.
+/// One cycle of the console, with an arcade's panel or what is plugged into the ports if there is any.
 fn clock_console(nes: &mut Nes, out: &mut Output, state: &mut RunState, input: Input) {
     if let Some(ref mut cabinet) = state.cabinet {
         cabinet.cycle(nes, input, state.completed_frames, out);
-    } else if let Some(ref mut paddle) = state.paddle {
-        paddle.cycle(nes, input, state.completed_frames, out);
+    } else if !state.plugged.is_empty() {
+        state.plugged.cycle(nes, &state.fast, input, state.completed_frames, out);
     } else {
         crate::vt::cycle(nes, &state.fast, input, out);
     }
@@ -1392,7 +1461,7 @@ fn can_use_fast_path(
         && !options.trace
         && state.entry.is_none()
         && state.coverage.is_none()
-        && state.paddle.is_none()
+        && state.plugged.is_empty()
         && state.cabinet.is_none()
         && !state.tracker.needs_cycle_fetch()
         && !pure_event_movie
@@ -1434,7 +1503,7 @@ fn run_normal(
     split_specs: Vec<crate::events::SplitSpec>,
     intervals: Vec<crate::events::IntervalSpec>,
 ) -> ExitCode {
-    let mut state = new_run_state(nes, image, options, split_specs, intervals, overrides.reset.pads);
+    let mut state = new_run_state(nes, image, options, split_specs, intervals, overrides.reset.pads, loaded_movie);
     let movie_len = match loaded_movie {
         Some(m) => Some(m.frames.len() as u64),
         None => None,
@@ -1481,7 +1550,7 @@ fn run_normal(
                         cov.on_power_cycle();
                     }
                 }
-                active_input = Input { pads: cur_frame.pads, reset: cur_frame.reset };
+                active_input = Input { pads: state.plugged.first_two(state.completed_frames, cur_frame.pads), reset: cur_frame.reset };
                 record_frame_start(&mut state, cur_frame, pending_power);
             }
             frame_commands(nes, &mut state, cur_frame.extra_commands);
