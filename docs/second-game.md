@@ -158,3 +158,30 @@ reach. The checker's facts about a byte need such a list: what can write it?
 No instruction and no store that ran in a recorded or perturbed run is missing from the lists. That
 is a test, not a proof, and the tool prints what it takes for granted, such as the length of some jump
 tables.
+
+## A third game, and a tool that counts every cycle
+
+Contra (NTSC, US cartridge) is the third game. Its board is UNROM: eight banks of
+16 KB, one of them switched, and no protection from
+[bus conflicts](https://www.nesdev.org/wiki/UxROM). Two of its habits are new here. While it waits for
+the vertical blank it keeps stirring a random number, so the number depends on how many cycles every
+earlier frame took. And it leaves NMI on while a frame's work is done, so a long frame is interrupted
+by the next NMI in the middle of anything.
+
+`tools/banked` steps from handler to handler with average frame lengths, which can't follow such a
+game. `tools/clocked` counts cycles instead. It places the vertical blank flag to the dot, leaves out
+the dot that an odd frame skips, takes an NMI after the instruction whose poll sees it, and stops the
+processor for sprite DMA and for the sample channel, with the controller bits that this can swallow.
+There is no picture and no sound in it. It is untrusted, like `tools/banked`.
+
+| Input | Frames compared | Different |
+|---|---|---|
+| Contra without input, and random input for one and for two players | 25,000 | 0 |
+| 162 programs made by `tests/test_clocked.py`, over all six power-on clock phases | 64,800 | 0 |
+
+Compared are all 2,048 bytes of RAM at the start of every vertical blank, with those of `ratnes`. The
+suite repeats twelve of the 162 programs. The tool runs about 40,000 Contra frames a second on one
+core of an M-series Mac, because it does the waiting loop in one go.
+
+There is no bound for this game yet, proved or not. Open are the things that are open for Zelda, a
+machine with bank switching and nested handlers above all.
