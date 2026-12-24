@@ -323,6 +323,30 @@ fn apply_power_on_options(
     true
 }
 
+pub(crate) fn has_microphone(movie: Option<&Movie>) -> bool {
+    match movie {
+        Some(m) => m.header.microphone,
+        None => false,
+    }
+}
+
+fn against_recording(
+    options: &Options,
+    reset: ResetOverrides,
+    ppu_warmup: Option<bool>,
+    chip: Option<nes::Chip>,
+    oam_addr_copies: Option<bool>,
+    slow_rise: Option<bool>,
+) -> Option<&'static str> {
+    if options.board_revision.is_some() {
+        Some("--board-revision")
+    } else if options.reset_hold != 0 {
+        Some("--reset-hold")
+    } else {
+        not_in_a_movie(reset, ppu_warmup, chip, oam_addr_copies, slow_rise)
+    }
+}
+
 fn resolve_overrides(options: &Options, loaded_movie: Option<&Movie>) -> Result<HardwareOverrides, ()> {
     let revision = parse_board_revision(options.board_revision.as_deref())?;
     let palette_cli = parse_power_on_palette(options.power_on_palette.as_deref())?;
@@ -340,7 +364,15 @@ fn resolve_overrides(options: &Options, loaded_movie: Option<&Movie>) -> Result<
     let oam_addr_copies = parse_oam_addr_copies(options.oam_addr_copies.as_deref())?;
     let slow_rise = parse_slow_rise(options.slow_rise.as_deref())?;
     let reset = parse_reset_overrides(
-        options.console.as_deref(), options.reset_wiring.as_deref(), options.reset_dot_offset.as_deref())?;
+        options.console.as_deref(), has_microphone(loaded_movie), options.reset_wiring.as_deref(),
+        options.reset_dot_offset.as_deref())?;
+    if options.vaus.is_some() && reset.pads.wired {
+        crate::say("ratnes: --vaus cannot be used with --console famicom\n");
+        return Err(());
+    }
+    if options.record.is_some() && !may_record(against_recording(options, reset, ppu_warmup, chip, oam_addr_copies, slow_rise)) {
+        return Err(());
+    }
     Ok(HardwareOverrides { revision, palette, ppu_warmup, chip, oam_addr_copies, slow_rise, reset })
 }
 
@@ -428,7 +460,7 @@ pub fn run(options: &Options) -> ExitCode {
     let mut out = Output::new();
     out.want_audio = options.wav.is_some();
     if options.blargg {
-        return run_blargg(&mut nes, &mut out, options);
+        return run_blargg(&mut nes, &mut out, options, overrides.reset.pads);
     }
     run_normal(
         &mut nes,
@@ -721,7 +753,7 @@ pub(crate) fn apply_slow_rise(nes: &mut Nes, slow: Option<bool>) {
 }
 
 /// What the command line says of the console's model and its reset: `--console`, `--reset-wiring` and
-/// `--reset-dot-offset`.
+/// `--reset-dot-offset`. `microphone` is what the movie says, if there is one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResetOverrides {
     /// Whether it reaches the PPU (`Ppu::reset_wired`).
@@ -733,13 +765,13 @@ pub(crate) struct ResetOverrides {
 
 pub(crate) fn parse_reset_overrides(
     console: Option<&str>,
+    microphone: bool,
     wiring: Option<&str>,
     dot: Option<&str>,
 ) -> Result<ResetOverrides, ()> {
     let mut wired = parse_reset_wiring(wiring)?;
-    let mut pads = crate::console::Pads::Plugged;
-    if let Some(name) = console {
-        let model = crate::console::parse(name).ok_or(())?;
+    let mut pads = crate::console::standard_pads();
+    if let Some(model) = crate::console::choose(console, microphone)? {
         pads = model.pads;
         if wired.is_none() {
             wired = Some(model.reset_wired);
@@ -747,6 +779,47 @@ pub(crate) fn parse_reset_overrides(
     }
     let dot_offset = parse_dot_offset("--reset-dot-offset", dot)?;
     Ok(ResetOverrides { wired, dot_offset, pads })
+}
+
+/// Why a recording would not replay as it was, or `None`: a movie has no field for these. It can name a Famicom
+/// by its microphone (`console::choose`), but no other console.
+pub(crate) fn not_in_a_movie(
+    reset: ResetOverrides,
+    ppu_warmup: Option<bool>,
+    chip: Option<nes::Chip>,
+    oam_addr_copies: Option<bool>,
+    slow_rise: Option<bool>,
+) -> Option<&'static str> {
+    if ppu_warmup == Some(false) {
+        Some("--ppu-warmup off")
+    } else if chip.is_some() {
+        Some("--ppu")
+    } else if oam_addr_copies == Some(true) {
+        Some("--oam-addr-copies on")
+    } else if slow_rise == Some(true) {
+        Some("--slow-rise on")
+    } else if reset.dot_offset.is_some() {
+        Some("--reset-dot-offset")
+    } else if reset.pads.wired {
+        if reset.wired == Some(true) { Some("--reset-wiring front-loader and --console famicom") } else { None }
+    } else if reset.pads != crate::console::standard_pads() {
+        Some("a --console other than nes-001 and famicom")
+    } else if reset.wired == Some(false) {
+        Some("--reset-wiring ignored")
+    } else {
+        None
+    }
+}
+
+/// Says why, if something stands against recording.
+pub(crate) fn may_record(against: Option<&'static str>) -> bool {
+    match against {
+        Some(option) => {
+            crate::say(&format!("ratnes: --record cannot be used with {}\n", option));
+            false
+        }
+        None => true,
+    }
 }
 
 fn parse_reset_wiring(name: Option<&str>) -> Result<Option<bool>, ()> {
@@ -843,7 +916,7 @@ fn validate_options(options: &Options) -> bool {
             return false;
         }
     }
-    validate_disk(options) && validate_console(options) && validate_vaus(options) && validate_panel(options)
+    validate_disk(options) && validate_vaus(options) && validate_panel(options)
 }
 
 /// The commands in a movie's frames that this game's console has a use for.
@@ -902,22 +975,6 @@ fn validate_disk(options: &Options) -> bool {
     }
     if options.blargg || options.record.is_some() {
         crate::say("ratnes: --disk cannot be used with --blargg or --record\n");
-        return false;
-    }
-    true
-}
-
-/// The pads' cables stand outside the console's state, so a movie does not say which there are.
-fn validate_console(options: &Options) -> bool {
-    let model = match options.console {
-        Some(ref name) => match crate::console::parse(name) {
-            Some(model) => model,
-            None => return false,
-        },
-        None => return true,
-    };
-    if model.pads == crate::console::Pads::Wired && (options.record.is_some() || options.vaus.is_some()) {
-        crate::say("ratnes: --console famicom cannot be used with --record or --vaus\n");
         return false;
     }
     true
@@ -1252,6 +1309,7 @@ fn new_run_state(
     options: &Options,
     split_specs: Vec<crate::events::SplitSpec>,
     intervals: Vec<crate::events::IntervalSpec>,
+    pads: crate::console::Pads,
 ) -> RunState {
     let timing = nes::clock::timing(nes.region);
     let resampler = if options.wav.is_some() {
@@ -1269,7 +1327,7 @@ fn new_run_state(
         recorded_flat: Vec::new(),
         record_flat: false,
         resampler,
-        fast: crate::vt::Fast::new(pads_of(options)),
+        fast: crate::vt::Fast::new(pads),
         trace_lines: String::new(),
         held_at_fetch: false,
         entry: options.pc,
@@ -1285,17 +1343,6 @@ fn new_run_state(
             Some(ref text) => crate::fds::Changes::parse(text).unwrap_or(crate::fds::Changes::none()),
             None => crate::fds::Changes::none(),
         },
-    }
-}
-
-/// How the pads are wired. The options have been parsed before, so a wrong name does not get here.
-fn pads_of(options: &Options) -> crate::console::Pads {
-    match options.console {
-        Some(ref name) => match crate::console::parse(name) {
-            Some(model) => model.pads,
-            None => crate::console::Pads::Plugged,
-        },
-        None => crate::console::Pads::Plugged,
     }
 }
 
@@ -1378,7 +1425,7 @@ fn run_normal(
     split_specs: Vec<crate::events::SplitSpec>,
     intervals: Vec<crate::events::IntervalSpec>,
 ) -> ExitCode {
-    let mut state = new_run_state(nes, image, options, split_specs, intervals);
+    let mut state = new_run_state(nes, image, options, split_specs, intervals, overrides.reset.pads);
     let movie_len = match loaded_movie {
         Some(m) => Some(m.frames.len() as u64),
         None => None,
@@ -1798,9 +1845,9 @@ fn finish_outputs(
     if let Some(ref path) = options.record {
         let ok = if in_frame || pure_event_movie {
             let flat = collect_recorded_events(state, pure_event_movie, active_input);
-            write_recording(path, image, nes, power_on, palette_override, loaded_movie, &[], &flat)
+            write_recording(path, image, nes, power_on, palette_override, loaded_movie, state.fast.pads.wired, &[], &flat)
         } else {
-            write_recording(path, image, nes, power_on, palette_override, loaded_movie, &state.recorded, &state.recorded_events)
+            write_recording(path, image, nes, power_on, palette_override, loaded_movie, state.fast.pads.wired, &state.recorded, &state.recorded_events)
         };
         if !ok {
             return ExitCode::FAILURE;
@@ -1915,6 +1962,7 @@ fn write_recording(
     power_on: PowerOn,
     palette_override: Option<u8>,
     loaded_movie: Option<&Movie>,
+    microphone: bool,
     frames: &[Frame],
     events: &[CycleEvent],
 ) -> bool {
@@ -1929,6 +1977,7 @@ fn write_recording(
     };
     m.header.expansion = ExpansionDevice::None;
     m.header.fds = crate::fds::has_drive(&nes.cart.rom);
+    m.header.microphone = microphone;
     let mut i = 0;
     while i < frames.len() {
         m.frames.push(frames[i]);
@@ -2107,14 +2156,14 @@ fn run_same_frame(nes: &mut Nes, fast: &mut crate::vt::Fast, now: Shown, out: &m
 /// each cycle: a result or a wish to be reset counts from the cycle in which it is written. A status that
 /// comes and goes again within one frame is not seen. A program that has ended, or that waits for a
 /// reset, leaves it there.
-fn run_blargg(nes: &mut Nes, out: &mut Output, options: &Options) -> ExitCode {
+fn run_blargg(nes: &mut Nes, out: &mut Output, options: &Options, pads: crate::console::Pads) -> ExitCode {
     let cycle_limit = if options.cycles == 0 && options.frames == 0 {
         DEFAULT_BLARGG_CYCLES
     } else {
         options.cycles
     };
     let delay = reset_delay_cycles(nes);
-    let mut fast = crate::vt::Fast::new(pads_of(options));
+    let mut fast = crate::vt::Fast::new(pads);
     let mut entry = options.pc;
     let mut reset_state = ResetState::Idle;
     let mut saw_sig = false;

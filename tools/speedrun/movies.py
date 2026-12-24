@@ -50,9 +50,8 @@ def parse(text):
             raise MovieError("the movie has input for other devices than two standard controllers")
         elif key:
             header.setdefault(key, rest)
-    for key, value in (("fourscore", "1"), ("microphone", "1")):
-        if header.get(key) == value:
-            raise MovieError("the movie uses the %s" % key)
+    if header.get("fourscore") == "1":
+        raise MovieError("the movie uses the fourscore")
     if header.get("region") not in regions.REGIONS:
         raise MovieError("the movie names no region")
     return Movie(header, frames, events)

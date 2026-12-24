@@ -404,7 +404,6 @@ class SpeedrunCannotJudge(Speedrun):
         fraw = ["fraw 0 AA== - -"] * 20
         cases = [
             (dict(extra_headers=["savestate abc"]), frames, "savestate start"),
-            (dict(extra_headers=["microphone 1"]), frames, "microphone"),
             (dict(extra_headers=["fourscore 1"]), fraw, "fourscore"),
             (dict(port0="zapper"), fraw, "port0"),
             (dict(port2="other:3"), frames, "expansion device"),

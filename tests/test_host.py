@@ -1005,7 +1005,6 @@ class HostTests(unittest.TestCase):
 
         cases = [
             ("fourscore.rnm", rnm(extra_hdrs=["fourscore 1"], body=["f . ........ ........"]), 9, "fourscore"),
-            ("mic.rnm", rnm(extra_hdrs=["microphone 1"]), 9, "microphone"),
             ("fds.rnm", rnm(extra_hdrs=["fds 1"]), 9, "fds"),
             ("savestate.rnm", rnm(extra_hdrs=["savestate abcdef"]), 9, "savestate"),
             ("zapper.rnm", rnm(p1="zapper", body=["f . ........ -"]), 7, "zapper"),

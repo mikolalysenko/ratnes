@@ -20,7 +20,7 @@ where ratnes currently stands. The ratcheted expectation files under
 | `tests/expected/holy_mapperel.txt` (`holy-mapperel` v0.02) | 40 | 40 | 0 | 0 | 0 |
 | `tests/expected/famicom_tests.txt` (`Famicom-Tests/saxtest`) | 1 | 1 | 0 | 0 | 0 |
 | `tests/expected/demos.txt` (`full_nes_palette`) | 1 | 1 | 0 | 0 | 0 |
-| `tests/expected/suites.txt` (programs of many authors, see [below](#test-programs-of-many-authors)) | 100 | 80 | 0 | 0 | 20 |
+| `tests/expected/suites.txt` (programs of many authors, see [below](#test-programs-of-many-authors)) | 101 | 81 | 0 | 0 | 20 |
 | `tests/expected/suites_audio.txt` (their tests of sound) | 24 | 15 | 0 | 0 | 9 |
 | `tests/expected/suites_dma.txt` (their tests of the DMC's transfers) | 7 | 6 | 0 | 0 | 1 |
 
@@ -288,6 +288,7 @@ asks for it. A program without such a rule stands there with the reason.
 | `nes-audio-tests/` | Brad Smith's sound tests: the console's mixer, VRC6, VRC7, MMC5, Namco 163, Sunsoft 5B | "may be freely redistributed and modified for any purpose" (`readme.md`) |
 | `little-things-nes/` | Damian Yerrick's programs, release v20.10. Tests: `a53bigchrram`, `bntest`, `fme7acktest`, `fme7ramtest`, `mmc3bigchrram`, `tellinglys`, `test28`, `test78`; the rest are demos | zlib, GNU all-permissive or CC0, by each program's readme |
 | `nestests/` | Test of the MMC5's multiplier | MIT |
+| `allpads/` | Damian Yerrick's test of controllers, which tells an NES-001, an NES-101 and a Famicom apart by the open lines of `$4016` | zlib |
 | `MesenTests/` | Copies, kept in MesenCE's recordings, of tests from forums.nesdev.org: `test_apu_2`, `dma_sync_test`, `31_test`, the submapper tests, `vrctest`, `vrc6test` | `serom` is CC0; the others have none, their authors posted them for people to run |
 | `INC2007Alignment/` | 100thCoin's test of the extra writes of `INC $2007` | None; its readme is for people who run it on their consoles |
 | `2nd2006/` | fred's test of the second write to `$2006`, `2nd2006_next_level` | None; put up for people to run |
@@ -376,7 +377,7 @@ their current upstream HEADs (`christopherpow/nes-test-roms` `95d8f621ae55`,
 | `100thCoin/NES-RMW2007` | None specified | `eb4e76d689470ad472f94ea79885e16bd0e6d7f4` | 41 KB | No | Source only (no prebuilt `.nes`) | Not added (no license / source only) |
 | `teaguecl/nes_tengen_rambo1_research` | MIT | `19f06123a05d8d8e183a13dec31d9b6ef19f3554` | 12.8 MB (six ROMs fetched) | No | Yes: results in PRG RAM and on screen | **Added** (mapper 64, `tests/test_board_rambo.py`) |
 | `pinobatch/little-things-nes` | zlib, all-permissive or CC0, by program | release `v20.10` | 266 KB | Partial concepts | Yes for eight programs | **Added** |
-| `pinobatch/allpads-nes` | Zlib | `e70cc84369b326300e4dc11077597565dd715e6a` | 85 KB | No | No (interactive controller display) | Not added |
+| `pinobatch/allpads-nes` | Zlib | release v0.09 | 32 KB | No | Its name for the console | Added, see [above](#test-programs-of-many-authors) |
 | `pinobatch/zap-ruder` | NOASSERTION | release `ruder.nes` | 113 KB | No | No (Zapper peripheral required) | Not added |
 | `calcwatch/nestests` | MIT | release `v0.1.2` | 45 KB | No | Yes (`mmc5_multiplier_check`); `keyboard_check` needs the Family BASIC keyboard | **Added** |
 | `nesdev-org/MesenTests` | None specified | `30d3fef97a1014b0f6b5c7e760e33d4481bb68a1` | 46.6 MB (sparse) | Partly | Its own verdicts are Mesen's pictures; the ROMs in it have their authors' rules | **Added** where the author's post is known |

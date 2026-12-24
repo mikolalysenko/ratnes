@@ -80,7 +80,7 @@ hex-byte    = 2HEXDIG                      ; lowercase or uppercase on read; low
 | `guid` | non-empty UTF-8 text | Movie GUID (from FM2) |
 | `rerecord-count` | decimal `u64` | Number of rerecords |
 | `fourscore` | `0` or `1` | NES Four Score adapter attached |
-| `microphone` | `0` or `1` | Famicom controller 2 microphone enabled |
+| `microphone` | `0` or `1` | The second controller is a Famicom's: it has a microphone, and `T` in its field stands for somebody who blows into it, as in FCEUX |
 | `fds` | `0` or `1` | Famicom Disk System movie |
 | `new-ppu` | `0` or `1` | FCEUX `NewPPU` flag |
 | `savestate` | UTF-8 text | Embedded savestate payload (preserved from FM2) |
@@ -240,13 +240,16 @@ ROM header, in this order:
 3. **Without `--region` or a movie:** the parsed ROM header's region is used
    (defaulting to `ntsc` for untagged/dirty iNES 1.0 and multi-region NES 2.0).
 
+A movie with `microphone 1` runs on a Famicom (`--console famicom`, see [nondeterminism.md](nondeterminism.md)): nothing
+else has a microphone. `--record` with `--console famicom` writes it. It refuses the other consoles and every option
+that a movie has no field for.
+
 `--record` always writes the region the console actually ran in. `ratnes info`
 continues to report what the ROM header says, and `ratnes movie info` continues
 to report the movie's own `region` header.
 
 **Refused (non-zero exit before frame 0):**
 - `fourscore 1` (four-player adapter).
-- `microphone 1` (Famicom controller 2 microphone).
 - `fds 1` / `FDS 1` (Famicom Disk System), unless the game is a disk ([docs/disk-system.md](disk-system.md)).
 - `savestate` header (movie starting from a savestate rather than power-on).
 - Non-standard devices on `port0` or `port1` (`zapper`, `powerpad`, `arkanoid`,

@@ -87,6 +87,13 @@ class FramesWithSound(unittest.TestCase):
             with self.subTest(region):
                 self.both("--region", region, "--frames", "25")
 
+    def test_other_pads_do_not_change_the_sound(self):
+        # These consoles' pads are wired in another way, and their frames go cycle by cycle.
+        standard = self.both("--frames", "25")
+        for console in ("famicom", "nes-101"):
+            with self.subTest(console):
+                self.assertEqual(self.both("--console", console, "--frames", "25"), standard)
+
     def test_with_the_reset_button(self):
         lines = ["version 3", "port0 1", "port1 0", "port2 0"]
         lines += ["|%d|........|||" % (i in (7, 8, 16)) for i in range(25)]

@@ -22,7 +22,8 @@ ratnes pipe ROM [--movie FILE] [--force] [--record FILE.rnm] [--reset-wiring fro
   the default is the front loader. A `.rnm` movie cannot express it, so `--record` refuses it.
 - `--console NAME` names the console instead: its reset wiring, unless `--reset-wiring` says otherwise, and how its
   pads are clocked (`Wires::gated` in [docs/nondeterminism.md](nondeterminism.md)). With `famicom` the second pad has
-  no Select and no Start. `--record` refuses every name but `nes-001`.
+  no Select, and its Start stands for noise at its microphone. `--record` refuses `nes-101` and `av-famicom`, which a movie
+  cannot name.
 
 Frame steps call `Nes::run_frame`, and cycle/subframe steps call `Nes::cycle`. The pipe adds no
 machine behaviour of its own.

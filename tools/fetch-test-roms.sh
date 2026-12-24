@@ -211,6 +211,8 @@ fetch rambo1 https://github.com/teaguecl/nes_tengen_rambo1_research 19f06123a05d
 fetch_file full_nes_palette full_nes_palette.nes \
     http://web.archive.org/web/20230826074735id_/http://www.slack.net/~ant/nes-hacks/full_nes_palette.nes \
     715494583c17c3884923e47032374da12f0a8aac3b5e68dc59a29fd02f005033
+fetch_file allpads allpads.nes https://github.com/pinobatch/allpads-nes/releases/download/v0.09/allpads.nes \
+    9ce022805eb472e4ad9a9a7b101a685a86267c6448cc47176b14ee95d0c4afb9
 fetch nes-audio-tests https://github.com/bbbradsmith/nes-audio-tests 99ef107f3f3ffe19f72937507ca0820a4f5c34cd \
     '/build/*.nes' '/*.s' /readme.md
 fetch_zip little-things-nes \

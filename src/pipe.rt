@@ -185,11 +185,7 @@ fn init_session(options: &Options) -> Option<Session> {
         Ok(p) => p,
         Err(()) => return None,
     };
-    let (ppu_warmup, slow_bits, reset) = match console_options(options) {
-        Ok(c) => c,
-        Err(()) => return None,
-    };
-    let chip = match chip_option(options) {
+    let Changes { ppu_warmup, chip, slow_bits, reset } = match console_options(options, loaded_movie.as_ref()) {
         Ok(c) => c,
         Err(()) => return None,
     };
@@ -266,26 +262,6 @@ fn power_on_option(options: &Options, movie: &Option<Movie>) -> Result<PowerOn, 
     Ok(crate::run::apply_phase_overrides(power_on, phase))
 }
 
-fn warmup_option(options: &Options) -> Result<Option<bool>, ()> {
-    let ppu_warmup = crate::run::parse_ppu_warmup(options.ppu_warmup.as_deref())?;
-    if options.record.is_some() && ppu_warmup == Some(false) {
-        // A movie has no field for it, so the recording would not replay.
-        crate::say("ratnes: --record cannot be used with --ppu-warmup off\n");
-        return Err(());
-    }
-    Ok(ppu_warmup)
-}
-
-fn chip_option(options: &Options) -> Result<Option<nes::Chip>, ()> {
-    let chip = crate::run::parse_ppu_chip(options.ppu.as_deref())?;
-    if options.record.is_some() && chip.is_some() {
-        // A movie has no field for it, so the recording would not replay.
-        crate::say("ratnes: --record cannot be used with --ppu\n");
-        return Err(());
-    }
-    Ok(chip)
-}
-
 /// What a write to the PPU does while the CPU's byte is still on its way: `--oam-addr-copies` and
 /// `--slow-rise`.
 #[derive(Clone, Copy)]
@@ -299,48 +275,27 @@ fn apply_slow_bits(nes: &mut Nes, bits: SlowBits) {
     crate::run::apply_slow_rise(nes, bits.rise);
 }
 
-fn slow_bits_option(options: &Options) -> Result<SlowBits, ()> {
+/// What the options change in the console, and whether a recording can hold it.
+fn console_options(options: &Options, movie: Option<&Movie>) -> Result<Changes, ()> {
+    let ppu_warmup = crate::run::parse_ppu_warmup(options.ppu_warmup.as_deref())?;
+    let chip = crate::run::parse_ppu_chip(options.ppu.as_deref())?;
     let copies = crate::run::parse_oam_addr_copies(options.oam_addr_copies.as_deref())?;
     let rise = crate::run::parse_slow_rise(options.slow_rise.as_deref())?;
-    // A movie has no field for either, so the recording would not replay.
-    if options.record.is_some() && copies == Some(true) {
-        crate::say("ratnes: --record cannot be used with --oam-addr-copies on\n");
-        return Err(());
-    }
-    if options.record.is_some() && rise == Some(true) {
-        crate::say("ratnes: --record cannot be used with --slow-rise on\n");
-        return Err(());
-    }
-    Ok(SlowBits { copies, rise })
-}
-
-/// Whether the PPU warms up, what a write to it does before the CPU's byte is there, and what a
-/// reset does to it.
-fn console_options(options: &Options) -> Result<(Option<bool>, SlowBits, crate::run::ResetOverrides), ()> {
-    let ppu_warmup = warmup_option(options)?;
-    let bits = slow_bits_option(options)?;
-    let reset = reset_options(options)?;
-    Ok((ppu_warmup, bits, reset))
-}
-
-fn reset_options(options: &Options) -> Result<crate::run::ResetOverrides, ()> {
     let reset = crate::run::parse_reset_overrides(
-        options.console.as_deref(), options.reset_wiring.as_deref(), options.reset_dot_offset.as_deref())?;
-    if options.record.is_some() && reset.pads == crate::console::Pads::Wired {
-        // A movie has no field for the console's model either.
-        crate::say("ratnes: --record cannot be used with --console famicom\n");
+        options.console.as_deref(), crate::run::has_microphone(movie), options.reset_wiring.as_deref(),
+        options.reset_dot_offset.as_deref())?;
+    let against = crate::run::not_in_a_movie(reset, ppu_warmup, chip, copies, rise);
+    if options.record.is_some() && !crate::run::may_record(against) {
         return Err(());
     }
-    if options.record.is_some() && reset.wired == Some(false) {
-        // Nor for this.
-        crate::say("ratnes: --record cannot be used with --reset-wiring ignored or a --console that has it\n");
-        return Err(());
-    }
-    if options.record.is_some() && reset.dot_offset.is_some() {
-        crate::say("ratnes: --record cannot be used with --reset-dot-offset\n");
-        return Err(());
-    }
-    Ok(reset)
+    Ok(Changes { ppu_warmup, chip, slow_bits: SlowBits { copies, rise }, reset })
+}
+
+struct Changes {
+    ppu_warmup: Option<bool>,
+    chip: Option<nes::Chip>,
+    slow_bits: SlowBits,
+    reset: crate::run::ResetOverrides,
 }
 
 fn load_optional_movie(options: &Options, image: &[u8], rom: &Rom) -> Result<Option<Movie>, ()> {
@@ -1058,6 +1013,7 @@ fn flush_recording(s: &mut Session) -> bool {
     m.header.rom_md5 = Some(crate::run::prg_chr_md5(&s.nes.cart.rom.prg, &s.nes.cart.rom.chr));
     m.header.ports = [PortDevice::Gamepad, PortDevice::Gamepad];
     m.header.expansion = ExpansionDevice::None;
+    m.header.microphone = s.reset.pads.wired;
     let mut i = 0;
     while i < s.recorded.len() {
         m.frames.push(s.recorded[i]);

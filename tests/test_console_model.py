@@ -1,10 +1,12 @@
-"""What `--console` changes: the pads of the first Famicoms, and what the reset button reaches.
+"""What `--console` changes: the pads of the first Famicoms, the open lines of the ports, and what the reset
+button reaches.
 
 "On the RF Famicom, additional hardware outside the 2A03 only passes joypad 1 /OE and joypad 2 /OE through
 during one half of the clock cycle, meaning the joypad sees a clock on every single CPU read cycle rather
 than just every contiguous set." https://www.nesdev.org/wiki/DMA#Register_conflicts
 The same measured by its author: https://forums.nesdev.org/viewtopic.php?p=275468#p275468
 """
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -14,6 +16,7 @@ from harness import RATNES, ines, ratnes
 
 # A pad sends its buttons in this order.
 SELECT, START, RIGHT = 0x04, 0x08, 0x80
+MODELS = ("nes-001", "nes-101", "av-famicom", "famicom")
 
 
 def piped(path, commands, *options):
@@ -35,6 +38,34 @@ def reads_rom(nops, more):
     prg[:len(code) + 3] = code + bytes([0x4C, end & 0xFF, end >> 8])
     prg[0x3FFA:0x4000] = b"\x00\xC0" * 3
     return ines(prg)
+
+
+def looping(code):
+    """A ROM that runs `code` and stops, or goes round if it has a jump of its own."""
+    prg = bytearray(b"\xEA" * 16384)
+    end = 0xC000 + len(code)
+    prg[:len(code) + 3] = code + bytes([0x4C, end & 0xFF, end >> 8])
+    prg[0x3FFA:0x4000] = b"\x00\xC0" * 3
+    return ines(prg)
+
+
+def open_lines_rom(byte):
+    """Reads $4016 and $4017 into $00 and $01 with `byte` on the bus. LDA $3F17,X passes $3F16 on its way, which gives
+    what was last written to the PPU, and LDA $3F18,X passes $3F17, the video memory's byte that waits in the PPU."""
+    code = b"\x78\xA2\xFF\xA9" + bytes([byte]) + b"\x8D\x02\x20\xBD\x17\x3F\x85\x00"
+    to_2000 = b"\xA9\x20\x8D\x06\x20\xA9\x00\x8D\x06\x20"
+    code += to_2000 + b"\xA9" + bytes([byte]) + b"\x8D\x07\x20" + to_2000 + b"\xAD\x07\x20"
+    return looping(code + b"\xBD\x18\x3F\x85\x01")
+
+
+def listening_rom():
+    """Puts what $4016 gives into $0300-$03FF, once in about 29,780 cycles, and the second pad's buttons into $10."""
+    code = bytearray(b"\x78\xA2\x00\x9A")
+    loop = 0xC000 + len(code)
+    code += b"\xAD\x16\x40\x9D\x00\x03\xE8"
+    code += b"\xA9\x01\x8D\x16\x40\xA9\x00\x8D\x16\x40\xA0\x08\xAD\x17\x40\x4A\x26\x10\x88\xD0\xF7"
+    code += b"\xA0\x17\xA9\x00\x38\xE9\x01\xD0\xFC\x88\xD0\xF9"  # 23 times 256 * 5 + 4 cycles
+    return looping(code + bytes([0x4C, loop & 0xFF, loop >> 8]))
 
 
 class ConsoleModelTests(unittest.TestCase):
@@ -98,6 +129,66 @@ class ConsoleModelTests(unittest.TestCase):
             bits = [line.split(b"=")[1] for line in done.stdout.split() if b"=" in line]
             self.assertEqual(b"".join(bits), piped_bits, console)
 
+    def test_open_lines_keep_what_the_bus_had(self):
+        # https://www.nesdev.org/wiki/Controller_reading#Unconnected_data_lines_and_open_bus has the table, and
+        # https://forums.nesdev.org/viewtopic.php?p=143756#p143756 the values read from both NES models.
+        want = {"nes-001": 0, "nes-101": 0x04, "av-famicom": 0x18, "famicom": 0x18}
+        for byte in (0x00, 0x3F, 0xFF, 0x54):
+            path = self.rom(open_lines_rom(byte))
+            for console in MODELS:
+                peek = self.pipe(path, ["step_cycles 200 00 00", "peek 0000 2"], "--console", console, "--ppu-warmup", "off")[0]
+                first, second = bytes.fromhex(peek.split()[-1].decode())
+                self.assertEqual(first & 0xFE, byte & (0xE0 | want[console]), (console, byte))
+                self.assertEqual(second & 0xFE, byte & 0xE0, (console, byte))
+
+    def heard(self, done):
+        self.assertEqual(done.returncode, 0, done.stderr)
+        cells = dict(cell.split(b"=") for cell in done.stdout.split() if b"=" in cell)
+        levels = [int(cells[b"%04X" % (0x0300 + n)], 16) >> 2 & 1 for n in range(60)]
+        return levels, int(cells[b"0010"], 16)
+
+    def test_the_microphone(self):
+        """The second pad's Start stands for somebody who blows into it. On its line there is a noise then, and the
+        button itself isn't there."""
+        path = self.rom(listening_rom())
+        with open(path, "rb") as rom:
+            header = ["rnm 1", "rom-sha256 " + hashlib.sha256(rom.read()).hexdigest(), "region ntsc", "power-on.ram fill:00",
+                      "power-on.alignment 0", "port0 gamepad", "port1 gamepad", "port2 none"]
+        movie, again = (os.path.join(self.dir.name, name) for name in ("a.rnm", "b.rnm"))
+        peek = ("--peek", ",".join("%04X" % n for n in [0x10, *range(0x300, 0x33C)]))
+        for blows, buttons in ((False, "R......."), (True, "R...T...")):
+            with open(movie, "w", encoding="ascii") as out:
+                out.write("\n".join([*header, "microphone 1"] + ["f . ........ " + buttons] * 70) + "\n")
+            levels, pad = self.heard(ratnes("run", path, "--movie", movie, "--record", again, *peek))
+            self.assertEqual(pad, 0x01, "the bits come out in the order in which the pad sends them: only Right")
+            changes = sum(a != b for a, b in zip(levels[2:], levels[3:]))
+            self.assertTrue(changes > 20 if blows else levels == [0] * 60, levels)
+            # A recording says that it was a Famicom, by its microphone.
+            with open(again, encoding="ascii") as text:
+                self.assertIn("microphone 1\n", text.read())
+            self.assertEqual(self.heard(ratnes("run", path, "--movie", again, *peek)), (levels, pad))
+            self.assertEqual(self.heard(ratnes("run", path, "--movie", movie, "--console", "famicom", *peek)), (levels, pad))
+        bad = ratnes("run", path, "--movie", movie, "--console", "av-famicom")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn(b"the movie uses the microphone, which only --console famicom has", bad.stderr)
+
+    def test_what_a_movie_cannot_say_is_not_recorded(self):
+        path = self.rom(reads_rom(0, 0))
+        record = ("--record", os.path.join(self.dir.name, "x.rnm"))
+        both = (("--ppu-warmup", "off"), ("--ppu", "2c02e"), ("--oam-addr-copies", "on"), ("--slow-rise", "on"),
+                ("--reset-wiring", "ignored"), ("--reset-dot-offset", "1"), ("--console", "nes-101"), ("--console", "av-famicom"),
+                ("--console", "famicom", "--reset-wiring", "front-loader"))
+        cases = [(("run", path, "--frames", "1"), options) for options in (*both, ("--reset-hold", "9"), ("--board-revision", "alt"))]
+        cases += [(("pipe", path), options) for options in both]
+        for command, options in cases:
+            done = ratnes(*command, *options, *record)
+            self.assertNotEqual(done.returncode, 0, (command[0], options))
+            self.assertIn(b"--record cannot be used with ", done.stderr, (command[0], options))
+        for command in (("run", path, "--frames", "1"), ("pipe", path)):
+            for options in (("--ppu-warmup", "on"), ("--reset-wiring", "front-loader"), ("--console", "nes-001"), ("--console", "famicom")):
+                done = subprocess.run([RATNES, *command, *options, *record], input=b"quit\n", capture_output=True, timeout=60)
+                self.assertEqual(done.returncode, 0, (command[0], options, done.stderr))
+
     def test_what_the_reset_reaches(self):
         # https://www.nesdev.org/wiki/PPU_power_up_state
         path = self.rom(reads_rom(0, 0))
@@ -113,9 +204,8 @@ class ConsoleModelTests(unittest.TestCase):
         path = self.rom(reads_rom(0, 0))
         for command, message in ((("run", path, "--frames", "1", "--console", "pc-10"), b"unknown --console"),
                                  (("pipe", path, "--console", "pc-10"), b"unknown --console"),
-                                 (("run", path, "--frames", "1", "--console", "famicom", "--vaus", "1:5"), b"--console famicom cannot"),
-                                 (("pipe", path, "--console", "famicom", "--record", os.path.join(self.dir.name, "x.rnm")),
-                                  b"cannot be used with --console famicom")):
+                                 (("run", path, "--frames", "1", "--console", "famicom", "--vaus", "1:5"),
+                                  b"--vaus cannot be used with --console famicom")):
             done = ratnes(*command)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn(message, done.stderr)

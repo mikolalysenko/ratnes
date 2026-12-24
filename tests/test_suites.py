@@ -191,6 +191,16 @@ def check_bntest(rom):
     return says(200, "0123456789ABCDEF", "01010101" if vertical else "00220022", tall=True)(rom)
 
 
+def check_allpads(rom):
+    """It names the console by the bits of $4016 that follow the bus, which it keeps as the difference of $15 and $16
+    (`open_bus_to_name` in its main.s). To it an AV Famicom is a Famicom."""
+    problems = []
+    for console, name in (("nes-001", 0xE0), ("nes-101", 0xE4), ("av-famicom", 0xF8), ("famicom", 0xF8)):
+        memory = show(rom, 100, ("--console", console), peek=(0x15, 0x16)).memory
+        problems += differences({console: memory[0x15] ^ memory[0x16]}, {console: name})
+    return problems
+
+
 def check_test28(rom):
     """Its automatic tests end with a request to press Reset; only then can it say that all passed."""
     shown = show(rom, 1_900, presses=[(200, "T")], resets=[1_700])
@@ -637,6 +647,7 @@ CHECKS = {
     "nestests/mmc5_multiplier_check.nes": says(3_000, "Test PASSED."),
     LITTLE + "a53bigchrram/a53bigchrram.nes": keeps(100, z16=3, z17=0),
     LITTLE + "bntest/bntest-aorom.nes": says(200, "0123456701234567", "00004444", tall=True),
+    "allpads/allpads.nes": check_allpads,
     LITTLE + "bntest/bntest-h.nes": check_bntest,
     LITTLE + "bntest/bntest-v.nes": check_bntest,
     LITTLE + "fme7acktest/fme7acktest.nes": says(
@@ -711,7 +722,7 @@ class Forms(unittest.TestCase):
         for name in ("suites.txt", "suites_audio.txt", "suites_dma.txt"):
             judged, unjudged = load_expected(os.path.join(ROOT, "tests", "expected", name))
             listed |= set(judged) | set(unjudged)
-        for top in ("2nd2006", "Famicom-Tests", "INC2007Alignment", "MesenTests", "nes-audio-tests", "nesdev-forum", "nestests"):
+        for top in ("2nd2006", "allpads", "Famicom-Tests", "INC2007Alignment", "MesenTests", "nes-audio-tests", "nesdev-forum", "nestests"):
             for folder, _, files in os.walk(os.path.join(ROMS, top)):
                 for name in files:
                     rel = os.path.relpath(os.path.join(folder, name), ROMS).replace(os.sep, "/")
