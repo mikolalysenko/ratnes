@@ -1,11 +1,11 @@
 /*
  * ckrun: replays a file of controller inputs on the machine of clocked.c.
  *
- *   ckrun ROM PADS [--dot-offset N] [--get-first 0|1] [--trace OUT] [--compare TRACE] [--save FRAME FILE] [--show N]
+ *   ckrun ROM PADS [--dot-offset N] [--get-first 0|1] [--trace OUT] [--compare TRACE] [--save FRAME FILE] [--show N] [--ram-code]
  *
  * PADS has one line a frame, "p1 p2" in hex, A in bit 0 to Right in bit 7. A trace has 2,048 bytes of
  * RAM a frame, as `ratnes` has them at the start of each vertical blank (tools/compare/run.py).
- * With --compare it ends with status 1 at the first frame that differs, and says where.
+ * With --ram-code the program may run code in RAM. With --compare it ends with status 1 at the first frame that differs, and says where.
  */
 #include "clocked.h"
 
@@ -20,6 +20,7 @@ int main(int argc, char **argv) {
     const char *trace = 0, *compare = 0, *save = 0;
     long save_at = -1, show = 12;
     CkPhase phase = {0, 0};
+    CkRun run = {0};
     if (argc < 3) { fprintf(stderr, "usage: ckrun ROM PADS [options]; see ckrun.c\n"); return 2; }
     for (int i = 3; i < argc; i++) {
         int more = argc - i - 1;
@@ -28,6 +29,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--trace") && more) trace = argv[++i];
         else if (!strcmp(argv[i], "--compare") && more) compare = argv[++i];
         else if (!strcmp(argv[i], "--show") && more) show = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--ram-code")) run.allow_ram_code = 1;
         else if (!strcmp(argv[i], "--save") && more > 1) { save_at = atol(argv[++i]); save = argv[++i]; }
         else { fprintf(stderr, "bad option %s\n", argv[i]); return 2; }
     }
@@ -35,8 +37,7 @@ int main(int argc, char **argv) {
     if (ck_load(argv[1], &rom, err, sizeof err)) { fprintf(stderr, "%s\n", err); return 2; }
     FILE *pads = fopen(argv[2], "r"), *out = trace ? fopen(trace, "wb") : 0, *ref = compare ? fopen(compare, "rb") : 0;
     if (!pads || (trace && !out) || (compare && !ref)) { fprintf(stderr, "cannot open a file\n"); return 2; }
-    CkRun run = {0};
-    CkState s;
+    static CkState s;
     unsigned p1, p2;
     long frame = 0, same = 0;
     int bad = 0;

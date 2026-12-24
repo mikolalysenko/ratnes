@@ -4,6 +4,10 @@ The program is of the kind that the tool is for. A loop that waits for the next 
 number, so every cycle that a frame takes shows in RAM. NMI stays on while the handler works, and some
 handlers are longer than a frame. Sprite DMA, the sample channel at every rate, reads of both
 controllers while a sample plays, and switches of the picture come at changing moments.
+
+A second program is for AxROM with character RAM: it draws tiles and names of its own, blanks the top of
+the picture, waits for sprite 0 and then moves the picture, runs a routine in RAM that switches banks
+and the nametable, and reads video memory back.
 """
 import os
 import random
@@ -94,6 +98,59 @@ def game(seed):
     return harness.ines(banks + bytes(last), mapper=2)
 
 
+def split_game(seed):
+    """Four banks of 32 KiB that agree in the upper half. $10 is the scroll x, $11 the scroll y, $12/$13 the
+    place of sprite 0, $14 how long the top stays dark, $20 counts hits, $21 frames without one."""
+    rnd = random.Random(seed)
+    lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
+    tiles = bytes(8) + bytes(8) + bytes(rnd.choice([0, 0, 0x10, 0x81, 0xFF]) for _ in range(48 + 64))
+    stub = h("99 00 FF 60")  # STA $FF00,Y; RTS
+    copy = lambda src, page: [h("A2 00"), ("c%d" % page,), bytes([0xBD, src & 0xFF, src >> 8, 0x8D, 0x07, 0x20, 0xE8]), (0xD0, "c%d" % page)]
+    reset = asm(0xC000, [
+        h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20"),
+        ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
+        h("A2 03"), ("st",), h("BD 00 C8 95 40 CA"), (0x10, "st"),  # the routine goes to $0040
+        lda_sta(0, 0x2006), lda_sta(0, 0x2006)] + copy(0xC900, 1) + [
+        # both nametables, 1 KiB each, the board's bit first
+        h("A9 10 A0 10 20 40 00"), lda_sta(0x20, 0x2006), lda_sta(0, 0x2006)] + copy(0xCA00, 2) + copy(0xCB00, 3) + copy(0xCC00, 4) + copy(0xCD00, 5) + [
+        h("A9 00 A0 00 20 40 00"), lda_sta(0x20, 0x2006), lda_sta(0, 0x2006)] + copy(0xCD00, 6) + copy(0xCC00, 7) + copy(0xCB00, 8) + copy(0xCA00, 9) + [
+        h("A2 00 A9 F8"), ("oam",), h("9D 00 02 E8"), (0xD0, "oam"),
+        bytes([0xA9, 0x20 + rnd.randrange(16), 0x85, 0x12, 0xA9, rnd.randrange(256), 0x85, 0x13, 0xA9, 4, 0x85, 0x14]),
+        bytes([0xA9, rnd.randrange(4), 0x8D, 0x01, 0x02, 0xA9, rnd.choice([0, 0x40, 0x80, 0xC0]), 0x8D, 0x02, 0x02]),
+        lda_sta(0x40, 0x4017), h("2C 02 20"), lda_sta(0x90, 0x2000),
+        ("idle",), h("A5 1A 65 34 85 34"), (0x4C, "idle")])
+    ctrl = 0x80 | rnd.choice([0, 0, 0x08, 0x10, 0x20])
+    if ctrl & 0x10:
+        tiles = tiles + bytes(256 - len(tiles))
+    nmi = asm(0xD000, [
+        h("48 8A 48 98 48 E6 1A"), lda_sta(0, 0x2001),
+        # video memory read back into $30: an address that moves with $34
+        h("AD 02 20 A9 00 8D 06 20 A5 34 29 7F 8D 06 20 AD 07 20 AD 07 20 85 30"),
+        h("A5 12 8D 00 02 A5 13 8D 03 02"), lda_sta(0, 0x2003), lda_sta(2, 0x4014),
+        h("A2 01 8E 16 40 CA 8E 16 40 A0 08"),
+        ("pad",), h("AD 16 40 4A 26 04 AD 17 40 4A 26 05 88"), (0xD0, "pad"),
+        # pad 1 moves the picture, pad 2 the sprite
+        h("A5 04 18 65 10 85 10 A5 04 4A 4A 4A 65 11 85 11 A5 05 18 65 13 85 13 A5 05 29 03 18 69 20 85 12"),
+        # the top stays dark for $14 times some lines
+        h("A6 14"), ("o",), h("A0 60"), ("i",), h("88"), (0xD0, "i"), h("CA"), (0xD0, "o"),
+        h("AD 02 20 A5 10 8D 05 20 A5 11 8D 05 20"), lda_sta(ctrl, 0x2000), h("A5 11 29 1F 09 20 8D 06 20 A5 10 8D 06 20"), lda_sta(0x1E, 0x2001),
+        h("A2 00 A0 06"), ("hit",), h("2C 02 20"), (0x70, "yes"), h("CA"), (0xD0, "hit"), h("88"), (0xD0, "hit"), h("E6 21"), (0x4C, "on"),
+        ("yes",), h("E6 20 A5 34 69 05 85 34"),
+        ("on",), h("A5 34 29 13 A8 20 40 00 20 00 80"),  # a bank and a nametable by $34, by the routine in RAM
+        h("A5 34 8D 06 20 8D 06 20 AD F3 7F 45 31 85 31"),
+        h("68 A8 68 AA 68 40")])
+    bank = lambda n: bytes([0xA5, 0x34, 0x69, 17 * n + 1, 0x9D, 0x00, 0x03, 0xE6, 0x60 + n, 0x60]).ljust(0x4000, bytes([n]))
+    top = bytearray(rnd.randrange(256) for _ in range(0x4000))
+    names = bytes(rnd.choice([0, 0, 1, 2, 3, 4, 5, 6, 7]) for _ in range(0x400))
+    table = bytes(k & 0x13 for k in range(0x20))
+    for at, code in ((0xC000, reset), (0xC800, stub), (0xC900, tiles.ljust(256, bytes(1))), (0xCA00, names), (0xD000, nmi), (0xFF00, table), (0xFFFA, h("00 D0 00 C0 00 C0"))):
+        top[at - 0xC000:at - 0xC000 + len(code)] = code
+    image = bytearray(harness.ines(b"".join(bank(n) + bytes(top) for n in range(4)), mapper=7))
+    image[7] |= 8   # NES 2.0: 8 KiB of character RAM and nothing at $6000
+    image[11] = 7
+    return bytes(image)
+
+
 def inputs(seed):
     """Buttons held for some frames; seldom Start, which makes long handlers."""
     rnd, out, now = random.Random(seed), [], [0, 0]
@@ -129,21 +186,21 @@ class ClockedTests(unittest.TestCase):
         self.assertEqual(len(lines), len(pads), res.stdout[-300:])
         return b"".join(bytes.fromhex(l.split()[3]) for l in lines)
 
-    def compare(self, seed, dot, get):
+    def compare(self, seed, dot, get, make=game, more=()):
         rom, pads, trace = self.path("g.nes"), self.path("g.pads"), self.path("g.ram")
         with open(rom, "wb") as f:
-            f.write(game(seed))
+            f.write(make(seed))
         given = inputs(seed)
         with open(pads, "w") as f:
             f.write("".join("%02X %02X\n" % p for p in given))
         want = self.theirs(rom, given, dot, get)
         with open(trace, "wb") as f:
             f.write(want)
-        res = subprocess.run([self.tool, rom, pads, "--dot-offset", str(dot), "--get-first", str(get), "--compare", trace], capture_output=True, text=True, timeout=120)
+        res = subprocess.run([self.tool, rom, pads, "--dot-offset", str(dot), "--get-first", str(get), "--compare", trace, *more], capture_output=True, text=True, timeout=120)
         self.assertEqual(res.returncode, 0, "seed %d, dot offset %d, get first %d: %s" % (seed, dot, get, res.stdout + res.stderr))
         self.assertIn("%d frames equal" % FRAMES, res.stdout)
-        end = want[-2048:]
-        return end[0x50], sum(end[0x60:0x63])
+        self.last = want[-2048:]
+        return self.last[0x50], sum(self.last[0x60:0x64])
 
     def test_equal_to_ratnes_in_every_frame(self):
         nested = switched = 0
@@ -151,6 +208,15 @@ class ClockedTests(unittest.TestCase):
             a, b = self.compare(seed, seed % 3, seed // 3 % 2)
             nested, switched = nested + a, switched + b
         self.assertGreater(nested, 0)      # the games did what they are here for
+        self.assertGreater(switched, 0)
+
+    def test_axrom_with_sprite_0_and_code_in_ram(self):
+        hits = misses = switched = 0
+        for seed in range(12):
+            switched += self.compare(seed, seed % 3, seed // 3 % 2, split_game, ["--ram-code"])[1]
+            hits, misses = hits + self.last[0x20], misses + self.last[0x21]
+        self.assertGreater(hits, 300)
+        self.assertGreater(misses, 100)
         self.assertGreater(switched, 0)
 
 

@@ -62,17 +62,153 @@ static int is_get(uint64_t cyc) { return (int)(cyc & 1u); } /* the phase is part
 
 /* ---- the picture chip's clock */
 
+#ifdef CK_PICTURE
+#define HIT_OVER s->hit = 0
+#else
+#define HIT_OVER (void)0
+#endif
+
 /* Does what the dots done by master clock `m` do, but for the vertical blank itself. */
 static void dots_to(CkState *s, uint64_t m) {
     if (s->seen == 3u || !s->frame) return;
     uint64_t base = s->vbl - FRAME_DOTS; /* where the last flag rose */
-    if (!(s->seen & 1u) && m >= done_at(base + FLAG_END)) { s->flag = 0; s->seen |= 1u; }
+    if (!(s->seen & 1u) && m >= done_at(base + FLAG_END)) { s->flag = 0; s->seen |= 1u; HIT_OVER; }
     if (!(s->seen & 2u) && m >= done_at(base + SKIP_AT)) {
         /* blank f belongs to picture f - 1, and the first picture is even */
         if (!(s->frame & 1u) && (s->mask & 0x18u)) s->vbl--;
         s->seen |= 2u;
     }
 }
+
+#ifdef CK_PICTURE
+/* ---- the picture, as far as sprite 0 goes: https://www.nesdev.org/wiki/PPU_scrolling */
+
+#define TOP (-21 * (int32_t)LINE) /* where vertical blank begins, counted from line 0 */
+#define HIT_LATE 1 /* the pixel in column x comes in dot x + 1 */
+
+static void next_column(CkState *s) { s->v = (uint16_t)((s->v & 31u) == 31u ? (s->v & ~31u) ^ 0x400u : s->v + 1u); }
+static void next_row(CkState *s) {
+    if ((s->v & 0x7000u) != 0x7000u) { s->v = (uint16_t)(s->v + 0x1000u); return; }
+    uint32_t row = s->v >> 5 & 31u;
+    s->v &= 0x0C1Fu;
+    if (row == 29u) s->v ^= 0x800u;
+    else s->v |= (uint16_t)(((row + 1u) & 31u) << 5);
+}
+
+/* Which of the sprite's eight columns are not empty in line `line`, the leftmost in bit 7. */
+static uint8_t sprite_row(const CkState *s, int32_t line) {
+    uint32_t tall = s->ctrl >> 5 & 1u, row = (uint32_t)(line - 1 - s->sprite[0]), tile = s->sprite[1], at;
+    if (s->sprite[2] & 0x80u) row = (tall ? 15u : 7u) - row;
+    if (tall) at = (tile & 1u) * 0x1000u + (tile & 0xFEu) * 16u + (row & 8u) * 2u + (row & 7u);
+    else at = (s->ctrl >> 3 & 1u) * 0x1000u + tile * 16u + row;
+    uint8_t b = s->chr[at] | s->chr[at + 8u];
+    if (s->sprite[2] & 0x40u) { uint8_t r = 0; for (int i = 0; i < 8; i++) r = (uint8_t)(r << 1 | (b >> i & 1u)); b = r; }
+    return b;
+}
+
+static int background(const CkState *s, uint32_t x) {
+    uint32_t p = x + s->fine, col = ((s->v0 & 31u) + 30u + (p >> 3)) & 31u; /* two columns were fetched ahead */
+    uint32_t tile = s->nt[(uint32_t)s->upper * 0x400u + (s->v0 & 0x3E0u) + col];
+    uint32_t at = (s->ctrl >> 4 & 1u) * 0x1000u + tile * 16u + (s->v0 >> 12);
+    return ((s->chr[at] | s->chr[at + 8u]) >> (7u - (p & 7u))) & 1;
+}
+
+/* Sprite 0 in the dots after `from` up to `to` of a line. */
+static void sprite_line(CkState *s, int32_t line, int32_t from, int32_t to) {
+    if ((s->mask & 0x18u) != 0x18u || s->fetched != line - 1) return;
+    uint8_t row = sprite_row(s, line);
+    for (int32_t i = 0; i < 8; i++) {
+        int32_t x = s->sprite[3] + i, dot = x + HIT_LATE;
+        if (x >= 255) return;
+        if (dot <= from || dot > to || !(row >> (7 - i) & 1u) || (x < 8 && (s->mask & 6u) != 6u)) continue;
+        if (background(s, (uint32_t)x)) { s->hit = s->past = 1; return; }
+    }
+}
+
+/* Follows the picture up to dot `to`, counted from the start of line 0. */
+static void draw_to(CkState *s, int32_t to) {
+    if (to <= s->drawn) return;
+    if (!(s->mask & 0x18u) || to <= -(int32_t)LINE) { s->drawn = to; return; }
+    if (s->drawn < -(int32_t)LINE) s->drawn = -(int32_t)LINE;
+    int32_t last = s->sprite[0] + (s->ctrl & 0x20u ? 16 : 8);
+    while (s->drawn < to && !s->past) {
+        int32_t line = (s->drawn + (int32_t)LINE) / (int32_t)LINE - 1, start = line * (int32_t)LINE;
+        int32_t from = s->drawn - start, end = to - start;
+        if (line > last || line > 239) { s->past = 1; break; }
+        if (end > (int32_t)LINE) end = (int32_t)LINE;
+        if (from == 0) s->v0 = s->v;
+        if (line > s->sprite[0]) sprite_line(s, line, from, end);
+#define PASSES(dot) (from < (dot) && end >= (dot))
+        for (int32_t d = (from / 8 + 1) * 8; d <= 256 && d <= end; d += 8) next_column(s);
+        if (PASSES(256)) { next_row(s); s->fetched = line; }
+        if (PASSES(257)) s->v = (uint16_t)((s->v & 0x7BE0u) | (s->t & 0x041Fu));
+        if (line < 0 && end >= 280 && from < 304) s->v = (uint16_t)((s->v & 0x041Fu) | (s->t & 0x7BE0u));
+        if (PASSES(328)) next_column(s);
+        if (PASSES(336)) next_column(s);
+        s->drawn = start + end;
+    }
+    if (s->past) { s->known = 0; s->drawn = to; }
+}
+
+/* ... and up to the dots done by master clock `m`. */
+static void draw(CkState *s, uint64_t m) {
+    if (!s->frame) return;
+    dots_to(s, m);
+    draw_to(s, (int32_t)((int64_t)((m - 4u) / 4u) - (int64_t)s->vbl + 241 * (int64_t)LINE + 1));
+}
+
+static uint8_t *video(CkState *s, uint32_t a) {
+    a &= 0x3FFFu;
+    if (a < 0x2000u) return &s->chr[a];
+    if (a < 0x3F00u) return &s->nt[(uint32_t)s->upper * 0x400u + (a & 0x3FFu)];
+    return &s->pal[a & (a & 3u ? 31u : 15u)];
+}
+
+/* The chip's address may be used only while the picture is off or in vertical blank. */
+static int may_use(Ctx *c, uint16_t a) {
+    CkState *s = c->s;
+    int off = !(s->mask & 0x18u) || s->drawn < -(int32_t)LINE;
+    if (off && s->known) return 1;
+    c->err = CK_UNMODELLED;
+    c->r->err_addr = a;
+    return 0;
+}
+
+static uint8_t read_data(Ctx *c, uint64_t cyc) {
+    CkState *s = c->s;
+    draw(s, 12u * cyc + 7u);
+    if (!may_use(c, 0x2007u)) return 0;
+    uint32_t a = s->v & 0x3FFFu;
+    uint8_t out = s->buffer; /* a read gives what the one before it fetched, but the palette's come at once */
+    if (a < 0x3F00u) s->buffer = *video(s, a);
+    else {
+        out = s->pal[a & (a & 3u ? 31u : 15u)];
+        s->buffer = s->nt[(uint32_t)s->upper * 0x400u + (a & 0x3FFu)];
+    }
+    s->v = (uint16_t)((s->v + (s->ctrl & 4u ? 32u : 1u)) & 0x7FFFu);
+    s->bus = out;
+    return out;
+}
+
+static void write_picture(Ctx *c, uint32_t reg, uint8_t v, uint64_t cyc) {
+    CkState *s = c->s;
+    draw(s, 12u * cyc + 7u);
+    if (reg == 3u) s->oam_at = v;
+    else if (reg == 4u) { c->err = CK_UNMODELLED; c->r->err_addr = 0x2004u; }
+    else if (reg == 5u) {
+        if (!s->second) { s->t = (uint16_t)((s->t & 0x7FE0u) | v >> 3); s->fine = v & 7u; }
+        else s->t = (uint16_t)((s->t & 0x0C1Fu) | (v & 7u) << 12 | (v & 0xF8u) << 2);
+        s->second ^= 1u;
+    } else if (reg == 6u) {
+        if (!s->second) s->t = (uint16_t)((s->t & 0xFFu) | (v & 0x3Fu) << 8);
+        else { s->t = (uint16_t)((s->t & 0x7F00u) | v); s->v = s->t; s->known = 1; }
+        s->second ^= 1u;
+    } else if (reg == 7u && may_use(c, 0x2007u)) {
+        *video(s, s->v) = v;
+        s->v = (uint16_t)((s->v + (s->ctrl & 4u ? 32u : 1u)) & 0x7FFFu);
+    }
+}
+#endif
 
 static void plan(Ctx *c) {
     c->cut = cycle_of(c->s->vbl, 12u);
@@ -212,12 +348,22 @@ static uint32_t stall(CkState *s, uint8_t op, uint64_t at, uint32_t n, uint32_t 
 
 /* ---- memory */
 
-static const uint8_t *bank_at(const CkRom *rom, const CkState *s) { return rom->prg + ((uint32_t)s->bank * 0x4000u) % rom->prg_len; }
+/* Where the program at 8000 and at C000 stands in the image. */
+static uint32_t low_at(const CkRom *rom, const CkState *s) { return (uint32_t)s->bank * (rom->mapper == 7 ? 0x8000u : 0x4000u) % rom->prg_len; }
+static uint32_t high_at(const CkRom *rom, const CkState *s) { return rom->mapper == 7 ? low_at(rom, s) + 0x4000u : rom->prg_len - 0x4000u; }
+static uint32_t place(const CkRom *rom, const CkState *s, uint16_t pc) { return (pc >= 0xC000u ? high_at(rom, s) : low_at(rom, s)) + (pc & 0x3FFFu); }
 
 static uint8_t read_status(Ctx *c, uint64_t cyc) {
     CkState *s = c->s;
     uint64_t m = 12u * cyc + 2u, up;
     dots_to(s, m);
+#ifdef CK_PICTURE
+    draw(s, m);
+    s->second = 0;
+    uint8_t hit = (uint8_t)(s->hit << 6 | (s->bus & 0x1Fu));
+#else
+    uint8_t hit = 0;
+#endif
     up = done_at(s->vbl);
     uint8_t v = s->flag;
     s->flag = 0;
@@ -227,14 +373,17 @@ static uint8_t read_status(Ctx *c, uint64_t cyc) {
         if (c->on && up <= m && c->see < cyc) c->nmi_at = c->see;
         c->on = 0;
     }
-    return (uint8_t)(v << 7);
+    v = (uint8_t)(v << 7 | hit);
+#ifdef CK_PICTURE
+    s->bus = v;
+#endif
+    return v;
 }
 
 static uint8_t rd(Ctx *c, uint16_t a, uint64_t cyc) {
     CkState *s = c->s;
     if (a < 0x2000u) return s->ram[a & 0x7FFu];
-    if (a >= 0xC000u) return c->rom->prg[c->rom->prg_len - 0x4000u + (a & 0x3FFFu)];
-    if (a >= 0x8000u) return bank_at(c->rom, s)[a & 0x3FFFu];
+    if (a >= 0x8000u) return c->rom->prg[place(c->rom, s, a)];
     if (a < 0x4000u && (a & 7u) == 2u) return read_status(c, cyc);
     if (a == 0x4016u || a == 0x4017u) {
         uint32_t k = a & 1u;
@@ -243,6 +392,13 @@ static uint8_t rd(Ctx *c, uint16_t a, uint64_t cyc) {
         s->shift[k] = (uint8_t)(s->shift[k] >> 1 | 0x80u);
         return (uint8_t)(0x40u | bit);
     }
+#ifdef CK_PICTURE
+    if (a < 0x4000u && (a & 7u) == 7u) return read_data(c, cyc);
+    /* Nothing answers there on an AxROM board, and the bus still holds the address's upper byte, which
+     * came last. If the index crossed a page it is the byte before, or what a first read found: not here.
+     * https://www.nesdev.org/wiki/Open_bus_behavior */
+    if (a >= 0x4020u && c->rom->mapper == 7) return (uint8_t)(a >> 8);
+#endif
     c->err = CK_UNMODELLED;
     c->r->err_addr = a;
     return 0;
@@ -253,6 +409,10 @@ static void write_ctrl(Ctx *c, uint8_t v, uint64_t cyc) {
     uint8_t was = s->ctrl;
     dots_to(s, 12u * cyc + 3u);
     if (s->frame == 0 || (s->frame == 1 && !(s->seen & 1u))) return; /* the chip still warms up */
+#ifdef CK_PICTURE
+    draw(s, 12u * cyc + 7u);
+    s->t = (uint16_t)((s->t & 0x73FFu) | (v & 3u) << 10);
+#endif
     s->ctrl = v;
     if ((was ^ v) & 0x80u) {
         if (v & 0x80u) {
@@ -271,27 +431,55 @@ static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
     if (a >= 0x8000u) {
         /* The board has no protection from bus conflicts: https://www.nesdev.org/wiki/UxROM */
         if (c->rom->mapper == 2) s->bank = v & rd(c, a, cyc) & 15u;
+#ifdef CK_PICTURE
+        /* Submapper 0 is taken as a board without such conflicts, as `ratnes` does. */
+        if (c->rom->mapper == 7) {
+            if (s->upper != (v >> 4 & 1u)) { draw(s, 12u * cyc + 7u); s->upper = v >> 4 & 1u; }
+            s->bank = v & 7u;
+        }
+#endif
         return;
     }
     if (a < 0x4000u) {
+#ifdef CK_PICTURE
+        s->bus = v;
+#endif
         if ((a & 7u) == 0u) write_ctrl(c, v, cyc);
         else if ((a & 7u) == 1u) {
             dots_to(s, 12u * cyc + 7u);
+#ifdef CK_PICTURE
+            draw(s, 12u * cyc + 7u);
+#endif
             if (s->frame > 1 || (s->seen & 1u)) s->mask = v;
         }
+#ifdef CK_PICTURE
+        else if (s->frame > 1 || (s->seen & 1u)) write_picture(c, a & 7u, v, cyc);
+#endif
         return;
     }
-    if (a == 0x4014u) s->oam = 1;
+    if (a == 0x4014u) {
+        s->oam = 1;
+#ifdef CK_PICTURE
+        /* The processor stands still until the copy is done, so nothing can change what is copied. */
+        draw(s, 12u * cyc + 7u);
+        if (v >= 0x20u || s->oam_at) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
+        else memcpy(s->sprite, s->ram + (v & 7u) * 256u, 4);
+#endif
+    }
     else if (a == 0x4016u) {
         if ((v | s->strobe) & 1u) { s->shift[0] = c->pad[0]; s->shift[1] = c->pad[1]; }
         s->strobe = v & 1u;
     } else if (a == 0x4010u) {
-        if (v & 0xC0u) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
+        s->rate = v;
+        if ((v & 0xC0u) && (s->left || s->request != CK_NEVER)) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
         dmc_ticks(s, cyc - 1u);
         s->period = RATE[v & 15u];
     } else if (a == 0x4012u) s->begin = (uint16_t)(0xC000u + v * 64u);
     else if (a == 0x4013u) s->length = (uint16_t)(v * 16u + 1u);
-    else if (a == 0x4015u) write_4015(s, cyc, v);
+    else if (a == 0x4015u) {
+        if ((v & 0x10u) && (s->rate & 0xC0u)) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
+        write_4015(s, cyc, v);
+    }
 }
 
 /* ---- instructions */
@@ -303,7 +491,7 @@ static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
         if (t_ >= 0x2000u && t_ < 0x8000u) { WAITS; (out) = rd(c, t_, cyc - 1u); io = 1; } } while (0)
 #define WR(ad, val) do { uint16_t t_ = (ad); uint8_t v_ = (val); \
         if (t_ < 0x2000u) { t_ &= 0x7FFu; NOTE(t_, cyc - 1u); if (r->watch && t_ >= r->watch_lo && t_ <= r->watch_hi) { SAVE; r->watch(r->user, s, at, t_, ram[t_], v_); } ram[t_] = v_; } \
-        else { if (t_ < 0x8000u) WAITS; wr_io(c, t_, v_, cyc - 1u); low = bank_at(rom, s); io = 1; } } while (0)
+        else { if (t_ < 0x8000u) WAITS; wr_io(c, t_, v_, cyc - 1u); low = rom->prg + low_at(rom, s); high = rom->prg + high_at(rom, s); io = 1; } } while (0)
 #define NOTE(ad, when) do { w_at[nw] = (ad); w_old[nw] = ram[ad]; w_cyc[nw++] = (when); } while (0)
 #define SAVE do { s->a = a; s->x = x; s->y = y; s->s = sp; s->p = FLAGS; s->pc = pc; s->cyc = cyc; } while (0)
 #define NZ(val) (ng = zr = (val))
@@ -377,7 +565,7 @@ static int run(Ctx *c) {
     CkState *s = c->s;
     CkRun *r = c->r;
     uint8_t *ram = s->ram;
-    const uint8_t *high = rom->prg + rom->prg_len - 0x4000u, *low = bank_at(rom, s);
+    const uint8_t *high = rom->prg + high_at(rom, s), *low = rom->prg + low_at(rom, s);
     uint8_t a = s->a, x = s->x, y = s->y, sp = s->s, m, op, ng, zr, vf, cf, pid, io = 0, early;
     uint16_t pc = s->pc, ad = 0, at, w_at[4];
     uint8_t w_old[4], ramcode[3];
@@ -403,7 +591,7 @@ static int run(Ctx *c) {
         op = code[0];
         if (!CYC[op]) { c->err = CK_BAD_OPCODE; r->err_pc = pc; r->err_addr = op; break; }
         n++;
-        if (r->exec && pc >= 0x8000u) r->exec[(pc >= 0xC000u ? rom->prg_len - 0x4000u : (uint32_t)s->bank * 0x4000u % rom->prg_len) + (pc & 0x3FFFu)]++;
+        if (r->exec && pc >= 0x8000u) r->exec[place(rom, s, pc)]++;
         cyc += CYC[op];
         early = 0;
         nw = 0;
@@ -464,7 +652,7 @@ static int run(Ctx *c) {
             case 0x4C: {
                 pc = ABS16;
                 if (at < 0x8000u) break;
-                uint8_t loop = rom->stirs[(at >= 0xC000u ? rom->prg_len - 0x4000u : (uint32_t)s->bank * 0x4000u % rom->prg_len) + (at & 0x3FFFu)];
+                uint8_t loop = rom->stirs[place(rom, s, at)];
                 uint64_t till = stop < ask ? stop : ask;
                 if (loop && till != CK_NEVER && till > cyc + 64u) {
                     uint32_t turn = loop == 1 ? 12u : 3u;
@@ -547,6 +735,12 @@ static CkError finish(Ctx *c) {
         take_nmi(c); /* one that was switched on while the flag was up */
         c->nmi_at = CK_NEVER;
     }
+#ifdef CK_PICTURE
+    draw_to(s, 241 * (int32_t)LINE);
+    s->drawn = TOP;
+    s->fetched = -2;
+    s->past = 0;
+#endif
     s->flag = !c->gone;
     s->vbl += FRAME_DOTS;
     s->seen = 0;
@@ -606,14 +800,20 @@ int ck_load(const char *path, CkRom *rom, char *err, size_t errlen) {
     if (fread(h, 1, 16, f) != 16 || memcmp(h, "NES\x1a", 4)) { fclose(f); snprintf(err, errlen, "not an iNES image"); return -1; }
     rom->mapper = (uint8_t)((h[6] >> 4) | (h[7] & 0xF0u));
     rom->prg_len = h[4] * 16384u;
-    int ok = (rom->mapper == 0 || rom->mapper == 2) && rom->prg_len && rom->prg_len <= CK_MAX_PRG && !(rom->prg_len & (rom->prg_len - 1u));
+#ifdef CK_PICTURE
+    int ok = rom->mapper == 0 || rom->mapper == 2 || (rom->mapper == 7 && rom->prg_len >= 0x8000u);
+#else
+    int ok = rom->mapper == 0 || rom->mapper == 2;
+#endif
+    ok = ok && rom->prg_len && rom->prg_len <= CK_MAX_PRG && !(rom->prg_len & (rom->prg_len - 1u));
     if (ok && (h[6] & 4u)) ok = fseek(f, 512, SEEK_CUR) == 0;
     if (ok) ok = fread(rom->prg, 1, rom->prg_len, f) == rom->prg_len;
     fclose(f);
     if (!ok) { snprintf(err, errlen, "mapper %u with %u bytes of PRG is not supported", rom->mapper, rom->prg_len); return -1; }
     for (uint32_t p = 6; p + 2u < rom->prg_len; p++) {
         const uint8_t *q = rom->prg + p - 6;
-        uint32_t cpu = (p & 0x3FFFu) + (p >= rom->prg_len - 0x4000u ? 0xC000u : 0x8000u) - 6u;
+        int high = rom->mapper == 7 ? (p & 0x4000u) != 0 : p >= rom->prg_len - 0x4000u;
+        uint32_t cpu = (p & 0x3FFFu) + (high ? 0xC000u : 0x8000u) - 6u;
         if ((p & 0x3FFFu) < 0x3FFEu && q[6] == 0x4C && (q[7] | q[8] << 8) == (int)cpu + 6) { rom->stirs[p] = 2; continue; }
         rom->stirs[p] = (p & 0x3FFFu) >= 6u && q[0] == 0xA5 && q[2] == 0x65 && q[4] == 0x85 && q[3] == q[5] && q[1] != q[3] && q[6] == 0x4C && (q[7] | q[8] << 8) == (int)cpu;
     }

@@ -6,7 +6,7 @@ all: $(OUT)/ckrun
 
 $(OUT)/ckrun: ckrun.c clocked.c clocked.h
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) -o $@ ckrun.c clocked.c
+	$(CC) $(CFLAGS) -DCK_PICTURE -o $@ ckrun.c clocked.c
 
 clean:
 	rm -f $(OUT)/ckrun

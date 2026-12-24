@@ -1,5 +1,5 @@
 /*
- * clocked.h: a step machine that counts every cycle, for NROM and UNROM games.
+ * clocked.h: a step machine that counts every cycle, for NROM, UNROM and AxROM games.
  *
  * tools/banked steps a game from handler to handler, which is enough when nothing happens in between.
  * Some games keep stirring a random number in the loop that waits for the next vertical blank, or
@@ -13,10 +13,19 @@
  * A step goes from one NMI to the next, wherever the program is then: nested handlers need no care.
  *
  * It is untrusted: a tool for finding and measuring things, not for proving them. There is no picture
- * and no sound in it, sprite 0 is never hit, and nothing about a particular game is in it.
- * tests/test_clocked.py compares it with `ratnes`, all 2,048 bytes of RAM after every frame.
+ * and no sound in it, and nothing about a particular game is in it. tests/test_clocked.py compares it
+ * with `ratnes`, all 2,048 bytes of RAM after every frame.
+ *
+ * Built with -DCK_PICTURE it also keeps video memory and knows when sprite 0 is hit, which a game with
+ * character RAM and a split screen needs: AxROM is refused without it. A state is then 10 KiB larger.
+ * Only as much of the picture is followed as that takes: the address in the chip up to the last line of
+ * sprite 0, and the background under it. After that the address counts as unknown until the program
+ * sets it again, and using it before then is an error, not a guess.
  *
  * https://www.nesdev.org/wiki/UxROM
+ * https://www.nesdev.org/wiki/AxROM
+ * https://www.nesdev.org/wiki/PPU_scrolling
+ * https://www.nesdev.org/wiki/PPU_OAM#Sprite_0_hits
  * https://www.nesdev.org/wiki/PPU_frame_timing
  * https://www.nesdev.org/wiki/CPU_interrupts
  * https://www.nesdev.org/wiki/DMA
@@ -34,7 +43,7 @@
 typedef struct {
     uint8_t prg[CK_MAX_PRG];
     uint32_t prg_len;
-    uint8_t mapper; /* 0 or 2 */
+    uint8_t mapper; /* 0, 2 or 7 */
     /* The JMP at this offset closes a waiting loop, which is run in one go:
      * 1: LDA zp; ADC zp2; STA zp2; JMP back, 2: JMP to itself. */
     uint8_t stirs[CK_MAX_PRG];
@@ -64,7 +73,23 @@ typedef struct {
     uint8_t oam;       /* a sprite DMA is due before the next instruction */
     uint8_t bits, full, kind; /* sample channel: bits left, buffer full, kind of request: 0 next byte, 1 first byte, 2 broken off */
     uint8_t strobe, shift[2];
-    uint8_t pad_[3];
+    uint8_t rate;      /* sample channel: $4010 as written; its upper bits matter once a sample plays */
+    uint8_t pad_[2];
+#ifdef CK_PICTURE
+    int32_t drawn;     /* the dot of this picture up to which it was followed: 0 is the start of line 0 */
+    int32_t fetched;   /* the last line in which sprites were looked up for the next one */
+    uint16_t v, t;     /* the chip's address, and the one it is reloaded from */
+    uint16_t v0;       /* `v` at the start of the line */
+    uint8_t fine, second, buffer, known; /* fine x, the write toggle, the read buffer, whether `v` is known */
+    uint8_t hit, past; /* sprite 0 was hit; its last line is over, or it was hit */
+    uint8_t upper;     /* the nametable that the board shows */
+    uint8_t oam_at;
+    uint8_t bus;       /* the byte that last went over the chip's data pins; it doesn't fade here */
+    uint8_t sprite[4]; /* the first sprite */
+    uint8_t pal[32];
+    uint8_t nt[2048];
+    uint8_t chr[8192];
+#endif
 } CkState;
 
 #define CK_NEVER 0xFFFFFFFFFFFFFFFFull
