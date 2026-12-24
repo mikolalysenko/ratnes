@@ -1,0 +1,188 @@
+//! The pixels of a line, many at a time.
+//!
+//! While no register changes, a line shows a row of 33 tiles: the two that the shift registers hold
+//! and then the columns that the line fetches. Before them go the sprites that the line before has
+//! fetched. [`line`] puts both together and looks the colours up.
+#![dialect(Rust)]
+
+use core::simd::prelude::*;
+
+use cart::Region;
+use ppu::{palette, Ppu, Video};
+
+/// The bits of a byte, the first pixel's first.
+const BITS: [u8; 8] = [128, 64, 32, 16, 8, 4, 2, 1];
+
+/// The line's background: an address in the palette for each pixel of the row of tiles, 0 where it is
+/// transparent. The first of the line is pixel `fine_x`.
+pub struct Row {
+    codes: [u8; 272],
+}
+
+impl Row {
+    /// The two tiles that the shift registers hold, and none after them.
+    /// https://www.nesdev.org/wiki/PPU_rendering
+    pub fn new(ppu: &Ppu) -> Row {
+        let mut row = Row { codes: [0; 272] };
+        let b = &ppu.bg;
+        put(&mut row.codes, 0, held(
+            (b.shift_pat_lo >> 8) as u8, (b.shift_pat_hi >> 8) as u8,
+            (b.shift_at_lo >> 8) as u8, (b.shift_at_hi >> 8) as u8,
+        ));
+        put(&mut row.codes, 8, held(
+            b.shift_pat_lo as u8, b.shift_pat_hi as u8, b.shift_at_lo as u8, b.shift_at_hi as u8,
+        ));
+        row
+    }
+
+    /// Column `k` of the line, with the two bytes of its pattern and its palette's number.
+    #[inline(always)]
+    pub fn put(&mut self, k: usize, lo: u8, hi: u8, colors: u8) {
+        let color = pixels(lo, hi);
+        put(&mut self.codes, 8 * k + 16, opaque(color, u8x8::splat(colors * 4)));
+    }
+}
+
+/// A row of a tile whose palette has its own two bits for each pixel.
+fn held(lo: u8, hi: u8, pal_lo: u8, pal_hi: u8) -> u8x8 {
+    let palette = pixels(pal_lo, pal_hi);
+    opaque(pixels(lo, hi), palette << u8x8::splat(2))
+}
+
+/// The two bits of each pixel in a row of a tile.
+/// https://www.nesdev.org/wiki/PPU_pattern_tables
+#[inline(always)]
+fn pixels(lo: u8, hi: u8) -> u8x8 {
+    let bits = u8x8::from_array(BITS);
+    let none = u8x8::splat(0);
+    let one = (u8x8::splat(lo) & bits).simd_eq(none).select(none, u8x8::splat(1));
+    let two = (u8x8::splat(hi) & bits).simd_eq(none).select(none, u8x8::splat(2));
+    two | one
+}
+
+/// The colours with `more` bits, but for the transparent ones.
+#[inline(always)]
+fn opaque(color: u8x8, more: u8x8) -> u8x8 {
+    let none = u8x8::splat(0);
+    color.simd_eq(none).select(none, more | color)
+}
+
+#[inline(always)]
+fn put(codes: &mut [u8; 272], at: usize, eight: u8x8) {
+    eight.copy_to_slice(&mut codes[at..]);
+}
+
+/// What the sprites show in each column: 0 or an address in the palette, with bit 4 for one behind the
+/// background and bit 5 for sprite 0.
+/// https://www.nesdev.org/wiki/PPU_sprite_priority
+fn sprites(ppu: &Ppu) -> [u8; 272] {
+    let mut front = [0u8; 272];
+    let mut i: usize = 8;
+    while i > 0 {
+        i -= 1;
+        // The first of them is in front, and comes last.
+        sprite(ppu, i, &mut front);
+    }
+    front
+}
+
+fn sprite(ppu: &Ppu, i: usize, front: &mut [u8; 272]) {
+    let lo = ppu.spr.pat_lo[i];
+    let hi = ppu.spr.pat_hi[i];
+    if lo == 0 && hi == 0 {
+        return;
+    }
+    let attr = ppu.spr.attr[i];
+    let zero: u8 = if ppu.spr.is_zero[i] { 0x20 } else { 0 };
+    let more = zero | (attr & 0x20) / 2 | (attr & 3) * 4;
+    let x = ppu.spr.x[i] as usize;
+    let under = u8x8::from_slice(&front[x..]);
+    let color = pixels(lo, hi);
+    let shown = color.simd_eq(u8x8::splat(0)).select(under, u8x8::splat(more) | color);
+    put(front, x, shown);
+}
+
+/// The colours of the palette's two halves as the picture shows them, and the emphasis of all.
+/// https://www.nesdev.org/wiki/PPU_palettes
+struct Colors {
+    back: u8x16,
+    front: u8x16,
+    emphasis: u16x16,
+}
+
+/// The sprites' first colours are the background's.
+/// https://www.nesdev.org/wiki/PPU_palettes#Memory_Map
+const SHARED: [u8; 16] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0];
+
+fn colors(ppu: &Ppu) -> Colors {
+    let shown = u8x16::splat(if ppu.pixel.mask & 0x01 != 0 { 0x30 } else { 0x3F });
+    let back = u8x16::from_slice(&ppu.palette[0..]) & shown;
+    let front = u8x16::from_slice(&ppu.palette[16..]) & shown;
+    let shared = u8x16::from_array(SHARED).simd_eq(u8x16::splat(0));
+    Colors {
+        back,
+        front: shared.select(front, back),
+        emphasis: u16x16::splat(palette::pack_pixel(0, ppu.mask_out)),
+    }
+}
+
+/// The line on the screen. `back` has all its columns.
+pub fn line(ppu: &Ppu, back: &mut Row, video: &mut Video) {
+    let none = u8x8::splat(0);
+    let fine = (ppu.pixel.fine_x & 7) as usize;
+    // https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+    if ppu.mask_out & 0x08 == 0 {
+        back.codes = [0; 272];
+    }
+    if ppu.mask_out & 0x02 == 0 {
+        put(&mut back.codes, fine, none);
+    }
+    let mut front = if ppu.mask_out & 0x10 != 0 { sprites(ppu) } else { [0u8; 272] };
+    if ppu.mask_out & 0x04 == 0 {
+        put(&mut front, 0, none);
+    }
+    let colors = colors(ppu);
+    let base = ppu.scanline as usize * 256;
+    let mut x: usize = 0;
+    while x < 256 {
+        let behind = u8x16::from_slice(&back.codes[x + fine..]);
+        let before = u8x16::from_slice(&front[x..]);
+        shades(mixed(behind, before), &colors).copy_to_slice(&mut video.pixels[base + x..]);
+        x += 16;
+    }
+    border(ppu, video);
+}
+
+/// Which of the two shows, as an address in the palette.
+/// https://www.nesdev.org/wiki/PPU_sprite_priority
+#[inline(always)]
+fn mixed(back: u8x16, front: u8x16) -> u8x16 {
+    let none = u8x16::splat(0);
+    let late = (front & u8x16::splat(16)).simd_ne(none);
+    let hidden = front.simd_eq(none) | (back.simd_ne(none) & late);
+    hidden.select(back, (front & u8x16::splat(15)) | u8x16::splat(16))
+}
+
+/// The colours at these addresses. A look-up past a table's end gives 0.
+#[inline(always)]
+fn shades(codes: u8x16, colors: &Colors) -> u16x16 {
+    let shown = colors.back.swizzle_dyn(codes) | colors.front.swizzle_dyn(codes ^ u8x16::splat(16));
+    colors.emphasis | shown.cast::<u16>()
+}
+
+/// The black edge of the PAL picture.
+/// https://www.nesdev.org/wiki/PAL_video
+fn border(ppu: &Ppu, video: &mut Video) {
+    match ppu.region {
+        Region::Ntsc => return,
+        _ => {}
+    }
+    let base = ppu.scanline as usize * 256;
+    let mut x: usize = 0;
+    while x < 256 {
+        if ppu.scanline == 0 || x < 2 || x >= 254 {
+            video.pixels[base + x] = 0x000F;
+        }
+        x += 1;
+    }
+}

@@ -1,0 +1,122 @@
+//! Whole lines of the picture with rendering on.
+//!
+//! The chip's part is in `ppu::line`. This reads the bytes from the cartridge, draws the pixels and
+//! finds out whether sprite 0 meets the background.
+#![dialect(Rust)]
+
+use cart::{Board, Cart};
+use ppu::background::{at_addr, nt_addr};
+use ppu::line::{self, Column};
+use ppu::{many, Ppu, Video};
+use crate::draw;
+use crate::look::{self, Look};
+
+/// As many whole lines as fit in `left` dots, from dot 0 or 1 of one. Returns how many dots that were.
+pub fn lines(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, left: u64) -> u64 {
+    if left < 341 || !starts(ppu) || !look::covers(cart) {
+        return 0;
+    }
+    let look = look::find(cart);
+    let mut done: u64 = 0;
+    while left - done >= 341 && starts(ppu) {
+        let count = 341 - ppu.dot as u32;
+        whole(ppu, cart, &look, video);
+        many::decay(ppu, count);
+        done += count as u64;
+    }
+    done
+}
+
+/// Whether a whole line can begin here.
+fn starts(ppu: &Ppu) -> bool {
+    ppu.dot <= 1 && ppu.scanline < 240 && ppu.rendering_active && many::settled(ppu) && line::at_start(ppu)
+}
+
+/// The rest of the line from dot 0 or 1 on.
+fn whole(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video) {
+    let v = ppu.v;
+    let mut row = draw::Row::new(ppu);
+    let mut k: u16 = 0;
+    while k < 31 {
+        let at = line::right(v, k);
+        let c = column(ppu, cart, look, at);
+        row.put(k as usize, c.lo, c.hi, colors(c.attr, at));
+        k += 1;
+    }
+    draw::line(ppu, &mut row, video);
+    let hit = strikes(ppu, cart, look);
+    let a = column(ppu, cart, look, line::right(v, 29));
+    let b = column(ppu, cart, look, line::right(v, 30));
+    let c = column(ppu, cart, look, line::right(v, 31));
+    line::picture(ppu, hit, &a, &b, &c);
+    after(ppu, cart, look, video);
+}
+
+/// Dots 257 to 340 of a line of the picture.
+fn after(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video) {
+    let mut lo = [0u8; 8];
+    let mut hi = [0u8; 8];
+    let mut i: usize = 0;
+    while i < 8 {
+        if line::on_line(ppu, i) {
+            let at = line::sprite_address(ppu, i) & 0x1FFF;
+            lo[i] = look.pattern(cart, at);
+            hi[i] = look.pattern(cart, (at + 8) & 0x1FFF);
+        }
+        i += 1;
+    }
+    let v = line::next_start(ppu, false);
+    let a = column(ppu, cart, look, v);
+    let b = column(ppu, cart, look, line::right(v, 1));
+    let name = look.name(&ppu.ciram, nt_addr(line::right(v, 2)));
+    line::fetches(ppu, video, false, &lo, &hi, &a, &b, name);
+    heard(cart);
+}
+
+/// What the board has seen on the bus at the end of a line: the MMC1 remembers a line of the last
+/// address.
+/// https://www.nesdev.org/wiki/MMC1#SNROM
+fn heard(cart: &mut Cart) {
+    match &mut cart.board {
+        Board::Mmc1(b) => b.ppu_a12 = false,
+        _ => {}
+    }
+}
+
+/// The bytes of the column at `v`.
+/// https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+#[inline(always)]
+fn column(ppu: &Ppu, cart: &Cart, look: &Look, v: u16) -> Column {
+    let name = look.name(&ppu.ciram, nt_addr(v));
+    let attr = look.name(&ppu.ciram, at_addr(v));
+    let table: u16 = if ppu.ctrl_out & 0x10 != 0 { 0x1000 } else { 0 };
+    let at = table | (name as u16) << 4 | (v >> 12) & 7;
+    Column { name, attr, lo: look.pattern(cart, at), hi: look.pattern(cart, at + 8) }
+}
+
+/// The number of a column's palette.
+/// https://www.nesdev.org/wiki/PPU_attribute_tables
+#[inline(always)]
+fn colors(attr: u8, v: u16) -> u8 {
+    (attr >> (((v >> 4) & 4) | (v & 2))) & 3
+}
+
+/// Whether sprite 0 meets the background on this line.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+fn strikes(ppu: &Ppu, cart: &Cart, look: &Look) -> bool {
+    let bits = line::zero_bits(ppu);
+    if bits == 0 {
+        return false;
+    }
+    let k = line::zero_tile(ppu);
+    line::meets(ppu, bits, shape(ppu, cart, look, k), shape(ppu, cart, look, k + 1))
+}
+
+/// The opaque pixels of tile `k` of the line.
+fn shape(ppu: &Ppu, cart: &Cart, look: &Look, k: u16) -> u8 {
+    if k < 2 {
+        return line::held_shape(ppu, k);
+    }
+    let c = column(ppu, cart, look, line::right(ppu.v, k - 2));
+    c.lo | c.hi
+}
