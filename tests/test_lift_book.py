@@ -580,6 +580,29 @@ class CopyTests(BookCase):
                 self.book.contracts[2].row(claims).twos.append((*pair, SAME))
                 self.refuses_row(2, name, 4)
 
+    def test_relation_of_a_byte_to_itself(self):
+        # After LDA MOVED both cells have the value of one byte, 1 to 3. The relation
+        # has to hold of each of these values with itself, whatever it says of others.
+        same = {(v, v) for v in range(256)}
+        below = {(v, w) for v in range(256) for w in range(v + 1, 256)}
+        for name, relation, holds in (
+            ("the same", same, True),
+            ("at most", same | below, True),
+            ("the same, but 9", same - {(9, 9)}, True),
+            ("the same, but 2", same - {(2, 2)}, False),
+            ("less", below, False),
+        ):
+            with self.subTest(relation=name):
+                self.book = make_book()
+                self.book.contracts.append(moves_contract())
+                self.book.relations.append(relation)
+                claim = (CELL_A, MOVED, len(self.book.relations) - 1)
+                self.book.contracts[2].row("transfer").twos.append(claim)
+                if holds:
+                    self.accepts(self.run_it(), 3)
+                else:
+                    self.refuses_row(2, "load", 4)
+
     def test_written_byte_is_not_kept(self):
         # The rows know KEPT exactly up to the store, and the next one still says so.
         k = self.book.contracts[2]
