@@ -5,7 +5,8 @@
 //! itself: the scroll `t`, copied in few places of a line, and the fine scroll,
 //! by which the pixels are picked. So the chip needs no catching up. The
 //! writes are noted with the dot in which they come, and it takes them on its
-//! way (`beam`).
+//! way (`beam`). So it is with the second write to `$2006` between two lines
+//! of the picture, after which the address follows the scroll.
 #![dialect(Rust)]
 
 use cpu::Pins;
@@ -28,6 +29,8 @@ pub struct Change {
     pub fine_x: u8,
     /// The fine scroll for the pixel of the dot just done.
     pub first: u8,
+    /// Dots after which the address becomes the scroll, 0 if it doesn't.
+    pub wait: u8,
 }
 
 pub struct Scroll {
@@ -50,7 +53,7 @@ pub struct After {
 
 impl Scroll {
     pub fn new() -> Scroll {
-        Scroll { changes: [Change { dot: 0, t: 0, fine_x: 0, first: 0 }; 64], count: 0, wrote: 0, since: 0, data: 0 }
+        Scroll { changes: [Change { dot: 0, t: 0, fine_x: 0, first: 0, wait: 0 }; 64], count: 0, wrote: 0, since: 0, data: 0 }
     }
 
     pub fn clear(&mut self) {
@@ -74,6 +77,18 @@ impl Scroll {
     pub fn full(&self) -> bool {
         self.count == MOST
     }
+
+    /// Whether the address follows one of the changes.
+    fn moves(&self) -> bool {
+        let mut n: usize = 0;
+        while n < self.count {
+            if self.changes[n].wait != 0 {
+                return true;
+            }
+            n += 1;
+        }
+        false
+    }
 }
 
 /// What a write may have to wait for: the scroll, with what has waited.
@@ -95,7 +110,7 @@ pub fn after(nes: &Nes, scroll: &Scroll, read: bool, pins: Pins) -> Option<After
         } else {
             Some(After { t: (t & 0xFFE0) | (data >> 3) as u16, fine_x: data & 7, w: true })
         },
-        6 => if w { None } else { Some(After { t: (t & 0x00FF) | ((data & 0x3F) as u16) << 8, fine_x, w: true }) },
+        6 => if w { Some(After { t: (t & 0xFF00) | data as u16, fine_x, w: false }) } else { Some(After { t: (t & 0x00FF) | ((data & 0x3F) as u16) << 8, fine_x, w: true }) },
         _ => None,
     }
 }
@@ -121,7 +136,7 @@ fn passing(nes: &Nes, pins: Pins, w: bool, t: u16, fine_x: u8) -> After {
         } else {
             After { t: (t & 0xFFE0) | (data >> 3) as u16, fine_x: data & 7, w }
         },
-        _ => After { t: (t & 0x00FF) | ((data & 0x3F) as u16) << 8, fine_x, w },
+        _ => if w { After { t: (t & 0xFF00) | data as u16, fine_x, w } } else { After { t: (t & 0x00FF) | ((data & 0x3F) as u16) << 8, fine_x, w } },
     }
 }
 
@@ -145,7 +160,38 @@ pub fn change(nes: &Nes, scroll: &Scroll, to: &After, pins: Pins, now: u32) -> O
     let wait = nes.clock.ppu_wait + dot as u64 * timing.ppu_div - now as u64 * timing.cpu_div;
     let moment = clock::moment(timing, wait);
     let before = moment.open_at_rise && !moment.open_at_value;
-    Some(Change { dot, t: to.t, fine_x: to.fine_x, first: if before { shown.fine_x } else { to.fine_x } })
+    let wait = if pins.addr & 7 == 6 && !to.w { moment.starts + 1 } else { 0 };
+    Some(Change { dot, t: to.t, fine_x: to.fine_x, first: if before { shown.fine_x } else { to.fine_x }, wait })
+}
+
+/// Whether the second write to `$2006`, in the cycle `now`, comes between two
+/// lines of the picture, while the sprites are fetched. Then nothing looks at
+/// the address before it is the new one.
+pub fn between(nes: &Nes, now: u32) -> bool {
+    let p = &nes.ppu;
+    if !p.rendering_active || p.mask_delay != 0 {
+        return false;
+    }
+    let (row, dot) = place(p, dots(nes, now, clock::timing(nes.region).byte_at - 2));
+    let t = timing::region_timing(p.region);
+    row < t.visible_lines as u32 && dot >= 260 && dot <= 310
+}
+
+/// Whether the cycle `now` is in a line of the picture.
+pub fn shows(nes: &Nes, now: u32) -> bool {
+    let p = &nes.ppu;
+    p.rendering_active && place(p, dots(nes, now, 0)).0 < timing::region_timing(p.region).visible_lines as u32
+}
+
+/// The line and dot `dots` dots from where the chip is, or one more if the
+/// frame between loses one.
+fn place(p: &Ppu, dots: u32) -> (u32, u32) {
+    let t = timing::region_timing(p.region);
+    let line = t.dots_per_line as u32;
+    let at = p.scanline as u32 * line + p.dot as u32 + dots;
+    let row = at / line;
+    let frame = t.lines_per_frame as u32;
+    (if row >= frame { row - frame } else { row }, at % line)
 }
 
 /// Whether bits of the scroll change near a dot in which they are copied.
@@ -171,6 +217,9 @@ pub fn used(nes: &Nes, scroll: &Scroll, now: u32) -> bool {
     let p = &nes.ppu;
     if scroll.count == 0 || !p.rendering_active && !p.rendering_enabled() && p.mask_delay == 0 {
         return false;
+    }
+    if scroll.moves() {
+        return true;
     }
     let line = timing::region_timing(p.region).dots_per_line as u32;
     let here = p.scanline as u32 * line + p.dot as u32;
@@ -218,7 +267,7 @@ fn next_pixel(p: &Ppu, at: u32) -> u32 {
 /// The write itself, as far as nothing in the picture hangs on it. `change`
 /// is what it does to the scroll.
 pub fn take(nes: &mut Nes, scroll: &mut Scroll, to: After, change: Change, pins: Pins, now: u32) {
-    let same = to.t == scroll.t(&nes.ppu) && to.fine_x == scroll.fine_x(&nes.ppu) && change.first == to.fine_x;
+    let same = to.t == scroll.t(&nes.ppu) && to.fine_x == scroll.fine_x(&nes.ppu) && change.first == to.fine_x && change.wait == 0;
     let p = &mut nes.ppu;
     p.w = to.w;
     if pins.addr & 7 == 0 {
@@ -232,6 +281,14 @@ pub fn take(nes: &mut Nes, scroll: &mut Scroll, to: After, change: Change, pins:
     scroll.wrote = now + 1;
     scroll.since = clock::timing(nes.region).byte_at - 2;
     scroll.data = pins.data;
+}
+
+/// The change comes, `late` dots ago, and the address may be about to follow.
+pub fn begin(p: &mut Ppu, change: &Change, late: u32) {
+    apply(p, change, late);
+    if change.wait != 0 {
+        p.v_copy_delay = change.wait;
+    }
 }
 
 /// The scroll changes, `late` dots ago.

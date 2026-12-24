@@ -238,7 +238,7 @@ def main():
     parser.add_argument("--frames", type=int, default=60)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--race", default="compare-state")
-    parser.add_argument("--time", action="store_true", help="only time both ways, in multiples of the console's speed")
+    parser.add_argument("--time", action="store_true", help="only time the ways, in multiples of the console's speed")
     parser.add_argument("--chars", type=int, default=300, help="how much of the answers to show")
     args = parser.parse_args()
     wrong = 0
@@ -253,9 +253,9 @@ def main():
             path.write_bytes(image(program(kind, rng), disks(rng)))
             if args.time:
                 times = [min(speed.cpu_seconds([args.exe, way, str(path), str(args.frames), "0"])[0] for _ in range(3))
-                         for way in ("slow", "quick")]
-                slow, quick = (args.frames / speed.NTSC / t for t in times)
-                print(f"{n} {kind} {slow:.2f}x the slow way, {quick:.0f}x the fast way", flush=True)
+                         for way in ("slow", "quick", "play")]
+                slow, quick, play = (args.frames / speed.NTSC / t for t in times)
+                print(f"{n} {kind} {slow:.2f}x the slow way, {quick:.0f}x the fast way, {play:.0f}x with picture and sound", flush=True)
                 continue
             done = subprocess.run([args.exe, args.race, str(path), str(args.frames), str(args.seed)],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
