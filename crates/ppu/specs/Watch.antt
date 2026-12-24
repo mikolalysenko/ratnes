@@ -1,0 +1,528 @@
+-- What a board notices of a line that renders if it watches the address line A12 alone, as those with an
+-- MMC3 do. The names and attributes of the tiles lie below the pattern tables' upper half, so A12 is low
+-- in the first four dots of each column and of each sprite, and in the other four it says in which half
+-- the pattern lies (`line_level`). A board that notices only changes has to hear of a few dots
+-- (`line_turns`), if the four low dots between two high ones are too short for it (`line_in_turns`).
+--
+-- The board may make a step of its own before each dot, as one does that counts the CPU's cycles
+-- (`own`, by the dots of the line).
+-- References:
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_pattern_tables#Addressing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Choice use
+    and_false, cond_holds, cond_off, cond_on, elim_bool, leb_no, leb_yes
+from Rattle.ppu.specs.Loads use entry_of, sprite_addr
+from Rattle.ppu.specs.Plain use OnBus, PlainPicture
+from Rattle.ppu.specs.Woven use own_steps, own_steps_add
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use Bool, bit_and, cond, eqb, false, leb, not, refl, true, ◌&&◌
+from native.Bool use leb-eq-true_iff
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- The address line A12 ----
+
+-- Whether A12 is high at address `a`.
+abbrev pub a12 : ℕ → Bool
+a12 a = not (eqb (bit_and a 4096) 0)
+
+-- The bus shows an address at which A12 is `high`.
+abbrev pub see : Bool → Cart → Cart
+see high c = cart_ppu_addr c (cond high 4096 0)
+
+-- Whether the background's tiles and those of sprite `i` are in the upper half of the pattern tables.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUCTRL
+abbrev pub tiles_high : Ppu → Bool
+tiles_high ppu = not (eqb (bit_and ppu.ctrl_out 16) 0)
+
+abbrev pub sprite_high : Ppu → ℕ → Bool
+sprite_high ppu i = a12 (sprite_addr ppu (entry_of ppu i))
+
+-- A12 in dot `d`, 1 to 340, of a line that renders.
+abbrev pub line_level : Bool → (ℕ → Bool) → ℕ → Bool
+line_level tiles sprites d =
+  leb 4 ((d - 1) % 8) && cond (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles
+
+-- The cartridge after `n` dots from dot `x` on, in each of which it makes its own step first and then sees
+-- A12 at `level`.
+unfoldable pub dot_levels : (ℕ → Cart → Cart) → (ℕ → Bool) → ℕ → ℕ → Cart → Cart
+dot_levels _ _ _ zero c = c
+dot_levels own level x (suc n) c = dot_levels own level (suc x) n (see (level x) (own x c))
+
+pub dot_levels_zero :
+  (own : ℕ → Cart → Cart) (level : ℕ → Bool) (x : ℕ) (c : Cart) → dot_levels own level x 0 c ≡ c
+unfolding dot_levels
+dot_levels_zero _ _ _ _ = refl
+
+pub dot_levels_suc :
+  (own : ℕ → Cart → Cart) (level : ℕ → Bool) (x n : ℕ) (c : Cart) →
+  dot_levels own level x (suc n) c ≡ dot_levels own level (suc x) n (see (level x) (own x c))
+unfolding dot_levels
+dot_levels_suc _ _ _ _ _ = refl
+
+pub dot_levels_add :
+  (own : ℕ → Cart → Cart) (level : ℕ → Bool) (x m n : ℕ) (c : Cart) →
+  dot_levels own level x (m + n) c ≡ dot_levels own level (x + m) n (dot_levels own level x m c)
+unfolding dot_levels
+dot_levels_add own level x zero n c =
+  let e1 : zero + n ≡ n = omega in
+  let e2 : x ≡ x + zero = omega in
+  λ i. dot_levels own level (e2 i) (e1 i) c
+dot_levels_add own level x (suc m) n c =
+  let e1 : suc m + n ≡ suc (m + n) = omega in
+  let e2 : suc x + m ≡ x + suc m = omega in
+  let c1 = see (level x) (own x c) in
+  ap (λ k. dot_levels own level x k c) e1
+  ∙ dot_levels_add own level (suc x) m n c1
+  ∙ (λ i. dot_levels own level (e2 i) n (dot_levels own level (suc x) m c1))
+
+-- ---- Only the changes ----
+
+-- A cartridge on its way through a line, which has made its own steps for all dots below the number.
+abbrev pub OnWay : Type 0
+OnWay = ℕ × Cart
+
+-- In dot `d` A12 goes to `high`. The steps up to that dot come before.
+abbrev pub turn : (ℕ → Cart → Cart) → ℕ → Bool → OnWay → OnWay
+turn own d high w = (suc d, see high (own_steps own w.0 (suc d - w.0) w.1))
+
+-- It is high from dot `d` on and low again from dot `e` on.
+abbrev pub pulse : (ℕ → Cart → Cart) → ℕ → ℕ → OnWay → OnWay
+pulse own d e w = turn own e false (turn own d true w)
+
+-- The cartridge when it has come to dot `d`, whose step is still to be made.
+abbrev pub arrive : (ℕ → Cart → Cart) → ℕ → OnWay → Cart
+arrive own d w = own_steps own w.0 (d - w.0) w.1
+
+-- `n` sprites from sprite `i` on, each with its pattern in the upper half if `high` says so.
+unfoldable pub sprite_pulses : (ℕ → Cart → Cart) → (ℕ → Bool) → ℕ → ℕ → OnWay → OnWay
+sprite_pulses _ _ zero _ w = w
+sprite_pulses own high (suc n) i w =
+  sprite_pulses own high n (suc i) (cond (high i) (pulse own (8 * i + 261) (8 * i + 265) w) w)
+
+pub sprite_pulses_zero :
+  (own : ℕ → Cart → Cart) (high : ℕ → Bool) (i : ℕ) (w : OnWay) → sprite_pulses own high 0 i w ≡ w
+unfolding sprite_pulses
+sprite_pulses_zero _ _ _ _ = refl
+
+pub sprite_pulses_suc :
+  (own : ℕ → Cart → Cart) (high : ℕ → Bool) (n i : ℕ) (w : OnWay) →
+  sprite_pulses own high (suc n) i w
+    ≡ sprite_pulses own high n (suc i) (cond (high i) (pulse own (8 * i + 261) (8 * i + 265) w) w)
+unfolding sprite_pulses
+sprite_pulses_suc _ _ _ _ _ = refl
+
+-- The columns of a line, from dot `first` of the first of them on up to dot 256.
+abbrev pub column_turns : (ℕ → Cart → Cart) → ℕ → Bool → OnWay → OnWay
+column_turns own first tiles w =
+  let a = turn own first false w in
+  cond tiles (turn own 5 true a) a
+
+-- The sprites and the first two columns of the next line, from dot 261 on. A12 is low before.
+abbrev pub load_turns : (ℕ → Cart → Cart) → Bool → (ℕ → Bool) → OnWay → OnWay
+load_turns own tiles sprites w =
+  let c = sprite_pulses own sprites 8 0 w in
+  cond tiles (pulse own 325 337 c) c
+
+-- Dots 257 to 340 of a line.
+abbrev pub rest_turns : (ℕ → Cart → Cart) → Bool → (ℕ → Bool) → OnWay → OnWay
+rest_turns own tiles sprites w = load_turns own tiles sprites (turn own 257 false w)
+
+-- A whole line from dot `first` on, which is one of the first four.
+abbrev pub line_turns : (ℕ → Cart → Cart) → ℕ → Bool → (ℕ → Bool) → OnWay → OnWay
+line_turns own first tiles sprites w =
+  let a = turn own first false w in
+  load_turns own tiles sprites (cond tiles (pulse own 5 257 a) a)
+
+-- ---- Boards that watch A12 ----
+
+-- That a cartridge in one of the states `here` takes notice of nothing on the bus but A12, and of that
+-- only when it changes, and that its own steps leave the line as it is. It is plain as well.
+abbrev pub Watches : (Cart → Type 0) → (ℕ → Cart → Cart) → Type 0
+Watches here own =
+  PlainPicture OnBus here
+  × ((c : Cart) (a : ℕ) → OnBus a → here c → cart_ppu_addr c a ≡ see (a12 a) c)
+  × ((c : Cart) (a : ℕ) → OnBus a → here c → cart_ppu_read_state c a ≡ see (a12 a) c)
+  × ((c : Cart) (d : ℕ) → here c → here (own d c))
+  × ((c : Cart) (high : Bool) → here c → see high (see high c) ≡ see high c)
+  × ((c : Cart) (high : Bool) (d : ℕ) → here c → see high c ≡ c → see high (own d c) ≡ own d c)
+
+-- And that it takes no notice of a low of four dots either, from dot `d` on.
+abbrev pub SkipsShort : (Cart → Type 0) → (ℕ → Cart → Cart) → Type 0
+SkipsShort here own =
+  (c : Cart) (d : ℕ) → here c → see true c ≡ c →
+  see true (own_steps own (suc d) 4 (see false (own d c))) ≡ own_steps own d 5 c
+
+pub see_stays :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own → (high : Bool) (c : Cart) → here c →
+  here (see high c)
+see_stays here own ok high c hc =
+  let on_bus : OnBus (cond high 4096 0) = cond_holds OnBus high 4096 0 omega omega in
+  ok.0.0 c (cond high 4096 0) on_bus hc
+
+-- Where A12 stays as it stands, the dots leave the cartridge nothing but its own steps.
+flat :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (level : ℕ → Bool) (high : Bool) (n x : ℕ) (c : Cart) → here c → see high c ≡ c →
+  ((d : ℕ) → x ≤ d → d < x + n → level d ≡ high) →
+  let a = own_steps own x n c in
+  (dot_levels own level x n c ≡ a) × (see high a ≡ a) × here a
+unfolding dot_levels own_steps
+flat here own ok level high zero x c hc stands _ = (refl, stands, hc)
+flat here own ok level high (suc n) x c hc stands same =
+  let c1 = own x c in
+  let h1 : here c1 = ok.3 c x hc in
+  let s1 : see high c1 ≡ c1 = ok.5 c high x hc stands in
+  let one : see (level x) c1 ≡ c1 = ap (λ b. see b c1) (same x omega omega) ∙ s1 in
+  let rest = flat here own ok level high n (suc x) c1 h1 s1 (λ d a b. same d (omega (a)) (omega (b))) in
+  (ap (dot_levels own level (suc x) n) one ∙ rest.0, rest.1, rest.2)
+
+-- ---- A cartridge on its way ----
+
+further :
+  (own : ℕ → Cart → Cart) (x n : ℕ) (w : OnWay) → w.0 ≤ x →
+  arrive own (x + n) w ≡ own_steps own x n (arrive own x w)
+further own x n w h =
+  let e1 : x + n - w.0 ≡ x - w.0 + n = omega (h) in
+  let e2 : w.0 + (x - w.0) ≡ x = omega (h) in
+  ap (λ k. own_steps own w.0 k w.1) e1
+  ∙ own_steps_add own w.0 (x - w.0) n w.1
+  ∙ (λ i. own_steps own (e2 i) n (arrive own x w))
+
+next-step :
+  (own : ℕ → Cart → Cart) (x : ℕ) (w : OnWay) → w.0 ≤ x → arrive own (suc x) w ≡ own x (arrive own x w)
+unfolding own_steps
+next-step own x w h =
+  let e : suc x ≡ x + 1 = omega in
+  ap (λ k. arrive own k w) e ∙ further own x 1 w h
+
+later :
+  (own : ℕ → Cart → Cart) (level : ℕ → Bool) (first x y : ℕ) (c : Cart) → first ≤ x → x ≤ y →
+  dot_levels own level first (y - first) c
+    ≡ dot_levels own level x (y - x) (dot_levels own level first (x - first) c)
+later own level first x y c h1 h2 =
+  let e1 : y - first ≡ x - first + (y - x) = omega (h1, h2) in
+  let e2 : first + (x - first) ≡ x = omega (h1) in
+  ap (λ k. dot_levels own level first k c) e1
+  ∙ dot_levels_add own level first (x - first) (y - x) c
+  ∙ (λ i. dot_levels own level (e2 i) (y - x) (dot_levels own level first (x - first) c))
+
+-- That `w` has come to dot `x` with what the dots from `first` on make of `c`, and, for `Stands`, that A12
+-- is at `high` there.
+abbrev Comes : (Cart → Type 0) → (ℕ → Cart → Cart) → (ℕ → Bool) → ℕ → Cart → ℕ → OnWay → Type 0
+Comes here own level first c x w =
+  (first ≤ x) × (w.0 ≤ x) × here (arrive own x w)
+  × (arrive own x w ≡ dot_levels own level first (x - first) c)
+
+abbrev Stands : (Cart → Type 0) → (ℕ → Cart → Cart) → (ℕ → Bool) → ℕ → Cart → Bool → ℕ → OnWay → Type 0
+Stands here own level first c high x w =
+  Comes here own level first c x w × (see high (arrive own x w) ≡ arrive own x w)
+
+-- Up to dot `y` A12 stays at `high`.
+waits :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (level : ℕ → Bool) (first : ℕ) (c : Cart) (high : Bool) (x y : ℕ) (w : OnWay) →
+  x ≤ y → ((d : ℕ) → x ≤ d → d < y → level d ≡ high) →
+  Stands here own level first c high x w → Stands here own level first c high y w
+waits here own ok level first c high x y w hy same s =
+  let come = s.0 in
+  let a = arrive own x w in
+  let n = y - x in
+  let f = flat here own ok level high n x a come.2 s.1 (λ d h1 h2. same d h1 (omega (h2, hy))) in
+  let up : x + n ≡ y = omega (hy) in
+  let e : own_steps own x n a ≡ arrive own y w = sym (further own x n w come.1) ∙ ap (λ k. arrive own k w) up in
+  let made : arrive own y w ≡ dot_levels own level first (y - first) c =
+    sym e ∙ sym f.0 ∙ ap (dot_levels own level x n) come.3 ∙ sym (later own level first x y c come.0 hy) in
+  ((omega (come.0, hy), omega (come.1, hy), subst here e f.2, made), subst (λ k. see high k ≡ k) e f.1)
+
+-- In dot `x` it goes to `high`, and it stays there up to dot `y`.
+turns :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (level : ℕ → Bool) (first : ℕ) (c : Cart) (high : Bool) (x y : ℕ) (w : OnWay) →
+  x < y → ((d : ℕ) → x ≤ d → d < y → level d ≡ high) →
+  Comes here own level first c x w → Stands here own level first c high y (turn own x high w)
+turns here own ok level first c high x y w hy same come =
+  let a = arrive own x w in
+  let n = y - suc x in
+  let h1 : here (own x a) = ok.3 a x come.2 in
+  let k = see high (own x a) in
+  let hk : here k = see_stays here own ok high (own x a) h1 in
+  let sk : see high k ≡ k = ok.4 (own x a) high h1 in
+  let f = flat here own ok level high n (suc x) k hk sk (λ d a1 a2. same d (omega (a1)) (omega (a2, hy))) in
+  let e : own_steps own (suc x) n k ≡ arrive own y (turn own x high w) =
+    ap (λ q. own_steps own (suc x) n (see high q)) (sym (next-step own x w come.1)) in
+  let count : suc n ≡ y - x = omega (hy) in
+  let now : see (level x) (own x a) ≡ k = ap (λ b. see b (own x a)) (same x omega hy) in
+  let made : arrive own y (turn own x high w) ≡ dot_levels own level first (y - first) c =
+    sym e
+    ∙ sym f.0
+    ∙ ap (dot_levels own level (suc x) n) (sym now)
+    ∙ sym (dot_levels_suc own level x n a)
+    ∙ ap (λ m. dot_levels own level x m a) count
+    ∙ ap (dot_levels own level x (y - x)) come.3
+    ∙ sym (later own level first x y c come.0 (omega (hy))) in
+  ((omega (come.0, hy), omega (hy), subst here e f.2, made), subst (λ q. see high q ≡ q) e f.1)
+
+-- It is low for four dots and high again for four, which goes unnoticed.
+short :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own → SkipsShort here own →
+  (level : ℕ → Bool) (first : ℕ) (c : Cart) (x : ℕ) (w : OnWay) →
+  ((d : ℕ) → x ≤ d → d < x + 4 → level d ≡ false) → ((d : ℕ) → x + 4 ≤ d → d < x + 8 → level d ≡ true) →
+  Stands here own level first c true x w → Stands here own level first c true (x + 8) w
+short here own ok quick level first c x w low high s =
+  let come = s.0 in
+  let a = arrive own x w in
+  let fall = turn own x false w in
+  let s1 = turns here own ok level first c false x (x + 4) w omega low come in
+  let s2 = turns here own ok level first c true (x + 4) (x + 8) fall omega high s1.0 in
+  let n = x + 8 - suc (x + 4) in
+  let four : suc (x + 4) - suc x ≡ 4 = omega in
+  let three : n ≡ 3 = omega in
+  let five : suc (x + 4) ≡ x + 5 = omega in
+  let same : arrive own (x + 8) (turn own (x + 4) true fall) ≡ arrive own (x + 8) w =
+    (λ i. own_steps own (suc (x + 4)) n
+      (see true (own_steps own (suc x) (four i) (see false (next-step own x w come.1 i)))))
+    ∙ ap (own_steps own (suc (x + 4)) n) (quick a x come.2 s.1)
+    ∙ (λ i. own_steps own (five i) (three i) (own_steps own x 5 a))
+    ∙ sym (own_steps_add own x 5 3 a)
+    ∙ sym (further own x 8 w come.1) in
+  ((omega (come.0), omega (come.1), subst here same s2.0.2, sym same ∙ s2.0.3),
+   subst (λ q. see true q ≡ q) same s2.1)
+
+-- ---- The parts of a line ----
+
+level-low :
+  (tiles : Bool) (sprites : ℕ → Bool) (k d : ℕ) → 8 * k + 1 ≤ d → d < 8 * k + 5 →
+  line_level tiles sprites d ≡ false
+level-low tiles sprites k d h1 h2 =
+  let e : leb 4 ((d - 1) % 8) ≡ false = leb_no 4 ((d - 1) % 8) (omega (h1, h2)) in
+  λ i. e i && cond (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles
+
+level-high :
+  (tiles : Bool) (sprites : ℕ → Bool) (k d : ℕ) → 8 * k + 5 ≤ d → d < 8 * k + 9 →
+  line_level tiles sprites d ≡ cond (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles
+level-high tiles sprites k d h1 h2 =
+  let e : leb 4 ((d - 1) % 8) ≡ true = leb_yes 4 ((d - 1) % 8) (omega (h1, h2)) in
+  λ i. e i && cond (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles
+
+-- The second half of column `k` of the line, and that of one of the two columns after the sprites.
+level-tile :
+  (tiles : Bool) (sprites : ℕ → Bool) (k d : ℕ) → 8 * k + 5 ≤ d → d < 8 * k + 9 → (k < 32) ⊎ (40 ≤ k) →
+  line_level tiles sprites d ≡ tiles
+level-tile tiles sprites k d h1 h2 hk =
+  let out : (leb 257 d && leb d 320) ≡ false =
+    elim hk
+    [ inl before ↦ λ i. leb_no 257 d (omega (h2, before)) i && leb d 320
+    | inr after ↦ (λ i. leb 257 d && leb_no d 320 (omega (h1, after)) i) ∙ and_false (leb 257 d)
+    ] in
+  level-high tiles sprites k d h1 h2 ∙ cond_off (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles out
+
+level-sprite :
+  (tiles : Bool) (sprites : ℕ → Bool) (i d : ℕ) → i < 8 → 8 * i + 261 ≤ d → d < 8 * i + 265 →
+  line_level tiles sprites d ≡ sprites i
+level-sprite tiles sprites i d hi h1 h2 =
+  let e1 : leb 257 d ≡ true = leb_yes 257 d (omega (h1)) in
+  let e2 : leb d 320 ≡ true = leb_yes d 320 (omega (h2, hi)) in
+  let e3 : (d - 257) / 8 ≡ i = omega (h1, h2) in
+  level-high tiles sprites (i + 32) d (omega (h1)) (omega (h2))
+  ∙ (λ j. cond (e1 j && e2 j) (sprites (e3 j)) tiles)
+
+-- The columns after the first, with `n` still to come: nothing changes.
+columns-wait :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own → SkipsShort here own →
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (w : OnWay) → tiles ≡ true →
+  (n k : ℕ) → k + n ≡ 32 →
+  let level = line_level tiles sprites in
+  Stands here own level first c true (8 * k + 1) w → Stands here own level first c true 257 w
+columns-wait here own ok quick tiles sprites first c w on zero k e s =
+  let there : 8 * k + 1 ≡ 257 = omega (e) in
+  subst (λ x. Stands here own (line_level tiles sprites) first c true x w) there s
+columns-wait here own ok quick tiles sprites first c w on (suc n) k e s =
+  let level = line_level tiles sprites in
+  let x = 8 * k + 1 in
+  let one = short here own ok quick level first c x w
+    (λ d h1 h2. level-low tiles sprites k d h1 (omega (h2)))
+    (λ d h1 h2. level-tile tiles sprites k d (omega (h1)) (omega (h2)) (inl (omega (e))) ∙ on) s in
+  let there : x + 8 ≡ 8 * suc k + 1 = omega in
+  columns-wait here own ok quick tiles sprites first c w on n (suc k) (omega (e))
+    (subst (λ y. Stands here own level first c true y w) there one)
+
+-- `n` sprites from sprite `i` on.
+sprites-turn :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (n i : ℕ) (w : OnWay) → i + n ≡ 8 →
+  let level = line_level tiles sprites in
+  Stands here own level first c false (8 * i + 261) w →
+  Stands here own level first c false 325 (sprite_pulses own sprites n i w)
+unfolding sprite_pulses
+sprites-turn here own ok tiles sprites first c zero i w e s =
+  let there : 8 * i + 261 ≡ 325 = omega (e) in
+  subst (λ x. Stands here own (line_level tiles sprites) first c false x w) there s
+sprites-turn here own ok tiles sprites first c (suc n) i w e s =
+  let level = line_level tiles sprites in
+  let x = 8 * i + 261 in
+  let y = 8 * i + 265 in
+  let z = 8 * suc i + 261 in
+  let At : OnWay → Type 0 = Stands here own level first c false z in
+  let up = pulse own x y w in
+  let own_half : (d : ℕ) → x ≤ d → d < y → level d ≡ sprites i =
+    λ d h1 h2. level-sprite tiles sprites i d (omega (e)) h1 h2 in
+  let low : (d : ℕ) → y ≤ d → d < z → level d ≡ false =
+    λ d h1 h2. level-low tiles sprites (i + 33) d (omega (h1)) (omega (h2)) in
+  let one : At (cond (sprites i) up w) =
+    elim_bool (sprites i)
+      (λ h.
+        let s1 = turns here own ok level first c true x y w omega (λ d h1 h2. own_half d h1 h2 ∙ h) s.0 in
+        let s2 = turns here own ok level first c false y z (turn own x true w) omega low s1.0 in
+        subst At (sym (cond_on (sprites i) up w h)) s2)
+      (λ h.
+        let s1 = waits here own ok level first c false x y w omega (λ d h1 h2. own_half d h1 h2 ∙ h) s in
+        let s2 = waits here own ok level first c false y z w omega low s1 in
+        subst At (sym (cond_off (sprites i) up w h)) s2) in
+  sprites-turn here own ok tiles sprites first c n (suc i) (cond (sprites i) up w) (omega (e)) one
+
+-- From dot 261 to the end.
+loads-turn :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own → SkipsShort here own →
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (w : OnWay) →
+  let level = line_level tiles sprites in
+  Stands here own level first c false 261 w →
+  Stands here own level first c false 341 (load_turns own tiles sprites w)
+loads-turn here own ok quick tiles sprites first c w s =
+  let level = line_level tiles sprites in
+  let At : OnWay → Type 0 = Stands here own level first c false 341 in
+  let u = sprite_pulses own sprites 8 0 w in
+  let s1 : Stands here own level first c false 325 u =
+    sprites-turn here own ok tiles sprites first c 8 0 w refl s in
+  let up = pulse own 325 337 u in
+  let tile : (k d : ℕ) → 40 ≤ k → 8 * k + 5 ≤ d → d < 8 * k + 9 → level d ≡ tiles =
+    λ k d hk h1 h2. level-tile tiles sprites k d h1 h2 (inr hk) in
+  let low1 : (d : ℕ) → 329 ≤ d → d < 333 → level d ≡ false =
+    λ d h1 h2. level-low tiles sprites 41 d h1 h2 in
+  let low2 : (d : ℕ) → 337 ≤ d → d < 341 → level d ≡ false =
+    λ d h1 h2. level-low tiles sprites 42 d h1 h2 in
+  elim_bool tiles
+    (λ h.
+      let s2 = turns here own ok level first c true 325 329 u omega (λ d h1 h2. tile 40 d omega h1 h2 ∙ h) s1.0 in
+      let s3 = short here own ok quick level first c 329 (turn own 325 true u) low1
+        (λ d h1 h2. tile 41 d omega h1 h2 ∙ h) s2 in
+      let s4 = turns here own ok level first c false 337 341 (turn own 325 true u) omega low2 s3.0 in
+      subst At (sym (cond_on tiles up u h)) s4)
+    (λ h.
+      let s2 = waits here own ok level first c false 325 329 u omega (λ d h1 h2. tile 40 d omega h1 h2 ∙ h) s1 in
+      let s3 = waits here own ok level first c false 329 333 u omega low1 s2 in
+      let s4 = waits here own ok level first c false 333 337 u omega (λ d h1 h2. tile 41 d omega h1 h2 ∙ h) s3 in
+      let s5 = waits here own ok level first c false 337 341 u omega low2 s4 in
+      subst At (sym (cond_off tiles up u h)) s5)
+
+-- From dot `first` to dot 5, and on to dot 257 where the tiles are in the upper half.
+first-low :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (w : OnWay) → 1 ≤ first → first < 5 →
+  w.0 ≤ first → here c → arrive own first w ≡ c →
+  Stands here own (line_level tiles sprites) first c false 5 (turn own first false w)
+first-low here own ok tiles sprites first c w h1 h2 hw hc e =
+  let level = line_level tiles sprites in
+  let none : 0 ≡ first - first = omega in
+  let start : c ≡ dot_levels own level first (first - first) c =
+    sym (dot_levels_zero own level first c) ∙ ap (λ n. dot_levels own level first n c) none in
+  turns here own ok level first c false first 5 w h2
+    (λ d a b. level-low tiles sprites 0 d (omega (h1, a)) b)
+    (omega, hw, subst here (sym e) hc, e ∙ start)
+
+columns-high :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own → SkipsShort here own →
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (w : OnWay) → tiles ≡ true →
+  let level = line_level tiles sprites in
+  Stands here own level first c false 5 w → Stands here own level first c true 257 (turn own 5 true w)
+columns-high here own ok quick tiles sprites first c w on s =
+  let level = line_level tiles sprites in
+  let up = turn own 5 true w in
+  let s1 = turns here own ok level first c true 5 9 w omega
+    (λ d a b. level-tile tiles sprites 0 d a b (inl omega) ∙ on) s.0 in
+  columns-wait here own ok quick tiles sprites first c up on 31 1 refl s1
+
+-- The first 256 dots where the tiles are in the lower half: A12 stays low, also in the four dots after.
+columns-low :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (w : OnWay) (y : ℕ) → tiles ≡ false →
+  5 ≤ y → y ≤ 261 →
+  let level = line_level tiles sprites in
+  Stands here own level first c false 5 w → Stands here own level first c false y w
+columns-low here own ok tiles sprites first c w y off h1 h2 s =
+  let level = line_level tiles sprites in
+  waits here own ok level first c false 5 y w h1
+    (λ d a b.
+      let k = (d - 1) / 8 in
+      elim_bool (leb 4 ((d - 1) % 8))
+        (λ h.
+          let half : 4 ≤ (d - 1) % 8 = (leb-eq-true_iff 4 ((d - 1) % 8)).0 h in
+          let l1 : 8 * k + 5 ≤ d = omega (half, a) in
+          let l2 : d < 8 * k + 9 = omega (a) in
+          level-tile tiles sprites k d l1 l2 (inl (omega (l1, b, h2))) ∙ off)
+        (λ h. λ i. h i && cond (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles))
+    s
+
+-- ---- A line ----
+
+-- Dots `first` to 256 of a line.
+pub columns_in_turns :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own → SkipsShort here own →
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (w : OnWay) → 1 ≤ first → first < 5 →
+  w.0 ≤ first → here c → arrive own first w ≡ c →
+  dot_levels own (line_level tiles sprites) first (257 - first) c ≡ arrive own 257 (column_turns own first tiles w)
+columns_in_turns here own ok quick tiles sprites first c w h1 h2 hw hc e =
+  let a = turn own first false w in
+  let up = turn own 5 true a in
+  let s = first-low here own ok tiles sprites first c w h1 h2 hw hc e in
+  elim_bool tiles
+    (λ h.
+      let r = columns-high here own ok quick tiles sprites first c a h s in
+      sym r.0.3 ∙ ap (arrive own 257) (sym (cond_on tiles up a h)))
+    (λ h.
+      let r = columns-low here own ok tiles sprites first c a 257 h omega omega s in
+      sym r.0.3 ∙ ap (arrive own 257) (sym (cond_off tiles up a h)))
+
+-- Dots 257 to 340.
+pub rest_in_turns :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own → SkipsShort here own →
+  (tiles : Bool) (sprites : ℕ → Bool) (c : Cart) (w : OnWay) →
+  w.0 ≤ 257 → here c → arrive own 257 w ≡ c →
+  dot_levels own (line_level tiles sprites) 257 84 c ≡ arrive own 341 (rest_turns own tiles sprites w)
+rest_in_turns here own ok quick tiles sprites c w hw hc e =
+  let level = line_level tiles sprites in
+  let s = turns here own ok level 257 c false 257 261 w omega (λ d a b. level-low tiles sprites 32 d a b)
+    (omega, hw, subst here (sym e) hc, e ∙ sym (dot_levels_zero own level 257 c)) in
+  let r = loads-turn here own ok quick tiles sprites 257 c (turn own 257 false w) s in
+  sym r.0.3
+
+-- A whole line from one of its first four dots on.
+pub line_in_turns :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own → SkipsShort here own →
+  (tiles : Bool) (sprites : ℕ → Bool) (first : ℕ) (c : Cart) (w : OnWay) → 1 ≤ first → first < 5 →
+  w.0 ≤ first → here c → arrive own first w ≡ c →
+  dot_levels own (line_level tiles sprites) first (341 - first) c
+    ≡ arrive own 341 (line_turns own first tiles sprites w)
+line_in_turns here own ok quick tiles sprites first c w h1 h2 hw hc e =
+  let level = line_level tiles sprites in
+  let At : OnWay → Type 0 = Stands here own level first c false 261 in
+  let a = turn own first false w in
+  let up = pulse own 5 257 a in
+  let s = first-low here own ok tiles sprites first c w h1 h2 hw hc e in
+  let half : At (cond tiles up a) =
+    elim_bool tiles
+      (λ h.
+        let s1 = columns-high here own ok quick tiles sprites first c a h s in
+        let s2 = turns here own ok level first c false 257 261 (turn own 5 true a) omega
+          (λ d x y. level-low tiles sprites 32 d x y) s1.0 in
+        subst At (sym (cond_on tiles up a h)) s2)
+      (λ h.
+        let s1 = columns-low here own ok tiles sprites first c a 261 h omega omega s in
+        subst At (sym (cond_off tiles up a h)) s1) in
+  let r = loads-turn here own ok quick tiles sprites first c (cond tiles up a) half in
+  sym r.0.3
