@@ -1,0 +1,224 @@
+//! Boards with a counter of the processor's cycles of their own: copies of
+//! Famicom Disk System games (`board::disk`) and clones of the VRC4
+//! (`board::vrcclone`). What `plain` and `own` ask about them.
+#![dialect(Rust)]
+
+use crate::board::disk::{Disk, DiskKind};
+use crate::board::vrcclone::{VrcClone, VrcCloneKind};
+use crate::many;
+use crate::own::{vrc24_quiet, FOREVER};
+
+// Disk copies.
+
+/// Where 1 KiB of the processor's space lies: in RAM, in ROM, or nowhere.
+fn place(b: &Disk, addr: u16) -> (u8, usize) {
+    if let Some(at) = b.ram_shown(addr) {
+        (1, at)
+    } else if b.has_rom(addr) {
+        (2, b.page(addr) * 2048 + (addr & 0x07FF) as usize)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Whether the 4 KiB from `addr` on are one piece.
+fn whole(b: &Disk, addr: u16) -> bool {
+    let (kind, first) = place(b, addr);
+    let mut same = true;
+    let mut n: u16 = 1;
+    while n < 4 {
+        let (other, at) = place(b, addr + n * 0x400);
+        same = same && other == kind && (kind == 0 || at == first + n as usize * 0x400);
+        n += 1;
+    }
+    same
+}
+
+pub fn disk_program(b: &Disk) -> u8 {
+    let mut mask: u8 = 0;
+    let mut n: u16 = 0;
+    while n < 8 {
+        if whole(b, 0x8000 + n * 0x1000) {
+            mask |= 1 << n;
+        }
+        n += 1;
+    }
+    match b.kind {
+        // Pieces of 256 bytes of RAM.
+        DiskKind::M539 => mask & 0xDE,
+        // Reads there switch the banks.
+        DiskKind::M554 => mask & 0x2F,
+        _ => mask,
+    }
+}
+
+pub fn disk_ram(b: &Disk) -> bool {
+    match b.kind {
+        DiskKind::M539 => false,
+        _ => whole(b, 0x6000) && whole(b, 0x7000),
+    }
+}
+
+/// Whether writes to the RAM there, if it shows, do nothing else.
+pub fn disk_takes(b: &Disk) -> bool {
+    match b.kind {
+        DiskKind::M56 | DiskKind::M106 | DiskKind::M309 | DiskKind::M303 | DiskKind::M346 | DiskKind::M548
+        | DiskKind::M103 => true,
+        _ => false,
+    }
+}
+
+pub fn disk_hears_reads(b: &Disk) -> bool {
+    match b.kind {
+        DiskKind::M554 => true,
+        _ => false,
+    }
+}
+
+pub fn disk_quiet(b: &Disk) -> u32 {
+    let count = b.irq_count as u32;
+    match b.kind {
+        DiskKind::M106 => return if b.irq_on && count < 0xFFFF { 0xFFFE - count } else { FOREVER },
+        _ => if !b.irq_on { return FOREVER; },
+    }
+    match b.kind {
+        DiskKind::M303 => count,
+        DiskKind::M40 | DiskKind::M40Multi | DiskKind::M50 => 0xFFF - (count & 0xFFF),
+        DiskKind::M42 => (if count < 0x6000 { 0x5FFF } else { 0x7FFF }) - (count & 0x7FFF),
+        DiskKind::M548 => 639 - count % 640,
+        _ => if b.irq_pending { FOREVER } else { (b.period() - 1).saturating_sub(count) },
+    }
+}
+
+pub fn disk_clock(b: &mut Disk, n: u32) {
+    let count = b.irq_count as u32;
+    match b.kind {
+        DiskKind::M106 => {
+            b.irq_count = if count + n > 0xFFFF { 0xFFFF } else { (count + n) as u16 };
+            return;
+        }
+        _ => if !b.irq_on || n == 0 { return; },
+    }
+    match b.kind {
+        DiskKind::M303 => {
+            b.irq_on = n <= count;
+            b.irq_pending = b.irq_pending || n > count;
+            b.irq_count = count.saturating_sub(n) as u16;
+        }
+        _ => {
+            b.irq_pending = b.irq_pending || count + n >= b.period();
+            b.irq_count = ((count + n) % b.period()) as u16;
+        }
+    }
+}
+
+// Clones of the VRC4.
+
+/// Whether the eight pattern banks agree in some of their lines, for a board
+/// that has them for the program too, by the picture chip's address.
+fn agree(b: &VrcClone, lines: usize) -> bool {
+    let first = b.vrc.chr_bank(0) & lines;
+    let mut same = true;
+    let mut n: u16 = 1;
+    while n < 8 {
+        same = same && b.vrc.chr_bank(n << 10) & lines == first;
+        n += 1;
+    }
+    same
+}
+
+pub fn vrc_program(b: &VrcClone) -> u8 {
+    let plain = match b.kind {
+        VrcCloneKind::M362 => agree(b, 0x180),
+        VrcCloneKind::M398 => !b.has(0, 0x80) || agree(b, 0x04),
+        VrcCloneKind::M520 => agree(b, 0x08),
+        _ => true,
+    };
+    if plain { 0xFF } else { 0 }
+}
+
+pub fn vrc_takes(b: &VrcClone) -> bool {
+    if b.own_ram() {
+        return true;
+    }
+    match b.kind {
+        // Registers there, or no RAM.
+        VrcCloneKind::M183 | VrcCloneKind::M384 | VrcCloneKind::M447 | VrcCloneKind::M448 | VrcCloneKind::M450
+        | VrcCloneKind::M525 | VrcCloneKind::M528 | VrcCloneKind::M542 => false,
+        _ => !many::is_vrc2(&b.vrc) && b.vrc.prg_ram_enable,
+    }
+}
+
+/// Whether the picture chip's writes switch its pattern banks, or its address
+/// is what the board counts.
+pub fn vrc_watches(b: &VrcClone) -> bool {
+    match b.kind {
+        VrcCloneKind::M544 | VrcCloneKind::M272 => true,
+        _ => false,
+    }
+}
+
+/// Clocks until the count is a multiple of `step`, which is a power of two.
+fn to_multiple(count: u16, step: u32) -> u32 {
+    step - (count as u32 & (step - 1))
+}
+
+pub fn vrc_quiet(b: &VrcClone) -> u32 {
+    let runs = b.byte(1) != 0;
+    match b.kind {
+        VrcCloneKind::M308 => if runs { to_multiple(b.count, 0x800) - 1 } else { FOREVER },
+        VrcCloneKind::M273 => if runs { to_multiple(b.count, 0x80) - 1 } else { FOREVER },
+        VrcCloneKind::M524 => if runs { to_multiple(b.count, 0x400) - 1 } else { FOREVER },
+        VrcCloneKind::M222 => if b.count & 0x0200 == 0 { before_64(b.count) } else { FOREVER },
+        VrcCloneKind::M272 => FOREVER,
+        _ => vrc24_quiet(&b.vrc),
+    }
+}
+
+/// Clocks before the one that brings a counter of seven bits to 64.
+fn before_64(count: u16) -> u32 {
+    (63u32.wrapping_sub(count as u32)) & 0x7F
+}
+
+pub fn vrc_clock(b: &mut VrcClone, n: u32) {
+    match b.kind {
+        VrcCloneKind::M308 => step_by(b, n, 0x800, 0x0FFF),
+        VrcCloneKind::M273 => step_by(b, n, 0x80, 0x00FF),
+        VrcCloneKind::M524 => step_by(b, n, 0x400, 0x07FF),
+        VrcCloneKind::M222 => clock_222(b, n),
+        VrcCloneKind::M272 => {}
+        _ => many::clock_vrc24(&mut b.vrc, n),
+    }
+}
+
+/// Clocks for a board where something happens only when the count comes to a
+/// multiple of `step`.
+fn step_by(b: &mut VrcClone, n: u32, step: u32, mask: u16) {
+    let mut left = if b.byte(1) != 0 { n } else { 0 };
+    while left > 0 {
+        let idle = to_multiple(b.count, step) - 1;
+        let k = if idle < left { idle } else { left };
+        b.count = b.count.wrapping_add(k as u16) & mask;
+        left -= k;
+        if left > 0 {
+            b.cpu_clock();
+            left -= 1;
+        }
+    }
+}
+
+fn clock_222(b: &mut VrcClone, n: u32) {
+    let mut left = n;
+    while left > 0 && b.count & 0x0200 == 0 {
+        let idle = before_64(b.count);
+        let k = if idle < left { idle } else { left };
+        if k > 0 {
+            b.count = b.count.wrapping_add(k as u16) & 0x007F;
+        }
+        left -= k;
+        if left > 0 {
+            b.cpu_clock();
+            left -= 1;
+        }
+    }
+}

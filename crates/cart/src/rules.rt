@@ -3,6 +3,7 @@
 #![dialect(Rust)]
 
 use crate::{Board, Cart, Mirroring, Mmc3Revision};
+use crate::board::fcg::{Fcg, FcgKind};
 use crate::board::latch::{latch_has_ram, latch_selected, Latch, LatchKind};
 use crate::board::mmc3::Mmc3;
 use crate::board::ntbank::{Ntbank, NtbankKind};
@@ -10,15 +11,14 @@ use crate::board::paged::{Paged, PagedKind};
 use crate::board::mmc5_sound::MODE;
 use crate::board::mmc5::vram_byte;
 use crate::many;
+use crate::plain;
+use crate::probe;
 use crate::watch;
 
 /// Whether reads at 0x8000 and up depend only on the banks and change nothing.
 pub fn steady_reads(cart: &Cart) -> bool {
     match &cart.board {
-        // With small pattern banks, the picture chip's address may pick the
-        // outer bank.
-        Board::Mmc1(b) => b.control & 0x10 == 0 || (b.chr_bank0 ^ b.chr_bank1) & 0x10 == 0,
-        Board::Nrom | Board::Uxrom(_) | Board::Cnrom(_) | Board::Mmc3(_) | Board::Axrom(_)
+        Board::Mmc1(_) | Board::Nrom | Board::Uxrom(_) | Board::Cnrom(_) | Board::Mmc3(_) | Board::Axrom(_)
         | Board::Bnrom(_) | Board::Nina001(_) | Board::Gxrom(_) | Board::ColorDreams(_) | Board::Cprom(_)
         | Board::Camerica(_) | Board::Mmc24(_) | Board::Action53(_)
         | Board::Irem78(_) | Board::Txsrom(_) | Board::Unrom180(_) | Board::Latch(_) => true,
@@ -32,12 +32,28 @@ pub fn steady_reads(cart: &Cart) -> bool {
     }
 }
 
+/// Which of the eight pages from 0x8000 on are such, the first in bit 0.
+pub fn steady_pages(cart: &Cart) -> u8 {
+    if steady_reads(cart) { 0xFF } else { plain::program(cart) }
+}
+
 /// Whether the same holds for 0x6000 to 0x7FFF.
 pub fn steady_ram(cart: &Cart) -> bool {
     match &cart.board {
-        Board::Fcg(_) | Board::Txsrom(_) => false,
+        // With small pattern banks, the picture chip's address may pick the
+        // line that switches the RAM off on some boards.
+        Board::Mmc1(b) => b.control & 0x10 == 0 || (b.chr_bank0 ^ b.chr_bank1) & 0x10 == 0,
+        Board::Fcg(b) => jump2(b),
         Board::Paged(b) => paged_ram(b),
-        _ => true,
+        _ => plain::ram(cart),
+    }
+}
+
+/// Whether a Bandai board has RAM where others have a serial EEPROM.
+fn jump2(b: &Fcg) -> bool {
+    match b.kind {
+        FcgKind::Jump2 => true,
+        _ => false,
     }
 }
 
@@ -62,9 +78,20 @@ pub fn takes_writes(cart: &Cart) -> bool {
         Board::Mmc5(b) => b.prg_ram_writable(),
         Board::Vrc24(b) => if many::is_vrc2(b) { !cart.prg_ram.is_empty() } else { b.prg_ram_enable },
         Board::Fme7(b) => b.prg0_ctrl & 0xC0 == 0xC0,
-        Board::Ntbank(b) => b.ram_writable(0x6000) && b.ram_writable(0x6800) && b.ram_writable(0x7000) && b.ram_writable(0x7800),
+        Board::Ntbank(b) => !licensed(b) && b.ram_writable(0x6000) && b.ram_writable(0x6800) && b.ram_writable(0x7000) && b.ram_writable(0x7800),
         Board::Paged(b) => paged_ram(b) && b.ram_writable(),
         Board::Latch(b) => latch_has_ram(b.kind) && !latch_selected(b.kind, 0x6000) && !latch_selected(b.kind, 0x7000),
+        // See `plain::after_block`.
+        Board::Mmc1(b) => cart.rom.header.mapper == 155 || b.prg_bank & 0x10 == 0,
+        Board::Fcg(b) => jump2(b) && b.regs[13] & 0x20 != 0,
+        _ => plain::takes(cart),
+    }
+}
+
+/// Whether the board has a chip that writes there wake up.
+fn licensed(b: &Ntbank) -> bool {
+    match b.kind {
+        NtbankKind::Sunsoft4Dual => true,
         _ => false,
     }
 }
@@ -73,21 +100,17 @@ pub fn takes_writes(cart: &Cart) -> bool {
 /// nothing on the board but what the last address decides or, on MMC2 and
 /// MMC4, what `pages::after_read` does.
 pub fn plain_picture(cart: &Cart) -> bool {
-    let four = match cart.rom.header.mirroring {
-        Mirroring::FourScreen => true,
-        _ => false,
-    };
-    !four && (match &cart.board {
+    match &cart.board {
         Board::Nrom | Board::Mmc1(_) | Board::Uxrom(_) | Board::Cnrom(_) | Board::Axrom(_)
         | Board::Mmc3(_) | Board::Bnrom(_) | Board::Nina001(_) | Board::Gxrom(_) | Board::ColorDreams(_) | Board::Cprom(_)
         | Board::Camerica(_) | Board::Action53(_) | Board::Mmc24(_) | Board::Mmc5(_)
         | Board::Irem78(_) | Board::Unrom180(_) => true,
         Board::Latch(b) => match b.kind {
-            LatchKind::M77 | LatchKind::M96 => false,
+            LatchKind::M96 => false,
             _ => !b.chr_disabled(),
         },
-        _ => many::known(cart),
-    })
+        _ => many::known(cart) || plain::picture(cart),
+    }
 }
 
 /// Whether a write to the cartridge changes nothing that the picture chip
@@ -154,18 +177,18 @@ fn other(cart: &Cart, addr: u16, data: u8) -> bool {
             let which = (addr & 0x0F) as usize;
             which >= 10 || which == 8 || b.regs[which] == data
         }
-        Board::Ntbank(b) => ntbank(b, addr, data),
+        Board::Ntbank(b) => ntbank(b, &cart.rom.prg, addr, data),
         Board::Paged(b) => {
             let mut after = *b;
             after.cpu_write_reg(addr, data);
-            same_paged(b, &after, cart.rom.header.mirroring)
+            (many::known(cart) || addr < 0xC000) && same_paged(b, &after, cart.rom.header.mirroring)
         }
         Board::Latch(b) => {
             let mut after = *b;
             after.cpu_write(&cart.rom.prg, &mut none, addr, data);
             same_latch(b, &after)
         }
-        _ => false,
+        _ => probe::passes(cart, addr, data),
     }
 }
 
@@ -187,15 +210,14 @@ fn mmc3(b: &Mmc3, addr: u16, data: u8) -> bool {
     }
 }
 
-fn ntbank(b: &Ntbank, addr: u16, data: u8) -> bool {
+fn ntbank(b: &Ntbank, prg: &[u8], addr: u16, data: u8) -> bool {
     if let NtbankKind::N163 = b.kind {
         let index = ((addr >> 11) & 0x0F) as usize;
         return addr < 0x8000 || index == 12 || index >= 14 || b.regs[index] == data
             || index == 13 && (b.regs[13] ^ data) & 0xC0 == 0;
     }
-    let none: [u8; 0] = [];
     let mut after = *b;
-    after.cpu_write_reg(&none, addr, data);
+    after.cpu_write_reg(prg, addr, data);
     let mut same = true;
     let mut slot: usize = 0;
     while slot < 12 {

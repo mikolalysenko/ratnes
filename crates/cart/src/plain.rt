@@ -1,0 +1,313 @@
+//! Boards with nothing but banks: which of their pages are plain memory.
+//!
+//! A page of the processor's space is 4 KiB and stands in a table as one
+//! place in ROM or RAM, so it is plain only if every address in it reads the
+//! byte at the same distance from that place, and reading changes nothing.
+#![dialect(Rust)]
+
+use crate::{Board, Cart};
+use crate::board::autochr::{AutoChr, AutoChrKind};
+use crate::board::event::Event;
+use crate::board::lone::{Lone, LoneKind};
+use crate::board::menu::{Menu, MenuKind};
+use crate::board::mmc3chip_flash;
+use crate::board::mmc1multi::{Mmc1Multi, Mmc1MultiKind};
+use crate::board::multi::{Multi, MultiKind};
+use crate::board::ntbank::{Ntbank, NtbankKind};
+use crate::board::ntbank_flash::IDENTIFY;
+use crate::board::outer::{Outer, OuterKind};
+use crate::board::paged::PagedKind;
+use crate::board::vrcclone::VrcCloneKind;
+use crate::clones;
+use crate::inner;
+use crate::own;
+use crate::plain_mmc3;
+use crate::rules;
+
+/// Which pages at 0x8000 and up are plain, the first one in bit 0. A page
+/// that has no memory at all, or RAM, may count as plain.
+pub fn program(cart: &Cart) -> u8 {
+    match &cart.board {
+        Board::Multi(b) => multi(b),
+        Board::Menu(b) => if menu_pads(b) { 0 } else { 0xFF },
+        Board::Outer(b) => outer(b),
+        Board::Lone(b) => lone(b),
+        Board::Mmc1Multi(_) => 0xFF,
+        // Pages that the program has written over are left out by `as_image`.
+        Board::Ntbank(_) => if own::alone(cart) { 0xFF } else { 0 },
+        Board::Event(b) => if event_steady(b) && !own::turns(cart) { 0xFF } else { 0 },
+        Board::Paged(b) => match b.kind {
+            // Its fourth bank is another one for a few addresses.
+            PagedKind::M246 => if b.byte(3) & 0x10 != 0 { 0xFF } else { 0x7F },
+            _ => 0xFF,
+        },
+        Board::Disk(b) => clones::disk_program(b),
+        Board::VrcClone(b) => clones::vrc_program(b),
+        Board::AutoChr(b) => auto_chr(b),
+        // Two of its pages have the numbers of a character in them.
+        Board::Vrc5(_) => 0xDF,
+        _ => plain_mmc3::program(cart),
+    }
+}
+
+/// Whether the page tables may have all of 0x6000 to 0x7FFF.
+pub fn ram(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Multi(b) => match b.kind {
+            MultiKind::M188 | MultiKind::M212 => false,
+            _ => true,
+        },
+        Board::Outer(b) => match b.kind {
+            OuterKind::M289 => false,
+            _ => true,
+        },
+        // Ports, and memories of 2 KiB.
+        Board::Lone(b) => match b.kind {
+            LoneKind::M55 | LoneKind::M99 | LoneKind::M216 | LoneKind::M515 | LoneKind::M517 | LoneKind::M170 => false,
+            _ => true,
+        },
+        Board::Disk(b) => clones::disk_ram(b),
+        _ => plain_mmc3::ram(cart),
+    }
+}
+
+/// Whether writes to RAM there do nothing else, but for what `after_block`
+/// makes up for.
+pub fn takes(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Multi(b) => b.has_ram(),
+        Board::Menu(b) => b.has_ram() && (match b.kind {
+            MenuKind::M279 => false,
+            _ => true,
+        }),
+        // Two of them hear addresses up to 0x7FFF.
+        Board::Outer(b) => b.has_ram() && (match b.kind {
+            OuterKind::M294 | OuterKind::M487 => false,
+            _ => true,
+        }),
+        Board::Lone(b) => b.writes_low_ram(0x6000) && (match b.kind {
+            LoneKind::M400 => false,
+            _ => true,
+        }),
+        Board::Mmc1Multi(b) => b.ram_enabled() && !hears_ram(b),
+        Board::Event(b) => b.mmc1.prg_bank & 0x10 == 0,
+        Board::Vrc5(_) | Board::AutoChr(_) => true,
+        Board::Disk(b) => clones::disk_takes(b),
+        Board::VrcClone(b) => clones::vrc_takes(b),
+        _ => plain_mmc3::takes(cart),
+    }
+}
+
+/// Whether the picture chip's reads depend only on the banks and change
+/// nothing.
+pub fn picture(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Multi(_) | Board::Menu(_) | Board::Outer(_) | Board::Mmc1Multi(_) => true,
+        Board::Lone(b) => !b.chr_missing(cart.rom.chr.len()),
+        Board::Event(_) | Board::Paged(_) | Board::Disk(_) | Board::Pic(_) => true,
+        Board::VrcClone(b) => !clones::vrc_watches(b),
+        _ => own::alone(cart) || plain_mmc3::picture(cart),
+    }
+}
+
+/// Whether no interrupt of the board's depends on the picture chip.
+pub fn still(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Multi(_) | Board::Menu(_) | Board::Outer(_) | Board::Lone(_) | Board::Mmc1Multi(_) => true,
+        Board::MultiChip(_) => inner::mmc3(cart).is_none(),
+        Board::Event(b) => event_steady(b),
+        Board::Vrc5(_) | Board::Disk(_) | Board::AutoChr(_) | Board::Pic(_) => true,
+        Board::VrcClone(b) => match b.kind {
+            VrcCloneKind::M272 => false,
+            _ => true,
+        },
+        _ => own::alone(cart),
+    }
+}
+
+/// What a block of instructions leaves on the board whose last access was at
+/// `last`: the MMC1 remembers that the cycle before was a write.
+pub fn after_block(cart: &mut Cart, last: u16, wrote: bool) {
+    if !wrote || last < 0x6000 {
+        return;
+    }
+    match &mut cart.board {
+        Board::Mmc1(b) => b.write_cooldown = 1,
+        Board::Mmc1Multi(b) => b.mmc1.write_cooldown = 1,
+        Board::Event(b) => b.mmc1.write_cooldown = 1,
+        _ => {}
+    }
+}
+
+/// Whether what the program finds at 0x6000 and up now depends on where the
+/// picture chip looked last.
+pub fn looks(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Mmc1(_) => !rules::steady_ram(cart),
+        Board::Lone(b) => match b.kind {
+            LoneKind::M331 => lone(b) == 0,
+            _ => false,
+        },
+        Board::Mmc3Port(_) | Board::Mmc3Clone(_) | Board::Mmc3Ext(_) | Board::Mmc3Multi(_) => {
+            plain_mmc3::program(cart) != 0xFF
+        }
+        Board::VrcClone(b) => clones::vrc_program(b) == 0,
+        _ => false,
+    }
+}
+
+/// Whether any read of the program's may switch a bank that `program` calls
+/// plain, or one of the picture chip's.
+pub fn hears_reads(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Multi(b) => match b.kind {
+            MultiKind::M234 => true,
+            _ => false,
+        },
+        Board::Lone(b) => match b.kind {
+            LoneKind::M175 => true,
+            _ => false,
+        },
+        Board::Ntbank(b) => match b.kind {
+            NtbankKind::Gtrom => true,
+            _ => false,
+        },
+        Board::Disk(b) => clones::disk_hears_reads(b),
+        _ => false,
+    }
+}
+
+/// Whether a read at `addr` may, on a board with `hears_reads`.
+pub fn hears_read(cart: &Cart, addr: u16) -> bool {
+    match &cart.board {
+        Board::Multi(_) | Board::Lone(_) => addr >= 0xF000,
+        Board::Disk(_) => addr >= 0xC000,
+        Board::Ntbank(_) => addr >= 0x5000 && addr < 0x8000,
+        _ => false,
+    }
+}
+
+/// Whether the board hears what the program writes to the controllers.
+pub fn hears_out(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Lone(b) => match b.kind {
+            LoneKind::M99 => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn multi(b: &Multi) -> u8 {
+    let lines = b.lines();
+    let pads = match b.kind {
+        MultiKind::M227Pads => lines & 0x400 != 0,
+        MultiKind::M242 | MultiKind::M242Two | MultiKind::M59 => lines & 0x100 != 0,
+        _ => false,
+    };
+    match b.kind {
+        // Reads near the end switch its banks.
+        MultiKind::M234 => 0x7F,
+        _ => if pads { 0 } else { 0xFF },
+    }
+}
+
+/// Whether the pads on the board are in some of the address lines.
+fn menu_pads(b: &Menu) -> bool {
+    let lines = b.lines();
+    match b.kind {
+        MenuKind::M380 => lines & 0x100 != 0,
+        MenuKind::M449 => lines & 0x200 != 0,
+        MenuKind::M519 => lines & 0x40 != 0,
+        _ => false,
+    }
+}
+
+fn outer(b: &Outer) -> u8 {
+    match b.kind {
+        OuterKind::M236 | OuterKind::M236Ram => if b.byte(1) & 0x30 == 0x10 { 0 } else { 0xFF },
+        OuterKind::M237 => if b.byte(0) & 0x01 != 0 { 0 } else { 0xFF },
+        // The bank shows in what 0xE000 reads.
+        OuterKind::M533 => 0xBF,
+        _ => 0xFF,
+    }
+}
+
+/// Whether the lines that the MMC1 has for pattern banks do not follow the
+/// picture chip's address.
+fn event_steady(b: &Event) -> bool {
+    b.mmc1.control & 0x10 == 0 || (b.mmc1.chr_bank0 ^ b.mmc1.chr_bank1) & 0x1E == 0
+}
+
+fn auto_chr(b: &AutoChr) -> u8 {
+    match b.kind {
+        // Its banks have 1 KiB, and are apart in two of three modes.
+        AutoChrKind::M257 => if b.has(0, 0x10) { 0xFF } else if b.has(0, 0x40) { 0x03 } else { 0 },
+        _ => 0xFF,
+    }
+}
+
+fn lone(b: &Lone) -> u8 {
+    match b.kind {
+        // The picture chip's address picks one of two banks.
+        LoneKind::M331 => if (b.byte(0) ^ b.byte(1)) & 0x07 == 0 { 0xFF } else { 0 },
+        LoneKind::M175 => 0x7F,
+        LoneKind::M553 => 0xF0,
+        _ => 0xFF,
+    }
+}
+
+/// Whether the outer bank's register is where the RAM is.
+fn hears_ram(b: &Mmc1Multi) -> bool {
+    match b.kind {
+        Mmc1MultiKind::M323 | Mmc1MultiKind::M404 | Mmc1MultiKind::M461 | Mmc1MultiKind::M550 => true,
+        _ => false,
+    }
+}
+
+// Boards whose program can be written over, by the program itself. What it
+// changed lies over the ROM (`board::ntbank_flash`, `board::mmc3chip_flash`).
+
+/// Whether the program's memory is such a chip.
+pub fn rewritable(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Ntbank(b) => is_flash(b) && b.rewritable(),
+        Board::Mmc3Chip(b) => b.rewritable(),
+        _ => false,
+    }
+}
+
+fn is_flash(b: &Ntbank) -> bool {
+    match b.kind {
+        NtbankKind::Unrom512 | NtbankKind::Gtrom => true,
+        _ => false,
+    }
+}
+
+/// Where the chip's byte for `addr` lies in the program ROM, None while it
+/// shows something else. It does so from the write that changes a byte until
+/// `own::turns` ends.
+pub fn chip_at(cart: &Cart, addr: u16) -> Option<usize> {
+    match &cart.board {
+        Board::Ntbank(b) => if b.is_busy() || b.byte(IDENTIFY) != 0 { None } else { Some(b.chip_address(cart.rom.prg.len(), addr)) },
+        Board::Mmc3Chip(b) => {
+            if b.is_busy() || b.byte(mmc3chip_flash::IDENTIFY) != 0 { None } else { Some(b.chip_address(cart.rom.prg.len(), addr)) }
+        }
+        _ => None,
+    }
+}
+
+/// Whether the 4 KiB from `at` on are still what the ROM image has.
+pub fn as_image(cart: &Cart, at: usize) -> bool {
+    if cart.vram.len() < at + 4097 {
+        return false;
+    }
+    let over: &[u8] = &cart.vram[at + 1..at + 4097];
+    let mut any: u8 = 0;
+    let mut n: usize = 0;
+    while n < 4096 {
+        any |= over[n];
+        n += 1;
+    }
+    any == 0
+}

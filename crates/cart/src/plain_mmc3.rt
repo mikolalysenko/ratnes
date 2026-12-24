@@ -1,0 +1,184 @@
+//! Boards built around an MMC3: which of their pages are plain memory. The
+//! questions are those of `plain`.
+#![dialect(Rust)]
+
+use crate::{Board, Cart};
+use crate::board::counted::{Counted, CountedKind};
+use crate::board::mmc3::Mmc3;
+use crate::board::mmc3chip::Mmc3ChipKind;
+use crate::board::mmc3clone::{Mmc3Clone, Mmc3CloneKind};
+use crate::board::mmc3ext::Mmc3Ext;
+use crate::board::mmc3multi::{is_fixed, Mmc3Multi, Mmc3MultiKind};
+use crate::board::mmc3port::{Mmc3Port, Mmc3PortKind};
+use crate::board::mmc3vram::Mmc3VramKind;
+use crate::board::mmc3x::{Mmc3x, Mmc3xKind};
+use crate::jy_many;
+
+pub fn program(cart: &Cart) -> u8 {
+    match &cart.board {
+        // What a chip that can be written over shows is found by `plain::chip_at`.
+        Board::Mmc3Chip(b) => match b.kind {
+            Mmc3ChipKind::M292 => 0,
+            _ => 0xFF,
+        },
+        Board::Txsrom(_) | Board::Mmc3x(_) | Board::Mmc3Vram(_) | Board::Jy(_) => 0xFF,
+        Board::Mmc3Port(b) => port(b),
+        Board::Mmc3Clone(b) => clone(b),
+        Board::Mmc3Ext(b) => ext(b, cart.rom.prg.len()),
+        Board::Mmc3Multi(b) => multi(b),
+        Board::MultiChip(b) => if b.joined() { 0 } else { 0xFF },
+        // Weak bits at 0x8E80, 0xBE80, 0xCE80 and 0xFE80.
+        Board::Counted(b) => match b.kind {
+            CountedKind::M328 => 0x66,
+            _ => 0xFF,
+        },
+        _ => 0,
+    }
+}
+
+pub fn ram(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Mmc3x(b) => match b.kind {
+            // A lock changes what the RAM gives.
+            Mmc3xKind::M254 => b.byte(4) != 0 || b.byte(0) == 0,
+            _ => true,
+        },
+        Board::Mmc3Clone(b) => match b.kind {
+            Mmc3CloneKind::M238 => false,
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// Whether the MMC3 lets the program write to the RAM.
+fn open(b: &Mmc3) -> bool {
+    b.prg_ram_enable && !b.prg_ram_write_protect
+}
+
+pub fn takes(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Txsrom(b) => open(&b.mmc3),
+        Board::Mmc3x(b) => b.has_ram() && open(&b.mmc3) && !hears_ram(b),
+        Board::Mmc3Port(b) => open(&b.mmc3),
+        Board::Mmc3Clone(b) => open(&b.mmc3) && (match b.kind {
+            Mmc3CloneKind::M238 => false,
+            // Registers at 0x6800.
+            Mmc3CloneKind::M208 => b.byte(15) == 1,
+            _ => true,
+        }),
+        Board::Mmc3Ext(b) => {
+            if b.is_aa6023() { b.byte(15) & 0x01 != 0 } else { b.more_ram() || !b.mmc3.prg_ram_write_protect }
+        }
+        Board::Mmc3Multi(b) => b.has_ram() && b.ram_on() && !b.mmc3.prg_ram_write_protect && (!b.reached() || b.locked()),
+        Board::Mmc3Vram(b) => b.ram_open(),
+        Board::MultiChip(_) | Board::Counted(_) => true,
+        Board::Jy(b) => jy_many::takes(b),
+        _ => false,
+    }
+}
+
+/// Whether the board's own register is where the RAM is, or a part of it.
+fn hears_ram(b: &Mmc3x) -> bool {
+    match b.kind {
+        Mmc3xKind::M52 | Mmc3xKind::M52Ram | Mmc3xKind::M52Wide | Mmc3xKind::M262 => true,
+        _ => false,
+    }
+}
+
+pub fn picture(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Txsrom(_) | Board::Mmc3x(_) | Board::Mmc3Port(_) | Board::Mmc3Ext(_) | Board::Mmc3Multi(_)
+        | Board::MultiChip(_) => true,
+        // Banks that the picture chip's reads or writes switch.
+        Board::Mmc3Clone(b) => match b.kind {
+            Mmc3CloneKind::M165 | Mmc3CloneKind::M195 => false,
+            _ => true,
+        },
+        // Tiles in the program ROM, with their lines crossed.
+        Board::Mmc3Vram(b) => match b.kind {
+            Mmc3VramKind::M269 => false,
+            _ => true,
+        },
+        // One switches its banks by all that is on the bus.
+        Board::Mmc3Chip(b) => match b.kind {
+            Mmc3ChipKind::M292 => false,
+            _ => true,
+        },
+        Board::Counted(b) => !guards(b),
+        Board::Jy(b) => jy_many::picture(b),
+        _ => false,
+    }
+}
+
+/// Whether mapper 168 may hide a part of its patterns.
+fn guards(b: &Counted) -> bool {
+    match b.kind {
+        CountedKind::M168 => b.byte(1) == 0 && b.byte(0) & 0x08 != 0,
+        _ => false,
+    }
+}
+
+/// Whether all eight pattern banks agree in some of their lines. If they do,
+/// it is all the same where the picture chip looks.
+fn agree(b: &Mmc3, lines: usize) -> bool {
+    let first = b.chr_bank(0) & lines;
+    let mut same = true;
+    let mut n: u16 = 1;
+    while n < 8 {
+        same = same && b.chr_bank(n << 10) & lines == first;
+        n += 1;
+    }
+    same
+}
+
+fn port(b: &Mmc3Port) -> u8 {
+    let plain = match b.kind {
+        Mmc3PortKind::M353 => b.byte(0) & 0x03 < 2 || agree(&b.mmc3, 0x80),
+        // The program's own reads switch the banks.
+        Mmc3PortKind::M383 => b.byte(0) & 0x30 != 0,
+        _ => true,
+    };
+    if plain { 0xFF } else { 0 }
+}
+
+fn clone(b: &Mmc3Clone) -> u8 {
+    let crossed = match b.kind {
+        Mmc3CloneKind::M513 => !agree(&b.mmc3, 0xC0),
+        _ => false,
+    };
+    if !crossed {
+        return 0xFF;
+    }
+    let mut mask: u8 = 0;
+    let mut slot: usize = 0;
+    while slot < 4 {
+        if is_fixed(&b.mmc3, slot) {
+            mask |= 0x03 << (slot * 2);
+        }
+        slot += 1;
+    }
+    mask
+}
+
+fn ext(b: &Mmc3Ext, len: usize) -> u8 {
+    if !b.is_aa6023() {
+        return 0xFF;
+    }
+    let board = b.byte(15);
+    // The picture chip's address in the bank, or a second ROM picked by it.
+    let looks = b.has(5, 0x10) || board == 6 || board == 7;
+    // The program's lowest address line in the bank, above 32 MiB.
+    let odd = board < 2 && !b.has(1, 0x01) && !b.has(3, 0x01) && !(len <= 0x200_0000 && len & (len - 1) == 0);
+    if len == 0 || looks || odd { 0 } else { 0xFF }
+}
+
+fn multi(b: &Mmc3Multi) -> u8 {
+    let mixed = match b.kind {
+        Mmc3MultiKind::M126 | Mmc3MultiKind::M422 | Mmc3MultiKind::M534 => b.has(1, 0x01),
+        Mmc3MultiKind::M339 => b.has(0, 0x80),
+        Mmc3MultiKind::M458 => if b.byte(7) == 1 { b.has(0, 0x80) } else { b.has(0, 0x20) },
+        _ => false,
+    };
+    if mixed || b.pads().is_some() { 0 } else { 0xFF }
+}
