@@ -18,6 +18,8 @@ pub mod look;
 pub mod pages;
 pub mod quiet;
 
+use apu::Apu;
+use apu::held::{self, Held};
 use cpu::block;
 use nes::{Input, Nes, Output};
 
@@ -32,25 +34,32 @@ pub struct Quick {
     /// Cycles from now in which nobody but the processor has a say: neither a chip nor the cartridge
     /// moves an interrupt line or asks for a byte, and no vertical blank begins.
     left: u32,
+    /// If `Output::want_audio`, the sound chip's levels in each cycle, in runs of equal ones. They come
+    /// after those in `Output::audio`, which gets no more of them. The host takes them away.
+    pub heard: Vec<Held>,
 }
 
 impl Quick {
     pub fn new() -> Quick {
-        Quick { map: pages::nothing(), owed: 0, behind: 0, left: 0 }
+        Quick { map: pages::nothing(), owed: 0, behind: 0, left: 0, heard: Vec::new() }
     }
 }
 
-/// `Nes::run_frame`. A cartridge that `pages::find` can't map is left to it.
+/// `Nes::run_frame`, but that the sound goes to [`Quick::heard`]. A cartridge that `pages::find` can't
+/// map is left to it.
 pub fn run_frame(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output)
-    ensures exec_sem { specs.nes_run_frame_post nes.old nes.new out.old out.new input }
+    ensures exec_sem {
+        specs.nes_run_frame_post nes.old nes.new
+            (specs.told quick.old.heard out.old) (specs.told quick.new.heard out.new) input
+    }
 {
-    if !pages::covers(&nes.cart) {
+    if !out.want_audio && !pages::covers(&nes.cart) {
         nes.run_frame(input, out);
         return;
     }
     quick.owed = 0;
     quick.behind = 0;
-    look_ahead(nes, quick, input, out.want_audio);
+    look_ahead(nes, quick, input);
     let frame = nes.counters.vblanks;
     while nes.counters.vblanks == frame {
         advance(nes, quick, input, out);
@@ -60,12 +69,10 @@ pub fn run_frame(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Outpu
 
 /// Goes on by a block of cycles, or by one where no block can start.
 pub fn advance(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output)
-    requires ahead { specs.Ahead quick.old nes.old out.old input }
-    ensures ahead { specs.Ahead quick.new nes.new out.new input }
+    requires ahead { specs.Ahead quick.old nes.old input }
+    ensures ahead { specs.Ahead quick.new nes.new input }
     ensures went {
-        specs.Went input
-            (specs.real quick.old.owed quick.old.behind nes.old out.old)
-            (specs.real quick.new.owed quick.new.behind nes.new out.new)
+        specs.Went input (specs.real quick.old nes.old out.old) (specs.real quick.new nes.new out.new)
     }
     ensures shorter {
         nes.new.counters.vblanks ≡ nes.old.counters.vblanks
@@ -77,30 +84,58 @@ pub fn advance(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output)
     }
     settle(nes, quick, out);
     nes.cycle(input, out);
-    look_ahead(nes, quick, input, out.want_audio);
+    hear(&mut quick.heard, out);
+    look_ahead(nes, quick, input);
 }
 
 /// Lets both chips catch up.
 fn settle(nes: &mut Nes, quick: &mut Quick, out: &mut Output)
-    ensures sem { (nes.new, out.new) ≡ specs.real quick.old.owed quick.old.behind nes.old out.old }
+    ensures sem { (nes.new, specs.told quick.new.heard out.new) ≡ specs.real quick.old nes.old out.old }
     ensures done { (quick.new.owed ≡ 0) × (quick.new.behind ≡ 0) }
 {
-    apu::many::advance(&mut nes.apu, quick.behind);
+    sound(&mut nes.apu, quick.behind, out.want_audio, &mut quick.heard);
     lag::picture(nes, quick.owed, out);
     quick.owed = 0;
     quick.behind = 0;
 }
 
-/// Finds out for how many cycles nobody but the processor has a say. Nothing may be behind.
-fn look_ahead(nes: &Nes, quick: &mut Quick, input: Input, want_audio: bool)
-    requires settled { (quick.old.owed ≡ 0) × (quick.old.behind ≡ 0) }
-    ensures settled { (quick.new.owed ≡ 0) × (quick.new.behind ≡ 0) }
-    ensures ahead {
-        (out : specs.Output) → out.want_audio ≡ want_audio → specs.Ahead quick.new nes.now out input
+/// The sound chip's part of `cycles` cycles, and what it lets be heard in them if somebody `listens`.
+fn sound(apu: &mut Apu, cycles: u32, listens: bool, heard: &mut Vec<Held>)
+    ensures sem { apu.new ≡ specs.apu_clocks cycles apu.old }
+    ensures heard {
+        specs.expand heard.new
+            ≡ specs.cond listens (specs.expand heard.old ++ specs.levels_each cycles apu.old) (specs.expand heard.old)
     }
 {
+    if listens {
+        held::record(apu, cycles, heard);
+    } else {
+        apu::many::advance(apu, cycles);
+    }
+}
+
+/// What a cycle has let be heard, which is the last thing in `out` if somebody listens, goes to the
+/// others.
+fn hear(heard: &mut Vec<Held>, out: &mut Output)
+    ensures moved { specs.Moved heard.old out.old heard.new out.new }
+{
+    if !out.want_audio {
+        return;
+    }
+    if let Some(levels) = out.audio.pop() {
+        held::add(heard, levels, 1);
+    }
+}
+
+/// Finds out for how many cycles nobody but the processor has a say. Nothing may be behind.
+fn look_ahead(nes: &Nes, quick: &mut Quick, input: Input)
+    requires settled { (quick.old.owed ≡ 0) × (quick.old.behind ≡ 0) }
+    ensures settled { (quick.new.owed ≡ 0) × (quick.new.behind ≡ 0) }
+    ensures heard { quick.new.heard ≡ quick.old.heard }
+    ensures ahead { specs.Ahead quick.new nes.now input }
+{
     quick.left = 0;
-    if input.reset || nes.reset_held || want_audio || !nes.cpu.sync() {
+    if input.reset || nes.reset_held || !nes.cpu.sync() {
         return;
     }
     if !quiet::dma_idle(&nes.dma) || !pages::covers(&nes.cart) {
