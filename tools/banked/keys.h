@@ -9,24 +9,36 @@
 #include <string.h>
 
 #define KEYS_MAX 64
-typedef struct { uint16_t a[KEYS_MAX]; uint8_t v[KEYS_MAX]; int n; } Keys;
+typedef struct { uint16_t a[KEYS_MAX], when[KEYS_MAX]; uint8_t v[KEYS_MAX], is[KEYS_MAX]; int n; } Keys; /* when: 1 more than the address, 0: always */
 
-static inline int keys_list(char *t, Keys *k) { /* HEX[:MASK],.. ; v holds the masks */
+/* HEX[:MASK][?ADDR[=VAL]],.. ; v holds the masks. A byte with ? counts only while RAM[ADDR] has the value, or any but 0, and
+ * is taken as 0 else: say so of what an object leaves behind when it is gone. */
+static inline int keys_list(char *t, Keys *k) {
     for (char *p = strtok(t, ","); p; p = strtok(0, ",")) {
         char *end;
-        unsigned long a = strtoul(p, &end, 16), m = *end == ':' ? strtoul(end + 1, &end, 16) : 0xFFu;
-        if (k->n == KEYS_MAX || *end || end == p || a >= BK_RAM || m > 0xFFu) return 0;
+        unsigned long a = strtoul(p, &end, 16), m = 0xFFu, when = 0, is = 0;
+        if (end == p) return 0;
+        if (*end == ':') m = strtoul(end + 1, &end, 16);
+        if (*end == '?') when = strtoul(end + 1, &end, 16) + 1u;
+        if (when && *end == '=') is = strtoul(end + 1, &end, 16);
+        if (k->n == KEYS_MAX || *end || a >= BK_RAM || m > 0xFFu || when > BK_RAM || is > 0xFFu) return 0;
         k->a[k->n] = (uint16_t)a;
+        k->when[k->n] = (uint16_t)when;
+        k->is[k->n] = (uint8_t)is;
         k->v[k->n++] = (uint8_t)m;
     }
     return k->n > 0;
 }
-static inline void keys_take(const Keys *k, const uint8_t *m, uint8_t *b) { for (int i = 0; i < k->n; i++) b[i] = m[k->a[i]] & k->v[i]; }
+static inline int keys_count(const Keys *k, int i, const uint8_t *m) {
+    return !k->when[i] || (k->is[i] ? m[k->when[i] - 1] == k->is[i] : m[k->when[i] - 1] != 0);
+}
+static inline void keys_take(const Keys *k, const uint8_t *m, uint8_t *b) { for (int i = 0; i < k->n; i++) b[i] = keys_count(k, i, m) ? m[k->a[i]] & k->v[i] : 0; }
 static inline int keys_conditions(char *t, Keys *k) { /* ADDR=VAL,.. */
     for (char *p = strtok(t, ","); p; p = strtok(0, ",")) {
         unsigned a, v;
         if (k->n == KEYS_MAX || sscanf(p, "%x=%x", &a, &v) != 2 || a >= BK_RAM) return 0;
         k->a[k->n] = (uint16_t)a;
+        k->when[k->n] = 0;
         k->v[k->n++] = (uint8_t)v;
     }
     return k->n > 0;
