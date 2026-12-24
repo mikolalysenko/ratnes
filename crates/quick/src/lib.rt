@@ -22,6 +22,7 @@ mod line;
 mod lines;
 mod follow;
 pub mod pages;
+mod ports;
 pub mod quiet;
 mod rises;
 mod run;
@@ -523,27 +524,75 @@ fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> u32 {
     quick.pages.map.irq = irq;
     quick.pages.map.status = quick.status;
     quick.pages.map.status_until = quick.status_until.saturating_sub(quick.owed);
+    let plain = !nes.ports.strobe && !nes.ports.out_strobe && !quick.shared;
     let mut total: u32 = 0;
+    let mut held = Held { cycles: 0, polled: 0 };
     loop {
         let ran = block::run(&mut nes.cpu, &mut nes.ram, &nes.cart.rom.prg, &mut nes.cart.prg_ram, &quick.pages.map, budget - total);
         if ran.cycles == 0 {
             break;
         }
         block::hold_lines(&mut nes.cpu, nmi, irq);
-        book(nes, quick, ran, input);
         total += ran.cycles;
         // A controller's port has no say in the interrupts or in what the
         // other chips do.
-        if budget - total < 2 || !poll(nes, quick, input, nmi, irq) {
-            break;
+        if plain && budget - total >= 2 && port_next(nes, quick) {
+            lag::settle_bus(nes, &quick.pages.map, ran);
+            held.take(ran);
+            ports::read(nes, input, nmi, irq);
+            held.cycles += 1;
+            total += 1;
+        } else {
+            settle(nes, quick, &mut held);
+            book(nes, quick, ran, input);
+            if budget - total < 2 || !poll(nes, quick, input, nmi, irq) {
+                break;
+            }
+            total += 1;
         }
-        total += 1;
         if !block::ready(&nes.cpu, nmi, irq) {
             break;
         }
-        quick.pages.map.status_until = quick.status_until.saturating_sub(quick.owed);
+        quick.pages.map.status_until = quick.status_until.saturating_sub(quick.owed + held.cycles);
     }
+    settle(nes, quick, &mut held);
     total
+}
+
+/// Cycles of a block that the console's counters and the cartridge haven't
+/// had yet, and one more than the cycle in it of the last read of the status
+/// register, 0 if there was none.
+struct Held {
+    cycles: u32,
+    polled: u32,
+}
+
+impl Held {
+    fn take(&mut self, ran: Ran) {
+        if ran.polled != 0 {
+            self.polled = self.cycles + ran.polled;
+        }
+        self.cycles += ran.cycles;
+    }
+}
+
+/// Whether the processor reads a controller's port next, and the board takes
+/// no notice.
+fn port_next(nes: &Nes, quick: &Quick) -> bool {
+    let pins = nes.cpu.pins();
+    !pins.write && pins.addr & 0xFFFE == 0x4016 && quick.pages.ignores(&nes.cart, pins.addr)
+}
+
+/// Gives the counters and the cartridge the cycles that are held.
+fn settle(nes: &mut Nes, quick: &mut Quick, held: &mut Held) {
+    if held.cycles == 0 {
+        return;
+    }
+    lag::pass(nes, held.cycles);
+    cart::timing::apart(&mut nes.cart, held.cycles);
+    count(quick, Ran { cycles: held.cycles, last: 0, wrote: false, polled: held.polled });
+    held.cycles = 0;
+    held.polled = 0;
 }
 
 /// `step` for a read of a controller's port, or a write to the picture chip
