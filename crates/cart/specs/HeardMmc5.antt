@@ -1,0 +1,317 @@
+-- The MMC5's two pulses from change to change. https://www.nesdev.org/wiki/MMC5_audio
+--
+-- Between two steps of the envelopes and length counters nothing but the places in the waves moves, and those move
+-- when a timer runs out. The timers count in every second cycle.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.cart.specs.Boards use mmc5_vram_byte
+from Rattle.cart.specs.Cart use cart_sound
+from Rattle.cart.specs.HeardWaves use
+    Runs, flat_runs, heard_by, ring, turns_halved, wave_flat, wave_from, wave_runs
+from Rattle.cart.specs.Iterate use either, if_true
+from Rattle.cart.specs.ManyCells use turns
+from Rattle.cart.specs.ManyMmc5 use mmc5_sound_clocks
+from Rattle.cart.specs.ManyParts use cart_sounded
+from Rattle.cart.specs.ManyPulses use Bytes, mmc5_converter_after, mmc5_half, mmc5_pulse_after
+from Rattle.cart.specs.Sound use mmc5_high, mmc5_pulse, vram_word
+from Rattle.cart.types use
+    Board, Cart,
+    board-sound-Sound as Sound,
+    board-sound-SoundChip as SoundChip,
+    streams-Wave as Wave
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌≡◌, ◌≤◌, ◌||◌, ◌⊎◌
+from native.Bits use bit_and-le_right, bit_and-two-pow-sub-one
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- What `src/streams.rt` works out
+-- ============================================================================
+
+-- Cycles before the one with the next step of the envelopes. None on another board, nor if a pulse isn't at one of
+-- the eight places of its wave.
+abbrev pub mmc5_ready : List ℕ → Bool
+mmc5_ready v = leb 1055 (length v) && ltb (mmc5_vram_byte v 1033) 8 && ltb (mmc5_vram_byte v 1043) 8
+
+abbrev pub mmc5_room : Cart → ℕ
+mmc5_room c =
+    elim c.board [
+        Board.Mmc5 _ ↦ cond (mmc5_ready c.vram) (7423 - vram_word c.vram 1052) 0
+        | _ ↦ 0
+    ]
+
+-- The timer runs out in cycle `mmc5_first`, and then every `mmc5_every` cycles.
+abbrev pub mmc5_first : (v : List ℕ) (at : ℕ) → ℕ
+mmc5_first v at = 2 * vram_word v (at + 3) + 1 - mmc5_half v
+
+abbrev pub mmc5_every : (v : List ℕ) (at : ℕ) → ℕ
+mmc5_every v at = 2 * (bit_and (vram_word v (at + 1)) 2047 + 1)
+
+-- From place 1 on so many of the eight steps are high, or low with the last duty.
+abbrev pub mmc5_up : (duty : ℕ) → ℕ
+mmc5_up duty = cond (eqb duty 0) 1 (cond (eqb duty 2) 4 2)
+
+abbrev pub mmc5_volume : (v : List ℕ) (at : ℕ) → ℕ
+mmc5_volume v at =
+    let control = mmc5_vram_byte v at in
+    cond (not (eqb (bit_and control 16) 0)) (bit_and control 15) (mmc5_vram_byte v (at + 9))
+
+abbrev pub mmc5_quiet : (v : List ℕ) (at : ℕ) → Bool
+mmc5_quiet v at = eqb (mmc5_vram_byte v (at + 6)) 0 || eqb (mmc5_volume v at) 0
+
+abbrev pub mmc5_inner : (v : List ℕ) (at : ℕ) → ℕ
+mmc5_inner v at = cond (eqb (mmc5_vram_byte v at / 64) 3) 0 (mmc5_volume v at)
+
+abbrev pub mmc5_outer : (v : List ℕ) (at : ℕ) → ℕ
+mmc5_outer v at = cond (eqb (mmc5_vram_byte v at / 64) 3) (mmc5_volume v at) 0
+
+abbrev pub mmc5_step : (v : List ℕ) (at : ℕ) → ℕ
+mmc5_step v at = bit_and (mmc5_vram_byte v (at + 5) + 7) 7
+
+abbrev pub mmc5_wave : (v : List ℕ) (at : ℕ) → Wave
+mmc5_wave v at =
+    cond (mmc5_quiet v at) wave_flat
+        (wave_from (mmc5_first v at) (mmc5_every v at) (mmc5_step v at) (mmc5_up (mmc5_vram_byte v at / 64)) 8
+            (mmc5_inner v at) (mmc5_outer v at))
+
+-- The level of the pulse at `at` after so many steps, and after cycle `i`.
+abbrev pub mmc5_told : (v : List ℕ) (at : ℕ) → ℕ → ℕ
+mmc5_told v at k =
+    cond (mmc5_quiet v at) 0
+        (ring (mmc5_step v at) (mmc5_up (mmc5_vram_byte v at / 64)) 8 (mmc5_inner v at) (mmc5_outer v at) k)
+
+abbrev pub mmc5_voice : (v : List ℕ) (at : ℕ) → ℕ → ℕ
+mmc5_voice v at = heard_by (mmc5_first v at) (mmc5_every v at) (mmc5_told v at)
+
+-- ============================================================================
+-- The wave of a duty as a ring
+-- ============================================================================
+
+seven : (x : ℕ) → bit_and x 7 ≡ x % 8
+seven x = bit_and-two-pow-sub-one 3 x
+
+within_ring : (p t last : ℕ) → p < 8 → last < 8
+    → (leb 1 ((p + t) % 8) && leb ((p + t) % 8) last) ≡ ltb ((bit_and (p + 7) 7 + t) % 8) last
+within_ring p t last small few =
+    let same : ((p + t) % 8 + 7) % 8 ≡ (bit_and (p + 7) 7 + t) % 8 = omega only (seven (p + 7)) in
+    let low : (p + t) % 8 < 8 = omega in
+    one ((p + t) % 8) low ∙ ap (λ (x : ℕ). ltb x last) same
+  where
+    one : (q : ℕ) → q < 8 → (leb 1 q && leb q last) ≡ ltb ((q + 7) % 8) last
+    one zero less =
+        let past : ltb 7 last ≡ false = grind only (few) in
+        sym past
+    one (suc q) less =
+        let there : (suc q + 7) % 8 ≡ q = omega only (less) in
+        let on : (leb 1 (suc q) && leb (suc q) last) ≡ ltb q last = grind in
+        on ∙ sym (ap (λ (x : ℕ). ltb x last) there)
+
+up_small : (duty : ℕ) → (0 < mmc5_up duty) × (mmc5_up duty < 8)
+up_small duty = three (eqb duty 0) (eqb duty 2)
+  where
+    three : (a b : Bool) → (0 < cond a 1 (cond b 4 2)) × (cond a 1 (cond b 4 2) < 8)
+    three true b = (omega, omega)
+    three false true = (omega, omega)
+    three false false = (omega, omega)
+
+-- Which of the two levels it is.
+which_level : (none last within : Bool) (volume : ℕ)
+    → cond (none || not (cond last (not within) within)) 0 volume
+        ≡ cond (none || eqb volume 0) 0 (cond within (cond last 0 volume) (cond last volume 0))
+which_level none last within volume =
+    elim (either (eqb volume 0)) [
+        inl quiet ↦
+            let is : volume ≡ 0 = grind only (quiet) in
+            let both : (none || eqb volume 0) ≡ true = grind only (quiet) in
+            ap (λ (x : ℕ). cond (none || not (cond last (not within) within)) 0 x) is
+            ∙ every (none || not (cond last (not within) within))
+            ∙ sym (if_true 0 (cond within (cond last 0 volume) (cond last volume 0)) both)
+        | inr loud ↦
+            loud_level none last within
+            ∙ ap (λ (b : Bool). cond (none || b) 0 (cond within (cond last 0 volume) (cond last volume 0))) (sym loud)
+    ]
+  where
+    every : (b : Bool) → ◌≡◌ {A = ℕ} (cond b 0 0) 0
+    every true = refl
+    every false = refl
+
+    loud_level : (none last within : Bool)
+        → cond (none || not (cond last (not within) within)) 0 volume
+            ≡ cond (none || false) 0 (cond within (cond last 0 volume) (cond last volume 0))
+    loud_level true last within = refl
+    loud_level false true true = refl
+    loud_level false true false = refl
+    loud_level false false true = refl
+    loud_level false false false = refl
+
+-- A pulse with the registers of `v`, `t` steps later.
+pulse_told : (v w : List ℕ) (at t : ℕ) → mmc5_vram_byte v (at + 5) < 8
+    → mmc5_vram_byte w at ≡ mmc5_vram_byte v at
+    → mmc5_vram_byte w (at + 6) ≡ mmc5_vram_byte v (at + 6)
+    → mmc5_vram_byte w (at + 9) ≡ mmc5_vram_byte v (at + 9)
+    → mmc5_vram_byte w (at + 5) ≡ (mmc5_vram_byte v (at + 5) + t) % 8
+    → mmc5_pulse w at ≡ mmc5_told v at t
+pulse_told v w at t small control left level place =
+    let duty : ℕ = mmc5_vram_byte v at / 64 in
+    (λ i.
+        cond (eqb (left i) 0 || not (mmc5_high (control i / 64) (place i))) 0
+            (cond (not (eqb (bit_and (control i) 16) 0)) (bit_and (control i) 15) (level i)))
+    ∙ ap
+        (λ (b : Bool).
+            cond (eqb (mmc5_vram_byte v (at + 6)) 0 || not (cond (eqb duty 3) (not b) b)) 0 (mmc5_volume v at))
+        (within_ring (mmc5_vram_byte v (at + 5)) t (mmc5_up duty) small (up_small duty).1)
+    ∙ which_level (eqb (mmc5_vram_byte v (at + 6)) 0) (eqb duty 3)
+        (ltb ((mmc5_step v at + t) % 8) (mmc5_up duty)) (mmc5_volume v at)
+
+-- ============================================================================
+-- What the chip puts out
+-- ============================================================================
+
+abbrev Pulse : ℕ → Type 0
+Pulse at = (at ≡ 1028) ⊎ (at ≡ 1038)
+
+half_small : (v : List ℕ) → mmc5_half v < 2
+half_small v = below (eqb (mmc5_vram_byte v 1054) 0)
+  where
+    below : (b : Bool) → cond b 0 1 < 2
+    below true = omega
+    below false = omega
+
+-- After cycle `i`.
+pulse_after : (i at : ℕ) (v : List ℕ) → Pulse at → Bytes v → 1055 ≤ length v
+    → vram_word v 1052 + suc i ≤ 7423 → mmc5_vram_byte v (at + 5) < 8
+    → mmc5_pulse (mmc5_sound_clocks (suc i) v) at ≡ mmc5_voice v at i
+pulse_after i at v which bytes long early place =
+    let some : 0 < suc i = omega in
+    let after = mmc5_pulse_after (suc i) at v which some bytes long early place in
+    let times : ℕ = turns (vram_word v (at + 3)) (bit_and (vram_word v (at + 1)) 2047) ((suc i + mmc5_half v) / 2) in
+    pulse_told v (mmc5_sound_clocks (suc i) v) at times place after.0 after.1 after.2 after.3
+    ∙ ap (mmc5_told v at)
+        (turns_halved (vram_word v (at + 3)) (bit_and (vram_word v (at + 1)) 2047) (mmc5_half v) i (half_small v))
+
+-- Before the first one.
+pub pulse_now : (at : ℕ) (v : List ℕ) → mmc5_vram_byte v (at + 5) < 8 → mmc5_pulse v at ≡ mmc5_told v at 0
+pulse_now at v place =
+    let same : mmc5_vram_byte v (at + 5) ≡ (mmc5_vram_byte v (at + 5) + 0) % 8 = omega only (place) in
+    pulse_told v v at 0 place refl refl refl same
+
+-- The wave tells how it goes on.
+pub mmc5_runs : (at until : ℕ) (v : List ℕ) → until ≤ 4294967295
+    → Runs (mmc5_voice v at) 0 until (mmc5_wave v at) (mmc5_told v at 0)
+mmc5_runs at until v short =
+    let duty : ℕ = mmc5_vram_byte v at / 64 in
+    let step : ℕ = mmc5_step v at in
+    let every : ℕ = mmc5_every v at in
+    let few : bit_and (vram_word v (at + 1)) 2047 ≤ 2047 = bit_and-le_right (vram_word v (at + 1)) 2047 in
+    let some : 0 < every = omega in
+    let short_enough : 8 * every ≤ 1048576 = omega only (few) in
+    let less : step ≤ 7 = bit_and-le_right (mmc5_vram_byte v (at + 5) + 7) 7 in
+    let inside : step < 8 = omega only (less) in
+    let now : (step + 0) % 8 ≡ step = omega only (inside) in
+    choose (mmc5_quiet v at) some (up_small duty).0 (up_small duty).1 inside short_enough now
+  where
+    choose : (quiet : Bool)
+        → 0 < mmc5_every v at
+        → 0 < mmc5_up (mmc5_vram_byte v at / 64)
+        → mmc5_up (mmc5_vram_byte v at / 64) < 8
+        → mmc5_step v at < 8
+        → 8 * mmc5_every v at ≤ 1048576
+        → (mmc5_step v at + 0) % 8 ≡ mmc5_step v at
+        → Runs
+            (heard_by (mmc5_first v at) (mmc5_every v at)
+                (λ k. cond quiet 0
+                    (ring (mmc5_step v at) (mmc5_up (mmc5_vram_byte v at / 64)) 8 (mmc5_inner v at) (mmc5_outer v at)
+                        k)))
+            0 until
+            (cond quiet wave_flat
+                (wave_from (mmc5_first v at) (mmc5_every v at) (mmc5_step v at) (mmc5_up (mmc5_vram_byte v at / 64)) 8
+                    (mmc5_inner v at) (mmc5_outer v at)))
+            (cond quiet 0
+                (ring (mmc5_step v at) (mmc5_up (mmc5_vram_byte v at / 64)) 8 (mmc5_inner v at) (mmc5_outer v at) 0))
+    choose true _ _ _ _ _ _ = flat_runs (λ _. 0) until 0 short (λ _. refl)
+    choose false some low within inside few now =
+        let up : ℕ = mmc5_up (mmc5_vram_byte v at / 64) in
+        let f : ℕ → ℕ =
+            heard_by (mmc5_first v at) (mmc5_every v at)
+                (ring (mmc5_step v at) up 8 (mmc5_inner v at) (mmc5_outer v at)) in
+        subst
+            (λ (x : ℕ). Runs f 0 until
+                (wave_from (mmc5_first v at) (mmc5_every v at) (mmc5_step v at) up 8 (mmc5_inner v at)
+                    (mmc5_outer v at))
+                (cond (ltb x up) (mmc5_inner v at) (mmc5_outer v at)))
+            (sym now)
+            (wave_runs (mmc5_first v at) (mmc5_every v at) (mmc5_step v at) up 8 (mmc5_inner v at) (mmc5_outer v at)
+                until
+                some low within inside few)
+
+-- ============================================================================
+-- Of a cartridge
+-- ============================================================================
+
+abbrev pub mmc5_heard : (v : List ℕ) (first second : ℕ) → Sound
+mmc5_heard v first second =
+    record { chip = SoundChip.Mmc5; level = first; second = second; third = mmc5_vram_byte v 1049 }
+
+-- What `mmc5_room` says if there is any.
+room_tells : (v : List ℕ) (n : ℕ) → 0 < n → n ≤ cond (mmc5_ready v) (7423 - vram_word v 1052) 0
+    → (1055 ≤ length v) × (mmc5_vram_byte v 1033 < 8) × (mmc5_vram_byte v 1043 < 8) × (vram_word v 1052 + n ≤ 7423)
+room_tells v n some within =
+    elim (either (mmc5_ready v)) [
+        inl ready ↦
+            let room : n ≤ 7423 - vram_word v 1052 =
+                subst (λ (b : Bool). n ≤ cond b (7423 - vram_word v 1052) 0) ready within in
+            (grind only (ready), grind only (ready), grind only (ready), omega only (some, room))
+        | inr other ↦
+            let none : n ≤ 0 = subst (λ (b : Bool). n ≤ cond b (7423 - vram_word v 1052) 0) other within in
+            absurd (omega only (some, none))
+    ]
+
+pub mmc5_room_few : (c : Cart) → mmc5_room c ≤ 7423
+mmc5_room_few c =
+    elim c.board as (λ (b : Board). mmc5_room (record c { board = b }) ≤ 7423) [
+        Board.Mmc5 _ ↦ below (mmc5_ready c.vram) (vram_word c.vram 1052)
+        | _ ↦ omega
+    ]
+  where
+    below : (b : Bool) (n : ℕ) → cond b (7423 - n) 0 ≤ 7423
+    below true n = omega
+    below false n = omega
+
+-- Theorem: within the room, the sound after cycle `i` is the two pulses'.
+pub mmc5_sounds : (c : Cart) (i : ℕ) → Bytes c.vram → suc i ≤ mmc5_room c
+    → cart_sound (cart_sounded (suc i) c) ≡ mmc5_heard c.vram (mmc5_voice c.vram 1028 i) (mmc5_voice c.vram 1038 i)
+mmc5_sounds c i bytes within =
+    elim c.board as (λ (b : Board). suc i ≤ mmc5_room (record c { board = b })
+        → cart_sound (cart_sounded (suc i) (record c { board = b }))
+            ≡ mmc5_heard c.vram (mmc5_voice c.vram 1028 i) (mmc5_voice c.vram 1038 i)) [
+        Board.Mmc5 _ ↦ λ room.
+            let some : 0 < suc i = omega in
+            let tells = room_tells c.vram (suc i) some room in
+            let first : mmc5_pulse (mmc5_sound_clocks (suc i) c.vram) 1028 ≡ mmc5_voice c.vram 1028 i =
+                pulse_after i 1028 c.vram (inl refl) bytes tells.0 tells.3 tells.1 in
+            let second : mmc5_pulse (mmc5_sound_clocks (suc i) c.vram) 1038 ≡ mmc5_voice c.vram 1038 i =
+                pulse_after i 1038 c.vram (inr refl) bytes tells.0 tells.3 tells.2 in
+            let third : mmc5_vram_byte (mmc5_sound_clocks (suc i) c.vram) 1049 ≡ mmc5_vram_byte c.vram 1049 =
+                mmc5_converter_after (suc i) c.vram bytes tells.0 tells.3 in
+            λ j. record { chip = SoundChip.Mmc5; level = first j; second = second j; third = third j }
+        | _ ↦ λ room. absurd (omega only (room))
+    ] within
+
+pub mmc5_sound_now : (c : Cart) (n : ℕ) → 0 < n → n ≤ mmc5_room c
+    → cart_sound c ≡ mmc5_heard c.vram (mmc5_told c.vram 1028 0) (mmc5_told c.vram 1038 0)
+mmc5_sound_now c n some within =
+    elim c.board as (λ (b : Board). n ≤ mmc5_room (record c { board = b })
+        → cart_sound (record c { board = b })
+            ≡ mmc5_heard c.vram (mmc5_told c.vram 1028 0) (mmc5_told c.vram 1038 0)) [
+        Board.Mmc5 _ ↦ λ room.
+            let tells = room_tells c.vram n some room in
+            λ j. record {
+                chip = SoundChip.Mmc5;
+                level = pulse_now 1028 c.vram tells.1 j;
+                second = pulse_now 1038 c.vram tells.2 j;
+                third = mmc5_vram_byte c.vram 1049;
+            }
+        | _ ↦ λ room. absurd (omega only (some, room))
+    ] within
