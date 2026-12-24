@@ -2,9 +2,9 @@
 
     python3 -B tools/profile/train.py calls|functions COUNTING_RACECHECK OUTPUT
 
-The mix stands for real use: every game of games.txt and slow.txt runs with buttons pressed on
-the fast path, for a short while with the picture drawn, and for a few frames on the plain path,
-which would otherwise drown the rest. The seeds are not those that the benchmarks use, so that a
+The mix stands for real use: every game of games.txt, slow.txt and play.txt runs with buttons
+pressed on the fast path, with picture and sound and without, and for a few frames on the plain
+path, which would otherwise drown the rest. The seeds are not those that the benchmarks use, so that a
 measurement isn't made on what the profile was made from.
 
 The games are not part of the repository: RATNES_GAMES names the folder that has nes-zips/.
@@ -23,7 +23,9 @@ import counts  # noqa: E402
 import speed  # noqa: E402
 
 # How to run it, for how many frames, and the seed of the buttons.
-MIX = [("quick", 900, 1), ("quick", 600, 2), ("draw", 200, 3), ("slow", 15, 4)]
+MIX = [("play", 700, 1), ("quick", 600, 2), ("draw", 200, 3), ("slow", 15, 4)]
+
+LISTS = ("games.txt", "slow.txt", "play.txt")
 
 # As many of the calls as make up this share of all may be inlined, but at most so many.
 HOT_CALLS = 0.97
@@ -45,7 +47,7 @@ def play(job):
 def images(folder, temp):
     """The games' images, unpacked."""
     paths = []
-    names = [name for listing in ("games.txt", "slow.txt") for name in speed.games("", listing)]
+    names = list(dict.fromkeys(name for listing in LISTS for name in speed.games("", listing)))
     for name in names:
         archive = folder / (name + ".zip")
         if not archive.exists():

@@ -1,0 +1,99 @@
+//! Bytes for the video memory that wait.
+//!
+//! In the vertical blank nothing but the program moves the picture chip's
+//! address or looks at its memory. So a write to `$2007`, or the second of two
+//! to `$2006`, does the same whether it comes before or after the dots that the
+//! chip is behind. Only the last one may come too late to be over when the chip
+//! has caught up: it is held until that is known.
+#![dialect(Rust)]
+
+use cart::{Board, Cart};
+use cpu::Pins;
+use nes::{clock, Nes};
+use ppu::{many, palette, timing};
+
+/// Cycles after which such a write is over.
+pub const DONE: u32 = 4;
+
+#[derive(Clone, Copy)]
+pub struct Upload {
+    pub held: bool,
+    /// The cycle of the write, counted from where the chip is, its register,
+    /// its byte, and the byte that was on the bus before.
+    pub at: u32,
+    pub address: bool,
+    pub data: u8,
+    pub before: u8,
+}
+
+impl Upload {
+    pub fn new() -> Upload {
+        Upload { held: false, at: 0, address: false, data: 0, before: 0 }
+    }
+}
+
+/// What the address `v` is after the write, with the scroll at `t` before it.
+fn after(nes: &Nes, up: &Upload, t: u16) -> u16 {
+    let p = &nes.ppu;
+    if up.address {
+        (t & 0xFF00) | up.data as u16
+    } else {
+        p.v.wrapping_add(if p.ctrl & 0x04 != 0 { 32 } else { 1 }) & 0x7FFF
+    }
+}
+
+/// Whether the board makes nothing of the chip's address going from one to
+/// the other.
+fn deaf(cart: &Cart, from: u16, to: u16) -> bool {
+    match &cart.board {
+        Board::Mmc1(_) | Board::Mmc3(_) => (from ^ to) & 0x1000 == 0,
+        Board::Nrom | Board::Uxrom(_) | Board::Cnrom(_) | Board::Axrom(_) | Board::Bnrom(_) | Board::Gxrom(_)
+        | Board::ColorDreams(_) | Board::Camerica(_) | Board::Vrc24(_) | Board::Fme7(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether the write can wait. `t` is the scroll, `w` the write toggle, and
+/// for `quiet` cycles the blank goes on.
+pub fn waits(nes: &Nes, up: &Upload, t: u16, w: bool, quiet: u32) -> bool {
+    let p = &nes.ppu;
+    let lines = timing::region_timing(p.region);
+    let blank = p.scanline > lines.vblank_start_line && p.scanline < lines.pre_render_line;
+    if !blank || quiet < DONE * 2 || p.warming_up || up.address && !w || !many::settled(p) {
+        return false;
+    }
+    let to = after(nes, up, t);
+    deaf(&nes.cart, p.v & 0x3FFF, to & 0x3FFF)
+}
+
+/// Makes the write that was held, all of it.
+pub fn place(nes: &mut Nes, up: &Upload) {
+    let to = after(nes, up, nes.ppu.t);
+    if up.address {
+        nes.ppu.w = false;
+        nes.ppu.t = to;
+    } else {
+        let at = nes.ppu.v & 0x3FFF;
+        nes.ppu.addr_latch = at as u8;
+        nes.ppu.bg.addr_high = (at >> 8) as u8;
+        if at >= 0x3F00 {
+            nes.ppu.palette[palette::mirror_index(at)] = up.data & 0x3F;
+        } else {
+            nes.cart.ppu_write(at, up.data, &mut nes.ppu.ciram);
+        }
+    }
+    nes.ppu.v = to;
+}
+
+/// The master clock in its cycle at which the write comes.
+pub fn moment(nes: &Nes, address: bool) -> u64 {
+    let timing = clock::timing(nes.region);
+    if address { timing.byte_at - 2 } else { timing.write_at }
+}
+
+/// The write itself, with the chip where it has to be.
+pub fn write(nes: &mut Nes, up: &Upload) {
+    let moment = clock::moment(clock::timing(nes.region), nes.clock.ppu_wait);
+    let register: u16 = if up.address { 6 } else { 7 };
+    nes.ppu.write_with_bus(register, up.data, up.before, moment, &mut nes.cart);
+}

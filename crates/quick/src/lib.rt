@@ -26,6 +26,7 @@ mod scroll;
 mod single;
 mod status;
 mod tile;
+mod upload;
 
 use cart::late::Late;
 use cart::rules;
@@ -38,6 +39,7 @@ use ppu::many;
 use ear::Ear;
 use scroll::Scroll;
 use status::Crowds;
+use upload::Upload;
 
 /// What a fast run keeps besides the console.
 pub struct Quick {
@@ -63,6 +65,7 @@ pub struct Quick {
     crowds: Crowds,
     /// Writes to the picture chip that wait for it.
     scroll: Scroll,
+    upload: Upload,
     /// What the cartridge's sound chip is behind, and whether it has one.
     late: Late,
     sounds: bool,
@@ -89,7 +92,7 @@ impl Quick {
     pub fn new(nes: &Nes) -> Quick {
         Quick {
             pages: Pages::new(&nes.cart), draw: true, ear: Ear::new(), owed: 0, quiet: 0, status: 0, status_until: 0, polled: 0,
-            polls: 0, crowds: Crowds::new(), scroll: Scroll::new(), late: Late::new(), sounds: cart::many::sounds(&nes.cart), behind: 0, still: 0, near: 0, slow: 0, fast: 0, runs: 0, why: [0; 4], ticks: 0, syncs: 0,
+            polls: 0, crowds: Crowds::new(), scroll: Scroll::new(), upload: Upload::new(), late: Late::new(), sounds: cart::many::sounds(&nes.cart), behind: 0, still: 0, near: 0, slow: 0, fast: 0, runs: 0, why: [0; 4], ticks: 0, syncs: 0,
         }
     }
 }
@@ -183,6 +186,15 @@ fn catch_up(nes: &mut Nes, quick: &mut Quick, until: u64, out: &mut Output) -> u
     let mut ticks: u32 = 0;
     let mut cycles = quick.owed;
     let scroll = &quick.scroll;
+    let up = quick.upload;
+    if up.held && cycles >= up.at + upload::DONE {
+        upload::place(nes, &up);
+    } else if up.held {
+        let at = upload::moment(nes, up.address);
+        ticks = lag::picture(nes, &quick.pages, quick.draw, up.at, at, out);
+        cycles -= up.at;
+        upload::write(nes, &up);
+    }
     if scroll.held {
         if scroll::used(nes, scroll, cycles, until) {
             ticks = lag::picture(nes, &quick.pages, quick.draw, scroll.at, 0, out);
@@ -194,10 +206,10 @@ fn catch_up(nes: &mut Nes, quick: &mut Quick, until: u64, out: &mut Output) -> u
             scroll::apply(&mut nes.ppu, scroll);
         }
     } else if cycles > 0 || until > 0 {
-        ticks = lag::picture(nes, &quick.pages, quick.draw, cycles, until, out);
+        ticks += lag::picture(nes, &quick.pages, quick.draw, cycles, until, out);
     }
     if scroll.wrote != 0 {
-        scroll::settle_latch(nes, scroll.data, quick.owed - (scroll.wrote - 1));
+        scroll::settle_latch(nes, scroll, quick.owed - (scroll.wrote - 1));
     }
     if quick.polled != 0 {
         lag::settle_status(nes, quick.status, quick.owed - (quick.polled - 1));
@@ -217,6 +229,7 @@ fn follow_to(nes: &mut Nes, quick: &mut Quick, until: u64, out: &mut Output) {
     quick.polls = if quick.polled != 0 { POLLS } else { quick.polls.saturating_sub(1) };
     quick.owed = 0;
     quick.scroll = Scroll::new();
+    quick.upload.held = false;
     quick.polled = 0;
     quick.status_until = 0;
     quick.syncs += 1;
@@ -306,36 +319,77 @@ const POLLS: u32 = 6;
 
 /// One cycle with a write to the picture chip, if it can wait.
 fn hides(nes: &mut Nes, quick: &mut Quick, input: Input, pins: Pins, out: &mut Output) -> bool {
-    if cart::plain::snoops(&nes.cart) {
-        return false;
-    }
-    let to = match scroll::after(nes, &quick.scroll, quick.polled != 0, pins) {
-        Some(v) => v,
-        None => return false,
-    };
-    if !scroll::waits(nes, &quick.scroll, &to, pins, quick.owed) {
-        return false;
-    }
-    if scroll::used(nes, &quick.scroll, quick.owed, 0) {
+    if scroll::used(nes, &quick.scroll, quick.owed, 0) || quick.owed >= upload::DONE && pins.addr & 6 == 6 && !many::settled(&nes.ppu) {
         sync(nes, quick, out);
-        return hides(nes, quick, input, pins, out);
+    }
+    if !takes(nes, quick, pins) {
+        return false;
+    }
+    let nmi = nes.ppu.nmi();
+    let irq = nes.apu.irq() || nes.cart.irq();
+    hidden(nes, quick, input, pins, nmi, irq);
+    true
+}
+
+/// The processor's part of such a cycle.
+fn hidden(nes: &mut Nes, quick: &mut Quick, input: Input, pins: Pins, nmi: bool, irq: bool) {
+    single::unseen(nes, pins, input, nes.apu.odd_cycle != (quick.behind & 1 == 1), nmi, irq);
+    passes(nes, quick);
+    quick.why[0] += 1;
+    quick.owed += 1;
+    quick.quiet -= 1;
+}
+
+/// Whether the write can wait. Notes it if so.
+fn takes(nes: &mut Nes, quick: &mut Quick, pins: Pins) -> bool {
+    if cart::plain::snoops(&nes.cart) || scroll::used(nes, &quick.scroll, quick.owed, 0) {
+        return false;
+    }
+    if quick.upload.held {
+        if quick.owed < quick.upload.at + upload::DONE {
+            return false;
+        }
+        upload::place(nes, &quick.upload);
+        quick.upload.held = false;
+    }
+    let w = nes.ppu.w && quick.polled == 0;
+    let register = pins.addr & 7;
+    if register == 7 || register == 6 && w {
+        let up = Upload { held: true, at: quick.owed, address: register == 6, data: pins.data, before: nes.bus };
+        let t = if quick.scroll.held { quick.scroll.t } else { nes.ppu.t };
+        if !upload::waits(nes, &up, t, w, quick.quiet) {
+            return false;
+        }
+        // Nor does it matter in the blank when the scroll came.
+        if quick.scroll.held {
+            scroll::apply(&mut nes.ppu, &quick.scroll);
+            quick.scroll.held = false;
+        }
+        nes.ppu.w = w;
+        quick.upload = up;
+        quick.scroll.wrote = quick.owed + 1;
+        quick.scroll.since = upload::moment(nes, up.address);
+        quick.scroll.data = pins.data;
+    } else {
+        let to = match scroll::after(nes, &quick.scroll, quick.polled != 0, pins) {
+            Some(v) => v,
+            None => return false,
+        };
+        if !scroll::waits(nes, &quick.scroll, &to, pins, quick.owed) {
+            return false;
+        }
+        scroll::take(nes, &mut quick.scroll, to, pins, quick.owed);
     }
     if quick.polled != 0 {
         quick.polls = POLLS;
         quick.polled = 0;
     }
-    scroll::take(nes, &mut quick.scroll, to, pins, quick.owed);
     // The register latch shows in the status register.
     quick.status = quick.status & 0xE0 | pins.data & 0x1F;
     let fades = nes.ppu.latch_decay_dots / 4;
     if fades != 0 && fades < quick.status_until as u64 {
         quick.status_until = 0;
     }
-    single::unseen(nes, pins, input, nes.apu.odd_cycle != (quick.behind & 1 == 1));
-    passes(nes, quick);
-    quick.why[0] += 1;
-    quick.owed += 1;
-    quick.quiet -= 1;
     true
 }
 
@@ -476,9 +530,19 @@ fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> u32 {
     total
 }
 
-/// `apart` for a read of a controller's port, if that is what comes next.
+/// `step` for a read of a controller's port, or a write to the picture chip
+/// that can wait, if that is what comes next.
 fn poll(nes: &mut Nes, quick: &mut Quick, input: Input, nmi: bool, irq: bool) -> bool {
     let pins = nes.cpu.pins();
+    if pins.write && pins.addr & 0xE000 == 0x2000 {
+        if !takes(nes, quick, pins) {
+            return false;
+        }
+        hidden(nes, quick, input, pins, nmi, irq);
+        quick.pages.map.status = quick.status;
+        quick.slow += 1;
+        return true;
+    }
     if pins.write || pins.addr & 0xFFFE != 0x4016 || !quick.pages.ignores(&nes.cart, pins.addr) {
         return false;
     }
