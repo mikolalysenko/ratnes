@@ -12,7 +12,7 @@ from Rattle.ppu.specs.Background use
     access_lands, bg_fetch_step, bg_idle_ale, bg_new, bg_open_bus, bg_shift, bg_starts_early,
     bg_step_access, bg_unused_nt_fetch, bus_only
 from Rattle.ppu.specs.Latch use reg_refresh_latch
-from Rattle.ppu.specs.Pixel use pixel_count_held, pixel_new, pixel_step
+from Rattle.ppu.specs.Pixel use pixel_new, pixel_own_address, pixel_step
 from Rattle.ppu.specs.Registers use reg_finish_access, reg_tick_decay
 from Rattle.ppu.specs.Sprites use
     fetch_only, spr_apply_counting_reset, spr_copy_row, spr_fetch_step, spr_latch_row, spr_new, spr_only,
@@ -72,7 +72,7 @@ ppu_power_on_flags r init_vbl init_ovf = record {
   addr_latch = 0;
   bus_data = 0;
   ppudata_read_pending = 0;
-  ppudata_read_cooldown = 0;
+  latch_follows = 0;
   io_latch = 0;
   latch_age = replicate 8 0;
   vblank = init_vbl;
@@ -116,7 +116,7 @@ ppu_restart ppu = record ppu {
   addr_latch = 0;
   bus_data = 0;
   ppudata_read_pending = 0;
-  ppudata_read_cooldown = 0;
+  latch_follows = 0;
   pixel = pixel_new;
   odd_frame = false;
   warming_up = ppu.warmup_enabled;
@@ -148,11 +148,15 @@ ppu_second_read_waits ppu =
   eqb ppu.ppudata_read_pending 1 && ltb 0 ppu.bg.next_access && leb ppu.bg.next_access 6
 
 -- What is on the PPU's pins that the low half of the address and the memory's byte share, in the dot
--- that has just run (matches `Ppu::take_pins`): the address in an odd dot, the byte in an even one.
+-- that has just run (matches `Ppu::take_pins`). While the PPU renders that is the address in an odd
+-- dot and the byte in an even one. Otherwise it is the address, and if the dot began well before
+-- (`settled`) the byte, of which bit 0 is still the address's.
 -- https://www.nesdev.org/wiki/PPU_pinout
-abbrev pub ppu_take_pins : Ppu → (Ppu × ℕ)
-ppu_take_pins ppu =
-  let byte = cond (eqb (bit_and ppu.dot 1) 0) ppu.addr_latch ppu.bus_data in
+abbrev pub ppu_take_pins : Ppu → (settled : Bool) → (Ppu × ℕ)
+ppu_take_pins ppu settled =
+  let blank = cond settled (bit_or (bit_and ppu.bus_data 254) (bit_and ppu.addr_latch 1)) ppu.addr_latch in
+  let drawn = cond (eqb (bit_and ppu.dot 1) 0) ppu.addr_latch ppu.bus_data in
+  let byte = cond (ppu_is_rendering ppu) drawn blank in
   (reg_refresh_latch ppu byte 255, byte)
 
 -- Whether the next dot clears the vertical blank flag (matches `Ppu::vblank_ends_next`).
@@ -178,14 +182,11 @@ line_only ppu q = record (fetch_only ppu q) {
   pixel = q.pixel;
 }
 
--- Counts one dot of what waits for its time: the end of the cooldown after an access to `$2007`,
--- and the sprite overflow flag, which shows one dot late.
+-- Sets the sprite overflow flag, which shows one dot late.
 -- https://www.nesdev.org/wiki/PPU_registers
 abbrev pub ppu_count_waits : Ppu → Ppu
 ppu_count_waits ppu =
-  let wait = ppu.ppudata_read_cooldown in
   record ppu {
-    ppudata_read_cooldown = cond (eqb wait 7 || eqb wait 13) 0 (wait - 1);
     sprite_overflow = cond ppu.sprite_overflow_pending true ppu.sprite_overflow;
     sprite_overflow_pending = false;
   }
@@ -379,7 +380,6 @@ ppu_reload_v ppu dot pre_render access =
 abbrev pub dot_only : Ppu → Ppu → Ppu
 dot_only ppu q = record (line_only ppu q) {
   palette = q.palette;
-  ppudata_read_cooldown = q.ppudata_read_cooldown;
   vblanks = q.vblanks;
   vblank = q.vblank;
   sprite_overflow = q.sprite_overflow;
@@ -396,28 +396,33 @@ ppu_open_bus ppu dot c =
   let r : (Ppu × Cart) = cond (bg_starts_early ppu) (bg_open_bus ppu dot c) (ppu, c) in
   (bus_only ppu r.0, r.1)
 
--- What dot `dot` of line `line` does. An access to `$2007` that began while the PPU rendered goes on
--- when rendering has stopped.
+-- One dot of an access to `$2007`, if `late` says that there is one outside rendering.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUDATA
+abbrev pub ppu_finish : (late : Bool) → Ppu → Cart → (Ppu × Cart)
+ppu_finish late ppu c = cond late (reg_finish_access ppu c) (ppu, c)
+
+-- What dot `dot` of line `line` does, and then an access to `$2007` outside rendering.
 -- https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
 unfoldable pub ppu_line_body : Ppu → ℕ → ℕ → RegionTiming → Cart → Video → (Ppu × Cart × Video)
 ppu_line_body ppu line dot t c vid =
   let access = access_lands ppu in
   let late = ltb 0 ppu.ppudata_read_pending && not (ppu_is_rendering ppu) in
-  let f : (Ppu × Cart) = cond late (reg_finish_access ppu c) (ppu, c) in
-  let p1 = f.0 in
-  let vis = ppu_tick_visible p1 dot f.1 vid in
-  let pre = ppu_tick_pre_render p1 dot f.1 in
-  let blank = ppu_tick_blank p1 line dot t f.1 in
-  let copying = not (eqb p1.spr.eval_copy_step 0) in
+  let vis = ppu_tick_visible ppu dot c vid in
+  let pre = ppu_tick_pre_render ppu dot c in
+  let blank = ppu_tick_blank ppu line dot t c in
+  let copying = not (eqb ppu.spr.eval_copy_step 0) in
   cond (ltb line t.visible_lines)
-    (let o = ppu_open_bus (ppu_tick_sprite_latch (ppu_reload_v vis.0 dot false access) dot
-       p1.spr.oam_read_latch copying p1.oam_addr p1.spr.oam2_addr) dot vis.1 in
+    (let f = ppu_finish late (ppu_tick_sprite_latch (ppu_reload_v vis.0 dot false access) dot
+       ppu.spr.oam_read_latch copying ppu.oam_addr ppu.spr.oam2_addr) vis.1 in
+     let o = ppu_open_bus f.0 dot f.1 in
      (o.0, o.1, vis.2))
     (cond (eqb line t.pre_render_line)
-      (let o = ppu_open_bus (ppu_tick_sprite_latch (ppu_reload_v pre.0 dot true access) dot
-         p1.spr.oam_read_latch copying p1.oam_addr p1.spr.oam2_addr) dot pre.1 in
+      (let f = ppu_finish late (ppu_tick_sprite_latch (ppu_reload_v pre.0 dot true access) dot
+         ppu.spr.oam_read_latch copying ppu.oam_addr ppu.spr.oam2_addr) pre.1 in
+       let o = ppu_open_bus f.0 dot f.1 in
        (o.0, o.1, vid))
-      (blank.0, blank.1, vid))
+      (let f = ppu_finish late blank.0 blank.1 in
+       (f.0, f.1, vid)))
 
 abbrev pub ppu_tick_line : Ppu → ℕ → ℕ → RegionTiming → Cart → Video → (Ppu × Cart × Video)
 ppu_tick_line ppu line dot t c vid =
@@ -425,25 +430,31 @@ ppu_tick_line ppu line dot t c vid =
   (dot_only ppu r.0, r.1, r.2)
 
 -- The end of a dot: the address of a second write to `$2006`, or the wait for it; OAMADDR (`addr`, as
--- it was before the dot), which stays when a write to `$2003` holds it; and what `$2000`, `$2001`
--- and `$2005` hold for the pixels, some of it only when M2 has fallen after the write; and one dot
--- of the wait after an access to `$2006` or `$2007` outside rendering.
+-- it was before the dot), which stays when a write to `$2003` holds it; what `$2000`, `$2001` and
+-- `$2005` hold for the pixels, some of it only when M2 has fallen after the write; and the latch of
+-- the PPU's data pins, which can still follow OAM after a read of `$2004`. Outside rendering a new
+-- `v` shows on the bus at once, including `$3F00-$3FFF`, and the latch outside holds.
 -- https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
 -- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
-abbrev pub ppu_end_dot : Ppu → ℕ → Ppu
-ppu_end_dot ppu addr =
+abbrev pub ppu_end_dot : Ppu → ℕ → Cart → (Ppu × Cart)
+ppu_end_dot ppu addr c =
   let falls = eqb ppu.out_wait 1 in
-  record ppu {
+  let shows = eqb ppu.v_copy_delay 1 && not (ppu_is_rendering ppu) in
+  let q = cond (ltb 0 ppu.latch_follows) (reg_refresh_latch ppu ppu.spr.oam_read_latch 255) ppu in
+  (record ppu {
     v = cond (eqb ppu.v_copy_delay 1) ppu.t ppu.v;
     v_copy_delay = ppu.v_copy_delay - 1;
     oam_addr = cond (eqb ppu.spr.addr_held 1) addr ppu.oam_addr;
     spr = record ppu.spr { addr_held = 0 };
     bg = record ppu.bg { was_on = ppu.rendering_active };
-    pixel = record (pixel_count_held ppu).pixel { fine_x = ppu.fine_x; mask = ppu.mask };
+    pixel = record ppu.pixel { fine_x = ppu.fine_x; mask = ppu.mask };
     out_wait = ppu.out_wait - 1;
     ctrl_out = cond falls ppu.ctrl ppu.ctrl_out;
     mask_out = cond falls ppu.mask ppu.mask_out;
-  }
+    latch_follows = 0;
+    io_latch = q.io_latch;
+    latch_age = q.latch_age;
+  }, cond shows (cart_ppu_addr c (bit_and ppu.t 16383)) c)
 
 -- Counts one dot of the wait after a write to `$2001`, and at its end switches rendering.
 -- When rendering turns off, drives the low 14 bits of `v` (including
@@ -456,13 +467,10 @@ abbrev pub ppu_tick_mask : Ppu → Cart → (Ppu × Cart)
 ppu_tick_mask ppu c =
   let ends = eqb ppu.mask_delay 1 in
   let stops = ends && ppu.rendering_active && not ppu.mask_next_active in
-  let v1 = cond (stops && ltb 0 ppu.v_copy_delay) ppu.t ppu.v in
   (record ppu {
      mask_delay = ppu.mask_delay - 1;
      rendering_active = cond ends ppu.mask_next_active ppu.rendering_active;
-     v = v1;
-     v_copy_delay = cond stops 0 ppu.v_copy_delay;
-   }, cond stops (cart_ppu_addr c (bit_and v1 16383)) c)
+   }, cond stops (cart_ppu_addr c (bit_and ppu.v 16383)) c)
 
 -- What comes before the dot's own work: the decay of the I/O latch, and the waits.
 -- https://www.nesdev.org/wiki/PPU_registers
@@ -475,7 +483,9 @@ abbrev pub ppu_tick : Ppu → Cart → Video → (Ppu × Cart × Video)
 ppu_tick ppu c vid =
   let t = region_timing ppu.region in
   let r = ppu_tick_line (ppu_begin_dot ppu) ppu.scanline ppu.dot t c vid in
-  let m = ppu_tick_mask (ppu_end_dot r.0 ppu.oam_addr) r.1 in
+  let e = ppu_end_dot r.0 ppu.oam_addr r.1 in
+  let p = record e.0 { pixel = record e.0.pixel { own = pixel_own_address ppu } } in
+  let m = ppu_tick_mask p e.1 in
   (advance_dot_ppu m.0 t, m.1, advance_dot_video m.0 t r.2)
 
 -- Cartridge board invariance for PPU operations: non-MMC1/MMC3/MMC2/MMC4/TxSROM/MMC5
