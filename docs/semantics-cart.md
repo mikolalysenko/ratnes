@@ -22,6 +22,7 @@ were needed.
 | `crates/cart/specs/Cart.antt` | Top-level `Cart` operations: `cart_arrangement`, `cart_irq`, `cart_cpu_clock`, `cart_ppu_addr`, `cart_ppu_read_state`, `cart_cpu_read`, `cart_cpu_read_ack`, `cart_cpu_read_board`, `cart_cpu_read_vram`, `cart_snoop_vram`, `cart_cpu_write`, `cart_ppu_read_val`, `cart_ppu_write_cart`, `cart_ppu_write_ciram`, and construction: `cart_new_board`, `cart_new_prg_ram_len`, `cart_new_chr_ram_len`, `cart_new_vram_len`, `load_trainer_prefix`, `cart_new_prg_ram`, `cart_new` | All of the above, iNES trainer, four-screen mirroring |
 | `crates/cart/specs/Theorems.antt` | `Access`, `step_access`, `run_accesses`, and the theorem statements proved in `crates/cart/proofs/Theorems.antt` and `crates/cart/specs/Facts.antt` | NROM, Mirroring, iNES, NES 2.0 |
 | `crates/cart/specs/Facts.antt` | Exported proofs of `Cart::new` and iNES/NES 2.0 header size theorems (importable by other crates as `Rattle.cart.specs.Facts`) | NROM, iNES, NES 2.0 |
+| `crates/cart/specs/Mmc1laws.antt` | Laws of the MMC1, stated and proved in plain arithmetic for other crates (`Rattle.cart.specs.Mmc1laws`): the serial port write by write and as five writes, the write with bit 7 set, ROM reads in PRG mode 3, 8 KiB of cartridge RAM as plain memory, and what leaves the registers alone | MMC1 |
 | `crates/cart/specs/Lib.antt` | Root module re-exporting all submodules and definitions (including `Facts`) | — |
 
 ### Coverage

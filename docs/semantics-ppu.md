@@ -239,7 +239,7 @@ about `crates/ppu` and supply the PPU's obligations for R1 (`ticks` and `nmi`):
       `suppress_vbl` is set, and clears `suppress_vbl`.
 18. **Reset by the console's wiring**
     (`ResetByWiring`):
-    with `reset_wired` (NES-001), `ppu_reset` restarts the beam at `(0, 0)`; preserves `region`,
+    with `reset_wired` (NES-001), `ppu_reset` restarts the beam at `(0, restart_dot)`; preserves `region`,
     `vblanks`, and `vblank`; clears `ctrl = 0`, `suppress_nmi = false`, `suppress_vbl = false`,
     and `odd_frame = false`; sets `warming_up = warmup_enabled`; and
     leaves `ppu_nmi = false`. Without it (Famicom, NES-101), `ppu_reset` changes nothing.
@@ -1340,6 +1340,14 @@ a dot the PPU sees M2's edges:
 | 3 | 1, 1, yes | 1, 5, 9 | 1/2 | 3/8 |
 
 The CPU's byte replaces what was on the bus before 1 1/2 master clocks after M2's rise.
+A dot whose copy of `t` into `v` falls between the two copies the nametable, the coarse X or the
+address bits of the byte that was there before. NESdev describes this for the copy in dot 257
+([bit 0 race condition](https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition)); the last copy of
+the vertical bits, in dot 304 of the pre-render line, has the same race with bit 1 of `$2000`, and the
+simulated 2C02 shows it in the same cycle and position as ratnes (`v304` in
+`tests/expected/clock_edges.txt`). *Double Dragon* runs into it: the frame is drawn from the other
+nametable and sprite 0 does not hit. Mesen 2.1.1 has the race as an option for dot 257 of the visible
+lines alone, off by default.
 
 An access ends when M2 falls. Below, *h* is the dot in which that happens, and a fall is *early* in
 the first half of a dot (positions 2 and 3) and *late* in the second (positions 0 and 1).
@@ -1363,8 +1371,13 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
 4. **`$2007` twice in neighbouring cycles**, as in `INC $2007` or an indexed read. In position 3
    the second is lost. In the others both count; the first of two reads, or of two writes, ends one
    dot earlier than it would alone, and a read followed by a write keep their times
-   (`begin_access`). Outside rendering `second_byte` and `write_again` say what the second returns
-   and stores.
+   (`begin_access`). In positions 1 and 2 the first of two reads ends in a dot that begins while the CPU
+   is still taking the byte of the second, and the PPU then drives what is on the pins that the
+   address's low half and the memory's byte share: the address if that dot is odd, and the byte if it is
+   even (`Ppu::take_pins`, which `Nes::settle_read` calls as the CPU takes the byte). In position 0 it
+   ends too late for the CPU. A write comes when a read does, 5 master clocks into the cycle and not 7, so
+   that the end of the one before falls into the right dot (`access_at`). Outside rendering `second_byte`
+   and `write_again` say what the second returns and stores.
 5. **`$2004`, read.** It returns what OAM showed in the last dot that ended before the fall
    (`read_oam_data`). On the pre-render line that is `$FF` in dots 1 to 64, with nothing written,
    and then a byte of secondary OAM.
@@ -1437,11 +1450,13 @@ the vertical blank. The table counts the bytes in which ratnes differs from the 
 | `$2001`, further apart, and OAM | 4,176 | 0 | 0 | 12 | 11 |
 | `$2006` and `$2007` reads | 245 | 2 | 0 | 0 | 0 |
 | `$2001` and `$2007` reads | 250 | 0 | 0 | 7 | 8 |
-| `$2007` in neighbouring cycles, and single reads | 165 | 2 | 18 | 21 | 0 |
+| `$2007` in neighbouring cycles, and single reads | 165 | 2 | 2 | 0 | 0 |
 | all but `$2003` | 213 | 4 | 0 | 4 | 2 |
 
-`tests/test_clock_edges.py` runs 113 programs on which the two agree in all four positions. The
-programs that differ are counted here, not hidden there.
+`tests/test_clock_edges.py` runs 113 of these programs, on which the two agree in all four positions. The
+programs that differ are counted here, not hidden there. It also runs 72 programs with one
+instruction each that accesses `$2007` in neighbouring cycles (`LDA $20FF,X`, `INC $2007` and
+`INC $20FF,X`), begun at 24 cycles in a row, and so in every dot of a tile. The two agree on all of them.
 
 ### Known differences
 
@@ -1450,13 +1465,17 @@ What is known about the values that differ, and what is not modelled:
 - **The start of the vertical blank in position 1.** The dot that sets the flag begins on the very
   master clock on which a read of `$2002` freezes it. The simulated chips read 1 then, and
   AccuracyCoin, which is right on consoles, asks for 0. ratnes gives 0.
-- **`$2007` in neighbouring cycles while rendering** (`INC $2007`, `LDA $20FF,X`) in positions 1 and
-  2. There the first access ends, and fills the PPU's buffer, while M2 is still high for the second,
-  so a second read returns the byte that the first has just fetched. ratnes answers a read of `$2007`
-  before that dot, with the buffer's old byte. And where the end of the first write falls into dot
-  256, whose own step of `v` it should be one with, `v` ends a step away. Single accesses, and pairs
-  in positions 0 and 3, agree in every dot tried. Outside rendering, where test programs have recorded
-  consoles, ratnes prints what they did.
+- **`$2007` in neighbouring cycles across a switch of rendering**: a pair of which one access starts with
+  rendering off and the other ends with it on, or the other way round. ratnes has separate rules for
+  the two states. A third read 2 to 4 cycles after a pair can differ too, in positions 2 and 3. In 60 random
+  programs of this kind 5 of the 2,356 values in the four positions together differ, for these two reasons.
+- **What the PPU's own latch keeps of a read of `$2004`.** The latch behind the register pins goes on
+  following OAM until the PPU sees M2 fall, after the CPU has taken its byte. In positions 0, 2 and 3 one
+  more dot ends in between, so the low five bits of a later read of `$2002`, which come from that
+  latch, are the next dot's. In ratnes they are the byte that the CPU got. This fits 7 of the 10 values
+  of the last kind in the table: all come from a read of `$2002` after one of `$2004`, and none is in
+  position 1, where no dot ends in between. The other 3 follow a write to `$2007`, and are the race that
+  `store_low_address` (`crates/ppu/src/background.rt`) describes.
 - **A race on the carry of coarse X.** When rendering goes on or off just as coarse X overflows, the
   carry and its complement are both high for a moment, and the nametable or coarse Y bit may flip.
   These were all the differences of the kinds "`$2001` and `$2007` reads" and "`$2001`, further

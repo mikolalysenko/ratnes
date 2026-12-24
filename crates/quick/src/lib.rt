@@ -19,10 +19,13 @@ mod follow;
 pub mod pages;
 pub mod quiet;
 mod rises;
+mod run;
 mod single;
 mod status;
 mod tile;
 
+use cart::late::Late;
+use cart::rules;
 use cpu::{block, Pins};
 use nes::{Input, Nes, Output};
 use pages::Pages;
@@ -46,6 +49,15 @@ pub struct Quick {
     polled: u32,
     /// Whether the program is reading it again and again. Only a hint.
     polls: bool,
+    /// What the cartridge's sound chip is behind, and whether it has one.
+    late: Late,
+    sounds: bool,
+    /// Cycles that the console's sound chip is behind, and for how many more
+    /// nothing but sound comes out of it.
+    behind: u32,
+    still: u32,
+    /// Cycles to go before it is worth looking ahead again.
+    near: u32,
     /// Cycles run one at a time and in blocks, for measuring.
     pub slow: u64,
     pub fast: u64,
@@ -63,7 +75,7 @@ impl Quick {
     pub fn new(nes: &Nes) -> Quick {
         Quick {
             pages: Pages::new(&nes.cart), draw: true, owed: 0, quiet: 0, status: 0, status_until: 0, polled: 0,
-            polls: false, slow: 0, fast: 0, runs: 0, why: [0; 4], ticks: 0, syncs: 0,
+            polls: false, late: Late::new(), sounds: cart::many::sounds(&nes.cart), behind: 0, still: 0, near: 0, slow: 0, fast: 0, runs: 0, why: [0; 4], ticks: 0, syncs: 0,
         }
     }
 }
@@ -75,6 +87,7 @@ pub fn run_frame(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Outpu
     while nes.counters.vblanks == frame {
         advance(nes, quick, input, out);
     }
+    settle_sound(nes, quick);
     sync(nes, quick, out);
 }
 
@@ -83,23 +96,33 @@ pub fn start(nes: &Nes, quick: &mut Quick) {
     quick.pages.forget();
     quick.pages.refresh(&nes.cart);
     quick.quiet = 0;
+    quick.still = 0;
 }
 
 /// Goes on by a block of cycles, or by one where no block can start.
 pub fn advance(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output) {
     if out.want_audio || input.reset || nes.reset_held {
+        settle_sound(nes, quick);
         sync(nes, quick, out);
         nes.cycle(input, out);
         start(nes, quick);
         return;
     }
     if quick.quiet < block::LONGEST {
+        if quick.near > 0 {
+            quick.near -= 1;
+            step(nes, quick, input, out);
+            quick.slow += 1;
+            return;
+        }
         sync(nes, quick, out);
         look_ahead(nes, quick);
     }
     let mut ran = run_block(nes, quick, input);
     if ran == 0 && (nes.dma.oam_pending || nes.dma.oam_active) {
         sync(nes, quick, out);
+        settle_sound(nes, quick);
+        quick.still = 0;
         ran = copy::run(nes, &quick.pages, quick.draw, input, out);
         quick.fast += ran as u64;
         quick.quiet = 0;
@@ -113,10 +136,11 @@ pub fn advance(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output)
 /// The console with nothing behind, beside the one that goes on. None if
 /// nothing is behind.
 pub fn settled(nes: &Nes, quick: &Quick, out: &mut Output) -> Option<Nes> {
-    if quick.owed == 0 {
+    if quick.owed == 0 && quick.behind == 0 {
         return None;
     }
     let mut done = nes.clone();
+    apu::many::advance(&mut done.apu, quick.behind);
     catch_up(&mut done, quick, out);
     Some(done)
 }
@@ -125,6 +149,8 @@ fn catch_up(nes: &mut Nes, quick: &Quick, out: &mut Output) -> u32 {
     if quick.owed == 0 {
         return 0;
     }
+    let mut late = quick.late;
+    late.settle(&mut nes.cart);
     let ticks = lag::picture(nes, &quick.pages, quick.draw, quick.owed, out);
     if quick.polled != 0 {
         lag::settle_status(nes, quick.status, quick.owed - (quick.polled - 1));
@@ -140,6 +166,7 @@ pub fn sync(nes: &mut Nes, quick: &mut Quick, out: &mut Output) {
     quick.ticks += catch_up(nes, quick, out) as u64;
     quick.polls = quick.polled != 0;
     quick.owed = 0;
+    quick.late = Late::new();
     quick.polled = 0;
     quick.status_until = 0;
     quick.syncs += 1;
@@ -148,6 +175,10 @@ pub fn sync(nes: &mut Nes, quick: &mut Quick, out: &mut Output) {
 /// Works out how long the picture chip may stay behind from here.
 fn look_ahead(nes: &Nes, quick: &mut Quick) {
     quick.quiet = quiet::picture_cycles(nes);
+    if quick.quiet < block::LONGEST {
+        // Something is about to happen. Looking again pays when it is over.
+        quick.near = quick.quiet + 2;
+    }
     if quick.polls && quick.quiet >= block::LONGEST {
         let (value, until) = status::steady(nes, &quick.pages);
         quick.status = value;
@@ -155,29 +186,72 @@ fn look_ahead(nes: &Nes, quick: &mut Quick) {
     }
 }
 
+/// Lets the console's sound chip catch up.
+fn settle_sound(nes: &mut Nes, quick: &mut Quick) {
+    if quick.behind != 0 {
+        apu::many::advance(&mut nes.apu, quick.behind);
+        quick.behind = 0;
+    }
+}
+
+/// Whether nothing comes out of the sound chip but sound for `cycles` more
+/// cycles.
+fn still(nes: &mut Nes, quick: &mut Quick, cycles: u32) -> bool {
+    if quick.still < cycles {
+        settle_sound(nes, quick);
+        quick.still = apu::many::quiet(&nes.apu);
+    }
+    quick.still >= cycles
+}
+
 /// One `Nes::cycle`, with the page tables kept in step.
 fn step(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output) {
     let pins = nes.cpu.pins();
-    let asks = !pins.write && pins.addr & 0xE007 == 0x2002;
-    // A sample may come from where the MMC5 listens.
-    let hidden = !quick.pages.watched && !quick.pages.hears_reads && !quick.pages.looks || quiet::dmc_idle(nes);
-    if quick.quiet > 1 && hidden && !nes.dma.oam_pending && !nes.dma.oam_active && !quick.pages.shows(&nes.cart, pins) {
-        single::apart(nes, input);
-        quick.owed += 1;
-        quick.quiet -= 1;
-        if pins.write && pins.addr >= 0x4020 || quick.pages.turns {
-            quick.pages.refresh_program(&nes.cart);
-        }
+    let copies = nes.dma.oam_pending || nes.dma.oam_active;
+    let idle = quiet::dmc_idle(nes);
+    // A sample may come from where the board listens.
+    let listens = quick.pages.watched || quick.pages.hears_reads || quick.pages.looks;
+    if quick.quiet > 1 && !copies && (idle || !listens) && !quick.pages.shows(&nes.cart, pins) {
+        apart(nes, quick, input, pins, idle);
         return;
     }
+    settle_sound(nes, quick);
+    quick.still = 0;
     sync(nes, quick, out);
     single::cycle(nes, &mut quick.pages, quick.draw, input, out);
+    quick.why[3] += 1;
     quick.quiet = 0;
     if quick.pages.turns {
         quick.pages.refresh_program(&nes.cart);
     }
-    if asks {
+    if !pins.write && pins.addr & 0xE007 == 0x2002 {
         quick.polls = true;
+    }
+}
+
+/// One cycle that the picture chip has no part in.
+fn apart(nes: &mut Nes, quick: &mut Quick, input: Input, pins: Pins, idle: bool) {
+    let switches = pins.write && pins.addr >= 0x4020 && !rules::keeps_program(&nes.cart, pins.addr, pins.data);
+    if quick.sounds {
+        quick.late.before(&mut nes.cart, pins.addr, pins.write);
+        quick.late.cycles += 1;
+    }
+    let registers = pins.addr >= 0x4000 && pins.addr < 0x4020;
+    if idle && !registers && still(nes, quick, 1) {
+        single::light(nes, pins, input, nes.apu.odd_cycle != (quick.behind & 1 == 1));
+        quick.behind += 1;
+        quick.still -= 1;
+        quick.why[0] += 1;
+    } else {
+        settle_sound(nes, quick);
+        single::apart(nes, input);
+        quick.still = 0;
+        quick.why[if idle { 1 } else { 2 }] += 1;
+    }
+    quick.owed += 1;
+    quick.quiet -= 1;
+    if switches || quick.pages.turns {
+        quick.pages.refresh_program(&nes.cart);
     }
 }
 
@@ -187,21 +261,17 @@ fn least(a: u32, b: u32) -> u32 {
 
 /// Runs a block of instructions if one can start here, and gives its cycles.
 fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> u32 {
-    if !nes.cpu.sync() || nes.dma.oam_pending || nes.dma.oam_active || !quiet::dmc_idle(nes) {
-        quick.why[0] += 1;
+    if !nes.cpu.sync() || nes.dma.oam_pending || nes.dma.oam_active || !quiet::dmc_idle(nes) || !still(nes, quick, block::LONGEST) {
         return 0;
     }
-    let sound = quiet::sound_cycles(nes);
     let timer = cart::timing::quiet(&nes.cart);
-    let budget = least(least(quick.quiet, sound), timer);
+    let budget = least(least(quick.quiet, quick.still), timer);
     if budget < block::LONGEST {
-        quick.why[1] += 1;
         return 0;
     }
     let nmi = nes.ppu.nmi();
     let irq = nes.cart.irq() || nes.apu.irq();
     if !block::ready(&nes.cpu, nmi, irq) {
-        quick.why[2] += 1;
         return 0;
     }
     quick.pages.map.irq = irq;
@@ -209,17 +279,21 @@ fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> u32 {
     quick.pages.map.status_until = quick.status_until.saturating_sub(quick.owed);
     let ran = block::run(&mut nes.cpu, &mut nes.ram, quick.pages.program(&nes.cart.rom.prg), &mut nes.cart.prg_ram, &quick.pages.map, budget);
     if ran.cycles == 0 {
-        quick.why[3] += 1;
         return 0;
     }
     block::hold_lines(&mut nes.cpu, nmi, irq);
     lag::settle_bus(nes, &quick.pages.map, ran);
-    lag::follow(nes, ran.cycles, input);
+    lag::follow(nes, ran.cycles, quick.behind, input);
     cart::plain::after_block(&mut nes.cart, ran.last, ran.wrote);
+    quick.behind += ran.cycles;
+    quick.still -= ran.cycles;
     if ran.polled != 0 {
         quick.polled = quick.owed + ran.polled;
     }
     quick.owed += ran.cycles;
+    if quick.sounds {
+        quick.late.cycles += ran.cycles;
+    }
     quick.quiet -= ran.cycles;
     quick.fast += ran.cycles as u64;
     quick.runs += 1;

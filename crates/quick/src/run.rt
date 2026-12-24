@@ -1,0 +1,166 @@
+//! Many columns of a visible line at once, without the picture.
+//!
+//! Lines that a register access cuts in two, or that have eight sprites or
+//! more, can't be taken whole. All but the last eight dots of such a piece
+//! leave no trace in the pixels' registers, so for those only the hit of
+//! sprite 0, the sprites' counters, the evaluation and the last two columns
+//! have to be worked out.
+#![dialect(Rust)]
+
+use cart::Cart;
+use ppu::{Ppu, Video};
+use ppu::pixel;
+use ppu::sprites;
+use crate::clocks;
+use crate::clocks::Clocks;
+use crate::line;
+use crate::pages::Pages;
+use crate::tile;
+
+/// `groups` groups of eight dots, at least two, from dot 8k+1 on.
+pub fn columns(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, video: &mut Video, groups: u32) -> u32 {
+    let first = groups - 1;
+    skip(ppu, cart, pages, clocks, first);
+    clocks.dots += first * 8;
+    tile::visible(ppu, cart, pages, clocks, video, false);
+    clocks.dots -= first * 8;
+    groups * 8
+}
+
+/// `groups` groups but for the pixels' registers, which the next group must
+/// fill.
+fn skip(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, groups: u32) {
+    let dot = ppu.dot;
+    let n = groups * 8;
+    if dot >= 2 {
+        pixel::choose(ppu, dot - 2);
+    }
+    if !ppu.sprite0_hit && ppu.spr.is_zero[0] && ppu.mask_out & 0x18 == 0x18 && line::meets_in(ppu, cart, pages) <= n {
+        ppu.sprite0_hit = true;
+    }
+    // The last pixel has been judged with the others.
+    ppu.pixel.sprite = 0;
+    move_sprites(ppu, n);
+    evaluate(ppu, dot, n);
+    fetch(ppu, cart, pages, clocks, groups);
+    ppu.dot = dot + n as u16;
+}
+
+/// The sprites' registers `n` dots on.
+fn move_sprites(ppu: &mut Ppu, n: u32) {
+    let mut i: usize = 0;
+    while i < 8 {
+        let wait: u32 = if ppu.spr.active[i] { 0 } else if ppu.spr.x[i] == 0 { 1 } else { ppu.spr.x[i] as u32 };
+        if wait >= n {
+            ppu.spr.x[i] = (wait - n) as u8;
+            ppu.spr.active[i] = wait == n;
+        } else {
+            let by = if n - wait > 8 { 8 } else { n - wait };
+            ppu.spr.pat_lo[i] = ((ppu.spr.pat_lo[i] as u32) << by) as u8;
+            ppu.spr.pat_hi[i] = ((ppu.spr.pat_hi[i] as u32) << by) as u8;
+            if wait > 0 {
+                ppu.spr.x[i] = 0;
+                ppu.spr.active[i] = true;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// The background's fetches.
+fn fetch(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, groups: u32) {
+    if pages.watched || groups == 1 {
+        let mut n: u32 = 0;
+        while n < groups {
+            clocks.dots += n * 8;
+            tile::column(ppu, cart, pages, clocks);
+            clocks.dots -= n * 8;
+            n += 1;
+        }
+        return;
+    }
+    if clocks.rises {
+        clocks::columns(clocks, cart, 0, groups, ppu.ctrl_out & 0x10 != 0);
+    }
+    let v = ppu.v;
+    let last = groups as u16 - 1;
+    line::pass(ppu, cart, pages, v, last - 1);
+    let a = line::column(ppu, cart, pages, line::right(v, last - 1));
+    line::pass(ppu, cart, pages, line::right(v, last - 1), 1);
+    let b = line::column(ppu, cart, pages, line::right(v, last));
+    line::push_column(ppu, &a);
+    line::push_column(ppu, &b);
+    line::end_of_columns(ppu, cart, pages, &b);
+    ppu.v = line::right(v, last + 1);
+}
+
+fn height(ctrl: u8) -> u32 {
+    if ctrl & 0x20 != 0 { 16 } else { 8 }
+}
+
+/// The sprite evaluation of `n` dots from `dot` on, an odd one. The latches
+/// that the fetch unit takes in every group are left to the next one.
+fn evaluate(ppu: &mut Ppu, dot: u16, n: u32) {
+    let mut at = dot;
+    let end = dot + n as u16;
+    while at < end && at <= 64 {
+        tile::evaluate(ppu, at);
+        at += 1;
+    }
+    while at < end {
+        let pairs = (end - at) as u32 / 2;
+        let done = if ppu.sprite_overflow_pending || at == 65 || ppu.spr.eval_copy_step != 0 || ppu.oam_addr & 3 != 0 {
+            0
+        } else if ppu.spr.eval_end {
+            rest(ppu, pairs)
+        } else if ppu.spr.oam2_overflow {
+            0
+        } else {
+            pass_over(ppu, pairs)
+        };
+        if done == 0 {
+            tile::evaluate(ppu, at);
+            tile::evaluate(ppu, at + 1);
+            at += 2;
+        } else {
+            at += done as u16 * 2;
+        }
+    }
+}
+
+/// Pairs of dots after the last sprite: the address only goes round.
+fn rest(ppu: &mut Ppu, pairs: u32) -> u32 {
+    let to = ppu.oam_addr.wrapping_add((pairs & 0x3F) as u8 * 4);
+    ppu.spr.eval_from = to.wrapping_sub(4);
+    ppu.oam_addr = to;
+    ppu.spr.eval_copies = false;
+    ppu.spr.oam_read_latch = ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize];
+    pairs
+}
+
+/// Pairs of dots with sprites that are not on the line, but for the last
+/// sprite. Gives their number.
+fn pass_over(ppu: &mut Ppu, pairs: u32) -> u32 {
+    let from = ppu.spr.eval_from;
+    if from & 0xFC == 0xFC && !(ppu.spr.eval_copies && from & 3 != 3) {
+        // The evaluation ends in the next dot.
+        return 0;
+    }
+    let row = ppu.scanline as u32;
+    let tall = height(ppu.ctrl_out);
+    let mut addr = ppu.oam_addr as u32;
+    let mut n: u32 = 0;
+    while n < pairs && addr < 0xFC && row.wrapping_sub(ppu.oam[(addr & 0xFF) as usize] as u32) >= tall {
+        addr += 4;
+        n += 1;
+    }
+    if n > 0 {
+        let byte = ppu.oam[(addr - 4) as usize & 0xFF];
+        ppu.spr.secondary_oam[(ppu.spr.oam2_addr & 0x1F) as usize] = byte;
+        ppu.spr.oam_read_latch = byte;
+        ppu.spr.eval_from = (addr - 4) as u8;
+        ppu.spr.eval_copies = false;
+        ppu.oam_addr = addr as u8;
+    }
+    n
+}

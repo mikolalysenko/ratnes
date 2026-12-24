@@ -1,7 +1,8 @@
 //! One cycle, with the picture chip's dots taken by `beam`.
 #![dialect(Rust)]
 
-use cpu::Lines;
+use cart::rules;
+use cpu::{Lines, Pins};
 use nes::{access_at, clock, is_ppu_status_read, lines_moment};
 use nes::{Input, Nes, Output, Wires};
 use nes::dma::BusOwner;
@@ -16,10 +17,12 @@ pub fn cycle(nes: &mut Nes, pages: &mut Pages, draw: bool, input: Input, out: &m
     let pins = nes.cpu.pins();
     let owner = nes.dma.step(pins.write, nes.apu.odd_cycle);
     let blank = nes.ppu.blank_line();
-    let at = access_at(timing, owner, pins.write, pins.addr, blank);
+    let renders = nes.ppu.renders();
+    let at = access_at(timing, owner, pins.write, pins.addr, blank, renders);
     let status_read = is_ppu_status_read(nes.region, owner, pins.write, pins.addr);
     run_ppu(nes, pages, draw, at, out);
     let lines = Wires { ports: [0, 0], ppu: 0, irq: false };
+    let keeps = pins.write && rules::keeps_program(&nes.cart, pins.addr, pins.data);
     let mut data = nes.perform_bus_access(owner, pins.addr, pins.data, input, lines);
     let heard = pages.watched && pins.addr >= 0x2000 || pages.hears_out && pins.addr == 0x4016;
     let by_read = pages.hears_reads && (cart::plain::hears_read(&nes.cart, pins.addr) || (match owner {
@@ -27,13 +30,12 @@ pub fn cycle(nes: &mut Nes, pages: &mut Pages, draw: bool, input: Input, out: &m
         _ => true,
     }));
     if pins.write && (pins.addr >= 0x4020 || heard) || by_read {
-        pages.refresh(&nes.cart);
+        pages.refresh_after(&nes.cart, keeps);
     }
+    let again = nes.takes_again(timing, owner, pins.write, pins.addr);
     let ends = nes.ppu.vblank_ends_next();
     run_ppu(nes, pages, draw, lines_moment(timing, status_read, ends, at), out);
-    if status_read {
-        data = nes.refresh_status_sprites(owner, data, 0);
-    }
+    data = nes.settle_read(owner, data, 0, status_read, again);
     let nmi = nes.ppu.nmi();
     let cart_irq = nes.cart.irq();
     run_ppu(nes, pages, draw, timing.cpu_div, out);
@@ -68,6 +70,30 @@ pub fn apart(nes: &mut Nes, input: Input) {
         _ => false,
     };
     nes.cpu.clock(data, Lines { irq, nmi, rdy: ready, reset: false });
+}
+
+/// The same for a cycle in which the CPU has the bus, accesses neither chip,
+/// and nothing comes out of the sound chip, which is left behind. `odd` is
+/// whether the cycle is a get cycle.
+pub fn light(nes: &mut Nes, pins: Pins, input: Input, odd: bool) {
+    let data = if pins.write && pins.addr >= 0x4020 {
+        nes.ports.finish_bus(0, input.pads);
+        nes.bus = pins.data;
+        nes.internal_bus = pins.data;
+        nes.cart.cpu_write(pins.addr, pins.data);
+        nes.dma.record_bus(pins.addr, true);
+        pins.data
+    } else {
+        let lines = Wires { ports: [0, 0], ppu: 0, irq: false };
+        nes.perform_bus_access(BusOwner::Cpu, pins.addr, pins.data, input, lines)
+    };
+    let nmi = nes.ppu.nmi();
+    let irq = nes.apu.irq() || nes.cart.irq();
+    nes.counters.master = nes.counters.master.wrapping_add(clock::timing(nes.region).cpu_div);
+    nes.counters.cycles = nes.counters.cycles.wrapping_add(1);
+    nes.ports.tick(odd, input.pads);
+    cart::timing::apart(&mut nes.cart, 1);
+    nes.cpu.clock(data, Lines { irq, nmi, rdy: true, reset: false });
 }
 
 /// The sound chip's and the cartridge's part of a cycle. Without `whole`,

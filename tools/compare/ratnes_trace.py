@@ -250,6 +250,7 @@ def run_trace(
     dot_offset: Optional[int] = None,
     reset_at: Tuple[int, int] = (RESET_SCANLINE, 0),
     reset_wiring: str = "front-loader",
+    reset_dot_offset: Optional[int] = None,
 ) -> dict:
     t0 = time.monotonic()
     rom_bytes, rom_name, rom_sha1 = common.load_rom_spec(rom_spec)
@@ -284,6 +285,8 @@ def run_trace(
                 f.write(rom_bytes)
 
         cmd = [ratnes_bin, "pipe", rom_path, "--reset-wiring", reset_wiring]
+        if reset_dot_offset is not None:
+            cmd.extend(["--reset-dot-offset", str(reset_dot_offset)])
         if use_movie:
             rnm_path = os.path.join(tmp, "poweron.rnm")
             with open(rnm_path, "w", encoding="utf-8") as f:
@@ -369,6 +372,7 @@ def run_trace(
         "reset_point": point,
         "reset_at": f"{reset_at[0]},{reset_at[1]}",
         "reset_wiring": reset_wiring,
+        "reset_dot_offset": "as at power-on" if reset_dot_offset is None else reset_dot_offset,
     }
     if get_first is not None:
         power_on["get_first"] = get_first
@@ -419,6 +423,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
                    help="SCANLINE,DOT where an fm2/bk2 reset pulls /RST low (default: 240,0)")
     p.add_argument("--reset-wiring", choices=RESET_WIRINGS, default="front-loader",
                    help="front-loader: a reset restarts the PPU too; ignored: the PPU keeps running")
+    p.add_argument("--reset-dot-offset", type=int, default=None,
+                   help="Which dot of a CPU cycle a reset restarts the PPU at (default: as at power-on)")
     p.add_argument("--power-on-get-first", type=int, choices=(0, 1), default=None,
                    help="CPU's first cycle a GET (1) or PUT (0) cycle (default: the build's default)")
     p.add_argument("--power-on-dot-offset", type=int, default=None,
@@ -443,6 +449,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         reset_point=args.reset_point,
         reset_at=parse_reset_at(args.reset_at),
         reset_wiring=args.reset_wiring,
+        reset_dot_offset=args.reset_dot_offset,
         get_first=args.power_on_get_first,
         dot_offset=args.power_on_dot_offset,
     )

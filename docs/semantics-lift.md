@@ -2119,6 +2119,12 @@ The limits of `r` do not narrow its values first. If a limit rules out a value t
 not allow, split the row before the exit on that byte: a state of a split that the limits of
 its row rule out needs no exit, so the exit can leave the value out.
 
+The price at an exit to a member is the lowest that the known bits and the listed sets of `x`
+allow. The set of the table, a pair or a limit don't raise it. So a byte of the price that only
+one of those holds counts with its cheapest value there, and the same split helps. Between rows
+only the difference of the two price lists counts: with the same list on both sides an open byte
+costs nothing.
+
 **Coming to a gate.** The file of the gates ends with a list of **entrances**, which say that
 a member goes on through a row. The member has to be started and to have a constant price.
 Its known bits have to obey the table of the gate and be in the row, and

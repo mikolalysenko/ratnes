@@ -4,6 +4,9 @@
 > nothing and removes no `UNPINNED` mark. Disagreements are leads; hardware test ROMs and hardware
 > documentation settle who is right.
 
+> **Newest result.** [Section 0.9](#09-both-clocks-matched-107-published-runs-and-41-other-movies-2026-12-23),
+> with the clocks of both emulators matched to the dot. The tables of Section 0 are older and stay for their analyses.
+
 > **Scope.** Section 0 is sweep 3 (December 2026): all 64 published runs, the 7 commercial
 > rechecks, the 25 long publications and the 2 skipped publications that turned out runnable,
 > run against Mesen 2.1.1 with isolated Mesen homes, at Mesen's own start and at the start that
@@ -48,7 +51,7 @@ Each difference between ratnes and Mesen 2.1.1 on a published movie ends in one 
 - **(d) lead**: still different with both emulators in the same start state; listed with the
   first differing instruction and what NESdev says.
 - **(x) unfinished**: still different, and the first differing instruction was not found; the
-  row says what stopped it.
+  row says what stopped it. All three are settled in Section 0.9.
 
 The first split is found at the matched start (`19/8`): a trace of every instruction from
 power-on, or a window of a few frames placed where block digests of both runs first differ
@@ -88,7 +91,7 @@ Section 0.2 had one).
 | `#2732` | Mario Bros. | 25,660 | differs from 6 (25,337 frames) | differs from 6 (20,540 frames) | (d) | frame 34, N1 | trace from power-on |
 | `#3050` | Super Mario Bros. 3 | 29,822 | differs from 3,302 (18,224 frames) | differs from 916 (18,222 frames) | (d) | frame 11, N1 | trace from power-on |
 | `#3080` | The Adventures of Captain Comic | 27,061 | blip only (1 frame) | blip only (1 frame) | (a) | — |  |
-| `#3135` | Cosmo Police: Galivan | 11,031 | differs from 6 (10,817 frames) | differs from 19 (4,637 frames) | (x) | after the reset on line 7,077 | before the reset on line 7,077 the RAM differs only in one counter byte, one count ahead in ratnes's later sample (684 frames); the trace from power-on is identical to frame 22; after the reset not traced (Section 0.4) |
+| `#3135` | Cosmo Police: Galivan | 11,031 | differs from 6 (10,817 frames) | differs from 19 (4,637 frames) | (x) | after the reset on line 7,077 | before the reset on line 7,077 the RAM differs only in one counter byte, one count ahead in ratnes's later sample (684 frames); the trace from power-on is identical to frame 22; after the reset not traced (Section 0.4). Settled since: no frame differs in Section 0.9 |
 | `#3212` | Bible Buffet | 12,818 | differs from 3 (12,815 frames) | stack only | (b) | — |  |
 | `#3282` | Cybernoid: The Fighting Machine | 16,729 | differs from 39 (16,690 frames) | differs from 256 (15,688 frames) | (d) | frame 122, N1 | full digests equal to frame 121, window from 120 |
 | `#3347` | Cobra Triangle | 60,323 | differs from 11 (3,793 frames), final equal | differs from 20 (2,270 frames), final equal | (d) | frame 22, N1 | trace from power-on |
@@ -123,7 +126,7 @@ Section 0.2 had one).
 | `#6017` | Mario Bros. | 27,632 | differs from 6 (26,666 frames) | differs from 6 (4,661 frames), final equal | (d) | frame 104, N1 | PC digests equal to frame 103, window from 102 |
 | `#6313` | Super Mario Bros. | 20,916 | identical | identical | (a) | — |  |
 | `#6341` | Micro Machines | 103,107 | differs from 6 (77,933 frames) | differs from 1,963 (77,876 frames) | (d) | frame 10, N1 | trace from power-on |
-| `#6389` | Kirby's Adventure | 2,044 | differs from 237 (27 frames), final equal | differs from 237 (27 frames), final equal | (x) | not found | 27 frames differ, none lasting; not traced (Section 0.4) |
+| `#6389` | Kirby's Adventure | 2,044 | differs from 237 (27 frames), final equal | differs from 237 (27 frames), final equal | (x) | not found | 27 frames differ, none lasting; not traced (Section 0.4). Settled since: no frame differs in Section 0.9 |
 | `#6460` | Hokuto no Ken 4: Shichisei Haken Den — Hokuto Shinken no Kanata e | 26,114 | differs from 11 (25,457 frames) | differs from 11 (25,428 frames) | (d) | frame 4, N1 | trace from power-on |
 | `#6555` | Super Mario Bros. | 65,123 | identical | identical | (a) | — |  |
 | `#6782` | Demon Sword | 22,069 | differs from 40 (21,983 frames) | differs from 10 (21,901 frames) | (d) | frame 28, N1 | trace from power-on |
@@ -148,7 +151,7 @@ Section 0.2 had one).
 | Run | Game | Frames | Mesen's own start (`25/7`) | Matched start (`19/8`) | Class | First split | Evidence |
 |---|---|---:|---|---|:-:|---|---|
 | `#1895` | Super Mario Bros. | 91,953 | blip only (4 frames) | blip only (2 frames) | (a) | — |  |
-| `#1939` | Puzznic | 104,736 | stack only | differs from 3,988 (34 frames), final equal | (x) | not found | 31 isolated runs of 1 or 2 frames, final equal; the window at the first difference (3,988) is identical (the sample point); the 2-frame runs (from 62,278) not traced |
+| `#1939` | Puzznic | 104,736 | stack only | differs from 3,988 (34 frames), final equal | (x) | not found | 31 isolated runs of 1 or 2 frames, final equal; the window at the first difference (3,988) is identical (the sample point); the 2-frame runs (from 62,278) not traced. Settled since: no frame differs in Section 0.9 |
 | `#1997` | Crystalis | 146,666 | differs from 11,947 (46 frames), final equal | differs from 9,748 (47 frames), final equal | (d) | frame 15, N1 | trace from power-on; later only isolated single frames (46, one 2-frame run), at either reset cycle |
 | `#2015` | Final Fantasy | 276,307 | differs from 1,317 (32,594 frames), final equal | differs from 21,068 (32,593 frames), final equal | (c) | — | reset cycle (Section 0.4): identical to its first reset; with `/RST` at `239,305` 2 frames of the first 64,000 differ (both resets), at `240,0` it parts after each reset |
 | `#2079` | Final Fantasy | 252,276 | differs from 18,939 (13,456 frames), final equal | differs from 18,939 (13,456 frames), final equal | (c) | — | reset cycle (Section 0.4): identical to its first reset; with `/RST` at `239,305` 1 frame of the first 60,000 differs (3 of its 8 resets), at `240,0` it parts after a reset; the later 5 resets not run at `239,305` |
@@ -208,9 +211,12 @@ Section 0.2 had one).
 3. **`--mesen-start DOT/CYCLES[/BITS/TIMER]` or `ratnes`** sets Mesen's PPU dot and CPU cycle count
    once, at the first reset-vector instruction (`19/8` = the start that matched ratnes's default
    power-on instruction for instruction on *Super Mario Bros.*; Mesen's own is `25/7`), and with
-   four numbers the DMC's bits left and timer too. `ratnes` is `19/8/8/1016`; in the tables below,
+   four numbers the DMC's bits left and timer too. `ratnes` is `24/8/8/1016` now and was `19/8/8/1016`; in the tables below,
    made before D1 was explained, it was `19/8`. It is a measured correspondence, not a hardware
-   value.
+   value. **ratnes's start has moved twice since this section was measured**: the picture starts six
+   dots further on (`25/8`), and reads of `$2002` look one dot sooner (`24/8`). What this file
+   calls `power-on.dot-offset 0` is `dot-offset 1` in ratnes today, 1 is 2, and 2 is 0 with the
+   other `power-on.get-first`.
 4. **Strict *Super Mario Bros.* end** (`compare_multi.check_smb_ending`, `published.py`): the
    three-byte clock end of [optimality.md](optimality.md) (mode, world and level in one sample); the
    old mode-and-world pair is reported separately as `smb_end_pair` / `legacy_pair`.
@@ -815,6 +821,70 @@ an NMI comes before or after an instruction.
 So 58 of the 64 agree with Mesen but for N1, the chip revision and the sample point. The setting for
 earlier chips is not finished: on the netlist of such a chip the late byte also plays one output cycle
 later, which neither emulator does ([nondeterminism.md](nondeterminism.md)).
+
+### 0.9 Both clocks matched: 107 published runs and 41 other movies (2026-12-23)
+
+Since Section 0.8 ratnes has the place of every register access within the CPU's cycle
+([semantics-nes.md](semantics-nes.md)), and the start that matches Mesen's is known to the dot. So all
+runs were compared again with `beside.py`: the 71 of Section 0, the 25 long publications, the 2 formerly skipped
+ones and 9 more, among them two PAL movies and three that corrupt a save by a reset in the middle of it.
+The stack page is held to the same test as the rest, but only above the stack pointer. A frame counts as different when
+its RAM equals Mesen's neither at the same sample point nor at the one a dot earlier.
+
+**The matching start.** Mesen at `25/8/8/1016` (`--mesen-start`) is ratnes at `power-on.dot-offset 1`, and ratnes's own
+default start is Mesen's `24/8/8/1016`. Four numbers are needed: the CPU's and the PPU's clock, the half of the APU's
+cycle, and the count of the DMC's timer. On PAL it is `power-on.alignment 3` against the default.
+
+**A soft reset** puts both of Mesen's clocks back to its own start, whatever the start was. For ratnes that is
+`--reset-dot-offset 1` with the reset in the first half of an APU cycle. On a console both are chance.
+
+**The next input** reaches the game at line 241 dot 0 in Mesen and a dot later in ratnes. `beside.py` has
+`early_input` for it. A reset asked for in a movie's very first record never happens in Mesen.
+
+ratnes itself still differs on most runs with N1. To see what else there is, the runs were played on a
+**throwaway build that copies Mesen where NESdev or a chip's netlist contradicts it**. That build is wrong on
+purpose and is not in the repository. What it copies, and why ratnes does not:
+
+| | What Mesen 2.1.1 does | What supports ratnes |
+|---|---|---|
+| N1 | takes an NMI at the end of a taken branch that stays in its page | [CPU interrupts](https://www.nesdev.org/wiki/CPU_interrupts), `nmi_sync`, the 2A03's netlist (Sections 0.6 and 0.8) |
+| DMC tie | a write to `$4010` on the cycle on which the DMC's timer reloads comes too late | the 2A03's netlist (Section 0.8) |
+| DMC after a reset | the timer's first tick comes 425 or 426 CPU cycles after it | the 2A03's netlist: 512 APU cycles ([nondeterminism.md](nondeterminism.md)) |
+| DMC reload | no second DMA after a sample byte that arrives as the output cycle ends | a chip revision: `power-on.unexpected-dmc-reload 0` |
+| MMC3 | takes every write to `$C001`; ratnes loses one that comes when the counter's last clock was such a reload already | [MMC3](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics) and [a picture from a console](https://forums.nesdev.org/viewtopic.php?p=260948#p260948) with [its cause](https://forums.nesdev.org/viewtopic.php?p=261236#p261236) |
+| MMC5 | shows the start of a frame in `$5204` 8 dots late | [MMC5](https://www.nesdev.org/wiki/MMC5) and the traced die (Section 0.6) |
+
+**The published runs.** On that build, before the accesses had their places in the cycle, 97 of the 107 runs had no
+frame that differs, in 5,830,401 frames. On the build with them 76 runs have been repeated so far (1,866,365 frames), and
+71 have none; the 31 longest are still to come. All that is left in either round:
+
+| Run | Game | Frames that differ | Why |
+|---|---|---:|---|
+| `#3050` | Super Mario Bros. 3 | 18,220, from 11,602 | The movie runs code from the PPU's registers. An `RTS` there lands on an open bus, and its last cycle reads at the return address, so the next opcode is that address's own byte, `$40`. Mesen 2.1.1 reads at the old address and runs `$7F`. The 2A03's netlist does as ratnes; Mesen's successor does so too now |
+| `#2539` | River City Ransom | 20,012 | a `$2004` read during sprite evaluation: the 2C02's netlist agrees with ratnes (Section 0.8) |
+| `#1997` | Crystalis | 43,514, from 22,447 | a reset sets the DMC's rate back to 0 in Mesen and clears its loop and interrupt bits. The 2A03's netlist keeps `$4010`, `$4012`, `$4013` and bit 0 of `$4011` |
+| `#7172` | Space Shuttle Project | 396, in 12 stretches of 33 | the low bits of `$2002` are the PPU's I/O latch. ratnes holds it for about 600 ms, 36 frames; Mesen for 3, "a very conservative estimate" by its own comment. `UNPINNED` |
+| `#3282` | Cybernoid | 14 | the moment of the next input, above: the game reads the pad on line 240 |
+| `#6341` | Micro Machines | 6, each alone | a `$2004` read at the end of the sprite fetches. ratnes gives the byte of the last dot that ended before M2 falls, as the 2C02's netlist does in all four positions of the clocks; Mesen looks one or two dots earlier |
+| `#6260` | Wizardry | 1 | the frame of a reset; not traced |
+| `#2867` | Wizards & Warriors III | 1 | the movie's last frame; not traced |
+
+*Cosmo Police: Galivan* `#3135`, *Kirby's Adventure* `#6389`, *Wizardry III* `#1834` and *Puzznic* `#1939`, which were unfinished
+or open above, have no frame that differs. What had parted the first three was the place of the PPU after the reset.
+
+**Movies from GitHub.** TASVideos asks automated readers to stay out, so more movies came from public repositories on GitHub, with
+other games. 41 were compared, 1,159,517 frames, from ratnes's default start; 39 have no frame that differs. They are movies of *Back to
+the Future*, *Batman*, *Battle Chess*, *BattleCity* (2), *Battletoads*, *Bugs Bunny Crazy Castle* (2), *Déjà Vu*, *Double Dragon II*,
+*Dragon Warrior*, *Dragon Warrior IV*, *Fist of the North Star*, *G.I. Joe: The Atlantis Factor* (2), *Galaga*, *Heavy Barrel*, *Ice Climber*,
+*The Little Mermaid* (3), *Mappy*, *Mike Tyson's Punch-Out!!* (2), *Monopoly* (2), *Nuts & Milk* (2), *Paperboy*, *R.C. Pro-Am*,
+*Rockman* (2), *Star Wars*, *Tetris* (2), *Uninvited* (2) and *Yie Ar Kung-Fu* (2). The same frames in Mesen and ratnes do not say
+that a movie still plays as its author saw it: many were made on older emulators.
+
+The other two are movies of ***Double Dragon***. The game writes `$2000` while the PPU copies the vertical bits of `t` into `v`, and in one
+position of the clocks the last copy, in dot 304 of the pre-render line, takes the nametable bit that is on the bus before the CPU's
+byte. The simulated chips do the same (`tests/test_clock_edges.py`, group `v304`). NESdev has the race for
+[dot 257](https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition), and Mesen has it there alone and as an option. The first of the two was
+traced to it; the second was not opened.
 
 ### 0.7 Boot sweep: the mappers left out before, and the earlier boot leads
 

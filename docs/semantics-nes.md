@@ -19,7 +19,8 @@ chip-level options (`Ppu::power_on_vblank` / `power_on_sprite_overflow`,
 
 **Reset.** The CPU resets on the first cycle with the line low (`reset_edge`), and with it the APU,
 the DMA unit, and the cartridge if it notices (`cart_reset`). Whether the PPU does is
-`Ppu::reset_wired`; if so the beam goes back to the top of the picture, so `progress` bounds the
+`Ppu::reset_wired`; if so the beam goes back to the top of the picture, at the dot `Ppu::restart_dot`
+(`Nes::set_reset_dot_offset`), so `progress` bounds the
 dots to vertical blank by `bounded` alone on that cycle.
 
 Hardware sources for console variants:
@@ -51,7 +52,8 @@ Hardware sources for console variants:
   `ppu_nmi_view`, `cpu_irq_view`, `cpu_lines_view`).
 - [`crates/nes/specs/NesCycle.antt`](../crates/nes/specs/NesCycle.antt): concrete
   `CycleHooks` instance (`ppu_bus_hooks`, `run_ppu_loop_spec`, `run_ppu_spec`,
-  `refresh_status_sprites_spec`, `read_external_spec`, `read_cpu_spec`, `read_dma_bus_spec`,
+  `refresh_status_sprites_spec`, `takes_again`, `take_pins`, `settle_read`, `read_external_spec`,
+  `read_cpu_spec`, `read_dma_bus_spec`,
   `write_spec`, `perform_bus_access_spec`, `update_dmc_after_apu_spec`, `nes_cycle_body`,
   `nes_step_core_spec`, `nes_cycle_hooks`, `CpuPinsOf`, `CpuClockOf`,
   `perform_bus_access_pins_exact`, `nes_cycle_post`, parameterized only over
@@ -160,11 +162,13 @@ Only `$2000-$3FFF` (the PPU registers) remains parameterized (`PpuBusHooks`):
 `wait_step`, and `progress`. After `perform_bus_access` and advancing the PPU to `lines_at`,
 on a `$2002` read (`is_ppu_status_read`, proved against `specs.is_ppu_status_read_for_spec`,
 which matches `is_ppu_status_read_spec` on NTSC/Dendy and returns `false` on PAL
-`BusOwner::HaltRepeat`) `Nes::cycle` calls `refresh_status_sprites` to patch bits 6–5
+`BusOwner::HaltRepeat`) `Nes::cycle` calls `refresh_status_sprites` through `settle_read` to patch bits 6–5
 (sprite 0 hit and sprite overflow) of the returned data byte, `bus`, `ppu.io_latch`
 (resetting `latch_age[5..=6]`), and `internal_bus` / `dma.oam_latch` with the flags as they
-stand at `lines_at`. `refresh_status_sprites_spec` is included directly in `nes_cycle_body`
-(while `cpu_read_spec` models the bus read at `read_at`).
+stand at `lines_at`. The other case of `settle_read` is the second of two reads of `$2007` in
+neighbouring cycles while the PPU renders (`takes_again`): it takes the byte from the PPU's pins
+(`Ppu::take_pins`; [semantics-ppu.md](semantics-ppu.md), "Rules", 4). `settle_read` is included directly
+in `nes_cycle_body` (while `cpu_read_spec` models the bus read at `read_at`).
 
 ### PAL 2A07 DMA register conflict suppression (`UNPINNED` mechanism)
 
@@ -248,7 +252,8 @@ composition, it is stated explicitly as a hypothesis below.
      - Everywhere else (`$2000-$3FFF`, `$4000-$4015`, `$4018-$7FFF`, non-NROM `$8000+`): no
        claim (`⊤`).
    - `StatusReadFalseOnCpuViewAddrs` proves `is_ppu_status_read_spec` is `false` on every
-     claimed address, so `refresh_status_sprites` never alters those reads.
+     claimed address, so `refresh_status_sprites` never alters those reads. `is_data_read` is false
+     there by computation: a claimed address is below `$2000` or above `$3FFF`.
    - `cpu_rdy_view` matches `lines.rdy` in `Nes::cycle` (now computed by `match owner {
      BusOwner::Cpu => true, _ => false }`).
    - `ppu_nmi_view` matches `Ppu::nmi()`'s `ensures` formula sampled at `timing.lines_at`.

@@ -56,6 +56,8 @@ def make_rnm_movie(
     lxa_magic: int = 0xFF,
     reset_frames: Optional[Set[int]] = None,
     reset_cycles: Sequence[Tuple[int, int, int]] = (),
+    get_first: Optional[int] = None,
+    dot_offset: Optional[int] = None,
 ) -> str:
     """Serialize a PadFile into a valid `.rnm` version 1 movie for `ratnes run --movie`.
 
@@ -73,6 +75,10 @@ def make_rnm_movie(
         lines.append(f"power-on.ane-magic {ane_magic:02x}")
     if lxa_magic != 0xFF:
         lines.append(f"power-on.lxa-magic {lxa_magic:02x}")
+    if get_first is not None:
+        lines.append(f"power-on.get-first {get_first}")
+    if dot_offset is not None:
+        lines.append(f"power-on.dot-offset {dot_offset}")
     lines.extend(["port0 gamepad", "port1 gamepad", "port2 none"])
 
     n = frames if frames is not None else len(pad.frames)
@@ -89,10 +95,12 @@ def make_rnm_movie(
 
 
 def _write_movie(path: str, ratnes_bin: str, rom_path: str, pad: common.PadFile, region: str, ram_spec: str,
-                 alignment: int, frames: int) -> None:
+                 alignment: int, frames: int, get_first: Optional[int] = None,
+                 dot_offset: Optional[int] = None) -> None:
     """The movie of a pad file with its resets where the movie's emulator had them, which is
     where Mesen's side of a trace has them too (`ratnes_trace.RESET_POINTS`)."""
-    where = {"region": region, "ram_spec": ram_spec, "alignment": alignment}
+    where = {"region": region, "ram_spec": ram_spec, "alignment": alignment,
+             "get_first": get_first, "dot_offset": dot_offset}
     whole: Set[int] = set()
     late: List[Tuple[int, int, int]] = []
     if any(fr.reset for fr in pad.frames[: frames + 1]):
@@ -459,13 +467,16 @@ def _cmd_batch_ratnes(args: argparse.Namespace) -> int:
                 else:
                     pad = common.PadFile({}, [])
                 rnm_path = os.path.join(td, "in.rnm")
-                _write_movie(rnm_path, ratnes_bin, rom_path, pad, region, ram_spec, alignment, frames)
+                _write_movie(rnm_path, ratnes_bin, rom_path, pad, region, ram_spec, alignment, frames,
+                             job.get("get_first"), job.get("dot_offset"))
 
                 cmd = [
                     ratnes_bin, "run", rom_path,
                     "--movie", rnm_path, "--force", "--region", region.lower(),
                     "--frames", str(frames), "--trace",
                 ]
+                if job.get("reset_dot_offset") is not None:
+                    cmd += ["--reset-dot-offset", str(job["reset_dot_offset"])]
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 buf = io.BytesIO()
                 err_txt = ""

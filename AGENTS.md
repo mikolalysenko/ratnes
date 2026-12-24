@@ -78,7 +78,7 @@ Those builds check no proof. To have the proofs of your working tree checked, wh
 asks for proofs:
 
 ```sh
-tools/prove.sh NAME          # every proof, on the hosted job; three to five minutes
+tools/prove.sh NAME          # every proof, on the hosted job; 4 to 14 minutes, by how much changed
 tools/prove.sh --test NAME   # the proofs, then the whole suite on the checked executables
 ```
 
