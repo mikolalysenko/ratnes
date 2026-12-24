@@ -1,0 +1,450 @@
+-- What the functions of `crates/ppu/src/many.rt` promise: how many dots they take, and that their
+-- step is as many ticks, whatever decay of the I/O latch the caller still owes.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Choice use cond_off, cond_on, elim_bool, leb_yes
+from Rattle.ppu.specs.Dark use
+    Before, DarkKind, DarkRun, Edge, Picture, Rest, dark_dots, dark_none, dark_to, dark_video, show_dots,
+    shows, still, unlit
+from Rattle.ppu.specs.Many use
+    BlankRun, LatchState, blank_dots, blank_none, blank_to, decay_dots, decay_dots_add, decay_dots_suc,
+    decay_dots_zero, decay_is_fade, fade, iter_tick, iter_tick_add, iter_tick_zero, latch_of, settled,
+    with_latch
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use Bool, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use true≢false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Owed decay ----
+
+abbrev pub fades : ℕ → ℕ → LatchState → LatchState
+fades zero _ s = s
+fades (suc k) limit s = fades k limit (fade limit s)
+
+-- The decay changes nothing but the latch.
+pub decay_dots_latch :
+  (k : ℕ) (p : Ppu) → decay_dots k p ≡ with_latch p (fades k p.latch_decay_dots (latch_of p))
+decay_dots_latch zero p = decay_dots_zero p
+decay_dots_latch (suc k) p =
+  decay_dots_suc k p
+  ∙ ap (decay_dots k) (decay_is_fade p)
+  ∙ decay_dots_latch k (with_latch p (fade p.latch_decay_dots (latch_of p)))
+
+-- `n` ticks lead from `old` to `new` and leave the cartridge and the screen as they are, where the
+-- caller owes the latch `k` dots of decay before them and `k + n` after them.
+abbrev pub QuietDots : ℕ → Ppu → Ppu → Type 0
+QuietDots n old new =
+  (k : ℕ) (c : Cart) (vid : Video) →
+  iter_tick n (decay_dots k old) c vid ≡ (decay_dots (k + n) new, c, vid)
+
+-- The same where they turn the screen `vid` into `vid1`.
+abbrev pub DrawnDots : ℕ → Ppu → Ppu → Video → Video → Type 0
+DrawnDots n old new vid vid1 =
+  (k : ℕ) (c : Cart) →
+  iter_tick n (decay_dots k old) c vid ≡ (decay_dots (k + n) new, c, vid1)
+
+-- The same where nobody looks at the pixels: of the screen only the count of frames stays.
+abbrev pub UnseenDots : ℕ → Ppu → Ppu → Type 0
+UnseenDots n old new =
+  (k : ℕ) (c : Cart) (vid : Video) →
+  let r = iter_tick n (decay_dots k old) c vid in
+  (r.0 ≡ decay_dots (k + n) new) × (r.1 ≡ c) × (r.2.frames ≡ vid.frames)
+
+pub quiet_none : (p : Ppu) → QuietDots 0 p p
+quiet_none p k c vid =
+  let e : k ≡ k + 0 = omega in
+  iter_tick_zero (decay_dots k p) c vid ∙ (λ i. (decay_dots (e i) p, c, vid))
+
+-- One stretch after the other.
+pub quiet_then :
+  (m n : ℕ) (p q r : Ppu) → QuietDots m p q → QuietDots n q r → QuietDots (m + n) p r
+quiet_then m n p q r first rest k c vid =
+  let e : k + m + n ≡ k + (m + n) = omega in
+  iter_tick_add m n (decay_dots k p) c vid
+  ∙ ap (λ (s : Ppu × Cart × Video). iter_tick n s.0 s.1 s.2) (first k c vid)
+  ∙ rest (k + m) c vid
+  ∙ (λ i. (decay_dots (e i) r, c, vid))
+
+pub quiet_blank :
+  (n : ℕ) (p : Ppu) → settled p ≡ true → p.sprite_overflow_pending ≡ false →
+  BlankRun p.region p.rendering_active p.scanline p.dot n → QuietDots n p (blank_to n p)
+quiet_blank n p hs ho h k c vid =
+  let s = fades k p.latch_decay_dots (latch_of p) in
+  let new = blank_to n p in
+  let before : decay_dots k p ≡ with_latch p s = decay_dots_latch k p in
+  let after : with_latch new s ≡ decay_dots k new = sym (decay_dots_latch k new) in
+  let sum : decay_dots n (decay_dots k new) ≡ decay_dots (k + n) new = sym (decay_dots_add k n new) in
+  ap (λ (q : Ppu). iter_tick n q c vid) before
+  ∙ blank_dots n (with_latch p s) c vid hs ho h
+  ∙ (λ i. (decay_dots n (after i), c, vid))
+  ∙ (λ i. (sum i, c, vid))
+
+pub drawn_dark :
+  (n : ℕ) (kind : DarkKind) (p : Ppu) (vid : Video) →
+  settled p ≡ true → p.sprite_overflow_pending ≡ false → unlit p ≡ true →
+  DarkRun kind p.region p.scanline p.dot n → (shows kind ≡ true → still p ≡ true) →
+  DrawnDots n p (dark_to kind n p) vid (dark_video kind n p vid)
+drawn_dark n kind p vid hs ho hu h hstill k c =
+  let s = fades k p.latch_decay_dots (latch_of p) in
+  let new = dark_to kind n p in
+  let before : decay_dots k p ≡ with_latch p s = decay_dots_latch k p in
+  let after : with_latch new s ≡ decay_dots k new = sym (decay_dots_latch k new) in
+  let sum : decay_dots n (decay_dots k new) ≡ decay_dots (k + n) new = sym (decay_dots_add k n new) in
+  ap (λ (q : Ppu). iter_tick n q c vid) before
+  ∙ dark_dots n kind (with_latch p s) c vid hs ho hu h hstill
+  ∙ (λ i. (decay_dots n (after i), c, dark_video kind n p vid))
+  ∙ (λ i. (sum i, c, dark_video kind n p vid))
+
+show-frames :
+  (n dot line : ℕ) (value : ℕ → ℕ) (vid : Video) → (show_dots n dot line value vid).frames ≡ vid.frames
+show-frames zero _ _ _ _ = refl
+show-frames (suc n) dot line value vid =
+  show-frames n (dot + 1) line value _
+  ∙ elim_bool (leb 5 dot)
+      (λ h. ap (λ (v : Video). v.frames) (cond_on (leb 5 dot) _ vid h))
+      (λ h. ap (λ (v : Video). v.frames) (cond_off (leb 5 dot) _ vid h))
+
+video-frames : (kind : DarkKind) (n : ℕ) (p : Ppu) (vid : Video) → (dark_video kind n p vid).frames ≡ vid.frames
+video-frames Picture n p vid = show-frames n p.dot p.scanline _ vid
+video-frames Edge n p vid = show-frames n p.dot p.scanline _ vid
+video-frames Rest _ _ _ = refl
+video-frames Before _ _ _ = refl
+
+pub unseen_dark :
+  (n : ℕ) (kind : DarkKind) (p : Ppu) →
+  settled p ≡ true → p.sprite_overflow_pending ≡ false → unlit p ≡ true →
+  DarkRun kind p.region p.scanline p.dot n → (shows kind ≡ true → still p ≡ true) →
+  UnseenDots n p (dark_to kind n p)
+unseen_dark n kind p hs ho hu h hstill k c vid =
+  let e = drawn_dark n kind p vid hs ho hu h hstill k c in
+  (ap (λ (r : Ppu × Cart × Video). r.0) e,
+   ap (λ (r : Ppu × Cart × Video). r.1) e,
+   ap (λ (r : Ppu × Cart × Video). r.2.frames) e ∙ video-frames kind n p vid)
+
+pub unseen_none : (p : Ppu) → UnseenDots 0 p p
+unseen_none p k c vid =
+  let e = quiet_none p k c vid in
+  (ap (λ (r : Ppu × Cart × Video). r.0) e,
+   ap (λ (r : Ppu × Cart × Video). r.1) e,
+   ap (λ (r : Ppu × Cart × Video). r.2.frames) e)
+
+-- ---- How far they go ----
+
+-- The smaller of the room that there is and what is wanted, or nothing where `stop` holds.
+abbrev pub take_dots : Bool → ℕ → ℕ → ℕ
+take_dots stop room left = cond stop 0 (cond (ltb room left) room left)
+
+takes : (stop : Bool) (room left : ℕ) → 0 < take_dots stop room left → (stop ≡ false) × (take_dots stop room left ≤ room)
+takes true _ _ h = absurd (omega (h))
+takes false room left _ =
+  (refl,
+   elim_bool (ltb room left)
+     (λ e. omega (cond_on (ltb room left) room left e))
+     (λ e. omega (cond_off (ltb room left) room left e, (ltb-eq-false_iff room left).0 e)))
+
+none-of : (a b c : Bool) → (a || b || c) ≡ false → (a ≡ false) × (b ≡ false) × (c ≡ false)
+none-of false false false _ = (refl, refl, refl)
+none-of false false true h = absurd (true≢false h)
+none-of false true _ h = absurd (true≢false h)
+none-of true _ _ h = absurd (true≢false h)
+
+-- Where `blank` has to stop: at the dot that starts the vertical blank or at the pre-render line,
+-- and with a forced refresh at the end of its line, or before its first line.
+abbrev pub blank_end : RegionTiming → ℕ → ℕ → ℕ
+blank_end t line dot =
+  let width = t.dots_per_line in
+  let flag = t.vblank_start_line * width + 1 in
+  let to = cond (ltb (line * width + dot) flag) flag (t.pre_render_line * width) in
+  cond (t.forced_oam_refresh && leb 265 line) ((line + 1) * width)
+    (cond (t.forced_oam_refresh && ltb (265 * width) to) (265 * width) to)
+
+abbrev pub blank_stops : RegionTiming → Bool → ℕ → ℕ → ℕ → Bool
+blank_stops t on line dot left =
+  eqb left 0 || (eqb line t.post_render_line && ltb dot 2 && on)
+    || eqb (line * t.dots_per_line + dot) (t.vblank_start_line * t.dots_per_line + 1)
+
+abbrev pub blank_count : RegionTiming → Bool → ℕ → ℕ → ℕ → ℕ
+blank_count t on line dot left =
+  take_dots (blank_stops t on line dot left) (blank_end t line dot - (line * t.dots_per_line + dot)) left
+
+past-ends :
+  (on : Bool) (line dot : ℕ) → 240 ≤ line → (eqb line 240 && ltb dot 2 && on) ≡ false →
+  (on ≡ false) ⊎ (240 * 341 + 2 ≤ line * 341 + dot)
+past-ends false _ _ _ _ = inl refl
+past-ends true line dot hl h =
+  elim_bool (eqb line 240)
+    (λ e.
+      elim_bool (ltb dot 2)
+        (λ f. absurd (true≢false (sym (λ i. e i && f i && true) ∙ h)))
+        (λ f. inr (omega ((eqb-eq-true_iff line 240).0 e, (ltb-eq-false_iff dot 2).0 f))))
+    (λ e. inr (omega (hl, not-that ((eqb-eq-false_iff line 240).0 e))))
+  where
+    not-that : (line ≡ 240 → ⊥) → 241 ≤ line
+    not-that ne = grind (ne, hl)
+
+-- What `BlankRun` asks where no refresh is forced.
+window :
+  (vbl pre line dot n : ℕ) →
+  let at = line * 341 + dot in
+  let flag = vbl * 341 + 1 in
+  vbl < pre → eqb at flag ≡ false → n ≤ cond (ltb at flag) flag (pre * 341) - at → 0 < n →
+  (at + n ≤ pre * 341) × ((flag < at) ⊎ (at + n ≤ flag))
+window vbl pre line dot n hv hne hn hpos =
+  let at = line * 341 + dot in
+  let flag = vbl * 341 + 1 in
+  let to = cond (ltb at flag) flag (pre * 341) in
+  elim_bool (ltb at flag)
+    (λ h.
+      let e : to ≡ flag = cond_on (ltb at flag) flag (pre * 341) h in
+      (omega (hv, hn, hpos, e), inr (omega (hn, hpos, e))))
+    (λ h.
+      let e : to ≡ pre * 341 = cond_off (ltb at flag) flag (pre * 341) h in
+      let past : flag ≤ at = (ltb-eq-false_iff at flag).0 h in
+      let ne : (at ≡ flag) → ⊥ = (eqb-eq-false_iff at flag).0 hne in
+      let after : flag < at = grind (past, ne) in
+      (omega (hn, hpos, e), inl after))
+
+pub blank_count_runs :
+  (r : Region) (on : Bool) (line dot left : ℕ) →
+  let t = region_timing r in
+  let n = blank_count t on line dot left in
+  240 ≤ line → line < t.pre_render_line → dot < 341 → 0 < n → BlankRun r on line dot n
+blank_count_runs Ntsc on line dot left hl _ hd hpos =
+  let t = region_timing Ntsc in
+  let n = blank_count t on line dot left in
+  let k = takes (blank_stops t on line dot left) (blank_end t line dot - (line * 341 + dot)) left hpos in
+  let no = none-of (eqb left 0) (eqb line 240 && ltb dot 2 && on) (eqb (line * 341 + dot) (241 * 341 + 1)) k.0 in
+  let w = window 241 261 line dot n omega no.2 k.1 hpos in
+  (hd, omega (hl), w.0, w.1, past-ends on line dot hl no.1, inl refl)
+blank_count_runs Dendy on line dot left hl _ hd hpos =
+  let t = region_timing Dendy in
+  let n = blank_count t on line dot left in
+  let k = takes (blank_stops t on line dot left) (blank_end t line dot - (line * 341 + dot)) left hpos in
+  let no = none-of (eqb left 0) (eqb line 240 && ltb dot 2 && on) (eqb (line * 341 + dot) (291 * 341 + 1)) k.0 in
+  let w = window 291 311 line dot n omega no.2 k.1 hpos in
+  (hd, omega (hl), w.0, w.1, past-ends on line dot hl no.1, inl refl)
+blank_count_runs Pal on line dot left hl hpre hd hpos =
+  let t = region_timing Pal in
+  let n = blank_count t on line dot left in
+  let at = line * 341 + dot in
+  let to = cond (ltb at (241 * 341 + 1)) (241 * 341 + 1) (311 * 341) in
+  let end = blank_end t line dot in
+  let k = takes (blank_stops t on line dot left) (end - at) left hpos in
+  let no = none-of (eqb left 0) (eqb line 240 && ltb dot 2 && on) (eqb at (241 * 341 + 1)) k.0 in
+  let starts = past-ends on line dot hl no.1 in
+  elim_bool (leb 265 line)
+    (λ h.
+      let h1 : 265 ≤ line = (leb-eq-true_iff 265 line).0 h in
+      let e : end ≡ (line + 1) * 341 = cond_on (leb 265 line) _ _ h in
+      let room : dot + n ≤ 341 = omega (k.1, e, hd) in
+      (hd, omega (hl), omega (room, hpre), inl (omega (h1)), starts, inr (inr (h1, room))))
+    (λ h.
+      let e : end ≡ cond (ltb (265 * 341) to) (265 * 341) to = cond_off (leb 265 line) _ _ h in
+      let both : (end ≤ to) × (end ≤ 265 * 341) =
+        elim_bool (ltb (265 * 341) to)
+          (λ f.
+            let g : end ≡ 265 * 341 = e ∙ cond_on (ltb (265 * 341) to) (265 * 341) to f in
+            (omega (g, (ltb-eq-true_iff (265 * 341) to).0 f), omega (g)))
+          (λ f.
+            let g : end ≡ to = e ∙ cond_off (ltb (265 * 341) to) (265 * 341) to f in
+            (omega (g), omega (g, (ltb-eq-false_iff (265 * 341) to).0 f))) in
+      let w = window 241 311 line dot n omega no.2 (omega (k.1, both.0)) hpos in
+      (hd, omega (hl), w.0, w.1, starts, inr (inl (omega (k.1, both.1, hpos)))))
+
+-- The kind of the dots from dot `dot` of line `line` on.
+abbrev pub dark_kind : ℕ → ℕ → DarkKind
+dark_kind line dot =
+  cond (ltb line 240)
+    (cond (eqb dot 0) Rest (cond (leb dot 256) Picture (cond (leb dot 260) Edge Rest)))
+    Before
+
+-- The dot at which another kind begins.
+abbrev pub dark_end : ℕ → ℕ → ℕ
+dark_end line dot =
+  cond (eqb dot 0) 1 (cond (ltb line 240) (cond (leb dot 256) 257 (cond (leb dot 260) 261 339)) 339)
+
+abbrev pub dark_stops : Ppu → ℕ → Bool
+dark_stops ppu left =
+  (eqb left 0 || leb 339 ppu.dot || not (eqb ppu.spr.eval_copy_step 0) || ppu.spr.counting_reset_pending)
+    || (not (ltb ppu.scanline 240) && eqb ppu.dot 1)
+    || (ltb ppu.scanline 240 && leb 1 ppu.dot && leb ppu.dot 260 && not (still ppu))
+
+abbrev pub dark_count : Ppu → ℕ → ℕ
+dark_count ppu left =
+  take_dots (dark_stops ppu left) (dark_end ppu.scanline ppu.dot - ppu.dot) left
+
+none-of-two : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+none-of-two false false _ = (refl, refl)
+none-of-two false true h = absurd (true≢false h)
+none-of-two true _ h = absurd (true≢false h)
+
+not-false : (b : Bool) → not b ≡ false → b ≡ true
+not-false true _ = refl
+not-false false h = absurd (true≢false h)
+
+-- Pixels are shown only where the way of the pixels stands still.
+must-stand :
+  (a b c stands : Bool) → a ≡ true → b ≡ true → c ≡ true →
+  (a && b && c && not stands) ≡ false → stands ≡ true
+must-stand _ _ _ true _ _ _ _ = refl
+must-stand a b c false ha hb hc h = absurd (true≢false (sym (λ i. ha i && hb i && hc i && true) ∙ h))
+
+kind-runs :
+  (region : Region) (line dot n : ℕ) (stands : Bool) →
+  ((line < 240) ⊎ (line ≡ (region_timing region).pre_render_line)) →
+  (not (ltb line 240) && eqb dot 1) ≡ false →
+  (ltb line 240 && leb 1 dot && leb dot 260 && not stands) ≡ false →
+  0 < n → n ≤ dark_end line dot - dot →
+  DarkRun (dark_kind line dot) region line dot n × (shows (dark_kind line dot) ≡ true → stands ≡ true)
+kind-runs region line dot n stands hline hflag hstill hpos hn =
+  let Goal : DarkKind → Type 0 = λ kind. DarkRun kind region line dot n × (shows kind ≡ true → stands ≡ true) in
+  let at : (kind : DarkKind) → dark_kind line dot ≡ kind → Goal kind → Goal (dark_kind line dot) =
+    λ kind e g. subst Goal (sym e) g in
+  elim_bool (ltb line 240)
+    (λ h1.
+      let hl : line < 240 = (ltb-eq-true_iff line 240).0 h1 in
+      elim_bool (eqb dot 0)
+        (λ h2.
+          let z : dot ≡ 0 = (eqb-eq-true_iff dot 0).0 h2 in
+          let to : dark_end line dot ≡ 1 = cond_on (eqb dot 0) _ _ h2 in
+          let e : dark_kind line dot ≡ Rest =
+            λ i. cond (h1 i) (cond (h2 i) Rest (cond (leb dot 256) Picture (cond (leb dot 260) Edge Rest))) Before in
+          at Rest e ((hl, omega (z, to, hn), inl (omega (z, to, hn))), λ f. absurd (true≢false (sym f))))
+        (λ h2.
+          let nz : (dot ≡ 0) → ⊥ = (eqb-eq-false_iff dot 0).0 h2 in
+          let pos : 1 ≤ dot = grind (nz) in
+          elim_bool (leb dot 256)
+            (λ h3.
+              let h256 : dot ≤ 256 = (leb-eq-true_iff dot 256).0 h3 in
+              let to : dark_end line dot ≡ 257 =
+                λ i. cond (h2 i) 1 (cond (h1 i) (cond (h3 i) 257 (cond (leb dot 260) 261 339)) 339) in
+              let e : dark_kind line dot ≡ Picture =
+                λ i. cond (h1 i) (cond (h2 i) Rest (cond (h3 i) Picture (cond (leb dot 260) Edge Rest))) Before in
+              at Picture e
+                ((hl, pos, omega (to, hn, h256)),
+                 λ _. must-stand _ _ _ stands h1 (leb_yes 1 dot pos) (leb_yes dot 260 (omega (h256))) hstill))
+            (λ h3.
+              let h257 : 257 ≤ dot = omega ((leb-eq-false_iff dot 256).0 h3) in
+              elim_bool (leb dot 260)
+                (λ h4.
+                  let h260 : dot ≤ 260 = (leb-eq-true_iff dot 260).0 h4 in
+                  let to : dark_end line dot ≡ 261 =
+                    λ i. cond (h2 i) 1 (cond (h1 i) (cond (h3 i) 257 (cond (h4 i) 261 339)) 339) in
+                  let e : dark_kind line dot ≡ Edge =
+                    λ i. cond (h1 i) (cond (h2 i) Rest (cond (h3 i) Picture (cond (h4 i) Edge Rest))) Before in
+                  at Edge e
+                    ((hl, h257, omega (to, hn, h260)),
+                     λ _. must-stand _ _ _ stands h1 (leb_yes 1 dot pos) h4 hstill))
+                (λ h4.
+                  let h261 : 261 ≤ dot = omega ((leb-eq-false_iff dot 260).0 h4) in
+                  let to : dark_end line dot ≡ 339 =
+                    λ i. cond (h2 i) 1 (cond (h1 i) (cond (h3 i) 257 (cond (h4 i) 261 339)) 339) in
+                  let e : dark_kind line dot ≡ Rest =
+                    λ i. cond (h1 i) (cond (h2 i) Rest (cond (h3 i) Picture (cond (h4 i) Edge Rest))) Before in
+                  at Rest e
+                    ((hl, omega (to, hn, hpos), inr h261), λ f. absurd (true≢false (sym f)))))))
+    (λ h1.
+      let late : 240 ≤ line = (ltb-eq-false_iff line 240).0 h1 in
+      let pre : line ≡ (region_timing region).pre_render_line =
+        elim hline [ inl k ↦ absurd (omega (k, late)) | inr k ↦ k ] in
+      let e : dark_kind line dot ≡ Before =
+        λ i. cond (h1 i) (cond (eqb dot 0) Rest (cond (leb dot 256) Picture (cond (leb dot 260) Edge Rest))) Before in
+      let not1 : eqb dot 1 ≡ false = sym (λ i. not (h1 i) && eqb dot 1) ∙ hflag in
+      elim_bool (eqb dot 0)
+        (λ h2.
+          let z : dot ≡ 0 = (eqb-eq-true_iff dot 0).0 h2 in
+          let to : dark_end line dot ≡ 1 = cond_on (eqb dot 0) _ _ h2 in
+          at Before e ((pre, omega (z, to, hn), inl (omega (z, to, hn))), λ f. absurd (true≢false (sym f))))
+        (λ h2.
+          let nz : (dot ≡ 0) → ⊥ = (eqb-eq-false_iff dot 0).0 h2 in
+          let n1 : (dot ≡ 1) → ⊥ = (eqb-eq-false_iff dot 1).0 not1 in
+          let two : 2 ≤ dot = grind (nz, n1) in
+          let to : dark_end line dot ≡ 339 =
+            λ i. cond (h2 i) 1 (cond (h1 i) (cond (leb dot 256) 257 (cond (leb dot 260) 261 339)) 339) in
+          at Before e ((pre, omega (to, hn, hpos), inr two), λ f. absurd (true≢false (sym f)))))
+
+pub dark_count_runs :
+  (p : Ppu) (left : ℕ) →
+  p.rendering_active ≡ false →
+  ((p.scanline < 240) ⊎ (p.scanline ≡ (region_timing p.region).pre_render_line)) →
+  0 < dark_count p left →
+  let kind = dark_kind p.scanline p.dot in
+  (unlit p ≡ true) × DarkRun kind p.region p.scanline p.dot (dark_count p left)
+    × (shows kind ≡ true → still p ≡ true)
+dark_count_runs p left hr hline hpos =
+  let copying = not (eqb p.spr.eval_copy_step 0) in
+  let k = takes (dark_stops p left) (dark_end p.scanline p.dot - p.dot) left hpos in
+  let no = none-of (eqb left 0 || leb 339 p.dot || copying || p.spr.counting_reset_pending) _ _ k.0 in
+  let idle = none-of (eqb left 0 || leb 339 p.dot) copying p.spr.counting_reset_pending no.0 in
+  let done : eqb p.spr.eval_copy_step 0 ≡ true = not-false (eqb p.spr.eval_copy_step 0) idle.1 in
+  let hu : unlit p ≡ true = λ i. not (hr i) && done i && not (idle.2 i) in
+  let runs = kind-runs p.region p.scanline p.dot (dark_count p left) (still p) hline no.1 no.2 hpos k.1 in
+  (hu, runs.0, runs.1)
+
+-- ---- What they promise ----
+
+-- The screen after `dark`, which leaves it alone without `draw`.
+abbrev pub dark_shown : Bool → ℕ → Ppu → Video → Video
+dark_shown draw n ppu vid = cond draw (dark_video (dark_kind ppu.scanline ppu.dot) n ppu vid) vid
+
+pos-or-zero : (n : ℕ) → (n ≡ 0) ⊎ (0 < n)
+pos-or-zero zero = inl refl
+pos-or-zero (suc n) = inr omega
+
+-- `blank`: its step is as many ticks as it says.
+pub blank_takes :
+  (p : Ppu) (left : ℕ) →
+  settled p ≡ true → p.sprite_overflow_pending ≡ false →
+  240 ≤ p.scanline → p.scanline < (region_timing p.region).pre_render_line → p.dot < 341 →
+  let n = blank_count (region_timing p.region) p.rendering_active p.scanline p.dot left in
+  QuietDots n p (blank_to n p)
+blank_takes p left hs ho hl hpre hd =
+  let n = blank_count (region_timing p.region) p.rendering_active p.scanline p.dot left in
+  elim (pos-or-zero n)
+    [ inl z ↦
+        let none : QuietDots 0 p (blank_to 0 p) =
+          subst (λ (q : Ppu). QuietDots 0 p q) (sym (blank_none p hd)) (quiet_none p) in
+        subst (λ m. QuietDots m p (blank_to m p)) (sym z) none
+    | inr h ↦
+        quiet_blank n p hs ho (blank_count_runs p.region p.rendering_active p.scanline p.dot left hl hpre hd h)
+    ]
+
+no-video : (kind : DarkKind) (p : Ppu) (vid : Video) → dark_video kind 0 p vid ≡ vid
+no-video Picture _ _ = refl
+no-video Edge _ _ = refl
+no-video Rest _ _ = refl
+no-video Before _ _ = refl
+
+-- `dark`: its step is as many ticks as it says, up to the pixels, and with them if it draws.
+pub dark_takes :
+  (p : Ppu) (left : ℕ) →
+  settled p ≡ true → p.sprite_overflow_pending ≡ false → p.rendering_active ≡ false →
+  ((p.scanline < 240) ⊎ (p.scanline ≡ (region_timing p.region).pre_render_line)) →
+  let kind = dark_kind p.scanline p.dot in
+  let n = dark_count p left in
+  UnseenDots n p (dark_to kind n p)
+    × ((vid : Video) → DrawnDots n p (dark_to kind n p) vid (dark_video kind n p vid))
+dark_takes p left hs ho hr hline =
+  let kind = dark_kind p.scanline p.dot in
+  let n = dark_count p left in
+  elim (pos-or-zero n)
+    [ inl z ↦
+        let none : UnseenDots 0 p (dark_to kind 0 p) =
+          subst (λ (q : Ppu). UnseenDots 0 p q) (sym (dark_none kind p)) (unseen_none p) in
+        let drawn : (vid : Video) → DrawnDots 0 p (dark_to kind 0 p) vid (dark_video kind 0 p vid) =
+          λ vid k c.
+            quiet_none p k c vid
+            ∙ (λ i. (decay_dots (k + 0) (sym (dark_none kind p) i), c, sym (no-video kind p vid) i)) in
+        (subst (λ m. UnseenDots m p (dark_to kind m p)) (sym z) none,
+         λ vid. subst (λ m. DrawnDots m p (dark_to kind m p) vid (dark_video kind m p vid)) (sym z) (drawn vid))
+    | inr h ↦
+        let r = dark_count_runs p left hr hline h in
+        (unseen_dark n kind p hs ho r.0 r.1 r.2, λ vid. drawn_dark n kind p vid hs ho r.0 r.1 r.2)
+    ]

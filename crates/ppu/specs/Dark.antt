@@ -1,0 +1,779 @@
+-- Many dots at once on the lines of the picture and on the pre-render line, with rendering off
+-- (`many::dark` in `crates/ppu/src/many.rt`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_palettes#The_background_palette_hack
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Background use bus_only
+from Rattle.ppu.specs.Choice use
+    and_false, cond_off, cond_on, cond_same, elim_bool, eqb_no, eqb_yes, leb_no, leb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Latch use reg_tick_decay
+from Rattle.ppu.specs.Many use
+    advance_in_line, calm, decay_dots, decay_dots_suc, decay_dots_zero, decay_is_fade, end_from,
+    own_after, own_twice, owned,
+    fade, iter_tick, iter_tick_suc, iter_tick_zero, latch_of, ppu_dot, settled, settled_is_calm,
+    tick_is_dot, with_latch
+from Rattle.ppu.specs.Palette use grey, pack_pixel, read_color
+from Rattle.ppu.specs.Pixel use
+    is_border_pixel, pixel_advance, pixel_background, pixel_capture, pixel_choose, pixel_colored,
+    pixel_held, pixel_only, pixel_own_address, pixel_show, pixel_shown_addr, pixel_sprite, pixel_step,
+    pixel_step_body
+from Rattle.ppu.specs.Ppu use
+    dot_only, line_only, ppu_clear_flags, ppu_line_body, ppu_open_bus, ppu_picture_body,
+    ppu_pre_render_body, ppu_prefetch_body, ppu_reload_body, ppu_reload_v, ppu_sprite_fetch_body,
+    ppu_sprite_latch_body, ppu_tick, ppu_tick_line, ppu_tick_pre_render,
+    ppu_tick_sprite_fetch, ppu_tick_sprite_latch, ppu_tick_visible, ppu_visible_body, ppu_visible_d0_body
+from Rattle.ppu.specs.Sprites use
+    fetch_only, spr_apply_counting_reset, spr_only, spr_shift_all, spr_shift_one, spr_shift_steps,
+    spr_switch_body, spr_switch_step
+from Rattle.ppu.specs.Timing use copy_horizontal, copy_vertical, region_timing, skip_last_dot
+from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff
+from native.List use
+    get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, length, set, set-get_or, set-set,
+    set_comm, set_of_length-le
+from native.Nat use zero-div
+from std.Bool use true≢false
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- ---- The sprites' counters ----
+
+-- The X counters of the eight sprites and whether each has run out.
+abbrev pub Slots : Type 0
+Slots = List ℕ × List Bool
+
+abbrev pub slots_of : Ppu → Slots
+slots_of ppu = (ppu.spr.x, ppu.spr.active)
+
+abbrev pub with_slots : Ppu → Slots → Ppu
+with_slots ppu s = record ppu { spr = record ppu.spr { x = s.0; active = s.1 } }
+
+-- `n` dots of slot `i`: its counter runs down, and the sprite is active once it is at 0.
+-- https://www.nesdev.org/wiki/PPU_rendering#Preface
+abbrev pub count_slot : ℕ → ℕ → Slots → Slots
+count_slot n i s =
+  let x = get_or s.0 i 0 in
+  let on = get_or s.1 i false in
+  (set s.0 i (cond on x (x - n)), set s.1 i (cond on on (leb x n)))
+
+-- `n` dots of the `k` slots from slot `i` on.
+abbrev pub count_slots : ℕ → ℕ → ℕ → Slots → Slots
+count_slots zero _ _ s = s
+count_slots (suc k) i n s = count_slots k (i + 1) n (count_slot n i s)
+
+cond-id : (b : Bool) → cond b true false ≡ b
+cond-id true = refl
+cond-id false = refl
+
+one-less : (x : ℕ) → cond (ltb 0 x) (x - 1) x ≡ x - 1
+one-less x =
+  elim_bool (ltb 0 x)
+    (λ h. cond_on (ltb 0 x) _ _ h)
+    (λ h. let e : x ≡ x - 1 = omega ((ltb-eq-false_iff 0 x).0 h) in cond_off (ltb 0 x) _ _ h ∙ e)
+
+runs-out : (x : ℕ) → eqb (x - 1) 0 ≡ leb x 1
+runs-out x =
+  elim_bool (leb x 1)
+    (λ h. eqb_yes (x - 1) 0 (omega ((leb-eq-true_iff x 1).0 h)) ∙ sym h)
+    (λ h. let hx = (leb-eq-false_iff x 1).0 h in eqb_no (x - 1) 0 (λ e. omega (e, hx)) ∙ sym h)
+
+shift-one-slot : (p : Ppu) (i : ℕ) → spr_shift_one p i false ≡ with_slots p (count_slot 1 i (slots_of p))
+shift-one-slot p i =
+  let x = get_or p.spr.x i 0 in
+  let on = get_or p.spr.active i false in
+  let x1 = cond (ltb 0 x) (x - 1) x in
+  elim_bool on
+    (λ h.
+      let ex : set p.spr.x i (cond on x (x - 1)) ≡ p.spr.x =
+        ap (set p.spr.x i) (cond_on on x (x - 1) h) ∙ set-get_or p.spr.x i 0 in
+      let ea : set p.spr.active i (cond on on (leb x 1)) ≡ p.spr.active =
+        ap (set p.spr.active i) (cond_on on on (leb x 1) h) ∙ set-get_or p.spr.active i false in
+      cond_off (not on) _ _ (ap not h) ∙ sym (λ k. with_slots p (ex k, ea k)))
+    (λ h.
+      let ex : x1 ≡ cond on x (x - 1) = one-less x ∙ sym (cond_off on x (x - 1) h) in
+      let ea : cond (eqb x1 0) true on ≡ cond on on (leb x 1) =
+        (λ k. cond (eqb (one-less x k) 0) true (h k))
+        ∙ (λ k. cond (runs-out x k) true false)
+        ∙ cond-id (leb x 1)
+        ∙ sym (cond_off on on (leb x 1) h) in
+      cond_on (not on) _ _ (ap not h)
+      ∙ (λ k. with_slots p (set p.spr.x i (ex k), set p.spr.active i (ea k))))
+
+shift-slots :
+  (k i : ℕ) (p : Ppu) → spr_shift_steps k i p false ≡ with_slots p (count_slots k i 1 (slots_of p))
+shift-slots zero _ _ = refl
+shift-slots (suc k) i p =
+  ap (λ q. spr_shift_steps k (i + 1) q false) (shift-one-slot p i)
+  ∙ shift-slots k (i + 1) (with_slots p (count_slot 1 i (slots_of p)))
+
+-- Two slots count independently.
+slots-apart :
+  (m n i j : ℕ) (s : Slots) → i ≢ j →
+  count_slot n i (count_slot m j s) ≡ count_slot m j (count_slot n i s)
+slots-apart m n i j s h =
+  let ne : j ≢ i = λ e. h (sym e) in
+  let xi = get_or s.0 i 0 in
+  let xj = get_or s.0 j 0 in
+  let ai = get_or s.1 i false in
+  let aj = get_or s.1 j false in
+  let vx : ℕ → Bool → ℕ → ℕ = λ x a k. cond a x (x - k) in
+  let va : ℕ → Bool → ℕ → Bool = λ x a k. cond a a (leb x k) in
+  let x1 = set s.0 j (vx xj aj m) in
+  let a1 = set s.1 j (va xj aj m) in
+  let x2 = set s.0 i (vx xi ai n) in
+  let a2 = set s.1 i (va xi ai n) in
+  let e1 : get_or x1 i 0 ≡ xi = get_or-set-ne s.0 j i (vx xj aj m) 0 ne in
+  let e2 : get_or a1 i false ≡ ai = get_or-set-ne s.1 j i (va xj aj m) false ne in
+  let e3 : get_or x2 j 0 ≡ xj = get_or-set-ne s.0 i j (vx xi ai n) 0 h in
+  let e4 : get_or a2 j false ≡ aj = get_or-set-ne s.1 i j (va xi ai n) false h in
+  let c1 : set x1 i (vx xi ai n) ≡ set x2 j (vx xj aj m) = set_comm s.0 j i (vx xj aj m) (vx xi ai n) ne in
+  let c2 : set a1 i (va xi ai n) ≡ set a2 j (va xj aj m) = set_comm s.1 j i (va xj aj m) (va xi ai n) ne in
+  (λ k. (set x1 i (vx (e1 k) (e2 k) n), set a1 i (va (e1 k) (e2 k) n)))
+  ∙ (λ k. (c1 k, c2 k))
+  ∙ sym (λ k. (set x2 j (vx (e3 k) (e4 k) m), set a2 j (va (e3 k) (e4 k) m)))
+
+-- The counter and the flag after `m` dots and then `n` more.
+twice-x :
+  (m n x : ℕ) (on on1 : Bool) →
+  ((on1 ≡ cond on on (leb x m)) ⊎ ((on ≡ false) × (on1 ≡ false))) →
+  let x1 = cond on x (x - m) in
+  cond on1 x1 (x1 - n) ≡ cond on x (x - (m + n))
+twice-x m n x true on1 h =
+  let e : on1 ≡ true = elim h [ inl k ↦ k | inr k ↦ absurd (true≢false k.0) ] in
+  cond_on on1 x (x - n) e
+twice-x m n x false on1 h =
+  let e : x - m - n ≡ x - (m + n) = omega in
+  elim h
+    [ inl k ↦
+        elim_bool (leb x m)
+          (λ hx.
+            let z : x - m ≡ x - (m + n) = omega ((leb-eq-true_iff x m).0 hx) in
+            cond_on on1 (x - m) (x - m - n) (k ∙ hx) ∙ z)
+          (λ hx. cond_off on1 (x - m) (x - m - n) (k ∙ hx) ∙ e)
+    | inr k ↦ cond_off on1 (x - m) (x - m - n) k.1 ∙ e
+    ]
+
+twice-on :
+  (m n x x1 : ℕ) (on : Bool) →
+  ((x1 ≡ cond on x (x - m)) ⊎ ((x ≡ 0) × (x1 ≡ 0))) →
+  let on1 = cond on on (leb x m) in
+  cond on1 on1 (leb x1 n) ≡ cond on on (leb x (m + n))
+twice-on m n x x1 true h = refl
+twice-on m n x x1 false h =
+  elim_bool (leb x m)
+    (λ hx.
+      let hm : x ≤ m = (leb-eq-true_iff x m).0 hx in
+      cond_on (leb x m) (leb x m) (leb x1 n) hx ∙ hx ∙ sym (leb_yes x (m + n) (omega (hm))))
+    (λ hx.
+      let hm : m < x = (leb-eq-false_iff x m).0 hx in
+      let e1 : x1 ≡ x - m = elim h [ inl k ↦ k | inr k ↦ omega (k.0, k.1, hm) ] in
+      let e2 : leb x1 n ≡ leb x (m + n) =
+        elim_bool (leb x (m + n))
+          (λ hy. leb_yes x1 n (omega (e1, (leb-eq-true_iff x (m + n)).0 hy)) ∙ sym hy)
+          (λ hy. leb_no x1 n (omega (e1, (leb-eq-false_iff x (m + n)).0 hy)) ∙ sym hy) in
+      cond_off (leb x m) (leb x m) (leb x1 n) hx ∙ e2)
+
+below-or-not : (i k : ℕ) → (i < k) ⊎ (k ≤ i)
+below-or-not i k = grind
+
+slot-twice : (m n i : ℕ) (s : Slots) → count_slot n i (count_slot m i s) ≡ count_slot (m + n) i s
+slot-twice m n i s =
+  let x = get_or s.0 i 0 in
+  let on = get_or s.1 i false in
+  let vx = cond on x (x - m) in
+  let va = cond on on (leb x m) in
+  let l1 = set s.0 i vx in
+  let a1 = set s.1 i va in
+  let x1 = get_or l1 i 0 in
+  let on1 = get_or a1 i false in
+  let wx = cond on x (x - (m + n)) in
+  let wa = cond on on (leb x (m + n)) in
+  let hx : (x1 ≡ vx) ⊎ ((x ≡ 0) × (x1 ≡ 0)) =
+    elim (below-or-not i (length s.0))
+      [ inl h ↦ inl (get_or-set_same s.0 i vx 0 h)
+      | inr h ↦
+          let z : x ≡ 0 = get_or-eq_default s.0 0 h in
+          inr (z, ap (λ l. get_or l i 0) (set_of_length-le s.0 i vx h) ∙ z)
+      ] in
+  let ha : (on1 ≡ va) ⊎ ((on ≡ false) × (on1 ≡ false)) =
+    elim (below-or-not i (length s.1))
+      [ inl h ↦ inl (get_or-set_same s.1 i va false h)
+      | inr h ↦
+          let z : on ≡ false = get_or-eq_default s.1 false h in
+          inr (z, ap (λ l. get_or l i false) (set_of_length-le s.1 i va h) ∙ z)
+      ] in
+  let e1 : set l1 i (cond on1 x1 (x1 - n)) ≡ set s.0 i wx =
+    set-set s.0 i vx (cond on1 x1 (x1 - n))
+    ∙ elim (below-or-not i (length s.0))
+        [ inl h ↦
+            let same : x1 ≡ vx = get_or-set_same s.0 i vx 0 h in
+            (λ k. set s.0 i (cond on1 (same k) (same k - n))) ∙ ap (set s.0 i) (twice-x m n x on on1 ha)
+        | inr h ↦ set_of_length-le s.0 i _ h ∙ sym (set_of_length-le s.0 i wx h)
+        ] in
+  let e2 : set a1 i (cond on1 on1 (leb x1 n)) ≡ set s.1 i wa =
+    set-set s.1 i va (cond on1 on1 (leb x1 n))
+    ∙ elim (below-or-not i (length s.1))
+        [ inl h ↦
+            let same : on1 ≡ va = get_or-set_same s.1 i va false h in
+            (λ k. set s.1 i (cond (same k) (same k) (leb x1 n))) ∙ ap (set s.1 i) (twice-on m n x x1 on hx)
+        | inr h ↦ set_of_length-le s.1 i _ h ∙ sym (set_of_length-le s.1 i wa h)
+        ] in
+  λ k. (e1 k, e2 k)
+
+slot-late :
+  (k j i m n : ℕ) (s : Slots) → i < j →
+  count_slot n i (count_slots k j m s) ≡ count_slots k j m (count_slot n i s)
+slot-late zero _ _ _ _ _ _ = refl
+slot-late (suc k) j i m n s h =
+  slot-late k (j + 1) i m n (count_slot m j s) (omega (h))
+  ∙ ap (count_slots k (j + 1) m) (slots-apart m n i j s (λ e. omega (h, e)))
+
+pub slots_twice :
+  (k i m n : ℕ) (s : Slots) → count_slots k i n (count_slots k i m s) ≡ count_slots k i (m + n) s
+slots_twice zero _ _ _ _ = refl
+slots_twice (suc k) i m n s =
+  ap (count_slots k (i + 1) n) (slot-late k (i + 1) i m n (count_slot m i s) omega)
+  ∙ slots_twice k (i + 1) m n (count_slot n i (count_slot m i s))
+  ∙ ap (count_slots k (i + 1) (m + n)) (slot-twice m n i s)
+
+-- ---- The kinds of dots ----
+
+-- With rendering off the dots of the picture's lines and of the pre-render line are of these kinds:
+-- dots 1 to 256 of a line of the picture, in which a pixel is shown and the sprites' counters run;
+-- dots 257 to 260, which show the last pixels; the others of such a line; and those of the
+-- pre-render line.
+pub data DarkKind : Type 0 where
+  Picture Edge Rest Before : DarkKind
+
+-- Whether the sprites' counters run.
+abbrev pub counts : DarkKind → Bool
+counts Picture = true
+counts Edge = false
+counts Rest = false
+counts Before = false
+
+-- Whether the way of the pixels moves on.
+abbrev pub shows : DarkKind → Bool
+shows Picture = true
+shows Edge = true
+shows Rest = false
+shows Before = false
+
+-- Whether `n` dots from dot `dot` of line `line` on are of one kind. Dot 1 of the pre-render line,
+-- which clears the flags, is of none, and neither are the last two of a line, in which the sprite
+-- unit settles how the next one starts.
+abbrev pub DarkRun : DarkKind → Region → ℕ → ℕ → ℕ → Type 0
+DarkRun Picture _ line dot n = (line < 240) × (1 ≤ dot) × (dot + n ≤ 257)
+DarkRun Edge _ line dot n = (line < 240) × (257 ≤ dot) × (dot + n ≤ 261)
+DarkRun Rest _ line dot n = (line < 240) × (dot + n ≤ 339) × ((dot + n ≤ 1) ⊎ (261 ≤ dot))
+DarkRun Before region line dot n =
+  (line ≡ (region_timing region).pre_render_line) × (dot + n ≤ 339) × ((dot + n ≤ 1) ⊎ (2 ≤ dot))
+
+-- Whether rendering is off, no sprite was being copied as it went off, and the sprites' counters
+-- don't start over in this line.
+abbrev pub unlit : Ppu → Bool
+unlit ppu = not ppu.rendering_active && eqb ppu.spr.eval_copy_step 0 && not ppu.spr.counting_reset_pending
+
+-- The colour that is read for the pixels with rendering off: the backdrop, or the one that `v`
+-- points at.
+-- https://www.nesdev.org/wiki/PPU_palettes#The_background_palette_hack
+abbrev pub unlit_color : Ppu → ℕ
+unlit_color ppu =
+  let own = pixel_own_address ppu in
+  let at = cond (not (eqb (bit_and own 32) 0)) (bit_and own 31) 0 in
+  grey (read_color ppu.palette at 0) ppu.pixel.mask
+
+-- Whether the way of the pixels holds that colour and nothing else, so that a dot leaves it as it is.
+abbrev pub still : Ppu → Bool
+still ppu =
+  eqb ppu.pixel.own (pixel_own_address ppu)
+    && eqb ppu.pixel.tile_lo 0 && eqb ppu.pixel.tile_hi 0 && eqb ppu.pixel.sprite 0
+    && eqb (get_or ppu.pixel.out 0 0) 0 && eqb (get_or ppu.pixel.out 1 0) 0
+    && eqb ppu.pixel.color (unlit_color ppu)
+
+abbrev pub run_slots : Bool → ℕ → Slots → Slots
+run_slots counting n s = cond (counting && not (eqb n 0)) (count_slots 8 0 n s) s
+
+-- The state `n` dots of kind `kind` later, but for the I/O latch.
+abbrev pub dark_to : DarkKind → ℕ → Ppu → Ppu
+dark_to kind n ppu = record (with_slots ppu (run_slots (counts kind) n (slots_of ppu))) {
+  dot = ppu.dot + n;
+  pixel = record ppu.pixel { own = own_after n ppu };
+}
+
+-- What `ppu` shows in column `x` of its line.
+abbrev pub dark_pixel : Ppu → ℕ → ℕ
+dark_pixel ppu x =
+  cond (is_border_pixel ppu.region ppu.scanline x) 15 (pack_pixel ppu.pixel.color ppu.mask_out)
+
+-- The screen after `n` dots from dot `dot` of line `line` on, where dot `d` puts `value (d - 5)`
+-- into column `d - 5`.
+abbrev pub show_dots : ℕ → ℕ → ℕ → (ℕ → ℕ) → Video → Video
+show_dots zero _ _ _ vid = vid
+show_dots (suc n) dot line value vid =
+  show_dots n (dot + 1) line value
+    (cond (leb 5 dot) (record vid { pixels = set vid.pixels (line * 256 + (dot - 5)) (value (dot - 5)) }) vid)
+
+abbrev pub dark_video : DarkKind → ℕ → Ppu → Video → Video
+dark_video kind n ppu vid = cond (shows kind) (show_dots n ppu.dot ppu.scanline (dark_pixel ppu) vid) vid
+
+-- ---- One dot with rendering off ----
+
+-- A state in which nothing waits and rendering is off.
+abbrev dim : Ppu → Ppu
+dim ppu = record (calm ppu) {
+  rendering_active = false;
+  bg = record ppu.bg { next_access = 0; was_on = false };
+  spr = record ppu.spr { addr_held = 0; eval_copy_step = 0; counting_reset_pending = false };
+}
+
+unlit-is-dim :
+  (p : Ppu) → settled p ≡ true → p.sprite_overflow_pending ≡ false → unlit p ≡ true → p ≡ dim p
+unlit-is-dim p hs ho hu =
+  let e1 : p.rendering_active ≡ false = grind only (hu) in
+  let e2 : p.spr.eval_copy_step ≡ 0 = grind only (hu) in
+  let e3 : p.spr.counting_reset_pending ≡ false = grind only (hu) in
+  settled_is_calm p hs ho
+  ∙ (λ i. record (calm p) {
+      rendering_active = e1 i;
+      bg = record p.bg { next_access = 0; was_on = e1 i };
+      spr = record p.spr { addr_held = 0; eval_copy_step = e2 i; counting_reset_pending = e3 i };
+    })
+
+reload-off :
+  (p : Ppu) (dot : ℕ) (pre : Bool) → ppu_reload_v (dim p) dot pre false ≡ dim p
+unfolding ppu_reload_body
+reload-off p dot pre =
+  let q = dim p in
+  let ha = and_false (eqb dot 257) in
+  let hb = and_false q.bg.early in
+  let hc = and_false (pre && leb 280 dot && leb dot 304) in
+  ap (λ (z : Ppu). record q { v = z.v; t = z.t })
+    ((λ i.
+       let p1 = cond (ha i) (copy_horizontal q) q in
+       cond (pre && leb 280 dot && leb dot 304 && cond (hb i) q.mask_next_active false) (copy_vertical p1) p1)
+     ∙ (λ i. cond (hc i) (copy_vertical q) q))
+
+latch-off :
+  (p : Ppu) (dot shown addr ptr : ℕ) → eqb dot 339 ≡ false →
+  ppu_tick_sprite_latch (dim p) dot shown false addr ptr ≡ dim p
+unfolding ppu_sprite_latch_body spr_switch_body
+latch-off p dot shown addr ptr h =
+  let q = dim p in
+  let starts = spr_apply_counting_reset q in
+  let same : cond (eqb dot 339) q (cond (eqb dot 340 && false) starts q) ≡ q =
+    cond_off (eqb dot 339) q (cond (eqb dot 340 && false) starts q) h
+    ∙ cond_off (eqb dot 340 && false) starts q (and_false (eqb dot 340)) in
+  ap (λ (z : Ppu). spr_only q (spr_switch_step z dot addr ptr)) same
+
+bus-off : (p : Ppu) (dot : ℕ) (c : Cart) → ppu_open_bus (dim p) dot c ≡ (dim p, c)
+bus-off p dot c =
+  let q = dim p in
+  let h : (q.bg.early && false && q.mask_next_active && true) ≡ false =
+    λ i. and_false q.bg.early i && q.mask_next_active && true in
+  ap (λ (r : Ppu × Cart). (bus_only q r.0, r.1)) (cond_off (q.bg.early && false && q.mask_next_active && true) _ _ h)
+
+-- What follows the line's own work in a dot of the picture or of the pre-render line.
+abbrev after-line : Ppu → ℕ → Bool → Cart → ℕ → ℕ → ℕ → (Ppu × Cart)
+after-line ppu dot pre c shown addr ptr =
+  ppu_open_bus (ppu_tick_sprite_latch (ppu_reload_v ppu dot pre false) dot shown false addr ptr) dot c
+
+after-off :
+  (p : Ppu) (dot : ℕ) (pre : Bool) (c : Cart) (shown addr ptr : ℕ) → eqb dot 339 ≡ false →
+  after-line (dim p) dot pre c shown addr ptr ≡ (dim p, c)
+after-off p dot pre c shown addr ptr h =
+  ap (λ (z : Ppu). ppu_open_bus (ppu_tick_sprite_latch z dot shown false addr ptr) dot c) (reload-off p dot pre)
+  ∙ ap (λ (z : Ppu). ppu_open_bus z dot c) (latch-off p dot shown addr ptr h)
+  ∙ bus-off p dot c
+
+-- ---- The way of the pixels ----
+
+or-true-or : (a b : Bool) → (a || true || b) ≡ true
+or-true-or true _ = refl
+or-true-or false _ = refl
+
+zero-bit : (t k : ℕ) → t ≡ 0 → bit_and (t / 2 ^ k) 1 ≡ 0
+zero-bit t k h = ap (λ x. bit_and (x / 2 ^ k) 1) h ∙ ap (λ x. bit_and x 1) (zero-div (2 ^ k))
+
+back-still :
+  (q : Ppu) (x : ℕ) → q.pixel.tile_lo ≡ 0 → q.pixel.tile_hi ≡ 0 → pixel_background q x ≡ 0
+back-still q x h1 h2 =
+  let on = cond (q.bg.early && eqb q.out_wait 1) q.mask q.mask_out in
+  let bit = 7 - bit_and q.pixel.fine_x 7 in
+  let p0 = zero-bit q.pixel.tile_lo bit h1 in
+  let p1 = zero-bit q.pixel.tile_hi bit h2 in
+  let a0 = bit_and (q.pixel.attr_lo / 2 ^ bit) 1 in
+  let a1 = bit_and (q.pixel.attr_hi / 2 ^ bit) 1 in
+  let off = eqb (bit_and on 8) 0 in
+  let clipped = ltb x 8 && eqb (bit_and q.mask_out 2) 0 in
+  (λ i.
+    let color = bit_or ((p1 i * 2) % 256) (p0 i) in
+    cond (off || eqb color 0 || clipped) 0 (bit_or (bit_or ((a1 * 8) % 256) ((a0 * 4) % 256)) color))
+  ∙ cond_on (off || true || clipped) _ _ (or-true-or off clipped)
+
+choose-still :
+  (q : Ppu) (x : ℕ) → q.pixel.tile_lo ≡ 0 → q.pixel.tile_hi ≡ 0 → q.pixel.sprite ≡ 0 →
+  pixel_choose q x ≡ (q, 0)
+choose-still q x h1 h2 h3 =
+  let off = eqb (bit_and q.mask_out 16) 0 || (ltb x 8 && eqb (bit_and q.mask_out 4) 0) in
+  let hb = back-still q x h1 h2 in
+  let hf : pixel_sprite q x ≡ 0 = ap (cond off 0) h3 ∙ cond_same off 0 in
+  λ i.
+    let back = hb i in
+    let front = hf i in
+    let hit = not (eqb back 0) && not (eqb (bit_and front 32) 0) && ltb x 255 in
+    (record q { sprite0_hit = cond hit true q.sprite0_hit },
+     cond (eqb front 0 || (not (eqb back 0) && not (eqb (bit_and front 16) 0)))
+       back
+       (bit_or 16 (bit_and front 15)))
+
+-- What `still` says, one by one.
+abbrev Still : Ppu → Type 0
+Still q =
+  (q.pixel.tile_lo ≡ 0) × (q.pixel.tile_hi ≡ 0) × (q.pixel.sprite ≡ 0)
+    × (get_or q.pixel.out 0 0 ≡ 0) × (get_or q.pixel.out 1 0 ≡ 0) × (q.pixel.color ≡ unlit_color q)
+    × (q.pixel.own ≡ pixel_own_address q)
+
+still-says : (q : Ppu) → still q ≡ true → Still q
+still-says q h =
+  (grind only (h), grind only (h), grind only (h), grind only (h), grind only (h), grind only (h),
+   grind only (h))
+
+advance-still : (p : Ppu) (dot : ℕ) → Still (dim p) → pixel_advance (dim p) dot ≡ dim p
+advance-still p dot h =
+  let q = dim p in
+  let out = q.pixel.out in
+  let own = pixel_own_address q in
+  let addr : pixel_shown_addr q ≡ cond (not (eqb (bit_and own 32) 0)) (bit_and own 31) 0 =
+    λ i. cond (not (eqb (bit_and (h.6 i) 32) 0)) (bit_and (h.6 i) 31) (h.3 i) in
+  let color : grey (read_color q.palette (pixel_shown_addr q) 0) q.pixel.mask ≡ q.pixel.color =
+    ap (λ a. grey (read_color q.palette a 0) q.pixel.mask) addr ∙ sym h.5 in
+  let out0 : set out 0 (get_or out 1 0) ≡ out = ap (set out 0) (h.4 ∙ sym h.3) ∙ set-get_or out 0 0 in
+  let out1 : set out 1 0 ≡ out = ap (set out 1) (sym h.4) ∙ set-get_or out 1 0 in
+  let colored : pixel_colored q ≡ q =
+    λ i. record q { pixel = record q.pixel { color = color i; out = out0 i } } in
+  let chooses = leb 2 dot && leb dot 257 in
+  let chosen : cond chooses (pixel_choose q (dot - 2)) (q, 0) ≡ (q, 0) =
+    ap (λ (r : Ppu × ℕ). cond chooses r (q, 0)) (choose-still q (dot - 2) h.0 h.1 h.2) ∙ cond_same chooses (q, 0) in
+  let last : (Ppu × ℕ) → Ppu = λ r. record r.0 { pixel = record r.0.pixel { out = set r.0.pixel.out 1 r.1 } } in
+  ap (λ (z : Ppu). last (cond chooses (pixel_choose z (dot - 2)) (z, 0))) colored
+  ∙ ap last chosen
+  ∙ (λ i. record q { pixel = record q.pixel { out = out1 i } })
+
+capture-still :
+  (p : Ppu) → Still (dim p) → pixel_capture (dim p) ≡ with_slots (dim p) (count_slots 8 0 1 (slots_of p))
+capture-still p h =
+  let q = dim p in
+  let held : pixel_held q ≡ q =
+    λ i. record q { pixel = record q.pixel { tile_lo = sym h.0 i; tile_hi = sym h.1 i; sprite = sym h.2 i } } in
+  ap (λ (z : Ppu). spr_shift_all z false) held ∙ shift-slots 8 0 q
+
+-- One dot of the pixels in dots 1 to 256.
+step-picture :
+  (p : Ppu) (dot : ℕ) (vid : Video) → Still (dim p) → leb dot 256 ≡ true →
+  let q = dim p in
+  pixel_step q q.scanline dot vid
+    ≡ (with_slots q (count_slots 8 0 1 (slots_of p)), show_dots 1 dot p.scanline (dark_pixel p) vid)
+unfolding pixel_step_body
+step-picture p dot vid h hd =
+  let q = dim p in
+  let adv = advance-still p dot h in
+  (λ i.
+    let p1 = adv i in
+    (pixel_only q (cond (hd i) (pixel_capture p1) p1), cond (leb 5 dot) (pixel_show q q.scanline (dot - 5) vid) vid))
+  ∙ (λ i. (pixel_only q (capture-still p h i), show_dots 1 dot p.scanline (dark_pixel p) vid))
+
+-- One dot of the pixels in dots 257 to 260.
+step-edge :
+  (p : Ppu) (dot : ℕ) (vid : Video) → Still (dim p) → leb dot 256 ≡ false →
+  let q = dim p in
+  pixel_step q q.scanline dot vid ≡ (q, show_dots 1 dot p.scanline (dark_pixel p) vid)
+unfolding pixel_step_body
+step-edge p dot vid h hd =
+  let q = dim p in
+  let adv = advance-still p dot h in
+  λ i.
+    let p1 = adv i in
+    (pixel_only q (cond (hd i) (pixel_capture p1) p1), cond (leb 5 dot) (pixel_show q q.scanline (dot - 5) vid) vid)
+
+-- ---- The four kinds of dots ----
+
+visible-picture :
+  (p : Ppu) (dot : ℕ) (c : Cart) (vid : Video) → Still (dim p) → 1 ≤ dot → dot ≤ 256 →
+  ppu_tick_visible (dim p) dot c vid
+    ≡ (with_slots (dim p) (count_slots 8 0 1 (slots_of p)), c, show_dots 1 dot p.scanline (dark_pixel p) vid)
+unfolding ppu_visible_body ppu_picture_body
+visible-picture p dot c vid h h1 h2 =
+  let q = dim p in
+  let q1 = with_slots q (count_slots 8 0 1 (slots_of p)) in
+  let whole : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r. (line_only q r.0, r.1, r.2) in
+  let from_step : (Ppu × Video) → (Ppu × Cart × Video) = λ em.
+    (cond (eqb dot 1 && em.0.spr.counting_reset_pending) (spr_apply_counting_reset em.0) em.0, c, em.1) in
+  let shown = show_dots 1 dot p.scanline (dark_pixel p) vid in
+  ap whole
+    (cond_off (eqb dot 0) _ _ (eqb_no dot 0 (λ e. omega (e, h1)))
+     ∙ cond_on (leb dot 256) _ _ (leb_yes dot 256 h2)
+     ∙ ap (λ em. whole (from_step em)) (step-picture p dot vid h (leb_yes dot 256 h2))
+     ∙ (λ i. whole (cond (and_false (eqb dot 1) i) (spr_apply_counting_reset q1) q1, c, shown)))
+
+visible-edge :
+  (p : Ppu) (dot : ℕ) (c : Cart) (vid : Video) → Still (dim p) → 257 ≤ dot → dot ≤ 260 →
+  ppu_tick_visible (dim p) dot c vid ≡ (dim p, c, show_dots 1 dot p.scanline (dark_pixel p) vid)
+unfolding ppu_visible_body ppu_sprite_fetch_body
+visible-edge p dot c vid h h1 h2 =
+  let q = dim p in
+  let whole : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r. (line_only q r.0, r.1, r.2) in
+  let fetch : (Ppu × Video) → (Ppu × Cart × Video) = λ f.
+    (let r = ppu_tick_sprite_fetch f.0 dot c in (r.0, r.1, f.1)) in
+  let off : leb dot 256 ≡ false = leb_no dot 256 h1 in
+  ap whole
+    (cond_off (eqb dot 0) _ _ (eqb_no dot 0 (λ e. omega (e, h1)))
+     ∙ cond_off (leb dot 256) _ _ off
+     ∙ cond_on (leb dot 320) _ _ (leb_yes dot 320 (omega (h2)))
+     ∙ ap fetch (cond_on (leb dot 260) _ _ (leb_yes dot 260 h2) ∙ step-edge p dot vid h off))
+
+visible-rest :
+  (p : Ppu) (dot : ℕ) (c : Cart) (vid : Video) → ((dot ≡ 0) ⊎ (261 ≤ dot)) →
+  ppu_tick_visible (dim p) dot c vid ≡ (dim p, c, vid)
+unfolding ppu_visible_body ppu_visible_d0_body ppu_sprite_fetch_body ppu_prefetch_body
+visible-rest p dot c vid k =
+  let q = dim p in
+  let whole : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r. (line_only q r.0, r.1, r.2) in
+  let fetch : (Ppu × Video) → (Ppu × Cart × Video) = λ f.
+    (let r = ppu_tick_sprite_fetch f.0 dot c in (r.0, r.1, f.1)) in
+  elim k
+    [ inl h ↦ ap whole (cond_on (eqb dot 0) _ _ (eqb_yes dot 0 h))
+    | inr h ↦
+        let past : ppu_visible_body q dot c vid ≡ (q, c, vid) =
+          cond_off (eqb dot 0) _ _ (eqb_no dot 0 (λ e. omega (e, h)))
+          ∙ cond_off (leb dot 256) _ _ (leb_no dot 256 (omega (h)))
+          ∙ elim_bool (leb dot 320)
+              (λ e. cond_on (leb dot 320) _ _ e ∙ ap fetch (cond_off (leb dot 260) _ _ (leb_no dot 260 (omega (h)))))
+              (λ e. cond_off (leb dot 320) _ _ e) in
+        ap whole past
+    ]
+
+pre-render-off :
+  (p : Ppu) (dot : ℕ) (c : Cart) → eqb dot 1 ≡ false → ppu_tick_pre_render (dim p) dot c ≡ (dim p, c)
+unfolding ppu_pre_render_body
+pre-render-off p dot c h =
+  let q = dim p in
+  let clear : ppu_clear_flags q dot ≡ q = λ i. record q {
+    vblank = cond (h i) false q.vblank;
+    sprite0_hit = cond (h i) false q.sprite0_hit;
+    sprite_overflow = cond (h i) false q.sprite_overflow;
+    sprite_overflow_pending = cond (h i) false q.sprite_overflow_pending;
+    suppress_vbl = cond (h i) false q.suppress_vbl;
+    suppress_nmi = cond (h i) false q.suppress_nmi;
+    warming_up = cond (h i) false q.warming_up;
+  } in
+  ap (λ (z : Ppu). let r = ppu_pre_render_body z dot c in (fetch_only z r.0, r.1)) clear
+
+-- A dot of a line of the picture whose own work gives `dim x`, and one of the pre-render line.
+line-visible :
+  (p x : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid vid1 : Video) →
+  ltb line t.visible_lines ≡ true → eqb dot 339 ≡ false →
+  ppu_tick_visible (dim p) dot c vid ≡ (dim x, c, vid1) →
+  ppu_tick_line (dim p) line dot t c vid ≡ (dot_only (dim p) (dim x), c, vid1)
+unfolding ppu_line_body
+line-visible p x line dot t c vid vid1 h1 h2 h =
+  let q = dim p in
+  let whole : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r. (dot_only q r.0, r.1, r.2) in
+  let after : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ vis.
+    (let o = after-line vis.0 dot false vis.1 q.spr.oam_read_latch q.oam_addr q.spr.oam2_addr in (o.0, o.1, vis.2)) in
+  ap whole
+    (cond_on (ltb line t.visible_lines) _ _ h1
+     ∙ ap after h
+     ∙ ap (λ (o : Ppu × Cart). (o.0, o.1, vid1)) (after-off x dot false c q.spr.oam_read_latch q.oam_addr q.spr.oam2_addr h2))
+
+line-before :
+  (p : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid : Video) →
+  ltb line t.visible_lines ≡ false → eqb line t.pre_render_line ≡ true →
+  eqb dot 1 ≡ false → eqb dot 339 ≡ false →
+  ppu_tick_line (dim p) line dot t c vid ≡ (dim p, c, vid)
+unfolding ppu_line_body
+line-before p line dot t c vid h1 h2 h3 h4 =
+  let q = dim p in
+  let whole : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r. (dot_only q r.0, r.1, r.2) in
+  let after : (Ppu × Cart) → (Ppu × Cart × Video) = λ pre.
+    (let o = after-line pre.0 dot true pre.1 q.spr.oam_read_latch q.oam_addr q.spr.oam2_addr in (o.0, o.1, vid)) in
+  ap whole
+    (cond_off (ltb line t.visible_lines) _ _ h1
+     ∙ cond_on (eqb line t.pre_render_line) _ _ h2
+     ∙ ap after (pre-render-off p dot c h3)
+     ∙ ap (λ (o : Ppu × Cart). (o.0, o.1, vid)) (after-off p dot true c q.spr.oam_read_latch q.oam_addr q.spr.oam2_addr h4))
+
+visible-is : (r : Region) → (region_timing r).visible_lines ≡ 240
+visible-is Ntsc = refl
+visible-is Pal = refl
+visible-is Dendy = refl
+
+pre-is-late : (r : Region) → 240 ≤ (region_timing r).pre_render_line
+pre-is-late Ntsc = omega
+pre-is-late Pal = omega
+pre-is-late Dendy = omega
+
+-- From the line's part of a dot to the whole of it.
+dark-end :
+  (p x : Ppu) (c : Cart) (vid vid1 : Video) →
+  x.dot ≡ p.dot → p.dot < 339 →
+  ppu_tick_line (dim p) p.scanline p.dot (region_timing p.region) c vid ≡ (dim x, c, vid1) →
+  ppu_dot (dim p) c vid ≡ (record (owned (pixel_own_address p) (dim x)) { dot = p.dot + 1 }, c, vid1)
+unfolding ppu_dot
+dark-end p x c vid vid1 hd hlast h =
+  let own = pixel_own_address p in
+  let q = owned own (dim x) in
+  let t = region_timing p.region in
+  let hskip : skip_last_dot t q ≡ false =
+    and_false (t.odd_frame_skip && q.odd_frame && eqb q.scanline t.pre_render_line && eqb q.dot (t.dots_per_line - 2)) in
+  let adv = advance_in_line p.region q vid1 hskip (omega (hd, hlast)) in
+  ap (end_from p.region p.oam_addr own) h
+  ∙ (λ i. (adv.0 i, c, adv.1 i))
+  ∙ (λ i. (record q { dot = hd i + 1 }, c, vid1))
+
+dark-dot :
+  (kind : DarkKind) (p : Ppu) (n : ℕ) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.sprite_overflow_pending ≡ false → unlit p ≡ true →
+  DarkRun kind p.region p.scanline p.dot (suc n) → (shows kind ≡ true → still p ≡ true) →
+  ppu_dot p c vid ≡ (dark_to kind 1 p, c, dark_video kind 1 p vid)
+dark-dot Picture p n c vid hs ho hu h hstill =
+  let hd = unlit-is-dim p hs ho hu in
+  let t = region_timing p.region in
+  let x = with_slots p (count_slots 8 0 1 (slots_of p)) in
+  let vis : ltb p.scanline t.visible_lines ≡ true =
+    ap (ltb p.scanline) (visible-is p.region) ∙ ltb_yes p.scanline 240 h.0 in
+  let not339 : eqb p.dot 339 ≡ false = eqb_no p.dot 339 (λ e. omega (e, h.2)) in
+  let line = line-visible p x p.scanline p.dot t c vid (show_dots 1 p.dot p.scanline (dark_pixel p) vid) vis not339
+    (visible-picture p p.dot c vid (still-says (dim p) (sym (ap still hd) ∙ hstill refl)) h.1 (omega (h.2))) in
+  ap (λ (q : Ppu). ppu_dot q c vid) hd
+  ∙ dark-end p x c vid (show_dots 1 p.dot p.scanline (dark_pixel p) vid) refl (omega (h.2)) line
+  ∙ (λ i. (dark_to Picture 1 (sym hd i), c, dark_video Picture 1 p vid))
+dark-dot Edge p n c vid hs ho hu h hstill =
+  let hd = unlit-is-dim p hs ho hu in
+  let t = region_timing p.region in
+  let vis : ltb p.scanline t.visible_lines ≡ true =
+    ap (ltb p.scanline) (visible-is p.region) ∙ ltb_yes p.scanline 240 h.0 in
+  let not339 : eqb p.dot 339 ≡ false = eqb_no p.dot 339 (λ e. omega (e, h.2)) in
+  let line = line-visible p p p.scanline p.dot t c vid (show_dots 1 p.dot p.scanline (dark_pixel p) vid) vis not339
+    (visible-edge p p.dot c vid (still-says (dim p) (sym (ap still hd) ∙ hstill refl)) h.1 (omega (h.2))) in
+  ap (λ (q : Ppu). ppu_dot q c vid) hd
+  ∙ dark-end p p c vid (show_dots 1 p.dot p.scanline (dark_pixel p) vid) refl (omega (h.2)) line
+  ∙ (λ i. (dark_to Edge 1 (sym hd i), c, dark_video Edge 1 p vid))
+dark-dot Rest p n c vid hs ho hu h _ =
+  let hd = unlit-is-dim p hs ho hu in
+  let t = region_timing p.region in
+  let vis : ltb p.scanline t.visible_lines ≡ true =
+    ap (ltb p.scanline) (visible-is p.region) ∙ ltb_yes p.scanline 240 h.0 in
+  let not339 : eqb p.dot 339 ≡ false = eqb_no p.dot 339 (λ e. omega (e, h.1)) in
+  let place : (p.dot ≡ 0) ⊎ (261 ≤ p.dot) = elim h.2 [ inl k ↦ inl (omega (k)) | inr k ↦ inr k ] in
+  let line = line-visible p p p.scanline p.dot t c vid vid vis not339 (visible-rest p p.dot c vid place) in
+  ap (λ (q : Ppu). ppu_dot q c vid) hd
+  ∙ dark-end p p c vid vid refl (omega (h.1)) line
+  ∙ (λ i. (dark_to Rest 1 (sym hd i), c, vid))
+dark-dot Before p n c vid hs ho hu h _ =
+  let hd = unlit-is-dim p hs ho hu in
+  let t = region_timing p.region in
+  let late = pre-is-late p.region in
+  let vis : ltb p.scanline t.visible_lines ≡ false =
+    ap (ltb p.scanline) (visible-is p.region) ∙ ltb_no p.scanline 240 (omega (h.0, late)) in
+  let pre : eqb p.scanline t.pre_render_line ≡ true = eqb_yes p.scanline t.pre_render_line h.0 in
+  let not1 : eqb p.dot 1 ≡ false =
+    eqb_no p.dot 1 (λ e. elim h.2 [ inl k ↦ omega (e, k) | inr k ↦ omega (e, k) ]) in
+  let not339 : eqb p.dot 339 ≡ false = eqb_no p.dot 339 (λ e. omega (e, h.1)) in
+  let line = line-before p p.scanline p.dot t c vid vis pre not1 not339 in
+  ap (λ (q : Ppu). ppu_dot q c vid) hd
+  ∙ dark-end p p c vid vid refl (omega (h.1)) line
+  ∙ (λ i. (dark_to Before 1 (sym hd i), c, vid))
+
+-- ---- Many of them ----
+
+dark-next :
+  (kind : DarkKind) (region : Region) (line dot n : ℕ) →
+  DarkRun kind region line dot (suc n) → DarkRun kind region line (dot + 1) n
+dark-next Picture _ _ _ _ h = (h.0, omega (h.1), omega (h.2))
+dark-next Edge _ _ _ _ h = (h.0, omega (h.1), omega (h.2))
+dark-next Rest _ _ _ _ h =
+  (h.0, omega (h.1), elim h.2 [ inl k ↦ inl (omega (k)) | inr k ↦ inr (omega (k)) ])
+dark-next Before _ _ _ _ h =
+  (h.0, omega (h.1), elim h.2 [ inl k ↦ inl (omega (k)) | inr k ↦ inr (omega (k)) ])
+
+run-slots-twice :
+  (counting : Bool) (n : ℕ) (s : Slots) →
+  run_slots counting n (run_slots counting 1 s) ≡ run_slots counting (suc n) s
+run-slots-twice false _ _ = refl
+run-slots-twice true zero _ = refl
+run-slots-twice true (suc n) s =
+  let h : eqb (suc n) 0 ≡ false = eqb_no (suc n) 0 (λ e. omega (e)) in
+  let h' : eqb (suc (suc n)) 0 ≡ false = eqb_no (suc (suc n)) 0 (λ e. omega (e)) in
+  let e : 1 + suc n ≡ suc (suc n) = omega in
+  let z = count_slots 8 0 1 s in
+  cond_on (not (eqb (suc n) 0)) (count_slots 8 0 (suc n) z) z (ap not h)
+  ∙ slots_twice 8 0 1 (suc n) s
+  ∙ ap (λ k. count_slots 8 0 k s) e
+  ∙ sym (cond_on (not (eqb (suc (suc n)) 0)) (count_slots 8 0 (suc (suc n)) s) s (ap not h'))
+
+dark-compose :
+  (kind : DarkKind) (n : ℕ) (p : Ppu) → dark_to kind n (dark_to kind 1 p) ≡ dark_to kind (suc n) p
+dark-compose kind n p =
+  let e : p.dot + 1 + n ≡ p.dot + suc n = omega in
+  let hs = run-slots-twice (counts kind) n (slots_of p) in
+  let own = own_twice n p.pixel.own (pixel_own_address p) in
+  λ i. record (with_slots p (hs i)) { dot = e i; pixel = record p.pixel { own = own i } }
+
+pub dark_none : (kind : DarkKind) (p : Ppu) → dark_to kind 0 p ≡ p
+dark_none kind p =
+  let e : p.dot + 0 ≡ p.dot = omega in
+  let hs : run_slots (counts kind) 0 (slots_of p) ≡ slots_of p =
+    cond_off (counts kind && false) _ _ (and_false (counts kind)) in
+  λ i. record (with_slots p (hs i)) { dot = e i }
+
+dark-video-next :
+  (kind : DarkKind) (n : ℕ) (p : Ppu) (vid : Video) →
+  dark_video kind n (dark_to kind 1 p) (dark_video kind 1 p vid) ≡ dark_video kind (suc n) p vid
+dark-video-next Picture _ _ _ = refl
+dark-video-next Edge _ _ _ = refl
+dark-video-next Rest _ _ _ = refl
+dark-video-next Before _ _ _ = refl
+
+-- After a dot the way of the pixels still holds that colour.
+still-on : (kind : DarkKind) (p : Ppu) → still p ≡ true → still (dark_to kind 1 p) ≡ true
+still-on kind p h =
+  let own = (still-says p h).6 in
+  (λ i. still (owned (sym own i) p)) ∙ h
+
+-- `n` ticks of one kind with rendering off: the beam moves on, in the picture the sprites' counters
+-- run and one colour is shown, and the I/O latch decays. The cartridge sees nothing of them,
+-- whatever its board: the address of the bus doesn't change while rendering is off.
+pub dark_dots :
+  (n : ℕ) (kind : DarkKind) (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.sprite_overflow_pending ≡ false → unlit p ≡ true →
+  DarkRun kind p.region p.scanline p.dot n → (shows kind ≡ true → still p ≡ true) →
+  iter_tick n p c vid ≡ (decay_dots n (dark_to kind n p), c, dark_video kind n p vid)
+dark_dots zero kind p c vid _ _ _ _ _ =
+  let e : p ≡ decay_dots 0 (dark_to kind 0 p) = sym (decay_dots_zero (dark_to kind 0 p) ∙ dark_none kind p) in
+  iter_tick_zero p c vid ∙ (λ i. (e i, c, sym (cond_same (shows kind) vid) i))
+dark_dots (suc n) kind p c vid hs ho hu h hstill =
+  let s = fade p.latch_decay_dots (latch_of p) in
+  let p1 = with_latch (dark_to kind 1 p) s in
+  let vid1 = dark_video kind 1 p vid in
+  let first : ppu_tick p c vid ≡ (p1, c, vid1) =
+    tick_is_dot p c vid
+    ∙ ap (λ (q : Ppu). ppu_dot q c vid) (decay_is_fade p)
+    ∙ dark-dot kind (with_latch p s) n c vid hs ho hu h hstill in
+  let rest =
+    dark_dots n kind p1 c vid1 hs ho hu (dark-next kind p.region p.scanline p.dot n h)
+      (λ e. still-on kind p (hstill e)) in
+  let whole = dark_to kind (suc n) p in
+  let back : dark_to kind n p1 ≡ reg_tick_decay whole =
+    ap (λ q. with_latch q s) (dark-compose kind n p) ∙ sym (decay_is_fade whole) in
+  let last = sym (decay_dots_suc n whole) in
+  let seen = dark-video-next kind n p vid in
+  iter_tick_suc n p c vid
+  ∙ ap (λ (r : Ppu × Cart × Video). iter_tick n r.0 r.1 r.2) first
+  ∙ rest
+  ∙ (λ i. (decay_dots n (back i), c, seen i))
+  ∙ (λ i. (last i, c, dark_video kind (suc n) p vid))
