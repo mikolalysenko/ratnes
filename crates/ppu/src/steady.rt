@@ -12,6 +12,8 @@
 
 use cart::Region;
 use crate::Ppu;
+use crate::line;
+use crate::many;
 use crate::timing;
 
 /// More dots than a frame has: nothing moves the flag before the vertical
@@ -70,7 +72,7 @@ fn hit_dots(ppu: &Ppu) -> u32
     if ppu.scanline >= 240 {
         return below(ppu);
     }
-    0
+    hit_in_picture(ppu)
 }
 
 /// Whether the background or the sprites are off, so that no pixel has both.
@@ -99,7 +101,7 @@ fn overflow_dots(ppu: &Ppu) -> u32
     if !ppu.rendering_active {
         return FOREVER;
     }
-    0
+    overflow_in_picture(ppu)
 }
 
 /// For how many dots the beam stays below the picture, or as many of them as
@@ -114,5 +116,201 @@ fn below(ppu: &Ppu) -> u32
         340 - ppu.dot as u32
     } else {
         FOREVER
+    }
+}
+
+/// The same for sprite 0's flag on the lines of the picture. A line shows the
+/// sprites that the evaluation of the line before has found, so nothing hits
+/// sprite 0 before the line after the first one that finds it.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+fn hit_in_picture(ppu: &Ppu) -> u32
+    requires on_screen { specs.PpuBeamValid ppu.now }
+    requires high { ppu.now.scanline < 240 }
+    ensures keeps { specs.HitStays result ppu.now }
+{
+    let line = ppu.scanline as u32;
+    let here = line * 341 + ppu.dot as u32;
+    let free = unheld(ppu);
+    if free && starts(ppu) {
+        return (zero_line(ppu, line) + 1) * 341 - here;
+    }
+    if free && passed(ppu) {
+        return (zero_line(ppu, line + 1) + 1) * 341 - here;
+    }
+    if free || ppu.dot > 257 {
+        return (line + 1) * 341 - here;
+    }
+    0
+}
+
+/// And for the overflow flag: evaluation raises it, from dot 65 of a line on.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+fn overflow_in_picture(ppu: &Ppu) -> u32
+    requires on_screen { specs.PpuBeamValid ppu.now }
+    requires high { ppu.now.scanline < 240 }
+    requires down { ppu.now.sprite_overflow ≡ false }
+    requires rests { specs.Resting ppu.now }
+    requires waits { ppu.now.mask_delay ≡ 0 }
+    ensures keeps { specs.OverflowStays result ppu.now }
+{
+    let line = ppu.scanline as u32;
+    let here = line * 341 + ppu.dot as u32;
+    if starts(ppu) {
+        return before_judging(crowded_line(ppu, line)) - here;
+    }
+    if over(ppu) {
+        return before_judging(crowded_line(ppu, line + 1)) - here;
+    }
+    if ppu.dot < 65 {
+        return before_judging(line) - here;
+    }
+    0
+}
+
+/// How many dots of the frame come before the evaluation of line `line`, or
+/// before the end of the picture if that is no line of the picture.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn before_judging(line: u32) -> u32
+    requires line { line ≤ 240 }
+    ensures sem { result ≡ cond (ltb line 240) (line * 341 + 65) (240 * 341) }
+{
+    if line < 240 { line * 341 + 65 } else { 240 * 341 }
+}
+
+/// Whether no slot holds sprite 0 and no pixel of it is under way.
+fn unheld(ppu: &Ppu) -> bool
+    ensures sem { (result ≡ true) → specs.Unheld ppu.now }
+{
+    many::settled(ppu) && ppu.rendering_active
+        && (ppu.dot < 2 || ppu.dot > 257 || ppu.pixel.sprite & 0x20 == 0)
+        && (ppu.dot > 1 || !ppu.spr.counting_reset_pending)
+        && none_set(&ppu.spr.is_zero)
+}
+
+/// Whether all of them are false.
+fn none_set(flags: &[bool; 8]) -> bool
+    ensures sem { (result ≡ true) → specs.NoneSet flags.now }
+{
+    let mut i: usize = 0;
+    while i < 8 && !flags[i] {
+        i += 1;
+    }
+    i == 8
+}
+
+/// Whether the evaluation of the present line is still to come and OAM says
+/// what it will find: the clear of the secondary OAM has not begun, or nothing
+/// has disturbed it since its start.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn starts(ppu: &Ppu) -> bool
+    ensures sem { (result ≡ true) → specs.Starts ppu.now }
+{
+    if ppu.dot > 64 || ppu.oam_addr != 0 || ppu.spr.oam2_overflow || !many::settled(ppu) || !ppu.rendering_active {
+        return false;
+    }
+    if ppu.dot <= 1 && ppu.spr.counting_reset_pending {
+        return false;
+    }
+    // The clear takes two dots for a byte, from dot 1 on.
+    let done = if ppu.dot == 0 { 0 } else { (ppu.dot - 1) / 2 };
+    let rests = ppu.spr.oam_read_latch == 0xFF && ppu.spr.eval_copy_step == 0 && !ppu.spr.eval_end;
+    (ppu.dot == 0 || ppu.dot & 1 == 1 || rests)
+        && ppu.spr.oam2_addr as u16 == done
+        && wiped(&ppu.spr.secondary_oam, done as usize)
+}
+
+/// Whether the first `n` bytes are $FF.
+fn wiped(bytes: &[u8; 32], n: usize) -> bool
+    requires inside { n ≤ 32 }
+    ensures sem { (result ≡ true) → specs.Wiped n bytes.now }
+{
+    let mut i: usize = 0;
+    while i < n && bytes[i] == 0xFF {
+        i += 1;
+    }
+    i == n
+}
+
+/// Whether the evaluation of the present line has gone past sprite 0 and not
+/// found it. It looks at that sprite first, in dots 65 and 66.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn passed(ppu: &Ppu) -> bool
+    ensures sem { (result ≡ true) → specs.Passed ppu.now }
+{
+    many::settled(ppu) && ppu.rendering_active && ppu.dot > 66
+        && (ppu.dot > 257 || !ppu.spr.sprite0_in_next)
+        && (ppu.dot <= 257 || ppu.oam_addr == 0)
+        && (ppu.dot != 340 || ppu.spr.counting_reset_pending)
+}
+
+/// Whether the evaluation of the present line is over and has not found a
+/// sprite too many.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn over(ppu: &Ppu) -> bool
+    ensures sem { (result ≡ true) → specs.Over ppu.now }
+{
+    many::settled(ppu) && ppu.rendering_active && ppu.dot > 64
+        && !ppu.sprite_overflow && !ppu.sprite_overflow_pending && ppu.spr.eval_copy_step == 0
+        && (ppu.dot > 256 || ppu.spr.eval_end)
+        && (ppu.dot <= 257 || ppu.oam_addr == 0)
+        && (ppu.dot != 340 || ppu.spr.counting_reset_pending)
+}
+
+/// The first line from line `from` on whose evaluation finds sprite 0, or line
+/// 239 if none before it does. What that one finds is not shown.
+/// https://www.nesdev.org/wiki/PPU_OAM#Byte_0
+fn zero_line(ppu: &Ppu, from: u32) -> u32
+    requires line { from ≤ 240 }
+    ensures inside { result < 240 }
+    ensures order { (from < 240) → from ≤ result }
+    ensures near { from ≤ result + 1 }
+    ensures none { specs.ZeroOff ppu.now from result }
+{
+    let top = ppu.oam[0] as u32;
+    let first = if top > from { top } else { from };
+    if first < 239 && first < top + line::tall(ppu.ctrl_out) as u32 { first } else { 239 }
+}
+
+/// The first line from line `from` on whose evaluation may find a sprite too
+/// many, since at least eight are on the next line, or 240.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+fn crowded_line(ppu: &Ppu, from: u32) -> u32
+    requires line { from ≤ 240 }
+    ensures order { (from ≤ result) × (result ≤ 240) }
+    ensures none { specs.Uncrowded ppu.now from result }
+{
+    let on = crowds(ppu);
+    let mut l = from as usize;
+    while l < 240 && on[l] < 8 {
+        l += 1;
+    }
+    l as u32
+}
+
+/// How many sprites the evaluation of each line finds. The last sprites reach
+/// line 270.
+fn crowds(ppu: &Ppu) -> [u8; 272]
+    ensures sem { specs.Counted 0 ppu.now result }
+{
+    let high = line::tall(ppu.ctrl_out) as usize;
+    let mut on = [0u8; 272];
+    let mut n: usize = 64;
+    while n > 0 {
+        n -= 1;
+        one_more(&mut on, ppu.oam[n * 4] as usize, high);
+    }
+    on
+}
+
+/// Adds one to `high` places from place `top` on.
+fn one_more(on: &mut [u8; 272], top: usize, high: usize)
+    requires inside { top + high ≤ 272 }
+    requires room { specs.Room on.old }
+    ensures sem { specs.OneMore top high on.old on.new }
+{
+    let mut l = top;
+    while l < top + high {
+        on[l] += 1;
+        l += 1;
     }
 }

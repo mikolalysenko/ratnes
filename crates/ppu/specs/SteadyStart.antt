@@ -1,0 +1,428 @@
+-- Where the runs of `SteadyLine` can begin: what a look at the chip in the middle of a line tells about
+-- the evaluation of that line, and what OAM tells about the lines after it.
+--
+-- - In dots 0 to 64 evaluation is still to come. If nothing has disturbed the clear of the secondary
+--   OAM, then OAM says what it will find (`Starts`).
+-- - From dot 67 on it is settled whether it finds sprite 0 (`Passed`).
+-- - Once it has ended it can't raise the overflow flag any more (`Over`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+-- - https://www.nesdev.org/wiki/PPU_OAM
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.ppu.specs.Choice use
+    and_false, cond_holds, cond_off, cond_on, cond_same, elim_bool, eqb_no, leb_no, leb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Crowded use Clearing, evaluation_from
+from Rattle.ppu.specs.Evaluation use count_on_line, evaluated, few_pass, found_count, on_line, overflows
+from Rattle.ppu.specs.Forget use overflow_by
+from Rattle.ppu.specs.Sprites use
+    spr_close_eval, spr_copy_step, spr_eval_body, spr_eval_last, spr_eval_step, spr_only, spr_visible_step,
+    sprite_height_nat
+from Rattle.ppu.specs.Steady use HitStays, OverflowStays, Resting
+from Rattle.ppu.specs.SteadyLine use
+    Course, Few, Fresh, HitRun, OverRun, Running, Unfound, Unheld, Verdict, bare, evaluated_long, hit_run_stays,
+    judged, judged_last, over_run_stays, place, verdict
+from Rattle.ppu.specs.Units use judge_dot, judge_dots, raise, sprite_dots
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use Bool, List, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length, length-set, replicate, set
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Before evaluation ----
+
+-- That the evaluation of the present line is still to come and that OAM says what it will find.
+abbrev pub Starts : Ppu → Type 0
+Starts p =
+  Running p
+  × (p.dot ≤ 1 → p.spr.counting_reset_pending ≡ false)
+  × (((p.dot ≡ 0) × Fresh p) ⊎ ((j : ℕ) × Clearing j p))
+
+pub starts_early : (p : Ppu) → Starts p → p.dot < 65
+starts_early p h =
+  elim h.2
+  [ inl a ↦ omega (a.0)
+  | inr a ↦
+    let k = a.1 in
+    elim k.6
+    [ inl odd ↦ omega (odd, k.0)
+    | inr even ↦ omega (even.0, k.0)
+    ]
+  ]
+
+pub course_starts :
+  (V : Verdict → Type 0) (p : Ppu) → Starts p → V (verdict (evaluated (bare p))) → Course V p
+course_starts V p h fine =
+  elim h.2
+  [ inl a ↦
+    ((λ _. a.1),
+     (λ e _. absurd (omega (e, a.0))),
+     (λ e. absurd (omega (e, a.0))),
+     h.1,
+     (λ e. absurd (omega (e, a.0))))
+  | inr a ↦
+    let k = a.1 in
+    let low : 1 ≤ p.dot = elim k.6 [ inl odd ↦ omega (odd) | inr even ↦ omega (even.0) ] in
+    let high : p.dot < 65 = starts_early p h in
+    let all : judged p ≡ evaluated (bare p) = evaluation_from a.0 (bare p) h.0.0 h.0.1 k in
+    ((λ e. absurd (omega (e, low))),
+     (λ _ _.
+       (subst (λ x. V (verdict x)) (sym all) fine,
+        ap (λ (x : Ppu). length x.spr.secondary_oam) all ∙ evaluated_long (bare p))),
+     (λ e. absurd (omega (e, high))),
+     h.1,
+     (λ e. absurd (omega (e, high))))
+  ]
+
+-- ---- In evaluation and after it ----
+
+-- A dot of evaluation, for what the row of a sprite's fetch has no part in.
+judge-holds :
+  (P : Ppu → Type 0) (e : Ppu) (d : ℕ) → 64 < d →
+  ((q : Ppu) (r t : ℕ) → P q → P (record q { spr = record q.spr { fetch_row = r; fetch_tile = t } })) →
+  P (spr_only (raise e) (spr_eval_step (raise e) d)) →
+  P (spr_only (raise e) (spr_eval_last (raise e) d e.bg.early)) →
+  P (judge_dot e d)
+judge-holds P e d hd rows step last =
+  let x = raise e in
+  let On : Ppu → Type 0 = λ q. P (spr_only x q) in
+  let own : P (spr_visible_step x d) =
+    subst On (sym (cond_off (leb d 64) _ _ (leb_no d 64 hd)))
+      (cond_holds On (eqb x.mask_delay 1 && not x.mask_next_active) _ _ last step) in
+  cond_holds P (eqb (bit_and d 7) 2) _ _ (rows (spr_visible_step x d) _ _ own) own
+
+-- Whether sprite 0 has been found is settled with dot 66.
+abbrev Names : Bool → Ppu → Type 0
+Names b q = q.spr.sprite0_in_next ≡ b
+
+body-names : (x : Ppu) (d : ℕ) → 66 < d → Names x.spr.sprite0_in_next (spr_eval_body x d)
+unfolding spr_eval_body
+body-names x d hd =
+  let b = x.spr.sprite0_in_next in
+  let copies = eqb x.spr.eval_copy_step 0 in
+  let late : (hit : Bool) → cond (eqb d 66) hit b ≡ b =
+    λ hit. cond_off (eqb d 66) hit b (eqb_no d 66 (λ e. omega (e, hd))) in
+  cond_holds (Names b) (eqb (bit_and d 1) 1) _ _ refl
+    (cond_holds (Names b) (eqb d 256) _ _
+      (cond_holds (Names b) _ _ _ (late _) (late _))
+      (cond_holds (Names b) _ _ _ (late _) (late _)))
+
+names-dot : (e : Ppu) (d : ℕ) → 66 < d → Names e.spr.sprite0_in_next (judge_dot e d)
+names-dot e d hd =
+  let P = Names e.spr.sprite0_in_next in
+  let one = body-names (raise e) d hd in
+  judge-holds P e d (omega (hd)) (λ _ _ _ k. k) one
+    (cond_holds P (eqb (bit_and d 1) 0) _ _ one one)
+
+names-on : (n d : ℕ) (e : Ppu) → 66 < d → Names e.spr.sprite0_in_next (judge_dots n d e)
+unfolding sprite_dots
+names-on zero _ _ _ = refl
+names-on (suc n) d e hd = names-on n (d + 1) (judge_dot e d) (omega (hd)) ∙ names-dot e d hd
+
+-- The secondary OAM keeps its length.
+abbrev Long : ℕ → Ppu → Type 0
+Long n q = length q.spr.secondary_oam ≡ n
+
+body-long : (x : Ppu) (d : ℕ) → Long (length x.spr.secondary_oam) (spr_eval_body x d)
+unfolding spr_eval_body
+body-long x d =
+  let l = x.spr.secondary_oam in
+  let P = Long (length l) in
+  let at = bit_and x.spr.oam2_addr 31 in
+  let b = x.spr.oam_read_latch in
+  let shows = x.spr.oam2_overflow || x.spr.eval_end in
+  let kept : length (cond shows l (set l at b)) ≡ length l =
+    cond_holds (λ (m : List ℕ). length m ≡ length l) shows _ _ refl (length-set l at b) in
+  cond_holds P (eqb (bit_and d 1) 1) _ _ refl
+    (cond_holds P (eqb d 256) _ _ (cond_holds P _ _ _ kept kept) (cond_holds P _ _ _ kept kept))
+
+long-on : (n d : ℕ) (e : Ppu) → 64 < d → Long (length e.spr.secondary_oam) (judge_dots n d e)
+unfolding sprite_dots
+long-on zero _ _ _ = refl
+long-on (suc n) d e hd =
+  let P = Long (length e.spr.secondary_oam) in
+  let one = body-long (raise e) d in
+  long-on n (d + 1) (judge_dot e d) (omega (hd))
+  ∙ judge-holds P e d hd (λ _ _ _ k. k) one (cond_holds P (eqb (bit_and d 1) 0) _ _ one one)
+
+-- That evaluation has ended without a sprite too many: the flag is down and nothing raises it.
+abbrev Ended : Ppu → Type 0
+Ended x =
+  (x.sprite_overflow ≡ false) × (x.sprite_overflow_pending ≡ false) × (x.spr.eval_copy_step ≡ 0)
+    × (x.spr.eval_end ≡ true)
+
+abbrev ended-as : Ppu → Ppu
+ended-as x = record x {
+  sprite_overflow = false;
+  sprite_overflow_pending = false;
+  spr = record x.spr { eval_copy_step = 0; eval_end = true };
+}
+
+body-ended : (x : Ppu) (d : ℕ) → Ended (spr_only (ended-as x) (spr_eval_body (ended-as x) d))
+unfolding spr_eval_body
+body-ended x d =
+  let On : Ppu → Type 0 = λ q. Ended (spr_only (ended-as x) q) in
+  cond_holds On (eqb (bit_and d 1) 1) _ _ (refl, refl, refl, cond_same _ true)
+    (cond_holds On (eqb d 256) _ _ (refl, refl, refl, cond_same _ true) (refl, refl, refl, refl))
+
+ended-dot : (e : Ppu) (d : ℕ) → 64 < d → Ended e → Ended (judge_dot e d)
+ended-dot e d hd h =
+  let self : e ≡ ended-as e =
+    λ i. record e {
+      sprite_overflow = h.0 i;
+      sprite_overflow_pending = h.1 i;
+      spr = record e.spr { eval_copy_step = h.2 i; eval_end = h.3 i };
+    } in
+  let y = ended-as e in
+  let one = body-ended e d in
+  let On : Ppu → Type 0 = λ q. Ended (spr_only y q) in
+  let last : Ended (spr_only y (spr_eval_last y d y.bg.early)) =
+    cond_holds On (eqb (bit_and d 1) 0) _ _
+      (one.0, one.1, one.2, cond_holds (λ b. b ≡ true) _ _ _ refl one.3) one in
+  subst (λ x. Ended (judge_dot x d)) (sym self) (judge-holds Ended y d hd (λ _ _ _ k. k) one last)
+
+ended-on : (n d : ℕ) (e : Ppu) → 64 < d → Ended e → Ended (judge_dots n d e)
+unfolding sprite_dots
+ended-on zero _ _ _ h = h
+ended-on (suc n) d e hd h = ended-on n (d + 1) (judge_dot e d) (omega (hd)) (ended-dot e d hd h)
+
+-- That the evaluation of the present line has looked at sprite 0 and not found it.
+abbrev pub Passed : Ppu → Type 0
+Passed p =
+  Running p × (length p.spr.secondary_oam ≡ 32) × (66 < p.dot)
+  × (p.dot ≤ 257 → p.spr.sprite0_in_next ≡ false)
+  × (257 < p.dot → p.oam_addr ≡ 0)
+  × (p.dot ≡ 340 → p.spr.counting_reset_pending ≡ true)
+
+pub course_passed : (p : Ppu) → Passed p → Course Unfound p
+course_passed p h =
+  let d = p.dot in
+  ((λ e. absurd (omega (e, h.2))),
+   (λ _ upto.
+     (names-on (257 - d) d (bare p) h.2 ∙ h.3 upto, long-on (257 - d) d (bare p) (omega (h.2)) ∙ h.1)),
+   (λ late. (h.4 late, h.1)),
+   (λ e. absurd (omega (e, h.2))),
+   h.5)
+
+-- That the evaluation of the present line is over, and has not found a sprite too many.
+abbrev pub Over : Ppu → Type 0
+Over p =
+  Running p × (length p.spr.secondary_oam ≡ 32) × (64 < p.dot)
+  × (p.sprite_overflow ≡ false) × Resting p
+  × (p.dot ≤ 256 → p.spr.eval_end ≡ true)
+  × (257 < p.dot → p.oam_addr ≡ 0)
+  × (p.dot ≡ 340 → p.spr.counting_reset_pending ≡ true)
+
+pub course_over : (p : Ppu) → Over p → Course Few p
+course_over p h =
+  let d = p.dot in
+  let rest = h.4 in
+  let left : d ≤ 257 → Few (verdict (judged p)) = λ upto.
+    elim_bool (eqb d 257)
+      (λ e.
+        let last = judged_last p ((eqb-eq-true_iff d 257).0 e) in
+        subst (λ x. Few (verdict x)) (sym last) (h.3, rest.0, rest.1))
+      (λ e.
+        let ne = (eqb-eq-false_iff d 257).0 e in
+        let k = ended-on (257 - d) d (bare p) h.2 (h.3, rest.0, rest.1, h.5 (omega (upto, ne))) in
+        (k.0, k.1, k.2)) in
+  ((λ e. absurd (omega (e, h.2))),
+   (λ _ upto. (left upto, long-on (257 - d) d (bare p) h.2 ∙ h.1)),
+   (λ late. (h.6 late, h.1)),
+   (λ e. absurd (omega (e, h.2))),
+   h.7)
+
+-- ---- What OAM says about the lines ----
+
+-- That sprite 0 is on none of the lines after lines `from` to `last - 1`.
+abbrev pub ZeroOff : Ppu → ℕ → ℕ → Type 0
+ZeroOff p from_ last = (l : ℕ) → from_ ≤ l → l < last → on_line (record p { scanline = l }) 0 ≡ false
+
+-- That the evaluation of none of these lines finds a sprite too many.
+abbrev pub Uncrowded : Ppu → ℕ → ℕ → Type 0
+Uncrowded p from_ last =
+  (l : ℕ) → from_ ≤ l → l < last → overflows 64 0 0 (record p { scanline = l }) ≡ false
+
+-- With seven sprites or fewer there is not even a search for another one. With eight there is, and it
+-- can go wrong.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+pub few_on_line : (p : Ppu) → count_on_line 64 0 p < 8 → overflows 64 0 0 p ≡ false
+few_on_line p h = few_pass 64 0 p (0, replicate 32 255) (omega (h, found_count p))
+
+-- That `on` counts for each line the sprites from sprite `n` on that its evaluation finds. No sprite
+-- reaches beyond line 270.
+abbrev pub Counted : ℕ → Ppu → List ℕ → Type 0
+Counted n p on = (l : ℕ) → l < 272 → get_or on l 0 ≡ count_on_line (64 - n) n (record p { scanline = l })
+
+-- That `new` has one more than `old` in the `high` places from `top` on.
+abbrev pub OneMore : ℕ → ℕ → List ℕ → List ℕ → Type 0
+OneMore top high old new =
+  (l : ℕ) → l < 272 → get_or new l 0 ≡ get_or old l 0 + cond (leb top l && ltb (l - top) high) 1 0
+
+pub none_counted : (p : Ppu) (on : List ℕ) → ((l : ℕ) → l < 272 → get_or on l 0 ≡ 0) → Counted 64 p on
+unfolding count_on_line
+none_counted _ _ h = h
+
+pub counts_on :
+  (n : ℕ) (p : Ppu) (old new : List ℕ) → n < 64 → Counted (n + 1) p old →
+  OneMore (get_or p.oam (4 * n) 0) (sprite_height_nat p.ctrl_out) old new → Counted n p new
+unfolding count_on_line
+counts_on n p old new hn h one l hl =
+  let q = record p { scanline = l } in
+  let more : suc (64 - (n + 1)) ≡ 64 - n = omega (hn) in
+  one l hl ∙ ap (λ c. c + cond (on_line q n) 1 0) (h l hl) ∙ omega ∙ (λ i. count_on_line (more i) n q)
+
+-- What a sprite adds to line `l`: one if it is on it.
+abbrev mark : ℕ → ℕ → ℕ → ℕ
+mark top high l = cond (leb top l && ltb (l - top) high) 1 0
+
+marks-on : (top high l : ℕ) → top ≤ l → l < top + high → mark top high l ≡ 1
+marks-on top high l h1 h2 =
+  (λ i. cond (leb_yes top l h1 i && ltb_yes (l - top) high (omega (h1, h2)) i) 1 0)
+
+marks-off :
+  (top high l : ℕ) → (l < top) ⊎ (top + high ≤ l) → mark top high l ≡ 0
+marks-off top high l (inl h) = λ i. cond (leb_no top l h i && ltb (l - top) high) 1 0
+marks-off top high l (inr h) =
+  (λ i. cond (leb top l && ltb_no (l - top) high (omega (h)) i) 1 0) ∙ (λ i. cond (and_false (leb top l) i) 1 0)
+
+-- One more place of them.
+pub adds_on :
+  (top at : ℕ) (first old : List ℕ) → top ≤ at → at < 272 → length old ≡ 272 →
+  OneMore top (at - top) first old → OneMore top (at + 1 - top) first (set old at (get_or old at 0 + 1))
+adds_on top at first old h1 h2 whole one l hl =
+  elim_bool (eqb l at)
+    (λ e.
+      let here : l ≡ at = (eqb-eq-true_iff l at).0 e in
+      let was : get_or old at 0 ≡ get_or first at 0 + 0 =
+        one at h2 ∙ ap (λ m. get_or first at 0 + m) (marks-off top (at - top) at (inr (omega (h1)))) in
+      let now : mark top (at + 1 - top) l ≡ 1 = marks-on top (at + 1 - top) l (omega (h1, here)) (omega (h1, here)) in
+      (λ i. get_or (set old at (get_or old at 0 + 1)) (here i) 0)
+      ∙ get_or-set_same old at (get_or old at 0 + 1) 0 (omega (h2, whole))
+      ∙ omega (was, now, ap (λ k. get_or first k 0) here))
+    (λ e.
+      let ne = (eqb-eq-false_iff l at).0 e in
+      let same : mark top (at - top) l ≡ mark top (at + 1 - top) l =
+        elim_bool (leb top l && ltb l at)
+          (λ yes.
+            let a : top ≤ l = grind only (yes) in
+            let b : l < at = grind only (yes) in
+            marks-on top (at - top) l a (omega (a, b)) ∙ sym (marks-on top (at + 1 - top) l a (omega (a, b))))
+          (λ no.
+            let out : (l < top) ⊎ (at < l) = grind only (no, ne) in
+            elim out
+            [ inl low ↦ marks-off top (at - top) l (inl low) ∙ sym (marks-off top (at + 1 - top) l (inl low))
+            | inr high ↦
+              marks-off top (at - top) l (inr (omega (high, h1)))
+              ∙ sym (marks-off top (at + 1 - top) l (inr (omega (high, h1))))
+            ]) in
+      get_or-set-ne old at l (get_or old at 0 + 1) 0 (λ x. ne (sym x))
+      ∙ one l hl
+      ∙ ap (λ m. get_or first l 0 + m) same)
+
+pub count_small : (k n : ℕ) (p : Ppu) → count_on_line k n p ≤ k
+unfolding count_on_line
+count_small zero _ _ = omega
+count_small (suc k) n p =
+  let one : cond (on_line p n) 1 0 ≤ 1 = cond_holds (λ c. c ≤ 1) (on_line p n) 1 0 omega omega in
+  omega (one, count_small k (n + 1) p)
+
+-- What the small loops of the code look at: that no flag of a list is set, that its first `n` bytes are
+-- $FF, and that there is room for one more in every place.
+abbrev pub NoneSet : List Bool → Type 0
+NoneSet l = (i : ℕ) → get_or l i false ≡ false
+
+abbrev pub Wiped : ℕ → List ℕ → Type 0
+Wiped n l = (i : ℕ) → i < n → get_or l i 0 ≡ 255
+
+abbrev pub Room : List ℕ → Type 0
+Room l = (i : ℕ) → i < 272 → get_or l i 0 < 255
+
+-- ---- The runs ----
+
+-- Sprite 0's flag, from the first line whose evaluation may find it.
+pub hit_until :
+  (k m : ℕ) (p : Ppu) → HitRun k m p → HitStays m p
+hit_until k m p h n less _ =
+  hit_run_stays k n p (λ _. (h.0, h.1, omega (h.2, less), h.3, h.4, h.5))
+
+pub hit_from_start :
+  (k m : ℕ) (p : Ppu) → Starts p → Unheld p → k < 240 → p.scanline ≤ k → m + place p ≤ (k + 1) * 341 →
+  ZeroOff p p.scanline k → HitStays m p
+hit_from_start k m p h free hk low room none =
+  let early = starts_early p h in
+  hit_until k m p
+    (omega (early), hk, room, (λ _. free),
+     (λ less. course_starts Unfound p h (none p.scanline omega less)),
+     (λ l past less. none l (omega (past)) less))
+
+pub hit_from_there :
+  (k m : ℕ) (p : Ppu) → Passed p → Unheld p → p.dot < 341 → k < 240 → p.scanline ≤ k →
+  m + place p ≤ (k + 1) * 341 → ZeroOff p (p.scanline + 1) k → HitStays m p
+hit_from_there k m p h free hd hk low room none =
+  hit_until k m p
+    (hd, hk, room, (λ _. free), (λ _. course_passed p h),
+     (λ l past less. none l (omega (past, h.2)) less))
+
+-- Without a look at evaluation there is none before the next line, since what it finds is not shown
+-- before.
+pub hit_from_here :
+  (m : ℕ) (p : Ppu) → p.dot < 341 → p.scanline < 240 → (p.dot ≤ 257 → Unheld p) →
+  m + place p ≤ (p.scanline + 1) * 341 → HitStays m p
+hit_from_here m p hd hl free room =
+  hit_until p.scanline m p
+    (hd, hl, room, (λ soon. free (omega (soon))), (λ less. absurd (omega (less))),
+     (λ l past less. absurd (omega (past, less))))
+
+-- The overflow flag, up to dot 65 of the first line whose evaluation may raise it.
+pub over_until : (k m : ℕ) (p : Ppu) → OverRun k m p → OverflowStays m p
+over_until k m p h n less _ =
+  over_run_stays k n p (λ _. (h.0, h.1, omega (h.2, less), omega (h.3, less), h.4, h.5, h.6, h.7))
+
+pub over_from_start :
+  (k m : ℕ) (p : Ppu) → Starts p → p.sprite_overflow ≡ false → Resting p → p.mask_delay ≡ 0 → k ≤ 240 →
+  p.scanline ≤ k → m + place p ≤ k * 341 + 65 → m + place p ≤ 240 * 341 → Uncrowded p p.scanline k →
+  OverflowStays m p
+over_from_start k m p h down rest wait hk low room inside none =
+  let early = starts_early p h in
+  let fine : p.scanline < k → Few (verdict (evaluated (bare p))) = λ less.
+    let few : overflows 64 0 0 (bare p) ≡ false =
+      overflow_by (bare p) (record p { scanline = p.scanline }) refl refl refl ∙ none p.scanline omega less in
+    ((λ i. cond (few i) true (cond (rest.0 i) true (down i))), refl, refl) in
+  over_until k m p
+    (omega (early), hk, room, inside, down, (λ _. (rest, wait)),
+     (λ less. (h.0, course_starts Few p h (fine less))),
+     (λ l past less. none l (omega (past)) less))
+
+pub over_from_there :
+  (k m : ℕ) (p : Ppu) → Over p → p.mask_delay ≡ 0 → p.dot < 341 → k ≤ 240 → p.scanline < k →
+  m + place p ≤ k * 341 + 65 → m + place p ≤ 240 * 341 → Uncrowded p (p.scanline + 1) k → OverflowStays m p
+over_from_there k m p h wait hd hk low room inside none =
+  over_until k m p
+    (hd, hk, room, inside, h.3, (λ _. (h.4, wait)), (λ _. (h.0, course_over p h)),
+     (λ l past less. none l (omega (past, h.2)) less))
+
+pub over_from_here :
+  (m : ℕ) (p : Ppu) → p.dot < 341 → p.sprite_overflow ≡ false → Resting p → p.mask_delay ≡ 0 →
+  p.scanline < 240 → m + place p ≤ p.scanline * 341 + 65 → OverflowStays m p
+over_from_here m p hd down rest wait hl room =
+  over_until p.scanline m p
+    (hd, omega (hl), room, omega (room, hl), down, (λ _. (rest, wait)),
+     (λ less. absurd (omega (less))),
+     (λ l past less. absurd (omega (past, less))))
+
+-- The dots before the evaluation of line `k` lie before its dot 65 and within the picture.
+pub judged_within :
+  (k v : ℕ) → k ≤ 240 → v ≡ cond (ltb k 240) (k * 341 + 65) (240 * 341) →
+  (v ≤ k * 341 + 65) × (v ≤ 240 * 341)
+judged_within k v h e =
+  elim_bool (ltb k 240)
+    (λ yes.
+      let at : v ≡ k * 341 + 65 = e ∙ cond_on (ltb k 240) _ _ yes in
+      let less : k < 240 = (ltb-eq-true_iff k 240).0 yes in
+      (omega (at), omega (at, less)))
+    (λ no.
+      let at : v ≡ 240 * 341 = e ∙ cond_off (ltb k 240) _ _ no in
+      let not_less = (ltb-eq-false_iff k 240).0 no in
+      (omega (at, not_less), omega (at)))
