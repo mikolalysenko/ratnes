@@ -24,8 +24,14 @@ measure() {
     python3 -B tools/profile/train.py "$1" "$work/racecheck" "$work/$1.txt"
 }
 
-# The hot calls come first: once they are inlined, the functions have other blocks to count.
-measure calls ""
-measure functions "$work/calls.txt"
-cat "$work/calls.txt" "$work/functions.txt" > "$work/ratnes.txt"
+# The hot calls come first: once they are inlined, the functions have other blocks to count. That also
+# brings out calls that had hidden among the rest, so this goes on until a round finds none.
+: > "$work/hot.txt"
+for round in 1 2 3 4 5; do
+    measure calls "$work/hot.txt"
+    grep -vxF -f "$work/hot.txt" "$work/calls.txt" > "$work/new.txt" || break
+    cat "$work/new.txt" >> "$work/hot.txt"
+done
+measure functions "$work/hot.txt"
+cat "$work/hot.txt" "$work/functions.txt" > "$work/ratnes.txt"
 wc "$work/ratnes.txt"

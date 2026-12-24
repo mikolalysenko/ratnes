@@ -26,7 +26,7 @@ import speed  # noqa: E402
 MIX = [("quick", 900, 1), ("quick", 600, 2), ("draw", 200, 3), ("slow", 15, 4)]
 
 # As many of the calls as make up this share of all may be inlined, but at most so many.
-HOT_CALLS = 0.9
+HOT_CALLS = 0.97
 MOST_CALLS = 1500
 
 PROGRAM = None
