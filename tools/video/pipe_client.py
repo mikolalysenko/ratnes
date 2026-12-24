@@ -230,6 +230,26 @@ class PipeSession:
         self.movie_cursor += 1
         return self._finish_frame_reply(line)
 
+    def skip_movie(self, count: int) -> int:
+        """Plays up to `count` movie frames without their pictures and sound; returns how many there were."""
+        self._send(f"skip_movie {count}")
+        line = self._readline()
+        if line == "err unknown command":
+            # A `ratnes` from before this command.
+            done = 0
+            while done < count and self.step_movie() is not None:
+                done += 1
+            return done
+        if line == "err end of movie":
+            return 0
+        parts = line.split(" ")
+        if len(parts) != 6 or parts[:2] != ["ok", "skipped"]:
+            raise PipeClientError(f"skip_movie failed: {line!r}")
+        self.movie_cursor = int(parts[3])
+        self.frame = int(parts[4])
+        self.cycles = int(parts[5])
+        return int(parts[2])
+
     def step_n(self, count: int, pad0: int = 0, pad1: int = 0) -> None:
         if count <= 0:
             return

@@ -6,7 +6,7 @@
 #![dialect(Rust)]
 
 use cart::{CartError, Region, Rom};
-use movie::{ExpansionDevice, Frame, Movie, PortDevice};
+use movie::{CycleEvent, ExpansionDevice, Frame, Movie, PortDevice};
 use nes::{Input, Nes, Output, PowerOn, RamInit, StateError};
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
@@ -54,12 +54,16 @@ struct Session {
     slow_bits: SlowBits,
     reset: crate::run::ResetOverrides,
     loaded_movie: Option<Movie>,
-    movie_cursor: usize,
+    place: Place,
     disks: crate::fds::Changes,
     record_path: Option<String>,
     recorded: Vec<Frame>,
+    /// With `--record`: the states that were saved, and how the console came to them.
+    saved: Vec<Saved>,
     save_ram_path: Option<String>,
     resampler: crate::wav::Resampler,
+    /// The reply in the making.
+    bytes: Vec<u8>,
     /// The last `step_subframe` ended on a vertical blank that also ended
     /// the record after its last one, after zero cycles: the next
     /// `step_subframe` consumes its first record for that. Every other
@@ -67,6 +71,21 @@ struct Session {
     owed_vblank_record: bool,
     quit: bool,
     exit_ok: bool,
+}
+
+/// How far the movie has been played. The cycles are those of its own frames, and go on when the power is
+/// switched, as the numbers of its `e` lines do.
+struct Place {
+    frame: usize,
+    event: usize,
+    cycles: u64,
+    held: Input,
+}
+
+struct Saved {
+    path: String,
+    state: Vec<u8>,
+    recorded: Vec<Frame>,
 }
 
 /// `args` is what follows `pipe` on the command line.
@@ -221,8 +240,7 @@ fn init_session(options: &Options) -> Option<Session> {
             return None;
         }
     }
-    let timing = nes::clock::timing(nes.region);
-    let resampler = crate::wav::Resampler::new(timing.hz_num, timing.hz_den, timing.cpu_div);
+    let resampler = resampler_for(&nes);
     let mut out = Output::new();
     out.want_audio = true;
     Some(Session {
@@ -237,12 +255,14 @@ fn init_session(options: &Options) -> Option<Session> {
         slow_bits,
         reset,
         loaded_movie,
-        movie_cursor: 0,
+        place: Place { frame: 0, event: 0, cycles: 0, held: Input::none() },
         disks: crate::fds::Changes::none(),
         record_path: options.record.clone(),
         recorded: Vec::new(),
+        saved: Vec::new(),
         save_ram_path: options.save_ram.clone(),
         resampler,
+        bytes: Vec::with_capacity(VIDEO_BYTES + 4096),
         owed_vblank_record: false,
         quit: false,
         exit_ok: true,
@@ -304,6 +324,10 @@ fn load_optional_movie(options: &Options, image: &[u8], rom: &Rom) -> Result<Opt
         None => return Ok(None),
     };
     let m = crate::run::load_movie_path(path, options.force, image, rom)?;
+    if options.record.is_some() && !m.events.is_empty() {
+        crate::say("ratnes: pipe records whole frames, and this movie has e lines; use ratnes run --record\n");
+        return Err(());
+    }
     Ok(Some(m))
 }
 
@@ -452,6 +476,8 @@ fn dispatch<W: Write>(s: &mut Session, line: &str, out: &mut W) -> io::Result<()
         cmd_step_subframe(s, &parts, out)
     } else if cmd == "step_movie" {
         cmd_step_movie(s, &parts, out)
+    } else if cmd == "skip_movie" {
+        cmd_skip_movie(s, &parts, out)
     } else if cmd == "ppu" {
         cmd_ppu(s, &parts, out)
     } else if cmd == "movie" {
@@ -507,75 +533,162 @@ fn cmd_step<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Resul
         None => return write_err(out, "invalid pad1 byte"),
     };
     let frame = Frame { pads: [pad0, pad1], reset: false, power: false, extra_commands: 0 };
-    step_and_reply(s, frame, out)
+    run_frame(s, frame);
+    reply_frame(s, out)
 }
 
 fn cmd_step_movie<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
     if parts.len() != 1 {
         return write_err(out, "usage: step_movie");
     }
-    let frame = match &s.loaded_movie {
-        None => return write_err(out, "no movie loaded"),
-        Some(m) => {
-            if s.movie_cursor >= m.frames.len() {
-                return write_err(out, "end of movie");
-            }
-            m.frames[s.movie_cursor]
-        }
-    };
-    s.movie_cursor += 1;
-    if frame.power && !power_cycle(s) {
-        return write_err(out, "failed to power cycle ROM");
+    match movie_frame(s) {
+        Ok(()) => reply_frame(s, out),
+        Err(text) => write_err(out, text),
     }
-    step_and_reply(s, frame, out)
 }
 
-fn step_and_reply<W: Write>(s: &mut Session, frame: Frame, out: &mut W) -> io::Result<()> {
+/// Many `step_movie` whose pictures and sound nobody wants.
+fn cmd_skip_movie<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
+    if parts.len() != 2 {
+        return write_err(out, "usage: skip_movie <count>");
+    }
+    let count = match crate::number(parts[1], 10) {
+        Some(v) => v,
+        None => return write_err(out, "invalid frame count"),
+    };
+    let mut done: u64 = 0;
+    while done < count {
+        if done > 0 && next_frame(s).is_err() {
+            break;
+        }
+        if let Err(text) = movie_frame(s) {
+            return write_err(out, text);
+        }
+        done += 1;
+    }
+    s.resampler.samples.clear();
+    write_ok(out, &format!("skipped {} {} {} {}", done, s.place.frame, s.nes.frames(), s.nes.counters.cycles))
+}
+
+/// The movie's next frame. One with nothing but `e` lines goes on to the frame in which the last of them comes,
+/// and holds from frame to frame what they say.
+fn next_frame(s: &Session) -> Result<Frame, &'static str> {
+    let m = match &s.loaded_movie {
+        Some(m) => m,
+        None => return Err("no movie loaded"),
+    };
+    if s.place.frame < m.frames.len() {
+        return Ok(m.frames[s.place.frame]);
+    }
+    if m.frames.is_empty() && s.place.event < m.events.len() {
+        let held = s.place.held;
+        return Ok(Frame { pads: held.pads, reset: held.reset, power: false, extra_commands: 0 });
+    }
+    Err("end of movie")
+}
+
+/// Runs it, as `ratnes run` does (docs/movie-format.md, "Cycle events").
+fn movie_frame(s: &mut Session) -> Result<(), &'static str> {
+    let frame = next_frame(s)?;
+    s.place.frame += 1;
+    if frame.power && !power_cycle(s) {
+        return Err("failed to power cycle ROM");
+    }
+    if event_is_near(s) {
+        begin_frame(s, frame);
+        return frame_with_events(s, Input { pads: frame.pads, reset: frame.reset });
+    }
+    let before = s.nes.counters.cycles;
+    run_frame(s, frame);
+    s.place.cycles += s.nes.counters.cycles - before;
+    Ok(())
+}
+
+fn next_event(s: &Session) -> Option<CycleEvent> {
+    match &s.loaded_movie {
+        Some(m) => {
+            if s.place.event < m.events.len() {
+                Some(m.events[s.place.event])
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// Whether the next `e` line can be in the coming frame.
+fn event_is_near(s: &Session) -> bool {
+    match next_event(s) {
+        Some(e) => e.cycle <= s.place.cycles + crate::run::max_frame_cycles(s.nes.region),
+        None => false,
+    }
+}
+
+fn frame_with_events(s: &mut Session, start: Input) -> Result<(), &'static str> {
+    let mut input = start;
+    let mut frame = s.nes.frames();
+    while s.nes.frames() == frame {
+        if !take_events(s, &mut input) {
+            return Err("failed to power cycle ROM");
+        }
+        frame = s.nes.frames();
+        crate::vt::cycle(&mut s.nes, &s.fast, input, &mut s.out);
+        crate::cartsound::hear(&s.nes, &mut s.out, &mut s.resampler);
+        s.place.cycles += 1;
+    }
+    s.place.held = input;
+    Ok(())
+}
+
+/// The `e` lines for the coming cycle.
+fn take_events(s: &mut Session, input: &mut Input) -> bool {
+    while let Some(event) = next_event(s) {
+        if event.cycle != s.place.cycles {
+            return true;
+        }
+        if event.power && !power_cycle(s) {
+            return false;
+        }
+        *input = Input { pads: event.pads, reset: event.reset };
+        s.place.event += 1;
+    }
+    true
+}
+
+fn begin_frame(s: &mut Session, frame: Frame) {
     s.owed_vblank_record = false;
     s.out.want_audio = true;
     s.out.audio.clear();
     s.resampler.samples.clear();
-    let input = Input { pads: frame.pads, reset: frame.reset };
     s.disks.command(&mut s.nes, frame.extra_commands);
+}
+
+fn run_frame(s: &mut Session, frame: Frame) {
+    begin_frame(s, frame);
+    let input = Input { pads: frame.pads, reset: frame.reset };
     crate::cartsound::run_frame(&mut s.nes, &mut s.fast, input, &mut s.out, &mut s.resampler);
     if s.record_path.is_some() {
         s.recorded.push(frame);
     }
-    let audio_bytes = drain_audio_bytes(s);
+}
+
+fn reply_frame<W: Write>(s: &mut Session, out: &mut W) -> io::Result<()> {
     let header = format!(
         "frame {} {} {} {}\n",
         s.nes.frames(),
         s.nes.counters.cycles,
         VIDEO_BYTES,
-        audio_bytes.len(),
+        s.resampler.samples.len() * 2,
     );
-    out.write_all(header.as_bytes())?;
-    write_pixels_raw(&s.out.video.pixels, out)?;
-    out.write_all(&audio_bytes)?;
-    out.write_all(b"end\n")?;
-    out.flush()
-}
-
-fn drain_audio_bytes(s: &mut Session) -> Vec<u8> {
-    let mut bytes: Vec<u8> = Vec::with_capacity(s.resampler.samples.len() * 2);
-    let mut j = 0;
-    while j < s.resampler.samples.len() {
-        bytes.extend_from_slice(&s.resampler.samples[j].to_le_bytes());
-        j += 1;
-    }
+    s.bytes.clear();
+    s.bytes.extend_from_slice(header.as_bytes());
+    crate::wire::put_pixels(&s.out.video.pixels, &mut s.bytes);
+    crate::wire::put_samples(&s.resampler.samples, &mut s.bytes);
     s.resampler.samples.clear();
-    bytes
-}
-
-fn write_pixels_raw<W: Write>(pixels: &[u16; PIXEL_COUNT], out: &mut W) -> io::Result<()> {
-    let mut raw: Vec<u8> = Vec::with_capacity(VIDEO_BYTES);
-    let mut i = 0;
-    while i < PIXEL_COUNT {
-        let p = pixels[i] & 0x01FF;
-        raw.extend_from_slice(&p.to_le_bytes());
-        i += 1;
-    }
-    out.write_all(&raw)
+    s.bytes.extend_from_slice(b"end\n");
+    out.write_all(&s.bytes)?;
+    out.flush()
 }
 
 fn cmd_step_n<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
@@ -792,7 +905,7 @@ fn cmd_movie<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Resu
         Some(m) => m.frames.len(),
         None => 0,
     };
-    write_ok(out, &format!("movie {} {}", s.movie_cursor, total))
+    write_ok(out, &format!("movie {} {}", s.place.frame, total))
 }
 
 fn cmd_palette<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
@@ -837,10 +950,39 @@ fn cmd_save<W: Write>(s: &mut Session, path: &str, out: &mut W) -> io::Result<()
     let mut bytes: Vec<u8> = Vec::new();
     s.nes.save(&mut bytes);
     let len = bytes.len();
-    if std::fs::write(path, bytes).is_err() {
+    if std::fs::write(path, &bytes).is_err() {
         return write_err(out, "cannot write state file");
     }
+    if s.record_path.is_some() {
+        remember(s, path, bytes);
+    }
     write_ok(out, &format!("saved {}", len))
+}
+
+/// Keeps the inputs that led to a saved state, one list for each path.
+fn remember(s: &mut Session, path: &str, state: Vec<u8>) {
+    let saved = Saved { path: path.to_string(), state, recorded: s.recorded.clone() };
+    let mut i = 0;
+    while i < s.saved.len() {
+        if s.saved[i].path == path {
+            s.saved[i] = saved;
+            return;
+        }
+        i += 1;
+    }
+    s.saved.push(saved);
+}
+
+/// The inputs that lead from power-on to this state, if it was saved in this session.
+fn way_to(s: &Session, state: &[u8]) -> Option<Vec<Frame>> {
+    let mut i = 0;
+    while i < s.saved.len() {
+        if s.saved[i].state[..] == *state {
+            return Some(s.saved[i].recorded.clone());
+        }
+        i += 1;
+    }
+    None
 }
 
 fn cmd_load<W: Write>(s: &mut Session, path: &str, out: &mut W) -> io::Result<()> {
@@ -851,11 +993,26 @@ fn cmd_load<W: Write>(s: &mut Session, path: &str, out: &mut W) -> io::Result<()
         Ok(b) => b,
         Err(_) => return write_err(out, "cannot read state file"),
     };
+    let mut recorded: Vec<Frame> = Vec::new();
+    if s.record_path.is_some() {
+        recorded = match way_to(s, &bytes) {
+            Some(frames) => frames,
+            None => return write_err(out, "while recording, only a state saved in this session can be loaded"),
+        };
+    }
     if let Err(err) = s.nes.restore(&bytes) {
         return write_err(out, state_error_msg(err));
     }
+    s.recorded = recorded;
+    // A state holds nothing of the sound that was already sent.
+    s.resampler = resampler_for(&s.nes);
     s.owed_vblank_record = false;
     write_ok(out, &format!("loaded {} {}", s.nes.frames(), s.nes.counters.cycles))
+}
+
+fn resampler_for(nes: &Nes) -> crate::wav::Resampler {
+    let timing = nes::clock::timing(nes.region);
+    crate::wav::Resampler::new(timing.hz_num, timing.hz_den, timing.cpu_div)
 }
 
 fn cmd_peek<W: Write>(s: &mut Session, parts: &[&str], out: &mut W) -> io::Result<()> {
@@ -985,8 +1142,6 @@ fn power_cycle(s: &mut Session) -> bool {
         crate::run::restore_nvram(&mut s.nes, &saved);
     }
     crate::fds_save::put_back(&mut s.nes, disks);
-    let timing = nes::clock::timing(s.nes.region);
-    s.resampler = crate::wav::Resampler::new(timing.hz_num, timing.hz_den, timing.cpu_div);
     s.out = Output::new();
     s.out.want_audio = true;
     true
@@ -1010,7 +1165,7 @@ fn flush_recording(s: &mut Session) -> bool {
     m.header.region = to_movie_region(s.nes.region);
     m.header.power_on = to_movie_power_on(s.power_on, s.power_on_palette);
     m.header.rom_sha256 = Some(movie::sha256::sha256(&s.image));
-    m.header.rom_md5 = Some(crate::run::prg_chr_md5(&s.nes.cart.rom.prg, &s.nes.cart.rom.chr));
+    m.header.rom_md5 = crate::run::image_md5(&s.image);
     m.header.ports = [PortDevice::Gamepad, PortDevice::Gamepad];
     m.header.expansion = ExpansionDevice::None;
     m.header.microphone = s.reset.pads.wired;

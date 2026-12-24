@@ -61,11 +61,12 @@ server writes one `HELLO` frame (`msg_type = 0x80`, `flags = 0`, `seq = 0`,
   cycle (`p`) before this frame runs (ignored on frame `0`, matching
   `ratnes run`). Bits 2–7 must be `0`.
 - `SAVE` stores the machine state using `Nes::save` along with the session's
-  `frame_index`, `total_cycles`, and current recording length.
-- `LOAD` restores a previously saved slot using `Nes::restore`, restores
-  `frame_index` and `total_cycles`, and truncates any in-progress `--movie-out`
-  recording back to the saved length so the recorded `.rnm` matches the replay
-  path.
+  `frame_index` and `total_cycles`, how far the sound had come between two
+  samples, and the inputs recorded so far for `--movie-out`.
+- `LOAD` restores all of these from a slot. The recorded `.rnm` then holds the
+  inputs that led to that slot and whatever is played after it, also when the
+  slot was saved on another branch; and the same inputs after the same slot give
+  the same picture and the same sound.
 - Clean EOF on stdin flushes `--movie-out` (if set) and exits with status `0`.
 
 ## Server responses
