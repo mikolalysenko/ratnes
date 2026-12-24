@@ -72,21 +72,24 @@ TASVideos movie 3232 completes Zelda in the emulator it was made for. Whether it
 depends on how the clocks stand to each other at power-on. NTSC has six such phases there
 (`--power-on-get-first` 0 or 1, `--power-on-dot-offset` 0 to 2):
 
-- **At one of the six (1 and 0) the movie reaches the ending without any change,** 80,353 frames after
-  the first press of Start.
-- **At the default (0 and 0) it loses the game.** It is in step for 55,009 frames. In the next one the
+- **At two of the six (1 and 0, 1 and 1) the movie reaches the ending without any change,** both times
+  80,353 frames after the first press of Start.
+- **At the other four, the default (0 and 0) among them, it never gets to level 9.** The default was
+  looked at closely, on two versions of December 23, before and after `ratnes` moved the picture
+  chip's start by six dots, with the same outcome: in step for 55,009 frames, and in the next one the
   DMA of the sample channel hits two reads of the controller. The game reads the controller until two
   passes agree, so it reads again, overruns the frame, and every later input arrives one step early.
-  Mesen 2.1.1 loses the same run in the same room. One input frame inserted at that point repairs
-  it: `ratnes` then reaches the ending at this phase too.
-- **At the other four it never gets to level 9.** Where it first goes wrong there has not been looked at.
+  Mesen 2.1.1 loses the same run in the same room. One input frame inserted at that point repairs it:
+  `ratnes` then reaches the ending at this phase too. Where the other three first go wrong has not
+  been looked at.
 
 So nothing here says that the movie fails on a console: a console can power on in any phase. All of
 this was tested with RAM filled with zeros at power-on and with the Collector's Edition image, not
 with the one that the movie names.
 
-An earlier version of this page said that the movie reaches the ending at none of the six. That was
-wrong: the sweep stopped with the movie's last frame, and the ending comes seven frames later.
+Earlier versions of this page gave other counts. "None of the six" was wrong: that sweep stopped with
+the movie's last frame, and the ending comes seven frames later. "One of the six" was right for
+`ratnes` as it was then; since the change of the start, a second phase gets there.
 
 ## Looking for a faster run
 
