@@ -86,7 +86,7 @@ const SPREAD: [u64; 256] = [
     0x0000010101010101, 0x0100010101010101, 0x0001010101010101, 0x0101010101010101,
 ];
 
-const ONES: u64 = 0x0101_0101_0101_0101;
+pub const ONES: u64 = 0x0101_0101_0101_0101;
 
 /// Marks the colours that the sprites don't share with the background.
 /// https://www.nesdev.org/wiki/PPU_palettes#Memory_Map
@@ -146,7 +146,7 @@ pub fn rest(ppu: &Ppu, cart: &Cart, pages: &Pages, colours: &Colours, dots: u32,
     let end = if end < 32 { end } else { 32 };
     let mut next = [0u64; 32];
     if ppu.mask_out & 0x08 != 0 {
-        tiles(ppu, cart, pages, first, end, &mut next);
+        tiles(ppu, cart, pages, ppu.v, &mut next[first..end]);
     }
     behind(ppu, &next, colours, end, video);
 }
@@ -175,7 +175,7 @@ pub fn behind(ppu: &Ppu, next: &[u64; 32], colours: &Colours, end: usize, video:
     }
     let row = &mut video.pixels[base..base + 256];
     show(row, &line, first, end, colours);
-    border(ppu, row, from);
+    border(ppu, ppu.scanline, row, from);
 }
 
 /// The background in the groups of eight pixels from `first` to `end`.
@@ -196,42 +196,40 @@ fn scrolled(ppu: &Ppu, next: &[u64; 32], first: usize, end: usize, line: &mut [u
     }
 }
 
-/// The columns that are fetched in the groups from `first` to `end`.
-fn tiles(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, end: usize, next: &mut [u64; 32]) {
-    let to = first + 32 - (ppu.v & 0x1F) as usize;
-    let to = if to < end { to } else { end };
+/// The columns from `v` on, as many as `next` has room for, 33 at most.
+pub fn tiles(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16, next: &mut [u64]) {
+    let to = 32 - (v & 0x1F) as usize;
+    let to = if to < next.len() { to } else { next.len() };
+    let over = (v & 0x7FE0) ^ 0x400;
     if let Board::Mmc24(b) = &cart.board {
         if (pages.names[0] | pages.names[1] | pages.names[2] | pages.names[3]) & ELSEWHERE != 0 || pages.elsewhere() {
-            switching(ppu, cart, pages, b, first, end, next);
+            switching(ppu, cart, pages, b, v, next);
         } else {
             let second = if ppu.ctrl_out & 0x10 != 0 { b.latch1_fe } else { b.latch0_fe };
-            let then = switching_side(ppu, cart, pages, b, ppu.v, second, &mut next[first..to]);
-            switching_side(ppu, cart, pages, b, (ppu.v & 0x7FE0) ^ 0x400, then, &mut next[to..end]);
+            let then = switching_side(ppu, cart, pages, b, v, second, &mut next[..to]);
+            switching_side(ppu, cart, pages, b, over, then, &mut next[to..]);
         }
     } else if pages.odd || (pages.names[0] | pages.names[1] | pages.names[2] | pages.names[3]) & ELSEWHERE != 0 {
         if pages.watched {
-            one_by_one(ppu, cart, pages, first, end, next);
+            one_by_one(ppu, cart, pages, v, next);
         } else {
-            odd_side(ppu, cart, pages, ppu.v, &mut next[first..to]);
-            odd_side(ppu, cart, pages, (ppu.v & 0x7FE0) ^ 0x400, &mut next[to..end]);
+            odd_side(ppu, cart, pages, v, &mut next[..to]);
+            odd_side(ppu, cart, pages, over, &mut next[to..]);
         }
+    } else if pages.extended {
+        extended_side(ppu, cart, pages, v, &mut next[..to]);
+        extended_side(ppu, cart, pages, over, &mut next[to..]);
     } else {
-        let over = (ppu.v & 0x7FE0) ^ 0x400;
-        if pages.extended {
-            extended_side(ppu, cart, pages, ppu.v, &mut next[first..to]);
-            extended_side(ppu, cart, pages, over, &mut next[to..end]);
-        } else {
-            side(ppu, cart, pages, ppu.v, &mut next[first..to]);
-            side(ppu, cart, pages, over, &mut next[to..end]);
-        }
+        side(ppu, cart, pages, v, &mut next[..to]);
+        side(ppu, cart, pages, over, &mut next[to..]);
     }
 }
 
 /// The columns from `v` on, on any board.
-fn one_by_one(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, end: usize, next: &mut [u64; 32]) {
-    let mut v = ppu.v;
-    let mut g = first;
-    while g < end {
+fn one_by_one(ppu: &Ppu, cart: &Cart, pages: &Pages, from: u16, next: &mut [u64]) {
+    let mut v = from;
+    let mut g: usize = 0;
+    while g < next.len() {
         let c = line::column(ppu, cart, pages, v);
         next[g] = codes(line::low(&c), line::high(&c), line::colours(&c));
         v = line::right(v, 1);
@@ -287,14 +285,14 @@ fn odd_side(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16, next: &mut [u64]) {
 /// The same on a board that has two banks for each half of the patterns and
 /// goes over to the other after a tile $FD or $FE.
 /// https://www.nesdev.org/wiki/MMC2#CHR_banking
-fn switching(ppu: &Ppu, cart: &Cart, pages: &Pages, b: &Mmc24, first: usize, end: usize, next: &mut [u64; 32]) {
+fn switching(ppu: &Ppu, cart: &Cart, pages: &Pages, b: &Mmc24, from: u16, next: &mut [u64]) {
     let high = ppu.ctrl_out & 0x10 != 0;
-    let line = (ppu.v >> 12) & 7;
+    let line = (from >> 12) & 7;
     let any = high || b.is_mmc4 || line == 0;
     let mut second = if high { b.latch1_fe } else { b.latch0_fe };
-    let mut v = ppu.v;
-    let mut g = first;
-    while g < end {
+    let mut v = from;
+    let mut g: usize = 0;
+    while g < next.len() {
         let tile = line::name(ppu, cart, pages, nt_addr(v));
         let attr = line::name(ppu, cart, pages, at_addr(v));
         let at = (if high { 0x1000 } else { 0 }) | ((tile as u16) << 4) | line;
@@ -423,27 +421,32 @@ fn sprites(ppu: &Ppu, first: usize, front: &mut [u64; 34]) {
             continue;
         }
         let wait: usize = if ppu.spr.active[i] { 0 } else if ppu.spr.x[i] == 0 { 1 } else { ppu.spr.x[i] as usize };
-        let attr = ppu.spr.attr[i] as u64;
-        let any = SPREAD[(lo | hi) as usize];
-        let kind = 0x10 | ((attr & 3) << 2) | (attr & 0x20);
-        let code = SPREAD[lo as usize] | (SPREAD[hi as usize] << 1) | any.wrapping_mul(kind);
-        let mask = any.wrapping_mul(0xFF);
-        let g = first + (wait >> 3);
-        let by = (wait as u32 & 7) * 8;
-        if g < 32 {
-            // The first of the eight sprites is in front, and comes last.
-            front[g] = (front[g] & !(mask << by)) | (code << by);
-            front[g + 1] = (front[g + 1] & !((mask >> (56 - by)) >> 8)) | ((code >> (56 - by)) >> 8);
-        }
+        put_sprite(front, first, wait, lo, hi, ppu.spr.attr[i]);
     }
     if first == 0 && ppu.mask_out & 0x04 == 0 {
         front[0] = 0;
     }
 }
 
+/// A sprite's row in front of what is there, `wait` pixels on from group
+/// `first`. The first of the eight sprites is in front, and so comes last.
+#[inline(always)]
+pub fn put_sprite(front: &mut [u64; 34], first: usize, wait: usize, lo: u8, hi: u8, attr: u8) {
+    let any = SPREAD[(lo | hi) as usize];
+    let kind = 0x10 | ((attr as u64 & 3) << 2) | (attr as u64 & 0x20);
+    let code = SPREAD[lo as usize] | (SPREAD[hi as usize] << 1) | any.wrapping_mul(kind);
+    let mask = any.wrapping_mul(0xFF);
+    let g = first + (wait >> 3);
+    let by = (wait as u32 & 7) * 8;
+    if g < 32 {
+        front[g] = (front[g] & !(mask << by)) | (code << by);
+        front[g + 1] = (front[g + 1] & !((mask >> (56 - by)) >> 8)) | ((code >> (56 - by)) >> 8);
+    }
+}
+
 /// Eight pixels of the background with the sprites'.
 #[inline(always)]
-fn mixed(back: u64, front: u64) -> u64 {
+pub fn mixed(back: u64, front: u64) -> u64 {
     if front == 0 {
         return back;
     }
@@ -454,7 +457,7 @@ fn mixed(back: u64, front: u64) -> u64 {
 }
 
 /// Puts the line's groups from `first` to `end` on the screen, two at a time.
-fn show(row: &mut [u16], line: &[u64; 32], first: usize, end: usize, colours: &Colours) {
+pub fn show(row: &mut [u16], line: &[u64; 32], first: usize, end: usize, colours: &Colours) {
     let mut g = first;
     if g & 1 != 0 {
         // The group before it keeps its pixels.
@@ -495,7 +498,7 @@ fn waiting(ppu: &Ppu, from: usize, pixels: &mut [u16; 61440], base: usize) {
 }
 
 /// The black edge of the PAL picture.
-fn border(ppu: &Ppu, row: &mut [u16], from: usize) {
+pub fn border(ppu: &Ppu, line: u16, row: &mut [u16], from: usize) {
     let edged = match ppu.region {
         Region::Ntsc => false,
         _ => true,
@@ -505,7 +508,7 @@ fn border(ppu: &Ppu, row: &mut [u16], from: usize) {
     }
     let mut x: usize = if from >= 4 { from - 4 } else { 0 };
     while x < 256 {
-        if ppu.scanline == 0 || x < 2 || x >= 254 {
+        if line == 0 || x < 2 || x >= 254 {
             row[x] = 0x000F;
         }
         x += 1;

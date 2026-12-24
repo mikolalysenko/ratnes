@@ -571,7 +571,7 @@ pub fn end_of_columns(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, c: &Column)
 }
 
 /// Whether sprite 0 meets the background on this line.
-fn strike(ppu: &mut Ppu, cart: &Cart, pages: &Pages, v: u16) {
+pub fn strike(ppu: &mut Ppu, cart: &Cart, pages: &Pages, v: u16) {
     let bits = zero_bits(ppu);
     if bits == 0 {
         return;
@@ -592,8 +592,12 @@ pub fn zero_bits(ppu: &Ppu) -> u32 {
     if ppu.sprite0_hit || !ppu.spr.is_zero[0] || ppu.mask_out & 0x18 != 0x18 {
         return 0;
     }
-    let x = ppu.spr.x[0] as u32;
-    let mut bits = (ppu.spr.pat_lo[0] | ppu.spr.pat_hi[0]) as u32;
+    countable(ppu, ppu.spr.x[0] as u32, (ppu.spr.pat_lo[0] | ppu.spr.pat_hi[0]) as u32)
+}
+
+/// Those of the opaque pixels of a sprite 0 at `x` that can count.
+fn countable(ppu: &Ppu, x: u32, opaque: u32) -> u32 {
+    let mut bits = opaque;
     if x > 247 {
         // Pixel 255 never counts.
         bits &= 0xFF00 >> (255 - x);
@@ -602,6 +606,20 @@ pub fn zero_bits(ppu: &Ppu) -> u32 {
         bits &= 0xFF >> (8 - x);
     }
     bits
+}
+
+/// Whether a sprite 0 at `x` with these opaque pixels meets the background of
+/// the line whose first column is at `v`. Both are shown.
+pub fn meets(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16, x: u8, shape: u8) -> bool {
+    let bits = countable(ppu, x as u32, shape as u32);
+    if bits == 0 {
+        return false;
+    }
+    let from = x as u32 + ppu.fine_x as u32;
+    let a = column(ppu, cart, pages, right(v, (from >> 3) as u16));
+    let b = column(ppu, cart, pages, right(v, (from >> 3) as u16 + 1));
+    let back = (((((a.lo | a.hi) as u32) << 8) | (b.lo | b.hi) as u32) >> (8 - (from & 7))) & 0xFF;
+    bits & back != 0
 }
 
 /// No hit on this line.
@@ -716,7 +734,30 @@ fn end_evaluation(ppu: &mut Ppu, found: &Found) {
 /// fits raises the overflow flag and ends it.
 /// https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
 fn end_crowded(ppu: &mut Ppu, eighth: usize) {
-    let row = ppu.scanline as u8;
+    let (over, k, first) = go_on(ppu, ppu.scanline as u8, eighth);
+    let mut addr = first;
+    // From here on the address only goes round.
+    let y = ppu.oam[addr.wrapping_add(4 * (92 - k) as u8) as usize];
+    addr = addr.wrapping_add(4 * (96 - k) as u8);
+    let first = ppu.spr.secondary_oam[0];
+    let from = (ppu.scanline & 0xFF).wrapping_sub(y as u16);
+    ppu.sprite_overflow = ppu.sprite_overflow || over;
+    ppu.sprite_overflow_pending = false;
+    ppu.spr.oam2_addr = 0;
+    ppu.spr.oam2_overflow = false;
+    ppu.spr.eval_copy_step = 0;
+    ppu.spr.eval_end = true;
+    ppu.spr.eval_copies = false;
+    ppu.spr.eval_from = 0;
+    ppu.spr.oam_read_latch = first;
+    ppu.spr.fetch_row = from;
+    ppu.spr.fetch_tile = first;
+    ppu.oam_addr = addr;
+}
+
+/// Whether evaluation of line `row` raises the overflow flag after its eighth
+/// sprite, the step in which it ends, and its address then.
+pub fn go_on(ppu: &Ppu, row: u8, eighth: usize) -> (bool, usize, u8) {
     let tall = height(ppu.ctrl_out) as u8;
     // Each step takes a pair of dots; 96 of them fill the line, and the last
     // sprite is judged in step 87.
@@ -740,23 +781,7 @@ fn end_crowded(ppu: &mut Ppu, eighth: usize) {
         ended = ended || last;
         k += 1;
     }
-    // From here on the address only goes round.
-    let y = ppu.oam[addr.wrapping_add(4 * (92 - k) as u8) as usize];
-    addr = addr.wrapping_add(4 * (96 - k) as u8);
-    let first = ppu.spr.secondary_oam[0];
-    let from = (ppu.scanline & 0xFF).wrapping_sub(y as u16);
-    ppu.sprite_overflow = ppu.sprite_overflow || over;
-    ppu.sprite_overflow_pending = false;
-    ppu.spr.oam2_addr = 0;
-    ppu.spr.oam2_overflow = false;
-    ppu.spr.eval_copy_step = 0;
-    ppu.spr.eval_end = true;
-    ppu.spr.eval_copies = false;
-    ppu.spr.eval_from = 0;
-    ppu.spr.oam_read_latch = first;
-    ppu.spr.fetch_row = from;
-    ppu.spr.fetch_tile = first;
-    ppu.oam_addr = addr;
+    (over, k, addr)
 }
 
 /// Dots 2 to 256 of the line before the picture. Needs `settled` and
@@ -971,13 +996,32 @@ pub fn fetch_sprite(ppu: &mut Ppu, i: usize) -> u16 {
     ppu.spr.attr[i] = attr;
     ppu.spr.fetch_attr = attr;
     ppu.spr.x[i] = x;
+    sprite_place(ppu.ctrl_out, tile, attr, row)
+}
+
+/// Where the patterns of a sprite's line `row` are.
+/// https://www.nesdev.org/wiki/PPU_OAM#Byte_1
+#[inline(always)]
+pub fn sprite_place(ctrl: u8, tile: u8, attr: u8, row: u16) -> u16 {
     let fine = if attr & 0x80 != 0 { row ^ 0xF } else { row };
-    let at = if ppu.ctrl_out & 0x20 != 0 {
+    if ctrl & 0x20 != 0 {
         (((tile & 1) as u16) << 12) | (((tile & 0xFE) as u16) << 4) | ((fine & 8) << 1) | (fine & 7)
     } else {
-        (if ppu.ctrl_out & 0x08 != 0 { 0x1000 } else { 0 }) | ((tile as u16) << 4) | (fine & 7)
-    };
-    at
+        (if ctrl & 0x08 != 0 { 0x1000 } else { 0 }) | ((tile as u16) << 4) | (fine & 7)
+    }
+}
+
+/// `v` one row of pixels further down, as `timing::increment_y` has it.
+pub fn below(v: u16) -> u16 {
+    if v & 0x7000 != 0x7000 {
+        return v + 0x1000;
+    }
+    let v = v & 0x0FFF;
+    match v & 0x03E0 {
+        0x03A0 => (v & 0x0C1F) ^ 0x0800,
+        0x03E0 => v & 0x0C1F,
+        _ => v + 0x20,
+    }
 }
 
 /// Whether sprite `i` of the second memory is on this line, and not only a
@@ -996,7 +1040,7 @@ pub fn put_pattern(ppu: &mut Ppu, i: usize, lo: u8, hi: u8) {
     ppu.spr.pat_hi[i] = if turned { reversed(hi) } else { hi };
 }
 
-fn reversed(b: u8) -> u8 {
+pub fn reversed(b: u8) -> u8 {
     let c = (b >> 4) | (b << 4);
     let d = ((c >> 2) & 0x33) | ((c & 0x33) << 2);
     ((d >> 1) & 0x55) | ((d & 0x55) << 1)

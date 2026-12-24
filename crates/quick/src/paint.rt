@@ -1,0 +1,143 @@
+//! Many lines of the picture, straight from what the program has set up.
+//!
+//! From the second line on, a line's pixels depend on the scroll position, the
+//! tiles, the banks, the palette and sprite memory alone, and on nothing that
+//! the line before has left in the chip but which sprites it found.
+#![dialect(Rust)]
+
+use cart::Cart;
+use ppu::{Ppu, Video};
+use crate::draw;
+use crate::draw::Colours;
+use crate::line;
+use crate::pages::Pages;
+
+/// The sprites that evaluation finds on some of the lines, by their numbers.
+pub struct Found {
+    /// Eight places for each line.
+    lists: [u8; 1920],
+    counts: [u8; 240],
+}
+
+pub fn height(ppu: &Ppu) -> usize {
+    if ppu.ctrl_out & 0x20 != 0 { 16 } else { 8 }
+}
+
+/// Those of the lines from `first` to `end`.
+pub fn find(ppu: &Ppu, first: usize, end: usize) -> Found {
+    let mut found = Found { lists: [0; 1920], counts: [0; 240] };
+    let tall = height(ppu);
+    let mut n: usize = 0;
+    while n < 64 {
+        let y = ppu.oam[n * 4] as usize;
+        let mut line = if y > first { y } else { first };
+        let last = if y + tall < end { y + tall } else { end };
+        while line < last {
+            let count = found.counts[line] as usize;
+            if count < 8 {
+                found.lists[line * 8 + count] = n as u8;
+                found.counts[line] = count as u8 + 1;
+            }
+            line += 1;
+        }
+        n += 1;
+    }
+    found
+}
+
+impl Found {
+    /// The eighth sprite of a line, if there are as many.
+    pub fn eighth(&self, line: usize) -> Option<usize> {
+        if self.counts[line] < 8 { None } else { Some(self.lists[line * 8 + 7] as usize) }
+    }
+}
+
+/// Eight pixels of sprite `n`, whose line `row` is shown, and where they begin.
+fn sprite(ppu: &Ppu, cart: &Cart, pages: &Pages, n: usize, row: u16) -> (u8, u8) {
+    let attr = ppu.oam[n * 4 + 2];
+    let at = line::sprite_place(ppu.ctrl_out, ppu.oam[n * 4 + 1], attr, row);
+    let lo = line::sprite_pattern(ppu, cart, pages, at);
+    let hi = line::sprite_pattern(ppu, cart, pages, at | 8);
+    if attr & 0x40 != 0 { (line::reversed(lo), line::reversed(hi)) } else { (lo, hi) }
+}
+
+/// Paints the lines after `first` up to `last`. The line before each of them
+/// is in `found`. `ppu.v` is where line `first` starts, after the two columns
+/// that come early.
+pub fn lines(ppu: &Ppu, cart: &Cart, pages: &Pages, colours: &Colours, found: &Found, first: usize, last: usize, video: &mut Video) {
+    let mut v = ppu.v;
+    let mut at = first + 1;
+    while at <= last {
+        v = line::below(v);
+        v = (v & 0x7BE0) | (ppu.t & 0x041F);
+        let row = &mut video.pixels[at * 256..at * 256 + 256];
+        one(ppu, cart, pages, colours, found, at, v, row);
+        draw::border(ppu, at as u16, row, 0);
+        at += 1;
+    }
+}
+
+/// Line `at`, whose first column is at `v`.
+fn one(ppu: &Ppu, cart: &Cart, pages: &Pages, colours: &Colours, found: &Found, at: usize, v: u16, row: &mut [u16]) {
+    let mut line = [0u64; 32];
+    if ppu.mask_out & 0x08 != 0 {
+        let mut tiles = [0u64; 33];
+        draw::tiles(ppu, cart, pages, v, &mut tiles);
+        let fine = ppu.fine_x as u32 * 8;
+        let mut g: usize = 0;
+        while g < 32 {
+            line[g] = (tiles[g] >> fine) | ((tiles[g + 1] << (56 - fine)) << 8);
+            g += 1;
+        }
+        if ppu.mask_out & 0x02 == 0 {
+            line[0] = 0;
+        }
+    }
+    if ppu.mask_out & 0x10 != 0 && found.counts[at - 1] != 0 {
+        let mut front = [0u64; 34];
+        sprites(ppu, cart, pages, found, at - 1, &mut front);
+        let mut g: usize = 0;
+        while g < 32 {
+            line[g] = draw::mixed(line[g], front[g]);
+            g += 1;
+        }
+    }
+    draw::show(row, &line, 0, 32, colours);
+}
+
+/// The pixels of the sprites that line `from` finds.
+fn sprites(ppu: &Ppu, cart: &Cart, pages: &Pages, found: &Found, from: usize, front: &mut [u64; 34]) {
+    let mut i = found.counts[from] as usize;
+    while i > 0 {
+        i -= 1;
+        let n = found.lists[from * 8 + i] as usize;
+        let row = (from - ppu.oam[n * 4] as usize) as u16;
+        let (lo, hi) = sprite(ppu, cart, pages, n, row);
+        if lo | hi != 0 {
+            draw::put_sprite(front, 0, ppu.oam[n * 4 + 3] as usize, lo, hi, ppu.oam[n * 4 + 2]);
+        }
+    }
+    if ppu.mask_out & 0x04 == 0 {
+        front[0] = 0;
+    }
+}
+
+/// Whether sprite 0 meets the background on one of the lines after `first` up
+/// to `last`.
+pub fn strikes(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, last: usize) -> bool {
+    let y = ppu.oam[0] as usize;
+    let mut v = ppu.v;
+    let mut at = first + 1;
+    while at <= last {
+        v = line::below(v);
+        if at > y && at - 1 < y + height(ppu) {
+            v = (v & 0x7BE0) | (ppu.t & 0x041F);
+            let (lo, hi) = sprite(ppu, cart, pages, 0, (at - 1 - y) as u16);
+            if line::meets(ppu, cart, pages, v, ppu.oam[3], lo | hi) {
+                return true;
+            }
+        }
+        at += 1;
+    }
+    false
+}

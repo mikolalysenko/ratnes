@@ -1,30 +1,33 @@
-//! Jumps over lines that nobody looks at.
+//! Jumps over whole lines.
 //!
 //! What a line of the picture leaves in the chip, the next line writes over.
 //! Only the scroll position, the two sprite flags and the count of a board
-//! that watches the address line go further. So of many lines without a
-//! picture, only the last two have to be run: the first of them fetches what
-//! the second one shows.
+//! that watches the address line go further. So of many lines, only the last
+//! one has to be run, and of the one before it the part that fetches what the
+//! last one shows. Their pixels come from `paint`.
 #![dialect(Rust)]
 
 use cart::Cart;
-use ppu::{Ppu, timing};
+use ppu::{Ppu, timing, Video};
 use ppu::background::nt_addr;
 use crate::clocks;
 use crate::clocks::Clocks;
+use crate::draw::Colours;
 use crate::line;
 use crate::pages::Pages;
+use crate::paint;
+use crate::paint::Found;
 
-/// Moves from dot 0 of a visible line to dot 0 of a later one and gives the
-/// dots between, or 0 if there is nothing to jump over. Needs `settled` and
-/// rendering on.
-pub fn lines(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, t: &timing::RegionTiming, left: u32) -> u32 {
+/// Moves from dot 0 of a visible line to dot 257 of a later one and gives the
+/// dots between, or 0 if there is nothing to jump over. With `colours`, the
+/// lines after this one are painted. Needs `settled` and rendering on.
+pub fn lines(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks, t: &timing::RegionTiming, video: &mut Video, colours: Option<&Colours>, left: u32) -> u32 {
     let width = t.dots_per_line as u32;
     let row = ppu.scanline as u32;
     let to_end = t.visible_lines as u32 - row;
     let fits = left / width;
     let room = if fits < to_end { fits } else { to_end };
-    if room < 4 || pages.latched || !line::at_start(ppu) || (clocks.rises || pages.halves) && !counts_by_line(cart, pages, ppu.ctrl_out) {
+    if room < 4 || pages.latched || pages.followed || !line::at_start(ppu) || (clocks.rises || pages.halves) && !counts_by_line(cart, pages, ppu.ctrl_out) {
         return 0;
     }
     if pages.watched && !line::watched_start(ppu, cart, pages) {
@@ -34,16 +37,18 @@ pub fn lines(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks,
     if board < 4 {
         return 0;
     }
-    let mut jump = if room < board { room - 2 } else { board - 2 };
+    let jump = if room < board { room - 2 } else { board - 2 };
+    let last = row + jump;
+    let found = paint::find(ppu, row as usize, last as usize);
+    if let Some(colours) = colours {
+        paint::lines(ppu, cart, pages, colours, &found, row as usize, last as usize, video);
+    }
     if !ppu.sprite0_hit && ppu.mask_out & 0x18 == 0x18 {
-        let without = without_zero(ppu, row);
-        jump = if without < jump { without } else { jump };
+        line::strike(ppu, cart, pages, ppu.v);
+        ppu.sprite0_hit = ppu.sprite0_hit || paint::strikes(ppu, cart, pages, row as usize, last as usize);
     }
-    if jump >= 2 && !ppu.sprite_overflow {
-        jump = few_sprites(ppu, row, jump);
-    }
-    if jump < 2 {
-        return 0;
+    if !ppu.sprite_overflow {
+        ppu.sprite_overflow = overflows(ppu, &found, row as usize, last as usize);
     }
     if pages.halves {
         change_halves(cart, ppu.ctrl_out, jump);
@@ -61,56 +66,33 @@ pub fn lines(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks,
         n += 1;
     }
     timing::copy_horizontal(ppu);
-    ppu.v = line::right(ppu.v, 2);
-    ppu.scanline = (row + jump) as u16;
+    let v = line::right(ppu.v, 2);
+    ppu.scanline = last as u16;
     if pages.watched {
         clocks.pass(jump * width - 1);
-        cart::watch::lines(cart, jump, nt_addr(ppu.v));
+        cart::watch::lines(cart, jump, nt_addr(v));
+        clocks.pass(jump * width + 256);
+        cart::watch::picture(cart, nt_addr(line::right(v, 31)));
     }
-    jump * width
+    ppu.v = v;
+    let next = line::evaluate(ppu);
+    line::leave_line(ppu, v, &next);
+    jump * width + 257
 }
 
-fn height(ppu: &Ppu) -> u32 {
-    if ppu.ctrl_out & 0x20 != 0 { 16 } else { 8 }
-}
-
-/// How many lines on from `row` the first one is that finds sprite 0, or 0
-/// if this one or the next shows it.
-fn without_zero(ppu: &Ppu, row: u32) -> u32 {
-    let y = ppu.oam[0] as u32;
-    if ppu.spr.is_zero[0] {
-        0
-    } else if y > row {
-        y - row
-    } else if y + height(ppu) > row {
-        0
-    } else {
-        1000
-    }
-}
-
-/// How many of the `most` lines from `row` on come before the first one that
-/// finds eight sprites, which may raise the overflow flag.
-fn few_sprites(ppu: &Ppu, row: u32, most: u32) -> u32 {
-    let mut change = [0i8; 288];
-    let tall = height(ppu) as usize;
-    let mut n: usize = 0;
-    while n < 64 {
-        let y = ppu.oam[n * 4] as usize;
-        change[y] += 1;
-        change[y + tall] -= 1;
-        n += 1;
-    }
-    let mut count: i32 = 0;
-    let mut line: usize = 0;
-    while line < (row + most) as usize {
-        count += change[line] as i32;
-        if line >= row as usize && count >= 8 {
-            return line as u32 - row;
+/// Whether evaluation raises the overflow flag on one of the lines from
+/// `first` to `end`.
+fn overflows(ppu: &Ppu, found: &Found, first: usize, end: usize) -> bool {
+    let mut line = first;
+    while line < end {
+        if let Some(eighth) = found.eighth(line) {
+            if line::go_on(ppu, line as u8, eighth).0 {
+                return true;
+            }
         }
         line += 1;
     }
-    most
+    false
 }
 
 /// Whether what the board counts in a line is told by the tables in use and,
