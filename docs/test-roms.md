@@ -292,9 +292,10 @@ nor a post of the author was found; the script leaves them out.
 
 `INC2007Alignment` passes in all four positions of the clocks, with the values of its author's console in
 each: `INC $2007` with rendering off writes three times, and `INC $2007,X` does something else in each
-position. The rules behind it were read off the 2C02's netlist
-([semantics-ppu.md](semantics-ppu.md#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks)),
-so the console and the netlist agree here.
+position. The pulses behind it were read off the 2C02's netlist
+([semantics-ppu.md](semantics-ppu.md#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks)).
+The netlist has no delays and leaves two races open, and there the program's table decides. Without the
+program, `tests/test_clock_edges.py` checks the same table.
 
 All 95 that are judged pass. Three of them needed something that no other test had asked for:
 

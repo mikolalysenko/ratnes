@@ -311,8 +311,8 @@ what `crates/ppu` proves for the PPU-dependent obligations and what remains in
     `suppress_nmi = true` (because CPU reads happen before `tick` for the current `ppu.dot`).
 12. **Two accesses to `$2007` in neighbouring cycles outside rendering**
     follow the same rule as while the PPU renders (`registers::begin_access`, `finish_access`): what
-    the second one returns or stores, and whether it counts, follows from the position of the
-    clocks (rule 4 of
+    the second one returns, and whether it counts, follows from the position of the
+    clocks. A second write also makes the first one store two bytes (rule 4 of
     [the chip's own dots](#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks);
     [PPUDATA](https://www.nesdev.org/wiki/PPU_registers#PPUDATA)).
 13. **The way of a pixel to the screen** (`crates/ppu/src/pixel.rt`, `crates/ppu/specs/Pixel.antt`):
@@ -1377,8 +1377,18 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    position 1 the CPU gets the address, and in position 2, where the dot began earlier, the byte with
    bit 0 still the address's, as `double_2007_read.nes` and NES-INC2007Alignment have it. In position 0 it
    ends too late for the CPU. A write comes when a read does, 5 master clocks into the cycle and not 7, so
-   that the end of the one before falls into the right dot (`access_at`). The rule is one for the
-   whole frame, so a pair of which rendering goes on or off in between needs no other.
+   that the end of the one before falls into the right dot (`access_at`).
+   With rendering off and `v` in the palette's range the CPU gets the colour, and not the pins.
+
+   Two writes with rendering off, as `INC $2007` makes them, store three bytes (`write_data`). /WR goes low
+   for the first while ALE is still high, so the memory takes the low half of the address, which is on
+   the data pins. The second byte then takes its place, the octal latch catches it as ALE falls, and it is
+   stored at the address with that low half. Then comes the second write itself, at the next address.
+   Two things here are the console's and not the netlist's, which has no delays: what the
+   latch catches, and that the early pulse also comes in position 3, where M2 rises just as the PPU
+   decides about it. There the second write itself is lost. For the palette /WR stays high, and it takes the
+   second byte in both places. With rendering on no record of a console shows which way
+   position 3 goes, so there it is as in the netlist (UNPINNED).
 5. **`$2004`, read.** It returns what OAM showed in the last dot that ended before the fall
    (`read_oam_data`). On the pre-render line that is `$FF` in dots 1 to 64, with nothing written,
    and then a byte of secondary OAM. The latch behind the PPU's data pins goes on following OAM until the
@@ -1461,8 +1471,8 @@ the vertical blank. The table counts the bytes in which ratnes differs from the 
 programs that differ are counted here, not hidden there. It also runs 72 programs with one
 instruction each that accesses `$2007` in neighbouring cycles (`LDA $20FF,X`, `INC $2007` and
 `INC $20FF,X`), begun at 24 cycles in a row, and so in every dot of a tile, three with a write to `$2000`
-at the end of the pre-render line's copy of `v`, and eight that read `$2002` right after `$2004`. The two agree
-on all of them.
+at the end of the pre-render line's copy of `v`, eight that read `$2002` right after `$2004`, and five that access
+`$2007` in neighbouring cycles with rendering off. The two agree on all of them.
 
 ### Known differences
 
