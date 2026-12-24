@@ -10,6 +10,11 @@ the file byte-for-byte before the next run (`git diff --stat` checked to show on
 Synthetic unit tests and recorded probes in `tests/test_*.py` do **not** count as pinning a
 hardware behaviour; they are listed separately below each hardware result.
 
+Two entries below are about code that is gone since save format 20: `PPUDATA_READ_COOLDOWN_DOTS` and
+`ppuaddr_nonrender_delay`. An access to `$2006` or `$2007` outside rendering now ends when it does on
+the simulated chips, in each position of the clocks, as one in the picture did before
+([semantics-ppu.md](semantics-ppu.md)). `tests/test_clock_edges.py` holds the rows that pin it.
+
 ## Summary of tested constants
 
 | Group | File / location | Constant / behaviour | Value | Hardware source cited | One lower | One higher | Verdict |
@@ -79,7 +84,7 @@ and this is what pins it:
 
 | What | Pinned by |
 | --- | --- |
-| `$2001`, `$2006`, `$2007` while rendering, in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 185 programs, 72 of them with `$2007` twice or more in neighbouring cycles |
+| `$2001`, `$2006`, `$2007` in all four positions | the 2C02's netlist: `tests/test_clock_edges.py`, 196 programs, 72 of them with `$2007` twice or more in neighbouring cycles |
 | the same in position 0 | AccuracyCoin (147 of 147), which held the constants to `2..=3`, `>= 3` and `5..=6` |
 | the colour after `$2006` and `$2007` with rendering off and `v` in the palettes | the 2C02's netlist: `tests/test_palette_hack.py`, nine programs in all four positions |
 | `$2007` twice in neighbouring cycles, outside rendering | recorded on consoles, for each position: `double_2007_read.nes`, `dma_2007_read.nes`, `dma_2007_write.nes`, `read_write_2007.nes` |
