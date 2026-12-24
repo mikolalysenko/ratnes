@@ -1,17 +1,30 @@
 //! The operations of [`crate::block`], on registers kept as words.
 //! Each does what its namesake in `ops.rt` does, without branches on data.
+//! Only the official ones (`decode::OFFICIAL_MODE`), and SAX, which the
+//! specification of the stores has among them.
 #![dialect(Rust)]
 
 use crate::block::Regs;
 use crate::decode;
 
 #[inline(always)]
-fn set_nz(p: u32, v: u32) -> u32 {
+fn set_nz(p: u32, v: u32) -> u32
+    requires { (p < 256) × (v < 256) }
+    ensures { result ≡ specs.ops.set_nz_p p v }
+{
     (p & 0x7D) | (v & 0x80) | (((v.wrapping_sub(1) >> 8) & 1) << 1)
 }
 
 #[inline(always)]
-fn add(r: &mut Regs, v: u32) {
+fn add(r: &mut Regs, v: u32)
+    requires { (r.old.a < 256) × (r.old.p < 256) × (v < 256) }
+    ensures {
+        r.new ≡ record r.old {
+            a = specs.ops.adc_value r.old.a v (specs.ops.flag_c r.old.p);
+            p = specs.ops.adc_p r.old.p r.old.a v (specs.ops.flag_c r.old.p)
+        }
+    }
+{
     let sum = r.a.wrapping_add(v).wrapping_add(r.p & 1);
     let res = sum & 0xFF;
     let over = (!(r.a ^ v) & (r.a ^ res) & 0x80) >> 1;
@@ -20,13 +33,20 @@ fn add(r: &mut Regs, v: u32) {
 }
 
 #[inline(always)]
-fn compare(r: &mut Regs, reg: u32, v: u32) {
+fn compare(r: &mut Regs, reg: u32, v: u32)
+    requires { (r.old.p < 256) × (reg < 256) × (v < 256) }
+    ensures { r.new ≡ record r.old { p = specs.ops.cmp_p r.old.p reg v } }
+{
     let diff = reg.wrapping_sub(v);
     r.p = set_nz((r.p & 0xFE) | (((diff >> 8) & 1) ^ 1), diff & 0xFF);
 }
 
+/// The operation of an instruction that reads, on the byte read.
 #[inline(always)]
-pub fn load(r: &mut Regs, op: u8, v: u32, ane: u8, lxa: u8) {
+pub fn load(r: &mut Regs, op: u8, v: u32)
+    requires { specs.block_stage.Fine r.old × (v < 256) }
+    ensures { r.new ≡ specs.block_stage.loaded op r.old v }
+{
     match op {
         decode::OP_LDA => { r.a = v; r.p = set_nz(r.p, v); }
         decode::OP_LDX => { r.x = v; r.p = set_nz(r.p, v); }
@@ -43,56 +63,16 @@ pub fn load(r: &mut Regs, op: u8, v: u32, ane: u8, lxa: u8) {
             let zero = (((r.a & v).wrapping_sub(1) >> 8) & 1) << 1;
             r.p = (r.p & 0x3D) | (v & 0xC0) | zero;
         }
-        decode::OP_NOP => {}
-        _ => load_rare(r, op, v, ane, lxa),
-    }
-}
-
-fn load_rare(r: &mut Regs, op: u8, v: u32, ane: u8, lxa: u8) {
-    match op {
-        decode::OP_LAX => { r.a = v; r.x = v; r.p = set_nz(r.p, v); }
-        decode::OP_LAS => {
-            let w = v & r.s;
-            r.a = w;
-            r.x = w;
-            r.s = w;
-            r.p = set_nz(r.p, w);
-        }
-        decode::OP_ANC => {
-            r.a &= v;
-            r.p = set_nz((r.p & 0xFE) | (r.a >> 7), r.a);
-        }
-        decode::OP_ALR => {
-            let w = r.a & v;
-            r.a = w >> 1;
-            r.p = set_nz((r.p & 0xFE) | (w & 1), r.a);
-        }
-        decode::OP_ARR => {
-            let w = ((r.a & v) >> 1) | ((r.p & 1) << 7);
-            r.a = w;
-            let over = ((w >> 6) ^ (w >> 5)) & 1;
-            r.p = set_nz((r.p & 0xBE) | ((w >> 6) & 1) | (over << 6), w);
-        }
-        decode::OP_ANE => {
-            r.a = (r.a | ane as u32) & r.x & v;
-            r.p = set_nz(r.p, r.a);
-        }
-        decode::OP_LXA => {
-            r.a = (r.a | lxa as u32) & v;
-            r.x = r.a;
-            r.p = set_nz(r.p, r.a);
-        }
-        decode::OP_SBX => {
-            let t = r.a & r.x;
-            compare(r, t, v);
-            r.x = t.wrapping_sub(v) & 0xFF;
-        }
         _ => {}
     }
 }
 
+/// The byte that a store puts into memory.
 #[inline(always)]
-pub fn stored(r: &Regs, op: u8) -> u32 {
+pub fn stored(r: &Regs, op: u8) -> u32
+    requires { specs.block_stage.Fine r.now }
+    ensures { (result ≡ specs.block_stage.stored op r.now) × (result < 256) }
+{
     match op {
         decode::OP_STA => r.a,
         decode::OP_STX => r.x,
@@ -103,12 +83,29 @@ pub fn stored(r: &Regs, op: u8) -> u32 {
 }
 
 #[inline(always)]
-fn shift(r: &mut Regs, v: u32, carry: u32) -> u32 {
+fn shift(r: &mut Regs, v: u32, carry: u32) -> u32
+    requires { (r.old.p < 256) × (v < 256) × (carry < 2) }
+    ensures {
+        (r.new ≡ record r.old {
+            p = specs.ops.set_nz_p (specs.ops.with_flag r.old.p 1 (eqb carry 1)) v
+        })
+        × (result ≡ v)
+    }
+{
     r.p = set_nz((r.p & 0xFE) | carry, v);
     v
 }
 
-pub fn modify(r: &mut Regs, op: u8, v: u32) -> u32 {
+/// The operation of an instruction that changes a byte of memory: gives the
+/// new byte.
+pub fn modify(r: &mut Regs, op: u8, v: u32) -> u32
+    requires { (r.old.p < 256) × (v < 256) }
+    ensures {
+        (r.new ≡ (specs.block_stage.modified op r.old v).0)
+        × (result ≡ (specs.block_stage.modified op r.old v).1)
+        × (result < 256)
+    }
+{
     match op {
         decode::OP_INC => { let w = v.wrapping_add(1) & 0xFF; r.p = set_nz(r.p, w); w }
         decode::OP_DEC => { let w = v.wrapping_sub(1) & 0xFF; r.p = set_nz(r.p, w); w }
@@ -116,54 +113,16 @@ pub fn modify(r: &mut Regs, op: u8, v: u32) -> u32 {
         decode::OP_LSR => shift(r, v >> 1, v & 1),
         decode::OP_ROL => { let w = ((v << 1) & 0xFF) | (r.p & 1); shift(r, w, v >> 7) }
         decode::OP_ROR => { let w = (v >> 1) | ((r.p & 1) << 7); shift(r, w, v & 1) }
-        _ => modify_rare(r, op, v),
-    }
-}
-
-fn modify_rare(r: &mut Regs, op: u8, v: u32) -> u32 {
-    match op {
-        decode::OP_SLO => {
-            let w = shift(r, (v << 1) & 0xFF, v >> 7);
-            r.a |= w;
-            r.p = set_nz(r.p, r.a);
-            w
-        }
-        decode::OP_RLA => {
-            let w = ((v << 1) & 0xFF) | (r.p & 1);
-            shift(r, w, v >> 7);
-            r.a &= w;
-            r.p = set_nz(r.p, r.a);
-            w
-        }
-        decode::OP_SRE => {
-            let w = shift(r, v >> 1, v & 1);
-            r.a ^= w;
-            r.p = set_nz(r.p, r.a);
-            w
-        }
-        decode::OP_RRA => {
-            let w = (v >> 1) | ((r.p & 1) << 7);
-            shift(r, w, v & 1);
-            add(r, w);
-            w
-        }
-        decode::OP_DCP => {
-            let w = v.wrapping_sub(1) & 0xFF;
-            let a = r.a;
-            compare(r, a, w);
-            w
-        }
-        decode::OP_ISC => {
-            let w = v.wrapping_add(1) & 0xFF;
-            add(r, w ^ 0xFF);
-            w
-        }
         _ => v,
     }
 }
 
+/// The operation of an instruction without an operand.
 #[inline(always)]
-pub fn implied(r: &mut Regs, op: u8) {
+pub fn implied(r: &mut Regs, op: u8)
+    requires { specs.block_stage.Fine r.old }
+    ensures { r.new ≡ specs.block_stage.implied op r.old }
+{
     match op {
         decode::OP_INX => { r.x = r.x.wrapping_add(1) & 0xFF; r.p = set_nz(r.p, r.x); }
         decode::OP_INY => { r.y = r.y.wrapping_add(1) & 0xFF; r.p = set_nz(r.p, r.y); }
@@ -193,7 +152,10 @@ pub fn implied(r: &mut Regs, op: u8) {
 /// Whether a branch is taken. The operations go in pairs, clear then set,
 /// for N, V, C and, the other way around, for Z.
 #[inline(always)]
-pub fn branches(p: u32, op: u8) -> bool {
+pub fn branches(p: u32, op: u8) -> bool
+    requires { (p < 256) × (62 ≤ op) × (op ≤ 69) }
+    ensures { result ≡ specs.ops.branch_cond op p }
+{
     match op {
         decode::OP_BPL => p & 0x80 == 0,
         decode::OP_BMI => p & 0x80 != 0,

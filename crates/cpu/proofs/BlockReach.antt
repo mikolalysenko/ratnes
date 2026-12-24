@@ -1,0 +1,408 @@
+-- From where an instruction's address is known to its end, in the terms of the
+-- contracts in `block.rt`: `Reached`, `Indexed` and the pointers of
+-- `specs/BlockStage.antt`, each from what the code has done.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use leb
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use block-Regs as Regs
+from Rattle.cpu.specs.Block use Env, put_ram, put_wram, status, takes
+from Rattle.cpu.specs.BlockStage use
+    Carries, Ends, Indexed, Indexes, Loads, Modifies, PointedX, PointedY, PointsX, Reached, Reads,
+    Seat, Stores, arrives, carried, core_on, loaded, mid, modified, stage, stage_on, steady, stored
+from Rattle.cpu.specs.CycleStep use core_clock_official, core_pins
+from Rattle.cpu.specs.Cycles use Read
+from Rattle.cpu.specs.Instructions use u16_of
+from Rattle.cpu.crate.proofs.BlockKept use modified_steady
+from Rattle.cpu.crate.proofs.BlockModes use ends_at, past, read_then
+from Rattle.cpu.crate.proofs.BlockRun use
+    arrives_here, arrives_trans, in_middle, load_end, modify_end, on_read, poll_end, store_end
+
+-- What holds of an end holds of it under other names.
+pub ends_as : (P : Regs → List ℕ → List ℕ → ℕ → Type 0)
+    (r r1 : Regs) (m m1 w w1 : List ℕ) (e e1 : ℕ)
+    → r ≡ r1 → m ≡ m1 → w ≡ w1 → e ≡ e1 → P r1 m1 w1 e1 → P r m w e
+ends_as P r r1 m m1 w w1 e e1 hr hm hw he h =
+    subst (λ x. P x m w e) (sym hr)
+      (subst (λ x. P r1 x w e) (sym hm)
+        (subst (λ x. P r1 m1 x e) (sym hw)
+          (subst (λ x. P r1 m1 w1 x) (sym he) h)))
+
+-- ---------------------------------------------------------------------------
+-- The kinds
+-- ---------------------------------------------------------------------------
+
+read_kind : (kind : ℕ) (q : Seat) (r : Regs) (step a : ℕ)
+    → kind ≡ 0 → Ends kind q r step a → Loads q r step a
+read_kind kind q r step a e h = subst (λ k. Ends k q r step a) e h
+
+store_kind : (kind : ℕ) (q : Seat) (r : Regs) (step a : ℕ)
+    → kind ≡ 1 → Ends kind q r step a → Stores q r step a
+store_kind kind q r step a e h = subst (λ k. Ends k q r step a) e h
+
+modify_kind : (kind : ℕ) (q : Seat) (r : Regs) (step a : ℕ)
+    → (kind ≡ 0 → ⊥) → (kind ≡ 1 → ⊥) → Ends kind q r step a → Modifies q r step a
+modify_kind zero _ _ _ _ h0 _ _ = absurd (h0 refl)
+modify_kind (suc zero) _ _ _ _ _ h1 _ = absurd (h1 refl)
+modify_kind (suc (suc _)) _ _ _ _ _ _ h = h
+
+-- ---------------------------------------------------------------------------
+-- The address is known
+-- ---------------------------------------------------------------------------
+
+-- When it began, and what it read last, don't matter to how an instruction goes on.
+ends_later : (kind : ℕ) (q : Seat) (r : Regs) (step a t last polled : ℕ)
+    → Ends kind q r step a
+    → Ends kind q (record r { t = t; last = last; polled = polled }) step a
+unfolding stored
+ends_later zero _ _ _ _ _ _ _ h = h
+ends_later (suc zero) _ _ _ _ _ _ _ h = h
+ends_later (suc (suc _)) _ _ _ _ _ _ _ h = h
+
+indexes_later : (kind : ℕ) (q : Seat) (r : Regs) (step t last polled : ℕ)
+    → Indexes kind q r step
+    → Indexes kind q (record r { t = t; last = last; polled = polled }) step
+unfolding stored
+indexes_later zero _ _ _ _ _ _ h = h
+indexes_later (suc zero) _ _ _ _ _ _ h = h
+indexes_later (suc (suc _)) _ _ _ _ _ _ h = h
+
+pub held_here : (env : Env) (kind op addr step : ℕ) (r r2 : Regs) (ram wram : List ℕ)
+    → 1 ≤ step
+    → r2 ≡ r
+    → Reached env kind op addr step r ram wram r2 ram wram step
+unfolding Reached
+held_here env kind op addr step r r2 ram wram hs e q0 _ _ =
+    let q : Seat = record q0 { op = op } in
+    let s = stage_on q r ram wram step in
+    subst (λ x. arrives env r.t s x.t (stage q x ram wram step)) (sym e)
+      (subst (λ z. arrives env r.t s r.t z) (in_middle q r ram wram step hs) (arrives_here env r.t s))
+
+pub load_at : (env : Env) (kind op addr bytes step last v : ℕ) (r r1 r2 : Regs) (ram wram : List ℕ)
+    → kind ≡ 0
+    → Reads env ram wram addr v
+    → r1 ≡ loaded op r v
+    → r2 ≡ mid r1 bytes (step + 1) addr
+    → Reached env kind op addr step (mid r bytes step last) ram wram r2 ram wram 0
+unfolding Reached loaded
+load_at env kind op addr bytes step last v r r1 r2 ram wram hk hd h1 h2 q0 hs he =
+    let q : Seat = record q0 { op = op } in
+    let ra = mid r bytes step last in
+    let rb = loaded op ra v in
+    let et : r.t + (step + 1) ≡ r.t + step + 1 = omega in
+    ends_at env ra.t (ra.t + 1) addr (stage_on q ra ram wram step) q ra rb r2 ram wram
+        (load_end env q ra ram wram step addr v (read_kind kind q ra step addr hk he) hd hs)
+        (h2 ∙ ap (λ x. mid x bytes (step + 1) addr) h1
+         ∙ ap (λ t. record rb { t = t; last = addr }) et)
+
+pub poll_at : (env : Env) (kind op addr bytes step last : ℕ) (r r1 r2 : Regs) (ram wram : List ℕ)
+    → kind ≡ 0
+    → status env (r.t + step) addr ≡ true
+    → env.map.status < 256
+    → r1 ≡ record (loaded op r env.map.status) { polled = r.t + step + 1 }
+    → r2 ≡ mid r1 bytes (step + 1) addr
+    → Reached env kind op addr step (mid r bytes step last) ram wram r2 ram wram 0
+unfolding Reached loaded
+poll_at env kind op addr bytes step last r r1 r2 ram wram hk hst hd h1 h2 q0 hs he =
+    let q : Seat = record q0 { op = op } in
+    let ra = mid r bytes step last in
+    let s = stage_on q ra ram wram step in
+    let rb : Regs = record (loaded op ra env.map.status) {
+      t = r.t + step + 1; last = addr; polled = r.t + step + 1;
+    } in
+    let et : r.t + (step + 1) ≡ r.t + step + 1 = omega in
+    let e : r2 ≡ rb =
+      h2 ∙ ap (λ x. mid x bytes (step + 1) addr) h1 ∙ ap (λ t. record rb { t = t }) et in
+    subst (λ x. arrives env ra.t s x.t (stage q x ram wram 0)) (sym e)
+        (poll_end env q ra ram wram step addr (read_kind kind q ra step addr hk he) hst hd hs)
+
+pub store_at : (env : Env) (kind op addr bytes step last v w : ℕ) (r r1 r2 : Regs)
+    (ram wram ram2 wram2 : List ℕ)
+    → kind ≡ 1
+    → takes env.map wram addr ≡ true
+    → v ≡ stored op r
+    → v < 256
+    → r1 ≡ record r { changed = r1.changed }
+    → w ≡ addr + 65536
+    → r2 ≡ mid r1 bytes (step + 1) w
+    → ram2 ≡ put_ram ram addr v
+    → wram2 ≡ put_wram env.map wram addr v
+    → Reached env kind op addr step (mid r bytes step last) ram wram r2 ram2 wram2 0
+unfolding Reached stored
+store_at env kind op addr bytes step last v w r r1 r2 ram wram ram2 wram2
+    hk ht hv hlt h1 hw h2 hm hn q0 hs he =
+    let q : Seat = record q0 { op = op } in
+    let ra = mid r bytes step last in
+    let s = stage_on q ra ram wram step in
+    let x = stored op ra in
+    let rb : Regs = record ra { changed = r1.changed } in
+    let et : r.t + (step + 1) ≡ r.t + step + 1 = omega in
+    ends_as (λ z m n e. arrives env ra.t s z.t (stage q z m n e))
+        r2 r2 ram2 (put_ram ram addr x) wram2 (put_wram env.map wram addr x) 0 0
+        refl (hm ∙ ap (put_ram ram addr) hv) (hn ∙ ap (put_wram env.map wram addr) hv) refl
+        (ends_at env ra.t (ra.t + 1) (addr + 65536) s q ra rb r2
+          (put_ram ram addr x) (put_wram env.map wram addr x)
+          (store_end env q ra ram wram step addr (store_kind kind q ra step addr hk he) ht
+            (subst (λ n. n < 256) hv hlt) hs)
+          (h2 ∙ ap (λ z. mid z bytes (step + 1) w) h1
+           ∙ ap (mid (record r { changed = r1.changed }) bytes (step + 1)) hw
+           ∙ ap (λ t. record rb { t = t; last = addr + 65536 }) et))
+
+pub modify_at : (env : Env) (kind op addr bytes step last d v w : ℕ) (c : Bool) (r r1 r2 : Regs)
+    (ram wram ram2 wram2 : List ℕ)
+    → (kind ≡ 0 → ⊥)
+    → (kind ≡ 1 → ⊥)
+    → Reads env ram wram addr d
+    → takes env.map wram addr ≡ true
+    → r1 ≡ (modified op r d).0
+    → v ≡ (modified op r d).1
+    → v < 256
+    → w ≡ addr + 65536
+    → r2 ≡ mid (record r1 { changed = c; «data» = v }) bytes (step + 3) w
+    → ram2 ≡ put_ram ram addr v
+    → wram2 ≡ put_wram env.map wram addr v
+    → Reached env kind op addr step (mid r bytes step last) ram wram r2 ram2 wram2 0
+unfolding Reached modified
+modify_at env kind op addr bytes step last d v w c r r1 r2 ram wram ram2 wram2
+    hk0 hk1 hd ht h1 hv hlt hw h2 hm hn q0 hs he =
+    let q : Seat = record q0 { op = op } in
+    let ra = mid r bytes step last in
+    let s = stage_on q ra ram wram step in
+    let o = modified op ra d in
+    let x = o.1 in
+    let rb : Regs = record ra { p = o.0.p; «data» = x; changed = c } in
+    let et : r.t + (step + 3) ≡ r.t + step + 1 + 1 + 1 = omega in
+    ends_as (λ z m n e. arrives env ra.t s z.t (stage q z m n e))
+        r2 r2 ram2 (put_ram ram addr x) wram2 (put_wram env.map wram addr x) 0 0
+        refl (hm ∙ ap (put_ram ram addr) hv) (hn ∙ ap (put_wram env.map wram addr) hv) refl
+        (ends_at env ra.t (ra.t + 1 + 1 + 1) (addr + 65536) s q ra rb r2
+          (put_ram ram addr x) (put_wram env.map wram addr x)
+          (modify_end env q ra ram wram step addr d (modify_kind kind q ra step addr hk0 hk1 he)
+            hd ht (subst (λ n. n < 256) hv hlt) hs (modified_steady env q ra d hs))
+          (h2 ∙ ap (λ z. mid (record z { changed = c; «data» = v }) bytes (step + 3) w) h1
+           ∙ ap (λ n. mid (record (modified op r d).0 { changed = c; «data» = n }) bytes (step + 3) w) hv
+           ∙ ap (mid (record (modified op r d).0 { changed = c; «data» = x }) bytes (step + 3)) hw
+           ∙ ap (λ t. record rb { t = t; last = addr + 65536 }) et))
+
+-- ---------------------------------------------------------------------------
+-- An index is added
+-- ---------------------------------------------------------------------------
+
+pub held_indexed : (env : Env) (kind op step : ℕ) (r r2 : Regs) (ram wram : List ℕ)
+    → 1 ≤ step
+    → r2 ≡ r
+    → Indexed env kind op step r ram wram r2 ram wram step
+unfolding Indexed
+held_indexed env kind op step r r2 ram wram hs e q0 _ _ =
+    let q : Seat = record q0 { op = op } in
+    let s = stage_on q r ram wram step in
+    subst (λ x. arrives env r.t s x.t (stage q x ram wram step)) (sym e)
+      (subst (λ z. arrives env r.t s r.t z) (in_middle q r ram wram step hs) (arrives_here env r.t s))
+
+-- A load whose address needs no carry.
+pub near_load : (env : Env) (kind op at step end : ℕ) (r0 rb r1 : Regs)
+    (ram wram ram1 wram1 : List ℕ)
+    → kind ≡ 0
+    → r0.crossed ≡ false
+    → at ≡ u16_of r0.addr_lo r0.addr_hi
+    → rb ≡ r0
+    → Reached env kind op at step rb ram wram r1 ram1 wram1 end
+    → Indexed env kind op step r0 ram wram r1 ram1 wram1 end
+unfolding Reached Indexed
+near_load env kind op at step end r0 rb r1 ram wram ram1 wram1 hk hc ha hb h q0 hs hx =
+    let q : Seat = record q0 { op = op } in
+    let a = u16_of r0.addr_lo r0.addr_hi in
+    let all : Indexes 0 q r0 step = subst (λ k. Indexes k q r0 step) hk hx in
+    let one : Loads q r0 step a =
+      subst (λ b. Loads q (record r0 { crossed = b }) step a) (sym hc) all.0 in
+    let two : Ends kind q r0 step at =
+      subst (λ k. Ends k q r0 step at) (sym hk) (subst (Loads q r0 step) (sym ha) one) in
+    let h1 : Reached env kind op at step r0 ram wram r1 ram1 wram1 end =
+      subst (λ x. Reached env kind op at step x ram wram r1 ram1 wram1 end) hb h in
+    h1 q0 hs two
+
+-- The registers after the read that comes before the carry.
+abbrev carry_over : Regs → Regs → ℕ → Regs
+carry_over r0 rc early = record rc { t = r0.t + 1; last = early; polled = r0.polled }
+
+carry_then : (env : Env) (kind op at step early v end : ℕ) (r0 rc rb r1 : Regs)
+    (ram wram ram1 wram1 : List ℕ) (q0 : Seat)
+    → (let q = record q0 { op = op } in
+       early ≡ u16_of r0.addr_lo r0.addr_hi
+       → Reads env ram wram early v
+       → rb ≡ carry_over r0 rc early
+       → rc.p ≡ r0.p
+       → Carries q r0 step rc
+       → Ends kind q rc (step + 1) at
+       → Reached env kind op at (step + 1) rb ram wram r1 ram1 wram1 end
+       → steady env q r0.p ≡ true
+       → arrives env r0.t (stage_on q r0 ram wram step) r1.t (stage q r1 ram1 wram1 end))
+unfolding Reached
+carry_then env kind op at step early v end r0 rc rb r1 ram wram ram1 wram1 q0
+    he hd hb hp hc hx h hs =
+    let q : Seat = record q0 { op = op } in
+    let r2 = carry_over r0 rc early in
+    let h1 : Reached env kind op at (step + 1) r2 ram wram r1 ram1 wram1 end =
+      subst (λ x. Reached env kind op at (step + 1) x ram wram r1 ram1 wram1 end) hb h in
+    arrives_trans env r0.t (r0.t + 1) r1.t _ (stage_on q r2 ram wram (step + 1)) _
+        (on_read env q r0 ram wram step early v (core_on q rc (step + 1))
+          (hc.0 ∙ ap Read (sym he)) hd hs (hc.1 v))
+        (h1 q0 (ap (steady env q) hp ∙ hs)
+          (ends_later kind q rc (step + 1) at (r0.t + 1) early r0.polled hx))
+
+pub carry_load : (env : Env) (kind op at step early v end : ℕ) (r0 rb r1 : Regs)
+    (ram wram ram1 wram1 : List ℕ)
+    → kind ≡ 0
+    → r0.crossed ≡ true
+    → early ≡ u16_of r0.addr_lo r0.addr_hi
+    → at ≡ u16_of r0.addr_lo (carried r0 true)
+    → Reads env ram wram early v
+    → rb ≡ record r0 { addr_hi = carried r0 true; t = r0.t + 1; last = early }
+    → Reached env kind op at (step + 1) rb ram wram r1 ram1 wram1 end
+    → Indexed env kind op step r0 ram wram r1 ram1 wram1 end
+unfolding Indexed
+carry_load env kind op at step early v end r0 rb r1 ram wram ram1 wram1
+    hk hc he ha hd hb h q0 hs hx =
+    let q : Seat = record q0 { op = op } in
+    let rc : Regs = record r0 { addr_hi = carried r0 true } in
+    let a = u16_of rc.addr_lo rc.addr_hi in
+    let all : Indexes 0 q r0 step = subst (λ k. Indexes k q r0 step) hk hx in
+    let one : Carries q r0 step rc =
+      subst (λ b. Carries q (record r0 { crossed = b }) step (record rc { crossed = b }))
+          (sym hc) all.1.0 in
+    let two : Loads q rc (step + 1) a =
+      subst (λ b. Loads q (record rc { crossed = b }) (step + 1) a) (sym hc) all.1.1 in
+    let three : Ends kind q rc (step + 1) at =
+      subst (λ k. Ends k q rc (step + 1) at) (sym hk) (subst (Loads q rc (step + 1)) (sym ha) two) in
+    carry_then env kind op at step early v end r0 rc rb r1 ram wram ram1 wram1 q0
+        he hd hb refl one three h hs
+
+pub carry_store : (env : Env) (kind op at step early v end : ℕ) (r0 rb r1 : Regs)
+    (ram wram ram1 wram1 : List ℕ)
+    → kind ≡ 1
+    → early ≡ u16_of r0.addr_lo r0.addr_hi
+    → at ≡ u16_of r0.addr_lo (carried r0 r0.crossed)
+    → Reads env ram wram early v
+    → rb ≡ record r0 {
+        «data» = stored op r0; addr_hi = carried r0 r0.crossed; t = r0.t + 1; last = early;
+      }
+    → Reached env kind op at (step + 1) rb ram wram r1 ram1 wram1 end
+    → Indexed env kind op step r0 ram wram r1 ram1 wram1 end
+unfolding Indexed
+carry_store env kind op at step early v end r0 rb r1 ram wram ram1 wram1
+    hk he ha hd hb h q0 hs hx =
+    let q : Seat = record q0 { op = op } in
+    let rc : Regs = record r0 { «data» = stored op r0; addr_hi = carried r0 r0.crossed } in
+    let all : Indexes 1 q r0 step = subst (λ k. Indexes k q r0 step) hk hx in
+    let two : Ends kind q rc (step + 1) at =
+      subst (λ k. Ends k q rc (step + 1) at) (sym hk)
+        (subst (Stores q rc (step + 1)) (sym ha) (all r0.crossed).1) in
+    carry_then env kind op at step early v end r0 rc rb r1 ram wram ram1 wram1 q0
+        he hd hb refl (all r0.crossed).0 two h hs
+
+carry_more : (env : Env) (k op at step early v end : ℕ) (r0 rb r1 : Regs)
+    (ram wram ram1 wram1 : List ℕ)
+    → early ≡ u16_of r0.addr_lo r0.addr_hi
+    → at ≡ u16_of r0.addr_lo (carried r0 r0.crossed)
+    → Reads env ram wram early v
+    → rb ≡ record r0 { addr_hi = carried r0 r0.crossed; t = r0.t + 1; last = early }
+    → Reached env (suc (suc k)) op at (step + 1) rb ram wram r1 ram1 wram1 end
+    → Indexed env (suc (suc k)) op step r0 ram wram r1 ram1 wram1 end
+unfolding Indexed
+carry_more env k op at step early v end r0 rb r1 ram wram ram1 wram1 he ha hd hb h q0 hs hx =
+    let q : Seat = record q0 { op = op } in
+    let rc : Regs = record r0 { addr_hi = carried r0 r0.crossed } in
+    carry_then env (suc (suc k)) op at step early v end r0 rc rb r1 ram wram ram1 wram1 q0
+        he hd hb refl (hx r0.crossed).0
+        (subst (Modifies q rc (step + 1)) (sym ha) (hx r0.crossed).1) h hs
+
+pub carry_modify : (env : Env) (kind op at step early v end : ℕ) (r0 rb r1 : Regs)
+    (ram wram ram1 wram1 : List ℕ)
+    → (kind ≡ 0 → ⊥)
+    → (kind ≡ 1 → ⊥)
+    → early ≡ u16_of r0.addr_lo r0.addr_hi
+    → at ≡ u16_of r0.addr_lo (carried r0 r0.crossed)
+    → Reads env ram wram early v
+    → rb ≡ record r0 { addr_hi = carried r0 r0.crossed; t = r0.t + 1; last = early }
+    → Reached env kind op at (step + 1) rb ram wram r1 ram1 wram1 end
+    → Indexed env kind op step r0 ram wram r1 ram1 wram1 end
+carry_modify env zero _ _ _ _ _ _ _ _ _ _ _ _ _ h0 _ _ _ _ _ _ = absurd (h0 refl)
+carry_modify env (suc zero) _ _ _ _ _ _ _ _ _ _ _ _ _ _ h1 _ _ _ _ _ = absurd (h1 refl)
+carry_modify env (suc (suc k)) op at step early v end r0 rb r1 ram wram ram1 wram1
+    _ _ he ha hd hb h =
+    carry_more env k op at step early v end r0 rb r1 ram wram ram1 wram1 he ha hd hb h
+
+-- ---------------------------------------------------------------------------
+-- A pointer in the zero page
+-- ---------------------------------------------------------------------------
+
+pub pointed_x : (env : Env) (kind op v p s l h at end : ℕ) (r0 rb r1 : Regs)
+    (ram wram ram1 wram1 : List ℕ)
+    → p ≡ (r0.ptr + r0.x) % 256
+    → s ≡ (p + 1) % 256
+    → Reads env ram wram r0.ptr v
+    → Reads env ram wram p l
+    → Reads env ram wram s h
+    → at ≡ u16_of l h
+    → rb ≡ record r0 { ptr = p; addr_lo = l; addr_hi = h; t = r0.t + 1 + 1 + 1; last = s }
+    → Reached env kind op at 5 rb ram wram r1 ram1 wram1 end
+    → PointedX env kind op r0 ram wram r1 ram1 wram1 end
+unfolding PointedX Reached
+pointed_x env kind op v p s l h at end r0 rb r1 ram wram ram1 wram1
+    ep es hv hl hh ha hb hr q0 hs hx =
+    let q : Seat = record q0 { op = op } in
+    let ra : Regs = record r0 { ptr = p } in
+    let r3 = past r0 ra r0.ptr in
+    let r4 = past r3 (record r3 { addr_lo = l }) p in
+    let r5 = past r4 (record r4 { addr_hi = h }) s in
+    let a = (r0.ptr + r0.x) % 256 in
+    let more : PointsX kind q (record r0 { ptr = r0.ptr }) = hx in
+    let h1 : Reached env kind op at 5 r5 ram wram r1 ram1 wram1 end =
+      subst (λ x. Reached env kind op at 5 x ram wram r1 ram1 wram1 end) hb hr in
+    let t2 = subst (λ n. (core_pins (core_on q (record r0 { ptr = n }) 3) ≡ Read n)
+        × ((d : ℕ) → core_clock_official (core_on q (record r0 { ptr = n }) 3) d
+            ≡ core_on q (record r0 { ptr = n; addr_lo = d }) 4)
+        × ((l : ℕ) → core_pins (core_on q (record r0 { ptr = n; addr_lo = l }) 4) ≡ Read ((n + 1) % 256))
+        × ((l d : ℕ) → core_clock_official (core_on q (record r0 { ptr = n; addr_lo = l }) 4) d
+            ≡ core_on q (record r0 { ptr = n; addr_lo = l; addr_hi = d }) 5)
+        × ((l h : ℕ) → Ends kind q (record r0 { ptr = n; addr_lo = l; addr_hi = h }) 5 (u16_of l h)))
+        (sym ep) more.2 in
+    read_then env q r0 ra ram wram 2 3 r0.ptr v _ _ more.0 hv hs
+        (more.1 v ∙ ap (λ n. core_on q (record r0 { ptr = n }) 3) (sym ep))
+    (read_then env q r3 (record r3 { addr_lo = l }) ram wram 3 4 p l _ _ t2.0 hl hs (t2.1 l)
+    (read_then env q r4 (record r4 { addr_hi = h }) ram wram 4 5 s h _ _
+        (t2.2 l ∙ ap Read (sym es)) hh hs (t2.3 l h)
+        (h1 q0 hs
+          (subst (Ends kind q r5 5) (sym ha)
+            (ends_later kind q (record r0 { ptr = p; addr_lo = l; addr_hi = h }) 5 (u16_of l h)
+              r5.t s r0.polled (t2.4 l h))))))
+
+pub pointed_y : (env : Env) (kind op s l h end : ℕ) (r0 rb r1 : Regs)
+    (ram wram ram1 wram1 : List ℕ)
+    → s ≡ (r0.ptr + 1) % 256
+    → Reads env ram wram r0.ptr l
+    → Reads env ram wram s h
+    → rb ≡ record r0 {
+        addr_lo = (l + r0.y) % 256; addr_hi = h; crossed = leb 256 (l + r0.y);
+        t = r0.t + 1 + 1; last = s;
+      }
+    → Indexed env kind op 4 rb ram wram r1 ram1 wram1 end
+    → PointedY env kind op r0 ram wram r1 ram1 wram1 end
+unfolding PointedY Indexed
+pointed_y env kind op s l h end r0 rb r1 ram wram ram1 wram1 es hl hh hb hr q0 hs hx =
+    let q : Seat = record q0 { op = op } in
+    let r3 = past r0 (record r0 { addr_lo = l }) r0.ptr in
+    let ra : Regs = record r3 {
+      addr_lo = (l + r0.y) % 256; addr_hi = h; crossed = leb 256 (l + r0.y);
+    } in
+    let r4 = past r3 ra s in
+    let h1 : Indexed env kind op 4 r4 ram wram r1 ram1 wram1 end =
+      subst (λ x. Indexed env kind op 4 x ram wram r1 ram1 wram1 end) hb hr in
+    read_then env q r0 (record r0 { addr_lo = l }) ram wram 2 3 r0.ptr l _ _ hx.0 hl hs (hx.1 l)
+    (read_then env q r3 ra ram wram 3 4 s h _ _ (hx.2 l ∙ ap Read (sym es)) hh hs (hx.3 l h)
+        (h1 q0 hs
+          (indexes_later kind q (record r0 {
+              addr_lo = (l + r0.y) % 256; addr_hi = h; crossed = leb 256 (l + r0.y);
+            }) 4 r4.t s r0.polled (hx.4 l h))))

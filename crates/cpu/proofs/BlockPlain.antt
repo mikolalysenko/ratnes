@@ -1,0 +1,211 @@
+-- Plain memory (`specs/Block.antt`), page by page.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use leb, ltb, ltb-eq-true_iff
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use block-Map as Map
+from Rattle.cpu.specs.Block use Env, paged, plain, put_ram, put_wram, takes
+from Rattle.cpu.specs.BlockStage use Low, Reads, Word
+from Rattle.cpu.crate.proofs.BlockRun use split_on
+
+-- ---------------------------------------------------------------------------
+-- Steps down a ladder of conditions
+-- ---------------------------------------------------------------------------
+
+pub no : {A : Type 0} (b : Bool) (x y z : A) → b ≡ false → y ≡ z → cond b x y ≡ z
+no b x y z h hy = ap (λ c. cond c x y) h ∙ hy
+
+pub yes : {A : Type 0} (b : Bool) (x y z : A) → b ≡ true → x ≡ z → cond b x y ≡ z
+yes b x y z h hx = ap (λ c. cond c x y) h ∙ hx
+
+pub below : (m n : ℕ) → m < n → ltb m n ≡ true
+below m n h = (ltb-eq-true_iff m n).1 h
+
+pub above : (m n : ℕ) → n ≤ m → ltb m n ≡ false
+above m n h = split_on (ltb m n)
+    (λ e. let bad : m < n = (ltb-eq-true_iff m n).0 e in absurd (omega (bad, h)))
+    (λ e. e)
+
+-- `look` and `look_far` give 256 for what isn't plain.
+pub byte_there : {A : Type 0} (v : ℕ) → (v ≡ 256 → ⊥) → (v ≡ 256) ⊎ A → A
+byte_there v h (inl bad) = absurd (h bad)
+byte_there v h (inr a) = a
+
+-- ---------------------------------------------------------------------------
+-- Lists
+-- ---------------------------------------------------------------------------
+
+pub at_index : (xs : List ℕ) (i : ℕ) → i < length xs → (v : ℕ) × (get_elem? xs i ≡ some v)
+at_index xs i h = (get_or xs i 0, get_elem?-eq-get_or xs 0 h)
+
+pub set_here : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ some v → set xs i v ≡ xs
+set_here [] i v h = refl
+set_here (x ∷ xs) zero v h =
+    let e : v ≡ x = grind_qf only h in
+    ap (λ y. y ∷ xs) e
+set_here (x ∷ xs) (suc i) v h = ap (λ r. x ∷ r) (set_here xs i v h)
+
+-- ---------------------------------------------------------------------------
+-- Reads
+-- ---------------------------------------------------------------------------
+
+pub in_page : (pages : List ℕ) (i a page : ℕ)
+    → get_elem? pages i ≡ some page
+    → paged pages i a ≡ some (page + a % 4096)
+unfolding paged
+in_page pages i a page h =
+    ap (λ o. elim o [ | some p ↦ some (p + a % 4096) | none ↦ none ]) h
+
+pub plain_ram : (env : Env) (ram wram : List ℕ) (a v : ℕ)
+    → a < 8192
+    → get_elem? ram (a % 2048) ≡ some v
+    → plain env ram wram a ≡ some v
+unfolding plain
+plain_ram env ram wram a v h hv = yes (ltb a 8192) _ _ (some v) (below a 8192 h) hv
+
+abbrev byte_at : List ℕ → Option ℕ → Option ℕ
+byte_at xs o = elim o [ | some at ↦ get_elem? xs at | none ↦ none ]
+
+pub plain_wram : (env : Env) (ram wram : List ℕ) (a page v : ℕ)
+    → 24576 ≤ a → a < 32768
+    → get_elem? env.map.wram ((a / 4096) % 2) ≡ some page
+    → get_elem? wram (page + a % 4096) ≡ some v
+    → plain env ram wram a ≡ some v
+unfolding plain
+plain_wram env ram wram a page v h1 h2 hp hv =
+    no (ltb a 8192) _ _ (some v) (above a 8192 (omega h1))
+    (no (ltb a 24576) _ _ (some v) (above a 24576 h1)
+    (yes (ltb a 32768) _ _ (some v) (below a 32768 h2)
+      (ap (byte_at wram) (in_page env.map.wram ((a / 4096) % 2) a page hp) ∙ hv)))
+
+pub plain_rom : (env : Env) (ram wram : List ℕ) (a page v : ℕ)
+    → 32768 ≤ a → a < 65536
+    → get_elem? env.map.prg ((a / 4096) % 8) ≡ some page
+    → get_elem? env.prg (page + a % 4096) ≡ some v
+    → plain env ram wram a ≡ some v
+unfolding plain
+plain_rom env ram wram a page v h1 h2 hp hv =
+    no (ltb a 8192) _ _ (some v) (above a 8192 (omega h1))
+    (no (ltb a 24576) _ _ (some v) (above a 24576 (omega h1))
+    (no (ltb a 32768) _ _ (some v) (above a 32768 h1)
+    (yes (ltb a 65536) _ _ (some v) (below a 65536 h2)
+      (ap (byte_at env.prg) (in_page env.map.prg ((a / 4096) % 8) a page hp) ∙ hv))))
+
+-- A read said of a number that is the byte.
+pub reads_as : (env : Env) (ram wram : List ℕ) (a v w : ℕ)
+    → w ≡ v → v < 256 → plain env ram wram a ≡ some v
+    → Reads env ram wram a w
+reads_as env ram wram a v w e hv h = (omega (e, hv), h ∙ ap some (sym e))
+
+-- The zero page and the stack hold a byte everywhere.
+pub low_reads : (env : Env) (ram wram : List ℕ) (a : ℕ)
+    → length ram ≡ 2048
+    → ((i v : ℕ) → get_elem? ram i ≡ some v → v < 256)
+    → a < 8192
+    → (v : ℕ) × Reads env ram wram a v
+low_reads env ram wram a hl hb ha =
+    let e = at_index ram (a % 2048) (omega hl) in
+    (e.0, (hb (a % 2048) e.0 e.1, plain_ram env ram wram a e.0 ha e.1))
+
+-- ---------------------------------------------------------------------------
+-- Writes
+-- ---------------------------------------------------------------------------
+
+pub takes_ram : (map : Map) (wram : List ℕ) (a : ℕ) → a < 8192 → takes map wram a ≡ true
+unfolding takes
+takes_ram map wram a h = yes (ltb a 8192) _ _ true (below a 8192 h) refl
+
+abbrev fits : List ℕ → Option ℕ → Bool
+fits wram o = elim o [ | some at ↦ ltb at (length wram) | none ↦ false ]
+
+pub takes_page : (map : Map) (wram : List ℕ) (a page : ℕ)
+    → 24576 ≤ a → a < 32768
+    → map.wram_writes ≡ true
+    → get_elem? map.wram ((a / 4096) % 2) ≡ some page
+    → takes map wram a ≡ ltb (page + a % 4096) (length wram)
+unfolding takes
+takes_page map wram a page h1 h2 hw hp =
+    let hb : (map.wram_writes && leb 24576 a && ltb a 32768) ≡ true =
+      grind_qf only (hw, h1, h2) in
+    no (ltb a 8192) _ _ _ (above a 8192 (omega h1))
+    (yes _ _ _ _ hb (ap (fits wram) (in_page map.wram ((a / 4096) % 2) a page hp)))
+
+pub takes_none : (map : Map) (wram : List ℕ) (a : ℕ)
+    → 8192 ≤ a
+    → (map.wram_writes && leb 24576 a && ltb a 32768) ≡ false
+    → takes map wram a ≡ false
+unfolding takes
+takes_none map wram a h hb =
+    no (ltb a 8192) _ _ false (above a 8192 h) (no _ _ _ false hb refl)
+
+-- Where a store that is taken goes.
+pub takes_fits : (map : Map) (wram : List ℕ) (a page : ℕ)
+    → takes map wram a ≡ true
+    → 8192 ≤ a
+    → get_elem? map.wram ((a / 4096) % 2) ≡ some page
+    → page + a % 4096 < length wram
+takes_fits map wram a page ht h hp =
+    split_on (map.wram_writes && leb 24576 a && ltb a 32768)
+        (λ e.
+          let k : (map.wram_writes ≡ true) × (24576 ≤ a) × (a < 32768) = grind_qf only e in
+          let f : ltb (page + a % 4096) (length wram) ≡ true =
+            sym (takes_page map wram a page k.1 k.2 k.0 hp) ∙ ht in
+          (ltb-eq-true_iff (page + a % 4096) (length wram)).0 f)
+        (λ e.
+          let bad : false ≡ true = sym (takes_none map wram a h e) ∙ ht in
+          absurd (grind_qf only bad))
+
+pub put_low_ram : (ram : List ℕ) (a v : ℕ) → a < 8192 → put_ram ram a v ≡ set ram (a % 2048) v
+unfolding put_ram
+put_low_ram ram a v h = yes (ltb a 8192) _ _ _ (below a 8192 h) refl
+
+pub put_low_wram : (map : Map) (wram : List ℕ) (a v : ℕ) → a < 8192 → put_wram map wram a v ≡ wram
+unfolding put_wram
+put_low_wram map wram a v h = yes (ltb a 8192) _ _ _ (below a 8192 h) refl
+
+pub put_high_ram : (ram : List ℕ) (a v : ℕ) → 8192 ≤ a → put_ram ram a v ≡ ram
+unfolding put_ram
+put_high_ram ram a v h = no (ltb a 8192) _ _ _ (above a 8192 h) refl
+
+abbrev put_at : List ℕ → ℕ → Option ℕ → List ℕ
+put_at wram v o = elim o [ | some at ↦ set wram at v | none ↦ wram ]
+
+pub put_high_wram : (map : Map) (wram : List ℕ) (a page v : ℕ)
+    → 8192 ≤ a
+    → get_elem? map.wram ((a / 4096) % 2) ≡ some page
+    → put_wram map wram a v ≡ set wram (page + a % 4096) v
+unfolding put_wram
+put_high_wram map wram a page v h hp =
+    no (ltb a 8192) _ _ _ (above a 8192 h)
+        (ap (put_at wram v) (in_page map.wram ((a / 4096) % 2) a page hp))
+
+-- ---------------------------------------------------------------------------
+-- The three bytes of an instruction
+-- ---------------------------------------------------------------------------
+
+pub word_of : (env : Env) (ram wram : List ℕ) (pc b0 b1 b2 w : ℕ)
+    → w ≡ b0 + 256 * b1 + 65536 * b2
+    → Reads env ram wram pc b0
+    → Reads env ram wram ((pc + 1) % 65536) b1
+    → Reads env ram wram ((pc + 2) % 65536) b2
+    → Word env ram wram pc w
+unfolding Word
+word_of env ram wram pc b0 b1 b2 w h r0 r1 r2 =
+    let e0 : b0 ≡ w % 256 = omega (h, r0.0) in
+    let e1 : b1 ≡ w / 256 % 256 = omega (h, r0.0, r1.0) in
+    let e2 : b2 ≡ w / 65536 = omega (h, r0.0, r1.0) in
+    (omega (h, r0.0, r1.0, r2.0), r0.1 ∙ ap some e0, r1.1 ∙ ap some e1, r2.1 ∙ ap some e2)
+
+pub low_of : (ram : List ℕ) (a v : ℕ) → a < 8192 → get_elem? ram (a % 2048) ≡ some v → Low ram a v
+unfolding Low
+low_of ram a v h hv env wram = plain_ram env ram wram a v h hv
+
+pub low_at : (ram : List ℕ) (a v : ℕ) (env : Env) (wram : List ℕ)
+    → Low ram a v → plain env ram wram a ≡ some v
+unfolding Low
+low_at ram a v env wram h = h env wram

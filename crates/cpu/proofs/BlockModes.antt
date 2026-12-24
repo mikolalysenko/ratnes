@@ -1,0 +1,406 @@
+-- From the cycle after the opcode's to where the address is known, or to the end:
+-- one lemma for each way to address (`exec_clock` in `specs/CycleStep.antt`).
+-- What a mode does in its cycles is `refl` at the mode's number, `Zp` to `Izy`
+-- below; the operation stays a variable.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use block-Regs as Regs
+from Rattle.cpu.specs.Block use Env, plain, put_ram, put_wram, takes
+from Rattle.cpu.specs.BlockStage use
+    Began, Ends, Indexed, Indexes, PointedX, PointedY, PointsX, PointsY, Reached, ReachedLow,
+    Reads, Seat, Stage, arrives, core_of, core_on, mid, stage, stage_on, steady, stored
+from Rattle.cpu.specs.CycleStep use core_clock_official, core_pins
+from Rattle.cpu.specs.Cycles use Read, Write
+from Rattle.cpu.specs.Instructions use u16_of
+from Rattle.cpu.crate.proofs.BlockRun use arrives_at, arrives_trans, on_read, on_write, then_at
+
+-- ---------------------------------------------------------------------------
+-- Chains
+-- ---------------------------------------------------------------------------
+
+-- The registers after a cycle at `last` that leaves `r1`.
+abbrev pub past : Regs → Regs → ℕ → Regs
+past r r1 last = record r1 { t = r.t + 1; last = last; polled = r.polled }
+
+pub read_then : (env : Env) (q : Seat) (r r1 : Regs) (ram wram : List ℕ)
+    (step step1 a d t2 : ℕ) (s2 : Stage)
+    → core_pins (core_on q r step) ≡ Read a
+    → Reads env ram wram a d
+    → steady env q r.p ≡ true
+    → core_clock_official (core_on q r step) d ≡ core_on q r1 step1
+    → arrives env (r.t + 1) (stage_on q (past r r1 a) ram wram step1) t2 s2
+    → arrives env r.t (stage_on q r ram wram step) t2 s2
+read_then env q r r1 ram wram step step1 a d t2 s2 hp hd hs hc h =
+    arrives_trans env r.t (r.t + 1) t2 _ (stage_on q (past r r1 a) ram wram step1) s2
+        (on_read env q r ram wram step a d (core_on q r1 step1) hp hd hs hc) h
+
+pub write_then : (env : Env) (q : Seat) (r r1 : Regs) (ram wram : List ℕ)
+    (step step1 a v t2 : ℕ) (s2 : Stage)
+    → core_pins (core_on q r step) ≡ Write a v
+    → takes env.map wram a ≡ true
+    → v < 256
+    → steady env q r.p ≡ true
+    → core_clock_official (core_on q r step) v ≡ core_on q r1 step1
+    → arrives env (r.t + 1)
+        (stage_on q (past r r1 (a + 65536)) (put_ram ram a v) (put_wram env.map wram a v) step1) t2 s2
+    → arrives env r.t (stage_on q r ram wram step) t2 s2
+write_then env q r r1 ram wram step step1 a v t2 s2 hp ht hv hs hc h =
+    arrives_trans env r.t (r.t + 1) t2 _
+        (stage_on q (past r r1 (a + 65536)) (put_ram ram a v) (put_wram env.map wram a v) step1) s2
+        (on_write env q r ram wram step a v (core_on q r1 step1) hp ht hv hs hc) h
+
+-- The last cycle, with the registers `r2` said as the code has them.
+pub ends_at : (env : Env) (t t1 last : ℕ) (s : Stage) (q : Seat) (r r1 r2 : Regs) (ram wram : List ℕ)
+    → arrives env t s t1 (then_at r (core_of q r1 0) ram wram last)
+    → r2 ≡ record r1 { t = t1; last = last; polled = r.polled }
+    → arrives env t s r2.t (stage q r2 ram wram 0)
+ends_at env t t1 last s q r r1 r2 ram wram h e =
+    subst (λ x. arrives env t s x.t (stage q x ram wram 0)) (sym e) h
+
+-- The program counter over the operand.
+abbrev pub pc1 : Regs → ℕ
+pc1 r = (r.pc + 1) % 65536
+
+abbrev pub pc2 : Regs → ℕ
+pc2 r = (r.pc + 2) % 65536
+
+pub step_pc : (pc n : ℕ) → ((pc + n) % 65536 + 1) % 65536 ≡ (pc + (n + 1)) % 65536
+step_pc pc n = omega
+
+-- ---------------------------------------------------------------------------
+-- Modes with an address
+-- ---------------------------------------------------------------------------
+
+-- X or Y.
+abbrev pub index : Bool → Regs → ℕ
+index b r = cond b r.y r.x
+
+-- The first cycle takes the operand's byte into a latch.
+abbrev pub TakesLow : Seat → Regs → Type 0
+TakesLow q r =
+    (core_pins (core_on q r 1) ≡ Read r.pc)
+    × ((d : ℕ) → core_clock_official (core_on q r 1) d
+        ≡ core_on q (record r { addr_lo = d; pc = (r.pc + 1) % 65536 }) 2)
+
+abbrev pub TakesPointer : Seat → Regs → Type 0
+TakesPointer q r =
+    (core_pins (core_on q r 1) ≡ Read r.pc)
+    × ((d : ℕ) → core_clock_official (core_on q r 1) d
+        ≡ core_on q (record r { ptr = d; pc = (r.pc + 1) % 65536 }) 2)
+
+abbrev pub Zp : ℕ → ℕ → ℕ → Type 0
+Zp mode kind op = (q0 : Seat) (r : Regs) →
+    (let q = record q0 { mode = mode; op = op } in
+     TakesLow q r × Ends kind q r 2 r.addr_lo)
+
+abbrev pub Zpi : ℕ → ℕ → ℕ → Bool → Type 0
+Zpi mode kind op b = (q0 : Seat) (r : Regs) →
+    (let q = record q0 { mode = mode; op = op } in
+     TakesLow q r
+     × (core_pins (core_on q r 2) ≡ Read r.addr_lo)
+     × ((d : ℕ) → core_clock_official (core_on q r 2) d
+         ≡ core_on q (record r { addr_lo = (r.addr_lo + index b r) % 256 }) 3)
+     × Ends kind q r 3 r.addr_lo)
+
+abbrev pub Abs : ℕ → ℕ → ℕ → Type 0
+Abs mode kind op = (q0 : Seat) (r : Regs) →
+    (let q = record q0 { mode = mode; op = op } in
+     TakesLow q r
+     × (core_pins (core_on q r 2) ≡ Read r.pc)
+     × ((d : ℕ) → core_clock_official (core_on q r 2) d
+         ≡ core_on q (record r { addr_hi = d; pc = (r.pc + 1) % 65536 }) 3)
+     × Ends kind q r 3 (u16_of r.addr_lo r.addr_hi))
+
+abbrev pub Abi : ℕ → ℕ → ℕ → Bool → Type 0
+Abi mode kind op b = (q0 : Seat) (r : Regs) →
+    (let q = record q0 { mode = mode; op = op } in
+     TakesLow q r
+     × (core_pins (core_on q r 2) ≡ Read r.pc)
+     × ((d : ℕ) → core_clock_official (core_on q r 2) d
+         ≡ core_on q (record r {
+             addr_lo = (r.addr_lo + index b r) % 256; addr_hi = d;
+             crossed = leb 256 (r.addr_lo + index b r); pc = (r.pc + 1) % 65536;
+           }) 3)
+     × Indexes kind q r 3)
+
+abbrev pub Izx : ℕ → ℕ → ℕ → Type 0
+Izx mode kind op = (q0 : Seat) (r : Regs) →
+    (let q = record q0 { mode = mode; op = op } in TakesPointer q r × PointsX kind q r)
+
+abbrev pub Izy : ℕ → ℕ → ℕ → Type 0
+Izy mode kind op = (q0 : Seat) (r : Regs) →
+    (let q = record q0 { mode = mode; op = op } in TakesPointer q r × PointsY kind q r)
+
+pub zp_r : (op : ℕ) → Zp 2 0 op
+zp_r op q r = ((refl, λ d. refl), (refl, λ d. refl))
+
+pub zp_w : (op : ℕ) → Zp 3 1 op
+unfolding stored
+zp_w op q r = ((refl, λ d. refl), (refl, λ d. refl))
+
+pub zp_m : (op : ℕ) → Zp 4 2 op
+zp_m op q r =
+    ((refl, λ d. refl),
+     (refl, λ d. refl, λ d. refl, λ d e. refl, λ p d. refl, λ p d e. refl))
+
+pub zpx_r : (op : ℕ) → Zpi 5 0 op false
+zpx_r op q r = ((refl, λ d. refl), refl, λ d. refl, (refl, λ d. refl))
+
+pub zpx_w : (op : ℕ) → Zpi 6 1 op false
+unfolding stored
+zpx_w op q r = ((refl, λ d. refl), refl, λ d. refl, (refl, λ d. refl))
+
+pub zpx_m : (op : ℕ) → Zpi 7 2 op false
+zpx_m op q r =
+    ((refl, λ d. refl), refl, λ d. refl,
+     (refl, λ d. refl, λ d. refl, λ d e. refl, λ p d. refl, λ p d e. refl))
+
+pub zpy_r : (op : ℕ) → Zpi 8 0 op true
+zpy_r op q r = ((refl, λ d. refl), refl, λ d. refl, (refl, λ d. refl))
+
+pub zpy_w : (op : ℕ) → Zpi 9 1 op true
+unfolding stored
+zpy_w op q r = ((refl, λ d. refl), refl, λ d. refl, (refl, λ d. refl))
+
+pub abs_r : (op : ℕ) → Abs 10 0 op
+abs_r op q r = ((refl, λ d. refl), refl, λ d. refl, (refl, λ d. refl))
+
+pub abs_w : (op : ℕ) → Abs 11 1 op
+unfolding stored
+abs_w op q r = ((refl, λ d. refl), refl, λ d. refl, (refl, λ d. refl))
+
+pub abs_m : (op : ℕ) → Abs 12 2 op
+abs_m op q r =
+    ((refl, λ d. refl), refl, λ d. refl,
+     (refl, λ d. refl, λ d. refl, λ d e. refl, λ p d. refl, λ p d e. refl))
+
+pub abx_r : (op : ℕ) → Abi 13 0 op false
+abx_r op q r =
+    ((refl, λ d. refl), refl, λ d. refl,
+     ((refl, λ d. refl), ((refl, λ d. refl), (refl, λ d. refl))))
+
+pub abx_w : (op : ℕ) → Abi 14 1 op false
+unfolding stored
+abx_w op q r =
+    ((refl, λ d. refl), refl, λ d. refl, λ b. ((refl, λ d. refl), (refl, λ d. refl)))
+
+pub abx_m : (op : ℕ) → Abi 15 2 op false
+abx_m op q r =
+    ((refl, λ d. refl), refl, λ d. refl,
+     λ b. ((refl, λ d. refl),
+       (refl, λ d. refl, λ d. refl, λ d e. refl, λ p d. refl, λ p d e. refl)))
+
+pub aby_r : (op : ℕ) → Abi 16 0 op true
+aby_r op q r =
+    ((refl, λ d. refl), refl, λ d. refl,
+     ((refl, λ d. refl), ((refl, λ d. refl), (refl, λ d. refl))))
+
+pub aby_w : (op : ℕ) → Abi 17 1 op true
+unfolding stored
+aby_w op q r =
+    ((refl, λ d. refl), refl, λ d. refl, λ b. ((refl, λ d. refl), (refl, λ d. refl)))
+
+pub aby_m : (op : ℕ) → Abi 18 2 op true
+aby_m op q r =
+    ((refl, λ d. refl), refl, λ d. refl,
+     λ b. ((refl, λ d. refl),
+       (refl, λ d. refl, λ d. refl, λ d e. refl, λ p d. refl, λ p d e. refl)))
+
+pub izx_r : (op : ℕ) → Izx 19 0 op
+izx_r op q r =
+    ((refl, λ d. refl),
+     (refl, λ d. refl, (refl, λ d. refl, λ l. refl, λ l d. refl, λ l h. (refl, λ d. refl))))
+
+pub izx_w : (op : ℕ) → Izx 20 1 op
+unfolding stored
+izx_w op q r =
+    ((refl, λ d. refl),
+     (refl, λ d. refl, (refl, λ d. refl, λ l. refl, λ l d. refl, λ l h. (refl, λ d. refl))))
+
+pub izx_m : (op : ℕ) → Izx 21 2 op
+izx_m op q r =
+    ((refl, λ d. refl),
+     (refl, λ d. refl, (refl, λ d. refl, λ l. refl, λ l d. refl,
+       λ l h. (refl, λ d. refl, λ d. refl, λ d e. refl, λ p d. refl, λ p d e. refl))))
+
+pub izy_r : (op : ℕ) → Izy 22 0 op
+izy_r op q r =
+    ((refl, λ d. refl),
+     (refl, λ d. refl, λ l. refl, λ l d. refl,
+       λ l h. ((refl, λ d. refl), ((refl, λ d. refl), (refl, λ d. refl)))))
+
+pub izy_w : (op : ℕ) → Izy 23 1 op
+unfolding stored
+izy_w op q r =
+    ((refl, λ d. refl),
+     (refl, λ d. refl, λ l. refl, λ l d. refl,
+       λ l h b. ((refl, λ d. refl), (refl, λ d. refl))))
+
+pub izy_m : (op : ℕ) → Izy 24 2 op
+izy_m op q r =
+    ((refl, λ d. refl),
+     (refl, λ d. refl, λ l. refl, λ l d. refl,
+       λ l h b. ((refl, λ d. refl),
+         (refl, λ d. refl, λ d. refl, λ d e. refl, λ p d. refl, λ p d e. refl))))
+
+-- The operand's first byte, for all of them.
+takes_low : (env : Env) (q : Seat) (r0 : Regs) (ram wram : List ℕ) (lo : ℕ)
+    → ((r : Regs) → TakesLow q r)
+    → Reads env ram wram (pc1 r0) lo
+    → steady env q r0.p ≡ true
+    → arrives env (r0.t + 1) (stage_on q (mid r0 1 1 r0.pc) ram wram 1)
+        (r0.t + 2) (stage_on q (record (mid r0 2 2 (pc1 r0)) { addr_lo = lo }) ram wram 2)
+takes_low env q r0 ram wram lo ht hd hs =
+    let r = mid r0 1 1 r0.pc in
+    let r1 : Regs = record (mid r0 2 2 (pc1 r0)) { addr_lo = lo } in
+    arrives_at env (r0.t + 1) (r.t + 1) (r0.t + 2) _ _ (stage_on q r1 ram wram 2)
+        (on_read env q r ram wram 1 (pc1 r0) lo (core_on q r1 2) (ht r).0 hd hs
+          ((ht r).1 lo
+           ∙ ap (λ pc. core_on q (record r { addr_lo = lo; pc = pc }) 2) (step_pc r0.pc 1)))
+        omega refl
+
+takes_pointer : (env : Env) (q : Seat) (r0 : Regs) (ram wram : List ℕ) (lo : ℕ)
+    → ((r : Regs) → TakesPointer q r)
+    → Reads env ram wram (pc1 r0) lo
+    → steady env q r0.p ≡ true
+    → arrives env (r0.t + 1) (stage_on q (mid r0 1 1 r0.pc) ram wram 1)
+        (r0.t + 2) (stage_on q (record (mid r0 2 2 (pc1 r0)) { ptr = lo }) ram wram 2)
+takes_pointer env q r0 ram wram lo ht hd hs =
+    let r = mid r0 1 1 r0.pc in
+    let r1 : Regs = record (mid r0 2 2 (pc1 r0)) { ptr = lo } in
+    arrives_at env (r0.t + 1) (r.t + 1) (r0.t + 2) _ _ (stage_on q r1 ram wram 2)
+        (on_read env q r ram wram 1 (pc1 r0) lo (core_on q r1 2) (ht r).0 hd hs
+          ((ht r).1 lo
+           ∙ ap (λ pc. core_on q (record r { ptr = lo; pc = pc }) 2) (step_pc r0.pc 1)))
+        omega refl
+
+pub zp_began : (env : Env) (mode kind op lo : ℕ) (r0 r1 : Regs) (ram wram ram1 : List ℕ)
+    → Zp mode kind op
+    → Reads env ram wram (pc1 r0) lo
+    → ReachedLow kind op lo 2 (record (mid r0 2 2 0) { addr_lo = lo }) ram r1 ram1 0
+    → Began env mode op r0 ram wram r1 ram1 wram 0
+unfolding Began ReachedLow Reached
+zp_began env mode kind op lo r0 r1 ram wram ram1 hz hd h q0 hs =
+    let q : Seat = record q0 { mode = mode; op = op } in
+    let ra : Regs = record (mid r0 2 2 (pc1 r0)) { addr_lo = lo } in
+    arrives_trans env (r0.t + 1) (r0.t + 2) r1.t _ (stage_on q ra ram wram 2) _
+        (takes_low env q r0 ram wram lo (λ r. (hz q0 r).0) hd hs)
+        (h env wram (pc1 r0) q hs (hz q0 ra).1)
+
+pub zpi_began : (env : Env) (mode kind op : ℕ) (b : Bool) (lo v : ℕ) (r0 r1 : Regs)
+    (ram wram ram1 : List ℕ)
+    → Zpi mode kind op b
+    → Reads env ram wram (pc1 r0) lo
+    → Reads env ram wram lo v
+    → ReachedLow kind op ((lo + index b r0) % 256) 3
+        (record (mid r0 2 3 0) { addr_lo = (lo + index b r0) % 256 }) ram r1 ram1 0
+    → Began env mode op r0 ram wram r1 ram1 wram 0
+unfolding Began ReachedLow Reached
+zpi_began env mode kind op b lo v r0 r1 ram wram ram1 hz hd hv h q0 hs =
+    let q : Seat = record q0 { mode = mode; op = op } in
+    let ra : Regs = record (mid r0 2 2 (pc1 r0)) { addr_lo = lo } in
+    let rb : Regs = record (mid r0 2 3 lo) { addr_lo = (lo + index b r0) % 256 } in
+    arrives_trans env (r0.t + 1) (r0.t + 2) r1.t _ (stage_on q ra ram wram 2) _
+        (takes_low env q r0 ram wram lo (λ r. (hz q0 r).0) hd hs)
+    (arrives_trans env (r0.t + 2) (r0.t + 3) r1.t _ (stage_on q rb ram wram 3) _
+        (arrives_at env (r0.t + 2) (ra.t + 1) (r0.t + 3) _ _ (stage_on q rb ram wram 3)
+          (on_read env q ra ram wram 2 lo v (core_on q rb 3) (hz q0 ra).1 hv hs ((hz q0 ra).2 v))
+          omega refl)
+        (h env wram lo q hs (hz q0 rb).3))
+
+-- An address in the operand is its two bytes.
+pub whole_word : (at : ℕ) → at < 65536 → u16_of (at % 256) (at / 256) ≡ at
+whole_word at h = omega h
+
+pub abs_began : (env : Env) (mode kind op at : ℕ) (r0 r1 : Regs)
+    (ram wram ram1 wram1 : List ℕ) (end : ℕ)
+    → Abs mode kind op
+    → at < 65536
+    → plain env ram wram (pc1 r0) ≡ some (at % 256)
+    → plain env ram wram (pc2 r0) ≡ some (at / 256)
+    → Reached env kind op at 3
+        (record (mid r0 3 3 (pc2 r0)) { addr_lo = at % 256; addr_hi = at / 256 })
+        ram wram r1 ram1 wram1 end
+    → Began env mode op r0 ram wram r1 ram1 wram1 end
+unfolding Began Reached
+abs_began env mode kind op at r0 r1 ram wram ram1 wram1 end hz hat h1 h2 h q0 hs =
+    let q : Seat = record q0 { mode = mode; op = op } in
+    let ra : Regs = record (mid r0 2 2 (pc1 r0)) { addr_lo = at % 256 } in
+    let rb : Regs = record (mid r0 3 3 (pc2 r0)) { addr_lo = at % 256; addr_hi = at / 256 } in
+    arrives_trans env (r0.t + 1) (r0.t + 2) r1.t _ (stage_on q ra ram wram 2) _
+        (takes_low env q r0 ram wram (at % 256) (λ r. (hz q0 r).0) (omega, h1) hs)
+    (arrives_trans env (r0.t + 2) (r0.t + 3) r1.t _ (stage_on q rb ram wram 3) _
+        (arrives_at env (r0.t + 2) (ra.t + 1) (r0.t + 3) _ _ (stage_on q rb ram wram 3)
+          (on_read env q ra ram wram 2 (pc2 r0) (at / 256) (core_on q rb 3)
+            (hz q0 ra).1 (omega hat, h2) hs
+            ((hz q0 ra).2 (at / 256)
+             ∙ ap (λ pc. core_on q (record ra { addr_hi = at / 256; pc = pc }) 3) (step_pc r0.pc 2)))
+          omega refl)
+        (h q hs (subst (λ a. Ends kind q rb 3 a) (whole_word at hat) (hz q0 rb).3)))
+
+pub abi_began : (env : Env) (mode kind op : ℕ) (b : Bool) (base : ℕ) (r0 r1 : Regs)
+    (ram wram ram1 wram1 : List ℕ) (end : ℕ)
+    → Abi mode kind op b
+    → base < 65536
+    → plain env ram wram (pc1 r0) ≡ some (base % 256)
+    → plain env ram wram (pc2 r0) ≡ some (base / 256)
+    → Indexed env kind op 3
+        (record (mid r0 3 3 (pc2 r0)) {
+          addr_lo = (base % 256 + index b r0) % 256; addr_hi = base / 256;
+          crossed = leb 256 (base % 256 + index b r0);
+        })
+        ram wram r1 ram1 wram1 end
+    → Began env mode op r0 ram wram r1 ram1 wram1 end
+unfolding Began Indexed
+abi_began env mode kind op b base r0 r1 ram wram ram1 wram1 end hz hb h1 h2 h q0 hs =
+    let q : Seat = record q0 { mode = mode; op = op } in
+    let ra : Regs = record (mid r0 2 2 (pc1 r0)) { addr_lo = base % 256 } in
+    let rb : Regs = record (mid r0 3 3 (pc2 r0)) {
+      addr_lo = (base % 256 + index b r0) % 256; addr_hi = base / 256;
+      crossed = leb 256 (base % 256 + index b r0);
+    } in
+    arrives_trans env (r0.t + 1) (r0.t + 2) r1.t _ (stage_on q ra ram wram 2) _
+        (takes_low env q r0 ram wram (base % 256) (λ r. (hz q0 r).0) (omega, h1) hs)
+    (arrives_trans env (r0.t + 2) (r0.t + 3) r1.t _ (stage_on q rb ram wram 3) _
+        (arrives_at env (r0.t + 2) (ra.t + 1) (r0.t + 3) _ _ (stage_on q rb ram wram 3)
+          (on_read env q ra ram wram 2 (pc2 r0) (base / 256) (core_on q rb 3)
+            (hz q0 ra).1 (omega hb, h2) hs
+            ((hz q0 ra).2 (base / 256)
+             ∙ ap (λ pc. core_on q (record rb { pc = pc }) 3) (step_pc r0.pc 2)))
+          omega refl)
+        (h q hs (hz q0 rb).3))
+
+pub izx_began : (env : Env) (mode kind op lo : ℕ) (r0 r1 : Regs)
+    (ram wram ram1 wram1 : List ℕ) (end : ℕ)
+    → Izx mode kind op
+    → Reads env ram wram (pc1 r0) lo
+    → PointedX env kind op (record (mid r0 2 2 (pc1 r0)) { ptr = lo })
+        ram wram r1 ram1 wram1 end
+    → Began env mode op r0 ram wram r1 ram1 wram1 end
+unfolding Began PointedX
+izx_began env mode kind op lo r0 r1 ram wram ram1 wram1 end hz hd h q0 hs =
+    let q : Seat = record q0 { mode = mode; op = op } in
+    let ra : Regs = record (mid r0 2 2 (pc1 r0)) { ptr = lo } in
+    arrives_trans env (r0.t + 1) (r0.t + 2) r1.t _ (stage_on q ra ram wram 2) _
+        (takes_pointer env q r0 ram wram lo (λ r. (hz q0 r).0) hd hs)
+        (h q hs (hz q0 ra).1)
+
+pub izy_began : (env : Env) (mode kind op lo : ℕ) (r0 r1 : Regs)
+    (ram wram ram1 wram1 : List ℕ) (end : ℕ)
+    → Izy mode kind op
+    → Reads env ram wram (pc1 r0) lo
+    → PointedY env kind op (record (mid r0 2 2 (pc1 r0)) { ptr = lo })
+        ram wram r1 ram1 wram1 end
+    → Began env mode op r0 ram wram r1 ram1 wram1 end
+unfolding Began PointedY
+izy_began env mode kind op lo r0 r1 ram wram ram1 wram1 end hz hd h q0 hs =
+    let q : Seat = record q0 { mode = mode; op = op } in
+    let ra : Regs = record (mid r0 2 2 (pc1 r0)) { ptr = lo } in
+    arrives_trans env (r0.t + 1) (r0.t + 2) r1.t _ (stage_on q ra ram wram 2) _
+        (takes_pointer env q r0 ram wram lo (λ r. (hz q0 r).0) hd hs)
+        (h q hs (hz q0 ra).1)

@@ -1,0 +1,349 @@
+-- A loop that comes back to the registers and the memory it began with goes on
+-- like this for ever: its cycles are the same some rounds later, as long as the
+-- status register still reads the same.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.Nat use suc-mul
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.types use block-Regs as Regs
+from Rattle.cpu.specs.Block use Env, plain, read, status
+from Rattle.cpu.specs.BlockStage use
+    Fine, Stage, Went,
+    act, advance, after_read, again, arrives, core_of, go, here_of, rest_of, seat_of, stage
+from Rattle.cpu.specs.CycleStep use CpuIntKind
+from Rattle.cpu.crate.proofs.BlockBits use digit, fst_true
+from Rattle.cpu.crate.proofs.BlockFine use advance_did, go_last, go_none, go_polled
+from Rattle.cpu.crate.proofs.BlockRun use
+    act_read, act_write, go_append, go_next, plain_read, plain_unpolled, split_on
+
+-- ---------------------------------------------------------------------------
+-- A cycle some rounds later
+-- ---------------------------------------------------------------------------
+
+read_later : (env : Env) (t k : ℕ) (m w : List ℕ) (a d : ℕ)
+    → read env t m w a ≡ some d
+    → (status env t a ≡ true → t + k < env.map.status_until)
+    → (read env (t + k) m w a ≡ some d) × (status env (t + k) a ≡ status env t a)
+unfolding read status
+read_later env t k m w a d h hk =
+    split_on (status env t a)
+        (λ e.
+          let u = env.map.status_until in
+          let early : ltb (t + k) u ≡ true = (ltb-eq-true_iff (t + k) u).1 (hk e) in
+          let there : status env (t + k) a ≡ true =
+            grind_qf only (fst_true _ (ltb t u) e, early) in
+          let was : some env.map.status ≡ some d =
+            sym (ap (λ b. cond b (some env.map.status) (plain env m w a)) e) ∙ h in
+          (ap (λ b. cond b (some env.map.status) (plain env m w a)) there ∙ was, there ∙ sym e))
+        (λ e.
+          let was : plain env m w a ≡ some d =
+            sym (ap (λ b. cond b (some env.map.status) (plain env m w a)) e) ∙ h in
+          (plain_read env (t + k) m w a d was, plain_unpolled env (t + k) m w a d was ∙ sym e))
+
+-- The mark that the last read of the status register leaves, `k` cycles later
+-- than `x`, if that lies after `t`; `p` was the mark before.
+abbrev later : ℕ → ℕ → ℕ → ℕ → ℕ
+later t k p x = cond (ltb t x) (x + k) p
+
+poll_later : (t u k p x : ℕ) (b : Bool) → t ≤ u
+    → cond b (u + k + 1) (later t k p x) ≡ later t k p (cond b (u + 1) x)
+poll_later t u k p x true h =
+    let e : ltb t (u + 1) ≡ true = (ltb-eq-true_iff t (u + 1)).1 (omega h) in
+    let n : u + k + 1 ≡ u + 1 + k = omega in
+    n ∙ sym (ap (λ b. cond b (u + 1 + k) p) e)
+poll_later t u k p x false _ = refl
+
+-- The stage as it is `k` cycles later.
+abbrev moved : ℕ → ℕ → ℕ → ℕ → Stage → Stage
+moved t k p l s = record s { last = l; polled = later t k p s.polled }
+
+advance_later : (env : Env) (t u k p l : ℕ) (s s1 : Stage)
+    → t ≤ u
+    → (t < s1.polled → s1.polled + k ≤ env.map.status_until)
+    → advance env u s ≡ some s1
+    → advance env (u + k) (moved t k p l s) ≡ some (moved t k p s1.last s1)
+unfolding advance
+advance_later env t u k p l s s1 htu hk h =
+    elim (advance_did env u s s1 h) [
+      | inl (a, d, hp, hr, hg, e) ↦
+          let before = moved t k p l s in
+          let ep : s1.polled ≡ cond (status env u a) (u + 1) s.polled =
+            ap (λ (x : Stage). x.polled) e in
+          let until : status env u a ≡ true → u + k < env.map.status_until = λ hs.
+            let e1 : s1.polled ≡ u + 1 = ep ∙ ap (λ b. cond b (u + 1) s.polled) hs in
+            let h1 : s1.polled + k ≤ env.map.status_until = hk (omega (e1, htu)) in
+            omega (e1, h1) in
+          let (hr1, hs1) = read_later env u k s.ram s.wram a d hr until in
+          ap (act env (u + k) before) hp
+          ∙ act_read env (u + k) before a d hr1 hg
+          ∙ ap (λ b. some (record (after_read env (u + k) before a d) {
+                polled = cond b (u + k + 1) before.polled;
+              })) hs1
+          ∙ ap (λ n. some (record (after_read env (u + k) before a d) { polled = n }))
+              (poll_later t u k p s.polled (status env u a) htu)
+          ∙ ap (λ (x : Stage). some (moved t k p x.last x)) (sym e)
+      | inr (a, d, hp, ht, hg, e) ↦
+          let before = moved t k p l s in
+          ap (act env (u + k) before) hp
+          ∙ act_write env (u + k) before a d ht hg
+          ∙ ap (λ (x : Stage). some (moved t k p x.last x)) (sym e)
+    ]
+
+grows : (env : Env) (t : ℕ) (s s1 : Stage)
+    → s.polled ≤ t
+    → advance env t s ≡ some s1
+    → s.polled ≤ s1.polled
+grows env t s s1 hp h =
+    elim (advance_did env t s s1 h) [
+      | inl (a, d, _, _, _, e) ↦
+          let one : (b : Bool) → s.polled ≤ cond b (t + 1) s.polled =
+            λ b. elim b as (λ c. s.polled ≤ cond c (t + 1) s.polled) [
+              | true ↦ omega hp
+              | false ↦ omega
+            ] in
+          subst (λ (x : Stage). s.polled ≤ x.polled) (sym e) (one (status env t a))
+      | inr (a, d, _, _, _, e) ↦
+          subst (λ (x : Stage). s.polled ≤ x.polled) (sym e) omega
+    ]
+
+-- A number of cycles, `k` cycles later.
+go_later : (env : Env) (t k p l n : ℕ) (s s1 : Stage)
+    → s.polled ≤ t
+    → s.polled ≤ env.map.status_until
+    → (t < s1.polled → s1.polled + k ≤ env.map.status_until)
+    → go env t n s ≡ some s1
+    → (l1 : ℕ)
+      × (go env (t + k) n (record s { last = l; polled = p }) ≡ some (moved t k p l1 s1))
+      × (0 < n → l1 ≡ s1.last)
+unfolding go
+go_later env t k p l zero s s1 hp hu hk h =
+    let e : s ≡ s1 = go_none env t s s1 h in
+    let early : ltb t s.polled ≡ false = (ltb-eq-false_iff t s.polled).1 hp in
+    (l,
+     ap (λ n. some (record s { last = l; polled = n }))
+         (sym (ap (λ b. cond b (s.polled + k) p) early))
+       ∙ ap (λ (x : Stage). some (moved t k p l x)) e,
+     λ bad. absurd (omega bad))
+go_later env t k p l (suc n) s s1 hp hu hk h =
+    let (m, h1, h2) = go_last env t n s s1 h in
+    let hm = go_polled env t n s m (hp, hu) h1 in
+    let up : m.polled ≤ s1.polled = grows env (t + n) m s1 hm.0 h2 in
+    let hk1 : t < m.polled → m.polled + k ≤ env.map.status_until = λ hl.
+      let hl1 : t < s1.polled = omega (hl, up) in
+      let hl2 = hk hl1 in
+      omega (hl2, up) in
+    let (l1, g, _) = go_later env t k p l n s m hp hu hk1 h1 in
+    let time : t + k + n ≡ t + n + k = omega in
+    (s1.last,
+     go_next env (t + k) n (record s { last = l; polled = p }) (moved t k p l1 m) g
+       ∙ ap (λ u. advance env u (moved t k p l1 m)) time
+       ∙ advance_later env t (t + n) k p l1 m s1 omega hk h2,
+     λ _. refl)
+
+-- ---------------------------------------------------------------------------
+-- Round after round
+-- ---------------------------------------------------------------------------
+
+-- `d` cycles from `t` lead from `s` back to its registers and its memory.
+rounds_on : (env : Env) (t d : ℕ) (s s1 : Stage)
+    → 0 < d
+    → s.polled ≤ t
+    → s.polled ≤ env.map.status_until
+    → go env t d s ≡ some s1
+    → s1.core ≡ s.core
+    → s1.ram ≡ s.ram
+    → s1.wram ≡ s.wram
+    → (n : ℕ)
+    → (t < s1.polled → s1.polled + n * d ≤ env.map.status_until)
+    → go env (t + d) (n * d) s1
+      ≡ some (record s1 { polled = later t (n * d) s1.polled s1.polled })
+unfolding go
+rounds_on env t d s s1 hd hp hu h hc hm hw zero hk =
+    let x = s1.polled in
+    let e : 0 * d ≡ 0 = omega in
+    let one : (b : Bool) → x ≡ cond b (x + 0 * d) x =
+      λ b. elim b as (λ c. x ≡ cond c (x + 0 * d) x) [ | true ↦ omega e | false ↦ refl ] in
+    ap (λ i. go env (t + d) i s1) e
+    ∙ ap (λ n. some (record s1 { polled = n })) (one (ltb t x))
+rounds_on env t d s s1 hd hp hu h hc hm hw (suc n) hk =
+    let x = s1.polled in
+    let e : suc n * d ≡ n * d + d = suc-mul n d in
+    let hk1 : t < x → x + n * d ≤ env.map.status_until = λ hl. let j = hk hl in omega (j, e) in
+    let far = rounds_on env t d s s1 hd hp hu h hc hm hw n hk1 in
+    let y = later t (n * d) x x in
+    let there : Stage = record s1 { polled = y } in
+    let k = d + n * d in
+    let hk2 : t < x → x + k ≤ env.map.status_until = λ hl. let j = hk hl in omega (j, e) in
+    let (l1, g, hl) = go_later env t k y s1.last d s s1 hp hu hk2 h in
+    let same : record s { last = s1.last; polled = y } ≡ there =
+      ap (λ c. record s1 { core = c; ram = s.ram; wram = s.wram; polled = y }) (sym hc)
+      ∙ ap (λ m. record s1 { ram = m; wram = s.wram; polled = y }) (sym hm)
+      ∙ ap (λ m. record s1 { wram = m; polled = y }) (sym hw) in
+    let time : t + d + n * d ≡ t + k = omega in
+    let mark : (b : Bool)
+        → cond b (x + k) (cond b (x + n * d) x) ≡ cond b (x + suc n * d) x =
+      λ b. elim b as (λ c. cond c (x + k) (cond c (x + n * d) x) ≡ cond c (x + suc n * d) x) [
+        | true ↦ omega e
+        | false ↦ refl
+      ] in
+    ap (λ i. go env (t + d) i s1) e
+    ∙ go_append env (t + d) (n * d) d s1 there far
+    ∙ ap (λ u. go env u d there) time
+    ∙ ap (go env (t + k) d) (sym same)
+    ∙ g
+    ∙ ap (λ l. some (moved t k y l s1)) (hl hd)
+    ∙ ap (λ p. some (record s1 { polled = p })) (mark (ltb t x))
+
+-- ---------------------------------------------------------------------------
+-- The registers from their two numbers
+-- ---------------------------------------------------------------------------
+
+halves_8 : (a b c d : ℕ) → a < 256 → c < 256 → a + 256 * b ≡ c + 256 * d → (a ≡ c) × (b ≡ d)
+halves_8 a b c d ha hc h = (omega (ha, hc, h), omega (ha, hc, h))
+
+halves_16 : (a b c d : ℕ) → a < 65536 → c < 65536 → a + 65536 * b ≡ c + 65536 * d
+    → (a ≡ c) × (b ≡ d)
+halves_16 a b c d ha hc h = (omega (ha, hc, h), omega (ha, hc, h))
+
+one_bit : (b c : Bool) → digit b ≡ digit c → b ≡ c
+one_bit true true _ = refl
+one_bit true false h = absurd (omega h)
+one_bit false true h = absurd (omega h)
+one_bit false false _ = refl
+
+-- Registers that say the same, but for the time and what was read last.
+abbrev pub Alike : Regs → Regs → Type 0
+Alike r r1 =
+    ((r.pc ≡ r1.pc) × (r.a ≡ r1.a) × (r.x ≡ r1.x) × (r.y ≡ r1.y))
+    × ((r.p ≡ r1.p) × (r.s ≡ r1.s) × (r.ptr ≡ r1.ptr) × (r.addr_lo ≡ r1.addr_lo)
+        × (r.addr_hi ≡ r1.addr_hi) × (r.«data» ≡ r1.«data») × (r.code ≡ r1.code)
+        × (r.crossed ≡ r1.crossed))
+
+here_alike : (r r1 : Regs) → Fine r → Fine r1 → here_of r ≡ here_of r1
+    → (r.pc ≡ r1.pc) × (r.a ≡ r1.a) × (r.x ≡ r1.x) × (r.y ≡ r1.y)
+unfolding here_of
+here_alike r r1 (ha, hx, _, _, _, hpc, _, _, _, _) (ka, kx, _, _, _, kpc, _, _, _, _) h =
+    let h0 : r.pc + 65536 * (r.a + 256 * (r.x + 256 * r.y))
+        ≡ r1.pc + 65536 * (r1.a + 256 * (r1.x + 256 * r1.y)) = omega h in
+    let (e0, h1) = halves_16 r.pc _ r1.pc _ hpc kpc h0 in
+    let (e1, h2) = halves_8 r.a _ r1.a _ ha ka h1 in
+    let (e2, e3) = halves_8 r.x _ r1.x _ hx kx h2 in
+    (e0, e1, e2, e3)
+
+rest_alike : (r r1 : Regs) → Fine r → Fine r1 → r.code < 256 → r1.code < 256
+    → rest_of r ≡ rest_of r1
+    → (r.p ≡ r1.p) × (r.s ≡ r1.s) × (r.ptr ≡ r1.ptr) × (r.addr_lo ≡ r1.addr_lo)
+      × (r.addr_hi ≡ r1.addr_hi) × (r.«data» ≡ r1.«data») × (r.code ≡ r1.code)
+      × (r.crossed ≡ r1.crossed)
+unfolding rest_of
+rest_alike r r1 (_, _, _, hs, hp, _, ht, hl, hh, hd) (_, _, _, ks, kp, _, kt, kl, kh, kd) hc kc h =
+    let b = digit r.crossed in
+    let c = digit r1.crossed in
+    let h0 : r.p + 256 * (r.s + 256 * (r.ptr + 256 * (r.addr_lo + 256 * (r.addr_hi
+          + 256 * (r.«data» + 256 * (r.code + 256 * b))))))
+        ≡ r1.p + 256 * (r1.s + 256 * (r1.ptr + 256 * (r1.addr_lo + 256 * (r1.addr_hi
+          + 256 * (r1.«data» + 256 * (r1.code + 256 * c)))))) = omega h in
+    let (e0, h1) = halves_8 r.p _ r1.p _ hp kp h0 in
+    let (e1, h2) = halves_8 r.s _ r1.s _ hs ks h1 in
+    let (e2, h3) = halves_8 r.ptr _ r1.ptr _ ht kt h2 in
+    let (e3, h4) = halves_8 r.addr_lo _ r1.addr_lo _ hl kl h3 in
+    let (e4, h5) = halves_8 r.addr_hi _ r1.addr_hi _ hh kh h4 in
+    let (e5, h6) = halves_8 r.«data» _ r1.«data» _ hd kd h5 in
+    let (e6, h7) = halves_8 r.code _ r1.code _ hc kc h6 in
+    (e0, e1, e2, e3, e4, e5, e6, one_bit r.crossed r1.crossed h7)
+
+pub alike : (r r1 : Regs) → Fine r → Fine r1 → r.code < 256 → r1.code < 256
+    → here_of r ≡ here_of r1 → rest_of r ≡ rest_of r1 → Alike r r1
+alike r r1 hf hf1 hc hc1 h k = (here_alike r r1 hf hf1 h, rest_alike r r1 hf hf1 hc hc1 k)
+
+-- Its marks are never the value that stands for no mark.
+pub rest_small : (r : Regs) → Fine r → r.code < 256 → rest_of r ≡ 2 ^ 64 - 1 → ⊥
+unfolding rest_of
+rest_small r (_, _, _, hs, hp, _, ht, hl, hh, hd) hc h =
+    let bit : (b : Bool) → digit b < 2 =
+      λ b. elim b as (λ c. digit c < 2) [ | true ↦ omega | false ↦ omega ] in
+    let hb = bit r.crossed in
+    omega (hp, hs, ht, hl, hh, hd, hc, hb, h)
+
+core_alike : (kind : CpuIntKind) (vec : Bool) (r r1 : Regs) → Alike r r1
+    → core_of (seat_of kind vec r.code) r 0 ≡ core_of (seat_of kind vec r1.code) r1 0
+core_alike kind vec r r1
+    ((e_pc, e_a, e_x, e_y), (e_p, e_s, e_ptr, e_lo, e_hi, e_d, e_code, e_cr)) =
+    let at = λ (z : Regs). core_of (seat_of kind vec z.code) z 0 in
+    ap (λ n. at (record r { a = n })) e_a
+    ∙ ap (λ n. at (record r { a = r1.a; x = n })) e_x
+    ∙ ap (λ n. at (record r { a = r1.a; x = r1.x; y = n })) e_y
+    ∙ ap (λ n. at (record r { a = r1.a; x = r1.x; y = r1.y; s = n })) e_s
+    ∙ ap (λ n. at (record r { a = r1.a; x = r1.x; y = r1.y; s = r1.s; p = n })) e_p
+    ∙ ap (λ n. at (record r { a = r1.a; x = r1.x; y = r1.y; s = r1.s; p = r1.p; pc = n })) e_pc
+    ∙ ap (λ n. at (record r1 {
+          ptr = n; addr_lo = r.addr_lo; addr_hi = r.addr_hi; «data» = r.«data»;
+          crossed = r.crossed; code = r.code;
+        })) e_ptr
+    ∙ ap (λ n. at (record r1 {
+          addr_lo = n; addr_hi = r.addr_hi; «data» = r.«data»; crossed = r.crossed; code = r.code;
+        })) e_lo
+    ∙ ap (λ n. at (record r1 {
+          addr_hi = n; «data» = r.«data»; crossed = r.crossed; code = r.code;
+        })) e_hi
+    ∙ ap (λ n. at (record r1 { «data» = n; crossed = r.crossed; code = r.code })) e_d
+    ∙ ap (λ b. at (record r1 { crossed = b; code = r.code })) e_cr
+    ∙ ap (λ n. at (record r1 { code = n })) e_code
+
+-- ---------------------------------------------------------------------------
+-- More rounds of a loop
+-- ---------------------------------------------------------------------------
+
+pub again_none : (env : Env) (r1 : Regs) (m w : List ℕ) (since n : ℕ)
+    → n ≡ 0
+    → Went env r1 m w (record (again r1 since n) { changed = false }) m w 0
+unfolding Went arrives go
+again_none env r1 m w since n hn kind vec =
+    let d = r1.t - since in
+    let e : n * d ≡ 0 = ap (λ i. i * d) hn ∙ omega in
+    let one : (b : Bool) → r1.polled ≡ cond b (r1.polled + n * d) r1.polled =
+      λ b. elim b as (λ c. r1.polled ≡ cond c (r1.polled + n * d) r1.polled) [
+        | true ↦ omega e
+        | false ↦ refl
+      ] in
+    (0, omega e,
+     ap (λ p. some (record (stage (seat_of kind vec r1.code) r1 m w 0) { polled = p }))
+         (one (ltb since r1.polled)))
+
+pub again_went : (env : Env) (r r1 : Regs) (m w m1 w1 : List ℕ) (since n : ℕ)
+    → Went env r m w r1 m1 w1 0
+    → since ≡ r.t
+    → r.t < r1.t
+    → r.polled ≤ r.t
+    → r.polled ≤ env.map.status_until
+    → Alike r r1
+    → m1 ≡ m
+    → w1 ≡ w
+    → (again r1 since n).polled ≤ env.map.status_until
+    → Went env r1 m1 w1 (record (again r1 since n) { changed = false }) m1 w1 0
+unfolding Went arrives
+again_went env r r1 m w m1 w1 since n h hs ht hp hu ha hm hw hu1 kind vec =
+    let q = seat_of kind vec r.code in
+    let q1 = seat_of kind vec r1.code in
+    let (d, ed, hd) = h kind vec in
+    let x = r1.polled in
+    let e : r1.t - since ≡ d = omega (ed, hs, ht) in
+    let hk : r.t < x → x + n * d ≤ env.map.status_until = λ hl.
+      let on : ltb since x ≡ true = (ltb-eq-true_iff since x).1 (omega (hl, hs)) in
+      let one : (again r1 since n).polled ≡ x + n * d =
+        ap (λ b. cond b (x + n * (r1.t - since)) x) on ∙ ap (λ i. x + n * i) e in
+      omega (one, hu1) in
+    let g = rounds_on env r.t d (stage q r m w 0) (stage q1 r1 m1 w1 0)
+      (omega (ed, ht)) hp hu hd (sym (core_alike kind vec r r1 ha)) hm hw n hk in
+    let after = λ (p : ℕ). record (stage q1 r1 m1 w1 0) { polled = p } in
+    (n * d,
+     ap (λ i. r1.t + n * i) e,
+     ap (λ u. go env u (n * d) (stage q1 r1 m1 w1 0)) ed
+       ∙ g
+       ∙ ap (λ i. some (after (cond (ltb i x) (x + n * d) x))) (sym hs)
+       ∙ ap (λ i. some (after (cond (ltb since x) (x + n * i) x))) (sym e))

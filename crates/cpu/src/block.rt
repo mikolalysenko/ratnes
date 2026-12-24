@@ -4,8 +4,11 @@
 //! as every access hits work RAM, program ROM or plain cartridge RAM. It
 //! stops in front of the first cycle whose access somebody else sees, with
 //! the processor in the state it has at that cycle, so the caller can go on
-//! with `pins` and `clock`.
+//! with `pins` and `clock`. That both do the same is proved: `specs/Block.antt`
+//! says what a run means.
 #![dialect(Rust)]
+
+ghost { from std.Option use some };
 
 use crate::block_ops::{branches, implied, load, modify, stored};
 use crate::decode;
@@ -50,6 +53,14 @@ pub struct Regs {
     pub s: u32,
     pub p: u32,
     pub pc: u32,
+    /// `Cpu`'s latches, which an instruction leaves behind.
+    pub ptr: u32,
+    pub addr_lo: u32,
+    pub addr_hi: u32,
+    pub data: u32,
+    pub crossed: bool,
+    /// The opcode of the last instruction.
+    pub code: u32,
     /// Cycles run so far.
     pub t: u32,
     /// The last access: its address, with `WROTE` for a write.
@@ -57,32 +68,27 @@ pub struct Regs {
     /// One more than the cycle of the last read of the status register, 0 if
     /// there was none.
     pub polled: u32,
+    /// Whether a store has changed a byte since the last jump backwards.
+    pub changed: bool,
 }
 
 /// The registers at the last jump backwards, to find loops that do nothing.
 #[derive(Clone, Copy)]
-pub(crate) struct Turn {
-    /// The registers in one number each, with the program counter.
+struct Turn {
+    /// The registers that a program sees most of, in one number, and the others
+    /// in one more, or `NOWHERE`.
     here: u64,
     rest: u64,
     t: u32,
 }
 
-/// The memories that a run works on.
-pub(crate) struct Mem<'a> {
-    pub(crate) ram: &'a mut [u8; 2048],
-    pub(crate) prg: &'a [u8],
-    pub(crate) wram: &'a mut [u8],
-    pub(crate) map: &'a Map,
-    pub(crate) budget: u32,
-    /// Whether a store has changed a byte since `turn`.
-    pub(crate) changed: bool,
-    pub(crate) turn: Turn,
-}
+/// No registers give this for `Turn::rest`.
+const NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 
-/// How an instruction ended: whole, not begun, or in front of one of its
-/// later cycles.
+/// How an instruction ended: whole, whole after a jump backwards, not begun, or
+/// in front of one of its later cycles.
 const WHOLE: u32 = 0;
+const BACK: u32 = 0xFE;
 const UNBEGUN: u32 = 0xFF;
 
 /// What a run did.
@@ -97,20 +103,34 @@ pub struct Ran {
     pub polled: u32,
 }
 
+/// The byte at `addr`, or `MISS` if that isn't plain memory.
 #[inline(always)]
-fn look(m: &Mem, addr: u32) -> u32 {
+fn look(ram: &[u8; 2048], prg: &[u8], wram: &[u8], map: &Map, addr: u32) -> u32
+    requires { addr < 65536 }
+    ensures {
+        (result ≡ 256)
+        ⊎ specs.block_stage.Reads (specs.block.env prg.now map.now) ram.now wram.now addr result
+    }
+{
     if addr >= 0x8000 {
-        let page = m.map.prg[((addr >> 12) & 7) as usize] as usize;
+        let page = map.prg[((addr >> 12) & 7) as usize] as usize;
         let at = page.wrapping_add((addr & 0xFFF) as usize);
-        if at < m.prg.len() { m.prg[at] as u32 } else { MISS }
+        if at < prg.len() { prg[at] as u32 } else { MISS }
     } else if addr < 0x2000 {
-        m.ram[(addr & 0x7FF) as usize] as u32
+        ram[(addr & 0x7FF) as usize] as u32
     } else {
-        look_far(m.wram, m.map, addr)
+        look_far(wram, map, addr)
     }
 }
 
-fn look_far(wram: &[u8], map: &Map, addr: u32) -> u32 {
+fn look_far(wram: &[u8], map: &Map, addr: u32) -> u32
+    requires { (8192 ≤ addr) × (addr < 32768) }
+    ensures {
+        (result ≡ 256)
+        ⊎ ((prg ram : List ℕ)
+            → specs.block_stage.Reads (specs.block.env prg map.now) ram wram.now addr result)
+    }
+{
     if addr < 0x6000 {
         return MISS;
     }
@@ -121,11 +141,16 @@ fn look_far(wram: &[u8], map: &Map, addr: u32) -> u32 {
 
 /// Whether a store to `addr` is plain.
 #[inline(always)]
-fn takes(m: &Mem, addr: u32) -> bool {
-    if addr < 0x2000 { true } else { takes_far(m.wram, m.map, addr) }
+fn takes(wram: &[u8], map: &Map, addr: u32) -> bool
+    ensures { result ≡ specs.block.takes map.now wram.now addr }
+{
+    if addr < 0x2000 { true } else { takes_far(wram, map, addr) }
 }
 
-fn takes_far(wram: &[u8], map: &Map, addr: u32) -> bool {
+fn takes_far(wram: &[u8], map: &Map, addr: u32) -> bool
+    requires { 8192 ≤ addr }
+    ensures { result ≡ specs.block.takes map.now wram.now addr }
+{
     if addr < 0x6000 || addr >= 0x8000 || !map.wram_writes {
         return false;
     }
@@ -135,37 +160,60 @@ fn takes_far(wram: &[u8], map: &Map, addr: u32) -> bool {
 
 /// Stores a byte where `takes` holds.
 #[inline(always)]
-fn put(m: &mut Mem, addr: u32, value: u32) {
+fn put(r: &mut Regs, ram: &mut [u8; 2048], wram: &mut [u8], map: &Map, addr: u32, value: u32)
+    requires { (value < 256) × (specs.block.takes map.now wram.old addr ≡ true) }
+    ensures memory {
+        (ram.new ≡ specs.block.put_ram ram.old addr value)
+        × (wram.new ≡ specs.block.put_wram map.now wram.old addr value)
+    }
+    ensures notice {
+        (r.new ≡ record r.old { changed = r.new.changed })
+        × (r.new.changed ≡ false
+            → (r.old.changed ≡ false) × (ram.new ≡ ram.old) × (wram.new ≡ wram.old))
+    }
+{
     if addr < 0x2000 {
         let at = (addr & 0x7FF) as usize;
-        m.changed = m.changed || m.ram[at] != value as u8;
-        m.ram[at] = value as u8;
+        r.changed = r.changed || ram[at] != value as u8;
+        ram[at] = value as u8;
     } else {
-        let page = m.map.wram[((addr >> 12) & 1) as usize] as usize;
-        m.changed = true;
-        m.wram[page.wrapping_add((addr & 0xFFF) as usize)] = value as u8;
+        let page = map.wram[((addr >> 12) & 1) as usize] as usize;
+        r.changed = true;
+        wram[page.wrapping_add((addr & 0xFFF) as usize)] = value as u8;
     }
 }
 
 /// The three bytes at `pc`, or `NONE` if one of them isn't plain.
 #[inline(always)]
-fn fetch(m: &Mem, pc: u32) -> u32 {
+fn fetch(ram: &[u8; 2048], prg: &[u8], wram: &[u8], map: &Map, pc: u32) -> u32
+    requires { pc < 65536 }
+    ensures {
+        (result ≡ 4294967295)
+        ⊎ specs.block_stage.Word (specs.block.env prg.now map.now) ram.now wram.now pc result
+    }
+{
     if pc >= 0x8000 && (pc & 0xFFF) <= 0xFFD {
-        let page = m.map.prg[((pc >> 12) & 7) as usize] as usize;
+        let page = map.prg[((pc >> 12) & 7) as usize] as usize;
         let at = page.wrapping_add((pc & 0xFFF) as usize);
-        if at.wrapping_add(2) < m.prg.len() {
-            return (m.prg[at] as u32) | ((m.prg[at + 1] as u32) << 8) | ((m.prg[at + 2] as u32) << 16);
+        if at.wrapping_add(2) < prg.len() {
+            return (prg[at] as u32) | ((prg[at + 1] as u32) << 8) | ((prg[at + 2] as u32) << 16);
         }
         return NONE;
     }
-    fetch_far(m, pc)
+    fetch_far(ram, prg, wram, map, pc)
 }
 
-fn fetch_far(m: &Mem, pc: u32) -> u32 {
-    let op = look(m, pc);
-    let lo = look(m, pc.wrapping_add(1) & 0xFFFF);
-    let hi = look(m, pc.wrapping_add(2) & 0xFFFF);
-    if (op | lo | hi) & MISS != 0 {
+fn fetch_far(ram: &[u8; 2048], prg: &[u8], wram: &[u8], map: &Map, pc: u32) -> u32
+    requires { pc < 65536 }
+    ensures {
+        (result ≡ 4294967295)
+        ⊎ specs.block_stage.Word (specs.block.env prg.now map.now) ram.now wram.now pc result
+    }
+{
+    let op = look(ram, prg, wram, map, pc);
+    let lo = look(ram, prg, wram, map, pc.wrapping_add(1) & 0xFFFF);
+    let hi = look(ram, prg, wram, map, pc.wrapping_add(2) & 0xFFFF);
+    if op == MISS || lo == MISS || hi == MISS {
         return NONE;
     }
     op | (lo << 8) | (hi << 16)
@@ -173,49 +221,93 @@ fn fetch_far(m: &Mem, pc: u32) -> u32 {
 
 /// The zero page and the stack.
 #[inline(always)]
-fn low(m: &Mem, at: u32) -> u32 {
-    m.ram[(at & 0x1FF) as usize] as u32
+fn low(ram: &[u8; 2048], at: u32) -> u32
+    requires { at < 512 }
+    ensures { (result < 256) × specs.block_stage.Low ram.now at result }
+{
+    ram[(at & 0x1FF) as usize] as u32
 }
 
 #[inline(always)]
-fn put_low(m: &mut Mem, at: u32, value: u32) {
+fn put_low(r: &mut Regs, ram: &mut [u8; 2048], at: u32, value: u32)
+    requires { (at < 512) × (value < 256) }
+    ensures memory { ram.new ≡ specs.block.put_ram ram.old at value }
+    ensures notice {
+        (r.new ≡ record r.old { changed = r.new.changed })
+        × (r.new.changed ≡ false → (r.old.changed ≡ false) × (ram.new ≡ ram.old))
+    }
+{
     let at = (at & 0x1FF) as usize;
-    m.changed = m.changed || m.ram[at] != value as u8;
-    m.ram[at] = value as u8;
+    r.changed = r.changed || ram[at] != value as u8;
+    ram[at] = value as u8;
 }
 
-fn regs_of(cpu: &Cpu) -> Regs {
+fn regs_of(cpu: &Cpu) -> Regs
+    ensures {
+        result ≡ record {
+            a = cpu.now.a; x = cpu.now.x; y = cpu.now.y; s = cpu.now.s; p = cpu.now.p;
+            pc = cpu.now.pc; ptr = cpu.now.ptr; addr_lo = cpu.now.addr_lo;
+            addr_hi = cpu.now.addr_hi; «data» = cpu.now.«data»; crossed = cpu.now.crossed;
+            code = 0; t = 0; last = 0; polled = 0; changed = false
+        }
+    }
+{
     Regs {
         a: cpu.a as u32, x: cpu.x as u32, y: cpu.y as u32,
         s: cpu.s as u32, p: cpu.p as u32, pc: cpu.pc as u32,
-        t: 0, last: 0, polled: 0,
+        ptr: cpu.ptr as u32, addr_lo: cpu.addr_lo as u32, addr_hi: cpu.addr_hi as u32,
+        data: cpu.data as u32, crossed: cpu.crossed,
+        code: 0, t: 0, last: 0, polled: 0, changed: false,
     }
 }
 
-fn put_regs(cpu: &mut Cpu, r: &Regs) {
+fn put_regs(cpu: &mut Cpu, r: &Regs)
+    requires { specs.block_stage.Fine r.now }
+    ensures {
+        cpu.new ≡ record cpu.old {
+            a = r.now.a; x = r.now.x; y = r.now.y; s = r.now.s; p = r.now.p; pc = r.now.pc;
+            ptr = r.now.ptr; addr_lo = r.now.addr_lo; addr_hi = r.now.addr_hi;
+            «data» = r.now.«data»; crossed = r.now.crossed
+        }
+    }
+{
     cpu.a = r.a as u8;
     cpu.x = r.x as u8;
     cpu.y = r.y as u8;
     cpu.s = r.s as u8;
     cpu.p = r.p as u8;
     cpu.pc = r.pc as u16;
+    cpu.ptr = r.ptr as u8;
+    cpu.addr_lo = r.addr_lo as u8;
+    cpu.addr_hi = r.addr_hi as u8;
+    cpu.data = r.data as u8;
+    cpu.crossed = r.crossed;
 }
 
 /// Whether a run may start: at an instruction, with no interrupt due.
-pub fn ready(cpu: &Cpu, nmi: bool, irq: bool) -> bool {
+pub fn ready(cpu: &Cpu, nmi: bool, irq: bool) -> bool
+    ensures { result ≡ true → specs.block.may_start cpu.now nmi irq ≡ true }
+{
     cpu.sync() && !cpu.nmi_pending && !(nmi && !cpu.nmi_prev) && !cpu.reset_prev
+        && !cpu.run_nmi && !cpu.run_irq
         && !((irq || cpu.irq_line) && cpu.p & 0x04 == 0)
 }
 
-/// Sets what the interrupt lines leave in the processor after a run.
-pub fn hold_lines(cpu: &mut Cpu, nmi: bool, irq: bool) {
+/// Sets what the interrupt lines leave in the processor after a run of at least
+/// one cycle.
+pub fn hold_lines(cpu: &mut Cpu, nmi: bool, irq: bool)
+    ensures { cpu.new ≡ specs.block.hold cpu.old nmi irq }
+{
     cpu.nmi_prev = nmi;
     cpu.irq_line = irq;
 }
 
 /// Ends an instruction of `bytes` bytes and `cycles` cycles.
 #[inline(always)]
-fn done(r: &mut Regs, bytes: u32, cycles: u32, last: u32) -> u32 {
+fn done(r: &mut Regs, bytes: u32, cycles: u32, last: u32) -> u32
+    requires { r.old.t + cycles < 2 ^ 32 }
+    ensures { (r.new ≡ specs.block_stage.mid r.old bytes cycles last) × (result ≡ 0) }
+{
     r.pc = r.pc.wrapping_add(bytes) & 0xFFFF;
     r.t = r.t.wrapping_add(cycles);
     r.last = last;
@@ -224,7 +316,10 @@ fn done(r: &mut Regs, bytes: u32, cycles: u32, last: u32) -> u32 {
 
 /// Stops an instruction in front of its cycle `step`.
 #[inline(always)]
-fn held(r: &mut Regs, bytes: u32, step: u32, last: u32) -> u32 {
+fn held(r: &mut Regs, bytes: u32, step: u32, last: u32) -> u32
+    requires { r.old.t + step < 2 ^ 32 }
+    ensures { (r.new ≡ specs.block_stage.mid r.old bytes step last) × (result ≡ step) }
+{
     r.pc = r.pc.wrapping_add(bytes) & 0xFFFF;
     r.t = r.t.wrapping_add(step);
     r.last = last;
@@ -233,343 +328,764 @@ fn held(r: &mut Regs, bytes: u32, step: u32, last: u32) -> u32 {
 
 /// The address `n` bytes on from the instruction.
 #[inline(always)]
-fn ahead(r: &Regs, n: u32) -> u32 {
+fn ahead(r: &Regs, n: u32) -> u32
+    ensures { result ≡ (r.now.pc + n) % 65536 }
+{
     r.pc.wrapping_add(n) & 0xFFFF
-}
-
-#[inline(always)]
-fn zero_page(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, op: u8, at: u32, kind: u32, extra: u32) -> u32 {
-    cpu.addr_lo = at as u8;
-    if kind == READ {
-        load(r, op, low(m, at), 0, 0);
-        return done(r, 2, 3 + extra, at);
-    }
-    if kind == WRITE {
-        let v = stored(r, op);
-        put_low(m, at, v);
-        return done(r, 2, 3 + extra, at | WROTE);
-    }
-    let v = modify(r, op, low(m, at));
-    put_low(m, at, v);
-    cpu.data = v as u8;
-    done(r, 2, 5 + extra, at | WROTE)
 }
 
 const READ: u32 = 0;
 const WRITE: u32 = 1;
 const MODIFY: u32 = 2;
 
+/// The end of an instruction on the zero page, after `2 + extra` cycles.
 #[inline(always)]
-fn absolute(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, op: u8, at: u32, kind: u32) -> u32 {
-    cpu.addr_lo = at as u8;
-    cpu.addr_hi = (at >> 8) as u8;
-    if kind == READ && at & 0xE007 == 0x2002 && r.t.wrapping_add(3) < m.map.status_until {
-        load(r, op, m.map.status as u32, 0, 0);
+fn zero_page(r: &mut Regs, ram: &mut [u8; 2048], op: u8, at: u32, kind: u32, extra: u32) -> u32
+    requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    requires small { (at < 256) × (extra ≤ 1) }
+    ensures whole { result ≡ 0 }
+    ensures arrive {
+        specs.block_stage.ReachedLow kind op at (2 + extra)
+            (record (specs.block_stage.mid r.old 2 (2 + extra) 0) { addr_lo = at }) ram.old
+            r.new ram.new 0
+    }
+    ensures kept {
+        (irq : Bool) (wram : List ℕ)
+        → specs.block_stage.Kept irq 8 r.old ram.old wram r.new ram.new wram
+    }
+{
+    r.addr_lo = at;
+    if kind == READ {
+        load(r, op, low(ram, at));
+        return done(r, 2, 3 + extra, at);
+    }
+    if kind == WRITE {
+        let v = stored(r, op);
+        put_low(r, ram, at, v);
+        return done(r, 2, 3 + extra, at | WROTE);
+    }
+    let v = modify(r, op, low(ram, at));
+    put_low(r, ram, at, v);
+    r.data = v;
+    done(r, 2, 5 + extra, at | WROTE)
+}
+
+/// The end of an instruction with an absolute address, which may be the status
+/// register's.
+#[inline(always)]
+fn absolute(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, op: u8, at: u32, kind: u32) -> u32
+    requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    requires small { at < 65536 }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ 3) }
+    ensures arrive {
+        specs.block_stage.Reached (specs.block.env prg.now map.now) kind op at 3
+            (record (specs.block_stage.mid r.old 3 3 ((r.old.pc + 2) % 65536)) {
+                addr_lo = at % 256; addr_hi = at / 256
+            })
+            ram.old wram.old r.new ram.new wram.new result
+    }
+    ensures kept {
+        (irq : Bool)
+        → specs.block_stage.Kept irq 8 r.old ram.old wram.old r.new ram.new wram.new
+    }
+{
+    r.addr_lo = at & 0xFF;
+    r.addr_hi = at >> 8;
+    if kind == READ && at & 0xE007 == 0x2002 && r.t.wrapping_add(3) < map.status_until {
+        load(r, op, map.status as u32);
         r.polled = r.t.wrapping_add(4);
         return done(r, 3, 4, at);
     }
-    reach(r, cpu, m, op, at, kind, 3, 3, ahead(r, 2))
-}
-
-/// Called after a jump backwards. If the registers are what they were at the
-/// last one, and memory too, the loop goes on like this forever: runs it as
-/// often as fits.
-#[inline(always)]
-fn turn(r: &mut Regs, m: &mut Mem) {
-    stir(r, m);
-    let here = (r.pc as u64) | ((r.a as u64) << 16) | ((r.x as u64) << 24) | ((r.y as u64) << 32);
-    let rest = (r.p as u64) | ((r.s as u64) << 16);
-    if here == m.turn.here && rest == m.turn.rest && !m.changed {
-        repeat(r, m);
-    }
-    m.turn = Turn { here, rest, t: r.t };
-    m.changed = false;
-}
-
-fn repeat(r: &mut Regs, m: &Mem) {
-    let round = r.t.wrapping_sub(m.turn.t);
-    if round == 0 || r.t.wrapping_add(LONGEST) > m.budget {
-        return;
-    }
-    let mut n = (m.budget - LONGEST - r.t) / round;
-    let polls = r.polled > m.turn.t;
-    if polls {
-        let fits = (m.map.status_until - r.polled) / round;
-        n = if fits < n { fits } else { n };
-        r.polled = r.polled.wrapping_add(n.wrapping_mul(round));
-    }
-    r.t = r.t.wrapping_add(n.wrapping_mul(round));
+    let last = ahead(r, 2);
+    reach(r, ram, prg, wram, map, op, at, kind, 3, 3, last)
 }
 
 /// The end of an instruction whose address is known: `step` cycles are over,
 /// the last of them at `last`.
 #[inline(always)]
-fn reach(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, op: u8, at: u32, kind: u32, bytes: u32, step: u32, last: u32) -> u32 {
+fn reach(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, op: u8, at: u32, kind: u32, bytes: u32, step: u32, last: u32) -> u32
+    requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    requires small { (at < 65536) × (1 ≤ step) × (step ≤ 5) }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ step) }
+    ensures arrive {
+        specs.block_stage.Reached (specs.block.env prg.now map.now) kind op at step
+            (specs.block_stage.mid r.old bytes step last) ram.old wram.old
+            r.new ram.new wram.new result
+    }
+    ensures kept {
+        (irq : Bool)
+        → specs.block_stage.Kept irq 8 r.old ram.old wram.old r.new ram.new wram.new
+    }
+{
     if kind == READ {
-        let v = look(m, at);
+        let v = look(ram, prg, wram, map, at);
         if v == MISS {
             return held(r, bytes, step, last);
         }
-        load(r, op, v, 0, 0);
+        load(r, op, v);
         return done(r, bytes, step + 1, at);
     }
-    if !takes(m, at) {
+    if !takes(wram, map, at) {
         return held(r, bytes, step, last);
     }
     if kind == WRITE {
         let v = stored(r, op);
-        put(m, at, v);
+        put(r, ram, wram, map, at, v);
         return done(r, bytes, step + 1, at | WROTE);
     }
-    let v = modify(r, op, look(m, at));
-    put(m, at, v);
-    cpu.data = v as u8;
+    let v = look(ram, prg, wram, map, at);
+    if v == MISS {
+        return held(r, bytes, step, last);
+    }
+    let v = modify(r, op, v);
+    put(r, ram, wram, map, at, v);
+    r.data = v;
     done(r, bytes, step + 3, at | WROTE)
 }
 
 /// An index added to a base: the cycle that reads before the carry is in is
 /// left out of a load that needs none.
 #[inline(always)]
-fn indexed(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, op: u8, base: u32, index: u32, kind: u32, bytes: u32, step: u32, last: u32) -> u32 {
+fn indexed(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, op: u8, base: u32, index: u32, kind: u32, bytes: u32, step: u32, last: u32) -> u32
+    requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    requires small { (base < 65536) × (index < 256) × (1 ≤ step) × (step ≤ 4) }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ step) ⊎ (result ≡ step + 1) }
+    ensures arrive {
+        specs.block_stage.Indexed (specs.block.env prg.now map.now) kind op step
+            (record (specs.block_stage.mid r.old bytes step last) {
+                addr_lo = (base % 256 + index) % 256; addr_hi = base / 256;
+                crossed = leb 256 (base % 256 + index)
+            })
+            ram.old wram.old r.new ram.new wram.new result
+    }
+    ensures kept {
+        (irq : Bool)
+        → specs.block_stage.Kept irq 8 r.old ram.old wram.old r.new ram.new wram.new
+    }
+{
     let sum = (base & 0xFF) + index;
     let at = (base + index) & 0xFFFF;
-    let early = (base & 0xFF00) | (sum & 0xFF);
-    cpu.addr_lo = sum as u8;
-    cpu.crossed = sum > 0xFF;
+    r.addr_lo = sum & 0xFF;
+    r.crossed = sum > 0xFF;
     if kind == READ && sum <= 0xFF {
-        cpu.addr_hi = (at >> 8) as u8;
-        return reach(r, cpu, m, op, at, READ, bytes, step, last);
+        r.addr_hi = at >> 8;
+        return reach(r, ram, prg, wram, map, op, at, kind, bytes, step, last);
     }
+    let early = (base & 0xFF00) | (sum & 0xFF);
     // A load whose first read goes nowhere: games count from 0x5FFF.
-    let nowhere = kind == READ && m.map.hollow && early >= 0x4020 && early < 0x6000 && look(m, at) != MISS;
-    if !nowhere && look(m, early) == MISS || kind == WRITE && op >= decode::OP_SHA && op <= decode::OP_TAS {
-        cpu.addr_hi = (base >> 8) as u8;
+    let nowhere = kind == READ && map.hollow && early >= 0x4020 && early < 0x6000 && look(ram, prg, wram, map, at) != MISS;
+    if !nowhere && look(ram, prg, wram, map, early) == MISS {
+        r.addr_hi = base >> 8;
         return held(r, bytes, step, last);
     }
-    cpu.addr_hi = (at >> 8) as u8;
+    r.addr_hi = at >> 8;
     if kind == WRITE {
-        cpu.data = stored(r, op) as u8;
+        r.data = stored(r, op);
     }
-    reach(r, cpu, m, op, at, kind, bytes, step + 1, early)
+    reach(r, ram, prg, wram, map, op, at, kind, bytes, step + 1, early)
 }
 
+/// The address is in the zero page at `lo` with X added.
 #[inline(always)]
-fn by_pointer_x(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, op: u8, lo: u32, kind: u32) -> u32 {
+fn by_pointer_x(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, op: u8, lo: u32, kind: u32) -> u32
+    requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    requires small { lo < 256 }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ 5) }
+    ensures arrive {
+        specs.block_stage.PointedX (specs.block.env prg.now map.now) kind op
+            (record (specs.block_stage.mid r.old 2 2 ((r.old.pc + 1) % 65536)) { ptr = lo })
+            ram.old wram.old r.new ram.new wram.new result
+    }
+    ensures kept {
+        (irq : Bool)
+        → specs.block_stage.Kept irq 8 r.old ram.old wram.old r.new ram.new wram.new
+    }
+{
     let ptr = (lo + r.x) & 0xFF;
     let second = (ptr + 1) & 0xFF;
-    let at = low(m, ptr) | (low(m, second) << 8);
-    cpu.ptr = ptr as u8;
-    cpu.addr_lo = at as u8;
-    cpu.addr_hi = (at >> 8) as u8;
-    reach(r, cpu, m, op, at, kind, 2, 5, second)
+    r.ptr = ptr;
+    r.addr_lo = low(ram, ptr);
+    r.addr_hi = low(ram, second);
+    let at = r.addr_lo | (r.addr_hi << 8);
+    reach(r, ram, prg, wram, map, op, at, kind, 2, 5, second)
 }
 
+/// The address is what the zero page has at `lo`, with Y added.
 #[inline(always)]
-fn by_pointer_y(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, op: u8, lo: u32, kind: u32) -> u32 {
+fn by_pointer_y(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, op: u8, lo: u32, kind: u32) -> u32
+    requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    requires small { lo < 256 }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ 4) ⊎ (result ≡ 5) }
+    ensures arrive {
+        specs.block_stage.PointedY (specs.block.env prg.now map.now) kind op
+            (record (specs.block_stage.mid r.old 2 2 ((r.old.pc + 1) % 65536)) { ptr = lo })
+            ram.old wram.old r.new ram.new wram.new result
+    }
+    ensures kept {
+        (irq : Bool)
+        → specs.block_stage.Kept irq 8 r.old ram.old wram.old r.new ram.new wram.new
+    }
+{
     let second = (lo + 1) & 0xFF;
-    let base = low(m, lo) | (low(m, second) << 8);
-    cpu.ptr = lo as u8;
+    let base = low(ram, lo) | (low(ram, second) << 8);
+    r.ptr = lo;
     let y = r.y;
-    indexed(r, cpu, m, op, base, y, kind, 2, 4, second)
+    indexed(r, ram, prg, wram, map, op, base, y, kind, 2, 4, second)
 }
 
+/// An instruction without an operand in memory: `lo` is the byte after the
+/// opcode.
 #[inline(always)]
-fn relative(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, op: u8, lo: u32) -> u32 {
+fn direct(r: &mut Regs, map: &Map, op: u8) -> u32
+    requires { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ 255) }
+    ensures arrive {
+        (result ≡ 255)
+        ⊎ ((prg ram wram : List ℕ)
+            → ((v : ℕ) × specs.block_stage.Reads (specs.block.env prg map.now) ram wram ((r.old.pc + 1) % 65536) v)
+            → specs.block_stage.Began (specs.block.env prg map.now) 0 op r.old ram wram r.new ram wram 0)
+    }
+    ensures none { result ≡ 255 → r.new ≡ r.old }
+    ensures kept {
+        (result ≡ 255)
+        ⊎ ((ram wram : List ℕ) → specs.block_stage.Kept map.now.irq 8 r.old ram wram r.new ram wram)
+    }
+{
+    if map.irq && op == decode::OP_CLI {
+        return UNBEGUN;
+    }
+    implied(r, op);
+    let last = ahead(r, 1);
+    done(r, 1, 2, last)
+}
+
+/// A load of the byte after the opcode.
+#[inline(always)]
+fn immediate(r: &mut Regs, op: u8, lo: u32) -> u32
+    requires { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) × (lo < 256) }
+    ensures whole { result ≡ 0 }
+    ensures arrive {
+        (env : specs.block.Env) (ram wram : List ℕ)
+        → specs.block.plain env ram wram ((r.old.pc + 1) % 65536) ≡ some lo
+        → specs.block_stage.Began env 1 op r.old ram wram r.new ram wram 0
+    }
+    ensures kept {
+        (irq : Bool) (ram wram : List ℕ)
+        → specs.block_stage.Kept irq 8 r.old ram wram r.new ram wram
+    }
+{
+    load(r, op, lo);
+    let last = ahead(r, 1);
+    done(r, 2, 2, last)
+}
+
+/// A branch by `lo` bytes.
+#[inline(always)]
+fn relative(r: &mut Regs, ram: &[u8; 2048], prg: &[u8], wram: &[u8], map: &Map, op: u8, lo: u32) -> u32
+    requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) × (lo < 256) }
+    requires branch { (62 ≤ op) × (op ≤ 69) }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ 254) ⊎ (result ≡ 255) }
+    ensures arrive {
+        let env = specs.block.env prg.now map.now in
+        (result ≡ 255)
+        ⊎ (specs.block.plain env ram.now wram.now ((r.old.pc + 1) % 65536) ≡ some lo
+            → ((v : ℕ) × specs.block_stage.Reads env ram.now wram.now ((r.old.pc + 2) % 65536) v)
+            → specs.block_stage.Began env 25 op r.old ram.now wram.now r.new ram.now wram.now 0)
+    }
+    ensures none { result ≡ 255 → r.new ≡ r.old }
+    ensures kept {
+        (result ≡ 255)
+        ⊎ ((irq : Bool) (ram wram : List ℕ) → specs.block_stage.Kept irq 8 r.old ram wram r.new ram wram)
+    }
+{
     if !branches(r.p, op) {
         let last = ahead(r, 1);
         return done(r, 2, 2, last);
     }
     let from = ahead(r, 2);
     let to = from.wrapping_add(lo).wrapping_sub((lo & 0x80) << 1) & 0xFFFF;
-    cpu.data = lo as u8;
-    cpu.addr_hi = (to >> 8) as u8;
-    r.pc = to;
-    let end = if (to ^ from) & 0xFF00 == 0 {
-        done(r, 0, 3, from)
-    } else {
-        done(r, 0, 4, (from & 0xFF00) | (to & 0xFF))
-    };
-    if lo >= 0x80 {
-        turn(r, m);
+    let mut last = from;
+    let mut cycles: u32 = 3;
+    if (to ^ from) & 0xFF00 != 0 {
+        last = (from & 0xFF00) | (to & 0xFF);
+        if look(ram, prg, wram, map, last) == MISS {
+            return UNBEGUN;
+        }
+        cycles = 4;
     }
-    end
+    r.data = lo;
+    r.addr_hi = to >> 8;
+    r.pc = to;
+    done(r, 0, cycles, last);
+    if lo >= 0x80 { BACK } else { WHOLE }
 }
 
-fn jump_indirect(r: &mut Regs, cpu: &mut Cpu, m: &Mem, at: u32) -> u32 {
+#[inline(always)]
+fn jump(r: &mut Regs, to: u32) -> u32
+    requires { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) × (to < 65536) }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ 254) }
+    ensures arrive {
+        (env : specs.block.Env) (ram wram : List ℕ) (op : ℕ)
+        → specs.block.plain env ram wram ((r.old.pc + 1) % 65536) ≡ some (to % 256)
+        → specs.block.plain env ram wram ((r.old.pc + 2) % 65536) ≡ some (to / 256)
+        → specs.block_stage.Began env 26 op r.old ram wram r.new ram wram 0
+    }
+    ensures kept {
+        (irq : Bool) (ram wram : List ℕ)
+        → specs.block_stage.Kept irq 8 r.old ram wram r.new ram wram
+    }
+{
+    let last = ahead(r, 2);
+    r.addr_lo = to & 0xFF;
+    r.pc = to;
+    done(r, 0, 3, last);
+    if to < last { BACK } else { WHOLE }
+}
+
+/// A jump to the address at `at`.
+fn jump_indirect(r: &mut Regs, ram: &[u8; 2048], prg: &[u8], wram: &[u8], map: &Map, at: u32) -> u32
+    requires { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) × (at < 65536) }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ 255) }
+    ensures arrive {
+        let env = specs.block.env prg.now map.now in
+        (result ≡ 255)
+        ⊎ ((op : ℕ)
+            → specs.block.plain env ram.now wram.now ((r.old.pc + 1) % 65536) ≡ some (at % 256)
+            → specs.block.plain env ram.now wram.now ((r.old.pc + 2) % 65536) ≡ some (at / 256)
+            → specs.block_stage.Began env 27 op r.old ram.now wram.now r.new ram.now wram.now 0)
+    }
+    ensures none { result ≡ 255 → r.new ≡ r.old }
+    ensures kept {
+        (result ≡ 255)
+        ⊎ ((irq : Bool) (ram wram : List ℕ) → specs.block_stage.Kept irq 8 r.old ram wram r.new ram wram)
+    }
+{
     let second = (at & 0xFF00) | ((at + 1) & 0xFF);
-    let to = look(m, at);
-    let high = look(m, second);
-    if (to | high) & MISS != 0 {
+    let to = look(ram, prg, wram, map, at);
+    let high = look(ram, prg, wram, map, second);
+    if to == MISS || high == MISS {
         return UNBEGUN;
     }
-    cpu.addr_lo = second as u8;
-    cpu.addr_hi = (at >> 8) as u8;
-    cpu.data = to as u8;
+    r.addr_lo = second & 0xFF;
+    r.addr_hi = at >> 8;
+    r.data = to;
     r.pc = to | (high << 8);
     done(r, 0, 5, second)
 }
 
+/// A call of the routine at `to`.
 #[inline(always)]
-fn call(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, to: u32) -> u32 {
+fn call(r: &mut Regs, ram: &mut [u8; 2048], to: u32) -> u32
+    requires { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) × (to < 65536) }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ 255) }
+    ensures arrive {
+        (result ≡ 255)
+        ⊎ ((env : specs.block.Env) (wram : List ℕ) (op : ℕ)
+            → specs.block.plain env ram.old wram ((r.old.pc + 1) % 65536) ≡ some (to % 256)
+            → specs.block.plain env ram.old wram ((r.old.pc + 2) % 65536) ≡ some (to / 256)
+            → specs.block_stage.Began env 28 op r.old ram.old wram r.new ram.new wram 0)
+    }
+    ensures none { result ≡ 255 → (r.new ≡ r.old) × (ram.new ≡ ram.old) }
+    ensures kept {
+        (result ≡ 255)
+        ⊎ ((irq : Bool) (wram : List ℕ) → specs.block_stage.Kept irq 8 r.old ram.old wram r.new ram.new wram)
+    }
+{
     let back = ahead(r, 2);
     if back < 0x2000 {
         // The return address may land on the operand.
         return UNBEGUN;
     }
-    put_low(m, 0x100 | r.s, back >> 8);
-    put_low(m, 0x100 | (r.s.wrapping_sub(1) & 0xFF), back);
+    put_low(r, ram, 0x100 | r.s, back >> 8);
+    put_low(r, ram, 0x100 | (r.s.wrapping_sub(1) & 0xFF), back & 0xFF);
     r.s = r.s.wrapping_sub(2) & 0xFF;
-    cpu.addr_lo = to as u8;
+    r.addr_lo = to & 0xFF;
     r.pc = to;
     done(r, 0, 6, back)
 }
 
+/// The return from a call.
 #[inline(always)]
-fn back(r: &mut Regs, cpu: &mut Cpu, m: &Mem) -> u32 {
-    let lo = low(m, 0x100 | ((r.s + 1) & 0xFF));
-    let to = lo | (low(m, 0x100 | ((r.s + 2) & 0xFF)) << 8);
-    if look(m, to) == MISS {
+fn back(r: &mut Regs, ram: &[u8; 2048], prg: &[u8], wram: &[u8], map: &Map) -> u32
+    requires { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ 255) }
+    ensures arrive {
+        let env = specs.block.env prg.now map.now in
+        (result ≡ 255)
+        ⊎ ((op : ℕ)
+            → ((v : ℕ) × specs.block_stage.Reads env ram.now wram.now ((r.old.pc + 1) % 65536) v)
+            → specs.block_stage.Began env 29 op r.old ram.now wram.now r.new ram.now wram.now 0)
+    }
+    ensures none { result ≡ 255 → r.new ≡ r.old }
+    ensures kept {
+        (result ≡ 255)
+        ⊎ ((irq : Bool) (ram wram : List ℕ) → specs.block_stage.Kept irq 8 r.old ram wram r.new ram wram)
+    }
+{
+    let lo = low(ram, 0x100 | ((r.s + 1) & 0xFF));
+    let to = lo | (low(ram, 0x100 | ((r.s + 2) & 0xFF)) << 8);
+    if look(ram, prg, wram, map, to) == MISS {
         return UNBEGUN;
     }
     r.s = (r.s + 2) & 0xFF;
-    cpu.addr_lo = lo as u8;
+    r.addr_lo = lo;
     r.pc = to;
     done(r, 1, 6, to)
 }
 
-fn from_interrupt(r: &mut Regs, cpu: &mut Cpu, m: &Mem) -> u32 {
-    if m.map.irq {
+/// The return from an interrupt.
+fn from_interrupt(r: &mut Regs, ram: &[u8; 2048], map: &Map) -> u32
+    requires { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ 255) }
+    ensures arrive {
+        (result ≡ 255)
+        ⊎ ((prg wram : List ℕ) (op : ℕ)
+            → ((v : ℕ) × specs.block_stage.Reads (specs.block.env prg map.now) ram.now wram ((r.old.pc + 1) % 65536) v)
+            → specs.block_stage.Began (specs.block.env prg map.now) 30 op r.old ram.now wram r.new ram.now wram 0)
+    }
+    ensures none { result ≡ 255 → r.new ≡ r.old }
+    ensures kept {
+        (result ≡ 255)
+        ⊎ ((ram wram : List ℕ) → specs.block_stage.Kept map.now.irq 8 r.old ram wram r.new ram wram)
+    }
+{
+    if map.irq {
         return UNBEGUN;
     }
-    r.p = (low(m, 0x100 | ((r.s + 1) & 0xFF)) | 0x20) & 0xEF;
-    let lo = low(m, 0x100 | ((r.s + 2) & 0xFF));
+    r.p = (low(ram, 0x100 | ((r.s + 1) & 0xFF)) | 0x20) & 0xEF;
+    let lo = low(ram, 0x100 | ((r.s + 2) & 0xFF));
     r.s = (r.s + 3) & 0xFF;
     let last = 0x100 | r.s;
-    r.pc = lo | (low(m, last) << 8);
-    cpu.addr_lo = lo as u8;
+    r.pc = lo | (low(ram, last) << 8);
+    r.addr_lo = lo;
     done(r, 0, 6, last)
 }
 
 #[inline(always)]
-fn push(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, op: u8) -> u32 {
+fn push(r: &mut Regs, ram: &mut [u8; 2048], op: u8) -> u32
+    requires { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    ensures whole { result ≡ 0 }
+    ensures arrive {
+        (env : specs.block.Env) (wram : List ℕ)
+        → ((v : ℕ) × specs.block_stage.Reads env ram.old wram ((r.old.pc + 1) % 65536) v)
+        → specs.block_stage.Began env 31 op r.old ram.old wram r.new ram.new wram 0
+    }
+    ensures kept {
+        (irq : Bool) (wram : List ℕ)
+        → specs.block_stage.Kept irq 8 r.old ram.old wram r.new ram.new wram
+    }
+{
     let v = if op == decode::OP_PHP { r.p | 0x30 } else { r.a };
     let at = 0x100 | r.s;
-    cpu.data = v as u8;
-    put_low(m, at, v);
+    put_low(r, ram, at, v);
+    r.data = v;
     r.s = r.s.wrapping_sub(1) & 0xFF;
     done(r, 1, 3, at | WROTE)
 }
 
 #[inline(always)]
-fn pull(r: &mut Regs, m: &Mem, op: u8) -> u32 {
-    if m.map.irq && op == decode::OP_PLP {
+fn pull(r: &mut Regs, ram: &[u8; 2048], map: &Map, op: u8) -> u32
+    requires { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    ensures ends { (result ≡ 0) ⊎ (result ≡ 255) }
+    ensures arrive {
+        (result ≡ 255)
+        ⊎ ((prg wram : List ℕ)
+            → ((v : ℕ) × specs.block_stage.Reads (specs.block.env prg map.now) ram.now wram ((r.old.pc + 1) % 65536) v)
+            → specs.block_stage.Began (specs.block.env prg map.now) 32 op r.old ram.now wram r.new ram.now wram 0)
+    }
+    ensures none { result ≡ 255 → r.new ≡ r.old }
+    ensures kept {
+        (result ≡ 255)
+        ⊎ ((ram wram : List ℕ) → specs.block_stage.Kept map.now.irq 8 r.old ram wram r.new ram wram)
+    }
+{
+    if map.irq && op == decode::OP_PLP {
         return UNBEGUN;
     }
     r.s = (r.s + 1) & 0xFF;
     let at = 0x100 | r.s;
-    let v = low(m, at);
+    let v = low(ram, at);
     if op == decode::OP_PLP {
         r.p = (v | 0x20) & 0xEF;
     } else {
-        load(r, decode::OP_LDA, v, 0, 0);
+        load(r, decode::OP_LDA, v);
     }
     done(r, 1, 4, at)
 }
 
 /// Runs the instruction in `word`, and says how it ended.
 #[inline(always)]
-fn instruction(r: &mut Regs, cpu: &mut Cpu, m: &mut Mem, word: u32) -> u32 {
+fn instruction(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, word: u32) -> u32
+    requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
+    requires word {
+        specs.block_stage.Word (specs.block.env prg.now map.now) ram.old wram.old r.old.pc word
+    }
+    requires calm { specs.block.calm map.now.irq r.old.p ≡ true }
+    ensures ends { (result ≤ 5) ⊎ (result ≡ 254) ⊎ (result ≡ 255) }
+    ensures went {
+        (result ≡ 255)
+        ⊎ (specs.block_stage.Done (specs.block.env prg.now map.now) (word % 256)
+                r.old ram.old wram.old r.new ram.new wram.new result
+            × specs.block_stage.Kept map.now.irq 8 r.old ram.old wram.old r.new ram.new wram.new
+            × (specs.cycle_step.is_official_opcode (word % 256) ≡ true))
+    }
+    ensures none {
+        result ≡ 255 → specs.block_stage.Same r.old ram.old wram.old r.new ram.new wram.new
+    }
+{
     let code = (word & 0xFF) as usize;
     let lo = (word >> 8) & 0xFF;
     let op = decode::OPCODE_OP[code];
-    let mode = decode::ADDR_MODE[code];
+    let mode = decode::OFFICIAL_MODE[code];
     let x = r.x;
     let y = r.y;
     match mode {
-        decode::MODE_IMP => {
-            if m.map.irq && op == decode::OP_CLI {
-                return UNBEGUN;
-            }
-            implied(r, op);
-            let last = ahead(r, 1);
-            done(r, 1, 2, last)
-        }
-        decode::MODE_IMM => {
-            load(r, op, lo, cpu.ane_const, cpu.lxa_const);
-            let last = ahead(r, 1);
-            done(r, 2, 2, last)
-        }
-        decode::MODE_ZP_R => zero_page(r, cpu, m, op, lo, READ, 0),
-        decode::MODE_ZP_W => zero_page(r, cpu, m, op, lo, WRITE, 0),
-        decode::MODE_ZP_RMW => zero_page(r, cpu, m, op, lo, MODIFY, 0),
-        decode::MODE_ZPX_R => zero_page(r, cpu, m, op, (lo + x) & 0xFF, READ, 1),
-        decode::MODE_ZPX_W => zero_page(r, cpu, m, op, (lo + x) & 0xFF, WRITE, 1),
-        decode::MODE_ZPX_RMW => zero_page(r, cpu, m, op, (lo + x) & 0xFF, MODIFY, 1),
-        decode::MODE_ZPY_R => zero_page(r, cpu, m, op, (lo + y) & 0xFF, READ, 1),
-        decode::MODE_ZPY_W => zero_page(r, cpu, m, op, (lo + y) & 0xFF, WRITE, 1),
-        decode::MODE_ABS_R => absolute(r, cpu, m, op, word >> 8, READ),
-        decode::MODE_ABS_W => absolute(r, cpu, m, op, word >> 8, WRITE),
-        decode::MODE_ABS_RMW => absolute(r, cpu, m, op, word >> 8, MODIFY),
-        decode::MODE_ABX_R => { let last = ahead(r, 2); indexed(r, cpu, m, op, word >> 8, x, READ, 3, 3, last) }
-        decode::MODE_ABY_R => { let last = ahead(r, 2); indexed(r, cpu, m, op, word >> 8, y, READ, 3, 3, last) }
-        decode::MODE_ABX_W => { let last = ahead(r, 2); indexed(r, cpu, m, op, word >> 8, x, WRITE, 3, 3, last) }
-        decode::MODE_ABY_W => { let last = ahead(r, 2); indexed(r, cpu, m, op, word >> 8, y, WRITE, 3, 3, last) }
-        decode::MODE_ABX_RMW => { let last = ahead(r, 2); indexed(r, cpu, m, op, word >> 8, x, MODIFY, 3, 3, last) }
-        decode::MODE_ABY_RMW => { let last = ahead(r, 2); indexed(r, cpu, m, op, word >> 8, y, MODIFY, 3, 3, last) }
-        decode::MODE_IZX_R => by_pointer_x(r, cpu, m, op, lo, READ),
-        decode::MODE_IZX_W => by_pointer_x(r, cpu, m, op, lo, WRITE),
-        decode::MODE_IZX_RMW => by_pointer_x(r, cpu, m, op, lo, MODIFY),
-        decode::MODE_IZY_R => by_pointer_y(r, cpu, m, op, lo, READ),
-        decode::MODE_IZY_W => by_pointer_y(r, cpu, m, op, lo, WRITE),
-        decode::MODE_IZY_RMW => by_pointer_y(r, cpu, m, op, lo, MODIFY),
-        decode::MODE_REL => relative(r, cpu, m, op, lo),
-        decode::MODE_JMP_ABS => {
-            cpu.addr_lo = lo as u8;
-            let last = ahead(r, 2);
-            r.pc = word >> 8;
-            let end = done(r, 0, 3, last);
-            if r.pc < last {
-                turn(r, m);
-            }
-            end
-        }
-        decode::MODE_JMP_IND => jump_indirect(r, cpu, m, word >> 8),
-        decode::MODE_JSR => call(r, cpu, m, word >> 8),
-        decode::MODE_RTS => back(r, cpu, m),
-        decode::MODE_RTI => from_interrupt(r, cpu, m),
-        decode::MODE_PUSH => push(r, cpu, m, op),
-        decode::MODE_PULL => pull(r, m, op),
+        decode::MODE_IMP => direct(r, map, op),
+        decode::MODE_IMM => immediate(r, op, lo),
+        decode::MODE_ZP_R => zero_page(r, ram, op, lo, READ, 0),
+        decode::MODE_ZP_W => zero_page(r, ram, op, lo, WRITE, 0),
+        decode::MODE_ZP_RMW => zero_page(r, ram, op, lo, MODIFY, 0),
+        decode::MODE_ZPX_R => zero_page(r, ram, op, (lo + x) & 0xFF, READ, 1),
+        decode::MODE_ZPX_W => zero_page(r, ram, op, (lo + x) & 0xFF, WRITE, 1),
+        decode::MODE_ZPX_RMW => zero_page(r, ram, op, (lo + x) & 0xFF, MODIFY, 1),
+        decode::MODE_ZPY_R => zero_page(r, ram, op, (lo + y) & 0xFF, READ, 1),
+        decode::MODE_ZPY_W => zero_page(r, ram, op, (lo + y) & 0xFF, WRITE, 1),
+        decode::MODE_ABS_R => absolute(r, ram, prg, wram, map, op, word >> 8, READ),
+        decode::MODE_ABS_W => absolute(r, ram, prg, wram, map, op, word >> 8, WRITE),
+        decode::MODE_ABS_RMW => absolute(r, ram, prg, wram, map, op, word >> 8, MODIFY),
+        decode::MODE_ABX_R => { let last = ahead(r, 2); indexed(r, ram, prg, wram, map, op, word >> 8, x, READ, 3, 3, last) }
+        decode::MODE_ABY_R => { let last = ahead(r, 2); indexed(r, ram, prg, wram, map, op, word >> 8, y, READ, 3, 3, last) }
+        decode::MODE_ABX_W => { let last = ahead(r, 2); indexed(r, ram, prg, wram, map, op, word >> 8, x, WRITE, 3, 3, last) }
+        decode::MODE_ABY_W => { let last = ahead(r, 2); indexed(r, ram, prg, wram, map, op, word >> 8, y, WRITE, 3, 3, last) }
+        decode::MODE_ABX_RMW => { let last = ahead(r, 2); indexed(r, ram, prg, wram, map, op, word >> 8, x, MODIFY, 3, 3, last) }
+        decode::MODE_ABY_RMW => { let last = ahead(r, 2); indexed(r, ram, prg, wram, map, op, word >> 8, y, MODIFY, 3, 3, last) }
+        decode::MODE_IZX_R => by_pointer_x(r, ram, prg, wram, map, op, lo, READ),
+        decode::MODE_IZX_W => by_pointer_x(r, ram, prg, wram, map, op, lo, WRITE),
+        decode::MODE_IZX_RMW => by_pointer_x(r, ram, prg, wram, map, op, lo, MODIFY),
+        decode::MODE_IZY_R => by_pointer_y(r, ram, prg, wram, map, op, lo, READ),
+        decode::MODE_IZY_W => by_pointer_y(r, ram, prg, wram, map, op, lo, WRITE),
+        decode::MODE_IZY_RMW => by_pointer_y(r, ram, prg, wram, map, op, lo, MODIFY),
+        decode::MODE_REL => relative(r, ram, prg, wram, map, op, lo),
+        decode::MODE_JMP_ABS => jump(r, word >> 8),
+        decode::MODE_JMP_IND => jump_indirect(r, ram, prg, wram, map, word >> 8),
+        decode::MODE_JSR => call(r, ram, word >> 8),
+        decode::MODE_RTS => back(r, ram, prg, wram, map),
+        decode::MODE_RTI => from_interrupt(r, ram, map),
+        decode::MODE_PUSH => push(r, ram, op),
+        decode::MODE_PULL => pull(r, ram, map, op),
         _ => UNBEGUN,
     }
 }
 
+/// Runs instructions to the next jump backwards, to the first cycle that isn't
+/// plain, or past `stop`.
+#[inline(always)]
+fn stretch(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, stop: u32) -> u32
+    requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }
+    requires time { (r.old.t ≤ stop + 8) × (stop + 8 < 2 ^ 32) }
+    requires calm { specs.block.calm map.now.irq r.old.p ≡ true }
+    ensures ends { (result ≤ 5) ⊎ (result ≡ 254) ⊎ (result ≡ 255) }
+    ensures arrive {
+        specs.block_stage.Went (specs.block.env prg.now map.now)
+            r.old ram.old wram.old r.new ram.new wram.new result
+    }
+    ensures time {
+        (r.old.t ≤ r.new.t) × (r.new.t ≤ stop + 8) × (result ≡ 254 → r.old.t < r.new.t)
+    }
+    ensures fine {
+        specs.block_stage.Fine r.new × (r.new.code < 256)
+        × (specs.block.calm map.now.irq r.new.p ≡ true)
+    }
+    ensures notice {
+        r.new.changed ≡ false
+        → (r.old.changed ≡ false) × (ram.new ≡ ram.old) × (wram.new ≡ wram.old)
+    }
+    ensures official {
+        r.old.t < r.new.t → specs.cycle_step.is_official_opcode r.new.code ≡ true
+    }
+{
+    let mut end = WHOLE;
+    while end == WHOLE && r.t <= stop {
+        let word = fetch(ram, prg, wram, map, r.pc);
+        end = if word == NONE { UNBEGUN } else { instruction(r, ram, prg, wram, map, word) };
+        if end != UNBEGUN {
+            r.code = word & 0xFF;
+        }
+    }
+    end
+}
+
+#[inline(always)]
+fn here_of(r: &Regs) -> u64
+    requires { specs.block_stage.Fine r.now }
+    ensures { result ≡ specs.block_stage.here_of r.now }
+{
+    (r.pc as u64) | ((r.a as u64) << 16) | ((r.x as u64) << 24) | ((r.y as u64) << 32)
+}
+
+fn rest_of(r: &Regs) -> u64
+    requires { specs.block_stage.Fine r.now × (r.now.code < 256) }
+    ensures { result ≡ specs.block_stage.rest_of r.now }
+{
+    let latches = (r.ptr as u64) | ((r.addr_lo as u64) << 8) | ((r.addr_hi as u64) << 16)
+        | ((r.data as u64) << 24) | ((r.code as u64) << 32) | ((r.crossed as u64) << 40);
+    (r.p as u64) | ((r.s as u64) << 8) | (latches << 16)
+}
+
+/// Called after a jump backwards. If the registers are what they were at the
+/// last one, and memory too, the loop goes on like this for ever: runs it as
+/// often as fits.
+#[inline(always)]
+fn turn(r: &mut Regs, mark: &mut Turn, map: &Map, stop: u32)
+    requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }
+    requires time { (mark.old.t < r.old.t) × (r.old.t ≤ stop + 8) × (stop + 8 < 2 ^ 32) }
+    requires polled { r.old.polled ≤ map.now.status_until }
+    ensures again {
+        (n : ℕ)
+        × (r.new ≡ record (specs.block_stage.again r.old mark.old.t n) { changed = false })
+        × (r.new.t ≤ stop + 8)
+        × (r.new.polled ≤ map.now.status_until)
+        × ((n ≡ 0)
+            ⊎ ((r.old.changed ≡ false)
+                × (specs.block_stage.here_of r.old ≡ mark.old.here)
+                × (specs.block_stage.rest_of r.old ≡ mark.old.rest)))
+    }
+    ensures marked {
+        (mark.new.t ≡ r.new.t)
+        × ((mark.new.rest ≡ 2 ^ 64 - 1)
+            ⊎ ((mark.new.here ≡ specs.block_stage.here_of r.new)
+                × (mark.new.rest ≡ specs.block_stage.rest_of r.new)))
+    }
+{
+    let here = here_of(r);
+    if here == mark.here && !r.changed {
+        let rest = rest_of(r);
+        if rest == mark.rest {
+            repeat(r, mark.t, map.status_until, stop);
+        }
+        mark.rest = rest;
+    } else {
+        mark.here = here;
+        mark.rest = NOWHERE;
+    }
+    mark.t = r.t;
+    r.changed = false;
+}
+
+/// Runs the round that began in cycle `since` again as often as it fits in
+/// before `stop` and, if it read the status register, before that changes.
+fn repeat(r: &mut Regs, since: u32, until: u32, stop: u32)
+    requires time { (since < r.old.t) × (r.old.t ≤ stop + 8) × (stop + 8 < 2 ^ 32) }
+    requires polled { r.old.polled ≤ until }
+    ensures again {
+        (n : ℕ)
+        × (r.new ≡ specs.block_stage.again r.old since n)
+        × (r.new.t ≤ stop + 8)
+        × (r.new.polled ≤ until)
+    }
+{
+    if r.t > stop {
+        return;
+    }
+    let round = r.t - since;
+    let mut n = (stop - r.t) / round;
+    if r.polled > since {
+        let fits = (until - r.polled) / round;
+        if fits < n {
+            n = fits;
+        }
+        r.polled += n * round;
+    }
+    r.t += n * round;
+}
+
+/// Runs instructions until the cycle `stop` is over or an access isn't plain:
+/// gives the cycle of its instruction that the processor stands in front of.
+#[inline(always)]
+fn rounds(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, stop: u32) -> u32
+    requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }
+    requires start { (r.old.t ≡ 0) × (r.old.polled ≡ 0) × (r.old.changed ≡ false) × (stop + 8 < 2 ^ 32) }
+    requires calm { specs.block.calm map.now.irq r.old.p ≡ true }
+    ensures ends { result ≤ 5 }
+    ensures arrive {
+        specs.block_stage.Went (specs.block.env prg.now map.now)
+            r.old ram.old wram.old r.new ram.new wram.new result
+    }
+    ensures time { r.new.t ≤ stop + 8 }
+    ensures fine { specs.block_stage.Fine r.new × (r.new.code < 256) }
+    ensures official {
+        0 < r.new.t → specs.cycle_step.is_official_opcode r.new.code ≡ true
+    }
+{
+    let mut mark = Turn { here: 0, rest: NOWHERE, t: 0 };
+    let mut end = BACK;
+    while end == BACK {
+        end = stretch(r, ram, prg, wram, map, stop);
+        if end == BACK {
+            turn(r, &mut mark, map, stop);
+            stir(r, ram, prg, map, stop);
+        }
+    }
+    if end == UNBEGUN { WHOLE } else { end }
+}
+
 /// What the last instruction leaves in the processor's sequencer.
-fn put_phase(cpu: &mut Cpu, code: u32, end: u32) {
+fn put_phase(cpu: &mut Cpu, code: u32, step: u32)
+    requires small { (code < 256) × (step ≤ 5) }
+    requires official { specs.cycle_step.is_official_opcode code ≡ true }
+    ensures {
+        cpu.new ≡ record cpu.old {
+            opcode = code;
+            seq = record {
+                mode = specs.block_stage.mode_of code; op = specs.block_stage.op_of code; step = step
+            };
+            phase = cond (eqb step 0) types.Fetch types.Exec;
+            rdy_dropped = false
+        }
+    }
+{
     cpu.opcode = code as u8;
-    cpu.seq.mode = decode::ADDR_MODE[code as usize & 0xFF];
-    cpu.seq.op = decode::OPCODE_OP[code as usize & 0xFF];
-    cpu.seq.step = end as u8;
-    cpu.phase = if end == WHOLE { Phase::Fetch } else { Phase::Exec };
+    cpu.seq.mode = decode::OFFICIAL_MODE[code as usize];
+    cpu.seq.op = decode::OPCODE_OP[code as usize];
+    cpu.seq.step = step as u8;
+    cpu.phase = if step == WHOLE { Phase::Fetch } else { Phase::Exec };
     cpu.rdy_dropped = false;
 }
 
 /// Runs instructions until fewer than `LONGEST` cycles of `budget` are left
 /// or an access isn't plain.
-pub fn run(cpu: &mut Cpu, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, budget: u32) -> Ran {
-    let mut r = regs_of(cpu);
-    let mut m = Mem { ram, prg, wram, map, budget, changed: true, turn: Turn { here: 0, rest: 0, t: 0 } };
-    let mut code: u32 = 0;
-    let mut end: u32 = WHOLE;
-    while end == WHOLE && r.t.wrapping_add(LONGEST) <= budget {
-        let word = fetch(&m, r.pc);
-        end = if word == NONE { UNBEGUN } else { instruction(&mut r, cpu, &mut m, word) };
-        if end != UNBEGUN {
-            code = word & 0xFF;
-        }
+///
+/// The processor has to stand where [`ready`] allows, with `map.irq` for its
+/// interrupt line. After a run of at least one cycle [`hold_lines`] sets what
+/// the lines leave behind: then processor and memory are what the same number
+/// of cycles of `pins` and `clock` make of them.
+pub fn run(cpu: &mut Cpu, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, budget: u32) -> Ran
+    requires { specs.block.calm map.now.irq cpu.old.p ≡ true }
+    ensures within { result.cycles ≤ budget }
+    ensures idle {
+        result.cycles ≡ 0
+        → (cpu.new ≡ cpu.old) × (ram.new ≡ ram.old) × (wram.new ≡ wram.old)
     }
-    put_regs(cpu, &r);
+    ensures same {
+        (nmi : Bool)
+        → specs.block.may_start cpu.old nmi map.now.irq ≡ true
+        → 0 < result.cycles
+        → specs.block.Runs (specs.block.env prg.now map.now) nmi result.cycles
+            cpu.old ram.old wram.old
+            (record {
+                cpu = specs.block.hold cpu.new nmi map.now.irq; ram = ram.new; wram = wram.new;
+                last = result.last; wrote = result.wrote; polled = result.polled
+            })
+    }
+{
+    let mut r = regs_of(cpu);
+    let mut step = WHOLE;
+    if budget >= LONGEST {
+        step = rounds(&mut r, ram, prg, wram, map, budget - LONGEST);
+    }
     if r.t > 0 {
-        put_phase(cpu, code, if end == UNBEGUN { WHOLE } else { end });
+        put_regs(cpu, &r);
+        put_phase(cpu, r.code, step);
     }
     Ran { cycles: r.t, last: r.last as u16, wrote: r.last >= WROTE, polled: r.polled }
 }
