@@ -8,6 +8,7 @@ use cart::board::read_chr;
 use cpu::Pins;
 use cpu::block::{Map, NONE};
 use cart::{own, plain, rules};
+use ppu::{many, timing, Ppu};
 
 /// Marks a pattern page in the console's video memory, or a nametable in
 /// character memory.
@@ -59,10 +60,16 @@ pub struct Pages {
     pub extended: bool,
     /// Whether the board's clock may change the program's banks.
     pub turns: bool,
+    /// Whether `refresh_wide` will do.
+    wide: bool,
+    /// Whether the picture's pages may have changed since they were read.
+    stale: bool,
     /// Whether the board hears writes to the controllers.
     pub hears_out: bool,
     /// Whether the program's banks follow the picture chip's address now.
     pub looks: bool,
+    /// Whether they would if that address didn't stand still for now.
+    pub rests: bool,
     /// Whether some of the program's reads switch its banks.
     pub hears_reads: bool,
     /// Where the sprites' pages start in `chr`.
@@ -110,7 +117,7 @@ fn tags(len: usize, high: bool, mark: u8) -> Vec<u8> {
 impl Pages {
     pub fn new(cart: &Cart) -> Pages {
         Pages {
-            map: Map { prg: [NONE; 8], wram: [NONE; 2], wram_writes: false, hollow: rules::hollow(cart), irq: false, status: 0, status_until: 0 },
+            map: Map { prg: [NONE; 8], wram: [NONE; 2], wram_writes: false, hollow: rules::hollow(cart), top: if cart::watch::watches(cart) { 0xFFFA } else { 0x1_0000 }, irq: false, status: 0, status_until: 0 },
             plain: false,
             odd: false,
             latched: false,
@@ -122,8 +129,11 @@ impl Pages {
             steady: true,
             extended: false,
             turns: false,
+            wide: rules::wide_banks(cart) && cart.rom.prg.len() & 0x1FFF == 0 && cart.rom.prg.len() <= 0x10_0000,
+            stale: true,
             hears_out: plain::hears_out(cart),
             looks: false,
+            rests: false,
             hears_reads: plain::hears_reads(cart),
             sprites: 0,
             chr: [0; 16],
@@ -144,7 +154,7 @@ impl Pages {
     /// Reads the cartridge's banks again.
     pub fn refresh(&mut self, cart: &Cart) {
         self.refresh_program(cart);
-        self.refresh_picture(cart);
+        self.stale = true;
     }
 
     /// The same after a write that may have left the program's as they were.
@@ -152,7 +162,16 @@ impl Pages {
         if !keeps {
             self.refresh_program(cart);
         }
-        self.refresh_picture(cart);
+        self.stale = true;
+    }
+
+    /// Reads the picture's banks again if they may have changed and the
+    /// picture chip may fetch something before the next event.
+    pub fn ready(&mut self, cart: &Cart, ppu: &Ppu) {
+        if self.stale && !many::rests(ppu) || self.stale && ppu.scanline + 1 == timing::region_timing(ppu.region).pre_render_line {
+            self.refresh_picture(cart);
+            self.stale = false;
+        }
     }
 
     /// Whether the program's access has to do with the picture chip, or with
@@ -164,7 +183,7 @@ impl Pages {
         if self.hears_out && pins.write && pins.addr == 0x4016 {
             return true;
         }
-        if self.looks && pins.addr >= 0x6000 {
+        if self.looks && plain::looks_at(cart, pins.addr, pins.write) {
             return true;
         }
         if self.hears_reads && !pins.write && plain::hears_read(cart, pins.addr) {
@@ -183,7 +202,7 @@ impl Pages {
     pub fn refresh_program(&mut self, cart: &Cart) {
         let steady = rules::steady_pages(cart);
         self.turns = own::turns(cart);
-        self.looks = plain::looks(cart);
+        self.looks = plain::looks(cart) && !self.rests;
         if steady == 0 {
             self.map.prg = [NONE; 8];
             self.map.wram = [NONE; 2];
@@ -193,19 +212,49 @@ impl Pages {
             self.refresh_written(cart);
             return;
         }
-        let whole = cart.rom.prg.len() & 0xFFF == 0;
-        let mut i: usize = 0;
-        while i < 8 {
-            self.map.prg[i] = if whole && (steady >> i) & 1 != 0 { self.page(cart, 0x8000 + ((i as u16) << 12), 0) } else { NONE };
-            i += 1;
+        if self.wide && steady == 0xFF {
+            self.refresh_wide(cart);
+        } else {
+            self.refresh_each(cart, steady);
         }
-        let whole_ram = cart.prg_ram.len() & 0xFFF == 0 && rules::steady_ram(cart);
+        let whole_ram = cart.prg_ram.len() & 0xFFF == 0 && (self.rests || rules::steady_ram(cart));
         self.map.wram[0] = if whole_ram { self.page(cart, 0x6000, 1) } else { NONE };
         self.map.wram[1] = if whole_ram { self.page(cart, 0x7000, 1) } else { NONE };
         self.map.wram_writes = rules::takes_writes(cart);
-        if self.watched && self.map.prg[7] != cart.rom.prg.len() as u32 - 0x1000 {
-            // Reads of the interrupts' addresses count, see `program`.
-            self.map.prg[7] = NONE;
+    }
+
+    /// The program's banks where they are of 8 KiB or more, and the ROM has
+    /// 1 MiB at most.
+    fn refresh_wide(&mut self, cart: &Cart) {
+        let mut i: usize = 0;
+        while i < 8 {
+            let at = match cart::pages::read_with(cart, &self.prg_low, &self.ram_low, 0x8000 + ((i as u16) << 12)) {
+                Some(low) => (low as u32) << 12,
+                None => NONE,
+            };
+            self.map.prg[i] = at;
+            self.map.prg[i + 1] = if at == NONE { NONE } else { at | 0x1000 };
+            i += 2;
+        }
+    }
+
+    fn refresh_each(&mut self, cart: &Cart, steady: u8) {
+        let whole = cart.rom.prg.len() & 0xFFF == 0;
+        let pairs = match &cart.board {
+            Board::Mmc5(_) => cart.rom.prg.len() & 0x1FFF == 0 && steady == 0xFF,
+            _ => false,
+        };
+        let mut i: usize = 0;
+        while i < 8 {
+            self.map.prg[i] = if pairs && i & 1 != 0 {
+                // The other half of a bank of 8 KiB.
+                if self.map.prg[i - 1] == NONE { NONE } else { self.map.prg[i - 1] | 0x1000 }
+            } else if whole && (steady >> i) & 1 != 0 {
+                self.page(cart, 0x8000 + ((i as u16) << 12), 0)
+            } else {
+                NONE
+            };
+            i += 1;
         }
     }
 
@@ -223,10 +272,19 @@ impl Pages {
             };
             i += 1;
         }
-        let whole = cart.prg_ram.len() & 0xFFF == 0 && rules::steady_ram(cart);
+        let whole = cart.prg_ram.len() & 0xFFF == 0 && (self.rests || rules::steady_ram(cart));
         self.map.wram[0] = if whole { self.page(cart, 0x6000, 1) } else { NONE };
         self.map.wram[1] = if whole { self.page(cart, 0x7000, 1) } else { NONE };
         self.map.wram_writes = rules::takes_writes(cart);
+    }
+
+    /// Notes whether the picture chip's address stands still from here on.
+    pub fn rest(&mut self, cart: &Cart, still: bool) {
+        let rests = still && plain::rests(cart) && plain::looks(cart);
+        if rests || self.rests {
+            self.rests = rests;
+            self.refresh_program(cart);
+        }
     }
 
     /// Looks at the program's memory again before the next use.
@@ -247,11 +305,6 @@ impl Pages {
             self.written[n] = if plain::as_image(cart, at) { 1 } else { 2 };
         }
         self.written[n] == 1
-    }
-
-    /// The program ROM as far as blocks may read it.
-    pub fn program<'a>(&self, prg: &'a [u8]) -> &'a [u8] {
-        if self.watched && prg.len() >= 0x1000 { &prg[..prg.len() - 6] } else { prg }
     }
 
     /// The MMC5 has a set of banks for the tiles and one for the sprites.

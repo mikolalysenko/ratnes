@@ -1,9 +1,11 @@
 """How fast every game of a folder runs, and which are slow.
 
-    python3 -B tools/bench/sweep.py EXE [--frames N] [--below X] [--seed S] [--skip WORD ..]
+    python3 -B tools/bench/sweep.py EXE [--frames N] [--below X] [--repeat N] [--seed S]
+    python3 -B tools/bench/sweep.py EXE --check compare-state [--part 1/8] ..
 
-Every game runs once; those below X times real time run again, the best of five counting. The
-speeds are scaled to an idle builder, as with `speed.py --calibrate`.
+Every game runs until it is X times as fast as real time, N times at most, and its best run
+counts. With --check, every game is run once the fast way and the slow way instead, and the
+games in which they differ are listed.
 """
 import argparse
 import os
@@ -17,32 +19,65 @@ import speed
 UNLICENSED = ("(Unl)", "(Pirate)", "(Hack)", "(Proto", "(Beta", "(Demo", "(Sample", "(Test", "(Program", "[b", "[BIOS]", "(Aftermarket")
 
 
-def timed(command, calibration, frames, name, repeat):
-    best, words = None, ""
+def timed(command, frames, name, repeat, enough, yardstick):
+    """The best of up to `repeat` runs, in times real time: on a busy machine the best of many
+    short runs is steady, and it was reached."""
+    best, words = 0, ""
     for _ in range(repeat):
-        before = calibration.factor()
         spent, done = speed.cpu_seconds(command)
-        after = calibration.factor()
         if done.returncode != 0:
             return None, (done.stderr + done.stdout).decode(errors="replace").strip().splitlines()[-1][:150]
-        spent = spent * 2 / (before + after)
-        if best is None or spent < best:
-            best, words = spent, done.stdout.decode().strip()
-    return frames / best / (speed.PAL if "(Europe)" in name else speed.NTSC), words
+        times = frames / spent / (speed.PAL if "(Europe)" in name else speed.NTSC)
+        if times > best:
+            best, words = times, done.stdout.decode().strip()
+        if best >= enough:
+            return best, words
+    if yardstick is None:
+        return best, words
+    spent, _ = speed.scaled(command, 9, yardstick)
+    return frames / spent / (speed.PAL if "(Europe)" in name else speed.NTSC), words
+
+
+def check(args, archives, folder, temp):
+    """Runs `racecheck MODE` on each game and prints those that don't end well."""
+    rom, wrong, ran = Path(temp) / "game.nes", 0, 0
+    for archive in archives:
+        try:
+            rom.write_bytes(speed.image(archive))
+        except (IndexError, OSError):
+            continue
+        _, done = speed.cpu_seconds([args.exe, args.check, str(rom), str(args.frames), args.seed])
+        said = (done.stdout + done.stderr).decode(errors="replace").strip()
+        ran += 1
+        if done.returncode != 0 or "same for" not in said:
+            wrong += 1
+            print(f"{archive.stem}: exit {done.returncode}: {said[:300]}", flush=True)
+    print(f"{ran} games ran, {wrong} not the same")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("exe")
     parser.add_argument("--frames", type=int, default=900)
-    parser.add_argument("--below", type=float, default=130.0)
+    parser.add_argument("--below", type=float, default=100.0, help="run a game again while it is slower")
+    parser.add_argument("--repeat", type=int, default=10)
+    parser.add_argument("--yardstick", default="", help="as with speed.py, for the games that stay below X")
     parser.add_argument("--seed", default="5")
+    parser.add_argument("--check", default="", help="compare, compare-state or another mode of racecheck")
+    parser.add_argument("--part", default="1/1", help="K/N: only each Nth game, from the Kth on")
     args = parser.parse_args()
     folder = Path(os.environ.get("RATNES_GAMES", "/games")) / "nes-zips"
     archives = [a for a in sorted(folder.glob("*.zip")) if not any(w in a.stem for w in UNLICENSED)]
+    part, parts = (int(n) for n in args.part.split("/"))
+    archives = archives[part - 1::parts]
+    if args.check:
+        with tempfile.TemporaryDirectory() as temp:
+            check(args, archives, folder, temp)
+        return
     speeds, failed = {}, 0
     with tempfile.TemporaryDirectory() as temp:
-        calibration = speed.Calibration(args.exe, folder, temp)
+        speed.pin()
+        yardstick = speed.Yardstick(args.yardstick, folder, temp) if args.yardstick else None
         rom = Path(temp) / "game.nes"
         for archive in archives:
             try:
@@ -52,9 +87,7 @@ def main():
                 continue
             rom.write_bytes(data)
             command = [args.exe, "quick", str(rom), str(args.frames), args.seed]
-            times, words = timed(command, calibration, args.frames, archive.stem, 1)
-            if times is not None and times < args.below and times > 5:
-                times, words = timed(command, calibration, args.frames, archive.stem, 4)
+            times, words = timed(command, args.frames, archive.stem, args.repeat, args.below, yardstick)
             if times is None:
                 failed += 1
                 print(f"       -  {archive.stem}: {words}", flush=True)

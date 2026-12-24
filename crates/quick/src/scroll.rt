@@ -1,0 +1,201 @@
+//! Writes to the picture chip that wait.
+//!
+//! A write to `$2000` that only names another nametable, one to `$2005` and
+//! the first of two to `$2006` go to registers that the chip looks at in few
+//! places of a line: the scroll `t` where it is copied, and the fine scroll
+//! where pixels are made. Until the chip comes to such a place nobody can tell
+//! when the write was, so it needs no catching up.
+#![dialect(Rust)]
+
+use cpu::Pins;
+use nes::{clock, Nes};
+use ppu::{many, timing, Ppu};
+
+/// Dots kept between a write and a place that uses what it changes.
+const MARGIN: u32 = 12;
+
+#[derive(Clone, Copy)]
+pub struct Scroll {
+    /// Whether the scroll changes in the cycle `at`, counted from where the
+    /// chip is, and to what.
+    pub held: bool,
+    pub at: u32,
+    pub t: u16,
+    pub fine_x: u8,
+    /// One more than the cycle of the last write that waits, 0 for none, and
+    /// its byte.
+    pub wrote: u32,
+    pub data: u8,
+}
+
+/// What a write makes of the registers.
+#[derive(Clone, Copy)]
+pub struct After {
+    pub t: u16,
+    pub fine_x: u8,
+    pub w: bool,
+}
+
+impl Scroll {
+    pub fn new() -> Scroll {
+        Scroll { held: false, at: 0, t: 0, fine_x: 0, wrote: 0, data: 0 }
+    }
+}
+
+/// What a write may have to wait for: the scroll, with what has waited.
+pub fn after(nes: &Nes, scroll: &Scroll, read: bool, pins: Pins) -> Option<After> {
+    let p = &nes.ppu;
+    let data = pins.data;
+    let t = if scroll.held { scroll.t } else { p.t };
+    let fine_x = if scroll.held { scroll.fine_x } else { p.fine_x };
+    // A read of the status register takes the next write for a first one.
+    let w = p.w && !read;
+    match pins.addr & 7 {
+        0 => if (data ^ p.ctrl) & 0xFC == 0 {
+            Some(After { t: (t & 0xF3FF) | ((data & 3) as u16) << 10, fine_x, w })
+        } else {
+            None
+        },
+        5 => if w {
+            Some(After { t: (t & 0x8C1F) | ((data & 0x07) as u16) << 12 | ((data & 0xF8) as u16) << 2, fine_x, w: false })
+        } else {
+            Some(After { t: (t & 0xFFE0) | (data >> 3) as u16, fine_x: data & 7, w: true })
+        },
+        6 => if w { None } else { Some(After { t: (t & 0x00FF) | ((data & 0x3F) as u16) << 8, fine_x, w: true }) },
+        _ => None,
+    }
+}
+
+/// Dots from where the chip is to `until` master clocks into the cycle that
+/// comes `cycles` cycles later.
+pub fn dots(nes: &Nes, cycles: u32, until: u64) -> u32 {
+    let timing = clock::timing(nes.region);
+    let span = cycles as u64 * timing.cpu_div + until;
+    let wait = nes.clock.ppu_wait;
+    if wait > span { 0 } else { ((span - wait) / timing.ppu_div + 1) as u32 }
+}
+
+/// What the registers hold in the dot that ends before the CPU's byte is on
+/// the bus: they follow whatever is there, and that is the byte before.
+/// https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition
+fn passing(nes: &Nes, pins: Pins, w: bool, t: u16, fine_x: u8) -> After {
+    let data = nes.bus;
+    match pins.addr & 7 {
+        0 => After { t: (t & 0xF3FF) | ((data & 3) as u16) << 10, fine_x, w },
+        5 => if w {
+            After { t: (t & 0x8C1F) | ((data & 0x07) as u16) << 12 | ((data & 0xF8) as u16) << 2, fine_x, w }
+        } else {
+            After { t: (t & 0xFFE0) | (data >> 3) as u16, fine_x: data & 7, w }
+        },
+        _ => After { t: (t & 0x00FF) | ((data & 0x3F) as u16) << 8, fine_x, w },
+    }
+}
+
+/// Whether a write in the cycle `now` may wait. The chip's delays have to be
+/// over by then, and those of the write itself with the cycle.
+pub fn waits(nes: &Nes, scroll: &Scroll, to: &After, pins: Pins, now: u32) -> bool {
+    let p = &nes.ppu;
+    let timing = clock::timing(nes.region);
+    let at = dots(nes, now, timing.byte_at - 2);
+    if p.warming_up || dots(nes, now + 1, 0) < at + 2 || now < 4 && !many::settled(p) {
+        return false;
+    }
+    let t = if scroll.held { scroll.t } else { p.t };
+    let fine_x = if scroll.held { scroll.fine_x } else { p.fine_x };
+    // Even a write that changes nothing shows for a dot. `to.w` is the
+    // other way round after it, but for `$2000`, which has no use for it.
+    let first = passing(nes, pins, !to.w, t, fine_x);
+    !uses(p, to.t != t || first.t != t, to.fine_x != fine_x || first.fine_x != fine_x, at, at + MARGIN)
+}
+
+/// Whether the chip uses the scroll that waits before the cycle `now`.
+pub fn used(nes: &Nes, scroll: &Scroll, now: u32, until: u64) -> bool {
+    let p = &nes.ppu;
+    scroll.held && uses(p, scroll.t != p.t, scroll.fine_x != p.fine_x, dots(nes, scroll.at, 0), dots(nes, now, until) + MARGIN)
+}
+
+/// Whether one of the two is used in the dots `from` to `to` from here.
+fn uses(p: &Ppu, t: bool, fine: bool, from: u32, to: u32) -> bool {
+    if !p.rendering_active && !p.rendering_enabled() && p.mask_delay == 0 {
+        return false;
+    }
+    let line = timing::region_timing(p.region).dots_per_line as u32;
+    let here = p.scanline as u32 * line + p.dot as u32;
+    t && next_copy(p, here + from) <= here + to || fine && next_pixel(p, here + from) <= here + to
+}
+
+/// Where the scroll is copied next, from the dot `at` of the frame on. The
+/// lines of the next frame go on after this one's.
+fn next_copy(p: &Ppu, at: u32) -> u32 {
+    let t = timing::region_timing(p.region);
+    let line = t.dots_per_line as u32;
+    let pre = t.pre_render_line as u32;
+    let mut row = at / line;
+    let mut dot = at % line;
+    let last = if row == pre { 312 } else { 264 };
+    if dot > last {
+        row += 1;
+        dot = 0;
+    }
+    if row >= t.visible_lines as u32 && row < pre {
+        return pre * line + 250;
+    }
+    row * line + (if dot > 250 { dot } else { 250 })
+}
+
+/// The same for the pixels.
+fn next_pixel(p: &Ppu, at: u32) -> u32 {
+    let t = timing::region_timing(p.region);
+    let line = t.dots_per_line as u32;
+    let frame = t.lines_per_frame as u32;
+    let mut row = at / line;
+    let mut dot = at % line;
+    if dot > 266 {
+        row += 1;
+        dot = 0;
+    }
+    if row >= t.visible_lines as u32 && row < frame {
+        return frame * line - 1;
+    }
+    row * line + dot
+}
+
+/// The write itself, as far as nothing in the picture hangs on it.
+pub fn take(nes: &mut Nes, scroll: &mut Scroll, to: After, pins: Pins, now: u32) {
+    let p = &mut nes.ppu;
+    let t = if scroll.held { scroll.t } else { p.t };
+    let fine_x = if scroll.held { scroll.fine_x } else { p.fine_x };
+    p.w = to.w;
+    if pins.addr & 7 == 0 {
+        p.ctrl = pins.data;
+        p.ctrl_out = pins.data;
+    }
+    if to.t != t || to.fine_x != fine_x {
+        *scroll = Scroll { held: true, at: now, t: to.t, fine_x: to.fine_x, wrote: 0, data: 0 };
+    }
+    scroll.wrote = now + 1;
+    scroll.data = pins.data;
+}
+
+/// The scroll that waited is there.
+pub fn apply(p: &mut Ppu, scroll: &Scroll) {
+    p.t = scroll.t;
+    p.fine_x = scroll.fine_x;
+    p.pixel.fine_x = scroll.fine_x;
+}
+
+/// What the last write that waited left in the register latch, `cycles` cycles
+/// before this one.
+pub fn settle_latch(nes: &mut Nes, data: u8, cycles: u32) {
+    let timing = clock::timing(nes.region);
+    let since = cycles as u64 * timing.cpu_div;
+    let dots = (nes.clock.ppu_wait + since - (timing.byte_at - 2) - 1) / timing.ppu_div;
+    let decay = nes.ppu.latch_decay_dots;
+    let fades = decay != 0 && dots >= decay;
+    nes.ppu.io_latch = if fades { 0 } else { data };
+    let mut i: usize = 0;
+    while i < 8 {
+        nes.ppu.latch_age[i] = if (data >> i) & 1 != 0 && decay != 0 && !fades { dots } else { 0 };
+        i += 1;
+    }
+}

@@ -11,9 +11,68 @@ use crate::pages::Pages;
 /// Longer than any block.
 const FOREVER: u32 = 1_000_000;
 
+/// On which lines the evaluation finds eight sprites or more, and for which
+/// sprites that was worked out.
+pub struct Crowds {
+    rows: [u8; 64],
+    height: u8,
+    lines: [u32; 8],
+}
+
+impl Crowds {
+    pub fn new() -> Crowds {
+        Crowds { rows: [0; 64], height: 0, lines: [0; 8] }
+    }
+
+    fn knows(&self, p: &Ppu) -> bool {
+        let mut n: usize = 0;
+        while n < 64 && self.rows[n] == p.oam[n * 4] {
+            n += 1;
+        }
+        n == 64 && self.height as u32 == height(p)
+    }
+
+    fn look(&mut self, p: &Ppu) {
+        let mut starts = [0u8; 257];
+        let mut ends = [0u8; 288];
+        let mut n: usize = 0;
+        while n < 64 {
+            let y = p.oam[n * 4];
+            self.rows[n] = y;
+            starts[y as usize] += 1;
+            ends[y as usize + height(p) as usize] += 1;
+            n += 1;
+        }
+        self.height = height(p) as u8;
+        self.lines = [0; 8];
+        let mut count: u32 = 0;
+        let mut line: usize = 0;
+        while line < 256 {
+            count = count + starts[line] as u32 - ends[line] as u32;
+            if count >= 8 {
+                self.lines[line >> 5] |= 1u32 << (line & 31);
+            }
+            line += 1;
+        }
+    }
+
+    /// The first of those lines from `line` on, 256 for none.
+    fn next(&self, line: usize) -> usize {
+        let mut at = line;
+        while at < 256 {
+            let left = self.lines[at >> 5] >> (at & 31);
+            if left != 0 {
+                return at + left.trailing_zeros() as usize;
+            }
+            at = (at | 31) + 1;
+        }
+        256
+    }
+}
+
 /// What the status register reads as, and before which cycle from now on that
 /// holds. The program may touch nothing but plain memory in between.
-pub fn steady(nes: &Nes, pages: &Pages) -> (u8, u32) {
+pub fn steady(nes: &Nes, pages: &Pages, crowds: &mut Crowds) -> (u8, u32) {
     let p = &nes.ppu;
     let mut value = p.io_latch & 0x1F;
     if p.sprite0_hit { value |= 0x40; }
@@ -21,7 +80,7 @@ pub fn steady(nes: &Nes, pages: &Pages) -> (u8, u32) {
     if p.vblank || p.sprite_overflow_pending || !many::settled(p) {
         return (value, 0);
     }
-    let flags = flag_dots(nes, pages);
+    let flags = flag_dots(nes, pages, crowds);
     let fade = fade_dots(p);
     let dots = if flags < fade { flags } else { fade };
     let timing = clock::timing(nes.region);
@@ -45,7 +104,7 @@ fn fade_dots(p: &Ppu) -> u32 {
 
 /// Dots in which neither sprite flag changes. Vertical blank's start and the
 /// line that ends it are events of their own.
-fn flag_dots(nes: &Nes, pages: &Pages) -> u32 {
+fn flag_dots(nes: &Nes, pages: &Pages, crowds: &mut Crowds) -> u32 {
     let p = &nes.ppu;
     let t = timing::region_timing(p.region);
     if p.scanline >= t.visible_lines && p.scanline != t.pre_render_line || !p.rendering_active {
@@ -63,7 +122,7 @@ fn flag_dots(nes: &Nes, pages: &Pages) -> u32 {
         return 0;
     }
     let hit = if p.sprite0_hit || p.mask_out & 0x18 != 0x18 { FOREVER } else { hit_dots(nes, pages, &t, seen, waits) };
-    let over = if p.sprite_overflow { FOREVER } else { overflow_dots(p, &t, seen, waits) };
+    let over = if p.sprite_overflow { FOREVER } else { overflow_dots(p, &t, seen, waits, crowds) };
     if hit < over { hit } else { over }
 }
 
@@ -106,27 +165,16 @@ fn hit_dots(nes: &Nes, pages: &Pages, t: &timing::RegionTiming, seen: bool, wait
 }
 
 /// Dots in which no evaluation finds more than eight sprites.
-fn overflow_dots(p: &Ppu, t: &timing::RegionTiming, seen: bool, waits: bool) -> u32 {
-    let mut starts = [0u8; 257];
-    let mut ends = [0u8; 288];
-    let mut n: usize = 0;
-    while n < 64 {
-        let y = p.oam[n * 4] as usize;
-        starts[y] += 1;
-        ends[y + height(p) as usize] += 1;
-        n += 1;
+fn overflow_dots(p: &Ppu, t: &timing::RegionTiming, seen: bool, waits: bool, crowds: &mut Crowds) -> u32 {
+    if !crowds.knows(p) {
+        crowds.look(p);
     }
     let row = p.scanline as usize;
     let first = if !seen { 0 } else if waits { row } else { row + 1 };
-    let mut count: u32 = 0;
-    let mut line: usize = 0;
-    while line < t.visible_lines as usize {
-        count = count + starts[line] as u32 - ends[line] as u32;
-        if line >= first && count >= 8 {
-            let ahead = if seen { line - row } else { line + 1 };
-            return if ahead == 0 { 64 - p.dot as u32 } else { to_line(p, t, seen, ahead as u32) + 64 };
-        }
-        line += 1;
+    let line = crowds.next(first);
+    if line >= t.visible_lines as usize {
+        return FOREVER;
     }
-    FOREVER
+    let ahead = if seen { line - row } else { line + 1 };
+    if ahead == 0 { 64 - p.dot as u32 } else { to_line(p, t, seen, ahead as u32) + 64 }
 }

@@ -1,0 +1,402 @@
+//! The pixels of a line, eight at a time.
+//!
+//! While no register changes, a line's colours only depend on what the shift
+//! registers hold, the columns that are still to be fetched, the sprites and
+//! the palette. [`rest`] works them out from there, to the end of the line,
+//! and leaves the chip alone: its state goes on without the picture. Should
+//! the program change something in mid-line, the pixels from there on are
+//! written again.
+#![dialect(Rust)]
+
+use core::simd::prelude::*;
+use core::simd::ToBytes;
+
+use cart::{Board, Cart, Region};
+use cart::board::mmc24::Mmc24;
+use ppu::{palette, pixel, Ppu, Video};
+use ppu::background::{at_addr, nt_addr};
+use crate::line;
+use crate::pages::{Pages, ELSEWHERE};
+
+/// The bits of a byte, one in each of eight bytes, the highest first.
+const SPREAD: [u64; 256] = [
+    0x0000000000000000, 0x0100000000000000, 0x0001000000000000, 0x0101000000000000,
+    0x0000010000000000, 0x0100010000000000, 0x0001010000000000, 0x0101010000000000,
+    0x0000000100000000, 0x0100000100000000, 0x0001000100000000, 0x0101000100000000,
+    0x0000010100000000, 0x0100010100000000, 0x0001010100000000, 0x0101010100000000,
+    0x0000000001000000, 0x0100000001000000, 0x0001000001000000, 0x0101000001000000,
+    0x0000010001000000, 0x0100010001000000, 0x0001010001000000, 0x0101010001000000,
+    0x0000000101000000, 0x0100000101000000, 0x0001000101000000, 0x0101000101000000,
+    0x0000010101000000, 0x0100010101000000, 0x0001010101000000, 0x0101010101000000,
+    0x0000000000010000, 0x0100000000010000, 0x0001000000010000, 0x0101000000010000,
+    0x0000010000010000, 0x0100010000010000, 0x0001010000010000, 0x0101010000010000,
+    0x0000000100010000, 0x0100000100010000, 0x0001000100010000, 0x0101000100010000,
+    0x0000010100010000, 0x0100010100010000, 0x0001010100010000, 0x0101010100010000,
+    0x0000000001010000, 0x0100000001010000, 0x0001000001010000, 0x0101000001010000,
+    0x0000010001010000, 0x0100010001010000, 0x0001010001010000, 0x0101010001010000,
+    0x0000000101010000, 0x0100000101010000, 0x0001000101010000, 0x0101000101010000,
+    0x0000010101010000, 0x0100010101010000, 0x0001010101010000, 0x0101010101010000,
+    0x0000000000000100, 0x0100000000000100, 0x0001000000000100, 0x0101000000000100,
+    0x0000010000000100, 0x0100010000000100, 0x0001010000000100, 0x0101010000000100,
+    0x0000000100000100, 0x0100000100000100, 0x0001000100000100, 0x0101000100000100,
+    0x0000010100000100, 0x0100010100000100, 0x0001010100000100, 0x0101010100000100,
+    0x0000000001000100, 0x0100000001000100, 0x0001000001000100, 0x0101000001000100,
+    0x0000010001000100, 0x0100010001000100, 0x0001010001000100, 0x0101010001000100,
+    0x0000000101000100, 0x0100000101000100, 0x0001000101000100, 0x0101000101000100,
+    0x0000010101000100, 0x0100010101000100, 0x0001010101000100, 0x0101010101000100,
+    0x0000000000010100, 0x0100000000010100, 0x0001000000010100, 0x0101000000010100,
+    0x0000010000010100, 0x0100010000010100, 0x0001010000010100, 0x0101010000010100,
+    0x0000000100010100, 0x0100000100010100, 0x0001000100010100, 0x0101000100010100,
+    0x0000010100010100, 0x0100010100010100, 0x0001010100010100, 0x0101010100010100,
+    0x0000000001010100, 0x0100000001010100, 0x0001000001010100, 0x0101000001010100,
+    0x0000010001010100, 0x0100010001010100, 0x0001010001010100, 0x0101010001010100,
+    0x0000000101010100, 0x0100000101010100, 0x0001000101010100, 0x0101000101010100,
+    0x0000010101010100, 0x0100010101010100, 0x0001010101010100, 0x0101010101010100,
+    0x0000000000000001, 0x0100000000000001, 0x0001000000000001, 0x0101000000000001,
+    0x0000010000000001, 0x0100010000000001, 0x0001010000000001, 0x0101010000000001,
+    0x0000000100000001, 0x0100000100000001, 0x0001000100000001, 0x0101000100000001,
+    0x0000010100000001, 0x0100010100000001, 0x0001010100000001, 0x0101010100000001,
+    0x0000000001000001, 0x0100000001000001, 0x0001000001000001, 0x0101000001000001,
+    0x0000010001000001, 0x0100010001000001, 0x0001010001000001, 0x0101010001000001,
+    0x0000000101000001, 0x0100000101000001, 0x0001000101000001, 0x0101000101000001,
+    0x0000010101000001, 0x0100010101000001, 0x0001010101000001, 0x0101010101000001,
+    0x0000000000010001, 0x0100000000010001, 0x0001000000010001, 0x0101000000010001,
+    0x0000010000010001, 0x0100010000010001, 0x0001010000010001, 0x0101010000010001,
+    0x0000000100010001, 0x0100000100010001, 0x0001000100010001, 0x0101000100010001,
+    0x0000010100010001, 0x0100010100010001, 0x0001010100010001, 0x0101010100010001,
+    0x0000000001010001, 0x0100000001010001, 0x0001000001010001, 0x0101000001010001,
+    0x0000010001010001, 0x0100010001010001, 0x0001010001010001, 0x0101010001010001,
+    0x0000000101010001, 0x0100000101010001, 0x0001000101010001, 0x0101000101010001,
+    0x0000010101010001, 0x0100010101010001, 0x0001010101010001, 0x0101010101010001,
+    0x0000000000000101, 0x0100000000000101, 0x0001000000000101, 0x0101000000000101,
+    0x0000010000000101, 0x0100010000000101, 0x0001010000000101, 0x0101010000000101,
+    0x0000000100000101, 0x0100000100000101, 0x0001000100000101, 0x0101000100000101,
+    0x0000010100000101, 0x0100010100000101, 0x0001010100000101, 0x0101010100000101,
+    0x0000000001000101, 0x0100000001000101, 0x0001000001000101, 0x0101000001000101,
+    0x0000010001000101, 0x0100010001000101, 0x0001010001000101, 0x0101010001000101,
+    0x0000000101000101, 0x0100000101000101, 0x0001000101000101, 0x0101000101000101,
+    0x0000010101000101, 0x0100010101000101, 0x0001010101000101, 0x0101010101000101,
+    0x0000000000010101, 0x0100000000010101, 0x0001000000010101, 0x0101000000010101,
+    0x0000010000010101, 0x0100010000010101, 0x0001010000010101, 0x0101010000010101,
+    0x0000000100010101, 0x0100000100010101, 0x0001000100010101, 0x0101000100010101,
+    0x0000010100010101, 0x0100010100010101, 0x0001010100010101, 0x0101010100010101,
+    0x0000000001010101, 0x0100000001010101, 0x0001000001010101, 0x0101000001010101,
+    0x0000010001010101, 0x0100010001010101, 0x0001010001010101, 0x0101010001010101,
+    0x0000000101010101, 0x0100000101010101, 0x0001000101010101, 0x0101000101010101,
+    0x0000010101010101, 0x0100010101010101, 0x0001010101010101, 0x0101010101010101,
+];
+
+const ONES: u64 = 0x0101_0101_0101_0101;
+
+/// What the picture shows for each of the 32 colours in the palette: the
+/// background's half, the sprites' half, and the emphasis of them all.
+pub struct Colours {
+    back: u8x16,
+    front: u8x16,
+    emphasis: u16x16,
+}
+
+impl Colours {
+    pub fn new(ppu: &Ppu) -> Colours {
+        let mut back = [0u8; 16];
+        let mut front = [0u8; 16];
+        let mut n: usize = 0;
+        while n < 16 {
+            back[n] = plain(ppu, n as u8);
+            front[n] = plain(ppu, n as u8 + 16);
+            n += 1;
+        }
+        Colours {
+            back: u8x16::from_array(back),
+            front: u8x16::from_array(front),
+            emphasis: u16x16::splat(palette::pack_pixel(0, ppu.mask_out)),
+        }
+    }
+}
+
+/// A colour without the emphasis.
+fn plain(ppu: &Ppu, code: u8) -> u8 {
+    palette::grey(palette::read_color(&ppu.palette, code as u16, 0), ppu.pixel.mask)
+}
+
+fn colour(ppu: &Ppu, code: u8) -> u16 {
+    palette::pack_pixel(plain(ppu, code), ppu.mask_out)
+}
+
+/// Whether [`rest`] can draw from here: at the start of a fetch group of a
+/// line that is shown, on a board whose banks a line can be told by. The
+/// sprites have to be counting already. Needs `settled` and rendering on.
+pub fn can(ppu: &Ppu, cart: &Cart, pages: &Pages) -> bool {
+    let start = ppu.dot & 7 == 1 && ppu.dot <= 249 || ppu.dot == 0;
+    start && ppu.scanline < 240 && !ppu.spr.counting_reset_pending && pages.plain && !(pages.watched && !ordinary(ppu, cart, pages))
+}
+
+/// Whether a board that follows the reads takes the rest of the line for an
+/// ordinary one.
+fn ordinary(ppu: &Ppu, cart: &Cart, pages: &Pages) -> bool {
+    if ppu.dot == 0 { line::watched_start(ppu, cart, pages) } else { pages.steady && cart::watch::in_columns(cart) }
+}
+
+/// The rest of the line's pixels.
+pub fn rest(ppu: &Ppu, cart: &Cart, pages: &Pages, colours: &Colours, video: &mut Video) {
+    let from = if ppu.dot == 0 { 0 } else { ppu.dot as usize - 1 };
+    let first = from >> 3;
+    let mut front = [0u64; 34];
+    if ppu.mask_out & 0x10 != 0 {
+        sprites(ppu, first, &mut front);
+    }
+    let base = ppu.scanline as usize * 256;
+    if from > 0 {
+        waiting(ppu, from, &mut video.pixels, base);
+    }
+    let mut line = [0u64; 32];
+    if ppu.mask_out & 0x08 != 0 {
+        tiles(ppu, cart, pages, first, &mut line);
+    }
+    let mut g = first;
+    while g < 32 {
+        line[g] = mixed(line[g], front[g]);
+        g += 1;
+    }
+    let row = &mut video.pixels[base..base + 256];
+    show(row, &line, first, colours);
+    border(ppu, row, from);
+}
+
+/// The background in the groups of eight pixels from `first` on.
+fn tiles(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, line: &mut [u64; 32]) {
+    let fine = ppu.fine_x as u32 * 8;
+    let mut left = loaded(ppu, 8);
+    let mut right = loaded(ppu, 0);
+    let mut next = [0u64; 32];
+    if let Board::Mmc24(b) = &cart.board {
+        switching(ppu, cart, pages, b, first, &mut next);
+    } else if pages.odd || (pages.names[0] | pages.names[1] | pages.names[2] | pages.names[3]) & ELSEWHERE != 0 {
+        one_by_one(ppu, cart, pages, first, &mut next);
+    } else {
+        let split = 32 - (ppu.v & 0x1F) as usize;
+        let to = if first + split < 32 { first + split } else { 32 };
+        let over = (ppu.v & 0x7FE0) ^ 0x400;
+        if pages.extended {
+            extended_side(ppu, cart, pages, ppu.v, &mut next[first..to]);
+            extended_side(ppu, cart, pages, over, &mut next[to..32]);
+        } else {
+            side(ppu, cart, pages, ppu.v, &mut next[first..to]);
+            side(ppu, cart, pages, over, &mut next[to..32]);
+        }
+    }
+    let mut g = first;
+    while g < 32 {
+        // Two shifts, as one by 64 is none.
+        line[g] = (left >> fine) | ((right << (56 - fine)) << 8);
+        left = right;
+        right = next[g];
+        g += 1;
+    }
+    if ppu.mask_out & 0x02 == 0 {
+        line[0] = 0;
+    }
+}
+
+/// The columns from `v` on, on any board.
+fn one_by_one(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, next: &mut [u64; 32]) {
+    let mut v = ppu.v;
+    let mut g = first;
+    while g < 32 {
+        let c = line::column(ppu, cart, pages, v);
+        next[g] = codes(line::low(&c), line::high(&c), line::colours(&c));
+        v = line::right(v, 1);
+        g += 1;
+    }
+}
+
+/// The same on a board that has two banks for each half of the patterns and
+/// goes over to the other after a tile $FD or $FE.
+/// https://www.nesdev.org/wiki/MMC2#CHR_banking
+fn switching(ppu: &Ppu, cart: &Cart, pages: &Pages, b: &Mmc24, first: usize, next: &mut [u64; 32]) {
+    let high = ppu.ctrl_out & 0x10 != 0;
+    let line = (ppu.v >> 12) & 7;
+    let any = high || b.is_mmc4 || line == 0;
+    let mut second = if high { b.latch1_fe } else { b.latch0_fe };
+    let mut v = ppu.v;
+    let mut g = first;
+    while g < 32 {
+        let tile = line::name(ppu, cart, pages, nt_addr(v));
+        let attr = line::name(ppu, cart, pages, at_addr(v));
+        let at = (if high { 0x1000 } else { 0 }) | ((tile as u16) << 4) | line;
+        let lo = line::pattern_of(ppu, cart, pages, at, second);
+        let hi = line::pattern_of(ppu, cart, pages, at | 8, second);
+        next[g] = codes(lo, hi, (attr >> (((v >> 4) & 4) | (v & 2))) & 3);
+        if any && (tile == 0xFD || tile == 0xFE) {
+            second = tile == 0xFE;
+        }
+        v = line::right(v, 1);
+        g += 1;
+    }
+}
+
+/// The columns from `v` on, as many as `next` has room for, all of one
+/// nametable of an ordinary board.
+fn side(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16, next: &mut [u64]) {
+    let page = pages.names[((v >> 10) & 3) as usize] as usize & 0x400;
+    let table = &ppu.ciram[page..page + 0x400];
+    let chr: &[u8] = if pages.chr_ram { &cart.chr_ram } else { &cart.rom.chr };
+    let banks = if ppu.ctrl_out & 0x10 != 0 { 4 } else { 0 };
+    let line = ((v >> 12) & 7) as usize;
+    let row = (v & 0x3E0) as usize;
+    let attrs = 0x3C0 | ((v >> 4) & 0x38) as usize;
+    let down = ((v >> 4) & 4) as u8;
+    let mut x = (v & 0x1F) as usize;
+    let mut i: usize = 0;
+    while i < next.len() {
+        let tile = table[row | (x & 0x1F)] as usize;
+        let attr = table[attrs | ((x >> 2) & 7)];
+        let at = pages.chr[banks | (tile >> 6)] as usize + ((tile & 0x3F) << 4 | line);
+        next[i] = codes(chr[at], chr[at + 8], (attr >> (down | (x & 2) as u8)) & 3);
+        x += 1;
+        i += 1;
+    }
+}
+
+/// `side` where each tile has its colours and its bank on the board.
+/// https://www.nesdev.org/wiki/MMC5#Extended_attributes
+fn extended_side(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16, next: &mut [u64]) {
+    let page = pages.names[((v >> 10) & 3) as usize] as usize & 0x400;
+    let row = (v & 0x3E0) as usize;
+    let names = &ppu.ciram[page + row..page + row + 32];
+    let line = ((v >> 12) & 7) as usize;
+    let mut x = (v & 0x1F) as usize;
+    let mut i: usize = 0;
+    while i < next.len() {
+        let more = cart::watch::attribute(cart, (row | x) as u16);
+        let at = cart::watch::extended_at(cart, more) + ((names[x & 0x1F] as usize) << 4 | line);
+        let chr = &cart.rom.chr;
+        next[i] = if at + 8 < chr.len() {
+            codes(chr[at], chr[at + 8], more >> 6)
+        } else {
+            let c = line::column(ppu, cart, pages, (v & 0x7FE0) | x as u16);
+            codes(line::low(&c), line::high(&c), line::colours(&c))
+        };
+        x += 1;
+        i += 1;
+    }
+}
+
+/// Eight background pixels: two bits of pattern and, if they aren't 0, two of
+/// the column's colours.
+#[inline(always)]
+fn codes(lo: u8, hi: u8, pal: u8) -> u64 {
+    let any = SPREAD[(lo | hi) as usize];
+    SPREAD[lo as usize] | (SPREAD[hi as usize] << 1) | any.wrapping_mul((pal as u64) << 2)
+}
+
+/// The same from the upper (`by` 8) or lower half of the shift registers.
+fn loaded(ppu: &Ppu, by: u32) -> u64 {
+    let lo = (ppu.bg.shift_pat_lo >> by) as u8;
+    let hi = (ppu.bg.shift_pat_hi >> by) as u8;
+    let any = lo | hi;
+    let pal_lo = (ppu.bg.shift_at_lo >> by) as u8 & any;
+    let pal_hi = (ppu.bg.shift_at_hi >> by) as u8 & any;
+    SPREAD[lo as usize] | (SPREAD[hi as usize] << 1) | (SPREAD[pal_lo as usize] << 2) | (SPREAD[pal_hi as usize] << 3)
+}
+
+/// The sprites' pixels from group `first` on: bit 4 is set where there is
+/// one, bit 5 where it is behind the background.
+fn sprites(ppu: &Ppu, first: usize, front: &mut [u64; 34]) {
+    let mut i: usize = 8;
+    while i > 0 {
+        i -= 1;
+        let lo = ppu.spr.pat_lo[i];
+        let hi = ppu.spr.pat_hi[i];
+        if lo | hi == 0 {
+            continue;
+        }
+        let wait: usize = if ppu.spr.active[i] { 0 } else if ppu.spr.x[i] == 0 { 1 } else { ppu.spr.x[i] as usize };
+        let attr = ppu.spr.attr[i] as u64;
+        let any = SPREAD[(lo | hi) as usize];
+        let kind = 0x10 | ((attr & 3) << 2) | (attr & 0x20);
+        let code = SPREAD[lo as usize] | (SPREAD[hi as usize] << 1) | any.wrapping_mul(kind);
+        let mask = any.wrapping_mul(0xFF);
+        let g = first + (wait >> 3);
+        let by = (wait as u32 & 7) * 8;
+        if g < 32 {
+            // The first of the eight sprites is in front, and comes last.
+            front[g] = (front[g] & !(mask << by)) | (code << by);
+            front[g + 1] = (front[g + 1] & !((mask >> (56 - by)) >> 8)) | ((code >> (56 - by)) >> 8);
+        }
+    }
+    if first == 0 && ppu.mask_out & 0x04 == 0 {
+        front[0] = 0;
+    }
+}
+
+/// Eight pixels of the background with the sprites'.
+#[inline(always)]
+fn mixed(back: u64, front: u64) -> u64 {
+    if front == 0 {
+        return back;
+    }
+    let solid = (back | (back >> 1)) & ONES;
+    let shows = (front >> 4) & ONES & !((front >> 5) & solid);
+    let mask = shows.wrapping_mul(0xFF);
+    (back & !mask) | (front & mask & (0x1F * ONES))
+}
+
+/// Puts the line's groups from `first` on the screen, two at a time.
+fn show(row: &mut [u16], line: &[u64; 32], first: usize, colours: &Colours) {
+    let mut g = first;
+    if g & 1 != 0 {
+        // The group before it keeps its pixels.
+        let both = shades([0, line[g]], colours).to_array();
+        let mut i: usize = 8;
+        while i < 16 {
+            row[(g - 1) * 8 + i] = both[i];
+            i += 1;
+        }
+        g += 1;
+    }
+    while g < 32 {
+        shades([line[g], line[g + 1]], colours).copy_to_slice(&mut row[g * 8..g * 8 + 16]);
+        g += 2;
+    }
+}
+
+/// The colours of sixteen pixels. A look-up past a table's end gives 0.
+#[inline(always)]
+fn shades(codes: [u64; 2], colours: &Colours) -> u16x16 {
+    let codes = u64x2::from_array(codes).to_le_bytes();
+    let shown = colours.back.swizzle_dyn(codes) | colours.front.swizzle_dyn(codes ^ u8x16::splat(0x10));
+    shown.cast::<u16>() | colours.emphasis
+}
+
+/// The pixels that have left the shift registers but not the chip.
+fn waiting(ppu: &Ppu, from: usize, pixels: &mut [u16; 61440], base: usize) {
+    if from >= 4 {
+        pixels[base + from - 4] = palette::pack_pixel(ppu.pixel.color, ppu.mask_out);
+    }
+    if from >= 3 {
+        pixels[base + from - 3] = colour(ppu, ppu.pixel.out[0]);
+    }
+    if from >= 2 {
+        pixels[base + from - 2] = colour(ppu, ppu.pixel.out[1]);
+    }
+    pixels[base + from - 1] = colour(ppu, pixel::chosen(ppu, from as u16 - 1));
+}
+
+/// The black edge of the PAL picture.
+fn border(ppu: &Ppu, row: &mut [u16], from: usize) {
+    let edged = match ppu.region {
+        Region::Ntsc => false,
+        _ => true,
+    };
+    if !edged {
+        return;
+    }
+    let mut x: usize = if from >= 4 { from - 4 } else { 0 };
+    while x < 256 {
+        if ppu.scanline == 0 || x < 2 || x >= 254 {
+            row[x] = 0x000F;
+        }
+        x += 1;
+    }
+}

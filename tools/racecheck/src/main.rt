@@ -2,7 +2,7 @@
 //! side by side and compares everything after each frame, or times either.
 //!
 //! ```text
-//! racecheck compare|compare-state|find|find-state ROM FRAMES [SEED]
+//! racecheck compare|compare-state|compare-sound|find|find-state ROM FRAMES [SEED]
 //! racecheck slow|quick|draw ROM FRAMES [SEED]
 //! ```
 //!
@@ -11,6 +11,8 @@
 #![dialect(Rust)]
 #![targets("x86_64-linux")]
 
+use cart::Region;
+use cart::board::sound::Sound;
 use nes::{Input, Nes, Output, PowerOn};
 use std::io::Write;
 use std::process::ExitCode;
@@ -46,6 +48,16 @@ fn buttons(seed: u64, frame: u64) -> Input {
     Input { pads: [((z & 0xF3) as u8) | start, 0], reset: false }
 }
 
+/// The same without opposite directions, which a real pad can't give: some
+/// games hang on them, and a hung game's speed says nothing.
+fn held(seed: u64, frame: u64) -> Input {
+    let mut input = buttons(seed, frame);
+    let pad = input.pads[0];
+    if pad & 0x30 == 0x30 { input.pads[0] &= !0x20; }
+    if pad & 0xC0 == 0xC0 { input.pads[0] &= !0x80; }
+    input
+}
+
 /// The small parts of two consoles, one below the other.
 fn parts(a: &Nes, b: &Nes) -> String {
     format!("{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n", a.ppu.spr, b.ppu.spr, a.ppu.bg, b.ppu.bg,
@@ -75,7 +87,7 @@ fn find(path: &str, frames: u64, seed: u64, draw: bool) -> Result<(), String> {
             }
             let mut sa: Vec<u8> = Vec::new();
             let mut sb: Vec<u8> = Vec::new();
-            let caught_up = quick::settled(&b, &quick, &mut out_c);
+            let caught_up = quick::settled(&b, &mut quick, &mut out_c);
             let done = match &caught_up {
                 Some(nes) => nes,
                 None => &b,
@@ -122,8 +134,8 @@ fn compare(path: &str, frames: u64, seed: u64, draw: bool) -> Result<(), String>
         let mut p: usize = 0;
         while draw && p < 61440 {
             if out_a.video.pixels[p] != out_b.video.pixels[p] {
-                return Err(format!("frame {}: pixel {},{} is {:03X} and {:03X}", f, p % 256, p / 256,
-                    out_a.video.pixels[p], out_b.video.pixels[p]));
+                return Err(format!("frame {}: pixel {},{} is {:03X} and {:03X}; {}", f, p % 256, p / 256,
+                    out_a.video.pixels[p], out_b.video.pixels[p], extent(&out_a, &out_b, p / 256)));
             }
             p += 1;
         }
@@ -133,15 +145,118 @@ fn compare(path: &str, frames: u64, seed: u64, draw: bool) -> Result<(), String>
     Ok(())
 }
 
-fn time(path: &str, frames: u64, seed: u64, fast: bool, draw: bool) -> Result<(), String> {
+/// Compares what both sound chips put out, cycle by cycle.
+fn compare_sound(path: &str, frames: u64, seed: u64) -> Result<(), String> {
+    let mut a = load(path)?;
+    let mut b = load(path)?;
+    let mut out_a = Output::new();
+    let mut out_b = Output::new();
+    out_a.want_audio = true;
+    let mut quick = quick::Quick::new(&b);
+    quick.draw = false;
+    quick.ear.listens = true;
+    let mut runs: usize = 0;
+    let mut f: u64 = 0;
+    while f < frames {
+        let input = buttons(seed, f);
+        quick::run_frame(&mut b, &mut quick, input, &mut out_b);
+        let ear = &quick.ear;
+        runs += ear.console.len() + ear.cart.len();
+        let (mut i, mut had, mut j, mut heard) = (0usize, 0u32, 0usize, 0u32);
+        let mut n: u32 = 0;
+        let last = a.counters.vblanks;
+        while a.counters.vblanks == last {
+            a.cycle(input, &mut out_a);
+            if i >= ear.console.len() {
+                return Err(format!("frame {}: levels end after {} cycles", f, n));
+            }
+            if ear.console[i].levels != out_a.audio[0] {
+                return Err(format!("frame {}: cycle {}: {:?} and {:?}", f, n, out_a.audio[0], ear.console[i]));
+            }
+            had += 1;
+            if had == ear.console[i].cycles { i += 1; had = 0; }
+            if ear.cart.len() > 0 {
+                if j >= ear.cart.len() || ear.cart[j].sound != a.cart.sound() {
+                    return Err(format!("frame {}: cycle {}: the cartridge has {:?}", f, n, a.cart.sound()));
+                }
+                heard += 1;
+                if heard == ear.cart[j].cycles { j += 1; heard = 0; }
+            } else if a.cart.sound() != Sound::silent() {
+                return Err(format!("frame {}: cycle {}: the cartridge isn't heard", f, n));
+            }
+            out_a.audio.clear();
+            n += 1;
+        }
+        if i != ear.console.len() || j != ear.cart.len() {
+            return Err(format!("frame {}: levels for more than {} cycles", f, n));
+        }
+        quick.ear.clear();
+        f += 1;
+    }
+    say(&format!("same for {} frames; {} runs in each\n", frames, runs as u64 / frames));
+    Ok(())
+}
+
+/// How much of two pictures differs: the pixels in all, and those of line `y`
+/// from the first to the last.
+fn extent(a: &Output, b: &Output, y: usize) -> String {
+    let mut all: usize = 0;
+    let mut here: usize = 0;
+    let mut last: usize = 0;
+    let mut p: usize = 0;
+    while p < 61440 {
+        if a.video.pixels[p] != b.video.pixels[p] {
+            all += 1;
+            if p / 256 == y {
+                here += 1;
+                last = p % 256;
+            }
+        }
+        p += 1;
+    }
+    format!("{} pixels differ, {} on this line up to {}", all, here, last)
+}
+
+/// Shows the reference's picture chip around the start of line `y` of frame
+/// `frames`.
+fn dots(path: &str, frames: u64, seed: u64, y: u16) -> Result<(), String> {
+    let mut a = load(path)?;
+    let mut out = Output::new();
+    let mut f: u64 = 0;
+    while f < frames {
+        a.run_frame(buttons(seed, f), &mut out);
+        f += 1;
+    }
+    let input = buttons(seed, f);
+    let pre: u16 = match a.ppu.region { Region::Ntsc => 261, _ => 311 };
+    let before = if y == 0 { pre } else { y - 1 };
+    while !(a.ppu.scanline == before && a.ppu.dot >= 240) {
+        a.cycle(input, &mut out);
+    }
+    let mut n: u32 = 0;
+    while n < 50 {
+        let pins = a.cpu.pins();
+        let p = &a.ppu;
+        say(&format!("{},{} on {} mask {:02X} {:02X} {:02X} fine {} {} v {:04X} t {:04X} pat {:04X} {:04X} out {:02X} {:02X} color {:02X} sprite {:02X}  pc {:04X} at {:04X} {:02X}\n",
+            p.scanline, p.dot, p.rendering_active, p.mask, p.mask_out, p.pixel.mask, p.fine_x, p.pixel.fine_x, p.v, p.t,
+            p.bg.shift_pat_lo, p.bg.shift_pat_hi, p.pixel.out[0], p.pixel.out[1], p.pixel.color, p.pixel.sprite, a.cpu.pc, pins.addr, pins.data));
+        a.cycle(input, &mut out);
+        n += 1;
+    }
+    Ok(())
+}
+
+fn time(path: &str, frames: u64, seed: u64, fast: bool, draw: bool, listen: bool) -> Result<(), String> {
     let mut a = load(path)?;
     let mut out = Output::new();
     let mut quick = quick::Quick::new(&a);
     quick.draw = draw;
+    quick.ear.listens = listen;
     let mut f: u64 = 0;
     while f < frames {
-        let input = buttons(seed, f);
+        let input = held(seed, f);
         if fast {
+            quick.ear.clear();
             quick::run_frame(&mut a, &mut quick, input, &mut out);
         } else {
             a.run_frame(input, &mut out);
@@ -154,10 +269,146 @@ fn time(path: &str, frames: u64, seed: u64, fast: bool, draw: bool) -> Result<()
     Ok(())
 }
 
+/// Says which cycles run alone, by the access and the instruction: `whole`
+/// ones in which the picture chip takes part, and the others.
+fn alone(path: &str, frames: u64, seed: u64) -> Result<(), String> {
+    let mut a = load(path)?;
+    let mut out = Output::new();
+    let mut quick = quick::Quick::new(&a);
+    quick.draw = false;
+    let mut f: u64 = 0;
+    while f < frames {
+        quick::run_frame(&mut a, &mut quick, held(seed, f), &mut out);
+        f += 1;
+    }
+    let mut whole: Vec<u32> = vec![0; 65536];
+    let mut light: Vec<u32> = vec![0; 65536];
+    let mut from: Vec<u32> = vec![0; 65536];
+    let mut lines: Vec<u32> = vec![0; 312];
+    while f < frames + 60 {
+        let input = held(seed, f);
+        let last = a.counters.vblanks;
+        quick::start(&a, &mut quick);
+        while a.counters.vblanks == last {
+            let pins = a.cpu.pins();
+            let pc = a.cpu.pc as usize;
+            let before = quick.why[3];
+            let slow = quick.slow;
+            quick::advance(&mut a, &mut quick, input, &mut out);
+            if quick.why[3] != before {
+                whole[pins.addr as usize] += 1;
+                from[pc] += 1;
+                lines[a.ppu.scanline as usize % 312] += 1;
+            } else if quick.slow != slow {
+                light[pins.addr as usize] += 1;
+            }
+        }
+        f += 1;
+    }
+    say("whole, by address:");
+    top(&mut whole);
+    say("whole, by instruction:");
+    top(&mut from);
+    say("whole, by line:");
+    top(&mut lines);
+    say("others, by address:");
+    top(&mut light);
+    Ok(())
+}
+
+/// The instructions that `Nes::cycle` runs most often, with their bytes.
+fn hot(path: &str, frames: u64, seed: u64) -> Result<(), String> {
+    let mut a = load(path)?;
+    let mut out = Output::new();
+    let mut seen: Vec<u32> = vec![0; 65536];
+    let mut quick = quick::Quick::new(&a);
+    quick.draw = false;
+    let mut total: u32 = 0;
+    let mut f: u64 = 0;
+    while f < frames + 100 {
+        if f < frames {
+            quick::run_frame(&mut a, &mut quick, held(seed, f), &mut out);
+        }
+        let before = a.counters.vblanks;
+        while f >= frames && a.counters.vblanks == before {
+            if a.cpu.sync() {
+                seen[a.cpu.pc as usize] += 1;
+                total += 1;
+            }
+            a.cycle(held(seed, f), &mut out);
+        }
+        f += 1;
+    }
+    say(&format!("instructions per frame {}\n", total / 100));
+    let least = total / 60;
+    let mut at: usize = 0;
+    let mut end: usize = 0;
+    while at < 65533 {
+        if seen[at] > least {
+            if at > end + 3 { say("\n"); }
+            let b0 = a.cart.cpu_read(at as u16).unwrap_or(0);
+            let b1 = a.cart.cpu_read(at as u16 + 1).unwrap_or(0);
+            let b2 = a.cart.cpu_read(at as u16 + 2).unwrap_or(0);
+            say(&format!(" {:04X}*{} {:02X}{:02X}{:02X}", at, seen[at] / 100, b0, b1, b2));
+            end = at;
+        }
+        at += 1;
+    }
+    say("\n");
+    Ok(())
+}
+
+/// The accesses of one frame, after `frames`, in which the picture chip took
+/// part: line, dot after it, address and byte.
+fn list(path: &str, frames: u64, seed: u64) -> Result<(), String> {
+    let mut a = load(path)?;
+    let mut out = Output::new();
+    let mut quick = quick::Quick::new(&a);
+    quick.draw = false;
+    let mut f: u64 = 0;
+    while f < frames {
+        quick::run_frame(&mut a, &mut quick, held(seed, f), &mut out);
+        f += 1;
+    }
+    let last = a.counters.vblanks;
+    let mut line: u16 = 999;
+    while a.counters.vblanks == last {
+        let pins = a.cpu.pins();
+        let before = quick.why[3];
+        quick::advance(&mut a, &mut quick, held(seed, f), &mut out);
+        if quick.why[3] != before {
+            if a.ppu.scanline != line {
+                line = a.ppu.scanline;
+                say(&format!("\n{:3}", line));
+            }
+            say(&format!(" {}:{}{:04X}={:02X}", a.ppu.dot, if pins.write { "w" } else { "r" }, pins.addr, a.bus));
+        }
+    }
+    say("\n");
+    Ok(())
+}
+
+/// The fourteen places with the highest counts of 60 frames.
+fn top(counts: &mut Vec<u32>) {
+    let mut n: usize = 0;
+    while n < 14 {
+        let mut best: usize = 0;
+        let mut i: usize = 0;
+        while i < counts.len() {
+            if counts[i] > counts[best] { best = i; }
+            i += 1;
+        }
+        if counts[best] >= 60 { say(&format!(" {:04X}:{}", best, counts[best] / 60)); }
+        counts[best] = 0;
+        n += 1;
+    }
+    say("\n");
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
-        return Err(String::from("usage: racecheck compare|compare-state|find|find-state|slow|quick|draw ROM FRAMES [SEED]"));
+        return Err(String::from("usage: racecheck compare|compare-state|compare-sound|find|find-state|slow|quick|draw|play|alone|list|hot|dots ROM FRAMES [SEED [LINE]]"));
     }
     let frames = match args[3].parse::<u64>() { Ok(v) => v, Err(_) => return Err(String::from("bad frame count")) };
     let seed = if args.len() > 4 {
@@ -171,12 +422,25 @@ fn run() -> Result<(), String> {
         find(&args[2], frames, seed, true)
     } else if args[1] == "find-state" {
         find(&args[2], frames, seed, false)
+    } else if args[1] == "compare-sound" {
+        compare_sound(&args[2], frames, seed)
+    } else if args[1] == "alone" {
+        alone(&args[2], frames, seed)
+    } else if args[1] == "dots" {
+        let line = match args[args.len() - 1].parse::<u16>() { Ok(v) => v, Err(_) => return Err(String::from("bad line")) };
+        dots(&args[2], frames, seed, line)
+    } else if args[1] == "hot" {
+        hot(&args[2], frames, seed)
+    } else if args[1] == "list" {
+        list(&args[2], frames, seed)
     } else if args[1] == "slow" {
-        time(&args[2], frames, seed, false, true)
+        time(&args[2], frames, seed, false, true, false)
     } else if args[1] == "draw" {
-        time(&args[2], frames, seed, true, true)
+        time(&args[2], frames, seed, true, true, false)
+    } else if args[1] == "play" {
+        time(&args[2], frames, seed, true, true, true)
     } else {
-        time(&args[2], frames, seed, true, false)
+        time(&args[2], frames, seed, true, false, false)
     }
 }
 

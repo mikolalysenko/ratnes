@@ -10,9 +10,13 @@
 //! - https://forums.nesdev.org/viewtopic.php?t=17741 has the measurements
 #![dialect(Rust)]
 
+use apu::held::Held;
 use cart::{Cart, SoundChip};
+use cart::board::sound::Sound;
+use cart::heard::HeldSound;
 use nes::{Input, Nes, Output};
 
+use crate::vt::Fast;
 use crate::wav::Resampler;
 
 /// `wav::mix_levels` of one pulse channel at its loudest is 149,375, and a step of the VRC6, whose
@@ -66,8 +70,7 @@ fn n163_step(cart: &Cart) -> i64 {
 }
 
 /// What the cartridge adds to `wav::mix_levels`.
-fn level(cart: &Cart) -> i64 {
-    let sound = cart.sound();
+fn level(cart: &Cart, sound: Sound) -> i64 {
     match sound.chip {
         SoundChip::Silent => 0,
         SoundChip::N163 => (sound.level as i64 - cart::board::ntbank_n163::N163_REST as i64) * n163_step(cart),
@@ -92,7 +95,7 @@ fn level(cart: &Cart) -> i64 {
 
 /// Takes the sound of the CPU cycle that has just run.
 pub fn hear(nes: &Nes, out: &mut Output, resampler: &mut Resampler) {
-    let level = level(&nes.cart);
+    let level = level(&nes.cart, nes.cart.sound());
     let filtered = match nes.cart.sound().chip {
         SoundChip::Fds => true,
         _ => false,
@@ -112,8 +115,48 @@ pub fn hear(nes: &Nes, out: &mut Output, resampler: &mut Resampler) {
     out.audio.clear();
 }
 
+/// Takes the sound of many cycles.
+fn hear_runs(cart: &Cart, console: &[Held], own: &[HeldSound], resampler: &mut Resampler) {
+    let mut beside: i64 = 0;
+    let mut next: usize = 0;
+    // Cycles for which the cartridge stays as loud.
+    let mut lasts: u32 = if own.is_empty() { u32::MAX } else { 0 };
+    for run in console {
+        let l = run.levels;
+        let mut left = run.cycles;
+        while left > 0 {
+            if lasts == 0 {
+                beside = level(cart, own[next].sound);
+                lasts = own[next].cycles;
+                next += 1;
+            }
+            let n = if lasts < left { lasts } else { left };
+            resampler.push_run([l.pulse1, l.pulse2, l.triangle, l.noise, l.dmc], beside, n);
+            left -= n;
+            lasts -= if own.is_empty() { 0 } else { n };
+        }
+    }
+}
+
 /// `Nes::run_frame`, listening after every cycle.
-pub fn run_frame(nes: &mut Nes, input: Input, out: &mut Output, resampler: &mut Resampler) {
+pub fn run_frame(nes: &mut Nes, fast: &mut Fast, input: Input, out: &mut Output, resampler: &mut Resampler) {
+    // The disk system's filter wants every cycle.
+    let filtered = match nes.cart.sound().chip {
+        SoundChip::Fds => true,
+        _ => false,
+    };
+    if !filtered && !nes.cart.one_bus() {
+        let wanted = out.want_audio;
+        out.want_audio = false;
+        let quick = fast.quick(nes);
+        quick.draw = true;
+        quick.ear.listens = true;
+        quick.ear.clear();
+        quick::run_frame(nes, quick, input, out);
+        hear_runs(&nes.cart, &quick.ear.console, &quick.ear.cart, resampler);
+        out.want_audio = wanted;
+        return;
+    }
     let frame = nes.frames();
     while nes.frames() == frame {
         nes::vt::cycle(nes, input, out);

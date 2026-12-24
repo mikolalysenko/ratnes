@@ -7,89 +7,169 @@
 //! the registers and flags as if all had: so it has to fit in the budget whole.
 #![dialect(Rust)]
 
-use crate::block::{Mem, Regs, LONGEST};
+use crate::block::{Map, Regs};
 
-/// Called where a program has just jumped back to `r.pc`.
+/// Called where a program has just jumped back to `r.pc`, in a run that goes
+/// on until the cycle `stop` is over.
 #[inline(always)]
-pub(crate) fn stir(r: &mut Regs, m: &mut Mem) {
+pub(crate) fn stir(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], map: &Map, stop: u32) {
     if r.pc >= 0x8000 && r.pc & 0xFFF <= 0xFDC {
-        let page = m.map.prg[((r.pc >> 12) & 7) as usize] as usize;
+        let page = map.prg[((r.pc >> 12) & 7) as usize] as usize;
         let at = page.wrapping_add((r.pc & 0xFFF) as usize);
-        if at.wrapping_add(35) < m.prg.len() {
-            let first = m.prg[at];
-            if first == 0xE6 {
-                count(r, m, at);
-            } else if first == 0xA5 && m.prg[at + 2] == 0x05 {
-                shift(r, m, at);
+        if at.wrapping_add(35) < prg.len() {
+            let first = prg[at];
+            if first == 0xE6 && prg[at + 2] == 0x18 {
+                count(r, ram, prg, at, stop);
+            } else if first == 0xE6 {
+                tick(r, ram, prg, at, stop);
+            } else if first == 0x20 {
+                called(r, ram, prg, map, at, stop);
+            } else if first == 0xA5 && prg[at + 2] == 0x05 {
+                shift(r, ram, prg, at, stop);
             }
         }
     }
 }
 
-fn jumps_to(m: &Mem, at: usize, pc: u32) -> bool {
-    m.prg[at] == 0x4C && m.prg[at + 1] as u32 == pc & 0xFF && m.prg[at + 2] as u32 == pc >> 8
+fn jumps_to(prg: &[u8], at: usize, pc: u32) -> bool {
+    prg[at] == 0x4C && prg[at + 1] as u32 == pc & 0xFF && prg[at + 2] as u32 == pc >> 8
 }
 
 /// `inc x; clc; lda x; adc y; sta x; jmp` in 19 cycles: `x` grows by one more
 /// than `y`.
-fn count(r: &mut Regs, m: &mut Mem, at: usize) {
-    let x = m.prg[at + 1];
-    let y = m.prg[at + 6];
-    let known = m.prg[at + 2] == 0x18 && m.prg[at + 3] == 0xA5 && m.prg[at + 4] == x && m.prg[at + 5] == 0x65
-        && m.prg[at + 7] == 0x85 && m.prg[at + 8] == x && jumps_to(m, at + 9, r.pc);
-    if !known || x == y || r.t.wrapping_add(19 + LONGEST) > m.budget {
+fn count(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], at: usize, stop: u32) {
+    let x = prg[at + 1];
+    let y = prg[at + 6];
+    let known = prg[at + 2] == 0x18 && prg[at + 3] == 0xA5 && prg[at + 4] == x && prg[at + 5] == 0x65
+        && prg[at + 7] == 0x85 && prg[at + 8] == x && jumps_to(prg, at + 9, r.pc);
+    if !known || x == y || r.t.wrapping_add(19) > stop {
         return;
     }
-    let rounds = (m.budget - LONGEST - 19 - r.t) / 19;
-    let by = m.ram[y as usize] as u32 + 1;
-    m.ram[x as usize] = (m.ram[x as usize] as u32).wrapping_add(rounds.wrapping_mul(by)) as u8;
-    m.changed = true;
+    let rounds = (stop - 19 - r.t) / 19;
+    let by = ram[y as usize] as u32 + 1;
+    ram[x as usize] = (ram[x as usize] as u32).wrapping_add(rounds.wrapping_mul(by)) as u8;
+    r.changed = true;
     r.t = r.t.wrapping_add(rounds.wrapping_mul(19));
 }
 
+/// Whether the branch at `at`, whose address is `pc`, goes back to `to` in
+/// its page after a load of `value`.
+fn goes_back(prg: &[u8], at: usize, pc: u32, to: u32, value: u8) -> bool {
+    let next = pc + 2;
+    let near = (next ^ to) & 0xFF00 == 0 && (to.wrapping_sub(next) & 0xFF) as u8 == prg[at + 1] && next > to && next - to <= 128;
+    near && match prg[at] {
+        0x10 => value < 0x80,
+        0x30 => value >= 0x80,
+        0xD0 => value != 0,
+        0xF0 => value == 0,
+        _ => false,
+    }
+}
+
+/// `inc x; lda y; b.. back` in 11 cycles, and `inc x; lda x; cmp #$80; rol x;
+/// lda y; b.. back` in 21, which turns `x` one bit to the left each time.
+fn tick(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], at: usize, stop: u32) {
+    let x = prg[at + 1];
+    if prg[at + 2] != 0xA5 {
+        return;
+    }
+    let turns = prg[at + 3] == x && prg[at + 4] == 0xC9 && prg[at + 5] == 0x80 && prg[at + 6] == 0x26 && prg[at + 7] == x && prg[at + 8] == 0xA5;
+    let more: usize = if turns { 6 } else { 0 };
+    let y = prg[at + 3 + more];
+    let round: u32 = if turns { 21 } else { 11 };
+    if y == x || r.t.wrapping_add(round) > stop || !goes_back(prg, at + 4 + more, r.pc + 4 + more as u32, r.pc, ram[y as usize]) {
+        return;
+    }
+    let rounds = (stop - round - r.t) / round;
+    let mut v = ram[x as usize];
+    if turns {
+        // It comes round after 256 at most, but need not begin on the way.
+        let mut n: u32 = 0;
+        while n < rounds {
+            v = v.wrapping_add(1);
+            v = (v << 1) | (v >> 7);
+            n += 1;
+        }
+    } else {
+        v = v.wrapping_add(rounds as u8);
+    }
+    ram[x as usize] = v;
+    r.changed = true;
+    r.t = r.t.wrapping_add(rounds.wrapping_mul(round));
+}
+
+/// `jsr s; jmp back` with `s: lda x; asl; asl; clc; adc x; clc; adc #k; sta x;
+/// rts` in 34 cycles: `x` becomes five times itself and `k`.
+fn called(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], map: &Map, at: usize, stop: u32) {
+    let to = prg[at + 1] as u32 | (prg[at + 2] as u32) << 8;
+    if !jumps_to(prg, at + 3, r.pc) || to < 0x8000 || to & 0xFFF > 0xFF0 || r.t.wrapping_add(34) > stop {
+        return;
+    }
+    let s = (map.prg[((to >> 12) & 7) as usize] as usize).wrapping_add((to & 0xFFF) as usize);
+    if s.wrapping_add(16) >= prg.len() {
+        return;
+    }
+    let x = prg[s + 1];
+    let known = prg[s] == 0xA5 && prg[s + 2] == 0x0A && prg[s + 3] == 0x0A && prg[s + 4] == 0x18 && prg[s + 5] == 0x65
+        && prg[s + 6] == x && prg[s + 7] == 0x18 && prg[s + 8] == 0x69 && prg[s + 10] == 0x85 && prg[s + 11] == x && prg[s + 12] == 0x60;
+    if !known {
+        return;
+    }
+    let rounds = (stop - 34 - r.t) / 34;
+    let mut v = ram[x as usize];
+    let mut n: u32 = 0;
+    while n < rounds {
+        v = v.wrapping_mul(5).wrapping_add(prg[s + 9]);
+        n += 1;
+    }
+    ram[x as usize] = v;
+    r.changed = true;
+    r.t = r.t.wrapping_add(rounds.wrapping_mul(34));
+}
+
 /// The bytes of a shift register's round, without its addresses.
-fn shifts(m: &Mem, at: usize, pc: u32) -> bool {
-    let a = m.prg[at + 1];
-    let b = m.prg[at + 3];
-    let test = m.prg[at + 4] == 0xD0 && m.prg[at + 5] == 4;
-    let first = m.prg[at + 10] == 0xA5 && m.prg[at + 11] == a && m.prg[at + 12] == 0x29 && m.prg[at + 13] == 2 && m.prg[at + 14] == 0x8D;
-    let second = m.prg[at + 17] == 0xA5 && m.prg[at + 18] == b && m.prg[at + 19] == 0x29 && m.prg[at + 20] == 2 && m.prg[at + 21] == 0x4D;
-    let same = m.prg[at + 15] == m.prg[at + 22] && m.prg[at + 16] == m.prg[at + 23];
-    let carry = m.prg[at + 24] == 0x18 && m.prg[at + 25] == 0xF0 && m.prg[at + 26] == 1 && m.prg[at + 27] == 0x38;
-    let turns = m.prg[at + 28] == 0x66 && m.prg[at + 29] == a && m.prg[at + 30] == 0x66 && m.prg[at + 31] == b;
-    test && first && second && same && carry && turns && jumps_to(m, at + 32, pc)
+fn shifts(prg: &[u8], at: usize, pc: u32) -> bool {
+    let a = prg[at + 1];
+    let b = prg[at + 3];
+    let test = prg[at + 4] == 0xD0 && prg[at + 5] == 4;
+    let first = prg[at + 10] == 0xA5 && prg[at + 11] == a && prg[at + 12] == 0x29 && prg[at + 13] == 2 && prg[at + 14] == 0x8D;
+    let second = prg[at + 17] == 0xA5 && prg[at + 18] == b && prg[at + 19] == 0x29 && prg[at + 20] == 2 && prg[at + 21] == 0x4D;
+    let same = prg[at + 15] == prg[at + 22] && prg[at + 16] == prg[at + 23];
+    let carry = prg[at + 24] == 0x18 && prg[at + 25] == 0xF0 && prg[at + 26] == 1 && prg[at + 27] == 0x38;
+    let turns = prg[at + 28] == 0x66 && prg[at + 29] == a && prg[at + 30] == 0x66 && prg[at + 31] == b;
+    test && first && second && same && carry && turns && jumps_to(prg, at + 32, pc)
 }
 
 /// A register of sixteen bits in `a` and `b` that shifts right, and takes in
 /// the sum of bit 1 of both. 45 cycles, one more if that is 1, and four more
 /// if it is found empty and gets a new start.
-fn shift(r: &mut Regs, m: &mut Mem, at: usize) {
+fn shift(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], at: usize, stop: u32) {
     let pc = r.pc;
-    if !shifts(m, at, pc) {
+    if !shifts(prg, at, pc) {
         return;
     }
-    let a = m.prg[at + 1] as usize;
-    let b = m.prg[at + 3] as usize;
-    let mid = m.prg[at + 15] as usize | (m.prg[at + 16] as usize) << 8;
+    let a = prg[at + 1] as usize;
+    let b = prg[at + 3] as usize;
+    let mid = prg[at + 15] as usize | (prg[at + 16] as usize) << 8;
     // Its branches stay in their pages, and its bytes are three.
     let near = ((pc + 6) ^ (pc + 10)) & 0xFF00 == 0 && ((pc + 27) ^ (pc + 28)) & 0xFF00 == 0;
     if !near || a == b || mid >= 0x800 || mid == a || mid == b {
         return;
     }
-    let mut x = m.ram[a] as u32;
-    let mut y = m.ram[b] as u32;
-    let mut kept = m.ram[mid];
+    let mut x = ram[a] as u32;
+    let mut y = ram[b] as u32;
+    let mut kept = ram[mid];
     let mut t = r.t;
-    while x | y != 0 && t.wrapping_add(46 + 50 + LONGEST) <= m.budget {
+    while x | y != 0 && t.wrapping_add(46 + 50) <= stop {
         kept = (x & 2) as u8;
         let bit = ((x ^ y) >> 1) & 1;
         y = (y >> 1) | ((x & 1) << 7);
         x = (x >> 1) | (bit << 7);
         t = t.wrapping_add(45 + bit);
     }
-    m.ram[a] = x as u8;
-    m.ram[b] = y as u8;
-    m.ram[mid] = kept;
-    m.changed = true;
+    ram[a] = x as u8;
+    ram[b] = y as u8;
+    ram[mid] = kept;
+    r.changed = true;
     r.t = t;
 }

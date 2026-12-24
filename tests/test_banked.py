@@ -221,6 +221,45 @@ def rooms_game():
     return image([b"\x60"], {0xC000: reset, 0xD000: bytes(code)}, nmi=0xD000)
 
 
+LOCK = (0x01, 0x04, 0x01, 0x08)  # Right, Down, Right, Up, as $31 has them
+
+
+def lock_game():
+    """$50 counts how much of the sequence LOCK was pressed; other buttons change nothing. After the last one the handler
+    never ends. B alone before it sets $51, and then the game takes no input any more. $52 = the buttons."""
+    code, labels, refs = bytearray(), {}, []
+
+    def branch(opcode, label):
+        code.extend((opcode, 0))
+        refs.append((len(code), label))
+
+    code.extend([0xA9, 0x00, 0x8D, 0x00, 0x20, 0xA2, 0x01, 0x8E, 0x16, 0x40, 0xCA, 0x8E, 0x16, 0x40])
+    code.extend([0xA0, 0x08, 0xAD, 0x16, 0x40, 0x4A, 0x26, 0x31, 0x88, 0xD0, 0xF7])
+    code.extend([0xA5, 0x51])
+    branch(0xD0, "done")
+    code.extend([0xA5, 0x31, 0x85, 0x52, 0xA6, 0x50, 0xDD, 0x00, 0xD1])  # CMP $D100,X
+    branch(0xD0, "other")
+    code.extend([0xE6, 0x50, 0xA5, 0x50, 0xC9, len(LOCK)])
+    branch(0xD0, "done")
+    labels["hang"] = 0xD000 + len(code)
+    code.extend([0x4C, labels["hang"] & 0xFF, labels["hang"] >> 8])
+    labels["other"] = len(code)
+    code.extend([0xE0, len(LOCK) - 1])
+    branch(0xD0, "done")
+    labels["late"] = 0xD000 + len(code)                    # comes only after the first three
+    code.extend([0xC9, 0x40])
+    branch(0xD0, "done")
+    code.extend([0xE6, 0x51])
+    labels["done"] = len(code)
+    code.extend([0xAD, 0x02, 0x20, 0xA9, 0x80, 0x8D, 0x00, 0x20, 0x40])
+    for at, label in refs:
+        code[at - 1] = (labels[label] - at) & 0xFF
+    reset = START + bytes([0xA9, 0x80, 0x8D, 0x00, 0x20])
+    idle = 0xC000 + len(reset)
+    reset += bytes([0x4C, idle & 0xFF, idle >> 8])
+    return image([b"\x60"], {0xC000: reset, 0xD000: bytes(code), 0xD100: bytes(LOCK)}, nmi=0xD000), labels
+
+
 def rooms_steps(ram, gate):
     """Least steps to room 2 from this RAM: Right is never worse than waiting."""
     place, room, change, count = ram[0x10], ram[0x11], ram[0x12], ram[0x42]
@@ -490,6 +529,23 @@ class Banked(unittest.TestCase):
         for place, want in ((5, 0), (4, 3)):                   # the way out of room 0 is from place 5
             rc, out = self.other_tool(*walk, "--base", open_, "--must", "00:10=%02X" % place)
             self.assertEqual(rc, want, out)
+        rc, out = self.other_tool(*walk, "--base", open_, "--enter", "01:10=04")
+        self.assertIn("from the start: 0 + 13 steps", out)     # into room 1 at place 4: four steps less
+        # The counter as a key byte makes a state of every step ($42 counts all the time). Tied to the gate's object, which is
+        # there in room 0 and gone in room 1, it does so only in room 0; tied to a value that the object never has, nowhere.
+        gone = state("w5.st", x11=1, x40=0)
+        counted = []
+        for tie in ("", "?40", "?40=01", "?40=02"):
+            keyed = list(walk)
+            keyed[keyed.index("--key") + 1] = "10,11,40,42" + tie
+            rc, out = self.other_tool(*keyed, "--base", gone, "--enter", "01:40=00")
+            counted.append((rc, int(re.match(r"(\d+) states", out).group(1))))
+        self.assertEqual(counted[3], (0, 12))
+        self.assertEqual(counted[1], counted[2])
+        self.assertLess(12, counted[1][1])
+        self.assertLess(counted[1][1], counted[0][1])
+        rc, out = self.other_tool(*walk[:walk.index("--key") + 1], "10,11,42?40", *walk[walk.index("--key") + 2:])
+        self.assertEqual(rc, 2, out)                           # the byte that decides has to be in the key
         # From place 3 on nobody comes to the places before it, unless the walk starts there too.
         size = []
         walk[3] = state("w3.st", x10=3)
@@ -497,6 +553,37 @@ class Banked(unittest.TestCase):
             rc, out = self.other_tool(*walk, "--base", open_, *more)
             size.append(os.path.getsize(table) // 12)
         self.assertEqual(size, [9, 11])
+
+    def test_fuzz_finds_what_the_record_does_not_show(self):
+        game, labels = lock_game()
+        rom, start = self.path("lock.nes", game), os.path.join(self.dir.name, "lock.st")
+        nothing = self.path("nothing.pads", b"00 00\n" * 60)
+        cover, places, found = (os.path.join(self.dir.name, n) for n in ("lock.cover", "lock.places", "lock"))
+        os.mkdir(found)
+        rc, out = self.run_tool(rom, "--pads", nothing, "--steps", "50", "--cover", cover)
+        self.assertEqual(rc, 0, out)
+        with open(cover) as f, open(places, "w") as g:
+            g.write("\n".join(line.split()[0] for line in f if line.strip()))
+        rc, out = self.other_tool("fuzz", rom, "--record", nothing, "--steps", "20000", "--seed", "3", "--every", "20", "--instrs", places, "--limit", "20000",
+                                  "--tuple", "50", "--alive", "50,52", "--stuck", "300", "--out", found, "--save-starts", found)
+        self.assertEqual(rc, 0, out)
+        new, hang, off = ("code that is not in the list: 01:%04X" % labels["late"], "stop: instruction limit at 01:%04X" % labels["hang"], "stuck, idle at 01:")
+        with open(os.path.join(found, "examples.txt")) as f:
+            example = {what: next((m for m in re.finditer(r"(\d+-\d+) frame (\d+) \+\d+ opposite 0 second 00 step \d+: " + re.escape(what), text)), None)
+                       for text in [f.read()] for what in (new, hang, off)}
+        self.assertTrue(all(example.values()), example)
+        # The shortest input is known: each button of the sequence for one step, and for the code after three of them one more step.
+        first = ["80 00", "20 00", "80 00"]
+        for what, last in ((hang, "10 00"), (new, "00 00")):
+            name, frame = example[what].groups()
+            short = os.path.join(self.dir.name, "short.pads")
+            args = ["fuzz", rom, "--load", os.path.join(found, frame + ".st"), "--limit", "20000", "--instrs", places]
+            rc, out = self.other_tool(*args, "--replay", os.path.join(found, name + ".pads"), "--shrink", what, "--out", short)
+            self.assertIn("shrunk to 4 frames", out)
+            with open(short) as f:
+                self.assertEqual(f.read().split("\n")[:-1], first + [last])
+            rc, out = self.other_tool(*args, "--replay", short)
+            self.assertIn("step 4, frame +3: " + what, out)
 
     def test_code_below_2000_stops_the_run(self):
         banks = [bytes([0x4C, 0x00, 0x03])]

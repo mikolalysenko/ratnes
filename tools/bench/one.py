@@ -1,15 +1,20 @@
-import subprocess, sys, tempfile
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parent))
-import speed
+"""Runs racecheck on single games: one.py EXE MODE FRAMES NAME .. (the start or a part of a title)."""
 import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import speed
+
 exe, mode, frames, *names = sys.argv[1:]
 folder = Path(os.environ.get("RATNES_GAMES", "/games")) / "nes-zips"
+seed = os.environ.get("SEED", "5")
+more = os.environ.get("MORE", "").split()
 for name in names:
-    title = next(speed.games(name))
-    archive = folder / (title + ".zip")
+    title = speed.title(name)
     with tempfile.TemporaryDirectory() as temp:
-        path = Path(temp) / "game.nes"
-        path.write_bytes(speed.image(archive))
-        print("==", title)
-        print(subprocess.run([exe, mode, str(path), frames], capture_output=True, text=True).stdout, flush=True)
+        rom = Path(temp) / "game.nes"
+        rom.write_bytes(speed.image(folder / (title + ".zip")))
+        print("==", title, flush=True)
+        subprocess.run([exe, mode, str(rom), frames, seed, *more])
