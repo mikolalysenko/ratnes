@@ -1,0 +1,243 @@
+-- What `src/draw.rt` puts into a line of the screen, and why that is the line of the picture.
+--
+-- `crates/ppu/specs/Tiles.antt` has the line in closed form (`line_value`): column `x` shows a pixel of a
+-- row of 33 tiles, or the sprites' pixel before it. Here is the same with the row of tiles laid out
+-- pixel by pixel (`Filled`) and the pixels of the screen written one after another (`Painted`).
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+-- - https://www.nesdev.org/wiki/PPU_pattern_tables
+-- - https://www.nesdev.org/wiki/PPU_sprite_priority
+-- - https://www.nesdev.org/wiki/PPU_palettes
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Counters use sprite_pixel, sprites_show
+from Rattle.ppu.specs.Loads use color_in
+from Rattle.ppu.specs.Palette use pack_pixel
+from Rattle.ppu.specs.Pixel use is_border_pixel
+from Rattle.ppu.specs.Tiles use
+    Tile, line_dot, line_value, mix, row_tile, sprites_on, tile_color, tile_palette, tile_pixel
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.types use draw-Colors as Colors
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌,
+    ◌||◌
+from native.Bits use
+    bit_and-le_right, bit_and-one, bit_and-two-pow, bit_or-lt-two-pow, test_bit, test_bit-div-two-pow
+from native.List use get_or
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- A row of a tile
+-- ============================================================================
+
+-- The color of pixel `i`, counted from the left, within its palette.
+-- https://www.nesdev.org/wiki/PPU_pattern_tables
+abbrev pub two_bits : (lo hi i : ℕ) → ℕ
+two_bits lo hi i = bit_or (bit_and (hi / 2 ^ (7 - i)) 1 * 2) (bit_and (lo / 2 ^ (7 - i)) 1)
+
+-- The pixel as an address in the palette, or 0 where the tile is transparent.
+-- https://www.nesdev.org/wiki/PPU_palettes#Memory_Map
+abbrev pub code : Tile → ℕ → ℕ
+code t i =
+  let color = tile_color t i in
+  cond (eqb color 0) 0 (bit_or (tile_palette t i) color)
+
+-- The same where all eight pixels have the palette `colors`.
+abbrev pub column_code : (lo hi colors i : ℕ) → ℕ
+column_code lo hi colors i =
+  let color = two_bits lo hi i in
+  cond (eqb color 0) 0 (bit_or (colors * 4) color)
+
+-- `eight` values from place `at` on, and those of `under` elsewhere.
+abbrev pub over : (at : ℕ) (eight under : ℕ → ℕ) → ℕ → ℕ
+over at eight under j = cond (leb at j && ltb j (at + 8)) (eight (j - at)) (under j)
+
+-- ============================================================================
+-- A line's row of tiles
+-- ============================================================================
+
+-- Pixel `j` of the line's row of tiles.
+abbrev pub row_code : Ppu → Cart → ℕ → ℕ
+row_code p c j = code (row_tile p c (j / 8)) (j % 8)
+
+-- That `codes` has the two tiles of the shift registers and the first `n` columns.
+abbrev pub Filled : Ppu → Cart → ℕ → List ℕ → Type 0
+Filled p c n codes = (j : ℕ) → j < 8 * n + 16 → get_or codes j 0 ≡ row_code p c j
+
+-- Which pixel of its first tile is the first of the line.
+-- https://www.nesdev.org/wiki/PPU_scrolling#Fine_X_scroll
+abbrev pub fine : Ppu → ℕ
+fine p = bit_and p.pixel.fine_x 7
+
+-- The background's pixel `back` of column `x`, 0 if the background is off or clipped.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub back_on : Ppu → (back x : ℕ) → ℕ
+back_on p back x = cond (eqb (bit_and p.mask_out 8) 0 || (ltb x 8 && eqb (bit_and p.mask_out 2) 0)) 0 back
+
+-- ============================================================================
+-- The sprites
+-- ============================================================================
+
+-- The pixel of slot `i` in column `j`, before the pixel `under` of the slots after it.
+-- https://www.nesdev.org/wiki/PPU_sprite_priority
+abbrev pub sprite_over : Ppu → (i j under : ℕ) → ℕ
+sprite_over p i j under =
+  let color = sprite_pixel (get_or p.spr.x i 0) (get_or p.spr.pat_lo i 0) (get_or p.spr.pat_hi i 0) j in
+  let attr = get_or p.spr.attr i 0 in
+  let zero_bit = cond (get_or p.spr.is_zero i false) 32 0 in
+  cond (not (eqb color 0))
+    (bit_or (bit_or (bit_or zero_bit (bit_and attr 32 / 2)) ((bit_and attr 3 * 4) % 256)) color)
+    under
+
+pub sprites_none : (i j : ℕ) (p : Ppu) → sprites_show 0 i j p ≡ 0
+unfolding sprites_show
+sprites_none _ _ _ = refl
+
+pub sprites_first :
+  (n i j : ℕ) (p : Ppu) → sprites_show (suc n) i j p ≡ sprite_over p i j (sprites_show n (i + 1) j p)
+unfolding sprites_show
+sprites_first _ _ _ _ = refl
+
+-- ============================================================================
+-- The screen
+-- ============================================================================
+
+-- Which of the background's pixel and the sprites' shows, as an address in the palette.
+abbrev pub mix_code : (back front : ℕ) → ℕ
+mix_code back front =
+  cond (eqb front 0 || (not (eqb back 0) && not (eqb (bit_and front 16) 0)))
+    back
+    (bit_or 16 (bit_and front 15))
+
+-- That the tables have the picture's colors: the background's, the sprites' and the emphasis.
+abbrev pub Colored : Ppu → Colors → Type 0
+Colored p k =
+  ((i : ℕ) → i < 16 → get_or k.back i 0 ≡ color_in p i)
+  × ((i : ℕ) → i < 16 → get_or k.front i 0 ≡ color_in p (16 + i))
+  × ((i : ℕ) → i < 16 → get_or k.emphasis i 0 ≡ (bit_and p.mask_out 224 * 2) % 65536)
+  × (length k.back ≡ 16)
+  × (length k.front ≡ 16)
+
+-- Column `x` where the row of tiles is `back` and the sprites show `front`.
+abbrev pub paint_value : Ppu → (back front : List ℕ) → ℕ → ℕ
+paint_value p back front x =
+  pack_pixel (color_in p (mix_code (get_or back (x + fine p) 0) (get_or front x 0))) p.mask_out
+
+-- The same with the black edge of the PAL picture.
+-- https://www.nesdev.org/wiki/PAL_video
+abbrev pub border_value : Ppu → Video → ℕ → ℕ
+border_value p v x =
+  cond (is_border_pixel p.region p.scanline x) 15 (get_or v.pixels (p.scanline * 256 + x) 0)
+
+-- Column `x` of the line whose row of tiles is `codes`.
+abbrev pub shown : Ppu → (codes : List ℕ) → ℕ → ℕ
+shown p codes x =
+  let back = back_on p (get_or codes (x + fine p) 0) x in
+  let front = sprites_on p (sprites_show 8 0 x p) x in
+  cond (is_border_pixel p.region p.scanline x) 15 (pack_pixel (color_in p (mix_code back front)) p.mask_out)
+
+-- That `w` is `v` but for line `line`, which shows `value`.
+abbrev pub Painted : (line : ℕ) (value : ℕ → ℕ) → Video → Video → Type 0
+Painted line value v w =
+  ((x : ℕ) → x < 256 → get_or w.pixels (line * 256 + x) 0 ≡ value x)
+  × ((i : ℕ) → (i < line * 256) ⊎ (line * 256 + 256 ≤ i) → get_or w.pixels i 0 ≡ get_or v.pixels i 0)
+  × (w.frames ≡ v.frames)
+
+pub painted_same :
+  (line : ℕ) (f g : ℕ → ℕ) (v w : Video) → ((x : ℕ) → x < 256 → f x ≡ g x)
+  → Painted line f v w → Painted line g v w
+painted_same line f g v w same h = (λ x hx. h.0 x hx ∙ same x hx, h.1, h.2)
+
+-- The line and then its edge.
+pub painted_edge :
+  (p : Ppu) (value : ℕ → ℕ) (u v w : Video)
+  → Painted p.scanline value u v
+  → Painted p.scanline (border_value p v) v w
+  → Painted p.scanline (λ x. cond (is_border_pixel p.region p.scanline x) 15 (value x)) u w
+painted_edge p value u v w h g =
+  ( λ x hx.
+      g.0 x hx ∙ ap (λ (y : ℕ). cond (is_border_pixel p.region p.scanline x) 15 y) (h.0 x hx)
+  , λ i hi. g.1 i hi ∙ h.1 i hi
+  , g.2 ∙ h.2
+  )
+
+-- ============================================================================
+-- That it is the line of the picture
+-- ============================================================================
+
+masked :
+  (off none clipped : Bool) (y : ℕ)
+  → cond (off || clipped) 0 (cond none 0 y) ≡ cond (off || none || clipped) 0 y
+masked true _ _ _ = refl
+masked false true true _ = refl
+masked false true false _ = refl
+masked false false true _ = refl
+masked false false false _ = refl
+
+pub shown_is_line :
+  (p : Ppu) (c : Cart) (codes : List ℕ) (x : ℕ) → Filled p c 31 codes → x < 256
+  → shown p codes x ≡ line_value p c x
+shown_is_line p c codes x h hx =
+  let at : ℕ = x + fine p in
+  let inside : at < 8 * 31 + 16 = omega (hx, bit_and-le_right p.pixel.fine_x 7) in
+  let t : Tile = row_tile p c (at / 8) in
+  let i : ℕ = at % 8 in
+  let off : Bool = eqb (bit_and p.mask_out 8) 0 in
+  let clipped : Bool = ltb x 8 && eqb (bit_and p.mask_out 2) 0 in
+  let front : ℕ = sprites_on p (sprites_show 8 0 x p) x in
+  let back : back_on p (get_or codes at 0) x ≡ tile_pixel p t i x =
+    ap (λ (y : ℕ). back_on p y x) (h at inside)
+    ∙ masked off (eqb (tile_color t i) 0) clipped (bit_or (tile_palette t i) (tile_color t i)) in
+  ap (λ (y : ℕ).
+      cond (is_border_pixel p.region p.scanline x) 15
+        (pack_pixel (color_in p (mix_code y front)) p.mask_out)) back
+
+-- ============================================================================
+-- Bits
+-- ============================================================================
+
+-- A bit of `x` as a mask picks it.
+pub one_bit : (x k : ℕ) → bit_and (x / 2 ^ k) 1 ≡ cond (test_bit x k) 1 0
+one_bit x k =
+  let at : k + 0 ≡ k = omega in
+  bit_and-one (x / 2 ^ k)
+  ∙ ap (λ (b : Bool). cond b 1 0) (test_bit-div-two-pow k x 0 ∙ ap (test_bit x) at)
+
+pub picked :
+  (x k m : ℕ) → 0 < 2 ^ k → cond (eqb (bit_and x (2 ^ k)) 0) 0 m ≡ bit_and (x / 2 ^ k) 1 * m
+picked x k m some =
+  let there : eqb (2 ^ k) 0 ≡ false = grind (some) in
+  let either-way : (b : Bool) → cond (eqb (cond b (2 ^ k) 0) 0) 0 m ≡ cond b 1 0 * m = λ b.
+    elim b as (λ (b : Bool). cond (eqb (cond b (2 ^ k) 0) 0) 0 m ≡ cond b 1 0 * m) [
+      true ↦ ap (λ (z : Bool). cond z 0 m) there ∙ omega
+      | false ↦ omega
+    ] in
+  ap (λ (y : ℕ). cond (eqb y 0) 0 m) (bit_and-two-pow k x)
+  ∙ either-way (test_bit x k)
+  ∙ ap (λ (y : ℕ). y * m) (sym (one_bit x k))
+
+pub two_bits_small : (lo hi i : ℕ) → two_bits lo hi i < 4
+two_bits_small lo hi i =
+  let k : ℕ = 7 - i in
+  let one : bit_and (lo / 2 ^ k) 1 < 2 ^ 2 = omega (bit_and-le_right (lo / 2 ^ k) 1) in
+  let two : bit_and (hi / 2 ^ k) 1 * 2 < 2 ^ 2 = omega (bit_and-le_right (hi / 2 ^ k) 1) in
+  bit_or-lt-two-pow 2 (bit_and (hi / 2 ^ k) 1 * 2) (bit_and (lo / 2 ^ k) 1) two one
+
+pub code_small : (t : Tile) (i : ℕ) → code t i < 16
+code_small t i =
+  let k : ℕ = 7 - i in
+  let color : ℕ = tile_color t i in
+  let low : color < 2 ^ 4 = omega (two_bits_small t.0 t.1 i) in
+  let four : bit_and (t.2 / 2 ^ k) 1 * 4 < 2 ^ 4 = omega (bit_and-le_right (t.2 / 2 ^ k) 1) in
+  let eight : bit_and (t.3 / 2 ^ k) 1 * 8 < 2 ^ 4 = omega (bit_and-le_right (t.3 / 2 ^ k) 1) in
+  let palette : tile_palette t i < 2 ^ 4 =
+    bit_or-lt-two-pow 4 (bit_and (t.3 / 2 ^ k) 1 * 8) (bit_and (t.2 / 2 ^ k) 1 * 4) eight four in
+  let all : bit_or (tile_palette t i) color < 2 ^ 4 =
+    bit_or-lt-two-pow 4 (tile_palette t i) color palette low in
+  elim (eqb color 0) as (λ (none : Bool). cond none 0 (bit_or (tile_palette t i) color) < 16) [
+    true ↦ omega
+    | false ↦ omega (all)
+  ]
