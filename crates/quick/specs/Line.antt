@@ -1,16 +1,45 @@
 -- Whole lines of the picture with rendering on (`src/line.rt`).
 --
--- A line is some dots without the decay of the I/O latch, and then all of the decay (`line_ticks`).
+-- The picture chip has the theorem of a line for bytes that are read beforehand
+-- (`crates/ppu/specs/Given.antt`). Here is what it needs from this crate: that the pages give bytes
+-- (`starts_takes`), the sprites' patterns one after another (`Patterned`), and the board after the line in
+-- closed form. `line_dots` puts them together. Such a line is dots without the decay of the I/O latch,
+-- which comes at their end (`line_ticks`).
 --
--- Source: https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_val
+from Rattle.cart.specs.Iterate use either
+from Rattle.cart.specs.Tables use pattern_memory
 from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use pt_addr
+from Rattle.ppu.specs.Choice use cond_holds
+from Rattle.ppu.specs.Columns use Column, fits_bus
 from Rattle.ppu.specs.Commute use iter_dot, settled_is_idle, ticks_are_dots
-from Rattle.ppu.specs.Line use at_start
+from Rattle.ppu.specs.Dark use show_dots
+from Rattle.ppu.specs.Front use Sized
+from Rattle.ppu.specs.Given use GivenFetches, GivenPicture, Takes, line_given, line_given_from_start
+from Rattle.ppu.specs.Line use at_start, fetches_done, has_row, picture_done
+from Rattle.ppu.specs.Loads use Entry, entry_of, sprite_addr, sprite_row
 from Rattle.ppu.specs.Many use decay_dots, decay_dots_zero, iter_tick, iter_tick_add, settled
+from Rattle.ppu.specs.Shown use line_shown
+from Rattle.ppu.specs.Tiles use Bytes, Wide, line_value, settled_shows, strikes
+from Rattle.ppu.specs.Units use shots_of
 from Rattle.ppu.types use Ppu, Video
-from RattleGenerated.Prelude use refl, true, ◌≡◌
+from Rattle.quick.specs.Draw use Painted
+from Rattle.quick.specs.Heard use Calm, Quiet, heard, line_heard, quiet_is_calm
+from Rattle.quick.specs.Look use Sees, name_place, pattern_place
+from Rattle.quick.types use look-Look as Look
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, bit_xor, cond, eqb, false, length, ltb, not, refl, true, ◌||◌, ◌≡◌
+from native.Bits use bit_and-le_right, bit_and-two-pow-sub-one, bit_or-mod-two-pow, zero-bit_or
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, set
+from native.Nat use mod-eq_of_lt
+from std.Logic use inl, inr
 from std.Path use ap, sym, ◌∙◌
 
 -- What `line::starts` asks of the chip: dot 0 or 1 of a line of the picture, rendering on, and nothing
@@ -19,6 +48,183 @@ abbrev pub Starts : Ppu → Type 0
 Starts p =
   (p.dot ≤ 1) × (p.scanline < 240) × (p.rendering_active ≡ true) × (p.v < 32768)
   × (settled p ≡ true) × (at_start p ≡ true)
+
+-- ---- The bytes ----
+
+-- What the cartridge answers is a byte of its pattern memory or of the console's own 2 KiB.
+pub answers_bytes :
+  (l : Look) (p : Ppu) (c : Cart) → Sees l c
+  → ((i : ℕ) → get_or (pattern_memory c) i 0 < 256) → ((i : ℕ) → get_or p.ciram i 0 < 256)
+  → Bytes p c
+answers_bytes l p c sees chr names a ha =
+  elim (either (ltb a 8192)) [
+    inl low ↦ omega (sees.2 a p.ciram ((ltb-eq-true_iff a 8192).0 low), chr (pattern_place l a))
+    | inr high ↦ omega (sees.4 a p.ciram ((ltb-eq-false_iff a 8192).0 high) ha, names (name_place l a))
+  ]
+
+pub starts_takes :
+  (p : Ppu) (c : Cart) → Starts p → Bytes p c
+  → Wide p → length p.spr.secondary_oam ≡ 32 → length p.pixel.out ≡ 2 → Sized (shots_of p)
+  → Takes p c
+starts_takes p c s bytes wide h1 h2 sized =
+  (s.4, s.2, s.5, (bytes, wide, s.3, settled_shows p s.4), h1, h2, sized)
+
+-- ---- Sprite 0 ----
+
+-- That sprite 0 has met the background when the line is over, if it had before or `hit` says so.
+abbrev pub Struck : Ppu → Cart → Bool → Type 0
+Struck p c hit = (p.sprite0_hit || hit) ≡ strikes p c 255
+
+-- ---- The sprites' patterns ----
+
+-- That `lo` and `hi` have the two bytes of the first `n` sprites, of those with a row on the line.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+abbrev pub Patterned : ℕ → List ℕ → List ℕ → Ppu → Cart → Type 0
+Patterned n lo hi p c =
+  (i : ℕ) → i < n → has_row p i ≡ true →
+  let a = sprite_addr p (entry_of p i) in
+  (get_or lo i 0 ≡ cart_ppu_read_val c (bit_and a 16383) p.ciram)
+  × (get_or hi i 0 ≡ cart_ppu_read_val c (bit_and (a + 8) 16383) p.ciram)
+
+pub patterned_none : (lo hi : List ℕ) (p : Ppu) (c : Cart) → Patterned 0 lo hi p c
+patterned_none _ _ _ _ _ h = absurd (omega (h))
+
+-- One more, which `x` and `y` are the bytes of if it has a row.
+pub patterned_more :
+  (n : ℕ) (lo hi : List ℕ) (x y : ℕ) (p : Ppu) (c : Cart) → n < 8 → length lo ≡ 8 → length hi ≡ 8
+  → Patterned n lo hi p c
+  → (let a = sprite_addr p (entry_of p n) in
+      (x ≡ cart_ppu_read_val c (bit_and a 16383) p.ciram)
+      × (y ≡ cart_ppu_read_val c (bit_and (a + 8) 16383) p.ciram))
+  → Patterned (n + 1) (set lo n x) (set hi n y) p c
+patterned_more n lo hi x y p c hn hl hh before now i hi1 row =
+  elim (either (eqb n i)) [
+    inl same ↦
+      let e : n ≡ i = (eqb-eq-true_iff n i).0 same in
+      let inside : n < length lo = omega (hn, hl) in
+      let inside1 : n < length hi = omega (hn, hh) in
+      let read : ℕ → ℕ → ℕ = λ j d.
+        cart_ppu_read_val c (bit_and (sprite_addr p (entry_of p j) + d) 16383) p.ciram in
+      let first : ℕ → ℕ = λ j. cart_ppu_read_val c (bit_and (sprite_addr p (entry_of p j)) 16383) p.ciram in
+      ( ap (λ (j : ℕ). get_or (set lo n x) j 0) (sym e) ∙ get_or-set_same lo n x 0 inside ∙ now.0 ∙ ap first e
+      , ap (λ (j : ℕ). get_or (set hi n y) j 0) (sym e) ∙ get_or-set_same hi n y 0 inside1 ∙ now.1
+        ∙ ap (λ (j : ℕ). read j 8) e
+      )
+    | inr other ↦
+      let ne = (eqb-eq-false_iff n i).0 other in
+      let less : i < n = omega (hi1, ne) in
+      let old = before i less row in
+      (get_or-set-ne lo n i x 0 ne ∙ old.0, get_or-set-ne hi n i y 0 ne ∙ old.1)
+  ]
+
+-- One more that has none.
+pub patterned_skip :
+  (n : ℕ) (lo hi : List ℕ) (p : Ppu) (c : Cart) → Patterned n lo hi p c → has_row p n ≡ false
+  → Patterned (n + 1) lo hi p c
+patterned_skip n lo hi p c before none i hi1 row =
+  elim (either (eqb n i)) [
+    inl same ↦
+      let e : n ≡ i = (eqb-eq-true_iff n i).0 same in
+      absurd (cc only (none, row, ap (has_row p) e))
+    | inr other ↦
+      let ne = (eqb-eq-false_iff n i).0 other in
+      let less : i < n = omega (hi1, ne) in
+      before i less row
+  ]
+
+-- The low byte of a row lies in the first half of its tile, so that the other one is 8 bytes on.
+-- https://www.nesdev.org/wiki/PPU_pattern_tables#Addressing
+clear : (a b : ℕ) → a % 16 ≡ 0 → b % 16 ≡ 0 → bit_or a b % 16 ≡ 0
+clear a b ha hb = bit_or-mod-two-pow 4 a b ∙ (λ i. bit_or (ha i) (hb i))
+
+low-half : (a r : ℕ) → a % 16 ≡ 0 → bit_or a (bit_and r 7) % 16 < 8
+low-half a r ha =
+  let low : ℕ = bit_and r 7 % 16 in
+  let e : bit_or a (bit_and r 7) % 16 ≡ low =
+    bit_or-mod-two-pow 4 a (bit_and r 7) ∙ ap (λ (x : ℕ). bit_or x low) ha ∙ zero-bit_or low in
+  omega (e, bit_and-le_right r 7)
+
+low-row : (p : Ppu) (k : Entry) → sprite_addr p k % 16 < 8
+low-row p k =
+  let row = sprite_row p.scanline k.0 in
+  let fine = cond (not (eqb (bit_and (bit_and k.2 227) 128) 0)) (bit_xor row 15) row in
+  let bank = (bit_and k.1 1 * 4096) % 65536 in
+  let tile = (bit_and k.1 254 * 16) % 65536 in
+  let half = (bit_and fine 8 / 8 * 16) % 65536 in
+  let table = cond (not (eqb (bit_and p.ctrl_out 8) 0)) 4096 0 in
+  let own = (k.1 * 16) % 65536 in
+  let whole : table % 16 ≡ 0 =
+    cond_holds (λ (x : ℕ). x % 16 ≡ 0) (not (eqb (bit_and p.ctrl_out 8) 0)) 4096 0 refl refl in
+  cond_holds (λ (x : ℕ). x % 16 < 8) (not (eqb (bit_and p.ctrl_out 32) 0))
+    (bit_or (bit_or (bit_or bank tile) half) (bit_and fine 7))
+    (bit_or (bit_or table own) (bit_and fine 7))
+    (low-half (bit_or (bit_or bank tile) half) fine
+      (clear (bit_or bank tile) half (clear bank tile omega omega) omega))
+    (low-half (bit_or table own) fine (clear table own whole omega))
+
+-- An address below 8192, as the code masks it, is the one on the bus.
+masked : (a : ℕ) → a < 8192 → bit_and a 8191 ≡ bit_and a 16383
+masked a h = bit_and-two-pow-sub-one 13 a ∙ mod-eq_of_lt h ∙ sym (fits_bus a (omega (h)))
+
+pub row_masked :
+  (p : Ppu) (i : ℕ) → let a = sprite_addr p (entry_of p i) in
+  a < 8192 →
+  (bit_and a 8191 ≡ bit_and a 16383)
+  × (bit_and (bit_and a 8191 + 8) 8191 ≡ bit_and (a + 8) 16383)
+row_masked p i h =
+  let a = sprite_addr p (entry_of p i) in
+  let same : bit_and a 8191 ≡ a = bit_and-two-pow-sub-one 13 a ∙ mod-eq_of_lt h in
+  let next : a + 8 < 8192 = omega (h, low-row p (entry_of p i)) in
+  (masked a h, ap (λ (x : ℕ). bit_and (x + 8) 8191) same ∙ masked (a + 8) next)
+
+-- ---- Dots 257 to 340 ----
+
+-- What `line::fetches` makes of the chip `q` from some bytes that the cartridge `c` answers with.
+abbrev pub Fetched : Ppu → Cart → Ppu → Type 0
+Fetched q c last =
+  (lo : List ℕ) × (hi : List ℕ) × (a : Column) × (b : Column) × (name : ℕ)
+  × GivenFetches false q c lo hi a b name × (last ≡ fetches_done false lo hi a b name q)
+
+-- ---- The line ----
+
+pub line_dots :
+  (p : Ppu) (c : Cart) (vid new : Video) (last : Ppu) (hit : Bool) (a b d : Column)
+  → Quiet c → Starts p → Takes p c → GivenPicture p c hit a b d
+  → Fetched (picture_done hit a b d p) c last
+  → Painted p.scanline (line_value p c) vid new
+  → length vid.pixels ≡ 61440 → length new.pixels ≡ 61440
+  → (last, heard c, new) ≡ iter_dot (341 - p.dot) p c vid
+line_dots p c vid new last hit a b d quiet starts takes given f painted h1 h2 =
+  let calm : Calm c = quiet_is_calm c quiet in
+  let here = calm.0 in
+  let plain = calm.1 in
+  let hc = calm.2 in
+  let image : show_dots 260 1 p.scanline (line_value p c) vid ≡ new =
+    line_shown p.scanline (line_value p c) vid new.pixels starts.1 h1 h2 painted.0 painted.1
+    ∙ (λ i. record vid { pixels = new.pixels; frames = sym painted.2 i }) in
+  elim (either (eqb p.dot 0)) [
+    inl first ↦
+      let dot : p.dot ≡ 0 = (eqb-eq-true_iff p.dot 0).0 first in
+      let at : ℕ = bit_and (pt_addr p) 16383 in
+      let c1 : Cart = cart_ppu_addr c at in
+      let h : here c1 = plain.0 c at (omega (bit_and-le_right (pt_addr p) 16383)) hc in
+      let g =
+        line_given_from_start here plain p c c vid hc hc takes starts.1 dot hit a b d given
+          f.0 f.1 f.2 f.3 f.4 f.5 in
+      let count : 341 ≡ 341 - p.dot = omega (dot) in
+      let all : iter_dot 341 p c vid ≡ (last, heard c, new) =
+        λ i. ((g.0 ∙ sym f.6) i, (g.2 ∙ line_heard p c c1 calm h) i, (g.3 ∙ image) i) in
+      sym all ∙ ap (λ (n : ℕ). iter_dot n p c vid) count
+    | inr second ↦
+      let ne = (eqb-eq-false_iff p.dot 0).0 second in
+      let dot : p.dot ≡ 1 = omega (ne, starts.0) in
+      let g =
+        line_given here plain p c c vid hc hc takes starts.1 dot hit a b d given f.0 f.1 f.2 f.3 f.4 f.5 in
+      let count : 340 ≡ 341 - p.dot = omega (dot) in
+      let all : iter_dot 340 p c vid ≡ (last, heard c, new) =
+        λ i. ((g.0 ∙ sym f.6) i, (g.2 ∙ line_heard p c c calm hc) i, (g.3 ∙ image) i) in
+      sym all ∙ ap (λ (n : ℕ). iter_dot n p c vid) count
+  ]
 
 -- What the dots read and write.
 abbrev pub Scene : Type 0
