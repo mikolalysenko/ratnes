@@ -1,0 +1,227 @@
+//! Many whole lines of the picture in one step.
+//!
+//! Of what a line leaves in the chip, the next one uses little (`ppu::jump`). So here only the first line
+//! is drawn from the chip's registers. The others are drawn from the place in the nametables where each
+//! starts to fetch, and from the sprites that `ppu::jump::find` gives for it. The chip itself passes over
+//! all lines but the last one.
+#![dialect(Rust)]
+
+use cart::Cart;
+use ppu::jump::{self, OnLines};
+use ppu::line::{countable, meets_at, picture, right, turned};
+use ppu::{Ppu, Video};
+use crate::draw::{self, Row};
+use crate::line;
+use crate::look::Look;
+
+/// So many lines have to follow the first one, or the step isn't worth its preparations.
+const FEW: u16 = 4;
+
+/// What the lines after the first leave.
+struct Seen {
+    /// Where the last of them started to fetch.
+    v: u16,
+    /// Whether sprite 0 has met the background by its end.
+    hit: bool,
+    /// Whether one of them has a ninth sprite.
+    over: bool,
+    /// What the sprites show in the last column of the last of them.
+    front: u8,
+}
+
+/// As many whole lines as fit in `left` dots and in the picture, but for the decay of the register latch.
+/// Returns how many dots that were, 0 if a step of many lines can't start here or isn't worth it.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub fn lines(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video, left: u64) -> u32
+    requires sees { specs.Sees look.now cart.old }
+    requires quiet { specs.Quiet cart.old }
+    requires starts { specs.Starts ppu.old }
+    ensures within { result ≤ left }
+    ensures sem {
+        (ppu.new, cart.new, video.new) ≡ specs.iter_dot result ppu.old cart.old video.old
+    }
+    ensures board { specs.Sees look.now cart.new × specs.Quiet cart.new }
+{
+    let n = room(ppu, left);
+    if n == 0 {
+        return 0;
+    }
+    line::show(ppu, cart, look, video);
+    let first = line::strikes(ppu, cart, look);
+    let seen = later(ppu, cart, look, n, first, video);
+    pass(ppu, cart, look, n, &seen);
+    line::after(ppu, cart, look, video);
+    jump::show_last(ppu, seen.front);
+    line::heard(cart);
+    (n as u32 + 1) * 341
+}
+
+/// How many lines can follow the one that begins, all whole and in the picture.
+fn room(ppu: &Ppu, left: u64) -> u16
+    requires inside { ppu.now.scanline < 240 }
+    ensures sem { specs.Room ppu.now left result }
+{
+    if ppu.dot != 0 || ppu.sprite_overflow_pending || left < 341 {
+        return 0;
+    }
+    let below = 239 - ppu.scanline;
+    let more = left / 341 - 1;
+    let n = if more < below as u64 { more as u16 } else { below };
+    if n < FEW { 0 } else { n }
+}
+
+/// Shows the `n` lines after the one that begins. `hit` says whether sprite 0 meets the background on
+/// that one.
+fn later(ppu: &Ppu, cart: &Cart, look: &Look, n: u16, hit: bool, video: &mut Video) -> Seen
+    requires sees { specs.Sees look.now cart.now }
+    requires many { specs.TakesMany ppu.now cart.now }
+    requires dot { ppu.now.dot ≡ 0 }
+    requires some { 0 < n }
+    requires inside { ppu.now.scanline + n < 240 }
+    requires first { specs.Struck ppu.now cart.now hit }
+    ensures sem { specs.Later n ppu.now cart.now result }
+    ensures screen { specs.Drawn n ppu.now cart.now video.old video.new }
+{
+    let first = ppu.scanline;
+    let on = jump::find(ppu, first as usize, (first + n) as usize);
+    let mut v = ppu.v;
+    let mut hit = hit;
+    let mut over = false;
+    let mut k: u16 = 0;
+    while k < n {
+        v = jump::below(ppu, v);
+        over = over || jump::crowded(ppu, &on, (first + k) as usize);
+        hit = hit || meets(ppu, cart, look, k, v);
+        one(ppu, cart, look, &on, k, v, video);
+        k += 1;
+    }
+    let front = last(ppu, cart, look, &on, first + n - 1);
+    Seen { v, hit, over, front }
+}
+
+/// Whether sprite 0 meets the background on the line after line `k`, counted from the one that `ppu`
+/// starts. It fetches from `v` on.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+fn meets(ppu: &Ppu, cart: &Cart, look: &Look, k: u16, v: u16) -> bool
+    requires sees { specs.Sees look.now cart.now }
+    requires inside { ppu.now.scanline + k < 240 }
+    requires small { v < 32768 }
+    requires at { v ≡ specs.row_start k ppu.now.t ppu.now.v }
+    ensures sem { result ≡ specs.meets_on k ppu.now cart.now }
+{
+    let line = ppu.scanline + k;
+    if ppu.mask_out & 0x18 != 0x18 || !jump::on_line(ppu, line, 0) {
+        return false;
+    }
+    let (lo, hi) = pattern(ppu, cart, look, line, 0);
+    let bits = countable(ppu.mask_out, ppu.oam[3], lo | hi);
+    if bits == 0 {
+        return false;
+    }
+    let place = ppu.oam[3] as u16 + (ppu.pixel.fine_x & 7) as u16;
+    let a = line::column(ppu, cart, look, right(v, place / 8));
+    let b = line::column(ppu, cart, look, right(v, place / 8 + 1));
+    meets_at(place, bits, a.lo | a.hi, b.lo | b.hi)
+}
+
+/// The two bytes that sprite `n` shows on the line after `line`, which it is on.
+/// https://www.nesdev.org/wiki/PPU_OAM
+#[inline]
+fn pattern(ppu: &Ppu, cart: &Cart, look: &Look, line: u16, n: usize) -> (u8, u8)
+    requires sees { specs.Sees look.now cart.now }
+    requires sprite { n < 64 }
+    requires inside { line < 240 }
+    requires on { specs.on_line (specs.at_line line ppu.now) n ≡ true }
+    ensures sem { specs.Shows ppu.now cart.now line n result.0 result.1 }
+{
+    let at = jump::address(ppu, line, n) & 0x1FFF;
+    let attr = ppu.oam[n * 4 + 2];
+    (turned(look.pattern(cart, at), attr), turned(look.pattern(cart, (at + 8) & 0x1FFF), attr))
+}
+
+/// The line after line `k`, counted from the one that `ppu` starts, on the screen. It fetches from `v` on,
+/// and `on` has its sprites.
+fn one(ppu: &Ppu, cart: &Cart, look: &Look, on: &OnLines, k: u16, v: u16, video: &mut Video)
+    requires sees { specs.Sees look.now cart.now }
+    requires inside { ppu.now.scanline + k < 239 }
+    requires small { v < 32768 }
+    requires at { v ≡ specs.row_start k ppu.now.t ppu.now.v }
+    requires listed { specs.ListedOn 64 ppu.now (ppu.now.scanline + k) on.now }
+    ensures sem { specs.LineAfter k ppu.now cart.now video.old video.new }
+{
+    let line = ppu.scanline + k;
+    let mut back = Row::empty();
+    tiles(ppu, cart, look, v, &mut back);
+    let mut front = [0u8; 272];
+    if ppu.mask_out & 0x10 != 0 {
+        sprites(ppu, cart, look, on, line, &mut front);
+        draw::clip(ppu, &mut front);
+    }
+    draw::both(ppu, line + 1, &mut back, &front, video);
+}
+
+/// The 33 tiles of a line that fetches from `v` on.
+/// https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+#[inline(always)]
+fn tiles(ppu: &Ppu, cart: &Cart, look: &Look, v: u16, row: &mut Row)
+    requires sees { specs.Sees look.now cart.now }
+    requires small { v < 32768 }
+    ensures sem { specs.Tiled (λ i. specs.tile_at ppu.now (specs.right_of v i) cart.now) 33 row.new.codes }
+{
+    // Those of one nametable, and those of the one beside it.
+    let here = 32 - (v & 0x1F);
+    line::run(ppu, cart, look, v, 0, here, row);
+    line::run(ppu, cart, look, right(v, here), here, 33 - here, row);
+}
+
+/// What the sprites that are on line `line` show on the next one, where nothing was before: 0 or an
+/// address in the palette, with bit 4 for one behind the background and bit 5 for sprite 0.
+/// https://www.nesdev.org/wiki/PPU_sprite_priority
+fn sprites(ppu: &Ppu, cart: &Cart, look: &Look, on: &OnLines, line: u16, front: &mut [u8; 272])
+    requires sees { specs.Sees look.now cart.now }
+    requires inside { line < 240 }
+    requires listed { specs.ListedOn 64 ppu.now line on.now }
+    requires empty { specs.Each front.old (λ _. 0) }
+    ensures sem { specs.Each front.new (specs.found_show ppu.now cart.now line on.now) }
+{
+    let mut i = on.count(line as usize);
+    while i > 0 {
+        i -= 1;
+        // The first of them is in front, and comes last.
+        let n = on.number(line as usize, i);
+        let (lo, hi) = pattern(ppu, cart, look, line, n);
+        let more = draw::colors_of(ppu.oam[n * 4 + 2], n == 0);
+        draw::eight(ppu.oam[n * 4 + 3], lo, hi, more, front);
+    }
+}
+
+/// What the sprites that are on line `line` show in the last column of the next one. That stays in the
+/// chip.
+fn last(ppu: &Ppu, cart: &Cart, look: &Look, on: &OnLines, line: u16) -> u8
+    requires sees { specs.Sees look.now cart.now }
+    requires inside { line < 240 }
+    requires listed { specs.ListedOn 64 ppu.now line on.now }
+    ensures sem { result ≡ specs.found_show ppu.now cart.now line on.now 255 }
+{
+    let mut front = [0u8; 272];
+    sprites(ppu, cart, look, on, line, &mut front);
+    front[255]
+}
+
+/// Puts the chip at dot 257 of the last line, `n` lines on.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn pass(ppu: &mut Ppu, cart: &Cart, look: &Look, n: u16, seen: &Seen)
+    requires sees { specs.Sees look.now cart.now }
+    requires small { ppu.old.v < 32768 }
+    requires some { 0 < n }
+    requires inside { ppu.old.scanline + n < 240 }
+    requires later { specs.Later n ppu.old cart.now seen.now }
+    ensures sem { specs.Passed n ppu.old cart.now seen.now ppu.new }
+{
+    jump::skip(ppu, n, right(seen.v, 2), seen.over);
+    let v = ppu.v;
+    let a = line::column(ppu, cart, look, right(v, 29));
+    let b = line::column(ppu, cart, look, right(v, 30));
+    let c = line::column(ppu, cart, look, right(v, 31));
+    picture(ppu, seen.hit, &a, &b, &c);
+}

@@ -1,7 +1,8 @@
 //! Whole lines of the picture with rendering on.
 //!
 //! The chip's part is in `ppu::line`. This reads the bytes from the cartridge, draws the pixels and
-//! finds out whether sprite 0 meets the background.
+//! finds out whether sprite 0 meets the background. Where nothing happens for many lines, `jump` takes
+//! them in one step.
 #![dialect(Rust)]
 
 use cart::{Board, Cart};
@@ -10,6 +11,7 @@ use ppu::line::{self, Column};
 use ppu::{many, Ppu, Video};
 use crate::clocks::{self, Beat};
 use crate::draw::{self, Row};
+use crate::jump;
 use crate::look::{self, Look};
 
 /// As many whole lines as fit in `left` dots, from dot 0 or 1 of one. Returns how many dots that were.
@@ -23,12 +25,34 @@ pub fn lines(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, left: u64) -> u6
     let look = look::find(cart);
     let mut done: u64 = 0;
     while left - done >= 341 && starts(ppu) {
-        let count = 341 - ppu.dot as u32;
-        whole(ppu, cart, &look, video);
+        let count = step(ppu, cart, &look, video, left - done);
         many::decay(ppu, count);
         done += count as u64;
     }
     done
+}
+
+/// One line, or many of them in one step, but for the decay of the register latch. Returns how many dots
+/// that were.
+fn step(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video, left: u64) -> u32
+    requires sees { specs.Sees look.now cart.old }
+    requires quiet { specs.Quiet cart.old }
+    requires starts { specs.Starts ppu.old }
+    requires room { 341 ≤ left }
+    ensures moves { 0 < result }
+    ensures within { result ≤ left }
+    ensures sem {
+        (ppu.new, cart.new, video.new) ≡ specs.iter_dot result ppu.old cart.old video.old
+    }
+    ensures board { specs.Sees look.now cart.new × specs.Quiet cart.new }
+{
+    let many = jump::lines(ppu, cart, look, video, left);
+    if many != 0 {
+        return many;
+    }
+    let count = 341 - ppu.dot as u32;
+    whole(ppu, cart, look, video);
+    count
 }
 
 /// Whether the board counts the rises of an address line, which `whole` doesn't follow and `counted` does.
@@ -116,7 +140,7 @@ fn front(ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video)
 }
 
 /// The line on the screen. All that the chip reads for it are bytes (`bytes`).
-fn show(ppu: &Ppu, cart: &Cart, look: &Look, video: &mut Video)
+pub fn show(ppu: &Ppu, cart: &Cart, look: &Look, video: &mut Video)
     requires sees { specs.Sees look.now cart.now }
     requires small { ppu.now.v < 32768 }
     requires inside { ppu.now.scanline < 240 }
@@ -146,6 +170,21 @@ fn columns(ppu: &Ppu, cart: &Cart, look: &Look, v: u16, first: u16, count: u16, 
     requires before { specs.Filled ppu.now cart.now first row.old.codes }
     ensures filled { specs.Filled ppu.now cart.now (first + count) row.new.codes }
 {
+    // Before them are the two tiles that the shift registers hold.
+    run(ppu, cart, look, v, first + 2, count, row);
+}
+
+/// `count` columns from the one at `v` on, all in one nametable, as the tiles from tile `first` on of a
+/// row.
+/// https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+#[inline(always)]
+pub fn run(ppu: &Ppu, cart: &Cart, look: &Look, v: u16, first: u16, count: u16, row: &mut Row)
+    requires sees { specs.Sees look.now cart.now }
+    requires small { v < 32768 }
+    requires side { v % 32 + count ≤ 32 }
+    requires room { first + count ≤ 34 }
+    ensures laid { specs.Laid ppu.now cart.now v first count row.old.codes row.new.codes }
+{
     let chr: &[u8] = look.memory(cart);
     let names = look.name_place(nt_addr(v));
     let attrs = look.name_place(at_addr(v & 0x7FE0));
@@ -173,7 +212,7 @@ fn table(ppu: &Ppu) -> u16
 
 /// Dots 257 to 340 of a line of the picture.
 /// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
-fn after(ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video)
+pub fn after(ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video)
     requires sees { specs.Sees look.now cart.now }
     requires inside { ppu.old.scanline < 240 }
     ensures sem { specs.Fetched ppu.old cart.now ppu.new }
@@ -215,7 +254,7 @@ fn halves(ppu: &Ppu) -> [bool; 8]
 /// What the board has seen on the bus at the end of a line: the MMC1 remembers a line of the last
 /// address.
 /// https://www.nesdev.org/wiki/MMC1#SNROM
-fn heard(cart: &mut Cart)
+pub fn heard(cart: &mut Cart)
     ensures sem { cart.new ≡ specs.heard cart.old }
 {
     match &mut cart.board {
@@ -227,7 +266,7 @@ fn heard(cart: &mut Cart)
 /// The bytes of the column at `v`.
 /// https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
 #[inline(always)]
-fn column(ppu: &Ppu, cart: &Cart, look: &Look, v: u16) -> Column
+pub fn column(ppu: &Ppu, cart: &Cart, look: &Look, v: u16) -> Column
     requires sees { specs.Sees look.now cart.now }
     ensures sem { specs.bytes_of result ≡ specs.column_read (record ppu.now { v = v }) cart.now }
 {
@@ -239,7 +278,7 @@ fn column(ppu: &Ppu, cart: &Cart, look: &Look, v: u16) -> Column
 
 /// Whether sprite 0 meets the background on this line.
 /// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
-fn strikes(ppu: &Ppu, cart: &Cart, look: &Look) -> bool
+pub fn strikes(ppu: &Ppu, cart: &Cart, look: &Look) -> bool
     requires sees { specs.Sees look.now cart.now }
     requires starts { specs.Starts ppu.now }
     ensures sem { specs.Struck ppu.now cart.now result }

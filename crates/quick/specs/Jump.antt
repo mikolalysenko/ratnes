@@ -1,0 +1,377 @@
+-- Many whole lines of the picture in one step (`src/jump.rt`).
+--
+-- `crates/ppu/specs/ManyLines.antt` has the theorem: what `n + 1` lines show can be said from the start of
+-- the first one, and what they leave in the chip, if it is known of the last one and of the two flags of the
+-- sprites. Here is what the code finds out on its way (`Room`, `Later`, `Passed`), the screen after some
+-- lines (`Rows`), a later line from its tiles and from the sprites that the search has found for it
+-- (`later_line`), and the board after all of them (`lines_heard`). `jump_dots` puts them together.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_scrolling
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+-- - https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use nt_addr, pt_addr
+from Rattle.ppu.specs.Board use asked, line_board, lines_board, start_addr
+from Rattle.ppu.specs.Choice use elim_bool
+from Rattle.ppu.specs.Columns use Column, tile_addr
+from Rattle.ppu.specs.Commute use iter_dot
+from Rattle.ppu.specs.Counters use Fresh
+from Rattle.ppu.specs.Evaluation use overflows
+from Rattle.ppu.specs.Finds use ListedOn, at_line, how_many, which
+from Rattle.ppu.specs.Jump use Starting, place_on
+from Rattle.ppu.specs.Line use picture_done, start_has_one_zero, start_is_fresh, start_is_ready
+from Rattle.ppu.specs.Loads use color_in
+from Rattle.ppu.specs.ManyLines use
+    GivenLines, TakesMany, front_on, front_on_line, hit_next, lines_given, lines_hit, lines_over, meets_on,
+    over_next, skipped, tile_on, value_on, with_front
+from Rattle.ppu.specs.Numbered use oam_sprite
+from Rattle.ppu.specs.Palette use pack_pixel
+from Rattle.ppu.specs.Pixel use is_border_pixel
+from Rattle.ppu.specs.Scroll use line_v, lines_down, lines_v, row_start, start_first, start_next
+from Rattle.ppu.specs.Shown use lines_shown, show_lines
+from Rattle.ppu.specs.SpriteLine use OneZero, front_of
+from Rattle.ppu.specs.Tiles use Tile, line_dot, line_value, right_of, sprites_on, tile_at, tile_pixel
+from Rattle.ppu.specs.Timing use increment_y_v
+from Rattle.ppu.specs.Units use horizontal_v
+from Rattle.ppu.types use Ppu, Video, jump-OnLines as OnLines
+from Rattle.quick.specs.Columns use Tiled
+from Rattle.quick.specs.Draw use Painted, at, back_is_pixel, back_on, both_value, fine, mix_code
+from Rattle.quick.specs.Heard use Calm, Quiet, heard, line_heard, quiet_is_calm
+from Rattle.quick.specs.Line use Fetched
+from Rattle.quick.types use jump-Seen as Seen
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, false, length, ltb, refl, true, ◌||◌, ◌≡◌, ◌⊎◌
+from native.Bits use bit_and-le_right
+from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- What the code finds out
+-- ============================================================================
+
+-- That `n` more lines can follow the one that `p` begins, all in the picture and within `left` dots, if `n`
+-- isn't 0.
+abbrev pub Room : Ppu → (left n : ℕ) → Type 0
+Room p left n =
+  0 < n → (p.dot ≡ 0) × (p.sprite_overflow_pending ≡ false) × (p.scanline + n < 240) × ((n + 1) * 341 ≤ left)
+
+-- Where the line `k` lines on starts to fetch: the first one goes on from `v`.
+-- https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+unfoldable pub started : ℕ → Ppu → ℕ
+started zero p = p.v
+started (suc k) p = row_start k p.t p.v
+
+-- What the lines after the first leave, if there are `n` of them.
+abbrev pub Later : ℕ → Ppu → Cart → Seen → Type 0
+Later n p c s =
+  (s.v ≡ started n p)
+  × ((p.sprite_overflow || s.over) ≡ lines_over n p)
+  × ((p.sprite0_hit || s.hit) ≡ lines_hit (suc n) p c)
+  × (s.front ≡ front_on n p c 255)
+
+-- That `lo` and `hi` are the two bytes that sprite `n` shows on the line after `line`.
+-- https://www.nesdev.org/wiki/PPU_OAM
+abbrev pub Shows : Ppu → Cart → (line n lo hi : ℕ) → Type 0
+Shows p c line n lo hi =
+  let s = oam_sprite (at_line line p) c n in
+  (lo ≡ s.1) × (hi ≡ s.2)
+
+-- What the sprites that `o` has for line `line` show in column `x` of the next.
+-- https://www.nesdev.org/wiki/PPU_sprite_priority
+abbrev pub found_show : Ppu → Cart → ℕ → OnLines → ℕ → ℕ
+found_show p c line o x = front_of (how_many o line) 0 (λ i. oam_sprite (at_line line p) c (which o line i)) x
+
+-- The same for those that have at least `i` before them.
+abbrev pub found_from : Ppu → Cart → (line : ℕ) → OnLines → (i x : ℕ) → ℕ
+found_from p c line o i x =
+  front_of (how_many o line - i) i (λ j. oam_sprite (at_line line p) c (which o line j)) x
+
+-- That `q` is `p` at dot 257 of the last line, `n` lines on.
+abbrev pub Passed : ℕ → Ppu → Cart → Seen → Ppu → Type 0
+Passed n p c s q =
+  (a : Column) × (b : Column) × (d : Column)
+  × GivenLines n p c s.over s.hit s.front a b d × (q ≡ picture_done s.hit a b d (skipped n s.over p))
+
+-- ============================================================================
+-- The screen after some lines
+-- ============================================================================
+
+-- That `w` is `v` but for the `n` lines from line `line` on, which show `value 0`, `value 1` and so on.
+abbrev pub Rows : (line n : ℕ) (value : ℕ → ℕ → ℕ) → Video → Video → Type 0
+Rows line n value v w =
+  ((k x : ℕ) → k < n → x < 256 → at w.pixels ((line + k) * 256 + x) ≡ value k x)
+  × ((i : ℕ) → (i < line * 256) ⊎ ((line + n) * 256 ≤ i) → at w.pixels i ≡ at v.pixels i)
+  × (w.frames ≡ v.frames)
+
+-- That `w` is `v` with the line after line `k`, counted from the one that `p` begins.
+abbrev pub LineAfter : ℕ → Ppu → Cart → Video → Video → Type 0
+LineAfter k p c v w = Painted (p.scanline + k + 1) (value_on (suc k) p c) v w
+
+-- That `w` is `v` with the `n` lines after the first one, whatever the screen was before that one.
+abbrev pub Drawn : ℕ → Ppu → Cart → Video → Video → Type 0
+Drawn n p c v w =
+  (u : Video) → Rows p.scanline 1 (λ k. value_on k p c) u v → Rows p.scanline (suc n) (λ k. value_on k p c) u w
+
+pub rows_more :
+  (line n : ℕ) (value : ℕ → ℕ → ℕ) (v w z : Video)
+  → Rows line n value v w → Painted (line + n) (value n) w z → Rows line (suc n) value v z
+rows_more line n value v w z h g =
+  ( λ k x hk hx.
+      elim_bool (ltb k n)
+        (λ e.
+          let old : k < n = (ltb-eq-true_iff k n).0 e in
+          g.1 ((line + k) * 256 + x) (inl (omega (old, hx))) ∙ h.0 k x old hx)
+        (λ e.
+          let same : n ≡ k = omega ((ltb-eq-false_iff k n).0 e, hk) in
+          subst (λ (m : ℕ). at z.pixels ((line + m) * 256 + x) ≡ value m x) same (g.0 x hx))
+  , λ i hi.
+      elim hi [
+        inl low ↦ g.1 i (inl (omega (low))) ∙ h.1 i (inl low)
+        | inr high ↦ g.1 i (inr (omega (high))) ∙ h.1 i (inr (omega (high)))
+      ]
+  , g.2 ∙ h.2
+  )
+
+first-value : (p : Ppu) (c : Cart) (x : ℕ) → line_value p c x ≡ value_on 0 p c x
+unfolding tile_on front_on
+first-value p c x =
+  let here : p.scanline ≡ p.scanline + 0 = omega in
+  ap (λ (line : ℕ).
+      cond (is_border_pixel p.region line x) 15 (pack_pixel (color_in p (line_dot p c x).1) p.mask_out)) here
+
+-- The first line is one of them.
+pub rows_first :
+  (p : Ppu) (c : Cart) (v w : Video)
+  → Painted p.scanline (line_value p c) v w → Rows p.scanline 1 (λ k. value_on k p c) v w
+rows_first p c v w g =
+  ( λ k x hk hx.
+      let first : 0 ≡ k = omega (hk) in
+      let place : (p.scanline + 0) * 256 + x ≡ p.scanline * 256 + x = omega in
+      subst (λ (m : ℕ). at w.pixels ((p.scanline + m) * 256 + x) ≡ value_on m p c x) first
+        (ap (at w.pixels) place ∙ g.0 x hx ∙ first-value p c x)
+  , λ i hi. g.1 i (elim hi [ inl low ↦ inl low | inr high ↦ inr (omega (high)) ])
+  , g.2
+  )
+
+pub drawn_none : (p : Ppu) (c : Cart) (v : Video) → Drawn 0 p c v v
+drawn_none p c v u h =
+  let one : 1 ≡ suc 0 = refl in
+  subst (λ (n : ℕ). Rows p.scanline n (λ k. value_on k p c) u v) one h
+
+-- One more line.
+pub drawn_more :
+  (k : ℕ) (p : Ppu) (c : Cart) (v w z : Video)
+  → Drawn k p c v w → LineAfter k p c w z → Drawn (suc k) p c v z
+drawn_more k p c v w z h g u first =
+  let place : p.scanline + k + 1 ≡ p.scanline + suc k = omega in
+  let next : Painted (p.scanline + suc k) (value_on (suc k) p c) w z =
+    subst (λ (line : ℕ). Painted line (value_on (suc k) p c) w z) place g in
+  rows_more p.scanline (suc k) (λ k. value_on k p c) u w z (h u first) next
+
+-- ============================================================================
+-- From line to line
+-- ============================================================================
+
+-- Where the next line starts to fetch.
+pub started_next :
+  (k v : ℕ) (p : Ppu) → p.v < 32768 → v ≡ started k p
+  → horizontal_v p.t (increment_y_v v) ≡ row_start k p.t p.v
+unfolding started
+started_next zero v p _ h =
+  ap (λ (u : ℕ). horizontal_v p.t (increment_y_v u)) h ∙ sym (start_first p.t p.v)
+started_next (suc k) v p small h =
+  ap (λ (u : ℕ). horizontal_v p.t (increment_y_v u)) h ∙ sym (start_next k p.t p.v small)
+
+pub started_is : (k : ℕ) (p : Ppu) → started (suc k) p ≡ row_start k p.t p.v
+unfolding started
+started_is _ _ = refl
+
+pub started_none : (p : Ppu) → started 0 p ≡ p.v
+unfolding started
+started_none _ = refl
+
+-- The chip's own `v` at dot 0 of that line: two tiles are fetched by then.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_321-336
+pub started_v :
+  (n : ℕ) (p : Ppu) → 0 < n → p.v < 32768 → right_of (started n p) 2 ≡ lines_v n p.t p.v
+unfolding started
+started_v zero _ h _ = absurd (omega (h))
+started_v (suc m) p _ small = sym (lines_down m p.t p.v small)
+
+regroup : (a b m : Bool) → (a || (b || m)) ≡ ((a || b) || m)
+regroup true _ _ = refl
+regroup false _ _ = refl
+
+last-first : (a m : Bool) → (a || m) ≡ cond m true a
+last-first true true = refl
+last-first true false = refl
+last-first false true = refl
+last-first false false = refl
+
+stays-up : (a m : Bool) → (a || true) ≡ ((a || true) || m)
+stays-up true _ = refl
+stays-up false _ = refl
+
+-- The overflow flag after one more line, which is `more` if the line before it takes a ninth sprite.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
+pub over_more :
+  (k : ℕ) (p : Ppu) (over more : Bool)
+  → (p.sprite_overflow || over) ≡ lines_over k p → more ≡ overflows 64 0 0 (at_line (p.scanline + k) p)
+  → (p.sprite_overflow || (over || more)) ≡ lines_over (suc k) p
+over_more k p over more before is =
+  regroup p.sprite_overflow over more
+  ∙ last-first (p.sprite_overflow || over) more
+  ∙ (λ i. cond (is i) true (before i))
+  ∙ sym (over_next k p)
+
+-- Once it is up, no line changes it.
+pub over_stays :
+  (k : ℕ) (p : Ppu) → (p.sprite_overflow || true) ≡ lines_over k p
+  → (p.sprite_overflow || true) ≡ lines_over (suc k) p
+over_stays k p before =
+  let more : Bool = overflows 64 0 0 (at_line (p.scanline + k) p) in
+  stays-up p.sprite_overflow more
+  ∙ last-first (p.sprite_overflow || true) more
+  ∙ ap (cond more true) before
+  ∙ sym (over_next k p)
+
+-- What the lines' theorems ask of the chip at the start.
+abbrev pub Begins : Ppu → Cart → Type 0
+Begins p c = Starting p c × OneZero p × Fresh p
+
+pub many_begins : (p : Ppu) (c : Cart) → TakesMany p c → p.dot ≡ 0 → Begins p c
+many_begins p c takes dot =
+  let h = takes.0 in
+  ( ( start_is_ready p h.2 h.0 h.1 h.4 h.5, h.3, (takes.1, h.6.0, h.6.1, h.6.2, h.6.3), dot, takes.3 )
+  , (takes.2, start_has_one_zero p h.2)
+  , start_is_fresh p h.2 h.6
+  )
+
+-- The same for the hit of sprite 0, which is `met` if it is hit on that line.
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+pub hit_more :
+  (k : ℕ) (p : Ppu) (c : Cart) (hit met : Bool) → Begins p c
+  → (p.sprite0_hit || hit) ≡ lines_hit (suc k) p c → met ≡ meets_on k p c
+  → (p.sprite0_hit || (hit || met)) ≡ lines_hit (suc (suc k)) p c
+hit_more k p c hit met b before is =
+  regroup p.sprite0_hit hit met ∙ (λ i. before i || is i) ∙ sym (hit_next k p c b.0 b.1 b.2)
+
+pub hit_stays :
+  (k : ℕ) (p : Ppu) (c : Cart) → Begins p c → (p.sprite0_hit || true) ≡ lines_hit (suc k) p c
+  → (p.sprite0_hit || true) ≡ lines_hit (suc (suc k)) p c
+hit_stays k p c b before =
+  stays-up p.sprite0_hit (meets_on k p c)
+  ∙ (λ i. before i || meets_on k p c)
+  ∙ sym (hit_next k p c b.0 b.1 b.2)
+
+-- ============================================================================
+-- A later line
+-- ============================================================================
+
+-- What the sprites show on it, which the search has found for the line before.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub found_front :
+  (k : ℕ) (p : Ppu) (c : Cart) (o : OnLines) (x : ℕ) → p.scanline + k < 240
+  → ((a : ℕ) → at p.oam a < 256) → ListedOn 64 p (p.scanline + k) o
+  → found_show p c (p.scanline + k) o x ≡ front_on (suc k) p c x
+found_front k p c o x inside bytes h =
+  let line : ℕ = p.scanline + k in
+  sym (front_on_line k p c (which o line) (how_many o line) x inside bytes h.0 h.1)
+
+-- Its pixels, from its tiles and its sprites.
+pub later_line :
+  (k : ℕ) (p : Ppu) (c : Cart) (v x : ℕ) (back front : List ℕ) → x < 256
+  → v ≡ row_start k p.t p.v
+  → Tiled (λ i. tile_at p (right_of v i) c) 33 back
+  → at front x ≡ sprites_on p (front_on (suc k) p c x) x
+  → both_value p (p.scanline + k + 1) back front x ≡ value_on (suc k) p c x
+unfolding tile_on
+later_line k p c v x back front hx start tiles sprites =
+  let j : ℕ = x + fine p in
+  let inside : j < 8 * 33 = omega (hx, bit_and-le_right p.pixel.fine_x 7) in
+  let line : p.scanline + k + 1 ≡ p.scanline + suc k = omega in
+  let tile : ℕ → Tile = λ w. tile_at p (right_of w (j / 8)) c in
+  let behind : back_on p (at back j) x ≡ tile_pixel p (tile (row_start k p.t p.v)) (j % 8) x =
+    ap (λ (y : ℕ). back_on p y x) (tiles j inside)
+    ∙ back_is_pixel p (tile v) (j % 8) x
+    ∙ ap (λ (w : ℕ). tile_pixel p (tile w) (j % 8) x) start in
+  λ i.
+    cond (is_border_pixel p.region (line i) x) 15
+      (pack_pixel (color_in p (mix_code (behind i) (sprites i))) p.mask_out)
+
+-- ============================================================================
+-- The board
+-- ============================================================================
+
+-- What a line leaves is one of the states that answer alike.
+heard-here : (c : Cart) (calm : Calm c) → calm.0 (heard c)
+heard-here c calm =
+  let here = calm.0 in
+  let plain = calm.1 in
+  let on_bus : 8192 < 16384 = omega in
+  let reads : (x : Cart) → here x → here (asked 8192 x) =
+    λ x h. plain.1 (cart_ppu_addr x 8192) 8192 on_bus (plain.0 x 8192 on_bus h) in
+  subst here (calm.3 c 8192 calm.2 on_bus refl) (reads (asked 8192 c) (reads c calm.2))
+
+lines-here :
+  (n : ℕ) (p : Ppu) (c d : Cart) (calm : Calm c) → calm.0 d → calm.0 (lines_board n p c d)
+unfolding lines_board
+lines-here zero _ _ _ _ h = h
+lines-here (suc n) p c d calm h =
+  let q : Ppu = place_on n p in
+  let before : calm.0 (lines_board n p c d) = lines-here n p c d calm h in
+  let a : ℕ = start_addr q c in
+  let r : Ppu = record q { v = line_v q.t q.v } in
+  let on_bus : a < 16384 =
+    omega (bit_and-le_right (tile_addr r (cart_ppu_read_val c (nt_addr r.v) r.ciram)) 16383) in
+  subst calm.0 (ap (λ (x : Cart). cart_ppu_addr x a) (sym (line_heard q c (lines_board n p c d) calm before)))
+    (calm.1.0 (heard c) a on_bus (heard-here c calm))
+
+pub lines_heard :
+  (n : ℕ) (p : Ppu) (c d : Cart) (calm : Calm c) → calm.0 d
+  → line_board (place_on n p) c (lines_board n p c d) ≡ heard c
+lines_heard n p c d calm h =
+  line_heard (place_on n p) c (lines_board n p c d) calm (lines-here n p c d calm h)
+
+-- ============================================================================
+-- All of them
+-- ============================================================================
+
+pub jump_dots :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid new : Video) (q last : Ppu) (s : Seen)
+  → Quiet c → TakesMany p c → p.dot ≡ 0 → p.scanline + n < 240
+  → Passed n p c s q → Fetched q c last
+  → Rows p.scanline (suc n) (λ k. value_on k p c) vid new
+  → length vid.pixels ≡ 61440 → length new.pixels ≡ 61440
+  → (with_front s.front last, heard c, new) ≡ iter_dot ((n + 1) * 341) p c vid
+jump_dots n p c vid new q last s quiet takes dot inside passed fetched rows h1 h2 =
+  let calm : Calm c = quiet_is_calm c quiet in
+  let here = calm.0 in
+  let plain = calm.1 in
+  let hc = calm.2 in
+  let at_first : ℕ = bit_and (pt_addr p) 16383 in
+  let c1 : Cart = cart_ppu_addr c at_first in
+  let hc1 : here c1 = plain.0 c at_first (omega (bit_and-le_right (pt_addr p) 16383)) hc in
+  let a : Column = passed.0 in
+  let b : Column = passed.1 in
+  let d : Column = passed.2 in
+  let f : Fetched (picture_done s.hit a b d (skipped n s.over p)) c last =
+    subst (λ (x : Ppu). Fetched x c last) passed.4 fetched in
+  let g =
+    lines_given here plain n p c c vid hc hc takes inside dot s.over s.hit s.front a b d passed.3
+      f.0 f.1 f.2 f.3 f.4 f.5 in
+  let image : show_lines (suc n) p.scanline (λ k. value_on k p c) vid ≡ new =
+    lines_shown (suc n) p.scanline (λ k. value_on k p c) vid new.pixels (omega (inside)) h1 h2 rows.0 rows.1
+    ∙ (λ i. record vid { pixels = new.pixels; frames = sym rows.2 i }) in
+  let chip : (iter_dot (suc n * 341) p c vid).0 ≡ with_front s.front last =
+    g.0 ∙ ap (with_front s.front) (sym f.6) in
+  let count : suc n ≡ n + 1 = omega in
+  let all : iter_dot (suc n * 341) p c vid ≡ (with_front s.front last, heard c, new) =
+    λ i. (chip i, (g.2 ∙ lines_heard n p c c1 calm hc1) i, (g.3 ∙ image) i) in
+  sym all ∙ ap (λ (m : ℕ). iter_dot (m * 341) p c vid) count

@@ -108,6 +108,19 @@ Hidden p old new = (x : ℕ) → at new (x + fine p) ≡ back_on p (at old (x + 
 -- The sprites
 -- ============================================================================
 
+-- What the pixels of a sprite with the attributes `attr` have besides their color. `first` says whether it
+-- is sprite 0.
+-- https://www.nesdev.org/wiki/PPU_OAM#Byte_2
+abbrev pub sprite_more : (attr : ℕ) (first : Bool) → ℕ
+sprite_more attr first = bit_or (bit_or (cond first 32 0) (bit_and attr 32 / 2)) ((bit_and attr 3 * 4) % 256)
+
+-- Column `j` where a sprite with these bytes stands from column `x` on, before the pixel `under`.
+-- https://www.nesdev.org/wiki/PPU_sprite_priority
+abbrev pub eight_over : (x lo hi more j under : ℕ) → ℕ
+eight_over x lo hi more j under =
+  let color = sprite_pixel x lo hi j in
+  cond (not (eqb color 0)) (bit_or more color) under
+
 -- The pixel of slot `i` in column `j`, before the pixel `under` of the slots after it.
 -- https://www.nesdev.org/wiki/PPU_sprite_priority
 abbrev pub sprite_over : Ppu → (i j under : ℕ) → ℕ
@@ -118,6 +131,11 @@ sprite_over p i j under =
   cond (not (eqb color 0))
     (bit_or (bit_or (bit_or zero_bit (bit_and attr 32 / 2)) ((bit_and attr 3 * 4) % 256)) color)
     under
+
+-- The sprites' pixel `front` of column `x`, 0 if it is one of the first eight and they are off there.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+abbrev pub clipped : Ppu → (front x : ℕ) → ℕ
+clipped p front x = cond (ltb x 8 && eqb (bit_and p.mask_out 4) 0) 0 front
 
 pub sprites_none : (i j : ℕ) (p : Ppu) → sprites_show 0 i j p ≡ 0
 unfolding sprites_show
@@ -157,11 +175,16 @@ abbrev pub paint_value : Ppu → (back front : List ℕ) → ℕ → ℕ
 paint_value p back front x =
   pack_pixel (color_in p (mix_code (at back (x + fine p)) (at front x))) p.mask_out
 
--- The same with the black edge of the PAL picture.
+-- Line `line` of the screen `v` with the black edge of the PAL picture.
 -- https://www.nesdev.org/wiki/PAL_video
-abbrev pub border_value : Ppu → Video → ℕ → ℕ
-border_value p v x =
-  cond (is_border_pixel p.region p.scanline x) 15 (at v.pixels (p.scanline * 256 + x))
+abbrev pub border_value : Ppu → (line : ℕ) → Video → ℕ → ℕ
+border_value p line v x = cond (is_border_pixel p.region line x) 15 (at v.pixels (line * 256 + x))
+
+-- Column `x` of line `line` where the row of tiles is `codes` and the sprites show `front`.
+abbrev pub both_value : Ppu → (line : ℕ) → (codes front : List ℕ) → ℕ → ℕ
+both_value p line codes front x =
+  let back = back_on p (at codes (x + fine p)) x in
+  cond (is_border_pixel p.region line x) 15 (pack_pixel (color_in p (mix_code back (at front x))) p.mask_out)
 
 -- Column `x` of the line whose row of tiles is `codes`.
 abbrev pub shown : Ppu → (codes : List ℕ) → ℕ → ℕ
@@ -231,13 +254,13 @@ painted_same line f g v w same h = (λ x hx. h.0 x hx ∙ same x hx, h.1, h.2)
 
 -- The line and then its edge.
 pub painted_edge :
-  (p : Ppu) (value : ℕ → ℕ) (u v w : Video)
-  → Painted p.scanline value u v
-  → Painted p.scanline (border_value p v) v w
-  → Painted p.scanline (λ x. cond (is_border_pixel p.region p.scanline x) 15 (value x)) u w
-painted_edge p value u v w h g =
+  (p : Ppu) (line : ℕ) (value : ℕ → ℕ) (u v w : Video)
+  → Painted line value u v
+  → Painted line (border_value p line v) v w
+  → Painted line (λ x. cond (is_border_pixel p.region line x) 15 (value x)) u w
+painted_edge p line value u v w h g =
   ( λ x hx.
-      g.0 x hx ∙ ap (λ (y : ℕ). cond (is_border_pixel p.region p.scanline x) 15 y) (h.0 x hx)
+      g.0 x hx ∙ ap (λ (y : ℕ). cond (is_border_pixel p.region line x) 15 y) (h.0 x hx)
   , λ i hi. g.1 i hi ∙ h.1 i hi
   , g.2 ∙ h.2
   )
@@ -255,6 +278,12 @@ masked false true false _ = refl
 masked false false true _ = refl
 masked false false false _ = refl
 
+-- A pixel of a tile where the background is on, and 0 where it isn't.
+pub back_is_pixel : (p : Ppu) (t : Tile) (i x : ℕ) → back_on p (code t i) x ≡ tile_pixel p t i x
+back_is_pixel p t i x =
+  masked (eqb (bit_and p.mask_out 8) 0) (eqb (tile_color t i) 0) (ltb x 8 && eqb (bit_and p.mask_out 2) 0)
+    (bit_or (tile_palette t i) (tile_color t i))
+
 pub shown_is_line :
   (p : Ppu) (c : Cart) (codes : List ℕ) (x : ℕ) → Filled p c 31 codes → x < 256
   → shown p codes x ≡ line_value p c x
@@ -263,12 +292,9 @@ shown_is_line p c codes x h hx =
   let inside : j < 8 * 31 + 16 = omega (hx, bit_and-le_right p.pixel.fine_x 7) in
   let t : Tile = row_tile p c (j / 8) in
   let i : ℕ = j % 8 in
-  let off : Bool = eqb (bit_and p.mask_out 8) 0 in
-  let clipped : Bool = ltb x 8 && eqb (bit_and p.mask_out 2) 0 in
   let front : ℕ = sprites_on p (sprites_show 8 0 x p) x in
   let back : back_on p (at codes j) x ≡ tile_pixel p t i x =
-    ap (λ (y : ℕ). back_on p y x) (h j inside)
-    ∙ masked off (eqb (tile_color t i) 0) clipped (bit_or (tile_palette t i) (tile_color t i)) in
+    ap (λ (y : ℕ). back_on p y x) (h j inside) ∙ back_is_pixel p t i x in
   ap (λ (y : ℕ).
       cond (is_border_pixel p.region p.scanline x) 15
         (pack_pixel (color_in p (mix_code y front)) p.mask_out)) back

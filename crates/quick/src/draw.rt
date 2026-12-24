@@ -2,7 +2,8 @@
 //!
 //! While no register changes, a line shows a row of 33 tiles: the two that the shift registers hold
 //! and then the columns that the line fetches. Before them go the sprites that the line before has
-//! fetched. [`line`] puts both together and looks the colors up.
+//! fetched. [`line`] puts both together and looks the colors up, and [`both`] does it for a line whose
+//! tiles and sprites the chip doesn't hold.
 #![dialect(Rust)]
 
 use core::simd::prelude::*;
@@ -37,17 +38,22 @@ impl Row {
         row
     }
 
-    /// Column `k` of the line, with the two bytes of its pattern and its palette's number.
+    /// A row without a tile.
+    pub fn empty() -> Row {
+        Row { codes: [0; 272] }
+    }
+
+    /// Tile `k` of the row, with the two bytes of its pattern and its palette's number.
     #[inline(always)]
     pub fn put(&mut self, k: usize, lo: u8, hi: u8, colors: u8)
-        requires room { k < 32 }
+        requires room { k < 34 }
         requires few { colors < 4 }
         ensures sem {
             specs.Each self.new.codes
-                (specs.over (8 * k + 16) (specs.column_code lo hi colors) (specs.at self.old.codes))
+                (specs.over (8 * k) (specs.column_code lo hi colors) (specs.at self.old.codes))
         }
     {
-        put(&mut self.codes, 8 * k + 16, opaque(pixels(lo, hi), u8x8::splat(colors * 4)));
+        put(&mut self.codes, 8 * k, opaque(pixels(lo, hi), u8x8::splat(colors * 4)));
     }
 }
 
@@ -113,10 +119,27 @@ fn sprite(ppu: &Ppu, i: usize, front: &mut [u8; 272])
     if lo == 0 && hi == 0 {
         return;
     }
-    let attr = ppu.spr.attr[i];
-    let zero: u8 = if ppu.spr.is_zero[i] { 0x20 } else { 0 };
-    let more = zero | (attr & 0x20) / 2 | (attr & 3) * 4;
-    let x = ppu.spr.x[i] as usize;
+    let more = colors_of(ppu.spr.attr[i], ppu.spr.is_zero[i]);
+    eight(ppu.spr.x[i], lo, hi, more, front);
+}
+
+/// What the pixels of a sprite with the attributes `attr` have besides their color. `zero` says whether
+/// it is sprite 0.
+/// https://www.nesdev.org/wiki/PPU_OAM#Byte_2
+#[inline]
+pub fn colors_of(attr: u8, zero: bool) -> u8
+    ensures sem { result ≡ specs.sprite_more attr zero }
+{
+    let zero: u8 = if zero { 0x20 } else { 0 };
+    zero | (attr & 0x20) / 2 | (attr & 3) * 4
+}
+
+/// Eight pixels of a sprite from column `x` on, in front of those that are there.
+/// https://www.nesdev.org/wiki/PPU_sprite_priority
+pub fn eight(x: u8, lo: u8, hi: u8, more: u8, front: &mut [u8; 272])
+    ensures sem { specs.Each front.new (λ j. specs.eight_over x lo hi more j (specs.at front.old j)) }
+{
+    let x = x as usize;
     let under = u8x8::from_slice(&front[x..]);
     let color = pixels(lo, hi);
     let shown = color.simd_eq(u8x8::splat(0)).select(under, u8x8::splat(more) | color);
@@ -147,6 +170,14 @@ fn show(ppu: &Ppu, front: &mut [u8; 272])
         return;
     }
     sprites(ppu, front);
+    clip(ppu, front);
+}
+
+/// None of them in the first eight columns, if they are off there.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+pub fn clip(ppu: &Ppu, front: &mut [u8; 272])
+    ensures sem { specs.Each front.new (λ x. specs.clipped ppu.now (specs.at front.old x) x) }
+{
     if ppu.mask_out & 0x04 == 0 {
         put(front, 0, u8x8::splat(0));
     }
@@ -184,24 +215,38 @@ pub fn line(ppu: &Ppu, back: &mut Row, video: &mut Video)
     requires small { specs.Small ppu.now back.old.codes }
     ensures sem { specs.Painted ppu.now.scanline (specs.shown ppu.now back.old.codes) video.old video.new }
 {
-    hide(ppu, &mut back.codes);
     let mut front = [0u8; 272];
     show(ppu, &mut front);
-    paint(ppu, &back.codes, &front, video);
-    border(ppu, video);
+    both(ppu, ppu.scanline, back, &front, video);
 }
 
-/// The line of `back` and `front`, but for the black edge that some consoles have.
-fn paint(ppu: &Ppu, back: &[u8; 272], front: &[u8; 272], video: &mut Video)
-    requires inside { ppu.now.scanline < 240 }
+/// Line `line` of the screen, where the sprites show `front`. `back` has all its tiles.
+pub fn both(ppu: &Ppu, line: u16, back: &mut Row, front: &[u8; 272], video: &mut Video)
+    requires inside { line < 240 }
+    requires small { specs.Small ppu.now back.old.codes }
+    ensures sem {
+        specs.Painted line
+            (specs.both_value ppu.now line back.old.codes front.now)
+            video.old
+            video.new
+    }
+{
+    hide(ppu, &mut back.codes);
+    paint(ppu, line, &back.codes, front, video);
+    border(ppu, line, video);
+}
+
+/// Line `line` of `back` and `front`, but for the black edge that some consoles have.
+fn paint(ppu: &Ppu, line: u16, back: &[u8; 272], front: &[u8; 272], video: &mut Video)
+    requires inside { line < 240 }
     requires small { specs.Small ppu.now back.now }
     ensures sem {
-        specs.Painted ppu.now.scanline (specs.paint_value ppu.now back.now front.now) video.old video.new
+        specs.Painted line (specs.paint_value ppu.now back.now front.now) video.old video.new
     }
 {
     let colors = colors(ppu);
     let fine = (ppu.pixel.fine_x & 7) as usize;
-    let base = ppu.scanline as usize * 256;
+    let base = line as usize * 256;
     let mut x: usize = 0;
     while x < 256 {
         let behind = u8x16::from_slice(&back[x + fine..]);
@@ -232,22 +277,22 @@ fn shades(codes: u8x16, colors: &Colors) -> u16x16
     colors.emphasis | shown.cast::<u16>()
 }
 
-/// The black edge of the PAL picture.
+/// The black edge of the PAL picture, on line `line`.
 /// https://www.nesdev.org/wiki/PAL_video
-fn border(ppu: &Ppu, video: &mut Video)
-    requires inside { ppu.now.scanline < 240 }
+fn border(ppu: &Ppu, line: u16, video: &mut Video)
+    requires inside { line < 240 }
     ensures sem {
-        specs.Painted ppu.now.scanline (specs.border_value ppu.now video.old) video.old video.new
+        specs.Painted line (specs.border_value ppu.now line video.old) video.old video.new
     }
 {
     match ppu.region {
         Region::Ntsc => return,
         _ => {}
     }
-    let base = ppu.scanline as usize * 256;
+    let base = line as usize * 256;
     let mut x: usize = 0;
     while x < 256 {
-        if ppu.scanline == 0 || x < 2 || x >= 254 {
+        if line == 0 || x < 2 || x >= 254 {
             video.pixels[base + x] = 0x000F;
         }
         x += 1;
