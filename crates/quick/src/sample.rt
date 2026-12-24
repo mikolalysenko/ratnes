@@ -1,0 +1,123 @@
+//! The fetch of a sample byte in one go: the cycles around it, in which the
+//! program keeps to plain memory.
+#![dialect(Rust)]
+
+use apu::many;
+use cpu::Lines;
+use cpu::block::{Map, Ran, NONE};
+use nes::Nes;
+use nes::dma::{BusOwner, DmcPhase};
+use crate::pages::Pages;
+use crate::quiet;
+
+/// The cycles that the way from the sample buffer's last byte to the end of
+/// the instruction that waits for the next one may take.
+/// https://www.nesdev.org/wiki/DMA
+pub const ROOM: u32 = 32;
+
+/// What such a run did.
+pub struct Fetched {
+    /// Its last access, for the buses.
+    pub ran: Ran,
+    /// Cycles since the byte came in, that cycle counted; 0 if it hasn't come.
+    pub since: u32,
+}
+
+/// In how many cycles the DMC asks for a byte, if that comes soon, and it is
+/// all that comes. The sound chip is `behind`.
+fn asks_in(nes: &Nes, behind: u32) -> Option<u32> {
+    let d = &nes.apu.dmc;
+    if d.bytes_remaining == 0 || d.sample_buffer.is_none() || d.bytes_remaining == 1 && !d.loop_flag && d.irq_enable {
+        return None;
+    }
+    let buffer = many::buffer_lasts(d);
+    if buffer < behind || buffer - behind > ROOM / 2 || many::line_lasts(&nes.apu) < buffer + ROOM {
+        return None;
+    }
+    Some(buffer - behind)
+}
+
+/// A byte of plain memory.
+fn byte_at(nes: &Nes, map: &Map, addr: u16) -> Option<u8> {
+    let at = (addr & 0xFFF) as usize;
+    if addr < 0x2000 {
+        return Some(nes.ram[(addr & 0x7FF) as usize]);
+    }
+    if addr < 0x6000 || addr as u32 >= map.top {
+        return None;
+    }
+    if addr >= 0x8000 {
+        let page = map.prg[((addr >> 12) & 7) as usize];
+        if page == NONE { None } else { Some(nes.cart.rom.prg[page as usize + at]) }
+    } else {
+        let page = map.wram[((addr >> 12) & 1) as usize];
+        if page == NONE { None } else { Some(nes.cart.prg_ram[page as usize + at]) }
+    }
+}
+
+/// Runs the processor through the fetch of the next sample byte and to the
+/// next instruction, or as far as its accesses are plain. Everything else is
+/// left behind; only the sound chip is there when the byte comes in. `most`
+/// is for how many cycles nothing but this happens.
+pub fn run(nes: &mut Nes, pages: &Pages, ear: &mut crate::ear::Ear, behind: u32, most: u32, irq: bool) -> Fetched {
+    let mut ran = Ran { cycles: 0, last: 0, wrote: false, polled: 0 };
+    let ask = match asks_in(nes, behind) {
+        Some(n) => n,
+        None => return Fetched { ran, since: 0 },
+    };
+    if most < ask + ROOM || !quiet::dmc_idle(nes) {
+        return Fetched { ran, since: 0 };
+    }
+    let source = match byte_at(nes, &pages.map, nes.apu.dmc.current_address) {
+        Some(b) => b,
+        None => return Fetched { ran, since: 0 },
+    };
+    let nmi = nes.ppu.nmi();
+    let mut odd = nes.apu.odd_cycle != (behind & 1 == 1);
+    let mut since: u32 = 0;
+    let mut n: u32 = 0;
+    while n < ask + ROOM && !(since != 0 && nes.cpu.sync()) {
+        let pins = nes.cpu.pins();
+        let seen = if pins.write { pins.data } else {
+            match byte_at(nes, &pages.map, pins.addr) {
+                Some(b) => b,
+                None => break,
+            }
+        };
+        if pins.write && pins.addr >= 0x2000 {
+            break;
+        }
+        let owner = nes.dma.step(pins.write, odd);
+        let mut data = seen;
+        let mut ready = false;
+        ran.last = pins.addr;
+        ran.wrote = false;
+        since += if since != 0 { 1 } else { 0 };
+        match owner {
+            BusOwner::Cpu => {
+                ready = true;
+                ran.wrote = pins.write;
+                if pins.write {
+                    nes.ram[(pins.addr & 0x7FF) as usize] = seen;
+                }
+            }
+            BusOwner::DmcRead(addr) => {
+                ear.console(&mut nes.apu, behind + n);
+                nes.apu.dmc_supply(source);
+                nes.dma.finish_dmc_read();
+                data = source;
+                ran.last = addr;
+                since = 1;
+            }
+            _ => {}
+        }
+        nes.cpu.clock(data, Lines { irq, nmi, rdy: ready, reset: false });
+        if n == ask {
+            nes.dma.start_dmc_reload(nes.apu.dmc.current_address);
+        }
+        odd = !odd;
+        n += 1;
+    }
+    ran.cycles = n;
+    Fetched { ran, since }
+}

@@ -137,19 +137,23 @@ fn ordinary(ppu: &Ppu, cart: &Cart, pages: &Pages) -> bool {
     if ppu.dot == 0 { line::watched_start(ppu, cart, pages) } else { pages.steady && cart::watch::in_columns(cart) }
 }
 
-/// The rest of the line's pixels.
-pub fn rest(ppu: &Ppu, cart: &Cart, pages: &Pages, colours: &Colours, video: &mut Video) {
+/// The rest of the line's pixels. If the chip stops after `dots` dots, those
+/// that come later are left to the next time.
+pub fn rest(ppu: &Ppu, cart: &Cart, pages: &Pages, colours: &Colours, dots: u32, video: &mut Video) {
     let first = if ppu.dot == 0 { 0 } else { (ppu.dot as usize - 1) >> 3 };
+    // Two groups at a time.
+    let end = if dots >= 256 { 32 } else { (((ppu.dot as usize + dots as usize) >> 3) + 2) & 0x7E };
+    let end = if end < 32 { end } else { 32 };
     let mut next = [0u64; 32];
     if ppu.mask_out & 0x08 != 0 {
-        tiles(ppu, cart, pages, first, &mut next);
+        tiles(ppu, cart, pages, first, end, &mut next);
     }
-    behind(ppu, &next, colours, video);
+    behind(ppu, &next, colours, end, video);
 }
 
 /// The same with the columns that are still to be fetched already in `next`,
-/// from this dot's group on (`codes`).
-pub fn behind(ppu: &Ppu, next: &[u64; 32], colours: &Colours, video: &mut Video) {
+/// from this dot's group on (`codes`), up to the group `end`, an even one.
+pub fn behind(ppu: &Ppu, next: &[u64; 32], colours: &Colours, end: usize, video: &mut Video) {
     let from = if ppu.dot == 0 { 0 } else { ppu.dot as usize - 1 };
     let first = from >> 3;
     let mut front = [0u64; 34];
@@ -162,25 +166,25 @@ pub fn behind(ppu: &Ppu, next: &[u64; 32], colours: &Colours, video: &mut Video)
     }
     let mut line = [0u64; 32];
     if ppu.mask_out & 0x08 != 0 {
-        scrolled(ppu, next, first, &mut line);
+        scrolled(ppu, next, first, end, &mut line);
     }
     let mut g = first;
-    while g < 32 {
+    while g < end {
         line[g] = mixed(line[g], front[g]);
         g += 1;
     }
     let row = &mut video.pixels[base..base + 256];
-    show(row, &line, first, colours);
+    show(row, &line, first, end, colours);
     border(ppu, row, from);
 }
 
-/// The background in the groups of eight pixels from `first` on.
-fn scrolled(ppu: &Ppu, next: &[u64; 32], first: usize, line: &mut [u64; 32]) {
+/// The background in the groups of eight pixels from `first` to `end`.
+fn scrolled(ppu: &Ppu, next: &[u64; 32], first: usize, end: usize, line: &mut [u64; 32]) {
     let fine = ppu.fine_x as u32 * 8;
     let mut left = loaded(ppu, 8);
     let mut right = loaded(ppu, 0);
     let mut g = first;
-    while g < 32 {
+    while g < end {
         // Two shifts, as one by 64 is none.
         line[g] = (left >> fine) | ((right << (56 - fine)) << 8);
         left = right;
@@ -192,46 +196,42 @@ fn scrolled(ppu: &Ppu, next: &[u64; 32], first: usize, line: &mut [u64; 32]) {
     }
 }
 
-/// The columns that are fetched in the groups from `first` on.
-fn tiles(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, next: &mut [u64; 32]) {
+/// The columns that are fetched in the groups from `first` to `end`.
+fn tiles(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, end: usize, next: &mut [u64; 32]) {
+    let to = first + 32 - (ppu.v & 0x1F) as usize;
+    let to = if to < end { to } else { end };
     if let Board::Mmc24(b) = &cart.board {
         if (pages.names[0] | pages.names[1] | pages.names[2] | pages.names[3]) & ELSEWHERE != 0 || pages.elsewhere() {
-            switching(ppu, cart, pages, b, first, next);
+            switching(ppu, cart, pages, b, first, end, next);
         } else {
-            let to = first + 32 - (ppu.v & 0x1F) as usize;
-            let to = if to < 32 { to } else { 32 };
             let second = if ppu.ctrl_out & 0x10 != 0 { b.latch1_fe } else { b.latch0_fe };
             let then = switching_side(ppu, cart, pages, b, ppu.v, second, &mut next[first..to]);
-            switching_side(ppu, cart, pages, b, (ppu.v & 0x7FE0) ^ 0x400, then, &mut next[to..32]);
+            switching_side(ppu, cart, pages, b, (ppu.v & 0x7FE0) ^ 0x400, then, &mut next[to..end]);
         }
     } else if pages.odd || (pages.names[0] | pages.names[1] | pages.names[2] | pages.names[3]) & ELSEWHERE != 0 {
         if pages.watched {
-            one_by_one(ppu, cart, pages, first, next);
+            one_by_one(ppu, cart, pages, first, end, next);
         } else {
-            let to = first + 32 - (ppu.v & 0x1F) as usize;
-            let to = if to < 32 { to } else { 32 };
             odd_side(ppu, cart, pages, ppu.v, &mut next[first..to]);
-            odd_side(ppu, cart, pages, (ppu.v & 0x7FE0) ^ 0x400, &mut next[to..32]);
+            odd_side(ppu, cart, pages, (ppu.v & 0x7FE0) ^ 0x400, &mut next[to..end]);
         }
     } else {
-        let split = 32 - (ppu.v & 0x1F) as usize;
-        let to = if first + split < 32 { first + split } else { 32 };
         let over = (ppu.v & 0x7FE0) ^ 0x400;
         if pages.extended {
             extended_side(ppu, cart, pages, ppu.v, &mut next[first..to]);
-            extended_side(ppu, cart, pages, over, &mut next[to..32]);
+            extended_side(ppu, cart, pages, over, &mut next[to..end]);
         } else {
             side(ppu, cart, pages, ppu.v, &mut next[first..to]);
-            side(ppu, cart, pages, over, &mut next[to..32]);
+            side(ppu, cart, pages, over, &mut next[to..end]);
         }
     }
 }
 
 /// The columns from `v` on, on any board.
-fn one_by_one(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, next: &mut [u64; 32]) {
+fn one_by_one(ppu: &Ppu, cart: &Cart, pages: &Pages, first: usize, end: usize, next: &mut [u64; 32]) {
     let mut v = ppu.v;
     let mut g = first;
-    while g < 32 {
+    while g < end {
         let c = line::column(ppu, cart, pages, v);
         next[g] = codes(line::low(&c), line::high(&c), line::colours(&c));
         v = line::right(v, 1);
@@ -287,14 +287,14 @@ fn odd_side(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16, next: &mut [u64]) {
 /// The same on a board that has two banks for each half of the patterns and
 /// goes over to the other after a tile $FD or $FE.
 /// https://www.nesdev.org/wiki/MMC2#CHR_banking
-fn switching(ppu: &Ppu, cart: &Cart, pages: &Pages, b: &Mmc24, first: usize, next: &mut [u64; 32]) {
+fn switching(ppu: &Ppu, cart: &Cart, pages: &Pages, b: &Mmc24, first: usize, end: usize, next: &mut [u64; 32]) {
     let high = ppu.ctrl_out & 0x10 != 0;
     let line = (ppu.v >> 12) & 7;
     let any = high || b.is_mmc4 || line == 0;
     let mut second = if high { b.latch1_fe } else { b.latch0_fe };
     let mut v = ppu.v;
     let mut g = first;
-    while g < 32 {
+    while g < end {
         let tile = line::name(ppu, cart, pages, nt_addr(v));
         let attr = line::name(ppu, cart, pages, at_addr(v));
         let at = (if high { 0x1000 } else { 0 }) | ((tile as u16) << 4) | line;
@@ -453,8 +453,8 @@ fn mixed(back: u64, front: u64) -> u64 {
     (back & !mask) | (front & mask & (0x1F * ONES))
 }
 
-/// Puts the line's groups from `first` on the screen, two at a time.
-fn show(row: &mut [u16], line: &[u64; 32], first: usize, colours: &Colours) {
+/// Puts the line's groups from `first` to `end` on the screen, two at a time.
+fn show(row: &mut [u16], line: &[u64; 32], first: usize, end: usize, colours: &Colours) {
     let mut g = first;
     if g & 1 != 0 {
         // The group before it keeps its pixels.
@@ -466,7 +466,7 @@ fn show(row: &mut [u16], line: &[u64; 32], first: usize, colours: &Colours) {
         }
         g += 1;
     }
-    while g < 32 {
+    while g + 1 < end {
         shades([line[g], line[g + 1]], colours).copy_to_slice(&mut row[g * 8..g * 8 + 16]);
         g += 2;
     }

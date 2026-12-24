@@ -26,6 +26,7 @@ mod ports;
 pub mod quiet;
 mod rises;
 mod run;
+mod sample;
 mod scroll;
 mod single;
 mod status;
@@ -163,9 +164,39 @@ pub fn advance(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output)
         quick.quiet = 0;
     }
     if ran == 0 {
+        ran = fetch(nes, quick, input);
+    }
+    if ran == 0 {
         step(nes, quick, input, out);
         quick.slow += 1;
     }
+}
+
+/// Runs through the fetch of a sample byte if one comes next, and gives the
+/// cycles.
+fn fetch(nes: &mut Nes, quick: &mut Quick, input: Input) -> u32 {
+    if nes.apu.dmc.bytes_remaining == 0 || quick.still > sample::ROOM / 2 || quick.pages.disk || quick.shared
+        || nes.ports.strobe || nes.ports.out_strobe || nes.dma.oam_pending || nes.dma.oam_active || !quick.pages.ignores(&nes.cart, 0)
+    {
+        return 0;
+    }
+    let most = least(least(quick.quiet, cart::timing::quiet(&nes.cart)), quick.most);
+    let irq = nes.cart.irq() || nes.apu.irq();
+    let got = sample::run(nes, &quick.pages, &mut quick.ear, quick.behind, most, irq);
+    let cycles = got.ran.cycles;
+    if cycles == 0 {
+        return 0;
+    }
+    lag::settle_bus(nes, &quick.pages.map, got.ran);
+    lag::follow(nes, cycles, 0, input);
+    count(quick, got.ran);
+    if got.since != 0 {
+        quick.behind = got.since;
+        quick.still = apu::many::quiet(&nes.apu).saturating_sub(got.since);
+    } else if !quiet::dmc_idle(nes) {
+        quick.still = 0;
+    }
+    cycles
 }
 
 /// `Nes::cycle` itself.
@@ -457,6 +488,7 @@ fn passes(nes: &Nes, quick: &mut Quick) {
 /// One cycle that the picture chip has no part in.
 fn apart(nes: &mut Nes, quick: &mut Quick, input: Input, pins: Pins, idle: bool) {
     let switches = pins.write && pins.addr >= 0x4020 && !rules::keeps_program(&nes.cart, pins.addr, pins.data);
+    let banks = if switches { rules::switched(&nes.cart, pins.addr) } else { 0 };
     if quick.sounds {
         quick.ear.before(&mut quick.late, &mut nes.cart, pins.addr, pins.write);
         quick.late.cycles += 1;
@@ -484,8 +516,10 @@ fn apart(nes: &mut Nes, quick: &mut Quick, input: Input, pins: Pins, idle: bool)
     }
     quick.owed += 1;
     quick.quiet -= 1;
-    if switches || quick.pages.turns {
+    if quick.pages.turns {
         quick.pages.refresh_program(&nes.cart);
+    } else if switches {
+        quick.pages.refresh_switched(&nes.cart, banks);
     }
 }
 
@@ -694,7 +728,7 @@ fn book(nes: &mut Nes, quick: &mut Quick, ran: Ran, input: Input) {
 /// What the chips are behind after it.
 fn count(quick: &mut Quick, ran: Ran) {
     quick.behind += ran.cycles;
-    quick.still -= ran.cycles;
+    quick.still = quick.still.saturating_sub(ran.cycles);
     if ran.polled != 0 {
         quick.polled = quick.owed + ran.polled;
     }

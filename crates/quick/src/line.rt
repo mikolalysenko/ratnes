@@ -366,10 +366,16 @@ fn fresh(ppu: &Ppu) -> bool {
     let mut i: usize = 0;
     let mut same = true;
     while i < 8 {
-        same = same && ppu.spr.active[i] == (ppu.spr.x[i] == 0);
+        same = same & (ppu.spr.active[i] == (ppu.spr.x[i] == 0));
         i += 1;
     }
     same
+}
+
+/// Whether one of the line's sprites begins right of `x`.
+#[inline(always)]
+fn beyond(ppu: &Ppu, x: u8) -> bool {
+    u8x8::from_array(ppu.spr.x).simd_gt(u8x8::splat(x)).any()
 }
 
 /// The color code of a sprite pixel as `sprites::front_pixel` gives it, of
@@ -443,12 +449,15 @@ pub fn picture(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clock
 #[inline(always)]
 pub fn leave_pixels(ppu: &mut Ppu, a: &Column, b: &Column, c: &Column) {
     let fine = ppu.fine_x as u32;
-    let p252 = mix(behind(ppu, a, b, fine + 4, 252), over(ppu, 252, front(ppu, 252)));
-    let p253 = mix(behind(ppu, a, b, fine + 5, 253), over(ppu, 253, front(ppu, 253)));
-    let p254 = mix(behind(ppu, a, b, fine + 6, 254), over(ppu, 254, front(ppu, 254)));
+    // Seldom does a sprite reach so far.
+    let late = beyond(ppu, 244);
+    let fronts = if late { [front(ppu, 252), front(ppu, 253), front(ppu, 254), front(ppu, 255)] } else { [0; 4] };
+    let p252 = mix(behind(ppu, a, b, fine + 4, 252), over(ppu, 252, fronts[0]));
+    let p253 = mix(behind(ppu, a, b, fine + 5, 253), over(ppu, 253, fronts[1]));
+    let p254 = mix(behind(ppu, a, b, fine + 6, 254), over(ppu, 254, fronts[2]));
     ppu.pixel.color = palette::grey(palette::read_color(&ppu.palette, p252 as u16, 0), ppu.pixel.mask);
     ppu.pixel.out = [p253, p254];
-    ppu.pixel.sprite = front(ppu, 255);
+    ppu.pixel.sprite = fronts[3];
     ppu.pixel.tile_lo = (a.lo << 7) | (b.lo >> 1);
     ppu.pixel.tile_hi = (a.hi << 7) | (b.hi >> 1);
     ppu.pixel.attr_lo = (spread(a.pal & 1, b.pal & 1) >> 1) as u8;
@@ -656,6 +665,13 @@ fn opaque(ppu: &Ppu, cart: &Cart, pages: &Pages, v: u16, k: u32) -> u32 {
 
 /// The sprites' registers after the picture's 256 shifts.
 fn spend_sprites(ppu: &mut Ppu) {
+    if !beyond(ppu, 248) {
+        ppu.spr.pat_lo = [0; 8];
+        ppu.spr.pat_hi = [0; 8];
+        ppu.spr.x = [0; 8];
+        ppu.spr.active = [true; 8];
+        return;
+    }
     let mut i: usize = 0;
     while i < 8 {
         let x = ppu.spr.x[i];
@@ -782,7 +798,14 @@ pub fn unseen(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages, clocks: &mut Clocks
 fn eight_sprites(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages) -> u32 {
     let mut i: usize = 0;
     let mut highs: u32 = 0;
+    // What a place with no sprite in it fetches from.
+    let none = if ppu.ctrl_out & 0x28 != 0 { 1u32 } else { 0 };
+    let empty = if pages.hears || ppu.scanline >= 240 { 8 } else { empties(ppu) };
     while i < 8 {
+        if i >= empty {
+            leave_empty(ppu, i);
+            return highs | ((none * (0xFF << i)) & 0xFF);
+        }
         let at = fetch_sprite(ppu, i);
         if on_line(ppu, i) {
             let lo = sprite_pattern(ppu, cart, pages, at);
@@ -799,6 +822,30 @@ fn eight_sprites(ppu: &mut Ppu, cart: &mut Cart, pages: &Pages) -> u32 {
         i += 1;
     }
     highs
+}
+
+/// The first place in the second memory from which on nothing but ones are
+/// left, 8 for none. As a sprite that would be on no line of the picture.
+#[inline(always)]
+fn empties(ppu: &Ppu) -> usize {
+    let ones = u8x32::from_array(ppu.spr.secondary_oam).simd_eq(u8x32::splat(0xFF)).to_bitmask() as u32;
+    (35 - (!ones).leading_zeros() as usize) / 4
+}
+
+/// The registers of the sprites from `i` on, whose places in the second memory
+/// are empty.
+#[inline(always)]
+fn leave_empty(ppu: &mut Ppu, i: usize) {
+    let mut k = i;
+    while k < 8 {
+        ppu.spr.attr[k] = 0xE3;
+        ppu.spr.x[k] = 0xFF;
+        ppu.spr.pat_lo[k] = 0;
+        ppu.spr.pat_hi[k] = 0;
+        ppu.spr.active[k] = false;
+        k += 1;
+    }
+    ppu.spr.fetch_attr = 0xE3;
 }
 
 /// The same from a board that follows the reads (`cart::follow::at_sprites`).
