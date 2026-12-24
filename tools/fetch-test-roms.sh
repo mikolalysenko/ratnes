@@ -20,6 +20,7 @@
 #                       (vrc6test's original is on a file host and was not compared)
 #   INC2007Alignment/   100thCoin's test of the extra writes of INC $2007, offered in its readme for
 #                       people to run on their consoles; no license
+#   2nd2006/            fred's test of the second write to $2006, put up for people to run; no license
 #   nesdev-forum/       more tests of the same kind, straight from the posts; these may be missing
 set -euo pipefail
 dest=${1:-roms}
@@ -223,6 +224,8 @@ fetch MesenTests https://github.com/nesdev-org/MesenTests 30d3fef97a1014b0f6b5c7
 unpack_recordings "$dest/MesenTests/NES"
 fetch INC2007Alignment https://github.com/100thCoin/NES-INC2007Alignment 52d6c686512eb67c96866df729e18351d7615cdc \
     /INC2007Alignment.nes /readme.txt
+fetch 2nd2006 https://github.com/FredYeye/2nd2006 9a79ef4dd0ec4ed27cac2b3c44a55a2438f5d1bf \
+    /roms/2nd2006_next_level.nes /README.md
 fetch_forum mmc1atest 21640 ee5769f620dca1d83c3e8a10bcdb7b8eeb277faafb9d44b2ee023a824e177d27
 fetch_forum mmc5ramsize 16392 b79200c15e3f075f6bd8de79f6fb1a5c5acead37434cc071f675969360da7496
 fetch_forum mmc3irqtest 19311 28bcbe1c0fa85d12be952f0f63f670a2aa4dea93ef66c056b81f885ca1b80c78 mmc3irqtest.nes
@@ -236,6 +239,7 @@ fetch_forum ppu_2000_glitch 617 9c0ce9220962bd5cfff6268d8d4041cc44a1084d4fdbcd13
 fetch_forum ppu_2100_glitch 14219 6082e49efc785662433758af8301c4718f6ed2c1d80fd3db722641cc9dd966d1 ppu_2100_glitch.nes
 fetch_forum ppu_2005_glitch 14229 d81e5f890a219f4f3b3df5ea59a1e4f6f3082ca1dae4fef6821e923b6cea3b46 ppu_2005_glitch.nes
 fetch_forum ppu_2406_glitch 14228 bf52f744fca28e8a9f48e73760b638ce08355abb4b6e2b43565bae5b9898af1e ppu_2406_glitch.nes
+fetch_forum 2nd2006-256 8004 45c9a5dc28ecbd0ad7a45dfecb3a0b44c0d9bafe37d9307bf82979be0e51c131
 fetch_forum split_scroll_test 14105 31b99e6fe6dabc83ab7f5ba8510cc071955bbceec4eacb855a8654ba1666ebf8
 fetch_forum split_scroll_test_v2 14205 9b71d3195f1bd34db5f41d4f3ac881737b38072ebf4cd37994c9e23106046bc1
 fetch_forum catcmono 18788 671d8e8af8c7545d2fd01dcd893bb4d0f065de1219b42374ef9b5a88b02b5972
