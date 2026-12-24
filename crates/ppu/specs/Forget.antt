@@ -1,0 +1,762 @@
+-- What a line of the picture forgets. Most of the chip's registers hold only what the line has fetched or
+-- evaluated, and the next line writes over them (`worn` puts others in their place). So the state after a
+-- line doesn't depend on them, but for two things in which the old sprites still have a hand: the flag of
+-- sprite 0's hit and the sprites' last pixel (`line_forgets`). One line later the pixel is gone too
+-- (`two_lines_forget`). Nor does a line change anything else but its place (`line_keeps`).
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use nt_addr, pt_addr
+from Rattle.ppu.specs.Choice use cond_off, elim_bool, eqb_no
+from Rattle.ppu.specs.Columns use take_column, tile_window
+from Rattle.ppu.specs.Counters use flags_same, next_fresh, resets_are
+from Rattle.ppu.specs.Ends use asked_at, restarted, take_names
+from Rattle.ppu.specs.Evaluation use
+    Found, evaluated, evaluated_by, found_on, look_at, look_at_all, on_line
+from Rattle.ppu.specs.Front use sized_after
+from Rattle.ppu.specs.Lines use peeked
+from Rattle.ppu.specs.Loads use color_in, last_pixels, last_pixels_closed, take_sprite
+from Rattle.ppu.specs.Pipeline use
+    chosen_at, front_after, kept_at, painted, pair, pair_first, pair_length, pair_second, pair_twice,
+    struck_after
+from Rattle.ppu.specs.Plain use column_read, plain_columns, plain_sprites, plain_window, sprite_read
+from Rattle.ppu.specs.Scroll use down_small, line_v, turn_small
+from Rattle.ppu.specs.Sprites use spr_show_secondary
+from Rattle.ppu.specs.Tiles use
+    AfterColumns, Inside, Row, Wide, holds_wide, line_columns, line_wide, real_row, right_of, right_small,
+    row_tile, run_holds, with_columns
+from Rattle.ppu.specs.Timing use increment_y_v
+from Rattle.ppu.specs.Units use Window, chip, horizontal_v, not_reloaded, raise, reloaded_v, settled_is_chip, shots_of
+from Rattle.ppu.specs.Whole use Loaded, Ready, drawn_line, drawn_next, line_done, loads_at, next_ready, plain_rest
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, List, bit_and, cond, eqb, false, leb, refl, true
+from native.Bool use leb-eq-false_iff, leb-eq-true_iff
+from native.List use
+    ext_get_or, get_or, get_or-set-ne, get_or-set_same, length, length-set, replicate, set
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What a line writes over ----
+
+-- `p` with the registers that a line writes over as they are in `s`: the fetches', the evaluation's, the
+-- eight sprites' and those on the pixels' way. The flag of sprite 0's hit is among them.
+abbrev pub worn : Ppu → Ppu → Ppu
+worn p s = record p {
+  addr_latch = s.addr_latch;
+  bus_data = s.bus_data;
+  sprite0_hit = s.sprite0_hit;
+  bg = record s.bg { early = p.bg.early; was_on = p.bg.was_on; next_access = p.bg.next_access };
+  spr = record p.spr {
+    secondary_oam = s.spr.secondary_oam;
+    eval_copy_step = s.spr.eval_copy_step;
+    eval_end = s.spr.eval_end;
+    sprite0_in_next = s.spr.sprite0_in_next;
+    oam_read_latch = s.spr.oam_read_latch;
+    eval_from = s.spr.eval_from;
+    eval_copies = s.spr.eval_copies;
+    fetch_tile = s.spr.fetch_tile;
+    fetch_attr = s.spr.fetch_attr;
+    fetch_row = s.spr.fetch_row;
+    pat_lo = s.spr.pat_lo;
+    pat_hi = s.spr.pat_hi;
+    attr = s.spr.attr;
+    x = s.spr.x;
+    is_zero = s.spr.is_zero;
+    active = s.spr.active;
+  };
+  pixel = record p.pixel {
+    tile_lo = s.pixel.tile_lo;
+    tile_hi = s.pixel.tile_hi;
+    attr_lo = s.pixel.attr_lo;
+    attr_hi = s.pixel.attr_hi;
+    sprite = s.pixel.sprite;
+    out = s.pixel.out;
+    color = s.pixel.color;
+    own = s.pixel.own;
+  };
+}
+
+-- That the eight sprites have a register each.
+abbrev pub EightSlots : Ppu → Type 0
+EightSlots p =
+  (length p.spr.attr ≡ 8) × (length p.spr.x ≡ 8) × (length p.spr.active ≡ 8) × (length p.spr.pat_lo ≡ 8)
+  × (length p.spr.pat_hi ≡ 8)
+
+-- That the slots after the first agree on whether they hold sprite 0: a line only writes the first.
+abbrev pub SameFlags : Ppu → Ppu → Type 0
+SameFlags p s = (b : Bool) → set s.spr.is_zero 0 b ≡ set p.spr.is_zero 0 b
+
+-- ---- Lists whose places are all written ----
+
+-- Two lists of eight that agree in the first `i` places.
+abbrev Agree : ℕ → List ℕ → List ℕ → Type 0
+Agree i l m = (length l ≡ 8) × (length m ≡ 8) × ((j : ℕ) → j < i → get_or l j 0 ≡ get_or m j 0)
+
+agree-none : (l m : List ℕ) → length l ≡ 8 → length m ≡ 8 → Agree 0 l m
+agree-none _ _ hl hm = (hl, hm, λ j hj. absurd (omega (hj)))
+
+agree-all : (l m : List ℕ) → Agree 8 l m → l ≡ m
+agree-all l m h = ext_get_or 0 l m (h.0 ∙ sym h.1) (λ j hj. h.2 j (omega (hj, h.0)))
+
+agree-one : (i a : ℕ) (l m : List ℕ) → i < 8 → Agree i l m → Agree (i + 1) (set l i a) (set m i a)
+agree-one i a l m hi h =
+  let put : (l1 : List ℕ) → length l1 ≡ 8 → get_or (set l1 i a) i 0 ≡ a =
+    λ l1 h1. get_or-set_same l1 i a 0 (omega (hi, h1)) in
+  (length-set l i a ∙ h.0, length-set m i a ∙ h.1,
+   (λ j hj.
+     elim_bool (leb i j)
+       (λ e.
+         let same : i ≡ j = omega ((leb-eq-true_iff i j).0 e, hj) in
+         subst (λ k. get_or (set l i a) k 0 ≡ get_or (set m i a) k 0) same (put l h.0 ∙ sym (put m h.1)))
+       (λ e.
+         let below : j < i = (leb-eq-false_iff i j).0 e in
+         get_or-set-ne l i j a 0 (λ e1. omega (e1, below))
+         ∙ h.2 j below
+         ∙ sym (get_or-set-ne m i j a 0 (λ e1. omega (e1, below))))))
+
+pair-same : (l m : List ℕ) (a b : ℕ) → length l ≡ 2 → length m ≡ 2 → pair l a b ≡ pair m a b
+pair-same l m a b hl hm =
+  let Same : ℕ → Type 0 = λ k. get_or (pair l a b) k 0 ≡ get_or (pair m a b) k 0 in
+  let at : (j : ℕ) → j < length (pair l a b) → Same j = λ j hj.
+    elim_bool (leb j 0)
+      (λ e.
+        let first : 0 ≡ j = omega ((leb-eq-true_iff j 0).0 e) in
+        subst Same first (pair_first l a b hl ∙ sym (pair_first m a b hm)))
+      (λ e.
+        let second : 1 ≡ j = omega ((leb-eq-false_iff j 0).0 e, hj, pair_length l a b, hl) in
+        subst Same second (pair_second l a b hl ∙ sym (pair_second m a b hm))) in
+  ext_get_or 0 (pair l a b) (pair m a b) (pair_length l a b ∙ hl ∙ sym (pair_length m a b ∙ hm)) at
+
+-- ---- The evaluation and the tiles ----
+
+look-by :
+  (k n : ℕ) (p q : Ppu) (found : Found) → p.oam ≡ q.oam → p.scanline ≡ q.scanline → p.ctrl_out ≡ q.ctrl_out →
+  look_at_all k n p found ≡ look_at_all k n q found
+unfolding look_at_all
+look-by zero _ _ _ _ _ _ _ = refl
+look-by (suc k) n p q found h1 h2 h3 =
+  let one : look_at p n found ≡ look_at q n found =
+    λ i. look_at (record q { oam = h1 i; scanline = h2 i; ctrl_out = h3 i }) n found in
+  look-by k (n + 1) p q (look_at p n found) h1 h2 h3 ∙ ap (look_at_all k (n + 1) q) one
+
+-- What a line finds comes from sprite memory, the line's number and the sprites' height only.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub found_by :
+  (p q : Ppu) → p.oam ≡ q.oam → p.scanline ≡ q.scanline → p.ctrl_out ≡ q.ctrl_out → found_on p ≡ found_on q
+found_by p q = look-by 64 0 p q (0, replicate 32 255)
+
+row-same : (i : ℕ) (p s : Ppu) (c : Cart) → row_tile (worn p s) c (suc (suc i)) ≡ row_tile p c (suc (suc i))
+unfolding row_tile
+row-same _ _ _ _ = refl
+
+worn-row : (p s : Ppu) (c : Cart) → Row p c → Wide s → Row (worn p s) c
+worn-row _ _ _ h hw = (h.0, hw, h.2, h.3)
+
+-- What the line's 32 columns leave.
+columns-same :
+  (p s : Ppu) (c : Cart) → Row p c → Wide s → (x e w : Ppu) →
+  chip x 257 e (plain_columns 32 0 (worn p s) c) w ≡ chip x 257 e (plain_columns 32 0 p c) w
+columns-same p s c h hw x e w =
+  let q = worn p s in
+  let v = right_of p.v 31 in
+  let v1 = increment_y_v (right_of p.v 32) in
+  let k = column_read (record p { v = v }) c in
+  let whole : Ppu → Ppu = λ f. chip x 257 e f w in
+  ap whole (line_columns q c (worn-row p s c h hw))
+  ∙ ap (λ t. whole (with_columns q v v1 t k)) (row-same 30 p s c)
+  ∙ ap whole (sym (line_columns p c h))
+
+-- What the background shows in the line's last dot.
+window-same :
+  (p s : Ppu) (c : Cart) → Row p c → Wide s → plain_window (worn p s) c 255 ≡ plain_window p c 255
+unfolding row_tile
+window-same p s c h hw =
+  let inside : Inside 0 31 = inl omega in
+  let a = (run_holds 31 0 p c h inside).0 in
+  let b = (run_holds 31 0 (worn p s) c (worn-row p s c h hw) inside).0 in
+  let half : ℕ → ℕ = λ r. (r / 2) % 256 in
+  λ i.
+    (half ((b.0 ∙ sym a.0) i), half ((b.1 ∙ sym a.1) i), half ((b.2 ∙ sym a.2) i), half ((b.3 ∙ sym a.3) i))
+
+-- ---- Dots 1 to 260 ----
+
+-- The chip when a line has shown its last pixels.
+abbrev shown : Ppu → Cart → Video → (Ppu × Video)
+shown p c vid =
+  let w = painted (plain_window p c) 256 1 p vid in
+  last_pixels (chip p 257 (evaluated p) (plain_columns 32 0 p c) w.0) w.1
+
+-- `y` with the registers that the eight sprites have in `z`, and with what comes of them.
+abbrev old-sprites : Ppu → Ppu → Ppu
+old-sprites y z = record y {
+  sprite0_hit = z.sprite0_hit;
+  spr = record y.spr {
+    fetch_attr = z.spr.fetch_attr;
+    pat_lo = z.spr.pat_lo;
+    pat_hi = z.spr.pat_hi;
+    attr = z.spr.attr;
+    x = z.spr.x;
+    is_zero = z.spr.is_zero;
+    active = z.spr.active;
+  };
+  pixel = record y.pixel { sprite = z.pixel.sprite };
+}
+
+-- Dot 257 with what comes before it, and what the last pixels leave of it.
+abbrev turned : Ppu → Cart → Video → Ppu
+turned p c vid = chip p 257 (evaluated p) (plain_columns 32 0 p c) (painted (plain_window p c) 256 1 p vid).0
+
+abbrev ended : Ppu → Ppu
+ended x = record x { pixel = record x.pixel { color = color_in x 0; out = pair x.pixel.out 0 0 } }
+
+shown-is :
+  (p : Ppu) (c : Cart) (vid : Video) → length p.pixel.out ≡ 2 → (shown p c vid).0 ≡ ended (turned p c vid)
+shown-is p c vid h =
+  let w = painted (plain_window p c) 256 1 p vid in
+  let x = turned p c vid in
+  let two : length x.pixel.out ≡ 2 = pair_length p.pixel.out _ _ ∙ h in
+  ap (λ (r : Ppu × Video). r.0) (last_pixels_closed x w.1 two)
+
+half-same :
+  (p s : Ppu) (c : Cart) (vid vid1 : Video) →
+  Row p c → Wide s → length p.pixel.out ≡ 2 → length s.pixel.out ≡ 2 →
+  let y = (shown p c vid).0 in
+  let z = (shown (worn p s) c vid1).0 in
+  z ≡ old-sprites y z
+unfolding kept_at
+half-same p s c vid vid1 h hw hp hs =
+  let q = worn p s in
+  let x = turned p c vid in
+  let z = turned q c vid1 in
+  let w = (painted (plain_window q c) 256 1 q vid1).0 in
+  let made : Found → Window → List ℕ → Ppu = λ found k l.
+    let r = ended (chip q 257 (evaluated_by found q) (plain_columns 32 0 p c) w) in
+    record r { pixel = record r.pixel { tile_lo = k.0; tile_hi = k.1; attr_lo = k.2; attr_hi = k.3; out = l } } in
+  let outs : pair z.pixel.out 0 0 ≡ pair x.pixel.out 0 0 =
+    pair_twice s.pixel.out _ _ 0 0
+    ∙ pair-same s.pixel.out p.pixel.out 0 0 hs hp
+    ∙ sym (pair_twice p.pixel.out _ _ 0 0) in
+  let found = found_by q p refl refl refl in
+  let window = window-same p s c h hw in
+  let parts : ended z ≡ old-sprites (ended x) (ended z) =
+    ap ended (columns-same p s c h hw q (evaluated q) w) ∙ (λ i. made (found i) (window i) (outs i)) in
+  let from_y = shown-is p c vid hp in
+  let from_z = shown-is q c vid1 hs in
+  from_z ∙ parts ∙ (λ i. old-sprites (sym from_y i) (sym from_z i))
+
+shown-slots :
+  (p : Ppu) (c : Cart) (vid : Video) → length p.pixel.out ≡ 2 → EightSlots p → EightSlots (shown p c vid).0
+shown-slots p c vid two h =
+  let sized = sized_after 256 (shots_of p) (h.1, h.2, h.3, h.4) in
+  subst EightSlots (sym (shown-is p c vid two)) (h.0, sized.0, sized.1, sized.2, sized.3)
+
+-- ---- The sprites' fetches ----
+
+-- `p` with all that they can change taken from `q`.
+abbrev sprites-of : Ppu → Ppu → Ppu
+sprites-of p q = record p {
+  dot = q.dot;
+  sprite_overflow = q.sprite_overflow;
+  sprite_overflow_pending = q.sprite_overflow_pending;
+  oam_addr = q.oam_addr;
+  v = q.v;
+  addr_latch = q.addr_latch;
+  bus_data = q.bus_data;
+  bg = record p.bg { latch_nt = q.bg.latch_nt; addr_high = q.bg.addr_high };
+  spr = record p.spr {
+    oam_read_latch = q.spr.oam_read_latch;
+    oam2_addr = q.spr.oam2_addr;
+    oam2_overflow = q.spr.oam2_overflow;
+    fetch_row = q.spr.fetch_row;
+    fetch_tile = q.spr.fetch_tile;
+    fetch_attr = q.spr.fetch_attr;
+    pat_lo = q.spr.pat_lo;
+    pat_hi = q.spr.pat_hi;
+    attr = q.spr.attr;
+    x = q.spr.x;
+    is_zero = q.spr.is_zero;
+  };
+  pixel = record p.pixel { own = q.pixel.own };
+}
+
+-- `y` after the fetches of sprite `i`.
+abbrev one-load : ℕ → Ppu → Cart → Ppu
+one-load i y c =
+  let v1 = reloaded_v false y.dot y.t y.v in
+  take_sprite v1 (reloaded_v false (y.dot + 7) y.t v1) y i (sprite_read v1 y i c)
+
+-- The first of many, for a use at a number: opened there, all eight would unfold.
+load-first :
+  (n i : ℕ) (y : Ppu) (c : Cart) →
+  plain_sprites false (suc n) i y c ≡ plain_sprites false n (i + 1) (one-load i y c) c
+unfolding plain_sprites
+load-first _ _ _ _ = refl
+
+loads-only :
+  (n i : ℕ) (y : Ppu) (c : Cart) → plain_sprites false n i y c ≡ sprites-of y (plain_sprites false n i y c)
+unfolding plain_sprites
+loads-only zero _ _ _ = refl
+loads-only (suc n) i y c = loads-only n (i + 1) (one-load i y c) c
+
+-- `y` with the slots of `z`, and with what comes of them.
+abbrev sprites-on : Ppu → Ppu → Ppu
+sprites-on y z = record y {
+  sprite0_hit = z.sprite0_hit;
+  spr = record y.spr {
+    pat_lo = z.spr.pat_lo;
+    pat_hi = z.spr.pat_hi;
+    attr = z.spr.attr;
+    x = z.spr.x;
+    active = z.spr.active;
+  };
+  pixel = record y.pixel { sprite = z.pixel.sprite };
+}
+
+-- When all eight slots have been written, only their flags are left of the old ones.
+abbrev flags-on : Ppu → Ppu → Ppu
+flags-on y z = record y {
+  sprite0_hit = z.sprite0_hit;
+  spr = record y.spr { active = z.spr.active };
+  pixel = record y.pixel { sprite = z.pixel.sprite };
+}
+
+loads-same :
+  (n i : ℕ) (y z : Ppu) (c : Cart) → i + n ≡ 8 →
+  Agree i y.spr.attr z.spr.attr → Agree i y.spr.x z.spr.x →
+  Agree i y.spr.pat_lo z.spr.pat_lo → Agree i y.spr.pat_hi z.spr.pat_hi →
+  plain_sprites false n i (sprites-on y z) c ≡ flags-on (plain_sprites false n i y c) z
+unfolding plain_sprites
+loads-same zero i y z _ h a1 a2 a3 a4 =
+  let at : i ≡ 8 = omega (h) in
+  let all : (l m : List ℕ) → Agree i l m → m ≡ l =
+    λ l m a. sym (agree-all l m (subst (λ k. Agree k l m) at a)) in
+  let e1 = all y.spr.attr z.spr.attr a1 in
+  let e2 = all y.spr.x z.spr.x a2 in
+  let e3 = all y.spr.pat_lo z.spr.pat_lo a3 in
+  let e4 = all y.spr.pat_hi z.spr.pat_hi a4 in
+  λ k. record y {
+    sprite0_hit = z.sprite0_hit;
+    spr = record y.spr { attr = e1 k; x = e2 k; pat_lo = e3 k; pat_hi = e4 k; active = z.spr.active };
+    pixel = record y.pixel { sprite = z.pixel.sprite };
+  }
+loads-same (suc n) i y z c h a1 a2 a3 a4 =
+  let small : i < 8 = omega (h) in
+  loads-same n (i + 1) (one-load i y c) (one-load i (sprites-on y z) c) c (omega (h))
+    (agree-one i _ y.spr.attr z.spr.attr small a1) (agree-one i _ y.spr.x z.spr.x small a2)
+    (agree-one i _ y.spr.pat_lo z.spr.pat_lo small a3) (agree-one i _ y.spr.pat_hi z.spr.pat_hi small a4)
+
+all-loads :
+  (y z : Ppu) (c : Cart) → EightSlots y → EightSlots z → SameFlags y z →
+  plain_sprites false 8 0 (old-sprites y z) c ≡ flags-on (plain_sprites false 8 0 y c) z
+all-loads y z c hy hz flags =
+  let y1 = one-load 0 y c in
+  let z1 = one-load 0 (old-sprites y z) c in
+  let one : (a : ℕ) (l m : List ℕ) → length l ≡ 8 → length m ≡ 8 → Agree 1 (set l 0 a) (set m 0 a) =
+    λ a l m hl hm. agree-one 0 a l m omega (agree-none l m hl hm) in
+  load-first 7 0 (old-sprites y z) c
+  ∙ ap (λ on. plain_sprites false 7 1 (record z1 { spr = record z1.spr { is_zero = on } }) c)
+      (flags y.spr.sprite0_in_next)
+  ∙ loads-same 7 1 y1 z1 c refl
+      (one _ y.spr.attr z.spr.attr hy.0 hz.0) (one _ y.spr.x z.spr.x hy.1 hz.1)
+      (one _ y.spr.pat_lo z.spr.pat_lo hy.3 hz.3) (one _ y.spr.pat_hi z.spr.pat_hi hy.4 hz.4)
+  ∙ ap (λ x. flags-on x z) (sym (load-first 7 0 y c))
+
+columns-pass :
+  (n k : ℕ) (y z : Ppu) (c : Cart) →
+  plain_columns n k (flags-on y z) c ≡ flags-on (plain_columns n k y c) z
+unfolding plain_columns
+columns-pass zero _ _ _ _ = refl
+columns-pass (suc n) k y z c = columns-pass n (k + 1) (take_column y (column_read y c) (eqb k 31)) z c
+
+-- ---- The end of the line ----
+
+-- What is left of the old sprites after a line from `p` on: the flag of sprite 0's hit, and what the
+-- sprites showed in the line's last dot.
+abbrev pub sprites_left : Ppu → Cart → (Bool × ℕ)
+sprites_left p c = (struck_after (plain_window p c) 1 p 256, front_after 255 p)
+
+abbrev pub with_left : Ppu → (Bool × ℕ) → Ppu
+with_left q k = record q { sprite0_hit = k.0; pixel = record q.pixel { sprite = k.1 } }
+
+done-same :
+  (line : ℕ) (s a z : Ppu) (n : ℕ) → length s.spr.active ≡ 8 → length z.spr.active ≡ 8 →
+  line_done line (flags-on s z, flags-on a z, n, n)
+    ≡ with_left (line_done line (s, a, n, n)) (z.sprite0_hit, z.pixel.sprite)
+done-same line s a z n hs hz =
+  let q = chip s 337 (peeked s) a s in
+  let q1 = flags-on q z in
+  let names : ℕ × ℕ = (n, n) in
+  let left : Bool × ℕ = (z.sprite0_hit, z.pixel.sprite) in
+  let next : Ppu → Ppu → Ppu = λ r shots.
+    chip (record r { scanline = line + 1 }) 0 (restarted (peeked r)) (take_names r names) shots in
+  let put : List Bool → Ppu = λ on. next q1 (record q1 { spr = record q1.spr { active = on } }) in
+  ap (next q1) (resets_are 8 0 q1)
+  ∙ ap put (flags_same s.spr.x z.spr.active s.spr.active hz hs)
+  ∙ ap (λ shots. with_left (next q shots) left) (sym (resets_are 8 0 q))
+
+-- Dot 0 of the next line.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycle_0
+abbrev pub crossed : Ppu → Ppu
+crossed r = chip r 1 (spr_show_secondary (raise r)) (asked_at (bit_and (pt_addr r) 16383) r) r
+
+crossed-left : (r : Ppu) (k : Bool × ℕ) → crossed (with_left r k) ≡ with_left (crossed r) k
+crossed-left _ _ = refl
+
+pub next_crosses : (p : Ppu) (c : Cart) (vid : Video) → (drawn_next p c vid).0 ≡ crossed (drawn_line p c vid).0
+unfolding drawn_next
+next_crosses _ _ _ = refl
+
+line-is :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  (drawn_line p c vid).0 ≡ line_done p.scanline (loads_at false (shown p c vid).0 c)
+unfolding drawn_line plain_rest
+line-is _ _ _ = refl
+
+next-is :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  (drawn_next p c vid).0 ≡ crossed (line_done p.scanline (loads_at false (shown p c vid).0 c))
+next-is p c vid = next_crosses p c vid ∙ ap crossed (line-is p c vid)
+
+-- What is fetched in dots 257 to 340, from the states after the sprites and after two columns.
+abbrev loaded : Cart → Ppu → Ppu → Loaded
+loaded c x a =
+  let name = cart_ppu_read_val c (nt_addr a.v) x.ciram in
+  (x, a, name, name)
+
+loads-forget :
+  (y z : Ppu) (c : Cart) → EightSlots y → EightSlots z → SameFlags y z →
+  let x = loads_at false y c in
+  loads_at false (old-sprites y z) c ≡ (flags-on x.0 z, flags-on x.1 z, x.2, x.3)
+loads-forget y z c hy hz same =
+  let s = plain_sprites false 8 0 y c in
+  ap (λ x. loaded c x (plain_columns 2 40 x c)) (all-loads y z c hy hz same)
+  ∙ ap (loaded c (flags-on s z)) (columns-pass 2 40 s z c)
+
+-- Registers that a line can start with in place of those of `p`: they have the sizes that they need.
+abbrev pub Spare : Ppu → Ppu → Type 0
+Spare p s =
+  Wide s × EightSlots s × SameFlags p s × (length s.pixel.out ≡ 2) × (length s.spr.secondary_oam ≡ 32)
+
+-- The state after a line doesn't depend on the registers that the line has written over, but for these two
+-- things. The screen before the line is of no matter.
+-- https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub line_forgets :
+  (p s : Ppu) (c : Cart) (vid vid1 : Video) →
+  Row p c → EightSlots p → length p.pixel.out ≡ 2 → Spare p s →
+  let q = worn p s in
+  (drawn_line q c vid1).0 ≡ with_left (drawn_line p c vid).0 (sprites_left q c)
+unfolding kept_at
+line_forgets p s c vid vid1 h slots two spare =
+  let q = worn p s in
+  let y = (shown p c vid).0 in
+  let z = (shown q c vid1).0 in
+  let x = loads_at false y c in
+  let left : Bool × ℕ = (z.sprite0_hit, z.pixel.sprite) in
+  let from_y = shown-is p c vid two in
+  let from_z = shown-is q c vid1 spare.3 in
+  let slots_y = shown-slots p c vid two slots in
+  let slots_z = shown-slots q c vid1 spare.3 spare.1 in
+  let same : SameFlags y z = λ b.
+    ap (λ (r : Ppu). set r.spr.is_zero 0 b) from_z
+    ∙ spare.2 b
+    ∙ ap (λ (r : Ppu). set r.spr.is_zero 0 b) (sym from_y) in
+  let on : length x.0.spr.active ≡ 8 = ap (λ (r : Ppu). length r.spr.active) (loads-only 8 0 y c) ∙ slots_y.2 in
+  line-is q c vid1
+  ∙ ap (λ r. line_done p.scanline (loads_at false r c)) (half-same p s c vid vid1 h spare.0 two spare.3)
+  ∙ ap (line_done p.scanline) (loads-forget y z c slots_y slots_z same)
+  ∙ done-same p.scanline x.0 x.1 z x.2 on slots_z.2
+  ∙ ap (λ r. with_left r left) (sym (line-is p c vid))
+  ∙ (λ i. with_left (drawn_line p c vid).0 ((from_z i).sprite0_hit, (from_z i).pixel.sprite))
+
+-- The same up to dot 1 of the next line.
+pub next_forgets :
+  (p s : Ppu) (c : Cart) (vid vid1 : Video) →
+  Row p c → EightSlots p → length p.pixel.out ≡ 2 → Spare p s →
+  let q = worn p s in
+  (drawn_next q c vid1).0 ≡ with_left (drawn_next p c vid).0 (sprites_left q c)
+next_forgets p s c vid vid1 h slots two spare =
+  let left = sprites_left (worn p s) c in
+  next_crosses (worn p s) c vid1
+  ∙ ap crossed (line_forgets p s c vid vid1 h slots two spare)
+  ∙ crossed-left (drawn_line p c vid).0 left
+  ∙ ap (λ r. with_left r left) (sym (next_crosses p c vid))
+
+-- ---- Where they leave `v`, and the slots ----
+
+loads-v : (n i : ℕ) (y : Ppu) (c : Cart) → 257 < y.dot → (plain_sprites false n i y c).v ≡ y.v
+unfolding plain_sprites
+loads-v zero _ _ _ _ = refl
+loads-v (suc n) i y c h =
+  let v1 = reloaded_v false y.dot y.t y.v in
+  let off : (d : ℕ) → 257 < d → eqb d 257 ≡ false = λ d hd. eqb_no d 257 (λ e. omega (e, hd)) in
+  let next : 257 < y.dot + 7 = omega (h) in
+  let after : 257 < y.dot + 8 = omega (h) in
+  loads-v n (i + 1) (one-load i y c) c after
+  ∙ not_reloaded false (y.dot + 7) y.t v1 (off (y.dot + 7) next) refl
+  ∙ not_reloaded false y.dot y.t y.v (off y.dot h) refl
+
+-- Only dot 257 changes `v`.
+-- https://www.nesdev.org/wiki/PPU_scrolling#At_dot_257_of_each_scanline
+all-v : (y : Ppu) (c : Cart) → y.dot ≡ 257 → (plain_sprites false 8 0 y c).v ≡ horizontal_v y.t y.v
+all-v y c h =
+  let after : 257 < y.dot + 8 = omega (h) in
+  ap (λ (x : Ppu). x.v) (load-first 7 0 y c)
+  ∙ loads-v 7 1 (one-load 0 y c) c after
+  ∙ (λ i. reloaded_v false (h i + 7) y.t (reloaded_v false (h i) y.t y.v))
+
+loads-attr :
+  (n i : ℕ) (y : Ppu) (c : Cart) → length (plain_sprites false n i y c).spr.attr ≡ length y.spr.attr
+unfolding plain_sprites
+loads-attr zero _ _ _ = refl
+loads-attr (suc n) i y c = loads-attr n (i + 1) (one-load i y c) c ∙ length-set y.spr.attr i _
+
+later-flags :
+  (n i : ℕ) (y : Ppu) (c : Cart) → 1 ≤ i → (plain_sprites false n i y c).spr.is_zero ≡ y.spr.is_zero
+unfolding plain_sprites
+later-flags zero _ _ _ _ = refl
+later-flags (suc n) i y c h =
+  let after : 1 ≤ i + 1 = omega in
+  later-flags n (i + 1) (one-load i y c) c after
+  ∙ cond_off (eqb i 0) (set y.spr.is_zero 0 y.spr.sprite0_in_next) y.spr.is_zero
+      (eqb_no i 0 (λ e. omega (e, h)))
+
+-- Only the first slot is told whether it holds sprite 0.
+all-flags :
+  (y : Ppu) (c : Cart) →
+  (plain_sprites false 8 0 y c).spr.is_zero ≡ set y.spr.is_zero 0 y.spr.sprite0_in_next
+all-flags y c =
+  let after : 1 ≤ 1 = omega in
+  ap (λ (x : Ppu). x.spr.is_zero) (load-first 7 0 y c) ∙ later-flags 7 1 (one-load 0 y c) c after
+
+loads-overflow :
+  (n i : ℕ) (y : Ppu) (c : Cart) → y.sprite_overflow_pending ≡ false →
+  let q = plain_sprites false n i y c in
+  (q.sprite_overflow ≡ y.sprite_overflow) × (q.sprite_overflow_pending ≡ false)
+unfolding plain_sprites
+loads-overflow zero _ _ _ h = (refl, h)
+loads-overflow (suc n) i y c h =
+  let k = loads-overflow n (i + 1) (one-load i y c) c refl in
+  (k.0 ∙ ap (λ b. cond b true y.sprite_overflow) h, k.1)
+
+-- ---- What the next line starts with ----
+
+-- The chip after the sprites' fetches, and after the next line's first two columns.
+abbrev at-321 : Ppu → Cart → Video → Ppu
+at-321 p c vid = plain_sprites false 8 0 (shown p c vid).0 c
+
+abbrev at-337 : Ppu → Cart → Video → Ppu
+at-337 p c vid = plain_columns 2 40 (at-321 p c vid) c
+
+row-321 : (p : Ppu) (c : Cart) (vid : Video) → length p.pixel.out ≡ 2 → Row p c → Row (at-321 p c vid) c
+row-321 p c vid two h =
+  let f = plain_columns 32 0 p c in
+  let y = (shown p c vid).0 in
+  let s = at-321 p c vid in
+  let from_y = shown-is p c vid two in
+  let down = down_small (right_of p.v 32) (right_small p.v 32 h.2) in
+  let at : f.v < 32768 = subst (λ (x : Ppu). x.v < 32768) (sym (line_columns p c h)) down in
+  let first : Row y c = subst (λ x. Row x c) (sym from_y) (h.0, line_wide p c h, at, refl) in
+  let moved = all-v y c (ap (λ (x : Ppu). x.dot) from_y) in
+  let small : s.v < 32768 = subst (λ x. x < 32768) (sym moved) (turn_small y.t y.v first.2) in
+  subst (λ x. Row x c) (sym (loads-only 8 0 y c)) (first.0, first.1, small, first.3)
+
+ahead-holds :
+  (p : Ppu) (c : Cart) (vid : Video) → length p.pixel.out ≡ 2 → Row p c →
+  AfterColumns (at-321 p c vid) c 2 (at-337 p c vid)
+ahead-holds p c vid two h =
+  let inside : Inside 40 2 = inr omega in
+  run_holds 2 40 (at-321 p c vid) c (row-321 p c vid two h) inside
+
+pub next_row :
+  (p : Ppu) (c : Cart) (vid : Video) → length p.pixel.out ≡ 2 → Row p c → Row (drawn_next p c vid).0 c
+next_row p c vid two h =
+  let s = at-321 p c vid in
+  let a = at-337 p c vid in
+  let row = row-321 p c vid two h in
+  let held = ahead-holds p c vid two h in
+  let left = real_row s c row.0 row.1 2 in
+  let right = real_row s c row.0 row.1 3 in
+  let wide = holds_wide a (row_tile s c 2) (row_tile s c 3) held.0 left right in
+  let small : a.v < 32768 = subst (λ x. x < 32768) (sym held.1) (right_small s.v 2 row.2) in
+  subst (λ x. Row x c) (sym (next-is p c vid)) (row.0, wide, small, refl)
+
+pub next_slots :
+  (p : Ppu) (c : Cart) (vid : Video) → length p.pixel.out ≡ 2 → EightSlots p → EightSlots (drawn_next p c vid).0
+next_slots p c vid two h =
+  let attrs : length (at-321 p c vid).spr.attr ≡ 8 =
+    loads-attr 8 0 (shown p c vid).0 c ∙ (shown-slots p c vid two h).0 in
+  let sized = (next_fresh p c vid (h.1, h.2, h.3, h.4) two).0 in
+  (ap (λ (x : Ppu). length x.spr.attr) (next-is p c vid) ∙ attrs, sized.0, sized.1, sized.2, sized.3)
+
+-- The next line's first slot holds sprite 0 if evaluation has found it on this one.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+pub next_flags :
+  (p : Ppu) (c : Cart) (vid : Video) → length p.pixel.out ≡ 2 →
+  (drawn_next p c vid).0.spr.is_zero ≡ set p.spr.is_zero 0 (on_line p 0)
+next_flags p c vid two =
+  ap (λ (x : Ppu). x.spr.is_zero) (next-is p c vid)
+  ∙ all-flags (shown p c vid).0 c
+  ∙ ap (λ (x : Ppu). set x.spr.is_zero 0 x.spr.sprite0_in_next) (shown-is p c vid two)
+
+-- A state from which a line of the picture can be taken, and the next one after it.
+abbrev pub Going : Ppu → Cart → Type 0
+Going p c = Ready p × Row p c × EightSlots p × (p.dot ≡ 1) × (p.sprite_overflow_pending ≡ false)
+
+pub next_going : (p : Ppu) (c : Cart) (vid : Video) → Going p c → Going (drawn_next p c vid).0 c
+unfolding drawn_next
+next_going p c vid h =
+  let two = h.0.7 in
+  let ready = next_ready p c vid two in
+  (ready.0, next_row p c vid two h.1, next_slots p c vid two h.2, ready.2, refl)
+
+-- ---- Where a line goes ----
+
+-- `p` at the same place of the next line, with the registers that it has.
+abbrev pub line_on : Ppu → Ppu
+line_on p = record p { scanline = p.scanline + 1; v = line_v p.t p.v }
+
+next-v :
+  (p : Ppu) (c : Cart) (vid : Video) → length p.pixel.out ≡ 2 → Row p c →
+  (drawn_next p c vid).0.v ≡ line_v p.t p.v
+next-v p c vid two h =
+  let y = (shown p c vid).0 in
+  let from_y = shown-is p c vid two in
+  let turn : (at-321 p c vid).v ≡ horizontal_v p.t (increment_y_v (right_of p.v 32)) =
+    all-v y c (ap (λ (x : Ppu). x.dot) from_y)
+    ∙ ap (λ (x : Ppu). horizontal_v x.t x.v) from_y
+    ∙ ap (λ (x : Ppu). horizontal_v p.t x.v) (line_columns p c h) in
+  ap (λ (x : Ppu). x.v) (next-is p c vid)
+  ∙ (ahead-holds p c vid two h).1
+  ∙ ap (λ w. right_of w 2) turn
+
+-- `p` as such a state is: nothing is under way in it.
+abbrev rested : Ppu → Ppu
+rested p =
+  let q = chip p 1 p p p in
+  record q {
+    sprite_overflow_pending = false;
+    oam_addr = 0;
+    spr = record q.spr { oam2_addr = 0; oam2_overflow = false; counting_reset_pending = false };
+  }
+
+is-rested : (p : Ppu) (c : Cart) → Going p c → p ≡ rested p
+is-rested p c h =
+  let ready = h.0 in
+  settled_is_chip p ready.0 ready.1
+  ∙ (λ i.
+      let q = chip p (h.3 i) p p p in
+      record q {
+        sprite_overflow_pending = h.4 i;
+        oam_addr = ready.3 i;
+        spr = record q.spr {
+          oam2_addr = ready.4 i;
+          oam2_overflow = ready.5 i;
+          counting_reset_pending = ready.2 i;
+        };
+      })
+
+-- A line changes nothing but its place and the registers that the next line writes over.
+-- https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub line_keeps :
+  (p : Ppu) (c : Cart) (vid : Video) → Going p c →
+  let q = (drawn_next p c vid).0 in
+  q ≡ worn (line_on p) q
+line_keeps p c vid h =
+  let two = h.0.7 in
+  let y = (shown p c vid).0 in
+  let s = at-321 p c vid in
+  let a = at-337 p c vid in
+  let q = (drawn_next p c vid).0 in
+  let from_y = shown-is p c vid two in
+  let whole : Ppu → Ppu = λ x. crossed (line_done p.scanline (loaded c x a)) in
+  let z = whole (sprites-of (ended (turned p c vid)) s) in
+  let e : q ≡ z =
+    next-is p c vid ∙ ap whole (loads-only 8 0 y c) ∙ ap (λ x. whole (sprites-of x s)) from_y in
+  let over = loads-overflow 8 0 y c (ap (λ (x : Ppu). x.sprite_overflow_pending) from_y) in
+  let flag : z.sprite_overflow ≡ p.sprite_overflow =
+    ap (λ b. cond b true s.sprite_overflow) over.1
+    ∙ over.0
+    ∙ ap (λ (x : Ppu). x.sprite_overflow) from_y
+    ∙ ap (λ b. cond b true p.sprite_overflow) h.4 in
+  let start : z.oam_addr ≡ 0 =
+    ap (λ (x : Ppu). x.oam_addr) (sym e) ∙ (next_ready p c vid two).0.3 in
+  let place : z.v ≡ line_v p.t p.v = ap (λ (x : Ppu). x.v) (sym e) ∙ next-v p c vid two h.1 in
+  let same : z ≡ worn (line_on (rested p)) z =
+    λ i. record (worn (line_on (rested p)) z) {
+      sprite_overflow = flag i;
+      oam_addr = start i;
+      v = place i;
+    } in
+  e ∙ same ∙ (λ i. worn (line_on (sym (is-rested p c h) i)) (sym e i))
+
+-- ---- Two lines ----
+
+-- What the sprites showed in the line before doesn't count.
+hit-forgets :
+  (windows : ℕ → Window) (p : Ppu) (k n : ℕ) →
+  struck_after windows 1 (record p { pixel = record p.pixel { sprite = k } }) n ≡ struck_after windows 1 p n
+unfolding struck_after kept_at
+hit-forgets _ _ _ zero = refl
+hit-forgets _ _ _ (suc zero) = refl
+hit-forgets windows p k (suc (suc j)) =
+  ap (cond (chosen_at windows 1 p (suc j)).0 true) (hit-forgets windows p k (suc j))
+
+-- What a line leaves of its own sprites.
+pub line_itself :
+  (p : Ppu) (c : Cart) (vid : Video) → Row p c → EightSlots p → length p.pixel.out ≡ 2 →
+  length p.spr.secondary_oam ≡ 32 →
+  (drawn_line p c vid).0 ≡ with_left (drawn_line p c vid).0 (sprites_left p c)
+line_itself p c vid h slots two all =
+  line_forgets p p c vid vid h slots two (h.1, slots, (λ _. refl), two, all)
+
+pub next_itself :
+  (p : Ppu) (c : Cart) (vid : Video) → Row p c → EightSlots p → length p.pixel.out ≡ 2 →
+  length p.spr.secondary_oam ≡ 32 →
+  (drawn_next p c vid).0 ≡ with_left (drawn_next p c vid).0 (sprites_left p c)
+next_itself p c vid h slots two all =
+  next_forgets p p c vid vid h slots two (h.1, slots, (λ _. refl), two, all)
+
+pixel-forgets :
+  (p : Ppu) (c : Cart) (k : ℕ) (vid vid1 : Video) → Row p c → EightSlots p → length p.pixel.out ≡ 2 →
+  length p.spr.secondary_oam ≡ 32 →
+  (drawn_line (with_left p (p.sprite0_hit, k)) c vid1).0 ≡ (drawn_line p c vid).0
+pixel-forgets p c k vid vid1 h slots two all =
+  let s = with_left p (p.sprite0_hit, k) in
+  let r = (drawn_line p c vid).0 in
+  let windows : plain_window s c ≡ plain_window p c =
+    λ i x. tile_window (columns-pass (x / 8) 0 p s c i) (x % 8) in
+  let front = front_after 255 p in
+  line_forgets p s c vid vid1 h slots two (h.1, slots, (λ _. refl), two, all)
+  ∙ ap (λ w. with_left r (struck_after w 1 s 256, front)) windows
+  ∙ ap (λ b. with_left r (b, front)) (hit-forgets (plain_window p c) p k 256)
+  ∙ sym (line_itself p c vid h slots two all)
+
+pub worn_going : (p s : Ppu) (c : Cart) → Going p c → Spare p s → Going (worn p s) c
+worn_going _ _ _ h spare =
+  ((h.0.0, h.0.1, h.0.2, h.0.3, h.0.4, h.0.5, spare.4, spare.3), (h.1.0, spare.0, h.1.2, h.1.3), spare.1, h.3,
+   h.4)
+
+-- At the end of the second line nothing is left of the registers that the first one started with, if they
+-- don't change whether it hits sprite 0.
+-- https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub two_lines_forget :
+  (p s : Ppu) (c : Cart) (vid vid1 vid2 vid3 : Video) → Going p c → Spare p s →
+  let q = worn p s in
+  struck_after (plain_window q c) 1 q 256 ≡ struck_after (plain_window p c) 1 p 256 →
+  (drawn_line (drawn_next q c vid1).0 c vid3).0 ≡ (drawn_line (drawn_next p c vid).0 c vid2).0
+two_lines_forget p s c vid vid1 vid2 vid3 h spare hit =
+  let q = worn p s in
+  let two = h.0.7 in
+  let r = (drawn_next p c vid).0 in
+  let next = next_going p c vid h in
+  let k = front_after 255 q in
+  let own : r.sprite0_hit ≡ struck_after (plain_window p c) 1 p 256 =
+    ap (λ (x : Ppu). x.sprite0_hit) (next_itself p c vid h.1 h.2 two h.0.6) in
+  let first : (drawn_next q c vid1).0 ≡ with_left r (r.sprite0_hit, k) =
+    next_forgets p s c vid vid1 h.1 h.2 two spare ∙ ap (λ b. with_left r (b, k)) (hit ∙ sym own) in
+  ap (λ x. (drawn_line x c vid3).0) first
+  ∙ pixel-forgets r c k vid2 vid3 next.1 next.2 next.0.7 next.0.6
