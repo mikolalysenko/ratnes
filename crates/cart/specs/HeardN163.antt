@@ -1,0 +1,337 @@
+-- The Namco 163's channels, one turn after the other. https://www.nesdev.org/wiki/Namco_163_audio
+--
+-- In every fifteenth cycle the next channel moves on in its wave, and what it has there goes out until the turn of
+-- the one behind it.
+
+from Prim.Native.Nat use min, suc, ℕ
+from Rattle.cart.specs.Cart use cart_sound
+from Rattle.cart.specs.Heard use expand, sounds_each, sounds_same
+from Rattle.cart.specs.HeardWaves use Telling, telling_on
+from Rattle.cart.specs.Iterate use if_false, if_true
+from Rattle.cart.specs.ManyCells use dues, word_after
+from Rattle.cart.specs.ManyN163 use length_update, n163_clocks_timed, n163_updates, n163_updates_one
+from Rattle.cart.specs.ManyNtbank use ntbank_vram_clocks, ntbank_vram_clocks_eq
+from Rattle.cart.specs.ManyParts use cart_sounded
+from Rattle.cart.specs.ManySound use n163_clocks, n163_clocks_wait, put_is_set
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte
+from Rattle.cart.specs.Ntbank use n163_next_phase, n163_update, ntbank_reg, ntbank_sound
+from Rattle.cart.specs.Sound use n163_held, n163_level
+from Rattle.cart.types use
+    Board, Cart,
+    board-ntbank-Ntbank as Ntbank,
+    board-ntbank-NtbankKind as NtbankKind,
+    board-sound-Sound as Sound,
+    board-sound-SoundChip as SoundChip,
+    heard-HeldSound as HeldSound
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, length, refl, true, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≡◌, ◌≤◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.List use get_or, get_or-set-ne, get_or-set_same, length-set, replicate, set
+from std.List use ◌++◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- What `src/streams.rt` works out
+-- ============================================================================
+
+abbrev n163_kind : NtbankKind → Bool
+n163_kind kind = elim kind [ NtbankKind.N163 ↦ true | _ ↦ false ]
+
+abbrev n163_runs : Ntbank → Bool
+n163_runs b = eqb (bit_and (ntbank_reg b 12) 64) 0
+
+-- Cycles that can be told at once.
+abbrev pub n163_room : Cart → ℕ
+n163_room c =
+    elim c.board [
+        Board.Ntbank b ↦ cond (n163_kind b.kind && leb 132 (length c.vram)) 1073741824 0
+        | _ ↦ 0
+    ]
+
+-- The cycles before the one with the next channel's turn, or more than enough if bit 6 of $E000 stops them all.
+abbrev pub n163_wait : Cart → ℕ
+n163_wait c =
+    elim c.board [
+        Board.Ntbank b ↦ cond (n163_runs b) (14 - mmc5_vram_byte c.vram 129) 1073741824
+        | _ ↦ 14 - mmc5_vram_byte c.vram 129
+    ]
+
+-- A channel's turn, and `timer` cycles more.
+abbrev pub n163_turned_on : (v : List ℕ) (timer : ℕ) → List ℕ
+n163_turned_on v timer = mmc5_set_vram_flag (n163_update v) 129 timer
+
+abbrev pub n163_put : (level : ℕ) → Sound
+n163_put level = record { chip = SoundChip.N163; level = level; second = 0; third = 0 }
+
+-- The channels take their turns, and the next one is due.
+abbrev pub N163Due : Cart → Type 0
+N163Due c =
+    (elim c.board [ Board.Ntbank b ↦ n163_kind b.kind && n163_runs b | _ ↦ false ] ≡ true)
+    × (132 ≤ length c.vram)
+    × (14 ≤ mmc5_vram_byte c.vram 129)
+
+-- ============================================================================
+-- The chip
+-- ============================================================================
+
+-- The timer isn't heard.
+level_untimed : (v : List ℕ) (x : ℕ) → n163_level (set v 129 x) ≡ n163_level v
+level_untimed v x =
+    ap (λ (held : ℕ). 120 + bit_and held 15 * bit_and (held / 16) 15 - 8 * bit_and (held / 16) 15)
+        (get_or-set-ne v 129 131 x 0 (λ e. omega only (e)))
+
+-- A turn as plain writes.
+abbrev pub n163_written : (v : List ℕ) (b p next held timer : ℕ) → List ℕ
+n163_written v b p next held timer =
+    let phase : List ℕ = set (set (set v (b + 1) (p % 256)) (b + 3) (p / 256 % 256)) (b + 5) (p / 65536 % 256) in
+    set (set (set phase 130 next) 131 held) 129 timer
+
+pub n163_written_is : (v : List ℕ) (b p next held timer : ℕ)
+    → b ≡ 120 - 8 * bit_and (get_or v 130 0) 7
+    → p ≡ n163_next_phase v b
+    → next ≡ cond (leb (bit_and (get_or v 127 0 / 16) 7) (bit_and (get_or v 130 0) 7)) 0
+            (bit_and (get_or v 130 0) 7 + 1)
+    → held ≡ n163_held v b p
+    → n163_written v b p next held timer ≡ n163_turned_on v timer
+n163_written_is v b p next held timer base phase after put =
+    let there : ℕ = 120 - 8 * bit_and (get_or v 130 0) 7 in
+    let moved : p ≡ n163_next_phase v there = phase ∙ ap (n163_next_phase v) base in
+    let kept : held ≡ n163_held v there (n163_next_phase v there) = put ∙ (λ i. n163_held v (base i) (moved i)) in
+    let low : (x : ℕ) → x % 256 ≡ bit_and x 255 = λ x. sym (bit_and-two-pow-sub-one 8 x) in
+    λ i.
+        let write : List ℕ → (k x : ℕ) → List ℕ = λ u k x. sym (put_is_set u k x) i in
+        let first : List ℕ = write v (base i + 1) (low (moved i) i) in
+        let second : List ℕ = write first (base i + 3) (low (moved i / 256) i) in
+        let third : List ℕ = write second (base i + 5) (low (moved i / 65536) i) in
+        write (write (write third 130 (after i)) 131 (kept i)) 129 timer
+
+-- Up to the turn after the next one.
+turned : (n : ℕ) (v : List ℕ) → 132 ≤ length v → 14 ≤ get_or v 129 0 → 0 < n → n ≤ 15
+    → n163_clocks n v ≡ set (n163_update v) 129 (n - 1)
+turned n v long due some few =
+    let at : ℕ = get_or v 129 0 in
+    let over : leb 15 (at + 1) ≡ true = grind only (due) in
+    let now : cond (leb 15 (at + 1)) 0 (15 - at - 1) ≡ 0 = if_true 0 (15 - at - 1) over in
+    let late : leb n 0 ≡ false = grind only (some) in
+    let small : (n - 0 - 1) / 15 ≡ 0 = omega only (few) in
+    let same : (n - 0 - 1) % 15 ≡ n - 1 = omega only (few) in
+    let once : dues at 15 n ≡ 1 =
+        ap (λ (d : ℕ). cond (leb n d) 0 (1 + (n - d - 1) / 15)) now
+        ∙ if_false 0 (1 + (n - 0 - 1) / 15) late
+        ∙ ap (λ (x : ℕ). 1 + x) small in
+    let rest : word_after at 15 n ≡ n - 1 =
+        ap (λ (d : ℕ). cond (leb n d) (at + n) ((n - d - 1) % 15)) now
+        ∙ if_false (at + n) ((n - 0 - 1) % 15) late
+        ∙ same in
+    n163_clocks_timed n v long
+    ∙ (λ i. set (n163_updates (once i) v) 129 (rest i))
+    ∙ ap (λ (u : List ℕ). set u 129 (n - 1)) (n163_updates_one v)
+
+-- Before the turn.
+waited : (n : ℕ) (v : List ℕ) → n ≤ 14 - get_or v 129 0 → n163_level (n163_clocks n v) ≡ n163_level v
+waited n v early =
+    ap n163_level (n163_clocks_wait n v early ∙ put_is_set v 129 (get_or v 129 0 + n))
+    ∙ level_untimed v (get_or v 129 0 + n)
+
+-- ============================================================================
+-- Of a cartridge
+-- ============================================================================
+
+room_tells : (b : Bool) (n : ℕ) → 0 < n → n ≤ cond b 1073741824 0 → b ≡ true
+room_tells true n some within = refl
+room_tells false n some within = absurd (omega only (some, within))
+
+-- A board of that kind, by what it is.
+chip_is : (b : Ntbank) (n : ℕ) (v : List ℕ) → n163_kind b.kind ≡ true
+    → (ntbank_sound b (ntbank_vram_clocks b n v)
+            ≡ n163_put (cond (n163_runs b) (n163_level (cond (n163_runs b) (n163_clocks n v) v)) 120))
+        × (ntbank_sound b v ≡ n163_put (cond (n163_runs b) (n163_level v) 120))
+        × (ntbank_vram_clocks b n v ≡ cond (n163_runs b) (n163_clocks n v) v)
+chip_is b n v on =
+    elim b.kind as (λ (k : NtbankKind). n163_kind k ≡ true
+        → (ntbank_sound (record b { kind = k }) (ntbank_vram_clocks (record b { kind = k }) n v)
+                ≡ n163_put (cond (n163_runs b) (n163_level (cond (n163_runs b) (n163_clocks n v) v)) 120))
+            × (ntbank_sound (record b { kind = k }) v ≡ n163_put (cond (n163_runs b) (n163_level v) 120))
+            × (ntbank_vram_clocks (record b { kind = k }) n v ≡ cond (n163_runs b) (n163_clocks n v) v)) [
+        NtbankKind.N163 ↦ λ _.
+            let clocks : ntbank_vram_clocks (record b { kind = NtbankKind.N163 }) n v
+                    ≡ cond (n163_runs b) (n163_clocks n v) v =
+                ntbank_vram_clocks_eq (record b { kind = NtbankKind.N163 }) n v in
+            (ap (λ (u : List ℕ). n163_put (cond (n163_runs b) (n163_level u) 120)) clocks, refl, clocks)
+        | _ ↦ λ h. cc only (h)
+    ] on
+
+-- What there is at first.
+pub n163_sound_now : (c : Cart) (n : ℕ) → 0 < n → n ≤ n163_room c → cart_sound c ≡ n163_put (cart_sound c).level
+n163_sound_now c n some within =
+    elim c.board as (λ (b : Board). n ≤ n163_room (record c { board = b })
+        → cart_sound (record c { board = b }) ≡ n163_put (cart_sound (record c { board = b })).level) [
+        Board.Ntbank b ↦ λ room.
+            let both : (n163_kind b.kind && leb 132 (length c.vram)) ≡ true =
+                room_tells (n163_kind b.kind && leb 132 (length c.vram)) n some room in
+            let kind : n163_kind b.kind ≡ true = grind only (both) in
+            let is : ntbank_sound b c.vram ≡ n163_put (cond (n163_runs b) (n163_level c.vram) 120) =
+                (chip_is b 0 c.vram kind).1 in
+            is ∙ ap (λ (s : Sound). n163_put s.level) (sym is)
+        | _ ↦ λ room. absurd (omega only (some, room))
+    ] within
+
+-- Theorem: until the next channel's turn the sound stays.
+pub n163_waits : (c : Cart) (n i : ℕ) → 0 < n → n ≤ n163_room c → n ≤ n163_wait c → i < n
+    → cart_sound (cart_sounded (suc i) c) ≡ cart_sound c
+n163_waits c n i some within early before =
+    elim c.board as (λ (b : Board). n ≤ n163_room (record c { board = b }) → n ≤ n163_wait (record c { board = b })
+        → cart_sound (cart_sounded (suc i) (record c { board = b })) ≡ cart_sound (record c { board = b })) [
+        Board.Ntbank b ↦ λ room wait.
+            let both : (n163_kind b.kind && leb 132 (length c.vram)) ≡ true =
+                room_tells (n163_kind b.kind && leb 132 (length c.vram)) n some room in
+            let kind : n163_kind b.kind ≡ true = grind only (both) in
+            let is = chip_is b (suc i) c.vram kind in
+            is.0 ∙ by_case (n163_runs b) wait ∙ sym is.1
+        | _ ↦ λ room _. absurd (omega only (some, room))
+    ] within early
+  where
+    by_case : (runs : Bool) → n ≤ cond runs (14 - mmc5_vram_byte c.vram 129) 1073741824
+        → n163_put (cond runs (n163_level (cond runs (n163_clocks (suc i) c.vram) c.vram)) 120)
+            ≡ n163_put (cond runs (n163_level c.vram) 120)
+    by_case true wait = ap n163_put (waited (suc i) c.vram (omega only (wait, before)))
+    by_case false wait = refl
+
+-- Theorem: behind them the next turn is due.
+pub n163_due : (c : Cart) (n : ℕ) → n ≤ n163_room c → n163_wait c < n → N163Due (cart_sounded (n163_wait c) c)
+n163_due c n within more =
+    elim c.board as (λ (b : Board). n ≤ n163_room (record c { board = b }) → n163_wait (record c { board = b }) < n
+        → N163Due (cart_sounded (n163_wait (record c { board = b })) (record c { board = b }))) [
+        Board.Ntbank b ↦ λ room late.
+            let some : 0 < n = omega only (late) in
+            let both : (n163_kind b.kind && leb 132 (length c.vram)) ≡ true =
+                room_tells (n163_kind b.kind && leb 132 (length c.vram)) n some room in
+            let kind : n163_kind b.kind ≡ true = grind only (both) in
+            let long : 132 ≤ length c.vram = grind only (both) in
+            let small : n ≤ 1073741824 = few (n163_kind b.kind && leb 132 (length c.vram)) room in
+            let on : n163_runs b ≡ true = running (n163_runs b) small late in
+            let w : ℕ = 14 - mmc5_vram_byte c.vram 129 in
+            let wait : cond (n163_runs b) w 1073741824 ≡ w = if_true w 1073741824 on in
+            let clocks : ntbank_vram_clocks b (cond (n163_runs b) w 1073741824) c.vram
+                    ≡ set c.vram 129 (get_or c.vram 129 0 + w) =
+                ap (λ (k : ℕ). ntbank_vram_clocks b k c.vram) wait
+                ∙ (chip_is b w c.vram kind).2
+                ∙ if_true (n163_clocks w c.vram) c.vram on
+                ∙ n163_clocks_wait w c.vram omega
+                ∙ put_is_set c.vram 129 (get_or c.vram 129 0 + w) in
+            let inside : 129 < length c.vram = omega only (long) in
+            let timer : get_or (ntbank_vram_clocks b (cond (n163_runs b) w 1073741824) c.vram) 129 0
+                    ≡ get_or c.vram 129 0 + w =
+                ap (λ (u : List ℕ). get_or u 129 0) clocks
+                ∙ get_or-set_same c.vram 129 (get_or c.vram 129 0 + w) 0 inside in
+            let size : length (ntbank_vram_clocks b (cond (n163_runs b) w 1073741824) c.vram) ≡ length c.vram =
+                ap length clocks ∙ length-set c.vram 129 (get_or c.vram 129 0 + w) in
+            ((λ i. kind i && on i), omega only (long, size), omega only (timer))
+        | _ ↦ λ room late. absurd (omega only (room, late))
+    ] within more
+  where
+    few : (b : Bool) → n ≤ cond b 1073741824 0 → n ≤ 1073741824
+    few true room = room
+    few false room = omega only (room)
+
+    running : (runs : Bool) → n ≤ 1073741824 → cond runs (14 - mmc5_vram_byte c.vram 129) 1073741824 < n → runs ≡ true
+    running true _ _ = refl
+    running false small late = absurd (omega only (small, late))
+
+-- Theorem: the next channel's turn and up to 14 cycles more.
+pub n163_turns : (c : Cart) (n : ℕ) → N163Due c → 0 < n → n ≤ 15
+    → (cart_sounded n c ≡ record c { vram = n163_turned_on c.vram (n - 1) })
+        × (cart_sound (cart_sounded n c) ≡ n163_put (n163_level (n163_turned_on c.vram (n - 1))))
+n163_turns c n due some few =
+    elim c.board as (λ (b : Board). N163Due (record c { board = b })
+        → (cart_sounded n (record c { board = b })
+                ≡ record c { board = b; vram = n163_turned_on c.vram (n - 1) })
+            × (cart_sound (cart_sounded n (record c { board = b }))
+                ≡ n163_put (n163_level (n163_turned_on c.vram (n - 1))))) [
+        Board.Ntbank b ↦ λ is.
+            let kind : n163_kind b.kind ≡ true = grind only (is.0) in
+            let on : n163_runs b ≡ true = grind only (is.0) in
+            let clocks : ntbank_vram_clocks b n c.vram ≡ n163_turned_on c.vram (n - 1) =
+                (chip_is b n c.vram kind).2
+                ∙ if_true (n163_clocks n c.vram) c.vram on
+                ∙ turned n c.vram is.1 is.2 some few
+                ∙ sym (put_is_set (n163_update c.vram) 129 (n - 1)) in
+            ( ap (λ (u : List ℕ). record c { board = Board.Ntbank b; vram = u }) clocks
+            , ap (ntbank_sound b) clocks
+                ∙ (chip_is b n (n163_turned_on c.vram (n - 1)) kind).1
+                ∙ ap n163_put (if_true (n163_level (n163_turned_on c.vram (n - 1))) 120 on)
+            )
+        | _ ↦ λ is. absurd (cc only (is.0))
+    ] due
+
+-- What goes out in them is always the same.
+pub n163_holds : (c : Cart) (n i : ℕ) → N163Due c → n ≤ 15 → i < n
+    → cart_sound (cart_sounded (suc i) c) ≡ n163_put (n163_level (n163_turned_on c.vram (n - 1)))
+n163_holds c n i due few before =
+    let level : (k : ℕ) → n163_level (n163_turned_on c.vram k) ≡ n163_level (n163_update c.vram) = λ k.
+        ap n163_level (put_is_set (n163_update c.vram) 129 k) ∙ level_untimed (n163_update c.vram) k in
+    (n163_turns c (suc i) due omega (omega only (few, before))).1
+    ∙ ap n163_put (level (suc i - 1) ∙ sym (level (n - 1)))
+
+-- After fifteen cycles the next turn is due again.
+pub n163_due_again : (c : Cart) → N163Due c → N163Due (record c { vram = n163_turned_on c.vram 14 })
+n163_due_again c due =
+    let u : List ℕ = n163_update c.vram in
+    let size : length u ≡ length c.vram = length_update c.vram in
+    let inside : 129 < length u = omega only (size, due.1) in
+    let put : n163_turned_on c.vram 14 ≡ set u 129 14 = put_is_set u 129 14 in
+    ( due.0
+    , omega only (due.1, size, ap length put ∙ length-set u 129 14)
+    , omega only (ap (λ (x : List ℕ). get_or x 129 0) put ∙ get_or-set_same u 129 14 0 inside)
+    )
+
+-- ============================================================================
+-- What is told
+-- ============================================================================
+
+-- Cycles before the next channel's turn.
+pub n163_silence : (c : Cart) (n : ℕ) (out out' : List HeldSound) → n ≤ n163_room c → n ≤ n163_wait c
+    → expand out' ≡ expand out ++ replicate n (cart_sound c)
+    → expand out' ≡ expand out ++ sounds_each n c
+n163_silence c n out out' within early now =
+    now
+    ∙ ap (λ (r : List Sound). expand out ++ r)
+        (sym (sounds_same n c (cart_sound c) (λ i before.
+            n163_waits c n i (omega only (before)) within early before)))
+
+-- Behind them the turns begin.
+pub n163_begins : (c c' : Cart) (cycles : ℕ) (out out' : List HeldSound)
+    → cycles ≤ n163_room c → n163_wait c < cycles
+    → c' ≡ cart_sounded (n163_wait c) c
+    → expand out' ≡ expand out ++ sounds_each (n163_wait c) c
+    → Telling c' c (cycles - n163_wait c) cycles out' out × (0 < cycles - n163_wait c → N163Due c')
+n163_begins c c' cycles out out' within late next told =
+    ( telling_on (n163_wait c) cycles cycles c c' c out out' out (omega only (late)) next told (refl, refl)
+    , λ _. subst N163Due (sym next) (n163_due c cycles within late)
+    )
+
+-- The next channel's turn, and the cycles up to the one behind it if there are so many.
+pub n163_round : (c c0 : Cart) (n left cycles : ℕ) (s : Sound) (out out' out0 : List HeldSound)
+    → 0 < left → n ≡ min left 15
+    → N163Due c
+    → s ≡ n163_put (n163_level (n163_turned_on c.vram (n - 1)))
+    → expand out' ≡ expand out ++ replicate n s
+    → Telling c c0 left cycles out out0
+    → Telling (record c { vram = n163_turned_on c.vram (n - 1) }) c0 (left - n) cycles out' out0
+        × (0 < left - n → N163Due (record c { vram = n163_turned_on c.vram (n - 1) }))
+n163_round c c0 n left cycles s out out' out0 more is due sound now so_far =
+    let some : 0 < n = omega only (more, is) in
+    let few : n ≤ 15 = omega only (is) in
+    let within : n ≤ left = omega only (is) in
+    let next : record c { vram = n163_turned_on c.vram (n - 1) } ≡ cart_sounded n c =
+        sym (n163_turns c n due some few).0 in
+    let told : expand out' ≡ expand out ++ sounds_each n c =
+        now
+        ∙ ap (λ (r : List Sound). expand out ++ r)
+            (sym (sounds_same n c s (λ i before. n163_holds c n i due few before ∙ sym sound))) in
+    ( telling_on n left cycles c (record c { vram = n163_turned_on c.vram (n - 1) }) c0 out out' out0 within next told
+        so_far
+    , λ rest.
+        let full : n - 1 ≡ 14 = omega only (is, rest) in
+        subst (λ (k : ℕ). N163Due (record c { vram = n163_turned_on c.vram k })) (sym full) (n163_due_again c due)
+    )
