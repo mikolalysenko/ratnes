@@ -1,0 +1,976 @@
+-- The program's accesses to a cartridge that are none of the picture chip's business.
+--
+-- `cart_write_apart` and `cart_read_apart` say which (`src/apart.rt`). Such an access and whatever the
+-- picture chip does on its own bus (`Move`) can change places: the cartridge is the same afterwards
+-- (`write_swaps`, `read_swaps`), the access still is one of these (`write_stays`, `read_stays`), and
+-- both sides find what they would have found (`write_shows`, `write_stores`, `read_finds`). So the
+-- picture chip can stay behind while the program does it.
+--
+-- The second half is for a processor that goes ahead of the picture chip as in `Sides.antt` and
+-- `Hush.antt`: what is `Kept` stays so (`written_kept`), and the interrupt line is still for as long as
+-- it was (`written_hush`).
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/MMC1
+-- - https://www.nesdev.org/wiki/MMC2
+-- - https://www.nesdev.org/wiki/MMC3
+-- - https://www.nesdev.org/wiki/MMC4
+-- - https://www.nesdev.org/wiki/Category:Discrete_logic_mappers
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌/◌
+from Rattle.cart.specs.Addressing use ciram_index, read_chr, write_chr
+from Rattle.cart.specs.ApartChips use
+    addr_past, clocks_past, clocks_unheard, level_is, mmc1_beside, mmc1_deaf, mmc1_ram_same, mmc1_read_same,
+    mmc1_same, mmc1_test_blind, mmc1_write_apart, mmc24_beside, mmc24_same, mmc24_test_blind,
+    mmc24_unlatched, mmc24_write_apart, mmc3_hushed, mmc3_pending, mmc3_same, mmc3_shuts, mmc3_swaps,
+    mmc3_write_apart, mmc3_write_unheard, same_level
+from Rattle.cart.specs.Boards use
+    action53_cpu_write_board, axrom_cpu_write_board, camerica_cpu_write_board, cnrom_cpu_write_board,
+    colordreams_cpu_write_board, cprom_cpu_write_board, gxrom_cpu_write_board, irem78_cpu_write_board,
+    mmc1_cpu_read_for, mmc1_cpu_write_board, mmc1_cpu_write_ram_for, mmc24_cpu_write_board,
+    mmc3_cpu_write_board, mmc3_cpu_write_ram, mmc3_ppu_addr, nina001_cpu_write_board
+from Rattle.cart.specs.Cart use
+    cart_arrangement, cart_cpu_read, cart_cpu_read_ack, cart_cpu_write, cart_irq, cart_is_snrom,
+    cart_out_write, cart_ppu_addr, cart_ppu_read_chr, cart_ppu_read_state, cart_ppu_read_val, cart_ppu_write_cart,
+    cart_ppu_write_chr, cart_ppu_write_ciram
+from Rattle.cart.specs.Hush use Hush
+from Rattle.cart.specs.Iterate use either, if_false, if_true
+from Rattle.cart.specs.ManyCounters use mmc3_clocks
+from Rattle.cart.specs.ManyParts use cart_beside, cart_beside_append
+from Rattle.cart.specs.Sides use
+    Kept, addr_unheard, cart_beside_none, chr_seen, in_patterns, kept_addr, kept_beside, kept_none,
+    kept_on, kept_read_state, kept_two_sided, kept_write_cart, mmc3_unheard, own_tables, pattern_seen,
+    read_leaves, seen_through, taken_then, two_sided, unheard, with_pattern, with_table, write_is
+from Rattle.cart.types use
+    Board, Cart, Mirroring, Rom, board-Arrangement as Arrangement, board-action53-Action53 as Action53,
+    board-axrom-Axrom as Axrom, board-camerica-Camerica as Camerica, board-cnrom-Cnrom as Cnrom,
+    board-colordreams-ColorDreams as ColorDreams, board-cprom-Cprom as Cprom, board-gxrom-Gxrom as Gxrom,
+    board-irem78-Irem78 as Irem78, board-mmc1-Mmc1 as Mmc1, board-mmc24-Mmc24 as Mmc24,
+    board-mmc3-Mmc3 as Mmc3, board-nina001-Nina001 as Nina001
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌≡◌, ◌||◌
+from native.List use get_or, set
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Which accesses
+-- ============================================================================
+
+-- On boards without an interrupt these are the writes after which the pattern banks and the mirroring
+-- are as before. RAM has no part in that, so the board is asked without any.
+abbrev pub cnrom_write_apart : Cnrom → (prg : List ℕ) → (addr byte : ℕ) → Bool
+cnrom_write_apart b prg addr byte = eqb (cnrom_cpu_write_board b prg [] addr byte).bank b.bank
+
+abbrev pub axrom_write_apart : Axrom → (prg : List ℕ) → (addr byte : ℕ) → Bool
+axrom_write_apart b prg addr byte =
+    same_level (axrom_cpu_write_board b prg [] addr byte).nametable_high b.nametable_high
+
+abbrev pub nina001_write_apart : Nina001 → (addr byte : ℕ) → Bool
+nina001_write_apart b addr byte =
+    let after = nina001_cpu_write_board b addr byte in
+    eqb after.chr_bank0 b.chr_bank0 && eqb after.chr_bank1 b.chr_bank1
+
+abbrev pub gxrom_write_apart : Gxrom → (prg : List ℕ) → (addr byte : ℕ) → Bool
+gxrom_write_apart b prg addr byte = eqb (gxrom_cpu_write_board b prg [] addr byte).chr_bank b.chr_bank
+
+abbrev pub colordreams_write_apart : ColorDreams → (prg : List ℕ) → (addr byte : ℕ) → Bool
+colordreams_write_apart b prg addr byte =
+    eqb (colordreams_cpu_write_board b prg [] addr byte).chr_bank b.chr_bank
+
+abbrev pub cprom_write_apart : Cprom → (prg : List ℕ) → (addr byte : ℕ) → Bool
+cprom_write_apart b prg addr byte = eqb (cprom_cpu_write_board b prg [] addr byte).chr_bank b.chr_bank
+
+abbrev pub camerica_write_apart : Camerica → (addr byte : ℕ) → Bool
+camerica_write_apart b addr byte =
+    let after = camerica_cpu_write_board b addr byte in
+    same_level after.single_screen b.single_screen && same_level after.nametable_high b.nametable_high
+
+abbrev pub action53_write_apart : Action53 → (addr byte : ℕ) → Bool
+action53_write_apart b addr byte =
+    let after = action53_cpu_write_board b addr byte in
+    eqb after.chr_bank b.chr_bank && eqb (bit_and after.mode 3) (bit_and b.mode 3)
+
+abbrev pub irem78_write_apart : Irem78 → (prg : List ℕ) → (addr byte : ℕ) → Bool
+irem78_write_apart b prg addr byte =
+    let after = irem78_cpu_write_board b prg [] addr byte in
+    eqb after.chr_bank b.chr_bank && same_level after.mirror_bit b.mirror_bit
+
+abbrev pub board_write_apart : Rom → Board → (addr byte : ℕ) → Bool
+board_write_apart rom board addr byte =
+    elim board [
+        Board.Nrom ↦ true
+        | Board.Uxrom _ ↦ true
+        | Board.Bnrom _ ↦ true
+        | Board.Unrom180 _ ↦ true
+        | Board.Mmc1 b ↦ mmc1_write_apart b addr byte
+        | Board.Cnrom b ↦ cnrom_write_apart b rom.prg addr byte
+        | Board.Mmc3 b ↦ mmc3_write_apart b addr byte
+        | Board.Axrom b ↦ axrom_write_apart b rom.prg addr byte
+        | Board.Nina001 b ↦ nina001_write_apart b addr byte
+        | Board.Gxrom b ↦ gxrom_write_apart b rom.prg addr byte
+        | Board.ColorDreams b ↦ colordreams_write_apart b rom.prg addr byte
+        | Board.Cprom b ↦ cprom_write_apart b rom.prg addr byte
+        | Board.Camerica b ↦ camerica_write_apart b addr byte
+        | Board.Mmc24 b ↦ mmc24_write_apart b addr byte
+        | Board.Action53 b ↦ action53_write_apart b addr byte
+        | Board.Irem78 b ↦ irem78_write_apart b rom.prg addr byte
+        | _ ↦ false
+    ]
+
+-- Whether the picture chip can't notice a write to the cartridge, now or later.
+abbrev pub cart_write_apart : Cart → (addr byte : ℕ) → Bool
+cart_write_apart c addr byte = board_write_apart c.rom c.board addr byte
+
+abbrev pub board_read_apart : Board → (addr : ℕ) → Bool
+board_read_apart board addr =
+    elim board [
+        Board.Mmc1 b ↦ mmc1_deaf b addr
+        | Board.Nrom ↦ true
+        | Board.Uxrom _ ↦ true
+        | Board.Cnrom _ ↦ true
+        | Board.Mmc3 _ ↦ true
+        | Board.Axrom _ ↦ true
+        | Board.Bnrom _ ↦ true
+        | Board.Nina001 _ ↦ true
+        | Board.Gxrom _ ↦ true
+        | Board.ColorDreams _ ↦ true
+        | Board.Cprom _ ↦ true
+        | Board.Camerica _ ↦ true
+        | Board.Mmc24 _ ↦ true
+        | Board.Action53 _ ↦ true
+        | Board.Irem78 _ ↦ true
+        | Board.Unrom180 _ ↦ true
+        | _ ↦ false
+    ]
+
+-- Whether a read finds the same before and after what the picture chip does, and leaves the same.
+abbrev pub cart_read_apart : Cart → (addr : ℕ) → Bool
+cart_read_apart c addr = board_read_apart c.board addr
+
+-- ============================================================================
+-- What the picture chip does
+-- ============================================================================
+
+-- An address on its bus, a read, a write, and the clocks that wait for it (`ManyParts.antt`).
+pub data Move : Type 0 where
+  OnAddr : ℕ → Move
+  OnRead : ℕ → Move
+  OnWrite : ℕ → ℕ → Move
+  OnClocks : ℕ → Move
+
+abbrev pub moved : Move → Cart → Cart
+moved (OnAddr a) c = cart_ppu_addr c a
+moved (OnRead a) c = cart_ppu_read_state c a
+moved (OnWrite a v) c = cart_ppu_write_cart c a v
+moved (OnClocks n) c = cart_beside n c
+
+pub kept_clocks : (n : ℕ) (c : Cart) → two_sided c.board ≡ true → Kept c (cart_beside n c)
+kept_clocks zero c t = subst (Kept c) (sym (cart_beside_none c)) (kept_none c)
+kept_clocks (suc n) c t =
+    let z : Cart = cart_beside n c in
+    let h : Kept c z = kept_clocks n c t in
+    let next : n + 1 ≡ suc n = omega in
+    let both : cart_beside 1 z ≡ cart_beside (suc n) c =
+        sym (cart_beside_append n 1 c) ∙ ap (λ (k : ℕ). cart_beside k c) next in
+    subst (Kept c) both (kept_on c z (cart_beside 1 z) h (kept_beside z (kept_two_sided c z h t)))
+
+-- None of it changes what the program finds.
+pub kept_moved : (m : Move) (c : Cart) → two_sided c.board ≡ true → Kept c (moved m c)
+kept_moved (OnAddr a) c t = kept_addr c a t
+kept_moved (OnRead a) c t = kept_read_state c a t
+kept_moved (OnWrite a v) c t = kept_write_cart c a v t
+kept_moved (OnClocks n) c t = kept_clocks n c t
+
+pub apart_two_sided : (c : Cart) (addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → two_sided c.board ≡ true
+apart_two_sided c addr byte t =
+    elim c.board as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true → two_sided k ≡ true) [
+        Board.Nrom ↦ λ s. cc only (s)
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+pub read_two_sided : (c : Cart) (addr : ℕ) → cart_read_apart c addr ≡ true → two_sided c.board ≡ true
+read_two_sided c addr t =
+    elim c.board as (λ (k : Board). board_read_apart k addr ≡ true → two_sided k ≡ true) [
+        Board.Nrom ↦ λ s. cc only (s)
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+-- These boards take no note of what goes to the pads.
+pub out_leaves : (c : Cart) (byte : ℕ) → two_sided c.board ≡ true → cart_out_write c byte ≡ c
+out_leaves c byte t =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → cart_out_write (record c { board = k }) byte ≡ record c { board = k }) [
+        Board.Nrom ↦ λ s. cc only (s)
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+-- ============================================================================
+-- The access is still one of these
+-- ============================================================================
+
+write_blind : (rom : Rom) (addr byte : ℕ) (b : Board)
+    → board_write_apart rom (unheard b) addr byte ≡ board_write_apart rom b addr byte
+write_blind rom addr byte b =
+    elim b as (λ (k : Board). board_write_apart rom (unheard k) addr byte ≡ board_write_apart rom k addr byte) [
+        Board.Mmc1 m ↦ mmc1_test_blind m addr byte
+        | Board.Mmc24 m ↦ mmc24_test_blind m addr byte
+        | _ ↦ refl
+    ]
+
+read_blind : (addr : ℕ) (b : Board) → board_read_apart (unheard b) addr ≡ board_read_apart b addr
+read_blind addr b =
+    elim b as (λ (k : Board). board_read_apart (unheard k) addr ≡ board_read_apart k addr) [
+        Board.Mmc1 _ ↦ refl
+        | _ ↦ refl
+    ]
+
+pub kept_write_apart : (c k : Cart) (addr byte : ℕ) → Kept c k
+    → cart_write_apart c addr byte ≡ true → cart_write_apart k addr byte ≡ true
+kept_write_apart c k addr byte h t =
+    ap (λ (r : Rom). board_write_apart r k.board addr byte) h.1
+    ∙ seen_through (λ (b : Board). board_write_apart c.rom b addr byte) (write_blind c.rom addr byte)
+        k.board c.board h.0
+    ∙ t
+
+pub kept_read_apart : (c k : Cart) (addr : ℕ) → Kept c k
+    → cart_read_apart c addr ≡ true → cart_read_apart k addr ≡ true
+kept_read_apart c k addr h t =
+    seen_through (λ (b : Board). board_read_apart b addr) (read_blind addr) k.board c.board h.0 ∙ t
+
+pub write_stays : (m : Move) (c : Cart) (addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → cart_write_apart (moved m c) addr byte ≡ true
+write_stays m c addr byte t =
+    kept_write_apart c (moved m c) addr byte (kept_moved m c (apart_two_sided c addr byte t)) t
+
+pub read_stays : (m : Move) (c : Cart) (addr : ℕ) → cart_read_apart c addr ≡ true
+    → cart_read_apart (moved m c) addr ≡ true
+read_stays m c addr t =
+    kept_read_apart c (moved m c) addr (kept_moved m c (read_two_sided c addr t)) t
+
+-- ============================================================================
+-- What the picture chip finds
+-- ============================================================================
+
+-- Two boards on which it finds and stores the same in the same places.
+abbrev pub Look : Board → Board → Type 0
+Look b d =
+    ((chr ram vram : List ℕ) (a : ℕ) → cart_ppu_read_chr d chr ram vram a ≡ cart_ppu_read_chr b chr ram vram a)
+    × ((chr ram vram : List ℕ) (a v : ℕ)
+        → cart_ppu_write_chr d chr ram vram a v ≡ cart_ppu_write_chr b chr ram vram a v)
+    × ((c : Cart) → cart_arrangement (record c { board = d }) ≡ cart_arrangement (record c { board = b }))
+
+looks_same : (b d : Board) → d ≡ b → Look b d
+looks_same b d h =
+    ( λ chr ram vram a. ap (λ (k : Board). cart_ppu_read_chr k chr ram vram a) h
+    , λ chr ram vram a v. ap (λ (k : Board). cart_ppu_write_chr k chr ram vram a v) h
+    , λ c. ap (λ (k : Board). cart_arrangement (record c { board = k })) h
+    )
+
+-- The program's RAM isn't asked where a bus conflict counts.
+cnrom_alone : (b : Cnrom) (prg ram : List ℕ) (addr byte : ℕ)
+    → cnrom_cpu_write_board b prg ram addr byte ≡ cnrom_cpu_write_board b prg [] addr byte
+cnrom_alone b prg ram addr byte =
+    elim (either (leb 32768 addr)) [ inl h ↦ rw (h) refl | inr h ↦ rw (h) refl ]
+
+axrom_alone : (b : Axrom) (prg ram : List ℕ) (addr byte : ℕ)
+    → axrom_cpu_write_board b prg ram addr byte ≡ axrom_cpu_write_board b prg [] addr byte
+axrom_alone b prg ram addr byte =
+    elim (either (leb 32768 addr)) [ inl h ↦ rw (h) refl | inr h ↦ rw (h) refl ]
+
+gxrom_alone : (b : Gxrom) (prg ram : List ℕ) (addr byte : ℕ)
+    → gxrom_cpu_write_board b prg ram addr byte ≡ gxrom_cpu_write_board b prg [] addr byte
+gxrom_alone b prg ram addr byte =
+    elim (either (leb 32768 addr)) [ inl h ↦ rw (h) refl | inr h ↦ rw (h) refl ]
+
+colordreams_alone : (b : ColorDreams) (prg ram : List ℕ) (addr byte : ℕ)
+    → colordreams_cpu_write_board b prg ram addr byte ≡ colordreams_cpu_write_board b prg [] addr byte
+colordreams_alone b prg ram addr byte =
+    elim (either (leb 32768 addr)) [ inl h ↦ rw (h) refl | inr h ↦ rw (h) refl ]
+
+cprom_alone : (b : Cprom) (prg ram : List ℕ) (addr byte : ℕ)
+    → cprom_cpu_write_board b prg ram addr byte ≡ cprom_cpu_write_board b prg [] addr byte
+cprom_alone b prg ram addr byte =
+    elim (either (leb 32768 addr)) [ inl h ↦ rw (h) refl | inr h ↦ rw (h) refl ]
+
+irem78_alone : (b : Irem78) (prg ram : List ℕ) (addr byte : ℕ)
+    → irem78_cpu_write_board b prg ram addr byte ≡ irem78_cpu_write_board b prg [] addr byte
+irem78_alone b prg ram addr byte =
+    elim (either (leb 32768 addr)) [ inl h ↦ rw (h) refl | inr h ↦ rw (h) refl ]
+
+irem78_wired : (b : Irem78) (prg ram : List ℕ) (addr byte : ℕ)
+    → (irem78_cpu_write_board b prg ram addr byte).hv_mirroring ≡ b.hv_mirroring
+irem78_wired b prg ram addr byte =
+    elim (either (leb 32768 addr)) [ inl h ↦ rw (h) refl | inr h ↦ rw (h) refl ]
+
+-- The arrangement from two bits of a register, as the MMC1 and Action 53 have it.
+abbrev two_bits : (bits : ℕ) → Arrangement
+two_bits bits =
+    cond (eqb bits 0) Arrangement.SingleLower
+        (cond (eqb bits 1) Arrangement.SingleUpper
+            (cond (eqb bits 2) Arrangement.Vertical
+                Arrangement.Horizontal))
+
+-- The arrangement of a board that sets it itself.
+abbrev arranged : Cart → Arrangement → Arrangement
+arranged c own = elim c.rom.header.mirroring as (λ _. Arrangement) [
+    Mirroring.FourScreen ↦ Arrangement.FourScreen
+    | Mirroring.Horizontal ↦ own
+    | Mirroring.Vertical ↦ own
+]
+
+mmc1_looks : (b : Mmc1) (addr byte : ℕ) → mmc1_write_apart b addr byte ≡ true
+    → Look (Board.Mmc1 b) (Board.Mmc1 (mmc1_cpu_write_board b addr byte))
+mmc1_looks b addr byte t =
+    let same = mmc1_same b addr byte t in
+    ( λ chr ram vram a i. cond (eqb (same.0 i) 0)
+        (read_chr chr ram 8192 (bit_and (same.2 i) 30 / 2) a)
+        (read_chr chr ram 4096 (bit_and (cond (ltb a 4096) (same.2 i) (same.3 i)) 31) a)
+    , λ chr ram vram a v i. cond (eqb (same.0 i) 0)
+        (write_chr chr ram 8192 (bit_and (same.2 i) 30 / 2) a v)
+        (write_chr chr ram 4096 (bit_and (cond (ltb a 4096) (same.2 i) (same.3 i)) 31) a v)
+    , λ c i. arranged c (two_bits (same.1 i))
+    )
+
+mmc3_looks : (b : Mmc3) (addr byte : ℕ) → mmc3_write_apart b addr byte ≡ true
+    → Look (Board.Mmc3 b) (Board.Mmc3 (mmc3_cpu_write_board b addr byte))
+mmc3_looks b addr byte t =
+    let same = mmc3_same b addr byte t in
+    ( λ chr ram vram a. ap (λ (bank : ℕ). read_chr chr ram 1024 bank a) (same.0 a)
+    , λ chr ram vram a v. ap (λ (bank : ℕ). write_chr chr ram 1024 bank a v) (same.0 a)
+    , λ c. ap (λ (level : Bool). cart_arrangement (record c {
+            board = Board.Mmc3 (record b { mirror_horizontal = level });
+        })) same.1
+    )
+
+mmc24_looks : (b : Mmc24) (addr byte : ℕ) → mmc24_write_apart b addr byte ≡ true
+    → Look (Board.Mmc24 b) (Board.Mmc24 (mmc24_cpu_write_board b addr byte))
+mmc24_looks b addr byte t =
+    let after : Mmc24 = mmc24_cpu_write_board b addr byte in
+    let same = mmc24_same b addr byte t in
+    let near : Mmc24 = record b {
+        chr0_fd = after.chr0_fd;
+        chr0_fe = after.chr0_fe;
+        chr1_fd = after.chr1_fd;
+        chr1_fe = after.chr1_fe;
+        mirror_horizontal = after.mirror_horizontal;
+        latch0_fe = after.latch0_fe;
+        latch1_fe = after.latch1_fe;
+    } in
+    looks_same (Board.Mmc24 b) (Board.Mmc24 near) (λ i. Board.Mmc24 (record b {
+        chr0_fd = same.0 i;
+        chr0_fe = same.1 i;
+        chr1_fd = same.2 i;
+        chr1_fe = same.3 i;
+        mirror_horizontal = same.4 i;
+        latch0_fe = same.5 i;
+        latch1_fe = same.6 i;
+    }))
+
+cnrom_looks : (b : Cnrom) (prg ram : List ℕ) (addr byte : ℕ) → cnrom_write_apart b prg addr byte ≡ true
+    → Look (Board.Cnrom b) (Board.Cnrom (cnrom_cpu_write_board b prg ram addr byte))
+cnrom_looks b prg ram addr byte t =
+    let same : (cnrom_cpu_write_board b prg [] addr byte).bank ≡ b.bank = grind only (t) in
+    let bank = ap (λ (d : Cnrom). d.bank) (cnrom_alone b prg ram addr byte) ∙ same in
+    looks_same (Board.Cnrom b)
+        (Board.Cnrom (record b { bank = (cnrom_cpu_write_board b prg ram addr byte).bank }))
+        (λ i. Board.Cnrom (record b { bank = bank i }))
+
+axrom_looks : (b : Axrom) (prg ram : List ℕ) (addr byte : ℕ) → axrom_write_apart b prg addr byte ≡ true
+    → Look (Board.Axrom b) (Board.Axrom (axrom_cpu_write_board b prg ram addr byte))
+axrom_looks b prg ram addr byte t =
+    let same = ap (λ (d : Axrom). d.nametable_high) (axrom_alone b prg ram addr byte)
+        ∙ level_is (axrom_cpu_write_board b prg [] addr byte).nametable_high b.nametable_high t in
+    looks_same (Board.Axrom b)
+        (Board.Axrom (record b { nametable_high = (axrom_cpu_write_board b prg ram addr byte).nametable_high }))
+        (λ i. Board.Axrom (record b { nametable_high = same i }))
+
+both_same : (x x1 y y1 : ℕ) → (eqb x x1 && eqb y y1) ≡ true → (x ≡ x1) × (y ≡ y1)
+both_same x x1 y y1 h = (grind only (h), grind only (h))
+
+number_and_level : (x x1 : ℕ) (a b : Bool) → (eqb x x1 && same_level a b) ≡ true → (x ≡ x1) × (a ≡ b)
+number_and_level x x1 a b h =
+    let level : same_level a b ≡ true = grind only (h) in
+    (grind only (h), level_is a b level)
+
+both_levels : (a a1 b b1 : Bool) → (same_level a a1 && same_level b b1) ≡ true → (a ≡ a1) × (b ≡ b1)
+both_levels a a1 b b1 h =
+    let one : same_level a a1 ≡ true = grind only (h) in
+    let two : same_level b b1 ≡ true = grind only (h) in
+    (level_is a a1 one, level_is b b1 two)
+
+nina001_looks : (b : Nina001) (addr byte : ℕ) → nina001_write_apart b addr byte ≡ true
+    → Look (Board.Nina001 b) (Board.Nina001 (nina001_cpu_write_board b addr byte))
+nina001_looks b addr byte t =
+    let after : Nina001 = nina001_cpu_write_board b addr byte in
+    let same = both_same after.chr_bank0 b.chr_bank0 after.chr_bank1 b.chr_bank1 t in
+    looks_same (Board.Nina001 b)
+        (Board.Nina001 (record b { chr_bank0 = after.chr_bank0; chr_bank1 = after.chr_bank1 }))
+        (λ i. Board.Nina001 (record b { chr_bank0 = same.0 i; chr_bank1 = same.1 i }))
+
+gxrom_looks : (b : Gxrom) (prg ram : List ℕ) (addr byte : ℕ) → gxrom_write_apart b prg addr byte ≡ true
+    → Look (Board.Gxrom b) (Board.Gxrom (gxrom_cpu_write_board b prg ram addr byte))
+gxrom_looks b prg ram addr byte t =
+    let same : (gxrom_cpu_write_board b prg [] addr byte).chr_bank ≡ b.chr_bank = grind only (t) in
+    let bank = ap (λ (d : Gxrom). d.chr_bank) (gxrom_alone b prg ram addr byte) ∙ same in
+    looks_same (Board.Gxrom b)
+        (Board.Gxrom (record b { chr_bank = (gxrom_cpu_write_board b prg ram addr byte).chr_bank }))
+        (λ i. Board.Gxrom (record b { chr_bank = bank i }))
+
+colordreams_looks : (b : ColorDreams) (prg ram : List ℕ) (addr byte : ℕ)
+    → colordreams_write_apart b prg addr byte ≡ true
+    → Look (Board.ColorDreams b) (Board.ColorDreams (colordreams_cpu_write_board b prg ram addr byte))
+colordreams_looks b prg ram addr byte t =
+    let same : (colordreams_cpu_write_board b prg [] addr byte).chr_bank ≡ b.chr_bank = grind only (t) in
+    let bank = ap (λ (d : ColorDreams). d.chr_bank) (colordreams_alone b prg ram addr byte) ∙ same in
+    looks_same (Board.ColorDreams b)
+        (Board.ColorDreams (record b { chr_bank = (colordreams_cpu_write_board b prg ram addr byte).chr_bank }))
+        (λ i. Board.ColorDreams (record b { chr_bank = bank i }))
+
+cprom_looks : (b : Cprom) (prg ram : List ℕ) (addr byte : ℕ) → cprom_write_apart b prg addr byte ≡ true
+    → Look (Board.Cprom b) (Board.Cprom (cprom_cpu_write_board b prg ram addr byte))
+cprom_looks b prg ram addr byte t =
+    let same : (cprom_cpu_write_board b prg [] addr byte).chr_bank ≡ b.chr_bank = grind only (t) in
+    let bank = ap (λ (d : Cprom). d.chr_bank) (cprom_alone b prg ram addr byte) ∙ same in
+    looks_same (Board.Cprom b)
+        (Board.Cprom (record b { chr_bank = (cprom_cpu_write_board b prg ram addr byte).chr_bank }))
+        (λ i. Board.Cprom (record b { chr_bank = bank i }))
+
+camerica_looks : (b : Camerica) (addr byte : ℕ) → camerica_write_apart b addr byte ≡ true
+    → Look (Board.Camerica b) (Board.Camerica (camerica_cpu_write_board b addr byte))
+camerica_looks b addr byte t =
+    let after : Camerica = camerica_cpu_write_board b addr byte in
+    let same = both_levels after.single_screen b.single_screen after.nametable_high b.nametable_high t in
+    looks_same (Board.Camerica b)
+        (Board.Camerica (record b {
+            single_screen = after.single_screen;
+            nametable_high = after.nametable_high;
+        }))
+        (λ i. Board.Camerica (record b { single_screen = same.0 i; nametable_high = same.1 i }))
+
+action53_looks : (b : Action53) (addr byte : ℕ) → action53_write_apart b addr byte ≡ true
+    → Look (Board.Action53 b) (Board.Action53 (action53_cpu_write_board b addr byte))
+action53_looks b addr byte t =
+    let after : Action53 = action53_cpu_write_board b addr byte in
+    let same = both_same after.chr_bank b.chr_bank (bit_and after.mode 3) (bit_and b.mode 3) t in
+    ( λ chr ram vram a. ap (λ (bank : ℕ). read_chr chr ram 8192 bank a) same.0
+    , λ chr ram vram a v. ap (λ (bank : ℕ). write_chr chr ram 8192 bank a v) same.0
+    , λ c i. arranged c (two_bits (same.1 i))
+    )
+
+irem78_looks : (b : Irem78) (prg ram : List ℕ) (addr byte : ℕ) → irem78_write_apart b prg addr byte ≡ true
+    → Look (Board.Irem78 b) (Board.Irem78 (irem78_cpu_write_board b prg ram addr byte))
+irem78_looks b prg ram addr byte t =
+    let bare : Irem78 = irem78_cpu_write_board b prg [] addr byte in
+    let after : Irem78 = irem78_cpu_write_board b prg ram addr byte in
+    let alone = irem78_alone b prg ram addr byte in
+    let same = number_and_level bare.chr_bank b.chr_bank bare.mirror_bit b.mirror_bit t in
+    let bank = ap (λ (d : Irem78). d.chr_bank) alone ∙ same.0 in
+    let level = ap (λ (d : Irem78). d.mirror_bit) alone ∙ same.1 in
+    let wired = irem78_wired b prg ram addr byte in
+    looks_same (Board.Irem78 b)
+        (Board.Irem78 (record b {
+            chr_bank = after.chr_bank;
+            mirror_bit = after.mirror_bit;
+            hv_mirroring = after.hv_mirroring;
+        }))
+        (λ i. Board.Irem78 (record b { chr_bank = bank i; mirror_bit = level i; hv_mirroring = wired i }))
+
+-- After such a write the picture chip finds its memory where it was.
+pub write_looks : (c : Cart) (addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → Look c.board (cart_cpu_write c addr byte).board
+write_looks c addr byte t =
+    elim c.board as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true
+        → Look k (cart_cpu_write (record c { board = k }) addr byte).board) [
+        Board.Nrom ↦ λ _. looks_same Board.Nrom Board.Nrom refl
+        | Board.Uxrom _ ↦ λ _. (λ _ _ _ _. refl, λ _ _ _ _ _. refl, λ _. refl)
+        | Board.Bnrom _ ↦ λ _. (λ _ _ _ _. refl, λ _ _ _ _ _. refl, λ _. refl)
+        | Board.Unrom180 _ ↦ λ _. (λ _ _ _ _. refl, λ _ _ _ _ _. refl, λ _. refl)
+        | Board.Mmc1 b ↦ λ h. mmc1_looks b addr byte h
+        | Board.Cnrom b ↦ λ h. cnrom_looks b c.rom.prg c.prg_ram addr byte h
+        | Board.Mmc3 b ↦ λ h. mmc3_looks b addr byte h
+        | Board.Axrom b ↦ λ h. axrom_looks b c.rom.prg c.prg_ram addr byte h
+        | Board.Nina001 b ↦ λ h. nina001_looks b addr byte h
+        | Board.Gxrom b ↦ λ h. gxrom_looks b c.rom.prg c.prg_ram addr byte h
+        | Board.ColorDreams b ↦ λ h. colordreams_looks b c.rom.prg c.prg_ram addr byte h
+        | Board.Cprom b ↦ λ h. cprom_looks b c.rom.prg c.prg_ram addr byte h
+        | Board.Camerica b ↦ λ h. camerica_looks b addr byte h
+        | Board.Mmc24 b ↦ λ h. mmc24_looks b addr byte h
+        | Board.Action53 b ↦ λ h. action53_looks b addr byte h
+        | Board.Irem78 b ↦ λ h. irem78_looks b c.rom.prg c.prg_ram addr byte h
+        | _ ↦ λ bad. absurd (cc only (bad))
+    ] t
+
+-- A write changes nothing but the board and the program's RAM.
+pub write_leaves : (c : Cart) (addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → cart_cpu_write c addr byte
+        ≡ record c {
+            board = (cart_cpu_write c addr byte).board;
+            prg_ram = (cart_cpu_write c addr byte).prg_ram;
+        }
+write_leaves c addr byte t =
+    elim c.board as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true
+        → cart_cpu_write (record c { board = k }) addr byte
+            ≡ record c {
+                board = (cart_cpu_write (record c { board = k }) addr byte).board;
+                prg_ram = (cart_cpu_write (record c { board = k }) addr byte).prg_ram;
+            }) [
+        Board.Nrom ↦ λ s. cc only (s)
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+abbrev found : (a : ℕ) → (ciram : List ℕ) → Cart → ℕ
+found a ciram c =
+    let masked : ℕ = bit_and a 16383 in
+    cond (in_patterns a)
+        (cart_ppu_read_chr c.board c.rom.chr c.chr_ram c.vram masked)
+        (cond (own_tables c)
+            (get_or c.vram (bit_and masked 4095) 0)
+            (get_or ciram (ciram_index (cart_arrangement c) masked) 0))
+
+found_is : (c : Cart) (a : ℕ) (ciram : List ℕ) → two_sided c.board ≡ true
+    → cart_ppu_read_val c a ciram ≡ found a ciram c
+found_is c a ciram t =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → cart_ppu_read_val (record c { board = k }) a ciram ≡ found a ciram (record c { board = k })) [
+        Board.Nrom ↦ λ s. cc only (s)
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+abbrev stored : (a v : ℕ) → (ciram : List ℕ) → Cart → List ℕ
+stored a v ciram c =
+    let masked : ℕ = bit_and a 16383 in
+    cond (in_patterns a)
+        ciram
+        (cond (own_tables c)
+            ciram
+            (set ciram (ciram_index (cart_arrangement c) masked) v))
+
+stored_is : (c : Cart) (a v : ℕ) (ciram : List ℕ) → two_sided c.board ≡ true
+    → cart_ppu_write_ciram c a v ciram ≡ stored a v ciram c
+stored_is c a v ciram t =
+    elim c.board as (λ (k : Board). two_sided k ≡ true
+        → cart_ppu_write_ciram (record c { board = k }) a v ciram ≡ stored a v ciram (record c { board = k })) [
+        Board.Nrom ↦ λ s. cc only (s)
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+pub write_two_sided : (c : Cart) (addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → two_sided (cart_cpu_write c addr byte).board ≡ true
+write_two_sided c addr byte t =
+    elim c.board as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true
+        → two_sided (cart_cpu_write (record c { board = k }) addr byte).board ≡ true) [
+        Board.Nrom ↦ λ s. cc only (s)
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+pub write_shows : (c : Cart) (addr byte a : ℕ) (ciram : List ℕ) → cart_write_apart c addr byte ≡ true
+    → cart_ppu_read_val (cart_cpu_write c addr byte) a ciram ≡ cart_ppu_read_val c a ciram
+write_shows c addr byte a ciram t =
+    let look = write_looks c addr byte t in
+    let masked : ℕ = bit_and a 16383 in
+    found_is (cart_cpu_write c addr byte) a ciram (write_two_sided c addr byte t)
+    ∙ ap (found a ciram) (write_leaves c addr byte t)
+    ∙ (λ i. cond (in_patterns a)
+        (look.0 c.rom.chr c.chr_ram c.vram masked i)
+        (cond (own_tables c)
+            (get_or c.vram (bit_and masked 4095) 0)
+            (get_or ciram (ciram_index (look.2 c i) masked) 0)))
+    ∙ sym (found_is c a ciram (apart_two_sided c addr byte t))
+
+pub write_stores : (c : Cart) (addr byte a v : ℕ) (ciram : List ℕ) → cart_write_apart c addr byte ≡ true
+    → cart_ppu_write_ciram (cart_cpu_write c addr byte) a v ciram ≡ cart_ppu_write_ciram c a v ciram
+write_stores c addr byte a v ciram t =
+    let look = write_looks c addr byte t in
+    let masked : ℕ = bit_and a 16383 in
+    stored_is (cart_cpu_write c addr byte) a v ciram (write_two_sided c addr byte t)
+    ∙ ap (stored a v ciram) (write_leaves c addr byte t)
+    ∙ (λ i. cond (in_patterns a)
+        ciram
+        (cond (own_tables c)
+            ciram
+            (set ciram (ciram_index (look.2 c i) masked) v)))
+    ∙ sym (stored_is c a v ciram (apart_two_sided c addr byte t))
+
+-- ============================================================================
+-- The write and what the picture chip does change places
+-- ============================================================================
+
+mmc3_ram_unheard : (b : Mmc3) (x : Mmc3) (ram : List ℕ) (addr byte : ℕ) → mmc3_unheard x ≡ mmc3_unheard b
+    → mmc3_cpu_write_ram b ram addr byte ≡ mmc3_cpu_write_ram x ram addr byte
+mmc3_ram_unheard b x ram addr byte h = sym (ap (λ (y : Mmc3). mmc3_cpu_write_ram y ram addr byte) h)
+
+swap_addr : (c : Cart) (a addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → cart_ppu_addr (cart_cpu_write c addr byte) a ≡ cart_cpu_write (cart_ppu_addr c a) addr byte
+swap_addr c a addr byte t =
+    elim c.board as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true
+        → cart_ppu_addr (cart_cpu_write (record c { board = k }) addr byte) a
+            ≡ cart_cpu_write (cart_ppu_addr (record c { board = k }) a) addr byte) [
+        Board.Mmc1 b ↦ λ h.
+            let x : Bool = not (eqb (bit_and a 4096) 0) in
+            let large : Bool = ltb 8192 (length c.rom.chr) || ltb 8192 (length c.chr_ram) in
+            let ram = mmc1_ram_same b x c.prg_ram large (cart_is_snrom c) (eqb c.rom.header.mapper 155) addr byte
+                (mmc1_same b addr byte h).4 in
+            λ i. record c { board = Board.Mmc1 (sym (mmc1_beside b x addr byte) i); prg_ram = sym ram i }
+        | Board.Mmc3 b ↦ λ h.
+            let go : Mmc3 → Mmc3 = λ x. mmc3_ppu_addr x a in
+            let board = mmc3_swaps go (λ s past x. addr_past s past a x) b addr byte (addr_unheard b a) h in
+            let ram = mmc3_ram_unheard b (go b) c.prg_ram addr byte (addr_unheard b a) in
+            λ i. record c { board = Board.Mmc3 (board i); prg_ram = ram i }
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+swap_read : (c : Cart) (a addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → cart_ppu_read_state (cart_cpu_write c addr byte) a ≡ cart_cpu_write (cart_ppu_read_state c a) addr byte
+swap_read c a addr byte t =
+    let plain : cart_ppu_addr (cart_cpu_write c addr byte) a ≡ cart_cpu_write (cart_ppu_addr c a) addr byte =
+        swap_addr c a addr byte t in
+    elim c.board as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true
+        → cart_ppu_addr (cart_cpu_write (record c { board = k }) addr byte) a
+            ≡ cart_cpu_write (cart_ppu_addr (record c { board = k }) a) addr byte
+        → cart_ppu_read_state (cart_cpu_write (record c { board = k }) addr byte) a
+            ≡ cart_cpu_write (cart_ppu_read_state (record c { board = k }) a) addr byte) [
+        Board.Mmc1 _ ↦ λ _ g. g
+        | Board.Mmc3 _ ↦ λ _ g. g
+        | Board.Mmc24 b ↦ λ _ _.
+            ap (λ (d : Mmc24). record (cart_cpu_write (record c { board = Board.Mmc24 b }) addr byte) {
+                board = Board.Mmc24 d;
+            }) (mmc24_beside b a addr byte)
+        | _ ↦ λ s _. cc only (s)
+    ] t plain
+
+swap_clocks : (n : ℕ) (c : Cart) (addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → cart_beside n (cart_cpu_write c addr byte) ≡ cart_cpu_write (cart_beside n c) addr byte
+swap_clocks n c addr byte t =
+    elim c.board as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true
+        → cart_beside n (cart_cpu_write (record c { board = k }) addr byte)
+            ≡ cart_cpu_write (cart_beside n (record c { board = k })) addr byte) [
+        Board.Mmc3 b ↦ λ h.
+            let go : Mmc3 → Mmc3 = mmc3_clocks n in
+            let still = clocks_unheard n b in
+            let board = mmc3_swaps go (λ s past x. clocks_past s past n x) b addr byte still h in
+            let ram = mmc3_ram_unheard b (go b) c.prg_ram addr byte still in
+            λ i. record c { board = Board.Mmc3 (board i); prg_ram = ram i }
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+-- A write doesn't look at pattern RAM, but for how much there is, nor at the cartridge's own
+-- nametables.
+write_over : (c : Cart) (ram tables : List ℕ) (addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → chr_seen (record c { chr_ram = ram }) ≡ chr_seen c
+    → cart_cpu_write (record c { chr_ram = ram; vram = tables }) addr byte
+        ≡ record (cart_cpu_write c addr byte) { chr_ram = ram; vram = tables }
+write_over c ram tables addr byte t size =
+    elim c.board as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true
+        → chr_seen (record c { board = k; chr_ram = ram }) ≡ chr_seen (record c { board = k })
+        → cart_cpu_write (record c { board = k; chr_ram = ram; vram = tables }) addr byte
+            ≡ record (cart_cpu_write (record c { board = k }) addr byte) { chr_ram = ram; vram = tables }) [
+        Board.Mmc1 b ↦ λ _ same i. record c {
+            board = Board.Mmc1 (mmc1_cpu_write_board b addr byte);
+            chr_ram = ram;
+            vram = tables;
+            prg_ram = mmc1_cpu_write_ram_for b c.prg_ram
+                (ltb 8192 (length c.rom.chr) || ltb 8192 (same i))
+                (eqb (length c.rom.chr) 0
+                    && leb (same i) 8192
+                    && leb (length c.rom.prg) 262144
+                    && leb (length c.prg_ram) 8192)
+                (eqb c.rom.header.mapper 155) addr byte;
+        }
+        | _ ↦ λ s _. cc only (s)
+    ] t size
+
+-- What a write of the picture chip's makes of a cartridge whose board has heard the address.
+abbrev patterned : (a v : ℕ) → Cart → Cart
+patterned a v c = with_pattern c.board c a v
+
+abbrev tabled : (a v : ℕ) → Cart → Cart
+tabled a v c = with_table c.board c a v
+
+abbrev put_down : (a v : ℕ) → Cart → Cart
+put_down a v c = cond (in_patterns a) (patterned a v c) (cond (own_tables c) (tabled a v c) c)
+
+swap_patterned : (c : Cart) (a v addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → patterned a v (cart_cpu_write c addr byte) ≡ cart_cpu_write (patterned a v c) addr byte
+swap_patterned c a v addr byte t =
+    let after : Cart = cart_cpu_write c addr byte in
+    let leaves = write_leaves c addr byte t in
+    let look = write_looks c addr byte t in
+    let ram : List ℕ = cart_ppu_write_chr c.board c.rom.chr c.chr_ram c.vram (bit_and a 16383) v in
+    ap (patterned a v) leaves
+    ∙ (λ i. record c {
+        board = after.board;
+        prg_ram = after.prg_ram;
+        chr_ram = look.1 c.rom.chr c.chr_ram c.vram (bit_and a 16383) v i;
+    })
+    ∙ sym (ap (λ (z : Cart). record z { chr_ram = ram; vram = c.vram }) leaves)
+    ∙ sym (write_over c ram c.vram addr byte t (pattern_seen c.board c a v))
+
+swap_tabled : (c : Cart) (a v addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → tabled a v (cart_cpu_write c addr byte) ≡ cart_cpu_write (tabled a v c) addr byte
+swap_tabled c a v addr byte t =
+    let leaves = write_leaves c addr byte t in
+    let tables : List ℕ = set c.vram (bit_and (bit_and a 16383) 4095) v in
+    ap (tabled a v) leaves
+    ∙ sym (ap (λ (z : Cart). record z { chr_ram = c.chr_ram; vram = tables }) leaves)
+    ∙ sym (write_over c c.chr_ram tables addr byte t refl)
+
+swap_put_down : (c : Cart) (a v addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → put_down a v (cart_cpu_write c addr byte) ≡ cart_cpu_write (put_down a v c) addr byte
+swap_put_down c a v addr byte t =
+    let w : Cart → Cart = λ z. cart_cpu_write z addr byte in
+    let tables : own_tables (w c) ≡ own_tables c = ap own_tables (write_leaves c addr byte t) in
+    (λ i. cond (in_patterns a)
+        (swap_patterned c a v addr byte t i)
+        (cond (tables i) (swap_tabled c a v addr byte t i) (w c)))
+    ∙ taken_then (in_patterns a) (own_tables c) w (patterned a v c) (tabled a v c) c
+
+swap_write : (c : Cart) (a v addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → cart_ppu_write_cart (cart_cpu_write c addr byte) a v ≡ cart_cpu_write (cart_ppu_write_cart c a v) addr byte
+swap_write c a v addr byte t =
+    let two : two_sided c.board ≡ true = apart_two_sided c addr byte t in
+    let masked : ℕ = bit_and a 16383 in
+    let told : Cart = cart_ppu_addr c masked in
+    let still : cart_write_apart told addr byte ≡ true =
+        kept_write_apart c told addr byte (kept_addr c masked two) t in
+    write_is (cart_cpu_write c addr byte) a v (write_two_sided c addr byte t)
+    ∙ ap (put_down a v) (swap_addr c masked addr byte t)
+    ∙ swap_put_down told a v addr byte still
+    ∙ ap (λ (z : Cart). cart_cpu_write z addr byte) (sym (write_is c a v two))
+
+-- Whatever the picture chip does, it comes to the same before and after the write.
+pub write_swaps : (m : Move) (c : Cart) (addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → moved m (cart_cpu_write c addr byte) ≡ cart_cpu_write (moved m c) addr byte
+write_swaps (OnAddr a) c addr byte t = swap_addr c a addr byte t
+write_swaps (OnRead a) c addr byte t = swap_read c a addr byte t
+write_swaps (OnWrite a v) c addr byte t = swap_write c a v addr byte t
+write_swaps (OnClocks n) c addr byte t = swap_clocks n c addr byte t
+
+-- ============================================================================
+-- Reads
+-- ============================================================================
+
+-- On these boards a read by itself does nothing.
+pub read_swaps : (m : Move) (c : Cart) (addr bus : ℕ) → cart_read_apart c addr ≡ true
+    → moved m (cart_cpu_read_ack c addr bus) ≡ cart_cpu_read_ack (moved m c) addr bus
+read_swaps m c addr bus t =
+    let two : two_sided c.board ≡ true = read_two_sided c addr t in
+    ap (moved m) (read_leaves c addr bus two)
+    ∙ sym (read_leaves (moved m c) addr bus (kept_two_sided c (moved m c) (kept_moved m c two) two))
+
+pub read_shows : (c : Cart) (addr bus a : ℕ) (ciram : List ℕ) → cart_read_apart c addr ≡ true
+    → cart_ppu_read_val (cart_cpu_read_ack c addr bus) a ciram ≡ cart_ppu_read_val c a ciram
+read_shows c addr bus a ciram t =
+    ap (λ (z : Cart). cart_ppu_read_val z a ciram) (read_leaves c addr bus (read_two_sided c addr t))
+
+pub read_stores : (c : Cart) (addr bus a v : ℕ) (ciram : List ℕ) → cart_read_apart c addr ≡ true
+    → cart_ppu_write_ciram (cart_cpu_read_ack c addr bus) a v ciram ≡ cart_ppu_write_ciram c a v ciram
+read_stores c addr bus a v ciram t =
+    ap (λ (z : Cart). cart_ppu_write_ciram z a v ciram) (read_leaves c addr bus (read_two_sided c addr t))
+
+-- ============================================================================
+-- What the program finds, while the picture chip is behind
+-- ============================================================================
+
+-- What goes by the program's side of a board (`t` says where) comes out the same on cartridges that
+-- differ only in what the picture chip has done to them.
+kept_through : {X : Type 0} (f : Cart → X) (t : Board → Bool) (c k : Cart)
+    → ((b : Board) → t (unheard b) ≡ t b)
+    → ((b : Board) → t b ≡ true → f (record c { board = unheard b }) ≡ f (record c { board = b }))
+    → ((b : Board) (ram tables : List ℕ) → t b ≡ true
+        → chr_seen (record c { board = b; chr_ram = ram }) ≡ chr_seen (record c { board = b })
+        → f (record c { board = b; chr_ram = ram; vram = tables }) ≡ f (record c { board = b }))
+    → Kept c k → t c.board ≡ true → f k ≡ f c
+kept_through {X = X} f t c k same blind over h here =
+    let there : t k.board ≡ true = seen_through t same k.board c.board h.0 ∙ here in
+    let size : chr_seen (record c { board = k.board; chr_ram = k.chr_ram })
+            ≡ chr_seen (record c { board = k.board }) =
+        h.3 ∙ sym (seen_through (λ (b : Board). chr_seen (record c { board = b }))
+            (λ b. elim b as (λ (x : Board).
+                chr_seen (record c { board = unheard x }) ≡ chr_seen (record c { board = x })) [
+                Board.Mmc1 _ ↦ refl
+                | _ ↦ refl
+            ]) k.board c.board h.0) in
+    let on : Board → X = λ (b : Board). cond (t b) (f (record c { board = b })) (f c) in
+    let on_blind : (b : Board) → on (unheard b) ≡ on b = λ b.
+        elim (either (t b)) [
+            inl holds ↦
+                if_true (f (record c { board = unheard b })) (f c) (same b ∙ holds)
+                ∙ blind b holds
+                ∙ sym (if_true (f (record c { board = b })) (f c) holds)
+            | inr fails ↦
+                if_false (f (record c { board = unheard b })) (f c) (same b ∙ fails)
+                ∙ sym (if_false (f (record c { board = b })) (f c) fails)
+        ] in
+    (λ i. f (record k { rom = h.1 i; prg_ram = h.2 i }))
+    ∙ over k.board k.chr_ram k.vram there size
+    ∙ sym (if_true (f (record c { board = k.board })) (f c) there)
+    ∙ seen_through on on_blind k.board c.board h.0
+    ∙ if_true (f c) (f c) here
+
+read_over : (c : Cart) (addr : ℕ) (b : Board) (ram tables : List ℕ) → board_read_apart b addr ≡ true
+    → chr_seen (record c { board = b; chr_ram = ram }) ≡ chr_seen (record c { board = b })
+    → cart_cpu_read (record c { board = b; chr_ram = ram; vram = tables }) addr
+        ≡ cart_cpu_read (record c { board = b }) addr
+read_over c addr b ram tables t size =
+    elim b as (λ (k : Board). board_read_apart k addr ≡ true
+        → chr_seen (record c { board = k; chr_ram = ram }) ≡ chr_seen (record c { board = k })
+        → cart_cpu_read (record c { board = k; chr_ram = ram; vram = tables }) addr
+            ≡ cart_cpu_read (record c { board = k }) addr) [
+        Board.Mmc1 m ↦ λ _ same i.
+            mmc1_cpu_read_for m c.rom.prg c.prg_ram
+                (ltb 8192 (length c.rom.chr) || ltb 8192 (same i))
+                (eqb (length c.rom.chr) 0
+                    && leb (same i) 8192
+                    && leb (length c.rom.prg) 262144
+                    && leb (length c.prg_ram) 8192)
+                (eqb c.rom.header.mapper 155) addr
+        | _ ↦ λ s _. cc only (s)
+    ] t size
+
+read_unheard : (c : Cart) (addr : ℕ) (b : Board) → board_read_apart b addr ≡ true
+    → cart_cpu_read (record c { board = unheard b }) addr ≡ cart_cpu_read (record c { board = b }) addr
+read_unheard c addr b t =
+    elim b as (λ (k : Board). board_read_apart k addr ≡ true
+        → cart_cpu_read (record c { board = unheard k }) addr ≡ cart_cpu_read (record c { board = k }) addr) [
+        Board.Mmc1 m ↦ λ deaf.
+            mmc1_read_same m false c.rom.prg c.prg_ram (ltb 8192 (length c.rom.chr) || ltb 8192 (length c.chr_ram))
+                (cart_is_snrom c) (eqb c.rom.header.mapper 155) addr deaf
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+pub kept_read : (c k : Cart) (addr : ℕ) → Kept c k → cart_read_apart c addr ≡ true
+    → cart_cpu_read k addr ≡ cart_cpu_read c addr
+kept_read c k addr h t =
+    kept_through (λ (z : Cart). cart_cpu_read z addr) (λ (b : Board). board_read_apart b addr) c k
+        (read_blind addr) (read_unheard c addr) (read_over c addr) h t
+
+-- The program reads the same byte before and after what the picture chip does.
+pub read_finds : (m : Move) (c : Cart) (addr : ℕ) → cart_read_apart c addr ≡ true
+    → cart_cpu_read (moved m c) addr ≡ cart_cpu_read c addr
+read_finds m c addr t = kept_read c (moved m c) addr (kept_moved m c (read_two_sided c addr t)) t
+
+-- ============================================================================
+-- After the write, while the picture chip is behind
+-- ============================================================================
+
+board_after_unheard : (c : Cart) (addr byte : ℕ) (b : Board) → board_write_apart c.rom b addr byte ≡ true
+    → unheard (cart_cpu_write (record c { board = unheard b }) addr byte).board
+        ≡ unheard (cart_cpu_write (record c { board = b }) addr byte).board
+board_after_unheard c addr byte b t =
+    elim b as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true
+        → unheard (cart_cpu_write (record c { board = unheard k }) addr byte).board
+            ≡ unheard (cart_cpu_write (record c { board = k }) addr byte).board) [
+        Board.Mmc1 m ↦ λ _.
+            ap (λ (d : Mmc1). Board.Mmc1 (record d { ppu_a12 = false })) (mmc1_beside m false addr byte)
+        | Board.Mmc3 m ↦ λ h. ap Board.Mmc3 (mmc3_write_unheard m addr byte h)
+        | Board.Mmc24 m ↦ λ _.
+            ap (λ (d : Mmc24). Board.Mmc24 (record d { latch0_fe = false; latch1_fe = false }))
+                (mmc24_unlatched m addr byte)
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+ram_after_unheard : (c : Cart) (addr byte : ℕ) (b : Board) → board_write_apart c.rom b addr byte ≡ true
+    → (cart_cpu_write (record c { board = unheard b }) addr byte).prg_ram
+        ≡ (cart_cpu_write (record c { board = b }) addr byte).prg_ram
+ram_after_unheard c addr byte b t =
+    elim b as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true
+        → (cart_cpu_write (record c { board = unheard k }) addr byte).prg_ram
+            ≡ (cart_cpu_write (record c { board = k }) addr byte).prg_ram) [
+        Board.Mmc1 m ↦ λ h.
+            mmc1_ram_same m false c.prg_ram (ltb 8192 (length c.rom.chr) || ltb 8192 (length c.chr_ram))
+                (cart_is_snrom c) (eqb c.rom.header.mapper 155) addr byte (mmc1_same m addr byte h).4
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+pub write_seen : (c : Cart) (addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → chr_seen (cart_cpu_write c addr byte) ≡ chr_seen c
+write_seen c addr byte t =
+    elim c.board as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true
+        → chr_seen (cart_cpu_write (record c { board = k }) addr byte) ≡ chr_seen (record c { board = k })) [
+        Board.Mmc1 _ ↦ λ _. refl
+        | _ ↦ λ s. cc only (s)
+    ] t
+
+-- The write does the same to the program's side, whatever the picture chip has done before it.
+pub written_kept : (c k : Cart) (addr byte : ℕ) → Kept c k → cart_write_apart c addr byte ≡ true
+    → Kept (cart_cpu_write c addr byte) (cart_cpu_write k addr byte)
+written_kept c k addr byte h t =
+    let after : Cart → Cart = λ z. cart_cpu_write z addr byte in
+    let test : Board → Bool = λ b. board_write_apart c.rom b addr byte in
+    let there : cart_write_apart k addr byte ≡ true = kept_write_apart c k addr byte h t in
+    let over : (b : Board) (ram tables : List ℕ) → test b ≡ true
+            → chr_seen (record c { board = b; chr_ram = ram }) ≡ chr_seen (record c { board = b })
+            → after (record c { board = b; chr_ram = ram; vram = tables })
+                ≡ record (after (record c { board = b })) { chr_ram = ram; vram = tables } =
+        λ b ram tables s size. write_over (record c { board = b }) ram tables addr byte s size in
+    ( kept_through (λ (z : Cart). unheard (after z).board) test c k
+        (write_blind c.rom addr byte) (board_after_unheard c addr byte)
+        (λ b ram tables s size. ap (λ (z : Cart). unheard z.board) (over b ram tables s size)) h t
+    , ap (λ (z : Cart). z.rom) (write_leaves k addr byte there)
+        ∙ h.1
+        ∙ sym (ap (λ (z : Cart). z.rom) (write_leaves c addr byte t))
+    , kept_through (λ (z : Cart). (after z).prg_ram) test c k
+        (write_blind c.rom addr byte) (ram_after_unheard c addr byte)
+        (λ b ram tables s size. ap (λ (z : Cart). z.prg_ram) (over b ram tables s size)) h t
+    , write_seen k addr byte there ∙ h.3 ∙ sym (write_seen c addr byte t)
+    )
+
+still_low : (t : Bool) → false ≡ cond t false false
+still_low true = refl
+still_low false = refl
+
+-- Only a write to an MMC3's $E000 moves the interrupt line, and that pulls it back.
+pub written_irq : (c : Cart) (addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → cart_irq (cart_cpu_write c addr byte) ≡ cond (mmc3_shuts addr) false (cart_irq c)
+written_irq c addr byte t =
+    elim c.board as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true
+        → cart_irq (cart_cpu_write (record c { board = k }) addr byte)
+            ≡ cond (mmc3_shuts addr) false (cart_irq (record c { board = k }))) [
+        Board.Mmc3 b ↦ λ h. mmc3_pending b addr byte h
+        | Board.Nrom ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Uxrom _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Bnrom _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Unrom180 _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Mmc1 _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Cnrom _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Axrom _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Nina001 _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Gxrom _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.ColorDreams _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Cprom _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Camerica _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Mmc24 _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Action53 _ ↦ λ _. still_low (mmc3_shuts addr)
+        | Board.Irem78 _ ↦ λ _. still_low (mmc3_shuts addr)
+        | _ ↦ λ bad. absurd (cc only (bad))
+    ] t
+
+hush_here : (own beside : ℕ) (line : Bool) (c : Cart) (addr byte : ℕ) → cart_write_apart c addr byte ≡ true
+    → Hush own beside line c
+    → Hush own beside (cart_irq (cart_cpu_write c addr byte)) (cart_cpu_write c addr byte)
+hush_here own beside line c addr byte t h =
+    elim c.board as (λ (k : Board). board_write_apart c.rom k addr byte ≡ true
+        → Hush own beside line (record c { board = k })
+        → Hush own beside (cart_irq (cart_cpu_write (record c { board = k }) addr byte))
+            (cart_cpu_write (record c { board = k }) addr byte)) [
+        Board.Mmc3 b ↦ λ s g. mmc3_hushed beside b addr byte s (refl, g.1)
+        | _ ↦ λ s g m few. cc only (s)
+    ] t h
+
+-- The line that was still for so many cycles is still for as many after the write. `c` is the
+-- cartridge that the picture chip is behind on, and `k` the one that it will find.
+pub written_hush : (own beside : ℕ) (line : Bool) (c k : Cart) (addr byte : ℕ) → Kept c k
+    → cart_write_apart c addr byte ≡ true
+    → cart_irq c ≡ line → cart_irq k ≡ line
+    → Hush own beside line k
+    → Hush own beside (cart_irq (cart_cpu_write c addr byte)) (cart_cpu_write k addr byte)
+written_hush own beside line c k addr byte h t hc hk still =
+    let there : cart_write_apart k addr byte ≡ true = kept_write_apart c k addr byte h t in
+    let same : cart_irq (cart_cpu_write k addr byte) ≡ cart_irq (cart_cpu_write c addr byte) =
+        written_irq k addr byte there
+        ∙ ap (cond (mmc3_shuts addr) false) (hk ∙ sym hc)
+        ∙ sym (written_irq c addr byte t) in
+    subst (λ (l : Bool). Hush own beside l (cart_cpu_write k addr byte)) same
+        (hush_here own beside line k addr byte there still)
