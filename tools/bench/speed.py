@@ -26,6 +26,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -48,6 +49,26 @@ def cpu_seconds(command):
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     spent = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
     return spent, done
+
+
+def pin():
+    """Keeps this process and its children on one of the fastest cores, on Linux: a chip may
+    have cores of two kinds."""
+    if not hasattr(os, "sched_setaffinity"):
+        return
+    times = {}
+    for cpu in os.sched_getaffinity(0):
+        os.sched_setaffinity(0, {cpu})
+        times[cpu] = min(counting() for _ in range(5))
+    fast = [cpu for cpu in times if times[cpu] < 1.15 * min(times.values())]
+    os.sched_setaffinity(0, {fast[os.getpid() % len(fast)]})
+
+
+def counting():
+    """Processor time of a short sum."""
+    before = time.thread_time()
+    sum(range(300000))
+    return time.thread_time() - before
 
 
 class Calibration:
@@ -86,6 +107,7 @@ def main():
     parser.add_argument("--filter", default="")
     parser.add_argument("--list", default="games.txt", help="boards.txt has one game for each mapper")
     parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--enough", type=float, default=0, help="stop repeating a game at this many times real time")
     parser.add_argument("--extra", default="", help="more arguments for `run`")
     parser.add_argument("--race", default="", help="run tools/racecheck this way")
     parser.add_argument("--seed", default="0", help="buttons to press with --race, 0 for none")
@@ -94,6 +116,7 @@ def main():
     folder = Path(os.environ.get("RATNES_GAMES", "/games")) / "nes-zips"
     rows = []
     with tempfile.TemporaryDirectory() as temp:
+        pin()
         calibration = Calibration(args.exe, folder, temp) if args.calibrate and args.race else None
         for name in games(args.filter, args.list):
             if not (folder / (name + ".zip")).exists():
@@ -107,6 +130,8 @@ def main():
                 command = [args.exe, args.race, str(rom), str(args.frames), args.seed]
             best = None
             for _ in range(args.repeat):
+                if best is not None and args.enough and args.frames / best / NTSC >= args.enough:
+                    break
                 before = calibration.factor() if calibration else 1.0
                 spent, done = cpu_seconds(command)
                 after = calibration.factor() if calibration else 1.0
