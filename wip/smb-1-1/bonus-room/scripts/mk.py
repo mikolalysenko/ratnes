@@ -94,7 +94,7 @@ if 'U' in opt:      # a digit 01 on 0398 puts an object of kind 2F into the firs
     for i in R(0,4): top(0xF+i,[0,1]);top(0x16+i,[0,0x2F]);first(0xF+i,[0]);first(0x16+i,[0])
     k=cls(0x13,[],(0xC047,0xC050),exact=1,only=[(X,[4])]);add('variant %d %d'%(0xC047,k))
     k=cls(0x398,[[1],rest([1])],(0xAF03,0xAF0E),(0xC047,0xC05E),(0xC06A,0xC06A),(0xC0CC,0xC0D4),(0xC12F,0xC14D),(0xC216,0xC22D),(0xC882,0xC88F));add('variant %d %d'%(0xC047,k))
-    top(6,gettop(6)|1<<0x1C);add('live %d 2'%0xD6FA);add('live %d 2'%0xD6FE);k=cls(1,[],(0xD73E,0xD7C3),exact=1);add('variant %d %d'%(0xD73E,k))      # a fireball can touch the new object: D73E leaves at once for kinds from 15 on, D7C3
+    top(6,gettop(6)|1<<0x1C|1<<0x1E|1<<0x4B);cls(1,[],(0xE329,0xE387),exact=1,only=[(6,[0x1C,0x20])]);add('live %d 2'%0xD6FA);add('live %d 2'%0xD6FE);k=cls(1,[],(0xD73E,0xD7C3),exact=1);add('variant %d %d'%(0xD73E,k))      # a fireball can touch the new object: D73E leaves at once for kinds from 15 on, D7C3
     cls(X,[],(0xC222,0xC22D),exact=1)
     for c in (0xC26C,0xB91E,0xB94B):
         k=cls(X,[],(c,c),exact=1);add('variant %d %d'%(c,k))      # which place it is

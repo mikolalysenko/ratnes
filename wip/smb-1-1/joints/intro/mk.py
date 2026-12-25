@@ -123,7 +123,7 @@ def exact(c,skip=(),also={},seg=True,more=()):
         c.add('vkey %d '%p+' '.join(map(str,[x for x in regs+cs if x in pays or x not in no and x not in loose and A.get(p,-1)>>x&1])),'enter %d '%p+' '.join(map(str,regs+cs)))
     if c.part in 'WQ':
         # the shuffler adds 58, 48 or 38 and, over FF, 28: an offset keeps its remainder by 8 and is 28 or more, so nothing is drawn past 02FF
-        for i,v in enumerate((4,0x30,0x48,0x60,0x78,0x90,0xA8,0xC0,0xD8,0xE8,0x24,0xF8,0xFC,0x28,0x2C)): c.top[0x6E4+i]=S(v) if v<0x28 else S(*[x for x in range(0x28,256) if x%8==v%8])
+        for i,v in enumerate(open(os.environ['ROM'],'rb').read()[0x8FBC-0x8000+16:][:15]): c.top[0x6E4+i]=S(v) if v<0x28 else S(*[x for x in range(0x28,256) if x%8==v%8])
         for x in range(0x6F3,0x6FC): c.top[x]=S(*range(0,256,8))
         c.add('forget '+' '.join(map(str,SHUF)))
         run=sorted({int(l.split()[0],16) for l in open(D+'/v-%s.cov'%c.part)})

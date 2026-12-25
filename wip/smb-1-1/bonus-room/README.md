@@ -1,6 +1,6 @@
 # The bonus room of level 1-1: a limit for the list of picture updates
 
-State: unfinished. One book is accepted by the proved checker, but for a changed game image. The book for the untouched ROM closes in the writer with 42 facts still broken.
+State (25 December, 03:16): the limit is accepted by the proved checker on the untouched ROM, for this section alone (book u7). Not done: joining it with the books before and after it, a price for the way through the room, a second start.
 Background: `docs/semantics-lift.md` (the lifted machine, the checker). A **book** is a certificate made of contracts, one per routine and case. A **writer** makes it from a settings file; only `liftcheck` decides whether it is right. All numbers for cells and addresses are hexadecimal, limits and lengths are decimal.
 Labels: [CHECKER] accepted by the proved checker, [WRITER] computed by the writer and not checked, [READ] read in the game's code, [CALCULATED] on paper.
 
@@ -12,10 +12,11 @@ The list of pending picture updates starts at 0301, its length is cell 0300. Eve
 - **Price** (24 units are one step): side pipe at least 158 steps after the start (3,792 units), a lost life at least 1 [CALCULATED from the prices in v4; the checker has only accepted the smaller of the two as a claim]. All of it comes from the sinking into the pipe (06DE). Way through the room: not priced yet.
 - A second start, clock at 000 at the first step (000E = 0B), leaves the room after one step. It belongs in a book of its own, because with it the claim of the section alone is 0.
 
-## What is accepted: v4 [CHECKER]
-The image differs from the ROM in one instruction: at C21B the load of cell 0398 is replaced by a load of the constant 00 and a no-operation. So a digit of the list that lands on 0398 has no effect. **v4 therefore says nothing yet about the untouched ROM.**
-`liftcheck` accepted it as a section alone: 184,807 rows, 2,782 contracts, 158 rows at the gate, claim 24 units, 80 s, 77 MB, no broken facts. Seven controls were refused: claim one higher, two false facts in a start row (06DE = 50, 0752 = 02), and four changes of the game (no sinking, another play state, a taken coin stays on the map, one digit more in the coin's record).
-**Correction (25 December, 03:12):** there is no control for the limits yet. An earlier version of this page said that the checker had accepted limits lowered by one because they had room to spare. That was wrong. Our script changed the limit in memory but wrote the unchanged row, so those files were the accepted gate again, and the checker was right to accept them. They say nothing about the limits. The seven controls above are not affected: they change bytes, the claim or the image, which the script does write.
+## What is accepted [CHECKER]
+- **u7, untouched ROM, nothing assumed.** `liftcheck` accepted it as a section alone: 350,219 rows, 5,042 contracts, 302 rows at the gate, claim 24 units, 189 s, 142 MB. That means: every contract is right, every row at the gate fits its contract, and every way out fits a row of the gate or leaves the section. It does not mean that the ways out fit the next books; only the joining checks that. The claim is that small because it is the smallest over all ways out, a lost life included.
+- Four controls were refused: the claim one higher, a false fact in the start row (06DE = 50), and two changed games (a taken coin stays on the map; one byte more in the coin's record).
+- **v4, a trial image**, the step before u7: at C21B the load of cell 0398 is replaced by a load of the constant 00 and a no-operation, so a digit of the list that lands on 0398 has no effect. 184,807 rows, 158 rows at the gate, 80 s. Refused there: the four controls above, 0752 = 02 at the start, no sinking into the pipe, another play state, the limits of Z_5 and Y_9 one lower, and the set of 0300 without 226.
+- The limits of S_5 and S_7 one lower are accepted in v4, and rightly so: they follow from the limits on other sums. `gate_controls.py` works that out and leaves such sums out.
 
 ## The sums
 A limit on 0300 alone can't be proved step by step, so the settings contain sums of table values (`psum`, `pfn`), each with a limit.
@@ -38,17 +39,18 @@ A limit on 0300 alone can't be proved step by step, so the settings contain sums
 | u4 | V; X exact | closed, 410,058 rows, 45 broken: U was lost by an off-by-one |
 | u5 | the shifted term [length ≤ 98] | closed; **U ≤ 6 and ≤ 5 at every address** |
 | u6 | B94B exact, C047 ends at the event, fireball routines carry the sums | closed, 350,473 rows, 122 s; **place 5 excluded**; 42 broken facts |
+| u7 | the place (01) stays exact in the box test E329-E387 for fireballs; 1E and 4B in the table of cell 0006 | **closed, 350,219 rows, 138 s, 0 broken facts; accepted by the checker** |
 
 ## Open
-1. The 42 broken facts of u6: 39 come from the test of a fireball against the new object (D6D9, D73E). The kind 2F is known before the call at D71C and forgotten after it. The other 3 are the table of scratch cell 0006, which lacks the values 1E and 4B.
-2. The checker has not seen any book for the untouched ROM.
-3. A price for the way from x = 18 to the pipe at x = C3: at least 50 steps are wanted. 8 units a pixel give 57 [CALCULATED].
-4. The small book for the second start; controls that lower a limit, now with files that really differ (see the correction above).
+1. Joining: the ways out have the form that the next books ask for in v4 [CALCULATED]; for u7 this has not been compared yet.
+2. A price for the way from x = 18 to the pipe at x = C3: at least 50 steps are wanted.
+3. The second start (clock at 000).
 
 ## Next steps
-Split 000F+i and 0016+i again behind D71F, so that R_i gives the kind back (or carry the two cells as a pair); widen the table of 0006; close with 0 broken facts; then `liftcheck` with all controls; then the price on 0086 as a run of its own.
+A price on 0086 and 0400: 9 units a pixel and 4 for 0400 >= 80, counted from x = 18 to C3. A step moves him 2.5 px at most, so it costs at most 23 of 24 units, and the way costs 64 steps [CALCULATED, not run]. A push out of a wall to the right happens only if his speed is not to the right, so the rows with 0057 in 01-7F have to stay apart from the others between BF0F and DF4B.
 
 ## Traps
+- A control can be void. An earlier version of this page said that limits lowered by one had been accepted because they had room to spare. That was wrong: the script had written the accepted file again, without the change. It now stops if a control equals the accepted file.
 - "Closed" is not enough: broken facts and refused entries (`entrychk`) must both be 0.
 - The checker never hands a limit on a sum that contains A, X or Y over at a call or a return. Read such small routines in place (`inline`, here 8A97).
 - A linear term follows a number that is moved by one, a threshold term doesn't: shift the threshold too.
@@ -60,9 +62,9 @@ Split 000F+i and 0016+i again behind D71F, so that R_i gives the kind back (or c
 ## Making a book
 ```sh
 cd scripts
-python3 mk.py ../settings/base-control.cfg $WORK/u6.cfg A B C D E G V H U   # v4: without H and U
-python3 edrops.py $WORK/u6.cfg $ROM 71F --temp 0EB | python3 edkeep.py $WORK/u6.cfg >> $WORK/u6.cfg
+python3 mk.py ../settings/base-control.cfg $WORK/u7.cfg A B C D E G V H U   # v4: without H and U
+python3 edrops.py $WORK/u7.cfg $ROM 71F --temp 0EB | python3 edkeep.py $WORK/u7.cfg >> $WORK/u7.cfg
 clang++ -std=c++20 -O3 -march=native -w -DNPS=104 ../writer/writer.cpp -o $WORK/writer   # NPS: at least the number of sums
-cd $WORK && BWFORM=compact BWLONG=1 BWEXITOWN=1 BWPAIRS=ok BWLOST=9 ./writer u6.cfg $ROM u6.rltj
+cd $WORK && BWFORM=compact BWLONG=1 BWEXITOWN=1 BWPAIRS=ok BWLOST=9 ./writer u7.cfg $ROM u7.rltj
 ```
-One thread of a desktop processor: v4 46 s, u6 122 s and 1 GB. It writes the book, `-frames.rltj` (the form with a gate at 8057) and a text listing for `view.py`, `crow.py`, `utag.py` and the others. `settings/v4.cfg` and `settings/u6.cfg` are the finished files. v4 was made with `writer-v4.cpp`; `writer.cpp` adds one speed change. `gate_controls.py` prepares the checker's arguments and controls; it needs the tools of the joining work (see its first lines).
+One thread of a desktop processor: v4 46 s, u7 138 s and 1 GB. It writes the book, `-frames.rltj` (the form with a gate at 8057) and a text listing for `view.py`, `crow.py`, `utag.py` and the others. `settings/v4.cfg` and `settings/u7.cfg` are the finished files. v4 was made with `writer-v4.cpp`; `writer.cpp` adds one speed change. `gate_controls.py` prepares the checker's arguments and controls; it needs the tools of the joining work (see its first lines).

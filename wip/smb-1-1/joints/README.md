@@ -10,8 +10,8 @@ Words: a **book** is a file of format `RLTJ` with contracts (see "books" in `doc
 |---|---|---|---|---|---|---|
 | opening (not here) | power-on | first step of play | 152 steps | accepted | | |
 | way back (not here) | lost life, title, menu, demo | start of play | 0, but every way returns | accepted | | 2,534 s |
-| `start/` s00n s00p | start of play, page 0 | first outdoor piece | 1 step | accepted | 3,732 | in the true chain |
-| `start/` s05n s05p | start of play, page 5 | second outdoor piece | 1 step | accepted | 3,790 | in the true chain |
+| `start/` s00n s00p | start of play, page 0 | first outdoor piece | 1 step | accepted | 3,732 | in `chain-s0m.json` |
+| `start/` s05n s05p | start of play, page 5 | second outdoor piece | 1 step | accepted | 3,790 | in `chain-s0m.json` |
 | first outdoor piece | loader 01/08/00 | 04/02/07 | loader | open (own folder); stand-in `standin/f7h` closed | 349,175 | |
 | second outdoor piece | 04/02/07, page 5, page 10 | flagpole | loader | open (own folder) | about 2.6 million | |
 | `sink/` sk3 | side pipe touched | pipe entered | 48 steps | accepted, but made from the stand-in | 196,022 | 48 s, 440 MB |
@@ -22,11 +22,11 @@ Words: a **book** is a file of format `RLTJ` with contracts (see "books" in `doc
 | `up/` v27, v27c | rising out of the pipe | control outside | 97 steps | accepted, v27c with the clock | 412,469 / 442,558 | 56 s, 491 MB |
 | castle | flagpole touched | next level loads | | open (own folder) | | |
 | `intro/` A P T U W Q L F | next level loads | control there | 528 steps | accepted as one chain | 9,769 to 352,554 | 57 s, 502 MB |
-| `after-touch/` | first step of dying or falling | loader at rest | nothing needed | **open, being made** | about 340,000 | |
-| `dying/` F4, K4 | loader at rest, Mario falls or dies | life lost | 86 steps | accepted | 306,076 / 353,977 | 45 to 49 s |
+| `after-touch/` | first step of dying or falling | loader at rest | nothing needed | **open, being made** | about 650,000 | |
+| `dying/` F4, K4 | loader at rest, Mario falls or dies | life lost | 86 steps | accepted | 306,076 / 353,977 | in the true chain |
 | `hand/` | life lost | way back | 0 | accepted | few | |
 
-The **true chain** (`chains/chain-true5.json`: opening, way back, start, dying, hand-over, entrance, `u3`, v27) is accepted as a whole: 152 + 1 = 153, 182 s, 1.6 GB. Its number is worthless, because no outdoor piece is in it; it shows that the short pieces fit each other. `chains/chain3.json` is the whole chain with the clock and stand-ins for the open pieces. It passes a build of the checker without the proof. `chains/chain1.json` is the same without the clock; its file still names the sinking and `load` pieces in their old form (members), so take `chain3.json` as the pattern.
+`chains/chain-s0m.json` (opening, way back, the four start books) is accepted, 153. The **true chain** (`chains/chain-true5.json`: opening, way back, start, dying, hand-over, entrance, `u3`, v27) is accepted as a whole: 152 + 1 = 153, 182 s, 1.6 GB. Its number is worthless, because no outdoor piece is in it; it shows that the short pieces fit each other. `chains/chain3.json` is the whole chain with the clock and stand-ins for the open pieces. It passes a build of the checker without the proof. `chains/chain1.json` is the same without the clock; its file still names the sinking and `load` pieces in their old form (members), so take `chain3.json` as the pattern.
 
 `BOOKS.txt` lists every book with size, SHA-256, rows, image and state.
 
@@ -47,7 +47,7 @@ It writes `s00n.rltj` (one contract for the whole piece), `s00n-frames.rltj` whe
 | way up | `bw96g.cpp` | `up/*.cfg` | `rise.py`, then `clock/clockprice.py` |
 | sinking | `bw-first.cpp` | `sink/sk3.cfg` | `sink.py LANE.cfg LANE-frames.rltj OUT.cfg laps=3-4` |
 | intro | `bw96i.cpp` | `intro/*.cfg` | `mk.py`; each part starts from the ways out of the one before, order A P T U W Q L F |
-| after the touch | `bw-die.cpp` | `after-touch/kd.cfg` | `mkdie.py LANE.cfg LANE-frames.rltj OUT.cfg K gate=1 bits=0` |
+| after the touch | `bw-die.cpp` | `after-touch/ke.cfg` | `mkdie.py LANE.cfg LANE-frames.rltj OUT.cfg K gate=1 bits=0` |
 
 `mkload.py` and `mk.py` also want value sets that were collected by running the game many thousand times. Those programs and their data are not here (they follow the game's code too closely); the finished settings are, and they are all you need.
 
@@ -67,11 +67,11 @@ One case is `liftcheck IMAGE` with the opening, `--via .. --via-delay 152 --segm
 ## What is missing
 
 1. The two outdoor pieces, the side room without its trial image, the castle's last gates.
-2. The piece after the touch. The outdoor pieces end at the first step with `000E` = 0B (dying) or `00B5` = 02 (falling), while the loader still works. `dying/` begins when it rests, at most 55 steps later. `mkdie.py` takes the settings of an outdoor piece (real loader, limits on the lists), adds the dying piece's classes and its price for his height, and takes the outdoor book's own ways out as start rows. State: 340,000 rows, limits hold, not closed. It stops because at `BFEB`-`BFF3` the carry of his height is joined before his page is written, so the price sees 256 lines too many. In `dying/K4.cfg`, with the same classes, it is kept apart; the difference between the two settings is the next thing to find.
+2. The piece after the touch. The outdoor pieces end at the first step with `000E` = 0B (dying) or `00B5` = 02 (falling), while the loader still works. `dying/` begins when it rests, at most 55 steps later. `mkdie.py` takes the settings of an outdoor piece (real loader, limits on the lists), adds the dying piece's classes and its price for his height, and takes the outdoor book's own ways out as start rows. State: 650,000 rows, the limits on the drawing list and on his height hold, not closed. An outdoor setting (`sharpif` at `BFEB`) made the sum of his height unknown and had to go; now it stops because the falling speed isn't limited to 04 in every row.
 3. Sinking has to be made again from the real outdoor pieces (one command each), and once more for a pipe entered with the loader on page 4 or 5.
 4. A joining run of the whole chain, first without the clock, then with it, and its controls.
 
-Next steps I would take: find that difference; then `mkdie.py` for dying and falling on each closed outdoor book; replace the stand-ins in `chain3.json` one by one, with `join.py .. look` after each; only then the long check (about 45 minutes with the way back, 2 GB).
+Next steps I would take: the limit of the falling speed (`0002` at `C004`); then `mkdie.py` for dying and falling on each closed outdoor book; replace the stand-ins in `chain3.json` one by one, with `join.py .. look` after each; only then the long check (about 45 minutes with the way back, 2 GB).
 
 ## Traps
 
@@ -84,6 +84,7 @@ Next steps I would take: find that difference; then `mkdie.py` for dying and fal
 - A byte needs a `top` and an `own` or `track` line, or the ways out say nothing about it.
 - The start value of a sum (`pfirst`) reaches rows given by `alsofirst` only in `bw96g.cpp` and `bw-die.cpp`.
 - Limits on the drawing list (`famrule`) name routines by their entry. `inline` for one of them takes the limit away.
+- A control that is byte for byte the accepted file is accepted, of course. The tools that write controls stop in that case (changed sets, links and limits have to be packed anew, a copied row keeps the old ones).
 - Never take `assume`, `assumeif` or `cutto` from trial settings into a real run. One such line removed page FF from the dying Mario, who really gets there.
 - He can bounce off an enemy in the step in which he leaves the picture (`00B5` = 02 with `009F` = FC). That is play that goes on, not a fall.
 - A row in the middle of the interrupt (`8181`) needs a tick limit of 100, one at the idle loop 20,000.

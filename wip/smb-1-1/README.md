@@ -62,7 +62,7 @@ writer found no way out of its table; that proves nothing.
 | **`O2`** | play outdoors from there to the pipe, the pole or a lost life; also the restart on page 5 and the way back from the bonus room on page 10 | **open.** One page of flat ground (loader page `0A`) is accepted, from one planted start | [outdoors-2](outdoors-2/) |
 | `sink` | the pipe is touched → it is entered, 48 steps | accepted, but made from a stand-in for `O1` | [joints](joints/) |
 | `s3` | loading the bonus room and the fall to control | accepted, three books | [joints](joints/) |
-| **`room`** | the bonus room | **open.** Accepted on a changed image, in which one instruction can't see one byte; on the untouched game it now closes without a broken fact, the check is running | [bonus-room](bonus-room/) |
+| **`room`** | the bonus room | the limit on the draw list is **accepted** (25 December, 03:16) for the main start. **Open:** a price for the way through the room, the second start (clock at 000), the joining | [bonus-room](bonus-room/) |
 | `u3` | the side pipe, loading page 10 | accepted, two books | [joints](joints/) |
 | `up` | the way up out of the pipe | accepted, 97 steps | [joints](joints/) |
 | **`F`** | the pole is touched → the game asks for 1-2 | **open.** Closed only with four assumptions, named there | [castle](castle/) |
@@ -82,8 +82,8 @@ contracts. That shows that the pieces fit together, and nothing else.
    length of the draw list is no longer known well enough. See "What the first full runs showed" in
    [outdoors-2](outdoors-2/).
 3. **`F`**: the limit on the draw list while the clock is counted down and the flag goes up.
-4. **`room`**: the event at `0398` on the untouched game, and a price on Mario's `x` (at least 50
-   steps of walking).
+4. **`room`**: a price on Mario's `x` (at least 50 steps of walking), and the small book for the
+   second start.
 5. Reading the [facts](facts/) with a critical eye. Statements are marked: *READ* (from the
    program), *RUN* (seen in play), *PLANTED* (tried from an altered state), *CALCULATED*,
    *ARGUED*, *CHECKER* (accepted by `liftcheck`).

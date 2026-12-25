@@ -6,7 +6,7 @@ How exits find their way: an exit that the book itself sent to one of its rows s
 bridge = STAND-IN for a border that isn't closed: a contract that NOBODY has proved, from `anything at 8057` to the start row of the next book, without counting a step (gain: steps on top). The checker refuses it; the program BORDERS-ONLY, which doesn't check contracts, lets it pass. No bridge may be left in a real chain.
 Numbers: U(row) = claim - g: a state of the row is safe for h steps if 24 h + price < U. All U and all promises of the ends are the greatest that every exit and every entrance allows, in one computation over all books, members and loops (a lost life leads back to the start).
 look: table of the pieces, what goes where, what doesn't fit, the number. build: the files and cases.json for chk.py."""
-import json,struct,copy
+import json,struct,copy,sys
 from fit import *
 from segs import Segs
 import hand as HAND
@@ -170,11 +170,13 @@ class Join:
         q=4+4+2+1026*len(B.terms)
         with open(s.X+(as_ or 'book-%d'%p.k)+'.rltj','wb') as f: f.write(B.b[:q]+P32(D)+B.b[q+4:a]+b''.join(new));f.write(B.b[B.end:])
 def regrown(r,g): n=Row(r.st,g,r.ones,r.twos,r.caps);n.head=r.head;f=lambda t,l:P16(len(l))+b''.join(struct.pack(t,*z) for z in l);n.tail=P32(g)+f('<HI',r.ones)+f('<HHI',r.twos)+f('<II',r.caps);return n
+def differs(J,a,b):      # a control that equals the accepted file tests nothing
+    if open(J.X+a,'rb').read()==open(J.X+b,'rb').read(): sys.exit('control %s is the accepted %s, byte for byte: it tests nothing'%(a,b))
 def false(P,J,args):
     q=P.get('controls',{});out=[];im=os.path.expanduser(P['image']);sw=lambda A,a,b:[b if z==a else z for z in A];F=lambda n:'file:'+J.X+n
-    if 'claim' in q: J.false_claim(q['claim']);out.append(dict(name='claim',image=im,args=sw(args(J.number),F('chain.rlg'),F('false-claim.rlg')),want='refuse',why='the gate of %s claims one step more'%q['claim']))
-    if 'hand' in q: k=J.false_hand(*q['hand']);out.append(dict(name='hand',image=im,args=sw(args(J.number),F('book-%d.rltj'%k),F('false-hand.rltj')),want='refuse',why='hand-over row %s leads to the entrance of %s'%tuple(q['hand'])))
-    if 'fact' in q: b,r,c,v=q['fact'];J.false_fact(b,r,int(c,16),int(v,16));out.append(dict(name='fact',image=im,args=sw(args(J.number),F('chain.rlg'),F('false-fact.rlg')),want='refuse',why='gate row %d of %s says %s = %s'%(r,b,c,v)))
+    if 'claim' in q: J.false_claim(q['claim']);differs(J,'false-claim.rlg','chain.rlg');out.append(dict(name='claim',image=im,args=sw(args(J.number),F('chain.rlg'),F('false-claim.rlg')),want='refuse',why='the gate of %s claims one step more'%q['claim']))
+    if 'hand' in q: k=J.false_hand(*q['hand']);differs(J,'false-hand.rltj','book-%d.rltj'%k);out.append(dict(name='hand',image=im,args=sw(args(J.number),F('book-%d.rltj'%k),F('false-hand.rltj')),want='refuse',why='hand-over row %s leads to the entrance of %s'%tuple(q['hand'])))
+    if 'fact' in q: b,r,c,v=q['fact'];J.false_fact(b,r,int(c,16),int(v,16));differs(J,'false-fact.rlg','chain.rlg');out.append(dict(name='fact',image=im,args=sw(args(J.number),F('chain.rlg'),F('false-fact.rlg')),want='refuse',why='gate row %d of %s says %s = %s'%(r,b,c,v)))
     return out
 def build(P):
     J=Join(P);J.show();n,size=J.files();F=lambda q:'file:'+J.X+q;K=len(J.pieces);order=[p.k for p in J.pieces if not p.bridge]+[p.k for p in J.pieces if p.bridge]

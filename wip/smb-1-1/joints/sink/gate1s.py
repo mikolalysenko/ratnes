@@ -65,6 +65,7 @@ def main(src,img,out,which):
     def gate(claim,change=None):      # the same gate with another claim or with one false fact in one row: change = (row, cell, value)
         rr=copy.deepcopy([with_g(r,G[0,i]-low) for i,r in enumerate(g.rows)])      # copies: the rows share their states with the book
         if change: r,c,v=change;rr[r].st.ram=dict(rr[r].st.ram);rr[r].st.ram[c]=(v,255);rr[r].ones=[(p,q) for p,q in rr[r].ones if p!=c]
+        if change: w=rr[r];w.tail=w.tail[:4]+b''.join(struct.pack('<H',len(l))+b''.join(struct.pack(t,*z) for z in l) for t,l in(('<HI',w.ones),('<HHI',w.twos),('<II',w.caps)))      # packed() copies the old tail: without this line a change of sets, links or limits never reaches the file
         z=[struct.pack('<H',len(B.terms))]+[struct.pack('<H256I',c,*f) for c,f in B.terms]+[struct.pack('<IQ',d,claim),table_bytes(B),struct.pack('<I',len(rr))];o={}
         for r in rr: z.append(packed(r,o));o=r.st.ram
         return gates_bytes([b''.join(z)],[])
@@ -76,6 +77,7 @@ def main(src,img,out,which):
     cases=[dict(name='section',image=x+'image.nes',args=args,want='accept',why='one section alone: all contracts, all rows of its gate and their exits; image '+sha[:8])]
     def more(nm,why,rlg=None,img_=None,book=None):
         a=list(args)
+        if (rlg is None or rlg==open(x+'gate.rlg','rb').read()) and (book is None or book==open(x+'book.rltj','rb').read()) and (img_ is None or img_==rom): sys.exit('control %s is the accepted version, byte for byte: it tests nothing'%nm)
         if book is not None: open(x+nm+'.rltj','wb').write(book);a[a.index('file:'+x+'book.rltj')]='file:'+x+nm+'.rltj'
         if rlg is not None: open(x+nm+'.rlg','wb').write(rlg);a[a.index('file:'+x+'gate.rlg')]='file:'+x+nm+'.rlg'
         if img_ is not None: open(x+nm+'.nes','wb').write(img_);a[a.index(sha)]=hashlib.sha256(img_[16:16+32768]).hexdigest()

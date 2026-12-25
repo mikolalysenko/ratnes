@@ -27,6 +27,7 @@ for l in open(a):
     if w[0] in('assume','cutto') and opt.get('keepcut')=='1': out.append(l);continue      # a base that isn't clean itself (f7, p6): only for trials
     if w[0] in('endbits','assume','assumeif','cutto','stub','endat','endgate','alsofirst','alsopair','alsofam','alsocap','alsowait','beginpe','pleak','known','pwidest','price','pay','bondto','endkeep','frames','widen'): continue
     if w[0]=='top' and int(w[1]) in D: continue
+    if w[0]=='sharpif' and int(w[1])==0xBFEB: continue      # the outdoor lane's own line for the carry of his height: with it the sum itself (A) is no longer known at BFED, so 00CE says all values beside both carries and the page can't follow; the classes below (as in dgen.py) do it exactly
     if w[0]=='edrop' and int(w[1]) in WMARIO: l=' '.join([w[0],w[1]]+[x for x in w[2:] if x not in('159','181','206','29','1075','1801','1802')])
     if w[0]=='class': k+=1
     out.append(l)
