@@ -15,7 +15,7 @@ The list of pending picture updates starts at 0301, its length is cell 0300. Eve
 ## What is accepted: v4 [CHECKER]
 The image differs from the ROM in one instruction: at C21B the load of cell 0398 is replaced by a load of the constant 00 and a no-operation. So a digit of the list that lands on 0398 has no effect. **v4 therefore says nothing yet about the untouched ROM.**
 `liftcheck` accepted it as a section alone: 184,807 rows, 2,782 contracts, 158 rows at the gate, claim 24 units, 80 s, 77 MB, no broken facts. Seven controls were refused: claim one higher, two false facts in a start row (06DE = 50, 0752 = 02), and four changes of the game (no sinking, another play state, a taken coin stays on the map, one digit more in the coin's record).
-A control that lowered one limit by one was NOT refused (tried for four sums): the chosen limits had room to spare. A control of that kind has to look for a row where a way out needs the full limit.
+**Correction (25 December, 03:12):** there is no control for the limits yet. An earlier version of this page said that the checker had accepted limits lowered by one because they had room to spare. That was wrong. Our script changed the limit in memory but wrote the unchanged row, so those files were the accepted gate again, and the checker was right to accept them. They say nothing about the limits. The seven controls above are not affected: they change bytes, the claim or the image, which the script does write.
 
 ## The sums
 A limit on 0300 alone can't be proved step by step, so the settings contain sums of table values (`psum`, `pfn`), each with a limit.
@@ -43,7 +43,7 @@ A limit on 0300 alone can't be proved step by step, so the settings contain sums
 1. The 42 broken facts of u6: 39 come from the test of a fireball against the new object (D6D9, D73E). The kind 2F is known before the call at D71C and forgotten after it. The other 3 are the table of scratch cell 0006, which lacks the values 1E and 4B.
 2. The checker has not seen any book for the untouched ROM.
 3. A price for the way from x = 18 to the pipe at x = C3: at least 50 steps are wanted. 8 units a pixel give 57 [CALCULATED].
-4. The small book for the second start; a control on a limit that is really used up.
+4. The small book for the second start; controls that lower a limit, now with files that really differ (see the correction above).
 
 ## Next steps
 Split 000F+i and 0016+i again behind D71F, so that R_i gives the kind back (or carry the two cells as a pair); widen the table of 0006; close with 0 broken facts; then `liftcheck` with all controls; then the price on 0086 as a run of its own.

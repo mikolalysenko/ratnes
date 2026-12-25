@@ -62,7 +62,7 @@ writer found no way out of its table; that proves nothing.
 | **`O2`** | play outdoors from there to the pipe, the pole or a lost life; also the restart on page 5 and the way back from the bonus room on page 10 | **open.** One page of flat ground (loader page `0A`) is accepted, from one planted start | [outdoors-2](outdoors-2/) |
 | `sink` | the pipe is touched → it is entered, 48 steps | accepted, but made from a stand-in for `O1` | [joints](joints/) |
 | `s3` | loading the bonus room and the fall to control | accepted, three books | [joints](joints/) |
-| **`room`** | the bonus room | **open.** Accepted on a changed image, in which one instruction can't see one byte; on the untouched game 42 facts are still broken | [bonus-room](bonus-room/) |
+| **`room`** | the bonus room | **open.** Accepted on a changed image, in which one instruction can't see one byte; on the untouched game it now closes without a broken fact, the check is running | [bonus-room](bonus-room/) |
 | `u3` | the side pipe, loading page 10 | accepted, two books | [joints](joints/) |
 | `up` | the way up out of the pipe | accepted, 97 steps | [joints](joints/) |
 | **`F`** | the pole is touched → the game asks for 1-2 | **open.** Closed only with four assumptions, named there | [castle](castle/) |
@@ -98,9 +98,15 @@ or in the release.
 
 The finished books are files of the release
 [`smb-1-1-wip-2026-12-25`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-1-1-wip-2026-12-25),
-together with the `liftcheck` that accepted them (Linux, x86-64). Unpack an archive beside the
-checker and run `./check.sh YOUR-ROM.nes` in it: it checks the piece, then the false versions,
-which have to be refused. One check looks like this:
+together with the `liftcheck` that accepted them (Linux, x86-64):
+
+```sh
+tar --zstd -xf checker.tar.zst; tar --zstd -xf checks-pieces.tar.zst
+cd ratnes-1-1/way-up && ./check.sh /path/to/your.nes
+```
+
+That checks the piece, then the false versions, which have to be refused. `books.tar.zst` has all
+the books by name, also the ones that prove nothing. One check looks like this:
 
 ```sh
 liftcheck smb.nes p152/p152-meta.rlft --blocks p152/p152-pages.rblk --jobs 1 \
