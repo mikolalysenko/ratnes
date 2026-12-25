@@ -1,0 +1,162 @@
+-- The chip in the console and the registers of the model, cycle by cycle through a window. The
+-- model's registers go through the bus operations that the CPU was granted, the chip through
+-- every cycle. `Follows` is what holds of the two at the start of each cycle.
+-- https://www.nesdev.org/wiki/Mapper
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.cart.types use Cart
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.BankCycle use cycle
+from Rattle.lift.crate.proofs.BankLaws use Laws
+from Rattle.lift.crate.proofs.R1Action use choose
+from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1ExactPins use selected
+from Rattle.lift.crate.proofs.R1Hook use Pin, after, clear
+from Rattle.lift.crate.proofs.R1NoLoad use Pins
+from Rattle.lift.crate.proofs.R1Ram use ops-append
+from Rattle.lift.crate.proofs.R1Ready use op, split
+from Rattle.lift.crate.proofs.R1Slice use actor
+from Rattle.lift.crate.proofs.R1Stream use none, single
+from Rattle.lift.specs.Bank use Chip, port
+from Rattle.lift.specs.R1 use
+    Beat, LegalInput, Open, Point, beat, fresh, grant, more, ops, owner, writing
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, [], cond, false, leb, true, ⊤, ◌∷◌, ◌≡◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The chip is the one that `r` describes. If the CPU stores in this cycle, then they agree also
+-- on whether the store counts.
+abbrev pub Follows : (k : Chip) → Laws k → List ℕ → Nes → k.Reg → Type 0
+Follows k law img n r =
+    law.Holds false img n.cart r × (writing (pins n) ≡ true → law.Holds true img n.cart r)
+
+-- One cycle in which the CPU stores `v` at `a`.
+store : (k : Chip) (law : Laws k) (img : List ℕ) (ch : CpuHooks) (b : Point) (i : Input) (r : k.Reg) →
+    Pin ch b.n.cpu → LegalInput i → owner b.n ≡ Owner.Cpu → (ch.pins b.n.cpu).write ≡ true →
+    law.Holds true img b.n.cart r →
+    let f = ch.pins b.n.cpu in
+    (e : Bool) → law.Holds e img (after ch b i).cart
+        (law.clock (cond (leb 16416 f.addr) (law.store img r f.addr f.«data») r))
+store k law img ch b i r pin legal cpu on h =
+    let f = ch.pins b.n.cpu in
+    let n = clear b.n in
+    let mine : actor n f ≡ Owner.Cpu = choose n f (selected b.n.cpu f pin.0) ∙ cpu in
+    let s : k.Reg = cond (leb 16416 f.addr) (law.store img r f.addr f.«data») r in
+    let p : Cart → Type 0 = λ c. law.Holds true img c r in
+    let q : Cart → Type 0 = λ c. law.Holds true img c s in
+    cycle p q (λ c. (e : Bool) → law.Holds e img c (law.clock s))
+        (law.passive true img r) (law.passive true img s) n f i b.out
+        (λ hit c old.
+            let high : leb 16416 f.addr ≡ true = grind only hit.2 in
+            let eq : law.store img r f.addr f.«data» ≡ s = rw high refl in
+            subst (law.Holds true img _) eq (law.stored img c r f.addr f.«data» hit.2 pin.1 old))
+        (λ miss c old.
+            let low : leb 16416 f.addr ≡ false = elim (cases-bit (leb 16416 f.addr)) [
+                inl high ↦ absurd (miss (mine, on, grind only high)) | inr low ↦ low ] in
+            let eq : r ≡ s = rw low refl in
+            subst (law.Holds true img c) eq old)
+        (λ c old e. law.ended true e img c s old)
+        legal.0 h
+
+-- One cycle in which it reads.
+load : (k : Chip) (law : Laws k) (img : List ℕ) (ch : CpuHooks) (b : Point) (i : Input) (r : k.Reg) →
+    LegalInput i → (ch.pins b.n.cpu).write ≡ false → law.Holds false img b.n.cart r →
+    (e : Bool) → law.Holds e img (after ch b i).cart (law.clock r)
+load k law img ch b i r legal off h =
+    let f = ch.pins b.n.cpu in
+    let p : Cart → Type 0 = λ c. law.Holds false img c r in
+    let pass = law.passive false img r in
+    cycle p p (λ c. (e : Bool) → law.Holds e img c (law.clock r)) pass pass (clear b.n) f i b.out
+        (λ hit. absurd (grind only (hit.1, off))) (λ _ c old. old)
+        (λ c old e. law.ended false e img c r old) legal.0 h
+
+-- One cycle in which the CPU is held.
+stall : (k : Chip) (law : Laws k) (img : List ℕ) (ch : CpuHooks) (b : Point) (i : Input) (r : k.Reg) →
+    Pin ch b.n.cpu → LegalInput i → halted b.n → law.Holds false img b.n.cart r →
+    law.Holds false img (after ch b i).cart r
+stall k law img ch b i r pin legal hold h =
+    let f = ch.pins b.n.cpu in
+    let n = clear b.n in
+    let p : Cart → Type 0 = λ c. law.Holds false img c r in
+    let pass = law.passive false img r in
+    cycle p p p pass pass n f i b.out
+        (λ hit. absurd (hold (sym (choose n f (selected b.n.cpu f pin.0)) ∙ hit.0)))
+        (λ _ c old. old) (λ c old. law.waited img c r old) legal.0 h
+
+pub one : (k : Chip) (law : Laws k) (img : List ℕ) (ch : CpuHooks) (b : Point) (i : Input) (r : k.Reg) →
+    Pin ch b.n.cpu → LegalInput i → (halted b.n → writing (pins (after ch b i)) ≡ false) →
+    Follows k law img b.n r → Follows k law img (after ch b i) (port k img r (grant b.n))
+one k law img ch b i r pin legal calm h =
+    let f = ch.pins b.n.cpu in
+    let exact : op f ≡ pins b.n = selected b.n.cpu f pin.0 in
+    elim (split (owner b.n)) [
+      inl cpu ↦ elim (cases-bit f.write) [
+          inl on ↦
+            let what : pins b.n ≡ Write f.addr f.«data» = sym exact ∙ rw on refl in
+            let done = store k law img ch b i r pin legal cpu on (h.1 (rw what refl)) in
+            let eq : port k img r (grant b.n)
+                    ≡ law.clock (cond (leb 16416 f.addr) (law.store img r f.addr f.«data») r) =
+                ap (port k img r) (single b.n cpu ∙ ap (λ x. [ x ]) what)
+                ∙ law.writes img r f.addr f.«data» in
+            subst (Follows k law img (after ch b i)) (sym eq) (done false, λ _. done true)
+        | inr off ↦
+            let what : pins b.n ≡ Read f.addr = sym exact ∙ rw off refl in
+            let done = load k law img ch b i r legal off h.0 in
+            let eq : port k img r (grant b.n) ≡ law.clock r =
+                ap (port k img r) (single b.n cpu ∙ ap (λ x. [ x ]) what) ∙ law.reads img r f.addr in
+            subst (Follows k law img (after ch b i)) (sym eq) (done false, λ _. done true) ]
+    | inr hold ↦
+        let eq : port k img r (grant b.n) ≡ r = ap (port k img r) (none (owner b.n) (pins b.n) hold) in
+        let quiet = calm hold in
+        subst (Follows k law img (after ch b i)) (sym eq)
+            (stall k law img ch b i r pin legal hold h.0, λ on. absurd (grind only (quiet, on))) ]
+
+pub port-append : (k : Chip) (img : List ℕ) (r : k.Reg) (xs ys : List BusOp) →
+    port k img r (xs ++ ys) ≡ port k img (port k img r xs) ys
+port-append k img r [] ys = refl
+port-append k img r (x ∷ xs) ys = port-append k img (k.op img r x) xs ys
+
+pub grown : (k : Chip) (img : List ℕ) (r : k.Reg) (xs : List Beat) (b : Point) (i : Input) →
+    port k img r (ops (xs ++ [ beat b i ])) ≡ port k img (port k img r (ops xs)) (grant b.n)
+grown k img r xs b i =
+    ap (port k img r) (ops-append xs [ beat b i ])
+    ∙ port-append k img r (ops xs) (ops [ beat b i ])
+    ∙ port-append k img (port k img r (ops xs)) (grant b.n) []
+
+-- After a held cycle the CPU still wants to read: DMA never stops it at a store.
+-- https://www.nesdev.org/wiki/DMA
+abbrev pub Waits : CpuHooks → Point → Type 0
+Waits ch a = (xs : List Beat) (b : Point) (i : Input) → Open (nes_cycle_hooks ch) a xs b →
+    LegalInput i → halted b.n → writing (pins (after ch b i)) ≡ false
+
+pub follow : (k : Chip) (law : Laws k) (img : List ℕ) (ch : CpuHooks) (a : Point) (r : k.Reg) →
+    Pins ch a → Waits ch a → Follows k law img a.n r → (xs : List Beat) (b : Point) →
+    Open (nes_cycle_hooks ch) a xs b → Follows k law img b.n (port k img r (ops xs))
+follow k law img ch a r pin wait h _ _ fresh = h
+follow k law img ch a r pin wait h _ _ (more {b = z} {xs = xs} {i = i} run ok _) =
+    let old = follow k law img ch a r pin wait h xs z run in
+    subst (Follows k law img (after ch z i)) (sym (grown k img r xs z i))
+        (one k law img ch z i (port k img r (ops xs)) (pin xs z run) ok (wait xs z i run ok) old)
+
+-- Bus operations that store nothing in the cartridge change nothing that outlasts the
+-- instruction. An interrupt is such a row: it stores on the stack only.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+abbrev pub Quiet : List BusOp → Type 0
+Quiet [] = ⊤
+Quiet (Read _ ∷ xs) = Quiet xs
+Quiet (Write a _ ∷ xs) = (a < 16416) × Quiet xs
+
+pub settled : (k : Chip) (law : Laws k) (img : List ℕ) (r : k.Reg) (xs : List BusOp) → Quiet xs →
+    k.rest (port k img r xs) ≡ k.rest r
+settled k law img r [] ok = refl
+settled k law img r (Read a ∷ xs) ok =
+    settled k law img (k.op img r (Read a)) xs ok ∙ ap k.rest (law.reads img r a) ∙ law.rest-clock r
+settled k law img r (Write a v ∷ xs) ok =
+    let low : leb 16416 a ≡ false = grind only ok.0 in
+    let same : k.op img r (Write a v) ≡ law.clock r =
+        law.writes img r a v ∙ ap (λ b. law.clock (cond b (law.store img r a v) r)) low in
+    settled k law img (k.op img r (Write a v)) xs ok.1 ∙ ap k.rest same ∙ law.rest-clock r
