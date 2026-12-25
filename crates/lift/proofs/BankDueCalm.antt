@@ -1,0 +1,232 @@
+-- When an operation leaves the flags behind an NMI alone. It must not read the status
+-- register or store to the control register itself, and no DMA may do so in its place: the
+-- sample channel is silent, and the page of the sprite DMA is not one of the PPU's registers.
+-- A CPU that waits for a DMA repeats the read that it will make in this same operation.
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/PPU_registers
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.cpu.specs.CycleStep use bus_addr, bus_data, core_pins
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.BankDueCpu use pauses
+from Rattle.lift.crate.proofs.BankDueCycle use reads, sets
+from Rattle.lift.crate.proofs.BankDuePage use Asks, apart, elsewhere, page, transfers, turn
+from Rattle.lift.crate.proofs.BankDueRun use Wires
+from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Cycle use rules
+from Rattle.lift.crate.proofs.R1Forward use Gives
+from Rattle.lift.crate.proofs.R1Hook use Pin, after
+from Rattle.lift.crate.proofs.R1Initial use reset
+from Rattle.lift.crate.proofs.R1Live use Step
+from Rattle.lift.crate.proofs.R1NoLoad use Pins
+from Rattle.lift.crate.proofs.R1Oam use Silent
+from Rattle.lift.crate.proofs.R1Ram use ops-append
+from Rattle.lift.crate.proofs.R1Ready use Given, pc, reach, read, split
+from Rattle.lift.crate.proofs.R1Safety use rom
+from Rattle.lift.crate.proofs.R1Stream use single
+from Rattle.lift.specs.Machine use is_oam_dma, is_ppu_ctrl, is_ppu_status
+from Rattle.lift.specs.R1 use
+    Beat, LegalInput, Model, Open, Point, Window, beat, final, fresh, grant, log, more, next, ops, owner,
+    writing
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, [], cond, false, not, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌
+from std.List use append-nil, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- Tests on the accesses of an operation.
+abbrev pub still : BusOp → Bool
+still (Read a) = not (is_ppu_status a)
+still (Write a _) = not (is_ppu_ctrl a)
+
+abbrev pub paged : BusOp → Bool
+paged (Read _) = true
+paged (Write a v) = not (is_oam_dma a) || apart v
+
+abbrev pub every : (BusOp → Bool) → List BusOp → Bool
+every f [] = true
+every f (x ∷ xs) = f x && every f xs
+
+-- No read of the status register and no store to the control register.
+abbrev pub handsoff : List BusOp → Bool
+handsoff = every still
+
+-- No sprite DMA is started from a page of the PPU's registers.
+abbrev pub pages : List BusOp → Bool
+pages = every paged
+
+abbrev pub aside : Nes → Bool
+aside n = apart n.dma.oam_page
+
+both : (f : BusOp → Bool) (xs ys : List BusOp) → every f (xs ++ ys) ≡ true →
+    (every f xs ≡ true) × (every f ys ≡ true)
+both f [] ys all = (refl, all)
+both f (x ∷ xs) ys all =
+    let rest = both f xs ys (grind only all) in (grind only (all, rest.0), rest.1)
+
+last : (f : BusOp → Bool) (xs : List Beat) (b : Point) (i : Input) →
+    every f (ops (xs ++ [ beat b i ])) ≡ true → (every f (ops xs) ≡ true) × (every f (grant b.n) ≡ true)
+last f xs b i all =
+    let eq : ops (xs ++ [ beat b i ]) ≡ ops xs ++ grant b.n =
+        ops-append xs [ beat b i ] ∙ ap (λ ys. ops xs ++ ys) (append-nil (grant b.n)) in
+    both f (ops xs) (grant b.n) (sym (ap (every f) eq) ∙ all)
+
+one : (f : BusOp → Bool) (n : Nes) → owner n ≡ Owner.Cpu → every f (grant n) ≡ true → f (pins n) ≡ true
+one f n go all =
+    let own : every f [ pins n ] ≡ true = sym (ap (every f) (single n go)) ∙ all in grind only own
+
+abbrev pub Gentle : Nes → Type 0
+Gentle n = (reads n ≡ false) × (sets n ≡ false)
+
+own : (x : BusOp) → still x ≡ true →
+    ((not (writing x) && is_ppu_status (bus_addr x)) ≡ false) × ((writing x && is_ppu_ctrl (bus_addr x)) ≡ false)
+own (Read a) ok = (grind only ok, refl)
+own (Write a v) ok = (refl, grind only ok)
+
+owned : (n : Nes) (k : Owner) → owner n ≡ k → n.dma.oam_offset < 256 → aside n ≡ true → Asks n.dma k →
+    (k ≡ Owner.Cpu → still (pins n) ≡ true) →
+    (k ≡ Owner.HaltRepeat → is_ppu_status (bus_addr (pins n)) ≡ false) → Gentle n
+owned n Owner.Cpu who small far asks go wait = rw who (own (pins n) (go refl))
+owned n Owner.HaltRepeat who small far asks go wait = rw who (wait refl, refl)
+owned n (Owner.OamRead a) who small far asks go wait =
+    rw (who, asks) (elsewhere n.dma.oam_page n.dma.oam_offset far small, refl)
+owned n (Owner.OamWrite _) who small far asks go wait = rw who (refl, refl)
+owned n (Owner.DmcRead _) who small far asks go wait = absurd asks
+
+pub gentle : (n : Nes) → Silent n.dma → n.dma.oam_offset < 256 → aside n ≡ true →
+    (owner n ≡ Owner.Cpu → still (pins n) ≡ true) →
+    (owner n ≡ Owner.HaltRepeat → is_ppu_status (bus_addr (pins n)) ≡ false) → Gentle n
+gentle n quiet small far =
+    owned n (owner n) refl small far (turn n.dma (writing (pins n)) n.apu.odd_cycle quiet).1
+
+kept : (x : BusOp) (p : ℕ) → paged x ≡ true → apart p ≡ true →
+    apart (cond (writing x && is_oam_dma (bus_addr x)) (bus_data x) p) ≡ true
+kept (Read a) p ok old = old
+kept (Write a v) p ok old = elim (cases-bit (is_oam_dma a)) [
+    inl hit ↦ rw hit (grind only (ok, hit)) | inr miss ↦ rw miss old ]
+
+unasked : (n : Nes) (k : Owner) → owner n ≡ k → (k ≡ Owner.Cpu → ⊥) → transfers n ≡ false
+unasked n Owner.Cpu who bad = absurd (bad refl)
+unasked n Owner.HaltRepeat who _ = rw who refl
+unasked n (Owner.OamRead _) who _ = rw who refl
+unasked n (Owner.OamWrite _) who _ = rw who refl
+unasked n (Owner.DmcRead _) who _ = rw who refl
+
+turned : (ch : CpuHooks) (b : Point) (i : Input) → Pin ch b.n.cpu → LegalInput i → Silent b.n.dma →
+    every paged (grant b.n) ≡ true → aside b.n ≡ true → aside (after ch b i) ≡ true
+turned ch b i pin ok quiet clean old =
+    let new = page ch b i pin ok quiet in
+    elim (split (owner b.n)) [
+      inl go ↦
+        let mine : transfers b.n ≡ (writing (pins b.n) && is_oam_dma (bus_addr (pins b.n))) = rw go refl in
+        rw (new, mine) (kept (pins b.n) b.n.dma.oam_page (one paged b.n go clean) old)
+    | inr hold ↦ rw (new, unasked b.n (owner b.n) refl hold) old ]
+
+-- A CPU that is held is held at a read.
+asked : (x : BusOp) → writing x ≡ false → still x ≡ true → is_ppu_status (bus_addr x) ≡ false
+asked (Read a) _ ok = grind only ok
+asked (Write a v) load _ = absurd (grind only load)
+
+-- What a window gives for each of its cycles.
+record Flow {ch : CpuHooks} (a : Point) : Type 0 where
+    pub pin : Pins ch a
+    pub mute : (xs : List Beat) (b : Point) → Open (nes_cycle_hooks ch) a xs b → Silent b.n.dma
+    pub small : (xs : List Beat) (b : Point) → Open (nes_cycle_hooks ch) a xs b → b.n.dma.oam_offset < 256
+    pub calls : Gives (nes_cycle_hooks ch) (Step ch) a
+    pub loads : (xs : List Beat) (b : Point) → Open (nes_cycle_hooks ch) a xs b → halted b.n →
+        writing (pins b.n) ≡ false
+
+flow : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → w.old.dmc_active ≡ false → Flow {ch = ch} w.origin
+flow {ch} {w = w} f off =
+    let h = nes_cycle_hooks ch in
+    let rule : Given h w.origin = λ xs b i path ok.
+        rules b.n (next h b i).n (f.stalls xs b i path ok) in
+    record {
+        pin = f.pins; mute = f.mute off; calls = f.feed.calls;
+        small = λ xs b path. (f.stalls xs b w.input path w.valid).offset;
+        loads = λ xs b path hold. read b.n (reach rule f.edge path) hold
+    }
+
+asides : {ch : CpuHooks} {a b : Point} {xs : List Beat} → Flow {ch = ch} a →
+    Open (nes_cycle_hooks ch) a xs b → every paged (ops xs) ≡ true → aside a.n ≡ true → aside b.n ≡ true
+asides f fresh _ old = old
+asides {ch} f (more {b = b} {xs = xs} {i = i} path ok _) clean old =
+    let parts = last paged xs b i clean in
+    turned ch b i (f.pin xs b path) ok (f.mute xs b path) parts.1
+        (asides {ch = ch} f path parts.0 old)
+
+-- The page stays out of the PPU's registers in every window that starts no DMA from there.
+pub aside-ends : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → w.old.dmc_active ≡ false → pages (ops (log w)) ≡ true →
+    aside w.origin.n ≡ true → aside (final w).n ≡ true
+aside-ends {ch} {w = w} f off clean old =
+    let g = flow {ch = ch} f off in
+    let parts = last paged w.past w.here w.input clean in
+    turned ch w.here w.input (g.pin w.past w.here w.flight) w.valid (g.mute w.past w.here w.flight)
+        parts.1 (asides {ch = ch} g w.flight parts.0 old)
+
+-- A fact about every cycle of a log.
+abbrev pub Every : (Beat → Type 0) → List Beat → Type 0
+Every P [] = ⊤
+Every P (x ∷ xs) = P x × Every P xs
+
+abbrev pub Each : (Nes → Type 0) → List Beat → Type 0
+Each P = Every (λ x. P x.a.n)
+
+pub snoc : (P : Beat → Type 0) (xs : List Beat) (x : Beat) → Every P xs → P x → Every P (xs ++ [ x ])
+snoc P [] x _ new = (new, tt)
+snoc P (y ∷ xs) x old new = (old.0, snoc P xs x old.1 new)
+
+pub unsnoc : (P : Beat → Type 0) (xs : List Beat) (x : Beat) → Every P (xs ++ [ x ]) → Every P xs × P x
+unsnoc P [] x all = (tt, all.0)
+unsnoc P (y ∷ xs) x all = let rest = unsnoc P xs x all.1 in ((all.0, rest.0), rest.1)
+
+-- Backwards through an operation: what the CPU asks for next is what it asked for all the
+-- time that a DMA held it.
+behind : {ch : CpuHooks} {a b : Point} {xs : List Beat} → Flow {ch = ch} a →
+    Open (nes_cycle_hooks ch) a xs b → every still (ops xs) ≡ true → every paged (ops xs) ≡ true →
+    aside a.n ≡ true → still (pins b.n) ≡ true → Each Gentle xs
+behind f fresh _ _ _ _ = tt
+behind {ch} {b = z} f (more {b = b} {xs = xs} {i = i} path ok _) calm clean old next =
+    let c = last still xs b i calm in
+    let p = last paged xs b i clean in
+    let mine : still (pins b.n) ≡ true = elim (split (owner b.n)) [
+        inl go ↦ one still b.n go c.1
+      | inr hold ↦ ap (λ q. still (core_pins q)) (sym (pauses ch b i (f.calls xs b i path ok) hold)) ∙ next ] in
+    let here = gentle b.n (f.mute xs b path) (f.small xs b path) (asides {ch = ch} f path p.0 old)
+        (λ _. mine) (λ hold. asked (pins b.n)
+            (f.loads xs b path (λ go. grind only (hold, go))) mine) in
+    snoc (λ x. Gentle x.a.n) xs (beat b i) (behind {ch = ch} f path c.0 p.0 old mine) here
+
+-- The whole of an instruction, which ends with an access of the CPU's own.
+pub smooth : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → w.old.dmc_active ≡ false → aside w.origin.n ≡ true →
+    handsoff (ops (log w)) ≡ true → pages (ops (log w)) ≡ true → owner w.here.n ≡ Owner.Cpu →
+    Each Gentle (log w)
+smooth {ch} {w = w} f off old calm clean go =
+    let g = flow {ch = ch} f off in
+    let c = last still w.past w.here w.input calm in
+    let p = last paged w.past w.here w.input clean in
+    let mine = one still w.here.n go c.1 in
+    let here = gentle w.here.n (g.mute w.past w.here w.flight) (g.small w.past w.here w.flight)
+        (asides {ch = ch} g w.flight p.0 old) (λ _. mine) (λ hold. absurd (grind only (hold, go))) in
+    snoc (λ x. Gentle x.a.n) w.past (beat w.here w.input) (behind {ch = ch} g w.flight c.0 p.0 old mine) here
+
+-- One held cycle between two operations. The CPU waits to read its next opcode, which is in
+-- the cartridge.
+pub waiting : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → w.old.dmc_active ≡ false → aside w.origin.n ≡ true →
+    reset w.origin.n.cpu ≡ false → halted w.origin.n → Gentle w.origin.n
+waiting {ch} {prg} {w = w} f off old awake hold =
+    let a = w.origin.n in
+    let g = flow {ch = ch} f off in
+    let code = (rom prg w.old.regs f.feed.accepted).0 in
+    let same : w.old.regs.pc ≡ a.cpu.pc = elim f.link [
+        inl eq ↦ ap (λ r. r.pc) eq
+      | inr boot ↦
+            let due : reset a.cpu ≡ true = rw (boot.0, boot.1) refl in absurd (grind only (due, awake)) ] in
+    let far : is_ppu_status a.cpu.pc ≡ false = grind only (code.0, same) in
+    let ask : is_ppu_status (bus_addr (pins a)) ≡ false = rw (pc a f.edge) far in
+    gentle a (g.mute [] w.origin fresh) (g.small [] w.origin fresh) old (λ go. absurd (hold go)) (λ _. ask)

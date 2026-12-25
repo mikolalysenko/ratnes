@@ -1,0 +1,131 @@
+-- What holds of the flags behind an NMI at the end of every console cycle, for any program.
+-- No read of the status register keeps the vertical blank flag down for longer than the
+-- cycle it is in: a read that would hide the flag is one whose cycle still holds the tick.
+-- So nothing has to be remembered of the operation before.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/PPU_registers
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.cart.types use Ntsc, Region
+from Rattle.lift.crate.proofs.BankDueCycle use Keeps, Stages, reads, sampled, stages
+from Rattle.lift.crate.proofs.BankDueDots use
+    Closed, Counts, Dark, Fresh, Hidden, Near, Settled, dark, fresh, near, settled
+from Rattle.lift.crate.proofs.BankDueView use View, Within, at, line, on, view
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Divider use Running
+from Rattle.lift.crate.proofs.R1Hook use Pin, after
+from Rattle.lift.specs.R1 use LegalInput, Point
+from Rattle.nes.specs.Clock use count_by
+from Rattle.nes.specs.MemoryMap use ppu_moment
+from Rattle.nes.specs.NesCycle use CpuHooks
+from Rattle.nes.types use Input, Nes, clock-Clock as Clock
+from Rattle.ppu.specs.Registers use reg_misses_set
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use eqb, false, ltb, true, ◌&&◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use subst, sym, ◌∙◌
+
+pub always : (P : View → Type 0) → Closed P → Counts (λ _. P)
+always P keep = (λ _ _ h. h, λ _. keep)
+
+-- A closed property that the access leaves alone goes through the whole cycle.
+pub carry : (P : View → Type 0) → Closed P → (ch : CpuHooks) (b : Point) (i : Input) →
+    Running b.n → Pin ch b.n.cpu → LegalInput i → Keeps P b.n → P (view b.n.ppu) →
+    P (view (sampled ch b i)) × P (view (after ch b i).ppu)
+carry P keep ch b i live pin ok gentle start =
+    let s = stages ch b i live pin ok in
+    let f = always P keep in
+    let x = s.pre (λ _. P) f start in
+    let y = gentle s.x.ppu s.y.ppu (ppu_moment s.x.region s.x.clock) s.bus x in
+    let v = subst P (sym s.same) (s.mid (λ _. P) f y) in
+    (v, s.post (λ _. P) f v)
+
+few : (w : ℕ) → (ltb 0 (count_by w 7 4) ≡ true → w ≤ 7) × (ltb 1 (count_by w 7 4) ≡ true → w + 4 ≤ 7)
+few w = elim (cases-bit (ltb 7 w)) [
+    inl far ↦ rw far (λ bad. absurd (grind only bad), λ bad. absurd (grind only bad))
+  | inr in-time ↦ elim (cases-bit (ltb (7 - w) 4)) [
+        inl one ↦ rw (in-time, one) (λ _. grind only in-time, λ bad. absurd (grind only bad))
+      | inr two ↦
+            let room : 4 ≤ 7 - w = grind only two in
+            rw (in-time, two) (λ _. omega only room, λ _. omega only room) ] ]
+
+hides : (p : Ppu) (r : Region) (c : Clock) → r ≡ Ntsc →
+    (eqb p.scanline 241 && reg_misses_set p (ppu_moment r c)) ≡ true → Hidden p c.ppu_wait 7
+hides p r c ntsc hit =
+    let line : p.scanline ≡ 241 = grind only hit in
+    let seen : reg_misses_set p (ppu_moment r c) ≡ true = grind only hit in
+    let miss : reg_misses_set p (ppu_moment Ntsc c) ≡ true = rw ntsc at seen in
+    let bound = few c.ppu_wait in
+    elim (cases-bit (eqb p.dot 1)) [
+      inl first ↦
+        let x : p.dot ≡ 1 = grind only first in
+        inl (omega only (line, x), bound.0 (grind only (miss, x)))
+    | inr other ↦
+        let x : p.dot ≡ 0 = grind only (miss, other) in
+        inr (omega only (line, x), bound.1 (grind only (miss, x))) ]
+
+settle : (ch : CpuHooks) (b : Point) (i : Input) (s : Stages ch b i) →
+    Settled (view b.n.ppu) → Settled (view (sampled ch b i))
+settle ch b i s start =
+    let f = always Settled settled in
+    let p = s.x.ppu in
+    let q = s.y.ppu in
+    let t = s.bus in
+    let old = s.pre (λ _. Settled) f start in
+    let near-tick = reads b.n && eqb p.scanline 241 && reg_misses_set p (ppu_moment s.x.region s.x.clock) in
+    let done : Settled (view s.u) = elim (cases-bit near-tick) [
+        inl hit ↦
+            let hid = hides p s.x.region s.x.clock s.region.0 (grind only hit) in
+            let moved : Hidden q s.x.clock.ppu_wait 7 = rw t.spot hid in
+            s.late (grind only hit) moved
+      | inr miss ↦ s.mid (λ _. Settled) f
+            (grind only (t.miss, miss, old.0),
+             λ up. elim (cases-bit p.suppress_nmi) [
+                inl was ↦ rw t.spot (old.1 was)
+              | inr fresh ↦
+                    let line : p.scanline ≡ 241 = grind only (t.hush, up, fresh) in
+                    let place : (p.dot ≡ 2) ⊎ (p.dot ≡ 3) = grind only (t.hush, up, fresh, miss) in
+                    (omega only (t.spot, line, place), omega only (t.spot, line, place)) ]) ] in
+    subst Settled (sym s.same) done
+
+pub shade : (n : Nes) → Keeps Dark n
+shade n p q m t old up =
+    let was : p.vblank ≡ true = grind only (t.flag, up) in
+    elim (old was) [
+      inl here ↦ inl (rw t.spot here)
+    | inr start ↦ inr (t.cold ∙ start.0, grind only (t.ctrl, start.0, start.1)) ]
+
+-- The flags between two cycles, and the sample that the CPU keeps of its line.
+pub record Tidy (n : Nes) : Type 0 where
+    pub settled : Settled (view n.ppu)
+    pub dark : Dark (view n.ppu)
+    pub prev : n.cpu.nmi_prev ≡ true → Within 89007 (view n.ppu)
+    pub edge : line (view n.ppu) ≡ true → n.cpu.nmi_prev ≡ false → Within 82187 (view n.ppu)
+
+pub lit-line : (s : View) → Dark s → line s ≡ true → Within 89002 s
+lit-line s dim up = elim (dim (grind only up)) [
+    inl here ↦ here | inr start ↦ absurd (grind only (up, start.1)) ]
+
+pub cycle : (ch : CpuHooks) (b : Point) (i : Input) → Running b.n → Pin ch b.n.cpu →
+    LegalInput i → (after ch b i).cpu.nmi_prev ≡ line (view (sampled ch b i)) →
+    Tidy b.n → Tidy (after ch b i)
+cycle ch b i live pin ok kept old =
+    let s = stages ch b i live pin ok in
+    let z = after ch b i in
+    let e = view (sampled ch b i) in
+    let seen = settle ch b i s old.settled in
+    let dim = carry Dark dark ch b i live pin ok (shade b.n) old.dark in
+    record {
+        settled = s.post (λ _. Settled) (always Settled settled) seen;
+        dark = dim.1;
+        prev = λ up.
+            let here = lit-line e dim.0 (sym kept ∙ up) in
+            let far = s.post (Near 89007) (near 89007 (grind)) (here.0, omega only here.1) in
+            (far.0, omega only far.1);
+        edge = λ up low.
+            let far = s.post (λ k v. (k ≤ 5) × Fresh (line e) k v) (fresh (line e))
+                (omega, λ on. inl on) in
+            elim (far.1 up) [
+              inl was ↦ absurd (grind only (kept, low, was))
+            | inr here ↦ (here.0, omega only here.1) ]
+    }

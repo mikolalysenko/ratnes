@@ -1,0 +1,136 @@
+-- The CPU does not lose an NMI in an instruction. An edge that it has latched stays latched
+-- until the end of the instruction, where the CPU either chooses the NMI or keeps it for the
+-- next one. An edge in any cycle, granted or held, is latched in that cycle.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.CycleStep use Core, PhExec, PhFetch, core_clock_official, exec_clock
+from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, poll_or_spec, poll_spec, sample_lines_spec
+from Rattle.cpu.specs.Live use LiveCpu, exec_clock_live, finish_live, live_step_granted, live_step_official
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Hook use after
+from Rattle.lift.crate.proofs.R1Live use Step, cycle, off, on, state, stop
+from Rattle.lift.crate.proofs.R1Ready use split
+from Rattle.lift.crate.proofs.R1Select use ExecPhase, exec as sampled-before, nmi, signal
+from Rattle.lift.crate.proofs.R1Split use exec as by-mode, step as by-grant, tick-at
+from Rattle.lift.crate.proofs.R1Sticky use Decoded
+from Rattle.lift.specs.R1 use Point, beat, core, owner
+from Rattle.nes.specs.NesCycle use CpuHooks
+from Rattle.nes.types use Input, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, false, true, ◌≡◌, ◌⊎◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The NMI is latched, or the CPU has chosen it.
+abbrev pub due : LiveCpu → Bool
+due s = s.lat.nmi_pending || nmi s.core
+
+-- In an instruction, with no interrupt entry under way.
+abbrev pub Plain : LiveCpu → Type 0
+Plain s = (s.core.phase ≡ PhFetch) ⊎ (s.core.phase ≡ PhExec)
+
+abbrev pub Kept : LiveCpu → LiveCpu → LinesState → Type 0
+Kept a z t = (z.lat.nmi_prev ≡ t.nmi) × ((due a || signal a.lat t) ≡ true → due z ≡ true)
+
+abbrev pub Next : LiveCpu → LiveCpu → LinesState → Type 0
+Next a z t = Kept a z t × (stop z.core ≡ false → Plain z)
+
+-- A held cycle leaves the CPU as it is, and still samples the line.
+held : (a : LiveCpu) (d : ℕ) (t : LinesState) → live_step_granted a.core t ≡ false →
+    Kept a (live_step_official a d t) t × ((live_step_official a d t).core ≡ a.core)
+held a d t wait =
+    by-grant (λ z. Kept a z t × (z.core ≡ a.core)) a d t
+        (λ _. ((refl, λ was. grind only was), refl)) (λ go. absurd (grind only (go, wait)))
+
+-- One granted cycle before the sample at its end.
+abbrev Ran : LiveCpu → LiveCpu → Type 0
+Ran a b = (b.lat.nmi_prev ≡ a.lat.nmi_prev) × (a.lat.nmi_pending ≡ true → due b ≡ true)
+    × (stop b.core ≡ false → Plain b)
+
+sample : (a b : LiveCpu) (t : LinesState) → Plain a → Ran a b →
+    Next a (record b { lat = sample_lines_spec b.lat t }) t
+sample a b t plain ran =
+    let calm : nmi a.core ≡ false = elim plain [ inl ph ↦ rw ph refl | inr ph ↦ rw ph refl ] in
+    ((refl, λ was. elim (cases-bit a.lat.nmi_pending) [
+        inl old ↦ grind only (ran.1 old)
+      | inr new ↦ grind only (was, new, calm, ran.0) ]), ran.2)
+
+finish : (c : Core) (l : IntLatches) → l.nmi_pending ≡ true → due (finish_live c l) ≡ true
+finish c l old = elim (cases-bit l.run_nmi) [
+    inl picked ↦ rw picked refl
+  | inr passed ↦ elim (cases-bit l.run_irq) [
+        inl irq ↦ rw (passed, irq) (grind only old)
+      | inr free ↦ rw (passed, free) (grind only old) ] ]
+
+ends : (c : Core) (l : IntLatches) → stop (finish_live c l).core ≡ true
+ends c l = elim (cases-bit l.run_nmi) [
+    inl picked ↦ rw picked refl
+  | inr passed ↦ elim (cases-bit l.run_irq) [
+        inl irq ↦ rw (passed, irq) refl | inr free ↦ rw (passed, free) refl ] ]
+
+running : ExecPhase → (a : LiveCpu) (d : ℕ) → a.core.phase ≡ PhExec →
+    Ran a (exec_clock_live a.core a.lat d)
+running phase a d at =
+    let c = a.core in
+    let l = a.lat in
+    let u = exec_clock c d in
+    let p = poll_spec l c.p in
+    let q = poll_or_spec l c.p in
+    let R : LiveCpu → Type 0 = λ b. (l.nmi_pending ≡ true → due b ≡ true) × (stop b.core ≡ false → Plain b) in
+    let over : (m : IntLatches) → (l.nmi_pending ≡ true → m.nmi_pending ≡ true) → R (finish_live u m) =
+        λ m same. (λ old. finish u m (same old), λ busy. absurd (grind only (busy, ends u m))) in
+    let on : (m : IntLatches) → (l.nmi_pending ≡ true → m.nmi_pending ≡ true) → R (record { core = u; lat = m }) =
+        λ m same. (λ old. grind only (same old), λ _. elim (phase c d at) [ inl go ↦ inr go | inr end ↦ inl end ]) in
+    let all : R (exec_clock_live c l d) = by-mode R c l d
+        (λ _ _ _. over p (λ h. h)) (λ _ _ _. on p (λ h. h))
+        (λ _ _ _ _. over l (λ h. h)) (λ _ _ _ _. on l (λ h. h))
+        (λ _ _ _. over q (λ h. h)) (λ _ _. over p (λ h. h)) (λ _ _. on l (λ h. h)) in
+    ((sampled-before phase a d at).0, all.0, all.1)
+
+granted : ExecPhase → (a : LiveCpu) (d : ℕ) (t : LinesState) → Plain a →
+    (a.core.phase ≡ PhFetch → Decoded d) → live_step_granted a.core t ≡ true →
+    Next a (live_step_official a d t) t
+granted phase a d t plain known go =
+    by-grant (λ z. Next a z t) a d t (λ wait. absurd (grind only (wait, go))) (λ _. elim plain [
+        inl ph ↦
+            let k = known ph in
+            let b : LiveCpu = record a { core = core_clock_official a.core d } in
+            let exec : b.core.phase ≡ PhExec = rw (ph, k.1, k.2) refl in
+            tick-at (λ z. Next a z t) a d t PhFetch ph
+                (sample a b t (inl ph) (refl, λ old. grind only old, λ _. inr exec))
+      | inr ph ↦ tick-at (λ z. Next a z t) a d t PhExec ph
+            (sample a (exec_clock_live a.core a.lat d) t (inr ph) (running phase a d ph)) ])
+
+abbrev pub After : CpuHooks → Point → Input → (LiveCpu → LiveCpu → LinesState → Type 0) → Type 0
+After ch b i R = R (state b.n.cpu) (state (after ch b i).cpu) (cycle ch (beat b i)).lines
+
+pub waits : (ch : CpuHooks) (b : Point) (i : Input) → Step ch b i → (owner b.n ≡ Owner.Cpu → ⊥) →
+    After ch b i Kept
+waits ch b i step hold =
+    let x = beat b i in
+    let cy = cycle ch x in
+    let a = state b.n.cpu in
+    subst (λ z. Kept a z cy.lines) step.clock
+        (held a cy.«data» cy.lines (off ch x step.call hold)).0
+
+pub moves : ExecPhase → (ch : CpuHooks) (b : Point) (i : Input) → Step ch b i →
+    Plain (state b.n.cpu) →
+    (owner b.n ≡ Owner.Cpu → (state b.n.cpu).core.phase ≡ PhFetch → Decoded (cycle ch (beat b i)).«data») →
+    After ch b i Next
+moves phase ch b i step plain known =
+    let x = beat b i in
+    let cy = cycle ch x in
+    let a = state b.n.cpu in
+    subst (λ z. Next a z cy.lines) step.clock (elim (split (owner b.n)) [
+        inl go ↦ granted phase a cy.«data» cy.lines plain (known go) (on ch x step.call go)
+      | inr hold ↦
+            let h = held a cy.«data» cy.lines (off ch x step.call hold) in
+            (h.0, λ _. subst (λ c. (c.phase ≡ PhFetch) ⊎ (c.phase ≡ PhExec)) (sym h.1) plain) ])
+
+-- While the bus is taken from the CPU, it keeps asking for the same access.
+pub pauses : (ch : CpuHooks) (b : Point) (i : Input) → Step ch b i → (owner b.n ≡ Owner.Cpu → ⊥) →
+    core (after ch b i).cpu ≡ core b.n.cpu
+pauses ch b i step hold =
+    let x = beat b i in
+    let cy = cycle ch x in
+    let a = state b.n.cpu in
+    sym (ap (λ z. z.core) step.clock) ∙ (held a cy.«data» cy.lines (off ch x step.call hold)).1

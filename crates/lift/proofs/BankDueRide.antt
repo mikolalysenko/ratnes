@@ -1,0 +1,135 @@
+-- Along an instruction, or through the one cycle in which a DMA holds the CPU between two of
+-- them, with what the CPU does with its NMI line in every cycle.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.cpu.specs.Instructions use Instr
+from Rattle.cpu.types use Fetch
+from Rattle.lift.crate.proofs.BankDueCalm use Every, snoc, unsnoc
+from Rattle.lift.crate.proofs.BankDueCpu use After, Kept, Plain, moves, waits
+from Rattle.lift.crate.proofs.BankDueRun use Wires
+from Rattle.lift.crate.proofs.R1Arbitration use halted
+from Rattle.lift.crate.proofs.R1Divider use Running, reach
+from Rattle.lift.crate.proofs.R1Hook use Pin, after
+from Rattle.lift.crate.proofs.R1Last use first, held
+from Rattle.lift.crate.proofs.R1Live use state, stopped
+from Rattle.lift.crate.proofs.R1Ordinary use fetch
+from Rattle.lift.crate.proofs.R1Propose use any, begin
+from Rattle.lift.crate.proofs.R1Ram use ops-append
+from Rattle.lift.crate.proofs.R1Ready use split
+from Rattle.lift.crate.proofs.R1Reg use rules
+from Rattle.lift.crate.proofs.R1Stream use single
+from Rattle.lift.crate.proofs.R1Tag use normal
+from Rattle.lift.specs.R1 use
+    Beat, Idle, LegalInput, Model, Normal, Open, Point, Window, beat, boundary, core, cpu_trace, final,
+    fresh, grant, log, more, ops, owner, plan
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from RattleGenerated.Prelude use List, [], false, true, ◌∷◌, ◌≡◌
+from std.List use append-nil, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The two sorts of window without an interrupt entry: an instruction, and a held cycle.
+abbrev pub Runs : (ch : CpuHooks) {prg : List ℕ} {m : Model} → Window (nes_cycle_hooks ch) m prg → Type 0
+Runs ch w = (w.origin.n.cpu.phase ≡ Fetch) × (owner w.here.n ≡ Owner.Cpu)
+
+abbrev pub Rests : (ch : CpuHooks) {prg : List ℕ} {m : Model} → Window (nes_cycle_hooks ch) m prg → Type 0
+Rests ch w = halted w.origin.n × (w.here ≡ w.origin) × (w.past ≡ [])
+    × (core (final w).n.cpu ≡ core w.origin.n.cpu)
+
+tail : (xs ys : List BusOp) → any ys ≡ true → any (xs ++ ys) ≡ true
+tail [] ys some = some
+tail (x ∷ xs) ys some = refl
+
+busy : (xs : List Beat) (b : Point) (i : Input) → owner b.n ≡ Owner.Cpu →
+    any (ops (xs ++ [ beat b i ])) ≡ true
+busy xs b i go =
+    let eq : ops (xs ++ [ beat b i ]) ≡ ops xs ++ grant b.n =
+        ops-append xs [ beat b i ] ∙ ap (λ ys. ops xs ++ ys) (append-nil (grant b.n)) in
+    ap any eq ∙ tail (ops xs) (grant b.n) (ap any (single b.n go))
+
+-- An operation that has a kind of its own ends with an access of the CPU's.
+pub begun : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → ((plan w).kind ≡ Idle → ⊥) →
+    ((plan w).kind ≡ begin prg w.old.regs w.origin.n.cpu) × (owner w.here.n ≡ Owner.Cpu)
+begun {ch} {w = w} f active = elim (split (owner w.here.n)) [
+    inl go ↦
+        let some = busy w.past w.here w.input go in
+        (f.feed.choice ∙ (rw (f.done, some) refl), go)
+  | inr hold ↦
+        let none : any (ops (log w)) ≡ false = ap any (held w f.stalls f.edge f.done hold).1 in
+        absurd (active (f.feed.choice ∙ (rw (f.done, none) refl))) ]
+
+pub runs : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → (k : Instr) → (plan w).kind ≡ Normal k → Runs ch w
+runs {ch} {prg} {w = w} f k tag =
+    let b = begun {ch = ch} f (λ idle. absurd (grind only (idle, tag))) in
+    (normal prg w.old.regs w.origin.n.cpu k (sym b.0 ∙ tag), b.1)
+
+pub rests : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → (plan w).kind ≡ Idle → Rests ch w
+rests {ch} {prg} {w = w} f tag =
+    let none : any (ops (log w)) ≡ false =
+        ap any (f.trace ∙ ap (cpu_trace w.old.regs (plan w)) tag) in
+    let hold : halted w.here.n = λ go. absurd (grind only (none, busy w.past w.here w.input go)) in
+    let same = held w f.stalls f.edge f.done hold in
+    let empty : w.past ≡ [] = (first w.flight (ap (λ b. boundary b.n.cpu) same.0 ∙ f.edge)).1 in
+    (subst (λ b. halted b.n) same.0 hold, same.0, empty, same.2)
+
+-- What the CPU did with its NMI line in one cycle.
+abbrev pub Heard : CpuHooks → Beat → Type 0
+Heard ch x = After ch x.a x.input Kept
+
+listen : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → w.origin.n.cpu.phase ≡ Fetch → {b : Point} {xs : List Beat} →
+    Open (nes_cycle_hooks ch) w.origin xs b → Every (Heard ch) xs × Plain (state b.n.cpu)
+listen f ph fresh = (tt, inl (rw ph refl))
+listen {ch} {prg} {w = w} f ph (more {b = b} {xs = xs} {i = i} path ok low) =
+    let old = listen {ch = ch} f ph path in
+    let z = (after ch b i).cpu in
+    let step = moves f.feed.phase ch b i (f.feed.calls xs b i path ok) old.1
+        (fetch ch prg w.old.regs w.origin b xs i f.link f.feed.accepted f.feed.bus path) in
+    (snoc (Heard ch) xs (beat b i) old.0 step.0, step.1 (stopped z z.phase ∙ low))
+
+pub heard : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → Runs ch w → Every (Heard ch) (log w)
+heard {ch} {prg} {w = w} f run =
+    let old = listen {ch = ch} f run.0 w.flight in
+    let b = w.here in
+    let step = moves f.feed.phase ch b w.input (f.feed.calls w.past b w.input w.flight w.valid) old.1
+        (fetch ch prg w.old.regs w.origin b w.past w.input f.link f.feed.accepted f.feed.bus w.flight) in
+    snoc (Heard ch) w.past (beat b w.input) old.0 step.0
+
+pub paused : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → Rests ch w → Every (Heard ch) (log w)
+paused {ch} {w = w} f rest =
+    let b = w.here in
+    let hold : halted b.n = subst (λ a. halted a.n) (sym rest.1) rest.0 in
+    let one = waits ch b w.input (f.feed.calls w.past b w.input w.flight w.valid) hold in
+    snoc (Heard ch) w.past (beat b w.input)
+        (subst (Every (Heard ch)) (sym rest.2) tt) one
+
+-- One step for each cycle of a window, with the facts known of that cycle.
+abbrev pub Move : CpuHooks → (Beat → Type 0) → (Nes → Type 0) → (Nes → Type 0) → Type 0
+Move ch E P Q = (b : Point) (i : Input) → Running b.n → Pin ch b.n.cpu → LegalInput i → E (beat b i) →
+    P b.n → Q (after ch b i)
+
+ride : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg}
+    (E : Beat → Type 0) (P Q : Nes → Type 0) → Wires ch prg w → Move ch E P Q →
+    ((n : Nes) → Q n → P n) → {b : Point} {xs : List Beat} →
+    Open (nes_cycle_hooks ch) w.origin xs b → Every E xs → P w.origin.n → P b.n
+ride E P Q f step back fresh _ start = start
+ride {ch} E P Q f step back (more {b = b} {xs = xs} {i = i} path ok _) all start =
+    let parts = unsnoc E xs (beat b i) all in
+    back (after ch b i) (step b i (reach {ch = ch} rules f.pins f.running path) (f.pins xs b path) ok parts.1
+        (ride {ch = ch} E P Q f step back path parts.0 start))
+
+pub through : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg}
+    (E : Beat → Type 0) (P Q : Nes → Type 0) → Wires ch prg w → Move ch E P Q →
+    ((n : Nes) → Q n → P n) → Every E (log w) → P w.origin.n → Q (final w).n
+through {ch} {w = w} E P Q f step back all start =
+    let parts = unsnoc E w.past (beat w.here w.input) all in
+    step w.here w.input (reach {ch = ch} rules f.pins f.running w.flight) (f.pins w.past w.here w.flight)
+        w.valid parts.1 (ride {ch = ch} E P Q f step back w.flight parts.0 start)
