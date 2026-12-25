@@ -1,0 +1,198 @@
+-- The clock as a gauge: how many cycles have passed since the last tick, from below and from
+-- above. A tick needs a whole frame of cycles, so it can come in few windows only, and a frame
+-- without a tick can not go on for ever. An NMI follows its cause soon, which sets the clock
+-- anew. All this holds while the sample channel is silent, and a certificate has to show that.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.BankFamily use family, given, parts
+from Rattle.lift.crate.proofs.BankFlight use Reader, Speed
+from Rattle.lift.crate.proofs.BankGauge use Gauge
+from Rattle.lift.crate.proofs.BankGuard use views
+from Rattle.lift.crate.proofs.BankLaws use Laws
+from Rattle.lift.crate.proofs.BankPace use Early, Window as Pace, short, stays, turns, waits, window
+from Rattle.lift.crate.proofs.BankRecent use entered, keeps, recent
+from Rattle.lift.crate.proofs.FlatModel use model
+from Rattle.lift.crate.proofs.FlatUnified use inputs
+from Rattle.lift.crate.proofs.R1Assemble use assemble as simulation
+from Rattle.lift.crate.proofs.R1Beam use left, raw
+from Rattle.lift.crate.proofs.R1Cadence use debit
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Device use Block, Parts, assemble as adapter, moment
+from Rattle.lift.crate.proofs.R1Edges use dispatch, physical
+from Rattle.lift.crate.proofs.R1Oam use cap, credit
+from Rattle.lift.crate.proofs.R1Rates use power as launch, raw-limit
+from Rattle.lift.crate.proofs.R1Record use facts
+from Rattle.lift.crate.proofs.R1Stream use grants
+from Rattle.lift.crate.proofs.R1Timer use cost, nmi
+from Rattle.lift.crate.proofs.R1Timing use count
+from Rattle.lift.crate.proofs.R1Widths use Board as Device
+from Rattle.lift.specs.Bank use Chip, view
+from Rattle.lift.specs.Machine use BytesValid, LState
+from Rattle.lift.specs.R1 use
+    Boot, Check, Complete, Idle, Invalid, IsNromPowerOn', Kind, Normal, Plan, TakeIrq, TakeNmi,
+    cpu_trace, final, log, ops, plan, retiring
+from Rattle.nes.specs.NesCycle use CpuHooks
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use Bool, List, cond, false, leb, length, true, ◌||◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use refl, subst
+
+pub record Time : Type 0 where
+    pub lo : ℕ
+    pub hi : ℕ
+
+-- The cycles that the operation itself takes, and those with the sprite DMA that it starts.
+abbrev pub spent : LState → Plan → ℕ
+spent s p = length (cpu_trace s.regs p p.kind)
+
+abbrev pub price : LState → Plan → ℕ
+price s p = cost (cpu_trace s.regs p p.kind)
+
+abbrev pub least : ℕ → ℕ → ℕ
+least a b = cond (leb a b) a b
+
+-- No more than this can have passed: a whole frame and a sprite DMA.
+abbrev pub full : ℕ
+full = 30295
+
+abbrev pub hit : Plan → Bool
+hit p = p.early || p.late
+
+abbrev pub next : Time → LState → Plan → Time
+next t s p = cond (hit p)
+    (record { lo = 0; hi = least (t.hi + price s p - short) full })
+    (record { lo = t.lo + spent s p; hi = least (t.hi + price s p) (cond (nmi p.kind) 3840 full) })
+
+-- When the entry to an NMI is over, at most 3,839 cycles have passed since the tick.
+abbrev pub Fits : Time → LState → Plan → Type 0
+Fits t s p =
+    (hit p ≡ true → short < t.hi + price s p)
+    × (3 * (next t s p).lo ≤ 89342)
+    × (p.late ≡ true → (p.early ≡ false) × (nmi p.kind ≡ false))
+    × (nmi p.kind ≡ true → (hit p ≡ false) × (t.lo + spent s p ≤ 3839))
+
+-- At power-on the beam stands at the top of the picture, at one of nine dots.
+abbrev pub clock : Gauge
+clock = record {
+    Mark = Time; zero = record { lo = 0; hi = 2389 };
+    Asks = λ s. s.dmc_active ≡ false; Fits = Fits; next = next
+}
+
+-- What the clock says of the console between two windows.
+abbrev pub Holds : Time → Nes → Type 0
+Holds t n = (3 * t.lo + raw n.ppu + debit n ≤ 89342) × Early t.hi n × (recent n ≡ true)
+
+one-debit : (n : Nes) → debit n ≤ 1
+one-debit n = grind
+
+under : (n : Nes) → left n.ppu ≤ raw n.ppu
+under n = grind
+
+capped : (hi : ℕ) (n : Nes) → Early hi n → Early (least hi full) n
+capped hi n early = elim (cases-bit (leb hi full)) [
+    inl low ↦ rw low early
+  | inr high ↦ rw high (omega only (cap n.dma n.apu.odd_cycle)) ]
+
+entry : (hi : ℕ) (n : Nes) → 77823 + 3 * credit n ≤ left n.ppu → Early hi n →
+    Early (least hi 3840) n
+entry hi n room early = elim (cases-bit (leb hi 3840)) [
+    inl low ↦ rw low early
+  | inr high ↦ rw high (omega only room) ]
+
+served : (k : Kind) → nmi k ≡ true → k ≡ TakeNmi
+served TakeNmi _ = refl
+served (Normal _) bad = grind only bad
+served TakeIrq bad = grind only bad
+served Boot bad = grind only bad
+served Idle bad = grind only bad
+served Invalid bad = grind only bad
+
+ticks : (p : Plan) → (p.late ≡ true → p.early ≡ false) →
+    ((hit p ≡ true) × (count p ≡ 1)) ⊎ ((hit p ≡ false) × (count p ≡ 0))
+ticks p order = elim (cases-bit p.late) [
+    inl on ↦ let first = order on in inl (rw (on, first) refl, rw (on, first) refl)
+  | inr off ↦ elim (cases-bit p.early) [
+      inl on ↦ inl (rw (off, on) refl, rw (off, on) refl)
+    | inr dry ↦ inr (rw (off, dry) refl, rw (off, dry) refl) ] ]
+
+-- A window with a tick.
+struck : (t : Time) (a z : Nes) (len c : ℕ) → Holds t a → Pace a z len c 1 →
+    (short < t.hi + c) × (3 * 0 + raw z.ppu + debit z ≤ 89342) × Early (least (t.hi + c - short) full) z
+struck t a z len c old pace =
+    let paid = waits a z t.hi len c 1 pace old.1 omega in
+    (paid, omega only (raw-limit z, one-debit z),
+        capped (t.hi + c - short) z (turns a z t.hi len c pace old.1))
+
+-- A window without one.
+passed : (t : Time) (a z : Nes) (len c work : ℕ) → Holds t a → Pace a z len c 0 → work ≤ len →
+    Speed a z len 0 →
+    (3 * (t.lo + work) + raw z.ppu + debit z ≤ 89342) × Early (least (t.hi + c) full) z
+passed t a z len c work old pace small fast =
+    (omega only (old.0, small, fast), capped (t.hi + c) z (stays a z t.hi len c pace old.1))
+
+-- The clock from one window to the next.
+pub kept : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → w.old.dmc_active ≡ false →
+    Speed w.origin.n (final w).n (length (log w)) (count (plan w)) →
+    (t : Time) → Holds t w.origin.n →
+    Fits t w.old (plan w) × Holds (next t w.old (plan w)) (final w).n
+kept {check} {ch} {prg} d w c off fast t old =
+    let a = w.origin.n in
+    let z = (final w).n in
+    let s = w.old in
+    let p = plan w in
+    let len = length (log w) in
+    let f = facts check prg s p p.kind (ops (log w)) z.cpu (retiring w) (d.cpu w) in
+    let bus : ops (log w) ≡ cpu_trace s.regs p p.kind = (f.effect c.0 c.1).0 in
+    let clock = (moment d w c).clock in
+    let pace : Pace a z len (price s p) (count p) =
+        subst (λ xs. Pace a z len (cost xs) (count p)) bus (window d w c off) in
+    let work : spent s p ≤ len = subst (λ xs. length xs ≤ len) bus (grants (log w)).0 in
+    let fresh = keeps d w c off old.2 in
+    let order : p.late ≡ true → (p.early ≡ false) × (nmi p.kind ≡ false) =
+        λ on. (clock.order.1 on, clock.late on) in
+    elim (ticks p clock.order.1) [
+      inl on ↦
+        let x = struck t a z len (price s p) old
+            (subst (Pace a z len (price s p)) on.1 pace) in
+        let no-entry : nmi p.kind ≡ false = elim (cases-bit (nmi p.kind)) [
+            inl took ↦ absurd (omega only (on.1, (entered d w c off old.2 (served p.kind took)).1))
+          | inr plain ↦ plain ] in
+        ((λ _. x.0, rw on.0 omega, order, λ took. grind only (took, no-entry)),
+            rw on.0 (x.1, x.2, fresh))
+    | inr dry ↦
+        let quick = subst (Speed a z len) dry.1 fast in
+        let x = passed t a z len (price s p) (spent s p) old
+            (subst (Pace a z len (price s p)) dry.1 pace) work quick in
+        elim (cases-bit (nmi p.kind)) [
+          inr plain ↦
+            ((λ on. grind only (on, dry.0), rw dry.0 (omega only x.0), order, λ took. grind only (took, plain)),
+                rw (dry.0, plain) (x.0, x.1, fresh))
+        | inl took ↦
+            let room = (entered d w c off old.2 (served p.kind took)).0 in
+            let soon : t.lo + spent s p ≤ 3839 = omega only (x.0, room, under z) in
+            ((λ on. grind only (on, dry.0), rw dry.0 (omega only x.0), order, λ _. (dry.0, soon)),
+                rw (dry.0, took) (x.0, entry (t.hi + price s p) z room
+                    (stays a z t.hi len (price s p) (subst (Pace a z len (price s p)) dry.1 pace) old.1),
+                    fresh)) ] ]
+
+-- The clock is right at power-on.
+pub begins : (prg : List ℕ) (n : Nes) → IsNromPowerOn' prg n → Holds clock.zero n
+begins prg n on =
+    let beam = launch prg n on in
+    let none : credit n ≡ 0 = rw on.16.5 refl in
+    let chosen : dispatch n.cpu ≡ false = rw (on.10, on.11) refl in
+    let silent : (physical n).pending ≡ false = grind only (on.14.1, on.14.4, chosen, on.5) in
+    (omega only (beam.2, beam.3), omega only (beam.1, beam.4, none), rw silent refl)
+
+-- The clock is read off any console with a chip that obeys `Laws`.
+unfoldable pub reader : (k : Chip) (law : Laws k) (img : List ℕ) (filled : 0 < length img)
+    (bytes : BytesValid img) (device : Device) (n : Nes) →
+    Reader (family k law img filled bytes device n) clock
+unfolding family simulation adapter views given parts inputs model
+reader k law img filled bytes device n = record {
+    Inv = Holds;
+    keeps = λ r w chip c off fast t old. kept (parts k law img filled bytes device n r) w c off fast t old
+}
