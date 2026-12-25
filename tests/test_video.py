@@ -63,6 +63,7 @@ def parse_pad(tok):
 
 def load_movie(path):
     pads = []
+    lead = 0
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
             s = line.strip()
@@ -72,7 +73,8 @@ def load_movie(path):
             elif s.startswith("|"):
                 segs = s.split("|")
                 pads.append((parse_pad(segs[2]), parse_pad(segs[3])))
-    return pads
+                lead = 1  # FCEUX's power-on frame, which ratnes drops
+    return pads[lead:]
 
 
 def make_palette():
@@ -221,6 +223,16 @@ def main():
                 out.write(vid)
                 out.write(aud)
                 out.write(b"end\n")
+        elif cmd == "skip_movie":
+            n = min(int(parts[1]), len(movie) - cursor)
+            if n <= 0:
+                out.write(b"err end of movie\n")
+            else:
+                cursor += n
+                last_pad0 = movie[cursor - 1][0]
+                frames += n
+                cycles += n * 29780
+                out.write(f"ok skipped {n} {cursor} {frames} {cycles}\n".encode("ascii"))
         elif cmd == "step_n":
             n = int(parts[1])
             frames += n
@@ -415,8 +427,9 @@ class TestMovieUtil(unittest.TestCase):
             info = movie_util.inspect_movie(fm2)
             self.assertEqual(info.fmt, "fm2")
             self.assertEqual(info.region, "pal")
-            self.assertEqual(info.frame_count, 2)
-            self.assertEqual(info.first_start_frame, 1)
+            # The first line of an .fm2 is FCEUX's power-on frame, which the console doesn't have.
+            self.assertEqual(info.frame_count, 1)
+            self.assertEqual(info.first_start_frame, 0)
 
             bk2 = os.path.join(d, "run.bk2")
             with open(bk2, "wb") as f:
@@ -425,6 +438,32 @@ class TestMovieUtil(unittest.TestCase):
             self.assertEqual(binfo.fmt, "bk2")
             self.assertEqual(binfo.frame_count, 20)
             self.assertEqual(binfo.first_start_frame, 5)
+
+    @unittest.skipUnless(RATNES and os.path.exists(RATNES), "needs a built ratnes")
+    def test_fm2_pads_line_up_with_the_emulator(self):
+        """The overlay's pads for an `.fm2` are the ones `ratnes` plays, frame by frame."""
+        header = "version 3\nport0 1\nport1 1\nport2 0\n"
+        lines = ["|1|........|........||"]
+        for k in range(1, 40):
+            pad = "".join(ch if (k * 37 >> n) & 1 else "." for n, ch in enumerate(movie_util.PAD_ORDER))
+            lines.append(f"|{int(k == 7)}|{pad}|{pad if k % 3 == 0 else '........'}||")
+        with tempfile.TemporaryDirectory() as d:
+            fm2, rnm = os.path.join(d, "run.fm2"), os.path.join(d, "run.rnm")
+            with open(fm2, "w", encoding="utf-8") as f:
+                f.write(header + "\n".join(lines) + "\n")
+            done = subprocess.run([RATNES, "movie", "convert", fm2, rnm], capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            ours, played = movie_util.inspect_movie(fm2), movie_util.inspect_movie(rnm)
+            self.assertEqual(ours.pads, played.pads)
+            self.assertEqual((ours.resets, ours.power_cycles), (played.resets, played.power_cycles))
+            self.assertEqual(ours.first_start_frame, played.first_start_frame)
+
+            with open(fm2, "w", encoding="utf-8") as f:
+                f.write(header + "|0|R.......|........||\n")
+            with self.assertRaises(movie_util.MovieUtilError):
+                movie_util.inspect_movie(fm2)
+            refused = subprocess.run([RATNES, "movie", "convert", fm2, rnm], capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
 
     def test_parse_position_and_resolve_range(self):
         fps = presets.region_fps("ntsc")

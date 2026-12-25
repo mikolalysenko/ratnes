@@ -43,7 +43,7 @@ class MovieInfo:
     resets: int
     power_cycles: int
     headers: Dict[str, str]
-    pads: List[Tuple[int, int]]  # per-frame (pad0, pad1) bitmasks
+    pads: List[Tuple[int, int]]  # per-frame (pad0, pad1) bitmasks, as the emulator plays them
 
     @property
     def duration_sec(self) -> float:
@@ -145,11 +145,19 @@ def _parse_rnm_text(text: str, path: str, fmt: str = "rnm") -> MovieInfo:
 
 
 def _parse_fm2_text(text: str, path: str) -> MovieInfo:
+    """Read an `.fm2` the way the emulator does (`crates/movie/src/fm2.rt`).
+
+    FCEUX counts one frame after power-on that the console doesn't have, so the
+    first frame line is dropped, with any reset or power flag on it. Frame k of
+    the result is what the console sees in frame k; without this the overlay
+    would show every button one picture late.
+    """
     headers: Dict[str, str] = {}
     pads: List[Tuple[int, int]] = []
     resets = 0
     power_cycles = 0
     first_start: Optional[int] = None
+    dropped_lead = False
 
     for raw in text.splitlines():
         line = raw.strip()
@@ -159,12 +167,19 @@ def _parse_fm2_text(text: str, path: str) -> MovieInfo:
             segs = line.split("|")
             # Format: |cmd|port0|port1|port2|
             cmd = int(segs[1]) if len(segs) > 1 and segs[1].isdigit() else 0
+            p0 = parse_pad_str(segs[2]) if len(segs) > 2 else 0
+            p1 = parse_pad_str(segs[3]) if len(segs) > 3 else 0
+            if not dropped_lead:
+                dropped_lead = True
+                if p0 or p1:
+                    raise MovieUtilError(
+                        f"{path}: first FM2 frame has buttons pressed; cannot drop power-on lead frame"
+                    )
+                continue
             if cmd & 1:
                 resets += 1
             if cmd & 2:
                 power_cycles += 1
-            p0 = parse_pad_str(segs[2]) if len(segs) > 2 else 0
-            p1 = parse_pad_str(segs[3]) if len(segs) > 3 else 0
             if first_start is None and ((p0 & BTN_START) or (p1 & BTN_START)):
                 first_start = len(pads)
             pads.append((p0, p1))

@@ -160,6 +160,11 @@ yielding an exact master-clock upper bound of **`17,826 frames`** (`17,809` L-st
 **`296 + 12,039,893 / 19,687,500 s`** (`0:04:56.611`, `6,370,407,156` master ticks). All
 `17,868` frames (`36,593,664` RAM bytes) match Mesen 2.1.1 with `0` diffs ([compare.md](compare.md)).
 
+This is the bound for a finish at the axe of 8-4. For a finish of any kind the movie
+[`runs/mario-3416.fm2`](../runs/README.md) gives **`3,416` frames** (`0:56.839`): Start in frame 40,
+victory mode in world 8 at the end of frame 3,455, reached from inside World 1-2, with the whole
+closing text after it.
+
 **Observations 10 — Executable Potential & `3.99 × 10⁹`-Step Attack Campaign (`Measured — NOT proved`: [lift-gap.md](lift-gap.md), [lift-attack.md](lift-attack.md))**
 - **Exact lifted interpreter:** matches console RAM bit-for-bit across **1,030,359 steps** of 20 published runs.
 - **Executable potential:** an executable potential worth **`16,398` L-steps** at the first Start press (`92.1%` of the `17,809`-step record; `16,167` without one optional assumption) survived **`1.0 × 10⁹`** transitions of **L** without falling by more than 1 per step, after adversarial testing broke 21 earlier candidate mechanisms. **Refuted on 2026-12-23:** inputs saved since then make it fall by up to `1,496` in one step in real play, mostly after a death ([lift-gap.md](lift-gap.md#what-has-broken-s5-since)), so the figure is withdrawn, like the earlier `16,945`, until a repaired version exists.
@@ -308,10 +313,10 @@ flowchart BT
     subgraph Game["Layer 3 · Discharged R1, Verified R3 (v1–v3 + --joint Books, T=372) & Potential"]
         G1["+1px W1-1 local bound (6f, CI binary, no CPU hyp) ✓"]
         G2["Theorem R1: R1Console & R1Boundary ✓\n(Discharged on main; all 65,536 shifts + checkpoints)"]
-        G4["Theorem R3: liftcheck RLFT v1–v3 + --joint Books ✓\n(CI liftcheck cc1cd4e9 ACCEPTED 372f any shifts; bracket [372, 17826])"]
+        G4["Theorem R3: liftcheck RLFT v1–v3 + --joint Books ✓\n(CI liftcheck cc1cd4e9 ACCEPTED 372f any shifts;\nany finish [372, 3416], axe [372, 17826])"]
         G3["Play-Phase Potential & Attacks (Measured)\nold potential refuted, in repair · 3.99B attack steps"]
         Certificate["Symbolic --joint / RLFT v3 play certificate\n(372 → T*)"]
-        U1["Upper Bound Witness\nTAS #1715: 17,826f / 17,809 L-steps ✓"]
+        U1["Upper Bound Witnesses\nany finish: runs/mario-3416.fm2, 3,416f ✓\naxe: TAS #1715, 17,826f / 17,809 L-steps ✓"]
     end
 
     Star["T* · Provably Optimal Super Mario Bros."]

@@ -544,7 +544,8 @@ accesses `4,681` distinct RNG seeds (plus the `k = 0` transient). Testing those 
   RNG-independent across 5 distinct RNG seeds.
 
 Accordingly, we did **not** find a delayed-Start + re-timed movie faster than 17,826 frames;
-17,826 remains the tightest upper bound verified by this repository.
+17,826 remains the tightest upper bound verified by this repository for a finish at the axe of 8-4
+(for a finish of any kind it is 3,416 since 25 December 2026, [runs/README.md](../runs/README.md)).
 
 ---
 
