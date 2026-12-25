@@ -18,6 +18,39 @@ At this point, **`ratnes` is effectively a complete, working formal model of the
 
 The console stays strictly game-independent so the same replay, timing, search, and verification tools work on any NES game ([docs/design.md](docs/design.md), [docs/game-analysis.md](docs/game-analysis.md)).
 
+## Best runs
+
+Verified tool-assisted runs found using `ratnes` are published in **[`runs/`](runs/README.md)** (standard `.fm2` where frame-aligned, native `.rnm` where sub-frame inputs or power-on clock phase are required):
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <a href="runs/README.md#1-super-mario-bros--mario-3416fm2-3416-frames-056839"><img src="runs/media/mario-3416.gif" alt="Super Mario Bros. 3,416 frames" width="260"></a><br>
+      <b>Super Mario Bros.</b> — <code>3,416</code> frames (<code>0:56.839</code>)<br>
+      <a href="runs/mario-3416.fm2"><code>runs/mario-3416.fm2</code></a>
+    </td>
+    <td align="center" width="33%">
+      <a href="runs/README.md#2-the-legend-of-zelda--zelda-162rnm-zelda-181rnm-zelda-191rnm"><img src="runs/media/zelda-181.gif" alt="The Legend of Zelda 181 frames" width="260"></a><br>
+      <b>The Legend of Zelda</b> — <code>162</code> / <code>181</code> / <code>191</code> frames (<code>2.7–3.2 s</code>)<br>
+      <a href="runs/zelda-162.rnm"><code>162</code></a> · <a href="runs/zelda-181.rnm"><code>181</code></a> · <a href="runs/zelda-191.rnm"><code>191</code></a> (<code>.rnm</code>)
+    </td>
+    <td align="center" width="33%">
+      <a href="runs/README.md#3-battletoads--battletoads-3349rnm-3349-frames-055725"><img src="runs/media/battletoads-3349.gif" alt="Battletoads 3,349 frames" width="260"></a><br>
+      <b>Battletoads</b> — <code>3,349</code> frames (<code>0:55.725</code>)<br>
+      <a href="runs/battletoads-3349.rnm"><code>runs/battletoads-3349.rnm</code></a>
+    </td>
+  </tr>
+</table>
+
+| Game | Best run | Time (NTSC) | Verified on | Notes |
+| --- | --- | ---: | --- | --- |
+| **Super Mario Bros.** | [`runs/mario-3416.fm2`](runs/mario-3416.fm2) | `0:56.839` (`3,416f`) | `ratnes`, Mesen, FCEUX, `26/26` power-on states | Full closing text inside World 1-2 |
+| **The Legend of Zelda** | [`runs/zelda-162.rnm`](runs/zelda-162.rnm) · [`181`](runs/zelda-181.rnm) · [`191`](runs/zelda-191.rnm) | `2.70` / `3.01` / `3.18 s` | `ratnes`, Mesen 2.1.1 | Sub-frame `.rnm`: staff credits (`162`), whole ending (`181`), main-loop whole ending (`191`) |
+| **Battletoads** | [`runs/battletoads-3349.rnm`](runs/battletoads-3349.rnm) | `0:55.725` (`3,349f`) | proof-checked `ratnes`, `tools/clocked` | Requires `dot-offset 1` (set in `.rnm`); builds on TASVideos `#3528` route |
+| **Contra** | *(in progress — [#55](https://github.com/mikolalysenko/ratnes/issues/55))* | — | — | Level 1 credits-warp search running; no complete run yet |
+
+See **[runs/README.md](runs/README.md)** for full keyframe contact sheets, ROM hashes, caveats, and exact `ratnes run` / `./tools/clip.sh` commands.
+
 ## The NES as equations
 
 ![How the NES works: the processor, picture, sound, bus and cartridges as equations](docs/media/nes-formal-spec.png)
@@ -146,7 +179,7 @@ To verify the independent Lean 4 CPU model locally: `python3 tools/lean/export.p
 ## Documentation
 
 - **Model & hardware:** [design.md](docs/design.md) · [properties.md](docs/properties.md) · [nondeterminism.md](docs/nondeterminism.md) · [boards.md](docs/boards.md) · [disk-system.md](docs/disk-system.md) · [vs-system.md](docs/vs-system.md) · [game-analysis.md](docs/game-analysis.md)
-- **Speedrun research & tools:** [timing.md](docs/timing.md) · [speedrun.md](docs/speedrun.md) · [search.md](docs/search.md) · [video.md](docs/video.md) · [movie-format.md](docs/movie-format.md) · [savestate-format.md](docs/savestate-format.md) · [serve.md](docs/serve.md) · [tools/play](tools/play/README.md) · [tools/video](tools/video/README.md)
+- **Speedrun research & tools:** [runs/](runs/README.md) · [timing.md](docs/timing.md) · [speedrun.md](docs/speedrun.md) · [search.md](docs/search.md) · [video.md](docs/video.md) · [movie-format.md](docs/movie-format.md) · [savestate-format.md](docs/savestate-format.md) · [serve.md](docs/serve.md) · [tools/play](tools/play/README.md) · [tools/video](tools/video/README.md)
 - ***Super Mario Bros.*:** [optimality.md](docs/optimality.md) · [mario-proofs.md](docs/mario-proofs.md) · [lift-gap.md](docs/lift-gap.md) · [lift-attack.md](docs/lift-attack.md) · [mario-coverage.md](docs/mario-coverage.md)
 - **Accuracy & benchmarks:** [comparison.md](docs/comparison.md) · [compare-sweep.md](docs/compare-sweep.md) · [test-roms.md](docs/test-roms.md) · [game-bugs.md](docs/game-bugs.md) · [pinning.md](docs/pinning.md) · [corpus.md](docs/corpus.md)
 - **Proofs & specs:** [proving.md](docs/proving.md) · [semantics.md](docs/semantics.md) · [semantics-r1.md](docs/semantics-r1.md) · [semantics-lift.md](docs/semantics-lift.md) · [semantics-search.md](docs/semantics-search.md) · [lean.md](docs/lean.md)
