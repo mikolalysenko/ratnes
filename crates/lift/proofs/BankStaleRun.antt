@@ -1,0 +1,184 @@
+-- What an instruction does with an NMI that has a cause in an earlier window. An edge that is
+-- on the line when the instruction begins is latched in the cycle that fetches its opcode, and
+-- the CPU polls the latch before the instruction ends. So the entry comes next. Nothing is
+-- asked of what the rest of the instruction reads or stores.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/NMI
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.CycleStep use PhFetch
+from Rattle.cpu.specs.Interrupts use LinesState
+from Rattle.cpu.specs.Live use LiveCpu, live_step_granted, live_step_official
+from Rattle.cpu.types use Fetch
+from Rattle.lift.crate.proofs.BankDueCycle use reads, sampled, sets, stages
+from Rattle.lift.crate.proofs.BankDueDots use Counts, Near
+from Rattle.lift.crate.proofs.BankDueReal use stored
+from Rattle.lift.crate.proofs.BankDueRide use Runs
+from Rattle.lift.crate.proofs.BankDueRun use Wires
+from Rattle.lift.crate.proofs.BankDueView use View, Within, at, dot, line, view
+from Rattle.lift.crate.proofs.R1Arbitration use halted
+from Rattle.lift.crate.proofs.R1Cycle use Local, every
+from Rattle.lift.crate.proofs.R1Divider use Running
+from Rattle.lift.crate.proofs.R1Edges use
+    Ordered, Slice, access, back, dispatch, front, plain, stall, stop as done
+from Rattle.lift.crate.proofs.R1Hook use Pin, after
+from Rattle.lift.crate.proofs.R1Live use cycle, on, state, stop, stopped
+from Rattle.lift.crate.proofs.R1Mark use both
+from Rattle.lift.crate.proofs.R1Oblige use Active, Track, one, track
+from Rattle.lift.crate.proofs.R1Order use Signals
+from Rattle.lift.crate.proofs.R1Ready use pc, split
+from Rattle.lift.crate.proofs.R1Safety use rom
+from Rattle.lift.crate.proofs.R1Select use nmi, signal
+from Rattle.lift.crate.proofs.R1Split use step as by-grant, tick-at
+from Rattle.lift.crate.proofs.R1Sticky use Decoded, Outcome, Waiting
+from Rattle.lift.specs.Machine use is_ppu_status
+from Rattle.lift.specs.R1 use
+    Beat, LegalInput, Model, Open, Point, Window, beat, boundary, final, fresh, more, owner
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, [], false, true, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Without a tick and without a store to the control register no NMI comes to be owed. A read
+-- of the status register and the end of vertical blank only take one away.
+silent : {a b : Signals} {xs : List BusOp} → Slice a xs b → stored xs ≡ false →
+    b.pending ≡ true → a.pending ≡ true
+silent done _ due = due
+silent (stall quiet rest) none due = quiet.2 (silent rest none due)
+silent (access {x = Read a} step rest) none due = step.0.2 (silent rest none due)
+silent (access {x = Write a v} step rest) none due =
+    let later = silent rest (grind only none) due in grind only (step.3 later, none)
+
+pub nothing-new : {a b : Signals} {xs : List BusOp} {early late : Bool} → Ordered a xs b early late →
+    early ≡ false → late ≡ false → stored xs ≡ false → b.pending ≡ true → a.pending ≡ true
+nothing-new (plain body) _ _ none due = silent body none due
+nothing-new (front _ _ _ _) bad _ _ _ = absurd (grind only bad)
+nothing-new (back _ _ _ _) _ bad _ _ = absurd (grind only bad)
+
+-- Close behind the tick a line that is high stays high from dot to dot.
+abbrev High : ℕ → ℕ → View → Type 0
+High last k s = Near last k s × (line s ≡ true)
+
+high : (last : ℕ) → last < 89002 → Counts (High last)
+high last small =
+    (λ k s h. ((h.0.0, omega only h.0.1), h.1),
+     λ k p c v ok h.
+        let d = dot p c v ok in
+        let a : (at p ≡ 82182) → ⊥ = λ same. omega only (same, h.0) in
+        let b : (at p ≡ 89002) → ⊥ = λ same. omega only (same, h.0, small) in
+        ((omega only (d.move, h.0, small), omega only (d.move, h.0, small)),
+            grind only (d.flag, d.hush, d.ctrl, a, b, h.1)))
+
+-- So the CPU samples it high in a cycle that leaves the PPU's registers alone.
+samples : (ch : CpuHooks) (b : Point) (i : Input) → Running b.n → Pin ch b.n.cpu → LegalInput i →
+    reads b.n ≡ false → sets b.n ≡ false → Within 82187 (view b.n.ppu) → line (view b.n.ppu) ≡ true →
+    line (view (sampled ch b i)) ≡ true
+samples ch b i live pin ok blind mute here up =
+    let s = stages ch b i live pin ok in
+    let x = s.pre (High 82192) (high 82192 (omega)) ((here.0, omega only here.1), up) in
+    let t = s.bus in
+    let y : High 82197 5 (view s.y.ppu) =
+        ((omega only (t.spot, x.0), omega only (t.spot, x.0)),
+            grind only (t.flag, t.hush, t.ctrl, blind, mute, x.1)) in
+    let u = s.mid (High 82197) (high 82197 (omega)) y in
+    (subst (High 82197 0) (sym s.same) u).1
+
+-- The fetch of an opcode, with an edge on the line.
+opens : (a : LiveCpu) (d : ℕ) (t : LinesState) → a.core.phase ≡ PhFetch →
+    live_step_granted a.core t ≡ true → Decoded d → signal a.lat t ≡ true →
+    Outcome (live_step_official a d t)
+opens a d t ph go known hit =
+    by-grant Outcome a d t (λ bad. absurd (grind only (bad, go))) (λ _.
+        tick-at Outcome a d t PhFetch ph (rw (ph, known.1, known.2)
+            (λ _. (grind only hit, inr (refl, λ _ bad. absurd (grind only bad))),
+             λ bad. absurd (grind only bad))))
+
+-- What `one` of R1Oblige says of a cycle that begins with the NMI latched.
+abbrev Goes : CpuHooks → Point → Input → Type 0
+Goes ch b i =
+    (boundary (after ch b i).cpu ≡ false → Waiting (state (after ch b i).cpu))
+    × (boundary (after ch b i).cpu ≡ true → dispatch (after ch b i).cpu ≡ true)
+
+-- What the first cycle of the instruction finds.
+record Start (ch : CpuHooks) (a : Point) : Type 0 where
+    pub track : Track ch a
+    pub live : Running a.n
+    pub pin : Pin ch a.n.cpu
+    pub go : owner a.n ≡ Owner.Cpu
+    pub fetch : a.n.cpu.phase ≡ Fetch
+    pub blind : reads a.n ≡ false
+    pub mute : sets a.n ≡ false
+    pub here : Within 82187 (view a.n.ppu)
+    pub up : line (view a.n.ppu) ≡ true
+    pub low : a.n.cpu.nmi_prev ≡ false
+
+begins : (ch : CpuHooks) (a : Point) → Start ch a → (i : Input) → LegalInput i → Goes ch a i
+begins ch a s i ok =
+    let x = beat a i in
+    let cy = cycle ch x in
+    let z = (after ch a i).cpu in
+    let local = s.track.calls [] a i fresh ok in
+    let edge = ap (λ q. stop q.core) local.clock ∙ stopped z z.phase in
+    let seen = samples ch a i s.live s.pin ok s.blind s.mute s.here s.up in
+    let ph : (state a.n.cpu).core.phase ≡ PhFetch = rw s.fetch refl in
+    let hit : signal (state a.n.cpu).lat cy.lines ≡ true = grind only (seen, s.low) in
+    let out = opens (state a.n.cpu) cy.«data» cy.lines ph (on ch x local.call s.go)
+        (s.track.code [] a i fresh s.go ph) hit in
+    (λ skip. subst Waiting local.clock (out.0 (edge ∙ skip)),
+     λ end. sym (both z z.phase).0 ∙ sym (ap (λ q. nmi q.core) local.clock) ∙ out.1 (edge ∙ end))
+
+each : {ch : CpuHooks} {a b : Point} {xs : List Beat} → Start ch a → Open (nes_cycle_hooks ch) a xs b →
+    ((b ≡ a) × (xs ≡ [])) ⊎ Active b
+each s fresh = inl (refl, refl)
+each {ch} {a} s (more {b = b} {xs = xs} {i = i} path ok skip) = elim (each {ch = ch} s path) [
+    inl same ↦
+        let step : Goes ch b i = subst (λ p. Goes ch p i) (sym same.0) (begins ch a s i ok) in
+        inr (step.0 skip)
+  | inr have ↦ inr ((one {ch = ch} s.track xs b i path ok have).0 skip) ]
+
+ends : {ch : CpuHooks} {prg : List ℕ} {m : Model} (w : Window (nes_cycle_hooks ch) m prg) →
+    Start ch w.origin → owner w.here.n ≡ Owner.Cpu → boundary (final w).n.cpu ≡ true →
+    dispatch (final w).n.cpu ≡ true
+ends {ch} w s go end = elim (each {ch = ch} s w.flight) [
+    inl same ↦
+        let step : Goes ch w.here w.input =
+            subst (λ p. Goes ch p w.input) (sym same.0) (begins ch w.origin s w.input w.valid) in
+        step.1 end
+  | inr have ↦ (one {ch = ch} s.track w.past w.here w.input w.flight w.valid have).1 go end ]
+
+-- A window whose first cycle is a held one ends there.
+stuck : {h : CycleHooks} {a z : Point} {xs : List Beat} → Local h a → boundary a.n.cpu ≡ true →
+    halted a.n → Open h a xs z → z ≡ a
+stuck calls edge hold fresh = refl
+stuck {h} {a} calls edge hold (more {b = b} {xs = xs} {i = i} path ok inside) =
+    let same = stuck calls edge hold path in
+    let pause = (every calls edge xs b i path ok).holds (subst (λ p. halted p.n) (sym same) hold) in
+    let before = ap (λ p. boundary p.n.cpu) same ∙ edge in
+    absurd (grind only (before, pause.0, inside))
+
+-- An instruction that begins with an edge on the line ends with the NMI chosen.
+pub caught : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → Runs ch w → Within 82187 (view w.origin.n.ppu) →
+    line (view w.origin.n.ppu) ≡ true → w.origin.n.cpu.nmi_prev ≡ false →
+    dispatch (final w).n.cpu ≡ true
+caught {ch} {prg} {w = w} f run here up low =
+    let a = w.origin in
+    let go : owner a.n ≡ Owner.Cpu = elim (split (owner a.n)) [
+        inl mine ↦ mine
+      | inr hold ↦
+            let same = stuck f.stalls f.edge hold w.flight in
+            absurd (hold (sym (ap (λ p. owner p.n) same) ∙ run.1)) ] in
+    let code = (rom prg w.old.regs f.feed.accepted).0 in
+    let same : w.old.regs.pc ≡ a.n.cpu.pc = elim f.link [
+        inl eq ↦ ap (λ r. r.pc) eq | inr boot ↦ absurd (grind only (boot.0, run.0)) ] in
+    let far : is_ppu_status a.n.cpu.pc ≡ false = grind only (code.0, same) in
+    let ask = pc a.n f.edge in
+    let first : Start ch a = record {
+        track = track ch prg w.old.regs a f.feed.phase f.feed.mode f.feed.calls f.link f.feed.accepted f.feed.bus;
+        live = f.running; pin = f.pins [] a fresh; go = go; fetch = run.0;
+        blind = rw (go, ask) far; mute = rw (go, ask) refl;
+        here = here; up = up; low = low
+    } in
+    ends {ch = ch} w first run.1 f.done

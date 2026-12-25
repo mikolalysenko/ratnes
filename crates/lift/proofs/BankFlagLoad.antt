@@ -1,0 +1,168 @@
+-- Where an instruction reads its operand, and which of its bus reads that is. An instruction
+-- with an index may read one address more on the way, and a store reads none of its own, so
+-- only this one read is the byte that the instruction works on.
+-- https://www.nesdev.org/wiki/CPU_addressing_modes
+from Prim.Native.Nat use ℕ, suc, ◌%◌
+from Rattle.cpu.specs.Bus use access_tail_bus, trace_instr_bus
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write, trace_instr
+from Rattle.cpu.specs.Instructions use
+    Instr, MAbs, MAbx, MAby, MIzx, MIzy, Mem, Mode, Op, Regs, State, abs_addr, abx_addr, aby_addr, apply_rmw,
+    is_rmw, is_store, izx_addr, izy_addr, store_byte, wrap16_add
+from Rattle.lift.crate.proofs.R1Bus use dummy
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Read use oracle
+from Rattle.lift.crate.proofs.R1Samples use Seen, chosen, sample, slot
+from Rattle.lift.specs.Machine use LState, Pads, is_joy0, is_joy1, is_ppu_status, is_prg_addr, is_ram_addr
+from RattleGenerated.Prelude use Bool, List, [], cond, false, length, true, ◌∷◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The address of the operand, from the registers and the memory that the instruction read. In
+-- the modes left out it is never a register of the PPU, but for the pointer of an indirect
+-- jump, of which nothing is said here.
+abbrev pub target : Regs → Mode → Mem → ℕ
+target r MAbs m = abs_addr (m (wrap16_add r.pc 1)) (m (wrap16_add r.pc 2))
+target r MAbx m = abx_addr (m (wrap16_add r.pc 1)) (m (wrap16_add r.pc 2)) r.x
+target r MAby m = aby_addr (m (wrap16_add r.pc 1)) (m (wrap16_add r.pc 2)) r.y
+target r MIzx m = izx_addr m (m (wrap16_add r.pc 1)) r.x
+target r MIzy m = izy_addr m (m (wrap16_add r.pc 1)) r.y
+target _ _ _ = 0
+
+abbrev size : Op → ℕ
+size op = cond (is_rmw op) 3 1
+
+-- The end of a trace on the memory, as `trace_instr` has it.
+abbrev tail : State → Op → ℕ → List BusOp
+tail s op a =
+    cond (is_store op) (Write a (store_byte s.regs op) ∷ [])
+        (cond (is_rmw op)
+            (Read a ∷ Write a (s.mem a) ∷ Write a (apply_rmw s.regs op (s.mem a)).1 ∷ [])
+            (Read a ∷ []))
+
+long-bus : (r : Regs) (op : Op) (a k : ℕ) (rd : Mem) → is_store op ≡ false →
+    length (access_tail_bus r op a k rd) ≡ size op
+long-bus r op a k rd load = elim (cases-bit (is_rmw op)) [
+    inl both ↦ rw (load, both) refl | inr one ↦ rw (load, one) refl ]
+
+long : (s : State) (op : Op) (a : ℕ) → is_store op ≡ false → length (tail s op a) ≡ size op
+long s op a load = elim (cases-bit (is_rmw op)) [
+    inl both ↦ rw (load, both) refl | inr one ↦ rw (load, one) refl ]
+
+head : (s : State) (op : Op) (a : ℕ) → is_store op ≡ false → Seen (tail s op a) 0 a
+head s op a load = elim (cases-bit (is_rmw op)) [
+    inl both ↦ rw (load, both) refl | inr one ↦ rw (load, one) refl ]
+
+grown : (b : Bool) (x : BusOp) (xs ys : List BusOp) (n : ℕ) → length xs ≡ n → length ys ≡ n →
+    length (cond b (x ∷ xs) ys) ≡ cond b (suc n) n
+grown true x xs ys n a _ = ap suc a
+grown false x xs ys n _ b = b
+
+equal : (b c : Bool) (n : ℕ) → cond b (suc n) n ≡ cond c (suc n) n → b ≡ c
+equal true true n _ = refl
+equal false false n _ = refl
+equal true false n bad = absurd (omega only bad)
+equal false true n bad = absurd (omega only bad)
+
+third : (x y z u : BusOp) (xs : List BusOp) (b : Bool) (a : ℕ) → Seen xs 0 a →
+    Seen (x ∷ y ∷ z ∷ cond b (u ∷ xs) xs) (cond b 4 3) a
+third x y z u xs true a here = here
+third x y z u xs false a here = here
+
+fourth : (x y z v u : BusOp) (xs : List BusOp) (b : Bool) (a : ℕ) → Seen xs 0 a →
+    Seen (x ∷ y ∷ z ∷ v ∷ cond b (u ∷ xs) xs) (cond b 5 4) a
+fourth x y z v u xs true a here = here
+fourth x y z v u xs false a here = here
+
+abbrev instr : Op → Mode → Instr
+instr op mo = record { op = op; mode = mo }
+
+abbrev state : Regs → Mem → State
+state r m = record { regs = r; mem = m }
+
+-- The same trace, once from the bytes in the order of the reads and once from the memory.
+abbrev pub Same : Regs → Op → Mode → Mem → Mem → Type 0
+Same r op mo rd m = trace_instr_bus r (instr op mo) rd ≡ trace_instr (state r m) (instr op mo)
+
+abbrev pub Lands : Regs → Op → Mode → Mem → Mem → Type 0
+Lands r op mo rd m = Seen (trace_instr_bus r (instr op mo) rd) (slot r op mo rd) (target r mo m)
+
+-- Both traces are of one length, so they agree on the extra read of an index.
+absolute : (r : Regs) (op : Op) (rd m : Mem) (a b u v i : ℕ) (x y z : BusOp) → is_store op ≡ false →
+    let d = dummy op (abs_addr (rd 1) (rd 2)) i in
+    let e = dummy op (abs_addr (m (wrap16_add r.pc 1)) (m (wrap16_add r.pc 2))) i in
+    let bus = x ∷ y ∷ z ∷ cond d (Read u ∷ access_tail_bus r op a 4 rd) (access_tail_bus r op a 3 rd) in
+    bus ≡ (x ∷ y ∷ z ∷ cond e (Read v ∷ tail (state r m) op b) (tail (state r m) op b)) →
+    Seen bus (cond d 4 3) b
+absolute r op rd m a b u v i x y z load same =
+    let d = dummy op (abs_addr (rd 1) (rd 2)) i in
+    let e = dummy op (abs_addr (m (wrap16_add r.pc 1)) (m (wrap16_add r.pc 2))) i in
+    let n = size op in
+    let four = access_tail_bus r op a 4 rd in
+    let three = access_tail_bus r op a 3 rd in
+    let t = tail (state r m) op b in
+    let bus = x ∷ y ∷ z ∷ cond d (Read u ∷ four) three in
+    let end : length (cond d (Read u ∷ four) three) ≡ length (cond e (Read v ∷ t) t) =
+        omega only (ap length same) in
+    let one : d ≡ e = equal d e n
+        (sym (grown d (Read u) four three n (long-bus r op a 4 rd load) (long-bus r op a 3 rd load))
+            ∙ end ∙ grown e (Read v) t t n (long (state r m) op b load) (long (state r m) op b load)) in
+    subst (λ j. Seen bus (cond j 4 3) b) (sym one)
+        (subst (λ xs. Seen xs (cond e 4 3) b) (sym same)
+            (third x y z (Read v) t e b (head (state r m) op b load)))
+
+indirect : (r : Regs) (op : Op) (rd : Mem) (s : State) (a b u v p q : ℕ) (x y z w : BusOp) → is_store op ≡ false →
+    let d = dummy op p r.y in
+    let e = dummy op q r.y in
+    let bus = x ∷ y ∷ z ∷ w ∷ cond d (Read u ∷ access_tail_bus r op a 5 rd) (access_tail_bus r op a 4 rd) in
+    (x' y' z' w' : BusOp) →
+    bus ≡ (x' ∷ y' ∷ z' ∷ w' ∷ cond e (Read v ∷ tail s op b) (tail s op b)) →
+    Seen bus (cond d 5 4) b
+indirect r op rd s a b u v p q x y z w load x' y' z' w' same =
+    let d = dummy op p r.y in
+    let e = dummy op q r.y in
+    let n = size op in
+    let five = access_tail_bus r op a 5 rd in
+    let four = access_tail_bus r op a 4 rd in
+    let t = tail s op b in
+    let bus = x ∷ y ∷ z ∷ w ∷ cond d (Read u ∷ five) four in
+    let end : length (cond d (Read u ∷ five) four) ≡ length (cond e (Read v ∷ t) t) =
+        omega only (ap length same) in
+    let one : d ≡ e = equal d e n
+        (sym (grown d (Read u) five four n (long-bus r op a 5 rd load) (long-bus r op a 4 rd load))
+            ∙ end ∙ grown e (Read v) t t n (long s op b load) (long s op b load)) in
+    subst (λ j. Seen bus (cond j 5 4) b) (sym one)
+        (subst (λ xs. Seen xs (cond e 5 4) b) (sym same)
+            (fourth x' y' z' w' (Read v) t e b (head s op b load)))
+
+-- The operand's read stands where `slot` says, at the address that `target` says.
+pub lands : (r : Regs) (op : Op) (mo : Mode) (rd m : Mem) → is_store op ≡ false →
+    is_ppu_status (target r mo m) ≡ true → Same r op mo rd m → Lands r op mo rd m
+lands r op MAbs rd m load hit same = subst (λ xs. Seen xs 3 (target r MAbs m)) (sym same)
+    (head (state r m) op (target r MAbs m) load)
+lands r op MAbx rd m load hit same = absolute r op rd m _ (target r MAbx m) _ _ r.x _ _ _ load same
+lands r op MAby rd m load hit same = absolute r op rd m _ (target r MAby m) _ _ r.y _ _ _ load same
+lands r op MIzx rd m load hit same = subst (λ xs. Seen xs 5 (target r MIzx m)) (sym same)
+    (head (state r m) op (target r MIzx m) load)
+lands r op MIzy rd m load hit same =
+    indirect r op rd (state r m) _ (target r MIzy m) _ _ _ _ _ _ _ _ load _ _ _ _ same
+lands r op _ rd m load hit same = absurd (grind only hit)
+
+register : (prg : List ℕ) (s : LState) (p : Pads) (raw : Mem) (a : ℕ) → is_ppu_status a ≡ true →
+    oracle prg s p raw a ≡ raw a % 256
+register prg s p raw a hit =
+    let r : is_ram_addr a ≡ false = grind only hit in
+    let c : is_prg_addr a ≡ false = grind only hit in
+    let j : is_joy0 a ≡ false = grind only hit in
+    let k : is_joy1 a ≡ false = grind only hit in
+    rw (r, c, j, k) refl
+
+-- What the memory says at the address of a status register: the low byte of that read.
+pub holds : (prg : List ℕ) (s : LState) (p : Pads) (op : Op) (mo : Mode) (rd m : Mem) →
+    is_ppu_status (target s.regs mo m) ≡ true →
+    chosen prg s p op mo rd (target s.regs mo m) ≡ rd (slot s.regs op mo rd) % 256
+holds prg s p op MAbs rd m hit = register prg s p (sample s.regs op MAbs rd) (target s.regs MAbs m) hit
+holds prg s p op MAbx rd m hit = register prg s p (sample s.regs op MAbx rd) (target s.regs MAbx m) hit
+holds prg s p op MAby rd m hit = register prg s p (sample s.regs op MAby rd) (target s.regs MAby m) hit
+holds prg s p op MIzx rd m hit = register prg s p (sample s.regs op MIzx rd) (target s.regs MIzx m) hit
+holds prg s p op MIzy rd m hit = register prg s p (sample s.regs op MIzy rd) (target s.regs MIzy m) hit
+holds prg s p op _ rd m hit = absurd (grind only hit)

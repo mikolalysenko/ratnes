@@ -1,0 +1,206 @@
+-- A gauge that knows when no NMI can come. An NMI has a cause: the tick, or a store to the
+-- control register, which may switch NMIs on while the vertical blank flag is up. It comes
+-- soon after that or not at all: at most one more operation runs between the window with the
+-- cause and the entry, whatever that operation reads or stores. A read of the status register
+-- may take the NMI away, but nothing can put it off.
+-- The mark counts the operations that may still begin before an entry is too late, and the
+-- entry itself: 2 behind a cause, 1 behind the next operation, then 0.
+-- https://www.nesdev.org/wiki/NMI
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.cpu.specs.ClockFn use cpu_clock_fn
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.cpu.specs.Instructions use Instr
+from Rattle.lift.crate.proofs.BankClock use hit
+from Rattle.lift.crate.proofs.BankDueFamily use feeds
+from Rattle.lift.crate.proofs.BankDueReal use stored
+from Rattle.lift.crate.proofs.BankDueRide use runs
+from Rattle.lift.crate.proofs.BankDueRun use Feed, wires
+from Rattle.lift.crate.proofs.BankDueState use opened, tidy, tidy-keeps, tidy-start
+from Rattle.lift.crate.proofs.BankDueTake use chooses, rests-chosen, takes
+from Rattle.lift.crate.proofs.BankDueView use line, view as picture
+from Rattle.lift.crate.proofs.BankFamily use family, given, parts
+from Rattle.lift.crate.proofs.BankFlight use Reader
+from Rattle.lift.crate.proofs.BankGauge use Gauge
+from Rattle.lift.crate.proofs.BankGuard use views
+from Rattle.lift.crate.proofs.BankLaws use Laws
+from Rattle.lift.crate.proofs.BankStaleRun use caught, nothing-new
+from Rattle.lift.crate.proofs.FlatModel use model
+from Rattle.lift.crate.proofs.FlatUnified use inputs
+from Rattle.lift.crate.proofs.R1Assemble use assemble as simulation
+from Rattle.lift.crate.proofs.R1Cleared use clean
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Device use Block, Parts, assemble as adapter, moment
+from Rattle.lift.crate.proofs.R1Edges use dispatch, physical
+from Rattle.lift.crate.proofs.R1Nmi use Events
+from Rattle.lift.crate.proofs.R1Timer use nmi
+from Rattle.lift.crate.proofs.R1Widths use Board as Device
+from Rattle.lift.specs.Bank use Chip, view
+from Rattle.lift.specs.Machine use BytesValid, LState
+from Rattle.lift.specs.R1 use
+    Boot, Check, Complete, Idle, Invalid, IsNromPowerOn', Kind, Normal, Plan, TakeIrq, TakeNmi, cpu_trace,
+    final, log, ops, plan
+from Rattle.nes.specs.NesCycle use CpuHooks
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use Bool, List, cond, false, length, true, ⊤, ◌≡◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, ◌∙◌
+
+-- A window that may leave an NMI behind.
+abbrev pub cause : LState → Plan → Bool
+cause s p = hit p || stored (cpu_trace s.regs p p.kind)
+
+abbrev pub spent : ℕ → Kind → ℕ
+spent zero _ = 0
+spent (suc m) (Normal _) = m
+spent (suc m) _ = suc m
+
+abbrev pub next : ℕ → LState → Plan → ℕ
+next m s p = cond (nmi p.kind) 0 (cond (cause s p) 2 (spent m p.kind))
+
+abbrev pub Fits : ℕ → LState → Plan → Type 0
+Fits m s p = p.kind ≡ TakeNmi → 0 < m
+
+abbrev pub stale : Gauge
+stale = record { Mark = ℕ; zero = 0; Asks = λ _. ⊤; Fits = Fits; next = next }
+
+-- At 0 no NMI is latched and no edge is on the line. At 1 one that is owed has been chosen.
+abbrev pub Left : ℕ → Nes → Type 0
+Left zero n = (physical n).pending ≡ false
+Left (suc zero) n = (physical n).pending ≡ true → dispatch n.cpu ≡ true
+Left (suc (suc _)) n = ⊤
+
+-- What the gauge says of the console between two windows.
+abbrev pub Holds : ℕ → Nes → Type 0
+Holds m n = (tidy n ≡ true) × (n.cpu.run_nmi ≡ false) × Left m n
+
+chosen-owed : (n : Nes) → dispatch n.cpu ≡ true → (physical n).pending ≡ true
+chosen-owed n have = grind only have
+
+none : (n : Nes) → ((physical n).pending ≡ true → ⊥) → (physical n).pending ≡ false
+none n bad = elim (cases-bit (physical n).pending) [ inl up ↦ absurd (bad up) | inr off ↦ off ]
+
+-- No cause: what is owed at the end was owed at the start.
+older : (a z : Nes) (p : Plan) (k : Kind) (xs : List BusOp) → Events a z p k xs → hit p ≡ false →
+    stored xs ≡ false → (physical z).pending ≡ true → (physical a).pending ≡ true
+older a z p (Normal _) xs event dry mute = nothing-new event.0 (grind only dry) (grind only dry) mute
+older a z p Idle xs event dry mute = nothing-new event.0 (grind only dry) (grind only dry) refl
+older a z p Boot xs event dry mute = nothing-new event.0 (grind only dry) (grind only dry) refl
+older a z p TakeIrq xs event dry mute = nothing-new event.0 (grind only dry) (grind only dry) refl
+older a z p TakeNmi xs event dry mute = λ due. absurd (grind only (event.5, due))
+older a z p Invalid xs event dry mute = absurd event
+
+-- An instruction that begins with an NMI owed ends with the NMI chosen.
+polled : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    tidy w.origin.n ≡ true → w.origin.n.cpu.run_nmi ≡ false → (k : Instr) → (plan w).kind ≡ Normal k →
+    (physical w.origin.n).pending ≡ true → dispatch (final w).n.cpu ≡ true
+polled {ch = ch} d w c feed ok clear k tag due =
+    let a = w.origin.n in
+    let f = wires d w c feed in
+    let run = runs {ch = ch} f k tag in
+    let plain : dispatch a.cpu ≡ false = rw run.0 refl in
+    elim (cases-bit a.cpu.nmi_pending) [
+      inl have ↦ chooses d w c feed (grind only have) k tag
+    | inr empty ↦
+        let up : line (picture a.ppu) ≡ true = grind only (due, plain, clear, empty) in
+        let low : a.cpu.nmi_prev ≡ false = grind only (due, plain, clear, empty) in
+        caught {ch = ch} f run ((opened a ok).0.edge up low) up low ]
+
+-- The windows without a cause.
+fades : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    (m : ℕ) → Holds m w.origin.n →
+    ((physical (final w).n).pending ≡ true → (physical w.origin.n).pending ≡ true) →
+    (q : Kind) → (plan w).kind ≡ q → nmi q ≡ false → Left (spent m q) (final w).n
+fades d w c feed zero old back q tag _ =
+    none (final w).n (λ due. grind only (back due, old.2))
+fades d w c feed (suc zero) old back (Normal k) tag _ = none (final w).n (λ due.
+    elim (takes d w c feed (old.2 (back due))) [
+        inl entry ↦ grind only (entry, tag) | inr idle ↦ grind only (idle, tag) ])
+fades d w c feed (suc (suc zero)) old back (Normal k) tag _ = λ due.
+    polled d w c feed old.0 old.1 k tag (back due)
+fades d w c feed (suc (suc (suc _))) old back (Normal k) tag _ = tt
+fades d w c feed (suc zero) old back Idle tag _ = λ due.
+    rests-chosen d w c feed (old.2 (back due)) tag
+fades d w c feed (suc zero) old back Boot tag _ = λ due.
+    absurd (elim (takes d w c feed (old.2 (back due))) [
+        inl entry ↦ grind only (entry, tag) | inr idle ↦ grind only (idle, tag) ])
+fades d w c feed (suc zero) old back TakeIrq tag _ = absurd (feed.never tag)
+fades d w c feed (suc zero) old back Invalid tag _ = absurd (c.0 tag)
+fades d w c feed (suc zero) old back TakeNmi tag bad = absurd (grind only bad)
+fades d w c feed (suc (suc _)) old back Idle tag _ = tt
+fades d w c feed (suc (suc _)) old back Boot tag _ = tt
+fades d w c feed (suc (suc _)) old back TakeIrq tag _ = tt
+fades d w c feed (suc (suc _)) old back Invalid tag _ = tt
+fades d w c feed (suc (suc _)) old back TakeNmi tag _ = tt
+
+served : (k : Kind) → nmi k ≡ true → k ≡ TakeNmi
+served TakeNmi _ = refl
+served (Normal _) bad = grind only bad
+served TakeIrq bad = grind only bad
+served Boot bad = grind only bad
+served Idle bad = grind only bad
+served Invalid bad = grind only bad
+
+some : (m : ℕ) (n : Nes) → Left m n → (physical n).pending ≡ true → 0 < m
+some zero n old due = absurd (grind only (old, due))
+some (suc m) n _ _ = omega
+
+-- The three ways of the mark, for any plan.
+entered : (m : ℕ) (s : LState) (p : Plan) (n : Nes) → nmi p.kind ≡ true →
+    (physical n).pending ≡ false → Left (next m s p) n
+entered m s p n took off = rw took off
+
+caused : (m : ℕ) (s : LState) (p : Plan) (n : Nes) → nmi p.kind ≡ false → cause s p ≡ true →
+    Left (next m s p) n
+caused m s p n other on = rw (other, on) tt
+
+uncaused : (m : ℕ) (s : LState) (p : Plan) (n : Nes) → nmi p.kind ≡ false → cause s p ≡ false →
+    Left (spent m p.kind) n → Left (next m s p) n
+uncaused m s p n other dry left = rw (other, dry) left
+
+-- The gauge from one window to the next.
+pub kept : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    (m : ℕ) → Holds m w.origin.n →
+    Fits m w.old (plan w) × Holds (next m w.old (plan w)) (final w).n
+kept {ch = ch} d w c feed m old =
+    let a = w.origin.n in
+    let z = (final w).n in
+    let s = w.old in
+    let p = plan w in
+    let event : Events a z p p.kind (ops (log w)) = (moment d w c).signals.0 in
+    let trace = (wires d w c feed).trace in
+    let entry : p.kind ≡ TakeNmi → (dispatch a.cpu ≡ true) × ((physical z).pending ≡ false) = λ took.
+        let e : Events a z p TakeNmi (ops (log w)) = subst (λ k. Events a z p k (ops (log w))) took event in
+        (e.0, e.5) in
+    let tidy-end = tidy-keeps d w c feed old.0 in
+    let clear-end = clean w feed.phase feed.calls old.1 c.1 in
+    (λ took. some m a old.2 (chosen-owed a (entry took).0),
+     (tidy-end, clear-end, elim (cases-bit (nmi p.kind)) [
+        inl took ↦ entered m s p z took (entry (served p.kind took)).1
+      | inr other ↦ elim (cases-bit (cause s p)) [
+          inl on ↦ caused m s p z other on
+        | inr dry ↦
+            let mute : stored (ops (log w)) ≡ false = ap stored trace ∙ (grind only dry) in
+            let back = older a z p p.kind (ops (log w)) event (grind only dry) mute in
+            uncaused m s p z other dry (fades d w c feed m old back p.kind refl other) ] ]))
+
+-- At power-on NMIs are off and none is latched.
+pub begins : (prg : List ℕ) (n : Nes) → IsNromPowerOn' prg n → Holds stale.zero n
+begins prg n on =
+    let chosen : dispatch n.cpu ≡ false = rw (on.10, on.11) refl in
+    let silent : (physical n).pending ≡ false = grind only (on.14.1, on.14.4, chosen, on.5) in
+    (tidy-start prg n on, grind only silent, silent)
+
+-- The gauge is read off any console with a chip that obeys `Laws`.
+unfoldable pub reader : (k : Chip) (law : Laws k) (img : List ℕ) (filled : 0 < length img)
+    (bytes : BytesValid img) (device : Device) (n : Nes) →
+    Reader (family k law img filled bytes device n) stale
+unfolding family simulation adapter views given parts inputs model
+reader k law img filled bytes device n = record {
+    Inv = λ m n _. Holds m n;
+    keeps = λ r w chip c _ _ m old.
+        kept (parts k law img filled bytes device n r) w c (feeds k law img filled bytes device n r w c) m old
+}

@@ -1,0 +1,150 @@
+-- A clock that gives nothing away. Like `clock` it counts the cycles since the last tick from
+-- below and from above, but a sprite DMA is booked on both sides when it starts, and a tick
+-- keeps what is over instead of setting the lower side to zero. So the distance of the two
+-- sides grows by one cycle for each sprite DMA and by one for each frame, and by no more.
+--
+-- With `e` the cycles since the last tick and `c` those still owed to the sprite DMA, the mark
+-- says `lo <= e + c <= hi`. `loan` is false when nothing can be owed: then the CPU is not held.
+-- A frame has 29,780 or 29,781 cycles. A sprite DMA has 513 or 514 beside the store.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.BankClock use hit, least, price, spent
+from Rattle.lift.crate.proofs.BankFlight use Speed
+from Rattle.lift.crate.proofs.BankGauge use Gauge
+from Rattle.lift.crate.proofs.BankPace use Early, short
+from Rattle.lift.crate.proofs.BankRecent use recent
+from Rattle.lift.crate.proofs.BankSnugDma use Rested, owed
+from Rattle.lift.crate.proofs.R1Beam use left, raw
+from Rattle.lift.crate.proofs.R1Cadence use debit
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Oam use cap, credit
+from Rattle.lift.crate.proofs.R1Rates use raw-limit
+from Rattle.lift.crate.proofs.R1Timer use nmi, oam
+from Rattle.lift.crate.proofs.R1Timing use count
+from Rattle.lift.specs.Machine use LState
+from Rattle.lift.specs.R1 use
+    Boot, Idle, Invalid, Kind, Normal, Plan, TakeIrq, TakeNmi, cpu_trace
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use Bool, cond, false, leb, true, ◌&&◌, ◌||◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use refl
+
+pub record Span : Type 0 where
+    pub lo : ℕ
+    pub hi : ℕ
+    pub loan : Bool
+
+-- Whether the operation of the window stores to $4014, and the least that it costs.
+abbrev pub starts : LState → Plan → Bool
+starts s p = oam false (cpu_trace s.regs p p.kind)
+
+abbrev pub low : LState → Plan → ℕ
+low s p = spent s p + cond (starts s p) 513 0
+
+-- A window of one held cycle, between two operations.
+abbrev pub waits-one : Kind → Bool
+waits-one Idle = true
+waits-one _ = false
+
+abbrev pub lent : Span → LState → Plan → Bool
+lent t s p = starts s p || (t.loan && waits-one p.kind)
+
+-- The longest frame, with a sprite DMA if one can be owed. After the entry to an NMI, much less.
+abbrev pub room : Bool → Kind → ℕ
+room loan k = cond (nmi k) 3840 (cond loan 30295 29781)
+
+abbrev pub next : Span → LState → Plan → Span
+next t s p = cond (hit p)
+    (record {
+        lo = t.lo + low s p - 29781;
+        hi = least (t.hi + price s p - short) (cond (lent t s p) 30295 29781);
+        loan = lent t s p })
+    (record {
+        lo = t.lo + low s p;
+        hi = least (t.hi + price s p) (room (lent t s p) p.kind);
+        loan = lent t s p })
+
+-- A tick needs a whole frame. Without one the lower side stays within a frame. A held cycle
+-- needs a sprite DMA that is owed.
+abbrev pub Fits : Span → LState → Plan → Type 0
+Fits t s p =
+    (hit p ≡ true → short < t.hi + price s p)
+    × ((next t s p).lo ≤ 29780 + cond (lent t s p) 513 0)
+    × (p.late ≡ true → (p.early ≡ false) × (nmi p.kind ≡ false))
+    × (nmi p.kind ≡ true → (hit p ≡ false) × (t.lo + low s p ≤ 3839))
+    × (p.kind ≡ Idle → t.loan ≡ true)
+
+-- At power-on the beam stands at the top of the picture, at one of nine dots.
+abbrev pub snug : Gauge
+snug = record {
+    Mark = Span; zero = record { lo = 2386; hi = 2389; loan = false };
+    Asks = λ s. s.dmc_active ≡ false; Fits = Fits; next = next
+}
+
+-- What the mark says of the console between two windows.
+abbrev pub Holds : Span → Nes → Type 0
+Holds t n =
+    (3 * t.lo + raw n.ppu + debit n ≤ 89342 + 3 * owed n)
+    × Early t.hi n
+    × (recent n ≡ true)
+    × (t.loan ≡ false → credit n ≡ 0)
+    × Rested n.dma
+
+one-debit : (n : Nes) → debit n ≤ 1
+one-debit n = grind
+
+pub under : (n : Nes) → left n.ppu ≤ raw n.ppu
+under n = grind
+
+pub reserve : (n : Nes) → (owed n ≤ 513) × (owed n ≤ credit n)
+reserve n = grind
+
+pub served : (k : Kind) → nmi k ≡ true → k ≡ TakeNmi
+served TakeNmi _ = refl
+served (Normal _) bad = grind only bad
+served TakeIrq bad = grind only bad
+served Boot bad = grind only bad
+served Idle bad = grind only bad
+served Invalid bad = grind only bad
+
+pub ticks : (p : Plan) → (p.late ≡ true → p.early ≡ false) →
+    ((hit p ≡ true) × (count p ≡ 1)) ⊎ ((hit p ≡ false) × (count p ≡ 0))
+ticks p order = elim (cases-bit p.late) [
+    inl on ↦ let first = order on in inl (rw (on, first) refl, rw (on, first) refl)
+  | inr off ↦ elim (cases-bit p.early) [
+      inl on ↦ inl (rw (off, on) refl, rw (off, on) refl)
+    | inr dry ↦ inr (rw (off, dry) refl, rw (off, dry) refl) ] ]
+
+-- With nothing owed, one frame is the most that can have passed. Otherwise 514 cycles more.
+pub capped : (loan : Bool) (hi : ℕ) (n : Nes) → (loan ≡ false → credit n ≡ 0) → Early hi n →
+    Early (least hi (cond loan 30295 29781)) n
+capped true hi n _ early = elim (cases-bit (leb hi 30295)) [
+    inl small ↦ rw small early
+  | inr big ↦ rw big (omega only (cap n.dma n.apu.odd_cycle)) ]
+capped false hi n none early = elim (cases-bit (leb hi 29781)) [
+    inl small ↦ rw small early
+  | inr big ↦ rw big (omega only (none refl)) ]
+
+pub entry : (hi : ℕ) (n : Nes) → 77823 + 3 * credit n ≤ left n.ppu → Early hi n → Early (least hi 3840) n
+entry hi n ample early = elim (cases-bit (leb hi 3840)) [
+    inl small ↦ rw small early
+  | inr big ↦ rw big (omega only ample) ]
+
+-- The lower side, over a window without a tick and over one with it.
+abbrev pub Under : ℕ → Nes → Type 0
+Under lo n = 3 * lo + raw n.ppu + debit n ≤ 89342 + 3 * owed n
+
+pub adds : (lo work len : ℕ) (a z : Nes) → Under lo a → work + owed a ≤ len + owed z → Speed a z len 0 →
+    Under (lo + work) z
+adds lo work len a z old paid fast = omega only (old, paid, fast)
+
+pub wraps : (lo work len : ℕ) (a z : Nes) → Under lo a → work + owed a ≤ len + owed z → Speed a z len 1 →
+    Under (lo + work - 29781) z
+wraps lo work len a z old paid fast = omega only (old, paid, fast, raw-limit z, one-debit z)
+
+pub within : (loan : Bool) (lo : ℕ) (n : Nes) → (loan ≡ false → credit n ≡ 0) → Under lo n →
+    lo ≤ 29780 + cond loan 513 0
+within true lo n _ low = omega only (low, (reserve n).0)
+within false lo n none low = omega only (low, (reserve n).1, none refl)

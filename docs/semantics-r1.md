@@ -1068,8 +1068,32 @@ to the control register, or starts a sprite DMA from the PPU's registers.
 It also starts only once the PPU is known to take the enable bit, that is
 from the first store to the control register behind the second tick. The
 `BankDue` files prove this of the console, cycle by cycle.
-`BankBound.prompted` is the bound with both gauges, and the one to use for
-a game.
+`BankBound.prompted` is the bound with both gauges.
+
+Four more gauges close what those two leave open:
+
+* [`snug`](../crates/lift/proofs/BankSnug.antt) takes the place of
+  `clock`. The two numbers of `clock` are carried on through a tick, and
+  a sprite DMA is booked at both ends: 513 cycles below, 514 above. So
+  the time between two ticks is known to a few cycles and not only to a
+  frame. An idle cycle fits only while a sprite DMA is owed. The gauge
+  does not count them, so a certificate has to treat idle cycles as a
+  loop on the spot.
+* [`flag`](../crates/lift/proofs/BankFlag.antt) says how the vertical
+  blank flag reads. Once a window has read the status register, an
+  instruction that loads from it finds bit 7 clear until the next tick.
+  It also ties the place of a tick inside its window to that read. The
+  extra read that an indexed instruction may make is not covered.
+* [`stale`](../crates/lift/proofs/BankStale.antt) is the other side of
+  `prompt`: an NMI is taken only within two operations of a tick or of a
+  store to the control register.
+* [`awake`](../crates/lift/proofs/BankAwake.antt) says that the CPU
+  leaves RESET once. A window of the kind `Boot` would otherwise fit in
+  any state.
+
+[`BankTight.tight`](../crates/lift/proofs/BankTight.antt) joins the five,
+and `BankTight.tightened` is the bound with it and the one to use for a
+game. It asks the same of the console and the cartridge as `prompted`.
 
 To add a chip, give a `Chip` and prove `Laws` for it. If its registers do
 more than hold a bank number, `Holds true` describes them right after a

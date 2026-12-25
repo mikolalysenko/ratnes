@@ -1,0 +1,174 @@
+-- What one window costs, from below, while the sample channel is silent. An operation is never
+-- interrupted: each of its cycles is an access of its own, and a sprite DMA that it starts
+-- waits for the next read, the fetch of the next opcode. Then the CPU is held for 513 or 514
+-- cycles, each of which is a window by itself, and after them nothing is owed.
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.BankDueCalm use Every, unsnoc
+from Rattle.lift.crate.proofs.BankDueRide use rests as pauses
+from Rattle.lift.crate.proofs.BankDueRun use Wires
+from Rattle.lift.crate.proofs.BankSnugDma use Level, Rested, begun, lasts, leaves, owed, rests
+from Rattle.lift.crate.proofs.R1Arbitration use Rules, halted, pins
+from Rattle.lift.crate.proofs.R1Block use drained
+from Rattle.lift.crate.proofs.R1Channel use Chip, quiet as turn
+from Rattle.lift.crate.proofs.R1Charges use spend, starts
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Hook use after
+from Rattle.lift.crate.proofs.R1Oam use Silent, credit
+from Rattle.lift.crate.proofs.R1Ram use ops-append
+from Rattle.lift.crate.proofs.R1Ready use pc, split
+from Rattle.lift.crate.proofs.R1Stream use All, classify, grants, held, none, single
+from Rattle.lift.crate.proofs.R1Timer use oam
+from Rattle.lift.specs.R1 use
+    Beat, Complete, Idle, LegalInput, Model, Open, Point, Window, beat, boundary, final, fresh, grant, log,
+    more, ops, owner, plan, writing
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, [], cond, false, length, true, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from std.List use append-nil, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The place of the transfer, along the cycles of a window.
+turned : (ch : CpuHooks) {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → w.old.dmc_active ≡ false → (xs : List Beat) (b : Point) (i : Input) →
+    Open (nes_cycle_hooks ch) w.origin xs b → LegalInput i → Rested b.n.dma → Rested (after ch b i).dma
+turned ch f off xs b i path ok old =
+    let quiet = f.mute off xs b path in
+    elim (split (owner b.n)) [
+      inr hold ↦ rests b.n (after ch b i) (f.stalls xs b i path ok) quiet old (λ go. absurd (hold go))
+    | inl go ↦ elim (cases-bit (starts (pins b.n))) [
+        inl hit ↦ λ _. (begun ch b i (f.pins xs b path) ok go hit).1
+      | inr plain ↦ rests b.n (after ch b i) (f.stalls xs b i path ok) quiet old (λ _. plain) ] ]
+
+along : (ch : CpuHooks) {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → w.old.dmc_active ≡ false → {b : Point} {xs : List Beat} →
+    Open (nes_cycle_hooks ch) w.origin xs b → Rested w.origin.n.dma → Rested b.n.dma
+along ch f off fresh old = old
+along ch f off (more {b = b} {xs = xs} {i = i} path ok _) old =
+    turned ch f off xs b i path ok (along ch f off path old)
+
+pub places : (ch : CpuHooks) {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → w.old.dmc_active ≡ false → Rested w.origin.n.dma → Rested (final w).n.dma
+places ch {w = w} f off old =
+    turned ch f off w.past w.here w.input w.flight w.valid (along ch f off w.flight old)
+
+-- What is set aside after the accesses `xs`, if every cycle was one.
+abbrev due : Bool → ℕ
+due started = cond started 514 0
+
+abbrev Granted : List Beat → Type 0
+Granted = Every (λ x. owner x.a.n ≡ Owner.Cpu)
+
+alls : (xs : List Beat) → All xs → Granted xs
+alls [] _ = tt
+alls (x ∷ xs) all = (all.0, alls xs all.1)
+
+longer : (seen : Bool) (xs : List BusOp) (x : BusOp) → oam seen (xs ++ [ x ]) ≡ (oam seen xs || starts x)
+longer seen [] (Read _) = grind
+longer seen [] (Write a _) = refl
+longer seen (Read _ ∷ xs) x = longer seen xs x
+longer seen (Write a _ ∷ xs) x = longer (seen || starts (Write a 0)) xs x
+
+taken : (ch : CpuHooks) {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → w.old.dmc_active ≡ false → (xs : List Beat) (b : Point) (i : Input) →
+    Open (nes_cycle_hooks ch) w.origin xs b → LegalInput i → owner b.n ≡ Owner.Cpu →
+    Level (due (oam false (ops xs))) b.n.dma →
+    Level (due (oam false (ops (xs ++ [ beat b i ])))) (after ch b i).dma
+taken ch f off xs b i path ok go old =
+    let eq : ops (xs ++ [ beat b i ]) ≡ ops xs ++ [ pins b.n ] =
+        ops-append xs [ beat b i ] ∙ ap (λ ys. ops xs ++ ys) (append-nil (grant b.n) ∙ single b.n go) in
+    let sum : oam false (ops (xs ++ [ beat b i ])) ≡ (oam false (ops xs) || starts (pins b.n)) =
+        ap (oam false) eq ∙ longer false (ops xs) (pins b.n) in
+    let goal : Bool → Type 0 = λ t. Level (due t) (after ch b i).dma in
+    elim (cases-bit (starts (pins b.n))) [
+      inl hit ↦
+        let up : oam false (ops (xs ++ [ beat b i ])) ≡ true = sum ∙ (grind only hit) in
+        subst goal (sym up) (begun ch b i (f.pins xs b path) ok go hit)
+    | inr plain ↦
+        let same : oam false (ops (xs ++ [ beat b i ])) ≡ oam false (ops xs) = sum ∙ (grind only plain) in
+        subst goal (sym same)
+            (leaves b.n (after ch b i) (f.stalls xs b i path ok) (f.mute off xs b path) go plain old) ]
+
+run : (ch : CpuHooks) {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → w.old.dmc_active ≡ false → {b : Point} {xs : List Beat} →
+    Open (nes_cycle_hooks ch) w.origin xs b → Granted xs → Level 0 w.origin.n.dma →
+    Level (due (oam false (ops xs))) b.n.dma
+run ch f off fresh _ old = old
+run ch f off (more {b = b} {xs = xs} {i = i} path ok _) all old =
+    let parts = unsnoc (λ x. owner x.a.n ≡ Owner.Cpu) xs (beat b i) all in
+    taken ch f off xs b i path ok parts.1 (run ch f off path parts.0 old)
+
+-- The CPU gets the first cycle only when nothing is owed.
+clear : (n : Nes) → boundary n.cpu ≡ true → Silent n.dma → owner n ≡ Owner.Cpu → Rested n.dma → Level 0 n.dma
+clear n edge quiet go home =
+    let cpu : (dma_step n.dma false n.apu.odd_cycle).1 ≡ Owner.Cpu = rw (pc n edge) at go in
+    let none = drained n.dma n.apu.odd_cycle quiet.0 quiet.1 quiet.2 quiet.3 cpu in
+    (none.0, home none.0, λ g. rw (none.0, none.1) refl)
+
+-- One window from `a` to `z` with the accesses `xs`, in `len` cycles.
+pub record Paid (a z : Nes) (len : ℕ) (xs : List BusOp) (idle : Type 0) : Type 0 where
+    pub low : length xs + cond (oam false xs) 513 0 + owed a ≤ len + owed z
+    pub home : Rested z.dma
+    pub some : idle → 0 < credit a
+    pub clean : oam false xs ≡ false → (credit a ≡ 0) ⊎ (idle → ⊥) → credit z ≡ 0
+
+pub account : (ch : CpuHooks) {prg : List ℕ} {m : Model} (w : Window (nes_cycle_hooks ch) m prg) →
+    Wires ch prg w → Chip w → Complete w → w.old.dmc_active ≡ false → Rested w.origin.n.dma →
+    Paid w.origin.n (final w).n (length (log w)) (ops (log w)) ((plan w).kind ≡ Idle)
+account ch w f chip c off old =
+    let a = w.origin.n in
+    let z = (final w).n in
+    let quiet = f.mute off [] w.origin fresh in
+    let small = (f.stalls [] w.origin w.input fresh w.valid).offset in
+    let owing : halted a → 0 < credit a = λ hold.
+        omega only (spend a.dma (writing (pins a)) a.apu.odd_cycle 0 quiet small hold) in
+    let some : (plan w).kind ≡ Idle → 0 < credit a = λ tag. owing (pauses {ch = ch} f tag).0 in
+    let home = places ch f off old in
+    elim (classify w chip f.edge c off f.trace) [
+      inl pause ↦
+        let empty : ops (log w) ≡ [] =
+            rw (pause.1, pause.2, none (owner a) (pins a) pause.0) refl in
+        let one : length (log w) ≡ 1 = rw pause.2 refl in
+        let tag : (plan w).kind ≡ Idle = f.feed.choice ∙ (rw (f.done, empty) refl) in
+        let hold : halted w.here.n = subst (λ b. halted b.n) (sym pause.1) pause.0 in
+        let there = along ch f off w.flight old in
+        let info = chip.cycle w.past w.here w.input w.flight w.valid in
+        let h = w.here.n in
+        let paid = lasts h.dma (writing (pins h)) h.apu.odd_cycle info.byte
+            (f.mute off w.past w.here w.flight) info.offset there hold in
+        let end = info.finish (λ go. absurd (hold go)) in
+        let step : owed h ≤ 1 + owed z = rw (← end) at paid in
+        let same : owed h ≡ owed a = ap (λ b. owed b.n) pause.1 in
+        record {
+            low = rw (empty, one) (omega only (step, same));
+            home = home; some = some;
+            clean = λ _ why. elim why [
+                inl nil ↦ absurd (omega only (nil, owing pause.0)) | inr busy ↦ absurd (busy tag) ]
+        }
+    | inr all ↦ elim (split (owner a)) [
+        inr hold ↦
+            let rule : Rules (nes_cycle_hooks ch) w.origin = λ xs b i path ok.
+                turn b.n (after ch b i) (chip.cycle xs b i path ok) (f.mute off xs b path) in
+            let same = held rule f.edge hold w.flight in
+            let last = (unsnoc (λ x. owner x.a.n ≡ Owner.Cpu) w.past (beat w.here w.input)
+                (alls (log w) all)).1 in
+            absurd (hold (sym (ap (λ b. owner b.n) same.0) ∙ last))
+      | inl go ↦
+        let parts = unsnoc (λ x. owner x.a.n ≡ Owner.Cpu) w.past (beat w.here w.input)
+            (alls (log w) all) in
+        let start = clear a f.edge quiet go old in
+        let end = taken ch f off w.past w.here w.input w.flight w.valid parts.1
+            (run ch f off w.flight parts.0 start) in
+        let nil : credit a ≡ 0 = start.2 a.apu.odd_cycle in
+        let set : credit z ≡ due (oam false (ops (log w))) = end.2 z.apu.odd_cycle in
+        let size = (grants (log w)).0 in
+        record {
+            low = elim (cases-bit (oam false (ops (log w)))) [
+                inl on ↦ rw (set, on, nil) (omega only size)
+              | inr none-set ↦ rw (set, none-set, nil) (omega only size) ];
+            home = home; some = some;
+            clean = λ dry _. set ∙ (rw dry refl)
+        } ] ]

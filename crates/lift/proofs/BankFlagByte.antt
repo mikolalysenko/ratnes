@@ -1,0 +1,128 @@
+-- Bit 7 of the byte that the CPU gets from the status register is the vertical blank flag as
+-- the access finds it. Here: with the flag down the bit is clear. The sprite bits are taken
+-- again a little later in the cycle, which leaves bit 7 alone.
+-- https://www.nesdev.org/wiki/PPU_registers
+from Prim.Native.Nat use ℕ, bit_and, bit_or, ◌%◌
+from Rattle.cart.types use Region
+from Rattle.cpu.specs.Cycles use Read
+from Rattle.cpu.types use Pins
+from Rattle.lift.crate.proofs.BankDueCycle use reads
+from Rattle.lift.crate.proofs.R1Action use choose
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1ExactPins use selected
+from Rattle.lift.crate.proofs.R1Hook use Pin, before, body, clear
+from Rattle.lift.crate.proofs.R1LineReg use bit, mirror
+from Rattle.lift.crate.proofs.R1Ready use op
+from Rattle.lift.crate.proofs.R1Reply use address, cpu
+from Rattle.lift.crate.proofs.R1Slice use actor, second, updated
+from Rattle.lift.specs.Machine use is_ppu_status
+from Rattle.lift.specs.R1 use Beat, owner
+from Rattle.nes.specs.Clock use timing_spec
+from Rattle.nes.specs.CpuView use is_ppu_status_read_for_spec
+from Rattle.nes.specs.MemoryMap use ppu_moment
+from Rattle.nes.specs.NesCycle use CpuHooks, perform_bus_access_spec, takes_again
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from Rattle.ppu.specs.Registers use reg_misses_set, reg_read_status
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.types use Ppu, registers-Moment as Moment
+from RattleGenerated.Prelude use Bool, cond, eqb, false, leb, ltb, true, ◌&&◌, ◌||◌, ◌≡◌
+from native.Bits use bit_and-bit_or_distrib_right, bit_and-zero, bit_and_assoc
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- Bit 7 is clear.
+abbrev pub Clear : ℕ → Type 0
+Clear x = bit_and x 128 ≡ 0
+
+join : (x y : ℕ) → Clear x → Clear y → Clear (bit_or x y)
+join x y a b = bit_and-bit_or_distrib_right x y 128 ∙ (rw (a, b) refl)
+
+mask : (x m : ℕ) → bit_and m 128 ≡ 0 → Clear (bit_and x m)
+mask x m off = bit_and_assoc x m 128 ∙ ap (bit_and x) off ∙ bit_and-zero x
+
+either : (b : Bool) (x y : ℕ) → Clear x → Clear y → Clear (cond b x y)
+either true x y a _ = a
+either false x y _ b = b
+
+abbrev shown : Ppu → ℕ
+shown p =
+    let s0 = bit_and p.io_latch 31 in
+    let s1 = cond p.vblank (bit_or s0 128) s0 in
+    let s2 = cond p.sprite0_hit (bit_or s1 64) s1 in
+    cond p.sprite_overflow (bit_or s2 32) s2
+
+dark : (p : Ppu) → p.vblank ≡ false → Clear (shown p)
+dark p off =
+    let s0 = bit_and p.io_latch 31 in
+    let s1 = cond p.vblank (bit_or s0 128) s0 in
+    let s2 = cond p.sprite0_hit (bit_or s1 64) s1 in
+    let a : Clear s1 = rw off (mask p.io_latch 31 refl) in
+    let b : Clear s2 = either p.sprite0_hit (bit_or s1 64) s1 (join s1 64 a refl) a in
+    either p.sprite_overflow (bit_or s2 32) s2 (join s2 32 b refl) b
+
+pub status : (p : Ppu) (m : Moment) → p.vblank ≡ false → Clear (reg_read_status p m).1
+status p m off =
+    let t = region_timing p.region in
+    let window = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
+    elim (cases-bit (window && reg_misses_set p m)) [
+      inl one ↦ rw one (dark (record p { suppress_vbl = true; suppress_nmi = true }) off)
+    | inr a ↦ elim (cases-bit (window && (eqb p.dot 2 || eqb p.dot 3))) [
+        inl two ↦ rw (a, two) (dark (record p { suppress_nmi = true }) off)
+      | inr b ↦ rw (a, b) (dark p off) ] ]
+
+-- The second look at the sprite bits.
+again : (x : ℕ) (h o : Bool) → Clear x →
+    Clear (bit_or (bit_and x 159) (bit_or (cond h (bit_and x 64) 0) (cond o 32 0)))
+again x h o low =
+    join (bit_and x 159) (bit_or (cond h (bit_and x 64) 0) (cond o 32 0))
+        (bit_and_assoc x 159 128 ∙ low)
+        (join (cond h (bit_and x 64) 0) (cond o 32 0)
+            (either h (bit_and x 64) 0 (mask x 64 refl) refl) (either o 32 0 refl refl))
+
+answer : (r : Region) (n q : Nes) (a v : ℕ) (i : Input) → is_ppu_status a ≡ true →
+    n.ppu.vblank ≡ false → Clear (cpu r n q a v i)
+answer g n q a v i hit off =
+    let h : leb 8192 a ≡ true = grind only hit in
+    let r : ltb a 8192 ≡ false = grind only hit in
+    let p : ltb a 16384 ≡ true = grind only hit in
+    let s : eqb a 16405 ≡ false = grind only hit in
+    let j : eqb a 16406 ≡ false = grind only hit in
+    let k : eqb a 16407 ≡ false = grind only hit in
+    let two : eqb (bit_and a 7) 2 ≡ true = grind only hit in
+    let same : eqb (bit_and (bit_and a 7) 7) 2 ≡ true = ap (λ x. eqb x 2) (mirror a) ∙ two in
+    rw (r, h, p, s, j, k, same, two) (again (reg_read_status n.ppu (ppu_moment n.region n.clock)).1
+        q.ppu.sprite0_hit q.ppu.sprite_overflow (status n.ppu (ppu_moment n.region n.clock) off))
+
+fetched : (r : Region) (n q : Nes) (f : Pins) (a : ℕ) (k : Owner) (i : Input) →
+    k ≡ Owner.Cpu → op f ≡ Read a → is_ppu_status a ≡ true → n.ppu.vblank ≡ false →
+    let bus = perform_bus_access_spec n k f.addr f.«data» f.write i in
+    Clear (updated q k bus.1 (is_ppu_status_read_for_spec r k f.write f.addr)
+        (takes_again (timing_spec r) k f.write f.addr bus.0)).1
+fetched r n q f a k i grant reading hit off =
+    let p = address f a reading in
+    rw (grant, p.0, p.1) (answer r n q a f.«data» i hit off)
+
+-- The byte of a cycle in which the CPU itself reads the status register.
+pub unlit : (ch : CpuHooks) (x : Beat) (a : ℕ) →
+    Pin ch x.a.n.cpu → owner x.a.n ≡ Owner.Cpu → pins x.a.n ≡ Read a → is_ppu_status a ≡ true →
+    (before ch x.a).ppu.vblank ≡ false → Clear (body ch x.a x.input).2
+unlit ch x a pin granted reading hit off =
+    let f = ch.pins x.a.n.cpu in
+    let n = clear x.a.n in
+    let same = selected x.a.n.cpu f pin.0 in
+    let q = (second n f x.input x.a.out).0 in
+    fetched n.region (before ch x.a) q f a (actor n f) x.input (choose n f same ∙ granted)
+        (same ∙ reading) hit off
+
+-- Such a cycle is one that `reads` counts.
+pub counted : (n : Nes) (a : ℕ) → owner n ≡ Owner.Cpu → pins n ≡ Read a → is_ppu_status a ≡ true →
+    reads n ≡ true
+counted n a granted reading hit = rw (granted, reading) hit
+
+-- The low byte keeps bit 7.
+pub byte : (x : ℕ) → Clear x → Clear (x % 256)
+byte x low =
+    let twice : (x % 256) % 256 ≡ x % 256 = omega in
+    let same = bit (x % 256) ∙ ap (leb 128) twice ∙ sym (bit x) in
+    grind only (same, low)

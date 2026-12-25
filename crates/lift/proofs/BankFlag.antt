@@ -1,0 +1,132 @@
+-- A gauge that knows when the vertical blank flag is down. The flag comes up at the tick only,
+-- and a read of the status register puts it down. So after such a read, and until a window
+-- holds the next tick, every read of the register finds bit 7 clear, and a loop that waits
+-- for the bit goes round. Nothing is said of the byte in a window that holds the tick.
+-- The mark is `true` when the flag is known to be down. At power-on it may be up.
+-- https://www.nesdev.org/wiki/PPU_registers
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌<◌
+from Rattle.cpu.specs.ClockFn use cpu_clock_fn
+from Rattle.cpu.specs.Cycles use trace_nmi
+from Rattle.cpu.specs.Instructions use Instr, Regs, is_store
+from Rattle.lift.crate.proofs.BankClock use hit
+from Rattle.lift.crate.proofs.BankDueFamily use feeds
+from Rattle.lift.crate.proofs.BankDueRun use Feed, wires
+from Rattle.lift.crate.proofs.BankFamily use family, given, parts
+from Rattle.lift.crate.proofs.BankFlagByte use byte
+from Rattle.lift.crate.proofs.BankFlagLoad use holds, lands, target
+from Rattle.lift.crate.proofs.BankFlagRun use blank, lowers
+from Rattle.lift.crate.proofs.BankFlagTold use Told, tells
+from Rattle.lift.crate.proofs.BankFlight use Reader
+from Rattle.lift.crate.proofs.BankGauge use Gauge
+from Rattle.lift.crate.proofs.BankGuard use views
+from Rattle.lift.crate.proofs.BankLaws use Laws
+from Rattle.lift.crate.proofs.FlatModel use model
+from Rattle.lift.crate.proofs.FlatUnified use inputs
+from Rattle.lift.crate.proofs.R1Assemble use assemble as simulation
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Device use Block, Parts, assemble as adapter
+from Rattle.lift.crate.proofs.R1Responses use rd
+from Rattle.lift.crate.proofs.R1Safety use rom
+from Rattle.lift.crate.proofs.R1Samples use Program, slot
+from Rattle.lift.crate.proofs.R1Slots use any, status
+from Rattle.lift.crate.proofs.R1Timer use nmi
+from Rattle.lift.crate.proofs.R1Widths use Board as Device
+from Rattle.lift.specs.Bank use Chip, view
+from Rattle.lift.specs.Machine use BytesValid, LState, is_ppu_status
+from Rattle.lift.specs.R1 use Check, Complete, Kind, Normal, Plan, TakeNmi, cpu_trace, final, log, ops, plan
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use Bool, List, cond, false, length, not, true, ⊤, ◌&&◌, ◌≡◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- Whether the window reads the status register, by any access of its operation.
+abbrev pub looks : LState → Plan → Bool
+looks s p = status (cpu_trace s.regs p p.kind)
+
+-- The address that the operation of the window reads its operand from.
+abbrev pub place : LState → Plan → Instr → ℕ
+place s p k = target s.regs k.mode p.mem
+
+abbrev pub next : Bool → LState → Plan → Bool
+next m s p = cond (hit p) false (m || looks s p)
+
+-- A tick after the accesses belongs to a window that reads the register, one before them to
+-- one that does not. And with the flag down, an instruction that loads from the register
+-- finds bit 7 clear. It has to be said of the address that the instruction itself reads: with
+-- an index there may be one read more, whose byte the memory `p.mem` does not hold.
+abbrev pub Fits : Bool → LState → Plan → Type 0
+Fits m s p =
+    (p.late ≡ true → looks s p ≡ true)
+    × (p.early ≡ true → looks s p ≡ false)
+    × (m ≡ true → hit p ≡ false → (k : Instr) → p.kind ≡ Normal k → is_store k.op ≡ false →
+        is_ppu_status (place s p k) ≡ true → bit_and (p.mem (place s p k)) 128 ≡ 0)
+
+abbrev pub flag : Gauge
+flag = record { Mark = Bool; zero = false; Asks = λ _. ⊤; Fits = Fits; next = next }
+
+-- What the gauge says of the console between two windows.
+abbrev pub Holds : Bool → Nes → Type 0
+Holds m n = m ≡ true → n.ppu.vblank ≡ false
+
+-- The entry to an NMI reads the program and the vector only.
+entry : (r : Regs) → Program r → status (trace_nmi r) ≡ false
+entry r inside =
+    let off : is_ppu_status r.pc ≡ false = grind only inside.0 in rw off refl
+
+quiet-entry : (s : LState) (p : Plan) (k : Kind) → Program s.regs → p.kind ≡ k → nmi k ≡ true → looks s p ≡ false
+quiet-entry s p TakeNmi inside tag _ = rw tag (entry s.regs inside)
+quiet-entry s p _ inside tag bad = absurd (grind only bad)
+
+-- The gauge from one window to the next.
+pub kept : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w → Told ch prg w →
+    (m : Bool) → Holds m w.origin.n →
+    Fits m w.old (plan w) × Holds (next m w.old (plan w)) (final w).n
+kept {check} {ch} {prg} d w c feed told m old =
+    let s = w.old in
+    let p = plan w in
+    let f = wires d w c feed in
+    let some = any (nes_cycle_hooks ch) (log w) in
+    let inside = (rom prg s.regs feed.accepted).0 in
+    let seen : status (ops (log w)) ≡ looks s p = ap status f.trace in
+    let late : p.late ≡ (some && (not (nmi p.kind) && status (ops (log w)))) = refl in
+    let early : p.early ≡ (some && not (not (nmi p.kind) && status (ops (log w)))) = refl in
+    let still : hit p ≡ false → some ≡ false = λ dry. grind only (late, early, dry) in
+    let front : p.early ≡ true → looks s p ≡ false = λ on. elim (cases-bit (nmi p.kind)) [
+        inl took ↦ quiet-entry s p p.kind inside refl took
+      | inr plain ↦ grind only (early, on, plain, seen) ] in
+    let load : m ≡ true → hit p ≡ false → (k : Instr) → p.kind ≡ Normal k → is_store k.op ≡ false →
+            is_ppu_status (place s p k) ≡ true → bit_and (p.mem (place s p k)) 128 ≡ 0 =
+        λ up dry k tag reads at.
+            let t = told k tag in
+            let bus = sym t.0 ∙ f.trace ∙ ap (cpu_trace s.regs p) tag in
+            let spot = lands s.regs k.op k.mode (rd ch (log w)) p.mem reads at bus in
+            let low = blank {ch = ch} f (still dry) (old up) (slot s.regs k.op k.mode (rd ch (log w)))
+                (place s p k) (rw t.0 spot) at in
+            let same : p.mem (place s p k) ≡ rd ch (log w) (slot s.regs k.op k.mode (rd ch (log w))) % 256 =
+                ap (λ f. f (place s p k)) t.1 ∙ holds prg s p.pads k.op k.mode (rd ch (log w)) p.mem at in
+            ap (λ x. bit_and x 128) same ∙ byte (rd ch (log w) (slot s.regs k.op k.mode (rd ch (log w)))) low in
+    let after : Holds (next m s p) (final w).n = elim (cases-bit (hit p)) [
+        inl tick ↦ rw tick (λ bad. absurd (grind only bad))
+      | inr dry ↦ rw dry (λ up. lowers {ch = ch} f (still dry) (elim (cases-bit m) [
+            inl was ↦ inl (old was) | inr no-mark ↦ inr (seen ∙ (grind only (up, no-mark))) ])) ] in
+    ((λ on. grind only (late, on, seen), front, load), after)
+
+-- Nothing is known of the flag at power-on.
+pub begins : (n : Nes) → Holds flag.zero n
+begins n bad = absurd (grind only bad)
+
+-- The gauge is read off any console with a chip that obeys `Laws`.
+unfoldable pub reader : (k : Chip) (law : Laws k) (img : List ℕ) (filled : 0 < length img)
+    (bytes : BytesValid img) (device : Device) (n : Nes) →
+    Reader (family k law img filled bytes device n) flag
+unfolding family simulation adapter views given parts inputs model
+reader k law img filled bytes device n = record {
+    Inv = λ m n _. Holds m n;
+    keeps = λ r w chip c _ _ m old.
+        kept (parts k law img filled bytes device n r) w c (feeds k law img filled bytes device n r w c)
+            (tells k law img filled bytes device n r w c) m old
+}

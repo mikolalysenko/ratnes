@@ -1,0 +1,119 @@
+-- A flag that is known to be down, along the cycles of a window that holds no tick: it stays
+-- down, a read of the status register puts it down, and a byte that the CPU reads from that
+-- register while it is down has bit 7 clear. Also for the cycles in which a DMA holds the CPU.
+-- https://www.nesdev.org/wiki/PPU_registers
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.CycleStep use bus_addr
+from Rattle.lift.crate.proofs.BankDueCalm use Every, unsnoc
+from Rattle.lift.crate.proofs.BankDueCycle use reads
+from Rattle.lift.crate.proofs.BankDueRun use Wires
+from Rattle.lift.crate.proofs.BankFlagByte use Clear, unlit
+from Rattle.lift.crate.proofs.BankFlagDot use meets, quiet
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Divider use reach
+from Rattle.lift.crate.proofs.R1Hook use after
+from Rattle.lift.crate.proofs.R1Origin use point
+from Rattle.lift.crate.proofs.R1Ram use ops-append
+from Rattle.lift.crate.proofs.R1Ready use split
+from Rattle.lift.crate.proofs.R1Reg use rules
+from Rattle.lift.crate.proofs.R1Responses use locate, rd
+from Rattle.lift.crate.proofs.R1Samples use Seen
+from Rattle.lift.crate.proofs.R1Slots use any, status, tick
+from Rattle.lift.crate.proofs.R1Stream use none, single
+from Rattle.lift.specs.Machine use is_ppu_status
+from Rattle.lift.specs.R1 use
+    Beat, LegalInput, Model, Open, Point, Window, beat, final, fresh, grant, log, more, ops, owner, writing
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes
+from RattleGenerated.Prelude use List, [], false, not, true, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from std.List use append-nil, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub Dry : CpuHooks → List Beat → Type 0
+Dry ch = Every (λ x. tick (nes_cycle_hooks ch) x ≡ false)
+
+pub drys : (ch : CpuHooks) (xs : List Beat) → any (nes_cycle_hooks ch) xs ≡ false → Dry ch xs
+drys ch [] _ = tt
+drys ch (x ∷ xs) off = (grind only off, drys ch xs (grind only off))
+
+cut : (P : Beat → Type 0) (xs : List Beat) (y : Beat) (ys : List Beat) → Every P (xs ++ (y ∷ ys)) →
+    Every P xs × P y
+cut P [] y ys all = (tt, all.0)
+cut P (x ∷ xs) y ys all = let rest = cut P xs y ys all.1 in ((all.0, rest.0), rest.1)
+
+together : (xs ys : List BusOp) → status (xs ++ ys) ≡ (status xs || status ys)
+together [] ys = refl
+together (Read a ∷ xs) ys = grind only (together xs ys)
+together (Write _ _ ∷ xs) ys = together xs ys
+
+own : (x : BusOp) → status [ x ] ≡ true → (not (writing x) && is_ppu_status (bus_addr x)) ≡ true
+own (Read a) hit = grind only hit
+own (Write _ _) bad = absurd (grind only bad)
+
+looked : (n : Nes) → status (grant n) ≡ true → reads n ≡ true
+looked n hit = elim (split (owner n)) [
+    inl go ↦ let mine = own (pins n) (ap status (sym (single n go)) ∙ hit) in rw go mine
+  | inr hold ↦ absurd (grind only (ap status (none (owner n) (pins n) hold), hit)) ]
+
+-- Behind the accesses `xs` of a window that began in `a`: the flag is down, or it may still be
+-- up from the start because none of them read the register.
+abbrev Known : Nes → List Beat → Nes → Type 0
+Known a xs n = (n.ppu.vblank ≡ false) ⊎ ((status (ops xs) ≡ false) × (a.ppu.vblank ≡ true))
+
+begin : (n : Nes) → Known n [] n
+begin n = elim (cases-bit n.ppu.vblank) [ inl up ↦ inr (refl, up) | inr off ↦ inl off ]
+
+one : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → (xs : List Beat) (b : Point) (i : Input) → Open (nes_cycle_hooks ch) w.origin xs b →
+    LegalInput i → tick (nes_cycle_hooks ch) (beat b i) ≡ false → Known w.origin.n xs b.n →
+    Known w.origin.n (xs ++ [ beat b i ]) (after ch b i)
+one {ch} {w = w} f xs b i path ok still old =
+    let step = quiet ch b i (reach {ch = ch} rules f.pins f.running path) (f.pins xs b path) ok still in
+    elim old [
+      inl off ↦ inl (step (inl off))
+    | inr before ↦ elim (cases-bit (status (grant b.n))) [
+        inl hit ↦ inl (step (inr (looked b.n hit)))
+      | inr blind ↦
+          let eq : ops (xs ++ [ beat b i ]) ≡ ops xs ++ grant b.n =
+              ops-append xs [ beat b i ] ∙ ap (λ ys. ops xs ++ ys) (append-nil (grant b.n)) in
+          inr (ap status eq ∙ together (ops xs) (grant b.n) ∙ (rw (before.0, blind) refl), before.1) ] ]
+
+along : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → {b : Point} {xs : List Beat} → Open (nes_cycle_hooks ch) w.origin xs b → Dry ch xs →
+    Known w.origin.n xs b.n
+along {w = w} f fresh _ = begin w.origin.n
+along {ch} {w = w} f (more {b = b} {xs = xs} {i = i} path ok _) all =
+    let parts = unsnoc (λ x. tick (nes_cycle_hooks ch) x ≡ false) xs (beat b i) all in
+    one {ch = ch} f xs b i path ok parts.1 (along {ch = ch} f path parts.0)
+
+-- At the end of the window the flag is down, if it was down before or the window read it.
+pub lowers : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → any (nes_cycle_hooks ch) (log w) ≡ false →
+    (w.origin.n.ppu.vblank ≡ false) ⊎ (status (ops (log w)) ≡ true) → (final w).n.ppu.vblank ≡ false
+lowers {ch} {w = w} f still cause =
+    let all = unsnoc (λ x. tick (nes_cycle_hooks ch) x ≡ false) w.past (beat w.here w.input)
+        (drys ch (log w) still) in
+    let end = one {ch = ch} f w.past w.here w.input w.flight w.valid all.1 (along {ch = ch} f w.flight all.0) in
+    elim end [
+      inl off ↦ off
+    | inr up ↦ elim cause [
+        inl low ↦ absurd (grind only (low, up.1)) | inr hit ↦ absurd (grind only (hit, up.0)) ] ]
+
+-- Each byte that the CPU reads from the register in such a window has bit 7 clear.
+pub blank : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → any (nes_cycle_hooks ch) (log w) ≡ false → w.origin.n.ppu.vblank ≡ false →
+    (j a : ℕ) → Seen (ops (log w)) j a → is_ppu_status a ≡ true → Clear (rd ch (log w) j)
+blank {ch} {w = w} f still off j a seen hit =
+    let at = locate ch (log w) j a seen in
+    let x = at.beat in
+    let run = point {ch = ch} w j a at in
+    let all = cut (λ y. tick (nes_cycle_hooks ch) y ≡ false) at.prior x at.later
+        (subst (Dry ch) at.path (drys ch (log w) still)) in
+    let low : x.a.n.ppu.vblank ≡ false = elim (along {ch = ch} f run.0 all.0) [
+        inl set ↦ set | inr up ↦ absurd (grind only (off, up.1)) ] in
+    let pin = f.pins at.prior x.a run.0 in
+    let met = meets ch x.a x.input (reach {ch = ch} rules f.pins f.running run.0) pin run.1 all.1 low in
+    subst Clear (sym at.value) (unlit ch x a pin at.cpu at.read hit met)

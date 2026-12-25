@@ -1,0 +1,181 @@
+-- The sprite DMA from below, while the sample channel is silent. BankPace says that a store
+-- to $4014 costs at most 514 cycles beside its own. Here: it costs at least 513. The CPU is
+-- held at its next read, that cycle halts it, one more may be needed to get in step with the
+-- reads of the DMA, and then come 512 cycles that copy 256 bytes.
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDMA
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.apu.specs.Apu use apu_clock
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.types use Pins
+from Rattle.lift.crate.proofs.BankClock use least
+from Rattle.lift.crate.proofs.R1Action use choose
+from Rattle.lift.crate.proofs.R1After use call, update
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Channel use result
+from Rattle.lift.crate.proofs.R1Charges use starts
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Cycle use Facts
+from Rattle.lift.crate.proofs.R1ExactPins use selected
+from Rattle.lift.crate.proofs.R1Hook use Pin, after, clear
+from Rattle.lift.crate.proofs.R1Oam use Silent, credit, finish, left, next, running
+from Rattle.lift.crate.proofs.R1Ready use op
+from Rattle.lift.crate.proofs.R1Reload use Oam
+from Rattle.lift.crate.proofs.R1Slice use access, actor, first, last, late, retaken, second, updated
+from Rattle.lift.specs.Machine use is_oam_dma
+from Rattle.lift.specs.R1 use LegalInput, Point, owner, writing
+from Rattle.nes.specs.CpuView use is_ppu_status_read_for_spec
+from Rattle.nes.specs.Dma use dma_advance_dmc_trigger, dma_step, dma_step_oam, dma_step_unhalted
+from Rattle.nes.specs.NesCycle use CpuHooks, perform_bus_access_spec
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner, dma-Dma as Dma, dma-DmcPhase as DmcPhase
+from RattleGenerated.Prelude use Bool, eqb, false, not, true, ◌&&◌, ◌||◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- A transfer that does not run stands at the first byte of its page.
+abbrev pub Rested : Dma → Type 0
+Rested d = d.oam_active ≡ false → d.oam_offset ≡ 0
+
+-- At least this many cycles are still owed to the sprite DMA.
+abbrev pub owed : Nes → ℕ
+owed n = least (credit n) 513
+
+moving : (d : Dma) (get : Bool) → d.oam_active ≡ true → Rested (dma_step_oam d get).0
+moving d get run = elim (cases-bit (get && not d.oam_have_byte)) [
+    inl read ↦ rw read (λ off. absurd (grind only (off, run)))
+  | inr a ↦ elim (cases-bit (not get && d.oam_have_byte)) [
+        inr wait ↦ rw (a, wait) (λ off. absurd (grind only (off, run)))
+      | inl write ↦ elim (cases-bit (eqb ((d.oam_offset + 1) % 256) 0)) [
+            inl done ↦ rw (a, write, done) (λ _. grind only done)
+          | inr more ↦ rw (a, write, more) (λ off. absurd (grind only (off, run))) ] ] ]
+
+resting : (d : Dma) (write : Bool) → d.dmc_phase ≡ DmcPhase.Idle → Rested d →
+    d.oam_active ≡ false → Rested (dma_step_unhalted d write).0
+resting d write idle old off = elim (cases-bit (not (d.oam_pending && not d.oam_active) || write)) [
+    inl free ↦ rw (idle, free) old
+  | inr hold ↦
+        let want : d.oam_pending && not d.oam_active ≡ true = grind only hold in
+        rw (idle, hold, want) (λ bad. absurd (grind only bad)) ]
+
+still : (d : Dma) (get : Bool) → Silent d → dma_advance_dmc_trigger d get ≡ d
+still d get quiet = rw (quiet.0, quiet.1, quiet.2, quiet.3) refl
+
+turn : (d : Dma) (write get : Bool) → Silent d → Rested d → Rested (dma_step d write get).0
+turn d write get quiet old = elim (cases-bit d.oam_active) [
+    inl run ↦
+        let go : dma_step d write get ≡ dma_step_oam d get = rw (still d get quiet, quiet.0, run) refl in
+        subst (λ r. Rested r.0) (sym go) (moving d get run)
+  | inr idle ↦
+        let go : dma_step d write get ≡ dma_step_unhalted d write = rw (still d get quiet, quiet.0, idle) refl in
+        subst (λ r. Rested r.0) (sym go) (resting d write quiet.0 old idle) ]
+
+-- A held cycle takes no more than one off what is owed.
+abbrev pub Pays : Dma → Bool → ℕ → Dma × Owner → Type 0
+Pays d get v r = least (left d get) 513 ≤ 1 + least (next r get v) 513
+
+halts : (d : Dma) (write get : Bool) (v : ℕ) → d.dmc_phase ≡ DmcPhase.Idle → d.oam_active ≡ false →
+    Rested d → ((dma_step_unhalted d write).1 ≡ Owner.Cpu → ⊥) →
+    Pays d get v (dma_step_unhalted d write)
+halts d write get v phase idle old hold = elim (cases-bit d.oam_pending) [
+    inr clear ↦ absurd (hold (rw (phase, idle, clear) refl))
+  | inl want ↦ elim (cases-bit write) [
+        inl store ↦ absurd (hold (rw (phase, idle, want, store) refl))
+      | inr read ↦
+            let home = old idle in
+            elim (cases-bit get) [
+              inl one ↦ rw (phase, idle, want, read, home, one) omega
+            | inr two ↦ rw (phase, idle, want, read, home, two) omega ] ] ]
+
+pub lasts : (d : Dma) (write get : Bool) (v : ℕ) → Silent d → d.oam_offset < 256 → Rested d →
+    ((dma_step d write get).1 ≡ Owner.Cpu → ⊥) →
+    Pays d get v (dma_step d write get)
+lasts d write get v quiet small old = elim (cases-bit d.oam_active) [
+    inl run ↦
+        let go : dma_step d write get ≡ dma_step_oam d get = rw (still d get quiet, quiet.0, run) refl in
+        let exact = running d get v run small in
+        λ _. subst (Pays d get v) (sym go) (grind only exact)
+  | inr idle ↦
+        let go : dma_step d write get ≡ dma_step_unhalted d write = rw (still d get quiet, quiet.0, idle) refl in
+        subst (λ r. (r.1 ≡ Owner.Cpu → ⊥) → Pays d get v r) (sym go)
+            (halts d write get v quiet.0 idle old) ]
+
+-- A transfer that waits, or none: nothing is copied yet, and `v` cycles are set aside for it.
+abbrev pub Level : ℕ → Dma → Type 0
+Level v d = (d.oam_active ≡ false) × (d.oam_offset ≡ 0) × ((g : Bool) → left d g ≡ v)
+
+-- A store of the CPU to $4014.
+abbrev Started : Dma → Type 0
+Started = Level 514
+
+store : (n : Nes) (k : Owner) (x v : ℕ) (w : Bool) (i : Input) → k ≡ Owner.Cpu → w ≡ true →
+    is_oam_dma x ≡ true → Started (perform_bus_access_spec n k x v w i).0.dma
+store n k x v w i who write hit =
+    let here : x ≡ 16404 = grind only hit in
+    rw (who, write, here) (refl, refl, λ _. refl)
+
+refresh : (n : Nes) (k : Owner) (v : ℕ) (see again : Bool) → Started n.dma →
+    Started (updated n k v see again).0.dma
+refresh n k v false false ok = ok
+refresh n k v false true ok = ok
+refresh n k v true again ok = ok
+
+moved : {v : ℕ} (d e : Dma) → Oam d e → Level v d → Level v e
+moved d e same ok = (same.0 ∙ ok.0, same.2 ∙ ok.1, λ g. same.1 g ∙ ok.2 g)
+
+order : (f : Pins) (x : BusOp) → op f ≡ x → starts x ≡ true → (f.write ≡ true) × (is_oam_dma f.addr ≡ true)
+order f (Read a) _ bad = absurd (grind only bad)
+order f (Write a v) same hit = elim (cases-bit f.write) [
+    inl store ↦ (store, grind only (store, same, hit)) | inr load ↦ absurd (grind only (load, same)) ]
+
+pub begun : (ch : CpuHooks) (b : Point) (i : Input) → Pin ch b.n.cpu → LegalInput i →
+    owner b.n ≡ Owner.Cpu → starts (pins b.n) ≡ true → Level 514 (after ch b i).dma
+begun ch b i pin ok who go =
+    let n = clear b.n in
+    let f = ch.pins b.n.cpu in
+    let chosen = selected b.n.cpu f pin.0 in
+    let e = late n f i b.out in
+    let k = actor n f in
+    let ask = order f (pins b.n) chosen go in
+    let act = store (first n f b.out).0 k f.addr f.«data» f.write i (choose n f chosen ∙ who) ask.0 ask.1 in
+    let see = is_ppu_status_read_for_spec n.region k f.write f.addr in
+    let patch : Started e.dma =
+        refresh (second n f i b.out).0 k (access n f i b.out).1 see (retaken n f i b.out) act in
+    let v = apu_clock e.apu in
+    let done = moved e.dma (update e.dma e.apu.dmc v.dmc v.odd_cycle) (call e.dma e.apu.dmc v.dmc v.odd_cycle).0.0 patch in
+    subst (λ s. Started s.dma) (sym (last n f i b.out ok.0)) done
+
+same-place : (d : Dma) (k : Owner) (v : ℕ) →
+    ((finish d k v).oam_active ≡ d.oam_active) × ((finish d k v).oam_offset ≡ d.oam_offset)
+same-place d Owner.Cpu v = (refl, refl)
+same-place d Owner.HaltRepeat v = (refl, refl)
+same-place d (Owner.OamRead _) v = (refl, refl)
+same-place d (Owner.OamWrite _) v = (refl, refl)
+same-place d (Owner.DmcRead _) v = (refl, refl)
+
+-- Any other cycle leaves the place of the transfer to the arbitration.
+pub rests : (a z : Nes) (f : Facts a z) → Silent a.dma → Rested a.dma →
+    (owner a ≡ Owner.Cpu → starts (pins a) ≡ false) → Rested z.dma
+rests a z f quiet old other off =
+    let r = (result a).0 in
+    let bus = f.bus.oam other in
+    let same = same-place r (owner a) f.byte in
+    let next = turn a.dma (writing (pins a)) a.apu.odd_cycle quiet old in
+    f.call.0.0.2 ∙ bus.2 ∙ same.1 ∙ next (sym (f.call.0.0.0 ∙ bus.0 ∙ same.0) ∙ off)
+
+-- A cycle that the CPU gets, without a store to $4014, leaves what is set aside.
+free : (d : Dma) (write get : Bool) → Silent d → d.oam_active ≡ false →
+    (dma_step d write get).1 ≡ Owner.Cpu → (dma_step d write get).0 ≡ d
+free d write get quiet idle who =
+    let go : dma_step d write get ≡ dma_step_unhalted d write = rw (still d get quiet, quiet.0, idle) refl in
+    let got : (dma_step_unhalted d write).1 ≡ Owner.Cpu = sym (ap (λ r. r.1) go) ∙ who in
+    ap (λ r. r.0) go ∙ elim (cases-bit (not (d.oam_pending && not d.oam_active) || write)) [
+        inl pass ↦ rw (quiet.0, pass) refl
+      | inr hold ↦ absurd (grind only (rw (quiet.0, hold) at got)) ]
+
+pub leaves : {v : ℕ} (a z : Nes) (f : Facts a z) → Silent a.dma → owner a ≡ Owner.Cpu →
+    starts (pins a) ≡ false → Level v a.dma → Level v z.dma
+leaves a z f quiet who plain old =
+    let same : (result a).0 ≡ a.dma =
+        free a.dma (writing (pins a)) a.apu.odd_cycle quiet old.0 who in
+    let bus : Oam a.dma f.d = rw (same, who) at (f.bus.oam (λ _. plain)) in
+    moved f.d z.dma f.call.0.0 (moved a.dma f.d bus old)
