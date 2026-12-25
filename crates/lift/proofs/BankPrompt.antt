@@ -1,0 +1,179 @@
+-- A second gauge: an NMI that the console owes comes promptly. After a tick with NMIs on, the
+-- operation that holds the tick and at most two more run before the entry, as long as none of
+-- them reads the status register, stores to the control register or starts a sprite DMA from
+-- the PPU's registers. So a loop that waits for the NMI does not turn on for ever.
+-- The gauge keeps how many ticks have passed (up to two), whether the page of the sprite DMA
+-- is known to be a harmless one, whether the machine's enable bit is known to be that of the
+-- PPU (before the end of its warm-up the PPU does not take the bit), and how near the entry is.
+-- https://www.nesdev.org/wiki/NMI
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.cpu.specs.ClockFn use cpu_clock_fn
+from Rattle.cpu.specs.Instructions use Instr
+from Rattle.lift.crate.proofs.BankClock use hit
+from Rattle.lift.crate.proofs.BankDue use Result, coming, step, ticked
+from Rattle.lift.crate.proofs.BankDueCalm use aside, handsoff, pages
+from Rattle.lift.crate.proofs.BankDueFamily use aside-keeps, aside-start, feeds
+from Rattle.lift.crate.proofs.BankDueReal use real, real-keeps, stored
+from Rattle.lift.crate.proofs.BankDueRun use Feed
+from Rattle.lift.crate.proofs.BankDueState use tidy, tidy-keeps, tidy-start
+from Rattle.lift.crate.proofs.BankDueTake use Calm, takes
+from Rattle.lift.crate.proofs.BankDueWarm use capped, warm, warm-keeps, warm-start
+from Rattle.lift.crate.proofs.BankFamily use family, given, parts
+from Rattle.lift.crate.proofs.BankFlight use Reader
+from Rattle.lift.crate.proofs.BankGauge use Gauge
+from Rattle.lift.crate.proofs.BankGuard use views
+from Rattle.lift.crate.proofs.BankLaws use Laws
+from Rattle.lift.crate.proofs.FlatModel use model
+from Rattle.lift.crate.proofs.FlatUnified use inputs
+from Rattle.lift.crate.proofs.R1Assemble use assemble as simulation
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Device use Block, Parts, assemble as adapter
+from Rattle.lift.crate.proofs.R1Edges use enabled
+from Rattle.lift.crate.proofs.R1Record use facts
+from Rattle.lift.crate.proofs.R1Timing use count
+from Rattle.lift.crate.proofs.R1Widths use Board as Device
+from Rattle.lift.specs.Bank use Chip, view
+from Rattle.lift.specs.Machine use BytesValid, LState
+from Rattle.lift.specs.R1 use
+    Boot, Check, Complete, Idle, Invalid, IsNromPowerOn', Kind, Normal, Plan, TakeIrq, TakeNmi,
+    cpu_trace, final, log, ops, plan, retiring, updated
+from Rattle.nes.specs.NesCycle use CpuHooks
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use Bool, List, cond, false, leb, length, true, ⊤, ◌&&◌, ◌||◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, ◌∙◌
+
+pub record Watch : Type 0 where
+    pub ticks : ℕ
+    pub apart : Bool
+    pub agreed : Bool
+    -- Zero says nothing. One: only the entry can come. Each more allows one operation more.
+    pub owed : ℕ
+
+abbrev pub calm : Watch → LState → Plan → Bool
+calm m s p =
+    let xs = cpu_trace s.regs p p.kind in m.apart && handsoff xs && pages xs
+
+abbrev pub less : ℕ → Kind → ℕ
+less zero _ = 0
+less (suc o) (Normal _) = o
+less (suc o) Idle = suc o
+less (suc o) _ = 0
+
+abbrev pub owing : Watch → LState → Plan → ℕ
+owing m s p = cond (calm m s p)
+    (cond (hit p) (cond (m.agreed && s.nmi_enabled) 3 0) (less m.owed p.kind)) 0
+
+abbrev pub next : Watch → LState → Plan → Watch
+next m s p =
+    let xs = cpu_trace s.regs p p.kind in
+    record {
+        ticks = capped (m.ticks + count p); apart = m.apart && pages xs;
+        agreed = m.agreed || (leb 2 m.ticks && stored xs); owed = owing m s p
+    }
+
+abbrev pub Fits : Watch → LState → Plan → Type 0
+Fits m s p = m.owed ≡ 1 → (k : Instr) → p.kind ≡ Normal k → ⊥
+
+abbrev pub prompt : Gauge
+prompt = record {
+    Mark = Watch; zero = record { ticks = 0; apart = true; agreed = false; owed = 0 };
+    Asks = λ s. s.dmc_active ≡ false; Fits = Fits; next = next
+}
+
+abbrev pub Near : ℕ → Nes → Type 0
+Near zero n = ⊤
+Near (suc k) n = coming k n ≡ true
+
+-- What the gauge says of the console between two windows.
+abbrev pub Holds : Watch → Nes → LState → Type 0
+Holds m n s =
+    (tidy n ≡ true) × (warm m.ticks n ≡ true) × (m.apart ≡ true → aside n ≡ true)
+    × (real m.agreed n s ≡ true) × Near m.owed n
+
+nearer : (k : ℕ) (z : Nes) (q : Kind) → Result k z q → Near (less (suc k) q) z
+nearer k z TakeNmi _ = tt
+nearer k z Idle have = have
+nearer zero z (Normal _) bad = absurd bad
+nearer (suc k) z (Normal _) have = have
+nearer k z Boot bad = absurd bad
+nearer k z TakeIrq bad = absurd bad
+nearer k z Invalid bad = absurd bad
+
+fewer : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    Calm {ch = ch} w → (o : ℕ) → Near o w.origin.n → Near (less o (plan w).kind) (final w).n
+fewer d w c feed still zero _ = tt
+fewer d w c feed still (suc k) have =
+    nearer k (final w).n (plan w).kind (step d w c feed still k have)
+
+-- With nothing left but the entry, no operation runs.
+barred : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    (o : ℕ) → Near o w.origin.n → o ≡ 1 → (k : Instr) → (plan w).kind ≡ Normal k → ⊥
+barred d w c feed o have one k tag =
+    let last : coming 0 w.origin.n ≡ true = subst (λ i. Near i w.origin.n) one have in
+    elim (takes d w c feed (grind only last)) [
+        inl entry ↦ grind only (entry, tag) | inr idle ↦ grind only (idle, tag) ]
+
+owes : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    w.old.dmc_active ≡ false → ops (log w) ≡ cpu_trace w.old.regs (plan w) (plan w).kind →
+    (m : Watch) → Holds m w.origin.n w.old → Near (owing m w.old (plan w)) (final w).n
+owes {ch = ch} d w c feed off bus m old =
+    let s = w.old in
+    let p = plan w in
+    elim (cases-bit (calm m s p)) [
+      inr loud ↦ rw loud tt
+    | inl on ↦
+        let still : Calm {ch = ch} w = record {
+            silent = off; aside = old.2 (grind only on);
+            hands = ap handsoff bus ∙ (grind only on); pages = ap pages bus ∙ (grind only on)
+        } in
+        elim (cases-bit (hit p)) [
+          inr dry ↦ rw (on, dry) (fewer d w c feed still m.owed old.4)
+        | inl tick ↦ elim (cases-bit (m.agreed && s.nmi_enabled)) [
+            inr mute ↦ rw (on, tick, mute) tt
+          | inl up ↦
+              let agreed = old.3 in
+              let live : enabled w.origin.n.ppu ≡ true = grind only (agreed, up) in
+              rw (on, tick, up) (ticked d w c feed still old.0 live tick) ] ] ]
+
+-- The gauge from one window to the next.
+pub kept : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    w.old.dmc_active ≡ false → (m : Watch) → Holds m w.origin.n w.old →
+    Fits m w.old (plan w)
+    × Holds (next m w.old (plan w)) (final w).n (updated prg w.old (plan w))
+kept {check} {ch} {prg} d w c feed off m old =
+    let s = w.old in
+    let p = plan w in
+    let f = facts check prg s p p.kind (ops (log w)) (final w).n.cpu (retiring w) (d.cpu w) in
+    let bus : ops (log w) ≡ cpu_trace s.regs p p.kind = (f.effect c.0 c.1).0 in
+    let far : m.apart && pages (cpu_trace s.regs p p.kind) ≡ true → aside (final w).n ≡ true = λ on.
+        aside-keeps d w c feed off (ap pages bus ∙ (grind only on)) (old.2 (grind only on)) in
+    let same : real (m.agreed || (leb 2 m.ticks && stored (cpu_trace s.regs p p.kind)))
+            (final w).n (updated prg s p) ≡ true =
+        subst (λ xs. real (m.agreed || (leb 2 m.ticks && stored xs)) (final w).n (updated prg s p) ≡ true)
+            bus (real-keeps d w c feed m.ticks old.1 m.agreed old.3) in
+    (barred d w c feed m.owed old.4,
+     (tidy-keeps d w c feed old.0, warm-keeps d w c feed m.ticks old.1, far, same,
+      owes d w c feed off bus m old))
+
+-- At power-on nothing is owed, and the machine's enable bit is not trusted yet.
+pub begins : (prg : List ℕ) (n : Nes) (s : LState) → IsNromPowerOn' prg n → Holds prompt.zero n s
+begins prg n s on =
+    (tidy-start prg n on, warm-start prg n on, λ _. aside-start prg n on, refl, tt)
+
+-- The gauge is read off any console with a chip that obeys `Laws`.
+unfoldable pub reader : (k : Chip) (law : Laws k) (img : List ℕ) (filled : 0 < length img)
+    (bytes : BytesValid img) (device : Device) (n : Nes) →
+    Reader (family k law img filled bytes device n) prompt
+unfolding family simulation adapter views given parts inputs model
+reader k law img filled bytes device n = record {
+    Inv = Holds;
+    keeps = λ r w chip c off _ m old.
+        kept (parts k law img filled bytes device n r) w c (feeds k law img filled bytes device n r w c) off m old
+}

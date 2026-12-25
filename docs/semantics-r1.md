@@ -1060,6 +1060,17 @@ asks for, so a certificate has to show it at every state.
 [`BankRecent`](../crates/lift/proofs/BankRecent.antt) hold the facts about
 the console behind it.
 
+The second is [`prompt`](../crates/lift/proofs/BankPrompt.antt). After a
+tick with NMIs on, the operation that holds the tick and at most two more
+run before the entry to the NMI. So a loop that waits for its NMI ends.
+The count is dropped when an operation reads the status register, stores
+to the control register, or starts a sprite DMA from the PPU's registers.
+It also starts only once the PPU is known to take the enable bit, that is
+from the first store to the control register behind the second tick. The
+`BankDue` files prove this of the console, cycle by cycle.
+`BankBound.prompted` is the bound with both gauges, and the one to use for
+a game.
+
 To add a chip, give a `Chip` and prove `Laws` for it. If its registers do
 more than hold a bank number, `Holds true` describes them right after a
 store and `Holds false` between two instructions. Cartridge RAM is not in
