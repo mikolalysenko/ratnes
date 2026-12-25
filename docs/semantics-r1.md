@@ -11,7 +11,10 @@ The certificate starts once at `l_power_on prg`. The console proof
 must cover each admitted power-on choice. The PRG RAM allocated by
 the loader is fine. A second theorem is about [a 32 KB image on an
 MMC1](#a-32-kb-image-on-an-mmc1), but only about images that never
-write to the mapper. It gives no bound for a real MMC1 game.
+write to the mapper. It gives no bound for a real MMC1 game. A third
+covers [cartridges that switch program
+banks](#a-cartridge-that-switches-program-banks), so far UNROM and
+AxROM. No program checks a certificate for it yet.
 
 **Status.** The hosted prover checked the cycle induction in
 [`R1Step.r1`](../crates/lift/proofs/R1Step.antt) and the transfer through
@@ -984,6 +987,47 @@ the theorem on running consoles. Programs sum their ROM while they store
 at random below `$8000`, and images with a certificate have to keep its
 bound. Images that also store five times at `$E000` give other sums and
 reach the goal before the bound.
+
+## A cartridge that switches program banks
+
+**Limit.** This is the theorem without its checker. `BankClause`, which
+says what a certificate has to show, is not decided by any program yet,
+so no game has a bound from it. Code in RAM is outside it too: the test
+`safe_instr` wants the program counter at `$8000` or above.
+
+A bank switch changes one thing for the CPU, the flat 32 KB that it sees
+at `$8000` to `$FFFF`. So the machine of
+[`Bank.antt`](../crates/lift/specs/Bank.antt) is L with the chip's
+registers beside its state. An instruction runs on the image now in view,
+and then its stores go to the chip in the order in which the CPU made
+them. Both writes of a read-modify-write count. Ticks, NMIs and IRQs
+leave the chip alone.
+
+A chip is a record `Chip`: its registers, what one bus operation does to
+them, what is left of them when an instruction is over, and the byte in
+view at each address. The registers come first in every statement,
+because which bank a board shows at power-on differs from console to
+console.
+
+* [`BankLaws`](../crates/lift/proofs/BankLaws.antt) lists what has to be
+  proved of a chip. [`Unrom`](../crates/lift/proofs/Unrom.antt)
+  ([mapper 2](https://www.nesdev.org/wiki/UxROM), with and without bus
+  conflicts) and [`Axrom`](../crates/lift/proofs/Axrom.antt)
+  ([mapper 7](https://www.nesdev.org/wiki/AxROM)) are the instances.
+* [`BankBound.lower`](../crates/lift/proofs/BankBound.antt) is the bound
+  for every chip that obeys the laws, `lower-completed` the same in
+  completed frames. Nothing is assumed about what a program stores.
+* [`BankLaunch`](../crates/lift/proofs/BankLaunch.antt) starts from the
+  cartridge file. What `Nes::power_on` makes of an NTSC image of mapper 2
+  or 7, with RAM filled with zeros, satisfies the premise. `unrom-from-file`
+  and `axrom-from-file` are the whole way to the bound.
+* That bytes stay bytes on these boards is proved in
+  [`Range.antt`](../crates/cart/specs/Range.antt).
+
+To add a chip, give a `Chip` and prove `Laws` for it. If its registers do
+more than hold a bank number, `Holds true` describes them right after a
+store and `Holds false` between two instructions. Cartridge RAM is not in
+view yet: the machine leaves reads from `$4020` to `$7FFF` open.
 
 ## Using a movie with one input per frame
 
