@@ -1,12 +1,17 @@
 -- A run of the console over windows whose image can differ from one to the next. For each value
 -- of the chip's registers there are the facts of a window on the image that they show
 -- (`Family`). When a window is over, the run goes on with the facts for the registers that its
--- operation left. Mirrors R1Flight and R1Step, where one image serves the whole run.
+-- operation left. The run carries a gauge (BankGauge), read off the console window by window.
+-- Mirrors R1Flight and R1Step, where one image serves the whole run.
 -- https://www.nesdev.org/wiki/Mapper
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.lift.crate.proofs.BankActions use append, finish-run, realize, renewed, stopped, turned
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.BankActions use renewed, stopped, turned
+from Rattle.lift.crate.proofs.BankGauge use Gauge, Walk, both, plain, retire
 from Rattle.lift.crate.proofs.BankGuard use never
-from Rattle.lift.crate.proofs.R1Actions use chunk, finish-events, finish-ram, readable
+from Rattle.lift.crate.proofs.R1Actions use chunk, finish-events, finish-ram
+from Rattle.lift.crate.proofs.R1AgeMeter use edge
+from Rattle.lift.crate.proofs.R1Beam use raw
+from Rattle.lift.crate.proofs.R1Cadence use debit
 from Rattle.lift.crate.proofs.R1Calls use Clock, machine
 from Rattle.lift.crate.proofs.R1Clock use
     Credit, Forward, advance, at-tick, budget-grows, first-append, from-credit, moved, release, stay
@@ -14,7 +19,8 @@ from Rattle.lift.crate.proofs.R1Price use pay-chunk, pay-last
 from Rattle.lift.crate.proofs.R1Ram use interim-ram, one-more, tick-data, trans, unchanged
 from Rattle.lift.crate.proofs.R1Step use bus-ram, ending, link, no-input
 from Rattle.lift.crate.proofs.R1Sublevel use OnDomain
-from Rattle.lift.specs.Bank use BRun, BState, Chip, view
+from Rattle.lift.crate.proofs.R1Timing use count
+from Rattle.lift.specs.Bank use BState, Chip, view
 from Rattle.lift.specs.Machine use
     LEvent, LState, apply_ram_writes, count_ticks, frames_after_start
 from Rattle.lift.specs.R1 use
@@ -23,7 +29,7 @@ from Rattle.lift.specs.R1 use
     retiring, unit
 from Rattle.nes.specs.NesCycle use nes_cycle_hooks
 from Rattle.nes.types use Input, Nes
-from RattleGenerated.Prelude use List, [], false, true, ◌≡◌
+from RattleGenerated.Prelude use List, [], false, length, true, ⊤, ◌≡◌
 from std.List use ◌++◌
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -49,13 +55,47 @@ pub record Family (k : Chip) (check : Check) (clock : Clock) (img : List ℕ) (n
         Aligned (dep r).model (view k img r) (final w).n w.future s →
         Aligned (dep t).model (view k img t) (final w).n w.future s
 
+-- The beam moves three dots a cycle, but for the first cycle of all.
+-- https://www.nesdev.org/wiki/Cycle_reference_chart
+abbrev pub Speed : Nes → Nes → ℕ → ℕ → Type 0
+Speed a z len ticks = 3 * len + raw z.ppu + debit z ≤ raw a.ppu + debit a + 89342 * ticks
+
+-- How a gauge is read off the console: a relation between its value and the console that holds
+-- between two windows, and with it what the gauge says of a window.
+pub record Reader {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
+    (F : Family k check clock img n) (G : Gauge) : Type 1 where
+    pub Inv : G.Mark → Nes → Type 0
+    pub keeps : (r : k.Reg)
+        (w : Window (nes_cycle_hooks (machine clock)) (F.dep r).model (view k img r)) →
+        F.Carries w.origin.n r → Complete w → G.Asks w.old →
+        Speed w.origin.n (final w).n (length (log w)) (count (plan w)) →
+        (m : G.Mark) → Inv m w.origin.n →
+        G.Fits m w.old (plan w) × Inv (G.next m w.old (plan w)) (final w).n
+
+abbrev pub blank : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
+    (F : Family k check clock img n) → Reader F plain
+blank F = record { Inv = λ _ _. ⊤; keeps = λ _ _ _ _ _ _ _ _. (tt, tt) }
+
+abbrev pub pair : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
+    {F : Family k check clock img n} {G H : Gauge} → Reader F G → Reader F H → Reader F (both G H)
+pair R S = record {
+    Inv = λ m n. R.Inv m.0 n × S.Inv m.1 n;
+    keeps = λ r w chip c asks fast m held.
+        let x = R.keeps r w chip c asks.0 fast m.0 held.0 in
+        let y = S.keeps r w chip c asks.1 fast m.1 held.1 in
+        ((x.0, y.0), (x.1, y.1))
+}
+
 pub record Flight {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
-    (F : Family k check clock img n) (seed : BState k) (a : Point) (i : Input) : Type 0 where
+    {F : Family k check clock img n} {G : Gauge} (R : Reader F G) (seed : BState k)
+    (a : Point) (i : Input) : Type 0 where
     pub origin : Point
     pub past : List Beat
     pub old : BState k
     pub events : List LEvent
-    pub path : BRun k img seed events old
+    pub mark : G.Mark
+    pub run : Walk k img G seed mark events old
+    pub held : R.Inv mark origin.n
     pub chip : F.Carries origin.n old.cart
     pub synced : Aligned (F.dep old.cart).model (view k img old.cart) origin.n (first past i) old.st
     pub span : Open (nes_cycle_hooks (machine clock)) origin past a
@@ -65,8 +105,8 @@ pub record Flight {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n
     pub moved_on : Forward (reserve origin.meter (first past i)) (reserve a.meter i)
 
 abbrev pub look : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
-    {F : Family k check clock img n} {seed : BState k} {a : Point} {i : Input}
-    (f : Flight F seed a i) → LegalInput i → (j : Input) → LegalInput j →
+    {F : Family k check clock img n} {G : Gauge} {R : Reader F G} {seed : BState k} {a : Point}
+    {i : Input} (f : Flight R seed a i) → LegalInput i → (j : Input) → LegalInput j →
     Window (nes_cycle_hooks (machine clock)) (F.dep f.old.cart).model (view k img f.old.cart)
 look {a = a} {i = i} f ok j later = record {
     origin = f.origin; past = f.past; here = a; old = f.old.st; input = i; future = j;
@@ -74,24 +114,26 @@ look {a = a} {i = i} f ok j later = record {
 }
 
 -- A window begins.
-pub launch : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
-    {F : Family k check clock img n} {seed : BState k} (a : Point) (i : Input)
-    (s : BState k) (es : List LEvent) → BRun k img seed es s → F.Carries a.n s.cart →
+unfoldable pub launch : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
+    {F : Family k check clock img n} {G : Gauge} {R : Reader F G} {seed : BState k}
+    (a : Point) (i : Input) (s : BState k) (es : List LEvent) (m : G.Mark) →
+    Walk k img G seed m es s → R.Inv m a.n → F.Carries a.n s.cart →
     Aligned (F.dep s.cart).model (view k img s.cart) a.n i s.st → Credit es (reserve a.meter i) →
-    Flight F seed a i
-launch a i s es path chip link paid = record {
-    origin = a; past = []; old = s; events = es; path = path; chip = chip; synced = link;
+    Flight R seed a i
+launch a i s es m run held chip link paid = record {
+    origin = a; past = []; old = s; events = es; mark = m; run = run; held = held; chip = chip;
+    synced = link;
     span = fresh; ram = sym link.ram; data_ok = unchanged s.st.ram a.n.ram link.ram; paid = paid;
     moved_on = stay (reserve a.meter i)
 }
 
 -- The operation goes on.
-pub suspended : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
-    {F : Family k check clock img n} {seed : BState k} {a : Point} {i : Input}
-    (f : Flight F seed a i) (ok : LegalInput i) (j : Input) (later : LegalInput j) →
+unfoldable pub suspended : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
+    {F : Family k check clock img n} {G : Gauge} {R : Reader F G} {seed : BState k} {a : Point}
+    {i : Input} (f : Flight R seed a i) (ok : LegalInput i) (j : Input) (later : LegalInput j) →
     let w = look f ok j later in Good w → retiring w ≡ false →
-    Flight F seed (next (nes_cycle_hooks (machine clock)) a i) j
-suspended {k} {check} {clock} {img} {n} {F} {seed} {a} {i} f ok j later pass wait =
+    Flight R seed (next (nes_cycle_hooks (machine clock)) a i) j
+suspended {k} {check} {clock} {img} {n} {F} {G} {R} {seed} {a} {i} f ok j later pass wait =
     let h = nes_cycle_hooks (machine clock) in
     let w = look f ok j later in
     let r = f.old.cart in
@@ -102,7 +144,8 @@ suspended {k} {check} {clock} {img} {n} {F} {seed} {a} {i} f ok j later pass wai
         (reserve b.meter j) f.moved_on (moved h a i j) in
     let edge = interim-ram a.n b.n (d.writes w pass) (d.interim w pass wait f.ram) in
     record {
-        origin = f.origin; past = log w; old = f.old; events = f.events; path = f.path; chip = f.chip;
+        origin = f.origin; past = log w; old = f.old; events = f.events; mark = f.mark;
+        run = f.run; held = f.held; chip = f.chip;
         synced = subst (λ x. Aligned d.model (view k img r) f.origin.n x f.old.st) (sym eq) f.synced;
         span = more f.span ok wait;
         ram = one-more f.old.st.ram f.past (beat a i) b.n f.ram (d.writes w pass);
@@ -112,11 +155,13 @@ suspended {k} {check} {clock} {img} {n} {F} {seed} {a} {i} f ok j later pass wai
     }
 
 -- The operation is over, and with it the window.
-pub commit : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
-    {F : Family k check clock img n} {seed : BState k} {a : Point} {i : Input}
-    (f : Flight F seed a i) (ok : LegalInput i) (j : Input) (later : LegalInput j) →
-    Complete (look f ok j later) → Flight F seed (next (nes_cycle_hooks (machine clock)) a i) j
-commit {k} {check} {clock} {img} {n} {F} {seed} {a} {i} f ok j later c =
+unfoldable pub commit : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
+    {F : Family k check clock img n} {G : Gauge} {R : Reader F G} {seed : BState k} {a : Point}
+    {i : Input} (f : Flight R seed a i) (ok : LegalInput i) (j : Input) (later : LegalInput j) →
+    let w = look f ok j later in Complete w → G.Asks w.old →
+    Speed w.origin.n (final w).n (length (log w)) (count (plan w)) →
+    Flight R seed (next (nes_cycle_hooks (machine clock)) a i) j
+commit {k} {check} {clock} {img} {n} {F} {G} {R} {seed} {a} {i} f ok j later c asks fast =
     let h = nes_cycle_hooks (machine clock) in
     let w = look f ok j later in
     let r = f.old.cart in
@@ -126,30 +171,31 @@ commit {k} {check} {clock} {img} {n} {F} {seed} {a} {i} f ok j later c =
     let x = reserve f.origin.meter (first f.past i) in
     let z = reserve (final w).meter j in
     let go = advance x (reserve a.meter i) z f.moved_on (moved h a i j) in
-    let run = realize never k img f.old p (d.decode w) (readable d w) (d.interrupt w c) (d.gap w c) in
+    let read = R.keeps r w f.chip c asks fast f.mark f.held in
     let regs : (before_op f.old.st p).regs ≡ f.old.st.regs = (tick-data f.old.st p.early).1 in
     let chip : F.Carries (final w).n s.cart =
         subst (λ q. F.Carries (final w).n (turned k img r q p p.kind)) (sym regs) (F.turns r w f.chip c) in
     let sync : Aligned (F.dep s.cart).model (view k img s.cart) (final w).n j s.st =
         F.moves r s.cart w f.chip c s.st (link d w c f.ram) in
-    launch (next h a i) j s (f.events ++ chunk p) (append f.path run) chip sync
+    launch (next h a i) j s (f.events ++ chunk p) (G.next f.mark w.old p)
+        (retire p f.run (edge d w c) read.0) read.1 chip sync
         (pay-chunk f.events x z p f.paid go (d.sampling w c) (d.ticks w c))
 
--- A prefix of the run at the end of a frame, as R1Step.ClosedFrom.
-abbrev pub Closed : (k : Chip) → List ℕ → BState k → Point → Type 0
-Closed k img seed a =
-    (es : List LEvent) × (s : BState k) × BRun k img seed es s
-    × (count_ticks es < a.meter.ticks)
-    × (frames_after_start false es ≤ a.meter.billed)
-    × SameData s.st.ram a.n.ram
+-- What the events `es` and the RAM `ram` have to do with the console at the end of a frame.
+abbrev pub Closed : List LEvent → List ℕ → Point → Type 0
+Closed es ram a =
+    (count_ticks es < a.meter.ticks) × (frames_after_start false es ≤ a.meter.billed)
+    × SameData ram a.n.ram
 
+-- The frame ends within an operation, or with it.
 pub unfinished : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
-    {F : Family k check clock img n} {seed : BState k} {a : Point} {i : Input}
-    (f : Flight F seed a i) (ok : LegalInput i) →
+    {F : Family k check clock img n} {G : Gauge} {R : Reader F G} {seed : BState k} {a : Point}
+    {i : Input} (f : Flight R seed a i) (ok : LegalInput i) →
     let h = nes_cycle_hooks (machine clock) in
     let w = look f ok released no-input in
-    changed a.n (next h a i).n ≡ true → Good w → retiring w ≡ false → Closed k img seed (next h a i)
-unfinished {k} {check} {clock} {img} {n} {F} {seed} {a} {i} f ok tick pass wait =
+    changed a.n (next h a i).n ≡ true → Good w → retiring w ≡ false →
+    Closed f.events f.old.st.ram (next h a i)
+unfinished {clock = clock} {F = F} {a = a} {i = i} f ok tick pass wait =
     let h = nes_cycle_hooks (machine clock) in
     let w = look f ok released no-input in
     let d = F.dep f.old.cart in
@@ -157,17 +203,19 @@ unfinished {k} {check} {clock} {img} {n} {F} {seed} {a} {i} f ok tick pass wait 
     let t = reserve f.origin.meter (first f.past i) in
     let time = from-credit f.events t f.paid in
     let limit = budget-grows t (reserve a.meter i) f.moved_on in
-    (f.events, f.old, f.path, omega only (f.paid.0, f.moved_on.0, ending h a i tick),
+    (omega only (f.paid.0, f.moved_on.0, ending h a i tick),
         omega only (time, limit, at-tick h a i tick),
         trans f.old.st.ram a.n.ram (next h a i).n.ram f.data_ok writes)
 
 pub finished : {k : Chip} {check : Check} {clock : Clock} {img : List ℕ} {n : Nes}
-    {F : Family k check clock img n} {seed : BState k} {a : Point} {i : Input}
-    (f : Flight F seed a i) (ok : LegalInput i) →
+    {F : Family k check clock img n} {G : Gauge} {R : Reader F G} {seed : BState k} {a : Point}
+    {i : Input} (f : Flight R seed a i) (ok : LegalInput i) →
     let h = nes_cycle_hooks (machine clock) in
-    changed a.n (next h a i).n ≡ true → Complete (look f ok released no-input) →
-    Closed k img seed (next h a i)
-finished {k} {check} {clock} {img} {n} {F} {seed} {a} {i} f ok tick c =
+    let w = look f ok released no-input in
+    let p = plan w in
+    changed a.n (next h a i).n ≡ true → Complete w →
+    Closed (f.events ++ finish-events p p.kind) (stopped k img f.old p p.kind).st.ram (next h a i)
+finished {k} {check} {clock} {img} {n} {F} {G} {R} {seed} {a} {i} f ok tick c =
     let h = nes_cycle_hooks (machine clock) in
     let w = look f ok released no-input in
     let r = f.old.cart in
@@ -179,9 +227,7 @@ finished {k} {check} {clock} {img} {n} {F} {seed} {a} {i} f ok tick c =
     let eq : z.billed ≡ y.billed + unit z.started = sym (at-tick h a i tick)
         ∙ ap (λ b. y.billed + unit b) (sym (release (final w).meter)) in
     let cost = pay-last f.events x y z p f.paid f.moved_on (moved h a i released) (d.sampling w c) eq in
-    let tail = finish-run never k img f.old p p.kind (d.decode w) (readable d w) in
     let s = stopped k img f.old p p.kind in
     let same = subst (SameData s.st.ram) (sym (bus-ram d w c f.ram))
         (finish-ram (view k img r) f.old.st p p.kind) in
-    (f.events ++ finish-events p p.kind, s, append f.path tail,
-        omega only (cost.0, ending h a i tick), cost.1, same)
+    (omega only (cost.0, ending h a i tick), cost.1, same)
