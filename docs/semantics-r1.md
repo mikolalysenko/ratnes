@@ -1024,6 +1024,42 @@ console.
 * That bytes stay bytes on these boards is proved in
   [`Range.antt`](../crates/cart/specs/Range.antt).
 
+### Gauges: runs that no console can do
+
+The machine lets a tick come at any time once the least gap is over, and
+lets a pending NMI wait for as long as it likes. A console does neither.
+A certificate that has to cover those runs as well needs far more states
+and gives a smaller bound.
+
+[`BankGauge`](../crates/lift/proofs/BankGauge.antt) leaves such runs out.
+A gauge is a value that starts at `zero` and moves on with each window of
+the run. `Fits` is a condition on each window, and a run in which one
+window does not fit is not counted. `Asks` is what the certificate has to
+show of the machine's state in return. Why the console meets `Fits` is
+proved apart from the machine, in a `Reader`
+([`BankFlight`](../crates/lift/proofs/BankFlight.antt)): an invariant of
+the console beside the value, and that each window keeps it.
+[`BankBound.gauged`](../crates/lift/proofs/BankBound.antt) is the bound
+for any gauge that has a reader. `both` and `pair` put two gauges side by
+side. `plain` says nothing, and with it the theorem is the old one.
+
+The first gauge is the [`clock`](../crates/lift/proofs/BankClock.antt),
+with its bound `BankBound.clocked`. It keeps two numbers, how many cycles
+have passed since the last tick, from below and from above:
+
+* a tick fits only when more than 29,780 cycles can have passed;
+* a window that would need more than a whole frame without a tick does
+  not fit;
+* an NMI is taken at most 3,839 cycles after its tick, and that sets the
+  upper number anew. The 3,839 are the 2,273 of the vertical blank, then
+  at most three operations of up to 522 cycles, sprite DMA included.
+
+All three hold while the sample channel is silent. That is what the clock
+asks for, so a certificate has to show it at every state.
+[`BankPace`](../crates/lift/proofs/BankPace.antt) and
+[`BankRecent`](../crates/lift/proofs/BankRecent.antt) hold the facts about
+the console behind it.
+
 To add a chip, give a `Chip` and prove `Laws` for it. If its registers do
 more than hold a bank number, `Holds true` describes them right after a
 store and `Holds false` between two instructions. Cartridge RAM is not in
