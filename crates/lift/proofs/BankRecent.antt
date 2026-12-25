@@ -1,0 +1,161 @@
+-- How soon after its cause an NMI is over, while the sample channel is silent.
+-- An edge is owed either from a tick or from a store that switches NMIs on while the flag is
+-- up, and the flag is up for 2,273 cycles. One whole operation later the CPU takes the NMI.
+-- So the time from the tick is that of three operations more, each with a sprite DMA at most
+-- once paid. Mirrors R1Age, whose numbers leave room for the sample channel as well.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.cpu.specs.Instructions use Regs, push_s, stack_addr
+from Rattle.lift.crate.proofs.BankPace use Window as Pace, window
+from Rattle.lift.crate.proofs.R1Age use Flat, flat
+from Rattle.lift.crate.proofs.R1AgePoll use Consume, Poll, pending
+from Rattle.lift.crate.proofs.R1Beam use at-source, left
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Cycle use every as cycle
+from Rattle.lift.crate.proofs.R1Device use Block, Parts, live, moment
+from Rattle.lift.crate.proofs.R1Edges use Ordered, dispatch, physical
+from Rattle.lift.crate.proofs.R1GrantShape use Shape, shape
+from Rattle.lift.crate.proofs.R1Hardware use local
+from Rattle.lift.crate.proofs.R1Lines use dispatched
+from Rattle.lift.crate.proofs.R1Location use high
+from Rattle.lift.crate.proofs.R1Nmi use Events
+from Rattle.lift.crate.proofs.R1Oam use cap, credit
+from Rattle.lift.crate.proofs.R1Paused use stays
+from Rattle.lift.crate.proofs.R1Record use facts
+from Rattle.lift.crate.proofs.R1Timer use cost, oam
+from Rattle.lift.crate.proofs.R1Timing use count
+from Rattle.lift.specs.Machine use is_oam_dma
+from Rattle.lift.specs.R1 use
+    Boot, Check, Complete, Idle, Invalid, Kind, Normal, Plan, TakeIrq, TakeNmi, cpu_trace, final, log,
+    ops, plan, retiring
+from Rattle.nes.specs.NesCycle use CpuHooks
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, leb, length, not, true, ◌||◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym
+
+-- What must be left of the frame while an NMI is owed, and once the CPU has chosen it.
+abbrev floor : Bool → ℕ
+floor chosen = cond chosen 77847 79413
+
+abbrev pub recent : Nes → Bool
+recent n = not (physical n).pending || leb (floor (dispatch n.cpu) + 3 * credit n) (left n.ppu)
+
+known : (n : Nes) → recent n ≡ true → (physical n).pending ≡ true →
+    floor (dispatch n.cpu) + 3 * credit n ≤ left n.ppu
+known n ok owed = grind only (ok, owed)
+
+ample : (n : Nes) → 79413 + 3 * credit n ≤ left n.ppu → recent n ≡ true
+ample n room =
+    let low : floor (dispatch n.cpu) ≤ 79413 = elim (cases-bit (dispatch n.cpu)) [
+        inl chosen ↦ rw chosen omega | inr wait ↦ rw wait omega ] in
+    let all : floor (dispatch n.cpu) + 3 * credit n ≤ left n.ppu = omega only (low, room) in
+    grind only all
+
+-- One operation costs at most eight cycles and one sprite DMA.
+priced : (xs : List BusOp) → Shape xs → cost xs ≤ 522
+priced xs form = elim (cases-bit (oam false xs)) [
+    inl store ↦ rw store (omega only (form.1))
+  | inr none ↦ rw none (omega only (form.1)) ]
+
+-- The entry itself pushes three bytes and starts no transfer.
+entry : (r : Regs) (p : Plan) → cost (cpu_trace r p TakeNmi) ≤ 8
+entry r p =
+    let a : is_oam_dma (stack_addr r.s) ≡ false = grind in
+    let b : is_oam_dma (stack_addr (push_s r.s)) ≡ false = grind in
+    let c : is_oam_dma (stack_addr (push_s (push_s r.s))) ≡ false = grind in
+    rw (a, b, c) omega
+
+-- An operation with the flag down hands an owed NMI on to the CPU's choice.
+ordinary : (a z : Nes) (p : Plan) (xs : List BusOp) (len price : ℕ) → recent a ≡ true →
+    Pace a z len price (count p) → price ≤ 522 → Consume a z p →
+    Ordered (physical a) xs (physical z) p.early p.late → (physical a).flag ≡ false → Flat p →
+    (physical z).pending ≡ true → recent z ≡ true
+ordinary a z p xs len price ok pace cheap consume order low flat owed =
+    let earlier = pending a z p xs order low flat owed in
+    let taken = consume low flat earlier owed in
+    let old : 79413 + 3 * credit a ≤ left a.ppu = rw taken.0 at (known a ok earlier) in
+    let still : floor (dispatch z.cpu) + 3 * credit z ≤ left z.ppu =
+        rw taken.1 (omega only (old, pace.beam, pace.paid, cheap)) in
+    grind only still
+
+waiting : (a z : Nes) (p : Plan) (len : ℕ) → recent a ≡ true → Pace a z len 0 (count p) →
+    dispatch z.cpu ≡ dispatch a.cpu → (physical a).pending ≡ true → recent z ≡ true
+waiting a z p len ok pace same owed =
+    let old = known a ok owed in
+    let still : floor (dispatch z.cpu) + 3 * credit z ≤ left z.ppu =
+        rw same (omega only (old, pace.beam, pace.paid)) in
+    grind only still
+
+handed : (a z : Nes) (p : Plan) (k : Kind) (xs : List BusOp) (len : ℕ) → recent a ≡ true →
+    Pace a z len (cost xs) (count p) → Shape xs → Events a z p k xs → Poll a z p k →
+    (k ≡ Idle → (dispatch z.cpu ≡ dispatch a.cpu) × (xs ≡ [])) →
+    (physical a).flag ≡ false → Flat p → (physical z).pending ≡ true → recent z ≡ true
+handed a z p (Normal _) xs len ok pace form event poll _ =
+    ordinary a z p xs len (cost xs) ok pace (priced xs form) poll event.0
+handed a z p Boot xs len ok pace form event poll _ =
+    ordinary a z p [] len (cost xs) ok pace (priced xs form) poll event.0
+handed a z p TakeIrq xs len ok pace form event poll _ =
+    ordinary a z p [] len (cost xs) ok pace (priced xs form) poll event.0
+handed a z p Idle xs len ok pace form event _ wait = λ low flat owed.
+    let still = wait refl in
+    let free : Pace a z len 0 (count p) = subst (λ ys. Pace a z len (cost ys) (count p)) still.1 pace in
+    waiting a z p len ok free still.0 (pending a z p [] event.0 low flat owed)
+handed a z p TakeNmi xs len ok pace form event _ _ = λ _ _ owed. grind only (event.5, owed)
+handed a z p Invalid xs len ok pace form event _ _ = absurd event
+
+-- The invariant from one window to the next.
+pub keeps : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w →
+    w.old.dmc_active ≡ false → recent w.origin.n ≡ true → recent (final w).n ≡ true
+keeps {check} {ch} {prg} d w c off ok =
+    let a = w.origin.n in
+    let z = (final w).n in
+    let p = plan w in
+    let xs = ops (log w) in
+    let m = moment d w c in
+    let alive = live ch d.config prg w in
+    let pace = window d w c off in
+    let f = facts check prg w.old p p.kind xs z.cpu (retiring w) (d.cpu w) in
+    let bus : xs ≡ cpu_trace w.old.regs p p.kind = (f.effect c.0 c.1).0 in
+    let form : Shape xs = subst Shape (sym bus) (shape w.old.regs p p.kind) in
+    let calls = local ch w.origin (d.schedule w c).cpu alive.byte in
+    let cheap = priced xs form in
+    elim (cases-bit (physical z).pending) [
+      inr none ↦ rw none refl
+    | inl owed ↦ elim (cases-bit (physical a).flag) [
+        inl flag ↦ ample z (omega only (pace.beam, pace.paid, cheap,
+            at-source a.ppu (high a.ppu alive.running.1.3 flag), cap a.dma a.apu.odd_cycle))
+      | inr low ↦
+        let tick : (count p ≡ 0) ⊎ (0 < count p) = omega in
+        elim tick [
+          inr hit ↦ ample z (omega only (pace.beam, pace.paid, cheap, hit, cap a.dma a.apu.odd_cycle))
+        | inl none ↦ handed a z p p.kind xs (length (log w)) ok pace form m.signals.0
+            (d.schedule w c).poll
+            (λ idle. let empty : xs ≡ [] = rw idle at bus in
+                (stays w calls (cycle calls alive.edge) alive.edge empty, empty))
+            low (flat p none) owed ] ] ]
+
+-- When the entry to an NMI is over, this much of the frame is still to come.
+pub entered : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w →
+    w.old.dmc_active ≡ false → recent w.origin.n ≡ true → (plan w).kind ≡ TakeNmi →
+    77823 ≤ left (final w).n.ppu
+entered {check} {ch} {prg} d w c off ok took =
+    let a = w.origin.n in
+    let p = plan w in
+    let xs = ops (log w) in
+    let pace = window d w c off in
+    let f = facts check prg w.old p p.kind xs (final w).n.cpu (retiring w) (d.cpu w) in
+    let bus : xs ≡ cpu_trace w.old.regs p TakeNmi =
+        subst (λ k. xs ≡ cpu_trace w.old.regs p k) took (f.effect c.0 c.1).0 in
+    let price : cost xs ≤ 8 = rw bus (entry w.old.regs p) in
+    let served : Events a (final w).n p TakeNmi xs =
+        subst (λ k. Events a (final w).n p k xs) took (moment d w c).signals.0 in
+    let old : 77847 + 3 * credit a ≤ left a.ppu =
+        rw served.0 at (known a ok (dispatched a served.0)) in
+    omega only (old, price, pace.beam, pace.paid)
