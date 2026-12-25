@@ -1,0 +1,213 @@
+-- The NMI enable bit of the console and of L. Once the PPU has warmed up, both take the bit
+-- from every store to the control register, so they agree from the first such store on.
+-- Before it they may differ, since a cold PPU ignores the store and L does not.
+-- https://www.nesdev.org/wiki/PPU_registers
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+from Prim.Native.Nat use ℕ, bit_and, ◌%◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.CycleStep use bus_addr, bus_data
+from Rattle.cpu.specs.Instructions use Regs, push_s, stack_addr
+from Rattle.lift.crate.proofs.BankDueBus use puts
+from Rattle.lift.crate.proofs.BankDueCycle use byte, sets, stages
+from Rattle.lift.crate.proofs.BankDueDots use Closed, control, warmed
+from Rattle.lift.crate.proofs.BankDueRun use Feed, Wires, wires
+from Rattle.lift.crate.proofs.BankDueTidy use always
+from Rattle.lift.crate.proofs.BankDueView use View, on, view
+from Rattle.lift.crate.proofs.BankDueWarm use warm
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Device use Block, Parts
+from Rattle.lift.crate.proofs.R1Divider use Running, reach
+from Rattle.lift.crate.proofs.R1Edges use enabled
+from Rattle.lift.crate.proofs.R1Hook use Pin, after
+from Rattle.lift.crate.proofs.R1LineReg use bit
+from Rattle.lift.crate.proofs.R1Order use Signals, fold, op, trace
+from Rattle.lift.crate.proofs.R1Ram use ops-append, start-acc
+from Rattle.lift.crate.proofs.R1Reg use rules
+from Rattle.lift.specs.Machine use LState, is_ppu_ctrl, tick_state
+from Rattle.lift.specs.R1 use
+    Beat, Boot, Check, Complete, Idle, Invalid, Kind, LegalInput, Model, Normal, Open, Plan, Point,
+    TakeIrq, TakeNmi, Window, beat, before_op, cpu_trace, execute, final, fresh, grant, granted, log,
+    more, ops, owner, plan, updated, writing
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, leb, not, true, ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌
+from std.List use append-nil, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The bit after a list of accesses, and whether one of them stores it.
+abbrev pub turns : List BusOp → Bool → Bool
+turns [] b = b
+turns (Read _ ∷ xs) b = turns xs b
+turns (Write a v ∷ xs) b = turns xs (cond (is_ppu_ctrl a) (leb 128 (v % 256)) b)
+
+abbrev pub stored : List BusOp → Bool
+stored [] = false
+stored (Read _ ∷ xs) = stored xs
+stored (Write a _ ∷ xs) = is_ppu_ctrl a || stored xs
+
+pub fixed : (xs : List BusOp) (b c : Bool) → stored xs ≡ true → turns xs b ≡ turns xs c
+fixed [] b c bad = absurd (grind only bad)
+fixed (Read _ ∷ xs) b c some = fixed xs b c some
+fixed (Write a v ∷ xs) b c some = elim (cases-bit (is_ppu_ctrl a)) [
+    inl hit ↦ rw hit refl
+  | inr miss ↦ rw miss (fixed xs b c (grind only (miss, some))) ]
+
+pub unmoved : (xs : List BusOp) (b : Bool) → stored xs ≡ false → turns xs b ≡ b
+unmoved [] b none = refl
+unmoved (Read _ ∷ xs) b none = unmoved xs b none
+unmoved (Write a v ∷ xs) b none =
+    let miss : is_ppu_ctrl a ≡ false = grind only none in
+    rw miss (unmoved xs b (grind only (miss, none)))
+
+joined : (xs ys : List BusOp) (b : Bool) → turns (xs ++ ys) b ≡ turns ys (turns xs b)
+joined [] ys b = refl
+joined (Read _ ∷ xs) ys b = joined xs ys b
+joined (Write a v ∷ xs) ys b = joined xs ys (cond (is_ppu_ctrl a) (leb 128 (v % 256)) b)
+
+-- In L.
+folded : (s : Signals) (xs : List BusOp) → (fold s xs).enable ≡ turns xs s.enable
+folded s [] = refl
+folded s (Read a ∷ xs) = folded (op s (Read a)) xs
+folded s (Write a v ∷ xs) = folded (op s (Write a v)) xs
+
+entry : (r : Regs) (p : Plan) (b : Bool) → turns (cpu_trace r p TakeNmi) b ≡ b
+entry r p b =
+    let x : is_ppu_ctrl (stack_addr r.s) ≡ false = grind in
+    let y : is_ppu_ctrl (stack_addr (push_s r.s)) ≡ false = grind in
+    let z : is_ppu_ctrl (stack_addr (push_s (push_s r.s))) ≡ false = grind in
+    rw (x, y, z) refl
+
+ran : (prg : List ℕ) (t : LState) (p : Plan) (k : Kind) → (k ≡ TakeIrq → ⊥) →
+    (execute prg t p k).nmi_enabled ≡ turns (cpu_trace t.regs p k) t.nmi_enabled
+ran prg t p (Normal k) _ =
+    let xs = cpu_trace t.regs p (Normal k) in
+    ap (λ s. s.enable) (trace p.pads (start-acc t) xs)
+        ∙ folded (record { enable = t.nmi_enabled; flag = t.vblank; pending = t.nmi_pending }) xs
+ran prg t p TakeNmi _ = sym (entry t.regs p t.nmi_enabled)
+ran prg t p TakeIrq bad = absurd (bad refl)
+ran prg t p Boot _ = refl
+ran prg t p Idle _ = refl
+ran prg t p Invalid _ = refl
+
+pub lifted : (prg : List ℕ) (s : LState) (p : Plan) → (p.kind ≡ TakeIrq → ⊥) →
+    (updated prg s p).nmi_enabled ≡ turns (cpu_trace s.regs p p.kind) s.nmi_enabled
+lifted prg s p never =
+    let t = before_op s p in
+    let z = execute prg t p p.kind in
+    let regs : t.regs ≡ s.regs = elim (cases-bit p.early) [
+        inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ] in
+    let bit-same : t.nmi_enabled ≡ s.nmi_enabled = elim (cases-bit p.early) [
+        inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ] in
+    let end : (cond p.late (tick_state z) z).nmi_enabled ≡ z.nmi_enabled = elim (cases-bit p.late) [
+        inl hit ↦ rw hit refl | inr miss ↦ rw miss refl ] in
+    end ∙ ran prg t p p.kind never
+        ∙ ap (λ r. turns (cpu_trace r p p.kind) t.nmi_enabled) regs
+        ∙ ap (turns (cpu_trace s.regs p p.kind)) bit-same
+
+-- On the console.
+abbrev Turned : Bool → View → Type 0
+Turned v s = (s.cold ≡ false) × (on s ≡ v)
+
+keep : (v : Bool) → Closed (Turned v)
+keep v p c d ok old = (warmed p c d ok old.0, grind only (control p.ctrl p c d ok refl, old.1))
+
+asks : (o : Owner) (x : BusOp) (b : Bool) →
+    turns (granted o x) b ≡ cond (puts o (writing x) (bus_addr x)) (leb 128 (bus_data x % 256)) b
+asks Owner.Cpu (Read a) b = refl
+asks Owner.Cpu (Write a v) b = refl
+asks Owner.HaltRepeat x b = refl
+asks (Owner.OamRead _) x b = refl
+asks (Owner.OamWrite _) x b = refl
+asks (Owner.DmcRead _) x b = refl
+
+switch : (ch : CpuHooks) (b : Point) (i : Input) → Running b.n → Pin ch b.n.cpu → LegalInput i →
+    (v : Bool) → Turned v (view b.n.ppu) → Turned (turns (grant b.n) v) (view (after ch b i).ppu)
+switch ch b i live pin ok v old =
+    let s = stages ch b i live pin ok in
+    let u = turns (grant b.n) v in
+    let x = s.pre (λ _. Turned v) (always (Turned v) (keep v)) old in
+    let t = s.bus in
+    let name : u ≡ cond (sets b.n) (leb 128 (byte b.n % 256)) v = asks (owner b.n) (pins b.n) v in
+    let y : Turned u (view s.y.ppu) = (t.cold ∙ x.0, elim (cases-bit (sets b.n)) [
+        inl hit ↦
+            let ctrl : s.y.ppu.ctrl ≡ byte b.n = t.ctrl ∙ (rw (hit, x.0) refl) in
+            let put : u ≡ leb 128 (byte b.n % 256) = name ∙ (rw hit refl) in
+            ap (λ c. not (eqb (bit_and c 128) 0)) ctrl ∙ bit (byte b.n) ∙ sym put
+      | inr miss ↦
+            let ctrl : s.y.ppu.ctrl ≡ s.x.ppu.ctrl = t.ctrl ∙ (rw miss refl) in
+            let put : u ≡ v = name ∙ (rw miss refl) in
+            ap (λ c. not (eqb (bit_and c 128) 0)) ctrl ∙ x.1 ∙ sym put ]) in
+    let f = always (Turned u) (keep u) in
+    s.post (λ _. Turned u) f (subst (Turned u) (sym s.same) (s.mid (λ _. Turned u) f y))
+
+split-log : (xs : List Beat) (b : Point) (i : Input) (v : Bool) →
+    turns (ops (xs ++ [ beat b i ])) v ≡ turns (grant b.n) (turns (ops xs) v)
+split-log xs b i v =
+    ap (λ ys. turns ys v) (ops-append xs [ beat b i ] ∙ ap (λ ys. ops xs ++ ys) (append-nil (grant b.n)))
+        ∙ joined (ops xs) (grant b.n) v
+
+follow : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → (v : Bool) → Turned v (view w.origin.n.ppu) → {b : Point} {xs : List Beat} →
+    Open (nes_cycle_hooks ch) w.origin xs b → Turned (turns (ops xs) v) (view b.n.ppu)
+follow f v old fresh = old
+follow {ch} f v old (more {b = b} {xs = xs} {i = i} path ok _) =
+    subst (λ u. Turned u (view (after ch b i).ppu)) (sym (split-log xs b i v))
+        (switch ch b i (reach {ch = ch} rules f.pins f.running path) (f.pins xs b path) ok
+            (turns (ops xs) v) (follow {ch = ch} f v old path))
+
+pub console : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → w.origin.n.ppu.warming_up ≡ false →
+    ((final w).n.ppu.warming_up ≡ false)
+    × (enabled (final w).n.ppu ≡ turns (ops (log w)) (enabled w.origin.n.ppu))
+console {ch} {w = w} f hot =
+    let v = enabled w.origin.n.ppu in
+    let b = w.here in
+    subst (λ u. Turned u (view (final w).n.ppu)) (sym (split-log w.past b w.input v))
+        (switch ch b w.input (reach {ch = ch} rules f.pins f.running w.flight) (f.pins w.past b w.flight)
+            w.valid (turns (ops w.past) v) (follow {ch = ch} f v (hot, refl) w.flight))
+
+-- Both sides at once.
+pub enables : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    w.origin.n.ppu.warming_up ≡ false →
+    let xs = ops (log w) in
+    ((final w).n.ppu.warming_up ≡ false)
+    × (enabled (final w).n.ppu ≡ turns xs (enabled w.origin.n.ppu))
+    × ((updated prg w.old (plan w)).nmi_enabled ≡ turns xs w.old.nmi_enabled)
+enables {ch = ch} {prg = prg} d w c feed hot =
+    let f = wires d w c feed in
+    let hard = console {ch = ch} f hot in
+    (hard.0, hard.1, lifted prg w.old (plan w) feed.never ∙ ap (λ ys. turns ys w.old.nmi_enabled) (sym f.trace))
+
+abbrev pub alike : Bool → Bool → Bool
+alike a b = (a && b) || (not a && not b)
+
+-- `real true n s`: the PPU has warmed up and the two bits agree.
+abbrev pub real : Bool → Nes → LState → Bool
+real b n s = not b || (not n.ppu.warming_up && alike (enabled n.ppu) s.nmi_enabled)
+
+-- A run may set its mark at the first store to the control register behind the second tick.
+pub real-keeps : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    (c : ℕ) → warm c w.origin.n ≡ true → (b : Bool) → real b w.origin.n w.old ≡ true →
+    real (b || (leb 2 c && stored (ops (log w)))) (final w).n (updated prg w.old (plan w)) ≡ true
+real-keeps d w done feed c ready b old =
+    let a = w.origin.n in
+    let xs = ops (log w) in
+    let s = w.old in
+    elim (cases-bit b) [
+      inl set ↦
+        let hot : a.ppu.warming_up ≡ false = grind only (set, old) in
+        let both : enabled a.ppu ≡ s.nmi_enabled = grind only (set, old) in
+        let next = enables d w done feed hot in
+        let eq = next.1 ∙ ap (turns xs) both ∙ sym next.2 in
+        rw set (grind only (next.0, eq))
+    | inr unset ↦ elim (cases-bit (leb 2 c && stored xs)) [
+        inr none ↦ rw (unset, none) refl
+      | inl now ↦
+        let hot : a.ppu.warming_up ≡ false = grind only (now, ready) in
+        let next = enables d w done feed hot in
+        let eq = next.1 ∙ fixed xs (enabled a.ppu) s.nmi_enabled (grind only now) ∙ sym next.2 in
+        rw (unset, now) (grind only (next.0, eq)) ] ]

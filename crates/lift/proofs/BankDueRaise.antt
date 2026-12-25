@@ -1,0 +1,132 @@
+-- From the tick to a latched NMI. With NMIs on, an operation that holds the tick leaves an
+-- edge on the line or an NMI that is latched, and one more cycle latches the edge.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.lift.crate.proofs.BankDueCalm use Each, Every, Gentle
+from Rattle.lift.crate.proofs.BankDueCpu use due
+from Rattle.lift.crate.proofs.BankDueCycle use Keeps, Stages, sampled, stages
+from Rattle.lift.crate.proofs.BankDueDots use Closed, Lit, Near, control, lit, near
+from Rattle.lift.crate.proofs.BankDueRide use Heard, Move, through
+from Rattle.lift.crate.proofs.BankDueRun use Wires
+from Rattle.lift.crate.proofs.BankDueTidy use Tidy, carry
+from Rattle.lift.crate.proofs.BankDueView use View, Within, line, on, view
+from Rattle.lift.crate.proofs.BankDueWarm use ticks
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Live use state
+from Rattle.lift.crate.proofs.R1Timing use count
+from Rattle.lift.specs.R1 use Beat, Model, Point, Window, final, log, plan
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes
+from RattleGenerated.Prelude use Bool, List, [], false, not, true, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use refl, subst, sym
+
+-- The NMI is latched, or its edge is on the line and the next cycle will latch it.
+abbrev pub latched : Nes → Bool
+latched n = due (state n.cpu)
+
+abbrev pub raised : Nes → Bool
+raised n = latched n || (line (view n.ppu) && not n.cpu.nmi_prev)
+
+-- Nothing hides the flag, and NMIs are on.
+abbrev pub Shown : View → Type 0
+Shown s = Lit s × (on s ≡ true)
+
+shown : Closed Shown
+shown p c v ok old = (lit p c v ok old.0, grind only (control p.ctrl p c v ok refl, old.1))
+
+-- An access that neither reads the status register nor stores to the control register.
+free : (n : Nes) → Gentle n → Keeps Shown n
+free n calm p q m t old =
+    ((grind only (t.miss, calm.0, old.0.0), grind only (t.hush, calm.0, old.0.1),
+      λ here. grind only (t.flag, calm.0, old.0.2 (rw t.spot at here))),
+     grind only (t.ctrl, calm.1, old.1))
+
+-- The sample of the CPU falls into the same cycle, so at most ten dots behind its start.
+soon : (ch : CpuHooks) (b : Point) (i : Input) → Stages ch b i → Within 82187 (view b.n.ppu) →
+    Within 82197 (view (sampled ch b i))
+soon ch b i s here =
+    let x = s.pre (Near 82192) (near 82192 (grind)) (here.0, omega only here.1) in
+    let y : Near 82197 5 (view s.y.ppu) = (omega only (s.bus.spot, x.0), omega only (s.bus.spot, x.1)) in
+    let u = s.mid (Near 82197) (near 82197 (grind)) y in
+    subst (Within 82197) (sym s.same) (u.0, omega only u.1)
+
+abbrev Known : CpuHooks → Beat → Type 0
+Known ch x = Gentle x.a.n × Heard ch x
+
+pair : (P Q : Beat → Type 0) (xs : List Beat) → Every P xs → Every Q xs → Every (λ x. P x × Q x) xs
+pair P Q [] _ _ = tt
+pair P Q (x ∷ xs) p q = ((p.0, q.0), pair P Q xs p.1 q.1)
+
+-- The CPU has not sampled the line high without a latched NMI.
+abbrev Follows : Nes → Type 0
+Follows n = Shown (view n.ppu) × (n.cpu.nmi_prev ≡ true → latched n ≡ true)
+
+follow : (ch : CpuHooks) → Move ch (Known ch) Follows Follows
+follow ch b i live pin ok known old =
+    let next = carry Shown shown ch b i live pin ok (free b.n known.0) old.0 in
+    let h = known.1 in
+    (next.1, λ up. h.1 (elim (cases-bit b.n.cpu.nmi_prev) [
+        inl was ↦ grind only (old.1 was)
+      | inr low ↦ grind only (h.0, up, low) ]))
+
+-- The tick with NMIs on: the edge is there at the end of the operation, or already latched.
+pub rise : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → Tidy w.origin.n → on (view w.origin.n.ppu) ≡ true → 0 < count (plan w) →
+    Each Gentle (log w) → Every (Heard ch) (log w) → raised (final w).n ≡ true
+rise {ch} {w = w} f old enable some calm hear =
+    let a = w.origin.n in
+    let t = ticks {ch = ch} f some in
+    let hush : a.ppu.suppress_nmi ≡ false = elim (cases-bit a.ppu.suppress_nmi) [
+        inl up ↦ absurd (omega only (t.1, (old.settled.1 up).0)) | inr off ↦ off ] in
+    let start : Follows a =
+        (((old.settled.0, hush, λ here. absurd (omega only (t.1, here.0))), enable),
+         λ up. absurd (omega only (t.1, (old.prev up).0))) in
+    let z = (final w).n in
+    let end = through {ch = ch} (Known ch) Follows Follows f (follow ch) (λ _ h. h)
+        (pair (λ x. Gentle x.a.n) (Heard ch) (log w) calm hear) start in
+    let flag : z.ppu.vblank ≡ true = end.0.0.2 (t.3.0, omega only t.3.1) in
+    let up : line (view z.ppu) ≡ true = grind only (flag, end.0.1, end.0.0.1) in
+    elim (cases-bit z.cpu.nmi_prev) [
+      inl was ↦ grind only (end.1 was) | inr low ↦ grind only (up, low) ]
+
+-- An edge that no cycle has sampled is a fresh one.
+abbrev Edge : Nes → Type 0
+Edge n = Shown (view n.ppu) × Within 82187 (view n.ppu) × (n.cpu.nmi_prev ≡ false)
+
+abbrev Waits : Nes → Type 0
+Waits n = (latched n ≡ true) ⊎ Edge n
+
+catch : (ch : CpuHooks) → Move ch (Known ch) Waits (λ n. latched n ≡ true)
+catch ch b i live pin ok known (inl have) = known.1.1 (grind only have)
+catch ch b i live pin ok known (inr edge) =
+    let s = stages ch b i live pin ok in
+    let e = view (sampled ch b i) in
+    let here = soon ch b i s edge.1 in
+    let there = (carry Shown shown ch b i live pin ok (free b.n known.0) edge.0).0 in
+    let flag : e.flag ≡ true = there.0.2 (here.0, omega only here.1) in
+    let up : line e ≡ true = grind only (flag, there.1, there.0.1) in
+    known.1.1 (grind only (up, edge.2))
+
+-- One operation, or one held cycle, latches the edge.
+pub latch : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → Tidy w.origin.n → raised w.origin.n ≡ true →
+    Each Gentle (log w) → Every (Heard ch) (log w) → latched (final w).n ≡ true
+latch {ch} {w = w} f old up calm hear =
+    let a = w.origin.n in
+    let start : Waits a = elim (cases-bit (latched a)) [
+        inl have ↦ inl have
+      | inr none ↦
+            let high : line (view a.ppu) ≡ true = grind only (up, none) in
+            let low : a.cpu.nmi_prev ≡ false = grind only (up, none) in
+            let shows : Shown (view a.ppu) = ((old.settled.0, grind only high, λ _. grind only high), grind only high) in
+            inr (shows, old.edge high low, low) ] in
+    through {ch = ch} (Known ch) Waits (λ n. latched n ≡ true) f (catch ch) (λ _ h. inl h)
+        (pair (λ x. Gentle x.a.n) (Heard ch) (log w) calm hear) start
+
+-- A latched NMI needs no premise on the accesses.
+pub hold : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → latched w.origin.n ≡ true → Every (Heard ch) (log w) → latched (final w).n ≡ true
+hold {ch} f have hear = through {ch = ch} (Heard ch) (λ n. latched n ≡ true) (λ n. latched n ≡ true) f
+    (λ b i _ _ _ h old. h.1 (grind only old)) (λ _ h. h) hear have

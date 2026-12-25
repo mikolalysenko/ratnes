@@ -1,0 +1,204 @@
+-- How a property that every dot keeps goes through a run of dots, and the properties that
+-- decide an NMI. The dot that starts at 82182 raises the vertical blank flag, and the one
+-- that starts at 89002 clears it.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/PPU_registers
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart, Ntsc
+from Rattle.lift.crate.proofs.BankDueView use View, Within, at, dot, line, on, view
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Position use Valid, one
+from Rattle.lift.crate.proofs.R1Reg use rules
+from Rattle.nes.specs.Clock use ppu_div
+from Rattle.nes.specs.NesCycle use run_ppu_loop_spec, run_ppu_spec
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Ppu use ppu_tick
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, eqb, false, leb, true, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use refl, ◌∙◌
+
+-- A property that every dot keeps, and one that also counts the dots that may still come.
+abbrev pub Closed : (View → Type 0) → Type 0
+Closed P = (p : Ppu) (c : Cart) (v : Video) → Valid p → P (view p) → P (view (ppu_tick p c v).0)
+
+abbrev pub Counts : (ℕ → View → Type 0) → Type 0
+Counts P = ((k : ℕ) (s : View) → P (suc k) s → P k s)
+    × ((k : ℕ) (p : Ppu) (c : Cart) (v : Video) → Valid p →
+        P (suc k) (view p) → P k (view (ppu_tick p c v).0))
+
+none : (P : ℕ → View → Type 0) → Counts P → (k : ℕ) (s : View) → P k s → P 0 s
+none P keep zero s h = h
+none P keep (suc k) s h = none P keep k s (keep.0 k s h)
+
+loop : (P : ℕ → View → Type 0) → Counts P → (p : Ppu) (c : Cart) (v : Video) (w t k : ℕ) →
+    Valid p → P k (view p) → P 0 (view (run_ppu_loop_spec p c v w 4 t k).0)
+loop P keep p c v w t zero ok start = start
+loop P keep p c v w t (suc k) ok start = elim (cases-bit (leb w t)) [
+    inr stop ↦ rw stop (none P keep k (view p) (keep.0 k (view p) start))
+  | inl move ↦
+        let x = ppu_tick p c v in
+        rw move (loop P keep x.0 x.1 x.2 (w + 4) t k (one rules p c v ok).1 (keep.1 k p c v ok start)) ]
+
+pub count : (P : ℕ → View → Type 0) → Counts P → (n : Nes) (t : ℕ) (o : Output) →
+    n.region ≡ Ntsc → Valid n.ppu → P 5 (view n.ppu) → P 0 (view (run_ppu_spec n t o).0.ppu)
+count P keep n t o region ok start =
+    let div : ppu_div n.region ≡ 4 = rw region refl in
+    rw div (loop P keep n.ppu n.cart o.video n.clock.ppu_wait t 5 ok start)
+
+steps : (p : Ppu) (c : Cart) (v : Video) (w t k : ℕ) → Valid p →
+    Valid (run_ppu_loop_spec p c v w 4 t k).0
+steps p c v w t zero ok = ok
+steps p c v w t (suc k) ok = elim (cases-bit (leb w t)) [
+    inr stop ↦ rw stop ok
+  | inl move ↦
+        let x = ppu_tick p c v in
+        rw move (steps x.0 x.1 x.2 (w + 4) t k (one rules p c v ok).1) ]
+
+pub sound : (n : Nes) (t : ℕ) (o : Output) → n.region ≡ Ntsc → Valid n.ppu →
+    Valid (run_ppu_spec n t o).0.ppu
+sound n t o region ok =
+    let div : ppu_div n.region ≡ 4 = rw region refl in
+    rw div (steps n.ppu n.cart o.video n.clock.ppu_wait t 5 ok)
+
+pub run : (P : View → Type 0) → Closed P → (n : Nes) (t : ℕ) (o : Output) →
+    n.region ≡ Ntsc → Valid n.ppu → P (view n.ppu) → P (view (run_ppu_spec n t o).0.ppu)
+run P keep = count (λ _. P) (λ _ _ h. h, λ _. keep)
+
+-- One run has at most five dots, so the beam does not go far.
+abbrev pub Near : ℕ → ℕ → View → Type 0
+Near last k s = (82183 ≤ s.place) × (s.place + k ≤ last)
+
+pub near : (last : ℕ) → last < 89340 → Counts (Near last)
+near last small =
+    (λ k s h. (h.0, omega only h.1),
+     λ k p c v ok h.
+        let d = dot p c v ok in (omega only (d.move, h, small), omega only (d.move, h, small)))
+
+-- A line that is low at `low` goes up only at the tick, so then the beam is close behind it.
+abbrev pub Fresh : Bool → ℕ → View → Type 0
+Fresh was k s = line s ≡ true → (was ≡ true) ⊎ Near 82187 k s
+
+pub fresh : (was : Bool) → Counts (λ k s. (k ≤ 5) × Fresh was k s)
+fresh was =
+    (λ k s h. (omega only h.0, λ up. elim (h.1 up) [
+        inl old ↦ inl old | inr here ↦ inr (here.0, omega only here.1) ]),
+     λ k p c v ok h. (omega only h.0, λ up.
+        let d = dot p c v ok in
+        elim (cases-bit (eqb (at p) 82182)) [
+          inl hit ↦
+            let here : at p ≡ 82182 = grind only hit in
+            inr (omega only (d.move, here), omega only (d.move, here, h.0))
+        | inr miss ↦
+            let old : line (view p) ≡ true = grind only (d.flag, d.hush, d.ctrl, miss, up) in
+            elim (h.1 old) [
+              inl low ↦ inl low
+            | inr here ↦ inr (omega only (d.move, here), omega only (d.move, here)) ] ]))
+
+-- No status read keeps the flag down, and one that hid the NMI is over at the next frame.
+abbrev pub Settled : View → Type 0
+Settled s = (s.miss ≡ false) × (s.hush ≡ true → Within 89002 s)
+
+-- A read just before the tick hides the flag and the NMI, but only while the tick is still
+-- to come by clock `t` of the same cycle, and the tick ends that.
+abbrev pub Hidden : Ppu → ℕ → ℕ → Type 0
+Hidden p w t = ((at p ≡ 82182) × (w ≤ t)) ⊎ ((at p ≡ 82181) × (w + 4 ≤ t))
+
+pub settled : Closed Settled
+settled p c v ok old =
+    let d = dot p c v ok in
+    (grind only (d.miss, old.0),
+     λ up.
+        let was : p.suppress_nmi ≡ true = grind only (d.hush, up) in
+        let here = old.1 was in
+        let off : (at p ≡ 89002) → ⊥ = λ end. grind only (d.hush, up, end) in
+        (omega only (d.move, here, off), omega only (d.move, here, off)))
+
+ticks : (p : Ppu) (c : Cart) (v : Video) (w t k : ℕ) → Valid p → at p ≡ 82182 → w ≤ t →
+    Settled (view (run_ppu_loop_spec p c v w 4 t (suc k)).0)
+ticks p c v w t k ok here soon =
+    let move : leb w t ≡ true = grind only soon in
+    let x = ppu_tick p c v in
+    let d = dot p c v ok in
+    let now : Settled (view x.0) =
+        (grind only (d.miss, here), λ _. (omega only (d.move, here), omega only (d.move, here))) in
+    rw move (loop (λ _. Settled) (λ _ _ h. h, λ _. settled) x.0 x.1 x.2 (w + 4) t k
+        (one rules p c v ok).1 now)
+
+pub shown : (n : Nes) (t : ℕ) (o : Output) → n.region ≡ Ntsc → Valid n.ppu →
+    Hidden n.ppu n.clock.ppu_wait t → Settled (view (run_ppu_spec n t o).0.ppu)
+shown n t o region ok hid =
+    let div : ppu_div n.region ≡ 4 = rw region refl in
+    let w = n.clock.ppu_wait in
+    rw div (elim hid [
+      inl last ↦ ticks n.ppu n.cart o.video w t 4 ok last.0 last.1
+    | inr two ↦
+        let move : leb w t ≡ true = grind only two.1 in
+        let x = ppu_tick n.ppu n.cart o.video in
+        let d = dot n.ppu n.cart o.video ok in
+        rw move (ticks x.0 x.1 x.2 (w + 4) t 3 (one rules n.ppu n.cart o.video ok).1
+            (omega only (d.move, two.0)) two.1) ])
+
+-- A flag that is up away from vertical blank is the one of power-on, and then NMIs are off:
+-- the control register takes no store before that flag is cleared.
+abbrev pub Dark : View → Type 0
+Dark s = s.flag ≡ true → Within 89002 s ⊎ ((s.cold ≡ true) × (on s ≡ false))
+
+pub dark : Closed Dark
+dark p c v ok old up =
+    let d = dot p c v ok in
+    let off : (at p ≡ 89002) → ⊥ = λ end. grind only (d.flag, up, end) in
+    elim (cases-bit (eqb (at p) 82182)) [
+      inl hit ↦
+        let here : at p ≡ 82182 = grind only hit in
+        inl (omega only (d.move, here), omega only (d.move, here))
+    | inr miss ↦
+        let was : p.vblank ≡ true = grind only (d.flag, up, miss) in
+        elim (old was) [
+          inl here ↦ inl (omega only (d.move, here, off), omega only (d.move, here, off))
+        | inr start ↦ inr (grind only (d.cold, start.0, off), grind only (d.ctrl, start.1)) ] ]
+
+-- The end of warm-up: once the beam is behind the first tick it ends with this frame.
+abbrev pub Cold : View → Type 0
+Cold s = s.cold ≡ true → Within 89002 s
+
+pub cold : Closed Cold
+cold p c v ok old up =
+    let d = dot p c v ok in
+    let was : p.warming_up ≡ true = grind only (d.cold, up) in
+    let here = old was in
+    let off : (at p ≡ 89002) → ⊥ = λ end. grind only (d.cold, up, end) in
+    (omega only (d.move, here, off), omega only (d.move, here, off))
+
+abbrev pub Ready : View → Type 0
+Ready s = s.cold ≡ false
+
+pub warmed : Closed Ready
+warmed p c v ok old = grind only ((dot p c v ok).cold, old)
+
+-- Nothing hides the flag: wherever the beam is behind the tick, the flag is up.
+abbrev pub Lit : View → Type 0
+Lit s = (s.miss ≡ false) × (s.hush ≡ false) × (Within 89002 s → s.flag ≡ true)
+
+pub lit : Closed Lit
+lit p c v ok old =
+    let d = dot p c v ok in
+    (grind only (d.miss, old.0), grind only (d.hush, old.1),
+     λ here.
+        let off : eqb (at p) 89002 ≡ false = elim (cases-bit (eqb (at p) 89002)) [
+            inr other ↦ other
+          | inl last ↦
+                let end : at p ≡ 89002 = grind only last in absurd (omega only (d.move, here, end)) ] in
+        elim (cases-bit (eqb (at p) 82182)) [
+          inl hit ↦ grind only (d.flag, off, hit, old.0)
+        | inr miss ↦
+            let far : (at p ≡ 82182) → ⊥ = λ same. grind only (miss, same) in
+            let flag = old.2 (omega only (d.move, here, far), omega only (d.move, here, far)) in
+            grind only (d.flag, off, miss, flag) ])
+
+abbrev pub Control : ℕ → View → Type 0
+Control v s = s.ctrl ≡ v
+
+pub control : (v : ℕ) → Closed (Control v)
+control v p c w ok old = (dot p c w ok).ctrl ∙ old

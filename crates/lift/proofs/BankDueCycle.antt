@@ -1,0 +1,170 @@
+-- One console cycle, seen from the flags behind an NMI: dots up to the bus access, the
+-- access, dots up to the moment at which the CPU samples its lines, and the last dots.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ
+from Rattle.cart.types use Ntsc
+from Rattle.cpu.specs.CycleStep use bus_addr, bus_data
+from Rattle.cpu.types use Pins
+from Rattle.lift.crate.proofs.BankDueBus use Touch, puts, sees, sees-spec, touch
+from Rattle.lift.crate.proofs.BankDueDots use Counts, Hidden, Settled, count, shown, sound
+from Rattle.lift.crate.proofs.BankDueView use View, line, view
+from Rattle.lift.crate.proofs.R1Action use choose
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Divider use Running
+from Rattle.lift.crate.proofs.R1ExactPins use selected
+from Rattle.lift.crate.proofs.R1External use traffic
+from Rattle.lift.crate.proofs.R1Hook use Pin, after, body, clear
+from Rattle.lift.crate.proofs.R1Position use Valid
+from Rattle.lift.crate.proofs.R1Ready use op
+from Rattle.lift.crate.proofs.R1Reg use rules, valid
+from Rattle.lift.crate.proofs.R1Slice use
+    access, actor, first, instant, last, lines, moment, retaken, second, third, updated
+from Rattle.lift.specs.R1 use LegalInput, Point, owner, writing
+from Rattle.nes.specs.Clock use timing_spec
+from Rattle.nes.specs.CpuView use is_ppu_status_read_for_spec, lines_moment
+from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.specs.MemoryMap use ppu_moment
+from Rattle.nes.specs.NesCycle use CpuHooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from Rattle.ppu.specs.Ppu use ppu_vblank_ends_next
+from Rattle.ppu.types use Ppu, registers-Moment as Moment
+from RattleGenerated.Prelude use Bool, cond, false, not, true, ◌&&◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- Whether the bus access of this cycle reads the status register, whoever owns the bus,
+-- and whether it is a store of the CPU to the control register.
+abbrev pub reads : Nes → Bool
+reads n = sees (owner n) (writing (pins n)) (bus_addr (pins n))
+
+abbrev pub sets : Nes → Bool
+sets n = puts (owner n) (writing (pins n)) (bus_addr (pins n))
+
+abbrev pub byte : Nes → ℕ
+byte n = bus_data (pins n)
+
+-- The PPU when the CPU samples its lines.
+abbrev pub sampled : CpuHooks → Point → Input → Ppu
+sampled ch b i = (lines (clear b.n) (ch.pins b.n.cpu) i b.out).0.ppu
+
+pub level : (ch : CpuHooks) (b : Point) (i : Input) →
+    (body ch b i).3.nmi ≡ line (view (sampled ch b i))
+level ch b i = refl
+
+abbrev pub Keeps : (View → Type 0) → Nes → Type 0
+Keeps P n = (p q : Ppu) (m : Moment) → Touch p q m (reads n) (sets n) (byte n) →
+    P (view p) → P (view q)
+
+pub patch : (n : Nes) (k : Owner) (v : ℕ) (see again : Bool) →
+    let z = (updated n k v see again).0 in
+    (z.region ≡ n.region) × (view z.ppu ≡ view n.ppu) × (z.ppu.region ≡ n.ppu.region)
+        × (Valid n.ppu → Valid z.ppu)
+patch n k v false false = (refl, refl, refl, λ h. h)
+patch n k v false true = (refl, refl, refl, λ h. h)
+patch n k v true again = (refl, refl, refl, λ h. h)
+
+kind : (o : Owner) (f : Pins) →
+    (sees o f.write f.addr ≡ sees o (writing (op f)) (bus_addr (op f)))
+    × (puts o f.write f.addr ≡ puts o (writing (op f)) (bus_addr (op f)))
+    × (f.write ≡ true → f.«data» ≡ bus_data (op f))
+kind o f = elim (cases-bit f.write) [
+    inl store ↦ rw store (refl, refl, λ _. refl)
+  | inr load ↦ rw load (refl, refl, λ bad. absurd (grind only bad)) ]
+
+stores : (o : Owner) (w : Bool) (x : ℕ) → puts o w x ≡ true → w ≡ true
+stores Owner.Cpu true x _ = refl
+stores Owner.Cpu false x bad = absurd (grind only bad)
+stores Owner.HaltRepeat w x bad = absurd (grind only bad)
+stores (Owner.OamRead _) w x bad = absurd (grind only bad)
+stores (Owner.OamWrite _) w x bad = absurd (grind only bad)
+stores (Owner.DmcRead _) w x bad = absurd (grind only bad)
+
+rebyte : (p q : Ppu) (m : Moment) (see put : Bool) (v u : ℕ) → (put ≡ true → v ≡ u) →
+    Touch p q m see put v → Touch p q m see put u
+rebyte p q m see put v u same t = record {
+    spot = t.spot; flag = t.flag; hush = t.hush; miss = t.miss; cold = t.cold;
+    ctrl = elim (cases-bit put) [
+        inl hit ↦ t.ctrl ∙ ap (λ x. cond (put && not p.warming_up) x p.ctrl) (same hit)
+      | inr off ↦ t.ctrl ∙ (rw off refl) ]
+}
+
+-- A read of the status register has the CPU's lines sampled at clock 7.
+clocks : (see ends : Bool) (t : ℕ) → see ≡ true → lines_moment (timing_spec Ntsc) see ends t ≡ 7
+clocks see true t hit = rw hit refl
+clocks see false t hit = refl
+
+-- The places of a cycle: `x` before the access, `y` behind it, `u` at the sample.
+pub record Stages (ch : CpuHooks) (b : Point) (i : Input) : Type 1 where
+    pub x : Nes
+    pub y : Nes
+    pub u : Ppu
+    pub start : Valid x.ppu
+    pub region : (x.region ≡ Ntsc) × (x.ppu.region ≡ Ntsc)
+    pub pre : (P : ℕ → View → Type 0) → Counts P → P 5 (view b.n.ppu) → P 0 (view x.ppu)
+    pub bus : Touch x.ppu y.ppu (ppu_moment x.region x.clock) (reads b.n) (sets b.n) (byte b.n)
+    pub mid : (P : ℕ → View → Type 0) → Counts P → P 5 (view y.ppu) → P 0 (view u)
+    pub late : reads b.n ≡ true → Hidden y.ppu x.clock.ppu_wait 7 → Settled (view u)
+    pub same : view (sampled ch b i) ≡ view u
+    pub post : (P : ℕ → View → Type 0) → Counts P →
+        P 5 (view (sampled ch b i)) → P 0 (view (after ch b i).ppu)
+
+pub stages : (ch : CpuHooks) (b : Point) (i : Input) → Running b.n → Pin ch b.n.cpu →
+    LegalInput i → Stages ch b i
+stages ch b i live pin ok =
+    let n = clear b.n in
+    let f = ch.pins b.n.cpu in
+    let t = timing_spec n.region in
+    let a = record n { dma = (dma_step n.dma f.write n.apu.odd_cycle).0 } in
+    let x = (first n f b.out).0 in
+    let y = (access n f i b.out).0 in
+    let u = (second n f i b.out).0 in
+    let v = (lines n f i b.out).0 in
+    let q = (third n f i b.out).0 in
+    let chosen = selected b.n.cpu f pin.0 in
+    let who : actor n f ≡ owner b.n = choose n f chosen in
+    let ntsc : x.region ≡ Ntsc = live.0 in
+    let ok-x = sound a (instant n f) b.out live.0 live.1 in
+    let base = traffic x (actor n f) f.addr f.«data» f.write i in
+    let ok-y : Valid y.ppu = valid x.ppu y.ppu base.3 (base.4 rules.flags) ok-x in
+    let region-y : y.region ≡ Ntsc = base.2 ∙ ntsc in
+    let see = is_ppu_status_read_for_spec n.region (actor n f) f.write f.addr in
+    let ok-u = sound y (moment n f i b.out) (first n f b.out).1 region-y ok-y in
+    let fix = patch u (actor n f) (access n f i b.out).1 see (retaken n f i b.out) in
+    let ok-v : Valid v.ppu = fix.3 ok-u in
+    let region-v : v.region ≡ Ntsc = fix.0 ∙ region-y in
+    let end : (after ch b i).ppu ≡ q.ppu = ap (λ s. s.ppu) (last n f i b.out ok.0) in
+    let form = kind (owner b.n) f in
+    let m = ppu_moment x.region x.clock in
+    let see-eq : sees (actor n f) f.write f.addr ≡ reads b.n =
+        ap (λ o. sees o f.write f.addr) who ∙ form.0
+            ∙ ap (λ o. sees (owner b.n) (writing o) (bus_addr o)) chosen in
+    let put-eq : puts (actor n f) f.write f.addr ≡ sets b.n =
+        ap (λ o. puts o f.write f.addr) who ∙ form.1
+            ∙ ap (λ o. puts (owner b.n) (writing o) (bus_addr o)) chosen in
+    let raw = touch x (actor n f) f.addr f.«data» f.write i ntsc ok-x.0 in
+    let named : Touch x.ppu y.ppu m (reads b.n) (sets b.n) f.«data» =
+        subst (λ s. Touch x.ppu y.ppu m s (sets b.n) f.«data») see-eq
+            (subst (λ s. Touch x.ppu y.ppu m (sees (actor n f) f.write f.addr) s f.«data») put-eq raw) in
+    let data-eq : sets b.n ≡ true → f.«data» ≡ byte b.n = λ hit.
+        form.2 (stores (actor n f) f.write f.addr (put-eq ∙ hit)) ∙ ap bus_data chosen in
+    record {
+        x = x; y = y; u = u.ppu; start = ok-x; region = (ntsc, ok-x.0);
+        pre = λ P keep. count P keep a (instant n f) b.out live.0 live.1;
+        bus = rebyte x.ppu y.ppu m (reads b.n) (sets b.n) f.«data» (byte b.n) data-eq named;
+        mid = λ P keep. count P keep y (moment n f i b.out) (first n f b.out).1 region-y ok-y;
+        late = λ status hid.
+            let on : see ≡ true =
+                ap (λ r. is_ppu_status_read_for_spec r (actor n f) f.write f.addr) live.0
+                    ∙ sees-spec (actor n f) f.write f.addr ∙ see-eq ∙ status in
+            let seven : moment n f i b.out ≡ 7 = 
+                ap (λ r. lines_moment (timing_spec r) see (ppu_vblank_ends_next y.ppu) (instant n f)) live.0
+                    ∙ clocks see (ppu_vblank_ends_next y.ppu) (instant n f) on in
+            shown y (moment n f i b.out) (first n f b.out).1 region-y ok-y
+                (rw (seven, base.1) hid);
+        same = fix.1;
+        post = λ P keep h. subst (λ p. P 0 (view p)) (sym end)
+            (count P keep v t.cpu_div (second n f i b.out).1 region-v ok-v h)
+    }

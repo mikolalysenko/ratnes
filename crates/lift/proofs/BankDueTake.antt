@@ -1,0 +1,180 @@
+-- The steps of an NMI as statements on whole windows, with the premises that a run has:
+-- the tick raises it, one operation latches it, one instruction has the CPU choose it, and
+-- then nothing but its entry runs.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/NMI
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.cpu.specs.Instructions use Instr, Regs
+from Rattle.cpu.types use Brk, Cpu, Exec, Fetch, IntKind, Interrupt, Irq, Jammed, Nmi, Phase, Reset
+from Rattle.lift.crate.proofs.BankDueCalm use Each, Gentle, aside, handsoff, pages, smooth, snoc, waiting
+from Rattle.lift.crate.proofs.BankDueRaise use hold, latch, latched, raised, rise
+from Rattle.lift.crate.proofs.BankDueRide use Rests, Runs, begun, heard, paused, rests, runs
+from Rattle.lift.crate.proofs.BankDueRun use Feed, Wires, wires
+from Rattle.lift.crate.proofs.BankDueState use Asleep, opened, tidy
+from Rattle.lift.crate.proofs.BankDueTidy use Tidy
+from Rattle.lift.crate.proofs.BankDueView use on, view
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Device use Block, Parts
+from Rattle.lift.crate.proofs.R1Edges use dispatch, enabled
+from Rattle.lift.crate.proofs.R1Initial use reset
+from Rattle.lift.crate.proofs.R1Mark use both
+from Rattle.lift.crate.proofs.R1Oblige use finish, track
+from Rattle.lift.crate.proofs.R1Propose use any, begin
+from Rattle.lift.crate.proofs.R1Select use nmi
+from Rattle.lift.crate.proofs.R1Tag use boot
+from Rattle.lift.crate.proofs.R1Timing use count
+from Rattle.lift.specs.R1 use
+    Boot, Check, Complete, Idle, Invalid, Kind, Model, Normal, TakeIrq, TakeNmi, Window, beat, boundary,
+    core, final, log, ops, plan, retiring
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Nes
+from Rattle.ppu.specs.Ppu use ppu_nmi
+from RattleGenerated.Prelude use Bool, List, false, not, true, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The CPU has chosen the NMI: its next own access starts the entry.
+abbrev pub chosen : Nes → Bool
+chosen n = dispatch n.cpu
+
+same : (n : Nes) → nmi (core n.cpu) ≡ chosen n
+same n = (both n.cpu n.cpu.phase).0
+
+-- The two notions in terms of the console's own fields.
+pub latched-is : (n : Nes) → latched n ≡ (n.cpu.nmi_pending || chosen n)
+latched-is n = ap (λ b. n.cpu.nmi_pending || b) (same n)
+
+pub raised-is : (n : Nes) → raised n ≡ (latched n || (ppu_nmi n.ppu && not n.cpu.nmi_prev))
+raised-is n = refl
+
+pub kept : (n : Nes) → chosen n ≡ true → latched n ≡ true
+kept n have = grind only (same n, have)
+
+pub waits : (n : Nes) → latched n ≡ true → raised n ≡ true
+waits n have = grind only have
+
+-- What a checker of programs has to see for one operation: the sample channel is silent, no
+-- access reads the status register or stores to the control register, and no sprite DMA is
+-- started from a page of the PPU's registers. `aside` is carried along by the run.
+pub record Calm {ch : CpuHooks} {prg : List ℕ} {m : Model} (w : Window (nes_cycle_hooks ch) m prg) :
+        Type 0 where
+    pub silent : w.old.dmc_active ≡ false
+    pub aside : aside w.origin.n ≡ true
+    pub hands : handsoff (ops (log w)) ≡ true
+    pub pages : pages (ops (log w)) ≡ true
+
+gentle-run : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → Calm {ch = ch} w → Runs ch w → Each Gentle (log w)
+gentle-run {ch} f c run = smooth {ch = ch} f c.silent c.aside c.hands c.pages run.1
+
+gentle-rest : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → Calm {ch = ch} w → Rests ch w → reset w.origin.n.cpu ≡ false → Each Gentle (log w)
+gentle-rest {ch} {w = w} f c rest awake =
+    let here = waiting {ch = ch} f c.silent c.aside awake rest.0 in
+    snoc (λ x. Gentle x.a.n) w.past (beat w.here w.input)
+        (subst (Each Gentle) (sym rest.2) tt) (subst (λ b. Gentle b.n) (sym rest.1) here)
+
+pub woken : (n : Nes) → Asleep n → on (view n.ppu) ≡ true → reset n.cpu ≡ false
+woken n rest up = elim (cases-bit (reset n.cpu)) [
+    inl due ↦ absurd (grind only (rest due, up)) | inr off ↦ off ]
+
+pub booting : (prg : List ℕ) (r : Regs) (c : Cpu) → boundary c ≡ true → begin prg r c ≡ Boot → reset c ≡ true
+booting prg r c edge tag = let s = boot prg r c c.phase edge tag in rw (s.0, s.1) refl
+
+-- By the kind of the window: one with the tick in it is an instruction or a held cycle.
+struck : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → Tidy w.origin.n → Asleep w.origin.n → Calm {ch = ch} w →
+    on (view w.origin.n.ppu) ≡ true → 0 < count (plan w) →
+    (k : Kind) → (plan w).kind ≡ k → raised (final w).n ≡ true
+struck {ch} {w = w} f old rest c up some Idle tag =
+    let r = rests {ch = ch} f tag in
+    rise {ch = ch} f old up some (gentle-rest {ch = ch} f c r (woken w.origin.n rest up)) (paused {ch = ch} f r)
+struck {ch} f old rest c up some (Normal k) tag =
+    let r = runs {ch = ch} f k tag in
+    rise {ch = ch} f old up some (gentle-run {ch = ch} f c r) (heard {ch = ch} f r)
+struck {ch} {prg} {w = w} f old rest c up some Boot tag =
+    let b = begun {ch = ch} f (λ idle. absurd (grind only (idle, tag))) in
+    let due = booting prg w.old.regs w.origin.n.cpu f.edge (sym b.0 ∙ tag) in
+    absurd (grind only (due, woken w.origin.n rest up))
+struck f old rest c up some TakeNmi tag =
+    let flat = f.served tag in absurd (grind only (flat.0, flat.1, some))
+struck f old rest c up some TakeIrq tag = absurd (f.feed.never tag)
+struck f old rest c up some Invalid tag = absurd (f.good tag)
+
+begins : (prg : List ℕ) (r : Regs) (c : Cpu) (ph : Phase) (i : IntKind) →
+    let b = record c { phase = ph; int_kind = i } in
+    dispatch b ≡ true → begin prg r b ≡ TakeNmi
+begins prg r c Fetch i bad = absurd (grind only bad)
+begins prg r c Exec i bad = absurd (grind only bad)
+begins prg r c Jammed i bad = absurd (grind only bad)
+begins prg r c Interrupt Nmi _ = refl
+begins prg r c Interrupt Irq bad = absurd (grind only bad)
+begins prg r c Interrupt Reset bad = absurd (grind only bad)
+begins prg r c Interrupt Brk bad = absurd (grind only bad)
+
+-- The statements for the windows of a run.
+pub raises : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    tidy w.origin.n ≡ true → Calm {ch = ch} w → enabled w.origin.n.ppu ≡ true →
+    ((plan w).early || (plan w).late) ≡ true → raised (final w).n ≡ true
+raises {ch = ch} d w c feed ok calm up tick =
+    let old = opened w.origin.n ok in
+    struck {ch = ch} (wires d w c feed) old.0 old.1 calm up (grind only tick) (plan w).kind refl
+
+pub samples : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    tidy w.origin.n ≡ true → Calm {ch = ch} w → raised w.origin.n ≡ true →
+    (k : Instr) → (plan w).kind ≡ Normal k → latched (final w).n ≡ true
+samples {ch = ch} d w c feed ok calm up k tag =
+    let f = wires d w c feed in
+    let r = runs {ch = ch} f k tag in
+    latch {ch = ch} f (opened w.origin.n ok).0 up (gentle-run {ch = ch} f calm r) (heard {ch = ch} f r)
+
+pub chooses : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    latched w.origin.n ≡ true → (k : Instr) → (plan w).kind ≡ Normal k → chosen (final w).n ≡ true
+chooses {ch = ch} {prg = prg} d w c feed have k tag =
+    let f = wires d w c feed in
+    let r = runs {ch = ch} f k tag in
+    let a = w.origin in
+    let calm : nmi (core a.n.cpu) ≡ false = rw r.0 refl in
+    let t = track ch prg w.old.regs a feed.phase feed.mode feed.calls f.link feed.accepted feed.bus in
+    finish {ch = ch} w t (grind only (have, calm), inl (rw r.0 refl)) r.1 f.done
+
+-- A held cycle between two operations loses nothing. It even latches an edge.
+pub rests-raised : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    tidy w.origin.n ≡ true → Calm {ch = ch} w → raised w.origin.n ≡ true →
+    (plan w).kind ≡ Idle → latched (final w).n ≡ true
+rests-raised {ch = ch} d w c feed ok calm up tag =
+    let f = wires d w c feed in
+    let r = rests {ch = ch} f tag in
+    let old = opened w.origin.n ok in
+    let a = w.origin.n in
+    elim (cases-bit (latched a)) [
+      inl have ↦ hold {ch = ch} f have (paused {ch = ch} f r)
+    | inr none ↦
+        let on-line : on (view a.ppu) ≡ true = grind only (up, none) in
+        latch {ch = ch} f old.0 up (gentle-rest {ch = ch} f calm r (woken a old.1 on-line)) (paused {ch = ch} f r) ]
+
+pub rests-latched : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    latched w.origin.n ≡ true → (plan w).kind ≡ Idle → latched (final w).n ≡ true
+rests-latched {ch = ch} d w c feed have tag =
+    let f = wires d w c feed in hold {ch = ch} f have (paused {ch = ch} f (rests {ch = ch} f tag))
+
+pub rests-chosen : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    chosen w.origin.n ≡ true → (plan w).kind ≡ Idle → chosen (final w).n ≡ true
+rests-chosen {ch = ch} d w c feed have tag =
+    let r = rests {ch = ch} (wires d w c feed) tag in
+    sym (same (final w).n) ∙ ap nmi r.3 ∙ same w.origin.n ∙ have
+
+pub takes : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    chosen w.origin.n ≡ true → ((plan w).kind ≡ TakeNmi) ⊎ ((plan w).kind ≡ Idle)
+takes {prg = prg} d w c feed have =
+    let a = w.origin.n.cpu in
+    let go = begins prg w.old.regs a a.phase a.int_kind have in
+    elim (cases-bit (retiring w && any (ops (log w)))) [
+      inl own ↦ inl (feed.choice ∙ (rw own go)) | inr none ↦ inr (feed.choice ∙ (rw none refl)) ]

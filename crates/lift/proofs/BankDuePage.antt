@@ -1,0 +1,210 @@
+-- Where the sprite DMA reads. Its page is the last byte stored to $4014, so while no program
+-- stores a page of the PPU's registers there, the DMA reads none of them. It does nothing of
+-- that kind before the first such store, since its page starts at zero.
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDMA
+from Prim.Native.Nat use ℕ, bit_and, bit_or, ◌*◌, ◌+◌, ◌<◌
+from Rattle.apu.specs.Apu use apu_clock, apu_dmc_request, apu_write
+from Rattle.apu.specs.Dmc use dmc_is_active, dmc_request
+from Rattle.apu.types use dmc-Dmc as Dmc
+from Rattle.cpu.specs.CycleStep use bus_addr, bus_data
+from Rattle.cpu.types use Pins
+from Rattle.lift.crate.proofs.BankDueCycle use byte
+from Rattle.lift.crate.proofs.R1Action use choose
+from Rattle.lift.crate.proofs.R1After use choose as reload, full
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1ExactPins use selected
+from Rattle.lift.crate.proofs.R1External use oam, read, sample
+from Rattle.lift.crate.proofs.R1Hook use Pin, after, clear
+from Rattle.lift.crate.proofs.R1Oam use Silent
+from Rattle.lift.crate.proofs.R1Ready use op
+from Rattle.lift.crate.proofs.R1Slice use access, actor, first, last, late, retaken, second, updated
+from Rattle.lift.specs.Machine use is_oam_dma, is_ppu_status
+from Rattle.lift.specs.R1 use LegalInput, Point, owner, writing
+from Rattle.nes.specs.Clock use is_pal
+from Rattle.nes.specs.CpuView use is_ppu_status_read_for_spec
+from Rattle.nes.specs.Dma use
+    dma_advance_dmc_trigger, dma_finish_dmc_read, dma_note_dmc_output_empty, dma_start_dmc_abort,
+    dma_start_dmc_reload, dma_step, dma_step_oam, dma_step_unhalted, dmc_phase_eq
+from Rattle.nes.specs.MemoryMap use dma_on_4015_write
+from Rattle.nes.specs.NesCycle use CpuHooks, perform_bus_access_spec, read_dma_bus_spec, write_spec
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner, dma-Dma as Dma, dma-DmcPhase as DmcPhase
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, cond, eqb, false, leb, ltb, not, true, ⊤, ◌&&◌, ◌≡◌, ◌||◌
+from native.Bits use mul-two-pow-bit_or
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub apart : ℕ → Bool
+apart page = not (leb 32 page && ltb page 64)
+
+pub elsewhere : (page off : ℕ) → apart page ≡ true → off < 256 →
+    is_ppu_status (bit_or (page * 256) off) ≡ false
+elsewhere page off far small =
+    let sum : bit_or (page * 256) off ≡ page * 256 + off = mul-two-pow-bit_or 8 page off small in
+    rw sum (grind only (far, small))
+
+-- Who may own the bus while the sample channel is silent, and what the sprite DMA reads.
+abbrev pub Asks : Dma → Owner → Type 0
+Asks d (Owner.OamRead a) = a ≡ bit_or (d.oam_page * 256) d.oam_offset
+Asks d (Owner.DmcRead _) = ⊥
+Asks d _ = ⊤
+
+abbrev Fair : Dma → Dma × Owner → Type 0
+Fair d r = (r.0.oam_page ≡ d.oam_page) × Asks d r.1
+
+moving : (d : Dma) (get : Bool) → Fair d (dma_step_oam d get)
+moving d get = elim (cases-bit (get && not d.oam_have_byte)) [
+    inl read ↦ rw read (refl, refl)
+  | inr a ↦ elim (cases-bit (not get && d.oam_have_byte)) [
+        inl write ↦ rw (a, write) (refl, tt)
+      | inr wait ↦ rw (a, wait) (refl, tt) ] ]
+
+resting : (d : Dma) (write : Bool) → d.dmc_phase ≡ DmcPhase.Idle → Fair d (dma_step_unhalted d write)
+resting d write idle = elim (cases-bit (not (d.oam_pending && not d.oam_active) || write)) [
+    inl free ↦ rw (idle, free) (refl, tt) | inr hold ↦ rw (idle, hold) (refl, tt) ]
+
+pub turn : (d : Dma) (write get : Bool) → Silent d → Fair d (dma_step d write get)
+turn d write get quiet =
+    let step : dma_advance_dmc_trigger d get ≡ d = rw (quiet.0, quiet.1, quiet.2, quiet.3) refl in
+    elim (cases-bit d.oam_active) [
+      inl run ↦
+        let go : dma_step d write get ≡ dma_step_oam d get = rw (step, quiet.0, run) refl in
+        subst (Fair d) (sym go) (moving d get)
+    | inr idle ↦
+        let go : dma_step d write get ≡ dma_step_unhalted d write = rw (step, quiet.0, idle) refl in
+        subst (Fair d) (sym go) (resting d write quiet.0) ]
+
+abbrev pub loads : Owner → Bool → ℕ → Bool
+loads Owner.Cpu w x = w && is_oam_dma x
+loads _ w x = false
+
+ended : (d : Dma) → (dma_finish_dmc_read d).oam_page ≡ d.oam_page
+ended d = elim (cases-bit d.dmc_wait_get) [ inl wait ↦ rw wait refl | inr go ↦ rw go refl ]
+
+status : (d : Dma) (a : Bool) (p q : Option ℕ) (v : ℕ) (g : Bool) →
+    (dma_on_4015_write d a p q v g).oam_page ≡ d.oam_page
+status d a None (Some x) v g = elim (cases-bit (dmc_phase_eq d.dmc_phase DmcPhase.Idle)) [
+    inl go ↦ rw go refl | inr stop ↦ rw stop refl ]
+status d a None None v g = elim (cases-bit (not a && not (eqb (bit_and v 16) 0))) [
+    inl start ↦ rw start refl
+  | inr other ↦ elim (cases-bit (a && eqb (bit_and v 16) 0)) [
+        inl stop ↦ rw (other, stop) refl | inr still ↦ rw (other, still) refl ] ]
+status d a (Some x) None v g = refl
+status d a (Some x) (Some y) v g = refl
+
+store : (n : Nes) (x v : ℕ) (i : Input) (dma : Bool) → dma ≡ is_oam_dma x →
+    (write_spec n x v i).dma.oam_page ≡ cond dma v n.dma.oam_page
+store n x v i dma eq =
+    let other : is_oam_dma x ≡ false → n.dma.oam_page ≡ cond dma v n.dma.oam_page =
+        λ off. rw (eq ∙ off) refl in
+    elim (cases-bit (ltb x 8192)) [
+      inl ram ↦ rw ram (other (grind only ram))
+    | inr r ↦ elim (cases-bit (ltb x 16384)) [
+        inl ppu ↦ rw (r, ppu) (other (grind only ppu))
+      | inr p ↦ elim (cases-bit (eqb x 16404)) [
+          inl oam ↦
+            let hit : dma ≡ true = eq ∙ oam in
+            rw (r, p, oam, hit) refl
+        | inr a ↦ let out = other a in elim (cases-bit (eqb x 16406)) [
+            inl pad ↦ rw (r, p, a, pad) out
+          | inr b ↦ elim (cases-bit (eqb x 16405)) [
+              inl apu ↦ rw (r, p, a, b, apu) (status n.dma (dmc_is_active n.apu.dmc)
+                    (apu_dmc_request n.apu) (apu_dmc_request (apu_write n.apu 16405 v)) v n.apu.odd_cycle ∙ out)
+            | inr c ↦ elim (cases-bit (ltb x 16408)) [
+                inl reg ↦ rw (r, p, a, b, c, reg) out
+              | inr d ↦ elim (cases-bit (leb 16416 x)) [
+                  inl cart ↦ rw (r, p, a, b, c, d, cart) out
+                | inr bus ↦ rw (r, p, a, b, c, d, bus) out ] ] ] ] ] ] ]
+
+bus : (n : Nes) (k : Owner) (x v : ℕ) (w : Bool) (i : Input) →
+    (perform_bus_access_spec n k x v w i).0.dma.oam_page ≡ cond (loads k w x) v n.dma.oam_page
+bus n Owner.Cpu x v true i = store n x v i (is_oam_dma x) refl
+bus n Owner.Cpu x v false i = ap (λ d. d.oam_page) (read n x i).2
+bus n Owner.HaltRepeat x v w i = elim (cases-bit (is_pal n.region && leb 8192 x && ltb x 16416)) [
+    inl sup ↦ rw sup refl | inr pass ↦ rw pass (ap (λ d. d.oam_page) (read n x i).2) ]
+bus n (Owner.OamRead a) x v w i = ap (λ d. d.oam_page) (oam n a x i).2
+bus n (Owner.DmcRead a) x v w i = ended (read_dma_bus_spec n a x i true).0.dma ∙ ap (λ d. d.oam_page) (sample n a x i).2
+bus n (Owner.OamWrite _) x v w i = refl
+
+begins : (d : Dma) (a : ℕ) → (dma_start_dmc_reload d a).oam_page ≡ d.oam_page
+begins d a = elim (cases-bit (dmc_phase_eq d.dmc_phase DmcPhase.Idle)) [
+    inr busy ↦ rw busy refl
+  | inl idle ↦ elim (cases-bit (ltb 0 d.dmc_enable_delay)) [
+        inl late ↦ rw (idle, late) refl | inr now ↦ rw (idle, now) refl ] ]
+
+aborts : (d : Dma) → (dma_start_dmc_abort d).oam_page ≡ d.oam_page
+aborts d = elim (cases-bit (dmc_phase_eq d.dmc_phase DmcPhase.Idle)) [
+    inl idle ↦ rw idle refl | inr busy ↦ rw busy refl ]
+
+empties : (d : Dma) (g on : Bool) → (dma_note_dmc_output_empty d g on).oam_page ≡ d.oam_page
+empties d g on = elim (cases-bit (not (dmc_phase_eq d.dmc_phase DmcPhase.Idle) || g)) [
+    inl busy ↦ rw busy refl
+  | inr a ↦ elim (cases-bit (eqb d.dmc_after_load 3 && d.unexpected_dmc_reload)) [
+        inl halt ↦ rw (a, halt) refl
+      | inr b ↦ elim (cases-bit (eqb d.dmc_after_load 1 && not on)) [
+            inl stop ↦ rw (a, b, stop) refl | inr still ↦ rw (a, b, still) refl ] ] ]
+
+requests : (d : Dma) (b : Dmc) (g loss flip : Bool) (p q : Option ℕ) →
+    (reload d b g loss flip p q).oam_page ≡ d.oam_page
+requests d b g loss flip None (Some x) =
+    elim (cases-bit (not (eqb d.dmc_after_load 3) || d.unexpected_dmc_reload)) [
+      inl go ↦ rw go (begins d x) | inr skip ↦ rw skip refl ]
+requests d b g loss flip None None = elim (cases-bit (loss && not (eqb d.dmc_disable_delay 0))) [
+    inl off ↦ elim (cases-bit (eqb d.dmc_disable_delay 1)) [
+        inl last ↦ rw (off, last) (aborts d)
+      | inr more ↦ rw (off, more) (begins d b.current_address) ]
+  | inr other ↦ elim (cases-bit loss) [
+        inl lost ↦ rw (other, lost) (empties d g (dmc_is_active b))
+      | inr kept ↦ rw (other, kept) refl ] ]
+requests d b g loss flip (Some _) (Some x) = elim (cases-bit (flip && not d.unexpected_dmc_reload)) [
+    inl go ↦ rw go (begins d x) | inr skip ↦ rw skip refl ]
+requests d b g loss flip (Some _) None = refl
+
+refresh : (n : Nes) (k : Owner) (v : ℕ) (see again : Bool) →
+    (updated n k v see again).0.dma.oam_page ≡ n.dma.oam_page
+refresh n k v false false = refl
+refresh n k v false true = refl
+refresh n k v true again = refl
+
+abbrev pub transfers : Nes → Bool
+transfers n = loads (owner n) (writing (pins n)) (bus_addr (pins n))
+
+form : (k : Owner) (f : Pins) (v : ℕ) →
+    cond (loads k f.write f.addr) f.«data» v
+        ≡ cond (loads k (writing (op f)) (bus_addr (op f))) (bus_data (op f)) v
+form Owner.Cpu f v = elim (cases-bit f.write) [ inl store ↦ rw store refl | inr load ↦ rw load refl ]
+form Owner.HaltRepeat f v = refl
+form (Owner.OamRead _) f v = refl
+form (Owner.OamWrite _) f v = refl
+form (Owner.DmcRead _) f v = refl
+
+-- The page after one cycle: the byte that the CPU stored to $4014 in it, or the old page.
+pub page : (ch : CpuHooks) (b : Point) (i : Input) → Pin ch b.n.cpu → LegalInput i → Silent b.n.dma →
+    (after ch b i).dma.oam_page ≡ cond (transfers b.n) (byte b.n) b.n.dma.oam_page
+page ch b i pin ok quiet =
+    let n = clear b.n in
+    let f = ch.pins b.n.cpu in
+    let chosen = selected b.n.cpu f pin.0 in
+    let x = (first n f b.out).0 in
+    let u = (second n f i b.out).0 in
+    let e = late n f i b.out in
+    let k = actor n f in
+    let old = b.n.dma.oam_page in
+    let start : x.dma.oam_page ≡ old = (turn n.dma f.write n.apu.odd_cycle quiet).0 in
+    let act = bus x k f.addr f.«data» f.write i in
+    let see = is_ppu_status_read_for_spec n.region k f.write f.addr in
+    let patch : e.dma.oam_page ≡ u.dma.oam_page =
+        refresh u k (access n f i b.out).1 see (retaken n f i b.out) in
+    let v = apu_clock e.apu in
+    let end : (after ch b i).dma.oam_page ≡ e.dma.oam_page =
+        ap (λ s. s.dma.oam_page) (last n f i b.out ok.0)
+            ∙ requests e.dma v.dmc v.odd_cycle
+                (full e.apu.dmc.sample_buffer && not (full v.dmc.sample_buffer))
+                (eqb e.apu.dmc.bits_remaining 1 && eqb v.dmc.bits_remaining 8)
+                (dmc_request e.apu.dmc) (dmc_request v.dmc) in
+    end ∙ patch ∙ act ∙ ap (λ p. cond (loads k f.write f.addr) f.«data» p) start
+        ∙ form k f old
+        ∙ ap (λ o. cond (loads o (writing (op f)) (bus_addr (op f))) (bus_data (op f)) old) (choose n f chosen)
+        ∙ ap (λ o. cond (loads (owner b.n) (writing o) (bus_addr o)) (bus_data o) old) chosen
