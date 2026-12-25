@@ -35,8 +35,8 @@ Verified tool-assisted runs found using `ratnes` are published in **[`runs/`](ru
       <a href="runs/zelda-162.rnm"><code>162</code></a> · <a href="runs/zelda-181.rnm"><code>181</code></a> · <a href="runs/zelda-191.rnm"><code>191</code></a> (<code>.rnm</code>)
     </td>
     <td align="center" width="33%">
-      <a href="runs/README.md#3-battletoads--battletoads-3349rnm-3349-frames-055725"><img src="runs/media/battletoads-3349.gif" alt="Battletoads 3,349 frames" width="260"></a><br>
-      <b>Battletoads</b> — <code>3,349</code> frames (<code>0:55.725</code>)<br>
+      <a href="runs/README.md#3-battletoads--battletoads-3349rnm-3348-frames-055708"><img src="runs/media/battletoads-3349.gif" alt="Battletoads 3,348 frames" width="260"></a><br>
+      <b>Battletoads</b> — <code>3,348</code> frames (<code>0:55.708</code>)<br>
       <a href="runs/battletoads-3349.rnm"><code>runs/battletoads-3349.rnm</code></a>
     </td>
   </tr>
@@ -46,7 +46,7 @@ Verified tool-assisted runs found using `ratnes` are published in **[`runs/`](ru
 | --- | --- | ---: | --- | --- |
 | **Super Mario Bros.** | [`runs/mario-3416.fm2`](runs/mario-3416.fm2) | `0:56.839` (`3,416f`) | `ratnes`, Mesen, FCEUX, `26/26` power-on states | Full closing text inside World 1-2 |
 | **The Legend of Zelda** | [`runs/zelda-162.rnm`](runs/zelda-162.rnm) · [`181`](runs/zelda-181.rnm) · [`191`](runs/zelda-191.rnm) | `2.70` / `3.01` / `3.18 s` | `ratnes`, Mesen 2.1.1 | Sub-frame `.rnm`: staff credits (`162`), whole ending (`181`), main-loop whole ending (`191`) |
-| **Battletoads** | [`runs/battletoads-3349.rnm`](runs/battletoads-3349.rnm) | `0:55.725` (`3,349f`) | proof-checked `ratnes`, `tools/clocked` | Requires `dot-offset 1` (set in `.rnm`); builds on TASVideos `#3528` route |
+| **Battletoads** | [`runs/battletoads-3349.rnm`](runs/battletoads-3349.rnm) | `0:55.708` (`3,348f`) | proof-checked `ratnes`, `tools/clocked` | Requires `dot-offset 1` (set in `.rnm`); builds on TASVideos `#3528` route |
 | **Contra** | *(in progress — [#55](https://github.com/mikolalysenko/ratnes/issues/55))* | — | — | Level 1 credits-warp search running; no complete run yet |
 
 See **[runs/README.md](runs/README.md)** for full keyframe contact sheets, ROM hashes, caveats, and exact `ratnes run` / `./tools/clip.sh` commands.

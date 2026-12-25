@@ -14,7 +14,7 @@ Tool-assisted runs discovered and verified with `ratnes` across the NES games an
 | **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-162.rnm`](zelda-162.rnm) | **162** | `0:02.696` | Staff credits & final screen (skips text pages) | Sub-frame `.rnm` (`11,054` `e` events), `0/0/0` clock phase. Verified on `ratnes` and Mesen 2.1.1. |
 | **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-181.rnm`](zelda-181.rnm) | **181** | `0:03.012` | Whole ending (text pages + staff credits + final screen) | Sub-frame `.rnm` (`11,179` `e` events), `0/0/0` clock phase. Verified on `ratnes` and Mesen 2.1.1. |
 | **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-191.rnm`](zelda-191.rnm) | **191** | `0:03.178` | Whole ending, returns cleanly to game main loop | Sub-frame `.rnm` (`12,361` `e` events), `0/0/0` clock phase, no open-bus execution after last input. Verified on `ratnes` and Mesen 2.1.1. |
-| **Battletoads** (USA, AxROM) | [`battletoads-3349.rnm`](battletoads-3349.rnm) | **3,349** | `0:55.725` | Power-on to closing scene & text | Native `.rnm` recording required `power-on.dot-offset 1` (`get-first 0`). Verified on proof-checked `ratnes` (`run 51672481983`) and `tools/clocked`. |
+| **Battletoads** (USA, AxROM) | [`battletoads-3349.rnm`](battletoads-3349.rnm) | **3,348** | `0:55.708` | Power-on to closing scene & text | Native `.rnm` recording required `power-on.dot-offset 1` (`get-first 0`). Verified on proof-checked `ratnes` (`run 51672481983`) and `tools/clocked`. |
 | **Contra** (USA, UNROM) | *(in progress)* | — | — | Level 1 credits-warp search ([#55](https://github.com/mikolalysenko/ratnes/issues/55)) | No complete run yet; verified partial progress through Level 1 boss (2P, 4,495f) and Level 2 boss room (1P, 7,006f). |
 
 ---
@@ -34,9 +34,9 @@ Tool-assisted runs discovered and verified with `ratnes` across the NES games an
       The Legend of Zelda — 181 frames (<code>0:03.012</code>)
     </td>
     <td align="center" width="33%">
-      <img src="media/battletoads-3349.gif" alt="Battletoads 3,349 frames ending warp" width="280"><br>
+      <img src="media/battletoads-3349.gif" alt="Battletoads 3,348 frames ending warp" width="280"><br>
       <b><a href="battletoads-3349.rnm">battletoads-3349.rnm</a></b><br>
-      Battletoads — 3,349 frames (<code>0:55.725</code>)
+      Battletoads — 3,348 frames (<code>0:55.708</code>)
     </td>
   </tr>
 </table>
@@ -95,9 +95,9 @@ Tool-assisted runs discovered and verified with `ratnes` across the NES games an
 
 ---
 
-### 3. Battletoads — `battletoads-3349.rnm` (`3,349` frames, `0:55.725`)
+### 3. Battletoads — `battletoads-3349.rnm` (`3,348` frames, `0:55.708`)
 
-- **Clock:** Power-on to last button (`3,348` frame lines, last button in 0-based frame `3,347`; `3,349` frames counting inclusively). After the last input, the closing scene sets up at frame `3,373` and the ending text appears by frame `3,406`.
+- **Clock:** Power-on to last button (`3,348` frames; counted from 0, the last button is in frame `3,347`). After the last input, the closing scene is set up in frame `3,373` and the ending text stands by frame `3,406`. The file name still has the count that was given first, one too many.
 - **How it works & credits:** Builds on the route of TASVideos `#3528` (by MESHUGGAH, feos, and Koh1fds) up to the Level 3 restart (Level 1 hidden warp into Turbo Tunnel, death before checkpoint), followed by a new `ratnes`-searched 30-frame ending sequence from frame `3,319`. Holds opposite directions (`L+R` or `U+D`) on `18` frames.
 - **Verification:** Verified on the proof-checked `ratnes` binary (hosted run `51672481983`) and `tools/clocked` (`4,047 / 4,048` identical RAM frames; the lone post-ending bit difference at frame `3,691` is the PPU sprite-overflow flag unmodelled by `tools/clocked`). Requires `power-on.dot-offset 1`, `power-on.get-first 0` (encoded directly in the `.rnm` header). Note: diverges on Mesen 2.1.1 at frame `416` due to Mesen's taken-branch NMI timing difference ([docs/compare-sweep.md](../docs/compare-sweep.md)); executes open-bus memory and has not yet been tested on a real console.
 - **ROM:** `Battletoads (USA).nes` (whole-file SHA-256 `2cc2a9afae9b9e875f0fd2f36affb615d81ce4301dbf530336fc23add999e63d`).
@@ -110,7 +110,7 @@ Tool-assisted runs discovered and verified with `ratnes` across the NES games an
 <details>
 <summary>Keyframe contact sheet (<code>battletoads-3349-sheet.png</code>)</summary>
 
-![Battletoads 3,349 frames contact sheet](media/battletoads-3349-sheet.png)
+![Battletoads 3,348 frames contact sheet](media/battletoads-3349-sheet.png)
 
 </details>
 
