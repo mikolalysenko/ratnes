@@ -32,7 +32,7 @@ class SentarVideoLift(unittest.TestCase):
                 game_lift.validate(dict(config, **{key: value}))
 
     def test_projection_preserves_every_other_bit_and_rejects_foreign_versions(self):
-        data = bytearray(b"RNST\x16\x00CONS" + bytes(2200))
+        data = bytearray(b"RNST\x17\x00CONS" + bytes(2200))
         i = game_lift.RAM + 17
         data[i] = 3
         other = bytearray(data)

@@ -21,7 +21,7 @@ from Rattle.nes.specs.CpuView use
 from Rattle.nes.specs.Dma use
     dma_advance_dmc_trigger, dma_end_late, dma_finish_dmc_read, dma_finish_oam_read, dma_loads_early,
     dma_note_dmc_output_empty,
-    dma_power_on, dma_record_bus, dma_reset, dma_start_dmc_abort, dma_start_dmc_reload,
+    dma_note_store, dma_power_on, dma_record_bus, dma_replaced, dma_reset, dma_start_dmc_abort, dma_start_dmc_reload,
     dma_start_oam, dma_step, dma_step_oam, dma_step_unhalted, dmc_phase_eq, page_bytes,
     run_dma_cycles
 from Rattle.nes.specs.MemoryMap use
@@ -35,7 +35,7 @@ from Rattle.nes.specs.MemoryMap use
     decode_external, ppu_moment, read_4015_nes, read_4015_val, read_cart_ext_nes,
     read_cart_nes, read_cart_val,
     read_joy_nes, read_ram_nes, write_4015_nes, write_4016_nes, write_apu_nes,
-    write_cart_nes, write_oam_dma_nes, write_open_bus_nes, write_ram_nes
+    stored_by, write_cart_nes, write_oam_dma_nes, write_open_bus_nes, write_ram_nes
 from Rattle.nes.specs.NesCycle use
     CpuHooks, CpuPinsOf, RunFrameExec, cpu_core_of, irq_seen, iter_cycle, nes_cycle_body,
     nes_cycle_post, nes_step_core_spec, opt_is_none, opt_is_some, perform_bus_access_spec,
@@ -77,7 +77,8 @@ from Rattle.ppu.specs.Facts use
 from Rattle.ppu.specs.Ppu use
     keeps_board, ppu_blank_line, ppu_nmi, ppu_reset, ppu_tick, ppu_vblank_ends_next
 from Rattle.ppu.specs.Timing use ppu_is_rendering
-from Rattle.ppu.specs.Registers use reg_read, reg_write, reg_write_with_bus
+from Rattle.ppu.specs.Registers use
+    reg_read, reg_read_after, reg_replaced, reg_write, reg_write_after, reg_write_with_bus
 from Rattle.ppu.specs.Timing use region_timing
 from Rattle.ppu.types use Ppu, Video
 from RattleGenerated.Prelude use
@@ -1845,7 +1846,7 @@ read_external_spec_indep_counters n1 n2 addr h =
       let f : Nes → (CoreState × ℕ) = λ n.
         let r : Nes × ℕ = elim t as (λ _. Nes × ℕ) [
           Ram _ ↦ (n, read_ram_val n addr)
-          | PpuReg reg ↦ let rr = reg_read n.ppu reg (ppu_moment n.region n.clock) n.cart in (record n { ppu = rr.0; cart = rr.1 }, rr.2)
+          | PpuReg reg ↦ let rr = reg_read_after (dma_replaced n.dma) n.ppu reg (ppu_moment n.region n.clock) n.cart in (record n { ppu = rr.0; cart = rr.1 }, rr.2)
           | OpenBus ↦ (n, n.bus)
           | CartSpace a ↦ (read_cart_ext_nes n a, read_cart_val n a)
           | _ ↦ (n, n.bus)
@@ -1875,7 +1876,7 @@ read_cpu_spec_indep_counters n1 n2 addr input h =
       let f : Nes → (CoreState × ℕ × ℕ) = λ n.
         let r : Nes × ℕ × ℕ = elim t as (λ _. Nes × ℕ × ℕ) [
           Ram _ ↦ (read_ram_nes n addr, read_ram_val n addr, 0)
-          | PpuReg reg ↦ let rr = reg_read n.ppu reg (ppu_moment n.region n.clock) n.cart in (record n { bus = rr.2; ppu = rr.0; cart = rr.1 }, rr.2, 0)
+          | PpuReg reg ↦ let rr = reg_read_after (dma_replaced n.dma) n.ppu reg (ppu_moment n.region n.clock) n.cart in (record n { bus = rr.2; ppu = rr.0; cart = rr.1 }, rr.2, 0)
           | ApuStatus ↦ (read_4015_nes n, read_4015_val n, 0)
           | JoyPort port ↦ (read_joy_nes n port input.pads, read_joy_val n port input.pads, cond (eqb port 0) 1 2)
           | OpenBus ↦ (n, n.bus, 0)
@@ -1901,7 +1902,7 @@ write_spec_indep_counters n1 n2 addr byte input h =
     elim (decode_cpu_write addr) as (λ t.
       let f : Nes → CoreState = λ n. core_of (elim t as (λ _. Nes) [
         Ram _ ↦ write_ram_nes n addr byte
-        | PpuReg reg ↦ let rr = reg_write_with_bus n.ppu reg byte n.bus (ppu_moment n.region n.clock) n.cart in record n { bus = byte; internal_bus = byte; ppu = rr.0; cart = record rr.1 { vram = cart_snoop_vram rr.1 addr byte } }
+        | PpuReg reg ↦ let rr = reg_write_after (dma_replaced n.dma) n.ppu reg byte n.bus (ppu_moment n.region n.clock) n.cart in record n { bus = byte; internal_bus = byte; ppu = rr.0; cart = record rr.1 { vram = cart_snoop_vram rr.1 addr byte } }
         | OamDma ↦ write_oam_dma_nes n byte
         | JoyPort _ ↦ write_4016_nes n byte
         | ApuStatus ↦ write_4015_nes n byte
@@ -1992,8 +1993,12 @@ perform_bus_access_spec_indep_counters n1 n2 BusOwner.Cpu cpu_addr cpu_data cw i
       let hw = write_spec_indep_counters n1 n2 cpu_addr cpu_data input h in
       let hpair = ap {B = CoreState × ℕ} (λ cs.
         let r : Nes = with_counters cs n1.counters in
-        let d' = dma_record_bus r.dma cpu_addr true in
-        (core_of (record r { dma = d'; ports = ports_finish_bus r.ports 0 input.pads }), cpu_data)) hw in
+        let d' = dma_note_store (dma_record_bus r.dma cpu_addr true) (stored_by n1.ppu cpu_addr) in
+        (core_of (record r { dma = d'; ports = ports_finish_bus r.ports 0 input.pads }), cpu_data)) hw
+        ∙ ap {B = CoreState × ℕ} (λ cs.
+        let r : Nes = write_spec n2 cpu_addr cpu_data input in
+        let d' = dma_note_store (dma_record_bus r.dma cpu_addr true) (stored_by cs.ppu cpu_addr) in
+        (core_of (record r { dma = d'; ports = ports_finish_bus r.ports 0 input.pads }), cpu_data)) h in
       (rw ht (ap (λ p. p.0) hpair), rw ht refl)
     | inr hf ↦
       let hr = read_cpu_spec_indep_counters n1 n2 cpu_addr input h in
@@ -2042,7 +2047,7 @@ perform_bus_access_spec_indep_counters n1 n2 (BusOwner.OamWrite byte) _ _ _ inpu
   let hpair = ap {B = CoreState × ℕ} (λ cs.
     let r : Nes = with_counters cs n1.counters in
     let rp = reg_write r.ppu 4 byte r.cart in
-    (core_of (record r { bus = byte; ppu = rp.0; cart = record rp.1 { vram = cart_snoop_vram rp.1 8196 byte }; dma = dma_record_bus r.dma 8196 true; ports = ports_finish_bus r.ports 0 input.pads }), byte)) h in
+    (core_of (record r { bus = byte; ppu = rp.0; cart = record rp.1 { vram = cart_snoop_vram rp.1 8196 byte }; dma = dma_note_store (dma_record_bus r.dma 8196 true) (reg_replaced r.ppu); ports = ports_finish_bus r.ports 0 input.pads }), byte)) h in
   (ap (λ p. p.0) hpair, refl)
 perform_bus_access_spec_indep_counters n1 n2 (BusOwner.DmcRead addr) cpu_addr _ _ input h =
   let hr = read_dma_bus_spec_indep_counters n1 n2 addr cpu_addr input true h in

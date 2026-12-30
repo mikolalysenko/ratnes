@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`22`** (`nes::FORMAT_VERSION`).
+Format version: **`23`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `23`: `dma.prev_read` in `CONS` became `dma.last_access` with a third case, in `save` and `key`: the byte in OAM that a write to `$2004` replaced in the cycle before, which the PPU's late store may still change.
 - Version `22`: added `last_byte` (`bool`) to `APU\0` at the end of the DMC, in `save` and `key`: whether the byte that a stopped channel may still get is the sample's last. After it `unseen` (`bool`): whether the byte in the buffer came too late for the output unit's next clock.
 - Version `21`: added `slow_rise` (`bool`) to `PPU\0` behind `restart_dot`, in `save` and `key`: whether the CPU raises a bit so slowly that the PPU's registers miss it.
 - Version `20`: `PPU\0` has one way for an access to `$2006` or `$2007`, in `save` and `key`. Gone are `ppudata_read_cooldown` and the pixels' `held_wait`, `held` and `held_last`. New are `latch_follows` in `ppudata_read_cooldown`'s place and `own` at the pixels' end.
@@ -57,8 +58,8 @@ them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
 
 | Format | Magic (4 bytes) | Version (u16 LE) | Sections |
 |---|---|---|---|
-| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `21` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
-| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `21` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Savestate (`Nes::save`) | `RNST` (`52 4E 53 54`) | `23` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
+| Search key (`Nes::key`) | `RNKY` (`52 4E 4B 59`) | `23` | `CONS`, `CPU\0`, `PPU\0`, `APU\0`, `CART` |
 
 Each section is framed as:
 
@@ -134,7 +135,7 @@ Owner: `crates/nes/src/state.rt`.
 12. `dma.oam_page`: `u8`, `oam_offset`: `u8`, `oam_pending`: `bool`, `oam_active`: `bool`, `oam_latch`: `u8`, `oam_have_byte`: `bool`
 13. `dma.dmc_phase`: `u8` (`0` = Idle, `1` = Delay, `2` = Halt, `3` = HaltNow, `4` = Dummy, `5` = Read, `6` = Abort)
 14. `dma.dmc_delay`: `u8`, `dmc_addr`: `u16`, `dmc_wait_get`: `bool`, `dmc_enable_delay`: `u8` (`<= 3`), `dmc_disable_delay`: `u8` (`<= 3`), `dmc_after_load`: `u8` (`<= 5`, over 3 only on a Dendy), `unexpected_dmc_reload`: `bool`
-15. `dma.prev_read`: `Option<u16>`
+15. `dma.last_access`: a tag, `u8`. `0`: nothing that matters. `1`: a read, and its address follows (`u16`). `2`: a write to `$2004` that stored, and the byte that it replaced follows (`u8`)
 16. `reset_held`: `bool`
 
 ### `CPU\0` (6502 Core)

@@ -393,6 +393,18 @@ fn read_oam_data(ppu: &mut Ppu, moment: Moment) -> u8
     val
 }
 
+/// Whether a write to `$2004` only moves OAMADDR on: while the PPU renders, and while a 2C07 refreshes
+/// OAM on its own.
+/// https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+fn steps_only(ppu: &Ppu) -> bool
+    ensures sem { result ≡ specs.reg_steps_only ppu.now }
+{
+    let t = timing::region_timing(ppu.region);
+    let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
+    let in_forced_refresh = t.forced_oam_refresh && ppu.scanline >= 265 && ppu.scanline <= 310;
+    (in_render_line && ppu.rendering_enabled()) || in_forced_refresh
+}
+
 fn write_oam_data(ppu: &mut Ppu, data: u8)
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
@@ -402,10 +414,7 @@ fn write_oam_data(ppu: &mut Ppu, data: u8)
     }
     ensures sem { ppu.new ≡ specs.reg_write_oam_data ppu.old «data» }
 {
-    let t = timing::region_timing(ppu.region);
-    let in_render_line = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
-    let in_forced_refresh = t.forced_oam_refresh && ppu.scanline >= 265 && ppu.scanline <= 310;
-    if (in_render_line && ppu.rendering_enabled()) || in_forced_refresh {
+    if steps_only(ppu) {
         // Glitchy coarse increment of OAMADDR without writing OAM during rendering
         // (pinned to `& 0xFC` — clearing the low 2 bits — by AccuracyCoin
         // `PPU Misc. / Address $2004 behavior` subtest A) or PAL 2C07 forced OAM
@@ -416,6 +425,56 @@ fn write_oam_data(ppu: &mut Ppu, data: u8)
         return;
     }
     let val = if (ppu.oam_addr & 3) == 2 { data & 0xE3 } else { data };
+    ppu.oam[ppu.oam_addr as usize] = val;
+    ppu.oam_addr = ppu.oam_addr.wrapping_add(1);
+}
+
+/// The byte that a write to `$2004` replaces, if one now stores anything.
+///
+/// The 2C02 stores the byte only about two dots after the CPU's write has ended, and what it stores
+/// is what its internal data bus holds by then. The CPU's next cycle has begun, so a register that
+/// this cycle reads or writes puts its own byte there. A read of `$2004` still finds the old address
+/// and the old byte. `write_oam_data` stores at once, which comes to the same if the next cycle leaves
+/// the PPU alone, and `take_back` and `store_late` put it right if it doesn't. So `INC $2004` stores
+/// the new value twice, and a sprite DMA from the page `$20` stores for each byte what the read after
+/// it returns.
+///
+/// Read from the 2C02's netlist in all four positions of the clocks: node 157
+/// (`delayed_write_2004_value`) opens the cell for one dot. No console's record of it is known.
+/// UNPINNED for the 2C07 and the UA6538, whose netlists nobody has published.
+/// https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+pub fn replaced(ppu: &Ppu) -> Option<u8>
+    ensures sem { result ≡ specs.reg_replaced ppu.now }
+{
+    if steps_only(ppu) { None } else { Some(ppu.oam[ppu.oam_addr as usize]) }
+}
+
+/// Undoes the last write to `$2004`, which replaced `byte`.
+pub fn take_back(ppu: &mut Ppu, byte: u8)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.reg_take_back (Some «byte») ppu.old }
+{
+    let addr = ppu.oam_addr.wrapping_add(255);
+    ppu.oam[addr as usize] = byte & 0xFF;
+    ppu.oam_addr = addr;
+}
+
+/// Does it again, now that the internal data bus holds `byte`.
+pub fn store_late(ppu: &mut Ppu, byte: u8)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.reg_store_late (Some 0) «byte» ppu.old }
+{
+    let val = if (ppu.oam_addr & 3) == 2 { byte & 0xE3 } else { byte };
     ppu.oam[ppu.oam_addr as usize] = val;
     ppu.oam_addr = ppu.oam_addr.wrapping_add(1);
 }

@@ -67,7 +67,7 @@ def carry(retained, origin, other, state):
 
 
 def key(state, cells):
-    if not state.startswith(b"RNST\x16\x00CONS") or len(state) < RAM + 2048:
+    if not state.startswith(b"RNST\x17\x00CONS") or len(state) < RAM + 2048:
         raise ValueError("game lift requires a version 21 ratnes savestate")
     data = bytearray(state)
     for index, keep in cells:
