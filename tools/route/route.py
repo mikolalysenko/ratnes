@@ -332,6 +332,7 @@ class Build:
         self.auto = 'auto' in q.text.get('ignore', '').split()
         self.own = q.lift if q.lift not in LIFTS else None
         if not self.game.sound or not self.game.ram_code or self.game.left_out: self.tries(self.dir, '--cover') # raises Needs if it lacks one
+        if q.lift == 'clock' and self.game.mapper == 4: raise Mistake('lift = clock does not know the counter of the MMC3: use lift = plain or no')
         if self.own and q.reduce != 'no': raise Mistake('reduce is for the whole game and for lift = plain')
         if self.own and self.auto: self.find_carried() # what the whole machine carries
         if q.lift != 'no': self.take_plain()
@@ -429,7 +430,7 @@ class Build:
         whole, self.image = self.image, os.path.join(self.dir, 'plain.bin')
         self.start = self.image
         with open(self.image, 'wb') as f: f.write(self.game.image())
-        # without the clock states are shorter and more of them are equal, so it is there only where the memory depends on it
+        # without the clock a state is shorter and a frame less work, so it is there only where the memory depends on it
         tried = []
         for self.clock in [self.q.lift == 'clock'] + [True] * (self.q.lift == 'plain' and self.game.mapper != 4):
             tried.append(self.compare(exact, whole, where, skip) + (self.clock,))
@@ -439,7 +440,8 @@ class Build:
         if same * 2 < frames and not self.own or not frames: raise Mistake('lift = %s does not fit this game from here' % (self.q.lift if not self.own else os.path.basename(self.own)))
 
     def compare(self, exact, whole, where, skip):
-        """Plays random walks on the whole machine and on the lift: (is every byte the same in every frame, frames that are, all)."""
+        """Plays random walks on the whole machine and on the lift: (does the lift fit, frames with the same memory, all). It fits
+        if no byte differs, and if nothing ends a walk but work that takes longer than a frame."""
         size = 2048
         plain = self.compile('plain', 'replay.c', [], where)
         ways, a, b = (os.path.join(where, n) for n in ('ways.pads', 'exact.trace', 'plain.trace'))
@@ -451,7 +453,9 @@ class Build:
             write_pads(ways, w)
             r = subprocess.run([plain, self.image, ways, '--hand', self.hand, '--trace', b], capture_output=True, text=True)
             x, y = open(a, 'rb').read()[len(self.q.start) * size:], open(b, 'rb').read()
-            if 'error' in r.stdout: ends[r.stdout.split(':', 1)[1].strip()] = ends.get(r.stdout.split(':', 1)[1].strip(), 0) + 1
+            if 'error' in r.stdout:
+                end = r.stdout.split(':', 1)[1].strip()
+                ends[end] = ends.get(end, 0) + 1
             for i in range(0, min(len(x), len(y)), size):
                 frames += 1
                 if x[i:i + size] != y[i:i + size]:
@@ -464,7 +468,9 @@ class Build:
         print('lift%s: %d of %d frames have the same %s as in the whole machine%s%s' % (' with a clock' if self.clock else '', same, frames, 'memory (as far as the question looks at it)' if self.own else 'memory',
               ', the first differences at ' + ' '.join('%04X' % k for k in sorted(wrong, key=lambda k: -wrong[k])[:12]) if wrong else '',
               '; ended with ' + ', '.join('%s (%d times)' % e for e in ends.items()) if ends else ''), file=sys.stderr)
-        return not wrong and not ends and frames > 0, same, frames
+        long_ = [end for end in ends if end.startswith('error 7 ')]
+        if long_ and frames: print("in some frames the work doesn't fit into a frame, and they are given up: lift = clock plays them", file=sys.stderr)
+        return not wrong and len(ends) == len(long_) and frames > 0, same, frames
 
     def judge(self, where):
         """beam.c on the whole machine, one instruction after another."""

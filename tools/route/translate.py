@@ -11,7 +11,7 @@ so the banks are the same from its first instruction to its last. The output is 
 it stays out of the repository."""
 import array, collections, re
 
-from lift import ALWAYS, LOOK, POLL, STIR
+from lift import ALWAYS, STIR
 from m6502 import CYC, LEN, LOADS, MODES, OPS, RMW, STORES
 
 KIND = dict(OPS)
@@ -35,7 +35,7 @@ class Translator:
         # A waiting loop as a whole is the interpreter's: it leaves out the turns that change nothing.
         self.idle = set()
         for p, mark in enumerate(self.waits):
-            if mark in (LOOK, POLL):
+            if mark not in (0, STIR):
                 for (q, pc) in [at for at in seen if at[0] == p]:
                     op, mode, arg = game.decode(p)
                     head = arg if OPS[op] == 'JMP' else (pc + 2 + (arg ^ 0x80) - 0x80) & 0xFFFF

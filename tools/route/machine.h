@@ -91,13 +91,14 @@ typedef struct {
     u8 prg[RT_PRG];
     u8 chr[RT_CHR ? RT_CHR : 16];
     u8 wait[RT_PRG]; /* marks at jumps that close waiting loops: 1 one that looks at memory, RT_POLL one
-                        * that also looks at $2002, RT_STIR one that stirs a number. From lift.py. */
+                        * that also looks at $2002, RT_MIX one that changes a byte, RT_STIR one that stirs a number. From lift.py. */
 #ifdef RT_LIFTED
     u32 block[RT_PRG]; /* translated blocks by place: rt_block_at in lifted.h */
 #endif
 } RtRom;
 #define RT_STIR 255u
 #define RT_POLL 2u
+#define RT_MIX 4u /* and RT_POLL if it looks there too, and in bits 3 to 7 how far back the instruction stands that changes the byte */
 
 #if !RT_TIMED
 /* Plain bytes, and between two frames nothing else than what the program can see. */
@@ -231,8 +232,9 @@ enum { FC = 1, FZ = 2, FI = 4, FD = 8, FB = 16, FU = 32, FV = 64, FN_ = 128 };
 
 /* The registers while the program runs. N is set if nz & 0x180, Z if the low byte of nz is 0. */
 typedef struct { u32 a, x, y, sp, nz, cf, vf, id, pc, cyc; } Regs;
-/* The last jump at a waiting loop: where, when, with which registers, and whether anything was written since. */
-typedef struct { u32 at, cyc, r0, r1, wrote; } Turn;
+/* A jump at a waiting loop: where, when, with which registers, and whether anything was written since. For a loop that
+ * changes a byte also which one it is, what it was, and for how many turns this jump is still the one to compare with. */
+typedef struct { u32 at, cyc, r0, r1, wrote, place, byte, left, most; } Turn;
 
 typedef struct {
     ROMQ RtRom *rom;
@@ -1489,11 +1491,17 @@ SLOW void take_irq(Ctx *c, Regs *r) {
 #undef PUSH_AT
 #endif
 
+/* The address of the byte that the loop changes whose last jump, at `place`, has this mark. */
+FN u32 mixed_place(const Ctx *c, u32 place, u32 mark) {
+    ROMQ u8 *op = c->rom->prg + place - (mark >> 3);
+    return op[1] | ((RT_INFO_OF(op[0]) >> 18 & 3u) == 3u ? (u32)op[2] << 8 : 0u);
+}
+
 /* Runs until an NMI is to be taken (1), the vertical blank has begun without one (0), or an error. */
 FN u32 rt_run(Ctx *c) {
     RtState *s = c->s;
     Regs r;
-    Turn w = {RT_NEVER, 0, 0, 0, 0};
+    Turn w = {RT_NEVER, 0, 0, 0, 0, RT_NEVER, 0, 0, 0};
     u32 taken = 0, ask = dmc_next(s), stop = quiet_until(c), turns = 0;
     r.a = s->a; r.x = s->x; r.y = s->y; r.sp = s->s; r.pc = s->pc; r.cyc = s->cyc;
     set_flags(&r, s->p);
@@ -1674,7 +1682,13 @@ FN u32 rt_run(Ctx *c) {
             if (!mark) w.at = RT_NEVER;
 #if !RT_TIMED
             else if (mark == RT_STIR) rt_fail(c, RT_UNMODELLED, at);
-            else {
+            else if ((mark & 7u) == RT_MIX) {
+                /* If a turn puts there what was there, the next ones do so too. If not, the byte hangs on the time. */
+                const u32 to = mixed_place(c, place, mark), byte = s->ram[to & 0x7FFu], r0 = r.a | r.x << 8 | r.y << 16 | r.sp << 24;
+                if (w.at == at && !w.wrote && w.place == to) { if (w.byte == byte && w.r0 == r0) taken = 3; else rt_fail(c, RT_UNMODELLED, at); }
+                w.at = at; w.r0 = r0; w.byte = byte; w.place = to; w.wrote = 0;
+            } else {
+                w.place = RT_NEVER;
                 /* The frame ends when a turn has changed nothing. With $2002 it takes both of its answers. */
                 const u32 r0 = r.a | r.x << 8 | r.y << 16 | r.sp << 24;
                 w.r1 = w.at == at && !w.wrote && (mark == RT_POLL || w.r0 == r0) ? w.r1 + 1u : 0u;
@@ -1687,8 +1701,19 @@ FN u32 rt_run(Ctx *c) {
                 /* The same registers at the same place, and nothing written since: the program goes round for
                  * as long as nobody else changes the memory it looks at, so whole turns can be left out. */
                 const u32 r0 = r.a | r.x << 8 | r.y << 16 | r.sp << 24, r1 = r.nz | r.cf << 9 | r.vf << 10 | r.id << 11, turn = mark == RT_STIR ? 12u : r.cyc - w.cyc;
-                if (mark == RT_STIR || (w.at == at && w.r0 == r0 && w.r1 == r1 && !w.wrote)) {
-                    if (mark == RT_POLL && till > r.cyc + 2u * turn) { const u32 then = status_changes(c); if (then < till) till = then; }
+                u32 byte = 0, same = w.at == at && !w.wrote;
+                if (mark == RT_STIR || !(mark & RT_MIX)) w.place = RT_NEVER;
+                else {
+                    /* This one comes back to a byte that it had already, and from then on does the same again. The jump to
+                     * compare with stays for 1 turn, then for 2, 4 and so on: https://doi.org/10.1007/BF01933190 (Brent 1980) */
+                    const u32 to = mixed_place(c, place, mark);
+                    byte = s->ram[to & 0x7FFu];
+                    if (!same || w.place != to) { w.most = 1; w.place = to; same = 0; }
+                    else if (w.byte != byte || w.r0 != r0 || w.r1 != r1) { if (--w.left) break; w.most *= 2u; same = 0; }
+                    w.byte = byte; w.left = w.most;
+                }
+                if (mark == RT_STIR || (same && w.r0 == r0 && w.r1 == r1)) {
+                    if (mark != RT_STIR && (mark & RT_POLL) && till > r.cyc + 2u * turn) { const u32 then = status_changes(c); if (then < till) till = then; }
                     const u32 k = till > r.cyc + turn + 16u ? (till - r.cyc - 16u) / turn : 0u;
                     if (mark == RT_STIR) stir(s->ram[c->rom->prg[place - 5u]], &s->ram[c->rom->prg[place - 3u]], &r.cf, k);
                     r.cyc += turn * k;
@@ -1738,7 +1763,7 @@ FN u32 rt_run(Ctx *c) {
         if (what == O_PHA || what == O_PHP || what >= O_JMPI) w.at = RT_NEVER;
         if (what >= O_ASL && what <= O_DEC) { r.nz = m; if (mode < M_ZP) r.a = m; }
         if (info & 0x4000u) {
-            w.wrote = 1;
+            if (ad != w.place) w.wrote = 1;
             if (ad < 0x2000u) { NOTE(ad & 0x7FFu, r.cyc - 1u); s->ram[ad & 0x7FFu] = (u8)m; }
 #if RT_WRAM
             else if (ad - 0x6000u < 0x2000u && rt_wram_open(c)) { SET(ad); RT_WRAM_AT(s, ad) = (u8)m; }
