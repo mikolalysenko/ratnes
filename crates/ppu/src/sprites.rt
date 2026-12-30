@@ -327,13 +327,15 @@ fn step_addr(ppu: &mut Ppu, copies: bool)
     ppu.oam_addr = high | low;
 }
 
-/// Whether the PPU uses OAM itself in the present dot: it renders, or a 2C07 refreshes OAM.
+/// Whether the PPU uses OAM itself in the present dot: it renders, or a 2C07 refreshes OAM. A pulse in
+/// dot 0 of the line after the picture still belongs to the picture's last line.
 /// https://www.nesdev.org/wiki/PPU_OAM#Dynamic_RAM_decay
 fn uses_oam(ppu: &Ppu) -> bool
     ensures sem { result ≡ specs.spr_uses_oam ppu.now }
 {
     let t = region_timing(ppu.region);
-    let renders = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line;
+    let last = ppu.scanline == t.visible_lines && ppu.dot == 0;
+    let renders = ppu.scanline < t.visible_lines || ppu.scanline == t.pre_render_line || last;
     let refreshes = t.forced_oam_refresh && ppu.scanline >= 265 && ppu.scanline <= 310;
     ppu.rendering_active && renders || refreshes
 }
@@ -343,8 +345,8 @@ fn uses_oam(ppu: &Ppu) -> bool
 /// the sprite unit's bus still holds the byte of the dot before. So that byte goes into the cell, and
 /// the CPU's own goes nowhere. In the clear it is $FF, in an odd dot of evaluation the byte judged
 /// last, and in the sprite fetches a sprite's tile becomes its Y. The wiki says that such a write
-/// doesn't change OAM. In dot 0 of the pre-render line the CPU's byte still gets in, and
-/// `registers::write_oam_data` has stored it.
+/// doesn't change OAM. In dot 1 of the pre-render line the CPU's byte still gets in, and
+/// `registers::write_oam_data` has stored it; a pulse in dot 0 belongs to the line before.
 ///
 /// Read from the 2C02's netlist (docs/semantics-ppu.md); no console's record of it is known. UNPINNED
 /// for the 2C07 and the UA6538.
@@ -362,7 +364,7 @@ pub fn pulse(ppu: &mut Ppu)
         return;
     }
     let t = region_timing(ppu.region);
-    if ppu.scanline >= t.visible_lines && (ppu.scanline != t.pre_render_line || ppu.dot == 0) {
+    if ppu.scanline >= t.visible_lines && (ppu.scanline != t.pre_render_line || ppu.dot < 2) {
         return;
     }
     let byte = ppu.spr.oam_read_latch;
@@ -506,7 +508,8 @@ pub fn shows_primary(ppu: &Ppu) -> bool
 /// all four positions of the clocks (docs/semantics-ppu.md); after the picture UNPINNED on consoles.
 ///
 /// A byte that a write to `$2004` has just stored at the end of the picture (`addr_held` still counts)
-/// gets there after the copy, and stays.
+/// gets there after the copy, and stays. If the pulse comes in this very dot (bit 2), the write stores
+/// nothing, and OAMADDR has made its step before the copy.
 /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
 /// https://www.nesdev.org/wiki/Errata#Video
 pub fn turn_rows(ppu: &mut Ppu, addr: u8, ends: bool)
@@ -521,8 +524,15 @@ pub fn turn_rows(ppu: &mut Ppu, addr: u8, ends: bool)
     if ppu.oam_prerender_copy {
         let ptr = ppu.spr.oam2_addr;
         if ends {
-            let stored = ppu.spr.addr_held & 0xFC != 0;
-            let at = if stored { addr.wrapping_sub(1) } else { addr };
+            let stored = ppu.spr.addr_held & 0xF8 != 0;
+            let steps = ppu.spr.addr_held & 4 != 0;
+            let at = if stored {
+                addr.wrapping_sub(1)
+            } else if steps {
+                addr.wrapping_add(4) & 0xFC
+            } else {
+                addr
+            };
             let byte = ppu.oam[at as usize];
             copy_row(ppu, ptr, at >> 3);
             if stored {

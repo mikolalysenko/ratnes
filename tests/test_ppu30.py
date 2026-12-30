@@ -283,9 +283,9 @@ class Finding9OamdataWriteRenderingTests(unittest.TestCase):
             self.assertEqual(out[1], "E3" if addr & 3 == 2 else "FF")
 
     def test_the_end_of_the_picture(self):
-        # The pulse comes in dot 340, in the last line of the picture, and from dot 0 on in the line after it, where the byte is
-        # stored. That is after the copy of row 0 over the row at OAMADDR.
-        for dot, stores in ((337, False), (338, True), (339, True), (340, True)):
+        # The pulse comes in dot 340 of the last line of the picture, or in dot 0 of the line after it, which still counts as the
+        # picture's, or from dot 1 on, where the byte is stored. That is after the copy of row 0 over the row at OAMADDR.
+        for dot, stores in ((337, False), (338, False), (339, True), (340, True)):
             with self.subTest(dot=dot):
                 out = self.write_at(239, dot, 0x0D, "t 6", "state", *(f"oam 0x{i:02X}" for i in range(24)))
                 self.assertEqual(_parse_state(out[0])["oam"], "0E" if stores else "10")
@@ -296,9 +296,9 @@ class Finding9OamdataWriteRenderingTests(unittest.TestCase):
                 self.assertEqual([int(x, 16) for x in out[1:]], want)
 
     def test_the_start_of_the_pre_render_line(self):
-        # In dot 340 of the line before, the byte is stored as ever. In dot 0 it gets in, and OAMADDR moves on by four. From dot 1
-        # on it goes nowhere. Row 1 goes over row 0 in dot 0.
-        for dot, stores, moved in ((337, True, "0E"), (338, True, "10"), (339, False, "10"), (340, False, "10")):
+        # Up to dot 0 the byte is stored as ever. In dot 1 it gets in, and OAMADDR moves on by four. From dot 2 on it goes
+        # nowhere. Row 1 goes over row 0 in dot 0.
+        for dot, stores, moved in ((337, True, "0E"), (338, True, "0E"), (339, True, "10"), (340, False, "10")):
             with self.subTest(dot=dot):
                 out = self.write_at(260, dot, 0x0D, "t 6", "state", *(f"oam 0x{i:02X}" for i in range(16)))
                 self.assertEqual(_parse_state(out[0])["oam"], moved)

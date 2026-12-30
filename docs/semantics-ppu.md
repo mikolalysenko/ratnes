@@ -1470,11 +1470,13 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    - one more, while evaluation copies a sprite;
    - in an even dot of evaluation the counter is loaded anyway, so OAMADDR does what it would have done.
 
-   What counts is the dot of the pulse, not the dot of the write. If the pulse of a write at the end of line 239
-   comes in line 240, the byte is stored as in the vertical blank, after that line's copy of a row
+   What counts is the dot of the pulse, not the dot of the write. A pulse begins in the dot before, so in dot 0
+   the rule of the line before still holds. If the pulse of a write at the end of line 239 comes in dot 1 of
+   line 240 or later, the byte is stored as in the vertical blank, after that line's copy of a row
    (`turn_rows`). If the pulse of a write at the end of the vertical blank comes in the pre-render line, the byte
-   is lost, but for dot 0: there it gets into OAM at OAMADDR and into the secondary byte of the same row,
-   and OAMADDR moves on by four. A sprite DMA that runs into the picture or out of it meets these dots.
+   is stored in dot 0 and lost from dot 2 on. In dot 1 it gets into OAM at OAMADDR and into the secondary byte
+   of the same row, and OAMADDR moves on by four. A sprite DMA that runs into the picture or out of it meets
+   these dots.
 
    The wiki says that writes during rendering don't modify OAM. All of this but OAMADDR's step by four is
    read from the netlist, dot by dot, and no console's record of it is known. UNPINNED for the 2C07,
@@ -1584,7 +1586,7 @@ What is known about the values that differ, and what is not modelled:
 - **An access to `$2007` that starts in the vertical blank and ends on the pre-render line.**
 - **The picture's own byte** in the dot in which the first of two writes stores.
 - **Two accesses in neighbouring cycles at the ends of the picture.** When the first is a write to `$2004` whose
-  pulse comes in line 240 or in dot 0 of the pre-render line, it stores its own byte and not the next one.
+  pulse comes in line 240 or in dot 1 of the pre-render line, it stores its own byte and not the next one.
 - **`$2002`'s low bits** right after a write of 0 to `$2001`. In positions 2 and 3 the simulation puts bits
   of the sprite unit's bus into the I/O latch as rendering ends. For less than half a dot two switches join
   the two there, each 7 units wide, against drivers of 101. On a chip the latch wins by that ratio, and the
