@@ -1163,6 +1163,47 @@ Four more gauges close what those two leave open:
 and `BankTight.tightened` is the bound with it and the one to use for a
 game. It asks the same of the console and the cartridge as `prompted`.
 
+### Handlers that interrupt each other
+
+Some programs switch NMIs on again before their handler has returned. If
+the handler is still busy when the next vertical blank begins, it is
+interrupted in turn. Each entry leaves three bytes on the stack. The
+Legend of Zelda does this, and its shortest runs in `runs/` nest handlers
+until the stack is full.
+
+The states of such a run differ in how many handlers are open. A
+certificate that lists states would need each of them once for every
+number. [`BankNest`](../crates/lift/proofs/BankNest.antt) lets it
+describe one handler:
+
+* `Nest` is the list of what the program has to show. `Inner` describes
+  the code that runs, with the bytes of its own that are on the stack.
+  `Left` describes a place where a handler was interrupted. Neither says
+  how many handlers are open. All that a condition may use of that is
+  that they are fewer than `depth`.
+* `entered` and `returned` say that an entry leaves a frame and that the
+  RTI over it finds it again. So the RTI goes back to a place of which
+  `Left` is known.
+* `count` says that each open handler has used up a tick.
+* `nested` is the bound that follows, `depth` ticks from power-on.
+  `nested-from` is for a chain that can begin only at a later tick. It
+  adds what is left of `depth` to a bound for the time before. Both give
+  `BankBoundSafe`, so `BankBound.bound` carries them to the console.
+
+One tick can make more than one entry. A store to the control register
+that switches NMIs on makes an NMI pending whenever the vertical blank
+flag is up, and an entry doesn't take the flag down. So a handler has to
+read the status register before it switches them on again, and `Nest`
+asks for that: an instruction may make an NMI pending only if a tick has
+passed since the last entry.
+
+`Nest` also asks that a handler is interrupted only when its own bytes
+are off the stack again. A program that is interrupted in the middle of
+its work is not covered.
+
+[`BankNestSample`](../crates/lift/proofs/BankNestSample.antt) is a small
+program that meets all of it. No game has been put through it yet.
+
 To add a chip, give a `Chip` and prove `Laws` for it. If its registers do
 more than hold a bank number, `Holds true` describes them right after a
 store and `Holds false` between two instructions. Cartridge RAM is not in
