@@ -1,12 +1,17 @@
 /*
  * sense: which bytes of memory decide how the score comes out? For `niche = auto` in route.py.
  *
- *   sense ROM.bin START WAYS PADS THREADS < ADDRESSES
+ *   sense ROM.bin START WAYS PADS THREADS [--place] < ADDRESSES
  *
  * It stops every few frames on the ways in the file WAYS and plays some random inputs from there. Then it does the same
  * with one byte of memory 1 larger, and 1 smaller, for each address (hexadecimal, on stdin), and looks whether the score at
  * the end is another, or whether only one of the two gets that far. For each address it prints in how many of a thousand such
  * pairs it was, and whether the byte was the same at all stops: then it can't tell two states apart.
+ *
+ * --place asks something else, for `share`: which byte tells states apart that have come equally far? Eight random runs go on from each
+ * stop. The first line printed is a step of the score: a third of what the best tenth of them gain, so what a good run gains in 8
+ * frames. Then for each address: in how many of a thousand pairs of runs, at the same time and in the same step of the score, it differs
+ * by an eighth of its range or more; how many of a thousand of its changes are by 8 or less; how many different values it had.
  *
  * START is the --hand file of beam.c with RT_PLAIN, else the inputs from power-on.
  */
@@ -46,6 +51,52 @@ static int comes_to(RtState s, const u16 *way, i32 *score) {
     *score = seek_score(&s, way[AHEAD - 1]);
     return 1;
 }
+/* ---- --place */
+enum { WALKS = 8 };
+static i32 gain[(STOPS + 1) * WALKS];
+static u32 values[BYTES_], steps[BYTES_], small[BYTES_], apart[BYTES_];
+static int by_size(const void *a, const void *b) { const i32 x = *(const i32 *)a, y = *(const i32 *)b; return x < y ? -1 : x > y; }
+static i32 step_of(i32 score, i32 step) { return score / step - (score % step < 0); } /* down, as goal.h divides */
+static void places(void) {
+    static u8 v[WALKS][AHEAD][BYTES_], had[BYTES_][256], old[BYTES_];
+    static i32 score[WALKS][AHEAD];
+    u32 far[WALKS], gains = 0, equal = 0;
+    i32 step = 1;
+    for (u32 round = 0; round < 2u; round++) { /* the same runs twice: first for the step and the ranges, then for the pairs */
+        for (u32 k = 0; k < stops; k++) {
+            for (u32 t = 0; t < WALKS; t++) {
+                RtState s = stop[k];
+                const i32 from = seek_score(&s, 0);
+                u32 h = mixed(k * WALKS + t + 1u), left = 0, pad = 0, *i = &far[t];
+                for (u32 b = 0; b < bytes; b++) old[b] = *byte_at(&s, at[b]);
+                for (*i = 0; *i < AHEAD; ++*i, left--) {
+                    if (!left) { h = mixed(h + 0x9E3779B9u); pad = pads[(h >> 8) % inputs]; left = 1u + (h >> 20) % 12u; }
+                    if (play(&s, pad) || seek_dead(&s, pad)) break;
+                    score[t][*i] = seek_score(&s, pad);
+                    for (u32 b = 0; b < bytes; b++) {
+                        const u8 x = v[t][*i][b] = *byte_at(&s, at[b]);
+                        if (round || x == old[b]) continue;
+                        const u8 up = (u8)(x - old[b]);
+                        steps[b]++; small[b] += up <= 8u || up >= 248u;
+                        had[b][x] = 1; old[b] = x;
+                    }
+                }
+                if (!round && *i == AHEAD) gain[gains++] = score[t][AHEAD - 1] > from ? score[t][AHEAD - 1] - from : 0;
+            }
+            if (round) for (u32 x = 0; x < WALKS; x++) for (u32 y = 0; y < x; y++) for (u32 i = 0; i < far[x] && i < far[y]; i++) {
+                if (step_of(score[x][i], step) != step_of(score[y][i], step)) continue;
+                equal++;
+                for (u32 b = 0; b < bytes; b++) { const u8 up = (u8)(v[x][i][b] - v[y][i][b]); apart[b] += values[b] && 8u * (up < 128u ? up : 256u - up) >= values[b]; }
+            }
+        }
+        if (round) break;
+        qsort(gain, gains, sizeof *gain, by_size);
+        if (gains && gain[gains * 9u / 10u] > 3) step = gain[gains * 9u / 10u] / 3;
+        for (u32 b = 0; b < bytes; b++) for (u32 x = 0; x < 256u; x++) values[b] += had[b][x];
+    }
+    printf("%d\n", step);
+    for (u32 b = 0; b < bytes; b++) printf("%X %u %u %u\n", at[b], equal ? (u32)(1000ull * apart[b] / equal) : 0u, steps[b] ? (u32)(1000ull * small[b] / steps[b]) : 0u, values[b]);
+}
 static void *work(void *arg) {
     u32 *mine = calloc(bytes + 1, 4), n = 0;
     (void)arg;
@@ -80,7 +131,8 @@ int main(int argc, char **argv) {
     static RtState begin, s;
     static u16 way[MOST_];
     static u32 first[4096 + 1];
-    if (argc != 6) { fprintf(stderr, "usage: see sense.c\n"); return 2; }
+    const int place = argc == 7 && !strcmp(argv[6], "--place");
+    if (argc != 6 && !place) { fprintf(stderr, "usage: see sense.c\n"); return 2; }
     FILE *f = fopen(argv[1], "rb");
     if (!f || fread(&rom, sizeof rom, 1, f) != 1 || !(f = fopen(argv[2], "r"))) { fprintf(stderr, "sense: cannot read a file\n"); return 2; }
 #if RT_PLAIN
@@ -118,6 +170,7 @@ int main(int argc, char **argv) {
             if (play(&s, way[i])) break;
         }
     }
+    if (place) { places(); return 0; }
     for (u32 k = 0; k < bytes; k++) for (u32 i = 1; i < stops; i++) varies[k] |= *byte_at(&stop[i], at[k]) != *byte_at(&stop[0], at[k]);
     pthread_t t[256];
     for (u32 i = 0; i < threads; i++) if (pthread_create(&t[i], 0, work, 0)) return 2;

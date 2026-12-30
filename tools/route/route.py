@@ -14,6 +14,7 @@ A question is a text file of "name = value" lines:
   goal   = x >= 430              reached?
   dead   = ram[0x0E] == 11       not worth going on?
   niche  = ram[0xCE] // 16       keep some of each (quota says how many), or auto: found by trying
+  share  = 30                    niches count over all layers: one that had more than that goes behind new ones
   ignore = auto 0x200-0x2FF 0x7E0  memory that doesn't make two states different; auto: all that no
                                  frame reads after an earlier one wrote it, as far as tries show
   lift   = plain                 search with the program alone, without clock, picture and sound,
@@ -37,8 +38,9 @@ from tools.kit import image, pads
 BUTTONS = dict(A=1, B=2, SELECT=4, START=8, SEL=4, ST=8, S=4, T=8, UP=16, DOWN=32, LEFT=64, RIGHT=128, U=16, D=32, L=64, R=128)
 RUNS = 32 # so many random runs show a reduction what matters
 QUOTA = 3 # so many states of a niche go on, if the question doesn't say
+SMALL, WIDE = 990, 32 # ... with `share`: of 1,000 changes so many are by 8 or less; so many different values
 DECIDES = 80 # `niche = auto`: in so many of 1,000 tries a byte has to change the score to count
-NUMBERS = dict(width=10000, quota=None, hold=1, frames=1000, more=0, picture=0, seen=256, time=0, memory=4096)
+NUMBERS = dict(width=10000, quota=None, share=0, hold=1, frames=1000, more=0, picture=0, seen=256, time=0, memory=4096)
 
 
 class Mistake(Exception): pass
@@ -56,7 +58,7 @@ class Formula(ast.NodeVisitor):
     OPS = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.BitAnd: '&', ast.BitOr: '|', ast.BitXor: '^', ast.LShift: '<<', ast.RShift: '>>'}
     TESTS = {ast.Eq: '==', ast.NotEq: '!=', ast.Lt: '<', ast.LtE: '<=', ast.Gt: '>', ast.GtE: '>='}
 
-    def __init__(self, names): self.names = names
+    def __init__(self, names, score=False): self.names, self.score = names, score # may it speak of the score?
 
     def generic_visit(self, node): raise Mistake('a formula cannot have "%s"' % ast.unparse(node) if hasattr(ast, 'unparse') else type(node).__name__)
 
@@ -69,6 +71,7 @@ class Formula(ast.NodeVisitor):
     def visit_Name(self, n):
         if n.id == 'pad': return '((i32)pad)'
         if n.id == 'stage': return '((i32)STAGE(s))'
+        if n.id == 'score' and self.score: return 'seek_score(s, pad)'
         if n.id not in self.names: raise Mistake('the name "%s" is not known' % n.id)
         return 'v_%s(s, pad)' % n.id
 
@@ -116,19 +119,20 @@ class Formula(ast.NodeVisitor):
         raise Mistake('no function "%s" with %d values' % (f, len(a)))
 
 
-def formula(text, names):
-    try: return Formula(names).visit(ast.parse(text.strip(), mode='eval'))
+def formula(text, names, score=False):
+    try: return Formula(names, score).visit(ast.parse(text.strip(), mode='eval'))
     except SyntaxError: raise Mistake('cannot read the formula "%s"' % text)
 
 
 def niche(text, names):
-    """One formula is a number below 65,536. Several, with commas, are mixed into one: states are in the same niche if all agree."""
+    """One formula is a number below 65,536. Several, with commas, are mixed into one: states are in the same niche if all agree.
+    Within a layer the lower 16 bits tell niches apart, over all layers (`share`) all 32."""
     try: t = ast.parse('(%s)' % text.strip(), mode='eval').body
     except SyntaxError: raise Mistake('cannot read the formula "%s"' % text)
-    if not isinstance(t, ast.Tuple): return formula(text, names)
+    if not isinstance(t, ast.Tuple): return formula(text, names, True)
     out = '1u'
-    for x in t.elts: out = 'seek_mix(%s, %s)' % (out, Formula(names).visit(x))
-    return '(i32)(%s & 0xFFFFu)' % out
+    for x in t.elts: out = 'seek_mix(%s, %s)' % (out, Formula(names, True).visit(x))
+    return '(i32)%s' % out
 
 
 # ---- movies
@@ -188,7 +192,7 @@ class Question:
             if not m: raise Mistake('%s, line %d: not "name = value"' % (path, n))
             let, name, value = m.groups()
             try:
-                if let and name in ('stage', 'pad', 'ram', 'wram'): raise Mistake('"%s" has a meaning already' % name)
+                if let and name in ('stage', 'pad', 'ram', 'wram', 'score'): raise Mistake('"%s" has a meaning already' % name)
                 if let: self.lets[name] = formula(value, self.lets)
                 elif name in NUMBERS: self.numbers[name] = int(value, 0)
                 elif name == 'niche': self.sense, self.text[name] = value == 'auto', '0' if value == 'auto' else niche(value, self.lets)
@@ -256,7 +260,7 @@ class Question:
         return ['#ifdef __OPENCL_VERSION__', '#define SEEK_WORDS ' + ' '.join(words), '#else'] + out + ['#endif']
 
     def goal_h(self, wram):
-        f = ['/* made by route.py */', '#define SEEK_HOLD %d' % self.numbers['hold'], '#define SEEK_PICTURE %d' % self.numbers['picture'],
+        f = ['/* made by route.py */', '#define SEEK_HOLD %d' % self.numbers['hold'], '#define SEEK_PICTURE %d' % self.numbers['picture'], '#define SEEK_SHARE %du' % self.numbers['share'],
              '#ifndef RAM_AT /* reduce.c brings its own */', '#define RAM_AT(a) s->ram[(a) & 0x7FFu]', '#define WRAM_AT(a) %s' % ('s->wram[(a) & (RT_WRAM - 1u)]' if wram else '0u'), '#endif',
              ] + self.key_rows(wram)
         f += ['FN i32 signed_byte(i32 v) { return (v & 255) >= 128 ? (v & 255) - 256 : v & 255; }',
@@ -483,19 +487,35 @@ class Build:
 
     def find_niche(self, ways):
         """The bytes that decide how the score comes out: changed a little, they lead to another score after some frames. States
-        that agree in all of them are in one niche."""
+        that agree in all of them are in one niche. With `share` those would be too many: see find_place."""
         tool = self.compile('sense', 'sense.c', [], self.goal())
         start, path = (os.path.join(self.dir, 'sense.' + n) for n in ('pads', 'ways'))
         write_pads(start, self.q.start)
         put_ways(path, [(0, w) for w in ways])
         m = self.q.mask(2048, 0) + bytes(0x5800) + self.q.mask(self.game.wram, 0x6000)
-        r = subprocess.run([tool, self.image, self.hand or start, path, ','.join('%x' % p for p in self.q.pads), str(os.cpu_count() or 4)],
+        r = subprocess.run([tool, self.image, self.hand or start, path, ','.join('%x' % p for p in self.q.pads), str(os.cpu_count() or 4)] + ['--place'] * bool(self.q.numbers['share']),
                            input=''.join('%x\n' % i for i, v in enumerate(m) if v), capture_output=True, text=True)
         if r.returncode: raise Mistake('cannot find a niche: %s' % r.stderr.strip()[:300])
+        if self.q.numbers['share']: return self.find_place(r.stdout.splitlines())
         rows = [(int(a, 16), int(n), v == '1') for a, n, v in (line.split() for line in r.stdout.splitlines())]
         found = sorted((a for a, n, v in rows if v and n >= DECIDES), key=lambda a: -dict((x, n) for x, n, _ in rows)[a])[:32]
         self.q.text['niche'] = niche(', '.join(('ram[%d]' if a < 0x800 else 'wram[%d]') % a for a in found) + ',', {}) if found else '0'
         print('niche: %s' % ('the score hangs on %d bytes: %s' % (len(found), ' '.join('%04X' % a for a in found)) if found else 'no byte decides how the score comes out'), file=sys.stderr)
+
+    def find_place(self, lines):
+        """A niche for `share`: few and wide, or none is ever full. The score says how far a state is, in steps that a good run takes
+        in 8 frames. Beside it stands one byte that differs between states with the same score at the same time, that changes by
+        small steps, and over a wide range: in a game seen from the side the height."""
+        step, rows = int(lines[0]), [(int(a, 16), int(apart), int(small), int(values)) for a, apart, small, values in (l.split() for l in lines[1:])]
+        rows = [x for x in rows if x[2] >= SMALL and x[3] >= WIDE and x[1]]
+        rows = [x for x in rows if x[1] * 10 >= 3 * max(y[1] for y in rows)]
+        parts, told = ['score // %d' % step], ''
+        if rows:
+            at, _, _, values = max(rows, key=lambda x: (x[3], x[1], -x[0]))
+            parts.append('%s[%d] // %d' % ('ram' if at < 0x800 else 'wram', at, values // 8))
+            told = ' and byte %04X in steps of %d' % (at, values // 8)
+        self.q.text['niche'] = niche(', '.join(parts) + ',', {})
+        print('niche: the score in steps of %d%s' % (step, told), file=sys.stderr)
 
     def find_carried(self):
         """The memory in which one frame leaves something for a later one. States that only differ elsewhere are the same."""
@@ -657,6 +677,7 @@ def search(a):
     for k in NUMBERS:
         if getattr(a, k, None) is not None: q.numbers[k] = getattr(a, k)
     if q.numbers['quota'] is None: q.numbers['quota'] = QUOTA if 'niche' in q.text else 0
+    if q.numbers['share'] < 0 or q.numbers['share'] and (q.numbers['quota'] < 1 or 'niche' not in q.text): raise Mistake('share needs a niche, and a quota of at least 1')
     more = {}
     while True:
         try: first = b = Build(q, not a.interpret, **more); break
