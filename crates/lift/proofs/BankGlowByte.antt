@@ -1,0 +1,167 @@
+-- Bit 6 of the byte that the CPU gets from the status register: the flag of the sprite 0 hit as the
+-- access finds it, but only if it is still up at a second look a little later in the same cycle.
+-- The low byte of a number keeps the bit.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+from Prim.Native.Nat use ℕ, bit_and, bit_or, ◌%◌
+from Rattle.cart.types use Region
+from Rattle.cpu.specs.Cycles use Read
+from Rattle.cpu.types use Pins
+from Rattle.lift.crate.proofs.R1Action use choose
+from Rattle.lift.crate.proofs.R1Arbitration use pins
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1ExactPins use selected
+from Rattle.lift.crate.proofs.R1Hook use Pin, before, body, clear
+from Rattle.lift.crate.proofs.R1LateStore use ppu-read-from
+from Rattle.lift.crate.proofs.R1LineReg use mirror
+from Rattle.lift.crate.proofs.R1Ready use op
+from Rattle.lift.crate.proofs.R1Reply use address, cpu
+from Rattle.lift.crate.proofs.R1Slice use actor, second, updated
+from Rattle.lift.specs.Machine use is_ppu_status
+from Rattle.lift.specs.R1 use Beat, Point, owner
+from Rattle.nes.specs.Clock use timing_spec
+from Rattle.nes.specs.CpuView use is_ppu_status_read_for_spec
+from Rattle.nes.specs.MemoryMap use ppu_moment
+from Rattle.nes.specs.NesCycle use CpuHooks, perform_bus_access_spec, takes_again
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from Rattle.ppu.specs.Registers use reg_misses_set, reg_read_status
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.types use Ppu, registers-Moment as Moment
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, leb, ltb, true, ◌&&◌, ◌||◌, ◌≡◌
+from native.Bits use
+    bit_and-bit_or_distrib_right, bit_and-two-pow-sub-one, bit_and-zero, bit_and_assoc, bit_or-zero,
+    zero-bit_or
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- What the flag is worth in the byte of the register.
+abbrev pub worth : Bool → ℕ
+worth up = cond up 64 0
+
+-- The PPU at the second look of a cycle at the sprite bits.
+abbrev pub look : CpuHooks → Point → Input → Ppu
+look ch b i = (second (clear b.n) (ch.pins b.n.cpu) i b.out).0.ppu
+
+-- ---- Bit 6 of numbers ----
+
+-- Bit 6 of a union is the union of the bits.
+apart : (x y : ℕ) → bit_and (bit_or x y) 64 ≡ bit_or (bit_and x 64) (bit_and y 64)
+apart x y = bit_and-bit_or_distrib_right x y 64
+
+-- Another bit that is set, or not, leaves bit 6 alone.
+adds : (b : Bool) (x m : ℕ) → bit_and m 64 ≡ 0 → bit_and (cond b (bit_or x m) x) 64 ≡ bit_and x 64
+adds true x m off = apart x m ∙ ap (bit_or (bit_and x 64)) off ∙ bit_or-zero (bit_and x 64)
+adds false x m off = refl
+
+-- Bit 6 itself that is set, or not, where it was clear.
+sets : (b : Bool) (x : ℕ) → bit_and x 64 ≡ 0 → bit_and (cond b (bit_or x 64) x) 64 ≡ worth b
+sets true x low = apart x 64 ∙ ap (λ y. bit_or y (bit_and 64 64)) low
+sets false x low = low
+
+-- The low byte of a number has the same bit 6.
+pub low-byte : (x : ℕ) → bit_and (x % 256) 64 ≡ bit_and x 64
+low-byte x =
+    let mask : bit_and x 255 ≡ x % 256 = bit_and-two-pow-sub-one 8 x in
+    ap (λ y. bit_and y 64) (sym mask) ∙ bit_and_assoc x 255 64
+
+-- ---- The byte of the register ----
+
+-- The byte as the register puts it together, before anything is hidden.
+abbrev byte : Ppu → ℕ
+byte p =
+    let s0 = bit_and p.io_latch 31 in
+    let s1 = cond p.vblank (bit_or s0 128) s0 in
+    let s2 = cond p.sprite0_hit (bit_or s1 64) s1 in
+    cond p.sprite_overflow (bit_or s2 32) s2
+
+-- Its bit 6 is the flag.
+lit : (p : Ppu) → bit_and (byte p) 64 ≡ worth p.sprite0_hit
+lit p =
+    let s0 = bit_and p.io_latch 31 in
+    let s1 = cond p.vblank (bit_or s0 128) s0 in
+    let s2 = cond p.sprite0_hit (bit_or s1 64) s1 in
+    let low0 : bit_and s0 64 ≡ 0 = bit_and_assoc p.io_latch 31 64 ∙ bit_and-zero p.io_latch in
+    let low1 : bit_and s1 64 ≡ 0 = adds p.vblank s0 128 refl ∙ low0 in
+    adds p.sprite_overflow s2 32 refl ∙ sets p.sprite0_hit s1 low1
+
+-- The byte that the access finds. Close to the start of the vertical blank the read also hides that
+-- flag, which bit 6 does not feel.
+found : (p : Ppu) (m : Moment) → bit_and (reg_read_status p m).1 64 ≡ worth p.sprite0_hit
+found p m =
+    let t = region_timing p.region in
+    let window = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
+    elim (cases-bit (window && reg_misses_set p m)) [
+      inl one ↦ rw one (lit (record p { suppress_vbl = true; suppress_nmi = true }))
+    | inr a ↦ elim (cases-bit (window && (eqb p.dot 2 || eqb p.dot 3))) [
+        inl two ↦ rw (a, two) (lit (record p { suppress_nmi = true }))
+      | inr b ↦ rw (a, b) (lit p) ] ]
+
+-- What is left of bit 6 after the second look, with the flag `h` as it is then.
+kept : (h : Bool) (x : ℕ) → bit_and (cond h (bit_and x 64) 0) 64 ≡ cond h (bit_and x 64) 0
+kept true x = bit_and_assoc x 64 64
+kept false x = refl
+
+-- The other sprite bit is not bit 6.
+beside : (o : Bool) → bit_and (cond o 32 0) 64 ≡ 0
+beside true = refl
+beside false = refl
+
+-- The byte after the second look, with the flags `h` and `o` as they are then: bit 6 of the byte
+-- `x` is left only if `h` is up.
+again : (x : ℕ) (h o : Bool) →
+    bit_and (bit_or (bit_and x 159) (bit_or (cond h (bit_and x 64) 0) (cond o 32 0))) 64
+        ≡ cond h (bit_and x 64) 0
+again x h o =
+    let mine : ℕ = cond h (bit_and x 64) 0 in
+    let near : ℕ = cond o 32 0 in
+    let front : bit_and (bit_and x 159) 64 ≡ 0 = bit_and_assoc x 159 64 ∙ bit_and-zero x in
+    let back : bit_and (bit_or mine near) 64 ≡ mine =
+        apart mine near ∙ ap (bit_or (bit_and mine 64)) (beside o)
+            ∙ bit_or-zero (bit_and mine 64) ∙ kept h x in
+    apart (bit_and x 159) (bit_or mine near)
+        ∙ ap (λ y. bit_or y (bit_and (bit_or mine near) 64)) front
+        ∙ zero-bit_or (bit_and (bit_or mine near) 64) ∙ back
+
+-- ---- The byte of a cycle ----
+
+-- What the CPU gets for a read of the register. The access is on the console `n`, the second look
+-- on `q`.
+answer : (r : Region) (n q : Nes) (a v : ℕ) (i : Input) → is_ppu_status a ≡ true →
+    bit_and (cpu r n q a v i) 64 ≡ cond q.ppu.sprite0_hit (worth n.ppu.sprite0_hit) 0
+answer g n q a v i hit =
+    let h : leb 8192 a ≡ true = grind only hit in
+    let r : ltb a 8192 ≡ false = grind only hit in
+    let p : ltb a 16384 ≡ true = grind only hit in
+    let s : eqb a 16405 ≡ false = grind only hit in
+    let j : eqb a 16406 ≡ false = grind only hit in
+    let k : eqb a 16407 ≡ false = grind only hit in
+    let two : eqb (bit_and a 7) 2 ≡ true = grind only hit in
+    let same : eqb (bit_and (bit_and a 7) 7) 2 ≡ true = ap (λ x. eqb x 2) (mirror a) ∙ two in
+    let m = ppu_moment n.region n.clock in
+    rw (r, h, p, s, j, k, same, two)
+        (again (reg_read_status (ppu-read-from n) m).1 q.ppu.sprite0_hit q.ppu.sprite_overflow
+            ∙ ap (λ x. cond q.ppu.sprite0_hit x 0) (found (ppu-read-from n) m))
+
+-- The same for the pins `f` of a CPU that owns the bus and reads the address `a`.
+fetched : (r : Region) (n q : Nes) (f : Pins) (a : ℕ) (k : Owner) (i : Input) →
+    k ≡ Owner.Cpu → op f ≡ Read a → is_ppu_status a ≡ true →
+    let bus = perform_bus_access_spec n k f.addr f.«data» f.write i in
+    bit_and (updated q k bus.1 (is_ppu_status_read_for_spec r k f.write f.addr)
+        (takes_again (timing_spec r) k f.write f.addr bus.0)).1 64
+        ≡ cond q.ppu.sprite0_hit (worth n.ppu.sprite0_hit) 0
+fetched r n q f a k i grant reading hit =
+    let p = address f a reading in
+    rw (grant, p.0, p.1) (answer r n q a f.«data» i hit)
+
+-- The byte of a cycle in which the CPU itself reads the status register.
+pub shown : (ch : CpuHooks) (x : Beat) (a : ℕ) →
+    Pin ch x.a.n.cpu → owner x.a.n ≡ Owner.Cpu → pins x.a.n ≡ Read a → is_ppu_status a ≡ true →
+    bit_and (body ch x.a x.input).2 64
+        ≡ cond (look ch x.a x.input).sprite0_hit (worth (before ch x.a).ppu.sprite0_hit) 0
+shown ch x a pin granted reading hit =
+    let f = ch.pins x.a.n.cpu in
+    let n = clear x.a.n in
+    let same = selected x.a.n.cpu f pin.0 in
+    let q = (second n f x.input x.a.out).0 in
+    fetched n.region (before ch x.a) q f a (actor n f) x.input (choose n f same ∙ granted)
+        (same ∙ reading) hit
