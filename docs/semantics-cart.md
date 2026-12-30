@@ -529,8 +529,8 @@ ParseNes2Sizes =
       let byte9 = get_or image 9 0 in
       let byte10 = get_or image 10 0 in
       (nes2_rom_size byte4 (bit_and byte9 15) 16384 ≡ Ok prg_len)
-      × (nes2_ram_size (bit_and byte10 15) ≡ Ok h.prg_ram)
-      × (nes2_ram_size (byte10 / 16) ≡ Ok h.prg_nvram)
+      × (nes2_ram_size (bit_and byte10 15) ≡ h.prg_ram)
+      × (nes2_ram_size (byte10 / 16) ≡ h.prg_nvram)
       × (0 < byte4 → 0 < prg_len)
 
 abbrev pub ParseRomInesSizes : Type 0
@@ -564,8 +564,8 @@ ParseRomNes2Sizes =
       let byte9 = get_or image 9 0 in
       let byte10 = get_or image 10 0 in
       (nes2_rom_size byte4 (bit_and byte9 15) 16384 ≡ Ok (length rom.prg))
-      × (nes2_ram_size (bit_and byte10 15) ≡ Ok rom.header.prg_ram)
-      × (nes2_ram_size (byte10 / 16) ≡ Ok rom.header.prg_nvram)
+      × (nes2_ram_size (bit_and byte10 15) ≡ rom.header.prg_ram)
+      × (nes2_ram_size (byte10 / 16) ≡ rom.header.prg_nvram)
       × (0 < length rom.prg)
       × (0 < byte4 → 0 < length rom.prg)
 

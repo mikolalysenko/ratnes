@@ -256,6 +256,21 @@ class CartTests(unittest.TestCase):
             self.assertEqual(info["chr_rom"], "2560")
             self.assertEqual(info["region"], expected)
 
+    def test_every_ram_shift_count_is_a_size(self):
+        # "If the shift count is non-zero, the actual size is 64 << shift count": the page keeps no
+        # value back, so 15 is 2 MiB. https://www.nesdev.org/wiki/NES_2.0#Header
+        prg = tagged_banks(1, 16384)
+        for field in ("prg_ram", "prg_nvram", "chr_ram", "chr_nvram"):
+            for shift in range(16):
+                with self.subTest(field=field, shift=shift):
+                    done = info_cmd(self.write_rom(nes2(prg, **{field + "_shift": shift})))
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    info = dict(parse_info(done.stdout))
+                    self.assertEqual(info[field], str(64 << shift if shift else 0))
+        # A board that wires 8 KiB of it, the first of 256 such pages.
+        out = self.check_cmds(nes2(prg, prg_ram_shift=15), ["w 6000 12", "w 7FFF 34", "r 6000", "r 7FFF"])
+        self.assertEqual(out, ["12", "34"])
+
     def test_refusals(self):
         cases = [
             ("empty", b"", b"16-byte header"),
@@ -273,26 +288,6 @@ class CartTests(unittest.TestCase):
                 "nes2_size_overflow",
                 bytes([0x4E, 0x45, 0x53, 0x1A, (63 << 2) | 1, 0, 0, 0x08, 0, 0x0F, 0, 0, 0, 0, 0, 0]),
                 b"large size",
-            ),
-            (
-                "nes2_invalid_prg_ram_shift",
-                nes2(tagged_banks(1, 16384), prg_ram_shift=15),
-                b"shift count 15",
-            ),
-            (
-                "nes2_invalid_prg_nvram_shift",
-                nes2(tagged_banks(1, 16384), prg_nvram_shift=15),
-                b"shift count 15",
-            ),
-            (
-                "nes2_invalid_chr_ram_shift",
-                nes2(tagged_banks(1, 16384), chr_ram_shift=15),
-                b"shift count 15",
-            ),
-            (
-                "nes2_invalid_chr_nvram_shift",
-                nes2(tagged_banks(1, 16384), chr_nvram_shift=15),
-                b"shift count 15",
             ),
         ]
         for label, image, expected in cases:
