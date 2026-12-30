@@ -1,0 +1,357 @@
+//! Checks a table of places. Each entry has a script, which leads from the place of that entry to
+//! places in the table again. If all scripts hold, then no run of the console from a place in the
+//! table meets the claim too early. The meaning is `Upheld` of specs/Walk.antt.
+//!
+//! The scripts come from outside and are not trusted: whatever they say, a line is only followed
+//! if its rule holds. So how they were made needs no proof.
+//! https://www.nesdev.org/wiki/PPU_frame_timing
+//! https://www.nesdev.org/wiki/NMI
+#![dialect(Rust)]
+
+use crate::abs::{AbsByte, TB_ANY, TB_FALSE, TB_TRUE, tb_or};
+use crate::act::act;
+use crate::hour::{
+    Hour, SHORT, current, drift, enter, lag, land, may_enter, may_tick, part, pass, spans, top,
+    vacant,
+};
+use crate::spot::{CELLS, Spot, covers, cut, cut_flag};
+use crate::vector::{begin, interrupt};
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
+/// The byte `cell` of the console's RAM is not `value` before `ticks` frames have ended.
+#[derive(Copy, Clone)]
+pub struct Claim {
+    pub cell: u16,
+    pub value: u8,
+    pub ticks: u32,
+}
+
+/// A place and the time at which it can be reached.
+#[derive(Copy, Clone)]
+pub struct Node {
+    pub spot: Spot,
+    pub hour: Hour,
+}
+
+/// One half of a place, by a bit of memory or of the status register. The other half is in entry
+/// `to`.
+#[derive(Copy, Clone)]
+pub struct Half {
+    pub cell: u16,
+    pub bit: u8,
+    pub one: bool,
+    pub to: u32,
+}
+
+#[derive(Copy, Clone)]
+pub enum Line {
+    /// So many instructions, none of which can hold a tick or let an NMI in.
+    Run(u32),
+    /// One instruction. The entry to an NMI in front of it leads to the first entry, a tick in it
+    /// to the second.
+    Step(u32, u32),
+    /// Goes on with one half, by a bit of memory.
+    Cut(Half),
+    /// The same by a bit of the status register, in front of a branch.
+    Flag(Half),
+    /// From here on a tick need not be counted at once.
+    Late,
+    /// From here on every tick is counted. The runs with a tick still to count are in the entry.
+    Count(u32),
+    /// All runs have a tick to count. It is counted now.
+    Book,
+}
+
+/// The lines of an entry, and the entry that the last of them leads to.
+#[derive(Copy, Clone)]
+pub struct Script {
+    pub from: u32,
+    pub upto: u32,
+    pub to: u32,
+}
+
+/// The number of no entry.
+const NONE: u32 = u32::MAX;
+/// No instruction takes more cycles than this, with the sprite DMA that it starts.
+/// https://www.nesdev.org/6502_cpu.txt
+const MOST: u32 = 522;
+
+// ---------------------------------------------------------------------------
+// What a place says
+// ---------------------------------------------------------------------------
+
+/// The byte of the claim can not have its value here.
+fn missed(p: &Spot, q: &Claim) -> bool
+    ensures sem { result ≡ true → specs.walk.Missed q.now p.now }
+{
+    if q.cell >= 2048 { return false; }
+    let b = p.byte(q.cell as usize);
+    q.value & b.mask != b.val
+}
+
+/// No IRQ can come.
+/// https://www.nesdev.org/wiki/Status_flags
+fn masked(p: &Spot) -> bool
+    ensures sem { result ≡ true → specs.walk.Masked p.now }
+{
+    p.regs.p.bit_known(2) == TB_TRUE
+}
+
+/// A tick changes nothing of what this place says.
+fn loose(p: &Spot) -> bool
+    ensures sem { result ≡ true → (p.now.on ≡ false) × (p.now.up ≡ 2) × (p.now.due ≡ 0) }
+{
+    !p.on && p.up == TB_ANY && p.due == TB_FALSE
+}
+
+/// A tick: the flag of the vertical blank goes up, and with it perhaps an NMI.
+fn strike(p: &mut Spot)
+    ensures sem { specs.walk.Struck p.old p.new }
+{
+    p.due = tb_or(p.due, if p.on { TB_TRUE } else { TB_FALSE });
+    p.up = TB_TRUE;
+}
+
+/// What a load from the status register finds if no tick comes with it.
+fn glance(h: &Hour) -> AbsByte
+    ensures sem { result ≡ specs.walk.glance h.now }
+{
+    if h.seen { AbsByte { val: 0, mask: 0x80 } } else { AbsByte::unknown() }
+}
+
+/// Nothing is left to show for `c`, or what it holds is in entry `to`.
+fn settled(q: &Claim, nodes: &[Node], to: u32, c: &Node) -> bool
+    ensures sem {
+        (img : List ℕ) → result ≡ true → specs.walk.Inside img q.now nodes.now to c.now
+    }
+{
+    if c.hour.ticks >= q.ticks || vacant(&c.hour) { return true; }
+    if to as usize >= nodes.len() { return false; }
+    let x = &nodes[to as usize];
+    spans(&x.hour, &c.hour) && covers(&x.spot, &c.spot)
+}
+
+// ---------------------------------------------------------------------------
+// One window
+// ---------------------------------------------------------------------------
+
+/// If a tick can come in the next instruction, that is in entry `to`. The tick stands behind an
+/// instruction that reads the status register, and before any other.
+fn lands(c: &Node, img: &[u8], q: &Claim, nodes: &[Node], to: u32) -> bool
+    ensures sem { result ≡ true → specs.walk.Ticked img.now q.now nodes.now c.now }
+{
+    let mut p = c.spot;
+    let Some(w) = act(&mut p, img, AbsByte::unknown()) else { return false };
+    if c.hour.late || !missed(&p, q) { return false; }
+    if !may_tick(&c.hour, &w) { return true; }
+    if w.looks {
+        strike(&mut p);
+        return settled(q, nodes, to, &Node { spot: p, hour: land(&c.hour, &w) });
+    }
+    let mut p = c.spot;
+    strike(&mut p);
+    let Some(w) = act(&mut p, img, AbsByte::unknown()) else { return false };
+    settled(q, nodes, to, &Node { spot: p, hour: land(&c.hour, &w) })
+}
+
+/// If the entry to an NMI can come next, what is behind it is in entry `to`.
+fn enters(c: &Node, img: &[u8], q: &Claim, nodes: &[Node], to: u32) -> bool
+    ensures sem { result ≡ true → specs.walk.Entering img.now q.now nodes.now c.now }
+{
+    if c.hour.late { return false; }
+    if !may_enter(&c.hour) || c.spot.due == TB_FALSE || c.spot.held == TB_TRUE { return true; }
+    let mut p = c.spot;
+    interrupt(&mut p, img) && settled(q, nodes, to, &Node { spot: p, hour: enter(&c.hour) })
+}
+
+/// One instruction in a place where every tick is counted.
+fn step(c: &mut Node, img: &[u8], q: &Claim, nodes: &[Node], nmi: u32, tick: u32) -> bool
+    ensures sem { result ≡ true → specs.walk.Stepped img.now q.now nodes.now c.old c.new }
+{
+    if c.hour.late || !masked(&c.spot) || !missed(&c.spot, q) { return false; }
+    if c.hour.loan && top(&c.hour) > SHORT { return false; }
+    if !enters(c, img, q, nodes, nmi) { return false; }
+    let near = top(&c.hour) > SHORT - MOST;
+    if near && !lands(c, img, q, nodes, tick) { return false; }
+    let view = glance(&c.hour);
+    let Some(w) = act(&mut c.spot, img, view) else { return false };
+    if !near && may_tick(&c.hour, &w) { return false; }
+    c.hour = pass(&c.hour, &w);
+    missed(&c.spot, q)
+}
+
+/// One instruction in a late place. No NMI is on, so a tick is only one more to count.
+fn glide(c: &mut Node, img: &[u8], q: &Claim) -> bool
+    ensures sem {
+        (nodes : List types.walk-Node) → result ≡ true →
+        specs.walk.Stepped img.now q.now nodes c.old c.new
+    }
+{
+    if !c.hour.late || c.hour.soon < 2 || c.hour.seen { return false; }
+    if !loose(&c.spot) || !masked(&c.spot) || !missed(&c.spot, q) { return false; }
+    let Some(w) = act(&mut c.spot, img, AbsByte::unknown()) else { return false };
+    c.hour = drift(&c.hour, &w);
+    c.spot.up = TB_ANY;
+    loose(&c.spot) && missed(&c.spot, q)
+}
+
+fn onward(c: &mut Node, img: &[u8], q: &Claim, nodes: &[Node], nmi: u32, tick: u32) -> bool
+    ensures sem { result ≡ true → specs.walk.Stepped img.now q.now nodes.now c.old c.new }
+{
+    if c.hour.late { glide(c, img, q) } else { step(c, img, q, nodes, nmi, tick) }
+}
+
+/// At least one instruction, and `count` of them.
+fn run(c: &mut Node, img: &[u8], q: &Claim, nodes: &[Node], count: u32) -> bool
+    ensures sem { result ≡ true → specs.walk.Stepped img.now q.now nodes.now c.old c.new }
+{
+    if !onward(c, img, q, nodes, NONE, NONE) { return false; }
+    let mut i: u32 = 1;
+    while i < count {
+        if !onward(c, img, q, nodes, NONE, NONE) { return false; }
+        i += 1;
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Lines without a window
+// ---------------------------------------------------------------------------
+
+fn halve(c: &mut Node, q: &Claim, nodes: &[Node], h: &Half) -> bool
+    ensures sem {
+        (img : List ℕ) → result ≡ true →
+        specs.walk.Shared img q.now nodes.now h.now.to c.old c.new
+    }
+{
+    if h.cell as usize >= CELLS || h.bit >= 8 { return false; }
+    let mut other = *c;
+    cut(&mut other.spot, h.cell as usize, h.bit, !h.one);
+    if !settled(q, nodes, h.to, &other) { return false; }
+    cut(&mut c.spot, h.cell as usize, h.bit, h.one);
+    true
+}
+
+fn halve_flag(c: &mut Node, q: &Claim, nodes: &[Node], h: &Half) -> bool
+    ensures sem {
+        (img : List ℕ) → result ≡ true →
+        specs.walk.Shared img q.now nodes.now h.now.to c.old c.new
+    }
+{
+    if h.bit >= 8 { return false; }
+    let mut other = *c;
+    cut_flag(&mut other.spot, h.bit, !h.one);
+    if !settled(q, nodes, h.to, &other) { return false; }
+    cut_flag(&mut c.spot, h.bit, h.one);
+    true
+}
+
+fn relax(c: &mut Node)
+    ensures sem {
+        (img : List ℕ) (q : types.walk-Claim) (n : ℕ) →
+        specs.walk.Good img q n c.new → specs.walk.Good img q n c.old
+    }
+{
+    c.hour = lag(&c.hour);
+    c.spot.up = TB_ANY;
+}
+
+fn count(c: &mut Node, q: &Claim, nodes: &[Node], to: u32) -> bool
+    ensures sem {
+        (img : List ℕ) → result ≡ true → specs.walk.Shared img q.now nodes.now to c.old c.new
+    }
+{
+    let (near, far) = part(&c.hour);
+    if !current(&c.hour) && !settled(q, nodes, to, &Node { spot: c.spot, hour: far }) {
+        return false;
+    }
+    c.hour = near;
+    true
+}
+
+fn book(c: &mut Node) -> bool
+    ensures sem {
+        (img : List ℕ) (q : types.walk-Claim) (n : ℕ) → result ≡ true →
+        specs.walk.Good img q n c.new → specs.walk.Good img q n c.old
+    }
+{
+    let (near, far) = part(&c.hour);
+    c.hour = far;
+    vacant(&near)
+}
+
+// ---------------------------------------------------------------------------
+// Scripts
+// ---------------------------------------------------------------------------
+
+fn when(ok: bool, new: bool) -> Option<bool>
+    ensures sem { (v : Bool) → result ≡ some v → (ok ≡ true) × (v ≡ new) }
+{
+    if ok { Some(new) } else { None }
+}
+
+/// Follows one line, and tells whether a window has gone by since the start. As long as none has,
+/// only an entry behind number `me` may be named.
+fn line(
+    c: &mut Node, img: &[u8], q: &Claim, nodes: &[Node], l: Line, me: usize, moved: bool,
+) -> Option<bool>
+    ensures sem {
+        (new : Bool) → result ≡ some new →
+        specs.walk.Linked img.now q.now nodes.now me c.old moved c.new new
+    }
+{
+    match l {
+        Line::Run(n) => when(run(c, img, q, nodes, n), true),
+        Line::Step(nmi, tick) => when(onward(c, img, q, nodes, nmi, tick), true),
+        Line::Cut(h) => when((moved || h.to as usize > me) && halve(c, q, nodes, &h), moved),
+        Line::Flag(h) => when((moved || h.to as usize > me) && halve_flag(c, q, nodes, &h), moved),
+        Line::Late => {
+            relax(c);
+            Some(moved)
+        }
+        Line::Count(to) => when((moved || to as usize > me) && count(c, q, nodes, to), moved),
+        Line::Book => when(book(c), moved),
+    }
+}
+
+/// Whether the script of entry `me` holds.
+fn script(img: &[u8], q: &Claim, nodes: &[Node], lines: &[Line], s: &Script, me: usize) -> bool
+    ensures sem { result ≡ true → specs.walk.Proved img.now q.now nodes.now me }
+{
+    if me >= nodes.len() || s.upto as usize > lines.len() { return false; }
+    let mut c = nodes[me];
+    let mut moved = false;
+    let mut i = s.from as usize;
+    while i < s.upto as usize {
+        let Some(new) = line(&mut c, img, q, nodes, lines[i], me, moved) else { return false };
+        moved = new;
+        i += 1;
+    }
+    (moved || s.to as usize > me) && settled(q, nodes, s.to, &c)
+}
+
+/// Whether all scripts hold. Then the claim holds for every run that starts in an entry.
+pub fn verify(img: &[u8], q: &Claim, nodes: &[Node], scripts: &[Script], lines: &[Line]) -> bool
+    ensures sem { result ≡ true → specs.walk.Upheld img.now q.now nodes.now }
+{
+    if scripts.len() != nodes.len() { return false; }
+    let mut me: usize = 0;
+    while me < nodes.len() {
+        if !script(img, q, nodes, lines, &scripts[me], me) { return false; }
+        me += 1;
+    }
+    true
+}
+
+/// Whether the claim holds for the console with this program and an empty cartridge RAM. The first
+/// entry has to hold the console at power-on.
+pub fn holds(img: &[u8], q: &Claim, nodes: &[Node], scripts: &[Script], lines: &[Line]) -> bool
+    ensures sem { result ≡ true → specs.walk.Accepted img.now q.now nodes.now }
+{
+    if nodes.is_empty() { return false; }
+    let c = begin(img);
+    spans(&nodes[0].hour, &c.hour) && covers(&nodes[0].spot, &c.spot)
+        && verify(img, q, nodes, scripts, lines)
+}

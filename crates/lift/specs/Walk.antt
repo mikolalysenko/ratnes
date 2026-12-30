@@ -1,0 +1,210 @@
+-- What a table of places promises (src/walk.rt). Each entry is a set of states of the machine, each
+-- with the time at which it is reached. `Good n` says of a place that all is well for the next `n`
+-- windows from any of its states: the instruction is a safe one, no sample plays, and the byte of
+-- the claim does not have its value before so many ticks have gone by. A script leads from an entry
+-- to other entries, and `Linked` is the rule that every line of it keeps. If all scripts hold,
+-- then every entry is good for ever (proofs/WalkAll.antt).
+--
+-- A window is an operation of the CPU with at most one tick, before it or behind it (`Plan` of
+-- specs/R1.antt). `Open` is what the machine asks of a window, `Able` what the clock and the NMI
+-- allow of it. https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/NMI
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.cart.specs.Boards use mmc1_new
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.cpu.specs.Instructions use Instr, Regs, decode_official, is_store
+from Rattle.cpu.specs.Ops use flag_i
+from Rattle.lift.specs.Act use looked
+from Rattle.lift.specs.Bank use Mmc1Ram, bank_power_on, mmc1_ram, port, view
+from Rattle.lift.specs.Code use SafeIn, Stored, safe_code
+from Rattle.lift.specs.Hour use Allowed, Beat, Sound, Timed, onward
+from Rattle.lift.specs.Machine use
+    LState, MemAgrees, PadsValid, cpu_trace_instr, is_ppu_status, tick_state
+from Rattle.lift.specs.R1 use
+    Boot, Kind, NeedsRead, Normal, Permitted, Plan, TakeNmi, before_op, cpu_trace, execute, updated
+from Rattle.lift.specs.Spot use In
+from Rattle.lift.specs.Trail use reach
+from Rattle.lift.types use
+    abs-AbsByte as Byte, hour-Hour as Hour, spot-Spot as Spot, walk-Claim as Claim,
+    walk-Node as Node
+from RattleGenerated.Prelude use Bool, List, cond, eqb, false, true, ⊤, ◌≡◌, ◌||◌
+from native.List use get_elem?, get_or, replicate
+from std.Option use some
+
+-- The byte has the value that it must not have yet.
+abbrev pub met : Claim → List ℕ → Bool
+met q ram = eqb (get_or ram q.cell 0) q.value
+
+-- ============================================================================
+-- One window
+-- ============================================================================
+
+abbrev pub hit : Plan → Bool
+hit p = p.early || p.late
+
+abbrev pub row : LState → Plan → List BusOp
+row s p = cpu_trace s.regs p p.kind
+
+-- What the cartridge holds behind it.
+abbrev pub turned : List ℕ → Mmc1Ram → Regs → Plan → Kind → Mmc1Ram
+turned img r regs p (Normal k) = mmc1_ram.rest (port mmc1_ram img r (cpu_trace_instr regs p.mem k))
+turned img r regs p _ = r
+
+-- Where a run stops that ends inside it.
+abbrev pub halted : List ℕ → LState → Plan → Kind → LState
+halted prg s p (Normal k) = execute prg s p (Normal k)
+halted prg s p _ = s
+
+abbrev pub Open : List ℕ → LState → Plan → Type 0
+Open prg s p =
+    ((k : Instr) → p.kind ≡ Normal k → decode_official (p.mem s.regs.pc) ≡ some k)
+    × (NeedsRead p.kind → PadsValid p.pads × MemAgrees prg s p.pads p.mem × Stored prg p.mem)
+    × Permitted (before_op s p) p.kind
+
+-- With the flag of the vertical blank down, a load from the status register finds bit 7 clear.
+abbrev pub Dark : Beat → LState → Plan → Type 0
+Dark b s p =
+    b.seen ≡ true → hit p ≡ false → (k : Instr) → p.kind ≡ Normal k → is_store k.op ≡ false →
+    is_ppu_status (reach s.regs p.mem k.mode) ≡ true →
+    bit_and (p.mem (reach s.regs p.mem k.mode)) 128 ≡ 0
+
+-- The CPU comes out of RESET once, before all else. A tick stands behind the operation if that
+-- reads the status register, and before it if not.
+abbrev pub Able : Beat → LState → Plan → Type 0
+Able b s p =
+    Allowed b (hit p) p.kind (row s p)
+    × (p.kind ≡ Boot → ⊥)
+    × (p.late ≡ true → p.early ≡ false)
+    × (p.late ≡ true → looked (row s p) ≡ true)
+    × (p.early ≡ true → looked (row s p) ≡ false)
+    × Dark b s p
+
+-- ============================================================================
+-- The next `n` windows
+-- ============================================================================
+
+abbrev pub Fine : List ℕ → Claim → ℕ → ℕ → Beat → LState → Mmc1Ram → Type 0
+Fine img q zero t b s r = ⊤
+Fine img q (suc n) t b s r =
+    t < q.ticks →
+    SafeIn safe_code (view mmc1_ram img r) s × (s.dmc_active ≡ false) × (met q s.ram ≡ false)
+    × ((p : Plan) → Open (view mmc1_ram img r) s p → Able b s p →
+        (met q (halted (view mmc1_ram img r) s p p.kind).ram ≡ false)
+        × Fine img q n (t + cond (hit p) 1 0) (onward b (hit p) p.kind (row s p))
+            (updated (view mmc1_ram img r) s p) (turned img r s.regs p p.kind))
+
+-- After `t` ticks the machine is in this place, at a time that it allows.
+abbrev pub At : Node → ℕ → Beat → LState → Mmc1Ram → Type 0
+At c t b s r = In c.spot s r × Timed c.hour t b × Sound b
+
+abbrev pub Good : List ℕ → Claim → ℕ → Node → Type 0
+Good img q n c = (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r → Fine img q n t b s r
+
+-- ============================================================================
+-- The table
+-- ============================================================================
+
+abbrev pub Entry : List Node → ℕ → Node → Type 0
+Entry nodes i x = get_elem? nodes i ≡ some x
+
+abbrev pub Held : List ℕ → Claim → List Node → ℕ → ℕ → Type 0
+Held img q nodes i n = (x : Node) → Entry nodes i x → Good img q n x
+
+abbrev pub All : List ℕ → Claim → List Node → ℕ → Type 0
+All img q nodes n = (i : ℕ) → Held img q nodes i n
+
+-- The entries behind number `me`, for one window more.
+abbrev pub Later : List ℕ → Claim → List Node → ℕ → ℕ → Type 0
+Later img q nodes me n = (i : ℕ) → me < i → Held img q nodes i (suc n)
+
+-- What the whole table says.
+abbrev pub Upheld : List ℕ → Claim → List Node → Type 0
+Upheld img q nodes = (n : ℕ) → All img q nodes n
+
+-- ============================================================================
+-- The lines of a script
+-- ============================================================================
+
+-- What `c` holds is in entry `i`.
+abbrev pub Inside : List ℕ → Claim → List Node → ℕ → Node → Type 0
+Inside img q nodes i c = (n : ℕ) → Held img q nodes i n → Good img q n c
+
+-- What `c` holds is in entry `i` or in `z`.
+abbrev pub Shared : List ℕ → Claim → List Node → ℕ → Node → Node → Type 0
+Shared img q nodes i c z = (n : ℕ) → Held img q nodes i n → Good img q n z → Good img q n c
+
+-- A window leads from `c` to `z` or to an entry.
+abbrev pub Stepped : List ℕ → Claim → List Node → Node → Node → Type 0
+Stepped img q nodes c z = (n : ℕ) → All img q nodes n → Good img q n z → Good img q (suc n) c
+
+-- Along the script of entry `me`, from `c` to `z`. The two marks say whether a window has gone by
+-- since its start. As long as none has, only entries behind `me` may be named, so that no circle
+-- is without a window.
+abbrev pub Linked : List ℕ → Claim → List Node → ℕ → Node → Bool → Node → Bool → Type 0
+Linked img q nodes me c old z new =
+    (n : ℕ) → All img q nodes n → Later img q nodes me n →
+    Good img q (cond new n (suc n)) z → Good img q (cond old n (suc n)) c
+
+abbrev pub Proved : List ℕ → Claim → List Node → ℕ → Type 0
+Proved img q nodes me =
+    (n : ℕ) → All img q nodes n → Later img q nodes me n → Held img q nodes me (suc n)
+
+-- ============================================================================
+-- What src/walk.rt asks of a place
+-- ============================================================================
+
+abbrev pub Missed : Claim → Spot → Type 0
+Missed q p = (s : LState) (r : Mmc1Ram) → In p s r → met q s.ram ≡ false
+
+abbrev pub Masked : Spot → Type 0
+Masked p = (s : LState) (r : Mmc1Ram) → In p s r → flag_i s.regs.p ≡ true
+
+abbrev pub Struck : Spot → Spot → Type 0
+Struck p q = (s : LState) (r : Mmc1Ram) → In p s r → In q (tick_state s) r
+
+abbrev pub glance : Hour → Byte
+glance h = cond h.seen (record { val = 0; mask = 128 }) (record { val = 0; mask = 0 })
+
+-- A tick in the next instruction: where a run stops inside it, and what comes behind it.
+abbrev pub Ticked : List ℕ → Claim → List Node → Node → Type 0
+Ticked img q nodes c =
+    (n : ℕ) → All img q nodes n → (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (p : Plan) → Open (view mmc1_ram img r) s p → Able b s p → hit p ≡ true →
+    (k : Instr) → p.kind ≡ Normal k →
+    (met q (halted (view mmc1_ram img r) s p p.kind).ram ≡ false)
+    × Fine img q n (t + 1) (onward b true p.kind (row s p)) (updated (view mmc1_ram img r) s p)
+        (turned img r s.regs p p.kind)
+
+-- The entry to an NMI.
+abbrev pub Entering : List ℕ → Claim → List Node → Node → Type 0
+Entering img q nodes c =
+    (n : ℕ) → All img q nodes n → (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (p : Plan) → Open (view mmc1_ram img r) s p → Able b s p → p.kind ≡ TakeNmi →
+    Fine img q n t (onward b false p.kind (row s p)) (updated (view mmc1_ram img r) s p) r
+
+-- ============================================================================
+-- Power-on
+-- ============================================================================
+
+-- The clock at power-on, and seven cycles later when the CPU is out of RESET. In between nothing of
+-- the machine changes. https://www.nesdev.org/wiki/CPU_power_up_state
+abbrev pub dawn : Beat
+dawn = record { lo = 2386; hi = 2389; loan = false; seen = false; soon = 0 }
+
+abbrev pub risen : Beat
+risen = record { lo = 2393; hi = 2396; loan = false; seen = false; soon = 0 }
+
+abbrev pub Begins : List ℕ → Mmc1Ram → Node → Type 0
+Begins img r x =
+    let s = (bank_power_on mmc1_ram img r).st in
+    At x 0 dawn s r × At x 0 risen s r
+
+-- A cartridge as the loader makes it, with nothing in its RAM. No MMC1A.
+-- https://www.nesdev.org/wiki/MMC1
+abbrev pub blank : Mmc1Ram
+blank = record {
+    regs = record { chip = mmc1_new; first = false }; ram = replicate 8192 0; known = true
+}
+
+abbrev pub Accepted : List ℕ → Claim → List Node → Type 0
+Accepted img q nodes = (x : Node) × Entry nodes 0 x × Begins img blank x × Upheld img q nodes

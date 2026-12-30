@@ -1,0 +1,180 @@
+//! When a place of the walker can be reached: at least so many ticks since power-on, and the
+//! cycles since the last tick from both sides. The machine itself is left alone here. The meaning
+//! is `Timed` of specs/Hour.antt, and every function is judged by it alone.
+//! https://www.nesdev.org/wiki/PPU_frame_timing
+//! https://www.nesdev.org/wiki/DMA
+//! https://www.nesdev.org/wiki/NMI
+#![dialect(Rust)]
+
+use crate::act::Act;
+
+/// A tick comes only when more than this many cycles can have passed since the last one.
+pub(crate) const SHORT: u32 = 29780;
+/// Without a sprite DMA no more than this can have passed, and with one no more than `FULL`.
+const LONG: u32 = 29781;
+const FULL: u32 = 30295;
+/// A sprite DMA takes this many cycles or one more.
+const DMA: u32 = 513;
+/// When the entry to an NMI is over, fewer cycles than this have passed since the tick.
+const SERVED: u32 = 3840;
+/// The cycles of that entry.
+const ENTRY: u32 = 7;
+
+#[derive(Copy, Clone)]
+pub struct Hour {
+    /// So many ticks have passed at least.
+    pub ticks: u32,
+    /// The cycles since then, with those that a sprite DMA still takes: at least `lo`, and if
+    /// `bounded` at most `hi`.
+    pub lo: u32,
+    pub hi: u32,
+    pub bounded: bool,
+    /// More ticks may have passed since then, not counted yet.
+    pub late: bool,
+    /// A sprite DMA may still take cycles.
+    pub loan: bool,
+    /// An NMI can come within so many instructions.
+    pub soon: u8,
+    /// The status register was read since the last tick, so the flag of the vertical blank is down.
+    pub seen: bool,
+}
+
+fn lesser(a: u32, b: u32) -> u32
+    ensures sem { result ≡ specs.hour.lesser a b }
+{
+    if a <= b { a } else { b }
+}
+
+fn longest(loan: bool) -> u32
+    ensures sem { result ≡ specs.hour.longest loan }
+{
+    if loan { FULL } else { LONG }
+}
+
+/// The most cycles that can have passed since the last tick, in a place that counts them all.
+pub(crate) fn top(h: &Hour) -> u32
+    ensures sem { result ≡ specs.hour.top h.now }
+{
+    if h.bounded { h.hi } else { FULL }
+}
+
+// What an instruction costs, with the sprite DMA that it starts.
+fn least(w: &Act) -> u32
+    ensures sem { result ≤ w.now.least + cond w.now.feeds 513 0 }
+{
+    if w.feeds { w.least.saturating_add(DMA) } else { w.least }
+}
+
+fn most(w: &Act) -> u32
+    ensures sem { (result ≡ 4294967295) ⊎ (w.now.most + cond w.now.feeds 514 0 ≤ result) }
+{
+    if w.feeds { w.most.saturating_add(DMA + 1) } else { w.most }
+}
+
+/// Whether a tick can come while an instruction runs.
+pub(crate) fn may_tick(h: &Hour, w: &Act) -> bool
+    ensures sem {
+        result ≡ false → specs.hour.top h.now + (w.now.most + cond w.now.feeds 514 0) ≤ 29780
+    }
+{
+    top(h).saturating_add(most(w)) > SHORT
+}
+
+/// Whether the entry to an NMI can come next.
+pub(crate) fn may_enter(h: &Hour) -> bool
+    ensures sem { result ≡ false → (h.now.soon ≡ 0) ⊎ (3839 < h.now.lo + 7) }
+{
+    h.soon != 0 && h.lo < SERVED - ENTRY
+}
+
+/// No run has a time like this: the tick would have come before.
+pub(crate) fn vacant(h: &Hour) -> bool
+    ensures sem {
+        result ≡ true → (h.now.late ≡ false) × (29780 + cond h.now.loan 513 0 < h.now.lo)
+    }
+{
+    !h.late && h.lo > (if h.loan { SHORT + DMA } else { SHORT })
+}
+
+/// Behind an instruction without a tick in its window, where all ticks are counted.
+pub(crate) fn pass(h: &Hour, w: &Act) -> Hour
+    ensures sem { specs.hour.Passed h.now w.now result }
+{
+    let lo = h.lo.saturating_add(least(w));
+    let hi = lesser(top(h).saturating_add(most(w)), longest(w.feeds));
+    let soon = if w.sets { 2 } else { h.soon.saturating_sub(1) };
+    let seen = h.seen || w.looks;
+    Hour { ticks: h.ticks, lo, hi, bounded: true, late: false, loan: w.feeds, soon, seen }
+}
+
+/// Behind an instruction in a late place. A tick in its window is one more that is not counted.
+pub(crate) fn drift(h: &Hour, w: &Act) -> Hour
+    ensures sem { specs.hour.Drifted h.now w.now result }
+{
+    let lo = h.lo.saturating_add(least(w));
+    let hi = h.hi.saturating_add(most(w));
+    let bounded = h.bounded && hi != u32::MAX;
+    Hour { ticks: h.ticks, lo, hi, bounded, late: true, loan: w.feeds, soon: 2, seen: false }
+}
+
+/// Behind an instruction with a tick in its window.
+pub(crate) fn land(h: &Hour, w: &Act) -> Hour
+    ensures sem { specs.hour.Landed h.now w.now result }
+{
+    let lo = h.lo.saturating_add(least(w)).saturating_sub(LONG);
+    let hi = lesser(top(h).saturating_add(most(w)).saturating_sub(SHORT), longest(w.feeds));
+    let ticks = h.ticks.saturating_add(1);
+    Hour { ticks, lo, hi, bounded: true, late: false, loan: w.feeds, soon: 2, seen: false }
+}
+
+/// Behind the entry to an NMI.
+pub(crate) fn enter(h: &Hour) -> Hour
+    ensures sem { specs.hour.Entered h.now result }
+{
+    let lo = h.lo.saturating_add(ENTRY);
+    let hi = lesser(top(h).saturating_add(ENTRY), SERVED);
+    Hour { ticks: h.ticks, lo, hi, bounded: true, late: false, loan: false, soon: 0, seen: h.seen }
+}
+
+/// The same time in a place that need not count its ticks at once.
+pub(crate) fn lag(h: &Hour) -> Hour
+    ensures sem { specs.hour.Looser h.now result }
+{
+    Hour {
+        ticks: h.ticks, lo: h.lo, hi: h.hi, bounded: h.bounded, late: true, loan: h.loan, soon: 2,
+        seen: false,
+    }
+}
+
+/// Cuts a late place in two: where every tick is counted, and where one more is counted now.
+pub(crate) fn part(h: &Hour) -> (Hour, Hour)
+    ensures sem { specs.hour.Parted h.now result.0 result.1 }
+    ensures whole { specs.hour.Current h.now → specs.hour.Looser h.now result.0 }
+{
+    let near = lesser(top(h), longest(h.loan));
+    let ticks = h.ticks.saturating_add(1);
+    let lo = h.lo.saturating_sub(LONG);
+    let hi = h.hi.saturating_sub(SHORT);
+    (Hour {
+        ticks: h.ticks, lo: h.lo, hi: near, bounded: true, late: false, loan: h.loan, soon: h.soon,
+        seen: h.seen,
+    }, Hour {
+        ticks, lo, hi, bounded: h.bounded, late: true, loan: h.loan, soon: h.soon, seen: h.seen,
+    })
+}
+
+/// Every tick has been counted.
+pub(crate) fn current(h: &Hour) -> bool
+    ensures sem { result ≡ true → specs.hour.Current h.now }
+{
+    !h.late || (h.bounded && h.hi <= SHORT)
+}
+
+/// Whether `p` says no more than `q` does.
+pub(crate) fn spans(p: &Hour, q: &Hour) -> bool
+    ensures sem { result ≡ true → specs.hour.Looser q.now p.now }
+{
+    p.ticks <= q.ticks && p.lo <= q.lo && (p.late || !q.late)
+        && (!p.bounded || (q.bounded && q.hi <= p.hi))
+        && (p.loan || !q.loan) && q.soon <= p.soon && (!p.seen || q.seen)
+}
