@@ -646,8 +646,12 @@ is set, including the hardware bug that makes the evaluation step through OAM di
 eight sprites on a line. ratnes passes all five of blargg's `sprite_overflow_tests`
 (`tests/test_host.py`, verdicts in `tests/expected/onscreen.txt`) and so does Mesen
 (`tests/expected/compare-mesen2.txt`), so the frame exercises something those tests do not. The
-traces do not hold the frame's OAM, and which emulator follows the page here was not worked out:
-**unresolved**, believed in neither direction.
+traces do not hold the frame's OAM, and which emulator follows the page here was not worked out then.
+*Since then* ratnes
+has changed in what such a frame depends on: the game turns rendering off in the middle of a line and starts an OAM DMA
+without a write to `$2003`, and ratnes now leaves OAMADDR where the 2C02's netlist does
+([semantics-ppu.md](semantics-ppu.md), `tests/test_ppu_eval_stop.py`). In Section 0.8 the run no longer parts from
+Mesen for more than three frames in a row. Frame 694 itself has not been traced again.
 
 **M1. The MMC5 "in frame" flag at the top of the picture.** *Royal Blood* (boot, frame 17),
 *Gemfire* (boot, frame 19) and *Nobunaga's Ambition II* (boot, after its N1 split) read `$5204`
