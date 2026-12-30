@@ -689,12 +689,12 @@ def search(a):
     judge = b.judge(b.goal())
     began, best, last, stale = time.time(), None, 0, q.reduce != 'no'
     if q.sense: b.find_niche(b.walks(16, 240) + b.learned())
-    if q.reduce != 'no' or q.sense:
+    again = q.sense and not q.numbers['share'] # with `share` the niche from the random runs stays: one from the way found did worse
+    if q.reduce != 'no' or again:
         q = copy.copy(q)
         movie = scout(b, q, a)
         along = [movie[len(q.start):]] if movie else [w for _, w in q.ways[-3:]]
-        # now all along the way; where that ends before an obstacle nothing differs any more, so for `share` the random runs count too
-        if q.sense and along: b.find_niche(along + b.learned() + (b.walks(16, 240) if q.numbers['share'] else []))
+        if again and along: b.find_niche(along + b.learned()) # now all along the way
         if movie:
             path = b.write('scout.found', ''.join('%02X %02X\n' % p for p in movie))
             if reaches(judge, first, path): best = keep(a, q, movie, 0)
