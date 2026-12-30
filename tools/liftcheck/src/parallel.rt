@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lift::batch::{self, Plan, prepare, check, conclude, free_shifts, observe};
 use lift::cert_v3::Location;
-use lift::parts::{self, Aid, Part};
+use lift::parts::{self, Aid, Part, Rows};
 use lift::{CertError, GoalRec, VerifiedClaim};
 ghost { from Rattle.lift.specs.Batch use Valid, Lane, Both, Marked, Sound, Uniform, Survey };
-ghost { from Rattle.lift.specs.Parts use Fit, Shown };
+ghost { from Rattle.lift.specs.Parts use Fit, Right, RowsShown, Shown };
 ghost { from Rattle.lift.specs.TypedBond use Sound as BooksSound };
 ghost { from native.List use get_elem? };
 ghost { from std.Option use some };
@@ -82,33 +82,56 @@ struct Fault {
 }
 
 /// What the workers tell each other: how many turns are taken, and the first
-/// part that was found wrong. No proof relies on it. A worker marks what it has
+/// part or row that was found wrong. No proof relies on it. A worker marks what it has
 /// checked itself, and parts::close looks for all marks.
 struct Board {
     turns: AtomicUsize,
     wrong: AtomicUsize,
 }
 
-// The parts in the order in which the workers take them. It is that of the
+// The parts that no share of the work can hold: one worker with such a part
+// would keep all others waiting.
+fn giants(parts: &[Part], workers: usize) -> Vec<bool> {
+    let mut all: usize = 0;
+    let mut i: usize = 0;
+    while i < parts.len() {
+        all = all.saturating_add(parts[i].size);
+        i += 1;
+    }
+    let mut out: Vec<bool> = Vec::with_capacity(parts.len());
+    i = 0;
+    while i < parts.len() {
+        out.push(parts[i].size.saturating_mul(workers) > all);
+        i += 1;
+    }
+    out
+}
+
+// The parts in the order in which the workers take them, without those in
+// done, which are giants. It is that of the
 // file, so that a mistake near its start shows soon. But the largest part that
 // is left comes at once if a fair share of the rest is no larger: the others
 // would have to wait for it in the end.
-fn turns(parts: &[Part], workers: usize) -> Vec<usize> {
+fn turns(parts: &[Part], done: &[bool], workers: usize) -> Vec<usize> {
     let n = parts.len();
     let mut large: Vec<usize> = Vec::with_capacity(n);
     let mut rest: usize = 0;
+    let mut taken: Vec<bool> = vec![false; n];
     let mut i: usize = 0;
     while i < n {
-        large.push(i);
-        rest = rest.wrapping_add(parts[i].size);
+        if i < done.len() && done[i] {
+            taken[i] = true;
+        } else {
+            large.push(i);
+            rest = rest.wrapping_add(parts[i].size);
+        }
         i += 1;
     }
     large.sort_by_key(|t| usize::MAX - parts[*t].size);
-    let mut taken: Vec<bool> = vec![false; n];
     let mut out: Vec<usize> = Vec::with_capacity(n);
     let mut first: usize = 0;
     let mut most: usize = 0;
-    while out.len() < n {
+    while out.len() < large.len() {
         while taken[first] { first += 1; }
         while taken[large[most]] { most += 1; }
         let size = parts[large[most]].size;
@@ -225,6 +248,109 @@ fn first(a: Fault, b: Fault) -> Fault {
     if b.part < a.part { b } else { a }
 }
 
+// One worker for the rows of one part, as in block.
+fn stretch(
+    prg: &[u8], gs: &[GoalRec], p: &parts::Shelf, t: usize, l: &Rows, board: &Board,
+) -> Vec<bool>
+    requires fit { Fit prg.now gs.now p.now }
+    ensures shown { RowsShown prg.now gs.now p.now t l.now.rows result }
+{
+    let n = parts::count(l);
+    let mut marks: Vec<bool> = vec![false; n];
+    let mut h = parts::fresh();
+    let mut from = board.turns.fetch_add(BLOCK, Ordering::Relaxed);
+    while from < n && from < board.wrong.load(Ordering::Relaxed) {
+        if !parts::ahead(prg, gs, p, t, l, from, from.saturating_add(BLOCK), &mut h, &mut marks) {
+            board.wrong.fetch_min(from, Ordering::Relaxed);
+        }
+        from = board.turns.fetch_add(BLOCK, Ordering::Relaxed);
+    }
+    marks
+}
+
+// So many workers for the rows of one part, one of them on this thread.
+fn team(
+    prg: &[u8], gs: &[GoalRec], p: &parts::Shelf, t: usize, l: &Rows, board: &Board, workers: usize,
+) -> Vec<bool>
+    requires fit { Fit prg.now gs.now p.now }
+    ensures shown { RowsShown prg.now gs.now p.now t l.now.rows result }
+{
+    if workers < 2 { return stretch(prg, gs, p, t, l, board); }
+    let half = workers / 2;
+    let results = std::thread::join(
+        move ||
+            requires { Fit prg.now gs.now p.now }
+            ensures { RowsShown prg.now gs.now p.now t l.now.rows result }
+        { team(prg, gs, p, t, l, board, half) },
+        move ||
+            requires { Fit prg.now gs.now p.now }
+            ensures { RowsShown prg.now gs.now p.now t l.now.rows result }
+        { team(prg, gs, p, t, l, board, workers - half) },
+    );
+    either(&results.0, &results.1)
+}
+
+// Part t with all workers on its rows.
+fn shared(
+    prg: &[u8], gs: &[GoalRec], file: &[u8], p: &parts::Shelf, t: usize, workers: usize, log: &mut Location,
+) -> bool
+    requires fit { Fit prg.now gs.now p.now }
+    ensures sem { result ≡ true → Right prg.now gs.now p.now t }
+{
+    let Some(l) = parts::rows(p, file, t) else { return false };
+    let board = Board { turns: AtomicUsize::new(0), wrong: AtomicUsize::new(usize::MAX) };
+    let marks = team(prg, gs, p, t, &l, &board, workers);
+    parts::finish(prg, gs, p, t, &l, &marks, log)
+}
+
+// The giants, one after the other, up to the first that is wrong. So only one
+// of them is in memory at a time.
+fn heavy(
+    prg: &[u8], gs: &[GoalRec], file: &[u8], p: &parts::Shelf, large: &[bool], workers: usize,
+    fault: &mut Option<Fault>,
+) -> Vec<bool>
+    requires fit { Fit prg.now gs.now p.now }
+    ensures shown { Shown prg.now gs.now p.now result }
+{
+    let mut marks: Vec<bool> = vec![false; p.parts.len()];
+    let mut t: usize = 0;
+    while t < large.len() && t < marks.len() {
+        if large[t] {
+            let mut log = Location::empty();
+            if !shared(prg, gs, file, p, t, workers, &mut log) {
+                *fault = Some(Fault { part: t, log });
+                return marks;
+            }
+            marks[t] = true;
+        }
+        t += 1;
+    }
+    marks
+}
+
+// All parts. The giants come first. If one is wrong, the others only look
+// whether a part before it is wrong too.
+fn all(
+    prg: &[u8], gs: &[GoalRec], file: &[u8], p: &parts::Shelf, workers: usize,
+) -> Result<Vec<bool>, Fault>
+    requires fit { Fit prg.now gs.now p.now }
+    ensures shown { (marks : List Bool) → result ≡ Ok marks → Shown prg.now gs.now p.now marks }
+{
+    let large = giants(&p.parts, workers);
+    let mut fault: Option<Fault> = None;
+    let done = heavy(prg, gs, file, p, &large, workers, &mut fault);
+    let order = turns(&p.parts, &large, workers);
+    let end = match fault { Some(ref f) => f.part, None => usize::MAX };
+    let board = Board { turns: AtomicUsize::new(0), wrong: AtomicUsize::new(end) };
+    let rest = crew(prg, gs, file, p, &order, &board, workers);
+    match (rest, fault) {
+        (Ok(marks), None) => Ok(either(&done, &marks)),
+        (Ok(_), Some(f)) => Err(f),
+        (Err(e), None) => Err(e),
+        (Err(e), Some(f)) => Err(first(e, f)),
+    }
+}
+
 // So many workers, one of them on this thread. No more threads than that are
 // alive at a time.
 fn crew(
@@ -262,9 +388,7 @@ pub fn joint(
     ensures r3 { (c : Claim) → result ≡ Ok c → Sound prg.now cert.now c }
 {
     let p = parts::open(prg, cert, file, log)?;
-    let order = turns(&p.shelf.parts, workers);
-    let board = Board { turns: AtomicUsize::new(0), wrong: AtomicUsize::new(usize::MAX) };
-    match crew(prg, &p.cert.goals, file, &p.shelf, &order, &board, workers) {
+    match all(prg, &p.cert.goals, file, &p.shelf, workers) {
         Ok(marks) => parts::close(prg, cert, p, &marks, contracts, log, hints),
         Err(f) => {
             *log = f.log;
@@ -297,9 +421,7 @@ pub fn shelf(
             return Err(e);
         }
     };
-    let order = turns(&p.parts, workers);
-    let board = Board { turns: AtomicUsize::new(0), wrong: AtomicUsize::new(usize::MAX) };
-    match crew(prg, gs, file, &p, &order, &board, workers) {
+    match all(prg, gs, file, &p, workers) {
         Ok(marks) => match parts::proved(prg, gs, p, &marks) {
             Some(e) => Ok(e),
             None => Err(CertError::UncoveredSuccessor),
