@@ -1421,6 +1421,27 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    PPU sees M2 fall, after the CPU has taken its byte. In positions 0, 2 and 3 one more dot ends in
    between, so the low five bits of a read of `$2002` that follows, which come from that latch, are the
    next dot's (`latch_follows`).
+   **`$2004`, written with rendering off.** The byte is stored late. The write sets a latch, the PPU looks
+   at it once a dot after the write has ended, and about two dots after the end OAM opens for one dot
+   (node 157 of the 2C02's netlist, `delayed_write_2004_value`). It takes the byte from the PPU's own
+   data bus, and only then OAMADDR moves on. The CPU's next cycle has begun by then. If that cycle
+   reads or writes one of the PPU's registers, the byte on the data bus is that register's:
+   - `INC $2004` stores the new value with the first of its two writes, where the old one was meant to go;
+   - a sprite DMA from the pages `$20` to `$3F` stores for each byte what the read after it returns;
+   - a read of `$2004` right after a write still finds the old address and the old byte, and this old byte
+     is what is stored.
+
+   With RAM, the cartridge or the sound chip in the next cycle nothing is different. ratnes therefore stores
+   at once and corrects the store in the next cycle if that accesses a register (`registers::replaced`,
+   `Ppu::read_after`, `Ppu::write_after`). `LastAccess::Stored` carries the byte that was replaced from one
+   cycle to the next. The rule was read from the netlist in all four positions
+   (`tests/test_oam_store.py`), and no record of a console is known. UNPINNED on consoles, and for the 2C07
+   and the UA6538, whose netlists nobody has published.
+
+   Whether the *second* write of `INC $2004` stores as well is open. The pulse that ends the first
+   store also clears the latch, and if it outlasts the second write, that write is lost. In the netlist
+   this happens in position 3, by half a master clock (23 ns), and in position 0 the second write survives by
+   as little. The delays of real gates are of that size. ratnes stores both in every position (UNPINNED).
 6. **`$2003`.** OAMADDR follows the data bus for as long as M2 is high: first the byte that was on
    the bus before, then the CPU's (`write_oam_addr`). So the write acts from the dot in which M2
    *rises*, and `Nes` makes it there (`access_at`). An odd dot of evaluation then shows

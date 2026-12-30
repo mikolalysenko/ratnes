@@ -17,7 +17,8 @@ from Rattle.ppu.specs.Sprites use
 from Rattle.ppu.specs.Timing use
     copy_horizontal, copy_vertical, ppu_is_rendering, region_timing
 from Rattle.ppu.types use Ppu, registers-Moment as Moment
-from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌
 from native.List use get_or, set
 
 pub from Rattle.ppu.specs.Latch use decay_steps, refresh_age_steps, reg_refresh_latch, reg_tick_decay
@@ -76,6 +77,14 @@ reg_read_oam_data ppu moment =
   let follows = cond drives (cond moment.follows 1 0) ppu.latch_follows in
   (reg_refresh_latch (record ppu { latch_follows = follows }) val 255, val)
 
+-- Whether a write to `$2004` only moves OAMADDR on.
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+abbrev pub reg_steps_only : Ppu → Bool
+reg_steps_only ppu =
+  let t = region_timing ppu.region in
+  let in_forced_refresh = t.forced_oam_refresh && leb 265 ppu.scanline && leb ppu.scanline 310 in
+  (in_render_line ppu && ppu.rendering_active) || in_forced_refresh
+
 -- Writes OAMDATA ($2004). During rendering on visible/pre-render lines, or
 -- during PAL 2C07 forced OAM refresh (scanlines 265..=310; exact write glitch
 -- UNPINNED), performs the glitchy coarse increment `(oam_addr + 4) & $FC`
@@ -84,15 +93,40 @@ reg_read_oam_data ppu moment =
 -- https://www.nesdev.org/wiki/Cycle_reference_chart
 abbrev pub reg_write_oam_data : Ppu → ℕ → Ppu
 reg_write_oam_data ppu byte =
-  let t = region_timing ppu.region in
-  let in_forced_refresh = t.forced_oam_refresh && leb 265 ppu.scanline && leb ppu.scanline 310 in
-  cond ((in_render_line ppu && ppu.rendering_active) || in_forced_refresh)
+  cond (reg_steps_only ppu)
     (record ppu { oam_addr = bit_and ((ppu.oam_addr + 4) % 256) 252 })
     (let val = cond (eqb (bit_and ppu.oam_addr 3) 2) (bit_and byte 227) byte in
      record ppu {
        oam = set ppu.oam ppu.oam_addr val;
        oam_addr = (ppu.oam_addr + 1) % 256;
      })
+
+-- The byte that a write to `$2004` replaces, if one now stores anything. The 2C02 stores about two dots
+-- after the CPU's cycle, and takes what the next cycle has put on its internal data bus: see
+-- `registers::replaced`.
+abbrev pub reg_replaced : Ppu → Option ℕ
+reg_replaced ppu = cond (reg_steps_only ppu) None (Some (get_or ppu.oam ppu.oam_addr 0))
+
+-- The PPU before the last write to `$2004`, which replaced the byte in `before`. Nothing has to be
+-- undone if the cycle before stored nothing. (`bit_and b 255` is `b`, as `b` is a byte.)
+abbrev pub reg_take_back : (before : Option ℕ) → Ppu → Ppu
+reg_take_back before ppu = record ppu {
+  oam = elim before [
+    None ↦ ppu.oam
+    | Some b ↦ set ppu.oam ((ppu.oam_addr + 255) % 256) (bit_and b 255)
+  ];
+  oam_addr = elim before [ None ↦ ppu.oam_addr | Some _ ↦ (ppu.oam_addr + 255) % 256 ];
+}
+
+-- The same write once more, with `byte` on the internal data bus.
+abbrev pub reg_store_late : (before : Option ℕ) → (byte : ℕ) → Ppu → Ppu
+reg_store_late before byte ppu = record ppu {
+  oam = elim before [
+    None ↦ ppu.oam
+    | Some _ ↦ set ppu.oam ppu.oam_addr (cond (eqb (bit_and ppu.oam_addr 3) 2) (bit_and byte 227) byte)
+  ];
+  oam_addr = elim before [ None ↦ ppu.oam_addr | Some _ ↦ (ppu.oam_addr + 1) % 256 ];
+}
 
 -- Dots from a write to `$2001` until rendering is on or off as it says.
 -- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
@@ -465,3 +499,14 @@ reg_write_with_bus ppu reg byte prev_bus moment c =
 -- https://www.nesdev.org/wiki/PPU_registers
 abbrev pub reg_write : Ppu → ℕ → ℕ → Cart → (Ppu × Cart)
 reg_write ppu reg byte c = reg_write_with_bus ppu reg byte byte some_moment c
+
+-- `reg_read` in the cycle after one that stored in OAM, if `before` has the byte that it replaced.
+abbrev pub reg_read_after : (before : Option ℕ) → Ppu → ℕ → Moment → Cart → (Ppu × Cart × ℕ)
+reg_read_after before ppu reg moment c =
+  let r = reg_read (reg_take_back before ppu) reg moment c in
+  (reg_store_late before r.0.io_latch r.0, r.1, r.2)
+
+-- `reg_write_with_bus` in such a cycle.
+abbrev pub reg_write_after : (before : Option ℕ) → Ppu → ℕ → ℕ → ℕ → Moment → Cart → (Ppu × Cart)
+reg_write_after before ppu reg byte prev_bus moment c =
+  reg_write_with_bus (reg_store_late before byte (reg_take_back before ppu)) reg byte prev_bus moment c

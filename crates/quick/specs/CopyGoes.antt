@@ -39,11 +39,11 @@ from Rattle.nes.specs.Picture use
 from Rattle.nes.specs.Ports use ports_finish_bus, ports_tick
 from Rattle.nes.types use
     Input, Nes, Output, dma-BusOwner as BusOwner, dma-Dma as Dma, dma-DmcPhase as DmcPhase,
-    ports-Ports as Ports
+    dma-LastAccess as LastAccess, ports-Ports as Ports
 from Rattle.ppu.specs.Choice use eqb_no, leb_no, ltb_no, ltb_yes
 from Rattle.ppu.specs.Many use with_latch
 from Rattle.ppu.specs.Ppu use ppu_blank_line, ppu_nmi, ppu_vblank_ends_next
-from Rattle.ppu.specs.Registers use reg_write, reg_write_oam_data
+from Rattle.ppu.specs.Registers use reg_replaced, reg_write, reg_write_oam_data
 from Rattle.ppu.specs.Stretches use fades
 from Rattle.ppu.specs.Timing use ppu_is_rendering, region_timing
 from Rattle.ppu.types use Ppu
@@ -60,7 +60,7 @@ from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true,
     ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
 from native.Bits use bit_and-zero, mul-two-pow-bit_or, zero-bit_or
-from native.List use set
+from native.List use get_or, set
 from std.List use append_assoc, ◌++◌
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -78,7 +78,7 @@ step-reads :
 step-reads d w odd (hdmc, ha, hb, _) ho =
   rw (advance-rests d odd hdmc, hdmc.0, ha, hb, ho) refl
 
--- The DMA unit after the byte has gone out, but for `prev_read`.
+-- The DMA unit after the byte has gone out, but for `last_access`.
 abbrev sent : Dma → Dma
 sent d =
   let to = (d.oam_offset + 1) % 256 in
@@ -316,7 +316,7 @@ passed-seen z m k byte =
 -- ============================================================================
 
 abbrev got : (addr byte : ℕ) → Dma → Dma
-got addr byte d = record d { prev_read = Some addr; oam_latch = byte; oam_have_byte = true }
+got addr byte d = record d { last_access = LastAccess.Read addr; oam_latch = byte; oam_have_byte = true }
 
 -- The DMA unit finds what work RAM has. The processor's own address picks none of the registers from
 -- $4000 on.
@@ -469,16 +469,20 @@ lands :
     ≡ (record n {
          bus = byte;
          ppu = stored byte n.ppu;
-         dma = record n.dma { prev_read = None };
+         dma = record n.dma { last_access = LastAccess.Stored (get_or n.ppu.oam n.ppu.oam_addr 0) };
          ports = ports_finish_bus n.ports 0 input.pads;
        }, byte)
 lands n byte own other w input hs hl ht =
+  let note : Option ℕ → Dma = λ b.
+    record n.dma { last_access = elim b [ None ↦ LastAccess.Nothing | Some v ↦ LastAccess.Stored v ] } in
+  let free = open-for-writes n.ppu.region n.ppu.scanline n.ppu.dot hs.0 hs.1 (omega (hs.2)) in
+  let was : reg_replaced n.ppu ≡ Some (get_or n.ppu.oam n.ppu.oam_addr 0) = rw (free.0, free.1) refl in
   let done : (Ppu × Cart) → (Nes × ℕ) = λ rp.
     (record n {
        bus = byte;
        ppu = rp.0;
        cart = record rp.1 { vram = cart_snoop_vram rp.1 8196 byte };
-       dma = record n.dma { prev_read = None };
+       dma = note (reg_replaced n.ppu);
        ports = ports_finish_bus n.ports 0 input.pads;
      }, byte) in
   let leaves = snoop_leaves n.cart 8196 byte ht refl in
@@ -487,7 +491,7 @@ lands n byte own other w input hs hl ht =
        bus = byte;
        ppu = stored byte n.ppu;
        cart = record n.cart { vram = leaves i };
-       dma = record n.dma { prev_read = None };
+       dma = note (was i);
        ports = ports_finish_bus n.ports 0 input.pads;
      }, byte))
 
@@ -500,7 +504,8 @@ written y =
   let m = due step t.write_at w in
   let wait = w + m * step in
   let byte = y.dma.oam_latch in
-  passed (reached y wait (stored byte (aged m y.ppu)) byte (record (sent y.dma) { prev_read = None }))
+  passed (reached y wait (stored byte (aged m y.ppu)) byte 
+      (record (sent y.dma) { last_access = LastAccess.Stored (get_or y.ppu.oam y.ppu.oam_addr 0) }))
     (due step t.cpu_div wait) byte
 
 write_goes :
@@ -525,7 +530,7 @@ write_goes y o input fine hdmc hactive hbyte hodd hages hsides hstays =
   let byte = y.dma.oam_latch in
   let owner = BusOwner.OamWrite byte in
   let dma1 = sent y.dma in
-  let dma2 = record dma1 { prev_read = None } in
+  let dma2 = record dma1 { last_access = LastAccess.Stored (get_or p.oam p.oam_addr 0) } in
   let hstep : dma_step y.dma pins.write y.apu.odd_cycle ≡ (dma1, owner) =
     step-writes y.dma pins.write y.apu.odd_cycle hdmc hactive hbyte hodd in
   let early = moment-early r in
@@ -626,7 +631,7 @@ one_is y (_, hoff, _, _, (hreads, _), _, _, (hwait, _), hush, hsides, (_, _, _, 
       oam_pending = cond (eqb ((y.dma.oam_offset + 1) % 256) 0) false y.dma.oam_pending;
       oam_have_byte = false;
       oam_latch = same i;
-      prev_read = None;
+      last_access = LastAccess.Stored (get_or p.oam (to i) 0);
     };
     reset_held = false;
   }

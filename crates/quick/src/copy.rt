@@ -10,7 +10,7 @@
 
 use cpu::Lines;
 use nes::clock;
-use nes::dma::{Dma, DmcPhase};
+use nes::dma::{Dma, DmcPhase, LastAccess};
 use nes::{Input, Nes, Output};
 use ppu::{many, pixel, Ppu};
 use ppu::timing::region_timing;
@@ -148,7 +148,7 @@ fn copy(nes: &mut Nes, count: u32)
     };
     let dots = dots(nes, cycles);
     let from = nes.dma.oam_page as usize * 256 + nes.dma.oam_offset as usize;
-    let last = fill(&mut nes.ppu, &nes.ram, from, count);
+    let (last, before) = fill(&mut nes.ppu, &nes.ram, from, count);
     nes.clock.ppu_wait = nes.clock.ppu_wait + dots * t.ppu_div - clocks;
     let late = (nes.clock.ppu_wait + t.cpu_div - t.write_at - 1) / t.ppu_div;
     catch_up(&mut nes.ppu, dots as u32, last, late as u32);
@@ -156,15 +156,16 @@ fn copy(nes: &mut Nes, count: u32)
     nes.counters.master = nes.counters.master.wrapping_add(clocks);
     nes.counters.cycles = nes.counters.cycles.wrapping_add(cycles as u64);
     nes.bus = last;
-    hand_over(&mut nes.dma, count, last);
+    hand_over(&mut nes.dma, count, last, before);
     nes.reset_held = false;
     nes.cpu.clock(last, lines);
 }
 
-/// Puts `count` bytes, which begin at `from` in work RAM, into sprite memory, and returns the last one.
+/// Puts `count` bytes, which begin at `from` in work RAM, into sprite memory, and returns the last one
+/// and what it replaced.
 /// Three bits of a sprite's third byte don't exist.
 /// https://www.nesdev.org/wiki/PPU_OAM#Byte_2
-fn fill(ppu: &mut Ppu, ram: &[u8; 2048], from: usize, count: u32) -> u8
+fn fill(ppu: &mut Ppu, ram: &[u8; 2048], from: usize, count: u32) -> (u8, u8)
     requires few { (0 < count) × (count ≤ 256) × (from ≤ 65536) }
     ensures sem {
         ppu.new ≡ record ppu.old {
@@ -172,18 +173,21 @@ fn fill(ppu: &mut Ppu, ram: &[u8; 2048], from: usize, count: u32) -> u8
             oam_addr = (ppu.old.oam_addr + count) % 256;
         }
     }
-    ensures last { result ≡ specs.byte_of ram.now (from + (count - 1)) }
+    ensures last { result.0 ≡ specs.byte_of ram.now (from + (count - 1)) }
+    ensures before { result.1 ≡ specs.replaced ram.now from count ppu.old.oam_addr ppu.old.oam }
 {
     let mut last: u8 = 0;
+    let mut before: u8 = 0;
     let mut n: u32 = 0;
     while n < count {
         last = ram[(from + n as usize) & 0x7FF];
         let to = ppu.oam_addr;
+        before = ppu.oam[to as usize];
         ppu.oam[to as usize] = if to & 3 == 2 { last & 0xE3 } else { last };
         ppu.oam_addr = to.wrapping_add(1);
         n += 1;
     }
-    last
+    (last, before)
 }
 
 /// The picture chip `dots` dots later in the same frame, `late` of them after `last` was written to it.
@@ -204,9 +208,9 @@ fn catch_up(ppu: &mut Ppu, dots: u32, last: u8, late: u32)
     many::decay(ppu, late);
 }
 
-/// The DMA unit after `count` more bytes, of which `last` was the last one.
-fn hand_over(dma: &mut Dma, count: u32, last: u8)
-    ensures sem { dma.new ≡ specs.handed count last dma.old }
+/// The DMA unit after `count` more bytes, of which `last` was the last one and replaced `before`.
+fn hand_over(dma: &mut Dma, count: u32, last: u8, before: u8)
+    ensures sem { dma.new ≡ specs.handed count last before dma.old }
 {
     dma.oam_offset = dma.oam_offset.wrapping_add(count as u8);
     if dma.oam_offset == 0 {
@@ -215,5 +219,5 @@ fn hand_over(dma: &mut Dma, count: u32, last: u8)
     }
     dma.oam_have_byte = false;
     dma.oam_latch = last;
-    dma.prev_read = None;
+    dma.last_access = LastAccess::Stored(before);
 }
