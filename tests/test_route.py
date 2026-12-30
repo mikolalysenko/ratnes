@@ -229,6 +229,31 @@ def walker(long=False, wind=False, gate=False):
     return harness.ines(bytes(prg), bytes(0x2000))
 
 
+WALL, HIGH = 40, 20 # who comes to this place has to be so high, and only places 8 to 19 lead up
+
+
+def wall():
+    """Right and Left move by one place, A up by one step where there is a ladder. Without the height nobody gets past the wall, and
+    who stands there has to go back 20 places first. $12 and $14 are stirred by the pad, so that no two ways are the same."""
+    lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
+    reset = asm(0xC000, [
+        h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20 AA"), ("ram",), h("95 00 CA"), (0xD0, "ram"),
+        ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
+        lda_sta(0x40, 0x4017), lda_sta(0x90, 0x2000), ("idle",), (0x4C, "idle")])
+    # $04 the pad, A in bit 7, Left and Right in bits 1 and 0; $10 the place, $13 the height
+    nmi = asm(0xD000, [
+        h("48 8A 48 98 48 AD 02 20 E6 1A"), lda_sta(0, 0x2003), lda_sta(2, 0x4014),
+        h("A2 01 8E 16 40 CA 8E 16 40 A0 08"), ("pad",), h("AD 16 40 4A 26 04 88"), (0xD0, "pad"),
+        h("A5 04"), (0x10, "walk"), h("A5 10 C9 08"), (0x90, "done"), h("C9 14"), (0xB0, "done"), h("A5 13 C9 3F"), (0xB0, "done"), h("E6 13"), (0x4C, "done"),
+        ("walk",), h("4A"), (0xB0, "right"), h("4A"), (0x90, "done"), h("A5 10"), (0xF0, "done"), h("C6 10"), (0x4C, "done"),
+        ("right",), h("A5 10 C9") + bytes([WALL]), (0xD0, "free"), h("A5 13 C9") + bytes([HIGH]), (0x90, "done"), ("free",), h("E6 10"),
+        ("done",), h("18 A5 12 65 04 2A 85 12 65 14 85 14 68 A8 68 AA 68 40")])
+    prg = bytearray(b"\xEA" * 0x4000)
+    for at, code in ((0xC000, reset), (0xD000, nmi), (0xFFFA, h("00 D0 00 C0 00 C0"))):
+        prg[at - 0xC000:at - 0xC000 + len(code)] = code
+    return harness.ines(bytes(prg), bytes(0x2000))
+
+
 def room(i):
     return len(i) if isinstance(i, bytes) else 0 if len(i) == 1 else 2 if i[0] is None or i[0] & 0x1F == 0x10 else 3
 
@@ -412,6 +437,55 @@ FN u32 lift_step(Ctx *c) {
     return e ? e : rt_call(c, 0x%04Xu);
 }
 """
+
+
+CHOICE = """/* layers of children by hand, through choose() in beam.c: "number width", then "score key niche" for each; prints who goes on */
+#define main beam_main
+#include "beam.c"
+#undef main
+int main(int argc, char **argv) {
+    enum { MOST = 20000 };
+    static Child child[MOST];
+    static Pick pick[MOST];
+    Choice q = {0};
+    unsigned n, width, score, key, niche, threads_ = (unsigned)atoi(argv[1]);
+    threads = threads_; inputs = 1;
+    q.child = child; q.quota = 2;
+    q.a = room(MOST * sizeof(Cand)); q.b = room(MOST * sizeof(Cand)); q.win = room(MOST);
+    q.place = room(2 * PARTS * sizeof(size_t)); q.to = room(2 * sizeof(size_t)); q.keys = room(MOST * 8);
+    q.had = room(HAD_SLOTS * sizeof(u64));
+    while (scanf("%u %u", &n, &width) == 2) {
+        for (unsigned i = 0; i < n; i++) {
+            if (scanf("%u %u %u", &score, &key, &niche) != 3) return 2;
+            child[i].key[0] = i; child[i].key[1] = key; child[i].score = (i32)score; child[i].info = niche & 0xFFFFu; child[i].niche = niche;
+        }
+        q.n = n;
+        const size_t m = choose(&q, pick, width);
+        for (size_t i = 0; i < m; i++) printf("%u ", pick[i].parent);
+        printf("\\n");
+    }
+    return 0;
+}
+"""
+
+
+def share_out(states, had, width, quota, share):
+    """Which of (score, key, niche) go on: layer.h says how. `had` counts the states of each niche in earlier layers."""
+    if len(states) <= width: return list(range(len(states)))
+    niches = {}
+    for i, s in enumerate(states): niches.setdefault(s[2] & 0xFFFF, []).append(i)
+    rank = lambda i: states[i][:2]
+    offered = lambda g, k: max(0, min(quota << k, (share << k) - max(had.get(states[i][2], 0) for i in g)))
+    def best(some, n):
+        """The best n of them, but none of several equal ones if not all fit."""
+        some = sorted(some, key=rank, reverse=True)
+        return some if len(some) <= n else [i for i in some[:n] if rank(i) > rank(some[n])]
+    level = next(k for k in range(32) if sum(min(len(g), offered(g, k)) for g in niches.values()) >= width)
+    first = [i for g in niches.values() for i in best(g, offered(g, level - 1) if level else 0)]
+    last = [i for g in niches.values() for i in best(g, offered(g, level)) if i not in first]
+    won = first
+    for more in (last, [i for i in range(len(states)) if i not in first + last]): won = won + best(more, width - len(won))
+    return sorted(won)
 
 
 class RouteTests(unittest.TestCase):
@@ -696,6 +770,73 @@ class RouteTests(unittest.TestCase):
         """A niche of several things, and at most two states in each: a narrow search keeps its variety."""
         text = self.search("width = 60\nniche = x // 64, ram[0x12] // 8, ram[0x13]\nquota = 2\nignore = 0x04 0x1A 0x70-0x7F 0x100-0x1FF\n")
         self.assertIn("checked on the whole game", text)
+
+    def test_a_niche_over_all_layers(self):
+        """`share`: the same states go on with any number of threads, with a niche that is the whole layer's or several things."""
+        for niche in ("ram[0x13]", "score // 512, ram[0x12] // 16, ram[0x13]"):
+            more = "width = 200\nignore = 0x04 0x1A 0x70-0x7F 0x100-0x1FF\nniche = %s\nquota = 2\nshare = 5\n" % niche
+            best, self.best = self.best, None # so narrow a search may take a longer way, but always the same
+            try:
+                one, five = self.layers(self.search(more, "--threads", "1")), self.layers(self.search(more, "--threads", "5"))
+                self.assertGreater(len(one), 3)
+                self.assertEqual(one, five)
+                self.assertEqual(one, self.layers(self.search(more + "lift = plain\n")))
+            finally:
+                self.best = best
+
+    def test_what_a_niche_offers(self):
+        """The rule of `share` in layer.h, and the choice between children made by hand, against the same rule in Python."""
+        self.write("width = 10\nniche = score, ram[0x13]\nquota = 2\nshare = 5\n")
+        with contextlib.redirect_stderr(io.StringIO()), unittest.mock.patch.dict(os.environ, ROUTE_CACHE=self.path("cache")):
+            q = route.Question(self.path("q.txt"))
+            q.numbers["quota"] = 2
+            b = route.Build(q, False)
+            where = b.goal()
+        with open(self.path("choice.c"), "w") as f: f.write(CHOICE)
+        subprocess.run(["cc", "-O1", "-w", "-I" + where, "-I" + b.dir, "-I" + ROUTE, "-o", self.path("choice"), self.path("choice.c"), "-lm", "-ldl", "-lpthread"], check=True)
+        rnd = random.Random(1)
+        had, text, want = {}, [], []
+        for layer in range(60):
+            n, width = rnd.choice([12, 60, 300]), rnd.choice([5, 20, 50])
+            if layer % 20 == 19: n, width = 20000, 3000 # so many that the threads share the work
+            if layer % 7 == 0: some = [rnd.randrange(1 << 32) for _ in range(rnd.choice([2, 8, 30]))]
+            # (score, upper half of the key, niche), few scores and few keys, so that many ranks are equal
+            states = sorted({(rnd.randrange(4), rnd.randrange(1, 40 if layer % 2 else 1 << 20), rnd.choice(some)) for _ in range(n)})
+            rnd.shuffle(states)
+            won = share_out(states, had, width, 2, 5)
+            for i in won: had[states[i][2]] = had.get(states[i][2], 0) + 1
+            text.append("%d %d\n" % (len(states), width) + "".join("%d %d %d\n" % s for s in states))
+            want.append(" ".join(map(str, won)))
+        for threads in ("1", "4"):
+            r = subprocess.run([self.path("choice"), threads], input="".join(text), capture_output=True, text=True, timeout=60)
+            self.assertEqual([l.strip() for l in r.stdout.splitlines()], want)
+
+    def test_a_beam_that_goes_back(self):
+        """A narrow beam stands at the wall for good. With `share` the places there are full after a while, and it goes back."""
+        with open(self.path("wall.nes"), "wb") as f: f.write(wall())
+        with open(self.path("start.pads"), "w") as f: f.write("00 00\n" * START)
+        def search(more):
+            with open(self.path("w.txt"), "w") as f:
+                f.write("rom = wall.nes\nstart = start.pads\ninputs = R L A -\nscore = ram[0x10]\ngoal = ram[0x10] >= %d\nignore = 0x04 0x1A 0x100-0x1FF\n"
+                        "width = 60\nframes = 400\n" % (WALL + 8) + more)
+            r = subprocess.run([sys.executable, "-B", os.path.join(ROUTE, "route.py"), "search", self.path("w.txt"), "-o", self.path("w.fm2")],
+                               env=dict(os.environ, ROUTE_CACHE=self.path("cache")), capture_output=True, text=True, timeout=600)
+            return r.returncode, r.stdout + r.stderr
+        for niche in ("niche = score // 3, ram[0x13] // 6\n", "niche = auto\n"):
+            code, text = search(niche)
+            self.assertEqual(code, 1, text)
+            self.assertIn("no goal in 400 layers", text)
+            code, text = search(niche + "share = 30\n")
+            self.assertEqual(code, 0, text)
+            ram = self.theirs(self.path("wall.nes"), route.read_pads(self.path("w.fm2")))
+            self.assertGreaterEqual(ram[-2048 + 0x10], WALL + 8)
+        self.assertRegex(text, r"niche: the score in steps of \d+ and byte 0013 in steps of \d")
+
+    def test_a_share_without_a_niche(self):
+        self.write("share = 5\n")
+        with contextlib.redirect_stderr(io.StringIO()) as err, unittest.mock.patch.object(sys, "argv", ["route.py", "search", self.path("q.txt")]):
+            self.assertEqual(route.main(), 2)
+        self.assertIn("share needs a niche", err.getvalue())
 
     def test_a_niche_that_is_found(self):
         """`niche = auto`: the score hangs on the place, the speed and the air, on no byte that the sound or the pad leaves."""

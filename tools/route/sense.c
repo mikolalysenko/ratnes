@@ -11,7 +11,7 @@
  * --place asks something else, for `share`: which byte tells states apart that have come equally far? Eight random runs go on from each
  * stop. The first line printed is a step of the score: a third of what the best tenth of them gain, so what a good run gains in 8
  * frames. Then for each address: in how many of a thousand pairs of runs, at the same time and in the same step of the score, it differs
- * by an eighth of its range or more; how many of a thousand of its changes are by 8 or less; how many different values it had.
+ * by an eighth of its range or more; how many of a thousand of its changes are by 16 or less; how many different values it had.
  *
  * START is the --hand file of beam.c with RT_PLAIN, else the inputs from power-on.
  */
@@ -77,7 +77,7 @@ static void places(void) {
                         const u8 x = v[t][*i][b] = *byte_at(&s, at[b]);
                         if (round || x == old[b]) continue;
                         const u8 up = (u8)(x - old[b]);
-                        steps[b]++; small[b] += up <= 8u || up >= 248u;
+                        steps[b]++; small[b] += up <= 16u || up >= 240u;
                         had[b][x] = 1; old[b] = x;
                     }
                 }

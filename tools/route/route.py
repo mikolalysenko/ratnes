@@ -38,7 +38,7 @@ from tools.kit import image, pads
 BUTTONS = dict(A=1, B=2, SELECT=4, START=8, SEL=4, ST=8, S=4, T=8, UP=16, DOWN=32, LEFT=64, RIGHT=128, U=16, D=32, L=64, R=128)
 RUNS = 32 # so many random runs show a reduction what matters
 QUOTA = 3 # so many states of a niche go on, if the question doesn't say
-SMALL, WIDE = 990, 32 # ... with `share`: of 1,000 changes so many are by 8 or less; so many different values
+SMALL, WIDE = 990, 32 # ... with `share`: of 1,000 changes so many are by 16 or less; so many different values
 DECIDES = 80 # `niche = auto`: in so many of 1,000 tries a byte has to change the score to count
 NUMBERS = dict(width=10000, quota=None, share=0, hold=1, frames=1000, more=0, picture=0, seen=256, time=0, memory=4096)
 
@@ -504,14 +504,13 @@ class Build:
 
     def find_place(self, lines):
         """A niche for `share`: few and wide, or none is ever full. The score says how far a state is, in steps that a good run takes
-        in 8 frames. Beside it stands one byte that differs between states with the same score at the same time, that changes by
-        small steps, and over a wide range: in a game seen from the side the height."""
+        in 8 frames. Beside it stands one byte that differs between states with the same score at the same time, and over a wide
+        range: in a game seen from the side the height. Places change by small steps, speeds jump."""
         step, rows = int(lines[0]), [(int(a, 16), int(apart), int(small), int(values)) for a, apart, small, values in (l.split() for l in lines[1:])]
         rows = [x for x in rows if x[2] >= SMALL and x[3] >= WIDE and x[1]]
-        rows = [x for x in rows if x[1] * 10 >= 3 * max(y[1] for y in rows)]
         parts, told = ['score // %d' % step], ''
         if rows:
-            at, _, _, values = max(rows, key=lambda x: (x[3], x[1], -x[0]))
+            at, _, _, values = max(rows, key=lambda x: (x[1] * x[3], -x[0])) # of copies the first
             parts.append('%s[%d] // %d' % ('ram' if at < 0x800 else 'wram', at, values // 8))
             told = ' and byte %04X in steps of %d' % (at, values // 8)
         self.q.text['niche'] = niche(', '.join(parts) + ',', {})
@@ -694,7 +693,8 @@ def search(a):
         q = copy.copy(q)
         movie = scout(b, q, a)
         along = [movie[len(q.start):]] if movie else [w for _, w in q.ways[-3:]]
-        if q.sense and along: b.find_niche(along + b.learned()) # now all along the way
+        # now all along the way; where that ends before an obstacle nothing differs any more, so for `share` the random runs count too
+        if q.sense and along: b.find_niche(along + b.learned() + (b.walks(16, 240) if q.numbers['share'] else []))
         if movie:
             path = b.write('scout.found', ''.join('%02X %02X\n' % p for p in movie))
             if reaches(judge, first, path): best = keep(a, q, movie, 0)
