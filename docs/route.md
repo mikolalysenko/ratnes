@@ -44,7 +44,7 @@ Formulas have Python's grammar and 32-bit whole numbers. They know `ram[a]`, `wr
 | `stage` | A place to come by before the goal. There may be up to 30 such lines, and their order counts: see below |
 | `niche`, `quota` | At most `quota` states (3) of a layer are in the same niche, as long as other niches have some. A niche is a number below 65,536, or several things with commas, which must all agree, or `auto`: see below |
 | `ignore` | Memory in which two states may differ and still count as the same: addresses and ranges, and `auto` |
-| `lift` | `no`, `plain`, or the name of a C file: how a frame is played, below |
+| `lift` | `no`, `plain`, `clock`, or the name of a C file: how a frame is played, below |
 | `reduce` | `no`, `safe` or `bold`: leave out calls of the game that the question doesn't need, below |
 | `learn` | Movies from the same start that show more of the game, for `ignore = auto`, `reduce` and the translation |
 | `width` | How many states of a layer go on (10,000) |
@@ -101,9 +101,34 @@ The whole machine plays every cycle of processor, picture and sound. Most questi
 
 **`lift = plain`** plays only the program: from the interrupt of the vertical blank until the program waits for the next
 one. There is no clock, no picture and no sound. A hit of sprite 0 comes when the program waits for it. Cycles are still
-counted, and a frame whose work would not fit into a frame is given up. Some games can't be played like that, such as those
-that draw random numbers from a loop that runs until the interrupt; the planner says so. It first plays 16 random
-runs of 240 frames on both machines, prints how many frames have the same memory, and stops if most of them differ.
+counted, and a frame whose work would not fit into a frame is given up. The planner first plays 16 random runs of 240 frames
+on both machines, prints how many frames have the same memory, and stops if most of them differ.
+
+**With a clock.** In some games the memory depends on the time to the cycle. One draws random numbers in a loop that runs until the
+interrupt; another plays samples, whose DMA disturbs the reading of the pads. If a byte differs in the first comparison, `lift = plain`
+makes a second one with the console's clock, and keeps the clock if that fits better. It then prints "lift with a clock".
+The cycles, the vertical blank, the interrupts and the sample channel are those of the whole machine; only the picture is
+left out. `lift = clock` always takes the clock. A frame may then take longer than a frame, as on the console. Without the clock
+such frames are given up, and random runs may not show that there are any: the search says at its end how many it dropped.
+
+- Sprite 0 is taken to be hit always at the same distance from its corner, where the whole machine saw it last on the way
+  to the start. That is right for a status bar that stands still. If the start has no hit yet, there never is one.
+- There is no clock for the MMC3, whose counter follows the picture.
+- With `reduce` only calls are left out, no single instructions, because every one takes time.
+- `niche = auto` may choose other bytes than with `lift = no`: it tries states that the game never makes.
+
+What a frame costs, in thousands of processor cycles, on one thread of a Mac mini, in the first 100 or 120 layers at width 300:
+
+| Game | `lift = no` | Without the clock | With the clock |
+|---|---:|---:|---:|
+| adds up a number while it waits | 19.1 | impossible | 14.2 |
+| the same, and counts while it waits for sprite 0 | 8.5 | impossible | 7.0 |
+| plays samples | 42.6 | 5.8, but wrong pads in some frames | 33.1 |
+| has work that is longer than a frame | 21.2 | 11.6, but gives such frames up | 14.4 |
+
+So the clock saves a sixth to a third of the work, but costs much more than a lift without it. In whole searches at width 300,
+with 1,368, 649, 1,500 and 1,500 layers, every layer had the same number of states, of equal children and the same best score as
+with `lift = no`.
 
 **`reduce`** leaves out parts of the game. First come calls: those for sound, for drawing, for enemies far away. It replaces one call after
 another by nothing and plays some runs again. With `safe` all memory that isn't ignored has to stay the same, with `bold`
@@ -225,7 +250,8 @@ The planner stops with a message where it doesn't know what the console does:
 One thing it does not notice: if the picture is switched on in the middle of a line, that line can't set the flag for too
 many sprites.
 
-`lift = plain` knows the MMC3's interrupts as well. It lets them come one after another while the program waits.
+`lift = plain` knows the MMC3's interrupts as well. It lets them come one after another while the program waits. `lift = clock`
+does not know this board.
 
 ## How it works
 
@@ -244,7 +270,9 @@ many sprites.
   for a small rest: with a prime number of them it ran ten times slower. Its lanes meet again where the pads are latched. Between
   siblings only those lines of RAM are put back that a child has written. Siblings stay side by side in the next layer; in the
   order of their inputs instead, the whole machine took 1.6 times as long.
-- **Waiting loops** are skipped after a check at run time that a turn changes nothing.
+- **Waiting loops** are skipped after a check at run time that a turn changes nothing. A loop may also count its turns in a
+  register, or change one byte of memory. Such a byte comes back to a value that it had before, and from then on whole
+  rounds are left out ([Brent 1980](https://doi.org/10.1007/BF01933190)).
 
 The ideas come from the literature on beam search and on emulators for graphics cards:
 [beam-stack search](https://cdn.aaai.org/ICAPS/2005/ICAPS05-010.pdf),
@@ -258,7 +286,8 @@ The ideas come from the literature on beam search and on emulators for graphics 
 interpreted, translated and forked: the clock, sprite 0 and too many sprites, the interrupts of the sound chip and of the MMC3,
 and addresses where nothing answers. The sound chip's counters are also held against 308 programs whose results a simulation
 of the chip's netlist has recorded. It searches a small game whose shortest run a model in Python knows, on
-one and on several threads, with every kind of lift, with a reduction that is wrong at first and with a lift that is wrong. A
+one and on several threads, with every kind of lift, with a reduction that is wrong at first and with a lift that is wrong. The
+lift with a clock is compared in games with samples, with work longer than a frame, and with eleven loops that change memory. A
 reduced search has to agree with a whole one in every layer, in a game where memory changes whatever the input is.
 Every run found there is played on `ratnes`. The kernels for the card have no test there, because the hosted
 machines have none.
