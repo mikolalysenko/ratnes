@@ -1,0 +1,844 @@
+-- What one window from a node of a table leads to (src/walk.rt). `act`, `pass`, `drift`, `land` and
+-- `interrupt` each promise something of a place or of a time. Here that is put together to what
+-- `Stepped`, `Ticked` and `Entering` of specs/Walk.antt say of a node. Nothing depends on how the
+-- code is written.
+--
+-- A window is one operation of the CPU with at most one tick, before it or behind it. So each proof
+-- goes through the kinds of operation and the places of the tick.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/NMI
+-- https://www.nesdev.org/wiki/CPU_interrupts
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, trace_nmi
+from Rattle.cpu.specs.Instructions use
+    Instr, Mem, Regs, decode_official, is_store, push_s, stack_addr
+from Rattle.cpu.specs.Ops use flag_i
+from Rattle.lift.crate.proofs.AbsProofs use byte_in_abs_unknown, tb_or_sound
+from Rattle.lift.crate.proofs.ActMem use reach-small
+from Rattle.lift.crate.proofs.Aim use some-same
+from Rattle.lift.crate.proofs.Hour use still-sound, under-top, waning-idle
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1GrantShape use shape
+from Rattle.lift.crate.proofs.Spot use known-bit, sees
+from Rattle.lift.specs.Act use Acted, Follows, Glance, fed, looked
+from Rattle.lift.specs.Bank use Mmc1Ram, mmc1_ram, port, view
+from Rattle.lift.specs.Cert use tb_in, tb_or_spec
+from Rattle.lift.specs.Code use SafeIn, Stored, safe_code
+from Rattle.lift.specs.Hour use
+    Allowed, Beat, Drifted, Entered, Landed, Passed, Sound, Timed, dearest, entering, lent, lesser,
+    longest, onward, top
+from Rattle.lift.specs.Machine use
+    LState, MemAgrees, Pads, cpu_trace_instr, finish_instr_state, is_oam_dma, is_ppu_status,
+    nmi_state, tick_state
+from Rattle.lift.specs.R1 use
+    Boot, Idle, Invalid, Kind, Normal, Plan, TakeIrq, TakeNmi, updated
+from Rattle.lift.specs.Spot use In, Sees
+from Rattle.lift.specs.Trail use reach
+from Rattle.lift.specs.Vector use Interrupted
+from Rattle.lift.specs.Walk use
+    Able, All, At, Entering, Fine, Good, Held, Inside, Masked, Missed, Open, Stepped, Struck,
+    Ticked, glance, halted, hit, met, row, turned
+from Rattle.lift.types use
+    abs-AbsByte as Byte, act-Act as Act, hour-Hour as Hour, spot-Spot as Spot,
+    walk-Claim as Claim, walk-Node as Node
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, false, leb, length, true, ⊤, ◌≡◌, ◌⊎◌, ◌||◌
+from std.Bool use and-true, false≢true, or-false, true≢false
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Fewer windows
+-- ============================================================================
+
+-- What is fine for one window more is fine.
+pub fewer : (img : List ℕ) (q : Claim) (n t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) →
+    Fine img q (suc n) t b s r → Fine img q n t b s r
+fewer img q zero t b s r fine = tt
+fewer img q (suc n) t b s r fine = λ early.
+    let now = fine early in
+    (now.0, now.1, now.2, λ p asks able.
+        let next = now.3 p asks able in
+        (next.0, fewer img q n (t + cond (hit p) 1 0) (onward b (hit p) p.kind (row s p))
+            (updated (view mmc1_ram img r) s p) (turned img r s.regs p p.kind) next.1))
+
+-- The same for a node.
+pub fewer-good : (img : List ℕ) (q : Claim) (n : ℕ) (c : Node) →
+    Good img q (suc n) c → Good img q n c
+fewer-good img q n c good t b s r here = fewer img q n t b s r (good t b s r here)
+
+-- The same for an entry of a table.
+pub fewer-held : (img : List ℕ) (q : Claim) (nodes : List Node) (i n : ℕ) →
+    Held img q nodes i (suc n) → Held img q nodes i n
+fewer-held img q nodes i n held x entry = fewer-good img q n x (held x entry)
+
+-- The same for a whole table.
+pub fewer-all : (img : List ℕ) (q : Claim) (nodes : List Node) (n : ℕ) →
+    All img q nodes (suc n) → All img q nodes n
+fewer-all img q nodes n all i = fewer-held img q nodes i n (all i)
+
+-- ============================================================================
+-- A window, taken apart
+-- ============================================================================
+
+-- A window from its fields. A proof that goes through the kinds and the ticks has them one by one.
+abbrev pub planned : Kind → Bool → Bool → Pads → Mem → ℕ → ℕ → Plan
+planned kind early late pads m d0 d1 = record {
+    kind = kind; early = early; late = late; pads = pads; mem = m; shift0 = d0; shift1 = d1
+}
+
+-- What has to be shown of a window: the claim is missed where a run stops inside it, and all is
+-- well for `n` windows behind it.
+abbrev pub Behind : List ℕ → Claim → ℕ → ℕ → Beat → LState → Mmc1Ram → Plan → Type 0
+Behind img q n t b s r p =
+    (met q (halted (view mmc1_ram img r) s p p.kind).ram ≡ false)
+    × Fine img q n (t + cond (hit p) 1 0) (onward b (hit p) p.kind (row s p))
+        (updated (view mmc1_ram img r) s p) (turned img r s.regs p p.kind)
+
+-- The same of a window with a tick, as `Ticked` has it.
+abbrev pub Ahead : List ℕ → Claim → ℕ → ℕ → Beat → LState → Mmc1Ram → Plan → Type 0
+Ahead img q n t b s r p =
+    (met q (halted (view mmc1_ram img r) s p p.kind).ram ≡ false)
+    × Fine img q n (t + 1) (onward b true p.kind (row s p)) (updated (view mmc1_ram img r) s p)
+        (turned img r s.regs p p.kind)
+
+-- ============================================================================
+-- What an instruction finds and does
+-- ============================================================================
+
+-- Nothing is said of what a load finds in the status register.
+look-any : (eye : Byte) (r : Regs) (m : Mem) (k : Instr) → eye.val ≡ 0 → eye.mask ≡ 0 →
+    ((a : ℕ) → a < 65536 → m a < 256) → Glance eye r m k
+look-any eye r m k value mask small load status =
+    let a = reach r m k.mode in
+    let low = small a (reach-small r m k.mode) in
+    (low, ap (λ x. bit_and (m a) x) mask ∙ (byte_in_abs_unknown (m a) low).1 ∙ sym value)
+
+-- What `glance` says of it is so if no tick comes with the load: once the register has been read,
+-- the flag of the vertical blank is down until the next tick.
+-- https://www.nesdev.org/wiki/PPU_registers
+look-dark : (h : Hour) (r : Regs) (m : Mem) (k : Instr) →
+    ((a : ℕ) → a < 65536 → m a < 256) →
+    (h.seen ≡ true → is_store k.op ≡ false → is_ppu_status (reach r m k.mode) ≡ true →
+        bit_and (m (reach r m k.mode)) 128 ≡ 0) →
+    Glance (glance h) r m k
+look-dark h r m k small dark load status =
+    let a = reach r m k.mode in
+    let low = small a (reach-small r m k.mode) in
+    elim (cases-bit h.seen) [
+        inl on ↦ rw on (low, dark on load status)
+      | inr off ↦ rw off (byte_in_abs_unknown (m a) low) ]
+
+-- The decoder gives one answer. So what `Acted` says is said of the instruction of the window.
+followed : (img : List ℕ) (p e : Spot) (eye : Byte) (w : Act) (s : LState) (r : Mmc1Ram)
+    (pads : Pads) (m : Mem) (i : Instr) (d0 d1 : ℕ) →
+    Acted img p eye e w → In p s r → Sees p img m → decode_official (m s.regs.pc) ≡ some i →
+    Glance eye s.regs m i → Follows img e w s r pads m i d0 d1
+followed img p e eye w s r pads m i d0 d1 acted place all code look =
+    let one = acted s r m place all in
+    let same : one.0 ≡ i = some-same (sym one.1 ∙ code) in
+    let told : Glance eye s.regs m i → Follows img e w s r pads m i d0 d1 =
+        subst (λ j. Glance eye s.regs m j → Follows img e w s r pads m j d0 d1) same
+            (one.3 pads d0 d1) in
+    told look
+
+-- The same where nothing is said of what it finds in the status register.
+ran : (img : List ℕ) (p e : Spot) (eye : Byte) (w : Act) (s : LState) (r : Mmc1Ram)
+    (pads : Pads) (m : Mem) (i : Instr) (d0 d1 : ℕ) →
+    (eye.val ≡ 0) × (eye.mask ≡ 0) → Acted img p eye e w → In p s r →
+    MemAgrees (view mmc1_ram img r) s pads m → Stored (view mmc1_ram img r) m →
+    decode_official (m s.regs.pc) ≡ some i → Follows img e w s r pads m i d0 d1
+ran img p e eye w s r pads m i d0 d1 blank acted place agree stored code =
+    followed img p e eye w s r pads m i d0 d1 acted place
+        (sees p img s r pads m place agree stored) code
+        (look-any eye s.regs m i blank.0 blank.1 (λ a small. (agree a small).0))
+
+-- The instruction that comes next is one of the safe ones.
+steady : (img : List ℕ) (p e : Spot) (eye : Byte) (w : Act) (s : LState) (r : Mmc1Ram) →
+    Acted img p eye e w → In p s r → SafeIn safe_code (view mmc1_ram img r) s
+steady img p e eye w s r acted place pads m valid agree stored =
+    let one = acted s r m place (sees p img s r pads m place agree stored) in
+    (one.0, one.1, one.2)
+
+-- A tick leaves alone all that an instruction reads.
+agree-on : (prg : List ℕ) (s : LState) (pads : Pads) (m : Mem) →
+    MemAgrees prg s pads m → MemAgrees prg (tick_state s) pads m
+agree-on prg s pads m agree = agree
+
+-- With the I flag up no IRQ comes. A tick leaves the flags of the CPU alone.
+-- https://www.nesdev.org/wiki/Status_flags
+no-request : (s : LState) (early : Bool) → flag_i s.regs.p ≡ true →
+    flag_i (cond early (tick_state s) s).regs.p ≡ false → ⊥
+no-request s true up low = true≢false (sym up ∙ low)
+no-request s false up low = true≢false (sym up ∙ low)
+
+-- ============================================================================
+-- A tick, and what a place says of it
+-- ============================================================================
+
+-- A line that is known to be down is down.
+line-down : (t : ℕ) (b : Bool) → t ≡ 0 → tb_in t b → b ≡ false
+line-down t false low fits = refl
+line-down t true low fits = absurd (grind_qf only (low, fits))
+
+-- A line of which nothing is known may stand either way.
+any-line : (b : Bool) → tb_in 2 b
+any-line b = refl
+
+-- Where no NMI is on and none is due, and the flag of the vertical blank may stand either way, a
+-- tick changes nothing that the place speaks of.
+unmoved : (p : Spot) (s : LState) (r : Mmc1Ram) → p.on ≡ false → p.up ≡ 2 → p.due ≡ 0 →
+    In p s r → In p (tick_state s) r
+unmoved p s r off either calm place =
+    let lines = place.3 in
+    let none_due : s.nmi_pending ≡ false = line-down p.due s.nmi_pending calm lines.2 in
+    let still : (s.nmi_pending || s.nmi_enabled) ≡ false =
+        ap (λ b. b || s.nmi_enabled) none_due ∙ lines.0 ∙ off in
+    let flag : tb_in p.up true = subst (λ u. tb_in u true) (sym either) (any-line true) in
+    let low : tb_in p.due false = subst (λ b. tb_in p.due b) none_due lines.2 in
+    let due : tb_in p.due (s.nmi_pending || s.nmi_enabled) =
+        subst (λ b. tb_in p.due b) (sym still) low in
+    (place.0, place.1, place.2, (lines.0, flag, due, lines.3, lines.4, lines.5))
+
+-- A place still holds a state if it says less of the flag of the vertical blank.
+flag-free : (e : Spot) (s : LState) (r : Mmc1Ram) → In e s r → In (record e { up = 2 }) s r
+flag-free e s r place =
+    let lines = place.3 in
+    (place.0, place.1, place.2,
+     (lines.0, any-line s.vblank, lines.2, lines.3, lines.4, lines.5))
+
+-- No NMI comes where none is due.
+no-nmi : (p : Spot) (s : LState) (r : Mmc1Ram) → p.due ≡ 0 → In p s r → s.nmi_pending ≡ true → ⊥
+no-nmi p s r calm place up =
+    true≢false (sym up ∙ line-down p.due s.nmi_pending calm place.3.2)
+
+-- The place behind a tick: the flag of the vertical blank is up, and an NMI is due if one was or if
+-- it is on. This is what `strike` of src/walk.rt does to a place.
+pub strikes : (p : Spot) → Struck p (record p { up = 1; due = tb_or_spec p.due (cond p.on 1 0) })
+strikes p s r place =
+    let lines = place.3 in
+    let on = known-bit (cond p.on 1 0) s.nmi_enabled p.on lines.0 refl in
+    let due = tb_or_sound p.due (cond p.on 1 0) s.nmi_pending s.nmi_enabled lines.2 on in
+    (place.0, place.1, place.2, (lines.0, refl, due, lines.3, lines.4, lines.5))
+
+-- ============================================================================
+-- Time
+-- ============================================================================
+
+-- A window without a tick leaves the number of ticks.
+no-more : (t : ℕ) → t + 0 ≡ t
+no-more t = omega
+
+-- So a node says the same of the time.
+same-count : (h : Hour) (t : ℕ) (b : Beat) → Timed h t b → Timed h (t + 0) b
+same-count h t b time = subst (λ u. Timed h u b) (sym (no-more t)) time
+
+-- The lesser of two numbers is at most the first.
+lesser-left : (a b : ℕ) → lesser a b ≤ a
+lesser-left a b = elim (cases-bit (leb a b)) [
+    inl on ↦ rw on omega | inr off ↦ rw off (grind only off) ]
+
+-- What a sprite DMA costs depends only on whether there is one.
+same-cost : (f g : Bool) (n : ℕ) → f ≡ g → cond f n 0 ≡ cond g n 0
+same-cost f g n path = ap (λ x. cond x n 0) path
+
+-- Without an access no cycle goes by.
+free : dearest [] ≡ 0
+free = refl
+
+-- While a sprite DMA runs the CPU waits, and nothing changes that a node says of the time.
+-- https://www.nesdev.org/wiki/DMA
+waits : (h : Hour) (t : ℕ) (b : Beat) → Timed h t b → Timed h t (onward b false Idle [])
+waits h t b ((k, count), mark) =
+    let left = lesser-left (b.hi + dearest []) (longest (lent b Idle [])) in
+    ((k, (count.0, count.1, omega only (count.2), λ bound.
+          let old = count.3 bound in
+          omega only (left, old, free))),
+     (λ on. mark.0 (sym (and-true b.loan) ∙ on),
+      subst (λ n. n ≤ h.soon) (sym (waning-idle b.soon)) mark.1,
+      λ dark. or-false b.seen ∙ mark.2 dark))
+
+-- If a tick comes meanwhile, a late node has one more to count.
+waits-late : (h : Hour) (t : ℕ) (b : Beat) → h.late ≡ true → 2 ≤ h.soon → h.seen ≡ false →
+    29780 < b.hi + dearest [] → Timed h t b → Timed h (t + 1) (onward b true Idle [])
+waits-late h t b behind soon bright gone ((k, count), mark) =
+    let left = lesser-left (b.hi + dearest [] - 29780) (longest (lent b Idle [])) in
+    ((k + 1, (λ all. absurd (true≢false (sym behind ∙ all)), omega only (count.1),
+          omega only (count.2), λ bound.
+          let old = count.3 bound in
+          omega only (left, gone, old, free))),
+     (λ on. mark.0 (sym (and-true b.loan) ∙ on), soon,
+      λ dark. absurd (true≢false (sym dark ∙ bright))))
+
+-- No operation takes more than 522 cycles, with the sprite DMA that it starts.
+-- https://www.nesdev.org/6502_cpu.txt
+-- https://www.nesdev.org/wiki/DMA
+dear : (xs : List BusOp) → length xs ≤ 8 → dearest xs ≤ 522
+dear xs few = elim (cases-bit (fed xs)) [
+    inl on ↦ rw on (omega only few) | inr off ↦ rw off (omega only few) ]
+
+-- So no tick comes in it if the frame has more cycles left than that.
+no-room : (h : Hour) (t : ℕ) (b : Beat) (tick : Bool) (kind : Kind) (xs : List BusOp) →
+    h.late ≡ false → top h + 522 ≤ 29780 → length xs ≤ 8 → Sound b → Timed h t b →
+    Allowed b tick kind xs → tick ≡ true → ⊥
+no-room h t b tick kind xs whole room few sound time fits on =
+    let gone : 29780 < b.hi + dearest xs = fits.0 on in
+    let under : b.hi ≤ top h = under-top h t b whole sound time in
+    let cost : dearest xs ≤ 522 = dear xs few in
+    omega only (gone, under, cost, room)
+
+-- Nor does one come while the CPU waits, if a node that lets it wait says that the frame has not
+-- ended yet.
+no-end : (h : Hour) (t : ℕ) (b : Beat) (tick : Bool) → h.late ≡ false →
+    (h.loan ≡ true → top h ≤ 29780) → Sound b → Timed h t b → Allowed b tick Idle [] →
+    tick ≡ true → ⊥
+no-end h t b tick whole room sound time fits on =
+    let gone : 29780 < b.hi + dearest [] = fits.0 on in
+    let under : b.hi ≤ top h = under-top h t b whole sound time in
+    let short : top h ≤ 29780 = room (time.1.0 (fits.3 refl)) in
+    omega only (gone, under, short, free)
+
+-- ============================================================================
+-- The CPU waits
+-- ============================================================================
+
+-- Without a tick nothing changes, so the state stays in the node.
+waiting : (img : List ℕ) (q : Claim) (c : Node) → Missed q c.spot → (n : ℕ) → Good img q n c →
+    (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (pads : Pads) (m : Mem) (d0 d1 : ℕ) → Able b s (planned Idle false false pads m d0 d1) →
+    Behind img q n t b s r (planned Idle false false pads m d0 d1)
+waiting img q c clear n again t b s r here pads m d0 d1 able =
+    let beat = onward b false Idle [] in
+    let time = same-count c.hour t beat (waits c.hour t b here.1) in
+    (clear s r here.0,
+     again (t + 0) beat s r (here.0, time, still-sound b false Idle [] here.2 able.0))
+
+-- ============================================================================
+-- A node where every tick is counted
+-- ============================================================================
+
+-- What is known of such a node `c`, and of the node `z` behind one instruction.
+pub record Told (img : List ℕ) (q : Claim) (nodes : List Node) (c z : Node) (w : Act) : Type 0 where
+    pub whole : c.hour.late ≡ false
+    -- A node that lets the CPU wait for a sprite DMA says that the frame has not ended yet.
+    pub short : c.hour.loan ≡ true → top c.hour ≤ 29780
+    pub masks : Masked c.spot
+    pub clear : Missed q c.spot
+    pub clear-behind : Missed q z.spot
+    pub acted : Acted img c.spot (glance c.hour) z.spot w
+    pub passed : Passed c.hour w z.hour
+    pub enters : Entering img q nodes c
+    -- What a tick leads to, or that there is no room for one: an instruction has at most 8 cycles,
+    -- and a sprite DMA at most 514.
+    pub ticks : Ticked img q nodes c ⊎ (top c.hour + 522 ≤ 29780)
+
+-- An instruction without a tick leads to the node behind it.
+plain : (img : List ℕ) (q : Claim) (nodes : List Node) (c z : Node) (w : Act) →
+    Told img q nodes c z w → (n : ℕ) → Good img q n z →
+    (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (i : Instr) (pads : Pads) (m : Mem) (d0 d1 : ℕ) →
+    Open (view mmc1_ram img r) s (planned (Normal i) false false pads m d0 d1) →
+    Able b s (planned (Normal i) false false pads m d0 d1) →
+    Behind img q n t b s r (planned (Normal i) false false pads m d0 d1)
+plain img q nodes c z w told n good t b s r here i pads m d0 d1 asks able =
+    let xs = cpu_trace_instr s.regs m i in
+    let mem = asks.1 tt in
+    let look = look-dark c.hour s.regs m i (λ a small. (mem.1 a small).0)
+        (λ on load status. able.5 (here.1.1.2 on) refl i refl load status) in
+    let done = followed img c.spot z.spot (glance c.hour) w s r pads m i d0 d1 told.acted here.0
+        (sees c.spot img s r pads m here.0 mem.1 mem.2) (asks.0 i refl) look in
+    let end = finish_instr_state s pads m i d0 d1 in
+    let cart = mmc1_ram.rest (port mmc1_ram img r xs) in
+    let beat = onward b false (Normal i) xs in
+    let time = same-count z.hour t beat
+        (told.passed t b i xs told.whole done.1 here.2 here.1 able.0) in
+    (told.clear-behind end cart done.0,
+     good (t + 0) beat end cart
+        (done.0, time, still-sound b false (Normal i) xs here.2 able.0))
+
+-- With a tick it goes where `Ticked` says, or there is no room for one.
+ticking : (img : List ℕ) (q : Claim) (nodes : List Node) (c z : Node) (w : Act) →
+    Told img q nodes c z w → (n : ℕ) → All img q nodes n →
+    (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (i : Instr) (p : Plan) → Open (view mmc1_ram img r) s p → Able b s p →
+    hit p ≡ true → p.kind ≡ Normal i → Ahead img q n t b s r p
+ticking img q nodes c z w told n all t b s r here i p asks able tick same =
+    elim told.ticks [
+        inl lands ↦ lands n all t b s r here p asks able tick i same
+      | inr room ↦ absurd (no-room c.hour t b (hit p) p.kind (row s p) told.whole room
+          (shape s.regs p p.kind).1 here.2 here.1 able.0 tick) ]
+
+-- The entry to an NMI goes where `Entering` says.
+entry : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) → Missed q c.spot →
+    Entering img q nodes c → (n : ℕ) → All img q nodes n →
+    (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (pads : Pads) (m : Mem) (d0 d1 : ℕ) →
+    Open (view mmc1_ram img r) s (planned TakeNmi false false pads m d0 d1) →
+    Able b s (planned TakeNmi false false pads m d0 d1) →
+    Behind img q n t b s r (planned TakeNmi false false pads m d0 d1)
+entry img q nodes c clear enters n all t b s r here pads m d0 d1 asks able =
+    let p = planned TakeNmi false false pads m d0 d1 in
+    let far = enters n all t b s r here p asks able refl in
+    (clear s r here.0,
+     subst (λ u. Fine img q n u (onward b false TakeNmi (row s p))
+        (updated (view mmc1_ram img r) s p) r) (sym (no-more t)) far)
+
+-- Every window from a state of the node.
+window : (img : List ℕ) (q : Claim) (nodes : List Node) (c z : Node) (w : Act) →
+    Told img q nodes c z w → (n : ℕ) → All img q nodes n → Good img q n z → Good img q n c →
+    (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (kind : Kind) (early late : Bool) (pads : Pads) (m : Mem) (d0 d1 : ℕ) →
+    Open (view mmc1_ram img r) s (planned kind early late pads m d0 d1) →
+    Able b s (planned kind early late pads m d0 d1) →
+    Behind img q n t b s r (planned kind early late pads m d0 d1)
+window img q nodes c z w told n all good again t b s r here (Normal i) false false pads m d0 d1
+    asks able = plain img q nodes c z w told n good t b s r here i pads m d0 d1 asks able
+window img q nodes c z w told n all good again t b s r here (Normal i) false true pads m d0 d1
+    asks able = ticking img q nodes c z w told n all t b s r here i
+        (planned (Normal i) false true pads m d0 d1) asks able refl refl
+window img q nodes c z w told n all good again t b s r here (Normal i) true late pads m d0 d1
+    asks able = ticking img q nodes c z w told n all t b s r here i
+        (planned (Normal i) true late pads m d0 d1) asks able refl refl
+window img q nodes c z w told n all good again t b s r here Idle false false pads m d0 d1
+    asks able = waiting img q c told.clear n again t b s r here pads m d0 d1 able
+window img q nodes c z w told n all good again t b s r here Idle false true pads m d0 d1
+    asks able = absurd (no-end c.hour t b true told.whole told.short here.2 here.1 able.0 refl)
+window img q nodes c z w told n all good again t b s r here Idle true late pads m d0 d1
+    asks able = absurd (no-end c.hour t b true told.whole told.short here.2 here.1 able.0 refl)
+window img q nodes c z w told n all good again t b s r here TakeNmi false false pads m d0 d1
+    asks able = entry img q nodes c told.clear told.enters n all t b s r here pads m d0 d1 asks able
+window img q nodes c z w told n all good again t b s r here TakeNmi false true pads m d0 d1
+    asks able = absurd (true≢false (able.0.2 refl).0)
+window img q nodes c z w told n all good again t b s r here TakeNmi true late pads m d0 d1
+    asks able = absurd (true≢false (able.0.2 refl).0)
+window img q nodes c z w told n all good again t b s r here TakeIrq early late pads m d0 d1
+    asks able = absurd (no-request s early (told.masks s r here.0) asks.2)
+window img q nodes c z w told n all good again t b s r here Boot early late pads m d0 d1
+    asks able = absurd (able.1 refl)
+window img q nodes c z w told n all good again t b s r here Invalid early late pads m d0 d1
+    asks able = absurd asks.2
+
+-- One window more than the node itself has. It has its own `n` windows here, as the CPU can wait in
+-- it.
+once : (img : List ℕ) (q : Claim) (nodes : List Node) (c z : Node) (w : Act) →
+    Told img q nodes c z w → (n : ℕ) → All img q nodes n → Good img q n z → Good img q n c →
+    Good img q (suc n) c
+once img q nodes c z w told n all good again t b s r here = λ early.
+    (steady img c.spot z.spot (glance c.hour) w s r told.acted here.0, here.0.3.4,
+     told.clear s r here.0, λ p asks able.
+        window img q nodes c z w told n all good again t b s r here p.kind p.early p.late p.pads
+            p.mem p.shift0 p.shift1 asks able)
+
+-- One instruction in a node where every tick is counted. This is what `step` of src/walk.rt does.
+pub counted : (img : List ℕ) (q : Claim) (nodes : List Node) (c z : Node) (w : Act) →
+    Told img q nodes c z w → Stepped img q nodes c z
+counted img q nodes c z w told zero all good =
+    once img q nodes c z w told zero all good (λ t b s r here. tt)
+counted img q nodes c z w told (suc n) all good =
+    once img q nodes c z w told (suc n) all good
+        (counted img q nodes c z w told n (fewer-all img q nodes n all)
+            (fewer-good img q n z good))
+
+-- ============================================================================
+-- A late node
+-- ============================================================================
+
+-- The node behind an instruction. The flag of the vertical blank may stand either way in it.
+abbrev pub loosened : Spot → Hour → Node
+loosened e g = record { spot = record e { up = 2 }; hour = g }
+
+-- What is known of a late node `c`, of the place `e` behind one instruction and of the time `g`
+-- there. No NMI is on and none is due, so a tick is only one more to count.
+pub record Adrift (img : List ℕ) (q : Claim) (c : Node) (e : Spot) (g : Hour) (w : Act)
+        : Type 0 where
+    pub behind : c.hour.late ≡ true
+    -- The last tick may be one that is not counted. So the node may not say that an NMI is further
+    -- away than after a tick, nor that the status register was read since then.
+    pub soon-two : 2 ≤ c.hour.soon
+    pub bright : c.hour.seen ≡ false
+    pub off : c.spot.on ≡ false
+    pub either : c.spot.up ≡ 2
+    pub calm : c.spot.due ≡ 0
+    pub masks : Masked c.spot
+    pub clear : Missed q c.spot
+    pub clear-behind : Missed q (record e { up = 2 })
+    -- Nothing is said of what a load finds in the status register.
+    pub eye : Byte
+    pub blank : (eye.val ≡ 0) × (eye.mask ≡ 0)
+    pub acted : Acted img c.spot eye e w
+    pub off-behind : e.on ≡ false
+    pub calm-behind : e.due ≡ 0
+    pub drifted : Drifted c.hour w g
+
+-- An instruction without a tick.
+drift-plain : (img : List ℕ) (q : Claim) (c : Node) (e : Spot) (g : Hour) (w : Act) →
+    Adrift img q c e g w → (n : ℕ) → Good img q n (loosened e g) →
+    (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (i : Instr) (pads : Pads) (m : Mem) (d0 d1 : ℕ) →
+    Open (view mmc1_ram img r) s (planned (Normal i) false false pads m d0 d1) →
+    Able b s (planned (Normal i) false false pads m d0 d1) →
+    Behind img q n t b s r (planned (Normal i) false false pads m d0 d1)
+drift-plain img q c e g w told n good t b s r here i pads m d0 d1 asks able =
+    let xs = cpu_trace_instr s.regs m i in
+    let mem = asks.1 tt in
+    let done = ran img c.spot e told.eye w s r pads m i d0 d1 told.blank told.acted here.0 mem.1
+        mem.2 (asks.0 i refl) in
+    let end = finish_instr_state s pads m i d0 d1 in
+    let cart = mmc1_ram.rest (port mmc1_ram img r xs) in
+    let place = flag-free e end cart done.0 in
+    let time = told.drifted t b i xs false done.1 here.2 here.1 able.0 in
+    (told.clear-behind end cart place,
+     good (t + 0) (onward b false (Normal i) xs) end cart
+        (place, time, still-sound b false (Normal i) xs here.2 able.0))
+
+-- An instruction with a tick before it. The tick leaves the state in the node.
+drift-before : (img : List ℕ) (q : Claim) (c : Node) (e : Spot) (g : Hour) (w : Act) →
+    Adrift img q c e g w → (n : ℕ) → Good img q n (loosened e g) →
+    (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (i : Instr) (pads : Pads) (m : Mem) (d0 d1 : ℕ) →
+    Open (view mmc1_ram img r) s (planned (Normal i) true false pads m d0 d1) →
+    Able b s (planned (Normal i) true false pads m d0 d1) →
+    Behind img q n t b s r (planned (Normal i) true false pads m d0 d1)
+drift-before img q c e g w told n good t b s r here i pads m d0 d1 asks able =
+    let xs = cpu_trace_instr s.regs m i in
+    let mem = asks.1 tt in
+    let first = ran img c.spot e told.eye w s r pads m i d0 d1 told.blank told.acted here.0 mem.1
+        mem.2 (asks.0 i refl) in
+    let up = unmoved c.spot s r told.off told.either told.calm here.0 in
+    let done = ran img c.spot e told.eye w (tick_state s) r pads m i d0 d1 told.blank told.acted up
+        (agree-on (view mmc1_ram img r) s pads m mem.1) mem.2 (asks.0 i refl) in
+    let stop = finish_instr_state s pads m i d0 d1 in
+    let end = finish_instr_state (tick_state s) pads m i d0 d1 in
+    let cart = mmc1_ram.rest (port mmc1_ram img r xs) in
+    let time = told.drifted t b i xs true done.1 here.2 here.1 able.0 in
+    (told.clear-behind stop cart (flag-free e stop cart first.0),
+     good (t + 1) (onward b true (Normal i) xs) end cart
+        (flag-free e end cart done.0, time, still-sound b true (Normal i) xs here.2 able.0))
+
+-- An instruction with a tick behind it. The tick leaves the state in the place behind it.
+drift-behind : (img : List ℕ) (q : Claim) (c : Node) (e : Spot) (g : Hour) (w : Act) →
+    Adrift img q c e g w → (n : ℕ) → Good img q n (loosened e g) →
+    (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (i : Instr) (pads : Pads) (m : Mem) (d0 d1 : ℕ) →
+    Open (view mmc1_ram img r) s (planned (Normal i) false true pads m d0 d1) →
+    Able b s (planned (Normal i) false true pads m d0 d1) →
+    Behind img q n t b s r (planned (Normal i) false true pads m d0 d1)
+drift-behind img q c e g w told n good t b s r here i pads m d0 d1 asks able =
+    let xs = cpu_trace_instr s.regs m i in
+    let mem = asks.1 tt in
+    let done = ran img c.spot e told.eye w s r pads m i d0 d1 told.blank told.acted here.0 mem.1
+        mem.2 (asks.0 i refl) in
+    let end = finish_instr_state s pads m i d0 d1 in
+    let cart = mmc1_ram.rest (port mmc1_ram img r xs) in
+    let place = flag-free e end cart done.0 in
+    let up = unmoved (record e { up = 2 }) end cart told.off-behind refl told.calm-behind place in
+    let time = told.drifted t b i xs true done.1 here.2 here.1 able.0 in
+    (told.clear-behind end cart place,
+     good (t + 1) (onward b true (Normal i) xs) (tick_state end) cart
+        (up, time, still-sound b true (Normal i) xs here.2 able.0))
+
+-- A tick while the CPU waits.
+drift-waiting : (img : List ℕ) (q : Claim) (c : Node) (e : Spot) (g : Hour) (w : Act) →
+    Adrift img q c e g w → (n : ℕ) → Good img q n c →
+    (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (pads : Pads) (m : Mem) (d0 d1 : ℕ) → Able b s (planned Idle true false pads m d0 d1) →
+    Behind img q n t b s r (planned Idle true false pads m d0 d1)
+drift-waiting img q c e g w told n again t b s r here pads m d0 d1 able =
+    let up = unmoved c.spot s r told.off told.either told.calm here.0 in
+    let time = waits-late c.hour t b told.behind told.soon-two told.bright (able.0.0 refl) here.1 in
+    (told.clear s r here.0,
+     again (t + 1) (onward b true Idle []) (tick_state s) r
+        (up, time, still-sound b true Idle [] here.2 able.0))
+
+-- Every window from a state of the node.
+drift-window : (img : List ℕ) (q : Claim) (c : Node) (e : Spot) (g : Hour) (w : Act) →
+    Adrift img q c e g w → (n : ℕ) → Good img q n (loosened e g) → Good img q n c →
+    (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (kind : Kind) (early late : Bool) (pads : Pads) (m : Mem) (d0 d1 : ℕ) →
+    Open (view mmc1_ram img r) s (planned kind early late pads m d0 d1) →
+    Able b s (planned kind early late pads m d0 d1) →
+    Behind img q n t b s r (planned kind early late pads m d0 d1)
+drift-window img q c e g w told n good again t b s r here (Normal i) false false pads m d0 d1
+    asks able = drift-plain img q c e g w told n good t b s r here i pads m d0 d1 asks able
+drift-window img q c e g w told n good again t b s r here (Normal i) false true pads m d0 d1
+    asks able = drift-behind img q c e g w told n good t b s r here i pads m d0 d1 asks able
+drift-window img q c e g w told n good again t b s r here (Normal i) true false pads m d0 d1
+    asks able = drift-before img q c e g w told n good t b s r here i pads m d0 d1 asks able
+drift-window img q c e g w told n good again t b s r here (Normal i) true true pads m d0 d1
+    asks able = absurd (true≢false (able.2 refl))
+drift-window img q c e g w told n good again t b s r here Idle false false pads m d0 d1
+    asks able = waiting img q c told.clear n again t b s r here pads m d0 d1 able
+drift-window img q c e g w told n good again t b s r here Idle false true pads m d0 d1
+    asks able = absurd (false≢true (able.3 refl))
+drift-window img q c e g w told n good again t b s r here Idle true false pads m d0 d1
+    asks able = drift-waiting img q c e g w told n again t b s r here pads m d0 d1 able
+drift-window img q c e g w told n good again t b s r here Idle true true pads m d0 d1
+    asks able = absurd (false≢true (able.3 refl))
+drift-window img q c e g w told n good again t b s r here TakeNmi false false pads m d0 d1
+    asks able = absurd (no-nmi c.spot s r told.calm here.0 asks.2.0)
+drift-window img q c e g w told n good again t b s r here TakeNmi false true pads m d0 d1
+    asks able = absurd (true≢false (able.0.2 refl).0)
+drift-window img q c e g w told n good again t b s r here TakeNmi true late pads m d0 d1
+    asks able = absurd (true≢false (able.0.2 refl).0)
+drift-window img q c e g w told n good again t b s r here TakeIrq early late pads m d0 d1
+    asks able = absurd (no-request s early (told.masks s r here.0) asks.2)
+drift-window img q c e g w told n good again t b s r here Boot early late pads m d0 d1
+    asks able = absurd (able.1 refl)
+drift-window img q c e g w told n good again t b s r here Invalid early late pads m d0 d1
+    asks able = absurd asks.2
+
+-- One window more than the node itself has.
+drift-once : (img : List ℕ) (q : Claim) (c : Node) (e : Spot) (g : Hour) (w : Act) →
+    Adrift img q c e g w → (n : ℕ) → Good img q n (loosened e g) → Good img q n c →
+    Good img q (suc n) c
+drift-once img q c e g w told n good again t b s r here = λ early.
+    (steady img c.spot e told.eye w s r told.acted here.0, here.0.3.4,
+     told.clear s r here.0, λ p asks able.
+        drift-window img q c e g w told n good again t b s r here p.kind p.early p.late p.pads
+            p.mem p.shift0 p.shift1 asks able)
+
+-- One instruction in a late node. This is what `glide` of src/walk.rt does.
+pub gliding : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) (e : Spot) (g : Hour)
+    (w : Act) → Adrift img q c e g w → Stepped img q nodes c (loosened e g)
+gliding img q nodes c e g w told zero all good =
+    drift-once img q c e g w told zero good (λ t b s r here. tt)
+gliding img q nodes c e g w told (suc n) all good =
+    drift-once img q c e g w told (suc n) good
+        (gliding img q nodes c e g w told n (fewer-all img q nodes n all)
+            (fewer-good img q n (loosened e g) good))
+
+-- ============================================================================
+-- A tick in an instruction
+-- ============================================================================
+
+-- What a tick leads to if it stands before the instruction, or behind it.
+abbrev pub Tick : List ℕ → Claim → List Node → Node → Bool → Bool → Type 0
+Tick img q nodes c early late =
+    (n : ℕ) → All img q nodes n → (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (i : Instr) (pads : Pads) (m : Mem) (d0 d1 : ℕ) →
+    Open (view mmc1_ram img r) s (planned (Normal i) early late pads m d0 d1) →
+    Able b s (planned (Normal i) early late pads m d0 d1) →
+    Ahead img q n t b s r (planned (Normal i) early late pads m d0 d1)
+
+-- Whether a kind of window is that of an instruction.
+abbrev Instruction : Kind → Type 0
+Instruction (Normal _) = ⊤
+Instruction Idle = ⊥
+Instruction Boot = ⊥
+Instruction TakeNmi = ⊥
+Instruction TakeIrq = ⊥
+Instruction Invalid = ⊥
+
+-- A window of another kind is no instruction.
+other : (kind : Kind) (k : Instr) → kind ≡ Normal k → Instruction kind
+other kind k same = subst Instruction (sym same) tt
+
+-- One of the two it is, and not both.
+sides : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) →
+    Tick img q nodes c true false → Tick img q nodes c false true →
+    (n : ℕ) → All img q nodes n → (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (kind : Kind) (early late : Bool) (pads : Pads) (m : Mem) (d0 d1 : ℕ) →
+    Open (view mmc1_ram img r) s (planned kind early late pads m d0 d1) →
+    Able b s (planned kind early late pads m d0 d1) → (early || late) ≡ true →
+    (k : Instr) → kind ≡ Normal k → Ahead img q n t b s r (planned kind early late pads m d0 d1)
+sides img q nodes c front back n all t b s r here (Normal i) true false pads m d0 d1 asks able tick
+    k same = front n all t b s r here i pads m d0 d1 asks able
+sides img q nodes c front back n all t b s r here (Normal i) false true pads m d0 d1 asks able tick
+    k same = back n all t b s r here i pads m d0 d1 asks able
+sides img q nodes c front back n all t b s r here (Normal i) true true pads m d0 d1 asks able tick
+    k same = absurd (true≢false (able.2 refl))
+sides img q nodes c front back n all t b s r here (Normal i) false false pads m d0 d1 asks able tick
+    k same = absurd (false≢true tick)
+sides img q nodes c front back n all t b s r here Idle early late pads m d0 d1 asks able tick
+    k same = absurd (other Idle k same)
+sides img q nodes c front back n all t b s r here Boot early late pads m d0 d1 asks able tick
+    k same = absurd (other Boot k same)
+sides img q nodes c front back n all t b s r here TakeNmi early late pads m d0 d1 asks able tick
+    k same = absurd (other TakeNmi k same)
+sides img q nodes c front back n all t b s r here TakeIrq early late pads m d0 d1 asks able tick
+    k same = absurd (other TakeIrq k same)
+sides img q nodes c front back n all t b s r here Invalid early late pads m d0 d1 asks able tick
+    k same = absurd (other Invalid k same)
+
+-- The same for a window as a whole, as `Ticked` has it.
+both-sides : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) →
+    Tick img q nodes c true false → Tick img q nodes c false true → Ticked img q nodes c
+both-sides img q nodes c front back n all t b s r here p asks able tick k same =
+    sides img q nodes c front back n all t b s r here p.kind p.early p.late p.pads p.mem p.shift0
+        p.shift1 asks able tick k same
+
+-- The instruction ends before the frame does, so no tick comes in it.
+short-of : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) (e : Spot) (eye : Byte)
+    (w : Act) (early late : Bool) → c.hour.late ≡ false → (eye.val ≡ 0) × (eye.mask ≡ 0) →
+    Acted img c.spot eye e w → top c.hour + (w.most + cond w.feeds 514 0) ≤ 29780 →
+    (early || late) ≡ true → Tick img q nodes c early late
+short-of img q nodes c e eye w early late whole blank acted room tick n all t b s r here i pads m
+    d0 d1 asks able =
+    let xs = cpu_trace_instr s.regs m i in
+    let mem = asks.1 tt in
+    let done = ran img c.spot e eye w s r pads m i d0 d1 blank acted here.0 mem.1 mem.2
+        (asks.0 i refl) in
+    let took = done.1 in
+    let gone : 29780 < b.hi + dearest xs = able.0.0 tick in
+    let under : b.hi ≤ top c.hour = under-top c.hour t b whole here.2 here.1 in
+    let cost = same-cost (fed xs) w.feeds 514 took.2 in
+    absurd (omega only (gone, under, took.1, cost, room))
+
+-- `lands` of src/walk.rt, where no tick can come.
+pub too-short : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) (e : Spot) (eye : Byte)
+    (w : Act) → c.hour.late ≡ false → (eye.val ≡ 0) × (eye.mask ≡ 0) →
+    Acted img c.spot eye e w → top c.hour + (w.most + cond w.feeds 514 0) ≤ 29780 →
+    Ticked img q nodes c
+too-short img q nodes c e eye w whole blank acted room =
+    both-sides img q nodes c
+        (short-of img q nodes c e eye w true false whole blank acted room refl)
+        (short-of img q nodes c e eye w false true whole blank acted room refl)
+
+-- An instruction that reads the status register has no tick before it.
+not-before : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) (e : Spot) (eye : Byte)
+    (w : Act) → (eye.val ≡ 0) × (eye.mask ≡ 0) → Acted img c.spot eye e w → w.looks ≡ true →
+    Tick img q nodes c true false
+not-before img q nodes c e eye w blank acted looks n all t b s r here i pads m d0 d1 asks able =
+    let mem = asks.1 tt in
+    let done = ran img c.spot e eye w s r pads m i d0 d1 blank acted here.0 mem.1 mem.2
+        (asks.0 i refl) in
+    let took = done.1 in
+    absurd (false≢true (sym (able.4 refl) ∙ took.3 ∙ looks))
+
+-- Any other has none behind it.
+not-behind : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) (e : Spot) (eye : Byte)
+    (w : Act) → (eye.val ≡ 0) × (eye.mask ≡ 0) → Acted img c.spot eye e w → w.looks ≡ false →
+    Tick img q nodes c false true
+not-behind img q nodes c e eye w blank acted looks n all t b s r here i pads m d0 d1 asks able =
+    let mem = asks.1 tt in
+    let done = ran img c.spot e eye w s r pads m i d0 d1 blank acted here.0 mem.1 mem.2
+        (asks.0 i refl) in
+    let took = done.1 in
+    absurd (true≢false (sym (able.3 refl) ∙ took.3 ∙ looks))
+
+-- The tick strikes the place behind the instruction.
+strikes-behind : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) (e z : Spot) (eye : Byte)
+    (w : Act) (g : Hour) (to : ℕ) → c.hour.late ≡ false → (eye.val ≡ 0) × (eye.mask ≡ 0) →
+    Acted img c.spot eye e w → Missed q e → Struck e z → Landed c.hour w g →
+    Inside img q nodes to (record { spot = z; hour = g }) → Tick img q nodes c false true
+strikes-behind img q nodes c e z eye w g to whole blank acted clear struck landed inside n all t b s
+    r here i pads m d0 d1 asks able =
+    let xs = cpu_trace_instr s.regs m i in
+    let mem = asks.1 tt in
+    let done = ran img c.spot e eye w s r pads m i d0 d1 blank acted here.0 mem.1 mem.2
+        (asks.0 i refl) in
+    let end = finish_instr_state s pads m i d0 d1 in
+    let cart = mmc1_ram.rest (port mmc1_ram img r xs) in
+    let time = landed t b i xs whole done.1 here.2 here.1 able.0 in
+    (clear end cart done.0,
+     inside n (all to) (t + 1) (onward b true (Normal i) xs) (tick_state end) cart
+        (struck end cart done.0, time, still-sound b true (Normal i) xs here.2 able.0))
+
+-- The tick strikes the place before the instruction, which then runs from there. It makes the same
+-- accesses, as a tick changes neither the registers of the CPU nor what it reads.
+strikes-before : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) (e p2 e2 : Spot)
+    (eye eye2 : Byte) (w w2 : Act) (g : Hour) (to : ℕ) → c.hour.late ≡ false →
+    (eye.val ≡ 0) × (eye.mask ≡ 0) → (eye2.val ≡ 0) × (eye2.mask ≡ 0) →
+    Acted img c.spot eye e w → Missed q e → Struck c.spot p2 → Acted img p2 eye2 e2 w2 →
+    Landed c.hour w2 g → Inside img q nodes to (record { spot = e2; hour = g }) →
+    Tick img q nodes c true false
+strikes-before img q nodes c e p2 e2 eye eye2 w w2 g to whole blank blank2 acted clear struck acted2
+    landed inside n all t b s r here i pads m d0 d1 asks able =
+    let xs = cpu_trace_instr s.regs m i in
+    let mem = asks.1 tt in
+    let first = ran img c.spot e eye w s r pads m i d0 d1 blank acted here.0 mem.1 mem.2
+        (asks.0 i refl) in
+    let done = ran img p2 e2 eye2 w2 (tick_state s) r pads m i d0 d1 blank2 acted2
+        (struck s r here.0) (agree-on (view mmc1_ram img r) s pads m mem.1) mem.2
+        (asks.0 i refl) in
+    let end = finish_instr_state (tick_state s) pads m i d0 d1 in
+    let cart = mmc1_ram.rest (port mmc1_ram img r xs) in
+    let time = landed t b i xs whole done.1 here.2 here.1 able.0 in
+    (clear (finish_instr_state s pads m i d0 d1) cart first.0,
+     inside n (all to) (t + 1) (onward b true (Normal i) xs) end cart
+        (done.0, time, still-sound b true (Normal i) xs here.2 able.0))
+
+-- `lands` of src/walk.rt for an instruction that reads the status register.
+pub tick-behind : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) (e z : Spot)
+    (eye : Byte) (w : Act) (g : Hour) (to : ℕ) → c.hour.late ≡ false →
+    (eye.val ≡ 0) × (eye.mask ≡ 0) → Acted img c.spot eye e w → Missed q e → w.looks ≡ true →
+    Struck e z → Landed c.hour w g →
+    Inside img q nodes to (record { spot = z; hour = g }) → Ticked img q nodes c
+tick-behind img q nodes c e z eye w g to whole blank acted clear looks struck landed inside =
+    both-sides img q nodes c (not-before img q nodes c e eye w blank acted looks)
+        (strikes-behind img q nodes c e z eye w g to whole blank acted clear struck landed inside)
+
+-- `lands` of src/walk.rt for any other.
+pub tick-before : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) (e p2 e2 : Spot)
+    (eye eye2 : Byte) (w w2 : Act) (g : Hour) (to : ℕ) → c.hour.late ≡ false →
+    (eye.val ≡ 0) × (eye.mask ≡ 0) → (eye2.val ≡ 0) × (eye2.mask ≡ 0) →
+    Acted img c.spot eye e w → Missed q e → w.looks ≡ false → Struck c.spot p2 →
+    Acted img p2 eye2 e2 w2 → Landed c.hour w2 g →
+    Inside img q nodes to (record { spot = e2; hour = g }) → Ticked img q nodes c
+tick-before img q nodes c e p2 e2 eye eye2 w w2 g to whole blank blank2 acted clear looks struck
+    acted2 landed inside =
+    both-sides img q nodes c
+        (strikes-before img q nodes c e p2 e2 eye eye2 w w2 g to whole blank blank2 acted clear
+            struck acted2 landed inside)
+        (not-behind img q nodes c e eye w blank acted looks)
+
+-- ============================================================================
+-- The entry to an NMI
+-- ============================================================================
+
+-- It takes seven cycles.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+seven : (r : Regs) → length (trace_nmi r) ≡ 7
+seven r = refl
+
+-- No byte of the stack is the register that starts a sprite DMA.
+stack-calm : (s : ℕ) → is_oam_dma (stack_addr s) ≡ false
+stack-calm s = grind
+
+-- So the three bytes that it leaves there start none.
+calm-entry : (r : Regs) → fed (trace_nmi r) ≡ false
+calm-entry r =
+    let second = is_oam_dma (stack_addr (push_s r.s)) in
+    let third = is_oam_dma (stack_addr (push_s (push_s r.s))) in
+    ap (λ x. x || (second || (third || false))) (stack-calm r.s)
+        ∙ ap (λ x. x || (third || false)) (stack-calm (push_s r.s))
+        ∙ ap (λ x. x || false) (stack-calm (push_s (push_s r.s)))
+
+-- Every other kind, and every tick, is ruled out.
+doors : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) (z : Spot) (g : Hour) (to : ℕ) →
+    c.hour.late ≡ false → Interrupted img c.spot z → Entered c.hour g →
+    Inside img q nodes to (record { spot = z; hour = g }) →
+    (n : ℕ) → All img q nodes n → (t : ℕ) (b : Beat) (s : LState) (r : Mmc1Ram) → At c t b s r →
+    (kind : Kind) (early late : Bool) (pads : Pads) (m : Mem) (d0 d1 : ℕ) →
+    Able b s (planned kind early late pads m d0 d1) → kind ≡ TakeNmi →
+    Fine img q n t (onward b false kind (row s (planned kind early late pads m d0 d1)))
+        (updated (view mmc1_ram img r) s (planned kind early late pads m d0 d1)) r
+doors img q nodes c z g to whole taken entered inside n all t b s r here TakeNmi false false pads m
+    d0 d1 able same =
+    let xs = trace_nmi s.regs in
+    let time = entered t b xs whole (seven s.regs) (calm-entry s.regs) here.2 here.1 able.0 in
+    inside n (all to) t (onward b false TakeNmi xs) (nmi_state (view mmc1_ram img r) s) r
+        (taken s r here.0, time, still-sound b false TakeNmi xs here.2 able.0)
+doors img q nodes c z g to whole taken entered inside n all t b s r here TakeNmi false true pads m
+    d0 d1 able same = absurd (true≢false (able.0.2 refl).0)
+doors img q nodes c z g to whole taken entered inside n all t b s r here TakeNmi true late pads m
+    d0 d1 able same = absurd (true≢false (able.0.2 refl).0)
+doors img q nodes c z g to whole taken entered inside n all t b s r here (Normal i) early late pads
+    m d0 d1 able same = absurd (false≢true (ap entering same))
+doors img q nodes c z g to whole taken entered inside n all t b s r here Idle early late pads m d0
+    d1 able same = absurd (false≢true (ap entering same))
+doors img q nodes c z g to whole taken entered inside n all t b s r here Boot early late pads m d0
+    d1 able same = absurd (false≢true (ap entering same))
+doors img q nodes c z g to whole taken entered inside n all t b s r here TakeIrq early late pads m
+    d0 d1 able same = absurd (false≢true (ap entering same))
+doors img q nodes c z g to whole taken entered inside n all t b s r here Invalid early late pads m
+    d0 d1 able same = absurd (false≢true (ap entering same))
+
+-- `enters` of src/walk.rt.
+pub entry-inside : (img : List ℕ) (q : Claim) (nodes : List Node) (c : Node) (z : Spot) (g : Hour)
+    (to : ℕ) → c.hour.late ≡ false → Interrupted img c.spot z → Entered c.hour g →
+    Inside img q nodes to (record { spot = z; hour = g }) → Entering img q nodes c
+entry-inside img q nodes c z g to whole taken entered inside n all t b s r here p asks able same =
+    doors img q nodes c z g to whole taken entered inside n all t b s r here p.kind p.early p.late
+        p.pads p.mem p.shift0 p.shift1 able same
