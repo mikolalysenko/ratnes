@@ -17,7 +17,7 @@
  *
  * Status: 0 the goal is reached, 4 and nothing was left out before; 1 it isn't, 5 and nothing was left out; 3 above; 2 a mistake.
  *
- * Each layer has two passes. The first plays every state on with every input and keeps 16 bytes of each
+ * Each layer has two passes. The first plays every state on with every input and keeps 16 bytes (20 with `share`) of each
  * child (layer.h). Children with equal keys are one, those with a key of an earlier layer are dropped, no
  * niche gets more than its quota as long as others have some (with `share`, layer.h: it depends on earlier layers too), and the
  * best `width` win, by score and then by key (choose.cl has the same for the graphics card). The second pass plays the winners again, to have their machines.
