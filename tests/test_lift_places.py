@@ -47,14 +47,12 @@ class Node:
             assert hasattr(self, name), name
             setattr(self, name, value)
 
-    def pack(self):
-        val, mask = bytearray(10240), bytearray(b"\xFF" * 10240)
-        for cell, (v, m) in self.known.items():
-            val[cell], mask[cell] = v, m
+    def pack(self, base, at):
+        """With the number of its template, and of the first of its cells."""
         return (bytes([*self.a, *self.x, *self.y, *self.s, *self.p]) + struct.pack("<H", self.pc)
                 + bytes(self.chip) + bytes([self.on, self.up, self.due, self.held, self.bounded, self.late,
                                             self.loan, self.soon, self.seen, 0])
-                + struct.pack("<III", self.ticks, self.lo, self.hi) + val + mask)
+                + struct.pack("<IIIIII", self.ticks, self.lo, self.hi, base, at, at + len(self.known)))
 
 
 def run(n):
@@ -70,20 +68,30 @@ def flag(bit, one, to):
 
 
 class Table:
-    """The claim, and entries of a node, its lines and the entry that they lead to."""
+    """The claim, and entries of a node, its lines and the entry that they lead to.
+
+    The first template has 0 in every byte, and the second knows nothing."""
 
     def __init__(self, cell, value, ticks, *entries):
         self.cell, self.value, self.ticks, self.entries = cell, value, ticks, list(entries)
+        self.base = 0
 
     def pack(self):
         lines = [l for _, ls, _ in self.entries for l in ls]
-        out = b"WALK0001" + struct.pack("<HBBIII", self.cell, self.value, 0, self.ticks, len(self.entries), len(lines))
-        out += b"".join(node.pack() for node, _, _ in self.entries)
+        cells = [(cell, *byte) for node, _, _ in self.entries for cell, byte in node.known.items()]
+        out = b"WALK0002" + struct.pack("<HBBIIIII", self.cell, self.value, 0, self.ticks, 2,
+                                        len(self.entries), len(cells), len(lines))
+        out += bytes(10240) + b"\xFF" * 10240 + bytes(2 * 10240)
+        at = 0
+        for node, _, _ in self.entries:
+            out += node.pack(self.base, at)
+            at += len(node.known)
+        out += b"".join(struct.pack("<HBB", *cell) for cell in cells)
         at = 0
         for _, ls, to in self.entries:
             out += struct.pack("<III", at, at + len(ls), to)
             at += len(ls)
-        return out + b"".join(struct.pack("<BBBBII", kind, bit, one, 0, a, b) for kind, bit, one, a, b in lines)
+        return out + b"".join(struct.pack("<BBBBIII", kind, bit, one, 0, a, b, 0) for kind, bit, one, a, b in lines)
 
 
 class PlacesCase(unittest.TestCase):
@@ -131,6 +139,18 @@ class Still(PlacesCase):
             t.value = 0
         self.refuse(self.table(), change)
 
+    def test_a_byte_that_the_theorem_does_not_speak_of(self):
+        for cell in (0x100, 0x1FF, 0x800, 0x2012, 0xFFFF):
+            with self.subTest(cell):
+                def change(t):
+                    t.cell = cell
+                self.refuse(self.table(), change)
+        for cell in (0xFF, 0x200, 0x7FF):
+            with self.subTest(cell):
+                table = self.table()
+                table.cell = cell
+                self.accept(table)
+
     def test_a_circle_without_a_window(self):
         def change(t):
             t.entries[1] = (t.entries[1][0], [], 1)
@@ -143,7 +163,8 @@ class Still(PlacesCase):
 
     def test_a_wrong_place(self):
         for words in ({"pc": 0xC002}, {"a": (1, 255)}, {"on": 1}, {"due": 1}, {"known": {5: (7, 255)}},
-                      {"known": {2048: (1, 255)}}, {"chip": (0, 0, 8, 0, 0, 0)}, {"seen": 1}, {"soon": 1},
+                      {"known": {2048: (1, 255)}}, {"known": {10240: (0, 255)}}, {"chip": (0, 0, 8, 0, 0, 0)},
+                      {"seen": 1}, {"soon": 1},
                       {"lo": 5000}, {"ticks": 1}, {"bounded": 1}):
             with self.subTest(words):
                 def change(t):
@@ -159,6 +180,33 @@ class Still(PlacesCase):
                     for name, value in words.items():
                         setattr(t.entries[0][0], name, value)
                 self.refuse(self.table(), change)
+
+    def test_templates(self):
+        def missing(t):
+            t.base = 2
+        self.refuse(self.table(), missing)
+
+        def empty(t):  # It says nothing of the byte of the claim.
+            t.base = 1
+        self.refuse(self.table(), empty)
+
+        def filled(t):
+            empty(t)
+            for node, _, _ in t.entries:
+                node.known = {0x12: (0, 255)}
+        table = self.table()
+        filled(table)
+        self.accept(table)
+
+    def test_the_last_of_two_cells_counts(self):
+        data = self.table()
+        data.entries[1][0].known = {5: (0, 255), 6: (0, 255)}
+        whole = data.pack()
+        first = struct.pack("<HBBHBB", 5, 0, 255, 6, 0, 255)
+        self.assertEqual(whole.count(first), 1)
+        for cells, code in ((struct.pack("<HBBHBB", 5, 7, 255, 5, 0, 255), 0), (struct.pack("<HBBHBB", 5, 0, 255, 5, 7, 255), 1)):
+            with self.subTest(code):
+                self.assertEqual(self.answer(whole.replace(first, cells)).returncode, code)
 
     def test_files_that_are_no_table(self):
         whole = self.table().pack()
