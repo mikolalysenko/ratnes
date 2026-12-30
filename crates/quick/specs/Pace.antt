@@ -1,0 +1,414 @@
+-- Dots with the processor's cycles in between, many at once (`src/pace.rt`).
+--
+-- The code counts the cycles as a loop over single dots does: `over` of them are over, and the next dot is
+-- `wait` master clocks from the end of the last of them. If that is more than a cycle has, one is over
+-- before the dot. So these two numbers alone say what the cartridge gets before each of the dots to come
+-- (`board_paces`), and for a console that is what `between` says (`ticks_paced`). Without a clock nothing
+-- comes between the dots (`ticks_alone`).
+--
+-- References:
+-- - https://www.nesdev.org/wiki/Cycle_reference_chart
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.types use Cart, Region
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.Woven use Stands, between, stands_first
+from Rattle.ppu.specs.Background use at_addr, nt_addr
+from Rattle.ppu.specs.Choice use cond_off, cond_on, elim_bool, eqb_no, eqb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Columns use
+    Column, fetched_between, fits_bus, take_column, tile_addr, tile_addr_high, woven_column
+from Rattle.ppu.specs.Many use iter_tick, iter_tick_suc, iter_tick_zero, settled
+from Rattle.ppu.specs.Piece use TileStarts, piece_done, shown_piece, woven_piece
+from Rattle.ppu.specs.Ppu use ppu_tick
+from Rattle.ppu.specs.Units use judge_dots
+from Rattle.ppu.specs.Woven use
+    woven_dot, woven_dot_add, woven_tick, woven_tick_suc, woven_tick_zero
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.Gather use table_of
+from Rattle.quick.specs.Waiting use Turned, turned_dot
+from Rattle.quick.types use pace-Pace as Pace
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, ltb, not, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use true≢false
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Where the clock stands ----
+
+-- How many cycles are over, and how far the next dot is from the end of the last of them.
+abbrev pub Turning : Type 0
+Turning = ℕ × ℕ
+
+abbrev pub pace_of : Pace → Turning
+pace_of t = (t.over, t.wait)
+
+-- The same for the dot after the next, where the dots are `step` apart and a cycle takes `length`.
+unfoldable pub paced : (length step : ℕ) → Turning → Turning
+paced length step x =
+  (cond (ltb length x.1) (x.0 + 1) x.0, cond (ltb length x.1) (x.1 - length) x.1 + step)
+
+-- What comes before the next dot: a cycle, or nothing.
+abbrev pub paced_board : ℕ → Turning → Cart → Cart
+paced_board length x c = cond (ltb length x.1) (cart_beside 1 c) c
+
+-- `k` dots later, and what comes before the dot after `k` others.
+abbrev pub paces : ℕ → (length step : ℕ) → Turning → Turning
+paces zero _ _ x = x
+paces (suc k) length step x = paces k length step (paced length step x)
+
+abbrev pub board_paces : (length step : ℕ) → Turning → ℕ → Cart → Cart
+board_paces length step x k c = paced_board length (paces k length step x) c
+
+-- What the code finds out before a dot.
+pub paced_by :
+  (length step g u h v : ℕ) (c k : Cart) → Turned length g u c h v k →
+  ((h, v + step) ≡ paced length step (g, u)) × (k ≡ paced_board length (g, u) c)
+unfolding paced
+paced_by length step g u h v c k (inl (late, cycles, clocks, board)) =
+  let yes : ltb length u ≡ true = ltb_yes length u late in
+  ( (λ i. (cycles i, clocks i + step))
+    ∙ (λ i. (cond (sym yes i) (g + 1) g, cond (sym yes i) (u - length) u + step))
+  , board ∙ (λ i. cond (sym yes i) (cart_beside 1 c) c)
+  )
+paced_by length step g u h v c k (inr (early, cycles, clocks, board)) =
+  let no : ltb length u ≡ false = ltb_no length u early in
+  ( (λ i. (cycles i, clocks i + step))
+    ∙ (λ i. (cond (sym no i) (g + 1) g, cond (sym no i) (u - length) u + step))
+  , board ∙ (λ i. cond (sym no i) (cart_beside 1 c) c)
+  )
+
+-- ---- Some dots and then more ----
+
+pub paces_add :
+  (m n length step : ℕ) (x : Turning) →
+  paces (m + n) length step x ≡ paces n length step (paces m length step x)
+paces_add zero n length step x =
+  let e : zero + n ≡ n = omega in
+  λ i. paces (e i) length step x
+paces_add (suc m) n length step x =
+  let e : suc m + n ≡ suc (m + n) = omega in
+  ap (λ (k : ℕ). paces k length step x) e ∙ paces_add m n length step (paced length step x)
+
+pub paces_more :
+  (length step m n k : ℕ) (x y z : Turning) → m + n ≡ k → y ≡ paces m length step x →
+  z ≡ paces n length step y → z ≡ paces k length step x
+paces_more length step m n k x y z sum first then =
+  then
+  ∙ ap (paces n length step) first
+  ∙ sym (paces_add m n length step x)
+  ∙ ap (λ (j : ℕ). paces j length step x) sum
+
+boards-later :
+  (length step m : ℕ) (x : Turning) (k : ℕ) (c : Cart) →
+  board_paces length step (paces m length step x) k c ≡ board_paces length step x (m + k) c
+boards-later length step m x k c =
+  ap (λ (y : Turning). paced_board length y c) (sym (paces_add m k length step x))
+
+-- What dots read and write.
+abbrev pub Dotted : Type 0
+Dotted = Ppu × Cart × Video
+
+abbrev pub paced_dots : (length step : ℕ) → Turning → ℕ → Dotted → Dotted
+paced_dots length step x n a = woven_dot (board_paces length step x) n a.0 a.1 a.2
+
+abbrev pub paced_ticks : (length step : ℕ) → Turning → ℕ → Dotted → Dotted
+paced_ticks length step x n a = woven_tick (board_paces length step x) n a.0 a.1 a.2
+
+pub dots_more :
+  (length step m n k : ℕ) (x y : Turning) (a b d : Dotted) → m + n ≡ k → y ≡ paces m length step x →
+  b ≡ paced_dots length step x m a → d ≡ paced_dots length step y n b → d ≡ paced_dots length step x k a
+dots_more length step m n k x y a b d sum stands first then =
+  let own = board_paces length step x in
+  let r = paced_dots length step x m a in
+  then
+  ∙ (λ i. paced_dots length step (stands i) n (first i))
+  ∙ (λ i. woven_dot (λ j c. boards-later length step m x j c i) n r.0 r.1 r.2)
+  ∙ sym (woven_dot_add own m n a.0 a.1 a.2)
+  ∙ ap (λ (j : ℕ). paced_dots length step x j a) sum
+
+-- `m` ticks and then `n` more.
+pub woven_tick_add :
+  (own : ℕ → Cart → Cart) (m n : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  woven_tick own (m + n) p c vid
+    ≡ (let r = woven_tick own m p c vid in woven_tick (λ k. own (m + k)) n r.0 r.1 r.2)
+unfolding woven_tick
+woven_tick_add own zero n p c vid =
+  let e : zero + n ≡ n = omega in
+  let e1 : (k : ℕ) → k ≡ zero + k = λ k. omega in
+  λ i. woven_tick (λ k. own (e1 k i)) (e i) p c vid
+woven_tick_add own (suc m) n p c vid =
+  let e : suc m + n ≡ suc (m + n) = omega in
+  let e1 : (k : ℕ) → suc (m + k) ≡ suc m + k = λ k. omega in
+  let r = ppu_tick p (own 0 c) vid in
+  let s = woven_tick (λ k. own (suc k)) m r.0 r.1 r.2 in
+  ap (λ k. woven_tick own k p c vid) e
+  ∙ woven_tick_add (λ k. own (suc k)) m n r.0 r.1 r.2
+  ∙ (λ i. woven_tick (λ k. own (e1 k i)) n s.0 s.1 s.2)
+
+pub ticks_more :
+  (length step m n k : ℕ) (x y : Turning) (a b d : Dotted) → m + n ≡ k → y ≡ paces m length step x →
+  b ≡ paced_ticks length step x m a → d ≡ paced_ticks length step y n b → d ≡ paced_ticks length step x k a
+ticks_more length step m n k x y a b d sum stands first then =
+  let own = board_paces length step x in
+  let r = paced_ticks length step x m a in
+  then
+  ∙ (λ i. paced_ticks length step (stands i) n (first i))
+  ∙ (λ i. woven_tick (λ j c. boards-later length step m x j c i) n r.0 r.1 r.2)
+  ∙ sym (woven_tick_add own m n a.0 a.1 a.2)
+  ∙ ap (λ (j : ℕ). paced_ticks length step x j a) sum
+
+-- One tick is what comes before it and then the tick.
+pub tick_paced :
+  (length step : ℕ) (x : Turning) (p : Ppu) (c c1 : Cart) (vid : Video) (d : Dotted) →
+  c1 ≡ paced_board length x c → d ≡ ppu_tick p c1 vid → d ≡ paced_ticks length step x 1 (p, c, vid)
+tick_paced length step x p c c1 vid d before then =
+  let own = board_paces length step x in
+  let r = ppu_tick p (own 0 c) vid in
+  then
+  ∙ ap (λ (k : Cart). ppu_tick p k vid) before
+  ∙ sym (woven_tick_zero (λ k. own (suc k)) r.0 r.1 r.2)
+  ∙ sym (woven_tick_suc own 0 p c vid)
+
+-- ---- A console's clock ----
+
+paced-turned :
+  (length : ℕ) (x : Turning) (c : Cart) →
+  let late = ltb length x.1 in
+  Turned length x.0 x.1 c (cond late (x.0 + 1) x.0) (cond late (x.1 - length) x.1) (paced_board length x c)
+paced-turned length x c =
+  let late = ltb length x.1 in
+  elim_bool late
+    (λ yes. inl
+      ( (ltb-eq-true_iff length x.1).0 yes
+      , cond_on late (x.0 + 1) x.0 yes
+      , cond_on late (x.1 - length) x.1 yes
+      , cond_on late (cart_beside 1 c) c yes
+      ))
+    (λ no. inr
+      ( (ltb-eq-false_iff length x.1).0 no
+      , cond_off late (x.0 + 1) x.0 no
+      , cond_off late (x.1 - length) x.1 no
+      , cond_off late (cart_beside 1 c) c no
+      ))
+
+stands-paced :
+  (r : Region) (w n : ℕ) (x : Turning) (c : Cart) → Stands r w n x.0 x.1 →
+  let d = (timing_spec r).cpu_div in
+  let y = paced d (ppu_div r) x in
+  Stands r w (suc n) y.0 y.1 × (paced_board d x c ≡ between r w n c)
+unfolding paced
+stands-paced r w n x c stands =
+  let d = (timing_spec r).cpu_div in
+  let late = ltb d x.1 in
+  turned_dot r w n x.0 x.1 (cond late (x.0 + 1) x.0) (cond late (x.1 - d) x.1) c (paced_board d x c) stands
+    (paced-turned d x c)
+
+stands-paces :
+  (k : ℕ) (r : Region) (w n : ℕ) (x : Turning) (c : Cart) → Stands r w n x.0 x.1 →
+  let d = (timing_spec r).cpu_div in
+  let y = paces k d (ppu_div r) x in
+  Stands r w (n + k) y.0 y.1 × (board_paces d (ppu_div r) x k c ≡ between r w (n + k) c)
+stands-paces zero r w n x c stands =
+  let same : n ≡ n + zero = omega in
+  ( subst (λ (m : ℕ). Stands r w m x.0 x.1) same stands
+  , (stands-paced r w n x c stands).1 ∙ (λ i. between r w (same i) c)
+  )
+stands-paces (suc k) r w n x c stands =
+  let d = (timing_spec r).cpu_div in
+  let y = paced d (ppu_div r) x in
+  let z = paces k d (ppu_div r) y in
+  let same : suc n + k ≡ n + suc k = omega in
+  let later = stands-paces k r w (suc n) y c (stands-paced r w n x c stands).0 in
+  ( subst (λ (m : ℕ). Stands r w m z.0 z.1) same later.0
+  , later.1 ∙ (λ i. between r w (same i) c)
+  )
+
+-- From a clock that has `w` master clocks to the next dot, `n` ticks with what the code puts between them
+-- are the console's, and the code's two numbers stand where they should.
+pub ticks_paced :
+  (r : Region) (w n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → 0 < w → w ≤ (timing_spec r).cpu_div →
+  let d = (timing_spec r).cpu_div in
+  let y = paces n d (ppu_div r) (0, w) in
+  Stands r w n y.0 y.1
+  × (woven_tick (board_paces d (ppu_div r) (0, w)) n p c vid ≡ woven_tick (between r w) n p c vid)
+ticks_paced r w n p c vid some few =
+  let d = (timing_spec r).cpu_div in
+  let x : Turning = (0, w) in
+  let y = paces n d (ppu_div r) x in
+  let first : Stands r w 0 0 w = stands_first r w some few in
+  let from : (k : ℕ) → zero + k ≡ k = λ k. omega in
+  let same : (k : ℕ) (b : Cart) → board_paces d (ppu_div r) x k b ≡ between r w k b = λ k b.
+    (stands-paces k r w 0 x b first).1 ∙ (λ i. between r w (from k i) b) in
+  ( subst (λ (m : ℕ). Stands r w m y.0 y.1) (from n) (stands-paces n r w 0 x c first).0
+  , λ i. woven_tick (λ k b. same k b i) n p c vid
+  )
+
+-- ---- Without a clock ----
+
+still : (k : ℕ) → paces k 1 0 (0, 0) ≡ (0, 0)
+unfolding paced
+still zero = refl
+still (suc k) = still k
+
+unwoven :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → woven_tick (λ _ b. b) n p c vid ≡ iter_tick n p c vid
+unwoven zero p c vid = woven_tick_zero (λ _ b. b) p c vid ∙ sym (iter_tick_zero p c vid)
+unwoven (suc n) p c vid =
+  let r = ppu_tick p c vid in
+  woven_tick_suc (λ _ b. b) n p c vid ∙ unwoven n r.0 r.1 r.2 ∙ sym (iter_tick_suc n p c vid)
+
+pub ticks_alone :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  woven_tick (board_paces 1 0 (0, 0)) n p c vid ≡ iter_tick n p c vid
+ticks_alone n p c vid =
+  let none : (k : ℕ) (b : Cart) → board_paces 1 0 (0, 0) k b ≡ b = λ k b.
+    ap (λ (y : Turning). paced_board 1 y b) (still k) in
+  (λ i. woven_tick (λ k b. none k b i) n p c vid) ∙ unwoven n p c vid
+
+-- ---- A tile's fetches ----
+
+abbrev pub paced_read : (length step : ℕ) → Turning → ℕ → List ℕ → Cart → (ℕ × Cart)
+paced_read length step x a ciram c =
+  fetched_between (paced_board length x) (paced_board length (paced length step x)) a ciram c
+
+pub read_paced :
+  (length step a byte : ℕ) (ciram : List ℕ) (x x1 x2 : Turning) (c c1 c2 c3 c4 : Cart) → a < 16384 →
+  x1 ≡ paced length step x → c1 ≡ paced_board length x c → c2 ≡ cart_ppu_addr c1 a →
+  x2 ≡ paced length step x1 → c3 ≡ paced_board length x1 c2 →
+  byte ≡ cart_ppu_read_val c3 a ciram → c4 ≡ cart_ppu_read_state c3 (bit_and a 16383) →
+  (x2 ≡ paces 2 length step x) × ((byte, c4) ≡ paced_read length step x a ciram c)
+read_paced length step a byte ciram x x1 x2 c c1 c2 c3 c4 small on1 board1 shown on2 board2 value left =
+  let there : c2 ≡ cart_ppu_addr (paced_board length x c) a =
+    shown ∙ ap (λ (k : Cart). cart_ppu_addr k a) board1 in
+  let before : c3 ≡ paced_board length (paced length step x) (cart_ppu_addr (paced_board length x c) a) =
+    board2 ∙ (λ i. paced_board length (on1 i) (there i)) in
+  let first = value ∙ ap (λ (k : Cart). cart_ppu_read_val k a ciram) before in
+  let second =
+    left ∙ ap (cart_ppu_read_state c3) (fits_bus a small)
+    ∙ ap (λ (k : Cart). cart_ppu_read_state k a) before in
+  (on2 ∙ ap (paced length step) on1, λ i. (first i, second i))
+
+abbrev low-place : (v ctrl name : ℕ) → ℕ
+low-place v ctrl name = bit_or (bit_or (table_of ctrl) ((name * 16) % 65536)) (bit_and (v / 4096) 7)
+
+pub column_paced :
+  (length step : ℕ) (p : Ppu) (x x1 x2 x3 x4 : Turning) (c c1 c2 c3 c4 : Cart)
+  (a1 a2 name attr at lo top hi : ℕ) →
+  a1 ≡ nt_addr p.v → a2 ≡ at_addr p.v →
+  x1 ≡ paces 2 length step x → (name, c1) ≡ paced_read length step x a1 p.ciram c →
+  x2 ≡ paces 2 length step x1 → (attr, c2) ≡ paced_read length step x1 a2 p.ciram c1 →
+  at ≡ low-place p.v p.ctrl_out name →
+  x3 ≡ paces 2 length step x2 → (lo, c3) ≡ paced_read length step x2 (bit_and at 16383) p.ciram c2 →
+  top ≡ (at + 8) % 65536 →
+  x4 ≡ paces 2 length step x3 → (hi, c4) ≡ paced_read length step x3 (bit_and top 16383) p.ciram c3 →
+  (x4 ≡ paces 8 length step x)
+  × (((name, attr, lo, hi), c4) ≡ woven_column (board_paces length step x) p c)
+column_paced length step p x x1 x2 x3 x4 c c1 c2 c3 c4 a1 a2 name attr at lo top hi
+    is1 is2 on1 got1 on2 got2 place on3 got3 higher on4 got4 =
+  let go : Turning → ℕ → Cart → (ℕ × Cart) = λ y a k. paced_read length step y a p.ciram k in
+  let y2 = paces 2 length step x in
+  let y4 = paces 2 length step y2 in
+  let y6 = paces 2 length step y4 in
+  let s2 : x2 ≡ y4 = on2 ∙ ap (paces 2 length step) on1 in
+  let s3 : x3 ≡ y6 = on3 ∙ ap (paces 2 length step) s2 in
+  let s4 : x4 ≡ paces 2 length step y6 = on4 ∙ ap (paces 2 length step) s3 in
+  let r1 = go x (nt_addr p.v) c in
+  let e1 : (name, c1) ≡ r1 = got1 ∙ (λ i. go x (is1 i) c) in
+  let r2 = go y2 (at_addr p.v) r1.1 in
+  let e2 : (attr, c2) ≡ r2 = got2 ∙ (λ i. go (on1 i) (is2 i) (e1 i).1) in
+  let here : at ≡ tile_addr p r1.0 = place ∙ (λ i. low-place p.v p.ctrl_out (e1 i).0) in
+  let r3 = go y4 (bit_and (tile_addr p r1.0) 16383) r2.1 in
+  let e3 : (lo, c3) ≡ r3 = got3 ∙ (λ i. go (s2 i) (bit_and (here i) 16383) (e2 i).1) in
+  let above : top ≡ (tile_addr p r1.0 + 8) % 65536 = higher ∙ (λ i. (here i + 8) % 65536) in
+  let r4 = go y6 (tile_addr_high p r1.0) r3.1 in
+  let e4 : (hi, c4) ≡ r4 = got4 ∙ (λ i. go (s3 i) (bit_and (above i) 16383) (e3 i).1) in
+  (s4, λ i. (((e1 i).0, (e2 i).0, (e3 i).0, (e4 i).0), (e4 i).1))
+
+-- ---- Where a tile begins ----
+
+-- Whether the next dot is the first of a tile of the picture, with rendering on and nothing on its way.
+-- https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+abbrev pub begins : Ppu → Bool
+begins p =
+  ltb p.scanline 240 && ltb p.dot 256 && eqb (p.dot % 8) 1
+    && not (eqb p.dot 1 && p.spr.counting_reset_pending) && p.rendering_active && settled p
+
+abbrev pub Begins : Ppu → Type 0
+Begins p =
+  (settled p ≡ true) × (p.rendering_active ≡ true) × (p.scanline < 240) × (p.dot < 256) × (p.dot % 8 ≡ 1)
+  × ((eqb p.dot 1 && p.spr.counting_reset_pending) ≡ false)
+
+not-true : (b : Bool) → not b ≡ true → b ≡ false
+not-true true h = absurd (true≢false (sym h))
+not-true false _ = refl
+
+pub begins_is : (p : Ppu) → begins p ≡ true → Begins p
+begins_is p h =
+  let line : ltb p.scanline 240 ≡ true = grind only (h) in
+  let early : ltb p.dot 256 ≡ true = grind only (h) in
+  let place : eqb (p.dot % 8) 1 ≡ true = grind only (h) in
+  let whole : not (eqb p.dot 1 && p.spr.counting_reset_pending) ≡ true = grind only (h) in
+  let on : p.rendering_active ≡ true = grind only (h) in
+  let still : settled p ≡ true = grind only (h) in
+  ( still
+  , on
+  , (ltb-eq-true_iff p.scanline 240).0 line
+  , (ltb-eq-true_iff p.dot 256).0 early
+  , (eqb-eq-true_iff (p.dot % 8) 1).0 place
+  , not-true (eqb p.dot 1 && p.spr.counting_reset_pending) whole
+  )
+
+-- How it goes on after eight dots from there, which is where the next tile begins if there is one.
+abbrev pub GoesOn : Ppu → Ppu → Type 0
+GoesOn p q =
+  (settled q ≡ true) × (q.rendering_active ≡ true) × (q.scanline ≡ p.scanline) × (q.dot ≡ p.dot + 8)
+
+pub begins_next : (p q : Ppu) → Begins p → GoesOn p q → p.dot + 16 ≤ 257 → Begins q
+begins_next p q b g fits =
+  let past : eqb q.dot 1 ≡ false = eqb_no q.dot 1 (λ e. omega (e, g.3)) in
+  ( g.0
+  , g.1
+  , omega (b.2, g.2)
+  , omega (g.3, fits)
+  , omega (b.4, g.3)
+  , λ i. past i && q.spr.counting_reset_pending
+  )
+
+last-is : (d k : ℕ) → d ≡ 8 * k + 1 → eqb d 249 ≡ eqb k 31
+last-is d k h =
+  elim_bool (eqb k 31)
+    (λ yes. eqb_yes d 249 (omega ((eqb-eq-true_iff k 31).0 yes, h)) ∙ sym yes)
+    (λ no. eqb_no d 249 (λ e. (eqb-eq-false_iff k 31).0 no (omega (e, h))) ∙ sym no)
+
+-- What the code makes of a tile's eight dots.
+pub tile_made :
+  (length step : ℕ) (x : Turning) (p p1 p2 p3 q : Ppu) (c c1 : Cart) (vid vid1 : Video) (k : Column) →
+  Begins p → (k, c1) ≡ woven_column (board_paces length step x) p c →
+  (p1, vid1) ≡ shown_piece p.dot p vid → p2 ≡ judge_dots 8 p.dot p1 →
+  p3 ≡ take_column p2 k (eqb p.dot 249) → q ≡ record p3 { dot = p.dot + 8 } →
+  ((q, c1, vid1) ≡ woven_dot (board_paces length step x) 8 p c vid) × GoesOn p q
+tile_made length step x p p1 p2 p3 q c c1 vid vid1 k b got shown judged took ends =
+  let own = board_paces length step x in
+  let n = p.dot / 8 in
+  let place : p.dot ≡ 8 * n + 1 = omega (b.4) in
+  let starts : TileStarts n p = (b.0, b.1, b.2, omega (b.3), place, b.5) in
+  let w = shown_piece p.dot p vid in
+  let r = woven_column own p c in
+  let last = last-is p.dot n place in
+  let all = woven_piece own n p c vid starts in
+  let whole : q ≡ piece_done p.dot w.0 r.0 (eqb n 31) =
+    ends
+    ∙ (λ i. record (took i) { dot = p.dot + 8 })
+    ∙ (λ i. record (take_column (judged i) (got i).0 (last i)) { dot = p.dot + 8 })
+    ∙ (λ i. piece_done p.dot (shown i).0 r.0 (eqb n 31)) in
+  ( (λ i. (whole i, (got i).1, (shown i).1)) ∙ sym all.0
+  , ( ap settled whole ∙ all.1
+    , ap (λ (y : Ppu). y.rendering_active) whole ∙ all.2
+    , ap (λ (y : Ppu). y.scanline) whole ∙ all.3
+    , ap (λ (y : Ppu). y.dot) whole ∙ all.4
+    )
+  )

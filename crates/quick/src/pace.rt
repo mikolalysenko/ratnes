@@ -1,0 +1,164 @@
+//! Eight dots at a time where the processor's cycles come between the dots.
+//!
+//! A board that counts the cycles beside the picture chip's address line has to get each of them in its
+//! place. Within a tile that is before one of the eight dots of its four fetches, so the cycles and the
+//! fetches go to the board in their order ([`fetch`]), and the rest of the eight dots is done unit by unit
+//! (`ppu::piece`). With no cycle in between, `step` is 0.
+//! https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+//! https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+#![dialect(Rust)]
+
+use cart::Cart;
+use ppu::background::{at_addr, nt_addr};
+use ppu::line::{self, Column};
+use ppu::{many, piece, Ppu, Video};
+use crate::reads::table;
+
+/// Where the processor's clock stands between two dots: `over` cycles are over, and the next dot is `wait`
+/// master clocks from the end of the last of them.
+pub struct Pace {
+    pub over: u32,
+    pub wait: u64,
+}
+
+/// What comes before a dot: a cycle, if one is over by then. The dots are `step` master clocks apart, and a
+/// cycle takes `length` of them.
+/// https://www.nesdev.org/wiki/Cycle_reference_chart
+#[inline(always)]
+pub fn turn(cart: &mut Cart, t: &mut Pace, step: u64, length: u64)
+    requires few { (step ≤ length) × (length ≤ 64) }
+    requires near { (t.old.wait ≤ length + step) × (t.old.over ≤ 4000000) }
+    ensures near { (t.new.wait ≤ length + step) × (t.new.over ≤ t.old.over + 1) }
+    ensures sem { specs.pace_of t.new ≡ specs.paced length step (specs.pace_of t.old) }
+    ensures board { cart.new ≡ specs.paced_board length (specs.pace_of t.old) cart.old }
+{
+    let mut over = t.over;
+    let mut wait = t.wait;
+    if wait > length {
+        cart::many::beside(cart, 1);
+        wait -= length;
+        over += 1;
+    }
+    t.over = over;
+    t.wait = wait + step;
+}
+
+/// One fetch in two dots: the address, and then the read.
+/// https://www.nesdev.org/wiki/PPU_rendering
+#[inline(always)]
+fn read(cart: &mut Cart, ciram: &[u8; 2048], t: &mut Pace, step: u64, length: u64, addr: u16) -> u8
+    requires few { (step ≤ length) × (length ≤ 64) }
+    requires near { (t.old.wait ≤ length + step) × (t.old.over ≤ 3000000) }
+    requires on_bus { addr < 16384 }
+    ensures near { (t.new.wait ≤ length + step) × (t.new.over ≤ t.old.over + 2) }
+    ensures pace { specs.pace_of t.new ≡ specs.paces 2 length step (specs.pace_of t.old) }
+    ensures sem {
+        (result, cart.new) ≡ specs.paced_read length step (specs.pace_of t.old) addr ciram.now cart.old
+    }
+{
+    turn(cart, t, step, length);
+    cart.ppu_addr(addr);
+    turn(cart, t, step, length);
+    cart.ppu_read(addr, ciram)
+}
+
+/// The four fetches of the tile at `v`, each in its two dots.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn fetch(ppu: &Ppu, cart: &mut Cart, t: &mut Pace, step: u64, length: u64) -> Column
+    requires few { (step ≤ length) × (length ≤ 64) }
+    requires near { (t.old.wait ≤ length + step) × (t.old.over ≤ 2000000) }
+    ensures near { (t.new.wait ≤ length + step) × (t.new.over ≤ t.old.over + 8) }
+    ensures pace { specs.pace_of t.new ≡ specs.paces 8 length step (specs.pace_of t.old) }
+    ensures sem {
+        (specs.bytes_of result, cart.new)
+            ≡ specs.woven_column (specs.board_paces length step (specs.pace_of t.old)) ppu.now cart.old
+    }
+{
+    let v = ppu.v;
+    let name = read(cart, &ppu.ciram, t, step, length, nt_addr(v));
+    let attr = read(cart, &ppu.ciram, t, step, length, at_addr(v));
+    let at = table(ppu.ctrl_out) | (name as u16) << 4 | (v >> 12) & 7;
+    let lo = read(cart, &ppu.ciram, t, step, length, at & 0x3FFF);
+    let hi = read(cart, &ppu.ciram, t, step, length, at.wrapping_add(8) & 0x3FFF);
+    Column { name, attr, lo, hi }
+}
+
+/// Whether eight dots of the picture can be taken at once from the present one on: it is the first of a
+/// tile, rendering is on, no dot has just been skipped, and nothing that the program has done is still on
+/// its way.
+/// https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+fn begins(ppu: &Ppu) -> bool
+    ensures sem { result ≡ specs.begins ppu.now }
+{
+    ppu.scanline < 240 && ppu.dot < 256 && ppu.dot % 8 == 1
+        && !(ppu.dot == 1 && ppu.spr.counting_reset_pending) && ppu.rendering_active && many::settled(ppu)
+}
+
+/// How many whole tiles the next `left` dots have on this line, if a tile begins.
+fn room(ppu: &Ppu, left: u64) -> u64
+    ensures within { 8 * result ≤ left }
+    ensures short { result ≤ 32 }
+    ensures sem { 0 < result → specs.Begins ppu.now × (ppu.now.dot + 8 * result ≤ 257) }
+{
+    if !begins(ppu) {
+        return 0;
+    }
+    least(left / 8, (257 - ppu.dot as u64) / 8)
+}
+
+fn least(a: u64, b: u64) -> u64
+    ensures first { result ≤ a }
+    ensures second { result ≤ b }
+{
+    if a < b { a } else { b }
+}
+
+/// Eight dots that fetch a tile, but for the decay of the register latch.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn tile(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, t: &mut Pace, step: u64, length: u64)
+    requires few { (step ≤ length) × (length ≤ 64) }
+    requires near { (t.old.wait ≤ length + step) × (t.old.over ≤ 2000000) }
+    requires begins { specs.Begins ppu.old }
+    ensures near { (t.new.wait ≤ length + step) × (t.new.over ≤ t.old.over + 8) }
+    ensures pace { specs.pace_of t.new ≡ specs.paces 8 length step (specs.pace_of t.old) }
+    ensures sem {
+        ((ppu.new, cart.new, video.new)
+            ≡ specs.woven_dot (specs.board_paces length step (specs.pace_of t.old)) 8 ppu.old cart.old video.old)
+        × specs.GoesOn ppu.old ppu.new
+    }
+{
+    let dot = ppu.dot;
+    let c = fetch(ppu, cart, t, step, length);
+    piece::pixels(ppu, dot, video);
+    piece::judge(ppu, dot);
+    line::take_column(ppu, &c, dot == 249);
+    ppu.dot = dot + 8;
+}
+
+/// As many whole tiles as the next `left` dots have on this line. Returns how many dots that were, none if
+/// no tile begins.
+pub fn tiles(
+    ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, t: &mut Pace, step: u64, length: u64, left: u64,
+) -> u64
+    requires few { (step ≤ length) × (length ≤ 64) }
+    requires near { (t.old.wait ≤ length + step) × (t.old.over ≤ 1000000) }
+    ensures within { result ≤ left }
+    ensures near { (t.new.wait ≤ length + step) × (t.new.over ≤ t.old.over + result) }
+    ensures pace { specs.pace_of t.new ≡ specs.paces result length step (specs.pace_of t.old) }
+    ensures sem {
+        (ppu.new, cart.new, video.new)
+            ≡ specs.woven_tick (specs.board_paces length step (specs.pace_of t.old)) result ppu.old cart.old video.old
+    }
+{
+    let count = room(ppu, left);
+    if count == 0 {
+        return 0;
+    }
+    let mut i: u64 = 0;
+    while i < count {
+        tile(ppu, cart, video, t, step, length);
+        i += 1;
+    }
+    many::decay(ppu, (8 * i) as u32);
+    8 * i
+}
