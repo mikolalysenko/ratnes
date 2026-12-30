@@ -218,7 +218,7 @@ pub fn write_with_bus(
         3 => {
             write_oam_addr(ppu, data, prev_bus, moment);
         }
-        4 => write_oam_data(ppu, data),
+        4 => write_oam_data(ppu, data, moment),
         5 => write_scroll(ppu, data, prev_bus, moment),
         6 => write_addr(ppu, data, prev_bus, moment),
         7 => write_data(ppu, data, moment, cart),
@@ -257,7 +257,8 @@ fn write_oam_addr(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     let evaluates = super::sprites::evaluates(ppu, last);
     if evaluates && odd {
         ppu.spr.oam_read_latch = super::sprites::primary_byte(ppu, shown);
-        ppu.spr.eval_from = super::sprites::settled_addr(ppu, old, moment.open_at_rise);
+        // Before dot 65 no step was made for 64 dots, so the next one is ready in its first half too.
+        ppu.spr.eval_from = super::sprites::settled_addr(ppu, old, moment.open_at_rise || last == 65);
     } else if evaluates {
         ppu.spr.eval_from = shown;
     }
@@ -405,14 +406,24 @@ fn steps_only(ppu: &Ppu) -> bool
     (in_render_line && ppu.rendering_enabled()) || in_forced_refresh
 }
 
-fn write_oam_data(ppu: &mut Ppu, data: u8)
+/// The wait for the pulse of a write to `$2004` while the PPU renders, as it enters
+/// `SpriteState::addr_held`: the pulse comes in the dot after the first one whose middle comes after
+/// M2 has fallen.
+/// https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+fn step_wait(moment: Moment) -> u8
+    ensures sem { result ≡ specs.reg_step_wait moment }
+{
+    if moment.middles == 0 { 8 } else if moment.middles == 1 { 16 } else { 32 }
+}
+
+fn write_oam_data(ppu: &mut Ppu, data: u8, moment: Moment)
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
         × (ppu.new.scanline ≡ ppu.old.scanline)
         × (ppu.new.dot ≡ ppu.old.dot)
         × (ppu.new.vblanks ≡ ppu.old.vblanks)
     }
-    ensures sem { ppu.new ≡ specs.reg_write_oam_data ppu.old «data» }
+    ensures sem { ppu.new ≡ specs.reg_write_oam_data ppu.old «data» moment }
 {
     if steps_only(ppu) {
         // Glitchy coarse increment of OAMADDR without writing OAM during rendering
@@ -421,7 +432,7 @@ fn write_oam_data(ppu: &mut Ppu, data: u8)
         // refresh (scanlines 265..=310; exact write glitch UNPINNED).
         // https://www.nesdev.org/wiki/PPU_registers#OAMDATA
         // https://www.nesdev.org/wiki/Cycle_reference_chart
-        ppu.oam_addr = ppu.oam_addr.wrapping_add(4) & 0xFC;
+        ppu.spr.addr_held = (ppu.spr.addr_held & 0xFC) | step_wait(moment);
         return;
     }
     let val = if (ppu.oam_addr & 3) == 2 { data & 0xE3 } else { data };
@@ -607,6 +618,25 @@ fn reload_again(ppu: &mut Ppu)
     }
 }
 
+/// The same for the copy that the second write to `$2006` asks for. Only an instruction like
+/// `INC $2006` writes there again so soon, a cycle later. `v` takes the first write's low byte then,
+/// and the high one from the second. Read from the 2C02's netlist in all four positions of the
+/// clocks. **Not checked on a console.**
+/// https://www.nesdev.org/wiki/PPU_registers#PPUADDR
+fn copy_again(ppu: &mut Ppu)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.reg_copy_again ppu.old }
+{
+    if ppu.v_copy_delay > super::V_COPY_WAIT_MAX {
+        ppu.v = (ppu.v & 0x00FF) | (ppu.t & 0xFF00);
+    }
+}
+
 fn write_addr(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
@@ -623,6 +653,7 @@ fn write_addr(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     if !ppu.w {
         ppu.t = (ppu.t & 0x00FF) | (((first & 0x3F) as u16) << 8);
         reload_again(ppu);
+        copy_again(ppu);
         ppu.t = (ppu.t & 0x00FF) | (((data & 0x3F) as u16) << 8);
         ppu.w = true;
     } else {

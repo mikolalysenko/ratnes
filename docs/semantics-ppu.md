@@ -1386,6 +1386,11 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    [pinning.md](pinning.md#2006-misses-a-dot-that-2001-still-makes)). If that dot steps `v` as well, both get the bits that are set in both
    (`land_address`;
    [PPU_glitches](https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts)).
+   An instruction like `INC $2006` writes again in the next cycle. If the first of its writes is the one that
+   asks for the copy, the copy is still going on when the second one changes the high half of `t`, and `v`
+   takes that too (`copy_again`). In position 0 the copy ends before the CPU's second byte is on the bus, so
+   `v` gets the first byte in both halves. Read from the netlist in all four positions, and not checked on
+   a console.
 3. **`$2007`.** The PPU's own access comes in the third dot after the first one whose middle comes
    after the fall, with rendering on or off (`access_wait`). It raises ALE two dots earlier. If rendering reads in that dot,
    the octal latch takes the byte that comes in as the low half of the address, and what rendering
@@ -1446,12 +1451,27 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    store also clears the latch, and if it outlasts the second write, that write is lost. In the netlist
    this happens in position 3, by half a master clock (23 ns), and in position 0 the second write survives by
    as little. The delays of real gates are of that size. ratnes stores both in every position (UNPINNED).
+
+   **`$2004`, written while the PPU renders.** The CPU's byte goes nowhere, but the pulse comes all the same, in
+   the dot after the first one whose middle comes after the fall (`step_wait`, `sprites::step_late`). At its end
+   OAMADDR takes the value that its counter has ready:
+   - the next multiple of four, as AccuracyCoin's "Address $2004 behavior" has it on consoles;
+   - one more, while evaluation copies a sprite;
+   - in an even dot of evaluation the counter is loaded anyway, so there the write leaves no trace.
+
+   The pulse also opens the cell that OAM shows, for the byte on the sprite unit's own bus. Nearly always that is
+   the cell's own byte. In the odd dots of the clear (1 to 63), OAM is at OAMADDR while the bus is held at `$FF`,
+   so a write that ends there puts `$FF` into OAM. The wiki says that writes during rendering don't modify OAM.
+   Until 2026-12-30 ratnes moved OAMADDR by four at once and in every dot. All of this but the first point is
+   read from the netlist, in all four positions, and no console's record of it is known. UNPINNED for the 2C07,
+   which also gets the rule in the lines in which it refreshes OAM, and for the UA6538.
 6. **`$2003`.** OAMADDR follows the data bus for as long as M2 is high: first the byte that was on
    the bus before, then the CPU's (`write_oam_addr`). So the write acts from the dot in which M2
    *rises*, and `Nes` makes it there (`access_at`). An odd dot of evaluation then shows
    the byte at the new address, and the next dot judges or stores that byte. In positions 2 and 3 M2
    falls just as such a dot hands evaluation its next address. The write is then lost, and
-   evaluation goes on from where it was, with low bits that `settled_addr` gives. In every other case
+   evaluation goes on from where it was, with low bits that `settled_addr` gives. Dot 65 is an exception: the
+   counter had no step to make for 64 dots, so the next one is ready, and evaluation goes on from there. In every other case
    the written value stands, in all positions but 1 through the step of the next dot as well
    (`holds_addr`). On the 2C02G each change of OAMADDR with its row open copies that row over the
    next (`spoil_rows`). `SpriteState::addr_copies` turns that on, and it is off by default
@@ -1549,8 +1569,10 @@ What is known about the values that differ, and what is not modelled:
   positions than its author's console did ([nondeterminism.md](nondeterminism.md)).
 - **An access to `$2007` that starts in the vertical blank and ends on the pre-render line.**
 - **The picture's own byte** in the dot in which the first of two writes stores.
-- **`$2002`'s low bits** right after a write of 0 to `$2001`, which the chip's I/O latch may still
-  be changing.
+- **`$2002`'s low bits** right after a write of 0 to `$2001`. In positions 2 and 3 the simulation puts bits
+  of the sprite unit's bus into the I/O latch as rendering ends. For less than half a dot two switches join
+  the two there, each 7 units wide, against drivers of 101. On a chip the latch wins by that ratio, and the
+  simulation agrees once it takes the widths into account. ratnes keeps the latch.
 - **A faster memory.** The simulated one answers in 140 ns. With one that answers within half a dot
   (93 ns) some bytes read under a raised ALE are different ones, and so is sometimes the byte that
   the second of two reads in neighbouring cycles returns.

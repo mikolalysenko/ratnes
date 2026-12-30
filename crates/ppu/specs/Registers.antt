@@ -85,16 +85,24 @@ reg_steps_only ppu =
   let in_forced_refresh = t.forced_oam_refresh && leb 265 ppu.scanline && leb ppu.scanline 310 in
   (in_render_line ppu && ppu.rendering_active) || in_forced_refresh
 
+-- The wait for the pulse of a write to `$2004` while the PPU renders, as it enters `addr_held`: it
+-- comes in the dot after the first one whose middle comes after M2 has fallen.
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+abbrev pub reg_step_wait : Moment → ℕ
+reg_step_wait moment = cond (eqb moment.middles 0) 8 (cond (eqb moment.middles 1) 16 32)
+
 -- Writes OAMDATA ($2004). During rendering on visible/pre-render lines, or
 -- during PAL 2C07 forced OAM refresh (scanlines 265..=310; exact write glitch
--- UNPINNED), performs the glitchy coarse increment `(oam_addr + 4) & $FC`
--- (pinned by AccuracyCoin `Address $2004 behavior` subtest A) without writing OAM.
+-- UNPINNED), the byte is not stored. A pulse some dots later makes OAMADDR step (`spr_step_late`),
+-- to the next multiple of four in AccuracyCoin's `Address $2004 behavior` subtest A.
 -- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
 -- https://www.nesdev.org/wiki/Cycle_reference_chart
-abbrev pub reg_write_oam_data : Ppu → ℕ → Ppu
-reg_write_oam_data ppu byte =
+abbrev pub reg_write_oam_data : Ppu → ℕ → Moment → Ppu
+reg_write_oam_data ppu byte moment =
   cond (reg_steps_only ppu)
-    (record ppu { oam_addr = bit_and ((ppu.oam_addr + 4) % 256) 252 })
+    (record ppu { spr = record ppu.spr {
+      addr_held = bit_or (bit_and ppu.spr.addr_held 252) (reg_step_wait moment);
+    } })
     (let val = cond (eqb (bit_and ppu.oam_addr 3) 2) (bit_and byte 227) byte in
      record ppu {
        oam = set ppu.oam ppu.oam_addr val;
@@ -227,8 +235,17 @@ reg_write_scroll ppu byte before moment =
        w = not ppu.w;
      })
 
+-- A write to the high byte of `t` in one of the two dots after `t` was copied to `v`
+-- (`v_copy_delay` is 5 or 4 then): `v` follows it.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUADDR
+abbrev pub reg_copy_again : Ppu → Ppu
+reg_copy_again ppu = record ppu {
+  v = cond (ltb 3 ppu.v_copy_delay) (bit_or (bit_and ppu.v 255) (bit_and ppu.t 65280)) ppu.v;
+}
+
 -- Writes PPUADDR ($2006); ignored during warm-up. `t` follows the bus. The second write reaches `v` in
--- the first dot whose middle comes after M2 has fallen.
+-- the first dot whose middle comes after M2 has fallen. Another write in the next cycle still reaches
+-- it too: `v_copy_delay` is more than 3 in the two dots after the copy.
 -- https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
 -- https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
 abbrev pub reg_write_addr : Ppu → ℕ → ℕ → Moment → Ppu
@@ -241,7 +258,7 @@ reg_write_addr ppu byte before moment =
     (cond (not ppu.w)
       (record ppu {
         t = bit_or (bit_and high 255) ((bit_and byte 63 * 256) % 65536);
-        v = (reg_reload_again (record ppu { t = high })).v;
+        v = (reg_copy_again (reg_reload_again (record ppu { t = high }))).v;
         w = true;
       })
       (record ppu {
@@ -445,7 +462,7 @@ reg_oam_addr_body ppu byte before moment =
     oam = p1.oam;
     oam_addr = byte;
     spr = record p2.spr {
-      eval_from = cond (evaluates && odd) (spr_settled_addr p2 old moment.open_at_rise)
+      eval_from = cond (evaluates && odd) (spr_settled_addr p2 old (moment.open_at_rise || eqb last 65))
         (cond evaluates shown p1.spr.eval_from);
       addr_held = reg_holds_addr moment (evaluates && odd);
     };
@@ -485,7 +502,7 @@ reg_write_with_bus ppu reg byte prev_bus moment c =
   (cond (eqb r 3)
     (reg_write_oam_addr ppu1 byte prev_bus moment, c)
   (cond (eqb r 4)
-    (reg_write_oam_data ppu1 byte, c)
+    (reg_write_oam_data ppu1 byte moment, c)
   (cond (eqb r 5)
     (reg_write_scroll ppu1 byte prev_bus moment, c)
   (cond (eqb r 6)

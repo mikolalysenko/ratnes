@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 import unittest
 
+from exact_delay import _emit_exact_delay
 from harness import RATNES, ines, need
 
 ORG = 0xC000
@@ -96,6 +97,109 @@ class OamStore(unittest.TestCase):
         fill = [0xA2, 0x00, 0x8A, 0x9D, 0x00, 0x02, 0xE8, 0xD0, 0xF9]     # $0200+i = i
         oam = self.oam(fill + [0xA9, 0x02, 0x8D, 0x14, 0x40])
         self.assertEqual(oam, bytes(i & (0xE3 if i & 3 == 2 else 0xFF) for i in range(256)))
+
+
+def rendering(body, wait):
+    """Sprites that are all out of range, F8 11 22 33 again and again, by a DMA; rendering on in the vertical
+    blank; `body` so that it starts `wait` cycles later; rendering off long after; then $2003 = 0 and OAM goes to $0300."""
+    code = bytearray([0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9, 0x00, 0x8D, 0x00, 0x20, 0x8D, 0x01, 0x20])
+    code += bytes([0xA2, 0x00, 0x8A, 0x29, 0x03, 0xA8, 0xB9, 0x00, 0xF0, 0x9D, 0x00, 0x02, 0xE8, 0xD0, 0xF3])
+    _emit_exact_delay(code, 83500)
+    code += bytes([0xA9, 0x00, 0x8D, 0x03, 0x20, 0xA9, 0x02, 0x8D, 0x14, 0x40, 0xA9, 0x1E, 0x8D, 0x01, 0x20])
+    _emit_exact_delay(code, wait)
+    code += bytes(body)
+    code += bytes([0x2C, 0x02, 0x20, 0x2C, 0x02, 0x20, 0x10, 0xFB])       # to the next vertical blank
+    code += bytes([0xA9, 0x00, 0x8D, 0x01, 0x20, 0x8D, 0x03, 0x20, 0xAA])
+    code += bytes([0xAD, 0x04, 0x20, 0x9D, 0x00, 0x03, 0x8D, 0x04, 0x20, 0xE8, 0xD0, 0xF4])
+    at = ORG + len(code)
+    code += bytes([0x4C, at & 0xFF, at >> 8])
+    prg = bytearray(code + bytes(0x4000 - len(code)))
+    prg[0x3000:0x3004] = bytes([0xF8, 0x11, 0x22, 0x33])
+    prg[0x3FFA:] = bytes([ORG & 0xFF, ORG >> 8] * 3)
+    return ines(bytes(prg), bytes(8192))
+
+
+class WhileRendering(unittest.TestCase):
+    """A write to $2004 while the PPU renders. The byte goes nowhere, but OAMADDR moves on, about two dots after the
+    write has ended. In the odd dots of the clear, dots 1 to 63, the write also puts $FF into OAM at OAMADDR.
+
+    The rule is read from the 2C02's netlist, and no console's record is known. These tests hold what it says; the
+    chips' own answers, for each dot and in all four positions, are in tools/hwtests (OAM WRITES, RANDOM OAM)."""
+
+    STY = [0xA0, 0x77, 0x8C, 0x04, 0x20]                                  # LDY #$77; STY $2004
+    LINE = 2700                                                           # cycles from rendering on to a visible line
+
+    def after(self, body, wait, alignment):
+        rom = rendering(body, wait)
+        with tempfile.TemporaryDirectory() as folder:
+            path, movie = os.path.join(folder, "t.nes"), os.path.join(folder, "t.rnm")
+            with open(path, "wb") as f:
+                f.write(rom)
+            with open(movie, "w") as f:
+                f.write(f"rnm 1\nrom-sha256 {hashlib.sha256(rom).hexdigest()}\nregion ntsc\n"
+                        f"power-on.ram fill:00\npower-on.alignment {alignment}\npower-on.dot-offset 0\n"
+                        "port0 gamepad\nport1 none\nport2 none\n" + "f . ........ -\n" * 8)
+            done = subprocess.run([RATNES, "pipe", path, "--movie", movie],
+                                  input=b"step_cycles 140000 00 00\npeek 0300 256\nquit\n",
+                                  capture_output=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        oam = bytes.fromhex(done.stdout.decode().splitlines()[2].split()[-1])
+        plain = bytes([0xF8, 0x11, 0x22, 0x33] * 64)
+        return {i: oam[i] for i in range(256) if oam[i] != plain[i]}
+
+    def test_every_other_cycle_of_the_clear_stores_ff(self):
+        # One line is 113 2/3 cycles, and the clear 21 1/3 of them. A cycle is three dots, so every other write hits an odd dot.
+        for alignment in range(4):
+            hits = []
+            for k in range(114):
+                left = self.after(self.STY, self.LINE + k, alignment)
+                self.assertIn(left, ({}, {0: 0xFF}), (alignment, k))
+                if left:
+                    hits.append(k)
+            with self.subTest(alignment=alignment, hits=hits):
+                self.assertIn(len(hits), (10, 11))
+                steps = [(b - a) % 114 for a, b in zip(hits, hits[1:] + hits[:1])]
+                self.assertEqual(sorted(steps)[:-1], [2] * (len(hits) - 1))
+
+    def test_oamaddr_moves_on_by_four(self):
+        # Two writes seven cycles apart, so that one of them hits an odd dot and the other an even one.
+        twice = self.STY + [0xA5, 0x00, 0x8C, 0x04, 0x20]                 # LDA $00; STY $2004
+        for alignment in range(4):
+            seen = {tuple(self.after(twice, self.LINE + k, alignment).items()) for k in range(114)}
+            with self.subTest(alignment=alignment):
+                self.assertEqual(seen, {(), ((0, 0xFF),), ((4, 0xFF),)})
+
+
+class SecondCopy(unittest.TestCase):
+    """INC $2006, whose first write asks for the copy to v: the second changes v's high half while the copy goes on.
+    In position 0 the copy is over before the CPU's new byte is on the bus. Read from the 2C02's netlist (tools/hwtests, TWICE IN A
+    ROW); no console's record is known. https://www.nesdev.org/wiki/PPU_registers#PPUADDR"""
+
+    def test_inc_2006(self):
+        code = bytearray([0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xE8, 0x8E, 0x00, 0x20, 0x8E, 0x01, 0x20])
+        code += bytes([0x2C, 0x02, 0x20, 0x10, 0xFB] * 3)
+        for high, mark in ((0x21, 0x11), (0x22, 0x22)):                   # [$2121] = $11, [$2221] = $22
+            code += bytes([0xA9, high, 0x8D, 0x06, 0x20, 0xA9, 0x21, 0x8D, 0x06, 0x20, 0xA9, mark, 0x8D, 0x07, 0x20])
+        code += bytes([0xA9, 0x21, 0x8D, 0x06, 0x20, 0xEE, 0x06, 0x20])   # $21 for the high half, then INC $2006
+        code += bytes([0x2C, 0x02, 0x20, 0xAD, 0x07, 0x20, 0xAD, 0x07, 0x20, 0x85, 0x10])
+        at = ORG + len(code)
+        code += bytes([0x4C, at & 0xFF, at >> 8])
+        rom = ines(bytes(code + bytes(0x3FFA - len(code)) + bytes([ORG & 0xFF, ORG >> 8] * 3)), bytes(8192))
+        got = []
+        for alignment in range(4):
+            with tempfile.TemporaryDirectory() as folder:
+                path, movie = os.path.join(folder, "t.nes"), os.path.join(folder, "t.rnm")
+                with open(path, "wb") as f:
+                    f.write(rom)
+                with open(movie, "w") as f:
+                    f.write(f"rnm 1\nrom-sha256 {hashlib.sha256(rom).hexdigest()}\nregion ntsc\n"
+                            f"power-on.ram fill:00\npower-on.alignment {alignment}\npower-on.dot-offset 0\n"
+                            "port0 gamepad\nport1 none\nport2 none\n" + "f . ........ -\n" * 8)
+                done = subprocess.run([RATNES, "pipe", path, "--movie", movie],
+                                      input=b"step_cycles 120000 00 00\npeek 0010 1\nquit\n", capture_output=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            got.append(done.stdout.decode().splitlines()[2].split()[-1])
+        self.assertEqual(got, ["11", "22", "22", "22"])
 
 
 class OnConsoles(unittest.TestCase):

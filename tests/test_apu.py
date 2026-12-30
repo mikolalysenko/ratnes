@@ -780,6 +780,26 @@ class FrameCounterTests(unittest.TestCase):
                 with self.subTest(old=hex(old), new=hex(new), late=late):
                     self.assertEqual(" ".join(got), want)
 
+    def test_4017_written_in_two_neighbouring_cycles(self):
+        """INC $4017 and its like. If the first write waits for 3 cycles, its reset stands, and so do its clocks if it has bit 7;
+        the second gives only the mode. If the first waits for 4, both have the same reset, and the second decides all."""
+        def first_flag(late):
+            """How many cycles after the first of two writes the interrupt flag shows."""
+            for k in range(29825, 29840):
+                if run_apu([f"c {2 + late}", "w 4017 40", "c 1", "w 4017 00", f"c {k - 1}", "r"])[0].upper() == "40":
+                    return k
+
+        def clocks(late, one, two):
+            """How often the two writes clock a length counter that stands at 10."""
+            out = run_apu(["w 4015 01", "w 4000 00", "w 4003 00", f"c {2 + late}", f"w 4017 {one:02x}", "c 1", f"w 4017 {two:02x}",
+                           "c 8", "r"] + ["w 4017 c0", "c 6", "r"] * 12)
+            return 10 - [int(v, 16) & 1 for v in out].index(0)
+
+        self.assertEqual([first_flag(late) for late in (0, 1)], [3 + 29828, 4 + 29828])
+        pairs = [(0x40, 0x40), (0xC0, 0x40), (0x40, 0xC0), (0xC0, 0xC0)]
+        self.assertEqual([clocks(0, *p) for p in pairs], [0, 1, 0, 1])
+        self.assertEqual([clocks(1, *p) for p in pairs], [0, 0, 1, 1])
+
     def test_4017_inhibit_clears_irq(self):
         out = run_apu([
             "w 4017 00",

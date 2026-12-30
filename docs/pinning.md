@@ -296,6 +296,12 @@ are its values.
     parities. **Not checked on a console**, and no document that we know has it. UNPINNED for the 2A07, which gets the same rule.
   - ratnes before 2026-12-30 kept the old mode until the restart, and failed 16 of the 136 tests "FRAME COUNTER" of `tools/hwtests`.
     Synthetic: `test_4017_mode_changes_before_the_reset`, and the ROM itself in `tests/test_hwtests.py`.
+- **Two `$4017` writes in neighbouring cycles**, as in `INC $4017` (`crates/apu/src/frame.rt`):
+  - If the first waits for 3 cycles, its reset comes, and the second makes none of its own. The second's mode is the one
+    that the sequence goes on in. The clocks of bit 7 go by the first, since they ask for the mode of the cycle before.
+  - If the first waits for 4 cycles, both resets fall on the same cycle, and nothing tells them apart.
+  - Read off the 2A03's transistor netlist with `ASL`, `LSR`, `ROR` and `DEC` at both parities. **Not checked on a console.**
+    UNPINNED for the 2A07. ratnes before 2026-12-30 let the second write wait for 4 cycles more in the first case.
 - **The noise's first shift, `NOISE_RESET_TIMER` `4095`** (`crates/apu/src/noise.rt`):
   - No test ROM can see it. In the same simulation the noise's shift register first moves with the 4,096th cycle after
     `/RST` rises, and always in the half of the APU cycle in which the pulses' sequencers move. Synthetic:
