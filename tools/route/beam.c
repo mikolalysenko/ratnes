@@ -747,7 +747,7 @@ int main(int argc, char **argv) {
     }
     const double s = now() - t0, cs = cpu_now() - c0;
     printf("%zu layers, %llu frames in %.2f s: %.0f frames/s, %.0f per second of processor time (playing on %.2f s, choosing %.2f s, playing the winners again %.2f s)\n", depth, (unsigned long long)total, s, (double)total / s, (double)total / cs, t_expand, t_choose, t_follow);
-    if (errors) printf("%llu children were dropped because the machine doesn't model what they do%s\n", (unsigned long long)errors, RT_TIMED ? "" : ", or because their work doesn't fit into a frame");
+    if (errors) printf("%llu children were dropped because the machine doesn't model what they do%s\n", (unsigned long long)errors, RT_TIMED ? "" : ", or because their work doesn't fit into a frame, which lift = clock would play (not on an MMC3)");
     if (others) printf("%zu of %zu winners came out otherwise in the whole program, which decided\n", others, played_again);
     if (stopped) printf("%zu winners were given up: the whole program stops there, or its work doesn't fit into the frame\n", stopped);
     if (!found) printf(l.n ? "no goal in %zu layers\n" : "no goal: nothing was left to try after %zu layers\n", depth);

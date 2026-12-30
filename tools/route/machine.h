@@ -323,13 +323,13 @@ FN void rt_banks(Ctx *c) {
 #elif RT_MAPPER == 1
     /* https://www.nesdev.org/wiki/MMC1: b[0] shift, b[1] count, b[2] control, b[3] and b[4] CHR, b[5] PRG,
      * b[6] the cycles for which a further write is a neighbour of the last one. */
-    const u32 half = RT_PRG > 0x40000 ? (s->b[3] & 16u) * 0x4000u : 0u, size = RT_PRG > 0x40000 ? 0x40000u : (u32)RT_PRG;
+    const u32 upper = RT_PRG > 0x40000 ? (s->b[3] & 16u) * 0x4000u : 0u, size = RT_PRG > 0x40000 ? 0x40000u : (u32)RT_PRG;
     const u32 bank = s->b[5] & 15u, mode = s->b[2] >> 2 & 3u;
     u32 low, high;
     if (mode < 2u) { low = (bank & 14u) * 0x4000u; high = low + 0x4000u; }
     else if (mode == 2u) { low = 0; high = bank * 0x4000u; }
     else { low = bank * 0x4000u; high = size - 0x4000u; }
-    low = half + low % size; high = half + high % size;
+    low = upper + low % size; high = upper + high % size;
     c->map[0] = low; c->map[1] = low + 0x2000u; c->map[2] = high; c->map[3] = high + 0x2000u;
 #elif RT_MAPPER == 4
     /* https://www.nesdev.org/wiki/MMC3: b[0] the byte at 8000, b[1] 1 for horizontal mirroring, b[2] the byte at A001,

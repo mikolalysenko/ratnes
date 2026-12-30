@@ -16,7 +16,8 @@ A question is a text file of "name = value" lines:
   niche  = ram[0xCE] // 16       keep some of each (quota says how many), or auto: found by trying
   ignore = auto 0x200-0x2FF 0x7E0  memory that doesn't make two states different; auto: all that no
                                  frame reads after an earlier one wrote it, as far as tries show
-  lift   = plain                 search with the program alone, without clock, picture and sound,
+  lift   = plain                 search with the program alone, without picture and sound, and without a clock
+                                 if the game does without one; clock: always with it;
                                  or, with the name of a C file, with a step of your own
   reduce = safe                  leave out calls that change nothing (safe), or nothing that
                                  score, goal, dead and niche show (bold)
@@ -410,7 +411,7 @@ class Build:
         return where
 
     def take_plain(self):
-        """The start for plain.h, and does plain.h see the same memory as the whole machine on random walks?"""
+        """The start for plain.h or clock.h, and does it see the same memory as the whole machine on random walks?"""
         where, fast, self.translated = self.goal(), self.translated, False
         start, self.hand = os.path.join(where, 'start.pads'), os.path.join(where, 'start.hand')
         write_pads(start, self.q.start)
@@ -549,7 +550,7 @@ class Build:
             if w[0] == '=': prg[int(w[1])] = int(w[2])
             elif w[1] == '0': self.q.needed.add(int(w[0]))
         self.game.reduce(bytes(prg), 'single instructions' in r.stderr)
-        self.dir, image = os.path.join(where, 'reduced-%s%s' % (self.q.reduce, '-plain' if self.lifted else '')), open(self.image, 'rb').read()
+        self.dir, image = os.path.join(where, 'reduced-%s%s' % (self.q.reduce, '-clock' if self.clock else '-plain' if self.lifted else '')), open(self.image, 'rb').read()
         os.makedirs(self.dir, exist_ok=True)
         self.write('spec.h', self.game.spec())
         self.image = os.path.join(self.dir, 'rom.bin')
