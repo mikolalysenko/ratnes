@@ -42,6 +42,12 @@ typedef struct {
 #define CHOOSING(F) F(clear) F(used) F(look) F(goal_at) F(claim) F(first) F(unique) F(tally) F(narrow) F(set_groups) F(next_group) F(above) F(count) F(gather)
 #define F(name) cl_kernel name;
     CHOOSING(F)
+#if SEEK_SHARE
+#define SHARING(F) F(crowd) F(offer) F(levels) F(note)
+    SHARING(F)
+    cl_mem had, niche, offers; /* as in choose.cl */
+    u32 full;                  /* the table of niches has no room for new ones */
+#endif
 #undef F
     cl_mem rom, whole_rom, pads, states, next, child, pick, came;
     cl_mem table, slot, seen, state, group, bins, won, facts;
@@ -177,6 +183,9 @@ static Gpu *gpu_open(size_t width, u32 quota, size_t seen_slots, int whole) {
     g->whole = g->CreateKernel(all_of_it, "play_all", &e); cl_ok(e, "find a kernel");
 #define F(name) g->name = g->CreateKernel(p, #name, &e); cl_ok(e, "find a kernel");
     CHOOSING(F)
+#if SEEK_SHARE
+    SHARING(F)
+#endif
 #undef F
     fprintf(stderr, "beam: %s, kernels ready after %.1f s (built in %.1f s)\n", name, now() - t, built - t);
     g->width = width;
@@ -209,6 +218,13 @@ static Gpu *gpu_open(size_t width, u32 quota, size_t seen_slots, int whole) {
     g->counts = room((all / 256 + 1) * 4);
     gpu_run(g, g->clear, seen_slots * 2, "mu", g->seen, 0u);
     gpu_run(g, g->clear, quota ? 1u << 20 : 256u, "mu", g->bins, 0u);
+#if SEEK_SHARE
+    g->had = gpu_buffer(g, ctx, CL_RW, HAD_SLOTS * 8ul, 0);
+    g->niche = gpu_buffer(g, ctx, CL_RW, 65536u * 8u, 0);
+    g->offers = gpu_buffer(g, ctx, CL_RW, (LEVELS + 1u) * 4u, 0);
+    gpu_run(g, g->clear, HAD_SLOTS * 2u, "mu", g->had, 0u);
+    gpu_run(g, g->clear, LEVELS + 1u, "mu", g->offers, 0u);
+#endif
     return g;
 }
 static void gpu_put(Gpu *g, const RtState *s) { cl_ok(g->EnqueueWriteBuffer(g->queue, g->states, CL_WAIT, 0, sizeof *s, s, 0, 0, 0), "take the start"); }
@@ -232,6 +248,28 @@ static void gpu_cut(Gpu *g, u32 n, u32 which, u32 niches, u32 bits) {
         gpu_run(g, g->narrow, niches ? 65536u : 1u, "uumm", shift, bits, g->group, g->bins);
     }
 }
+#if SEEK_SHARE
+/* What offer_part and level_part in beam.c do: the states below the last level that fits stay 1, those in it get 7, the others 2.
+ * Returns how many niches the table has. */
+static u32 gpu_levels(Gpu *g, u32 n, size_t width) {
+    u32 offers[LEVELS + 1], level = 0;
+    gpu_run(g, g->clear, 65536u * 2u, "mu", g->niche, 0u);
+    gpu_run(g, g->clear, LEVELS, "mu", g->offers, 0u);
+    gpu_run(g, g->crowd, n, "mmmum", g->child, g->state, g->had, HAD_SLOTS - 1u, g->niche);
+    gpu_run(g, g->offer, 65536u, "mum", g->niche, g->quota, g->offers);
+    cl_ok(g->EnqueueReadBuffer(g->queue, g->offers, CL_WAIT, 0, sizeof offers, offers, 0, 0, 0), "say what the niches offer");
+    while (level < LEVELS - 1u && offers[level] < width) level++;
+    if (level) {
+        gpu_run(g, g->levels, 65536u, "muuum", g->niche, g->quota, level - 1u, 0u, g->group);
+        gpu_cut(g, n, 1u, 1u, 4u);
+        gpu_run(g, g->above, n, "mmuuuum", g->child, g->state, 1u, 1u, 1u, 7u, g->group);
+    }
+    gpu_run(g, g->levels, 65536u, "muuum", g->niche, g->quota, level, 1u, g->group);
+    gpu_cut(g, n, level ? 7u : 1u, 1u, 4u);
+    gpu_run(g, g->above, n, "mmuuuum", g->child, g->state, level ? 7u : 1u, 1u, level ? 7u : 1u, 2u, g->group);
+    return offers[LEVELS];
+}
+#endif
 static void gpu_choose(Gpu *g, Layer *l, size_t width, Facts *out) {
     const u32 n = (u32)(l->n * inputs), blocks = (n + 255u) / 256u, mask = (u32)g->slots - 1u;
     u32 v[F_COUNT] = {0};
@@ -242,14 +280,23 @@ static void gpu_choose(Gpu *g, Layer *l, size_t width, Facts *out) {
     gpu_run(g, g->claim, n, "mmum", g->child, g->table, mask, g->slot);
     gpu_run(g, g->first, n, "mmm", g->child, g->table, g->slot);
     gpu_run(g, g->unique, n, "mmmmum", g->child, g->table, g->slot, g->seen, g->seen_slots ? (u32)g->seen_slots - 1u : 0u, g->state);
+#if SEEK_SHARE
+    const u32 niches = gpu_levels(g, n, width);
+    static const u32 order[] = {1u, 7u, 2u};
+    const u32 orders = 3u;
+#else
+    static const u32 order[] = {1u, 2u};
+    const u32 orders = g->quota ? 2u : 1u;
     if (g->quota) {
         gpu_run(g, g->set_groups, 65536u, "mu", g->group, g->quota);
         gpu_cut(g, n, 1u, 1u, 4u);
         gpu_run(g, g->above, n, "mmuuuum", g->child, g->state, 1u, 1u, 1u, 2u, g->group);
     }
+#endif
     gpu_run(g, g->set_groups, 1u, "mu", g->group, (u32)width);
-    for (u32 which = 1; which <= (g->quota ? 2u : 1u); which++) {
-        if (which == 2u) gpu_run(g, g->next_group, 1u, "mmu", g->group, g->facts, 0u);
+    for (u32 k = 0; k < orders; k++) {
+        const u32 which = order[k];
+        if (k) gpu_run(g, g->next_group, 1u, "mmu", g->group, g->facts, 0u);
         gpu_cut(g, n, which, 0u, 8u);
         gpu_run(g, g->above, n, "mmuuuum", g->child, g->state, which, 0u, 5u, 6u, g->group);
     }
@@ -270,6 +317,10 @@ static void gpu_choose(Gpu *g, Layer *l, size_t width, Facts *out) {
         gpu_run(g, g->gather, blocks, "mmumummu", g->child, g->state, n, g->won, inputs, g->pick, g->seen, seen);
         cl_ok(g->EnqueueReadBuffer(g->queue, g->pick, CL_WAIT, 0, sum * sizeof(Pick), l->pick, 0, 0, 0), "say who won");
     }
+#if SEEK_SHARE
+    if (niches + sum > HAD_SLOTS / 2u) g->full = 1;
+    gpu_run(g, g->note, n, "mmmuum", g->child, g->state, g->had, HAD_SLOTS - 1u, !g->full, g->offers);
+#endif
     l->picked = sum;
     out->frames = v[F_FRAMES]; out->errors = v[F_ERRORS]; out->goals = v[F_GOALS]; out->goal_at = v[F_GOAL_AT];
     out->lost = v[F_LOST]; out->twins = v[F_TWINS]; out->old = v[F_OLD]; out->top = (i32)(v[F_TOP] ^ 0x80000000u);
