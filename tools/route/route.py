@@ -38,6 +38,7 @@ BUTTONS = dict(A=1, B=2, SELECT=4, START=8, SEL=4, ST=8, S=4, T=8, UP=16, DOWN=3
 RUNS = 32 # so many random runs show a reduction what matters
 QUOTA = 3 # so many states of a niche go on, if the question doesn't say
 DECIDES = 80 # `niche = auto`: in so many of 1,000 tries a byte has to change the score to count
+LIFTS = 'no', 'plain', 'clock'
 NUMBERS = dict(width=10000, quota=None, hold=1, frames=1000, more=0, picture=0, seen=256, time=0, memory=4096)
 
 
@@ -199,8 +200,8 @@ class Question:
                     if value not in ('safe', 'bold', 'no'): raise Mistake('reduce is safe, bold or no')
                     self.reduce = value
                 elif name == 'lift':
-                    self.lift = value if value in ('plain', 'no') else self.file(value)
-                    if value not in ('plain', 'no') and not os.path.isfile(self.lift): raise Mistake('lift is plain, no or a file, and there is no file %s' % value)
+                    self.lift = value if value in LIFTS else self.file(value)
+                    if value not in LIFTS and not os.path.isfile(self.lift): raise Mistake('lift is plain, clock, no or a file, and there is no file %s' % value)
                 elif name == 'learn': self.learn = [self.file(v) for v in value.split()]
                 else: raise Mistake('"%s" is not something a question can say' % name)
             except (Mistake, ValueError) as e: raise Mistake('%s, line %d: %s' % (path, n, e))
@@ -326,10 +327,10 @@ class Build:
         self.image = os.path.join(self.dir, 'rom.bin')
         with open(self.image, 'wb') as f: f.write(self.game.image())
         self.plain = self.start = self.image # as it is in the file; as a reduction finds it
-        self.sources = [os.path.join(HERE, n) for n in ('machine.h', 'lifted.h', 'layer.h', 'beam.c', 'again.c', 'gpu.h', 'replay.c', 'reduce.c', 'sense.c', 'slice.h', 'plain.h', 'mmc3.h', 'choose.cl')]
-        self.fast, self.translated, self.whole, self.lifted, self.hand = translated, False, None, False, None
+        self.sources = [os.path.join(HERE, n) for n in ('machine.h', 'lifted.h', 'layer.h', 'beam.c', 'again.c', 'gpu.h', 'replay.c', 'reduce.c', 'sense.c', 'slice.h', 'plain.h', 'clock.h', 'mmc3.h', 'choose.cl')]
+        self.fast, self.translated, self.whole, self.lifted, self.clock, self.hand = translated, False, None, False, False, None
         self.auto = 'auto' in q.text.get('ignore', '').split()
-        self.own = q.lift if q.lift not in ('plain', 'no') else None
+        self.own = q.lift if q.lift not in LIFTS else None
         if not self.game.sound or not self.game.ram_code or self.game.left_out: self.tries(self.dir, '--cover') # raises Needs if it lacks one
         if self.own and q.reduce != 'no': raise Mistake('reduce is for the whole game and for lift = plain')
         if self.own and self.auto: self.find_carried() # what the whole machine carries
@@ -365,7 +366,7 @@ class Build:
 
     def compile(self, name, source, extra, where=None):
         where = where or self.dir
-        flags = ['-march=native', '-w'] + ([] if '-O1' in extra else ['-O3']) + (['-DRT_LIFTED'] if self.translated else []) + (['-DRT_PLAIN'] + (['-DRT_OWN=1'] if self.own else []) if self.lifted else []) + extra
+        flags = ['-march=native', '-w'] + ([] if '-O1' in extra else ['-O3']) + (['-DRT_LIFTED'] if self.translated else []) + (['-DRT_PLAIN'] + ['-DRT_OWN=1'] * bool(self.own) + ['-DRT_CLOCK'] * self.clock if self.lifted else []) + extra
         key = digest(*(self.sources + [os.path.join(self.dir, 'spec.h'), os.path.join(self.dir, 'blocks.inc') if self.translated else 'none', os.path.join(where, 'goal.h'), self.cc, ' '.join(flags)]))
         exe = os.path.join(self.bin, '%s-%s' % (name, key))
         if os.path.exists(exe): os.utime(exe)
@@ -428,6 +429,18 @@ class Build:
         whole, self.image = self.image, os.path.join(self.dir, 'plain.bin')
         self.start = self.image
         with open(self.image, 'wb') as f: f.write(self.game.image())
+        # without the clock states are shorter and more of them are equal, so it is there only where the memory depends on it
+        tried = []
+        for self.clock in [self.q.lift == 'clock'] + [True] * (self.q.lift == 'plain' and self.game.mapper != 4):
+            tried.append(self.compare(exact, whole, where, skip) + (self.clock,))
+            if tried[-1][0]: break
+        fits, same, frames, self.clock = max(tried, key=lambda t: t[:2])
+        self.translated = fast
+        if same * 2 < frames and not self.own or not frames: raise Mistake('lift = %s does not fit this game from here' % (self.q.lift if not self.own else os.path.basename(self.own)))
+
+    def compare(self, exact, whole, where, skip):
+        """Plays random walks on the whole machine and on the lift: (is every byte the same in every frame, frames that are, all)."""
+        size = 2048
         plain = self.compile('plain', 'replay.c', [], where)
         ways, a, b = (os.path.join(where, n) for n in ('ways.pads', 'exact.trace', 'plain.trace'))
         frames = same = 0
@@ -448,11 +461,10 @@ class Build:
                         break
                 same += 1
         for f in (a, b): os.remove(f)
-        self.translated = fast
-        print('lift: %d of %d frames have the same %s as in the whole machine%s%s' % (same, frames, 'memory (as far as the question looks at it)' if self.own else 'memory',
+        print('lift%s: %d of %d frames have the same %s as in the whole machine%s%s' % (' with a clock' if self.clock else '', same, frames, 'memory (as far as the question looks at it)' if self.own else 'memory',
               ', the first differences at ' + ' '.join('%04X' % k for k in sorted(wrong, key=lambda k: -wrong[k])[:12]) if wrong else '',
               '; ended with ' + ', '.join('%s (%d times)' % e for e in ends.items()) if ends else ''), file=sys.stderr)
-        if same * 2 < frames and not self.own or not frames: raise Mistake('lift = %s does not fit this game from here' % ('plain' if not self.own else os.path.basename(self.own)))
+        return not wrong and not ends and frames > 0, same, frames
 
     def judge(self, where):
         """beam.c on the whole machine, one instruction after another."""
@@ -557,7 +569,7 @@ class Build:
 
     def kernels(self):
         """The file with the text of the card's kernels."""
-        text = ('#define RT_LIFTED\n' if self.translated else '') + ('#define RT_PLAIN 1\n' + ('#define RT_OWN 1\n' if self.own else '') if self.lifted else '')
+        text = ('#define RT_LIFTED\n' if self.translated else '') + ('#define RT_PLAIN 1\n' + '#define RT_OWN 1\n' * bool(self.own) + '#define RT_CLOCK 1\n' * self.clock if self.lifted else '')
         text += inlined(os.path.join(HERE, 'layer.cl'), [self.goal()] + ([self.card] if self.translated else []) + [self.dir, HERE])
         kernel = os.path.join(self.bin, 'kernel-%s.cl' % digest(text)) # gpu.h keeps what the card's compiler makes of it beside it
         with open(kernel + '.%d' % os.getpid(), 'w') as f: f.write(text)

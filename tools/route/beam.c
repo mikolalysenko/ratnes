@@ -627,11 +627,13 @@ int main(int argc, char **argv) {
     fclose(f);
     (void)c; (void)dot; (void)get; (void)check; (void)known;
 #else
+    i32 hits = 0; /* for clock.h: how far behind the place of sprite 0 its last hit was */
     if (rt_init(&c, &entire, &first, 0, dot, get)) die("the machine stops at power-on");
     for (size_t i = 1; i < before; i++) {
         rt_context(&c, &entire, &first, start[i][0], start[i][1]);
         const u32 e = rt_frame(&c);
         if (e) { fprintf(stderr, "beam: error %u at %08X in frame %zu of the start\n", e, c.err_at, i); return 2; }
+        if (hand && first.hit) hits = c.hit_dot - first.sprite[0] * (i32)LINE - first.sprite[3];
         if (check && i >= known) seek_on(&first, start[i][0] | (u32)start[i][1] << 8);
     }
     if (check) {
@@ -640,7 +642,7 @@ int main(int argc, char **argv) {
     }
     if (hand) {
         static u8 given[RT_HAND];
-        rt_hand_out(&first, given);
+        rt_hand_out(&first, hits, given);
         if (!(f = fopen(hand, "wb")) || fwrite(given, sizeof given, 1, f) != 1 || fclose(f)) die("cannot write the --hand file");
         return 0;
     }

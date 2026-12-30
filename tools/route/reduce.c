@@ -14,8 +14,8 @@
  *
  * A call matters only to the runs that come past it, so only those are played again.
  *
- * With RT_PLAIN and `bold` slice.h then looks for single instructions that can go. Its result is played on the runs
- * and the tests in the same way.
+ * With RT_PLAIN and `bold` slice.h then looks for single instructions that can go, but not with RT_CLOCK, where the time
+ * that they take counts. Its result is played on the runs and the tests in the same way.
  *
  * Prints the places it has tried, each with 1 if the call can go and 0 if it has to stay, then "= PLACE BYTE" for each
  * byte of the program that is another now, and on stderr the instructions a frame before and after.
@@ -24,11 +24,11 @@
  */
 #define RT_COUNT
 #define RT_COVER
-#if RT_PLAIN
+#if RT_PLAIN && !RT_CLOCK
 #define RT_SLICE
 #endif
 #include "machine.h"
-#if RT_PLAIN /* slice.h wants to know what the question looks at */
+#ifdef RT_SLICE /* slice.h wants to know what the question looks at */
 static u32 slice_saw(u32 at);
 #define RAM_AT(a) s->ram[slice_saw((a) & 0x7FFu)]
 #if RT_WRAM
@@ -188,7 +188,7 @@ static void try_without(u32 k, u32 from) {
     else { how[k] = NEEDED; put_back(calls[k]); }
 }
 
-#if RT_PLAIN
+#ifdef RT_SLICE
 #include "slice.h"
 #endif
 
@@ -245,7 +245,7 @@ int main(int argc, char **argv) {
     entire = rom;
     past = calloc(RUNS_, CALLS_); passes = calloc(RUNS_, CALLS_);
     if (!want || !past || !passes) return 2;
-#if RT_PLAIN
+#ifdef RT_SLICE
     static RtRom unsliced;
     u32 left_out = 0;
     u64 sliced = 0;
@@ -271,7 +271,7 @@ int main(int argc, char **argv) {
         /* A call that came back may lead to others, which nobody has tried. */
         for (u32 k = 0; k < calls_n; k++) if (how[k] == HIDDEN) try_without(k, 0);
         known = runs;
-#if RT_PLAIN
+#ifdef RT_SLICE
         if (bold && !RT_RAM_CODE && !getenv("ROUTE_NO_SLICE")) {
             unsliced = rom;
             left_out = slice();
@@ -290,7 +290,7 @@ int main(int argc, char **argv) {
     for (u32 k = 0; k < calls_n; k++) if (how[k] != HIDDEN) { printf("%u %d\n", calls[k], how[k] == OUT); tried++; out += how[k] == OUT; }
     fprintf(stderr, "%u of %u calls can be left out: %.0f instructions a frame instead of %.0f, over %zu frames of %u runs and %u tests, in %u rounds\n",
             out, tried, (double)all() / (double)played, (double)before / (double)played, played, runs, tests, round_ + 1u);
-#if RT_PLAIN
+#ifdef RT_SLICE
     if (left_out) fprintf(stderr, "%u single instructions can be left out too: %.0f instructions a frame\n", left_out, (double)sliced / (double)played);
 #endif
     for (u32 p = 0; p < RT_PRG; p++) if (rom.prg[p] != entire.prg[p]) printf("= %u %u\n", p, rom.prg[p]);

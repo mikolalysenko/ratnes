@@ -56,6 +56,10 @@ typedef uint64_t u64;
 #ifndef RT_PLAIN
 #define RT_PLAIN 0 /* 1: the program alone, plain.h */
 #endif
+#ifndef RT_CLOCK
+#define RT_CLOCK 0 /* 1, with RT_PLAIN: the program and the console's clock, but no picture, clock.h */
+#endif
+#define RT_TIMED (!RT_PLAIN || RT_CLOCK) /* 1: everything comes in its cycle */
 #ifdef RT_SLICE /* reduce.c, which tries changed programs */
 #undef RT_SLICED
 #define RT_SLICED 1
@@ -67,11 +71,20 @@ typedef uint64_t u64;
 #define RT_SOUND 0 /* 1: the program hears of the sound chip's counters, by $4015 or by their interrupts */
 #endif
 #define RT_MMC3 (RT_MAPPER == 4 && !RT_PLAIN) /* 1: with the board's counter, mmc3.h */
-#define RT_IRQ ((RT_SOUND && !RT_PLAIN) || RT_MMC3) /* 1: something can pull the interrupt line */
+#define RT_IRQ ((RT_SOUND && RT_TIMED) || RT_MMC3) /* 1: something can pull the interrupt line */
 #define RT_BOARD (RT_MAPPER == 4 ? 16 : 8) /* bytes of the board's registers */
 
 #define RT_NEVER 0xFFFFFFFFu
-#define RT_HAND (2048u + RT_WRAM + 13u + RT_BOARD) /* bytes that rt_hand_out writes */
+/* What clock.h needs of the whole machine besides: times, and the state of the sample channel and of the sound's counters. */
+#if RT_SOUND
+#define RT_HEARD(F) F(beat) F(heard) F(frame_irq) F(dmc_irq) F(len[0]) F(len[1]) F(len[2]) F(len[3]) F(on) F(halt) F(five) F(last) F(ack_from) F(ack_to)
+#else
+#define RT_HEARD(F)
+#endif
+#define RT_TIMES(F) F(cyc) F(vbl) F(tick) F(request) F(starts) F(loaded) F(stops) F(frame) F(left) F(length) F(period) F(begin) F(next) \
+    F(flag) F(seen) F(nmi) F(oam) F(bits) F(full) F(kind) F(rate) F(bus) F(hit) F(sprite[0]) F(sprite[1]) F(sprite[2]) F(sprite[3]) RT_HEARD(F)
+#define RT_FOUR(name) + 4u
+#define RT_HAND (2048u + RT_WRAM + 13u + RT_BOARD + 4u + (0u RT_TIMES(RT_FOUR))) /* bytes that rt_hand_out writes */
 #define RT_CHR_RAM (RT_CHR == 0)
 
 typedef struct {
@@ -86,7 +99,7 @@ typedef struct {
 #define RT_STIR 255u
 #define RT_POLL 2u
 
-#if RT_PLAIN
+#if !RT_TIMED
 /* Plain bytes, and between two frames nothing else than what the program can see. */
 typedef struct {
     u8 ram[2048];
@@ -124,12 +137,14 @@ typedef struct {
 #if RT_WRAM
     u8 wram[RT_WRAM];
 #endif
+#if !RT_PLAIN
 #if RT_CHR_RAM
     u8 chr[8192];
 #endif
     u8 nt[2048];
     u8 sprites[256];
     u8 pal[32];
+#endif
     u32 cyc;     /* the first cycle of the next instruction */
     u32 vbl;     /* the dot that sets the next vertical blank flag */
     u32 tick;    /* sample channel: the cycle of the timer's next tick */
@@ -139,20 +154,30 @@ typedef struct {
     u32 stops;   /* ... until this cycle a sample that was just stopped may still stop the processor */
     u32 frame;   /* vertical blanks begun: 0, 1, then 2 or 3 by the frame's parity */
     i32 drawn;   /* the dot of this picture up to which it was followed: 0 is the start of line 0 */
+#if RT_PLAIN
+    i32 hits;    /* clock.h: how many dots after its first one's place sprite 0 is hit, or 0 if it never was */
+#else
     i32 fetched; /* the last line in which sprites were looked up for the next one */
     i32 turned;  /* the last dot in which the program moved the chip's address while the picture was on */
     i32 lit;     /* the dot in which it switched the picture on, in this one */
     i32 looked;  /* the dot up to which the lines were looked at for one with too many sprites */
-    u16 pc, left, length, period, begin, next, v, t, v0;
+    u16 v, t, v0;
+#endif
+    u16 pc, left, length, period, begin, next;
     u8 a, x, y, s, p;
     u8 ctrl, mask, flag, seen, nmi, oam;
     u8 bits, full, kind, rate;
     u8 strobe, shift[2];
-    u8 fine, second, buffer, known, hit, past, oam_at, bus, sprite[4];
+    u8 hit, bus, sprite[4];
     u8 quiet;    /* bit 6 of the last write to $4017: no frame interrupt. Bit 1: its flag is up all the same, for $4015 only */
     u8 b[RT_BOARD]; /* the board's registers, see the boards below */
+#if RT_PLAIN
+    u8 pad_[RT_BOARD == 16 ? 3 : 11];
+#else
+    u8 fine, second, buffer, known, past, oam_at;
     u8 over;     /* the sprite overflow flag */
     u8 pad_[RT_BOARD == 16 ? 10 : 2];
+#endif
 #if RT_SOUND
     i32 beat;      /* frame counter: the cycle at whose end its sequence began */
     u32 heard;     /* ... its clocks at the ends of all cycles before this one are done */
@@ -314,13 +339,14 @@ FN void rt_banks(Ctx *c) {
 #endif
 }
 
-#if RT_PLAIN
+#if !RT_TIMED
 #ifdef RT_SLICE
 static void slice_note(Ctx *c, const Regs *r, u32 place, u32 b0, u32 b1, u32 b2);
 static void slice_pushed(Ctx *c);
 #endif
 #include "plain.h"
 #else
+#if !RT_PLAIN
 /* The byte of video memory at a nametable address. 0: lower, 1: upper, 2: vertical, 3: horizontal. */
 FN u32 rt_mirror(const RtState *s) {
 #if RT_MAPPER == 7
@@ -360,6 +386,7 @@ FN u8 rt_chr(const Ctx *c, u32 a) {
     return c->rom->chr[rt_chr_at(c->s, a) % RT_CHR];
 #endif
 }
+#endif
 
 /* ---- the picture chip's clock */
 
@@ -374,7 +401,13 @@ FN void dots_to(Ctx *c, u32 m) {
     RtState *s = c->s;
     if (s->seen == 3u || !s->frame) return;
     const u32 base = s->vbl - FRAME_DOTS; /* where the last flag rose; it may lie before 0 */
-    if (!(s->seen & 1u) && m >= done_at(base + FLAG_END)) { s->flag = 0; s->seen |= 1u; s->hit = s->over = 0; }
+    if (!(s->seen & 1u) && m >= done_at(base + FLAG_END)) {
+        s->flag = s->hit = 0;
+        s->seen |= 1u;
+#if !RT_PLAIN
+        s->over = 0;
+#endif
+    }
     if (!(s->seen & 2u) && m >= done_at(base + SKIP_AT)) {
         /* blank f belongs to picture f - 1, and the first picture is even */
 #if RT_MMC3
@@ -387,6 +420,12 @@ FN void dots_to(Ctx *c, u32 m) {
     }
 }
 
+/* The dot of this picture that is done by master clock `m`. */
+FN i32 dot_of(const RtState *s, u32 m) { return (i32)((m - 4u) / 4u) - (i32)s->vbl + 241 * (i32)LINE + 1; }
+
+#if RT_PLAIN
+#include "clock.h"
+#else
 /* ---- the picture, as far as sprite 0 goes */
 
 FN void next_column(RtState *s) { s->v = (u16)((s->v & 31u) == 31u ? (s->v & ~31u) ^ 0x400u : s->v + 1u); }
@@ -554,10 +593,9 @@ FN void look_to(Ctx *c, i32 to) {
     s->looked = to;
 }
 
-/* The dot of this picture that is done by master clock `m`. */
-FN i32 dot_of(const RtState *s, u32 m) { return (i32)((m - 4u) / 4u) - (i32)s->vbl + 241 * (i32)LINE + 1; }
+#endif
 
-/* ... and up to the dots done by master clock `m`. */
+/* Follows the picture up to the dots done by master clock `m`. */
 FN void draw(Ctx *c, u32 m) {
     if (!c->s->frame) return;
     dots_to(c, m);
@@ -575,6 +613,7 @@ FN void let_go(RtState *s, u32 *flag, u32 to) {
 #include "mmc3.h"
 #endif
 
+#if !RT_PLAIN
 FN u8 video_read(const Ctx *c, u32 a) {
     const RtState *s = c->s;
     a &= 0x3FFFu;
@@ -732,6 +771,7 @@ FN void write_picture(Ctx *c, u32 reg, u32 v, u32 cyc) {
     }
 }
 
+#endif
 /* The cycle up to which nothing can happen that `run` has to look at. */
 FN u32 quiet_until(const Ctx *c) {
     const RtState *s = c->s;
@@ -1003,14 +1043,18 @@ SLOW u32 stall(RtState *s, u32 op, u32 tail, u32 at, u32 n, u32 upto, u32 *from)
 
 FN u32 rt_place(const Ctx *c, u32 pc) { return c->map[pc >> 13 & 3u] + (pc & 0x1FFFu); }
 
-#if !RT_PLAIN
+#if RT_TIMED
 FN u32 read_status(Ctx *c, u32 cyc) {
     RtState *s = c->s;
     const u32 m = 12u * cyc + 2u, up = done_at(0); (void)up;
     draw(c, m);
+#if RT_PLAIN
+    const u32 rest = (u32)s->hit << 6 | (s->bus & 0x1Fu);
+#else
     s->second = 0;
     if (s->frame) look_to(c, dot_of(s, m + 5u));
     const u32 rest = (u32)s->hit << 6 | (u32)s->over << 5 | (s->bus & 0x1Fu);
+#endif
     const u32 rises = done_at(s->vbl);
     u32 v = s->flag;
     s->flag = 0;
@@ -1046,7 +1090,7 @@ SLOW u32 read_io(Ctx *c, u32 a, u32 cyc) {
     /* Bit 5 is what the chip's inner bus still holds: the address's upper byte, or that of a sample. In plain.h every
      * sound is over. https://www.nesdev.org/wiki/Open_bus_behavior */
     if (a == 0x4015u) {
-#if RT_PLAIN
+#if !RT_TIMED
         return 0;
 #else
         const u32 held = c->held;
@@ -1063,7 +1107,7 @@ SLOW u32 read_io(Ctx *c, u32 a, u32 cyc) {
     return 0;
 }
 
-#if !RT_PLAIN
+#if RT_TIMED
 FN void write_ctrl(Ctx *c, u32 v, u32 cyc) {
     RtState *s = c->s;
     const u32 was = s->ctrl;
@@ -1073,8 +1117,10 @@ FN void write_ctrl(Ctx *c, u32 v, u32 cyc) {
 #if RT_MMC3
     if ((was ^ v) & 0x38u) count_through(c, 3 * (i32)cyc + 1);
 #endif
+#if !RT_PLAIN
     if ((was ^ v) & 0x20u) { look_to(c, dot_of(s, 12u * cyc + 7u)); c->over_at = -1; }
     s->t = (u16)((s->t & 0x73FFu) | (v & 3u) << 10);
+#endif
     s->ctrl = (u8)v;
     if ((was ^ v) & 0x80u) {
         if (v & 0x80u) {
@@ -1172,51 +1218,59 @@ FN u32 rt_wram_on(Ctx *c) {
 FN u32 rt_wram_open(Ctx *c) { return rt_wram_on(c) && !(RT_MAPPER == 4 && (c->s->b[2] & 0x40u)); }
 
 #if !RT_PLAIN
+FN void write_mask(Ctx *c, u32 v, u32 cyc) {
+    RtState *s = c->s;
+    draw(c, 12u * cyc + 7u);
+    if (s->frame > 1u || (s->seen & 1u)) {
+#if RT_MMC3
+        const u32 was = s->mask & 0x18u;
+        if (!was != !(v & 0x18u)) {
+            count_through(c, 3 * (i32)cyc + 1);
+            if (was) set_line(&s->count, s->count.row, 3 * (i32)cyc + 1);
+            else s->count.since = place_of(s, &s->count, 3 * (i32)cyc + 2);
+        }
+#endif
+        if (!(s->mask & 0x18u) != !(v & 0x18u)) {
+            const i32 at = dot_of(s, 12u * cyc + 7u), next = (at / (i32)LINE + 1) * (i32)LINE;
+            look_to(c, at);
+            if ((v & 0x18u) && at > 0) s->looked = next; /* not in the line in which it goes on */
+            if (v & 0x18u) s->lit = at;
+            c->over_at = -1;
+        }
+        s->mask = (u8)v;
+    }
+}
+FN void copy_sprites(Ctx *c, u32 v, u32 cyc) {
+    RtState *s = c->s;
+    /* The processor stands still until the copy is done, so nothing can change what is copied. */
+    draw(c, 12u * cyc + 7u);
+    if (v >= 0x20u || s->oam_at) { rt_fail(c, RT_UNMODELLED, 0x4014u); return; }
+    if (s->frame) look_to(c, dot_of(s, 12u * cyc + 7u));
+    c->over_at = -1;
+#if RT_MMC3
+    count_through(c, 3 * (i32)cyc);
+    c->rows_known = 0;
+#endif
+    for (u32 i = 0; i < 256u; i++) s->sprites[i] = s->ram[(v & 7u) * 256u + i];
+    for (u32 i = 0; i < 4u; i++) s->sprite[i] = s->ram[(v & 7u) * 256u + i];
+    s->bus = s->ram[(v & 7u) * 256u + 255u]; /* the copy goes through $2004 */
+}
+#endif
+
+#if RT_TIMED
 SLOW void write_io(Ctx *c, u32 a, u32 v, u32 cyc) {
     RtState *s = c->s;
     if (a >= 0x8000u) { write_board(c, a, v, cyc, 0); return; }
     if (a < 0x4000u) {
         s->bus = (u8)v;
         if ((a & 7u) == 0u) write_ctrl(c, v, cyc);
-        else if ((a & 7u) == 1u) {
-            draw(c, 12u * cyc + 7u);
-            if (s->frame > 1u || (s->seen & 1u)) {
-#if RT_MMC3
-                const u32 was = s->mask & 0x18u;
-                if (!was != !(v & 0x18u)) {
-                    count_through(c, 3 * (i32)cyc + 1);
-                    if (was) set_line(&s->count, s->count.row, 3 * (i32)cyc + 1);
-                    else s->count.since = place_of(s, &s->count, 3 * (i32)cyc + 2);
-                }
-#endif
-                if (!(s->mask & 0x18u) != !(v & 0x18u)) {
-                    const i32 at = dot_of(s, 12u * cyc + 7u), next = (at / (i32)LINE + 1) * (i32)LINE;
-                    look_to(c, at);
-                    if ((v & 0x18u) && at > 0) s->looked = next; /* not in the line in which it goes on */
-                    if (v & 0x18u) s->lit = at;
-                    c->over_at = -1;
-                }
-                s->mask = (u8)v;
-            }
-        } else if (s->frame > 1u || (s->seen & 1u)) write_picture(c, a & 7u, v, cyc);
+        else if ((a & 7u) == 1u) write_mask(c, v, cyc);
+        else if (s->frame > 1u || (s->seen & 1u)) write_picture(c, a & 7u, v, cyc);
         return;
     }
     if (a == 0x4014u) {
         s->oam = 1;
-        /* The processor stands still until the copy is done, so nothing can change what is copied. */
-        draw(c, 12u * cyc + 7u);
-        if (v >= 0x20u || s->oam_at) rt_fail(c, RT_UNMODELLED, a);
-        else {
-            if (s->frame) look_to(c, dot_of(s, 12u * cyc + 7u));
-            c->over_at = -1;
-#if RT_MMC3
-            count_through(c, 3 * (i32)cyc);
-            c->rows_known = 0;
-#endif
-            for (u32 i = 0; i < 256u; i++) s->sprites[i] = s->ram[(v & 7u) * 256u + i];
-            for (u32 i = 0; i < 4u; i++) s->sprite[i] = s->ram[(v & 7u) * 256u + i];
-            s->bus = s->ram[(v & 7u) * 256u + 255u]; /* the copy goes through $2004 */
-        }
+        copy_sprites(c, v, cyc);
     } else if (a == 0x4016u) {
         if ((v | s->strobe) & 1u) { s->shift[0] = c->pad[0]; s->shift[1] = c->pad[1]; }
         if (c->fork == 1u && s->strobe && !(v & 1u)) c->fork = 2;
@@ -1344,7 +1398,7 @@ SLOW u32 first_read(Ctx *c, u32 a, u32 v, u32 cyc) {
     if (a - 0x2000u < 0x2000u) {
         const u32 reg = a & 7u;
         if (reg == 2u || reg == 7u) return rt_read(c, a, cyc);
-#if RT_PLAIN
+#if !RT_TIMED
         return v;
 #else
         return c->s->bus;
@@ -1358,7 +1412,7 @@ SLOW u32 first_read(Ctx *c, u32 a, u32 v, u32 cyc) {
 #include "lifted.h"
 #endif
 
-#if !RT_PLAIN
+#if RT_TIMED
 /* After the instruction that ended in cycle `cyc`: 1 if an NMI is to be taken, 2 if the vertical blank has
  * begun without one, 0 if the program goes on. */
 FN u32 due(Ctx *c, u32 cyc, u32 early) {
@@ -1370,7 +1424,7 @@ FN u32 due(Ctx *c, u32 cyc, u32 early) {
 }
 #endif
 
-#if !RT_PLAIN
+#if RT_TIMED
 /* Has the processor seen an NMI by cycle `cyc`, in the middle of an interrupt or a BRK? Then that goes to the NMI's
  * vector, and the NMI is used up. https://www.nesdev.org/wiki/CPU_interrupts#Interrupt_hijacking */
 FN u32 nmi_instead(Ctx *c, u32 cyc) {
@@ -1477,7 +1531,7 @@ FN u32 rt_run(Ctx *c) {
 #endif
             b0 = c->rom->prg[place]; b1 = c->rom->prg[place + 1u]; b2 = c->rom->prg[place + 2u];
         } else {
-#if RT_PLAIN
+#if !RT_TIMED
             if (at == RT_BACK) { taken = 3; break; }
 #endif
             if (at < 0x8000u && !(RT_RAM_CODE && at < 0x2000u) && !(RT_WRAM && at >= 0x6000u && rt_wram_on(c))) { rt_fail(c, RT_PC_OPEN, at); break; }
@@ -1531,7 +1585,7 @@ FN u32 rt_run(Ctx *c) {
                 if (over && (info & 0x2000u) && (ad & 0xE007u) == 0x2007u) rt_fail(c, RT_UNMODELLED, ad); /* two in a row */
                 if (c->err) { c->err_at |= at << 16; break; }
                 if (!(info & 0x2000u) || (ad & 0xE007u) != 0x2002u || s->flag) w.wrote = 1;
-#if RT_PLAIN
+#if !RT_TIMED
                 if (two) c->lines = (u8)first_read(c, before, by >> 8, r.cyc - 2u);
                 if ((ad & 0xE007u) == 0x2002u && s->turn && place != RT_NEVER) /* does a loop wait for this hit? */
                     for (u32 i = 3; i < 9u; i++) if (c->rom->wait[place + i] == RT_POLL && r.cyc < hit_near(s)) { r.cyc = hit_near(s); break; }
@@ -1618,7 +1672,7 @@ FN u32 rt_run(Ctx *c) {
             const u32 mark = place != RT_NEVER ? c->rom->wait[place] : 0u;
             u32 till = UNTIL;
             if (!mark) w.at = RT_NEVER;
-#if RT_PLAIN
+#if !RT_TIMED
             else if (mark == RT_STIR) rt_fail(c, RT_UNMODELLED, at);
             else {
                 /* The frame ends when a turn has changed nothing. With $2002 it takes both of its answers. */
@@ -1671,7 +1725,7 @@ FN u32 rt_run(Ctx *c) {
             NOTE(0x100u | s2, start + 4u); s->ram[0x100u | s2] = (u8)(FLAGS_OF(&r) | FB);
             r.sp = (r.sp - 3u) & 0xFFu;
             r.id |= FI;
-#if RT_PLAIN
+#if !RT_TIMED
             const u32 nmi = 0;
 #else
             const u32 nmi = nmi_instead(c, start + 3u);
@@ -1697,7 +1751,7 @@ FN u32 rt_run(Ctx *c) {
             }
         }
         if (UNLIKELY(c->err)) { c->err_at |= at << 16; break; }
-#if RT_PLAIN
+#if !RT_TIMED
         if (taken) break;
 #else
         if (UNLIKELY(r.cyc > ask)) {
@@ -1730,7 +1784,7 @@ FN u32 rt_run(Ctx *c) {
 #else
         if (r.cyc <= stop) continue;
 #endif
-#if defined RT_LATE && !RT_PLAIN
+#if defined RT_LATE && RT_TIMED
         if (s->frame && !(s->seen & 2u)) dots_to(c, 12u * (r.cyc - 1u) + 7u);
         for (u32 i = 0; i < nw; i++)
             if (w_cyc[i] > c->cut && c->late < 8u) { c->late_at[c->late] = w_at[i]; c->late_old[c->late++] = w_old[i]; }
@@ -1760,7 +1814,7 @@ FN u32 rt_run(Ctx *c) {
     return taken;
 }
 
-#if !RT_PLAIN
+#if RT_TIMED
 FN void take_nmi(Ctx *c) {
     RtState *s = c->s;
     u32 from;
@@ -1823,8 +1877,10 @@ FN u32 rt_go(Ctx *c) {
         if (c->err) return c->err;
         if (c->fork == 3u) {
             c->fork = 0;
+#if !RT_PLAIN
             /* looked up once for all inputs: most games have moved their sprites by now */
             if (s->frame && (s->mask & 0x18u) && c->over_at < 0) c->over_at = overflow_after(s, s->looked);
+#endif
             return RT_FORKED;
         }
         if (c->see <= s->cyc - 1u) {
@@ -1842,13 +1898,15 @@ FN u32 rt_go(Ctx *c) {
     count_to(c, &s->count, 241 * (i32)LINE, 0);
     s->b[3] = s->count.latch; s->b[4] = s->count.on; s->b[5] = s->count.reload; s->b[6] = s->count.counter;
 #endif
+#if !RT_PLAIN
     look_to(c, 240 * (i32)LINE);
     c->over_at = -1;
     s->turned = s->lit = TOP;
     s->looked = TOP;
-    s->drawn = TOP;
     s->fetched = -2;
     s->past = 0;
+#endif
+    s->drawn = TOP;
     s->flag = !c->gone;
     s->vbl += FRAME_DOTS;
     s->seen = 0;
@@ -1903,8 +1961,8 @@ FN void rt_choose(Ctx *c, u32 pad1, u32 pad2) {
 
 #ifndef __OPENCL_VERSION__
 #if !RT_PLAIN
-/* What plain.h needs of this machine. */
-FN void rt_hand_out(const RtState *s, u8 *to) {
+/* What plain.h and clock.h need of this machine. hits: see clock.h. */
+FN void rt_hand_out(const RtState *s, i32 hits, u8 *to) {
     u8 *r = to + 2048 + RT_WRAM;
     memcpy(to, s->ram, 2048);
 #if RT_WRAM
@@ -1913,6 +1971,11 @@ FN void rt_hand_out(const RtState *s, u8 *to) {
     const u8 v[13] = {(u8)s->pc, (u8)(s->pc >> 8), s->a, s->x, s->y, s->s, s->p, s->ctrl, s->mask, s->strobe, s->shift[0], s->shift[1], s->quiet};
     memcpy(r, v, 13);
     memcpy(r + 13, s->b, RT_BOARD);
+    r += 13u + RT_BOARD;
+    memcpy(r, &hits, 4);
+#define RT_GIVE(name) { const u32 v_ = (u32)s->name; r += 4; memcpy(r, &v_, 4); }
+    RT_TIMES(RT_GIVE)
+#undef RT_GIVE
 }
 
 /* Power-on with RAM all 0, or as given, up to the first vertical blank. The two numbers say which of
