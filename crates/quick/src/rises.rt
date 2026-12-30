@@ -1,0 +1,119 @@
+//! For how long an MMC3 can't raise its interrupt line in the lines that are to come.
+//!
+//! The board counts how often address line 12 of the picture chip goes up after it was low for three of the
+//! processor's cycles. In a line of the picture with rendering on it is low for so long only while the
+//! patterns of the tiles or those of the sprites are fetched, if they come from the lower half and the
+//! others from the upper one. So where all sprites of a line have their patterns in the same half, the board
+//! counts once in it at most, and not before dot 257. `crates/ppu/specs/Rises.antt` proves that.
+//! https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+#![dialect(Rust)]
+
+use cart::board::mmc3::Mmc3;
+use cart::Board;
+use nes::clock;
+use nes::Nes;
+use ppu::Ppu;
+use crate::{line, look};
+
+/// The cycles in which the line certainly stays as it is: a line of the picture for each clock that the
+/// counter needs but the last, and what comes before dot 257 of the next one. 0 where the chip isn't at
+/// dot 1 of a line of the picture, or where nothing is known of it.
+pub fn cycles(nes: &Nes) -> u32
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    let p = &nes.ppu;
+    if !line::starts(p) || p.dot == 0 || p.sprite_overflow_pending || !look::covers(&nes.cart) {
+        return 0;
+    }
+    let rises = needed(&nes.cart.board, p.ctrl_out & 0x10 != 0);
+    let timing = clock::timing(nes.region);
+    if rises == 0 || nes.clock.ppu_wait > timing.cpu_div || !one_half(p) {
+        return 0;
+    }
+    let lines = 239 - p.scanline as u32;
+    let whole = if rises - 1 < lines { rises - 1 } else { lines };
+    let dots = 341 * whole + 256;
+    ((nes.clock.ppu_wait + dots as u64 * timing.ppu_div - 1) / timing.cpu_div) as u32
+}
+
+/// How often the counter has to be clocked until it is at 0. 0 where that isn't known, and where the line
+/// is up already. If the tiles are in the upper half (`high`), address line 12 has to be high as well: it
+/// is when a line of the picture begins, but for one that comes after rendering was off.
+fn needed(board: &Board, high: bool) -> u32
+    ensures needs { 0 < result → specs.CountsOn result high board.now }
+{
+    match board {
+        Board::Mmc3(b) => clocks_to_go(b, high),
+        _ => 0,
+    }
+}
+
+fn clocks_to_go(b: &Mmc3, high: bool) -> u32
+    ensures needs { 0 < result → specs.NeedsClocks result high b.now }
+{
+    if b.irq_pending || b.is_mcacc() {
+        return 0;
+    }
+    if high && (!b.a12_last || b.a12_low_cycles != 0) {
+        return 0;
+    }
+    if b.irq_counter == 0 || b.irq_reload { b.irq_latch as u32 + 1 } else { b.irq_counter as u32 }
+}
+
+/// Whether the sprites on each line of the picture have their patterns in the same half. With 8 rows
+/// `$2000` picks it for all. With 16 each tile number does, and an empty place counts as tile 255, so there
+/// they all have to be in the upper one.
+/// https://www.nesdev.org/wiki/PPU_OAM#Byte_1
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn one_half(p: &Ppu) -> bool
+    ensures halved { result ≡ true → (high : Bool) × specs.Halved high p.now }
+{
+    if p.ctrl_out & 0x20 == 0 {
+        return true;
+    }
+    let mut i: usize = 0;
+    while i < 64 {
+        if p.oam[4 * i] < 240 && p.oam[4 * i + 1] & 1 == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// How far the picture chip can go so that a line begins where it stops.
+pub struct Turn {
+    /// Whole cycles. 0 where no line begins in time.
+    pub cycles: u32,
+    /// Master clocks of the cycle after them whose dots belong to it as well.
+    pub until: u64,
+}
+
+/// The way to dot 1 of the last line that begins in the `owed` cycles, if the next dot is in them too.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub fn last_line(nes: &Nes, owed: u32) -> Turn
+    ensures within {
+        result.until + specs.ppu_div nes.now.region ≤ (specs.timing_spec nes.now.region).cpu_div
+    }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let wait = nes.clock.ppu_wait;
+    let dot = nes.ppu.dot as u64;
+    let clocks = owed as u64 * length;
+    if wait == 0 || wait > length || dot >= 341 || clocks < wait {
+        return Turn { cycles: 0, until: 0 };
+    }
+    let dots = (clocks - wait) / step + 1;
+    if dots + dot < 343 {
+        return Turn { cycles: 0, until: 0 };
+    }
+    let lines = (dots + dot - 2) / 341;
+    let next = wait + (341 * lines + 1 - dot) * step;
+    let cycles = (next - 1) / length;
+    // The next dot is so far into the cycle after those, and the one before it a dot earlier.
+    let last = (next - cycles * length).saturating_sub(step);
+    let most = length - step;
+    Turn { cycles: cycles as u32, until: if last < most { last } else { most } }
+}

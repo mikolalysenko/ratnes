@@ -20,6 +20,7 @@ pub mod line;
 pub mod look;
 pub mod pages;
 pub mod quiet;
+pub mod rises;
 
 use apu::Apu;
 use apu::held::{self, Held};
@@ -72,6 +73,44 @@ pub fn run_frame(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Outpu
 
 /// Goes on by a block of cycles, or by one where no block can start.
 pub fn advance(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output)
+    requires ahead { specs.Ahead quick.old nes.old input }
+    ensures ahead { specs.Ahead quick.new nes.new input }
+    ensures went {
+        specs.Went input (specs.real quick.old nes.old out.old) (specs.real quick.new nes.new out.new)
+    }
+    ensures shorter {
+        nes.new.counters.vblanks ≡ nes.old.counters.vblanks
+        → specs.to_go quick.new nes.new input < specs.to_go quick.old nes.old input
+    }
+{
+    go_on(nes, quick, input, out);
+    step(nes, quick, input, out);
+}
+
+/// Where no block can start because nobody knows how the next cycles are, the picture chip catches up to the
+/// last line that has begun. From there one can look further ahead on a board that counts in the lines.
+fn go_on(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output)
+    requires ahead { specs.Ahead quick.old nes.old input }
+    ensures ahead { specs.Ahead quick.new nes.new input }
+    ensures stands { specs.real quick.new nes.new out.new ≡ specs.real quick.old nes.old out.old }
+    ensures count { nes.new.counters.vblanks ≡ nes.old.counters.vblanks }
+    ensures closer { specs.to_go quick.new nes.new input ≤ specs.to_go quick.old nes.old input }
+{
+    if quick.owed == 0 || quick.left >= block::LONGEST || !clocks::follows(&nes.cart) {
+        return;
+    }
+    let turn = rises::last_line(nes, quick.owed);
+    if turn.cycles == 0 || turn.cycles >= quick.owed {
+        return;
+    }
+    lag::picture(nes, turn.cycles, out);
+    lag::partway(nes, turn.until, out);
+    quick.owed -= turn.cycles;
+    look_from(nes, quick, input);
+}
+
+/// A block of cycles, or one.
+fn step(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output)
     requires ahead { specs.Ahead quick.old nes.old input }
     ensures ahead { specs.Ahead quick.new nes.new input }
     ensures went {
@@ -143,6 +182,22 @@ fn look_ahead(nes: &Nes, quick: &mut Quick, input: Input)
     ensures heard { quick.new.heard ≡ quick.old.heard }
     ensures ahead { specs.Ahead quick.new nes.now input }
 {
+    look_from(nes, quick, input);
+}
+
+/// The same with the chips behind, each from where it stands. The cycles that the picture chip owes may not
+/// have a vertical blank in them.
+fn look_from(nes: &Nes, quick: &mut Quick, input: Input)
+    requires owing {
+        0 < quick.old.owed
+        → specs.Far (quick.old.owed * (specs.timing_spec nes.now.region).cpu_div) nes.now
+    }
+    ensures same {
+        (quick.new.owed ≡ quick.old.owed) × (quick.new.behind ≡ quick.old.behind)
+        × (quick.new.heard ≡ quick.old.heard)
+    }
+    ensures ahead { specs.Ahead quick.new nes.now input }
+{
     quick.left = 0;
     if input.reset || nes.reset_held || !nes.cpu.sync() {
         return;
@@ -150,11 +205,12 @@ fn look_ahead(nes: &Nes, quick: &mut Quick, input: Input)
     if !quiet::dma_idle(&nes.dma) || !pages::covers(&nes.cart) {
         return;
     }
-    let sound = apu::many::quiet(&nes.apu);
+    let sound = apu::many::quiet(&nes.apu).saturating_sub(quick.behind);
     let beam = quiet::beam_cycles(nes);
-    let board = quiet::board_cycles(&nes.cart);
-    let chips = if sound < beam { sound } else { beam };
-    let left = if chips < board { chips } else { board };
+    let board = quiet::line_cycles(nes);
+    let picture = if beam < board { beam } else { board };
+    let shown = picture.saturating_sub(quick.owed);
+    let left = if sound < shown { sound } else { shown };
     if left < block::LONGEST {
         return;
     }
