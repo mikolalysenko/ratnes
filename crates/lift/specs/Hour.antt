@@ -19,17 +19,18 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.cpu.specs.Cycles use BusOp
 from Rattle.cpu.specs.Instructions use Instr
-from Rattle.lift.specs.Act use Took, fed, looked, steered, tolls
+from Rattle.lift.specs.Act use Took, ended, fed, looked, steered, tolls
 from Rattle.lift.specs.R1 use Idle, Kind, Normal, TakeNmi
 from Rattle.lift.types use act-Act as Act, hour-Hour as Hour
 from RattleGenerated.Prelude use
     Bool, List, [], cond, eqb, false, leb, length, not, true, ◌&&◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌||◌
 
 -- The cycles since the last tick, with those that a sprite DMA still takes, lie from `lo` to
--- `hi`. `loan` is false if there are none of that kind. `seen`: the status register was read
--- since the tick. An NMI can come within so many instructions as `soon` says. `loud`: the sample
--- channel was switched on. `glow`: bit 6 of the status register, as 0 or 64, if a load has found it
--- since the tick, and 1 if nothing is known of it.
+-- `hi`. `loan` is false if there are none of that kind. `seen`: the flag of the vertical blank is
+-- down, since the status register was read behind the tick. An NMI can come within so many
+-- instructions as `soon` says. `loud`: the sample channel was switched on. `glow`: bit 6 of the
+-- status register, as 0 or 64, if a load has found it since the tick. 128 if one has found it up
+-- behind the pre-render line, so that it stays up over the next tick. 1 if nothing is known of it.
 pub record Beat : Type 0 where
     pub lo : ℕ
     pub hi : ℕ
@@ -74,20 +75,38 @@ waning zero _ = 0
 waning (suc n) (Normal _) = n
 waning (suc n) _ = suc n
 
--- What a window leaves of the two marks that both ways of counting have.
-abbrev pub glimpsed : Beat → Bool → List BusOp → Bool
-glimpsed b tick xs = cond tick false (b.seen || looked xs)
+-- The last cycle of a window reads the status register, and a tick in the window came before that
+-- one. If it had not, more cycles would have passed since the last tick than the longest frame has.
+-- Only the calm count is exact enough to tell.
+abbrev pub passed : Beat → List BusOp → Bool
+passed b xs = ended xs && not b.loan && leb 29782 (b.lo + length xs)
+
+-- What a window leaves of the two marks that both ways of counting have. The flag of the vertical
+-- blank comes up at a tick, and a read of the status register takes it down. So it is down behind
+-- a window with a tick if that was `gone` before the read. And a store to the control register is a
+-- cause for an NMI only while the flag is up.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+-- https://www.nesdev.org/wiki/NMI
+abbrev pub glimpsed : Beat → Bool → Bool → List BusOp → Bool
+glimpsed b tick gone xs = cond tick gone (b.seen || looked xs)
 
 abbrev pub expected : Beat → Bool → Kind → List BusOp → ℕ
-expected b tick q xs = cond (entering q) 0 (cond (tick || steered xs) 2 (waning b.soon q))
+expected b tick q xs =
+    cond (entering q) 0 (cond (tick || (steered xs && not b.seen)) 2 (waning b.soon q))
 
 -- The same for bit 6. `sight` is what the window's instruction loads of it from the status
--- register, as 0 or 64, and 1 if there is no such load. It is kept only if that load came before
--- the time at which the flag goes down.
+-- register, as 0 or 64, and 1 if there is no such load. It is kept if that load came before the
+-- time at which the flag goes down. If it came later and has found the flag up, that stays up until
+-- the next time, over the tick in between.
 -- https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+abbrev pub lighted : Beat → ℕ → ℕ
+lighted b sight = cond (eqb sight 64 && leb 2280 b.lo && not b.loan) 128 1
+
 abbrev pub dimmed : Beat → Bool → ℕ → ℕ
 dimmed b tick sight =
-    cond tick 1 (cond (eqb sight 1) b.glow (cond (leb b.hi 2262) sight 1))
+    cond (eqb b.glow 128) (cond tick 64 128)
+        (cond tick 1
+            (cond (eqb sight 1) b.glow (cond (leb b.hi 2262) sight (lighted b sight))))
 
 -- While the channel is silent.
 abbrev pub calm : Beat → Bool → Kind → List BusOp → ℕ → Beat
@@ -96,7 +115,7 @@ calm b tick q xs sight = record {
     hi = cond tick (lesser (b.hi + dearest xs - 29780) (longest (lent b q xs)))
         (lesser (b.hi + dearest xs) (cond (entering q) 3840 (longest (lent b q xs))));
     loan = lent b q xs;
-    seen = glimpsed b tick xs;
+    seen = glimpsed b tick (passed b xs) xs;
     soon = expected b tick q xs;
     loud = false;
     glow = dimmed b tick sight
@@ -108,7 +127,7 @@ brisk b tick q xs = record {
     lo = cond tick (b.lo + length xs - 29781) (b.lo + length xs);
     hi = cond tick (lesser (b.hi + tolls xs - 28287) 29866) (lesser (b.hi + tolls xs) 29866);
     loan = true;
-    seen = glimpsed b tick xs;
+    seen = glimpsed b tick false xs;
     soon = expected b tick q xs;
     loud = true;
     glow = 1
@@ -156,9 +175,10 @@ abbrev pub Still : Beat → Type 0
 Still b =
     (b.lo ≤ 29780 + cond b.loan 513 0) × (b.hi ≤ longest b.loan) × (0 < b.hi) × (b.soon ≤ 2)
 
+-- Bit 6 is not followed while the channel is on.
 abbrev pub Lively : Beat → Type 0
 Lively b =
-    (b.lo ≤ 29780) × (b.hi ≤ 29866) × (0 < b.hi) × (b.soon ≤ 2) × (b.loan ≡ true)
+    (b.lo ≤ 29780) × (b.hi ≤ 29866) × (0 < b.hi) × (b.soon ≤ 2) × (b.loan ≡ true) × (b.glow ≡ 1)
 
 abbrev pub Sound : Beat → Type 0
 Sound b = (b.loud ≡ false → Still b) × (b.loud ≡ true → Lively b)
@@ -179,10 +199,11 @@ Counted frame h k y t b =
     (h.late ≡ false → (k ≡ 0) × (y ≡ 0)) × (h.ticks + k ≤ t) × (h.lo + y ≤ b.lo + 29781 * k)
     × (h.bounded ≡ true → b.hi + frame * k ≤ h.hi + y)
 
+-- A late place says nothing of bit 6: with each tick the clock forgets what a load has found.
 abbrev pub Marked : Hour → Beat → Type 0
 Marked h b =
     (b.loan ≡ true → h.loan ≡ true) × (b.soon ≤ h.soon) × (h.seen ≡ true → b.seen ≡ true)
-    × (h.glow ≢ 1 → b.glow ≡ h.glow)
+    × (h.late ≡ false → h.glow ≢ 1 → b.glow ≡ h.glow)
 
 -- The run stands on some rung `x`.
 abbrev pub Since : ℕ → Hour → ℕ → Beat → Type 0
@@ -201,6 +222,15 @@ widest loan loud = cond loud 29866 (longest loan)
 -- More than one time is possible.
 abbrev pub steep : Hour → Bool
 steep h = h.late && not (eqb h.rung 0)
+
+-- Within how many instructions an NMI can come behind one without a tick.
+abbrev pub waned : Hour → Act → ℕ
+waned h w = cond (w.sets && not h.seen) 2 (h.soon - 1)
+
+-- An instruction reads the status register in its last cycle, and a tick in its window came before
+-- that one.
+abbrev pub Sunk : Hour → Act → Type 0
+Sunk h w = (w.looks ≡ true) × (h.loan ≡ false) × (29782 ≤ h.lo + w.least)
 
 -- What an instruction can cost, with all that it starts.
 abbrev pub price : Bool → Act → ℕ
@@ -247,11 +277,11 @@ Drifted way h w g =
     (t : ℕ) (b : Beat) (i : Instr) (xs : List BusOp) (tick : Bool) (sight : ℕ) → Took xs w →
     way h g t (t + cond tick 1 0) b tick (Normal i) xs sight
 
--- One with a tick.
+-- One with a tick. An instruction that reads the status register does so in its last cycle.
 abbrev pub Landed : Way → Hour → Act → Hour → Type 0
 Landed way h w g =
     (t : ℕ) (b : Beat) (i : Instr) (xs : List BusOp) (sight : ℕ) → h.late ≡ false → Took xs w →
-    way h g t (t + 1) b true (Normal i) xs sight
+    (w.looks ≡ true → ended xs ≡ true) → way h g t (t + 1) b true (Normal i) xs sight
 
 -- The entry to an NMI has seven cycles.
 -- https://www.nesdev.org/wiki/CPU_interrupts
@@ -316,14 +346,28 @@ Vacant loud h = (h.late ≡ false) × (29780 + cond loud 0 (cond h.loan 513 0) <
 -- ============================================================================
 
 -- What a load is sure to find there, as 0 or 64: what the last one found, as long as the flag can
--- not have gone down, and 0 from when it has gone down until the picture is drawn again. 1 if
--- neither is known.
+-- not have gone down, and 0 from when it has gone down until the picture is drawn again. 64 if it
+-- was found up behind that. 1 if none of the three is known.
 abbrev pub Hinted : Hour → Bool → ℕ → Type 0
 Hinted h loud v =
     v ≢ 1 → (loud ≡ false) × ((v ≡ 0) ⊎ (v ≡ 64))
-    × (((h.glow ≡ v) × (top h ≤ 2262))
+    × (((v ≡ 64) × (h.glow ≡ 128))
+        ⊎ ((h.glow ≡ v) × (top h ≤ 2262))
         ⊎ ((v ≡ 0) × (2280 ≤ h.lo) × (h.loan ≡ false) × (top h ≤ 2372)))
+
+-- The mark behind a tick.
+abbrev pub relit : Hour → ℕ
+relit h = cond (eqb h.glow 128) 64 1
+
+-- The same for a load with a tick in its window.
+abbrev pub Lasting : Hour → Bool → ℕ → Type 0
+Lasting h loud v = v ≢ 1 → (loud ≡ false) × (v ≡ 64) × (h.glow ≡ 128)
 
 -- The mark behind an instruction that finds `bit` there.
 abbrev pub marked : Hour → Act → ℕ → ℕ
-marked h w bit = cond w.looks (cond (leb (top h) 2262) bit 1) h.glow
+marked h w bit =
+    cond (eqb h.glow 128) 128
+        (cond w.looks
+            (cond (leb (top h) 2262) bit
+                (cond (eqb bit 64 && leb 2280 h.lo && not h.loan) 128 1))
+            h.glow)

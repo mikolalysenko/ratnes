@@ -56,6 +56,8 @@ const DOWN: u32 = 2280;
 const DRAW: u32 = 2372;
 /// Nothing is known of that flag.
 const OPEN: u8 = 1;
+/// It was found up behind that line, so it stays up until the next one.
+const LIT: u8 = 128;
 
 #[derive(Copy, Clone)]
 pub struct Hour {
@@ -78,7 +80,9 @@ pub struct Hour {
     /// say, the same number for both. Only a late place can be one.
     pub rung: u32,
     /// Bit 6 of the status register, as 0 or 64, if a load has found it since the last tick and
-    /// it can not have changed until `STAY`. 1 if nothing is known of it.
+    /// it can not have changed until `STAY`. 128 if a load has found it up later than `DOWN`: then
+    /// it stays up over the next tick, and is 64 behind it. 1 if nothing is known of it. In a late
+    /// place it says nothing.
     pub glow: u8,
 }
 
@@ -211,17 +215,56 @@ pub(crate) fn hint(h: &Hour, loud: bool) -> u8
     ensures sem { specs.hour.Hinted h.now loud result }
 {
     if loud { return OPEN; }
+    if h.glow == LIT { return 64; }
     if top(h) <= STAY && (h.glow == 0 || h.glow == 64) { return h.glow; }
     if h.lo >= DOWN && !h.loan && top(h) <= DRAW { return 0; }
     OPEN
+}
+
+/// The same for a load with a tick in its window.
+pub(crate) fn lasting(h: &Hour, loud: bool) -> u8
+    ensures sem { specs.hour.Lasting h.now loud result }
+{
+    if !loud && h.glow == LIT { 64 } else { OPEN }
 }
 
 // The mark for bit 6 behind an instruction. `bit` is what a load has found there.
 fn mark(h: &Hour, w: &Act, bit: u8) -> u8
     ensures sem { result ≡ specs.hour.marked h.now w.now bit }
 {
+    if h.glow == LIT { return LIT; }
     if !w.looks { return h.glow; }
-    if top(h) <= STAY { bit } else { OPEN }
+    if top(h) <= STAY { return bit; }
+    if bit == 64 && h.lo >= DOWN && !h.loan { LIT } else { OPEN }
+}
+
+// The mark behind a tick.
+fn kept(h: &Hour) -> u8
+    ensures sem { result ≡ specs.hour.relit h.now }
+{
+    if h.glow == LIT { 64 } else { OPEN }
+}
+
+// ---------------------------------------------------------------------------
+// The flag of the vertical blank
+// ---------------------------------------------------------------------------
+
+/// The instruction reads the status register in its last cycle, and a tick in its window came
+/// before that. So the read has taken the flag down again.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+fn sunk(h: &Hour, w: &Act) -> bool
+    ensures sem { result ≡ true → specs.hour.Sunk h.now w.now }
+{
+    w.looks && !h.loan && h.lo.saturating_add(w.least) > LONG
+}
+
+/// Within how many instructions an NMI can come behind one without a tick. A store to the control
+/// register is no cause for one while the flag is down.
+/// https://www.nesdev.org/wiki/NMI
+fn wane(h: &Hour, w: &Act) -> u8
+    ensures sem { result ≡ specs.hour.waned h.now w.now }
+{
+    if w.sets && !h.seen { 2 } else { h.soon.saturating_sub(1) }
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +294,7 @@ fn pass_calm(h: &Hour, w: &Act, bit: u8) -> Hour
 {
     let lo = h.lo.saturating_add(least(w));
     let hi = lesser(top(h).saturating_add(most(w)), longest(w.feeds));
-    let soon = if w.sets { 2 } else { h.soon.saturating_sub(1) };
+    let soon = wane(h, w);
     let seen = h.seen || w.looks;
     Hour {
         ticks: h.ticks, lo, hi, bounded: true, late: false, loan: w.feeds, soon, seen, rung: 0,
@@ -278,8 +321,8 @@ fn land_calm(h: &Hour, w: &Act) -> Hour
     let hi = lesser(top(h).saturating_add(most(w)).saturating_sub(SHORT), longest(w.feeds));
     let ticks = h.ticks.saturating_add(1);
     Hour {
-        ticks, lo, hi, bounded: true, late: false, loan: w.feeds, soon: 2, seen: false, rung: 0,
-        glow: OPEN,
+        ticks, lo, hi, bounded: true, late: false, loan: w.feeds, soon: 2, seen: sunk(h, w),
+        rung: 0, glow: kept(h),
     }
 }
 
@@ -302,7 +345,7 @@ fn rest_calm(h: &Hour) -> Hour
     let ticks = h.ticks.saturating_add(1);
     Hour {
         ticks, lo, hi, bounded: true, late: false, loan: h.loan, soon: 2, seen: false, rung: 0,
-        glow: OPEN,
+        glow: kept(h),
     }
 }
 
@@ -315,7 +358,7 @@ fn pass_brisk(h: &Hour, w: &Act) -> Hour
 {
     let lo = h.lo.saturating_add(w.least);
     let hi = lesser(top(h).saturating_add(cost(w)), CAP);
-    let soon = if w.sets { 2 } else { h.soon.saturating_sub(1) };
+    let soon = wane(h, w);
     let seen = h.seen || w.looks;
     Hour {
         ticks: h.ticks, lo, hi, bounded: true, late: false, loan: true, soon, seen, rung: 0,
