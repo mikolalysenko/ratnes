@@ -109,7 +109,7 @@ def emit_sums(out, r, pool, sums, cap_ids):
 def emit_gate(r, out):
     start = r.pos
     terms = r.short()
-    if terms > 8:
+    if terms > 16:
         raise ValueError("too many price terms in a gate")
     r.skip(1026 * terms + 12)
     out.write(r.data[start:r.pos])

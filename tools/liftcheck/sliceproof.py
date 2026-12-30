@@ -34,7 +34,7 @@ BOND = struct.Struct("<IIH")
 
 def _table(r):
     terms = r.short()
-    if terms > 8:
+    if terms > 16:
         raise ValueError("too many gate price terms")
     r.skip(1026 * terms + 12)
     r.pool(32)

@@ -881,12 +881,12 @@ class HeaderTests(JointCase):
         self.main.contracts[0].row("load 3").g += 1
         self.refuses_row(0, 0, "note 3", PLACE)
 
-    def test_eight_terms(self):
-        self.joint.terms = [rising(self.joint.cell, 1)] + [falling(0x700 + i, 5) for i in range(7)]
+    def test_sixteen_terms(self):
+        self.joint.terms = [rising(self.joint.cell, 1)] + [falling(0x700 + i, 5) for i in range(15)]
         self.refuses_member(OUTSIDE)                # nobody knows what the others are worth
-        self.joint.terms = [rising(self.joint.cell, 1)] + [(0x700 + i, [5] * 256) for i in range(7)]
+        self.joint.terms = [rising(self.joint.cell, 1)] + [(0x700 + i, [5] * 256) for i in range(15)]
         self.accepts(self.run_it())
-        self.joint.terms.append(rising(0x708, 0))   # one too many
+        self.joint.terms.append(rising(0x710, 0))   # one too many
         self.rejects(self.run_it(), BAD_HEADER)
 
     def test_format(self):

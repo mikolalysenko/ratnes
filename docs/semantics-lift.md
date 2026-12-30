@@ -1805,7 +1805,7 @@ ends its message with `[file of books table=0]`.
 #### A price of several bytes
 
 In format 1 the price of a row is `g` plus one byte. Format 2 has a list of up to
-eight **terms**. A term is an address and a table `f` that says what each of the 256
+sixteen **terms**. A term is an address and a table `f` that says what each of the 256
 values of the byte counts for:
 
 ```text
@@ -1820,12 +1820,12 @@ price is `cost` in [TypedPrice](../crates/lift/specs/TypedPrice.antt).
 | Field of the header | Content |
 |---|---|
 | Magic, format | `RLTJ`, `u32` = 2 |
-| Terms | count `u16`, at most 8; each: address `u16`, then `f[0]` to `f[255]`, each `u32` |
+| Terms | count `u16`, at most 16; each: address `u16`, then `f[0]` to `f[255]`, each `u32` |
 | `d` | `u32` |
 
-Everything after the header is as in format 1. A count above 8 is refused. Any table
-is allowed, and an address may occur in several terms, whose values then add up. Some
-shapes:
+Everything after the header is as in format 1. A count above 16 is refused (a `liftcheck`
+built before 30 December 2026 refuses more than 8). Any table is allowed, and an address
+may occur in several terms, whose values then add up. Some shapes:
 
 | The byte is | `f[v]` |
 |---|---|
