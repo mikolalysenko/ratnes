@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs in the builder's sandbox: the pictures of chosen frames of each ROM in a job list.
 
-Usage: builder_pictures.py JOBS.json [RATNES_BIN]. Writes one tar stream to stdout holding,
+Usage: builder_pictures.py JOBS.json [RATNES_BIN [WORKERS]]. A job holds Start in the frame ranges
+of `start`, or the buttons of each [FIRST, LAST, BYTE] in `pads`. Writes one tar stream to stdout holding,
 for each job, ID.pic (zlib: 61440 little-endian u16 a frame, in order) or ID.err (text).
 """
 import concurrent.futures
@@ -19,10 +20,14 @@ PICTURE = 256 * 240 * 2
 
 
 def rom_file(spec, folder):
-    if not spec.lower().endswith(".zip"):
+    """The path of a .nes file, unpacked into `folder` if `spec` is FILE.zip or FILE.zip:MEMBER."""
+    archive, colon, member = spec.partition(".zip:")
+    if colon:
+        archive += ".zip"
+    elif not spec.lower().endswith(".zip"):
         return spec
-    with zipfile.ZipFile(spec) as z:
-        names = [n for n in z.namelist() if n.lower().endswith(".nes")]
+    with zipfile.ZipFile(archive) as z:
+        names = [member] if member else [n for n in z.namelist() if n.lower().endswith(".nes")]
         if len(names) != 1:
             raise ValueError("%d .nes files in the archive" % len(names))
         path = os.path.join(folder, "game.nes")
@@ -34,11 +39,14 @@ def rom_file(spec, folder):
 def pictures(job, ratnes):
     """The wanted frames, asking for a picture only where one is wanted."""
     wanted = set(job["frames"])
-    held = job["start"]
+    held = job.get("pads") or [(a, b, 8) for a, b in job["start"]]
     commands = []
     for frame in range(1, max(wanted) + 1):
-        pad = "08" if any(a <= frame <= b for a, b in held) else "00"
-        commands.append(("step %s 00\n" if frame in wanted else "step_n 1 %s 00\n") % pad)
+        pad = 0
+        for first, last, buttons in held:
+            if first <= frame <= last:
+                pad |= buttons
+        commands.append(("step %02X 00\n" if frame in wanted else "step_n 1 %02X 00\n") % pad)
     with tempfile.TemporaryDirectory() as folder:
         done = subprocess.run([ratnes, "pipe", rom_file(job["rom"], folder)] + job.get("options", []),
                               input=("".join(commands) + "quit\n").encode(), capture_output=True, timeout=300)
@@ -67,7 +75,8 @@ def main():
     with open(sys.argv[1], encoding="utf-8") as source:
         jobs = json.load(source)
     ratnes = sys.argv[2] if len(sys.argv) > 2 else "/work/build/ratnes-fast"
-    with concurrent.futures.ThreadPoolExecutor(2) as pool, \
+    workers = int(sys.argv[3]) if len(sys.argv) > 3 else 2
+    with concurrent.futures.ThreadPoolExecutor(workers) as pool, \
             tarfile.open(fileobj=sys.stdout.buffer, mode="w|") as tar:
         for name, data in pool.map(lambda job: run(job, ratnes), jobs):
             entry = tarfile.TarInfo(name)
