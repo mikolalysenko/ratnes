@@ -1,0 +1,200 @@
+-- The flag of the sprite 0 hit, by the place of the beam in the frame. It goes up only in lines
+-- of the picture, 0 to 239, and the dot that starts at 89002 (line 261, dot 1) takes it down. So
+-- behind the start of the vertical blank (the dot that starts at 82182) it stays as it is up to
+-- that dot, and from there to the end of the frame it stays down.
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+-- https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌+◌, ◌≤◌
+from Rattle.cart.types use Cart, Ntsc
+from Rattle.lift.crate.proofs.BankDueView use at, dot, spot
+from Rattle.lift.crate.proofs.BankGlowLatch use agree, decayed
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Position use Valid, one
+from Rattle.lift.crate.proofs.R1Reg use rules
+from Rattle.nes.specs.Clock use ppu_div
+from Rattle.nes.specs.NesCycle use run_ppu_loop_spec, run_ppu_spec
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Background use access_lands
+from Rattle.ppu.specs.Pixel use pixel_own_address
+from Rattle.ppu.specs.Ppu use
+    ppu_begin_dot, ppu_end_dot, ppu_finish, ppu_line_body, ppu_reload_v, ppu_tick, ppu_tick_blank,
+    ppu_tick_line, ppu_tick_mask, ppu_tick_pre_render, ppu_tick_sprite_latch
+from Rattle.ppu.specs.Timing use advance_dot_ppu, ppu_is_rendering, region_timing, skip_last_dot
+from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌≡◌, ◌⊎◌
+from std.Bool use true≢false
+from std.Logic use inl, inr
+from std.Path use ap, refl, ◌∙◌
+
+-- A choice between two values that are `u` and `v` under `f`.
+chosen : {A B : Type 0} (b : Bool) (x y : A) (f : A → B) (u v : B) → f x ≡ u → f y ≡ v →
+    f (cond b x y) ≡ cond b u v
+chosen true _ _ _ _ _ left _ = left
+chosen false _ _ _ _ _ _ right = right
+
+-- A choice that is known to fall on the second value.
+other : {A B : Type 0} (b : Bool) (x y : A) (f : A → B) (v : B) → b ≡ false → f y ≡ v →
+    f (cond b x y) ≡ v
+other true _ _ _ _ bad _ = absurd (true≢false bad)
+other false _ _ _ _ _ right = right
+
+-- ---- One dot ----
+
+-- The step of the beam to its next place leaves the flag alone.
+passes : (p : Ppu) (t : RegionTiming) → (advance_dot_ppu p t).sprite0_hit ≡ p.sprite0_hit
+passes p t =
+    let x = (p.dot + 1) % 65536 in
+    let y = (p.scanline + 1) % 65536 in
+    agree (skip_last_dot t p) _ _ (λ (q : Ppu). q.sprite0_hit) p.sprite0_hit refl
+        (agree (leb t.dots_per_line x) _ _ (λ (q : Ppu). q.sprite0_hit) p.sprite0_hit
+            (agree (leb t.lines_per_frame y) _ _ (λ (q : Ppu). q.sprite0_hit) p.sprite0_hit
+                refl refl)
+            refl)
+
+-- So does the PPU's half of an access to $2007 that comes in this dot.
+finishes : (late : Bool) (p : Ppu) (c : Cart) → (ppu_finish late p c).0.sprite0_hit ≡ p.sprite0_hit
+finishes late p c = agree late _ _ (λ (q : Ppu × Cart). q.0.sprite0_hit) p.sprite0_hit refl refl
+
+-- What a dot of a line below the picture does to the flag: only dot 1 of the pre-render line
+-- changes it.
+line-glow : (p : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (v : Video) →
+    ltb line t.visible_lines ≡ false →
+    (ppu_tick_line p line dot t c v).0.sprite0_hit
+        ≡ cond (eqb line t.pre_render_line) (cond (eqb dot 1) false p.sprite0_hit) p.sprite0_hit
+unfolding ppu_line_body
+line-glow p line dot t c v dark =
+    let late = ltb 0 p.ppudata_read_pending && not (ppu_is_rendering p) in
+    let access = access_lands p in
+    let copying = not (eqb p.spr.eval_copy_step 0) in
+    let r = ppu_tick_pre_render p dot c in
+    let b = ppu_tick_blank p line dot t c in
+    let x = ppu_tick_sprite_latch (ppu_reload_v r.0 dot true access) dot
+        p.spr.oam_read_latch copying p.oam_addr p.spr.oam2_addr in
+    other (ltb line t.visible_lines) _ _ (λ (q : Ppu × Cart × Video). q.0.sprite0_hit) _ dark
+        (chosen (eqb line t.pre_render_line) _ _ (λ (q : Ppu × Cart × Video). q.0.sprite0_hit)
+            (cond (eqb dot 1) false p.sprite0_hit) p.sprite0_hit
+            (finishes late x r.1) (finishes late b.0 b.1))
+
+-- Two choices one behind the other, as one.
+merge : (a b o : Bool) → cond a (cond b false o) o ≡ cond (a && b) false o
+merge true _ _ = refl
+merge false _ _ = refl
+
+-- The same for the whole dot, in any region.
+glows : (p : Ppu) (c : Cart) (v : Video) →
+    ltb p.scanline (region_timing p.region).visible_lines ≡ false →
+    (ppu_tick p c v).0.sprite0_hit
+        ≡ cond (eqb p.scanline (region_timing p.region).pre_render_line && eqb p.dot 1)
+            false p.sprite0_hit
+glows p c v dark =
+    let t = region_timing p.region in
+    let q = ppu_begin_dot p in
+    let r = ppu_tick_line q p.scanline p.dot t c v in
+    let e = ppu_end_dot r.0 p.oam_addr r.1 in
+    let m = ppu_tick_mask
+        (record e.0 { pixel = record e.0.pixel { own = pixel_own_address p } }) e.1 in
+    let pre = eqb p.scanline t.pre_render_line in
+    let first = eqb p.dot 1 in
+    let start : q.sprite0_hit ≡ p.sprite0_hit = decayed p in
+    passes m.0 t ∙ line-glow q p.scanline p.dot t c v dark
+        ∙ (λ i. cond pre (cond first false (start i)) (start i))
+        ∙ merge pre first p.sprite0_hit
+
+-- And on an NTSC console by the place of the beam, behind the start of the vertical blank.
+pub glow : (p : Ppu) (c : Cart) (v : Video) → Valid p → 82183 ≤ at p →
+    (ppu_tick p c v).0.sprite0_hit ≡ cond (eqb (at p) 89002) false p.sprite0_hit
+glow p c v ok late =
+    let low : 240 ≤ p.scanline = omega only (late, ok.2) in
+    let below : ltb p.scanline 240 ≡ false = grind only low in
+    let dark : ltb p.scanline (region_timing p.region).visible_lines ≡ false =
+        ap (λ r. ltb p.scanline (region_timing r).visible_lines) ok.0 ∙ below in
+    let pre : (eqb p.scanline (region_timing p.region).pre_render_line && eqb p.dot 1)
+            ≡ eqb (at p) 89002 =
+        ap (λ r. eqb p.scanline (region_timing r).pre_render_line && eqb p.dot 1) ok.0
+            ∙ spot p.scanline p.dot 261 ok.2 in
+    glows p c v dark ∙ ap (λ b. cond b false p.sprite0_hit) pre
+
+-- ---- A run of dots ----
+
+-- Behind the dot that takes the flag down it is down, to the end of the frame.
+abbrev pub Unlit : Ppu → Type 0
+Unlit p = 89003 ≤ at p → p.sprite0_hit ≡ false
+
+-- At most `k` dots lead from `p` to `q`. If they begin behind the start of the vertical blank and
+-- end within the frame, the beam has gone no more than `k` places on, and up to the dot that takes
+-- the flag down it is as it was.
+pub record Calm (k : ℕ) (p q : Ppu) : Type 0 where
+    pub keeps : 82183 ≤ at p → at p + k ≤ 89339 →
+        (at p ≤ at q) × (at q ≤ at p + k) × (at q ≤ 89002 → q.sprite0_hit ≡ p.sprite0_hit)
+    pub unlit : Unlit p → Unlit q
+
+-- What moves neither the beam nor the flag.
+pub rest : (k : ℕ) (p q : Ppu) → at q ≡ at p → q.sprite0_hit ≡ p.sprite0_hit → Calm k p q
+rest k p q same flag = record {
+    keeps = λ late room. (omega only same, omega only same, λ last. flag);
+    unlit = λ old far. flag ∙ old (omega only (same, far))
+}
+
+-- One such way behind another, with `m` dots in both. The sum is an equation of its own, so that
+-- nobody has to compute with the large terms for the three PPU states to see that two types agree.
+pub chain : (k l m : ℕ) (p q r : Ppu) → l + k ≡ m → Calm k p q → Calm l q r → Calm m p r
+chain k l m p q r sum one two = record {
+    keeps = λ late room.
+        let a = one.keeps late (omega only (sum, room)) in
+        let b = two.keeps (omega only (late, a.0)) (omega only (sum, room, a.1)) in
+        (omega only (a.0, b.0), omega only (sum, a.1, b.1), λ last.
+            b.2 last ∙ a.2 (omega only (b.0, last)));
+    unlit = λ old. two.unlit (one.unlit old)
+}
+
+-- A number that is not the place of that dot.
+away : (x : ℕ) → (x ≡ 89002 → ⊥) → eqb x 89002 ≡ false
+away x off = elim (cases-bit (eqb x 89002)) [
+    inr miss ↦ miss
+  | inl here ↦ absurd (off (grind only here)) ]
+
+-- One dot, from what it does to the place of the beam and to the flag.
+moved : (p q : Ppu) → (at q ≡ at p + 1) ⊎ ((89340 ≤ at p) × (at q ≡ 0)) →
+    (82183 ≤ at p → q.sprite0_hit ≡ cond (eqb (at p) 89002) false p.sprite0_hit) → Calm 1 p q
+moved p q move flag = record {
+    keeps = λ late room.
+        let on : at q ≡ at p + 1 = omega only (move, room) in
+        (omega only on, omega only on, λ last.
+            flag late ∙ ap (λ b. cond b false p.sprite0_hit)
+                (away (at p) (λ same. omega only (on, last, same))));
+    unlit = λ old far.
+        let on : at q ≡ at p + 1 = omega only (move, far) in
+        let late : 82183 ≤ at p = omega only (on, far) in
+        elim (cases-bit (eqb (at p) 89002)) [
+          inl hit ↦ flag late ∙ ap (λ b. cond b false p.sprite0_hit) hit
+        | inr miss ↦
+            let apart : at p ≡ 89002 → ⊥ = λ same. grind only (miss, same) in
+            flag late ∙ ap (λ b. cond b false p.sprite0_hit) miss
+                ∙ old (omega only (on, far, apart)) ]
+}
+
+-- So one dot of the PPU is such a way.
+one-dot : (p : Ppu) (c : Cart) (v : Video) → Valid p → Calm 1 p (ppu_tick p c v).0
+one-dot p c v ok = moved p (ppu_tick p c v).0 (dot p c v ok).move (glow p c v ok)
+
+-- And so is a row of at most `k` dots.
+loop : (p : Ppu) (c : Cart) (v : Video) (w t k : ℕ) → Valid p →
+    Calm k p (run_ppu_loop_spec p c v w 4 t k).0
+loop p c v w t zero ok = rest zero p p refl refl
+loop p c v w t (suc k) ok = elim (cases-bit (leb w t)) [
+    inr stop ↦ rw stop (rest (suc k) p p refl refl)
+  | inl move ↦
+        let x = ppu_tick p c v in
+        let z = (run_ppu_loop_spec x.0 x.1 x.2 (w + 4) 4 t k).0 in
+        let tail : Calm k x.0 z = loop x.0 x.1 x.2 (w + 4) t k (one rules p c v ok).1 in
+        let sum : k + 1 ≡ suc k = omega in
+        rw move (chain 1 k (suc k) p x.0 z sum (one-dot p c v ok) tail) ]
+
+-- One of the three runs of the PPU in a console cycle has at most five dots.
+pub count : (n : Nes) (t : ℕ) (o : Output) → n.region ≡ Ntsc → Valid n.ppu →
+    Calm 5 n.ppu (run_ppu_spec n t o).0.ppu
+count n t o region ok =
+    let div : ppu_div n.region ≡ 4 = rw region refl in
+    rw div (loop n.ppu n.cart o.video n.clock.ppu_wait t 5 ok)
