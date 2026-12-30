@@ -6,12 +6,12 @@ places being complete or right. At a place without a block, and wherever a block
 interpreter goes on, and a block does what the interpreter does, to the cycle.
 
 A block follows the program from its first instruction along the way that the run took most often,
-through jumps, calls and returns, for at most `most` instructions. It ends before a write to the board,
+through jumps, calls and returns, for at most `most` instructions. It ends with a write to the board,
 so the banks are the same from its first instruction to its last. The output is made from the game, so
 it stays out of the repository."""
 import array, collections, re
 
-from lift import ALWAYS, LOOK, POLL, STIR
+from lift import ALWAYS, COUNTED, LOOK, POLL, STIR
 from m6502 import CYC, LEN, LOADS, MODES, OPS, RMW, STORES
 
 KIND = dict(OPS)
@@ -22,6 +22,7 @@ STRAIGHT = dict(TAX='x = a; NZ(x);', TAY='y = a; NZ(y);', TXA='a = x; NZ(a);', T
 SHIFT = dict(ASL='cf = m >> 7; m = m << 1 & 0xFFu;', LSR='cf = m & 1u; m >>= 1;', ROL='m = m << 1 | cf; cf = m >> 8; m &= 0xFFu;', ROR='m |= cf << 8; cf = m & 1u; m >>= 1;',
              INC='m = (m + 1u) & 0xFFu;', DEC='m = (m - 1u) & 0xFFu;')
 TAKEN = {0x10: '!(nz & 0x180u)', 0x30: '(nz & 0x180u)', 0x50: '!VF', 0x70: 'VF', 0x90: '!cf', 0xB0: 'cf', 0xD0: '(nz & 0xFFu)', 0xF0: '!(nz & 0xFFu)'}
+MEETS = 32 # so many places in a frame, at most, where the lanes of a card wait for each other: more gain nothing
 LOT = 32  # blocks that stay together when several compilers share the work: engine.c
 SILENT = set(range(0x4000, 0x4010)) | {0x4011}  # writes that only the sound hears
 LENGTHS = {0x4000, 0x4003, 0x4004, 0x4007, 0x4008, 0x400B, 0x400C, 0x400F}  # ... but for the length counters, which $4015 shows
@@ -29,14 +30,15 @@ LENGTHS = {0x4000, 0x4003, 0x4004, 0x4007, 0x4008, 0x400B, 0x400C, 0x400F}  # ..
 
 class Translator:
     """seen: {(place, CPU address): times it ran}. once: each instruction stands in one block only, and a
-    block ends where another one enters. The text is short, and a graphics card's lanes meet again there."""
+    block ends where another one enters. The text is short, and a graphics card's lanes meet again there. plain: the
+    text is for plain.h, where most writes to picture and sound do nothing."""
 
-    def __init__(self, game, seen, most=40, once=False):
-        self.g, self.most, self.waits, self.once = game, most, game.waits(), once
+    def __init__(self, game, seen, most=40, once=False, plain=False):
+        self.g, self.most, self.waits, self.once, self.plain = game, most, game.waits(), once, plain
         # A waiting loop as a whole is the interpreter's: it leaves out the turns that change nothing.
         self.idle = set()
         for p, mark in enumerate(self.waits):
-            if mark in (LOOK, POLL):
+            if mark in (LOOK, POLL) or mark in COUNTED.values():
                 for (q, pc) in [at for at in seen if at[0] == p]:
                     op, mode, arg = game.decode(p)
                     head = arg if OPS[op] == 'JMP' else (pc + 2 + (arg ^ 0x80) - 0x80) & 0xFFFF
@@ -78,8 +80,22 @@ class Translator:
         op, mode, arg = self.g.decode(p)
         if op == ALWAYS: return True
         what = OPS[op]
-        if what in ('BRK', 'CLI', 'PLP', 'RTI') or p in self.idle or (what == 'JMP' and self.waits[p]): return False
-        return not (what in STORES and mode == 'AB' and arg >= 0x8000)
+        return not (what in ('BRK', 'CLI', 'PLP', 'RTI') or p in self.idle or (what == 'JMP' and self.waits[p]))
+
+    def board(self, d):
+        """Is this a write to the board? The banks may be others afterwards."""
+        return OPS.get(d[0]) in STORES and d[1] in ('AB', 'AX', 'AY') and d[2] >= 0x8000
+
+    def silent(self, what, mode, arg): return what in STORES and mode == 'AB' and arg in SILENT and not (self.g.sound and arg in LENGTHS)
+
+    def ends(self, d):
+        """Does a card's block end behind this instruction? What comes next then has to be the start of another one."""
+        op, mode, arg = d
+        what = OPS[op]
+        if self.board(d): return True
+        if mode != 'AB' or not 0x2000 <= arg < 0x6000 or self.silent(what, mode, arg): return False
+        if what not in STORES: return arg not in (0x4016, 0x4017) and not (self.plain and arg < 0x4000 and arg & 7 == 2)
+        return not self.plain or arg in (0x4014, 0x4016) or arg >= 0x4018 or (arg < 0x4000 and arg & 7 == 0)
 
     def need(self, p, pc):
         if (p, pc) not in self.ids:
@@ -93,7 +109,7 @@ class Translator:
         for (p, pc) in self.count:
             d = self.g.decode(p)
             if d and KIND[d[0]] not in ('JMP', 'JMPI', 'RTS', 'JSR', 'BRANCH'): comes.add((p + LEN[d[1]], pc + LEN[d[1]]))
-            if d and self.past(p, pc) == (p, pc) and self.useful(p, pc) and KIND[d[0]] not in ('JMP', 'JMPI', 'RTS', 'JSR', 'BRANCH'): after.add(self.past(p + LEN[d[1]], pc + LEN[d[1]]))
+            if d and self.past(p, pc) == (p, pc) and self.useful(p, pc) and not self.board(d) and KIND[d[0]] not in ('JMP', 'JMPI', 'RTS', 'JSR', 'BRANCH'): after.add(self.past(p + LEN[d[1]], pc + LEN[d[1]]))
         self.heads = set()
         if self.once:
             for (p, pc) in self.count:
@@ -101,9 +117,9 @@ class Translator:
                 to = [arg] if KIND[op] in ('JMP', 'JSR') else [(pc + 2 + (arg ^ 0x80) - 0x80) & 0xFFFF] if KIND[op] == 'BRANCH' else []
                 if KIND[op] == 'JSR': to.append(pc + 3)
                 for t in to: self.heads.add(self.past(self.place(t, p, pc) if t != pc + 3 or (p + 3) % self.g.window else None, t))
-                # behind what a card leaves to the interpreter, which comes back only where a block begins
+                # behind what a card leaves to the interpreter or to its one place for writes: from there it goes on only where a block begins
                 known = self.g.decode(p) and KIND[op] not in ('JMP', 'JMPI', 'RTS', 'JSR', 'BRANCH') and (p + LEN[mode]) % self.g.window
-                if known and (not self.useful(p, pc) or (mode == 'AB' and 0x2000 <= arg < 0x6000 and arg not in (0x4016, 0x4017))) or known and mode == 'AB' and arg == 0x4016 and OPS[op] in STORES:
+                if known and (not self.useful(p, pc) or self.ends((op, mode, arg))):
                     at = self.past(p + LEN[mode], pc + LEN[mode])
                     if at in self.count and self.g.decode(at[0]) and self.useful(*at): self.heads.add(at); self.need(*at)
         for at in sorted({self.past(*at) for at in self.count}):
@@ -228,12 +244,13 @@ class Translator:
                 out.append(s)
                 p, pc = after, nxt
                 continue
-            if what in STORES and mode == 'AB' and arg in SILENT and not (g.sound and arg in LENGTHS):
+            if self.silent(what, mode, arg):
                 spent[-1] += cost; pend += cost
                 out.append('INSTR;')
                 p, pc = after, nxt
                 continue
-            if writes and mode in ('AB', 'AX', 'AY') and arg + (0 if mode == 'AB' else 255) >= 0x8000: leave(pc); break
+            onto = self.board(d)
+            if what in RMW and mode in ('AB', 'AX', 'AY') and arg >= 0x8000: leave(pc); break
             # through a pointer, or to a register
             flush()
             if mode == 'IX': where = 'ad = ZPW((0x%02Xu + x) & 0xFFu);' % arg
@@ -243,14 +260,21 @@ class Translator:
             over = 'over = ((by ^ ad) & 0xFF00u) != 0u;' if reads and not writes and mode in ('IY', 'AX', 'AY') else 'over = 0;'
             kind = 'RMW' if what in RMW else 'READ' if reads else 'WRITE'
             spent[-1] += cost + 1
-            out.append('%s %s %s_%s(0x%04Xu, %du, %s);' % (where, over, kind, 'IO' if mode == 'AB' else 'ANY', pc, cost, act))
+            how = '0x%04Xu, ' % pc + ('0x%04Xu, ' % nxt if kind == 'WRITE' else '') + '%du, %s' % (cost, act)
+            if onto:
+                out.append('%s WRITE_BOARD(%s);' % (where, how))
+                to = self.past(after, nxt) if after is not None else (None, nxt)
+                if to[0] is not None and g.decode(to[0]) and self.useful(*to): self.need(*to)
+                break
+            out.append('%s %s %s_%s(%s);' % (where, over, kind, 'IO' if mode == 'AB' else 'ANY', how))
             check(nxt)
             p, pc = after, nxt
         return out, spent
 
-    def keep(self, share, lines):
+    def keep(self, share, lines, once=b''):
         """Leaves out all but the blocks where the runs spent `share` of their instructions, or the most of
-        `lines` lines. The interpreter has the rest."""
+        `lines` lines. The interpreter has the rest. With what replay --once has written, the first blocks are places where
+        a card's lanes can wait for each other: RT_MEETS in machine.h."""
         ran = {}
         for at, (out, spent) in self.text.items(): ran[at] = self.count[at] * len(out)
         total, sofar, size, stay = sum(ran.values()), 0, 0, set()
@@ -258,13 +282,30 @@ class Translator:
             if not ran[at] or sofar >= share * total or size >= lines: break
             stay.add(at); sofar += ran[at]; size += len(self.text[at][0])
         name = {i: at for at, i in self.ids.items()}
-        number = {at: i + 1 for i, at in enumerate(sorted(stay))}
+        first = self.meetings(once, stay)
+        number = {at: i + 1 for i, at in enumerate(first + sorted(stay - set(first)))}
+        self.meets = len(first)
         def jump(m):
             at = name[int(m.group(1))]
             return 'TO(%d);' % number[at] if at in number else 'LEAVE(0x%04Xu);' % at[1]
         self.text = {at: ([re.sub(r'\bTO\((\d+)\);', jump, l) for l in self.text[at][0]], self.text[at][1]) for at in stay}
         self.ids = number
         return sofar / max(total, 1), size
+
+    def meetings(self, once, blocks):
+        """Blocks that at least half of the frames pass once and next to none more often, in their order, spread over the frame."""
+        a, size = array.array('I', once), len(self.g.prg)
+        if not a: return []
+        if len(a) != 12 * size: raise ValueError('not for this game')
+        most, places = max(a[0::3]), []
+        for at in blocks:
+            k = 3 * (at[0] + (at[1] >> 13 & 3) * size)
+            n, more, where = a[k:k + 3]
+            if 2 * n >= most and 1000 * more <= n: places.append((where, at))
+        out, last = [], None
+        for where, at in sorted(places):
+            if last is None or where >= last + 1000 / MEETS: out.append(at); last = where
+        return out
 
     # -- the file
 

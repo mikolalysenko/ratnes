@@ -2,7 +2,7 @@
  * replay: plays a file of controller inputs on machine.h. The way to compare it with `ratnes`.
  *
  *   replay ROM.bin PADS [--dot-offset N] [--get-first 0|1] [--trace OUT] [--compare TRACE] [--cover OUT] [--repeat N] [--show N]
- *          [--forks N] [--hand FILE] [--carried OUT] [--ways FILE [--then ROM.bin]]
+ *          [--forks N] [--hand FILE] [--carried OUT] [--once OUT] [--ways FILE [--then ROM.bin]]
  *
  * ROM.bin is lift.py's; PADS has one line a frame, "p1 p2" in hex, A in bit 0 to Right in bit 7. A trace
  * has 2,048 bytes of RAM a frame, as `ratnes` has them at the start of each vertical blank. --compare ends
@@ -10,6 +10,8 @@
  * whole frame and once from where the pads are latched, and ends with status 1 if the machines differ.
  * With RT_PLAIN the run begins after the frames of a --hand file (beam.c), not at power-on.
  * --carried: a byte for each place from 0 to 7FFF, 1 if a frame has read there what an earlier one wrote.
+ * --once: which places a frame passes once, as three numbers for each: in how many frames it did, in how many it passed
+ *          more often, and where in the frame that was, on average, in thousandths of the frame's instructions.
  * --ways: from the end of PADS, or from --hand, plays every way in FILE ("way", then two hex numbers for each frame), on
  * the program --then if that is given. --cover and --carried then speak of these ways alone. --cover adds up how often
  * each place of the program ran.
@@ -67,12 +69,22 @@ static u32 forks_agree(const RtState *from, unsigned n, u32 *seed) {
 
 static u32 wrote[0x8000];
 static u8 carried[0x8000], ignored[0x8000];
-static const char *carried_to;
+static const char *carried_to, *once_to;
+#ifdef COVER
+static u32 once[4u * RT_PRG][3];
+#endif
 static int save_cover(const char *path, int status) {
     if (carried_to) {
         FILE *g = fopen(carried_to, "wb");
         if (!g || fwrite(carried, sizeof carried, 1, g) != 1 || fclose(g)) { fprintf(stderr, "cannot write %s\n", carried_to); return 2; }
     }
+#ifdef COVER
+    if (once_to) {
+        for (size_t i = 0; i < 4u * RT_PRG; i++) if (once[i][0]) once[i][2] /= once[i][0];
+        FILE *g = fopen(once_to, "wb");
+        if (!g || fwrite(once, sizeof once, 1, g) != 1 || fclose(g)) { fprintf(stderr, "cannot write %s\n", once_to); return 2; }
+    }
+#endif
     if (!path) return status;
     FILE *f = fopen(path, "wb");
     if (!f || fwrite(cover, 4, 4u * RT_PRG, f) != 4u * RT_PRG || fclose(f)) { fprintf(stderr, "cannot write %s\n", path); return 2; }
@@ -89,6 +101,11 @@ static void *play_some(void *arg) {
     u32 *cover_ = calloc(4u * RT_PRG, 4), *wrote_ = calloc(0x8000, 4);
     u8 *carried_ = calloc(0x8000, 1);
     if (!cover_ || !wrote_ || !carried_) exit(2);
+#ifdef COVER
+    u32 (*once_)[3] = calloc(4u * RT_PRG, sizeof *once_), *path = malloc(RT_PATH * sizeof *path);
+    u8 *times = calloc(4u * RT_PRG, 1);
+    if (!once_ || !path || !times) exit(2);
+#endif
     for (size_t k; (k = __atomic_fetch_add(&next_way, 1, __ATOMIC_RELAXED)) < ways_n; ) {
         RtState s = *ways_from;
         Ctx c;
@@ -98,22 +115,38 @@ static void *play_some(void *arg) {
         c.cover = cover_;
         c.wrote = wrote_;
         c.carried = carried_;
+        c.path = once_to ? path : 0;
 #endif
         for (size_t i = way_at[k]; i < way_at[k + 1]; i++) {
 #ifdef COVER
             c.now = (u32)(i - way_at[k]) + 1u;
+            c.path_n = 0;
 #endif
             rt_context(&c, &rom, &s, way[i][0], way[i][1]);
             const u32 e = rt_frame(&c);
             if (e == RT_UNMODELLED || e == RT_PC_OPEN) __atomic_store_n(&unmodelled, c.err_at | 1u << 31, __ATOMIC_RELAXED);
             if (e) break;
+#ifdef COVER
+            for (size_t j = 0; j < c.path_n; j++) if (times[path[j]] < 2) times[path[j]]++;
+            for (size_t j = 0; j < c.path_n; j++) {
+                u32 *const o = once_[path[j]];
+                if (times[path[j]] == 1) { o[0]++; o[2] += (u32)(1000 * j / c.path_n); } else if (times[path[j]]) o[1]++;
+                times[path[j]] = 0;
+            }
+#endif
         }
     }
     static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&one);
     for (size_t i = 0; i < 4u * RT_PRG; i++) cover[i] += cover_[i];
     for (size_t i = 0; i < 0x8000; i++) carried[i] |= carried_[i];
+#ifdef COVER
+    for (size_t i = 0; i < 4u * RT_PRG; i++) for (u32 j = 0; j < 3u; j++) once[i][j] += once_[i][j];
+#endif
     pthread_mutex_unlock(&one);
+#ifdef COVER
+    free(once_); free(path); free(times);
+#endif
     free(cover_); free(wrote_); free(carried_);
     return 0;
 }
@@ -163,6 +196,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--repeat")) repeat = (unsigned)atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--then")) then = argv[i + 1];
         else if (!strcmp(argv[i], "--carried")) carried_to = argv[i + 1];
+        else if (!strcmp(argv[i], "--once")) once_to = argv[i + 1];
         else if (!strcmp(argv[i], "--hand")) hand = argv[i + 1];
         else if (!strcmp(argv[i], "--ways")) ways = argv[i + 1];
         else if (!strcmp(argv[i], "--forks")) forks = (unsigned)atoi(argv[i + 1]);

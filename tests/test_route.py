@@ -7,7 +7,8 @@ The game for the searches is made here. Right speeds up, A jumps for twelve fram
 to be crossed in the air. Behind it, whoever is fast enough gets faster still. A model in Python tries everything, so
 the fewest frames are known. A routine that only stirs memory of its own stands for the sound.
 
-The kernels for a graphics card are the same source, but no test here runs them: the hosted machines have no card.
+The translated code in its form for a graphics card is compared with `ratnes` too, on the processor. The kernels around it have
+no test here: the hosted machines have no card.
 """
 import contextlib
 import io
@@ -185,6 +186,35 @@ def counted_game(seed, reads=False):
 START = 12
 PIT, SLOPE, END, AIR, FAST = 8, 10, 12, 12, 0x3C
 LATE = 68   # from this frame of the program on, the slope is an ordinary place: only good runs see it, and hardly any random one
+
+
+def waiting_game(seed):
+    """Loops that wait with a time limit: they count their turns with INX, DEX, INY or DEY and give up at 0. The NMI handler
+    waits for the flag of sprite 0 to go and to come again, and the main loop waits for a byte that the handler changes.
+    How far each came goes to $40 and up and into $34, which moves sprite 0. So the hit comes at any time, or never."""
+    rnd = random.Random(seed)
+    lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
+    COUNT = [(0xE8, 0xA2, 0x86), (0xCA, 0xA2, 0x86), (0xC8, 0xA0, 0x84), (0x88, 0xA0, 0x84)]  # the count, its start, its store
+
+    def wait(name, at, look, back):
+        step, start, store = rnd.choice(COUNT)
+        first = [bytes([0xA6 if start == 0xA2 else 0xA4, 0x34])] if rnd.random() < 0.3 else [bytes([start, rnd.choice([0, 0, 1, 2, 0x7F, 0x80, 0xFF, rnd.randrange(256)])])]
+        return first + [(name,), bytes([step]), (0xF0, name + "_")] + look + [(back, name), (name + "_",), bytes([store, at]), h("98 18 65 34 85 34 8A 18 65 34 85 34")]
+    status = lambda: rnd.choice([[h("AD 02 20 29 40")], [h("AD 02 20 29 40 C9 00")], [h("A9 40 2C 02 20")]])
+    reset = asm(0xC000, [
+        h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20 AA"), ("ram",), h("95 00 9D 00 02 CA"), (0xD0, "ram"), lda_sta(0x40, 0x4017),
+        ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
+        h("2C 02 20"), lda_sta(0x20, 0x2006), lda_sta(0, 0x2006), h("AA A0 04"), ("names",), h("8D 07 20 CA"), (0xD0, "names"), h("88"), (0xD0, "names"),
+        lda_sta(0, 0x2005), lda_sta(0, 0x2005), lda_sta(0x1E, 0x2001), lda_sta(0x80, 0x2000),
+        ("idle",), h("A5 1A 85 1B")] + wait("still", 0x40, [h("A5 1A C5 1B")], 0xF0) + [h("E6 35"), (0x4C, "idle")])
+    nmi = asm(0xD000, [
+        h("48 8A 48 98 48 E6 1A"), lda_sta(0, 0x2003), lda_sta(2, 0x4014), h("A2 01 8E 16 40 CA 8E 16 40 A0 08"),
+        ("pad",), h("AD 16 40 4A 26 04 88"), (0xD0, "pad"), h("A2 3F"), ("busy",), h("8A 65 34 95 80 CA"), (0xD0, "busy")] + wait("gone", 0x41, status(), 0xD0) + wait("here", 0x42, status(), 0xF0) + wait("more", 0x43, status(), 0xF0)
+        + [h("A5 34 45 04 29") + bytes([rnd.choice([0x1F, 0x3F, 0x7F, 0xFF])]) + h("8D 00 02 68 A8 68 AA 68 40")])
+    prg = bytearray(rnd.randrange(256) for _ in range(0x4000))
+    for at, code in ((0xC000, reset), (0xD000, nmi), (0xFFFA, h("00 D0 00 C0 00 D0"))):
+        prg[at - 0xC000:at - 0xC000 + len(code)] = code
+    return harness.ines(bytes(prg), bytes([255] * 0x2000))
 
 
 def walker(long=False, wind=False, gate=False):
@@ -434,6 +464,7 @@ class RouteTests(unittest.TestCase):
         harness.need_c()
         cls.dir = tempfile.TemporaryDirectory()
         cls.best = fewest()
+        cls.meets = [] # how many places to wait at the machines had
 
     @classmethod
     def tearDownClass(cls):
@@ -453,7 +484,7 @@ class RouteTests(unittest.TestCase):
     # -- the machine
 
     def machine(self, image, seed, phase=(0, 0)):
-        """replay.c for one image, once with the interpreter and once with translated code, against `ratnes`."""
+        """replay.c for one image, with the interpreter and with translated code in both of its forms, against `ratnes`."""
         d = self.path("m%d" % len(os.listdir(self.dir.name)))
         os.mkdir(d)
         at = lambda n: os.path.join(d, n)
@@ -462,6 +493,10 @@ class RouteTests(unittest.TestCase):
         given = inputs(seed)
         with open(at("g.pads"), "w") as f:
             f.write("".join("%02X %02X\n" % p for p in given))
+        with open(at("one"), "w") as f:
+            f.write("00 00\n")
+        with open(at("way"), "w") as f:
+            f.write("way\n" + "".join("%02X %02X\n" % p for p in given))
         with open(at("g.ram"), "wb") as f:
             f.write(self.theirs(at("g.nes"), given, phase))
         g = lift.Game(at("g.nes"), ram_code=True, phase=phase, wram=True)
@@ -482,6 +517,20 @@ class RouteTests(unittest.TestCase):
         out = subprocess.run([at("fast"), at("lifted.bin"), at("g.pads"), "--compare", at("g.ram"), "--forks", "3"], capture_output=True, text=True, timeout=300)
         self.assertIn("%d frames equal" % FRAMES, out.stdout, "seed %d, translated" % seed)
         self.assertGreater(float(re.search(r"([\d.]+) % of them", out.stdout).group(1)), 5.0)
+        # the form for a graphics card, whose lanes wait for each other at some places
+        subprocess.run([at("plain"), at("rom.bin"), at("one"), "--ways", at("way"), "--cover", at("cover"), "--once", at("once")], check=True, capture_output=True, timeout=300)
+        t = translate.Translator(g, translate.seen_in(at("cover"), len(g.prg)), 200, once=True)
+        t.run()
+        with open(at("once"), "rb") as f:
+            t.keep(0.9999, 2000, f.read())
+        t.write(at("blocks.inc"))
+        with open(at("card.bin"), "wb") as f:
+            f.write(g.image() + t.index())
+        build("card", "-DRT_LIFTED", "-DRT_CARD=1", "-DRT_MEETS=%d" % t.meets, "-DRT_STORE=%d" % (len(t.text) + 1))
+        out = subprocess.run([at("card"), at("card.bin"), at("g.pads"), "--compare", at("g.ram"), "--forks", "3"], capture_output=True, text=True, timeout=300)
+        self.assertIn("%d frames equal" % FRAMES, out.stdout, "seed %d, translated for a card" % seed)
+        self.meets.append(t.meets)
+        return g
 
     def test_the_clock_is_that_of_ratnes(self):
         for seed in range(4):
@@ -500,6 +549,10 @@ class RouteTests(unittest.TestCase):
         # in 7 a sample's byte comes in the very cycle in which the channel needs it
         for seed in range(10):
             self.machine(open_game(seed), seed, (seed % 3, seed // 2 % 2))
+
+    def test_loops_with_a_time_limit_are_those_of_ratnes(self):
+        for seed in range(8):
+            self.assertTrue(set(lift.COUNTED.values()) & set(self.machine(waiting_game(seed), seed, (seed % 3, seed // 2 % 2)).waits()))
 
     def test_the_board_s_interrupts_are_those_of_ratnes(self):
         for seed in range(16):
@@ -583,11 +636,11 @@ class RouteTests(unittest.TestCase):
         if os.path.exists(self.path("q.fm2")):
             os.remove(self.path("q.fm2"))
 
-    def search(self, more, *args, first=True):
+    def search(self, more, *args, first=True, form=""):
         self.write(more)
         out = self.path("q.fm2")
         r = subprocess.run([sys.executable, "-B", os.path.join(ROUTE, "route.py"), "search", self.path("q.txt"), "--every", "10", *args],
-                           env=dict(os.environ, ROUTE_CACHE=self.path("cache")), capture_output=True, text=True, timeout=600)
+                           env=dict(os.environ, ROUTE_CACHE=self.path("cache"), ROUTE_FORM=form), capture_output=True, text=True, timeout=600)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         if self.best is None:
             self.best = int(re.search(r"goal after (\d+) inputs", r.stdout).group(1))
@@ -617,6 +670,8 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(one, five)
         self.assertEqual(one, self.layers(self.search(more, "--interpret")))
         self.assertEqual(one, self.layers(self.search(more + "lift = plain\n")))
+        self.assertEqual(one, self.layers(self.search(more, form="card")))
+        self.assertEqual(one, self.layers(self.search(more + "lift = plain\n", form="card")))
 
     def test_memory_that_carries_nothing(self):
         text = self.search("width = 200000\nlift = plain\nignore = auto 0x1A 0x70-0x7F\n")

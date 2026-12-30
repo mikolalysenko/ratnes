@@ -13,6 +13,7 @@ from tools.kit import image
 BOARDS = {0: (lambda s: False, 0x8000), 1: (lambda s: False, 0x4000), 2: (lambda s: s != 1, 0x4000), 3: (lambda s: s != 1, 0x8000), 4: (lambda s: False, 0x2000), 7: (lambda s: s == 2, 0x8000),
           11: (lambda s: s == 2, 0x8000), 34: (lambda s: True, 0x8000), 66: (lambda s: True, 0x8000)}
 LOOK, POLL, STIR = 1, 2, 255   # the marks at waiting loops, as in machine.h
+COUNTED = dict(INX=3, DEX=4, INY=5, DEY=6) # the same for one that gives up when this instruction has brought a register to 0
 ALWAYS = 0x80                  # in a program that slice.h has changed: a branch that is always taken
 
 
@@ -115,20 +116,28 @@ class Game:
         return self.waits_of[1]
 
     def looks(self, t, end):
-        """LOOK or POLL if the loop from t to the jump at `end` only looks at memory (or at $2002) and settles after a turn, else 0."""
-        q, wrote, needs, mark = t, set(), set(), LOOK
+        """LOOK or POLL if the loop from t to the jump at `end` only looks at memory (or at $2002) and settles after a turn, else 0.
+        One of COUNTED if it also counts its turns in a register, and nothing but a branch at 0 depends on that."""
+        q, wrote, needs, mark, count, counted = t, set(), set(), LOOK, 0, ''
         while q <= end:
             d = self.decode(q)
             if not d: return 0
             op, mode, arg = d
             what = OPS[op]
+            if what in COUNTED and not count:
+                count, counted = COUNTED[what], what[2].lower() + 'n'
+                if counted[0] in wrote | needs: return 0
+                wrote.add('z'); q += LEN[mode]
+                continue
             if what not in EFFECT or (q != end and what == 'JMP'): return 0
             if what in LOADS and mode == 'AB' and arg & 0xE007 == 0x2002: mark = POLL
             elif what in LOADS and mode not in ('IMM', 'ZP') and not (mode == 'AB' and (arg < 0x2000 or arg >= 0x8000)): return 0
             reads, writes = EFFECT[what] if what != 'BRANCH' else (FLAG_OF[op >> 6], '')
+            if set(reads) & set(counted) or counted[:1] in tuple(writes): return 0
+            counted = counted.replace('n', '') if 'n' in writes else counted
             needs |= set(reads) - wrote
             wrote |= set(writes)
-            if q == end: return 0 if needs & wrote else mark
+            if q == end: return 0 if needs & wrote or 'n' in counted or (count and 'z' in needs) else count or mark
             q += LEN[mode]
         return 0
 

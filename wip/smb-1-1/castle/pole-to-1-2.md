@@ -4,10 +4,11 @@ Checked on 30 December 2026 by the proved `liftcheck` of hosted run
 [`51712393736`](https://github.com/mikolalysenko/ratnes/actions/runs/51712393736)
 (SHA-256 `5356febc3f44…`).
 
-This is a section on its own, with the game clock, for three touches of the pole. The bound for the
-whole game, [1,421 frames](../../../docs/optimality.md#the-1421-frame-check), has the same way in
-another form: for every touch that the sections before it allow, but without the clock. There this
-part counts 651 frames. Both together are the next step.
+This is a section on its own, for three touches of the pole. The bound for the whole game,
+[1,803 frames](../../../docs/optimality.md#the-1803-frame-check), has the same way for every touch
+that the sections before it allow, and with the clock as well. There this part counts 1,042 frames,
+because on the cheapest way that the books can’t rule out yet the clock still has 391 units at the
+touch.
 
 ## What is proved
 

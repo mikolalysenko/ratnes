@@ -307,6 +307,7 @@ class Build:
     """The programs for one question. A reduced one is made of another, by `reduced`."""
     def __init__(self, q, translated=True, **more):
         self.q, self.more = q, more
+        self.as_card = os.environ.get('ROUTE_FORM') == 'card' # the processor runs the translated code in its form for a card: for the tests
         self.game = lift.Game(q.rom, phase=q.phase, **more)
         if self.game.left_out and any('wram' in str(v) for v in q.text.values()): raise Needs('wram')
         home = os.path.join(cache(), self.game.sha[:16])
@@ -366,13 +367,15 @@ class Build:
 
     def compile(self, name, source, extra, where=None):
         where = where or self.dir
-        flags = ['-march=native', '-w'] + ([] if '-O1' in extra else ['-O3']) + (['-DRT_LIFTED'] if self.translated else []) + (['-DRT_PLAIN'] + (['-DRT_OWN=1'] if self.own else []) if self.lifted else []) + extra
-        key = digest(*(self.sources + [os.path.join(self.dir, 'spec.h'), os.path.join(self.dir, 'blocks.inc') if self.translated else 'none', os.path.join(where, 'goal.h') if source != 'replay.c' else 'none', self.cc, ' '.join(flags)]))
+        as_card = self.translated and self.as_card
+        blocks = os.path.join(self.card if as_card else self.dir, 'blocks.inc')
+        flags = ['-march=native', '-w'] + ([] if '-O1' in extra else ['-O3']) + (['-DRT_LIFTED'] if self.translated else []) + (['-DRT_CARD=1', '-DRT_MEETS=%d' % self.meets, '-DRT_STORE=%d' % self.store] if as_card else []) + (['-DRT_PLAIN'] + (['-DRT_OWN=1'] if self.own else []) if self.lifted else []) + extra
+        key = digest(*(self.sources + [os.path.join(self.dir, 'spec.h'), blocks if self.translated else 'none', os.path.join(where, 'goal.h') if source != 'replay.c' else 'none', self.cc, ' '.join(flags)]))
         exe = os.path.join(self.bin, '%s-%s' % (name, key))
         if os.path.exists(exe): os.utime(exe); return exe
-        apart = source in ('beam.c', 'again.c', 'sense.c')
+        apart = source in ('beam.c', 'again.c', 'sense.c') and not as_card
         parts = self.engine([f for f in flags if f not in ('-shared', '-fPIC', '-fvisibility=hidden')]) if apart else []
-        self.compilers([(exe, flags + ['-DRT_ELSEWHERE'] * apart + ['-I' + where, '-I' + self.dir, '-I' + HERE, os.path.join(HERE, source)] + parts + ['-lm', '-ldl', '-lpthread'])])
+        self.compilers([(exe, flags + ['-DRT_ELSEWHERE'] * apart + ['-I' + where] + (['-I' + self.card] if as_card else []) + ['-I' + self.dir, '-I' + HERE, os.path.join(HERE, source)] + parts + ['-lm', '-ldl', '-lpthread'])])
         return exe
 
     def engine(self, flags):
@@ -397,26 +400,30 @@ class Build:
 
     def translate(self):
         """Which places the game runs, from the start of the question and from the movies to learn from."""
-        seen = translate.seen_in(self.tries(self.dir, '--cover'), len(self.game.prg))
+        once = os.path.join(self.dir, 'tries.once')
+        seen = translate.seen_in(self.tries(self.dir, '--cover', '--once', once), len(self.game.prg))
+        with open(once, 'rb') as f: once = f.read()
         self.translated = True
-        t = translate.Translator(self.game, seen)
+        t = translate.Translator(self.game, seen, plain=self.lifted)
         t.run()
         tmp = os.path.join(self.dir, 'blocks.new')
         t.write(tmp)
         os.replace(tmp, os.path.join(self.dir, 'blocks.inc'))
         self.image = os.path.join(self.dir, 'lifted.bin')
         with open(self.image, 'wb') as f: f.write(self.game.image() + t.index())
-        t = translate.Translator(self.game, seen, 200, once=True)
+        t = translate.Translator(self.game, seen, 200, once=True, plain=self.lifted)
         t.run()
         # what a card has to interpret costs it dearly, but its compiler takes half a minute for all: only a long search gets that back
         n = self.q.numbers
         far = n['width'] * len(self.q.pads) * n['frames']
-        self.hot = t.keep(0.9999, int(os.environ.get('ROUTE_LINES', 16000 if far > 2e9 and self.lifted else 8000 if far > 3e8 else 2000)))
+        self.hot = t.keep(0.9999, int(os.environ.get('ROUTE_LINES', 16000 if far > 2e9 and self.lifted else 8000 if far > 3e8 else 2000)), once if os.environ.get('ROUTE_MEETS') != '0' else b'')
+        self.meets, self.store = t.meets, len(t.text) + 1
         print('translated for the card: %.1f %% of the instructions in %d lines, %d blocks' % (100 * self.hot[0], self.hot[1], len(t.text)), file=sys.stderr)
         self.card = os.path.join(self.dir, 'card')
         os.makedirs(self.card, exist_ok=True)
         t.write(os.path.join(self.card, 'blocks.inc'))
         with open(os.path.join(self.card, 'lifted.bin'), 'wb') as f: f.write(self.game.image() + t.index())
+        if self.as_card: self.image = os.path.join(self.card, 'lifted.bin')
 
     def goal(self):
         text = self.q.goal_h(self.game.wram)
@@ -480,7 +487,7 @@ class Build:
         self.translated, self.lifted = was
         return exe
 
-    def tries(self, folder, extra):
+    def tries(self, folder, extra, *more):
         """What replay.c counts on random walks, on the movies to learn from and on what else is known."""
         fast, self.translated = self.translated, False
         tool = self.compile('cover', 'replay.c', ['-DCOVER'])
@@ -488,7 +495,7 @@ class Build:
         pads, ways, out = (os.path.join(folder, 'tries.' + n) for n in ('pads', 'ways', 'out'))
         write_pads(pads, [] if self.lifted else self.q.start)
         put_ways(ways, [(0, w) for w in self.walks(16, 240)] + self.q.ways + [(0, m) for m in self.learned()])
-        how = [tool, self.image if self.lifted or not self.whole else self.whole, pads, '--ways', ways, extra, out]
+        how = [tool, self.image if self.lifted or not self.whole else self.whole, pads, '--ways', ways, extra, out, *more]
         if self.lifted: how += ['--hand', self.hand]
         elif self.whole: how += ['--then', self.image]
         r = subprocess.run(how, capture_output=True, text=True)
@@ -576,7 +583,7 @@ class Build:
 
     def kernels(self):
         """The file with the text of the card's kernels."""
-        text = ('#define RT_LIFTED\n' if self.translated else '') + ('#define RT_PLAIN 1\n' + ('#define RT_OWN 1\n' if self.own else '') if self.lifted else '')
+        text = ('#define RT_LIFTED\n#define RT_MEETS %d\n#define RT_STORE %d\n' % (self.meets, self.store) if self.translated else '') + ('#define RT_PLAIN 1\n' + ('#define RT_OWN 1\n' if self.own else '') if self.lifted else '')
         text += inlined(os.path.join(HERE, 'layer.cl'), [self.goal()] + ([self.card] if self.translated else []) + [self.dir, HERE])
         kernel = os.path.join(self.bin, 'kernel-%s.cl' % digest(text)) # gpu.h keeps what the card's compiler makes of it beside it
         with open(kernel + '.%d' % os.getpid(), 'w') as f: f.write(text)
