@@ -2,33 +2,84 @@
 //! answer costs time, and a row counts only once the whole check accepts it.
 #![dialect(Rust)]
 
-use crate::abs::AbsState;
+use crate::abs::{AbsByte, AbsState, TB_ANY};
 use crate::routine::Seen;
 use crate::typed::{self, One, Row, Table, Two};
 use crate::{typed_line, typed_step};
 
 const SLOTS: usize = 4096;
 
+/// The registers and flags of a state in one word: which bits are known, and
+/// what they are.
+#[derive(Copy, Clone)]
+pub(crate) struct Brief {
+    mask: u64,
+    val: u64,
+}
+
+fn add(b: Brief, mask: u8, val: u8, bits: u32) -> Brief {
+    Brief { mask: (b.mask << bits) | mask as u64, val: (b.val << bits) | (val & mask) as u64 }
+}
+
+fn add_byte(b: Brief, x: AbsByte) -> Brief { add(b, x.mask, x.val, 8) }
+
+fn add_flag(b: Brief, x: u8) -> Brief {
+    if x == TB_ANY { add(b, 0, 0, 1) } else { add(b, 1, x & 1, 1) }
+}
+
+pub(crate) fn brief(n: &AbsState) -> Brief {
+    let r = &n.regs;
+    let mut b = Brief { mask: 0, val: 0 };
+    b = add_byte(b, AbsByte { mask: 0xFF, val: r.pc as u8 });
+    b = add_byte(b, AbsByte { mask: 0xFF, val: (r.pc >> 8) as u8 });
+    b = add_byte(b, r.a);
+    b = add_byte(b, r.x);
+    b = add_byte(b, r.y);
+    b = add_byte(b, r.s);
+    b = add_byte(b, r.p);
+    b = add_flag(b, n.nmi_enabled);
+    b = add_flag(b, n.vblank);
+    add_flag(b, n.nmi_pending)
+}
+
 /// The rows of a contract by program counter: the index for the way to older
-/// rows, and for each row the next newer one. Places count from 1; 0 is none.
+/// rows, for each row the next newer one, and what it says of the registers.
+/// Places count from 1; 0 is none.
 pub struct Trail {
     pub(crate) seen: Seen,
     next: Vec<u32>,
+    regs: Vec<Brief>,
+}
+
+/// The row at place j can hold the state as far as the registers go. This
+/// looks at two words, while a row fills four kilobytes.
+pub(crate) fn able(z: &Trail, j: usize, d: Brief) -> bool {
+    if j == 0 || j > z.regs.len() { return false; }
+    let r = z.regs[j - 1];
+    r.mask & !d.mask == 0 && r.mask & (r.val ^ d.val) == 0
+}
+
+/// The next newer row for the same program counter, or 0.
+pub(crate) fn later(z: &Trail, j: usize) -> usize {
+    if j == 0 || j > z.next.len() { return 0; }
+    z.next[j - 1] as usize
 }
 
 pub(crate) fn trail(rs: &[Row]) -> Trail {
     let mut last = [0u32; 4096];
     let mut next: Vec<u32> = Vec::with_capacity(rs.len());
+    let mut regs: Vec<Brief> = Vec::with_capacity(rs.len());
     let mut i: usize = 0;
     while i < rs.len() {
         let k = (rs[i].st.regs.pc as usize) % SLOTS;
         let j = last[k] as usize;
         next.push(0);
+        regs.push(brief(&rs[i].st));
         if j > 0 && j <= next.len() { next[j - 1] = (i + 1) as u32; }
         last[k] = (i + 1) as u32;
         i += 1;
     }
-    Trail { seen: typed_line::index(rs), next }
+    Trail { seen: typed_line::index(rs), next, regs }
 }
 
 /// For each program counter, up to a multiple of SLOTS, the row that the last
@@ -51,7 +102,8 @@ pub(crate) fn turn(h: &mut Hint) {
 }
 
 /// Where to start: at the row that a state of the same split went to, or else
-/// at the row after the last one found, if there is one.
+/// at the row after the last one found, if there is one. The search goes both
+/// ways from there, since the states of a split may also go to one row each.
 pub(crate) fn recall(h: &Hint, z: &Trail, d: &AbsState) -> usize {
     let at = (d.regs.pc as usize) % SLOTS;
     let j = h.last[at] as usize;
