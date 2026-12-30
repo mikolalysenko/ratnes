@@ -1,0 +1,266 @@
+-- One cycle of the console, paid for. The CPU has to pay for each of its accesses, and what it
+-- pays is enough for the cycles in which one of the two DMA units holds it, whether the sample
+-- channel plays or not.
+--
+-- `pull` is the work that the DMA units still have, as `R1Priority.weight`, if the channel may
+-- ask for one byte more at any time. A held cycle takes at least one off, but for the cycle in
+-- which the channel asks again. That is no more often than once in 400 cycles: there `gone`
+-- (BankSampleTimer) falls by 399. So with `strain`, which counts 399 for a unit of work and 20
+-- for a unit of `gone`, each held cycle pays for 379 of its 399 parts. In other words: of 400
+-- cycles the channel takes 20 at the most. It really takes four.
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/APU_DMC
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.lift.crate.proofs.BankSampleTimer use gone, whole
+from Rattle.lift.crate.proofs.BankSampleTurn use Turn, sets
+from Rattle.lift.crate.proofs.R1Arbiter use arbiter
+from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
+from Rattle.lift.crate.proofs.R1Block use granted as freed, request, served
+from Rattle.lift.crate.proofs.R1Channel use Cycle, result
+from Rattle.lift.crate.proofs.R1Charges use starts
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Contention use Clocked
+from Rattle.lift.crate.proofs.R1Cycle use Facts
+from Rattle.lift.crate.proofs.R1Dmc use bounded, rank
+from Rattle.lift.crate.proofs.R1Oam use credit, left, next as remaining
+from Rattle.lift.crate.proofs.R1Priority use bound, fuel, meter, small
+from Rattle.lift.crate.proofs.R1Ready use split
+from Rattle.lift.crate.proofs.R1Stream use none, single
+from Rattle.lift.crate.proofs.R1Trigger use prior
+from Rattle.lift.specs.R1 use grant, owner, writing
+from Rattle.nes.specs.Dma use dma_advance_dmc_trigger, dma_step, dma_step_oam, dma_step_unhalted, dmc_phase_eq
+from Rattle.nes.types use Nes, dma-BusOwner as Owner, dma-Dma as Dma, dma-DmcPhase as Phase
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, not, true, ◌∷◌, ◌≡◌
+from std.List use ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub pull : Nes → ℕ
+pull n = fuel n.dma n.apu.odd_cycle 0
+
+abbrev pub strain : Nes → ℕ
+strain n = 399 * pull n + 20 * gone n.apu.dmc
+
+-- What an access has to pay: for itself, and for the work that a store can bring along.
+abbrev pub toll : BusOp → ℕ
+toll x = 1 + cond (starts x) 1558 0 + cond (sets x) 16 0
+
+abbrev pub tolls : List BusOp → ℕ
+tolls [] = 0
+tolls (x ∷ xs) = toll x + tolls xs
+
+pub tolls-append : (xs ys : List BusOp) → tolls (xs ++ ys) ≡ tolls xs + tolls ys
+tolls-append [] ys = omega
+tolls-append (x ∷ xs) ys = omega only (tolls-append xs ys)
+
+-- ---- The work, by the bytes that are left ----
+
+below : (w : ℕ) (active : Bool) (p : Phase) (g : Bool) (b : ℕ) → 3 * w ≤ meter w active p g b
+below w true p g b = omega
+below w false p g b = omega
+
+above : (w : ℕ) (active : Bool) (p : Phase) (g : Bool) (b : ℕ) → meter w active p g b ≤ 3 * w + 16
+above w true p g b = omega only (small p g)
+above w false p g b = elim (cases-bit (eqb w 0)) [
+    inl empty ↦ rw empty (omega only (bounded p g b))
+  | inr busy ↦ rw busy (omega only (bounded p g b)) ]
+
+pub most : (n : Nes) → pull n ≤ 1558
+most n = bound (record n { apu = record n.apu { dmc = record n.apu.dmc { bits_remaining = 0 } } })
+
+-- At no time is more than this to be paid for.
+pub limit : (n : Nes) → strain n ≤ 629622
+limit n = omega only (most n, whole n.apu.dmc)
+
+-- What `strain` can be at most when so many cycles are owed to the sprite DMA.
+pub by-credit : (n : Nes) → strain n ≤ 399 * (3 * credit n + 16) + 7980
+by-credit n =
+    omega only (above (credit n) n.dma.oam_active n.dma.dmc_phase n.apu.odd_cycle 0, whole n.apu.dmc)
+
+-- ---- A held cycle ----
+
+again : (pa pz ga gz : ℕ) → 1 + pz ≤ pa → gz ≤ ga + 1 →
+    379 + (399 * pz + 20 * gz) ≤ 399 * pa + 20 * ga
+again pa pz ga gz work age = omega
+
+asked : (pa pz ga gz w : ℕ) → 1 + 3 * w ≤ pa → pz ≤ 3 * w + 16 → gz + 399 ≤ ga →
+    379 + (399 * pz + 20 * gz) ≤ 399 * pa + 20 * ga
+asked pa pz ga gz w work next age = omega
+
+stalled : (a z : Nes) → Cycle a z → Turn a z → halted a → 379 + strain z ≤ strain a
+stalled a z info more hold =
+    let r = result a in
+    let g = a.apu.odd_cycle in
+    let w = remaining r g info.byte in
+    let on = r.0.oam_active in
+    let q = z.dma.dmc_phase in
+    let eq : pull z ≡ meter w on q (not g) 0 =
+        ap (λ c. meter c z.dma.oam_active q z.apu.odd_cycle 0) (info.finish (λ cpu. absurd (hold cpu)))
+        ∙ ap (λ k. meter w k q z.apu.odd_cycle 0) (info.active hold)
+        ∙ ap (λ h. meter w on q h 0) info.parity in
+    let debit : (t : Phase) → Clocked r.0.dmc_phase t 0 0 → 1 + meter w on t (not g) 0 ≤ pull a =
+        elim (arbiter a.dma (writing (pins a)) g 0 info.offset) [
+          inl cpu ↦ absurd (hold cpu)
+        | inr paid ↦ λ t step. paid info.byte 0 t step ] in
+    elim (info.schedule hold).1 [
+      inl kept ↦
+        let low : 1 + pull z ≤ pull a = rw eq (debit q (omega, inl kept)) in
+        again (pull a) (pull z) (gone a.apu.dmc) (gone z.apu.dmc) low more.older.0
+    | inr new ↦
+        let low = debit r.0.dmc_phase (omega, inl refl) in
+        let floor = below w on r.0.dmc_phase (not g) 0 in
+        let top : pull z ≤ 3 * w + 16 = rw eq (above w on q (not g) 0) in
+        asked (pull a) (pull z) (gone a.apu.dmc) (gone z.apu.dmc) w (omega only (low, floor)) top
+            (more.older.1 new.1 new.2) ]
+
+-- ---- A cycle that the CPU gets ----
+
+abbrev at : Dma → Phase → Bool → Dma
+at d p active = record d { dmc_phase = p; oam_active = active }
+
+no-oam : (d : Dma) (g : Bool) → (dma_step_oam d g).1 ≡ Owner.Cpu → ⊥
+no-oam d true wrong = elim (cases-bit d.oam_have_byte) [
+    inl have ↦ grind only (rw have at wrong)
+  | inr wait ↦ grind only (rw wait at wrong) ]
+no-oam d false wrong = elim (cases-bit d.oam_have_byte) [
+    inl have ↦ grind only (rw have at wrong)
+  | inr wait ↦ grind only (rw wait at wrong) ]
+
+-- The arbiter's answer to `d`, with a phase and a transfer that are written out.
+abbrev Passes : Dma → Dma → Phase → Bool → Bool → Bool → Type 0
+Passes a d p active w g =
+    dma_advance_dmc_trigger a g ≡ at d p active → (dma_step a w g).1 ≡ Owner.Cpu →
+    (active ≡ false) × (rank (dma_step a w g).0.dmc_phase (not g) 0 ≤ rank p g 0)
+
+busy : (a d : Dma) (p : Phase) (w g : Bool) → Passes a d p true w g
+busy a d Phase.Idle w g eq cpu = absurd (no-oam (at d Phase.Idle true) g (rw eq at cpu))
+busy a d Phase.Delay w g eq cpu = absurd (no-oam (at d Phase.Delay true) g (rw eq at cpu))
+busy a d Phase.Halt w g eq cpu = absurd (no-oam (at d Phase.Halt true) g (rw eq at cpu))
+busy a d Phase.HaltNow w g eq cpu = absurd (no-oam (at d Phase.Dummy true) g (rw eq at cpu))
+busy a d Phase.Dummy w true eq cpu = absurd (no-oam (at d Phase.Read true) true (rw eq at cpu))
+busy a d Phase.Dummy w false eq cpu = absurd (no-oam (at d Phase.Read true) false (rw eq at cpu))
+busy a d Phase.Read w true eq cpu = absurd (grind only (rw eq at cpu))
+busy a d Phase.Read w false eq cpu = absurd (no-oam (at d Phase.Read true) false (rw eq at cpu))
+busy a d Phase.Abort w true eq cpu = absurd (no-oam (at d Phase.Abort true) true (rw eq at cpu))
+busy a d Phase.Abort w false eq cpu = absurd (no-oam (at d Phase.Idle true) false (rw eq at cpu))
+
+-- Without a transfer the phase stays, but for the start of a fetch.
+stays : (d : Dma) (p : Phase) (w : Bool) → dmc_phase_eq p Phase.HaltNow ≡ false →
+    (dma_step_unhalted (at d p false) w).0.dmc_phase ≡ p
+stays d p w other = elim (cases-bit d.oam_pending) [
+    inr free ↦ rw (other, free) refl
+  | inl want ↦ elim (cases-bit w) [
+        inl store ↦ rw (other, want, store) refl
+      | inr load ↦ rw (other, want, load) refl ] ]
+
+rest : (a d : Dma) (p : Phase) (w g : Bool) → Passes a d p false w g
+rest a d Phase.Idle w g eq cpu = (refl, rw (eq, stays d Phase.Idle w refl) omega)
+rest a d Phase.Delay w g eq cpu = (refl, rw (eq, stays d Phase.Delay w refl) omega)
+rest a d Phase.Halt w g eq cpu = (refl, rw (eq, stays d Phase.Halt w refl) omega)
+rest a d Phase.HaltNow true g eq cpu = (refl, rw eq omega)
+rest a d Phase.HaltNow false g eq cpu = absurd (grind only (rw eq at cpu))
+rest a d Phase.Dummy w true eq cpu = absurd (grind only (rw eq at cpu))
+rest a d Phase.Dummy w false eq cpu = absurd (grind only (rw eq at cpu))
+rest a d Phase.Read w true eq cpu = absurd (grind only (rw eq at cpu))
+rest a d Phase.Read w false eq cpu = absurd (grind only (rw eq at cpu))
+rest a d Phase.Abort w true eq cpu = (refl, rw (eq, stays d Phase.Abort w refl) omega)
+rest a d Phase.Abort true false eq cpu = (refl, rw eq omega)
+rest a d Phase.Abort false false eq cpu = elim (cases-bit d.oam_pending) [
+    inl want ↦ absurd (grind only (rw (eq, want) at cpu))
+  | inr free ↦ absurd (grind only (rw (eq, free) at cpu)) ]
+
+passes : (a d : Dma) (p : Phase) (active w g : Bool) → Passes a d p active w g
+passes a d p true w g = busy a d p w g
+passes a d p false w g = rest a d p w g
+
+-- The CPU gets a cycle only when no transfer runs, and the cycle takes nothing back.
+taken : (a : Dma) (w g : Bool) → (dma_step a w g).1 ≡ Owner.Cpu →
+    let e = dma_advance_dmc_trigger a g in
+    (e.oam_active ≡ false) × (rank (dma_step a w g).0.dmc_phase (not g) 0 ≤ rank e.dmc_phase g 0)
+taken a w g cpu =
+    let e = dma_advance_dmc_trigger a g in
+    passes a e e.dmc_phase e.oam_active w g refl cpu
+
+started : (pa pz ga gz t : ℕ) → pz ≤ 1558 → gz ≤ ga + 1 → 1559 ≤ t →
+    379 + (399 * pz + 20 * gz) ≤ 399 * pa + 20 * ga + 399 * t
+started pa pz ga gz t work age fee = omega
+
+switched : (pa pz ga gz t : ℕ) → pz ≤ pa + 16 → gz ≤ ga + 1 → 17 ≤ t →
+    379 + (399 * pz + 20 * gz) ≤ 399 * pa + 20 * ga + 399 * t
+switched pa pz ga gz t work age fee = omega
+
+called : (pa pz ga gz t : ℕ) → pz ≤ pa + 16 → gz + 399 ≤ ga → 1 ≤ t →
+    379 + (399 * pz + 20 * gz) ≤ 399 * pa + 20 * ga + 399 * t
+called pa pz ga gz t work age fee = omega
+
+passed : (pa pz ga gz t : ℕ) → pz ≤ pa → gz ≤ ga + 1 → 1 ≤ t →
+    379 + (399 * pz + 20 * gz) ≤ 399 * pa + 20 * ga + 399 * t
+passed pa pz ga gz t work age fee = omega
+
+lower : (w : ℕ) (p q : Phase) (g h : Bool) → rank q h 0 ≤ rank p g 0 →
+    meter w false q h 0 ≤ meter w false p g 0
+lower w p q g h fall = omega only fall
+
+same-byte : (d : Dma) (o : Owner) (v : ℕ) (g : Bool) → o ≡ Owner.Cpu →
+    remaining (d, o) g v ≡ left d (not g)
+same-byte d o v g cpu = rw cpu refl
+
+charged : (a z : Nes) → Facts a z → Cycle a z → Turn a z → owner a ≡ Owner.Cpu →
+    379 + strain z ≤ strain a + 399 * toll (pins a)
+charged a z f info more who =
+    let x = pins a in
+    let r = result a in
+    let g = a.apu.odd_cycle in
+    let e = dma_advance_dmc_trigger a.dma g in
+    let w = left e g in
+    let ga = gone a.apu.dmc in
+    let gz = gone z.apu.dmc in
+    elim (cases-bit (starts x)) [
+      inl on ↦
+        let fee : 1559 ≤ toll x = rw on omega in
+        started (pull a) (pull z) ga gz (toll x) (most z) more.older.0 fee
+    | inr off ↦
+        let work : credit z ≡ w =
+            info.finish (λ _. off) ∙ same-byte r.0 r.1 info.byte g who
+            ∙ (served a.dma (writing x) g who).1 in
+        let old = (prior a.dma g 0).1 in
+        let top : pull z ≤ 3 * w + 16 =
+            rw (← work) (above (credit z) z.dma.oam_active z.dma.dmc_phase z.apu.odd_cycle 0) in
+        let more-work : pull z ≤ pull a + 16 =
+            omega only (top, old, below w e.oam_active e.dmc_phase g 0) in
+        elim (cases-bit (sets x)) [
+          inl on ↦
+            let fee : 17 ≤ toll x = rw on omega in
+            switched (pull a) (pull z) ga gz (toll x) more-work more.older.0 fee
+        | inr other ↦
+            let fee : 1 ≤ toll x = omega in
+            elim (more.plain who other).1 [
+              inr new ↦
+                called (pull a) (pull z) ga gz (toll x) more-work (more.older.1 new.1 new.2) fee
+            | inl kept ↦
+                let pass = taken a.dma (writing x) g who in
+                let free = request f.d z.dma (f.bus.free who (freed a.dma (writing x) g who)) f.call.0 in
+                let eq : pull z ≡ meter w false r.0.dmc_phase (not g) 0 =
+                    ap (λ c. meter c z.dma.oam_active z.dma.dmc_phase z.apu.odd_cycle 0) work
+                    ∙ ap (λ k. meter w k z.dma.dmc_phase z.apu.odd_cycle 0) free.0
+                    ∙ ap (λ q. meter w false q z.apu.odd_cycle 0) kept
+                    ∙ ap (λ h. meter w false r.0.dmc_phase h 0) info.parity in
+                let room : meter w false e.dmc_phase g 0 ≤ pull a =
+                    subst (λ k. meter w k e.dmc_phase g 0 ≤ pull a) pass.0 old in
+                let fall = lower w e.dmc_phase r.0.dmc_phase g (not g) pass.1 in
+                let no-more : pull z ≤ pull a = rw eq (omega only (fall, room)) in
+                passed (pull a) (pull z) ga gz (toll x) no-more more.older.0 fee ] ] ]
+
+-- Any cycle.
+pub pays : (a z : Nes) → Facts a z → Cycle a z → Turn a z →
+    379 + strain z ≤ strain a + 399 * tolls (grant a)
+pays a z f info more =
+    let goal : ℕ → Type 0 = λ t. 379 + strain z ≤ strain a + 399 * t in
+    elim (split (owner a)) [
+      inl who ↦
+        let one : toll (pins a) ≡ tolls (grant a) = sym (ap tolls (single a who) ∙ omega) in
+        subst goal one (charged a z f info more who)
+    | inr hold ↦
+        let nil : 0 ≡ tolls (grant a) = sym (ap tolls (none (owner a) (pins a) hold)) in
+        subst goal nil (omega only (stalled a z info more hold)) ]

@@ -1,0 +1,272 @@
+-- A clock for a console whose sample channel may play. While the channel is silent this is
+-- `snug`. Once it was switched on, a fetch of the channel can hold the CPU at any time, and
+-- nothing in the machine's state says when. So from then on the clock counts with the most that
+-- the channel can take: 20 of 400 cycles (BankSampleStep). With this a tick still needs 28,288
+-- cycles of the program at least.
+--
+-- The lower side counts the accesses only, and each of them is a cycle. The upper side is in
+-- units of an access: 1,197 of them for 379 dots, with a reserve for the work that the two DMA
+-- units have at the moment.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+-- https://www.nesdev.org/wiki/DMA
+-- https://www.nesdev.org/wiki/APU_DMC
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.lift.crate.proofs.BankClock use hit, least, spent
+from Rattle.lift.crate.proofs.BankDueFamily use feeds
+from Rattle.lift.crate.proofs.BankDueRun use Feed, wires
+from Rattle.lift.crate.proofs.BankFamily use family, given, parts
+from Rattle.lift.crate.proofs.BankFlight use Reader, Speed
+from Rattle.lift.crate.proofs.BankGauge use Gauge
+from Rattle.lift.crate.proofs.BankGuard use views
+from Rattle.lift.crate.proofs.BankLaws use Laws
+from Rattle.lift.crate.proofs.BankSampleRun use account
+from Rattle.lift.crate.proofs.BankSampleStep use by-credit, limit, strain, tolls
+from Rattle.lift.crate.proofs.BankSnug use
+    Fits as Ready, Holds as Exact, Span, next as onward, reserve, snug, ticks
+from Rattle.lift.crate.proofs.BankSnugDma use owed
+from Rattle.lift.crate.proofs.BankSnugRead use begins as launched, kept as still
+from Rattle.lift.crate.proofs.FlatModel use model
+from Rattle.lift.crate.proofs.FlatUnified use inputs
+from Rattle.lift.crate.proofs.R1Assemble use assemble as simulation
+from Rattle.lift.crate.proofs.R1Beam use Cycles, left, range, raw
+from Rattle.lift.crate.proofs.R1Cadence use debit
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Device use Block, Parts, assemble as adapter, moment
+from Rattle.lift.crate.proofs.R1Oam use cap, credit
+from Rattle.lift.crate.proofs.R1Rates use raw-limit
+from Rattle.lift.crate.proofs.R1Stream use grants
+from Rattle.lift.crate.proofs.R1Timer use nmi, stays
+from Rattle.lift.crate.proofs.R1Timing use count
+from Rattle.lift.crate.proofs.R1Widths use Board as Device
+from Rattle.lift.specs.Bank use Chip
+from Rattle.lift.specs.Machine use BytesValid, LState
+from Rattle.lift.specs.R1 use
+    Check, Complete, IsNromPowerOn', Plan, cpu_trace, final, log, plan, updated
+from Rattle.nes.specs.NesCycle use CpuHooks
+from Rattle.nes.types use Nes
+from RattleGenerated.Prelude use Bool, List, cond, false, leb, length, true, ⊤, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use subst, sym
+
+-- `loud`: the channel was on already when the last operation began.
+pub record Dial : Type 0 where
+    pub span : Span
+    pub loud : Bool
+
+abbrev pub fee : LState → Plan → ℕ
+fee s p = tolls (cpu_trace s.regs p p.kind)
+
+-- What the clock of the silent channel is worth when the channel is switched on.
+abbrev pub opened : Span → Span
+opened t = record {
+    lo = t.lo - cond t.loan 513 0; hi = t.hi + cond t.loan 1090 36; loan = true }
+
+abbrev pub seen : Dial → Span
+seen t = cond t.loud t.span (opened t.span)
+
+abbrev pub louder : Span → LState → Plan → Span
+louder t s p = cond (hit p)
+    (record { lo = t.lo + spent s p - 29781; hi = least (t.hi + fee s p - 28287) 29866; loan = true })
+    (record { lo = t.lo + spent s p; hi = least (t.hi + fee s p) 29866; loan = true })
+
+abbrev pub Loud : Span → LState → Plan → Type 0
+Loud t s p =
+    (hit p ≡ true → 28287 < t.hi + fee s p)
+    × ((louder t s p).lo ≤ 29780)
+    × (p.late ≡ true → (p.early ≡ false) × (nmi p.kind ≡ false))
+
+abbrev pub Fits : Dial → LState → Plan → Type 0
+Fits t s p =
+    (s.dmc_active ≡ false → Ready t.span s p) × (s.dmc_active ≡ true → Loud (seen t) s p)
+
+abbrev pub moved : Bool → Dial → LState → Plan → Dial
+moved on t s p = cond on
+    (record { span = louder (seen t) s p; loud = true })
+    (record { span = onward t.span s p; loud = false })
+
+abbrev pub next : Dial → LState → Plan → Dial
+next t s p = moved s.dmc_active t s p
+
+abbrev pub wide : Gauge
+wide = record {
+    Mark = Dial; zero = record { span = snug.zero; loud = false };
+    Asks = λ _. ⊤; Fits = Fits; next = next
+}
+
+-- ---- What the mark says of the console between two windows ----
+
+abbrev pub Low : ℕ → Nes → Type 0
+Low lo n = 3 * lo + raw n.ppu + debit n ≤ 89342
+
+-- 33,860,239 is 379 times the 89,341 dots of the shortest frame.
+abbrev pub Strained : ℕ → Nes → Type 0
+Strained hi n = 33860239 + 3 * strain n ≤ 379 * left n.ppu + 1197 * hi
+
+abbrev pub Heard : Span → Nes → Type 0
+Heard t n = Low t.lo n × Strained t.hi n
+
+abbrev pub Holds : Dial → Nes → LState → Type 0
+Holds t n s =
+    (t.loud ≡ true → s.dmc_active ≡ true)
+    × (t.loud ≡ false → Exact t.span n)
+    × (t.loud ≡ true → Heard t.span n)
+
+-- ---- The numbers ----
+
+one-debit : (n : Nes) → debit n ≤ 1
+one-debit n = grind
+
+either : (F : ℕ → Type 0) (a b : ℕ) → F a → F b → F (least a b)
+either F a b x y = elim (cases-bit (leb a b)) [ inl low ↦ rw low x | inr high ↦ rw high y ]
+
+top : (n : Nes) → Strained 29866 n
+top n = omega only (limit n)
+
+passes : (hi toll len la lz sa sz : ℕ) → 33860239 + 3 * sa ≤ 379 * la + 1197 * hi →
+    379 * len + sz ≤ sa + 399 * toll → la + 89341 * 0 ≤ 3 * len + lz →
+    33860239 + 3 * sz ≤ 379 * lz + 1197 * (hi + toll)
+passes hi toll len la lz sa sz old paid beam = omega
+
+strikes : (hi toll len la lz sa sz : ℕ) → 33860239 + 3 * sa ≤ 379 * la + 1197 * hi →
+    379 * len + sz ≤ sa + 399 * toll → la + 89341 * 1 ≤ 3 * len + lz → lz < 89341 →
+    (28287 < hi + toll) × (33860239 + 3 * sz ≤ 379 * lz + 1197 * (hi + toll - 28287))
+strikes hi toll len la lz sa sz old paid beam full =
+    let due : 28287 < hi + toll = omega only (old, paid, beam, full) in
+    (due, omega only (old, paid, beam, due))
+
+later : (lo work len ra da rz dz : ℕ) → 3 * lo + ra + da ≤ 89342 → work ≤ len →
+    3 * len + rz + dz ≤ ra + da + 89342 * 0 → 3 * (lo + work) + rz + dz ≤ 89342
+later lo work len ra da rz dz old small fast = omega
+
+afresh : (lo work len ra da rz dz : ℕ) → 3 * lo + ra + da ≤ 89342 → work ≤ len →
+    3 * len + rz + dz ≤ ra + da + 89342 * 1 → rz < 89342 → dz ≤ 1 →
+    3 * (lo + work - 29781) + rz + dz ≤ 89342
+afresh lo work len ra da rz dz old small fast full one = omega
+
+within : (lo r d : ℕ) → 3 * lo + r + d ≤ 89342 → lo ≤ 29780
+within lo r d low = omega
+
+-- ---- The channel is switched on ----
+
+floor-owed : (lo r d o : ℕ) → 3 * lo + r + d ≤ 89342 + 3 * o → o ≤ 513 → r < 89342 → d ≤ 1 →
+    3 * (lo - 513) + r + d ≤ 89342
+floor-owed lo r d o old most full one = omega
+
+floor-free : (lo r d o : ℕ) → 3 * lo + r + d ≤ 89342 + 3 * o → o ≤ 0 → 3 * (lo - 0) + r + d ≤ 89342
+floor-free lo r d o old none = omega
+
+roof-owed : (hi l s c : ℕ) → 89341 + 3 * c ≤ l + 3 * hi → s ≤ 399 * (3 * c + 16) + 7980 → c ≤ 514 →
+    33860239 + 3 * s ≤ 379 * l + 1197 * (hi + 1090)
+roof-owed hi l s c early work most = omega
+
+roof-free : (hi l s c : ℕ) → 89341 + 3 * c ≤ l + 3 * hi → s ≤ 399 * (3 * c + 16) + 7980 → c ≤ 0 →
+    33860239 + 3 * s ≤ 379 * l + 1197 * (hi + 36)
+roof-free hi l s c early work none = omega
+
+opens : (t : Span) (n : Nes) → Exact t n → Heard (opened t) n
+opens t n old =
+    let r = raw n.ppu in
+    let l = left n.ppu in
+    let o = owed n in
+    let c = credit n in
+    elim (cases-bit t.loan) [
+      inl on ↦ rw on
+        (floor-owed t.lo r (debit n) o old.0 (reserve n).0 (raw-limit n) (one-debit n),
+         roof-owed t.hi l (strain n) c old.1 (by-credit n) (cap n.dma n.apu.odd_cycle))
+    | inr off ↦
+        let none : c ≤ 0 = omega only (old.3 off) in
+        let clear : o ≤ 0 = omega only ((reserve n).1, none) in
+        rw off (floor-free t.lo r (debit n) o old.0 clear, roof-free t.hi l (strain n) c old.1 (by-credit n) none) ]
+
+hears : (t : Dial) (n : Nes) (s : LState) → Holds t n s → Heard (seen t) n
+hears t n s old = elim (cases-bit t.loud) [
+    inl on ↦ rw on (old.2 on)
+  | inr off ↦ rw off (opens t.span n (old.1 off)) ]
+
+-- ---- From one window to the next ----
+
+loudly : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    Speed w.origin.n (final w).n (length (log w)) (count (plan w)) →
+    (t : Span) → Heard t w.origin.n →
+    Loud t w.old (plan w) × Heard (louder t w.old (plan w)) (final w).n
+loudly {check} {ch} {prg} d w c feed fast t old =
+    let a = w.origin.n in
+    let z = (final w).n in
+    let s = w.old in
+    let p = plan w in
+    let len = length (log w) in
+    let work = spent s p in
+    let cost = fee s p in
+    let f = wires d w c feed in
+    let clock = (moment d w c).clock in
+    let paid : 379 * len + strain z ≤ strain a + 399 * cost = account ch w f in
+    let small : work ≤ len = subst (λ xs. length xs ≤ len) f.trace (grants (log w)).0 in
+    let order : p.late ≡ true → (p.early ≡ false) × (nmi p.kind ≡ false) =
+        λ on. (clock.order.1 on, clock.late on) in
+    elim (ticks p clock.order.1) [
+      inl on ↦
+        let beam : Cycles a.ppu z.ppu len 1 = subst (Cycles a.ppu z.ppu len) on.1 f.beam in
+        let quick : Speed a z len 1 = subst (Speed a z len) on.1 fast in
+        let x = strikes t.hi cost len (left a.ppu) (left z.ppu) (strain a) (strain z) old.1 paid beam
+            (range z.ppu) in
+        let low : Low (t.lo + work - 29781) z =
+            afresh t.lo work len (raw a.ppu) (debit a) (raw z.ppu) (debit z) old.0 small quick
+                (raw-limit z) (one-debit z) in
+        let high : Strained (least (t.hi + cost - 28287) 29866) z =
+            either (λ hi. Strained hi z) (t.hi + cost - 28287) 29866 x.1 (top z) in
+        ((λ _. x.0, rw on.0 (within (t.lo + work - 29781) (raw z.ppu) (debit z) low), order),
+         rw on.0 (low, high))
+    | inr dry ↦
+        let beam : Cycles a.ppu z.ppu len 0 = subst (Cycles a.ppu z.ppu len) dry.1 f.beam in
+        let quick : Speed a z len 0 = subst (Speed a z len) dry.1 fast in
+        let stay = passes t.hi cost len (left a.ppu) (left z.ppu) (strain a) (strain z) old.1 paid beam in
+        let low : Low (t.lo + work) z =
+            later t.lo work len (raw a.ppu) (debit a) (raw z.ppu) (debit z) old.0 small quick in
+        let high : Strained (least (t.hi + cost) 29866) z =
+            either (λ hi. Strained hi z) (t.hi + cost) 29866 stay (top z) in
+        ((λ on. grind only (on, dry.0), rw dry.0 (within (t.lo + work) (raw z.ppu) (debit z) low), order),
+         rw dry.0 (low, high)) ]
+
+pub kept : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    Speed w.origin.n (final w).n (length (log w)) (count (plan w)) →
+    (t : Dial) → Holds t w.origin.n w.old →
+    Fits t w.old (plan w) × Holds (next t w.old (plan w)) (final w).n (updated prg w.old (plan w))
+kept {prg = prg} d w c feed fast t old =
+    let s = w.old in
+    let p = plan w in
+    let z = (final w).n in
+    let after = updated prg s p in
+    let goal : Bool → Type 0 = λ on. Holds (moved on t s p) z after in
+    elim (cases-bit s.dmc_active) [
+      inr off ↦
+        let quiet : t.loud ≡ false = elim (cases-bit t.loud) [
+            inl on ↦ absurd (grind only (old.0 on, off)) | inr fine ↦ fine ] in
+        let x = still d w c feed off fast t.span (old.1 quiet) in
+        ((λ _. x.0, λ on. absurd (grind only (on, off))),
+         subst goal (sym off)
+            (λ bad. absurd (grind only bad), λ _. x.1, λ bad. absurd (grind only bad)))
+    | inl on ↦
+        let x = loudly d w c feed fast (seen t) (hears t w.origin.n s old) in
+        let stay : after.dmc_active ≡ true = elim (cases-bit after.dmc_active) [
+            inl fine ↦ fine | inr bad ↦ absurd (grind only (stays prg s p bad, on)) ] in
+        ((λ off. absurd (grind only (on, off)), λ _. x.0),
+         subst goal (sym on)
+            (λ _. stay, λ bad. absurd (grind only bad), λ _. x.1)) ]
+
+pub begins : (prg : List ℕ) (n : Nes) (s : LState) → IsNromPowerOn' prg n → Holds wide.zero n s
+begins prg n s on =
+    (λ bad. absurd (grind only bad), λ _. launched prg n on, λ bad. absurd (grind only bad))
+
+-- The mark is read off any console with a chip that obeys `Laws`.
+unfoldable pub reader : (k : Chip) (law : Laws k) (img : List ℕ) (filled : 0 < length img)
+    (bytes : BytesValid img) (device : Device) (n : Nes) →
+    Reader (family k law img filled bytes device n) wide
+unfolding family simulation adapter views given parts inputs model
+reader k law img filled bytes device n = record {
+    Inv = Holds;
+    keeps = λ r w chip c _ fast t old.
+        kept (parts k law img filled bytes device n r) w c (feeds k law img filled bytes device n r w c)
+            fast t old
+}
