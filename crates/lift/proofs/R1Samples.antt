@@ -1,5 +1,5 @@
 -- Construct the static memory for trace_instr/exec_instr directly
--- from the *granted* reads of an instruction with code in fixed PRG.
+-- from the *granted* reads of an instruction whose code the image knows.
 -- Only selected volatile reads need to agree with joypad bit 0.
 -- https://www.nesdev.org/wiki/CPU_addressing_modes
 -- https://www.nesdev.org/wiki/Errata
@@ -15,10 +15,11 @@ from Rattle.cpu.specs.Instructions use
 from Rattle.cpu.specs.Ops use branch_cond
 from Rattle.lift.crate.proofs.R1Bus use Feeds, carry, data-byte, dummy, high-byte
 from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Code use onward
 from Rattle.lift.crate.proofs.R1Read use oracle
 from Rattle.lift.crate.proofs.R1View use Fits, value
-from Rattle.lift.specs.Machine use
-    LState, Pads, is_prg_addr, is_ram_addr, prg_read, ram_read
+from Rattle.lift.specs.Code use code_read, coded
+from Rattle.lift.specs.Machine use LState, Pads, is_ram_addr, ram_read
 from RattleGenerated.Prelude use
     Bool, List, [], cond, eqb, false, true, ⊤, ◌∷◌, ◌≡◌, ◌⊎◌
 from native.List use get_elem?
@@ -66,38 +67,40 @@ Seen trace j a = get_elem? trace j ≡ some (Read a)
 -- No constraint on discarded I/O. The first two facts can simply
 -- use the pre-instruction RAM and ROM, because there is no read of
 -- mutable internal RAM following a visible write except the JSR
--- operand, which is in PRG for this theorem.
+-- operand, which is a byte of the code for this theorem.
 abbrev pub Reads : List ℕ → LState → Pads → Op → Mode → Mem → Type 0
 Reads prg s p op mo rd =
     let k : Instr = record { op = op; mode = mo } in
     (j a : ℕ) → Seen (trace_instr_bus s.regs k rd) j a →
     (is_ram_addr a ≡ true → rd j ≡ ram_read s.ram a)
-    × (is_prg_addr a ≡ true → rd j ≡ prg_read prg a)
+    × (coded prg a ≡ true → rd j ≡ code_read prg a)
     × (Uses s.regs op mo rd j → Fits prg s p a (rd j))
 
 abbrev pub Program : Regs → Type 0
-Program r = (32768 ≤ r.pc) × (r.pc < 65534)
+Program r = (24576 ≤ r.pc) × (r.pc < 65534)
 
 abbrev stream : LState → Op → Mode → Mem → List BusOp
 stream s op mo rd = trace_instr_bus s.regs (record { op = op; mode = mo }) rd
 
 -- Bundle the fixed parameters once. Only the exposed read cycle and
--- address differ between the uses of the following three facts.
+-- address differ between the uses of the following three facts. An
+-- image that knows the byte at the PC knows all those behind it.
 pub record Supply (s : LState) (op : Op) (mo : Mode) (rd m : Mem) : Type 0 where
     pub ram : (j a : ℕ) → Seen (stream s op mo rd) j a → a < 8192 → rd j ≡ m a
-    pub rom : (j a : ℕ) → Seen (stream s op mo rd) j a → 32768 ≤ a → a < 65536 → rd j ≡ m a
+    pub rom : (j a : ℕ) → Seen (stream s op mo rd) j a → s.regs.pc ≤ a → a < 65536 → rd j ≡ m a
     pub io : (j a : ℕ) → Seen (stream s op mo rd) j a →
         Uses s.regs op mo rd j → sample s.regs op mo rd a ≡ rd j → rd j ≡ m a
 
 pub supply : (prg : List ℕ) (s : LState) (p : Pads) (op : Op) (mo : Mode) (rd : Mem) →
-    Reads prg s p op mo rd → Supply s op mo rd (chosen prg s p op mo rd)
-supply prg s p op mo rd read = record {
+    coded prg s.regs.pc ≡ true → Reads prg s p op mo rd →
+    Supply s op mo rd (chosen prg s p op mo rd)
+supply prg s p op mo rd at read = record {
     ram = λ j a seen lt.
         let hit : is_ram_addr a ≡ true = grind only (lt) in
         (read j a seen).0 hit ∙ (rw hit refl);
     rom = λ j a seen lo hi.
-        let skip : is_ram_addr a ≡ false = grind only (lo) in
-        let hit : is_prg_addr a ≡ true = grind only (lo, hi) in
+        let hit : coded prg a ≡ true = onward prg s.regs.pc a at lo hi in
+        let skip : is_ram_addr a ≡ false = grind only (hit) in
         (read j a seen).1 hit ∙ (rw (skip, hit) refl);
     io = λ j a seen use-slot raw.
         value prg s p (sample s.regs op mo rd) a (rd j) ((read j a seen).2 use-slot) raw;
@@ -244,11 +247,12 @@ feeds s op MRti rd m ok byte d =
      d.ram 5 (stack_addr (pull_s (pull_s sp))) refl omega)
 feeds s op MPush rd m ok byte d = tt
 feeds s op MPull rd m ok byte d = d.ram 3 (stack_addr (pull_s s.regs.s)) refl omega
-feeds s op MBrk rd m ok byte d = (d.rom 5 65534 refl omega omega, d.rom 6 65535 refl omega omega)
+feeds s op MBrk rd m ok byte d =
+    (d.rom 5 65534 refl (omega only ok.1) omega, d.rom 6 65535 refl (omega only ok.1) omega)
 
 pub construct : (prg : List ℕ) (s : LState) (p : Pads) (k : Instr) (rd : Mem) →
-    Program s.regs → rd 1 < 256 → Reads prg s p k.op k.mode rd →
+    Program s.regs → coded prg s.regs.pc ≡ true → rd 1 < 256 → Reads prg s p k.op k.mode rd →
     Feeds s.regs k.op k.mode (chosen prg s p k.op k.mode rd) rd
-construct prg s p k rd ok byte read =
+construct prg s p k rd ok at byte read =
     feeds s k.op k.mode rd (chosen prg s p k.op k.mode rd)
-        ok byte (supply prg s p k.op k.mode rd read)
+        ok byte (supply prg s p k.op k.mode rd at read)

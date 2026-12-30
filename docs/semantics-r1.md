@@ -958,10 +958,13 @@ On an MMC1 five of them choose another bank, and then the console runs
 bytes that L never saw. The proof goes as follows.
 
 * [`Reads`](../crates/lift/proofs/R1Reads.antt) is a test of the
-  cartridge that gives `Flat` at each access and stays true, both as
-  long as nothing is stored at `$8000` or above. For NROM that condition
-  is not used. [`Mmc1Reads.mmc1`](../crates/lift/proofs/Mmc1Reads.antt)
-  is the second instance.
+  cartridge. While it holds, the cartridge reads as the image at each
+  access of an instruction, as long as the instruction has stored nothing
+  at `$6000` or above by then. No official instruction reads after such a
+  store. `Lasting` says that the test still holds behind a store below
+  `$8000`. For NROM neither condition is used.
+  [`Mmc1Reads.mmc1`](../crates/lift/proofs/Mmc1Reads.antt) is the second
+  instance.
 * It rests on [`Mmc1Held`](../crates/lift/proofs/Mmc1Held.antt): in a
   whole console cycle, with the PPU's accesses, DMA and the CPU's clock,
   only a CPU store at `$8000` or above changes the registers that choose
@@ -992,8 +995,10 @@ reach the goal before the bound.
 
 **Limit.** This is the theorem without its checker. `BankClause`, which
 says what a certificate has to show, is not decided by any program yet,
-so no game has a bound from it. Code in RAM is outside it too: the test
-`safe_instr` wants the program counter at `$8000` or above.
+so no game has a bound from it. Code in the console's own RAM is outside
+it too: the test `safe_code` wants the program counter at `$6000` or
+above, and between `$6000` and `$7FFF` only where the machine knows what
+the cartridge RAM holds.
 
 A bank switch changes one thing for the CPU, the flat 32 KB that it sees
 at `$8000` to `$FFFF`. So the machine of
@@ -1004,10 +1009,10 @@ them. Both writes of a read-modify-write count. Ticks, NMIs and IRQs
 leave the chip alone.
 
 A chip is a record `Chip`: its registers, what one bus operation does to
-them, what is left of them when an instruction is over, and the byte in
-view at each address. The registers come first in every statement,
-because which bank a board shows at power-on differs from console to
-console.
+them, what is left of them when an instruction is over, the byte in view
+at each address, and the cartridge RAM where the registers say what it
+holds. The registers come first in every statement, because which bank a
+board shows at power-on differs from console to console.
 
 * [`BankLaws`](../crates/lift/proofs/BankLaws.antt) lists what has to be
   proved of a chip. [`Unrom`](../crates/lift/proofs/Unrom.antt)
@@ -1052,9 +1057,40 @@ those lines say. After any other store there the model says that it no
 longer knows the RAM. `BankLaunch.mmc1-ram-from-file` starts from what the
 loader puts in it.
 
-This is still no bound for a game. The Legend of Zelda, for one, runs code
-in cartridge RAM. The machine now holds those bytes, but its instructions
-don't read them yet.
+### Code in cartridge RAM
+
+Some programs copy routines to cartridge RAM and run them there. The
+Legend of Zelda is one. While the model knows the RAM and the registers
+surely leave it on, its 8 KB belong to the image in view. An instruction
+then runs from there as it runs from ROM, and what it reads there is the
+byte that the RAM holds. In all other cases the image is the 32 KB alone,
+and a program counter below `$8000` ends the certificate.
+
+[`Code.antt`](../crates/lift/specs/Code.antt) says how one list can stand
+for both. Its first 32,768 entries are the ROM in view. If more is known,
+entry 32,768 is a flag that no byte can be, 256, and the RAM follows. So a
+list of bytes never claims to know the RAM, however long it is, and every
+statement about NROM and about the flat MMC1 is what it was.
+
+* `Stored` is the new premise of an instruction in the bank machine: its
+  memory has the image's byte wherever the image knows one. In ROM that is
+  a part of `MemAgrees`, which says nothing about addresses below `$8000`.
+* `SafeIn` is `SafeAt` with that premise, and `safe_code` is `safe_instr`
+  with `$6000` in place of `$8000`. `BankBound.looser` turns a certificate
+  for `safe_instr` into one for `safe_code`.
+* RESET reads its vector from ROM, so the state at power-on is made from
+  `rom_view`, the 32 KB alone. The predicate for power-on names that too.
+  With the RAM in it no console could meet it, since the flag is no byte.
+* The chain of theorem R1 is one for both. Its lemmas on what the CPU
+  fetches are now about any address whose byte the image knows, in
+  [`R1Code`](../crates/lift/proofs/R1Code.antt).
+* A chip has to obey three more laws in
+  [`BankLaws`](../crates/lift/proofs/BankLaws.antt): `ram-shows`, that the
+  cartridge answers with those bytes, and `ram-clock` and `ram-store`, that
+  neither the end of a cycle nor a store below `$6000` changes them.
+
+This is still no bound for a game: a checker that decides `BankClause` is
+missing.
 
 ### Gauges: runs that no console can do
 

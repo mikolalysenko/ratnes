@@ -11,6 +11,8 @@ from Rattle.cart.types use Board
 from Rattle.cpu.specs.Instructions use Instr, Mem, Regs, decode_official
 from Rattle.lift.crate.proofs.R1Actions use combine
 from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Code use RomValid, byte, code-byte, nowhere
+from Rattle.lift.specs.Code use code_read, coded, ram_known
 from Rattle.lift.specs.Machine use
     BytesValid, LState, MemAgrees, Pads, PadsValid, is_joy0, is_joy1, is_prg_addr,
     is_ram_addr, joy_port_exact, port_shift_val, prg_read, ram_read
@@ -19,11 +21,11 @@ from Rattle.nes.specs.MemoryMap use read_cart_val, read_joy_val
 from Rattle.nes.specs.Ports use ports_read_port
 from Rattle.nes.types use Nes
 from RattleGenerated.Prelude use
-    Bool, List, Some, cond, eqb, false, leb, length, ltb, true, ◌&&◌, ◌≡◌, ◌⊎◌
+    Bool, List, Some, cond, eqb, false, leb, length, ltb, true, ◌&&◌, ◌||◌, ◌≡◌
 from native.Bits use
     bit_and-bit_or_distrib_right, bit_and-le_right, bit_and-zero, bit_and_assoc,
     bit_or-lt-two-pow, zero-bit_or
-from native.List use get_elem?-eq-get_or, get_or, get_or-eq_default
+from native.List use get_elem?-eq-get_or, get_or
 from native.Nat use mod-lt
 from std.Logic use inl, inr
 from std.Option use some
@@ -81,17 +83,9 @@ joy-byte s pads j raw =
 abbrev pub oracle : List ℕ → LState → Pads → Mem → Mem
 oracle prg s pads raw a =
     cond (is_ram_addr a) (ram_read s.ram a)
-    (cond (is_prg_addr a) (prg_read prg a)
+    (cond (coded prg a) (code_read prg a)
     (cond (is_joy0 a) (joy-byte s pads 0 (raw a))
     (cond (is_joy1 a) (joy-byte s pads 1 (raw a)) (raw a % 256))))
-
-byte : (xs : List ℕ) (j : ℕ) → BytesValid xs → get_or xs j 0 < 256
-byte xs j valid =
-    let cut : (j < length xs) ⊎ (length xs ≤ j) = omega in
-    elim cut [
-      inl ok ↦ valid j ok
-    | inr end ↦ omega only (get_or-eq_default xs 0 end)
-    ]
 
 pick-byte : (b : Bool) (x y : ℕ) → x < 256 → y < 256 → cond b x y < 256
 pick-byte true x y ok _ = ok
@@ -107,17 +101,30 @@ joy-valid s pads j x =
     (out.0, out.1, λ exact. out.2 ∙ ap (λ t. bit_and (cond t b x) 1) exact)
 
 pub memory : (prg : List ℕ) (s : LState) (pads : Pads) (raw : Mem) →
-    BytesValid prg → BytesValid s.ram → Memory prg s.ram (oracle prg s pads raw)
+    RomValid prg → BytesValid s.ram → Memory prg s.ram (oracle prg s pads raw)
 memory prg s pads raw rom ram a ok =
     let tail = pick-byte (is_joy1 a) (joy-byte s pads 1 (raw a)) (raw a % 256)
         (joy-valid s pads 1 (raw a)).0 omega in
     let ports = pick-byte (is_joy0 a) (joy-byte s pads 0 (raw a)) _ (joy-valid s pads 0 (raw a)).0 tail in
-    let rest = pick-byte (is_prg_addr a) (prg_read prg a) _
-        (byte prg ((a - 32768) % length prg) rom) ports in
+    let rest = pick-byte (coded prg a) (code_read prg a) _ (code-byte prg a rom ok) ports in
     let small = pick-byte (is_ram_addr a) (ram_read s.ram a) _ (byte s.ram (a % 2048) ram) rest in
     (small, λ hit. rw hit refl, λ hit.
         let lo : is_ram_addr a ≡ false = grind only (hit) in
         rw (lo, hit) refl)
+
+-- With zeros for all that is open, an address of code without a known byte reads as 0 too.
+pub silent : (prg : List ℕ) (s : LState) (pads : Pads) (a : ℕ) → 24576 ≤ a → a < 65536 →
+    oracle prg s pads (λ _. 0) a ≡ code_read prg a
+silent prg s pads a lo hi =
+    let low : is_ram_addr a ≡ false = grind only lo in
+    elim (cases-bit (coded prg a)) [
+      inl hit ↦ rw (low, hit) refl
+    | inr none-at ↦
+        let one : is_joy0 a ≡ false = grind only lo in
+        let two : is_joy1 a ≡ false = grind only lo in
+        let nothing : (leb 32768 a || ram_known prg) ≡ false = grind only (none-at, lo, hi) in
+        let zero : oracle prg s pads (λ _. 0) a ≡ 0 = rw (low, none-at, one, two) refl in
+        zero ∙ sym (nowhere prg a nothing) ]
 
 pub joy : (prg : List ℕ) (s : LState) (pads : Pads) (raw : Mem) →
     Joy s pads (oracle prg s pads raw)
@@ -130,7 +137,7 @@ joy prg s pads raw a ok =
         rw eq (out.1, out.2))
 
 pub agrees : (prg : List ℕ) (s : LState) (pads : Pads) (raw : Mem) →
-    BytesValid prg → BytesValid s.ram → MemAgrees prg s pads (oracle prg s pads raw)
+    RomValid prg → BytesValid s.ram → MemAgrees prg s pads (oracle prg s pads raw)
 agrees prg s pads raw rom ram =
     combine prg s pads (oracle prg s pads raw) (memory prg s pads raw rom ram) (joy prg s pads raw)
 
@@ -159,7 +166,7 @@ from-rom check fixed prg s small rom at pads mem valid ok =
     (at.0, ap decode_official byte-at-pc ∙ at.1, fixed s.regs at.0 mem zeros ∙ at.2)
 
 pub to-rom : (check : Check) → Fixed check → (prg : List ℕ) (s : LState) →
-    BytesValid prg → BytesValid s.ram →
+    RomValid prg → BytesValid s.ram →
     s.regs.pc < 65536 → is_prg_addr s.regs.pc ≡ true →
     SafeAt check prg s → AtRom check prg s.regs
 to-rom check fixed prg s bytes ram small rom safe =

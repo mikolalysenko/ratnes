@@ -3,6 +3,9 @@
 -- FFFFh. Between two switches the machine of Machine.antt runs on the image now in
 -- view. So a state here is a state of that machine and the registers of the cartridge's
 -- chip, and a step is a step of that machine on the view that those registers give.
+-- Some boards have RAM at 6000h to 7FFFh too, which a program can fill with code. Where the
+-- registers say what it holds, those bytes belong to the view (specs/Code.antt), so that
+-- instructions run and read from there as they do from ROM.
 -- What a chip does is a parameter, the record `Chip`. The instances stand at the end: UNROM
 -- (mapper 2), AxROM (mapper 7) and MMC1 (mappers 1 and 155), the last also with its cartridge RAM.
 -- https://www.nesdev.org/wiki/Mapper
@@ -15,16 +18,18 @@ from Rattle.cart.types use
     Board, board-axrom-Axrom as Axrom, board-mmc1-Mmc1 as Mmc1, board-uxrom-Uxrom as Uxrom
 from Rattle.cpu.specs.Cycles use BusOp, Read, Write
 from Rattle.cpu.specs.Instructions use Instr, Mem, decode_official
+from Rattle.lift.specs.Code use SafeIn, Stored
 from Rattle.lift.specs.Machine use
     BytesValid, EvInstr, EvIrq, EvNmi, EvTick, GoalPred, LEvent, LState, LStep, MemAgrees, Pads,
     PadsValid, cpu_trace_instr, finish_instr_state, frames_after_start, l_power_on
 from Rattle.lift.specs.R1 use IsNromPowerOn'
-from Rattle.lift.specs.Safety use Check, SafeAt
+from Rattle.lift.specs.Safety use Check
 from Rattle.nes.types use Nes
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, true, ◌&&◌, ◌+◌,
     ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
 from native.List use set
+from std.List use ◌++◌
 from std.Option use some
 
 -- ============================================================================
@@ -53,11 +58,25 @@ pub record Chip : Type 1 where
     pub rest : Reg → Reg
     -- The byte that the CPU reads at 8000h + i, for i below 8000h.
     pub seen : List ℕ → Reg → ℕ → ℕ
+    -- The 8 KB that the CPU reads at 6000h to 7FFFh, if the registers say so. `None` promises
+    -- nothing: there may be no RAM, or the chip may have turned it off, or what it holds is
+    -- not known.
+    pub ram : Reg → Option (List ℕ)
 
--- The flat 32 KB image in view. It stays shut: whoever needs a byte of it uses
+-- The 32 KB of ROM in view. It stays shut: whoever needs a byte of it uses
 -- proofs/BankView.antt, and nothing ever counts to 32768.
+unfoldable pub rom_view : (k : Chip) → List ℕ → k.Reg → List ℕ
+rom_view k img r = table (k.seen img r) 32768
+
+-- An image of ROM with the bytes of cartridge RAM behind it, if they are known. The entry
+-- between the two is the flag of specs/Code.antt.
+abbrev pub beside : List ℕ → Option (List ℕ) → List ℕ
+beside rom None = rom
+beside rom (Some ram) = rom ++ (256 ∷ ram)
+
+-- The image that an instruction runs on. It stays shut too.
 unfoldable pub view : (k : Chip) → List ℕ → k.Reg → List ℕ
-view k img r = table (k.seen img r) 32768
+view k img r = beside (rom_view k img r) (k.ram r)
 
 -- The registers after a row of bus operations, each done under the bank that the one
 -- before it left. An instruction that reads, changes and writes back stores twice, and
@@ -71,14 +90,15 @@ port k img r (x ∷ xs) = port k img (k.op img r x) xs
 -- States, steps and runs
 -- ============================================================================
 
--- Every step below is written as an update of the old state, so that one field more (the
--- 8 KB of cartridge RAM that some boards have) would be carried along by itself.
+-- Every step below is written as an update of the old state, so that one field more would
+-- be carried along by itself.
 pub record BState (k : Chip) : Type 0 where
     pub st : LState     -- the state of the lifted machine
     pub cart : k.Reg    -- the chip's registers between two instructions
 
+-- RESET takes its vector from ROM.
 abbrev pub bank_power_on : (k : Chip) → List ℕ → k.Reg → BState k
-bank_power_on k img b = record { st = l_power_on (view k img b); cart = b }
+bank_power_on k img b = record { st = l_power_on (rom_view k img b); cart = b }
 
 abbrev pub bank_instr : (k : Chip) → List ℕ → BState k → Pads → Mem → Instr → ℕ → ℕ → BState k
 bank_instr k img s pads mem i dmc_s0 dmc_s1 = record s {
@@ -86,14 +106,15 @@ bank_instr k img s pads mem i dmc_s0 dmc_s1 = record s {
     cart = k.rest (port k img s.cart (cpu_trace_instr s.st.regs mem i))
 }
 
--- An instruction: `StepInstr` on the image in view. One view serves the whole
--- instruction, because no official instruction reads after it has stored at 8000h or
--- above (proved in proofs/R1Calm.antt).
+-- An instruction: `StepInstr` on the image in view, whose memory also has the bytes of
+-- cartridge RAM where the image knows them. One view serves the whole instruction, because no
+-- official instruction reads after it has stored at 6000h or above (proved in
+-- proofs/R1Calm.antt).
 abbrev pub BStepInstr : (k : Chip) → List ℕ → BState k → Pads → BState k → Type 0
 BStepInstr k img s pads s' =
     PadsValid pads
     × ((mem : Mem) × (i : Instr) × (dmc_s0 : ℕ) × (dmc_s1 : ℕ)
-       × MemAgrees (view k img s.cart) s.st pads mem
+       × MemAgrees (view k img s.cart) s.st pads mem × Stored (view k img s.cart) mem
        × (decode_official (mem s.st.regs.pc) ≡ some i)
        × (s' ≡ bank_instr k img s pads mem i dmc_s0 dmc_s1))
 
@@ -126,12 +147,13 @@ BankPath k img b es s = BRun k img (bank_power_on k img b) es s
 -- ============================================================================
 
 -- As `GameBoundSafe`: a run that reaches the goal takes `d` frames, and before that every
--- instruction passes the check, read from the image in view.
+-- instruction passes the check, read from the image in view. What cartridge RAM holds counts
+-- as known there, if the image has it.
 abbrev pub BankBoundSafe : (k : Chip) → Check → List ℕ → k.Reg → GoalPred → ℕ → Bool → Type 0
 BankBoundSafe k check img b g d wait =
     (es : List LEvent) (s : BState k) → BankPath k img b es s →
     (g s.st.ram ≡ true → d ≤ frames_after_start (not wait) es)
-    × (frames_after_start (not wait) es < d → SafeAt check (view k img s.cart) s.st)
+    × (frames_after_start (not wait) es < d → SafeIn check (view k img s.cart) s.st)
 
 -- ============================================================================
 -- The console at power-on
@@ -144,11 +166,12 @@ flattened prg n = record n { cart = record n.cart {
 } }
 
 -- All but the board and the program image is as the predicate for NROM says, by naming that
--- predicate, so the two cannot drift apart. What the board has to be is said beside it.
+-- predicate, so the two cannot drift apart. What the board has to be is said beside it. The
+-- image here is that of the ROM alone, since an NROM has nothing else in view.
 abbrev pub IsBankPowerOn : (k : Chip) → List ℕ → k.Reg → Nes → Type 0
 IsBankPowerOn k img b n =
     (0 < length img) × BytesValid img × (n.cart.rom.prg ≡ img)
-    × IsNromPowerOn' (view k img b) (flattened (view k img b) n)
+    × IsNromPowerOn' (rom_view k img b) (flattened (rom_view k img b) n)
 
 -- ============================================================================
 -- UNROM (mapper 2)
@@ -173,7 +196,8 @@ unrom = record {
     Reg = Uxrom;
     op = unrom_op;
     rest = λ r. r;
-    seen = λ img r i. byte_of (uxrom_cpu_read r img [] (32768 + i))
+    seen = λ img r i. byte_of (uxrom_cpu_read r img [] (32768 + i));
+    ram = λ _. None
 }
 
 abbrev pub IsUnromPowerOn : List ℕ → Uxrom → Nes → Type 0
@@ -197,7 +221,8 @@ axrom = record {
     Reg = Axrom;
     op = axrom_op;
     rest = λ r. r;
-    seen = λ img r i. byte_of (axrom_cpu_read r img [] (32768 + i))
+    seen = λ img r i. byte_of (axrom_cpu_read r img [] (32768 + i));
+    ram = λ _. None
 }
 
 abbrev pub IsAxromPowerOn : List ℕ → Axrom → Nes → Type 0
@@ -232,7 +257,8 @@ mmc1 = record {
     Reg = Mmc1Regs;
     op = mmc1_op;
     rest = λ r. record r { chip = record r.chip { write_cooldown = 0 } };
-    seen = λ img r i. byte_of (mmc1_cpu_read_for r.chip img [] false false r.first (32768 + i))
+    seen = λ img r i. byte_of (mmc1_cpu_read_for r.chip img [] false false r.first (32768 + i));
+    ram = λ _. None
 }
 
 -- Which bank an MMC1 shows at power-on differs between revisions, so its registers are open, but
@@ -278,12 +304,14 @@ abbrev pub mmc1_ram_op : List ℕ → Mmc1Ram → BusOp → Mmc1Ram
 mmc1_ram_op img r (Read a) = record r { regs = mmc1_op img r.regs (Read a) }
 mmc1_ram_op img r (Write a v) = mmc1_ram_store r (mmc1_op img r.regs (Write a v)) a v
 
+-- The RAM is in view while the model knows it and the chip surely lets it answer.
 abbrev pub mmc1_ram : Chip
 mmc1_ram = record {
     Reg = Mmc1Ram;
     op = mmc1_ram_op;
     rest = λ r. record r { regs = mmc1.rest r.regs };
-    seen = λ img r i. mmc1.seen img r.regs i
+    seen = λ img r i. mmc1.seen img r.regs i;
+    ram = λ r. cond (r.known && mmc1_ram_answers r.regs.chip) (Some r.ram) None
 }
 
 abbrev pub IsMmc1RamPowerOn : List ℕ → Mmc1Ram → Nes → Type 0
