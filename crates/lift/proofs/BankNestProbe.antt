@@ -1,0 +1,81 @@
+-- A check of the conditions of BankNest, made while reviewing them. `Nest.tick` asks for a tick
+-- in every state, also right after the entry to an NMI, where the machine has none for the next
+-- 20,000 cycles (`shut`). What follows from that is `refuted`: a handler that is entered with
+-- NMIs on can not move the stack pointer before its RTI, so it can neither push nor call.
+-- https://www.nesdev.org/wiki/NMI
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use MRti
+from Rattle.lift.crate.proofs.BankNest use At, Nest
+from Rattle.lift.specs.Bank use BState, BStep, BStepInstr, Chip, view
+from Rattle.lift.specs.Machine use
+    EvTick, GoalPred, Pads, TraceAcc, apply_bus_op, apply_trace, cpu_trace_instr, is_ppu_ctrl,
+    last_enables_nmi, nmi_state, tick_state
+from Rattle.lift.specs.Safety use Check
+from RattleGenerated.Prelude use Bool, List, [], cond, false, leb, not, true, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The machine ticks only when the least gap is over.
+pub gap : (k : Chip) (img : List ℕ) (s z : BState k) → BStep k img s EvTick z → s.st.until_tick ≡ 0
+gap k img s z (t, (none, _), _) = none
+
+-- So it never ticks right after an entry, unless the sample channel was switched on.
+pub shut : (k : Chip) (img : List ℕ) (s z : BState k) →
+    BStep k img (record s { st = nmi_state (view k img s.cart) s.st }) EvTick z → s.st.dmc_active ≡ true
+shut k img s z go =
+    elim s.st.dmc_active as (λ d. cond d 0 20000 ≡ 0 → d ≡ true) [
+      true ↦ λ _. refl
+    | false ↦ λ same. absurd (omega only same) ]
+    (gap k img (record s { st = nmi_state (view k img s.cart) s.st }) z go)
+
+-- A pending NMI stays pending over an instruction, and nothing holds it back.
+held : (pads : Pads) (a : TraceAcc) (ops : List BusOp) → a.nmi_pending ≡ true →
+    (apply_trace pads a ops).nmi_pending ≡ true
+held pads a [] on = on
+held pads a (Read e ∷ ops) on = held pads (apply_bus_op pads a (Read e)) ops on
+held pads a (Write e v ∷ ops) on = held pads (apply_bus_op pads a (Write e v)) ops
+    (ap (λ x. x || (is_ppu_ctrl e && not a.nmi_enabled && leb 128 (v % 256) && a.vblank)) on)
+
+still : (k : Chip) (img : List ℕ) (s z : BState k) (pads : Pads) → BStepInstr k img s pads z →
+    s.st.nmi_pending ≡ true → (z.st.nmi_pending ≡ true) × (z.st.nmi_inhibit ≡ false)
+still k img s z pads (_, (mem, i, d0, d1, _, _, _, eq)) on =
+    (ap (λ y. y.st.nmi_pending) eq ∙ held pads _ (cpu_trace_instr s.st.regs mem i) on,
+        ap (λ y. y.st.nmi_inhibit) eq
+            ∙ ap (λ x. not x && not s.st.nmi_enabled && last_enables_nmi (cpu_trace_instr s.st.regs mem i)) on)
+
+-- Any number of instructions, none of them an RTI.
+pub data Works (k : Chip) (img : List ℕ) : BState k → BState k → Type 0 where
+    rests : {s : BState k} → Works k img s s
+    works : {s t u : BState k} {pads : Pads} → (go : BStepInstr k img s pads t)
+        → (go.1.1.mode ≡ MRti → ⊥) → Works k img t u → Works k img s u
+
+flat : (k : Chip) (check : Check) (img : List ℕ) (g : GoalPred) (b depth : ℕ)
+    (N : Nest k check img g b depth) (o w : Bool) (t : ℕ) (s z : BState k) → At b depth t 0 s.st →
+    N.Inner o w 0 s → s.st.nmi_pending ≡ true → Works k img s z → z.st.regs.s ≡ t
+flat k check img g b depth N o w t s z place inner on rests = omega only place.3
+flat k check img g b depth N o w t s z place inner on (works {t = m} {pads = pads} go other more) =
+    let (_, next) = N.run o w t 0 s m pads place inner go in
+    let (due, ready) = still k img s m pads go on in
+    let there : At b depth t 0 m.st × N.Inner o w 0 m = elim next [
+          inl (u, fits, at, _, now) ↦
+              let none = (N.enter o w t u m (place.0, place.1, fits, at) now due ready).0 in
+              ((place.0, place.1, omega, omega only (at, none)), subst (λ x. N.Inner o w x m) none now)
+        | inr (rti, _, _, _) ↦ absurd (other rti) ] in
+    flat k check img g b depth N o w t m z there.0 there.1 due more
+
+-- `s` is about to take an NMI, NMIs are on, and one more handler may be open. Then whatever the
+-- handler does from the state that `Nest.tick` speaks of, the stack pointer stays where it was.
+pub refuted : (k : Chip) (check : Check) (img : List ℕ) (g : GoalPred) (b depth : ℕ)
+    (N : Nest k check img g b depth) (o w : Bool) (t v : ℕ) (s z : BState k) → At b depth t v s.st →
+    3 ≤ t → b + 6 ≤ t + 3 * depth → N.Inner o w v s → s.st.nmi_pending ≡ true →
+    s.st.nmi_inhibit ≡ false → s.st.nmi_enabled ≡ true →
+    Works k img (record s { st = tick_state (nmi_state (view k img s.cart) s.st) }) z →
+    z.st.regs.s ≡ t - 3
+refuted k check img g b depth N o w t v s z place deep more inner due ready on work =
+    let (none, _, _, first) = N.enter o w t v s place inner due ready in
+    let called : BState k = record s { st = nmi_state (view k img s.cart) s.st } in
+    let late : BState k = record s { st = tick_state (nmi_state (view k img s.cart) s.st) } in
+    let at : late.st.regs.s ≡ t - 3 = omega only (place.3, place.0, none, N.byte, deep) in
+    let there : At b depth (t - 3) 0 late.st = (omega only place.0, omega only (more, deep), omega, omega only at) in
+    flat k check img g b depth N true true (t - 3) late z there (N.tick true false 0 called first) on work
