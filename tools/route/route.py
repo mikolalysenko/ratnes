@@ -382,6 +382,7 @@ class Build:
         """Which places the game runs, from the start of the question and from the movies to learn from."""
         seen = translate.seen_in(self.tries(self.dir, '--cover'), len(self.game.prg))
         self.translated = True
+        self.game.timed = not self.lifted or self.clock
         t = translate.Translator(self.game, seen)
         t.run()
         tmp = os.path.join(self.dir, 'blocks.new')

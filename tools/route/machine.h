@@ -91,13 +91,14 @@ typedef struct {
     u8 prg[RT_PRG];
     u8 chr[RT_CHR ? RT_CHR : 16];
     u8 wait[RT_PRG]; /* marks at jumps that close waiting loops: 1 one that looks at memory, RT_POLL one
-                        * that also looks at $2002, RT_MIX one that changes a byte, RT_STIR one that stirs a number. From lift.py. */
+                        * that also looks at $2002, RT_COUNTS one that also counts its turns, RT_MIX one that changes a byte, RT_STIR one that stirs a number. From lift.py. */
 #ifdef RT_LIFTED
     u32 block[RT_PRG]; /* translated blocks by place: rt_block_at in lifted.h */
 #endif
 } RtRom;
 #define RT_STIR 255u
 #define RT_POLL 2u
+#define RT_COUNTS 3u /* in bits 3 to 7 how far back the counting stands: INX, DEX, INY or DEY */
 #define RT_MIX 4u /* and RT_POLL if it looks there too, and in bits 3 to 7 how far back the instruction stands that changes the byte */
 
 #if !RT_TIMED
@@ -1700,7 +1701,27 @@ FN u32 rt_run(Ctx *c) {
             else if (till != RT_NEVER) {
                 /* The same registers at the same place, and nothing written since: the program goes round for
                  * as long as nobody else changes the memory it looks at, so whole turns can be left out. */
-                const u32 r0 = r.a | r.x << 8 | r.y << 16 | r.sp << 24, r1 = r.nz | r.cf << 9 | r.vf << 10 | r.id << 11, turn = mark == RT_STIR ? 12u : r.cyc - w.cyc;
+                u32 r0 = r.a | r.x << 8 | r.y << 16 | r.sp << 24, r1 = r.nz | r.cf << 9 | r.vf << 10 | r.id << 11;
+                const u32 turn = mark == RT_STIR ? 12u : r.cyc - w.cyc;
+                if ((mark & 7u) == RT_COUNTS) {
+                    /* The turns are the same until $2002 says something else, or the count gets to 0. */
+                    const u32 op = c->rom->prg[place - (mark >> 3)], in_x = op == 0xE8u || op == 0xCAu, step = op == 0xE8u || op == 0xC8u ? 1u : 255u;
+                    u32 n = in_x ? r.x : r.y;
+                    r0 &= in_x ? 0xFFFF00FFu : 0xFF00FFFFu;
+                    if (mark >> 3 == 1u) r1 &= ~0x1FFu; /* N and Z are the count's */
+                    if (w.at == at && !w.wrote && w.r0 == r0 && w.r1 == r1 && n && n == ((w.byte + step) & 0xFFu)) {
+                        const u32 left = step == 1u ? 255u - n : n - 1u, then = status_changes(c);
+                        if (then < till) till = then;
+                        u32 k = till > r.cyc + turn + 16u ? (till - r.cyc - 16u) / turn : 0u;
+                        if (k > left) k = left;
+                        r.cyc += turn * k;
+                        n = (n + step * k) & 0xFFu;
+                        if (in_x) r.x = n; else r.y = n;
+                        if (mark >> 3 == 1u) r.nz = n;
+                    }
+                    w.at = at; w.r0 = r0; w.r1 = r1; w.cyc = r.cyc; w.wrote = 0; w.byte = n; w.place = RT_NEVER;
+                    break;
+                }
                 u32 byte = 0, same = w.at == at && !w.wrote;
                 if (mark == RT_STIR || !(mark & RT_MIX)) w.place = RT_NEVER;
                 else {

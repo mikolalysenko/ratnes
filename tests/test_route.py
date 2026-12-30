@@ -197,10 +197,11 @@ TURNING = [ # loops that change memory until the interrupt comes, from their fir
 
 
 def turning_game(seed):
-    """A status bar: every frame waits until sprite 0 is hit, always in the same place, and goes on below it. The main loop
-    is one of TURNING, and after 16 frames another. What it has made of $34 decides how long the NMI handler works, so every
-    turn and every cycle of a frame shows. The buttons start and stop samples, and Start makes the handler longer than a
-    frame. $1C is what $1A was before the interrupt, for loops that wait for a change; they then begin again."""
+    """A status bar: every frame waits until sprite 0 is hit, always in the same place, and goes on below it. $37 and $38 keep
+    how often these loops went round. The main loop is one of TURNING, and after 16 frames another. What it has made of $34
+    decides how long the NMI handler works, so every turn and every cycle of a frame shows. The buttons start and stop
+    samples, and Start makes the handler longer than a frame. $1C is what $1A was before the interrupt, for loops that wait
+    for a change; they then begin again."""
     rnd = random.Random(seed)
     lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
     on = lambda bit, name, code: [bytes([0xA5, 0x04, 0x29, bit]), (0xF0, name)] + code + [(name,)]
@@ -209,8 +210,8 @@ def turning_game(seed):
     reset = link(0xC000, [
         h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20 AA"), ("ram",), h("95 00 CA"), (0xD0, "ram"),
         ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
-        # every tile of the background is tile 1, whose lines are all full; sprite 0 is tile 2, with one line
-        lda_sta(0x20, 0x2006), lda_sta(0, 0x2006), h("A9 01 A0 04"), ("names",), h("8D 07 20 CA"), (0xD0, "names"), h("88"), (0xD0, "names"),
+        # every tile of the background is tile 1, whose lines are all full, wherever it is moved; sprite 0 is tile 2, with one line
+        lda_sta(0x20, 0x2006), lda_sta(0, 0x2006), h("A9 01 A0 10"), ("names",), h("8D 07 20 CA"), (0xD0, "names"), h("88"), (0xD0, "names"),
         lda_sta(0, 0x2006), lda_sta(0, 0x2006), h("A9 F8"), ("oam",), h("9D 00 02 E8"), (0xD0, "oam"),
         lda_sta(y, 0x0200), lda_sta(2, 0x0201), lda_sta(0, 0x0202), lda_sta(x, 0x0203),
         lda_sta(0x40, 0x4017), lda_sta(0x1E, 0x2001), h("2C 02 20"), lda_sta(0x80, 0x2000),
@@ -227,7 +228,9 @@ def turning_game(seed):
         lda_sta(0, 0x2003), lda_sta(2, 0x4014), h("A2 01 8E 16 40 CA 8E 16 40 A0 08"),
         ("pad",), h("AD 16 40 4A 26 04 AD 17 40 4A 26 05 88"), (0xD0, "pad"),
         lda_sta(0, 0x2005), lda_sta(0, 0x2005),
-        ("old",), h("2C 02 20"), (0x70, "old"), ("hit",), h("2C 02 20"), (0x50, "hit"), h("A5 1A 8D 05 20 8D 05 20")] + busy
+        # the last hit is over, or X is 0; then the next one, and Y counts the turns
+        h("A6 34"), ("old",), h("E8"), (0xF0, "over"), h("AD 02 20 29 40"), (0xD0, "old"), ("over",), h("86 37 A4 34"),
+        ("hit",), h("2C 02 20"), (0x70, "seen"), h("88"), (0xD0, "hit"), h("E6 36"), (0x4C, "hit"), ("seen",), h("84 38 A5 1A 8D 05 20 8D 05 20")] + busy
         + on(0x80, "a", [h("A5 34 29 0F 8D 10 40 A5 34 8D 12 40 29 03 8D 13 40"), lda_sta(0x0F, 0x4015), lda_sta(0x1F, 0x4015)])
         + on(0x40, "b", [lda_sta(0x0F, 0x4015)])
         + on(0x10, "s", [h("A0") + bytes([rnd.randrange(10, 24)]) + h("A2 00"), ("long",), h("CA"), (0xD0, "long"), h("88"), (0xD0, "long")])
@@ -604,9 +607,9 @@ class RouteTests(unittest.TestCase):
         for seed in range(2):
             image = turning_game(seed)
             self.machine(image, seed)
-            marks = self.lift_with_a_clock(image, seed)[:0x200] # behind the main program stand random bytes
-            marks = [m if m == lift.STIR else m & 7 for m in marks if m > lift.POLL]
-            self.assertEqual(sorted(marks), sorted(m for _, m in TURNING if m))
+            marks = [m if m == lift.STIR else m & 7 for m in self.lift_with_a_clock(image, seed)]
+            self.assertEqual(sorted(m for m in marks[:0x200] if m > lift.POLL), sorted(m for _, m in TURNING if m))
+            self.assertEqual([m for m in marks[0x1000:0x1060] if m], [lift.COUNT, lift.COUNT])
 
     def test_the_sound_chip_s_counters_are_those_of_the_chip(self):
         """The programs whose results a simulation of the 2A03's netlist has recorded: tests/test_apu_edges.py."""
