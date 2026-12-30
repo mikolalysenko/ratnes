@@ -4,7 +4,7 @@ ones by the names that https://www.nesdev.org/wiki/CPU_unofficial_opcodes uses, 
     label:  lda #<expression ; comment
             sta zp / abs / abs,x / (zp),y ...
             name = expression
-            .byte 1,2,$FF    .word label    .fill count,value    .org address    .align 256
+            .byte 1,"AB",$FF    .word label    .fill count,value    .org address    .align 256
 
 An operand below $100 is a zero page address if its value is known when the line is read, and the instruction
 has that mode. `a:` in front forces an absolute one. Expressions are Python's, with $ for hexadecimal, % for
@@ -156,7 +156,8 @@ def assemble(source, origin=0x8000, names=None):
             op, rest = words[0].lower(), words[1] if len(words) > 1 else ""
             made = b""
             if op == ".byte":
-                made = bytes((know(v) or 0) & 0xFF for v in rest.split(","))
+                for v in re.findall(r'"[^"]*"|[^",][^,]*', rest):
+                    made += v[1:-1].encode("ascii") if v[0] == '"' else bytes([(know(v) or 0) & 0xFF])
             elif op == ".word":
                 made = b"".join(((know(v) or 0) & 0xFFFF).to_bytes(2, "little") for v in rest.split(","))
             elif op in (".fill", ".org", ".align"):

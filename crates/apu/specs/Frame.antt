@@ -4,7 +4,7 @@
 from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
 from Rattle.apu.types use frame-FrameCounter, frame-FrameTick
 from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.Option use none as None, some as Some
 
 abbrev pub frame_tick_none : frame-FrameTick
@@ -40,11 +40,14 @@ frame_reset f odd_cycle = record f {
 abbrev pub frame_write : frame-FrameCounter → ℕ → Bool → frame-FrameCounter
 frame_write f val odd_cycle =
   let inhibit = not (eqb (bit_and val 64) 0) in
+  let five = not (eqb (bit_and val 128) 0) in
+  -- An inhibited flag only shows while the sequence holds it up, and one of five steps lets go of it.
+  let drop = inhibit || (f.irq_inhibit && five) in
   record f {
     irq_inhibit = inhibit;
-    irq_flag = cond inhibit false f.irq_flag;
-    irq_clear_pending = cond inhibit false f.irq_clear_pending;
-    pending_mode = Some (not (eqb (bit_and val 128) 0));
+    irq_flag = cond drop false f.irq_flag;
+    irq_clear_pending = cond drop false f.irq_clear_pending;
+    pending_mode = Some five;
     pending_delay = cond odd_cycle 4 3;
   }
 
@@ -58,6 +61,19 @@ frame_clear_irq f = record f { irq_clear_pending = true }
 -- incremented candidate cycle to `frame_step_ntsc` / `frame_step_pal`).
 abbrev pub frame_with_cycle : frame-FrameCounter → ℕ → frame-FrameCounter
 frame_with_cycle f c = record f { cycle = c }
+
+-- Whether the step that raises the interrupt flag does so: it asks for the mode of a write to
+-- $4017 from the cycle of the write on, and a reset in the same clock comes first.
+abbrev pub frame_raises : frame-FrameCounter → Bool
+frame_raises f = elim f.pending_mode [
+    None ↦ not f.five_step
+  | Some five ↦ not five && not (eqb f.pending_delay 1)
+  ]
+
+-- The interrupt flag in the two clocks after that one: held up, but not raised any more if a write
+-- to $4017 is on its way.
+abbrev pub frame_held_flag : frame-FrameCounter → Bool
+frame_held_flag f = elim f.pending_mode [ None ↦ true | Some _ ↦ f.irq_flag ]
 
 -- NTSC step schedule in CPU cycles (2x the wiki's APU cycle numbers).
 -- https://www.nesdev.org/wiki/APU_Frame_Counter
@@ -74,25 +90,21 @@ frame_step_ntsc f =
           -- then clears on 29830 if inhibited; /IRQ stays gated by !irq_inhibit.
           -- Settled by AccuracyCoin `Frame Counter IRQ` tests J-M (passes;
           -- docs/compare-probes.md p07_frame_irq_inhibit).
-          (cond f.five_step
-            (f, frame_tick_none)
-            (record f { irq_flag = true }, frame_tick_none))
+          (cond (frame_raises f)
+            (record f { irq_flag = true }, frame_tick_none)
+            (f, frame_tick_none))
           (cond (eqb f.cycle 29829)
             (cond f.five_step
               (f, frame_tick_none)
-              (record f { irq_flag = true }, record { quarter = true; half = true }))
+              (record f { irq_flag = frame_held_flag f }, record { quarter = true; half = true }))
             (cond (eqb f.cycle 29830)
               (cond f.five_step
                 (f, frame_tick_none)
-                (record f { irq_flag = not f.irq_inhibit; cycle = 0 }, frame_tick_none))
+                (record f { irq_flag = not f.irq_inhibit && frame_held_flag f; cycle = 0 }, frame_tick_none))
               (cond (eqb f.cycle 37281)
-                (cond f.five_step
-                  (f, record { quarter = true; half = true })
-                  (f, frame_tick_none))
+                (f, record { quarter = true; half = true })
                 (cond (eqb f.cycle 37282)
-                  (cond f.five_step
-                    (record f { cycle = 0 }, frame_tick_none)
-                    (f, frame_tick_none))
+                  (record f { cycle = 0 }, frame_tick_none)
                   (f, frame_tick_none))))))))
 
 -- PAL step schedule in CPU cycles (2x the wiki's PAL APU cycle numbers).
@@ -109,25 +121,21 @@ frame_step_pal f =
           -- Mirror NTSC 4-step inhibit flag timing on PAL.
           -- UNPINNED with irq_inhibit set (`pal_apu_tests` does not probe
           -- cycles 33252/33253 with `$4017` bit 6 set).
-          (cond f.five_step
-            (f, frame_tick_none)
-            (record f { irq_flag = true }, frame_tick_none))
+          (cond (frame_raises f)
+            (record f { irq_flag = true }, frame_tick_none)
+            (f, frame_tick_none))
           (cond (eqb f.cycle 33253)
             (cond f.five_step
               (f, frame_tick_none)
-              (record f { irq_flag = true }, record { quarter = true; half = true }))
+              (record f { irq_flag = frame_held_flag f }, record { quarter = true; half = true }))
             (cond (eqb f.cycle 33254)
               (cond f.five_step
                 (f, frame_tick_none)
-                (record f { irq_flag = not f.irq_inhibit; cycle = 0 }, frame_tick_none))
+                (record f { irq_flag = not f.irq_inhibit && frame_held_flag f; cycle = 0 }, frame_tick_none))
               (cond (eqb f.cycle 41565)
-                (cond f.five_step
-                  (f, record { quarter = true; half = true })
-                  (f, frame_tick_none))
+                (f, record { quarter = true; half = true })
                 (cond (eqb f.cycle 41566)
-                  (cond f.five_step
-                    (record f { cycle = 0 }, frame_tick_none)
-                    (f, frame_tick_none))
+                  (record f { cycle = 0 }, frame_tick_none)
                   (f, frame_tick_none))))))))
 
 -- Advances the frame counter by one CPU cycle.
@@ -160,5 +168,6 @@ frame_clock f odd_cycle =
            cycle = 0;
          },
          t1)
-        (record f3 { pending_delay = delay }, t1)
+        -- The mode doesn't wait for the reset.
+        (record f3 { pending_delay = delay; five_step = new_five_step }, t1)
   ]

@@ -34,16 +34,18 @@ pub struct FrameCounter {
     /// https://www.nesdev.org/wiki/APU_Frame_Counter
     pub irq_clear_pending: bool,
     /// CPU cycles elapsed since the last sequence reset (0 before first tick).
-    /// Always strictly below the current mode's reset point:
-    /// NTSC 4-step 29830, NTSC 5-step 37282, PAL 4-step 33254, PAL 5-step 41566.
+    /// Always below the reset point of the five-step sequence, 37282 for NTSC and 41566 for
+    /// PAL. A four-step sequence resets at 29830 or 33254, but a write to $4017 can turn a
+    /// five-step one that has got further into it, for the few cycles until its reset.
     pub cycle: u32,
-    /// Pending mode from a recent write to $4017.
+    /// The mode of a recent write to $4017, until its reset. `five_step` has it as well from
+    /// the cycle after the write on.
     pub pending_mode: Option<bool>,
     /// CPU cycles remaining until the pending $4017 write resets the counter (3 or 4). The
     /// clocks of a write with bit 7 come one cycle before.
     pub pending_delay: u8,
     pub ghost cycle_bound: {
-        cycle ≤ cond pal (cond five_step 41565 33253) (cond five_step 37281 29829)
+        cycle ≤ cond pal 41565 37281
     },
     pub ghost pending_delay_bound: { pending_delay ≤ 4 },
 }
@@ -88,12 +90,17 @@ impl FrameCounter {
     pub fn write(&mut self, data: u8, odd_cycle: bool)
         ensures sem { self.new ≡ specs.frame_write self.old «data» odd_cycle }
     {
-        self.irq_inhibit = (data & 0x40) != 0;
-        if self.irq_inhibit {
+        let inhibit = (data & 0x40) != 0;
+        let five = (data & 0x80) != 0;
+        // An inhibited flag only shows while the sequence holds it up, for the two cycles from
+        // 29828 on. With five steps the sequence lets go of it. With four it stays, now for good.
+        // Read off the 2A03's transistor netlist (docs/pinning.md). **Not checked on a console.**
+        if inhibit || (self.irq_inhibit && five) {
             self.irq_flag = false;
             self.irq_clear_pending = false;
         }
-        self.pending_mode = Some((data & 0x80) != 0);
+        self.irq_inhibit = inhibit;
+        self.pending_mode = Some(five);
         // Pinned both ways by hardware tests: 2/3 fails 17 HW tests, and 4/5
         // (run unproved) fails 12 HW tests including `apu_test/rom_singles/4-jitter.nes`,
         // `5-len_timing.nes`, `6-irq_flag_timing.nes`, `blargg_apu_2005.07.30/04-08,10`,
@@ -116,6 +123,7 @@ impl FrameCounter {
     /// https://www.nesdev.org/wiki/APU_Frame_Counter
     pub fn clock(&mut self, odd_cycle: bool) -> FrameTick
         ensures sem { (self.new, result) ≡ specs.frame_clock self.old odd_cycle }
+        ensures region { self.new.pal ≡ self.old.pal }
     {
         let mut tick = FrameTick::none();
 
@@ -147,9 +155,10 @@ impl FrameCounter {
                 tick.quarter = true;
                 tick.half = true;
             }
+            // The mode doesn't wait for the reset: the old sequence goes on in it.
+            self.five_step = new_five_step;
             if self.pending_delay == 0 {
                 self.pending_mode = None;
-                self.five_step = new_five_step;
                 self.cycle = 0;
             }
         }
@@ -157,11 +166,37 @@ impl FrameCounter {
         tick
     }
 
+    /// Whether the step that raises the interrupt flag does so in this clock. It asks for the
+    /// mode of a write to $4017 from the cycle of the write on, a cycle before the steps that
+    /// clock the units, and a reset in the same clock comes first. Both were read off the 2A03's
+    /// transistor netlist (docs/pinning.md). **Not checked on a console.**
+    fn raises(&self) -> bool
+        ensures sem { result ≡ specs.frame_raises self.now }
+    {
+        match self.pending_mode {
+            Some(five) => !five && self.pending_delay != 1,
+            None => !self.five_step,
+        }
+    }
+
+    /// The interrupt flag in the two clocks after that one. They hold it up, so that a read of
+    /// $4015 can't clear it for good, but don't raise it any more if a write to $4017 is on its
+    /// way.
+    fn held_flag(&self) -> bool
+        ensures sem { result ≡ specs.frame_held_flag self.now }
+    {
+        match self.pending_mode {
+            Some(_) => self.irq_flag,
+            None => true,
+        }
+    }
+
     /// NTSC step schedule in CPU cycles (2x the wiki's APU cycle numbers).
     /// https://www.nesdev.org/wiki/APU_Frame_Counter
     fn step_ntsc(&mut self, next_cycle: u32) -> FrameTick
-        requires { next_cycle ≤ cond self.old.five_step 37282 29830 }
+        requires { next_cycle ≤ 37282 }
         ensures sem { (self.new, result) ≡ specs.frame_step_ntsc (specs.frame_with_cycle self.old next_cycle) }
+        ensures region { self.new.pal ≡ self.old.pal }
     {
         let mut tick = FrameTick::none();
         let mut out_cycle = next_cycle;
@@ -187,7 +222,7 @@ impl FrameCounter {
                 // table wording ("set if interrupt inhibit flag is clear") omits
                 // this 2-cycle quirk.
                 // https://www.nesdev.org/wiki/APU_Frame_Counter
-                if !self.five_step {
+                if self.raises() {
                     self.irq_flag = true;
                 }
             }
@@ -195,25 +230,23 @@ impl FrameCounter {
                 if !self.five_step {
                     tick.quarter = true;
                     tick.half = true;
-                    self.irq_flag = true;
+                    self.irq_flag = self.held_flag();
                 }
             }
             29830 => {
                 if !self.five_step {
-                    self.irq_flag = !self.irq_inhibit;
+                    self.irq_flag = !self.irq_inhibit && self.held_flag();
                     out_cycle = 0;
                 }
             }
+            // These two don't ask for the mode: a four-step sequence only gets here if a write
+            // to $4017 has just made it one, and on the 2A03's netlist it still clocks the units.
             37281 => {
-                if self.five_step {
-                    tick.quarter = true;
-                    tick.half = true;
-                }
+                tick.quarter = true;
+                tick.half = true;
             }
             37282 => {
-                if self.five_step {
-                    out_cycle = 0;
-                }
+                out_cycle = 0;
             }
             _ => {}
         }
@@ -224,8 +257,9 @@ impl FrameCounter {
     /// PAL step schedule in CPU cycles (2x the wiki's PAL APU cycle numbers).
     /// https://www.nesdev.org/wiki/APU_Frame_Counter
     fn step_pal(&mut self, next_cycle: u32) -> FrameTick
-        requires { (self.old.pal ≡ true) × (next_cycle ≤ cond self.old.five_step 41566 33254) }
+        requires { (self.old.pal ≡ true) × (next_cycle ≤ 41566) }
         ensures sem { (self.new, result) ≡ specs.frame_step_pal (specs.frame_with_cycle self.old next_cycle) }
+        ensures region { self.new.pal ≡ self.old.pal }
     {
         let mut tick = FrameTick::none();
         let mut out_cycle = next_cycle;
@@ -253,7 +287,7 @@ impl FrameCounter {
                 // only tests `$4017 = $00`, and `03.irq_flag.a` does not probe
                 // cycles 33252/33253.
                 // https://www.nesdev.org/wiki/APU_Frame_Counter
-                if !self.five_step {
+                if self.raises() {
                     self.irq_flag = true;
                 }
             }
@@ -261,27 +295,24 @@ impl FrameCounter {
                 if !self.five_step {
                     tick.quarter = true;
                     tick.half = true;
-                    self.irq_flag = true;
+                    self.irq_flag = self.held_flag();
                 }
             }
             33254 => {
                 if !self.five_step {
-                    self.irq_flag = !self.irq_inhibit;
+                    self.irq_flag = !self.irq_inhibit && self.held_flag();
                     out_cycle = 0;
                 }
             }
             // Pinned both ways by `pal_apu_tests/06.len_timing_mode1.nes`: 41564 fails
             // `#4`, and moving the tick to 41566 (run unproved) fails `#5` (docs/pinning.md).
+            // As on NTSC, in both modes.
             41565 => {
-                if self.five_step {
-                    tick.quarter = true;
-                    tick.half = true;
-                }
+                tick.quarter = true;
+                tick.half = true;
             }
             41566 => {
-                if self.five_step {
-                    out_cycle = 0;
-                }
+                out_cycle = 0;
             }
             _ => {}
         }

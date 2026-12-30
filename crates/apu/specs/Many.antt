@@ -9,7 +9,8 @@ from Prim.Native.Nat use
 from Rattle.apu.specs.Apu use apu_clock, apu_dmc_request, apu_irq
 from Rattle.apu.specs.Dmc use
     dmc_clock_output_unit, dmc_clock_timer, dmc_rate_ntsc, dmc_rate_pal, dmc_rate_value
-from Rattle.apu.specs.Frame use frame_clock, frame_step_ntsc, frame_step_pal, frame_tick_none
+from Rattle.apu.specs.Frame use
+    frame_clock, frame_held_flag, frame_raises, frame_step_ntsc, frame_step_pal, frame_tick_none
 from Rattle.apu.specs.Length use length_flush_pending, length_is_active
 from Rattle.apu.specs.Noise use
     noise_clock_half_frame, noise_clock_lfsr, noise_clock_quarter_frame, noise_clock_timer,
@@ -662,7 +663,7 @@ frame_restarted mode q =
            cycle = 0;
          },
          t1)
-        (record q.0 { pending_delay = delay }, t1)
+        (record q.0 { pending_delay = delay; five_step = new_five_step }, t1)
   ]
 
 frame-in-parts : (f : frame-FrameCounter) (odd : Bool) →
@@ -679,21 +680,34 @@ counted-plain f false none =
       record f1 { cycle = (f1.cycle + 1) % (2 ^ 32) })
     none
 
+-- What `frame_raises` asks for if it is given the mode that waits.
+abbrev raises-with : Option Bool → frame-FrameCounter → Bool
+raises-with mode f = elim mode [
+    None ↦ not f.five_step
+  | Some five ↦ not five && not (eqb f.pending_delay 1)
+  ]
+
+-- With no write on its way it asks for the mode of the sequence.
+raises-plain : (f : frame-FrameCounter) → f.pending_mode ≡ None → frame_raises f ≡ not f.five_step
+raises-plain f none = ap (λ m. raises-with m f) none
+
 between-ntsc : (five : Bool) (f : frame-FrameCounter) (now : ℕ) → f.five_step ≡ five →
+  frame_raises f ≡ not five →
   f.cycle ≡ now + 1 → now + 1 < frame_next false five now → frame_step_ntsc f ≡ (f, frame_tick_none)
-between-ntsc true f now e5 ec h = grind_qf (e5, ec, h)
-between-ntsc false f now e5 ec h = grind_qf (e5, ec, h)
+between-ntsc true f now e5 er ec h = grind_qf (e5, er, ec, h)
+between-ntsc false f now e5 er ec h = grind_qf (e5, er, ec, h)
 
 between-pal : (five : Bool) (f : frame-FrameCounter) (now : ℕ) → f.five_step ≡ five →
+  frame_raises f ≡ not five →
   f.cycle ≡ now + 1 → now + 1 < frame_next true five now → frame_step_pal f ≡ (f, frame_tick_none)
-between-pal true f now e5 ec h = grind_qf (e5, ec, h)
-between-pal false f now e5 ec h = grind_qf (e5, ec, h)
+between-pal true f now e5 er ec h = grind_qf (e5, er, ec, h)
+between-pal false f now e5 er ec h = grind_qf (e5, er, ec, h)
 
-between : (pal : Bool) (f : frame-FrameCounter) (now : ℕ) →
+between : (pal : Bool) (f : frame-FrameCounter) (now : ℕ) → frame_raises f ≡ not f.five_step →
   f.cycle ≡ now + 1 → now + 1 < frame_next pal f.five_step now →
   cond pal (frame_step_pal f) (frame_step_ntsc f) ≡ (f, frame_tick_none)
-between true f now ec h = between-pal f.five_step f now refl ec h
-between false f now ec h = between-ntsc f.five_step f now refl ec h
+between true f now er ec h = between-pal f.five_step f now refl er ec h
+between false f now er ec h = between-ntsc f.five_step f now refl er ec h
 
 -- Between two steps of its schedule the frame counter only counts.
 calm-frame : (f : frame-FrameCounter) (odd : Bool) →
@@ -706,7 +720,8 @@ calm-frame f odd ep ec h =
     mod-eq_of_lt (next-small f.pal f.five_step f.cycle h) in
   let counted : frame_counted f odd ≡ g =
     counted-plain f odd ec ∙ (λ i. record f { cycle = up i }) in
-  let stepped : frame_stepped g ≡ (g, frame_tick_none) = between f.pal g f.cycle refl h in
+  let stepped : frame_stepped g ≡ (g, frame_tick_none) =
+    between f.pal g f.cycle (raises-plain g ep) refl h in
   ap (λ c. let q = frame_stepped c in frame_restarted q.0.pending_mode q) counted
   ∙ ap (λ (q : frame-FrameCounter × frame-FrameTick). frame_restarted q.0.pending_mode q) stepped
   ∙ ap (λ m. frame_restarted m (g, frame_tick_none)) ep
@@ -943,84 +958,95 @@ counted-cases P f false same cleared =
     f.irq_clear_pending (record f { irq_flag = false; irq_clear_pending = false }) f
     cleared (λ _. same)
 
+-- If no write to $4017 is on its way, the sequence has four steps.
+abbrev Four : frame-FrameCounter → Type 0
+Four f = f.pending_mode ≡ None → f.five_step ≡ false
+
+raises-four : (f : frame-FrameCounter) → frame_raises f ≡ true → Four f
+raises-four f on none = grind_qf (sym (raises-plain f none) ∙ on)
+
 ntsc-cases : (P : frame-FrameCounter → Type 0) (f : frame-FrameCounter) →
   P f →
-  (f.five_step ≡ true → P (record f { cycle = 0 })) →
-  (f.five_step ≡ false → 29828 ≤ f.cycle → P (record f { irq_flag = true })) →
-  (f.five_step ≡ false → 29828 ≤ f.cycle →
-    P (record f { irq_flag = not f.irq_inhibit; cycle = 0 })) →
+  (29828 ≤ f.cycle → P (record f { cycle = 0 })) →
+  (Four f → 29828 ≤ f.cycle → P (record f { irq_flag = true })) →
+  (Four f → 29828 ≤ f.cycle → P (record f { irq_flag = frame_held_flag f })) →
+  (Four f → 29828 ≤ f.cycle →
+    P (record f { irq_flag = not f.irq_inhibit && frame_held_flag f; cycle = 0 })) →
   P (frame_step_ntsc f).0
-ntsc-cases P f same again raised ended =
+ntsc-cases P f same again raised held ended =
   let Q = λ (q : frame-FrameCounter × frame-FrameTick). P q.0 in
   let reads = λ (n : ℕ). (eqb-eq-true_iff f.cycle n).0 in
   cond-cases Q (eqb f.cycle 7457) _ _ (λ _. same) (λ _.
   cond-cases Q (eqb f.cycle 14913) _ _ (λ _. same) (λ _.
   cond-cases Q (eqb f.cycle 22371) _ _ (λ _. same) (λ _.
   cond-cases Q (eqb f.cycle 29828) _ _
-    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. raised four (omega (reads 29828 e))))
+    (λ e. cond-cases Q (frame_raises f) _ _
+      (λ on. raised (raises-four f on) (omega (reads 29828 e))) (λ _. same))
     (λ _.
   cond-cases Q (eqb f.cycle 29829) _ _
-    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. raised four (omega (reads 29829 e))))
+    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. held (λ _. four) (omega (reads 29829 e))))
     (λ _.
   cond-cases Q (eqb f.cycle 29830) _ _
-    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. ended four (omega (reads 29830 e))))
+    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. ended (λ _. four) (omega (reads 29830 e))))
     (λ _.
-  cond-cases Q (eqb f.cycle 37281) _ _
-    (λ _. cond-cases Q f.five_step _ _ (λ _. same) (λ _. same)) (λ _.
-  cond-cases Q (eqb f.cycle 37282) _ _
-    (λ _. cond-cases Q f.five_step _ _ (λ five. again five) (λ _. same)) (λ _.
+  cond-cases Q (eqb f.cycle 37281) _ _ (λ _. same) (λ _.
+  cond-cases Q (eqb f.cycle 37282) _ _ (λ e. again (omega (reads 37282 e))) (λ _.
   same))))))))
 
 pal-cases : (P : frame-FrameCounter → Type 0) (f : frame-FrameCounter) →
   P f →
-  (f.five_step ≡ true → P (record f { cycle = 0 })) →
-  (f.five_step ≡ false → 33252 ≤ f.cycle → P (record f { irq_flag = true })) →
-  (f.five_step ≡ false → 33252 ≤ f.cycle →
-    P (record f { irq_flag = not f.irq_inhibit; cycle = 0 })) →
+  (33252 ≤ f.cycle → P (record f { cycle = 0 })) →
+  (Four f → 33252 ≤ f.cycle → P (record f { irq_flag = true })) →
+  (Four f → 33252 ≤ f.cycle → P (record f { irq_flag = frame_held_flag f })) →
+  (Four f → 33252 ≤ f.cycle →
+    P (record f { irq_flag = not f.irq_inhibit && frame_held_flag f; cycle = 0 })) →
   P (frame_step_pal f).0
-pal-cases P f same again raised ended =
+pal-cases P f same again raised held ended =
   let Q = λ (q : frame-FrameCounter × frame-FrameTick). P q.0 in
   let reads = λ (n : ℕ). (eqb-eq-true_iff f.cycle n).0 in
   cond-cases Q (eqb f.cycle 8313) _ _ (λ _. same) (λ _.
   cond-cases Q (eqb f.cycle 16627) _ _ (λ _. same) (λ _.
   cond-cases Q (eqb f.cycle 24939) _ _ (λ _. same) (λ _.
   cond-cases Q (eqb f.cycle 33252) _ _
-    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. raised four (omega (reads 33252 e))))
+    (λ e. cond-cases Q (frame_raises f) _ _
+      (λ on. raised (raises-four f on) (omega (reads 33252 e))) (λ _. same))
     (λ _.
   cond-cases Q (eqb f.cycle 33253) _ _
-    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. raised four (omega (reads 33253 e))))
+    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. held (λ _. four) (omega (reads 33253 e))))
     (λ _.
   cond-cases Q (eqb f.cycle 33254) _ _
-    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. ended four (omega (reads 33254 e))))
+    (λ e. cond-cases Q f.five_step _ _ (λ _. same) (λ four. ended (λ _. four) (omega (reads 33254 e))))
     (λ _.
-  cond-cases Q (eqb f.cycle 41565) _ _
-    (λ _. cond-cases Q f.five_step _ _ (λ _. same) (λ _. same)) (λ _.
-  cond-cases Q (eqb f.cycle 41566) _ _
-    (λ _. cond-cases Q f.five_step _ _ (λ five. again five) (λ _. same)) (λ _.
+  cond-cases Q (eqb f.cycle 41565) _ _ (λ _. same) (λ _.
+  cond-cases Q (eqb f.cycle 41566) _ _ (λ e. again (omega (reads 41566 e))) (λ _.
   same))))))))
 
 stepped-cases : (P : frame-FrameCounter → Type 0) (f : frame-FrameCounter) →
   P f →
-  (f.five_step ≡ true → P (record f { cycle = 0 })) →
-  (f.five_step ≡ false → irq_step f.pal ≤ f.cycle → P (record f { irq_flag = true })) →
-  (f.five_step ≡ false → irq_step f.pal ≤ f.cycle →
-    P (record f { irq_flag = not f.irq_inhibit; cycle = 0 })) →
+  (irq_step f.pal ≤ f.cycle → P (record f { cycle = 0 })) →
+  (Four f → irq_step f.pal ≤ f.cycle → P (record f { irq_flag = true })) →
+  (Four f → irq_step f.pal ≤ f.cycle → P (record f { irq_flag = frame_held_flag f })) →
+  (Four f → irq_step f.pal ≤ f.cycle →
+    P (record f { irq_flag = not f.irq_inhibit && frame_held_flag f; cycle = 0 })) →
   P (frame_stepped f).0
-stepped-cases P f same again raised ended =
+stepped-cases P f same again raised held ended =
   let late = λ (p : Bool) (e : f.pal ≡ p) (le : irq_step p ≤ f.cycle).
     subst (λ q. irq_step q ≤ f.cycle) (sym e) le in
   cond-cases (λ (q : frame-FrameCounter × frame-FrameTick). P q.0) f.pal _ _
-    (λ e. pal-cases P f same again
-      (λ four le. raised four (late true e le)) (λ four le. ended four (late true e le)))
-    (λ e. ntsc-cases P f same again
-      (λ four le. raised four (late false e le)) (λ four le. ended four (late false e le)))
+    (λ e. pal-cases P f same (λ le. again (late true e le))
+      (λ four le. raised four (late true e le)) (λ four le. held four (late true e le))
+      (λ four le. ended four (late true e le)))
+    (λ e. ntsc-cases P f same (λ le. again (late false e le))
+      (λ four le. raised four (late false e le)) (λ four le. held four (late false e le))
+      (λ four le. ended four (late false e le)))
 
 restarted-cases : (P : frame-FrameCounter → Type 0) (mode : Option Bool)
   (q : frame-FrameCounter × frame-FrameTick) →
   P q.0 →
   ((five : Bool) → mode ≡ Some five →
     P (record q.0 { pending_mode = None; pending_delay = 0; five_step = five; cycle = 0 })) →
-  ((five : Bool) (delay : ℕ) → mode ≡ Some five → P (record q.0 { pending_delay = delay })) →
+  ((five : Bool) (delay : ℕ) → mode ≡ Some five →
+    P (record q.0 { pending_delay = delay; five_step = five })) →
   P (frame_restarted mode q).0
 restarted-cases _ None _ same _ _ = same
 restarted-cases P (Some five) q _ again waits =
@@ -1050,12 +1076,13 @@ frame-keeps g h f odd =
     stepped-cases P f1 c
       (λ _. moved f1 f1.irq_flag f1.irq_clear_pending 0 ∙ c)
       (λ _ _. moved f1 true f1.irq_clear_pending f1.cycle ∙ c)
-      (λ _ _. moved f1 (not f1.irq_inhibit) f1.irq_clear_pending 0 ∙ c) in
+      (λ _ _. moved f1 (frame_held_flag f1) f1.irq_clear_pending f1.cycle ∙ c)
+      (λ _ _. moved f1 (not f1.irq_inhibit && frame_held_flag f1) f1.irq_clear_pending 0 ∙ c) in
   let q = q2.0 in
   restarted-cases P q.pending_mode q2 s
     (λ five _. h q q.irq_flag q.irq_clear_pending five 0 0 None ∙ s)
-    (λ _ delay _.
-      h q q.irq_flag q.irq_clear_pending q.five_step q.cycle delay q.pending_mode ∙ s)
+    (λ five delay _.
+      h q q.irq_flag q.irq_clear_pending five q.cycle delay q.pending_mode ∙ s)
 
 pub frames-keep :
   {A : Type 0} (g : frame-FrameCounter → A) →
@@ -1075,13 +1102,21 @@ frames-keep g h (suc n) odd f =
 abbrev Raised : frame-FrameCounter → Type 0
 Raised f = (f.irq_flag ≡ true) × (f.irq_clear_pending ≡ false) × (f.irq_inhibit ≡ false)
 
+-- A flag that is up is held up.
+held-up : (mode : Option Bool) (flag : Bool) → flag ≡ true →
+  elim mode [ None ↦ true | Some _ ↦ flag ] ≡ true
+held-up None _ _ = refl
+held-up (Some _) _ up = up
+
 raised-next : (f : frame-FrameCounter) (odd : Bool) → Raised f → Raised (frame_clock f odd).0
 raised-next f odd h =
   let f1 = frame_counted f odd in
   let q2 = frame_stepped f1 in
   let c : Raised f1 = counted-cases Raised f odd h (λ due. clash f.irq_clear_pending due h.1) in
   let s : Raised q2.0 =
-    stepped-cases Raised f1 c (λ _. c) (λ _ _. (refl, c.1, c.2)) (λ _ _. (ap not c.2, c.1, c.2)) in
+    stepped-cases Raised f1 c (λ _. c) (λ _ _. (refl, c.1, c.2))
+      (λ _ _. (held-up f1.pending_mode f1.irq_flag c.0, c.1, c.2))
+      (λ _ _. (ap₂ (λ i b. not i && b) c.2 (held-up f1.pending_mode f1.irq_flag c.0), c.1, c.2)) in
   restarted-cases Raised q2.0.pending_mode q2 s (λ _ _. s) (λ _ _ _. s)
 
 frames-raised : (n : ℕ) (odd : Bool) (f : frame-FrameCounter) → Raised f →
@@ -1090,35 +1125,27 @@ frames-raised zero _ _ h = h
 frames-raised (suc n) odd f h =
   frames-raised n (not odd) (frame_clock f odd).0 (raised-next f odd h)
 
--- The flag is down, and the sequence that runs, or one that is about to start, doesn't raise it
--- within `n` clocks.
+-- The flag is down, and the count doesn't get to the step that may raise it within `n` clocks, also
+-- if a restart puts it back to 0.
 abbrev pub Low : ℕ → frame-FrameCounter → Type 0
-Low n f =
-  ((f.five_step ≡ true) ⊎ (f.cycle + n < irq_step f.pal))
-  × (n < irq_step f.pal)
-  × (f.irq_flag ≡ false)
+Low n f = (f.cycle + n < irq_step f.pal) × (n < irq_step f.pal) × (f.irq_flag ≡ false)
 
-low-early : {C : Type 0} (n : ℕ) (f : frame-FrameCounter) → Low n f →
-  f.five_step ≡ false → irq_step f.pal ≤ f.cycle → C
-low-early n f h four late =
-  elim h.0 [ inl five ↦ clash f.five_step five four | inr room ↦ absurd (omega (room, late)) ]
+low-early : {C : Type 0} (n : ℕ) (f : frame-FrameCounter) → Low n f → irq_step f.pal ≤ f.cycle → C
+low-early n f h late = absurd (omega (h.0, late))
 
 low-next : (n : ℕ) (f : frame-FrameCounter) (odd : Bool) → Low (suc n) f →
   Low n (frame_clock f odd).0
 low-next n f odd h =
   let f1 = frame_counted f odd in
   let q2 = frame_stepped f1 in
-  let up : (f.five_step ≡ true) ⊎ ((f.cycle + 1) % (2 ^ 32) + n < irq_step f.pal) =
-    elim h.0
-      [ inl five ↦ inl five
-      | inr room ↦ inr (omega (room, mod-le (f.cycle + 1) (2 ^ 32)))
-      ] in
+  let up : (f.cycle + 1) % (2 ^ 32) + n < irq_step f.pal =
+    omega (h.0, mod-le (f.cycle + 1) (2 ^ 32)) in
   let less : n < irq_step f.pal = omega (h.1) in
   let c : Low n f1 = counted-cases (Low n) f odd (up, less, h.2) (λ _. (up, less, refl)) in
   let s : Low n q2.0 =
-    stepped-cases (Low n) f1 c (λ _. (inr (omega (c.1)), c.1, c.2)) (low-early n f1 c)
-      (low-early n f1 c) in
-  restarted-cases (Low n) q2.0.pending_mode q2 s (λ _ _. (inr (omega (s.1)), s.1, s.2)) (λ _ _ _. s)
+    stepped-cases (Low n) f1 c (low-early n f1 c) (λ _. low-early n f1 c) (λ _. low-early n f1 c)
+      (λ _. low-early n f1 c) in
+  restarted-cases (Low n) q2.0.pending_mode q2 s (λ _ _. (omega (s.1), s.1, s.2)) (λ _ _ _. s)
 
 frames-low : (n : ℕ) (odd : Bool) (f : frame-FrameCounter) → Low n f →
   (frame_clocks n odd f).irq_flag ≡ false
@@ -1135,8 +1162,8 @@ fives-next f odd h =
   let q2 = frame_stepped f1 in
   let c : Fives f1 = counted-cases Fives f odd h (λ _. (refl, h.1, h.2)) in
   let s : Fives q2.0 =
-    stepped-cases Fives f1 c (λ _. c) (λ four _. clash f1.five_step c.1 four)
-      (λ four _. clash f1.five_step c.1 four) in
+    stepped-cases Fives f1 c (λ _. c) (λ four _. clash f1.five_step c.1 (four c.2))
+      (λ four _. clash f1.five_step c.1 (four c.2)) (λ four _. clash f1.five_step c.1 (four c.2)) in
   subst (λ m. Fives (frame_restarted m q2).0) (sym s.2) s
 
 frames-fives : (n : ℕ) (odd : Bool) (f : frame-FrameCounter) → Fives f →
@@ -1200,7 +1227,7 @@ pub irq-steady : (n : ℕ) (a : Apu) →
 irq-steady n a none kept room k le =
   cond-cases (λ (_ : Bool). apu_irq (apu_clocks k a) ≡ apu_irq a) a.frame.irq_flag true true
     (λ up. irq-raised k a up kept)
-    (λ down. irq-low k a (inr omega, omega, down))
+    (λ down. irq-low k a (omega, omega, down))
 
 -- `n` clocks before the clock that ends a four-step sequence, with no restart on its way.
 abbrev Rising : ℕ → frame-FrameCounter → Type 0
@@ -1224,32 +1251,38 @@ rising-next n f odd h =
   let room : (f.cycle + 1) % (2 ^ 32) + suc n ≡ irq_step f.pal = omega (up, h.2) in
   let c : Rising n f1 = counted-cases (Rising n) f odd (h.0, h.1, room) (λ _. (h.0, h.1, room)) in
   let s : Rising n q2.0 =
-    stepped-cases (Rising n) f1 c (λ five. clash f1.five_step five c.0)
-      (λ _ late. absurd (omega (late, c.2))) (λ _ late. absurd (omega (late, c.2))) in
+    stepped-cases (Rising n) f1 c (λ late. absurd (omega (late, c.2)))
+      (λ _ late. absurd (omega (late, c.2))) (λ _ late. absurd (omega (late, c.2)))
+      (λ _ late. absurd (omega (late, c.2))) in
   subst (λ m. Rising n (frame_restarted m q2).0) (sym s.1) s
 
-stepped-rises : (f : frame-FrameCounter) → f.five_step ≡ false → f.cycle ≡ irq_step f.pal →
-  (frame_stepped f).0.irq_flag ≡ true
-stepped-rises f four at = go f.pal at
+stepped-rises : (f : frame-FrameCounter) → f.pending_mode ≡ None → f.five_step ≡ false →
+  f.cycle ≡ irq_step f.pal → (frame_stepped f).0.irq_flag ≡ true
+stepped-rises f none four at = go f.pal at
   where
     go : (pal : Bool) → f.cycle ≡ irq_step pal →
       (cond pal (frame_step_pal f) (frame_step_ntsc f)).0.irq_flag ≡ true
     go true e =
-      ap₂ (λ c b. (frame_step_pal (record f { cycle = c; five_step = b })).0.irq_flag) e four
+      ap (λ m. (frame_step_pal (record f { pending_mode = m })).0.irq_flag) none
+      ∙ ap₂ (λ c b. (frame_step_pal (record f { pending_mode = None; cycle = c; five_step = b })).0.irq_flag)
+          e four
     go false e =
-      ap₂ (λ c b. (frame_step_ntsc (record f { cycle = c; five_step = b })).0.irq_flag) e four
+      ap (λ m. (frame_step_ntsc (record f { pending_mode = m })).0.irq_flag) none
+      ∙ ap₂ (λ c b. (frame_step_ntsc (record f { pending_mode = None; cycle = c; five_step = b })).0.irq_flag)
+          e four
 
 frame-rises : (f : frame-FrameCounter) (odd : Bool) → Rising 0 f →
   (frame_clock f odd).0.irq_flag ≡ true
 frame-rises f odd h =
-  let there = λ (g : frame-FrameCounter). (g.five_step ≡ false) × (g.cycle ≡ irq_step g.pal) in
+  let there = λ (g : frame-FrameCounter).
+    (g.pending_mode ≡ None) × (g.five_step ≡ false) × (g.cycle ≡ irq_step g.pal) in
   let raised = λ (g : frame-FrameCounter). g.irq_flag ≡ true in
   let f1 = frame_counted f odd in
   let q2 = frame_stepped f1 in
   let up = counted-up f (omega (h.2)) in
   let at : (f.cycle + 1) % (2 ^ 32) ≡ irq_step f.pal = omega (up, h.2) in
-  let c : there f1 = counted-cases there f odd (h.0, at) (λ _. (h.0, at)) in
-  let s : raised q2.0 = stepped-rises f1 c.0 c.1 in
+  let c : there f1 = counted-cases there f odd (h.1, h.0, at) (λ _. (h.1, h.0, at)) in
+  let s : raised q2.0 = stepped-rises f1 c.0 c.1 c.2 in
   restarted-cases raised q2.0.pending_mode q2 s (λ _ _. s) (λ _ _ _. s)
 
 frames-rise : (n : ℕ) (odd : Bool) (f : frame-FrameCounter) → Rising n f →
