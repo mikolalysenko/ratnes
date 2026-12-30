@@ -1,0 +1,205 @@
+//! liftcheck places ROM TABLE: checks a table of places (crates/lift/src/walk.rt) for a cartridge
+//! with an MMC1, 8 KB of RAM and nothing in that RAM at power-on. If the table holds, then one byte
+//! of the console's RAM does not get its value before so many frames have ended since power-on,
+//! whatever the player does.
+//!
+//! The file is only read here. What it says is judged by `lift::walk::holds`, and the theorem
+//! about that function is in crates/lift/proofs. All numbers have the low byte first:
+//!
+//!   8 bytes "WALK0001"; the claim: cell u16, value u8, 0, ticks u32; nodes u32; lines u32
+//!   each node: A X Y S P as value and mask; PC u16; the chip's shift register, its count, control,
+//!     CHR bank 0, CHR bank 1, PRG bank; on, up, due, held; bounded, late, loan, soon, seen, 0;
+//!     ticks u32, lo u32, hi u32; 10240 values, 10240 masks
+//!   each script: from u32, upto u32, to u32
+//!   each line: kind, bit, one, 0, a u32, b u32
+//!
+//! https://www.nesdev.org/wiki/MMC1
+#![dialect(Rust)]
+
+use std::fs;
+use std::process::ExitCode;
+
+use cart::Region;
+use cart::board::mmc1::Mmc1;
+use lift::walk::{Claim, Half, Line, Node, Script, holds};
+use lift::{AbsByte, AbsRegs, Hour, Spot};
+use movie::sha256::{sha256, to_hex};
+
+const HEAD: usize = 24;
+const PLACE: usize = 20520;
+const CELLS: usize = 10240;
+const ROW: usize = 12;
+
+/// A table as it stands in the file.
+struct Table {
+    claim: Claim,
+    nodes: Vec<Node>,
+    scripts: Vec<Script>,
+    lines: Vec<Line>,
+}
+
+fn short(d: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([d[at], d[at + 1]])
+}
+
+fn long(d: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]])
+}
+
+fn flag(d: &[u8], at: usize) -> Result<bool, String> {
+    match d[at] {
+        0 => Ok(false),
+        1 => Ok(true),
+        n => Err(format!("byte {} is {}, not 0 or 1", at, n)),
+    }
+}
+
+fn pair(d: &[u8], at: usize) -> AbsByte {
+    AbsByte { val: d[at], mask: d[at + 1] }
+}
+
+fn chip(d: &[u8], at: usize) -> Result<Mmc1, String> {
+    let (shift, count, control) = (d[at], d[at + 1], d[at + 2]);
+    let (chr_bank0, chr_bank1, prg_bank) = (d[at + 3], d[at + 4], d[at + 5]);
+    if shift > 31 || count > 4 || control > 31 || chr_bank0 > 31 || chr_bank1 > 31
+        || prg_bank > 31
+    {
+        return Err(format!("no such state of the chip at byte {}", at));
+    }
+    Ok(Mmc1 {
+        shift, count, control, chr_bank0, chr_bank1, prg_bank, write_cooldown: 0, ppu_a12: false,
+    })
+}
+
+fn node(d: &[u8], at: usize) -> Result<Node, String> {
+    let regs = AbsRegs {
+        a: pair(d, at), x: pair(d, at + 2), y: pair(d, at + 4), s: pair(d, at + 6),
+        p: pair(d, at + 8), pc: short(d, at + 10), pc_known: true,
+    };
+    let mut val = [0u8; 10240];
+    let mut mask = [0u8; 10240];
+    let mut i: usize = 0;
+    while i < CELLS {
+        val[i] = d[at + 40 + i];
+        mask[i] = d[at + 40 + CELLS + i];
+        i += 1;
+    }
+    let spot = Spot {
+        regs, val, mask, chip: chip(d, at + 12)?, on: flag(d, at + 18)?, up: d[at + 19],
+        due: d[at + 20], held: d[at + 21],
+    };
+    let hour = Hour {
+        ticks: long(d, at + 28), lo: long(d, at + 32), hi: long(d, at + 36),
+        bounded: flag(d, at + 22)?, late: flag(d, at + 23)?, loan: flag(d, at + 24)?,
+        soon: d[at + 25], seen: flag(d, at + 26)?,
+    };
+    Ok(Node { spot, hour })
+}
+
+fn half(d: &[u8], at: usize) -> Result<Half, String> {
+    let cell = long(d, at + 4);
+    if cell > 0xFFFF { return Err(format!("no such cell in the line at byte {}", at)); }
+    Ok(Half { cell: cell as u16, bit: d[at + 1], one: flag(d, at + 2)?, to: long(d, at + 8) })
+}
+
+fn line(d: &[u8], at: usize) -> Result<Line, String> {
+    Ok(match d[at] {
+        0 => Line::Run(long(d, at + 4)),
+        1 => Line::Step(long(d, at + 4), long(d, at + 8)),
+        2 => Line::Cut(half(d, at)?),
+        3 => Line::Flag(half(d, at)?),
+        4 => Line::Late,
+        5 => Line::Count(long(d, at + 8)),
+        6 => Line::Book,
+        n => return Err(format!("no such kind of line at byte {}: {}", at, n)),
+    })
+}
+
+fn table(d: &[u8]) -> Result<Table, String> {
+    if d.len() < HEAD || &d[..8] != b"WALK0001" {
+        return Err("not a table of places".to_string());
+    }
+    let claim = Claim { cell: short(d, 8), value: d[10], ticks: long(d, 12) };
+    let many = long(d, 16) as usize;
+    let rows = long(d, 20) as usize;
+    let first = HEAD + many * PLACE;
+    let second = first + many * ROW;
+    if d.len() != second + rows * ROW {
+        return Err(format!("the table has {} bytes, not {}", d.len(), second + rows * ROW));
+    }
+    let mut nodes: Vec<Node> = Vec::with_capacity(many);
+    let mut scripts: Vec<Script> = Vec::with_capacity(many);
+    let mut i: usize = 0;
+    while i < many {
+        nodes.push(node(d, HEAD + i * PLACE)?);
+        let at = first + i * ROW;
+        scripts.push(Script { from: long(d, at), upto: long(d, at + 4), to: long(d, at + 8) });
+        i += 1;
+    }
+    let mut lines: Vec<Line> = Vec::with_capacity(rows);
+    let mut i: usize = 0;
+    while i < rows {
+        lines.push(line(d, second + i * ROW)?);
+        i += 1;
+    }
+    Ok(Table { claim, nodes, scripts, lines })
+}
+
+fn read(path: &str) -> Result<Vec<u8>, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => Err(format!("cannot read {}: {}", path, e)),
+    }
+}
+
+/// The theorem is about these cartridges alone.
+/// https://www.nesdev.org/wiki/NES_2.0
+fn suits(rom: &cart::Rom) -> Result<(), String> {
+    if rom.header.mapper != 1 {
+        return Err(format!("mapper {} instead of 1", rom.header.mapper));
+    }
+    if rom.header.region != Region::Ntsc {
+        return Err("not a cartridge for an NTSC console".to_string());
+    }
+    if !rom.trainer.is_empty() {
+        return Err("the file has a trainer".to_string());
+    }
+    if rom.prg.is_empty() || rom.prg.len() % 32768 != 0 {
+        return Err(format!("a program of {} bytes", rom.prg.len()));
+    }
+    Ok(())
+}
+
+fn check(args: &[String]) -> Result<String, String> {
+    if args.len() != 4 {
+        return Err("usage: liftcheck places ROM TABLE".to_string());
+    }
+    let rom = match cart::parse(&read(&args[2])?) {
+        Ok(rom) => rom,
+        Err(_) => return Err("invalid ROM image".to_string()),
+    };
+    suits(&rom)?;
+    let t = table(&read(&args[3])?)?;
+    if !holds(&rom.prg, &t.claim, &t.nodes, &t.scripts, &t.lines) {
+        return Err("the table does not hold".to_string());
+    }
+    Ok(format!(
+        "places ram[{}]={} not-before={} nodes={} lines={} clock=from-power-on region=NTSC \
+         mapper=1 ram_fill=0 cartridge_ram=8192 prg_len={} prg_sha256={}",
+        t.claim.cell, t.claim.value, t.claim.ticks, t.nodes.len(), t.lines.len(), rom.prg.len(),
+        to_hex(&sha256(&rom.prg))
+    ))
+}
+
+pub fn run(args: &[String]) -> ExitCode {
+    match check(args) {
+        Ok(msg) => {
+            println!("{}", msg);
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("rejected: {}", msg);
+            ExitCode::from(1)
+        }
+    }
+}
