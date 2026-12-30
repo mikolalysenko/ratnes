@@ -1,0 +1,125 @@
+-- The count for the NMI in the gauge `keen` (BankKeen). A store to the control register calls for
+-- an NMI only while the flag of the vertical blank is up. If the flag is down before a window, and
+-- the window has no tick, then no store in it is a cause: nothing there brings the flag up. So what
+-- is owed behind the window was owed before it, and the count goes on as in BankStale.
+-- https://www.nesdev.org/wiki/NMI
+-- https://www.nesdev.org/wiki/PPU_registers#PPUCTRL
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.BankClock use hit
+from Rattle.lift.crate.proofs.BankDueReal use stored
+from Rattle.lift.crate.proofs.BankDueRun use Feed, wires
+from Rattle.lift.crate.proofs.BankFlag use Holds as Lowered
+from Rattle.lift.crate.proofs.BankKeen use ebbs
+from Rattle.lift.crate.proofs.BankStale use
+    Fits, Holds, Left, fades, kept as counted, next, older, spent
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Device use Block, Parts, moment
+from Rattle.lift.crate.proofs.R1Edges use
+    Ordered, Slice, access, back, front, physical, plain, stall, stop
+from Rattle.lift.crate.proofs.R1InitialFlag use signal
+from Rattle.lift.crate.proofs.R1Nmi use Events
+from Rattle.lift.crate.proofs.R1Order use Signals
+from Rattle.lift.crate.proofs.R1Timer use nmi
+from Rattle.lift.specs.Machine use LState
+from Rattle.lift.specs.R1 use
+    Boot, Check, Complete, Idle, Invalid, Kind, Normal, Plan, TakeIrq, TakeNmi, cpu_trace, final,
+    log, ops, plan
+from Rattle.nes.specs.NesCycle use CpuHooks
+from Rattle.nes.types use Nes
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use Bool, List, false, not, true, ◌&&◌, ◌≡◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, ◌∙◌
+
+-- ---- One window ----
+
+-- What only falls stays down.
+down : {x y : Bool} → (y ≡ true → x ≡ true) → x ≡ false → y ≡ false
+down {y = y} fall low = elim (cases-bit y) [
+    inl up ↦ absurd (grind only (fall up, low))
+  | inr off ↦ off ]
+
+-- Without a tick the flag does not come up, and with the flag down no access calls for an NMI.
+dark : {a b : Signals} {xs : List BusOp} → Slice a xs b → a.flag ≡ false →
+    b.pending ≡ true → a.pending ≡ true
+dark stop _ due = due
+dark (stall quiet rest) low due = quiet.2 (dark rest (down quiet.1 low) due)
+dark (access {x = Read a} step rest) low due = step.0.2 (dark rest (down step.0.1 low) due)
+dark (access {x = Write a v} step rest) low due =
+    let later = dark rest (down step.2 low) due in grind only (step.3 later, low)
+
+-- The same for the accesses of a window whose plan has no tick.
+unlit : {a b : Signals} {xs : List BusOp} {early late : Bool} → Ordered a xs b early late →
+    early ≡ false → late ≡ false → a.flag ≡ false → b.pending ≡ true → a.pending ≡ true
+unlit (plain body) _ _ low due = dark body low due
+unlit (front _ _ _ _) bad _ _ _ = absurd (grind only bad)
+unlit (back _ _ _ _) _ bad _ _ = absurd (grind only bad)
+
+-- With the flag down the CPU is not shown one.
+hidden : (p : Ppu) → p.vblank ≡ false → signal p ≡ false
+hidden p low = rw low refl
+
+-- The flag is down and no tick comes: what is owed at the end was owed at the start.
+pub earlier : (a z : Nes) (p : Plan) (k : Kind) (xs : List BusOp) → Events a z p k xs →
+    hit p ≡ false → a.ppu.vblank ≡ false → (physical z).pending ≡ true → (physical a).pending ≡ true
+earlier a z p (Normal _) xs event dry low =
+    unlit event.0 (grind only dry) (grind only dry) (hidden a.ppu low)
+earlier a z p Idle xs event dry low =
+    unlit event.0 (grind only dry) (grind only dry) (hidden a.ppu low)
+earlier a z p Boot xs event dry low =
+    unlit event.0 (grind only dry) (grind only dry) (hidden a.ppu low)
+earlier a z p TakeIrq xs event dry low =
+    unlit event.0 (grind only dry) (grind only dry) (hidden a.ppu low)
+earlier a z p TakeNmi xs event dry low = λ due. absurd (grind only (event.5, due))
+earlier a z p Invalid xs event dry low = absurd event
+
+-- ---- The count ----
+
+-- A window that may leave an NMI behind. `b`: the flag was down before it.
+abbrev reason : Bool → LState → Plan → Bool
+reason b s p = hit p || (stored (cpu_trace s.regs p p.kind) && not b)
+
+-- The three ways of the count, for any plan.
+entered : (b : Bool) (m : ℕ) (s : LState) (p : Plan) (n : Nes) → nmi p.kind ≡ true →
+    Left (next m s p) n → Left (ebbs b m s p) n
+entered b m s p n took left =
+    let none : next m s p ≡ 0 = rw took refl in
+    let off : (physical n).pending ≡ false = subst (λ q. Left q n) none left in
+    rw took off
+
+caused : (b : Bool) (m : ℕ) (s : LState) (p : Plan) (n : Nes) → nmi p.kind ≡ false →
+    reason b s p ≡ true → Left (ebbs b m s p) n
+caused b m s p n other on = rw (other, on) tt
+
+uncaused : (b : Bool) (m : ℕ) (s : LState) (p : Plan) (n : Nes) → nmi p.kind ≡ false →
+    reason b s p ≡ false → Left (spent m p.kind) n → Left (ebbs b m s p) n
+uncaused b m s p n other dry left = rw (other, dry) left
+
+-- From one window to the next. `b` is the mark for the flag, and `m` the count.
+pub kept : {check : Check} {ch : CpuHooks} {prg : List ℕ} {n : Nes}
+    (d : Parts check ch prg n) (w : Block ch d.config prg) → Complete w → Feed ch prg w →
+    (b : Bool) → Lowered b w.origin.n → (m : ℕ) → Holds m w.origin.n →
+    Fits m w.old (plan w) × Holds (ebbs b m w.old (plan w)) (final w).n
+kept d w c feed b flag m old =
+    let a = w.origin.n in
+    let z = (final w).n in
+    let s = w.old in
+    let p = plan w in
+    let base = counted d w c feed m old in
+    let event : Events a z p p.kind (ops (log w)) = (moment d w c).signals.0 in
+    let trace = (wires d w c feed).trace in
+    (base.0, (base.1.0, base.1.1, elim (cases-bit (nmi p.kind)) [
+        inl took ↦ entered b m s p z took base.1.2
+      | inr other ↦ elim (cases-bit (reason b s p)) [
+          inl on ↦ caused b m s p z other on
+        | inr dry ↦
+            let still : hit p ≡ false = grind only dry in
+            let before : (physical z).pending ≡ true → (physical a).pending ≡ true =
+                elim (cases-bit b) [
+                    inl low ↦ earlier a z p p.kind (ops (log w)) event still (flag low)
+                  | inr lit ↦
+                      let mute : stored (ops (log w)) ≡ false =
+                          ap stored trace ∙ (grind only (dry, lit)) in
+                      older a z p p.kind (ops (log w)) event still mute ] in
+            uncaused b m s p z other dry (fades d w c feed m old before p.kind refl other) ] ]))

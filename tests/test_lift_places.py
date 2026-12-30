@@ -282,13 +282,21 @@ class Still(PlacesCase):
                 self.refuse(self.table(), change)
 
     def test_a_wrong_start(self):
-        for words in ({"pc": 0xC001}, {"known": {0x7FF: (1, 255)}}, {"lo": 2387}, {"hi": 2395}, {"ticks": 1},
+        for words in ({"pc": 0xC001}, {"known": {0x7FF: (1, 255)}}, {"lo": 2396}, {"hi": 2395}, {"ticks": 1},
                       {"p": (0x20, 255)}, {"loud": 1}):
             with self.subTest(words):
                 def change(t):
                     for name, value in words.items():
                         setattr(t.entries[0][0], name, value)
                 self.refuse(self.table(), change)
+
+    def test_the_start_is_exact(self):
+        """The first entry begins behind the seven cycles of RESET, with the flag of the vertical blank
+        down. `test_a_wrong_start` has one cycle more at the lower end and one less at the upper."""
+        table = self.table()
+        start = table.entries[0][0]
+        start.lo, start.hi, start.seen = 2395, 2396, 1
+        self.accept(table)
 
     def test_templates(self):
         def missing(t):
