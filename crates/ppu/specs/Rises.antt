@@ -1,0 +1,585 @@
+-- How often an MMC3 counts in the lines that are to come, where all sprites of a line have their patterns
+-- in the same half of the pattern tables.
+--
+-- The counter goes on when A12 rises after it was low for three of the CPU's cycles. In four dots two of
+-- them end at most, so the low between two patterns of one kind is too short (`turn-dips`). A longer one
+-- there is only once in a line: before the first sprite's pattern, if the sprites are in the upper half
+-- and the tiles are not, and before the pattern of the next line's first tile, if it is the other way
+-- round. With both in the same half there is none (`one-line`). In the first 256 dots of a line there is
+-- none either (`first-columns`). So `w` whole lines and those dots clock the counter `w` times at most
+-- (`quiet_lines`).
+--
+-- Sprites of 16 rows are in the half that their tile number says, and an empty place of the second memory
+-- has tile 255, which is in the upper one. So there each sprite that can be on a line has to be in the
+-- upper half (`halved_tall`).
+-- References:
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Boards use
+    mmc3_clock_irq, mmc3_cpu_clock, mmc3_is_mcacc, mmc3_watch_rise
+from Rattle.cart.specs.Cart use cart_irq, cart_ppu_addr, cart_ppu_read_val
+from Rattle.cart.specs.Hush use Mmc3Needs, needs_clock
+from Rattle.cart.specs.Iterate use iterate_keeps
+from Rattle.cart.specs.ManyCounters use mmc3_clocks, mmc3_clocks_is
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.types use Board, Cart, board-mmc3-Mmc3 as Mmc3
+from Rattle.ppu.specs.Background use nt_addr, pt_addr
+from Rattle.ppu.specs.Choice use cond_holds, cond_off, cond_on, elim_bool
+from Rattle.ppu.specs.Columns use nt_addr_small
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_one
+from Rattle.ppu.specs.Ends use asked_at, first_dot
+from Rattle.ppu.specs.Evaluation use Found, evaluated, found_on, look_at, look_at_all, on_line
+from Rattle.ppu.specs.Forget use Going, line_keeps, next_going
+from Rattle.ppu.specs.Levels use a12_on_bus, a12_tile, small_sprites, tall_sprites
+from Rattle.ppu.specs.LineCounters use
+    Mmc3Counts, clocks-keep, high-waits, mmc3_skips_short, mmc3_watches, raw-seen, same-kind, short-low,
+    with-chip
+from Rattle.ppu.specs.Loads use last_pixels
+from Rattle.ppu.specs.Many use ppu_dot
+from Rattle.ppu.specs.Pipeline use painted
+from Rattle.ppu.specs.Plain use plain_columns, plain_window
+from Rattle.ppu.specs.Sprites use spr_show_secondary
+from Rattle.ppu.specs.Tiles use Bytes
+from Rattle.ppu.specs.Units use chip, raise
+from Rattle.ppu.specs.Watch use
+    OnWay, SkipsShort, Watches, a12, arrive, column_turns, columns_in_turns, dot_levels, line_in_runs,
+    line_level, line_runs, next-step, see, see_stays, sprite_high, tiles_high, turn
+from Rattle.ppu.specs.Weave use Fetching, seen_fetches
+from Rattle.ppu.specs.Whole use drawn_line, drawn_next, line_ready, loads_at, next_ready, plain_rest, whole_line
+from Rattle.ppu.specs.WovenLine use answers-here, line-by
+from Rattle.ppu.specs.Woven use
+    clocked, clocked_steps, grown, own_steps, own_steps_zero, woven_dot, woven_dot_add, woven_dot_suc,
+    woven_dot_zero
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use Bool, List, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌
+from native.Bits use bit_and-le_right
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-true_iff
+from native.List use
+    get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length, length-replicate, length-set, replicate,
+    set
+from std.Bool use true≢false
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- When the cycles end ----
+
+-- `m n` cycles are over when `n` dots are done. None comes back, and in four dots two end at most.
+-- https://www.nesdev.org/wiki/Cycle_reference_chart
+abbrev pub Grows : (ℕ → ℕ) → Type 0
+Grows m = (d : ℕ) → m d ≤ m (suc d)
+
+abbrev pub Slow : (ℕ → ℕ) → Type 0
+Slow m = (d : ℕ) → m (d + 4) ≤ m d + 2
+
+rising : (m : ℕ → ℕ) → Grows m → (a b : ℕ) → a ≤ b → m a ≤ m b
+rising m grows a b h =
+  let there : a + (b - a) ≡ b = omega (h) in
+  subst (λ (x : ℕ). m a ≤ m x) there (grown m grows (b - a) a)
+
+-- The same by the dots of a line whose dot 1 comes after `o` dots.
+abbrev by-line : (ℕ → ℕ) → ℕ → ℕ → ℕ
+by-line m o d = m (o + d - 1)
+
+line-grows : (m : ℕ → ℕ) (o : ℕ) → Grows m → Grows (by-line m o)
+line-grows m o grows d = rising m grows (o + d - 1) (o + suc d - 1) omega
+
+abbrev SlowLine : (ℕ → ℕ) → Type 0
+SlowLine m = (d : ℕ) → m (d + 5) ≤ m (d + 1) + 2
+
+line-slow : (m : ℕ → ℕ) (o : ℕ) → Slow m → SlowLine (by-line m o)
+line-slow m o slow d =
+  let e1 : m (o + d + 4) ≡ m (o + (d + 5) - 1) = ap m omega in
+  let e2 : m (o + d) ≡ m (o + (d + 1) - 1) = ap m omega in
+  omega (slow (o + d), e1, e2)
+
+line-own : (m : ℕ → ℕ) (o : ℕ) →
+  let line : ℕ → Cart → Cart = λ k. clocked (by-line m o) (1 + k) in
+  let all : ℕ → Cart → Cart = λ k. clocked m (o + k) in
+  line ≡ all
+line-own m o =
+  let e1 : (k : ℕ) → o + suc (1 + k) - 1 ≡ suc (o + k) = λ k. omega in
+  let e2 : (k : ℕ) → o + (1 + k) - 1 ≡ o + k = λ k. omega in
+  λ i k c. cart_beside (m (e1 k i) - m (e2 k i)) c
+
+-- ---- The counter ----
+
+-- A12 is high, and the chip has done all that it does about that.
+abbrev pub Up : Mmc3 → Type 0
+Up m = (m.a12_last ≡ true) × (m.a12_low_cycles ≡ 0)
+
+-- `k` is `c` with an MMC3 that counts cycles and needs `n` rises or more until its counter is at 0. If
+-- `high`, A12 is high.
+abbrev pub Meter : Cart → ℕ → Bool → Cart → Type 0
+Meter c n high k =
+  (m : Mmc3) × (k ≡ record c { board = Board.Mmc3 m }) × (mmc3_is_mcacc m ≡ false) × Mmc3Needs n m
+  × (high ≡ true → Up m)
+
+meter-quiet : (c : Cart) (n : ℕ) (high : Bool) (k : Cart) → Meter c n high k → cart_irq k ≡ false
+meter-quiet c n high k h = ap cart_irq h.1 ∙ h.3.0
+
+meter-less :
+  (c : Cart) (n n1 : ℕ) (high : Bool) (k : Cart) → n1 ≤ n → Meter c n high k → Meter c n1 high k
+meter-less c n n1 high k less h = (h.0, h.1, h.2, (h.3.0, h.3.1, h.3.2, omega (h.3.3, less)), h.4)
+
+needs-clocks : (n j : ℕ) (m : Mmc3) → Mmc3Needs n m → Mmc3Needs n (mmc3_clocks j m)
+unfolding mmc3_cpu_clock
+needs-clocks n j m h =
+  let one : (x : Mmc3) → Mmc3Needs n x → Mmc3Needs n (mmc3_cpu_clock x) = λ x hx.
+    cond_holds (Mmc3Needs n) (not (mmc3_is_mcacc x) && not x.a12_last && ltb x.a12_low_cycles 8)
+      (record x { a12_low_cycles = x.a12_low_cycles + 1 }) x hx hx in
+  subst (Mmc3Needs n) (sym (mmc3_clocks_is j m)) (iterate_keeps mmc3_cpu_clock (Mmc3Needs n) one j m h)
+
+-- Cycles alone clock nothing.
+meter-clocks :
+  (c : Cart) (n j : ℕ) (high : Bool) (k : Cart) → Meter c n high k → Meter c n high (cart_beside j k)
+meter-clocks c n j high k h =
+  let m = h.0 in
+  let x = mmc3_clocks j m in
+  (x, ap (cart_beside j) h.1, same-kind m x (clocks-keep j m).0 h.2, needs-clocks n j m h.3,
+   (λ e. subst Up (sym (high-waits j m h.2 (h.4 e).0)) (h.4 e)))
+
+meter-steps :
+  (c : Cart) (m : ℕ → ℕ) → Grows m → (n x j : ℕ) (high : Bool) (k : Cart) → Meter c n high k →
+  Meter c n high (own_steps (clocked m) x j k)
+meter-steps c m grows n x j high k h =
+  subst (Meter c n high) (sym (clocked_steps m grows j x k)) (meter-clocks c n (m (x + j) - m x) high k h)
+
+-- Nor does a fall.
+meter-falls : (c : Cart) (n : ℕ) (high : Bool) (k : Cart) → Meter c n high k → Meter c n false (see false k)
+unfolding mmc3_watch_rise
+meter-falls c n high k h =
+  let m = h.0 in
+  let low : Mmc3 = record m { a12_last = false } in
+  (low, ap (see false) h.1 ∙ ap (with-chip c) (raw-seen false m h.2), h.2, h.3,
+   (λ e. absurd (true≢false (sym e))))
+
+-- A rise clocks once at most.
+meter-rises :
+  (c : Cart) (n : ℕ) (high : Bool) (k : Cart) → 0 < n → Meter c (suc n) high k → Meter c n true (see true k)
+unfolding mmc3_watch_rise mmc3_clock_irq
+meter-rises c n high k some h =
+  let m = h.0 in
+  let counts = true && not m.a12_last && leb 3 m.a12_low_cycles in
+  let y : Mmc3 = cond counts (mmc3_clock_irq m) m in
+  let P : Mmc3 → Type 0 = λ x. (mmc3_is_mcacc x ≡ false) × Mmc3Needs n x in
+  let less : Mmc3Needs n m = (h.3.0, h.3.1, h.3.2, omega (h.3.3)) in
+  let all : P y =
+    cond_holds P counts (mmc3_clock_irq m) m (h.2, needs_clock n m some h.3) (h.2, less) in
+  let up : Mmc3 = record y { a12_low_cycles = 0; a12_last = true } in
+  (up, ap (see true) h.1 ∙ ap (with-chip c) (raw-seen true m h.2), all.0, all.1, (λ _. (refl, refl)))
+
+-- And not at all after a low of less than three cycles.
+meter-dips :
+  (c : Cart) (n j : ℕ) (k : Cart) → j < 3 → Meter c n true k →
+  Meter c n true (see true (cart_beside j (see false k)))
+unfolding mmc3_watch_rise
+meter-dips c n j k few h =
+  let m = h.0 in
+  let up = h.4 refl in
+  let same : see true (cart_beside j (see false k)) ≡ with-chip c m =
+    ap (λ (y : Cart). see true (cart_beside j (see false y))) h.1
+    ∙ ap (λ (y : Mmc3). see true (cart_beside j (with-chip c y))) (raw-seen false m h.2)
+    ∙ ap (with-chip c) (short-low j m h.2 (up.0, (λ _. up.1)) few) in
+  (m, same, h.2, h.3, h.4)
+
+-- ---- The turns of a line ----
+
+turn-falls :
+  (c : Cart) (m : ℕ → ℕ) → Grows m → (n d : ℕ) (high : Bool) (w : OnWay) → Meter c n high w.1 →
+  Meter c n false (turn (clocked m) d false w).1
+turn-falls c m grows n d high w h =
+  let j = suc d - w.0 in
+  meter-falls c n high (own_steps (clocked m) w.0 j w.1) (meter-steps c m grows n w.0 j high w.1 h)
+
+turn-rises :
+  (c : Cart) (m : ℕ → ℕ) → Grows m → (n d : ℕ) (high : Bool) (w : OnWay) → 0 < n →
+  Meter c (suc n) high w.1 → Meter c n true (turn (clocked m) d true w).1
+turn-rises c m grows n d high w some h =
+  let j = suc d - w.0 in
+  meter-rises c n high (own_steps (clocked m) w.0 j w.1) some (meter-steps c m grows (suc n) w.0 j high w.1 h)
+
+-- A12 is low from dot `d` on and high again from dot `e` on, before three cycles are over.
+turn-dips :
+  (c : Cart) (m : ℕ → ℕ) → Grows m → (n d e : ℕ) (w : OnWay) → d ≤ e → m (suc e) ≤ m (suc d) + 2 →
+  Meter c n true w.1 → Meter c n true (turn (clocked m) e true (turn (clocked m) d false w)).1
+turn-dips c m grows n d e w le short h =
+  let own = clocked m in
+  let k = own_steps own w.0 (suc d - w.0) w.1 in
+  let j = suc e - suc d in
+  let there : suc d + j ≡ suc e = omega (le) in
+  let same : m (suc d + j) ≡ m (suc e) = ap m there in
+  let n1 = m (suc d + j) - m (suc d) in
+  let few : n1 < 3 = omega (short, same) in
+  subst (λ (y : Cart). Meter c n true (see true y)) (sym (clocked_steps m grows j (suc d) (see false k)))
+    (meter-dips c n n1 k few (meter-steps c m grows n w.0 (suc d - w.0) true w.1 h))
+
+-- From dot 1 of a line to dot 0 of the next one, which is its dot 341.
+-- https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+one-line :
+  (c : Cart) (m : ℕ → ℕ) → Grows m → SlowLine m → (tiles sprites : Bool) (n : ℕ) (w : OnWay) → 0 < n →
+  Meter c (suc n) tiles w.1 →
+  Meter c n tiles (turn (clocked m) 341 tiles (line_runs (clocked m) 1 tiles sprites w)).1
+one-line c m grows slow true true n w some h =
+  let own = clocked m in
+  let w1 : OnWay = turn own 5 true (turn own 1 false w) in
+  let h1 : Meter c (suc n) true w1.1 = turn-dips c m grows (suc n) 1 5 w omega (slow 1) h in
+  let w2 : OnWay = turn own 261 true (turn own 257 false w1) in
+  let h2 : Meter c (suc n) true w2.1 = turn-dips c m grows (suc n) 257 261 w1 omega (slow 257) h1 in
+  let w3 : OnWay = turn own 325 true (turn own 321 false w2) in
+  let h3 : Meter c (suc n) true w3.1 = turn-dips c m grows (suc n) 321 325 w2 omega (slow 321) h2 in
+  let w4 : OnWay = turn own 341 true (turn own 337 false w3) in
+  let h4 : Meter c (suc n) true w4.1 = turn-dips c m grows (suc n) 337 341 w3 omega (slow 337) h3 in
+  meter-less c (suc n) n true w4.1 omega h4
+one-line c m grows slow true false n w some h =
+  let own = clocked m in
+  let w1 : OnWay = turn own 5 true (turn own 1 false w) in
+  let h1 : Meter c (suc n) true w1.1 = turn-dips c m grows (suc n) 1 5 w omega (slow 1) h in
+  let w2 : OnWay = turn own 257 false w1 in
+  let h2 : Meter c (suc n) false w2.1 = turn-falls c m grows (suc n) 257 true w1 h1 in
+  let w3 : OnWay = turn own 325 true w2 in
+  let h3 : Meter c n true w3.1 = turn-rises c m grows n 325 false w2 some h2 in
+  turn-dips c m grows n 337 341 w3 omega (slow 337) h3
+one-line c m grows slow false true n w some h =
+  let own = clocked m in
+  let w1 : OnWay = turn own 1 false w in
+  let h1 : Meter c (suc n) false w1.1 = turn-falls c m grows (suc n) 1 false w h in
+  let w2 : OnWay = turn own 261 true w1 in
+  let h2 : Meter c n true w2.1 = turn-rises c m grows n 261 false w1 some h1 in
+  let w3 : OnWay = turn own 321 false w2 in
+  let h3 : Meter c n false w3.1 = turn-falls c m grows n 321 true w2 h2 in
+  turn-falls c m grows n 341 false w3 h3
+one-line c m grows slow false false n w some h =
+  let own = clocked m in
+  let w1 : OnWay = turn own 1 false w in
+  let h1 : Meter c (suc n) false w1.1 = turn-falls c m grows (suc n) 1 false w h in
+  let w2 : OnWay = turn own 341 false w1 in
+  meter-less c (suc n) n false w2.1 omega (turn-falls c m grows (suc n) 341 false w1 h1)
+
+runs-within : (own : ℕ → Cart → Cart) (tiles sprites : Bool) (w : OnWay) → (line_runs own 1 tiles sprites w).0 ≤ 341
+runs-within own true true w =
+  let x : 338 ≤ 341 = omega in
+  x
+runs-within own true false w =
+  let x : 338 ≤ 341 = omega in
+  x
+runs-within own false true w =
+  let x : 322 ≤ 341 = omega in
+  x
+runs-within own false false w =
+  let x : 2 ≤ 341 = omega in
+  x
+
+-- The first 256 dots of a line.
+first-columns :
+  (c : Cart) (m : ℕ → ℕ) → Grows m → SlowLine m → (tiles : Bool) (n : ℕ) (w : OnWay) → Meter c n tiles w.1 →
+  Meter c n tiles (column_turns (clocked m) 1 tiles w).1
+first-columns c m grows slow true n w h = turn-dips c m grows n 1 5 w omega (slow 1) h
+first-columns c m grows slow false n w h = turn-falls c m grows n 1 false w h
+
+-- ---- The sprites of the lines to come ----
+
+-- On each line of the picture on which the chip has the sprites and the registers of `p`, the eight
+-- sprites that are fetched have their patterns in the upper half, or none has.
+abbrev pub Halved : Bool → Ppu → Type 0
+Halved high p =
+  (q : Ppu) → q.oam ≡ p.oam → q.ctrl_out ≡ p.ctrl_out → q.scanline < 240 →
+  (i : ℕ) → i < 8 → sprite_high (evaluated q) i ≡ high
+
+abbrev pub tall : Ppu → Bool
+tall p = not (eqb (bit_and p.ctrl_out 32) 0)
+
+-- A tile number that is in the upper half where sprites have 16 rows (`t`).
+abbrev Tile : Bool → ℕ → Type 0
+Tile t x = (x < 256) × (t ≡ true → bit_and x 1 ≡ 1)
+
+abbrev Tiles : Bool → List ℕ → Type 0
+Tiles t l = (i : ℕ) → i < 8 → Tile t (get_or l (4 * i + 1) 0)
+
+tiles-other :
+  (t : Bool) (l : List ℕ) (j v : ℕ) → ((i : ℕ) → j ≢ 4 * i + 1) → Tiles t l → Tiles t (set l j v)
+tiles-other t l j v other h i hi =
+  subst (Tile t) (sym (get_or-set-ne l j (4 * i + 1) v 0 (other i))) (h i hi)
+
+tiles-put :
+  (t : Bool) (l : List ℕ) (n v : ℕ) → length l ≡ 32 → Tile t v → Tiles t l → Tiles t (set l (4 * n + 1) v)
+tiles-put t l n v size hv h i hi =
+  elim_bool (eqb n i)
+    (λ e.
+      let same : n ≡ i = (eqb-eq-true_iff n i).0 e in
+      let place : 4 * n + 1 ≡ 4 * i + 1 = ap (λ (k : ℕ). 4 * k + 1) same in
+      let inside : 4 * n + 1 < length l = omega (same, hi, size) in
+      let put : get_or (set l (4 * n + 1) v) (4 * i + 1) 0 ≡ v =
+        ap (λ (k : ℕ). get_or (set l (4 * n + 1) v) k 0) (sym place)
+        ∙ get_or-set_same l (4 * n + 1) v 0 inside in
+      subst (Tile t) (sym put) hv)
+    (λ e.
+      let ne : n ≢ i = (eqb-eq-false_iff n i).0 e in
+      let far : 4 * n + 1 ≢ 4 * i + 1 = λ same. ne (omega (same)) in
+      subst (Tile t) (sym (get_or-set-ne l (4 * n + 1) (4 * i + 1) v 0 far)) (h i hi))
+
+abbrev Filled : Bool → Found → Type 0
+Filled t found = (length found.1 ≡ 32) × Tiles t found.1
+
+look-fills :
+  (t : Bool) (q : Ppu) (n : ℕ) (found : Found) → (on_line q n ≡ true → Tile t (get_or q.oam (4 * n + 1) 0)) →
+  Filled t found → Filled t (look_at q n found)
+look-fills t q n found odd h =
+  let c = found.0 in
+  let place = 4 * c in
+  let y = get_or q.oam (4 * n) 0 in
+  let tile = get_or q.oam (4 * n + 1) 0 in
+  let attr = bit_and (get_or q.oam (4 * n + 2) 0) 227 in
+  let x = get_or q.oam (4 * n + 3) 0 in
+  let l1 = set found.1 place y in
+  let l2 = set l1 (place + 1) tile in
+  let l3 = set l2 (place + 2) attr in
+  let l4 = set l3 (place + 3) x in
+  let s1 : length l1 ≡ 32 = length-set found.1 place y ∙ h.0 in
+  let s2 : length l2 ≡ 32 = length-set l1 (place + 1) tile ∙ s1 in
+  let s3 : length l3 ≡ 32 = length-set l2 (place + 2) attr ∙ s2 in
+  let s4 : length l4 ≡ 32 = length-set l3 (place + 3) x ∙ s3 in
+  let h1 : Tiles t l1 = tiles-other t found.1 place y (λ i same. absurd (omega (same))) h.1 in
+  elim_bool (on_line q n)
+    (λ on.
+      let h2 : Tiles t l2 = tiles-put t l1 c tile s1 (odd on) h1 in
+      let h3 : Tiles t l3 = tiles-other t l2 (place + 2) attr (λ i same. absurd (omega (same))) h2 in
+      let h4 : Tiles t l4 = tiles-other t l3 (place + 3) x (λ i same. absurd (omega (same))) h3 in
+      let both : Filled t (c + 1, l4) = (s4, h4) in
+      subst (Filled t) (sym (cond_on (on_line q n) (c + 1, l4) (c, l1) on)) both)
+    (λ off.
+      let both : Filled t (c, l1) = (s1, h1) in
+      subst (Filled t) (sym (cond_off (on_line q n) (c + 1, l4) (c, l1) off)) both)
+
+looks-fill :
+  (t : Bool) (q : Ppu) →
+  ((n : ℕ) → n < 64 → on_line q n ≡ true → Tile t (get_or q.oam (4 * n + 1) 0)) →
+  (k n : ℕ) (found : Found) → n + k ≤ 64 → Filled t found → Filled t (look_at_all k n q found)
+unfolding look_at_all
+looks-fill t q odd zero n found within h = h
+looks-fill t q odd (suc k) n found within h =
+  looks-fill t q odd k (n + 1) (look_at q n found) (omega (within))
+    (look-fills t q n found (odd n (omega (within))) h)
+
+found-filled :
+  (t : Bool) (q : Ppu) →
+  ((n : ℕ) → n < 64 → on_line q n ≡ true → Tile t (get_or q.oam (4 * n + 1) 0)) → Tiles t (found_on q).1
+found-filled t q odd =
+  let empty : Tiles t (replicate 32 255) = λ i hi.
+    let inside : 4 * i + 1 < 32 = omega (hi) in
+    let blank : Tile t 255 = (omega, (λ _. refl)) in
+    subst (Tile t) (sym (get_or-replicate 255 0 32 inside)) blank in
+  (looks-fill t q odd 64 0 (0, replicate 32 255) omega (length-replicate 32 255, empty)).1
+
+-- A sprite on the line begins on it or above it.
+on-line-low : (q : Ppu) (n : ℕ) → on_line q n ≡ true → get_or q.oam (4 * n) 0 ≤ q.scanline
+on-line-low q n on =
+  let y = get_or q.oam (4 * n) 0 in
+  elim_bool (leb y q.scanline)
+    (λ e. (leb-eq-true_iff y q.scanline).0 e)
+    (λ e.
+      let height = cond (not (eqb (bit_and q.ctrl_out 32) 0)) 16 8 in
+      let bad : false ≡ true = subst (λ (b : Bool). (b && ltb (q.scanline - y) height) ≡ true) e on in
+      absurd (true≢false (sym bad)))
+
+-- With sprites of 8 rows `$2000` picks the half.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUCTRL
+pub halved_short :
+  (p : Ppu) → tall p ≡ false → ((i : ℕ) → get_or p.oam i 0 < 256) →
+  Halved (not (eqb (bit_and p.ctrl_out 8) 0)) p
+halved_short p short bytes q oam ctrl low i hi =
+  let filled = found-filled false q (λ n _ _.
+    (subst (λ (l : List ℕ). get_or l (4 * n + 1) 0 < 256) (sym oam) (bytes (4 * n + 1)),
+     (λ e. absurd (true≢false (sym e))))) in
+  small_sprites (evaluated q) i (ap (λ (x : ℕ). not (eqb (bit_and x 32) 0)) ctrl ∙ short) (filled i hi).0
+  ∙ ap (λ (x : ℕ). not (eqb (bit_and x 8) 0)) ctrl
+
+-- Of the sprites that can be on a line of the picture each has an odd tile number.
+-- https://www.nesdev.org/wiki/PPU_OAM#Byte_1
+abbrev pub OddTiles : Ppu → Type 0
+OddTiles p = (n : ℕ) → n < 64 → get_or p.oam (4 * n) 0 < 240 → bit_and (get_or p.oam (4 * n + 1) 0) 1 ≡ 1
+
+pub halved_tall :
+  (p : Ppu) → tall p ≡ true → ((i : ℕ) → get_or p.oam i 0 < 256) → OddTiles p → Halved true p
+halved_tall p long bytes odd q oam ctrl low i hi =
+  let filled = found-filled true q (λ n hn on.
+    let above : get_or q.oam (4 * n) 0 < 240 = omega (on-line-low q n on, low) in
+    let here : get_or p.oam (4 * n) 0 < 240 =
+      subst (λ (l : List ℕ). get_or l (4 * n) 0 < 240) oam above in
+    (subst (λ (l : List ℕ). get_or l (4 * n + 1) 0 < 256) (sym oam) (bytes (4 * n + 1)),
+     (λ _. subst (λ (l : List ℕ). bit_and (get_or l (4 * n + 1) 0) 1 ≡ 1) (sym oam) (odd n hn here)))) in
+  let tile = filled i hi in
+  tall_sprites (evaluated q) i (ap (λ (x : ℕ). not (eqb (bit_and x 32) 0)) ctrl ∙ long) tile.0 (tile.1 refl)
+
+-- ---- One line ----
+
+abbrev Kin : Ppu → Ppu → Type 0
+Kin p q = (q.oam ≡ p.oam) × (q.ctrl_out ≡ p.ctrl_out)
+
+-- The last name that a line reads is a byte.
+name-small :
+  (p : Ppu) (c : Cart) (vid : Video) → Going p c → (drawn_line p c vid).0.bg.latch_nt < 256
+unfolding drawn_line drawn_next plain_rest
+name-small p c vid going =
+  let w = painted (plain_window p c) 256 1 p vid in
+  let x = chip p 257 (evaluated p) (plain_columns 32 0 p c) w.0 in
+  let y = last_pixels x w.1 in
+  let l = loads_at false y.0 c in
+  let ram : l.0.ciram ≡ p.ciram = ap (λ (r : Ppu). r.ciram) (line_keeps p c vid going) in
+  let bytes : Bytes p c = going.1.0 in
+  let at = nt_addr l.1.v in
+  subst (λ (r : List ℕ). cart_ppu_read_val c at r < 256) (sym ram) (bytes at (nt_addr_small l.1.v))
+
+-- From dot 1 of a line to dot 1 of the next, where `k` has the chip's banks and `d` counts.
+line-counts :
+  (c : Cart) (b : Mmc3) (m : ℕ → ℕ) → Grows m → SlowLine m →
+  (p0 : Ppu) (sprites : Bool) → Halved sprites p0 →
+  (p : Ppu) (k d : Cart) (vid : Video) (n : ℕ) → 0 < n →
+  Mmc3Counts c b k → Mmc3Counts c b d → Going p k → Kin p0 p → p.scanline < 239 →
+  Meter c (suc n) (tiles_high p0) d →
+  let r = woven_dot (λ j. clocked m (1 + j)) 341 p d vid in
+  let q = drawn_next p k vid in
+  (r.0 ≡ q.0) × (r.2 ≡ q.1) × Mmc3Counts c b r.1 × Meter c n (tiles_high p0) r.1
+unfolding drawn_next
+line-counts c b m grows slow p0 half halved p k d vid n some hk hd going kin hl meter =
+  let here = Mmc3Counts c b in
+  let own = clocked m in
+  let own1 : ℕ → Cart → Cart = λ j. own (1 + j) in
+  let ok : Watches here own = mmc3_watches c b m in
+  let quick : SkipsShort here own = mmc3_skips_short c b m grows slow in
+  let high = tiles_high p in
+  let same : high ≡ tiles_high p0 = ap (λ (x : ℕ). not (eqb (bit_and x 16) 0)) kin.1 in
+  let ready = going.0 in
+  let dot = going.3 in
+  let seen_line : p.scanline < 240 = omega (hl) in
+  let answers = answers-here here ok.0 p k hk going.1.0 in
+  let sprites = sprite_high (evaluated p) in
+  let level = line_level high sprites in
+  let l = line-by here own ok p k d vid hk hd answers ready seen_line dot in
+  let e = dot_levels own level 1 340 d in
+  let q = drawn_line p k vid in
+  let line = whole_line here ok.0 p k vid hk ready seen_line dot in
+  let left = line_ready p k vid ready.7 in
+  -- dot 0 of the next line
+  let a = bit_and (pt_addr q.0) 16383 in
+  let on_bus : a < 16384 = omega (bit_and-le_right (pt_addr q.0) 16383) in
+  let ctrl : q.0.ctrl_out ≡ p.ctrl_out = ap (λ (r : Ppu). r.ctrl_out) (line_keeps p k vid going) in
+  let tile : a12 a ≡ high =
+    a12_on_bus (pt_addr q.0) ∙ a12_tile q.0 q.0.bg.latch_nt (name-small p k vid going)
+    ∙ ap (λ (x : ℕ). not (eqb (bit_and x 16) 0)) ctrl in
+  let low : q.0.scanline < 240 = omega (left.1, hl) in
+  let e0 = own 341 e in
+  let h0 : here e0 = ok.3 e 341 l.2 in
+  let e1 = see high e0 in
+  let sees : cart_ppu_addr e0 a ≡ e1 = ok.1 e0 a on_bus h0 ∙ ap (λ (x : Bool). see x e0) tile in
+  let q1 = chip q.0 1 (spr_show_secondary (raise q.0)) (asked_at a q.0) q.0 in
+  let last : ppu_dot q.0 e0 q.1 ≡ (q1, e1, q.1) =
+    sym (iter_dot_one q.0 e0 q.1)
+    ∙ first_dot q.0 e0 q.1 left.0.0 left.0.1 low left.2 left.0.2
+    ∙ (λ i. (q1, sees i, q.1)) in
+  let all : woven_dot own1 341 p d vid ≡ (q1, e1, q.1) =
+    woven_dot_add own1 340 1 p d vid
+    ∙ ap (λ (y : Ppu × Cart × Video). woven_dot (λ j. own1 (340 + j)) 1 y.0 y.1 y.2)
+        (l.0 ∙ (λ i. (line.0 i, e, line.2 i)))
+    ∙ woven_dot_suc (λ j. own1 (340 + j)) 0 q.0 e q.1
+    ∙ (let r = ppu_dot q.0 e0 q.1 in woven_dot_zero (λ j. own1 (340 + suc j)) r.0 r.1 r.2)
+    ∙ last in
+  -- the counter
+  let start : OnWay = (1, d) in
+  let w = line_runs own 1 high half start in
+  let runs : e ≡ arrive own 341 w =
+    line_in_runs here own ok quick high sprites half (halved p kin.0 kin.1 seen_line) 1 d start omega omega
+      omega hd (own_steps_zero own 1 d) in
+  let turned : e1 ≡ (turn own 341 high w).1 =
+    ap (see high) (ap (own 341) runs ∙ sym (next-step own 341 w (runs-within own high half start))) in
+  let counted : Meter c n high (turn own 341 high w).1 =
+    one-line c m grows slow high half n start some
+      (subst (λ (t : Bool). Meter c (suc n) t d) (sym same) meter) in
+  let done : Meter c n (tiles_high p0) e1 =
+    subst (λ (t : Bool). Meter c n t e1) same (subst (Meter c n high) (sym turned) counted) in
+  ((λ i. (all i).0), (λ i. (all i).2), subst here (λ i. (sym all i).1) (see_stays here own ok high e0 h0),
+   subst (Meter c n (tiles_high p0)) (λ i. (sym all i).1) done)
+
+-- The first 256 dots of one.
+line-begins :
+  (c : Cart) (b : Mmc3) (m : ℕ → ℕ) → Grows m → SlowLine m →
+  (p : Ppu) (k d : Cart) (vid : Video) (n : ℕ) →
+  Mmc3Counts c b k → Mmc3Counts c b d → Going p k → p.scanline < 240 → Meter c n (tiles_high p) d →
+  cart_irq (woven_dot (λ j. clocked m (1 + j)) 256 p d vid).1 ≡ false
+line-begins c b m grows slow p k d vid n hk hd going hl meter =
+  let here = Mmc3Counts c b in
+  let own = clocked m in
+  let ok : Watches here own = mmc3_watches c b m in
+  let quick : SkipsShort here own = mmc3_skips_short c b m grows slow in
+  let high = tiles_high p in
+  let ready = going.0 in
+  let answers = answers-here here ok.0 p k hk going.1.0 in
+  let sprites = sprite_high (evaluated p) in
+  let level = line_level high sprites in
+  let begin : Fetching p 1 p =
+    ((ready.0, ready.1, going.3, refl, refl, refl, refl, refl), (λ e. absurd (true≢false e)),
+     (λ e _. absurd (true≢false e)), ready.2) in
+  let a = seen_fetches here own ok sprites 256 1 p k d vid hk hd answers hl omega omega begin in
+  let e = dot_levels own level 1 256 d in
+  let start : OnWay = (1, d) in
+  let w = column_turns own 1 high start in
+  let runs : e ≡ arrive own 257 w =
+    columns_in_turns here own ok quick high sprites 1 d start omega omega omega hd (own_steps_zero own 1 d) in
+  let there : Meter c n high (arrive own 257 w) =
+    meter-steps c m grows n w.0 (257 - w.0) high w.1 (first-columns c m grows slow high n start meter) in
+  ap (λ (y : Ppu × Cart × Video). cart_irq y.1) a.0.0
+  ∙ ap cart_irq runs
+  ∙ meter-quiet c n high (arrive own 257 w) there
+
+-- ---- Many lines ----
+
+-- With all sprites of a line in one half, `w` lines from dot 1 on and the first 256 dots of the next one
+-- leave the interrupt line down, if the counter needs more than `w` rises. `m` says how many cycles are
+-- over before each dot, and the lines begin after `o` dots.
+-- https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+pub quiet_lines :
+  (c : Cart) (b : Mmc3) (m : ℕ → ℕ) → Grows m → Slow m →
+  (p0 : Ppu) (sprites : Bool) → Halved sprites p0 →
+  (w o : ℕ) (p : Ppu) (k d : Cart) (vid : Video) (n : ℕ) → 0 < n →
+  Mmc3Counts c b k → Mmc3Counts c b d → Going p k → (p.oam ≡ p0.oam) × (p.ctrl_out ≡ p0.ctrl_out) →
+  p.scanline + w < 240 → Meter c (w + n) (tiles_high p0) d →
+  cart_irq (woven_dot (λ j. clocked m (o + j)) (341 * w + 256) p d vid).1 ≡ false
+quiet_lines c b m grows slow p0 half halved zero o p k d vid n some hk hd going kin hl meter =
+  let none : 341 * 0 + 256 ≡ 256 = omega in
+  let same : tiles_high p0 ≡ tiles_high p = ap (λ (x : ℕ). not (eqb (bit_and x 16) 0)) (sym kin.1) in
+  let begins =
+    line-begins c b (by-line m o) (line-grows m o grows) (line-slow m o slow) p k d vid (0 + n) hk hd going
+      (omega (hl)) (subst (λ (t : Bool). Meter c (0 + n) t d) same meter) in
+  ap (λ (j : ℕ). cart_irq (woven_dot (λ i. clocked m (o + i)) j p d vid).1) none
+  ∙ ap (λ (own : ℕ → Cart → Cart). cart_irq (woven_dot own 256 p d vid).1) (sym (line-own m o))
+  ∙ begins
+quiet_lines c b m grows slow p0 half halved (suc w) o p k d vid n some hk hd going kin hl meter =
+  let own : ℕ → Cart → Cart = λ j. clocked m (o + j) in
+  let next : Ppu × Video = drawn_next p k vid in
+  let rest = 341 * w + 256 in
+  let all : 341 * suc w + 256 ≡ 341 + rest = omega in
+  let more : suc w + n ≡ suc (w + n) = omega in
+  let one0 =
+    line-counts c b (by-line m o) (line-grows m o grows) (line-slow m o slow) p0 half halved p k d vid (w + n)
+      (omega (some)) hk hd going kin (omega (hl))
+      (subst (λ (x : ℕ). Meter c x (tiles_high p0) d) more meter) in
+  let Done : (ℕ → Cart → Cart) → Type 0 = λ s.
+    let r = woven_dot s 341 p d vid in
+    (r.0 ≡ next.0) × (r.2 ≡ next.1) × Mmc3Counts c b r.1 × Meter c (w + n) (tiles_high p0) r.1 in
+  let one : Done own = subst Done (line-own m o) one0 in
+  let r = woven_dot own 341 p d vid in
+  let keeps = line_keeps p k vid going in
+  let kin1 : (next.0.oam ≡ p0.oam) × (next.0.ctrl_out ≡ p0.ctrl_out) =
+    (ap (λ (x : Ppu). x.oam) keeps ∙ kin.0, ap (λ (x : Ppu). x.ctrl_out) keeps ∙ kin.1) in
+  let place : next.0.scanline ≡ p.scanline + 1 = (next_ready p k vid going.0.7).1 in
+  let on =
+    quiet_lines c b m grows slow p0 half halved w (o + 341) next.0 k r.1 next.1 n some hk one.2
+      (next_going p k vid going) kin1 (omega (place, hl)) one.3 in
+  let turned : (j : ℕ) → o + (341 + j) ≡ o + 341 + j = λ j. omega in
+  ap (λ (j : ℕ). cart_irq (woven_dot own j p d vid).1) all
+  ∙ ap (λ (y : Ppu × Cart × Video). cart_irq y.1) (woven_dot_add own 341 rest p d vid)
+  ∙ (λ i. cart_irq (woven_dot (λ j. own (341 + j)) rest (one.0 i) r.1 (one.1 i)).1)
+  ∙ (λ i. cart_irq (woven_dot (λ j. clocked m (turned j i)) rest next.0 r.1 next.1).1)
+  ∙ on
