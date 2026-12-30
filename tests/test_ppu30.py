@@ -284,10 +284,10 @@ class Finding9OamdataWriteRenderingTests(unittest.TestCase):
 
     def test_the_end_of_the_picture(self):
         # The pulse comes in dot 340, in the last line of the picture, and from dot 0 on in the line after it, where the byte is
-        # stored. That is after the copy of row 0 over the row at OAMADDR.
-        for dot, stores in ((337, False), (338, True), (339, True), (340, True)):
-            with self.subTest(dot=dot):
-                out = self.write_at(239, dot, 0x0D, "t 6", "state", *(f"oam 0x{i:02X}" for i in range(24)))
+        # stored. That is after the copy of row 0 over the row at OAMADDR, also if the write itself ends in line 240.
+        for line, dot, stores in ((239, 337, False), (239, 338, True), (239, 339, True), (239, 340, True), (240, 0, True)):
+            with self.subTest(line=line, dot=dot):
+                out = self.write_at(line, dot, 0x0D, "t 6", "state", *(f"oam 0x{i:02X}" for i in range(24)))
                 self.assertEqual(_parse_state(out[0])["oam"], "0E" if stores else "10")
                 row = 1 if stores else 2                                  # the copy goes to the row at OAMADDR
                 want = [self.before(i % 8 if i // 8 == row else i) for i in range(24)]
@@ -306,6 +306,27 @@ class Finding9OamdataWriteRenderingTests(unittest.TestCase):
                 if stores:
                     row[5] = 0x99
                 self.assertEqual([int(x, 16) for x in out[1:]], row * 2)
+
+    def sprites(self, *lines):
+        """The first sprites get these Y, the others are below the picture. The last store is that of byte $FF."""
+        ys = list(lines) + [0xF8] * (64 - len(lines))
+        return ["warmup 0", "w 3 0x00", *(f"w 4 0x{0x11 if i & 3 else ys[i // 4]:02X}" for i in range(256))]
+
+    def test_a_store_in_the_last_byte_ends_the_search(self):
+        # The sprite unit has then seen all of OAM, and only the clear at the start of a line takes that back. So if rendering comes
+        # on behind the clear, that line finds no sprite, and the next one does.
+        for dot, first in ((30, "03"), (50, "03"), (70, "FF"), (100, "FF"), (200, "FF")):
+            with self.subTest(dot=dot):
+                out = self.ppu.run(*self.sprites(3, 3, 3), f"t {5 * 341 + dot}", "w 1 0x18", f"t {258 - dot}", "r 4", "t 341", "r 4")
+                self.assertEqual(out, [first, "03"])
+
+    def test_a_write_in_the_search_can_end_it(self):
+        # OAMADDR goes from the last sprite to 0 when the pulse comes. Without the write to $2004 the search goes on up there too, but
+        # from the write to $2003 on it has only one sprite left.
+        for addr, first in ((0xF0, "F8"), (0xFC, "F8")):
+            with self.subTest(addr=addr):
+                out = self.ppu.run(*self.sprites(3, 3, 3), "w 1 0x18", f"t {5 * 341 + 64}", f"w 3 0x{addr:02X}", "w 4 0x99", "t 194", "r 4")
+                self.assertEqual(out, [first])
 
     def test_in_the_sprite_fetches_a_tile_becomes_its_y(self):
         for write, shown in (((), "31"), (("w 4 0x99",), "05")):

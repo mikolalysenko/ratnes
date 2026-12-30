@@ -1467,8 +1467,16 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
 
    At the end of the dot OAMADDR takes the value that its counter has ready (`sprites::step_late`):
    - the next multiple of four, as AccuracyCoin's "Address $2004 behavior" has it on consoles;
-   - one more, while evaluation copies a sprite;
+   - one more, while evaluation copies a sprite, and also while it looks for one and the byte on the sprite unit's
+     bus would be the Y of a sprite on this line (`sprites::counts_up`);
    - in an even dot of evaluation the counter is loaded anyway, so OAMADDR does what it would have done.
+
+   **The end of the search.** Evaluation ends when OAMADDR steps out of the last sprite, whoever makes it step
+   (`SpriteState::eval_end`). Only the clear of a rendered line, up to dot 64, takes that back:
+   - the pulse of a write in the search ends it if OAMADDR was `$FC` or more (with a step by one, `$FF`);
+   - so does a store in byte `$FF` in the vertical blank, which every sprite DMA from OAMADDR 0 ends with. That
+     doesn't show as long as rendering comes on before a line's clear is over. If it comes on later, that
+     line finds no sprites.
 
    What counts is the dot of the pulse, not the dot of the write. If the pulse of a write at the end of line 239
    comes in line 240, the byte is stored as in the vertical blank, after that line's copy of a row
