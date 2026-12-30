@@ -1,0 +1,319 @@
+-- The two ways into a program that take a vector from the ROM: the entry to an NMI at a place of
+-- the walker (specs/Vector.antt), and the console at power-on (`Begins` of specs/Walk.antt).
+-- https://www.nesdev.org/wiki/CPU_interrupts
+-- https://www.nesdev.org/wiki/CPU_power_up_state
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Boards use mmc1_cpu_read_for, mmc1_new
+from Rattle.cpu.specs.Cycles use Read, Write, trace_nmi
+from Rattle.cpu.specs.Instructions use Mem, Regs, hi8, lo8, mem_write, push_s, stack_addr, u16_of
+from Rattle.cpu.specs.Ops use FLAG_B, FLAG_I, FLAG_U, with_flag
+from Rattle.lift.crate.proofs.AbsProofs use
+    abs_set_bit_tb_sound, bit_and_255_eq, byte_in_abs_exact_eq
+from Rattle.lift.crate.proofs.ActFlow use stacked
+from Rattle.lift.crate.proofs.BankView use beside-read, rom-at, rom-length, view-read
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.Spot use stored, wrote-console
+from Rattle.lift.specs.Bank use Mmc1Ram, bank_power_on, byte_of, mmc1_ram, rom_view, view
+from Rattle.lift.specs.Cert use abs_set_bit_tb, byte_in_abs, tb_in
+from Rattle.lift.specs.Hour use Sound, Timed
+from Rattle.lift.specs.Machine use
+    LState, apply_ram_writes, cpu_exec_nmi_regs, nmi_state, prg_read, rom_ram_mem
+from Rattle.lift.specs.Spot use Filled, In, Wired, byte_at, content, filled, look
+from Rattle.lift.specs.Walk use Begins, blank
+from Rattle.lift.types use
+    abs-AbsByte as Byte, hour-Hour as Hour, spot-Spot as Spot, walk-Node as Node
+from RattleGenerated.Prelude use
+    Bool, List, None, [], cond, eqb, false, leb, length, ltb, true, ◌∷◌, ◌≡◌
+from native.List use get_or, get_or-replicate, length-replicate, length-set, replicate, set
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Small facts on numbers
+-- ============================================================================
+
+-- A byte of which every bit is known holds the value that it names.
+pub known-byte : (b : Byte) (v n : ℕ) → (b.val ≡ n) × (b.mask ≡ 255) → v ≡ n → v < 256 →
+    byte_in_abs b v
+known-byte b v n (val, mask) same small =
+    (small, ap (λ m. bit_and v m) mask ∙ bit_and_255_eq v small ∙ same ∙ sym val)
+
+-- The stack pointer after one push, after two and after three, as the code counts them.
+-- https://www.nesdev.org/wiki/Stack
+pub one-down : (s : ℕ) → (s + 256 - 1) % 256 ≡ push_s s
+one-down s = omega
+
+pub two-down : (s : ℕ) → (s + 256 - 2) % 256 ≡ push_s (push_s s)
+two-down s = omega
+
+pub three-down : (s : ℕ) → (s + 256 - 3) % 256 ≡ push_s (push_s (push_s s))
+three-down s = omega
+
+-- ============================================================================
+-- What the ROM shows
+-- ============================================================================
+
+-- What a test gives that comes out true.
+picked : {A : Type 0} {b : Bool} {x y : A} → b ≡ true → cond b x y ≡ x
+picked on = rw on refl
+
+-- The chip of the machine shows the byte that the place knows, at every address of the ROM.
+-- https://www.nesdev.org/wiki/MMC1
+shows : (p : Spot) (img : List ℕ) (r : Mmc1Ram) (a : ℕ) → Wired p.chip r → 32768 ≤ a →
+    mmc1_ram.seen img r (a - 32768) ≡ (look p img a).val
+shows p img r a (chip, first, _, _) low =
+    let high : leb 32768 a ≡ true = grind only low in
+    let back : 32768 + (a - 32768) ≡ a = omega only low in
+    let i = 32768 + (a - 32768) in
+    let v = byte_of (mmc1_cpu_read_for p.chip img [] false false false a) in
+    let at : look p img a ≡ record { val = v; mask = 255 } = picked high in
+    ap (λ c. byte_of (mmc1_cpu_read_for c img [] false false r.regs.first i)) chip
+        ∙ ap (λ b. byte_of (mmc1_cpu_read_for p.chip img [] false false b i)) first
+        ∙ ap (λ j. byte_of (mmc1_cpu_read_for p.chip img [] false false false j)) back
+        ∙ sym (ap (λ (b : Byte). b.val) at)
+
+-- An interrupt reads the image in view, and finds what the place knows.
+in-view : (p : Spot) (img : List ℕ) (r : Mmc1Ram) (a : ℕ) → Wired p.chip r → 32768 ≤ a →
+    a < 65536 → prg_read (view mmc1_ram img r) a ≡ (look p img a).val
+in-view p img r a wired low small = view-read mmc1_ram img r a low small ∙ shows p img r a wired low
+
+-- RESET reads the ROM without the cartridge's RAM behind it, and finds the same.
+in-rom-alone : (p : Spot) (img : List ℕ) (r : Mmc1Ram) (a : ℕ) → Wired p.chip r → 32768 ≤ a →
+    a < 65536 → prg_read (rom_view mmc1_ram img r) a ≡ (look p img a).val
+in-rom-alone p img r a wired low small =
+    beside-read (rom_view mmc1_ram img r) None a (rom-length mmc1_ram img r) low small
+        ∙ rom-at mmc1_ram img r (a - 32768) (omega only (low, small)) ∙ shows p img r a wired low
+
+-- ============================================================================
+-- Three bytes on the stack
+-- ============================================================================
+
+-- One byte goes on the stack, which lies from 100h to 1FFh in the console's RAM.
+-- https://www.nesdev.org/wiki/Stack
+laid : (p : Spot) (s v : ℕ) (b : Byte) (ram extra : List ℕ) → length ram ≡ 2048 →
+    byte_in_abs b (v % 256) → Filled p ram extra →
+    Filled (filled p (stack_addr s) b) (set ram (stack_addr s) (v % 256)) extra
+laid p s v b ram extra size fits cells =
+    let a = stack_addr s in
+    let low : a < 2048 = omega in
+    stored p a (v % 256) b ram extra (set ram a (v % 256)) extra (omega only low) fits cells
+        (λ j _. wrote-console ram extra a (v % 256) j size low)
+
+-- The status register as it goes on the stack: bit 5 is set, bit 4 is clear, the others stay.
+-- https://www.nesdev.org/wiki/Status_flags
+settle : (b : Byte) (v : ℕ) → byte_in_abs b v →
+    byte_in_abs (abs_set_bit_tb (abs_set_bit_tb b 5 1) 4 0)
+        (with_flag (with_flag v FLAG_U true) FLAG_B false)
+settle b v fits =
+    let one = abs_set_bit_tb_sound b 5 1 v true omega fits refl in
+    abs_set_bit_tb_sound (abs_set_bit_tb b 5 1) 4 0 (with_flag v FLAG_U true) false omega one refl
+
+-- The entry to an NMI stores the program counter, its high byte first, and then the status
+-- register. Nothing else in memory changes.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+saved : (p : Spot) (r : Regs) (b1 b2 b3 : Byte) (ram extra : List ℕ) → length ram ≡ 2048 →
+    byte_in_abs b1 (hi8 r.pc % 256) → byte_in_abs b2 (lo8 r.pc % 256) →
+    byte_in_abs b3 (with_flag (with_flag r.p FLAG_U true) FLAG_B false % 256) →
+    Filled p ram extra →
+    Filled
+        (filled (filled (filled p (stack_addr r.s) b1) (stack_addr (push_s r.s)) b2)
+            (stack_addr (push_s (push_s r.s))) b3)
+        (apply_ram_writes ram (trace_nmi r)) extra
+    × (length (apply_ram_writes ram (trace_nmi r)) ≡ 2048)
+saved p r b1 b2 b3 ram extra size fit1 fit2 fit3 cells =
+    let s1 = push_s r.s in
+    let s2 = push_s s1 in
+    let v1 = hi8 r.pc in
+    let v2 = lo8 r.pc in
+    let v3 = with_flag (with_flag r.p FLAG_U true) FLAG_B false in
+    let a0 = stack_addr r.s in
+    let a1 = stack_addr s1 in
+    let a2 = stack_addr s2 in
+    let last = Read 65530 ∷ Read 65531 ∷ [] in
+    let ram1 = set ram a0 (v1 % 256) in
+    let ram2 = set ram1 a1 (v2 % 256) in
+    let ram3 = set ram2 a2 (v3 % 256) in
+    let size1 : length ram1 ≡ 2048 = length-set ram a0 (v1 % 256) ∙ size in
+    let size2 : length ram2 ≡ 2048 = length-set ram1 a1 (v2 % 256) ∙ size1 in
+    let size3 : length ram3 ≡ 2048 = length-set ram2 a2 (v3 % 256) ∙ size2 in
+    let all : apply_ram_writes ram (trace_nmi r) ≡ ram3 =
+        stacked ram r.s v1 (Write a1 v2 ∷ Write a2 v3 ∷ last)
+            ∙ stacked ram1 s1 v2 (Write a2 v3 ∷ last) ∙ stacked ram2 s2 v3 last in
+    let one = laid p r.s v1 b1 ram extra size fit1 cells in
+    let two = laid (filled p a0 b1) s1 v2 b2 ram1 extra size1 fit2 one in
+    let three = laid (filled (filled p a0 b1) a1 b2) s2 v3 b3 ram2 extra size2 fit3 two in
+    (subst (λ x. Filled (filled (filled (filled p a0 b1) a1 b2) a2 b3) x extra) (sym all) three,
+     ap length all ∙ size3)
+
+-- ============================================================================
+-- The entry to an NMI
+-- ============================================================================
+
+-- The stack is nowhere near the program.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+apart : (a s : ℕ) → 24576 ≤ a → eqb a (stack_addr s) ≡ false
+apart a s high = grind only high
+
+-- So the three stores change no byte of it.
+unmoved : (m : Mem) (s u v w a : ℕ) → 24576 ≤ a →
+    mem_write (mem_write (mem_write m (stack_addr s) u) (stack_addr (push_s s)) v)
+        (stack_addr (push_s (push_s s))) w a ≡ m a
+unmoved m s u v w a high =
+    let one : eqb a (stack_addr s) ≡ false = apart a s high in
+    let two : eqb a (stack_addr (push_s s)) ≡ false = apart a (push_s s) high in
+    let three : eqb a (stack_addr (push_s (push_s s))) ≡ false =
+        apart a (push_s (push_s s)) high in
+    rw (three, two, one) refl
+
+-- The program goes on where the vector at FFFAh points to.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+vectored : (prg ram : List ℕ) (r : Regs) →
+    (cpu_exec_nmi_regs r (rom_ram_mem prg ram)).pc
+        ≡ u16_of (prg_read prg 65530) (prg_read prg 65531)
+vectored prg ram r =
+    let m = rom_ram_mem prg ram in
+    let u = hi8 r.pc in
+    let v = lo8 r.pc in
+    let w = with_flag (with_flag r.p FLAG_U true) FLAG_B false in
+    let m3 = mem_write (mem_write (mem_write m (stack_addr r.s) u) (stack_addr (push_s r.s)) v)
+        (stack_addr (push_s (push_s r.s))) w in
+    let low : m3 65530 ≡ prg_read prg 65530 = unmoved m r.s u v w 65530 omega in
+    let high : m3 65531 ≡ prg_read prg 65531 = unmoved m r.s u v w 65531 omega in
+    ap (λ x. u16_of x (m3 65531)) low ∙ ap (λ x. u16_of (prg_read prg 65530) x) high
+
+-- From a place where the program counter and the stack pointer are known, the entry to an NMI leads
+-- to the place that the code builds: three bytes more on the stack, bit 2 of the status register
+-- set, the program counter from the vector, and no NMI that waits.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+pub entered : (img : List ℕ) (p : Spot) (s : LState) (r : Mmc1Ram) (to : ℕ)
+    (b1 b2 b3 sp st : Byte) → In p s r → p.regs.pc_known ≡ true → p.regs.s.mask ≡ 255 →
+    (b1.val ≡ hi8 p.regs.pc) × (b1.mask ≡ 255) → (b2.val ≡ lo8 p.regs.pc) × (b2.mask ≡ 255) →
+    b3 ≡ abs_set_bit_tb (abs_set_bit_tb p.regs.p 5 1) 4 0 →
+    (sp.val ≡ push_s (push_s (push_s p.regs.s.val))) × (sp.mask ≡ 255) →
+    st ≡ abs_set_bit_tb p.regs.p 2 1 →
+    to ≡ u16_of (look p img 65530).val (look p img 65531).val →
+    In (record (filled
+            (filled (filled p (stack_addr p.regs.s.val) b1) (stack_addr (push_s p.regs.s.val)) b2)
+            (stack_addr (push_s (push_s p.regs.s.val))) b3) {
+            regs = record p.regs { s = sp; p = st; pc = to }; due = 0; held = 0 })
+        (nmi_state (view mmc1_ram img r) s) r
+entered img p s r to b1 b2 b3 sp st (regs, cells, wired, lines) known whole high_ low_ flags
+        pointer status target =
+    let prg = view mmc1_ram img r in
+    let z = nmi_state prg s in
+    let n = s.regs.s in
+    let same : n ≡ p.regs.s.val = byte_in_abs_exact_eq p.regs.s n whole regs.3 in
+    let pc : s.regs.pc ≡ p.regs.pc = regs.5 known in
+    let v1 = hi8 s.regs.pc in
+    let v2 = lo8 s.regs.pc in
+    let v3 = with_flag (with_flag s.regs.p FLAG_U true) FLAG_B false in
+    let half1 : v1 % 256 ≡ hi8 p.regs.pc = omega only pc in
+    let half2 : v2 % 256 ≡ lo8 p.regs.pc = omega only pc in
+    let fit1 = known-byte b1 (v1 % 256) (hi8 p.regs.pc) high_ half1 omega in
+    let fit2 = known-byte b2 (v2 % 256) (lo8 p.regs.pc) low_ half2 omega in
+    let raw : byte_in_abs b3 v3 =
+        subst (λ y. byte_in_abs y v3) (sym flags) (settle p.regs.p s.regs.p regs.4) in
+    let small : v3 % 256 ≡ v3 = omega only raw.0 in
+    let fit3 : byte_in_abs b3 (v3 % 256) = subst (λ x. byte_in_abs b3 x) (sym small) raw in
+    let memory = saved p s.regs b1 b2 b3 s.ram r.ram lines.5 fit1 fit2 fit3 cells in
+    let new : byte_in_abs sp (push_s (push_s (push_s n))) =
+        known-byte sp (push_s (push_s (push_s n))) (push_s (push_s (push_s p.regs.s.val))) pointer
+            (ap (λ x. push_s (push_s (push_s x))) same) omega in
+    let masked : byte_in_abs st (with_flag s.regs.p FLAG_I true) =
+        subst (λ y. byte_in_abs y (with_flag s.regs.p FLAG_I true)) (sym status)
+            (abs_set_bit_tb_sound p.regs.p 2 1 s.regs.p true omega regs.4 refl) in
+    let low = in-view p img r 65530 wired omega omega in
+    let high = in-view p img r 65531 wired omega omega in
+    let go : z.regs.pc ≡ to =
+        vectored prg s.ram s.regs ∙ ap (λ x. u16_of x (prg_read prg 65531)) low
+            ∙ ap (λ x. u16_of (look p img 65530).val x) high ∙ sym target in
+    subst (λ x. In (record (filled
+            (filled (filled p (stack_addr x) b1) (stack_addr (push_s x)) b2)
+            (stack_addr (push_s (push_s x))) b3) {
+            regs = record p.regs { s = sp; p = st; pc = to }; due = 0; held = 0 }) z r) same
+        ((regs.0, regs.1, regs.2, new, masked, λ _. go), memory.0, wired,
+         (lines.0, lines.1, refl, refl, lines.4, memory.1))
+
+-- ============================================================================
+-- Power-on
+-- ============================================================================
+
+-- A list that repeats one number is as long as it says, and has that number everywhere.
+all-long : (n v : ℕ) → length (replicate n v) ≡ n
+all-long n v = length-replicate n v
+
+all-same : (n v i : ℕ) → i < n → get_or (replicate n v) i 0 ≡ v
+all-same n v i low = get_or-replicate v 0 n low
+
+-- At power-on every byte of memory is 0, in the console and in the cartridge. That is a premise of
+-- the model (`l_power_on`, `blank`): on the hardware, RAM can hold anything then.
+-- https://www.nesdev.org/wiki/CPU_power_up_state
+all-zero : (i : ℕ) → i < 10240 → content (replicate 2048 0) (replicate 8192 0) i ≡ 0
+all-zero i low = elim (cases-bit (ltb i 2048)) [
+    inl near ↦
+        let small : i < 2048 = grind only near in
+        rw near (all-same 2048 0 i small)
+  | inr far ↦
+        let small : i - 2048 < 8192 = omega only low in
+        rw far (all-same 8192 0 (i - 2048) small) ]
+
+-- So a place that knows every byte to be 0 holds that memory.
+swept : (p : Spot) → p.val ≡ replicate 10240 0 → p.mask ≡ replicate 10240 255 →
+    Filled p (replicate 2048 0) (replicate 8192 0)
+swept p vals masks =
+    (ap length vals ∙ all-long 10240 0, ap length masks ∙ all-long 10240 255, λ i low.
+        let val : get_or p.val i 0 ≡ 0 = ap (λ xs. get_or xs i 0) vals ∙ all-same 10240 0 i low in
+        let mask : get_or p.mask i 0 ≡ 255 =
+            ap (λ xs. get_or xs i 0) masks ∙ all-same 10240 255 i low in
+        let v = content (replicate 2048 0) (replicate 8192 0) i in
+        let zero : v ≡ 0 = all-zero i low in
+        let small : v < 256 = omega only zero in
+        known-byte (byte_at p i) v 0 (val, mask) zero small)
+
+-- The console at power-on, behind the seven cycles of RESET: the registers and the memory are 0,
+-- but for the stack pointer FDh and the status register 24h, and the program starts where the
+-- vector at FFFCh points to. No NMI is on or waits.
+-- https://www.nesdev.org/wiki/CPU_power_up_state
+pub fresh : (img : List ℕ) (p : Spot) →
+    byte_in_abs p.regs.a 0 → byte_in_abs p.regs.x 0 → byte_in_abs p.regs.y 0 →
+    byte_in_abs p.regs.s 253 → byte_in_abs p.regs.p 36 →
+    p.regs.pc ≡ u16_of (look p img 65532).val (look p img 65533).val →
+    p.val ≡ replicate 10240 0 → p.mask ≡ replicate 10240 255 → p.chip ≡ mmc1_new →
+    p.on ≡ false → p.up ≡ 2 → p.due ≡ 0 → p.held ≡ 0 →
+    In p (bank_power_on mmc1_ram img blank).st blank
+fresh img p a x y sp st target vals masks chip on up due held =
+    let prg = rom_view mmc1_ram img blank in
+    let wired : Wired p.chip blank = (sym chip, refl, refl, all-long 8192 0) in
+    let low = in-rom-alone p img blank 65532 wired omega omega in
+    let high = in-rom-alone p img blank 65533 wired omega omega in
+    let go : u16_of (prg_read prg 65532) (prg_read prg 65533) ≡ p.regs.pc =
+        ap (λ v. u16_of v (prg_read prg 65533)) low
+            ∙ ap (λ v. u16_of (look p img 65532).val v) high ∙ sym target in
+    ((a, x, y, sp, st, λ _. go), swept p vals masks, wired,
+     (sym on, subst (λ t. tb_in t false) (sym up) refl, subst (λ t. tb_in t false) (sym due) refl,
+      subst (λ t. tb_in t false) (sym held) refl, refl, all-long 2048 0))
+
+-- A place that counts from power-on allows a clock in its span, with the status register not read
+-- yet, no sprite DMA and no NMI to come.
+timely : (h : Hour) (lo hi : ℕ) → h.ticks ≡ 0 → h.lo ≤ lo → hi ≤ h.hi → h.seen ≡ false →
+    Timed h 0 (record { lo = lo; hi = hi; loan = false; seen = false; soon = 0 })
+timely h lo hi ticks above below seen =
+    ((0, (λ _. refl, omega only ticks, omega only above, λ _. omega only below)),
+     (λ lending. absurd (grind only lending), omega, λ down. sym seen ∙ down))
+
+-- Such a clock is one that a run can have, if it stands within the first frame.
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+steady : (lo hi : ℕ) → lo ≤ 29780 → hi ≤ 29781 → 0 < hi →
+    Sound (record { lo = lo; hi = hi; loan = false; seen = false; soon = 0 })
+steady lo hi above below more = (above, below, more, omega)
+
+-- The first place holds the console right before the cycles of RESET and right behind them.
+-- https://www.nesdev.org/wiki/CPU_power_up_state
+pub begun : (img : List ℕ) (x : Node) → In x.spot (bank_power_on mmc1_ram img blank).st blank →
+    x.hour.ticks ≡ 0 → x.hour.lo ≤ 2386 → 2396 ≤ x.hour.hi → x.hour.seen ≡ false →
+    Begins img blank x
+begun img x place ticks lo hi seen =
+    let later : x.hour.lo ≤ 2393 = omega only lo in
+    let sooner : 2389 ≤ x.hour.hi = omega only hi in
+    ((place, timely x.hour 2386 2389 ticks lo sooner seen, steady 2386 2389 omega omega omega),
+     (place, timely x.hour 2393 2396 ticks later hi seen, steady 2393 2396 omega omega omega))
