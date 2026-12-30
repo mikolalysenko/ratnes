@@ -13,17 +13,18 @@ from Rattle.lift.crate.proofs.AbsProofs use
 from Rattle.lift.crate.proofs.Act use never
 from Rattle.lift.crate.proofs.Spot use stored, wrote-cartridge, wrote-console
 from Rattle.lift.crate.proofs.TrailChip use keeps
-from Rattle.lift.specs.Act use Controlled, Dropped, Hushed, Sent
+from Rattle.lift.specs.Act use Controlled, Dropped, Sent, Tuned
 from Rattle.lift.specs.Bank use Mmc1Ram, in_cart_ram, mmc1_ram_answers
 from Rattle.lift.specs.Cert use abs_bit_known, byte_in_abs, tb_in, tb_not_spec, tb_or_spec
 from Rattle.lift.specs.Machine use LState, is_apu_status, is_ppu_ctrl, is_ram_addr
 from Rattle.lift.specs.Spot use Filled, Lines, Wired, cell, content, filled
-from Rattle.lift.specs.Trail use Moved, placed
+from Rattle.lift.specs.Trail use Moved, placed, tuned
 from Rattle.lift.types use abs-AbsByte as Byte, spot-Spot as Spot
 from RattleGenerated.Prelude use
     Bool, cond, eqb, false, leb, length, not, true, ◌&&◌, ◌≡◌, ◌||◌
 from native.Bits use test_bit
 from native.List use length-set, set
+from std.Bool use or-false
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
 -- ============================================================================
@@ -66,14 +67,21 @@ top-bit v x one fits known =
     ap (leb 128) small ∙ sym (test_bit_7_eq_leb128 x fits.0)
         ∙ bit-is (abs_bit_known v 7) (test_bit x 7) one (abs_bit_known_sound v 7 x omega fits) known
 
+-- Only a store in $4015 counts for the sample channel.
+-- https://www.nesdev.org/wiki/APU#Status_($4015)
+unheard : (s z : LState) (a x : ℕ) (loud : Bool) → is_apu_status a ≡ false → Tuned s z (Write a x) →
+    s.dmc_active ≡ loud → z.dmc_active ≡ loud
+unheard s z a x loud far next same =
+    next ∙ ap (λ c. s.dmc_active || (c && not (eqb (bit_and (x % 256) 16) 0))) far
+        ∙ or-false s.dmc_active ∙ same
+
 pub steers : (p : Spot) (v : Byte) (one : Bool) (due held : ℕ) → abs_bit_known v 7 ≡ cond one 1 0 →
     due ≡ cond (one && not p.on) (tb_or_spec p.due p.up) p.due →
     held ≡ cond (one && not p.on) (tb_not_spec p.due) 0 →
     Controlled p v (record p { on = one; due = due; held = held })
 steers p v one due held known queue hold a ctrl =
     let far : is_apu_status a ≡ false = grind only ctrl in
-    let hush : Hushed a v = λ x _. rw far refl in
-    (refl, hush, λ s z x (on, up, wait, _, dmc, size) fits ram (enabled, blank, pending, inhibit) off.
+    (refl, λ s z x (on, up, wait, _, dmc, size) fits ram (enabled, blank, pending, inhibit) tune.
         let high : leb 128 (x % 256) ≡ one = top-bit v x one fits known in
         let turned : z.nmi_enabled ≡ one =
             enabled ∙ ap (λ c. cond c (leb 128 (x % 256)) s.nmi_enabled) ctrl ∙ high in
@@ -94,12 +102,13 @@ steers p v one due held known queue hold a ctrl =
          subst (tb_in held) (sym pass)
             (subst (λ t. tb_in t (one && (not s.nmi_pending && not p.on))) (sym hold)
                 (passing p.due one p.on s.nmi_pending wait)),
-         off, ap length ram ∙ size))
+         unheard s z a x p.loud far tune dmc, ap length ram ∙ size))
 
 -- Behind any other store the NMI stands as before.
-still : (p : Spot) (s z : LState) (a x : ℕ) → is_ppu_ctrl a ≡ false → Lines p s → Moved s z (Write a x) →
-    z.dmc_active ≡ false → length z.ram ≡ 2048 → Lines (record p { held = 0 }) z
-still p s z a x dark (on, up, wait, _, _, _) (enabled, blank, pending, inhibit) off size =
+still : (p : Spot) (s z : LState) (a x : ℕ) (now : Bool) → is_ppu_ctrl a ≡ false → Lines p s →
+    Moved s z (Write a x) → z.dmc_active ≡ now → length z.ram ≡ 2048 →
+    Lines (record p { held = 0; loud = now }) z
+still p s z a x now dark (on, up, wait, _, _, _) (enabled, blank, pending, inhibit) loud size =
     let next : z.nmi_pending ≡ s.nmi_pending =
         pending
             ∙ ap (λ c. s.nmi_pending || ((c && leb 128 (x % 256)) && (not s.nmi_enabled && s.vblank))) dark
@@ -108,27 +117,36 @@ still p s z a x dark (on, up, wait, _, _, _) (enabled, blank, pending, inhibit) 
         inhibit ∙ ap (λ c. (c && leb 128 (x % 256)) && (not s.nmi_pending && not s.nmi_enabled)) dark in
     (enabled ∙ ap (λ c. cond c (leb 128 (x % 256)) s.nmi_enabled) dark ∙ on,
      subst (tb_in p.up) (sym blank) up, subst (tb_in p.due) (sym next) wait,
-     subst (tb_in 0) (sym pass) refl, off, size)
+     subst (tb_in 0) (sym pass) refl, loud, size)
 
-or-true : (b : Bool) → (b || true) ≡ true
-or-true true = refl
-or-true false = refl
-
--- A byte that leaves the sample channel off, wherever it goes.
-pub silent : (a : ℕ) (v : Byte) → abs_bit_known v 4 ≡ 0 → Hushed a v
-silent a v low x fits =
-    let none : test_bit x 4 ≡ false =
-        bit-is (abs_bit_known v 4) (test_bit x 4) false (abs_bit_known_sound v 4 x omega fits) low in
-    let small : x % 256 ≡ x = omega only fits.0 in
-    let zero : eqb (bit_and x 16) 0 ≡ true = grind only (test_bit_4_eq_and16 x, none) in
-    let clear : eqb (bit_and (x % 256) 16) 0 ≡ true = ap (λ n. eqb (bit_and n 16) 0) small ∙ zero in
-    ap (λ b. not (is_apu_status a) || b) clear ∙ or-true (not (is_apu_status a))
-
-pub passes : (p : Spot) (a : ℕ) (v : Byte) → is_ppu_ctrl a ≡ false → Hushed a v →
+pub passes : (p : Spot) (a : ℕ) (v : Byte) → is_ppu_ctrl a ≡ false → is_apu_status a ≡ false →
     Sent p a v (record p { held = 0 })
-passes p a v dark hush =
-    (refl, hush, λ s z x lines fits ram moved off.
-        still p s z a x dark lines moved off (ap length ram ∙ lines.5))
+passes p a v dark far =
+    (refl, λ s z x lines fits ram moved tune.
+        still p s z a x p.loud dark lines moved (unheard s z a x p.loud far tune lines.4)
+            (ap length ram ∙ lines.5))
+
+-- A store in $4015 where the channel was on already: it stays on, whatever the byte is.
+pub stays-loud : (p : Spot) (v : Byte) → p.loud ≡ true → Sent p 16405 v (record p { held = 0 })
+stays-loud p v loud =
+    (refl, λ s z x lines fits ram moved tune.
+        let up : z.dmc_active ≡ true =
+            tune ∙ ap (λ b. b || tuned (Write 16405 x)) (lines.4 ∙ loud) in
+        still p s z 16405 x p.loud refl lines moved (up ∙ sym loud) (ap length ram ∙ lines.5))
+
+-- And where it was off, bit 4 of the byte says whether it is on now.
+pub turns : (p : Spot) (v : Byte) (one : Bool) → p.loud ≡ false → abs_bit_known v 4 ≡ cond one 1 0 →
+    Sent p 16405 v (record p { held = 0; loud = one })
+turns p v one off known =
+    (refl, λ s z x lines fits ram moved tune.
+        let bit : test_bit x 4 ≡ one =
+            bit-is (abs_bit_known v 4) (test_bit x 4) one (abs_bit_known_sound v 4 x omega fits) known in
+        let small : x % 256 ≡ x = omega only fits.0 in
+        let new : tuned (Write 16405 x) ≡ one =
+            ap (λ n. not (eqb (bit_and n 16) 0)) small ∙ sym (test_bit_4_eq_and16 x) ∙ bit in
+        let now : z.dmc_active ≡ one =
+            tune ∙ ap (λ b. b || tuned (Write 16405 x)) (lines.4 ∙ off) ∙ new in
+        still p s z 16405 x one refl lines moved now (ap length ram ∙ lines.5))
 
 -- ============================================================================
 -- Memory
@@ -141,15 +159,13 @@ placed-low r a x low =
     let out : in_cart_ram a ≡ false = grind only low in
     rw (rom, out) (ap (λ b. record r { known = b }) (keeps r.known))
 
-pub quiet-byte : (a : ℕ) (v : Byte) → is_apu_status a ≡ false → Hushed a v
-quiet-byte a v far x _ = rw far refl
-
 pub lands-console : (p : Spot) (a : ℕ) (v : Byte) → a < 8192 →
     Dropped p a v (record (filled p (cell a) v) { held = 0 })
 lands-console p a v low =
     let dark : is_ppu_ctrl a ≡ false = grind only low in
     let far : is_apu_status a ≡ false = grind only low in
-    (refl, quiet-byte a v far, λ s z r x (cells, wired, lines) fits ram moved off.
+    (refl, λ s z r x (cells, wired, lines) fits ram moved tune.
+        let loud = unheard s z a x p.loud far tune lines.4 in
         let i = a % 2048 in
         let short : i < 2048 = omega in
         let place : i ≡ cell a = grind only low in
@@ -165,7 +181,7 @@ lands-console p a v low =
         subst (λ c. Filled (filled p (cell a) v) z.ram c.ram × Wired p.chip c
                 × Lines (record (filled p (cell a) v) { held = 0 }) z) (sym same)
             (subst (λ n. Filled (filled p n v) z.ram r.ram) place all, wired,
-             still p s z a x dark lines moved off size))
+             still p s z a x p.loud dark lines moved loud size))
 
 pub lands-cartridge : (p : Spot) (a : ℕ) (v : Byte) → 24576 ≤ a → a < 32768 →
     mmc1_ram_answers p.chip ≡ true → Dropped p a v (record (filled p (cell a) v) { held = 0 })
@@ -174,7 +190,8 @@ lands-cartridge p a v low high answers =
     let far : is_apu_status a ≡ false = grind only low in
     let rom : leb 32768 a ≡ false = grind only high in
     let here : in_cart_ram a ≡ true = grind only (low, high) in
-    (refl, quiet-byte a v far, λ s z r x (cells, wired, lines) fits ram moved off.
+    (refl, λ s z r x (cells, wired, lines) fits ram moved tune.
+        let loud = unheard s z a x p.loud far tune lines.4 in
         let i = a - 24576 in
         let short : i < 8192 = omega only (low, high) in
         let place : i + 2048 ≡ cell a = grind only (low, high) in
@@ -196,7 +213,7 @@ lands-cartridge p a v low high answers =
             (subst (λ y. Filled (filled p (i + 2048) v) z.ram y) (sym extra) all),
          (ap (λ y. y.chip) chip ∙ wired.0, ap (λ y. y.first) chip ∙ wired.1, known,
           ap length extra ∙ length-set r.ram i x ∙ wired.3),
-         still p s z a x dark lines moved off size))
+         still p s z a x p.loud dark lines moved loud size))
 
 -- A store from 8000h on moves the chip.
 pub lands-chip : (p : Spot) (a : ℕ) (v : Byte) (c : Mmc1) → 32768 ≤ a → v.mask ≡ 255 →
@@ -207,7 +224,8 @@ lands-chip p a v c high whole wrote =
     let far : is_apu_status a ≡ false = grind only high in
     let rom : leb 32768 a ≡ true = grind only high in
     let past : in_cart_ram a ≡ false = grind only high in
-    (refl, quiet-byte a v far, λ s z r x (cells, wired, lines) fits ram moved off.
+    (refl, λ s z r x (cells, wired, lines) fits ram moved tune.
+        let loud = unheard s z a x p.loud far tune lines.4 in
         let byte : x ≡ v.val = byte_in_abs_exact_eq v x whole fits in
         let out : is_ram_addr a ≡ false = grind only high in
         let now : z.ram ≡ s.ram =
@@ -223,4 +241,4 @@ lands-chip p a v c high whole wrote =
             ap (λ y. r.known && (not y || mmc1_ram_answers r.regs.chip)) past ∙ keeps r.known ∙ wired.2 in
         (subst (λ y. Filled p z.ram y) (sym extra) (subst (λ y. Filled p y r.ram) (sym now) cells),
          (chip, wired.1, known, ap length extra ∙ wired.3),
-         still p s z a x dark lines moved off size))
+         still p s z a x p.loud dark lines moved loud size))

@@ -2,7 +2,7 @@
 -- in, and whatever it finds in the registers of the PPU, the state behind the instruction is in
 -- the place behind it, and the cycles and the accesses that count are as `Act` tells.
 -- https://www.nesdev.org/6502_cpu.txt
-from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
 from Rattle.cpu.specs.Cycles use BusOp, Read, Write
 from Rattle.cpu.specs.Instructions use
     Instr, Mem, Op, Regs, decode_official, is_rmw, is_store, mode_tag, op_tag
@@ -12,17 +12,19 @@ from Rattle.lift.specs.Cert use byte_in_abs
 from Rattle.lift.specs.Code use safe_code
 from Rattle.lift.specs.Interp use no_zpy_rmw
 from Rattle.lift.specs.Machine use
-    LState, Pads, apply_ram_writes, cpu_trace_instr, finish_instr_state, is_oam_dma, is_ppu_ctrl,
-    is_ppu_status
+    LState, Pads, apply_ram_writes, cpu_trace_instr, finish_instr_state, is_apu_status, is_oam_dma,
+    is_ppu_ctrl, is_ppu_status
 from Rattle.lift.specs.Safety use is_brk_mode, is_rmw_4016
 from Rattle.lift.specs.Spot use Filled, In, Lines, Sees, Wired
-from Rattle.lift.specs.Trail use Moved, hushed, in_memory, placed, reach
+from Rattle.lift.specs.Trail use Moved, in_memory, placed, reach, tuned
 from Rattle.lift.types use abs-AbsByte as Byte, act-Act as Act, spot-Spot as Spot
 from RattleGenerated.Prelude use Bool, List, [], cond, false, length, true, ◌∷◌, ◌≡◌, ◌≢◌, ◌||◌
 from std.Option use some
 
 abbrev pub quiet : ℕ → Act
-quiet n = record { least = n; most = n; feeds = false; looks = false; sets = false }
+quiet n = record {
+    least = n; most = n; feeds = false; looks = false; sets = false; tunes = false
+}
 
 -- ============================================================================
 -- The accesses that count
@@ -43,10 +45,21 @@ fed [] = false
 fed (Read _ ∷ xs) = fed xs
 fed (Write a _ ∷ xs) = is_oam_dma a || fed xs
 
+-- What the accesses cost at most while the sample channel may hold the CPU: one cycle each, and
+-- 1,558 more for a sprite DMA, 16 more for a store to $4015 (proofs/BankSample.antt).
+abbrev pub toll : BusOp → ℕ
+toll (Read _) = 1
+toll (Write a _) = 1 + cond (is_oam_dma a) 1558 0 + cond (is_apu_status a) 16 0
+
+abbrev pub tolls : List BusOp → ℕ
+tolls [] = 0
+tolls (x ∷ xs) = toll x + tolls xs
+
 abbrev pub Took : List BusOp → Act → Type 0
 Took xs w =
     (w.least ≤ length xs) × (length xs ≤ w.most)
     × (fed xs ≡ w.feeds) × (looked xs ≡ w.looks) × (steered xs ≡ w.sets)
+    × (tolls xs ≤ w.most + cond w.feeds 1558 0 + cond w.tunes 16 0)
 
 -- ============================================================================
 -- An instruction
@@ -58,17 +71,18 @@ Glance view r m k =
     is_store k.op ≡ false → is_ppu_status (reach r m k.mode) ≡ true →
     byte_in_abs view (m (reach r m k.mode))
 
-abbrev pub Follows : List ℕ → Spot → Act → LState → Mmc1Ram → Pads → Mem → Instr → ℕ → ℕ → Type 0
-Follows img q w s r pads m k d0 d1 =
-    let xs = cpu_trace_instr s.regs m k in
-    In q (finish_instr_state s pads m k d0 d1) (mmc1_ram.rest (port mmc1_ram img r xs)) × Took xs w
+abbrev pub Follows : List ℕ → Spot → LState → Mmc1Ram → Pads → Mem → Instr → ℕ → ℕ → Type 0
+Follows img q s r pads m k d0 d1 =
+    In q (finish_instr_state s pads m k d0 d1)
+        (mmc1_ram.rest (port mmc1_ram img r (cpu_trace_instr s.regs m k)))
 
--- It is one of the safe ones, whatever the status register says. What comes behind it is told
--- for the looks that `view` allows.
+-- It is one of the safe ones, and costs the same, whatever the status register says. The place
+-- behind it is told for the looks that `view` allows.
 abbrev pub Goes : List ℕ → Byte → Spot → Act → LState → Mmc1Ram → Pads → Mem → Instr → ℕ → ℕ → Type 0
 Goes img view q w s r pads m k d0 d1 =
     (is_brk_mode k.mode ≡ false) × (is_rmw_4016 s.regs m k ≡ false)
-    × (Glance view s.regs m k → Follows img q w s r pads m k d0 d1)
+    × Took (cpu_trace_instr s.regs m k) w
+    × (Glance view s.regs m k → Follows img q s r pads m k d0 d1)
 
 -- For every instruction of one kind.
 abbrev pub Done : List ℕ → Spot → Byte → (Instr → Type 0) → ℕ → Spot → Act → Type 0
@@ -94,7 +108,8 @@ abbrev pub Acted : List ℕ → Spot → Byte → Spot → Act → Type 0
 Acted img p view q w =
     (s : LState) (r : Mmc1Ram) (m : Mem) → In p s r → Sees p img m →
     (k : Instr) × (decode_official (m s.regs.pc) ≡ some k) × (safe_code s.regs m k ≡ true)
-    × ((pads : Pads) (d0 d1 : ℕ) → Glance view s.regs m k → Follows img q w s r pads m k d0 d1)
+    × Took (cpu_trace_instr s.regs m k) w
+    × ((pads : Pads) (d0 d1 : ℕ) → Glance view s.regs m k → Follows img q s r pads m k d0 d1)
 
 -- ============================================================================
 -- A store
@@ -104,25 +119,27 @@ Acted img p view q w =
 abbrev pub Rest : Spot → LState → Mmc1Ram → Type 0
 Rest p s r = Filled p s.ram r.ram × Wired p.chip r × Lines p s
 
--- Only what is said of the NMI may have changed.
+-- Only what is said of the NMI and of the sample channel may have changed.
 abbrev pub Rewired : Spot → Spot → Type 0
-Rewired p q = q ≡ record p { on = q.on; due = q.due; held = q.held }
+Rewired p q = q ≡ record p { on = q.on; due = q.due; held = q.held; loud = q.loud }
 
-abbrev pub Hushed : ℕ → Byte → Type 0
-Hushed a v = (x : ℕ) → byte_in_abs v x → hushed (Write a x) ≡ true
+-- The sample channel behind a store. Nothing turns it off for good.
+-- https://www.nesdev.org/wiki/APU_DMC
+abbrev pub Tuned : LState → LState → BusOp → Type 0
+Tuned s z x = z.dmc_active ≡ (s.dmc_active || tuned x)
 
 abbrev pub Sent : Spot → ℕ → Byte → Spot → Type 0
 Sent p a v q =
-    Rewired p q × Hushed a v
+    Rewired p q
     × ((s z : LState) (x : ℕ) → Lines p s → byte_in_abs v x → z.ram ≡ s.ram →
-        Moved s z (Write a x) → z.dmc_active ≡ false → Lines q z)
+        Moved s z (Write a x) → Tuned s z (Write a x) → Lines q z)
 
 abbrev pub Controlled : Spot → Byte → Spot → Type 0
 Controlled p v q = (a : ℕ) → is_ppu_ctrl a ≡ true → Sent p a v q
 
 abbrev pub Dropped : Spot → ℕ → Byte → Spot → Type 0
 Dropped p a v q =
-    (q.regs ≡ p.regs) × Hushed a v
+    (q.regs ≡ p.regs)
     × ((s z : LState) (r : Mmc1Ram) (x : ℕ) → Rest p s r → byte_in_abs v x →
         z.ram ≡ apply_ram_writes s.ram (Write a x ∷ []) → Moved s z (Write a x) →
-        z.dmc_active ≡ false → Rest q z (placed r a x))
+        Tuned s z (Write a x) → Rest q z (placed r a x))

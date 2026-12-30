@@ -1,12 +1,15 @@
 """Tests for `liftcheck places`: tables of places for a cartridge with an MMC1.
 
-Three small programs, each with a table written by hand. The first never does anything, so its byte
-never changes. The second waits twice for the vertical blank, so one frame at least ends before
-its byte changes. The third counts NMIs. Each table is accepted for what is true, and refused as
-soon as anything in it, or in the claim, is wrong.
+Small programs, each with a table written by hand. The first never does anything, so its byte never
+changes. The second waits twice for the vertical blank, so one frame at least ends before its byte
+changes. The third counts NMIs. The fourth switches the sample channel on, which may then hold the
+CPU at any time, and the last one starts a sprite DMA at the end of a frame. Each table is
+accepted for what is true, and refused as soon as anything in it, or in the claim, is wrong.
 
 https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
 https://www.nesdev.org/wiki/NMI
+https://www.nesdev.org/wiki/APU_DMC
+https://www.nesdev.org/wiki/DMA
 """
 import copy
 import os
@@ -40,7 +43,7 @@ class Node:
         self.s, self.p = (0xFD, 255), (0x24, 255)
         self.pc, self.chip = pc, (0, 0, 12, 0, 0, 0)
         self.on, self.up, self.due, self.held = 0, 2, 0, 0
-        self.bounded, self.late, self.loan, self.soon, self.seen = 1, 0, 0, 0, 0
+        self.bounded, self.late, self.loan, self.soon, self.seen, self.loud = 1, 0, 0, 0, 0, 0
         self.ticks, self.lo, self.hi = 0, 2386, 2396
         self.known = {}
         for name, value in words.items():
@@ -51,20 +54,22 @@ class Node:
         """With the number of its template, and of the first of its cells."""
         return (bytes([*self.a, *self.x, *self.y, *self.s, *self.p]) + struct.pack("<H", self.pc)
                 + bytes(self.chip) + bytes([self.on, self.up, self.due, self.held, self.bounded, self.late,
-                                            self.loan, self.soon, self.seen, 0])
+                                            self.loan, self.soon, self.seen, self.loud])
                 + struct.pack("<IIIIII", self.ticks, self.lo, self.hi, base, at, at + len(self.known)))
 
 
 def run(n):
-    return (RUN, 0, 0, n, 0)
+    return (RUN, 0, 0, n, 0, 0)
 
 
-def step(nmi=NONE, tick=NONE):
-    return (STEP, 0, 0, nmi, tick)
+def step(nmi=NONE, tick=NONE, held=NONE):
+    """The entries behind the entry to an NMI, behind a tick in the instruction, and behind one
+    that comes while the CPU is held in front of it."""
+    return (STEP, 0, 0, nmi, tick, held)
 
 
 def flag(bit, one, to):
-    return (FLAG, bit, one, 0, to)
+    return (FLAG, bit, one, 0, to, 0)
 
 
 class Table:
@@ -91,7 +96,7 @@ class Table:
         for _, ls, to in self.entries:
             out += struct.pack("<III", at, at + len(ls), to)
             at += len(ls)
-        return out + b"".join(struct.pack("<BBBBIII", kind, bit, one, 0, a, b, 0) for kind, bit, one, a, b in lines)
+        return out + b"".join(struct.pack("<BBBBIII", kind, bit, one, 0, *exits) for kind, bit, one, *exits in lines)
 
 
 class PlacesCase(unittest.TestCase):
@@ -127,7 +132,7 @@ class Still(PlacesCase):
     def table(self, ticks=1000000):
         loop = Node(0xC001, late=1, soon=2, lo=0, bounded=0)
         return Table(0x12, 0x13, ticks,
-                     (Node(0xC000), [(LATE, 0, 0, 0, 0), run(1)], 1),
+                     (Node(0xC000), [(LATE, 0, 0, 0, 0, 0), run(1)], 1),
                      (loop, [run(1)], 1))
 
     def test_the_byte_never_changes(self):
@@ -164,7 +169,7 @@ class Still(PlacesCase):
     def test_a_wrong_place(self):
         for words in ({"pc": 0xC002}, {"a": (1, 255)}, {"on": 1}, {"due": 1}, {"known": {5: (7, 255)}},
                       {"known": {2048: (1, 255)}}, {"known": {10240: (0, 255)}}, {"chip": (0, 0, 8, 0, 0, 0)},
-                      {"seen": 1}, {"soon": 1},
+                      {"seen": 1}, {"soon": 1}, {"loud": 1},
                       {"lo": 5000}, {"ticks": 1}, {"bounded": 1}):
             with self.subTest(words):
                 def change(t):
@@ -174,7 +179,7 @@ class Still(PlacesCase):
 
     def test_a_wrong_start(self):
         for words in ({"pc": 0xC001}, {"known": {0x7FF: (1, 255)}}, {"lo": 2387}, {"hi": 2395}, {"ticks": 1},
-                      {"p": (0x20, 255)}):
+                      {"p": (0x20, 255)}, {"loud": 1}):
             with self.subTest(words):
                 def change(t):
                     for name, value in words.items():
@@ -327,6 +332,112 @@ class Counts(PlacesCase):
         def change(t):
             t.entries[2][0].known[0x1FC] = (0x07, 255)
         self.refuse(self.table(), change)
+
+
+class Plays(PlacesCase):
+    """The sample channel goes on, then a jump to itself for ever.
+
+    From the store on a fetch of the channel can hold the CPU at any time, so a frame may also end
+    between two instructions."""
+
+    CODE = bytes([0x78, 0xA9, 0x1F, 0x8D, 0x15, 0x40, 0x4C, 0x06, 0xC0])
+    CAP = 29866
+
+    def loop(self, **words):
+        return Node(0xC006, **{"a": (0x1F, 255), "loud": 1, "loan": 1, "soon": 2, "lo": 0, "hi": self.CAP, **words})
+
+    def uncounted(self):
+        return Table(0x12, 0x13, 1000000,
+                     (Node(0xC000), [(LATE, 0, 0, 0, 0, 0), run(3)], 1),
+                     (self.loop(late=1, bounded=0), [run(1)], 1))
+
+    def table(self, ticks=2):
+        return Table(0x12, 0x13, ticks,
+                     (Node(0xC000), [run(3)], 1),
+                     (self.loop(), [step(NONE, 2, 2)], 1),
+                     (self.loop(ticks=1), [step()], 2))
+
+    def test_the_byte_never_changes(self):
+        self.accept(self.uncounted())
+        self.accept(self.table())
+
+    def test_the_third_frame_needs_an_entry(self):
+        self.refuse(self.table(ticks=3))
+
+    def test_a_tick_left_out(self):
+        for exits in ((NONE, 2, NONE), (NONE, NONE, 2)):
+            with self.subTest(exits):
+                def change(t):
+                    t.entries[1] = (t.entries[1][0], [step(*exits)], 1)
+                self.refuse(self.table(), change)
+
+    def test_a_wrong_mark(self):
+        for k in (1, 2):
+            for words in ({"loud": 0}, {"loan": 0}, {"hi": self.CAP - 1}, {"lo": 5000}):
+                with self.subTest((k, words)):
+                    def change(t):
+                        for name, value in words.items():
+                            setattr(t.entries[k][0], name, value)
+                    self.refuse(self.table(), change)
+
+    def test_a_mark_that_is_no_bit(self):
+        data = self.table()
+        data.entries[1][0].loud = 2
+        self.assertEqual(self.answer(data.pack()).returncode, 1)
+
+
+class Masks(PlacesCase):
+    """A store to the same register, but bit 4 of it decides. The flag of the vertical blank and the
+    bits below it are not known, and the mask lets some of them through."""
+
+    def program(self, mask):
+        return bytes([0x78, 0xAD, 0x02, 0x20, 0x29, mask, 0x8D, 0x15, 0x40, 0x4C, 0x09, 0xC0])
+
+    def table(self, mask, **words):
+        loop = Node(0xC009, **{"a": (0, 255 - mask), "p": (0x24, 0xFD), "late": 1, "soon": 2, "lo": 0,
+                               "bounded": 0, **words})
+        return Table(0x12, 0x13, 1000000,
+                     (Node(0xC000), [(LATE, 0, 0, 0, 0, 0), run(4)], 1),
+                     (loop, [run(1)], 1))
+
+    def code_of(self, mask, **words):
+        image = ines(program(self.program(mask)), mapper=1)
+        return self.answer(self.table(mask, **words).pack(), image).returncode
+
+    def test_a_bit_that_is_known(self):
+        self.assertEqual(self.code_of(0x0F), 0)
+        self.assertEqual(self.code_of(0x0F, loud=1, loan=1), 1)
+
+    def test_a_bit_that_is_not(self):
+        self.assertEqual(self.code_of(0x1F), 1)
+        self.assertEqual(self.code_of(0x1F, loud=1, loan=1), 1)
+
+
+class Copies(PlacesCase):
+    """A sprite DMA, then a jump to itself for ever. The frame may end while the DMA holds the CPU."""
+
+    CODE = bytes([0x78, 0x8D, 0x14, 0x40, 0x4C, 0x04, 0xC0])
+
+    def loop(self, loan, **words):
+        return Node(0xC004, loan=loan, soon=2, lo=0, hi=30295 if loan else FULL, **words)
+
+    def table(self, ticks=2):
+        return Table(0x12, 0x13, ticks,
+                     (Node(0xC000), [run(2)], 1),
+                     (self.loop(1), [step(NONE, 3, 2)], 4),
+                     (self.loop(1, ticks=1), [step()], 3),
+                     (self.loop(0, ticks=1), [step()], 3),
+                     (self.loop(0), [step(NONE, 3)], 4))
+
+    def test_the_byte_never_changes(self):
+        self.accept(self.table())
+
+    def test_a_tick_left_out(self):
+        for k, exits in ((1, (NONE, 3, NONE)), (1, (NONE, NONE, 2)), (4, ())):
+            with self.subTest((k, exits)):
+                def change(t):
+                    t.entries[k] = (t.entries[k][0], [step(*exits)], 4)
+                self.refuse(self.table(), change)
 
 
 if __name__ == "__main__":

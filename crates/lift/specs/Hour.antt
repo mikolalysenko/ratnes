@@ -2,27 +2,35 @@
 -- and the cycles since the last tick from both sides. `Beat` holds what the gauges of the proofs
 -- tell of a run between two windows, as one flat record, and `onward` moves it on. A
 -- specification can not name the gauges; proofs/Beat.antt shows that both say the same.
+--
+-- There are two ways to count. As long as the sample channel is silent the program accounts for
+-- every cycle, and `calm` counts them. Once the channel was switched on, it may hold the CPU at any
+-- time. From then on `brisk` counts: the lower side takes the accesses of the program alone, and
+-- the upper side what they can cost with the most that the channel takes (proofs/BankSample.antt).
 -- https://www.nesdev.org/wiki/PPU_frame_timing
 -- https://www.nesdev.org/wiki/DMA
 -- https://www.nesdev.org/wiki/NMI
+-- https://www.nesdev.org/wiki/APU_DMC
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.cpu.specs.Cycles use BusOp
 from Rattle.cpu.specs.Instructions use Instr
-from Rattle.lift.specs.Act use Took, fed, looked, steered
+from Rattle.lift.specs.Act use Took, fed, looked, steered, tolls
 from Rattle.lift.specs.R1 use Idle, Kind, Normal, TakeNmi
 from Rattle.lift.types use act-Act as Act, hour-Hour as Hour
 from RattleGenerated.Prelude use
-    Bool, List, cond, false, leb, length, true, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
+    Bool, List, [], cond, false, leb, length, true, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
 
 -- The cycles since the last tick, with those that a sprite DMA still takes, lie from `lo` to
 -- `hi`. `loan` is false if there are none of that kind. `seen`: the status register was read
--- since the tick. An NMI can come within so many instructions as `soon` says.
+-- since the tick. An NMI can come within so many instructions as `soon` says. `loud`: the sample
+-- channel was switched on.
 pub record Beat : Type 0 where
     pub lo : ℕ
     pub hi : ℕ
     pub loan : Bool
     pub seen : Bool
     pub soon : ℕ
+    pub loud : Bool
 
 -- ============================================================================
 -- From one window to the next
@@ -59,87 +67,199 @@ waning zero _ = 0
 waning (suc n) (Normal _) = n
 waning (suc n) _ = suc n
 
-abbrev pub onward : Beat → Bool → Kind → List BusOp → Beat
-onward b tick q xs = record {
+-- What a window leaves of the two marks that both ways of counting have.
+abbrev pub glimpsed : Beat → Bool → List BusOp → Bool
+glimpsed b tick xs = cond tick false (b.seen || looked xs)
+
+abbrev pub expected : Beat → Bool → Kind → List BusOp → ℕ
+expected b tick q xs = cond (entering q) 0 (cond (tick || steered xs) 2 (waning b.soon q))
+
+-- While the channel is silent.
+abbrev pub calm : Beat → Bool → Kind → List BusOp → Beat
+calm b tick q xs = record {
     lo = cond tick (b.lo + cheapest xs - 29781) (b.lo + cheapest xs);
     hi = cond tick (lesser (b.hi + dearest xs - 29780) (longest (lent b q xs)))
         (lesser (b.hi + dearest xs) (cond (entering q) 3840 (longest (lent b q xs))));
     loan = lent b q xs;
-    seen = cond tick false (b.seen || looked xs);
-    soon = cond (entering q) 0 (cond (tick || steered xs) 2 (waning b.soon q))
+    seen = glimpsed b tick xs;
+    soon = expected b tick q xs;
+    loud = false
 }
 
+-- After it was switched on.
+abbrev pub brisk : Beat → Bool → Kind → List BusOp → Beat
+brisk b tick q xs = record {
+    lo = cond tick (b.lo + length xs - 29781) (b.lo + length xs);
+    hi = cond tick (lesser (b.hi + tolls xs - 28287) 29866) (lesser (b.hi + tolls xs) 29866);
+    loan = true;
+    seen = glimpsed b tick xs;
+    soon = expected b tick q xs;
+    loud = true
+}
+
+-- What the calm count is worth to the other one, right behind the store that switches the channel
+-- on.
+abbrev pub waken : Beat → Beat
+waken b = record {
+    lo = b.lo - cond b.loan 513 0;
+    hi = lesser (b.hi + cond b.loan 1090 36) 29866;
+    loan = true;
+    seen = b.seen;
+    soon = b.soon;
+    loud = true
+}
+
+-- `on`: the channel is switched on behind the window.
+abbrev pub onward : Beat → Bool → Kind → List BusOp → Bool → Beat
+onward b tick q xs on =
+    cond b.loud (brisk b tick q xs) (cond on (waken (calm b tick q xs)) (calm b tick q xs))
+
 -- What the clock allows of a window, and when an NMI can come.
-abbrev pub Allowed : Beat → Bool → Kind → List BusOp → Type 0
-Allowed b tick q xs =
+abbrev pub Calm : Beat → Bool → Kind → List BusOp → Type 0
+Calm b tick q xs =
     (tick ≡ true → 29780 < b.hi + dearest xs)
-    × ((onward b tick q xs).lo ≤ 29780 + cond (lent b q xs) 513 0)
+    × ((calm b tick q xs).lo ≤ 29780 + cond (lent b q xs) 513 0)
     × (entering q ≡ true → (tick ≡ false) × (b.lo + cheapest xs ≤ 3839) × (0 < b.soon))
     × (q ≡ Idle → b.loan ≡ true)
 
+abbrev pub Brisk : Beat → Bool → Kind → List BusOp → Type 0
+Brisk b tick q xs =
+    (tick ≡ true → 28287 < b.hi + tolls xs)
+    × ((brisk b tick q xs).lo ≤ 29780)
+    × (entering q ≡ true → (tick ≡ false) × (0 < b.soon))
+
+abbrev pub Allowed : Beat → Bool → Kind → List BusOp → Type 0
+Allowed b tick q xs =
+    (b.loud ≡ false → Calm b tick q xs) × (b.loud ≡ true → Brisk b tick q xs)
+
 -- What is so in every run.
-abbrev pub Sound : Beat → Type 0
-Sound b =
+abbrev pub Still : Beat → Type 0
+Still b =
     (b.lo ≤ 29780 + cond b.loan 513 0) × (b.hi ≤ longest b.loan) × (0 < b.hi) × (b.soon ≤ 2)
+
+abbrev pub Lively : Beat → Type 0
+Lively b =
+    (b.lo ≤ 29780) × (b.hi ≤ 29866) × (0 < b.hi) × (b.soon ≤ 2) × (b.loan ≡ true)
+
+abbrev pub Sound : Beat → Type 0
+Sound b = (b.loud ≡ false → Still b) × (b.loud ≡ true → Lively b)
 
 -- ============================================================================
 -- What a place says of the time
 -- ============================================================================
 
+-- A tick comes only when the upper side is past this, and takes as much away from it.
+abbrev pub period : Bool → ℕ
+period loud = cond loud 28287 29780
+
 -- After `t` ticks the clock stands at `b`. In a late place `k` of the ticks are not counted yet.
 -- Then the cycles go on from the last one that is.
-abbrev pub Counted : Hour → ℕ → ℕ → Beat → Type 0
-Counted h k t b =
+abbrev pub Counted : ℕ → Hour → ℕ → ℕ → Beat → Type 0
+Counted frame h k t b =
     (h.late ≡ false → k ≡ 0) × (h.ticks + k ≤ t) × (h.lo ≤ b.lo + 29781 * k)
-    × (h.bounded ≡ true → b.hi + 29780 * k ≤ h.hi)
+    × (h.bounded ≡ true → b.hi + frame * k ≤ h.hi)
 
 abbrev pub Marked : Hour → Beat → Type 0
 Marked h b = (b.loan ≡ true → h.loan ≡ true) × (b.soon ≤ h.soon) × (h.seen ≡ true → b.seen ≡ true)
 
+abbrev pub Since : ℕ → Hour → ℕ → Beat → Type 0
+Since frame h t b = ((k : ℕ) × Counted frame h k t b) × Marked h b
+
 abbrev pub Timed : Hour → ℕ → Beat → Type 0
-Timed h t b = ((k : ℕ) × Counted h k t b) × Marked h b
+Timed h t b = Since (period b.loud) h t b
 
 abbrev pub top : Hour → ℕ
 top h = cond h.bounded h.hi 30295
+
+-- The most that the upper side can be.
+abbrev pub widest : Bool → Bool → ℕ
+widest loan loud = cond loud 29866 (longest loan)
+
+-- What an instruction can cost, with all that it starts.
+abbrev pub price : Bool → Act → ℕ
+price loud w = w.most + cond loud (cond w.feeds 1558 0 + cond w.tunes 16 0) (cond w.feeds 514 0)
 
 -- ============================================================================
 -- What src/hour.rt has to show
 -- ============================================================================
 
-abbrev pub Passed : Hour → Act → Hour → Type 0
-Passed h w g =
-    (t : ℕ) (b : Beat) (i : Instr) (xs : List BusOp) → h.late ≡ false →
-    Took xs w → Sound b → Timed h t b → Allowed b false (Normal i) xs →
-    Timed g t (onward b false (Normal i) xs)
+-- If `h` tells of the clock before a window, then `g` tells of it behind the window. `t` ticks have
+-- passed before, and `u` with those in the window. There is one such rule for each way to count,
+-- and one for both: `was` says whether the channel was on before, and `is` whether it is on now.
+abbrev pub Way : Type 1
+Way = Hour → Hour → ℕ → ℕ → Beat → Bool → Kind → List BusOp → Type 0
 
-abbrev pub Drifted : Hour → Act → Hour → Type 0
-Drifted h w g =
-    (t : ℕ) (b : Beat) (i : Instr) (xs : List BusOp) (tick : Bool) →
-    Took xs w → Sound b → Timed h t b → Allowed b tick (Normal i) xs →
-    Timed g (t + cond tick 1 0) (onward b tick (Normal i) xs)
+abbrev pub Calmly : Way
+Calmly h g t u b tick q xs =
+    Still b → Since 29780 h t b → Calm b tick q xs → Since 29780 g u (calm b tick q xs)
 
-abbrev pub Landed : Hour → Act → Hour → Type 0
-Landed h w g =
-    (t : ℕ) (b : Beat) (i : Instr) (xs : List BusOp) → h.late ≡ false →
-    Took xs w → Sound b → Timed h t b → Allowed b true (Normal i) xs →
-    Timed g (t + 1) (onward b true (Normal i) xs)
+abbrev pub Briskly : Way
+Briskly h g t u b tick q xs =
+    Lively b → Since 28287 h t b → Brisk b tick q xs → Since 28287 g u (brisk b tick q xs)
+
+abbrev pub Rightly : Bool → Bool → Way
+Rightly was is h g t u b tick q xs =
+    (on : Bool) → b.loud ≡ was → on ≡ is → Sound b → Timed h t b → Allowed b tick q xs →
+    Timed g u (onward b tick q xs on)
+
+-- An instruction without a tick in its window, where every tick is counted.
+abbrev pub Passed : Way → Hour → Act → Hour → Type 0
+Passed way h w g =
+    (t : ℕ) (b : Beat) (i : Instr) (xs : List BusOp) → h.late ≡ false → Took xs w →
+    way h g t t b false (Normal i) xs
+
+-- One in a late place.
+abbrev pub Drifted : Way → Hour → Act → Hour → Type 0
+Drifted way h w g =
+    (t : ℕ) (b : Beat) (i : Instr) (xs : List BusOp) (tick : Bool) → Took xs w →
+    way h g t (t + cond tick 1 0) b tick (Normal i) xs
+
+-- One with a tick.
+abbrev pub Landed : Way → Hour → Act → Hour → Type 0
+Landed way h w g =
+    (t : ℕ) (b : Beat) (i : Instr) (xs : List BusOp) → h.late ≡ false → Took xs w →
+    way h g t (t + 1) b true (Normal i) xs
 
 -- The entry to an NMI has seven cycles.
 -- https://www.nesdev.org/wiki/CPU_interrupts
-abbrev pub Entered : Hour → Hour → Type 0
-Entered h g =
+abbrev pub Entered : Way → Hour → Hour → Type 0
+Entered way h g =
     (t : ℕ) (b : Beat) (xs : List BusOp) → h.late ≡ false →
-    length xs ≡ 7 → fed xs ≡ false → Sound b → Timed h t b → Allowed b false TakeNmi xs →
-    Timed g t (onward b false TakeNmi xs)
+    length xs ≡ 7 → fed xs ≡ false → tolls xs ≤ 7 → way h g t t b false TakeNmi xs
 
--- All that `h` says of the time, `g` says too.
+-- A tick while the CPU is held, between two instructions.
+-- https://www.nesdev.org/wiki/DMA
+abbrev pub Rested : Way → Hour → Hour → Type 0
+Rested way h g = (t : ℕ) (b : Beat) → h.late ≡ false → way h g t (t + 1) b true Idle []
+
+-- The channel is switched on.
+abbrev pub Roused : Hour → Hour → Type 0
+Roused h g = (t : ℕ) (b : Beat) → Still b → Since 29780 h t b → Since 28287 g t (waken b)
+
+-- `h` says no more of the time than `g` does.
+abbrev pub Wider : Hour → Hour → Type 0
+Wider h g =
+    (h.ticks ≤ g.ticks) × (h.lo ≤ g.lo) × (g.late ≡ true → h.late ≡ true)
+    × (h.bounded ≡ true → (g.bounded ≡ true) × (g.hi ≤ h.hi))
+    × (g.loan ≡ true → h.loan ≡ true) × (g.soon ≤ h.soon) × (h.seen ≡ true → g.seen ≡ true)
+
+-- So all that `h` says of the time, `g` says too.
 abbrev pub Looser : Hour → Hour → Type 0
 Looser h g = (t : ℕ) (b : Beat) → Sound b → Timed h t b → Timed g t b
 
+-- The same where the channel is on, or where it is silent.
+abbrev pub Same : Bool → Hour → Hour → Type 0
+Same loud h g = (t : ℕ) (b : Beat) → b.loud ≡ loud → Sound b → Timed h t b → Timed g t b
+
 -- Either every tick is counted, or one at least is not, and `far` counts that one.
-abbrev pub Parted : Hour → Hour → Hour → Type 0
-Parted h near far = (t : ℕ) (b : Beat) → Sound b → Timed h t b → Timed near t b ⊎ Timed far t b
+abbrev pub Parted : Bool → Hour → Hour → Hour → Type 0
+Parted loud h near far =
+    (t : ℕ) (b : Beat) → b.loud ≡ loud → Sound b → Timed h t b → Timed near t b ⊎ Timed far t b
 
 -- No tick can have been left out.
-abbrev pub Current : Hour → Type 0
-Current h = (h.late ≡ false) ⊎ ((h.bounded ≡ true) × (h.hi ≤ 29780))
+abbrev pub Current : Bool → Hour → Type 0
+Current loud h = (h.late ≡ false) ⊎ ((h.bounded ≡ true) × (h.hi ≤ period loud))
+
+-- No run has a time like this: the tick would have come before.
+abbrev pub Vacant : Bool → Hour → Type 0
+Vacant loud h = (h.late ≡ false) × (29780 + cond loud 0 (cond h.loan 513 0) < h.lo)

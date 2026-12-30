@@ -9,10 +9,10 @@
 #![dialect(Rust)]
 
 use crate::abs::{AbsByte, TB_ANY, TB_FALSE, TB_TRUE, tb_or};
-use crate::act::act;
+use crate::act::{Act, act};
 use crate::hour::{
-    Hour, SHORT, current, drift, enter, lag, land, may_enter, may_tick, part, pass, spans, top,
-    vacant,
+    Hour, current, drift, enter, lag, land, may_enter, may_rest, may_tick, near, part, pass, rest,
+    spans, vacant,
 };
 use crate::spot::{CELLS, Spot, covers, cut, cut_flag};
 use crate::table::{Table, load};
@@ -45,13 +45,23 @@ pub struct Half {
     pub to: u32,
 }
 
+/// The entries that a line may lead to besides the next line, or `NONE`.
+#[derive(Copy, Clone)]
+pub struct Exits {
+    /// Behind the entry to an NMI in front of the instruction.
+    pub nmi: u32,
+    /// Behind the instruction, with a tick in it.
+    pub tick: u32,
+    /// Behind a tick that comes while the CPU is held in front of the instruction.
+    pub held: u32,
+}
+
 #[derive(Copy, Clone)]
 pub enum Line {
     /// So many instructions, none of which can hold a tick or let an NMI in.
     Run(u32),
-    /// One instruction. The entry to an NMI in front of it leads to the first entry, a tick in it
-    /// to the second.
-    Step(u32, u32),
+    /// One instruction.
+    Step(Exits),
     /// Goes on with one half, by a bit of memory.
     Cut(Half),
     /// The same by a bit of the status register, in front of a branch.
@@ -74,9 +84,6 @@ pub struct Script {
 
 /// The number of no entry.
 const NONE: u32 = u32::MAX;
-/// No instruction takes more cycles than this, with the sprite DMA that it starts.
-/// https://www.nesdev.org/6502_cpu.txt
-const MOST: u32 = 522;
 
 // ---------------------------------------------------------------------------
 // What a place says
@@ -121,13 +128,30 @@ fn glance(h: &Hour) -> AbsByte
     if h.seen { AbsByte { val: 0, mask: 0x80 } } else { AbsByte::unknown() }
 }
 
+/// No NMI waits here, or one more instruction has to pass first.
+fn barred(p: &Spot) -> bool
+    ensures sem { result ≡ true → (p.now.due ≡ 0) ⊎ (p.now.held ≡ 1) }
+{
+    p.due == TB_FALSE || p.held == TB_TRUE
+}
+
+/// The time of the claim is over in `c`, or no run is there.
+fn past(q: &Claim, c: &Node) -> bool
+    ensures sem {
+        result ≡ true →
+        (q.now.ticks ≤ c.now.hour.ticks) ⊎ specs.hour.Vacant c.now.spot.loud c.now.hour
+    }
+{
+    c.hour.ticks >= q.ticks || vacant(&c.hour, c.spot.loud)
+}
+
 /// Nothing is left to show for `c`, or what it holds is in entry `to`.
 fn settled(q: &Claim, nodes: &Table, to: u32, c: &Node) -> bool
     ensures sem {
         (img : List ℕ) → result ≡ true → specs.walk.Inside img q.now nodes.now to c.now
     }
 {
-    if c.hour.ticks >= q.ticks || vacant(&c.hour) { return true; }
+    if past(q, c) { return true; }
     let Some(x) = load(nodes, to as usize) else { return false };
     spans(&x.hour, &c.hour) && covers(&x.spot, &c.spot)
 }
@@ -136,48 +160,77 @@ fn settled(q: &Claim, nodes: &Table, to: u32, c: &Node) -> bool
 // One window
 // ---------------------------------------------------------------------------
 
-/// If a tick can come in the next instruction, that is in entry `to`. The tick stands behind an
-/// instruction that reads the status register, and before any other.
+/// A tick in the next instruction is in entry `to`, or there is no room for one. The tick stands
+/// behind an instruction that reads the status register, and before any other.
 fn lands(c: &Node, img: &[u8], q: &Claim, nodes: &Table, to: u32) -> bool
     ensures sem { result ≡ true → specs.walk.Ticked img.now q.now nodes.now c.now }
 {
+    let loud = c.spot.loud;
+    if c.hour.late || !near(&c.hour, loud) { return false; }
     let mut p = c.spot;
     let Some(w) = act(&mut p, img, AbsByte::unknown()) else { return false };
-    if c.hour.late || !missed(&p, q) { return false; }
-    if !may_tick(&c.hour, &w) { return true; }
+    if !missed(&p, q) { return false; }
+    if !may_tick(&c.hour, &w, loud) { return true; }
     if w.looks {
+        let hour = land(&c.hour, &w, loud, p.loud);
         strike(&mut p);
-        return settled(q, nodes, to, &Node { spot: p, hour: land(&c.hour, &w) });
+        return settled(q, nodes, to, &Node { spot: p, hour });
     }
     let mut p = c.spot;
     strike(&mut p);
     let Some(w) = act(&mut p, img, AbsByte::unknown()) else { return false };
-    settled(q, nodes, to, &Node { spot: p, hour: land(&c.hour, &w) })
+    settled(q, nodes, to, &Node { spot: p, hour: land(&c.hour, &w, loud, p.loud) })
 }
 
 /// If the entry to an NMI can come next, what is behind it is in entry `to`.
 fn enters(c: &Node, img: &[u8], q: &Claim, nodes: &Table, to: u32) -> bool
     ensures sem { result ≡ true → specs.walk.Entering img.now q.now nodes.now c.now }
 {
+    let loud = c.spot.loud;
     if c.hour.late { return false; }
-    if !may_enter(&c.hour) || c.spot.due == TB_FALSE || c.spot.held == TB_TRUE { return true; }
+    if !may_enter(&c.hour, loud) { return true; }
+    if barred(&c.spot) { return true; }
     let mut p = c.spot;
-    interrupt(&mut p, img) && settled(q, nodes, to, &Node { spot: p, hour: enter(&c.hour) })
+    interrupt(&mut p, img) && settled(q, nodes, to, &Node { spot: p, hour: enter(&c.hour, loud) })
+}
+
+/// If a tick can come while the CPU is held in front of the next instruction, what is behind it is
+/// in entry `to`.
+/// https://www.nesdev.org/wiki/DMA
+fn rests(c: &Node, q: &Claim, nodes: &Table, to: u32) -> bool
+    ensures sem { (img : List ℕ) → result ≡ true → specs.walk.Paused img q.now nodes.now c.now }
+{
+    let loud = c.spot.loud;
+    if c.hour.late { return false; }
+    if !may_rest(&c.hour, loud) { return true; }
+    let mut p = c.spot;
+    strike(&mut p);
+    settled(q, nodes, to, &Node { spot: p, hour: rest(&c.hour, loud) })
+}
+
+/// A tick in the next instruction was followed, or there is no room for one.
+fn short(followed: bool, h: &Hour, w: &Act, loud: bool) -> bool
+    ensures sem {
+        result ≡ true →
+        (followed ≡ true)
+            ⊎ (specs.hour.top h.now + specs.hour.price loud w.now ≤ specs.hour.period loud)
+    }
+{
+    followed || !may_tick(h, w, loud)
 }
 
 /// One instruction in a place where every tick is counted.
-fn step(c: &mut Node, img: &[u8], q: &Claim, nodes: &Table, nmi: u32, tick: u32) -> bool
+fn step(c: &mut Node, img: &[u8], q: &Claim, nodes: &Table, to: &Exits) -> bool
     ensures sem { result ≡ true → specs.walk.Stepped img.now q.now nodes.now c.old c.new }
 {
+    let loud = c.spot.loud;
     if c.hour.late || !masked(&c.spot) || !missed(&c.spot, q) { return false; }
-    if c.hour.loan && top(&c.hour) > SHORT { return false; }
-    if !enters(c, img, q, nodes, nmi) { return false; }
-    let near = top(&c.hour) > SHORT - MOST;
-    if near && !lands(c, img, q, nodes, tick) { return false; }
+    if !rests(c, q, nodes, to.held) || !enters(c, img, q, nodes, to.nmi) { return false; }
+    let followed = lands(c, img, q, nodes, to.tick);
     let view = glance(&c.hour);
     let Some(w) = act(&mut c.spot, img, view) else { return false };
-    if !near && may_tick(&c.hour, &w) { return false; }
-    c.hour = pass(&c.hour, &w);
+    if !short(followed, &c.hour, &w, loud) { return false; }
+    c.hour = pass(&c.hour, &w, loud, c.spot.loud);
     missed(&c.spot, q)
 }
 
@@ -188,28 +241,30 @@ fn glide(c: &mut Node, img: &[u8], q: &Claim) -> bool
         specs.walk.Stepped img.now q.now nodes c.old c.new
     }
 {
+    let loud = c.spot.loud;
     if !c.hour.late || c.hour.soon < 2 || c.hour.seen { return false; }
     if !loose(&c.spot) || !masked(&c.spot) || !missed(&c.spot, q) { return false; }
     let Some(w) = act(&mut c.spot, img, AbsByte::unknown()) else { return false };
-    c.hour = drift(&c.hour, &w);
+    c.hour = drift(&c.hour, &w, loud, c.spot.loud);
     c.spot.up = TB_ANY;
     loose(&c.spot) && missed(&c.spot, q)
 }
 
-fn onward(c: &mut Node, img: &[u8], q: &Claim, nodes: &Table, nmi: u32, tick: u32) -> bool
+fn onward(c: &mut Node, img: &[u8], q: &Claim, nodes: &Table, to: &Exits) -> bool
     ensures sem { result ≡ true → specs.walk.Stepped img.now q.now nodes.now c.old c.new }
 {
-    if c.hour.late { glide(c, img, q) } else { step(c, img, q, nodes, nmi, tick) }
+    if c.hour.late { glide(c, img, q) } else { step(c, img, q, nodes, to) }
 }
 
 /// At least one instruction, and `count` of them.
 fn run(c: &mut Node, img: &[u8], q: &Claim, nodes: &Table, count: u32) -> bool
     ensures sem { result ≡ true → specs.walk.Stepped img.now q.now nodes.now c.old c.new }
 {
-    if !onward(c, img, q, nodes, NONE, NONE) { return false; }
+    let to = Exits { nmi: NONE, tick: NONE, held: NONE };
+    if !onward(c, img, q, nodes, &to) { return false; }
     let mut i: u32 = 1;
     while i < count {
-        if !onward(c, img, q, nodes, NONE, NONE) { return false; }
+        if !onward(c, img, q, nodes, &to) { return false; }
         i += 1;
     }
     true
@@ -257,15 +312,26 @@ fn relax(c: &mut Node)
     c.spot.up = TB_ANY;
 }
 
+/// The runs of `c` with a tick still to count are in entry `to` at the time `far`, or there are
+/// none.
+fn followed(c: &Node, q: &Claim, nodes: &Table, to: u32, far: &Hour) -> bool
+    ensures sem {
+        (img : List ℕ) → result ≡ true →
+        specs.hour.Current c.now.spot.loud c.now.hour
+            ⊎ specs.walk.Inside img q.now nodes.now to (specs.walk.timed c.now.spot far.now)
+    }
+{
+    if current(&c.hour, c.spot.loud) { return true; }
+    settled(q, nodes, to, &Node { spot: c.spot, hour: *far })
+}
+
 fn count(c: &mut Node, q: &Claim, nodes: &Table, to: u32) -> bool
     ensures sem {
         (img : List ℕ) → result ≡ true → specs.walk.Shared img q.now nodes.now to c.old c.new
     }
 {
-    let (near, far) = part(&c.hour);
-    if !current(&c.hour) && !settled(q, nodes, to, &Node { spot: c.spot, hour: far }) {
-        return false;
-    }
+    let (near, far) = part(&c.hour, c.spot.loud);
+    if !followed(c, q, nodes, to, &far) { return false; }
     c.hour = near;
     true
 }
@@ -276,9 +342,10 @@ fn book(c: &mut Node) -> bool
         specs.walk.Good img q n c.new → specs.walk.Good img q n c.old
     }
 {
-    let (near, far) = part(&c.hour);
+    let loud = c.spot.loud;
+    let (near, far) = part(&c.hour, loud);
     c.hour = far;
-    vacant(&near)
+    vacant(&near, loud)
 }
 
 // ---------------------------------------------------------------------------
@@ -303,7 +370,7 @@ fn line(
 {
     match l {
         Line::Run(n) => when(run(c, img, q, nodes, n), true),
-        Line::Step(nmi, tick) => when(onward(c, img, q, nodes, nmi, tick), true),
+        Line::Step(to) => when(onward(c, img, q, nodes, &to), true),
         Line::Cut(h) => when((moved || h.to as usize > me) && halve(c, q, nodes, &h), moved),
         Line::Flag(h) => when((moved || h.to as usize > me) && halve_flag(c, q, nodes, &h), moved),
         Line::Late => {
