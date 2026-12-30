@@ -338,6 +338,13 @@ class Finding9OamdataWriteRenderingTests(unittest.TestCase):
                 out = self.ppu.run("warmup 0", "w 3 0x00", *fill, "w 1 0x18", f"t {5 * 341 + 70}", "w 4 0x99", "t 4", "state")
                 self.assertEqual(_parse_state(out[0])["oam"], moved)
 
+    def test_a_write_behind_the_fetches_steps_by_four(self):
+        # The first sprite's Y is on the bus there and it is on this line, but nobody looks for sprites.
+        for dot in (322, 325, 337):
+            with self.subTest(dot=dot):
+                out = self.ppu.run(*self.sprites(3, 3, 3), "w 1 0x18", f"t {5 * 341 + dot}", "r 4", "w 4 0x99", "t 4", "state")
+                self.assertEqual([out[0], _parse_state(out[1])["oam"]], ["03", "04"])
+
     def test_in_the_sprite_fetches_a_tile_becomes_its_y(self):
         for write, shown in (((), "31"), (("w 4 0x99",), "05")):
             out = self.ppu.run(
