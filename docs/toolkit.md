@@ -16,7 +16,7 @@ against them. A result that has to be certain is replayed on `ratnes` or goes th
 | What does the code look like? | `python3 -m tools.kit list` | those of the kit |
 | Which instructions touch this byte? | `python3 -m tools.kit refs` | those of the kit |
 | Which addresses can each store reach, whatever is pressed? | `tools/writers/writers.py` | those of the kit |
-| What does the RAM hold in each frame of a run, to the cycle? | `tools/clocked` (C, about 19,000 frames a second) | NROM, UxROM, CNROM, AxROM |
+| What does the RAM hold in each frame of a run, to the cycle? | `tools/clocked` (C, about 19,000 frames a second) | NROM, UxROM, CNROM, AxROM, MMC2 (PxROM) |
 | What can be reached by trying very many inputs? | `tools/banked` (C, translated programs) | NROM, MMC1 |
 | Which inputs get from here to there in the fewest frames? | `tools/route` ([route.md](route.md); C and OpenCL, millions of frames a second) | mappers 0 to 4, 7, 11, 34, 66 |
 | Is there a shorter way from here to there? | `ratnes search` ([search.md](search.md)) | every board of `ratnes` |

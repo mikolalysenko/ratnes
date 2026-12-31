@@ -1,4 +1,4 @@
-"""Tests for `liftcheck places`: tables of places for a cartridge with an MMC1.
+"""Tests for `liftcheck places`: tables of places for a cartridge with an MMC1 or an MMC2.
 
 Small programs, each with a table written by hand. The first never does anything, so its byte never
 changes. The second waits twice for the vertical blank, so one frame at least ends before its byte
@@ -6,8 +6,9 @@ changes. The third counts NMIs. The fourth switches the sample channel on, which
 CPU at any time, and another one starts a sprite DMA at the end of a frame. In the last four, an NMI
 handler may be interrupted by the next NMI, so that a row stands for many depths of the stack, the
 player leaves a loop whose passes all take the same time, a handler waits for bit 6 of the status
-register, and a program looks at that bit for ever while the sprites are off. Each table is accepted
-for what is true, and refused as soon as anything in it, or in the claim, is wrong.
+register, and a program looks at that bit for ever while the sprites are off. The one for the MMC2
+chooses a bank and runs in it. Each table is accepted for what is true, and refused as soon as
+anything in it, or in the claim, is wrong.
 
 https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
 https://www.nesdev.org/wiki/PPU_registers#PPUMASK
@@ -17,6 +18,7 @@ https://www.nesdev.org/wiki/DMA
 https://www.nesdev.org/wiki/Stack
 https://www.nesdev.org/wiki/Standard_controller
 https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+https://www.nesdev.org/wiki/MMC2
 """
 import copy
 import os
@@ -164,12 +166,16 @@ class Table:
 
 class PlacesCase(unittest.TestCase):
     CODE = b""
+
+    def image(self):
+        return ines(program(self.CODE), mapper=1)
+
     # The tables that were accepted already, with their programs.
     HELD = set()
 
     def answer(self, data, image=None):
         with tempfile.TemporaryDirectory() as root:
-            image = ines(program(self.CODE), mapper=1) if image is None else image
+            image = self.image() if image is None else image
             for name, content in (("rom", image), ("table", data)):
                 with open(os.path.join(root, name), "wb") as out:
                     out.write(content)
@@ -342,7 +348,7 @@ class Still(PlacesCase):
         code = program(self.CODE)
         self.assertEqual(self.answer(self.table().pack(), newer(code, 0)).returncode, 0)
         trained = ines(code, mapper=1, flags6=4)
-        for image, reason in ((ines(code, mapper=0), "mapper 0 instead of 1"),
+        for image, reason in ((ines(code, mapper=0), "mapper 0 instead of 1 or 9"),
                               (trained[:16] + bytes(512) + trained[16:], "the file has a trainer"),
                               (newer(code, 5), "submapper 5 is another board"),
                               (newer(code, 7), "submapper 7 is another board"),
@@ -1031,3 +1037,77 @@ class SpritesOff(PlacesCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Banks(PlacesCase):
+    """An MMC2. SEI, then bank 1 at $8000, and a jump into it. There the program jumps to itself for
+    ever. Bank 0, which is at $8000 at power-on, would store the value of the claim there.
+
+    Banks 1, 2 and 3 of the four are always at $A000, $C000 and $E000."""
+
+    CODE = bytes([0x78, 0xA9, 0x01, 0x8D, 0x00, 0xA0, 0x4C, 0x00, 0x80])
+
+    def image(self):
+        prg = program(self.CODE)
+        prg[0x0000:0x0007] = bytes([0xA9, 0x13, 0x85, 0x12, 0x4C, 0x04, 0x80])
+        prg[0x2000:0x2003] = bytes([0x4C, 0x00, 0x80])
+        return ines(prg, mapper=9)
+
+    def table(self, ticks=1000000):
+        start = Node(0xC000, chip=(0, 0, 0, 0, 0, 0))
+        loop = Node(0x8000, chip=(0, 0, 0, 0, 0, 1), a=(1, 255), late=1, soon=2, lo=0, bounded=0)
+        return Table(0x12, 0x13, ticks, (start, [LATER, run(4)], 1), (loop, [run(1)], 1))
+
+    def code_of(self, code):
+        before, self.CODE = self.CODE, bytes(code)
+        self.addCleanup(setattr, self, "CODE", before)
+
+    def test_the_byte_never_changes(self):
+        self.accept(self.table())
+        self.accept(self.table(ticks=0xFFFFFFFE))
+
+    def test_a_wrong_bank(self):
+        for bank in (0, 2, 5):
+            with self.subTest(bank):
+                def change(t):
+                    t.entries[1][0].chip = (0, 0, 0, 0, 0, bank)
+                self.refuse(self.table(), change)
+
+    def test_a_wrong_bank_at_power_on(self):
+        def change(t):
+            t.entries[0][0].chip = (0, 0, 0, 0, 0, 1)
+        self.refuse(self.table(), change)
+
+    def test_the_bank_that_stores(self):
+        """The same program with bank 0, and a table that says so."""
+        self.code_of([0x78, 0xA9, 0x00, *self.CODE[3:]])
+        table = self.table()
+        table.entries[1][0].chip, table.entries[1][0].a = (0, 0, 0, 0, 0, 0), (0, 255)
+        table.entries[1][0].p = (0x26, 255)
+        self.refuse(table)
+
+    def test_a_state_that_the_chip_does_not_have(self):
+        for chip in ((0, 0, 0, 0, 0, 16), (1, 0, 0, 0, 0, 1), (0, 0, 12, 0, 0, 1), (0, 0, 0, 0, 1, 1)):
+            with self.subTest(chip):
+                table = self.table()
+                table.entries[1][0].chip = chip
+                result = self.answer(table.pack())
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn("rejected: no such state of the chip at byte ", result.stderr)
+
+    def test_there_is_no_ram_on_the_cartridge(self):
+        def table():  # SEI, a store, and the jump to itself.
+            loop = Node(0xC004, chip=(0, 0, 0, 0, 0, 0), late=1, soon=2, lo=0, bounded=0)
+            return Table(0x12, 0x13, 1000000, (Node(0xC000, chip=(0, 0, 0, 0, 0, 0)), [LATER, run(2)], 1),
+                         (loop, [run(1)], 1))
+        self.code_of([0x78, 0x8D, 0x00, 0x04, 0x4C, 0x04, 0xC0])
+        self.accept(table())
+        self.code_of([0x78, 0x8D, 0x00, 0x60, 0x4C, 0x04, 0xC0])
+        self.refuse(table())
+
+    def test_the_other_chip(self):
+        """A table for one chip is none for the other."""
+        image = self.image()
+        other = bytearray(image)
+        other[6] = other[6] & 0x0F | 0x10
+        self.assertEqual(self.answer(self.table().pack(), bytes(other)).returncode, 1)
