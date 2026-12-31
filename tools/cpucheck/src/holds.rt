@@ -1,0 +1,252 @@
+//! `cpucheck holds WHAT`: the runs of tools/hwtests/holds.h on ratnes' CPU, with the same output.
+#![dialect(Rust)]
+
+use cpu::{Cpu, Lines};
+
+const NO: i32 = -9;
+const SHOWN: i32 = 26;
+const LONG: u32 = 160;
+const RANDOM: u32 = 20000;
+const JUMP: u16 = 0x0415;
+const FREE: Lines = Lines { irq: false, nmi: false, rdy: true, reset: false };
+
+struct Machine {
+    cpu: Cpu,
+    mem: Vec<u8>,
+    text: String,
+}
+
+fn put(mem: &mut Vec<u8>, at: usize, bytes: &[u8]) {
+    for i in 0..bytes.len() {
+        mem[at + i] = bytes[i];
+    }
+}
+
+fn operand(op: u8, variant: u32, low: u8) -> u8 {
+    match op & 0x1F {
+        0x10 => if variant & 4 != 0 { 0xC0 } else { 0x40 },
+        0x01 | 0x03 | 0x11 | 0x13 => 0x20,
+        _ => low,
+    }
+}
+
+fn program(op: u8, variant: u32) -> Vec<u8> {
+    let cross = variant & 1 != 0;
+    let at: usize = if variant & 4 != 0 { 0x0600 } else if cross { 0x05D0 } else { 0x0580 };
+    let low: u8 = if cross { 0xE8 } else { 0x20 };
+    let flags: u8 = if variant & 2 != 0 { 0xC7 } else { 0 };
+    let mut mem: Vec<u8> = Vec::new();
+    for i in 0..65536u32 {
+        mem.push(if i < 256 { 0 } else { 0xEA });
+    }
+    put(&mut mem, 0x0400, &[0xA2, 0xF0, 0x9A, 0xA9, 0x77, 0x85, 0x40, 0xA9, flags, 0x48, 0xA2, 0x35, 0xA0, 0x35]);
+    put(&mut mem, 0x040E, &[0xA9, 0x5A, 0x28, 0xEA, 0xEA, 0x4C, (at & 255) as u8, (at >> 8) as u8]);
+    put(&mut mem, at, &[op, operand(op, variant, low), 6]);
+    put(&mut mem, 0x20, &[low, 6]);
+    put(&mut mem, 0x55, &[low, 6]);
+    put(&mut mem, 0x0620, &[0x90, 7]);
+    put(&mut mem, 0x06E8, &[0x90, 7]);
+    put(&mut mem, 0x1F0, &[0x33, 0x33, 0x90, 7, 7]);
+    put(&mut mem, 0xFFFA, &[0, 9, 0, 4, 0, 8]);
+    mem
+}
+
+/// One cycle of the CPU with its memory.
+fn cycle(m: &mut Machine, lines: Lines) {
+    let pins = m.cpu.pins();
+    let at = pins.addr as usize;
+    if pins.write {
+        m.mem[at] = pins.data;
+    }
+    let data = m.mem[at];
+    m.cpu.clock(data, lines);
+}
+
+/// Prints the cycle and runs it, or returns false at the chip's own registers.
+fn show(m: &mut Machine, lines: Lines) -> bool {
+    let pins = m.cpu.pins();
+    if pins.addr & 0xFFE0 == 0x4000 {
+        return false;
+    }
+    if pins.write {
+        m.text.push_str(&format!(" W{:04X}={:02X}", pins.addr, pins.data));
+    } else {
+        m.text.push_str(&format!(" R{:04X}", pins.addr));
+    }
+    cycle(m, lines);
+    true
+}
+
+/// From power-on to the cycle after the read of `at`.
+fn start(m: &mut Machine, at: u16) {
+    m.cpu = Cpu::power_on();
+    for _ in 0..400 {
+        let pins = m.cpu.pins();
+        cycle(m, FREE);
+        if !pins.write && pins.addr == at {
+            return;
+        }
+    }
+    m.text.push_str("never there");
+}
+
+/// Whether a line is low in cycle t: in cycle `from` alone, or from there on.
+fn low(t: i32, from: i32, stays: bool) -> bool {
+    from != NO && (t == from || (stays && t > from))
+}
+
+struct Run {
+    k: i32,
+    len: i32,
+    i: i32,
+    i_stays: bool,
+    n: i32,
+    n_stays: bool,
+}
+
+fn play(m: &mut Machine, op: u8, variant: u32, r: Run) {
+    m.mem = program(op, variant);
+    start(m, JUMP);
+    for u in 0..SHOWN + 1 {
+        let t = u - 1;
+        let held = r.k != NO && t >= r.k && t < r.k + r.len;
+        let lines = Lines { irq: low(t, r.i, r.i_stays), nmi: low(t, r.n, r.n_stays), rdy: !held, reset: false };
+        if !show(m, lines) {
+            break;
+        }
+    }
+    m.text.push_str("\n");
+}
+
+fn holds(m: &mut Machine, op: u8, variant: u32) {
+    m.text.push_str(&format!("h {:02X} {} {} 0:", op, variant, NO));
+    play(m, op, variant, Run { k: NO, len: 0, i: NO, i_stays: false, n: NO, n_stays: false });
+    for k in 0..9i32 {
+        for len in 1..4i32 {
+            m.text.push_str(&format!("h {:02X} {} {} {}:", op, variant, k - 1, len));
+            play(m, op, variant, Run { k: k - 1, len, i: NO, i_stays: false, n: NO, n_stays: false });
+        }
+    }
+}
+
+fn sequences(m: &mut Machine, irq_first: bool, op: u8, variant: u32) {
+    for len in 1..3i32 {
+        for k in 0..15i32 {
+            for l in 0..15i32 {
+                let what = if irq_first { "s" } else { "t" };
+                m.text.push_str(&format!("{} {:02X} {} {} {} {}:", what, op, variant, k - 1, len, l - 1));
+                let i = if irq_first { 0 } else { l - 1 };
+                let n = if irq_first { l - 1 } else { 0 };
+                play(m, op, variant, Run { k: k - 1, len, i, i_stays: true, n, n_stays: true });
+            }
+        }
+    }
+}
+
+fn requests(m: &mut Machine, irq: bool, op: u8, variant: u32) {
+    for h in 0..10i32 {
+        for l in 0..12i32 {
+            let k = if h == 0 { NO } else { h - 2 };
+            m.text.push_str(&format!("{} {:02X} {} {} {}:", if irq { "i" } else { "n" }, op, variant, k, l - 1));
+            let i = if irq { l - 1 } else { NO };
+            let n = if irq { NO } else { l - 1 };
+            play(m, op, variant, Run { k, len: 2, i, i_stays: false, n, n_stays: true });
+        }
+    }
+}
+
+fn allowed(op: u32) -> bool {
+    !((op & 0x1F) == 0x12 || (op & 0x9F) == 0x02 || op == 0x8B || op == 0xAB)
+}
+
+fn any(seed: &mut u32) -> u32 {
+    let mut s = *seed;
+    s = s ^ ((s & 0x7_FFFF) << 13);
+    s = s ^ (s >> 17);
+    s = s ^ ((s & 0x7FF_FFFF) << 5);
+    *seed = s;
+    s >> 7
+}
+
+fn random_memory(m: &mut Machine, seed: &mut u32) -> u16 {
+    m.mem = Vec::new();
+    for _ in 0..65536u32 {
+        let mut byte = (any(seed) >> 3) & 255;
+        while !allowed(byte) {
+            byte = (any(seed) >> 3) & 255;
+        }
+        m.mem.push(byte as u8);
+    }
+    let mut code: [u8; 16] = [0xA2, 0, 0x9A, 0xA2, 0, 0xA0, 0, 0xA9, 0, 0x48, 0xA9, 0, 0x28, 0x4C, 0, 0];
+    let holes: [usize; 5] = [1, 4, 6, 8, 11];
+    for i in 0..5usize {
+        code[holes[i]] = ((any(seed) >> 3) & 255) as u8;
+    }
+    let at = 0x0600 + (any(seed) >> 3) % 0x3000;
+    code[14] = (at & 255) as u8;
+    code[15] = (at >> 8) as u8;
+    put(&mut m.mem, 0x0400, &code);
+    put(&mut m.mem, 0xFFFC, &[0, 4]);
+    at as u16
+}
+
+fn random_run(m: &mut Machine, n: u32) {
+    let mut seed: u32 = 0x9E37_79B9u32.wrapping_mul(n + 1);
+    let at = random_memory(m, &mut seed);
+    start(m, at);
+    m.text.push_str(&format!("r {}:", n));
+    let mut held = 0u32;
+    let mut irq = false;
+    let mut nmi = false;
+    let mut since = 0u32;
+    for _ in 0..LONG {
+        let r = any(&mut seed);
+        if held > 0 {
+            held -= 1;
+        } else if n % 4 > 0 && (r & 7) == 0 {
+            held = 1 + ((r >> 3) & 3);
+        }
+        if n % 4 > 1 && ((r >> 5) & (if irq { 3 } else { 15 })) == 0 {
+            irq = !irq;
+        }
+        since += 1;
+        if n % 4 > 2 && ((r >> 9) & (if nmi { 3 } else { 15 })) == 0 && since > 12 {
+            nmi = !nmi;
+            since = 0;
+        }
+        if !show(m, Lines { irq, nmi, rdy: held == 0, reset: false }) {
+            break;
+        }
+    }
+    m.text.push_str("\n");
+}
+
+fn opcode(m: &mut Machine, what: &str, op: u32) {
+    for v in 0..6u32 {
+        if allowed(op) && (v < 4 || (op & 0x1F) == 0x10) {
+            let variant = if v == 5 { 6 } else { v };
+            if what == "h" {
+                holds(m, op as u8, variant);
+            } else {
+                requests(m, what == "i", op as u8, variant);
+            }
+        }
+    }
+}
+
+pub fn run(what: &str) {
+    let before: [u8; 4] = [0xEA, 0x00, 0xA5, 0x90];
+    let count: u32 = if what == "r" { RANDOM } else if what == "s" || what == "t" { 16 } else { 256 };
+    let mut m = Machine { cpu: Cpu::power_on(), mem: Vec::new(), text: String::new() };
+    for n in 0..count {
+        m.text = String::new();
+        if what == "r" {
+            random_run(&mut m, n);
+        } else if what == "s" || what == "t" {
+            sequences(&mut m, what == "s", before[(n / 4) as usize], n % 4);
+        } else {
+            opcode(&mut m, what, n);
+        }
+        print!("{}", m.text);
+    }
+}

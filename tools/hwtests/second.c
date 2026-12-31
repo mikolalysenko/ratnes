@@ -18,7 +18,7 @@ static void set(int x, int v);
 static char inside[PROCESSES];
 static int fifo[PROCESSES + 1], head, tail, late[PROCESSES], nlate, slow[PROCESSES], nslow;
 static struct { int x, v; } held[2 * PROCESSES + 9];
-static int nheld, holding, in_order;
+static int nheld, holding, in_order, rdy_low;
 
 static void fail(const char *why) { fprintf(stderr, "second: %s\n", why); exit(1); }
 
@@ -32,6 +32,7 @@ static void wake(int p) {
 
 static void set(int x, int v) {
     if (holding) { held[nheld].x = x; held[nheld++].v = v; return; }
+    if (x == rdy && rdy_low) v = 0;                 /* holds.h pulls RDY down, as the DMA does from inside */
     if (s[x] == v) return;
     s[x] = v;
     for (int i = first_user[x]; i < first_user[x + 1]; i++) wake(user[i]);
@@ -111,4 +112,10 @@ static void power_on(void) {
     drive(res, 1);
 }
 
-#include "run.h"
+/* The DMA leaves RDY up here, since nothing asks for it. */
+static void hold_rdy(int low) { rdy_low = low; set(rdy, !low); settle(); }
+
+#ifndef PROGRAM
+#define PROGRAM "run.h"
+#endif
+#include PROGRAM
