@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 
+import fds_helpers
 from harness import RATNES, ines, ratnes
 
 
@@ -44,6 +45,70 @@ def restless_rom():
     prg[0x100:0x100 + len(answer)] = answer
     prg[0x3FFA:0x4000] = bytes([0x0A, 0xC1, 0x00, 0xC0, 0x00, 0xC1])
     return ines(prg)
+
+
+# The registers of each chip that a cartridge brings, and some of the console's own that make it read samples.
+OWN = [0x4000, 0x4002, 0x4010, 0x4012, 0x4013, 0x4015]
+CHIPS = {
+    # https://www.nesdev.org/wiki/MMC5_audio with the converter's two ways, and its list of banks
+    "MMC5": (5, [0x5000, 0x5002, 0x5003, 0x5004, 0x5006, 0x5007, 0x5010, 0x5011, 0x5015, 0x5015] + OWN),
+    # https://www.nesdev.org/wiki/Namco_163_audio
+    "163": (19, [0x4800, 0x4800, 0x4800, 0x4800, 0x4800, 0xF800, 0xF800, 0xE000, 0x4800, 0xC000] + OWN),
+    # https://www.nesdev.org/wiki/VRC6_audio
+    "VRC6": (24, [0x9000, 0x9001, 0x9002, 0x9003, 0xA000, 0xA001, 0xA002, 0xB000, 0xB001, 0xB002] + OWN),
+    "VRC6b": (26, [0x9000, 0x9001, 0x9002, 0x9003, 0xA000, 0xA001, 0xA002, 0xB000, 0xB001, 0xB002] + OWN),
+    # https://www.nesdev.org/wiki/Sunsoft_5B_audio
+    "5B": (69, [0xC000, 0xE000] * 5 + OWN),
+    # https://www.nesdev.org/wiki/VRC7_audio
+    "VRC7": (85, [0x9010, 0x9030] * 5 + OWN),
+    # https://www.nesdev.org/wiki/FDS_audio
+    "disk system": (20, [0x4080, 0x4082, 0x4083, 0x4084, 0x4085, 0x4086, 0x4087, 0x4088, 0x4089, 0x408A, 0x4040,
+                         0x4052, 0x407F, 0x4023, 0x4015, 0x4011]),
+}
+
+
+def chip_code(registers):
+    """The program of `restless_rom` for 16 registers in a list, at $E000: a byte without a plan goes to one of
+    them without a plan. Before it, a byte is read from $8000-$80FF."""
+    code = bytes([
+        0x78, 0xD8,                   # SEI; CLD
+        0xA2, 0xFF, 0x9A,             # LDX #$FF; TXS
+        0xA9, 0x5D, 0x85, 0x10,       # $10 = $5D
+        0xA9, 0xC3, 0x85, 0x11,       # $11 = $C3
+        0xA9, 0x1F, 0x8D, 0x15, 0x40, # all five channels on
+        0xEA,                         # NOP
+        # $E013, the next number.
+        0x46, 0x11, 0x66, 0x10,       # LSR $11; ROR $10
+        0x90, 0x06,                   # BCC $E01F
+        0xA5, 0x11, 0x49, 0xB4, 0x85, 0x11,  # $11 ^= $B4
+        # $E01F, a wait of 1 to 128 rounds.
+        0xA5, 0x10, 0x29, 0x7F, 0xAA, # LDA $10; AND #$7F; TAX
+        0xCA, 0x10, 0xFD,             # DEX; BPL
+        0xA6, 0x10, 0xBD, 0x00, 0x80, # LDX $10; LDA $8000,X
+        # The byte.
+        0xA5, 0x11, 0x29, 0x0F, 0x0A, 0xAA,  # LDA $11; AND #$0F; ASL; TAX
+        0xBD, 0x00, 0xE1, 0x85, 0x12, # LDA $E100,X; STA $12
+        0xBD, 0x01, 0xE1, 0x85, 0x13, # LDA $E101,X; STA $13
+        0xA0, 0x00,                   # LDY #$00
+        0xA5, 0x10, 0x4A, 0x45, 0x11, # LDA $10; LSR; EOR $11
+        0x91, 0x12,                   # STA ($12),Y
+        0x4C, 0x13, 0xE0,             # JMP $E013
+    ])
+    assert code[0x13] == 0x46 and code[0x1F] == 0xA5 and len(registers) == 16
+    prg = bytearray((37 * i + (i >> 5)) & 0xFF for i in range(8192))
+    prg[0:len(code)] = code
+    prg[0x100:0x120] = b"".join(bytes([r & 0xFF, r >> 8]) for r in registers)
+    prg[0x180] = 0x40                 # RTI
+    prg[0x1FFA:0x2000] = bytes([0x80, 0xE1, 0x00, 0xE0, 0x80, 0xE1])
+    return bytes(prg)
+
+
+def chip_rom(mapper, registers):
+    code = chip_code(registers)
+    if mapper == 20:
+        disk = fds_helpers.misc([fds_helpers.track(fds_helpers.side_blocks(0))])
+        return fds_helpers.image(code, disk)
+    return ines(bytes((11 * i + (i >> 7)) & 0xFF for i in range(24576)) + code, bytes(8192), mapper)
 
 
 def sound_of(wav):
@@ -101,6 +166,14 @@ class FramesWithSound(unittest.TestCase):
         with open(self.path("resets.fm2"), "w") as f:
             f.write("\n".join(lines) + "\n")
         self.both("--movie", self.path("resets.fm2"), "--force")
+
+    def test_sound_chips_in_cartridges(self):
+        for name, (mapper, registers) in CHIPS.items():
+            with open(self.rom, "wb") as f:
+                f.write(chip_rom(mapper, registers))
+            for region in ("ntsc", "pal"):
+                with self.subTest(name, region=region):
+                    self.both("--region", region, "--frames", "40")
 
     def test_pipe_gives_the_same_sound(self):
         whole = sound_of(self.run_it("whole", "--frames", "20")[0])
