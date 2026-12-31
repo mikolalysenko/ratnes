@@ -79,7 +79,7 @@ def game(seed):
         + busy + [
         # A starts a sample whose place, length and rate depend on $34; B ends it
         h("A5 04 29 80"), (0xF0, "no_a"),
-        h("A5 34 29 0F 8D 10 40 A5 34 8D 12 40 29 03 8D 13 40"),
+        h("A5 34 29 4F 8D 10 40 A5 34 8D 12 40 29 03 8D 13 40"),
         lda_sta(0x0F, 0x4015), lda_sta(0x1F, 0x4015), ("no_a",),
         h("A5 04 29 40"), (0xF0, "no_b"), lda_sta(0x0F, 0x4015), ("no_b",),
         # Down switches the picture off, Up on
@@ -105,13 +105,23 @@ def chr_game(seed):
     return split_game(seed, 3)
 
 
+def latch_game(seed):
+    """The same on an MMC2: 16 banks of 8 KiB, and 32 of patterns, which tiles FD and FE of the picture and of nine
+    sprites switch while it is drawn. $34 sets all six registers in the middle of the picture."""
+    return split_game(seed, 9)
+
+
 def split_game(seed, mapper=7):
     """Four banks of 32 KiB that agree in the upper half. $10 is the scroll x, $11 the scroll y, $12/$13 the
     place of sprite 0, $14 how long the top stays dark, $20 counts hits, $21 frames without one."""
     rnd = random.Random(seed)
     lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
     tiles = bytes(8) + bytes(8) + bytes(rnd.choice([0, 0, 0x10, 0x81, 0xFF]) for _ in range(48 + 64))
-    stub = h("99 00 FF 60")  # STA $FF00,Y; RTS
+    stub = h("99 00 A0 60" if mapper == 9 else "99 00 FF 60")  # STA $FF00,Y; RTS
+    more, chips = [], []
+    if mapper == 9:     # eight sprites more, and the other registers
+        more = [h("A2 1F"), ("more",), h("BD 20 C8 9D 04 02 CA"), (0x10, "more")]
+        chips = [h("A5 34 8D 00 B0 4A 8D 00 D0 65 1A 8D 00 C0 2A 8D 00 E0 8D 00 F0")]
     copy = lambda src, page: [h("A2 00"), ("c%d" % page,), bytes([0xBD, src & 0xFF, src >> 8, 0x8D, 0x07, 0x20, 0xE8]), (0xD0, "c%d" % page)]
     reset = asm(0xC000, [
         h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20"),
@@ -121,7 +131,7 @@ def split_game(seed, mapper=7):
         # both nametables, 1 KiB each, the board's bit first
         h("A9 10 A0 10 20 40 00"), lda_sta(0x20 if mapper == 7 else 0x2C, 0x2006), lda_sta(0, 0x2006)] + copy(0xCA00, 2) + copy(0xCB00, 3) + copy(0xCC00, 4) + copy(0xCD00, 5) + [
         h("A9 00 A0 00 20 40 00"), lda_sta(0x20, 0x2006), lda_sta(0, 0x2006)] + copy(0xCD00, 6) + copy(0xCC00, 7) + copy(0xCB00, 8) + copy(0xCA00, 9) + [
-        h("A2 00 A9 F8"), ("oam",), h("9D 00 02 E8"), (0xD0, "oam"),
+        h("A2 00 A9 F8"), ("oam",), h("9D 00 02 E8"), (0xD0, "oam")] + more + [
         bytes([0xA9, 0x20 + rnd.randrange(16), 0x85, 0x12, 0xA9, rnd.randrange(256), 0x85, 0x13, 0xA9, 4, 0x85, 0x14]),
         bytes([0xA9, rnd.randrange(4), 0x8D, 0x01, 0x02, 0xA9, rnd.choice([0, 0x40, 0x80, 0xC0]), 0x8D, 0x02, 0x02]),
         lda_sta(0x40, 0x4017), h("2C 02 20"), lda_sta(0x90, 0x2000),
@@ -143,12 +153,12 @@ def split_game(seed, mapper=7):
         h("AD 02 20 A5 10 8D 05 20 A5 11 8D 05 20"), lda_sta(ctrl, 0x2000), h("A5 11 29 1F 09 20 8D 06 20 A5 10 8D 06 20"), lda_sta(0x1E, 0x2001),
         h("A2 00 A0 06"), ("hit",), h("2C 02 20"), (0x70, "yes"), h("CA"), (0xD0, "hit"), h("88"), (0xD0, "hit"), h("E6 21"), (0x4C, "on"),
         ("yes",), h("E6 20 A5 34 69 05 85 34"),
-        ("on",), h("A5 34 29 13 A8 20 40 00 20 00 80"),  # a bank and a nametable by $34, by the routine in RAM
-        h("A5 34 8D 06 20 8D 06 20 AD F3 7F 45 31 85 31"),
+        ("on",)] + chips + [h("A5 34 29 13 A8 20 40 00 20 00 80"),  # a bank and a nametable by $34, by the routine in RAM
+        h("AD F3 AF 45 31 85 31" if mapper == 9 else "A5 34 8D 06 20 8D 06 20 AD F3 7F 45 31 85 31"),   # nothing is at $7FF3
         h("68 A8 68 AA 68 40")])
     bank = lambda n: bytes([0xA5, 0x34, 0x69, 17 * n + 1, 0x9D, 0x00, 0x03, 0xE6, 0x60 + n, 0x60]).ljust(0x4000, bytes([n]))
     top = bytearray(rnd.randrange(256) for _ in range(0x4000))
-    names = bytes(rnd.choice([0, 0, 1, 2, 3, 4, 5, 6, 7]) for _ in range(0x400))
+    names = bytes(rnd.choice([0, 0, 1, 2, 3, 4, 5, 6, 7] + [0xFD, 0xFE] * (mapper == 9)) for _ in range(0x400))
     table = bytes(k & 0x13 for k in range(0x20))
     for at, code in ((0xC000, reset), (0xC800, stub), (0xC900, tiles.ljust(256, bytes(1))), (0xCA00, names), (0xD000, nmi), (0xFF00, table), (0xFFFA, h("00 D0 00 C0 00 C0"))):
         top[at - 0xC000:at - 0xC000 + len(code)] = code
@@ -157,6 +167,11 @@ def split_game(seed, mapper=7):
         image = bytearray(harness.ines(bank(0) + bytes(top), b"".join(c.ljust(0x1000, bytes(1)) * 2 for c in chars), 3, seed & 1))
         image[7] |= 8
         return bytes(image)
+    if mapper == 9:
+        sprites = b"".join(bytes([rnd.randrange(0x18, 0xC0), rnd.choice([0xFD, 0xFE, 1, 2]), rnd.randrange(4) | rnd.choice([0, 0x40, 0x80]), rnd.randrange(256)]) for _ in range(8))
+        top[0x820:0x840] = sprites
+        chars = b"".join(bytes(rnd.choice([0, 0, 0x10, 0x81, 0xFF]) for _ in range(0x1000)) for _ in range(32))
+        return harness.ines(b"".join(bank(n & 3)[:0x2000] for n in range(14)) + bytes(top), chars, 9, seed & 1)
     image = bytearray(harness.ines(b"".join(bank(n) + bytes(top) for n in range(4)), mapper=7))
     image[7] |= 8   # NES 2.0: 8 KiB of character RAM and nothing at $6000
     image[11] = 7
@@ -315,7 +330,7 @@ class ClockedTests(unittest.TestCase):
 
     def test_the_places_that_run(self):
         """Every instruction in ROM is counted once, under the name that tools/kit gives its place."""
-        for make, mapper in ((game, 2), (chr_game, 3), (split_game, 7)):
+        for make, mapper in ((game, 2), (chr_game, 3), (split_game, 7), (latch_game, 9)):
             cover = self.path("cover.txt")
             self.compare(1, 0, 0, make, ["--ram-code", "--cover", cover])
             with open(self.path("g.nes"), "rb") as f:
@@ -346,6 +361,15 @@ class ClockedTests(unittest.TestCase):
             hits, misses = hits + self.last[0x20], misses + self.last[0x21]
         self.assertGreater(hits, 300)
         self.assertGreater(misses, 100)
+
+    def test_mmc2_whose_tiles_switch_the_patterns(self):
+        hits = misses = switched = 0
+        for seed in range(12):
+            switched += self.compare(seed, seed % 3, seed // 3 % 2, latch_game, ["--ram-code"])[1]
+            hits, misses = hits + self.last[0x20], misses + self.last[0x21]
+        self.assertGreater(hits, 300)
+        self.assertGreater(misses, 10)      # the sprite is seldom empty here
+        self.assertGreater(switched, 0)
 
     def test_unofficial_opcodes(self):
         ends = set()
