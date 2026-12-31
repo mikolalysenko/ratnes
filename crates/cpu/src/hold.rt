@@ -1,6 +1,7 @@
 //! What a read cycle does while RDY is low, besides asking for its byte again.
 //!
 //! All of it is what the simulated 2A03 does (`tools/hwtests/holds.py`), for each opcode held in each of its cycles.
+//! `crates/cpu/specs/CycleStep.antt` states it as `hold_core` and `hold_irq_line`.
 #![dialect(Rust)]
 
 use crate::decode;
@@ -10,7 +11,9 @@ use crate::Cpu;
 /// The page to which an indexed store goes when its address leaves the page. The unstable stores put the byte that
 /// they store, masked, into the address.
 /// https://www.nesdev.org/wiki/CPU_unofficial_opcodes
-fn store_page(cpu: &Cpu, page: u8) -> u8 {
+fn store_page(cpu: &Cpu, page: u8) -> u8
+    ensures { result ≡ specs.cycle_step.held_page cpu.now.seq.op cpu.now.a cpu.now.x cpu.now.y page }
+{
     match cpu.seq.op {
         decode::OP_SHA | decode::OP_TAS => cpu.a & cpu.x & page,
         decode::OP_SHY => cpu.y & page,
@@ -22,7 +25,17 @@ fn store_page(cpu: &Cpu, page: u8) -> u8 {
 /// The dummy read of an indexed load or a read-modify-write. The first cycle has the address before its page is
 /// corrected, and each repeat the corrected one, on which the dummy read then also ends. A load has to know that the
 /// byte is still to be read: step 0.
-fn hold_indexed(cpu: &mut Cpu, load: bool) {
+fn hold_indexed(cpu: &mut Cpu, load: bool)
+    ensures {
+        cpu.new ≡ record cpu.old {
+            seq = record cpu.old.seq {
+                step = cond cpu.old.crossed (cond load 0 cpu.old.seq.step) cpu.old.seq.step;
+            };
+            addr_hi = cond cpu.old.crossed ((cpu.old.addr_hi + 1) % 256) cpu.old.addr_hi;
+            crossed = false;
+        }
+    }
+{
     if cpu.crossed {
         cpu.addr_hi = cpu.addr_hi.wrapping_add(1);
         cpu.crossed = false;
@@ -34,7 +47,18 @@ fn hold_indexed(cpu: &mut Cpu, load: bool) {
 
 /// The same for an indexed store. A stall here also takes the mask off the byte that an unstable store writes.
 /// https://www.nesdev.org/wiki/CPU_unofficial_opcodes
-fn hold_store(cpu: &mut Cpu) {
+fn hold_store(cpu: &mut Cpu)
+    ensures {
+        cpu.new ≡ record cpu.old {
+            rdy_dropped = true;
+            addr_hi = cond cpu.old.crossed
+                (specs.cycle_step.held_page cpu.old.seq.op cpu.old.a cpu.old.x cpu.old.y
+                    ((cpu.old.addr_hi + 1) % 256))
+                cpu.old.addr_hi;
+            crossed = false;
+        }
+    }
+{
     cpu.rdy_dropped = true;
     if cpu.crossed {
         cpu.addr_hi = store_page(cpu, cpu.addr_hi.wrapping_add(1));
@@ -43,7 +67,20 @@ fn hold_store(cpu: &mut Cpu) {
 }
 
 /// A held read cycle of an instruction. Only the dummy reads that come while an address is being corrected change.
-pub fn hold_exec(cpu: &mut Cpu) {
+pub fn hold_exec(cpu: &mut Cpu)
+    ensures {
+        let m = cpu.old.seq.mode in
+        let s = cpu.old.seq.step in
+        cpu.new ≡ record cpu.old {
+            pc = specs.cycle_step.held_pc m s cpu.old.data cpu.old.addr_hi cpu.old.pc;
+            seq = record cpu.old.seq { step = specs.cycle_step.held_step m s cpu.old.crossed };
+            addr_hi = specs.cycle_step.held_addr_hi m cpu.old.seq.op s cpu.old.a cpu.old.x cpu.old.y
+                cpu.old.addr_hi cpu.old.crossed;
+            crossed = specs.cycle_step.held_crossed m s cpu.old.crossed;
+            rdy_dropped = cond (specs.unofficial.clears_rdy_dropped m s) true cpu.old.rdy_dropped;
+        }
+    }
+{
     match cpu.seq.mode {
         decode::MODE_ABX_R | decode::MODE_ABY_R => if cpu.seq.step == 3 { hold_indexed(cpu, true) },
         decode::MODE_ABX_RMW | decode::MODE_ABY_RMW => if cpu.seq.step == 3 { hold_indexed(cpu, false) },
@@ -60,7 +97,9 @@ pub fn hold_exec(cpu: &mut Cpu) {
 }
 
 /// Whether the instruction polls for interrupts at the end of this cycle, for the cycles that read.
-fn polls(cpu: &Cpu) -> bool {
+fn polls(cpu: &Cpu) -> bool
+    ensures { result ≡ specs.cycle_step.held_polls cpu.now.seq.mode cpu.now.seq.step cpu.now.crossed }
+{
     let step = cpu.seq.step;
     match cpu.seq.mode {
         decode::MODE_IMP | decode::MODE_IMM => true,
@@ -78,7 +117,17 @@ fn polls(cpu: &Cpu) -> bool {
 /// Interrupt requests in a held cycle, with `was` the request seen at the end of the cycle before. The chip polls in
 /// each repeat of a cycle that polls, and what it saw once it keeps. CLI and SEI change the mask after the first of these
 /// polls: under SEI only that one counts, and under CLI it alone is masked.
-pub fn hold_irq(cpu: &mut Cpu, was: bool) {
+pub fn hold_irq(cpu: &mut Cpu, was: bool)
+    ensures {
+        let m = cpu.old.seq.mode in
+        let s = cpu.old.seq.step in
+        cpu.new ≡ record cpu.old {
+            p = specs.cycle_step.held_p m cpu.old.seq.op s cpu.old.crossed cpu.old.p;
+            irq_line = specs.cycle_step.held_irq m cpu.old.seq.op s cpu.old.crossed cpu.old.p was
+                cpu.old.irq_line;
+        }
+    }
+{
     if polls(cpu) {
         if cpu.seq.op == decode::OP_SEI {
             cpu.irq_line = was;

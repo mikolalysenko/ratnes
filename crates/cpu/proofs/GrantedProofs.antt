@@ -2,7 +2,8 @@
 --   1. Granted-cycle execution (`run_with_stalls`) with RDY-stalled read cycles
 --      interleaved between granted CPU cycles, proved equal to
 --      `run_core_oracle (count_granted gs) j c rd` where `rd` is indexed by
---      GRANTED cycles (matching `R1.antt`'s `ops (log w)`).
+--      GRANTED cycles (matching `R1.antt`'s `ops (log w)`), as long as each stall falls into
+--      a cycle that it leaves as it is (`stalls_keep`). `specs/Held.antt` says which those are.
 --   2. Concrete single-cycle `Cpu::clock` dispatch combining
 --      `cpu_clock_refines` (granted, `rdy = true`), `cpu_clock_rdy_refines`
 --      (stalled read, `rdy = false, write = false`), and
@@ -43,7 +44,7 @@ from Rattle.cpu.specs.CycleStep use
     cpu_clock_rdy_refines, cpu_clock_rdy_refines_elim,
     cpu_clock_rdy_write_refines, cpu_clock_rdy_write_refines_elim,
     cpu_clock_refines, cpu_clock_refines_elim,
-    fetch_core, int_core, is_official_exec, is_official_opcode, official_pins_ok
+    fetch_core, hold_core, int_core, is_official_exec, is_official_opcode, official_pins_ok
 from Rattle.cpu.specs.Bus use
     cycles_instr_bus, exec_instr_bus, exec_irq_bus, exec_nmi_bus, exec_reset_bus,
     official_for_n_oracle, run_core_oracle, step_core_oracle,
@@ -63,26 +64,34 @@ count_granted (false ∷ gs) = count_granted gs
 count_granted (true ∷ gs) = suc (count_granted gs)
 
 -- Step `Core` through a schedule `gs : List Bool` where `false` is a
--- RDY-stalled read cycle (emits no granted bus op, leaves `Core` unchanged)
+-- RDY-stalled read cycle (emits no granted bus op, does to `Core` what `hold_core` says)
 -- and `true` is a granted cycle consuming `rd j` (indexed by GRANTED cycle `j`).
 abbrev pub run_with_stalls : List Bool → ℕ → Core → (ℕ → ℕ) → List BusOp × Core
 run_with_stalls [] _ c _ = ([], c)
-run_with_stalls (false ∷ gs) j c rd = run_with_stalls gs j c rd
+run_with_stalls (false ∷ gs) j c rd = run_with_stalls gs j (hold_core c) rd
 run_with_stalls (true ∷ gs) j c rd =
     let s1 = step_core_oracle c (rd j) in
     let rest = run_with_stalls gs (suc j) s1.1 rd in
     (s1.0 ∷ rest.0, rest.1)
 
--- Filtering out stalled read cycles yields `run_core_oracle` over the granted count.
+-- Each stall falls into a cycle that it leaves as it is.
+abbrev pub stalls_keep : List Bool → ℕ → Core → (ℕ → ℕ) → Type 0
+stalls_keep [] _ _ _ = true ≡ true
+stalls_keep (false ∷ gs) j c rd = (hold_core c ≡ c) × stalls_keep gs j c rd
+stalls_keep (true ∷ gs) j c rd = stalls_keep gs (suc j) (step_core_oracle c (rd j)).1 rd
+
+-- Filtering out such stalls yields `run_core_oracle` over the granted count.
 pub run_with_stalls_eq_run_core_oracle :
     (gs : List Bool) (j : ℕ) (c : Core) (rd : ℕ → ℕ)
+    → stalls_keep gs j c rd
     → run_with_stalls gs j c rd ≡ run_core_oracle (count_granted gs) j c rd
-run_with_stalls_eq_run_core_oracle [] _ _ _ = refl
-run_with_stalls_eq_run_core_oracle (false ∷ gs) j c rd =
-    run_with_stalls_eq_run_core_oracle gs j c rd
-run_with_stalls_eq_run_core_oracle (true ∷ gs) j c rd =
+run_with_stalls_eq_run_core_oracle [] _ _ _ _ = refl
+run_with_stalls_eq_run_core_oracle (false ∷ gs) j c rd h =
+    ap (λ (k : Core). run_with_stalls gs j k rd) h.0
+    ∙ run_with_stalls_eq_run_core_oracle gs j c rd h.1
+run_with_stalls_eq_run_core_oracle (true ∷ gs) j c rd h =
     let s1 = step_core_oracle c (rd j) in
-    let ih = run_with_stalls_eq_run_core_oracle gs (suc j) s1.1 rd in
+    let ih = run_with_stalls_eq_run_core_oracle gs (suc j) s1.1 rd h in
     ap (λ r. (s1.0 ∷ r.0, r.1)) ih
 
 -- Concrete single-cycle `Cpu::clock` contract combining RDY stall (read),
@@ -113,7 +122,7 @@ pub cpu_clock_granted_or_stalled :
       → official_pins_ok (abs_cpu c).mode (abs_cpu c).op ≡ true
       → cond (cond rdy true (bus_write (core_pins (abs_cpu c))))
           (abs_cpu c' ≡ core_clock_official (abs_cpu c) d)
-          (abs_cpu c' ≡ abs_cpu c)
+          (abs_cpu c' ≡ hold_core (abs_cpu c))
 unfolding cpu_quiet_latches
 cpu_clock_granted_or_stalled clock_fn hc hr hw c d true hq hnj hex hoff _ =
     let l : Lines = record { rdy = true; reset = false; irq = false; nmi = false } in
@@ -127,11 +136,11 @@ cpu_clock_granted_or_stalled clock_fn _ hr hw c d false hq hnj hex hoff hpok =
     let l : Lines = record { rdy = false; reset = false; irq = false; nmi = false } in
     let go : (w : Bool) → bus_write (core_pins (abs_cpu c)) ≡ w
         → cond w (abs_cpu (clock_fn c d l) ≡ core_clock_official (abs_cpu c) d)
-                 (abs_cpu (clock_fn c d l) ≡ abs_cpu c) =
+                 (abs_cpu (clock_fn c d l) ≡ hold_core (abs_cpu c)) =
       λ w hw_eq. elim w as (λ wv.
         bus_write (core_pins (abs_cpu c)) ≡ wv
         → cond wv (abs_cpu (clock_fn c d l) ≡ core_clock_official (abs_cpu c) d)
-                  (abs_cpu (clock_fn c d l) ≡ abs_cpu c)) [
+                  (abs_cpu (clock_fn c d l) ≡ hold_core (abs_cpu c))) [
         | true ↦ λ hwt.
             cpu_clock_rdy_write_refines_elim (abs_cpu c) (abs_cpu (clock_fn c d l))
               d false false false false
@@ -148,20 +157,22 @@ cpu_clock_granted_or_stalled clock_fn _ hr hw c d false hq hnj hex hoff hpok =
       ] hw_eq in
     go (bus_write (core_pins (abs_cpu c))) refl
 
--- Granted-cycle corollaries for all 151 official opcodes and NMI/IRQ/RESET.
+-- Granted-cycle corollaries for all 151 official opcodes and NMI/IRQ/RESET, with stalls in
+-- cycles that they leave as they are.
 pub official_with_stalls_eq_exec_instr :
     (gs : List Bool) (r : Regs) (rd : ℕ → ℕ) (instr : Instr)
     → r.x < 256 → r.y < 256 → r.pc < 65536
     → ((k : ℕ) → rd k < 256)
     → decode_official (rd 0) ≡ some instr
     → count_granted gs ≡ cycles_instr_bus r instr rd
+    → stalls_keep gs 0 (fetch_core r) rd
     → let out = run_with_stalls gs 0 (fetch_core r) rd in
       (out.0 ≡ trace_instr_bus r instr rd)
       × (out.1.phase ≡ PhFetch)
       × (core_regs out.1 ≡ exec_instr_bus r instr rd)
       × official_for_n_oracle (count_granted gs) 0 (fetch_core r) rd
-official_with_stalls_eq_exec_instr gs r rd instr hx hy hpc hrd hdec hlen =
-    let heq = run_with_stalls_eq_run_core_oracle gs 0 (fetch_core r) rd in
+official_with_stalls_eq_exec_instr gs r rd instr hx hy hpc hrd hdec hlen hkeep =
+    let heq = run_with_stalls_eq_run_core_oracle gs 0 (fetch_core r) rd hkeep in
     let hc = oracle_cycles_ok r rd instr hx hy hpc hrd hdec in
     let hcore = heq ∙ ap (λ n. run_core_oracle n 0 (fetch_core r) rd) hlen in
     (ap (λ p. p.0) hcore ∙ hc.0,
@@ -173,10 +184,11 @@ pub nmi_with_stalls_eq_exec_nmi :
     (gs : List Bool) (r : Regs) (rd : ℕ → ℕ)
     → r.s < 256 → r.p < 256 → r.pc < 65536
     → count_granted gs ≡ 7
+    → stalls_keep gs 0 (int_core IKNmi true r) rd
     → let out = run_with_stalls gs 0 (int_core IKNmi true r) rd in
       (out.0 ≡ trace_nmi r) × (out.1.phase ≡ PhFetch) × (core_regs out.1 ≡ exec_nmi_bus r rd)
-nmi_with_stalls_eq_exec_nmi gs r rd hs hp hpc hlen =
-    let hcore = run_with_stalls_eq_run_core_oracle gs 0 (int_core IKNmi true r) rd
+nmi_with_stalls_eq_exec_nmi gs r rd hs hp hpc hlen hkeep =
+    let hcore = run_with_stalls_eq_run_core_oracle gs 0 (int_core IKNmi true r) rd hkeep
                 ∙ ap (λ n. run_core_oracle n 0 (int_core IKNmi true r) rd) hlen in
     let hc = nmi_oracle_cycles_ok r rd hs hp hpc in
     (ap (λ p. p.0) hcore ∙ hc.0, ap (λ p. p.1.phase) hcore ∙ hc.1, ap (λ p. core_regs p.1) hcore ∙ hc.2)
@@ -185,10 +197,11 @@ pub irq_with_stalls_eq_exec_irq :
     (gs : List Bool) (r : Regs) (rd : ℕ → ℕ)
     → r.s < 256 → r.p < 256 → r.pc < 65536
     → count_granted gs ≡ 7
+    → stalls_keep gs 0 (int_core IKIrq false r) rd
     → let out = run_with_stalls gs 0 (int_core IKIrq false r) rd in
       (out.0 ≡ trace_irq r) × (out.1.phase ≡ PhFetch) × (core_regs out.1 ≡ exec_irq_bus r rd)
-irq_with_stalls_eq_exec_irq gs r rd hs hp hpc hlen =
-    let hcore = run_with_stalls_eq_run_core_oracle gs 0 (int_core IKIrq false r) rd
+irq_with_stalls_eq_exec_irq gs r rd hs hp hpc hlen hkeep =
+    let hcore = run_with_stalls_eq_run_core_oracle gs 0 (int_core IKIrq false r) rd hkeep
                 ∙ ap (λ n. run_core_oracle n 0 (int_core IKIrq false r) rd) hlen in
     let hc = irq_oracle_cycles_ok r rd hs hp hpc in
     (ap (λ p. p.0) hcore ∙ hc.0, ap (λ p. p.1.phase) hcore ∙ hc.1, ap (λ p. core_regs p.1) hcore ∙ hc.2)
@@ -197,10 +210,11 @@ pub reset_with_stalls_eq_exec_reset :
     (gs : List Bool) (r : Regs) (rd : ℕ → ℕ)
     → r.s < 256 → r.p < 256 → r.pc < 65536
     → count_granted gs ≡ 7
+    → stalls_keep gs 0 (int_core IKReset false r) rd
     → let out = run_with_stalls gs 0 (int_core IKReset false r) rd in
       (out.0 ≡ trace_reset r) × (out.1.phase ≡ PhFetch) × (core_regs out.1 ≡ exec_reset_bus r rd)
-reset_with_stalls_eq_exec_reset gs r rd hs hp hpc hlen =
-    let hcore = run_with_stalls_eq_run_core_oracle gs 0 (int_core IKReset false r) rd
+reset_with_stalls_eq_exec_reset gs r rd hs hp hpc hlen hkeep =
+    let hcore = run_with_stalls_eq_run_core_oracle gs 0 (int_core IKReset false r) rd hkeep
                 ∙ ap (λ n. run_core_oracle n 0 (int_core IKReset false r) rd) hlen in
     let hc = reset_oracle_cycles_ok r rd hs hp hpc in
     (ap (λ p. p.0) hcore ∙ hc.0, ap (λ p. p.1.phase) hcore ∙ hc.1, ap (λ p. core_regs p.1) hcore ∙ hc.2)

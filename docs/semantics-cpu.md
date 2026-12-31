@@ -32,9 +32,10 @@ changes.
 | [`specs/Instructions.antt`](../crates/cpu/specs/Instructions.antt) | 2 | 742 | Architectural state (`Regs`, `Mem`, `State`), 16-bit address arithmetic and addressing modes (including `JMP (ind)` page-wrap bug), `decode_official` for all 151 official opcodes, `exec_instr` (with `MJsr` reading `b2` from `m2` after both pushes), `step_official`, `exec_irq`, `exec_nmi`, `exec_reset`, and numeric tag mappings (`mode_tag`, `op_tag`, `official_mode_ok`, `official_op_ok`). |
 | [`specs/Cycles.antt`](../crates/cpu/specs/Cycles.antt) | 3 | 230 | `BusOp` (`Read addr` / `Write addr val`) and exact cycle-by-cycle `List BusOp` traces for every official instruction class and addressing mode (`trace_instr`, `trace_official`, `cycles_instr`), plus `trace_irq`, `trace_nmi`, and `trace_reset`. |
 | [`specs/Bus.antt`](../crates/cpu/specs/Bus.antt) | 3→2 | 355 | Stateful bus abstraction (`BusModel B`, `BoundedMem`), per-cycle read oracle (`oracle_of_impl`, `step_core_oracle`, `run_core_oracle`), bus-oracle traces and register transitions (`trace_instr_bus`, `exec_instr_bus`, `cycles_instr_bus`, `exec_nmi_bus`, `exec_irq_bus`, `exec_reset_bus`), `BusInstrOk`, and R1 `interim` predicates (`is_stack_addr`, `nonfinal_writes_transient`). |
-| [`specs/CycleStep.antt`](../crates/cpu/specs/CycleStep.antt) | 3 | 932 | Pure AnTT pin-level state machine (`Core`, `mk_core`, `core_matches`, `core_pins`, `core_pins_data_exact`, `core_clock_official`, `step_sys`, `run_cycles`) mirroring `Cpu::pins()` and `Cpu::clock()`, exported per-mode helpers, plus `unfoldable` wrapper predicates (`cpu_pins_refines`, `cpu_pins_exact` + `cpu_pins_exact_eq`, `cpu_clock_refines`, `cpu_clock_rdy_refines`, `cpu_clock_rdy_write_refines`, `cpu_clock_nmi_edge_refines`) and their `_elim` lemmas. |
+| [`specs/CycleStep.antt`](../crates/cpu/specs/CycleStep.antt) | 3 | 932 | Pure AnTT pin-level state machine (`Core`, `mk_core`, `core_matches`, `core_pins`, `core_pins_data_exact`, `core_clock_official`, `step_sys`, `run_cycles`) mirroring `Cpu::pins()` and `Cpu::clock()`, exported per-mode helpers, plus `unfoldable` wrapper predicates (`cpu_pins_refines`, `cpu_pins_exact` + `cpu_pins_exact_eq`, `cpu_clock_refines`, `cpu_clock_rdy_refines`, `cpu_clock_rdy_write_refines`, `cpu_clock_nmi_edge_refines`) and their `_elim` lemmas. It also defines what a held read leaves in the registers (`hold_core`). |
+| [`specs/Held.antt`](../crates/cpu/specs/Held.antt) | 3 | 0 | What follows from that definition; see [What a held read does](#what-a-held-read-does). |
 | [`specs/Refinement.antt`](../crates/cpu/specs/Refinement.antt) | 3→2 | 105 | Generic pure-memory refinement predicates (`PinOut`, `ImplRefinesPins`, `ImplRefinesClock`, `step_impl`, `run_impl_cycles`, `official_for_n`, `no_fetch_in_tail`, `ImplRefinesInstr`). |
-| [`specs/Interrupts.antt`](../crates/cpu/specs/Interrupts.antt) | 3 | 239 | Mathematical specification of NMI rising-edge latching (`sample_lines_spec`), IRQ level/masking (`poll_spec`, `poll_or_spec`), priority (`finish_decision_spec`), hijacking (`hijack_spec`), RDY read-only stalling (`rdy_halts_cycle`), the branch-delays-interrupt quirk (`rel_poll_on_step`), the 1-instruction `CLI`/`SEI`/`PLP` delay vs. immediate `RTI` (`poll_before_p_update`, `poll_after_p_update`), plus `unfoldable` code-tied predicates (`poll_decision_eq`, `poll_clock_decision_eq`, `hijack_step_ok`, `rel_no_poll_eq`, `rel_no_poll_clock_eq`). |
+| [`specs/Interrupts.antt`](../crates/cpu/specs/Interrupts.antt) | 3 | 239 | Mathematical specification of NMI rising-edge latching (`sample_lines_spec`), IRQ level/masking (`poll_spec`, `poll_or_spec`), priority (`finish_decision_spec`), hijacking (`hijack_spec`), RDY read-only stalling (`rdy_halts_cycle`), the latches after a held read (`hold_lat`), the branch-delays-interrupt quirk (`rel_poll_on_step`), the 1-instruction `CLI`/`SEI`/`PLP` delay vs. immediate `RTI` (`poll_before_p_update`, `poll_after_p_update`), plus `unfoldable` code-tied predicates (`poll_decision_eq`, `poll_clock_decision_eq`, `hijack_step_ok`, `rel_no_poll_eq`, `rel_no_poll_clock_eq`). |
 | [`specs/Live.antt`](../crates/cpu/specs/Live.antt) | 3 | 260 | Live-line single-cycle and multi-cycle semantics for arbitrary `RDY`, `NMI`, and `IRQ` (`reset = false`, `reset_prev = false`): `LiveCpu`, `LiveCycle`, `is_fetch`, `finish_live`, `exec_clock_live`, `int_clock_live`, `live_step_granted`, `live_step_official`, `live_run`, `live_run_raw`, `nmi_latch_after`, `irq_line_after`, `boundary_from_lat`, and `unfoldable` wrapper predicates `live_exec_ok` (+ `_elim`), `live_int_ok` (+ `_elim`), and `cpu_clock_live_refines` (+ `_elim`). |
 | [`specs/Theorems.antt`](../crates/cpu/specs/Theorems.antt) | Demo | 88 | Statements of three example theorems against the semantics (`ClcAdcImmTheorem`, `PhaPlaTheorem`, `TakenBranchNoCrossTheorem`). |
 | [`specs/Unofficial.antt`](../crates/cpu/specs/Unofficial.antt) | 2–3 | 1,457 | Batch 1 + Batch 2 stable unofficial opcodes (85 opcodes: `LAX`, `SAX`, `SLO`, `RLA`, `SRE`, `RRA`, `DCP`, `ISC`/`ISB`, 27 `NOP`s, `$EB` `SBC`, `ANC`, `ALR`, `ARR`, `AXS`/`SBX`): `UnoffOp`, `UnoffInstr`, `decode_unofficial`, `exec_unoff_instr`, `step_unofficial`, pure-memory and bus-oracle cycle traces (`trace_unoff_instr`, `trace_unoff_instr_bus`, `exec_unoff_instr_bus`), pin-level transition model (`exec_clock_unoff`, `core_clock_unoff`, `run_cycles_unoff`, `run_core_oracle_unoff`), refinement predicates, and opaque `ensures unoff` wrappers; plus Batch 3 (20 opcodes: 12 `JAM` + 8 unstable `ANE`/`LXA`/`LAS`/`SHA`/`TAS`/`SHY`/`SHX`): `ExtraOp`, `ExtraInstr`, `decode_extra`, `is_jam_opcode`, `is_extra_opcode`, `is_specified_opcode` (all 256 opcodes), `jam_trace`, `jam_clock_spec`, `exec_extra_instr`, `trace_extra_instr`, `prepare_sh_store_spec`, `exec_clock_extra`, `core_clock_extra`, and opaque `ensures batch3` wrappers (`prepare_sh_store_ok`, `exec_clock_extra_ok`, `cpu_clock_extra_op_refines`). |
@@ -57,9 +58,10 @@ changes.
 | [`proofs/CycleProofs.antt`](../crates/cpu/proofs/CycleProofs.antt) | 3,030 | Proves the AnTT pin-level machine (`CycleStep.antt`) emits the exact `List BusOp` trace (`Cycles.antt`) and ends in `PhFetch` with the exact architectural state (`Instructions.antt`) for all 20 official addressing modes (now with **no** `MJsr` non-aliasing premise), unified in `official_cycles_ok`, plus `irq_cycles_ok`, `nmi_cycles_ok`, and `reset_cycles_ok`. |
 | [`proofs/BusProofs.antt`](../crates/cpu/proofs/BusProofs.antt) | 1,880 | Proves `run_impl_bus_refines_run_core_oracle`, `no_fetch_to_official_for_n_oracle`, `oracle_of_impl_lt`, all 20 official mode theorems (`imp_acc_oracle_ok`..`brk_oracle_ok`), `oracle_cycles_ok`, `official_impl_bus_eq_exec_instr` (arbitrary stateful `BusModel B`, **no** `official_for_n` premise, **no** `MJsr` premise), plus 7-cycle `nmi_impl_bus_eq_exec_nmi`, `irq_impl_bus_eq_exec_irq`, and `reset_impl_bus_eq_exec_reset`. |
 | [`proofs/InterimProofs.antt`](../crates/cpu/proofs/InterimProofs.antt) | 197 | Proves R1 `interim`: `stack_addr_is_stack`, `stack_addr_mod_2048`, `interim_access_tail_ok`, `interim_instr_bus_ok` (all 20 official modes / 151 opcodes), `interim_nmi_ok`, `interim_irq_ok`, and `interim_reset_ok`. |
-| [`proofs/GrantedProofs.antt`](../crates/cpu/proofs/GrantedProofs.antt) | 374 | Proves granted-cycle execution with interleaved RDY read stalls (`run_with_stalls_eq_run_core_oracle`, `cpu_clock_granted_or_stalled`, `{official,nmi,irq,reset}_with_stalls_eq_exec_*`) and static-`Mem` bridges (`jsr_pc_high_safe_non_alias`, `mem_write_stack_ne_vec`, `exec_{nmi,irq,reset}_bus_eq_exec_*`, `oracle_agrees_with_mem`, `exec_instr_bus_eq_exec_instr_mem`). |
+| [`proofs/GrantedProofs.antt`](../crates/cpu/proofs/GrantedProofs.antt) | 374 | Proves granted-cycle execution with interleaved RDY read stalls that leave the registers as they are (`run_with_stalls_eq_run_core_oracle`, `{official,nmi,irq,reset}_with_stalls_eq_exec_*`, with the premise `stalls_keep`), one cycle of `Cpu::clock` with any stall (`cpu_clock_granted_or_stalled`), and static-`Mem` bridges (`jsr_pc_high_safe_non_alias`, `mem_write_stack_ne_vec`, `exec_{nmi,irq,reset}_bus_eq_exec_*`, `oracle_agrees_with_mem`, `exec_instr_bus_eq_exec_instr_mem`). |
 | [`proofs/RefinementProofs.antt`](../crates/cpu/proofs/RefinementProofs.antt) | 884 | Proves `step_impl_refines_step_sys`, `run_impl_refines_run_cycles`, `no_fetch_to_official_for_n`, and `official_impl_eq_exec_instr` (pure memory, **no** `MJsr` premise), plus structural lemmas `exec_clock_preserves_mode_op`, `exec_clock_with_ik`, and `exec_clock_nj`. |
-| [`proofs/CpuRefinement.antt`](../crates/cpu/proofs/CpuRefinement.antt) | 396 | Instantiates the refinement theorems on `crates/cpu`'s concrete types (`Cpu`, `Pins`, `Lines`): `cpu_official_bus_eq_exec_instr`, `cpu_nmi_bus_eq_exec_nmi`, `cpu_irq_bus_eq_exec_irq`, `cpu_reset_bus_eq_exec_reset`, `cpu_rdy_stall_repeats_read`, `cpu_nmi_edge_exec_deferred`, `cpu_nmi_pending_survives_fetch`, `mem_bus_model` (`step_impl_bus_mem_eq`, `run_impl_bus_mem_eq`), and `cpu_official_mem_eq_exec_instr`. |
+| [`proofs/CpuRefinement.antt`](../crates/cpu/proofs/CpuRefinement.antt) | 396 | Instantiates the refinement theorems on `crates/cpu`'s concrete types (`Cpu`, `Pins`, `Lines`): `cpu_official_bus_eq_exec_instr`, `cpu_nmi_bus_eq_exec_nmi`, `cpu_irq_bus_eq_exec_irq`, `cpu_reset_bus_eq_exec_reset`, `cpu_rdy_held_reads_again`, `cpu_rdy_stall_repeats_read`, `cpu_nmi_edge_exec_deferred`, `cpu_nmi_pending_survives_fetch`, `mem_bus_model` (`step_impl_bus_mem_eq`, `run_impl_bus_mem_eq`), and `cpu_official_mem_eq_exec_instr`. |
+| [`proofs/HoldContracts.antt`](../crates/cpu/proofs/HoldContracts.antt) | 0 | Proves the contracts of `hold.rt`, and that `Cpu::clock` hands them on in a held cycle. |
 | [`proofs/InterruptProofs.antt`](../crates/cpu/proofs/InterruptProofs.antt) | 140 | Proves 19 control-line properties: the original 14 plus `nmi_edge_deferred_to_next_instr`, `cli_plp_delays_irq_enable`, `sei_plp_delays_irq_mask`, `rti_clears_i_takes_effect_immediately`, and `rti_sets_i_takes_effect_immediately`. |
 | [`proofs/LiveContracts.antt`](../crates/cpu/proofs/LiveContracts.antt) | 1,204 | Discharges all 30 `ensures live` contract goals (`interrupts-int_clock-returns-clause-live`, `modes-exec_clock-returns-clause-live`, all 25 `modes-*-returns-clause-live`, `impl-Cpu-clock-returns-then-reset_edge-clause-live`, `impl-Cpu-clock-returns-then-not-write-clause-live`, and `impl-Cpu-clock-returns-clause-live`), proved at `2447f6e4cf60569ca8c5fc509873c3d9551d692b`. |
 | [`proofs/Theorems.antt`](../crates/cpu/proofs/Theorems.antt) | 92 | Proves `ClcAdcImmTheorem`, `PhaPlaTheorem`, and `TakenBranchNoCrossTheorem`. |
@@ -178,9 +180,11 @@ such as `crates/nes`'s `Nes::cycle` clean):
 1. `cpu_clock_refines`: under quiet lines and quiet latches, maps related states to related
    states via `core_clock_official`, preserves `quiet_latches`, and preserves `is_official_exec`
    whenever the next phase is `Phase::Exec`.
-2. `cpu_clock_rdy_refines`: while `rdy = false` and `reset = false` on a read cycle, leaves
-   `Core` unchanged (so `Cpu::pins` repeats the exact same read address with `write = false`),
-   preserves `run_nmi`/`run_irq`, and continues sampling interrupt lines.
+2. `cpu_clock_rdy_refines`: while `rdy = false` and `reset = false` on a read cycle, turns
+   `Core` into `hold_core` of it, preserves `run_nmi`/`run_irq`, and continues sampling
+   interrupt lines, with `hold_irq_line` for the IRQ detector. The next cycle reads again. In most
+   cycles `hold_core` changes nothing, and `Cpu::pins` repeats the same address;
+   [What a held read does](#what-a-held-read-does) lists the others.
 3. `cpu_clock_nmi_edge_refines`: (a) on a `PhExec` cycle with no previously pending NMI/IRQ,
    `exec_clock` runs before `sample_lines`, so a rising NMI edge during an instruction's last
    cycle finishes into `PhFetch` while setting `nmi_pending = true`; (b) on a `PhFetch` cycle
@@ -212,11 +216,15 @@ was removed from `finish_instruction`):
 - [`src/interrupts.rt`](../crates/cpu/src/interrupts.rt): `sample_lines`, `poll`, `poll_or`, and
   `finish_instruction` carry `ensures` clauses referencing `specs.interrupts.{sample_lines_spec,
   poll_spec, poll_or_spec, finish_decision_spec}` directly. `vector_low`, `int_pins`, `int_clock`,
+  `hold_vector`,
   `jam_pins`, and `jam_clock` carry `ensures` clauses referencing `specs.cycle_step`.
   **Model-only (not formally tied to `src/`):** `hijack_spec`, `rdy_halts_cycle`, and
   `rel_poll_on_step` in `specs/Interrupts.antt` are proved only inside
-  `proofs/InterruptProofs.antt`. (Separately, RDY read-only stalling on `Cpu::clock` is proved
-  directly via `cpu_clock_rdy_refines` and `cpu_rdy_stall_repeats_read`.)
+  `proofs/InterruptProofs.antt`. (Separately, what `Cpu::clock` does while RDY is low is proved
+  directly: `cpu_clock_rdy_refines` and `cpu_rdy_held_reads_again` for each held read, and
+  `cpu_rdy_stall_repeats_read` where it leaves the registers as they are.)
+- [`src/hold.rt`](../crates/cpu/src/hold.rt): all functions, with the rules `held_*` of
+  `specs.cycle_step`.
 - [`src/lib.rt`](../crates/cpu/src/lib.rt): `Cpu::pins` (`cpu_pins_refines`) and `Cpu::clock`
   (`cpu_clock_refines × cpu_clock_rdy_refines × cpu_clock_nmi_edge_refines`; `Cpu::power_on`
   retains its existing `bit_and result.p 0x30 ≡ 0x20` contract).
@@ -248,8 +256,8 @@ was removed from `finish_instruction`):
 | **Official `PULL`** | `PLA` (`$68`), `PLP` (`$28`) | 2 | **Proved** | `pull_oracle_ok` → `cpu_official_bus_eq_exec_instr`; `pull_cycles_ok` → `cpu_official_mem_eq_exec_instr` |
 | **Official `BRK`** | `BRK` (`$00`) | 1 | **Proved** | `brk_oracle_ok` → `cpu_official_bus_eq_exec_instr`; `brk_cycles_ok` → `cpu_official_mem_eq_exec_instr` |
 | **Total official opcodes** (includes all **110** opcodes executed by Super Mario Bros.) | All 20 official modes | **151** | **Proved** (bus oracle with NO `official_for_n` and NO `MJsr` premise; pure memory with NO `MJsr` premise) | `official_impl_bus_eq_exec_instr` / `cpu_official_bus_eq_exec_instr` & `official_impl_eq_exec_instr` / `cpu_official_mem_eq_exec_instr` |
-| **`IRQ`, `NMI`, `RESET`** (7 cycles each) | Hardware sequences | — | **Proved** (bus oracle 7-cycle entry + `Cpu::clock` contract + granted-cycle stalls) | `{nmi,irq,reset}_impl_bus_eq_exec_*` / `cpu_{nmi,irq,reset}_bus_eq_exec_*`, `{nmi,irq,reset}_with_stalls_eq_exec_*`, `cpu_nmi_edge_exec_deferred`, `cpu_nmi_pending_survives_fetch` |
-| **`RDY` stall (reads) & pass-through (writes)** | Control line | — | **Proved** (on `Cpu::clock` & `Cpu::pins` contracts) | `cpu_clock_rdy_refines`, `cpu_rdy_stall_repeats_read`, `cpu_clock_rdy_write_refines`, `cpu_clock_granted_or_stalled` |
+| **`IRQ`, `NMI`, `RESET`** (7 cycles each) | Hardware sequences | — | **Proved** (bus oracle 7-cycle entry + `Cpu::clock` contract + stalls before the last cycle) | `{nmi,irq,reset}_impl_bus_eq_exec_*` / `cpu_{nmi,irq,reset}_bus_eq_exec_*`, `{nmi,irq,reset}_with_stalls_eq_exec_*`, `cpu_nmi_edge_exec_deferred`, `cpu_nmi_pending_survives_fetch` |
+| **`RDY` stall (reads) & pass-through (writes)** | Control line | — | **Proved** (on `Cpu::clock` & `Cpu::pins` contracts) | `cpu_clock_rdy_refines` (any held read: `hold_core`), `cpu_rdy_held_reads_again` (the next cycle reads), `cpu_rdy_stall_repeats_read` (at the same address, where `hold_core` changes nothing), `cpu_clock_rdy_write_refines`, `cpu_clock_granted_or_stalled`. See [What a held read does](#what-a-held-read-does) |
 | **`Cpu::pins` determinism (all 256 opcodes)** | Bus pins | — | **Proved unconditionally** (including `OP_SAX` and suppressed `Reset` push data) | `cpu_pins_exact`, `cpu_pins_exact_elim`, `cpu_pins_exact_eq` |
 | **`sample_lines`, `poll`, `poll_or`, `finish_instruction`** | Control-line helpers | — | **Code-tied to `specs/Interrupts.antt`** | `ensures` in `src/interrupts.rt` + `proofs/Lib.antt` |
 | **`CLI`/`SEI`/`PLP` delay, `RTI` immediate effect, hijacking, branch no-poll** | Interrupt decisions | — | **Code-tied to `src/`** (`ensures poll_i`, `ensures hijack`, `ensures rel_no_poll` on `modes.rt`, `interrupts.rt`, and `Cpu::clock`) | `poll_decision_eq`, `poll_clock_decision_eq`, `hijack_step_ok`, `rel_no_poll_eq`, `rel_no_poll_clock_eq` |
@@ -264,9 +272,9 @@ was removed from `finish_instruction`):
 | `CpuPinsPure` (in `crates/nes`) | `CycleStep.cpu_pins_exact`, `cpu_pins_exact_elim`, `cpu_pins_exact_eq` on `Cpu::pins` (unconditional; models `OP_SAX` and `Reset` steps 2–4 suppressed push bytes in `core_pins_data_exact`) | **Proved on executable** | Call `cpu_pins_exact_eq` to equate the two `self.cpu.pins()` calls in `Nes::cycle` |
 | `interim` | `Bus.is_stack_addr`, `Bus.nonfinal_writes_transient`; `InterimProofs.{stack_addr_is_stack, stack_addr_mod_2048, interim_access_tail_ok, interim_instr_bus_ok, interim_nmi_ok, interim_irq_ok, interim_reset_ok}` | **Proved on `trace_instr_bus` (all 151 opcodes) and `trace_{nmi,irq,reset}`** | Connect `grant w.here.n = [ op ]` to the matching index in `trace_instr_bus` and prove RAM read fidelity on the preceding RMW read |
 | `decode` | `DecodeProofs.{decode-addr_mode-returns, decode-opcode_op-returns, decode_official_is_exec}` against `decode_official` | **Proved on executable** | Show `mem r.pc` matches the fetched opcode byte returned by the console bus |
-| `bus` | `BusProofs.{official_impl_bus_eq_exec_instr, {nmi,irq,reset}_impl_bus_eq_exec_*}`, `CpuRefinement.{cpu_official_bus_eq_exec_instr, cpu_{nmi,irq,reset}_bus_eq_exec_*}`, `GrantedProofs.{run_with_stalls_eq_run_core_oracle, cpu_clock_granted_or_stalled, {official,nmi,irq,reset}_with_stalls_eq_exec_*}` | **Proved (granted-cycle oracle, RDY read stalls & write pass-through)** | Tie `nes`'s `dma_step` bus owner to the boolean grant schedule `gs` and `oracle_agrees_with_mem` for static `Mem` |
+| `bus` | `BusProofs.{official_impl_bus_eq_exec_instr, {nmi,irq,reset}_impl_bus_eq_exec_*}`, `CpuRefinement.{cpu_official_bus_eq_exec_instr, cpu_{nmi,irq,reset}_bus_eq_exec_*}`, `GrantedProofs.{run_with_stalls_eq_run_core_oracle, cpu_clock_granted_or_stalled, {official,nmi,irq,reset}_with_stalls_eq_exec_*}` | **Proved (granted-cycle oracle, RDY read stalls that leave the registers as they are, `stalls_keep`, & write pass-through)** | Tie `nes`'s `dma_step` bus owner to the boolean grant schedule `gs` and `oracle_agrees_with_mem` for static `Mem` |
 | `registers` | `BusProofs` / `CpuRefinement` bus-oracle theorems + `GrantedProofs.{jsr_pc_high_safe_non_alias, mem_write_stack_ne_vec, exec_{nmi,irq,reset}_bus_eq_exec_*, oracle_agrees_with_mem, exec_instr_bus_eq_exec_instr_mem}` | **Proved (bus oracle + static-`Mem` bridge under `oracle_agrees_with_mem` and `32768 ≤ pc ≤ 65533` for `MJsr`)** | Supply `oracle_agrees_with_mem` from `nes`/`cart`/`pads` (and safety-check exclusions for `$4016` double-reads/RMW, which violate static `Mem`) |
-| `interrupt` | Code-tied `ensures` on `src/interrupts.rt`, `src/modes.rt`, and `Cpu::clock`: `sample_lines_spec`, `poll_spec`, `poll_or_spec`, `finish_decision_spec`, `poll_clock_decision_eq` (`CLI`/`SEI`/`PLP` delay vs. `RTI` immediate), `hijack_step_ok` (cycles 1–4 of `BRK`/`IRQ` hijack to `$FFFA/$FFFB` preserving `int_kind`; cycle 5+ leaves pending; `RESET` never hijacked), `rel_no_poll_clock_eq` (same-page taken branch skips step-2 poll), `cpu_clock_rdy_refines` (read stall), `cpu_clock_rdy_write_refines` (write pass-through), `cpu_clock_nmi_edge_refines` (edge deferral); plus `InterruptProofs` | **Proved on executable** | Compose with PPU NMI generation and L's `nmi_inhibit` / `Permitted` guard (R1's safety check excludes `SEI`/`PLP` accepting a pending IRQ and hijacked `BRK`) |
+| `interrupt` | Code-tied `ensures` on `src/interrupts.rt`, `src/modes.rt`, and `Cpu::clock`: `sample_lines_spec`, `poll_spec`, `poll_or_spec`, `finish_decision_spec`, `poll_clock_decision_eq` (`CLI`/`SEI`/`PLP` delay vs. `RTI` immediate), `hijack_step_ok` (cycles 1–4 of `BRK`/`IRQ` hijack to `$FFFA/$FFFB` preserving `int_kind`; cycle 5+ leaves pending; `RESET` never hijacked; after a held last read a pending NMI starts its own sequence at once), `rel_no_poll_clock_eq` (same-page taken branch skips step-2 poll), `cpu_clock_rdy_refines` (held read, with the IRQ that its polls keep), `cpu_clock_rdy_write_refines` (write pass-through), `cpu_clock_nmi_edge_refines` (edge deferral); plus `InterruptProofs` | **Proved on executable** | Compose with PPU NMI generation and L's `nmi_inhibit` / `Permitted` guard (R1's safety check excludes `SEI`/`PLP` accepting a pending IRQ and hijacked `BRK`) |
 
 ### Premises in plain words
 
@@ -475,18 +483,30 @@ and [`specs/Ops.antt`](../crates/cpu/specs/Ops.antt) (keeping `decode_unofficial
   - `modes-{zp,zpi,abs,abi,izx,izy}_{r,w,rmw}-returns-clause-live`
 - **Static bridge note:** R1 already defines `R1Bus.both` on its own side; this crate keeps
   `exec_instr_bus_eq_exec_instr_mem` and `*_with_stalls_eq_exec_*` without adding a third bridge.
+  The latter speak of stalls that leave the registers as they are (`stalls_keep`).
 - **Full live-line suite proved and tested (`sem-cpu7` item 0, snapshot `20479c438cbfdc6de577cc15af1916a4c53bae9c`):**
   [`proofs/LiveProofs.antt`](../crates/cpu/proofs/LiveProofs.antt) proves:
-  - Lockstep & RDY: `run_impl_live_refines_live_run`, `cpu_rdy_stall_live_ok`, `cpu_rdy_write_live_ok`.
+  - Lockstep: `run_impl_live_refines_live_run`.
+  - RDY in one cycle: `cpu_rdy_held_live_ok` for any held read, `cpu_rdy_stall_live_ok` for one in a
+    `quiet` cycle, which is the same read again, and `cpu_rdy_write_live_ok`.
+  - RDY low for any number of cycles: `live_run_held_then_granted`. The access that the trace gets is
+    the one of `core_after_stalls`, and the latches are `lat_after_stalls`.
+    `live_run_kept_then_granted` (the registers stay) and `live_run_stalls_then_granted` (`quiet`)
+    are its simpler cases.
   - Stream/latch helpers: `lat_after_cycles_append`, `lat_after_cycles_nmi_irq`, `live_run_append`,
-    `live_run_raw_append`, `live_run_stalls_then_granted`, `exec_clock_live_preserves_reset_prev`,
+    `live_run_raw_append`, `exec_clock_live_preserves_reset_prev`,
     `int_clock_live_preserves_reset_prev`, `live_run_exec_core`, `core_clock_fetch_eq`.
-  - Official non-branch instructions (all 18 modes, 142 opcodes): `official_nonbranch_live_ok`,
-    `cli_sei_plp_poll_old_i_live`, `rti_poll_restored_i_live`.
-  - Relative branches (all 8 opcodes): `rel_live_ok`, `rel_taken_same_page_live_ok`,
-    `rel_taken_cross_page_live_ok`.
+  - Official non-branch instructions (all 18 modes, 142 opcodes): `official_nonbranch_live_ok`, with
+    stalls in quiet cycles (`stalls_where quiet`), `cli_sei_plp_poll_old_i_live`,
+    `rti_poll_restored_i_live`.
+  - Relative branches (all 8 opcodes), with stalls anywhere: `rel_live_ok`,
+    `rel_taken_same_page_live_ok`, `rel_taken_cross_page_live_ok`. The poll sees `lat_after_stalls`,
+    and the last access of a branch into another page is the one of the registers after its stalls.
   - Interrupt & BRK 7-cycle sequences (with step-3 hijacking): `int_live_pre_hijack`,
-    `int_live_post_hijack`, `nmi_live_ok`, `irq_live_ok`, `reset_live_ok`, `brk_live_ok`.
+    `int_live_post_hijack`, `nmi_live_ok`, `irq_live_ok`, `reset_live_ok`, `brk_live_ok`, with no
+    stall in the last cycle (`stalls_where keeps`). With a stall there too,
+    `int_live_post_hijack_held` gives the same accesses and registers, and leaves open whether the
+    handler or the sequence of an NMI comes next.
   - IRQ-masked corollary: `live_run_irq_irrel`.
 
 ## What a held read does
@@ -508,6 +528,35 @@ each of its cycles, and `crates/cpu/src/hold.rt` follows them:
 its cycles, with an IRQ or an NMI coming in each cycle as well, an NMI in each cycle of an IRQ's sequence and the reverse,
 and 20,000 random programs with all three lines moving. `tools/hwtests/holds.py` makes the expected values. ANE and LXA are left
 out, because their results differ from chip to chip.
+
+**The definitions.** `hold_core` in [`CycleStep`](../crates/cpu/specs/CycleStep.antt) says what a held cycle leaves in the
+registers. It can change P (rule 2, CLI), PC, the step, and the high byte of the address with its page-crossing bit (rule 1), and
+the step of an interrupt sequence (rule 3: step 7 is the last cycle once it has been held, and `late_nmi` what it does). `hold_lat` in
+[`Interrupts`](../crates/cpu/specs/Interrupts.antt) says the same for the latches, with `hold_irq_line` for the requests that rule 2
+keeps. The functions of `hold.rt` ensure these rules, `Cpu::clock` hands them on in its clauses `cpu_clock_rdy_refines` and
+`cpu_clock_held`, and `live_step_official` uses them for every held cycle.
+
+**What follows from them.** [`Held`](../crates/cpu/specs/Held.antt) proves that
+
+- the next cycle reads again (`hold_reads`), so that a stall can last for any number of cycles;
+- a cycle held twice is as if held once, as long as the lines stay (`hold_twice`, `hold_irq_twice`, `hold_lat_twice`);
+- nothing changes in the registers at an opcode fetch, in a jam, and in an interrupt sequence before its last cycle (`hold_fetch`,
+  `hold_jammed`, `hold_int`). In an instruction something changes in three cases only: a dummy read whose page is still to be
+  corrected, the last cycle of a branch into the next page, and the poll of CLI (`hold_exec`).
+
+[`BoundaryFacts`](../crates/cpu/specs/BoundaryFacts.antt) adds that a held cycle reads no stale field of the sequencer (`hold_core_eq`,
+`hold_irq_eq`), and that it neither begins nor ends an instruction (`hold_boundary`).
+
+**What a stall can change for a whole instruction.** The CPU's own accesses are the same as without stalls, but for the address of a
+dummy read that a stall has moved, and an interrupt can be taken that the poll of an instruction without stalls misses. So the theorems that
+say "stalls don't show" have a premise on the held cycles: `keeps c` (`hold_core c` is `c`), or `quiet c` (and the instruction
+doesn't poll in it either), for each held cycle of the run (`stalls_where` in
+[`LiveFacts`](../crates/cpu/specs/LiveFacts.antt), `stalls_keep` in [`GrantedProofs`](../crates/cpu/proofs/GrantedProofs.antt)).
+The theorems without such a premise are listed under [Live-line execution](#live-line-execution-sem-cpu6).
+
+`hold_moves c` says that the read of `c` still has its old address and moves if it is held, and `hold_moved c` that it has moved.
+`crates/lift` counts such a read once, in the cycle in which the pins have its old address: `grant` in
+[`R1.antt`](../crates/lift/specs/R1.antt). So a trace has the accesses of an instruction without stalls, whatever a DMA does in between.
 
 **One known difference.** While an interrupt sequence pushes P and reads the low byte of the vector, the chip's edge detector
 for /NMI stands still. A pulse that begins and ends in these two cycles is lost, and ratnes takes it. No console can make such a
@@ -534,7 +583,7 @@ for the console.
   An RDY stall on a read needs none of those three grant conditions.
   A write can proceed even with RDY low.
 
-The `live` and `held` clauses fix the core and interrupt latches.
+The `live` and `held` clauses fix the core and interrupt latches, `held` with `hold_core` and `hold_lat`.
 The `extra` clause fixes `ane_const`, `lxa_const` and `rdy_dropped`.
 The latter can change while a read repeats. See
 [`ExtraContracts`](../crates/cpu/proofs/ExtraContracts.antt) for the
@@ -553,9 +602,11 @@ initial state.
 instruction proofs from the canonical fetch or interrupt core to a
 boundary that can still hold stale sequencer fields. Its results cover
 granted cycle counts, oracle reads, writes of a proper prefix and IRQ
-exclusion at accepted boundaries. The IRQ results require their stated
-poll and latch conditions. In particular, the final I bit alone does
-not settle an earlier interrupt poll.
+exclusion at accepted boundaries. The first three hold with stalls that
+leave the registers as they are (`stalls_where keeps`). The IRQ results
+require their stated poll and latch conditions, and the one on
+instructions also that the stalls fall into quiet cycles. In particular,
+the final I bit alone does not settle an earlier interrupt poll.
 
 [`ClockTests`](../tests/test_cpu.py) exercises `sync`, both RESET bits
 and the RDY latch with a synthetic state for every phase, addressing
@@ -625,7 +676,7 @@ latch in `Cpu` feeds back into future execution, including `ane_const` and `lxa_
 | `mode ≤ 34`, `op ≤ 75`, `step ≤ 7` | Already enforced as `ghost` invariants on private `Seq` (`valid_mode`, `valid_op`, `valid_step`), preserved unconditionally across every `Cpu` method. |
 | `pc < 2 ^ 16` | Guaranteed unconditionally by `pc: u16` (`known.ranges.cpu-pc`). |
 | `(p & 0x30) == 0x20` | **Blocked as a `pub ghost` field on `Cpu`**: `tools/cpucheck/src/main.rt:214` writes `cpu.p = norm_p(case.init_p)` directly with its own uncontracted `norm_p`, so adding `pub ghost valid_p` on `Cpu` fails `//tools/cpucheck:cpucheck`'s theorem check (outside the files owned by this pass). Inside `crates/cpu`, `Cpu::power_on`, `ops::norm_p`, `ops::set_flag`, and `state::load` all establish/preserve `(p & 0x30) == 0x20`, and `modes::rti_clock` / `modes::pull_clock` assign `norm_p(data)`. |
-| Cross-field phase coherence | `load` validates per-field bounds only (matching [savestate-format.md](savestate-format.md)). Unreachable combinations such as `Phase::Exec` with `mode == MODE_BRK`/`MODE_JAM`, `Phase::Fetch` with `step != 0`, `Phase::Exec` with `step == 0`, `Phase::Interrupt` with `step == 7`, or `Phase::Jammed` with `step ∈ {0, 6, 7}` pass `load`, but cannot panic because `crates/cpu` is `#![total]`. They were left as documented rather than tightening `load`. |
+| Cross-field phase coherence | `load` validates per-field bounds only (matching [savestate-format.md](savestate-format.md)). Unreachable combinations such as `Phase::Exec` with `mode == MODE_BRK`/`MODE_JAM`, `Phase::Fetch` with `step != 0`, `Phase::Exec` with `step == 0` in a mode other than an indexed load, or `Phase::Jammed` with `step ∈ {0, 6, 7}` pass `load`, but cannot panic because `crates/cpu` is `#![total]`. (`Phase::Exec` at step 0 of an indexed load and `Phase::Interrupt` at step 7 are reachable: a held read leaves them.) They were left as documented rather than tightening `load`. |
 
 ### Theorems proved
 

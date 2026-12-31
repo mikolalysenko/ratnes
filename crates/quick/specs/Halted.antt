@@ -1,15 +1,18 @@
 -- What `Cpu::clock` does to a processor that waits: RDY is low in a cycle in which it reads.
 --
--- It samples its lines and stays where it is (`halted_is`), so that a second such cycle with the same
--- lines changes nothing (`halted_again`). The last part has a lemma for each promise of `Cpu::clock`
--- that says something of such a cycle, under the name that it has in `ClockHolds.antt`.
+-- It samples its lines and does the little that `hold_core` and `hold_lat` say (`halted_is`), and a
+-- second such cycle with the same lines changes nothing more (`halted_again`). The last part has a
+-- lemma for each promise of `Cpu::clock` that says something of such a cycle, under the name that it
+-- has in `ClockHolds.antt`.
 --
 -- Sources:
+-- - `crates/cpu/specs/Held.antt`
 -- - https://www.nesdev.org/wiki/DMA
 -- - https://www.nesdev.org/wiki/CPU_interrupts
 
 from Prim.Native.Nat use ℕ
-from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌, ◌||◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from Rattle.cpu.types use Cpu, Lines
 from Rattle.cpu.specs.ClockFn use
@@ -18,11 +21,11 @@ from Rattle.cpu.specs.ClockFn use
 from Rattle.cpu.specs.CycleStep use
     Core, CpuPhase, PhExec, PhFetch, PhInterrupt, PhJammed, bus_write, core_pins,
     cpu_clock_nmi_edge_refines, cpu_clock_rdy_refines, cpu_clock_rdy_write_refines,
-    cpu_clock_refines, is_official_exec
-from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, sample_lines_spec
-from Rattle.cpu.specs.Live use
-    LiveCpu, cpu_clock_live_refines, live_step_granted, live_step_official
-from Rattle.cpu.specs.LiveFacts use abs_cpu, lat_of_cpu
+    cpu_clock_refines, held_fixes, held_step, hold_core, hold_step, is_official_exec
+from Rattle.cpu.specs.Held use hold_lat_twice, hold_reads, hold_twice
+from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, hold_lat
+from Rattle.cpu.specs.Live use LiveCpu, cpu_clock_live_refines, live_step_granted
+from Rattle.cpu.specs.LiveFacts use abs_cpu, lat_of_cpu, live_step_held
 from Rattle.cpu.specs.Unofficial use cpu_clock_extra_op_refines, cpu_clock_unoff_refines
 from Rattle.nes.specs.NesCycle use CpuClockOf
 
@@ -41,47 +44,71 @@ waiting irq nmi = record { irq = irq; nmi = nmi; rdy = false; reset = false }
 abbrev pub Reads : Cpu → Type 0
 Reads c = (c.reset_prev ≡ false) × (bus_write (core_pins (abs_cpu c)) ≡ false)
 
-held_step : (k : Core) (lat : IntLatches) (d : ℕ) (ls : LinesState)
-    → ls.rdy ≡ false
-    → bus_write (core_pins k) ≡ false
-    → live_step_official (record { core = k; lat = lat }) d ls
-      ≡ record { core = k; lat = sample_lines_spec lat ls }
-held_step k lat d ls hr hw =
-    cond_true (not ls.rdy && not (bus_write (core_pins k))) _ _ (λ i. not (hr i) && not (hw i))
-
 pub halted_is : (c : Cpu) (d : ℕ) (irq nmi : Bool) → Reads c
     → let z = cpu_clock_fn c d (waiting irq nmi) in
-      (abs_cpu z ≡ abs_cpu c)
-      × (lat_of_cpu z ≡ sample_lines_spec (lat_of_cpu c) (lines_state_of (waiting irq nmi)))
+      (abs_cpu z ≡ hold_core (abs_cpu c))
+      × (lat_of_cpu z ≡ hold_lat (abs_cpu c) (lat_of_cpu c) (lines_state_of (waiting irq nmi)))
 halted_is c d irq nmi (hr, hw) =
     let lines = waiting irq nmi in
+    let st : LiveCpu = record { core = abs_cpu c; lat = lat_of_cpu c } in
     let h = cpu_clock_fn_abs_live c d lines refl hr in
-    let e = held_step (abs_cpu c) (lat_of_cpu c) d (lines_state_of lines) refl hw in
+    let e = live_step_held st d (lines_state_of lines) hw in
     (h.0 ∙ ap (λ (s : LiveCpu). s.core) e, h.1 ∙ ap (λ (s : LiveCpu). s.lat) e)
 
-sampled_twice : (lat : IntLatches) (ls : LinesState)
-    → sample_lines_spec (sample_lines_spec lat ls) ls ≡ sample_lines_spec lat ls
-sampled_twice lat ls =
-    let same : (n : Bool) (x : Bool) → cond (n && not n) true x ≡ x = λ n x.
-      elim n as (λ (n : Bool). cond (n && not n) true x ≡ x) [ true ↦ refl | false ↦ refl ] in
-    λ i. record (sample_lines_spec lat ls) {
-      nmi_pending = same ls.nmi (cond (ls.nmi && not lat.nmi_prev) true lat.nmi_pending) i;
-    }
+-- Whether the dummy read of an indexed store meets RDY low, and what is remembered of it.
+abbrev store_waits : ℕ → ℕ → Bool
+store_waits m s = ((eqb m 14 || eqb m 17) && eqb s 3) || (eqb m 23 && eqb s 4)
 
--- Whether an indexed read has met RDY low is remembered once.
+abbrev marked : Core → Bool → Bool
+marked k old = elim k.phase [
+  | PhExec ↦ cond (store_waits k.mode k.step) true old
+  | _ ↦ old
+]
+
+waits_mark : (k : Core) (old p : Bool)
+    → bus_write (core_pins k) ≡ false
+    → next_rdy_dropped k old false false p ≡ marked k old
+waits_mark k old p hw = cond_true (not (bus_write (core_pins k))) _ _ (ap not hw)
+
+-- The step changes for a load only.
+store_waits_held : (m s : ℕ) (crossed : Bool)
+    → store_waits m (held_step m s crossed) ≡ store_waits m s
+store_waits_held m s crossed =
+    go (held_fixes m s crossed && (eqb m 13 || eqb m 16 || eqb m 22)) refl
+  where
+    go : (b : Bool)
+        → (held_fixes m s crossed && (eqb m 13 || eqb m 16 || eqb m 22)) ≡ b
+        → store_waits m (cond b 0 s) ≡ store_waits m s
+    go true h = grind_qf only h
+    go false _ = refl
+
+once : (b old : Bool) → cond b true (cond b true old) ≡ cond b true old
+once true _ = refl
+once false _ = refl
+
+marked_twice_at : (ph : CpuPhase) (k : Core) (old : Bool)
+    → marked (hold_core (record k { phase = ph })) (marked (record k { phase = ph }) old)
+      ≡ marked (record k { phase = ph }) old
+unfolding hold_step
+marked_twice_at PhFetch _ _ = refl
+marked_twice_at PhExec k old =
+    ap (λ (b : Bool). cond b true (cond (store_waits k.mode k.step) true old))
+        (store_waits_held k.mode k.step k.crossed)
+    ∙ once (store_waits k.mode k.step) old
+marked_twice_at PhInterrupt _ _ = refl
+marked_twice_at PhJammed _ _ = refl
+
+-- It is remembered once.
 dropped_twice : (k : Core) (old p q : Bool)
     → bus_write (core_pins k) ≡ false
-    → next_rdy_dropped k (next_rdy_dropped k old false false p) false false q
+    → next_rdy_dropped (hold_core k) (next_rdy_dropped k old false false p) false false q
       ≡ next_rdy_dropped k old false false p
 dropped_twice k old p q hw =
-    elim k.phase as (λ (ph : CpuPhase). k.phase ≡ ph
-        → next_rdy_dropped k (next_rdy_dropped k old false false p) false false q
-          ≡ next_rdy_dropped k old false false p) [
-      | PhFetch ↦ λ hp. grind_qf only (hw, hp)
-      | PhExec ↦ λ hp. grind_qf only (hw, hp)
-      | PhInterrupt ↦ λ hp. grind_qf only (hw, hp)
-      | PhJammed ↦ λ hp. grind_qf only (hw, hp)
-    ] refl
+    let first = waits_mark k old p hw in
+    waits_mark (hold_core k) (next_rdy_dropped k old false false p) q (hold_reads k hw)
+    ∙ ap (marked (hold_core k)) first
+    ∙ marked_twice_at k.phase k old
+    ∙ sym first
 
 -- After such a cycle it still waits, and another one changes nothing, whatever is on the bus.
 pub halted_again : (c : Cpu) (d e f : ℕ) (irq nmi : Bool) → Reads c
@@ -96,18 +123,20 @@ halted_again c d e f irq nmi (hr, hw) =
     let hy = halted_is c f irq nmi (hr, hw) in
     let rz : Reads z =
       ( ap (λ (l : IntLatches). l.reset_prev) hz.1 ∙ hr
-      , ap (λ (k : Core). bus_write (core_pins k)) hz.0 ∙ hw
+      , ap (λ (k : Core). bus_write (core_pins k)) hz.0 ∙ hold_reads (abs_cpu c) hw
       ) in
     let hzz = halted_is z e irq nmi rz in
     let old : z.rdy_dropped ≡ next_rdy_dropped (abs_cpu c) c.rdy_dropped false false c.reset_prev = refl in
     let drop : (cpu_clock_fn z e lines).rdy_dropped ≡ y.rdy_dropped =
       (λ i. next_rdy_dropped (hz.0 i) (old i) false false z.reset_prev)
       ∙ dropped_twice (abs_cpu c) c.rdy_dropped c.reset_prev z.reset_prev hw in
+    let lat2 : hold_lat (abs_cpu z) (lat_of_cpu z) ls
+        ≡ hold_lat (hold_core (abs_cpu c)) (hold_lat (abs_cpu c) (lat_of_cpu c) ls) ls =
+      λ i. hold_lat (hz.0 i) (hz.1 i) ls in
     ( rz
     , cpu_eq_of_parts (cpu_clock_fn z e lines) y
-        (hzz.0 ∙ hz.0 ∙ sym hy.0)
-        (hzz.1 ∙ ap (λ (l : IntLatches). sample_lines_spec l ls) hz.1
-          ∙ sampled_twice (lat_of_cpu c) ls ∙ sym hy.1)
+        (hzz.0 ∙ ap hold_core hz.0 ∙ hold_twice (abs_cpu c) ∙ sym hy.0)
+        (hzz.1 ∙ lat2 ∙ hold_lat_twice (abs_cpu c) (lat_of_cpu c) ls ∙ sym hy.1)
         refl refl drop
     )
 
@@ -122,8 +151,8 @@ HaltedTo c lines z =
     × (lines.reset ≡ false)
     × (c.reset_prev ≡ false)
     × (bus_write (core_pins (abs_cpu c)) ≡ false)
-    × (abs_cpu z ≡ abs_cpu c)
-    × (lat_of_cpu z ≡ sample_lines_spec (lat_of_cpu c) (lines_state_of lines))
+    × (abs_cpu z ≡ hold_core (abs_cpu c))
+    × (lat_of_cpu z ≡ hold_lat (abs_cpu c) (lat_of_cpu c) (lines_state_of lines))
     × (z.ane_const ≡ c.ane_const)
     × (z.lxa_const ≡ c.lxa_const)
     × (z.rdy_dropped ≡ next_rdy_dropped (abs_cpu c) c.rdy_dropped lines.rdy lines.reset c.reset_prev)
@@ -182,7 +211,11 @@ pub halted_live : (c z : Cpu) (d : ℕ) (lines : Lines)
         (lines_state_of lines)
 unfolding cpu_clock_live_refines
 halted_live c z d lines a q =
-    let e = held_step (abs_cpu c) (lat_of_cpu c) d (lines_state_of lines) a.0 a.3 in
+    let ls = lines_state_of lines in
+    let st : LiveCpu = record { core = abs_cpu c; lat = lat_of_cpu c } in
+    let waits : live_step_granted st.core ls ≡ false =
+      ap (λ (b : Bool). cond b true (bus_write (core_pins st.core))) a.0 ∙ a.3 in
+    let e = live_step_held st d ls waits in
     ( a.4 ∙ ap (λ (s : LiveCpu). s.core) (sym e)
     , a.5 ∙ ap (λ (s : LiveCpu). s.lat) (sym e)
     , subst (λ (k : Core). k.phase ≡ PhExec → is_official_exec k.mode k.op ≡ true) (sym a.4) q.3
