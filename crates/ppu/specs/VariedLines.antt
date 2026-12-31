@@ -1,0 +1,1446 @@
+-- Many whole lines of the picture from two fetch oracles: `col : ℕ → Column` for the background column
+-- fetched at `v`, and `spr : ℕ → ℕ` for the pattern byte fetched for a sprite at a pattern-table address.
+--
+-- Built directly on `Varied.antt`: each line produces the closed form `fetches_done ... (picture_done ...)`
+-- of `Varied.line_read`, so iterating that single-line closed form (`lines_ppu_by`, `lines_video_by`,
+-- `lines_and_one_by`) preserves readiness (`TakesManyBy`) and gives the same closed forms for every line's
+-- tiles, sprites, hits, overflow, screen, and final PPU state (`lines_handed_by`, `front_on_line_by`,
+-- `hit_next_by`).
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_scrolling
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+-- - https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+-- - https://www.nesdev.org/wiki/MMC5#Extended_RAM_mode_.28.245104.29
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ppu.specs.Choice use and_false, cond_off, cond_on, elim_bool, leb_no, ltb_yes
+from Rattle.ppu.specs.Columns use Column, column_colors
+from Rattle.ppu.specs.Counters use Fresh, flags_same, fresh_flags, front_in_line, resets_are, restart_is_fresh, sprites_show
+from Rattle.ppu.specs.Dark use show_dots
+from Rattle.ppu.specs.Ends use take_names
+from Rattle.ppu.specs.Evaluation use
+    Found, count_on_line, evaluated, evaluated_by, found_on, look_at, look_at_all, on_line, overflows, room_for
+from Rattle.ppu.specs.Finds use oam_address
+from Rattle.ppu.specs.Forget use EightSlots, SameFlags, found_by, overflow_by, worn
+from Rattle.ppu.specs.Front use Sized
+from Rattle.ppu.specs.Given use loaded-of, loaded-only
+from Rattle.ppu.specs.Hears use Small, found_small, sprite-low
+from Rattle.ppu.specs.Jump use on_row
+from Rattle.ppu.specs.Levels use sprite_in_row
+from Rattle.ppu.specs.Line use
+    at_start, end_row, fetched_by, fetches_done, has_row, leave_pixels, load_sprite, load_sprites, next_start,
+    picture_done, show_first, slots_start, spend_shots, start_has_one_zero, start_is_fresh, turned
+from Rattle.ppu.specs.Loads use color_in, entry_byte, entry_of, sprite_addr, sprite_bits, sprite_row
+from Rattle.ppu.specs.Many use settled
+from Rattle.ppu.specs.ManyLines use lines_done, lines_over, skipped, struck_in, with_front
+from Rattle.ppu.specs.Numbered use Nth, entry_is_sprite_by, front_by_number_by, oam_sprite_by, zero_first
+from Rattle.ppu.specs.Palette use pack_pixel
+from Rattle.ppu.specs.Pipeline use show_dots_same
+from Rattle.ppu.specs.Pixel use is_border_pixel
+from Rattle.ppu.specs.Scroll use down_small, line_v, lines_small, lines_turn, lines_v, row_start, turn_small, turned_v
+from Rattle.ppu.specs.Shown use show_lines
+from Rattle.ppu.specs.SpriteLine use OneZero, Sprite, entry_sprite_by, front_in_slots, front_of, front_same, sprite_in
+from Rattle.ppu.specs.Sprites use
+    reverse_bits, spr_apply_counting_reset, spr_counting_reset_steps, spr_restart_secondary, sprite_height_nat
+from Rattle.ppu.specs.Tiles use
+    Holds, RealTile, Tile, Wide, columns_wide, filled, filled-small, held_is, held_left, held_right, mix, right_add,
+    right_next, right_of, right_rows, right_small, right_zero, settled_shows, sprites_on, tile_of, tile_pixel,
+    with_columns
+from Rattle.ppu.specs.Timing use increment_y_v
+from Rattle.ppu.specs.Units use raise, shots_of, with_shots
+from Rattle.ppu.specs.Varied use
+    Brought, GivenRow, Real, TakesGiven, dot_by, given_shapes, given_tile, hits_by, strikes_by, tile_given, value_by
+from Rattle.ppu.specs.ZeroHit use OnlyFirst, countable, meets, meets_at, shape_of, zero_bits, zero_place, zero_tile
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.Bits use bit_and-le_left, bit_and-two-pow-sub-one, bit_and-zero, bit_and_run, zero-bit_and
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-true_iff
+from native.List use ext_get_or, get_or, get_or-set-ne, get_or-set_same, length, length-replicate, length-set, replicate, set
+from std.Bool use beq
+from std.List use [], ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- Oracles and canonical single-line step
+-- ============================================================================
+
+-- What background column is fetched at `v`, and what pattern byte a sprite gets at a pattern address.
+abbrev pub ColOracle : Type 0
+ColOracle = ℕ → Column
+
+abbrev pub SprOracle : Type 0
+SprOracle = ℕ → ℕ
+
+-- That every column's pattern bytes fit in 8 bits.
+abbrev pub RealCol : ColOracle → Type 0
+RealCol col = (v : ℕ) → ((col v).2 < 256) × ((col v).3 < 256)
+
+-- The 32+ columns fetched across a line starting at `v`.
+abbrev pub col_row : ColOracle → ℕ → Brought
+col_row col v i = col (right_of v i)
+
+-- The tile row of the column at `v`.
+abbrev pub tile_by : ColOracle → ℕ → Tile
+tile_by col v = tile_of (col v) v
+
+-- Canonical 8-element sprite pattern lists for `q` from `spr`.
+abbrev pub spr_lo : Ppu → SprOracle → List ℕ
+spr_lo q spr =
+  let f : ℕ → ℕ = λ i. spr (bit_and (sprite_addr q (entry_of q i)) 16383) in
+  f 0 ∷ f 1 ∷ f 2 ∷ f 3 ∷ f 4 ∷ f 5 ∷ f 6 ∷ f 7 ∷ []
+
+abbrev pub spr_hi : Ppu → SprOracle → List ℕ
+spr_hi q spr =
+  let f : ℕ → ℕ = λ i. spr (bit_and (sprite_addr q (entry_of q i) + 8) 16383) in
+  f 0 ∷ f 1 ∷ f 2 ∷ f 3 ∷ f 4 ∷ f 5 ∷ f 6 ∷ f 7 ∷ []
+
+pub spr_lo_at :
+  (q : Ppu) (spr : SprOracle) (i : ℕ) → i < 8 →
+  get_or (spr_lo q spr) i 0 ≡ spr (bit_and (sprite_addr q (entry_of q i)) 16383)
+spr_lo_at _ _ zero _ = refl
+spr_lo_at _ _ (suc zero) _ = refl
+spr_lo_at _ _ (suc (suc zero)) _ = refl
+spr_lo_at _ _ (suc (suc (suc zero))) _ = refl
+spr_lo_at _ _ (suc (suc (suc (suc zero)))) _ = refl
+spr_lo_at _ _ (suc (suc (suc (suc (suc zero))))) _ = refl
+spr_lo_at _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+spr_lo_at _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+spr_lo_at _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) h = absurd (omega (h))
+
+pub spr_hi_at :
+  (q : Ppu) (spr : SprOracle) (i : ℕ) → i < 8 →
+  get_or (spr_hi q spr) i 0 ≡ spr (bit_and (sprite_addr q (entry_of q i) + 8) 16383)
+spr_hi_at _ _ zero _ = refl
+spr_hi_at _ _ (suc zero) _ = refl
+spr_hi_at _ _ (suc (suc zero)) _ = refl
+spr_hi_at _ _ (suc (suc (suc zero))) _ = refl
+spr_hi_at _ _ (suc (suc (suc (suc zero)))) _ = refl
+spr_hi_at _ _ (suc (suc (suc (suc (suc zero))))) _ = refl
+spr_hi_at _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+spr_hi_at _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+spr_hi_at _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) h = absurd (omega (h))
+
+-- That `lo` and `hi` hold the pattern bytes from `spr` for every sprite with a row on `p`'s line.
+abbrev pub PatternsBy : List ℕ → List ℕ → Ppu → SprOracle → Type 0
+PatternsBy lo hi p spr =
+  (i : ℕ) → i < 8 → has_row p i ≡ true →
+  let a = sprite_addr p (entry_of p i) in
+  (get_or lo i 0 ≡ spr (bit_and a 16383))
+  × (get_or hi i 0 ≡ spr (bit_and (a + 8) 16383))
+
+pub spr_patterns : (q : Ppu) (spr : SprOracle) → PatternsBy (spr_lo q spr) (spr_hi q spr) q spr
+spr_patterns q spr i hi _ = (spr_lo_at q spr i hi, spr_hi_at q spr i hi)
+
+-- One visible line (dots 0..340, without I/O latch decay) from `(col, spr)` in closed form.
+abbrev pub step_ppu_by : ColOracle → SprOracle → Ppu → Ppu
+step_ppu_by col spr p =
+  let ks = col_row col p.v in
+  let hit = strikes_by p (dot_by p (given_tile p ks)) 255 in
+  let q = picture_done hit (ks 29) (ks 30) (ks 31) p in
+  let v1 = next_start false q.t q.v in
+  let name = (col (right_of v1 2)).0 in
+  fetches_done false (spr_lo q spr) (spr_hi q spr) (col v1) (col (right_of v1 1)) name q
+
+abbrev pub step_video_by : ColOracle → Ppu → Video → Video
+step_video_by col p vid =
+  show_dots 260 1 p.scanline (value_by p (dot_by p (given_tile p (col_row col p.v)))) vid
+
+-- `n` visible lines from dot 0 of `p`, iterated.
+unfoldable pub lines_ppu_by : ColOracle → SprOracle → ℕ → Ppu → Ppu
+lines_ppu_by _ _ zero p = p
+lines_ppu_by col spr (suc n) p = step_ppu_by col spr (lines_ppu_by col spr n p)
+
+unfoldable pub lines_video_by : ColOracle → SprOracle → ℕ → Ppu → Video → Video
+lines_video_by _ _ zero _ vid = vid
+lines_video_by col spr (suc n) p vid =
+  step_video_by col (lines_ppu_by col spr n p) (lines_video_by col spr n p vid)
+
+-- `n` lines and one more, drawn from `(col, spr)` starting at dot 0 of `p`.
+abbrev pub lines_and_one_by : ColOracle → SprOracle → ℕ → Ppu → Video → (Ppu × Video)
+lines_and_one_by col spr n p vid = (lines_ppu_by col spr (suc n) p, lines_video_by col spr (suc n) p vid)
+
+pub lines_ppu_zero : (col : ColOracle) (spr : SprOracle) (p : Ppu) → lines_ppu_by col spr 0 p ≡ p
+unfolding lines_ppu_by
+lines_ppu_zero _ _ _ = refl
+
+pub lines_ppu_suc :
+  (col : ColOracle) (spr : SprOracle) (n : ℕ) (p : Ppu) →
+  lines_ppu_by col spr (suc n) p ≡ step_ppu_by col spr (lines_ppu_by col spr n p)
+unfolding lines_ppu_by
+lines_ppu_suc _ _ _ _ = refl
+
+pub lines_video_zero :
+  (col : ColOracle) (spr : SprOracle) (p : Ppu) (vid : Video) → lines_video_by col spr 0 p vid ≡ vid
+unfolding lines_video_by
+lines_video_zero _ _ _ _ = refl
+
+pub lines_video_suc :
+  (col : ColOracle) (spr : SprOracle) (n : ℕ) (p : Ppu) (vid : Video) →
+  lines_video_by col spr (suc n) p vid
+    ≡ step_video_by col (lines_ppu_by col spr n p) (lines_video_by col spr n p vid)
+unfolding lines_video_by
+lines_video_suc _ _ _ _ _ = refl
+
+-- ============================================================================
+-- What each line shows
+-- ============================================================================
+
+unfoldable pub tile_on_by : ColOracle → ℕ → Ppu → ℕ → Tile
+tile_on_by col zero p i = given_tile p (col_row col p.v) i
+tile_on_by col (suc k) p i = tile_by col (right_of (row_start k p.t p.v) i)
+
+unfoldable pub front_on_by : SprOracle → ℕ → Ppu → ℕ → ℕ
+front_on_by _ zero p x = sprites_show 8 0 x p
+front_on_by spr (suc k) p x = front_of 8 0 (entry_sprite_by (evaluated (on_row p k)) spr) x
+
+abbrev pub dot_on_by : ColOracle → SprOracle → ℕ → Ppu → ℕ → (Bool × ℕ)
+dot_on_by col spr k p x =
+  let at = x + bit_and p.pixel.fine_x 7 in
+  mix (tile_pixel p (tile_on_by col k p (at / 8)) (at % 8) x) (sprites_on p (front_on_by spr k p x) x) x
+
+abbrev pub value_on_by : ColOracle → SprOracle → ℕ → Ppu → ℕ → ℕ
+value_on_by col spr k p x =
+  cond (is_border_pixel p.region (p.scanline + k) x) 15
+    (pack_pixel (color_in p (dot_on_by col spr k p x).1) p.mask_out)
+
+unfoldable pub lines_hit_by : ColOracle → SprOracle → ℕ → Ppu → Bool
+lines_hit_by _ _ zero p = p.sprite0_hit
+lines_hit_by col spr (suc n) p = struck_in (λ x. (dot_on_by col spr n p x).0) (lines_hit_by col spr n p) 255
+
+abbrev pub meets_on_by : ColOracle → SprOracle → ℕ → Ppu → Bool
+meets_on_by col spr k p =
+  let s = oam_sprite_by (on_row p k) spr 0 in
+  let place = s.0 + bit_and p.pixel.fine_x 7 in
+  let under : ℕ → ℕ = λ i. shape_of (tile_on_by col (suc k) p i) in
+  on_line (on_row p k) 0 && eqb (bit_and p.mask_out 24) 24
+    && meets_at place (countable p.mask_out s.0 (bit_or s.1 s.2)) (under (place / 8)) (under (place / 8 + 1))
+
+-- Where line `k` starts (scanline and `v` only).
+abbrev pub line_place : ℕ → Ppu → Ppu
+line_place k p = record p { scanline = p.scanline + k; v = lines_v k p.t p.v }
+
+-- ============================================================================
+-- Readiness of a chip at dot 0 (without needing a fixed cartridge)
+-- ============================================================================
+
+abbrev pub TakesManyBy : Ppu → Type 0
+TakesManyBy p =
+  (settled p ≡ true) × (p.rendering_active ≡ true) × (at_start p ≡ true)
+  × Wide p × (p.v < 32768) × (p.out_wait ≡ 0)
+  × (length p.spr.secondary_oam ≡ 32) × (length p.pixel.out ≡ 2) × Sized (shots_of p)
+  × (length p.spr.attr ≡ 8) × (length p.spr.is_zero ≡ 8) × (p.sprite_overflow_pending ≡ false)
+
+pub takes_given_by : (col : ColOracle) (p : Ppu) → RealCol col → TakesManyBy p → TakesGiven p (col_row col p.v)
+takes_given_by col p real h =
+  (h.0, h.1, h.2, ((λ i. real (right_of p.v i)), h.3, h.4, h.5), h.6, h.7, h.8)
+
+pub takes_eight : (p : Ppu) → TakesManyBy p → EightSlots p
+takes_eight _ h = (h.9, h.8.0, h.8.1, h.8.2, h.8.3)
+
+pub takes_one_zero : (p : Ppu) → TakesManyBy p → OneZero p
+takes_one_zero p h = (h.10, start_has_one_zero p h.2)
+
+-- ============================================================================
+-- Sprite loading lemmas (`load_sprites` and `fetches_done`)
+-- ============================================================================
+
+bits-same :
+  (ctrl row attr b1 b2 : ℕ) → (ltb row (sprite_height_nat ctrl) ≡ true → b1 ≡ b2) →
+  sprite_bits ctrl row attr b1 ≡ sprite_bits ctrl row attr b2
+bits-same ctrl row attr b1 b2 h =
+  let tall = sprite_height_nat ctrl in
+  let turn : ℕ → ℕ = λ b. cond (not (eqb (bit_and attr 64) 0)) (reverse_bits b) b in
+  elim_bool (leb tall row)
+    (λ e. cond_on (leb tall row) 0 (turn b1) e ∙ sym (cond_on (leb tall row) 0 (turn b2) e))
+    (λ e.
+      let low : row < tall = (leb-eq-false_iff tall row).0 e in
+      ap (λ b. cond (leb tall row) 0 (turn b)) (h (ltb_yes row tall low)))
+
+loads-patterns-same :
+  (n i : ℕ) (lo1 hi1 lo2 hi2 : List ℕ) (z : Ppu) (spr : SprOracle) → i + n ≤ 8 →
+  PatternsBy lo1 hi1 z spr → PatternsBy lo2 hi2 z spr →
+  load_sprites n i lo1 hi1 z ≡ load_sprites n i lo2 hi2 z
+unfolding load_sprites
+loads-patterns-same zero _ _ _ _ _ _ _ _ _ _ = refl
+loads-patterns-same (suc n) i lo1 hi1 lo2 hi2 z spr hn p1 p2 =
+  let hi8 : i < 8 = omega (hn) in
+  let row = sprite_row z.scanline (entry_byte z i 0) in
+  let attr = bit_and (entry_byte z i 2) 227 in
+  let b1 : sprite_bits z.ctrl_out row attr (get_or lo1 i 0)
+         ≡ sprite_bits z.ctrl_out row attr (get_or lo2 i 0) =
+    bits-same z.ctrl_out row attr (get_or lo1 i 0) (get_or lo2 i 0)
+      (λ r. (p1 i hi8 r).0 ∙ sym (p2 i hi8 r).0) in
+  let b2 : sprite_bits z.ctrl_out row attr (get_or hi1 i 0)
+         ≡ sprite_bits z.ctrl_out row attr (get_or hi2 i 0) =
+    bits-same z.ctrl_out row attr (get_or hi1 i 0) (get_or hi2 i 0)
+      (λ r. (p1 i hi8 r).1 ∙ sym (p2 i hi8 r).1) in
+  let one : load_sprite i (get_or lo1 i 0) (get_or hi1 i 0) z
+          ≡ load_sprite i (get_or lo2 i 0) (get_or hi2 i 0) z =
+    λ k. record z { spr = record z.spr {
+      fetch_attr = attr;
+      attr = set z.spr.attr i attr;
+      x = set z.spr.x i (entry_byte z i 3);
+      pat_lo = set z.spr.pat_lo i (b1 k);
+      pat_hi = set z.spr.pat_hi i (b2 k);
+    } } in
+  let z1 = load_sprite i (get_or lo1 i 0) (get_or hi1 i 0) z in
+  let rest = loads-patterns-same n (i + 1) lo1 hi1 lo2 hi2 z1 spr (omega (hn)) p1 p2 in
+  rest ∙ ap (load_sprites n (i + 1) lo2 hi2) one
+
+pub fetches_patterns_same :
+  (lo1 hi1 lo2 hi2 : List ℕ) (a b : Column) (name : ℕ) (q : Ppu) (spr : SprOracle) →
+  PatternsBy lo1 hi1 q spr → PatternsBy lo2 hi2 q spr →
+  fetches_done false lo1 hi1 a b name q ≡ fetches_done false lo2 hi2 a b name q
+fetches_patterns_same lo1 hi1 lo2 hi2 a b name q spr p1 p2 =
+  let x = record q { pixel = record q.pixel { color = color_in q 0; out = 0 ∷ 0 ∷ [] } } in
+  let z = record (raise x) {
+    oam_addr = 0;
+    spr = record x.spr { is_zero = set x.spr.is_zero 0 x.spr.sprite0_in_next };
+  } in
+  let tail : Ppu → Ppu = λ r.
+    let v = next_start false r.t r.v in
+    let w = spr_apply_counting_reset (show_first (take_names (with_columns r (right_of v 1) (right_of v 2) (tile_of a v) b) (name, name))) in
+    record w { scanline = w.scanline + 1; dot = 0 } in
+  ap tail (loads-patterns-same 8 0 lo1 hi1 lo2 hi2 z spr omega p1 p2)
+
+-- Sizes of the four sprite slot lists are kept by `load_sprites`.
+load-sizes :
+  (n i : ℕ) (lo hi : List ℕ) (z : Ppu) →
+  (length z.spr.attr ≡ 8) × (length z.spr.x ≡ 8) × (length z.spr.pat_lo ≡ 8) × (length z.spr.pat_hi ≡ 8) →
+  let r = load_sprites n i lo hi z in
+  (length r.spr.attr ≡ 8) × (length r.spr.x ≡ 8) × (length r.spr.pat_lo ≡ 8) × (length r.spr.pat_hi ≡ 8)
+unfolding load_sprites
+load-sizes zero _ _ _ _ h = h
+load-sizes (suc n) i lo hi z h =
+  let z1 = load_sprite i (get_or lo i 0) (get_or hi i 0) z in
+  load-sizes n (i + 1) lo hi z1
+    (length-set z.spr.attr i _ ∙ h.0, length-set z.spr.x i _ ∙ h.1,
+     length-set z.spr.pat_lo i _ ∙ h.2, length-set z.spr.pat_hi i _ ∙ h.3)
+
+-- What `load_sprites` writes into slot `j` (for `j < i` untouched; for `i ≤ j < i + n` loaded).
+load-before :
+  (n i j : ℕ) (lo hi : List ℕ) (z : Ppu) → j < i →
+  let r = load_sprites n i lo hi z in
+  (get_or r.spr.attr j 0 ≡ get_or z.spr.attr j 0)
+  × (get_or r.spr.x j 0 ≡ get_or z.spr.x j 0)
+  × (get_or r.spr.pat_lo j 0 ≡ get_or z.spr.pat_lo j 0)
+  × (get_or r.spr.pat_hi j 0 ≡ get_or z.spr.pat_hi j 0)
+unfolding load_sprites
+load-before zero _ _ _ _ _ _ = (refl, refl, refl, refl)
+load-before (suc n) i j lo hi z hj =
+  let z1 = load_sprite i (get_or lo i 0) (get_or hi i 0) z in
+  let h = load-before n (i + 1) j lo hi z1 (omega (hj)) in
+  (h.0 ∙ get_or-set-ne z.spr.attr i j _ 0 (λ e. omega (e, hj)),
+   h.1 ∙ get_or-set-ne z.spr.x i j _ 0 (λ e. omega (e, hj)),
+   h.2 ∙ get_or-set-ne z.spr.pat_lo i j _ 0 (λ e. omega (e, hj)),
+   h.3 ∙ get_or-set-ne z.spr.pat_hi i j _ 0 (λ e. omega (e, hj)))
+
+load-slot :
+  (n i j : ℕ) (lo hi : List ℕ) (z : Ppu) →
+  (length z.spr.attr ≡ 8) × (length z.spr.x ≡ 8) × (length z.spr.pat_lo ≡ 8) × (length z.spr.pat_hi ≡ 8) →
+  i ≤ j → j < i + n → j < 8 →
+  let r = load_sprites n i lo hi z in
+  let row = sprite_row z.scanline (entry_byte z j 0) in
+  let attr = bit_and (entry_byte z j 2) 227 in
+  (get_or r.spr.attr j 0 ≡ attr)
+  × (get_or r.spr.x j 0 ≡ entry_byte z j 3)
+  × (get_or r.spr.pat_lo j 0 ≡ sprite_bits z.ctrl_out row attr (get_or lo j 0))
+  × (get_or r.spr.pat_hi j 0 ≡ sprite_bits z.ctrl_out row attr (get_or hi j 0))
+unfolding load_sprites
+load-slot zero i j _ _ _ _ h1 h2 _ = absurd (omega (h1, h2))
+load-slot (suc n) i j lo hi z hs h1 h2 h8 =
+  let z1 = load_sprite i (get_or lo i 0) (get_or hi i 0) z in
+  elim_bool (leb j i)
+    (λ e.
+      let same : i ≡ j = omega ((leb-eq-true_iff j i).0 e, h1) in
+      let kept = load-before n (i + 1) j lo hi z1 (omega (same)) in
+      let put-a : get_or z1.spr.attr j 0 ≡ bit_and (entry_byte z j 2) 227 =
+        ap (λ k. get_or (set z.spr.attr k (bit_and (entry_byte z k 2) 227)) j 0) same
+        ∙ get_or-set_same z.spr.attr j _ 0 (omega (h8, hs.0)) in
+      let put-x : get_or z1.spr.x j 0 ≡ entry_byte z j 3 =
+        ap (λ k. get_or (set z.spr.x k (entry_byte z k 3)) j 0) same
+        ∙ get_or-set_same z.spr.x j _ 0 (omega (h8, hs.1)) in
+      let put-lo : get_or z1.spr.pat_lo j 0
+                 ≡ sprite_bits z.ctrl_out (sprite_row z.scanline (entry_byte z j 0))
+                     (bit_and (entry_byte z j 2) 227) (get_or lo j 0) =
+        ap (λ k. get_or (set z.spr.pat_lo k
+              (sprite_bits z.ctrl_out (sprite_row z.scanline (entry_byte z k 0))
+                (bit_and (entry_byte z k 2) 227) (get_or lo k 0))) j 0) same
+        ∙ get_or-set_same z.spr.pat_lo j _ 0 (omega (h8, hs.2)) in
+      let put-hi : get_or z1.spr.pat_hi j 0
+                 ≡ sprite_bits z.ctrl_out (sprite_row z.scanline (entry_byte z j 0))
+                     (bit_and (entry_byte z j 2) 227) (get_or hi j 0) =
+        ap (λ k. get_or (set z.spr.pat_hi k
+              (sprite_bits z.ctrl_out (sprite_row z.scanline (entry_byte z k 0))
+                (bit_and (entry_byte z k 2) 227) (get_or hi k 0))) j 0) same
+        ∙ get_or-set_same z.spr.pat_hi j _ 0 (omega (h8, hs.3)) in
+      (kept.0 ∙ put-a, kept.1 ∙ put-x, kept.2 ∙ put-lo, kept.3 ∙ put-hi))
+    (λ e.
+      let past : i < j = (leb-eq-false_iff j i).0 e in
+      load-slot n (i + 1) j lo hi z1
+        (length-set z.spr.attr i _ ∙ hs.0, length-set z.spr.x i _ ∙ hs.1,
+         length-set z.spr.pat_lo i _ ∙ hs.2, length-set z.spr.pat_hi i _ ∙ hs.3)
+        (omega (past)) (omega (h2)) h8)
+
+load-fetch-attr :
+  (n i : ℕ) (lo hi : List ℕ) (z : Ppu) →
+  (load_sprites (suc n) i lo hi z).spr.fetch_attr ≡ bit_and (entry_byte z (i + n) 2) 227
+unfolding load_sprites
+load-fetch-attr zero i _ _ z =
+  let at : i ≡ i + zero = omega in
+  ap (λ k. bit_and (entry_byte z k 2) 227) at
+load-fetch-attr (suc n) i lo hi z =
+  let at : i + 1 + n ≡ i + suc n = omega in
+  load-fetch-attr n (i + 1) lo hi (load_sprite i (get_or lo i 0) (get_or hi i 0) z)
+  ∙ ap (λ k. bit_and (entry_byte z k 2) 227) at
+
+-- Two chips with the same secondary OAM, scanline and ctrl_out get identical loaded slot registers.
+load-same-slots :
+  (lo hi : List ℕ) (z1 z2 : Ppu) →
+  z1.spr.secondary_oam ≡ z2.spr.secondary_oam → z1.scanline ≡ z2.scanline → z1.ctrl_out ≡ z2.ctrl_out →
+  (length z1.spr.attr ≡ 8) × (length z1.spr.x ≡ 8) × (length z1.spr.pat_lo ≡ 8) × (length z1.spr.pat_hi ≡ 8) →
+  (length z2.spr.attr ≡ 8) × (length z2.spr.x ≡ 8) × (length z2.spr.pat_lo ≡ 8) × (length z2.spr.pat_hi ≡ 8) →
+  let r1 = load_sprites 8 0 lo hi z1 in
+  let r2 = load_sprites 8 0 lo hi z2 in
+  (r1.spr.fetch_attr ≡ r2.spr.fetch_attr)
+  × (r1.spr.attr ≡ r2.spr.attr) × (r1.spr.x ≡ r2.spr.x)
+  × (r1.spr.pat_lo ≡ r2.spr.pat_lo) × (r1.spr.pat_hi ≡ r2.spr.pat_hi)
+load-same-slots lo hi z1 z2 ho hl hc s1 s2 =
+  let r1 = load_sprites 8 0 lo hi z1 in
+  let r2 = load_sprites 8 0 lo hi z2 in
+  let l1 = load-sizes 8 0 lo hi z1 s1 in
+  let l2 = load-sizes 8 0 lo hi z2 s2 in
+  let fa : r1.spr.fetch_attr ≡ r2.spr.fetch_attr =
+    load-fetch-attr 7 0 lo hi z1
+    ∙ (λ k. bit_and (get_or (ho k) (4 * 7 + 2) 0) 227)
+    ∙ sym (load-fetch-attr 7 0 lo hi z2) in
+  let at-j : (j : ℕ) → j < 8 →
+      (get_or r1.spr.attr j 0 ≡ get_or r2.spr.attr j 0)
+      × (get_or r1.spr.x j 0 ≡ get_or r2.spr.x j 0)
+      × (get_or r1.spr.pat_lo j 0 ≡ get_or r2.spr.pat_lo j 0)
+      × (get_or r1.spr.pat_hi j 0 ≡ get_or r2.spr.pat_hi j 0) = λ j hj.
+    let a1 = load-slot 8 0 j lo hi z1 s1 omega (omega (hj)) hj in
+    let a2 = load-slot 8 0 j lo hi z2 s2 omega (omega (hj)) hj in
+    (a1.0 ∙ (λ k. bit_and (get_or (ho k) (4 * j + 2) 0) 227) ∙ sym a2.0,
+     a1.1 ∙ (λ k. get_or (ho k) (4 * j + 3) 0) ∙ sym a2.1,
+     a1.2
+     ∙ (λ k. sprite_bits (hc k) (sprite_row (hl k) (get_or (ho k) (4 * j + 0) 0))
+               (bit_and (get_or (ho k) (4 * j + 2) 0) 227) (get_or lo j 0))
+     ∙ sym a2.2,
+     a1.3
+     ∙ (λ k. sprite_bits (hc k) (sprite_row (hl k) (get_or (ho k) (4 * j + 0) 0))
+               (bit_and (get_or (ho k) (4 * j + 2) 0) 227) (get_or hi j 0))
+     ∙ sym a2.3) in
+  (fa,
+   ext_get_or 0 r1.spr.attr r2.spr.attr (l1.0 ∙ sym l2.0) (λ j hj. (at-j j (omega (hj, l1.0))).0),
+   ext_get_or 0 r1.spr.x r2.spr.x (l1.1 ∙ sym l2.1) (λ j hj. (at-j j (omega (hj, l1.1))).1),
+   ext_get_or 0 r1.spr.pat_lo r2.spr.pat_lo (l1.2 ∙ sym l2.2) (λ j hj. (at-j j (omega (hj, l1.2))).2),
+   ext_get_or 0 r1.spr.pat_hi r2.spr.pat_hi (l1.3 ∙ sym l2.3) (λ j hj. (at-j j (omega (hj, l1.3))).3))
+
+-- ============================================================================
+-- Helper lemmas for `step_ppu_by`
+-- ============================================================================
+
+-- `slots_start` is true whenever `Fresh` and `OnlyFirst` hold.
+beq-refl : (b : Bool) → beq b b ≡ true
+beq-refl true = refl
+beq-refl false = refl
+
+slots-start-true :
+  (n i : ℕ) (p : Ppu) → i + n ≤ 8 → Fresh p → OnlyFirst p → slots_start n i p true ≡ true
+unfolding slots_start
+slots-start-true zero _ _ _ _ _ = refl
+slots-start-true (suc n) i p hn fresh alone =
+  let hi : i < 8 = omega (hn) in
+  let runs : beq (get_or p.spr.active i false) (eqb (get_or p.spr.x i 0) 0) ≡ true =
+    ap (λ b. beq b (eqb (get_or p.spr.x i 0) 0)) (fresh.1 i hi) ∙ beq-refl (eqb (get_or p.spr.x i 0) 0) in
+  let not-more : not (get_or p.spr.is_zero i false && not (eqb i 0)) ≡ true =
+    elim_bool (eqb i 0)
+      (λ e.
+        let z : (get_or p.spr.is_zero i false && not (eqb i 0)) ≡ false =
+          (λ k. get_or p.spr.is_zero i false && not (e k)) ∙ and_false (get_or p.spr.is_zero i false) in
+        ap not z)
+      (λ e.
+        let pos : 0 < i = omega ((eqb-eq-false_iff i 0).0 e) in
+        ap (λ b. not (b && not (eqb i 0))) (alone i pos hi)) in
+  let step : (true && beq (get_or p.spr.active i false) (eqb (get_or p.spr.x i 0) 0)
+              && not (get_or p.spr.is_zero i false && not (eqb i 0))) ≡ true =
+    (λ k. true && runs k && not-more k) in
+  ap (slots_start n (i + 1) p) step ∙ slots-start-true n (i + 1) p (omega (hn)) fresh alone
+
+-- `column_colors` depends only on the row of `v1`, which `right_of` preserves.
+row-colors-same :
+  (attr v : ℕ) → v < 32768 →
+  column_colors attr (right_of v 1) (right_of v 2) ≡ column_colors attr (right_of v 1) (right_of v 1)
+row-colors-same attr v hv =
+  let r1 = right_rows v 1 hv in
+  let r2 = right_rows v 2 hv in
+  let four : (w : ℕ) → bit_and (w / 16) 4 ≡ w / 32 % 32 / 2 % 2 * 4 = λ w.
+    omega (bit_and_run (w / 16) 4, bit_and-zero (w / 16)) in
+  let same : bit_and (right_of v 2 / 16) 4 ≡ bit_and (right_of v 1 / 16) 4 =
+    four (right_of v 2) ∙ omega (r1.1, r2.1) ∙ sym (four (right_of v 1)) in
+  λ k. bit_and (attr / 2 ^ bit_or (same k) (bit_and (right_of v 1) 2)) 3
+
+-- Two `tile_of` columns are real tiles whenever `RealCol col`.
+real-tile-by : (col : ColOracle) (v : ℕ) → RealCol col → RealTile (tile_by col v)
+real-tile-by col v real = ((real v).0, (real v).1, filled-small 1 _, filled-small 2 _)
+
+-- `picture_done` keeps `spr.attr`, `spr.x`, `spr.active`, `spr.pat_lo`, `spr.pat_hi` lengths at 8.
+spend-shot-sizes : (i : ℕ) (s : (List ℕ × List Bool × List ℕ × List ℕ)) → Sized s → Sized (
+  let x = get_or s.0 i 0 in
+  (set s.0 i (x - 256), set s.1 i (leb x 256), s.2, s.3))
+spend-shot-sizes i s h = (length-set s.0 i _ ∙ h.0, length-set s.1 i _ ∙ h.1, h.2, h.3)
+
+spend-sizes : (n i : ℕ) (s : (List ℕ × List Bool × List ℕ × List ℕ)) → Sized s → Sized (spend_shots n i s)
+unfolding spend_shots
+spend-sizes zero _ _ h = h
+spend-sizes (suc n) i s h =
+  spend-sizes n (i + 1) _
+    (length-set s.0 i _ ∙ h.0, length-set s.1 i _ ∙ h.1, length-set s.2 i _ ∙ h.2, length-set s.3 i _ ∙ h.3)
+
+-- `strikes_by` is idempotent under `||` with `p.sprite0_hit`.
+strikes-stays : (p : Ppu) (dot : ℕ → (Bool × ℕ)) (n : ℕ) → p.sprite0_hit ≡ true → strikes_by p dot n ≡ true
+unfolding strikes_by
+strikes-stays _ _ zero h = h
+strikes-stays p dot (suc n) h =
+  let ih = strikes-stays p dot n h in
+  ap (cond (dot n).0 true) ih ∙ elim_bool (dot n).0 (λ e. cond_on (dot n).0 true true e) (λ e. cond_off (dot n).0 true true e)
+
+strikes-or : (p : Ppu) (dot : ℕ → (Bool × ℕ)) (n : ℕ) → (p.sprite0_hit || strikes_by p dot n) ≡ strikes_by p dot n
+strikes-or p dot n =
+  elim_bool p.sprite0_hit
+    (λ e. ap (λ b. b || strikes_by p dot n) e ∙ sym (strikes-stays p dot n e))
+    (λ e. ap (λ b. b || strikes_by p dot n) e)
+
+-- `found_on p` always produces a 32-byte secondary OAM.
+look-at-all-len : (k n : ℕ) (q : Ppu) (f : Found) → length f.1 ≡ 32 → length (look_at_all k n q f).1 ≡ 32
+unfolding look_at_all
+look-at-all-len zero _ _ _ h = h
+look-at-all-len (suc k) n q f h =
+  let place = 4 * f.0 in
+  let y = get_or q.oam (4 * n) 0 in
+  let l1 = set f.1 place y in
+  let l2 = set l1 (place + 1) (get_or q.oam (4 * n + 1) 0) in
+  let l3 = set l2 (place + 2) (bit_and (get_or q.oam (4 * n + 2) 0) 227) in
+  let l4 = set l3 (place + 3) (get_or q.oam (4 * n + 3) 0) in
+  let h1 : length l1 ≡ 32 = length-set f.1 place y ∙ h in
+  let h4 : length l4 ≡ 32 =
+    length-set l3 (place + 3) _ ∙ length-set l2 (place + 2) _ ∙ length-set l1 (place + 1) _ ∙ h1 in
+  elim_bool (on_line q n)
+    (λ e.
+      let step : look_at q n f ≡ (f.0 + 1, l4) = cond_on (on_line q n) (f.0 + 1, l4) (f.0, l1) e in
+      ap (λ (x : Found). length (look_at_all k (n + 1) q x).1) step
+      ∙ look-at-all-len k (n + 1) q (f.0 + 1, l4) h4)
+    (λ e.
+      let step : look_at q n f ≡ (f.0, l1) = cond_off (on_line q n) (f.0 + 1, l4) (f.0, l1) e in
+      ap (λ (x : Found). length (look_at_all k (n + 1) q x).1) step
+      ∙ look-at-all-len k (n + 1) q (f.0, l1) h1)
+
+found-len-32 : (p : Ppu) → length (found_on p).1 ≡ 32
+found-len-32 p = look-at-all-len 64 0 p (0, replicate 32 255) (length-replicate 32 255)
+
+-- `picture_done` evaluates the sprites of `p` regardless of `hit` and the columns.
+pic-oam2 : (hit : Bool) (a b d : Column) (p : Ppu) → (picture_done hit a b d p).spr.secondary_oam ≡ (found_on p).1
+pic-oam2 hit a b d p =
+  let x = leave_pixels (tile_of a (right_of p.v 29)) (tile_of b (right_of p.v 30)) p in
+  let y = with_shots x (spend_shots 8 0 (shots_of x)) in
+  let z : Ppu = record y { sprite0_hit = y.sprite0_hit || hit } in
+  ap (λ (f : Found). f.1) (found_by z p refl refl refl)
+
+pic-over :
+  (hit : Bool) (a b d : Column) (p : Ppu) →
+  (picture_done hit a b d p).sprite_overflow
+    ≡ cond (overflows 64 0 0 p) true (cond p.sprite_overflow_pending true p.sprite_overflow)
+pic-over hit a b d p =
+  let x = leave_pixels (tile_of a (right_of p.v 29)) (tile_of b (right_of p.v 30)) p in
+  let y = with_shots x (spend_shots 8 0 (shots_of x)) in
+  let z : Ppu = record y { sprite0_hit = y.sprite0_hit || hit } in
+  ap (λ b. cond b true (cond p.sprite_overflow_pending true p.sprite_overflow)) (overflow_by z p refl refl refl)
+
+-- ============================================================================
+-- Single-step properties of `step_ppu_by`
+-- ============================================================================
+
+-- What one line leaves in `p' = step_ppu_by col spr p`:
+-- 1. `p' ≡ worn (record p { scanline = p.scanline + 1; v = line_v p.t p.v }) p'`
+-- 2. `TakesManyBy p'`
+-- 3. `given_tile p' (col_row col p'.v) i ≡ tile_by col (right_of (turned_v p.t p.v) i)`
+-- 4. `sprite_in p' i ≡ entry_sprite_by (evaluated p) spr i` (for `i < 8`)
+-- 5. `p'.sprite0_hit ≡ strikes_by p (dot_by p (given_tile p (col_row col p.v))) 255`
+-- 6. `p'.sprite_overflow ≡ cond (overflows 64 0 0 p) true p.sprite_overflow`
+step-worn :
+  (col : ColOracle) (spr : SprOracle) (p : Ppu) →
+  p.dot ≡ 0 → p.oam_addr ≡ 0 → p.spr.oam2_addr ≡ 0 → p.spr.oam2_overflow ≡ false →
+  p.spr.counting_reset_pending ≡ false → p.sprite_overflow_pending ≡ false →
+  let p1 = step_ppu_by col spr p in
+  p1 ≡ worn (record p { scanline = p.scanline + 1; v = line_v p.t p.v }) p1
+step-worn col spr p hd ho ha hov hcr hop =
+  let ks = col_row col p.v in
+  let hit = strikes_by p (dot_by p (given_tile p ks)) 255 in
+  let q = picture_done hit (ks 29) (ks 30) (ks 31) p in
+  let v1 = next_start false q.t q.v in
+  let lo = spr_lo q spr in
+  let hi = spr_hi q spr in
+  let name = (col (right_of v1 2)).0 in
+  let x = record q { pixel = record q.pixel { color = color_in q 0; out = 0 ∷ 0 ∷ [] } } in
+  let z = record (raise x) {
+    oam_addr = 0;
+    spr = record x.spr { is_zero = set x.spr.is_zero 0 x.spr.sprite0_in_next };
+  } in
+  let r0 = load_sprites 8 0 lo hi z in
+  let only : r0 ≡ loaded-of z r0 = loaded-only 8 0 lo hi z in
+  let r1 = with_columns r0 (right_of (next_start false r0.t r0.v) 1) (right_of (next_start false r0.t r0.v) 2)
+             (tile_of (col v1) (next_start false r0.t r0.v)) (col (right_of v1 1)) in
+  let r2 = show_first (take_names r1 (name, name)) in
+  let resets = resets_are 8 0 r2 in
+  let p1 = step_ppu_by col spr p in
+  let end-of : Ppu → Ppu = λ r.
+    let w = spr_restart_secondary r in
+    record w { scanline = w.scanline + 1; dot = 0; spr = record w.spr { counting_reset_pending = false } } in
+  let form : p1 ≡ end-of (record r2 { spr = record r2.spr { active = fresh_flags 8 0 r2.spr.x r2.spr.active } }) =
+    ap end-of resets in
+  let base : Ppu = record p { scanline = p.scanline + 1; v = line_v p.t p.v } in
+  let check : (u : Ppu) →
+      let w0 = loaded-of z u in
+      let w1 = with_columns w0 (right_of (next_start false w0.t w0.v) 1) (right_of (next_start false w0.t w0.v) 2)
+                 (tile_of (col v1) (next_start false w0.t w0.v)) (col (right_of v1 1)) in
+      let w2 = show_first (take_names w1 (name, name)) in
+      let w3 = end-of (record w2 { spr = record w2.spr { active = fresh_flags 8 0 w2.spr.x w2.spr.active } }) in
+      w3 ≡ worn base w3 = λ u.
+    λ k. record (
+      let w0 = loaded-of z u in
+      let w1 = with_columns w0 (right_of (next_start false w0.t w0.v) 1) (right_of (next_start false w0.t w0.v) 2)
+                 (tile_of (col v1) (next_start false w0.t w0.v)) (col (right_of v1 1)) in
+      let w2 = show_first (take_names w1 (name, name)) in
+      end-of (record w2 { spr = record w2.spr { active = fresh_flags 8 0 w2.spr.x w2.spr.active } })) {
+      dot = sym hd k;
+      oam_addr = sym ho k;
+      sprite_overflow_pending = sym hop k;
+      spr = record (
+        let w0 = loaded-of z u in
+        let w1 = with_columns w0 (right_of (next_start false w0.t w0.v) 1) (right_of (next_start false w0.t w0.v) 2)
+                   (tile_of (col v1) (next_start false w0.t w0.v)) (col (right_of v1 1)) in
+        let w2 = show_first (take_names w1 (name, name)) in
+        end-of (record w2 { spr = record w2.spr { active = fresh_flags 8 0 w2.spr.x w2.spr.active } })).spr {
+        oam2_addr = sym ha k;
+        oam2_overflow = sym hov k;
+        counting_reset_pending = sym hcr k;
+      };
+    } in
+  let step-eq : (u : Ppu) → p1 ≡ u → u ≡ worn base u → p1 ≡ worn base p1 = λ u e eq.
+    e ∙ eq ∙ ap (worn base) (sym e) in
+  step-eq
+    (let w0 = loaded-of z r0 in
+     let w1 = with_columns w0 (right_of (next_start false w0.t w0.v) 1) (right_of (next_start false w0.t w0.v) 2)
+                (tile_of (col v1) (next_start false w0.t w0.v)) (col (right_of v1 1)) in
+     let w2 = show_first (take_names w1 (name, name)) in
+     end-of (record w2 { spr = record w2.spr { active = fresh_flags 8 0 w2.spr.x w2.spr.active } }))
+    (form ∙ ap (λ w0.
+      let w1 = with_columns w0 (right_of (next_start false w0.t w0.v) 1) (right_of (next_start false w0.t w0.v) 2)
+                 (tile_of (col v1) (next_start false w0.t w0.v)) (col (right_of v1 1)) in
+      let w2 = show_first (take_names w1 (name, name)) in
+      end-of (record w2 { spr = record w2.spr { active = fresh_flags 8 0 w2.spr.x w2.spr.active } })) only)
+    (check r0)
+
+-- Given `held_left`, `held_right`, and `p1.v ≡ right_of v1 2`, all tiles of `given_tile` are `tile_by col (right_of v1 i)`.
+step-tile :
+  (col : ColOracle) (p1 : Ppu) (v1 : ℕ) → v1 < 32768 → p1.v ≡ right_of v1 2 →
+  held_left p1 ≡ tile_by col v1 → held_right p1 ≡ tile_by col (right_of v1 1) →
+  (i : ℕ) → given_tile p1 (col_row col p1.v) i ≡ tile_by col (right_of v1 i)
+unfolding given_tile
+step-tile col _ v1 hv1 _ h0 _ zero = h0 ∙ ap (tile_by col) (sym (right_zero v1 hv1))
+step-tile _ _ _ _ _ _ h1 (suc zero) = h1
+step-tile col p1 v1 hv1 pv _ _ (suc (suc m)) =
+  let at : 2 + m ≡ suc (suc m) = omega in
+  ap (λ w. tile_by col (right_of w m)) pv
+  ∙ ap (tile_by col) (right_add v1 2 m hv1)
+  ∙ ap (λ k. tile_by col (right_of v1 k)) at
+
+-- All fields that `step_ppu_by` establishes for the next line.
+step-next :
+  (col : ColOracle) (spr : SprOracle) (p : Ppu) → RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  let p1 = step_ppu_by col spr p in
+  let v1 = turned_v p.t p.v in
+  TakesManyBy p1
+  × (p1 ≡ worn (record p { scanline = p.scanline + 1; v = line_v p.t p.v }) p1)
+  × ((i : ℕ) → given_tile p1 (col_row col p1.v) i ≡ tile_by col (right_of v1 i))
+  × ((i : ℕ) → i < 8 → sprite_in p1 i ≡ entry_sprite_by (evaluated p) spr i)
+  × (p1.sprite0_hit ≡ strikes_by p (dot_by p (given_tile p (col_row col p.v))) 255)
+  × (p1.sprite_overflow ≡ cond (overflows 64 0 0 p) true p.sprite_overflow)
+step-next col spr p real h hd =
+  let ks = col_row col p.v in
+  let hit = strikes_by p (dot_by p (given_tile p ks)) 255 in
+  let q = picture_done hit (ks 29) (ks 30) (ks 31) p in
+  let v1 = turned_v p.t p.v in
+  let lo = spr_lo q spr in
+  let hi = spr_hi q spr in
+  let name = (col (right_of v1 2)).0 in
+  let x = record q { pixel = record q.pixel { color = color_in q 0; out = 0 ∷ 0 ∷ [] } } in
+  let z = record (raise x) {
+    oam_addr = 0;
+    spr = record x.spr { is_zero = set x.spr.is_zero 0 x.spr.sprite0_in_next };
+  } in
+  let r0 = load_sprites 8 0 lo hi z in
+  let only : r0 ≡ loaded-of z r0 = loaded-only 8 0 lo hi z in
+  let r1 = with_columns r0 (right_of (next_start false r0.t r0.v) 1) (right_of (next_start false r0.t r0.v) 2)
+             (tile_of (col v1) (next_start false r0.t r0.v)) (col (right_of v1 1)) in
+  let r2 = show_first (take_names r1 (name, name)) in
+  let p1 = step_ppu_by col spr p in
+  let end-of : Ppu → Ppu = λ r.
+    let w = spr_restart_secondary r in
+    record w { scanline = w.scanline + 1; dot = 0; spr = record w.spr { counting_reset_pending = false } } in
+  let form : p1 ≡ end-of (record r2 { spr = record r2.spr { active = fresh_flags 8 0 r2.spr.x r2.spr.active } }) =
+    ap end-of (resets_are 8 0 r2) in
+  -- Basic facts from `at_start p`.
+  let ho : p.oam_addr ≡ 0 = grind only (h.2) in
+  let ha : p.spr.oam2_addr ≡ 0 = grind only (h.2) in
+  let hov : p.spr.oam2_overflow ≡ false = grind only (h.2) in
+  let hcr : p.spr.counting_reset_pending ≡ false = grind only (h.2) in
+  let is-worn : p1 ≡ worn (record p { scanline = p.scanline + 1; v = line_v p.t p.v }) p1 =
+    step-worn col spr p hd ho ha hov hcr h.11 in
+  -- `v1 < 32768` and `p1.v ≡ line_v p.t p.v < 32768`.
+  let hv1 : v1 < 32768 = turn_small p.t (increment_y_v (right_of p.v 32)) (down_small (right_of p.v 32) (right_small p.v 32 h.4)) in
+  let hv2 : line_v p.t p.v < 32768 = right_small v1 2 hv1 in
+  let r0-t : r0.t ≡ p.t = ap (λ (u : Ppu). u.t) only in
+  let r0-v : r0.v ≡ increment_y_v (right_of p.v 32) = ap (λ (u : Ppu). u.v) only in
+  let r0-v1 : next_start false r0.t r0.v ≡ v1 = λ k. next_start false (r0-t k) (r0-v k) in
+  let p1-v : p1.v ≡ line_v p.t p.v = ap (λ (u : Ppu). u.v) is-worn in
+  let p1-v-small : p1.v < 32768 = subst (λ u. u < 32768) (sym p1-v) hv2 in
+  -- Sizes of `z` and `r0`.
+  let q-shots : Sized (shots_of q) = spend-sizes 8 0 (shots_of p) h.8 in
+  let z-sizes : (length z.spr.attr ≡ 8) × (length z.spr.x ≡ 8) × (length z.spr.pat_lo ≡ 8) × (length z.spr.pat_hi ≡ 8) =
+    (h.9, q-shots.0, q-shots.2, q-shots.3) in
+  let r0-sizes = load-sizes 8 0 lo hi z z-sizes in
+  let r0-act : length r0.spr.active ≡ 8 = ap (λ (u : Ppu). length u.spr.active) only ∙ q-shots.1 in
+  let r0-shots : Sized (shots_of r0) = (r0-sizes.1, r0-act, r0-sizes.2, r0-sizes.3) in
+  let r2-shots : Sized (shots_of r2) = r0-shots in
+  let p1-fresh : Fresh p1 =
+    let f = restart_is_fresh r2 r2-shots in
+    f in
+  -- `is_zero` has length 8 and only slot 0 can be set.
+  let p1-iz : p1.spr.is_zero ≡ set p.spr.is_zero 0 (on_line p 0) =
+    ap (λ (u : Ppu). u.spr.is_zero) form ∙ ap (λ (u : Ppu). u.spr.is_zero) only in
+  let p1-iz-len : length p1.spr.is_zero ≡ 8 = ap (λ l. length l) p1-iz ∙ length-set p.spr.is_zero 0 _ ∙ h.10 in
+  let p1-only-first : OnlyFirst p1 = λ i h1 h2.
+    ap (λ l. get_or l i false) p1-iz
+    ∙ get_or-set-ne p.spr.is_zero 0 i (on_line p 0) false (λ e. omega (e, h1))
+    ∙ start_has_one_zero p h.2 i h1 h2 in
+  -- `at_start p1 ≡ true`.
+  let p1-oam : p1.oam_addr ≡ 0 = ap (λ (u : Ppu). u.oam_addr) is-worn ∙ ho in
+  let p1-oam2 : p1.spr.oam2_addr ≡ 0 = ap (λ (u : Ppu). u.spr.oam2_addr) is-worn ∙ ha in
+  let p1-ov2 : p1.spr.oam2_overflow ≡ false = ap (λ (u : Ppu). u.spr.oam2_overflow) is-worn ∙ hov in
+  let p1-cr : p1.spr.counting_reset_pending ≡ false = ap (λ (u : Ppu). u.spr.counting_reset_pending) is-worn ∙ hcr in
+  let p1-slots : slots_start 8 0 p1 true ≡ true = slots-start-true 8 0 p1 omega p1-fresh p1-only-first in
+  let p1-start : at_start p1 ≡ true =
+    λ k. eqb (p1-oam k) 0 && eqb (p1-oam2 k) 0 && not (p1-ov2 k) && not (p1-cr k) && p1-slots k in
+  -- `settled p1 ≡ true`, `rendering_active`, `out_wait`, `secondary_oam`, `pixel.out`, `attr`, `overflow_pending`.
+  let p1-settled : settled p1 ≡ true = ap settled is-worn ∙ h.0 in
+  let p1-on : p1.rendering_active ≡ true = ap (λ (u : Ppu). u.rendering_active) is-worn ∙ h.1 in
+  let p1-wait : p1.out_wait ≡ 0 = ap (λ (u : Ppu). u.out_wait) is-worn ∙ h.5 in
+  let p1-oam2-len : length p1.spr.secondary_oam ≡ 32 =
+    ap (λ (u : Ppu). length u.spr.secondary_oam) form
+    ∙ ap (λ (u : Ppu). length u.spr.secondary_oam) only
+    ∙ ap (λ l. length l) (pic-oam2 hit (ks 29) (ks 30) (ks 31) p)
+    ∙ found-len-32 p in
+  let p1-out-len : length p1.pixel.out ≡ 2 =
+    ap (λ (u : Ppu). length u.pixel.out) form ∙ ap (λ (u : Ppu). length u.pixel.out) only in
+  let p1-attr-len : length p1.spr.attr ≡ 8 = ap (λ (u : Ppu). length u.spr.attr) form ∙ r0-sizes.0 in
+  let p1-ovp : p1.sprite_overflow_pending ≡ false = ap (λ (u : Ppu). u.sprite_overflow_pending) is-worn ∙ h.11 in
+  -- Background shift registers hold `tile_by col v1` and `tile_by col (right_of v1 1)`.
+  let t0 : Tile = tile_by col v1 in
+  let t1 : Tile = tile_by col (right_of v1 1) in
+  let rc : column_colors (col (right_of v1 1)).1 (right_of v1 1) (right_of v1 2)
+         ≡ column_colors (col (right_of v1 1)).1 (right_of v1 1) (right_of v1 1) =
+    row-colors-same (col (right_of v1 1)).1 v1 hv1 in
+  let p1-holds : Holds p1 t0 t1 =
+    (ap (λ (u : Ppu). u.bg.shift_pat_lo) form ∙ ap (λ v. (tile_of (col v1) v).0 * 256 + (col (right_of v1 1)).2) r0-v1,
+     ap (λ (u : Ppu). u.bg.shift_pat_hi) form ∙ ap (λ v. (tile_of (col v1) v).1 * 256 + (col (right_of v1 1)).3) r0-v1,
+     ap (λ (u : Ppu). u.bg.shift_at_lo) form
+     ∙ (λ k. (tile_of (col v1) (r0-v1 k)).2 * 256
+               + filled 1 (column_colors (col (right_of v1 1)).1 (right_of (r0-v1 k) 1) (right_of (r0-v1 k) 2)))
+     ∙ ap (λ c. t0.2 * 256 + filled 1 c) rc,
+     ap (λ (u : Ppu). u.bg.shift_at_hi) form
+     ∙ (λ k. (tile_of (col v1) (r0-v1 k)).3 * 256
+               + filled 2 (column_colors (col (right_of v1 1)).1 (right_of (r0-v1 k) 1) (right_of (r0-v1 k) 2)))
+     ∙ ap (λ c. t0.3 * 256 + filled 2 c) rc) in
+  let rt0 : RealTile t0 = real-tile-by col v1 real in
+  let rt1 : RealTile t1 = real-tile-by col (right_of v1 1) real in
+  let p1-wide : Wide p1 =
+    (omega (p1-holds.0, rt0.0, rt1.0), omega (p1-holds.1, rt0.1, rt1.1),
+     omega (p1-holds.2, rt0.2, rt1.2), omega (p1-holds.3, rt0.3, rt1.3)) in
+  let held = held_is p1 t0 t1 p1-holds rt1 in
+  let p1-tiles : (i : ℕ) → given_tile p1 (col_row col p1.v) i ≡ tile_by col (right_of v1 i) =
+    step-tile col p1 v1 hv1 p1-v held.0 held.1 in
+  -- Sprite slots of `p1` match `entry_sprite_by (evaluated p) spr`.
+  let q-oam2 : q.spr.secondary_oam ≡ (evaluated p).spr.secondary_oam =
+    pic-oam2 hit (ks 29) (ks 30) (ks 31) p in
+  let p1-sprites : (i : ℕ) → i < 8 → sprite_in p1 i ≡ entry_sprite_by (evaluated p) spr i = λ i hi8.
+    let sl = load-slot 8 0 i lo hi z z-sizes omega (omega (hi8)) hi8 in
+    let lo-at : get_or lo i 0 ≡ spr (bit_and (sprite_addr q (entry_of q i)) 16383) = spr_lo_at q spr i hi8 in
+    let hi-at : get_or hi i 0 ≡ spr (bit_and (sprite_addr q (entry_of q i) + 8) 16383) = spr_hi_at q spr i hi8 in
+    let ix : get_or p1.spr.x i 0 ≡ entry_byte (evaluated p) i 3 =
+      ap (λ (u : Ppu). get_or u.spr.x i 0) form ∙ sl.1 ∙ ap (λ l. get_or l (4 * i + 3) 0) q-oam2 in
+    let ia : get_or p1.spr.attr i 0 ≡ bit_and (entry_byte (evaluated p) i 2) 227 =
+      ap (λ (u : Ppu). get_or u.spr.attr i 0) form ∙ sl.0 ∙ ap (λ l. bit_and (get_or l (4 * i + 2) 0) 227) q-oam2 in
+    let ilo : get_or p1.spr.pat_lo i 0 ≡ (entry_sprite_by (evaluated p) spr i).1 =
+      ap (λ (u : Ppu). get_or u.spr.pat_lo i 0) form ∙ sl.2
+      ∙ ap (sprite_bits p.ctrl_out (sprite_row p.scanline (entry_byte q i 0)) (bit_and (entry_byte q i 2) 227)) lo-at
+      ∙ (λ k.
+          let e = record (evaluated p) { spr = record (evaluated p).spr { secondary_oam = q-oam2 k } } in
+          let row = sprite_row e.scanline (entry_byte e i 0) in
+          let attr = bit_and (entry_byte e i 2) 227 in
+          sprite_bits e.ctrl_out row attr (spr (bit_and (sprite_addr e (entry_of e i)) 16383))) in
+    let ihi : get_or p1.spr.pat_hi i 0 ≡ (entry_sprite_by (evaluated p) spr i).2 =
+      ap (λ (u : Ppu). get_or u.spr.pat_hi i 0) form ∙ sl.3
+      ∙ ap (sprite_bits p.ctrl_out (sprite_row p.scanline (entry_byte q i 0)) (bit_and (entry_byte q i 2) 227)) hi-at
+      ∙ (λ k.
+          let e = record (evaluated p) { spr = record (evaluated p).spr { secondary_oam = q-oam2 k } } in
+          let row = sprite_row e.scanline (entry_byte e i 0) in
+          let attr = bit_and (entry_byte e i 2) 227 in
+          sprite_bits e.ctrl_out row attr (spr (bit_and (sprite_addr e (entry_of e i) + 8) 16383))) in
+    let iz : get_or p1.spr.is_zero i false ≡ (eqb i 0 && on_line p 0) =
+      ap (λ l. get_or l i false) p1-iz
+      ∙ elim_bool (eqb i 0)
+          (λ e.
+            let is0 : i ≡ 0 = (eqb-eq-true_iff i 0).0 e in
+            ap (λ k. get_or (set p.spr.is_zero 0 (on_line p 0)) k false) is0
+            ∙ get_or-set_same p.spr.is_zero 0 (on_line p 0) false (omega (h.10))
+            ∙ sym (ap (λ b. b && on_line p 0) e))
+          (λ e.
+            let pos : 0 < i = omega ((eqb-eq-false_iff i 0).0 e) in
+            get_or-set-ne p.spr.is_zero 0 i (on_line p 0) false (λ z0. omega (z0, pos))
+            ∙ start_has_one_zero p h.2 i pos hi8
+            ∙ sym (ap (λ b. b && on_line p 0) e)) in
+    λ k. (ix k, ilo k, ihi k, ia k, iz k) in
+  -- Hit and overflow flags.
+  let p1-hit : p1.sprite0_hit ≡ hit =
+    ap (λ (u : Ppu). u.sprite0_hit) form
+    ∙ ap (λ (u : Ppu). u.sprite0_hit) only
+    ∙ strikes-or p (dot_by p (given_tile p ks)) 255 in
+  let p1-over : p1.sprite_overflow ≡ cond (overflows 64 0 0 p) true p.sprite_overflow =
+    ap (λ (u : Ppu). u.sprite_overflow) form
+    ∙ ap (λ (u : Ppu). u.sprite_overflow) only
+    ∙ pic-over hit (ks 29) (ks 30) (ks 31) p
+    ∙ (λ k. cond (overflows 64 0 0 p) true (cond (h.11 k) true p.sprite_overflow)) in
+  ((p1-settled, p1-on, p1-start, p1-wide, p1-v-small, p1-wait, p1-oam2-len, p1-out-len, p1-fresh.0,
+    p1-attr-len, p1-iz-len, p1-ovp),
+   is-worn, p1-tiles, p1-sprites, p1-hit, p1-over)
+
+-- ============================================================================
+-- Multi-line induction over `lines_ppu_by` and `lines_video_by`
+-- ============================================================================
+
+-- `k` lines preserve readiness, keep all non-line fields, and advance `scanline` and `v`.
+pub lines_by_stands :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu) → RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  let r = lines_ppu_by col spr k p in
+  TakesManyBy r × (r ≡ worn (line_place k p) r) × (r.dot ≡ 0)
+unfolding lines_ppu_by lines_v
+lines_by_stands _ _ zero p _ h hd =
+  let same-sl : p.scanline ≡ p.scanline + 0 = omega in
+  let self-worn : p ≡ worn (line_place 0 p) p = λ k. record p { scanline = same-sl k } in
+  (h, self-worn, hd)
+lines_by_stands col spr (suc k) p real h hd =
+  let r = lines_ppu_by col spr k p in
+  let prev = lines_by_stands col spr k p real h hd in
+  let s = step-next col spr r real prev.0 prev.2 in
+  let r1 = step_ppu_by col spr r in
+  let sl-eq : r.scanline + 1 ≡ p.scanline + suc k =
+    ap (λ n. n + 1) (ap (λ (u : Ppu). u.scanline) prev.1) ∙ omega in
+  let v-eq : line_v r.t r.v ≡ line_v p.t (lines_v k p.t p.v) =
+    λ j. line_v (ap (λ (u : Ppu). u.t) prev.1 j) (ap (λ (u : Ppu). u.v) prev.1 j) in
+  let w-base : worn (record r { scanline = r.scanline + 1; v = line_v r.t r.v }) r1
+             ≡ worn (line_place (suc k) p) r1 =
+    (λ j. worn (record (prev.1 j) { scanline = sl-eq j; v = v-eq j }) r1) in
+  let r1-dot : r1.dot ≡ 0 = ap (λ (u : Ppu). u.dot) s.1 ∙ prev.2 in
+  (s.0, s.1 ∙ w-base, r1-dot)
+
+-- Background tiles of line `k`.
+lines-by-tile :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu) → RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  (i : ℕ) → given_tile (lines_ppu_by col spr k p) (col_row col (lines_ppu_by col spr k p).v) i ≡ tile_on_by col k p i
+unfolding lines_ppu_by tile_on_by
+lines-by-tile _ _ zero _ _ _ _ _ = refl
+lines-by-tile col spr (suc k) p real h hd i =
+  let r = lines_ppu_by col spr k p in
+  let prev = lines_by_stands col spr k p real h hd in
+  let s = step-next col spr r real prev.0 prev.2 in
+  let rt : r.t ≡ p.t = ap (λ (u : Ppu). u.t) prev.1 in
+  let rv : r.v ≡ lines_v k p.t p.v = ap (λ (u : Ppu). u.v) prev.1 in
+  let turn : turned_v r.t r.v ≡ row_start k p.t p.v =
+    (λ j. turned_v (rt j) (rv j)) ∙ lines_turn k p.t p.v h.4 in
+  s.2 i ∙ ap (λ v. tile_by col (right_of v i)) turn
+
+-- Sprite slots of line `k + 1`.
+entries-by-spr :
+  (p q : Ppu) (spr : SprOracle) → p.oam ≡ q.oam → p.scanline ≡ q.scanline → p.ctrl_out ≡ q.ctrl_out →
+  (i : ℕ) → entry_sprite_by (evaluated p) spr i ≡ entry_sprite_by (evaluated q) spr i
+entries-by-spr p q spr ho hl hc i =
+  let f = found_by p q ho hl hc in
+  let z : on_line p 0 ≡ on_line q 0 = λ k. on_line (record q { oam = ho k; scanline = hl k; ctrl_out = hc k }) 0 in
+  λ k.
+    let e = record q {
+      scanline = hl k;
+      ctrl_out = hc k;
+      spr = record q.spr { secondary_oam = (f k).1; sprite0_in_next = z k };
+    } in
+    entry_sprite_by e spr i
+
+lines-by-slots :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu) → RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  (i : ℕ) → i < 8 → sprite_in (lines_ppu_by col spr (suc k) p) i ≡ entry_sprite_by (evaluated (on_row p k)) spr i
+unfolding lines_ppu_by
+lines-by-slots col spr k p real h hd i hi =
+  let r = lines_ppu_by col spr k p in
+  let prev = lines_by_stands col spr k p real h hd in
+  let s = step-next col spr r real prev.0 prev.2 in
+  s.3 i hi
+  ∙ entries-by-spr r (on_row p k) spr
+      (ap (λ (u : Ppu). u.oam) prev.1) (ap (λ (u : Ppu). u.scanline) prev.1) (ap (λ (u : Ppu). u.ctrl_out) prev.1) i
+
+-- What the sprites show in column `x` of line `k`.
+pub lines_by_front :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu) → RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  (x : ℕ) → sprites_show 8 0 x (lines_ppu_by col spr k p) ≡ front_on_by spr k p x
+unfolding lines_ppu_by front_on_by
+lines_by_front _ _ zero _ _ _ _ _ = refl
+lines_by_front col spr (suc k) p real h hd x =
+  let r1 = lines_ppu_by col spr (suc k) p in
+  front_in_slots 8 0 x r1
+  ∙ front_same 8 0 x (sprite_in r1) (entry_sprite_by (evaluated (on_row p k)) spr)
+      (λ i _ hi. lines-by-slots col spr k p real h hd i (omega (hi)))
+
+-- Pixel `x` of line `k`.
+lines-by-dot :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu) → RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  (x : ℕ) → dot_by (lines_ppu_by col spr k p) (given_tile (lines_ppu_by col spr k p) (col_row col (lines_ppu_by col spr k p).v)) x
+    ≡ dot_on_by col spr k p x
+lines-by-dot col spr k p real h hd x =
+  let r = lines_ppu_by col spr k p in
+  let st = lines_by_stands col spr k p real h hd in
+  let fine : r.pixel.fine_x ≡ p.pixel.fine_x = ap (λ (u : Ppu). u.pixel.fine_x) st.1 in
+  let mask : r.mask_out ≡ p.mask_out = ap (λ (u : Ppu). u.mask_out) st.1 in
+  let front = lines_by_front col spr k p real h hd x in
+  λ j.
+    let at = x + bit_and (fine j) 7 in
+    let q = record p { mask_out = mask j } in
+    mix (tile_pixel q (lines-by-tile col spr k p real h hd (at / 8) j) (at % 8) x) (sprites_on q (front j) x) x
+
+-- Screen color of column `x` on line `k`.
+lines-by-value :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu) → RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  (x : ℕ) → value_by (lines_ppu_by col spr k p) (dot_by (lines_ppu_by col spr k p) (given_tile (lines_ppu_by col spr k p) (col_row col (lines_ppu_by col spr k p).v))) x
+    ≡ value_on_by col spr k p x
+lines-by-value col spr k p real h hd x =
+  let r = lines_ppu_by col spr k p in
+  let st = lines_by_stands col spr k p real h hd in
+  let dot = lines-by-dot col spr k p real h hd x in
+  λ j.
+    let y : Ppu = st.1 j in
+    cond (is_border_pixel y.region y.scanline x) 15 (pack_pixel (color_in y (dot j).1) y.mask_out)
+
+-- Screen after `k` lines.
+pub lines_by_video :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu) (vid : Video) → RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  lines_video_by col spr k p vid ≡ show_lines k p.scanline (λ j. value_on_by col spr j p) vid
+unfolding lines_video_by show_lines
+lines_by_video _ _ zero _ _ _ _ _ = refl
+lines_by_video col spr (suc k) p vid real h hd =
+  let r = lines_ppu_by col spr k p in
+  let st = lines_by_stands col spr k p real h hd in
+  let sl : r.scanline ≡ p.scanline + k = ap (λ (u : Ppu). u.scanline) st.1 in
+  let prev = lines_by_video col spr k p vid real h hd in
+  show_dots_same 260 1 r.scanline
+    (value_by r (dot_by r (given_tile r (col_row col r.v))))
+    (value_on_by col spr k p) (lines_video_by col spr k p vid)
+    (λ x _ _. lines-by-value col spr k p real h hd x)
+  ∙ (λ j. show_dots 260 1 (sl j) (value_on_by col spr k p) (prev j))
+
+-- Sprite 0 hit flag after `k` lines.
+hits-are-by :
+  (r : Ppu) (dot : ℕ → (Bool × ℕ)) (hits : ℕ → Bool) (before : Bool) →
+  ((x : ℕ) → (dot x).0 ≡ hits x) → r.sprite0_hit ≡ before → (n : ℕ) →
+  strikes_by r dot n ≡ struck_in hits before n
+unfolding strikes_by struck_in
+hits-are-by _ _ _ _ _ same zero = same
+hits-are-by r dot hits before one same (suc x) =
+  let rest = hits-are-by r dot hits before one same x in
+  λ j. cond (one x j) true (rest j)
+
+pub lines_by_hit :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu) → RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  (lines_ppu_by col spr k p).sprite0_hit ≡ lines_hit_by col spr k p
+unfolding lines_ppu_by lines_hit_by
+lines_by_hit _ _ zero _ _ _ _ = refl
+lines_by_hit col spr (suc k) p real h hd =
+  let r = lines_ppu_by col spr k p in
+  let st = lines_by_stands col spr k p real h hd in
+  let s = step-next col spr r real st.0 st.2 in
+  s.4
+  ∙ hits-are-by r (dot_by r (given_tile r (col_row col r.v)))
+      (λ x. (dot_on_by col spr k p x).0) (lines_hit_by col spr k p)
+      (λ x. ap (λ (d : Bool × ℕ). d.0) (lines-by-dot col spr k p real h hd x))
+      (lines_by_hit col spr k p real h hd) 255
+
+-- Overflow flag after `k` lines.
+pub lines_by_over :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu) → RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  (lines_ppu_by col spr k p).sprite_overflow ≡ lines_over k p
+unfolding lines_ppu_by lines_over
+lines_by_over _ _ zero _ _ _ _ = refl
+lines_by_over col spr (suc k) p real h hd =
+  let r = lines_ppu_by col spr k p in
+  let st = lines_by_stands col spr k p real h hd in
+  let s = step-next col spr r real st.0 st.2 in
+  let more : overflows 64 0 0 r ≡ overflows 64 0 0 (on_row p k) =
+    overflow_by r (on_row p k) (ap (λ (u : Ppu). u.oam) st.1)
+      (ap (λ (u : Ppu). u.scanline) st.1) (ap (λ (u : Ppu). u.ctrl_out) st.1) in
+  let before = lines_by_over col spr k p real h hd in
+  s.5 ∙ (λ j. cond (more j) true (before j))
+
+-- ============================================================================
+-- The jump closed form (`GivenLinesBy`, `GivenNextBy`, `lines_handed_by`)
+-- ============================================================================
+
+abbrev pub GivenLinesBy : ColOracle → SprOracle → ℕ → Ppu → Bool → Bool → ℕ → Column → Column → Column → Type 0
+GivenLinesBy col spr n p over hit front a b d =
+  let v = lines_v n p.t p.v in
+  ((p.sprite_overflow || over) ≡ lines_over n p)
+  × ((p.sprite0_hit || hit) ≡ lines_hit_by col spr (suc n) p)
+  × (front ≡ front_on_by spr n p 255)
+  × (a ≡ col (right_of v 29))
+  × (b ≡ col (right_of v 30))
+  × (d ≡ col (right_of v 31))
+
+abbrev pub GivenNextBy :
+  ColOracle → SprOracle → ℕ → Ppu → Bool → Bool → Column → Column → Column →
+  List ℕ → List ℕ → Column → Column → ℕ → Type 0
+GivenNextBy col spr n p over hit a1 a2 a3 lo hi b1 b2 name =
+  let q = picture_done hit a1 a2 a3 (skipped n over p) in
+  let v = next_start false q.t q.v in
+  PatternsBy lo hi q spr
+  × (b1 ≡ col v) × (b2 ≡ col (right_of v 1)) × (name ≡ (col (right_of v 2)).0)
+
+-- `fetches_done (picture_done ...)` forgets everything in `worn q s` except `sprite0_hit` and `pixel.sprite`.
+fetches-forgets-worn :
+  (lo hi : List ℕ) (a1 a2 a3 b1 b2 : Column) (name : ℕ) (hit1 hit2 : Bool) (q s : Ppu) →
+  s.sprite_overflow ≡ q.sprite_overflow →
+  (s.sprite0_hit || hit1) ≡ (q.sprite0_hit || hit2) →
+  EightSlots q → EightSlots s → OneZero q → OneZero s →
+  fetches_done false lo hi b1 b2 name (picture_done hit1 a1 a2 a3 (worn q s))
+    ≡ with_front (sprites_show 8 0 255 (worn q s))
+        (fetches_done false lo hi b1 b2 name (picture_done hit2 a1 a2 a3 q))
+fetches-forgets-worn lo hi a1 a2 a3 b1 b2 name hit1 hit2 q s hov hhit eq8 es8 ozq ozs =
+  let ws = worn q s in
+  let p1 = picture_done hit1 a1 a2 a3 ws in
+  let p2 = picture_done hit2 a1 a2 a3 q in
+  let x1 = record p1 { pixel = record p1.pixel { color = color_in p1 0; out = 0 ∷ 0 ∷ [] } } in
+  let x2 = record p2 { pixel = record p2.pixel { color = color_in p2 0; out = 0 ∷ 0 ∷ [] } } in
+  let z1 = record (raise x1) {
+    oam_addr = 0;
+    spr = record x1.spr { is_zero = set x1.spr.is_zero 0 x1.spr.sprite0_in_next };
+  } in
+  let z2 = record (raise x2) {
+    oam_addr = 0;
+    spr = record x2.spr { is_zero = set x2.spr.is_zero 0 x2.spr.sprite0_in_next };
+  } in
+  let r1 = load_sprites 8 0 lo hi z1 in
+  let r2 = load_sprites 8 0 lo hi z2 in
+  let only1 : r1 ≡ loaded-of z1 r1 = loaded-only 8 0 lo hi z1 in
+  let only2 : r2 ≡ loaded-of z2 r2 = loaded-only 8 0 lo hi z2 in
+  let q-sh : Sized (shots_of q) = (eq8.1, eq8.2, eq8.3, eq8.4) in
+  let s-sh : Sized (shots_of s) = (es8.1, es8.2, es8.3, es8.4) in
+  let sp1 : Sized (shots_of p1) = spend-sizes 8 0 (shots_of s) s-sh in
+  let sp2 : Sized (shots_of p2) = spend-sizes 8 0 (shots_of q) q-sh in
+  let f-eq : found_on ws ≡ found_on q = found_by ws q refl refl refl in
+  let o-eq : overflows 64 0 0 ws ≡ overflows 64 0 0 q = overflow_by ws q refl refl refl in
+  let p1-oam2 : z1.spr.secondary_oam ≡ z2.spr.secondary_oam =
+    pic-oam2 hit1 a1 a2 a3 ws ∙ ap (λ (f : Found). f.1) f-eq ∙ sym (pic-oam2 hit2 a1 a2 a3 q) in
+  let sl = load-same-slots lo hi z1 z2 p1-oam2 refl refl
+             (es8.0, sp1.0, sp1.2, sp1.3) (eq8.0, sp2.0, sp2.2, sp2.3) in
+  -- `is_zero` agrees in all 8 slots.
+  let iz-eq : z1.spr.is_zero ≡ z2.spr.is_zero =
+    ext_get_or false z1.spr.is_zero z2.spr.is_zero
+      (length-set s.spr.is_zero 0 _ ∙ ozs.0 ∙ sym (length-set q.spr.is_zero 0 _ ∙ ozq.0))
+      (λ j hj.
+        let j8 : j < 8 = omega (hj, length-set s.spr.is_zero 0 _ ∙ ozs.0) in
+        elim_bool (eqb j 0)
+          (λ e.
+            let is0 : j ≡ 0 = (eqb-eq-true_iff j 0).0 e in
+            ap (λ k. get_or z1.spr.is_zero k false) is0
+            ∙ get_or-set_same s.spr.is_zero 0 (on_line ws 0) false (omega (ozs.0))
+            ∙ sym (ap (λ k. get_or z2.spr.is_zero k false) is0
+                   ∙ get_or-set_same q.spr.is_zero 0 (on_line q 0) false (omega (ozq.0))))
+          (λ e.
+            let pos : 0 < j = omega ((eqb-eq-false_iff j 0).0 e) in
+            get_or-set-ne s.spr.is_zero 0 j (on_line ws 0) false (λ z0. omega (z0, pos))
+            ∙ ozs.1 j pos j8
+            ∙ sym (get_or-set-ne q.spr.is_zero 0 j (on_line q 0) false (λ z0. omega (z0, pos)) ∙ ozq.1 j pos j8))) in
+  -- `sprite_overflow` agrees.
+  let ov-eq : z1.sprite_overflow ≡ z2.sprite_overflow =
+    pic-over hit1 a1 a2 a3 ws
+    ∙ (λ k. cond (o-eq k) true (cond q.sprite_overflow_pending true (hov k)))
+    ∙ sym (pic-over hit2 a1 a2 a3 q) in
+  let step-tail : Ppu → Ppu = λ r.
+    let v = next_start false r.t r.v in
+    let w = show_first (take_names (with_columns r (right_of v 1) (right_of v 2) (tile_of b1 v) b2) (name, name)) in
+    let y = spr_restart_secondary (record w { spr = record w.spr { active = fresh_flags 8 0 w.spr.x w.spr.active } }) in
+    record y { scanline = y.scanline + 1; dot = 0; spr = record y.spr { counting_reset_pending = false } } in
+  let finish : (r : Ppu) →
+      (let v = next_start false r.t r.v in
+       let w = spr_apply_counting_reset (show_first (take_names (with_columns r (right_of v 1) (right_of v 2) (tile_of b1 v) b2) (name, name))) in
+       record w { scanline = w.scanline + 1; dot = 0 })
+      ≡ step-tail r = λ r.
+    let v = next_start false r.t r.v in
+    let w = show_first (take_names (with_columns r (right_of v 1) (right_of v 2) (tile_of b1 v) b2) (name, name)) in
+    ap (λ u. let y = spr_restart_secondary u in record y { scanline = y.scanline + 1; dot = 0; spr = record y.spr { counting_reset_pending = false } })
+      (resets_are 8 0 w) in
+  let act-eq : fresh_flags 8 0 r1.spr.x z1.spr.active ≡ fresh_flags 8 0 r2.spr.x z2.spr.active =
+    ap (λ l. fresh_flags 8 0 l z1.spr.active) sl.2 ∙ flags_same r2.spr.x z1.spr.active z2.spr.active sp1.1 sp2.1 in
+  let z-diff :
+      step-tail (loaded-of z1 r1) ≡ with_front (sprites_show 8 0 255 ws) (step-tail (loaded-of z2 r2)) =
+    λ k.
+      let base = step-tail (loaded-of z2 r2) in
+      record base {
+        sprite0_hit = hhit k;
+        sprite_overflow = ov-eq k;
+        spr = record base.spr {
+          secondary_oam = p1-oam2 k;
+          fetch_attr = sl.0 k;
+          attr = sl.1 k;
+          x = sl.2 k;
+          pat_lo = sl.3 k;
+          pat_hi = sl.4 k;
+          is_zero = iz-eq k;
+          active = act-eq k;
+          oam_read_latch = get_or (p1-oam2 k) 0 0;
+          fetch_row = (bit_and q.scanline 255 + 65536 - get_or (p1-oam2 k) 0 0) % 65536;
+          fetch_tile = get_or (p1-oam2 k) 0 0;
+        };
+        pixel = record base.pixel { sprite = sprites_show 8 0 255 ws };
+      } in
+  finish r1 ∙ ap step-tail only1 ∙ z-diff ∙ ap (with_front (sprites_show 8 0 255 ws)) (ap step-tail (sym only2) ∙ sym (finish r2))
+
+-- Main jump closed-form theorem for `(col, spr)`:
+-- `n + 1` lines from dot 0 of `p` leave the chip at `lines_done` and the screen at `show_lines`.
+pub lines_handed_by :
+  (col : ColOracle) (spr : SprOracle) (n : ℕ) (p : Ppu) (vid : Video) →
+  RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  (over hit : Bool) (front : ℕ) (a1 a2 a3 : Column) → GivenLinesBy col spr n p over hit front a1 a2 a3 →
+  (lo hi : List ℕ) (b1 b2 : Column) (name : ℕ) → GivenNextBy col spr n p over hit a1 a2 a3 lo hi b1 b2 name →
+  (lines_and_one_by col spr n p vid).0 ≡ lines_done n over hit front a1 a2 a3 lo hi b1 b2 name p
+unfolding lines_ppu_by lines_hit_by
+lines_handed_by col spr n p vid real h hd over hit front a1 a2 a3 g lo hi b1 b2 name g1 =
+  let r = lines_ppu_by col spr n p in
+  let st = lines_by_stands col spr n p real h hd in
+  let j = skipped n over p in
+  let r-over : r.sprite_overflow ≡ j.sprite_overflow = lines_by_over col spr n p real h hd ∙ sym g.0 in
+  let r-worn : r ≡ worn j r = st.1 in
+  let ks = col_row col r.v in
+  let hit-r = strikes_by r (dot_by r (given_tile r ks)) 255 in
+  let r-v : r.v ≡ lines_v n p.t p.v = ap (λ (u : Ppu). u.v) st.1 in
+  let ca1 : ks 29 ≡ a1 = ap (λ v. col (right_of v 29)) r-v ∙ sym g.3 in
+  let ca2 : ks 30 ≡ a2 = ap (λ v. col (right_of v 30)) r-v ∙ sym g.4 in
+  let ca3 : ks 31 ≡ a3 = ap (λ v. col (right_of v 31)) r-v ∙ sym g.5 in
+  let qr = picture_done hit-r (ks 29) (ks 30) (ks 31) r in
+  let qj = picture_done hit a1 a2 a3 j in
+  let v1r = next_start false qr.t qr.v in
+  let v1j = next_start false qj.t qj.v in
+  let v1-eq : v1r ≡ v1j =
+    λ k. next_start false (ap (λ (u : Ppu). u.t) st.1 k) (increment_y_v (right_of (r-v k) 32)) in
+  let cb1 : col v1r ≡ b1 = ap col v1-eq ∙ sym g1.1 in
+  let cb2 : col (right_of v1r 1) ≡ b2 = ap (λ v. col (right_of v 1)) v1-eq ∙ sym g1.2 in
+  let cname : (col (right_of v1r 2)).0 ≡ name = ap (λ v. (col (right_of v 2)).0) v1-eq ∙ sym g1.3 in
+  let qr-oam2 : qr.spr.secondary_oam ≡ qj.spr.secondary_oam =
+    pic-oam2 hit-r (ks 29) (ks 30) (ks 31) r
+    ∙ ap (λ (f : Found). f.1)
+        (found_by r j (ap (λ (u : Ppu). u.oam) st.1) (ap (λ (u : Ppu). u.scanline) st.1) (ap (λ (u : Ppu). u.ctrl_out) st.1))
+    ∙ sym (pic-oam2 hit a1 a2 a3 j) in
+  let qr-sl : qr.scanline ≡ qj.scanline = ap (λ (u : Ppu). u.scanline) st.1 in
+  let qr-ctrl : qr.ctrl_out ≡ qj.ctrl_out = ap (λ (u : Ppu). u.ctrl_out) st.1 in
+  let lo-hi-pat : PatternsBy lo hi qr spr =
+    subst (λ (x : List ℕ × ℕ × ℕ). PatternsBy lo hi (record qj { scanline = x.1; ctrl_out = x.2; spr = record qj.spr { secondary_oam = x.0 } }) spr)
+      (λ k. (sym qr-oam2 k, sym qr-sl k, sym qr-ctrl k)) g1.0 in
+  let pat-same : fetches_done false (spr_lo qr spr) (spr_hi qr spr) (col v1r) (col (right_of v1r 1)) (col (right_of v1r 2)).0 qr
+               ≡ fetches_done false lo hi b1 b2 name qr =
+    fetches_patterns_same (spr_lo qr spr) (spr_hi qr spr) lo hi (col v1r) (col (right_of v1r 1)) (col (right_of v1r 2)).0 qr spr
+      (spr_patterns qr spr) lo-hi-pat
+    ∙ (λ k. fetches_done false lo hi (cb1 k) (cb2 k) (cname k) qr) in
+  let hit-eq : (r.sprite0_hit || hit-r) ≡ (j.sprite0_hit || hit) =
+    strikes-or r (dot_by r (given_tile r ks)) 255
+    ∙ hits-are-by r (dot_by r (given_tile r ks)) (λ x. (dot_on_by col spr n p x).0) (lines_hit_by col spr n p)
+        (λ x. ap (λ (d : Bool × ℕ). d.0) (lines-by-dot col spr n p real h hd x))
+        (lines_by_hit col spr n p real h hd) 255
+    ∙ sym g.1 in
+  let front-eq : sprites_show 8 0 255 (worn j r) ≡ front =
+    ap (sprites_show 8 0 255) (sym r-worn) ∙ lines_by_front col spr n p real h hd 255 ∙ sym g.2 in
+  pat-same
+  ∙ (λ k. fetches_done false lo hi b1 b2 name (picture_done hit-r (ca1 k) (ca2 k) (ca3 k) (r-worn k)))
+  ∙ fetches-forgets-worn lo hi a1 a2 a3 b1 b2 name hit-r hit j r r-over hit-eq
+      (takes_eight p h) (takes_eight r st.0) (takes_one_zero p h) (takes_one_zero r st.0)
+  ∙ ap (λ f. with_front f (fetches_done false lo hi b1 b2 name qj)) front-eq
+
+-- ============================================================================
+-- Later lines by sprite numbers, and sprite 0's hit line by line
+-- ============================================================================
+
+pub front_on_line_by :
+  (spr : SprOracle) (k : ℕ) (p : Ppu) (who : ℕ → ℕ) (m x : ℕ) → p.scanline + k < 240 →
+  ((a : ℕ) → get_or p.oam a 0 < 256) →
+  let q = on_row p k in
+  m ≡ room_for (count_on_line 64 0 q) → ((i : ℕ) → i < m → Nth q i (who i)) →
+  front_on_by spr (suc k) p x ≡ front_of m 0 (λ i. oam_sprite_by q spr (who i)) x
+unfolding front_on_by
+front_on_line_by spr k p who m x hl bytes hm nth = front_by_number_by (on_row p k) spr who m x hl bytes hm nth
+
+pub hit_first_by : (col : ColOracle) (spr : SprOracle) (p : Ppu) → lines_hit_by col spr 1 p ≡ strikes_by p (dot_by p (given_tile p (col_row col p.v))) 255
+unfolding lines_hit_by tile_on_by front_on_by
+hit_first_by col spr p = sym (hits-are-by p (dot_by p (given_tile p (col_row col p.v))) (λ x. (dot_on_by col spr 0 p x).0) p.sprite0_hit (λ _. refl) refl 255)
+
+gate-by :
+  (place bits l r : ℕ) (hit z both : Bool) →
+  (hit || meets_at place (cond (hit || not z || not both) 0 bits) l r)
+    ≡ (hit || (z && both && meets_at place bits l r))
+gate-by _ _ _ _ true _ _ = refl
+gate-by place _ l r false false _ =
+  ap (λ n. not (eqb n 0)) (zero-bit_and ((l * 256 + r) / 2 ^ (8 - place % 8) % 256))
+gate-by place _ l r false true false =
+  ap (λ n. not (eqb n 0)) (zero-bit_and ((l * 256 + r) / 2 ^ (8 - place % 8) % 256))
+gate-by _ _ _ _ false true true = refl
+
+lines-hit-suc :
+  (col : ColOracle) (spr : SprOracle) (n : ℕ) (p : Ppu) →
+  lines_hit_by col spr (suc n) p ≡ struck_in (λ x. (dot_on_by col spr n p x).0) (lines_hit_by col spr n p) 255
+unfolding lines_hit_by
+lines-hit-suc _ _ _ _ = refl
+
+pub hit_next_by :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu) → RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  lines_hit_by col spr (suc (suc k)) p ≡ (lines_hit_by col spr (suc k) p || meets_on_by col spr k p)
+hit_next_by col spr k p real h hd =
+  let n = suc k in
+  let r = lines_ppu_by col spr n p in
+  let st = lines_by_stands col spr n p real h hd in
+  let q = on_row p k in
+  let e = entry_sprite_by (evaluated q) spr 0 in
+  let t = oam_sprite_by q spr 0 in
+  let up : r.sprite0_hit ≡ lines_hit_by col spr n p = lines_by_hit col spr n p real h hd in
+  let slot : sprite_in r 0 ≡ e = lines-by-slots col spr k p real h hd 0 omega in
+  let fine : r.pixel.fine_x ≡ p.pixel.fine_x = ap (λ (y : Ppu). y.pixel.fine_x) st.1 in
+  let mask : r.mask_out ≡ p.mask_out = ap (λ (y : Ppu). y.mask_out) st.1 in
+  let there = on_line q 0 in
+  let both = eqb (bit_and p.mask_out 24) 24 in
+  let under : ℕ → ℕ = λ i. shape_of (tile_on_by col n p i) in
+  let met : ℕ × ℕ × ℕ → Bool = λ b.
+    let place = b.0 + bit_and p.pixel.fine_x 7 in
+    meets_at place (countable p.mask_out b.0 (bit_or b.1 b.2)) (under (place / 8)) (under (place / 8 + 1)) in
+  let place = e.0 + bit_and p.pixel.fine_x 7 in
+  let from-oam : (there && both && met (e.0, e.1, e.2)) ≡ (there && both && met (t.0, t.1, t.2)) =
+    elim_bool there
+      (λ on. ap (λ b. there && both && met b) (entry_is_sprite_by q spr 0 0 omega (zero_first q on)).0)
+      (λ off.
+        (λ i. off i && both && met (e.0, e.1, e.2)) ∙ (λ i. sym off i && both && met (t.0, t.1, t.2))) in
+  let ts = given_tile r (col_row col r.v) in
+  let gr : GivenRow r (col_row col r.v) = (takes_given_by col r real st.0).3 in
+  let r-strikes : strikes_by r (dot_by r ts) 255 ≡ lines_hit_by col spr (suc n) p =
+    hits-are-by r (dot_by r ts) (λ x. (dot_on_by col spr n p x).0) (lines_hit_by col spr n p)
+      (λ x. ap (λ (d : Bool × ℕ). d.0) (lines-by-dot col spr n p real h hd x)) up 255
+    ∙ sym (lines-hit-suc col spr n p) in
+  sym r-strikes
+  ∙ sym (hits_by r ts st.0.2 (given_shapes r (col_row col r.v) gr))
+  ∙ (λ i.
+      let x = (slot i).0 in
+      let at = x + bit_and (fine i) 7 in
+      let shown = eqb (bit_and (mask i) 24) 24 in
+      up i || meets_at at
+        (cond (up i || not (slot i).4 || not shown) 0 (countable (mask i) x (bit_or (slot i).1 (slot i).2)))
+        (shape_of (lines-by-tile col spr n p real h hd (at / 8) i))
+        (shape_of (lines-by-tile col spr n p real h hd (at / 8 + 1) i)))
+  ∙ gate-by place (countable p.mask_out e.0 (bit_or e.1 e.2)) (under (place / 8)) (under (place / 8 + 1))
+      (lines_hit_by col spr n p) there both
+  ∙ ap (λ m. lines_hit_by col spr n p || m) from-oam
+
+-- Sprite `s` on `p`'s line has its pattern bytes from `spr`, reversed if flipped horizontally.
+row-there-by :
+  (p : Ppu) (s : ℕ) → p.scanline < 240 → on_line p s ≡ true →
+  leb (sprite_height_nat p.ctrl_out) (sprite_row p.scanline (get_or p.oam (4 * s) 0)) ≡ false
+row-there-by p s hl on =
+  let line = p.scanline in
+  let y = get_or p.oam (4 * s) 0 in
+  let tall = sprite_height_nat p.ctrl_out in
+  let above : y ≤ line = (leb-eq-true_iff y line).0 (grind only (on)) in
+  let short : line - y < tall = (ltb-eq-true_iff (line - y) tall).0 (grind only (on)) in
+  let low : bit_and line 255 ≡ line = bit_and-two-pow-sub-one 8 line ∙ omega (hl) in
+  leb_no tall (sprite_row line y) (omega (low, above, hl, short))
+
+pub oam_sprite_on_by :
+  (p : Ppu) (spr : SprOracle) (s : ℕ) → p.scanline < 240 → on_line p s ≡ true →
+  let attr = get_or p.oam (4 * s + 2) 0 in
+  let byte = λ (a : ℕ). turned (spr (bit_and a 16383)) attr in
+  let place : ℕ × ℕ × ℕ = (get_or p.oam (4 * s + 3) 0, byte (oam_address p s), byte (oam_address p s + 8)) in
+  let t = oam_sprite_by p spr s in
+  let place1 : ℕ × ℕ × ℕ = (t.0, t.1, t.2) in
+  place1 ≡ place
+oam_sprite_on_by p spr s hl on =
+  let attr = get_or p.oam (4 * s + 2) 0 in
+  let byte = λ (a : ℕ). turned (spr (bit_and a 16383)) attr in
+  let there = row-there-by p s hl on in
+  λ i.
+    (get_or p.oam (4 * s + 3) 0,
+     cond (there i) 0 (byte (oam_address p s)),
+     cond (there i) 0 (byte (oam_address p s + 8)))
+
+-- ============================================================================
+-- Congruence in `(col, spr)` on valid addresses (`v < 32768`, `a < 8192`)
+-- ============================================================================
+
+-- Every sprite pattern address for a byte tile fits below 8192 (both low and high plane).
+entry-addr-small :
+  (q : Ppu) (i : ℕ) → Small q.spr.secondary_oam →
+  let a = sprite_addr q (entry_of q i) in
+  (bit_and a 16383 < 8192) × (bit_and (a + 8) 16383 < 8192)
+entry-addr-small q i small =
+  let row = sprite_row q.scanline (entry_byte q i 0) in
+  let tile = entry_byte q i 1 in
+  let attr = bit_and (entry_byte q i 2) 227 in
+  let a = sprite_addr q (entry_of q i) in
+  let low : a < 8192 = sprite-low q.ctrl_out row tile attr (small (4 * i + 1)) in
+  let in-row : a % 16 < 8 = sprite_in_row q.ctrl_out row tile attr in
+  let high : a + 8 < 8192 = omega (low, in-row) in
+  (omega (bit_and-le_left a 16383, low), omega (bit_and-le_left (a + 8) 16383, high))
+
+col-row-same :
+  (col1 col2 : ColOracle) (v : ℕ) → v < 32768 →
+  ((u : ℕ) → u < 32768 → col1 u ≡ col2 u) → col_row col1 v ≡ col_row col2 v
+col-row-same col1 col2 v hv h k i = h (right_of v i) (right_small v i hv) k
+
+step-ppu-same :
+  (col1 col2 : ColOracle) (spr1 spr2 : SprOracle) (p : Ppu) →
+  p.v < 32768 → Small p.oam →
+  ((v : ℕ) → v < 32768 → col1 v ≡ col2 v) → ((a : ℕ) → a < 8192 → spr1 a ≡ spr2 a) →
+  step_ppu_by col1 spr1 p ≡ step_ppu_by col2 spr2 p
+step-ppu-same col1 col2 spr1 spr2 p hv hoam hcol hspr =
+  let ks1 = col_row col1 p.v in
+  let ks2 = col_row col2 p.v in
+  let ks-eq : ks1 ≡ ks2 = col-row-same col1 col2 p.v hv hcol in
+  let hit1 = strikes_by p (dot_by p (given_tile p ks1)) 255 in
+  let q1 = picture_done hit1 (ks1 29) (ks1 30) (ks1 31) p in
+  let v1 = next_start false q1.t q1.v in
+  let hv1 : v1 < 32768 =
+    turn_small p.t (increment_y_v (right_of p.v 32)) (down_small (right_of p.v 32) (right_small p.v 32 hv)) in
+  let q1-small : Small q1.spr.secondary_oam =
+    subst Small (sym (pic-oam2 hit1 (ks1 29) (ks1 30) (ks1 31) p)) (found_small p hoam) in
+  let lo-at : (i : ℕ) → spr1 (bit_and (sprite_addr q1 (entry_of q1 i)) 16383)
+                      ≡ spr2 (bit_and (sprite_addr q1 (entry_of q1 i)) 16383) =
+    λ i. hspr _ (entry-addr-small q1 i q1-small).0 in
+  let hi-at : (i : ℕ) → spr1 (bit_and (sprite_addr q1 (entry_of q1 i) + 8) 16383)
+                      ≡ spr2 (bit_and (sprite_addr q1 (entry_of q1 i) + 8) 16383) =
+    λ i. hspr _ (entry-addr-small q1 i q1-small).1 in
+  let lo-eq : spr_lo q1 spr1 ≡ spr_lo q1 spr2 =
+    λ k. lo-at 0 k ∷ lo-at 1 k ∷ lo-at 2 k ∷ lo-at 3 k ∷ lo-at 4 k ∷ lo-at 5 k ∷ lo-at 6 k ∷ lo-at 7 k ∷ [] in
+  let hi-eq : spr_hi q1 spr1 ≡ spr_hi q1 spr2 =
+    λ k. hi-at 0 k ∷ hi-at 1 k ∷ hi-at 2 k ∷ hi-at 3 k ∷ hi-at 4 k ∷ hi-at 5 k ∷ hi-at 6 k ∷ hi-at 7 k ∷ [] in
+  let b1-eq : col1 v1 ≡ col2 v1 = hcol v1 hv1 in
+  let b2-eq : col1 (right_of v1 1) ≡ col2 (right_of v1 1) = hcol (right_of v1 1) (right_small v1 1 hv1) in
+  let nm-eq : (col1 (right_of v1 2)).0 ≡ (col2 (right_of v1 2)).0 =
+    ap (λ (c : Column). c.0) (hcol (right_of v1 2) (right_small v1 2 hv1)) in
+  (λ k. fetches_done false (lo-eq k) (hi-eq k) (b1-eq k) (b2-eq k) (nm-eq k) q1)
+  ∙ (λ k.
+      let ks = ks-eq k in
+      let hit = strikes_by p (dot_by p (given_tile p ks)) 255 in
+      let q = picture_done hit (ks 29) (ks 30) (ks 31) p in
+      let u = next_start false q.t q.v in
+      fetches_done false (spr_lo q spr2) (spr_hi q spr2) (col2 u) (col2 (right_of u 1)) (col2 (right_of u 2)).0 q)
+
+step-video-same :
+  (col1 col2 : ColOracle) (p : Ppu) (vid : Video) → p.v < 32768 →
+  ((v : ℕ) → v < 32768 → col1 v ≡ col2 v) → step_video_by col1 p vid ≡ step_video_by col2 p vid
+step-video-same col1 col2 p vid hv hcol =
+  ap (λ ks. show_dots 260 1 p.scanline (value_by p (dot_by p (given_tile p ks))) vid)
+    (col-row-same col1 col2 p.v hv hcol)
+
+step-keeps-v-oam :
+  (col : ColOracle) (spr : SprOracle) (p : Ppu) → p.v < 32768 →
+  let p1 = step_ppu_by col spr p in
+  (p1.v < 32768) × (p1.oam ≡ p.oam)
+step-keeps-v-oam col spr p hv =
+  let ks = col_row col p.v in
+  let hit = strikes_by p (dot_by p (given_tile p ks)) 255 in
+  let q = picture_done hit (ks 29) (ks 30) (ks 31) p in
+  let v1 = next_start false q.t q.v in
+  let lo = spr_lo q spr in
+  let hi = spr_hi q spr in
+  let x = record q { pixel = record q.pixel { color = color_in q 0; out = 0 ∷ 0 ∷ [] } } in
+  let z = record (raise x) {
+    oam_addr = 0;
+    spr = record x.spr { is_zero = set x.spr.is_zero 0 x.spr.sprite0_in_next };
+  } in
+  let r0 = load_sprites 8 0 lo hi z in
+  let only : r0 ≡ loaded-of z r0 = loaded-only 8 0 lo hi z in
+  let r1 = with_columns r0 (right_of (next_start false r0.t r0.v) 1) (right_of (next_start false r0.t r0.v) 2)
+             (tile_of (col v1) (next_start false r0.t r0.v)) (col (right_of v1 1)) in
+  let r2 = show_first (take_names r1 ((col (right_of v1 2)).0, (col (right_of v1 2)).0)) in
+  let end-of : Ppu → Ppu = λ r.
+    let w = spr_restart_secondary r in
+    record w { scanline = w.scanline + 1; dot = 0; spr = record w.spr { counting_reset_pending = false } } in
+  let form = ap end-of (resets_are 8 0 r2) in
+  let r0-t : r0.t ≡ p.t = ap (λ (u : Ppu). u.t) only in
+  let r0-v : r0.v ≡ increment_y_v (right_of p.v 32) = ap (λ (u : Ppu). u.v) only in
+  let p1-v : (step_ppu_by col spr p).v ≡ line_v p.t p.v =
+    ap (λ (u : Ppu). u.v) form ∙ (λ k. right_of (next_start false (r0-t k) (r0-v k)) 2) in
+  let hv1 : v1 < 32768 =
+    turn_small p.t (increment_y_v (right_of p.v 32)) (down_small (right_of p.v 32) (right_small p.v 32 hv)) in
+  let p1-oam : (step_ppu_by col spr p).oam ≡ p.oam =
+    ap (λ (u : Ppu). u.oam) form ∙ ap (λ (u : Ppu). u.oam) only in
+  (subst (λ u. u < 32768) (sym p1-v) (right_small v1 2 hv1), p1-oam)
+
+lines-ppu-v-oam :
+  (col : ColOracle) (spr : SprOracle) (n : ℕ) (p : Ppu) → p.v < 32768 →
+  let r = lines_ppu_by col spr n p in (r.v < 32768) × (r.oam ≡ p.oam)
+unfolding lines_ppu_by
+lines-ppu-v-oam _ _ zero _ hv = (hv, refl)
+lines-ppu-v-oam col spr (suc n) p hv =
+  let prev = lines-ppu-v-oam col spr n p hv in
+  let step = step-keeps-v-oam col spr (lines_ppu_by col spr n p) prev.0 in
+  (step.0, step.1 ∙ prev.1)
+
+lines-ppu-same :
+  (col1 col2 : ColOracle) (spr1 spr2 : SprOracle) (n : ℕ) (p : Ppu) →
+  p.v < 32768 → Small p.oam →
+  ((v : ℕ) → v < 32768 → col1 v ≡ col2 v) → ((a : ℕ) → a < 8192 → spr1 a ≡ spr2 a) →
+  lines_ppu_by col1 spr1 n p ≡ lines_ppu_by col2 spr2 n p
+unfolding lines_ppu_by
+lines-ppu-same _ _ _ _ zero _ _ _ _ _ = refl
+lines-ppu-same col1 col2 spr1 spr2 (suc n) p hv hoam hcol hspr =
+  let r1 = lines_ppu_by col1 spr1 n p in
+  let vo = lines-ppu-v-oam col1 spr1 n p hv in
+  let r1-oam : Small r1.oam = subst Small (sym vo.1) hoam in
+  step-ppu-same col1 col2 spr1 spr2 r1 vo.0 r1-oam hcol hspr
+  ∙ ap (step_ppu_by col2 spr2) (lines-ppu-same col1 col2 spr1 spr2 n p hv hoam hcol hspr)
+
+lines-video-same :
+  (col1 col2 : ColOracle) (spr1 spr2 : SprOracle) (n : ℕ) (p : Ppu) (vid : Video) →
+  p.v < 32768 → Small p.oam →
+  ((v : ℕ) → v < 32768 → col1 v ≡ col2 v) → ((a : ℕ) → a < 8192 → spr1 a ≡ spr2 a) →
+  lines_video_by col1 spr1 n p vid ≡ lines_video_by col2 spr2 n p vid
+unfolding lines_video_by
+lines-video-same _ _ _ _ zero _ _ _ _ _ _ = refl
+lines-video-same col1 col2 spr1 spr2 (suc n) p vid hv hoam hcol hspr =
+  let r1 = lines_ppu_by col1 spr1 n p in
+  let vo = lines-ppu-v-oam col1 spr1 n p hv in
+  let pv = lines-ppu-same col1 col2 spr1 spr2 n p hv hoam hcol hspr in
+  let vv = lines-video-same col1 col2 spr1 spr2 n p vid hv hoam hcol hspr in
+  step-video-same col1 col2 r1 (lines_video_by col1 spr1 n p vid) vo.0 hcol
+  ∙ (λ k. step_video_by col2 (pv k) (vv k))
+
+pub lines_and_one_by_same :
+  (col1 col2 : ColOracle) (spr1 spr2 : SprOracle) (n : ℕ) (p : Ppu) (vid : Video) →
+  p.v < 32768 → Small p.oam →
+  ((v : ℕ) → v < 32768 → col1 v ≡ col2 v) → ((a : ℕ) → a < 8192 → spr1 a ≡ spr2 a) →
+  lines_and_one_by col1 spr1 n p vid ≡ lines_and_one_by col2 spr2 n p vid
+lines_and_one_by_same col1 col2 spr1 spr2 n p vid hv hoam hcol hspr k =
+  (lines-ppu-same col1 col2 spr1 spr2 (suc n) p hv hoam hcol hspr k,
+   lines-video-same col1 col2 spr1 spr2 (suc n) p vid hv hoam hcol hspr k)
