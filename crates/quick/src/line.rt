@@ -57,6 +57,135 @@ fn step(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video, left: u6
     count
 }
 
+/// Dots 0 to 256 (or 1 to 256) of a line in one step, on a board that does not count in them.
+/// Returns how many dots that were, or 0 otherwise.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+pub fn early(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, left: u64) -> u64
+    ensures within { result ≤ left }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
+{
+    if !starts(ppu) || !look::covers(cart) || counts(&cart.board) {
+        return 0;
+    }
+    let count = 257 - ppu.dot as u32;
+    let need = count as u64;
+    if left < need {
+        return 0;
+    }
+    let look = look::find(cart);
+    let high = ppu.ctrl_out & 0x10 != 0;
+    to_257(ppu, cart, &look, video);
+    heard_level(cart, high);
+    many::decay(ppu, count);
+    need
+}
+
+/// The pixel at `at` in the video buffer.
+#[inline(always)]
+fn get_pixel(video: &Video, at: usize) -> u16
+    requires inside { at < 61440 }
+    ensures sem { result ≡ specs.at video.now.pixels at }
+{
+    video.pixels[at]
+}
+
+/// The four pixels of columns 252 to 255 on `line`.
+#[inline(always)]
+fn save_four(video: &Video, line: u16) -> (u16, u16, u16, u16)
+    requires inside { line < 240 }
+    ensures sem { result ≡ specs.four_pixels video.now line }
+{
+    let at = line as usize * 256 + 252;
+    (
+        get_pixel(video, at),
+        get_pixel(video, at + 1),
+        get_pixel(video, at + 2),
+        get_pixel(video, at + 3),
+    )
+}
+
+/// Restores columns 252 to 255 of `line` in `video` to `saved`.
+#[inline(always)]
+fn restore_four(video: &mut Video, line: u16, saved: (u16, u16, u16, u16))
+    requires inside { line < 240 }
+    ensures sem { video.new ≡ specs.restore_four_pixels video.old line saved }
+    ensures len { length video.old.pixels ≡ 61440 }
+{
+    let at = line as usize * 256 + 252;
+    video.pixels[at] = saved.0;
+    video.pixels[at + 1] = saved.1;
+    video.pixels[at + 2] = saved.2;
+    video.pixels[at + 3] = saved.3;
+}
+
+/// `front`, leaving columns 252 to 255 unchanged because those four pixels are still in the pipeline at dot 257.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+pub fn to_257(ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video)
+    requires sees { specs.Sees look.now cart.now }
+    requires starts { specs.Starts ppu.old }
+    ensures sem { specs.Pictured ppu.old cart.now ppu.new }
+    ensures screen {
+        specs.Part ppu.old.scanline 252 (specs.line_value ppu.old cart.now) video.old video.new
+    }
+    ensures len { length video.new.pixels ≡ 61440 }
+    ensures bytes { specs.Bytes ppu.old cart.now }
+{
+    let y = ppu.scanline;
+    let saved = save_four(video, y);
+    front(ppu, cart, look, video);
+    restore_four(video, y, saved);
+}
+
+/// Whether dots 257 to 340 of a line of the picture can be taken in one step from here.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+pub fn late_starts(ppu: &Ppu) -> bool
+    ensures sem { result ≡ true → specs.LateStarts ppu.now }
+{
+    ppu.dot == 257
+        && ppu.scanline < 240
+        && ppu.rendering_active
+        && ppu.v < 0x8000
+        && many::settled(ppu)
+        && ppu.spr.eval_copy_step == 0
+        && !ppu.spr.oam2_overflow
+        && ppu.spr.oam2_addr == 0
+}
+
+/// Whether `late` can take dots 257 to 340 of a line of the picture from here.
+pub(crate) fn late_ready(ppu: &Ppu, cart: &Cart, left: u64) -> bool {
+    left >= 84 && late_starts(ppu) && look::covers(cart) && !counts(&cart.board)
+}
+
+/// `after`, preceded by the four late pixels leaving the pipeline in dots 257 to 260.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+pub fn to_end(ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video)
+    requires sees { specs.Sees look.now cart.now }
+    requires starts { specs.LateStarts ppu.old }
+    ensures sem { specs.Fetched ppu.old cart.now ppu.new }
+    ensures screen { video.new ≡ (specs.last_pixels ppu.old video.old).1 }
+    ensures bytes { specs.Bytes ppu.old cart.now }
+{
+    ppu::pixel::leave(ppu, video);
+    after(ppu, cart, look, video);
+}
+
+/// Dots 257 to 340 of a line of the picture in one step, on a board that does not count in them.
+/// Returns 84 if taken, or 0 otherwise.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+pub fn late(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, left: u64) -> u64
+    ensures within { result ≤ left }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
+{
+    if left < 84 || !late_starts(ppu) || !look::covers(cart) || counts(&cart.board) {
+        return 0;
+    }
+    let look = look::find(cart);
+    to_end(ppu, cart, &look, video);
+    heard(cart);
+    many::decay(ppu, 84);
+    84
+}
+
 /// Whether the board counts the rises of an address line, which `whole` doesn't follow and `counted` does.
 /// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
 fn counts(board: &Board) -> bool
@@ -469,6 +598,52 @@ pub fn counted(ppu: &mut Ppu, cart: &mut Cart, look: &Look, beat: &Beat, over: u
     many::decay(ppu, 341 - beat.from);
 }
 
+/// Dots 0 to 256 (or 1 to 256) of a line of the picture on a board that counts in them, with decay.
+/// `beat` says how the processor's cycles lie in them, and `over` of them are over at their end.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+pub fn counted_early(ppu: &mut Ppu, cart: &mut Cart, look: &Look, beat: &Beat, over: u32, video: &mut Video)
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.Counted cart.old }
+    requires starts { specs.Starts ppu.old }
+    requires regular { specs.Regular beat.now }
+    requires from { beat.now.from ≡ ppu.old.dot }
+    requires enough { specs.past beat.now 257 ≤ over }
+    ensures sem {
+        ((ppu.new, cart.new, video.new) ≡ specs.after_early beat.now over (ppu.old, cart.old, video.old))
+        × specs.Counted cart.new
+        × specs.Sees look.now cart.new
+    }
+{
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    to_257(ppu, cart, look, video);
+    clocks::line_early(cart, beat, tiles, over);
+    many::decay(ppu, 257 - beat.from);
+}
+
+/// Dots 257 to 340 of a line of the picture on a board that counts in them, with decay.
+/// `beat` says how the processor's cycles lie in them, and `over` of them are over at their end.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+pub fn counted_late(ppu: &mut Ppu, cart: &mut Cart, look: &Look, beat: &Beat, over: u32, video: &mut Video)
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.Counted cart.old }
+    requires starts { specs.LateStarts ppu.old }
+    requires beat { specs.LateBeat beat.now }
+    requires enough { specs.past beat.now 341 ≤ over }
+    ensures sem {
+        ((ppu.new, cart.new, video.new) ≡ specs.after_late beat.now over (ppu.old, cart.old, video.old))
+        × specs.Counted cart.new
+        × specs.Sees look.now cart.new
+    }
+{
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let sprites = halves(ppu);
+    to_end(ppu, cart, look, video);
+    clocks::line_late(cart, beat, tiles, &sprites, over);
+    many::decay(ppu, 84);
+}
+
 /// Dots 0 to 256, or 1 to 256: the line on the screen, and what of it is left in the chip.
 /// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
 fn front(ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video)
@@ -624,6 +799,7 @@ pub fn after(ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video)
     requires inside { ppu.old.scanline < 240 }
     ensures sem { specs.Fetched ppu.old cart.now ppu.new }
     ensures screen { video.new ≡ video.old }
+    ensures bytes { specs.Bytes ppu.old cart.now }
 {
     let mut lo = [0u8; 8];
     let mut hi = [0u8; 8];
@@ -658,17 +834,26 @@ fn halves(ppu: &Ppu) -> [bool; 8]
     high
 }
 
+/// What the board has seen on the bus after an address with A12 at `high`:
+/// the MMC1 remembers that bit of the last address.
+/// https://www.nesdev.org/wiki/MMC1#SNROM
+pub fn heard_level(cart: &mut Cart, high: bool)
+    ensures sem { cart.new ≡ specs.heard_level high cart.old }
+{
+    match &mut cart.board {
+        Board::Mmc1(b) => b.ppu_a12 = high,
+        Board::Mmc1Multi(b) => b.mmc1.ppu_a12 = high,
+        _ => {}
+    }
+}
+
 /// What the board has seen on the bus at the end of a line: the MMC1 remembers a line of the last
 /// address.
 /// https://www.nesdev.org/wiki/MMC1#SNROM
 pub fn heard(cart: &mut Cart)
     ensures sem { cart.new ≡ specs.heard cart.old }
 {
-    match &mut cart.board {
-        Board::Mmc1(b) => b.ppu_a12 = false,
-        Board::Mmc1Multi(b) => b.mmc1.ppu_a12 = false,
-        _ => {}
-    }
+    heard_level(cart, false);
 }
 
 /// The bytes of the column at `v`.
@@ -697,6 +882,25 @@ pub fn strikes(ppu: &Ppu, cart: &Cart, look: &Look) -> bool
     }
     let k = line::zero_tile(ppu);
     line::meets(ppu, bits, shape(ppu, cart, look, k), shape(ppu, cart, look, k + 1))
+}
+
+/// Overlap byte between countable sprite 0 pixels and background pixels on this line.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+pub(crate) fn zero_overlap(ppu: &Ppu, cart: &Cart, look: &Look) -> u8
+    requires sees { specs.Sees look.now cart.now }
+    requires starts { specs.Starts ppu.now }
+    ensures sem { result ≡ specs.zero_overlap ppu.now cart.now }
+{
+    let bits = line::zero_bits(ppu);
+    if bits == 0 {
+        return 0;
+    }
+    let k = line::zero_tile(ppu);
+    let place = ppu.spr.x[0] as u16 + (ppu.pixel.fine_x & 7) as u16;
+    let l = shape(ppu, cart, look, k) as u16;
+    let r = shape(ppu, cart, look, k + 1) as u16;
+    let under = (l * 256 + r) >> (8 - place % 8);
+    bits & under as u8
 }
 
 /// The opaque pixels of tile `k` of the line.
