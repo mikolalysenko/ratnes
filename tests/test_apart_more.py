@@ -1,0 +1,571 @@
+"""Tests for `cart::apart` (PPU staying behind on cartridge accesses outside blocks).
+
+Each test builds a small synthetic image and compares block execution against
+single-cycle execution (`--coverage`) on every frame's video hash, WAV audio,
+and final console state, exercising:
+- page-crossing indexed reads and writes in the middle of the picture,
+- bank writes that change patterns, only program banks, only mirroring, or nothing,
+- writes to interrupt registers around the interrupt moment,
+- sound registers (APU and cartridge expansion sound) with audio compared.
+
+https://www.nesdev.org/wiki/MMC3
+https://www.nesdev.org/wiki/INES_Mapper_118
+https://www.nesdev.org/wiki/INES_Mapper_119
+https://www.nesdev.org/wiki/INES_Mapper_037
+https://www.nesdev.org/wiki/INES_Mapper_047
+https://www.nesdev.org/wiki/INES_Mapper_114
+https://www.nesdev.org/wiki/INES_Mapper_254
+"""
+
+import os
+import random
+import tempfile
+import unittest
+
+from harness import ratnes
+
+
+class Asm:
+    """Tiny two-pass 6502 assembler for synthetic test ROMs."""
+
+    def __init__(self, origin=0xE000):
+        self.origin = origin
+        self.buf = bytearray()
+        self.labels = {}
+        self.fixups = []
+
+    def pc(self):
+        return self.origin + len(self.buf)
+
+    def label(self, name):
+        assert name not in self.labels, f"duplicate label {name}"
+        self.labels[name] = self.pc()
+
+    def emit(self, *bs):
+        for b in bs:
+            self.buf.append(b & 0xFF)
+
+    def branch(self, op, target):
+        self.emit(op)
+        self.fixups.append(("rel", len(self.buf), target))
+        self.emit(0)
+
+    def jmp(self, target):
+        self.emit(0x4C)
+        self.fixups.append(("abs", len(self.buf), target))
+        self.emit(0, 0)
+
+    def jsr(self, target):
+        self.emit(0x20)
+        self.fixups.append(("abs", len(self.buf), target))
+        self.emit(0, 0)
+
+    def build(self, size=8192, nmi_label=None, irq_label=None):
+        for kind, pos, target in self.fixups:
+            addr = self.labels[target]
+            if kind == "rel":
+                delta = addr - (self.origin + pos + 1)
+                assert -128 <= delta <= 127, f"branch to {target} out of range: {delta}"
+                self.buf[pos] = delta & 0xFF
+            else:
+                self.buf[pos] = addr & 0xFF
+                self.buf[pos + 1] = (addr >> 8) & 0xFF
+        assert len(self.buf) <= size - 6, f"code too large: {len(self.buf)} > {size - 6}"
+        prg = bytearray(b"\xEA" * size)
+        prg[: len(self.buf)] = self.buf
+        nmi_addr = self.labels[nmi_label] if nmi_label else self.origin
+        irq_addr = self.labels[irq_label] if irq_label else self.origin
+        prg[size - 6] = nmi_addr & 0xFF
+        prg[size - 5] = (nmi_addr >> 8) & 0xFF
+        prg[size - 4] = self.origin & 0xFF
+        prg[size - 3] = (self.origin >> 8) & 0xFF
+        prg[size - 2] = irq_addr & 0xFF
+        prg[size - 1] = (irq_addr >> 8) & 0xFF
+        return bytes(prg)
+
+
+def ines2(prg, chr_data=b"", mapper=0, submapper=0, flags6=1, prg_ram_shift=7, chr_ram_shift=0):
+    """Build a NES 2.0 ROM image."""
+    prg = bytes(prg)
+    chr_data = bytes(chr_data)
+    assert len(prg) % 16384 == 0 and len(prg) > 0
+    assert len(chr_data) % 8192 == 0
+    header = bytes([
+        0x4E, 0x45, 0x53, 0x1A,
+        (len(prg) // 16384) & 0xFF,
+        (len(chr_data) // 8192) & 0xFF,
+        ((mapper & 0x0F) << 4) | (flags6 & 0x0F),
+        (mapper & 0xF0) | 0x08,
+        ((submapper & 0x0F) << 4) | ((mapper >> 8) & 0x0F),
+        (((len(chr_data) // 8192) >> 8) << 4) | (((len(prg) // 16384) >> 8) & 0x0F),
+        prg_ram_shift & 0x0F,
+        chr_ram_shift & 0x0F,
+        0, 0, 0, 0,
+    ])
+    return header + prg + chr_data
+
+
+def distinct_chr(size, seed=101):
+    """Pattern memory where every 1 KiB bank has distinct tile graphics so any
+    CHR bank switch visibly changes the rendered picture."""
+    rng = random.Random(seed)
+    data = bytearray(rng.getrandbits(8 * size).to_bytes(size, "little"))
+    # Keep tile 1 opaque in every 1 KiB bank (different non-zero pattern per bank)
+    for bank in range(size // 1024):
+        base = bank * 1024 + 0x10
+        pat = 0x81 | ((bank * 37 + 0x15) & 0x7E)
+        for row in range(8):
+            data[base + row] = (pat ^ (row * 19)) | 0x81
+            data[base + 8 + row] = ((pat ^ 0x5A) ^ (row * 11)) | 0x01
+    return bytes(data)
+
+
+def emit_ppu_init(a, ctrl=0x88):
+    """Standard PPU warmup, palette load, distinct tiles across both nametables,
+    sprite 0 at Y=48 for mid-frame sync, and APU pulse 1 setup."""
+    a.emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)          # SEI; CLD; LDX #$FF; TXS
+    a.emit(0xA9, 0x00, 0x8D, 0x00, 0x20, 0x8D, 0x01, 0x20)
+    a.emit(0xA9, 0x40, 0x8D, 0x17, 0x40)          # disable APU frame IRQ
+    a.emit(0xA9, 0x01, 0x8D, 0x15, 0x40)          # enable pulse 1
+    a.emit(0xA9, 0xBF, 0x8D, 0x00, 0x40)          # pulse 1 constant volume
+    # Zero ZP state ($00..$15)
+    a.emit(0xA9, 0x00, 0xA2, 0x18)
+    a.label("clr_zp")
+    a.emit(0x95, 0x00, 0xCA)
+    a.branch(0xD0, "clr_zp")
+    a.emit(0xA9, 0x5D, 0x85, 0x10, 0xA9, 0xC3, 0x85, 0x11)
+
+    for lbl in ("vbl1", "vbl2"):
+        a.label(lbl)
+        a.emit(0x2C, 0x02, 0x20)
+        a.branch(0x10, lbl)
+
+    # Palettes ($3F00..$3F1F)
+    a.emit(0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20)
+    pal = (
+        0x0F, 0x16, 0x26, 0x30, 0x0F, 0x12, 0x22, 0x32,
+        0x0F, 0x1A, 0x2A, 0x3A, 0x0F, 0x14, 0x24, 0x34,
+        0x0F, 0x11, 0x21, 0x31, 0x0F, 0x15, 0x25, 0x35,
+        0x0F, 0x18, 0x28, 0x38, 0x0F, 0x1C, 0x2C, 0x3C,
+    )
+    for c in pal:
+        a.emit(0xA9, c, 0x8D, 0x07, 0x20)
+
+    # Fill nametable 0 ($2000) with tiles 1..64 and nametable 1 ($2400) with tiles 65..128
+    # so mirroring / nametable switches visibly change the picture.
+    a.emit(0xA9, 0x20, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20)
+    a.emit(0xA2, 0x04, 0xA0, 0x00)
+    a.label("fill_nt0")
+    a.emit(0x98, 0x29, 0x3F, 0x09, 0x01, 0x8D, 0x07, 0x20, 0xC8)
+    a.branch(0xD0, "fill_nt0")
+    a.emit(0xCA)
+    a.branch(0xD0, "fill_nt0")
+
+    a.emit(0xA2, 0x04, 0xA0, 0x00)
+    a.label("fill_nt1")
+    a.emit(0x98, 0x29, 0x3F, 0x09, 0x41, 0x8D, 0x07, 0x20, 0xC8)
+    a.branch(0xD0, "fill_nt1")
+    a.emit(0xCA)
+    a.branch(0xD0, "fill_nt1")
+
+    # OAM shadow at $0200
+    a.emit(0xA2, 0x00, 0xA9, 0xFF)
+    a.label("clr_oam")
+    a.emit(0x9D, 0x00, 0x02, 0xE8)
+    a.branch(0xD0, "clr_oam")
+    # Sprite 0 at (32, 40) using solid tile 1 (in sprite pattern table $1000 via ctrl=$88)
+    a.emit(0xA9, 40, 0x8D, 0x00, 0x02)
+    a.emit(0xA9, 1, 0x8D, 0x01, 0x02)
+    a.emit(0xA9, 0, 0x8D, 0x02, 0x02)
+    a.emit(0xA9, 32, 0x8D, 0x03, 0x02)
+
+    a.emit(0xA9, 0x00, 0x8D, 0x03, 0x20)
+    a.emit(0xA9, 0x02, 0x8D, 0x14, 0x40)
+    a.emit(0xA9, 0x00, 0x8D, 0x06, 0x20, 0x8D, 0x06, 0x20)
+    a.emit(0xA9, ctrl, 0x8D, 0x00, 0x20)
+    a.emit(0xA9, 0x1E, 0x8D, 0x01, 0x20)
+    a.emit(0x58)                                  # CLI
+
+
+def emit_mix_a(a):
+    """Mix A into $10 (running hash that drives pulse 1 and scroll)."""
+    a.emit(0x45, 0x10, 0x18, 0x69, 0x1D, 0x85, 0x10)
+
+
+def emit_wait_frame(a, lbl_prefix):
+    """Wait for NMI ($00 changes), do OAM DMA, update pulse 1 from $10, reset scroll."""
+    a.label(f"{lbl_prefix}_wait")
+    a.emit(0xA5, 0x00, 0xC5, 0x01)
+    a.branch(0xF0, f"{lbl_prefix}_wait")
+    a.emit(0x85, 0x01)
+    # OAM DMA + move sprite 0 X slightly
+    a.emit(0xA9, 0x00, 0x8D, 0x03, 0x20, 0xA9, 0x02, 0x8D, 0x14, 0x40)
+    a.emit(0xAD, 0x03, 0x02, 0x18, 0x69, 0x03, 0x29, 0x3F, 0x09, 0x18, 0x8D, 0x03, 0x02)
+    # Update pulse 1 frequency from running hash
+    a.emit(0xA5, 0x10, 0x09, 0x20, 0x8D, 0x02, 0x40)
+    a.emit(0xA9, 0x08, 0x8D, 0x03, 0x40)
+    # Scroll = (frame*2, 0)
+    a.emit(0xA9, 0x00, 0x8D, 0x06, 0x20, 0x8D, 0x06, 0x20)
+    a.emit(0xA5, 0x00, 0x0A, 0x8D, 0x05, 0x20, 0xA9, 0x00, 0x8D, 0x05, 0x20)
+    # Wait for sprite 0 hit so all following accesses happen mid-picture (around scanline 42)
+    a.label(f"{lbl_prefix}_s0clr")
+    a.emit(0x2C, 0x02, 0x20)
+    a.branch(0x70, f"{lbl_prefix}_s0clr")
+    a.label(f"{lbl_prefix}_s0hit")
+    a.emit(0x2C, 0x02, 0x20)
+    a.branch(0x50, f"{lbl_prefix}_s0hit")
+
+
+def emit_page_cross_accesses(a, write_ram=True):
+    """Page-crossing indexed reads and writes to PRG ROM ($80F0,X / $A0F0,X)
+    and PRG RAM ($60F0,X / ($20),Y) mid-picture."""
+    a.emit(0xA2, 0x27)                            # LDX #$27 (crosses $xxF0 -> $xx17)
+    a.emit(0xBD, 0xF0, 0x80)                      # LDA $80F0,X (page-crossing PRG ROM read)
+    emit_mix_a(a)
+    a.emit(0xBD, 0xF0, 0xA0)                      # LDA $A0F0,X
+    emit_mix_a(a)
+    a.emit(0xBD, 0xF0, 0x60)                      # LDA $60F0,X (page-crossing PRG RAM read)
+    emit_mix_a(a)
+    if write_ram:
+        a.emit(0xA5, 0x10, 0x9D, 0xF0, 0x60)      # STA $60F0,X (page-crossing PRG RAM write)
+        a.emit(0xA9, 0xF8, 0x85, 0x20, 0xA9, 0x61, 0x85, 0x21)
+        a.emit(0xA0, 0x19, 0xA5, 0x10, 0x91, 0x20)  # STA ($20),Y (page-crossing indirect RAM write)
+        a.emit(0xB1, 0x20)                          # LDA ($20),Y (page-crossing indirect RAM read)
+        emit_mix_a(a)
+    a.emit(0xA9, 0xF5, 0x85, 0x22, 0xA9, 0x82, 0x85, 0x23)
+    a.emit(0xA0, 0x21, 0xB1, 0x22)                # LDA ($22),Y (page-crossing indirect ROM read)
+    emit_mix_a(a)
+
+
+def build_mmc3_family_rom(mapper, submapper=0, prg_kib=128, chr_kib=128, chr_ram_shift=0,
+                          remapped_114=False, outer_mode=None, tqrom=False, m254=False, txsrom=False):
+    """Build a synthetic MMC3-family ROM (TxSROM 118, TQROM 119, M37, M47, M114, M254)
+    that runs mid-picture page-crossing reads/writes, PRG-only / CHR / mirroring /
+    no-op bank writes, outer register writes, and IRQ register writes around IRQ firing."""
+    a = Asm(0xE000)
+
+    # Helper to emit a logical MMC3 register write (handling M114 remapping)
+    def mmc3_reg_addr_data(reg_addr, val=None):
+        if not remapped_114:
+            return reg_addr, val
+        # M114: $8000->$A001, $8001->$A000, $A000->$8000 (scrambled reg!), $A001->$C000, $C000->$8001
+        inv_addr = {
+            0x8000: 0xA000,
+            0x8001: 0xC000,
+            0xA000: 0x8001,
+            0xA001: 0x8000,
+            0xC000: 0xA001,
+            0xC001: 0xC001,
+            0xE000: 0xE000,
+            0xE001: 0xE001,
+        }[reg_addr]
+        if val is not None and reg_addr == 0x8000:
+            # unmixed order = [0, 3, 1, 5, 6, 7, 2, 4] -> inverse is [0, 2, 6, 1, 7, 3, 4, 5]
+            inv_order = [0, 2, 6, 1, 7, 3, 4, 5]
+            val = (val & 0xC0) | inv_order[val & 0x07]
+        return inv_addr, val
+
+    def w_imm(reg_addr, val):
+        addr, v = mmc3_reg_addr_data(reg_addr, val)
+        a.emit(0xA9, v, 0x8D, addr & 0xFF, addr >> 8)
+
+    def w_a(reg_addr):
+        addr, _ = mmc3_reg_addr_data(reg_addr, None)
+        a.emit(0x8D, addr & 0xFF, addr >> 8)
+
+    emit_ppu_init(a, ctrl=0x88)
+
+    # Enable PRG RAM via $A001 = $80 (and on M254, leave $8000 unwritten on first pass, then write)
+    if not m254:
+        w_imm(0xA001, 0x80)
+    else:
+        w_imm(0xA001, 0x80)
+        # Read/write scrambled RAM before $8000 unlocks it
+        a.emit(0xA9, 0x33, 0x8D, 0x00, 0x60, 0xAD, 0x00, 0x60)
+        emit_mix_a(a)
+
+    # If TQROM, seed all 8 KiB of CHR RAM (banks 64..71, bit 6 set) with distinct opaque patterns
+    if tqrom:
+        for reg, bank in ((0, 0x40), (1, 0x42), (2, 0x44), (3, 0x45), (4, 0x46), (5, 0x47)):
+            w_imm(0x8000, reg)
+            w_imm(0x8001, bank)
+        a.emit(0xA9, 0x00, 0x8D, 0x00, 0x20, 0x8D, 0x01, 0x20)  # NMI & rendering off
+        a.emit(0xA9, 0x00, 0x8D, 0x06, 0x20, 0x8D, 0x06, 0x20)
+        a.emit(0xA2, 0x20, 0xA0, 0x00)
+        a.label("fill_chrram")
+        a.emit(0x98, 0x49, 0xA5, 0x09, 0x81, 0x8D, 0x07, 0x20, 0xC8)
+        a.branch(0xD0, "fill_chrram")
+        a.emit(0xCA)
+        a.branch(0xD0, "fill_chrram")
+        a.label("tq_vbl")
+        a.emit(0x2C, 0x02, 0x20)
+        a.branch(0x10, "tq_vbl")
+        a.emit(0xA9, 0x00, 0x8D, 0x06, 0x20, 0x8D, 0x06, 0x20)
+        a.emit(0xA9, 0x88, 0x8D, 0x00, 0x20, 0xA9, 0x1E, 0x8D, 0x01, 0x20)
+
+    # Initialize MMC3 registers to known state
+    w_imm(0x8000, 0x00)
+    w_imm(0x8001, 0x00)
+    w_imm(0x8000, 0x01)
+    w_imm(0x8001, 0x02)
+    w_imm(0x8000, 0x02)
+    w_imm(0x8001, 0x04)
+    w_imm(0x8000, 0x03)
+    w_imm(0x8001, 0x05)
+    w_imm(0x8000, 0x04)
+    w_imm(0x8001, 0x06)
+    w_imm(0x8000, 0x05)
+    w_imm(0x8001, 0x07)
+    w_imm(0xA000, 0x00)
+
+    a.label("frame")
+    emit_wait_frame(a, "f")
+
+    # Arm MMC3 scanline IRQ to fire 18 scanlines after sprite 0 hit
+    w_imm(0xE000, 0x00)
+    w_imm(0xC000, 18)
+    w_imm(0xC001, 0x00)
+    w_imm(0xE001, 0x00)
+
+    # 1. Page-crossing indexed reads and writes mid-picture while IRQ counter is running
+    emit_page_cross_accesses(a, write_ram=(outer_mode is None and not remapped_114))
+
+    # 2. PRG-only bank writes (R6 and R7 — should stay apart!)
+    w_imm(0x8000, 0x06)
+    a.emit(0xA5, 0x00, 0x29, 0x07)
+    w_a(0x8001)                                   # change PRG bank at $8000
+    a.emit(0xA2, 0x1B, 0xBD, 0xF0, 0x80)          # page-crossing read of newly mapped PRG bank
+    emit_mix_a(a)
+    w_imm(0x8000, 0x07)
+    a.emit(0xA5, 0x00, 0x18, 0x69, 0x03, 0x29, 0x07)
+    w_a(0x8001)                                   # change PRG bank at $A000
+    a.emit(0xA2, 0x1D, 0xBD, 0xF0, 0xA0)          # page-crossing read of newly mapped PRG bank
+    emit_mix_a(a)
+
+    # 3. Same-value no-op writes (same CHR bank, same mirroring, same IRQ latch, redundant $E001)
+    w_imm(0x8000, 0x04)                           # select R4 (currently 6) — bank_select bit 7 unchanged (apart)
+    w_imm(0x8001, 0x06)                           # write same CHR value 6 (apart!)
+    w_imm(0xC000, 18)                             # write same IRQ latch 18 (apart!)
+    w_imm(0xE001, 0x00)                           # IRQ already enabled (apart!)
+
+    # Page-crossing indexed write to $8000-$FFFF (dummy read at +$00, write at +$100)
+    sel_addr, sel_val = mmc3_reg_addr_data(0x8000, 0x06)
+    a.emit(0xA2, 0x10)
+    a.emit(0xA9, sel_val, 0x9D, 0xF0, (sel_addr >> 8) & 0xFF)
+
+    # 4. Mid-picture CHR bank write (changes patterns — must sync PPU!)
+    w_imm(0x8000, 0x00)
+    if tqrom:
+        # Alternate between CHR ROM (bit 6 clear) and CHR RAM (bit 6 set)
+        a.emit(0xA5, 0x00, 0x0A, 0x29, 0x0E)
+        a.emit(0xA6, 0x00, 0x8A, 0x29, 0x01)
+        a.branch(0xF0, "tq_rom")
+        a.emit(0xA5, 0x00, 0x0A, 0x29, 0x06, 0x09, 0x40)
+        a.label("tq_rom")
+        w_a(0x8001)
+    elif txsrom:
+        # Flip bit 7 of R0 every frame to switch nametable CIRAM A10 + change CHR bank
+        a.emit(0xA5, 0x00, 0x29, 0x01)
+        a.branch(0xF0, "tx_lo")
+        a.emit(0xA5, 0x00, 0x0A, 0x29, 0x1E, 0x09, 0x80)
+        a.jmp("tx_put")
+        a.label("tx_lo")
+        a.emit(0xA5, 0x00, 0x0A, 0x29, 0x1E)
+        a.label("tx_put")
+        w_a(0x8001)
+        # Also write R2 with bit 7 toggled for $2800/$2C00 nametable slots
+        w_imm(0x8000, 0x02)
+        a.emit(0xA5, 0x00, 0x4A, 0x29, 0x01)
+        a.branch(0xF0, "tx2_lo")
+        a.emit(0xA9, 0x84)
+        a.jmp("tx2_put")
+        a.label("tx2_lo")
+        a.emit(0xA9, 0x04)
+        a.label("tx2_put")
+        w_a(0x8001)
+    else:
+        a.emit(0xA5, 0x00, 0x0A, 0x29, 0x1E)
+        w_a(0x8001)
+
+    # 5. Mirroring-only write ($A000 alternates H/V, plus a same-value repeat right after)
+    a.emit(0xA5, 0x00, 0x29, 0x01)
+    w_a(0xA000)
+    a.emit(0xA5, 0x00, 0x29, 0x01)                # same mirroring again (apart!)
+    w_a(0xA000)
+
+    # 6. Board-specific outer register writes (M37, M47, M114, M254)
+    if outer_mode == "m37":
+        # M37 outer reg at $6000-$7FFF when RAM enabled; test changing and same-value writes
+        w_imm(0xA001, 0x80)
+        a.emit(0xA5, 0x00, 0x29, 0x07, 0x8D, 0x00, 0x60)  # change outer reg (not apart)
+        a.emit(0xA5, 0x00, 0x29, 0x07, 0x8D, 0x00, 0x60)  # same outer reg (apart & keeps_pages!)
+        a.emit(0xA2, 0x20, 0xBD, 0xF0, 0x80)
+        emit_mix_a(a)
+        a.emit(0xA9, 0x00, 0x8D, 0x00, 0x60)      # restore outer bank 0
+    elif outer_mode == "m47":
+        w_imm(0xA001, 0x80)
+        a.emit(0xA5, 0x00, 0x29, 0x01, 0x8D, 0x00, 0x60)
+        a.emit(0xA5, 0x00, 0x29, 0x01, 0x8D, 0x00, 0x60)  # same outer reg (apart!)
+        a.emit(0xA2, 0x20, 0xBD, 0xF0, 0x80)
+        emit_mix_a(a)
+        a.emit(0xA9, 0x00, 0x8D, 0x00, 0x60)
+    elif remapped_114:
+        # M114 outer regs at $6000 (PRG override) and $6001 (CHR outer bit)
+        a.emit(0xA5, 0x00, 0x29, 0x01, 0x8D, 0x01, 0x60)
+        a.emit(0xA5, 0x00, 0x29, 0x01, 0x8D, 0x01, 0x60)  # same $6001 (apart!)
+        a.emit(0xA9, 0x87, 0x8D, 0x00, 0x60)              # enable PRG override (bank 7 -> 8K banks 14,15)
+        a.emit(0xA2, 0x20, 0xBD, 0xF0, 0x80)
+        emit_mix_a(a)
+        a.emit(0xA9, 0x00, 0x8D, 0x00, 0x60)              # restore MMC3 PRG mode
+    elif m254:
+        # M254 $A001 writes outer reg 0 (RAM XOR mask before $8000)
+        w_imm(0xA001, 0x80)
+        a.emit(0xAD, 0x00, 0x60)
+        emit_mix_a(a)
+
+    # 7. Delay across the IRQ window and write IRQ registers near the moment
+    a.emit(0xA2, 0x90)
+    a.label("delay_irq")
+    a.emit(0xBD, 0xF0, 0x80)                      # page-crossing ROM read in delay loop
+    emit_mix_a(a)
+    a.emit(0xCA)
+    a.branch(0xD0, "delay_irq")
+
+    # On odd frames, cancel IRQ with $E000 mid-picture before second IRQ can fire
+    a.emit(0xA5, 0x00, 0x29, 0x01)
+    a.branch(0xF0, "skip_cancel")
+    w_imm(0xE000, 0x00)
+    a.label("skip_cancel")
+    a.jmp("frame")
+
+    a.label("nmi")
+    a.emit(0xE6, 0x00, 0x40)
+
+    # IRQ handler: ack, schedule a second IRQ 28 scanlines later, mix return PC+X into $10 + scroll
+    a.label("irq")
+    a.emit(0x48, 0x8A, 0x48, 0xBA)                # PHA; TXA; PHA; TSX
+    a.emit(0xBD, 0x04, 0x01, 0x5D, 0x01, 0x01)    # return PC lo EOR saved X
+    emit_mix_a(a)
+    w_imm(0xE000, 0x00)                           # ack/disable IRQ
+    a.emit(0xE6, 0x04)                            # INC IRQ count
+    a.emit(0xA5, 0x04, 0x29, 0x01)
+    a.branch(0xF0, "irq_done")
+    w_imm(0xC000, 28)
+    w_imm(0xC001, 0x00)
+    w_imm(0xE001, 0x00)
+    a.label("irq_done")
+    a.emit(0xA5, 0x10, 0x8D, 0x05, 0x20, 0xA9, 0x00, 0x8D, 0x05, 0x20)
+    a.emit(0x68, 0xAA, 0x68, 0x40)
+
+    last_bank = a.build(8192, nmi_label="nmi", irq_label="irq")
+    rng = random.Random(1000 + mapper)
+    prg = bytearray(rng.getrandbits(8 * prg_kib * 1024).to_bytes(prg_kib * 1024, "little"))
+    # Put our code in every fixed-last 8 KiB slot of every 128 KiB outer block so M37/M47 stay valid
+    for off in range(8192 - 8192, len(prg), 65536):
+        prg[off + 65536 - 8192 : off + 65536] = last_bank
+    prg[-8192:] = last_bank
+    chr_data = distinct_chr(chr_kib * 1024, seed=2000 + mapper) if chr_kib else b""
+    return ines2(
+        bytes(prg),
+        chr_data,
+        mapper=mapper,
+        submapper=submapper,
+        flags6=1,
+        prg_ram_shift=7,
+        chr_ram_shift=chr_ram_shift,
+    )
+
+
+def parse_coverage(path):
+    cov = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[1].isdigit():
+                cov[parts[0]] = int(parts[1])
+    return cov
+
+
+class ApartMoreTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+
+    def path(self, name):
+        return os.path.join(self.folder, name)
+
+    def write(self, name, content):
+        p = self.path(name)
+        mode = "wb" if isinstance(content, (bytes, bytearray)) else "w"
+        with open(p, mode) as f:
+            f.write(content)
+        return p
+
+    def run_mode(self, rom_path, name, *options):
+        state = self.path(name + ".state")
+        wav = self.path(name + ".wav")
+        done = ratnes(
+            "run",
+            rom_path,
+            "--hash-every",
+            "1",
+            "--save-state",
+            state,
+            "--wav",
+            wav,
+            *options,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with open(state, "rb") as f:
+            st = f.read()
+        with open(wav, "rb") as f:
+            au = f.read()
+        return done.stdout, st, au
+
+    def check_both(self, rom_bytes, tag, frames=16, *extra, min_pictures=4):
+        rom_path = self.write(tag + ".nes", rom_bytes)
+        cov_path = self.path(tag + ".cov")
+        fast = self.run_mode(rom_path, tag + "_fast", "--frames", str(frames), *extra)
+        slow = self.run_mode(rom_path, tag + "_slow", "--coverage", cov_path, "--frames", str(frames), *extra)
+        self.assertEqual(fast[1], slow[1], f"console state diverged ({tag}, {extra})")
+        self.assertEqual(fast[2], slow[2], f"audio diverged ({tag}, {extra})")
+        self.assertEqual(fast[0], slow[0], f"video hashes diverged ({tag}, {extra})")
+        if min_pictures is not None:
+            pictures = {part for part in fast[0].split() if part.startswith(b"sha256=")}
+            self.assertGreater(len(pictures), min_pictures, f"pictures did not vary ({tag})")
+        return parse_coverage(cov_path)
+
+    def test_txsrom_apart(self):
+        rom = build_mmc3_family_rom(118, prg_kib=128, chr_kib=128, txsrom=True)
+        cov = self.check_both(rom, "txsrom", frames=16)
+        self.assertGreater(cov.get("int.irq", 0), 10)
+        self.assertGreater(cov.get("opcode.BD", 0), 100)
+        self.assertGreater(cov.get("opcode.9D", 0), 10)
+
+    def test_mmc3x_tqrom_apart(self):
+        rom = build_mmc3_family_rom(119, prg_kib=128, chr_kib=64, chr_ram_shift=7, tqrom=True)
+        cov = self.check_both(rom, "mmc3x_tqrom", frames=24)
+        self.assertGreater(cov.get("int.irq", 0), 10)
+        self.assertGreater(cov.get("opcode.BD", 0), 100)
+
+    def test_mmc3x_outer_and_remapped_apart(self):
+        cases = [
+            ("mmc3x_m37", dict(mapper=37, prg_kib=256, chr_kib=256, outer_mode="m37")),
+            ("mmc3x_m47", dict(mapper=47, prg_kib=256, chr_kib=256, outer_mode="m47")),
+            ("mmc3x_m114", dict(mapper=114, prg_kib=128, chr_kib=128, remapped_114=True)),
+            ("mmc3x_m254", dict(mapper=254, prg_kib=128, chr_kib=128, m254=True)),
+        ]
+        for tag, kwargs in cases:
+            with self.subTest(tag=tag):
+                rom = build_mmc3_family_rom(**kwargs)
+                cov = self.check_both(rom, tag, frames=14)
+                self.assertGreater(cov.get("int.irq", 0), 5, f"expected IRQs in {tag}")
+                self.assertGreater(cov.get("opcode.BD", 0), 50, f"expected page-crossing reads in {tag}")
+
+
+if __name__ == "__main__":
+    unittest.main()
