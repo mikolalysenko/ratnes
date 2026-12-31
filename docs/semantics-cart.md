@@ -608,19 +608,22 @@ The scratch block was then removed so `crates/nes/proofs/Theorems.antt` is byte-
   `mmc3_test_2/rom_singles/6-MMC3_alt.nes`, and `mmc3_test/6-MMC6.nes`.
 - **Item 1 — MMC1 `SOROM`/`SUROM`/`SXROM`/`SZROM`** (`board/mmc1.rt`, `lib.rt`,
   `specs/Boards.antt`, `specs/Cart.antt`):
-  `cpu_read_with_chr` and `cpu_write_with_chr` wire `chr_bank0` bit 4 to PRG-ROM A18 when
+  `cpu_read_with_chr` and `cpu_write_with_chr` wire bit 4 of the CHR register to PRG-ROM A18 when
   PRG ROM > 256 KiB (`SUROM`/`SXROM`), bit 3 to PRG-RAM A13 for 16 KiB PRG RAM with
   CHR <= 8 KiB (`SOROM`), bit 4 to PRG-RAM A13 for 16 KiB PRG RAM with CHR > 8 KiB
   (`SZROM`), and bits 2–3 to PRG-RAM A13/A14 for 32 KiB PRG RAM (`SXROM`).
   Existing `Mmc1::cpu_read` and `Mmc1::cpu_write` signatures are preserved (defaulting
   `large_chr = false`).
-  (`UNPINNED`: PPU-driven switching between `chr_bank0` and `chr_bank1` in 4 KiB CHR mode,
-  and separate volatile vs battery-backed 8 KiB chip tracking on `SOROM`/`SZROM`.)
+  In 4 KiB CHR mode that is `active_chr_bank`: the register of the pattern-table half that the PPU's A12 selects at
+  that moment. With other bits in the two registers, "the PRG-ROM and/or RAM will be bankswitched/enabled as the PPU
+  renders" ([MMC1](https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM)). `mmc1_rom_settled` and `mmc1_ram_settled` say
+  when it makes no difference where the PPU is. Only then does the fast core run a block on a map of the program's memory
+  (`crates/quick/src/pages.rt`), or the program apart from the picture (`crates/cart/src/apart.rt`).
 - **Item 10a — NES 2.0 image-size fallback** (`ines.rt`, `specs/Ines.antt`,
   `specs/Theorems.antt`, `specs/Facts.antt`):
   `parse_rom` and `declared_sizes` check `nes2_fits` and fall back to `parse_ines_header`
   when a header with `byte 7 & 0x0C == 0x08` declares a trainer+PRG+CHR size exceeding
-  `image.len()`. `ParseRomInesSizes`, `ParseRomNes2Sizes`, and `CartNewInesPrgRamGe8192`
+  `image.len()`, or one that no number holds. What follows the ROM is then nobody's. `ParseRomInesSizes`, `ParseRomNes2Sizes`, and `CartNewInesPrgRamGe8192`
   now discriminate on `rom.header.nes2` instead of `byte 7 & 0x0C == 0x08`.
 
 ### Skipped / blocked outside `crates/cart`
