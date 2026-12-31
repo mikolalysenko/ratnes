@@ -8,6 +8,7 @@
 use cart::{Board, Cart};
 use ppu::background::{at_addr, nt_addr};
 use ppu::line::{self, Column};
+use ppu::timing::{region_timing, RegionTiming};
 use ppu::{many, Ppu, Video};
 use crate::clocks::{self, Beat};
 use crate::draw::{self, Row};
@@ -77,6 +78,146 @@ pub fn starts(ppu: &Ppu) -> bool
         && ppu.v < 0x8000
         && many::settled(ppu)
         && line::at_start(ppu)
+}
+
+/// Whether this pre-render line skips its last dot (dot 340 on odd NTSC frames with rendering on).
+/// https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+pub fn skips_last(ppu: &Ppu) -> bool
+    ensures sem { result ≡ specs.skips_last ppu.now }
+{
+    let t = region_timing(ppu.region);
+    t.odd_frame_skip && ppu.odd_frame && ppu.scanline == t.pre_render_line && ppu.skips_dot
+}
+
+/// Whether the rest of the pre-render line can be taken in one step from here.
+/// https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+pub fn pre_render_starts(ppu: &Ppu) -> bool
+    ensures sem { result ≡ true → specs.PreStarts ppu.now }
+    ensures dot { result ≡ true → (2 ≤ ppu.now.dot) × (ppu.now.dot ≤ 249) }
+{
+    let t = region_timing(ppu.region);
+    if ppu.dot < 2
+        || ppu.dot > 249
+        || ppu.scanline != t.pre_render_line
+        || !ppu.rendering_active
+        || ppu.v >= 0x8000
+        || ppu.t >= 0x8000
+        || !many::settled(ppu)
+    {
+        return false;
+    }
+    if ppu.dot <= 64 {
+        return true;
+    }
+    ppu.spr.oam2_addr == 0
+        && !ppu.spr.oam2_overflow
+        && ppu.spr.eval_copy_step == 0
+        && !ppu.spr.eval_end
+        && (ppu.dot == 65 || ppu.spr.oam_read_latch == ppu.spr.secondary_oam[0])
+}
+
+/// Whether `pre_render` can take the rest of the pre-render line from here.
+pub(crate) fn pre_render_ready(ppu: &Ppu, t: &RegionTiming, cart: &Cart, left: u64) -> bool {
+    if ppu.scanline != t.pre_render_line || !pre_render_starts(ppu) {
+        return false;
+    }
+    let end: u64 = if skips_last(ppu) { 340 } else { 341 };
+    left >= end - ppu.dot as u64 && look::covers(cart) && !counts(&cart.board)
+}
+
+/// The rest of the pre-render line with rendering on, on a board that does not count in it.
+/// Returns how many dots that were, or 0 if not at such a dot or fewer than the rest are left.
+/// https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+pub fn pre_render(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, left: u64) -> u64
+    ensures within { result ≤ left }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick result ppu.old cart.old video.old }
+{
+    if !pre_render_starts(ppu) || !look::covers(cart) || counts(&cart.board) {
+        return 0;
+    }
+    let short = skips_last(ppu);
+    let end: u32 = if short { 340 } else { 341 };
+    let count = end - ppu.dot as u32;
+    let need = count as u64;
+    if left < need {
+        return 0;
+    }
+    let look = look::find(cart);
+    run_pre_render(ppu, cart, &look, short, video);
+    heard(cart);
+    many::decay(ppu, count);
+    need
+}
+
+/// The same on a board that counts in the pre-render line, with the decay. `beat` says how the
+/// processor's cycles lie in it, `short` whether dot 340 is skipped, and `over` cycles are over at its end.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+pub fn counted_pre_render(
+    ppu: &mut Ppu, cart: &mut Cart, look: &Look, beat: &Beat, short: bool, over: u32, video: &mut Video,
+)
+    requires sees { specs.Sees look.now cart.old }
+    requires board { specs.Counted cart.old }
+    requires starts { specs.PreStarts ppu.old }
+    requires beat { specs.PreBeat beat.now }
+    requires from { beat.now.from ≡ ppu.old.dot }
+    requires short { short ≡ specs.skips_last ppu.old }
+    requires enough { specs.past beat.now (cond short 340 341) ≤ over }
+    ensures sem {
+        ((ppu.new, cart.new, video.new)
+            ≡ specs.after_pre_render beat.now short over (ppu.old, cart.old, video.old))
+        × specs.Counted cart.new
+        × specs.Sees look.now cart.new
+    }
+{
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    let sprites = halves(ppu);
+    run_pre_render(ppu, cart, look, short, video);
+    clocks::pre_render(cart, beat, tiles, &sprites, short, over);
+    let end: u32 = if short { 340 } else { 341 };
+    many::decay(ppu, end - beat.from);
+}
+
+/// The chip and screen updates for the rest of the pre-render line, without latch decay or cart updates.
+/// https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+fn run_pre_render(ppu: &mut Ppu, cart: &Cart, look: &Look, short: bool, video: &mut Video)
+    requires sees { specs.Sees look.now cart.now }
+    ensures sem { specs.PreRun ppu.old cart.now short ppu.new }
+    ensures screen { video.new ≡ specs.finish_frame_video video.old }
+{
+    let active = ppu.spr.active;
+    let zero = Column { name: 0, attr: 0, lo: 0, hi: 0 };
+    line::unseen(ppu, &zero, &zero);
+    after_frame(ppu, cart, look, video);
+    if short {
+        ppu.spr.active = active;
+        ppu.spr.oam2_overflow = true;
+        ppu.spr.counting_reset_pending = true;
+    }
+}
+
+/// Dots 257 to 340 of the pre-render line.
+/// https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+fn after_frame(ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video)
+    requires sees { specs.Sees look.now cart.now }
+    ensures sem { specs.PreFetched ppu.old cart.now ppu.new }
+    ensures screen { video.new ≡ specs.finish_frame_video video.old }
+{
+    let mut lo = [0u8; 8];
+    let mut hi = [0u8; 8];
+    let mut i: usize = 0;
+    while i < 8 {
+        if line::on_line(ppu, i) {
+            let at = line::sprite_address(ppu, i) & 0x1FFF;
+            lo[i] = look.pattern(cart, at);
+            hi[i] = look.pattern(cart, (at + 8) & 0x1FFF);
+        }
+        i += 1;
+    }
+    let v = line::next_start(ppu, true);
+    let a = column(ppu, cart, look, v);
+    let b = column(ppu, cart, look, line::right(v, 1));
+    let name = look.name(cart, &ppu.ciram, nt_addr(line::right(v, 2)));
+    line::fetches(ppu, video, true, &lo, &hi, &a, &b, name);
 }
 
 /// The rest of the line from dot 0 or 1 on, but for the decay of the register latch.

@@ -1,0 +1,697 @@
+-- The pre-render line with rendering on (`src/line.rt`), from dot 2..=64 (or 65..=249 with the
+-- sprite unit already at the start of secondary OAM), in both normal frames (`skips_last ≡ false`,
+-- ending after dot 340) and short NTSC odd frames (`skips_last ≡ true`, ending after dot 339).
+--
+-- Dots `p.dot..=256` run via `unseen_dots`, whose sprite part always lands at `passed p`
+-- (`passes_from`) and whose background part leaves `v < 32768`, `Wide`, and a cartridge in `here`
+-- (`fetch_dots_keeps`). Dots `257..=340` (or `257..=339`) reload both horizontal and vertical bits
+-- of `v` from `t` (`next_start_pre`), overwriting every background register, so the result of
+-- `fetches_done true` does not depend on what `fetch_dots` left (`fetches_done_pre_indep`). On a
+-- short frame, dot 340's counting reset is skipped (`frame_cut_is`), leaving `spr.active` as before,
+-- `spr.oam2_overflow = true`, and `spr.counting_reset_pending = true`.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+-- - https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.specs.Iterate use either
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use bg_shift, bg_stepped_v, nt_addr
+from Rattle.ppu.specs.Choice use
+    and_false, below_eight, cond_holds, cond_off, cond_on, cond_out, eqb_no, leb_no, leb_yes,
+    ltb_no, ltb_yes
+from Rattle.ppu.specs.Columns use
+    Column, byte_on_bus, column_colors, column_v, fetch_after, fetch_on_bus, fetch_place, latched,
+    on_bus
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add
+from Rattle.ppu.specs.Ends use
+    rest_of_frame, rest_of_frame_dots, rest_of_short_frame, rest_of_short_frame_dots, skips_last,
+    take_names
+from Rattle.ppu.specs.Given use GivenFetches, frame_fetched
+from Rattle.ppu.specs.Levels use latched_small
+from Rattle.ppu.specs.Line use
+    end_row, fetches_done, load_sprite, load_sprites, next_start, show_first, unseen_done
+from Rattle.ppu.specs.Lines use peeked, sprite_column, sprite_dots_add
+from Rattle.ppu.specs.Loads use take_sprite
+from Rattle.ppu.specs.Many use settled
+from Rattle.ppu.specs.Plain use
+    OnBus, PlainPicture, column_read, plain_sprites, sprite_read
+from Rattle.ppu.specs.Scroll use down_small
+from Rattle.ppu.specs.Sprites use
+    spr_apply_counting_reset, spr_inc_oam2_addr, spr_pre_render_body, spr_pre_render_step,
+    spr_restart_secondary, spr_secondary_byte
+from Rattle.ppu.specs.Tiles use
+    Bytes, Row, Wide, columns-of, right_next, right_of, right_small, right_zero, tile_of, with_columns
+from Rattle.ppu.specs.Timing use
+    finish_frame_ppu, finish_frame_video, increment_x_v, increment_y_v, region_timing
+from Rattle.ppu.specs.Units use
+    chip, chip_settled, fetch_dot, fetch_dots, fetched_in_chip, horizontal_v, raise, reloaded_v,
+    settled_is_chip, sprite_dot, sprite_dots, take_row, unseen_dots
+from Rattle.ppu.specs.Unseen use passed
+from Rattle.ppu.specs.Whole use
+    frame_cut, frame_done, loads_at, plain_rest_of_frame, plain_rest_of_short_frame
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.Heard use
+    CalmShort, Quiet, heard, quiet_is_calm_short, rest_of_frame_heard, rest_of_short_frame_heard
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, ltb, not, refl, true, ◌&&◌, ◌||◌, ◌≡◌, ◌⊎◌
+from native.Bits use
+    bit_and-bit_or_distrib_left, bit_and-bit_or_distrib_right, bit_and-eq-zero, bit_and-le_right,
+    bit_and-two-pow-sub-one, bit_and_assoc, bit_and_comm, bit_or-lt-two-pow, zero-bit_or
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, set
+from native.Nat use mod-eq_of_lt
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Preconditions and postconditions ----
+
+-- What the sprite unit needs to reach `passed p` at dot 257 on the pre-render line:
+-- any state before or at dot 64, or dots 65..=249 once secondary OAM has restarted.
+abbrev pub PreSprites : Ppu → Type 0
+PreSprites p =
+  (p.dot ≤ 64)
+  ⊎ ((65 ≤ p.dot) × (p.dot ≤ 249)
+     × (p.spr.oam2_addr ≡ 0) × (p.spr.oam2_overflow ≡ false)
+     × (p.spr.eval_copy_step ≡ 0) × (p.spr.eval_end ≡ false)
+     × ((p.dot ≡ 65) ⊎ (p.spr.oam_read_latch ≡ get_or p.spr.secondary_oam 0 0)))
+
+-- What `line::pre_render_starts` asks of the chip.
+abbrev pub PreStarts : Ppu → Type 0
+PreStarts p =
+  (2 ≤ p.dot) × PreSprites p × (p.scanline ≡ (region_timing p.region).pre_render_line)
+  × (p.rendering_active ≡ true) × (p.v < 32768) × (p.t < 32768) × (settled p ≡ true)
+
+-- What `line::after_frame` makes of `q` at dot 257 of the pre-render line.
+abbrev pub PreFetched : Ppu → Cart → Ppu → Type 0
+PreFetched q c last =
+  (lo : List ℕ) × (hi : List ℕ) × (a : Column) × (b : Column) × (name : ℕ)
+  × GivenFetches true q c lo hi a b name × (last ≡ fetches_done true lo hi a b name q)
+
+-- What a short frame (`skips_last ≡ true`) leaves differently from `fetches_done true`:
+-- dot 340's counting reset did not run, so `spr.active` stayed as before, `oam2_overflow` stayed
+-- `true` from sprite 7's fetch, and `counting_reset_pending` stayed `true`.
+abbrev pub cut_frame : List Bool → Ppu → Ppu
+cut_frame active z = record z {
+  spr = record z.spr {
+    active = active;
+    oam2_overflow = true;
+    counting_reset_pending = true;
+  };
+}
+
+-- What `line::run_pre_render` leaves of `p` after `unseen`, `after_frame`, and (if `short`) `cut_frame`.
+abbrev pub PreRun : Ppu → Cart → Bool → Ppu → Type 0
+PreRun p c short out =
+  let d0 : Column = (0, 0, 0, 0) in
+  let q : Ppu = unseen_done d0 d0 p in
+  (last : Ppu) × PreFetched q c last
+  × (out ≡ cond short (cut_frame p.spr.active last) last)
+
+-- ---- The sprite unit from any dot 2..=249 ----
+
+abbrev Shown : Type 0
+Shown = ℕ × ℕ × ℕ
+
+abbrev passing : Ppu → ℕ → Bool → ℕ → Bool → Shown → Ppu
+passing e a o s b r = record e {
+  sprite_overflow = cond e.sprite_overflow_pending true e.sprite_overflow;
+  sprite_overflow_pending = false;
+  spr = record e.spr {
+    oam2_addr = a;
+    oam2_overflow = o;
+    eval_copy_step = s;
+    eval_end = b;
+    oam_read_latch = r.0;
+    fetch_row = r.1;
+    fetch_tile = r.2;
+  };
+}
+
+abbrev pass : Bool → Bool → Bool → Ppu → Ppu
+pass counts clears turns x =
+  let p1 = cond counts (spr_inc_oam2_addr x) x in
+  let p2 = cond clears (record p1 { spr = record p1.spr { eval_copy_step = 0; eval_end = false } }) p1 in
+  let p3 = record p2 { spr = record p2.spr { oam_read_latch = cond clears 255 (spr_secondary_byte p2) } } in
+  record x { spr = (cond turns (spr_restart_secondary p3) p3).spr }
+
+early-dot :
+  (e : Ppu) (a : ℕ) (o : Bool) (s : ℕ) (b : Bool) (r : Shown) (d : ℕ) → d < 64 →
+  (a1 : ℕ) × (o1 : Bool) × (r1 : Shown)
+    × (sprite_dot spr_pre_render_step (passing e a o s b r) d ≡ passing e a1 o1 0 false r1)
+unfolding spr_pre_render_body
+early-dot e a o s b r d hd =
+  let x = passing e a o s b r in
+  let even = eqb (bit_and d 1) 0 in
+  let takes = eqb (bit_and d 7) 2 in
+  let p1 = cond even (spr_inc_oam2_addr x) x in
+  let row = (bit_and e.scanline 255 + 65536 - r.0) % 65536 in
+  let new : ℕ × ℕ = (cond (not (eqb s 0)) (bit_or row 32768) row, 255) in
+  let old : ℕ × ℕ = (r.1, r.2) in
+  let k = cond takes new old in
+  let not64 : eqb d 64 ≡ false = eqb_no d 64 (λ q. omega (q, hd)) in
+  let not256 : eqb d 256 ≡ false = eqb_no d 256 (λ q. omega (q, hd)) in
+  let same : pass even true false x ≡ passing e p1.spr.oam2_addr p1.spr.oam2_overflow 0 false (255, r.1, r.2) =
+    cond_holds
+      (λ (q : Ppu).
+        record x { spr = record q.spr { eval_copy_step = 0; eval_end = false; oam_read_latch = 255 } }
+          ≡ passing e q.spr.oam2_addr q.spr.oam2_overflow 0 false (255, r.1, r.2))
+      even (spr_inc_oam2_addr x) x refl refl in
+  (p1.spr.oam2_addr, p1.spr.oam2_overflow, (255, k.0, k.1),
+   (λ i. take_row x
+      (pass (ltb_yes d 64 hd i && even) (leb_yes d 64 (omega (hd)) i) (not64 i || not256 i) x) d)
+   ∙ ap (λ q. take_row x q d) same
+   ∙ cond_out takes new old
+       (λ y. passing e p1.spr.oam2_addr p1.spr.oam2_overflow 0 false (255, y.0, y.1)) _ _ refl refl)
+
+early-dots :
+  (n : ℕ) (e : Ppu) (a : ℕ) (o : Bool) (s : ℕ) (b : Bool) (r : Shown) (d : ℕ) → d + suc n ≤ 64 →
+  (a1 : ℕ) × (o1 : Bool) × (r1 : Shown)
+    × (sprite_dots spr_pre_render_step (suc n) d (passing e a o s b r) ≡ passing e a1 o1 0 false r1)
+unfolding sprite_dots
+early-dots zero e a o s b r d h = early-dot e a o s b r d (omega (h))
+early-dots (suc n) e a o s b r d h =
+  let one = early-dot e a o s b r d (omega (h)) in
+  let rest = early-dots n e one.0 one.1 0 false one.2 (d + 1) (omega (h)) in
+  (rest.0, rest.1, rest.2, ap (sprite_dots spr_pre_render_step (suc n) (d + 1)) one.3 ∙ rest.3)
+
+turned-any :
+  (e : Ppu) (a : ℕ) (o : Bool) (s : ℕ) (b : Bool) (r : Shown) →
+  sprite_dots spr_pre_render_step 2 64 (passing e a o s b r)
+    ≡ passing e 0 false 0 false (get_or e.spr.secondary_oam 0 0, r.1, r.2)
+unfolding sprite_dots spr_pre_render_body
+turned-any _ _ _ _ _ _ = refl
+
+step-65 :
+  (e : Ppu) (r : Shown) →
+  sprite_dots spr_pre_render_step 1 65 (passing e 0 false 0 false r)
+    ≡ passing e 0 false 0 false (get_or e.spr.secondary_oam 0 0, r.1, r.2)
+unfolding sprite_dots spr_pre_render_body
+step-65 _ _ = refl
+
+late-dot :
+  (e : Ppu) (old : ℕ × ℕ) (d : ℕ) → 64 < d → d < 256 →
+  let first = get_or e.spr.secondary_oam 0 0 in
+  (k : ℕ × ℕ)
+  × (sprite_dot spr_pre_render_step (passing e 0 false 0 false (first, old.0, old.1)) d
+      ≡ passing e 0 false 0 false (first, k.0, k.1))
+unfolding spr_pre_render_body
+late-dot e old d h1 h2 =
+  let first = get_or e.spr.secondary_oam 0 0 in
+  let x = passing e 0 false 0 false (first, old.0, old.1) in
+  let even = eqb (bit_and d 1) 0 in
+  let takes = eqb (bit_and d 7) 2 in
+  let new : ℕ × ℕ = ((bit_and e.scanline 255 + 65536 - first) % 65536, first) in
+  let not64 : eqb d 64 ≡ false = eqb_no d 64 (λ q. omega (q, h1)) in
+  let not256 : eqb d 256 ≡ false = eqb_no d 256 (λ q. omega (q, h2)) in
+  (cond takes new old,
+   (λ i. take_row x (pass (ltb_no d 64 (omega (h1)) i && even) (leb_no d 64 h1 i) (not64 i || not256 i) x) d)
+   ∙ cond_out takes new old (λ y. passing e 0 false 0 false (first, y.0, y.1)) _ _ refl refl)
+
+late-dots :
+  (n : ℕ) (e : Ppu) (old : ℕ × ℕ) (d : ℕ) → 64 < d → d + n ≤ 256 →
+  let first = get_or e.spr.secondary_oam 0 0 in
+  (k : ℕ × ℕ)
+  × (sprite_dots spr_pre_render_step n d (passing e 0 false 0 false (first, old.0, old.1))
+      ≡ passing e 0 false 0 false (first, k.0, k.1))
+unfolding sprite_dots
+late-dots zero _ old _ _ _ = (old, refl)
+late-dots (suc n) e old d h1 h2 =
+  let one = late-dot e old d h1 (omega (h2)) in
+  let rest = late-dots n e one.0 (d + 1) (omega (h1)) (omega (h2)) in
+  (rest.0, ap (sprite_dots spr_pre_render_step n (d + 1)) one.1 ∙ rest.1)
+
+last-column :
+  (e : Ppu) (old : ℕ × ℕ) →
+  let first = get_or e.spr.secondary_oam 0 0 in
+  sprite_dots spr_pre_render_step 8 249 (passing e 0 false 0 false (first, old.0, old.1))
+    ≡ passing e 0 false 0 false (first, (bit_and e.scanline 255 + 65536 - first) % 65536, first)
+unfolding spr_pre_render_body
+last-column e old =
+  let first = get_or e.spr.secondary_oam 0 0 in
+  sprite_column spr_pre_render_step 249 (passing e 0 false 0 false (first, old.0, old.1)) refl
+
+raised-at : (n dot : ℕ) (p : Ppu) →
+  sprite_dots spr_pre_render_step (suc n) dot p ≡ sprite_dots spr_pre_render_step (suc n) dot (raise p)
+unfolding sprite_dots
+raised-at _ _ _ = refl
+
+from-66 :
+  (p : Ppu) (old : ℕ × ℕ) →
+  let first = get_or p.spr.secondary_oam 0 0 in
+  sprite_dots spr_pre_render_step 191 66 (passing p 0 false 0 false (first, old.0, old.1)) ≡ passed p
+from-66 p old =
+  let step = spr_pre_render_step in
+  let first = get_or p.spr.secondary_oam 0 0 in
+  let z = passing p 0 false 0 false (first, old.0, old.1) in
+  let late = late-dots 183 p old 66 omega omega in
+  sprite_dots_add step 183 8 66 z ∙ ap (sprite_dots step 8 249) late.1 ∙ last-column p late.0
+
+pub passes_from :
+  (p : Ppu) → 2 ≤ p.dot → PreSprites p → sprite_dots spr_pre_render_step (257 - p.dot) p.dot p ≡ passed p
+passes_from p h2 h =
+  let step = spr_pre_render_step in
+  let d = p.dot in
+  let first = get_or p.spr.secondary_oam 0 0 in
+  let shown : Shown = (p.spr.oam_read_latch, p.spr.fetch_row, p.spr.fetch_tile) in
+  let x = passing p p.spr.oam2_addr p.spr.oam2_overflow p.spr.eval_copy_step p.spr.eval_end shown in
+  elim h [
+    inl le64 ↦
+      elim (either (ltb d 64)) [
+        inl lt64_b ↦
+          let lt64 : d < 64 = (ltb-eq-true_iff d 64).0 lt64_b in
+          let k = 63 - d in
+          let rem : 257 - d ≡ suc (256 - d) = omega (lt64) in
+          let split : suc (256 - d) ≡ suc k + 193 = omega (lt64) in
+          let end_early : d + suc k ≡ 64 = omega (lt64) in
+          let early = early-dots k p p.spr.oam2_addr p.spr.oam2_overflow p.spr.eval_copy_step p.spr.eval_end
+            shown d (omega (lt64)) in
+          let y = passing p early.0 early.1 0 false early.2 in
+          ap (λ m. sprite_dots step m d p) rem
+          ∙ raised-at (256 - d) d p
+          ∙ ap (λ m. sprite_dots step m d x) split
+          ∙ sprite_dots_add step (suc k) 193 d x
+          ∙ (λ i. sprite_dots step 193 (end_early i) (early.3 i))
+          ∙ sprite_dots_add step 2 191 64 y
+          ∙ ap (sprite_dots step 191 66) (turned-any p early.0 early.1 0 false early.2)
+          ∙ from-66 p (early.2.1, early.2.2)
+        | inr ge64_b ↦
+          let eq64 : d ≡ 64 = omega ((ltb-eq-false_iff d 64).0 ge64_b, le64) in
+          ap (λ m. sprite_dots step (257 - m) m p) eq64
+          ∙ raised-at 192 64 p
+          ∙ sprite_dots_add step 2 191 64 x
+          ∙ ap (sprite_dots step 191 66)
+              (turned-any p p.spr.oam2_addr p.spr.oam2_overflow p.spr.eval_copy_step p.spr.eval_end shown)
+          ∙ from-66 p (p.spr.fetch_row, p.spr.fetch_tile)
+      ]
+    | inr late ↦
+      let clean : x ≡ passing p 0 false 0 false shown =
+        λ i. passing p (late.2 i) (late.3 i) (late.4 i) (late.5 i) shown in
+      elim (either (eqb d 65)) [
+        inl is65_b ↦
+          let eq65 : d ≡ 65 = (eqb-eq-true_iff d 65).0 is65_b in
+          ap (λ m. sprite_dots step (257 - m) m p) eq65
+          ∙ raised-at 191 65 p
+          ∙ ap (sprite_dots step 192 65) clean
+          ∙ sprite_dots_add step 1 191 65 (passing p 0 false 0 false shown)
+          ∙ ap (sprite_dots step 191 66) (step-65 p shown)
+          ∙ from-66 p (p.spr.fetch_row, p.spr.fetch_tile)
+        | inr ne65_b ↦
+          let ne65 = (eqb-eq-false_iff d 65).0 ne65_b in
+          let gt65 : 65 < d = omega (late.0, ne65) in
+          let latch : p.spr.oam_read_latch ≡ first =
+            elim late.6 [ inl bad ↦ absurd (ne65 bad) | inr ok ↦ ok ] in
+          let z = passing p 0 false 0 false (first, p.spr.fetch_row, p.spr.fetch_tile) in
+          let clean1 : x ≡ z = clean ∙ (λ i. passing p 0 false 0 false (latch i, p.spr.fetch_row, p.spr.fetch_tile)) in
+          let rem : 257 - d ≡ suc (256 - d) = omega (late.1) in
+          let split : suc (256 - d) ≡ (249 - d) + 8 = omega (late.1) in
+          let at249 : d + (249 - d) ≡ 249 = omega (late.1) in
+          let run = late-dots (249 - d) p (p.spr.fetch_row, p.spr.fetch_tile) d (omega (gt65)) (omega (late.1)) in
+          ap (λ m. sprite_dots step m d p) rem
+          ∙ raised-at (256 - d) d p
+          ∙ ap (λ m. sprite_dots step m d x) split
+          ∙ ap (sprite_dots step ((249 - d) + 8) d) clean1
+          ∙ sprite_dots_add step (249 - d) 8 d z
+          ∙ (λ i. sprite_dots step 8 (at249 i) (run.1 i))
+          ∙ last-column p run.0
+      ]
+  ]
+
+-- ---- Background fetches preserve `here`, `v < 32768`, `Wide`, `addr_latch < 256`, `latch_lo < 256` ----
+
+abbrev pub FetchState : Ppu → Ppu → Type 0
+FetchState p q =
+  (q ≡ chip p p.dot p q p) × (q.v < 32768) × Wide q × (q.addr_latch < 256) × (q.bg.latch_lo < 256)
+
+stepped-small : (p q : Ppu) (dot : ℕ) → q.v < 32768 → bg_stepped_v (chip p p.dot p q p) dot < 32768
+stepped-small p q dot hv =
+  let q1 = chip p p.dot p q p in
+  let step_x : increment_x_v q.v < 32768 =
+    subst (λ u. u < 32768)
+      (sym (ap increment_x_v (sym (right_zero q.v hv)) ∙ right_next q.v 0 hv))
+      (right_small q.v 1 hv) in
+  let step_xy : increment_y_v (increment_x_v q.v) < 32768 = down_small (increment_x_v q.v) step_x in
+  let both : column_v (eqb dot 256) q.v < 32768 =
+    cond_holds (λ u. u < 32768) (eqb dot 256) (increment_y_v (increment_x_v q.v)) (increment_x_v q.v)
+      step_xy step_x in
+  let off = bg_stepped_v (record q1 {
+    mask_delay = 1; mask_next_active = false; bg = record q1.bg { early = true };
+  }) dot in
+  let eq : bg_stepped_v q1 dot ≡ column_v (eqb dot 256) q.v =
+    λ i. cond (not (and_false p.bg.early i && not p.mask_next_active)) (column_v (eqb dot 256) q.v) off in
+  subst (λ u. u < 32768) (sym eq) both
+
+shift-wide : (q : Ppu) → Wide (bg_shift q)
+shift-wide q =
+  ( omega
+  , bit_or-lt-two-pow 16 ((q.bg.shift_pat_hi * 2) % 65536) 1 omega omega
+  , bit_or-lt-two-pow 16 ((q.bg.shift_at_lo * 2) % 65536) (bit_and q.bg.shift_at_lo 1) omega
+      (omega (bit_and-le_right q.bg.shift_at_lo 1))
+  , bit_or-lt-two-pow 16 ((q.bg.shift_at_hi * 2) % 65536) (bit_and q.bg.shift_at_hi 1) omega
+      (omega (bit_and-le_right q.bg.shift_at_hi 1))
+  )
+
+load-wide : (s1 s2 s3 s4 lo hi colors : ℕ) → lo < 256 → hi < 256 →
+  (bit_or (bit_and s1 65280) lo < 65536)
+  × (bit_or (bit_and s2 65280) hi < 65536)
+  × (bit_or (bit_and s3 65280) (cond (not (eqb (bit_and colors 1) 0)) 255 0) < 65536)
+  × (bit_or (bit_and s4 65280) (cond (not (eqb (bit_and colors 2) 0)) 255 0) < 65536)
+load-wide s1 s2 s3 s4 lo hi colors hlo hhi =
+  let f1 : cond (not (eqb (bit_and colors 1) 0)) 255 0 < 65536 =
+    cond_holds (λ x. x < 65536) (not (eqb (bit_and colors 1) 0)) 255 0 omega omega in
+  let f2 : cond (not (eqb (bit_and colors 2) 0)) 255 0 < 65536 =
+    cond_holds (λ x. x < 65536) (not (eqb (bit_and colors 2) 0)) 255 0 omega omega in
+  ( bit_or-lt-two-pow 16 (bit_and s1 65280) lo (omega (bit_and-le_right s1 65280)) (omega (hlo))
+  , bit_or-lt-two-pow 16 (bit_and s2 65280) hi (omega (bit_and-le_right s2 65280)) (omega (hhi))
+  , bit_or-lt-two-pow 16 (bit_and s3 65280) (cond (not (eqb (bit_and colors 1) 0)) 255 0)
+      (omega (bit_and-le_right s3 65280)) f1
+  , bit_or-lt-two-pow 16 (bit_and s4 65280) (cond (not (eqb (bit_and colors 2) 0)) 255 0)
+      (omega (bit_and-le_right s4 65280)) f2
+  )
+
+after-step-bounds :
+  (p q : Ppu) (dot byte : ℕ) → q.v < 32768 → Wide q → q.addr_latch < 256 → q.bg.latch_lo < 256 → byte < 256 →
+  (step : ℕ) → step < 8 →
+  let q1 = chip p p.dot p q p in
+  let r = fetch_after step q1 dot byte in
+  (r.v < 32768) × Wide r × (r.addr_latch < 256) × (r.bg.latch_lo < 256)
+after-step-bounds p q dot byte hv _ ha hlo hbyte =
+  let q1 = chip p p.dot p q p in
+  let s = bg_shift q1 in
+  let sw = shift-wide q1 in
+  let low : (a : ℕ) → bit_and (bit_and a 16383) 255 < 256 =
+    λ a. omega (bit_and-le_right (bit_and a 16383) 255) in
+  let v1 = bg_stepped_v q1 dot in
+  let lw = load-wide s.bg.shift_pat_lo s.bg.shift_pat_hi s.bg.shift_at_lo s.bg.shift_at_hi
+    q.bg.latch_lo byte (column_colors q.bg.latch_at q.v v1) hlo hbyte in
+  below_eight
+    (λ step. let r = fetch_after step q1 dot byte in
+      (r.v < 32768) × Wide r × (r.addr_latch < 256) × (r.bg.latch_lo < 256))
+    (stepped-small p q dot hv, lw, ha, hlo)
+    (hv, sw, low (fetch_place 1 q1), hlo)
+    (hv, sw, ha, hlo)
+    (hv, sw, low (fetch_place 3 q1), hlo)
+    (hv, sw, ha, hlo)
+    (hv, sw, low (fetch_place 5 q1), hlo)
+    (hv, sw, ha, hbyte)
+    (hv, sw, low (fetch_place 7 q1), hlo)
+
+fetch-step-keeps :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c : Cart) → here c → Bytes p c →
+  (q : Ppu) (d : Cart) (dot : ℕ) → here d → FetchState p q →
+  let r = fetch_dot q dot d in
+  here r.1 × FetchState p r.0
+fetch-step-keeps here plain p c hc bytes q d dot hd hq =
+  let q1 = chip p p.dot p q p in
+  let step = bit_and dot 7 in
+  let asks = eqb (bit_and step 1) 1 in
+  let a = fetch_place step q1 in
+  let byte = byte_on_bus asks a q1 d in
+  let bus_eq : fetch_dot q dot d ≡ (fetch_after step q1 dot byte, on_bus asks a q1 d) =
+    ap (λ x. fetch_dot x dot d) hq.0 ∙ fetch_on_bus p q dot d in
+  let in_chip : (fetch_dot q dot d).0 ≡ chip p p.dot p (fetch_dot q dot d).0 p =
+    ap (λ x. (fetch_dot x dot d).0) hq.0
+    ∙ ap (λ (r : Ppu × Cart). r.0) (fetched_in_chip p p q p p.dot dot d)
+    ∙ ap (λ x. chip p p.dot p (fetch_dot x dot d).0 p) (sym hq.0) in
+  let hd1 : here (on_bus asks a q1 d) =
+    cond_holds here asks
+      (cart_ppu_addr d (bit_and a 16383))
+      (cart_ppu_read_state d (bit_and (latched a q1) 16383))
+      (plain.0 d (bit_and a 16383) (omega (bit_and-le_right a 16383)) hd)
+      (plain.1 d (bit_and (latched a q1) 16383) (omega (bit_and-le_right (latched a q1) 16383)) hd) in
+  let hbyte : byte < 256 =
+    let at = latched a q1 in
+    let hat : at < 16384 = latched_small a q.addr_latch hq.3 in
+    let val : cart_ppu_read_val d at p.ciram < 256 =
+      subst (λ n. n < 256) (sym (plain.2 d c at p.ciram hat hd hc)) (bytes at hat) in
+    cond_holds (λ n. n < 256) asks 0 (cart_ppu_read_val d at p.ciram) omega val in
+  let bounds = after-step-bounds p q dot byte hq.1 hq.2 hq.3 hq.4 hbyte step (omega (bit_and-le_right dot 7)) in
+  let q_eq : fetch_after step q1 dot byte ≡ (fetch_dot q dot d).0 = λ i. (sym bus_eq i).0 in
+  let c_eq : on_bus asks a q1 d ≡ (fetch_dot q dot d).1 = λ i. (sym bus_eq i).1 in
+  ( subst here c_eq hd1
+  , ( in_chip
+    , subst (λ (x : Ppu). x.v < 32768) q_eq bounds.0
+    , subst Wide q_eq bounds.1
+    , subst (λ (x : Ppu). x.addr_latch < 256) q_eq bounds.2
+    , subst (λ (x : Ppu). x.bg.latch_lo < 256) q_eq bounds.3
+    )
+  )
+
+pub fetch_dots_keeps :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c : Cart) → here c → Bytes p c →
+  (n dot : ℕ) (q : Ppu) (d : Cart) → here d → FetchState p q →
+  let r = fetch_dots n dot q d in
+  here r.1 × FetchState p r.0
+unfolding fetch_dots
+fetch_dots_keeps _ _ _ _ _ _ zero _ _ _ hd hq = (hd, hq)
+fetch_dots_keeps here plain p c hc bytes (suc n) dot q d hd hq =
+  let one = fetch-step-keeps here plain p c hc bytes q d dot hd hq in
+  let r = fetch_dot q dot d in
+  fetch_dots_keeps here plain p c hc bytes n (dot + 1) r.0 r.1 one.0 one.1
+
+-- ---- Dots 257 to 340/339 ignore what `fetch_dots` left in the background registers ----
+
+-- On the pre-render line, `next_start true t v` copies all 15 bits from `t`.
+-- https://www.nesdev.org/wiki/PPU_scrolling#During_dots_280_to_304_of_the_pre-render_scanline
+pub next_start_pre : (t v : ℕ) → t < 32768 → v < 32768 → next_start true t v ≡ t
+next_start_pre t v ht hv =
+  let e_v : bit_and (bit_and v 64480) 33823 ≡ 0 =
+    bit_and_assoc v 64480 33823 ∙ bit_and_comm v 32768 ∙ bit_and-eq-zero 15 32768 v refl hv in
+  let e_t : bit_and (bit_and t 1055) 33823 ≡ bit_and t 1055 = bit_and_assoc t 1055 33823 in
+  let low : bit_and (horizontal_v t v) 33823 ≡ bit_and t 1055 =
+    bit_and-bit_or_distrib_right (bit_and v 64480) (bit_and t 1055) 33823
+    ∙ (λ i. bit_or (e_v i) (e_t i))
+    ∙ zero-bit_or (bit_and t 1055) in
+  ap (λ x. bit_or x (bit_and t 31712)) low
+  ∙ sym (bit_and-bit_or_distrib_left t 1055 31712)
+  ∙ bit_and-two-pow-sub-one 15 t
+  ∙ mod-eq_of_lt ht
+
+load-over-bg :
+  (n i : ℕ) (lo hi : List ℕ) (p f : Ppu) →
+  load_sprites n i lo hi (columns-of p f) ≡ columns-of (load_sprites n i lo hi p) f
+unfolding load_sprites
+load-over-bg zero _ _ _ _ _ = refl
+load-over-bg (suc n) i lo hi p f =
+  load-over-bg n (i + 1) lo hi (load_sprite i (get_or lo i 0) (get_or hi i 0) p) f
+
+-- `fetches_done true` on `chip p 257 (passed p) f p` does not depend on `f`, as long as `f.v < 32768`.
+fetches-done-pre-base :
+  (p f : Ppu) (lo hi : List ℕ) (a b : Column) (name : ℕ) → p.t < 32768 → f.v < 32768 →
+  let base = chip p 257 (passed p) p p in
+  let x0 = record (raise base) {
+    oam_addr = 0;
+    spr = record base.spr { is_zero = set base.spr.is_zero 0 base.spr.sprite0_in_next };
+  } in
+  let q0 = load_sprites 8 0 lo hi x0 in
+  let r0 = with_columns q0 (right_of p.t 1) (right_of p.t 2) (tile_of a p.t) b in
+  fetches_done true lo hi a b name (chip p 257 (passed p) f p)
+    ≡ finish_frame_ppu (spr_apply_counting_reset (show_first (take_names r0 (name, name))))
+unfolding load_sprites
+fetches-done-pre-base p f lo hi a b name ht hv =
+  let base = chip p 257 (passed p) p p in
+  let x0 = record (raise base) {
+    oam_addr = 0;
+    spr = record base.spr { is_zero = set base.spr.is_zero 0 base.spr.sprite0_in_next };
+  } in
+  let q0 = load_sprites 8 0 lo hi x0 in
+  let loaded : load_sprites 8 0 lo hi (columns-of x0 f) ≡ columns-of q0 f = load-over-bg 8 0 lo hi x0 f in
+  let v_is : next_start true (columns-of q0 f).t (columns-of q0 f).v ≡ p.t =
+    next_start_pre p.t f.v ht hv in
+  let fin : Ppu → Ppu = λ r. finish_frame_ppu (spr_apply_counting_reset (show_first (take_names r (name, name)))) in
+  ap (λ q. let v = next_start true q.t q.v in fin (with_columns q (right_of v 1) (right_of v 2) (tile_of a v) b))
+    loaded
+  ∙ ap (λ v. fin (with_columns q0 (right_of v 1) (right_of v 2) (tile_of a v) b)) v_is
+
+pub fetches_done_pre_indep :
+  (p f1 f2 : Ppu) (lo hi : List ℕ) (a b : Column) (name : ℕ) → p.t < 32768 → f1.v < 32768 → f2.v < 32768 →
+  fetches_done true lo hi a b name (chip p 257 (passed p) f1 p)
+    ≡ fetches_done true lo hi a b name (chip p 257 (passed p) f2 p)
+fetches_done_pre_indep p f1 f2 lo hi a b name ht hv1 hv2 =
+  fetches-done-pre-base p f1 lo hi a b name ht hv1
+  ∙ sym (fetches-done-pre-base p f2 lo hi a b name ht hv2)
+
+-- ---- Short frame state vs `frame_done` ----
+
+plain-sprites-end :
+  (pre : Bool) (n i : ℕ) (y : Ppu) (c : Cart) →
+  let s = plain_sprites pre (suc n) i y c in
+  (s.spr.active ≡ y.spr.active) × (s.spr.oam2_addr ≡ bit_and (4 * (i + n) + 4) 31)
+    × (s.spr.oam2_overflow ≡ eqb (i + n) 7)
+unfolding plain_sprites
+plain-sprites-end pre zero i y c =
+  let e : i + zero ≡ i = omega in
+  (refl, ap (λ j. bit_and (4 * j + 4) 31) (sym e), ap (λ j. eqb j 7) (sym e))
+plain-sprites-end pre (suc n) i y c =
+  let v1 = reloaded_v pre y.dot y.t y.v in
+  let y1 = take_sprite v1 (reloaded_v pre (y.dot + 7) y.t v1) y i (sprite_read v1 y i c) in
+  let rest = plain-sprites-end pre n (i + 1) y1 c in
+  let at : i + 1 + n ≡ i + suc n = omega in
+  ( rest.0
+  , rest.1 ∙ ap (λ j. bit_and (4 * j + 4) 31) at
+  , rest.2 ∙ ap (λ j. eqb j 7) at
+  )
+
+-- On a short frame, `frame_cut (loads_at true y c)` is `cut_frame y.spr.active (frame_done (loads_at true y c))`.
+pub frame_cut_is :
+  (y : Ppu) (c : Cart) →
+  frame_cut (loads_at true y c) ≡ cut_frame y.spr.active (frame_done (loads_at true y c))
+frame_cut_is y c =
+  let x = loads_at true y c in
+  let s = x.0 in
+  let q = chip s 337 (peeked s) x.1 s in
+  let end = plain-sprites-end true 7 0 y c in
+  let act : s.spr.active ≡ y.spr.active = end.0 in
+  let addr : s.spr.oam2_addr ≡ 0 = end.1 in
+  let over : s.spr.oam2_overflow ≡ true = end.2 in
+  λ i. finish_frame_ppu (chip q 339
+    (record (peeked q) {
+      spr = record (peeked q).spr {
+        oam2_addr = addr i;
+        oam2_overflow = over i;
+        counting_reset_pending = true;
+      };
+    })
+    (take_names q (x.2, x.2))
+    (record q { spr = record q.spr { active = act i } }))
+
+-- ---- The whole pre-render line from dot `p.dot` on (any plain cartridge) ----
+
+pub pre_render_plain :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (p : Ppu) (c : Cart) (vid : Video) (out : Ppu) → here c →
+  PreStarts p → Bytes p c → Wide p → p.addr_latch < 256 → p.bg.latch_lo < 256 →
+  PreRun p c (skips_last p) out →
+  let r = iter_dot (cond (skips_last p) 340 341 - p.dot) p c vid in
+  (r.0 ≡ out) × here r.1 × (r.2 ≡ finish_frame_video vid)
+pre_render_plain here plain p c vid out hc starts bytes wide ha hlo run =
+  let d = p.dot in
+  let h2 = starts.0 in
+  let hs = starts.6 in
+  let on = starts.3 in
+  let hl = starts.2 in
+  let hv = starts.4 in
+  let ht = starts.5 in
+  let d_le : d ≤ 249 = elim starts.1 [ inl a ↦ omega (a) | inr b ↦ b.1 ] in
+  let n1 = 257 - d in
+  let at257 : d + n1 ≡ 257 = omega (d_le) in
+  let fstate0 : FetchState p p = (settled_is_chip p hs on, hv, wide, ha, hlo) in
+  let r1 = fetch_dots n1 d p c in
+  let kept = fetch_dots_keeps here plain p c hc bytes n1 d p c hc fstate0 in
+  let x = chip p 257 (passed p) r1.0 p in
+  let u_dots : iter_dot n1 p c vid ≡ (x, r1.1, vid) =
+    unseen_dots n1 p c vid hs on hl h2 (omega (d_le))
+    ∙ (λ i. (chip p (at257 i) (passes_from p h2 starts.1 i) r1.0 p, r1.1, vid)) in
+  let d0 : Column = (0, 0, 0, 0) in
+  let q_unseen = unseen_done d0 d0 p in
+  let f_dummy = with_columns p (right_of p.v 31) (increment_y_v (right_of p.v 32)) (tile_of d0 (right_of p.v 30)) d0 in
+  let q_is_chip : q_unseen ≡ chip p 257 (passed p) f_dummy p =
+    ap (λ r. end_row (tile_of d0 (right_of p.v 30)) d0 p.v (passed r)) (settled_is_chip p hs on) in
+  let hv_dummy : f_dummy.v < 32768 = down_small (right_of p.v 32) (right_small p.v 32 hv) in
+  let last = run.0 in
+  let pf = run.1 in
+  let g_unseen : GivenFetches true q_unseen c pf.0 pf.1 pf.2 pf.3 pf.4 = pf.5 in
+  let v_eq : next_start true x.t x.v ≡ next_start true q_unseen.t q_unseen.v =
+    next_start_pre p.t r1.0.v ht kept.1.1 ∙ sym (next_start_pre p.t q_unseen.v ht hv_dummy) in
+  let g_x : GivenFetches true x c pf.0 pf.1 pf.2 pf.3 pf.4 =
+    ( g_unseen.0
+    , g_unseen.1 ∙ ap (λ v. column_read (record p { v = right_of v 0 }) c) (sym v_eq)
+    , g_unseen.2 ∙ ap (λ v. column_read (record p { v = right_of v 1 }) c) (sym v_eq)
+    , g_unseen.3 ∙ ap (λ v. cart_ppu_read_val c (nt_addr (right_of v 2)) p.ciram) (sym v_eq)
+    ) in
+  let row_x : Row x c = (bytes, kept.1.2, kept.1.1, refl) in
+  let fetched_x : frame_done (loads_at true x c) ≡ last =
+    frame_fetched p (passed p) r1.0 p c pf.0 pf.1 pf.2 pf.3 pf.4 row_x g_x
+    ∙ fetches_done_pre_indep p r1.0 f_dummy pf.0 pf.1 pf.2 pf.3 pf.4 ht kept.1.1 hv_dummy
+    ∙ ap (fetches_done true pf.0 pf.1 pf.2 pf.3 pf.4) (sym q_is_chip)
+    ∙ sym pf.6 in
+  let still : settled x ≡ true = chip_settled p 257 (passed p) r1.0 p in
+  elim (either (skips_last p)) [
+    inl is_short ↦
+      let total : cond (skips_last p) 340 341 - d ≡ n1 + 83 =
+        ap (λ b. cond b 340 341 - d) is_short ∙ omega (d_le) in
+      let over : iter_dot (cond (skips_last p) 340 341 - d) p c vid ≡ rest_of_short_frame x r1.1 vid =
+        ap (λ m. iter_dot m p c vid) total
+        ∙ iter_dot_add n1 83 p c vid
+        ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 83 y.0 y.1 y.2) u_dots
+        ∙ rest_of_short_frame_dots x r1.1 vid still refl hl refl refl is_short in
+      let plain_r = plain_rest_of_short_frame here plain x c r1.1 vid hc kept.0 in
+      let ppu_r : (rest_of_short_frame x r1.1 vid).0 ≡ out =
+        plain_r.0
+        ∙ frame_cut_is x c
+        ∙ ap (cut_frame p.spr.active) fetched_x
+        ∙ sym (cond_on (skips_last p) (cut_frame p.spr.active last) last is_short)
+        ∙ sym run.2 in
+      ((λ i. (over i).0) ∙ ppu_r, subst here (λ i. (sym over i).1) plain_r.1, (λ i. (over i).2) ∙ plain_r.2)
+    | inr not_short ↦
+      let total : cond (skips_last p) 340 341 - d ≡ n1 + 84 =
+        ap (λ b. cond b 340 341 - d) not_short ∙ omega (d_le) in
+      let over : iter_dot (cond (skips_last p) 340 341 - d) p c vid ≡ rest_of_frame x r1.1 vid =
+        ap (λ m. iter_dot m p c vid) total
+        ∙ iter_dot_add n1 84 p c vid
+        ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 84 y.0 y.1 y.2) u_dots
+        ∙ rest_of_frame_dots x r1.1 vid still refl hl refl refl not_short in
+      let plain_r = plain_rest_of_frame here plain x c r1.1 vid hc kept.0 in
+      let ppu_r : (rest_of_frame x r1.1 vid).0 ≡ out =
+        plain_r.0
+        ∙ fetched_x
+        ∙ sym (cond_off (skips_last p) (cut_frame p.spr.active last) last not_short)
+        ∙ sym run.2 in
+      ((λ i. (over i).0) ∙ ppu_r, subst here (λ i. (sym over i).1) plain_r.1, (λ i. (over i).2) ∙ plain_r.2)
+  ]
+
+-- ---- Quiet boards ----
+
+pub pre_render_dots :
+  (p : Ppu) (c : Cart) (vid : Video) (out : Ppu) →
+  Quiet c → PreStarts p → Bytes p c → Wide p → p.addr_latch < 256 → p.bg.latch_lo < 256 →
+  PreRun p c (skips_last p) out →
+  (out, heard c, finish_frame_video vid) ≡ iter_dot (cond (skips_last p) 340 341 - p.dot) p c vid
+pre_render_dots p c vid out quiet starts bytes wide ha hlo run =
+  let calm : CalmShort c = quiet_is_calm_short c quiet in
+  let here = calm.0 in
+  let plain = calm.1 in
+  let hc = calm.2 in
+  let d = p.dot in
+  let h2 = starts.0 in
+  let hs = starts.6 in
+  let on = starts.3 in
+  let hl = starts.2 in
+  let d_le : d ≤ 249 = elim starts.1 [ inl a ↦ omega (a) | inr b ↦ b.1 ] in
+  let n1 = 257 - d in
+  let at257 : d + n1 ≡ 257 = omega (d_le) in
+  let fstate0 : FetchState p p = (settled_is_chip p hs on, starts.4, wide, ha, hlo) in
+  let r1 = fetch_dots n1 d p c in
+  let kept = fetch_dots_keeps here plain p c hc bytes n1 d p c hc fstate0 in
+  let x = chip p 257 (passed p) r1.0 p in
+  let u_dots : iter_dot n1 p c vid ≡ (x, r1.1, vid) =
+    unseen_dots n1 p c vid hs on hl h2 (omega (d_le))
+    ∙ (λ i. (chip p (at257 i) (passes_from p h2 starts.1 i) r1.0 p, r1.1, vid)) in
+  let still : settled x ≡ true = chip_settled p 257 (passed p) r1.0 p in
+  let pr = pre_render_plain here plain p c vid out hc starts bytes wide ha hlo run in
+  let cart_eq : (iter_dot (cond (skips_last p) 340 341 - d) p c vid).1 ≡ heard c =
+    elim (either (skips_last p)) [
+      inl is_short ↦
+        let total : cond (skips_last p) 340 341 - d ≡ n1 + 83 =
+          ap (λ b. cond b 340 341 - d) is_short ∙ omega (d_le) in
+        let over : iter_dot (cond (skips_last p) 340 341 - d) p c vid ≡ rest_of_short_frame x r1.1 vid =
+          ap (λ m. iter_dot m p c vid) total
+          ∙ iter_dot_add n1 83 p c vid
+          ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 83 y.0 y.1 y.2) u_dots
+          ∙ rest_of_short_frame_dots x r1.1 vid still refl hl refl refl is_short in
+        (λ i. (over i).1) ∙ rest_of_short_frame_heard x c r1.1 vid calm kept.0
+      | inr not_short ↦
+        let total : cond (skips_last p) 340 341 - d ≡ n1 + 84 =
+          ap (λ b. cond b 340 341 - d) not_short ∙ omega (d_le) in
+        let over : iter_dot (cond (skips_last p) 340 341 - d) p c vid ≡ rest_of_frame x r1.1 vid =
+          ap (λ m. iter_dot m p c vid) total
+          ∙ iter_dot_add n1 84 p c vid
+          ∙ ap (λ (y : Ppu × Cart × Video). iter_dot 84 y.0 y.1 y.2) u_dots
+          ∙ rest_of_frame_dots x r1.1 vid still refl hl refl refl not_short in
+        (λ i. (over i).1) ∙ rest_of_frame_heard x c r1.1 vid calm kept.0
+    ] in
+  sym (λ i. (pr.0 i, cart_eq i, pr.2 i))

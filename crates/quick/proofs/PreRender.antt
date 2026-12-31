@@ -1,0 +1,483 @@
+from RattleGenerated.Prelude use ThisTarget
+mod PreRender ⦃this_target : ThisTarget⦄ where
+
+-- Pre-render line fast path proofs (`clocks::pre_render`, `line::pre_render`,
+-- `line::counted_pre_render`, `lag::pre_render`).
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_val
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.specs.Tables use pattern_memory
+from Rattle.cart.types use Cart
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.Dots use after_dots, counted_on
+from Rattle.nes.specs.Picture use picture
+from Rattle.nes.specs.Woven use between, given, woven_skips
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Background use nt_addr
+from Rattle.ppu.specs.Choice use cond_holds
+from Rattle.ppu.specs.Columns use Column
+from Rattle.ppu.specs.Commute use iter_dot
+from Rattle.ppu.specs.Ends use skips_last
+from Rattle.ppu.specs.Given use GivenFetches
+from Rattle.ppu.specs.Line use next_start, unseen_done
+from Rattle.ppu.specs.Loads use entry_of, sprite_addr
+from Rattle.ppu.specs.Many use decay_dots, iter_tick, iter_tick_zero
+from Rattle.ppu.specs.Plain use column_read
+from Rattle.ppu.specs.Tiles use Bytes, Wide, right_of, right_zero
+from Rattle.ppu.specs.Timing use finish_frame_video
+from Rattle.ppu.specs.Watch use
+    OnWay, arrive, column_turns, joined_sprites, joined_sprites_suc, joined_sprites_zero, line_joined, see, turn
+from Rattle.ppu.specs.Woven use woven_tick
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.crate.needs use
+    clocks-pre_render-loop-i-preserved-goal, clocks-pre_render-returns-clause-sem-goal,
+    clocks-turn_pre-returns-clause-sem-goal, lag-pre_render-returns-clause-sem-goal,
+    line-after_frame-loop-i-preserved-goal, line-after_frame-name-name-requires-clause-above-goal,
+    line-after_frame-returns-clause-sem-goal, line-counted_pre_render-returns-clause-sem-goal,
+    line-pre_render-returns-clause-sem-goal, line-pre_render-returns-then-counts-clause-sem-goal,
+    line-pre_render-returns-then-left-need-clause-sem-goal, line-run_pre_render-returns-clause-sem-goal
+from Rattle.quick.crate.proofs.Look use bytes_in
+from Rattle.quick.specs.Clocks use before, flags, last_turns, past, steps, turn_if, turn_within, two_turns
+from Rattle.quick.specs.Columns use bytes_of, name_sum
+from Rattle.quick.specs.Counting use Counted, Halves
+from Rattle.quick.specs.Heard use Quiet
+from Rattle.quick.specs.Line use
+    Patterned, Scene, answers_bytes, line_ticks, patterned_more, patterned_skip, row_masked
+from Rattle.quick.specs.Look use Sees
+from Rattle.quick.specs.PreRender use PreFetched, PreRun, PreStarts, cut_frame, pre_render_dots
+from Rattle.quick.specs.PreRenderCounted use
+    PreBeat, after_pre_render, pre_lengths, pre_line_over, pre_over_rest, pre_past_is, pre_render_counted,
+    pre_steps_between, pre_turn_is
+from Rattle.quick.specs.Waiting use line_fits
+from Rattle.quick.types use clocks-Beat as Beat, look-Look as Look
+from RattleGenerated.Prelude use Bool, List, Some, bit_and, cond, eqb, false, length, not, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, set
+from std.Logic use inl, inr
+from std.Option use some-injective
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev AllBytes : List ℕ → Type 0
+AllBytes xs = (i item : ℕ) → get_elem? xs i ≡ Some item → item < 256
+
+bytes-here :
+  (l : Look) (p : Ppu) (c : Cart) → Sees l c → AllBytes c.rom.chr → AllBytes c.chr_ram → AllBytes p.ciram
+  → Bytes p c
+bytes-here l p c sees rom ram names =
+  let chr : (i : ℕ) → get_or (pattern_memory c) i 0 < 256 =
+    λ i. cond_holds (λ (xs : List ℕ). get_or xs i 0 < 256) (eqb (length c.rom.chr) 0) c.chr_ram c.rom.chr
+      (bytes_in c.chr_ram ram i) (bytes_in c.rom.chr rom i) in
+  answers_bytes l p c sees chr (bytes_in p.ciram names)
+
+-- ---- `clocks::turn_pre` and `clocks::pre_render` ----
+
+pub clocks-turn_pre-returns-clause-sem {𝓁} : clocks-turn_pre-returns-clause-sem-goal {𝓁}
+clocks-turn_pre-returns-clause-sem known =
+  let b : Beat = known.args.beat.now in
+  let d : ℕ = known.args.dot in
+  let high : Bool = known.args.high in
+  let at : ℕ = known.args.way.old.at in
+  let had : ℕ = known.args.way.old.given in
+  let c : Cart = known.args.cart.old in
+  let on = known.if-not-on.is in
+  let ahead = known.requires.ahead on in
+  let addr : known.if-high.value ≡ cond high 4096 0 =
+    elim known.if-high.branch [
+      inl way ↦ way.value-is ∙ (λ i. cond (sym way.if-high.is i) 4096 0)
+      | inr way ↦ way.value-is ∙ (λ i. cond (sym way.if-high.is i) 4096 0)
+    ] in
+  let made : known.args.cart.new ≡ see high (cart_beside (before b (d - b.from) - had) c) =
+    known.ppu_addr.ensures.sem
+    ∙ (λ i. cart_ppu_addr (known.beside.ensures.sem i) (addr i))
+    ∙ (λ i. see high (cart_beside (known.before-given.ensures.sem i - had) c)) in
+  (λ i. ((known.end-way i).at, made i))
+  ∙ pre_turn_is b known.requires.beat d at had high c ahead.0 ahead.1 known.requires.given
+  ∙ (λ i. cond (sym on i) (turn (steps b) d high (at, c)) (at, c))
+
+pub clocks-pre_render-loop-i-preserved {𝓁} : clocks-pre_render-loop-i-preserved-goal {𝓁}
+clocks-pre_render-loop-i-preserved known =
+  let b : Beat = known.args.beat.now in
+  let own = steps b in
+  let bits : List Bool = known.args.sprites.now in
+  let hs : ℕ → Bool = flags bits in
+  let i : ℕ = known.loop-i.i in
+  let up : Bool = known.loop-i.up in
+  let high : Bool = known.element-sprites.value in
+  let few : i < 8 = known.loop-i-test.is in
+  let inv = known.loop-i.invariant in
+  let w : OnWay = (known.loop-i.way.at, known.loop-i.cart) in
+  let w1 : OnWay = (known.borrow-turn_pre-5.new.at, known.borrow-turn_pre-6.new) in
+  let w2 : OnWay = (known.borrow-turn_pre-7.new.at, known.borrow-turn_pre-8.new) in
+  let d : ℕ = 8 * i + 257 in
+  let e : ℕ = 8 * i + 261 in
+  let falls : known.after-if-up.value ≡ (up && not high) =
+    elim known.after-if-up.branch [
+      inl way ↦ way.value-is ∙ (λ j. sym way.if-up.is j && not (sym way.if-not-high.is j))
+      | inr way ↦ elim way.not-then-up.branch [
+          inl low ↦ way.value-is ∙ (λ j. sym low.if-up.is j && not high)
+          | inr stays ↦ way.value-is ∙ (λ j. sym stays.if-up.is j && not (sym stays.if-not-high.is j))
+        ]
+    ] in
+  let rises : known.after-if-high.value ≡ (high && not up) =
+    elim known.after-if-high.branch [
+      inl way ↦ way.value-is ∙ (λ j. sym way.if-high.is j && not (sym way.if-not-up.is j))
+      | inr way ↦ elim way.not-then-high.branch [
+          inl low ↦ way.value-is ∙ (λ j. sym low.if-high.is j && not up)
+          | inr stays ↦ way.value-is ∙ (λ j. sym stays.if-high.is j && not (sym stays.if-not-up.is j))
+        ]
+    ] in
+  let one : w1 ≡ turn_if b known.after-if-up.value d false w = known.turn_pre-3.ensures.sem in
+  let two : w2 ≡ turn_if b known.after-if-high.value e true w1 = known.turn_pre-4.ensures.sem in
+  let both : w2 ≡ cond high (cond up w (turn own e true w)) (cond up (turn own d false w) w) =
+    two
+    ∙ (λ j. turn_if b (rises j) e true (one j))
+    ∙ (λ j. turn_if b (high && not up) e true (turn_if b (falls j) d false w))
+    ∙ two_turns b up high d e w in
+  let bit : hs i ≡ high =
+    some-injective (hs i) high
+      (sym (get_elem?-eq-get_or bits false (omega (few, known.ranges.sprites-length))) ∙ known.element-sprites.is) in
+  let there : suc i ≡ known.i.result = omega (known.i.is) in
+  let m : ℕ = 8 - known.i.result in
+  let left : 8 - i ≡ suc m = omega (few, known.i.is) in
+  let started : OnWay = column_turns own b.from known.args.tiles (b.from, known.args.cart.old) in
+  let first : w1.0 ≤ 8 * i + 258 =
+    subst-at (sym (ap (λ (x : OnWay). x.0) one))
+      (turn_within b known.after-if-up.value d false w (8 * i + 258) omega (omega (inv.2))) in
+  let second : w2.0 ≤ 8 * i + 265 =
+    subst-at (sym (ap (λ (x : OnWay). x.0) two))
+      (turn_within b known.after-if-high.value e true w1 (8 * i + 265) omega (omega (first))) in
+  let same : joined_sprites own hs m known.i.result high w2 ≡ joined_sprites own hs 8 0 known.args.tiles started =
+    (λ j. joined_sprites own hs m (sym there j) high (both j))
+    ∙ (λ j.
+        joined_sprites own hs m (suc i) (sym bit j)
+          (cond (sym bit j) (cond up w (turn own e true w)) (cond up (turn own d false w) w)))
+    ∙ sym (joined_sprites_suc own hs m i up w)
+    ∙ (λ j. joined_sprites own hs (sym left j) i up w)
+    ∙ inv.3 in
+  (omega (few, known.i.is), known.turn_pre-4.ensures.given, omega (second, known.i.is), same)
+  where
+    subst-at : {x y n : ℕ} → x ≡ y → x ≤ n → y ≤ n
+    subst-at e h = omega (e, h)
+
+pub clocks-pre_render-returns-clause-sem {𝓁} : clocks-pre_render-returns-clause-sem-goal {𝓁}
+clocks-pre_render-returns-clause-sem known =
+  let b : Beat = known.args.beat.now in
+  let hb = known.requires.beat in
+  let own = steps b in
+  let tiles : Bool = known.args.tiles in
+  let hs : ℕ → Bool = flags known.args.sprites.now in
+  let up : Bool = known.loop-i.up in
+  let short : Bool = known.args.short in
+  let end = cond short 340 341 in
+  let cycles : ℕ = known.args.cycles in
+  let inv = known.loop-i.invariant in
+  let w : OnWay = (known.loop-i.way.at, known.loop-i.cart) in
+  let w1 : OnWay = (known.borrow-turn_pre-9.new.at, known.borrow-turn_pre-10.new) in
+  let w2 : OnWay = (known.borrow-turn_pre-11.new.at, known.borrow-turn_pre-12.new) in
+  let w3 : OnWay = (known.borrow-turn_pre-13.new.at, known.borrow-turn_pre-14.new) in
+  let all : known.loop-i.i ≡ 8 = omega (inv.0, known.loop-i-test.is) in
+  let none : 8 - known.loop-i.i ≡ 0 = omega (all) in
+  let one : w1 ≡ turn_if b up 321 false w = known.turn_pre-5.ensures.sem in
+  let two : w2 ≡ turn_if b tiles 325 true w1 = known.turn_pre-6.ensures.sem in
+  let three : w3 ≡ turn_if b tiles 337 false w2 = known.turn_pre-7.ensures.sem in
+  let start : OnWay = (b.from, known.args.cart.old) in
+  let sprites : OnWay = joined_sprites own hs 8 0 tiles (column_turns own b.from tiles start) in
+  let done : w1 ≡ sprites =
+    one
+    ∙ sym (joined_sprites_zero own hs 8 up w)
+    ∙ (λ j. joined_sprites own hs (sym none j) (sym all j) up w)
+    ∙ inv.3 in
+  let line : w3 ≡ line_joined own b.from tiles hs start =
+    three
+    ∙ ap (turn_if b tiles 337 false) two
+    ∙ last_turns b tiles w1
+    ∙ (λ j. cond tiles (turn own 337 false (turn own 325 true (done j))) (done j)) in
+  let end_ge : 340 ≤ end = cond_holds (λ x. 340 ≤ x) short 340 341 omega omega in
+  let at0 : w.0 ≤ end = omega (inv.2, all, end_ge) in
+  let at1 : w1.0 ≤ end =
+    subst-at (sym (ap (λ (x : OnWay). x.0) one)) (turn_within b up 321 false w end (omega (end_ge)) at0) in
+  let at2 : w2.0 ≤ end =
+    subst-at (sym (ap (λ (x : OnWay). x.0) two)) (turn_within b tiles 325 true w1 end (omega (end_ge)) at1) in
+  let at3 : w3.0 ≤ end =
+    subst-at (sym (ap (λ (x : OnWay). x.0) three)) (turn_within b tiles 337 false w2 end (omega (end_ge)) at2) in
+  known.beside.ensures.sem
+  ∙ (λ j. cart_beside (cycles - known.turn_pre-7.ensures.given j) w3.1)
+  ∙ pre_over_rest b hb end w3.0 cycles w3.1 at3 known.requires.enough
+  ∙ ap (λ (x : OnWay). cart_beside (cycles - past b end) (arrive own end x)) line
+  where
+    subst-at : {x y n : ℕ} → x ≡ y → x ≤ n → y ≤ n
+    subst-at e h = omega (e, h)
+
+-- ---- `line::after_frame`, `line::run_pre_render`, `line::pre_render`, `line::counted_pre_render` ----
+
+pub line-after_frame-loop-i-preserved {𝓁} : line-after_frame-loop-i-preserved-goal {𝓁}
+line-after_frame-loop-i-preserved known =
+  let q : Ppu = known.args.ppu.old in
+  let c : Cart = known.args.cart.now in
+  let n : ℕ = known.loop-i.i in
+  let lo : List ℕ = known.loop-i.lo in
+  let hi : List ℕ = known.loop-i.hi in
+  let a : ℕ = sprite_addr q (entry_of q n) in
+  let few : n < 8 = known.loop-i-test.is in
+  let read : ℕ → ℕ = λ x. cart_ppu_read_val c x q.ciram in
+  let next : n + 1 ≡ known.i.result = sym known.i.is in
+  let more : Patterned (n + 1) known.if-on_line.lo known.if-on_line.hi q c =
+    elim known.if-on_line.branch [
+      inl way ↦
+        let at : way.sprite_address.result ≡ a = way.sprite_address.ensures.sem in
+        let small : a < 8192 = omega (at, way.sprite_address.ensures.small) in
+        let here = row_masked q n small in
+        let first : way.at.result ≡ bit_and a 8191 = way.at.is ∙ ap (λ (x : ℕ). bit_and x 8191) at in
+        let one : way.pattern-lo.result ≡ read (bit_and a 16383) =
+          way.pattern-lo.ensures.sem q.ciram ∙ ap read (first ∙ here.0) in
+        let two : way.pattern-hi.result ≡ read (bit_and (a + 8) 16383) =
+          way.pattern-hi.ensures.sem q.ciram
+          ∙ ap read (ap (λ (x : ℕ). bit_and (x + 8) 8191) first ∙ here.1) in
+        let made : Patterned (n + 1) (set lo n way.pattern-lo.result) (set hi n way.pattern-hi.result) q c =
+          patterned_more n lo hi way.pattern-lo.result way.pattern-hi.result q c few known.ranges-loop-i.lo-length
+            known.ranges-loop-i.hi-length known.loop-i.invariant.1 (one, two) in
+        subst (λ (x : List ℕ × List ℕ). Patterned (n + 1) x.0 x.1 q c)
+          (λ i. (sym way.lo-is i, sym way.hi-is i)) made
+      | inr way ↦
+        let none = sym known.on_line.ensures.sem ∙ way.if-on_line.is in
+        subst (λ (x : List ℕ × List ℕ). Patterned (n + 1) x.0 x.1 q c)
+          (λ i. (sym way.lo-is i, sym way.hi-is i))
+          (patterned_skip n lo hi q c known.loop-i.invariant.1 none)
+    ] in
+  ( omega (few, known.i.is)
+  , subst (λ (k : ℕ). Patterned k known.if-on_line.lo known.if-on_line.hi q c) next more
+  )
+
+pub line-after_frame-name-name-requires-clause-above {𝓁} : line-after_frame-name-name-requires-clause-above-goal {𝓁}
+line-after_frame-name-name-requires-clause-above known =
+  let v : ℕ = known.right-2.result in
+  let e : known.nt_addr.result ≡ 8192 + v % 4096 = known.nt_addr.ensures.sem ∙ name_sum v in
+  (omega (e), omega (e))
+
+pub line-after_frame-returns-clause-sem {𝓁} : line-after_frame-returns-clause-sem-goal {𝓁}
+line-after_frame-returns-clause-sem known =
+  let q : Ppu = known.args.ppu.old in
+  let c : Cart = known.args.cart.now in
+  let v : ℕ = next_start true q.t q.v in
+  let start : known.next_start-v.result ≡ v = known.next_start-v.ensures.sem in
+  let small : v < 32768 = omega (start, known.next_start-v.ensures.small) in
+  let all : known.loop-i.i ≡ 8 = omega (known.loop-i.invariant.0, known.loop-i-test.is) in
+  let column : ℕ → Column = λ u. column_read (record q { v = u }) c in
+  let given : GivenFetches true q c known.loop-i.lo known.loop-i.hi (bytes_of known.column-a.result)
+      (bytes_of known.column-b.result) known.name-name.result =
+    ( subst (λ (n : ℕ). Patterned n known.loop-i.lo known.loop-i.hi q c) all known.loop-i.invariant.1
+    , known.column-a.ensures.sem ∙ ap column (start ∙ sym (right_zero v small))
+    , known.column-b.ensures.sem ∙ ap column (known.right.ensures.sem ∙ ap (λ (u : ℕ). right_of u 1) start)
+    , known.name-name.ensures.sem
+      ∙ ap (λ (a : ℕ). cart_ppu_read_val c a q.ciram)
+          (known.nt_addr.ensures.sem ∙ ap nt_addr (known.right-2.ensures.sem ∙ ap (λ (u : ℕ). right_of u 2) start))
+    ) in
+  ( known.loop-i.lo, known.loop-i.hi, bytes_of known.column-a.result, bytes_of known.column-b.result
+  , known.name-name.result, given, known.fetches.ensures.sem
+  )
+
+pub line-run_pre_render-returns-clause-sem {𝓁} : line-run_pre_render-returns-clause-sem-goal {𝓁}
+line-run_pre_render-returns-clause-sem known =
+  let p : Ppu = known.args.ppu.old in
+  let c : Cart = known.args.cart.now in
+  let short : Bool = known.args.short in
+  let d0 : Column = (0, 0, 0, 0) in
+  let q : Ppu = unseen_done d0 d0 p in
+  let last : Ppu = known.borrow-after_frame-2.new in
+  let pf : PreFetched q c last =
+    subst (λ (x : Ppu). PreFetched x c last) known.unseen.ensures.sem known.after_frame.ensures.sem in
+  let out_eq : known.args.ppu.new ≡ cond short (cut_frame p.spr.active last) last =
+    elim known.if-short.branch [
+      inl way ↦
+        (λ i. known.end-ppu i)
+        ∙ way.ppu-is
+        ∙ (λ i. cond (sym way.if-short.is i) (cut_frame p.spr.active last) last)
+      | inr way ↦
+        (λ i. known.end-ppu i)
+        ∙ way.ppu-is
+        ∙ (λ i. cond (sym way.if-short.is i) (cut_frame p.spr.active last) last)
+    ] in
+  (last, pf, out_eq)
+
+pub line-pre_render-returns-then-counts-clause-sem {𝓁} : line-pre_render-returns-then-counts-clause-sem-goal {𝓁}
+line-pre_render-returns-then-counts-clause-sem known =
+  (λ i. (known.end-ppu i, known.end-cart i, known.end-video i))
+  ∙ sym (iter_tick_zero known.args.ppu.old known.args.cart.old known.args.video.old)
+
+pub line-pre_render-returns-then-left-need-clause-sem {𝓁} : line-pre_render-returns-then-left-need-clause-sem-goal {𝓁}
+line-pre_render-returns-then-left-need-clause-sem known =
+  (λ i. (known.end-ppu i, known.end-cart i, known.end-video i))
+  ∙ sym (iter_tick_zero known.args.ppu.old known.args.cart.old known.args.video.old)
+
+pub line-pre_render-returns-clause-sem {𝓁} : line-pre_render-returns-clause-sem-goal {𝓁}
+line-pre_render-returns-clause-sem known =
+  let p : Ppu = known.args.ppu.old in
+  let c : Cart = known.args.cart.old in
+  let vid : Video = known.args.video.old in
+  let starts : PreStarts p = known.pre_render_starts.ensures.sem known.if-not-pre_render_starts.is in
+  let quiet : Quiet c =
+    ((known.covers.ensures.sem known.if-not-covers.is).0, sym known.counts.ensures.sem ∙ known.if-counts.is) in
+  let short = known.skips_last-short.result in
+  let hshort : short ≡ skips_last p = known.skips_last-short.ensures.sem in
+  let bytes : Bytes p c =
+    bytes-here known.find-look.result p c known.find-look.ensures.sees
+      known.ranges.cart-rom-chr-facts.1 known.ranges.cart-chr_ram-facts.1 known.ranges.ppu-ciram-items in
+  let wide : Wide p =
+    ( known.ranges.ppu-bg-shift_pat_lo, known.ranges.ppu-bg-shift_pat_hi
+    , known.ranges.ppu-bg-shift_at_lo, known.ranges.ppu-bg-shift_at_hi
+    ) in
+  let out : Ppu = known.borrow-run_pre_render-2.new in
+  let run : PreRun p c (skips_last p) out =
+    subst (λ s. PreRun p c s out) hshort known.run_pre_render.ensures.sem in
+  let end_is : known.if-short.end ≡ cond (skips_last p) 340 341 =
+    elim known.if-short.branch [
+      inl way ↦ way.end-is ∙ (λ i. cond (sym (hshort ∙ way.if-short.is) i) 340 341)
+      | inr way ↦ way.end-is ∙ (λ i. cond (sym (hshort ∙ way.if-short.is) i) 340 341)
+    ] in
+  let count = known.count.result in
+  let count_is : count ≡ cond (skips_last p) 340 341 - p.dot =
+    known.count.is ∙ (λ i. end_is i - p.dot) in
+  let dots_eq : (out, known.args.cart.new, known.args.video.new) ≡ iter_dot count p c vid =
+    (λ i. (out, known.heard.ensures.sem i, known.run_pre_render.ensures.screen i))
+    ∙ pre_render_dots p c vid out quiet starts bytes wide known.ranges.ppu-addr_latch known.ranges.ppu-bg-latch_lo run
+    ∙ ap (λ m. iter_dot m p c vid) (sym count_is) in
+  let start : Scene = (p, c, vid) in
+  let zero_add : 0 + count ≡ known.need.result = omega (known.need.is) in
+  line_ticks 0 count start start (out, known.args.cart.new, known.args.video.new) known.args.ppu.new
+    (sym (iter_tick_zero p c vid)) starts.6 dots_eq known.decay.ensures.sem
+  ∙ ap (λ k. iter_tick k p c vid) zero_add
+
+pub line-counted_pre_render-returns-clause-sem {𝓁} : line-counted_pre_render-returns-clause-sem-goal {𝓁}
+line-counted_pre_render-returns-clause-sem known =
+  let p : Ppu = known.args.ppu.old in
+  let c : Cart = known.args.cart.old in
+  let vid : Video = known.args.video.old in
+  let b : Beat = known.args.beat.now in
+  let short : Bool = known.args.short in
+  let over : ℕ = known.args.over in
+  let out : Ppu = known.borrow-run_pre_render-2.new in
+  let bytes : Bytes p c =
+    bytes-here known.args.look.now p c known.requires.sees
+      known.ranges.cart-rom-chr-facts.1 known.ranges.cart-chr_ram-facts.1 known.ranges.ppu-ciram-items in
+  let wide : Wide p =
+    ( known.ranges.ppu-bg-shift_pat_lo, known.ranges.ppu-bg-shift_pat_hi
+    , known.ranges.ppu-bg-shift_at_lo, known.ranges.ppu-bg-shift_at_hi
+    ) in
+  let bits : ℕ → Bool = flags known.halves-sprites.result in
+  let end_is : known.if-short.end ≡ cond short 340 341 =
+    elim known.if-short.branch [
+      inl way ↦ way.end-is ∙ (λ i. cond (sym way.if-short.is i) 340 341)
+      | inr way ↦ way.end-is ∙ (λ i. cond (sym way.if-short.is i) 340 341)
+    ] in
+  let decayed : known.args.ppu.new ≡ decay_dots (cond short 340 341 - b.from) out =
+    known.decay.ensures.sem ∙ (λ i. decay_dots (end_is i - b.from) out) in
+  let all =
+    pre_render_counted b known.requires.beat known.args.look.now p c vid out known.args.ppu.new short over bits
+      known.requires.board known.requires.sees known.requires.starts known.requires.from known.requires.short
+      bytes wide known.ranges.ppu-addr_latch known.ranges.ppu-bg-latch_nt known.ranges.ppu-bg-latch_lo
+      known.run_pre_render.ensures.sem known.halves-sprites.ensures.sem decayed in
+  let board : pre_line_over b (not (eqb (bit_and p.ctrl_out 16) 0)) bits short over c ≡ known.args.cart.new =
+    (λ i. pre_line_over b (sym known.tiles.is i) bits short over c) ∙ sym known.pre_render.ensures.sem in
+  let after =
+    subst (λ (k : Cart).
+        ((known.args.ppu.new, k, finish_frame_video vid) ≡ after_pre_render b short over (p, c, vid))
+        × Counted k × Sees known.args.look.now k)
+      board all in
+  ( (λ i. (known.args.ppu.new, known.args.cart.new, known.run_pre_render.ensures.screen i)) ∙ after.0
+  , after.1
+  , after.2
+  )
+
+-- ---- `lag::pre_render` ----
+
+pub lag-pre_render-returns-clause-sem {𝓁} : lag-pre_render-returns-clause-sem-goal {𝓁}
+lag-pre_render-returns-clause-sem known =
+  let nes = known.args.nes.old in
+  let out = known.args.out.old in
+  let r = nes.region in
+  let w = nes.clock.ppu_wait in
+  let k = known.args.left in
+  let t = known.timing-timing in
+  let sizes = t.ensures.unnamed-2 in
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let hs : t.result.ppu_div ≡ step = sizes.1 in
+  let hd : t.result.cpu_div ≡ d = ap (λ (x : _). x.cpu_div) t.ensures.sem in
+  let from = known.from.result in
+  let short = known.skips_last-short.result in
+  let end_val = known.if-short.end in
+  let end_is : end_val ≡ cond short 340 341 =
+    elim known.if-short.branch [
+      inl way ↦ way.end-is ∙ (λ i. cond (sym way.if-short.is i) 340 341)
+      | inr way ↦ way.end-is ∙ (λ i. cond (sym way.if-short.is i) 340 341)
+    ] in
+  let end_ge : 340 ≤ end_val = subst (λ x. 340 ≤ x) (sym end_is) (cond_holds (λ x. 340 ≤ x) short 340 341 omega omega) in
+  let n = end_val - from in
+  let b : Beat =
+    record {
+      wait = w % 2 ^ 32;
+      step = t.result.ppu_div % 2 ^ 32;
+      length = t.result.cpu_div % 2 ^ 32;
+      from = from;
+    } in
+  let starts : PreStarts nes.ppu = known.pre_render_starts.ensures.sem known.if-not-pre_render_starts.is in
+  let small : w % 2 ^ 32 ≡ w = omega (known.if-wait-length.is, sizes.3) in
+  let pb : PreBeat b =
+    ( r
+    , omega (hs, sizes.5)
+    , omega (hd, sizes.3)
+    , omega (small, known.if-wait-eq0.is)
+    , omega (small, known.if-wait-length.is, sizes.3)
+    , omega (known.from.is, starts.0)
+    , omega (known.from.is, known.if-dot-gt4.is)
+    ) in
+  let i = known.if-reached-truncating_cast.over in
+  let next : known.next.result ≡ w + n * step = known.next.is ∙ ap (λ (s : ℕ). w + n * s) hs in
+  let fits : w + n * step ≤ k * d + step =
+    subst (λ (x : ℕ × ℕ × ℕ). x.0 ≤ k * x.1 + x.2) (λ j. (next j, hd j, hs j)) known.if-next-add.is in
+  let reached : known.reached.result ≡ (w + n * step - 1) / d =
+    known.reached.is ∙ (λ j. (next j - 1) / hd j) in
+  let which : (((w + n * step - 1) / d < k) × (i ≡ (w + n * step - 1) / d)) ⊎ ((k ≤ (w + n * step - 1) / d) × (i ≡ k)) =
+    elim known.if-reached-truncating_cast.branch [
+      inl way ↦ inl
+        ( omega (way.if-reached-truncating_cast.is, reached)
+        , omega (way.over-is, way.over.is, way.if-reached-truncating_cast.is, reached, known.ranges.left)
+        )
+      | inr way ↦ inr (omega (way.if-reached-truncating_cast.is, reached), way.over-is)
+    ] in
+  let counts = line_fits r w n k i (omega (known.from.is, known.if-dot-gt4.is, end_ge)) fits which in
+  let q : Ppu = known.borrow-counted_pre_render.new in
+  let c : Cart = known.borrow-counted_pre_render-2.new in
+  let shown : Video = known.borrow-counted_pre_render-3.new in
+  let wait : known.next.result - i * t.result.cpu_div ≡ w + n * step - i * d = λ j. next j - i * hd j in
+  let frames : known.wrapping_add-frames.result ≡ counted_on nes.counters.frames nes.ppu.frame q.frame =
+    known.wrapping_add-frames.ensures.value
+    ∙ ap (λ (m : ℕ). (nes.counters.frames + m) % 2 ^ 64) known.wrapping_sub.ensures.value in
+  let vblanks : known.wrapping_add-vblanks.result ≡ counted_on nes.counters.vblanks nes.ppu.vblanks q.vblanks =
+    known.wrapping_add-vblanks.ensures.value
+    ∙ ap (λ (m : ℕ). (nes.counters.vblanks + m) % 2 ^ 64) known.wrapping_sub-2.ensures.value in
+  let made : (known.args.nes.new, known.args.out.new) ≡ after_dots nes out (w + n * step - i * d) (q, c, shown) =
+    (λ j. (known.end-nes j, known.end-out j))
+    ∙ (λ j.
+        ( record nes {
+            ppu = q;
+            cart = c;
+            clock = record nes.clock { ppu_wait = wait j };
+            counters = record nes.counters { frames = frames j; vblanks = vblanks j };
+          }
+        , record out { video = shown }
+        )) in
+  let woven : (ℕ → Cart → Cart) → ℕ → ℕ → (Ppu × Cart × Video) = λ own cnt over_then.
+    let x = woven_tick own cnt nes.ppu nes.cart out.video in
+    (x.0, cart_beside (i - over_then) x.1, x.2) in
+  let dots : (q, c, shown) ≡ woven (between r w) n (given r w n) =
+    known.counted_pre_render.ensures.sem.0
+    ∙ (λ j. woven (pre_steps_between b pb j) (sym end_is j - from)
+        ((ap (past b) (sym end_is) ∙ pre_past_is b pb end_val) j))
+    ∙ (λ j. woven (between r (small j)) n (given r (small j) n)) in
+  let skips =
+    woven_skips n i k (nes, out)
+      (known.ranges.nes-ppu-frame, known.ranges.nes-ppu-vblanks)
+      (known.ranges.nes-counters-frames, known.ranges.nes-counters-vblanks)
+      known.requires.some fits counts.0 counts.1 counts.2 in
+  ap (picture (k - i)) (made ∙ ap (after_dots nes out (w + n * step - i * d)) dots) ∙ sym skips
