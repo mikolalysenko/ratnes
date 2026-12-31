@@ -1,0 +1,90 @@
+-- One dot of the PPU, seen from the parts of it that a hit of sprite 0 needs (BankDuskFace). The
+-- byte that $2001 holds stays. The one that the picture follows takes its value when the wait is
+-- over. And with the sprites off a flag that is down stays down, wherever the beam is.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+-- https://www.nesdev.org/wiki/PPU_frame_timing
+from Prim.Native.Nat use ℕ, bit_and, suc, zero, ◌+◌, ◌-◌
+from Rattle.cart.types use Cart, Ntsc
+from Rattle.lift.crate.proofs.BankDuskDraw use line-dark
+from Rattle.lift.crate.proofs.BankDuskFace use Clear, Face, decayed, face, passes
+from Rattle.lift.crate.proofs.BankGlowDot use glows
+from Rattle.lift.crate.proofs.BankGlowLatch use agree
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.nes.specs.Clock use ppu_div
+from Rattle.nes.specs.NesCycle use run_ppu_loop_spec, run_ppu_spec
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Facts use tick-flags
+from Rattle.ppu.specs.Pixel use pixel_own_address
+from Rattle.ppu.specs.Ppu use
+    ppu_begin_dot, ppu_end_dot, ppu_tick, ppu_tick_line, ppu_tick_mask
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, leb, ltb, true, ◌&&◌, ◌≡◌
+from std.Bool use true≢false
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- What a dot does to a face.
+pub record Dot (f g : Face) : Type 0 where
+    pub mask : g.mask ≡ f.mask
+    pub shown : g.shown ≡ cond (eqb f.wait 1) f.mask f.shown
+    pub wait : g.wait ≡ f.wait - 1
+    pub cold : g.cold ≡ true → f.cold ≡ true
+    pub flag : Clear f.shown → f.flag ≡ false → g.flag ≡ false
+
+-- What is up behind a choice that can only take it down was up before.
+rises : (b o : Bool) → cond b false o ≡ true → o ≡ true
+rises true _ bad = absurd (true≢false (sym bad))
+rises false _ up = up
+
+pub dot : (p : Ppu) (c : Cart) (v : Video) → Dot (face p) (face (ppu_tick p c v).0)
+dot p c v =
+    let t = region_timing p.region in
+    let q = ppu_begin_dot p in
+    let r = ppu_tick_line q p.scanline p.dot t c v in
+    let e = ppu_end_dot r.0 p.oam_addr r.1 in
+    let m = ppu_tick_mask
+        (record e.0 { pixel = record e.0.pixel { own = pixel_own_address p } }) e.1 in
+    let start : face q ≡ face p = decayed p in
+    let end : face (ppu_tick p c v).0 ≡ face m.0 = passes m.0 t in
+    let home = eqb p.scanline t.pre_render_line && eqb p.dot 1 in
+    record {
+        mask = ap (λ (f : Face). f.mask) end ∙ ap (λ (f : Face). f.mask) start;
+        shown = ap (λ (f : Face). f.shown) end
+            ∙ ap (λ (f : Face). cond (eqb f.wait 1) f.mask f.shown) start;
+        wait = ap (λ (f : Face). f.wait) end ∙ ap (λ (f : Face). f.wait - 1) start;
+        cold = λ up. rises home p.warming_up (sym (tick-flags p c v).4 ∙ up);
+        flag = λ off down. elim (cases-bit (ltb p.scanline t.visible_lines)) [
+            inl seen ↦
+                let hidden : Clear q.mask_out =
+                    ap (λ (f : Face). bit_and f.shown 16) start ∙ off in
+                let low : q.sprite0_hit ≡ false = ap (λ (f : Face). f.flag) start ∙ down in
+                ap (λ (f : Face). f.flag) end
+                    ∙ line-dark q p.scanline p.dot t c v seen hidden low
+          | inr below ↦ glows p c v below
+                ∙ agree home false p.sprite0_hit (λ (o : Bool). o) false refl down ]
+    }
+
+-- A property of a face, and of the clocks until the next dot begins, that every dot keeps.
+abbrev pub Goes : (ℕ → Face → Type 0) → Type 0
+Goes P = (w : ℕ) (f g : Face) → Dot f g → P w f → P (w + 4) g
+
+-- It goes through a row of at most `k` dots.
+roll : (P : ℕ → Face → Type 0) → Goes P → (p : Ppu) (c : Cart) (v : Video) (w t k : ℕ) →
+    P w (face p) → let r = run_ppu_loop_spec p c v w 4 t k in P r.3 (face r.0)
+roll P keep p c v w t zero old = old
+roll P keep p c v w t (suc k) old = elim (cases-bit (leb w t)) [
+    inr halt ↦ rw halt old
+  | inl move ↦
+        let x = ppu_tick p c v in
+        rw move (roll P keep x.0 x.1 x.2 (w + 4) t k (keep w (face p) (face x.0) (dot p c v) old)) ]
+
+-- And through a run of the PPU within a console cycle.
+pub run : (P : ℕ → Face → Type 0) → Goes P → (n : Nes) (t : ℕ) (o : Output) →
+    n.region ≡ Ntsc → P n.clock.ppu_wait (face n.ppu) →
+    let z = (run_ppu_spec n t o).0 in P z.clock.ppu_wait (face z.ppu)
+run P keep n t o region old =
+    let div : ppu_div n.region ≡ 4 = rw region refl in
+    rw div (roll P keep n.ppu n.cart o.video n.clock.ppu_wait t 5 old)

@@ -1,0 +1,222 @@
+-- One access of the bus, seen from the parts of the PPU that a hit of sprite 0 needs
+-- (BankDuskFace). Only the stores of the CPU to $2000 and $2001 change them, as `wrote`
+-- (BankDuskRule) says: no read does, and no DMA. Mirrors BankGlowBus, which has the flag alone.
+-- https://www.nesdev.org/wiki/PPU_registers
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ, bit_and
+from Rattle.cart.types use Cart, Ntsc
+from Rattle.cpu.specs.Cycles use Read, Write
+from Rattle.lift.crate.proofs.BankDuskFace use Face, face, latches
+from Rattle.lift.crate.proofs.BankDuskRule use struck, wrote
+from Rattle.lift.crate.proofs.BankGlowDot use chosen
+from Rattle.lift.crate.proofs.BankGlowLatch use agree
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1LateStore use ppu-read-from, ppu-write-from
+from Rattle.lift.crate.proofs.R1LineReg use mirror
+from Rattle.lift.crate.proofs.R1Slice use updated
+from Rattle.lift.specs.Machine use is_ppu_addr
+from Rattle.lift.specs.R1 use granted
+from Rattle.nes.specs.Clock use is_pal
+from Rattle.nes.specs.Dma use dma_replaced
+from Rattle.nes.specs.MemoryMap use ppu_moment
+from Rattle.nes.specs.NesCycle use
+    perform_bus_access_spec, read_cpu_spec, read_dma_bus_spec, read_external_spec, write_spec
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from Rattle.ppu.specs.Registers use
+    mask_wait, reg_misses_set, reg_read, reg_read_after, reg_read_oam_data, reg_read_status,
+    reg_refresh_latch, reg_write_addr, reg_write_ctrl, reg_write_data, reg_write_mask,
+    reg_write_oam_addr, reg_write_oam_data, reg_write_scroll, reg_write_with_bus
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.types use Ppu, registers-Moment as Moment
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌, ◌≡◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- ---- The registers ----
+
+-- A read of the status register.
+status : (p : Ppu) (m : Moment) → face (reg_read_status p m).0 ≡ face p
+status p m =
+    let t = region_timing p.region in
+    let window = t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line in
+    let one = window && reg_misses_set p m in
+    let two = window && (eqb p.dot 2 || eqb p.dot 3) in
+    let q = cond one (record p { suppress_vbl = true; suppress_nmi = true })
+        (cond two (record p { suppress_nmi = true }) p) in
+    latches (record q { vblank = false; w = false }) (reg_read_status p m).1 224
+        ∙ agree one _ _ face (face p) refl (agree two _ _ face (face p) refl refl)
+
+-- A read of the sprite memory.
+sprites : (p : Ppu) (m : Moment) → face (reg_read_oam_data p m).0 ≡ face p
+sprites p m =
+    let t = region_timing p.region in
+    let drives = (ltb p.scanline t.visible_lines || eqb p.scanline t.pre_render_line)
+        && p.rendering_active in
+    let follows = cond drives (cond m.follows 1 0) p.latch_follows in
+    latches (record p { latch_follows = follows }) (reg_read_oam_data p m).1 255
+
+-- A read of any register.
+reads : (p : Ppu) (r : ℕ) (m : Moment) (c : Cart) → face (reg_read p r m c).0 ≡ face p
+reads p r m c =
+    let g = bit_and r 7 in
+    let F : (Ppu × Cart × ℕ) → Face = λ z. face z.0 in
+    agree (eqb g 2) _ _ F (face p) (status p m)
+        (agree (eqb g 4 && p.memories_readable) _ _ F (face p) (sprites p m)
+            (agree (eqb g 7) _ _ F (face p) refl refl))
+
+-- What the register `g` does with a stored byte, behind the latch.
+stores : (q : Ppu) (g v old : ℕ) (m : Moment) (c : Cart) →
+    face (cond (eqb g 0) (reg_write_ctrl q v old m, c)
+    (cond (eqb g 1) (reg_write_mask q v old m, c)
+    (cond (eqb g 3) (reg_write_oam_addr q v old m, c)
+    (cond (eqb g 4) (reg_write_oam_data q v m, c)
+    (cond (eqb g 5) (reg_write_scroll q v old m, c)
+    (cond (eqb g 6) (reg_write_addr q v old m, c)
+    (cond (eqb g 7) (reg_write_data q v m c) (q, c)))))))).0 ≡ wrote (mask_wait m) g v (face q)
+stores q g v old m c =
+    let F : (Ppu × Cart) → Face = λ z. face z.0 in
+    let u : Face = face q in
+    let w = mask_wait m in
+    let ctrl : Face = record u { wait = w } in
+    let mask : Face = record u { mask = v; wait = w } in
+    chosen (eqb g 0) _ _ F (cond q.warming_up u ctrl)
+        (cond (eqb g 1) (cond q.warming_up u mask) u)
+        (chosen q.warming_up _ _ face u ctrl refl refl)
+    (chosen (eqb g 1) _ _ F (cond q.warming_up u mask) u
+        (chosen q.warming_up _ _ face u mask refl refl)
+    (agree (eqb g 3) _ _ F u refl
+    (agree (eqb g 4) _ _ F u refl
+    (agree (eqb g 5) _ _ F u (agree q.warming_up _ _ face u refl refl)
+    (agree (eqb g 6) _ _ F u
+        (agree q.warming_up _ _ face u refl (agree (not q.w) _ _ face u refl refl))
+    (agree (eqb g 7) _ _ F u refl refl))))))
+
+-- A store to any register.
+writes : (p : Ppu) (r v old : ℕ) (m : Moment) (c : Cart) →
+    face (reg_write_with_bus p r v old m c).0 ≡ wrote (mask_wait m) (bit_and r 7) v (face p)
+writes p r v old m c =
+    stores (reg_refresh_latch p v 255) (bit_and r 7) v old m c
+        ∙ ap (wrote (mask_wait m) (bit_and r 7) v) (latches p v 255)
+
+-- ---- The bus ----
+
+-- A read of a register in a cycle behind a store to the sprite memory, which is made once more.
+answered : (n : Nes) (r : ℕ) →
+    face (reg_read_after (dma_replaced n.dma) n.ppu r (ppu_moment n.region n.clock) n.cart).0
+        ≡ face n.ppu
+answered n r = reads (ppu-read-from n) r (ppu_moment n.region n.clock) n.cart
+
+-- A read of the outer bus, by the area that the address falls in.
+external : (n : Nes) (x : ℕ) → face (read_external_spec n x).0.ppu ≡ face n.ppu
+external n x = elim (cases-bit (ltb x 8192)) [
+    inl ram ↦ rw ram refl
+  | inr r ↦ elim (cases-bit (ltb x 16384)) [
+      inl ppu ↦ rw (r, ppu) (answered n (bit_and x 7))
+    | inr p ↦ elim (cases-bit (ltb x 16416)) [
+        inl bus ↦ rw (r, p, bus) refl
+      | inr cart ↦ rw (r, p, cart) refl ] ] ]
+
+-- A read of the CPU, which also reaches its own registers.
+load : (n : Nes) (x : ℕ) (i : Input) → face (read_cpu_spec n x i).0.ppu ≡ face n.ppu
+load n x i = elim (cases-bit (eqb x 16405)) [
+    inl apu ↦ rw apu refl
+  | inr a ↦ elim (cases-bit (eqb x 16406)) [
+      inl pad ↦ rw (a, pad) refl
+    | inr b ↦ elim (cases-bit (eqb x 16407)) [
+        inl pad ↦ rw (a, b, pad) refl
+      | inr c ↦ elim (cases-bit (ltb x 8192)) [
+          inl ram ↦ rw (a, b, c, ram) refl
+        | inr r ↦ elim (cases-bit (ltb x 16384)) [
+            inl ppu ↦ rw (a, b, c, r, ppu) (answered n (bit_and x 7))
+          | inr p ↦ elim (cases-bit (ltb x 16416)) [
+              inl bus ↦ rw (a, b, c, r, p, bus) refl
+            | inr cart ↦ rw (a, b, c, r, p, cart) refl ] ] ] ] ] ]
+
+-- A store of the CPU to a register of the PPU.
+hits : (n : Nes) (x v : ℕ) (i : Input) → ltb x 8192 ≡ false → ltb x 16384 ≡ true →
+    face (write_spec n x v i).ppu
+        ≡ wrote (mask_wait (ppu_moment n.region n.clock)) (bit_and x 7) v (face n.ppu)
+hits n x v i r ppu =
+    let m = ppu_moment n.region n.clock in
+    rw (r, ppu) (writes (ppu-write-from n v) (bit_and x 7) v n.bus m n.cart
+        ∙ ap (λ g. wrote (mask_wait m) g v (face n.ppu)) (mirror x))
+
+-- And a store to any other address.
+misses : (n : Nes) (x v : ℕ) (i : Input) → ltb x 8192 ≡ false → ltb x 16384 ≡ false →
+    face (write_spec n x v i).ppu ≡ face n.ppu
+misses n x v i r p = elim (cases-bit (eqb x 16404)) [
+    inl oam ↦ rw (r, p, oam) refl
+  | inr a ↦ elim (cases-bit (eqb x 16406)) [
+      inl pad ↦ rw (r, p, a, pad) refl
+    | inr b ↦ elim (cases-bit (eqb x 16405)) [
+        inl apu ↦ rw (r, p, a, b, apu) refl
+      | inr c ↦ elim (cases-bit (ltb x 16408)) [
+          inl reg ↦ rw (r, p, a, b, c, reg) refl
+        | inr d ↦ elim (cases-bit (leb 16416 x)) [
+            inl cart ↦ rw (r, p, a, b, c, d, cart) refl
+          | inr bus ↦ rw (r, p, a, b, c, d, bus) refl ] ] ] ] ]
+
+-- Both, and a store to RAM.
+write : (n : Nes) (x v : ℕ) (i : Input) →
+    face (write_spec n x v i).ppu
+        ≡ cond (is_ppu_addr x)
+            (wrote (mask_wait (ppu_moment n.region n.clock)) (bit_and x 7) v (face n.ppu))
+            (face n.ppu)
+write n x v i =
+    let u : Face = face n.ppu in
+    let G : Bool → Face = λ b.
+        cond b (wrote (mask_wait (ppu_moment n.region n.clock)) (bit_and x 7) v u) u in
+    elim (cases-bit (ltb x 8192)) [
+      inl ram ↦
+        let off : is_ppu_addr x ≡ false = grind only ram in
+        let same : face (write_spec n x v i).ppu ≡ G false = rw ram refl in
+        same ∙ ap G (sym off)
+    | inr r ↦ elim (cases-bit (ltb x 16384)) [
+        inl ppu ↦
+          let on : is_ppu_addr x ≡ true = grind only (r, ppu) in
+          let put : face (write_spec n x v i).ppu ≡ G true = hits n x v i r ppu in
+          put ∙ ap G (sym on)
+      | inr p ↦
+          let off : is_ppu_addr x ≡ false = grind only p in
+          let same : face (write_spec n x v i).ppu ≡ G false = misses n x v i r p in
+          same ∙ ap G (sym off) ] ]
+
+-- A read of a DMA unit at `x`, while the address of the held CPU is `y`.
+dma : (n : Nes) (x y : ℕ) (i : Input) (dmc : Bool) →
+    face (read_dma_bus_spec n x y i dmc).0.ppu ≡ face n.ppu
+dma n x y i dmc =
+    let active = not (is_pal n.region) && leb 16384 y && leb y 16415 in
+    let reg = bit_and x 31 in
+    let old = external n x in
+    elim (cases-bit (active && eqb reg 21)) [
+      inl hit ↦ elim (cases-bit dmc) [
+          inl on ↦ rw (hit, on) old | inr off ↦ rw (hit, off) old ]
+    | inr s ↦ elim (cases-bit (active && (eqb reg 22 || eqb reg 23))) [
+        inl pad ↦ rw (s, pad) old | inr bus ↦ rw (s, bus) old ] ]
+
+-- The access of a cycle, by any owner of the bus: what it leaves is what the accesses of the CPU
+-- in this cycle leave.
+pub crosses : (n : Nes) (k : Owner) (x v : ℕ) (w : Bool) (i : Input) → n.region ≡ Ntsc →
+    face (perform_bus_access_spec n k x v w i).0.ppu
+        ≡ struck (mask_wait (ppu_moment n.region n.clock))
+            (granted k (cond w (Write x v) (Read x))) (face n.ppu)
+crosses n Owner.Cpu x v true i _ = write n x v i
+crosses n Owner.Cpu x v false i _ = load n x i
+crosses n Owner.HaltRepeat x v w i region =
+    let skip : (is_pal n.region && leb 8192 x && ltb x 16416) ≡ false = rw region refl in
+    rw skip (load n x i)
+crosses n (Owner.OamRead a) x v w i _ = dma n a x i false
+crosses n (Owner.DmcRead a) x v w i _ = dma n a x i true
+crosses n (Owner.OamWrite d) x v w i _ =
+    writes n.ppu 4 d n.bus (ppu_moment n.region n.clock) n.cart
+
+-- What a cycle changes behind the second run of the PPU: the sprite bits of the byte, or the byte
+-- of a second read of $2007.
+pub mends : (n : Nes) (k : Owner) (v : ℕ) (see again : Bool) →
+    let z = (updated n k v see again).0 in
+    (z.region ≡ n.region) × (z.clock ≡ n.clock) × (face z.ppu ≡ face n.ppu)
+mends n k v false false = (refl, refl, refl)
+mends n k v false true = (refl, refl, refl)
+mends n k v true again = (refl, refl, refl)

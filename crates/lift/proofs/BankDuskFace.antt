@@ -1,0 +1,79 @@
+-- The parts of the PPU that decide whether the flag of the sprite 0 hit can go up while the
+-- sprites are off: the byte that $2001 holds, the byte that the picture follows, the dots until
+-- it does, whether the PPU still warms up, and the flag itself. The latch that all registers
+-- share fades and is refreshed without a change to any of them, and so does the beam move on.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+-- https://www.nesdev.org/wiki/PPU_power_up_state
+-- https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus
+from Prim.Native.Nat use ℕ, bit_and, bit_or, suc, zero, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.lift.crate.proofs.BankGlowLatch use agree
+from Rattle.ppu.specs.Registers use
+    decay_steps, refresh_age_steps, reg_refresh_latch, reg_tick_decay
+from Rattle.ppu.specs.Timing use advance_dot_ppu, skip_last_dot
+from Rattle.ppu.types use Ppu, timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use Bool, cond, eqb, leb, ltb, not, ◌≡◌, ◌||◌
+from native.List use get_or, set
+from std.Path use refl, ◌∙◌
+
+-- Bit 4 of a byte for $2001 is clear, so the byte turns the sprites off.
+abbrev pub Clear : ℕ → Type 0
+Clear x = bit_and x 16 ≡ 0
+
+pub record Face : Type 0 where
+    pub mask : ℕ
+    pub shown : ℕ
+    pub wait : ℕ
+    pub cold : Bool
+    pub flag : Bool
+
+abbrev pub face : Ppu → Face
+face p = record {
+    mask = p.mask; shown = p.mask_out; wait = p.out_wait; cold = p.warming_up;
+    flag = p.sprite0_hit }
+
+-- The fading of `n` bits of the latch, from bit `i` on.
+decays : (n i : ℕ) (p : Ppu) → face (decay_steps n i p) ≡ face p
+decays zero _ _ = refl
+decays (suc n) i p =
+    let set_bit = not (eqb (bit_and (p.io_latch / 2 ^ i) 1) 0) in
+    let age0 = get_or p.latch_age i 0 in
+    let age1 = cond (ltb age0 18446744073709551615) (age0 + 1) 18446744073709551615 in
+    let low = bit_and p.io_latch (255 - bit_and (2 ^ i) 255) in
+    let p1 = cond set_bit
+        (cond (leb p.latch_decay_dots age1)
+            (record p { io_latch = low; latch_age = set p.latch_age i 0 })
+            (record p { latch_age = set p.latch_age i age1 }))
+        p in
+    decays n (i + 1) p1
+        ∙ agree set_bit _ _ face (face p)
+            (agree (leb p.latch_decay_dots age1) _ _ face (face p) refl refl)
+            refl
+
+-- And the fading in one dot.
+pub decayed : (p : Ppu) → face (reg_tick_decay p) ≡ face p
+decayed p = agree (eqb p.io_latch 0 || eqb p.latch_decay_dots 0) _ _ face (face p)
+    refl (decays 8 0 p)
+
+-- The ages of the bits that `mask` selects start anew.
+refreshes : (n i mask : ℕ) (p : Ppu) → face (refresh_age_steps n i mask p) ≡ face p
+refreshes zero _ _ _ = refl
+refreshes (suc n) i mask p =
+    let taken = not (eqb (bit_and (mask / 2 ^ i) 1) 0) in
+    let p1 = cond taken (record p { latch_age = set p.latch_age i 0 }) p in
+    refreshes n (i + 1) mask p1 ∙ agree taken _ _ face (face p) refl refl
+
+-- An access puts `value` into the bits `mask` of the latch.
+pub latches : (p : Ppu) (value mask : ℕ) → face (reg_refresh_latch p value mask) ≡ face p
+latches p value mask =
+    let latched = bit_or (bit_and p.io_latch (255 - bit_and mask 255)) (bit_and value mask) in
+    refreshes 8 0 mask (record p { io_latch = latched })
+
+-- The step of the beam to its next place.
+pub passes : (p : Ppu) (t : RegionTiming) → face (advance_dot_ppu p t) ≡ face p
+passes p t =
+    let x = (p.dot + 1) % 65536 in
+    let y = (p.scanline + 1) % 65536 in
+    agree (skip_last_dot t p) _ _ face (face p) refl
+        (agree (leb t.dots_per_line x) _ _ face (face p)
+            (agree (leb t.lines_per_frame y) _ _ face (face p) refl refl)
+            refl)

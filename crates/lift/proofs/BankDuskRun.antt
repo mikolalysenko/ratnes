@@ -1,0 +1,205 @@
+-- The parts of the PPU that a hit of sprite 0 needs (BankDuskFace), along the cycles of a window.
+-- What a mark says holds to the end if no store of the window turns the sprites on. A store to
+-- $2001 that does not do so leaves them off. In a window without a store to $2000 or $2001 the
+-- picture has followed. And a read of the status register that finds bit 6 down, with the sprites
+-- off, has found a flag that is down at the end of the window as well.
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+-- https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+from Prim.Native.Nat use ℕ, bit_and, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.BankDueCalm use Every, snoc
+from Rattle.lift.crate.proofs.BankDueRun use Wires
+from Rattle.lift.crate.proofs.BankDuskCycle use Base, calms, clears, fades, grounds, levels
+from Rattle.lift.crate.proofs.BankDuskFace use Clear, face
+from Rattle.lift.crate.proofs.BankDuskRule use Level, level-one
+from Rattle.lift.crate.proofs.BankFlagRun use cut
+from Rattle.lift.crate.proofs.BankGlowByte use look, shown, worth
+from Rattle.lift.crate.proofs.BankGlowStay use turned
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Divider use Running, reach
+from Rattle.lift.crate.proofs.R1Hook use Pin, after, before
+from Rattle.lift.crate.proofs.R1NoLoad use Pins
+from Rattle.lift.crate.proofs.R1Origin use point
+from Rattle.lift.crate.proofs.R1Ram use ops-append
+from Rattle.lift.crate.proofs.R1Reg use rules
+from Rattle.lift.crate.proofs.R1Responses use locate, rd
+from Rattle.lift.crate.proofs.R1Samples use Seen
+from Rattle.lift.specs.Act use is_ppu_mask, painted, repainted, steered
+from Rattle.lift.specs.Machine use is_ppu_ctrl, is_ppu_status
+from Rattle.lift.specs.R1 use
+    Beat, LegalInput, Model, Open, Point, Window, beat, final, fresh, grant, granted, log, more,
+    ops
+from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
+from Rattle.nes.types use Input, Nes
+from Rattle.ppu.types use Ppu
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, length, not, true, ◌&&◌, ◌∷◌, ◌≡◌, ◌||◌, ◌⊎◌
+from std.Bool use true≢false
+from std.List use append-nil, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ---- Two lists of accesses, one behind the other ----
+
+over : (t a b : Bool) → (t || (a || b)) ≡ ((t || a) || b)
+over true _ _ = refl
+over false _ _ = refl
+
+paints : (xs ys : List BusOp) → painted (xs ++ ys) ≡ (painted xs || painted ys)
+paints [] ys = refl
+paints (Read _ ∷ xs) ys = paints xs ys
+paints (Write a v ∷ xs) ys =
+    let t = is_ppu_mask a && not (eqb (bit_and v 16) 0) in
+    ap (λ b. t || b) (paints xs ys) ∙ over t (painted xs) (painted ys)
+
+repaints : (xs ys : List BusOp) → repainted (xs ++ ys) ≡ (repainted xs || repainted ys)
+repaints [] ys = refl
+repaints (Read _ ∷ xs) ys = repaints xs ys
+repaints (Write a v ∷ xs) ys =
+    ap (λ b. is_ppu_mask a || b) (repaints xs ys)
+        ∙ over (is_ppu_mask a) (repainted xs) (repainted ys)
+
+steers : (xs ys : List BusOp) → steered (xs ++ ys) ≡ (steered xs || steered ys)
+steers [] ys = refl
+steers (Read _ ∷ xs) ys = steers xs ys
+steers (Write a v ∷ xs) ys =
+    ap (λ b. is_ppu_ctrl a || b) (steers xs ys)
+        ∙ over (is_ppu_ctrl a) (steered xs) (steered ys)
+
+-- A window with one cycle more has the accesses of that cycle behind the others.
+split : (h : List BusOp → Bool) →
+    ((xs ys : List BusOp) → h (xs ++ ys) ≡ (h xs || h ys)) →
+    (xs : List Beat) (b : Point) (i : Input) →
+    h (ops (xs ++ [ beat b i ])) ≡ (h (ops xs) || h (grant b.n))
+split h both xs b i =
+    ap h (ops-append xs [ beat b i ] ∙ ap (λ ys. ops xs ++ ys) (append-nil (grant b.n)))
+        ∙ both (ops xs) (grant b.n)
+
+-- If one of two is not there, neither is; and if one is but not the second, the first is.
+pub neither : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+neither true b bad = absurd (true≢false bad)
+neither false b off = (refl, off)
+
+leftover : (a b : Bool) → (a || b) ≡ true → b ≡ false → a ≡ true
+leftover true _ _ _ = refl
+leftover false b got off = absurd (true≢false (sym got ∙ off))
+
+-- ---- The cycles of a window ----
+
+-- If the flag is down at one of the two looks of the cycle `x`, it is down in `z`.
+abbrev Gone : CpuHooks → Ppu → Beat → Type 0
+Gone ch z x =
+    ((look ch x.a x.input).sprite0_hit ≡ false → z.sprite0_hit ≡ false)
+    × ((before ch x.a).ppu.sprite0_hit ≡ false → z.sprite0_hit ≡ false)
+
+-- What the cycles `xs` leave in `n`, if they began with the mark `m`.
+pub record Leaves (ch : CpuHooks) (m : ℕ) (xs : List Beat) (n : Nes) : Type 0 where
+    pub base : Base n
+    pub level : painted (ops xs) ≡ false → Level m (face n.ppu)
+    pub dims : painted (ops xs) ≡ false → repainted (ops xs) ≡ true → Clear n.ppu.mask
+    pub calm : repainted (ops xs) ≡ false → steered (ops xs) ≡ false → 0 < length xs →
+        n.ppu.out_wait ≡ 0
+    pub gone : painted (ops xs) ≡ false → 2 ≤ m → Every (Gone ch n.ppu) xs
+
+-- One cycle more.
+onward : (ch : CpuHooks) (m : ℕ) (xs : List Beat) (b : Point) (i : Input) → Running b.n →
+    Pin ch b.n.cpu → LegalInput i → Leaves ch m xs b.n →
+    Leaves ch m (xs ++ [ beat b i ]) (after ch b i)
+onward ch m xs b i live pin ok old =
+    let z = (after ch b i).ppu in
+    let ys = grant b.n in
+    let both : painted (ops (xs ++ [ beat b i ])) ≡ false →
+            (painted (ops xs) ≡ false) × (painted ys ≡ false) = λ none.
+        neither (painted (ops xs)) (painted ys) (sym (split painted paints xs b i) ∙ none) in
+    let mask = split repainted repaints xs b i in
+    let ctrl = split steered steers xs b i in
+    record {
+        base = grounds ch b i live pin ok old.base;
+        level = λ none.
+            let n = both none in
+            (levels ch b i live pin ok m n.1 (old.level n.0)).2;
+        dims = λ none hit.
+            let n = both none in
+            elim (cases-bit (repainted ys)) [
+              inl now ↦ clears ch b i live pin ok old.base n.1 now
+            | inr off ↦
+                let was = leftover (repainted (ops xs)) (repainted ys) (sym mask ∙ hit) off in
+                let one : Level 1 (face b.n.ppu) = level-one (face b.n.ppu) (old.dims n.0 was) in
+                ((levels ch b i live pin ok 1 n.1 one).2).0 (omega) ];
+        calm = λ dry calm _.
+            let a = neither (repainted (ops xs)) (repainted ys) (sym mask ∙ dry) in
+            let c = neither (steered (ops xs)) (steered ys) (sym ctrl ∙ calm) in
+            calms ch b i live pin ok old.base a.1 c.1;
+        gone = λ none deep.
+            let n = both none in
+            let go = fades ch b i live pin ok m deep n.1 (old.level n.0) in
+            snoc (Gone ch z) xs (beat b i)
+                (turned (Gone ch b.n.ppu) (Gone ch z)
+                    (λ x g. (λ low. go.0 (g.0 low), λ low. go.0 (g.1 low))) xs (old.gone n.0 deep))
+                (go.1, go.2)
+    }
+
+-- Any number of cycles.
+along : {ch : CpuHooks} {a : Point} → Running a.n → Pins ch a → (m : ℕ) → Base a.n →
+    Level m (face a.n.ppu) → {b : Point} {xs : List Beat} → Open (nes_cycle_hooks ch) a xs b →
+    Leaves ch m xs b.n
+along run pins m base level fresh = record {
+    base = base; level = λ _. level; dims = λ _ bad. absurd (true≢false (sym bad));
+    calm = λ _ _ bad. absurd (omega only bad); gone = λ _ _. tt }
+along {ch} {a} run pins m base level (more {b = b} {xs = xs} {i = i} path ok _) =
+    onward ch m xs b i (reach {ch = ch} rules pins run path) (pins xs b path) ok
+        (along {ch = ch} run pins m base level path)
+
+-- The whole window.
+pub whole : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → (k : ℕ) → Base w.origin.n → Level k (face w.origin.n.ppu) →
+    Leaves ch k (log w) (final w).n
+whole {ch} {w = w} f k base level =
+    onward ch k w.past w.here w.input (reach {ch = ch} rules f.pins f.running w.flight)
+        (f.pins w.past w.here w.flight) w.valid
+        (along {ch = ch} f.running f.pins k base level w.flight)
+
+-- ---- What a read of the register finds ----
+
+-- A read that gets bit 6 clear has found the flag down at one look or the other.
+either-low : (u v : Bool) → cond u (worth v) 0 ≡ 0 → (u ≡ false) ⊎ (v ≡ false)
+either-low false _ _ = inl refl
+either-low true false _ = inr refl
+either-low true true bad = absurd (omega only bad)
+
+-- A read of the register, at the access `j` of the window, with the sprites off all along. With
+-- the mark 3 it gets bit 6 clear. And if it gets it clear, the flag is down at the end.
+pub finds : {ch : CpuHooks} {prg : List ℕ} {m : Model} {w : Window (nes_cycle_hooks ch) m prg} →
+    Wires ch prg w → (k : ℕ) → 2 ≤ k → Base w.origin.n → Level k (face w.origin.n.ppu) →
+    painted (ops (log w)) ≡ false → (j a : ℕ) → Seen (ops (log w)) j a → is_ppu_status a ≡ true →
+    (3 ≤ k → bit_and (rd ch (log w) j) 64 ≡ 0)
+    × (bit_and (rd ch (log w) j) 64 ≡ 0 → (final w).n.ppu.sprite0_hit ≡ false)
+finds {ch} {w = w} f k deep base level none j a seen hit =
+    let z = (final w).n.ppu in
+    let there = locate ch (log w) j a seen in
+    let x = there.beat in
+    let run = point {ch = ch} w j a there in
+    let live = reach {ch = ch} rules f.pins f.running run.0 in
+    let pin = f.pins there.prior x.a run.0 in
+    let u = (look ch x.a x.input).sprite0_hit in
+    let v = (before ch x.a).ppu.sprite0_hit in
+    let value : bit_and (rd ch (log w) j) 64 ≡ cond u (worth v) 0 =
+        ap (λ y. bit_and y 64) there.value ∙ shown ch x a pin there.cpu there.read hit in
+    (λ far.
+        let front = ops there.prior in
+        let back = ops (x ∷ there.later) in
+        let parts : painted (ops (log w)) ≡ (painted front || painted back) =
+            ap (λ ys. painted (ops ys)) there.path
+                ∙ ap painted (ops-append there.prior (x ∷ there.later)) ∙ paints front back in
+        let clean = (neither (painted front) (painted back) (sym parts ∙ none)).0 in
+        let mine : painted (grant x.a.n) ≡ false =
+            λ i. painted (granted (there.cpu i) (there.read i)) in
+        let old = (along {ch = ch} f.running f.pins k base level run.0).level clean in
+        let down : u ≡ false = ((levels ch x.a x.input live pin run.1 k mine old).1).2 far in
+        value ∙ ap (λ h. cond h (worth v) 0) down,
+     λ got.
+        let all = subst (Every (Gone ch z)) there.path
+            ((whole {ch = ch} f k base level).gone none deep) in
+        let g = (cut (Gone ch z) there.prior x there.later all).1 in
+        elim (either-low u v (sym value ∙ got)) [ inl low ↦ g.0 low | inr low ↦ g.1 low ])
