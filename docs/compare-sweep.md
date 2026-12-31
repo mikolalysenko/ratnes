@@ -1004,7 +1004,7 @@ first cycle can be one that reads or one that writes for the DMA, and the palett
 their random numbers from timing go another way from another start, so each game that was left played again from each of those
 states of ratnes, one after another. 42 show Mesen's pictures from one of them (*Street Gangs* only with the buttons one frame later).
 
-**The 39 that are left.** None of them has pointed to a fault in ratnes so far. For 26 the cause is known:
+**The 39 that are left.** None of them has pointed to a fault in ratnes so far. For 31 the cause is known:
 
 | Games | Why the pictures differ |
 |---|---|
@@ -1016,6 +1016,11 @@ states of ratnes, one after another. 42 show Mesen's pictures from one of them (
 | *Hard Drivin'*, *Skull & Crossbones*, *Xybots* (64) | Their split comes a line earlier or later. Four test ROMs for Tengen's RAMBO-1 that were checked on a cartridge pass in ratnes, and fail in Mesen |
 | *Journey to Silius* (1), *Crazy Climber* (180), *De Block* (3), *Base Wars*, *Teenage Mutant Ninja Turtles III* (4) | They write a new rate to `$4010` in the cycle before the sample channel's timer starts again. The next step has the new length on both simulated 2A03s, and in ratnes, Nestopia and FCEUmm; in Mesen it has the old one. From there on the samples' fetches fall on other cycles (`tools/hwtests`, `DMC/RATE F TO …`). With Mesen's rule in ratnes all five show Mesen's pictures |
 | *The Lord of King*, *Moe Pro! Saikyou Hen* (18) | The Jaleco chip asks for its interrupt when the counter goes *past* 0, by the [wiki's](https://www.nesdev.org/wiki/INES_Mapper_018) example and by the Verilog on its [talk page](https://www.nesdev.org/wiki/Talk:INES_Mapper_018), which was tested on hardware. Mesen asks at 0, a cycle sooner. With that in ratnes both show Mesen's pictures |
+| *Creatom* (132) | It checks its copy protection with a read of `$4105`. The chip answers there, since its reads are decoded with the [mask `$E100`](https://www.nesdev.org/wiki/INES_Mapper_132), and the check passes in ratnes. In Mesen nothing answers and it fails |
+| *NARC* (7) | Adds `$4015` to its random number and never writes `$4017`, so the frame counter's interrupt flag still counts from the reset. Mesen's counter begins a few cycles later than the netlist has it ([pinning.md](pinning.md), "What a reset leaves of the APU"). Begun 2 to 4 cycles sooner, Mesen gives the same random numbers as ratnes in all 1,700 frames |
+| *Kick Master* (4) | Starts a sample in the cycle in which the output unit is due. A 2A03 from after the middle of 1990 then fetches twice, an older one doesn't ([nondeterminism.md](nondeterminism.md)). With `power-on.unexpected-dmc-reload 0` ratnes shows Mesen's pictures |
+| *Snake's Revenge* (1) | The late rate again, and another place of the two clocks at power-on: with both as in Mesen it shows Mesen's pictures |
+| *Bugs Bunny Birthday Bash*, a beta (4) | Its program runs away in both emulators, into addresses where nothing is mapped. There it comes to `RLA $2F2F`, which reads and writes `$2007` in the middle of the picture |
 | *RacerMate Challenge II* (168) | ratnes has the board's timer and its second kind of memory as documented |
 | *Venice Beach Volleyball* (3) | The old header names another board, and Mesen plays it on that one |
 | *Mahjang Companion* (136) | A bad dump: garbage in both |
@@ -1024,9 +1029,13 @@ Six are PAL games: *Parasol Stars* (two versions), *Rainbow Islands*, *Parodius*
 Fighters*. An interrupt comes one instruction earlier or later in them. Nobody has published a netlist of the PAL chips, so it is **open** which
 emulator is right.
 
-In the other seven the pictures show the same place with enemies, stars or dice elsewhere: *Snake's Revenge*, *Creatom*, *Shang Gu Shen Jian*,
-*Journey to the West*, *Bugs Bunny Birthday Bash* (a beta), *Kick Master* and *NARC*. Such a game counts in a loop while it waits for the next interrupt and
-takes the count as a random number, so one cycle more or less anywhere before is enough. Where that cycle comes from is **open** for these.
+In *Parodius* it is the same cycle as in *Kick Master*: with `power-on.unexpected-dmc-reload 0` ratnes shows Mesen's pictures. The wiki says that
+nobody knows whether [the 2A07 fetches twice](https://www.nesdev.org/wiki/DMA).
+
+Two are left. *Shang Gu Shen Jian* reads the pad right at the start of the vertical blank, and sees Start one frame sooner in Mesen: one picture differs,
+while the game loads, and the other 17 are the same. In *Journey to the West* a few enemies stand elsewhere from frame 500 on, and the cause is **open**.
+Games of this kind count in a loop while they wait for the next interrupt and take the count as a random number, so one cycle more or less
+anywhere before is enough.
 
 **The ones without colours.** Two emulators that agree on an empty screen say nothing, so each of these was looked at by itself:
 
