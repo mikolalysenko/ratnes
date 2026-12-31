@@ -885,13 +885,13 @@ static int run(Ctx *c) {
         cyc += cost;
         early = 0;
         nw = 0;
-        if (ask <= start + 3u && (op == 0xAD || op == 0xBD || op == 0xB9) && (ABS16 & 0xFFFEu) == 0x4016u) {
+        if (ask <= start + 3u && (op == 0xAD || op == 0xBD || op == 0xB9) && ABS16 >> 8 == 0x40u && ((ABS16 + (op == 0xBD ? x : op == 0xB9 ? y : 0u)) & 0xFFFEu) == 0x4016u) {
             /* The read of a controller waits for the sample, so its port hears two reads, before and after
              * the byte is fetched. While the processor's address is there, the port also answers to the low
              * bits of the byte's own: https://www.nesdev.org/wiki/DMA#Register_conflicts */
             dmc_ticks(s, start + 3u);
             if (s->request == start + 3u && s->kind != 2 && !s->strobe) {
-                uint32_t port = OP1 & 1u, low5 = s->next & 0x1Fu;
+                uint32_t port = (OP1 + (op == 0xBD ? x : op == 0xB9 ? y : 0u)) & 1u, low5 = s->next & 0x1Fu;
                 if (low5 != 0x16u + port) s->shift[port] = (uint8_t)(s->shift[port] >> 1 | 0x80u);
                 if (low5 == 0x17u - port) s->shift[port ^ 1u] = (uint8_t)(s->shift[port ^ 1u] >> 1 | 0x80u);
             }

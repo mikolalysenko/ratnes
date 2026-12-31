@@ -75,7 +75,7 @@ def game(seed):
         lda_sta(0x10, 0x2000), lda_sta(0x90, 0x2000),
         # both controllers, as they are read while a sample may stop the processor
         h("A2 01 8E 16 40 CA 8E 16 40 A0 08"),
-        ("pad",), h("AD 16 40 4A 26 04 AD 17 40 4A 26 05 88"), (0xD0, "pad")]
+        ("pad",), h("AD 16 40 4A 26 04 AD 17 40 4A 26 05 88" if seed % 2 else "BD 16 40 4A 26 04 E8 BD 16 40 4A 26 05 CA 88"), (0xD0, "pad")]
         + busy + [
         # A starts a sample whose place, length and rate depend on $34; B ends it
         h("A5 04 29 80"), (0xF0, "no_a"),
