@@ -1,0 +1,347 @@
+//! Many whole lines of the picture in one step on an MMC5.
+//!
+//! The chip hears every read, but in lines without a split it does the same in each: it counts the line,
+//! asks for its interrupt when that is the one, and gives the bytes that its registers say. So the lines
+//! can be drawn together like those of any other board (`jump`), and the chip passes over them (`pass`).
+//! What differs from `look` is where the bytes are: background and sprites have their own pattern pages, a
+//! nametable can lie in the chip's RAM or be one byte everywhere, and with extended attributes each tile
+//! has a bank and colours of its own.
+//! https://www.nesdev.org/wiki/MMC5
+#![dialect(Rust)]
+
+use cart::board::bank_offset;
+use cart::board::mmc5::{set_vram_flag, vram_byte, Mmc5, VRAM_IRQ_PENDING, VRAM_SPRITE_8X16};
+use cart::{Board, Cart};
+use ppu::background::{at_addr, nt_addr};
+use ppu::jump::{self, OnLines};
+use ppu::line::{self as chip, countable, meets_at, right, Column};
+use ppu::{Ppu, Video};
+use crate::band::{self, Band};
+use crate::draw::{self, Row};
+use crate::jump as many;
+use crate::line;
+use crate::look::{self, Look};
+use crate::reads::in_frame;
+
+/// The line counter stands at 239 in the last line that such a step can reach.
+const LAST: u16 = 239;
+
+/// Where an MMC5 has the bytes of a line.
+pub struct Five {
+    /// Where the background's eight pattern pages of 1 KiB begin in pattern ROM.
+    back: [u32; 8],
+    /// The sprites' pattern pages.
+    front: Look,
+    /// What each nametable is: 0 and 1 the console's two, 2 the chip's own RAM, 3 the fill mode.
+    /// https://www.nesdev.org/wiki/MMC5#Nametable_mapping_.28.245105.29
+    names: [u8; 4],
+    /// The fill mode's tile, and its colours for all four quarters.
+    tile: u8,
+    colors: u8,
+    /// Whether each tile has a bank of 4 KiB and colours of its own, and where the 256 KiB begin that the
+    /// bank is in. https://www.nesdev.org/wiki/MMC5#Extended_attribute_mode
+    own: bool,
+    high: u32,
+}
+
+/// Where the bytes of the next lines are, if the board is an MMC5 at the start of a line that is like the
+/// one before it. The last read of that one was at `last`.
+/// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+pub fn find(cart: &Cart, last: u16) -> Option<Five>
+{
+    match &cart.board {
+        Board::Mmc5(b) => if steady(cart, b, last) { Some(five(cart, b)) } else { None },
+        _ => None,
+    }
+}
+
+/// Whether the chip is in its frame, has no split, and has just heard the reads of a whole line, of which
+/// the last two were at `last`.
+fn steady(cart: &Cart, b: &Mmc5, last: u16) -> bool
+{
+    let len = cart.rom.chr.len();
+    if len == 0 || len % 4096 != 0 || len > 0xFFFF_FFFF || cart.vram.len() <= VRAM_SPRITE_8X16 {
+        return false;
+    }
+    if !in_frame(b, &cart.vram) || b.split_mode & 0x80 != 0 || !answers(b) {
+        return false;
+    }
+    !b.counting && b.fetch == 10 && b.nt_match_count == 2 && b.last_nt_addr == last
+        && b.background && b.shown == 7 && b.split_pipe == 0
+}
+
+/// Whether no nametable is in the chip's RAM while that is the processor's.
+/// https://www.nesdev.org/wiki/MMC5#Internal_extended_RAM_mode_.28.245104.29
+fn answers(b: &Mmc5) -> bool
+{
+    b.exram_mode < 2
+        || (b.nt_source(0x2000) != 2 && b.nt_source(0x2400) != 2 && b.nt_source(0x2800) != 2
+            && b.nt_source(0x2C00) != 2)
+}
+
+fn five(cart: &Cart, b: &Mmc5) -> Five
+{
+    // Only sprites of 16 lines have a set of banks apart from the background's.
+    let second = vram_byte(&cart.vram, VRAM_SPRITE_8X16) & 1 != 0;
+    Five {
+        back: pages(cart, b, second),
+        front: look::rom_pages(pages(cart, b, false)),
+        names: [b.nt_source(0x2000), b.nt_source(0x2400), b.nt_source(0x2800), b.nt_source(0x2C00)],
+        tile: b.fill_tile,
+        colors: b.fill_color * 0x55,
+        own: b.exram_mode == 1,
+        high: b.chr_hi as u32 * 0x4_0000,
+    }
+}
+
+/// Where the eight pattern pages of one set of registers begin.
+/// https://www.nesdev.org/wiki/MMC5#CHR_Bankswitching_.28.245120-.245130.29
+fn pages(cart: &Cart, b: &Mmc5, second: bool) -> [u32; 8]
+{
+    let len = cart.rom.chr.len();
+    let mut at = [0u32; 8];
+    let mut i: usize = 0;
+    while i < 8 {
+        let addr = (i * 0x400) as u16;
+        at[i] = bank_offset(len, 0x400, b.chr_bank_for(second, addr), addr) as u32;
+        i += 1;
+    }
+    at
+}
+
+impl Five {
+    /// The byte of the nametables at `addr`, which is from 0x2000 on: a tile's number or attributes.
+    #[inline(always)]
+    fn name(&self, cart: &Cart, ciram: &[u8; 2048], addr: u16) -> u8
+    {
+        let within = (addr & 0x3FF) as usize;
+        match self.names[(addr >> 10) as usize & 3] {
+            0 => ciram[within],
+            1 => ciram[0x400 + within],
+            2 => cart.vram[within],
+            _ => if within >= 0x3C0 { self.colors } else { self.tile },
+        }
+    }
+
+    /// The attributes of the tile at `v`, the same for all four quarters if they are its own.
+    #[inline(always)]
+    fn attributes(&self, cart: &Cart, ciram: &[u8; 2048], v: u16) -> u8
+    {
+        if self.own { (cart.vram[(v & 0x3FF) as usize] >> 6) * 0x55 } else { self.name(cart, ciram, at_addr(v)) }
+    }
+
+    /// Where the row at `addr` of the pattern tables is in pattern ROM for the tile at `v`.
+    #[inline(always)]
+    fn place(&self, cart: &Cart, v: u16, addr: u16) -> usize
+    {
+        if self.own {
+            let bank = (cart.vram[(v & 0x3FF) as usize] & 0x3F) as usize;
+            return (self.high as usize + bank * 0x1000) % cart.rom.chr.len() + (addr & 0xFFF) as usize;
+        }
+        self.back[(addr >> 10) as usize & 7] as usize + (addr & 0x3FF) as usize
+    }
+
+    /// The four bytes of the column at `v`.
+    /// https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+    fn column(&self, ppu: &Ppu, cart: &Cart, v: u16) -> Column
+    {
+        let name = self.name(cart, &ppu.ciram, nt_addr(v));
+        let attr = self.attributes(cart, &ppu.ciram, v);
+        let at = self.place(cart, v, line::table(ppu) | (name as u16) << 4 | (v >> 12) & 7);
+        Column { name, attr, lo: cart.rom.chr[at], hi: cart.rom.chr[at + 8] }
+    }
+}
+
+/// The line that begins and `n` more, all whole, but for the decay of the register latch and for what the
+/// board hears.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub fn drawn(ppu: &mut Ppu, cart: &Cart, five: &Five, video: &mut Video, n: u16)
+{
+    show(ppu, cart, five, video);
+    let first = strikes(ppu, cart, five);
+    let seen = later(ppu, cart, five, n, first, video);
+    jump::skip(ppu, n, right(seen.v, 2), seen.over);
+    let v = ppu.v;
+    let a = five.column(ppu, cart, right(v, 29));
+    let b = five.column(ppu, cart, right(v, 30));
+    let c = five.column(ppu, cart, right(v, 31));
+    chip::picture(ppu, seen.hit, &a, &b, &c);
+    after(ppu, cart, five, video);
+    jump::show_last(ppu, seen.front);
+}
+
+/// The first line on the screen. Before its columns are the two tiles that the shift registers hold.
+fn show(ppu: &Ppu, cart: &Cart, five: &Five, video: &mut Video)
+{
+    let mut row = Row::new(ppu);
+    let mut i: u16 = 0;
+    while i < 31 {
+        let v = right(ppu.v, i);
+        let c = five.column(ppu, cart, v);
+        row.put(i as usize + 2, c.lo, c.hi, colors(c.attr, v));
+        i += 1;
+    }
+    draw::line(ppu, &row, video);
+}
+
+/// The number of the palette that `attr` has for the tile at `v`.
+/// https://www.nesdev.org/wiki/PPU_attribute_tables
+#[inline(always)]
+fn colors(attr: u8, v: u16) -> u8
+    ensures few { result < 4 }
+{
+    (attr >> ((v >> 4) & 4 | v & 2)) & 3
+}
+
+/// Whether sprite 0 meets the background on the first line.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+fn strikes(ppu: &Ppu, cart: &Cart, five: &Five) -> bool
+{
+    let bits = chip::zero_bits(ppu);
+    if bits == 0 {
+        return false;
+    }
+    let k = chip::zero_tile(ppu);
+    chip::meets(ppu, bits, shape(ppu, cart, five, k), shape(ppu, cart, five, k + 1))
+}
+
+/// The opaque pixels of tile `k` of the first line.
+fn shape(ppu: &Ppu, cart: &Cart, five: &Five, k: u16) -> u8
+{
+    if k < 2 {
+        return chip::held_shape(ppu, k);
+    }
+    let c = five.column(ppu, cart, right(ppu.v, k - 2));
+    c.lo | c.hi
+}
+
+/// Shows the `n` lines after the one that begins. `hit` says whether sprite 0 meets the background on
+/// that one.
+fn later(ppu: &Ppu, cart: &Cart, five: &Five, n: u16, hit: bool, video: &mut Video) -> many::Seen
+{
+    let on = jump::find(ppu, ppu.scanline as usize, (ppu.scanline + n) as usize);
+    let mut band = Band::empty();
+    let mut v = ppu.v;
+    let mut hit = hit;
+    let mut over = false;
+    let mut k: u16 = 0;
+    while k < n {
+        v = jump::below(ppu, v);
+        over = over || jump::crowded(ppu, &on, (ppu.scanline + k) as usize);
+        hit = hit || meets(ppu, cart, five, k, v);
+        turn(&mut band, ppu, cart, five, v);
+        many::one(ppu, cart, &five.front, &on, k, band.row(v), video);
+        k += 1;
+    }
+    let front = many::last(ppu, cart, &five.front, &on, ppu.scanline + n - 1);
+    many::Seen { v, hit, over, front }
+}
+
+/// Whether sprite 0 meets the background on the line after line `k`, counted from the one that `ppu`
+/// starts. It fetches from `v` on.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+fn meets(ppu: &Ppu, cart: &Cart, five: &Five, k: u16, v: u16) -> bool
+{
+    let line = ppu.scanline + k;
+    if ppu.mask_out & 0x18 != 0x18 || !jump::on_line(ppu, line, 0) {
+        return false;
+    }
+    let (lo, hi) = many::pattern(ppu, cart, &five.front, line, 0);
+    let x = ppu.oam[3];
+    let bits = countable(ppu.mask_out, x, lo | hi);
+    if bits == 0 {
+        return false;
+    }
+    let place = x as u16 + (ppu.pixel.fine_x & 7) as u16;
+    let a = five.column(ppu, cart, right(v, place / 8));
+    let b = five.column(ppu, cart, right(v, place / 8 + 1));
+    meets_at(place, bits, a.lo | a.hi, b.lo | b.hi)
+}
+
+/// Makes the band the row of tiles of the line that fetches from `v` on, if it isn't already (`Band::turn`).
+fn turn(band: &mut Band, ppu: &Ppu, cart: &Cart, five: &Five, v: u16)
+{
+    let at = v & 0x0FFF;
+    if band.at == at {
+        return;
+    }
+    let mut i: u16 = 0;
+    while i < 33 {
+        let v = right(at, i);
+        let name = five.name(cart, &ppu.ciram, nt_addr(v));
+        let from = five.place(cart, v, line::table(ppu) | (name as u16) << 4);
+        let attr = five.attributes(cart, &ppu.ciram, v);
+        band::tile(&mut band.rows, i as usize, &cart.rom.chr, from, colors(attr, v));
+        i += 1;
+    }
+    band.at = at;
+}
+
+/// Dots 257 to 340 of the last line.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn after(ppu: &mut Ppu, cart: &Cart, five: &Five, video: &mut Video)
+{
+    let mut lo = [0u8; 8];
+    let mut hi = [0u8; 8];
+    let mut i: usize = 0;
+    while i < 8 {
+        if chip::on_line(ppu, i) {
+            let at = chip::sprite_address(ppu, i) & 0x1FFF;
+            lo[i] = five.front.pattern(cart, at);
+            hi[i] = five.front.pattern(cart, (at + 8) & 0x1FFF);
+        }
+        i += 1;
+    }
+    let v = chip::next_start(ppu, false);
+    let a = five.column(ppu, cart, v);
+    let b = five.column(ppu, cart, right(v, 1));
+    let name = five.name(cart, &ppu.ciram, nt_addr(right(v, 2)));
+    chip::fetches(ppu, video, false, &lo, &hi, &a, &b, name);
+}
+
+/// How many of `lines` lines can come before the chip's counter ends the frame.
+pub fn room(cart: &Cart) -> u16
+{
+    match &cart.board {
+        Board::Mmc5(b) => LAST.saturating_sub(b.scanline_counter as u16),
+        _ => 0,
+    }
+}
+
+/// The board after `lines` such lines, the last of whose reads was at `last`.
+/// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+pub fn pass(cart: &mut Cart, lines: u16, last: u16)
+{
+    match &mut cart.board {
+        Board::Mmc5(b) => pass_lines(b, &mut cart.vram, lines, last),
+        _ => {}
+    }
+}
+
+fn pass_lines(b: &mut Mmc5, vram: &mut [u8], lines: u16, last: u16)
+{
+    let from = b.scanline_counter as u16;
+    let asked = b.irq_scanline as u16;
+    if from < asked && asked <= from + lines {
+        set_vram_flag(vram, VRAM_IRQ_PENDING, 1);
+    }
+    b.scanline_counter = (from + lines) as u8;
+    b.split_line = split_after(b.split_line, lines);
+    b.split_reached = b.split_mode & 0x1F <= 2;
+    b.ext = b.exram_byte(vram, last, false);
+    b.last_nt_addr = last;
+    b.m2_idle = 0;
+}
+
+/// The split's line counter after so many lines. It goes on from 239 to 0.
+/// https://www.nesdev.org/wiki/MMC5#Method_of_Operation
+fn split_after(line: u8, lines: u16) -> u8
+{
+    let mut line = line;
+    let mut k: u16 = 0;
+    while k < lines {
+        line = if line == 239 { 0 } else { line.wrapping_add(1) };
+        k += 1;
+    }
+    line
+}
