@@ -1,5 +1,5 @@
 /*
- * clocked.h: a step machine that counts every cycle, for NROM, UNROM, CNROM and AxROM games.
+ * clocked.h: a step machine that counts every cycle, for NROM, UNROM, CNROM, AxROM and MMC5 games.
  *
  * tools/banked steps a game from handler to handler, which is enough when nothing happens in between.
  * Some games keep stirring a random number in the loop that waits for the next vertical blank, or
@@ -22,10 +22,16 @@
  * Only as much of the picture is followed as that takes: the address in the chip up to the last line of
  * sprite 0, and the background under it. After that the address counts as unknown until the program
  * sets it again, and using it before then is an error, not a guess.
+ * Of $4015 only bit 4 is known, whether a sample plays, and a program may read it only to look at that bit alone.
  * The sprite overflow flag is left out: bit 5 of a read of $2002 is always 0 here. That is a guess, and
  * wrong in a frame that shows more than eight sprites in a line, so a program that uses the bit, or runs
  * what such a read left on the bus, has to be checked on `ratnes`.
  *
+ * The MMC5 is here with its banks, its multiplier and the interrupt of its line counter, which follows from
+ * when the picture is on, so it needs no CK_PICTURE. With this board sprite 0 is never hit, in either build, and
+ * RAM on the cartridge, reads of the board's own RAM and its sound interrupt end a run with an error.
+ *
+ * https://www.nesdev.org/wiki/MMC5
  * https://www.nesdev.org/wiki/UxROM
  * https://www.nesdev.org/wiki/CNROM
  * https://www.nesdev.org/wiki/AxROM
@@ -51,14 +57,14 @@
 typedef struct {
     uint8_t prg[CK_MAX_PRG];
     uint32_t prg_len;
-    uint8_t mapper; /* 0, 2, 3 or 7 */
+    uint8_t mapper; /* 0, 2, 3, 5 or 7 */
     uint8_t conflicts; /* a write to the board meets the byte that the ROM puts on the bus */
     uint8_t open;   /* there is nothing at 4020 to 7FFF */
     uint8_t wires;  /* the nametables: KIT_HORIZONTAL or KIT_VERTICAL (tools/kit/ines.h); AxROM shows one at a time */
     uint32_t chr_len; /* 0: character RAM */
     uint8_t chr[CK_MAX_CHR];
     /* The JMP at this offset closes a waiting loop, which is run in one go:
-     * 1: LDA zp; ADC zp2; STA zp2; JMP back, 2: JMP to itself. */
+     * 1: LDA zp; ADC zp2; STA zp2; JMP back, 2: JMP to itself, 3: INC zp2; CLC; LDA zp2; ADC zp; STA zp2; JMP back. */
     uint8_t stirs[CK_MAX_PRG];
 } CkRom;
 
@@ -88,6 +94,15 @@ typedef struct {
     uint8_t strobe, shift[2];
     uint8_t rate;      /* sample channel: $4010 as written; its upper bits matter once a sample plays */
     uint8_t pad_[2];
+    /* MMC5 */
+    uint64_t asked;    /* the cycle since which its interrupt is pending, or CK_NEVER */
+    uint8_t mode, page[4]; /* $5100, $5114 to $5117 */
+    uint8_t factor[2]; /* $5205, $5206 */
+    uint8_t target, enabled; /* $5203, bit 7 of $5204 */
+    uint8_t in_frame, counter; /* bit 6 of $5204, and the lines counted */
+    uint8_t line;      /* lines of this picture whose start is done */
+    uint8_t resume;    /* the first line that can be found since the picture went on */
+    uint8_t pad5_[3];
 #ifdef CK_PICTURE
     int32_t drawn;     /* the dot of this picture up to which it was followed: 0 is the start of line 0 */
     int32_t fetched;   /* the last line in which sprites were looked up for the next one */
@@ -100,6 +115,7 @@ typedef struct {
     uint8_t fixed;     /* the patterns are ROM: `chr` holds the bank that is switched in */
     uint8_t oam_at;
     uint8_t bus;       /* the byte that last went over the chip's data pins; it doesn't fade here */
+    uint8_t blind;     /* the board's own nametables and banks aren't followed, so nothing of this is */
     uint8_t sprite[4]; /* the first sprite */
     uint8_t pal[32];
     uint8_t nt[2048];
@@ -124,6 +140,7 @@ typedef struct {
     uint8_t open_bus;        /* run code at 4020 to 7FFF on boards with nothing there: it reads what is left on the bus */
     uint64_t opened;         /* result: instructions run there, over all steps */
     uint32_t *exec;          /* [CK_MAX_PRG] times the instruction at this place was run */
+    uint8_t *exec_page;      /* [CK_MAX_PRG] and the upper three bits of its address, the last time */
     uint32_t *exec_ram;      /* [CK_RAM] the same for code in RAM */
     void (*watch)(void *user, const CkState *s, uint16_t pc, uint16_t addr, uint8_t old, uint8_t val);
     void *user;
@@ -148,6 +165,8 @@ CkError ck_frame(const CkRom *rom, CkRun *r, CkState *s, uint8_t pad1, uint8_t p
 void ck_sample(const CkRun *r, const CkState *s, uint8_t out[CK_RAM]);
 /* Shifts all times by whole pairs of cycles so that equal machines have equal bytes. */
 void ck_rebase(CkState *s);
+/* The place in PRG ROM that the processor finds at `pc`, from 8000 on. */
+uint32_t ck_place(const CkRom *rom, const CkState *s, uint16_t pc);
 const char *ck_error(CkError e);
 
 #endif

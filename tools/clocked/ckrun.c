@@ -24,16 +24,18 @@
 
 static CkRom rom;
 static uint32_t ran[CK_MAX_PRG];
+static uint8_t page[CK_MAX_PRG];
 static long frame;
 
 static void changed(void *user, const CkState *s, uint16_t pc, uint16_t addr, uint8_t old, uint8_t val) {
     (void)user;
-    if (old != val) printf("frame %ld %X:%04X %04X %02X>%02X\n", frame, s->bank, pc, addr, old, val);
+    unsigned bank = rom.mapper != 5 ? s->bank : pc < 0x8000u ? 0 : ck_place(&rom, s, pc) / 0x2000u;
+    if (old != val) printf("frame %ld %X:%04X %04X %02X>%02X\n", frame, bank, pc, addr, old, val);
 }
 
-/* The offset in PRG ROM of B:AAAA. Banks have the size that the board switches; its fixed part is written as the last bank. */
+/* The offset in PRG ROM of B:AAAA. Banks have the size that the board switches, 8 KiB for the MMC5; a fixed part is written as the last bank. */
 static long offset(const CkRom *r, unsigned bank, unsigned addr) {
-    uint32_t size = r->mapper == 2 ? 0x4000u : 0x8000u;
+    uint32_t size = r->mapper == 5 ? 0x2000u : r->mapper == 2 ? 0x4000u : 0x8000u;
     if (r->mapper == 0 || r->mapper == 3) return addr < 0x8000u ? -1 : (long)((addr - 0x8000u) % r->prg_len);
     return addr < 0x8000u || (bank + 1u) * size > r->prg_len ? -1 : (long)(bank * size + (addr & (size - 1u)));
 }
@@ -42,9 +44,10 @@ static long offset(const CkRom *r, unsigned bank, unsigned addr) {
 static int covered(const char *path) {
     FILE *f = path ? fopen(path, "w") : 0;
     if (!f) { if (path) fprintf(stderr, "cannot write %s\n", path); return !path; }
-    uint32_t unit = rom.mapper == 7 ? 0x8000u : 0x4000u;
+    uint32_t unit = rom.mapper == 5 ? 0x2000u : rom.mapper == 7 ? 0x8000u : 0x4000u;
     for (uint32_t p = 0; p < rom.prg_len; p++) {
-        if (ran[p]) fprintf(f, "%02X:%04X %u\n", p / unit, (unsigned)((unit == 0x4000u && p + unit >= rom.prg_len ? 0xC000u : 0x8000u) + p % unit), ran[p]);
+        unsigned base = rom.mapper == 5 ? page[p] * 0x2000u : unit == 0x4000u && p + unit >= rom.prg_len ? 0xC000u : 0x8000u;
+        if (ran[p]) fprintf(f, "%02X:%04X %u\n", p / unit, base + p % unit, ran[p]);
     }
     return !fclose(f);
 }
@@ -84,7 +87,7 @@ int main(int argc, char **argv) {
             || (place[places].at = offset(&rom, place[places].bank, place[places].addr)) < 0) { fprintf(stderr, "bad place\n"); return 2; }
         places++;
     }
-    if (places || cover) run.exec = ran;
+    if (places || cover) run.exec = ran, run.exec_page = page;
     FILE *pads = fopen(argv[2], "r"), *out = trace ? fopen(trace, "wb") : 0, *ref = compare ? fopen(compare, "rb") : 0;
     if (!pads || (trace && !out) || (compare && !ref)) { fprintf(stderr, "cannot open a file\n"); return 2; }
     static CkState s;
