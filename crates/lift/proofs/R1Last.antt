@@ -1,18 +1,28 @@
 -- The last cycle of a nonempty retired trace is a CPU grant.
 -- Any stalled cycle ending at a boundary started at that boundary.
+-- The access of that last cycle counts there, unless it is a dummy
+-- read that a hold moved (the last cycle of a taken branch into
+-- another page). Then it counted before, and the trace ends in a read.
 -- https://www.nesdev.org/wiki/DMA
 from Prim.Native.Nat use ℕ
-from Rattle.cpu.specs.Cycles use BusOp
-from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.lift.crate.proofs.R1Ahead use Motions, counts-late, level, moved
+from Rattle.lift.crate.proofs.R1Arbitration use halted, pins, raws
+from Rattle.lift.crate.proofs.R1Charges use bare-end, bares, ends-read, read-end
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
 from Rattle.lift.crate.proofs.R1Cycle use Local, every
 from Rattle.lift.crate.proofs.R1Propose use any
-from Rattle.lift.crate.proofs.R1Ready use blocked, initial, split
-from Rattle.lift.crate.proofs.R1Stream use single
+from Rattle.lift.crate.proofs.R1Ram use ops-append
+from Rattle.lift.crate.proofs.R1Ready use blocked, initial, rest, split
+from Rattle.lift.crate.proofs.R1Stream use paused, single
+from Rattle.lift.specs.Machine use is_ppu_ctrl, last_enables_nmi
 from Rattle.lift.specs.R1 use
-    Beat, Model, Open, Point, Window, boundary, core, final, fresh, grant, granted, log, more, ops, owner, retiring
+    Beat, Model, Open, Point, Window, beat, boundary, core, final, fresh, grant, log, more, ops, owner,
+    retiring
 from Rattle.nes.specs.MemoryMap use CycleHooks
-from Rattle.nes.types use dma-BusOwner as Owner
-from RattleGenerated.Prelude use List, [], false, true, ◌∷◌, ◌≡◌
+from Rattle.nes.types use Input, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, [], cond, false, true, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.List use append-nil, ◌++◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, sym, ◌∙◌
 
@@ -20,13 +30,6 @@ pub first : {h : CycleHooks} {a b : Point} {xs : List Beat} →
     Open h a xs b → boundary b.n.cpu ≡ true → (b ≡ a) × (xs ≡ [])
 first fresh _ = (refl, refl)
 first (more _ _ low) high = absurd (grind only (low, high))
-
-empty : (o : Owner) → (o ≡ Owner.Cpu → ⊥) → (v : BusOp) → granted o v ≡ []
-empty Owner.Cpu halt v = absurd (halt refl)
-empty Owner.HaltRepeat _ _ = refl
-empty (Owner.OamRead _) _ _ = refl
-empty (Owner.OamWrite _) _ _ = refl
-empty (Owner.DmcRead _) _ _ = refl
 
 pub held : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
     Local h w.origin → boundary w.origin.n.cpu ≡ true → retiring w ≡ true → halted w.here.n →
@@ -38,17 +41,85 @@ held w calls edge done hold =
     let step = every calls edge w.past w.here w.input w.flight w.valid in
     let old : boundary b.cpu ≡ true = (step.holds hold).0 ∙ done in
     let same = first w.flight old in
-    let none : grant b ≡ [] = empty (owner b) hold (pins b) in
+    let none : grant b ≡ [] = paused b old hold in
     let target : ops (log w) ≡ [] = rw (same.1, none) refl in
-    let line = f.clock hold in
+    let line = f.clock.0 hold in
     let fixed = blocked b z line.0 line.1 f.official (initial b old) hold line.2 in
-    (same.0, target, fixed.0 ∙ ap (λ a. core a.n.cpu) same.0)
+    (same.0, target, fixed.0 ∙ rest b.cpu old ∙ ap (λ a. core a.n.cpu) same.0)
 
-pub granted-last : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+pub own-last : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
     Local h w.origin → boundary w.origin.n.cpu ≡ true → retiring w ≡ true →
-    any (ops (log w)) ≡ true → grant w.here.n ≡ [ pins w.here.n ]
-granted-last w calls edge done any-op = elim (split (owner w.here.n)) [
-    inl ok ↦ single w.here.n ok
+    any (ops (log w)) ≡ true → owner w.here.n ≡ Owner.Cpu
+own-last w calls edge done any-op = elim (split (owner w.here.n)) [
+    inl ok ↦ ok
   | inr wait ↦
         let bad : false ≡ true = rw (held w calls edge done wait).1 at any-op in
         absurd (grind only bad) ]
+
+-- ---- An access of the CPU's own ----
+
+front : (xs ys : List BusOp) → any xs ≡ true → any (xs ++ ys) ≡ true
+front [] ys bad = absurd (grind only bad)
+front (_ ∷ _) ys _ = refl
+
+back : (xs ys : List BusOp) → any ys ≡ true → any (xs ++ ys) ≡ true
+back [] ys some = some
+back (_ ∷ _) ys _ = refl
+
+bare-any : (xs : List BusOp) → any (bares xs) ≡ any xs
+bare-any [] = refl
+bare-any (_ ∷ _) = refl
+
+-- When the CPU has had the bus in a cycle, at least one access counts: that one, or the dummy
+-- read that a hold moved before.
+pub counted-some : {h : CycleHooks} {a b : Point} {xs : List Beat} (i : Input) → Motions h a →
+    boundary a.n.cpu ≡ true → Open h a xs b → owner b.n ≡ Owner.Cpu →
+    any (ops (xs ++ [ beat b i ])) ≡ true
+counted-some {b = b} {xs = xs} i motions edge path go =
+    let n = b.n in
+    let whole : ops (xs ++ [ beat b i ]) ≡ ops xs ++ grant n =
+        ops-append xs [ beat b i ] ∙ ap (λ ys. ops xs ++ ys) (append-nil (grant n)) in
+    elim (cases-bit (moved n)) [
+      inr off ↦ ap any whole ∙ back (ops xs) (grant n) (ap any (single n (go, off)))
+    | inl on ↦
+        let before : any (ops xs) ≡ true = elim (level motions edge path) [
+            inl even ↦ absurd (grind only (even.0, on))
+          | inr ahead ↦ sym (bare-any (ops xs)) ∙ ap any (sym ahead.1)
+                ∙ back (bares (raws xs)) [ Read 0 ] refl ] in
+        ap any whole ∙ front (ops xs) (grant n) before ]
+
+-- ---- The last access ----
+
+no-enable : (xs : List BusOp) → ends-read xs ≡ true → last_enables_nmi xs ≡ false
+no-enable [] _ = refl
+no-enable (Read _ ∷ []) _ = refl
+no-enable (Write _ _ ∷ []) bad = absurd (grind only bad)
+no-enable (Read _ ∷ (y ∷ xs)) h = no-enable (y ∷ xs) h
+no-enable (Write a _ ∷ (y ∷ xs)) h =
+    let f : Bool → Bool = λ b. cond b false (last_enables_nmi (y ∷ xs)) in
+    elim (cases-bit (is_ppu_ctrl a)) [
+      inl on ↦ ap f on
+    | inr off ↦ ap f off ∙ no-enable (y ∷ xs) h ]
+
+pub granted-last : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+    Local h w.origin → boundary w.origin.n.cpu ≡ true → retiring w ≡ true →
+    any (ops (log w)) ≡ true →
+    (grant w.here.n ≡ [ pins w.here.n ]) ⊎ (last_enables_nmi (ops (log w)) ≡ false)
+granted-last {h} w calls edge done any-op =
+    let n = w.here.n in
+    let own = own-last w calls edge done any-op in
+    elim (cases-bit (moved n)) [
+      inr off ↦ inl (single n (own, off))
+    | inl on ↦
+        let motions : Motions h w.origin = λ xs b i prev ok.
+            (every calls edge xs b i prev ok).motion in
+        let past = ops w.past in
+        let whole : ops (log w) ≡ past =
+            ops-append w.past [ beat w.here w.input ]
+            ∙ ap (λ ys. past ++ ys) (append-nil (grant n) ∙ counts-late n own on)
+            ∙ append-nil past in
+        let ends : ends-read past ≡ true = elim (level motions edge w.flight) [
+            inl even ↦ absurd (grind only (even.0, on))
+          | inr ahead ↦ sym (bare-end past) ∙ ap ends-read (sym ahead.1)
+                ∙ read-end (bares (raws w.past)) ] in
+        inr (ap last_enables_nmi whole ∙ no-enable past ends) ]

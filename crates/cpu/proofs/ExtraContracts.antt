@@ -17,11 +17,15 @@ from Rattle.cpu.crate.needs use
 from Rattle.cpu.specs.CycleStep use
     Core, CpuIntKind, CpuPhase, IKBrk, IKIrq, IKNmi, IKReset,
     PhExec, PhFetch, PhInterrupt, PhJammed,
-    bus_write, core_pins, cpu_pins_exact_elim, mk_core
-from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, sample_lines_spec
-from Rattle.cpu.specs.LiveFacts use abs_cpu
-from Rattle.cpu.specs.ClockFn use cpu_clock_extra, cpu_clock_held, next_rdy_dropped
-from Rattle.cpu.types use Brk, Exec, Fetch, IntKind, Interrupt, Irq, Jammed, Nmi, Phase, Reset
+    bus_write, core_pins, cpu_pins_exact_elim, hold_core, mk_core
+from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, hold_lat, sample_lines_spec
+from Rattle.cpu.specs.Live use LiveCpu
+from Rattle.cpu.specs.LiveFacts use abs_cpu, abs_live_cpu, lat_of_cpu
+from Rattle.cpu.specs.ClockFn use cpu_clock_extra, cpu_clock_held, lines_state_of, next_rdy_dropped
+from Rattle.cpu.crate.proofs.HoldContracts use
+    exec_held, held_exec_cpu, held_exec_live, held_live, held_other_cpu, held_other_live,
+    irq_held, vector_held
+from Rattle.cpu.types use Brk, Cpu, Exec, Fetch, IntKind, Interrupt, Irq, Jammed, Nmi, Phase, Reset
 
 pub impl-Cpu-clock-returns-then-reset_edge-clause-held {𝓁} :
     impl-Cpu-clock-returns-then-reset_edge-clause-held-goal {𝓁}
@@ -38,9 +42,32 @@ pub impl-Cpu-clock-returns-then-not-write-clause-held {𝓁} :
     impl-Cpu-clock-returns-then-not-write-clause-held-goal {𝓁}
 unfolding cpu_clock_held
 impl-Cpu-clock-returns-then-not-write-clause-held known = λ h.
+    let old = known.args.self.old in
+    let lines = known.args.lines in
     let hsl = known.sample_lines-then-not-write.ensures.value in
-    let hreset : known.args.lines.reset ≡ known.args.self.old.reset_prev = h.0 ∙ sym h.1 in
-    grind_qf only (hsl, hreset, h.0, h.1)
+    let hlive : abs_live_cpu known.args.self.new ≡ held_live old lines =
+      elim known.if-executing.branch [
+        | inl way ↦
+            let hph : old.phase ≡ Exec =
+              grind_qf only (known.match-phase.branch, way.if-executing.is) in
+            let hnew : known.args.self.new ≡ held_exec_cpu old lines =
+              way.hold_exec.ensures.value
+              ∙ ap exec_held (way.hold_irq.ensures.value ∙ ap (irq_held old.irq_line) hsl) in
+            ap (λ (c : Cpu). abs_live_cpu c) hnew ∙ held_exec_live old lines hph
+        | inr way ↦
+            let hph : old.phase ≡ Exec → ⊥ =
+              λ h. grind_qf only (known.match-phase.branch, way.if-executing.is, h) in
+            let hnew : known.args.self.new ≡ held_other_cpu old lines =
+              way.hold_vector.ensures.value ∙ ap vector_held hsl in
+            ap (λ (c : Cpu). abs_live_cpu c) hnew ∙ held_other_live old lines hph
+      ] in
+    let hlat : lat_of_cpu known.args.self.new
+        ≡ hold_lat (abs_cpu old) (lat_of_cpu old) (lines_state_of lines) =
+      ap (λ (r : LiveCpu). r.lat) hlive
+      ∙ (λ i. record (hold_lat (abs_cpu old) (lat_of_cpu old) (lines_state_of lines)) {
+           reset_prev = (h.0 ∙ sym h.1) i;
+         }) in
+    (ap (λ (r : LiveCpu). r.core) hlive, hlat)
 
 pub impl-Cpu-clock-returns-clause-held {𝓁} :
     impl-Cpu-clock-returns-clause-held-goal {𝓁}
@@ -91,11 +118,33 @@ impl-Cpu-clock-returns-then-not-write-clause-extra known =
             | inr prior ↦ grind_qf only prior.if-not-reset_prev.is
           ]
       ] in
+    let old = known.args.self.old in
+    let lines = known.args.lines in
     let hsl = known.sample_lines-then-not-write.ensures.value in
-    let hnr : known.args.lines.rdy ≡ false = grind_qf only known.if-not-rdy.is in
+    let hnr : lines.rdy ≡ false = grind_qf only known.if-not-rdy.is in
     let hp = cpu_pins_exact_elim _ _ _ _ known.pins.ensures.value.1 in
-    let hnw : bus_write (core_pins (abs_cpu known.args.self.old)) ≡ false = grind_qf only (known.if-not-write.is, hp.2) in
-    grind_qf (hre, hsl, hnr, hnw) steps 12800000
+    let hnw : bus_write (core_pins (abs_cpu old)) ≡ false = grind_qf only (known.if-not-write.is, hp.2) in
+    elim known.if-executing.branch [
+      | inl way ↦
+          let hph : old.phase ≡ Exec =
+            grind_qf only (known.match-phase.branch, way.if-executing.is) in
+          let hnew : known.args.self.new ≡ held_exec_cpu old lines =
+            way.hold_exec.ensures.value
+            ∙ ap exec_held (way.hold_irq.ensures.value ∙ ap (irq_held old.irq_line) hsl) in
+          let hdrop = ap (λ (c : Cpu). c.rdy_dropped) hnew in
+          (ap (λ (c : Cpu). c.ane_const) hnew,
+           ap (λ (c : Cpu). c.lxa_const) hnew,
+           grind_qf only (hre, hnr, hnw, hph, hdrop) steps 12800000)
+      | inr way ↦
+          let hph : old.phase ≡ Exec → ⊥ =
+            λ h. grind_qf only (known.match-phase.branch, way.if-executing.is, h) in
+          let hnew : known.args.self.new ≡ held_other_cpu old lines =
+            way.hold_vector.ensures.value ∙ ap vector_held hsl in
+          let hdrop = ap (λ (c : Cpu). c.rdy_dropped) hnew in
+          (ap (λ (c : Cpu). c.ane_const) hnew,
+           ap (λ (c : Cpu). c.lxa_const) hnew,
+           grind_qf only (hre, hnr, hnw, hph, hdrop) steps 12800000)
+    ]
 
 pub impl-Cpu-clock-returns-clause-extra {𝓁} :
     impl-Cpu-clock-returns-clause-extra-goal {𝓁}

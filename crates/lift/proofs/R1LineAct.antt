@@ -1,8 +1,12 @@
 -- The owner determines whether to emit a CPU grant. OAM and
--- DMC bus accesses may still lower the PPU flag.
+-- DMC bus accesses may still lower the PPU flag. A dummy read that
+-- a hold moves is counted in its first held cycle (`counted`), and
+-- when the CPU gets the bus back it may lower the flag once more.
 -- https://www.nesdev.org/wiki/DMA
 -- https://www.nesdev.org/wiki/PPU_registers
 from Prim.Native.Nat use ℕ
+from Rattle.cart.types use Ntsc
+from Rattle.cpu.specs.CycleStep use Core, hold_moved, hold_moves
 from Rattle.cpu.types use Cpu, Pins
 from Rattle.lift.crate.proofs.R1Action use choose
 from Rattle.lift.crate.proofs.R1Arbitration use pins
@@ -13,9 +17,10 @@ from Rattle.lift.crate.proofs.R1History use Path, done, grant as move, rest
 from Rattle.lift.crate.proofs.R1InitialFlag use write-bus as flag-write
 from Rattle.lift.crate.proofs.R1LineBus use dma, load, write
 from Rattle.lift.crate.proofs.R1LineReg use Warm
-from Rattle.lift.crate.proofs.R1Ready use op
+from Rattle.lift.crate.proofs.R1Moves use moved-read, moves-read
+from Rattle.lift.crate.proofs.R1Ready use dry, op
 from Rattle.lift.crate.proofs.R1Slice use access, actor, first
-from Rattle.lift.specs.R1 use grant, granted, owner
+from Rattle.lift.specs.R1 use core, counted, grant, granted, owner
 from Rattle.nes.specs.Clock use is_pal
 from Rattle.nes.specs.MemoryMap use ppu_moment
 from Rattle.nes.specs.NesCycle use perform_bus_access_spec
@@ -23,25 +28,31 @@ from Rattle.nes.types use Input, Nes, Output, dma-BusOwner as Owner
 from Rattle.ppu.specs.Facts use reg_write_with_bus_nmi_fields
 from Rattle.ppu.specs.Registers use reg_write_with_bus
 from Rattle.ppu.specs.Theorems use PpuNmiSemantics
-from RattleGenerated.Prelude use false, leb, ltb, true, ◌&&◌, ◌≡◌
+from RattleGenerated.Prelude use cond, false, leb, ltb, true, ◌&&◌, ◌≡◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
-pub access-path : PpuNmiSemantics → (a : Cpu) (n : Nes) (f : Pins) (i : Input) (k : Owner) →
-    Warm a n.ppu →
+pub access-path : PpuNmiSemantics → (a : Cpu) (n : Nes) (f : Pins) (i : Input) (k : Owner)
+    (c : Core) → n.region ≡ Ntsc → (hold_moved c ≡ true → f.write ≡ false) →
+    (hold_moves c ≡ true → f.write ≡ false) → Warm a n.ppu →
     let z = (perform_bus_access_spec n k f.addr f.«data» f.write i).0 in
-    Path (observe a n.ppu) (granted k (op f)) (observe a z.ppu) 0
-access-path law a n f i Owner.Cpu warm = elim (cases-bit f.write) [
-    inl store ↦ rw store (move (write law a n f.addr f.«data» i warm) done)
-  | inr read ↦ rw read (move (load law a n f.addr i) done) ]
-access-path law a n f i Owner.HaltRepeat _ =
-    elim (cases-bit (is_pal n.region && leb 8192 f.addr && ltb f.addr 16416)) [
-      inl sup ↦ rw sup (rest (refl, (λ on. on), (λ on. on)) done)
-    | inr pass ↦ rw pass (rest (load law a n f.addr i).0 done)
+    Path (observe a n.ppu) (granted (counted k c) (op f)) (observe a z.ppu) 0
+access-path law a n f i Owner.Cpu c _ late _ warm = elim (cases-bit (hold_moved c)) [
+    inl on ↦ rw (on, late on) (rest (load law a n f.addr i).0 done)
+  | inr off ↦ elim (cases-bit f.write) [
+      inl store ↦ rw (off, store) (move (write law a n f.addr f.«data» i warm) done)
+    | inr read ↦ rw (off, read) (move (load law a n f.addr i) done) ] ]
+access-path law a n f i Owner.HaltRepeat c region _ early _ =
+    let pass : (is_pal n.region && leb 8192 f.addr && ltb f.addr 16416) ≡ false = rw region refl in
+    elim (cases-bit (hold_moves c)) [
+      inl on ↦ rw (on, early on, pass) (move (load law a n f.addr i) done)
+    | inr off ↦ rw (off, pass) (rest (load law a n f.addr i).0 done)
     ]
-access-path law a n f i (Owner.OamRead addr) _ = rest (dma law a n addr f.addr i false) done
-access-path law a n f i (Owner.DmcRead addr) _ = rest (dma law a n addr f.addr i true) done
-access-path law a n f i (Owner.OamWrite byte) _ =
+access-path law a n f i (Owner.OamRead addr) _ _ _ _ _ =
+    rest (dma law a n addr f.addr i false) done
+access-path law a n f i (Owner.DmcRead addr) _ _ _ _ _ =
+    rest (dma law a n addr f.addr i true) done
+access-path law a n f i (Owner.OamWrite byte) _ _ _ _ _ =
     let p = n.ppu in
     let at = ppu_moment n.region n.clock in
     let q = (reg_write_with_bus p 4 byte n.bus at n.cart).0 in
@@ -51,12 +62,15 @@ access-path law a n f i (Owner.OamWrite byte) _ =
         (λ high. grind only (high, same, fields.0, fields.1))) done
 
 pub issued : PpuNmiSemantics → (w : Cpu) (a : Nes) (f : Pins) (i : Input) (o : Output) →
-    op f ≡ pins a → Warm w (first a f o).0.ppu →
+    op f ≡ pins a → a.region ≡ Ntsc → Warm w (first a f o).0.ppu →
     Path (observe w (first a f o).0.ppu) (grant a) (observe w (access a f i o).0.ppu) 0
-issued law w a f i o same warm =
+issued law w a f i o same region warm =
     let b = (first a f o).0 in
     let z = (access a f i o).0 in
-    let eq : granted (actor a f) (op f) ≡ grant a =
-        ap (λ k. granted k (op f)) (choose a f same) ∙ ap (granted (owner a)) same in
+    let c = core a.cpu in
+    let eq : granted (counted (actor a f) c) (op f) ≡ grant a =
+        ap (λ k. granted (counted k c) (op f)) (choose a f same)
+        ∙ ap (granted (counted (owner a) c)) same in
     subst (λ xs. Path (observe w b.ppu) xs (observe w z.ppu) 0) eq
-        (access-path law w b f i (actor a f) warm)
+        (access-path law w b f i (actor a f) c region (λ on. dry a f same (moved-read c on))
+            (λ on. dry a f same (moves-read c on)) warm)

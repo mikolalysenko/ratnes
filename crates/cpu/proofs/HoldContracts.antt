@@ -1,0 +1,205 @@
+-- What a held cycle of `Cpu::clock` (`src/lib.rt`) comes to.
+--
+-- The contracts of `sample_lines`, `hold_irq`, `hold_exec` and `hold_vector` give the CPU field
+-- by field (`held_exec_cpu`, `held_other_cpu`). The clauses of `Cpu::clock` say it with
+-- `hold_core` and `hold_lat` (`held_live`). Here both are shown to be the same. The goals of
+-- `hold_exec` and `hold_irq` (`src/hold.rt`) are answered at the end.
+
+from RattleGenerated.Prelude use ThisTarget
+mod HoldContracts ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.crate.needs use hold-hold_exec-returns-goal, hold-hold_irq-returns-goal
+from Rattle.cpu.crate.proofs.OpsProofs use
+    bit_and_255_lt, bit_and_255_mod_256, eff_bits_eq, test_bit_4
+from Rattle.cpu.specs.Ops use FLAG_I, flag_bit, with_flag
+from Rattle.cpu.types use Cpu, Exec, Fetch, Interrupt, Jammed, Lines, Phase
+from Rattle.cpu.specs.CycleStep use
+    bus_write, core_pins, held_addr_hi, held_crossed, held_irq, held_p, held_pc, held_step,
+    held_vector, hold_addr_hi, hold_core, hold_crossed, hold_irq_line, hold_p, hold_pc, hold_step
+from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, hold_lat
+from Rattle.cpu.specs.Live use LiveCpu
+from Rattle.cpu.specs.LiveFacts use abs_cpu, abs_live_cpu, lat_of_cpu
+from Rattle.cpu.specs.Unofficial use clears_rdy_dropped
+
+-- `sample_lines`, once the RESET line is kept.
+abbrev pub sampled_cpu : Cpu → Lines → Cpu
+sampled_cpu c lines = record c {
+      nmi_prev = lines.nmi;
+      nmi_pending = cond (lines.nmi && not c.nmi_prev) true c.nmi_pending;
+      irq_line = lines.irq;
+      reset_prev = lines.reset;
+    }
+
+-- `hold_irq`, with `was` the request seen at the end of the cycle before.
+abbrev pub irq_held : Bool → Cpu → Cpu
+irq_held was c =
+    let m = c.seq.mode in
+    let s = c.seq.step in
+    record c {
+      p = held_p m c.seq.op s c.crossed c.p;
+      irq_line = held_irq m c.seq.op s c.crossed c.p was c.irq_line;
+    }
+
+-- `hold_exec`.
+abbrev pub exec_held : Cpu → Cpu
+exec_held c =
+    let m = c.seq.mode in
+    let s = c.seq.step in
+    record c {
+      pc = held_pc m s c.data c.addr_hi c.pc;
+      seq = record c.seq { step = held_step m s c.crossed };
+      addr_hi = held_addr_hi m c.seq.op s c.a c.x c.y c.addr_hi c.crossed;
+      crossed = held_crossed m s c.crossed;
+      rdy_dropped = cond (clears_rdy_dropped m s) true c.rdy_dropped;
+    }
+
+-- `hold_vector`.
+abbrev pub vector_held : Cpu → Cpu
+vector_held c = record c {
+      seq = record c.seq {
+        step = elim c.phase [ Interrupt ↦ held_vector c.seq.step | _ ↦ c.seq.step ];
+      };
+    }
+
+-- In an instruction: `sample_lines`, then `hold_irq`, then `hold_exec`.
+abbrev pub held_exec_cpu : Cpu → Lines → Cpu
+held_exec_cpu c lines = exec_held (irq_held c.irq_line (sampled_cpu c lines))
+
+-- In the other phases: `sample_lines`, then `hold_vector`.
+abbrev pub held_other_cpu : Cpu → Lines → Cpu
+held_other_cpu c lines = vector_held (sampled_cpu c lines)
+
+-- `hold_core` and `hold_lat`. `Cpu::clock` keeps the RESET line of each cycle besides.
+abbrev pub held_live : Cpu → Lines → LiveCpu
+held_live c lines =
+    let ls : LinesState = record {
+      rdy = lines.rdy; reset = lines.reset; irq = lines.irq; nmi = lines.nmi;
+    } in
+    record {
+      core = hold_core (abs_cpu c);
+      lat = record (hold_lat (abs_cpu c) (lat_of_cpu c) ls) { reset_prev = lines.reset };
+    }
+
+pub held_exec_live : (c : Cpu) (lines : Lines) → c.phase ≡ Exec
+    → abs_live_cpu (held_exec_cpu c lines) ≡ held_live c lines
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed hold_irq_line
+held_exec_live c lines h =
+    subst
+        (λ (ph : Phase).
+            abs_live_cpu (held_exec_cpu (record c { phase = ph }) lines)
+            ≡ held_live (record c { phase = ph }) lines)
+        (sym h) refl
+
+held_other_live_at : (ph : Phase) (c : Cpu) (lines : Lines) → (ph ≡ Exec → ⊥)
+    → abs_live_cpu (held_other_cpu (record c { phase = ph }) lines)
+      ≡ held_live (record c { phase = ph }) lines
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed hold_irq_line
+held_other_live_at Fetch _ _ _ = refl
+held_other_live_at Exec _ _ h = absurd (h refl)
+held_other_live_at Interrupt _ _ _ = refl
+held_other_live_at Jammed _ _ _ = refl
+
+pub held_other_live : (c : Cpu) (lines : Lines) → (c.phase ≡ Exec → ⊥)
+    → abs_live_cpu (held_other_cpu c lines) ≡ held_live c lines
+held_other_live c lines h = held_other_live_at c.phase c lines h
+
+-- ---- The goals of `src/hold.rt` ----
+
+pub hold-hold_exec-returns {𝓁} : hold-hold_exec-returns-goal {𝓁}
+hold-hold_exec-returns known =
+    let pc0 : ℕ = known.args.cpu.old.pc in
+    let hi0 : ℕ = known.args.cpu.old.addr_hi in
+    let hpc = eff_bits_eq (bit_and pc0 255) hi0 (bit_and_255_lt pc0) known.ranges.cpu-addr_hi in
+    elim known.match-mode.branch [
+      | inl way ↦ elim way.if-step-eq3.branch [
+          | inl go ↦
+              grind_qf only (way.in_13.is, go.if-step-eq3.is, go.hold_indexed.ensures.value)
+                steps 12800000
+          | inr off ↦
+              grind_qf only (way.in_13.is, off.if-step-eq3.is, off.end-cpu) steps 12800000
+        ]
+      | inr (inl way) ↦ elim way.if-step-eq3-in_15.branch [
+          | inl go ↦
+              grind_qf only (way.in_15.is, go.if-step-eq3-in_15.is,
+                             go.hold_indexed-then-step-eq3.ensures.value) steps 12800000
+          | inr off ↦
+              grind_qf only (way.in_15.is, off.if-step-eq3-in_15.is, off.end-cpu)
+                steps 12800000
+        ]
+      | inr (inr (inl way)) ↦ elim way.if-step-eq3-in_14.branch [
+          | inl go ↦
+              grind_qf only (way.in_14.is, go.if-step-eq3-in_14.is,
+                             go.hold_store.ensures.value) steps 12800000
+          | inr off ↦
+              grind_qf only (way.in_14.is, off.if-step-eq3-in_14.is, off.end-cpu)
+                steps 12800000
+        ]
+      | inr (inr (inr (inl way))) ↦ elim way.if-step-eq4.branch [
+          | inl go ↦
+              grind_qf only (way.in_22.is, go.if-step-eq4.is,
+                             go.hold_indexed-then-step-eq4.ensures.value) steps 12800000
+          | inr off ↦
+              grind_qf only (way.in_22.is, off.if-step-eq4.is, off.end-cpu) steps 12800000
+        ]
+      | inr (inr (inr (inr (inl way)))) ↦ elim way.if-step-eq4-in_24.branch [
+          | inl go ↦
+              grind_qf only (way.in_24.is, go.if-step-eq4-in_24.is,
+                             go.hold_indexed-then-step-eq4-2.ensures.value) steps 12800000
+          | inr off ↦
+              grind_qf only (way.in_24.is, off.if-step-eq4-in_24.is, off.end-cpu)
+                steps 12800000
+        ]
+      | inr (inr (inr (inr (inr (inl way))))) ↦ elim way.if-step-eq4-in_23.branch [
+          | inl go ↦
+              grind_qf only (way.in_23.is, go.if-step-eq4-in_23.is,
+                             go.hold_store-then-step-eq4.ensures.value) steps 12800000
+          | inr off ↦
+              grind_qf only (way.in_23.is, off.if-step-eq4-in_23.is, off.end-cpu)
+                steps 12800000
+        ]
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦
+          grind_qf only (way.in_25.is, way.after-if-step-eq3.branch, way.end-cpu,
+                         hpc, bit_and_255_mod_256 pc0) steps 12800000
+      | inr (inr (inr (inr (inr (inr (inr way)))))) ↦
+          grind_qf only (way.in_default.is, way.end-cpu) steps 12800000
+    ]
+
+-- `irq_held` with `polls` for the question whether the instruction polls.
+abbrev irq_with : Bool → Bool → Cpu → Cpu
+irq_with polls was c = record c {
+      p = cond (polls && eqb c.seq.op 53) (with_flag c.p FLAG_I false) c.p;
+      irq_line = cond polls
+          (cond (eqb c.seq.op 57) was
+          (cond (eqb c.seq.op 53)
+              (c.irq_line || (was && not (flag_bit c.p FLAG_I))) (c.irq_line || was)))
+          c.irq_line;
+    }
+
+pub hold-hold_irq-returns {𝓁} : hold-hold_irq-returns-goal {𝓁}
+hold-hold_irq-returns known =
+    let old = known.args.cpu.old in
+    let goal = λ (b : Bool). known.args.cpu.new ≡ irq_with b known.args.was old in
+    subst goal known.polls.ensures.value
+      (elim known.if-polls.branch [
+        | inl way ↦
+            subst goal (sym way.if-polls.is)
+              (elim way.if-op-eq57.branch [
+                | inl sei ↦
+                    grind_qf only (known.end-cpu, way.cpu-p-is, way.cpu-irq_line-is,
+                                   sei.if-op-eq57.is, sei.cpu-p-is, sei.cpu-irq_line-is)
+                      steps 12800000
+                | inr go ↦
+                    grind_qf only (known.end-cpu, way.cpu-p-is, way.cpu-irq_line-is,
+                                   go.if-op-eq57.is, go.cpu-p-is, go.cpu-irq_line-is,
+                                   go.if-op-eq53.branch, test_bit_4 old.p)
+                      steps 12800000
+              ])
+        | inr way ↦
+            subst goal (sym way.if-polls.is)
+              (grind_qf only (known.end-cpu, way.cpu-p-is, way.cpu-irq_line-is) steps 12800000)
+      ])

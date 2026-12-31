@@ -14,7 +14,7 @@
 
 from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
 from RattleIntegers.Integer use modulo, pos, ◌+ℤ◌
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use none, some
@@ -22,7 +22,7 @@ from std.Path use sym, ◌∙◌, ◌≡◌
 from Rattle.cpu.specs.Ops use
     FLAG_B, FLAG_C, FLAG_D, FLAG_I, FLAG_U, FLAG_V,
     adc_p, adc_value, and_value, asl_p, asl_value, bit_p, branch_cond,
-    cmp_p, dec_value, eor_value, flag_c, inc_value, lsr_p, lsr_value,
+    cmp_p, dec_value, eor_value, flag_bit, flag_c, inc_value, lsr_p, lsr_value,
     norm_p, ora_value, rol_p, rol_value, ror_p, ror_value, sbc_p, sbc_value,
     set_nz_p, signed8, with_flag
 from Rattle.cpu.specs.Instructions use
@@ -191,13 +191,14 @@ abs_pins c =
     (cond (eqb c.step 3) (cond (eqb c.mode 11) (Write (eff_of c) (store_val_tag c)) (Read (eff_of c)))
     (Write (eff_of c) c.bus_data))
 
+-- Step 0 is here, and in `izy_pins`, a load whose dummy read was held (`held_step`).
 abbrev abi_pins : Core → BusOp
 abi_pins c =
     let is_w = eqb c.mode 14 || eqb c.mode 17 in
     cond (eqb c.step 1 || eqb c.step 2) (Read c.pc)
     (cond (eqb c.step 3) (Read (eff_of c))
     (cond (eqb c.step 4) (cond is_w (Write (eff_of c) c.bus_data) (Read (eff_of c)))
-    (Write (eff_of c) c.bus_data)))
+    (cond (eqb c.step 0) (Read (eff_of c)) (Write (eff_of c) c.bus_data))))
 
 abbrev izx_pins : Core → BusOp
 izx_pins c =
@@ -214,7 +215,7 @@ izy_pins c =
     (cond (eqb c.step 3) (Read ((c.ptr + 1) % 256))
     (cond (eqb c.step 4) (Read (eff_of c))
     (cond (eqb c.step 5) (cond (eqb c.mode 23) (Write (eff_of c) c.bus_data) (Read (eff_of c)))
-    (Write (eff_of c) c.bus_data)))))
+    (cond (eqb c.step 0) (Read (eff_of c)) (Write (eff_of c) c.bus_data))))))
 
 abbrev special_pins : Core → BusOp
 special_pins c =
@@ -343,7 +344,8 @@ exec_clock_abi c d =
         (cond (eqb c.step 3)
             (cond c.crossed (record c { addr_hi = (c.addr_hi + 1) % 256; step = 4 })
                 (finish (exec_read_tag c d)))
-        (finish (exec_read_tag c d)))))
+        (cond (eqb c.step 0) (record c { step = 4 })
+        (finish (exec_read_tag c d))))))
     (cond (eqb m 14 || eqb m 17)
         (cond (eqb c.step 1) (record c { addr_lo = d; pc = wrap16_add c.pc 1; step = 2 })
         (cond (eqb c.step 2)
@@ -401,7 +403,8 @@ exec_clock_izy c d =
         (cond (eqb c.step 4)
             (cond c.crossed (record c { addr_hi = (c.addr_hi + 1) % 256; step = 5 })
                 (finish (exec_read_tag c d)))
-        (finish (exec_read_tag c d))))))
+        (cond (eqb c.step 0) (record c { step = 5 })
+        (finish (exec_read_tag c d)))))))
     (cond (eqb m 23)
         (cond (eqb c.step 1) (record c { ptr = d; pc = wrap16_add c.pc 1; step = 2 })
         (cond (eqb c.step 2) (record c { addr_lo = d; step = 3 })
@@ -496,6 +499,8 @@ exec_clock c d =
     (cond (eqb m 22 || eqb m 23 || eqb m 24) (exec_clock_izy c d)
     (exec_clock_special c d))))))))
 
+-- The last arm is step 6, and step 7 if that read was held. Then an NMI that has come goes
+-- first (`int_clock_live` in `specs/Live.antt`).
 abbrev pub int_clock : Core → ℕ → Core
 int_clock c d =
     cond (eqb c.step 0) (record c { step = 1 })
@@ -711,6 +716,187 @@ abbrev pub core_matches :
 core_matches a x y s p pc phase opcode mode op step ptr addr_lo addr_hi bus_d crossed int_kind vec_nmi c =
     mk_core a x y s p pc phase opcode mode op step ptr addr_lo addr_hi bus_d crossed int_kind vec_nmi ≡ c
 
+-- ---------------------------------------------------------------------------
+-- A held cycle: RDY is low, and the cycle reads
+-- ---------------------------------------------------------------------------
+--
+-- The CPU then asks for its byte again in the next cycle. What such a cycle does besides is
+-- little (`crates/cpu/src/hold.rt`). It is measured on two simulated 2A03s, for each opcode
+-- held in each of its cycles (`tools/hwtests/holds.py`, docs/semantics-cpu.md):
+-- - The dummy read of an indexed instruction whose address leaves the page goes on at the
+--   corrected page. A load has its byte still to read then: step 0.
+-- - A taken branch into the next page has its `pc` already.
+-- - A cycle in which the instruction polls for interrupts does so each time, and what it saw
+--   once it keeps. CLI and SEI change the mask after the first of these polls.
+-- - The last cycle of an interrupt sequence polls for an NMI once it has been held: step 7.
+--
+-- `held_*` are the rules in plain numbers, as the contracts of `hold.rt` use them.
+-- `hold_*` are the same for a `Core`.
+
+-- The page of an indexed store whose address leaves its page. The unstable stores put the
+-- byte that they store into the address, masked.
+-- https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+abbrev pub held_page : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+held_page op a x y page =
+    cond (eqb op 37 || eqb op 40) (bit_and (bit_and a x) page)
+    (cond (eqb op 38) (bit_and y page)
+    (cond (eqb op 39) (bit_and x page) page))
+
+-- Whether this is a dummy read at an address that still has the wrong page.
+abbrev pub held_fixes : ℕ → ℕ → Bool → Bool
+held_fixes m s crossed =
+    crossed
+    && (((eqb m 13 || eqb m 14 || eqb m 15 || eqb m 16 || eqb m 17 || eqb m 18) && eqb s 3)
+        || ((eqb m 22 || eqb m 23 || eqb m 24) && eqb s 4))
+
+abbrev pub held_step : ℕ → ℕ → Bool → ℕ
+held_step m s crossed =
+    cond (held_fixes m s crossed && (eqb m 13 || eqb m 16 || eqb m 22)) 0 s
+
+abbrev pub held_crossed : ℕ → ℕ → Bool → Bool
+held_crossed m s crossed = cond (held_fixes m s crossed) false crossed
+
+abbrev pub held_addr_hi : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → ℕ
+held_addr_hi m op s a x y hi crossed =
+    let page = (hi + 1) % 256 in
+    cond (held_fixes m s crossed)
+        (cond (eqb m 14 || eqb m 17 || eqb m 23) (held_page op a x y page) page)
+        hi
+
+abbrev pub held_pc : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+held_pc m s offset hi pc =
+    cond (eqb m 25 && eqb s 3 && ltb offset 128) (u16_of (lo8 pc) hi) pc
+
+-- Whether the instruction polls for interrupts in this cycle, for the cycles that read.
+-- https://www.nesdev.org/wiki/CPU_interrupts
+abbrev pub held_polls : ℕ → ℕ → Bool → Bool
+held_polls m s crossed =
+    cond (eqb m 0 || eqb m 1) true
+    (cond (eqb m 2 || eqb m 26) (eqb s 2)
+    (cond (eqb m 5 || eqb m 8 || eqb m 10 || eqb m 32) (eqb s 3)
+    (cond (eqb m 13 || eqb m 16) (eqb s 4 || (eqb s 3 && not crossed))
+    (cond (eqb m 19 || eqb m 28 || eqb m 29 || eqb m 30) (eqb s 5)
+    (cond (eqb m 22) (eqb s 5 || (eqb s 4 && not crossed))
+    (cond (eqb m 27) (eqb s 4)
+    (cond (eqb m 25) (eqb s 1 || eqb s 3) false)))))))
+
+abbrev pub held_p : ℕ → ℕ → ℕ → Bool → ℕ → ℕ
+held_p m op s crossed p =
+    cond (held_polls m s crossed && eqb op 53) (with_flag p FLAG_I false) p
+
+-- The IRQ detector after the cycle: `was` is what it held before, and `irq` the line.
+abbrev pub held_irq : ℕ → ℕ → ℕ → Bool → ℕ → Bool → Bool → Bool
+held_irq m op s crossed p was irq =
+    cond (held_polls m s crossed)
+        (cond (eqb op 57) was
+        (cond (eqb op 53) (irq || (was && not (flag_bit p FLAG_I))) (irq || was)))
+        irq
+
+abbrev pub held_vector : ℕ → ℕ
+held_vector s = cond (eqb s 6) 7 s
+
+unfoldable pub hold_p : Core → ℕ
+hold_p c = elim c.phase [
+  | PhExec ↦ held_p c.mode c.op c.step c.crossed c.p
+  | _ ↦ c.p
+  ]
+
+unfoldable pub hold_pc : Core → ℕ
+hold_pc c = elim c.phase [
+  | PhExec ↦ held_pc c.mode c.step c.bus_data c.addr_hi c.pc
+  | _ ↦ c.pc
+  ]
+
+unfoldable pub hold_step : Core → ℕ
+hold_step c = elim c.phase [
+  | PhExec ↦ held_step c.mode c.step c.crossed
+  | PhInterrupt ↦ held_vector c.step
+  | _ ↦ c.step
+  ]
+
+unfoldable pub hold_addr_hi : Core → ℕ
+hold_addr_hi c = elim c.phase [
+  | PhExec ↦ held_addr_hi c.mode c.op c.step c.a c.x c.y c.addr_hi c.crossed
+  | _ ↦ c.addr_hi
+  ]
+
+unfoldable pub hold_crossed : Core → Bool
+hold_crossed c = elim c.phase [
+  | PhExec ↦ held_crossed c.mode c.step c.crossed
+  | _ ↦ c.crossed
+  ]
+
+-- What a held cycle makes of the registers.
+abbrev pub hold_core : Core → Core
+hold_core c = record c {
+  p = hold_p c;
+  pc = hold_pc c;
+  step = hold_step c;
+  addr_hi = hold_addr_hi c;
+  crossed = hold_crossed c;
+}
+
+-- Whether an instruction polls for interrupts in this cycle. A request then counts even if
+-- it is gone when the cycle is granted.
+unfoldable pub hold_polls : Core → Bool
+hold_polls c = elim c.phase [
+  | PhExec ↦ held_polls c.mode c.step c.crossed
+  | _ ↦ false
+  ]
+
+-- What a held cycle makes of the IRQ detector, which held `was` before it.
+unfoldable pub hold_irq_line : Core → Bool → Bool → Bool
+hold_irq_line c was irq = elim c.phase [
+  | PhExec ↦ held_irq c.mode c.op c.step c.crossed c.p was irq
+  | _ ↦ irq
+  ]
+
+-- A dummy read that is held shows two addresses: the old one in the first of its held
+-- cycles, and the corrected one in all that follow, the granted one included. The last cycle
+-- of a taken branch into the next page is such a read too. No instruction uses its byte.
+-- - `hold_moves c`: the address of `c` is still the old one, and it moves if `c` is held.
+-- - `hold_moved c`: it has moved.
+-- `crates/lift` counts such a read in the cycle in which its old address is on the pins.
+
+-- The loads that read their byte after a held dummy read (`held_step`).
+abbrev pub indexed_load : ℕ → Bool
+indexed_load m = eqb m 13 || eqb m 16 || eqb m 22
+
+-- The dummy read of any other indexed instruction, if its address has left the page: the low
+-- byte of the sum is then less than the index.
+abbrev pub wraps : ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+wraps m s lo x y =
+    (eqb s 3 && (((eqb m 14 || eqb m 15) && ltb lo x) || ((eqb m 17 || eqb m 18) && ltb lo y)))
+    || (eqb s 4 && ((eqb m 23 || eqb m 24) && ltb lo y))
+
+-- The last cycle of a taken branch that goes forward into another page.
+abbrev pub goes_on : ℕ → ℕ → ℕ → Bool
+goes_on m s offset = eqb s 3 && (eqb m 25 && ltb offset 128)
+
+abbrev pub held_moves : ℕ → ℕ → Bool → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+held_moves m s crossed lo x y offset hi pc =
+    (held_fixes m s crossed && (indexed_load m || wraps m s lo x y))
+    || (goes_on m s offset && not (eqb (hi8 pc) (hi % 256)))
+
+abbrev pub held_moved : ℕ → ℕ → Bool → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+held_moved m s crossed lo x y offset hi pc =
+    ((eqb s 0 && indexed_load m) || (wraps m s lo x y && not crossed))
+    || (goes_on m s offset && eqb (hi8 pc) (hi % 256))
+
+unfoldable pub hold_moves : Core → Bool
+hold_moves c = elim c.phase [
+  | PhExec ↦
+      held_moves c.mode c.step c.crossed c.addr_lo c.x c.y c.bus_data c.addr_hi c.pc
+  | _ ↦ false
+  ]
+
+unfoldable pub hold_moved : Core → Bool
+hold_moved c = elim c.phase [
+  | PhExec ↦
+      held_moved c.mode c.step c.crossed c.addr_lo c.x c.y c.bus_data c.addr_hi c.pc
+  | _ ↦ false
+  ]
+
 -- Opaque wrappers for `Cpu::pins` and `Cpu::clock` so downstream crates (e.g.
 -- `crates/nes`) do not have `core_pins` / `core_clock_official` unfolded into
 -- their proof contexts. Proofs inside `crates/cpu` use `unfolding`; callers in
@@ -812,10 +998,10 @@ pub cpu_clock_refines_elim :
 unfolding cpu_clock_refines
 cpu_clock_refines_elim _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h ok = h ok
 
--- Opaque contract for RDY stalling read cycles only (`crates/cpu/src/lib.rt`).
--- While RDY is low and RESET is low on a read cycle, nothing in `Core` changes
--- (so `Cpu::pins` repeats the exact same read access), `run_nmi`/`run_irq` are
--- preserved, and interrupt lines continue to be sampled.
+-- Opaque contract for a held read (`crates/cpu/src/lib.rt`): RDY is low in a cycle that
+-- reads, and RESET is low. `hold_core` says what becomes of the registers, and
+-- `hold_irq_line` what becomes of the IRQ detector. The NMI edge is sampled as in every
+-- cycle, and the decisions of an earlier poll (`run_nmi`, `run_irq`) stay.
 unfoldable pub cpu_clock_rdy_refines :
     Core → Core → Bool → Bool → Bool → Bool
     → Bool → Bool → Bool → Bool → Bool → Bool
@@ -826,11 +1012,11 @@ cpu_clock_rdy_refines c0 c1 rdy reset irq nmi
     (rdy ≡ false × reset ≡ false
         × official_pins_ok c0.mode c0.op ≡ true
         × bus_write (core_pins c0) ≡ false) →
-    (c1 ≡ c0)
+    (c1 ≡ hold_core c0)
     × (n_reset_prev ≡ false)
     × (n_nmi_pending ≡ cond (nmi && not o_nmi_prev) true o_nmi_pending)
     × (n_nmi_prev ≡ nmi)
-    × (n_irq_line ≡ irq)
+    × (n_irq_line ≡ hold_irq_line c0 o_irq_line irq)
     × (n_run_nmi ≡ o_run_nmi)
     × (n_run_irq ≡ o_run_irq)
 
@@ -841,11 +1027,11 @@ pub cpu_clock_rdy_refines_elim :
     → (rdy ≡ false × reset ≡ false
         × official_pins_ok c0.mode c0.op ≡ true
         × bus_write (core_pins c0) ≡ false)
-    → (c1 ≡ c0)
+    → (c1 ≡ hold_core c0)
       × (n1 ≡ false)
       × (n3 ≡ cond (nmi && not o2) true o3)
       × (n2 ≡ nmi)
-      × (n4 ≡ irq)
+      × (n4 ≡ hold_irq_line c0 o4 irq)
       × (n5 ≡ o5)
       × (n6 ≡ o6)
 unfolding cpu_clock_rdy_refines

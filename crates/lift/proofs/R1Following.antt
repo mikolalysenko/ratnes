@@ -1,38 +1,65 @@
 -- Follow a course in the presence of arbitrary stalls. The
--- read oracle is indexed by bus grants, not CPU clocks. An open
--- movie can therefore end anywhere, including during DMA.
+-- read oracle is indexed by the accesses that count, not by CPU
+-- clocks. An open movie can therefore end anywhere, including
+-- during DMA.
+-- A hold can move a dummy read (`hold_moves`). Such a read counts
+-- in its first held cycle, with the byte of that cycle. When the
+-- CPU gets the bus it reads once more, at the corrected address,
+-- and ends where a grant without the hold would have left it
+-- (`same-end`). Between the two cycles it stands behind the
+-- access already.
+-- docs/semantics-cpu.md, "What a held read does"
 -- https://www.nesdev.org/wiki/DMA
 from Prim.Native.Nat use ℕ, suc
+from Rattle.cpu.specs.BoundaryFacts use live_core_eq
 from Rattle.cpu.specs.Bus use step_core_oracle
-from Rattle.cpu.specs.CycleStep use Core, core_clock_official
+from Rattle.cpu.specs.CycleStep use
+    Core, PhExec, PhFetch, PhInterrupt, PhJammed, bus_write, core_clock_official, core_pins,
+    core_regs, hold_core, hold_moved, hold_moves
 from Rattle.cpu.specs.Cycles use BusOp
+from Rattle.cpu.specs.Held use hold_twice
 from Rattle.cpu.specs.Instructions use Mem, Regs
+from Rattle.lift.crate.proofs.R1Ahead use
+    Turn, counts-early, counts-late, counts-none, counts-own, early, early-who, late, late-who, moved,
+    own, own-who, turn, waits, waits-who, who
 from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
+from Rattle.lift.crate.proofs.R1Charges use ends-read
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
 from Rattle.lift.crate.proofs.R1Course use
-    Course, Progress, Result, cons, fixed, held, one, take
+    Course, Progress, Result, cons, fixed, last, more, nonempty, one, take
+from Rattle.lift.crate.proofs.R1Cpu use law
 from Rattle.lift.crate.proofs.R1Drives use oracle
 from Rattle.lift.crate.proofs.R1Forward use end, forward
 from Rattle.lift.crate.proofs.R1Hook use after
 from Rattle.lift.crate.proofs.R1Indexed use Shift, take as consume
 from Rattle.lift.crate.proofs.R1Live use
-    Sequence, Step, cycle, off, on, state, stop, stopped
-from Rattle.lift.crate.proofs.R1Ready use split
-from Rattle.lift.crate.proofs.R1Responses use absent, byte, bytes, rd
-from Rattle.lift.crate.proofs.R1Shadow use Mirror, active, stalled
-from Rattle.lift.crate.proofs.R1Stream use none, single
-from Rattle.lift.specs.R1 use Beat, Point, beat, core, ops, owner
+    Sequence, Step, cycle, edge, on as given, state, stop, stopped
+from Rattle.lift.crate.proofs.R1Moves use
+    Decoded, Same, aside, moved-read, moves-once, moves-read, rests, same-end, same-oracle, same-step
+from Rattle.lift.crate.proofs.R1Ready use bit
+from Rattle.lift.crate.proofs.R1Rebase use copy
+from Rattle.lift.crate.proofs.R1Responses use absent, byte, bytes, cons as counted, rd
+from Rattle.lift.crate.proofs.R1Shadow use Fixed, Mirror, active, same as itself
+from Rattle.lift.specs.R1 use Beat, Point, beat, core, grant, ops, owner
 from Rattle.nes.specs.NesCycle use CpuHooks
 from Rattle.nes.types use Input, dma-BusOwner as Owner
-from RattleGenerated.Prelude use List, [], false, ◌∷◌, ◌≡◌
+from RattleGenerated.Prelude use Bool, List, [], false, not, true, ◌∷◌, ◌≡◌, ◌||◌
+from std.Bool use false≢true
+from std.List use append-nil, append_assoc, ◌++◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
+clash : {b : Bool} → b ≡ true → b ≡ false → ⊥
+clash high low = false≢true (sym low ∙ high)
+
 pub wait : (ch : CpuHooks) (b : Point) (i : Input) → Step ch b i → halted b.n →
-    core (after ch b i).cpu ≡ core b.n.cpu
-wait ch b i s hold =
-    let x = beat b i in let cy = cycle ch x in
-    ap (λ z. z.core) (sym s.clock)
-        ∙ stalled (state b.n.cpu) cy.«data» cy.lines (off ch x s.call hold)
+    core (after ch b i).cpu ≡ hold_core (core b.n.cpu)
+wait ch b i s hold = s.motion.still hold
+
+-- A held cycle neither ends an operation nor begins one.
+steady : (ch : CpuHooks) (b : Point) (i : Input) → Step ch b i → halted b.n →
+    stop (core (after ch b i).cpu) ≡ stop (core b.n.cpu)
+steady ch b i s hold = ap stop (wait ch b i s hold) ∙ edge (core b.n.cpu)
 
 pub granted : {read : Mem} {r : Regs} {j : ℕ} {ys : List BusOp}
     (ch : CpuHooks) (b : Point) (i : Input) →
@@ -41,55 +68,214 @@ pub granted : {read : Mem} {r : Regs} {j : ℕ} {ys : List BusOp}
 granted {read} {r} {j} ch b i plan s cpu datum =
     let x = beat b i in let cy = cycle ch x in
     let c = core b.n.cpu in
-    let t = active (state b.n.cpu) cy.«data» cy.lines (fixed plan) (on ch x s.call cpu) in
+    let t = active (state b.n.cpu) cy.«data» cy.lines (fixed plan) (given ch x s.call cpu) in
     let eq = ap (step_core_oracle c) (sym datum) ∙ oracle c cy.«data» (s.call.driven cpu) in
     let result = subst (λ k. Mirror k (core (after ch b i).cpu)) (sym (ap (λ p. p.1) eq))
         (subst (λ z. Mirror (core_clock_official c cy.«data») z.core) s.clock t) in
     take (pins b.n) (core (after ch b i).cpu) plan (ap (λ p. p.0) eq) result
 
-pub finish : (ch : CpuHooks) (a : Point) (i : Input) (read : Mem) (r : Regs)
-    (j : ℕ) (ys : List BusOp) → Step ch a i → Course read r j (core a.n.cpu) ys →
-    let x = beat a i in Shift (bytes ch [ x ]) j read →
-    Result (core a.n.cpu) (core (after ch a i).cpu) r (ops [ x ]) ys
-finish ch a i read r j ys s plan align =
-    let x = beat a i in
-    let b = core (after ch a i).cpu in
-    elim (split (owner a.n)) [
-      inl cpu ↦
-        let d = consume (byte ch x) [] j read (rw cpu at align) in
-        let progress = granted ch a i plan s cpu d.0 in
-        rw (single a.n cpu) (one (core a.n.cpu) b (pins a.n) progress)
-    | inr hold ↦ rw (none (owner a.n) (pins a.n) hold)
-        (held b plan (wait ch a i s hold)) ]
+-- ---- A read that a hold moves ----
+
+within : (c : Core) → hold_moves c ≡ true → stop c ≡ false
+within c moving = elim c.phase as (λ ph. c.phase ≡ ph → stop c ≡ false) [
+    PhFetch ↦ λ ph. absurd (clash moving (aside c (λ bad. grind only (ph, bad))).0)
+  | PhExec ↦ λ ph. rw ph refl
+  | PhInterrupt ↦ λ ph. absurd (clash moving (aside c (λ bad. grind only (ph, bad))).0)
+  | PhJammed ↦ λ ph. rw ph refl ] refl
+
+no-vector : (c : Core) → hold_moved c ≡ true → Fixed c
+no-vector c up ph = absurd (clash up (aside c (λ bad. grind only (ph, bad))).1)
+
+-- The access that such a read makes in the course, and what the CPU would be behind it.
+issued : {read : Mem} {r : Regs} {j : ℕ} {ys : List BusOp} (c : Core) →
+    Course read r j c ys → hold_moves c ≡ true →
+    Progress read r j ys (core_pins c) (core_clock_official c (read j))
+issued {read} {r} {j} c plan moving =
+    let u = core_clock_official c (read j) in
+    let eq = oracle c (read j)
+        (λ x v store. absurd (false≢true (sym (moves-read c moving) ∙ ap bus_write store))) in
+    take (core_pins c) u plan (ap (λ p. p.0) eq)
+        (subst (λ k. Mirror k u) (sym (ap (λ p. p.1) eq)) (itself u))
+
+-- The CPU's own cycle comes later and leaves the live core `v`, which is as good as `u`.
+settle : {read : Mem} {r : Regs} {j : ℕ} {ys : List BusOp} (op : BusOp) (u v z : Core) →
+    live_core_eq v u → Mirror v z → Progress read r j ys op u → Progress read r j ys op z
+settle {read} {r} {j} op u v z eq close seen =
+    let ends : stop z ≡ stop u = close.0 ∙ law.end v u eq in
+    (λ done.
+        let whole = seen.0 (sym ends ∙ done) in
+        (whole.0, close.1 ∙ law.regs v u eq ∙ whole.1),
+     λ mid.
+        let part = seen.1 (sym ends ∙ mid) in
+        let same : z ≡ v = close.2 (sym close.0 ∙ mid) in
+        (part.0, part.1, subst (λ c. Course read r (suc j) c part.0) (sym same)
+            (copy {R = live_core_eq} law v eq part.2)))
+
+-- Where nothing moves, a held cycle leaves the course as it is.
+stay : {read : Mem} {r : Regs} {j : ℕ} {ys : List BusOp} (c : Core) → Same (hold_core c) c →
+    Course read r j c ys → Course read r j (hold_core c) ys
+stay {read} {j = j} c same (last safe step done regs) =
+    last safe (same-oracle (hold_core c) c same (read j) ∙ step) done regs
+stay {read} {j = j} c same (more safe step mid path) =
+    more safe (same-oracle (hold_core c) c same (read j) ∙ step) mid path
+
+-- ---- Where the CPU stands ----
+
+-- Before an access; or held behind a dummy read of `b` that has moved. The number is that of the
+-- bytes used, and the list has the access under way, if it has counted.
+pub data Place (read : Mem) (r : Regs) (c : Core) : ℕ → List BusOp → List BusOp → Type 0 where
+    near : {j : ℕ} {ys : List BusOp} →
+        Course read r j c ys → hold_moved c ≡ false → Place read r c j [] ys
+    ahead : {j : ℕ} {ys : List BusOp} (b : Core) →
+        c ≡ hold_core b → hold_moves b ≡ true → Decoded b →
+        Progress read r j ys (core_pins b) (core_clock_official b (read j)) →
+        Place read r c (suc j) [ core_pins b ] ys
+
+-- What one cycle from `a` to `b` does there. `os` is what counts so far of the access under way
+-- and of this cycle, `ds` are the bytes behind it.
+data Stride (read : Mem) (r : Regs) (a b : Core) (ys os : List BusOp) (ds : List ℕ) : Type 0 where
+    made : (j : ℕ) (op : BusOp) → os ≡ [ op ] → Progress read r j ys op b → hold_moved b ≡ false →
+        Shift ds (suc j) read → Stride read r a b ys os ds
+    stays : (k : ℕ) → Place read r b k os ys → stop b ≡ stop a → Shift ds k read →
+        Stride read r a b ys os ds
+
+from-near : {read : Mem} {r : Regs} {j : ℕ} {ys : List BusOp}
+    (ch : CpuHooks) (a : Point) (i : Input) (ds : List ℕ) → Step ch a i →
+    Course read r j (core a.n.cpu) ys → moved a.n ≡ false →
+    Shift (counted (who a.n) (byte ch (beat a i)) ds) j read → Turn a.n (after ch a i) →
+    Stride read r (core a.n.cpu) (core (after ch a i).cpu) ys (grant a.n) ds
+from-near {read} {r} {j} {ys} ch a i ds s plan low align (own go off next) =
+    let d = byte ch (beat a i) in
+    let split = consume d ds j read
+        (subst (λ o. Shift (counted o d ds) j read) (own-who a.n go off) align) in
+    made j (pins a.n) (counts-own a.n go off) (granted ch a i plan s go split.0) next split.1
+from-near ch a i ds s plan low align (late go up next load) = absurd (clash up low)
+from-near {read} {r} {j} {ys} ch a i ds s plan low align (early rep moving off next load) =
+    let c = core a.n.cpu in
+    let z = core (after ch a i).cpu in
+    let d = byte ch (beat a i) in
+    let hold : halted a.n = λ go. absurd (grind only (go, rep)) in
+    let split = consume d ds j read
+        (subst (λ o. Shift (counted o d ds) j read) (early-who a.n rep moving) align) in
+    let there : Place read r z (suc j) [ core_pins c ] ys =
+        ahead c (wait ch a i s hold) moving s.fit.legal (issued c plan moving) in
+    stays (suc j)
+        (subst (λ os. Place read r z (suc j) os ys) (sym (counts-early a.n rep moving)) there)
+        (steady ch a i s hold) split.1
+from-near {read} {r} {j} {ys} ch a i ds s plan low align (waits hold off next) =
+    let c = core a.n.cpu in
+    let z = core (after ch a i).cpu in
+    let d = byte ch (beat a i) in
+    let tail = subst (λ vs. Shift vs j read) (absent (who a.n) d ds (waits-who a.n hold off)) align in
+    let kept : Course read r j z ys =
+        subst (λ b. Course read r j b ys) (sym (wait ch a i s hold))
+            (stay c (same-step c s.fit off low) plan) in
+    let there : Place read r z j [] ys = near kept (next ∙ low) in
+    stays j (subst (λ os. Place read r z j os ys) (sym (counts-none a.n hold off)) there)
+        (steady ch a i s hold) tail
+
+from-ahead : {read : Mem} {r : Regs} {j : ℕ} {ys : List BusOp}
+    (ch : CpuHooks) (a : Point) (i : Input) (ds : List ℕ) → Step ch a i →
+    (b : Core) → core a.n.cpu ≡ hold_core b → hold_moves b ≡ true → Decoded b →
+    Progress read r j ys (core_pins b) (core_clock_official b (read j)) →
+    Shift (counted (who a.n) (byte ch (beat a i)) ds) (suc j) read → Turn a.n (after ch a i) →
+    Stride read r (core a.n.cpu) (core (after ch a i).cpu) ys (core_pins b ∷ grant a.n) ds
+from-ahead ch a i ds s b here moving legal seen align (own go off next) =
+    let up : moved a.n ≡ true =
+        ap hold_moved here ∙ moves-once b ∙ ap (λ t. t || hold_moved b) moving in
+    absurd (clash up off)
+from-ahead {read} {r} {j} {ys} ch a i ds s b here moving legal seen align (late go up next load) =
+    let x = beat a i in let cy = cycle ch x in
+    let c = core a.n.cpu in
+    let z = core (after ch a i).cpu in
+    let d = byte ch x in
+    let tail = subst (λ vs. Shift vs (suc j) read) (absent (who a.n) d ds (late-who a.n go up)) align in
+    let run = active (state a.n.cpu) cy.«data» cy.lines (no-vector c up) (given ch x s.call go) in
+    let close : Mirror (core_clock_official (hold_core b) d) z =
+        subst (λ q. Mirror (core_clock_official q d) z) here
+            (subst (λ t. Mirror (core_clock_official c d) t.core) s.clock run) in
+    made j (core_pins b) (ap (λ g. core_pins b ∷ g) (counts-late a.n go up))
+        (settle (core_pins b) (core_clock_official b (read j)) (core_clock_official (hold_core b) d) z
+            (same-end b legal moving d (read j)) close seen)
+        next tail
+from-ahead ch a i ds s b here moving legal seen align (early rep again off next load) =
+    absurd (clash again (ap hold_moves here ∙ rests b))
+from-ahead {read} {r} {j} {ys} ch a i ds s b here moving legal seen align (waits hold off next) =
+    let z = core (after ch a i).cpu in
+    let d = byte ch (beat a i) in
+    let tail = subst (λ vs. Shift vs (suc j) read) (absent (who a.n) d ds (waits-who a.n hold off)) align in
+    let there : Place read r z (suc j) [ core_pins b ] ys =
+        ahead b (wait ch a i s hold ∙ ap hold_core here ∙ hold_twice b) moving legal seen in
+    let nothing : [ core_pins b ] ≡ core_pins b ∷ grant a.n =
+        ap (λ g. core_pins b ∷ g) (sym (counts-none a.n hold off)) in
+    stays (suc j) (subst (λ os. Place read r z (suc j) os ys) nothing there) (steady ch a i s hold) tail
+
+stride : {read : Mem} {r : Regs} {k : ℕ} {front ys : List BusOp}
+    (ch : CpuHooks) (a : Point) (i : Input) (ds : List ℕ) → Step ch a i →
+    Place read r (core a.n.cpu) k front ys →
+    Shift (counted (who a.n) (byte ch (beat a i)) ds) k read →
+    Stride read r (core a.n.cpu) (core (after ch a i).cpu) ys (front ++ grant a.n) ds
+stride ch a i ds s (near plan low) align =
+    from-near ch a i ds s plan low align (turn a.n (after ch a i) s.motion)
+stride ch a i ds s (ahead b here moving legal seen) align =
+    from-ahead ch a i ds s b here moving legal seen align (turn a.n (after ch a i) s.motion)
+
+-- With no cycle more, the accesses so far are the front of the course.
+stand : {read : Mem} {r : Regs} {k : ℕ} {os ys : List BusOp} {c : Core} →
+    Place read r c k os ys → Result c c r os ys
+stand (near {ys = ys} plan low) =
+    (λ over. inl (over, refl), λ _. (ys, λ bare. absurd (nonempty plan bare), refl))
+stand {read} {c = c} (ahead {j = j} b here moving legal seen) =
+    let load : ends-read [ core_pins b ] ≡ true =
+        ap not (sym (bit (core_pins b)) ∙ moves-read b moving) in
+    let busy : stop c ≡ false = ap stop here ∙ edge b ∙ within b moving in
+    (λ over. absurd (clash over busy),
+     λ _. elim (cases-bit (stop (core_clock_official b (read j)))) [
+        inl done ↦ ([], λ _. load, (seen.0 done).0)
+      | inr mid ↦ let rest = seen.1 mid in (rest.0, λ _. load, sym rest.1) ])
+
+-- A result depends on its first core only through `stop`.
+back : (r : Regs) (os ys : List BusOp) (a b z : Core) → stop b ≡ stop a →
+    Result b z r os ys → Result a z r os ys
+back r os ys a b z same rest =
+    (λ done. elim (rest.0 done) [
+        inl idle ↦ inl (sym same ∙ idle.0, idle.1) | inr over ↦ inr over ], rest.1)
 
 pub walk : {ch : CpuHooks} {a z : Point} {xs : List Beat}
-    (read : Mem) (r : Regs) (j : ℕ) (ys : List BusOp) →
-    Sequence ch a xs z → Course read r j (core a.n.cpu) ys →
-    Shift (bytes ch xs) j read → Result (core a.n.cpu) (core z.n.cpu) r (ops xs) ys
-walk {ch} {a} read r j ys (end {i = i} s) plan align = finish ch a i read r j ys s plan align
-walk {ch} {a} {z} read r j ys (forward {i = i} {xs = xs} s busy rest) plan align =
-    let x = beat a i in
-    let b = (after ch a i).cpu in
-    let mid = stopped b b.phase ∙ busy in
-    elim (split (owner a.n)) [
-      inl cpu ↦
-        let d = consume (byte ch x) (bytes ch xs) j read (rw cpu at align) in
-        let progress = granted ch a i plan s cpu d.0 in
-        let tail = progress.1 mid in
-        let more = walk {ch = ch} read r (suc j) tail.0 rest tail.2 d.1 in
-        rw (single a.n cpu)
-            (cons (core a.n.cpu) (core b) (core z.n.cpu) (pins a.n) (ops xs) progress mid more)
-    | inr hold ↦
-        let eq = wait ch a i s hold in
-        let kept = subst (λ c. Course read r j c ys) (sym eq) plan in
-        let shift : Shift (bytes ch xs) j read = rw (absent (owner a.n) (byte ch x) (bytes ch xs) hold) at align in
-        let more = walk {ch = ch} read r j ys rest kept shift in
-        rw (none (owner a.n) (pins a.n) hold)
-            (subst (λ c. Result c (core z.n.cpu) r (ops xs) ys) eq more) ]
+    (read : Mem) (r : Regs) (k : ℕ) (front ys : List BusOp) →
+    Sequence ch a xs z → Place read r (core a.n.cpu) k front ys →
+    Shift (bytes ch xs) k read → Result (core a.n.cpu) (core z.n.cpu) r (front ++ ops xs) ys
+walk {ch} {a} read r k front ys (end {i = i} s) place align =
+    let c = core a.n.cpu in
+    let b = core (after ch a i).cpu in
+    let os = front ++ grant a.n in
+    let whole : os ≡ front ++ (grant a.n ++ []) =
+        ap (λ g. front ++ g) (sym (append-nil (grant a.n))) in
+    let out : Result c b r os ys = elim (stride ch a i [] s place align) [
+        made j op eq seen low _ ↦ subst (λ w. Result c b r w ys) (sym eq) (one c b op seen)
+      | stays m next same _ ↦ back r os ys c b b same (stand next) ] in
+    subst (λ w. Result c b r w ys) whole out
+walk {ch} {a} {z} read r k front ys (forward {i = i} {xs = xs} s busy rest) place align =
+    let c = core a.n.cpu in
+    let n = (after ch a i).cpu in
+    let b = core n in
+    let t = core z.n.cpu in
+    let os = front ++ grant a.n in
+    let whole : os ++ ops xs ≡ front ++ (grant a.n ++ ops xs) =
+        append_assoc front (grant a.n) (ops xs) in
+    let mid : stop b ≡ false = stopped n n.phase ∙ busy in
+    let out : Result c t r (os ++ ops xs) ys = elim (stride ch a i (bytes ch xs) s place align) [
+        made j op eq seen low tail ↦
+          let part = seen.1 mid in
+          let later = walk {ch = ch} read r (suc j) [] part.0 rest (near part.2 low) tail in
+          subst (λ w. Result c t r (w ++ ops xs) ys) (sym eq) (cons c b t op (ops xs) seen mid later)
+      | stays m next same tail ↦
+          back r (os ++ ops xs) ys c b t same (walk {ch = ch} read r m os ys rest next tail) ] in
+    subst (λ w. Result c t r w ys) whole out
 
 pub follow : {ch : CpuHooks} {a z : Point} {xs : List Beat}
     (r : Regs) (ys : List BusOp) →
-    Sequence ch a xs z → Course (rd ch xs) r 0 (core a.n.cpu) ys →
+    Sequence ch a xs z → moved a.n ≡ false → Course (rd ch xs) r 0 (core a.n.cpu) ys →
     Result (core a.n.cpu) (core z.n.cpu) r (ops xs) ys
-follow {ch} {xs = xs} r ys path plan =
-    walk {ch = ch} (rd ch xs) r 0 ys path plan (λ k. ap (rd ch xs) omega)
+follow {ch} {xs = xs} r ys path low plan =
+    walk {ch = ch} (rd ch xs) r 0 [] ys path (near plan low) (λ k. ap (rd ch xs) omega)
