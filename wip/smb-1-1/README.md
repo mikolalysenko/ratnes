@@ -34,8 +34,8 @@ If you find a mistake, or want to take one of the open parts, please say so in
 | 4 | column 32 of 1-2 | the same, Mario’s position until column 66 of 1-1, and for most touches of the pole the flag on the castle | 1,965 | **accepted** |
 | 5 | column 32 of 1-2 | the same, with Mario’s position until column 76 of 1-1 | 2,020 | **accepted** |
 | 6 | column 32 of 1-2 | the same and Mario’s position in 1-2 | 2,051 | **accepted** |
-| 7 | column 42 of 1-2 | the same, four sections further | about 2,105 | each new section is **accepted on its own**; some of the books for a lost life in them and the check of the whole are missing |
-| 8 | the middle of 1-2 | the same, further on | up to about 270 more | calculated; the sections to column 50 are being written |
+| 7 | column 42 of 1-2 | the same, four sections further | 2,115 | calculated; every section and every book for a lost life in it is **accepted on its own**, the check of the whole is missing |
+| 8 | the middle of 1-2 | the same, further on | up to about 270 more | calculated; the section to column 46 is accepted on its own, the next one is being written |
 | 9 | the middle of 1-2 | the same, Mario’s position in the rest of 1-1, and the slide down the flagpole | about 180 more | calculated; see below |
 
 Only the first six numbers are proved. The others are calculated from the books that exist or are
@@ -152,8 +152,8 @@ can’t happen.
 
 1. **A price on Mario’s position behind column 76.** The drawing allows 4 pixels a frame, Mario runs
    2.5 at most. This is where most of the missing frames before the flagpole are.
-2. **World 1-2.** Two sections are in the proof and four more are accepted on their own, for every size
-   of Mario. Everything behind column 42 is open. The [page](../smb-1-2/) says what is known.
+2. **World 1-2.** Two sections are in the proof and five more are accepted on their own, for every size
+   of Mario. Everything behind column 46 is open. The [page](../smb-1-2/) says what is known.
 3. **A critical look at the [facts](facts/).** Statements are marked: *READ* (from the program), *RUN*
    (seen in play), *PLANTED* (tried from an altered state), *CALCULATED*, *ARGUED*, *CHECKER*
    (accepted by `liftcheck`).
