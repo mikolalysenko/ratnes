@@ -4,7 +4,14 @@ https://www.nesdev.org/wiki/PPU_OAM https://www.nesdev.org/wiki/PPU_sprite_evalu
 """
 import random
 
-from cases_ppu import OAM, PRE, Dots, crowded, loose, random_programs
+from cases_ppu import DMA_ODD, OAM, PRE, Dots, crowded, loose, random_programs
+
+
+def copy(s):
+    """A sprite DMA from $0200."""
+    s.do("lda #2\nsta $4014\n")
+    s.t += 513 + (s.t + DMA_ODD) % 2
+    return s
 
 
 # The first byte of each row of OAM. What was read is written back, which moves OAMADDR on.
@@ -160,9 +167,11 @@ def oam_cuts():
     sprites (Mick & Mack as the Global Gladiators). https://www.nesdev.org/wiki/Errata#Video
     Leaves the first byte of each row of OAM."""
     for dot in range(254, 326, 3):
-        s = Dots((239, dot), True).sprites([0xF8 if i % 8 else 0xC0 | i // 8 for i in range(256)]).on()
-        s.put_on(0, 0x2001, 239 + 262, dot).do("lda #>sprites\nsta $4014\n")
-        s.t += 513
+        # Every byte says which row it is in: Y is 192 to 223, so no sprite is on the last line. $0200 is filled in 5,121 cycles.
+        s = Dots((239, dot)).do("ldx #0\n")
+        s.text += "f0: txa\nlsr a\nlsr a\nlsr a\nora #$C0\nsta $0200,x\ninx\nbne f0\n"
+        s.t += 20 * 256 - 1
+        copy(copy(s).on().put_on(0, 0x2001, 239 + 262, dot))
         s.to(250 + 262, 20).on().to(PRE + 262, 328).put(0, 0x2001)
         yield loose(s, ROWS).case("OAM CUTS", "DOT %d" % dot, 32)
 
