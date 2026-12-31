@@ -1,0 +1,369 @@
+-- Mid-line pieces (`src/strip.rt`) interleaved with processor cycles (`src/lag.rt`).
+--
+-- On an MMC3-hosted board (including TxSROM, MMC3x, and Acclaim's MC-ACC) while background
+-- patterns lie in `$0000` (`tiles_high p ≡ false`) and A12 was last seen low (`mmc3_a12_low c ≡ true`),
+-- every dot of a piece `p.dot .. p.dot + k` (within `1 ..= 256`) drives A12 low, so the cartridge
+-- never sees a rise or fall and the intervening CPU cycles commute to the end of the piece
+-- (`low_mmc3_piece`).
+--
+-- References:
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+-- - https://www.nesdev.org/wiki/Cycle_reference_chart
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Boards use mmc3_is_mcacc
+from Rattle.cart.specs.Iterate use either
+from Rattle.cart.specs.ManyCounters use mmc3_clocks
+from Rattle.cart.specs.ManyParts use cart_beside, cart_beside_append
+from Rattle.cart.specs.Range use ByteList
+from Rattle.cart.specs.Sides use
+    board_mmc3, board_mmc3_with, cart_beside_none, hosted_beside, hosted_self, hosted_with,
+    mmc3_hosted, with_mmc3
+from Rattle.cart.specs.Tables use
+    cart_chr_place, cart_name_place, chr_uses_ram, names_in_vram, names_outside
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region, board-mmc3-Mmc3 as Mmc3
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.Woven use Stands, between, due, given
+from Rattle.ppu.specs.Choice use and_false, elim_bool, leb_no
+from Rattle.ppu.specs.Commute use iter_dot, settled_is_idle, ticks_are_dots
+from Rattle.ppu.specs.LineCounters use
+    Mmc3Counts, clocks-keep, mmc3_counts, mmc3_watches, same-kind, with-chip
+from Rattle.ppu.specs.Many use decay_dots, decay_dots_zero, iter_tick, ppu_dot
+from Rattle.ppu.specs.Ppu use ppu_tick
+from Rattle.ppu.specs.Tiles use Bytes
+from Rattle.ppu.specs.Watch use dot_levels, dot_levels_suc, dot_levels_zero, line_level, see, tiles_high
+from Rattle.ppu.specs.Weave use Fetching, fetching_from, seen_fetches
+from Rattle.ppu.specs.Woven use clocked, grown, woven_dot, woven_tick, woven_ticks_are_dots
+from Rattle.ppu.specs.WovenLine use answers-here
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.Counting use Counted
+from Rattle.quick.specs.Line use answers_bytes
+from Rattle.quick.specs.Look use Paged, chr_mixed, look_sees
+from Rattle.quick.specs.McAcc use
+    McAccCounts, mcacc_beside_id, mcacc_counts, mcacc_dot_const, mcacc_seen_still, mcacc_watches
+from Rattle.quick.specs.Strip use StripReady, hosted_addr_low, mmc3_a12_low
+from Rattle.quick.types use look-Look as Look
+from RattleGenerated.Prelude use Bool, [], cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌∷◌, ◌≡◌
+from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Multi-dot stepping for `woven_tick` and `Stands`
+-- ============================================================================
+
+-- `m` ticks and then `n` more, with the cartridge's own steps in their places.
+pub woven_tick_add :
+  (own : ℕ → Cart → Cart) (m n : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  woven_tick own (m + n) p c vid
+    ≡ (let r = woven_tick own m p c vid in woven_tick (λ k. own (m + k)) n r.0 r.1 r.2)
+unfolding woven_tick
+woven_tick_add own zero n p c vid =
+  let e : zero + n ≡ n = omega in
+  let e1 : (k : ℕ) → k ≡ zero + k = λ k. omega in
+  λ i. woven_tick (λ k. own (e1 k i)) (e i) p c vid
+woven_tick_add own (suc m) n p c vid =
+  let e : suc m + n ≡ suc (m + n) = omega in
+  let e1 : (k : ℕ) → suc (m + k) ≡ suc m + k = λ k. omega in
+  let r = ppu_tick p (own 0 c) vid in
+  let s = woven_tick (λ k. own (suc k)) m r.0 r.1 r.2 in
+  ap (λ k. woven_tick own k p c vid) e
+  ∙ woven_tick_add (λ k. own (suc k)) m n r.0 r.1 r.2
+  ∙ (λ i. woven_tick (λ k. own (e1 k i)) n s.0 s.1 s.2)
+
+stands-many-suc :
+  (r : Region) (w n g u m : ℕ) → Stands r w n g u →
+  let d = (timing_spec r).cpu_div in
+  let step = ppu_div r in
+  let k = suc m in
+  let turns = (u + m * step - 1) / d in
+  Stands r w (n + k) (g + turns) (u + k * step - turns * d)
+  × (turns ≡ given r w (n + k) - given r w n)
+stands-many-suc Ntsc w n g u m h =
+  let e_n : n + suc m ≡ suc (n + m) = omega in
+  let g_end : given Ntsc w (n + suc m) ≡ due Ntsc w (n + m) = ap (given Ntsc w) e_n in
+  ( ( omega (h.0, h.1, h.2, h.3, g_end)
+    , omega (h.1, h.2)
+    , omega (h.2)
+    , omega (h.2)
+    )
+  , omega (h.0, h.1, h.2, g_end)
+  )
+stands-many-suc Pal w n g u m h =
+  let e_n : n + suc m ≡ suc (n + m) = omega in
+  let g_end : given Pal w (n + suc m) ≡ due Pal w (n + m) = ap (given Pal w) e_n in
+  ( ( omega (h.0, h.1, h.2, h.3, g_end)
+    , omega (h.1, h.2)
+    , omega (h.2)
+    , omega (h.2)
+    )
+  , omega (h.0, h.1, h.2, g_end)
+  )
+stands-many-suc Dendy w n g u m h =
+  let e_n : n + suc m ≡ suc (n + m) = omega in
+  let g_end : given Dendy w (n + suc m) ≡ due Dendy w (n + m) = ap (given Dendy w) e_n in
+  ( ( omega (h.0, h.1, h.2, h.3, g_end)
+    , omega (h.1, h.2)
+    , omega (h.2)
+    , omega (h.2)
+    )
+  , omega (h.0, h.1, h.2, g_end)
+  )
+
+-- Stepping `Stands` forward by `k ≥ 1` dots at once.
+pub stands_many :
+  (r : Region) (w n g u k : ℕ) → Stands r w n g u → 1 ≤ k →
+  let d = (timing_spec r).cpu_div in
+  let step = ppu_div r in
+  let turns = (u + (k - 1) * step - 1) / d in
+  Stands r w (n + k) (g + turns) (u + k * step - turns * d)
+  × (turns ≡ given r w (n + k) - given r w n)
+stands_many _ _ _ _ _ zero _ hk = absurd (omega (hk))
+stands_many r w n g u (suc m) h _ =
+  let e : m ≡ suc m - 1 = omega in
+  subst (λ (j : ℕ).
+    let d = (timing_spec r).cpu_div in
+    let step = ppu_div r in
+    let k = suc m in
+    let turns = (u + j * step - 1) / d in
+    Stands r w (n + k) (g + turns) (u + k * step - turns * d)
+    × (turns ≡ given r w (n + k) - given r w n))
+    e (stands-many-suc r w n g u m h)
+
+-- ============================================================================
+-- Cycle schedule indexed by dot number of the line
+-- ============================================================================
+
+abbrev pub piece_given : Region → (w n x d : ℕ) → ℕ
+piece_given r w n x d = given r w (n + (d - x))
+
+due-grows : (r : Region) (w m : ℕ) → due r w m ≤ due r w (suc m)
+due-grows Ntsc _ _ = omega
+due-grows Pal _ _ = omega
+due-grows Dendy _ _ = omega
+
+given-grows : (r : Region) (w m : ℕ) → given r w m ≤ given r w (suc m)
+given-grows _ _ zero = omega
+given-grows r w (suc m) = due-grows r w m
+
+pub piece_given_grows :
+  (r : Region) (w n x d : ℕ) → piece_given r w n x d ≤ piece_given r w n x (suc d)
+piece_given_grows r w n x d =
+  elim_bool (ltb d x)
+    (λ e.
+      let lt : d < x = (ltb-eq-true_iff d x).0 e in
+      let same : d - x ≡ suc d - x = omega (lt) in
+      omega (ap (λ m. given r w (n + m)) same))
+    (λ e.
+      let ge : x ≤ d = (ltb-eq-false_iff d x).0 e in
+      let step : n + (suc d - x) ≡ suc (n + (d - x)) = omega (ge) in
+      subst (λ m. given r w (n + (d - x)) ≤ given r w m) (sym step) (given-grows r w (n + (d - x))))
+
+pub piece_clocked_eq :
+  (r : Region) (w n x j : ℕ) → clocked (piece_given r w n x) (x + j) ≡ between r w (n + j)
+piece_clocked_eq r w n x j =
+  let e1 : n + (suc (x + j) - x) ≡ suc (n + j) = omega in
+  let e2 : n + ((x + j) - x) ≡ n + j = omega in
+  let diff : piece_given r w n x (suc (x + j)) - piece_given r w n x (x + j)
+      ≡ due r w (n + j) - given r w (n + j) =
+    λ i. given r w (e1 i) - given r w (e2 i) in
+  λ i c. cart_beside (diff i) c
+
+pub piece_given_diff :
+  (r : Region) (w n x k : ℕ) →
+  piece_given r w n x (x + k) - piece_given r w n x x ≡ given r w (n + k) - given r w n
+piece_given_diff r w n x k =
+  let e1 : n + ((x + k) - x) ≡ n + k = omega in
+  let e2 : n + (x - x) ≡ n = omega in
+  λ i. given r w (e1 i) - given r w (e2 i)
+
+-- ============================================================================
+-- Low-A12 mid-line piece on MMC3-hosted boards (including MC-ACC)
+-- ============================================================================
+
+paged-bytes :
+  (p : Ppu) (c : Cart) → Paged c →
+  ByteList c.rom.chr → ByteList c.chr_ram → ByteList p.ciram → ByteList c.vram → Bytes p c
+paged-bytes p c paged rom ram names vram =
+  let page : ℕ → ℕ = cart_chr_place c in
+  let name : ℕ → ℕ = cart_name_place c in
+  let far : ℕ → Bool = names_outside c.board in
+  let uses : ℕ → Bool = chr_uses_ram c in
+  let l : Look = record {
+    chr = page 0 ∷ page 1024 ∷ page 2048 ∷ page 3072 ∷ page 4096 ∷ page 5120 ∷ page 6144 ∷ page 7168 ∷ [];
+    names =
+      name 8192 ∷ name 9216 ∷ name 10240 ∷ name 11264
+      ∷ name 12288 ∷ name 13312 ∷ name 14336 ∷ name 15360 ∷ [];
+    outside = far 8192 ∷ far 9216 ∷ far 10240 ∷ far 11264 ∷ [];
+    chr_ram =
+      uses 0 ∷ uses 1024 ∷ uses 2048 ∷ uses 3072 ∷ uses 4096 ∷ uses 5120 ∷ uses 6144 ∷ uses 7168 ∷ [];
+    ram = eqb (length c.rom.chr) 0;
+    mixed = chr_mixed c;
+    vram = names_in_vram c;
+  } in
+  answers_bytes l p c (look_sees c l paged (refl, refl, refl, refl, refl, refl, refl)) rom ram names vram
+
+level-all-low : (d : ℕ) → d < 257 → line_level false (λ _. false) d ≡ false
+level-all-low d hd =
+  let off : leb 257 d ≡ false = leb_no 257 d hd in
+  (λ i. leb 4 ((d - 1) % 8) && cond (off i && leb d 320) false false)
+  ∙ and_false (leb 4 ((d - 1) % 8))
+
+woven-dot-idle :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  woven_dot (λ _. cart_beside 0) k p c vid ≡ iter_dot k p c vid
+unfolding woven_dot iter_dot
+woven-dot-idle zero _ _ _ = refl
+woven-dot-idle (suc k) p c vid =
+  let one : ppu_dot p (cart_beside 0 c) vid ≡ ppu_dot p c vid =
+    ap (λ z. ppu_dot p z vid) (cart_beside_none c) in
+  let r = ppu_dot p c vid in
+  ap (λ (y : Ppu × Cart × Video). woven_dot (λ _. cart_beside 0) k y.0 y.1 y.2) one
+  ∙ woven-dot-idle k r.0 r.1 r.2
+
+dot-levels-mmc3-low :
+  (c : Cart) (step : ℕ → ℕ) (level : ℕ → Bool) →
+  mmc3_hosted c.board ≡ true → ((j : ℕ) → step j ≤ step (suc j)) →
+  (k x : ℕ) (m : Mmc3) → mmc3_is_mcacc m ≡ false → m.a12_last ≡ false →
+  ((j : ℕ) → x ≤ j → j < x + k → level j ≡ false) →
+  dot_levels (clocked step) level x k (with-chip c m)
+    ≡ cart_beside (step (x + k) - step x) (with-chip c m)
+dot-levels-mmc3-low c step level _ _ zero x m _ _ _ =
+  let e_x : x + zero ≡ x = omega in
+  let e0 : 0 ≡ step (x + zero) - step x = omega (ap step e_x) in
+  dot_levels_zero (clocked step) level x (with-chip c m)
+  ∙ sym (cart_beside_none (with-chip c m))
+  ∙ ap (λ j. cart_beside j (with-chip c m)) e0
+dot-levels-mmc3-low c step level host grows (suc k) x m hm hlast hlev =
+  let own = clocked step in
+  let n0 = step (suc x) - step x in
+  let m1 = mmc3_clocks n0 m in
+  let step0 : own x (with-chip c m) ≡ with-chip c m1 = hosted_beside n0 c m host in
+  let h1_acc : mmc3_is_mcacc m1 ≡ false = same-kind m m1 (clocks-keep n0 m).0 hm in
+  let h1_last : m1.a12_last ≡ false = (clocks-keep n0 m).1 ∙ hlast in
+  let d1 = with-chip c m1 in
+  let d1_host : Counted d1 = hosted_with c.board m1 host in
+  let d1_m : (board_mmc3 d1.board).a12_last ≡ false =
+    ap (λ (x0 : Mmc3). x0.a12_last) (board_mmc3_with c.board m1 host) ∙ h1_last in
+  let d1_low : mmc3_a12_low d1 ≡ true = λ i. d1_host i && not (d1_m i) in
+  let see0 : see (level x) (own x (with-chip c m)) ≡ d1 =
+    (λ i. see (hlev x omega omega i) (step0 i))
+    ∙ hosted_addr_low d1 0 d1_host d1_low refl in
+  let ih =
+    dot-levels-mmc3-low c step level host grows k (suc x) m1 h1_acc h1_last
+      (λ j h1 h2. hlev j (omega (h1)) (omega (h2))) in
+  let e_end : suc x + k ≡ x + suc k = omega in
+  let sum : n0 + (step (suc x + k) - step (suc x)) ≡ step (x + suc k) - step x =
+    omega (grows x, grown step grows k (suc x), ap step e_end) in
+  dot_levels_suc own level x k (with-chip c m)
+  ∙ ap (dot_levels own level (suc x) k) see0
+  ∙ ih
+  ∙ ap (cart_beside (step (suc x + k) - step (suc x))) (sym step0)
+  ∙ sym (cart_beside_append n0 (step (suc x + k) - step (suc x)) (with-chip c m))
+  ∙ ap (λ j. cart_beside j (with-chip c m)) sum
+
+low-mmc3-dots :
+  (r : Region) (w n k : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  StripReady p → 1 ≤ k → p.dot + k ≤ 257 →
+  tiles_high p ≡ false → Counted c → mmc3_a12_low c ≡ true → Paged c →
+  ByteList c.rom.chr → ByteList c.chr_ram → ByteList p.ciram → ByteList c.vram →
+  p.addr_latch < 256 → p.bg.latch_nt < 256 →
+  let res = iter_dot k p c vid in
+  let turns = given r w (n + k) - given r w n in
+  woven_dot (λ j. between r w (n + j)) k p c vid ≡ (res.0, cart_beside turns res.1, res.2)
+low-mmc3-dots r w n k p c vid hready hk hfits hbg host hlow paged rom ram ciram vram ha hn =
+  let x = p.dot in
+  let m = board_mmc3 c.board in
+  let hlast : m.a12_last ≡ false = grind only (host, hlow) in
+  let c_eq : c ≡ with-chip c m = λ i. record c { board = sym (hosted_self c.board host) i } in
+  let step = piece_given r w n x in
+  let step0 : ℕ → ℕ = λ _. 0 in
+  let grows = piece_given_grows r w n x in
+  let grows0 : (j : ℕ) → step0 j ≤ step0 (suc j) = λ _. omega in
+  let sprites : ℕ → Bool = λ _. false in
+  let level = line_level (tiles_high p) sprites in
+  let hlev : (j : ℕ) → x ≤ j → j < x + k → level j ≡ false = λ j _ h2.
+    (λ i. line_level (hbg i) sprites j) ∙ level-all-low j (omega (h2, hfits)) in
+  let quiet : (eqb x 1 && p.spr.counting_reset_pending) ≡ false =
+    (λ i. eqb x 1 && hready.4 i) ∙ and_false (eqb x 1) in
+  let fetch : Fetching p x p = fetching_from p x hready.5 hready.3 refl ha hn quiet in
+  let bytes : Bytes p c = paged-bytes p c paged rom ram ciram vram in
+  let turns = given r w (n + k) - given r w n in
+  let diff = piece_given_diff r w n x k in
+  let own_eq : (j : ℕ) → clocked step (x + j) ≡ between r w (n + j) = piece_clocked_eq r w n x in
+  let res = iter_dot k p c vid in
+  elim (either (mmc3_is_mcacc m)) [
+    inl is_acc ↦
+      let here = McAccCounts c m in
+      let ok = mcacc_watches c m step host in
+      let ok0 = mcacc_watches c m step0 host in
+      let hc : here c = mcacc_counts c m host refl is_acc in
+      let ans = answers-here here ok.0 p c hc bytes in
+      let w1 = seen_fetches here (clocked step) ok sprites k x p c c vid hc hc ans hready.0 hready.1 hfits fetch in
+      let w0 = seen_fetches here (clocked step0) ok0 sprites k x p c c vid hc hc ans hready.0 hready.1 hfits fetch in
+      let e1 : dot_levels (clocked step) level x k c ≡ c =
+        ap (dot_levels (clocked step) level x k) c_eq
+        ∙ mcacc_dot_const c step level false k x m host is_acc (omega (hk)) hlev
+        ∙ ap (with-chip c) (mcacc_seen_still false m is_acc hlast)
+        ∙ sym c_eq in
+      let e0 : dot_levels (clocked step0) level x k c ≡ c =
+        ap (dot_levels (clocked step0) level x k) c_eq
+        ∙ mcacc_dot_const c step0 level false k x m host is_acc (omega (hk)) hlev
+        ∙ ap (with-chip c) (mcacc_seen_still false m is_acc hlast)
+        ∙ sym c_eq in
+      let c_stays : res.1 ≡ c =
+        ap (λ (y : Ppu × Cart × Video). y.1) (sym (woven-dot-idle k p c vid) ∙ w0.0.0) ∙ e0 in
+      let b_stays : c ≡ cart_beside turns res.1 =
+        sym (mcacc_beside_id turns c m host refl is_acc) ∙ ap (cart_beside turns) (sym c_stays) in
+      (λ i. woven_dot (λ j. sym (own_eq j) i) k p c vid)
+      ∙ w1.0.0
+      ∙ (λ i. (res.0, (e1 ∙ b_stays) i, res.2))
+    | inr not_acc ↦
+      let here = Mmc3Counts c m in
+      let ok = mmc3_watches c m step host in
+      let ok0 = mmc3_watches c m step0 host in
+      let hc : here c = mmc3_counts c m host refl not_acc in
+      let ans = answers-here here ok.0 p c hc bytes in
+      let w1 = seen_fetches here (clocked step) ok sprites k x p c c vid hc hc ans hready.0 hready.1 hfits fetch in
+      let w0 = seen_fetches here (clocked step0) ok0 sprites k x p c c vid hc hc ans hready.0 hready.1 hfits fetch in
+      let e1 : dot_levels (clocked step) level x k c ≡ cart_beside turns c =
+        ap (dot_levels (clocked step) level x k) c_eq
+        ∙ dot-levels-mmc3-low c step level host grows k x m not_acc hlast hlev
+        ∙ (λ i. cart_beside (diff i) (sym c_eq i)) in
+      let e0 : dot_levels (clocked step0) level x k c ≡ c =
+        ap (dot_levels (clocked step0) level x k) c_eq
+        ∙ dot-levels-mmc3-low c step0 level host grows0 k x m not_acc hlast hlev
+        ∙ cart_beside_none (with-chip c m)
+        ∙ sym c_eq in
+      let c_stays : res.1 ≡ c =
+        ap (λ (y : Ppu × Cart × Video). y.1) (sym (woven-dot-idle k p c vid) ∙ w0.0.0) ∙ e0 in
+      (λ i. woven_dot (λ j. sym (own_eq j) i) k p c vid)
+      ∙ w1.0.0
+      ∙ (λ i. (res.0, (e1 ∙ ap (cart_beside turns) (sym c_stays)) i, res.2))
+  ]
+
+-- Full tick-level equivalence (with I/O latch decay) for a low-A12 MMC3 / MC-ACC piece.
+pub low_mmc3_piece :
+  (r : Region) (w n k : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  StripReady p → 1 ≤ k → p.dot + k ≤ 257 →
+  tiles_high p ≡ false → Counted c → mmc3_a12_low c ≡ true → Paged c →
+  ByteList c.rom.chr → ByteList c.chr_ram → ByteList p.ciram → ByteList c.vram →
+  p.addr_latch < 256 → p.bg.latch_nt < 256 →
+  let res = iter_tick k p c vid in
+  let turns = given r w (n + k) - given r w n in
+  woven_tick (λ j. between r w (n + j)) k p c vid ≡ (res.0, cart_beside turns res.1, res.2)
+low_mmc3_piece r w n k p c vid hready hk hfits hbg host hlow paged rom ram ciram vram ha hn =
+  let own : ℕ → Cart → Cart = λ j. between r w (n + j) in
+  let turns = given r w (n + k) - given r w n in
+  let hidle = settled_is_idle p hready.5 in
+  let fades : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ y. (decay_dots (0 + k) y.0, y.1, y.2) in
+  let ends : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ y. (y.0, cart_beside turns y.1, y.2) in
+  let w_dots = low-mmc3-dots r w n k p c vid hready hk hfits hbg host hlow paged rom ram ciram vram ha hn in
+  let t_eq : iter_tick k p c vid ≡ fades (iter_dot k p c vid) =
+    ap (λ x. iter_tick k x c vid) (sym (decay_dots_zero p))
+    ∙ ticks_are_dots k 0 p c vid hidle in
+  ap (λ x. woven_tick own k x c vid) (sym (decay_dots_zero p))
+  ∙ woven_ticks_are_dots own k 0 p c vid hidle
+  ∙ ap fades w_dots
+  ∙ ap ends (sym t_eq)
