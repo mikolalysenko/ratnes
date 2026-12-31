@@ -481,6 +481,10 @@ is **not** changed here (Dendy line `291` is #27, tracked separately).
   `tests/test_warmup.py` pin `(pre_render_line, 0)`, `(pre_render_line, 1)` (before/after),
   reset re-arming, and the full-console commercial-sweep reproduction across NTSC, PAL, and
   Dendy.
+- **To the CPU cycle (31 December 2026):** the simulated 2A03 and 2C02, released from reset together, give the first
+  write that counts in four positions of the clocks, and ratnes has the same (`ChipTests`). A simulation is not a
+  console, so the mark stays. See rule 16 of
+  [the chip's own dots](#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks).
 
 ### Step 6: Dendy vertical blank start line (`291`, issue #27) and undecided items (`UNPINNED`)
 
@@ -883,7 +887,7 @@ In `crates/ppu/specs/StateCodec.antt`:
 - `PpuKeyValid p`: `scanline < ppu_lines_for p.region`, `dot < 341`,
   `ciram`/`oam`/`palette` lengths (`2048`/`256`/`32`), `latch_decay_dots < 2^64`,
   `mask_delay ≤ 2`, `v_copy_delay ≤ 5`, `v ≤ 32767`, `t ≤ 32767`,
-  `fine_x ≤ 7`, `ppudata_read_pending ≤ 12`, `latch_follows ≤ 1`,
+  `fine_x ≤ 7`, `ppudata_read_pending ≤ 12`, `latch_follows ≤ 4`, `copy_lets ≤ $7FFF`,
   `out_pipe` length `2` with both entries `≤ 511`, `latch_age` length `8` with
   all entries `< 2^64`, `BgValid p.bg`, and `SprValid p.spr`.
 - `PpuValid p`: `PpuKeyValid p` together with `frame < 2^64`, `vblanks < 2^64`,
@@ -1389,8 +1393,11 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    An instruction like `INC $2006` writes again in the next cycle. If the first of its writes is the one that
    asks for the copy, the copy is still going on when the second one changes the high half of `t`, and `v`
    takes that too (`copy_again`). In position 0 the copy ends before the CPU's second byte is on the bus, so
-   `v` gets the first byte in both halves. Read from the netlist in all four positions, and not checked on
-   a console.
+   `v` gets the first byte in both halves. If the copy's dot steps `v` as well, the step goes on holding its
+   bits at 0 in the second write's byte. In positions 1 and 2 the second write has already selected the PPU
+   when the copy begins. That cuts `t` off from the wires, so `t` keeps the low byte that it had, and in
+   positions 0 and 3 it keeps the common bits (`Ppu::copy_lets`). Read from the netlist in all four positions,
+   and not checked on a console.
 3. **`$2007`.** The PPU's own access comes in the third dot after the first one whose middle comes
    after the fall, with rendering on or off (`access_wait`). It raises ALE two dots earlier. If rendering reads in that dot,
    the octal latch takes the byte that comes in as the low half of the address, and what rendering
@@ -1425,7 +1432,7 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    and then a byte of secondary OAM. The latch behind the PPU's data pins goes on following OAM until the
    PPU sees M2 fall, after the CPU has taken its byte. In positions 0, 2 and 3 one more dot ends in
    between, so the low five bits of a read of `$2002` that follows, which come from that latch, are the
-   next dot's (`latch_follows`).
+   next dot's (`latch_follows`, and rule 13).
    **`$2004`, written with rendering off.** The byte is stored late. The write sets a latch, the PPU looks
    at it once a dot after the write has ended, and about two dots after the end OAM opens for one dot
    (node 157 of the 2C02's netlist, `delayed_write_2004_value`). It takes the byte from the PPU's own
@@ -1525,6 +1532,32 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
     write to `$2006` does not.
 12. **The odd frame's missing dot** is decided by whether rendering is on at the end of dot 339 of
     the pre-render line.
+13. **The PPU's own latch** follows what the PPU drives until M2 falls, and the CPU has taken its byte three
+    master clocks before. If a dot begins in between, the latch keeps what that dot shows, and the CPU has what
+    the dot before showed (`latch_follows`, `registers::follow`). The next read of `$2000`, or of the low bits of
+    `$2002`, shows the difference. It concerns three reads:
+    - `$2004` while the PPU renders (rule 5);
+    - `$2002`, for sprite 0's hit and the ninth sprite. Both are cleared as a dot starts, and a hit is set in the
+      middle of one, so in some positions only the clearing is still in time (`nes::flags_follow`);
+    - the second of two reads of `$2007` in neighbouring cycles, when the first one's byte arrives in that dot.
+14. **`$2007` with `v` in the palette's range, around the picture.** The CPU gets a colour only while the PPU
+    isn't rendering, and otherwise the buffer, as at any other address. With rendering on, dots 0 to 2 of line 240
+    still belong to the picture, and dots 0 to 2 of the pre-render line to the vertical blank. In dot 2 of line
+    240 the palette's address is still the one that the PPU shows between two pictures, so the CPU gets the
+    backdrop's colour, whatever `v` is (`registers::port_at`). Read from the netlist in all four positions, and
+    not checked on a console.
+15. **The sprites' height** in `$2000` counts at two times. In the search a sprite's Y is compared with the line
+    late in an even dot, so a height that comes in that dot counts already (`sprites::ctrl_ahead`). OAMADDR's
+    low two bits are settled later still: for them a height counts that comes in the first half of the dot after
+    (`step_addr`). In the fetches, whether a sprite is on the line is settled once, in the dot that latches its row
+    (`latch_row`, bit 15 of `fetch_row`). A height that comes later only changes the address of the
+    pattern: a sprite of 8 rows then shows a row of the other tile, and none is lost or found. Read from the netlist in
+    all four positions, and not checked on a console.
+16. **The warm-up** ends in dot 1 of the pre-render line, with the flags. The registers follow the bus while M2 is
+    high, so a write to `$2000`, `$2001`, `$2005` or `$2006` that is still under way in that dot counts
+    (`registers::locked`). Until then the buffer behind `$2007` is held at 0 as well: a read moves `v` on and gives
+    0 (`finish_access`). The simulated chips, started together from reset in four phases, have the first write that
+    counts in the same CPU cycle as ratnes (`tools/hwtests/cold.py`, `tests/test_warmup.py`).
 
 ### How well the two machines agree
 
@@ -1574,6 +1607,10 @@ What is known about the values that differ, and what is not modelled:
 - **The start of the vertical blank in position 1.** The dot that sets the flag begins on the very
   master clock on which a read of `$2002` freezes it. The simulated chips read 1 then, and
   AccuracyCoin, which is right on consoles, asks for 0. ratnes gives 0.
+- **The end of the vertical blank in position 1.** The dot that clears the flag begins on the very master clock
+  on which the CPU samples /NMI. NMI switched on just before that gives no interrupt in the simulation, and one on
+  a console: the chip only pulls the line down, and a resistor lets it rise. AccuracyCoin's "NMI at VBlank end"
+  has both sides of this edge, and fails in position 1 with the simulation's answer. ratnes goes with the console.
 - **The PPU's own latch after a write to `$2007` while rendering** may change once more in the instant in
   which it parts from the address outputs and `v` steps. That is a race (`store_low_address` in
   `crates/ppu/src/background.rt`), and what is left of the last kind in the table.
