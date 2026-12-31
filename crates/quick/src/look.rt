@@ -3,6 +3,7 @@
 
 use cart::board::latch::{Latch, LatchKind};
 use cart::board::mmc1::Mmc1;
+use cart::board::mmc3x::{Mmc3x, Mmc3xKind};
 use cart::board::ntbank::{ciram_at, window, Ntbank, NtbankKind};
 use cart::board::paged::{Paged, PagedKind};
 use cart::board::{bank_offset, ciram_index, Arrangement};
@@ -11,14 +12,18 @@ use cart::{Board, Cart, Mirroring};
 /// The pages of 1 KiB that a board shows to the picture chip.
 /// https://www.nesdev.org/wiki/PPU_memory_map
 pub struct Look {
-    /// Where the eight of the pattern tables begin in the board's pattern memory.
+    /// Where the eight of the pattern tables begin in each slot's pattern memory.
     chr: [u32; 8],
-    /// Where the four of the nametables begin: in the console's 2 KiB, or in pattern memory.
-    names: [u32; 4],
+    /// Where the eight 1 KiB pages of $2000-$3FFF begin: in the console's 2 KiB, or in pattern memory.
+    names: [u32; 8],
     /// Whether they are in pattern memory.
     outside: [bool; 4],
-    /// Whether pattern memory is RAM.
+    /// Whether each of the eight pattern slots reads from CHR RAM rather than CHR ROM.
+    chr_ram: [bool; 8],
+    /// Whether pattern memory is RAM (when there is no CHR ROM).
     ram: bool,
+    /// Whether any pattern slot reads CHR RAM while CHR ROM is present.
+    mixed: bool,
 }
 
 /// Whether `find` knows the board, and its pattern memory is whole pages.
@@ -27,6 +32,24 @@ pub fn covers(cart: &Cart) -> bool
 {
     let len = pattern_length(cart);
     tabled(&cart.board) && !four_screens(cart) && len != 0 && len % 1024 == 0 && len <= 0xFFFF_FFFF
+        && ram_ok(cart)
+}
+
+/// Whether CHR RAM is whole 1 KiB pages on boards that can map pattern slots into it alongside CHR ROM.
+/// https://www.nesdev.org/wiki/INES_Mapper_119
+fn ram_ok(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.chr_ram_ok cart.now }
+{
+    match &cart.board {
+        Board::Mmc3x(b) => match b.kind {
+            Mmc3xKind::M119 => {
+                let len = cart.chr_ram.len();
+                len != 0 && len % 1024 == 0 && len <= 0xFFFF_FFFF
+            }
+            _ => true,
+        },
+        _ => true,
+    }
 }
 
 /// The boards that this is about. https://www.nesdev.org/wiki/Mapper
@@ -37,11 +60,27 @@ fn tabled(board: &Board) -> bool
         Board::Nrom | Board::Mmc1(_) | Board::Uxrom(_) | Board::Cnrom(_) | Board::Axrom(_)
         | Board::Bnrom(_) | Board::Nina001(_) | Board::Gxrom(_) | Board::ColorDreams(_)
         | Board::Cprom(_) | Board::Camerica(_) | Board::Mmc3(_) | Board::Irem78(_)
-        | Board::Unrom180(_) | Board::Vrc24(_) | Board::Fcg(_) | Board::Fme7(_) => true,
+        | Board::Unrom180(_) | Board::Vrc24(_) | Board::Fcg(_) | Board::Fme7(_)
+        | Board::Mmc1Multi(_) | Board::Txsrom(_) => true,
         // Some of these switch the pattern tables off. https://www.nesdev.org/wiki/CNROM#Security_CNROM
         Board::Latch(b) => latch_tables(b) && !b.chr_disabled(),
         Board::Paged(b) => paged_tabled(b),
         Board::Ntbank(b) => ntbank_tabled(b),
+        Board::Mmc3x(b) => mmc3x_tabled(b),
+        _ => false,
+    }
+}
+
+/// Boards around an MMC3 whose pattern tables are covered: TQROM (119) mixes CHR ROM and CHR RAM;
+/// 37 and 47 select an outer CHR ROM bank.
+/// https://www.nesdev.org/wiki/INES_Mapper_119
+/// https://www.nesdev.org/wiki/INES_Mapper_037
+/// https://www.nesdev.org/wiki/INES_Mapper_047
+fn mmc3x_tabled(b: &Mmc3x) -> bool
+    ensures sem { result ≡ specs.mmc3x_tabled b.now.kind }
+{
+    match b.kind {
+        Mmc3xKind::M119 | Mmc3xKind::M37 | Mmc3xKind::M47 => true,
         _ => false,
     }
 }
@@ -129,19 +168,61 @@ pub fn find(cart: &Cart) -> Look
         names: [
             name_page(cart, way, 0x2000), name_page(cart, way, 0x2400),
             name_page(cart, way, 0x2800), name_page(cart, way, 0x2C00),
+            name_page(cart, way, 0x3000), name_page(cart, way, 0x3400),
+            name_page(cart, way, 0x3800), name_page(cart, way, 0x3C00),
         ],
         outside: [
             outside(&cart.board, 0x2000), outside(&cart.board, 0x2400),
             outside(&cart.board, 0x2800), outside(&cart.board, 0x2C00),
         ],
+        chr_ram: [
+            chr_uses_ram(cart, 0x0000), chr_uses_ram(cart, 0x0400),
+            chr_uses_ram(cart, 0x0800), chr_uses_ram(cart, 0x0C00),
+            chr_uses_ram(cart, 0x1000), chr_uses_ram(cart, 0x1400),
+            chr_uses_ram(cart, 0x1800), chr_uses_ram(cart, 0x1C00),
+        ],
         ram: cart.rom.chr.is_empty(),
+        mixed: chr_mixed(cart),
     }
+}
+
+/// Whether the pattern slot at `addr` reads CHR RAM directly, even when CHR ROM is present.
+/// https://www.nesdev.org/wiki/INES_Mapper_119
+fn chr_in_ram(board: &Board, addr: u16) -> bool
+    ensures sem { result ≡ specs.chr_in_ram board.now addr }
+{
+    match board {
+        Board::Mmc3x(b) => match b.kind {
+            Mmc3xKind::M119 => (b.mmc3.chr_bank(addr) & 0x40) != 0,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether the pattern slot at `addr` reads from CHR RAM rather than CHR ROM.
+fn chr_uses_ram(cart: &Cart, addr: u16) -> bool
+    ensures sem { result ≡ specs.chr_uses_ram cart.now addr }
+{
+    chr_in_ram(&cart.board, addr) || cart.rom.chr.is_empty()
+}
+
+/// Whether any pattern slot reads CHR RAM while CHR ROM is present.
+fn chr_mixed(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.chr_mixed cart.now }
+{
+    !cart.rom.chr.is_empty()
+        && (chr_in_ram(&cart.board, 0x0000) || chr_in_ram(&cart.board, 0x0400)
+            || chr_in_ram(&cart.board, 0x0800) || chr_in_ram(&cart.board, 0x0C00)
+            || chr_in_ram(&cart.board, 0x1000) || chr_in_ram(&cart.board, 0x1400)
+            || chr_in_ram(&cart.board, 0x1800) || chr_in_ram(&cart.board, 0x1C00))
 }
 
 /// Where the console's 2 KiB have the page of the nametables at `addr`, or pattern memory (`outside`). Some
 /// boards with a register file wire it in a way that has no name.
 /// https://www.nesdev.org/wiki/Mirroring
 /// https://www.nesdev.org/wiki/INES_Mapper_095
+/// https://www.nesdev.org/wiki/INES_Mapper_118
 /// https://www.nesdev.org/wiki/INES_Mapper_150
 fn name_page(cart: &Cart, way: Arrangement, addr: u16) -> u32
     requires paged { specs.Paged cart.now }
@@ -153,6 +234,7 @@ fn name_page(cart: &Cart, way: Arrangement, addr: u16) -> u32
     let at = match &cart.board {
         Board::Ntbank(b) => chosen_page(b, pattern_length(cart), addr),
         Board::Paged(b) => b.ciram_index(cart.rom.header.mirroring, addr),
+        Board::Txsrom(b) => b.ciram_index(addr),
         _ => ciram_index(way, addr),
     };
     at as u32
@@ -178,12 +260,33 @@ fn outside(board: &Board, addr: u16) -> bool
     }
 }
 
+/// The length of the memory that holds the pattern slot at `addr`.
+fn slot_length(cart: &Cart, addr: u16) -> usize
+    requires paged { specs.Paged cart.now }
+    ensures sem { result ≡ length (specs.slot_memory cart.now addr) }
+    ensures fits { (0 < result) × (result < 4294967296) }
+{
+    match &cart.board {
+        Board::Mmc3x(b) => match b.kind {
+            Mmc3xKind::M119 => {
+                if (b.mmc3.chr_bank(addr) & 0x40) != 0 {
+                    cart.chr_ram.len()
+                } else {
+                    pattern_length(cart)
+                }
+            }
+            _ => pattern_length(cart),
+        },
+        _ => pattern_length(cart),
+    }
+}
+
 /// Where pattern memory has the page at `addr`.
 fn chr_page(cart: &Cart, addr: u16) -> u32
     requires paged { specs.Paged cart.now }
     ensures sem { result ≡ specs.cart_chr_place cart.now addr }
 {
-    bank_offset(pattern_length(cart), bank_size(&cart.board), bank(&cart.board, addr), addr) as u32
+    bank_offset(slot_length(cart, addr), bank_size(&cart.board), bank(&cart.board, addr), addr) as u32
 }
 
 /// The size of the board's banks of pattern memory.
@@ -193,9 +296,9 @@ fn bank_size(board: &Board) -> usize
 {
     match board {
         Board::Mmc1(b) => if b.control & 0x10 == 0 { 0x2000 } else { 0x1000 },
-        Board::Nina001(_) | Board::Cprom(_) => 0x1000,
+        Board::Nina001(_) | Board::Cprom(_) | Board::Mmc1Multi(_) => 0x1000,
         Board::Mmc3(_) | Board::Paged(_) | Board::Vrc24(_) | Board::Fme7(_)
-        | Board::Ntbank(_) => 0x400,
+        | Board::Ntbank(_) | Board::Txsrom(_) | Board::Mmc3x(_) => 0x400,
         Board::Latch(b) => latch_unit(b),
         Board::Fcg(b) => if b.plain_chr() { 0x2000 } else { 0x400 },
         _ => 0x2000,
@@ -241,6 +344,24 @@ fn bank(board: &Board, addr: u16) -> usize
         Board::Fcg(b) => if b.plain_chr() { 0 } else { b.reg(((addr as usize) >> 10) & 0x07) },
         Board::Fme7(b) => b.chr_banks[((addr as usize) >> 10) & 0x07] as usize,
         Board::Ntbank(b) => b.page(((addr as usize) >> 10) & 0x07),
+        Board::Mmc1Multi(b) => b.chr_page(((addr as usize) >> 12) & 0x01),
+        Board::Txsrom(b) => b.mmc3.chr_bank(addr) & 0x7F,
+        Board::Mmc3x(b) => mmc3x_bank(b, addr),
+        _ => 0,
+    }
+}
+
+/// https://www.nesdev.org/wiki/INES_Mapper_037
+/// https://www.nesdev.org/wiki/INES_Mapper_047
+/// https://www.nesdev.org/wiki/INES_Mapper_119
+fn mmc3x_bank(b: &Mmc3x, addr: u16) -> usize
+    ensures sem { result ≡ specs.mmc3x_table_bank b.now addr }
+{
+    let page = b.mmc3.chr_bank(addr);
+    match b.kind {
+        Mmc3xKind::M37 => (page & 0x7F) | ((b.reg(0) & 0x04) * 32),
+        Mmc3xKind::M47 => (page & 0x7F) | ((b.reg(0) & 0x01) * 128),
+        Mmc3xKind::M119 => if (page & 0x40) == 0 { page & 0x3F } else { page },
         _ => 0,
     }
 }
@@ -280,7 +401,7 @@ impl Look {
     pub fn name_place(&self, addr: u16) -> usize
         ensures sem { result ≡ specs.name_place self.now addr }
     {
-        self.names[(addr >> 10) as usize & 3] as usize + (addr & 0x3FF) as usize
+        self.names[(addr >> 10) as usize & 7] as usize + (addr & 0x3FF) as usize
     }
 
     /// Whether that is in pattern memory.
@@ -300,6 +421,30 @@ impl Look {
         if self.away(addr) { self.memory(cart) } else { ciram }
     }
 
+    /// Whether any pattern slot reads CHR RAM while CHR ROM is present.
+    #[inline(always)]
+    pub fn is_mixed(&self) -> bool
+        ensures sem { result ≡ self.now.mixed }
+    {
+        self.mixed
+    }
+
+    /// Whether the pattern slot at `addr` is in CHR RAM.
+    #[inline(always)]
+    fn in_ram(&self, addr: u16) -> bool
+        ensures sem { result ≡ specs.in_ram self.now addr }
+    {
+        self.chr_ram[(addr >> 10) as usize & 7]
+    }
+
+    /// The memory that the pattern slot at `addr` lies in.
+    #[inline(always)]
+    pub fn slot_memory<'a>(&self, cart: &'a Cart, addr: u16) -> &'a [u8]
+        ensures sem { result.now ≡ specs.pattern_in self.now cart.now addr }
+    {
+        if self.in_ram(addr) { &cart.chr_ram } else { &cart.rom.chr }
+    }
+
     /// The byte of the pattern tables at `addr`.
     #[inline(always)]
     pub fn pattern(&self, cart: &Cart, addr: u16) -> u8
@@ -307,7 +452,7 @@ impl Look {
         requires below { addr < 8192 }
         ensures sem { (ciram : List ℕ) → result ≡ specs.cart_ppu_read_val cart.now addr ciram }
     {
-        self.memory(cart)[self.pattern_place(addr)]
+        self.slot_memory(cart, addr)[self.pattern_place(addr)]
     }
 
     /// The byte of the nametables at `addr`.

@@ -21,7 +21,7 @@ from .rules import BEFORE_HIT, LAST_HIT
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOVIE = os.path.join(HERE, "win.rnm")
 ORDINARY = os.path.join(HERE, "ordinary.rnm")
-JUMP = os.path.join(HERE, os.pardir, os.pardir, "runs", "karnov-2855.rnm")
+JUMP = os.path.join(HERE, os.pardir, os.pardir, "runs", "karnov-2743.rnm")
 
 EVENT = namedtuple("Event", "nmi count sprite y hit poll camera init setup boss end text rti wait high cycles")
 HEADER = struct.Struct("<16H")
