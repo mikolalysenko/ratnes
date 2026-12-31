@@ -202,7 +202,8 @@ class KnownGames(unittest.TestCase):
         """The list in the source is that of tools/boards/famicom.txt."""
         with open(os.path.join(ROOT, "src", "known.rt"), encoding="utf-8") as source:
             text = source.read()
-        rows = re.findall(r"^    0x(\w{8}), // (.*)$", text[text.index("const FAMICOM"):], re.M)
+        table = text[text.index("const FAMICOM"):]
+        rows = re.findall(r"^    0x(\w{8}), // (.*)$", table[: table.index("];")], re.M)
         with open(os.path.join(ROOT, "tools", "boards", "famicom.txt"), encoding="utf-8") as listed:
             want = [tuple(line.rstrip("\n").split(" ", 1)) for line in listed if line.strip() and line[0] != "#"]
         self.assertEqual(rows, want)
