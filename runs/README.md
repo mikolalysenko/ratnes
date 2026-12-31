@@ -19,7 +19,7 @@ link each reference movie to its authors.
 | **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-191.rnm`](zelda-191.rnm) | **191** | `0:03.178` | Whole ending, returns cleanly to game main loop | Sub-frame `.rnm` (`12,361` `e` events), `0/0/0` clock phase, no open-bus execution after last input. Verified on `ratnes` and Mesen 2.1.1. |
 | **Battletoads** (USA, AxROM) | [`battletoads-3349.rnm`](battletoads-3349.rnm) | **3,348** | `0:55.708` | Power-on to closing scene & text | Native `.rnm` recording required `power-on.dot-offset 1` (`get-first 0`). Verified on proof-checked `ratnes` (`run 51672481983`) and `tools/clocked`. |
 | **Contra** (USA, UNROM) | [`contra-4598.rnm`](contra-4598.rnm) | **4,598** | `1:16.51` | Two-player Stage 1 warp to the full ending | [Requires a specific power-on phase](#4-contra). Verified in `ratnes`, `tools/clocked` and Mesen 2.1.1 with matching clocks. |
-| **Karnov** (USA, mapper 206) | [`karnov-2743.rnm`](karnov-2743.rnm) | **2,743** | `0:45.641` | Stage select to stage 3, then a jump to the ending (first Start to ending) | [Works in 18 of 24 power-on phases](#5-karnov). Verified in `ratnes` and Mesen 2.1.1. |
+| **Karnov** (USA, mapper 206) | [`karnov-2743.rnm`](karnov-2743.rnm) | **2,743** | `0:45.641` | Stage select to stage 3, then a jump to the ending (first Start to ending) | [Works in 18 of 24 power-on phases](#5-karnov). Holds opposite directions in nine frames. Verified in `ratnes` and Mesen 2.1.1. |
 
 ---
 
@@ -235,9 +235,12 @@ offset 2 with get-first 1 and alignment 0 or 1. The other six miss the jump. Oth
 haven't been tried.
 
 **Verification: replayed, not proved.** Mesen 2.1.1 enters the ending in the same frame as `ratnes`, from its own
-startup timing as well as with [`--mesen-start ratnes`](../tools/compare/mesen_trace.py). Five things don't work or are
+startup timing as well as with [`--mesen-start ratnes`](../tools/compare/mesen_trace.py). Six things don't work or are
 open:
 
+- **A normal controller can't play it as it is.** In nine frames, the first 2,767 and the last 2,805, it holds left and
+  right, or up and down, at the same time, and the pad of a NES doesn't allow that. We noticed this only after
+  publishing the run. A faster one without such frames is being checked and will replace it.
 - The two emulators don't agree on every byte. With `--mesen-start ratnes`, all of RAM outside the stack page is equal
   from Start up to frame 1,946. In frame 1,947 the work ends close to the next interrupt, and from there on a frame
   counter and some bytes that follow it can be one apart. The player is at the same place in every frame that we compared
