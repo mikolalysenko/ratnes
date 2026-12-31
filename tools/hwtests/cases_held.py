@@ -14,13 +14,14 @@ from case import Script
 GROUP = "HELD READS"
 FLAG = TURN + 70 * PERIOD       # the frame counter's flag is set by then
 
-# With $20 in X and Y each of these ends at $4015, one page further than it begins. A is $1F, so the sample goes on.
+# With $20 in X and Y each of these ends at $4015, one page further than it begins. A is $1F, so the sample goes on. An opcode
+# that changes memory can't show anything here, nor can NOP: it reads $4015 in any case.
 CROSS = {
     "LDA ABS,X": "lda $3FF5,x\n", "LDA ABS,Y": "lda $3FF5,y\n", "LDA (),Y": "lda ($20),y\n", "LAX ABS,Y": "lax $3FF5,y\n",
-    "NOP ABS,X": ".byte $1C,$F5,$3F\n", "STA ABS,X": "sta $3FF5,x\n", "STA (),Y": "sta ($20),y\n", "INC ABS,X": "inc $3FF5,x\n",
-    "RLA (),Y": ".byte $33,$20\n",
+    "STA ABS,X": "sta $3FF5,x\n", "STA (),Y": "sta ($20),y\n",
 }
-# With an interrupt waiting behind the I flag. X counts the instructions, and Y is $20.
+# With an interrupt waiting behind the I flag. X counts the instructions, and Y is $20. PLP changes the flag in the last of its
+# cycles, so a hold makes no difference.
 WAITING = {
     "CLI": "cli\n", "CLI, SEI": "cli\nsei\n", "CLI, LDA $4015": "cli\nlda $4015\n", "CLI, LDA $3FF5,Y": "cli\nlda $3FF5,y\n",
     "CLI, BRANCH": "cli\nbcc i4\nnop\ni4: ", "CLI, LDA #": "cli\nlda #0\n",
@@ -35,10 +36,12 @@ def begin(text):
 
 
 def addresses():
+    """What the opcode got, without bit 5, which nothing drives: it can come from the read before, which finds the PPU's latch.
+    Then two looks at the flags."""
     for name, text in CROSS.items():
         def make(k):
             s = begin("").until(FLAG + PERIOD - 16 + k).do("ldx #$20\nldy #$20\nlda #$1F\n")
-            return s.text + text + "sta $0300\nlda $4015\nsta $0301\nlda $4015\nsta $0302\n"
+            return s.text + text + "and #$DF\nsta $0300\nlda $4015\nsta $0301\nlda $4015\nsta $0302\n"
         yield from many(GROUP, name, range(0, 13), make, 3, timed=False)
 
 
@@ -47,7 +50,7 @@ def interrupts():
         def make(k):
             s = begin(handler("i2")).do("lda #0\npha\n").until(FLAG + PERIOD - 16 + k).do("clc\nldx #0\nldy #$20\n")
             return interrupted("i1: " + text + AFTER, s)
-        yield from many(GROUP, name, range(0, 13), make, 3, timed=False)
+        yield from many(GROUP, name, range(0, 13), make, 3, timed=False, steady=name[:3] == "PLP")
 
 
 def cases():

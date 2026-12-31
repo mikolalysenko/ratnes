@@ -25,6 +25,7 @@ static int in_ram(int a) { return a < 0x2000 ? a & 0x7FF : a; }
 static int outside(int a, int reads) {
     if (a < 0x2000) return !reads && (a & 0x7FF) >= 0x400 && (a & 0x7FF) < 0x600 && (a & 0x7F8) != 0x418;
     if (a == 0x2004 && !reads) return 0;       /* the sprite DMA writes there, and nothing comes back */
+    if (a == 0x3F15 && reads) return 0;        /* the PPU's $2005, which gives what its latch holds: junk here */
     if (a < 0x4000 || (a >= 0x4020 && a < 0x8000)) return 1;
     return reads ? a == 0x4016 || a == 0x4017 : a >= 0x8000;
 }
@@ -66,6 +67,7 @@ static void spoil(void) {
         x = x * 1103515245 + 12345;
         if (a != 0x0402 && a != 0x0403 && (a < 0x0418 || a >= 0x041C)) mem[a] = x >> 16;
     }
+    mem[0x3F15] = x >> 8;
 }
 
 static int word(int a) { return mem[a] | mem[a + 1] << 8; }
