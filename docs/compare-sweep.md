@@ -6,8 +6,8 @@
 
 > **Newest results.** [Section 0.9](#09-both-clocks-matched-107-published-runs-and-41-other-movies-2026-12-23)
 > for published movies with both clocks matched to the dot, and
-> [Section 0.11](#011-all-games-boot-sweep-2026-12-29-2182-roms-across-132-mappers)
-> for the full commercial boot sweep (**2,181 / 2,182** booted across **132** mappers; **1,702 / 1,702** on the round-2 16-mapper set). The earlier tables of Section 0 and Section 4 stay for their analyses.
+> [Section 0.12](#012-the-whole-library-in-pictures-2026-12-31) for the pictures of 2,168 games. Section 0.11 is the boot
+> sweep before that. It counted games as booted that only showed a grey screen. The earlier tables of Section 0 and Section 4 stay for their analyses.
 
 > **Scope.** Section 0 is sweep 3 (December 2026): all 64 published runs, the 7 commercial
 > rechecks, the 25 long publications and the 2 skipped publications that turned out runnable,
@@ -969,6 +969,74 @@ Summary: **2,182 / 2,182** exited cleanly after 600 frames (`0` refused, `0` cra
 - **"Static in both" was not "booted" (found on 2026-12-30).** All `13` static ROMs are games of the same
   kind: they stood on a grey screen in ratnes and in Mesen alike, because the harness gave both the start of an
   NES-001. Agreement hid it. They start on a Famicom, which ratnes now takes for them: Section 0.12.
+
+### 0.12 The whole library in pictures (2026-12-31)
+
+`tools/compare/sweep/library.py` plays every game of the library for 30 seconds in Mesen 2.1.1 and in ratnes, with buttons that
+get most of them past their menus and into the game, and compares the picture at 18 times. The boot sweep above only asked
+whether RAM moves. This asks whether the two show the same.
+
+| Games | |
+|---|---:|
+| in the library, 132 mappers | 2,182 |
+| that Mesen can't open (12 on the boards 355, 389, 512, 515, 517, 533, 547, 553 and 555, and two Korean collections whose header says mapper 4) | 14 |
+| compared | 2,168 |
+| **the same in every picture, at once** | **1,869** |
+| the same once ratnes does three things as Mesen does (below) | 206 |
+| the same from another state of the clocks at power-on as well | 16 |
+| no more than two colours in any picture, in both (below) | 12 |
+| **not the same yet** | **65** |
+
+Of 34,826 pictures that show something, 34,456 are the same (98.9 %).
+
+**Three things that ratnes does otherwise on purpose.** Each has a source better than another emulator, and each shifts the moment at
+which a game first looks at something by a few cycles. A game that draws its random numbers from that goes another way.
+
+1. A taken branch that stays in its page doesn't look at /NMI in its last cycle, as on the 6502
+   ([CPU interrupts](https://www.nesdev.org/wiki/CPU_interrupts#Branch_instructions_and_interrupts)).
+2. On an MMC3, two writes to `$C001` with one clock of the counter between them ask for one reload and not two
+   ([the thread](https://forums.nesdev.org/viewtopic.php?p=261236#p261236)).
+3. The sample channel of an RP2A03G fetches once more than asked when a short sample ends just as it is started
+   ([DMA](https://www.nesdev.org/wiki/DMA)). Earlier chips don't, and Mesen plays those.
+
+**The 65 that are left.** Nothing in them points to a fault in ratnes so far, and not each of them is explained:
+
+- In four Mesen shows one colour from beginning to end, and ratnes plays the game: *Raid 2020* (a beta, mapper 11), *Bao Xiao San Guo*
+  (mapper 15), *AV Kyuukyoku Mahjong 2* (the version on mapper 116) and *Xing He Zhan Shi* (mapper 176).
+- In two Mesen shows letters where the level should be (*BB Car*, mapper 152) or no hit points (*SD Gundam Gaiden*, mapper 16), and
+  ratnes shows both as they should be.
+- *RacerMate Challenge II* (mapper 168): ratnes has the board's timer and its second kind of memory as documented.
+- *Skull & Crossbones*, *Hard Drivin'* and *Xybots* have Tengen's RAMBO-1 (mapper 64). Their split comes a line earlier or later. Four
+  test ROMs for this chip that were checked on a cartridge pass in ratnes, and fail in Mesen.
+- One is a bad dump whose pictures are garbage in both.
+- In the others that were looked at, the pictures show the same place with enemies, stars or dice elsewhere. Those games take their
+  random numbers from RAM, from timers or from the frame in which a button is seen. STARTSTATES
+- **PAL stands out**: 17 of its 83 games are left, 4 of Dendy's 19, and 44 of the 2,066 for NTSC. The PAL chips have no published netlist,
+  so the cause may be a timing that nobody has measured.
+
+**The ones without colours.** Two emulators that agree on an empty screen say nothing, so each of these was looked at by itself:
+
+- *Family BASIC* 2.1 and *Playbox BASIC* showed nothing in either, because neither had their keyboard plugged in: a missing one looks
+  like one with every key held down, and the program waits until they are let go. ratnes now has the keyboard and plugs it in for the
+  cartridges that were sold with one (`src/keyboard.rt`, `tests/test_keyboard.py`), and so does this comparison on Mesen's side.
+- *Kid Dracula* from the Castlevania Anniversary Collection can't run by itself. It takes its text from cartridge RAM at `$6943`, where nothing in
+  the image ever writes: that collection's own emulator has to fill it. The original cartridge has the text in ROM, and runs.
+- *Famicom Jump II* stops in a loop of its own in frame 25 when its battery RAM holds zeros. *Pro Action Replay* without a cartridge in it
+  has vectors of zeros, so there is no program to start.
+- Seven more show text in one colour on another for the whole 30 seconds, the same in both.
+
+**What the comparison found in ratnes.** All of it is fixed, with tests:
+
+- **18 images (17 games) showed only a grey screen**, and five more ran differently, because they start on nothing but a Famicom: they
+  write to the PPU at once, and an NES's PPU doesn't listen yet. `tools/compare/sweep/consoles.py` found them by playing each game on both
+  consoles. ratnes now takes a Famicom for them (`tools/boards/famicom.txt`, `src/known.rt`). The earlier sweeps had counted them as "static in both"
+  and as booted, since the harness gave Mesen the start of an NES too. **Both emulators agreed on a grey screen.**
+- **81 games read a place where their cartridge has nothing**, and got the RAM that an old header promises. *Friday the 13th* went another
+  way because of it. `tools/compare/sweep/no_ram.py` finds such games (`tools/boards/no_ram.txt`).
+- Three games for PAL and Dendy whose header doesn't say so, and *Venice Beach Volleyball*, whose old header names another board's mapper.
+
+**What it can't show.** The same picture is not the same machine: sound isn't compared, and 30 seconds with fixed buttons see little of a
+game. Agreement pins nothing, and the grey screens above are the proof. RAM starts at zero in both.
 
 ### 0.7 Boot sweep: the mappers left out before, and the earlier boot leads
 
