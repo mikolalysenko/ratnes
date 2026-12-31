@@ -1,0 +1,721 @@
+-- A PPU dot (without latch decay) neither reads nor modifies the write toggle `w` or the I/O latch
+-- while no access to `$2007` is under way (`idle`). Adapted directly from `crates/ppu/specs/Commute.antt`.
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_registers
+-- - https://www.nesdev.org/wiki/PPU_rendering
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌
+from Rattle.cart.specs.Cart use cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.types use Cart, Region
+from Rattle.ppu.specs.Background use
+    at_addr, bg_ale_body, bg_bus_ale, bg_bus_read, bg_fetch_body, bg_fetch_step, bg_idle_ale,
+    bg_land_on_step, bg_load_shifters, bg_names_ale, bg_names_ale_body, bg_names_read, bg_open_bus,
+    bg_open_bus_body, bg_read_body, bg_shift, bg_starts_early, bg_step_access, bg_stepped_v,
+    bg_tile_palette, bg_unused_body, bg_unused_nt_fetch, bus_only, pt_addr
+from Rattle.ppu.specs.Choice use cond_out
+from Rattle.ppu.specs.Commute use idle
+from Rattle.ppu.specs.Many use LatchState, end_from, latch_of, owned, ppu_dot
+from Rattle.ppu.specs.Pixel use
+    pixel_advance, pixel_capture, pixel_choose, pixel_colored, pixel_held, pixel_only, pixel_own_address,
+    pixel_show, pixel_step, pixel_step_body
+from Rattle.ppu.specs.Ppu use
+    conflict_vertical, dot_only, line_only, ppu_clear_flags, ppu_count_waits, ppu_end_dot, ppu_line_body,
+    ppu_open_bus, ppu_picture_body, ppu_pre_render_body, ppu_prefetch_body, ppu_reload_body,
+    ppu_reload_v, ppu_sprite_fetch_body, ppu_sprite_latch_body, ppu_tick, ppu_tick_blank,
+    ppu_tick_line, ppu_tick_mask, ppu_tick_picture, ppu_tick_pre_render, ppu_tick_prefetch, ppu_tick_sprite_fetch,
+    ppu_tick_sprite_latch, ppu_tick_visible, ppu_tick_visible_d0, ppu_visible_body, ppu_visible_d0_body
+from Rattle.ppu.specs.Sprites use
+    fetch_only, reverse_bits, spr_apply_counting_reset, spr_clear_body, spr_clear_step, spr_close_eval,
+    spr_copy_row, spr_copy_step, spr_eval_body, spr_eval_last, spr_eval_step, spr_fetch_body,
+    spr_fetch_oam, spr_fetch_oam_body, spr_fetch_pattern, spr_fetch_step, spr_first_dot, spr_in_range,
+    spr_inc_oam2_addr, spr_latch_row, spr_only, spr_pattern_addr, spr_pattern_body,
+    spr_pre_render_body, spr_pre_render_step, spr_restart_secondary, spr_secondary_byte,
+    spr_shift_one, spr_shift_steps, spr_show_secondary, spr_step_addr, spr_switch_body,
+    spr_switch_step, spr_turn_rows, spr_uses_primary, spr_visible_step, sprite_height_nat
+from Rattle.ppu.specs.Timing use
+    advance_dot_ppu, advance_dot_video, copy_horizontal, copy_vertical, region_timing, skip_last_dot
+from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌
+from native.List use get_or, set
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- ---- An idle chip ----
+
+-- The write toggle `w` together with the I/O latch state.
+abbrev pub WState : Type 0
+WState = Bool × LatchState
+
+abbrev pub w_latch_of : Ppu → WState
+w_latch_of ppu = (ppu.w, latch_of ppu)
+
+abbrev pub with_w_latch : Ppu → WState → Ppu
+with_w_latch ppu s = record ppu { w = s.0; io_latch = s.1.0; latch_age = s.1.1 }
+
+-- `ppu` with `w` and the latch `s`, no access under way and nothing for the latch to follow.
+abbrev pub lullw : Ppu → WState → Ppu
+lullw ppu s = record ppu {
+  w = s.0;
+  io_latch = s.1.0;
+  latch_age = s.1.1;
+  ppudata_read_pending = 0;
+  latch_follows = 0;
+  bg = record ppu.bg { next_access = 0 };
+}
+
+pub idle_is_lullw : (p : Ppu) → idle p ≡ true → p ≡ lullw p (w_latch_of p)
+idle_is_lullw p h =
+  let e1 : p.ppudata_read_pending ≡ 0 = grind only (h) in
+  let e2 : p.bg.next_access ≡ 0 = grind only (h) in
+  let e3 : p.latch_follows ≡ 0 = grind only (h) in
+  λ i. record p { ppudata_read_pending = e1 i; latch_follows = e3 i; bg = record p.bg { next_access = e2 i } }
+
+abbrev held : WState → (Ppu × Cart) → (Ppu × Cart)
+held s r = (lullw r.0 s, r.1)
+
+abbrev held-byte : WState → (Ppu × Cart × ℕ) → (Ppu × Cart × ℕ)
+held-byte s r = (lullw r.0 s, r.1, r.2)
+
+abbrev held-video : WState → (Ppu × Cart × Video) → (Ppu × Cart × Video)
+held-video s r = (lullw r.0 s, r.1, r.2)
+
+-- ---- The buses ----
+
+ale-lullw :
+  (p : Ppu) (s z : WState) (addr : ℕ) (c : Cart) →
+  bg_bus_ale (lullw p s) addr c ≡ held s (bg_bus_ale (lullw p z) addr c)
+unfolding bg_ale_body
+ale-lullw _ _ _ _ _ = refl
+
+-- What a read does with the byte that it gets, where no access is under way.
+abbrev read-with : Bool → Ppu → ℕ → Cart → (Ppu × Cart × ℕ)
+read-with stops ppu addr c =
+  let at = bit_or (bit_and addr 16128) ppu.addr_latch in
+  let low = bit_and (cond (ppu.bg.early && ltb addr 8192) ppu.v addr) 255 in
+  let byte = cond stops low (cart_ppu_read_val c at ppu.ciram) in
+  (record ppu { bg = record ppu.bg { addr_high = (at / 256) % 256 }; bus_data = byte },
+   cond stops c (cart_ppu_read_state c (bit_and at 16383)),
+   byte)
+
+read-idle :
+  (p : Ppu) (s : WState) (addr : ℕ) (c : Cart) →
+  let q = lullw p s in
+  bg_bus_read q addr c ≡ read-with (eqb q.mask_delay 1 && not q.mask_next_active) q addr c
+unfolding bg_read_body
+read-idle p s addr c = grind_qf
+
+read-lullw :
+  (p : Ppu) (s z : WState) (addr : ℕ) (c : Cart) →
+  bg_bus_read (lullw p s) addr c ≡ held-byte s (bg_bus_read (lullw p z) addr c)
+read-lullw p s z addr c = read-idle p s addr c ∙ ap (held-byte s) (sym (read-idle p z addr c))
+
+names-ale-lullw :
+  (p : Ppu) (s z : WState) (c : Cart) →
+  bg_names_ale (lullw p s) c ≡ held s (bg_names_ale (lullw p z) c)
+unfolding bg_names_ale_body bg_ale_body
+names-ale-lullw _ _ _ _ = refl
+
+names-read-lullw :
+  (p : Ppu) (s z : WState) (c : Cart) →
+  bg_names_read (lullw p s) c ≡ held-byte s (bg_names_read (lullw p z) c)
+names-read-lullw p s z c =
+  ap (λ (r : Ppu × Cart × ℕ). (record r.0 { io_latch = s.1.0 }, r.1, r.2)) (read-lullw p s z _ c)
+
+idle-ale-lullw :
+  (p : Ppu) (s z : WState) (c : Cart) →
+  bg_idle_ale (lullw p s) c ≡ held s (bg_idle_ale (lullw p z) c)
+unfolding bg_ale_body
+idle-ale-lullw _ _ _ _ = refl
+
+-- ---- The background's fetches ----
+
+-- The end of a tile's fetches, with `r` from the last read and `column` as `v` before it.
+abbrev tile-end : ℕ → ℕ → (Ppu × Cart × ℕ) → (Ppu × Cart)
+tile-end column dot r =
+  let p1 = record r.0 { bg = record r.0.bg { latch_hi = r.2 } } in
+  let p2 = cond (eqb p1.v_copy_delay 1) (bg_land_on_step p1 dot) (record p1 { v = bg_stepped_v p1 dot }) in
+  (bg_load_shifters p2 (bg_tile_palette p2 column), r.1)
+
+tile-end-lullw :
+  (column dot : ℕ) (r : Ppu × Cart × ℕ) (s : WState) →
+  tile-end column dot (held-byte s r) ≡ held s (tile-end column dot r)
+tile-end-lullw column dot r s =
+  let up : Ppu → Ppu = λ q. record q { bg = record q.bg { latch_hi = r.2 } } in
+  let p1 = up r.0 in
+  let q1 = up (lullw r.0 s) in
+  let e : cond (eqb p1.v_copy_delay 1) (bg_land_on_step q1 dot) (record q1 { v = bg_stepped_v q1 dot })
+      ≡ lullw (cond (eqb p1.v_copy_delay 1) (bg_land_on_step p1 dot) (record p1 { v = bg_stepped_v p1 dot })) s =
+    cond_out (eqb p1.v_copy_delay 1) (bg_land_on_step p1 dot) (record p1 { v = bg_stepped_v p1 dot })
+      (λ q. lullw q s) (bg_land_on_step q1 dot) (record q1 { v = bg_stepped_v q1 dot }) refl refl in
+  ap (λ (q : Ppu). (bg_load_shifters q (bg_tile_palette q column), r.1)) e
+
+fetch-lullw :
+  (p : Ppu) (s z : WState) (dot : ℕ) (c : Cart) →
+  bg_fetch_step (lullw p s) dot c ≡ held s (bg_fetch_step (lullw p z) dot c)
+unfolding bg_fetch_body
+fetch-lullw p s z dot c =
+  let step = bit_and dot 7 in
+  let low = pt_addr p in
+  let high = bit_and ((pt_addr p + 8) % 65536) 16383 in
+  let out : (Ppu × Cart) → (Ppu × Cart) = λ r. (bus_only (lullw p s) r.0, r.1) in
+  ap out
+    (cond_out (eqb step 1) _ _ (held s) _ _
+      (names-ale-lullw p s z c)
+    (cond_out (eqb step 2) _ _ (held s) _ _
+      (ap (λ (r : Ppu × Cart × ℕ). (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1)) (names-read-lullw p s z c))
+    (cond_out (eqb step 3) _ _ (held s) _ _
+      (ale-lullw p s z (at_addr p.v) c)
+    (cond_out (eqb step 4) _ _ (held s) _ _
+      (ap (λ (r : Ppu × Cart × ℕ). (record r.0 { bg = record r.0.bg { latch_at = r.2 } }, r.1)) (read-lullw p s z (at_addr p.v) c))
+    (cond_out (eqb step 5) _ _ (held s) _ _
+      (ale-lullw p s z low c)
+    (cond_out (eqb step 6) _ _ (held s) _ _
+      (ap (λ (r : Ppu × Cart × ℕ). (record r.0 { bg = record r.0.bg { latch_lo = r.2 } }, r.1)) (read-lullw p s z low c))
+    (cond_out (eqb step 7) _ _ (held s) _ _
+      (ale-lullw p s z high c)
+      (ap (tile-end p.v dot) (read-lullw p s z high c)
+        ∙ tile-end-lullw p.v dot (bg_bus_read (lullw p z) high c) s))))))))
+
+unused-lullw :
+  (p : Ppu) (s z : WState) (dot : ℕ) (c : Cart) →
+  bg_unused_nt_fetch (lullw p s) dot c ≡ held s (bg_unused_nt_fetch (lullw p z) dot c)
+unfolding bg_unused_body
+unused-lullw p s z dot c =
+  let keep : (Ppu × Cart × ℕ) → (Ppu × Cart) =
+    λ r. (record r.0 { bg = record r.0.bg { latch_nt = cond (eqb dot 338) r.2 r.0.bg.latch_nt } }, r.1) in
+  ap (λ (r : Ppu × Cart). (bus_only (lullw p s) r.0, r.1))
+    (cond_out (eqb (bit_and dot 1) 1) _ _ (held s) _ _ (names-ale-lullw p s z c) (ap keep (names-read-lullw p s z c)))
+
+open-bus-lullw :
+  (p : Ppu) (s z : WState) (dot : ℕ) (c : Cart) →
+  ppu_open_bus (lullw p s) dot c ≡ held s (ppu_open_bus (lullw p z) dot c)
+unfolding bg_open_bus_body bg_ale_body
+open-bus-lullw p s z dot c =
+  let out : (Ppu × Cart) → (Ppu × Cart) = λ r. (bus_only (lullw p s) r.0, r.1) in
+  let inner : bg_open_bus (lullw p s) dot c ≡ held s (bg_open_bus (lullw p z) dot c) =
+    ap out (cond_out (eqb (bit_and dot 1) 1) _ _ (held s) _ _ refl refl) in
+  ap out (cond_out (bg_starts_early p) _ _ (held s) _ _ inner refl)
+
+-- ---- The pixels ----
+
+shift-one-lullw :
+  (p : Ppu) (s : WState) (i : ℕ) (on : Bool) →
+  spr_shift_one (lullw p s) i on ≡ lullw (spr_shift_one p i on) s
+shift-one-lullw p s i on =
+  cond_out (not (get_or p.spr.active i false)) _ _ (λ q. lullw q s) _ _ refl
+    (cond_out on _ _ (λ q. lullw q s) _ _ refl refl)
+
+shift-lullw :
+  (n i : ℕ) (p : Ppu) (s : WState) (on : Bool) →
+  spr_shift_steps n i (lullw p s) on ≡ lullw (spr_shift_steps n i p on) s
+shift-lullw zero _ _ _ _ = refl
+shift-lullw (suc n) i p s on =
+  ap (λ q. spr_shift_steps n (i + 1) q on) (shift-one-lullw p s i on)
+  ∙ shift-lullw n (i + 1) (spr_shift_one p i on) s on
+
+advance-lullw :
+  (p : Ppu) (s : WState) (dot : ℕ) → pixel_advance (lullw p s) dot ≡ lullw (pixel_advance p dot) s
+advance-lullw p s dot =
+  let put : (Ppu × ℕ) → Ppu = λ r. record r.0 { pixel = record r.0.pixel { out = set r.0.pixel.out 1 r.1 } } in
+  let q = pixel_colored p in
+  let q1 = pixel_colored (lullw p s) in
+  ap put
+    (cond_out (leb 2 dot && leb dot 257) (pixel_choose q (dot - 2)) (q, 0)
+      (λ (r : Ppu × ℕ). (lullw r.0 s, r.1)) (pixel_choose q1 (dot - 2)) (q1, 0) refl refl)
+
+pixel-lullw :
+  (p : Ppu) (s : WState) (y dot : ℕ) (vid : Video) →
+  pixel_step (lullw p s) y dot vid ≡ (let r = pixel_step p y dot vid in (lullw r.0 s, r.1))
+unfolding pixel_step_body
+pixel-lullw p s y dot vid =
+  let go : Ppu → Ppu = λ q. cond (leb dot 256) (pixel_capture q) q in
+  let q = pixel_advance p dot in
+  let e : go (pixel_advance (lullw p s) dot) ≡ lullw (go q) s =
+    ap go (advance-lullw p s dot)
+    ∙ cond_out (leb dot 256) (pixel_capture q) q (λ x. lullw x s) (pixel_capture (lullw q s)) (lullw q s)
+        (shift-lullw 8 0 (pixel_held q) s q.rendering_active) refl in
+  let shown = cond (leb 5 dot) (pixel_show p y (dot - 5) vid) vid in
+  λ i. (pixel_only (lullw p s) (e i), shown)
+
+-- ---- The sprites' evaluation ----
+
+clear-lullw :
+  (p : Ppu) (s : WState) (dot : ℕ) → spr_clear_step (lullw p s) dot ≡ lullw (spr_clear_step p dot) s
+unfolding spr_clear_body
+clear-lullw p s dot =
+  let show : Ppu → Ppu = λ q. record q { spr = record q.spr { oam_read_latch = 255 } } in
+  let wipe : Ppu → Ppu = λ q. spr_inc_oam2_addr (record q { spr = record q.spr {
+    secondary_oam = set q.spr.secondary_oam (bit_and q.spr.oam2_addr 31) 255;
+    oam_read_latch = 255;
+  } }) in
+  let fin : Ppu → Ppu = λ q.
+    let p2 = record q { spr = record q.spr { eval_copy_step = 0; eval_end = false } } in
+    cond (eqb dot 64) (spr_restart_secondary p2) p2 in
+  let odd = eqb (bit_and dot 1) 1 in
+  let q = cond odd (show p) (wipe p) in
+  let e : fin (cond odd (show (lullw p s)) (wipe (lullw p s))) ≡ lullw (fin q) s =
+    ap fin (cond_out odd (show p) (wipe p) (λ x. lullw x s) (show (lullw p s)) (wipe (lullw p s)) refl refl)
+    ∙ cond_out (eqb dot 64) _ _ (λ x. lullw x s) _ _ refl refl in
+  ap (λ (x : Ppu). record (lullw p s) { spr = x.spr }) e
+
+eval-lullw :
+  (p : Ppu) (s : WState) (dot : ℕ) → spr_eval_step (lullw p s) dot ≡ lullw (spr_eval_step p dot) s
+unfolding spr_eval_body
+eval-lullw p s dot =
+  let judged = p.spr.oam_read_latch in
+  let at = bit_and p.spr.oam2_addr 31 in
+  let shows = p.spr.oam2_overflow || p.spr.eval_end in
+  let hit = eqb p.spr.eval_copy_step 0 && not p.spr.eval_end && spr_in_range p.scanline judged p.ctrl_out in
+  let copies = hit || not (eqb p.spr.eval_copy_step 0) in
+  let put : Ppu → Ppu = λ q. record q { spr = record q.spr {
+    oam_read_latch = cond shows (get_or q.spr.secondary_oam at 0) judged;
+    secondary_oam = cond shows q.spr.secondary_oam (set q.spr.secondary_oam at judged);
+    sprite0_in_next = cond (eqb dot 66) hit q.spr.sprite0_in_next;
+  } } in
+  let step : Ppu → Ppu = λ q. spr_step_addr (record q { spr = record q.spr { eval_copies = copies } }) copies in
+  let fin : Ppu → Ppu = λ q. cond (eqb dot 256) (spr_restart_secondary (spr_close_eval (step q) true)) (step q) in
+  let q1 = put (lullw p s) in
+  let q = put p in
+  let mid : cond copies (spr_copy_step q1) q1 ≡ lullw (cond copies (spr_copy_step q) q) s =
+    cond_out copies (spr_copy_step q) q (λ x. lullw x s) (spr_copy_step q1) q1 refl refl in
+  ap (spr_only (lullw p s))
+    (cond_out (eqb (bit_and dot 1) 1) _ _ (λ x. lullw x s) _ _ refl
+      (ap fin mid ∙ cond_out (eqb dot 256) _ _ (λ x. lullw x s) _ _ refl refl))
+
+eval-last-lullw :
+  (p : Ppu) (s : WState) (dot : ℕ) (early : Bool) →
+  spr_eval_last (lullw p s) dot early ≡ lullw (spr_eval_last p dot early) s
+eval-last-lullw p s dot early =
+  let even = eqb (bit_and dot 1) 0 in
+  let fin : Ppu → Ppu = λ q. record (cond even (spr_close_eval q true) q) {
+    oam_addr = cond even
+      ((p.oam_addr + 1) % 256)
+      (cond (early && ltb 65 dot)
+        (bit_or (bit_and p.oam_addr 252) (bit_and ((p.spr.eval_from + 1) % 256) 3))
+        q.oam_addr);
+  } in
+  let q = spr_eval_step p dot in
+  let e : cond even (spr_close_eval (lullw q s) true) (lullw q s) ≡ lullw (cond even (spr_close_eval q true) q) s =
+    cond_out even (spr_close_eval q true) q (λ x. lullw x s) (spr_close_eval (lullw q s) true) (lullw q s) refl refl in
+  ap fin (eval-lullw p s dot) ∙ (λ i. record (e i) { oam_addr = (fin q).oam_addr })
+
+visible-step-lullw :
+  (p : Ppu) (s : WState) (dot : ℕ) → spr_visible_step (lullw p s) dot ≡ lullw (spr_visible_step p dot) s
+visible-step-lullw p s dot =
+  ap (spr_only (lullw p s))
+    (cond_out (leb dot 64) _ _ (λ x. lullw x s) _ _ (clear-lullw p s dot)
+      (cond_out (eqb p.mask_delay 1 && not p.mask_next_active) _ _ (λ x. lullw x s) _ _
+        (eval-last-lullw p s dot p.bg.early)
+        (eval-lullw p s dot)))
+
+pre-render-step-lullw :
+  (p : Ppu) (s : WState) (dot : ℕ) →
+  spr_pre_render_step (lullw p s) dot ≡ lullw (spr_pre_render_step p dot) s
+unfolding spr_pre_render_body
+pre-render-step-lullw p s dot =
+  let counts = ltb dot 64 && eqb (bit_and dot 1) 0 in
+  let two : Ppu → Ppu = λ q.
+    cond (leb dot 64) (record q { spr = record q.spr { eval_copy_step = 0; eval_end = false } }) q in
+  let three : Ppu → Ppu = λ q.
+    let p3 = record q { spr = record q.spr { oam_read_latch = cond (leb dot 64) 255 (spr_secondary_byte q) } } in
+    cond (eqb dot 64 || eqb dot 256) (spr_restart_secondary p3) p3 in
+  let q1 = cond counts (spr_inc_oam2_addr p) p in
+  let e1 : cond counts (spr_inc_oam2_addr (lullw p s)) (lullw p s) ≡ lullw q1 s =
+    cond_out counts (spr_inc_oam2_addr p) p (λ x. lullw x s) (spr_inc_oam2_addr (lullw p s)) (lullw p s) refl refl in
+  let e2 : two (lullw q1 s) ≡ lullw (two q1) s = cond_out (leb dot 64) _ _ (λ x. lullw x s) _ _ refl refl in
+  let e3 : three (lullw (two q1) s) ≡ lullw (three (two q1)) s =
+    cond_out (eqb dot 64 || eqb dot 256) _ _ (λ x. lullw x s) _ _ refl refl in
+  ap (λ (x : Ppu). record (lullw p s) { spr = x.spr }) (ap (λ x. three (two x)) e1 ∙ ap three e2 ∙ e3)
+
+-- ---- The sprites' fetches ----
+
+fetch-oam-lullw :
+  (p : Ppu) (s : WState) (dot : ℕ) → spr_fetch_oam (lullw p s) dot ≡ lullw (spr_fetch_oam p dot) s
+unfolding spr_fetch_oam_body
+fetch-oam-lullw p s dot =
+  let slot = bit_and ((dot - 1) / 8) 7 in
+  let step = bit_and (dot - 1) 7 in
+  let byte = spr_secondary_byte p in
+  let show : Ppu → Ppu = λ q. record q { spr = record q.spr { oam_read_latch = byte } } in
+  let fin : Ppu → Ppu = λ q. record q { spr = record q.spr {
+    fetch_attr = cond (eqb step 2) (bit_and byte 227) q.spr.fetch_attr;
+    attr = cond (eqb step 2) (set q.spr.attr slot (bit_and byte 227)) q.spr.attr;
+    x = cond (not (eqb step 2) && eqb step 3) (set q.spr.x slot byte) q.spr.x;
+  } } in
+  ap (λ x. spr_only (lullw p s) (fin x))
+    (cond_out (not (eqb p.spr.eval_copy_step 0) && eqb (bit_and dot 1) 0) (spr_copy_step (show p)) _
+      (λ x. lullw x s) (spr_copy_step (show (lullw p s))) _ refl
+      (cond_out (ltb step 3 || eqb step 7) (spr_inc_oam2_addr (show p)) (show p)
+        (λ x. lullw x s) (spr_inc_oam2_addr (show (lullw p s))) (show (lullw p s)) refl refl))
+
+pattern-lullw :
+  (p : Ppu) (s z : WState) (dot : ℕ) (c : Cart) →
+  spr_fetch_pattern (lullw p s) dot c ≡ held s (spr_fetch_pattern (lullw p z) dot c)
+unfolding spr_pattern_body
+pattern-lullw p s z dot c =
+  let slot = bit_and ((dot - 1) / 8) 7 in
+  let step = bit_and (dot - 1) 7 in
+  let low = spr_pattern_addr p in
+  let addr = cond (ltb step 6) low (low + 8) in
+  let keep : (Ppu × Cart × ℕ) → (Ppu × Cart) = λ r.
+    let bits = cond (leb (sprite_height_nat r.0.ctrl_out) r.0.spr.fetch_row)
+      0
+      (cond (not (eqb (bit_and r.0.spr.fetch_attr 64) 0)) (reverse_bits r.2) r.2) in
+    (record r.0 { spr = record r.0.spr {
+       pat_lo = cond (eqb step 5) (set r.0.spr.pat_lo slot bits) r.0.spr.pat_lo;
+       pat_hi = cond (eqb step 5) r.0.spr.pat_hi (set r.0.spr.pat_hi slot bits);
+     } }, r.1) in
+  ap (λ (r : Ppu × Cart). (fetch_only (lullw p s) r.0, r.1))
+    (cond_out (eqb (bit_and step 1) 0) _ _ (held s) _ _
+      (ale-lullw p s z addr c)
+      (ap keep (read-lullw p s z addr c)))
+
+sprite-fetch-lullw :
+  (p : Ppu) (s z : WState) (dot : ℕ) (c : Cart) →
+  spr_fetch_step (lullw p s) dot c ≡ held s (spr_fetch_step (lullw p z) dot c)
+unfolding spr_fetch_body
+sprite-fetch-lullw p s z dot c =
+  let step = bit_and (dot - 1) 7 in
+  let mark : Ppu → Ppu = λ q. record q { spr = record q.spr {
+    is_zero = cond (eqb dot 257) (set q.spr.is_zero 0 q.spr.sprite0_in_next) q.spr.is_zero;
+  } } in
+  let turn : (Ppu × Cart) → (Ppu × Cart) = λ n.
+    (record n.0 {
+       t = cond (eqb dot 257 && false) (bit_or (bit_and n.0.t 31712) (bit_and (bit_and n.0.v n.0.t) 1055)) n.0.t;
+     }, n.1) in
+  let body : Ppu → (Ppu × Cart) = λ q.
+    let n = bg_names_ale q c in
+    cond (eqb step 0)
+      (turn n)
+      (cond (eqb step 2)
+        n
+        (cond (eqb step 1)
+          (let r = bg_names_read q c in (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1))
+          (cond (eqb step 3)
+            (let r = bg_names_read q c in (r.0, r.1))
+            (spr_fetch_pattern q dot c)))) in
+  let q = mark (spr_fetch_oam p dot) in
+  let to : (s1 : WState) → mark (spr_fetch_oam (lullw p s1) dot) ≡ lullw q s1 =
+    λ s1. ap mark (fetch-oam-lullw p s1 dot) in
+  let same : body (lullw q s) ≡ held s (body (lullw q z)) =
+    cond_out (eqb step 0) _ _ (held s) _ _ (ap turn (names-ale-lullw q s z c))
+    (cond_out (eqb step 2) _ _ (held s) _ _ (names-ale-lullw q s z c)
+    (cond_out (eqb step 1) _ _ (held s) _ _
+      (ap (λ (r : Ppu × Cart × ℕ). (record r.0 { bg = record r.0.bg { latch_nt = r.2 } }, r.1)) (names-read-lullw q s z c))
+    (cond_out (eqb step 3) _ _ (held s) _ _
+      (ap (λ (r : Ppu × Cart × ℕ). (r.0, r.1)) (names-read-lullw q s z c))
+      (pattern-lullw q s z dot c)))) in
+  let out : (Ppu × Cart) → (Ppu × Cart) = λ r. (fetch_only (lullw p s) r.0, r.1) in
+  ap out (ap body (to s) ∙ same ∙ ap (λ x. held s (body x)) (sym (to z)))
+
+-- ---- Rendering goes on or off ----
+
+turn-rows-lullw :
+  (p : Ppu) (s : WState) (addr : ℕ) (ends : Bool) →
+  spr_turn_rows (lullw p s) addr ends ≡ lullw (spr_turn_rows p addr ends) s
+turn-rows-lullw p s addr ends =
+  cond_out p.oam_prerender_copy _ _ (λ x. lullw x s) _ _
+    (cond_out ends _ _ (λ x. lullw x s) _ _ refl refl)
+    refl
+
+first-dot-lullw :
+  (p : Ppu) (s : WState) (dot : ℕ) → spr_first_dot (lullw p s) dot ≡ lullw (spr_first_dot p dot) s
+first-dot-lullw p s dot =
+  ap (spr_only (lullw p s))
+    (cond_out (leb 256 dot && ltb dot 320) _ _ (λ x. lullw x s) _ _ (fetch-oam-lullw p s dot) refl)
+
+switch-lullw :
+  (p : Ppu) (s : WState) (dot addr ptr : ℕ) →
+  spr_switch_step (lullw p s) dot addr ptr ≡ lullw (spr_switch_step p dot addr ptr) s
+unfolding spr_switch_body
+switch-lullw p s dot addr ptr =
+  let switching = eqb p.mask_delay 1 && cond p.mask_next_active (not p.rendering_active) p.rendering_active in
+  let turned = cond p.spr.row_turns (spr_copy_row p (p.oam_addr / 8) p.spr.oam2_addr) p in
+  let turned-same : cond p.spr.row_turns (spr_copy_row (lullw p s) (p.oam_addr / 8) p.spr.oam2_addr) (lullw p s) ≡ lullw turned s =
+    cond_out p.spr.row_turns _ _ (λ x. lullw x s) _ _ refl refl in
+  ap (spr_only (lullw p s))
+    (cond_out (switching && p.rendering_active) _ _ (λ x. lullw x s) _ _
+      (cond_out (p.spr.row_turns && not (spr_uses_primary p dot)) _ _ (λ x. lullw x s) _ _ refl refl)
+    (cond_out switching _ _ (λ x. lullw x s) _ _
+      (ap (λ x. spr_first_dot x dot) turned-same ∙ first-dot-lullw turned s dot)
+      (cond_out (not p.rendering_active && not (eqb p.spr.eval_copy_step 0) && eqb (bit_and dot 1) 0) _ _
+        (λ x. lullw x s) _ _ refl refl)))
+
+sprite-latch-lullw :
+  (p : Ppu) (s : WState) (dot shown : ℕ) (copying : Bool) (addr ptr : ℕ) →
+  ppu_tick_sprite_latch (lullw p s) dot shown copying addr ptr
+    ≡ lullw (ppu_tick_sprite_latch p dot shown copying addr ptr) s
+unfolding ppu_sprite_latch_body
+sprite-latch-lullw p s dot shown copying addr ptr =
+  let takes = p.rendering_active && eqb (bit_and dot 7) 2 in
+  let settle : Ppu → Ppu = λ q. record q { spr = record q.spr {
+    counting_reset_pending = cond (eqb p.mask_delay 1) p.mask_next_active p.rendering_active;
+  } } in
+  let two : Ppu → Ppu = λ q.
+    cond (eqb dot 339) (settle q)
+      (cond (eqb dot 340 && q.spr.counting_reset_pending) (spr_apply_counting_reset q) q) in
+  let switches = not p.rendering_active || eqb p.mask_delay 1 in
+  let three : Ppu → Ppu = λ q. cond switches (spr_switch_step q dot addr ptr) q in
+  let q1 = cond takes (spr_latch_row p shown copying) p in
+  let e1 : cond takes (spr_latch_row (lullw p s) shown copying) (lullw p s) ≡ lullw q1 s =
+    cond_out takes (spr_latch_row p shown copying) p (λ x. lullw x s)
+      (spr_latch_row (lullw p s) shown copying) (lullw p s) refl refl in
+  let e2 : two (lullw q1 s) ≡ lullw (two q1) s =
+    cond_out (eqb dot 339) _ _ (λ x. lullw x s) _ _ refl
+      (cond_out (eqb dot 340 && q1.spr.counting_reset_pending) _ _ (λ x. lullw x s) _ _ refl refl) in
+  let e3 : three (lullw (two q1) s) ≡ lullw (three (two q1)) s =
+    cond_out switches _ _ (λ x. lullw x s) _ _ (switch-lullw (two q1) s dot addr ptr) refl in
+  ap (spr_only (lullw p s)) (ap (λ x. three (two x)) e1 ∙ ap three e2 ∙ e3)
+
+reload-lullw :
+  (p : Ppu) (s : WState) (dot : ℕ) (pre access : Bool) →
+  ppu_reload_v (lullw p s) dot pre access ≡ lullw (ppu_reload_v p dot pre access) s
+unfolding ppu_reload_body
+reload-lullw p s dot pre access =
+  let copies = eqb dot 257 && p.bg.was_on in
+  let switches = p.bg.early && eqb p.mask_delay 1 in
+  let on = cond switches p.mask_next_active p.rendering_active in
+  let fin : Ppu → Ppu = λ q.
+    cond (pre && leb 280 dot && leb dot 304 && on) (cond access (conflict_vertical q) (copy_vertical q)) q in
+  let q = cond copies (copy_horizontal p) p in
+  let e1 : cond copies (copy_horizontal (lullw p s)) (lullw p s) ≡ lullw q s =
+    cond_out copies (copy_horizontal p) p (λ x. lullw x s) (copy_horizontal (lullw p s)) (lullw p s) refl refl in
+  let e2 : fin (lullw q s) ≡ lullw (fin q) s =
+    cond_out (pre && leb 280 dot && leb dot 304 && on) _ _ (λ x. lullw x s) _ _
+      (cond_out access _ _ (λ x. lullw x s) _ _ refl refl)
+      refl in
+  ap (λ (x : Ppu). record (lullw p s) { v = x.v; t = x.t }) (ap fin e1 ∙ e2)
+
+-- ---- The dots of a line ----
+
+line-start-lullw :
+  (p : Ppu) (s z : WState) (c : Cart) →
+  ppu_tick_visible_d0 (lullw p s) c ≡ held s (ppu_tick_visible_d0 (lullw p z) c)
+unfolding ppu_visible_d0_body
+line-start-lullw p s z c =
+  let show : (Ppu × Cart) → (Ppu × Cart) = λ r. (spr_show_secondary r.0, r.1) in
+  ap (λ (r : Ppu × Cart). (fetch_only (lullw p s) r.0, r.1))
+    (cond_out (not p.rendering_active) _ _ (held s) _ _ refl
+      (ap show
+        (cond_out (eqb p.scanline 0 && p.spr.counting_reset_pending) _ _ (held s) _ _
+          (unused-lullw p s z 340 c)
+          (idle-ale-lullw p s z c))))
+
+-- The rest of a dot of the picture after its pixel.
+abbrev picture-rest : Bool → ℕ → Cart → (Ppu × Video) → (Ppu × Cart × Video)
+picture-rest on dot c em =
+  let p1 = cond (eqb dot 1 && em.0.spr.counting_reset_pending) (spr_apply_counting_reset em.0) em.0 in
+  let f = bg_fetch_step (bg_shift p1) dot c in
+  cond on (spr_visible_step f.0 dot, f.1, em.1) (p1, c, em.1)
+
+picture-rest-lullw :
+  (on : Bool) (dot : ℕ) (c : Cart) (q : Ppu) (vid : Video) (s z : WState) →
+  picture-rest on dot c (lullw q s, vid) ≡ held-video s (picture-rest on dot c (lullw q z, vid))
+picture-rest-lullw on dot c q vid s z =
+  let resets = eqb dot 1 && q.spr.counting_reset_pending in
+  let start : Ppu → Ppu = λ x. cond resets (spr_apply_counting_reset x) x in
+  let go : Ppu → (Ppu × Cart × Video) = λ x.
+    let f = bg_fetch_step (bg_shift x) dot c in
+    cond on (spr_visible_step f.0 dot, f.1, vid) (x, c, vid) in
+  let to : (s1 : WState) → start (lullw q s1) ≡ lullw (start q) s1 =
+    λ s1. cond_out resets _ _ (λ x. lullw x s1) _ _ refl refl in
+  let a = start q in
+  let f = bg_fetch_step (bg_shift (lullw a z)) dot c in
+  let step : go (lullw a s) ≡ held-video s (go (lullw a z)) =
+    cond_out on _ _ (held-video s) _ _
+      (ap (λ (r : Ppu × Cart). (spr_visible_step r.0 dot, r.1, vid)) (fetch-lullw (bg_shift a) s z dot c)
+        ∙ (λ i. (visible-step-lullw f.0 s dot i, f.1, vid)))
+      refl in
+  ap go (to s) ∙ step ∙ ap (λ x. held-video s (go x)) (sym (to z))
+
+picture-lullw :
+  (p : Ppu) (s z : WState) (dot : ℕ) (c : Cart) (vid : Video) →
+  ppu_tick_picture (lullw p s) dot c vid ≡ held-video s (ppu_tick_picture (lullw p z) dot c vid)
+unfolding ppu_picture_body
+picture-lullw p s z dot c vid =
+  let rest = picture-rest p.rendering_active dot c in
+  let em = pixel_step p p.scanline dot vid in
+  ap (λ (r : Ppu × Cart × Video). (line_only (lullw p s) r.0, r.1, r.2))
+    (ap rest (pixel-lullw p s p.scanline dot vid)
+      ∙ picture-rest-lullw p.rendering_active dot c em.0 em.1 s z
+      ∙ ap (λ r. held-video s (rest r)) (sym (pixel-lullw p z p.scanline dot vid)))
+
+fetch-dot-lullw :
+  (p : Ppu) (s z : WState) (dot : ℕ) (c : Cart) →
+  ppu_tick_sprite_fetch (lullw p s) dot c ≡ held s (ppu_tick_sprite_fetch (lullw p z) dot c)
+unfolding ppu_sprite_fetch_body
+fetch-dot-lullw p s z dot c =
+  ap (λ (r : Ppu × Cart). (fetch_only (lullw p s) r.0, r.1))
+    (cond_out p.rendering_active _ _ (held s) _ _
+      (sprite-fetch-lullw (record p { oam_addr = 0 }) s z dot c)
+      refl)
+
+prefetch-lullw :
+  (p : Ppu) (s z : WState) (dot : ℕ) (c : Cart) →
+  ppu_tick_prefetch (lullw p s) dot c ≡ held s (ppu_tick_prefetch (lullw p z) dot c)
+unfolding ppu_prefetch_body
+prefetch-lullw p s z dot c =
+  let show : (Ppu × Cart) → (Ppu × Cart) =
+    λ r. (record r.0 { spr = record r.0.spr { oam_read_latch = spr_secondary_byte r.0 } }, r.1) in
+  ap (λ (r : Ppu × Cart). (fetch_only (lullw p s) r.0, r.1))
+    (cond_out p.rendering_active _ _ (held s) _ _
+      (ap show
+        (cond_out (leb dot 336) _ _ (held s) _ _
+          (fetch-lullw (bg_shift p) s z dot c)
+          (unused-lullw p s z dot c)))
+      refl)
+
+visible-lullw :
+  (p : Ppu) (s z : WState) (dot : ℕ) (c : Cart) (vid : Video) →
+  ppu_tick_visible (lullw p s) dot c vid ≡ held-video s (ppu_tick_visible (lullw p z) dot c vid)
+unfolding ppu_visible_body
+visible-lullw p s z dot c vid =
+  let with-vid : (Ppu × Cart) → (Ppu × Cart × Video) = λ r. (r.0, r.1, vid) in
+  let fetch : (Ppu × Video) → (Ppu × Cart × Video) = λ f.
+    let r = ppu_tick_sprite_fetch f.0 dot c in (r.0, r.1, f.1) in
+  let pixels : Ppu → (Ppu × Video) = λ q. cond (leb dot 260) (pixel_step q p.scanline dot vid) (q, vid) in
+  let f = pixels p in
+  let to : (s1 : WState) → pixels (lullw p s1) ≡ (lullw f.0 s1, f.1) =
+    λ s1. cond_out (leb dot 260) _ _ (λ (r : Ppu × Video). (lullw r.0 s1, r.1)) _ _
+      (pixel-lullw p s1 p.scanline dot vid) refl in
+  ap (λ (r : Ppu × Cart × Video). (line_only (lullw p s) r.0, r.1, r.2))
+    (cond_out (eqb dot 0) _ _ (held-video s) _ _
+      (ap with-vid (line-start-lullw p s z c))
+    (cond_out (leb dot 256) _ _ (held-video s) _ _
+      (picture-lullw p s z dot c vid)
+    (cond_out (leb dot 320) _ _ (held-video s) _ _
+      (ap fetch (to s)
+        ∙ (λ i. let r = fetch-dot-lullw f.0 s z dot c i in (r.0, r.1, f.1))
+        ∙ ap (λ r. held-video s (fetch r)) (sym (to z)))
+      (ap with-vid (prefetch-lullw p s z dot c)))))
+
+pre-render-lullw :
+  (p : Ppu) (s z : WState) (dot : ℕ) (c : Cart) →
+  ppu_tick_pre_render (lullw p s) dot c ≡ held s (ppu_tick_pre_render (lullw p z) dot c)
+unfolding ppu_pre_render_body
+pre-render-lullw p s z dot c =
+  let q = ppu_clear_flags p dot in
+  let start : Ppu → (Ppu × Cart) = λ x. (bg_step_access (spr_show_secondary x), c) in
+  let turned = spr_turn_rows q q.oam_addr false in
+  let f = bg_fetch_step (bg_shift (lullw q z)) dot c in
+  ap (λ (r : Ppu × Cart). (fetch_only (lullw q s) r.0, r.1))
+    (cond_out (not p.rendering_active) _ _ (held s) _ _ refl
+    (cond_out (eqb dot 0) _ _ (held s) _ _
+      (ap start (turn-rows-lullw q s q.oam_addr false)
+        ∙ ap (λ x. held s (start x)) (sym (turn-rows-lullw q z q.oam_addr false)))
+    (cond_out (leb dot 256) _ _ (held s) _ _
+      (ap (λ (r : Ppu × Cart). (spr_pre_render_step r.0 dot, r.1)) (fetch-lullw (bg_shift q) s z dot c)
+        ∙ (λ i. (pre-render-step-lullw f.0 s dot i, f.1)))
+    (cond_out (leb dot 320) _ _ (held s) _ _
+      (fetch-dot-lullw q s z dot c)
+      (prefetch-lullw q s z dot c)))))
+
+blank-lullw :
+  (p : Ppu) (s z : WState) (line dot : ℕ) (t : RegionTiming) (c : Cart) →
+  ppu_tick_blank (lullw p s) line dot t c ≡ held s (ppu_tick_blank (lullw p z) line dot t c)
+unfolding bg_ale_body
+blank-lullw p s z line dot t c =
+  let ends = eqb line t.post_render_line && ltb dot 2 && p.rendering_active in
+  let q = (bg_idle_ale (lullw p z) c).0 in
+  let turn : WState → Ppu = λ s1.
+    let x = (bg_idle_ale (lullw p s1) c).0 in
+    cond (ends && eqb dot 0) (spr_turn_rows x x.oam_addr true) (lullw p s1) in
+  let e : turn s ≡ lullw (turn z) s =
+    cond_out (ends && eqb dot 0) _ _ (λ x. lullw x s) _ _ (turn-rows-lullw q s q.oam_addr true) refl in
+  let r = ppu_tick_blank (lullw p s) line dot t c in
+  λ i. (record (fetch_only (lullw p s) (e i)) {
+      vblanks = r.0.vblanks;
+      vblank = r.0.vblank;
+      suppress_vbl = r.0.suppress_vbl;
+      oam_addr = r.0.oam_addr;
+    }, r.1)
+
+-- ---- The whole dot ----
+
+line-lullw :
+  (p : Ppu) (s z : WState) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid : Video) →
+  ppu_tick_line (lullw p s) line dot t c vid ≡ held-video s (ppu_tick_line (lullw p z) line dot t c vid)
+unfolding ppu_line_body
+line-lullw p s z line dot t c vid =
+  let copying = not (eqb p.spr.eval_copy_step 0) in
+  let latch : Ppu → Ppu = λ q. ppu_tick_sprite_latch q dot p.spr.oam_read_latch copying p.oam_addr p.spr.oam2_addr in
+  let after : Bool → (Ppu × Cart) → (Ppu × Cart) = λ pre r. ppu_open_bus (latch (ppu_reload_v r.0 dot pre false)) dot r.1 in
+  let after-same : (pre : Bool) (r r1 : Ppu × Cart) → r1 ≡ held s r → r ≡ held z r → after pre r1 ≡ held s (after pre r) =
+    λ pre r r1 hs hz.
+      let q = ppu_reload_v r.0 dot pre false in
+      let to : (s1 : WState) → latch (ppu_reload_v (lullw r.0 s1) dot pre false) ≡ lullw (latch q) s1 =
+        λ s1. ap latch (reload-lullw r.0 s1 dot pre false)
+          ∙ sprite-latch-lullw q s1 dot p.spr.oam_read_latch copying p.oam_addr p.spr.oam2_addr in
+      ap (after pre) hs
+      ∙ ap (λ x. ppu_open_bus x dot r.1) (to s)
+      ∙ open-bus-lullw (latch q) s z dot r.1
+      ∙ ap (λ x. held s (ppu_open_bus x dot r.1)) (sym (to z))
+      ∙ ap (λ x. held s (after pre x)) (sym hz) in
+  let vis = ppu_tick_visible (lullw p z) dot c vid in
+  let vis1 = ppu_tick_visible (lullw p s) dot c vid in
+  let hs = visible-lullw p s z dot c vid in
+  let hz = visible-lullw p z z dot c vid in
+  let seen = after-same false (vis.0, vis.1) (vis1.0, vis1.1)
+    (ap (λ (r : Ppu × Cart × Video). (r.0, r.1)) hs) (ap (λ (r : Ppu × Cart × Video). (r.0, r.1)) hz) in
+  let screen : vis1.2 ≡ vis.2 = ap (λ (r : Ppu × Cart × Video). r.2) hs in
+  let pre = after-same true (ppu_tick_pre_render (lullw p z) dot c) (ppu_tick_pre_render (lullw p s) dot c)
+    (pre-render-lullw p s z dot c) (pre-render-lullw p z z dot c) in
+  ap (λ (r : Ppu × Cart × Video). (dot_only (lullw p s) r.0, r.1, r.2))
+    (cond_out (ltb line t.visible_lines) _ _ (held-video s) _ _
+      (λ i. ((seen i).0, (seen i).1, screen i))
+    (cond_out (eqb line t.pre_render_line) _ _ (held-video s) _ _
+      (λ i. ((pre i).0, (pre i).1, vid))
+      (λ i. let r = blank-lullw p s z line dot t c i in (r.0, r.1, vid))))
+
+beam-lullw :
+  (q : Ppu) (s : WState) (t : RegionTiming) → advance_dot_ppu (lullw q s) t ≡ lullw (advance_dot_ppu q t) s
+beam-lullw q s t =
+  let nd = (q.dot + 1) % 65536 in
+  let nl = (q.scanline + 1) % 65536 in
+  cond_out (skip_last_dot t q) _ _ (λ x. lullw x s) _ _ refl
+    (cond_out (leb t.dots_per_line nd) _ _ (λ x. lullw x s) _ _
+      (cond_out (leb t.lines_per_frame nl) _ _ (λ x. lullw x s) _ _ refl refl)
+      refl)
+
+end-lullw :
+  (region : Region) (addr own : ℕ) (r : Ppu × Cart × Video) (s : WState) →
+  end_from region addr own (held-video s r) ≡ held-video s (end_from region addr own r)
+end-lullw region addr own r s =
+  let t = region_timing region in
+  let e = ppu_end_dot r.0 addr r.1 in
+  let m = ppu_tick_mask (owned own e.0) e.1 in
+  λ i. (beam-lullw m.0 s t i, m.1, advance_dot_video m.0 t r.2)
+
+-- A dot of an idle chip with another latch does the same and keeps that latch.
+dot-lullw :
+  (p : Ppu) (s z : WState) (c : Cart) (vid : Video) →
+  ppu_dot (lullw p s) c vid ≡ held-video s (ppu_dot (lullw p z) c vid)
+unfolding ppu_dot
+dot-lullw p s z c vid =
+  let t = region_timing p.region in
+  let q = ppu_count_waits p in
+  let own = pixel_own_address p in
+  let r = ppu_tick_line (lullw q z) p.scanline p.dot t c vid in
+  ap (end_from p.region p.oam_addr own) (line-lullw q s z p.scanline p.dot t c vid)
+  ∙ end-lullw p.region p.oam_addr own r s
+
+-- ---- One dot ----
+
+dot-kept :
+  (p : Ppu) (c : Cart) (vid : Video) → idle p ≡ true →
+  ppu_dot p c vid ≡ held-video (w_latch_of p) (ppu_dot p c vid)
+dot-kept p c vid h =
+  let z = w_latch_of p in
+  let same : ppu_dot (lullw p z) c vid ≡ ppu_dot p c vid = ap (λ q. ppu_dot q c vid) (sym (idle_is_lullw p h)) in
+  sym same ∙ dot-lullw p z z c vid ∙ ap (held-video z) same
+
+-- A dot, but for its decay, neither reads nor changes `w` or the latch of an idle chip.
+pub dot_ignores_w_latch :
+  (p : Ppu) (s : WState) (c : Cart) (vid : Video) → idle p ≡ true →
+  ppu_dot (with_w_latch p s) c vid ≡ (let r = ppu_dot p c vid in (with_w_latch r.0 s, r.1, r.2))
+dot_ignores_w_latch p s c vid h =
+  let z = w_latch_of p in
+  let e = idle_is_lullw p h in
+  ap (λ q. ppu_dot (with_w_latch q s) c vid) e
+  ∙ dot-lullw p s z c vid
+  ∙ ap (λ q. held-video s (ppu_dot q c vid)) (sym e)
+  ∙ ap (λ (r : Ppu × Cart × Video). (with_w_latch r.0 s, r.1, r.2)) (sym (dot-kept p c vid h))

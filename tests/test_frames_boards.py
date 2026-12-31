@@ -552,6 +552,15 @@ MMC3X_BOARDS = {
     "mapper 254 (masked WRAM)": (254, 0, 256, 128, mmc3x_regs(0xA001, 0xFF), TXSROM_ENDS, 7, TXSROM_FIRST, None),
 }
 
+# Mapper 188 (Karaoke Studio): writes at $8000-$FFFF with bus conflicts, toggling bit 4 (internal
+# ROM vs open bus / expansion) and bit 5 (mirroring); $6000-$7FFF reads microphone buttons.
+# https://www.nesdev.org/wiki/INES_Mapper_188
+KARAOKE_REGS = [
+    (page, 0xFF, 0xFF, bit4)
+    for page in (0x8000, 0xA000, 0xC000, 0xE000)
+    for bit4 in (0x10, 0x00)
+]
+
 
 class Compared(unittest.TestCase):
     """One image in blocks and cycle by cycle."""
@@ -650,6 +659,18 @@ class Boards(Compared):
                 with self.subTest(name=name, region=region):
                     self.both(board_rom(mapper, sub, prg, chr_, regs, ends, ram=ram, first=first, chr_ram=chr_ram),
                               *region)
+
+    def test_karaoke_and_oeka(self):
+        """Mapper 188 (Karaoke Studio, 128/256 KiB) and mapper 96 (Oeka Kids, 32 KiB CHR RAM)."""
+        images = {
+            "mapper 188 (128 KiB)": board_rom(188, 0, 128, 0, KARAOKE_REGS, ram=0, calls=(0x20, 0xC0)),
+            "mapper 188 (256 KiB)": board_rom(188, 0, 256, 0, KARAOKE_REGS, ram=0),
+            "mapper 96 (32 KiB CHR RAM)": board_rom(96, 0, 128, 0, anywhere(), ram=7, chr_ram=9),
+        }
+        for region in ((), ("--region", "pal")):
+            for name, rom in images.items():
+                with self.subTest(name=name, region=region):
+                    self.both(rom, *region)
 
     def test_counters_on_pal(self):
         """There the picture goes on by 3.2 dots a cycle, so a block ends elsewhere."""

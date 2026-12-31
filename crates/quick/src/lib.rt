@@ -23,6 +23,7 @@ pub mod pages;
 pub mod quiet;
 pub mod reads;
 pub mod rises;
+pub mod status;
 pub mod tiles24;
 pub mod tiles5;
 
@@ -102,6 +103,13 @@ pub struct Quick {
     /// Cycles from now in which nobody but the processor has a say: neither a chip nor the cartridge
     /// moves an interrupt line or asks for a byte, and no vertical blank begins.
     left: u32,
+    /// Nonzero while the program is polling `$2002`: it has read `$2002` at least `MANY` times in a row
+    /// within `NEAR` cycles during visible rendering, and recently.
+    asks: u32,
+    /// Consecutive `$2002` reads within `NEAR` cycles during visible rendering (capped at `MANY`).
+    reads: u32,
+    /// CPU cycle counter at the last `$2002` read counted into `reads`.
+    last: u64,
     /// If `Output::want_audio`, the sound chip's levels in each cycle, in runs of equal ones. They come
     /// after those in `Output::audio`, which gets no more of them. The host takes them away.
     pub heard: Vec<Held>,
@@ -109,9 +117,17 @@ pub struct Quick {
 
 impl Quick {
     pub fn new() -> Quick {
-        Quick { map: pages::nothing(), owed: 0, behind: 0, left: 0, heard: Vec::new() }
+        Quick { map: pages::nothing(), owed: 0, behind: 0, left: 0, asks: 0, reads: 0, last: 0, heard: Vec::new() }
     }
 }
+
+/// After this many other single cycles, stop assuming the program is polling `$2002`.
+const ASKS: u32 = 60;
+/// A program that reads `$2002` this many times in a row, each within `NEAR` cycles of the last,
+/// is polling it.
+const MANY: u32 = 3;
+/// Maximum CPU cycles between consecutive `$2002` reads in a polling loop.
+const NEAR: u64 = 64;
 
 /// `Nes::run_frame`, but that the sound goes to [`Quick::heard`]. A cartridge that `pages::find` can't
 /// map is left to it.
@@ -177,7 +193,9 @@ fn run_loop_wired(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wirin
 {
     quick.owed = 0;
     quick.behind = 0;
-    look_ahead_irq(nes, quick, input, wiring.lines.irq);
+    quick.asks = 0;
+    quick.reads = 0;
+    look_ahead_irq(nes, quick, input, wiring.lines.irq, wiring.lines.ppu);
     let frame = nes.counters.vblanks;
     while nes.counters.vblanks == frame {
         advance_wired(nes, quick, input, wiring, out);
@@ -214,7 +232,7 @@ pub fn advance_wired(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wi
         → specs.to_go quick.new nes.new input < specs.to_go quick.old nes.old input
     }
 {
-    go_on(nes, quick, input, wiring.lines.irq, out);
+    go_on(nes, quick, input, wiring.lines.irq, wiring.lines.ppu, out);
     step_wired(nes, quick, input, wiring, out);
 }
 
@@ -222,17 +240,19 @@ pub fn advance_wired(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wi
 /// last line that has begun. From there one can look further ahead on a board that counts in the lines and
 /// waits for its interrupt (`rises::expects`): from dot 1 on an MMC3, and from dot 0 on an MMC5, for which that
 /// dot counts already, and on a TC0690. The same goes for one that has stopped to wait (`reopened`).
-fn go_on(nes: &mut Nes, quick: &mut Quick, input: Input, ext_irq: bool, out: &mut Output)
-    requires ahead { specs.AheadIrq ext_irq quick.old nes.old input }
-    ensures ahead { specs.AheadIrq ext_irq quick.new nes.new input }
+fn go_on(nes: &mut Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: u8, out: &mut Output)
+    requires ahead { specs.AheadIrq ext_irq ppu_id quick.old nes.old input }
+    ensures ahead { specs.AheadIrq ext_irq ppu_id quick.new nes.new input }
     ensures stands { specs.real quick.new nes.new out.new ≡ specs.real quick.old nes.old out.old }
     ensures count { nes.new.counters.vblanks ≡ nes.old.counters.vblanks }
     ensures closer { specs.to_go quick.new nes.new input ≤ specs.to_go quick.old nes.old input }
 {
-    if quick.owed == 0 || quick.left >= block::LONGEST {
+    if quick.owed == 0 {
         return;
     }
-    if !rises::expects(&nes.cart) && !reopened(nes, quick) {
+    if (quick.asks == 0 || quick.map.status_until != 0 || quick.left == 0)
+        && (quick.left >= block::LONGEST || (!rises::expects(&nes.cart) && !reopened(nes, quick)))
+    {
         return;
     }
     let turn = rises::last_line(nes, quick.owed, clocks::follows(&nes.cart));
@@ -242,7 +262,7 @@ fn go_on(nes: &mut Nes, quick: &mut Quick, input: Input, ext_irq: bool, out: &mu
     lag::picture(nes, turn.cycles, out);
     lag::partway(nes, turn.until, out);
     quick.owed -= turn.cycles;
-    look_from(nes, quick, input, ext_irq);
+    look_from(nes, quick, input, ext_irq, ppu_id);
 }
 
 /// Whether a longer block can start at a line's start because a board that counts in the lines doesn't limit
@@ -290,7 +310,7 @@ fn step_wired(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wiring, o
         → specs.to_go quick.new nes.new input < specs.to_go quick.old nes.old input
     }
 {
-    if run_block(nes, quick, input) {
+    if run_block(nes, quick, input, out) {
         return;
     }
     if try_copy(nes, quick, input, wiring, out) {
@@ -300,10 +320,38 @@ fn step_wired(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wiring, o
         return;
     }
     settle(nes, quick, out);
+    let poll = note_poll(nes, quick.asks, quick.reads, quick.last);
+    quick.asks = poll.0;
+    quick.reads = poll.1;
+    quick.last = poll.2;
     let lines = wiring.at(nes);
     nes.cycle_lines(input, lines, out);
     hear(&mut quick.heard, out);
-    look_ahead_irq(nes, quick, input, wiring.lines.irq);
+    look_ahead_irq(nes, quick, input, wiring.lines.irq, wiring.lines.ppu);
+}
+
+/// Tracks repeated `$2002` reads during visible rendering so blocks enable status caching only
+/// while the program polls `$2002`.
+fn note_poll(nes: &Nes, asks: u32, reads: u32, last: u64) -> (u32, u32, u64) {
+    let mut next_asks = asks.saturating_sub(1);
+    let mut next_reads = reads;
+    let mut next_last = last;
+    if nes.ppu.scanline < 240 && nes.ppu.rendering_active {
+        let pins = nes.cpu.pins();
+        if !pins.write && (pins.addr & 0xE007) == 0x2002 {
+            let now = nes.counters.cycles;
+            next_reads = if now.wrapping_sub(last) <= NEAR {
+                if reads < MANY { reads + 1 } else { MANY }
+            } else {
+                1
+            };
+            next_last = now;
+            if next_reads >= MANY {
+                next_asks = ASKS;
+            }
+        }
+    }
+    (next_asks, next_reads, next_last)
 }
 
 /// Lets both chips catch up.
@@ -351,23 +399,24 @@ fn look_ahead(nes: &Nes, quick: &mut Quick, input: Input)
     ensures settled { (quick.new.owed ≡ 0) × (quick.new.behind ≡ 0) }
     ensures heard { quick.new.heard ≡ quick.old.heard }
     ensures ahead { specs.Ahead quick.new nes.now input }
+    ensures no_status { 0 < quick.new.left → quick.new.map.status_until ≡ 0 }
 {
-    look_from(nes, quick, input, false);
+    look_from(nes, quick, input, false, 1);
 }
 
-/// [`look_ahead`], with an external IRQ line (`Wires::irq`).
-fn look_ahead_irq(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool)
+/// [`look_ahead`], with an external IRQ line (`Wires::irq`) and PPU identifier (`Wires::ppu`).
+fn look_ahead_irq(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: u8)
     requires settled { (quick.old.owed ≡ 0) × (quick.old.behind ≡ 0) }
     ensures settled { (quick.new.owed ≡ 0) × (quick.new.behind ≡ 0) }
     ensures heard { quick.new.heard ≡ quick.old.heard }
-    ensures ahead { specs.AheadIrq ext_irq quick.new nes.now input }
+    ensures ahead { specs.AheadIrq ext_irq ppu_id quick.new nes.now input }
 {
-    look_from(nes, quick, input, ext_irq);
+    look_from(nes, quick, input, ext_irq, ppu_id);
 }
 
 /// The same with the chips behind, each from where it stands. The cycles that the picture chip owes may not
 /// have a vertical blank in them.
-fn look_from(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool)
+fn look_from(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: u8)
     requires owing {
         0 < quick.old.owed
         → specs.Far (quick.old.owed * (specs.timing_spec nes.now.region).cpu_div) nes.now
@@ -376,7 +425,7 @@ fn look_from(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool)
         (quick.new.owed ≡ quick.old.owed) × (quick.new.behind ≡ quick.old.behind)
         × (quick.new.heard ≡ quick.old.heard)
     }
-    ensures ahead { specs.AheadIrq ext_irq quick.new nes.now input }
+    ensures ahead { specs.AheadIrq ext_irq ppu_id quick.new nes.now input }
 {
     quick.left = 0;
     if ext_irq || input.reset || nes.reset_held || !nes.cpu.sync() {
@@ -395,14 +444,67 @@ fn look_from(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool)
         return;
     }
     quick.map = pages::find(&nes.cart, nes.apu.irq() || nes.cart.irq());
+    let st = status_for(nes, quick.owed, left, quick.asks, ppu_id);
+    quick.map.status = st.0;
+    quick.map.status_until = st.1;
     quick.left = left;
 }
 
+/// What `$2002` reads as and for how many of `left` cycles from the processor's place, when polling
+/// is active (`asks != 0`) and the PPU has no 2C05 identifier (`ppu_id == 0`).
+fn status_for(nes: &Nes, owed: u32, left: u32, asks: u32, ppu_id: u8) -> (u8, u32)
+    ensures sem { specs.StatusCache nes.now owed left result }
+    ensures plain { 0 < result.1 → ppu_id ≡ 0 }
+{
+    if asks == 0 {
+        return (0, 0);
+    }
+    if ppu_id != 0 {
+        return (0, 0);
+    }
+    let st = status::steady(nes);
+    let su = st.1.saturating_sub(owed);
+    let until = if su < left { su } else { left };
+    (st.0, until)
+}
+
+/// Updates `quick` (and catches up the picture chip if `$2002` was polled) after a block.
+fn finish_block(nes: &mut Nes, quick: &mut Quick, cycles: u32, polled: u32, out: &mut Output)
+    requires fits {
+        (0 < cycles) × (cycles ≤ quick.old.left)
+        × (quick.old.owed + quick.old.left < 2 ^ 32)
+        × (quick.old.behind + quick.old.left < 2 ^ 32)
+        × (polled ≤ cycles)
+        × (quick.old.map.status_until ≡ 0 → polled ≡ 0)
+    }
+    ensures sem { specs.BlockTail cycles polled nes.old quick.old out.old nes.new quick.new out.new }
+{
+    quick.behind += cycles;
+    if quick.map.status_until == 0 {
+        quick.owed += cycles;
+        quick.left -= cycles;
+        return;
+    }
+    if polled != 0 {
+        lag::picture(nes, quick.owed + (polled - 1), out);
+        lag::asked(nes, out);
+        quick.owed = cycles - polled;
+        quick.left = 0;
+        quick.map.status_until = 0;
+        return;
+    }
+    let su = quick.map.status_until.saturating_sub(cycles);
+    quick.owed += cycles;
+    quick.left -= cycles;
+    quick.map.status_until = su;
+}
+
 /// Runs a block of instructions, if one can start here.
-fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> bool
+fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output) -> bool
     requires room { (quick.old.owed + quick.old.left < 2 ^ 32) × (quick.old.behind + quick.old.left < 2 ^ 32) }
     ensures none { result ≡ false → (nes.new ≡ nes.old) × (quick.new ≡ quick.old) }
-    ensures some { result ≡ true → specs.Blocked nes.old quick.old input nes.new quick.new }
+    ensures out_kept { result ≡ false → out.new ≡ out.old }
+    ensures some { result ≡ true → specs.Blocked nes.old quick.old out.old input nes.new quick.new out.new }
 {
     if quick.left < block::LONGEST {
         return false;
@@ -418,8 +520,6 @@ fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> bool
     }
     block::hold_lines(&mut nes.cpu, nmi, irq);
     lag::follow(nes, &quick.map, ran, quick.behind, input);
-    quick.owed += ran.cycles;
-    quick.behind += ran.cycles;
-    quick.left -= ran.cycles;
+    finish_block(nes, quick, ran.cycles, ran.polled, out);
     true
 }
