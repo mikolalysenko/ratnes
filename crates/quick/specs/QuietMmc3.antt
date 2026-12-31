@@ -1,0 +1,2110 @@
+-- Sharp interrupt-quiet bounds for an MMC3 that counts cycles (`src/rises.rt`).
+--
+-- Extends `crates/ppu/specs/Rises.antt` and `crates/nes/specs/Rising.antt` in five ways without touching
+-- other crates:
+-- 1. Works for four-screen mirroring as well (`bytes_mmc3`, without `look::covers`).
+-- 2. At line start (dot 0 or dot 1): exact rise dots (line 240 dot 0 when tiles and sprites share a half;
+--    dot 325 when tiles are high and sprites low; dot 261 otherwise), 8x16 all-even sprites (`Monotone`,
+--    at most 1 clock/line), 8x16 mixed sprites (at most 4 clocks/line via `line_in_joined`), and `!a12_last`.
+-- 3. Mid-line visible and pre-render background fetches (`1..=256` / `2..=256`).
+-- 4. Mid-line sprite fetches (`257..=320`, via `SpriteAt`) continuing through `321..=340`.
+-- 5. Mid-line end-of-line fetches (`321..=339`).
+--
+-- References:
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+-- - https://www.nesdev.org/wiki/PPU_OAM#Byte_1
+
+from Prim.Native.Nat use suc, zero, ℕ, min, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Addressing use bank_offset, read_chr
+from Rattle.cart.specs.Boards use
+    mmc3_chr_bank, mmc3_clock_irq, mmc3_cpu_clock, mmc3_is_mcacc, mmc3_watch_rise
+from Rattle.cart.specs.Cart use cart_ciram_index, cart_irq, cart_ppu_addr, cart_ppu_read_val
+from Rattle.cart.specs.Hush use Mmc3Needs, hush_line, hush_raised, needs_clock
+from Rattle.cart.specs.Iterate use iterate_keeps
+from Rattle.cart.specs.ManyCounters use mmc3_clocks, mmc3_clocks_eq, mmc3_clocks_is
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.specs.Mmc3x use
+    mmc3x_in_chr_ram, mmc3x_plain_chr_ram, mmc3x_ppu_read_chr, mmc3x_rom_page, mmc3x_wired_ppu
+from Rattle.cart.specs.Range use ByteList, read_chr_lt
+from Rattle.cart.specs.Sides use
+    Kept, board_mmc3, board_mmc3_with, cart_beside_none, hosted_addr, hosted_beside, hosted_irq,
+    hosted_self, hosted_uncounted, hosted_with, kept_none, kept_uncounted, mmc3_hosted, uncounted,
+    uncounted_sided, with_mmc3, worked
+from Rattle.cart.types use
+    Board, Cart, Dendy, Mirroring, Ntsc, Pal, Region, board-mmc3-Mmc3 as Mmc3
+from Rattle.nes.specs.Along use given_few, given_grows
+from Rattle.nes.specs.Blocks use worked-aside
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.Dots use Counts, after_dots
+from Rattle.nes.specs.Hushed use Hushed, Quiet, quiet-apart
+from Rattle.nes.specs.Picture use dots-apart, picture
+from Rattle.nes.specs.Rising use hushed_low, pending-beside
+from Rattle.nes.specs.Woven use between, due, given, woven_skips, woven_tick_more
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Background use nt_addr, pt_addr
+from Rattle.ppu.specs.Choice use
+    and_false, and_true, below_eight, cond_holds, cond_off, cond_on, elim_bool, eqb_no, leb_no, leb_yes
+from Rattle.ppu.specs.Columns use line_window, nt_addr_small, picture_line, take_columns
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add, iter_dot_one, settled_is_idle
+from Rattle.ppu.specs.Crowded use evaluation
+from Rattle.ppu.specs.Ends use EndAt, asked_at, end_dot_on_bus, first_dot, in_picture, skips_last
+from Rattle.ppu.specs.Evaluation use Found, evaluated, evaluated_by, found_on, look_at, look_at_all, on_line
+from Rattle.ppu.specs.Forget use EightSlots, Going, crossed, found_by, line_keeps, next_going
+from Rattle.ppu.specs.Levels use
+    Answers, a12_name, a12_on_bus, a12_sprite_high, a12_tile, small_sprites, tall_sprites
+from Rattle.ppu.specs.Line use start_is_ready
+from Rattle.ppu.specs.LineCounters use
+    Mmc3Counts, clocks-keep, high-waits, mmc3_counts, mmc3_skips_short, mmc3_watches, raw-seen,
+    same-kind, short-low, with-chip
+from Rattle.ppu.specs.Loads use
+    SpriteAt, at_sprite, entry_byte, entry_of, last_pixels, sprite_dot_on_bus, sprite_place, sprite_row
+from Rattle.ppu.specs.Many use decay_dots_zero, ppu_dot, settled
+from Rattle.ppu.specs.Ppu use ppu_tick
+from Rattle.ppu.specs.Pipeline use painted
+from Rattle.ppu.specs.Plain use plain_columns, plain_window
+from Rattle.ppu.specs.Rises use Grows, Halved, Meter, Slow, Up, tall
+from Rattle.ppu.specs.Sprites use spr_show_secondary, sprite_pattern_addr
+from Rattle.ppu.specs.Tiles use Bytes, Wide, settled_shows
+from Rattle.ppu.specs.Timing use region_timing
+from Rattle.ppu.specs.Units use Fetches, chip, chip_settled, judge_dots, paint_dots, raise
+from Rattle.ppu.specs.Watch use
+    OnWay, SkipsShort, Watches, a12, arrive, column_turns, columns_in_turns, dot_levels, dot_levels_add,
+    dot_levels_suc, dot_levels_zero, joined_sprites, line_in_joined, line_joined, line_level, next-step,
+    pulse, rest_joined, see, see_stays, sprite_high, tiles_high, turn
+from Rattle.ppu.specs.Weave use
+    Fetching, InLine, Speaks, Weaves, ahead_fetches, fetches_in_line, fetching_from, in_line, seen_fetches,
+    unseen_fetches, weave, weaves_on
+from Rattle.ppu.specs.Whole use Ready, drawn_line, drawn_next, line_ready, loads_at, next_ready, plain_rest, whole_line
+from Rattle.ppu.specs.Woven use
+    clocked, clocked_steps, grown, own_steps, own_steps_zero, woven_dot, woven_dot_add, woven_dot_suc,
+    woven_dot_zero, woven_tick, woven_ticks_are_dots
+from Rattle.ppu.specs.WovenLine use answers-here, line-by
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.Line use Starts
+from Rattle.quick.specs.QuietCounter use FitsMmc3
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_or, bit_xor, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.Bits use bit_and-bit_or_distrib_right, bit_and-eq-zero, bit_and-le_right, bit_and-zero, bit_and_assoc, bit_and_comm
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length-replicate, length-set, replicate, set
+from std.Bool use true≢false
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Bytes from any MMC3-hosted board (including TxSROM, Mmc3x, four-screen) ----
+
+pub bytes_mmc3 :
+  (p : Ppu) (c : Cart) → mmc3_hosted c.board ≡ true →
+  ByteList c.rom.chr → ByteList c.chr_ram → ByteList c.vram → ByteList p.ciram → Bytes p c
+bytes_mmc3 p c host chr ram four names a _ =
+  let Byte : ℕ → Type 0 = λ x. x < 256 in
+  let at : ℕ = bit_and a 16383 in
+  let wide : Bool =
+    elim c.rom.header.mirroring [ Mirroring.FourScreen ↦ leb 4096 (length c.vram) | _ ↦ false ] in
+  let own : ℕ = get_or c.vram (bit_and at 4095) 0 in
+  let nil_bytes : ByteList [] = λ _. omega in
+  elim c.board as (λ (k : Board). mmc3_hosted k ≡ true → Byte (cart_ppu_read_val (record c { board = k }) a p.ciram)) [
+    Board.Mmc3 b ↦ λ _.
+      let k = record c { board = Board.Mmc3 b } in
+      let pattern : Byte (read_chr c.rom.chr c.chr_ram 1024 (mmc3_chr_bank b at) at) =
+        read_chr_lt c.rom.chr c.chr_ram 1024 (mmc3_chr_bank b at) at chr ram in
+      let name : Byte (cond wide own (get_or p.ciram (cart_ciram_index k at) 0)) =
+        cond_holds Byte wide own (get_or p.ciram (cart_ciram_index k at) 0) (four (bit_and at 4095)) (names (cart_ciram_index k at)) in
+      cond_holds Byte (ltb at 8192) _ _ pattern name
+    | Board.Txsrom b ↦ λ _.
+      let k = record c { board = Board.Txsrom b } in
+      let pattern : Byte (read_chr c.rom.chr c.chr_ram 1024 (bit_and (mmc3_chr_bank b.mmc3 at) 127) at) =
+        read_chr_lt c.rom.chr c.chr_ram 1024 (bit_and (mmc3_chr_bank b.mmc3 at) 127) at chr ram in
+      let name : Byte (cond wide own (get_or p.ciram (cart_ciram_index k at) 0)) =
+        cond_holds Byte wide own (get_or p.ciram (cart_ciram_index k at) 0) (four (bit_and at 4095)) (names (cart_ciram_index k at)) in
+      cond_holds Byte (ltb at 8192) _ _ pattern name
+    | Board.Mmc3x b ↦ λ _.
+      let k = record c { board = Board.Mmc3x b } in
+      let page = mmc3_chr_bank b.mmc3 (mmc3x_wired_ppu b at) in
+      let pattern : Byte (mmc3x_ppu_read_chr b c.rom.chr c.chr_ram at) =
+        cond_holds Byte (not (mmc3x_in_chr_ram b page))
+          (read_chr c.rom.chr c.chr_ram 1024 (mmc3x_rom_page b page at) at)
+          (cond (mmc3x_plain_chr_ram b) (read_chr [] c.chr_ram 8192 0 at) (read_chr [] c.chr_ram 1024 page at))
+          (read_chr_lt c.rom.chr c.chr_ram 1024 (mmc3x_rom_page b page at) at chr ram)
+          (cond_holds Byte (mmc3x_plain_chr_ram b)
+            (read_chr [] c.chr_ram 8192 0 at) (read_chr [] c.chr_ram 1024 page at)
+            (read_chr_lt [] c.chr_ram 8192 0 at nil_bytes ram)
+            (read_chr_lt [] c.chr_ram 1024 page at nil_bytes ram)) in
+      let name : Byte (cond wide own (get_or p.ciram (cart_ciram_index k at) 0)) =
+        cond_holds Byte wide own (get_or p.ciram (cart_ciram_index k at) 0) (four (bit_and at 4095)) (names (cart_ciram_index k at)) in
+      cond_holds Byte (ltb at 8192) _ _ pattern name
+    | _ ↦ λ bad. absurd (true≢false (sym bad))
+  ] host
+
+-- ---- Endpoint bridge to Hushed ----
+
+abbrev Sided : Cart → Type 0
+Sided c = uncounted c.board ≡ true
+
+beside-leaves : (j : ℕ) (c : Cart) → Sided c → Sided (cart_beside j c) × (cart_irq (cart_beside j c) ≡ cart_irq c)
+beside-leaves j c two =
+  elim c.board as (λ (k : Board). uncounted k ≡ true
+      → Sided (cart_beside j (record c { board = k }))
+        × (cart_irq (cart_beside j (record c { board = k })) ≡ cart_irq (record c { board = k }))) [
+    Board.Mmc3 b ↦ λ _. (refl, pending-beside j b)
+    | Board.Txsrom b ↦ λ _. (refl, pending-beside j b.mmc3)
+    | Board.Mmc3x b ↦ λ _. (refl, pending-beside j b.mmc3)
+    | _ ↦ λ s. (cc only (s), cc only (s))
+  ] two
+
+tick-sided : (p : Ppu) (c : Cart) (vid : Video) → Sided c → Sided (ppu_tick p c vid).1
+tick-sided p c vid two =
+  let s : Cart → Cart = worked 0 c.prg_ram in
+  let kept : Kept c (ppu_tick p c vid).1 =
+    (dots-apart (Kept c) s ((worked-aside c 0 c.prg_ram s (uncounted_sided c.board two) (λ _ _. refl)).0 0)
+      1 1 0 (p, c, vid, 0) (kept_none c)).1 in
+  kept_uncounted c (ppu_tick p c vid).1 kept two
+
+tick-up : (p : Ppu) (c : Cart) (vid : Video) → Sided c → cart_irq c ≡ true → cart_irq (ppu_tick p c vid).1 ≡ true
+tick-up p c vid two up =
+  let q : Quiet 1 1 true (ppu_tick p c vid).1 =
+    (dots-apart (Quiet 1 1 true) (λ k. k) (quiet-apart 1 0 true) 1 1 0 (p, c, vid, 0)
+      (uncounted_sided c.board two, hush_raised 1 c two up)).1 in
+  hush_line 1 1 true (ppu_tick p c vid).1 q.0 q.1
+
+abbrev Leaves : (ℕ → Cart → Cart) → Type 0
+Leaves own = (j : ℕ) (c : Cart) → Sided c → Sided (own j c) × (cart_irq (own j c) ≡ cart_irq c)
+
+woven-sided :
+  (own : ℕ → Cart → Cart) → Leaves own → (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Sided c →
+  Sided (woven_tick own n p c vid).1
+unfolding woven_tick
+woven-sided own leaves zero p c vid two = two
+woven-sided own leaves (suc n) p c vid two =
+  let t = woven_tick own n p c vid in
+  let last : Sided (ppu_tick t.0 (own n t.1) t.2).1 =
+    tick-sided t.0 (own n t.1) t.2 (leaves n t.1 (woven-sided own leaves n p c vid two)).0 in
+  subst (λ (y : Ppu × Cart × Video). Sided y.1) (sym (woven_tick_more own n p c vid)) last
+
+woven-low :
+  (own : ℕ → Cart → Cart) → Leaves own → (e n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Sided c →
+  cart_irq (woven_tick own (n + e) p c vid).1 ≡ false →
+  cart_irq (woven_tick own n p c vid).1 ≡ false
+woven-low own leaves zero n p c vid two down =
+  let same : n ≡ n + zero = omega in
+  ap (λ (j : ℕ). cart_irq (woven_tick own j p c vid).1) same ∙ down
+woven-low own leaves (suc e) n p c vid two down =
+  let j : ℕ = n + e in
+  let t = woven_tick own j p c vid in
+  let place : suc j ≡ n + suc e = omega in
+  let sided : Sided t.1 = woven-sided own leaves j p c vid two in
+  let left = leaves j t.1 sided in
+  let last : cart_irq (ppu_tick t.0 (own j t.1) t.2).1 ≡ false =
+    ap (λ (y : Ppu × Cart × Video). cart_irq y.1) (sym (woven_tick_more own j p c vid))
+    ∙ ap (λ (i : ℕ). cart_irq (woven_tick own i p c vid).1) place ∙ down in
+  elim_bool (cart_irq t.1)
+    (λ up. absurd (true≢false (sym (tick-up t.0 (own j t.1) t.2 left.0 (left.1 ∙ up)) ∙ last)))
+    (λ low. woven-low own leaves e n p c vid two low)
+
+last-dot :
+  (r : Region) (w k t : ℕ) →
+  let d = (timing_spec r).cpu_div in
+  let step = ppu_div r in
+  let n = suc ((k * d - w) / step) in
+  0 < k → w ≤ d → k ≤ due r w t →
+  (n ≤ t) × (w + n * step ≤ k * d + step) × (given r w n ≤ k) × (k * d < w + n * step)
+last-dot Ntsc w k t some small few = (omega (some, small, few), omega (some, small), omega (some, small), omega)
+last-dot Pal w k t some small few = (omega (some, small, few), omega (some, small), omega (some, small), omega)
+last-dot Dendy w k t some small few = (omega (some, small, few), omega (some, small), omega (some, small), omega)
+
+picture-low :
+  (k t : ℕ) (nes : Nes) (out : Output) → Sided nes.cart → cart_irq nes.cart ≡ false →
+  Counts nes.ppu.frame nes.ppu.vblanks → Counts nes.counters.frames nes.counters.vblanks →
+  nes.clock.ppu_wait ≤ (timing_spec nes.region).cpu_div → k ≤ due nes.region nes.clock.ppu_wait t →
+  cart_irq (woven_tick (between nes.region nes.clock.ppu_wait) t nes.ppu nes.cart out.video).1 ≡ false →
+  cart_irq (picture k (nes, out)).0.cart ≡ false
+unfolding picture
+picture-low zero t nes out two now chip fits small few end = now
+picture-low (suc i) t nes out two now chip fits small few end =
+  let k : ℕ = suc i in
+  let r = nes.region in
+  let w = nes.clock.ppu_wait in
+  let d = (timing_spec r).cpu_div in
+  let step = ppu_div r in
+  let n = suc ((k * d - w) / step) in
+  let some : 0 < k = omega in
+  let f = last-dot r w k t some small few in
+  let own : ℕ → Cart → Cart = between r w in
+  let leaves : Leaves own = λ j c. beside-leaves (due r w j - given r w j) c in
+  let all = woven_tick own n nes.ppu nes.cart out.video in
+  let x : Nes × Output =
+    after_dots nes out (w + n * step - k * d) (all.0, cart_beside (k - given r w n) all.1, all.2) in
+  let skip : picture k (nes, out) ≡ picture (k - k) x =
+    woven_skips n k k (nes, out) chip fits some f.1 f.2 omega f.3 in
+  let none : k - k ≡ 0 = omega in
+  let split : n + (t - n) ≡ t = omega (f.0) in
+  let sided : Sided all.1 = woven-sided own leaves n nes.ppu nes.cart out.video two in
+  let down : cart_irq all.1 ≡ false =
+    woven-low own leaves (t - n) n nes.ppu nes.cart out.video two
+      (ap (λ (j : ℕ). cart_irq (woven_tick own j nes.ppu nes.cart out.video).1) split ∙ end) in
+  ap (λ (z : Nes × Output). cart_irq z.0.cart) skip
+  ∙ ap (λ (j : ℕ). cart_irq (picture j x).0.cart) none
+  ∙ (beside-leaves (k - given r w n) all.1 sided).1 ∙ down
+
+endpoint-hushed :
+  (t cycles : ℕ) (b : Mmc3) (nes : Nes) →
+  FitsMmc3 nes → board_mmc3 nes.cart.board ≡ b → b.irq_pending ≡ false → settled nes.ppu ≡ true →
+  Counts nes.ppu.frame nes.ppu.vblanks → Counts nes.counters.frames nes.counters.vblanks →
+  cycles ≤ due nes.region nes.clock.ppu_wait t →
+  ((vid : Video) → cart_irq (woven_dot (between nes.region nes.clock.ppu_wait) t nes.ppu nes.cart vid).1 ≡ false) →
+  Hushed cycles cycles (cart_irq nes.cart) nes
+endpoint-hushed t cycles b nes fits is_b pending still chip clocks few dots =
+  let c : Cart = nes.cart in
+  let p : Ppu = nes.ppu in
+  let two : Sided c = hosted_uncounted c.board fits.0 in
+  let now : cart_irq c ≡ false = hosted_irq c fits.0 ∙ ap (λ (x : Mmc3). x.irq_pending) is_b ∙ pending in
+  let ticks : (vid : Video) → cart_irq (woven_tick (between nes.region nes.clock.ppu_wait) t p c vid).1 ≡ false =
+    λ vid.
+      ap (λ (q : Ppu). cart_irq (woven_tick (between nes.region nes.clock.ppu_wait) t q c vid).1)
+        (sym (decay_dots_zero p))
+      ∙ ap (λ (y : Ppu × Cart × Video). cart_irq y.1)
+          (woven_ticks_are_dots (between nes.region nes.clock.ppu_wait) t 0 p c vid (settled_is_idle p still))
+      ∙ dots vid in
+  subst (λ (line : Bool). Hushed cycles cycles line nes) (sym now)
+    (hushed_low cycles cycles nes two now
+      (λ out. picture-low cycles t nes out two now chip clocks fits.2 few (ticks out.video)))
+
+-- ---- Meter operations ----
+
+meter-quiet :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (n : ℕ) (high : Bool) (k : Cart) → Meter c n high k → cart_irq k ≡ false
+meter-quiet c host n high k h =
+  ap cart_irq h.1
+  ∙ hosted_irq (with-chip c h.0) (hosted_with c.board h.0 host)
+  ∙ ap (λ (x : Mmc3). x.irq_pending) (board_mmc3_with c.board h.0 host)
+  ∙ h.3.0
+
+meter-less : (c : Cart) (n n1 : ℕ) (high : Bool) (k : Cart) → n1 ≤ n → Meter c n high k → Meter c n1 high k
+meter-less c n n1 high k less h = (h.0, h.1, h.2, (h.3.0, h.3.1, h.3.2, omega (h.3.3, less)), h.4)
+
+meter-drop : (c : Cart) (n : ℕ) (high : Bool) (k : Cart) → Meter c n high k → Meter c n false k
+meter-drop c n high k h = (h.0, h.1, h.2, h.3, (λ e. absurd (true≢false (sym e))))
+
+needs-clocks : (n j : ℕ) (m : Mmc3) → Mmc3Needs n m → Mmc3Needs n (mmc3_clocks j m)
+unfolding mmc3_cpu_clock
+needs-clocks n j m h =
+  let one : (x : Mmc3) → Mmc3Needs n x → Mmc3Needs n (mmc3_cpu_clock x) = λ x hx.
+    cond_holds (Mmc3Needs n) (not (mmc3_is_mcacc x) && not x.a12_last && ltb x.a12_low_cycles 8)
+      (record x { a12_low_cycles = x.a12_low_cycles + 1 }) x hx hx in
+  subst (Mmc3Needs n) (sym (mmc3_clocks_is j m)) (iterate_keeps mmc3_cpu_clock (Mmc3Needs n) one j m h)
+
+meter-clocks :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (n j : ℕ) (high : Bool) (k : Cart) → Meter c n high k →
+  Meter c n high (cart_beside j k)
+meter-clocks c host n j high k h =
+  let m = h.0 in
+  let x = mmc3_clocks j m in
+  (x, ap (cart_beside j) h.1 ∙ hosted_beside j c m host, same-kind m x (clocks-keep j m).0 h.2,
+   needs-clocks n j m h.3, (λ e. subst Up (sym (high-waits j m h.2 (h.4 e).0)) (h.4 e)))
+
+meter-steps :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → (n x j : ℕ) (high : Bool) (k : Cart) →
+  Meter c n high k → Meter c n high (own_steps (clocked m) x j k)
+meter-steps c host m grows n x j high k h =
+  subst (Meter c n high) (sym (clocked_steps m grows j x k)) (meter-clocks c host n (m (x + j) - m x) high k h)
+
+meter-falls :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (n : ℕ) (high : Bool) (k : Cart) → Meter c n high k →
+  Meter c n false (see false k)
+unfolding mmc3_watch_rise
+meter-falls c host n high k h =
+  let m = h.0 in
+  let low : Mmc3 = record m { a12_last = false } in
+  (low, ap (see false) h.1 ∙ hosted_addr c m 0 host ∙ ap (with-chip c) (raw-seen false m h.2), h.2, h.3,
+   (λ e. absurd (true≢false (sym e))))
+
+meter-rises :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (n : ℕ) (high : Bool) (k : Cart) → 0 < n → Meter c (suc n) high k →
+  Meter c n true (see true k)
+unfolding mmc3_watch_rise mmc3_clock_irq
+meter-rises c host n high k some h =
+  let m = h.0 in
+  let counts = true && not m.a12_last && leb 3 m.a12_low_cycles in
+  let y : Mmc3 = cond counts (mmc3_clock_irq m) m in
+  let P : Mmc3 → Type 0 = λ x. (mmc3_is_mcacc x ≡ false) × Mmc3Needs n x in
+  let less : Mmc3Needs n m = (h.3.0, h.3.1, h.3.2, omega (h.3.3)) in
+  let all : P y = cond_holds P counts (mmc3_clock_irq m) m (h.2, needs_clock n m some h.3) (h.2, less) in
+  let up : Mmc3 = record y { a12_low_cycles = 0; a12_last = true } in
+  (up, ap (see true) h.1 ∙ hosted_addr c m 4096 host ∙ ap (with-chip c) (raw-seen true m h.2), all.0, all.1,
+   (λ _. (refl, refl)))
+
+meter-rise-no-clock :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (n : ℕ) (k : Cart) (h : Meter c n false k) →
+  ((h.0.a12_last ≡ true) ⊎ (h.0.a12_low_cycles < 3)) →
+  Meter c n true (see true k)
+unfolding mmc3_watch_rise
+meter-rise-no-clock c host n k h ok =
+  let m = h.0 in
+  let quiet : (true && not m.a12_last && leb 3 m.a12_low_cycles) ≡ false =
+    elim ok [
+      inl up ↦ λ i. not (up i) && leb 3 m.a12_low_cycles
+      | inr few ↦ (λ i. not m.a12_last && leb_no 3 m.a12_low_cycles few i) ∙ and_false (not m.a12_last)
+    ] in
+  let up : Mmc3 = record m { a12_low_cycles = 0; a12_last = true } in
+  let same : see true k ≡ with-chip c up =
+    ap (see true) h.1
+    ∙ hosted_addr c m 4096 host
+    ∙ ap (with-chip c) (raw-seen true m h.2)
+    ∙ ap (with-chip c) (λ i. record (cond (quiet i) (mmc3_clock_irq m) m) { a12_low_cycles = 0; a12_last = true }) in
+  (up, same, h.2, h.3, (λ _. (refl, refl)))
+
+meter-dips :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (n j : ℕ) (k : Cart) → j < 3 → Meter c n true k →
+  Meter c n true (see true (cart_beside j (see false k)))
+unfolding mmc3_watch_rise
+meter-dips c host n j k few h =
+  let m = h.0 in
+  let up = h.4 refl in
+  let same : see true (cart_beside j (see false k)) ≡ with-chip c m =
+    ap (λ (y : Cart). see true (cart_beside j (see false y))) h.1
+    ∙ ap (λ (y : Cart). see true (cart_beside j y)) (hosted_addr c m 0 host)
+    ∙ ap (λ (y : Mmc3). see true (cart_beside j (with-chip c y))) (raw-seen false m h.2)
+    ∙ ap (see true) (hosted_beside j c (record m { a12_last = false }) host)
+    ∙ hosted_addr c (mmc3_clocks j (record m { a12_last = false })) 4096 host
+    ∙ ap (with-chip c) (short-low j m h.2 (up.0, (λ _. up.1)) few) in
+  (m, same, h.2, h.3, h.4)
+
+clocks-low :
+  (j : ℕ) (m : Mmc3) → mmc3_is_mcacc m ≡ false → m.a12_last ≡ false → m.a12_low_cycles + j ≤ 8 →
+  ((mmc3_clocks j m).a12_last ≡ false) × ((mmc3_clocks j m).a12_low_cycles ≡ m.a12_low_cycles + j)
+clocks-low j m kind low small =
+  let eq = mmc3_clocks_eq j m (omega (small)) ∙ (λ i. cond (kind i || low i) m (record m { a12_low_cycles = min (m.a12_low_cycles + j) 8 })) in
+  (ap (λ (x : Mmc3). x.a12_last) eq ∙ low, ap (λ (x : Mmc3). x.a12_low_cycles) eq ∙ omega (small))
+
+turn-falls :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → (n d : ℕ) (high : Bool) (w : OnWay) →
+  Meter c n high w.1 → Meter c n false (turn (clocked m) d false w).1
+turn-falls c host m grows n d high w h =
+  meter-falls c host n high (own_steps (clocked m) w.0 (suc d - w.0) w.1) (meter-steps c host m grows n w.0 (suc d - w.0) high w.1 h)
+
+turn-rises :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → (n d : ℕ) (high : Bool) (w : OnWay) → 0 < n →
+  Meter c (suc n) high w.1 → Meter c n true (turn (clocked m) d true w).1
+turn-rises c host m grows n d high w some h =
+  meter-rises c host n high (own_steps (clocked m) w.0 (suc d - w.0) w.1) some
+    (meter-steps c host m grows (suc n) w.0 (suc d - w.0) high w.1 h)
+
+turn-dips :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → (n d e : ℕ) (w : OnWay) → d ≤ e →
+  m (suc e) ≤ m (suc d) + 2 → Meter c n true w.1 →
+  Meter c n true (turn (clocked m) e true (turn (clocked m) d false w)).1
+turn-dips c host m grows n d e w le short h =
+  let own = clocked m in
+  let k = own_steps own w.0 (suc d - w.0) w.1 in
+  let j = suc e - suc d in
+  let same : m (suc d + j) ≡ m (suc e) = ap m (omega (le)) in
+  let n1 = m (suc d + j) - m (suc d) in
+  subst (λ (y : Cart). Meter c n true (see true y)) (sym (clocked_steps m grows j (suc d) (see false k)))
+    (meter-dips c host n n1 k (omega (short, same)) (meter-steps c host m grows n w.0 (suc d - w.0) true w.1 h))
+
+-- ---- Clock timing helpers ----
+
+rising : (m : ℕ → ℕ) → Grows m → (a b : ℕ) → a ≤ b → m a ≤ m b
+rising m grows a b h = subst (λ (x : ℕ). m a ≤ m x) (omega (h)) (grown m grows (b - a) a)
+
+abbrev by-line : (ℕ → ℕ) → ℕ → ℕ → ℕ
+by-line m o d = m (o + d - 1)
+
+line-grows : (m : ℕ → ℕ) (o : ℕ) → Grows m → Grows (by-line m o)
+line-grows m o grows d = rising m grows (o + d - 1) (o + suc d - 1) omega
+
+abbrev SlowLine : (ℕ → ℕ) → Type 0
+SlowLine m = (d : ℕ) → m (d + 5) ≤ m (d + 1) + 2
+
+line-slow : (m : ℕ → ℕ) (o : ℕ) → Slow m → SlowLine (by-line m o)
+line-slow m o slow d =
+  let e1 : o + d + 4 ≡ o + (d + 5) - 1 = omega in
+  let e2 : o + d ≡ o + (d + 1) - 1 = omega in
+  omega (slow (o + d), ap m e1, ap m e2)
+
+line-own :
+  (m : ℕ → ℕ) (o : ℕ) →
+  let line : ℕ → Cart → Cart = λ k. clocked (by-line m o) (1 + k) in
+  let all : ℕ → Cart → Cart = λ k. clocked m (o + k) in
+  line ≡ all
+line-own m o =
+  let e1 : (k : ℕ) → o + suc (1 + k) - 1 ≡ suc (o + k) = λ _. omega in
+  let e2 : (k : ℕ) → o + (1 + k) - 1 ≡ o + k = λ _. omega in
+  λ i k c. cart_beside (m (e1 k i) - m (e2 k i)) c
+
+abbrev shifted : (ℕ → ℕ) → ℕ → ℕ → ℕ
+shifted m x d = m (d - x)
+
+shifted-grows : (m : ℕ → ℕ) → Grows m → (x : ℕ) → Grows (shifted m x)
+shifted-grows m grows x d = rising m grows (d - x) (suc d - x) omega
+
+shifted-slow : (m : ℕ → ℕ) → Grows m → Slow m → (x : ℕ) → Slow (shifted m x)
+shifted-slow m grows slow x d =
+  let up : m (d + 4 - x) ≤ m (d - x + 4) = rising m grows (d + 4 - x) (d - x + 4) omega in
+  omega (up, slow (d - x))
+
+shifted-own : (m : ℕ → ℕ) (x : ℕ) → (λ k. clocked (shifted m x) (x + k)) ≡ clocked m
+shifted-own m x =
+  let e1 : (k : ℕ) → suc (x + k) - x ≡ suc k = λ _. omega in
+  let e2 : (k : ℕ) → x + k - x ≡ k = λ _. omega in
+  λ i k c. cart_beside (m (e1 k i) - m (e2 k i)) c
+
+due-zero : (r : Region) (w : ℕ) → w ≤ (timing_spec r).cpu_div → due r w 0 ≡ 0
+due-zero Ntsc w h = omega (h)
+due-zero Pal w h = omega (h)
+due-zero Dendy w h = omega (h)
+
+-- ---- Unified dot_levels lemmas (flat-false and periodic-high) ----
+
+levels-low :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → (level : ℕ → Bool) (n x k : ℕ) (high : Bool) (d : Cart) →
+  ((j : ℕ) → x ≤ j → j < x + n → level j ≡ false) →
+  Meter c k high d →
+  Meter c k false (dot_levels (clocked m) level x n d)
+unfolding dot_levels
+levels-low c host m grows level zero x k high d _ h = meter-drop c k high d h
+levels-low c host m grows level (suc n) x k high d low h =
+  let step = meter-clocks c host k (m (suc x) - m x) high d h in
+  let fell : Meter c k false (see (level x) (clocked m x d)) =
+    subst (λ b. Meter c k false (see b (clocked m x d))) (sym (low x omega omega))
+      (meter-falls c host k high (clocked m x d) step) in
+  levels-low c host m grows level n (suc x) k false (see (level x) (clocked m x d))
+    (λ j a b. low j (omega (a)) (omega (b))) fell
+
+abbrev LowRoom : (ℕ → ℕ) → ℕ → Mmc3 → Type 0
+LowRoom m x chip =
+  let h = x + (4 - (x - 1) % 8) in
+  (chip.a12_last ≡ true → chip.a12_low_cycles ≡ 0)
+  × (chip.a12_last ≡ false → chip.a12_low_cycles + (m (suc h) - m x) < 3)
+
+abbrev HighAt : Cart → (ℕ → ℕ) → ℕ → ℕ → Cart → Type 0
+HighAt c m k x d =
+  (chip : Mmc3) × (d ≡ with-chip c chip) × (mmc3_is_mcacc chip ≡ false) × Mmc3Needs k chip
+  × (4 ≤ (x - 1) % 8 → Up chip ⊎ ((chip.a12_last ≡ false) × (chip.a12_low_cycles + (m (suc x) - m x) < 3)))
+  × ((x - 1) % 8 < 4 → LowRoom m x chip)
+
+high-at-meter : (c : Cart) (m : ℕ → ℕ) (k x : ℕ) (d : Cart) → HighAt c m k x d → Meter c k false d
+high-at-meter c m k x d h = (h.0, h.1, h.2, h.3, (λ e. absurd (true≢false (sym e))))
+
+high-at-up : (c : Cart) (m : ℕ → ℕ) (k x : ℕ) (d : Cart) → Meter c k true d → HighAt c m k x d
+high-at-up c m k x d h =
+  let up = h.4 refl in
+  (h.0, h.1, h.2, h.3, (λ _. inl up), (λ _. ((λ _. up.1), (λ bad. absurd (true≢false (sym up.0 ∙ bad))))))
+
+high-step :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → Slow m → (k x : ℕ) (d : Cart) → 1 ≤ x →
+  HighAt c m k x d → HighAt c m k (suc x) (see (leb 4 ((x - 1) % 8)) (clocked m x d))
+unfolding meter-drop meter-clocks meter-falls
+high-step c host m grows slow k x d hx h =
+  let chip = h.0 in
+  let dt = m (suc x) - m x in
+  let d0 = clocked m x d in
+  elim_bool (leb 4 ((x - 1) % 8))
+    (λ on.
+      let hi : 4 ≤ (x - 1) % 8 = (leb-eq-true_iff 4 ((x - 1) % 8)).0 on in
+      let up1 : Meter c k true (see true d0) =
+        elim (h.4 hi) [
+          inl u ↦
+            let m0 : Meter c k true d = (chip, h.1, h.2, h.3, (λ _. u)) in
+            let s0 = meter-clocks c host k dt true d m0 in
+            meter-rise-no-clock c host k d0 (meter-drop c k true d0 s0) (inl (s0.4 refl).0)
+          | inr low ↦
+            let c1 = mmc3_clocks dt chip in
+            let cl = clocks-low dt chip h.2 low.0 (omega (low.1)) in
+            let s0 : Meter c k false d0 =
+              (c1, ap (cart_beside dt) h.1 ∙ hosted_beside dt c chip host, same-kind chip c1 (clocks-keep dt chip).0 h.2,
+               needs-clocks k dt chip h.3, (λ e. absurd (true≢false (sym e)))) in
+            meter-rise-no-clock c host k d0 s0 (inr (omega (cl.1, low.1)))
+        ] in
+      high-at-up c m k (suc x) (see (leb 4 ((x - 1) % 8)) d0)
+        (subst (λ b. Meter c k true (see b d0)) (sym on) up1))
+    (λ off.
+      let lo : (x - 1) % 8 < 4 = (leb-eq-false_iff 4 ((x - 1) % 8)).0 off in
+      let room = h.5 lo in
+      let target = x + (4 - (x - 1) % 8) in
+      let res : HighAt c m k (suc x) (see false d0) =
+        elim_bool chip.a12_last
+          (λ was_hi.
+            let zero_low : chip.a12_low_cycles ≡ 0 = room.0 was_hi in
+            let m0 : Meter c k true d = (chip, h.1, h.2, h.3, (λ _. (was_hi, zero_low))) in
+            let s0 = meter-clocks c host k dt true d m0 in
+            let fell = meter-falls c host k true d0 s0 in
+            let l0 : fell.0.a12_low_cycles ≡ 0 = (s0.4 refl).1 in
+            let near : suc target ≤ suc x + 4 = omega (lo) in
+            let few : m (suc target) - m (suc x) < 3 =
+              omega (rising m grows (suc target) (suc x + 4) near, slow (suc x)) in
+            ( fell.0, fell.1, fell.2, fell.3
+            , (λ hi1.
+                let at : suc x ≡ target = omega (hx, lo, hi1) in
+                inr (refl, omega (l0, few, ap (λ u. m (suc u)) at)))
+            , (λ lo1.
+                let same_t : suc x + (4 - (suc x - 1) % 8) ≡ target = omega (hx, lo, lo1) in
+                ((λ bad. absurd (true≢false (sym bad))),
+                 (λ _. omega (l0, few, ap (λ u. m (suc u)) same_t))))))
+          (λ was_lo.
+            let bound : chip.a12_low_cycles + (m (suc target) - m x) < 3 = room.1 was_lo in
+            let up_x : m (suc x) ≤ m (suc target) = rising m grows (suc x) (suc target) (omega (lo)) in
+            let c1 = mmc3_clocks dt chip in
+            let cl = clocks-low dt chip h.2 was_lo (omega (bound, up_x, grows x)) in
+            let s0 : Meter c k false d0 =
+              (c1, ap (cart_beside dt) h.1 ∙ hosted_beside dt c chip host, same-kind chip c1 (clocks-keep dt chip).0 h.2,
+               needs-clocks k dt chip h.3, (λ e. absurd (true≢false (sym e)))) in
+            let fell = meter-falls c host k false d0 s0 in
+            let rem : fell.0.a12_low_cycles + (m (suc target) - m (suc x)) < 3 =
+              omega (cl.1, bound, up_x, grows x) in
+            ( fell.0, fell.1, fell.2, fell.3
+            , (λ hi1.
+                let at : suc x ≡ target = omega (hx, lo, hi1) in
+                inr (refl, omega (rem, ap (λ u. m (suc u)) at)))
+            , (λ lo1.
+                let same_t : suc x + (4 - (suc x - 1) % 8) ≡ target = omega (hx, lo, lo1) in
+                ((λ bad. absurd (true≢false (sym bad))),
+                 (λ _. omega (rem, ap (λ u. m (suc u)) same_t)))))) in
+      subst (λ b. HighAt c m k (suc x) (see b d0)) (sym off) res)
+
+levels-high :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → Slow m → (level : ℕ → Bool) (n x k : ℕ) (d : Cart) → 1 ≤ x →
+  ((j : ℕ) → x ≤ j → j < x + n → level j ≡ leb 4 ((j - 1) % 8)) →
+  HighAt c m k x d → HighAt c m k (x + n) (dot_levels (clocked m) level x n d)
+unfolding dot_levels
+levels-high c host m grows slow level zero x k d _ _ h =
+  let same : x ≡ x + zero = omega in
+  subst (λ u. HighAt c m k u d) same h
+levels-high c host m grows slow level (suc n) x k d hx eq h =
+  let d0 = clocked m x d in
+  let d1 = see (level x) d0 in
+  let step : HighAt c m k (suc x) d1 =
+    subst (λ b. HighAt c m k (suc x) (see b d0)) (sym (eq x omega omega)) (high-step c host m grows slow k x d hx h) in
+  let rest = levels-high c host m grows slow level n (suc x) k d1 (omega (hx)) (λ j a b. eq j (omega (a)) (omega (b))) step in
+  let next : suc x + n ≡ x + suc n = omega in
+  subst (λ u. HighAt c m k u (dot_levels (clocked m) level (suc x) n d1)) next rest
+
+abbrev pub low_before_high : ℕ → ℕ
+low_before_high x = cond (ltb ((x - 1) % 8) 4) (4 - (x - 1) % 8) 0
+
+abbrev pub HighEntry : Region → ℕ → ℕ → ℕ → Mmc3 → Type 0
+HighEntry reg wait x k b =
+  let r = low_before_high x in
+  ((b.a12_last ≡ true) × (b.a12_low_cycles ≡ 0))
+  ⊎ ((b.a12_last ≡ true) × (4 ≤ (x - 1) % 8))
+  ⊎ ((b.a12_last ≡ false) × (b.a12_low_cycles + due reg wait r < 3))
+  ⊎ (2 ≤ k)
+
+levels-high-entry :
+  (c : Cart) (reg : Region) (wait : ℕ) → wait ≤ (timing_spec reg).cpu_div →
+  (level : ℕ → Bool) (n x k : ℕ) (b : Mmc3) → 1 ≤ x → 0 < k →
+  mmc3_hosted c.board ≡ true → board_mmc3 c.board ≡ b → mmc3_is_mcacc b ≡ false → Mmc3Needs k b →
+  HighEntry reg wait x k b →
+  ((j : ℕ) → x ≤ j → j < x + n → level j ≡ leb 4 ((j - 1) % 8)) →
+  Meter c 1 false (dot_levels (clocked (shifted (given reg wait) x)) level x n c)
+levels-high-entry c reg wait hw level n x k b hx some host is_b kind needs entry eq =
+  let m0 = given reg wait in
+  let g0 = given_grows reg wait in
+  let s0 = given_few reg wait hw in
+  let m = shifted m0 x in
+  let gm = shifted-grows m0 g0 x in
+  let sm = shifted-slow m0 g0 s0 x in
+  let is : c ≡ with-chip c b =
+    λ i. record c { board = (sym (hosted_self c.board host) ∙ ap (with_mmc3 c.board) is_b) i } in
+  let m_start : Meter c k false c = (b, is, kind, needs, (λ e. absurd (true≢false (sym e)))) in
+  let one : 1 ≤ k = omega (some) in
+  let due0 : due reg wait 0 ≡ 0 = due-zero reg wait hw in
+  elim entry [
+    inl up ↦
+      let h0 : HighAt c m k x c = high-at-up c m k x c (b, is, kind, needs, (λ _. up)) in
+      meter-less c k 1 false _ one (high-at-meter c m k (x + n) _ (levels-high c host m gm sm level n x k c hx eq h0))
+    | inr (inl hi_same) ↦
+      elim n as (λ u. ((j : ℕ) → x ≤ j → j < x + u → level j ≡ leb 4 ((j - 1) % 8)) →
+        Meter c 1 false (dot_levels (clocked m) level x u c)) [
+        zero ↦ λ _. subst (Meter c 1 false) (sym (dot_levels_zero (clocked m) level x c)) (meter-less c k 1 false c one m_start)
+        | suc n1 ↦ λ eq1.
+          let on : level x ≡ true = eq1 x omega omega ∙ leb_yes 4 ((x - 1) % 8) hi_same.1 in
+          let e_sx : suc x - x ≡ 1 = omega in
+          let e_xx : x - x ≡ 0 = omega in
+          let dt_zero : m (suc x) - m x ≡ 0 =
+            (λ i. m0 (e_sx i) - m0 (e_xx i)) ∙ omega (due0) in
+          let c0 : clocked m x c ≡ c = ap (λ u. cart_beside u c) dt_zero ∙ cart_beside_none c in
+          let m0_c : Meter c k false (clocked m x c) = (b, c0 ∙ is, kind, needs, (λ e. absurd (true≢false (sym e)))) in
+          let up1 : Meter c k true (see (level x) (clocked m x c)) =
+            subst (λ y. Meter c k true (see y (clocked m x c))) (sym on)
+              (meter-rise-no-clock c host k (clocked m x c) m0_c (inl hi_same.0)) in
+          let h1 = high-at-up c m k (suc x) (see (level x) (clocked m x c)) up1 in
+          let rest = levels-high c host m gm sm level n1 (suc x) k (see (level x) (clocked m x c)) (omega (hx))
+            (λ j a b1. eq1 j (omega (a)) (omega (b1))) h1 in
+          subst (Meter c 1 false) (sym (dot_levels_suc (clocked m) level x n1 c))
+            (meter-less c k 1 false _ one (high-at-meter c m k (suc x + n1) _ rest))
+      ] eq
+    | inr (inr (inl low_ok)) ↦
+      let h0 : HighAt c m k x c =
+        ( b, is, kind, needs
+        , (λ hi.
+            let r0 : low_before_high x ≡ 0 = cond_off (ltb ((x - 1) % 8) 4) (4 - (x - 1) % 8) 0 ((ltb-eq-false_iff ((x - 1) % 8) 4).1 hi) in
+            let e_sx : suc x - x ≡ 1 = omega in
+            let e_xx : x - x ≡ 0 = omega in
+            let d_eq : m (suc x) - m x ≡ due reg wait 0 = (λ i. m0 (e_sx i) - m0 (e_xx i)) ∙ omega in
+            inr (low_ok.0, omega (low_ok.1, ap (due reg wait) r0, d_eq)))
+        , (λ lo.
+            let r_is : low_before_high x ≡ 4 - (x - 1) % 8 = cond_on (ltb ((x - 1) % 8) 4) (4 - (x - 1) % 8) 0 ((ltb-eq-true_iff ((x - 1) % 8) 4).1 lo) in
+            let h_at = x + (4 - (x - 1) % 8) in
+            let e_sh : suc h_at - x ≡ suc (4 - (x - 1) % 8) = omega in
+            let e_xx : x - x ≡ 0 = omega in
+            let d_eq : m (suc h_at) - m x ≡ due reg wait (4 - (x - 1) % 8) =
+              (λ i. m0 (e_sh i) - m0 (e_xx i)) ∙ omega in
+            ((λ bad. absurd (true≢false (sym bad ∙ low_ok.0))),
+             (λ _. omega (low_ok.1, ap (due reg wait) r_is, d_eq))))) in
+      meter-less c k 1 false _ one (high-at-meter c m k (x + n) _ (levels-high c host m gm sm level n x k c hx eq h0))
+    | inr (inr (inr two)) ↦
+      let r = low_before_high x in
+      elim_bool (leb n r)
+        (λ short.
+          let le : n ≤ r = (leb-eq-true_iff n r).0 short in
+          let all_low : (j : ℕ) → x ≤ j → j < x + n → level j ≡ false = λ j a b1.
+            let rem_lt : (j - 1) % 8 < 4 =
+              elim_bool (ltb ((x - 1) % 8) 4)
+                (λ e.
+                  let lo = (ltb-eq-true_iff ((x - 1) % 8) 4).0 e in
+                  let r_is : r ≡ 4 - (x - 1) % 8 = cond_on (ltb ((x - 1) % 8) 4) (4 - (x - 1) % 8) 0 e in
+                  omega (hx, lo, r_is, a, b1, le))
+                (λ e.
+                  let r0 : r ≡ 0 = cond_off (ltb ((x - 1) % 8) 4) (4 - (x - 1) % 8) 0 e in
+                  absurd (omega (a, b1, le, r0))) in
+            eq j a b1 ∙ leb_no 4 ((j - 1) % 8) rem_lt in
+          meter-less c k 1 false _ one (levels-low c host m gm level n x k false c all_low m_start))
+        (λ long.
+          let gt : r < n = omega ((leb-eq-false_iff n r).0 long) in
+          let rest_n = n - r - 1 in
+          let split : r + suc rest_n ≡ n = omega (gt) in
+          let all_low : (j : ℕ) → x ≤ j → j < x + r → level j ≡ false = λ j a b1.
+            let rem_lt : (j - 1) % 8 < 4 =
+              elim_bool (ltb ((x - 1) % 8) 4)
+                (λ e.
+                  let lo = (ltb-eq-true_iff ((x - 1) % 8) 4).0 e in
+                  let r_is : r ≡ 4 - (x - 1) % 8 = cond_on (ltb ((x - 1) % 8) 4) (4 - (x - 1) % 8) 0 e in
+                  omega (hx, lo, r_is, a, b1))
+                (λ e.
+                  let r0 : r ≡ 0 = cond_off (ltb ((x - 1) % 8) 4) (4 - (x - 1) % 8) 0 e in
+                  absurd (omega (a, b1, r0))) in
+            eq j a (omega (b1, gt)) ∙ leb_no 4 ((j - 1) % 8) rem_lt in
+          let d1 = dot_levels (clocked m) level x r c in
+          let m1 : Meter c k false d1 = levels-low c host m gm level r x k false c all_low m_start in
+          let h_at = x + r in
+          let hi_at : 4 ≤ (h_at - 1) % 8 =
+            elim_bool (ltb ((x - 1) % 8) 4)
+              (λ e.
+                let lo = (ltb-eq-true_iff ((x - 1) % 8) 4).0 e in
+                let r_is : r ≡ 4 - (x - 1) % 8 = cond_on (ltb ((x - 1) % 8) 4) (4 - (x - 1) % 8) 0 e in
+                omega (hx, lo, r_is))
+              (λ e.
+                let hi = (ltb-eq-false_iff ((x - 1) % 8) 4).0 e in
+                let r0 : r ≡ 0 = cond_off (ltb ((x - 1) % 8) 4) (4 - (x - 1) % 8) 0 e in
+                omega (hx, hi, r0)) in
+          let on_h : level h_at ≡ true = eq h_at omega (omega (gt)) ∙ leb_yes 4 ((h_at - 1) % 8) hi_at in
+          let step_h = meter-clocks c host k (m (suc h_at) - m h_at) false d1 m1 in
+          let k2 : suc (k - 1) ≡ k = omega (two) in
+          let d2 = see (level h_at) (clocked m h_at d1) in
+          let m2 : Meter c (k - 1) true d2 =
+            subst (λ y. Meter c (k - 1) true (see y (clocked m h_at d1))) (sym on_h)
+              (meter-rises c host (k - 1) false (clocked m h_at d1) (omega (two))
+                (subst (λ u. Meter c u false (clocked m h_at d1)) (sym k2) step_h)) in
+          let h2 = high-at-up c m (k - 1) (suc h_at) d2 m2 in
+          let end_h = levels-high c host m gm sm level rest_n (suc h_at) (k - 1) d2 (omega (hx))
+            (λ j a b1. eq j (omega (a)) (omega (b1, gt))) h2 in
+          let end_m = meter-less c (k - 1) 1 false _ (omega (two)) (high-at-meter c m (k - 1) (suc h_at + rest_n) _ end_h) in
+          let whole : dot_levels (clocked m) level x n c ≡ dot_levels (clocked m) level (suc h_at) rest_n d2 =
+            ap (λ u. dot_levels (clocked m) level x u c) (sym split)
+            ∙ dot_levels_add (clocked m) level x r (suc rest_n) c
+            ∙ dot_levels_suc (clocked m) level h_at rest_n d1 in
+          subst (Meter c 1 false) (sym whole) end_m)
+  ]
+
+-- ---- Sprite classification (8x16 all-even monotone, and per-slot sprite_high) ----
+
+below4096 : (a : ℕ) → a < 4096 → bit_and a 4096 ≡ 0
+below4096 a h = bit_and_comm a 4096 ∙ bit_and-eq-zero 12 4096 a refl h
+
+masked4096 : (x m : ℕ) → bit_and m 4096 ≡ 0 → bit_and (bit_and x m) 4096 ≡ 0
+masked4096 x m h = bit_and_assoc x m 4096 ∙ ap (bit_and x) h ∙ bit_and-zero x
+
+joined4096 : (a b x y : ℕ) → bit_and a 4096 ≡ x → bit_and b 4096 ≡ y → bit_and (bit_or a b) 4096 ≡ bit_or x y
+joined4096 a b x y ha hb = bit_and-bit_or_distrib_right a b 4096 ∙ (λ i. bit_or (ha i) (hb i))
+
+pub tall_sprite_even :
+  (ppu : Ppu) (i : ℕ) → not (eqb (bit_and ppu.ctrl_out 32) 0) ≡ true →
+  bit_and (entry_byte ppu i 1) 1 ≡ 0 → sprite_high ppu i ≡ false
+tall_sprite_even ppu i is_tall even =
+  let k = entry_of ppu i in
+  let row = sprite_row ppu.scanline k.0 in
+  let attr = bit_and k.2 227 in
+  let fine = cond (not (eqb (bit_and attr 128) 0)) (bit_xor row 15) row in
+  let table = not (eqb (bit_and ppu.ctrl_out 8) 0) in
+  let bank = (bit_and k.1 1 * 4096) % 65536 in
+  let pair = (bit_and k.1 254 * 16) % 65536 in
+  let second = (bit_and fine 8 / 8 * 16) % 65536 in
+  let long = bit_or (bit_or (bit_or bank pair) second) (bit_and fine 7) in
+  let short = bit_or (bit_or (cond table 4096 0) ((k.1 * 16) % 65536)) (bit_and fine 7) in
+  let lower : bank ≡ 0 = omega (even) in
+  let e1 : bit_and bank 4096 ≡ 0 = ap (λ (x : ℕ). bit_and x 4096) lower in
+  let e2 : bit_and pair 4096 ≡ 0 = below4096 pair (omega (bit_and-le_right k.1 254)) in
+  let e3 : bit_and second 4096 ≡ 0 = below4096 second (omega (bit_and-le_right fine 8)) in
+  let e4 : bit_and long 4096 ≡ 0 =
+    joined4096 (bit_or (bit_or bank pair) second) (bit_and fine 7) 0 0
+      (joined4096 (bit_or bank pair) second 0 0 (joined4096 bank pair 0 0 e1 e2) e3)
+      (masked4096 fine 7 refl) in
+  ap a12 (cond_on (not (eqb (bit_and ppu.ctrl_out 32) 0)) long short is_tall) ∙ ap (λ x. not (eqb x 0)) e4
+
+abbrev pub Monotone : Ppu → Type 0
+Monotone p =
+  (q : Ppu) → q.oam ≡ p.oam → q.ctrl_out ≡ p.ctrl_out → q.scanline < 240 →
+  (a b : ℕ) → a ≤ b → b < 8 → sprite_high (evaluated q) a ≡ true → sprite_high (evaluated q) b ≡ true
+
+abbrev pub EvenTiles : Ppu → Type 0
+EvenTiles p = (n : ℕ) → n < 64 → get_or p.oam (4 * n) 0 < 240 → bit_and (get_or p.oam (4 * n + 1) 0) 1 ≡ 0
+
+abbrev MonoSlot : ℕ → ℕ → ℕ → Type 0
+MonoSlot count i x = (x < 256) × (i < count → bit_and x 1 ≡ 0) × (count ≤ i → bit_and x 1 ≡ 1)
+
+abbrev MonoFound : Found → Type 0
+MonoFound found = (length found.1 ≡ 32) × ((i : ℕ) → i < 8 → MonoSlot found.0 i (get_or found.1 (4 * i + 1) 0))
+
+mono-other :
+  (count : ℕ) (l : List ℕ) (j v : ℕ) → ((i : ℕ) → j ≢ 4 * i + 1) →
+  ((i : ℕ) → i < 8 → MonoSlot count i (get_or l (4 * i + 1) 0)) →
+  (i : ℕ) → i < 8 → MonoSlot count i (get_or (set l j v) (4 * i + 1) 0)
+mono-other count l j v other h i hi =
+  subst (MonoSlot count i) (sym (get_or-set-ne l j (4 * i + 1) v 0 (other i))) (h i hi)
+
+mono-look :
+  (q : Ppu) (n : ℕ) (found : Found) →
+  (on_line q n ≡ true → (get_or q.oam (4 * n + 1) 0 < 256) × (bit_and (get_or q.oam (4 * n + 1) 0) 1 ≡ 0)) →
+  MonoFound found → MonoFound (look_at q n found)
+mono-look q n found ev h =
+  let c = found.0 in
+  let place = 4 * c in
+  let y = get_or q.oam (4 * n) 0 in
+  let tile = get_or q.oam (4 * n + 1) 0 in
+  let attr = bit_and (get_or q.oam (4 * n + 2) 0) 227 in
+  let x = get_or q.oam (4 * n + 3) 0 in
+  let l1 = set found.1 place y in
+  let l2 = set l1 (place + 1) tile in
+  let l3 = set l2 (place + 2) attr in
+  let l4 = set l3 (place + 3) x in
+  let s1 : length l1 ≡ 32 = length-set found.1 place y ∙ h.0 in
+  let s2 : length l2 ≡ 32 = length-set l1 (place + 1) tile ∙ s1 in
+  let s3 : length l3 ≡ 32 = length-set l2 (place + 2) attr ∙ s2 in
+  let s4 : length l4 ≡ 32 = length-set l3 (place + 3) x ∙ s3 in
+  let h1 = mono-other c found.1 place y (λ i same. absurd (omega (same))) h.1 in
+  elim_bool (on_line q n)
+    (λ on.
+      let t_ok = ev on in
+      let h2 : (i : ℕ) → i < 8 → MonoSlot (c + 1) i (get_or l2 (4 * i + 1) 0) = λ i hi.
+        elim_bool (eqb c i)
+          (λ eq.
+            let same : c ≡ i = (eqb-eq-true_iff c i).0 eq in
+            let at : place + 1 ≡ 4 * i + 1 = ap (λ k. 4 * k + 1) same in
+            let inside : place + 1 < length l1 = omega (same, hi, s1) in
+            let put : get_or l2 (4 * i + 1) 0 ≡ tile =
+              ap (λ k. get_or l2 k 0) (sym at) ∙ get_or-set_same l1 (place + 1) tile 0 inside in
+            subst (MonoSlot (c + 1) i) (sym put) (t_ok.0, (λ _. t_ok.1), (λ bad. absurd (omega (bad, same)))))
+          (λ ne.
+            let diff : c ≢ i = (eqb-eq-false_iff c i).0 ne in
+            let far : place + 1 ≢ 4 * i + 1 = λ same. diff (omega (same)) in
+            let prev = h1 i hi in
+            subst (MonoSlot (c + 1) i) (sym (get_or-set-ne l1 (place + 1) (4 * i + 1) tile 0 far))
+              (prev.0, (λ lt. prev.1 (omega (lt, diff))), (λ ge. prev.2 (omega (ge, diff))))) in
+      let h3 = mono-other (c + 1) l2 (place + 2) attr (λ i same. absurd (omega (same))) h2 in
+      let h4 = mono-other (c + 1) l3 (place + 3) x (λ i same. absurd (omega (same))) h3 in
+      subst MonoFound (sym (cond_on (on_line q n) (c + 1, l4) (c, l1) on)) (s4, h4))
+    (λ off.
+      subst MonoFound (sym (cond_off (on_line q n) (c + 1, l4) (c, l1) off)) (s1, h1))
+
+mono-all :
+  (q : Ppu) →
+  ((n : ℕ) → n < 64 → on_line q n ≡ true →
+    (get_or q.oam (4 * n + 1) 0 < 256) × (bit_and (get_or q.oam (4 * n + 1) 0) 1 ≡ 0)) →
+  (k n : ℕ) (found : Found) → n + k ≤ 64 → MonoFound found → MonoFound (look_at_all k n q found)
+unfolding look_at_all
+mono-all q ev zero n found _ h = h
+mono-all q ev (suc k) n found within h =
+  mono-all q ev k (n + 1) (look_at q n found) (omega (within)) (mono-look q n found (ev n (omega (within))) h)
+
+on-line-low : (q : Ppu) (n : ℕ) → on_line q n ≡ true → get_or q.oam (4 * n) 0 ≤ q.scanline
+on-line-low q n on =
+  let y = get_or q.oam (4 * n) 0 in
+  elim_bool (leb y q.scanline)
+    (λ e. (leb-eq-true_iff y q.scanline).0 e)
+    (λ e.
+      let height = cond (not (eqb (bit_and q.ctrl_out 32) 0)) 16 8 in
+      absurd (true≢false (sym (subst (λ b. (b && ltb (q.scanline - y) height) ≡ true) e on))))
+
+pub monotone_tall :
+  (p : Ppu) → tall p ≡ true → ((i : ℕ) → get_or p.oam i 0 < 256) → EvenTiles p → Monotone p
+monotone_tall p long bytes even q oam ctrl low a b hab hb ha =
+  let empty : MonoFound (0, replicate 32 255) =
+    ( length-replicate 32 255
+    , λ i hi.
+        let slot : MonoSlot 0 i 255 = (omega, (λ lt. absurd (omega (lt))), (λ _. refl)) in
+        subst (MonoSlot 0 i) (sym (get_or-replicate 255 0 32 (omega (hi)))) slot) in
+  let ev : (n : ℕ) → n < 64 → on_line q n ≡ true →
+      (get_or q.oam (4 * n + 1) 0 < 256) × (bit_and (get_or q.oam (4 * n + 1) 0) 1 ≡ 0) = λ n hn on.
+    let above : get_or p.oam (4 * n) 0 < 240 =
+      subst (λ (l : List ℕ). get_or l (4 * n) 0 < 240) oam (omega (on-line-low q n on, low)) in
+    ( subst (λ (l : List ℕ). get_or l (4 * n + 1) 0 < 256) (sym oam) (bytes (4 * n + 1))
+    , subst (λ (l : List ℕ). bit_and (get_or l (4 * n + 1) 0) 1 ≡ 0) (sym oam) (even n hn above)) in
+  let res = mono-all q ev 64 0 (0, replicate 32 255) omega empty in
+  let count = (found_on q).0 in
+  let q_long : not (eqb (bit_and q.ctrl_out 32) 0) ≡ true =
+    ap (λ x. not (eqb (bit_and x 32) 0)) ctrl ∙ long in
+  let slot_a = res.1 a (omega (hab, hb)) in
+  let slot_b = res.1 b hb in
+  elim_bool (ltb b count)
+    (λ lt.
+      let a_lt : a < count = omega (hab, (ltb-eq-true_iff b count).0 lt) in
+      let bad : sprite_high (evaluated q) a ≡ false = tall_sprite_even (evaluated q) a q_long (slot_a.1 a_lt) in
+      absurd (true≢false (sym ha ∙ bad)))
+    (λ ge.
+      let b_ge : count ≤ b = (ltb-eq-false_iff b count).0 ge in
+      tall_sprites (evaluated q) b q_long slot_b.0 (slot_b.2 b_ge))
+
+pub halved_is_monotone : (p : Ppu) (s : Bool) → Halved s p → Monotone p
+halved_is_monotone p s h q oam ctrl low a b hab hb ha =
+  h q oam ctrl low b hb ∙ sym (h q oam ctrl low a (omega (hab, hb))) ∙ ha
+
+-- ---- Line-by-line clock bounds via line_joined ----
+
+abbrev after-joined : (ℕ → Cart → Cart) → Bool → (ℕ → Bool) → ℕ → ℕ → Bool → OnWay → OnWay
+after-joined own tiles sprites n i up w =
+  let j = joined_sprites own sprites n i up w in
+  turn own 341 tiles (cond tiles (pulse own 325 337 j) j)
+
+joined-all-true :
+  (own : ℕ → Cart → Cart) (sprites : ℕ → Bool) (n i : ℕ) (w : OnWay) →
+  ((j : ℕ) → i ≤ j → j < i + n → sprites j ≡ true) →
+  joined_sprites own sprites n i true w ≡ turn own (8 * (i + n) + 257) false w
+unfolding joined_sprites
+joined-all-true own sprites zero i w _ =
+  let e : i ≡ i + zero = omega in
+  ap (λ u. turn own (8 * u + 257) false w) e
+joined-all-true own sprites (suc n) i w all =
+  let on : sprites i ≡ true = all i omega omega in
+  let step : cond (sprites i) w (turn own (8 * i + 257) false w) ≡ w = cond_on (sprites i) _ _ on in
+  let e : suc i + n ≡ i + suc n = omega in
+  (λ k. joined_sprites own sprites n (suc i) (on k) (step k))
+  ∙ joined-all-true own sprites n (suc i) w (λ j a b. all j (omega (a)) (omega (b)))
+  ∙ ap (λ u. turn own (8 * u + 257) false w) e
+
+joined-all-false :
+  (own : ℕ → Cart → Cart) (sprites : ℕ → Bool) (n i : ℕ) (w : OnWay) →
+  ((j : ℕ) → i ≤ j → j < i + n → sprites j ≡ false) →
+  joined_sprites own sprites n i false w ≡ w
+unfolding joined_sprites
+joined-all-false own sprites zero i w _ = refl
+joined-all-false own sprites (suc n) i w all =
+  let off : sprites i ≡ false = all i omega omega in
+  let step : cond (sprites i) (turn own (8 * i + 261) true w) w ≡ w = cond_off (sprites i) _ _ off in
+  (λ k. joined_sprites own sprites n (suc i) (off k) (step k))
+  ∙ joined-all-false own sprites n (suc i) w (λ j a b. all j (omega (a)) (omega (b)))
+
+spr-within :
+  (own : ℕ → Cart → Cart) (sprites : ℕ → Bool) (n i : ℕ) (up : Bool) (w0 : OnWay) →
+  i + n ≤ 8 → w0.0 ≤ 8 * i + 257 → (joined_sprites own sprites n i up w0).0 ≤ 322
+unfolding joined_sprites
+spr-within own sprites zero i up w0 hn hw =
+  cond_holds (λ (x : OnWay). x.0 ≤ 322) up (turn own (8 * i + 257) false w0) w0 (omega (hn)) (omega (hw, hn))
+spr-within own sprites (suc n) i up w0 hn hw =
+  let rises = cond up w0 (turn own (8 * i + 261) true w0) in
+  let falls = cond up (turn own (8 * i + 257) false w0) w0 in
+  let h_r : rises.0 ≤ 8 * suc i + 257 = cond_holds (λ (x : OnWay). x.0 ≤ 8 * suc i + 257) up w0 (turn own (8 * i + 261) true w0) (omega (hw)) omega in
+  let h_f : falls.0 ≤ 8 * suc i + 257 = cond_holds (λ (x : OnWay). x.0 ≤ 8 * suc i + 257) up (turn own (8 * i + 257) false w0) w0 omega (omega (hw)) in
+  spr-within own sprites n (suc i) (sprites i) (cond (sprites i) rises falls) (omega (hn))
+    (cond_holds (λ (x : OnWay). x.0 ≤ 8 * suc i + 257) (sprites i) rises falls h_r h_f)
+
+joined-within :
+  (own : ℕ → Cart → Cart) (high : Bool) (sprites : ℕ → Bool) (w0 : OnWay) →
+  w0.0 ≤ 257 → (rest_joined own high sprites high w0).0 ≤ 341
+joined-within own high sprites w0 hw =
+  let j = joined_sprites own sprites 8 0 high w0 in
+  cond_holds (λ (x : OnWay). x.0 ≤ 341) high (pulse own 325 337 j) j omega
+    (omega (spr-within own sprites 8 0 high w0 omega hw))
+
+after-321-up :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → SlowLine m → (tiles : Bool) (k : ℕ) (w : OnWay) →
+  Meter c k true w.1 →
+  Meter c k tiles (turn (clocked m) 341 tiles (cond tiles (pulse (clocked m) 325 337 (turn (clocked m) 321 false w)) (turn (clocked m) 321 false w))).1
+after-321-up c host m grows slow true k w h =
+  let w1 = turn (clocked m) 325 true (turn (clocked m) 321 false w) in
+  let h1 = turn-dips c host m grows k 321 325 w omega (slow 321) h in
+  turn-dips c host m grows k 337 341 w1 omega (slow 337) h1
+after-321-up c host m grows slow false k w h =
+  turn-falls c host m grows k 341 false (turn (clocked m) 321 false w) (turn-falls c host m grows k 321 true w h)
+
+after-321-down :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → SlowLine m → (tiles : Bool) (k : ℕ) (w : OnWay) → 0 < k →
+  Meter c (k + cond tiles 1 0) false w.1 →
+  Meter c k tiles (turn (clocked m) 341 tiles (cond tiles (pulse (clocked m) 325 337 w) w)).1
+after-321-down c host m grows slow true k w some h =
+  let e : k + 1 ≡ suc k = omega in
+  let h0 : Meter c (suc k) false w.1 = subst (λ u. Meter c u false w.1) e h in
+  let w1 = turn (clocked m) 325 true w in
+  let h1 = turn-rises c host m grows k 325 false w some h0 in
+  turn-dips c host m grows k 337 341 w1 omega (slow 337) h1
+after-321-down c host m grows slow false k w _ h =
+  let e : k + 0 ≡ k = omega in
+  let h0 : Meter c k false w.1 = subst (λ u. Meter c u false w.1) e h in
+  turn-falls c host m grows k 341 false w h0
+
+one-same :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → SlowLine m → (tiles : Bool) (sprites : ℕ → Bool) (k : ℕ) (w : OnWay) →
+  ((i : ℕ) → i < 8 → sprites i ≡ tiles) → Meter c k tiles w.1 →
+  Meter c k tiles (after-joined (clocked m) tiles sprites 8 0 tiles w).1
+one-same c host m grows slow true sprites k w same h =
+  let own = clocked m in
+  let j_eq : joined_sprites own sprites 8 0 true w ≡ turn own 321 false w =
+    joined-all-true own sprites 8 0 w (λ j _ b. same j b) in
+  subst (λ u. Meter c k true (turn own 341 true (pulse own 325 337 u)).1) (sym j_eq)
+    (after-321-up c host m grows slow true k w h)
+one-same c host m grows slow false sprites k w same h =
+  let own = clocked m in
+  let j_eq : joined_sprites own sprites 8 0 false w ≡ w =
+    joined-all-false own sprites 8 0 w (λ j _ b. same j b) in
+  subst (λ u. Meter c k false (turn own 341 false u).1) (sym j_eq)
+    (turn-falls c host m grows k 341 false w h)
+
+mono-down :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → SlowLine m → (tiles : Bool) (sprites : ℕ → Bool)
+  (n i k : ℕ) (w : OnWay) → i + n ≡ 8 → 0 < k →
+  ((a b : ℕ) → a ≤ b → b < 8 → sprites a ≡ true → sprites b ≡ true) →
+  Meter c (suc k) false w.1 →
+  Meter c k tiles (after-joined (clocked m) tiles sprites n i false w).1
+unfolding joined_sprites
+mono-down c host m grows slow tiles sprites zero i k w e some _ h =
+  let less : k + cond tiles 1 0 ≤ suc k = cond_holds (λ u. k + u ≤ suc k) tiles 1 0 omega omega in
+  after-321-down c host m grows slow tiles k w some (meter-less c (suc k) (k + cond tiles 1 0) false w.1 less h)
+mono-down c host m grows slow tiles sprites (suc n) i k w e some mono h =
+  let own = clocked m in
+  elim_bool (sprites i)
+    (λ on.
+      let w1 = turn own (8 * i + 261) true w in
+      let h1 : Meter c k true w1.1 = turn-rises c host m grows k (8 * i + 261) false w some h in
+      let all : (j : ℕ) → suc i ≤ j → j < suc i + n → sprites j ≡ true = λ j a b.
+        mono i j (omega (a)) (omega (b, e)) on in
+      let e8 : suc i + n ≡ 8 = omega (e) in
+      let j_eq : joined_sprites own sprites n (suc i) (sprites i) (cond (sprites i) w1 w) ≡ turn own 321 false w1 =
+        (λ l. joined_sprites own sprites n (suc i) (on l) (cond_on (sprites i) w1 w on l))
+        ∙ joined-all-true own sprites n (suc i) w1 all
+        ∙ ap (λ u. turn own (8 * u + 257) false w1) e8 in
+      subst (λ u. Meter c k tiles (turn own 341 tiles (cond tiles (pulse own 325 337 u) u)).1) (sym j_eq)
+        (after-321-up c host m grows slow tiles k w1 h1))
+    (λ off.
+      let j_eq : joined_sprites own sprites n (suc i) (sprites i) (cond (sprites i) (turn own (8 * i + 261) true w) w)
+          ≡ joined_sprites own sprites n (suc i) false w =
+        λ l. joined_sprites own sprites n (suc i) (off l) (cond_off (sprites i) (turn own (8 * i + 261) true w) w off l) in
+      subst (λ u. Meter c k tiles (turn own 341 tiles (cond tiles (pulse own 325 337 u) u)).1) (sym j_eq)
+        (mono-down c host m grows slow tiles sprites n (suc i) k w (omega (e)) some mono h))
+
+one-mono :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → SlowLine m → (tiles : Bool) (sprites : ℕ → Bool) (k : ℕ) (w : OnWay) →
+  0 < k → ((a b : ℕ) → a ≤ b → b < 8 → sprites a ≡ true → sprites b ≡ true) →
+  Meter c (suc k) tiles w.1 →
+  Meter c k tiles (after-joined (clocked m) tiles sprites 8 0 tiles w).1
+unfolding joined_sprites
+one-mono c host m grows slow false sprites k w some mono h =
+  mono-down c host m grows slow false sprites 8 0 k w refl some mono h
+one-mono c host m grows slow true sprites k w some mono h =
+  let own = clocked m in
+  elim_bool (sprites 0)
+    (λ on.
+      let j_eq : joined_sprites own sprites 8 0 true w ≡ turn own 321 false w =
+        joined-all-true own sprites 8 0 w (λ j _ b. mono 0 j omega b on) in
+      subst (λ u. Meter c k true (turn own 341 true (pulse own 325 337 u)).1) (sym j_eq)
+        (meter-less c (suc k) k true _ omega (after-321-up c host m grows slow true (suc k) w h)))
+    (λ off.
+      let w1 = turn own 257 false w in
+      let h1 : Meter c (suc k) false w1.1 = turn-falls c host m grows (suc k) 257 true w h in
+      let j_eq : joined_sprites own sprites 8 0 true w ≡ joined_sprites own sprites 7 1 false w1 =
+        (λ l. joined_sprites own sprites 7 1 (off l) (cond_off (sprites 0) w w1 off l)) in
+      subst (λ u. Meter c k true (turn own 341 true (pulse own 325 337 u)).1) (sym j_eq)
+        (mono-down c host m grows slow true sprites 7 1 k w1 refl some mono h1))
+
+abbrev budget : ℕ → Bool → Bool → ℕ
+budget n true true = (n + 1) / 2
+budget n false true = n / 2 + 1
+budget n true false = n / 2
+budget n false false = (n + 1) / 2
+
+joined-mixed :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → SlowLine m → (tiles : Bool) (sprites : ℕ → Bool)
+  (n i : ℕ) (up : Bool) (k : ℕ) (w : OnWay) → i + n ≡ 8 → 0 < k →
+  Meter c (k + budget n up tiles) up w.1 →
+  Meter c k tiles (after-joined (clocked m) tiles sprites n i up w).1
+unfolding joined_sprites
+joined-mixed c host m grows slow tiles sprites zero i true k w e _ h =
+  let own = clocked m in
+  let h0 : Meter c k true w.1 =
+    subst (λ u. Meter c u true w.1) (elim tiles as (λ t. k + budget zero true t ≡ k) [ true ↦ omega | false ↦ omega ]) h in
+  let e8 : i ≡ 8 = omega (e) in
+  let j_eq : turn own (8 * i + 257) false w ≡ turn own 321 false w = ap (λ u. turn own (8 * u + 257) false w) e8 in
+  subst (λ u. Meter c k tiles (turn own 341 tiles (cond tiles (pulse own 325 337 u) u)).1) (sym j_eq)
+    (after-321-up c host m grows slow tiles k w h0)
+joined-mixed c host m grows slow tiles sprites zero i false k w _ some h =
+  let h0 : Meter c (k + cond tiles 1 0) false w.1 =
+    subst (λ u. Meter c u false w.1) (elim tiles as (λ t. k + budget zero false t ≡ k + cond t 1 0) [ true ↦ omega | false ↦ omega ]) h in
+  after-321-down c host m grows slow tiles k w some h0
+joined-mixed c host m grows slow tiles sprites (suc n) i up k w e some h =
+  let own = clocked m in
+  let rises = cond up w (turn own (8 * i + 261) true w) in
+  let falls = cond up (turn own (8 * i + 257) false w) w in
+  elim_bool (sprites i)
+    (λ on.
+      let step : Meter c (k + budget n true tiles) true rises.1 =
+        elim_bool up
+          (λ u_on.
+            let h_on : Meter c (k + budget (suc n) true tiles) true w.1 = subst (λ b. Meter c (k + budget (suc n) b tiles) b w.1) u_on h in
+            let le : k + budget n true tiles ≤ k + budget (suc n) true tiles =
+              elim tiles as (λ t. k + budget n true t ≤ k + budget (suc n) true t) [ true ↦ omega | false ↦ omega ] in
+            subst (λ x. Meter c (k + budget n true tiles) true x.1) (sym (cond_on up w (turn own (8 * i + 261) true w) u_on))
+              (meter-less c _ _ true w.1 le h_on))
+          (λ u_off.
+            let h_off : Meter c (k + budget (suc n) false tiles) false w.1 = subst (λ b. Meter c (k + budget (suc n) b tiles) b w.1) u_off h in
+            let eq_b : k + budget (suc n) false tiles ≡ suc (k + budget n true tiles) =
+              elim tiles as (λ t. k + budget (suc n) false t ≡ suc (k + budget n true t)) [ true ↦ omega | false ↦ omega ] in
+            let h_r : Meter c (k + budget n true tiles) true (turn own (8 * i + 261) true w).1 =
+              turn-rises c host m grows (k + budget n true tiles) (8 * i + 261) false w (omega (some))
+                (subst (λ u. Meter c u false w.1) eq_b h_off) in
+            subst (λ x. Meter c (k + budget n true tiles) true x.1) (sym (cond_off up w (turn own (8 * i + 261) true w) u_off)) h_r) in
+      let next = joined-mixed c host m grows slow tiles sprites n (suc i) true k rises (omega (e)) some step in
+      let j_eq : joined_sprites own sprites n (suc i) (sprites i) (cond (sprites i) rises falls)
+          ≡ joined_sprites own sprites n (suc i) true rises =
+        λ l. joined_sprites own sprites n (suc i) (on l) (cond_on (sprites i) rises falls on l) in
+      subst (λ u. Meter c k tiles (turn own 341 tiles (cond tiles (pulse own 325 337 u) u)).1) (sym j_eq) next)
+    (λ off.
+      let step : Meter c (k + budget n false tiles) false falls.1 =
+        elim_bool up
+          (λ u_on.
+            let h_on : Meter c (k + budget (suc n) true tiles) true w.1 = subst (λ b. Meter c (k + budget (suc n) b tiles) b w.1) u_on h in
+            let le : k + budget n false tiles ≤ k + budget (suc n) true tiles =
+              elim tiles as (λ t. k + budget n false t ≤ k + budget (suc n) true t) [ true ↦ omega | false ↦ omega ] in
+            let h_f : Meter c (k + budget n false tiles) false (turn own (8 * i + 257) false w).1 =
+              turn-falls c host m grows (k + budget n false tiles) (8 * i + 257) true w (meter-less c _ _ true w.1 le h_on) in
+            subst (λ x. Meter c (k + budget n false tiles) false x.1) (sym (cond_on up (turn own (8 * i + 257) false w) w u_on)) h_f)
+          (λ u_off.
+            let h_off : Meter c (k + budget (suc n) false tiles) false w.1 = subst (λ b. Meter c (k + budget (suc n) b tiles) b w.1) u_off h in
+            let le : k + budget n false tiles ≤ k + budget (suc n) false tiles =
+              elim tiles as (λ t. k + budget n false t ≤ k + budget (suc n) false t) [ true ↦ omega | false ↦ omega ] in
+            subst (λ x. Meter c (k + budget n false tiles) false x.1) (sym (cond_off up (turn own (8 * i + 257) false w) w u_off))
+              (meter-less c _ _ false w.1 le h_off)) in
+      let next = joined-mixed c host m grows slow tiles sprites n (suc i) false k falls (omega (e)) some step in
+      let j_eq : joined_sprites own sprites n (suc i) (sprites i) (cond (sprites i) rises falls)
+          ≡ joined_sprites own sprites n (suc i) false falls =
+        λ l. joined_sprites own sprites n (suc i) (off l) (cond_off (sprites i) rises falls off l) in
+      subst (λ u. Meter c k tiles (turn own 341 tiles (cond tiles (pulse own 325 337 u) u)).1) (sym j_eq) next)
+
+one-mixed :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → SlowLine m → (tiles : Bool) (sprites : ℕ → Bool) (k : ℕ) (w : OnWay) →
+  0 < k → Meter c (k + 4) tiles w.1 → Meter c k tiles (after-joined (clocked m) tiles sprites 8 0 tiles w).1
+one-mixed c host m grows slow tiles sprites k w some h =
+  let h0 : Meter c (k + budget 8 tiles tiles) tiles w.1 =
+    subst (λ u. Meter c u tiles w.1) (elim tiles as (λ t. k + 4 ≡ k + budget 8 t t) [ true ↦ refl | false ↦ refl ]) h in
+  joined-mixed c host m grows slow tiles sprites 8 0 tiles k w refl some h0
+
+-- ---- Sprite and end-of-line weavers ----
+
+abbrev Loading : Ppu → ℕ → Ppu → Type 0
+Loading p d q =
+  InLine p d q × (q.spr.secondary_oam ≡ p.spr.secondary_oam)
+  × (i : ℕ) × (j : ℕ) × (d ≡ 8 * i + 257 + j) × (j < 8) × SpriteAt i j q
+
+abbrev row-place : Ppu → ℕ
+row-place q = sprite_pattern_addr q.ctrl_out q.spr.fetch_row q.spr.fetch_tile q.spr.fetch_attr
+
+place-high : (j : ℕ) → j < 8 → (q : Ppu) → a12 (sprite_place j q) ≡ (leb 4 j && a12 (row-place q))
+place-high =
+  let both : (q : Ppu) → a12 (row-place q + 8) ≡ a12 (row-place q) = λ q.
+    a12_sprite_high q.ctrl_out q.spr.fetch_row q.spr.fetch_tile q.spr.fetch_attr in
+  below_eight (λ j. (q : Ppu) → a12 (sprite_place j q) ≡ (leb 4 j && a12 (row-place q)))
+    (λ q. a12_name q.v) (λ q. a12_name q.v) (λ q. a12_name q.v) (λ q. a12_name q.v)
+    (λ _. refl) (λ _. refl) both both
+
+row-high :
+  (p : Ppu) (d i j : ℕ) (q : Ppu) → InLine p d q → q.spr.secondary_oam ≡ p.spr.secondary_oam →
+  SpriteAt i j q → 3 ≤ j → a12 (row-place q) ≡ sprite_high p i
+row-high p d i j q line oam at hj =
+  let bytes = at.4 (omega (hj)) in
+  let attr = at.5 hj in
+  let high : ℕ → ℕ → ℕ → ℕ → Bool = λ ctrl row tile a. a12 (sprite_pattern_addr ctrl row tile a) in
+  (λ k. high q.ctrl_out (bytes.0 k) (bytes.1 k) (attr k))
+  ∙ (λ k.
+      high (line.5 k) (sprite_row (line.3 k) (get_or (oam k) (4 * i + 0) 0)) (get_or (oam k) (4 * i + 1) 0)
+        (bit_and (get_or (oam k) (4 * i + 2) 0) 227))
+
+load-level :
+  (tiles : Bool) (sprites : ℕ → Bool) (d i j : ℕ) → d ≡ 8 * i + 257 + j → i < 8 → j < 8 →
+  (leb 4 j && sprites i) ≡ line_level tiles sprites d
+load-level tiles sprites d i j place hi hj =
+  let e1 : j ≡ (d - 1) % 8 = omega (place, hj) in
+  let e2 : true ≡ leb 257 d = sym (leb_yes 257 d (omega (place))) in
+  let e3 : true ≡ leb d 320 = sym (leb_yes d 320 (omega (place, hi, hj))) in
+  let e4 : i ≡ (d - 257) / 8 = omega (place, hj) in
+  λ k. leb 4 (e1 k) && cond (e2 k && e3 k) (sprites (e4 k)) tiles
+
+reads-late : (j : ℕ) → j < 8 → eqb (bit_and j 1) 0 ≡ false → 1 ≤ j
+reads-late =
+  below_eight (λ j. eqb (bit_and j 1) 0 ≡ false → 1 ≤ j)
+    (λ e. absurd (true≢false e)) (λ _. omega) (λ _. omega) (λ _. omega)
+    (λ _. omega) (λ _. omega) (λ _. omega) (λ _. omega)
+
+load-speaks :
+  (p : Ppu) → Fetches p → (d : ℕ) (q : Ppu) (vid : Video) → d < 321 → Loading p d q →
+  Speaks (Loading p) (line_level (tiles_high p) (sprite_high p)) p.ciram d q vid
+load-speaks p hl d q vid h2 h =
+  let line = h.0 in
+  let i = h.2 in
+  let j = h.3 in
+  let place = h.4 in
+  let hj = h.5 in
+  let at = h.6 in
+  let hi : i < 8 = omega (place, h2) in
+  let k = sprite_dot_on_bus d i j q vid hi hj line.0 line.1 (fetches_in_line p q d line hl) line.2 place at in
+  let after : ℕ → Ppu = λ byte. chip q (d + 1) k.0 (k.1 byte) (k.2 byte) in
+  let half = leb 4 j in
+  let mine : (half && a12 (row-place q)) ≡ (half && sprite_high p i) =
+    elim_bool (ltb j 4)
+      (λ e.
+        let low : half ≡ false = leb_no 4 j ((ltb-eq-true_iff j 4).0 e) in
+        (λ m. low m && a12 (row-place q)) ∙ (λ m. sym low m && sprite_high p i))
+      (λ e. ap (λ b. half && b) (row-high p d i j q line h.1 at (omega ((ltb-eq-false_iff j 4).0 e)))) in
+  let level : a12 (sprite_place j q) ≡ line_level (tiles_high p) (sprite_high p) d =
+    place-high j hj q ∙ mine ∙ load-level (tiles_high p) (sprite_high p) d i j place hi hj in
+  let more : (byte : ℕ) → byte < 256 → Loading p (suc d) (after byte) = λ byte _.
+    let r = k.5 byte in
+    let now = in_line p q d line k.0 (k.1 byte) (k.2 byte) in
+    let oam : (after byte).spr.secondary_oam ≡ p.spr.secondary_oam = r.0 ∙ h.1 in
+    elim_bool (ltb j 7)
+      (λ e. (now, oam, i, j + 1, omega (place), omega ((ltb-eq-true_iff j 7).0 e), r.2 ((ltb-eq-true_iff j 7).0 e)))
+      (λ e.
+        let last : j ≡ 7 = omega ((ltb-eq-false_iff j 7).0 e, hj) in
+        (now, oam, i + 1, 0, omega (place, last), omega, r.1 last)) in
+  (eqb (bit_and j 1) 0, sprite_place j q, after, k.3, k.4, (λ e. at.2 (reads-late j hj e)), level, line.6, more)
+
+first-at : (p : Ppu) → at_sprite 0 p ≡ true → SpriteAt 0 0 p
+first-at p h =
+  let e1 : p.spr.eval_copy_step ≡ 0 = grind only (h) in
+  let e2 : p.spr.oam2_overflow ≡ false = grind only (h) in
+  let e3 : eqb p.spr.oam2_addr (4 * 0) ≡ true = grind only (h) in
+  let e4 : p.spr.oam2_addr ≡ 4 * 0 = (eqb-eq-true_iff p.spr.oam2_addr (4 * 0)).0 e3 in
+  (e1, (λ _. (e2, e4)), (λ e. absurd (omega (e))), (λ e. absurd (omega (e))), (λ e. absurd (omega (e))),
+   (λ e. absurd (omega (e))))
+
+abbrev Ending : Ppu → ℕ → Ppu → Type 0
+Ending p d q = d < 341 → InLine p d q × EndAt d q
+
+end-speaks :
+  (p : Ppu) → Fetches p → skips_last p ≡ false → (sprites : ℕ → Bool) (d : ℕ) (q : Ppu) (vid : Video) →
+  337 ≤ d → d < 341 → Ending p d q →
+  Speaks (Ending p) (line_level (tiles_high p) sprites) p.ciram d q vid
+end-speaks p hl skip sprites d q vid h1 h2 h =
+  let now = h h2 in
+  let line = now.0 in
+  let at = now.1 in
+  let k = end_dot_on_bus d q vid h1 h2 line.0 line.1 (fetches_in_line p q d line hl) (line.7 ∙ skip) line.2 at in
+  let held : eqb (bit_and d 1) 1 ≡ false → q.addr_latch < 256 = λ e.
+    elim_bool (eqb d 337)
+      (λ e1. absurd (true≢false (subst (λ m. eqb (bit_and m 1) 1 ≡ false) ((eqb-eq-true_iff d 337).0 e1) e)))
+      (λ e1. at.0 e1) in
+  let low : leb 4 ((d - 1) % 8) ≡ false = leb_no 4 ((d - 1) % 8) (omega (h1, h2)) in
+  let level : a12 (nt_addr q.v) ≡ line_level (tiles_high p) sprites d =
+    a12_name q.v
+    ∙ (λ m. sym low m && cond (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) (tiles_high p)) in
+  let more : (byte : ℕ) → byte < 256 → Ending p (suc d) (k.0 byte) = λ byte _ less.
+    let r = k.3 byte (omega (less)) in
+    let x = chip q (d + 1) r.0 r.1 r.2 in
+    let e_sd : d + 1 ≡ suc d = omega in
+    subst (λ (y : Ppu). InLine p (suc d) y × EndAt (suc d) y) (sym r.3)
+      (in_line p q d line r.0 r.1 r.2, subst (λ m. EndAt m x) e_sd r.4) in
+  (eqb (bit_and d 1) 1, nt_addr q.v, k.0, k.1, k.2, held, level, line.6, more)
+
+weave-sprites :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (n x i j : ℕ) (p q : Ppu) (c d : Cart) (vid : Video) →
+  here c → here d → Answers here p.ciram → Fetches p →
+  x ≡ 8 * i + 257 + j → j < 8 → x + n ≤ 321 →
+  InLine p x q → q.spr.secondary_oam ≡ p.spr.secondary_oam → SpriteAt i j q →
+  Weaves here own (line_level (tiles_high p) (sprite_high p)) x n q c d vid
+    × InLine p (x + n) (iter_dot n q c vid).0
+weave-sprites here own ok n x i j p q c d vid hc hd answers hl place hj bound line oam at =
+  let r = weave here own ok (line_level (tiles_high p) (sprite_high p)) (Loading p) p.ciram answers n x
+    (λ k y v _ l2 h. load-speaks p hl k y v (omega (l2, bound)) h)
+    q c d vid hc hd (line, oam, i, j, place, hj, at) in
+  (r.0, r.1.0)
+
+weave-end :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sprites : ℕ → Bool) (n x : ℕ) (p q : Ppu) (c d : Cart) (vid : Video) →
+  here c → here d → Answers here p.ciram → Fetches p → skips_last p ≡ false →
+  337 ≤ x → x + n ≤ 341 → Ending p x q →
+  Weaves here own (line_level (tiles_high p) sprites) x n q c d vid
+weave-end here own ok sprites n x p q c d vid hc hd answers hl skip h1 h2 end =
+  (weave here own ok (line_level (tiles_high p) sprites) (Ending p) p.ciram answers n x
+    (λ k y v l1 l2 h. end-speaks p hl skip sprites k y v (omega (h1, l1)) (omega (l2, h2)) h)
+    q c d vid hc hd end).0
+
+-- Weave dots `x .. x + n` starting at `321 ≤ x < 340` (`x + n ≤ 341`, and `skips_last ≡ false` if `x + n > 337`).
+weave-from-321 :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (sprites : ℕ → Bool) (n x : ℕ) (p q : Ppu) (c d : Cart) (vid : Video) →
+  here c → here d → Answers here p.ciram → Fetches p →
+  321 ≤ x → x < 340 → x + n ≤ 341 → ((x + n ≤ 337) ⊎ (skips_last p ≡ false)) →
+  Fetching p x q →
+  Weaves here own (line_level (tiles_high p) sprites) x n q c d vid
+unfolding woven_dot iter_dot dot_levels
+weave-from-321 here own ok sprites n x p q c d vid hc hd answers hl hx1 hx2 hbound hskip f =
+  let level = line_level (tiles_high p) sprites in
+  elim_bool (ltb x 337)
+    (λ before.
+      let xlt : x < 337 = (ltb-eq-true_iff x 337).0 before in
+      elim_bool (leb (x + n) 337)
+        (λ in_a. (ahead_fetches here own ok sprites n x p q c d vid hc hd answers hl hx1 ((leb-eq-true_iff (x + n) 337).0 in_a) f).0)
+        (λ past.
+          let gt : 337 < x + n = omega ((leb-eq-false_iff (x + n) 337).0 past) in
+          let skip : skips_last p ≡ false = elim hskip [ inl bad ↦ absurd (omega (bad, gt)) | inr s ↦ s ] in
+          let m1 = 337 - x in
+          let m2 = n - m1 in
+          let split : m1 + m2 ≡ n = omega (xlt, gt) in
+          let at337 : x + m1 ≡ 337 = omega (xlt) in
+          let a = ahead_fetches here own ok sprites m1 x p q c d vid hc hd answers hl hx1 (omega (at337)) f in
+          let r1 = iter_dot m1 q c vid in
+          let e1 = dot_levels own level x m1 d in
+          let f337 : Fetching p 337 r1.0 = subst (λ k. Fetching p k r1.0) at337 a.1 in
+          let end337 : Ending p 337 r1.0 = λ _.
+            (f337.0, ((λ e. absurd (true≢false e)), (λ e. absurd (true≢false (sym e))))) in
+          let b = weave-end here own ok sprites m2 337 p r1.0 r1.1 e1 r1.2 a.0.1 a.0.2 answers hl skip omega (omega (split, at337, hbound)) end337 in
+          subst (λ k. Weaves here own level x k q c d vid) split
+            (weaves_on here own level x m1 m2 q c d vid a.0
+              (subst (λ k. Weaves here own level k m2 r1.0 r1.1 e1 r1.2) (sym at337) b))))
+    (λ late.
+      let xge : 337 ≤ x = (ltb-eq-false_iff x 337).0 late in
+      elim_bool (eqb n 0)
+        (λ z.
+          let n0 : n ≡ 0 = (eqb-eq-true_iff n 0).0 z in
+          subst (λ k. Weaves here own level x k q c d vid) (sym n0) (refl, hc, hd))
+        (λ nz.
+          let pos : 0 < n = omega ((eqb-eq-false_iff n 0).0 nz) in
+          let skip : skips_last p ≡ false = elim hskip [ inl bad ↦ absurd (omega (bad, xge, pos)) | inr s ↦ s ] in
+          let endx : Ending p x q = λ _.
+            ( f.0
+            , ( (λ ne337.
+                  let n1 : eqb (bit_and x 7) 1 ≡ false =
+                    elim_bool (eqb x 338)
+                      (λ e2. subst (λ u. eqb (bit_and u 7) 1 ≡ false) (sym ((eqb-eq-true_iff x 338).0 e2)) refl)
+                      (λ e2.
+                        let x339 : x ≡ 339 = omega (xge, hx2, (eqb-eq-false_iff x 337).0 ne337, (eqb-eq-false_iff x 338).0 e2) in
+                        subst (λ u. eqb (bit_and u 7) 1 ≡ false) (sym x339) refl) in
+                  f.1 n1)
+              , (λ e40. absurd (omega ((eqb-eq-true_iff x 340).0 e40, hx2))))) in
+          weave-end here own ok sprites n x p q c d vid hc hd answers hl skip xge hbound endx))
+
+-- Weave dots `x .. x + n` starting at `x = 8 * i + 257 + j` (`x + n ≤ 341`).
+weave-from-sprite :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (n x i j : ℕ) (p q : Ppu) (c d : Cart) (vid : Video) →
+  here c → here d → Answers here p.ciram → Fetches p →
+  x ≡ 8 * i + 257 + j → i < 8 → j < 8 → x + n ≤ 341 → ((x + n ≤ 337) ⊎ (skips_last p ≡ false)) →
+  InLine p x q → q.spr.secondary_oam ≡ p.spr.secondary_oam → SpriteAt i j q →
+  Weaves here own (line_level (tiles_high p) (sprite_high p)) x n q c d vid
+weave-from-sprite here own ok n x i j p q c d vid hc hd answers hl place hi hj hbound hskip line oam at =
+  let level = line_level (tiles_high p) (sprite_high p) in
+  elim_bool (leb (x + n) 321)
+    (λ in_s. (weave-sprites here own ok n x i j p q c d vid hc hd answers hl place hj ((leb-eq-true_iff (x + n) 321).0 in_s) line oam at).0)
+    (λ past.
+      let gt : 321 < x + n = omega ((leb-eq-false_iff (x + n) 321).0 past) in
+      let xle : x ≤ 321 = omega (place, hi, hj) in
+      let m1 = 321 - x in
+      let m2 = n - m1 in
+      let split : m1 + m2 ≡ n = omega (xle, gt) in
+      let at321 : x + m1 ≡ 321 = omega (xle) in
+      let a = weave-sprites here own ok m1 x i j p q c d vid hc hd answers hl place hj (omega (at321)) line oam at in
+      let r1 = iter_dot m1 q c vid in
+      let e1 = dot_levels own level x m1 d in
+      let line321 : InLine p 321 r1.0 = subst (λ k. InLine p k r1.0) at321 a.1 in
+      let f321 : Fetching p 321 r1.0 =
+        (line321, (λ e. absurd (true≢false e)), (λ e _. absurd (true≢false e)), refl) in
+      let hskip2 : (321 + m2 ≤ 337) ⊎ (skips_last p ≡ false) =
+        elim hskip [ inl b ↦ inl (omega (b, split, at321)) | inr s ↦ inr s ] in
+      let b = weave-from-321 here own ok (sprite_high p) m2 321 p r1.0 r1.1 e1 r1.2 a.0.1 a.0.2 answers hl omega omega (omega (split, at321, hbound)) hskip2 f321 in
+      subst (λ k. Weaves here own level x k q c d vid) split
+        (weaves_on here own level x m1 m2 q c d vid a.0
+          (subst (λ k. Weaves here own level k m2 r1.0 r1.1 e1 r1.2) (sym at321) b)))
+
+-- ---- Full line and tails from dot 1 ----
+
+abbrev Kin : Ppu → Ppu → Type 0
+Kin p q = (q.oam ≡ p.oam) × (q.ctrl_out ≡ p.ctrl_out)
+
+name-small : (p : Ppu) (c : Cart) (vid : Video) → Going p c → (drawn_line p c vid).0.bg.latch_nt < 256
+unfolding drawn_line drawn_next plain_rest
+name-small p c vid going =
+  let w = painted (plain_window p c) 256 1 p vid in
+  let x = chip p 257 (evaluated p) (plain_columns 32 0 p c) w.0 in
+  let y = last_pixels x w.1 in
+  let l = loads_at false y.0 c in
+  let ram : l.0.ciram ≡ p.ciram = ap (λ (r : Ppu). r.ciram) (line_keeps p c vid going) in
+  subst (λ (r : List ℕ). cart_ppu_read_val c (nt_addr l.1.v) r < 256) (sym ram)
+    (going.1.0 (nt_addr l.1.v) (nt_addr_small l.1.v))
+
+-- One full line (341 dots, dot 1 to dot 1 of the next line) using `line_in_joined`.
+line-counts-joined :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (b : Mmc3) (m : ℕ → ℕ) → Grows m → SlowLine m →
+  (p : Ppu) (k d : Cart) (vid : Video) (n0 n1 : ℕ) →
+  Mmc3Counts c b k → Mmc3Counts c b d → Going p k → p.scanline < 239 →
+  let own = clocked m in
+  let high = tiles_high p in
+  let sprites = sprite_high (evaluated p) in
+  let w1 = column_turns own 1 high (1, d) in
+  Meter c n0 high w1.1 →
+  (Meter c n0 high w1.1 → Meter c n1 high (after-joined own high sprites 8 0 high w1).1) →
+  let r = woven_dot (λ j. own (1 + j)) 341 p d vid in
+  let q = drawn_next p k vid in
+  (r.0 ≡ q.0) × (r.2 ≡ q.1) × Mmc3Counts c b r.1 × Meter c n1 high r.1
+unfolding drawn_next
+line-counts-joined c host b m grows slow p k d vid n0 n1 hk hd going hl h1 step_j =
+  let here = Mmc3Counts c b in
+  let own = clocked m in
+  let own1 : ℕ → Cart → Cart = λ j. own (1 + j) in
+  let ok : Watches here own = mmc3_watches c b m host in
+  let quick : SkipsShort here own = mmc3_skips_short c b m host grows slow in
+  let high = tiles_high p in
+  let ready = going.0 in
+  let dot = going.3 in
+  let seen_line : p.scanline < 240 = omega (hl) in
+  let answers = answers-here here ok.0 p k hk going.1.0 in
+  let sprites = sprite_high (evaluated p) in
+  let level = line_level high sprites in
+  let l = line-by here own ok p k d vid hk hd answers ready seen_line dot in
+  let e = dot_levels own level 1 340 d in
+  let q = drawn_line p k vid in
+  let line = whole_line here ok.0 p k vid hk ready seen_line dot in
+  let left = line_ready p k vid ready.7 in
+  let a = bit_and (pt_addr q.0) 16383 in
+  let on_bus : a < 16384 = omega (bit_and-le_right (pt_addr q.0) 16383) in
+  let ctrl : q.0.ctrl_out ≡ p.ctrl_out = ap (λ (r : Ppu). r.ctrl_out) (line_keeps p k vid going) in
+  let tile : a12 a ≡ high =
+    a12_on_bus (pt_addr q.0) ∙ a12_tile q.0 q.0.bg.latch_nt (name-small p k vid going)
+    ∙ ap (λ (x : ℕ). not (eqb (bit_and x 16) 0)) ctrl in
+  let low : q.0.scanline < 240 = omega (left.1, hl) in
+  let e0 = own 341 e in
+  let h0 : here e0 = ok.3 e 341 l.2 in
+  let e1 = see high e0 in
+  let sees : cart_ppu_addr e0 a ≡ e1 = ok.1 e0 a on_bus h0 ∙ ap (λ (x : Bool). see x e0) tile in
+  let q1 = chip q.0 1 (spr_show_secondary (raise q.0)) (asked_at a q.0) q.0 in
+  let last : ppu_dot q.0 e0 q.1 ≡ (q1, e1, q.1) =
+    sym (iter_dot_one q.0 e0 q.1)
+    ∙ first_dot q.0 e0 q.1 left.0.0 left.0.1 low left.2 left.0.2
+    ∙ (λ i. (q1, sees i, q.1)) in
+  let all : woven_dot own1 341 p d vid ≡ (q1, e1, q.1) =
+    woven_dot_add own1 340 1 p d vid
+    ∙ ap (λ (y : Ppu × Cart × Video). woven_dot (λ j. own1 (340 + j)) 1 y.0 y.1 y.2)
+        (l.0 ∙ (λ i. (line.0 i, e, line.2 i)))
+    ∙ woven_dot_suc (λ j. own1 (340 + j)) 0 q.0 e q.1
+    ∙ (let r = ppu_dot q.0 e0 q.1 in woven_dot_zero (λ j. own1 (340 + suc j)) r.0 r.1 r.2)
+    ∙ last in
+  let start : OnWay = (1, d) in
+  let w1 = column_turns own 1 high start in
+  let w = line_joined own 1 high sprites start in
+  let runs : e ≡ arrive own 341 w =
+    line_in_joined here own ok quick high sprites 1 d start omega omega omega hd (own_steps_zero own 1 d) in
+  let w1_le : w1.0 ≤ 257 = cond_holds (λ (x : OnWay). x.0 ≤ 257) high (turn own 5 true (turn own 1 false start)) (turn own 1 false start) omega omega in
+  let w_within : w.0 ≤ 341 = joined-within own high sprites w1 w1_le in
+  let turned : e1 ≡ (turn own 341 high w).1 =
+    ap (see high) (ap (own 341) runs ∙ sym (next-step own 341 w w_within)) in
+  let done : Meter c n1 high e1 = subst (Meter c n1 high) (sym turned) (step_j h1) in
+  ((λ i. (all i).0), (λ i. (all i).2), subst here (λ i. (sym all i).1) (see_stays here own ok high e0 h0),
+   subst (Meter c n1 high) (λ i. (sym all i).1) done)
+
+-- First 256 + m dots of a line from dot 1, with `m ≤ 84` (`257 + m ≤ 341`).
+line-head-tail :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (b : Mmc3) (m : ℕ → ℕ) → Grows m → SlowLine m →
+  (p : Ppu) (k d : Cart) (vid : Video) (extra : ℕ) → extra ≤ 84 →
+  Mmc3Counts c b k → Mmc3Counts c b d → Going p k → p.scanline < 240 →
+  let own = clocked m in
+  let high = tiles_high p in
+  let sprites = sprite_high (evaluated p) in
+  let level = line_level high sprites in
+  let e1 = arrive own 257 (column_turns own 1 high (1, d)) in
+  (woven_dot (λ j. own (1 + j)) (256 + extra) p d vid).1 ≡ dot_levels own level 257 extra e1
+line-head-tail c host b m grows slow p k d vid extra hextra hk hd going hl =
+  let here = Mmc3Counts c b in
+  let own = clocked m in
+  let ok : Watches here own = mmc3_watches c b m host in
+  let quick : SkipsShort here own = mmc3_skips_short c b m host grows slow in
+  let high = tiles_high p in
+  let ready = going.0 in
+  let answers = answers-here here ok.0 p k hk going.1.0 in
+  let sprites = sprite_high (evaluated p) in
+  let level = line_level high sprites in
+  let start : Fetching p 1 p =
+    ((ready.0, ready.1, going.3, refl, refl, refl, refl, refl), (λ e. absurd (true≢false e)),
+     (λ e _. absurd (true≢false e)), ready.2) in
+  let a = seen_fetches here own ok sprites 256 1 p k d vid hk hd answers hl omega omega start in
+  let r = iter_dot 256 p k vid in
+  let e = dot_levels own level 1 256 d in
+  let t = take_columns 32 0 p k in
+  let w = paint_dots (line_window p k) 256 1 p vid in
+  let q = chip p 257 (evaluated p) t.0 w.0 in
+  let judged : judge_dots 256 1 p ≡ evaluated p = evaluation p ready.0 ready.1 ready.3 ready.4 ready.5 ready.6 in
+  let whole : r ≡ (q, t.1, w.1) =
+    picture_line p k vid ready.0 ready.1 hl going.3 ready.2 ∙ (λ i. (chip p 257 (judged i) t.0 w.0, t.1, w.1)) in
+  let hc1 : here t.1 = subst (λ (y : Ppu × Cart × Video). here y.1) whole a.0.1 in
+  let line_q : InLine q 257 q = (chip_settled p 257 (evaluated p) t.0 w.0, refl, refl, refl, refl, refl, refl, refl) in
+  let h_at : at_sprite 0 q ≡ true = refl in
+  let b_w : Weaves here own (line_level (tiles_high q) (sprite_high q)) 257 extra q t.1 e w.1 =
+    weave-from-sprite here own ok extra 257 0 0 q q t.1 e w.1 hc1 a.0.2 answers (inl hl) refl omega omega (omega (hextra))
+      (inr (in_picture q hl)) line_q refl (first-at q h_at) in
+  let b_same : Weaves here own level 257 extra q t.1 e w.1 = b_w in
+  let full = weaves_on here own level 1 256 extra p k d vid a.0
+    (subst (λ (y : Ppu × Cart × Video). Weaves here own level 257 extra y.0 y.1 e y.2) (sym whole) b_same) in
+  let col_eq : e ≡ arrive own 257 (column_turns own 1 high (1, d)) =
+    columns_in_turns here own ok quick high sprites 1 d (1, d) omega omega omega hd (own_steps_zero own 1 d) in
+  ap (λ (y : Ppu × Cart × Video). y.1) full.0
+  ∙ dot_levels_add own level 1 256 extra d
+  ∙ ap (dot_levels own level 257 extra) col_eq
+
+-- Tail 1: 260 dots (dots 1..=260), works for ANY sprites.
+tail-260 :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (b : Mmc3) (m : ℕ → ℕ) → Grows m → SlowLine m →
+  (p : Ppu) (k d : Cart) (vid : Video) (n : ℕ) →
+  Mmc3Counts c b k → Mmc3Counts c b d → Going p k → p.scanline < 240 →
+  Meter c n (tiles_high p) (column_turns (clocked m) 1 (tiles_high p) (1, d)).1 →
+  cart_irq (woven_dot (λ j. clocked m (1 + j)) 260 p d vid).1 ≡ false
+tail-260 c host b m grows slow p k d vid n hk hd going hl h1 =
+  let own = clocked m in
+  let high = tiles_high p in
+  let w1 = column_turns own 1 high (1, d) in
+  let e1 = arrive own 257 w1 in
+  let m1 : Meter c n high e1 = meter-steps c host m grows n w1.0 (257 - w1.0) high w1.1 h1 in
+  let low4 : (j : ℕ) → 257 ≤ j → j < 261 → line_level high (sprite_high (evaluated p)) j ≡ false = λ j a b1.
+    let e : leb 4 ((j - 1) % 8) ≡ false = leb_no 4 ((j - 1) % 8) (omega (a, b1)) in
+    λ i. e i && cond (leb 257 j && leb j 320) (sprite_high (evaluated p) ((j - 257) / 8)) high in
+  ap cart_irq (line-head-tail c host b m grows slow p k d vid 4 omega hk hd going hl)
+  ∙ meter-quiet c host n false _ (levels-low c host m grows (line_level high (sprite_high (evaluated p))) 4 257 n high e1 low4 m1)
+
+-- Tail 2: 324 dots (dots 1..=324), when all sprites are in the lower half.
+tail-324 :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (b : Mmc3) (m : ℕ → ℕ) → Grows m → SlowLine m →
+  (p : Ppu) (k d : Cart) (vid : Video) (n : ℕ) →
+  Mmc3Counts c b k → Mmc3Counts c b d → Going p k → p.scanline < 240 →
+  ((i : ℕ) → i < 8 → sprite_high (evaluated p) i ≡ false) →
+  Meter c n (tiles_high p) (column_turns (clocked m) 1 (tiles_high p) (1, d)).1 →
+  cart_irq (woven_dot (λ j. clocked m (1 + j)) 324 p d vid).1 ≡ false
+tail-324 c host b m grows slow p k d vid n hk hd going hl all_low h1 =
+  let own = clocked m in
+  let high = tiles_high p in
+  let sprites = sprite_high (evaluated p) in
+  let w1 = column_turns own 1 high (1, d) in
+  let e1 = arrive own 257 w1 in
+  let m1 : Meter c n high e1 = meter-steps c host m grows n w1.0 (257 - w1.0) high w1.1 h1 in
+  let low68 : (j : ℕ) → 257 ≤ j → j < 325 → line_level high sprites j ≡ false = λ j a b1.
+    elim_bool (leb 4 ((j - 1) % 8))
+      (λ on.
+        let hi : 4 ≤ (j - 1) % 8 = (leb-eq-true_iff 4 ((j - 1) % 8)).0 on in
+        let jle : j ≤ 320 = omega (hi, b1) in
+        let s_idx : (j - 257) / 8 < 8 = omega (a, jle) in
+        let in_s : (leb 257 j && leb j 320) ≡ true = (λ i. leb_yes 257 j a i && leb_yes j 320 jle i) in
+        (λ i. on i && cond (in_s i) (sprites ((j - 257) / 8)) high) ∙ all_low ((j - 257) / 8) s_idx)
+      (λ off. λ i. off i && cond (leb 257 j && leb j 320) (sprites ((j - 257) / 8)) high) in
+  ap cart_irq (line-head-tail c host b m grows slow p k d vid 68 omega hk hd going hl)
+  ∙ meter-quiet c host n false _ (levels-low c host m grows (line_level high sprites) 68 257 n high e1 low68 m1)
+
+-- Tail 3: 340 dots (dots 1..=340), when tiles and sprites are in the same half.
+tail-340 :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (b : Mmc3) (m : ℕ → ℕ) → Grows m → SlowLine m →
+  (p : Ppu) (k d : Cart) (vid : Video) (n : ℕ) →
+  Mmc3Counts c b k → Mmc3Counts c b d → Going p k → p.scanline < 240 →
+  ((i : ℕ) → i < 8 → sprite_high (evaluated p) i ≡ tiles_high p) →
+  Meter c n (tiles_high p) (column_turns (clocked m) 1 (tiles_high p) (1, d)).1 →
+  cart_irq (woven_dot (λ j. clocked m (1 + j)) 340 p d vid).1 ≡ false
+tail-340 c host b m grows slow p k d vid n hk hd going hl same h1 =
+  let here = Mmc3Counts c b in
+  let own = clocked m in
+  let ok : Watches here own = mmc3_watches c b m host in
+  let quick : SkipsShort here own = mmc3_skips_short c b m host grows slow in
+  let high = tiles_high p in
+  let sprites = sprite_high (evaluated p) in
+  let level = line_level high sprites in
+  let l = line-by here own ok p k d vid hk hd (answers-here here ok.0 p k hk going.1.0) going.0 hl going.3 in
+  let w1 = column_turns own 1 high (1, d) in
+  let w = line_joined own 1 high sprites (1, d) in
+  let runs : dot_levels own level 1 340 d ≡ arrive own 341 w =
+    line_in_joined here own ok quick high sprites 1 d (1, d) omega omega omega hd (own_steps_zero own 1 d) in
+  let end_m : Meter c n false (arrive own 341 w) =
+    elim high as (λ t. ((i : ℕ) → i < 8 → sprites i ≡ t) →
+        (let u1 = column_turns own 1 t (1, d) in
+         Meter c n t u1.1 → Meter c n false (arrive own 341 (rest_joined own t sprites t u1)))) [
+      true ↦ λ sm h_in.
+        let u1 = column_turns own 1 true (1, d) in
+        let j_eq : joined_sprites own sprites 8 0 true u1 ≡ turn own 321 false u1 =
+          joined-all-true own sprites 8 0 u1 (λ j _ b1. sm j b1) in
+        let w2 = turn own 325 true (turn own 321 false u1) in
+        let h2 = turn-dips c host m grows n 321 325 u1 omega (slow 321) h_in in
+        let h3 = turn-falls c host m grows n 337 true w2 h2 in
+        let end_w = turn own 337 false w2 in
+        let h4 = meter-steps c host m grows n end_w.0 (341 - end_w.0) false end_w.1 h3 in
+        subst (λ x. Meter c n false (arrive own 341 (pulse own 325 337 x))) (sym j_eq) h4
+      | false ↦ λ sm h_in.
+        let u1 = column_turns own 1 false (1, d) in
+        let j_eq : joined_sprites own sprites 8 0 false u1 ≡ u1 =
+          joined-all-false own sprites 8 0 u1 (λ j _ b1. sm j b1) in
+        let h4 = meter-steps c host m grows n u1.0 (341 - u1.0) false u1.1 h_in in
+        subst (λ x. Meter c n false (arrive own 341 x)) (sym j_eq) h4
+    ] same h1 in
+  ap (λ (y : Ppu × Cart × Video). cart_irq y.1) l.0 ∙ ap cart_irq runs ∙ meter-quiet c host n false _ end_m
+
+-- ---- Multi-line loop from dot 1 ----
+
+-- How the first 5 dots of line 1 turn a raw chip into `Meter` after `column_turns`:
+-- covers `Up`, `!tiles`, `!Up && low + due 4 < 3`, and `!Up && rises >= 2` (consumes 1 clock).
+abbrev pub Dot1Entry : Region → ℕ → Bool → ℕ → ℕ → Mmc3 → Type 0
+Dot1Entry reg wait tiles raw need b =
+  ((tiles ≡ false) × (need ≤ raw))
+  ⊎ ((tiles ≡ true) × (b.a12_last ≡ true) × (b.a12_low_cycles ≡ 0) × (need ≤ raw))
+  ⊎ ((tiles ≡ true) × (b.a12_low_cycles + due reg wait 4 < 3) × (need ≤ raw))
+  ⊎ ((tiles ≡ true) × (need + 1 ≤ raw))
+
+first-column-meter :
+  (c : Cart) (reg : Region) (wait : ℕ) → wait ≤ (timing_spec reg).cpu_div →
+  (tiles : Bool) (raw need : ℕ) (b : Mmc3) → 0 < need →
+  mmc3_hosted c.board ≡ true → board_mmc3 c.board ≡ b → mmc3_is_mcacc b ≡ false → Mmc3Needs raw b →
+  Dot1Entry reg wait tiles raw need b →
+  Meter c need tiles (column_turns (clocked (by-line (given reg wait) 0)) 1 tiles (1, c)).1
+unfolding mmc3_watch_rise
+first-column-meter c reg wait hw tiles raw need b some host is_b kind needs entry =
+  let m0 = given reg wait in
+  let m = by-line m0 0 in
+  let gm = line-grows m0 0 (given_grows reg wait) in
+  let sm = line-slow m0 0 (given_few reg wait hw) in
+  let own = clocked m in
+  let is : c ≡ with-chip c b =
+    λ i. record c { board = (sym (hosted_self c.board host) ∙ ap (with_mmc3 c.board) is_b) i } in
+  let base : Meter c raw false c = (b, is, kind, needs, (λ e. absurd (true≢false (sym e)))) in
+  let due0 : due reg wait 0 ≡ 0 = due-zero reg wait hw in
+  elim entry [
+    inl f_case ↦
+      subst (λ t. Meter c need t (column_turns own 1 t (1, c)).1) (sym f_case.0)
+        (turn-falls c host m gm need 1 false (1, c) (meter-less c raw need false c f_case.1 base))
+    | inr (inl up_case) ↦
+      let m_up : Meter c need true c = (b, is, kind, (needs.0, needs.1, needs.2, omega (needs.3, up_case.3)), (λ _. (up_case.1, up_case.2))) in
+      subst (λ t. Meter c need t (column_turns own 1 t (1, c)).1) (sym up_case.0)
+        (turn-dips c host m gm need 1 5 (1, c) omega (sm 1) m_up)
+    | inr (inr (inl low_case)) ↦
+      let d1 = own_steps own 1 1 c in
+      let e1 : m 2 - m 1 ≡ 0 = omega (due0) in
+      let c1_eq : d1 ≡ c =
+        clocked_steps m gm 1 1 c ∙ ap (λ u. cart_beside u c) e1 ∙ cart_beside_none c in
+      let b_low = record b { a12_last = false } in
+      let fell_eq : see false d1 ≡ with-chip c b_low =
+        ap (see false) (c1_eq ∙ is) ∙ hosted_addr c b 0 host ∙ ap (with-chip c) (raw-seen false b kind) in
+      let d4 = own_steps own 2 4 (see false d1) in
+      let e4 : m 6 - m 2 ≡ due reg wait 4 = omega (due0) in
+      let d4_eq : d4 ≡ with-chip c (mmc3_clocks (due reg wait 4) b_low) =
+        clocked_steps m gm 4 2 (see false d1)
+        ∙ ap (λ u. cart_beside u (see false d1)) e4
+        ∙ ap (cart_beside (due reg wait 4)) fell_eq
+        ∙ hosted_beside (due reg wait 4) c b_low host in
+      let cl = clocks-low (due reg wait 4) b_low kind refl (omega (low_case.1)) in
+      let c4 = mmc3_clocks (due reg wait 4) b_low in
+      let m4 : Meter c need false d4 =
+        ( c4, d4_eq, same-kind b_low c4 (clocks-keep (due reg wait 4) b_low).0 kind
+        , needs-clocks need (due reg wait 4) b_low (needs.0, needs.1, needs.2, omega (needs.3, low_case.2))
+        , (λ e. absurd (true≢false (sym e)))) in
+      let m5 : Meter c need true (see true d4) = meter-rise-no-clock c host need d4 m4 (inr (omega (cl.1, low_case.1))) in
+      subst (λ t. Meter c need t (column_turns own 1 t (1, c)).1) (sym low_case.0) m5
+    | inr (inr (inr drop_case)) ↦
+      let sn : suc need ≤ raw = omega (drop_case.1) in
+      let w0 = turn own 1 false (1, c) in
+      let h0 = turn-falls c host m gm (suc need) 1 false (1, c) (meter-less c raw (suc need) false c sn base) in
+      subst (λ t. Meter c need t (column_turns own 1 t (1, c)).1) (sym drop_case.0)
+        (turn-rises c host m gm need 5 false w0 some h0)
+  ]
+
+-- Regular first-column step from `Meter c n tiles d` (used for lines 2, 3, ...).
+first-column-up :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (m : ℕ → ℕ) → Grows m → SlowLine m → (tiles : Bool) (n : ℕ) (d : Cart) →
+  Meter c n tiles d → Meter c n tiles (column_turns (clocked m) 1 tiles (1, d)).1
+first-column-up c host m grows slow true n d h = turn-dips c host m grows n 1 5 (1, d) omega (slow 1) h
+first-column-up c host m grows slow false n d h = turn-falls c host m grows n 1 false (1, d) h
+
+-- Mode tag for line-start bounds:
+-- 0 = Same half (cost 0, tail 340)
+-- 1 = Tiles high / sprites low (cost 1, tail 324)
+-- 2 = Monotone sprites (cost 1, tail 260)
+-- 3 = Mixed sprites (cost 4, tail 260)
+abbrev pub ModeHolds : ℕ → Ppu → Type 0
+ModeHolds mode p =
+  (mode ≡ 0 → Halved (tiles_high p) p)
+  × (mode ≡ 1 → Halved false p)
+  × (mode ≡ 2 → Monotone p)
+
+abbrev pub mode_cost : ℕ → ℕ
+mode_cost mode = cond (eqb mode 0) 0 (cond (ltb mode 3) 1 4)
+
+abbrev pub mode_tail : ℕ → ℕ
+mode_tail mode = cond (eqb mode 0) 340 (cond (eqb mode 1) 324 260)
+
+-- After `w` whole lines and `mode_tail mode` dots from dot 1, with `Meter` ready after dot 5 of line 1.
+quiet-from-1 :
+  (c : Cart) → mmc3_hosted c.board ≡ true → (b : Mmc3) (m : ℕ → ℕ) → Grows m → Slow m →
+  (p0 : Ppu) (mode : ℕ) → ModeHolds mode p0 →
+  (w o : ℕ) (p : Ppu) (k d : Cart) (vid : Video) (n : ℕ) → 0 < n →
+  Mmc3Counts c b k → Mmc3Counts c b d → Going p k → Kin p0 p → p.scanline + w < 240 →
+  Meter c (w * mode_cost mode + n) (tiles_high p) (column_turns (clocked (by-line m o)) 1 (tiles_high p) (1, d)).1 →
+  cart_irq (woven_dot (λ j. clocked m (o + j)) (341 * w + mode_tail mode) p d vid).1 ≡ false
+quiet-from-1 c host b m grows slow p0 mode mh zero o p k d vid n some hk hd going kin hl h1 =
+  let ml = by-line m o in
+  let gl = line-grows m o grows in
+  let sl = line-slow m o slow in
+  let hl0 : p.scanline < 240 = omega (hl) in
+  let high_eq : tiles_high p ≡ tiles_high p0 = ap (λ x. not (eqb (bit_and x 16) 0)) kin.1 in
+  let finish : cart_irq (woven_dot (λ j. clocked ml (1 + j)) (mode_tail mode) p d vid).1 ≡ false =
+    elim_bool (eqb mode 0)
+      (λ e0.
+        let m0 : mode ≡ 0 = (eqb-eq-true_iff mode 0).0 e0 in
+        let t_eq : mode_tail mode ≡ 340 = ap mode_tail m0 in
+        let same : (i : ℕ) → i < 8 → sprite_high (evaluated p) i ≡ tiles_high p = λ i hi.
+          mh.0 m0 p kin.0 kin.1 hl0 i hi ∙ sym high_eq in
+        subst (λ u. cart_irq (woven_dot (λ j. clocked ml (1 + j)) u p d vid).1 ≡ false) (sym t_eq)
+          (tail-340 c host b ml gl sl p k d vid (0 * mode_cost mode + n) hk hd going hl0 same h1))
+      (λ ne0.
+        elim_bool (eqb mode 1)
+          (λ e1.
+            let m1 : mode ≡ 1 = (eqb-eq-true_iff mode 1).0 e1 in
+            let t_eq : mode_tail mode ≡ 324 = ap mode_tail m1 in
+            let all_low : (i : ℕ) → i < 8 → sprite_high (evaluated p) i ≡ false = λ i hi.
+              mh.1 m1 p kin.0 kin.1 hl0 i hi in
+            subst (λ u. cart_irq (woven_dot (λ j. clocked ml (1 + j)) u p d vid).1 ≡ false) (sym t_eq)
+              (tail-324 c host b ml gl sl p k d vid (0 * mode_cost mode + n) hk hd going hl0 all_low h1))
+          (λ ne1.
+            let t_eq : mode_tail mode ≡ 260 =
+              cond_off (eqb mode 0) 340 (cond (eqb mode 1) 324 260) ne0
+              ∙ cond_off (eqb mode 1) 324 260 ne1 in
+            subst (λ u. cart_irq (woven_dot (λ j. clocked ml (1 + j)) u p d vid).1 ≡ false) (sym t_eq)
+              (tail-260 c host b ml gl sl p k d vid (0 * mode_cost mode + n) hk hd going hl0 h1))) in
+  let z_add : 341 * 0 + mode_tail mode ≡ mode_tail mode = omega in
+  ap (λ j. cart_irq (woven_dot (λ i. clocked m (o + i)) j p d vid).1) z_add
+  ∙ ap (λ own. cart_irq (woven_dot own (mode_tail mode) p d vid).1) (sym (line-own m o))
+  ∙ finish
+quiet-from-1 c host b m grows slow p0 mode mh (suc w) o p k d vid n some hk hd going kin hl h1 =
+  let own : ℕ → Cart → Cart = λ j. clocked m (o + j) in
+  let ml = by-line m o in
+  let gl = line-grows m o grows in
+  let sl = line-slow m o slow in
+  let next : Ppu × Video = drawn_next p k vid in
+  let cost = mode_cost mode in
+  let n_after = w * cost + n in
+  let n_before = suc w * cost + n in
+  let high = tiles_high p in
+  let high_eq : high ≡ tiles_high p0 = ap (λ x. not (eqb (bit_and x 16) 0)) kin.1 in
+  let sprites = sprite_high (evaluated p) in
+  let w1 = column_turns (clocked ml) 1 high (1, d) in
+  let step_j : Meter c n_before high w1.1 → Meter c n_after high (after-joined (clocked ml) high sprites 8 0 high w1).1 =
+    λ h_in.
+      elim_bool (eqb mode 0)
+        (λ e0.
+          let m0 : mode ≡ 0 = (eqb-eq-true_iff mode 0).0 e0 in
+          let c0 : cost ≡ 0 = ap mode_cost m0 in
+          let eq_n : n_before ≡ n_after = omega (c0) in
+          let same : (i : ℕ) → i < 8 → sprites i ≡ high = λ i hi. mh.0 m0 p kin.0 kin.1 (omega (hl)) i hi ∙ sym high_eq in
+          one-same c host ml gl sl high sprites n_after w1 same (subst (λ u. Meter c u high w1.1) eq_n h_in))
+        (λ ne0.
+          elim_bool (ltb mode 3)
+            (λ lt3.
+              let c1 : cost ≡ 1 = cond_off (eqb mode 0) 0 (cond (ltb mode 3) 1 4) ne0 ∙ cond_on (ltb mode 3) 1 4 lt3 in
+              let eq_n : n_before ≡ suc n_after = omega (c1) in
+              let mono : (a1 b1 : ℕ) → a1 ≤ b1 → b1 < 8 → sprites a1 ≡ true → sprites b1 ≡ true =
+                elim_bool (eqb mode 1)
+                  (λ e1.
+                    let m1 : mode ≡ 1 = (eqb-eq-true_iff mode 1).0 e1 in
+                    halved_is_monotone p0 false (mh.1 m1) p kin.0 kin.1 (omega (hl)))
+                  (λ ne1.
+                    let m2 : mode ≡ 2 = omega ((eqb-eq-false_iff mode 0).0 ne0, (eqb-eq-false_iff mode 1).0 ne1, (ltb-eq-true_iff mode 3).0 lt3) in
+                    mh.2 m2 p kin.0 kin.1 (omega (hl))) in
+              one-mono c host ml gl sl high sprites n_after w1 (omega (some)) mono (subst (λ u. Meter c u high w1.1) eq_n h_in))
+            (λ ge3.
+              let c4 : cost ≡ 4 = cond_off (eqb mode 0) 0 (cond (ltb mode 3) 1 4) ne0 ∙ cond_off (ltb mode 3) 1 4 ge3 in
+              let eq_n : n_before ≡ n_after + 4 = omega (c4) in
+              one-mixed c host ml gl sl high sprites n_after w1 (omega (some)) (subst (λ u. Meter c u high w1.1) eq_n h_in))) in
+  let one0 = line-counts-joined c host b ml gl sl p k d vid n_before n_after hk hd going (omega (hl)) h1 step_j in
+  let Done : (ℕ → Cart → Cart) → Type 0 = λ s.
+    let r = woven_dot s 341 p d vid in
+    (r.0 ≡ next.0) × (r.2 ≡ next.1) × Mmc3Counts c b r.1 × Meter c n_after high r.1 in
+  let one : Done own = subst Done (line-own m o) one0 in
+  let r = woven_dot own 341 p d vid in
+  let keeps = line_keeps p k vid going in
+  let kin1 : Kin p0 next.0 =
+    (ap (λ (x : Ppu). x.oam) keeps ∙ kin.0, ap (λ (x : Ppu). x.ctrl_out) keeps ∙ kin.1) in
+  let high1 : high ≡ tiles_high next.0 = ap (λ x. not (eqb (bit_and x 16) 0)) (sym (ap (λ (x : Ppu). x.ctrl_out) keeps)) in
+  let place : next.0.scanline ≡ p.scanline + 1 = (next_ready p k vid going.0.7).1 in
+  let m_next : Meter c n_after (tiles_high next.0) r.1 = subst (λ t. Meter c n_after t r.1) high1 one.3 in
+  let h_next = first-column-up c host (by-line m (o + 341)) (line-grows m (o + 341) grows) (line-slow m (o + 341) slow) (tiles_high next.0) n_after r.1 m_next in
+  let rest = 341 * w + mode_tail mode in
+  let all : 341 * suc w + mode_tail mode ≡ 341 + rest = omega in
+  let on = quiet-from-1 c host b m grows slow p0 mode mh w (o + 341) next.0 k r.1 next.1 n some hk one.2
+    (next_going p k vid going) kin1 (omega (place, hl)) h_next in
+  let turned : (j : ℕ) → o + (341 + j) ≡ o + 341 + j = λ _. omega in
+  ap (λ j. cart_irq (woven_dot own j p d vid).1) all
+  ∙ ap (λ (y : Ppu × Cart × Video). cart_irq y.1) (woven_dot_add own 341 rest p d vid)
+  ∙ (λ i. cart_irq (woven_dot (λ j. own (341 + j)) rest (one.0 i) r.1 (one.1 i)).1)
+  ∙ (λ i. cart_irq (woven_dot (λ j. clocked m (turned j i)) rest next.0 r.1 next.1).1)
+  ∙ on
+
+-- Dot 0 entry: step dot 0 (via `first_dot`) then call `quiet-from-1` with offset `o = 1`.
+abbrev pub Dot0Entry : Bool → ℕ → ℕ → Mmc3 → Type 0
+Dot0Entry tiles raw need b =
+  ((tiles ≡ false) × (need ≤ raw))
+  ⊎ ((tiles ≡ true) × ((b.a12_last ≡ true) ⊎ (b.a12_low_cycles < 3)) × (need ≤ raw))
+  ⊎ ((tiles ≡ true) × (need + 1 ≤ raw))
+
+-- Public theorem 1: MMC3-hosted line-start (dot 0 or dot 1), all 4 modes, all mirroring (incl. FourScreen),
+-- handles `!a12_last`.
+pub mmc3_lines_hushed :
+  (nes : Nes) (b : Mmc3) (mode w raw cycles : ℕ) →
+  FitsMmc3 nes → board_mmc3 nes.cart.board ≡ b → mmc3_is_mcacc b ≡ false → Mmc3Needs raw b →
+  Starts nes.ppu → nes.ppu.sprite_overflow_pending ≡ false →
+  ByteList nes.cart.rom.chr → ByteList nes.cart.chr_ram → ByteList nes.cart.vram → ByteList nes.ppu.ciram →
+  Wide nes.ppu → (length nes.ppu.spr.secondary_oam ≡ 32) × (length nes.ppu.pixel.out ≡ 2) →
+  EightSlots nes.ppu → nes.ppu.bg.latch_nt < 256 →
+  ModeHolds mode nes.ppu → nes.ppu.scanline + w < 240 →
+  ((nes.ppu.dot ≡ 0) × Dot0Entry (tiles_high nes.ppu) raw (w * mode_cost mode + 1) b)
+  ⊎ ((nes.ppu.dot ≡ 1) × Dot1Entry nes.region nes.clock.ppu_wait (tiles_high nes.ppu) raw (w * mode_cost mode + 1) b) →
+  Counts nes.ppu.frame nes.ppu.vblanks → Counts nes.counters.frames nes.counters.vblanks →
+  cycles ≤ due nes.region nes.clock.ppu_wait (341 * w + mode_tail mode + (1 - nes.ppu.dot)) →
+  Hushed cycles cycles (cart_irq nes.cart) nes
+unfolding meter-less
+mmc3_lines_hushed nes b mode w raw cycles fits is_b kind needs starts no_ovf chr ram four names wide sizes slots latch mh hl at_dot chip clocks few =
+  let c : Cart = nes.cart in
+  let p : Ppu = nes.ppu in
+  let r = nes.region in
+  let wait = nes.clock.ppu_wait in
+  let host = fits.0 in
+  let m = given r wait in
+  let gm = given_grows r wait in
+  let sm = given_few r wait fits.2 in
+  let here = Mmc3Counts c b in
+  let hc : here c = mmc3_counts c b host is_b kind in
+  let bytes : Bytes p c = bytes_mmc3 p c host chr ram four names in
+  let ready = start_is_ready p starts.5 starts.4 starts.2 sizes.0 sizes.1 in
+  let t_dots = 341 * w + mode_tail mode + (1 - p.dot) in
+  let need = w * mode_cost mode + 1 in
+  let on0 : (j : ℕ) → j ≡ 0 + j = λ _. omega in
+  let dots_ok : (vid : Video) → cart_irq (woven_dot (between r wait) t_dots p c vid).1 ≡ false = λ vid.
+    elim at_dot [
+      inl d0 ↦
+        let dot0 = d0.0 in
+        let a = bit_and (pt_addr p) 16383 in
+        let on_bus : a < 16384 = omega (bit_and-le_right (pt_addr p) 16383) in
+        let high = tiles_high p in
+        let a12_eq : a12 a ≡ high = a12_on_bus (pt_addr p) ∙ a12_tile p p.bg.latch_nt latch in
+        let p1 = crossed p in
+        let ok = mmc3_watches c b m host in
+        let due0 : due r wait 0 ≡ 0 = due-zero r wait fits.2 in
+        let is : c ≡ with-chip c b =
+          λ i. record c { board = (sym (hosted_self c.board host) ∙ ap (with_mmc3 c.board) is_b) i } in
+        let z0 : due r wait 0 - 0 ≡ 0 = omega (due0) in
+        let c0_eq : between r wait 0 c ≡ c = ap (λ u. cart_beside u c) z0 ∙ cart_beside_none c in
+        let d1 = see high c in
+        let sees : cart_ppu_addr (between r wait 0 c) a ≡ d1 =
+          ap (λ x. cart_ppu_addr x a) c0_eq ∙ ok.1 c a on_bus hc ∙ ap (λ x. see x c) a12_eq in
+        let first_p : ppu_dot p (between r wait 0 c) vid ≡ (p1, d1, vid) =
+          sym (iter_dot_one p (between r wait 0 c) vid)
+          ∙ first_dot p (between r wait 0 c) vid starts.4 starts.2 starts.1 dot0 ready.2
+          ∙ (λ i. (p1, sees i, vid)) in
+        let hd1 : here d1 = see_stays here (clocked m) ok high c hc in
+        let base : Meter c raw false c = (b, is, kind, needs, (λ e. absurd (true≢false (sym e)))) in
+        let m1 : Meter c need high d1 =
+          elim d0.1 [
+            inl f_c ↦
+              subst (λ t. Meter c need t (see t c)) (sym f_c.0) (meter-falls c host need false c (meter-less c raw need false c f_c.1 base))
+            | inr (inl no_c) ↦
+              subst (λ t. Meter c need t (see t c)) (sym no_c.0)
+                (meter-rise-no-clock c host need c (meter-less c raw need false c no_c.2 base) no_c.1)
+            | inr (inr dr_c) ↦
+              let sn : suc need ≤ raw = omega (dr_c.1) in
+              subst (λ t. Meter c need t (see t c)) (sym dr_c.0)
+                (meter-rises c host need false c omega (meter-less c raw (suc need) false c sn base))
+          ] in
+        let ready1 : Ready p1 = (chip_settled p 1 (spr_show_secondary (raise p)) (asked_at a p) p, refl, ready.2, ready.3, ready.4, ready.5, ready.6, ready.7) in
+        let going1 : Going p1 c = (ready1, (bytes, wide, starts.3, settled_shows p1 ready1.0), slots, refl, refl) in
+        let h_col = first-column-up c host (by-line m 1) (line-grows m 1 gm) (line-slow m 1 sm) high need d1 m1 in
+        let rest_dots = 341 * w + mode_tail mode in
+        let total_eq : t_dots ≡ suc rest_dots = omega (dot0) in
+        let place1 : (j : ℕ) → suc j ≡ 1 + j = λ _. omega in
+        ap (λ u. cart_irq (woven_dot (between r wait) u p c vid).1) total_eq
+        ∙ ap (λ (y : Ppu × Cart × Video). cart_irq y.1) (woven_dot_suc (between r wait) rest_dots p c vid)
+        ∙ ap (λ (y : Ppu × Cart × Video). cart_irq (woven_dot (λ j. between r wait (suc j)) rest_dots y.0 y.1 y.2).1) first_p
+        ∙ (λ i. cart_irq (woven_dot (λ j. clocked m (place1 j i)) rest_dots p1 d1 vid).1)
+        ∙ quiet-from-1 c host b m gm sm p mode mh w 1 p1 c d1 vid 1 omega hc hd1 going1 (refl, refl) hl h_col
+      | inr d1 ↦
+        let dot1 = d1.0 in
+        let going : Going p c = (ready, (bytes, wide, starts.3, settled_shows p starts.4), slots, dot1, no_ovf) in
+        let h_col = first-column-meter c r wait fits.2 (tiles_high p) raw need b omega host is_b kind needs d1.1 in
+        let total_eq : t_dots ≡ 341 * w + mode_tail mode = omega (dot1) in
+        ap (λ u. cart_irq (woven_dot (between r wait) u p c vid).1) total_eq
+        ∙ (λ i. cart_irq (woven_dot (λ j. clocked m (on0 j i)) (341 * w + mode_tail mode) p c vid).1)
+        ∙ quiet-from-1 c host b m gm sm p mode mh w 0 p c c vid 1 omega hc hc going (refl, refl) hl h_col
+    ] in
+  endpoint-hushed t_dots cycles b nes fits is_b needs.0 starts.4 chip clocks few dots_ok
+
+-- ---- Mid-line theorems (1..=256, pre-render 2..=256, 257..=320, 321..=339) ----
+
+-- Public theorem 2: Mid-line background fetches (1..=256 visible, 2..=256 pre-render).
+pub mmc3_mid_bg_hushed :
+  (nes : Nes) (b : Mmc3) (n raw cycles : ℕ) →
+  FitsMmc3 nes → board_mmc3 nes.cart.board ≡ b → mmc3_is_mcacc b ≡ false → Mmc3Needs raw b → 0 < raw →
+  settled nes.ppu ≡ true → nes.ppu.rendering_active ≡ true →
+  ((nes.ppu.scanline < 240) × (1 ≤ nes.ppu.dot))
+  ⊎ ((nes.ppu.scanline ≡ (region_timing nes.ppu.region).pre_render_line) × (2 ≤ nes.ppu.dot)) →
+  nes.ppu.dot + n ≤ 257 →
+  (eqb nes.ppu.dot 1 && nes.ppu.spr.counting_reset_pending) ≡ false →
+  nes.ppu.addr_latch < 256 → nes.ppu.bg.latch_nt < 256 →
+  ByteList nes.cart.rom.chr → ByteList nes.cart.chr_ram → ByteList nes.cart.vram → ByteList nes.ppu.ciram →
+  ((tiles_high nes.ppu ≡ false) ⊎ (n ≤ low_before_high nes.ppu.dot) ⊎ HighEntry nes.region nes.clock.ppu_wait nes.ppu.dot raw b) →
+  Counts nes.ppu.frame nes.ppu.vblanks → Counts nes.counters.frames nes.counters.vblanks →
+  cycles ≤ due nes.region nes.clock.ppu_wait n →
+  Hushed cycles cycles (cart_irq nes.cart) nes
+mmc3_mid_bg_hushed nes b n raw cycles fits is_b kind needs some hs on line_ok hbound hcr hlatch hnt chr ram four names mode_ok chip clocks few =
+  let c : Cart = nes.cart in
+  let p : Ppu = nes.ppu in
+  let r = nes.region in
+  let wait = nes.clock.ppu_wait in
+  let host = fits.0 in
+  let x = p.dot in
+  let m0 = given r wait in
+  let m = shifted m0 x in
+  let gm = shifted-grows m0 (given_grows r wait) x in
+  let here = Mmc3Counts c b in
+  let own = clocked m in
+  let ok = mmc3_watches c b m host in
+  let hc = mmc3_counts c b host is_b kind in
+  let answers = answers-here here ok.0 p c hc (bytes_mmc3 p c host chr ram four names) in
+  let hx1 : 1 ≤ x = elim line_ok [ inl v ↦ v.1 | inr pr ↦ omega (pr.1) ] in
+  let fetch0 : Fetching p x p = fetching_from p x hs on refl hlatch hnt hcr in
+  let level = line_level (tiles_high p) (sprite_high p) in
+  let is : c ≡ with-chip c b =
+    λ i. record c { board = (sym (hosted_self c.board host) ∙ ap (with_mmc3 c.board) is_b) i } in
+  let m_start : Meter c raw false c = (b, is, kind, needs, (λ e. absurd (true≢false (sym e)))) in
+  let bg_eq : (j : ℕ) → x ≤ j → j < x + n → level j ≡ (leb 4 ((j - 1) % 8) && tiles_high p) = λ j a b1.
+    let lt257 : leb 257 j ≡ false = leb_no 257 j (omega (b1, hbound)) in
+    λ i. leb 4 ((j - 1) % 8) && cond (lt257 i && leb j 320) (sprite_high p ((j - 257) / 8)) (tiles_high p) in
+  let end_low : cart_irq (dot_levels own level x n c) ≡ false =
+    elim mode_ok [
+      inl f_t ↦
+        let all_low : (j : ℕ) → x ≤ j → j < x + n → level j ≡ false = λ j a b1.
+          bg_eq j a b1 ∙ (λ i. leb 4 ((j - 1) % 8) && f_t i) ∙ and_false (leb 4 ((j - 1) % 8)) in
+        meter-quiet c host raw false _ (levels-low c host m gm level n x raw false c all_low m_start)
+      | inr (inl short_r) ↦
+        let all_low : (j : ℕ) → x ≤ j → j < x + n → level j ≡ false = λ j a b1.
+          let rem_lt : (j - 1) % 8 < 4 =
+            elim_bool (ltb ((x - 1) % 8) 4)
+              (λ e. omega (hx1, (ltb-eq-true_iff ((x - 1) % 8) 4).0 e, cond_on (ltb ((x - 1) % 8) 4) (4 - (x - 1) % 8) 0 e, a, b1, short_r))
+              (λ e. absurd (omega (a, b1, short_r, cond_off (ltb ((x - 1) % 8) 4) (4 - (x - 1) % 8) 0 e))) in
+          bg_eq j a b1 ∙ (λ i. leb_no 4 ((j - 1) % 8) rem_lt i && tiles_high p) in
+        meter-quiet c host raw false _ (levels-low c host m gm level n x raw false c all_low m_start)
+      | inr (inr h_ent) ↦
+        elim_bool (tiles_high p)
+          (λ on_t.
+            let eq_h : (j : ℕ) → x ≤ j → j < x + n → level j ≡ leb 4 ((j - 1) % 8) = λ j a b1.
+              bg_eq j a b1 ∙ (λ i. leb 4 ((j - 1) % 8) && on_t i) ∙ and_true (leb 4 ((j - 1) % 8)) in
+            meter-quiet c host 1 false _ (levels-high-entry c r wait fits.2 level n x raw b hx1 some host is_b kind needs h_ent eq_h))
+          (λ off_t.
+            let all_low : (j : ℕ) → x ≤ j → j < x + n → level j ≡ false = λ j a b1.
+              bg_eq j a b1 ∙ (λ i. leb 4 ((j - 1) % 8) && off_t i) ∙ and_false (leb 4 ((j - 1) % 8)) in
+            meter-quiet c host raw false _ (levels-low c host m gm level n x raw false c all_low m_start))
+    ] in
+  let dots_ok : (vid : Video) → cart_irq (woven_dot (between r wait) n p c vid).1 ≡ false = λ vid.
+    let w : Weaves here own level x n p c c vid =
+      elim line_ok [
+        inl v ↦ (seen_fetches here own ok (sprite_high p) n x p c c vid hc hc answers v.0 v.1 hbound fetch0).0
+        | inr pr ↦ (unseen_fetches here own ok (sprite_high p) n x p c c vid hc hc answers pr.0 pr.1 hbound fetch0).0
+      ] in
+    ap (λ s. cart_irq (woven_dot s n p c vid).1) (sym (shifted-own m0 x))
+    ∙ ap (λ (y : Ppu × Cart × Video). cart_irq y.1) w.0 ∙ end_low in
+  endpoint-hushed n cycles b nes fits is_b needs.0 hs chip clocks few dots_ok
+
+-- Public theorem 3: Mid-line sprite fetches (257..=320) optionally continuing through 321..=340.
+-- Covers both a pure-low run (`mid ≡ x`) and a periodic-high run `[x, mid)` followed by low `[mid, x + n)`.
+pub mmc3_mid_spr_hushed :
+  (nes : Nes) (b : Mmc3) (i j n mid raw cycles : ℕ) →
+  FitsMmc3 nes → board_mmc3 nes.cart.board ≡ b → mmc3_is_mcacc b ≡ false → Mmc3Needs raw b → 0 < raw →
+  settled nes.ppu ≡ true → nes.ppu.rendering_active ≡ true → Fetches nes.ppu →
+  nes.ppu.dot ≡ 8 * i + 257 + j → i < 8 → j < 8 → nes.ppu.dot + n ≤ 341 →
+  ((nes.ppu.dot + n ≤ 337) ⊎ (skips_last nes.ppu ≡ false)) →
+  SpriteAt i j nes.ppu →
+  ByteList nes.cart.rom.chr → ByteList nes.cart.chr_ram → ByteList nes.cart.vram → ByteList nes.ppu.ciram →
+  nes.ppu.dot ≤ mid → mid ≤ nes.ppu.dot + n →
+  ((mid ≡ nes.ppu.dot) ⊎ HighEntry nes.region nes.clock.ppu_wait nes.ppu.dot raw b) →
+  ((d : ℕ) → nes.ppu.dot ≤ d → d < mid → line_level (tiles_high nes.ppu) (sprite_high nes.ppu) d ≡ leb 4 ((d - 1) % 8)) →
+  ((d : ℕ) → mid ≤ d → d < nes.ppu.dot + n → line_level (tiles_high nes.ppu) (sprite_high nes.ppu) d ≡ false) →
+  Counts nes.ppu.frame nes.ppu.vblanks → Counts nes.counters.frames nes.counters.vblanks →
+  cycles ≤ due nes.region nes.clock.ppu_wait n →
+  Hushed cycles cycles (cart_irq nes.cart) nes
+mmc3_mid_spr_hushed nes b i j n mid raw cycles fits is_b kind needs some hs on hl place hi hj hbound hskip at chr ram four names hle1 hle2 hent eq_hi eq_lo chip clocks few =
+  let c : Cart = nes.cart in
+  let p : Ppu = nes.ppu in
+  let r = nes.region in
+  let wait = nes.clock.ppu_wait in
+  let host = fits.0 in
+  let x = p.dot in
+  let m0 = given r wait in
+  let m = shifted m0 x in
+  let gm = shifted-grows m0 (given_grows r wait) x in
+  let here = Mmc3Counts c b in
+  let own = clocked m in
+  let ok = mmc3_watches c b m host in
+  let hc = mmc3_counts c b host is_b kind in
+  let answers = answers-here here ok.0 p c hc (bytes_mmc3 p c host chr ram four names) in
+  let level = line_level (tiles_high p) (sprite_high p) in
+  let is : c ≡ with-chip c b =
+    λ k. record c { board = (sym (hosted_self c.board host) ∙ ap (with_mmc3 c.board) is_b) k } in
+  let n1 = mid - x in
+  let n2 = x + n - mid in
+  let split : n1 + n2 ≡ n = omega (hle1, hle2) in
+  let at_mid : x + n1 ≡ mid = omega (hle1) in
+  let m_mid : Meter c 1 false (dot_levels own level x n1 c) =
+    elim hent [
+      inl same ↦
+        let z : n1 ≡ 0 = omega (same) in
+        subst (Meter c 1 false) (sym (ap (λ u. dot_levels own level x u c) z ∙ dot_levels_zero own level x c))
+          (meter-less c raw 1 false c (omega (some)) (b, is, kind, needs, (λ e. absurd (true≢false (sym e)))))
+      | inr h_ent ↦
+        levels-high-entry c r wait fits.2 level n1 x raw b (omega (place)) some host is_b kind needs h_ent
+          (λ d a b1. eq_hi d a (omega (b1, at_mid)))
+    ] in
+  let m_end : Meter c 1 false (dot_levels own level x n c) =
+    let tail_m = levels-low c host m gm level n2 mid 1 false (dot_levels own level x n1 c) (λ d a b1. eq_lo d a (omega (b1, hle2))) m_mid in
+    let whole : dot_levels own level x n c ≡ dot_levels own level mid n2 (dot_levels own level x n1 c) =
+      ap (λ u. dot_levels own level x u c) (sym split)
+      ∙ dot_levels_add own level x n1 n2 c
+      ∙ ap (λ u. dot_levels own level u n2 (dot_levels own level x n1 c)) at_mid in
+    subst (Meter c 1 false) (sym whole) tail_m in
+  let dots_ok : (vid : Video) → cart_irq (woven_dot (between r wait) n p c vid).1 ≡ false = λ vid.
+    let line0 : InLine p x p = (hs, on, refl, refl, refl, refl, refl, refl) in
+    let w = weave-from-sprite here own ok n x i j p p c c vid hc hc answers hl place hi hj hbound hskip line0 refl at in
+    ap (λ s. cart_irq (woven_dot s n p c vid).1) (sym (shifted-own m0 x))
+    ∙ ap (λ (y : Ppu × Cart × Video). cart_irq y.1) w.0
+    ∙ meter-quiet c host 1 false _ m_end in
+  endpoint-hushed n cycles b nes fits is_b needs.0 hs chip clocks few dots_ok
+
+-- Public theorem 4: Mid-line end-of-line fetches (321..=339).
+pub mmc3_mid_end_hushed :
+  (nes : Nes) (b : Mmc3) (n mid raw cycles : ℕ) →
+  FitsMmc3 nes → board_mmc3 nes.cart.board ≡ b → mmc3_is_mcacc b ≡ false → Mmc3Needs raw b → 0 < raw →
+  settled nes.ppu ≡ true → nes.ppu.rendering_active ≡ true → Fetches nes.ppu →
+  321 ≤ nes.ppu.dot → nes.ppu.dot < 340 → nes.ppu.dot + n ≤ 341 →
+  ((nes.ppu.dot + n ≤ 337) ⊎ (skips_last nes.ppu ≡ false)) →
+  nes.ppu.addr_latch < 256 → nes.ppu.bg.latch_nt < 256 →
+  ByteList nes.cart.rom.chr → ByteList nes.cart.chr_ram → ByteList nes.cart.vram → ByteList nes.ppu.ciram →
+  nes.ppu.dot ≤ mid → mid ≤ nes.ppu.dot + n →
+  ((mid ≡ nes.ppu.dot) ⊎ HighEntry nes.region nes.clock.ppu_wait nes.ppu.dot raw b) →
+  ((d : ℕ) → nes.ppu.dot ≤ d → d < mid → line_level (tiles_high nes.ppu) (sprite_high nes.ppu) d ≡ leb 4 ((d - 1) % 8)) →
+  ((d : ℕ) → mid ≤ d → d < nes.ppu.dot + n → line_level (tiles_high nes.ppu) (sprite_high nes.ppu) d ≡ false) →
+  Counts nes.ppu.frame nes.ppu.vblanks → Counts nes.counters.frames nes.counters.vblanks →
+  cycles ≤ due nes.region nes.clock.ppu_wait n →
+  Hushed cycles cycles (cart_irq nes.cart) nes
+mmc3_mid_end_hushed nes b n mid raw cycles fits is_b kind needs some hs on hl hx1 hx2 hbound hskip hlatch hnt chr ram four names hle1 hle2 hent eq_hi eq_lo chip clocks few =
+  let c : Cart = nes.cart in
+  let p : Ppu = nes.ppu in
+  let r = nes.region in
+  let wait = nes.clock.ppu_wait in
+  let host = fits.0 in
+  let x = p.dot in
+  let m0 = given r wait in
+  let m = shifted m0 x in
+  let gm = shifted-grows m0 (given_grows r wait) x in
+  let here = Mmc3Counts c b in
+  let own = clocked m in
+  let ok = mmc3_watches c b m host in
+  let hc = mmc3_counts c b host is_b kind in
+  let answers = answers-here here ok.0 p c hc (bytes_mmc3 p c host chr ram four names) in
+  let level = line_level (tiles_high p) (sprite_high p) in
+  let is : c ≡ with-chip c b =
+    λ k. record c { board = (sym (hosted_self c.board host) ∙ ap (with_mmc3 c.board) is_b) k } in
+  let n1 = mid - x in
+  let n2 = x + n - mid in
+  let split : n1 + n2 ≡ n = omega (hle1, hle2) in
+  let at_mid : x + n1 ≡ mid = omega (hle1) in
+  let m_mid : Meter c 1 false (dot_levels own level x n1 c) =
+    elim hent [
+      inl same ↦
+        let z : n1 ≡ 0 = omega (same) in
+        subst (Meter c 1 false) (sym (ap (λ u. dot_levels own level x u c) z ∙ dot_levels_zero own level x c))
+          (meter-less c raw 1 false c (omega (some)) (b, is, kind, needs, (λ e. absurd (true≢false (sym e)))))
+      | inr h_ent ↦
+        levels-high-entry c r wait fits.2 level n1 x raw b (omega (hx1)) some host is_b kind needs h_ent
+          (λ d a b1. eq_hi d a (omega (b1, at_mid)))
+    ] in
+  let m_end : Meter c 1 false (dot_levels own level x n c) =
+    let tail_m = levels-low c host m gm level n2 mid 1 false (dot_levels own level x n1 c) (λ d a b1. eq_lo d a (omega (b1, hle2))) m_mid in
+    let whole : dot_levels own level x n c ≡ dot_levels own level mid n2 (dot_levels own level x n1 c) =
+      ap (λ u. dot_levels own level x u c) (sym split)
+      ∙ dot_levels_add own level x n1 n2 c
+      ∙ ap (λ u. dot_levels own level u n2 (dot_levels own level x n1 c)) at_mid in
+    subst (Meter c 1 false) (sym whole) tail_m in
+  let quiet1 : (eqb x 1 && p.spr.counting_reset_pending) ≡ false =
+    λ k. eqb_no x 1 (λ e. omega (e, hx1)) k && p.spr.counting_reset_pending in
+  let fetch0 : Fetching p x p = fetching_from p x hs on refl hlatch hnt quiet1 in
+  let dots_ok : (vid : Video) → cart_irq (woven_dot (between r wait) n p c vid).1 ≡ false = λ vid.
+    let w = weave-from-321 here own ok (sprite_high p) n x p p c c vid hc hc answers hl hx1 hx2 hbound hskip fetch0 in
+    ap (λ s. cart_irq (woven_dot s n p c vid).1) (sym (shifted-own m0 x))
+    ∙ ap (λ (y : Ppu × Cart × Video). cart_irq y.1) w.0
+    ∙ meter-quiet c host 1 false _ m_end in
+  endpoint-hushed n cycles b nes fits is_b needs.0 hs chip clocks few dots_ok
+
+-- ---- Convenience helpers for Rattle contracts and proofs ----
+
+pub sprite_high_is :
+  (p : Ppu) (k : ℕ) → k < 8 → entry_byte p k 1 < 256 →
+  cond (not (eqb (bit_and p.ctrl_out 32) 0))
+    (not (eqb (bit_and (entry_byte p k 1) 1) 0))
+    (not (eqb (bit_and p.ctrl_out 8) 0))
+  ≡ sprite_high p k
+sprite_high_is p k _ small =
+  elim_bool (not (eqb (bit_and p.ctrl_out 32) 0))
+    (λ is_tall.
+      cond_on (not (eqb (bit_and p.ctrl_out 32) 0)) _ _ is_tall
+      ∙ elim_bool (eqb (bit_and (entry_byte p k 1) 1) 0)
+          (λ ev.
+            ap not ev ∙ sym (tall_sprite_even p k is_tall ((eqb-eq-true_iff (bit_and (entry_byte p k 1) 1) 0).0 ev)))
+          (λ od.
+            let one : bit_and (entry_byte p k 1) 1 ≡ 1 =
+              omega (bit_and-le_right (entry_byte p k 1) 1, (eqb-eq-false_iff (bit_and (entry_byte p k 1) 1) 0).0 od) in
+            ap not od ∙ sym (tall_sprites p k is_tall small one)))
+    (λ is_short.
+      cond_off (not (eqb (bit_and p.ctrl_out 32) 0)) _ _ is_short ∙ sym (small_sprites p k is_short small))
+
+pub level_sprite_low :
+  (tiles : Bool) (sprites : ℕ → Bool) (d : ℕ) → 257 ≤ d → d ≤ 320 →
+  sprites ((d - 257) / 8) ≡ false → line_level tiles sprites d ≡ false
+level_sprite_low tiles sprites d h1 h2 off =
+  let in_s : (leb 257 d && leb d 320) ≡ true = λ i. leb_yes 257 d h1 i && leb_yes d 320 h2 i in
+  (λ i. leb 4 ((d - 1) % 8) && (cond_on (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles in_s ∙ off) i)
+  ∙ and_false (leb 4 ((d - 1) % 8))
+
+pub level_sprite_high :
+  (tiles : Bool) (sprites : ℕ → Bool) (d : ℕ) → 257 ≤ d → d ≤ 320 →
+  sprites ((d - 257) / 8) ≡ true → line_level tiles sprites d ≡ leb 4 ((d - 1) % 8)
+level_sprite_high tiles sprites d h1 h2 on =
+  let in_s : (leb 257 d && leb d 320) ≡ true = λ i. leb_yes 257 d h1 i && leb_yes d 320 h2 i in
+  (λ i. leb 4 ((d - 1) % 8) && (cond_on (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles in_s ∙ on) i)
+  ∙ and_true (leb 4 ((d - 1) % 8))
+
+pub level_low_half :
+  (tiles : Bool) (sprites : ℕ → Bool) (d : ℕ) → 1 ≤ d → (d - 1) % 8 < 4 → line_level tiles sprites d ≡ false
+level_low_half tiles sprites d _ lo =
+  λ i. leb_no 4 ((d - 1) % 8) lo i && cond (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles
+
+pub level_after_320 :
+  (tiles : Bool) (sprites : ℕ → Bool) (d : ℕ) → 321 ≤ d →
+  line_level tiles sprites d ≡ (leb 4 ((d - 1) % 8) && tiles)
+level_after_320 tiles sprites d h1 =
+  let out : (leb 257 d && leb d 320) ≡ false =
+    (λ i. leb 257 d && leb_no d 320 (omega (h1)) i) ∙ and_false (leb 257 d) in
+  λ i. leb 4 ((d - 1) % 8) && cond_off (leb 257 d && leb d 320) (sprites ((d - 257) / 8)) tiles out i

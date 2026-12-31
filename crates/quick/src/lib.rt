@@ -29,6 +29,7 @@ pub mod tiles5;
 
 use apu::Apu;
 use apu::held::{self, Held};
+use cart::Board;
 use cpu::block;
 use nes::{Input, Nes, Output, Wires};
 
@@ -255,23 +256,39 @@ fn go_on(nes: &mut Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: 
         return;
     }
     let want_status = quick.asks != 0 && quick.map.status_until == 0
-        && (nes.cpu.sync() || is_status_read(&nes.cpu));
-    if !want_status
-        && (quick.left >= block::LONGEST || (!rises::expects(&nes.cart) && !reopened(nes, quick)))
-    {
+        && (nes.cpu.sync() || is_status_read(&nes.cpu))
+        && apu::many::quiet(&nes.apu) > quick.behind;
+    let want_board = quick.left < block::LONGEST && (rises::expects(&nes.cart) || reopened(nes, quick));
+    if !want_status && !want_board {
         return;
     }
     let turn = rises::last_line(nes, quick.owed, clocks::follows(&nes.cart));
-    if turn.cycles == 0 || turn.cycles >= quick.owed {
-        return;
-    }
-    if quick.polled > turn.cycles {
+    if turn.cycles == 0 || turn.cycles >= quick.owed || quick.polled > turn.cycles {
+        if quick.left != 0 || !want_board {
+            return;
+        }
+        catch_picture(nes, quick, input, ext_irq, ppu_id, out);
         return;
     }
     flush_picture(nes, turn.cycles, quick.polled, out);
     quick.polled = 0;
     lag::partway(nes, turn.until, out);
     quick.owed -= turn.cycles;
+    look_from(nes, quick, input, ext_irq, ppu_id);
+}
+
+/// Catches the picture chip up completely when no line boundary fell inside `owed` and nothing is left.
+fn catch_picture(nes: &mut Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: u8, out: &mut Output)
+    requires ahead { specs.AheadIrq ext_irq ppu_id quick.old nes.old input }
+    requires owed { 0 < quick.old.owed }
+    ensures ahead { specs.AheadIrq ext_irq ppu_id quick.new nes.new input }
+    ensures stands { specs.real quick.new nes.new out.new ≡ specs.real quick.old nes.old out.old }
+    ensures count { nes.new.counters.vblanks ≡ nes.old.counters.vblanks }
+    ensures closer { specs.to_go quick.new nes.new input ≤ specs.to_go quick.old nes.old input }
+{
+    flush_picture(nes, quick.owed, quick.polled, out);
+    quick.owed = 0;
+    quick.polled = 0;
     look_from(nes, quick, input, ext_irq, ppu_id);
 }
 
@@ -337,11 +354,15 @@ fn polled_read(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wiring) 
 /// it any more: it has asked for its interrupt meanwhile, or the program has switched that off.
 /// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
 fn reopened(nes: &Nes, quick: &Quick) -> bool {
-    if !clocks::follows(&nes.cart) && !reads::follows(&nes.cart) {
+    let counts = match &nes.cart.board {
+        Board::Mmc3(_) | Board::Txsrom(_) | Board::Mmc3x(_) | Board::Mmc5(_) | Board::Paged(_) => true,
+        _ => false,
+    };
+    if !counts {
         return false;
     }
     quiet::board_cycles(&nes.cart).saturating_sub(quick.owed) > 2 * block::LONGEST
-        && apu::many::quiet(&nes.apu).saturating_sub(quick.behind) >= block::LONGEST
+        && apu::many::quiet(&nes.apu).saturating_sub(quick.behind) >= 2
 }
 
 /// A sprite DMA in one piece when no external IRQ is pulled.
@@ -388,6 +409,10 @@ fn step_wired(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wiring, o
         return;
     }
     if apart::alone_wired(nes, quick, input, wiring, out.want_audio) {
+        return;
+    }
+    if apart::fetching(nes, quick, input, wiring, out.want_audio) {
+        look_from(nes, quick, input, wiring.lines.irq, wiring.lines.ppu);
         return;
     }
     settle(nes, quick, out);
@@ -490,14 +515,14 @@ fn look_ahead_irq(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu
 /// The same with the chips behind, each from where it stands. The cycles that the picture chip owes may not
 /// have a vertical blank in them.
 fn look_from(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: u8)
-    requires no_poll { quick.old.polled ≡ 0 }
+    requires well { specs.PolledWell quick.old nes.now }
     requires owing {
         0 < quick.old.owed
         → specs.Far (quick.old.owed * (specs.timing_spec nes.now.region).cpu_div) nes.now
     }
     ensures same {
         (quick.new.owed ≡ quick.old.owed) × (quick.new.behind ≡ quick.old.behind)
-        × (quick.new.polled ≡ 0) × (quick.new.heard ≡ quick.old.heard)
+        × (quick.new.polled ≡ quick.old.polled) × (quick.new.heard ≡ quick.old.heard)
     }
     ensures ahead { specs.AheadIrq ext_irq ppu_id quick.new nes.now input }
 {
@@ -506,10 +531,9 @@ fn look_from(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: 
         return;
     }
     let mid = !nes.cpu.sync();
-    if mid {
-        if quick.asks == 0 || !is_status_read(&nes.cpu) {
-            return;
-        }
+    let mid_poll = mid && quick.asks != 0 && is_status_read(&nes.cpu);
+    if mid && !mid_poll && !nes::apart::waits(&nes.cart, nes.cpu.pins()) {
+        return;
     }
     if !quiet::dma_idle(&nes.dma) || !pages::covers(&nes.cart) {
         return;
@@ -523,11 +547,8 @@ fn look_from(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: 
     if left == 0 {
         return;
     }
-    if !mid && left < block::LONGEST {
-        return;
-    }
     let st = status_for(nes, quick.owed, left, quick.asks, ppu_id);
-    if mid && st.1 == 0 {
+    if mid_poll && st.1 == 0 {
         return;
     }
     quick.map = pages::find(&nes.cart, nes.apu.irq() || nes.cart.irq());
@@ -592,7 +613,7 @@ fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> bool
     ensures none { result ≡ false → (nes.new ≡ nes.old) × (quick.new ≡ quick.old) }
     ensures some { result ≡ true → specs.Blocked nes.old quick.old input nes.new quick.new }
 {
-    if quick.left < block::LONGEST {
+    if quick.left < 2 {
         return false;
     }
     let nmi = nes.ppu.nmi();
