@@ -201,7 +201,8 @@ check as `replayable: yes`, `replayable: with a disk` or `replayable: no (line N
 
 **Replayed:**
 - Standard controllers on `port0`/`port1` (`gamepad`, or `none` when no button
-  is pressed on that port in any `f` or `e` line), with `port2 none`.
+  is pressed on that port in any `f` or `e` line), with `port2 none`. A port with `none` has a controller that
+  nobody holds, unless `ratnes run --empty-port 1` or `2` takes it out.
 - Frame lines (`f`) with `.`, `r`, `p`, or `rp` flags.
 - Cycle-stamped events (`e`) with `.`, `r`, `p`, or `rp` flags (see semantics
   above). When no event falls within a frame (and no per-cycle host hook such

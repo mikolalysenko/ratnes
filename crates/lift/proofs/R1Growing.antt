@@ -1,14 +1,18 @@
 -- Carry the warm-up invariant from power-on to every access.
--- A warm machine still has the interrupt output disabled, so the
--- CPU cannot have seen an NMI edge on this prefix.
+-- A machine that warms up still has the interrupt output disabled, so
+-- the CPU cannot have seen an NMI edge on this prefix. A store to $2000
+-- in the last two dots of the warm-up can turn it on, but then the
+-- warm-up is over at the end of the same cycle.
 -- https://www.nesdev.org/wiki/PPU_power_up_state
 -- https://www.nesdev.org/wiki/CPU_interrupts
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌<◌
 from Rattle.cpu.types use Cpu, Pins
 from Rattle.lift.crate.proofs.R1Action use checked
 from Rattle.lift.crate.proofs.R1Divider use Running
 from Rattle.lift.crate.proofs.R1Edges use enabled, observe, physical
 from Rattle.lift.crate.proofs.R1ExactPins use selected
+from Rattle.lift.crate.proofs.R1External use traffic
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
 from Rattle.lift.crate.proofs.R1Hook use Pin, after, before, body, clear
 from Rattle.lift.crate.proofs.R1LineCycle use Captured, latch
 from Rattle.lift.crate.proofs.R1LineReg use Warm
@@ -17,16 +21,21 @@ from Rattle.lift.crate.proofs.R1Reg use Still, rules, valid
 from Rattle.lift.crate.proofs.R1Slice use
     access, actor, first, instant, last, lines, moment, retaken, second, third,
     updated
-from Rattle.lift.crate.proofs.R1Warm use Hold, Law, Passage, join, run, same
+from Rattle.lift.crate.proofs.R1Sweep use sweep
+from Rattle.lift.crate.proofs.R1Warm use
+    Hold, Law, Leaving, Passage, join, leave-end, leave-run, leave-start, leave-still, run, same, tame
 from Rattle.lift.specs.R1 use IsNromPowerOn', LegalInput, Point
 from Rattle.nes.specs.Clock use timing_spec
 from Rattle.nes.specs.CpuView use is_ppu_status_read_for_spec
 from Rattle.nes.specs.Dma use dma_step
+from Rattle.nes.specs.MemoryMap use ppu_moment
 from Rattle.nes.specs.NesCycle use CpuHooks
 from Rattle.nes.types use Input, Nes, Output, dma-BusOwner as Owner
 from Rattle.ppu.specs.Ppu use ppu_nmi
+from Rattle.ppu.specs.Registers use reg_locked
 from Rattle.ppu.types use Ppu
 from RattleGenerated.Prelude use Bool, List, false, not, true, ◌&&◌, ◌||◌, ◌≡◌
+from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
 abbrev pub steady : Nes → Bool
@@ -51,9 +60,10 @@ picked a z p old capture warm =
 pub refresh : (n : Nes) (k : Owner) (v : ℕ) (see again : Bool) →
     let z = (updated n k v see again).0 in
     (z.region ≡ n.region) × Still n.ppu z.ppu × Drop n.ppu z.ppu × Hold n.ppu z.ppu
-refresh n k v false false = (refl, refl, λ high. high, same n.ppu)
-refresh n k v false true = (refl, refl, λ high. high, same n.ppu)
-refresh n k v true _ = (refl, refl, λ high. high, same n.ppu)
+        × (z.clock ≡ n.clock)
+refresh n k v false false = (refl, refl, λ high. high, same n.ppu, refl)
+refresh n k v false true = (refl, refl, λ high. high, same n.ppu, refl)
+refresh n k v true _ = (refl, refl, λ high. high, same n.ppu, refl)
 
 pub before-bus : Law → (n : Nes) (f : Pins) (o : Output) →
     Running n → Passage n.ppu (first n f o).0.ppu
@@ -67,10 +77,57 @@ ready law ch b live cold =
     let early = before-bus law (clear b.n) (ch.pins b.n.cpu) b.out live in
     across b.n.cpu b.n.ppu (before ch b).ppu early.0 (λ warm. grind only (cold, warm))
 
+-- The PPU still holds its registers when the access of this cycle comes.
+abbrev pub locked : CpuHooks → Point → Bool
+locked ch b =
+    let x = before ch b in reg_locked x.ppu (ppu_moment x.region x.clock)
+
+-- If it doesn't, the warm-up is over behind the cycle. A store that counts in the last two dots of the
+-- warm-up leaves nothing behind that a later cycle could find in a PPU which still warms up.
+pub ended : Law → (ch : CpuHooks) (b : Point) (i : Input) →
+    Running b.n → Pin ch b.n.cpu → LegalInput i → locked ch b ≡ false →
+    (after ch b i).ppu.warming_up ≡ false
+ended law ch b i live pin ok open_ =
+    let n = clear b.n in
+    let f = ch.pins b.n.cpu in
+    let t = timing_spec n.region in
+    let x = (first n f b.out).0 in
+    let y = (access n f i b.out).0 in
+    let u = (second n f i b.out).0 in
+    let v = (lines n f i b.out).0 in
+    let q = (third n f i b.out).0 in
+    let pre = before-bus law n f b.out live in
+    let bus = traffic x (actor n f) f.addr f.«data» f.write i in
+    let region = bus.2 ∙ live.0 in
+    let access-ok = valid x.ppu y.ppu bus.3 (bus.4 rules.flags) pre.1 in
+    let mid = run law y (moment n f i b.out) (first n f b.out).1 region access-ok in
+    let patch = refresh u (actor n f) (access n f i b.out).1
+        (is_ppu_status_read_for_spec n.region (actor n f) f.write f.addr) (retaken n f i b.out) in
+    let one : Leaving x.ppu x.clock.ppu_wait =
+        leave-start x.ppu x.region x.clock live.0 pre.1.0 open_ in
+    let two : Leaving y.ppu y.clock.ppu_wait =
+        leave-still x.ppu y.ppu x.clock.ppu_wait y.clock.ppu_wait (λ up. (bus.6 law up).0)
+            (ap (λ s. s.1) bus.3) (ap (λ s. s.2) bus.3) (ap (λ c. c.ppu_wait) bus.1) one in
+    let three : Leaving u.ppu u.clock.ppu_wait =
+        leave-run law y (moment n f i b.out) (first n f b.out).1 region access-ok two in
+    let four : Leaving v.ppu v.clock.ppu_wait =
+        leave-still u.ppu v.ppu u.clock.ppu_wait v.clock.ppu_wait (λ up. (patch.3 up).0)
+            (ap (λ s. s.1) patch.1) (ap (λ s. s.2) patch.1) (ap (λ c. c.ppu_wait) patch.4) three in
+    let five : Leaving q.ppu q.clock.ppu_wait =
+        leave-run law v t.cpu_div (second n f i b.out).1 (patch.0 ∙ region)
+            (valid u.ppu v.ppu patch.1 patch.2 mid.1) four in
+    let far : 12 < q.clock.ppu_wait = (sweep rules n f i b.out live.0 live.1).end in
+    let result : (after ch b i).ppu ≡ q.ppu = ap (λ s. s.ppu) (last n f i b.out ok.0) in
+    ap (λ p. p.warming_up) result ∙ leave-end q.ppu q.clock.ppu_wait far five
+
 pub stable : Law → (ch : CpuHooks) (b : Point) (i : Input) →
     Running b.n → Pin ch b.n.cpu → LegalInput i → steady b.n ≡ true →
     Captured b.n.cpu (after ch b i).cpu (body ch b i).3.nmi → steady (after ch b i) ≡ true
-stable law ch b i live pin ok cold clock =
+stable law ch b i live pin ok cold clock = elim (cases-bit (locked ch b)) [
+    inr open_ ↦
+    let hot = ended law ch b i live pin ok open_ in
+    grind only hot
+  | inl shut ↦
     let n = clear b.n in
     let f = ch.pins b.n.cpu in
     let t = timing_spec n.region in
@@ -89,10 +146,13 @@ stable law ch b i live pin ok cold clock =
         (is_ppu_status_read_for_spec n.region (actor n f) f.write f.addr) (retaken n f i b.out) in
     let end = run law v t.cpu_div (second n f i b.out).1 (patch.0 ∙ region)
         (valid u.ppu v.ppu patch.1 patch.2 mid.1) in
-    let path = join x.ppu y.ppu v.ppu (bus.6 law)
+    let quiet : Hold x.ppu y.ppu =
+        tame x.ppu y.ppu (ppu_moment x.region x.clock) shut (bus.6 law) in
+    let path = join x.ppu y.ppu v.ppu quiet
         (join y.ppu u.ppu v.ppu mid.0 patch.3) in
     let start = across n.cpu x.ppu v.ppu path (ready law ch b live cold) in
     let done = across z.cpu v.ppu q.ppu end.0 (picked n.cpu z.cpu v.ppu start clock) in
     let result : z.ppu ≡ q.ppu = ap (λ s. s.ppu) (last n f i b.out ok.0) in
     let final = subst (Warm z.cpu) (sym result) done in
     grind only final
+    ]

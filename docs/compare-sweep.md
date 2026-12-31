@@ -1004,7 +1004,7 @@ first cycle can be one that reads or one that writes for the DMA, and the palett
 their random numbers from timing go another way from another start, so each game that was left played again from each of those
 states of ratnes, one after another. 42 show Mesen's pictures from one of them (*Street Gangs* only with the buttons one frame later).
 
-**The 39 that are left.** None of them has pointed to a fault in ratnes so far. For 31 the cause is known:
+**The 39 that are left.** None of them has pointed to a fault in ratnes so far. For 33 the cause is known:
 
 | Games | Why the pictures differ |
 |---|---|
@@ -1021,6 +1021,8 @@ states of ratnes, one after another. 42 show Mesen's pictures from one of them (
 | *Kick Master* (4) | Starts a sample in the cycle in which the output unit is due. A 2A03 from after the middle of 1990 then fetches twice, an older one doesn't ([nondeterminism.md](nondeterminism.md)). With `power-on.unexpected-dmc-reload 0` ratnes shows Mesen's pictures |
 | *Snake's Revenge* (1) | The late rate again, and another place of the two clocks at power-on: with both as in Mesen it shows Mesen's pictures |
 | *Bugs Bunny Birthday Bash*, a beta (4) | Its program runs away in both emulators, into addresses where nothing is mapped. There it comes to `RLA $2F2F`, which reads and writes `$2007` in the middle of the picture |
+| *Journey to the West* (34) | It switches the picture off in dot 94 of the line before the picture. Mesen then counts OAMADDR up, as it does in a line of the picture, and every sprite DMA from there on lands one byte off. The game misses the hit of its sprite 0 and waits a frame longer. On the simulated 2C02 OAMADDR stays, in all four places of the clocks (`tools/hwtests`, `OAM WRITES/OFF BEFORE …`), since the chip doesn't look for sprites on that line. With the address put back, Mesen's memory is that of ratnes |
+| *Shang Gu Shen Jian* (177) | Our own setup, and no difference of the machines: on a Dendy a frame of ratnes ends where the vertical blank starts, in line 291, and Mesen asks for the buttons in line 241. The game reads the pad all the time, so it sees Start 50 lines sooner. One picture of 18 differs, while it loads |
 | *RacerMate Challenge II* (168) | ratnes has the board's timer and its second kind of memory as documented |
 | *Venice Beach Volleyball* (3) | The old header names another board, and Mesen plays it on that one |
 | *Mahjang Companion* (136) | A bad dump: garbage in both |
@@ -1032,10 +1034,8 @@ emulator is right.
 In *Parodius* it is the same cycle as in *Kick Master*: with `power-on.unexpected-dmc-reload 0` ratnes shows Mesen's pictures. The wiki says that
 nobody knows whether [the 2A07 fetches twice](https://www.nesdev.org/wiki/DMA).
 
-Two are left. *Shang Gu Shen Jian* reads the pad right at the start of the vertical blank, and sees Start one frame sooner in Mesen: one picture differs,
-while the game loads, and the other 17 are the same. In *Journey to the West* a few enemies stand elsewhere from frame 500 on, and the cause is **open**.
-Games of this kind count in a loop while they wait for the next interrupt and take the count as a random number, so one cycle more or less
-anywhere before is enough.
+Most of these pictures show the same place with enemies, stars or dice elsewhere. Such a game counts in a loop while it waits for the next interrupt and
+takes the count as a random number, so one cycle more or less anywhere before is enough.
 
 **The ones without colours.** Two emulators that agree on an empty screen say nothing, so each of these was looked at by itself:
 

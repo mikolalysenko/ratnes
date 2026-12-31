@@ -1,7 +1,7 @@
 //! Lets the rest of the console catch up with the processor.
 #![dialect(Rust)]
 
-use cart::{Board, Cart};
+use cart::{Board, Cart, Region};
 use cpu::block::{Map, Ran};
 use nes::clock;
 use nes::ports::Ports;
@@ -18,6 +18,7 @@ use crate::jump;
 use crate::line;
 use crate::look::{self, Look};
 use crate::reads;
+use crate::strip;
 
 /// Runs the picture chip through `cycles` cycles in which nobody accesses it.
 pub fn picture(nes: &mut Nes, cycles: u32, out: &mut Output)
@@ -313,7 +314,8 @@ fn one_by_one(nes: &mut Nes, left: u32, out: &mut Output) -> u32
         specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
     }
 {
-    let timing = clock::timing(nes.region);
+    let region = nes.region;
+    let timing = clock::timing(region);
     let step = timing.ppu_div;
     let length = timing.cpu_div;
     let mut wait = nes.clock.ppu_wait;
@@ -337,14 +339,33 @@ fn one_by_one(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     let mut over: u32 = 0;
     let mut n: u64 = 0;
     while n < count {
-        if wait > length {
-            cart::many::beside(&mut nes.cart, 1);
-            wait -= length;
-            over += 1;
+        let k = piece(&nes.ppu, &nes.cart, count - n);
+        if k != 0 {
+            let turns = cycles_before(region, wait, k as u64 - 1);
+            let mmc3 = low_line(&nes.cart);
+            let look = if mmc3 && k >= strip::LOOKS { known(&nes.cart) } else { None };
+            // An MMC5 only counts the cycles since the last read, which is in the last even dot.
+            let beside = if mmc3 {
+                turns
+            } else {
+                let last = ((nes.ppu.dot + k - 1) & 1) as u64;
+                cycles_tail(region, wait, k as u64 - 1, last)
+            };
+            strip::run(&mut nes.ppu, &mut nes.cart, &look, &mut out.video, k);
+            cart::many::beside(&mut nes.cart, beside as u32);
+            wait = wait + k as u64 * step - turns * length;
+            over += turns as u32;
+            n += k as u64;
+        } else {
+            if wait > length {
+                cart::many::beside(&mut nes.cart, 1);
+                wait -= length;
+                over += 1;
+            }
+            nes.ppu.tick(&mut nes.cart, &mut out.video);
+            wait += step;
+            n += 1;
         }
-        nes.ppu.tick(&mut nes.cart, &mut out.video);
-        wait += step;
-        n += 1;
     }
     if wait > length {
         cart::many::beside(&mut nes.cart, 1);
@@ -355,6 +376,90 @@ fn one_by_one(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
     nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
     over
+}
+
+/// How many processor cycles end before the dot `dots` after the next one, when the next dot is
+/// `wait` master clocks away.
+/// https://www.nesdev.org/wiki/Cycle_reference_chart
+#[inline(always)]
+fn cycles_before(region: Region, wait: u64, dots: u64) -> u64
+    requires wait { (0 < wait) × (wait ≤ 21) }
+    requires dots { dots ≤ 256 }
+    ensures sem { result ≡ (wait + dots * specs.ppu_div region - 1) / (specs.timing_spec region).cpu_div }
+    ensures fits { result * (specs.timing_spec region).cpu_div < wait + (dots + 1) * specs.ppu_div region }
+    ensures small { result ≤ 128 }
+{
+    match region {
+        Region::Ntsc => (wait + dots * 4 - 1) / 12,
+        Region::Pal => (wait + dots * 5 - 1) / 16,
+        Region::Dendy => (wait + dots * 5 - 1) / 15,
+    }
+}
+
+/// How many processor cycles end between dot `dots - last` and dot `dots` after the next one.
+/// https://www.nesdev.org/wiki/Cycle_reference_chart
+#[inline(always)]
+fn cycles_tail(region: Region, wait: u64, dots: u64, last: u64) -> u64
+    requires wait { (0 < wait) × (wait ≤ 21) }
+    requires dots { (1 ≤ dots) × (dots ≤ 256) }
+    requires last { last ≤ 1 }
+    ensures sem {
+        result ≡ (wait + dots * specs.ppu_div region - 1) / (specs.timing_spec region).cpu_div
+            - (wait + (dots - last) * specs.ppu_div region - 1) / (specs.timing_spec region).cpu_div
+    }
+    ensures small { result ≤ 1 }
+{
+    match region {
+        Region::Ntsc => (wait + dots * 4 - 1) / 12 - (wait + (dots - last) * 4 - 1) / 12,
+        Region::Pal => (wait + dots * 5 - 1) / 16 - (wait + (dots - last) * 5 - 1) / 16,
+        Region::Dendy => (wait + dots * 5 - 1) / 15 - (wait + (dots - last) * 5 - 1) / 15,
+    }
+}
+
+/// How many of the next `left` dots `strip` can take on a board that counts: on an MMC3-hosted
+/// board while A12 stays low, or on an MMC5 that is in its frame.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+fn piece(ppu: &Ppu, cart: &Cart, left: u64) -> u16
+    ensures within { result ≤ left }
+    ensures ok {
+        0 < result →
+        (16 ≤ result)
+        × specs.StripReady ppu.now
+        × (ppu.now.dot + result ≤ 257)
+        × (((specs.tiles_high ppu.now ≡ false)
+            × specs.Counted cart.now
+            × (specs.mmc3_a12_low cart.now ≡ true)
+            × specs.Paged cart.now)
+           ⊎ specs.InFrame cart.now)
+    }
+{
+    if left < strip::LEAST || !strip::ready(ppu) {
+        return 0;
+    }
+    let low = ppu.ctrl_out & 0x10 == 0
+        && clocks::follows(cart)
+        && look::covers(cart)
+        && low_line(cart);
+    if !low && !reads::follows(cart) {
+        return 0;
+    }
+    let room = 257 - ppu.dot as u64;
+    let k = if room < left { room } else { left };
+    if k < strip::LEAST { 0 } else { k as u16 }
+}
+
+/// Whether `cart` is an MMC3-hosted board (including MC-ACC) whose last seen A12 level is low.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn low_line(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.mmc3_a12_low cart.now }
+{
+    match &cart.board {
+        Board::Mmc3(b) => !b.a12_last,
+        Board::Txsrom(b) => !b.mmc3.a12_last,
+        Board::Mmc3x(b) => !b.mmc3.a12_last,
+        _ => false,
+    }
 }
 
 /// Where the board's memories lie, if `line::counted` can follow it. One that hears every read is
@@ -619,7 +724,13 @@ fn dots_in(clocks: u64, wait: u64, step: u64) -> u64
     if clocks < wait {
         return 0;
     }
-    (clocks - wait) / step + 1
+    let diff = clocks - wait;
+    let q = match step {
+        4 => diff / 4,
+        5 => diff / 5,
+        _ => diff / step,
+    };
+    q + 1
 }
 
 /// The picture chip's dots of one such cycle, and what the cartridge does on that side.
@@ -666,14 +777,17 @@ fn status_at(blank: bool, flag_at: u64, read_at: u64) -> u64
 }
 
 /// Refreshes the sprite 0 hit and sprite overflow bits in `io_latch` and resets their decay timers.
-fn refresh_sprites(ppu: &mut Ppu)
-    ensures sem { ppu.new ≡ specs.refresh_sprites_ppu ppu.old }
+/// `follows` is what the latch still follows in the next dot (`nes::flags_follow`).
+fn refresh_sprites(ppu: &mut Ppu, follows: u8)
+    requires small { follows ≤ 4 }
+    ensures sem { ppu.new ≡ specs.refresh_sprites_ppu follows ppu.old }
 {
     let hit: u8 = if ppu.sprite0_hit { 0x40 } else { 0 };
     let over: u8 = if ppu.sprite_overflow { 0x20 } else { 0 };
     ppu.io_latch = (ppu.io_latch & 0x9F) | (hit | over);
     ppu.latch_age[5] = 0;
     ppu.latch_age[6] = 0;
+    ppu.latch_follows = follows;
 }
 
 /// The picture chip's part of a cycle in which the processor reads `$2002` (PPUSTATUS): the dots up to
@@ -690,7 +804,8 @@ pub fn asked(nes: &mut Nes, out: &mut Output)
     let moment = clock::moment(timing, nes.clock.ppu_wait);
     nes.ppu.read(2, moment, &mut nes.cart);
     partway(nes, timing.lines_at, out);
-    refresh_sprites(&mut nes.ppu);
+    let follows = nes::flags_follow(timing, nes.clock.ppu_wait);
+    refresh_sprites(&mut nes.ppu, follows);
     partway(nes, timing.cpu_div, out);
     let wait = nes.clock.ppu_wait.saturating_sub(timing.cpu_div);
     nes.clock.ppu_wait = wait;

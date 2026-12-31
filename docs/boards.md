@@ -8,7 +8,7 @@ All cartridge boards live under `crates/cart/src/board/`, have functional specif
 | Mapper | Submappers | Board / Chip | PRG Banking | CHR Banking | Mirroring | Bus Conflicts | IRQ | Power-On State | Notes / NESdev Reference |
 |---|---|---|---|---|---|---|---|---|---|
 | 0 | — | NROM | 16 or 32 KiB fixed | 8 KiB fixed | Header | No | No | Fixed | [NROM](https://www.nesdev.org/wiki/NROM) |
-| 1 | — | MMC1 (SxROM) | 16/32 KiB switchable | 4/8 KiB switchable | Dynamic (4-way) | No | No | `control = 0x0C` (fix last PRG bank), `UNPINNED` bank regs | Consecutive-write filter via `cpu_clock`; [MMC1](https://www.nesdev.org/wiki/MMC1) |
+| 1 | — | MMC1 (SxROM) | 16/32 KiB switchable | 4/8 KiB switchable | Dynamic (4-way) | No | No | `control = 0x0C` (fix last PRG bank), `UNPINNED` bank regs | Consecutive-write filter via `cpu_clock`. On SOROM, SUROM, SXROM and SZROM the CHR register that the PPU's A12 selects also banks PRG ROM and RAM, so different upper bits in the two switch them as the PPU renders; [MMC1](https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM) |
 | 155 | — | MMC1A | As mapper 1; `$E000` bit 4 lets bit 3 choose the fixed bank's 128 KiB half | As mapper 1 | As mapper 1 | No | No | As mapper 1 | PRG RAM can't be disabled. Pinned by the [banks read on an MMC1A](https://forums.nesdev.org/viewtopic.php?t=23619); [MMC1](https://www.nesdev.org/wiki/MMC1#ASIC_Revisions) |
 | 161 | — | Mapper 1 by [another number](https://www.nesdev.org/wiki/INES_Mapper_161) | As 1 | As 1 | As 1 | No | No | As 1 | |
 | 105 | — | NES-EVENT (MMC1) | First 128 KiB ROM: 32 KiB by CHR lines 2 and 1; second: as MMC1. The first 32 KiB until line 4 rises | 8 KiB RAM, fixed | As mapper 1 | No | Yes: a level, CPU cycle counter bit 29 with bits 28 to 25 as the DIP switches choose | Locked, counter 0 | Switches fixed as in the tournament, 6.25 minutes. The counter's switches from [a hardware study](http://kevtris.org/mappers/nes_custom/NES_EVENT.html); [NES-EVENT](https://www.nesdev.org/wiki/NES-EVENT) |
@@ -165,7 +165,7 @@ The registers power on at 0 (`UNPINNED`: undefined on hardware).
 |---|---|---|---|---|---|
 | Namco 129, 163 | [19](https://www.nesdev.org/wiki/INES_Mapper_019) | 8+8+8 KiB + fixed last | Eight 1 KiB, each CHR or the console's RAM | Four 1 KiB, the same choice | CPU cycles, 15 bits, up to `$7FFF` |
 | Konami VRC6 | [24, 26](https://www.nesdev.org/wiki/VRC6); 26 swaps A0 and A1 | 16+8 KiB + fixed last | Eight 1 KiB, four 2 KiB, or 4+2 | Register, with or without the banks' lowest bits; CHR ROM or the console's RAM | [VRC](https://www.nesdev.org/wiki/VRC_IRQ): scanlines or CPU cycles |
-| Konami VRC7 | [85](https://www.nesdev.org/wiki/VRC7); submapper 1: A3, 2: A4, none: either | 8+8+8 KiB + fixed last | Eight 1 KiB | Register | VRC |
+| Konami VRC7 | [85](https://www.nesdev.org/wiki/VRC7); submapper 1: A3, 2: A4, none: either, but `$E008` doesn't stop the sound chip as `$E000` does | 8+8+8 KiB + fixed last | Eight 1 KiB | Register | VRC |
 | Sunsoft 4 | [68](https://www.nesdev.org/wiki/INES_Mapper_068) | 16 KiB + fixed last | Four 2 KiB | Register; the console's RAM or two pages of the last 128 KiB of CHR ROM | — |
 | UNROM 512 | [30](https://www.nesdev.org/wiki/UNROM_512) | 16 KiB + fixed last; flash | 8 of 32 KiB of RAM | Header: two pages, one by register, or four in the last 8 KiB of CHR RAM; submapper 3: register | — |
 | GTROM | [111](https://www.nesdev.org/wiki/GTROM) | 32 KiB; flash | 8 of 16 KiB of RAM | Four and `$3000-$3EFF`, one of two sets, in 16 KiB of RAM | — |

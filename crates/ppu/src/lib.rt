@@ -88,6 +88,17 @@ pub const V_COPY_WAIT_MAX: u8 = 3;
 /// https://www.nesdev.org/wiki/PPU_registers#PPUADDR
 pub const V_COPIED: u8 = 5;
 
+/// `latch_follows` after a read of `$2004` while the PPU renders: what OAM shows.
+/// https://www.nesdev.org/wiki/PPU_registers#Ports
+pub const FOLLOWS_OAM: u8 = 1;
+/// The same after a read of `$2002`: sprite 0 hit and sprite overflow.
+pub const FOLLOWS_FLAGS: u8 = 2;
+/// The same, when a hit in that dot comes too late. A hit is set in the middle of a dot, and every
+/// flag is cleared at a dot's start.
+pub const FOLLOWS_CLEARS: u8 = 3;
+/// The same after the second of two reads of `$2007`, when the first one's byte arrives.
+pub const FOLLOWS_BUFFER: u8 = 4;
+
 /// The picture leaving the PPU. Each visible dot is a palette index in bits
 /// 0-5 and the three emphasis bits in bits 6-8. Turning that into colour is
 /// the host's job, so this is output and never part of the machine's state.
@@ -197,6 +208,11 @@ pub struct Ppu {
     /// after the copy have `V_COPIED` and one less.
     /// https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
     pub v_copy_delay: u8,
+    /// What a second write to `$2006` in a row finds of the copy that has just ended
+    /// (`registers::copy_again`). Bits 8 to 14: those of `v` that the copy didn't hold at 0. Bits 0 to 7:
+    /// the low half of `t` as it was before.
+    /// https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
+    pub copy_lets: u16,
     pub oam_addr: u8,
     pub v: u16,
     pub t: u16,
@@ -213,9 +229,10 @@ pub struct Ppu {
     /// `7..=12` = pending write increment (completes at `7`).
     /// https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts
     pub ppudata_read_pending: u8,
-    /// 1 from a read of `$2004` while the PPU renders to the end of the next dot, if that dot begins
-    /// before `io_latch` closes: the latch then holds what OAM shows in that dot, although the CPU
-    /// has taken the byte of the one before. 0 otherwise.
+    /// Not 0 from a read of a register to the end of the next dot, if that dot begins before
+    /// `io_latch` closes: the latch then holds what the PPU drives in that dot, although the CPU has
+    /// taken the byte of the one before. The number says what that is: `FOLLOWS_OAM` and the three
+    /// after it. The dot always comes before the CPU's cycle ends.
     /// https://www.nesdev.org/wiki/PPU_registers#Ports
     pub latch_follows: u8,
     pub io_latch: u8,
@@ -248,8 +265,9 @@ pub struct Ppu {
     ghost fine_x_ok: { fine_x < 8 },
     ghost mask_delay_ok: { mask_delay ≤ 2 },
     ghost v_copy_delay_ok: { v_copy_delay ≤ 5 },
+    ghost copy_lets_ok: { copy_lets < 32768 },
     ghost ppudata_read_pending_ok: { ppudata_read_pending ≤ 12 },
-    ghost latch_follows_ok: { latch_follows ≤ 1 },
+    ghost latch_follows_ok: { latch_follows ≤ 4 },
     ghost out_wait_ok: { out_wait ≤ 2 },
 }
 
@@ -306,6 +324,7 @@ impl Ppu {
             mask_out: 0,
             out_wait: 0,
             v_copy_delay: 0,
+            copy_lets: 0,
             oam_addr: 0,
             v: 0,
             t: 0,
@@ -435,6 +454,7 @@ impl Ppu {
         self.mask_out = 0;
         self.out_wait = 0;
         self.v_copy_delay = 0;
+        self.copy_lets = 0;
         self.fine_x = 0;
         self.w = false;
         self.t &= !0x7FFF;
@@ -443,6 +463,12 @@ impl Ppu {
         self.bus_data = 0;
         self.ppudata_read_pending = 0;
         self.latch_follows = 0;
+        self.bg.next_access = 0;
+        self.bg.was_on = false;
+        self.spr.addr_held = 0;
+        self.spr.counting_reset_pending = false;
+        self.spr.eval_copy_step = 0;
+        self.spr.oam2_overflow = false;
         self.pixel = pixel::PixelState::new();
         self.odd_frame = false;
         self.warming_up = self.warmup_enabled;
@@ -568,6 +594,7 @@ impl Ppu {
         if self.v_copy_delay == 1 {
             self.v = self.t;
             self.v_copy_delay = V_COPIED;
+            self.copy_lets = 0x7F00 | (self.t & 0x00FF);
             if !timing::is_rendering(self) {
                 cart.ppu_addr(self.v & 0x3FFF);
             }
@@ -585,8 +612,7 @@ impl Ppu {
         }
         self.spr.addr_held = (held >> 1) & 0xFC;
         if self.latch_follows > 0 {
-            self.latch_follows = 0;
-            registers::refresh_latch(self, self.spr.oam_read_latch, 0xFF);
+            registers::follow(self);
         }
         self.bg.was_on = self.rendering_active;
         self.pixel.fine_x = self.fine_x;
@@ -928,7 +954,7 @@ impl Ppu {
         } else {
             self.bus_data
         };
-        registers::refresh_latch(self, byte, 0xFF);
+        registers::refresh_latch(self, self.read_buffer, 0xFF);
         byte
     }
 
@@ -1095,9 +1121,9 @@ impl Ppu {
             self.sprite_overflow_pending = false;
             self.suppress_vbl = false;
             self.suppress_nmi = false;
-            // UNPINNED: no hardware test ROM in `/roms` pins the exact dot where
-            // the power-on/reset write lockout ends (only synthetic tests in
-            // `tests/test_warmup.py` pin this edge).
+            // No test ROM that was run on a console pins the dot in which the
+            // write lockout ends. Two simulated chips do (`tools/hwtests/cold.py`),
+            // and a write that is still under way then counts (`registers::locked`).
             // Per https://www.nesdev.org/wiki/PPU_power_up_state,
             // https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS, and Visual 2C02
             // (`after_reset_reg` / `_res2` cleared by `vbl_clear_flags` = `++vpos_eq_261_3`),

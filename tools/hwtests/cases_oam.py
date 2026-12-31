@@ -4,7 +4,18 @@ https://www.nesdev.org/wiki/PPU_OAM https://www.nesdev.org/wiki/PPU_sprite_evalu
 """
 import random
 
-from cases_ppu import OAM, PRE, Dots, crowded, loose, random_programs
+from cases_ppu import DMA_ODD, OAM, PRE, Dots, crowded, loose, random_programs
+
+
+def copy(s):
+    """A sprite DMA from $0200."""
+    s.do("lda #2\nsta $4014\n")
+    s.t += 513 + (s.t + DMA_ODD) % 2
+    return s
+
+
+# The first byte of each row of OAM. What was read is written back, which moves OAMADDR on.
+ROWS = ("ldy #0\nr0: lda $2004\nsta $0300,y\nldx #8\nr1: lda $2004\nsta $2004\ndex\nbne r1\niny\ncpy #32\nbne r0\n")
 
 
 def oam_reads():
@@ -31,6 +42,16 @@ def oam_writes():
                 s.to(267, 20 + n).on()
             s.look(0x2004, 0).to(268, 300).put(0, 0x2001).look(0x2004, 1)
             yield loose(s, OAM % (0x0302, 0x0303)).case("OAM WRITES", "%s DOT %d" % (what, dot), 4)
+
+
+def off_before_the_picture():
+    """Rendering is switched off on the line before the picture, on which the chip doesn't look for sprites. OAMADDR stays, so
+    the next sprite DMA begins with sprite 0. Journey to the West does this. In the line's sprite fetches it is 0 in any case.
+    https://www.nesdev.org/wiki/PPU_sprite_evaluation"""
+    for dot in (1, 30, 63, 66, 69, 94, 95, 129, 201, 253, 254, 255, 256, 300, 319, 321):
+        s = Dots((PRE, dot)).sprites(bytes(range(256))).on().put_on(0, 0x2001, PRE, dot).look(0x2004, 0)
+        s.to(PRE + 1, 40).look(0x2004, 1).put(0x5B, 0x2004).look(0x2004, 2)
+        yield loose(s, OAM % (0x0303, 0x0304)).case("OAM WRITES", "OFF BEFORE %d" % dot, 5)
 
 
 def oam_edges():
@@ -149,6 +170,22 @@ def oam_steps():
         yield seen(s, 285).case("OAM STEPS", name, 5)
 
 
+def oam_cuts():
+    """The picture is switched off in the sprite fetches of its last line, OAM is written anew, and the picture comes back in the
+    vertical blank. The address in secondary OAM stays where the fetches were stopped, and dot 0 of the next frame's first line
+    goes there from OAMADDR with a row open: row 0 lands on that row. A game that shows its status line this way loses two
+    sprites (Mick & Mack as the Global Gladiators). https://www.nesdev.org/wiki/Errata#Video
+    Leaves the first byte of each row of OAM."""
+    for dot in range(254, 326, 3):
+        # Every byte says which row it is in: Y is 192 to 223, so no sprite is on the last line. $0200 is filled in 5,121 cycles.
+        s = Dots((239, dot)).do("ldx #0\n")
+        s.text += "f0: txa\nlsr a\nlsr a\nlsr a\nora #$C0\nsta $0200,x\ninx\nbne f0\n"
+        s.t += 20 * 256 - 1
+        copy(copy(s).on().put_on(0, 0x2001, 239 + 262, dot))
+        s.to(250 + 262, 20).on().to(PRE + 262, 328).put(0, 0x2001)
+        yield loose(s, ROWS).case("OAM CUTS", "DOT %d" % dot, 32)
+
+
 def dma_from_registers():
     """A sprite DMA from the PPU's own registers. Each write to $2004 is followed at once by a read of the next register, and what
     that puts on the PPU's bus is the byte that OAM gets. This goes over the ends of the picture, through its first
@@ -169,5 +206,5 @@ def sprites_at_random():
 
 
 def cases():
-    for make in (oam_reads, oam_writes, oam_edges, oam_ends, oam_steps, dma_from_registers, sprites_at_random):
+    for make in (oam_reads, oam_writes, off_before_the_picture, oam_edges, oam_ends, oam_steps, oam_cuts, dma_from_registers, sprites_at_random):
         yield from make()

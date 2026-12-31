@@ -89,7 +89,7 @@ class Rom:
         """[(tests, bytes)]: each bank has a table first, then names and expected bytes, then the tests. None of them
         crosses from one page into another unless it is longer than a page, and then it begins with one. If the next test
         would leave the rest of a page empty, the first of the later ones that fits there goes before it."""
-        rest, made = [(c, len(self.code(c, TESTS))) for c in self.cases], []
+        rest, made = [(c, len(needed(c, self.code(c, TESTS)))) for c in self.cases], []
         while rest:
             take, size, used = [], 2, 0
             while rest:
@@ -119,7 +119,7 @@ class Rom:
             table += bytes([self.groups.index(case.group)])
             table += (text_at + len(texts) + len(want)).to_bytes(2, "little") + b"\0"
             texts += want + case.name.encode("ascii") + b"\0"
-            codes = codes.ljust(at, b"\xEA") + code
+            codes = codes.ljust(at, b"\xEA") + needed(case, code)
         out = table + texts
         assert len(out) == size
         return [c for c, _ in take], bytes(out.ljust((size + 255) // 256 * 256, b"\xEA") + codes).ljust(BANK, b"\xEA")
@@ -171,6 +171,12 @@ def place(used, long):
     if used % 256 + long > 256:
         used = (used + 255) // 256 * 256
     return used, long
+
+
+def needed(case, code):
+    """A test that ends with a table has jumped away before it, so the jump behind the table can go: with it, a table of a
+    page would take up two."""
+    return code[:-3] if "jmp done\n.align" in case.code else code
 
 
 def checksum(code, at):
