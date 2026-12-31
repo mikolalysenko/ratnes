@@ -1627,6 +1627,60 @@ def build_mmc5_rom():
     return ines2(bytes(prg), distinct_chr(128 * 1024, seed=5002), mapper=5, flags6=1, prg_ram_shift=8)
 
 
+def build_mmc1multi_rom():
+    """Synthetic Mmc1Multi (mapper 1, submapper 5: SEROM/SHROM fixed 32 KiB PRG) ROM
+    exercising apart reads across $8000-$FFFF PRG ROM and $6000-$7FFF PRG RAM, alongside
+    MMC1 5-bit serial writes (CHR 4K banks, mirroring, PRG register) and APU sound."""
+    a = Asm(origin=0x8000)
+    # Initialize MMC1 control = $1E (4 KiB CHR, vertical mirroring) so NT0 & NT1 fill distinctly
+    a.emit(0xA9, 0x80, 0x8D, 0x00, 0x80)
+    a.emit(0xA9, 0x1E)
+    for _ in range(5):
+        a.emit(0x8D, 0x00, 0x80, 0x4A)
+    emit_ppu_init(a, ctrl=0x88)
+
+    a.label("frame")
+    emit_wait_frame(a, "m1m")
+    emit_page_cross_accesses(a, write_ram=True)
+
+    # Serial write to $8000: control = 0x1C | (frame & 3) (4 KiB CHR mode + cycling mirroring)
+    a.emit(0xA9, 0x80, 0x8D, 0x00, 0x80)  # reset shift register
+    a.emit(0xA5, 0x00, 0x29, 0x03, 0x09, 0x1C)
+    for _ in range(5):
+        a.emit(0x8D, 0x00, 0x80, 0x4A)
+    # Serial write to $A000: CHR bank 0 = frame & 7
+    a.emit(0xA5, 0x00, 0x29, 0x07)
+    for _ in range(5):
+        a.emit(0x8D, 0x00, 0xA0, 0x4A)
+    # Serial write to $C000: CHR bank 1 = (frame + 1) & 7
+    a.emit(0xA5, 0x00, 0x18, 0x69, 0x01, 0x29, 0x07)
+    for _ in range(5):
+        a.emit(0x8D, 0x00, 0xC0, 0x4A)
+    # Serial write to $E000: PRG bank register = frame & 0x0F (PRG RAM stays enabled; PRG fixed on M1Fixed)
+    a.emit(0xA5, 0x00, 0x29, 0x0F)
+    for _ in range(5):
+        a.emit(0x8D, 0x00, 0xE0, 0x4A)
+
+    # Page-crossing ROM and PRG RAM reads mid-picture (all apart!) + PRG RAM writes
+    a.emit(0xA2, 0x18)
+    a.label("m1m_loop")
+    a.emit(0xBD, 0xF0, 0x80)  # LDA $80F0,X (apart ROM read)
+    a.emit(0x9D, 0xF0, 0x60)  # STA $60F0,X (PRG RAM write)
+    a.emit(0xBD, 0xF0, 0x60)  # LDA $60F0,X (apart PRG RAM read)
+    emit_mix_a(a)
+    a.emit(0xCA)
+    a.branch(0xD0, "m1m_loop")
+    a.jmp("frame")
+
+    a.label("nmi")
+    a.emit(0xE6, 0x00, 0x40)
+    a.label("irq")
+    a.emit(0x40)
+
+    prg = a.build(size=32768, nmi_label="nmi", irq_label="irq")
+    return ines2(prg, distinct_chr(32 * 1024, seed=10501), mapper=1, submapper=5, flags6=1, prg_ram_shift=7)
+
+
 def parse_coverage(path):
     cov = {}
     with open(path, "r", encoding="utf-8") as f:
@@ -1779,6 +1833,11 @@ class ApartMoreTest(unittest.TestCase):
     def test_mmc5_apart(self):
         cov = self.check_both(build_mmc5_rom(), "mmc5", frames=16)
         self.assertGreater(cov.get("int.irq", 0), 8)
+        self.assertGreater(cov.get("opcode.BD", 0), 100)
+        self.assertGreater(cov.get("opcode.9D", 0), 10)
+
+    def test_mmc1multi_apart(self):
+        cov = self.check_both(build_mmc1multi_rom(), "mmc1multi", frames=14)
         self.assertGreater(cov.get("opcode.BD", 0), 100)
         self.assertGreater(cov.get("opcode.9D", 0), 10)
 
