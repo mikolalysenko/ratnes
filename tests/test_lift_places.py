@@ -3,13 +3,14 @@
 Small programs, each with a table written by hand. The first never does anything, so its byte never
 changes. The second waits twice for the vertical blank, so one frame at least ends before its byte
 changes. The third counts NMIs. The fourth switches the sample channel on, which may then hold the
-CPU at any time, and another one starts a sprite DMA at the end of a frame. In the last three, an NMI
+CPU at any time, and another one starts a sprite DMA at the end of a frame. In the last four, an NMI
 handler may be interrupted by the next NMI, so that a row stands for many depths of the stack, the
-player leaves a loop whose passes all take the same time, and a handler waits for bit 6 of the status
-register. Each table is accepted for what is true, and refused as soon as anything in it, or in the
-claim, is wrong.
+player leaves a loop whose passes all take the same time, a handler waits for bit 6 of the status
+register, and a program looks at that bit for ever while the sprites are off. Each table is accepted
+for what is true, and refused as soon as anything in it, or in the claim, is wrong.
 
 https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+https://www.nesdev.org/wiki/PPU_registers#PPUMASK
 https://www.nesdev.org/wiki/NMI
 https://www.nesdev.org/wiki/APU_DMC
 https://www.nesdev.org/wiki/DMA
@@ -55,7 +56,7 @@ class Node:
         self.on, self.up, self.due, self.held = 0, 2, 0, 0
         self.bounded, self.late, self.loan, self.soon, self.seen, self.loud = 1, 0, 0, 0, 0, 0
         self.ticks, self.lo, self.hi = 0, 2386, 2396
-        self.glow, self.rung = 1, 0
+        self.glow, self.rung, self.dusk = 1, 0, 0
         self.low, self.high, self.other, self.base, self.times = 0, 1, NONE, 0, None
         self.known = {}
         for name, value in words.items():
@@ -71,7 +72,7 @@ class Node:
         return (bytes([*self.a, *self.x, *self.y, *self.s, *self.p]) + struct.pack("<H", self.pc)
                 + bytes(self.chip) + bytes([self.on, self.up, self.due, self.held, self.bounded, self.late,
                                             self.loan, self.soon, self.seen, self.loud, self.glow,
-                                            self.low, self.high, 0])
+                                            self.low, self.high, self.dusk])
                 + struct.pack("<IIIIIII", self.hi, self.rung, base, at, at + len(self.known), first, self.other))
 
 
@@ -938,6 +939,84 @@ class Sprite(PlacesCase):
         def change(t):
             t.entries[self.UP][0].glow = 1
         self.refuse(self.table(), change)
+
+
+class SpritesOff(PlacesCase):
+    """The sprites go on and off again. Then the program looks at bit 6 of the status register for ever,
+    and the byte changes if it finds the bit up.
+
+    Half of the runs find it up at the first load, and they stay at the branch behind that. In the
+    others it is down, and with the sprites off nothing raises it: not while the picture is drawn, and
+    not over the end of a frame. `dusk` is what a row says of this: 0 while the sprites are on, 1 behind
+    the store that turns them off, 2 one instruction later, and 3 behind the load. At power-on it is 3."""
+
+    @staticmethod
+    def code(first=0x18, second=0x08, wait=True):
+        """`first` and `second` are stored in $2001. The NOP stands between the second store and the
+        first load, or without `wait` in front of both."""
+        off = bytes([0xA9, second, 0x8D, 0x01, 0x20])
+        return (bytes([0x78, 0xA9, first, 0x8D, 0x01, 0x20]) + (off + b"\xEA" if wait else b"\xEA" + off)
+                + bytes([0x2C, 0x02, 0x20, 0x70, 0xFE, 0x2C, 0x02, 0x20, 0x50, 0xFB,
+                         0xA9, 0x13, 0x85, 0x12, 0x4C, 0x1A, 0xC0]))
+
+    CODE = code.__func__()
+    START, UP, LOOP = range(3)
+
+    def loop(self, pc, ticks):
+        return Node(pc, a=(0, 0), p=(0x24, 0x7D), lo=0, hi=FULL, soon=2, ticks=ticks, dusk=3)
+
+    def table(self, ticks=3):
+        """For each number of ticks there is a row in front of the load and one in front of the branch.
+        The tick can come in the window of either."""
+        entries = [(Node(0xC000), [run(6), look(self.UP), run(1)], self.LOOP),
+                   (Node(0xC00F, a=(0, 0), p=(0x64, 0x7D), late=1, bounded=0, lo=0, soon=2, dusk=2), [run(1)], self.UP)]
+        for n in range(ticks):
+            row = self.LOOP + 2 * n
+            load, branch = (row + 2, row + 3) if n + 1 < ticks else (NONE, NONE)
+            entries += [(self.loop(0xC011, n), [step(NONE, branch), step(NONE, load)], row),
+                        (self.loop(0xC014, n), [step(NONE, load)], row)]
+        return Table(0x12, 0x13, ticks, *entries)
+
+    def code_of(self, table, **words):
+        return self.answer(table.pack(), ines(program(self.code(**words)), mapper=1)).returncode
+
+    def test_the_byte_never_changes(self):
+        self.accept(self.table())
+        self.accept(self.table(ticks=6))
+
+    def test_only_bit_4_turns_them_on(self):
+        for second, code in ((0xEF, 0), (0x00, 0), (0x10, 1), (0x18, 1)):
+            with self.subTest(second):
+                self.assertEqual(self.code_of(self.table(), second=second), code)
+
+    def test_a_load_right_behind_the_store(self):
+        """The PPU follows the store a little later, so what this load finds may change once more."""
+        self.assertEqual(self.code_of(self.table(), wait=True), 0)
+        self.assertEqual(self.code_of(self.table(), wait=False), 1)
+
+    def test_sprites_that_were_never_on(self):
+        """The bit is down at power-on, so then no load has to find that out."""
+        table = self.table()
+        table.entries[self.START] = (Node(0xC000, dusk=3), [run(8)], self.LOOP)
+        self.assertEqual(self.code_of(table, first=0x08), 0)
+        self.assertEqual(self.code_of(table, first=0x18), 1)
+        table.entries[self.START][0].dusk = 2
+        self.assertEqual(self.code_of(table, first=0x08), 1)
+
+    def test_a_mark_that_is_too_high(self):
+        for row, dusk in ((self.START, 4), (self.UP, 3), (self.LOOP, 4), (self.LOOP, 255), (self.LOOP + 3, 4)):
+            with self.subTest((row, dusk)):
+                def change(t):
+                    t.entries[row][0].dusk = dusk
+                self.refuse(self.table(), change)
+
+    def test_a_mark_that_is_missing(self):
+        for row in (self.LOOP, self.LOOP + 2):
+            for dusk in range(3):
+                with self.subTest((row, dusk)):
+                    def change(t):
+                        t.entries[row][0].dusk = dusk
+                    self.refuse(self.table(), change)
 
 
 if __name__ == "__main__":
