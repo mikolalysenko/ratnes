@@ -259,8 +259,8 @@ def line_game(seed):
         h("A5 34 29 7F 8D 03 52"), lda_sta(0x80, 0x5204), h("58"),
         h("A2 01 8E 16 40 CA 8E 16 40 A0 08"),
         ("pad",), h("AD 16 40 4A 26 04 AD 17 40 4A 26 05 88"), (0xD0, "pad")] + wait(0) + [
-        # A starts a sample; whether one plays is all that $4015 is asked for
-        h("A5 04 10"), bytes([22]), h("A5 34 29 0F 8D 10 40 A9 00 8D 12 40 A9 01 8D 13 40"), lda_sta(0x10, 0x4015),
+        # A starts a sample, which may loop; whether one plays is all that $4015 is asked for
+        h("A5 04 10"), bytes([22]), h("A5 34 29 4F 8D 10 40 A9 00 8D 12 40 A9 01 8D 13 40"), lda_sta(0x10, 0x4015),
         h("AD 15 40 29 10 18 65 35 85 35"),
         h("08 78")] + wait(1) + [h("28")] + wait(2) + [     # interrupts are held back for a while
         # every page in turn, in each window that the mode has
@@ -399,7 +399,7 @@ class ClockedTests(unittest.TestCase):
 
     def test_mmc5_with_interrupts_by_line(self):
         ran, dark, pages = 0, 0, [0] * 8
-        for seed in range(12):
+        for seed in range(24):
             self.compare(seed, seed % 3, seed // 4 % 2, line_game)
             ran, dark = ran + self.last[0x61], dark + self.last[0x62]
             pages = [a + b for a, b in zip(pages, self.last[0x68:0x70])]

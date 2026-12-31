@@ -102,7 +102,8 @@ typedef struct {
     uint8_t in_frame, counter; /* bit 6 of $5204, and the lines counted */
     uint8_t line;      /* lines of this picture whose start is done */
     uint8_t resume;    /* the first line that can be found since the picture went on */
-    uint8_t pad5_[3];
+    uint8_t kept;      /* the board still knows the nametable address that the chip reads next */
+    uint8_t pad5_[2];
 #ifdef CK_PICTURE
     int32_t drawn;     /* the dot of this picture up to which it was followed: 0 is the start of line 0 */
     int32_t fetched;   /* the last line in which sprites were looked up for the next one */
@@ -130,7 +131,7 @@ typedef enum {
     CK_BAD_OPCODE, /* an opcode that stops the processor, or one outside the official 151 if those are not allowed */
     CK_PC_OPEN,    /* the program counter left ROM, and RAM code is not allowed */
     CK_STUCK,      /* no NMI for 16 frames */
-    CK_UNMODELLED  /* a sample that loops or asks for an interrupt, or another register of that kind */
+    CK_UNMODELLED  /* a sample that asks for an interrupt, or another register of that kind */
 } CkError;
 
 /* What a run is told and what it reports. Pointers may be NULL. */

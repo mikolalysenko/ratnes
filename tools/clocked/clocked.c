@@ -231,6 +231,16 @@ static uint32_t lines_begun(const CkState *s, uint64_t m, uint32_t ahead) {
 
 static void lose_count(CkState *s) { s->in_frame = s->counter = 0; }
 
+/* Whether the last read before the picture goes off is of a nametable, so that the board still holds the address
+ * with which the chip goes on. Then two more equal reads are enough to find a line, not three.
+ * The first of the two dots is tested. UNPINNED: the second, and the same beside the visible part of a line. */
+static uint8_t keeps_read(const CkState *s, uint64_t m) {
+    uint64_t first = done_at(line_dot(s, 0));
+    if (!(s->seen & 2u) || m < first) return 0;
+    uint64_t dot = (m - first) / 4u;
+    return dot / LINE < 240u && dot % LINE < 254u && (dot % LINE & 6u) == 4u;
+}
+
 /* Does what the lines begun by master clock `m` do. */
 static void lines_to(CkState *s, uint64_t m) {
     if (!s->frame) return;
@@ -317,8 +327,11 @@ static void dmc_fetched(CkState *s, uint64_t cyc) {
     if (s->kind == 1) s->loaded = cyc;
     if (!s->left) return;
     s->full = 1;
-    s->left--;
     s->next = (uint16_t)(s->next + 1u) | 0x8000u;
+    if (!--s->left && (s->rate & 0x40u)) { /* it loops: https://www.nesdev.org/wiki/APU_DMC#Memory_reader */
+        s->left = s->length;
+        s->next = s->begin;
+    }
 }
 
 static void write_4015(CkState *s, uint64_t cyc, uint8_t v) {
@@ -482,6 +495,7 @@ static uint8_t rd(Ctx *c, uint16_t a, uint64_t cyc) {
     CkState *s = c->s;
     if (a < 0x2000u) return s->ram[a & 0x7FFu];
     if (a >= 0x8000u) return c->rom->prg[place(c->rom, s, a)];
+    if (a >= 0x2000u && a < 0x4000u && (a & 7u) == 7u) c->s->kept = 0; /* the chip's address moves */
     if (a < 0x4000u && (a & 7u) == 2u) return read_status(c, cyc);
     if (a >= 0x5000u && c->rom->mapper == 5) return read_board(c, a, cyc);
     if (a == 0x4015u) { /* only whether a sample plays; `run` makes sure that nothing else is asked */
@@ -554,6 +568,7 @@ static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
 #ifdef CK_PICTURE
         s->bus = v;
 #endif
+        if ((a & 7u) >= 6u) s->kept = 0; /* the chip's address moves */
         if ((a & 7u) == 0u) write_ctrl(c, v, cyc);
         else if ((a & 7u) == 1u) {
             dots_to(s, 12u * cyc + 7u);
@@ -561,9 +576,12 @@ static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
             draw(s, 12u * cyc + 7u);
 #endif
             if (s->frame > 1 || (s->seen & 1u)) {
-                if (!(v & 0x18u)) lose_count(s);
+                if (!(v & 0x18u)) {
+                    if (s->mask & 0x18u) s->kept = keeps_read(s, 12u * cyc + 7u);
+                    lose_count(s);
+                }
                 /* the reads that tell a line begin in dot 337 of the one before */
-                else if (!(s->mask & 0x18u)) s->resume = (uint8_t)lines_begun(s, 12u * cyc + 7u, 8);
+                else if (!(s->mask & 0x18u)) s->resume = (uint8_t)lines_begun(s, 12u * cyc + 7u, s->kept ? 8 : 9);
                 s->mask = v;
             }
         }
@@ -586,13 +604,13 @@ static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
         s->strobe = v & 1u;
     } else if (a == 0x4010u) {
         s->rate = v;
-        if ((v & 0xC0u) && (s->left || s->request != CK_NEVER)) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
+        if ((v & 0x80u) && (s->left || s->request != CK_NEVER)) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
         dmc_ticks(s, cyc - 1u);
         s->period = RATE[v & 15u];
     } else if (a == 0x4012u) s->begin = (uint16_t)(0xC000u + v * 64u);
     else if (a == 0x4013u) s->length = (uint16_t)(v * 16u + 1u);
     else if (a == 0x4015u) {
-        if ((v & 0x10u) && (s->rate & 0xC0u)) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
+        if ((v & 0x10u) && (s->rate & 0x80u)) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
         write_4015(s, cyc, v);
     }
 }
