@@ -15,6 +15,8 @@ https://www.nesdev.org/wiki/INES_Mapper_037
 https://www.nesdev.org/wiki/INES_Mapper_047
 https://www.nesdev.org/wiki/INES_Mapper_114
 https://www.nesdev.org/wiki/INES_Mapper_254
+https://www.nesdev.org/wiki/VRC2_and_VRC4
+https://www.nesdev.org/wiki/VRC_IRQ
 """
 
 import os
@@ -476,6 +478,160 @@ def build_mmc3_family_rom(mapper, submapper=0, prg_kib=128, chr_kib=128, chr_ram
     )
 
 
+def build_vrc4f_rom():
+    """Synthetic VRC4f (mapper 23 submapper 1: A0=A0, A1=A1) ROM exercising
+    page-crossing ROM/RAM accesses mid-picture, PRG bank & swap writes, CHR
+    nibble writes (changing and no-op), 4-way mirroring writes, and both
+    scanline-prescaler and cycle-mode VRC4 IRQs."""
+    a = Asm(0xE000)
+    emit_ppu_init(a, ctrl=0x88)
+
+    # Initial VRC4 banks: CHR slots 0..7 -> banks 0..7, PRG RAM enabled, swap off
+    a.emit(0xA9, 0x01, 0x8D, 0x02, 0x90)          # $9002: prg_ram_enable=1, swap=0
+    a.emit(0xA9, 0x00, 0x8D, 0x00, 0x90)          # $9000: Vertical mirroring
+    for slot in range(8):
+        base = 0xB000 + (slot // 2) * 0x1000 + (slot & 1) * 2
+        a.emit(0xA9, slot, 0x8D, base & 0xFF, base >> 8)
+        a.emit(0xA9, 0x00, 0x8D, (base + 1) & 0xFF, (base + 1) >> 8)
+
+    a.label("frame")
+    emit_wait_frame(a, "v4")
+
+    # Arm VRC4 IRQ: alternate scanline prescaler mode (even frames) and cycle mode (odd frames)
+    a.emit(0xA5, 0x00, 0x29, 0x01)
+    a.branch(0xD0, "irq_cycle")
+    # Scanline mode: count from $EC (20 scanlines)
+    a.emit(0xA9, 0x0C, 0x8D, 0x00, 0xF0)          # latch lo = $C
+    a.emit(0xA9, 0x0E, 0x8D, 0x01, 0xF0)          # latch hi = $E
+    a.emit(0xA9, 0x02, 0x8D, 0x02, 0xF0)          # E=1, M=0 (scanline), A=0
+    a.jmp("irq_armed")
+    a.label("irq_cycle")
+    # Cycle mode: count from $80 (128 cycles) with A=1 (re-enable on ack)
+    a.emit(0xA9, 0x00, 0x8D, 0x00, 0xF0)
+    a.emit(0xA9, 0x08, 0x8D, 0x01, 0xF0)
+    a.emit(0xA9, 0x07, 0x8D, 0x02, 0xF0)          # E=1, M=1 (cycle), A=1
+    a.label("irq_armed")
+
+    # 1. Page-crossing indexed ROM & RAM reads/writes mid-picture while VRC4 IRQ runs
+    emit_page_cross_accesses(a, write_ram=True)
+
+    # 2. PRG-only bank writes ($8000, $A000, $9002 swap mode toggle) — all apart!
+    a.emit(0xA5, 0x00, 0x29, 0x07, 0x8D, 0x00, 0x80)  # PRG bank 0
+    a.emit(0xA5, 0x00, 0x18, 0x69, 0x03, 0x29, 0x07, 0x8D, 0x00, 0xA0)  # PRG bank 1
+    a.emit(0xA2, 0x1F, 0xBD, 0xF0, 0x80)
+    emit_mix_a(a)
+    # Toggle PRG swap bit in $9002 (keeps $E000 fixed last bank!)
+    a.emit(0xA9, 0x03, 0x8D, 0x02, 0x90)
+    a.emit(0xA2, 0x23, 0xBD, 0xF0, 0xC0)          # page-crossing read at $C000 (now prg_bank0!)
+    emit_mix_a(a)
+    a.emit(0xA9, 0x01, 0x8D, 0x02, 0x90)          # restore swap=0
+
+    # Page-crossing indexed write to $8000 (PRG0 register)
+    a.emit(0xA2, 0x10, 0xA5, 0x00, 0x29, 0x07, 0x9D, 0xF0, 0x80)
+
+    # 3. Same-value CHR write (slot 3 lo=3, hi=0 -> apart!)
+    a.emit(0xA9, 0x03, 0x8D, 0x02, 0xC0)
+    a.emit(0xA9, 0x00, 0x8D, 0x03, 0xC0)
+
+    # 4. Changing CHR bank mid-picture (slot 0 lo & hi -> must sync PPU!)
+    a.emit(0xA5, 0x00, 0x29, 0x0F, 0x8D, 0x00, 0xB0)
+    a.emit(0xA5, 0x00, 0x4A, 0x29, 0x03, 0x8D, 0x01, 0xB0)
+
+    # 5. Mirroring-only write (4-way V/H/1L/1U) + immediate same-value repeat (apart!)
+    a.emit(0xA5, 0x00, 0x29, 0x03, 0x8D, 0x00, 0x90)
+    a.emit(0xA5, 0x00, 0x29, 0x03, 0x8D, 0x00, 0x90)
+
+    # 6. Delay loop across VRC4 IRQ firing with page-crossing ROM reads
+    a.emit(0xA2, 0x90)
+    a.label("v4_delay")
+    a.emit(0xBD, 0xF0, 0x80)
+    emit_mix_a(a)
+    a.emit(0xCA)
+    a.branch(0xD0, "v4_delay")
+
+    # Disable IRQ before end of frame
+    a.emit(0xA9, 0x00, 0x8D, 0x02, 0xF0)
+    a.jmp("frame")
+
+    a.label("nmi")
+    a.emit(0xE6, 0x00, 0x40)
+
+    a.label("irq")
+    a.emit(0x48, 0x8A, 0x48, 0xBA)
+    a.emit(0xBD, 0x04, 0x01, 0x5D, 0x01, 0x01)
+    emit_mix_a(a)
+    a.emit(0xE6, 0x04)
+    # Ack IRQ via $F003; if cycle mode re-enabled it, turn off after 2 hits to avoid storm
+    a.emit(0x8D, 0x03, 0xF0)
+    a.emit(0xA5, 0x04, 0x29, 0x01)
+    a.branch(0xD0, "v4_irq_keep")
+    a.emit(0xA9, 0x00, 0x8D, 0x02, 0xF0)
+    a.label("v4_irq_keep")
+    a.emit(0xA5, 0x10, 0x8D, 0x05, 0x20, 0xA9, 0x00, 0x8D, 0x05, 0x20)
+    a.emit(0x68, 0xAA, 0x68, 0x40)
+
+    last_bank = a.build(8192, nmi_label="nmi", irq_label="irq")
+    rng = random.Random(2301)
+    prg = bytearray(rng.getrandbits(8 * 128 * 1024).to_bytes(128 * 1024, "little"))
+    prg[-8192:] = last_bank
+    return ines2(bytes(prg), distinct_chr(128 * 1024, seed=2302), mapper=23, submapper=1, flags6=1, prg_ram_shift=7)
+
+
+def build_vrc2a_rom():
+    """Synthetic VRC2a (mapper 22: A0=A1, A1=A0, CHR >> 1, 0 KiB RAM microwire) ROM."""
+    a = Asm(0xE000)
+    emit_ppu_init(a, ctrl=0x88)
+
+    # Set initial CHR banks (remember VRC2a right-shifts raw by 1, and A0/A1 are swapped!)
+    for slot in range(8):
+        base = 0xB000 + (slot // 2) * 0x1000 + (slot & 1)
+        a.emit(0xA9, (slot * 2) & 0x0F, 0x8D, base & 0xFF, base >> 8)
+        a.emit(0xA9, (slot * 2) >> 4, 0x8D, (base + 2) & 0xFF, (base + 2) >> 8)
+
+    a.label("frame")
+    emit_wait_frame(a, "v2")
+
+    # Page-crossing ROM reads + microwire $6000-$6FFF reads/writes (prg_ram is empty!)
+    emit_page_cross_accesses(a, write_ram=True)
+    a.emit(0xA5, 0x00, 0x29, 0x01, 0x8D, 0x00, 0x60)  # write microwire latch
+    a.emit(0xAD, 0x00, 0x60)
+    emit_mix_a(a)
+
+    # PRG-only writes ($8000, $A000)
+    a.emit(0xA5, 0x00, 0x29, 0x07, 0x8D, 0x00, 0x80)
+    a.emit(0xA5, 0x00, 0x18, 0x69, 0x02, 0x29, 0x07, 0x8D, 0x00, 0xA0)
+    a.emit(0xA2, 0x19, 0xBD, 0xF0, 0x80)
+    emit_mix_a(a)
+
+    # VRC2a bit 0 flip on slot 2 lo ($C000) — chr_bank right-shifts by 1, so bank unchanged (apart!)
+    a.emit(0xA9, 0x05, 0x8D, 0x00, 0xC0)          # slot 2 was 4 (>>1 = 2); 5 (>>1 = 2) same!
+    # Actual CHR change on slot 0 ($B000 lo, $B002 hi)
+    a.emit(0xA5, 0x00, 0x0A, 0x29, 0x0E, 0x8D, 0x00, 0xB0)
+    # Mirroring change + same-value repeat ($9000 bit 0)
+    a.emit(0xA5, 0x00, 0x29, 0x01, 0x8D, 0x00, 0x90)
+    a.emit(0xA5, 0x00, 0x29, 0x01, 0x8D, 0x00, 0x90)
+    # Extra mid-picture page-crossing reads across the banked PRG windows
+    a.emit(0xA2, 0x18)
+    a.label("v2_reads")
+    a.emit(0xBD, 0xF0, 0x80)
+    emit_mix_a(a)
+    a.emit(0xCA)
+    a.branch(0xD0, "v2_reads")
+
+    a.jmp("frame")
+
+    a.label("nmi")
+    a.emit(0xE6, 0x00, 0x40)
+    a.label("irq")
+    a.emit(0x40)
+
+    last_bank = a.build(8192, nmi_label="nmi", irq_label="irq")
+    rng = random.Random(2201)
+    prg = bytearray(rng.getrandbits(8 * 128 * 1024).to_bytes(128 * 1024, "little"))
+    prg[-8192:] = last_bank
+    return ines2(bytes(prg), distinct_chr(128 * 1024, seed=2202), mapper=22, submapper=0, flags6=1, prg_ram_shift=0)
+
+
 def parse_coverage(path):
     cov = {}
     with open(path, "r", encoding="utf-8") as f:
@@ -565,6 +721,15 @@ class ApartMoreTest(unittest.TestCase):
                 cov = self.check_both(rom, tag, frames=14)
                 self.assertGreater(cov.get("int.irq", 0), 5, f"expected IRQs in {tag}")
                 self.assertGreater(cov.get("opcode.BD", 0), 50, f"expected page-crossing reads in {tag}")
+
+    def test_vrc24_apart(self):
+        cov4 = self.check_both(build_vrc4f_rom(), "vrc4f", frames=16)
+        self.assertGreater(cov4.get("int.irq", 0), 10)
+        self.assertGreater(cov4.get("opcode.BD", 0), 100)
+        self.assertGreater(cov4.get("opcode.9D", 0), 10)
+        cov2 = self.check_both(build_vrc2a_rom(), "vrc2a", frames=14)
+        self.assertGreater(cov2.get("opcode.BD", 0), 50)
+        self.assertGreater(cov2.get("opcode.9D", 0), 10)
 
 
 if __name__ == "__main__":
