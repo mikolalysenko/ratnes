@@ -14,21 +14,21 @@ power-on, and there is no reset.
 
 | Result | Frames | Holds for |
 |---|---:|---|
-| The run in [`runs/karnov-2743.rnm`](../../runs/karnov-2743.rnm) | 2,743 | a jump from stage 3 to the ending; replayed on `ratnes` and on Mesen; it works in 18 of 24 power-on phases, and holds opposite directions in nine frames |
+| The run in [`runs/karnov-1943.rnm`](../../runs/karnov-1943.rnm) | 1,943 | a jump from stage 3 to the ending; replayed on `ratnes` and on Mesen; it works in 18 of 24 power-on phases |
 | The run in `ordinary.rnm` | 4,889 | stage 9 played to its end; replayed on `ratnes`, FCEUmm and QuickNES |
 | The run in `win.rnm` | 6,199 | an older one through stage 9, which `trace` follows cycle by cycle; replayed on the same three |
 | Lower bound, `prefix` | 222 | every input, on each of the nine stages that the title screen can select |
 | Lower bound, `route` | 3,639 | only the ordinary way through stage 9, under the premises below |
 
 With both controllers the title screen selects a stage: stage 3 for the first run, stage 9 for the other two. The fastest
-run is not known to be the best one. Between 222 and 2,743 frames everything is open.
+run is not known to be the best one. Between 222 and 1,943 frames everything is open.
 
 **Nothing here is proved.** Both bounds come from tested tools in Python and C, and the runs are replays.
 
 ### What `prefix` covers
 
 `rules.py` cuts the game's frame at its two waits: for the interrupt, and for sprite zero. An interrupt can come at each of
-them, and both ways are followed. Anywhere else it would come too early for the frame's work, as it does in the run of 2,743
+them, and both ways are followed. Anywhere else it would come too early for the frame's work, as it does in the run of 1,943
 frames. The rules show that this can't happen within the 222 frames, and refuse a state in which it could. They round every
 time so that a bound can only get lower. They check the code of each waiting loop that they stand for. Two routines are
 looked at alone (`calls.py`): the display queue is summed up over all that it can hold, and the states of the sound driver
@@ -43,7 +43,7 @@ path; there is none.
 - The routines in `Block.assumed` return, and do so too.
 - 209 frames pass before play starts, which `prefix` shows.
 
-So 3,639 is no bound for all inputs, and the run of 2,743 frames shows it: that one never enters stage 9. The check `trace`
+So 3,639 is no bound for all inputs, and the run of 1,943 frames shows it: that one never enters stage 9. The check `trace`
 tests the premises, but only on `win.rnm`: position, boss, writers and times, in every cycle.
 
 ## The ways to the ending
@@ -52,20 +52,21 @@ tests the premises, but only on `win.rnm`: position, boss, writers and times, in
 has run out; a call with `$11` at `$DF3A` leads to the last text. The program has 22 calls of `$C1C7`. That count says
 nothing about stores through a pointer, about code that runs in the wrong place, or about a wrong return address.
 
-The run of 2,743 frames uses none of them. An interrupt comes in the middle of the table jump at `$C835`, the handler leaves
-another bank at `$A000`, and the program goes on in the sprite table, where the bytes of two shots and of the creature
-that touches the player store `$10` in `$0010`. [docs/second-game.md](../../docs/second-game.md#karnov-a-jump-to-the-ending)
+The run of 1,943 frames uses none of them. An interrupt comes in the middle of the table jump at `$C835`, the handler leaves
+another bank at `$A000`, and the program goes on in the sprite table, where the bytes of two shots and of one of
+the creatures store `$10` in `$0010`. [docs/second-game.md](../../docs/second-game.md#karnov-a-jump-to-the-ending)
 has it instruction by instruction. What it takes:
 
 - the first frame of an upward scroll in stage 3, started by the second touch of a creature;
 - 29,779 to 29,781 cycles from one interrupt to the jump at `$C835` in all endings found so far;
 - three shots in the air. Each makes the frame longer, by about 50 to 90 cycles in the ways that were looked at. With
   fewer of them the program is past the table jump when the next interrupt comes;
-- sprites whose bytes make the right instructions. In this run the creature does most of it, and in the simulator
-  about 1 in 80 random arrangements of the shots set the mode. In an earlier run of 2,855 frames it was 1 in 80,000.
+- sprites whose bytes make the right instructions. How often random arrangements of the shots set the mode differs a lot from
+  one place to another: about 1 in 80,000 in the first run that we found, and 1 in 80 in a later one;
+- for the last few cycles, the buttons themselves: the routine that reads them takes a little longer for some than for others.
 
-So the power-on phase matters. Of the 24 ways for the clocks to stand, 18 reach the ending with this movie: all eight with
-`dot-offset` 0, all eight others with `get-first` 0, and two with `dot-offset` 2 and `get-first` 1. The check `phases` tries
+So the power-on phase matters. Of the 24 ways for the clocks to stand, 18 reach the ending with this movie: all twelve with
+`get-first` 0, and with `get-first` 1 the four with `dot-offset` 2 and two with `dot-offset` 1. The check `phases` tries
 them all.
 
 ## The files
