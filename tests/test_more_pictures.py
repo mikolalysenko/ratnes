@@ -1,0 +1,458 @@
+"""Fast-path vs single-cycle equivalence for boards added to `look::covers` and picture line steps
+(mappers 141, 77, 48, and 96 as added).
+
+Compares blocks (`quick`) against single cycles (`--coverage`) on every frame's picture hash,
+canonical console savestate, audio output, and in-RAM logs.
+
+References:
+- https://www.nesdev.org/wiki/Sachen_8259
+- https://www.nesdev.org/wiki/Sachen_8259#Errata
+- https://www.nesdev.org/wiki/INES_Mapper_141
+"""
+import os
+import random
+import tempfile
+import unittest
+
+from cart_helpers import nes2
+from harness import ratnes
+
+
+def _noise(size, seed):
+    return random.Random(seed).getrandbits(8 * size).to_bytes(size, "little")
+
+
+def _tagged_chr(size, seed):
+    """Pattern ROM of `size` bytes where every 1 KiB bank carries distinct non-zero patterns
+    (dependent on the bank index) and tile 0 of every 4 KiB bank is solid $FF for reliable
+    sprite 0 hits."""
+    rng = random.Random(seed)
+    banks = size // 1024
+    out = bytearray(size)
+    base = rng.getrandbits(8 * 1024).to_bytes(1024, "little")
+    for bank in range(banks):
+        lo = ((bank * 53 + 17) ^ ((bank >> 3) * 29)) & 0xFF
+        hi = ((bank * 97 + 11) ^ ((bank >> 5) * 67)) & 0xFF
+        off = bank * 1024
+        for i in range(1024):
+            val = base[(i + bank * 9) & 1023] ^ (lo if (i & 1) == 0 else hi)
+            out[off + i] = val | 0x82
+        if (bank & 3) == 0:
+            for i in range(32):
+                out[off + i] = 0xFF
+    return bytes(out)
+
+
+class Asm:
+    """Minimal 6502 assembler with labels and data tables."""
+
+    def __init__(self, base=0xE000):
+        self.base = base
+        self.buf = bytearray()
+        self.labels = {}
+        self.fixups = []
+
+    @property
+    def pc(self):
+        return self.base + len(self.buf)
+
+    def label(self, name):
+        self.labels[name] = self.pc
+
+    def emit(self, *bs):
+        self.buf.extend(b & 0xFF for b in bs)
+
+    def data(self, name, bs):
+        self.label(name)
+        self.buf.extend(b & 0xFF for b in bs)
+
+    def imm(self, op, v):
+        self.emit(op, v)
+
+    def abs(self, op, addr):
+        self.emit(op, addr & 0xFF, (addr >> 8) & 0xFF)
+
+    def abs_label(self, op, name):
+        self.emit(op)
+        self.fixups.append(("abs", len(self.buf), name))
+        self.emit(0, 0)
+
+    def br(self, op, name):
+        self.emit(op)
+        self.fixups.append(("rel", len(self.buf), name))
+        self.emit(0)
+
+    def finish(self, size, nmi_label, reset_label, irq_label):
+        for kind, pos, name in self.fixups:
+            target = self.labels[name]
+            if kind == "abs":
+                self.buf[pos] = target & 0xFF
+                self.buf[pos + 1] = (target >> 8) & 0xFF
+            else:
+                delta = target - (self.base + pos + 1)
+                assert -128 <= delta <= 127, f"branch to {name} out of range: {delta}"
+                self.buf[pos] = delta & 0xFF
+        assert len(self.buf) <= size - 6, f"code too large: {len(self.buf)}"
+        self.buf.extend(b"\xEA" * (size - 6 - len(self.buf)))
+        for name in (nmi_label, reset_label, irq_label):
+            addr = self.labels[name]
+            self.buf.extend((addr & 0xFF, (addr >> 8) & 0xFF))
+        return bytes(self.buf)
+
+
+# 6502 opcodes.
+LDA_IMM, LDX_IMM, LDY_IMM = 0xA9, 0xA2, 0xA0
+LDA_ZP, LDX_ZP, LDY_ZP = 0xA5, 0xA6, 0xA4
+STA_ZP, STX_ZP, STY_ZP = 0x85, 0x86, 0x84
+INC_ZP = 0xE6
+LDA_ABS, STA_ABS, BIT_ABS = 0xAD, 0x8D, 0x2C
+LDA_ABSX, STA_ABSX = 0xBD, 0x9D
+AND_IMM, EOR_IMM, CMP_IMM, ADC_IMM = 0x29, 0x49, 0xC9, 0x69
+TAX, TXA, TAY, TYA, TXS = 0xAA, 0x8A, 0xA8, 0x98, 0x9A
+INX, DEX, DEY, NOP = 0xE8, 0xCA, 0x88, 0xEA
+PHA, PLA, SEI, CLI, CLD, CLC = 0x48, 0x68, 0x78, 0x58, 0xD8, 0x18
+JMP_ABS, JSR, RTS, RTI = 0x4C, 0x20, 0x60, 0x40
+BPL, BNE, BEQ, BCC = 0x10, 0xD0, 0xF0, 0x90
+
+# PPUCTRL bit helpers (NMI always on = $80).
+CTRL_NMI = 0x80
+CTRL_SPR_HI = 0x08
+CTRL_BG_HI = 0x10
+CTRL_TALL = 0x20
+
+# Mixed sprite bands: sprite 0 hit, mixed even/odd tiles (both halves for 8x16), and 9 sprites (overflow).
+BAND_SPRITES = [
+    (20, 0x00, 0x00, 24),
+    (52, 0x02, 0x00, 16), (52, 0x03, 0x01, 32), (52, 0x04, 0x02, 48), (52, 0x05, 0x03, 64),
+    (52, 0x06, 0x40, 80), (52, 0x07, 0x81, 96), (52, 0x08, 0xC2, 112),
+    (96, 0x10, 0x00, 8), (96, 0x11, 0x01, 24), (96, 0x12, 0x02, 40), (96, 0x13, 0x03, 56),
+    (96, 0x14, 0x00, 72), (96, 0x15, 0x01, 88), (96, 0x16, 0x02, 104), (96, 0x17, 0x03, 120),
+    (96, 0x18, 0x00, 136),
+]
+
+
+def _extract_ram(state_bytes):
+    """Extracts the 2048-byte NES CPU RAM slice from a canonical `RNST` savestate."""
+    assert state_bytes[0:4] == b"RNST", f"bad savestate magic: {state_bytes[0:4]!r}"
+    assert state_bytes[6:10] == b"CONS", f"expected CONS section, got {state_bytes[6:10]!r}"
+    return state_bytes[55 : 55 + 2048]
+
+
+def _emit_init_ppu(a, fill_chr_ram=False):
+    """Emits warm-up, nametable fill (all 4 logical quadrants distinct), palette fill, and OAM setup."""
+    for w in ("vbl1", "vbl2"):
+        a.label(w)
+        a.abs(BIT_ABS, 0x2002)
+        a.br(BPL, w)
+
+    if fill_chr_ram:
+        # Populate 8 KiB CHR RAM ($0000..$1FFF) with varied opaque tile data and solid tile 0.
+        a.imm(LDA_IMM, 0x00)
+        a.abs(STA_ABS, 0x2006)
+        a.abs(STA_ABS, 0x2006)
+        a.imm(LDY_IMM, 0x20)  # 32 pages = 8 KiB
+        a.imm(LDX_IMM, 0x00)
+        a.label("fill_chrram")
+        a.emit(TXA)
+        a.imm(EOR_IMM, 0x5A)
+        a.emit(CLC)
+        a.imm(ADC_IMM, 0x23)
+        a.abs(STA_ABS, 0x2007)
+        a.emit(INX)
+        a.br(BNE, "fill_chrram")
+        a.emit(DEY)
+        a.br(BNE, "fill_chrram")
+        # Solid tile 0 at $0000 and $1000 for sprite 0 hits.
+        for hi in (0x00, 0x10):
+            a.imm(LDA_IMM, hi)
+            a.abs(STA_ABS, 0x2006)
+            a.imm(LDA_IMM, 0x00)
+            a.abs(STA_ABS, 0x2006)
+            a.imm(LDA_IMM, 0xFF)
+            a.imm(LDX_IMM, 0x20)
+            lbl = f"solid_{hi:02x}"
+            a.label(lbl)
+            a.abs(STA_ABS, 0x2007)
+            a.emit(DEX)
+            a.br(BNE, lbl)
+
+    # Fill CIRAM ($2000..$2FFF) with varied tiles and attributes.
+    a.imm(LDA_IMM, 0x20)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDY_IMM, 0x08)
+    a.imm(LDX_IMM, 0x00)
+    a.label("fill_ciram")
+    a.emit(TXA)
+    a.imm(EOR_IMM, 0x29)
+    a.abs(STA_ABS, 0x2007)
+    a.emit(INX)
+    a.br(BNE, "fill_ciram")
+    a.emit(DEY)
+    a.br(BNE, "fill_ciram")
+
+    # Solid tile 0 band at rows 2..4 of NT0 ($2040..$20BF) for sprite 0 hits.
+    a.imm(LDA_IMM, 0x20)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x40)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.imm(LDX_IMM, 0x80)
+    a.label("fill_hit")
+    a.abs(STA_ABS, 0x2007)
+    a.emit(DEX)
+    a.br(BNE, "fill_hit")
+
+    # Palettes ($3F00..$3F1F).
+    a.imm(LDA_IMM, 0x3F)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2006)
+    for i in range(32):
+        a.imm(LDA_IMM, (i * 5 + 1) & 0x3F)
+        a.abs(STA_ABS, 0x2007)
+
+    # OAM shadow buffer at $0200..$02FF.
+    a.imm(LDA_IMM, 0xFF)
+    a.imm(LDX_IMM, 0x00)
+    a.label("clear_oam")
+    a.abs(STA_ABSX, 0x0200)
+    a.emit(INX)
+    a.br(BNE, "clear_oam")
+    for idx, (y, tile, attr, x) in enumerate(BAND_SPRITES):
+        base = 0x0200 + idx * 4
+        for off, val in enumerate((y, tile, attr, x)):
+            a.imm(LDA_IMM, val)
+            a.abs(STA_ABS, base + off)
+
+
+def build_m141_rom(schedule, chr_rom_size=262144, seed=141):
+    """Builds a synthetic mapper 141 (Sachen 8259A) ROM.
+    https://www.nesdev.org/wiki/Sachen_8259
+
+    When `chr_rom_size == 0`, uses 8 KiB CHR RAM (erratum variant with no CHR banks).
+    Schedule rows: `(ctrl, r0, r1, r2, r3, r4, r7, mid_r0, mid_r4, mid_r7, sx, sy)`.
+    """
+    n = len(schedule)
+    a = Asm(0x8000)
+
+    def sachen(reg, load_val):
+        a.imm(LDA_IMM, reg)
+        a.abs(STA_ABS, 0x4100)
+        load_val()
+        a.abs(STA_ABS, 0x4101)
+
+    a.label("delay_x")
+    a.emit(DEX)
+    a.br(BNE, "delay_x")
+    a.emit(RTS)
+
+    a.label("delay_y_pages")
+    a.imm(LDX_IMM, 0x00)
+    a.abs_label(JSR, "delay_x")
+    a.emit(DEY)
+    a.br(BNE, "delay_y_pages")
+    a.emit(RTS)
+
+    a.label("reset")
+    a.emit(SEI, CLD)
+    a.imm(LDX_IMM, 0xDF)
+    a.emit(TXS)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2000)
+    a.abs(STA_ABS, 0x2001)
+    a.imm(LDA_IMM, 0x40)
+    a.abs(STA_ABS, 0x4017)
+    a.imm(LDA_IMM, 0x00)
+    for zp in range(0x10):
+        a.imm(STA_ZP, zp)
+    # Initialize Sachen regs 0..7 to 0 (vertical mirroring, PRG bank 0).
+    for r in range(8):
+        sachen(r, lambda: a.imm(LDA_IMM, 0x00))
+
+    _emit_init_ppu(a, fill_chr_ram=(chr_rom_size == 0))
+
+    a.abs(BIT_ABS, 0x2002)
+    a.imm(LDA_IMM, CTRL_NMI)
+    a.abs(STA_ABS, 0x2000)
+    a.emit(CLI)
+
+    # Main loop: wait for NMI, optionally perform mid-picture bank & mirroring writes.
+    a.label("main_wait")
+    a.imm(LDA_ZP, 0x02)
+    a.br(BEQ, "main_wait")
+    a.imm(LDA_IMM, 0x00)
+    a.imm(STA_ZP, 0x02)
+
+    a.imm(LDX_ZP, 0x01)
+    a.abs_label(LDA_ABSX, "tbl_mid_r7")
+    a.imm(CMP_IMM, 0xFF)
+    a.br(BEQ, "main_idle")
+    # Wait ~10 pages (~59 PAL / ~71 Dendy / ~100 NTSC lines) into the active picture.
+    a.imm(LDY_IMM, 0x0A)
+    a.abs_label(JSR, "delay_y_pages")
+    a.imm(LDX_ZP, 0x01)
+    sachen(0, lambda: a.abs_label(LDA_ABSX, "tbl_mid_r0"))
+    sachen(1, lambda: (a.abs_label(LDA_ABSX, "tbl_mid_r0"), a.imm(EOR_IMM, 0x03)))
+    sachen(2, lambda: (a.abs_label(LDA_ABSX, "tbl_mid_r0"), a.imm(EOR_IMM, 0x05)))
+    sachen(3, lambda: (a.abs_label(LDA_ABSX, "tbl_mid_r0"), a.imm(EOR_IMM, 0x06)))
+    sachen(4, lambda: a.abs_label(LDA_ABSX, "tbl_mid_r4"))
+    sachen(7, lambda: a.abs_label(LDA_ABSX, "tbl_mid_r7"))
+
+    a.label("main_idle")
+    a.imm(LDA_ZP, 0x02)
+    a.br(BEQ, "main_idle")
+    a.abs_label(JMP_ABS, "main_wait")
+
+    a.label("nmi")
+    a.emit(PHA, TXA, PHA, TYA, PHA)
+    a.abs(LDA_ABS, 0x2002)
+    a.emit(PHA)
+    a.imm(LDX_ZP, 0x00)
+    a.emit(TXA)
+    a.imm(CMP_IMM, 64)
+    a.br(BCC, "save_2002")
+    a.emit(PLA)
+    a.abs_label(JMP_ABS, "after_2002")
+    a.label("save_2002")
+    a.emit(PLA)
+    a.abs(STA_ABSX, 0x07C0)
+    a.label("after_2002")
+
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2001)
+    a.imm(LDA_IMM, 0x02)
+    a.abs(STA_ABS, 0x4014)
+
+    a.imm(LDY_ZP, 0x00)
+    a.imm(INC_ZP, 0x00)
+    a.emit(TYA)
+    a.label("mod_n")
+    a.imm(CMP_IMM, n)
+    a.br(BCC, "idx_ok")
+    a.emit(CLC)
+    a.imm(ADC_IMM, (-n) & 0xFF)
+    a.abs_label(JMP_ABS, "mod_n")
+    a.label("idx_ok")
+    a.emit(TAX)
+    a.imm(STX_ZP, 0x01)
+
+    # Program Sachen 8259A CHR banks (regs 0..4) and mirroring/simple mode (reg 7).
+    sachen(0, lambda: a.abs_label(LDA_ABSX, "tbl_r0"))
+    sachen(1, lambda: a.abs_label(LDA_ABSX, "tbl_r1"))
+    sachen(2, lambda: a.abs_label(LDA_ABSX, "tbl_r2"))
+    sachen(3, lambda: a.abs_label(LDA_ABSX, "tbl_r3"))
+    sachen(4, lambda: a.abs_label(LDA_ABSX, "tbl_r4"))
+    sachen(7, lambda: a.abs_label(LDA_ABSX, "tbl_r7"))
+
+    a.abs_label(LDA_ABSX, "tbl_ctrl")
+    a.abs(STA_ABS, 0x2000)
+    a.abs(BIT_ABS, 0x2002)
+    a.abs_label(LDA_ABSX, "tbl_sx")
+    a.abs(STA_ABS, 0x2005)
+    a.abs_label(LDA_ABSX, "tbl_sy")
+    a.abs(STA_ABS, 0x2005)
+    a.imm(LDA_IMM, 0x1E)
+    a.abs(STA_ABS, 0x2001)
+
+    a.imm(LDA_IMM, 0x01)
+    a.imm(STA_ZP, 0x02)
+    a.emit(PLA, TAY, PLA, TAX, PLA, RTI)
+
+    a.label("irq")
+    a.emit(RTI)
+
+    names = ("ctrl", "r0", "r1", "r2", "r3", "r4", "r7", "mid_r0", "mid_r4", "mid_r7", "sx", "sy")
+    for idx, name in enumerate(names):
+        a.data(f"tbl_{name}", [row[idx] for row in schedule])
+
+    # 32 KiB PRG ROM (single bank, mapped at $8000-$FFFF).
+    prg = a.finish(32768, "nmi", "reset", "irq")
+    if chr_rom_size > 0:
+        chr_data = _tagged_chr(chr_rom_size, seed + 10)
+        return nes2(prg, chr_data, mapper=141, submapper=0)
+    # CHR RAM variant (8 KiB CHR RAM, shift 7 => 64 << 7 = 8192).
+    return nes2(prg, b"", mapper=141, submapper=0, chr_ram_shift=7)
+
+
+class MorePicturesTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = folder.name
+
+    def _path(self, name):
+        return os.path.join(self.folder, name)
+
+    def _run_it(self, rom_path, name, *options):
+        state = self._path(name + ".state")
+        wav = self._path(name + ".wav")
+        done = ratnes(
+            "run", rom_path, "--hash-every", "1",
+            "--save-state", state, "--wav", wav, *options,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        with open(state, "rb") as f:
+            state_bytes = f.read()
+        with open(wav, "rb") as f:
+            wav_bytes = f.read()
+        return done.stdout, state_bytes, wav_bytes
+
+    def _compare(self, rom, frames, *options, min_nmi_frames=1, expect_sprite0_hit=False):
+        rom_path = self._path("board.nes")
+        with open(rom_path, "wb") as f:
+            f.write(rom)
+        opts = ("--frames", str(frames), *options)
+        blocks = self._run_it(rom_path, "blocks", *opts)
+        cycles = self._run_it(
+            rom_path, "cycles", "--coverage", self._path("coverage.txt"), *opts,
+        )
+        self.assertEqual(blocks[1], cycles[1], "console state differs")
+        self.assertEqual(blocks[2], cycles[2], "audio differs")
+        self.assertEqual(blocks[0], cycles[0], "frame picture hashes differ")
+
+        pictures = {part for part in blocks[0].split() if part.startswith(b"sha256=")}
+        self.assertGreater(len(pictures), 2, "expected distinct rendered pictures")
+        ram = _extract_ram(blocks[1])
+        self.assertGreaterEqual(ram[0x00], min_nmi_frames, f"too few NMI frames ({ram[0x00]})")
+        if expect_sprite0_hit:
+            statuses = list(ram[0x7C1 : 0x7C0 + min(frames, 63)])
+            self.assertTrue(any(s & 0x40 for s in statuses), "expected sprite 0 hit ($2002 bit 6)")
+        return ram
+
+    def test_mapper_141_chr_rom_and_chr_ram(self):
+        """Mapper 141 (Sachen 8259A): all CHR bank windows + outer bits, all mirroring/simple modes,
+        mid-picture bank & mirroring writes, 8x8 and 8x16 sprites from both halves, on both CHR ROM
+        (fast path) and CHR RAM (no-banks fallback), across NTSC, PAL, and Dendy."""
+        # (ctrl, r0, r1, r2, r3, r4, r7, mid_r0, mid_r4, mid_r7, sx, sy)
+        schedule = [
+            # 8x8 BG low / spr high, vertical mirroring (r7=0), distinct CHR windows, no mid-write.
+            (CTRL_NMI | CTRL_SPR_HI, 0, 1, 2, 3, 0, 0, 0, 0, 0xFF, 0, 0),
+            # 8x8 BG high / spr low, horizontal mirroring (r7=2), outer CHR r4=3, mid-picture switch!
+            (CTRL_NMI | CTRL_BG_HI, 4, 5, 6, 7, 3, 2, 2, 6, 4, 12, 8),
+            # 8x8 both high, L-shaped mirroring (r7=4: slot != 0), outer CHR r4=5, mid-picture switch!
+            (CTRL_NMI | CTRL_BG_HI | CTRL_SPR_HI, 1, 3, 5, 7, 5, 4, 7, 1, 6, 24, 16),
+            # 8x8 both low, single-screen lower (r7=6), simple mode off -> on mid-picture (r7=1).
+            (CTRL_NMI, 2, 4, 6, 0, 7, 6, 5, 2, 1, 36, 24),
+            # 8x16 sprites (both halves), simple mode on (r7=1: all 4 CHR slots mirror r0, vertical).
+            (CTRL_NMI | CTRL_TALL, 3, 0, 1, 2, 4, 1, 6, 5, 0, 48, 32),
+            # 8x16 sprites + BG high, simple mode off, mid-picture switch to L-shaped mirroring.
+            (CTRL_NMI | CTRL_TALL | CTRL_BG_HI, 7, 6, 5, 4, 2, 0, 1, 7, 4, 60, 40),
+            # 8x16 sprites, all 64 4 KiB banks exercised across r4=6, no mid-write (long multi-line jump).
+            (CTRL_NMI | CTRL_TALL, 0, 2, 4, 6, 6, 2, 0, 0, 0xFF, 8, 4),
+        ]
+        for label, chr_size in (("chr_rom_256k", 262144), ("chr_ram_8k", 0)):
+            rom = build_m141_rom(schedule, chr_rom_size=chr_size, seed=141)
+            extra = 10 if chr_size == 0 else 5
+            for region in ("ntsc", "pal", "dendy"):
+                with self.subTest(variant=label, region=region):
+                    self._compare(
+                        rom, len(schedule) + extra, "--region", region,
+                        min_nmi_frames=len(schedule) + 1,
+                        expect_sprite0_hit=True,
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()

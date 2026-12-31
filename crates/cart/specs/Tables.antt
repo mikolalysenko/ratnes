@@ -71,11 +71,13 @@ latch_tables_sided b h =
         | _ ↦ λ _. refl
     ] h
 
--- Of those with a register file some listen to the picture chip, and one can have pattern RAM without its
--- banks. Some wire the nametables in a way that has no name (`paged_ciram_index`).
+-- Of those with a register file some listen to the picture chip. Mapper 141 has pattern banks only
+-- while pattern ROM is present (`chr_ram_ok`). Some wire the nametables in a way that has no name
+-- (`paged_ciram_index`).
 -- https://www.nesdev.org/wiki/INES_Mapper_095
 -- https://www.nesdev.org/wiki/INES_Mapper_150
 -- https://www.nesdev.org/wiki/Sachen_8259
+-- https://www.nesdev.org/wiki/Sachen_8259#Errata
 abbrev pub paged_tabled : PagedKind → Bool
 paged_tabled kind =
     elim kind [
@@ -84,7 +86,6 @@ paged_tabled kind =
         | PagedKind.M158 ↦ false
         | PagedKind.Vs126 ↦ false
         | PagedKind.Vs127 ↦ false
-        | PagedKind.M141 ↦ false
         | _ ↦ true
     ]
 
@@ -203,8 +204,10 @@ chr_uses_ram c addr = chr_in_ram c.board addr || eqb (length c.rom.chr) 0
 abbrev pub slot_memory : Cart → (addr : ℕ) → List ℕ
 slot_memory c addr = cond (chr_uses_ram c addr) c.chr_ram c.rom.chr
 
--- Whether CHR RAM has whole 1 KiB pages when a board can map pattern slots into it alongside CHR ROM.
+-- Whether CHR RAM has whole 1 KiB pages when a board can map pattern slots into it alongside CHR ROM,
+-- and whether mapper 141 has CHR ROM (its CHR RAM variant wires 8 KiB straight to the PPU).
 -- https://www.nesdev.org/wiki/INES_Mapper_119
+-- https://www.nesdev.org/wiki/Sachen_8259#Errata
 abbrev pub chr_ram_ok : Cart → Bool
 chr_ram_ok c = elim c.board [
     Board.Mmc3x u ↦ elim u.kind [
@@ -212,6 +215,10 @@ chr_ram_ok c = elim c.board [
             not (eqb (length c.chr_ram) 0)
             && eqb (length c.chr_ram % 1024) 0
             && leb (length c.chr_ram) 4294967295
+        | _ ↦ true
+    ]
+    | Board.Paged u ↦ elim u.kind [
+        PagedKind.M141 ↦ not (eqb (length c.rom.chr) 0)
         | _ ↦ true
     ]
     | _ ↦ true
@@ -404,14 +411,20 @@ latch_answers b chr ram a h =
     ] known on
 
 paged_answers : (b : Paged) (chr ram : List ℕ) (a : ℕ) → paged_tabled b.kind ≡ true
+    → (b.kind ≡ PagedKind.M141 → eqb (length chr) 0 ≡ false)
     → paged_ppu_read_chr b chr ram a ≡ read_chr chr ram 1024 (paged_chr_page b (bit_and (a / 1024) 7)) a
-paged_answers b chr ram a h =
+paged_answers b chr ram a h rom =
     elim b.kind as (λ (k : PagedKind). let u = record b { kind = k } in
-        paged_tabled k ≡ true
+        paged_tabled k ≡ true → (k ≡ PagedKind.M141 → eqb (length chr) 0 ≡ false)
         → paged_ppu_read_chr u chr ram a ≡ read_chr chr ram 1024 (paged_chr_page u (bit_and (a / 1024) 7)) a) [
-        PagedKind.M141 ↦ λ bad. absurd (cc only (bad))
-        | _ ↦ λ _. refl
-    ] h
+        PagedKind.M141 ↦ λ _ has.
+            let u : Paged = record b { kind = PagedKind.M141 } in
+            ap (λ (no_rom : Bool).
+                read_chr chr ram 1024
+                    (cond no_rom (bit_and (a / 1024) 7) (paged_chr_page u (bit_and (a / 1024) 7))) a)
+                (has refl)
+        | _ ↦ λ _ _. refl
+    ] h rom
 
 -- The pattern tables are the first eight windows of twelve.
 low_window : (a : ℕ) → a < 8192 → (ntbank_window a ≡ bit_and (a / 1024) 7) × (leb 8 (ntbank_window a) ≡ false)
@@ -486,75 +499,81 @@ ntbank_patterns b chr ram ciram a h small =
 pub pattern_read :
     (c : Cart) (a : ℕ) (ciram : List ℕ)
     → tabled c.board ≡ true
+    → chr_ram_ok c ≡ true
     → a < 8192
     → 0 < length (slot_memory c a)
     → cart_ppu_read_val c a ciram ≡ get_or (slot_memory c a) (cart_chr_place c a) 0
-pattern_read c a ciram hb ha some =
+pattern_read c a ciram hb hok ha some =
     let here : bit_and a 16383 ≡ a = bit_and-two-pow-sub-one 14 a ∙ omega (ha) in
     let low : ltb a 8192 ≡ true = grind (ha) in
     let chr = c.rom.chr in
     let ram = c.chr_ram in
     let P : Board → Type 0 = λ k.
-        0 < length (slot_memory (record c { board = k }) a)
+        chr_ram_ok (record c { board = k }) ≡ true
+        → 0 < length (slot_memory (record c { board = k }) a)
         → cart_ppu_read_val (record c { board = k }) a ciram
             ≡ get_or (slot_memory (record c { board = k }) a)
                 (chr_place k (length (slot_memory (record c { board = k }) a)) a) 0 in
     elim c.board as (λ k. tabled k ≡ true → P k) [
-        Board.Nrom ↦ λ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
-        | Board.Mmc1 b ↦ λ _ s.
+        Board.Nrom ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
+        | Board.Mmc1 b ↦ λ _ _ s.
             let e : Bool = eqb (bit_and b.control 16) 0 in
             let x : ℕ = bit_and b.chr_bank0 30 / 2 in
             let y : ℕ = bit_and (cond (ltb a 4096) b.chr_bank0 b.chr_bank1) 31 in
             rw (here, low) (two-ways chr ram e x y a ∙ read-place chr ram (cond e 8192 4096) (cond e x y) a s)
-        | Board.Uxrom _ ↦ λ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
-        | Board.Cnrom b ↦ λ _ s. rw (here, low) (read-place chr ram 8192 b.bank a s)
-        | Board.Mmc3 b ↦ λ _ s. rw (here, low) (read-place chr ram 1024 (mmc3_chr_bank b a) a s)
-        | Board.Axrom _ ↦ λ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
-        | Board.Bnrom _ ↦ λ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
-        | Board.Nina001 b ↦ λ _ s.
+        | Board.Uxrom _ ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
+        | Board.Cnrom b ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 b.bank a s)
+        | Board.Mmc3 b ↦ λ _ _ s. rw (here, low) (read-place chr ram 1024 (mmc3_chr_bank b a) a s)
+        | Board.Axrom _ ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
+        | Board.Bnrom _ ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
+        | Board.Nina001 b ↦ λ _ _ s.
             rw (here, low) (read-place chr ram 4096 (cond (ltb a 4096) b.chr_bank0 b.chr_bank1) a s)
-        | Board.Gxrom b ↦ λ _ s. rw (here, low) (read-place chr ram 8192 b.chr_bank a s)
-        | Board.ColorDreams b ↦ λ _ s. rw (here, low) (read-place chr ram 8192 b.chr_bank a s)
-        | Board.Cprom b ↦ λ _ s. rw (here, low) (read-place chr ram 4096 (cond (ltb a 4096) 0 b.chr_bank) a s)
-        | Board.Camerica _ ↦ λ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
-        | Board.Irem78 b ↦ λ _ s. rw (here, low) (read-place chr ram 8192 b.chr_bank a s)
-        | Board.Unrom180 _ ↦ λ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
-        | Board.Latch b ↦ λ h s.
+        | Board.Gxrom b ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 b.chr_bank a s)
+        | Board.ColorDreams b ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 b.chr_bank a s)
+        | Board.Cprom b ↦ λ _ _ s. rw (here, low) (read-place chr ram 4096 (cond (ltb a 4096) 0 b.chr_bank) a s)
+        | Board.Camerica _ ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
+        | Board.Irem78 b ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 b.chr_bank a s)
+        | Board.Unrom180 _ ↦ λ _ _ s. rw (here, low) (read-place chr ram 8192 0 a s)
+        | Board.Latch b ↦ λ h _ s.
             rw (here, low)
                 (latch_answers b chr ram a h
                 ∙ read-place chr ram (latch_unit b.kind) (latch_table_bank b a) a s)
-        | Board.Multi b ↦ λ _ s.
+        | Board.Multi b ↦ λ _ _ s.
             rw (here, low) (read-place chr ram 8192 (multi_chr_bank b) a s)
-        | Board.Paged b ↦ λ h s.
+        | Board.Paged b ↦ λ h ok s.
+            let has : b.kind ≡ PagedKind.M141 → eqb (length chr) 0 ≡ false = λ e.
+                off_is (eqb (length chr) 0)
+                    (subst (λ (k : PagedKind).
+                        chr_ram_ok (record c { board = Board.Paged (record b { kind = k }) }) ≡ true) e ok) in
             rw (here, low)
-                (paged_answers b chr ram a h
+                (paged_answers b chr ram a h has
                 ∙ read-place chr ram 1024 (paged_chr_page b (bit_and (a / 1024) 7)) a s)
-        | Board.Vrc24 b ↦ λ _ s. rw (here, low) (read-place chr ram 1024 (vrc24_chr_bank b a) a s)
-        | Board.Fcg b ↦ λ _ s.
+        | Board.Vrc24 b ↦ λ _ _ s. rw (here, low) (read-place chr ram 1024 (vrc24_chr_bank b a) a s)
+        | Board.Fcg b ↦ λ _ _ s.
             let e : Bool = fcg_plain_chr b in
             let y : ℕ = fcg_reg b (bit_and (a / 1024) 7) in
             rw (here, low) (two-sizes chr ram e 0 y a ∙ read-place chr ram (cond e 8192 1024) (cond e 0 y) a s)
-        | Board.Fme7 b ↦ λ _ s.
+        | Board.Fme7 b ↦ λ _ _ s.
             rw (here, low) (read-place chr ram 1024 (get_or b.chr_banks (bit_and (a / 1024) 7) 0) a s)
-        | Board.Ntbank b ↦ λ h s.
+        | Board.Ntbank b ↦ λ h _ s.
             rw (here, low)
                 (ntbank_patterns b chr ram ciram a h ha
                 ∙ read-place chr ram 1024 (ntbank_page b (bit_and (a / 1024) 7)) a s)
-        | Board.Mmc1Multi b ↦ λ _ s.
+        | Board.Mmc1Multi b ↦ λ _ _ s.
             rw (here, low) (read-place chr ram 4096 (mmc1multi_chr_page b (bit_and (a / 4096) 1)) a s)
-        | Board.Txsrom b ↦ λ _ s.
+        | Board.Txsrom b ↦ λ _ _ s.
             rw (here, low) (read-place chr ram 1024 (bit_and (mmc3_chr_bank b.mmc3 a) 127) a s)
         | Board.Mmc3x b ↦ λ h.
             let page : ℕ = mmc3_chr_bank b.mmc3 a in
             elim b.kind as (λ (k : Mmc3xKind). let u = record b { kind = k } in
                 mmc3x_tabled k ≡ true → P (Board.Mmc3x u)) [
-                Mmc3xKind.M37 ↦ λ _ s.
+                Mmc3xKind.M37 ↦ λ _ _ s.
                     rw (here, low)
                         (read-place chr ram 1024 (bit_or (bit_and page 127) (bit_and (mmc3x_reg b 0) 4 * 32)) a s)
-                | Mmc3xKind.M47 ↦ λ _ s.
+                | Mmc3xKind.M47 ↦ λ _ _ s.
                     rw (here, low)
                         (read-place chr ram 1024 (bit_or (bit_and page 127) (bit_and (mmc3x_reg b 0) 1 * 128)) a s)
-                | Mmc3xKind.M119 ↦ λ _ s.
+                | Mmc3xKind.M119 ↦ λ _ _ s.
                     let u : Mmc3x = record b { kind = Mmc3xKind.M119 } in
                     elim (either (eqb (bit_and page 64) 0)) [
                         inl rom ↦
@@ -572,10 +591,10 @@ pattern_read c a ciram hb ha some =
                                 subst (λ (xs : List ℕ). 0 < length xs) m s in
                             rw (here, low, in_ram) (read-place [] ram 1024 page a s1)
                     ]
-                | _ ↦ λ bad _. absurd (cc only (bad))
+                | _ ↦ λ bad _ _. absurd (cc only (bad))
             ] h
-        | _ ↦ λ bad _. absurd (cc only (bad))
-    ] hb some
+        | _ ↦ λ bad _ _. absurd (cc only (bad))
+    ] hb hok some
 
 -- ============================================================================
 -- Pages
