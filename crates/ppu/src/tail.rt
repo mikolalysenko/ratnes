@@ -1,0 +1,177 @@
+//! Four dots in one step between the picture of a line and its end.
+//!
+//! After dot 256 the chip fetches the next line's sprites, its first two tiles, and a name twice for nothing.
+//! It all goes in fours: two addresses, and a read after each. Within four dots the address line that some
+//! boards count changes at the first at most, so what the processor does meanwhile can come after them.
+//! https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+#![dialect(Rust)]
+
+use cart::Cart;
+use super::{background, line, many, pixel, sprites, timing, Ppu, Video};
+
+/// How many dots one step has.
+pub const DOTS: u16 = 4;
+
+/// Whether such a step can begin at the present dot.
+pub fn ready(ppu: &Ppu) -> bool
+    ensures sem { result ≡ true → specs.TailReady ppu.now }
+{
+    let dot = ppu.dot;
+    dot >= 257 && dot & 3 == 1 && dot <= 337 && ppu.scanline < 240 && ppu.rendering_active
+        && ppu.spr.eval_copy_step == 0 && in_turn(ppu, dot) && many::settled(ppu)
+}
+
+/// Whether the second OAM is read where the sprite name fetches have come to.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn in_turn(ppu: &Ppu, dot: u16) -> bool
+    requires dot { (257 ≤ dot) × (dot ≤ 337) }
+    ensures sem {
+        result ≡ true →
+        (dot ≤ 320 → bit_and dot 7 ≡ 1 →
+            (ppu.now.spr.oam2_overflow ≡ false)
+            × (ppu.now.spr.oam2_addr ≡ ((dot - 257) / 8) * 4))
+    }
+{
+    dot > 320 || dot & 7 != 1
+        || !ppu.spr.oam2_overflow && ppu.spr.oam2_addr as u16 == ((dot - 257) >> 3) * 4
+}
+
+/// The next four dots.
+pub fn run(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video)
+    requires ready { specs.TailReady ppu.old }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick 4 ppu.old cart.old video.old }
+{
+    step(ppu, cart, video);
+    many::decay(ppu, DOTS as u32);
+}
+
+/// The next four dots without the decay of the I/O latch.
+fn step(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video)
+    requires ready { specs.TailReady ppu.old }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.tail_step_spec ppu.old cart.old video.old }
+{
+    let dot = ppu.dot;
+    ppu.sprite_overflow = ppu.sprite_overflow || ppu.sprite_overflow_pending;
+    ppu.sprite_overflow_pending = false;
+    if dot > 336 {
+        ends(ppu, cart);
+    } else if dot > 320 {
+        tiles(ppu, dot, cart);
+    } else if dot & 7 == 1 {
+        names(ppu, dot, cart, video);
+    } else {
+        pattern(ppu, dot, cart);
+    }
+}
+
+/// The first half of a sprite's eight dots: two names that nothing is drawn with, while the sprite's four
+/// bytes come out of the second OAM.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn names(ppu: &mut Ppu, dot: u16, cart: &mut Cart, video: &mut Video)
+    requires line { ppu.old.scanline < 240 }
+    requires on { ppu.old.rendering_active ≡ true }
+    requires dot { (257 ≤ dot) × (dot ≤ 320) }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.tail_names_spec ppu.old dot cart.old video.old }
+{
+    let i = ((dot - 257) >> 3) as usize;
+    if dot == 257 {
+        pixel::leave(ppu, video);
+        ppu.spr.is_zero[0] = ppu.spr.sprite0_in_next;
+    }
+    ppu.oam_addr = 0;
+    background::names_ale(ppu, cart);
+    if dot == 257 {
+        timing::copy_horizontal(ppu);
+    }
+    ppu.bg.latch_nt = background::names_read(ppu, cart);
+    background::names_ale(ppu, cart);
+    let _ = background::names_read(ppu, cart);
+    ppu.pixel.own = pixel::own_address(ppu);
+    let y = ppu.spr.secondary_oam[i * 4];
+    let attr = ppu.spr.secondary_oam[i * 4 + 2] & 0xE3;
+    let x = ppu.spr.secondary_oam[i * 4 + 3];
+    ppu.spr.fetch_row = sprites::row_of(ppu.scanline, y, ppu.ctrl_out, false);
+    ppu.spr.fetch_tile = ppu.spr.secondary_oam[i * 4 + 1];
+    ppu.spr.fetch_attr = attr;
+    ppu.spr.attr[i] = attr;
+    ppu.spr.x[i] = x;
+    ppu.spr.oam_read_latch = x;
+    ppu.spr.oam2_addr = (i * 4 + 3) as u8;
+    ppu.dot = dot + DOTS;
+}
+
+/// The other half: the sprite's two pattern bytes.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn pattern(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
+    requires dot { (257 ≤ dot) × (dot ≤ 320) }
+    ensures sem { (ppu.new, cart.new) ≡ specs.tail_pattern_spec ppu.old dot cart.old }
+{
+    let i = ((dot - 257) >> 3) as usize;
+    ppu.oam_addr = 0;
+    let at = sprites::pattern_addr(ppu);
+    background::bus_ale(ppu, at, cart);
+    let lo = background::bus_read(ppu, at, cart);
+    background::bus_ale(ppu, at + 8, cart);
+    let hi = background::bus_read(ppu, at + 8, cart);
+    let shown = ppu.spr.fetch_row < sprites::TALLEST;
+    ppu.spr.pat_lo[i] = if shown { line::turned(lo, ppu.spr.fetch_attr) } else { 0 };
+    ppu.spr.pat_hi[i] = if shown { line::turned(hi, ppu.spr.fetch_attr) } else { 0 };
+    ppu.pixel.own = pixel::own_address(ppu);
+    sprites::show_secondary(ppu);
+    sprites::inc_oam2_addr(ppu);
+    ppu.dot = dot + DOTS;
+}
+
+/// Half of one of the next line's first two tiles.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_321-336
+fn tiles(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
+    requires dot { (321 ≤ dot) × (dot ≤ 336) }
+    ensures sem { (ppu.new, cart.new) ≡ specs.tail_tiles_spec ppu.old dot cart.old }
+{
+    ppu.pixel.own = pixel::own_address(ppu);
+    background::shift(ppu);
+    background::fetch_step(ppu, dot, cart);
+    background::shift(ppu);
+    background::fetch_step(ppu, dot + 1, cart);
+    background::shift(ppu);
+    background::fetch_step(ppu, dot + 2, cart);
+    background::shift(ppu);
+    background::fetch_step(ppu, dot + 3, cart);
+    rest(ppu, dot & 7 == 1);
+    ppu.dot = dot + DOTS;
+}
+
+/// The last four dots of the line: a name is fetched twice, and the sprites' counters begin.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_337-340
+fn ends(ppu: &mut Ppu, cart: &mut Cart)
+    requires line { ppu.old.scanline < 240 }
+    ensures sem { (ppu.new, cart.new) ≡ specs.tail_ends_spec ppu.old cart.old }
+{
+    ppu.pixel.own = pixel::own_address(ppu);
+    background::names_ale(ppu, cart);
+    ppu.bg.latch_nt = background::names_read(ppu, cart);
+    background::names_ale(ppu, cart);
+    let _ = background::names_read(ppu, cart);
+    rest(ppu, true);
+    sprites::apply_counting_reset(ppu);
+    ppu.scanline += 1;
+    ppu.dot = 0;
+}
+
+/// The second OAM stands still, and what it shows is looked at as a sprite's line where one is due.
+fn rest(ppu: &mut Ppu, row: bool)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.tail_rest ppu.old row }
+{
+    sprites::show_secondary(ppu);
+    if row {
+        let y = ppu.spr.oam_read_latch;
+        ppu.spr.fetch_row = sprites::row_of(ppu.scanline, y, ppu.ctrl_out, false);
+        ppu.spr.fetch_tile = y;
+    }
+}

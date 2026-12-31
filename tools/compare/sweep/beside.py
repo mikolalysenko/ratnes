@@ -15,6 +15,7 @@ dot_offset and alignment (where the clocks stand at power-on; on PAL Mesen's pla
 reset_point, reset_half (0 or 1: which half of an APU cycle a reset falls in) and reset_dot_offset
 (which dot of a CPU cycle the PPU restarts at). Mesen 2.1.1 restarts both clocks from the same place
 at every reset, wherever they stood: beside its traces that is reset_dot_offset 1 and reset_half 0.
+unexpected_dmc_reload 0 is an earlier chip, without a second DMA after a late sample byte, as Mesen has it.
 early_input true gives the machine a frame's input from the CPU cycle on that contains dot 0 of line
 241, where Mesen takes it (its setting InputScanline), and not from the cycle after the frame's end:
 *Dragon Warrior IV* ends the controllers' strobe between the two. No console knows this moment: a
@@ -181,8 +182,10 @@ def play(task):
                     run.get("region", "ntsc"), "fill", 0, run["alignment"], 0xEE, 0xFF,
                     run.get("get_first"), run.get("dot_offset")))
             options = ["--movie", header, "--force"]
-        if run.get("reset_dot_offset") is not None:
-            options += ["--reset-dot-offset", str(run["reset_dot_offset"])]
+        for key, option in (("reset_dot_offset", "--reset-dot-offset"),
+                            ("unexpected_dmc_reload", "--power-on-unexpected-dmc-reload")):
+            if run.get(key) is not None:
+                options += [option, str(run[key])]
         machine = Machine(ratnes, rom, run.get("region", "ntsc"), options)
         player = Player(machine, pad.frames, run, n, os.path.join(scratch, "last.state"))
         slow = run.get("slow") or run.get("early_input")

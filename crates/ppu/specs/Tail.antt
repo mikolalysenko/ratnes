@@ -1,0 +1,1664 @@
+-- Four dots in one step between the picture of a line and its end (`src/tail.rt`).
+--
+-- From dot 257 to 340 of a visible line with rendering on, everything happens in
+-- four-dot blocks of two bus fetches (ALE, READ, ALE, READ) at a constant A12 level:
+-- - dots 257 + 8*i .. 260 + 8*i: two dummy nametable fetches while OAM shows the four
+--   bytes of sprite `i` (plus `last_pixels` and `copy_horizontal` at dot 257);
+-- - dots 261 + 8*i .. 264 + 8*i: the two pattern bytes of sprite `i`;
+-- - dots 321, 325, 329, 333: four dots of the next line's first two background tiles;
+-- - dot 337: two unused nametable fetches and the counting reset at line end.
+--
+-- `tail_step_is_dots` proves equivalence with `iter_dot 4`, `tail_run_is_ticks` adds
+-- the 4-dot I/O latch decay (`iter_tick 4`), and `tail_four_dots` exposes the
+-- constant-A12 ALE/READ/ALE/READ structure (`FourDots`) for boards that count.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_321-336
+-- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_337-340
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.ppu.specs.Background use
+    at_addr, bg_ale_body, bg_bus_ale, bg_bus_read, bg_fetch_body, bg_fetch_step, bg_names_ale,
+    bg_names_ale_body, bg_names_read, bg_read_body, bg_shift, bus_only, nt_addr
+from Rattle.ppu.specs.Choice use
+    and_false, below_eight, cond_holds, cond_off, cond_on, cond_out, elim_bool, eqb_no, eqb_yes, leb_no,
+    leb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Columns use
+    bus_address, byte_on_bus, fetch_after, fetch_on_bus, fetch_place, fits_bus, latched,
+    nt_addr_small, on_bus, on_bus_twice, place_of, tile_addr, tile_addr_high
+from Rattle.ppu.specs.Commute use
+    iter_dot, iter_dot_suc, iter_dot_zero, settled_is_idle, ticks_are_dots
+from Rattle.ppu.specs.Ends use
+    EndAt, end_dot_on_bus, end_of_line, in_picture, restart_shots, restarted, take_names,
+    unused_names
+from Rattle.ppu.specs.Levels use
+    a12_attributes, a12_name, a12_sprite_high, a12_tile, a12_tile_high
+from Rattle.ppu.specs.Line use turned
+from Rattle.ppu.specs.Lines use peeked
+from Rattle.ppu.specs.Loads use entry_byte, last_pixels, leave_dot, shown_bits
+from Rattle.ppu.specs.Many use decay_dots, decay_dots_zero, iter_tick, owned, ppu_dot, settled
+from Rattle.ppu.specs.Pixel use
+    pixel_background, pixel_colored, pixel_own_address, pixel_sprite, pixel_step, pixel_step_body
+from Rattle.ppu.specs.Ppu use
+    line_only, ppu_sprite_fetch_body, ppu_tick_sprite_fetch, ppu_tick_visible, ppu_visible_body
+from Rattle.ppu.specs.Sprites use
+    spr_apply_counting_reset, spr_counting_reset_steps, spr_fetch_body, spr_fetch_oam_body,
+    spr_inc_oam2_addr, spr_latch_row, spr_pattern_addr, spr_pattern_body, spr_row_of,
+    spr_secondary_byte, spr_show_secondary, sprite_pattern_addr
+from Rattle.ppu.specs.Timing use copy_horizontal, lines_for
+from Rattle.ppu.specs.Units use
+    ahead_dot, ahead_dots, chip, chip_settled, fetch_dot, fetch_dots, fetched_in_chip,
+    horizontal_v, peek_step, raise, reloaded_v, row_from, row_settled, settled_is_chip, sprite_dot,
+    sprite_dots, visible_dot, visible_dot_reload
+from Rattle.ppu.specs.Watch use a12, tiles_high
+from Rattle.ppu.types use Ppu, Video
+from RattleGenerated.Prelude use
+    Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌
+from native.Bits use bit_and-le_right, bit_and-two-pow-sub-one
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, set
+from std.Bool use true≢false
+from std.Logic use inl, ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- Precondition and functional specs matching `src/tail.rt`
+-- ============================================================================
+
+-- Whether a four-dot tail step can begin at `p`.
+abbrev pub TailReady : Ppu → Type 0
+TailReady p =
+  (257 ≤ p.dot)
+  × (bit_and p.dot 3 ≡ 1)
+  × (p.dot ≤ 337)
+  × (p.scanline < 240)
+  × (p.rendering_active ≡ true)
+  × (p.spr.eval_copy_step ≡ 0)
+  × (p.dot ≤ 320 → bit_and p.dot 7 ≡ 1 →
+      (p.spr.oam2_overflow ≡ false) × (p.spr.oam2_addr ≡ ((p.dot - 257) / 8) * 4))
+  × (settled p ≡ true)
+
+abbrev pub tail_rest : Ppu → Bool → Ppu
+tail_rest ppu row =
+  let q = spr_show_secondary ppu in
+  cond row
+    (record q { spr = record q.spr {
+      fetch_row = spr_row_of q.scanline q.spr.oam_read_latch q.ctrl_out false;
+      fetch_tile = q.spr.oam_read_latch;
+    } })
+    q
+
+abbrev pub tail_names_spec : Ppu → ℕ → Cart → Video → (Ppu × Cart × Video)
+tail_names_spec ppu dot c vid =
+  let i = (dot - 257) / 8 in
+  let first = eqb dot 257 in
+  let lv = cond first (last_pixels ppu vid) (ppu, vid) in
+  let p0 = cond first
+    (record lv.0 { spr = record lv.0.spr { is_zero = set lv.0.spr.is_zero 0 lv.0.spr.sprite0_in_next } })
+    lv.0 in
+  let p1 = record p0 { oam_addr = 0 } in
+  let r1 = bg_names_ale p1 c in
+  let p2 = cond first (copy_horizontal r1.0) r1.0 in
+  let r2 = bg_names_read p2 r1.1 in
+  let p3 = record r2.0 { bg = record r2.0.bg { latch_nt = r2.2 } } in
+  let r3 = bg_names_ale p3 r2.1 in
+  let r4 = bg_names_read r3.0 r3.1 in
+  let q = r4.0 in
+  let y = get_or q.spr.secondary_oam (i * 4) 0 in
+  let tile = get_or q.spr.secondary_oam (i * 4 + 1) 0 in
+  let attr = bit_and (get_or q.spr.secondary_oam (i * 4 + 2) 0) 227 in
+  let x = get_or q.spr.secondary_oam (i * 4 + 3) 0 in
+  (record q {
+     dot = dot + 4;
+     pixel = record q.pixel { own = pixel_own_address q };
+     spr = record q.spr {
+       fetch_row = spr_row_of q.scanline y q.ctrl_out false;
+       fetch_tile = tile;
+       fetch_attr = attr;
+       attr = set q.spr.attr i attr;
+       x = set q.spr.x i x;
+       oam_read_latch = x;
+       oam2_addr = (i * 4 + 3) % 256;
+     };
+   }, r4.1, lv.1)
+
+abbrev pub tail_pattern_spec : Ppu → ℕ → Cart → (Ppu × Cart)
+tail_pattern_spec ppu dot c =
+  let i = (dot - 257) / 8 in
+  let p0 = record ppu { oam_addr = 0 } in
+  let at = spr_pattern_addr p0 in
+  let r1 = bg_bus_ale p0 at c in
+  let r2 = bg_bus_read r1.0 at r1.1 in
+  let r3 = bg_bus_ale r2.0 (at + 8) r2.1 in
+  let r4 = bg_bus_read r3.0 (at + 8) r3.1 in
+  let q = r4.0 in
+  let shown = ltb q.spr.fetch_row 16 in
+  let p1 = record q {
+    pixel = record q.pixel { own = pixel_own_address q };
+    spr = record q.spr {
+      pat_lo = set q.spr.pat_lo i (cond shown (turned r2.2 q.spr.fetch_attr) 0);
+      pat_hi = set q.spr.pat_hi i (cond shown (turned r4.2 q.spr.fetch_attr) 0);
+    };
+  } in
+  let p2 = spr_inc_oam2_addr (spr_show_secondary p1) in
+  (record p2 { dot = dot + 4 }, r4.1)
+
+abbrev pub tail_tiles_spec : Ppu → ℕ → Cart → (Ppu × Cart)
+tail_tiles_spec ppu dot c =
+  let p0 = record ppu { pixel = record ppu.pixel { own = pixel_own_address ppu } } in
+  let r1 = bg_fetch_step (bg_shift p0) dot c in
+  let r2 = bg_fetch_step (bg_shift r1.0) (dot + 1) r1.1 in
+  let r3 = bg_fetch_step (bg_shift r2.0) (dot + 2) r2.1 in
+  let r4 = bg_fetch_step (bg_shift r3.0) (dot + 3) r3.1 in
+  let p5 = tail_rest r4.0 (eqb (bit_and dot 7) 1) in
+  (record p5 { dot = dot + 4 }, r4.1)
+
+abbrev pub tail_ends_spec : Ppu → Cart → (Ppu × Cart)
+tail_ends_spec ppu c =
+  let p0 = record ppu { pixel = record ppu.pixel { own = pixel_own_address ppu } } in
+  let r1 = bg_names_ale p0 c in
+  let r2 = bg_names_read r1.0 r1.1 in
+  let p2 = record r2.0 { bg = record r2.0.bg { latch_nt = r2.2 } } in
+  let r3 = bg_names_ale p2 r2.1 in
+  let r4 = bg_names_read r3.0 r3.1 in
+  let p5 = spr_apply_counting_reset (tail_rest r4.0 true) in
+  (record p5 { scanline = p5.scanline + 1; dot = 0 }, r4.1)
+
+abbrev pub tail_step_spec : Ppu → Cart → Video → (Ppu × Cart × Video)
+tail_step_spec ppu c vid =
+  let dot = ppu.dot in
+  let p = raise ppu in
+  cond (ltb 336 dot)
+    (let r = tail_ends_spec p c in (r.0, r.1, vid))
+  (cond (ltb 320 dot)
+    (let r = tail_tiles_spec p dot c in (r.0, r.1, vid))
+  (cond (eqb (bit_and dot 7) 1)
+    (tail_names_spec p dot c vid)
+    (let r = tail_pattern_spec p dot c in (r.0, r.1, vid))))
+
+-- Four dots consisting of two constant-A12 bus fetches (ALE, READ, ALE, READ).
+abbrev pub FourDots : Ppu → Video → Type 0
+FourDots p vid =
+  (high : Bool)
+  × (a0 a1 : ℕ) × (a2 a3 : ℕ → ℕ)
+  × (p1 : Ppu) × (v1 : Video)
+  × (p2 : ℕ → Ppu) × (v2 : Video)
+  × (p3 : ℕ → Ppu) × (v3 : ℕ → Video)
+  × (p4 : ℕ → ℕ → Ppu) × (v4 : ℕ → Video)
+  × (a12 a0 ≡ high)
+  × (a12 a1 ≡ high)
+  × ((b1 : ℕ) → a12 (a2 b1) ≡ high)
+  × ((b1 : ℕ) → a12 (a3 b1) ≡ high)
+  × (p1.addr_latch < 256)
+  × ((b1 : ℕ) → (p3 b1).addr_latch < 256)
+  × ((c : Cart) → ppu_dot p c vid ≡ (p1, on_bus true a0 p c, v1))
+  × ((c : Cart) → ppu_dot p1 c v1 ≡ (p2 (byte_on_bus false a1 p1 c), on_bus false a1 p1 c, v2))
+  × ((b1 : ℕ) (c : Cart) → ppu_dot (p2 b1) c v2 ≡ (p3 b1, on_bus true (a2 b1) (p2 b1) c, v3 b1))
+  × ((b1 : ℕ) (c : Cart) →
+      ppu_dot (p3 b1) c (v3 b1) ≡ (p4 b1 (byte_on_bus false (a3 b1) (p3 b1) c), on_bus false (a3 b1) (p3 b1) c, v4 b1))
+
+-- ============================================================================
+-- Small shared helpers
+-- ============================================================================
+
+pub lines_for_gt_240 : (r : Region) → 240 < lines_for r
+lines_for_gt_240 Ntsc = omega
+lines_for_gt_240 Pal = omega
+lines_for_gt_240 Dendy = omega
+
+latch-small : (a : ℕ) → bit_and (bit_and a 16383) 255 < 256
+latch-small a = omega (bit_and-le_right (bit_and a 16383) 255)
+
+dot-raise : (p : Ppu) (c : Cart) (vid : Video) → ppu_dot (raise p) c vid ≡ ppu_dot p c vid
+unfolding ppu_dot
+dot-raise _ _ _ = refl
+
+iter-dot-raise : (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → iter_dot (suc n) (raise p) c vid ≡ iter_dot (suc n) p c vid
+unfolding iter_dot
+iter-dot-raise n p c vid =
+  ap (λ (r : Ppu × Cart × Video). iter_dot n r.0 r.1 r.2) (dot-raise p c vid)
+
+link :
+  (n : ℕ) (x y : Ppu × Cart × Video) → ppu_dot x.0 x.1 x.2 ≡ y →
+  iter_dot (suc n) x.0 x.1 x.2 ≡ iter_dot n y.0 y.1 y.2
+link n x y h = iter_dot_suc n x.0 x.1 x.2 ∙ ap (λ (r : Ppu × Cart × Video). iter_dot n r.0 r.1 r.2) h
+
+mod4-is-1 : (d : ℕ) → bit_and d 3 ≡ 1 → d % 4 ≡ 1
+mod4-is-1 d h = sym (bit_and-two-pow-sub-one 2 d) ∙ h
+
+mod8-split : (d : ℕ) → bit_and d 3 ≡ 1 → bit_and d 7 ≢ 1 → bit_and d 7 ≡ 5
+mod8-split d h4 h8 =
+  let m4 : d % 4 ≡ 1 = mod4-is-1 d h4 in
+  let m8 : bit_and d 7 ≡ d % 8 = bit_and-two-pow-sub-one 3 d in
+  omega (m4, m8, h8)
+
+-- ============================================================================
+-- Case 1: Ends (dot 337..340)
+-- ============================================================================
+
+counted-in-chip :
+  (n i : ℕ) (p : Ppu) (d : ℕ) (e f s : Ppu) →
+  spr_counting_reset_steps n i (chip p d e f s) ≡ chip p d e f (spr_counting_reset_steps n i s)
+counted-in-chip zero _ _ _ _ _ _ = refl
+counted-in-chip (suc n) i p d e f s =
+  let act = eqb (get_or s.spr.x i 0) 0 in
+  counted-in-chip n (i + 1) p d e f (record s { spr = record s.spr { active = set s.spr.active i act } })
+
+ends-body :
+  (p : Ppu) (c : Cart) →
+  let e = record (raise p) { spr = record p.spr { eval_copy_step = 0 } } in
+  let q = chip p 337 e p p in
+  let r = unused_names q c in
+  tail_ends_spec q c
+    ≡ (chip (record q { scanline = q.scanline + 1 }) 0 (restarted (peeked q)) (take_names q r.0) (restart_shots q), r.1)
+unfolding bg_names_ale_body bg_ale_body bg_read_body
+ends-body p c =
+  let e = record (raise p) { spr = record p.spr { eval_copy_step = 0 } } in
+  let q = chip p 337 e p p in
+  let a = nt_addr p.v in
+  let fits : bit_and a 16383 ≡ a = fits_bus a (nt_addr_small p.v) in
+  let at = bit_or (bit_and a 16128) (bit_and (bit_and a 16383) 255) in
+  let bus : at ≡ a = bus_address a ∙ fits in
+  let bus14 : bit_and at 16383 ≡ a = ap (λ x. bit_and x 16383) bus ∙ fits in
+  let c1 = cart_ppu_addr c a in
+  let nt1 = cart_ppu_read_val c1 a p.ciram in
+  let c2 = cart_ppu_read_state c1 a in
+  let c3 = cart_ppu_addr c2 a in
+  let nt2 = cart_ppu_read_val c3 a p.ciram in
+  let c4 = cart_ppu_read_state c3 a in
+  let f = take_names q (nt1, nt2) in
+  let step1 :
+    (let p0 = record q { pixel = record q.pixel { own = pixel_own_address q } } in
+     let r1 = bg_names_ale p0 c in
+     let r2 = bg_names_read r1.0 r1.1 in
+     let p2 = record r2.0 { bg = record r2.0.bg { latch_nt = r2.2 } } in
+     let r3 = bg_names_ale p2 r2.1 in
+     bg_names_read r3.0 r3.1)
+    ≡ (chip p 337 e f p, c4, nt2) =
+    λ k.
+      let a1 = fits k in
+      let at1 = bus k in
+      let at14 = bus14 k in
+      let d1 = cart_ppu_addr c a1 in
+      let b1 = cart_ppu_read_val d1 at1 p.ciram in
+      let d2 = cart_ppu_read_state d1 at14 in
+      let d3 = cart_ppu_addr d2 a1 in
+      let b2 = cart_ppu_read_val d3 at1 p.ciram in
+      let d4 = cart_ppu_read_state d3 at14 in
+      (chip p 337 e
+        (record p {
+          addr_latch = bit_and a1 255;
+          bus_data = b2;
+          pixel = record p.pixel { own = pixel_own_address p };
+          bg = record p.bg { latch_nt = b1; addr_high = (at1 / 256) % 256 };
+        }) p, d4, b2) in
+  let finish : (Ppu × Cart × ℕ) → (Ppu × Cart) = λ r4.
+    let p5 = spr_apply_counting_reset (tail_rest r4.0 true) in
+    (record p5 { scanline = p5.scanline + 1; dot = 0 }, r4.1) in
+  let reset_eq :
+    spr_apply_counting_reset (chip p 337 (peeked q) f p)
+      ≡ chip p 337 (restarted (peeked q)) f (restart_shots q) =
+    let fin : Ppu → Ppu = λ y.
+      let y1 = record y { spr = record y.spr { oam2_addr = 0; oam2_overflow = false } } in
+      record y1 { spr = record y1.spr { counting_reset_pending = false } } in
+    ap fin (counted-in-chip 8 0 p 337 (peeked q) f p) in
+  ap finish step1
+  ∙ (λ k. (record (reset_eq k) { scanline = (reset_eq k).scanline + 1; dot = 0 }, c4))
+
+ends-eq :
+  (p : Ppu) (c : Cart) (vid : Video) → TailReady p → p.dot ≡ 337 →
+  let r = tail_ends_spec (raise p) c in
+  (r.0, r.1, vid) ≡ iter_dot 4 p c vid
+ends-eq p c vid hr hd =
+  let e = record (raise p) { spr = record p.spr { eval_copy_step = 0 } } in
+  let q = chip p 337 e p p in
+  let same_p : raise p ≡ q =
+    settled_is_chip (raise p) hr.7 hr.4
+    ∙ (λ k. chip p (hd k) (record (raise p) { spr = record p.spr { eval_copy_step = hr.5 k } }) p p) in
+  let eol = end_of_line q c vid (chip_settled p 337 e p p) refl hr.3 refl in
+  (λ k. let r = tail_ends_spec (same_p k) c in (r.0, r.1, vid))
+  ∙ (λ k. let r = ends-body p c k in (r.0, r.1, vid))
+  ∙ sym eol
+  ∙ ap (λ x. iter_dot 4 x c vid) (sym same_p)
+  ∙ iter-dot-raise 3 p c vid
+
+ends-four-dots : (p : Ppu) (vid : Video) → TailReady p → p.dot ≡ 337 → FourDots p vid
+ends-four-dots p vid hr hd =
+  let hs = hr.7 in
+  let on = hr.4 in
+  let hl = hr.3 in
+  let at0 : EndAt 337 p = ((λ e. absurd (true≢false e)), (λ e. absurd (true≢false (sym e)))) in
+  let k0 = end_dot_on_bus 337 p vid omega omega hs on (inl hl) (in_picture p hl) hd at0 in
+  let p1 = k0.0 0 in
+  let v1 = k0.1 in
+  let m0 = k0.3 0 omega in
+  let s1 : settled p1 ≡ true = subst (λ x. settled x ≡ true) (sym m0.3) (chip_settled p 338 m0.0 m0.1 m0.2) in
+  let on1 : p1.rendering_active ≡ true = ap (λ x. x.rendering_active) m0.3 in
+  let l1 : p1.scanline < 240 = subst (λ x. x.scanline < 240) (sym m0.3) hl in
+  let d1 : p1.dot ≡ 338 = ap (λ x. x.dot) m0.3 in
+  let at1 : EndAt 338 p1 = subst (EndAt 338) (sym m0.3) m0.4 in
+  let k1 = end_dot_on_bus 338 p1 v1 omega omega s1 on1 (inl l1) (in_picture p1 l1) d1 at1 in
+  let p2 = k1.0 in
+  let v2 = k1.1 in
+  let m1 = λ (b1 : ℕ). k1.3 b1 omega in
+  let s2 : (b1 : ℕ) → settled (p2 b1) ≡ true =
+    λ b1. subst (λ x. settled x ≡ true) (sym (m1 b1).3) (chip_settled p1 339 (m1 b1).0 (m1 b1).1 (m1 b1).2) in
+  let on2 : (b1 : ℕ) → (p2 b1).rendering_active ≡ true = λ b1. ap (λ x. x.rendering_active) (m1 b1).3 in
+  let l2 : (b1 : ℕ) → (p2 b1).scanline < 240 = λ b1. subst (λ x. x.scanline < 240) (sym (m1 b1).3) l1 in
+  let d2 : (b1 : ℕ) → (p2 b1).dot ≡ 339 = λ b1. ap (λ x. x.dot) (m1 b1).3 in
+  let at2 : (b1 : ℕ) → EndAt 339 (p2 b1) = λ b1. subst (EndAt 339) (sym (m1 b1).3) (m1 b1).4 in
+  let k2 = λ (b1 : ℕ). end_dot_on_bus 339 (p2 b1) v2 omega omega (s2 b1) (on2 b1) (inl (l2 b1)) (in_picture (p2 b1) (l2 b1)) (d2 b1) (at2 b1) in
+  let p3 = λ (b1 : ℕ). (k2 b1).0 0 in
+  let v3 = λ (b1 : ℕ). (k2 b1).1 in
+  let m2 = λ (b1 : ℕ). (k2 b1).3 0 omega in
+  let s3 : (b1 : ℕ) → settled (p3 b1) ≡ true =
+    λ b1. subst (λ x. settled x ≡ true) (sym (m2 b1).3) (chip_settled (p2 b1) 340 (m2 b1).0 (m2 b1).1 (m2 b1).2) in
+  let on3 : (b1 : ℕ) → (p3 b1).rendering_active ≡ true = λ b1. ap (λ x. x.rendering_active) (m2 b1).3 in
+  let l3 : (b1 : ℕ) → (p3 b1).scanline < 240 = λ b1. subst (λ x. x.scanline < 240) (sym (m2 b1).3) (l2 b1) in
+  let d3 : (b1 : ℕ) → (p3 b1).dot ≡ 340 = λ b1. ap (λ x. x.dot) (m2 b1).3 in
+  let at3 : (b1 : ℕ) → EndAt 340 (p3 b1) = λ b1. subst (EndAt 340) (sym (m2 b1).3) (m2 b1).4 in
+  let k3 = λ (b1 : ℕ). end_dot_on_bus 340 (p3 b1) (v3 b1) omega omega (s3 b1) (on3 b1) (inl (l3 b1)) (in_picture (p3 b1) (l3 b1)) (d3 b1) (at3 b1) in
+  ( false
+  , nt_addr p.v, nt_addr p1.v, (λ b1. nt_addr (p2 b1).v), (λ b1. nt_addr (p3 b1).v)
+  , p1, v1, p2, v2, p3, v3, (λ b1. (k3 b1).0), (λ b1. (k3 b1).1)
+  , a12_name p.v, a12_name p1.v, (λ b1. a12_name (p2 b1).v), (λ b1. a12_name (p3 b1).v)
+  , at1.0 refl, (λ b1. (at3 b1).0 refl)
+  , k0.2, k1.2, (λ b1. (k2 b1).2), (λ b1. (k3 b1).2)
+  )
+
+-- ============================================================================
+-- Case 2: Tiles (dots 321, 325, 329, 333)
+-- ============================================================================
+
+abbrev step-bg : Ppu → ℕ → Cart → (Ppu × Cart)
+step-bg ppu dot c = bg_fetch_step (bg_shift ppu) dot c
+
+step-bg-own :
+  (p e f s : Ppu) (d dot own : ℕ) (c : Cart) →
+  step-bg (chip p d e (owned own f) s) dot c
+    ≡ (let r = step-bg (chip p d e f s) dot c in (owned own r.0, r.1))
+unfolding bg_fetch_body bg_names_ale_body bg_ale_body bg_read_body
+step-bg-own p e f s d dot own c =
+  let step = bit_and dot 7 in
+  let into : (Ppu × Cart) → (Ppu × Cart) = λ r. (owned own r.0, r.1) in
+  let out : (Ppu × Cart) → (Ppu × Cart) = λ r. (bus_only (bg_shift (chip p d e (owned own f) s)) r.0, r.1) in
+  ap out
+    (cond_out (eqb step 1) _ _ into _ _ refl
+    (cond_out (eqb step 2) _ _ into _ _ refl
+    (cond_out (eqb step 3) _ _ into _ _ refl
+    (cond_out (eqb step 4) _ _ into _ _ refl
+    (cond_out (eqb step 5) _ _ into _ _ refl
+    (cond_out (eqb step 6) _ _ into _ _ refl
+    (cond_out (eqb step 7) _ _ into _ _ refl refl)))))))
+
+step-bg-in-chip :
+  (p e f s : Ppu) (d dot : ℕ) (c : Cart) →
+  step-bg (chip p d e f s) dot c
+    ≡ (let r = step-bg (chip p p.dot p f p) dot c in (chip p d e r.0 s, r.1))
+unfolding bg_fetch_body bg_names_ale_body bg_ale_body bg_read_body
+step-bg-in-chip p e f s d dot c =
+  let into : (Ppu × Cart) → (Ppu × Cart) = λ r. (chip p d e r.0 s, r.1) in
+  let step = bit_and dot 7 in
+  ap (λ (r : Ppu × Cart). (bus_only (bg_shift (chip p d e f s)) r.0, r.1))
+    (cond_out (eqb step 1) _ _ into _ _ refl
+    (cond_out (eqb step 2) _ _ into _ _ refl
+    (cond_out (eqb step 3) _ _ into _ _ refl
+    (cond_out (eqb step 4) _ _ into _ _ refl
+    (cond_out (eqb step 5) _ _ into _ _ refl
+    (cond_out (eqb step 6) _ _ into _ _ refl
+    (cond_out (eqb step 7) _ _ into _ _ refl refl)))))))
+
+step-bg-v :
+  (p e f s : Ppu) (d dot : ℕ) (c : Cart) → 1 ≤ bit_and dot 7 →
+  (step-bg (chip p d e f s) dot c).0.v ≡ f.v
+step-bg-v p e f s d dot c h =
+  let q = chip p p.dot p f p in
+  let Check : ℕ → Type 0 = λ k.
+    1 ≤ k →
+    (fetch_after k q dot (byte_on_bus (eqb (bit_and k 1) 1) (fetch_place k q) q c)).v ≡ f.v in
+  ap (λ (r : Ppu × Cart). r.0.v) (step-bg-in-chip p e f s d dot c)
+  ∙ ap (λ (r : Ppu × Cart). r.0.v) (fetch_on_bus p f dot c)
+  ∙ below_eight Check (λ e1. absurd (omega (e1)))
+      (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl)
+      (bit_and dot 7) (omega (bit_and-le_right dot 7)) h
+
+peek-four :
+  (p : Ppu) (d : ℕ) → bit_and d 3 ≡ 1 → p.spr.eval_copy_step ≡ 0 → p.out_wait ≡ 0 →
+  sprite_dots peek_step 4 d p ≡ tail_rest (raise p) (eqb (bit_and d 7) 1)
+unfolding sprite_dots
+peek-four p d h4 hcopy hout =
+  let q = record (raise p) { out_wait = 0; spr = record p.spr { eval_copy_step = 0 } } in
+  let same_q : raise p ≡ q = λ k. record (raise p) { out_wait = hout k; spr = record p.spr { eval_copy_step = hcopy k } } in
+  let m4 = mod4-is-1 d h4 in
+  elim_bool (eqb (bit_and d 7) 1)
+    (λ on.
+      let m0 : bit_and d 7 ≡ 1 = (eqb-eq-true_iff (bit_and d 7) 1).0 on in
+      let b0 : bit_and d 7 ≡ d % 8 = bit_and-two-pow-sub-one 3 d in
+      let s0 : eqb (bit_and d 7) 2 ≡ false = eqb_no (bit_and d 7) 2 (λ e. omega (e, m0)) in
+      let s1 : eqb (bit_and (d + 1) 7) 2 ≡ true =
+        eqb_yes (bit_and (d + 1) 7) 2 (place_of (d + 1) 2 (omega (b0, m0))) in
+      let s2 : eqb (bit_and (d + 1 + 1) 7) 2 ≡ false =
+        eqb_no (bit_and (d + 1 + 1) 7) 2 (λ e. omega (e, bit_and-two-pow-sub-one 3 (d + 1 + 1), b0, m0)) in
+      let s3 : eqb (bit_and (d + 1 + 1 + 1) 7) 2 ≡ false =
+        eqb_no (bit_and (d + 1 + 1 + 1) 7) 2 (λ e. omega (e, bit_and-two-pow-sub-one 3 (d + 1 + 1 + 1), b0, m0)) in
+      (λ k.
+        let x0 = spr_show_secondary (raise p) in
+        let x1 = cond (s0 k) (spr_latch_row x0 p.spr.oam_read_latch (not (eqb p.spr.eval_copy_step 0))) x0 in
+        let x2 = cond (s1 k) (spr_latch_row (spr_show_secondary (raise x1)) x1.spr.oam_read_latch (not (eqb x1.spr.eval_copy_step 0))) (spr_show_secondary (raise x1)) in
+        let x3 = cond (s2 k) (spr_latch_row (spr_show_secondary (raise x2)) x2.spr.oam_read_latch (not (eqb x2.spr.eval_copy_step 0))) (spr_show_secondary (raise x2)) in
+        cond (s3 k) (spr_latch_row (spr_show_secondary (raise x3)) x3.spr.oam_read_latch (not (eqb x3.spr.eval_copy_step 0))) (spr_show_secondary (raise x3)))
+      ∙ (λ k.
+          let x1 = spr_show_secondary (same_q k) in
+          spr_show_secondary (raise (spr_show_secondary (raise (spr_latch_row (spr_show_secondary (raise x1)) x1.spr.oam_read_latch (not (eqb x1.spr.eval_copy_step 0)))))))
+      ∙ ap (λ x. tail_rest x true) (sym same_q)
+      ∙ ap (tail_rest (raise p)) (sym on))
+    (λ off.
+      let m0 : bit_and d 7 ≡ 5 = mod8-split d h4 ((eqb-eq-false_iff (bit_and d 7) 1).0 off) in
+      let b0 : bit_and d 7 ≡ d % 8 = bit_and-two-pow-sub-one 3 d in
+      let s0 : eqb (bit_and d 7) 2 ≡ false = eqb_no (bit_and d 7) 2 (λ e. omega (e, m0)) in
+      let s1 : eqb (bit_and (d + 1) 7) 2 ≡ false =
+        eqb_no (bit_and (d + 1) 7) 2 (λ e. omega (e, bit_and-two-pow-sub-one 3 (d + 1), b0, m0)) in
+      let s2 : eqb (bit_and (d + 1 + 1) 7) 2 ≡ false =
+        eqb_no (bit_and (d + 1 + 1) 7) 2 (λ e. omega (e, bit_and-two-pow-sub-one 3 (d + 1 + 1), b0, m0)) in
+      let s3 : eqb (bit_and (d + 1 + 1 + 1) 7) 2 ≡ false =
+        eqb_no (bit_and (d + 1 + 1 + 1) 7) 2 (λ e. omega (e, bit_and-two-pow-sub-one 3 (d + 1 + 1 + 1), b0, m0)) in
+      (λ k.
+        let x0 = spr_show_secondary (raise p) in
+        let x1 = cond (s0 k) (spr_latch_row x0 p.spr.oam_read_latch (not (eqb p.spr.eval_copy_step 0))) x0 in
+        let x2 = cond (s1 k) (spr_latch_row (spr_show_secondary (raise x1)) x1.spr.oam_read_latch (not (eqb x1.spr.eval_copy_step 0))) (spr_show_secondary (raise x1)) in
+        let x3 = cond (s2 k) (spr_latch_row (spr_show_secondary (raise x2)) x2.spr.oam_read_latch (not (eqb x2.spr.eval_copy_step 0))) (spr_show_secondary (raise x2)) in
+        cond (s3 k) (spr_latch_row (spr_show_secondary (raise x3)) x3.spr.oam_read_latch (not (eqb x3.spr.eval_copy_step 0))) (spr_show_secondary (raise x3)))
+      ∙ ap (tail_rest (raise p)) (sym off))
+
+tiles-fetches :
+  (p : Ppu) (c : Cart) → settled p ≡ true → p.rendering_active ≡ true → bit_and p.dot 3 ≡ 1 →
+  let d = p.dot in
+  let p0 = record (raise p) { pixel = record p.pixel { own = pixel_own_address p } } in
+  let r1 = step-bg p0 d c in
+  let r2 = step-bg r1.0 (d + 1) r1.1 in
+  let r3 = step-bg r2.0 (d + 2) r2.1 in
+  let r4 = step-bg r3.0 (d + 3) r3.1 in
+  let f = fetch_dots 4 d p c in
+  (r4.0 ≡ chip p d (raise p) f.0 p) × (r4.1 ≡ f.1)
+unfolding fetch_dots
+tiles-fetches p c hs on h4 =
+  let d = p.dot in
+  let m4 = mod4-is-1 d h4 in
+  let own0 = pixel_own_address p in
+  let same_p : p ≡ chip p d p p p = settled_is_chip p hs on in
+  let same_r : raise p ≡ chip p d (raise p) p p = settled_is_chip (raise p) hs on in
+  let p0 = record (raise p) { pixel = record p.pixel { own = own0 } } in
+  let p0_chip : p0 ≡ chip p d (raise p) (owned own0 p) p = ap (owned own0) same_r in
+  let q = chip p d p p p in
+  let f1 = fetch_dot q d c in
+  let f2 = fetch_dot f1.0 (d + 1) f1.1 in
+  let f3 = fetch_dot f2.0 (d + 2) f2.1 in
+  let f4 = fetch_dot f3.0 (d + 3) f3.1 in
+  let e1 : step-bg p0 d c ≡ (chip p d (raise p) f1.0 p, f1.1) =
+    ap (λ x. step-bg x d c) p0_chip
+    ∙ step-bg-own p (raise p) p p d d own0 c
+    ∙ ap (λ (r : Ppu × Cart). (owned own0 r.0, r.1)) (step-bg-in-chip p (raise p) p p d d c) in
+  let h0 : 1 ≤ bit_and d 7 = omega (m4, bit_and-two-pow-sub-one 3 d) in
+  let h1 : 1 ≤ bit_and (d + 1) 7 = omega (m4, bit_and-two-pow-sub-one 3 (d + 1)) in
+  let h2 : 1 ≤ bit_and (d + 2) 7 = omega (m4, bit_and-two-pow-sub-one 3 (d + 2)) in
+  let f1_chip : f1.0 ≡ chip p d p f1.0 p = ap (λ (r : Ppu × Cart). r.0) (fetched_in_chip p p p p d d c) in
+  let v1 : f1.0.v ≡ p.v = step-bg-v p p p p d d c h0 in
+  let o1 : pixel_own_address f1.0 ≡ own0 = ap (λ v. pixel_own_address (record f1.0 { v = v })) v1 in
+  let s2_step : step-bg (chip p d (raise p) f1.0 p) (d + 1) f1.1 ≡ (chip p d (raise p) f2.0 p, f2.1) =
+    let f1_own : f1.0 ≡ owned own0 f1.0 = refl in
+    ap (λ x. step-bg (chip p d (raise p) x p) (d + 1) f1.1) f1_own
+    ∙ step-bg-own p (raise p) f1.0 p d (d + 1) own0 f1.1
+    ∙ ap (λ (r : Ppu × Cart). (owned own0 r.0, r.1)) (step-bg-in-chip p (raise p) f1.0 p d (d + 1) f1.1)
+    ∙ (λ k. let r = step-bg (sym f1_chip k) (d + 1) f1.1 in (chip p d (raise p) (owned (sym o1 k) r.0) p, r.1)) in
+  let f2_chip : f2.0 ≡ chip p d p f2.0 p =
+    ap (λ x. (fetch_dot x (d + 1) f1.1).0) f1_chip
+    ∙ ap (λ (r : Ppu × Cart). r.0) (fetched_in_chip p p f1.0 p d (d + 1) f1.1)
+    ∙ ap (λ x. chip p d p (fetch_dot x (d + 1) f1.1).0 p) (sym f1_chip) in
+  let v2 : f2.0.v ≡ p.v =
+    ap (λ x. (step-bg x (d + 1) f1.1).0.v) f1_chip ∙ step-bg-v p p f1.0 p d (d + 1) f1.1 h1 ∙ v1 in
+  let o2 : pixel_own_address f2.0 ≡ own0 = ap (λ v. pixel_own_address (record f2.0 { v = v })) v2 in
+  let s3_step : step-bg (chip p d (raise p) f2.0 p) (d + 2) f2.1 ≡ (chip p d (raise p) f3.0 p, f3.1) =
+    let f2_own : f2.0 ≡ owned own0 f2.0 = λ k. owned (o1 k) (step-bg f1.0 (d + 1) f1.1).0 in
+    ap (λ x. step-bg (chip p d (raise p) x p) (d + 2) f2.1) f2_own
+    ∙ step-bg-own p (raise p) f2.0 p d (d + 2) own0 f2.1
+    ∙ ap (λ (r : Ppu × Cart). (owned own0 r.0, r.1)) (step-bg-in-chip p (raise p) f2.0 p d (d + 2) f2.1)
+    ∙ (λ k. let r = step-bg (sym f2_chip k) (d + 2) f2.1 in (chip p d (raise p) (owned (sym o2 k) r.0) p, r.1)) in
+  let f3_chip : f3.0 ≡ chip p d p f3.0 p =
+    ap (λ x. (fetch_dot x (d + 2) f2.1).0) f2_chip
+    ∙ ap (λ (r : Ppu × Cart). r.0) (fetched_in_chip p p f2.0 p d (d + 2) f2.1)
+    ∙ ap (λ x. chip p d p (fetch_dot x (d + 2) f2.1).0 p) (sym f2_chip) in
+  let v3 : f3.0.v ≡ p.v =
+    ap (λ x. (step-bg x (d + 2) f2.1).0.v) f2_chip ∙ step-bg-v p p f2.0 p d (d + 2) f2.1 h2 ∙ v2 in
+  let o3 : pixel_own_address f3.0 ≡ own0 = ap (λ v. pixel_own_address (record f3.0 { v = v })) v3 in
+  let s4_step : step-bg (chip p d (raise p) f3.0 p) (d + 3) f3.1 ≡ (chip p d (raise p) f4.0 p, f4.1) =
+    let f3_own : f3.0 ≡ owned own0 f3.0 = λ k. owned (o2 k) (step-bg f2.0 (d + 2) f2.1).0 in
+    ap (λ x. step-bg (chip p d (raise p) x p) (d + 3) f3.1) f3_own
+    ∙ step-bg-own p (raise p) f3.0 p d (d + 3) own0 f3.1
+    ∙ ap (λ (r : Ppu × Cart). (owned own0 r.0, r.1)) (step-bg-in-chip p (raise p) f3.0 p d (d + 3) f3.1)
+    ∙ (λ k. let r = step-bg (sym f3_chip k) (d + 3) f3.1 in (chip p d (raise p) (owned (sym o3 k) r.0) p, r.1)) in
+  let r1 = step-bg p0 d c in
+  let r2 = step-bg r1.0 (d + 1) r1.1 in
+  let r3 = step-bg r2.0 (d + 2) r2.1 in
+  let r4 = step-bg r3.0 (d + 3) r3.1 in
+  let all2 : r2 ≡ (chip p d (raise p) f2.0 p, f2.1) =
+    ap (λ (x : Ppu × Cart). step-bg x.0 (d + 1) x.1) e1 ∙ s2_step in
+  let all3 : r3 ≡ (chip p d (raise p) f3.0 p, f3.1) =
+    ap (λ (x : Ppu × Cart). step-bg x.0 (d + 2) x.1) all2 ∙ s3_step in
+  let all4 : r4 ≡ (chip p d (raise p) f4.0 p, f4.1) =
+    ap (λ (x : Ppu × Cart). step-bg x.0 (d + 3) x.1) all3 ∙ s4_step in
+  let e2 : d + 2 ≡ d + 1 + 1 = omega in
+  let e3 : d + 3 ≡ d + 1 + 1 + 1 = omega in
+  let back : (f4.0, f4.1) ≡ fetch_dots 4 d p c =
+    (λ k.
+      let g3 = fetch_dot f2.0 (e2 k) f2.1 in
+      fetch_dot g3.0 (e3 k) g3.1)
+    ∙ ap (λ x. fetch_dots 4 d x c) (sym same_p) in
+  ( (λ k. (all4 k).0) ∙ (λ k. chip p d (raise p) (back k).0 p)
+  , (λ k. (all4 k).1) ∙ (λ k. (back k).1)
+  )
+
+tiles-eq :
+  (p : Ppu) (c : Cart) (vid : Video) → TailReady p → 321 ≤ p.dot → p.dot ≤ 336 →
+  let r = tail_tiles_spec (raise p) p.dot c in
+  (r.0, r.1, vid) ≡ iter_dot 4 p c vid
+tiles-eq p c vid hr h321 h336 =
+  let d = p.dot in
+  let m4 = mod4-is-1 d hr.1 in
+  let h337 : d + 4 ≤ 337 = omega (m4, h336) in
+  let hout : p.out_wait ≡ 0 = grind only (hr.7) in
+  let tf = tiles-fetches p c hr.7 hr.4 hr.1 in
+  let row = eqb (bit_and d 7) 1 in
+  let rest_chip :
+    record (tail_rest (chip p d (raise p) (fetch_dots 4 d p c).0 p) row) { dot = d + 4 }
+      ≡ chip p (d + 4) (tail_rest (raise p) row) (fetch_dots 4 d p c).0 p =
+    elim_bool row
+      (λ on.
+        (λ k. record (tail_rest (chip p d (raise p) (fetch_dots 4 d p c).0 p) (on k)) { dot = d + 4 })
+        ∙ (λ k. chip p (d + 4) (tail_rest (raise p) (sym on k)) (fetch_dots 4 d p c).0 p))
+      (λ off.
+        (λ k. record (tail_rest (chip p d (raise p) (fetch_dots 4 d p c).0 p) (off k)) { dot = d + 4 })
+        ∙ (λ k. chip p (d + 4) (tail_rest (raise p) (sym off k)) (fetch_dots 4 d p c).0 p)) in
+  let sp = peek-four p d hr.1 hr.5 hout in
+  let ahead = ahead_dots 4 p c vid hr.7 hr.4 (inl hr.3) h321 h337 in
+  let r = tail_tiles_spec (raise p) d c in
+  let p_eq : r.0 ≡ chip p (d + 4) (sprite_dots peek_step 4 d p) (fetch_dots 4 d p c).0 p =
+    ap (λ x. record (tail_rest x row) { dot = d + 4 }) tf.0
+    ∙ rest_chip
+    ∙ (λ k. chip p (d + 4) (sym sp k) (fetch_dots 4 d p c).0 p) in
+  (λ k. (p_eq k, tf.1 k, vid)) ∙ sym ahead
+
+ahead-one :
+  (p e f : Ppu) (d : ℕ) (vid : Video) → p.scanline < 240 → 321 ≤ d → d < 337 →
+  let q = chip p d e f p in
+  let s = bit_and d 7 in
+  let asks = eqb (bit_and s 1) 1 in
+  let a = fetch_place s (chip p p.dot p f p) in
+  let e1 = sprite_dot peek_step (chip p p.dot e p p) d in
+  (c : Cart) →
+  ppu_dot q c vid
+    ≡ (chip p (d + 1) e1 (fetch_after s (chip p p.dot p f p) d (byte_on_bus asks a q c)) p,
+       on_bus asks a q c, vid)
+ahead-one p e f d vid hl h1 h2 c =
+  let q = chip p d e f p in
+  let own = chip p p.dot p f p in
+  let s = bit_and d 7 in
+  let asks = eqb (bit_and s 1) 1 in
+  let a = fetch_place s own in
+  let e1 = sprite_dot peek_step (chip p p.dot e p p) d in
+  ahead_dot p (inl hl) d h1 h2 e f p c vid
+  ∙ ap (λ (r : Ppu × Cart). (chip p (d + 1) e1 r.0 p, r.1, vid)) (fetch_on_bus p f d c)
+
+tiles-four-dots : (p : Ppu) (vid : Video) → TailReady p → 321 ≤ p.dot → p.dot ≤ 336 → p.bg.latch_nt < 256 → FourDots p vid
+tiles-four-dots p vid hr h321 h336 hnt =
+  let d = p.dot in
+  let m4 = mod4-is-1 d hr.1 in
+  let d1 = d + 1 in
+  let d2 = d1 + 1 in
+  let d3 = d2 + 1 in
+  let hl = hr.3 in
+  let same_p : p ≡ chip p d p p p = settled_is_chip p hr.7 hr.4 in
+  let e1 = sprite_dot peek_step (chip p d p p p) d in
+  let e2 = sprite_dot peek_step (chip p d e1 p p) d1 in
+  let e3 = sprite_dot peek_step (chip p d e2 p p) d2 in
+  let e4 = sprite_dot peek_step (chip p d e3 p p) d3 in
+  let b0 : bit_and d 7 ≡ d % 8 = bit_and-two-pow-sub-one 3 d in
+  let b1 : bit_and d1 7 ≡ d1 % 8 = bit_and-two-pow-sub-one 3 d1 in
+  let b2 : bit_and d2 7 ≡ d2 % 8 = bit_and-two-pow-sub-one 3 d2 in
+  let b3 : bit_and d3 7 ≡ d3 % 8 = bit_and-two-pow-sub-one 3 d3 in
+  elim_bool (eqb (bit_and d 7) 1)
+    (λ on.
+      let s0 : bit_and d 7 ≡ 1 = (eqb-eq-true_iff (bit_and d 7) 1).0 on in
+      let s1 : bit_and d1 7 ≡ 2 = omega (b0, b1, s0) in
+      let s2 : bit_and d2 7 ≡ 3 = omega (b0, b2, s0) in
+      let s3 : bit_and d3 7 ≡ 4 = omega (b0, b3, s0) in
+      let f0 = chip p d p p p in
+      let f1 = fetch_after 1 f0 d 0 in
+      let f2 = λ (byte : ℕ). fetch_after 2 (chip p d p f1 p) d1 byte in
+      let f3 = λ (byte : ℕ). fetch_after 3 (chip p d p (f2 byte) p) d2 0 in
+      let f4 = λ (byte1 byte3 : ℕ). fetch_after 4 (chip p d p (f3 byte1) p) d3 byte3 in
+      let p1 = chip p d1 e1 f1 p in
+      let p2 = λ (byte : ℕ). chip p d2 e2 (f2 byte) p in
+      let p3 = λ (byte : ℕ). chip p d3 e3 (f3 byte) p in
+      let p4 = λ (byte1 byte3 : ℕ). chip p (d3 + 1) e4 (f4 byte1 byte3) p in
+      let dot0 : (c : Cart) → ppu_dot p c vid ≡ (p1, on_bus true (nt_addr p.v) p c, vid) = λ c.
+        ap (λ x. ppu_dot x c vid) same_p
+        ∙ ahead-one p p p d vid hl h321 (omega (h336)) c
+        ∙ (λ k.
+            let s = s0 k in
+            let asks = eqb (bit_and s 1) 1 in
+            let a = fetch_place s f0 in
+            (chip p d1 e1 (fetch_after s f0 d (byte_on_bus asks a (sym same_p k) c)) p,
+             on_bus asks a (sym same_p k) c, vid)) in
+      let dot1 : (c : Cart) → ppu_dot p1 c vid ≡ (p2 (byte_on_bus false (nt_addr p.v) p1 c), on_bus false (nt_addr p.v) p1 c, vid) = λ c.
+        ahead-one p e1 f1 d1 vid hl (omega (h321)) (omega (h336, m4)) c
+        ∙ (λ k.
+            let s = s1 k in
+            let asks = eqb (bit_and s 1) 1 in
+            let a = fetch_place s (chip p d p f1 p) in
+            (chip p d2 e2 (fetch_after s (chip p d p f1 p) d1 (byte_on_bus asks a p1 c)) p,
+             on_bus asks a p1 c, vid)) in
+      let dot2 : (byte : ℕ) (c : Cart) → ppu_dot (p2 byte) c vid ≡ (p3 byte, on_bus true (at_addr p.v) (p2 byte) c, vid) = λ byte c.
+        ahead-one p e2 (f2 byte) d2 vid hl (omega (h321)) (omega (h336, m4)) c
+        ∙ (λ k.
+            let s = s2 k in
+            let asks = eqb (bit_and s 1) 1 in
+            let a = fetch_place s (chip p d p (f2 byte) p) in
+            (chip p d3 e3 (fetch_after s (chip p d p (f2 byte) p) d2 (byte_on_bus asks a (p2 byte) c)) p,
+             on_bus asks a (p2 byte) c, vid)) in
+      let dot3 : (byte : ℕ) (c : Cart) → ppu_dot (p3 byte) c vid ≡ (p4 byte (byte_on_bus false (at_addr p.v) (p3 byte) c), on_bus false (at_addr p.v) (p3 byte) c, vid) = λ byte c.
+        ahead-one p e3 (f3 byte) d3 vid hl (omega (h321)) (omega (h336, m4)) c
+        ∙ (λ k.
+            let s = s3 k in
+            let asks = eqb (bit_and s 1) 1 in
+            let a = fetch_place s (chip p d p (f3 byte) p) in
+            (chip p (d3 + 1) e4 (fetch_after s (chip p d p (f3 byte) p) d3 (byte_on_bus asks a (p3 byte) c)) p,
+             on_bus asks a (p3 byte) c, vid)) in
+      ( false
+      , nt_addr p.v, nt_addr p.v, (λ _. at_addr p.v), (λ _. at_addr p.v)
+      , p1, vid, p2, vid, p3, (λ _. vid), p4, (λ _. vid)
+      , a12_name p.v, a12_name p.v, (λ _. a12_attributes p.v), (λ _. a12_attributes p.v)
+      , latch-small (nt_addr p.v), (λ _. latch-small (at_addr p.v))
+      , dot0, dot1, dot2, dot3
+      ))
+    (λ off.
+      let s0 : bit_and d 7 ≡ 5 = mod8-split d hr.1 ((eqb-eq-false_iff (bit_and d 7) 1).0 off) in
+      let s1 : bit_and d1 7 ≡ 6 = omega (b0, b1, s0) in
+      let s2 : bit_and d2 7 ≡ 7 = omega (b0, b2, s0) in
+      let s3 : bit_and d3 7 ≡ 0 = omega (b0, b3, s0) in
+      let f0 = chip p d p p p in
+      let f1 = fetch_after 5 f0 d 0 in
+      let f2 = λ (byte : ℕ). fetch_after 6 (chip p d p f1 p) d1 byte in
+      let f3 = λ (byte : ℕ). fetch_after 7 (chip p d p (f2 byte) p) d2 0 in
+      let f4 = λ (byte1 byte3 : ℕ). fetch_after 0 (chip p d p (f3 byte1) p) d3 byte3 in
+      let p1 = chip p d1 e1 f1 p in
+      let p2 = λ (byte : ℕ). chip p d2 e2 (f2 byte) p in
+      let p3 = λ (byte : ℕ). chip p d3 e3 (f3 byte) p in
+      let p4 = λ (byte1 byte3 : ℕ). chip p (d3 + 1) e4 (f4 byte1 byte3) p in
+      let lo = tile_addr p p.bg.latch_nt in
+      let hi = tile_addr_high p p.bg.latch_nt in
+      let dot0 : (c : Cart) → ppu_dot p c vid ≡ (p1, on_bus true lo p c, vid) = λ c.
+        ap (λ x. ppu_dot x c vid) same_p
+        ∙ ahead-one p p p d vid hl h321 (omega (h336)) c
+        ∙ (λ k.
+            let s = s0 k in
+            let asks = eqb (bit_and s 1) 1 in
+            let a = fetch_place s f0 in
+            (chip p d1 e1 (fetch_after s f0 d (byte_on_bus asks a (sym same_p k) c)) p,
+             on_bus asks a (sym same_p k) c, vid)) in
+      let dot1 : (c : Cart) → ppu_dot p1 c vid ≡ (p2 (byte_on_bus false lo p1 c), on_bus false lo p1 c, vid) = λ c.
+        ahead-one p e1 f1 d1 vid hl (omega (h321)) (omega (h336, m4)) c
+        ∙ (λ k.
+            let s = s1 k in
+            let asks = eqb (bit_and s 1) 1 in
+            let a = fetch_place s (chip p d p f1 p) in
+            (chip p d2 e2 (fetch_after s (chip p d p f1 p) d1 (byte_on_bus asks a p1 c)) p,
+             on_bus asks a p1 c, vid)) in
+      let dot2 : (byte : ℕ) (c : Cart) → ppu_dot (p2 byte) c vid ≡ (p3 byte, on_bus true hi (p2 byte) c, vid) = λ byte c.
+        ahead-one p e2 (f2 byte) d2 vid hl (omega (h321)) (omega (h336, m4)) c
+        ∙ (λ k.
+            let s = s2 k in
+            let asks = eqb (bit_and s 1) 1 in
+            let a = fetch_place s (chip p d p (f2 byte) p) in
+            (chip p d3 e3 (fetch_after s (chip p d p (f2 byte) p) d2 (byte_on_bus asks a (p2 byte) c)) p,
+             on_bus asks a (p2 byte) c, vid)) in
+      let dot3 : (byte : ℕ) (c : Cart) → ppu_dot (p3 byte) c vid ≡ (p4 byte (byte_on_bus false hi (p3 byte) c), on_bus false hi (p3 byte) c, vid) = λ byte c.
+        ahead-one p e3 (f3 byte) d3 vid hl (omega (h321)) (omega (h336, m4)) c
+        ∙ (λ k.
+            let s = s3 k in
+            let asks = eqb (bit_and s 1) 1 in
+            let a = fetch_place s (chip p d p (f3 byte) p) in
+            (chip p (d3 + 1) e4 (fetch_after s (chip p d p (f3 byte) p) d3 (byte_on_bus asks a (p3 byte) c)) p,
+             on_bus asks a (p3 byte) c, vid)) in
+      ( tiles_high p
+      , lo, lo, (λ _. hi), (λ _. hi)
+      , p1, vid, p2, vid, p3, (λ _. vid), p4, (λ _. vid)
+      , a12_tile p p.bg.latch_nt hnt, a12_tile p p.bg.latch_nt hnt
+      , (λ _. a12_tile_high p p.bg.latch_nt hnt), (λ _. a12_tile_high p p.bg.latch_nt hnt)
+      , latch-small lo, (λ _. latch-small hi)
+      , dot0, dot1, dot2, dot3
+      ))
+
+-- ============================================================================
+-- Case 3: Names (dots 257 + 8*i .. 260 + 8*i, i < 8)
+-- ============================================================================
+
+abbrev aimed-n : ℕ → ℕ → Ppu → Ppu
+aimed-n i j e = record e { spr = record e.spr {
+  eval_copy_step = 0;
+  oam2_overflow = false;
+  oam2_addr = 4 * i + j;
+} }
+
+abbrev shown-n : ℕ → ℕ → Ppu → Ppu → Ppu
+shown-n i j p e =
+  let byte = entry_byte e i j in
+  record (raise e) {
+    scanline = p.scanline;
+    ctrl_out = p.ctrl_out;
+    out_wait = 0;
+    oam_addr = 0;
+    spr = record e.spr {
+      oam_read_latch = byte;
+      eval_copy_step = 0;
+      oam2_addr = 4 * i + cond (ltb j 3) (j + 1) 3;
+      oam2_overflow = false;
+      fetch_attr = cond (eqb j 2) (bit_and byte 227) e.spr.fetch_attr;
+    };
+  }
+
+abbrev kept-n : ℕ → ℕ → Ppu → Ppu → Ppu
+kept-n i j e s =
+  record s { spr = record s.spr {
+    attr = cond (eqb j 2) (set s.spr.attr i (bit_and (entry_byte e i 2) 227)) s.spr.attr;
+    x = cond (eqb j 3) (set s.spr.x i (entry_byte e i 3)) s.spr.x;
+    is_zero = cond (eqb j 0 && eqb i 0) (set s.spr.is_zero 0 e.spr.sprite0_in_next) s.spr.is_zero;
+  } }
+
+abbrev bus-n : ℕ → ℕ → Ppu → ℕ → Ppu
+bus-n j v f byte =
+  let a = nt_addr f.v in
+  let on = bit_and a 16383 in
+  let asks = eqb (bit_and j 1) 0 in
+  record f {
+    v = v;
+    addr_latch = cond asks (bit_and on 255) f.addr_latch;
+    bus_data = cond asks f.bus_data byte;
+    bg = record f.bg {
+      addr_high = (cond asks on (latched a f) / 256) % 256;
+      latch_nt = cond (eqb j 1) byte f.bg.latch_nt;
+    };
+  }
+
+abbrev LoadN : ℕ → ℕ → Type 0
+LoadN i j =
+  (p e f s : Ppu) (c : Cart) →
+  let d = 8 * i + 257 + j in
+  let e0 = aimed-n i j e in
+  let asks = eqb (bit_and j 1) 0 in
+  let a = nt_addr f.v in
+  let q = chip p d (raise e0) f s in
+  let byte = byte_on_bus asks a q c in
+  ppu_tick_sprite_fetch q d c
+    ≡ (chip p d (shown-n i j p e0) (bus-n j f.v f byte) (kept-n i j e0 s), on_bus asks a q c)
+
+load-n0 : (i : ℕ) → i < 8 → LoadN i 0
+unfolding ppu_sprite_fetch_body spr_fetch_body spr_fetch_oam_body bg_names_ale_body bg_ale_body
+load-n0 = below_eight (λ i. LoadN i 0)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-n1 : (i : ℕ) → i < 8 → LoadN i 1
+unfolding ppu_sprite_fetch_body spr_fetch_body spr_fetch_oam_body bg_read_body
+load-n1 = below_eight (λ i. LoadN i 1)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-n2 : (i : ℕ) → i < 8 → LoadN i 2
+unfolding ppu_sprite_fetch_body spr_fetch_body spr_fetch_oam_body bg_names_ale_body bg_ale_body
+load-n2 = below_eight (λ i. LoadN i 2)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-n3 : (i : ℕ) → i < 8 → LoadN i 3
+unfolding ppu_sprite_fetch_body spr_fetch_body spr_fetch_oam_body bg_read_body
+load-n3 = below_eight (λ i. LoadN i 3)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+abbrev leave-act : ℕ → ℕ → Ppu → Ppu → Video → (Ppu × Video)
+leave-act i j p s vid = cond (eqb i 0) (leave_dot (chip p p.dot p p s) (257 + j) vid) (s, vid)
+
+leave-pixel :
+  (i j : ℕ) (p e f s : Ppu) (vid : Video) → i < 8 → j < 4 →
+  let d = 8 * i + 257 + j in
+  let x = chip p d e f s in
+  let w = leave-act i j p s vid in
+  cond (leb d 260) (pixel_step x p.scanline d vid) (x, vid) ≡ (chip p d e f w.0, w.1)
+unfolding pixel_step_body
+leave-pixel i j p e f s vid hi hj =
+  elim_bool (eqb i 0)
+    (λ on.
+      let z : i ≡ 0 = (eqb-eq-true_iff i 0).0 on in
+      let Goal : ℕ → Type 0 = λ k.
+        let d = 8 * k + 257 + j in
+        let x = chip p d e f s in
+        let w = leave-act k j p s vid in
+        cond (leb d 260) (pixel_step x p.scanline d vid) (x, vid) ≡ (chip p d e f w.0, w.1) in
+      let Out : ℕ → Type 0 = λ j1.
+        let d = 257 + j1 in
+        let x = chip p d e f s in
+        let w = leave_dot (chip p p.dot p p s) d vid in
+        cond (leb d 260) (pixel_step x p.scanline d vid) (x, vid) ≡ (chip p d e f w.0, w.1) in
+      let x0 = chip p 257 e f s in
+      let q0 = pixel_colored x0 in
+      let struck = not (eqb (pixel_background q0 255) 0) && not (eqb (bit_and (pixel_sprite q0 255) 32) 0) in
+      let w0 = leave_dot (chip p p.dot p p s) 257 vid in
+      let first : Out 0 =
+        λ k. (record (chip p 257 e f w0.0) { sprite0_hit = cond (and_false struck k) true s.sprite0_hit }, w0.1) in
+      let at0 : Out j =
+        below_eight (λ j1. j1 < 4 → Out j1)
+          (λ _. first) (λ _. refl) (λ _. refl) (λ _. refl)
+          (λ e1. absurd (omega (e1))) (λ e1. absurd (omega (e1)))
+          (λ e1. absurd (omega (e1))) (λ e1. absurd (omega (e1))) j (omega (hj)) hj in
+      subst Goal (sym z) at0)
+    (λ off.
+      let nz : i ≢ 0 = (eqb-eq-false_iff i 0).0 off in
+      let d = 8 * i + 257 + j in
+      let past : leb d 260 ≡ false = leb_no d 260 (omega (nz)) in
+      cond_off (leb d 260) _ _ past ∙ (λ k. (chip p d e f (cond (sym off k) (leave_dot (chip p p.dot p p s) (257 + j) vid) (s, vid)).0, (cond (sym off k) (leave_dot (chip p p.dot p p s) (257 + j) vid) (s, vid)).1)))
+
+row-dot-n : (i j : ℕ) → j < 4 → eqb (bit_and (8 * i + 257 + j) 7) 2 ≡ eqb j 1
+row-dot-n i j hj =
+  let d = 8 * i + 257 + j in
+  ap (λ n. eqb n 2) (place_of d ((j + 1) % 8) omega)
+  ∙ below_eight (λ k. k < 4 → eqb ((k + 1) % 8) 2 ≡ eqb k 1)
+      (λ _. refl) (λ _. refl) (λ _. refl) (λ _. refl)
+      (λ e. absurd (omega (e))) (λ e. absurd (omega (e)))
+      (λ e. absurd (omega (e))) (λ e. absurd (omega (e))) j (omega (hj)) hj
+
+names-dot :
+  (i j v : ℕ) (p e f s : Ppu) (c : Cart) (vid : Video) →
+  i < 8 → j < 4 → p.scanline < 240 → reloaded_v false (8 * i + 257 + j) p.t f.v ≡ v →
+  let d = 8 * i + 257 + j in
+  let e0 = aimed-n i j e in
+  let asks = eqb (bit_and j 1) 0 in
+  let a = nt_addr f.v in
+  let x = chip p d e0 f s in
+  let byte = byte_on_bus asks a x c in
+  let w = leave-act i j p s vid in
+  let q = shown-n i j p e0 in
+  let e1 = cond (eqb j 1) (spr_latch_row q e0.spr.oam_read_latch false) q in
+  ppu_dot x c vid
+    ≡ (chip p (d + 1) e1 (owned (pixel_own_address f) (bus-n j v f byte)) (kept-n i j e0 w.0),
+       on_bus asks a x c, w.1)
+unfolding ppu_visible_body
+names-dot i j v p e f s c vid hi hj hl hv =
+  let d = 8 * i + 257 + j in
+  let e0 = aimed-n i j e in
+  let asks = eqb (bit_and j 1) 0 in
+  let a = nt_addr f.v in
+  let x = chip p d e0 f s in
+  let y = chip p d (raise e0) f s in
+  let byte = byte_on_bus asks a x c in
+  let w = leave-act i j p s vid in
+  let q = shown-n i j p e0 in
+  let b0 = bus-n j f.v f byte in
+  let s1 = kept-n i j e0 w.0 in
+  let not0 : eqb d 0 ≡ false = eqb_no d 0 (λ e1. omega (e1)) in
+  let not256 : leb d 256 ≡ false = leb_no d 256 omega in
+  let in320 : leb d 320 ≡ true = leb_yes d 320 (omega (hi, hj)) in
+  let ld : LoadN i j =
+    below_eight (λ k. k < 4 → LoadN i k)
+      (λ _. load-n0 i hi) (λ _. load-n1 i hi) (λ _. load-n2 i hi) (λ _. load-n3 i hi)
+      (λ e1. absurd (omega (e1))) (λ e1. absurd (omega (e1)))
+      (λ e1. absurd (omega (e1))) (λ e1. absurd (omega (e1))) j (omega (hj)) hj in
+  let own : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r. (line_only y r.0, r.1, r.2) in
+  let fetch : (Ppu × Video) → (Ppu × Cart × Video) = λ g.
+    let r = ppu_tick_sprite_fetch g.0 d c in (r.0, r.1, g.1) in
+  let part : ppu_tick_visible y d c vid ≡ (chip p d q b0 s1, on_bus asks a x c, w.1) =
+    ap own
+      (cond_off (eqb d 0) _ _ not0 ∙ cond_off (leb d 256) _ _ not256 ∙ cond_on (leb d 320) _ _ in320
+       ∙ ap fetch (leave-pixel i j p (raise e0) f s vid hi hj)
+       ∙ (λ k. let r = ld p e f w.0 c k in (r.0, r.1, w.1))) in
+  visible_dot_reload p e0 f s q b0 s1 d c (on_bus asks a x c) vid w.1 hl refl (omega (hi, hj)) part
+  ∙ (λ k.
+      let e1 = cond (row-dot-n i j hj k) (spr_latch_row q e0.spr.oam_read_latch false) q in
+      (chip p (d + 1) e1 (owned (pixel_own_address f) (record b0 { v = hv k })) s1, on_bus asks a x c, w.1))
+
+names-four-dots :
+  (p : Ppu) (vid : Video) → TailReady p → p.dot ≤ 320 → bit_and p.dot 7 ≡ 1 → FourDots p vid
+names-four-dots p vid hr h320 h7 =
+  let d = p.dot in
+  let i = (d - 257) / 8 in
+  let b7 : bit_and d 7 ≡ d % 8 = bit_and-two-pow-sub-one 3 d in
+  let hi : i < 8 = omega (hr.0, h320) in
+  let hd : d ≡ 8 * i + 257 + 0 = omega (hr.0, b7, h7) in
+  let n1 : 8 * i + 257 + 0 + 1 ≡ 8 * i + 257 + 1 = omega in
+  let n2 : 8 * i + 257 + 1 + 1 ≡ 8 * i + 257 + 2 = omega in
+  let n3 : 8 * i + 257 + 2 + 1 ≡ 8 * i + 257 + 3 = omega in
+  let n4 : 8 * i + 257 + 3 + 1 ≡ 8 * i + 257 + 4 = omega in
+  let aim = hr.6 h320 h7 in
+  let oam_eq : p.spr.oam2_addr ≡ 4 * i + 0 = aim.1 ∙ omega in
+  let same_p : p ≡ chip p (8 * i + 257 + 0) (aimed-n i 0 p) p p =
+    settled_is_chip p hr.7 hr.4
+    ∙ (λ k. chip p (hd k) (record p { spr = record p.spr {
+        eval_copy_step = hr.5 k;
+        oam2_overflow = aim.0 k;
+        oam2_addr = oam_eq k;
+      } }) p p) in
+  let v1 = cond (eqb i 0) (horizontal_v p.t p.v) p.v in
+  let hv0 : reloaded_v false (8 * i + 257 + 0) p.t p.v ≡ v1 =
+    ap (λ b. cond b (horizontal_v p.t p.v) p.v)
+      (elim_bool (eqb i 0)
+        (λ on. eqb_yes (8 * i + 257 + 0) 257 (omega ((eqb-eq-true_iff i 0).0 on)) ∙ sym on)
+        (λ off. eqb_no (8 * i + 257 + 0) 257 (λ e. (eqb-eq-false_iff i 0).0 off (omega (e))) ∙ sym off)) in
+  let hv1 : reloaded_v false (8 * i + 257 + 1) p.t v1 ≡ v1 =
+    ap (λ b. cond b (horizontal_v p.t v1) v1) (eqb_no (8 * i + 257 + 1) 257 (λ e. omega (e))) in
+  let hv2 : reloaded_v false (8 * i + 257 + 2) p.t v1 ≡ v1 =
+    ap (λ b. cond b (horizontal_v p.t v1) v1) (eqb_no (8 * i + 257 + 2) 257 (λ e. omega (e))) in
+  let hv3 : reloaded_v false (8 * i + 257 + 3) p.t v1 ≡ v1 =
+    ap (λ b. cond b (horizontal_v p.t v1) v1) (eqb_no (8 * i + 257 + 3) 257 (λ e. omega (e))) in
+  let e1 = shown-n i 0 p (aimed-n i 0 p) in
+  let f1 = owned (pixel_own_address p) (bus-n 0 v1 p 0) in
+  let w0 = leave-act i 0 p p vid in
+  let s1 = kept-n i 0 (aimed-n i 0 p) w0.0 in
+  let p1 = chip p (8 * i + 257 + 1) e1 f1 s1 in
+  let e2 = spr_latch_row (shown-n i 1 p e1) e1.spr.oam_read_latch false in
+  let f2 = λ (b1 : ℕ). owned (pixel_own_address f1) (bus-n 1 v1 f1 b1) in
+  let w1 = leave-act i 1 p s1 w0.1 in
+  let s2 = kept-n i 1 e1 w1.0 in
+  let p2 = λ (b1 : ℕ). chip p (8 * i + 257 + 2) e2 (f2 b1) s2 in
+  let e3 = shown-n i 2 p e2 in
+  let f3 = λ (b1 : ℕ). owned (pixel_own_address (f2 b1)) (bus-n 2 v1 (f2 b1) 0) in
+  let w2 = leave-act i 2 p s2 w1.1 in
+  let s3 = kept-n i 2 e2 w2.0 in
+  let p3 = λ (b1 : ℕ). chip p (8 * i + 257 + 3) e3 (f3 b1) s3 in
+  let e4 = shown-n i 3 p e3 in
+  let f4 = λ (b1 b3 : ℕ). owned (pixel_own_address (f3 b1)) (bus-n 3 v1 (f3 b1) b3) in
+  let w3 = leave-act i 3 p s3 w2.1 in
+  let s4 = kept-n i 3 e3 w3.0 in
+  let p4 = λ (b1 b3 : ℕ). chip p (8 * i + 257 + 4) e4 (f4 b1 b3) s4 in
+  let dot0 : (c : Cart) → ppu_dot p c vid ≡ (p1, on_bus true (nt_addr p.v) p c, w0.1) = λ c.
+    ap (λ x. ppu_dot x c vid) same_p
+    ∙ names-dot i 0 v1 p p p p c vid hi omega hr.3 hv0
+    ∙ (λ k. (chip p (n1 k) e1 f1 s1, on_bus true (nt_addr p.v) (sym same_p k) c, w0.1)) in
+  let dot1 : (c : Cart) → ppu_dot p1 c w0.1 ≡ (p2 (byte_on_bus false (nt_addr v1) p1 c), on_bus false (nt_addr v1) p1 c, w1.1) = λ c.
+    names-dot i 1 v1 p e1 f1 s1 c w0.1 hi omega hr.3 hv1
+    ∙ (λ k. (chip p (n2 k) e2 (f2 (byte_on_bus false (nt_addr v1) p1 c)) s2, on_bus false (nt_addr v1) p1 c, w1.1)) in
+  let dot2 : (b1 : ℕ) (c : Cart) → ppu_dot (p2 b1) c w1.1 ≡ (p3 b1, on_bus true (nt_addr v1) (p2 b1) c, w2.1) = λ b1 c.
+    names-dot i 2 v1 p e2 (f2 b1) s2 c w1.1 hi omega hr.3 hv2
+    ∙ (λ k. (chip p (n3 k) e3 (f3 b1) s3, on_bus true (nt_addr v1) (p2 b1) c, w2.1)) in
+  let dot3 : (b1 : ℕ) (c : Cart) → ppu_dot (p3 b1) c w2.1 ≡ (p4 b1 (byte_on_bus false (nt_addr v1) (p3 b1) c), on_bus false (nt_addr v1) (p3 b1) c, w3.1) = λ b1 c.
+    names-dot i 3 v1 p e3 (f3 b1) s3 c w2.1 hi omega hr.3 hv3
+    ∙ (λ k. (chip p (n4 k) e4 (f4 b1 (byte_on_bus false (nt_addr v1) (p3 b1) c)) s4, on_bus false (nt_addr v1) (p3 b1) c, w3.1)) in
+  ( false
+  , nt_addr p.v, nt_addr v1, (λ _. nt_addr v1), (λ _. nt_addr v1)
+  , p1, w0.1, p2, w1.1, p3, (λ _. w2.1), p4, (λ _. w3.1)
+  , a12_name p.v, a12_name v1, (λ _. a12_name v1), (λ _. a12_name v1)
+  , latch-small (nt_addr p.v), (λ _. latch-small (nt_addr v1))
+  , dot0, dot1, dot2, dot3
+  )
+
+names-eq :
+  (p : Ppu) (c : Cart) (vid : Video) → TailReady p → p.dot ≤ 320 → bit_and p.dot 7 ≡ 1 →
+  tail_names_spec (raise p) p.dot c vid ≡ iter_dot 4 p c vid
+unfolding bg_names_ale_body bg_ale_body bg_read_body names-four-dots
+names-eq p c vid hr h320 h7 =
+  let d = p.dot in
+  let i = (d - 257) / 8 in
+  let b7 : bit_and d 7 ≡ d % 8 = bit_and-two-pow-sub-one 3 d in
+  let hi : i < 8 = omega (hr.0, h320) in
+  let hd : d ≡ 8 * i + 257 = omega (hr.0, b7, h7) in
+  let aim = hr.6 h320 h7 in
+  let oam_eq : p.spr.oam2_addr ≡ 4 * i + 0 = aim.1 ∙ omega in
+  let q0 = chip p (8 * i + 257) (aimed-n i 0 p) p p in
+  let same_p : p ≡ q0 =
+    settled_is_chip p hr.7 hr.4
+    ∙ (λ k. chip p (hd k) (record p { spr = record p.spr {
+        eval_copy_step = hr.5 k;
+        oam2_overflow = aim.0 k;
+        oam2_addr = oam_eq k;
+      } }) p p) in
+  let same_r : raise p ≡ chip p (8 * i + 257) (raise (aimed-n i 0 p)) p p =
+    ap raise same_p in
+  let fd = names-four-dots p vid hr h320 h7 in
+  let c1 = on_bus true fd.1 p c in
+  let b1 = byte_on_bus false fd.2 fd.5 c1 in
+  let c2 = on_bus false fd.2 fd.5 c1 in
+  let c3 = on_bus true (fd.3 b1) (fd.7 b1) c2 in
+  let b3 = byte_on_bus false (fd.4 b1) (fd.9 b1) c3 in
+  let c4 = on_bus false (fd.4 b1) (fd.9 b1) c3 in
+  let dots4 : iter_dot 4 p c vid ≡ (fd.11 b1 b3, c4, fd.12 b1) =
+    link 3 (p, c, vid) (fd.5, c1, fd.6) (fd.19 c)
+    ∙ link 2 (fd.5, c1, fd.6) (fd.7 b1, c2, fd.8) (fd.20 c1)
+    ∙ link 1 (fd.7 b1, c2, fd.8) (fd.9 b1, c3, fd.10 b1) (fd.21 b1 c2)
+    ∙ link 0 (fd.9 b1, c3, fd.10 b1) (fd.11 b1 b3, c4, fd.12 b1) (fd.22 b1 c3)
+    ∙ iter_dot_zero (fd.11 b1 b3) c4 (fd.12 b1) in
+  let first_eq : eqb d 257 ≡ eqb i 0 =
+    elim_bool (eqb i 0)
+      (λ on. eqb_yes d 257 (omega (hd, (eqb-eq-true_iff i 0).0 on)) ∙ sym on)
+      (λ off. eqb_no d 257 (λ e. (eqb-eq-false_iff i 0).0 off (omega (hd, e))) ∙ sym off) in
+  let oam_mod : (i * 4 + 3) % 256 ≡ 4 * i + 3 = omega (hi) in
+  let mul0 : i * 4 ≡ 4 * i + 0 = omega in
+  let mul_comm : i * 4 ≡ 4 * i = omega in
+  let dot_end : d + 4 ≡ 8 * i + 257 + 4 = omega (hd) in
+  let lhs_same :
+    tail_names_spec (raise p) d c vid ≡ (fd.11 b1 b3, c4, fd.12 b1) =
+    elim_bool (eqb i 0)
+      (λ on.
+        let z : i ≡ 0 = (eqb-eq-true_iff i 0).0 on in
+        let d257 : d ≡ 257 = omega (hd, z) in
+        let f_on : eqb d 257 ≡ true = first_eq ∙ on in
+        let spec_at : tail_names_spec (raise p) d c vid ≡ tail_names_spec (chip p 257 (raise (aimed-n 0 0 p)) p p) 257 c vid =
+          (λ k. tail_names_spec (same_r k) (d257 k) c vid)
+          ∙ (λ k. tail_names_spec (chip p (8 * z k + 257) (raise (aimed-n (z k) 0 p)) p p) 257 c vid) in
+        let target_at : (fd.11 b1 b3, c4, fd.12 b1) ≡ tail_names_spec (chip p 257 (raise (aimed-n 0 0 p)) p p) 257 c vid =
+            let q = chip p 257 (raise (aimed-n 0 0 p)) p p in
+            let lv = last_pixels q vid in
+            let v1 = horizontal_v p.t p.v in
+            let c1' = cart_ppu_addr c (bit_and (nt_addr p.v) 16383) in
+            let at1 = bit_or (bit_and (nt_addr v1) 16128) (bit_and (bit_and (nt_addr p.v) 16383) 255) in
+            let b1' = cart_ppu_read_val c1' at1 p.ciram in
+            let c2' = cart_ppu_read_state c1' (bit_and at1 16383) in
+            let c3' = cart_ppu_addr c2' (bit_and (nt_addr v1) 16383) in
+            let at3 = bit_or (bit_and (nt_addr v1) 16128) (bit_and (bit_and (nt_addr v1) 16383) 255) in
+            let b3' = cart_ppu_read_val c3' at3 p.ciram in
+            let c4' = cart_ppu_read_state c3' (bit_and at3 16383) in
+            let goal_p : (fd.11 b1 b3, c4, fd.12 b1) ≡
+              (let y = get_or p.spr.secondary_oam 0 0 in
+               let tile = get_or p.spr.secondary_oam 1 0 in
+               let attr = bit_and (get_or p.spr.secondary_oam 2 0) 227 in
+               let x = get_or p.spr.secondary_oam 3 0 in
+               (chip p 261
+                  (record (raise (aimed-n 0 0 p)) {
+                    scanline = p.scanline;
+                    ctrl_out = p.ctrl_out;
+                    out_wait = 0;
+                    oam_addr = 0;
+                    spr = record p.spr {
+                      eval_copy_step = 0;
+                      oam2_overflow = false;
+                      oam2_addr = 3;
+                      oam_read_latch = x;
+                      fetch_row = spr_row_of p.scanline y p.ctrl_out false;
+                      fetch_tile = tile;
+                      fetch_attr = attr;
+                    };
+                  })
+                  (owned (pixel_own_address (record p { v = v1 }))
+                    (record p {
+                      v = v1;
+                      addr_latch = bit_and (bit_and (nt_addr v1) 16383) 255;
+                      bus_data = b3';
+                      bg = record p.bg {
+                        addr_high = (at3 / 256) % 256;
+                        latch_nt = b1';
+                      };
+                    }))
+                  (record lv.0 { spr = record lv.0.spr {
+                    attr = set p.spr.attr 0 attr;
+                    x = set p.spr.x 0 x;
+                    is_zero = set p.spr.is_zero 0 p.spr.sprite0_in_next;
+                  } }),
+                c4', lv.1)) =
+              (λ k.
+                let i' = z k in
+                let f_eq = on k in
+                let v1' = cond f_eq (horizontal_v p.t p.v) p.v in
+                let e1 = shown-n i' 0 p (aimed-n i' 0 p) in
+                let f1 = owned (pixel_own_address p) (bus-n 0 v1' p 0) in
+                let w0 = cond f_eq (leave_dot (chip p p.dot p p p) 257 vid) (p, vid) in
+                let s1 = kept-n i' 0 (aimed-n i' 0 p) w0.0 in
+                let p1 = chip p (8 * i' + 257 + 1) e1 f1 s1 in
+                let e2 = spr_latch_row (shown-n i' 1 p e1) e1.spr.oam_read_latch false in
+                let c1k = cart_ppu_addr c (bit_and (nt_addr p.v) 16383) in
+                let b1k = cart_ppu_read_val c1k (latched (nt_addr v1') p1) p.ciram in
+                let c2k = cart_ppu_read_state c1k (bit_and (latched (nt_addr v1') p1) 16383) in
+                let f2 = owned (pixel_own_address f1) (bus-n 1 v1' f1 b1k) in
+                let w1 = cond f_eq (leave_dot (chip p p.dot p p s1) 258 w0.1) (s1, w0.1) in
+                let s2 = kept-n i' 1 e1 w1.0 in
+                let p2 = chip p (8 * i' + 257 + 2) e2 f2 s2 in
+                let e3 = shown-n i' 2 p e2 in
+                let f3 = owned (pixel_own_address f2) (bus-n 2 v1' f2 0) in
+                let w2 = cond f_eq (leave_dot (chip p p.dot p p s2) 259 w1.1) (s2, w1.1) in
+                let s3 = kept-n i' 2 e2 w2.0 in
+                let p3 = chip p (8 * i' + 257 + 3) e3 f3 s3 in
+                let c3k = cart_ppu_addr c2k (bit_and (nt_addr v1') 16383) in
+                let b3k = cart_ppu_read_val c3k (latched (nt_addr v1') p3) p.ciram in
+                let c4k = cart_ppu_read_state c3k (bit_and (latched (nt_addr v1') p3) 16383) in
+                let e4 = shown-n i' 3 p e3 in
+                let f4 = owned (pixel_own_address f3) (bus-n 3 v1' f3 b3k) in
+                let w3 = cond f_eq (leave_dot (chip p p.dot p p s3) 260 w2.1) (s3, w2.1) in
+                let s4 = kept-n i' 3 e3 w3.0 in
+                (chip p (8 * i' + 257 + 4) e4 f4 s4, c4k, w3.1)) in
+            goal_p in
+        spec_at ∙ sym target_at)
+      (λ off.
+        let nz : i ≢ 0 = (eqb-eq-false_iff i 0).0 off in
+        let f_off : eqb d 257 ≡ false = first_eq ∙ off in
+        let spec_at : tail_names_spec (raise p) d c vid ≡
+          (let q = chip p d (raise (aimed-n i 0 p)) p p in
+           let c1' = cart_ppu_addr c (bit_and (nt_addr p.v) 16383) in
+           let at1 = bit_or (bit_and (nt_addr p.v) 16128) (bit_and (bit_and (nt_addr p.v) 16383) 255) in
+           let b1' = cart_ppu_read_val c1' at1 p.ciram in
+           let c2' = cart_ppu_read_state c1' (bit_and at1 16383) in
+           let c3' = cart_ppu_addr c2' (bit_and (nt_addr p.v) 16383) in
+           let b3' = cart_ppu_read_val c3' at1 p.ciram in
+           let c4' = cart_ppu_read_state c3' (bit_and at1 16383) in
+           let y = get_or p.spr.secondary_oam (4 * i + 0) 0 in
+           let tile = get_or p.spr.secondary_oam (4 * i + 1) 0 in
+           let attr = bit_and (get_or p.spr.secondary_oam (4 * i + 2) 0) 227 in
+           let x = get_or p.spr.secondary_oam (4 * i + 3) 0 in
+           (chip p (8 * i + 257 + 4)
+              (record (raise (aimed-n i 0 p)) {
+                scanline = p.scanline;
+                ctrl_out = p.ctrl_out;
+                out_wait = 0;
+                oam_addr = 0;
+                spr = record p.spr {
+                  eval_copy_step = 0;
+                  oam2_overflow = false;
+                  oam2_addr = 4 * i + 3;
+                  oam_read_latch = x;
+                  fetch_row = spr_row_of p.scanline y p.ctrl_out false;
+                  fetch_tile = tile;
+                  fetch_attr = attr;
+                };
+              })
+              (owned (pixel_own_address p)
+                (record p {
+                  addr_latch = bit_and (bit_and (nt_addr p.v) 16383) 255;
+                  bus_data = b3';
+                  bg = record p.bg {
+                    addr_high = (at1 / 256) % 256;
+                    latch_nt = b1';
+                  };
+                }))
+              (record p { spr = record p.spr {
+                attr = set p.spr.attr i attr;
+                x = set p.spr.x i x;
+              } }),
+            c4', vid)) =
+          ap (λ x. tail_names_spec x d c vid) same_r
+          ∙ (λ k.
+              let first = f_off k in
+              let q = chip p (8 * i + 257) (raise (aimed-n i 0 p)) p p in
+              let lv = cond first (last_pixels q vid) (q, vid) in
+              let p0 = cond first
+                (record lv.0 { spr = record lv.0.spr { is_zero = set lv.0.spr.is_zero 0 lv.0.spr.sprite0_in_next } })
+                lv.0 in
+              let p1 = record p0 { oam_addr = 0 } in
+              let r1 = bg_names_ale p1 c in
+              let p2 = cond first (copy_horizontal r1.0) r1.0 in
+              let r2 = bg_names_read p2 r1.1 in
+              let p3 = record r2.0 { bg = record r2.0.bg { latch_nt = r2.2 } } in
+              let r3 = bg_names_ale p3 r2.1 in
+              let r4 = bg_names_read r3.0 r3.1 in
+              let q1 = r4.0 in
+              let y = get_or q1.spr.secondary_oam (mul0 k) 0 in
+              let tile = get_or q1.spr.secondary_oam (mul_comm k + 1) 0 in
+              let attr = bit_and (get_or q1.spr.secondary_oam (mul_comm k + 2) 0) 227 in
+              let x = get_or q1.spr.secondary_oam (mul_comm k + 3) 0 in
+              (record q1 {
+                 dot = dot_end k;
+                 pixel = record q1.pixel { own = pixel_own_address q1 };
+                 spr = record q1.spr {
+                   fetch_row = spr_row_of q1.scanline y q1.ctrl_out false;
+                   fetch_tile = tile;
+                   fetch_attr = attr;
+                   attr = set q1.spr.attr i attr;
+                   x = set q1.spr.x i x;
+                   oam_read_latch = x;
+                   oam2_addr = oam_mod k;
+                 };
+               }, r4.1, lv.1)) in
+        let target_at : (fd.11 b1 b3, c4, fd.12 b1) ≡
+          (let c1' = cart_ppu_addr c (bit_and (nt_addr p.v) 16383) in
+           let at1 = bit_or (bit_and (nt_addr p.v) 16128) (bit_and (bit_and (nt_addr p.v) 16383) 255) in
+           let b1' = cart_ppu_read_val c1' at1 p.ciram in
+           let c2' = cart_ppu_read_state c1' (bit_and at1 16383) in
+           let c3' = cart_ppu_addr c2' (bit_and (nt_addr p.v) 16383) in
+           let b3' = cart_ppu_read_val c3' at1 p.ciram in
+           let c4' = cart_ppu_read_state c3' (bit_and at1 16383) in
+           let y = get_or p.spr.secondary_oam (4 * i + 0) 0 in
+           let tile = get_or p.spr.secondary_oam (4 * i + 1) 0 in
+           let attr = bit_and (get_or p.spr.secondary_oam (4 * i + 2) 0) 227 in
+           let x = get_or p.spr.secondary_oam (4 * i + 3) 0 in
+           (chip p (8 * i + 257 + 4)
+              (record (raise (aimed-n i 0 p)) {
+                scanline = p.scanline;
+                ctrl_out = p.ctrl_out;
+                out_wait = 0;
+                oam_addr = 0;
+                spr = record p.spr {
+                  eval_copy_step = 0;
+                  oam2_overflow = false;
+                  oam2_addr = 4 * i + 3;
+                  oam_read_latch = x;
+                  fetch_row = spr_row_of p.scanline y p.ctrl_out false;
+                  fetch_tile = tile;
+                  fetch_attr = attr;
+                };
+              })
+              (owned (pixel_own_address p)
+                (record p {
+                  addr_latch = bit_and (bit_and (nt_addr p.v) 16383) 255;
+                  bus_data = b3';
+                  bg = record p.bg {
+                    addr_high = (at1 / 256) % 256;
+                    latch_nt = b1';
+                  };
+                }))
+              (record p { spr = record p.spr {
+                attr = set p.spr.attr i attr;
+                x = set p.spr.x i x;
+              } }),
+            c4', vid)) =
+          λ k.
+            let f_eq = off k in
+            let v1' = cond f_eq (horizontal_v p.t p.v) p.v in
+            let e1 = shown-n i 0 p (aimed-n i 0 p) in
+            let f1 = owned (pixel_own_address p) (bus-n 0 v1' p 0) in
+            let w0 = cond f_eq (leave_dot (chip p p.dot p p p) 257 vid) (p, vid) in
+            let s1 = record w0.0 { spr = record w0.0.spr {
+              is_zero = cond f_eq (set w0.0.spr.is_zero 0 p.spr.sprite0_in_next) w0.0.spr.is_zero;
+            } } in
+            let p1 = chip p (8 * i + 257 + 1) e1 f1 s1 in
+            let e2 = spr_latch_row (shown-n i 1 p e1) e1.spr.oam_read_latch false in
+            let c1k = cart_ppu_addr c (bit_and (nt_addr p.v) 16383) in
+            let b1k = cart_ppu_read_val c1k (latched (nt_addr v1') p1) p.ciram in
+            let c2k = cart_ppu_read_state c1k (bit_and (latched (nt_addr v1') p1) 16383) in
+            let f2 = owned (pixel_own_address f1) (bus-n 1 v1' f1 b1k) in
+            let w1 = cond f_eq (leave_dot (chip p p.dot p p s1) 258 w0.1) (s1, w0.1) in
+            let s2 = kept-n i 1 e1 w1.0 in
+            let p2 = chip p (8 * i + 257 + 2) e2 f2 s2 in
+            let e3 = shown-n i 2 p e2 in
+            let f3 = owned (pixel_own_address f2) (bus-n 2 v1' f2 0) in
+            let w2 = cond f_eq (leave_dot (chip p p.dot p p s2) 259 w1.1) (s2, w1.1) in
+            let s3 = kept-n i 2 e2 w2.0 in
+            let p3 = chip p (8 * i + 257 + 3) e3 f3 s3 in
+            let c3k = cart_ppu_addr c2k (bit_and (nt_addr v1') 16383) in
+            let b3k = cart_ppu_read_val c3k (latched (nt_addr v1') p3) p.ciram in
+            let c4k = cart_ppu_read_state c3k (bit_and (latched (nt_addr v1') p3) 16383) in
+            let e4 = shown-n i 3 p e3 in
+            let f4 = owned (pixel_own_address f3) (bus-n 3 v1' f3 b3k) in
+            let w3 = cond f_eq (leave_dot (chip p p.dot p p s3) 260 w2.1) (s3, w2.1) in
+            let s4 = kept-n i 3 e3 w3.0 in
+            (chip p (8 * i + 257 + 4) e4 f4 s4, c4k, w3.1) in
+        spec_at ∙ sym target_at) in
+  lhs_same ∙ sym dots4
+
+-- ============================================================================
+-- Case 4: Pattern (dots 261 + 8*i .. 264 + 8*i, i < 8)
+-- ============================================================================
+
+abbrev aimed-p : Ppu → Ppu
+aimed-p e = record e { spr = record e.spr { eval_copy_step = 0 } }
+
+abbrev shown-p : ℕ → Ppu → Ppu → Ppu
+shown-p j p e =
+  let next = bit_and ((e.spr.oam2_addr + 1) % 256) 31 in
+  let inc_addr = cond e.spr.oam2_overflow e.spr.oam2_addr next in
+  let inc_ovf = cond e.spr.oam2_overflow true (eqb next 0) in
+  record (raise e) {
+    scanline = p.scanline;
+    ctrl_out = p.ctrl_out;
+    out_wait = 0;
+    oam_addr = 0;
+    spr = record e.spr {
+      eval_copy_step = 0;
+      oam_read_latch = spr_secondary_byte e;
+      oam2_addr = cond (eqb j 7) inc_addr e.spr.oam2_addr;
+      oam2_overflow = cond (eqb j 7) inc_ovf e.spr.oam2_overflow;
+    };
+  }
+
+abbrev kept-p : ℕ → ℕ → Ppu → ℕ → Ppu → Ppu
+kept-p i j e byte s =
+  let bits = shown_bits (leb 16 e.spr.fetch_row) e.spr.fetch_attr byte in
+  record s { spr = record s.spr {
+    pat_lo = cond (eqb j 5) (set s.spr.pat_lo i bits) s.spr.pat_lo;
+    pat_hi = cond (eqb j 7) (set s.spr.pat_hi i bits) s.spr.pat_hi;
+  } }
+
+abbrev bus-p : ℕ → Ppu → Ppu → Ppu → ℕ → Ppu
+bus-p j p e f byte =
+  let low = sprite_pattern_addr p.ctrl_out e.spr.fetch_row e.spr.fetch_tile e.spr.fetch_attr in
+  let a = cond (ltb j 6) low (low + 8) in
+  let on = bit_and a 16383 in
+  let asks = eqb (bit_and j 1) 0 in
+  record f {
+    addr_latch = cond asks (bit_and on 255) f.addr_latch;
+    bus_data = cond asks f.bus_data byte;
+    bg = record f.bg {
+      addr_high = (cond asks on (latched a f) / 256) % 256;
+    };
+  }
+
+abbrev pat-addr : ℕ → Ppu → Ppu → ℕ
+pat-addr j p e =
+  let low = sprite_pattern_addr p.ctrl_out e.spr.fetch_row e.spr.fetch_tile e.spr.fetch_attr in
+  cond (ltb j 6) low (low + 8)
+
+abbrev LoadP : ℕ → ℕ → Type 0
+LoadP i j =
+  (p e f s : Ppu) (c : Cart) →
+  let d = 8 * i + 257 + j in
+  let e0 = aimed-p e in
+  let asks = eqb (bit_and j 1) 0 in
+  let a = pat-addr j p e0 in
+  let q = chip p d (raise e0) f s in
+  let byte = byte_on_bus asks a q c in
+  ppu_tick_sprite_fetch q d c
+    ≡ (chip p d (shown-p j p e0) (bus-p j p e0 f byte) (kept-p i j e0 byte s), on_bus asks a q c)
+
+load-p4 : (i : ℕ) → i < 8 → LoadP i 4
+unfolding ppu_sprite_fetch_body spr_fetch_body spr_fetch_oam_body spr_pattern_body bg_ale_body
+load-p4 = below_eight (λ i. LoadP i 4)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-p5 : (i : ℕ) → i < 8 → LoadP i 5
+unfolding ppu_sprite_fetch_body spr_fetch_body spr_fetch_oam_body spr_pattern_body bg_read_body
+load-p5 = below_eight (λ i. LoadP i 5)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-p6 : (i : ℕ) → i < 8 → LoadP i 6
+unfolding ppu_sprite_fetch_body spr_fetch_body spr_fetch_oam_body spr_pattern_body bg_ale_body
+load-p6 = below_eight (λ i. LoadP i 6)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+  (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl) (λ _ _ _ _ _. refl)
+
+load-p7-ovf :
+  (i : ℕ) → i < 8 → (ovf : Bool) → (p e f s : Ppu) (c : Cart) →
+  let e1 = record e { spr = record e.spr { oam2_overflow = ovf } } in
+  let d = 8 * i + 257 + 7 in
+  let e0 = aimed-p e1 in
+  let a = pat-addr 7 p e0 in
+  let q = chip p d (raise e0) f s in
+  let byte = byte_on_bus false a q c in
+  ppu_tick_sprite_fetch q d c
+    ≡ (chip p d (shown-p 7 p e0) (bus-p 7 p e0 f byte) (kept-p i 7 e0 byte s), on_bus false a q c)
+unfolding ppu_sprite_fetch_body spr_fetch_body spr_fetch_oam_body spr_pattern_body bg_read_body
+load-p7-ovf = below_eight
+  (λ i. (ovf : Bool) → (p e f s : Ppu) (c : Cart) →
+    let e1 = record e { spr = record e.spr { oam2_overflow = ovf } } in
+    let d = 8 * i + 257 + 7 in
+    let e0 = aimed-p e1 in
+    let a = pat-addr 7 p e0 in
+    let q = chip p d (raise e0) f s in
+    let byte = byte_on_bus false a q c in
+    ppu_tick_sprite_fetch q d c
+      ≡ (chip p d (shown-p 7 p e0) (bus-p 7 p e0 f byte) (kept-p i 7 e0 byte s), on_bus false a q c))
+  (λ ovf _ _ _ _ _. elim ovf [ true ↦ refl | false ↦ refl ])
+  (λ ovf _ _ _ _ _. elim ovf [ true ↦ refl | false ↦ refl ])
+  (λ ovf _ _ _ _ _. elim ovf [ true ↦ refl | false ↦ refl ])
+  (λ ovf _ _ _ _ _. elim ovf [ true ↦ refl | false ↦ refl ])
+  (λ ovf _ _ _ _ _. elim ovf [ true ↦ refl | false ↦ refl ])
+  (λ ovf _ _ _ _ _. elim ovf [ true ↦ refl | false ↦ refl ])
+  (λ ovf _ _ _ _ _. elim ovf [ true ↦ refl | false ↦ refl ])
+  (λ ovf _ _ _ _ _. elim ovf [ true ↦ refl | false ↦ refl ])
+
+load-p7 : (i : ℕ) → i < 8 → LoadP i 7
+load-p7 i hi p e f s c = load-p7-ovf i hi e.spr.oam2_overflow p e f s c
+
+pat-dot :
+  (i j : ℕ) (p e f s : Ppu) (c : Cart) (vid : Video) →
+  i < 8 → 4 ≤ j → j < 8 → p.scanline < 240 →
+  let d = 8 * i + 257 + j in
+  let e0 = aimed-p e in
+  let asks = eqb (bit_and j 1) 0 in
+  let a = pat-addr j p e0 in
+  let x = chip p d e0 f s in
+  let byte = byte_on_bus asks a x c in
+  ppu_dot x c vid
+    ≡ (chip p (d + 1) (shown-p j p e0) (owned (pixel_own_address f) (bus-p j p e0 f byte)) (kept-p i j e0 byte s),
+       on_bus asks a x c, vid)
+unfolding ppu_visible_body
+pat-dot i j p e f s c vid hi h4 h8 hl =
+  let d = 8 * i + 257 + j in
+  let e0 = aimed-p e in
+  let asks = eqb (bit_and j 1) 0 in
+  let a = pat-addr j p e0 in
+  let x = chip p d e0 f s in
+  let y = chip p d (raise e0) f s in
+  let byte = byte_on_bus asks a x c in
+  let q = shown-p j p e0 in
+  let b0 = bus-p j p e0 f byte in
+  let s1 = kept-p i j e0 byte s in
+  let not0 : eqb d 0 ≡ false = eqb_no d 0 (λ e1. omega (e1)) in
+  let not256 : leb d 256 ≡ false = leb_no d 256 omega in
+  let not260 : leb d 260 ≡ false = leb_no d 260 (omega (h4)) in
+  let in320 : leb d 320 ≡ true = leb_yes d 320 (omega (hi, h8)) in
+  let not257 : eqb d 257 ≡ false = eqb_no d 257 (λ e1. omega (e1, h4)) in
+  let not_row : eqb (bit_and d 7) 2 ≡ false =
+    eqb_no (bit_and d 7) 2 (λ e1. omega (e1, bit_and-two-pow-sub-one 3 d, h4, h8)) in
+  let ld : LoadP i j =
+    below_eight (λ k. 4 ≤ k → LoadP i k)
+      (λ e1. absurd (omega (e1))) (λ e1. absurd (omega (e1)))
+      (λ e1. absurd (omega (e1))) (λ e1. absurd (omega (e1)))
+      (λ _. load-p4 i hi) (λ _. load-p5 i hi) (λ _. load-p6 i hi) (λ _. load-p7 i hi) j h8 h4 in
+  let own : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ r. (line_only y r.0, r.1, r.2) in
+  let fetch : (Ppu × Video) → (Ppu × Cart × Video) = λ g.
+    let r = ppu_tick_sprite_fetch g.0 d c in (r.0, r.1, g.1) in
+  let part : ppu_tick_visible y d c vid ≡ (chip p d q b0 s1, on_bus asks a x c, vid) =
+    ap own
+      (cond_off (eqb d 0) _ _ not0 ∙ cond_off (leb d 256) _ _ not256 ∙ cond_on (leb d 320) _ _ in320
+       ∙ ap fetch (cond_off (leb d 260) _ _ not260)
+       ∙ (λ k. let r = ld p e f s c k in (r.0, r.1, vid))) in
+  visible_dot p e0 f s q b0 s1 d c (on_bus asks a x c) vid vid hl refl (omega (hi, h8)) not257 part
+  ∙ (λ k. (chip p (d + 1) (cond (not_row k) (spr_latch_row q e0.spr.oam_read_latch false) q) (owned (pixel_own_address f) b0) s1, on_bus asks a x c, vid))
+
+pattern-four-dots :
+  (p : Ppu) (vid : Video) → TailReady p → p.dot ≤ 320 → bit_and p.dot 7 ≡ 5 → FourDots p vid
+pattern-four-dots p vid hr h320 h7 =
+  let d = p.dot in
+  let i = (d - 257) / 8 in
+  let b7 : bit_and d 7 ≡ d % 8 = bit_and-two-pow-sub-one 3 d in
+  let hi : i < 8 = omega (hr.0, h320) in
+  let hd : d ≡ 8 * i + 257 + 4 = omega (hr.0, b7, h7) in
+  let n5 : 8 * i + 257 + 4 + 1 ≡ 8 * i + 257 + 5 = omega in
+  let n6 : 8 * i + 257 + 5 + 1 ≡ 8 * i + 257 + 6 = omega in
+  let n7 : 8 * i + 257 + 6 + 1 ≡ 8 * i + 257 + 7 = omega in
+  let n8 : 8 * i + 257 + 7 + 1 ≡ 8 * i + 257 + 8 = omega in
+  let same_p : p ≡ chip p (8 * i + 257 + 4) (aimed-p p) p p =
+    settled_is_chip p hr.7 hr.4
+    ∙ (λ k. chip p (hd k) (record p { spr = record p.spr { eval_copy_step = hr.5 k } }) p p) in
+  let low = sprite_pattern_addr p.ctrl_out p.spr.fetch_row p.spr.fetch_tile p.spr.fetch_attr in
+  let e1 = shown-p 4 p (aimed-p p) in
+  let f1 = owned (pixel_own_address p) (bus-p 4 p (aimed-p p) p 0) in
+  let s1 = kept-p i 4 (aimed-p p) 0 p in
+  let p1 = chip p (8 * i + 257 + 5) e1 f1 s1 in
+  let e2 = shown-p 5 p e1 in
+  let f2 = λ (b1 : ℕ). owned (pixel_own_address f1) (bus-p 5 p e1 f1 b1) in
+  let s2 = λ (b1 : ℕ). kept-p i 5 e1 b1 s1 in
+  let p2 = λ (b1 : ℕ). chip p (8 * i + 257 + 6) e2 (f2 b1) (s2 b1) in
+  let e3 = shown-p 6 p e2 in
+  let f3 = λ (b1 : ℕ). owned (pixel_own_address (f2 b1)) (bus-p 6 p e2 (f2 b1) 0) in
+  let s3 = λ (b1 : ℕ). kept-p i 6 e2 0 (s2 b1) in
+  let p3 = λ (b1 : ℕ). chip p (8 * i + 257 + 7) e3 (f3 b1) (s3 b1) in
+  let e4 = shown-p 7 p e3 in
+  let f4 = λ (b1 b3 : ℕ). owned (pixel_own_address (f3 b1)) (bus-p 7 p e3 (f3 b1) b3) in
+  let s4 = λ (b1 b3 : ℕ). kept-p i 7 e3 b3 (s3 b1) in
+  let p4 = λ (b1 b3 : ℕ). chip p (8 * i + 257 + 8) e4 (f4 b1 b3) (s4 b1 b3) in
+  let dot0 : (c : Cart) → ppu_dot p c vid ≡ (p1, on_bus true low p c, vid) = λ c.
+    ap (λ x. ppu_dot x c vid) same_p
+    ∙ pat-dot i 4 p p p p c vid hi omega omega hr.3
+    ∙ (λ k. (chip p (n5 k) e1 f1 s1, on_bus true low (sym same_p k) c, vid)) in
+  let dot1 : (c : Cart) → ppu_dot p1 c vid ≡ (p2 (byte_on_bus false low p1 c), on_bus false low p1 c, vid) = λ c.
+    pat-dot i 5 p e1 f1 s1 c vid hi omega omega hr.3
+    ∙ (λ k. (chip p (n6 k) e2 (f2 (byte_on_bus false low p1 c)) (s2 (byte_on_bus false low p1 c)), on_bus false low p1 c, vid)) in
+  let dot2 : (b1 : ℕ) (c : Cart) → ppu_dot (p2 b1) c vid ≡ (p3 b1, on_bus true (low + 8) (p2 b1) c, vid) = λ b1 c.
+    pat-dot i 6 p e2 (f2 b1) (s2 b1) c vid hi omega omega hr.3
+    ∙ (λ k. (chip p (n7 k) e3 (f3 b1) (s3 b1), on_bus true (low + 8) (p2 b1) c, vid)) in
+  let dot3 : (b1 : ℕ) (c : Cart) → ppu_dot (p3 b1) c vid ≡ (p4 b1 (byte_on_bus false (low + 8) (p3 b1) c), on_bus false (low + 8) (p3 b1) c, vid) = λ b1 c.
+    pat-dot i 7 p e3 (f3 b1) (s3 b1) c vid hi omega omega hr.3
+    ∙ (λ k. (chip p (n8 k) e4 (f4 b1 (byte_on_bus false (low + 8) (p3 b1) c)) (s4 b1 (byte_on_bus false (low + 8) (p3 b1) c)), on_bus false (low + 8) (p3 b1) c, vid)) in
+  ( a12 low
+  , low, low, (λ _. low + 8), (λ _. low + 8)
+  , p1, vid, p2, vid, p3, (λ _. vid), p4, (λ _. vid)
+  , refl, refl
+  , (λ _. a12_sprite_high p.ctrl_out p.spr.fetch_row p.spr.fetch_tile p.spr.fetch_attr)
+  , (λ _. a12_sprite_high p.ctrl_out p.spr.fetch_row p.spr.fetch_tile p.spr.fetch_attr)
+  , latch-small low, (λ _. latch-small (low + 8))
+  , dot0, dot1, dot2, dot3
+  )
+
+turned-shown : (r a b : ℕ) → cond (ltb r 16) (turned b a) 0 ≡ shown_bits (leb 16 r) a b
+turned-shown r a b = grind
+
+pattern-eq :
+  (p : Ppu) (c : Cart) (vid : Video) → TailReady p → p.dot ≤ 320 → bit_and p.dot 7 ≡ 5 →
+  let r = tail_pattern_spec (raise p) p.dot c in
+  (r.0, r.1, vid) ≡ iter_dot 4 p c vid
+unfolding bg_ale_body bg_read_body pattern-four-dots
+pattern-eq p c vid hr h320 h7 =
+  let d = p.dot in
+  let i = (d - 257) / 8 in
+  let b7 : bit_and d 7 ≡ d % 8 = bit_and-two-pow-sub-one 3 d in
+  let hi : i < 8 = omega (hr.0, h320) in
+  let hd : d ≡ 8 * i + 257 + 4 = omega (hr.0, b7, h7) in
+  let dot_end : d + 4 ≡ 8 * i + 257 + 8 = omega (hd) in
+  let same_r : raise p ≡ chip p (8 * i + 257 + 4) (raise (aimed-p p)) p p =
+    ap raise (settled_is_chip p hr.7 hr.4
+      ∙ (λ k. chip p (hd k) (record p { spr = record p.spr { eval_copy_step = hr.5 k } }) p p)) in
+  let fd = pattern-four-dots p vid hr h320 h7 in
+  let c1 = on_bus true fd.1 p c in
+  let b1 = byte_on_bus false fd.2 fd.5 c1 in
+  let c2 = on_bus false fd.2 fd.5 c1 in
+  let c3 = on_bus true (fd.3 b1) (fd.7 b1) c2 in
+  let b3 = byte_on_bus false (fd.4 b1) (fd.9 b1) c3 in
+  let c4 = on_bus false (fd.4 b1) (fd.9 b1) c3 in
+  let dots4 : iter_dot 4 p c vid ≡ (fd.11 b1 b3, c4, vid) =
+    link 3 (p, c, vid) (fd.5, c1, vid) (fd.19 c)
+    ∙ link 2 (fd.5, c1, vid) (fd.7 b1, c2, vid) (fd.20 c1)
+    ∙ link 1 (fd.7 b1, c2, vid) (fd.9 b1, c3, vid) (fd.21 b1 c2)
+    ∙ link 0 (fd.9 b1, c3, vid) (fd.11 b1 b3, c4, vid) (fd.22 b1 c3)
+    ∙ iter_dot_zero (fd.11 b1 b3) c4 vid in
+  let low = sprite_pattern_addr p.ctrl_out p.spr.fetch_row p.spr.fetch_tile p.spr.fetch_attr in
+  let ts1 = turned-shown p.spr.fetch_row p.spr.fetch_attr b1 in
+  let ts3 = turned-shown p.spr.fetch_row p.spr.fetch_attr b3 in
+  let d0 = 8 * i + 257 + 4 in
+  let e0 = record (raise (aimed-p p)) { oam_addr = 0 } in
+  let f1 = bus-p 4 p (aimed-p p) p 0 in
+  let f2 = bus-p 5 p (aimed-p p) f1 b1 in
+  let f3 = bus-p 6 p (aimed-p p) f2 0 in
+  let f4 = bus-p 7 p (aimed-p p) f3 b3 in
+  let s1 : bg_bus_ale (chip p d0 e0 p p) low c ≡ (chip p d0 e0 f1 p, c1) = refl in
+  let s2 : bg_bus_read (chip p d0 e0 f1 p) low c1 ≡ (chip p d0 e0 f2 p, c2, b1) = refl in
+  let s3 : bg_bus_ale (chip p d0 e0 f2 p) (low + 8) c2 ≡ (chip p d0 e0 f3 p, c3) = refl in
+  let s4 : bg_bus_read (chip p d0 e0 f3 p) (low + 8) c3 ≡ (chip p d0 e0 f4 p, c4, b3) = refl in
+  let q_in = chip p d0 (raise (aimed-p p)) p p in
+  let run_bus :
+    (let p0 = record q_in { oam_addr = 0 } in
+     let r1 = bg_bus_ale p0 low c in
+     let r2 = bg_bus_read r1.0 low r1.1 in
+     let r3 = bg_bus_ale r2.0 (low + 8) r2.1 in
+     let r4 = bg_bus_read r3.0 (low + 8) r3.1 in
+     (r4.0, r4.1, r2.2, r4.2))
+    ≡ (chip p d0 e0 f4 p, c4, b1, b3) =
+    (λ k.
+      let r1 = s1 k in
+      let r2 = bg_bus_read r1.0 low r1.1 in
+      let r3 = bg_bus_ale r2.0 (low + 8) r2.1 in
+      let r4 = bg_bus_read r3.0 (low + 8) r3.1 in
+      (r4.0, r4.1, r2.2, r4.2))
+    ∙ (λ k.
+        let r2 = s2 k in
+        let r3 = bg_bus_ale r2.0 (low + 8) r2.1 in
+        let r4 = bg_bus_read r3.0 (low + 8) r3.1 in
+        (r4.0, r4.1, r2.2, r4.2))
+    ∙ (λ k.
+        let r3 = s3 k in
+        let r4 = bg_bus_read r3.0 (low + 8) r3.1 in
+        (r4.0, r4.1, b1, r4.2))
+    ∙ (λ k.
+        let r4 = s4 k in
+        (r4.0, r4.1, b1, r4.2)) in
+  let finish : (Ppu × Cart × ℕ × ℕ) → (Ppu × Cart) = λ z.
+    let q = z.0 in
+    let shown = ltb q.spr.fetch_row 16 in
+    let p1 = record q {
+      pixel = record q.pixel { own = pixel_own_address q };
+      spr = record q.spr {
+        pat_lo = set q.spr.pat_lo i (cond shown (turned z.2 q.spr.fetch_attr) 0);
+        pat_hi = set q.spr.pat_hi i (cond shown (turned z.3 q.spr.fetch_attr) 0);
+      };
+    } in
+    let p2 = spr_inc_oam2_addr (spr_show_secondary p1) in
+    (record p2 { dot = d + 4 }, z.1) in
+  let step_fin : finish (chip p d0 e0 f4 p, c4, b1, b3) ≡ (fd.11 b1 b3, c4) =
+    λ k.
+      let p1 = chip p d0 e0 (owned (pixel_own_address p) f4)
+        (record p { spr = record p.spr {
+          pat_lo = set p.spr.pat_lo i (ts1 k);
+          pat_hi = set p.spr.pat_hi i (ts3 k);
+        } }) in
+      let p2 = spr_inc_oam2_addr (spr_show_secondary p1) in
+      (record p2 { dot = dot_end k }, c4) in
+  let lhs : tail_pattern_spec (raise p) d c ≡ (fd.11 b1 b3, c4) =
+    ap (λ x. tail_pattern_spec x d c) same_r ∙ ap finish run_bus ∙ step_fin in
+  (λ k. ((lhs k).0, (lhs k).1, vid)) ∙ sym dots4
+
+-- ============================================================================
+-- Combined theorems for `tail::run` and `FourDots`
+-- ============================================================================
+
+pub tail_step_is_dots :
+  (p : Ppu) (c : Cart) (vid : Video) → TailReady p →
+  tail_step_spec p c vid ≡ iter_dot 4 p c vid
+tail_step_is_dots p c vid hr =
+  let d = p.dot in
+  let q = raise p in
+  elim_bool (ltb 336 d)
+    (λ on336.
+      let hd : d ≡ 337 = omega (hr.2, (ltb-eq-true_iff 336 d).0 on336) in
+      cond_on (ltb 336 d) _ _ on336 ∙ ends-eq p c vid hr hd)
+    (λ off336.
+      let h336 : d ≤ 336 = (ltb-eq-false_iff 336 d).0 off336 in
+      cond_off (ltb 336 d) _ _ off336
+      ∙ elim_bool (ltb 320 d)
+          (λ on320.
+            let h321 : 321 ≤ d = (ltb-eq-true_iff 320 d).0 on320 in
+            cond_on (ltb 320 d) _ _ on320 ∙ tiles-eq p c vid hr h321 h336)
+          (λ off320.
+            let h320 : d ≤ 320 = (ltb-eq-false_iff 320 d).0 off320 in
+            cond_off (ltb 320 d) _ _ off320
+            ∙ elim_bool (eqb (bit_and d 7) 1)
+                (λ on7.
+                  let h7 : bit_and d 7 ≡ 1 = (eqb-eq-true_iff (bit_and d 7) 1).0 on7 in
+                  cond_on (eqb (bit_and d 7) 1) _ _ on7 ∙ names-eq p c vid hr h320 h7)
+                (λ off7.
+                  let h7 : bit_and d 7 ≡ 5 = mod8-split d hr.1 ((eqb-eq-false_iff (bit_and d 7) 1).0 off7) in
+                  cond_off (eqb (bit_and d 7) 1) _ _ off7 ∙ pattern-eq p c vid hr h320 h7)))
+
+pub tail_run_is_ticks :
+  (p : Ppu) (c : Cart) (vid : Video) → TailReady p →
+  let r = tail_step_spec p c vid in
+  (decay_dots 4 r.0, r.1, r.2) ≡ iter_tick 4 p c vid
+tail_run_is_ticks p c vid hr =
+  let fades : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ x. (decay_dots 4 x.0, x.1, x.2) in
+  ap fades (tail_step_is_dots p c vid hr)
+  ∙ sym (ap (λ x. iter_tick 4 x c vid) (sym (decay_dots_zero p))
+         ∙ ticks_are_dots 4 0 p c vid (settled_is_idle p hr.7))
+
+pub tail_four_dots :
+  (p : Ppu) (vid : Video) → TailReady p → p.bg.latch_nt < 256 → FourDots p vid
+tail_four_dots p vid hr hnt =
+  let d = p.dot in
+  elim_bool (ltb 336 d)
+    (λ on336. ends-four-dots p vid hr (omega (hr.2, (ltb-eq-true_iff 336 d).0 on336)))
+    (λ off336.
+      let h336 : d ≤ 336 = (ltb-eq-false_iff 336 d).0 off336 in
+      elim_bool (ltb 320 d)
+        (λ on320. tiles-four-dots p vid hr ((ltb-eq-true_iff 320 d).0 on320) h336 hnt)
+        (λ off320.
+          let h320 : d ≤ 320 = (ltb-eq-false_iff 320 d).0 off320 in
+          elim_bool (eqb (bit_and d 7) 1)
+            (λ on7. names-four-dots p vid hr h320 ((eqb-eq-true_iff (bit_and d 7) 1).0 on7))
+            (λ off7. pattern-four-dots p vid hr h320 (mod8-split d hr.1 ((eqb-eq-false_iff (bit_and d 7) 1).0 off7)))))
