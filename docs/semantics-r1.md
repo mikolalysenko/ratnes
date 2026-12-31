@@ -1245,9 +1245,7 @@ game. It asks nothing more of the console than `keenly`.
 
 Some programs switch NMIs on again before their handler has returned. If
 the handler is still busy when the next vertical blank begins, it is
-interrupted in turn. Each entry leaves three bytes on the stack. The
-Legend of Zelda does this, and its shortest runs in `runs/` nest handlers
-until the stack is full.
+interrupted in turn. Each entry leaves three bytes on the stack.
 
 The states of such a run differ in how many handlers are open. A
 certificate that lists states would need each of them once for every
