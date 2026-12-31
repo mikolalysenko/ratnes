@@ -162,17 +162,25 @@ spr_close_eval ppu stepped = record ppu { spr = record ppu.spr {
   eval_from = 0;
 } }
 
+-- `$2000` as it stands at the end of the dot (matches `sprites::ctrl_ahead`). A sprite's Y is compared with the
+-- line late in the dot, so a new height that comes in it counts already.
+-- https://www.nesdev.org/wiki/PPU_sprite_evaluation
+abbrev pub spr_ctrl_ahead : Ppu → ℕ
+spr_ctrl_ahead ppu = cond (eqb ppu.out_wait 1) ppu.ctrl ppu.ctrl_out
+
 -- OAMADDR's step in an even dot of evaluation: up by one while a sprite is copied (`copies`), and
 -- otherwise on to the next multiple of four. The low two bits follow the byte that is shown, which
 -- is not the one judged once secondary OAM is full: the sprite overflow bug. After a write to
--- `$2003` that is lost (`addr_held` is 2) the high six and the low two are those of `eval_from`.
+-- `$2003` that is lost (`addr_held` is 2) the high six and the low two are those of `eval_from`. A new sprite
+-- height that comes in the first half of the next dot is in time for the low two.
 -- https://www.nesdev.org/wiki/PPU_sprite_evaluation#Sprite_overflow_bug
 abbrev pub spr_step_addr : Ppu → Bool → Ppu
 spr_step_addr ppu copies =
   let back = eqb ppu.spr.addr_held 2 in
   let from_ = cond back ppu.spr.eval_from ppu.oam_addr in
   let p1 = record ppu { spr = record ppu.spr { eval_from = ppu.oam_addr } } in
-  let shown = spr_in_range ppu.scanline ppu.spr.oam_read_latch ppu.ctrl_out in
+  let ctrl = cond (eqb ppu.out_wait 2 && ppu.bg.early) ppu.ctrl (spr_ctrl_ahead ppu) in
+  let shown = spr_in_range ppu.scanline ppu.spr.oam_read_latch ctrl in
   let counts = not (eqb ppu.spr.eval_copy_step 0)
     || (shown && not ppu.spr.eval_end && not (spr_ends_eval p1)) in
   let low = cond counts (bit_and (cond back from_ ((from_ + 1) % 256)) 3) 0 in
@@ -205,7 +213,7 @@ spr_eval_body ppu dot =
   let at = bit_and ppu.spr.oam2_addr 31 in
   let shows = ppu.spr.oam2_overflow || ppu.spr.eval_end in
   let hit = eqb ppu.spr.eval_copy_step 0 && not ppu.spr.eval_end
-    && spr_in_range ppu.scanline judged ppu.ctrl_out in
+    && spr_in_range ppu.scanline judged (spr_ctrl_ahead ppu) in
   let copies = hit || not (eqb ppu.spr.eval_copy_step 0) in
   let p1 = record ppu { spr = record ppu.spr {
     oam_read_latch = cond shows (get_or ppu.spr.secondary_oam at 0) judged;
@@ -428,16 +436,24 @@ abbrev pub spr_show_secondary : Ppu → Ppu
 spr_show_secondary ppu =
   record ppu { spr = record ppu.spr { oam_read_latch = spr_secondary_byte ppu } }
 
+-- What `fetch_row` gets for a sprite with the Y byte `y`: the line less Y, and bit 15 as well if the sprite is
+-- not on the line with the height in `ctrl`, or if none may be (`copying`). So it is on the line when this is
+-- below 16.
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+abbrev pub spr_row_of : (line y ctrl : ℕ) → (copying : Bool) → ℕ
+spr_row_of line y ctrl copying =
+  let row = (bit_and line 255 + 65536 - y) % 65536 in
+  cond (copying || leb (sprite_height_nat ctrl) row) (bit_or row 32768) row
+
 -- Takes the row and the tile of a sprite from the bytes that secondary OAM shows in two dots after
 -- one another: `y` in the first and `oam_read_latch` in the second. On the pre-render line the row
 -- counts from line 5, the low eight bits of 261. While evaluation is still copying a sprite
--- (`copying`) no other is found to be on the line.
+-- (`copying`) no other is found to be on the line. Whether the sprite is on it is settled here.
 -- https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
 abbrev pub spr_latch_row : Ppu → ℕ → Bool → Ppu
 spr_latch_row ppu y copying =
-  let row = (bit_and ppu.scanline 255 + 65536 - y) % 65536 in
   record ppu { spr = record ppu.spr {
-    fetch_row = cond copying (bit_or row 32768) row;
+    fetch_row = spr_row_of ppu.scanline y (spr_ctrl_ahead ppu) copying;
     fetch_tile = ppu.spr.oam_read_latch;
   } }
 
@@ -518,7 +534,7 @@ spr_pattern_body ppu dot c =
   let low = spr_pattern_addr ppu in
   let addr = cond (ltb step 6) low (low + 8) in
   let r = bg_bus_read ppu addr c in
-  let bits = cond (leb (sprite_height_nat r.0.ctrl_out) r.0.spr.fetch_row)
+  let bits = cond (leb 16 r.0.spr.fetch_row)
     0
     (cond (not (eqb (bit_and r.0.spr.fetch_attr 64) 0)) (reverse_bits r.2) r.2) in
   cond (eqb (bit_and step 1) 0)

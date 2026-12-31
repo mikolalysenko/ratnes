@@ -2,22 +2,27 @@
 -- access can begin a new warm-up in a reset-free interval.
 -- https://www.nesdev.org/wiki/PPU_power_up_state
 -- https://www.nesdev.org/wiki/PPU_registers
-from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌
-from Rattle.cart.types use Cart, Ntsc
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use Cart, Ntsc, Region
 from Rattle.lift.crate.proofs.R1Clock use cases-bit
 from Rattle.lift.crate.proofs.R1Position use Valid, one
 from Rattle.lift.crate.proofs.R1Reg use rules
-from Rattle.nes.specs.Clock use ppu_div
+from Rattle.nes.specs.Clock use count_by, ppu_div
+from Rattle.nes.specs.MemoryMap use ppu_moment
 from Rattle.nes.specs.NesCycle use run_ppu_loop_spec, run_ppu_spec
-from Rattle.nes.types use Nes, Output
-from Rattle.ppu.specs.Facts use reg_write_with_bus_keeps_warming, reg_write_with_bus_nmi_fields
+from Rattle.nes.types use Nes, Output, clock-Clock as Clock
+from Rattle.ppu.specs.Facts use
+    locked_lets_go, reg_write_with_bus_keeps_warming, reg_write_with_bus_nmi_fields,
+    tick_warming_clear_at_prerender_dot1
 from Rattle.ppu.specs.Ppu use ppu_tick
-from Rattle.ppu.specs.Registers use reg_read, reg_write, reg_write_with_bus
-from Rattle.ppu.specs.Timing use lines_for
+from Rattle.ppu.specs.Registers use reg_locked, reg_read, reg_write, reg_write_with_bus, some_moment
+from Rattle.ppu.specs.Timing use lines_for, next_pos, region_timing
 from Rattle.ppu.types use Ppu, Video, registers-Moment as Moment
-from RattleGenerated.Prelude use leb, true, ◌≡◌
+from RattleGenerated.Prelude use
+    Bool, bit_and, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌≡◌
+from std.Bool use true≢false
 from std.Logic use inl, inr
-from std.Path use refl, ◌∙◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
 
 pub record Law : Type 0 where
     pub tick : (p : Ppu) (c : Cart) (v : Video) →
@@ -38,21 +43,41 @@ join a b c x y warm =
     let pre = x post.0 in
     (pre.0, post.1 ∙ pre.1)
 
-pub read : (p : Ppu) (r : ℕ) (moment : Moment) (c : Cart) → Law → Hold p (reg_read p r moment c).0
-read p r moment c law active = (grind only (active, law.read p r moment c), (rules.flags.1 p r moment c).0)
+-- The same for an access at the moment `m`. A store to $2000 counts already in the last two dots of the
+-- warm-up. So the control register is only sure to stay if the PPU is still locked at that moment.
+abbrev pub Kept : Ppu → Ppu → Moment → Type 0
+Kept p q m = q.warming_up ≡ true →
+    (p.warming_up ≡ true) × (reg_locked p m ≡ true → q.ctrl ≡ p.ctrl)
 
-pub write : (p : Ppu) (r d : ℕ) (c : Cart) → Law → Hold p (reg_write p r d c).0
+pub tame : (p q : Ppu) (m : Moment) → reg_locked p m ≡ true → Kept p q m → Hold p q
+tame p q m shut keep up = let k = keep up in (k.0, k.1 shut)
+
+-- A choice that asks for something false.
+pub never : (a : Bool) (x y : ℕ) → cond (a && false) x y ≡ y
+never true _ _ = refl
+never false _ _ = refl
+
+pub read : (p : Ppu) (r : ℕ) (moment : Moment) (c : Cart) → Law →
+    Kept p (reg_read p r moment c).0 moment
+read p r moment c law active =
+    (grind only (active, law.read p r moment c), λ _. (rules.flags.1 p r moment c).0)
+
+pub write : (p : Ppu) (r d : ℕ) (c : Cart) → Law → Kept p (reg_write p r d c).0 some_moment
 write p r d c law active =
     let early : p.warming_up ≡ true = grind only (active, law.write p r d c) in
-    (early, grind only (early, (rules.flags.2 p r d c).3))
+    let first = eqb (bit_and r 7) 0 in
+    (early, λ shut. (rules.flags.2 p r d c).3
+        ∙ (λ i. cond (first && not (shut i)) d p.ctrl) ∙ never first d p.ctrl)
 
 pub write-bus : (p : Ppu) (r v prev : ℕ) (moment : Moment) (c : Cart) →
-    Hold p (reg_write_with_bus p r v prev moment c).0
+    Kept p (reg_write_with_bus p r v prev moment c).0 moment
 write-bus p r v prev moment c active =
     let preserved = reg_write_with_bus_keeps_warming p r v prev moment c in
     let early : p.warming_up ≡ true = grind only (active, preserved) in
     let fields = reg_write_with_bus_nmi_fields p r v prev moment c in
-    (early, grind only (early, fields.3))
+    let first = eqb (bit_and r 7) 0 in
+    (early, λ shut. fields.3
+        ∙ (λ i. cond (first && not (shut i)) v p.ctrl) ∙ never first v p.ctrl)
 
 abbrev pub Passage : Ppu → Ppu → Type 0
 Passage p q = Hold p q × Valid q
@@ -77,3 +102,118 @@ pub run : Law → (n : Nes) (t : ℕ) (o : Output) →
 run law n t o region ok =
     let div : ppu_div n.region ≡ 4 = rw region refl in
     rw div (loop law n.ppu n.cart o.video n.clock.ppu_wait t 5 ok)
+
+-- ---- The end of the warm-up ----
+
+-- Dot 1 of the line before the picture ends the warm-up. If a store counts although the PPU still warms
+-- up, that dot is still to come in the same cycle. The next dot begins at the clock `w` of the cycle, and
+-- a dot has four clocks, so `count_by` counts the dots that begin by clock 10.
+abbrev pub Leaving : Ppu → ℕ → Type 0
+Leaving p w = p.warming_up ≡ true →
+    (p.scanline ≡ 261) × (p.dot ≤ 1) × (1 < p.dot + count_by w 10 4)
+
+-- If two dots begin by then, the second one does.
+both-fit : (w : ℕ) → 1 < count_by w 10 4 → w + 4 ≤ 10
+both-fit w two =
+    let small = ltb (10 - w) 4 in
+    elim (cases-bit (ltb 10 w)) [
+      inl far ↦
+        let bad : 1 < 0 = subst (λ b. 1 < cond b 0 (cond small 1 2)) far two in
+        absurd (omega only bad)
+    | inr near ↦
+        let rest : 1 < cond small 1 2 = subst (λ b. 1 < cond b 0 (cond small 1 2)) near two in
+        elim (cases-bit small) [
+          inl one ↦
+            let bad : 1 < 1 = subst (λ b. 1 < cond b 1 2) one rest in
+            absurd (omega only bad)
+        | inr more ↦
+            let room : 4 ≤ 10 - w = grind only more in
+            omega only room ] ]
+
+-- And one that begins by then is counted.
+some-dot : (b : Bool) → 1 ≤ cond b 1 2
+some-dot true = let h : 1 ≤ 1 = omega in h
+some-dot false = let h : 1 ≤ 2 = omega in h
+
+one-fits : (w : ℕ) → w ≤ 10 → 1 ≤ count_by w 10 4
+one-fits w near =
+    let small = ltb (10 - w) 4 in
+    let soon : ltb 10 w ≡ false = grind only near in
+    subst (λ b. 1 ≤ cond b 0 (cond small 1 2)) (sym soon) (some-dot small)
+
+none-left : (w : ℕ) → 12 < w → count_by w 10 4 ≡ 0
+none-left w far =
+    let more : 10 < w = omega only far in
+    let past : ltb 10 w ≡ true = grind only more in
+    ap (λ b. cond b 0 (cond (ltb (10 - w) 4) 1 2)) past
+
+-- From dot 0 of that line the beam goes to dot 1.
+on-line : (odd skip : Bool) → next_pos Ntsc 261 0 odd skip ≡ (261, 1, odd)
+on-line true _ = refl
+on-line false _ = refl
+
+leave-dot : Law → (p : Ppu) (c : Cart) (v : Video) (w : ℕ) → Valid p → Leaving p w →
+    Leaving (ppu_tick p c v).0 (w + 4)
+leave-dot law p c v w ok old up =
+    let q = (ppu_tick p c v).0 in
+    let there = old (law.tick p c v up) in
+    let y : p.scanline < lines_for p.region = rw ok.0 ok.1 in
+    let ends = tick_warming_clear_at_prerender_dot1 p c v y ok.2 in
+    let here : (eqb p.scanline (region_timing p.region).pre_render_line && eqb p.dot 1) ≡ eqb p.dot 1 =
+        λ i. eqb (there.0 i) (region_timing (ok.0 i)).pre_render_line && eqb p.dot 1 in
+    let early : eqb p.dot 1 ≡ false = elim (cases-bit (eqb p.dot 1)) [
+        inr off ↦ off
+      | inl on ↦ absurd (true≢false (sym up ∙ ends
+            ∙ ap (λ b. cond b false p.warming_up) (here ∙ on))) ] in
+    let other : p.dot ≡ 1 → ⊥ = λ one. grind only (early, one) in
+    let first : p.dot ≡ 0 = omega only (there.1, other) in
+    let skip = q.rendering_active && q.skips_dot in
+    let next : (q.scanline, q.dot, q.odd_frame) ≡ (261, 1, p.odd_frame) =
+        rules.position p c v y ok.2
+            ∙ (λ i. next_pos (ok.0 i) (there.0 i) (first i) p.odd_frame skip)
+            ∙ on-line p.odd_frame skip in
+    let two : 1 < count_by w 10 4 = omega only (there.2, first) in
+    let more : 1 ≤ count_by (w + 4) 10 4 = one-fits (w + 4) (both-fit w two) in
+    let dot : q.dot ≡ 1 = ap (λ (s : ℕ × ℕ × Bool). s.1) next in
+    (ap (λ (s : ℕ × ℕ × Bool). s.0) next, omega only dot, omega only (dot, more))
+
+leave-loop : Law → (p : Ppu) (c : Cart) (v : Video) (w t k : ℕ) → Valid p → Leaving p w →
+    let r = run_ppu_loop_spec p c v w 4 t k in Leaving r.0 r.3
+leave-loop law p c v w t zero ok old = old
+leave-loop law p c v w t (suc k) ok old = elim (cases-bit (leb w t)) [
+    inr stop ↦ rw stop old
+  | inl move ↦
+        let x = ppu_tick p c v in
+        rw move (leave-loop law x.0 x.1 x.2 (w + 4) t k (one rules p c v ok).1
+            (leave-dot law p c v w ok old))
+    ]
+
+-- It stays so through every run of the PPU in the cycle, …
+pub leave-run : Law → (n : Nes) (t : ℕ) (o : Output) →
+    n.region ≡ Ntsc → Valid n.ppu → Leaving n.ppu n.clock.ppu_wait →
+    let z = (run_ppu_spec n t o).0 in Leaving z.ppu z.clock.ppu_wait
+leave-run law n t o region ok old =
+    let div : ppu_div n.region ≡ 4 = rw region refl in
+    rw div (leave-loop law n.ppu n.cart o.video n.clock.ppu_wait t 5 ok old)
+
+-- … and through what moves neither the beam nor the clock.
+pub leave-still : (p q : Ppu) (w u : ℕ) → (q.warming_up ≡ true → p.warming_up ≡ true) →
+    q.scanline ≡ p.scanline → q.dot ≡ p.dot → u ≡ w → Leaving p w → Leaving q u
+leave-still p q w u back y x clock old up = rw (y, x, clock) (old (back up))
+
+-- It begins with the moment at which the PPU is no longer locked, …
+pub leave-start : (p : Ppu) (r : Region) (c : Clock) → r ≡ Ntsc → p.region ≡ Ntsc →
+    reg_locked p (ppu_moment r c) ≡ false → Leaving p c.ppu_wait
+leave-start p r c region own open_ up =
+    let there = locked_lets_go p (ppu_moment r c) up open_ in
+    let starts : (ppu_moment r c).starts ≡ count_by c.ppu_wait 10 4 =
+        ap (λ x. (ppu_moment x c).starts) region in
+    (there.0 ∙ ap (λ x. (region_timing x).pre_render_line) own, there.1,
+        subst (λ n. 1 < p.dot + n) starts there.2)
+
+-- … and at the end of the cycle no such dot is left, so the warm-up is over.
+pub leave-end : (p : Ppu) (w : ℕ) → 12 < w → Leaving p w → p.warming_up ≡ false
+leave-end p w far old = elim (cases-bit p.warming_up) [
+    inr off ↦ off
+  | inl up ↦ let there = old up in absurd (omega only (there.1, there.2, none-left w far))
+    ]
