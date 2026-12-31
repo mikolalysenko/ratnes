@@ -1,0 +1,156 @@
+//! Some dots of a line of the picture in one step, from any dot of it to any other.
+//!
+//! A program that changes registers in the middle of a line breaks it into pieces. Between the changes the
+//! chip's units meet in few places. So each goes through the whole piece by itself: the background's fetches,
+//! the sprites' shifters, evaluation, and at last the pixels, of which four are on their way when the piece
+//! begins and four others when it ends.
+//! https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+#![dialect(Rust)]
+
+use cart::Cart;
+use ppu::{background, many, pixel, sprites, Ppu, Video};
+use crate::draw;
+use crate::line;
+use crate::look::Look;
+use crate::reads;
+
+/// The fewest dots for which a piece is worth it, and for which it is to find out where the board's memories lie.
+pub const LEAST: u64 = 16;
+pub const LOOKS: u16 = 80;
+
+/// Whether a piece can begin at the present dot.
+pub fn ready(ppu: &Ppu) -> bool {
+    ppu.scanline < 240 && ppu.dot >= 1 && ppu.dot <= 256 && ppu.rendering_active
+        && !ppu.spr.counting_reset_pending && many::settled(ppu)
+}
+
+/// The next `n` dots, which end with dot 256 or before.
+pub fn run(ppu: &mut Ppu, cart: &mut Cart, look: &Option<Look>, video: &mut Video, n: u16) {
+    let dot = ppu.dot;
+    let phase = ((dot - 1) & 7) as usize;
+    let mut back = [0u8; 288];
+    let mut front = [0u8; 288];
+    let came = pixel::came(ppu, dot);
+    let first = ppu.pixel.color;
+    let way = [ppu.pixel.out[0], ppu.pixel.out[1], came];
+    draw::held_from(ppu, phase, &mut back);
+    fetch(ppu, cart, look, n, phase, &mut back);
+    units(ppu, n, &mut front);
+    ppu.pixel.sprite = front[(n - 1) as usize];
+    let from = phase + (ppu.pixel.fine_x & 7) as usize;
+    draw::piece(ppu, dot, n, first, &way, &mut back, from, &mut front, video);
+    judge(ppu, dot, n);
+    many::decay(ppu, n as u32);
+    ppu.dot = dot + n;
+}
+
+/// The background's fetches. `back` gets the tiles, the one that begins with the piece's first dot, or
+/// before it, at its start.
+fn fetch(ppu: &mut Ppu, cart: &mut Cart, look: &Option<Look>, n: u16, phase: usize, back: &mut [u8; 288]) {
+    let end = ppu.dot + n;
+    let mut d = ppu.dot;
+    let mut at = 8usize;
+    while d < end {
+        let p = (d - 1) & 7;
+        let room = if 8 - p < end - d { 8 - p } else { end - d };
+        if d + room == end {
+            keep(ppu, room);
+        }
+        if room == 8 {
+            whole(ppu, cart, look, d == 249);
+        } else {
+            shift(ppu, room);
+            let mut i: u16 = 0;
+            while i < room {
+                background::fetch_step(ppu, d + i, cart);
+                i += 1;
+            }
+        }
+        at += 8;
+        if p + room == 8 {
+            draw::held_low(ppu, at, back);
+        }
+        d += room;
+    }
+}
+
+/// What the pixel's latches take in the last of the next `room` dots, before the registers shift in it.
+fn keep(ppu: &mut Ppu, room: u16) {
+    ppu.pixel.own = pixel::own_address(ppu);
+    ppu.pixel.tile_lo = ((ppu.bg.shift_pat_lo << (room - 1)) >> 8) as u8;
+    ppu.pixel.tile_hi = ((ppu.bg.shift_pat_hi << (room - 1)) >> 8) as u8;
+    ppu.pixel.attr_lo = ((ppu.bg.shift_at_lo << (room - 1)) >> 8) as u8;
+    ppu.pixel.attr_hi = ((ppu.bg.shift_at_hi << (room - 1)) >> 8) as u8;
+}
+
+fn shift(ppu: &mut Ppu, room: u16) {
+    let mut i: u16 = 0;
+    while i < room {
+        background::shift(ppu);
+        i += 1;
+    }
+}
+
+/// The eight dots of a whole tile.
+fn whole(ppu: &mut Ppu, cart: &mut Cart, look: &Option<Look>, last: bool) {
+    let look = match look {
+        Some(look) => look,
+        None => {
+            let v = ppu.v;
+            let c = reads::fetch(cart, &ppu.ciram, ppu.ctrl_out, v);
+            ppu::line::take_column(ppu, &c, last);
+            return;
+        }
+    };
+    let c = line::column(ppu, cart, look, ppu.v);
+    let at = if ppu.ctrl_out & 0x10 != 0 { 0x1000 } else { 0 };
+    cart.ppu_addr(at);
+    ppu::line::take_column(ppu, &c, last);
+}
+
+/// The sprites' shifters in `n` dots, and what they show.
+fn units(ppu: &mut Ppu, n: u16, front: &mut [u8; 288]) {
+    let mut i: usize = 8;
+    while i > 0 {
+        i -= 1;
+        let begins = if ppu.spr.active[i] { 0 } else if ppu.spr.x[i] == 0 { 1 } else { ppu.spr.x[i] as u16 };
+        if begins >= n {
+            if !ppu.spr.active[i] {
+                if begins == n {
+                    ppu.spr.active[i] = true;
+                    ppu.spr.x[i] = 0;
+                } else {
+                    ppu.spr.x[i] -= n as u8;
+                }
+            }
+        } else {
+            draw::unit(ppu, i, begins, front);
+            let by = n - begins;
+            ppu.spr.active[i] = true;
+            if begins != 0 {
+                ppu.spr.x[i] = 0;
+            }
+            ppu.spr.pat_lo[i] = if by < 8 { ppu.spr.pat_lo[i] << by } else { 0 };
+            ppu.spr.pat_hi[i] = if by < 8 { ppu.spr.pat_hi[i] << by } else { 0 };
+        }
+    }
+}
+
+/// What the sprites' clear and evaluation do in `n` dots from dot `dot` on.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn judge(ppu: &mut Ppu, dot: u16, n: u16) {
+    let mut d = dot;
+    while d < dot + n {
+        if ppu.sprite_overflow_pending {
+            ppu.sprite_overflow = true;
+            ppu.sprite_overflow_pending = false;
+        }
+        let shown = ppu.spr.oam_read_latch;
+        let copying = ppu.spr.eval_copy_step != 0;
+        sprites::visible_step(ppu, d);
+        if d & 7 == 2 {
+            sprites::latch_row(ppu, shown, copying);
+        }
+        d += 1;
+    }
+}

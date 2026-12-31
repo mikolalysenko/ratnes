@@ -298,3 +298,123 @@ fn border(ppu: &Ppu, line: u16, video: &mut Video)
         x += 1;
     }
 }
+
+// Trial: pieces of a line (`strip`).
+
+fn set(codes: &mut [u8; 288], at: usize, eight: u8x8) {
+    eight.copy_to_slice(&mut codes[at..]);
+}
+
+/// The sixteen pixels that the background's shift registers hold, from `at` on.
+pub fn held_from(ppu: &Ppu, at: usize, back: &mut [u8; 288]) {
+    let b = &ppu.bg;
+    set(back, at, held(
+        (b.shift_pat_lo >> 8) as u8, (b.shift_pat_hi >> 8) as u8,
+        (b.shift_at_lo >> 8) as u8, (b.shift_at_hi >> 8) as u8,
+    ));
+    held_low(ppu, at + 8, back);
+}
+
+/// The last eight of them.
+pub fn held_low(ppu: &Ppu, at: usize, back: &mut [u8; 288]) {
+    let b = &ppu.bg;
+    set(back, at, held(b.shift_pat_lo as u8, b.shift_pat_hi as u8, b.shift_at_lo as u8, b.shift_at_hi as u8));
+}
+
+/// The sprite of slot `i` from pixel `at` on, in front of those that are there.
+pub fn unit(ppu: &Ppu, i: usize, at: u16, front: &mut [u8; 288]) {
+    let lo = ppu.spr.pat_lo[i];
+    let hi = ppu.spr.pat_hi[i];
+    if lo == 0 && hi == 0 {
+        return;
+    }
+    let more = colors_of(ppu.spr.attr[i], ppu.spr.is_zero[i]);
+    let x = at as usize;
+    let under = u8x8::from_slice(&front[x..]);
+    let color = pixels(lo, hi);
+    set(front, x, color.simd_eq(u8x8::splat(0)).select(under, u8x8::splat(more) | color));
+}
+
+/// Hides what `$2001` hides in the `n` columns from `x` on.
+fn cover(ppu: &Ppu, x: u16, n: u16, back: &mut [u8; 288], from: usize, front: &mut [u8; 288]) {
+    if ppu.mask_out & 0x08 == 0 {
+        *back = [0; 288];
+    }
+    if ppu.mask_out & 0x10 == 0 {
+        *front = [0; 288];
+    }
+    let mut j: u16 = 0;
+    while x + j < 8 && j < n {
+        if ppu.mask_out & 0x02 == 0 {
+            back[from + j as usize] = 0;
+        }
+        if ppu.mask_out & 0x04 == 0 {
+            front[j as usize] = 0;
+        }
+        j += 1;
+    }
+}
+
+/// Whether sprite 0 meets the background in the first `n` pixels, of which the first is column `x`.
+fn meets(x: u16, n: u16, back: &[u8; 288], from: usize, front: &[u8; 288]) -> bool {
+    let mut j: u16 = 0;
+    while j < n {
+        if front[j as usize] & 0x20 != 0 && back[from + j as usize] != 0 && x + j < 255 {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// The pixels of `n` dots from dot `dot` on. `first` is the colour that the first of them shows, `way` has the
+/// three pixels that come after it, and `back` (from `from` on) and `front` have those that the dots capture.
+pub fn piece(
+    ppu: &mut Ppu, dot: u16, n: u16, first: u8, way: &[u8; 3], back: &mut [u8; 288], from: usize,
+    front: &mut [u8; 288], video: &mut Video,
+) {
+    let x = dot - 1;
+    cover(ppu, x, n, back, from, front);
+    if ppu.spr.is_zero[0] && !ppu.sprite0_hit && n > 1 && meets(x, n - 1, back, from, front) {
+        ppu.sprite0_hit = true;
+    }
+    let mut codes = [0u8; 304];
+    codes[1] = way[0];
+    codes[2] = way[1];
+    codes[3] = way[2];
+    let mut j: usize = 0;
+    while j < n as usize {
+        let behind = u8x16::from_slice(&back[from + j..]);
+        let before = u8x16::from_slice(&front[j..]);
+        mixed(behind, before).copy_to_slice(&mut codes[4 + j..]);
+        j += 16;
+    }
+    let colors = colors(ppu);
+    let y = ppu.scanline;
+    // Column `dot - 5` is pixel 0.
+    let mut i: usize = if dot < 5 { (5 - dot) as usize } else { 0 };
+    let base = y as usize * 256;
+    if i == 0 {
+        video.pixels[base + dot as usize - 5] = palette::pack_pixel(first, ppu.mask_out);
+        i = 1;
+    }
+    while i < n as usize {
+        let shown = shades(u8x16::from_slice(&codes[i..]), &colors);
+        let at = base + dot as usize + i - 5;
+        if i + 16 <= n as usize {
+            shown.copy_to_slice(&mut video.pixels[at..]);
+        } else {
+            let some = shown.to_array();
+            let mut k: usize = 0;
+            while i + k < n as usize {
+                video.pixels[at + k] = some[k];
+                k += 1;
+            }
+        }
+        i += 16;
+    }
+    let n = n as usize;
+    ppu.pixel.color = palette::grey(palette::read_color(&ppu.palette, codes[n] as u16, 0), ppu.pixel.mask);
+    ppu.pixel.out = [codes[n + 1], codes[n + 2]];
+    border(ppu, y, video);
+}
