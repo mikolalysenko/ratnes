@@ -36,19 +36,33 @@ If you find a mistake, or want to take one of the open parts, please say so in
 | 6 | column 32 of 1-2 | the same and Mario’s position in 1-2 | 2,051 | **accepted** |
 | 7 | column 42 of 1-2 | the same, four sections further | 2,115 | **accepted** |
 | 8 | x 512 in 1-2 | the same, two sections further, and the way back from the title screen | 2,192 | **accepted** |
-| 9 | the middle of 1-2 | the same, further on | up to about 190 more | calculated |
-| 9 | the middle of 1-2 | the same, Mario’s position in the rest of 1-1, and the slide down the flagpole | about 180 more | calculated; see below |
+| 9 | x 512 in 1-2 | the same, and Mario’s position on both ways to the flagpole, over the ground and through the pipe | about 120 more | in work; see below |
+| 9 | about x 600 in 1-2 | the same, with the time since control as the count in 1-2 | about 40 more | in work; see below |
 
 Only the first eight numbers are proved. The others are calculated from the books that exist or are
-planned, and can still change. Both ways out of 1-1, over the ground and through the pipe, lead through 1-2,
-so every frame that is counted there counts for both. That’s why 1-2 comes first now.
+planned, and can still change.
 
-**Accepted on its own, but not counting yet: the slide down the flagpole.** It takes 48 frames at least,
-and the proved checker has accepted the book for it. But the books in front of it still allow a touch near
-the foot of the pole, and from there the way into the castle begins after 2 frames. To rule that out, the
-proof has to know where Mario is on the way to the pole. For the way through the pipe four of the five
-pieces for this are accepted. For the way over the ground they are missing: a block that he hits can make
-the picture jump ahead there, and the pieces that we tried became too large.
+There are two ways through 1-1, over the ground and through the pipe. The proof lets the flagpole be
+touched after 986 frames on the first and after 991 on the second. The bound follows the shorter one, so
+it only rises when both do.
+
+**The way through the pipe: accepted section by section.** From the pipe’s exit to the flagpole Mario’s
+position counts now, and no longer how fast the level can be drawn. That makes 201 frames instead of 77.
+There are five sections. The proved checker has accepted each of them on its own (31 December). They
+aren’t joined to the whole proof yet.
+
+**The way over the ground: open.** Until column 76 his position counts already. Behind it a block that he
+hits can make the picture jump ahead, and when he stands at its left edge then, it takes him along. The
+section in which that can happen first isn’t closed yet. This is the hardest open part of 1-1.
+
+**1-2 in a new form.** There the time since control is counted, and where Mario and the first goombas can
+be follows from it. The first section in this form is accepted on its own (31 December). About eight more
+are needed. See the [page on 1-2](../smb-1-2/).
+
+**The slide down the flagpole: accepted on its own, but not counting yet.** It takes 48 frames at least.
+But the books in front of it still allow a touch near the foot of the pole, and from there the way into
+the castle begins after 2 frames. Where he touches the pole is known on the way through the pipe now; how
+high up he is then isn’t yet.
 
 ## How the proof is put together
 

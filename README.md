@@ -159,7 +159,7 @@ A recorded movie only proves an **upper bound** (a time is achievable). Proving 
 - **No shortcut out of World 1-1 can beat the fastest known finish:** as long as the game hasn’t counted 1-1 as finished, its ending can’t come in the first [5,839 frames](docs/optimality.md#no-ending-before-world-1-1-is-finished-for-5839-frames), whatever is pressed ([files](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-1-1-5839)). This is a statement about World 1-1, not a bound for the whole game.
 - **Replay-verified upper bounds:** **`3,389` frames** (`0:56.390`) for any finish (Elián’s World 1-2 replay), and **`17,826` frames** (`0:04:56.611`) for Bowser’s axe in World 8-4 ([HappyLee’s TASVideos #1715](https://tasvideos.org/1715M), matching Mesen across all 36.6M RAM bytes).
 - **Local exact bound on the console:** `≥ 6` frames to move 1 px right from frame 195 of World 1-1 over 8 pad-1 moves (`15,902` states checked exhaustively via `crates/exact`, with no CPU premise).
-- **The next step is further into [World 1-2](wip/smb-1-2/).** Every further column there costs at least six frames.
+- **In work:** Mario’s position in the second half of [World 1-1](wip/smb-1-1/README.md#how-it-goes-on), where the proof still counts only how fast the level can be drawn, and more of [World 1-2](wip/smb-1-2/).
 - **Unfinished, open for anyone:** the way from there to a finish. How the proof is put together, what is open and what would help most is in [`wip/smb-1-1`](wip/smb-1-1/README.md), [docs/optimality.md](docs/optimality.md) and [docs/mario-proofs.md](docs/mario-proofs.md).
 
 <details>
