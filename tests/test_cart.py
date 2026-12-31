@@ -954,6 +954,214 @@ class CartTests(unittest.TestCase):
         self.assertTrue(d_sub4.stdout.startswith(b"status: 01\n"), d_sub4.stdout)
 
     # ------------------------------------------------------------------
+    # Non-power-of-two bank counts and ROMs shorter than one bank
+    # ------------------------------------------------------------------
+
+    def test_bank_offset_non_power_of_two_and_short_rom(self):
+        # 1. Non-power-of-two bank counts with bank numbers above the number of banks.
+        # UxROM (16 KiB PRG banks): 3 banks (48 KiB), banks 3, 5, 7 wrap mod 3.
+        ux_prg = tagged_banks(3, 16384)
+        ux_img = nes2(ux_prg, mapper=2, submapper=1)
+        ux_out = self.check_cmds(ux_img, [
+            "r 8000", "r BFFF", "r C000", "r FFFF",
+            "w 8000 02", "r 8000", "r BFFF",
+            "w 8000 03", "r 8000", "r BFFF",
+            "w 8000 05", "r 8000", "r 9234",
+            "w 8000 07", "r 8000", "r BFFF",
+        ], "uxrom_3banks.nes")
+        self.assertEqual(ux_out, [
+            f"{byte_at(0, 0):02X}", f"{byte_at(0, 0x3FFF):02X}",
+            f"{byte_at(2, 0):02X}", f"{byte_at(2, 0x3FFF):02X}",
+            f"{byte_at(2, 0):02X}", f"{byte_at(2, 0x3FFF):02X}",
+            f"{byte_at(0, 0):02X}", f"{byte_at(0, 0x3FFF):02X}",
+            f"{byte_at(2, 0):02X}", f"{byte_at(2, 0x1234):02X}",
+            f"{byte_at(1, 0):02X}", f"{byte_at(1, 0x3FFF):02X}",
+        ])
+
+        # CNROM (8 KiB CHR banks): 3 CHR banks (24 KiB), banks 3, 4, 5 wrap mod 3.
+        cn_chr = tagged_banks(3, 8192, seed=17)
+        cn_img = nes2(tagged_banks(1, 16384), cn_chr, mapper=3, submapper=1)
+        cn_out = self.check_cmds(cn_img, [
+            "pr 0000", "pr 1FFF",
+            "w 8000 02", "pr 0000", "pr 1FFF",
+            "w 8000 03", "pr 0000", "pr 1FFF",
+            "w 8000 04", "pr 0000", "pr 1234",
+            "w 8000 05", "pr 0000", "pr 1FFF",
+        ], "cnrom_3banks.nes")
+        self.assertEqual(cn_out, [
+            f"{byte_at(0, 0, seed=17):02X}", f"{byte_at(0, 0x1FFF, seed=17):02X}",
+            f"{byte_at(2, 0, seed=17):02X}", f"{byte_at(2, 0x1FFF, seed=17):02X}",
+            f"{byte_at(0, 0, seed=17):02X}", f"{byte_at(0, 0x1FFF, seed=17):02X}",
+            f"{byte_at(1, 0, seed=17):02X}", f"{byte_at(1, 0x1234, seed=17):02X}",
+            f"{byte_at(2, 0, seed=17):02X}", f"{byte_at(2, 0x1FFF, seed=17):02X}",
+        ])
+
+        # MMC3 (8 KiB PRG, 1 KiB CHR): 3 PRG banks (24 KiB) and 5 CHR banks (5 KiB).
+        m3_prg = tagged_banks(3, 8192)
+        m3_chr = tagged_banks(5, 1024, seed=23)
+        m3_img = nes2(m3_prg, m3_chr, mapper=4, prg_exp=(13, 1), chr_exp=(10, 2))
+        m3_out = self.check_cmds(m3_img, [
+            "w 8000 06", "w 8001 03",  # R6 = 3 -> 3 % 3 == 0
+            "w 8000 07", "w 8001 05",  # R7 = 5 -> 5 % 3 == 2
+            "r 8000", "r 9FFF", "r A000", "r BFFF", "r C000", "r E000",
+            "w 8000 06", "w 8001 07",  # R6 = 7 -> 7 % 3 == 1
+            "r 8000",
+            "w 8000 02", "w 8001 05",  # R2 = 5 -> 5 % 5 == 0
+            "w 8000 03", "w 8001 07",  # R3 = 7 -> 7 % 5 == 2
+            "w 8000 04", "w 8001 09",  # R4 = 9 -> 9 % 5 == 4
+            "pr 1000", "pr 13FF", "pr 1400", "pr 1800", "pr 1BFF",
+        ], "mmc3_3x5.nes")
+        self.assertEqual(m3_out, [
+            f"{byte_at(0, 0):02X}", f"{byte_at(0, 0x1FFF):02X}",
+            f"{byte_at(2, 0):02X}", f"{byte_at(2, 0x1FFF):02X}",
+            f"{byte_at(1, 0):02X}", f"{byte_at(2, 0):02X}",
+            f"{byte_at(1, 0):02X}",
+            f"{byte_at(0, 0, seed=23):02X}", f"{byte_at(0, 0x3FF, seed=23):02X}",
+            f"{byte_at(2, 0, seed=23):02X}",
+            f"{byte_at(4, 0, seed=23):02X}", f"{byte_at(4, 0x3FF, seed=23):02X}",
+        ])
+
+        # 2. ROM shorter than one bank (`len / bank_size == 0` -> `addr % len`).
+        # AxROM (32 KiB PRG bank) with 16 KiB PRG.
+        short16 = tagged_banks(1, 16384, seed=3)
+        ax_short = nes2(short16, mapper=7, submapper=1, chr_ram_shift=7)
+        ax_out = self.check_cmds(ax_short, [
+            "r 8000", "r BFFF", "r C000", "r FFFF",
+            "w 8000 03", "r 8000", "r 9234", "r C000", "r D234",
+        ], "axrom_16k.nes")
+        self.assertEqual(ax_out, [
+            f"{short16[0]:02X}", f"{short16[0x3FFF]:02X}",
+            f"{short16[0]:02X}", f"{short16[0x3FFF]:02X}",
+            f"{short16[0]:02X}", f"{short16[0x1234]:02X}",
+            f"{short16[0]:02X}", f"{short16[0x1234]:02X}",
+        ])
+
+        # UxROM (16 KiB PRG bank) with 4 KiB PRG.
+        short4 = tagged_banks(1, 4096, seed=7)
+        ux_short = nes2(short4, mapper=2, submapper=1, prg_exp=(12, 0))
+        ux_short_out = self.check_cmds(ux_short, [
+            "w 8000 05", "r 8000", "r 8FFF", "r 9000", "r C123", "r FFFF",
+        ], "uxrom_4k.nes")
+        self.assertEqual(ux_short_out, [
+            f"{short4[0]:02X}", f"{short4[0xFFF]:02X}", f"{short4[0]:02X}",
+            f"{short4[0x123]:02X}", f"{short4[0xFFF]:02X}",
+        ])
+
+        # MMC3 (8 KiB PRG bank, 1 KiB CHR bank) with 4 KiB PRG and 512 B CHR.
+        short512 = tagged_banks(1, 512, seed=13)
+        m3_short = nes2(short4, short512, mapper=4, prg_exp=(12, 0), chr_exp=(9, 0))
+        m3_short_out = self.check_cmds(m3_short, [
+            "w 8000 06", "w 8001 03",
+            "w 8000 07", "w 8001 05",
+            "w 8000 02", "w 8001 07",
+            "r 8000", "r 9123", "r AFFF", "r E456",
+            "pr 1000", "pr 11FF", "pr 1200", "pr 13AB",
+        ], "mmc3_4k_512b.nes")
+        self.assertEqual(m3_short_out, [
+            f"{short4[0]:02X}", f"{short4[0x123]:02X}", f"{short4[0xFFF]:02X}", f"{short4[0x456]:02X}",
+            f"{short512[0]:02X}", f"{short512[0x1FF]:02X}", f"{short512[0]:02X}", f"{short512[0x1AB]:02X}",
+        ])
+
+        # CNROM (8 KiB CHR bank) with 4 KiB CHR.
+        cn_short = nes2(short16, short4, mapper=3, submapper=1, chr_exp=(12, 0))
+        cn_short_out = self.check_cmds(cn_short, [
+            "w 8000 02", "pr 0000", "pr 0FFF", "pr 1000", "pr 1234",
+        ], "cnrom_4k.nes")
+        self.assertEqual(cn_short_out, [
+            f"{short4[0]:02X}", f"{short4[0xFFF]:02X}", f"{short4[0]:02X}", f"{short4[0x234]:02X}",
+        ])
+
+    def test_bank_offset_blocks_match_cycles(self):
+        """Compare blocks against single cycles (--coverage) on a 3-bank UxROM with 4 KiB
+        PRG RAM and on a 4 KiB PRG / 4 KiB CHR UxROM, covering non-power-of-two bank wraps,
+        banks == 0, and both the 8 KiB fast path and 4 KiB fallback of quick::pages::find."""
+        def parse_peeks(stdout):
+            peeks = {}
+            for line in stdout.decode("utf-8", errors="replace").splitlines():
+                if line.startswith("peek "):
+                    addr, val = line[5:].split("=", 1)
+                    peeks[addr] = int(val, 16)
+            return peeks
+
+        def check_both(image, name, peek_addrs, expected):
+            rom_path = self.write_rom(image, name)
+            blk_state = os.path.join(self.dir.name, name + ".blk.state")
+            cyc_state = os.path.join(self.dir.name, name + ".cyc.state")
+            cov_path = os.path.join(self.dir.name, name + ".cov")
+            common = ["--frames", "4", "--hash-every", "1", "--peek", ",".join(peek_addrs)]
+            blk = ratnes("run", rom_path, "--save-state", blk_state, *common)
+            self.assertEqual(blk.returncode, 0, blk.stderr)
+            cyc = ratnes("run", rom_path, "--save-state", cyc_state, "--coverage", cov_path, *common)
+            self.assertEqual(cyc.returncode, 0, cyc.stderr)
+            self.assertEqual(blk.stdout, cyc.stdout, name)
+            with open(blk_state, "rb") as f1, open(cyc_state, "rb") as f2:
+                self.assertEqual(f1.read(), f2.read(), name)
+            peeks = parse_peeks(blk.stdout)
+            self.assertEqual([peeks[a] for a in peek_addrs], expected, name)
+
+        # Case 1: 3-bank (48 KiB) UxROM + 4 KiB PRG RAM (prg_ram_shift=6).
+        prg3 = bytearray(b"\xEA" * (3 * 16384))
+        prg3[0x0000] = 0x11; prg3[0x1000] = 0x12
+        prg3[0x4000] = 0x21; prg3[0x5000] = 0x22
+        prg3[0x8000] = 0x31; prg3[0x9000] = 0x32
+        code3 = bytearray()
+        code3.extend((0x78, 0xD8, 0xA2, 0xFF, 0x9A))        # SEI; CLD; LDX #$FF; TXS
+        code3.extend((0xA9, 0x40, 0x8D, 0x17, 0x40))        # LDA #$40; STA $4017
+        code3.extend((0xA9, 0xA5, 0x8D, 0x00, 0x60))        # LDA #$A5; STA $6000
+        code3.extend((0xAD, 0x00, 0x70, 0x85, 0x00))        # LDA $7000; STA $00 (4K RAM mirror)
+        code3.extend((0xA2, 0x00))                          # LDX #$00
+        loop3 = 0xC010 + len(code3)
+        code3.extend((0x8E, 0x00, 0xC0))                    # STX $C000 (bank = X)
+        code3.extend((0xAD, 0x00, 0x80, 0x95, 0x01))        # LDA $8000; STA $01,X
+        code3.extend((0xAD, 0x00, 0x90, 0x95, 0x07))        # LDA $9000; STA $07,X
+        code3.extend((0xE8, 0xE0, 0x06))                    # INX; CPX #$06
+        rel3 = loop3 - (0xC010 + len(code3) + 2)
+        code3.extend((0xD0, rel3 & 0xFF))                   # BNE loop3
+        code3.extend((0x2C, 0x02, 0x20))                    # BIT $2002
+        code3.extend((0x2C, 0x02, 0x20, 0x10, 0xFB))        # wait VBL 1
+        code3.extend((0x2C, 0x02, 0x20, 0x10, 0xFB))        # wait VBL 2
+        code3.extend((0xA9, 0x08, 0x8D, 0x01, 0x20))        # LDA #$08; STA $2001
+        spin3 = 0xC010 + len(code3)
+        code3.extend((0x4C, spin3 & 0xFF, (spin3 >> 8) & 0xFF))
+        prg3[0x8010:0x8010 + len(code3)] = code3
+        prg3[0xBFFA:0xC000] = bytes([0x10, 0xC0] * 3)
+        img3 = nes2(bytes(prg3), mapper=2, submapper=1, prg_ram_shift=6, chr_ram_shift=7)
+        check_both(
+            img3,
+            "uxrom_3banks_run.nes",
+            [f"{i:04X}" for i in range(13)],
+            [0xA5, 0x11, 0x21, 0x31, 0x11, 0x21, 0x31, 0x12, 0x22, 0x32, 0x12, 0x22, 0x32],
+        )
+
+        # Case 2: 4 KiB PRG + 4 KiB CHR UxROM (shorter than one bank on both PRG and CHR).
+        prg4 = bytearray(b"\xEA" * 4096)
+        prg4[0x0000] = 0x5C
+        prg4[0x0123] = 0x7E
+        code4 = bytearray()
+        code4.extend((0x78, 0xD8, 0xA2, 0xFF, 0x9A))        # SEI; CLD; LDX #$FF; TXS
+        code4.extend((0xA9, 0x40, 0x8D, 0x17, 0x40))        # LDA #$40; STA $4017
+        code4.extend((0xA9, 0x05, 0x8D, 0x00, 0x80))        # LDA #$05; STA $8000 (bank 5, banks == 0)
+        code4.extend((0xAD, 0x00, 0x80, 0x85, 0x00))        # LDA $8000; STA $00 -> 0x5C
+        code4.extend((0xAD, 0x00, 0x90, 0x85, 0x01))        # LDA $9000; STA $01 -> 0x5C
+        code4.extend((0xAD, 0x23, 0xB1, 0x85, 0x02))        # LDA $B123; STA $02 -> 0x7E
+        code4.extend((0x2C, 0x02, 0x20))                    # BIT $2002
+        code4.extend((0x2C, 0x02, 0x20, 0x10, 0xFB))        # wait VBL 1
+        code4.extend((0x2C, 0x02, 0x20, 0x10, 0xFB))        # wait VBL 2
+        code4.extend((0xA9, 0x08, 0x8D, 0x01, 0x20))        # LDA #$08; STA $2001
+        spin4 = 0xF010 + len(code4)
+        code4.extend((0x4C, spin4 & 0xFF, (spin4 >> 8) & 0xFF))
+        prg4[0x0010:0x0010 + len(code4)] = code4
+        prg4[0x0FFA:0x1000] = bytes([0x10, 0xF0] * 3)
+        chr4 = tagged_banks(1, 4096, seed=31)
+        img4 = nes2(bytes(prg4), chr4, mapper=2, submapper=1, prg_exp=(12, 0), chr_exp=(12, 0))
+        check_both(
+            img4,
+            "uxrom_4k_run.nes",
+            ["0000", "0001", "0002"],
+            [0x5C, 0x5C, 0x7E],
+        )
+
+    # ------------------------------------------------------------------
     # Robustness (no crashes / signals on malformed inputs)
     # ------------------------------------------------------------------
 

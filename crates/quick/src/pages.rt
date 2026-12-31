@@ -12,7 +12,7 @@ use cart::board::mmc5::{self, Mmc5};
 use cart::board::multi::{Multi, MultiKind};
 use cart::board::ntbank::{Ntbank, NtbankKind};
 use cart::board::paged::{Paged, PagedKind};
-use cart::board::{bank_offset, last_bank, second_last_bank};
+use cart::board::{bank_offset, last_bank, second_last_bank, wrapped};
 use cart::{Board, Cart};
 use cpu::block::{Map, NONE};
 
@@ -134,12 +134,16 @@ pub fn find(cart: &Cart, irq: bool) -> Map
     ensures table { specs.Table cart.now result }
     ensures rest { (result.irq ≡ irq) × (result.status_until ≡ 0) }
 {
+    let even_rom = cart.rom.prg.len() % 8192 == 0;
+    let (p0, p1) = rom_pair(cart, 0x8000, even_rom);
+    let (p2, p3) = rom_pair(cart, 0xA000, even_rom);
+    let (p4, p5) = rom_pair(cart, 0xC000, even_rom);
+    let (p6, p7) = rom_pair(cart, 0xE000, even_rom);
+    let even_ram = cart.prg_ram.len() % 8192 == 0;
+    let (w0, w1) = ram_pair(cart, even_ram);
     Map {
-        prg: [
-            rom_page(cart, 0x8000), rom_page(cart, 0x9000), rom_page(cart, 0xA000), rom_page(cart, 0xB000),
-            rom_page(cart, 0xC000), rom_page(cart, 0xD000), rom_page(cart, 0xE000), rom_page(cart, 0xF000),
-        ],
-        wram: [ram_page(cart, 0x6000), ram_page(cart, 0x7000)],
+        prg: [p0, p1, p2, p3, p4, p5, p6, p7],
+        wram: [w0, w1],
         wram_writes: ram_writes(&cart.board),
         hollow: hollow(&cart.board),
         top: top(&cart.board),
@@ -147,6 +151,48 @@ pub fn find(cart: &Cart, irq: bool) -> Map
         status: 0,
         status_until: 0,
     }
+}
+
+/// Two neighbouring 4 KiB pages of program ROM, starting at an 8 KiB boundary `addr`.
+/// Every board in `rom_paged` maps program ROM in banks of at least 8 KiB, so when the ROM
+/// length is a multiple of 8 KiB the upper half sits right behind the lower one.
+#[inline(always)]
+fn rom_pair(cart: &Cart, addr: u16, whole_8k: bool) -> (u32, u32)
+    requires covered {
+        (32768 ≤ addr) × (addr ≤ 57344)
+        × specs.Covered cart.now
+        × (whole_8k ≡ true → specs.EvenRom cart.now addr)
+    }
+    ensures sem {
+        (result.0 ≡ specs.cart_rom_place cart.now addr)
+        × (result.1 ≡ specs.cart_rom_place cart.now (addr + 4096))
+    }
+{
+    let first = rom_page(cart, addr);
+    let second = if whole_8k {
+        if first == NONE { NONE } else { first + 4096 }
+    } else {
+        rom_page(cart, addr + 4096)
+    };
+    (first, second)
+}
+
+/// The two 4 KiB pages of cartridge RAM ($6000 and $7000).
+#[inline(always)]
+fn ram_pair(cart: &Cart, whole_8k: bool) -> (u32, u32)
+    requires inside {
+        (specs.ram_length cart.now < 4294967295)
+        × (whole_8k ≡ true → specs.EvenRam cart.now)
+    }
+    ensures sem { (result.0 ≡ specs.ram_page cart.now 24576) × (result.1 ≡ specs.ram_page cart.now 28672) }
+{
+    let first = ram_page(cart, 0x6000);
+    let second = if whole_8k {
+        if first == NONE { NONE } else { first + 4096 }
+    } else {
+        ram_page(cart, 0x7000)
+    };
+    (first, second)
 }
 
 /// An MMC5 notices when the processor takes the address of the NMI's program.
@@ -243,7 +289,7 @@ fn rom_page(cart: &Cart, addr: u16) -> u32
         Board::Mmc1Multi(b) => bank_offset(len, 0x4000, b.prg_page(((addr as usize) >> 14) & 0x01), addr),
         Board::Txsrom(b) => bank_offset(len, 0x2000, mmc3_bank(&b.mmc3, len, addr), addr),
         Board::Mmc3x(b) => bank_offset(len, 0x2000, b.prg_page(((addr as usize) >> 13) & 0x03), addr),
-        _ => (addr - 0x8000) as usize % len,
+        _ => wrapped((addr - 0x8000) as usize, len),
     };
     at as u32
 }
@@ -444,7 +490,7 @@ fn ram_page(cart: &Cart, addr: u16) -> u32
         Board::Fme7(b) => bank_offset(len, 0x2000, (b.prg0_ctrl & 0x3F) as usize, addr),
         Board::Mmc5(b) => bank_offset(len, 0x2000, mmc5::ram_page(len, b.prg_ram_bank as usize), addr),
         Board::Mmc1Multi(b) => bank_offset(len, 0x2000, mmc1multi_ram_page(b), addr),
-        _ => (addr as usize - 0x6000) % len,
+        _ => wrapped(addr as usize - 0x6000, len),
     };
     at as u32
 }
@@ -663,7 +709,7 @@ fn mmc1_ram(b: &Mmc1, len: usize, large_chr: bool, addr: u16) -> usize
     ensures sem { result ≡ specs.mmc1_ram_place b.now len large_chr addr }
 {
     if len < 0x4000 {
-        (addr as usize - 0x6000) % len
+        wrapped(addr as usize - 0x6000, len)
     } else if len >= 0x8000 {
         bank_offset(len, 0x2000, ((b.chr_bank0 >> 2) & 3) as usize, addr)
     } else if large_chr {
