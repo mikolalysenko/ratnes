@@ -155,7 +155,7 @@ class Player:
 
 
 def play(task):
-    ratnes, run, base, slow = task
+    ratnes, run, base = task
     begun = time.monotonic()
     path = lambda p: p if os.path.isabs(p) else os.path.join(base, p)
     pad = common.read_pad_file(path(run["pad"]))[0]
@@ -185,7 +185,7 @@ def play(task):
             options += ["--reset-dot-offset", str(run["reset_dot_offset"])]
         machine = Machine(ratnes, rom, run.get("region", "ntsc"), options)
         player = Player(machine, pad.frames, run, n, os.path.join(scratch, "last.state"))
-        slow = slow or run.get("early_input")
+        slow = run.get("slow") or run.get("early_input")
         try:
             for f in range(n):
                 theirs = want[f * common.RAM_SIZE:(f + 1) * common.RAM_SIZE]
@@ -221,7 +221,7 @@ def main():
     base = os.path.dirname(os.path.abspath(a.plan))
     bad = 0
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
-        waiting = {pool.submit(play, (a.ratnes, run, base, a.slow)): run["id"] for run in plan}
+        waiting = {pool.submit(play, (a.ratnes, {**run, "slow": a.slow}, base)): run["id"] for run in plan}
         for done in concurrent.futures.as_completed(waiting):
             try:
                 line = done.result()
