@@ -14,6 +14,11 @@ use super::background;
 use super::timing::region_timing;
 use super::Ppu;
 
+/// The bit of `SpriteState::fetch_row` that says that the sprite isn't on the line.
+const NOT_ON_LINE: u16 = 0x8000;
+/// The rows of the tallest sprite.
+const TALLEST: u16 = 16;
+
 /// Holds secondary OAM, evaluation counters, and the 8 active sprite shifters.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SpriteState {
@@ -54,8 +59,8 @@ pub struct SpriteState {
     /// `fetch_oam`).
     pub fetch_tile: u8,
     pub fetch_attr: u8,
-    /// The line less the Y of the sprite that is being fetched, modulo `2^16`: the sprite is on
-    /// the line when this is below its height.
+    /// The line less the Y of the sprite that is being fetched, modulo `2^16`, with bit 15 set if the sprite
+    /// isn't on the line (`row_of`). So it is on the line when this is below 16.
     pub fetch_row: u16,
     /// Active sprite slots for the current scanline.
     pub pat_lo: [u8; 8],
@@ -231,7 +236,7 @@ fn eval_step(ppu: &mut Ppu, dot: u16)
     } else {
         ppu.spr.secondary_oam[at] = judged;
     }
-    let hit = ppu.spr.eval_copy_step == 0 && !ppu.spr.eval_end && in_range(ppu.scanline, judged, ppu.ctrl_out);
+    let hit = ppu.spr.eval_copy_step == 0 && !ppu.spr.eval_end && in_range(ppu.scanline, judged, ctrl_ahead(ppu));
     if dot == 66 {
         ppu.spr.sprite0_in_next = hit;
     }
@@ -319,7 +324,7 @@ fn step_addr(ppu: &mut Ppu, copies: bool)
     let back = ppu.spr.addr_held == 2;
     let from = if back { ppu.spr.eval_from } else { ppu.oam_addr };
     ppu.spr.eval_from = ppu.oam_addr;
-    let shown = in_range(ppu.scanline, ppu.spr.oam_read_latch, ppu.ctrl_out);
+    let shown = in_range(ppu.scanline, ppu.spr.oam_read_latch, ctrl_ahead(ppu));
     let counts = ppu.spr.eval_copy_step != 0 || shown && !ppu.spr.eval_end && !ends_eval(ppu);
     let next = if back { from } else { from.wrapping_add(1) };
     let low = if counts { next & 3 } else { 0 };
@@ -621,6 +626,24 @@ fn sprite_height(ctrl: u8) -> i32
     if ctrl & 0x20 != 0 { 16 } else { 8 }
 }
 
+/// `$2000` as it stands at the end of this dot. The PPU compares a sprite's Y with the line late in an even dot, so a
+/// new height that comes in that dot counts already. Read from the 2C02's netlist (docs/semantics-ppu.md).
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn ctrl_ahead(ppu: &Ppu) -> u8
+    ensures sem { result ≡ specs.spr_ctrl_ahead ppu.now }
+{
+    if ppu.out_wait == 1 { ppu.ctrl } else { ppu.ctrl_out }
+}
+
+/// What `fetch_row` gets for a sprite with this `y`: the line less Y, and bit 15 as well if the sprite isn't on the line
+/// with the height in `ctrl`, or if none may be (`copying`).
+pub(crate) fn row_of(scanline: u16, y: u8, ctrl: u8, copying: bool) -> u16
+    ensures sem { result ≡ specs.spr_row_of scanline y ctrl copying }
+{
+    let row = (scanline & 0xFF).wrapping_sub(y as u16);
+    if copying || (row as i32) >= sprite_height(ctrl) { row | NOT_ON_LINE } else { row }
+}
+
 pub(crate) fn in_range(scanline: u16, y: u8, ctrl: u8) -> bool
     ensures sem { result ≡ specs.spr_in_range scanline y ctrl }
 {
@@ -634,7 +657,8 @@ pub(crate) fn in_range(scanline: u16, y: u8, ctrl: u8) -> bool
 /// sprite whose fetch begins while rendering is off uses what the last one left. On the pre-render
 /// line the row counts from line 5, the low eight bits of 261. While evaluation is still copying a
 /// sprite (`copying`) no other is found to be on the line: when that goes on past dot 257, the first
-/// sprite of the next line stays clear. Read from the 2C02's netlist (docs/semantics-ppu.md).
+/// sprite of the next line stays clear. Whether the sprite is on the line is settled here too, so a new height that comes
+/// before its pattern is fetched only moves the address. Read from the 2C02's netlist (docs/semantics-ppu.md).
 /// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
 /// https://www.nesdev.org/wiki/Visual_2C02
 pub fn latch_row(ppu: &mut Ppu, y: u8, copying: bool)
@@ -646,8 +670,7 @@ pub fn latch_row(ppu: &mut Ppu, y: u8, copying: bool)
     }
     ensures sem { ppu.new ≡ specs.spr_latch_row ppu.old y copying }
 {
-    let row = (ppu.scanline & 0xFF).wrapping_sub(y as u16);
-    ppu.spr.fetch_row = if copying { row | 0x8000 } else { row };
+    ppu.spr.fetch_row = row_of(ppu.scanline, y, ctrl_ahead(ppu), copying);
     ppu.spr.fetch_tile = ppu.spr.oam_read_latch;
 }
 
@@ -787,7 +810,7 @@ fn fetch_pattern(ppu: &mut Ppu, dot: u16, cart: &mut Cart)
         return;
     }
     let read = background::bus_read(ppu, addr, cart);
-    let bits = if (ppu.spr.fetch_row as i32) >= sprite_height(ppu.ctrl_out) {
+    let bits = if ppu.spr.fetch_row >= TALLEST {
         0
     } else if ppu.spr.fetch_attr & 0x40 != 0 {
         reverse_bits(read)

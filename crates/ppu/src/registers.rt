@@ -107,6 +107,33 @@ pub fn refresh_latch(ppu: &mut Ppu, value: u8, mask: u8)
     }
 }
 
+/// The latch of the PPU's data pins at the end of a dot that began while it still followed them
+/// (`Ppu::latch_follows`). Read from the 2C02's netlist in all four positions of the clocks
+/// (docs/semantics-ppu.md). **Only the case of `$2004` is checked on a console.**
+/// https://www.nesdev.org/wiki/PPU_registers#Ports
+pub fn follow(ppu: &mut Ppu)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.reg_follow ppu.old }
+{
+    let what = ppu.latch_follows;
+    ppu.latch_follows = 0;
+    if what == super::FOLLOWS_OAM {
+        refresh_latch(ppu, ppu.spr.oam_read_latch, 0xFF);
+    } else if what == super::FOLLOWS_BUFFER {
+        refresh_latch(ppu, ppu.read_buffer, 0xFF);
+    } else {
+        let set = if what == super::FOLLOWS_CLEARS { ppu.io_latch & 0x40 } else { 0x40 };
+        let hit = if ppu.sprite0_hit { set } else { 0 };
+        let over = if ppu.sprite_overflow { 0x20 } else { 0 };
+        refresh_latch(ppu, hit | over, 0x60);
+    }
+}
+
 /// Handles a CPU read of register `reg` (0-7, i.e. $2000-$2007).
 pub fn read(ppu: &mut Ppu, reg: u16, moment: Moment, cart: &mut Cart) -> u8
     ensures keeps_pos {
@@ -190,7 +217,7 @@ pub fn write_with_bus(
 
     match reg & 7 {
         0 => {
-            if ppu.warming_up {
+            if locked(ppu, moment) {
                 return;
             }
             ppu.ctrl = data;
@@ -200,7 +227,7 @@ pub fn write_with_bus(
             ppu.t = with_names(ppu.t, data);
         }
         1 => {
-            if ppu.warming_up {
+            if locked(ppu, moment) {
                 return;
             }
             ppu.mask = data;
@@ -224,6 +251,20 @@ pub fn write_with_bus(
         7 => write_data(ppu, data, moment, cart),
         _ => {}
     }
+}
+
+/// Whether a write to `$2000`, `$2001`, `$2005` or `$2006` does nothing because the PPU hasn't warmed
+/// up. What holds the registers is let go in dot 1 of the line before the picture, and a write that
+/// is still under way then counts. Read from the 2C02's netlist in all four positions of the clocks
+/// (`tools/hwtests/cold.py`). **Not checked on a console.**
+/// https://www.nesdev.org/wiki/PPU_power_up_state
+fn locked(ppu: &Ppu, moment: Moment) -> bool
+    ensures sem { result ≡ specs.reg_locked ppu moment }
+{
+    let let_go = ppu.scanline == timing::region_timing(ppu.region).pre_render_line
+        && ppu.dot <= 1
+        && ppu.dot + moment.starts as u16 > 1;
+    ppu.warming_up && !let_go
 }
 
 /// A write to `$2003`. OAMADDR follows the data bus for as long as M2 is high, first the byte that
@@ -383,7 +424,7 @@ fn read_oam_data(ppu: &mut Ppu, moment: Moment) -> u8
     let t = timing::region_timing(ppu.region);
     let pre = ppu.scanline == t.pre_render_line;
     let val = if (ppu.scanline < t.visible_lines || pre) && ppu.rendering_enabled() {
-        ppu.latch_follows = if moment.follows { 1 } else { 0 };
+        ppu.latch_follows = if moment.follows { super::FOLLOWS_OAM } else { 0 };
         ppu.spr.oam_read_latch
     } else {
         // UNPINNED: exact byte returned by $2004 during PAL 2C07 forced OAM refresh
@@ -550,7 +591,7 @@ fn write_scroll(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     }
     ensures sem { ppu.new ≡ specs.reg_write_scroll ppu.old «data» before moment }
 {
-    if ppu.warming_up {
+    if locked(ppu, moment) {
         return;
     }
     let first = seen(data, before, moment, ppu.slow_rise);
@@ -695,7 +736,7 @@ fn write_addr(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     }
     ensures sem { ppu.new ≡ specs.reg_write_addr ppu.old «data» before moment }
 {
-    if ppu.warming_up {
+    if locked(ppu, moment) {
         return;
     }
     let first = seen(data, before, moment, ppu.slow_rise);
@@ -837,21 +878,90 @@ fn read_data(ppu: &mut Ppu, moment: Moment, cart: &mut Cart) -> u8
     ensures keeps_rom { cart.new.rom ≡ cart.old.rom }
     ensures sem { (ppu.new, cart.new, result) ≡ specs.reg_read_data ppu.old moment cart.old }
 {
-    let addr = ppu.v & 0x3FFF;
-    // While the PPU renders its address is that of its own fetch, never the palette's.
-    let (ret, refresh_mask) = if addr >= 0x3F00 && ppu.memories_readable && !timing::is_rendering(ppu) {
-        // Palette reads return immediately with upper 2 bits from open bus,
-        // and still fill the buffer from the mirrored nametable beneath.
-        // Only bits 5-0 are driven and refreshed on the I/O latch.
-        // https://www.nesdev.org/wiki/PPU_registers#Reading_palette_RAM
-        ((ppu.io_latch & 0xC0) | (palette::read_color(&ppu.palette, addr, ppu.mask) & 0x3F), 0x3F)
-    } else {
-        (ppu.read_buffer, 0xFF)
-    };
+    let shown = port_at(ppu, moment.missed as u16);
+    let taken = port_at(ppu, moment.missed as u16 + 1);
+    let kept = port_at(ppu, if moment.starts > moment.missed { moment.starts } else { moment.missed } as u16 + 1);
+    // A colour leaves the upper 2 bits open: they are what the latch holds, and that has taken the
+    // buffer's byte if the PPU showed it for a moment before. Only the bits that it drives are fresh.
+    // Every read still fills the buffer, from the mirrored nametable beneath the palette.
+    // https://www.nesdev.org/wiki/PPU_registers#Reading_palette_RAM
+    let buffer = is_buffer(shown) || is_buffer(taken);
+    let high = if buffer { ppu.read_buffer } else { ppu.io_latch } & 0xC0;
+    let ret = port_byte(ppu, taken, high);
+    let left = port_byte(ppu, kept, high);
     // The PPU's own half of the access comes later (`finish_access`, `background::bus_read`).
     begin_access(ppu, access_wait(moment), moment, cart);
-    refresh_latch(ppu, ret, refresh_mask);
+    refresh_latch(ppu, left, if buffer || is_buffer(kept) { 0xFF } else { 0x3F });
+    if moment.missed == 0 && moment.starts > 0 && ppu.ppudata_read_pending == 1 && is_buffer(kept) {
+        ppu.latch_follows = super::FOLLOWS_BUFFER;
+    }
     ret
+}
+
+/// What a read of `$2007` shows on the PPU's pins.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Port {
+    /// The byte of the read before.
+    Buffer,
+    /// The palette's first colour, which the PPU shows between two pictures.
+    Backdrop,
+    /// The colour at `v`.
+    Colour,
+}
+
+fn is_buffer(port: Port) -> bool
+    ensures sem { result ≡ specs.reg_is_buffer port }
+{
+    match port {
+        Port::Buffer => true,
+        _ => false,
+    }
+}
+
+/// What `$2007` shows when `ahead` more dots have begun, less one. An address in the palette's range
+/// gives a colour, but while the PPU renders its address is that of its own fetch, and it shows the
+/// buffer. That ends with dot 2 of the line after the picture, and begins with dot 2 of the line
+/// before the next. The address of the palette takes a dot longer to become `v`: in dot 2 of line 240
+/// it is still the backdrop's. Read from the 2C02's netlist in all four positions of the clocks
+/// (docs/semantics-ppu.md). **Not checked on a console.**
+/// https://www.nesdev.org/wiki/PPU_palettes#Memory_Map
+fn port_at(ppu: &Ppu, ahead: u16) -> Port
+    requires { ppu.dot ≤ 340 }
+    requires { ahead ≤ 4 }
+    ensures sem { result ≡ specs.reg_port_at ppu ahead }
+{
+    if ppu.v & 0x3F00 != 0x3F00 || !ppu.memories_readable {
+        return Port::Buffer;
+    }
+    if !ppu.rendering_active {
+        return Port::Colour;
+    }
+    let t = timing::region_timing(ppu.region);
+    let count = ppu.dot + ahead;
+    let line = if count > 341 { ppu.scanline + 1 } else { ppu.scanline };
+    let begun = if count > 341 { count - 341 } else { count };
+    if line < t.visible_lines || line > t.pre_render_line {
+        Port::Buffer
+    } else if line == t.pre_render_line {
+        if begun <= 2 { Port::Colour } else { Port::Buffer }
+    } else if line == t.visible_lines && begun <= 2 {
+        Port::Buffer
+    } else if line == t.visible_lines && begun == 3 {
+        Port::Backdrop
+    } else {
+        Port::Colour
+    }
+}
+
+/// The byte that belongs to it. `high`: the two bits that a colour leaves open.
+fn port_byte(ppu: &Ppu, port: Port, high: u8) -> u8
+    ensures sem { result ≡ specs.reg_port_byte ppu port «high» }
+{
+    match port {
+        Port::Buffer => ppu.read_buffer,
+        Port::Backdrop => high | (palette::read_color(&ppu.palette, 0x3F00, ppu.mask) & 0x3F),
+        Port::Colour => high | (palette::read_color(&ppu.palette, ppu.v & 0x3FFF, ppu.mask) & 0x3F),
+    }
 }
 
 /// Stores a byte in the palette or in the memory outside the PPU.
@@ -897,7 +1007,9 @@ pub fn finish_access(ppu: &mut Ppu, cart: &mut Cart)
     background::step_access(ppu);
     if wait == 1 {
         let val = cart.ppu_read(addr, &ppu.ciram);
-        ppu.read_buffer = val;
+        // What holds the registers during the warm-up holds the buffer at 0 as well.
+        // https://www.nesdev.org/wiki/PPU_power_up_state
+        ppu.read_buffer = if ppu.warming_up { 0 } else { val };
         ppu.bus_data = val;
     } else if wait == super::PPUDATA_WRITE_FINISH {
         let data = ppu.io_latch;
