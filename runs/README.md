@@ -19,7 +19,7 @@ link each reference movie to its authors.
 | **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-191.rnm`](zelda-191.rnm) | **191** | `0:03.178` | Whole ending, returns cleanly to game main loop | Sub-frame `.rnm` (`12,361` `e` events), `0/0/0` clock phase, no open-bus execution after last input. Verified on `ratnes` and Mesen 2.1.1. |
 | **Battletoads** (USA, AxROM) | [`battletoads-3349.rnm`](battletoads-3349.rnm) | **3,348** | `0:55.708` | Power-on to closing scene & text | Native `.rnm` recording required `power-on.dot-offset 1` (`get-first 0`). Verified on proof-checked `ratnes` (`run 51672481983`) and `tools/clocked`. |
 | **Contra** (USA, UNROM) | [`contra-4598.rnm`](contra-4598.rnm) | **4,598** | `1:16.51` | Two-player Stage 1 warp to the full ending | [Requires a specific power-on phase](#4-contra). Verified in `ratnes`, `tools/clocked` and Mesen 2.1.1 with matching clocks. |
-| **Karnov** (USA, mapper 206) | [`karnov-2743.rnm`](karnov-2743.rnm) | **2,743** | `0:45.641` | Stage select to stage 3, then a jump to the ending (first Start to ending) | [Works in 18 of 24 power-on phases](#5-karnov). Holds opposite directions in nine frames. Verified in `ratnes` and Mesen 2.1.1. |
+| **Karnov** (USA, mapper 206) | [`karnov-1943.rnm`](karnov-1943.rnm) | **1,943** | `0:32.330` | Stage select to stage 3, then a jump to the ending (first Start to ending) | [Works in 18 of 24 power-on phases](#5-karnov). Verified in `ratnes` and Mesen 2.1.1. |
 
 ---
 
@@ -50,9 +50,9 @@ link each reference movie to its authors.
   </tr>
   <tr>
     <td align="center" width="25%">
-      <img src="media/karnov-2743.gif" alt="Karnov from stage 3 to the ending in 2,743 frames" width="210"><br>
-      <b><a href="karnov-2743.rnm">karnov-2743.rnm</a></b><br>
-      Karnov — 2,743f (<code>0:45.641</code>)
+      <img src="media/karnov-1943.gif" alt="Karnov from stage 3 to the ending in 1,943 frames" width="210"><br>
+      <b><a href="karnov-1943.rnm">karnov-1943.rnm</a></b><br>
+      Karnov — 1,943f (<code>0:32.330</code>)
     </td>
   </tr>
 </table>
@@ -209,46 +209,47 @@ ratnes run contra.nes --movie runs/contra-4598.rnm --frames 10650 --record contr
 
 ### 5. Karnov
 
-[**Download `karnov-2743.rnm`**](karnov-2743.rnm) · USA, NTSC · Start to ending in **2,743** frames (`0:45.641`)
+[**Download `karnov-1943.rnm`**](karnov-1943.rnm) · USA, NTSC · Start to ending in **1,943** frames (`0:32.330`)
 
-The run selects stage 3 on the title screen with both controllers, plays for 2,533 frames, and
+The run selects stage 3 on the title screen with both controllers, plays for 1,733 frames, and
 [jumps from there to the real ending](../docs/second-game.md#karnov-a-jump-to-the-ending),
 `CONGRATULATIONS!! THE END`. The rest of the game is skipped.
 
 ```sh
-ratnes run karnov.nes --movie runs/karnov-2743.rnm --frames 3000 \
+ratnes run karnov.nes --movie runs/karnov-1943.rnm --frames 2400 \
   --split start=press-any:T --split end=ram:eq:0010:10 \
   --split text=ram:eq:0010:11 --interval start..end --time
 ```
 
-This should report the start in frame 64, the ending in frame 2,806 and its text in frame 2,877.
+This should report the start in frame 64, the ending in frame 2,006 and its text in frame 2,077.
 
 **Clock.** Frame 0 is power-on. The count runs from the first frame that holds Start to the first
-one that ends with `$10` in the byte `$0010`, both included. The last button is pressed in frame 2,805.
+one that ends with `$10` in the byte `$0010`, both included. The last buttons are pressed in frame 2,005.
+
+**Controllers.** Both are used: on the title screen for the stage select, and the second one again in the last three
+frames. There its buttons do nothing in the game, but reading them takes up to five cycles more or less, and the jump
+needs the right number. No frame holds left and right, or up and down, at the same time. An earlier version
+of this page had a run of 2,743 frames that did so in nine frames, which a normal pad can't.
 
 **Power-on phase.** The jump needs an interrupt to come within about six CPU cycles, so it depends on
 how the clocks stand at power-on. The movie sets `alignment 0`, `get-first 0` and `dot-offset 0`.
 
 We tried all 24 NTSC [clock combinations](../docs/nondeterminism.md) in `ratnes` with zero-filled RAM.
-**18 reach the ending:** all eight with dot offset 0, all eight with dot offset 1 or 2 and get-first 0, and dot
-offset 2 with get-first 1 and alignment 0 or 1. The other six miss the jump. Other contents of RAM at power-on
+**18 reach the ending:** all twelve with get-first 0, and with get-first 1 the four with dot offset 2 and two of those with
+dot offset 1 (alignment 0 and 1). The other six miss the jump. Other contents of RAM at power-on
 haven't been tried.
 
 **Verification: replayed, not proved.** Mesen 2.1.1 enters the ending in the same frame as `ratnes`, from its own
-startup timing as well as with [`--mesen-start ratnes`](../tools/compare/mesen_trace.py). Six things don't work or are
-open:
+startup timing as well as with [`--mesen-start ratnes`](../tools/compare/mesen_trace.py). From its own timing all of RAM outside
+the stack page is equal to that of `ratnes` in every frame from Start to the ending. Five things don't work or are open:
 
-- **A normal controller can't play it as it is.** In nine frames, the first 2,767 and the last 2,805, it holds left and
-  right, or up and down, at the same time, and the pad of a NES doesn't allow that. We noticed this only after
-  publishing the run. A faster one without such frames is being checked and will replace it.
-- The two emulators don't agree on every byte. With `--mesen-start ratnes`, all of RAM outside the stack page is equal
-  from Start up to frame 1,946. In frame 1,947 the work ends close to the next interrupt, and from there on a frame
-  counter and some bytes that follow it can be one apart. The player is at the same place in every frame that we compared
-  after that. We don't know yet which of the two is right.
+- With `--mesen-start ratnes` the two emulators don't agree on every byte. From frame 1,420 on a frame counter and some
+  bytes that follow it are one apart in 449 frames, because the work of a frame ends close to the next interrupt. The
+  player is at the same place in all of them. We don't know yet which of the two is right.
 - FCEUmm and QuickNES don't reach the ending with these inputs.
 - It hasn't been tried on a console.
 - It uses the stage select. A version that plays stages 1 and 2 first hasn't been tried.
-- The program stops in frame 3,063, 186 frames after the last text appeared. The text stays on the screen. After the
+- The program stops in frame 2,263, 186 frames after the last text appeared. The text stays on the screen. After the
   ordinary ending the game keeps running.
 
 **Without the jump** the fastest run we have plays stage 9 to its end in 4,889 frames (`1:21.349`):
@@ -261,9 +262,9 @@ fault of the game was known before. If you do, [please tell us](https://github.c
 **ROM:** `Karnov (USA).nes` (whole-file SHA-256 `226ab55b61cfa56beb9e707e9aeebf7f8306bcd4f5466e194240a2917bbc015e`).
 
 <details>
-<summary>Keyframe contact sheet (<code>karnov-2743-sheet.png</code>)</summary>
+<summary>Keyframe contact sheet (<code>karnov-1943-sheet.png</code>)</summary>
 
-![Karnov 2,743 frames contact sheet](media/karnov-2743-sheet.png)
+![Karnov 1,943 frames contact sheet](media/karnov-1943-sheet.png)
 
 </details>
 

@@ -5,11 +5,12 @@
 //! https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
 #![dialect(Rust)]
 
+use cart::Cart;
 use nes::{clock, Nes};
 use ppu::many::settled;
 use ppu::timing::region_timing;
 use ppu::Ppu;
-use crate::line;
+use crate::{jump, line, look};
 
 /// More dots than a frame has.
 const FOREVER: u32 = 1_000_000;
@@ -32,7 +33,7 @@ pub fn steady(nes: &Nes) -> (u8, u32)
     {
         return (value, 0);
     }
-    let flags = flag_dots(p);
+    let flags = flag_dots(&nes.cart, p);
     let fade = fade_dots(p);
     let dots = if flags < fade { flags } else { fade };
     if dots == 0 {
@@ -66,10 +67,10 @@ fn fade_dots(p: &Ppu) -> u32
 /// Dots in which neither flag of the sprites nor the vertical blank flag changes, and no read of `$2002`
 /// falls in the suppression window.
 /// https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
-fn flag_dots(p: &Ppu) -> u32
+fn flag_dots(cart: &Cart, p: &Ppu) -> u32
     requires calm { (p.now.vblank ≡ false) × (p.now.sprite_overflow_pending ≡ false) }
     ensures bounded { result ≤ 106392 }
-    ensures sem { 0 < result → specs.FlagsSteady result p.now }
+    ensures sem { 0 < result → specs.FlagsSteady result p.now cart.now }
 {
     let t = region_timing(p.region);
     if p.scanline >= 240 {
@@ -90,14 +91,19 @@ fn flag_dots(p: &Ppu) -> u32
         return 0;
     }
     let most = 240 - p.scanline as u32;
-    let hit = unhit(p, most);
+    let (hit, extra) = unhit(cart, p, most);
     let few = uncrowded(p, most);
-    let lines = if hit < few { hit } else { few };
-    if lines == most {
+    if hit == most && few == most {
         let at = p.scanline as u32 * 341 + p.dot as u32;
         return t.vblank_start_line as u32 * 341 + 1 - at;
     }
-    if lines == 0 { 0 } else { 341 * lines - p.dot as u32 }
+    if hit < few {
+        if hit == 0 && extra == 0 { 0 } else { 341 * hit + extra - p.dot as u32 }
+    } else if few == 0 {
+        0
+    } else {
+        341 * few - p.dot as u32
+    }
 }
 
 fn height(p: &Ppu) -> u32
@@ -106,29 +112,99 @@ fn height(p: &Ppu) -> u32
     if p.ctrl_out & 0x20 != 0 { 16 } else { 8 }
 }
 
-/// Lines from this one on in which sprite 0 can't meet the background.
+/// Smallest pixel offset `i` (0..8) from the left whose bit (`7 - i`) is set in `mask`.
+fn first_hit(mask: u8) -> u32
+    requires some { 0 < mask }
+    ensures within { result < 8 }
+    ensures sem {
+        (specs.test_bit mask (7 - result) ≡ true)
+        × ((i : ℕ) → i < result → specs.test_bit mask (7 - i) ≡ false)
+    }
+{
+    let mut i: u32 = 0;
+    while i < 7 {
+        if (mask >> (7 - i)) & 1 != 0 {
+            return i;
+        }
+        i += 1;
+    }
+    7
+}
+
+/// Lines from this one on in which sprite 0 can't meet the background, plus extra dots on the next
+/// line up to the dot of its first hit (`0` or `x_hit + 2`).
 /// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
-fn unhit(p: &Ppu, most: u32) -> u32
+fn unhit(cart: &Cart, p: &Ppu, most: u32) -> (u32, u32)
+    requires starts { specs.Starts p.now }
     requires lines { (p.now.scanline < 240) × (p.now.scanline + most ≡ 240) }
-    ensures within { result ≤ most }
-    ensures sem { specs.Unhit result p.now }
+    ensures within {
+        (result.0 ≤ most)
+        × (result.0 ≡ most → result.1 ≡ 0)
+        × ((result.1 ≡ 0) ⊎ ((2 ≤ result.1) × (result.1 ≤ 256)))
+    }
+    ensures sem { specs.UnhitDots result.0 result.1 p.now cart.now }
 {
     if p.sprite0_hit || p.mask_out & 0x18 != 0x18 {
-        return most;
+        return (most, 0);
+    }
+    if look::covers(cart) {
+        return unhit_paged(cart, p, most);
     }
     if ppu::line::zero_bits(p) != 0 {
-        return 0;
+        return (0, 0);
     }
     let line = p.scanline as u32;
     let y = p.oam[0] as u32;
     if line >= y + height(p) {
-        return most;
+        return (most, 0);
     }
     if line >= y {
-        return 1;
+        return (1, 0);
     }
     let lines = y + 1 - line;
-    if lines < most { lines } else { most }
+    (if lines < most { lines } else { most }, 0)
+}
+
+/// Looks ahead through sprite 0's rows on a board whose pages are known, stopping at the first dot
+/// where sprite 0 overlaps an opaque background pixel (or continuing to line 240 if none does).
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+fn unhit_paged(cart: &Cart, p: &Ppu, most: u32) -> (u32, u32)
+    requires paged { specs.Paged cart.now }
+    requires starts { specs.Starts p.now }
+    requires lines { (p.now.scanline < 240) × (p.now.scanline + most ≡ 240) }
+    requires active { (p.now.sprite0_hit ≡ false) × (eqb (bit_and p.now.mask_out 24) 24 ≡ true) }
+    ensures within {
+        (result.0 ≤ most)
+        × (result.0 ≡ most → result.1 ≡ 0)
+        × ((result.1 ≡ 0) ⊎ ((2 ≤ result.1) × (result.1 ≤ 256)))
+    }
+    ensures sem { specs.UnhitDots result.0 result.1 p.now cart.now }
+{
+    let look = look::find(cart);
+    let ov0 = line::zero_overlap(p, cart, &look);
+    if ov0 != 0 {
+        return (0, p.spr.x[0] as u32 + first_hit(ov0) + 2);
+    }
+    let line = p.scanline as u32;
+    let y = p.oam[0] as u32;
+    let end = y + height(p);
+    if y >= 239 || line >= end {
+        return (most, 0);
+    }
+    let limit = if end < 240 { end - line } else { most - 1 };
+    let mut v = p.v;
+    let mut k: u32 = 0;
+    while k < limit {
+        v = ppu::jump::below(p, v);
+        if line + k >= y {
+            let ov = jump::meets_bits(p, cart, &look, k as u16, v);
+            if ov != 0 {
+                return (k + 1, p.oam[3] as u32 + first_hit(ov) + 2);
+            }
+        }
+        k += 1;
+    }
+    (most, 0)
 }
 
 /// Lines from this one on on which evaluation finds fewer than eight sprites.

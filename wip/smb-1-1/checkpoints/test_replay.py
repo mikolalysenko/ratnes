@@ -117,7 +117,8 @@ class Checkpoints(unittest.TestCase):
     def test_chain_controls(self):
         for record in self.chain_records():
             claim = replay.arguments(record, "claim")
-            for case, changes in [("more", 2), ("fact", 1)]:
+            higher = 3 if replay.raises_first_book(record) else 2
+            for case, changes in [("more", higher), ("fact", 1)]:
                 with self.subTest(lower=record["lower"], case=case):
                     other = replay.arguments(record, case)
                     self.assertEqual(len(claim), len(other))
@@ -150,6 +151,79 @@ class Checkpoints(unittest.TestCase):
                 with patch.object(Path, "read_text", return_value=json.dumps(changed)):
                     with self.assertRaises(ValueError):
                         replay.load(lower)
+
+    def raised_record(self):
+        """The record of 2,051 as if its higher claim had raised the first book's promise as well."""
+        record = replay.load(2051)
+        args = record["checks"]["more"]["args"]
+        args[args.index("--gates") + 2] = "more.rlg"
+        record["files"] = sorted(record["files"] + [["more.rlg", 1, "0" * 64]])
+        record["checks"]["more"]["result"] = (
+            "rejected: gate=0 row=0 exit=0: the price does not leave enough of the claim "
+            f"[{replay.value_of_first(args, '--gate-joint')}]")
+        return record
+
+    @staticmethod
+    def sealed(record):
+        """All digests made anew, so that a record can only be refused for what it says."""
+        for check in record["checks"].values():
+            check["args_sha256"] = hashlib.sha256("\0".join(check["args"]).encode()).hexdigest()
+        record["manifest_sha256"] = hashlib.sha256(replay.manifest(record)).hexdigest()
+        return json.dumps(record)
+
+    def test_a_higher_claim_may_raise_the_first_book(self):
+        self.assertFalse(replay.raises_first_book(replay.load(2051)))
+        self.assertFalse(replay.raises_first_book(replay.load(431)))
+        good = self.raised_record()
+        self.assertTrue(replay.raises_first_book(good))
+        line = good["checks"]["more"]["result"]
+        for result, holds in [
+            (line, True),
+            (line.replace("row=0 exit=0", "row=31 exit=7"), True),
+            (line.replace("gate=0", "gate=5"), False),
+            (line.replace("price", "set"), False),
+            (line.replace("[book-0.rltj]", "[book-1.rltj]"), False),
+            (line.replace(" exit=0", ""), False),
+            ("rejected: gate=0 row=0: the price does not leave enough of the claim [more.rlg]", False),
+        ]:
+            with self.subTest(result=result):
+                record = self.raised_record()
+                record["checks"]["more"]["result"] = result
+                with patch.object(Path, "read_text", return_value=self.sealed(record)):
+                    if holds:
+                        replay.load(2051)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "more result differs"):
+                            replay.load(2051)
+
+    def test_a_higher_claim_changes_nothing_else(self):
+        for old, new in [("book-3.rltj", "book-4.rltj"), ("more.rlft", "chain.rlft")]:
+            with self.subTest(old=old):
+                record = self.raised_record()
+                args = record["checks"]["more"]["args"]
+                args[args.index(old)] = new
+                with patch.object(Path, "read_text", return_value=self.sealed(record)):
+                    with self.assertRaisesRegex(ValueError, "more than its numbers"):
+                        replay.load(2051)
+
+    @patch("replay.subprocess.run")
+    def test_a_raised_claim_may_fail_at_any_way_out_of_the_first_book(self, run):
+        record = self.raised_record()
+        lines = {case: record["checks"][case]["result"] for case in replay.CASES}
+        short = lines["more"]
+        for line, holds in [(short, True), (short.replace("row=0 exit=0", "row=12 exit=3"), True),
+                            (short.replace("price", "set"), False), (lines["claim"], False)]:
+            said = dict(lines, more=line)
+            run.side_effect = [subprocess.CompletedProcess([], int(case != "claim"),
+                                                           (said[case] + "\n").encode())
+                               for case in replay.CASES]
+            with self.subTest(line=line), patch("builtins.print"), \
+                    patch("replay.sha256", return_value=record["checker_sha256"]):
+                if holds:
+                    replay.replay(record, Path("."), Path("liftcheck"), Path("image"), 7)
+                else:
+                    with self.assertRaisesRegex(ValueError, "more returned"):
+                        replay.replay(record, Path("."), Path("liftcheck"), Path("image"), 7)
 
     def test_threads_change_nothing_else(self):
         for record in self.chain_records():
