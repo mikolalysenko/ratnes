@@ -14,9 +14,9 @@ MMC1](#a-32-kb-image-on-an-mmc1), but only about images that never
 write to the mapper. It gives no bound for a real MMC1 game. A third
 covers [cartridges that switch program
 banks](#a-cartridge-that-switches-program-banks), so far UNROM, AxROM
-and MMC1. For an MMC1 with 8 KB of RAM, `liftcheck places` checks
-[tables of places](#tables-of-places). No program checks a certificate
-for UNROM or AxROM yet.
+and MMC1. For an MMC1 with 8 KB of RAM, and for an MMC2,
+`liftcheck places` checks [tables of places](#tables-of-places). No
+program checks a certificate for UNROM or AxROM yet.
 
 **Status.** The hosted prover checked the cycle induction in
 [`R1Step.r1`](../crates/lift/proofs/R1Step.antt) and the transfer through
@@ -1248,10 +1248,19 @@ machine leaves reads from `$4020` to `$7FFF` open.
 `liftcheck places ROM TABLE` proves that a byte of the console's RAM does
 not have a certain value before so many frames have ended since power-on,
 whatever the two controllers do in any cycle. It is for a cartridge with
-an MMC1 and 8 KB of RAM. The program is
-[`walk.rt`](../crates/lift/src/walk.rt), and its theorem
-`accepted-from-file` in
+an MMC1 and 8 KB of RAM, or with an
+[MMC2](https://www.nesdev.org/wiki/MMC2). The program is
+[`walk.rt`](../crates/lift/src/walk.rt), and its theorems
+`accepted-from-file` and `accepted-from-mmc2-file` are in
 [`WalkBounded`](../crates/lift/proofs/WalkBounded.antt).
+
+The header of the file says which chip it is. What the rest of the proof
+needs from a chip is listed in [`Dock.antt`](../crates/lift/specs/Dock.antt),
+and [`DockLaws`](../crates/lift/proofs/DockLaws.antt) proves it for both.
+Of an MMC2 a place knows only the bank at $8000. The other banks of the
+program are fixed, and what the PPU reads can not change the bank, only
+the tiles. There is no RAM on such a cartridge here, so a store to
+$6000-$7FFF is refused.
 
 The table is a finite list of *places*. A place is a set of states of the
 machine: what is known of each bit of the registers, of the 2 KB and the
@@ -1324,8 +1333,8 @@ stored as a template of the memory for each depth and the cells that differ
 from it. Files that begin with `WALK0002`, from before there were rows and
 ladders, are refused.
 
-**Limits of the theorem.** NTSC. Mapper 1 without submappers 5 and 7, no
-trainer. All RAM is zero at power-on, that of the cartridge too, so a
+**Limits of the theorem.** NTSC. Mapper 1 without submappers 5 and 7, or
+mapper 9 without RAM on the cartridge; no trainer. All RAM is zero at power-on, that of the cartridge too, so a
 cartridge with a saved game is not covered. The vertical blank flag is down
 at power-on, as it is in this emulator. On a console it is random then, and
 [often set](https://www.nesdev.org/wiki/PPU_power_up_state), so that
