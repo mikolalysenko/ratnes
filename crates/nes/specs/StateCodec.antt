@@ -1,0 +1,140 @@
+-- The console's savestate and search key (`crates/nes/src/state.rt`), as a list of bytes.
+-- Format: docs/savestate-format.md. The chips' parts are the encodings of their own crates.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.apu.specs.StateCodec use ApuValid, encode_apu
+from Rattle.cart.specs.Codec use encode_bool, encode_u16, encode_u32, encode_u8
+from Rattle.cart.specs.StateCodec use CartMutableValid, encode_cart
+from Rattle.cart.types use Cart
+from Rattle.cpu.specs.StateCodec use CpuValid, encode_cpu
+from Rattle.nes.specs.Dma use dmc_phase_tag
+from Rattle.nes.types use
+    Counters, Nes, dma-Dma as Dma, dma-LastAccess as LastAccess, ports-Ports as Ports
+from Rattle.ppu.specs.StateCodec use KeyEq, PpuKeyValid, PpuValid, encode_common, encode_region, encode_u64
+from RattleGenerated.Prelude use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, ◌++◌, ◌∷◌, []
+from std.Path use ◌≡◌
+
+-- ---- The console's own part ----
+
+abbrev pub encode_last_access : LastAccess → List ℕ
+encode_last_access LastAccess.Nothing = [ 0 ]
+encode_last_access (LastAccess.Read addr) = [ 1 ] ++ encode_u16 addr
+encode_last_access (LastAccess.Stored byte) = [ 2, byte ]
+
+abbrev pub encode_dma : Dma → List ℕ
+encode_dma d =
+  encode_u8 d.oam_page
+  ++ encode_u8 d.oam_offset
+  ++ encode_bool d.oam_pending
+  ++ encode_bool d.oam_active
+  ++ encode_u8 d.oam_latch
+  ++ encode_bool d.oam_have_byte
+  ++ encode_u8 (dmc_phase_tag d.dmc_phase)
+  ++ encode_u8 d.dmc_delay
+  ++ encode_u16 d.dmc_addr
+  ++ encode_bool d.dmc_wait_get
+  ++ encode_u8 d.dmc_enable_delay
+  ++ encode_u8 d.dmc_disable_delay
+  ++ encode_u8 d.dmc_after_load
+  ++ encode_bool d.unexpected_dmc_reload
+  ++ encode_last_access d.last_access
+
+abbrev pub encode_counters : Counters → List ℕ
+encode_counters c = encode_u64 c.master ++ encode_u64 c.cycles ++ encode_u64 c.frames ++ encode_u64 c.vblanks
+
+-- `full` for a savestate; the key leaves out the counters and whether a controller was read.
+abbrev pub encode_console : Bool → Nes → List ℕ
+encode_console full n =
+  encode_region n.region
+  ++ encode_u64 n.clock.ppu_wait
+  ++ cond full (encode_counters n.counters) []
+  ++ n.ram
+  ++ encode_u8 n.bus
+  ++ encode_u8 n.internal_bus
+  ++ encode_bool n.ports.strobe
+  ++ encode_bool n.ports.out_strobe
+  ++ encode_u8 n.ports.oe
+  ++ n.ports.shift
+  ++ cond full (encode_bool n.ports.polled) []
+  ++ encode_dma n.dma
+  ++ encode_bool n.reset_held
+
+-- ---- The whole ----
+
+-- A part: its tag, its length and its bytes.
+unfoldable pub section : List ℕ → List ℕ → List ℕ
+section tag body = tag ++ encode_u32 (length body % 2 ^ 32) ++ body
+
+unfoldable pub encode_nes : Bool → Nes → List ℕ
+encode_nes full n =
+  cond full [ 0x52, 0x4E, 0x53, 0x54 ] [ 0x52, 0x4E, 0x4B, 0x59 ]
+  ++ encode_u16 24
+  ++ section [ 0x43, 0x4F, 0x4E, 0x53 ] (encode_console full n)
+  ++ section [ 0x43, 0x50, 0x55, 0x00 ] (encode_cpu n.cpu)
+  ++ section [ 0x50, 0x50, 0x55, 0x00 ] (encode_common full n.ppu)
+  ++ section [ 0x41, 0x50, 0x55, 0x00 ] (encode_apu n.apu)
+  ++ section [ 0x43, 0x41, 0x52, 0x54 ] (encode_cart n.cart)
+
+abbrev pub encode_save : Nes → List ℕ
+encode_save = encode_nes true
+
+abbrev pub encode_key : Nes → List ℕ
+encode_key = encode_nes false
+
+-- ---- What two equal encodings say ----
+
+abbrev pub LastAccessValid : LastAccess → Type 0
+LastAccessValid LastAccess.Nothing = Unit
+LastAccessValid (LastAccess.Read addr) = addr < 2 ^ 16
+LastAccessValid (LastAccess.Stored _) = Unit
+
+-- What the types of its fields say of a console, and three things that they leave open: the CPU
+-- keeps the two bits of the status byte that no flag owns (`bit_and p 48 ≡ 32`), and none of the
+-- cartridge's memories has 4 GiB.
+abbrev pub NesKeyValid : Nes → Type 0
+NesKeyValid n =
+  (n.clock.ppu_wait < 2 ^ 64)
+  × (length n.ram ≡ 2048)
+  × (length n.ports.shift ≡ 2)
+  × (n.dma.dmc_addr < 2 ^ 16)
+  × LastAccessValid n.dma.last_access
+  × CpuValid n.cpu
+  × PpuKeyValid n.ppu
+  × ApuValid n.apu
+  × CartMutableValid n.cart
+
+abbrev pub NesValid : Nes → Type 0
+NesValid n =
+  NesKeyValid n
+  × (n.counters.master < 2 ^ 64)
+  × (n.counters.cycles < 2 ^ 64)
+  × (n.counters.frames < 2 ^ 64)
+  × (n.counters.vblanks < 2 ^ 64)
+  × PpuValid n.ppu
+
+-- The two of these that a console's types leave open.
+abbrev pub Ordinary : Nes → Type 0
+Ordinary n =
+  (bit_and n.cpu.p 48 ≡ 32)
+  × (length n.cart.prg_ram < 2 ^ 32)
+  × (length n.cart.chr_ram < 2 ^ 32)
+  × (length n.cart.vram < 2 ^ 32)
+
+-- `b` is `a` but for the counters, `ports.polled` and the six fields of the PPU that its own key
+-- leaves out: nothing that the machine reads.
+abbrev pub NesKeyEq : Nes → Nes → Type 0
+NesKeyEq a b =
+  (a.region ≡ b.region)
+  × (a.clock ≡ b.clock)
+  × (a.cpu ≡ b.cpu)
+  × KeyEq a.ppu b.ppu
+  × (a.apu ≡ b.apu)
+  × (a.cart ≡ b.cart)
+  × (a.ram ≡ b.ram)
+  × (a.bus ≡ b.bus)
+  × (a.internal_bus ≡ b.internal_bus)
+  × (a.ports ≡ record b.ports { polled = a.ports.polled })
+  × (a.dma ≡ b.dma)
+  × (a.reset_held ≡ b.reset_held)

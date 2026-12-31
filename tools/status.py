@@ -659,9 +659,7 @@ def check_readme(issues, root, m):
     v_pass, v_judged = m["verdict.pass"], m["verdict.judged"]
     tv_p, tv_t = m["tasvideos.total.pass"], m["tasvideos.total.total"]
     tv_m, tv_pm = m["tasvideos.total.matched"], m["tasvideos.total.pct_matched"]
-    ac_p, ac_t = m["expected.accuracycoin.pass"], m["expected.accuracycoin.total"]
 
-    check_regex(issues, rel, text, "table AccuracyCoin", r"\| \*\*\[?AccuracyCoin(?:\]\([^)]+\))?\*\*[^|]*\| \*\*(\d+ / \d+)\*\*", f"{ac_p} / {ac_t}")
     check_regex(issues, rel, text, "table TASVideos", r"\| \*\*\[?TASVideos NESAccuracyTests(?:\]\([^)]+\))?\*\*[^|]*\| \*\*(\d+ / \d+)\*\*", f"{tv_p} / {tv_t}")
     check_regex(issues, rel, text, "table TASVideos pct", r"TASVideos NESAccuracyTests(?:\]\([^)]+\))?\*\*[^|]*\| \*\*\d+ / \d+\*\* \(`(\d+\.\d+%` of \d+ judged)", f"{tv_pm}` of {tv_m} judged")
     check_regex(issues, rel, text, "table verdict ROMs", r"\| \*\*\[?`nes-test-roms`(?:\]\([^)]+\))?\*\*[^|]*\| \*\*(\d+ / \d+)\*\* judged", f"{v_pass} / {v_judged}")

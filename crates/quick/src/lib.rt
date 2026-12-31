@@ -29,6 +29,7 @@ pub mod tiles5;
 
 use apu::Apu;
 use apu::held::{self, Held};
+use cart::Board;
 use cpu::block;
 use nes::{Input, Nes, Output, Wires};
 
@@ -257,6 +258,10 @@ fn go_on(nes: &mut Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: 
     }
     let turn = rises::last_line(nes, quick.owed, clocks::follows(&nes.cart));
     if turn.cycles == 0 || turn.cycles >= quick.owed {
+        if quick.left != 0 {
+            return;
+        }
+        catch_picture(nes, quick, input, ext_irq, ppu_id, out);
         return;
     }
     lag::picture(nes, turn.cycles, out);
@@ -265,15 +270,33 @@ fn go_on(nes: &mut Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: 
     look_from(nes, quick, input, ext_irq, ppu_id);
 }
 
+/// Catches the picture chip up completely when no line boundary fell inside `owed` and nothing is left.
+fn catch_picture(nes: &mut Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: u8, out: &mut Output)
+    requires ahead { specs.AheadIrq ext_irq ppu_id quick.old nes.old input }
+    requires owed { 0 < quick.old.owed }
+    ensures ahead { specs.AheadIrq ext_irq ppu_id quick.new nes.new input }
+    ensures stands { specs.real quick.new nes.new out.new ≡ specs.real quick.old nes.old out.old }
+    ensures count { nes.new.counters.vblanks ≡ nes.old.counters.vblanks }
+    ensures closer { specs.to_go quick.new nes.new input ≤ specs.to_go quick.old nes.old input }
+{
+    lag::picture(nes, quick.owed, out);
+    quick.owed = 0;
+    look_from(nes, quick, input, ext_irq, ppu_id);
+}
+
 /// Whether a longer block can start at a line's start because a board that counts in the lines doesn't limit
 /// it any more: it has asked for its interrupt meanwhile, or the program has switched that off.
 /// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
 fn reopened(nes: &Nes, quick: &Quick) -> bool {
-    if !clocks::follows(&nes.cart) && !reads::follows(&nes.cart) {
+    let counts = match &nes.cart.board {
+        Board::Mmc3(_) | Board::Txsrom(_) | Board::Mmc3x(_) | Board::Mmc5(_) | Board::Paged(_) => true,
+        _ => false,
+    };
+    if !counts {
         return false;
     }
     quiet::board_cycles(&nes.cart).saturating_sub(quick.owed) > 2 * block::LONGEST
-        && apu::many::quiet(&nes.apu).saturating_sub(quick.behind) >= block::LONGEST
+        && apu::many::quiet(&nes.apu).saturating_sub(quick.behind) >= 2
 }
 
 /// A sprite DMA in one piece when no external IRQ is pulled.
@@ -317,6 +340,10 @@ fn step_wired(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wiring, o
         return;
     }
     if apart::alone_wired(nes, quick, input, wiring, out.want_audio) {
+        return;
+    }
+    if apart::fetching(nes, quick, input, wiring, out.want_audio) {
+        look_from(nes, quick, input, wiring.lines.irq, wiring.lines.ppu);
         return;
     }
     settle(nes, quick, out);
@@ -428,7 +455,10 @@ fn look_from(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: 
     ensures ahead { specs.AheadIrq ext_irq ppu_id quick.new nes.now input }
 {
     quick.left = 0;
-    if ext_irq || input.reset || nes.reset_held || !nes.cpu.sync() {
+    if ext_irq || input.reset || nes.reset_held {
+        return;
+    }
+    if !nes.cpu.sync() && !nes::apart::waits(&nes.cart, nes.cpu.pins()) {
         return;
     }
     if !quiet::dma_idle(&nes.dma) || !pages::covers(&nes.cart) {
@@ -440,7 +470,7 @@ fn look_from(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: 
     let picture = if beam < board { beam } else { board };
     let shown = picture.saturating_sub(quick.owed);
     let left = if sound < shown { sound } else { shown };
-    if left < block::LONGEST {
+    if left == 0 {
         return;
     }
     quick.map = pages::find(&nes.cart, nes.apu.irq() || nes.cart.irq());
@@ -506,7 +536,7 @@ fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input, out: &mut Output) -
     ensures out_kept { result ≡ false → out.new ≡ out.old }
     ensures some { result ≡ true → specs.Blocked nes.old quick.old out.old input nes.new quick.new out.new }
 {
-    if quick.left < block::LONGEST {
+    if quick.left < 2 {
         return false;
     }
     let nmi = nes.ppu.nmi();
