@@ -1533,6 +1533,100 @@ def build_latch_m96_rom():
     return ines2(bytes(prg), b"", mapper=96, flags6=1, prg_ram_shift=7, chr_ram_shift=9)
 
 
+def build_mmc5_rom():
+    """Synthetic MMC5 (mapper 5) ROM: $6000-$7FFF PRG RAM writes/reads (with locks $5102/$5103
+    and bank switching $5113), $8000-$FFF9 page-crossing ROM reads, $FFFA NMI vector boundary,
+    $5204 scanline IRQ mid-picture, $5205/$5206 multiplier, nametable/fill-mode/CHR switching,
+    and MMC5 expansion pulse 1 & 2 audio ($5000-$5015) compared."""
+    a = Asm(origin=0xE000)
+    # Configure MMC5 before PPU init: PRG mode 3 (8K), CHR mode 3 (1K), unlock PRG RAM, vertical NT
+    a.emit(0xA9, 0x03, 0x8D, 0x00, 0x51, 0x8D, 0x01, 0x51)  # $5100=3, $5101=3
+    a.emit(0xA9, 0x02, 0x8D, 0x02, 0x51, 0xA9, 0x01, 0x8D, 0x03, 0x51)  # PRG RAM unlock
+    a.emit(0xA9, 0x02, 0x8D, 0x04, 0x51)  # ExRAM mode 2 (ordinary RAM)
+    a.emit(0xA9, 0x44, 0x8D, 0x05, 0x51)  # vertical mirroring
+    a.emit(0xA9, 0x00, 0x8D, 0x13, 0x51)  # $6000 = PRG RAM bank 0
+    a.emit(0xA9, 0x80, 0x8D, 0x14, 0x51)  # $8000 = ROM bank 0
+    a.emit(0xA9, 0x81, 0x8D, 0x15, 0x51)  # $A000 = ROM bank 1
+    a.emit(0xA9, 0x82, 0x8D, 0x16, 0x51)  # $C000 = ROM bank 2
+    for i in range(8):
+        a.emit(0xA9, i, 0x8D, 0x20 + i, 0x51)
+    for i in range(4):
+        a.emit(0xA9, i, 0x8D, 0x28 + i, 0x51)
+    a.emit(0xA9, 0x00, 0x8D, 0x00, 0x52, 0x8D, 0x04, 0x52, 0x8D, 0x10, 0x50)  # split off, IRQ off, PCM off
+    # Start MMC5 pulse 1 & 2 audio
+    a.emit(0xA9, 0x03, 0x8D, 0x15, 0x50)
+    a.emit(0xA9, 0xBF, 0x8D, 0x00, 0x50, 0xA9, 0x90, 0x8D, 0x02, 0x50, 0xA9, 0x08, 0x8D, 0x03, 0x50)
+    a.emit(0xA9, 0x7F, 0x8D, 0x04, 0x50, 0xA9, 0xC0, 0x8D, 0x06, 0x50, 0xA9, 0x08, 0x8D, 0x07, 0x50)
+
+    emit_ppu_init(a, ctrl=0x88)
+
+    a.label("frame")
+    emit_wait_frame(a, "m5")
+
+    # Arm MMC5 scanline IRQ at scanline 48 (fires mid-picture during apart reads/writes!)
+    a.emit(0xAD, 0x04, 0x52)  # clear any pending flag first
+    a.emit(0xA9, 48, 0x8D, 0x03, 0x52)
+    a.emit(0xA9, 0x80, 0x8D, 0x04, 0x52)
+
+    # Page-crossing ROM reads ($80F0/$A0F0, apart) + PRG RAM writes/reads ($60F0, apart + keeps_pages)
+    emit_page_cross_accesses(a, write_ram=True)
+
+    # Switch PRG ROM bank ($5114) and PRG RAM chip ($5113 bit 2 -> 0 or 4 in 16 KiB PRG RAM)
+    a.emit(0xA5, 0x00, 0x29, 0x07, 0x09, 0x80, 0x8D, 0x14, 0x51)
+    a.emit(0xA5, 0x00, 0x29, 0x01, 0x0A, 0x0A, 0x8D, 0x13, 0x51)
+
+    # Loop 24 page-crossing ROM reads + PRG RAM writes right across scanline 48 IRQ
+    a.emit(0xA2, 0x18)
+    a.label("m5_loop")
+    a.emit(0xBD, 0xF0, 0x80)  # LDA $80F0,X (apart ROM read)
+    a.emit(0x9D, 0xF0, 0x60)  # STA $60F0,X (apart + keeps_pages RAM write)
+    a.emit(0xBD, 0xF0, 0x60)  # LDA $60F0,X (apart RAM read)
+    emit_mix_a(a)
+    a.emit(0xCA)
+    a.branch(0xD0, "m5_loop")
+
+    # Exercise PRG RAM write-protect lock + apart write while locked, then re-unlock
+    a.emit(0xA9, 0x00, 0x8D, 0x02, 0x51)
+    a.emit(0xA2, 0x15, 0xA9, 0xAA, 0x9D, 0xF0, 0x60)  # locked RAM write (still apart!)
+    a.emit(0xA9, 0x02, 0x8D, 0x02, 0x51)
+
+    # Exercise hardware multiplier ($5205/$5206, below $6000 -> syncs) & MMC5 pulse pitch ($5002)
+    a.emit(0xA5, 0x10, 0x8D, 0x05, 0x52, 0xA5, 0x00, 0x09, 0x13, 0x8D, 0x06, 0x52)
+    a.emit(0xAD, 0x05, 0x52)
+    emit_mix_a(a)
+    a.emit(0xAD, 0x06, 0x52)
+    emit_mix_a(a)
+    a.emit(0xA5, 0x10, 0x09, 0x40, 0x8D, 0x02, 0x50)
+
+    # Vary CHR bank 0 ($5120) and nametable mapping ($5105: vertical $44 vs horizontal $50)
+    a.emit(0xA5, 0x00, 0x29, 0x0F, 0x8D, 0x20, 0x51)
+    a.emit(0xA5, 0x00, 0x29, 0x01)
+    a.branch(0xF0, "m5_nt_v")
+    a.emit(0xA9, 0x50, 0x8D, 0x05, 0x51)
+    a.jmp("m5_nt_done")
+    a.label("m5_nt_v")
+    a.emit(0xA9, 0x44, 0x8D, 0x05, 0x51)
+    a.label("m5_nt_done")
+    a.jmp("frame")
+
+    a.label("nmi")
+    a.emit(0xE6, 0x00, 0x40)
+
+    a.label("irq")
+    a.emit(0x48)
+    a.emit(0xAD, 0x04, 0x52)  # read $5204 to acknowledge scanline IRQ
+    a.emit(0xA9, 0x00, 0x8D, 0x04, 0x52)  # disable scanline IRQ until next frame
+    a.emit(0xA5, 0x00, 0x18, 0x69, 0x05, 0x29, 0x7F, 0x8D, 0x20, 0x51)  # mid-frame CHR split
+    a.emit(0xE6, 0x02)
+    a.emit(0x68, 0x40)
+
+    last_bank = a.build(size=8192, nmi_label="nmi", irq_label="irq")
+    rng = random.Random(5001)
+    prg = bytearray(rng.getrandbits(8 * 128 * 1024).to_bytes(128 * 1024, "little"))
+    prg[-8192:] = last_bank
+    return ines2(bytes(prg), distinct_chr(128 * 1024, seed=5002), mapper=5, flags6=1, prg_ram_shift=8)
+
+
 def parse_coverage(path):
     cov = {}
     with open(path, "r", encoding="utf-8") as f:
@@ -1681,6 +1775,12 @@ class ApartMoreTest(unittest.TestCase):
                 cov = self.check_both(rom, tag, frames=frames)
                 self.assertGreater(cov.get("opcode.BD", 0), 100, f"expected page-crossing reads in {tag}")
                 self.assertGreater(cov.get("opcode.9D", 0), 10, f"expected page-crossing writes in {tag}")
+
+    def test_mmc5_apart(self):
+        cov = self.check_both(build_mmc5_rom(), "mmc5", frames=16)
+        self.assertGreater(cov.get("int.irq", 0), 8)
+        self.assertGreater(cov.get("opcode.BD", 0), 100)
+        self.assertGreater(cov.get("opcode.9D", 0), 10)
 
 
 if __name__ == "__main__":
