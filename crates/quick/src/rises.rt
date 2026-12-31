@@ -3,13 +3,16 @@
 //! The board counts how often address line 12 of the picture chip goes up after it was low for three of the
 //! processor's cycles. In a line of the picture with rendering on it is low for so long only while the
 //! patterns of the tiles or those of the sprites are fetched, if they come from the lower half and the
-//! others from the upper one. So where all sprites of a line have their patterns in the same half, the board
-//! counts once in it at most, and not before dot 257. `crates/ppu/specs/Rises.antt` proves that.
+//! others from the upper one. `specs/QuietMmc3.antt` proves sharp bounds from dot 0 or 1 (same half: 0
+//! clocks/line to line 240; tiles high / sprites low: dot 325; 8x8 opposite or 8x16 all-even: 1 clock/line,
+//! dot 261; 8x16 mixed: <= 4 clocks/line, dot 261; all mirroring including four-screen) and from the middle
+//! of any visible or pre-render line (`1..=256`, `257..=320`, `321..=339`).
 //! https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
 //!
-//! After the picture the chip fetches nothing, so the address line stays as it is and nothing counts, however
-//! few clocks the counter still needs (`counter_blank`).
+//! While rendering is off for good (`specs/QuietOff.antt`), or after the picture (`counter_blank`), the chip
+//! fetches nothing, so the address line stays as it is and nothing counts.
 //! https://www.nesdev.org/wiki/PPU_rendering#Vertical_blanking_lines_(241-260)
+//! https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
 //!
 //! The MMC5 finds the lines by itself: one begins with the read after three in a row from one nametable
 //! address. In a line of the picture that can't be more than three times, whatever the program scrolls.
@@ -23,15 +26,15 @@
 #![dialect(Rust)]
 
 use cart::board::mmc3::Mmc3;
-use cart::board::mmc5::{vram_flag, Mmc5, VRAM_IRQ_PENDING};
+use cart::board::mmc5::{vram_flag, Mmc5, VRAM_IN_FRAME, VRAM_IRQ_PENDING, VRAM_RENDERING};
 use cart::board::paged::{Paged, PagedKind};
 use cart::{Board, Cart};
 use nes::clock;
 use nes::Nes;
-use ppu::many::{blank_room, settled};
+use ppu::many::{blank_room, bus_settled, settled};
 use ppu::timing::region_timing;
 use ppu::Ppu;
-use crate::{line, look, reads};
+use crate::{clocks, line, reads};
 
 /// More dots than there are after the picture.
 const BLANK: u32 = 100_000;
@@ -47,6 +50,24 @@ pub fn cycles(nes: &Nes) -> u32
         Board::Paged(b) => falls_cycles(nes, b),
         _ => counter_cycles(nes),
     }
+}
+
+/// Whether rendering is off for good and nothing is on its way to the PPU's bus.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+/// https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+fn dark(p: &Ppu) -> bool
+    ensures sem { result ≡ true → specs.Off p.now }
+{
+    !p.rendering_active && p.mask_delay == 0 && bus_settled(p)
+}
+
+/// Whether the current scanline skips dot 339 (odd NTSC frame on the pre-render line).
+/// https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+fn skips_dot(p: &Ppu) -> bool
+    ensures sem { result ≡ specs.skips_last p.now }
+{
+    let t = region_timing(p.region);
+    t.odd_frame_skip && p.odd_frame && p.scanline == t.pre_render_line && p.skips_dot
 }
 
 /// Whether the board is an MMC3, or a board hosting one.
@@ -73,10 +94,53 @@ fn counter_cycles(nes: &Nes) -> u32
     if wait == 0 || wait > clock::timing(nes.region).cpu_div {
         return 0;
     }
+    counter_fitted(nes)
+}
+
+/// Those of an MMC3 or a board hosting one, once the clock wait is checked.
+fn counter_fitted(nes: &Nes) -> u32
+    requires fits { specs.FitsMmc3 nes.now }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    if dark(&nes.ppu) {
+        return counter_off(nes);
+    }
     if nes.ppu.scanline >= 240 {
+        let t = region_timing(nes.ppu.region);
+        if nes.ppu.scanline == t.pre_render_line {
+            return counter_active(nes);
+        }
         return counter_blank(nes);
     }
-    mmc3_cycles(nes)
+    if clocks::is_mcacc(&nes.cart) {
+        return clocks::mcacc_cycles(nes);
+    }
+    counter_active(nes)
+}
+
+/// Active rendering line (visible or pre-render) for an MMC3 or a board hosting one.
+fn counter_active(nes: &Nes) -> u32
+    requires fits { specs.FitsMmc3 nes.now }
+    requires line { specs.Fetches nes.now.ppu }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    match &nes.cart.board {
+        Board::Mmc3(b) => return mmc3_active(nes, b),
+        Board::Txsrom(b) => return mmc3_active(nes, &b.mmc3),
+        Board::Mmc3x(b) => return mmc3_active(nes, &b.mmc3),
+        _ => {}
+    }
+    0
+}
+
+/// While rendering is off for good, the chip fetches nothing on any scanline.
+/// https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+fn counter_off(nes: &Nes) -> u32
+    requires fits { specs.FitsMmc3 nes.now }
+    requires off { specs.Off nes.now.ppu }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    over_before(nes, BLANK)
 }
 
 /// After the picture the chip reads nothing, so address line 12 doesn't move and nothing clocks the counter.
@@ -97,40 +161,385 @@ fn counter_blank(nes: &Nes) -> u32
     over_before(nes, blank_room(p, &t, BLANK))
 }
 
-/// The cycles in which the line certainly stays as it is: a line of the picture for each clock that the
-/// counter needs but the last, and what comes before dot 257 of the next one. 0 where the chip isn't at
-/// dot 1 of a line of the picture, or where nothing is known of it.
-fn mmc3_cycles(nes: &Nes) -> u32
+/// Active rendering line (visible or pre-render) for the hosted MMC3 `b`: from dot 0 or 1 across
+/// whole visible lines (`mmc3_from_start`), or from the middle of the line (`mmc3_mid_line`).
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mmc3_active(nes: &Nes, b: &Mmc3) -> u32
+    requires fits { specs.FitsMmc3 nes.now }
+    requires chip { specs.board_mmc3 nes.now.cart.board ≡ b.now }
+    requires line { specs.Fetches nes.now.ppu }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    if b.irq_pending || b.is_mcacc() {
+        return 0;
+    }
+    let p = &nes.ppu;
+    if line::starts(p) && !p.sprite_overflow_pending {
+        let n = mmc3_from_start(nes, b);
+        if n > 0 {
+            return n;
+        }
+    }
+    mmc3_mid_line(nes, b)
+}
+
+/// How many clocks the MMC3 counter needs before its next IRQ, regardless of A12's current state.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mmc3_raw_rises(b: &Mmc3) -> u32
+    requires active { (b.now.irq_pending ≡ false) × (specs.mmc3_is_mcacc b.now ≡ false) }
+    ensures pos { 0 < result }
+    ensures needs { specs.Mmc3Needs result b.now }
+{
+    if b.irq_counter == 0 || b.irq_reload { b.irq_latch as u32 + 1 } else { b.irq_counter as u32 }
+}
+
+/// Effective rises remaining after handling dot 0 or the first rise at dot 5 when tiles are in the upper half.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mmc3_start_rises(nes: &Nes, b: &Mmc3, raw: u32) -> u32
+    requires wait {
+        (0 < nes.now.clock.ppu_wait) × (nes.now.clock.ppu_wait ≤ (specs.timing_spec nes.now.region).cpu_div)
+    }
+    requires pos { 0 < raw }
+    ensures dot0 {
+        nes.now.ppu.dot ≡ 0 → 0 < result → specs.Dot0Entry (specs.tiles_high nes.now.ppu) raw result b.now
+    }
+    ensures dot1 {
+        nes.now.ppu.dot ≡ 1 → 0 < result →
+            specs.Dot1Entry nes.now.region nes.now.clock.ppu_wait (specs.tiles_high nes.now.ppu) raw result b.now
+    }
+{
+    let p = &nes.ppu;
+    if p.ctrl_out & 0x10 == 0 {
+        return raw;
+    }
+    if p.dot == 0 {
+        if b.a12_last || b.a12_low_cycles < 3 {
+            return raw;
+        }
+        return raw - 1;
+    }
+    if (b.a12_last && b.a12_low_cycles == 0) || b.a12_low_cycles as u32 + due_small(nes, 4) < 3 {
+        return raw;
+    }
+    raw - 1
+}
+
+/// Classifies how sprites on every visible line map to the two halves of the pattern tables:
+/// 0 = all lower, 1 = all upper, 2 = 8x16 all-even (monotone: low sprites then empty 0xFF upper),
+/// 3 = 8x16 mixed (at most 4 A12 clocks per line).
+/// https://www.nesdev.org/wiki/PPU_OAM#Byte_1
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn classify_sprites(p: &Ppu) -> u8
+    ensures low { result ≡ 0 → specs.Halved false p.now }
+    ensures high { result ≡ 1 → specs.Halved true p.now }
+    ensures mono { result ≡ 2 → specs.Monotone p.now }
+{
+    if p.ctrl_out & 0x20 == 0 {
+        if p.ctrl_out & 0x08 != 0 {
+            return 1;
+        }
+        return 0;
+    }
+    let mut seen_even = false;
+    let mut seen_odd = false;
+    let mut i: usize = 0;
+    while i < 64 {
+        if p.oam[4 * i] < 240 {
+            if p.oam[4 * i + 1] & 1 == 0 {
+                seen_even = true;
+            } else {
+                seen_odd = true;
+            }
+        }
+        i += 1;
+    }
+    if !seen_even {
+        return 1;
+    }
+    if !seen_odd {
+        return 2;
+    }
+    3
+}
+
+/// Line-start clock mode: 0 = same half (0/line, tail 340), 1 = tiles high / sprites low (1/line, tail 324),
+/// 2 = monotone (1/line, tail 260), 3 = mixed (4/line, tail 260).
+fn mmc3_start_mode(p: &Ppu) -> u32
+    ensures sem { specs.ModeHolds result p.now }
+    ensures bound { result ≤ 3 }
+{
+    let kind = classify_sprites(p);
+    let high = p.ctrl_out & 0x10 != 0;
+    if (kind == 0 && !high) || (kind == 1 && high) {
+        return 0;
+    }
+    if kind == 0 && high {
+        return 1;
+    }
+    if kind <= 2 {
+        return 2;
+    }
+    3
+}
+
+/// Cycles before the MMC3 can raise its interrupt from dot 0 or 1 of a visible scanline.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+fn mmc3_from_start(nes: &Nes, b: &Mmc3) -> u32
+    requires fits { specs.FitsMmc3 nes.now }
+    requires chip { specs.board_mmc3 nes.now.cart.board ≡ b.now }
+    requires active { (b.now.irq_pending ≡ false) × (specs.mmc3_is_mcacc b.now ≡ false) }
+    requires starts { specs.Starts nes.now.ppu }
+    requires no_ovf { nes.now.ppu.sprite_overflow_pending ≡ false }
     ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
 {
     let p = &nes.ppu;
-    if !line::starts(p) || p.dot == 0 || p.sprite_overflow_pending || !look::covers(&nes.cart) {
+    let raw = mmc3_raw_rises(b);
+    let rises = mmc3_start_rises(nes, b, raw);
+    if rises == 0 {
         return 0;
     }
-    let rises = needed(&nes.cart.board, p.ctrl_out & 0x10 != 0);
-    let timing = clock::timing(nes.region);
-    if rises == 0 || nes.clock.ppu_wait > timing.cpu_div || !one_half(p) {
-        return 0;
-    }
-    let lines = 239 - p.scanline as u32;
-    let whole = if rises - 1 < lines { rises - 1 } else { lines };
-    let dots = 341 * whole + 256;
-    ((nes.clock.ppu_wait + dots as u64 * timing.ppu_div - 1) / timing.cpu_div) as u32
+    let mode = mmc3_start_mode(p);
+    let rem = 239 - p.scanline as u32;
+    let whole = if mode == 0 {
+        rem
+    } else if mode < 3 {
+        if rises - 1 < rem { rises - 1 } else { rem }
+    } else {
+        let per = (rises - 1) / 4;
+        if per < rem { per } else { rem }
+    };
+    let tail: u32 = if mode == 0 { 340 } else if mode == 1 { 324 } else { 260 };
+    let dots = 341 * whole + tail + (1 - p.dot as u32);
+    over_before(nes, dots)
 }
 
-/// Those of an MMC5, while no interrupt waits: only a read from the board or a write to it ends that. With
-/// a split screen the picture isn't its map's alone, and nothing is known.
+/// Whether `b` can safely enter a periodic-high A12 segment starting at `dot` without raising IRQ.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn high_entry_ok(nes: &Nes, b: &Mmc3, dot: u32, raw: u32) -> bool
+    requires wait {
+        (0 < nes.now.clock.ppu_wait) × (nes.now.clock.ppu_wait ≤ (specs.timing_spec nes.now.region).cpu_div)
+    }
+    requires dot_pos { 1 ≤ dot }
+    ensures sem { result ≡ true → specs.HighEntry nes.now.region nes.now.clock.ppu_wait dot raw b.now }
+{
+    if raw >= 2 {
+        return true;
+    }
+    let step = (dot - 1) % 8;
+    if b.a12_last {
+        return b.a12_low_cycles == 0 || step >= 4;
+    }
+    let r = if step < 4 { 4 - step } else { 0 };
+    b.a12_low_cycles as u32 + due_small(nes, r) < 3
+}
+
+/// Whether the sprite fetch registers match dot `j` of sprite `i` (`dot = 8 * i + 257 + j`).
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn sprite_at(p: &Ppu, i: usize, j: u32) -> bool
+    requires range { (i < 8) × (j < 8) }
+    ensures sem { result ≡ true → specs.SpriteAt i j p.now }
+{
+    let expected = (4 * i as u32 + if j < 3 { j } else { 3 }) as u8;
+    if p.spr.eval_copy_step != 0 || p.spr.oam2_overflow || p.spr.oam2_addr != expected {
+        return false;
+    }
+    let base = 4 * i;
+    if j == 1 && p.spr.oam_read_latch != p.spr.secondary_oam[base] {
+        return false;
+    }
+    if j >= 2 {
+        let row = ((p.scanline & 0xFF) as u16).wrapping_sub(p.spr.secondary_oam[base] as u16);
+        if p.spr.fetch_row != row || p.spr.fetch_tile != p.spr.secondary_oam[base + 1] {
+            return false;
+        }
+    }
+    if j >= 3 && p.spr.fetch_attr != (p.spr.secondary_oam[base + 2] & 0xE3) {
+        return false;
+    }
+    true
+}
+
+/// Whether secondary-OAM sprite `k` fetches from the upper pattern table ($1000).
+/// https://www.nesdev.org/wiki/PPU_OAM#Byte_1
+fn sprite_is_high(p: &Ppu, k: usize) -> bool
+    requires range { k < 8 }
+    ensures sem { result ≡ specs.sprite_high p.now k }
+{
+    if p.ctrl_out & 0x20 != 0 {
+        p.spr.secondary_oam[4 * k + 1] & 1 != 0
+    } else {
+        p.ctrl_out & 0x08 != 0
+    }
+}
+
+/// First sprite slot in `from..8` whose pattern half differs from `want`, or 8 if all match.
+fn sprite_run_end(p: &Ppu, from: usize, want: bool) -> usize
+    requires range { from ≤ 8 }
+    ensures bounds { (from ≤ result) × (result ≤ 8) }
+    ensures same { (k : ℕ) → from ≤ k → k < result → specs.sprite_high p.now k ≡ want }
+    ensures stops { result < 8 → specs.sprite_high p.now result ≢ want }
+{
+    let mut k = from;
+    while k < 8 {
+        if sprite_is_high(p, k) != want {
+            return k;
+        }
+        k += 1;
+    }
+    8
+}
+
+/// Mid-line MMC3 bound for visible or pre-render scanlines (`1..=256`, `257..=320`, `321..=339`).
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+fn mmc3_mid_line(nes: &Nes, b: &Mmc3) -> u32
+    requires fits { specs.FitsMmc3 nes.now }
+    requires chip { specs.board_mmc3 nes.now.cart.board ≡ b.now }
+    requires line { specs.Fetches nes.now.ppu }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    let p = &nes.ppu;
+    if b.irq_pending || b.is_mcacc() || !settled(p) || !p.rendering_active {
+        return 0;
+    }
+    let dot = p.dot as u32;
+    if dot <= 256 {
+        return mmc3_mid_bg(nes, b);
+    }
+    if dot <= 320 {
+        return mmc3_mid_spr(nes, b);
+    }
+    if dot < 340 {
+        return mmc3_mid_end(nes, b);
+    }
+    0
+}
+
+/// Mid-line background fetches (`1..=256` on visible lines, `2..=256` on the pre-render line).
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn mmc3_mid_bg(nes: &Nes, b: &Mmc3) -> u32
+    requires fits { specs.FitsMmc3 nes.now }
+    requires chip { specs.board_mmc3 nes.now.cart.board ≡ b.now }
+    requires active { (b.now.irq_pending ≡ false) × (specs.mmc3_is_mcacc b.now ≡ false) }
+    requires ready { (specs.ppu_settled nes.now.ppu ≡ true) × (nes.now.ppu.rendering_active ≡ true) }
+    requires line { specs.Fetches nes.now.ppu }
+    requires dots { nes.now.ppu.dot ≤ 256 }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    let p = &nes.ppu;
+    let dot = p.dot as u32;
+    if dot == 0 {
+        return 0;
+    }
+    if dot == 1 && (p.scanline >= 240 || p.spr.counting_reset_pending) {
+        return 0;
+    }
+    let raw = mmc3_raw_rises(b);
+    if p.ctrl_out & 0x10 == 0 || high_entry_ok(nes, b, dot, raw) {
+        return over_before(nes, 257 - dot);
+    }
+    let step = (dot - 1) % 8;
+    if step < 4 {
+        return over_before(nes, 4 - step);
+    }
+    0
+}
+
+/// Mid-line sprite fetches (`257..=320`) continuing through `321..=340` when A12 stays quiet.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn mmc3_mid_spr(nes: &Nes, b: &Mmc3) -> u32
+    requires fits { specs.FitsMmc3 nes.now }
+    requires chip { specs.board_mmc3 nes.now.cart.board ≡ b.now }
+    requires active { (b.now.irq_pending ≡ false) × (specs.mmc3_is_mcacc b.now ≡ false) }
+    requires ready { (specs.ppu_settled nes.now.ppu ≡ true) × (nes.now.ppu.rendering_active ≡ true) }
+    requires line { specs.Fetches nes.now.ppu }
+    requires dots { (257 ≤ nes.now.ppu.dot) × (nes.now.ppu.dot ≤ 320) }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    let p = &nes.ppu;
+    let dot = p.dot as u32;
+    let i = ((dot - 257) / 8) as usize;
+    let j = (dot - 257) % 8;
+    if !sprite_at(p, i, j) {
+        return 0;
+    }
+    let raw = mmc3_raw_rises(b);
+    let tiles_high = p.ctrl_out & 0x10 != 0;
+    let line_end: u32 = if skips_dot(p) { 337 } else { 341 };
+    if sprite_is_high(p, i) && high_entry_ok(nes, b, dot, raw) {
+        let hi_end = sprite_run_end(p, i, true);
+        if hi_end == 8 {
+            return over_before(nes, line_end - dot);
+        }
+        let lo_end = sprite_run_end(p, hi_end, false);
+        let stop = if lo_end < 8 {
+            8 * lo_end as u32 + 261
+        } else if tiles_high {
+            325
+        } else {
+            line_end
+        };
+        return over_before(nes, stop - dot);
+    }
+    let lo_end = sprite_run_end(p, i, false);
+    let stop = if lo_end < 8 {
+        8 * lo_end as u32 + 261
+    } else if tiles_high {
+        325
+    } else {
+        line_end
+    };
+    if stop <= dot {
+        return 0;
+    }
+    over_before(nes, stop - dot)
+}
+
+/// Mid-line end-of-line fetches (`321..=339`).
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_321-336
+fn mmc3_mid_end(nes: &Nes, b: &Mmc3) -> u32
+    requires fits { specs.FitsMmc3 nes.now }
+    requires chip { specs.board_mmc3 nes.now.cart.board ≡ b.now }
+    requires active { (b.now.irq_pending ≡ false) × (specs.mmc3_is_mcacc b.now ≡ false) }
+    requires ready { (specs.ppu_settled nes.now.ppu ≡ true) × (nes.now.ppu.rendering_active ≡ true) }
+    requires line { specs.Fetches nes.now.ppu }
+    requires dots { (321 ≤ nes.now.ppu.dot) × (nes.now.ppu.dot < 340) }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    let p = &nes.ppu;
+    let dot = p.dot as u32;
+    let line_end: u32 = if skips_dot(p) { 337 } else { 341 };
+    if dot >= line_end {
+        return 0;
+    }
+    let raw = mmc3_raw_rises(b);
+    if p.ctrl_out & 0x10 == 0 || dot >= 337 || high_entry_ok(nes, b, dot, raw) {
+        return over_before(nes, line_end - dot);
+    }
+    let step = (dot - 1) % 8;
+    if step < 4 {
+        return over_before(nes, 4 - step);
+    }
+    0
+}
+
+/// Those of an MMC5: with a split screen the picture isn't its map's alone, and nothing is known.
+/// While rendering is off or in vertical blank, the line stays put whether or not an interrupt is pending
+/// (when pending, `nt_match_count < 3` guarantees CPU cycles cannot clear it).
 /// https://www.nesdev.org/wiki/MMC5#Scanline_IRQ_Status_.28.245204.2C_read.2Fwrite.29
 fn mmc5_cycles(nes: &Nes, b: &Mmc5) -> u32
     requires board { specs.Has5 b.now nes.now }
     ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
 {
     let wait = nes.clock.ppu_wait;
-    if b.split_mode & 0x80 != 0 || vram_flag(&nes.cart.vram, VRAM_IRQ_PENDING) {
+    if b.split_mode & 0x80 != 0 || wait == 0 || wait > clock::timing(nes.region).cpu_div {
         return 0;
     }
-    if wait == 0 || wait > clock::timing(nes.region).cpu_div {
-        return 0;
+    if vram_flag(&nes.cart.vram, VRAM_IRQ_PENDING) {
+        return mmc5_asked_cycles(nes, b);
+    }
+    if dark(&nes.ppu) {
+        return mmc5_off(nes, b);
     }
     if nes.ppu.scanline < 240 {
         return mmc5_picture(nes, b);
@@ -138,12 +547,191 @@ fn mmc5_cycles(nes: &Nes, b: &Mmc5) -> u32
     mmc5_blank(nes, b)
 }
 
-/// In a line of the picture, up to where [`mmc5_dots`] says.
+/// An MMC5 with no interrupt waiting while rendering is off for good.
+fn mmc5_off(nes: &Nes, b: &Mmc5) -> u32
+    requires fits { specs.Fits5 b.now nes.now }
+    requires off { specs.Off nes.now.ppu }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    over_before(nes, BLANK)
+}
+
+/// An MMC5 whose scanline interrupt is already pending (`VRAM_IRQ_PENDING == true`).
+/// While rendering is off, in vertical blank, or mid-line with `nt_match_count <= cap(dot)`, the pending
+/// flag cannot be cleared, so the IRQ line remains asserted.
+/// https://www.nesdev.org/wiki/MMC5#Scanline_IRQ_Status_.28.245204.2C_read.2Fwrite.29
+fn mmc5_asked_cycles(nes: &Nes, b: &Mmc5) -> u32
+    requires board { specs.Has5 b.now nes.now }
+    requires split { specs.two_sided nes.now.cart.board ≡ true }
+    requires pending { specs.mmc5_vram_flag nes.now.cart.vram 1024 ≡ true }
+    requires wait {
+        (0 < nes.now.clock.ppu_wait) × (nes.now.clock.ppu_wait ≤ (specs.timing_spec nes.now.region).cpu_div)
+    }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    if !b.irq_enabled || b.nt_match_count >= 3 {
+        return 0;
+    }
+    let p = &nes.ppu;
+    if dark(p) {
+        return over_before(nes, BLANK);
+    }
+    if p.scanline < 240 {
+        return mmc5_asked_picture(nes, b);
+    }
+    let t = region_timing(p.region);
+    if p.scanline >= t.pre_render_line || p.dot >= 341 {
+        return 0;
+    }
+    if !settled(p) || p.sprite_overflow_pending {
+        return 0;
+    }
+    over_before(nes, blank_room(p, &t, BLANK))
+}
+
+/// An MMC5 whose scanline interrupt is already pending, during a visible scanline.
+/// While `nt_match_count <= cap(dot)`, 0 MMC5 lines start across the rest of the segment, so the pending
+/// flag cannot be cleared.
+/// https://www.nesdev.org/wiki/MMC5#Scanline_IRQ_Status_.28.245204.2C_read.2Fwrite.29
+fn mmc5_asked_picture(nes: &Nes, b: &Mmc5) -> u32
+    requires board { specs.Has5 b.now nes.now }
+    requires split { specs.two_sided nes.now.cart.board ≡ true }
+    requires active { b.now.irq_enabled ≡ true }
+    requires pending { specs.mmc5_vram_flag nes.now.cart.vram 1024 ≡ true }
+    requires line { nes.now.ppu.scanline < 240 }
+    requires wait {
+        (0 < nes.now.clock.ppu_wait) × (nes.now.clock.ppu_wait ≤ (specs.timing_spec nes.now.region).cpu_div)
+    }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    if !mmc5_in_picture(b, &nes.cart.vram) {
+        return 0;
+    }
+    let dots = mmc5_mid_zero(&nes.ppu, b);
+    if dots == 0 {
+        return 0;
+    }
+    over_before(nes, dots)
+}
+
+/// Whether the MMC5 is in its frame with rendering on and `scanline_counter < 240`.
+/// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+fn mmc5_in_picture(b: &Mmc5, vram: &[u8]) -> bool
+    ensures rendered { result ≡ true → specs.Rendered vram.now }
+    ensures holding { result ≡ true → specs.Holding b.now vram.now }
+    ensures count { result ≡ true → b.now.scanline_counter < 240 }
+    ensures idle { result ≡ true → b.now.m2_idle ≤ 1 }
+{
+    let shown = vram_flag(vram, VRAM_RENDERING);
+    let begun = vram_flag(vram, VRAM_IN_FRAME);
+    if !shown || !begun || b.scanline_counter >= 240 {
+        return false;
+    }
+    b.m2_idle <= 1
+}
+
+/// Maximum `nt_match_count` before `dot` for a 0-line mid-line stretch.
+fn mmc5_cap(dot: u32) -> u8
+    requires pos { 1 ≤ dot }
+    ensures sem { result ≡ specs.cap dot }
+{
+    let s = (dot - 1) % 8;
+    if s < 2 { 0 } else if s < 4 { 1 } else { 2 }
+}
+
+/// Mid-line 0-line stretch across `1..=256`, `257..=320` (via `sprite_at`), and `321..=339`.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+fn mmc5_mid_zero(p: &Ppu, b: &Mmc5) -> u32
+    requires line { p.now.scanline < 240 }
+    ensures mid { 0 < result → specs.MidZero5 p.now result }
+    ensures small { 0 < result → b.now.nt_match_count ≤ specs.cap p.now.dot }
+{
+    let dot = p.dot as u32;
+    if dot == 0 || dot >= 340 || !p.rendering_active || !settled(p) {
+        return 0;
+    }
+    if b.nt_match_count > mmc5_cap(dot) {
+        return 0;
+    }
+    if dot <= 256 {
+        if dot == 1 && p.spr.counting_reset_pending {
+            return 0;
+        }
+        return 257 - dot;
+    }
+    if dot <= 320 {
+        let i = ((dot - 257) / 8) as usize;
+        let j = (dot - 257) % 8;
+        if !sprite_at(p, i, j) {
+            return 0;
+        }
+        return 341 - dot;
+    }
+    341 - dot
+}
+
+/// How many MMC5 scanlines remain before `$5203` or line 240, at 1 MMC5 line per scanline.
+/// https://www.nesdev.org/wiki/MMC5#IRQ_Scanline_Compare_Value_.28.245203.29
+fn mmc5_one_lines(b: &Mmc5, at: u32) -> u32
+    requires frame { b.now.scanline_counter < 240 }
+    requires line { at < 240 }
+    ensures free { specs.FreeOne5 result b.now }
+    ensures room { at + result ≤ 240 }
+{
+    let count = b.scanline_counter as u32;
+    let named = if b.irq_scanline < 240 { b.irq_scanline as u32 } else { 240 };
+    let end = if count < named { named } else { 240 };
+    let free = end - count - 1;
+    let left = 240 - at;
+    if free < left { free } else { left }
+}
+
+/// Sharp 1-line/scanline and 0-line mid-line bounds for MMC5 in the picture.
+/// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+fn mmc5_one_picture(nes: &Nes, b: &Mmc5) -> u32
+    requires fits { specs.Fits5 b.now nes.now }
+    requires line { nes.now.ppu.scanline < 240 }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    if !mmc5_in_picture(b, &nes.cart.vram) {
+        return 0;
+    }
+    let p = &nes.ppu;
+    if begins(p)
+        && b.nt_match_count <= 2
+        && p.v < 0x8000
+        && (p.v / 32) % 32 < 30
+        && (p.dot < 2 || p.addr_latch == (p.v & 0xFF) as u8)
+    {
+        let lines = mmc5_one_lines(b, p.scanline as u32);
+        if lines > 0 {
+            let extra: u32 = if p.scanline as u32 + lines < 240 { 4 } else { 0 };
+            return over_before(nes, 341 * lines + extra - p.dot as u32);
+        }
+        let mid = mmc5_mid_zero(p, b);
+        if mid > 0 {
+            return over_before(nes, mid);
+        }
+        return over_before(nes, 4 - p.dot as u32);
+    }
+    let dots = mmc5_mid_zero(p, b);
+    if dots > 0 {
+        return over_before(nes, dots);
+    }
+    0
+}
+
+/// In a line of the picture, using the sharp 1-line/scanline and 0-line mid-line bounds first,
+/// falling back to the 3-lines/scanline bound (`mmc5_dots`) when `coarse_y >= 30` or `nt_match_count == 3`.
 fn mmc5_picture(nes: &Nes, b: &Mmc5) -> u32
     requires fits { specs.Fits5 b.now nes.now }
     requires line { nes.now.ppu.scanline < 240 }
     ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
 {
+    let sharp = mmc5_one_picture(nes, b);
+    if sharp > 0 {
+        return sharp;
+    }
     if !reads::in_frame(b, &nes.cart.vram) {
         return 0;
     }
@@ -280,21 +868,19 @@ pub fn rests(b: &Paged) -> bool
 /// https://www.nesdev.org/wiki/MMC5#Scanline_IRQ_Status_.28.245204.2C_read.2Fwrite.29
 pub fn expects(cart: &Cart) -> bool {
     match &cart.board {
-        Board::Mmc3(b) => b.irq_enabled && !b.irq_pending && !b.is_mcacc(),
-        Board::Txsrom(b) => b.mmc3.irq_enabled && !b.mmc3.irq_pending && !b.mmc3.is_mcacc(),
-        Board::Mmc3x(b) => b.mmc3.irq_enabled && !b.mmc3.irq_pending && !b.mmc3.is_mcacc(),
-        Board::Mmc5(b) => {
-            b.irq_enabled && !vram_flag(&cart.vram, VRAM_IRQ_PENDING) && reads::in_frame(b, &cart.vram)
-        }
+        Board::Mmc3(b) => b.irq_enabled && !b.irq_pending,
+        Board::Txsrom(b) => b.mmc3.irq_enabled && !b.mmc3.irq_pending,
+        Board::Mmc3x(b) => b.mmc3.irq_enabled && !b.mmc3.irq_pending,
+        Board::Mmc5(b) => b.irq_enabled && b.split_mode & 0x80 == 0,
         Board::Paged(b) => !rests(b),
         _ => false,
     }
 }
 
-/// Its cycles from dot 0 of a line of the picture on, or after the picture. It asks for an interrupt at the
-/// fall after its counter is at 255. Lines that have sprites from both halves can have more falls than one,
-/// and there nothing is said. The first read of a line is a fall as well if the last one came from the other
-/// half, as when rendering was off.
+/// Its cycles from dot 0 of a line of the picture on, while rendering is off, or after the picture. It asks
+/// for an interrupt at the fall after its counter is at 255. Lines that have sprites from both halves can have
+/// more falls than one, and there nothing is said. The first read of a line is a fall as well if the last one
+/// came from the other half, as when rendering was off.
 /// https://www.nesdev.org/wiki/INES_Mapper_048
 /// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
 fn falls_cycles(nes: &Nes, b: &Paged) -> u32
@@ -308,10 +894,22 @@ fn falls_cycles(nes: &Nes, b: &Paged) -> u32
     if wait == 0 || wait > clock::timing(nes.region).cpu_div {
         return 0;
     }
+    if dark(&nes.ppu) {
+        return falls_off(nes, b);
+    }
     if nes.ppu.scanline < 240 {
         return falls_picture(nes, b);
     }
     falls_blank(nes, b)
+}
+
+/// A TC0690 while rendering is off for good.
+fn falls_off(nes: &Nes, b: &Paged) -> u32
+    requires fits { specs.Fits48 b.now nes.now }
+    requires off { specs.Off nes.now.ppu }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    over_before(nes, BLANK)
 }
 
 /// So many lines of the picture from dot 0 of one on as the counter needs falls until it is at 255, and what
@@ -372,30 +970,17 @@ fn over_before(nes: &Nes, dots: u32) -> u32
     ((nes.clock.ppu_wait + dots as u64 * timing.ppu_div - 1) / timing.cpu_div) as u32
 }
 
-/// How often the counter has to be clocked until it is at 0. 0 where that isn't known, and where the line
-/// is up already. If the tiles are in the upper half (`high`), address line 12 has to be high as well: it
-/// is when a line of the picture begins, but for one that comes after rendering was off.
-fn needed(board: &Board, high: bool) -> u32
-    ensures needs { 0 < result → specs.CountsOn result high board.now }
+/// Exact CPU cycles over before `dots <= 4` dots (small enough that casting to `u32` never truncates).
+fn due_small(nes: &Nes, dots: u32) -> u32
+    requires wait {
+        (0 < nes.now.clock.ppu_wait) × (nes.now.clock.ppu_wait ≤ (specs.timing_spec nes.now.region).cpu_div)
+    }
+    requires small { dots ≤ 4 }
+    ensures sem { result ≡ specs.due nes.now.region nes.now.clock.ppu_wait dots }
+    ensures bound { result ≤ 2 }
 {
-    match board {
-        Board::Mmc3(b) => clocks_to_go(b, high),
-        Board::Txsrom(b) => clocks_to_go(&b.mmc3, high),
-        Board::Mmc3x(b) => clocks_to_go(&b.mmc3, high),
-        _ => 0,
-    }
-}
-
-fn clocks_to_go(b: &Mmc3, high: bool) -> u32
-    ensures needs { 0 < result → specs.NeedsClocks result high b.now }
-{
-    if b.irq_pending || b.is_mcacc() {
-        return 0;
-    }
-    if high && (!b.a12_last || b.a12_low_cycles != 0) {
-        return 0;
-    }
-    if b.irq_counter == 0 || b.irq_reload { b.irq_latch as u32 + 1 } else { b.irq_counter as u32 }
+    let timing = clock::timing(nes.region);
+    ((nes.clock.ppu_wait + dots as u64 * timing.ppu_div - 1) / timing.cpu_div) as u32
 }
 
 /// Whether the sprites on each line of the picture have their patterns in the same half. With 8 rows

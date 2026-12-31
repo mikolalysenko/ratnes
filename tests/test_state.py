@@ -215,6 +215,8 @@ class StateTests(unittest.TestCase):
         cls.tmpdir.cleanup()
 
     def test_murmurhash3_vectors(self):
+        """That the hash is MurmurHash3 for every input is proved (crates/search). This runs the
+        compiled program."""
         proc = statecheck("hash")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("smhasher=6384ba69", proc.stdout)
