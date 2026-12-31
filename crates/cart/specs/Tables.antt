@@ -3,8 +3,8 @@
 -- On the boards of `tabled` a byte of the pattern tables is one of pattern memory, and its place goes by
 -- the address and the board's bank registers alone (`chr_place`, `pattern_read`). If pattern memory is
 -- made of whole pages of 1 KiB, a page of the pattern tables is a page of it (`chr_place_page`), so eight
--- places say it all. A nametable is a page of the console's own 2 KiB or of pattern memory
--- (`names_outside`, `names_read`, `names_page`), unless the board has a memory of its own for four of them.
+-- places say it all. A nametable is a page of the console's own 2 KiB, of the cartridge's own 4 KiB
+-- (`names_in_vram`), or of pattern memory (`names_outside`, `names_read`, `names_page`).
 --
 -- Sources:
 -- - https://www.nesdev.org/wiki/PPU_memory_map
@@ -170,6 +170,15 @@ tabled b = elim b [
 -- Whether the board has a memory of its own for the nametables.
 abbrev pub four_screens : Cart → Bool
 four_screens c = elim c.rom.header.mirroring [ Mirroring.FourScreen ↦ true | _ ↦ false ]
+
+-- Whether the board keeps the four nametables in the cartridge's own 4 KiB of nametable RAM.
+-- https://www.nesdev.org/wiki/Mirroring#4-Screen
+abbrev pub names_in_vram : Cart → Bool
+names_in_vram c =
+    elim c.board [
+        Board.Ntbank _ ↦ false
+        | _ ↦ four_screens c && leb 4096 (length c.vram)
+    ]
 
 -- Pattern memory is RAM on a board without pattern ROM.
 abbrev pub pattern_memory : Cart → List ℕ
@@ -858,7 +867,30 @@ board_name_place b len header way addr = elim b [
 
 abbrev pub cart_name_place : Cart → (addr : ℕ) → ℕ
 cart_name_place c addr =
-    board_name_place c.board (length (pattern_memory c)) c.rom.header.mirroring (cart_arrangement c) addr
+    cond (names_in_vram c)
+        (bit_and addr 4095)
+        (board_name_place c.board (length (pattern_memory c)) c.rom.header.mirroring (cart_arrangement c) addr)
+
+pub names_in_vram_len : (c : Cart) → names_in_vram c ≡ true → 4096 ≤ length c.vram
+names_in_vram_len c h =
+    elim c.board as (λ (k : Board). names_in_vram (record c { board = k }) ≡ true → 4096 ≤ length c.vram) [
+        Board.Ntbank _ ↦ λ bad. absurd (cc only (bad))
+        | _ ↦ λ ok.
+            let ge : leb 4096 (length c.vram) ≡ true =
+                both_second (four_screens c) (leb 4096 (length c.vram)) ok in
+            grind (ge)
+    ] h
+
+pub vram_names_page : (a : ℕ)
+    → bit_and a 4095 ≡ bit_and (8192 + a / 1024 % 8 * 1024) 4095 + a % 1024
+vram_names_page a =
+    let first : ℕ = 8192 + a / 1024 % 8 * 1024 in
+    omega (bit_and-two-pow-sub-one 12 a, bit_and-two-pow-sub-one 12 first)
+
+pub vram_names_inside : (n : ℕ) → bit_and (8192 + n * 1024) 4095 + 1023 < 4096
+vram_names_inside n =
+    let first : ℕ = 8192 + n * 1024 in
+    omega (bit_and-two-pow-sub-one 12 first)
 
 -- The nametables are the last four windows, and are there twice.
 high_window : (a : ℕ) → 8192 ≤ a → a < 16384 → ntbank_window a ≡ 8 + a / 1024 % 4
@@ -921,56 +953,65 @@ ntbank_names b chr ram ciram a h some =
     ∙ ap (λ (x : ℕ). cond t (get_or ciram own 0) x) (read-place chr ram 1024 (ntbank_page b s) a some)
     ∙ either_memory t ciram m own (bank_offset (length m) 1024 (ntbank_page b s) a)
 
+vram_or_ciram : (t : Bool) (vram ciram : List ℕ) (i j : ℕ)
+    → cond t (get_or vram i 0) (get_or ciram j 0)
+      ≡ get_or (cond t vram ciram) (cond t i j) 0
+vram_or_ciram true _ _ _ _ = refl
+vram_or_ciram false _ _ _ _ = refl
+
+plain_vram_read :
+    (m : Mirroring) (vram ciram : List ℕ) (a : ℕ) {j : ℕ}
+    → cond (elim m [ Mirroring.FourScreen ↦ leb 4096 (length vram) | _ ↦ false ])
+        (get_or vram (bit_and a 4095) 0) (get_or ciram j 0)
+      ≡ get_or (cond (elim m [ Mirroring.FourScreen ↦ true | _ ↦ false ] && leb 4096 (length vram)) vram ciram)
+          (cond (elim m [ Mirroring.FourScreen ↦ true | _ ↦ false ] && leb 4096 (length vram)) (bit_and a 4095) j) 0
+plain_vram_read Mirroring.Horizontal _ _ _ = refl
+plain_vram_read Mirroring.Vertical _ _ _ = refl
+plain_vram_read Mirroring.FourScreen vram ciram a {j} =
+    vram_or_ciram (leb 4096 (length vram)) vram ciram (bit_and a 4095) j
+
 pub names_read :
     (c : Cart) (a : ℕ) (ciram : List ℕ)
     → tabled c.board ≡ true
-    → four_screens c ≡ false
     → 0 < length (pattern_memory c)
     → 8192 ≤ a
     → a < 16384
     → cart_ppu_read_val c a ciram
-        ≡ get_or (cond (names_outside c.board a) (pattern_memory c) ciram) (cart_name_place c a) 0
-names_read c a ciram hb four some ha hl =
+        ≡ get_or (cond (names_in_vram c) c.vram (cond (names_outside c.board a) (pattern_memory c) ciram))
+            (cart_name_place c a) 0
+names_read c a ciram hb some ha hl =
     let here : bit_and a 16383 ≡ a = bit_and-two-pow-sub-one 14 a ∙ omega (hl) in
     let high : ltb a 8192 ≡ false = grind (ha) in
-    let own : (n : Bool) (m : Mirroring)
-        → elim m [ Mirroring.FourScreen ↦ true | _ ↦ false ] ≡ false
-        → elim m [ Mirroring.FourScreen ↦ n | _ ↦ false ] ≡ false = λ n m.
-        elim m as (λ m. elim m [ Mirroring.FourScreen ↦ true | _ ↦ false ] ≡ false
-            → elim m [ Mirroring.FourScreen ↦ n | _ ↦ false ] ≡ false) [
-            Mirroring.FourScreen ↦ λ bad. absurd (cc only (bad))
-            | _ ↦ λ _. refl
-        ] in
-    let none = own (leb 4096 (length c.vram)) c.rom.header.mirroring four in
     let P : Board → Type 0 = λ k.
         cart_ppu_read_val (record c { board = k }) a ciram
-            ≡ get_or (cond (names_outside k a) (pattern_memory c) ciram)
+            ≡ get_or (cond (names_in_vram (record c { board = k })) c.vram
+                (cond (names_outside k a) (pattern_memory c) ciram))
                 (cart_name_place (record c { board = k }) a) 0 in
     elim c.board as (λ k. tabled k ≡ true → P k) [
-        Board.Nrom ↦ λ _. rw (here, high, none) refl
-        | Board.Mmc1 _ ↦ λ _. rw (here, high, none) refl
-        | Board.Uxrom _ ↦ λ _. rw (here, high, none) refl
-        | Board.Cnrom _ ↦ λ _. rw (here, high, none) refl
-        | Board.Mmc3 _ ↦ λ _. rw (here, high, none) refl
-        | Board.Axrom _ ↦ λ _. rw (here, high, none) refl
-        | Board.Bnrom _ ↦ λ _. rw (here, high, none) refl
-        | Board.Nina001 _ ↦ λ _. rw (here, high, none) refl
-        | Board.Gxrom _ ↦ λ _. rw (here, high, none) refl
-        | Board.ColorDreams _ ↦ λ _. rw (here, high, none) refl
-        | Board.Cprom _ ↦ λ _. rw (here, high, none) refl
-        | Board.Camerica _ ↦ λ _. rw (here, high, none) refl
-        | Board.Irem78 _ ↦ λ _. rw (here, high, none) refl
-        | Board.Unrom180 _ ↦ λ _. rw (here, high, none) refl
-        | Board.Latch _ ↦ λ _. rw (here, high, none) refl
-        | Board.Multi _ ↦ λ _. rw (here, high, none) refl
-        | Board.Paged _ ↦ λ _. rw (here, high, none) refl
-        | Board.Vrc24 _ ↦ λ _. rw (here, high, none) refl
-        | Board.Fcg _ ↦ λ _. rw (here, high, none) refl
-        | Board.Fme7 _ ↦ λ _. rw (here, high, none) refl
+        Board.Nrom ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Mmc1 _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Uxrom _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Cnrom _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Mmc3 _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Axrom _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Bnrom _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Nina001 _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Gxrom _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.ColorDreams _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Cprom _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Camerica _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Irem78 _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Unrom180 _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Latch _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Multi _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Paged _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Vrc24 _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Fcg _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Fme7 _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
         | Board.Ntbank b ↦ λ h. rw (here, high) (ntbank_names b c.rom.chr c.chr_ram ciram a h some)
-        | Board.Mmc1Multi _ ↦ λ _. rw (here, high, none) refl
-        | Board.Txsrom _ ↦ λ _. rw (here, high, none) refl
-        | Board.Mmc3x _ ↦ λ _. rw (here, high, none) refl
+        | Board.Mmc1Multi _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Txsrom _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
+        | Board.Mmc3x _ ↦ λ _. rw (here, high) (plain_vram_read c.rom.header.mirroring c.vram ciram a)
         | _ ↦ λ bad. absurd (cc only (bad))
     ] hb
 

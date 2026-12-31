@@ -1,6 +1,6 @@
 # Super Mario Bros. 1-2: the first two sections underground
 
-Work in progress, 30 December 2026. This folder is about the lower bound for the part after
+Work in progress, 31 December 2026. This folder is about the lower bound for the part after
 [1-1](../smb-1-1/). Two sections are checked so far, for every size of Mario: small, big and with
 fire. Both are part of the [checked bound for the whole game](../../docs/optimality.md#the-2051-frame-check).
 They now count how far Mario himself is, and all of their 48 frames count there.
@@ -25,6 +25,30 @@ picture has moved 160 pixels by then and he can’t fall behind its left edge.
 At his highest speed, 2.5 pixels a frame, that takes 48 frames.
 An earlier form counted only how far the game has drawn the level, which goes on at up to 4 pixels a frame.
 It gave 32 frames.
+
+## How far the next sections are
+
+The sections behind column 32 aren't part of the bound for the whole game yet. State of 31 December
+2026, morning:
+
+| Section | From | To | Frames from control, at least | State |
+| --- | --- | --- | ---: | --- |
+| 3 | column 32 | column 34 | 60 | accepted on its own |
+| 4 | column 34 | column 36 | 73 | accepted on its own |
+| 5 | column 36 | column 38 | 86 | accepted on its own |
+| 6 | column 38 | column 42 | 111 | accepted on its own |
+| 7 | column 42 | column 46 | 137 | accepted on its own |
+| 8 | column 46 | column 50 | 161 | being written, starts from the real ends of section 7 |
+
+"Accepted on its own" means that the proved `liftcheck` has read the section and found nothing that leads
+out of it, whatever is pressed. Each of them starts from all the situations in which the section before it
+leaves Mario alive; a program of ours has compared them, and the checker does that again when the
+whole chain is put together. What is missing for the bound: every section also ends where Mario is dying,
+and a book has to follow him from there. Those for sections 1 to 6 are
+accepted and fit. They follow him until the game takes the life, and six shared books go on from there over
+the black screen to the new start. The way over the game-over screen still ends at the title; that limits
+the whole to about 2,115 frames, whatever the later sections are worth, until the title is linked to the
+books for the beginning of the game. The frames in the last line are calculated.
 
 **What a frame is here.** For each picture the game does its work once: it reads the controllers,
 moves everything and prepares the next picture, about 60 times a second. We count these rounds of
@@ -83,4 +107,4 @@ New in the second section are a brick with several coins, a third goomba, and th
 - What follows after a death, further than 117 frames. Both sections also end where Mario is dying.
   Two more books follow him from there for 117 frames, through most of the fall. That is enough for now:
   that way costs about 54 frames more than the one over the ground.
-- Anything after column 32.
+- Anything after column 32 for the whole game, and anything after column 46 at all.

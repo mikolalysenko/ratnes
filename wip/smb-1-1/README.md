@@ -3,7 +3,7 @@
 The question: how many frames after the first Start press does *Super Mario Bros.* (World, NTSC)
 need at least until it shows its ending, whatever both players press in every CPU cycle?
 
-State of 30 December 2026:
+State of 31 December 2026:
 
 - **Checked: at least 2,051 frames** ([what was checked](../../docs/optimality.md#the-2051-frame-check)).
   The proof follows everything the game can do from the first Start press through all of World 1-1
@@ -34,11 +34,20 @@ If you find a mistake, or want to take one of the open parts, please say so in
 | 4 | column 32 of 1-2 | the same, Mario’s position until column 66 of 1-1, and for most touches of the pole the flag on the castle | 1,965 | **accepted** |
 | 5 | column 32 of 1-2 | the same, with Mario’s position until column 76 of 1-1 | 2,020 | **accepted** |
 | 6 | column 32 of 1-2 | the same and Mario’s position in 1-2 | 2,051 | **accepted** |
-| 7 | column 32 of 1-2 | the same and Mario’s position in all of 1-1 | about 2,180 | calculated; the pieces behind column 76 are being written |
-| 8 | the middle of 1-2 | Mario’s position in the rest of 1-2 | up to about 330 more | calculated |
+| 7 | column 42 of 1-2 | the same, four sections further | 2,115 | calculated; every section and every book for a lost life in it is **accepted on its own**, the check of the whole is missing |
+| 8 | the middle of 1-2 | the same, further on | up to about 270 more | calculated; the section to column 46 is accepted on its own, the next one is being written |
+| 9 | the middle of 1-2 | the same, Mario’s position in the rest of 1-1, and the slide down the flagpole | about 180 more | calculated; see below |
 
 Only the first six numbers are proved. The others are calculated from the books that exist or are
-planned, and can still change.
+planned, and can still change. Both ways out of 1-1, over the ground and through the pipe, lead through 1-2,
+so every frame that is counted there counts for both. That’s why 1-2 comes first now.
+
+**Accepted on its own, but not counting yet: the slide down the flagpole.** It takes 48 frames at least,
+and the proved checker has accepted the book for it. But the books in front of it still allow a touch near
+the foot of the pole, and from there the way into the castle begins after 2 frames. To rule that out, the
+proof has to know where Mario is on the way to the pole. For the way through the pipe four of the five
+pieces for this are accepted. For the way over the ground they are missing: a block that he hits can make
+the picture jump ahead there, and the pieces that we tried became too large.
 
 ## How the proof is put together
 
@@ -143,8 +152,8 @@ can’t happen.
 
 1. **A price on Mario’s position behind column 76.** The drawing allows 4 pixels a frame, Mario runs
    2.5 at most. This is where most of the missing frames before the flagpole are.
-2. **World 1-2.** The first two sections are done for every size of Mario. Everything behind column
-   32 is open. The [page](../smb-1-2/) says what is known.
+2. **World 1-2.** Two sections are in the proof and five more are accepted on their own, for every size
+   of Mario. Everything behind column 46 is open. The [page](../smb-1-2/) says what is known.
 3. **A critical look at the [facts](facts/).** Statements are marked: *READ* (from the program), *RUN*
    (seen in play), *PLANTED* (tried from an altered state), *CALCULATED*, *ARGUED*, *CHECKER*
    (accepted by `liftcheck`).
