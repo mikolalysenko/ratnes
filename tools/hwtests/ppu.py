@@ -216,9 +216,13 @@ def read_expected(which):
 # delays, and so the flag is lost, as in place 1. AccuracyCoin's author found one position of the clocks in which that happens a
 # dot sooner than in the others, not two ("NMI Suppression": "With a single CPU/PPU clock alignment, this will be off by 1").
 # https://github.com/100thCoin/AccuracyCoin
+# In place 1 the flag goes, and with it the interrupt, in the master clock in which the CPU looks at the line. The simulated CPU sees it
+# gone. But /INT is only pulled down, and rises through a resistor. AccuracyCoin's "NMI at VBlank end" has the last enabling that still
+# gives an interrupt and the first that doesn't, and with the simulation's answer it fails in that place.
 CONSOLES = {key: {0: 3} for key in (
     "FLAGS/START OF BLANK -3", "BLANK INTERRUPT/LOOK AT THE START -3", "TWO WRITES/$2002 READ, START -3",
     "TWO WRITES/$2002 READ, START +0", "TWO WRITES/$2002, INTERRUPT -3", "TWO WRITES/$2002, INTERRUPT +0")}
+CONSOLES["BLANK INTERRUPT/ALLOWED AT THE END -4"] = {1: 0}
 
 
 def fill(which, folder, jobs, everything, groups):

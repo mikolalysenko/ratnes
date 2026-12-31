@@ -5,7 +5,8 @@
 -- suppression window, and only affects `w`, bits 7..5 of `io_latch`, and `latch_age[5..7]`.
 --
 -- Since an idle PPU dot ignores `w` and the latch (`StatusDot.dot_ignores_w_latch`) and decay on
--- bits 7..5 does not affect bits 4..0 (`fade_low_eq`), any prior `$2002` read leaves the console in
+-- bits 7..5 does not affect bits 4..0 (`fade_low_eq`), and since the one dot in which the latch still
+-- follows the sprites' flags comes before the cycle ends (`run-follows`), any prior `$2002` read leaves the console in
 -- `LowNesEq` with the untouched picture-only trajectory, and every subsequent `$2002` read collapses
 -- `LowNesEq` back to strict equality (`≡`) with `asked`. Therefore only the LAST `$2002` read in a
 -- block (`w.polled = suc p`) needs to be replayed by `asked` (`AfterPoll`).
@@ -43,7 +44,7 @@ from Rattle.nes.specs.Beam use Far, blank_in
 from Rattle.nes.specs.Blocks use
     Begins, Calm, Fits, Meets, Sizes, blocked, clock-aside, clock_of, fits-as, level_next,
     louder_more, louder_none, moved, pins_of, seen, stirs, work-is, worked-aside
-from Rattle.nes.specs.Clock use count_by, cpu_div, moment, ppu_div, timing_spec
+from Rattle.nes.specs.Clock use count_by, cpu_div, flags_follow, moment, ppu_div, timing_spec
 from Rattle.nes.specs.CpuView use access_at, is_data_read, is_ppu_status_read_for_spec, lines_moment
 from Rattle.nes.specs.Dma use dma_note_dmc_output_empty, dma_record_bus, dma_replaced, dma_reset, dma_step
 from Rattle.nes.specs.Dots use Counts, counted-twice, counted_on, one-counts
@@ -74,7 +75,7 @@ from Rattle.ppu.specs.Choice use
     ltb_yes
 from Rattle.ppu.specs.Commute use dot_keeps_idle, idle
 from Rattle.ppu.specs.Events use dots_to_event
-from Rattle.ppu.specs.Latch use reg_tick_decay
+from Rattle.ppu.specs.Latch use reg_follow, reg_refresh_latch, reg_tick_decay
 from Rattle.ppu.specs.Many use
     LatchState, decay_is_fade, fade, fade_bit, fade_steps, iter_tick_one, latch_of, ppu_dot,
     tick_is_dot, with_latch
@@ -85,7 +86,7 @@ from Rattle.ppu.specs.Timing use dots_to_vblank, lines_for, ppu_is_rendering, re
 from Rattle.ppu.specs.Woven use woven_tick
 from Rattle.ppu.types use Ppu, Video, registers-Moment as Moment
 from Rattle.quick.specs.Status use DotsSteady, SafeDot, dots_steady_same, status_byte
-from Rattle.quick.specs.StatusDot use WState, dot_ignores_w_latch, w_latch_of, with_w_latch
+from Rattle.quick.specs.StatusDot use WState, dot_follows, dot_ignores_w_latch, w_latch_of, with_w_latch
 from Rattle.quick.specs.StatusUnhit use SamePpu, between_beside, same_ppu_after, same_ppu_refl
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not,
@@ -106,13 +107,15 @@ from std.Path use ap, subst, sym, ◌∙◌
 -- Section 1: `asked` (the picture chip's part of a `$2002` read cycle)
 -- ============================================================================
 
--- Sprite 0 hit and sprite overflow bits refreshed into `io_latch` and `latch_age[5..=6]`.
-abbrev pub refresh_sprites_ppu : Ppu → Ppu
-refresh_sprites_ppu p =
+-- Sprite 0 hit and sprite overflow bits refreshed into `io_latch` and `latch_age[5..=6]`. In the next dot
+-- the latch follows what `follows` says (`flags_follow`).
+abbrev pub refresh_sprites_ppu : (follows : ℕ) → Ppu → Ppu
+refresh_sprites_ppu follows p =
   let spr = bit_or (cond {A = ℕ} p.sprite0_hit 64 0) (cond {A = ℕ} p.sprite_overflow 32 0) in
   record p {
     io_latch = bit_or (bit_and p.io_latch 159) spr;
     latch_age = set (set p.latch_age 5 0) 6 0;
+    latch_follows = follows;
   }
 
 -- Matches `lag::asked` in `crates/quick/src/lag.rt`.
@@ -124,7 +127,7 @@ asked nes out =
   let r2 = reg_read r1.0.ppu 2 (moment t r1.0.clock.ppu_wait) r1.0.cart in
   let n2 = record r1.0 { ppu = r2.0; cart = r2.1 } in
   let r3 = run_ppu_spec n2 t.lines_at r1.1 in
-  let n4 = record r3.0 { ppu = refresh_sprites_ppu r3.0.ppu } in
+  let n4 = record r3.0 { ppu = refresh_sprites_ppu (flags_follow t r3.0.clock.ppu_wait) r3.0.ppu } in
   let r5 = run_ppu_spec n4 t.cpu_div r3.1 in
   ( record r5.0 {
       clock = record r5.0.clock { ppu_wait = r5.0.clock.ppu_wait - t.cpu_div };
@@ -496,12 +499,16 @@ dots_low_latch (suc f) step until p q c vid w hp hi =
         ))
     (λ hw. rw hw (hp, refl, refl, refl, hi))
 
-pub run_ppu_low_latch :
-  (until : ℕ) (x y : Nes × Output) → LowNesEq x y → idle x.0.ppu ≡ true →
-  let rx = run_ppu_spec x.0 until x.1 in
-  let ry = run_ppu_spec y.0 until y.1 in
-  LowNesEq rx ry × (idle rx.0.ppu ≡ true)
-run_ppu_low_latch until x y (hn, ho, hp) hi =
+-- Two consoles that differ in the PPU alone, by what their dots come to.
+dots-to-nes :
+  (until : ℕ) (x y : Nes × Output) →
+  y.0 ≡ record x.0 { ppu = y.0.ppu } → y.1 ≡ x.1 →
+  y.0.ppu.frame ≡ x.0.ppu.frame → y.0.ppu.vblanks ≡ x.0.ppu.vblanks →
+  (let dp = dots (ppu_div x.0.region) until 5 (x.0.ppu, x.0.cart, x.1.video, x.0.clock.ppu_wait) in
+   let dq = dots (ppu_div x.0.region) until 5 (y.0.ppu, x.0.cart, x.1.video, x.0.clock.ppu_wait) in
+   LowPpuEq dp.0 dq.0 × (dq.1 ≡ dp.1) × (dq.2 ≡ dp.2) × (dq.3 ≡ dp.3)) →
+  LowNesEq (run_ppu_spec x.0 until x.1) (run_ppu_spec y.0 until y.1)
+dots-to-nes until x y hn ho hpf hpv dl =
   let step = ppu_div x.0.region in
   let hr : y.0.region ≡ x.0.region = ap (λ (n : Nes). n.region) hn in
   let hc : y.0.cart ≡ x.0.cart = ap (λ (n : Nes). n.cart) hn in
@@ -511,10 +518,7 @@ run_ppu_low_latch until x y (hn, ho, hp) hi =
   let dq0 = dots step until 5 (y.0.ppu, x.0.cart, x.1.video, x.0.clock.ppu_wait) in
   let dq = dots (ppu_div y.0.region) until 5 (y.0.ppu, y.0.cart, y.1.video, y.0.clock.ppu_wait) in
   let hdq : dq ≡ dq0 = λ i. dots (ppu_div (hr i)) until 5 (y.0.ppu, hc i, hv i, hw i) in
-  let dl = dots_low_latch 5 step until x.0.ppu y.0.ppu x.0.cart x.1.video x.0.clock.ppu_wait hp hi in
   let hlp : LowPpuEq dp.0 dq.0 = subst (λ (u : Ppu). LowPpuEq dp.0 u) (ap (λ (d : Dots). d.0) (sym hdq)) dl.0 in
-  let hpf : y.0.ppu.frame ≡ x.0.ppu.frame = ap (λ (u : Ppu). u.frame) hp.0 in
-  let hpv : y.0.ppu.vblanks ≡ x.0.ppu.vblanks = ap (λ (u : Ppu). u.vblanks) hp.0 in
   let hqf : dq.0.frame ≡ dp.0.frame = ap (λ (u : Ppu). u.frame) hlp.0 in
   let hqv : dq.0.vblanks ≡ dp.0.vblanks = ap (λ (u : Ppu). u.vblanks) hlp.0 in
   let M = 2 ^ 64 in
@@ -527,17 +531,27 @@ run_ppu_low_latch until x y (hn, ho, hp) hi =
   let hcart : dq.1 ≡ dp.1 = ap (λ (d : Dots). d.1) hdq ∙ dl.1 in
   let hvid : dq.2 ≡ dp.2 = ap (λ (d : Dots). d.2) hdq ∙ dl.2 in
   let hwait : dq.3 ≡ dp.3 = ap (λ (d : Dots). d.3) hdq ∙ dl.3 in
-  ( ( λ i. record (hn i) {
-        ppu = dq.0;
-        cart = hcart i;
-        clock = record (hn i).clock { ppu_wait = hwait i };
-        counters = record (hn i).counters { frames = hcf i; vblanks = hcv i };
-      }
-    , λ i. record (ho i) { video = hvid i }
-    , hlp
-    )
-  , dl.4
+  ( λ i. record (hn i) {
+      ppu = dq.0;
+      cart = hcart i;
+      clock = record (hn i).clock { ppu_wait = hwait i };
+      counters = record (hn i).counters { frames = hcf i; vblanks = hcv i };
+    }
+  , λ i. record (ho i) { video = hvid i }
+  , hlp
   )
+
+pub run_ppu_low_latch :
+  (until : ℕ) (x y : Nes × Output) → LowNesEq x y → idle x.0.ppu ≡ true →
+  let rx = run_ppu_spec x.0 until x.1 in
+  let ry = run_ppu_spec y.0 until y.1 in
+  LowNesEq rx ry × (idle rx.0.ppu ≡ true)
+run_ppu_low_latch until x y (hn, ho, hp) hi =
+  let step = ppu_div x.0.region in
+  let dl = dots_low_latch 5 step until x.0.ppu y.0.ppu x.0.cart x.1.video x.0.clock.ppu_wait hp hi in
+  let hpf : y.0.ppu.frame ≡ x.0.ppu.frame = ap (λ (u : Ppu). u.frame) hp.0 in
+  let hpv : y.0.ppu.vblanks ≡ x.0.ppu.vblanks = ap (λ (u : Ppu). u.vblanks) hp.0 in
+  (dots-to-nes until x y hn ho hpf hpv (dl.0, dl.1, dl.2, dl.3), dl.4)
 
 pub picture_cycle_low_latch :
   (x y : Nes × Output) → LowNesEq x y → idle x.0.ppu ≡ true →
@@ -775,6 +789,22 @@ spr-low-zero true false = refl
 spr-low-zero false true = refl
 spr-low-zero false false = refl
 
+-- The latch with a refresh of bits 5 and 6.
+refresh-low :
+  (io v : ℕ) (ages : List ℕ) → length ages ≡ 8 → bit_and v 31 ≡ 0 →
+  LowLatchEq (io, ages) (bit_or (bit_and io 159) v, set (set ages 5 0) 6 0)
+refresh-low io v ages hl hv =
+  let a5 = set ages 5 0 in
+  ( sym (bit_and-bit_or_distrib_right (bit_and io 159) v 31
+      ∙ (λ i. bit_or (bit_and_assoc io 159 31 i) (hv i))
+      ∙ bit_or-zero (bit_and io 31))
+  , hl
+  , length-set a5 6 0 ∙ length-set ages 5 0 ∙ hl
+  , λ j hj.
+      sym (get_or-set-ne a5 6 j 0 0 (λ e. omega (hj, e))
+        ∙ get_or-set-ne ages 5 j 0 0 (λ e. omega (hj, e)))
+  )
+
 refresh-low-eq :
   (p : Ppu) → length p.latch_age ≡ 8 →
   let spr = bit_or (cond {A = ℕ} p.sprite0_hit 64 0) (cond {A = ℕ} p.sprite_overflow 32 0) in
@@ -785,20 +815,129 @@ refresh-low-eq :
   LowPpuEq p q
 refresh-low-eq p hl =
   let spr = bit_or (cond {A = ℕ} p.sprite0_hit 64 0) (cond {A = ℕ} p.sprite_overflow 32 0) in
-  let io_eq : bit_and (bit_or (bit_and p.io_latch 159) spr) 31 ≡ bit_and p.io_latch 31 =
-    bit_and-bit_or_distrib_right (bit_and p.io_latch 159) spr 31
-    ∙ (λ i. bit_or (bit_and_assoc p.io_latch 159 31 i) (spr-low-zero p.sprite0_hit p.sprite_overflow i))
-    ∙ bit_or-zero (bit_and p.io_latch 31) in
-  let a5 = set p.latch_age 5 0 in
-  ( refl
-  , ( sym io_eq
-    , hl
-    , length-set a5 6 0 ∙ length-set p.latch_age 5 0 ∙ hl
-    , λ j hj.
-        sym (get_or-set-ne a5 6 j 0 0 (λ e. omega (hj, e))
-          ∙ get_or-set-ne p.latch_age 5 j 0 0 (λ e. omega (hj, e)))
-    )
+  (refl, refresh-low p.io_latch spr p.latch_age hl (spr-low-zero p.sprite0_hit p.sprite_overflow))
+
+-- What the latch follows after a read of `$2002` (`latch_follows` is 2 or 3 then) is in bits 5 and 6 too.
+follow-low :
+  (x : Ppu) → length x.latch_age ≡ 8 →
+  eqb x.latch_follows 1 ≡ false → eqb x.latch_follows 4 ≡ false →
+  LowLatchEq (latch_of x) (latch_of (reg_follow x))
+follow-low x hl h1 h4 =
+  let hit = cond {A = ℕ} x.sprite0_hit
+    (cond {A = ℕ} (eqb x.latch_follows 3) (bit_and x.io_latch 64) 64) 0 in
+  let flags = bit_or hit (cond {A = ℕ} x.sprite_overflow 32 0) in
+  let p1 : Ppu = record x { latch_follows = 0 } in
+  let is : reg_follow x ≡ reg_refresh_latch p1 flags 96 =
+    cond_off (eqb x.latch_follows 1) (reg_refresh_latch p1 x.spr.oam_read_latch 255) _ h1
+    ∙ cond_off (eqb x.latch_follows 4) (reg_refresh_latch p1 x.read_buffer 255) _ h4 in
+  let low : bit_and (bit_and flags 96) 31 ≡ 0 = bit_and_assoc flags 96 31 ∙ bit_and-zero flags in
+  subst (λ (q : Ppu). LowLatchEq (latch_of x) (latch_of q)) (sym is)
+    (refresh-low x.io_latch (bit_and flags 96) x.latch_age hl low)
+
+-- What `latch_follows` may be for the lemmas below.
+abbrev Flags : ℕ → Type 0
+Flags f = (ltb 0 f ≡ true) × (eqb f 1 ≡ false) × (eqb f 4 ≡ false)
+
+-- So the dot that begins while the latch follows the flags changes no more than a refresh does, and after it
+-- the chip is idle.
+tick-follows :
+  (p : Ppu) (f : ℕ) (c : Cart) (vid : Video) →
+  idle p ≡ true → length p.latch_age ≡ 8 → Flags f →
+  let tp = ppu_tick p c vid in
+  let tq = ppu_tick (record p { latch_follows = f }) c vid in
+  LowPpuEq tp.0 tq.0 × (tq.1 ≡ tp.1) × (tq.2 ≡ tp.2) × (idle tp.0 ≡ true)
+tick-follows p f c vid hi hl (hf, h1, h4) =
+  let sp = fade p.latch_decay_dots (latch_of p) in
+  let p1 : Ppu = with_latch p sp in
+  let q : Ppu = record p { latch_follows = f } in
+  let r = ppu_dot p c vid in
+  let r1 = ppu_dot p1 c vid in
+  let tp_eq : ppu_tick p c vid ≡ r1 =
+    tick_is_dot p c vid ∙ ap (λ (u : Ppu). ppu_dot u c vid) (decay_is_fade p) in
+  let own : r1 ≡ (with_w_latch r.0 (p.w, sp), r.1, r.2) = dot_ignores_w_latch p (p.w, sp) c vid hi in
+  let d = dot_follows p1 f c vid hi in
+  let x = d.0 in
+  let l = cond (ltb 0 f) (reg_follow x) x in
+  let tq_eq : ppu_tick q c vid ≡ (with_w_latch r1.0 (p.w, latch_of l), r1.1, r1.2) =
+    tick_is_dot q c vid
+    ∙ ap (λ (u : Ppu). ppu_dot u c vid) (decay_is_fade q)
+    ∙ d.1 in
+  let len : length sp.1 ≡ 8 = (fade_low_eq p.latch_decay_dots (latch_of p) (latch_of p) (low_latch_refl (latch_of p) hl)).1 in
+  let xs : latch_of x ≡ sp = λ i. (d.2 i, d.3 i) in
+  let follows : LowLatchEq (latch_of x) (latch_of l) =
+    subst (λ (u : Ppu). LowLatchEq (latch_of x) (latch_of u)) (sym (cond_on (ltb 0 f) (reg_follow x) x hf))
+      (follow-low x (ap (length {A = ℕ}) d.3 ∙ len) (ap (λ n. eqb n 1) d.4 ∙ h1) (ap (λ n. eqb n 4) d.4 ∙ h4)) in
+  let held : latch_of r1.0 ≡ sp = ap (λ (z : Ppu × Cart × Video). latch_of z.0) own in
+  let low : LowPpuEq r1.0 (with_w_latch r1.0 (p.w, latch_of l)) =
+    (refl, subst (λ (s : LatchState). LowLatchEq s (latch_of l)) (xs ∙ sym held) follows) in
+  ( subst (λ (z : Ppu × Ppu). LowPpuEq z.0 z.1) (λ i. ((sym tp_eq i).0, (sym tq_eq i).0)) low
+  , ap (λ (z : Ppu × Cart × Video). z.1) tq_eq ∙ sym (ap (λ (z : Ppu × Cart × Video). z.1) tp_eq)
+  , ap (λ (z : Ppu × Cart × Video). z.2) tq_eq ∙ sym (ap (λ (z : Ppu × Cart × Video). z.2) tp_eq)
+  , ap (λ (z : Ppu × Cart × Video). idle z.0) (tp_eq ∙ own) ∙ dot_keeps_idle p c vid hi
   )
+
+dots-follow :
+  (n step until : ℕ) (p : Ppu) (f : ℕ) (c : Cart) (vid : Video) (w : ℕ) →
+  idle p ≡ true → length p.latch_age ≡ 8 → Flags f → w ≤ until →
+  let dp = dots step until (suc n) (p, c, vid, w) in
+  let dq = dots step until (suc n) (record p { latch_follows = f }, c, vid, w) in
+  LowPpuEq dp.0 dq.0 × (dq.1 ≡ dp.1) × (dq.2 ≡ dp.2) × (dq.3 ≡ dp.3)
+dots-follow n step until p f c vid w hi hl hf hle =
+  let hw : leb w until ≡ true = leb_yes w until hle in
+  let q : Ppu = record p { latch_follows = f } in
+  let tp = ppu_tick p c vid in
+  let tq = ppu_tick q c vid in
+  let tk = tick-follows p f c vid hi hl hf in
+  let rest = dots_low_latch n step until tp.0 tq.0 tp.1 tp.2 (w + step) tk.0 tk.3 in
+  let move : dots step until n (tq.0, tq.1, tq.2, w + step)
+      ≡ dots step until n (tq.0, tp.1, tp.2, w + step) =
+    λ i. dots step until n (tq.0, tk.1 i, tk.2 i, w + step) in
+  let dp = dots step until n (tp.0, tp.1, tp.2, w + step) in
+  rw hw
+    ( subst (λ (u : Ppu). LowPpuEq dp.0 u) (ap (λ (d : Dots). d.0) (sym move)) rest.0
+    , ap (λ (d : Dots). d.1) move ∙ rest.1
+    , ap (λ (d : Dots). d.2) move ∙ rest.2
+    , ap (λ (d : Dots). d.3) move ∙ rest.3
+    )
+
+-- If the latch goes on to follow the flags after a read of `$2002`, the dot in which it does begins before
+-- the cycle ends. So the rest of the cycle comes to the same as if it followed nothing.
+run-follows :
+  (t : Timing) (x : Nes × Output) →
+  idle x.0.ppu ≡ true → length x.0.ppu.latch_age ≡ 8 →
+  let y : Nes = record x.0 { ppu = record x.0.ppu {
+      latch_follows = flags_follow t x.0.clock.ppu_wait;
+    } } in
+  LowNesEq (run_ppu_spec x.0 t.cpu_div x.1) (run_ppu_spec y t.cpu_div x.1)
+run-follows t x hi hl =
+  let wait = x.0.clock.ppu_wait in
+  let falls = t.cpu_div - 2 in
+  let f = flags_follow t wait in
+  let y : ℕ → Nes = λ g. record x.0 { ppu = record x.0.ppu { latch_follows = g } } in
+  let in-time : Flags f → wait ≤ t.cpu_div →
+      LowNesEq (run_ppu_spec x.0 t.cpu_div x.1) (run_ppu_spec (y f) t.cpu_div x.1) = λ hf hle.
+    dots-to-nes t.cpu_div x (y f, x.1) refl refl refl refl
+      (dots-follow 4 (ppu_div x.0.region) t.cpu_div x.0.ppu f x.0.cart x.1.video wait hi hl hf hle) in
+  elim_bool (leb wait (falls - t.ppu_div / 2))
+    (λ e.
+      let two : f ≡ 2 = cond_on (leb wait (falls - t.ppu_div / 2)) 2 (cond {A = ℕ} (leb wait falls) 3 0) e in
+      let le : wait ≤ falls - t.ppu_div / 2 = (leb-eq-true_iff wait (falls - t.ppu_div / 2)).0 e in
+      in-time (ap (ltb 0) two, ap (λ n. eqb n 1) two, ap (λ n. eqb n 4) two) (omega (le)))
+    (λ e. elim_bool (leb wait falls)
+      (λ e1.
+        let three : f ≡ 3 =
+          cond_off (leb wait (falls - t.ppu_div / 2)) 2 (cond {A = ℕ} (leb wait falls) 3 0) e
+          ∙ cond_on (leb wait falls) 3 0 e1 in
+        let le : wait ≤ falls = (leb-eq-true_iff wait falls).0 e1 in
+        in-time (ap (ltb 0) three, ap (λ n. eqb n 1) three, ap (λ n. eqb n 4) three) (omega (le)))
+      (λ e1.
+        let none : f ≡ 0 =
+          cond_off (leb wait (falls - t.ppu_div / 2)) 2 (cond {A = ℕ} (leb wait falls) 3 0) e
+          ∙ cond_off (leb wait falls) 3 0 e1 in
+        let own : x.0.ppu.latch_follows ≡ 0 = grind only (hi) in
+        let same : x.0 ≡ y f = λ i. y ((own ∙ sym none) i) in
+        subst (λ (n : Nes). LowNesEq (run_ppu_spec x.0 t.cpu_div x.1) (run_ppu_spec n t.cpu_div x.1)) same
+          (run_ppu_low_latch t.cpu_div x x (low_nes_refl x hl) hi).0))
 
 -- `dots` preserves `Counts`.
 dots-counts :
@@ -906,8 +1045,14 @@ asked_low_eq nes out hi hl hc hclean =
   let eq34 : LowNesEq r3 r4 = (refl, refl, refresh-low-eq r3.0.ppu hl3) in
   let eq_ref4 : LowNesEq r3_ref r4 = low_nes_trans r3_ref r3 r4 step3.0 eq34 in
   let r5_ref = run_ppu_spec r3_ref.0 t.cpu_div r3_ref.1 in
-  let r5 = run_ppu_spec r4.0 t.cpu_div r4.1 in
+  let r5_still = run_ppu_spec r4.0 t.cpu_div r4.1 in
   let step5 = run_ppu_low_latch t.cpu_div r3_ref r4 eq_ref4 step3.1 in
+  let hi4 : idle r4.0.ppu ≡ true = ap idle eq_ref4.2.0 ∙ step3.1 in
+  let r4_follows : Nes = record r3.0 {
+      ppu = refresh_sprites_ppu (flags_follow t r3.0.clock.ppu_wait) r3.0.ppu;
+    } in
+  let r5 = run_ppu_spec r4_follows t.cpu_div r4.1 in
+  let last : LowNesEq r5_still r5 = run-follows t r4 hi4 eq_ref4.2.1.2 in
   let comb3 : r3_ref ≡ run_ppu_spec nes t.lines_at out =
     run-ppu-on at t.lines_at nes out bounds.0 bounds.1 hc in
   let comb5 : r5_ref ≡ run_ppu_spec nes t.cpu_div out =
@@ -915,7 +1060,8 @@ asked_low_eq nes out hi hl hc hclean =
     ∙ run-ppu-on t.lines_at t.cpu_div nes out bounds.1 omega hc in
   let r5_eq : LowNesEq r5 (run_ppu_spec nes t.cpu_div out) =
     low_nes_sym (run_ppu_spec nes t.cpu_div out) r5
-      (subst (λ (z : Nes × Output). LowNesEq z r5) comb5 step5.0) in
+      (low_nes_trans (run_ppu_spec nes t.cpu_div out) r5_still r5
+        (subst (λ (z : Nes × Output). LowNesEq z r5_still) comb5 step5.0) last) in
   let h0 = r5_eq.0 in
   ( λ i. record (h0 i) {
       ppu = (picture_cycle nes out).0.ppu;
@@ -967,12 +1113,8 @@ asked_collapses x y h hi hclean =
   let finish : (n : Nes) (o : Output) (r : Region) → (Nes × Output) = λ n o reg.
     let tr = timing_spec reg in
     let r3 = run_ppu_spec n tr.lines_at o in
-    let spr = bit_or (cond {A = ℕ} r3.0.ppu.sprite0_hit 64 0) (cond {A = ℕ} r3.0.ppu.sprite_overflow 32 0) in
     let n4 = record r3.0 {
-        ppu = record r3.0.ppu {
-          io_latch = bit_or (bit_and r3.0.ppu.io_latch 159) spr;
-          latch_age = set (set r3.0.ppu.latch_age 5 0) 6 0;
-        };
+        ppu = refresh_sprites_ppu (flags_follow tr r3.0.clock.ppu_wait) r3.0.ppu;
       } in
     let r5 = run_ppu_spec n4 tr.cpu_div r3.1 in
     ( record r5.0 {
@@ -1331,11 +1473,7 @@ side_asked q q2 i nes out pins byte next input hq (hs, hruns, hq2, hclock) =
   let x2 : Dots = (p2, d1.1, d1.2, d1.3) in
   let d3 = dots step t.lines_at 5 x2 in
   let k3 = step-dots t.lines_at x2 k1.1 in
-  let spr = bit_or (cond {A = ℕ} d3.0.sprite0_hit 64 0) (cond {A = ℕ} d3.0.sprite_overflow 32 0) in
-  let p4 = record d3.0 {
-      io_latch = bit_or (bit_and d3.0.io_latch 159) spr;
-      latch_age = set (set d3.0.latch_age 5 0) 6 0;
-    } in
+  let p4 = refresh_sprites_ppu (flags_follow t d3.3) d3.0 in
   let x4 : Dots = (p4, d3.1, d3.2, d3.3) in
   let d5 = dots step t.cpu_div 5 x4 in
   let k5 = step-dots t.cpu_div x4 k3.1 in
@@ -1352,7 +1490,7 @@ side_asked q q2 i nes out pins byte next input hq (hs, hruns, hq2, hclock) =
   let e3 : dots step t.lines_at 5 (step2-on (dots step at 5 (with-cart g x0))) ≡ with-cart g d3 =
     ap (dots step t.lines_at 5) e2 ∙ k3.0 in
   let step4-on : Dots → Dots = λ d.
-    (refresh_sprites_ppu d.0, d.1, d.2, d.3) in
+    (refresh_sprites_ppu (flags_follow t d.3) d.0, d.1, d.2, d.3) in
   let e4 : step4-on (dots step t.lines_at 5 (step2-on (dots step at 5 (with-cart g x0)))) ≡ with-cart g x4 =
     ap step4-on e3 in
   let e5 : dots step t.cpu_div 5 (step4-on (dots step t.lines_at 5 (step2-on (dots step at 5 (with-cart g x0)))))
@@ -1455,10 +1593,11 @@ asked-own-clock nes y out hsides hr hp hw hfr hvb hc =
   let dy3 = dots stepy ty.lines_at 5 xy2 in
   let e3 : dy3 ≡ with-cart own_clock d3 =
     (λ i. dots (ppu_div (hr i)) (timing_spec (hr i)).lines_at 5 (e2 i)) ∙ k3.0 in
-  let step4 : Dots → Dots = λ d. (refresh_sprites_ppu d.0, d.1, d.2, d.3) in
-  let x4 = step4 d3 in
-  let xy4 = step4 dy3 in
-  let e4 : xy4 ≡ with-cart own_clock x4 = ap step4 e3 in
+  let step4 : Timing → Dots → Dots = λ tm d.
+    (refresh_sprites_ppu (flags_follow tm d.3) d.0, d.1, d.2, d.3) in
+  let x4 = step4 t d3 in
+  let xy4 = step4 ty dy3 in
+  let e4 : xy4 ≡ with-cart own_clock x4 = λ i. step4 (timing_spec (hr i)) (e3 i) in
   let d5 = dots step t.cpu_div 5 x4 in
   let k5 = dots-apart (Kept nes.cart) own_clock (ca.0 0) 5 step t.cpu_div x4 k3.1 in
   let dy5 = dots stepy ty.cpu_div 5 xy4 in
@@ -1898,20 +2037,24 @@ cycle_status_read nes0 y' y x input pins next nmi line value
     ∙ rspr.1 ∙ sym hval0 in
   let r4_spec = refresh_status_sprites_spec r3_x.0 BusOwner.Cpu value in
   let n4_x : Nes = record r3_x.0 {
-      ppu = record r3_x.0.ppu {
-        io_latch = bit_or (bit_and r3_x.0.ppu.io_latch 159)
-          (bit_or (cond {A = ℕ} r3_x.0.ppu.sprite0_hit 64 0) (cond {A = ℕ} r3_x.0.ppu.sprite_overflow 32 0));
-        latch_age = set (set r3_x.0.ppu.latch_age 5 0) 6 0;
-      };
+      ppu = refresh_sprites_ppu (flags_follow (timing_spec y'.0.region) r3_x.0.clock.ppu_wait) r3_x.0.ppu;
     } in
+  -- The console's latch takes a hit that came too late for the CPU as well; here there is none.
+  let io_val : bit_or (bit_or (bit_and r3_x.0.ppu.io_latch 159) (cond {A = ℕ} r3_x.0.ppu.sprite0_hit 64 0))
+        (cond {A = ℕ} r3_x.0.ppu.sprite_overflow 32 0)
+      ≡ bit_or (bit_and r3_x.0.ppu.io_latch 159)
+        (bit_or (cond {A = ℕ} r3_x.0.ppu.sprite0_hit 64 0) (cond {A = ℕ} r3_x.0.ppu.sprite_overflow 32 0)) =
+    bit_or_assoc (bit_and r3_x.0.ppu.io_latch 159) (cond {A = ℕ} r3_x.0.ppu.sprite0_hit 64 0)
+      (cond {A = ℕ} r3_x.0.ppu.sprite_overflow 32 0) in
   let hr4 : r4_spec ≡ (n4_x, value) =
     λ i.
       ( record r3_x.0 {
           bus = upd_val i;
           internal_bus = upd_val i;
           ppu = record r3_x.0.ppu {
-            io_latch = bit_or (bit_and r3_x.0.ppu.io_latch 159) (spr_val i);
+            io_latch = io_val i;
             latch_age = set (set r3_x.0.ppu.latch_age 5 0) 6 0;
+            latch_follows = flags_follow (timing_spec y'.0.region) r3_x.0.clock.ppu_wait;
           };
         }
       , upd_val i
@@ -1969,11 +2112,7 @@ cycle_status_read nes0 y' y x input pins next nmi line value
   let x2_y : Dots = (res_y.0, d1_y.1, d1_y.2, d1_y.3) in
   let d3_y = dots step t.lines_at 5 x2_y in
   let k3 = step_own t.lines_at x2_y k1.1 in
-  let p4_y = record d3_y.0 {
-      io_latch = bit_or (bit_and d3_y.0.io_latch 159)
-        (bit_or (cond {A = ℕ} d3_y.0.sprite0_hit 64 0) (cond {A = ℕ} d3_y.0.sprite_overflow 32 0));
-      latch_age = set (set d3_y.0.latch_age 5 0) 6 0;
-    } in
+  let p4_y = refresh_sprites_ppu (flags_follow t d3_y.3) d3_y.0 in
   let x4_y : Dots = (p4_y, d3_y.1, d3_y.2, d3_y.3) in
   let d5_y = dots step d 5 x4_y in
   let k5 = step_own d x4_y k3.1 in
@@ -2012,9 +2151,7 @@ cycle_status_read nes0 y' y x input pins next nmi line value
   -- Dots inside `u`
   let step2-on : Dots → Dots = λ dt. ((reg_read dt.0 2 (moment t dt.3) dt.1).0, dt.1, dt.2, dt.3) in
   let step4-on : Dots → Dots = λ dt.
-    let sp = bit_or (cond {A = ℕ} dt.0.sprite0_hit 64 0) (cond {A = ℕ} dt.0.sprite_overflow 32 0) in
-    (record dt.0 { io_latch = bit_or (bit_and dt.0.io_latch 159) sp; latch_age = set (set dt.0.latch_age 5 0) 6 0 },
-     dt.1, dt.2, dt.3) in
+    (refresh_sprites_ppu (flags_follow t dt.3) dt.0, dt.1, dt.2, dt.3) in
   let m1 = k1.0 in
   let m3 : dots step t.lines_at 5 (step2-on (dots step at 5 (with-cart own_clock (parts y.0 y.1))))
       ≡ with-cart own_clock d3_y =
@@ -2025,11 +2162,7 @@ cycle_status_read nes0 y' y x input pins next nmi line value
   -- Also d5_x (from r5_x) equals d5_y!
   let hd5_xy : dots (ppu_div n4_x.region) d 5 (parts n4_x r3_x.1) ≡ d5_y =
     λ i. dots (ppu_div (sym hr i)) d 5
-      ( record (r3_ppu_eq i) {
-          io_latch = bit_or (bit_and (r3_ppu_eq i).io_latch 159)
-            (bit_or (cond {A = ℕ} (r3_ppu_eq i).sprite0_hit 64 0) (cond {A = ℕ} (r3_ppu_eq i).sprite_overflow 32 0));
-          latch_age = set (set (r3_ppu_eq i).latch_age 5 0) 6 0;
-        }
+      ( refresh_sprites_ppu (flags_follow (timing_spec (sym hr i)) (r3_wait_eq i)) (r3_ppu_eq i)
       , r3_cart_eq i, r3_vid_eq i, r3_wait_eq i
       ) in
   let hcart_fin : cart_beside 1 (own_clock d5_y.1) ≡ cart_cpu_clock d5_y.1 =
