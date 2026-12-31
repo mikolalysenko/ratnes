@@ -20,6 +20,7 @@ use crate::board::camerica::Camerica;
 use crate::board::cnrom::Cnrom;
 use crate::board::colordreams::ColorDreams;
 use crate::board::cprom::Cprom;
+use crate::board::fcg::{Fcg, FcgKind};
 use crate::board::fme7::Fme7;
 use crate::board::gxrom::Gxrom;
 use crate::board::irem78::Irem78;
@@ -31,7 +32,7 @@ use crate::board::mmc5::vram_byte;
 use crate::board::nina001::Nina001;
 use crate::board::ntbank::{Ntbank, NtbankKind};
 use crate::board::vrc24::Vrc24;
-use crate::{Board, Cart};
+use crate::{Board, Cart, Mirroring};
 
 /// Whether the picture chip can't notice a write to the cartridge, now or later.
 pub fn write(cart: &Cart, addr: u16, data: u8) -> bool
@@ -57,6 +58,7 @@ pub fn write(cart: &Cart, addr: u16, data: u8) -> bool
         Board::Vrc24(b) => vrc24(b, addr, data),
         Board::Ntbank(b) => ntbank(b, addr, data),
         Board::Fme7(b) => fme7(b, addr, data),
+        Board::Fcg(b) => fcg(b, cart.rom.header.mirroring, addr, data),
         _ => false,
     }
 }
@@ -88,6 +90,7 @@ pub fn read(cart: &Cart, addr: u16) -> bool
         | Board::Fme7(_)
         | Board::Unrom180(_) => true,
         Board::Ntbank(b) => ntbank_read(b, addr),
+        Board::Fcg(b) => fcg_read(b, addr),
         _ => false,
     }
 }
@@ -116,6 +119,7 @@ pub fn keeps_pages(cart: &Cart, addr: u16, data: u8) -> bool
         | Board::Unrom180(_) => addr < 0x8000,
         Board::Ntbank(b) => ntbank_sided(b.kind) && addr < 0x8000,
         Board::Fme7(_) => addr < 0xA000 || addr >= 0xC000,
+        Board::Fcg(b) => fcg_keeps(b.kind, addr),
         _ => false,
     }
 }
@@ -501,5 +505,87 @@ fn fme7(b: &Fme7, addr: u16, data: u8) -> bool
         }
     } else {
         true
+    }
+}
+
+fn not_four_screen(m: Mirroring) -> bool
+    ensures sem { result ≡ specs.not_four_screen m }
+{
+    match m {
+        Mirroring::FourScreen => false,
+        _ => true,
+    }
+}
+
+fn fcg_has_eeprom(kind: FcgKind) -> bool
+    ensures sem { result ≡ specs.fcg_has_eeprom kind }
+{
+    match kind {
+        FcgKind::AnyFcg | FcgKind::Fcg12 | FcgKind::Lz | FcgKind::Jump2 => false,
+        _ => true,
+    }
+}
+
+/// Reads of PRG ROM ($8000-$FFFF) and non-EEPROM Bandai FCG boards never touch the EEPROM
+/// state in `Cart::vram`.
+/// - https://www.nesdev.org/wiki/Bandai_FCG_board
+/// - https://www.nesdev.org/wiki/INES_Mapper_016
+/// - https://www.nesdev.org/wiki/INES_Mapper_153
+fn fcg_read(b: &Fcg, addr: u16) -> bool
+    ensures sem { result ≡ specs.fcg_read_apart b.now addr }
+{
+    addr >= 0x8000 || addr < 0x6000 || !fcg_has_eeprom(b.kind)
+}
+
+fn fcg_regs8_same(a: &Fcg, b: &Fcg) -> bool
+    ensures sem { result ≡ specs.same_eight a.now.regs b.now.regs }
+{
+    a.byte(0) == b.byte(0)
+        && a.byte(1) == b.byte(1)
+        && a.byte(2) == b.byte(2)
+        && a.byte(3) == b.byte(3)
+        && a.byte(4) == b.byte(4)
+        && a.byte(5) == b.byte(5)
+        && a.byte(6) == b.byte(6)
+        && a.byte(7) == b.byte(7)
+}
+
+/// Bandai FCG-1/2 and LZ93D50 writes that leave pattern banks, mirroring and IRQ state
+/// unchanged are none of the picture chip's business (for non-4-screen headers, since the
+/// EEPROM state lives in `Cart::vram`).
+/// - https://www.nesdev.org/wiki/Bandai_FCG_board
+/// - https://www.nesdev.org/wiki/INES_Mapper_016
+/// - https://www.nesdev.org/wiki/INES_Mapper_153
+fn fcg(b: &Fcg, mirroring: Mirroring, addr: u16, data: u8) -> bool
+    ensures sem { result ≡ specs.fcg_write_apart mirroring b.now addr «data» }
+{
+    if not_four_screen(mirroring) {
+        let mut after = *b;
+        after.cpu_write_reg(addr, data);
+        after.irq_count == b.irq_count
+            && after.irq_latch == b.irq_latch
+            && level(after.irq_pending, b.irq_pending)
+            && (after.byte(10) & 0x01) == (b.byte(10) & 0x01)
+            && (after.byte(9) & 0x03) == (b.byte(9) & 0x03)
+            && (b.plain_chr() || fcg_regs8_same(&after, b))
+    } else {
+        false
+    }
+}
+
+/// LZ93D50-class FCG boards decode registers only at $8000-$FFFF, so writes below $8000
+/// (including mapper 153's PRG RAM at $6000-$7FFF) leave all PRG and RAM mappings intact.
+/// - https://www.nesdev.org/wiki/INES_Mapper_153
+fn fcg_keeps(kind: FcgKind, addr: u16) -> bool
+    ensures sem { result ≡ specs.fcg_write_keeps kind addr }
+{
+    match kind {
+        FcgKind::Lz
+        | FcgKind::LzSaving
+        | FcgKind::LzSmall
+        | FcgKind::Jump2
+        | FcgKind::Datach
+        | FcgKind::DatachTwo => addr < 0x8000,
+        _ => false,
     }
 }
