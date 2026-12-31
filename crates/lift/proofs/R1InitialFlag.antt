@@ -7,19 +7,20 @@
 -- https://www.nesdev.org/wiki/PPU_registers
 -- https://www.nesdev.org/wiki/PPU_frame_timing
 from Prim.Native.Nat use ℕ, bit_and, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
-from Rattle.cart.types use Cart, Ntsc
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
 from Rattle.lift.crate.proofs.R1Clock use cases-bit
 from Rattle.ppu.specs.Facts use
-    reg_write_with_bus_keeps_beam, reg_write_with_bus_keeps_warming, reg_write_with_bus_nmi_fields,
-    reg_read_keeps_beam, reg_read_keeps_warming, reg_write_keeps_beam,
-    reg_write_keeps_warming, tick_follows_next_pos, tick_warming_before_vblank
+    locked_lets_go, reg_write_with_bus_keeps_beam, reg_write_with_bus_keeps_warming,
+    reg_write_with_bus_nmi_fields, reg_read_keeps_beam, reg_read_keeps_warming, tick_follows_next_pos,
+    tick_warming_before_vblank
 from Rattle.ppu.specs.Ppu use ppu_nmi, ppu_tick
-from Rattle.ppu.specs.Registers use reg_read, reg_write, reg_write_with_bus
+from Rattle.ppu.specs.Registers use reg_locked, reg_read, reg_write, reg_write_with_bus, some_moment
 from Rattle.ppu.specs.Theorems use PpuNmiSemantics
 from Rattle.ppu.specs.Timing use lines_for, next_pos, region_timing
 from Rattle.ppu.types use Ppu, Video, registers-Moment as Moment
 from RattleGenerated.Prelude use
     Bool, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌, ◌≡◌, ◌⊎◌
+from std.Bool use true≢false
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
@@ -36,18 +37,12 @@ abbrev pub Drop : Ppu → Ppu → Type 0
 Drop p q = signal q ≡ true → signal p ≡ true
 
 -- Register accesses cannot introduce exposure. A write may raise
--- the output once warm-up ends, when signal already includes VBL.
+-- the output once warm-up ends, or in its last two dots, when signal already includes VBL.
 pub read : PpuNmiSemantics → (p : Ppu) (r : ℕ) (moment : Moment) (c : Cart) → Drop p (reg_read p r moment c).0
 read law p r moment c on =
     let beam = reg_read_keeps_beam p r moment c in
     let f = law.1 p r moment c in
     grind only (on, beam.1, beam.2, f.0, f.1, reg_read_keeps_warming p r moment c)
-
-pub write : PpuNmiSemantics → (p : Ppu) (r d : ℕ) (c : Cart) → Drop p (reg_write p r d c).0
-write law p r d c on =
-    let beam = reg_write_keeps_beam p r d c in
-    let f = law.2 p r d c in
-    grind only (on, beam.1, beam.2, f.0, f.3, reg_write_keeps_warming p r d c)
 
 abbrev Early : ℕ × ℕ × Bool → Type 0
 Early next = next.0 * 341 + next.1 ≤ 82182
@@ -96,11 +91,48 @@ quiet law p c v region line dot miss on =
         grind only (on, pos, f.0, keep, raw)
     ]
 
+-- A store that counts while the PPU still warms up comes in the last two dots of the warm-up, on the
+-- line before the picture. In every region that is behind the start of the vertical blank.
+last-line : (r : Region) → 261 ≤ (region_timing r).pre_render_line
+last-line Ntsc = let h : 261 ≤ 261 = omega in h
+last-line Pal = let h : 261 ≤ 311 = omega in h
+last-line Dendy = let h : 261 ≤ 311 = omega in h
+
+behind : (p : Ppu) (m : Moment) → p.warming_up ≡ true → reg_locked p m ≡ false →
+    ltb 82182 (p.scanline * 341 + p.dot) ≡ true
+behind p m up open_ =
+    let there = locked_lets_go p m up open_ in
+    let line : 261 ≤ p.scanline = subst (λ y. 261 ≤ y) (sym there.0) (last-line p.region) in
+    let far : 82182 < p.scanline * 341 + p.dot = omega only line in
+    grind only far
+
+unlocked : (a shut : Bool) → (a && not shut) ≡ true → shut ≡ false
+unlocked true true bad = absurd (true≢false (sym bad))
+unlocked true false _ = refl
+unlocked false _ bad = absurd (true≢false (sym bad))
+
 -- A transient address change does not add an NMI opportunity. The beam
 -- and warm-up state are preserved for every previous bus byte and phase.
 pub write-bus : (p : Ppu) (r v prev : ℕ) (moment : Moment) (c : Cart) →
     Drop p (reg_write_with_bus p r v prev moment c).0
 write-bus p r v prev moment c on =
+    let q = (reg_write_with_bus p r v prev moment c).0 in
     let beam = reg_write_with_bus_keeps_beam p r v prev moment c in
     let f = reg_write_with_bus_nmi_fields p r v prev moment c in
-    grind only (on, beam.1, beam.2, f.0, f.3, reg_write_with_bus_keeps_warming p r v prev moment c)
+    let cold = reg_write_with_bus_keeps_warming p r v prev moment c in
+    let counts = eqb (bit_and r 7) 0 && not (reg_locked p moment) in
+    elim (cases-bit counts) [
+      inr none ↦
+        let same : q.ctrl ≡ p.ctrl = f.3 ∙ ap (λ b. cond b v p.ctrl) none in
+        grind only (on, beam.1, beam.2, f.0, same, cold)
+    | inl now ↦
+        let raw : q.vblank ≡ true = grind only on in
+        let flag : p.vblank ≡ true = sym f.0 ∙ raw in
+        elim (cases-bit p.warming_up) [
+          inr hot ↦ grind only (flag, hot)
+        | inl up ↦
+            let far = behind p moment up (unlocked (eqb (bit_and r 7) 0) (reg_locked p moment) now) in
+            grind only (flag, far) ] ]
+
+pub write : PpuNmiSemantics → (p : Ppu) (r d : ℕ) (c : Cart) → Drop p (reg_write p r d c).0
+write _ p r d c = write-bus p r d d some_moment c

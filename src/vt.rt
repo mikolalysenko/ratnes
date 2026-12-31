@@ -1,9 +1,10 @@
 //! `Nes::cycle` and `Nes::run_frame` for whichever console the options and the cartridge ask for: a frame by
 //! blocks of instructions (`quick`), which is proved to be the same for standard controllers and console
-//! wiring (`quick::run_frame_wired`), or by cycles where an experimental VT02+ (`one_bus`) board is used.
+//! wiring (`quick::run_frame_wired`), or by cycles where an experimental VT02+ (`one_bus`) board or a keyboard is used.
 #![dialect(Rust)]
 
 use crate::console::{BLOWS, MICROPHONE, NOT_ON_THE_SECOND, Pads, standard_pads};
+use crate::keyboard::Keyboard;
 use nes::{Input, Nes, Output, Wires};
 use quick::{Quick, Wiring};
 
@@ -12,11 +13,22 @@ use quick::{Quick, Wiring};
 pub struct Fast {
     pub quick: Quick,
     pub pads: Pads,
+    /// On the expansion port, if the options or the cartridge ask for one (`src/keyboard.rt`).
+    pub keyboard: Option<Keyboard>,
 }
 
 impl Fast {
     pub fn new(pads: Pads) -> Fast {
-        Fast { quick: Quick::new(), pads }
+        Fast { quick: Quick::new(), pads, keyboard: None }
+    }
+
+    /// For the cartridge in this file, with the keyboard that it was sold with.
+    pub fn for_image(pads: Pads, image: &[u8]) -> Fast {
+        let mut fast = Fast::new(pads);
+        if crate::keyboard::comes_with(image) {
+            fast.keyboard = Some(Keyboard::untouched());
+        }
+        fast
     }
 }
 
@@ -33,15 +45,18 @@ fn loud(nes: &Nes) -> bool {
 }
 
 /// One CPU cycle.
-pub fn cycle(nes: &mut Nes, fast: &Fast, input: Input, out: &mut Output) {
+pub fn cycle(nes: &mut Nes, fast: &mut Fast, input: Input, out: &mut Output) {
     cycle_with(nes, fast, input, [0, 0], out);
 }
 
 /// One CPU cycle with a device on the ports that puts `ports` on their lines (`nes::Wires::ports`).
-pub fn cycle_with(nes: &mut Nes, fast: &Fast, input: Input, ports: [u16; 2], out: &mut Output) {
+pub fn cycle_with(nes: &mut Nes, fast: &mut Fast, input: Input, ports: [u16; 2], out: &mut Output) {
     let mut lines = nes::vt::wires(nes);
     lines.ports[0] |= ports[0];
     lines.ports[1] |= ports[1];
+    if let Some(ref mut keyboard) = fast.keyboard {
+        lines.ports[1] |= keyboard.cycle(nes);
+    }
     let mut pads = input.pads;
     // Between two cycles the bus holds the byte of the last one. In a cycle that a DMA shares with a read of
     // $4016 its own byte would be there (UNPINNED).
@@ -56,28 +71,34 @@ pub fn cycle_with(nes: &mut Nes, fast: &Fast, input: Input, ports: [u16; 2], out
     nes.cycle_lines(Input { pads, reset: input.reset }, lines, out);
 }
 
+/// What the pads put on the console's lines in a frame, and what is left of `input` for the machine.
+pub fn wired(fast: &Fast, input: Input) -> (Input, Wiring) {
+    let mut pads = input.pads;
+    let mut mic_period = 0;
+    if fast.pads.wired {
+        if pads[1] & BLOWS != 0 {
+            mic_period = LOUD;
+        }
+        pads[1] &= !NOT_ON_THE_SECOND;
+    }
+    let wiring = Wiring {
+        lines: Wires { ports: [0, 0], ppu: 0, irq: false, gated: fast.pads.wired },
+        open_bus: fast.pads.open,
+        mic_period,
+    };
+    (Input { pads, reset: input.reset }, wiring)
+}
+
 /// `Nes::run_frame`. With `Output::want_audio`, the sound is in `Quick::heard` or in `out`, for the caller
 /// to take away.
 pub fn run_frame(nes: &mut Nes, fast: &mut Fast, input: Input, out: &mut Output) {
-    if !nes.cart.one_bus() {
+    if !nes.cart.one_bus() && fast.keyboard.is_none() {
         if fast.pads == standard_pads() {
             quick::run_frame(nes, &mut fast.quick, input, out);
             return;
         }
-        let mut pads = input.pads;
-        let mut mic_period = 0;
-        if fast.pads.wired {
-            if pads[1] & BLOWS != 0 {
-                mic_period = LOUD;
-            }
-            pads[1] &= !NOT_ON_THE_SECOND;
-        }
-        let wiring = Wiring {
-            lines: Wires { ports: [0, 0], ppu: 0, irq: false, gated: fast.pads.wired },
-            open_bus: fast.pads.open,
-            mic_period,
-        };
-        quick::run_frame_wired(nes, &mut fast.quick, Input { pads, reset: input.reset }, &wiring, out);
+        let (input, wiring) = wired(fast, input);
+        quick::run_frame_wired(nes, &mut fast.quick, input, &wiring, out);
         return;
     }
     let frame = nes.frames();

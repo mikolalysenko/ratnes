@@ -4,7 +4,7 @@ import chars
 import ppu
 
 NAMES = ("cpu", "ppu", "oam", "bus", "chr")
-FRAMES = {"cpu": 6000, "ppu": 30000, "oam": 20000, "bus": 24000, "chr": 600}      # more than each of them takes
+FRAMES = {"cpu": 9000, "ppu": 30000, "oam": 20000, "bus": 24000, "chr": 600}      # more than each of them takes
 
 
 def places(which):

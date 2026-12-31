@@ -5,14 +5,14 @@ need at least until it shows its ending, whatever both players press in every CP
 
 State of 31 December 2026:
 
-- **Checked: at least 2,115 frames** ([what was checked](../../docs/optimality.md#the-2115-frame-check)).
+- **Checked: at least 2,192 frames** ([what was checked](../../docs/optimality.md#the-2192-frame-check)).
   The proof follows everything the game can do from the first Start press through all of World 1-1
-  and on into 1-2, until the game begins to draw column 42 there: play, the pipe and the bonus room,
+  and on into 1-2, until Mario is at x 512 there: play, the pipe and the bonus room,
   lost lives, falling, the restart half way, game over, the title screen, the flagpole, the castle and
   the screens before 1-2. It counts the game clock and, until column 76 of 1-1 and again in 1-2, how far
   Mario is.
 - **Fastest known finish: 3,389 frames**, [Elián’s replay](../../docs/optimality.md#the-3389-frame-replay).
-  That leaves 1,274 frames between the two.
+  That leaves 1,197 frames between the two.
 - **Checked: no ending in the first 5,839 frames unless 1-1 was finished before**
   ([what was checked](../../docs/optimality.md#no-ending-before-world-1-1-is-finished-for-5839-frames)).
   So a shortcut out of 1-1, known or not, can't beat the fastest known finish. This was checked on a
@@ -35,10 +35,11 @@ If you find a mistake, or want to take one of the open parts, please say so in
 | 5 | column 32 of 1-2 | the same, with Mario’s position until column 76 of 1-1 | 2,020 | **accepted** |
 | 6 | column 32 of 1-2 | the same and Mario’s position in 1-2 | 2,051 | **accepted** |
 | 7 | column 42 of 1-2 | the same, four sections further | 2,115 | **accepted** |
-| 8 | the middle of 1-2 | the same, further on | up to about 270 more | calculated; the two sections to column 50 are accepted on their own |
+| 8 | x 512 in 1-2 | the same, two sections further, and the way back from the title screen | 2,192 | **accepted** |
+| 9 | the middle of 1-2 | the same, further on | up to about 190 more | calculated |
 | 9 | the middle of 1-2 | the same, Mario’s position in the rest of 1-1, and the slide down the flagpole | about 180 more | calculated; see below |
 
-Only the first seven numbers are proved. The others are calculated from the books that exist or are
+Only the first eight numbers are proved. The others are calculated from the books that exist or are
 planned, and can still change. Both ways out of 1-1, over the ground and through the pipe, lead through 1-2,
 so every frame that is counted there counts for both. That’s why 1-2 comes first now.
 
@@ -54,13 +55,13 @@ the picture jump ahead there, and the pieces that we tried became too large.
 **The pieces.** One table that is true for the whole level would say too little about any single
 moment. So the way is cut into pieces. In front stands a list of 112,347 situations: from power-on
 through the title to the first moment of play, and the black screens after a lost life. Behind it
-come 93 **books of contracts** with 45 million rows. A book says for every instruction that the
+come 97 **books of contracts** with 47 million rows. A book says for every instruction that the
 game can reach in its stretch which values each byte can have, whatever is pressed on the two
 controllers.
 
 | Stretch | Books | Rows |
 | --- | ---: | ---: |
-| loading the level, at its beginning and at the halfway point, and where play begins again after a lost life | 7 | 21,802 |
+| loading the level, at its beginning and at the halfway point, and where play begins again after a lost life | 7 | 21,805 |
 | outdoors, map columns 24 to 56 | 8 | 5,834,856 |
 | outdoors, columns 56 to 66, where the pipe stands | 1 | 553,859 |
 | outdoors, columns 66 to 198 | 8 | 7,185,936 |
@@ -69,8 +70,8 @@ controllers.
 | lost lives: enemies, the clock and falling | 14 | 6,929,572 |
 | the flagpole and the castle | 15 | 8,108,804 |
 | the screens and the short scene before 1-2 | 8 | 1,022,490 |
-| 1-2 until column 42, and lost lives there | 13 | 8,058,833 |
-| the screens after a lost life in 1-2 | 6 | 197,887 |
+| 1-2 until Mario is at x 512, and lost lives there | 17 | 10,081,598 |
+| the screens after a lost life in 1-2 | 6 | 204,381 |
 
 **The price.** Every book also carries a price: the number of frames that are still needed at
 least. No frame can lower it by more than one. Until column 76 of 1-1, and again in 1-2, it follows from
@@ -80,18 +81,17 @@ bonus room, the castle and on the screens before 1-2 it follows from what the ga
 game clock is a part of it: every unit that is still on the clock costs one frame behind the castle, and
 a unit that is gone took 24 frames.
 
-**The borders.** Where one book ends, others begin. Each of the 983,093 ways out has to fit a start
+**The borders.** Where one book ends, others begin. Each of the 1,025,148 ways out has to fit a start
 row of the next book as a whole: the values of every byte, the values that belong together, and
 every limit on a sum. The next book must also promise at least as many frames as the price at the
 border still counts on. The checker compares all of them and assumes nothing. A way may lead back,
 after a lost life for example. That is no circle, because every frame on it counts.
 
-**The ends.** In five places a way may end without a further promise: where the game begins to draw
-column 42 of 1-2; at the title screen, if the last life was lost in 1-2, 127 frames after the death
-has begun; at the end of the black screen after another life lost there, 253 frames after it; where
-such a death isn't over when the enemies may move again, 254 frames after it; and in a fall more
-than a hundred screens deep. Such a fall takes thousands of frames, so it has no influence on the
-number.
+**The ends.** In five places a way may end without a further promise: where Mario is at x 512 in
+1-2; where the game takes a life that was lost behind column 46, at least 117 frames after the hit;
+where the level is there again after a life lost before that column, at least 252 frames after the
+hit; where the fall after such a hit isn't over 254 frames after it; and in a fall more than a
+hundred screens deep. Such a fall takes thousands of frames, so it has no influence on the number.
 
 **Who checks.** The programs that write the books prove nothing. Only `liftcheck` counts, whose
 correctness is proved in this repository. It reads the finished files and accepts them only if no
@@ -101,13 +101,13 @@ table", "Sums" and "Gates".
 
 **False versions.** A mistake in making the books can only lead to a refusal. But a file could still
 claim something other than we think. So the checker also gets copies with one deliberate mistake
-each, and has to refuse them at the place of the mistake. For the joined file these were 51: the
-whole claim one frame higher, 22 books that promise one frame too many, 22 wrong bytes in start rows,
-and four games with one changed instruction, one of them three times with other books in front. The
-checker refused every one at the place of
+each, and has to refuse them at the place of the mistake. For the joined file these were 31: the
+whole claim one frame higher, 11 books that promise one frame too many, 12 wrong bytes in start rows,
+four games with one changed instruction, one of them three times with other books in front, and a
+situation behind the title screen that assumes too much. The checker refused every one at the place of
 the mistake. Most books had such tests of their own before they were joined, from 2 to 57.
 
-## Where the 2,115 frames come from
+## Where the 2,192 frames come from
 
 The cheapest way that the books can’t rule out:
 
@@ -126,11 +126,11 @@ The cheapest way that the books can’t rule out:
 | 335 | 1,961 | the short scene: Mario walks to the pipe and goes in |
 | 24 | 1,985 | loading the map of 1-2 |
 | 18 | 2,003 | first pictures of 1-2, until the player controls Mario |
-| 112 | 2,115 | 1-2 until column 42 has been drawn; Mario’s position counts here |
+| 189 | 2,192 | 1-2 until Mario is at x 512; his position counts here |
 
-New in this proof is how far the last line goes: four more sections of 1-2. When column 42 has been
-drawn, Mario is at x 319 at least, because the picture has moved 320 pixels by then and he can’t fall behind
-its left edge. From x 40 that takes 112 frames at his highest speed.
+New in this proof are two more sections of 1-2, so the last line goes further, and the way back from the
+title screen after the last lost life. The books follow Mario until he is at x 512. From x 40 that takes
+189 frames at his highest speed.
 
 From column 76 of 1-1 on the books don’t use his position yet. When that column has been drawn, he is at
 x 863 at least. Behind it a column costs four frames, and at his highest speed he needs more than six. This
@@ -154,8 +154,8 @@ can’t happen.
 
 1. **A price on Mario’s position behind column 76.** The drawing allows 4 pixels a frame, Mario runs
    2.5 at most. This is where most of the missing frames before the flagpole are.
-2. **World 1-2.** The first six sections are in the proof and two more are accepted on their own, for every size
-   of Mario. Everything behind column 50 is open. The [page](../smb-1-2/) says what is known.
+2. **World 1-2.** The first eight sections are in the proof, for every size of Mario. Everything behind
+   x 512 is open. The [page](../smb-1-2/) says what is known.
 3. **A critical look at the [facts](facts/).** Statements are marked: *READ* (from the program), *RUN*
    (seen in play), *PLANTED* (tried from an altered state), *CALCULATED*, *ARGUED*, *CHECKER*
    (accepted by `liftcheck`).
@@ -167,29 +167,29 @@ You need your own dump of the cartridge: `Super Mario Bros. (World).nes`, PRG SH
 `5374abb64cfb9b5d961856c60166cedc55859164cf2b8867730e144fa2bdd594`. No ROM data is in this folder
 or in the releases.
 
-The [record of the 2,115-frame check](checkpoints/2115.json) has the names, sizes and SHA-256 of all
+The [record of the 2,192-frame check](checkpoints/2192.json) has the names, sizes and SHA-256 of all
 files, the commands and the results. The files themselves are in the release
-[`smb-proof-2115`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2115), together with
+[`smb-proof-2192`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2192), together with
 the proved checker. On Linux on x86-64 with Python 3.9, `zstd` and 5 GB of memory for the checker (with 6 threads; more need more):
 
 ```sh
-tar --zstd -xf checker-2115.tar.zst; tar --zstd -xf proof-2115.tar.zst
-cd checker-2115
-python3 -B replay.py 2115 --packet ../proof-2115 --checker ./liftcheck --image /path/to/your.nes
+tar --zstd -xf checker-2192.tar.zst; tar --zstd -xf proof-2192.tar.zst
+cd checker-2192
+python3 -B replay.py 2192 --packet ../proof-2192 --checker ./liftcheck --image /path/to/your.nes
 ```
 
 This compares every file with the record. Then it checks the claim, the claim one frame higher and
-a changed starting fact; the last two have to be refused. The first took 31 minutes and the second 2 seconds,
+a changed starting fact; the last two have to be refused. The first took 34 minutes and the second 2 seconds,
 with 6 threads on a small server. The tool uses all cores, at most 14; with `--threads N` you can set
 a smaller number, which needs less memory and more time.
 
 The statement about 1-1 has its own [record](checkpoints/unfinished/5839.json) and its own release,
 [`smb-proof-1-1-5839`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-1-1-5839). It is checked in the same way, with `5839 --unfinished` in place of
-`2115` and the `liftcheck` from that release. The tool makes the changed copy from your own file.
+`2192` and the `liftcheck` from that release. The tool makes the changed copy from your own file.
 
 The release [`smb-1-1-wip-2026-12-25`](https://github.com/mikolalysenko/ratnes/releases/tag/smb-1-1-wip-2026-12-25)
 has the books as they were on 25 December, together with the `liftcheck` that accepted them (Linux,
-x86-64). Most books of the 2,115-frame proof are newer. To check one of those older pieces:
+x86-64). Most books of the 2,192-frame proof are newer. To check one of those older pieces:
 
 ```sh
 tar --zstd -xf checker.tar.zst; tar --zstd -xf checks-pieces.tar.zst
@@ -220,7 +220,7 @@ bound holds for every kind of finish.
 | [checkpoints](checkpoints/) | the records of the checked bounds, and a tool that compares and replays them |
 | [facts](facts/) | what the game’s program does, byte by byte, as far as the pieces need it |
 | [castle/pole-to-1-2.md](castle/pole-to-1-2.md) | from the flagpole to control in 1-2 |
-| [notes](notes/), [outdoors-1](outdoors-1/), [outdoors-2](outdoors-2/), [bonus-room](bonus-room/), [castle](castle/), [joints](joints/) | plan, settings, writers and open questions **as they were on 25 December**. All of the pieces in them that belong to chains 1 to 7 have been closed since then |
+| [notes](notes/), [outdoors-1](outdoors-1/), [outdoors-2](outdoors-2/), [bonus-room](bonus-room/), [castle](castle/), [joints](joints/) | plan, settings, writers and open questions **as they were on 25 December**. All of the pieces in them that belong to chains 1 to 8 have been closed since then |
 
 The facts and notes are working notes, copied as they are. In them and in the scripts `$WORK`,
 `$BOOKS`, `$TOOLS`, `$ROM` and `$TMP` stand for folders on our own machines. Not everything they

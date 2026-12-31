@@ -16,6 +16,7 @@
 pub mod block;
 mod block_ops;
 mod decode;
+mod hold;
 mod interrupts;
 mod modes;
 pub mod monitor;
@@ -69,7 +70,8 @@ pub enum IntKind {
 /// their invariants stay intact across direct writes to `Cpu`'s public register
 /// fields (such as `tools/cpucheck/src/main.rt:214`).
 /// Note: `step ≤ 7` (not `≤ 6`) because `izx_rmw` and `izy_rmw` run an 8th
-/// cycle at `step = 7`. `(p & 0x30) == 0x20` is proved as contracts on
+/// cycle at `step = 7`, and the last cycle of an interrupt sequence is step 7
+/// once it has been held. `(p & 0x30) == 0x20` is proved as contracts on
 /// `ops::norm_p`, `ops::set_flag`, and `Cpu::power_on` rather than a struct
 /// invariant, because `tools/cpucheck/src/main.rt:214` writes `cpu.p` directly.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -257,7 +259,9 @@ impl Cpu {
             (lines.rdy ≡ true × lines.reset ≡ false × self.old.phase ≡ types.Phase.Interrupt) →
             specs.interrupts.hijack_step_ok self.old.seq.step ik0 self.old.vec_nmi lat ls
                 self.new.vec_nmi self.new.nmi_pending
-            × (self.new.int_kind ≡ self.old.int_kind)
+            × (self.new.int_kind
+                ≡ cond (specs.interrupts.late_nmi self.old.seq.step self.old.nmi_pending)
+                    types.IntKind.Nmi self.old.int_kind)
         }
         ensures poll_i {
             let ik0 : specs.cycle_step.CpuIntKind = elim self.old.int_kind [
@@ -557,27 +561,24 @@ impl Cpu {
             return;
         }
 
-        // RDY low halts read cycles (state unchanged); ignored on writes.
+        // RDY low halts read cycles, and the next cycle reads again; ignored on writes.
+        // `hold.rt` has what changes in the meantime.
         // Interrupt lines are still sampled on every cycle while halted.
         // https://www.nesdev.org/wiki/CPU_interrupts
         if !lines.rdy && !self.pins().write {
-            // Match exposes the phase to the clock proof. This records
-            // only a stall on the dummy read before the indexed store.
-            // https://www.nesdev.org/wiki/CPU_unofficial_opcodes
+            // Match exposes the phase to the clock proof.
             let executing = match self.phase {
                 Phase::Exec => true,
                 _ => false,
             };
-            if executing {
-                let ab_dummy = (self.seq.mode == decode::MODE_ABX_W
-                    || self.seq.mode == decode::MODE_ABY_W)
-                    && self.seq.step == 3;
-                let izy_dummy = self.seq.mode == decode::MODE_IZY_W && self.seq.step == 4;
-                if ab_dummy || izy_dummy {
-                    self.rdy_dropped = true;
-                }
-            }
+            let was = self.irq_line;
             interrupts::sample_lines(self, lines);
+            if executing {
+                hold::hold_irq(self, was);
+                hold::hold_exec(self);
+            } else {
+                interrupts::hold_vector(self);
+            }
             return;
         }
 

@@ -11,7 +11,8 @@ from native.Bool use eqb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.Path use ◌≡◌
 from Rattle.cpu.specs.Ops use FLAG_I, flag_bit
-from Rattle.cpu.specs.CycleStep use CpuIntKind, CpuPhase, IKIrq, IKNmi, IKReset, PhFetch, PhInterrupt
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuIntKind, CpuPhase, IKIrq, IKNmi, IKReset, PhFetch, PhInterrupt, hold_irq_line
 
 -- External control lines sampled on a cycle (`true` = active/asserted, except `rdy`).
 pub record LinesState : Type 0 where
@@ -37,6 +38,15 @@ sample_lines_spec lat lines =
       nmi_pending = cond (lines.nmi && not lat.nmi_prev) true lat.nmi_pending;
       nmi_prev = lines.nmi;
       irq_line = lines.irq;
+    }
+
+-- What a held read makes of the latches (`hold_core` in `specs/CycleStep.antt` says what it
+-- makes of the registers): the lines are sampled as in every cycle, and where the
+-- instruction polls, a request that was seen once stays.
+abbrev pub hold_lat : Core → IntLatches → LinesState → IntLatches
+hold_lat c lat lines =
+    record (sample_lines_spec lat lines) {
+      irq_line = hold_irq_line c lat.irq_line lines.irq;
     }
 
 -- Interrupt polling decision at a polling point (overwrites previous decision).
@@ -108,8 +118,16 @@ hijack_spec kind cur_vec nmi_pending =
         (record { vec_nmi = true; nmi_pending = false })
         (record { vec_nmi = cur_vec; nmi_pending = false })
 
+-- Whether the last cycle of an interrupt sequence goes on with an NMI in place of the
+-- handler's first opcode: its read was held (step 7), and `nmi_pending` was set by the last
+-- of the held cycles. Matches `crates/cpu/src/interrupts.rt::int_clock` step 7; measured on
+-- a simulated 2A03 (`tools/hwtests/holds.py`).
+abbrev pub late_nmi : ℕ → Bool → Bool
+late_nmi step nmi_pending = eqb step 7 && nmi_pending
+
 -- RDY stalls read cycles only; writes ignore RDY; a rising RESET edge overrides RDY.
--- Matches `crates/cpu/src/lib.rt::Cpu::clock`.
+-- Matches `crates/cpu/src/lib.rt::Cpu::clock`. `hold_core` and `hold_lat` say what a
+-- halted cycle does.
 -- Note: `6502_cpu.txt` line 770 confirms `-RDY` is ignored on writes; reset
 -- overriding RDY is a design choice not explicitly stated in `CPU_interrupts.wiki`
 -- or `6502_cpu.txt`.
@@ -177,6 +195,9 @@ poll_decision_eq_elim _ _ _ _ _ _ _ _ _ _ h = h
 --   `vec_nmi` becomes `true`, `nmi_pending` clears, and `int_kind` stays unchanged
 --   (so cycle 5 still pushes `B = 1` for `BRK` and `B = 0` for `IRQ`).
 -- - Steps ≥ 4 (cycles 5–7): `vec_nmi` is unchanged; late NMI edges stay pending.
+-- - If the read of cycle 7 was held, and an NMI had come by the last held cycle, the
+--   sequence of that NMI follows at once (`late_nmi`): it uses the NMI vector, and the NMI
+--   isn't pending any more.
 unfoldable pub hijack_step_ok :
     ℕ → CpuIntKind → Bool → IntLatches → LinesState → Bool → Bool → Type 0
 hijack_step_ok step ik vec0 lat lines vec1 np1 =
@@ -184,7 +205,9 @@ hijack_step_ok step ik vec0 lat lines vec1 np1 =
     cond (eqb step 3)
         (let ho = hijack_spec ik vec0 lat1.nmi_pending in
          (vec1 ≡ ho.vec_nmi) × (np1 ≡ ho.nmi_pending))
-        ((vec1 ≡ vec0) × (np1 ≡ lat1.nmi_pending))
+        (cond (late_nmi step lat.nmi_pending)
+            ((vec1 ≡ true) × (np1 ≡ false))
+            ((vec1 ≡ vec0) × (np1 ≡ lat1.nmi_pending)))
 
 pub hijack_step_ok_elim :
     (step : ℕ) (ik : CpuIntKind) (vec0 : Bool) (lat : IntLatches) (lines : LinesState)
@@ -194,7 +217,9 @@ pub hijack_step_ok_elim :
       cond (eqb step 3)
           (let ho = hijack_spec ik vec0 lat1.nmi_pending in
            (vec1 ≡ ho.vec_nmi) × (np1 ≡ ho.nmi_pending))
-          ((vec1 ≡ vec0) × (np1 ≡ lat1.nmi_pending))
+          (cond (late_nmi step lat.nmi_pending)
+              ((vec1 ≡ true) × (np1 ≡ false))
+              ((vec1 ≡ vec0) × (np1 ≡ lat1.nmi_pending)))
 unfolding hijack_step_ok
 hijack_step_ok_elim _ _ _ _ _ _ _ h = h
 

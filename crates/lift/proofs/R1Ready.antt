@@ -5,18 +5,22 @@ from Prim.Native.Nat use ℕ
 from Rattle.cpu.specs.CycleStep use
     Core, CpuPhase, PhFetch, PhExec, PhInterrupt, PhJammed, bus_addr, bus_data, bus_write,
     core_pins, cpu_clock_rdy_refines, cpu_clock_rdy_refines_elim, cpu_pins_exact,
-    cpu_pins_exact_elim, cpu_pins_refines, cpu_pins_refines_elim, official_pins_ok
+    cpu_pins_exact_elim, cpu_pins_refines, cpu_pins_refines_elim, hold_core, hold_moved, hold_moves,
+    hold_step, official_pins_ok
 from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Held use hold_fetch, hold_int, hold_reads
 from Rattle.cpu.types use Cpu, Exec, Fetch, Interrupt, Jammed, Phase, Pins
 from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
-from Rattle.lift.crate.proofs.R1Block use Free, granted, write
+from Rattle.lift.crate.proofs.R1Block use Free, begins, granted, write
 from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Held use zero
+from Rattle.lift.crate.proofs.R1Moves use aside, rests
 from Rattle.lift.specs.R1 use
     Beat, LegalInput, Open, Point, boundary, boundary_at, core, fresh, more, next, owner, writing
 from Rattle.nes.specs.Dma use dma_step
 from Rattle.nes.specs.MemoryMap use CycleHooks
 from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
-from RattleGenerated.Prelude use Bool, List, cond, eqb, false, true, ◌≡◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, List, cond, eqb, false, true, ◌≡◌, ◌⊎◌, ◌||◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, sym, ◌∙◌
 
@@ -29,6 +33,16 @@ op p = cond p.write (Write p.addr p.«data») (Read p.addr)
 pub bit : (x : BusOp) → bus_write x ≡ writing x
 bit (Read _) = refl
 bit (Write _ _) = refl
+
+-- With a read on the pins the write line is low.
+pub dry : (a : Nes) (p : Pins) → op p ≡ pins a → bus_write (pins a) ≡ false → p.write ≡ false
+dry a p same load = elim (cases-bit p.write) [
+    inl on ↦
+        let high : bus_write (op p) ≡ true =
+            ap (λ b. bus_write (cond b (Write p.addr p.«data») (Read p.addr))) on in
+        let bad : true ≡ false = sym high ∙ ap bus_write same ∙ load in
+        absurd (grind only bad)
+  | inr off ↦ off ]
 
 rebuild : (p : Pins) (x : BusOp) →
     p.addr ≡ bus_addr x → p.write ≡ bus_write x → (p.write ≡ true → p.«data» ≡ bus_data x) →
@@ -63,20 +77,46 @@ phase Exec s = refl
 phase Interrupt s = refl
 phase Jammed s = refl
 
-pub same-boundary : (a z : Cpu) → core z ≡ core a → boundary a ≡ boundary z
-same-boundary a z eq = phase a.phase a.seq.step
+begin-held-at : (ph : CpuPhase) (c : Core) →
+    begin ph (hold_step (record c { phase = ph })) ≡ begin ph c.step
+unfolding hold_step
+begin-held-at PhFetch c = refl
+begin-held-at PhExec c = refl
+begin-held-at PhInterrupt c = zero c.step
+begin-held-at PhJammed c = refl
+
+begin-held : (c : Core) → begin (hold_core c).phase (hold_core c).step ≡ begin c.phase c.step
+begin-held c = begin-held-at c.phase c
+
+-- A held cycle begins and ends at the same place: between two operations or within one.
+pub held-boundary : (a z : Cpu) → core z ≡ hold_core (core a) → boundary a ≡ boundary z
+held-boundary a z eq = phase a.phase a.seq.step ∙ sym (begin-held (core a))
     ∙ ap (λ c. begin c.phase c.step) (sym eq) ∙ sym (phase z.phase z.seq.step)
 
+-- A write, and a dummy read whose address a hold would move, stand right behind a cycle of the
+-- CPU's own. So no DMA is under way there.
 abbrev pub WriteSafe : Nes → Type 0
-WriteSafe a = writing (pins a) ≡ true → Free a.dma
+WriteSafe a = (writing (pins a) || hold_moves (core a.cpu)) ≡ true → Free a.dma
+
+or-true : (b : Bool) → (b || true) ≡ true
+or-true true = refl
+or-true false = refl
 
 pub read : (a : Nes) → WriteSafe a → halted a → writing (pins a) ≡ false
 read a safe hold = elim (cases-bit (writing (pins a))) [
     inl on ↦
-        let grant = write a.dma a.apu.odd_cycle (safe on) in
+        let free = safe (ap (λ b. b || hold_moves (core a.cpu)) on) in
+        let grant = write a.dma a.apu.odd_cycle free in
         elim (hold (rw on grant)) [ ]
   | inr off ↦ off
   ]
+
+-- The first cycle in which the CPU is held at such a read transfers nothing.
+pub first : (a : Nes) → WriteSafe a → hold_moves (core a.cpu) ≡ true →
+    (owner a ≡ Owner.Cpu) ⊎ (owner a ≡ Owner.HaltRepeat)
+first a safe on =
+    let w = writing (pins a) in
+    begins a.dma w a.apu.odd_cycle (safe (ap (λ b. w || b) on ∙ or-true w))
 
 abbrev pub Contract : Cpu → Cpu → Bool → Bool → Type 0
 Contract a z irq nmi = cpu_clock_rdy_refines (core a) (core z) false false irq nmi
@@ -85,7 +125,8 @@ Contract a z irq nmi = cpu_clock_rdy_refines (core a) (core z) false false irq n
 
 pub blocked : (a z : Nes) (irq nmi : Bool) →
     Official a.cpu → WriteSafe a → halted a → Contract a.cpu z.cpu irq nmi →
-    (core z.cpu ≡ core a.cpu) × (boundary a.cpu ≡ boundary z.cpu) × (writing (pins z) ≡ false)
+    (core z.cpu ≡ hold_core (core a.cpu)) × (boundary a.cpu ≡ boundary z.cpu)
+    × (writing (pins z) ≡ false)
 blocked a z irq nmi ok safe hold contract =
     let c = a.cpu in
     let d = z.cpu in
@@ -94,7 +135,10 @@ blocked a z irq nmi ok safe hold contract =
         c.reset_prev c.nmi_prev c.nmi_pending c.irq_line c.run_nmi c.run_irq
         d.reset_prev d.nmi_prev d.nmi_pending d.irq_line d.run_nmi d.run_irq
         contract (refl, refl, ok, bit (pins a) ∙ off) in
-    (fact.0, same-boundary c d fact.0, ap (λ x. writing (core_pins x)) fact.0 ∙ off)
+    let k = hold_core (core c) in
+    let still : writing (core_pins k) ≡ false =
+        sym (bit (core_pins k)) ∙ hold_reads (core c) (bit (pins a) ∙ off) in
+    (fact.0, held-boundary c d fact.0, ap (λ x. writing (core_pins x)) fact.0 ∙ still)
 
 pub split : (o : Owner) → (o ≡ Owner.Cpu) ⊎ (o ≡ Owner.Cpu → ⊥)
 split Owner.Cpu = inl refl
@@ -112,29 +156,70 @@ begin-read c PhInterrupt edge = rw (edge) refl
 begin-read c PhExec bad = grind only bad
 begin-read c PhJammed bad = grind only bad
 
+begin-out : (p : CpuPhase) (s : ℕ) → begin p s ≡ true → p ≡ PhExec → ⊥
+begin-out PhFetch s _ bad = grind only bad
+begin-out PhInterrupt s _ bad = grind only bad
+begin-out PhExec s bad _ = grind only bad
+begin-out PhJammed s bad _ = grind only bad
+
+-- Between two operations no read has moved, and none would.
+pub unmoved : (c : Cpu) → boundary c ≡ true →
+    (hold_moves (core c) ≡ false) × (hold_moved (core c) ≡ false)
+unmoved c edge =
+    aside (core c) (begin-out (core c).phase c.seq.step (sym (phase c.phase c.seq.step) ∙ edge))
+
 pub initial : (a : Nes) → boundary a.cpu ≡ true → WriteSafe a
 initial a edge on =
     let c = core a.cpu in
     let off = begin-read c c.phase (sym (phase a.cpu.phase a.cpu.seq.step) ∙ edge) in
-    absurd (grind only (off, on))
+    absurd (grind only (off, (unmoved a.cpu edge).0, on))
+
+-- There a held cycle changes no register at all: the CPU waits for an opcode, or for the
+-- first read of an interrupt.
+rest-at : (c : Core) (p : CpuPhase) → begin p c.step ≡ true →
+    hold_core (record c { phase = p }) ≡ record c { phase = p }
+rest-at c PhFetch _ = hold_fetch (record c { phase = PhFetch }) refl
+rest-at c PhInterrupt edge =
+    let other : eqb c.step 6 ≡ false = grind only edge in
+    hold_int (record c { phase = PhInterrupt }) refl other
+rest-at c PhExec bad = absurd (grind only bad)
+rest-at c PhJammed bad = absurd (grind only bad)
+
+pub rest : (c : Cpu) → boundary c ≡ true → hold_core (core c) ≡ core c
+rest c edge = rest-at (core c) (core c).phase (sym (phase c.phase c.seq.step) ∙ edge)
+
+-- What the CPU's own clock did in a cycle: the rule of a held cycle, and that no read has moved
+-- after a cycle in which the CPU had the bus.
+abbrev pub Ran : Nes → Nes → Type 0
+Ran a z =
+    (halted a → (irq : Bool) × (nmi : Bool) × Contract a.cpu z.cpu irq nmi)
+    × (owner a ≡ Owner.Cpu → hold_moved (core z.cpu) ≡ false)
 
 pub record Rules (a z : Nes) : Type 0 where
     pub official : Official a.cpu
-    pub clock : halted a → (irq : Bool) × (nmi : Bool) × Contract a.cpu z.cpu irq nmi
+    pub clock : Ran a z
     pub after : owner a ≡ Owner.Cpu →
         Free (dma_step a.dma (writing (pins a)) a.apu.odd_cycle).0 → Free z.dma
+
+pub stands : (a z : Nes) → Rules a z → WriteSafe a → halted a →
+    (core z.cpu ≡ hold_core (core a.cpu)) × (boundary a.cpu ≡ boundary z.cpu)
+    × (writing (pins z) ≡ false)
+stands a z rules safe halt =
+    let line = rules.clock.0 halt in
+    blocked a z line.0 line.1 rules.official safe halt line.2
 
 pub holds : (a z : Nes) → Rules a z → WriteSafe a → halted a →
     (boundary a.cpu ≡ boundary z.cpu) × (writing (pins z) ≡ false)
 holds a z rules safe halt =
-    let line = rules.clock halt in
-    let kept = blocked a z line.0 line.1 rules.official safe halt line.2 in
-    (kept.1, kept.2)
+    let kept = stands a z rules safe halt in (kept.1, kept.2)
 
 pub step : (a z : Nes) → Rules a z → WriteSafe a → WriteSafe z
 step a z rules safe on = elim (split (owner a)) [
     inl cpu ↦ rules.after cpu (granted a.dma (writing (pins a)) a.apu.odd_cycle cpu)
-  | inr hold ↦ absurd (grind only (on, (holds a z rules safe hold).1))
+  | inr hold ↦
+        let kept = stands a z rules safe hold in
+        let calm : hold_moves (core z.cpu) ≡ false = ap hold_moves kept.0 ∙ rests (core a.cpu) in
+        absurd (grind only (on, kept.2, calm))
   ]
 
 abbrev pub Given : CycleHooks → Point → Type 0

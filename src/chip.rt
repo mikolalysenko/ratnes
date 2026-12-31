@@ -1,0 +1,109 @@
+//! Presentation only: a copy of the cartridge's sound chip that is heard while the console runs by blocks.
+//!
+//! The console keeps its own chip up to date (`cart::many::own`), but doesn't say what it puts out in each cycle.
+//! That is what this copy is for. It gets the same cycles, and `cart::heard` tells what it puts out in them. The
+//! program can only change the chip in a cycle that `quick` runs by itself, never in a block. After each such
+//! cycle the copy takes over what the chip holds.
+#![dialect(Rust)]
+
+use cart::board::ntbank::NtbankKind;
+use cart::board::sound::CHIP;
+use cart::heard::{self, HeldSound};
+use cart::{many, Board, Cart, Rom};
+use nes::dma::DmcPhase;
+use nes::{Input, Nes};
+
+/// The copy, and what it has put out.
+pub struct Chip {
+    cart: Cart,
+    /// Cycles that it hasn't had yet.
+    behind: u32,
+    /// What it has put out in each cycle, in runs of the same sound.
+    pub heard: Vec<HeldSound>,
+}
+
+impl Chip {
+    /// Whether the cartridge has a chip that can be heard like this.
+    pub fn follows(cart: &Cart) -> bool {
+        many::sounds(cart)
+    }
+
+    /// A copy of the chip in `cart`, without the memories that it has nothing to do with.
+    pub fn new(cart: &Cart) -> Chip {
+        let header = cart.rom.header.clone();
+        let rom = Rom { header, trainer: Vec::new(), prg: Vec::new(), chr: Vec::new(), misc: Vec::new() };
+        let mut kept = cart.vram.len();
+        if kept > CHIP + 256 {
+            // What follows was written to a disk.
+            kept = CHIP + 256;
+        }
+        let mut vram = Vec::with_capacity(kept);
+        vram.extend_from_slice(&cart.vram[..kept]);
+        let copy = Cart { rom, board: cart.board.clone(), prg_ram: Vec::new(), chr_ram: Vec::new(), vram };
+        Chip { cart: copy, behind: 0, heard: Vec::new() }
+    }
+
+    /// Whether the next cycle, if it runs by itself, may change the chip in another way than any cycle does. A
+    /// DMA reads from the program's memory, which an MMC5 may listen to.
+    pub fn matters(&self, nes: &Nes, input: Input) -> bool {
+        let pins = nes.cpu.pins();
+        let fetches = match nes.dma.dmc_phase {
+            DmcPhase::Idle => nes.dma.oam_active || nes.dma.oam_pending,
+            _ => true,
+        };
+        input.reset || nes.reset_held || fetches || many::concerns(&nes.cart, pins.addr, pins.write)
+    }
+
+    /// `cycles` cycles in which the program has nothing to do with the chip.
+    pub fn pass(&mut self, cycles: u32) {
+        self.behind += cycles;
+    }
+
+    /// A cycle after which the chip is as it is in `cart`.
+    pub fn take(&mut self, cart: &Cart) {
+        self.finish();
+        self.cart.board = cart.board.clone();
+        let end = self.cart.vram.len();
+        let from = if end > CHIP { CHIP } else { 0 };
+        self.cart.vram[from..end].copy_from_slice(&cart.vram[from..end]);
+        heard::add(&mut self.heard, self.cart.sound(), 1);
+    }
+
+    /// Gives the copy the cycles that it hasn't had yet.
+    pub fn finish(&mut self) {
+        let cycles = self.behind;
+        self.behind = 0;
+        if cycles == 0 {
+            return;
+        }
+        let kind = match &self.cart.board {
+            Board::Mmc5(_) => 1,
+            Board::Fme7(_) => 2,
+            Board::Fds(_) => 3,
+            Board::Ntbank(b) => match b.kind {
+                NtbankKind::Vrc6a | NtbankKind::Vrc6b => 4,
+                NtbankKind::Vrc7 | NtbankKind::Vrc7a => 5,
+                NtbankKind::N163 => 6,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        let cart = &mut self.cart;
+        let out = &mut self.heard;
+        match kind {
+            1 => heard::mmc5(cart, cycles, out),
+            2 => heard::ssg(cart, cycles, out),
+            3 => heard::disk(cart, cycles, out),
+            4 => heard::vrc6(cart, cycles, out),
+            5 => {
+                if heard::opll(cart) {
+                    heard::samples(cart, cycles, out);
+                } else {
+                    heard::each(cart, cycles, out);
+                }
+            }
+            6 => heard::n163(cart, cycles, out),
+            _ => heard::each(cart, cycles, out),
+        }
+    }
+}

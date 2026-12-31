@@ -6,7 +6,7 @@ mod LiveContracts ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌<◌
 from native.Bool use eqb
-from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from Rattle.cpu.crate.needs use
@@ -52,12 +52,19 @@ from Rattle.cpu.crate.proofs.OpsProofs use
 from Rattle.cpu.specs.CycleStep use
     Core, CpuIntKind, CpuPhase, IKBrk, IKIrq, IKNmi, IKReset,
     PhExec, PhFetch, PhInterrupt, PhJammed,
-    bus_write, core_pins, cpu_pins_exact_elim, exec_clock,
+    bus_write, core_pins, cpu_pins_exact_elim, exec_clock, hold_core,
     is_official_exec, is_official_imp, is_official_read, is_official_rmw, mk_core
-from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, finish_decision_spec, poll_or_spec, poll_spec, sample_lines_spec
+from Rattle.cpu.specs.Interrupts use
+    IntLatches, LinesState, finish_decision_spec, hold_lat, poll_or_spec, poll_spec, sample_lines_spec
 from Rattle.cpu.specs.Live use
-    cpu_clock_live_refines, exec_clock_live, finish_live, is_fetch,
-    live_exec_ok, live_exec_ok_elim, live_int_ok, live_int_ok_elim, live_step_official
+    LiveCpu, cpu_clock_live_refines, exec_clock_live, finish_live, is_fetch,
+    live_exec_ok, live_exec_ok_elim, live_int_ok, live_int_ok_elim, live_step_granted,
+    live_step_official
+from Rattle.cpu.specs.LiveFacts use abs_cpu, abs_live_cpu, lat_of_cpu, live_step_held
+from Rattle.cpu.specs.ClockFn use lines_state_of
+from Rattle.cpu.crate.proofs.HoldContracts use
+    exec_held, held_exec_cpu, held_exec_live, held_live, held_other_cpu, held_other_live,
+    irq_held, vector_held
 from Rattle.cpu.crate.proofs.RefinementProofs use exec_clock_preserves_mode_op
 from Rattle.cpu.types use Brk, Cpu, Exec, Fetch, IntKind, Interrupt, Irq, Jammed, Nmi, Phase, Reset
 
@@ -92,6 +99,31 @@ live_exec_ok_of_nonfinal c0 lat0 c1 lat1 d rp0 rp1 hnm hc1 hph hlat hrp _ =
       × (rp1 ≡ rp0))
       (sym hecl)
       (hc1, hlat.0, hlat.1, hlat.2, hlat.3, hlat.4, hrp)
+
+skip : (b : Bool) {x y z : Core} → b ≡ false → y ≡ z → cond b x y ≡ z
+skip true bad _ = absurd (grind only (bad))
+skip false _ same = same
+
+-- The cycle after step 6 of the two longest instructions ends them.
+izx_rmw_last : (c : Core) (d : ℕ) → c.mode ≡ 21
+    → eqb c.step 1 ≡ false → eqb c.step 2 ≡ false → eqb c.step 3 ≡ false
+    → eqb c.step 4 ≡ false → eqb c.step 5 ≡ false → eqb c.step 6 ≡ false
+    → exec_clock c d ≡ record c { phase = PhFetch; step = 0 }
+izx_rmw_last c d hm n1 n2 n3 n4 n5 n6 =
+    subst (λ (m : ℕ). exec_clock (record c { mode = m }) d
+            ≡ record c { mode = m; phase = PhFetch; step = 0 }) (sym hm)
+        (skip (eqb c.step 1) n1 (skip (eqb c.step 2) n2 (skip (eqb c.step 3) n3
+            (skip (eqb c.step 4) n4 (skip (eqb c.step 5) n5 (skip (eqb c.step 6) n6 refl))))))
+
+izy_rmw_last : (c : Core) (d : ℕ) → c.mode ≡ 24
+    → eqb c.step 1 ≡ false → eqb c.step 2 ≡ false → eqb c.step 3 ≡ false
+    → eqb c.step 4 ≡ false → eqb c.step 5 ≡ false → eqb c.step 6 ≡ false
+    → exec_clock c d ≡ record c { phase = PhFetch; step = 0 }
+izy_rmw_last c d hm n1 n2 n3 n4 n5 n6 =
+    subst (λ (m : ℕ). exec_clock (record c { mode = m }) d
+            ≡ record c { mode = m; phase = PhFetch; step = 0 }) (sym hm)
+        (skip (eqb c.step 1) n1 (skip (eqb c.step 2) n2 (skip (eqb c.step 3) n3
+            (skip (eqb c.step 4) n4 (skip (eqb c.step 5) n5 (skip (eqb c.step 6) n6 refl))))))
 
 live_exec_ok_of_finish :
     (c0 : Core) (lat0 : IntLatches) (cmid : Core) (c1 : Core) (lat1 : IntLatches)
@@ -269,20 +301,23 @@ interrupts-int_clock-returns-clause-live known = λ hph_cpu hph.
     let heff = eff_bits_eq known.args.cpu.old.addr_lo known.args.data
         known.ranges.cpu-addr_lo known.ranges.data in
     elim known.match-step.branch [
-      | inl way ↦ grind_qf (hph_cpu, hph, way.in_0.is, way.cpu-is, way.sample_lines.ensures.value)
-      | inr (inl way) ↦ grind_qf (hph_cpu, hph, way.in_1.is, way.cpu-is, way.sample_lines-in_1.ensures.value)
-      | inr (inr (inl way)) ↦ grind_qf (hph_cpu, hph, way.in_2.is, way.cpu-is, way.sample_lines-in_2.ensures.value)
+      | inl way ↦ grind_qf (hph_cpu, hph, way.in_0.is, way.end-cpu, way.sample_lines.ensures.value)
+      | inr (inl way) ↦ grind_qf (hph_cpu, hph, way.in_1.is, way.end-cpu, way.sample_lines-in_1.ensures.value)
+      | inr (inr (inl way)) ↦ grind_qf (hph_cpu, hph, way.in_2.is, way.end-cpu, way.sample_lines-in_2.ensures.value)
       | inr (inr (inr (inl way))) ↦
-          grind_qf (hph_cpu, hph, way.in_3.is, way.cpu-is, way.sample_lines-in_3.ensures.value,
+          grind_qf (hph_cpu, hph, way.in_3.is, way.end-cpu, way.sample_lines-in_3.ensures.value,
                     way.match-int_kind-in_3.branch, way.after-if-not_reset.branch)
       | inr (inr (inr (inr (inl way)))) ↦
-          grind_qf (hph_cpu, hph, way.in_4.is, way.cpu-is, way.sample_lines-in_4.ensures.value)
+          grind_qf (hph_cpu, hph, way.in_4.is, way.end-cpu, way.sample_lines-in_4.ensures.value)
       | inr (inr (inr (inr (inr (inl way))))) ↦
-          grind_qf (hph_cpu, hph, way.in_5.is, way.cpu-is, way.set_flag.ensures.value,
+          grind_qf (hph_cpu, hph, way.in_5.is, way.end-cpu, way.set_flag.ensures.value,
                     way.sample_lines-in_5.ensures.value)
       | inr (inr (inr (inr (inr (inr way))))) ↦
-          grind_qf (hph_cpu, hph, way.in_default-step.is, way.cpu-is,
-                    way.sample_lines-in_default.ensures.value, heff)
+          grind_qf only (hph_cpu, hph, way.in_default-step.is, way.held.is,
+                         way.after-if-held.branch,
+                         way.sample_lines-in_default.ensures.value,
+                         way.finish_instruction.ensures.value, heff)
+            steps 12800000
     ]
 
 -- ---- Zero-page modes ----
@@ -469,11 +504,12 @@ pub modes-abi_r-returns-clause-live {𝓁} : modes-abi_r-returns-clause-live-goa
 unfolding live_exec_ok
 modes-abi_r-returns-clause-live known = λ hph hm hok.
     elim known.match-step.branch [
-      | inl way ↦ grind_qf (hph, hm, hok, way.in_1.is, way.end-cpu)
-      | inr (inl way) ↦
+      | inl way ↦ grind_qf (hph, hm, hok, way.in_0.is, way.end-cpu)
+      | inr (inl way) ↦ grind_qf (hph, hm, hok, way.in_1.is, way.end-cpu)
+      | inr (inr (inl way)) ↦
           grind_qf (hph, hm, hok, way.in_2.is, way.sum.is, way.abi_index.ensures.value,
                     bit_and_255_mod_256 way.sum.result, way.end-cpu)
-      | inr (inr (inl way)) ↦
+      | inr (inr (inr (inl way))) ↦
           elim way.if-crossed.branch [
             | inl sw ↦
                 grind_qf only (hph, hm, hok, way.in_3.is, sw.if-crossed.is,
@@ -497,7 +533,7 @@ modes-abi_r-returns-clause-live known = λ hph hm hok.
                   (λ ho. grind_qf only (hph, hm, hok, way.in_3.is, sw.if-crossed.is, ho, he.11 (hop ∙ ho), sw.poll.ensures.value, sw.finish_instruction.ensures.value) steps 12800000)
                   (λ ho. grind_qf only (hph, hm, hok, way.in_3.is, sw.if-crossed.is, ho, he.12 (hop ∙ ho), sw.poll.ensures.value, sw.finish_instruction.ensures.value) steps 12800000)
           ]
-      | inr (inr (inr way)) ↦
+      | inr (inr (inr (inr way))) ↦
           let he = way.exec_read-in_default.ensures.value in
           let hop : way.borrow-poll-in_default.new.seq.op ≡ known.args.cpu.old.seq.op =
             ap (λ x. x.seq.op) way.poll-in_default.ensures.value in
@@ -679,20 +715,82 @@ modes-izx_rmw-returns-clause-live known = λ hph hm hok.
             (λ ho. grind_qf only (hph, hm, hok, way.in_6.is, ho, he.4 ho, way.end-cpu) steps 12800000)
             (λ ho. grind_qf only (hph, hm, hok, way.in_6.is, ho, he.5 ho, way.end-cpu) steps 12800000)
       | inr (inr (inr (inr (inr (inr way))))) ↦
-          grind_qf (hph, hm, hok, way.in_default.is, way.poll.ensures.value,
-                    way.finish_instruction.ensures.value)
+          let ik0 : CpuIntKind = elim known.args.cpu.old.int_kind [
+              Reset ↦ IKReset | Nmi ↦ IKNmi | Irq ↦ IKIrq | Brk ↦ IKBrk ] in
+          let c0 : Core = mk_core
+              known.args.cpu.old.a known.args.cpu.old.x known.args.cpu.old.y
+              known.args.cpu.old.s known.args.cpu.old.p known.args.cpu.old.pc
+              PhExec known.args.cpu.old.opcode known.args.cpu.old.seq.mode
+              known.args.cpu.old.seq.op known.args.cpu.old.seq.step
+              known.args.cpu.old.ptr known.args.cpu.old.addr_lo
+              known.args.cpu.old.addr_hi known.args.cpu.old.data
+              known.args.cpu.old.crossed ik0 known.args.cpu.old.vec_nmi in
+          let lat0 : IntLatches = record {
+              nmi_prev = known.args.cpu.old.nmi_prev;
+              nmi_pending = known.args.cpu.old.nmi_pending;
+              irq_line = known.args.cpu.old.irq_line;
+              run_nmi = known.args.cpu.old.run_nmi;
+              run_irq = known.args.cpu.old.run_irq;
+              reset_prev = known.args.cpu.old.reset_prev;
+          } in
+          let ph1 : CpuPhase = elim known.args.cpu.new.phase [
+              Fetch ↦ PhFetch | Exec ↦ PhExec | Interrupt ↦ PhInterrupt | Jammed ↦ PhJammed ] in
+          let ik1 : CpuIntKind = elim known.args.cpu.new.int_kind [
+              Reset ↦ IKReset | Nmi ↦ IKNmi | Irq ↦ IKIrq | Brk ↦ IKBrk ] in
+          let c1 : Core = mk_core
+              known.args.cpu.new.a known.args.cpu.new.x known.args.cpu.new.y
+              known.args.cpu.new.s known.args.cpu.new.p known.args.cpu.new.pc
+              ph1 known.args.cpu.new.opcode known.args.cpu.new.seq.mode
+              known.args.cpu.new.seq.op known.args.cpu.new.seq.step
+              known.args.cpu.new.ptr known.args.cpu.new.addr_lo
+              known.args.cpu.new.addr_hi known.args.cpu.new.data
+              known.args.cpu.new.crossed ik1 known.args.cpu.new.vec_nmi in
+          let lat1 : IntLatches = record {
+              nmi_prev = known.args.cpu.new.nmi_prev;
+              nmi_pending = known.args.cpu.new.nmi_pending;
+              irq_line = known.args.cpu.new.irq_line;
+              run_nmi = known.args.cpu.new.run_nmi;
+              run_irq = known.args.cpu.new.run_irq;
+              reset_prev = known.args.cpu.new.reset_prev;
+          } in
+          let cmid : Core = record c0 { phase = PhFetch; step = 0 } in
+          let hmid : cmid ≡ exec_clock c0 known.args.data =
+            sym (izx_rmw_last c0 known.args.data hm
+              (grind_qf only (way.in_default.is)) (grind_qf only (way.in_default.is))
+              (grind_qf only (way.in_default.is)) (grind_qf only (way.in_default.is))
+              (grind_qf only (way.in_default.is)) (grind_qf only (way.in_default.is))) in
+          let dec = finish_decision_spec (poll_spec lat0 c0.p) cmid.int_kind cmid.vec_nmi in
+          let hfin :
+              (c1 ≡ record cmid {
+                  phase = dec.phase;
+                  int_kind = dec.int_kind;
+                  vec_nmi = dec.vec_nmi;
+                  step = 0;
+                })
+              × (lat1.nmi_prev ≡ dec.latches.nmi_prev)
+              × (lat1.nmi_pending ≡ dec.latches.nmi_pending)
+              × (lat1.irq_line ≡ dec.latches.irq_line)
+              × (lat1.run_nmi ≡ dec.latches.run_nmi)
+              × (lat1.run_irq ≡ dec.latches.run_irq)
+              × (known.args.cpu.new.reset_prev ≡ known.args.cpu.old.reset_prev) =
+            grind_qf only (way.poll.ensures.value, way.finish_instruction.ensures.value)
+              steps 12800000 in
+          live_exec_ok_of_finish c0 lat0 cmid c1 lat1 known.args.data
+            known.args.cpu.old.reset_prev known.args.cpu.new.reset_prev
+            (grind_qf only hm) hmid refl hfin hok
     ]
 
 pub modes-izy_r-returns-clause-live {𝓁} : modes-izy_r-returns-clause-live-goal {𝓁}
 unfolding live_exec_ok
 modes-izy_r-returns-clause-live known = λ hph hm hok.
     elim known.match-step.branch [
-      | inl way ↦ grind_qf (hph, hm, hok, way.in_1.is, way.end-cpu)
-      | inr (inl way) ↦ grind_qf (hph, hm, hok, way.in_2.is, way.end-cpu)
-      | inr (inr (inl way)) ↦
+      | inl way ↦ grind_qf (hph, hm, hok, way.in_0.is, way.end-cpu)
+      | inr (inl way) ↦ grind_qf (hph, hm, hok, way.in_1.is, way.end-cpu)
+      | inr (inr (inl way)) ↦ grind_qf (hph, hm, hok, way.in_2.is, way.end-cpu)
+      | inr (inr (inr (inl way))) ↦
           grind_qf (hph, hm, hok, way.in_3.is, way.sum.is,
                     bit_and_255_mod_256 way.sum.result, way.end-cpu)
-      | inr (inr (inr (inl way))) ↦
+      | inr (inr (inr (inr (inl way)))) ↦
           elim way.if-crossed.branch [
             | inl sw ↦
                 grind_qf only (hph, hm, hok, way.in_4.is, sw.if-crossed.is,
@@ -716,7 +814,7 @@ modes-izy_r-returns-clause-live known = λ hph hm hok.
                   (λ ho. grind_qf only (hph, hm, hok, way.in_4.is, sw.if-crossed.is, ho, he.11 (hop ∙ ho), sw.poll.ensures.value, sw.finish_instruction.ensures.value) steps 12800000)
                   (λ ho. grind_qf only (hph, hm, hok, way.in_4.is, sw.if-crossed.is, ho, he.12 (hop ∙ ho), sw.poll.ensures.value, sw.finish_instruction.ensures.value) steps 12800000)
           ]
-      | inr (inr (inr (inr way))) ↦
+      | inr (inr (inr (inr (inr way)))) ↦
           let he = way.exec_read-in_default.ensures.value in
           let hop : way.borrow-poll-in_default.new.seq.op ≡ known.args.cpu.old.seq.op =
             ap (λ x. x.seq.op) way.poll-in_default.ensures.value in
@@ -828,8 +926,69 @@ modes-izy_rmw-returns-clause-live known = λ hph hm hok.
           grind_qf only (hph, hm, hok, way.in_6.is, way.exec_rmw-data.ensures.value, way.end-cpu)
             steps 12800000
       | inr (inr (inr (inr (inr (inr way))))) ↦
-          grind_qf (hph, hm, hok, way.in_default.is, way.poll.ensures.value,
-                    way.finish_instruction.ensures.value)
+          let ik0 : CpuIntKind = elim known.args.cpu.old.int_kind [
+              Reset ↦ IKReset | Nmi ↦ IKNmi | Irq ↦ IKIrq | Brk ↦ IKBrk ] in
+          let c0 : Core = mk_core
+              known.args.cpu.old.a known.args.cpu.old.x known.args.cpu.old.y
+              known.args.cpu.old.s known.args.cpu.old.p known.args.cpu.old.pc
+              PhExec known.args.cpu.old.opcode known.args.cpu.old.seq.mode
+              known.args.cpu.old.seq.op known.args.cpu.old.seq.step
+              known.args.cpu.old.ptr known.args.cpu.old.addr_lo
+              known.args.cpu.old.addr_hi known.args.cpu.old.data
+              known.args.cpu.old.crossed ik0 known.args.cpu.old.vec_nmi in
+          let lat0 : IntLatches = record {
+              nmi_prev = known.args.cpu.old.nmi_prev;
+              nmi_pending = known.args.cpu.old.nmi_pending;
+              irq_line = known.args.cpu.old.irq_line;
+              run_nmi = known.args.cpu.old.run_nmi;
+              run_irq = known.args.cpu.old.run_irq;
+              reset_prev = known.args.cpu.old.reset_prev;
+          } in
+          let ph1 : CpuPhase = elim known.args.cpu.new.phase [
+              Fetch ↦ PhFetch | Exec ↦ PhExec | Interrupt ↦ PhInterrupt | Jammed ↦ PhJammed ] in
+          let ik1 : CpuIntKind = elim known.args.cpu.new.int_kind [
+              Reset ↦ IKReset | Nmi ↦ IKNmi | Irq ↦ IKIrq | Brk ↦ IKBrk ] in
+          let c1 : Core = mk_core
+              known.args.cpu.new.a known.args.cpu.new.x known.args.cpu.new.y
+              known.args.cpu.new.s known.args.cpu.new.p known.args.cpu.new.pc
+              ph1 known.args.cpu.new.opcode known.args.cpu.new.seq.mode
+              known.args.cpu.new.seq.op known.args.cpu.new.seq.step
+              known.args.cpu.new.ptr known.args.cpu.new.addr_lo
+              known.args.cpu.new.addr_hi known.args.cpu.new.data
+              known.args.cpu.new.crossed ik1 known.args.cpu.new.vec_nmi in
+          let lat1 : IntLatches = record {
+              nmi_prev = known.args.cpu.new.nmi_prev;
+              nmi_pending = known.args.cpu.new.nmi_pending;
+              irq_line = known.args.cpu.new.irq_line;
+              run_nmi = known.args.cpu.new.run_nmi;
+              run_irq = known.args.cpu.new.run_irq;
+              reset_prev = known.args.cpu.new.reset_prev;
+          } in
+          let cmid : Core = record c0 { phase = PhFetch; step = 0 } in
+          let hmid : cmid ≡ exec_clock c0 known.args.data =
+            sym (izy_rmw_last c0 known.args.data hm
+              (grind_qf only (way.in_default.is)) (grind_qf only (way.in_default.is))
+              (grind_qf only (way.in_default.is)) (grind_qf only (way.in_default.is))
+              (grind_qf only (way.in_default.is)) (grind_qf only (way.in_default.is))) in
+          let dec = finish_decision_spec (poll_spec lat0 c0.p) cmid.int_kind cmid.vec_nmi in
+          let hfin :
+              (c1 ≡ record cmid {
+                  phase = dec.phase;
+                  int_kind = dec.int_kind;
+                  vec_nmi = dec.vec_nmi;
+                  step = 0;
+                })
+              × (lat1.nmi_prev ≡ dec.latches.nmi_prev)
+              × (lat1.nmi_pending ≡ dec.latches.nmi_pending)
+              × (lat1.irq_line ≡ dec.latches.irq_line)
+              × (lat1.run_nmi ≡ dec.latches.run_nmi)
+              × (lat1.run_irq ≡ dec.latches.run_irq)
+              × (known.args.cpu.new.reset_prev ≡ known.args.cpu.old.reset_prev) =
+            grind_qf only (way.poll.ensures.value, way.finish_instruction.ensures.value)
+              steps 12800000 in
+          live_exec_ok_of_finish c0 lat0 cmid c1 lat1 known.args.data
+            known.args.cpu.old.reset_prev known.args.cpu.new.reset_prev
+            (grind_qf only hm) hmid refl hfin hok
     ]
 
 -- ---- Special modes ----
@@ -1069,8 +1228,38 @@ pub impl-Cpu-clock-returns-then-not-write-clause-live {𝓁}
 unfolding cpu_clock_live_refines
 impl-Cpu-clock-returns-then-not-write-clause-live known = λ h.
     let hp = cpu_pins_exact_elim _ _ _ _ known.pins.ensures.value.1 in
+    let old = known.args.self.old in
+    let lines = known.args.lines in
     let hsl = known.sample_lines-then-not-write.ensures.value in
-    grind_qf (h, known.if-not-rdy.is, known.if-not-write.is, hp.2, hsl)
+    let hlive : abs_live_cpu known.args.self.new ≡ held_live old lines =
+      elim known.if-executing.branch [
+        | inl way ↦
+            let hph : old.phase ≡ Exec =
+              grind_qf only (known.match-phase.branch, way.if-executing.is) in
+            let hnew : known.args.self.new ≡ held_exec_cpu old lines =
+              way.hold_exec.ensures.value
+              ∙ ap exec_held (way.hold_irq.ensures.value ∙ ap (irq_held old.irq_line) hsl) in
+            ap (λ (c : Cpu). abs_live_cpu c) hnew ∙ held_exec_live old lines hph
+        | inr way ↦
+            let hph : old.phase ≡ Exec → ⊥ =
+              λ h. grind_qf only (known.match-phase.branch, way.if-executing.is, h) in
+            let hnew : known.args.self.new ≡ held_other_cpu old lines =
+              way.hold_vector.ensures.value ∙ ap vector_held hsl in
+            ap (λ (c : Cpu). abs_live_cpu c) hnew ∙ held_other_live old lines hph
+      ] in
+    let hheld : live_step_granted (abs_cpu old) (lines_state_of lines) ≡ false =
+      grind_qf only (known.if-not-rdy.is, known.if-not-write.is, hp.2) in
+    let hstep = live_step_held (abs_live_cpu old) known.args.data (lines_state_of lines) hheld in
+    let hlat : lat_of_cpu known.args.self.new
+        ≡ hold_lat (abs_cpu old) (lat_of_cpu old) (lines_state_of lines) =
+      ap (λ (r : LiveCpu). r.lat) hlive
+      ∙ (λ i. record (hold_lat (abs_cpu old) (lat_of_cpu old) (lines_state_of lines)) {
+           reset_prev = (h.0 ∙ sym h.1) i;
+         }) in
+    (ap (λ (r : LiveCpu). r.core) hlive ∙ sym (ap (λ (r : LiveCpu). r.core) hstep),
+     hlat ∙ sym (ap (λ (r : LiveCpu). r.lat) hstep),
+     λ hph1. ap (λ (r : LiveCpu). is_official_exec r.core.mode r.core.op) hlive
+        ∙ h.3 (sym (ap (λ (r : LiveCpu). r.core.phase) hlive) ∙ hph1))
 
 pub impl-Cpu-clock-returns-clause-live {𝓁}
     : impl-Cpu-clock-returns-clause-live-goal {𝓁}

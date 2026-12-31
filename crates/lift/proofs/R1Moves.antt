@@ -1,0 +1,1003 @@
+-- A dummy read whose address moves while it is held: `hold_moves` and `hold_moved` in
+-- crates/cpu/specs/CycleStep.antt. `grant` in specs/R1.antt counts such a read in the first of
+-- its held cycles. What that needs to know about the CPU stands here.
+-- 1. After a granted cycle no read has moved (`settled`).
+-- 2. A held cycle moves each read that can move, and moves it once (`moves-once`, `rests`).
+-- 3. Only an instruction has such a read, and it is no write (`aside`, `moved-read`,
+--    `moves-read`).
+-- 4. Where nothing moves, a held cycle changes neither the pins nor what the grant does
+--    (`same-step`).
+-- 5. Where a read moves, its grant leaves what a grant without the hold would have left
+--    (`same-end`).
+-- The last two need that an index was added to a byte (`Neat`), as in every run.
+-- docs/semantics-cpu.md, "What a held read does"
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from Rattle.cpu.specs.BoundaryFacts use live_core_eq, need_crossed
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuPhase, PhExec, PhFetch, PhInterrupt, PhJammed,
+    bus_write, core_clock_official, core_pins, exec_clock, goes_on,
+    held_addr_hi, held_crossed, held_fixes, held_moved, held_moves, held_page, held_pc, held_polls,
+    held_step, hold_addr_hi, hold_core, hold_crossed, hold_moved, hold_moves, hold_p, hold_pc,
+    hold_step, indexed_load, int_clock, is_official_exec, is_official_store, rel_target, wraps
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Bus use step_core_oracle
+from Rattle.cpu.specs.Held use
+    and_false, branch_fixes, clear_i_once, exec_writes, fixes_once, hold_exec, hold_fetch, hold_int,
+    hold_jammed, pc_once, writes_at
+from Rattle.cpu.specs.Instructions use decode_official, hi8, lo8, mode_tag, u16_of
+from Rattle.cpu.specs.Ops use FLAG_I, branch_cond, with_flag
+from Rattle.cpu.specs.RefinementFacts use exec_clock_preserves_mode_op
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from RattleGenerated.Prelude use
+    Bool, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌≡◌, ◌||◌
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff,
+    ltb-eq-true_iff
+from std.Bool use and-eq-true_iff, false≢true
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ---------------------------------------------------------------------------
+-- Choices
+-- ---------------------------------------------------------------------------
+
+pub either : (P : Core → Type 0) (b : Bool) {x y : Core} → P x → P y → P (cond b x y)
+either _ true hx _ = hx
+either _ false _ hy = hy
+
+pub either-by : (P : Core → Type 0) (b : Bool) {x y : Core} →
+    (b ≡ true → P x) → (b ≡ false → P y) → P (cond b x y)
+either-by _ true hx _ = hx refl
+either-by _ false _ hy = hy refl
+
+-- Try one mode of the 6502 and leave the others.
+by-mode : (P : ℕ → Type 0) (m k : ℕ) → P k → (eqb m k ≡ false → P m) → P m
+by-mode P m k here other = elim (cases-bit (eqb m k)) [
+    inl hit ↦ subst P (sym ((eqb-eq-true_iff m k).0 hit)) here
+  | inr miss ↦ other miss ]
+
+clash : {b : Bool} → b ≡ true → b ≡ false → ⊥
+clash on off = false≢true (sym off ∙ on)
+
+and-left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-left a b h = ((and-eq-true_iff a b).0 h).0
+
+left-off : (a b : Bool) → (a || b) ≡ false → a ≡ false
+left-off true _ h = h
+left-off false _ _ = refl
+
+right-off : (a b : Bool) → (a || b) ≡ false → b ≡ false
+right-off true _ h = absurd (false≢true (sym h))
+right-off false _ h = h
+
+-- ---------------------------------------------------------------------------
+-- 3. Only an instruction has such a read
+-- ---------------------------------------------------------------------------
+
+aside-at : (ph : CpuPhase) (c : Core) → (ph ≡ PhExec → ⊥) →
+    (hold_moves (record c { phase = ph }) ≡ false) × (hold_moved (record c { phase = ph }) ≡ false)
+unfolding hold_moves hold_moved
+aside-at PhFetch _ _ = (refl, refl)
+aside-at PhExec _ out = absurd (out refl)
+aside-at PhInterrupt _ _ = (refl, refl)
+aside-at PhJammed _ _ = (refl, refl)
+
+pub aside : (c : Core) → (c.phase ≡ PhExec → ⊥) → (hold_moves c ≡ false) × (hold_moved c ≡ false)
+aside c out = aside-at c.phase c out
+
+moves-exec : (c : Core) → c.phase ≡ PhExec →
+    hold_moves c ≡ held_moves c.mode c.step c.crossed c.addr_lo c.x c.y c.bus_data c.addr_hi c.pc
+unfolding hold_moves
+moves-exec c ph =
+    subst (λ (p : CpuPhase). hold_moves (record c { phase = p })
+            ≡ held_moves c.mode c.step c.crossed c.addr_lo c.x c.y c.bus_data c.addr_hi c.pc)
+        (sym ph) refl
+
+moved-exec : (c : Core) → c.phase ≡ PhExec →
+    hold_moved c ≡ held_moved c.mode c.step c.crossed c.addr_lo c.x c.y c.bus_data c.addr_hi c.pc
+unfolding hold_moved
+moved-exec c ph =
+    subst (λ (p : CpuPhase). hold_moved (record c { phase = p })
+            ≡ held_moved c.mode c.step c.crossed c.addr_lo c.x c.y c.bus_data c.addr_hi c.pc)
+        (sym ph) refl
+
+moved-reads : (m s lo x y offset hi pc : ℕ) (crossed : Bool) →
+    held_moved m s crossed lo x y offset hi pc ≡ true → writes_at m s ≡ false
+moved-reads m s lo x y offset hi pc crossed h = grind_qf only (h) steps 12800000
+
+moved-read-at : (ph : CpuPhase) (c : Core) → hold_moved (record c { phase = ph }) ≡ true →
+    bus_write (core_pins (record c { phase = ph })) ≡ false
+unfolding hold_moved
+moved-read-at PhFetch _ bad = absurd (false≢true bad)
+moved-read-at PhExec c h =
+    exec_writes c ∙ moved-reads c.mode c.step c.addr_lo c.x c.y c.bus_data c.addr_hi c.pc c.crossed h
+moved-read-at PhInterrupt _ bad = absurd (false≢true bad)
+moved-read-at PhJammed _ bad = absurd (false≢true bad)
+
+pub moved-read : (c : Core) → hold_moved c ≡ true → bus_write (core_pins c) ≡ false
+moved-read c h = moved-read-at c.phase c h
+
+moves-reads : (m s lo x y offset hi pc : ℕ) (crossed : Bool) →
+    held_moves m s crossed lo x y offset hi pc ≡ true → writes_at m s ≡ false
+moves-reads m s lo x y offset hi pc crossed h = grind_qf only (h) steps 12800000
+
+moves-read-at : (ph : CpuPhase) (c : Core) → hold_moves (record c { phase = ph }) ≡ true →
+    bus_write (core_pins (record c { phase = ph })) ≡ false
+unfolding hold_moves
+moves-read-at PhFetch _ bad = absurd (false≢true bad)
+moves-read-at PhExec c h =
+    exec_writes c ∙ moves-reads c.mode c.step c.addr_lo c.x c.y c.bus_data c.addr_hi c.pc c.crossed h
+moves-read-at PhInterrupt _ bad = absurd (false≢true bad)
+moves-read-at PhJammed _ bad = absurd (false≢true bad)
+
+pub moves-read : (c : Core) → hold_moves c ≡ true → bus_write (core_pins c) ≡ false
+moves-read c h = moves-read-at c.phase c h
+
+-- ---------------------------------------------------------------------------
+-- 1. After a granted cycle
+-- ---------------------------------------------------------------------------
+
+abbrev pub Calm : Core → Type 0
+Calm z = hold_moved z ≡ false
+
+plain-at : (ph : CpuPhase) (z : Core) →
+    held_moved z.mode z.step z.crossed z.addr_lo z.x z.y z.bus_data z.addr_hi z.pc ≡ false →
+    Calm (record z { phase = ph })
+unfolding hold_moved
+plain-at PhFetch _ _ = refl
+plain-at PhExec _ h = h
+plain-at PhInterrupt _ _ = refl
+plain-at PhJammed _ _ = refl
+
+plain : (z : Core) →
+    held_moved z.mode z.step z.crossed z.addr_lo z.x z.y z.bus_data z.addr_hi z.pc ≡ false → Calm z
+plain z h = plain-at z.phase z h
+
+fetching : (z : Core) → z.phase ≡ PhFetch → Calm z
+fetching z ph = (aside z (λ bad. grind only (ph, bad))).1
+
+serving : (z : Core) → z.phase ≡ PhInterrupt → Calm z
+serving z ph = (aside z (λ bad. grind only (ph, bad))).1
+
+-- The low byte of a sum is less than the index only if the sum leaves the page.
+one-page : (lo i : ℕ) → (ltb ((lo + i) % 256) i && not (leb 256 (lo + i))) ≡ false
+one-page lo i = elim (cases-bit (leb 256 (lo + i))) [
+    inl out ↦ ap (λ b. ltb ((lo + i) % 256) i && not b) out ∙ and_false (ltb ((lo + i) % 256) i)
+  | inr stay ↦
+        let small = (leb-eq-false_iff 256 (lo + i)).0 stay in
+        let no : ltb ((lo + i) % 256) i ≡ false =
+            (ltb-eq-false_iff ((lo + i) % 256) i).1 (omega only (small)) in
+        ap (λ b. b && not (leb 256 (lo + i))) no ]
+
+-- And if it does, the low byte is less, since the other summand is a byte.
+over-page : (lo i : ℕ) → lo < 256 → leb 256 (lo + i) ≡ true → ltb ((lo + i) % 256) i ≡ true
+over-page lo i small out =
+    let far = (leb-eq-true_iff 256 (lo + i)).0 out in
+    (ltb-eq-true_iff ((lo + i) % 256) i).1 (omega only (small, far))
+
+-- A branch into another page shows its old page in the last cycle.
+other-page : (t pc : ℕ) → eqb (hi8 t) (hi8 pc) ≡ false →
+    eqb (hi8 (u16_of (lo8 t) (hi8 pc))) (hi8 t % 256) ≡ false
+other-page t pc far =
+    let apart = (eqb-eq-false_iff (hi8 t) (hi8 pc)).0 far in
+    (eqb-eq-false_iff (hi8 (u16_of (lo8 t) (hi8 pc))) (hi8 t % 256)).1
+        (λ same. apart (omega only (same)))
+
+stay-x : (b k : Bool) → (b && not k) ≡ false → ((((b || false) || false) && not k) || false) ≡ false
+stay-x true _ h = ap (λ z. z || false) h
+stay-x false _ _ = refl
+
+stay-y : (b k : Bool) → (b && not k) ≡ false → (((b || false) && not k) || false) ≡ false
+stay-y true _ h = ap (λ z. z || false) h
+stay-y false _ _ = refl
+
+stay-ptr : (b k : Bool) → (b && not k) ≡ false → ((b && not k) || false) ≡ false
+stay-ptr _ _ h = ap (λ z. z || false) h
+
+load-x : (c : Core) (d : ℕ) → Calm (exec_clock (record c { phase = PhExec; mode = 13 }) d)
+load-x c d =
+    either Calm (eqb c.step 1) (plain _ refl)
+    (either Calm (eqb c.step 2) (plain _ refl)
+    (either Calm (eqb c.step 3) (either Calm c.crossed (plain _ refl) (fetching _ refl))
+    (either Calm (eqb c.step 0) (plain _ refl) (fetching _ refl))))
+
+load-y : (c : Core) (d : ℕ) → Calm (exec_clock (record c { phase = PhExec; mode = 16 }) d)
+load-y c d =
+    either Calm (eqb c.step 1) (plain _ refl)
+    (either Calm (eqb c.step 2) (plain _ refl)
+    (either Calm (eqb c.step 3) (either Calm c.crossed (plain _ refl) (fetching _ refl))
+    (either Calm (eqb c.step 0) (plain _ refl) (fetching _ refl))))
+
+load-ptr : (c : Core) (d : ℕ) → Calm (exec_clock (record c { phase = PhExec; mode = 22 }) d)
+load-ptr c d =
+    either Calm (eqb c.step 1) (plain _ refl)
+    (either Calm (eqb c.step 2) (plain _ refl)
+    (either Calm (eqb c.step 3) (plain _ refl)
+    (either Calm (eqb c.step 4) (either Calm c.crossed (plain _ refl) (fetching _ refl))
+    (either Calm (eqb c.step 0) (plain _ refl) (fetching _ refl)))))
+
+store-x : (c : Core) (d : ℕ) → Calm (exec_clock (record c { phase = PhExec; mode = 14 }) d)
+store-x c d =
+    either Calm (eqb c.step 1) (plain _ refl)
+    (either Calm (eqb c.step 2) (plain _ (stay-x (ltb ((c.addr_lo + c.x) % 256) c.x)
+        (leb 256 (c.addr_lo + c.x)) (one-page c.addr_lo c.x)))
+    (either Calm (eqb c.step 3) (plain _ refl) (fetching _ refl)))
+
+store-y : (c : Core) (d : ℕ) → Calm (exec_clock (record c { phase = PhExec; mode = 17 }) d)
+store-y c d =
+    either Calm (eqb c.step 1) (plain _ refl)
+    (either Calm (eqb c.step 2) (plain _ (stay-y (ltb ((c.addr_lo + c.y) % 256) c.y)
+        (leb 256 (c.addr_lo + c.y)) (one-page c.addr_lo c.y)))
+    (either Calm (eqb c.step 3) (plain _ refl) (fetching _ refl)))
+
+store-ptr : (c : Core) (d : ℕ) → Calm (exec_clock (record c { phase = PhExec; mode = 23 }) d)
+store-ptr c d =
+    either Calm (eqb c.step 1) (plain _ refl)
+    (either Calm (eqb c.step 2) (plain _ refl)
+    (either Calm (eqb c.step 3) (plain _ (stay-ptr (ltb ((c.addr_lo + c.y) % 256) c.y)
+        (leb 256 (c.addr_lo + c.y)) (one-page c.addr_lo c.y)))
+    (either Calm (eqb c.step 4) (plain _ refl) (fetching _ refl))))
+
+change-x : (c : Core) (d : ℕ) → Calm (exec_clock (record c { phase = PhExec; mode = 15 }) d)
+change-x c d =
+    either Calm (eqb c.step 1) (plain _ refl)
+    (either Calm (eqb c.step 2) (plain _ (stay-x (ltb ((c.addr_lo + c.x) % 256) c.x)
+        (leb 256 (c.addr_lo + c.x)) (one-page c.addr_lo c.x)))
+    (either Calm (eqb c.step 3) (plain _ refl)
+    (either Calm (eqb c.step 4) (plain _ refl)
+    (either Calm (eqb c.step 5) (plain _ refl) (fetching _ refl)))))
+
+change-y : (c : Core) (d : ℕ) → Calm (exec_clock (record c { phase = PhExec; mode = 18 }) d)
+change-y c d =
+    either Calm (eqb c.step 1) (plain _ refl)
+    (either Calm (eqb c.step 2) (plain _ (stay-y (ltb ((c.addr_lo + c.y) % 256) c.y)
+        (leb 256 (c.addr_lo + c.y)) (one-page c.addr_lo c.y)))
+    (either Calm (eqb c.step 3) (plain _ refl)
+    (either Calm (eqb c.step 4) (plain _ refl)
+    (either Calm (eqb c.step 5) (plain _ refl) (fetching _ refl)))))
+
+change-ptr : (c : Core) (d : ℕ) → Calm (exec_clock (record c { phase = PhExec; mode = 24 }) d)
+change-ptr c d =
+    either Calm (eqb c.step 1) (plain _ refl)
+    (either Calm (eqb c.step 2) (plain _ refl)
+    (either Calm (eqb c.step 3) (plain _ (stay-ptr (ltb ((c.addr_lo + c.y) % 256) c.y)
+        (leb 256 (c.addr_lo + c.y)) (one-page c.addr_lo c.y)))
+    (either Calm (eqb c.step 4) (plain _ refl)
+    (either Calm (eqb c.step 5) (plain _ refl)
+    (either Calm (eqb c.step 6) (plain _ refl) (fetching _ refl))))))
+
+branch : (c : Core) (d : ℕ) → Calm (exec_clock (record c { phase = PhExec; mode = 25 }) d)
+branch c d =
+    let t = rel_target c.pc c.bus_data in
+    either Calm (eqb c.step 1)
+        (either Calm (branch_cond c.op c.p) (plain _ refl) (fetching _ refl))
+    (either Calm (eqb c.step 2)
+        (either-by Calm (eqb (hi8 t) (hi8 c.pc)) (λ _. fetching _ refl)
+            (λ far. plain _ (ap (λ b. ltb c.bus_data 128 && b) (other-page t c.pc far)
+                ∙ and_false (ltb c.bus_data 128))))
+        (fetching _ refl))
+
+other-mode : (m s lo x y offset hi pc : ℕ) (crossed : Bool) →
+    eqb m 13 ≡ false → eqb m 14 ≡ false → eqb m 15 ≡ false → eqb m 16 ≡ false →
+    eqb m 17 ≡ false → eqb m 18 ≡ false → eqb m 22 ≡ false → eqb m 23 ≡ false →
+    eqb m 24 ≡ false → eqb m 25 ≡ false → held_moved m s crossed lo x y offset hi pc ≡ false
+other-mode m s lo x y offset hi pc crossed a b c d e f g h i j =
+    grind_qf only (a, b, c, d, e, f, g, h, i, j)
+
+exec-calm : (c : Core) (d : ℕ) → Calm (exec_clock (record c { phase = PhExec }) d)
+exec-calm c d =
+    let P = λ (m : ℕ). Calm (exec_clock (record c { phase = PhExec; mode = m }) d) in
+    by-mode P c.mode 13 (load-x c d) (λ n13.
+    by-mode P c.mode 14 (store-x c d) (λ n14.
+    by-mode P c.mode 15 (change-x c d) (λ n15.
+    by-mode P c.mode 16 (load-y c d) (λ n16.
+    by-mode P c.mode 17 (store-y c d) (λ n17.
+    by-mode P c.mode 18 (change-y c d) (λ n18.
+    by-mode P c.mode 22 (load-ptr c d) (λ n22.
+    by-mode P c.mode 23 (store-ptr c d) (λ n23.
+    by-mode P c.mode 24 (change-ptr c d) (λ n24.
+    by-mode P c.mode 25 (branch c d) (λ n25.
+        let z = exec_clock (record c { phase = PhExec }) d in
+        let same = (exec_clock_preserves_mode_op (record c { phase = PhExec }) d).0 in
+        plain z (subst
+            (λ (m : ℕ). held_moved m z.step z.crossed z.addr_lo z.x z.y z.bus_data z.addr_hi z.pc ≡ false)
+            (sym same)
+            (other-mode c.mode z.step z.addr_lo z.x z.y z.bus_data z.addr_hi z.pc z.crossed
+                n13 n14 n15 n16 n17 n18 n22 n23 n24 n25))))))))))))
+
+int-calm : (c : Core) (d : ℕ) → Calm (int_clock (record c { phase = PhInterrupt }) d)
+int-calm c d =
+    either Calm (eqb c.step 0) (serving _ refl)
+    (either Calm (eqb c.step 1) (serving _ refl)
+    (either Calm (eqb c.step 2) (serving _ refl)
+    (either Calm (eqb c.step 3) (serving _ refl)
+    (either Calm (eqb c.step 4) (serving _ refl)
+    (either Calm (eqb c.step 5) (serving _ refl) (fetching _ refl))))))
+
+fetch-calm : (c : Core) (d : ℕ) → Calm (core_clock_official (record c { phase = PhFetch }) d)
+fetch-calm c d = elim (decode_official d) as
+    (λ k. decode_official d ≡ k → Calm (core_clock_official (record c { phase = PhFetch }) d)) [
+      none ↦ λ miss. rw miss (fetching (record c { phase = PhFetch }) refl)
+    | some i ↦ λ hit. elim (cases-bit (eqb (mode_tag i.mode i.op) 33)) [
+          inl brk ↦ rw (hit, brk) (serving _ refl)
+        | inr run ↦ rw (hit, run) (plain _ refl) ] ] refl
+
+settled-at : (ph : CpuPhase) (c : Core) (d : ℕ) → Calm (core_clock_official (record c { phase = ph }) d)
+settled-at PhFetch c d = fetch-calm c d
+settled-at PhExec c d = exec-calm c d
+settled-at PhInterrupt c d = int-calm c d
+settled-at PhJammed c _ = (aside (record c { phase = PhJammed }) (λ bad. grind only (bad))).1
+
+pub settled : (c : Core) (d : ℕ) → Calm (core_clock_official c d)
+settled c d = settled-at c.phase c d
+
+-- ---------------------------------------------------------------------------
+-- 2. A held cycle moves each read that can move, once
+-- ---------------------------------------------------------------------------
+
+page-fixed : (pc hi : ℕ) → eqb (hi8 (u16_of (lo8 pc) hi)) (hi % 256) ≡ true
+page-fixed pc hi = (eqb-eq-true_iff (hi8 (u16_of (lo8 pc) hi)) (hi % 256)).1 (omega)
+
+no-branch : (m s : ℕ) (crossed : Bool) → held_fixes m s crossed ≡ true → eqb m 25 ≡ false
+no-branch m s crossed fix = elim (cases-bit (eqb m 25)) [
+    inl hit ↦ absurd (clash fix (branch_fixes m s crossed hit))
+  | inr miss ↦ miss ]
+
+not-going : (m s offset : ℕ) → eqb m 25 ≡ false → goes_on m s offset ≡ false
+not-going m s offset miss =
+    ap (λ b. eqb s 3 && (b && ltb offset 128)) miss ∙ and_false (eqb s 3)
+
+seen-or : (r e q : Bool) → e ≡ true → (r || e) ≡ (not q || (r || q))
+seen-or true _ true _ = refl
+seen-or true _ false _ = refl
+seen-or false _ true h = h
+seen-or false _ false h = h
+
+-- The page of a branch, with `j`, `k` and `l` for its three tests, `p` for the corrected
+-- address and `q` for the old one.
+branch-moves : (r j k l : Bool) (p q h : ℕ) → eqb (hi8 p) h ≡ true →
+    (r || ((k && (j && l)) && eqb (hi8 (cond (j && k && l) p q)) h))
+    ≡ ((false || ((k && (j && l)) && not (eqb (hi8 q) h)))
+        || (r || ((k && (j && l)) && eqb (hi8 q) h)))
+branch-moves _ _ false _ _ _ _ _ = refl
+branch-moves _ false true _ _ _ _ _ = refl
+branch-moves _ true true false _ _ _ _ = refl
+branch-moves r true true true p q h e = seen-or r (eqb (hi8 p) h) (eqb (hi8 q) h) e
+
+branch-rests : (j k l : Bool) (p q h : ℕ) → eqb (hi8 p) h ≡ true →
+    ((k && (j && l)) && not (eqb (hi8 (cond (j && k && l) p q)) h)) ≡ false
+branch-rests _ false _ _ _ _ _ = refl
+branch-rests false true _ _ _ _ _ = refl
+branch-rests true true false _ _ _ _ = refl
+branch-rests true true true _ _ _ e = ap not e
+
+-- An indexed store: `w` says that its address has left the page.
+store-moves : (z w g x q r : Bool) → g ≡ false → x ≡ true →
+    (((z && false) || (w && true)) || (g && r))
+    ≡ (((false || w) || (g && not q)) || (((z && false) || (w && not x)) || (g && q)))
+store-moves _ _ true _ _ _ bad _ = absurd (false≢true (sym bad))
+store-moves _ _ false false _ _ _ bad = absurd (false≢true bad)
+store-moves true true false true _ _ _ _ = refl
+store-moves true false false true _ _ _ _ = refl
+store-moves false true false true _ _ _ _ = refl
+store-moves false false false true _ _ _ _ = refl
+
+-- A dummy read of an indexed instruction, with `l` for `indexed_load m`.
+dummy-moves : (l : Bool) (m s lo x y offset hi hi' pc pc' : ℕ) (crossed : Bool) →
+    held_fixes m s crossed ≡ true →
+    (((eqb (cond l 0 s) 0 && l) || (wraps m (cond l 0 s) lo x y && true))
+        || (goes_on m (cond l 0 s) offset && eqb (hi8 pc') (hi' % 256)))
+    ≡ (((l || wraps m s lo x y) || (goes_on m s offset && not (eqb (hi8 pc) (hi % 256))))
+        || (((eqb s 0 && l) || (wraps m s lo x y && not crossed))
+            || (goes_on m s offset && eqb (hi8 pc) (hi % 256))))
+dummy-moves true _ _ _ _ _ _ _ _ _ _ _ _ = refl
+dummy-moves false m s lo x y offset hi hi' pc pc' crossed fix =
+    let on = ((and-eq-true_iff crossed
+        (((eqb m 13 || eqb m 14 || eqb m 15 || eqb m 16 || eqb m 17 || eqb m 18) && eqb s 3)
+            || ((eqb m 22 || eqb m 23 || eqb m 24) && eqb s 4))).0 fix).0 in
+    store-moves (eqb s 0) (wraps m s lo x y) (goes_on m s offset) crossed
+        (eqb (hi8 pc) (hi % 256)) (eqb (hi8 pc') (hi' % 256))
+        (not-going m s offset (no-branch m s crossed fix)) on
+
+moved-rule : (m op s a x y lo offset hi pc : ℕ) (crossed : Bool) →
+    held_moved m (held_step m s crossed) (held_crossed m s crossed) lo x y offset
+        (held_addr_hi m op s a x y hi crossed) (held_pc m s offset hi pc)
+    ≡ (held_moves m s crossed lo x y offset hi pc || held_moved m s crossed lo x y offset hi pc)
+moved-rule m op s a x y lo offset hi pc crossed = go (held_fixes m s crossed) refl
+  where
+    go : (b : Bool) → held_fixes m s crossed ≡ b →
+        held_moved m (cond (b && (eqb m 13 || eqb m 16 || eqb m 22)) 0 s) (cond b false crossed)
+            lo x y offset
+            (cond b (cond (eqb m 14 || eqb m 17 || eqb m 23)
+                (held_page op a x y ((hi + 1) % 256)) ((hi + 1) % 256)) hi)
+            (held_pc m s offset hi pc)
+        ≡ (((b && (indexed_load m || wraps m s lo x y))
+                || (goes_on m s offset && not (eqb (hi8 pc) (hi % 256))))
+            || held_moved m s crossed lo x y offset hi pc)
+    go false _ =
+        branch-moves ((eqb s 0 && indexed_load m) || (wraps m s lo x y && not crossed))
+            (eqb m 25) (eqb s 3) (ltb offset 128) (u16_of (lo8 pc) hi) pc (hi % 256)
+            (page-fixed pc hi)
+    go true fix =
+        dummy-moves (indexed_load m) m s lo x y offset hi
+            (cond (eqb m 14 || eqb m 17 || eqb m 23)
+                (held_page op a x y ((hi + 1) % 256)) ((hi + 1) % 256))
+            pc (held_pc m s offset hi pc) crossed fix
+
+moves-once-at : (ph : CpuPhase) (c : Core) →
+    hold_moved (hold_core (record c { phase = ph }))
+    ≡ (hold_moves (record c { phase = ph }) || hold_moved (record c { phase = ph }))
+unfolding hold_moves hold_moved hold_p hold_pc hold_step hold_addr_hi hold_crossed
+moves-once-at PhFetch _ = refl
+moves-once-at PhExec c =
+    moved-rule c.mode c.op c.step c.a c.x c.y c.addr_lo c.bus_data c.addr_hi c.pc c.crossed
+moves-once-at PhInterrupt _ = refl
+moves-once-at PhJammed _ = refl
+
+pub moves-once : (c : Core) → hold_moved (hold_core c) ≡ (hold_moves c || hold_moved c)
+moves-once c = moves-once-at c.phase c
+
+rest-rule : (m op s a x y offset hi pc : ℕ) (crossed : Bool) →
+    (goes_on m (held_step m s crossed) offset
+        && not (eqb (hi8 (held_pc m s offset hi pc)) (held_addr_hi m op s a x y hi crossed % 256)))
+    ≡ false
+rest-rule m op s a x y offset hi pc crossed = go (held_fixes m s crossed) refl
+  where
+    go : (b : Bool) → held_fixes m s crossed ≡ b →
+        (goes_on m (cond (b && (eqb m 13 || eqb m 16 || eqb m 22)) 0 s) offset
+            && not (eqb (hi8 (held_pc m s offset hi pc))
+                (cond b (cond (eqb m 14 || eqb m 17 || eqb m 23)
+                    (held_page op a x y ((hi + 1) % 256)) ((hi + 1) % 256)) hi % 256)))
+        ≡ false
+    go false _ =
+        branch-rests (eqb m 25) (eqb s 3) (ltb offset 128) (u16_of (lo8 pc) hi) pc (hi % 256)
+            (page-fixed pc hi)
+    go true fix =
+        ap (λ b. b && not (eqb (hi8 (held_pc m s offset hi pc))
+                (cond (eqb m 14 || eqb m 17 || eqb m 23)
+                    (held_page op a x y ((hi + 1) % 256)) ((hi + 1) % 256) % 256)))
+            (not-going m (cond (eqb m 13 || eqb m 16 || eqb m 22) 0 s) offset
+                (no-branch m s crossed fix))
+
+rests-at : (ph : CpuPhase) (c : Core) → hold_moves (hold_core (record c { phase = ph })) ≡ false
+unfolding hold_moves hold_p hold_pc hold_step hold_addr_hi hold_crossed
+rests-at PhFetch _ = refl
+rests-at PhExec c =
+    let s = held_step c.mode c.step c.crossed in
+    let hi = held_addr_hi c.mode c.op c.step c.a c.x c.y c.addr_hi c.crossed in
+    let pc = held_pc c.mode c.step c.bus_data c.addr_hi c.pc in
+    ap (λ b. (b && (indexed_load c.mode || wraps c.mode s c.addr_lo c.x c.y))
+            || (goes_on c.mode s c.bus_data && not (eqb (hi8 pc) (hi % 256))))
+        (fixes_once c.mode c.step c.crossed)
+    ∙ rest-rule c.mode c.op c.step c.a c.x c.y c.bus_data c.addr_hi c.pc c.crossed
+rests-at PhInterrupt _ = refl
+rests-at PhJammed _ = refl
+
+pub rests : (c : Core) → hold_moves (hold_core c) ≡ false
+rests c = rests-at c.phase c
+
+-- A read that can still move has not moved.
+first-rule : (m s lo x y offset hi pc : ℕ) (crossed : Bool) →
+    held_moves m s crossed lo x y offset hi pc ≡ true →
+    held_moved m s crossed lo x y offset hi pc ≡ false
+first-rule m s lo x y offset hi pc crossed h = grind_qf only (h) steps 12800000
+
+first-at : (ph : CpuPhase) (c : Core) →
+    hold_moves (record c { phase = ph }) ≡ true → hold_moved (record c { phase = ph }) ≡ false
+unfolding hold_moves hold_moved
+first-at PhFetch _ _ = refl
+first-at PhExec c h =
+    first-rule c.mode c.step c.addr_lo c.x c.y c.bus_data c.addr_hi c.pc c.crossed h
+first-at PhInterrupt _ _ = refl
+first-at PhJammed _ _ = refl
+
+pub first-move : (c : Core) → hold_moves c ≡ true → hold_moved c ≡ false
+first-move c h = first-at c.phase c h
+
+-- ---------------------------------------------------------------------------
+-- What holds of the registers in every run
+-- ---------------------------------------------------------------------------
+
+-- The cycle in which an index is added to the low byte of an address, if a write follows.
+abbrev pub adds : ℕ → ℕ → Bool
+adds m s =
+    (eqb s 2 && (eqb m 14 || eqb m 15 || eqb m 17 || eqb m 18))
+    || (eqb s 3 && (eqb m 23 || eqb m 24))
+
+-- An address that left its page shows it in its low byte.
+pub record Neat (c : Core) : Type 0 where
+    pub page : c.phase ≡ PhExec → held_fixes c.mode c.step c.crossed ≡ true →
+        (indexed_load c.mode || wraps c.mode c.step c.addr_lo c.x c.y) ≡ true
+    pub byte : c.phase ≡ PhExec → adds c.mode c.step ≡ true → c.addr_lo < 256
+
+-- The instruction is an official one, and `CLI` has its own mode.
+pub record Decoded (c : Core) : Type 0 where
+    pub official : c.phase ≡ PhExec → is_official_exec c.mode c.op ≡ true
+    pub clear : c.phase ≡ PhExec → eqb c.op 53 ≡ true → eqb c.mode 0 ≡ true
+
+pub record Sound (c : Core) : Type 0 where
+    pub legal : Decoded c
+    pub neat : Neat c
+
+never : (b : Bool) → (b && false) ≡ true → ⊥
+never b h = false≢true (sym (and_false b) ∙ h)
+
+pub elsewhere : (z : Core) → (z.phase ≡ PhExec → ⊥) → Neat z
+elsewhere z out = record { page = λ ph. absurd (out ph); byte = λ ph. absurd (out ph) }
+
+not-now : (m s : ℕ) (x : Bool) → eqb s 3 ≡ false → eqb s 4 ≡ false → held_fixes m s x ≡ false
+not-now m s x three four =
+    let one = eqb m 13 || eqb m 14 || eqb m 15 || eqb m 16 || eqb m 17 || eqb m 18 in
+    let two = eqb m 22 || eqb m 23 || eqb m 24 in
+    ap (λ b. x && ((one && b) || (two && eqb s 4))) three
+    ∙ ap (λ b. x && ((one && false) || (two && b))) four
+    ∙ ap (λ b. x && (b || (two && false))) (and_false one)
+    ∙ ap (λ b. x && (false || b)) (and_false two)
+    ∙ and_false x
+
+-- A cycle that corrects no page and adds no index.
+at-rest : (z : Core) → eqb z.step 3 ≡ false → eqb z.step 4 ≡ false →
+    (adds z.mode z.step ≡ true → z.addr_lo < 256) → Neat z
+at-rest z three four small = record {
+    page = λ _ fix. absurd (clash fix (not-now z.mode z.step z.crossed three four));
+    byte = λ _. small
+}
+
+-- The cycle after an index was added: the page is still the old one.
+summed : (z : Core) → (adds z.mode z.step ≡ false) →
+    (held_fixes z.mode z.step z.crossed ≡ true →
+        (indexed_load z.mode || wraps z.mode z.step z.addr_lo z.x z.y) ≡ true) → Neat z
+summed z plain page = record { page = λ _. page; byte = λ _ add. absurd (clash add plain) }
+
+neat14 : (c : Core) (d : ℕ) → d < 256 → Neat (record c { phase = PhExec; mode = 14 }) →
+    Neat (exec_clock (record c { phase = PhExec; mode = 14 }) d)
+neat14 c d byte neat =
+    either Neat (eqb c.step 1) (at-rest _ refl refl (λ _. byte))
+    (either-by Neat (eqb c.step 2)
+        (λ two. summed _ refl (λ fix. ap (λ b. (b || false) || false) (over-page c.addr_lo c.x
+            (neat.byte refl (ap (λ b. (b && true) || (eqb c.step 3 && false)) two))
+            (and-left (leb 256 (c.addr_lo + c.x)) true fix))))
+        (λ _. either Neat (eqb c.step 3) (summed _ refl (λ fix. absurd (never c.crossed fix)))
+            (elsewhere _ (λ bad. grind only (bad)))))
+
+neat17 : (c : Core) (d : ℕ) → d < 256 → Neat (record c { phase = PhExec; mode = 17 }) →
+    Neat (exec_clock (record c { phase = PhExec; mode = 17 }) d)
+neat17 c d byte neat =
+    either Neat (eqb c.step 1) (at-rest _ refl refl (λ _. byte))
+    (either-by Neat (eqb c.step 2)
+        (λ two. summed _ refl (λ fix. ap (λ b. b || false) (over-page c.addr_lo c.y
+            (neat.byte refl (ap (λ b. (b && true) || (eqb c.step 3 && false)) two))
+            (and-left (leb 256 (c.addr_lo + c.y)) true fix))))
+        (λ _. either Neat (eqb c.step 3) (summed _ refl (λ fix. absurd (never c.crossed fix)))
+            (elsewhere _ (λ bad. grind only (bad)))))
+
+neat15 : (c : Core) (d : ℕ) → d < 256 → Neat (record c { phase = PhExec; mode = 15 }) →
+    Neat (exec_clock (record c { phase = PhExec; mode = 15 }) d)
+neat15 c d byte neat =
+    either Neat (eqb c.step 1) (at-rest _ refl refl (λ _. byte))
+    (either-by Neat (eqb c.step 2)
+        (λ two. summed _ refl (λ fix. ap (λ b. (b || false) || false) (over-page c.addr_lo c.x
+            (neat.byte refl (ap (λ b. (b && true) || (eqb c.step 3 && false)) two))
+            (and-left (leb 256 (c.addr_lo + c.x)) true fix))))
+        (λ _. either Neat (eqb c.step 3) (summed _ refl (λ fix. absurd (never c.crossed fix)))
+        (either Neat (eqb c.step 4) (at-rest _ refl refl (λ bad. absurd (false≢true bad)))
+        (either Neat (eqb c.step 5) (at-rest _ refl refl (λ bad. absurd (false≢true bad)))
+            (elsewhere _ (λ bad. grind only (bad)))))))
+
+neat18 : (c : Core) (d : ℕ) → d < 256 → Neat (record c { phase = PhExec; mode = 18 }) →
+    Neat (exec_clock (record c { phase = PhExec; mode = 18 }) d)
+neat18 c d byte neat =
+    either Neat (eqb c.step 1) (at-rest _ refl refl (λ _. byte))
+    (either-by Neat (eqb c.step 2)
+        (λ two. summed _ refl (λ fix. ap (λ b. b || false) (over-page c.addr_lo c.y
+            (neat.byte refl (ap (λ b. (b && true) || (eqb c.step 3 && false)) two))
+            (and-left (leb 256 (c.addr_lo + c.y)) true fix))))
+        (λ _. either Neat (eqb c.step 3) (summed _ refl (λ fix. absurd (never c.crossed fix)))
+        (either Neat (eqb c.step 4) (at-rest _ refl refl (λ bad. absurd (false≢true bad)))
+        (either Neat (eqb c.step 5) (at-rest _ refl refl (λ bad. absurd (false≢true bad)))
+            (elsewhere _ (λ bad. grind only (bad)))))))
+
+neat23 : (c : Core) (d : ℕ) → d < 256 → Neat (record c { phase = PhExec; mode = 23 }) →
+    Neat (exec_clock (record c { phase = PhExec; mode = 23 }) d)
+neat23 c d byte neat =
+    either Neat (eqb c.step 1) (at-rest _ refl refl (λ bad. absurd (false≢true bad)))
+    (either Neat (eqb c.step 2)
+        (record { page = λ _ fix. absurd (never c.crossed fix); byte = λ _ _. byte })
+    (either-by Neat (eqb c.step 3)
+        (λ three. summed _ refl (λ fix. over-page c.addr_lo c.y
+            (neat.byte refl (ap (λ b. (eqb c.step 2 && false) || (b && true)) three
+                ∙ ap (λ b. b || true) (and_false (eqb c.step 2))))
+            (and-left (leb 256 (c.addr_lo + c.y)) true fix)))
+        (λ _. either Neat (eqb c.step 4) (at-rest _ refl refl (λ bad. absurd (false≢true bad)))
+            (elsewhere _ (λ bad. grind only (bad))))))
+
+neat24 : (c : Core) (d : ℕ) → d < 256 → Neat (record c { phase = PhExec; mode = 24 }) →
+    Neat (exec_clock (record c { phase = PhExec; mode = 24 }) d)
+neat24 c d byte neat =
+    either Neat (eqb c.step 1) (at-rest _ refl refl (λ bad. absurd (false≢true bad)))
+    (either Neat (eqb c.step 2)
+        (record { page = λ _ fix. absurd (never c.crossed fix); byte = λ _ _. byte })
+    (either-by Neat (eqb c.step 3)
+        (λ three. summed _ refl (λ fix. over-page c.addr_lo c.y
+            (neat.byte refl (ap (λ b. (eqb c.step 2 && false) || (b && true)) three
+                ∙ ap (λ b. b || true) (and_false (eqb c.step 2))))
+            (and-left (leb 256 (c.addr_lo + c.y)) true fix)))
+        (λ _. either Neat (eqb c.step 4) (at-rest _ refl refl (λ bad. absurd (false≢true bad)))
+        (either Neat (eqb c.step 5) (at-rest _ refl refl (λ bad. absurd (false≢true bad)))
+        (either Neat (eqb c.step 6) (at-rest _ refl refl (λ bad. absurd (false≢true bad)))
+            (elsewhere _ (λ bad. grind only (bad))))))))
+
+-- The loads need nothing, and no other mode corrects a page.
+load-page : (m s lo x y : ℕ) (crossed : Bool) →
+    eqb m 14 ≡ false → eqb m 15 ≡ false → eqb m 17 ≡ false → eqb m 18 ≡ false →
+    eqb m 23 ≡ false → eqb m 24 ≡ false → held_fixes m s crossed ≡ true →
+    (indexed_load m || wraps m s lo x y) ≡ true
+load-page m s lo x y crossed a b c d e f fix = grind_qf only (fix, a, b, c, d, e, f)
+
+no-sum : (m s : ℕ) →
+    eqb m 14 ≡ false → eqb m 15 ≡ false → eqb m 17 ≡ false → eqb m 18 ≡ false →
+    eqb m 23 ≡ false → eqb m 24 ≡ false → adds m s ≡ false
+no-sum m s a b c d e f = grind_qf only (a, b, c, d, e, f)
+
+neat-mode : (z : Core) (m : ℕ) → z.mode ≡ m →
+    eqb m 14 ≡ false → eqb m 15 ≡ false → eqb m 17 ≡ false → eqb m 18 ≡ false →
+    eqb m 23 ≡ false → eqb m 24 ≡ false → Neat z
+neat-mode z m same a b c d e f = summed z
+    (subst (λ (k : ℕ). adds k z.step ≡ false) (sym same) (no-sum m z.step a b c d e f))
+    (subst (λ (k : ℕ). held_fixes k z.step z.crossed ≡ true →
+            (indexed_load k || wraps k z.step z.addr_lo z.x z.y) ≡ true) (sym same)
+        (load-page m z.step z.addr_lo z.x z.y z.crossed a b c d e f))
+
+neat-exec : (c : Core) (d : ℕ) → d < 256 → Neat (record c { phase = PhExec }) →
+    Neat (exec_clock (record c { phase = PhExec }) d)
+neat-exec c d byte =
+    let P = λ (m : ℕ). Neat (record c { phase = PhExec; mode = m }) →
+        Neat (exec_clock (record c { phase = PhExec; mode = m }) d) in
+    by-mode P c.mode 14 (neat14 c d byte) (λ n14.
+    by-mode P c.mode 15 (neat15 c d byte) (λ n15.
+    by-mode P c.mode 17 (neat17 c d byte) (λ n17.
+    by-mode P c.mode 18 (neat18 c d byte) (λ n18.
+    by-mode P c.mode 23 (neat23 c d byte) (λ n23.
+    by-mode P c.mode 24 (neat24 c d byte) (λ n24 _.
+        neat-mode (exec_clock (record c { phase = PhExec }) d) c.mode
+            (exec_clock_preserves_mode_op (record c { phase = PhExec }) d).0
+            n14 n15 n17 n18 n23 n24))))))
+
+int-neat : (c : Core) (d : ℕ) → Neat (int_clock (record c { phase = PhInterrupt }) d)
+int-neat c d =
+    let mid = λ (z : Core) (ph : z.phase ≡ PhInterrupt). elsewhere z (λ bad. grind only (ph, bad)) in
+    either Neat (eqb c.step 0) (mid _ refl)
+    (either Neat (eqb c.step 1) (mid _ refl)
+    (either Neat (eqb c.step 2) (mid _ refl)
+    (either Neat (eqb c.step 3) (mid _ refl)
+    (either Neat (eqb c.step 4) (mid _ refl)
+    (either Neat (eqb c.step 5) (mid _ refl) (elsewhere _ (λ bad. grind only (bad))))))))
+
+fetch-neat : (c : Core) (d : ℕ) → Neat (core_clock_official (record c { phase = PhFetch }) d)
+fetch-neat c d = elim (decode_official d) as
+    (λ k. decode_official d ≡ k → Neat (core_clock_official (record c { phase = PhFetch }) d)) [
+      none ↦ λ miss. rw miss (elsewhere (record c { phase = PhFetch }) (λ bad. grind only (bad)))
+    | some i ↦ λ hit. elim (cases-bit (eqb (mode_tag i.mode i.op) 33)) [
+          inl brk ↦ rw (hit, brk) (elsewhere _ (λ bad. grind only (bad)))
+        | inr run ↦ rw (hit, run) (at-rest _ refl refl (λ bad. absurd (false≢true bad))) ] ] refl
+
+neat-at : (ph : CpuPhase) (c : Core) (d : ℕ) → d < 256 → Neat (record c { phase = ph }) →
+    Neat (core_clock_official (record c { phase = ph }) d)
+neat-at PhFetch c d _ _ = fetch-neat c d
+neat-at PhExec c d byte neat = neat-exec c d byte neat
+neat-at PhInterrupt c d _ _ = int-neat c d
+neat-at PhJammed _ _ _ neat = neat
+
+pub neat-next : (c : Core) (d : ℕ) → d < 256 → Neat c → Neat (core_clock_official c d)
+neat-next c d byte neat = neat-at c.phase c d byte neat
+
+later-adds : (b : Bool) (m s : ℕ) → adds m (cond b 0 s) ≡ true → adds m s ≡ true
+later-adds true _ _ bad = absurd (false≢true bad)
+later-adds false _ _ h = h
+
+neat-hold-at : (ph : CpuPhase) (c : Core) → Neat (record c { phase = ph }) →
+    Neat (hold_core (record c { phase = ph }))
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+neat-hold-at PhFetch _ _ = elsewhere _ (λ bad. grind only (bad))
+neat-hold-at PhExec c neat = record {
+    page = λ _ fix. absurd (clash fix (fixes_once c.mode c.step c.crossed));
+    byte = λ _ add. neat.byte refl (later-adds
+        (held_fixes c.mode c.step c.crossed && (eqb c.mode 13 || eqb c.mode 16 || eqb c.mode 22))
+        c.mode c.step add)
+}
+neat-hold-at PhInterrupt _ _ = elsewhere _ (λ bad. grind only (bad))
+neat-hold-at PhJammed _ _ = elsewhere _ (λ bad. grind only (bad))
+
+pub neat-hold : (c : Core) → Neat c → Neat (hold_core c)
+neat-hold c neat = neat-hold-at c.phase c neat
+
+-- ---------------------------------------------------------------------------
+-- 4. Where nothing moves
+-- ---------------------------------------------------------------------------
+
+-- Two states with the same pins that take every byte in the same way.
+abbrev pub Same : Core → Core → Type 0
+Same a c = (core_pins a ≡ core_pins c)
+    × ((d : ℕ) → core_clock_official a d ≡ core_clock_official c d)
+
+pub same-refl : (c : Core) → Same c c
+same-refl _ = (refl, λ _. refl)
+
+pub same-trans : (a b c : Core) → Same a b → Same b c → Same a c
+same-trans _ _ _ f g = (f.0 ∙ g.0, λ d. f.1 d ∙ g.1 d)
+
+pub same-oracle : (a c : Core) → Same a c → (d : ℕ) → step_core_oracle a d ≡ step_core_oracle c d
+same-oracle a c same d = elim (core_pins c) as
+    (λ op. core_pins c ≡ op → step_core_oracle a d ≡ step_core_oracle c d) [
+        Read addr ↦ λ pin. rw (same.0 ∙ pin, pin) (ap (λ z. (Read addr, z)) (same.1 d))
+      | Write addr val ↦ λ pin. rw (same.0 ∙ pin, pin) (ap (λ z. (Write addr val, z)) (same.1 val))
+    ] refl
+
+from-same : (a c : Core) → a ≡ c → Same a c
+from-same a c eq = (ap core_pins eq, λ d. ap (λ z. core_clock_official z d) eq)
+
+-- The last read of an interrupt sequence is the same in step 7.
+last-at : (c : Core) →
+    Same (hold_core (record c { phase = PhInterrupt; step = 6 })) (record c { phase = PhInterrupt; step = 6 })
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+last-at _ = (refl, λ _. refl)
+
+last-vector : (c : Core) → c.phase ≡ PhInterrupt → eqb c.step 6 ≡ true → Same (hold_core c) c
+last-vector c ph six =
+    subst (λ (p : CpuPhase). Same (hold_core (record c { phase = p })) (record c { phase = p })) (sym ph)
+        (subst
+            (λ (s : ℕ). Same (hold_core (record c { phase = PhInterrupt; step = s }))
+                (record c { phase = PhInterrupt; step = s }))
+            (sym ((eqb-eq-true_iff c.step 6).0 six)) (last-at c))
+
+-- CLI clears the flag once more.
+cli-at : (c : Core) →
+    Same (hold_core (record c { phase = PhExec; mode = 0; op = 53 })) (record c { phase = PhExec; mode = 0; op = 53 })
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+cli-at c = (refl, λ _ i. record c {
+    phase = PhFetch; mode = 0; op = 53; step = 0;
+    p = clear_i_once c.p i;
+    addr_hi = ap (λ b. cond b ((c.addr_hi + 1) % 256) c.addr_hi) (and_false c.crossed) i;
+    crossed = ap (λ b. cond b false c.crossed) (and_false c.crossed) i
+})
+
+cli : (c : Core) → c.phase ≡ PhExec → eqb c.op 53 ≡ true → eqb c.mode 0 ≡ true → Same (hold_core c) c
+cli c ph clear none-other =
+    subst (λ (p : CpuPhase). Same (hold_core (record c { phase = p })) (record c { phase = p })) (sym ph)
+        (subst
+            (λ (m : ℕ). Same (hold_core (record c { phase = PhExec; mode = m })) (record c { phase = PhExec; mode = m }))
+            (sym ((eqb-eq-true_iff c.mode 0).0 none-other))
+            (subst
+                (λ (o : ℕ). Same (hold_core (record c { phase = PhExec; mode = 0; op = o }))
+                    (record c { phase = PhExec; mode = 0; op = o }))
+                (sym ((eqb-eq-true_iff c.op 53).0 clear)) (cli-at c)))
+
+no-fix : (f w : Bool) → (f ≡ true → w ≡ true) → (f && w) ≡ false → f ≡ false
+no-fix true _ tidy h = sym (tidy refl) ∙ h
+no-fix false _ _ _ = refl
+
+no-page : (g q : Bool) → (g && not q) ≡ false → (g && q) ≡ false → g ≡ false
+no-page true true _ h = h
+no-page true false h _ = h
+no-page false _ _ _ = refl
+
+three-tests : (j k l : Bool) → (k && (j && l)) ≡ false → (j && k && l) ≡ false
+three-tests true true _ h = h
+three-tests true false _ _ = refl
+three-tests false _ _ _ = refl
+
+exec-same : (c : Core) → c.phase ≡ PhExec → Sound c →
+    hold_moves c ≡ false → hold_moved c ≡ false → Same (hold_core c) c
+exec-same c ph sound still fresh =
+    let m = c.mode in
+    let s = c.step in
+    let page = eqb (hi8 c.pc) (c.addr_hi % 256) in
+    let on = goes_on m s c.bus_data in
+    let out = indexed_load m || wraps m s c.addr_lo c.x c.y in
+    let past = (eqb s 0 && indexed_load m) || (wraps m s c.addr_lo c.x c.y && not c.crossed) in
+    let quiet : ((held_fixes m s c.crossed && out) || (on && not page)) ≡ false =
+        sym (moves-exec c ph) ∙ still in
+    let rest : (past || (on && page)) ≡ false = sym (moved-exec c ph) ∙ fresh in
+    let fix : held_fixes m s c.crossed ≡ false =
+        no-fix (held_fixes m s c.crossed) out (sound.neat.page ph)
+            (left-off (held_fixes m s c.crossed && out) (on && not page) quiet) in
+    let off : on ≡ false =
+        no-page on page (right-off (held_fixes m s c.crossed && out) (on && not page) quiet)
+            (right-off past (on && page) rest) in
+    let way = three-tests (eqb m 25) (eqb s 3) (ltb c.bus_data 128) off in
+    elim (cases-bit (held_polls m s c.crossed && eqb c.op 53)) [
+      inl poll ↦
+        let clear = ((and-eq-true_iff (held_polls m s c.crossed) (eqb c.op 53)).0 poll).1 in
+        cli c ph clear (sound.legal.clear ph clear)
+    | inr none-such ↦ from-same (hold_core c) c (hold_exec c ph fix way none-such) ]
+
+pub same-step : (c : Core) → Sound c → hold_moves c ≡ false → hold_moved c ≡ false →
+    Same (hold_core c) c
+same-step c sound still fresh =
+    elim c.phase as (λ ph. c.phase ≡ ph → Same (hold_core c) c) [
+        PhFetch ↦ λ ph. from-same (hold_core c) c (hold_fetch c ph)
+      | PhExec ↦ λ ph. exec-same c ph sound still fresh
+      | PhInterrupt ↦ λ ph. elim (cases-bit (eqb c.step 6)) [
+            inl six ↦ last-vector c ph six
+          | inr other ↦ from-same (hold_core c) c (hold_int c ph other) ]
+      | PhJammed ↦ λ ph. from-same (hold_core c) c (hold_jammed c ph) ] refl
+
+-- ---------------------------------------------------------------------------
+-- 5. Where a read moves
+-- ---------------------------------------------------------------------------
+
+-- Whether the sum left its page is not asked again.
+forgets-at : (ph : CpuPhase) (u : Core) (k : Bool) → need_crossed u ≡ false →
+    live_core_eq (record u { phase = ph; crossed = k }) (record u { phase = ph })
+forgets-at PhFetch _ _ _ = (refl, refl, refl, refl)
+forgets-at PhExec _ _ off =
+    (refl, refl, refl, (refl, refl, refl, λ _. refl, λ _. refl, λ _. refl,
+        λ on. absurd (clash on off), λ _. refl))
+forgets-at PhInterrupt _ _ _ = (refl, refl, (refl, refl), (refl, λ _. refl))
+forgets-at PhJammed _ _ _ = (refl, refl, refl, refl)
+
+forgets : (u : Core) (k : Bool) → need_crossed u ≡ false → live_core_eq (record u { crossed = k }) u
+forgets u k off = forgets-at u.phase u k off
+
+abbrev pub Ends : Core → Type 0
+Ends c = (d e : ℕ) → live_core_eq (core_clock_official (hold_core c) d) (core_clock_official c e)
+
+end-load-x : (c : Core) → Ends (record c { phase = PhExec; mode = 13; step = 3; crossed = true })
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+end-load-x c = λ _ e. forgets
+    (core_clock_official (record c { phase = PhExec; mode = 13; step = 3; crossed = true }) e) false refl
+
+end-load-y : (c : Core) → Ends (record c { phase = PhExec; mode = 16; step = 3; crossed = true })
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+end-load-y c = λ _ e. forgets
+    (core_clock_official (record c { phase = PhExec; mode = 16; step = 3; crossed = true }) e) false refl
+
+end-load-ptr : (c : Core) → Ends (record c { phase = PhExec; mode = 22; step = 4; crossed = true })
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+end-load-ptr c = λ _ e. forgets
+    (core_clock_official (record c { phase = PhExec; mode = 22; step = 4; crossed = true }) e) false refl
+
+end-change-x : (c : Core) → Ends (record c { phase = PhExec; mode = 15; step = 3; crossed = true })
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+end-change-x c = λ _ e. forgets
+    (core_clock_official (record c { phase = PhExec; mode = 15; step = 3; crossed = true }) e) false refl
+
+end-change-y : (c : Core) → Ends (record c { phase = PhExec; mode = 18; step = 3; crossed = true })
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+end-change-y c = λ _ e. forgets
+    (core_clock_official (record c { phase = PhExec; mode = 18; step = 3; crossed = true }) e) false refl
+
+end-change-ptr : (c : Core) → Ends (record c { phase = PhExec; mode = 24; step = 4; crossed = true })
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+end-change-ptr c = λ _ e. forgets
+    (core_clock_official (record c { phase = PhExec; mode = 24; step = 4; crossed = true }) e) false refl
+
+-- The official stores leave the page as it is. Only the unstable ones put their byte into it.
+plain-page : (op a x y page : ℕ) → is_official_store op ≡ true → held_page op a x y page ≡ page
+plain-page op a x y page store = grind_qf only (store)
+
+end-store-x : (c : Core) → is_official_store c.op ≡ true →
+    Ends (record c { phase = PhExec; mode = 14; step = 3; crossed = true })
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+end-store-x c store = λ _ e.
+    let u = core_clock_official (record c { phase = PhExec; mode = 14; step = 3; crossed = true }) e in
+    subst (λ (page : ℕ). live_core_eq (record u { addr_hi = page; crossed = false }) u)
+        (sym (plain-page c.op c.a c.x c.y ((c.addr_hi + 1) % 256) store)) (forgets u false refl)
+
+end-store-y : (c : Core) → is_official_store c.op ≡ true →
+    Ends (record c { phase = PhExec; mode = 17; step = 3; crossed = true })
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+end-store-y c store = λ _ e.
+    let u = core_clock_official (record c { phase = PhExec; mode = 17; step = 3; crossed = true }) e in
+    subst (λ (page : ℕ). live_core_eq (record u { addr_hi = page; crossed = false }) u)
+        (sym (plain-page c.op c.a c.x c.y ((c.addr_hi + 1) % 256) store)) (forgets u false refl)
+
+end-store-ptr : (c : Core) → is_official_store c.op ≡ true →
+    Ends (record c { phase = PhExec; mode = 23; step = 4; crossed = true })
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+end-store-ptr c store = λ _ e.
+    let u = core_clock_official (record c { phase = PhExec; mode = 23; step = 4; crossed = true }) e in
+    subst (λ (page : ℕ). live_core_eq (record u { addr_hi = page; crossed = false }) u)
+        (sym (plain-page c.op c.a c.x c.y ((c.addr_hi + 1) % 256) store)) (forgets u false refl)
+
+-- The last cycle of a branch gives the corrected address, held or not.
+branch-held : (c : Core) → eqb c.op 53 ≡ false → ltb c.bus_data 128 ≡ true →
+    hold_core (record c { phase = PhExec; mode = 25; step = 3 })
+    ≡ record c { phase = PhExec; mode = 25; step = 3; pc = u16_of (lo8 c.pc) c.addr_hi }
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+branch-held c other forward = λ i. record c {
+    phase = PhExec; mode = 25;
+    p = ap (λ b. cond b (with_flag c.p FLAG_I false) c.p) other i;
+    pc = ap (λ b. cond b (u16_of (lo8 c.pc) c.addr_hi) c.pc) forward i;
+    step = ap (λ b. cond (b && false) 0 3) (and_false c.crossed) i;
+    addr_hi = ap (λ b. cond b ((c.addr_hi + 1) % 256) c.addr_hi) (and_false c.crossed) i;
+    crossed = ap (λ b. cond b false c.crossed) (and_false c.crossed) i
+}
+
+end-branch : (c : Core) → eqb c.op 53 ≡ false → ltb c.bus_data 128 ≡ true →
+    Ends (record c { phase = PhExec; mode = 25; step = 3 })
+end-branch c other forward = λ d e.
+    let b = record c { phase = PhExec; mode = 25; step = 3 } in
+    let u = core_clock_official b e in
+    let once : core_clock_official (hold_core b) d ≡ u =
+        ap (λ z. core_clock_official z d) (branch-held c other forward)
+        ∙ ap (λ (v : ℕ). record c { phase = PhFetch; mode = 25; step = 0; pc = v }) (pc_once c.pc c.addr_hi) in
+    subst (λ z. live_core_eq z u) (sym once) (forgets u c.crossed refl)
+
+-- One mode, one step and an address that left its page.
+at-page : (P : ℕ → ℕ → Bool → Type 0) (m s : ℕ) (x : Bool) (k j : ℕ) → P k j true →
+    eqb m k ≡ true → eqb s j ≡ true → x ≡ true → P m s x
+at-page P m s x k j here mode step on =
+    subst (λ (v : ℕ). P v s x) (sym ((eqb-eq-true_iff m k).0 mode))
+        (subst (λ (v : ℕ). P k v x) (sym ((eqb-eq-true_iff s j).0 step))
+            (subst (λ (v : Bool). P k j v) (sym on) here))
+
+store-op : (m op : ℕ) → is_official_exec m op ≡ true →
+    (eqb m 14 || eqb m 17 || eqb m 23) ≡ true → is_official_store op ≡ true
+store-op m op ok mode = grind_qf only (ok, mode)
+
+branch-op : (m op : ℕ) → is_official_exec m op ≡ true → eqb m 25 ≡ true → eqb op 53 ≡ false
+branch-op m op ok mode = grind_qf only (ok, mode)
+
+end-dummy : (c : Core) → is_official_exec c.mode c.op ≡ true →
+    held_fixes c.mode c.step c.crossed ≡ true → Ends (record c { phase = PhExec })
+end-dummy c ok fix =
+    let P = λ (m s : ℕ) (x : Bool). Ends (record c { phase = PhExec; mode = m; step = s; crossed = x }) in
+    let on : c.crossed ≡ true = grind_qf only (fix) in
+    let run = λ (k j : ℕ). at-page P c.mode c.step c.crossed k j in
+    elim (cases-bit (eqb c.mode 13)) [ inl m13 ↦ run 13 3 (end-load-x c) m13 (grind_qf only (fix, m13)) on
+    | inr n13 ↦ elim (cases-bit (eqb c.mode 14)) [
+        inl m14 ↦ run 14 3 (end-store-x c (store-op c.mode c.op ok (grind_qf only (m14)))) m14
+            (grind_qf only (fix, m14)) on
+    | inr n14 ↦ elim (cases-bit (eqb c.mode 15)) [
+        inl m15 ↦ run 15 3 (end-change-x c) m15 (grind_qf only (fix, m15)) on
+    | inr n15 ↦ elim (cases-bit (eqb c.mode 16)) [
+        inl m16 ↦ run 16 3 (end-load-y c) m16 (grind_qf only (fix, m16)) on
+    | inr n16 ↦ elim (cases-bit (eqb c.mode 17)) [
+        inl m17 ↦ run 17 3 (end-store-y c (store-op c.mode c.op ok (grind_qf only (m17)))) m17
+            (grind_qf only (fix, m17)) on
+    | inr n17 ↦ elim (cases-bit (eqb c.mode 18)) [
+        inl m18 ↦ run 18 3 (end-change-y c) m18 (grind_qf only (fix, m18)) on
+    | inr n18 ↦ elim (cases-bit (eqb c.mode 22)) [
+        inl m22 ↦ run 22 4 (end-load-ptr c) m22 (grind_qf only (fix, m22)) on
+    | inr n22 ↦ elim (cases-bit (eqb c.mode 23)) [
+        inl m23 ↦ run 23 4 (end-store-ptr c (store-op c.mode c.op ok (grind_qf only (m23)))) m23
+            (grind_qf only (fix, m23)) on
+    | inr n23 ↦ elim (cases-bit (eqb c.mode 24)) [
+        inl m24 ↦ run 24 4 (end-change-ptr c) m24 (grind_qf only (fix, m24)) on
+    | inr n24 ↦ absurd (grind_qf only (fix, n13, n14, n15, n16, n17, n18, n22, n23, n24))
+    ] ] ] ] ] ] ] ] ]
+
+end-going : (c : Core) → is_official_exec c.mode c.op ≡ true →
+    goes_on c.mode c.step c.bus_data ≡ true → Ends (record c { phase = PhExec })
+end-going c ok on =
+    let tests = (and-eq-true_iff (eqb c.step 3) (eqb c.mode 25 && ltb c.bus_data 128)).0 on in
+    let more = (and-eq-true_iff (eqb c.mode 25) (ltb c.bus_data 128)).0 tests.1 in
+    subst (λ (m : ℕ). Ends (record c { phase = PhExec; mode = m })) (sym ((eqb-eq-true_iff c.mode 25).0 more.0))
+        (subst (λ (s : ℕ). Ends (record c { phase = PhExec; mode = 25; step = s }))
+            (sym ((eqb-eq-true_iff c.step 3).0 tests.0))
+            (end-branch c (branch-op c.mode c.op ok more.0) more.1))
+
+same-end-at : (c : Core) → is_official_exec c.mode c.op ≡ true →
+    held_moves c.mode c.step c.crossed c.addr_lo c.x c.y c.bus_data c.addr_hi c.pc ≡ true →
+    Ends (record c { phase = PhExec })
+same-end-at c ok moves = elim (cases-bit (held_fixes c.mode c.step c.crossed)) [
+    inl fix ↦ end-dummy c ok fix
+  | inr keep ↦
+        let out = indexed_load c.mode || wraps c.mode c.step c.addr_lo c.x c.y in
+        let page = eqb (hi8 c.pc) (c.addr_hi % 256) in
+        let on : (goes_on c.mode c.step c.bus_data && not page) ≡ true =
+            sym (ap (λ b. (b && out) || (goes_on c.mode c.step c.bus_data && not page)) keep) ∙ moves in
+        end-going c ok (and-left (goes_on c.mode c.step c.bus_data) (not page) on) ]
+
+pub same-end : (c : Core) → Decoded c → hold_moves c ≡ true → Ends c
+same-end c legal moves =
+    elim c.phase as (λ ph. c.phase ≡ ph → Ends c) [
+        PhFetch ↦ λ ph. absurd (clash moves (aside c (λ bad. grind only (ph, bad))).0)
+      | PhExec ↦ λ ph.
+            subst (λ (p : CpuPhase). Ends (record c { phase = p })) (sym ph)
+                (same-end-at c (legal.official ph) (sym (moves-exec c ph) ∙ moves))
+      | PhInterrupt ↦ λ ph. absurd (clash moves (aside c (λ bad. grind only (ph, bad))).0)
+      | PhJammed ↦ λ ph. absurd (clash moves (aside c (λ bad. grind only (ph, bad))).0)
+    ] refl

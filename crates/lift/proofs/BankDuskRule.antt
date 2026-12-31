@@ -1,7 +1,9 @@
 -- What is known of a face (BankDuskFace), and how a dot and the accesses of the CPU pass it on.
 --
 -- * At all times the wait is two dots at most, and once it is over the picture follows the byte
---   that $2001 holds. While the PPU warms up, that byte has the sprites off.
+--   that $2001 holds.
+-- * Between two cycles that byte has the sprites off while the PPU warms up. In the last cycle of the
+--   warm-up a store counts already, but behind that cycle the warm-up is over (`ended`, R1Growing).
 -- * With the mark 1 of the gauge `dusk` (BankDusk) that byte has the sprites off. With 2 the
 --   picture follows it, and with 3 the flag is down as well.
 -- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
@@ -20,6 +22,9 @@ from RattleGenerated.Prelude use
 from std.Bool use true≢false
 from std.Logic use inl, inr
 from std.Path use ap, refl, sym, ◌∙◌
+
+abbrev pub Paced : Face → Type 0
+Paced f = (f.wait ≤ 2) × (f.wait ≡ 0 → f.shown ≡ f.mask)
 
 abbrev pub Tied : Face → Type 0
 Tied f = (f.wait ≤ 2) × (f.wait ≡ 0 → f.shown ≡ f.mask) × (f.cold ≡ true → Clear f.mask)
@@ -49,16 +54,20 @@ lower m k f less old =
 
 -- ---- Dots ----
 
-pub ties : Goes (λ _. Tied)
-ties w f g d old =
+pub paces : Goes (λ _. Paced)
+paces w f g d old =
     (omega only (d.wait, old.0),
      λ over. elim (cases-bit (eqb f.wait 1)) [
         inl last ↦ d.shown ∙ ap (λ b. cond b f.mask f.shown) last ∙ sym d.mask
       | inr miss ↦
             let odd : f.wait ≡ 1 → ⊥ = λ one. grind only (miss, one) in
             let none : f.wait ≡ 0 = omega only (d.wait, over, odd) in
-            d.shown ∙ ap (λ b. cond b f.mask f.shown) miss ∙ old.1 none ∙ sym d.mask ],
-     λ up. ap (λ x. bit_and x 16) d.mask ∙ old.2 (d.cold up))
+            d.shown ∙ ap (λ b. cond b f.mask f.shown) miss ∙ old.1 none ∙ sym d.mask ])
+
+pub ties : Goes (λ _. Tied)
+ties w f g d old =
+    let p = paces w f g d (old.0, old.1) in
+    (p.0, p.1, λ up. ap (λ x. bit_and x 16) d.mask ∙ old.2 (d.cold up))
 
 pub leads : Goes Led
 leads w f g d old = omega only (d.wait, old)
@@ -74,18 +83,18 @@ sinks m w f g d old =
 -- ---- Accesses ----
 
 -- What a store of `v` to the register `r` leaves. $2001 takes the byte, and both $2000 and $2001
--- have the picture wait for `w` dots. While the PPU warms up it takes neither store.
-abbrev pub wrote : (w r v : ℕ) → Face → Face
-wrote w r v f =
-    cond (eqb r 0) (cond f.cold f (record f { wait = w }))
-        (cond (eqb r 1) (cond f.cold f (record f { mask = v; wait = w })) f)
+-- have the picture wait for `w` dots. While the PPU is locked (`shut`) it takes neither store.
+abbrev pub wrote : (shut : Bool) → (w r v : ℕ) → Face → Face
+wrote shut w r v f =
+    cond (eqb r 0) (cond shut f (record f { wait = w }))
+        (cond (eqb r 1) (cond shut f (record f { mask = v; wait = w })) f)
 
 -- What a list of accesses leaves.
-abbrev pub struck : ℕ → List BusOp → Face → Face
-struck w [] f = f
-struck w (Read _ ∷ xs) f = struck w xs f
-struck w (Write a v ∷ xs) f =
-    struck w xs (cond (is_ppu_addr a) (wrote w (bit_and a 7) v f) f)
+abbrev pub struck : Bool → ℕ → List BusOp → Face → Face
+struck shut w [] f = f
+struck shut w (Read _ ∷ xs) f = struck shut w xs f
+struck shut w (Write a v ∷ xs) f =
+    struck shut w xs (cond (is_ppu_addr a) (wrote shut w (bit_and a 7) v f) f)
 
 -- What holds in both cases of a choice holds of the choice.
 pub either : {A : Type 0} (P : A → Type 0) (b : Bool) (x y : A) → (b ≡ true → P x) →
@@ -94,74 +103,87 @@ either P true x y one two = one refl
 either P false x y one two = two refl
 
 -- A property of what one store leaves, by the register that it goes to.
-store : (P : Face → Type 0) (w a v : ℕ) (f : Face) →
-    (f.cold ≡ true → P f) → (is_ppu_mask a ≡ false → P f) →
-    (is_ppu_ctrl a ≡ true → is_ppu_mask a ≡ false → f.cold ≡ false → P (record f { wait = w })) →
-    (is_ppu_mask a ≡ true → f.cold ≡ false → P (record f { mask = v; wait = w })) →
-    P (cond (is_ppu_addr a) (wrote w (bit_and a 7) v f) f)
-store P w a v f early miss ctrl mask =
+store : (P : Face → Type 0) (shut : Bool) (w a v : ℕ) (f : Face) →
+    (shut ≡ true → P f) → (is_ppu_mask a ≡ false → P f) →
+    (is_ppu_ctrl a ≡ true → is_ppu_mask a ≡ false → shut ≡ false → P (record f { wait = w })) →
+    (is_ppu_mask a ≡ true → shut ≡ false → P (record f { mask = v; wait = w })) →
+    P (cond (is_ppu_addr a) (wrote shut w (bit_and a 7) v f) f)
+store P shut w a v f early miss ctrl mask =
     either P (is_ppu_addr a) _ _
         (λ here. either P (eqb (bit_and a 7) 0) _ _
-            (λ none. either P f.cold _ _ early
+            (λ none. either P shut _ _ early
                 (ctrl (grind only (here, none)) (grind only (here, none))))
             (λ some. either P (eqb (bit_and a 7) 1) _ _
-                (λ one. either P f.cold _ _ early (mask (grind only (here, one))))
+                (λ one. either P shut _ _ early (mask (grind only (here, one))))
                 (λ far. miss (grind only (here, far)))))
         (λ away. miss (grind only away))
 
+-- A PPU that is locked takes none of them.
+pub shut-on : (w : ℕ) (xs : List BusOp) (f : Face) → struck true w xs f ≡ f
+shut-on w [] f = refl
+shut-on w (Read _ ∷ xs) f = shut-on w xs f
+shut-on w (Write a v ∷ xs) f =
+    let G : Face → Face = λ g. g in
+    shut-on w xs (cond (is_ppu_addr a) (wrote true w (bit_and a 7) v f) f)
+        ∙ agree (is_ppu_addr a) _ _ G f
+            (agree (eqb (bit_and a 7) 0) _ _ G f refl
+                (agree (eqb (bit_and a 7) 1) _ _ G f refl refl))
+            refl
+
 -- What holds at all times holds behind any accesses.
-pub tied-on : (w : ℕ) → 1 ≤ w → w ≤ 2 → (xs : List BusOp) (f : Face) → Tied f →
-    Tied (struck w xs f)
-tied-on w some few [] f old = old
-tied-on w some few (Read _ ∷ xs) f old = tied-on w some few xs f old
-tied-on w some few (Write a v ∷ xs) f old =
-    tied-on w some few xs (cond (is_ppu_addr a) (wrote w (bit_and a 7) v f) f)
-        (store Tied w a v f (λ _. old) (λ _. old)
-            (λ _ _ _. (few, λ none. absurd (omega only (some, none)), old.2))
-            (λ _ hot. (few, λ none. absurd (omega only (some, none)),
-                λ up. absurd (true≢false (sym up ∙ hot)))))
+pub paced-on : (shut : Bool) (w : ℕ) → 1 ≤ w → w ≤ 2 → (xs : List BusOp) (f : Face) → Paced f →
+    Paced (struck shut w xs f)
+paced-on shut w some few [] f old = old
+paced-on shut w some few (Read _ ∷ xs) f old = paced-on shut w some few xs f old
+paced-on shut w some few (Write a v ∷ xs) f old =
+    paced-on shut w some few xs (cond (is_ppu_addr a) (wrote shut w (bit_and a 7) v f) f)
+        (store Paced shut w a v f (λ _. old) (λ _. old)
+            (λ _ _ _. (few, λ none. absurd (omega only (some, none))))
+            (λ _ _. (few, λ none. absurd (omega only (some, none)))))
 
 -- What a mark says stays true if no store turns the sprites on.
-pub level-on : (w m : ℕ) (xs : List BusOp) (f : Face) → painted xs ≡ false → Level m f →
-    Level m (struck w xs f)
-level-on w m [] f none old = old
-level-on w m (Read _ ∷ xs) f none old = level-on w m xs f none old
-level-on w m (Write a v ∷ xs) f none old =
+pub level-on : (shut : Bool) (w m : ℕ) (xs : List BusOp) (f : Face) → painted xs ≡ false →
+    Level m f → Level m (struck shut w xs f)
+level-on shut w m [] f none old = old
+level-on shut w m (Read _ ∷ xs) f none old = level-on shut w m xs f none old
+level-on shut w m (Write a v ∷ xs) f none old =
     let mine : (is_ppu_mask a && not (eqb (bit_and v 16) 0)) ≡ false = grind only none in
-    level-on w m xs (cond (is_ppu_addr a) (wrote w (bit_and a 7) v f) f) (grind only none)
-        (store (Level m) w a v f (λ _. old) (λ _. old) (λ _ _ _. old)
+    level-on shut w m xs (cond (is_ppu_addr a) (wrote shut w (bit_and a 7) v f) f) (grind only none)
+        (store (Level m) shut w a v f (λ _. old) (λ _. old) (λ _ _ _. old)
             (λ hit _. (λ _. grind only (hit, mine), old.1, old.2)))
 
 -- A store to $2001 that does not turn the sprites on turns them off. If the PPU does not take it
--- since it warms up, they are off already.
-pub off-on : (w : ℕ) → 1 ≤ w → w ≤ 2 → (xs : List BusOp) (f : Face) → painted xs ≡ false →
-    repainted xs ≡ true → Tied f → Clear (struck w xs f).mask
-off-on w some few [] f none hit old = absurd (true≢false (sym hit))
-off-on w some few (Read _ ∷ xs) f none hit old = off-on w some few xs f none hit old
-off-on w some few (Write a v ∷ xs) f none hit old =
-    let g : Face = cond (is_ppu_addr a) (wrote w (bit_and a 7) v f) f in
+-- since it is locked, they are off already.
+pub off-on : (shut : Bool) (w : ℕ) (xs : List BusOp) (f : Face) → painted xs ≡ false →
+    repainted xs ≡ true → (shut ≡ true → Clear f.mask) → Clear (struck shut w xs f).mask
+off-on shut w [] f none hit old = absurd (true≢false (sym hit))
+off-on shut w (Read _ ∷ xs) f none hit old = off-on shut w xs f none hit old
+off-on shut w (Write a v ∷ xs) f none hit old =
+    let g : Face = cond (is_ppu_addr a) (wrote shut w (bit_and a 7) v f) f in
     let mine : (is_ppu_mask a && not (eqb (bit_and v 16) 0)) ≡ false = grind only none in
     let rest : painted xs ≡ false = grind only none in
     elim (cases-bit (is_ppu_mask a)) [
       inl here ↦
-        let now : Clear g.mask = store (λ (h : Face). Clear h.mask) w a v f old.2
+        let now : Clear g.mask = store (λ (h : Face). Clear h.mask) shut w a v f old
             (λ miss. absurd (true≢false (sym here ∙ miss)))
             (λ _ miss _. absurd (true≢false (sym here ∙ miss)))
             (λ _ _. grind only (here, mine)) in
-        (level-on w 1 xs g rest (level-one g now)).0 (omega)
-    | inr miss ↦ off-on w some few xs g rest (grind only (miss, hit))
-        (tied-on w some few (Write a v ∷ []) f old) ]
+        (level-on shut w 1 xs g rest (level-one g now)).0 (omega)
+    | inr miss ↦ off-on shut w xs g rest (grind only (miss, hit))
+        (λ held. store (λ (h : Face). Clear h.mask) shut w a v f old (λ _. old held)
+            (λ _ _ open_. absurd (true≢false (sym held ∙ open_)))
+            (λ here _. absurd (true≢false (sym here ∙ miss)))) ]
 
 -- Accesses without a store to $2000 or $2001 change nothing.
-pub same-on : (w : ℕ) (xs : List BusOp) (f : Face) → repainted xs ≡ false →
-    steered xs ≡ false → struck w xs f ≡ f
-same-on w [] f _ _ = refl
-same-on w (Read _ ∷ xs) f clean calm = same-on w xs f clean calm
-same-on w (Write a v ∷ xs) f clean calm =
+pub same-on : (shut : Bool) (w : ℕ) (xs : List BusOp) (f : Face) → repainted xs ≡ false →
+    steered xs ≡ false → struck shut w xs f ≡ f
+same-on shut w [] f _ _ = refl
+same-on shut w (Read _ ∷ xs) f clean calm = same-on shut w xs f clean calm
+same-on shut w (Write a v ∷ xs) f clean calm =
     let miss : is_ppu_mask a ≡ false = grind only clean in
     let other : is_ppu_ctrl a ≡ false = grind only calm in
-    same-on w xs (cond (is_ppu_addr a) (wrote w (bit_and a 7) v f) f)
+    same-on shut w xs (cond (is_ppu_addr a) (wrote shut w (bit_and a 7) v f) f)
         (grind only clean) (grind only calm)
-        ∙ store (λ (g : Face). g ≡ f) w a v f (λ _. refl) (λ _. refl)
+        ∙ store (λ (g : Face). g ≡ f) shut w a v f (λ _. refl) (λ _. refl)
             (λ hit _ _. absurd (true≢false (sym hit ∙ other)))
             (λ hit _. absurd (true≢false (sym hit ∙ miss)))

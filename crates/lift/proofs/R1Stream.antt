@@ -2,27 +2,32 @@
 -- window. After an admitted read the OAM credit must be zero.
 -- The time proof then bounds cycles by the number of grants,
 -- even across two consecutive $4014 writes. Hence every cycle
--- of an actual instruction or entry is a grant.
+-- of an actual instruction or entry is a grant, and no dummy
+-- read moves in it.
 -- https://www.nesdev.org/wiki/DMA
 -- https://www.nesdev.org/wiki/CPU_interrupts
 from Prim.Native.Nat use ℕ, ◌≤◌
 from Rattle.cpu.specs.Cycles use BusOp, Read
-from Rattle.lift.crate.proofs.R1Arbitration use Rules, halted, path, pins
+from Rattle.lift.crate.proofs.R1Ahead use
+    Motions, counts-none, counts-own, even, moved, takes, takes-none, turn
+from Rattle.lift.crate.proofs.R1Arbitration use Rules, halted, path, pins, raws, took
 from Rattle.lift.crate.proofs.R1Block use drained
 from Rattle.lift.crate.proofs.R1Channel use Chip, quiet
-from Rattle.lift.crate.proofs.R1Charges use Final, time
+from Rattle.lift.crate.proofs.R1Charges use Final, same-length, time
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
 from Rattle.lift.crate.proofs.R1GrantShape use shape
 from Rattle.lift.crate.proofs.R1Latency use Every
 from Rattle.lift.crate.proofs.R1Oam use Silent, credit
-from Rattle.lift.crate.proofs.R1Ready use pc, split
+from Rattle.lift.crate.proofs.R1Ready use pc, split, unmoved
 from Rattle.lift.specs.R1 use
-    Beat, Complete, LegalInput, Model, Open, Point, Window, beat, boundary, cpu_trace,
+    Beat, Complete, LegalInput, Model, Open, Point, Window, beat, boundary, core, counted, cpu_trace,
     final, fresh, grant, granted, log, more, next, ops, owner, plan, retiring, writing
 from Rattle.nes.specs.Dma use dma_step
 from Rattle.nes.specs.MemoryMap use CycleHooks
 from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
 from RattleGenerated.Prelude use
     Bool, List, [], false, length, true, ⊤, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use length-append
 from std.List use ◌++◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
@@ -47,12 +52,20 @@ held {h} {a} {z} rules edge hold (more {b = b} {xs = xs} {i = i} prev ok inside)
     let before = ap (λ s. boundary s.n.cpu) same.0 ∙ edge in
     absurd (grind only (before, pause.0, inside))
 
+-- A cycle in which the CPU has the bus and makes the access that the trace has.
+abbrev pub Own : Nes → Type 0
+Own n = (owner n ≡ Owner.Cpu) × (moved n ≡ false)
+
 abbrev pub All : List Beat → Type 0
 All [] = ⊤
-All (x ∷ xs) = (owner x.a.n ≡ Owner.Cpu) × All xs
+All (x ∷ xs) = Own x.a.n × All xs
 
-pub single : (n : Nes) → owner n ≡ Owner.Cpu → grant n ≡ [ pins n ]
-single n cpu = rw cpu refl
+abbrev Mine : List Beat → Type 0
+Mine [] = ⊤
+Mine (x ∷ xs) = (owner x.a.n ≡ Owner.Cpu) × Mine xs
+
+pub single : (n : Nes) → Own n → grant n ≡ [ pins n ]
+single n own = counts-own n own.0 own.1
 
 pub none : (k : Owner) (op : BusOp) → (k ≡ Owner.Cpu → ⊥) → granted k op ≡ []
 none Owner.Cpu op bad = absurd (bad refl)
@@ -61,17 +74,62 @@ none (Owner.DmcRead _) op _ = refl
 none (Owner.OamRead _) op _ = refl
 none (Owner.OamWrite _) op _ = refl
 
-pub grants : (xs : List Beat) →
-    (length (ops xs) ≤ length xs) × (length xs ≤ length (ops xs) → All xs)
-grants [] = (omega, λ _. tt)
+-- Between two operations a held cycle counts nothing.
+pub paused : (n : Nes) → boundary n.cpu ≡ true → halted n → grant n ≡ []
+paused n edge hold = counts-none n hold (unmoved n.cpu edge).0
+
+at-most : (k : Owner) (op : BusOp) → length (granted k op) ≤ 1
+at-most Owner.Cpu op = omega
+at-most Owner.HaltRepeat op = omega
+at-most (Owner.DmcRead _) op = omega
+at-most (Owner.OamRead _) op = omega
+at-most (Owner.OamWrite _) op = omega
+
+-- A cycle counts one access at most.
+pub grants : (xs : List Beat) → length (ops xs) ≤ length xs
+grants [] = omega
 grants (x ∷ xs) =
     let tail = grants xs in
+    let n = x.a.n in
+    let one : length (grant n) ≤ 1 = at-most (counted (owner n) (core n.cpu)) (pins n) in
+    let sum = length-append (grant n) (ops xs) in
+    omega only (tail, one, sum)
+
+busy : (xs : List Beat) → (length (raws xs) ≤ length xs) × (length xs ≤ length (raws xs) → Mine xs)
+busy [] = (omega, λ _. tt)
+busy (x ∷ xs) =
+    let tail = busy xs in
     elim (split (owner x.a.n)) [
-      inl cpu ↦ rw (single x.a.n cpu)
+      inl cpu ↦ rw (takes x.a.n cpu)
         (omega only tail.0, λ h. (cpu, tail.1 (omega only h)))
-    | inr halt ↦ rw (none (owner x.a.n) (pins x.a.n) halt)
+    | inr halt ↦ rw (takes-none x.a.n halt)
         (omega only tail.0, λ h. absurd (omega only (h, tail.0)))
     ]
+
+cut : (xs : List Beat) (x : Beat) → Mine (xs ++ [ x ]) → Mine xs × (owner x.a.n ≡ Owner.Cpu)
+cut [] x all = (tt, all.0)
+cut (y ∷ xs) x all = let rest = cut xs x all.1 in ((all.0, rest.0), rest.1)
+
+add : (xs : List Beat) (x : Beat) → All xs → Own x.a.n → All (xs ++ [ x ])
+add [] x _ last = (last, tt)
+add (y ∷ xs) x all last = (all.0, add xs x all.1 last)
+
+-- If the CPU has the bus in each cycle, no read moves.
+calm : {h : CycleHooks} {a b : Point} {xs : List Beat} → Motions h a →
+    boundary a.n.cpu ≡ true → Open h a xs b → Mine xs → All xs × (moved b.n ≡ false)
+calm {a = a} motions edge fresh _ = (tt, (unmoved a.n.cpu edge).1)
+calm motions edge (more {b = b} {xs = xs} {i = i} path ok _) all =
+    let parts = cut xs (beat b i) all in
+    let old = calm motions edge path parts.0 in
+    (add xs (beat b i) old.0 (parts.1, old.1), (motions xs b i path ok).fresh parts.1)
+
+pub entire : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) → Motions h w.origin →
+    boundary w.origin.n.cpu ≡ true → length (log w) ≤ length (raws (log w)) → All (log w)
+entire w motions edge full =
+    let x = beat w.here w.input in
+    let parts = cut w.past x ((busy (log w)).1 full) in
+    let old = calm motions edge w.flight parts.0 in
+    add w.past x old.0 (parts.1, old.1)
 
 abbrev pub Pause : {h : CycleHooks} {m : Model} {prg : List ℕ} → Window h m prg → Type 0
 Pause w = halted w.origin.n × (w.here ≡ w.origin) × (w.past ≡ [])
@@ -83,13 +141,16 @@ pub classify : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg
 classify {h} w chip edge done off bus =
     let rules : Rules h w.origin = λ xs b i prev ok.
         quiet b.n (next h b i).n (chip.cycle xs b i prev ok) (chip.silent off xs b prev) in
+    let motions : Motions h w.origin = λ xs b i prev ok. (chip.cycle xs b i prev ok).motion in
+    let same = even w motions edge done.1 in
+    let count = same-length (raws (log w)) (ops (log w)) same in
     elim (split (owner w.origin.n)) [
       inr hold ↦ let same = held rules edge hold w.flight in inl (hold, same.0, same.1)
     | inl cpu ↦
         let zero = empty w.origin.n edge (chip.silent off [] w.origin fresh) cpu in
         let final = (shape w.old.regs (plan w) (plan w).kind).0 in
-        let bounded = time (path w rules done.1) (subst Final (sym bus) final) in
-        inr ((grants (log w)).1 (omega only (zero, bounded.0)))
+        let bounded = time (path w rules done.1 same) (subst Final (sym bus) final) in
+        inr (entire w motions edge (omega only (zero, bounded.0, count)))
     ]
 
 -- This earlier form is useful while constructing the instruction
@@ -102,15 +163,18 @@ pub flowing : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg)
 flowing {h} w local edge silence done ending nonempty =
     let rules : Rules h w.origin = λ xs b i prev ok.
         quiet b.n (next h b i).n (local xs b i prev ok) (silence xs b prev) in
+    let motions : Motions h w.origin = λ xs b i prev ok. (local xs b i prev ok).motion in
+    let like = even w motions edge done in
+    let count = same-length (raws (log w)) (ops (log w)) like in
     elim (split (owner w.origin.n)) [
       inr hold ↦
         let same = held rules edge hold w.flight in
-        let empty-grant = none (owner w.origin.n) (pins w.origin.n) hold in
+        let empty-grant = paused w.origin.n edge hold in
         let none-issued : ops (log w) ≡ [] =
             rw (same.0, same.1, empty-grant) refl in
         absurd (nonempty none-issued)
     | inl cpu ↦
         let zero = empty w.origin.n edge (silence [] w.origin fresh) cpu in
-        let bounded = time (path w rules done) ending in
-        (grants (log w)).1 (omega only (zero, bounded.0))
+        let bounded = time (path w rules done like) ending in
+        entire w motions edge (omega only (zero, bounded.0, count))
     ]

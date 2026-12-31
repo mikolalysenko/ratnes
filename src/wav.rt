@@ -18,6 +18,10 @@
 //! part away, so silence is 0 and the sound has room on both sides. What still goes over 16 bits is cut off.
 #![dialect(Rust)]
 
+use apu::held::Held;
+use std::simd::i32x8;
+use std::simd::prelude::*;
+
 pub const SAMPLE_RATE: u32 = 48_000;
 const MIX_SCALE: u64 = 1_000_000;
 
@@ -30,14 +34,95 @@ const TND_ABC: u64 = TND_A * TND_B * TND_C;
 /// had a factor of 100 cancelled, so that they fit.
 /// https://www.nesdev.org/wiki/APU_Mixer
 pub fn mix_levels(pulse1: u8, pulse2: u8, triangle: u8, noise: u8, dmc: u8) -> u64 {
-    let pulse_sum = pulse1 as u64 + pulse2 as u64;
-    let pulse_out = 9588 * pulse_sum * (MIX_SCALE / 100) / (8128 + 100 * pulse_sum);
+    capped(mix_pulses(pulse1 as u64 + pulse2 as u64) + mix_others(triangle, noise, dmc))
+}
 
-    let tnd_num = triangle as u64 * (TND_B * TND_C) + noise as u64 * (TND_A * TND_C) + dmc as u64 * (TND_A * TND_B);
-    let tnd_out = 15_979 * tnd_num * (MIX_SCALE / 100) / (TND_ABC + 100 * tnd_num);
+fn mix_pulses(sum: u64) -> u64 {
+    9588 * sum * (MIX_SCALE / 100) / (8128 + 100 * sum)
+}
 
-    let total = pulse_out + tnd_out;
+fn mix_others(triangle: u8, noise: u8, dmc: u8) -> u64 {
+    let num = triangle as u64 * (TND_B * TND_C) + noise as u64 * (TND_A * TND_C) + dmc as u64 * (TND_A * TND_B);
+    15_979 * num * (MIX_SCALE / 100) / (TND_ABC + 100 * num)
+}
+
+fn capped(total: u64) -> u64 {
     if total > MIX_SCALE { MIX_SCALE } else { total }
+}
+
+/// `mix_levels`, which keeps what it has worked out: the levels change some thousand times in a frame, and are
+/// seldom new.
+#[derive(Clone)]
+struct Mixer {
+    pulses: [u32; 31],
+    /// What the triangle and the noise (times 16) give beside the DMC's level `dmc`, and 1 more. 0 isn't known yet.
+    others: [u32; 256],
+    dmc: u8,
+}
+
+impl Mixer {
+    fn new() -> Mixer {
+        let mut pulses = [0u32; 31];
+        let mut i = 0;
+        while i < 31 {
+            pulses[i] = mix_pulses(i as u64) as u32;
+            i += 1;
+        }
+        Mixer { pulses, others: [0; 256], dmc: 0 }
+    }
+
+    /// The same as `mix_levels`, for the levels in its order.
+    fn mix(&mut self, l: &[u8; 5]) -> i64 {
+        if l[4] != self.dmc {
+            self.dmc = l[4];
+            self.others = [0; 256];
+        }
+        let at = (l[2] & 0x0F | (l[3] & 0x0F) << 4) as usize;
+        let mut others = self.others[at];
+        if others == 0 {
+            others = mix_others(l[2] & 0x0F, l[3] & 0x0F, l[4]) as u32 + 1;
+            self.others[at] = others;
+        }
+        capped(self.pulses[(l[0] & 0x0F) as usize + (l[1] & 0x0F) as usize] as u64 + others as u64 - 1) as i64
+    }
+}
+
+/// Division by a number that stays the same, by a multiplication.
+#[derive(Clone)]
+struct Divisor {
+    by: u64,
+    /// 2^64 over `by`, rounded down, and 1 more. The product with any `a` below `most` is over `a / by` by less
+    /// than the `by`-th part that would bring it to the next number.
+    inverse: u64,
+    most: u64,
+}
+
+impl Divisor {
+    fn new(by: u64) -> Divisor {
+        let most = u64::MAX / by;
+        Divisor { by, inverse: if by > 1 { most + 1 } else { 0 }, most: if by > 1 { most } else { 0 } }
+    }
+
+    /// `a / by`, towards 0.
+    fn divide(&self, a: i64) -> i64 {
+        let size = a.unsigned_abs();
+        if size >= self.most {
+            return a / self.by as i64;
+        }
+        let q = (size as u128 * self.inverse as u128 >> 64) as i64;
+        if a < 0 { -q } else { q }
+    }
+}
+
+fn common(a: u64, b: u64) -> u64 {
+    let mut x = a;
+    let mut y = b;
+    while y != 0 {
+        let rest = x % y;
+        x = y;
+        y = rest;
+    }
+    x
 }
 
 /// What the sound goes through after the converters.
@@ -71,6 +156,7 @@ const LOW_PASS: [i64; 48] = [
     1135, 1713, 1403, 131, -1637, -3005, -2989, -967, 2965, 7918, 12474, 15198,
 ];
 const TAPS: usize = 96;
+const HALF: usize = 48;
 
 /// The filters between the averages and the samples.
 #[derive(Clone)]
@@ -82,11 +168,10 @@ struct Filters {
     /// What the console's filters hold, times 65,536.
     lowed: i64,
     held: i64,
-    /// The last `TAPS` averages, twice, so that they lie in a row from `at` on.
-    recent: [i64; 192],
-    at: usize,
-    /// How many averages have come since the last sample.
-    fine: u64,
+    /// What has passed the console's low-pass filter, from the first average that the next sample needs on. None is
+    /// near what fits: the console's mix is at most 1,000,000, and what cartridges add is of the same order.
+    recent: Vec<i32>,
+    half: [i32; HALF],
 }
 
 impl Filters {
@@ -96,48 +181,67 @@ impl Filters {
             Circuit::Nes => (LOW_14_KHZ, HIGH_90_HZ),
             Circuit::Famicom => (0, HIGH_37_HZ),
         };
-        Filters { low, high, started: false, lowed: 0, held: 0, recent: [0; 192], at: 0, fine: 0 }
-    }
-
-    fn start(&mut self, value: i64) {
-        self.started = true;
-        self.lowed = value * 65_536;
-        self.held = value * 65_536;
-        self.recent = [value; 192];
-    }
-
-    /// Takes the next average, and gives a sample's value after every fourth.
-    fn take(&mut self, value: i64) -> Option<i64> {
-        if !self.started {
-            self.start(value);
-        }
-        let mut passed = value;
-        if self.low != 0 {
-            self.lowed += (value * 65_536 - self.lowed) / 65_536 * self.low;
-            passed = self.lowed / 65_536;
-        }
-        self.recent[self.at] = passed;
-        self.recent[self.at + TAPS] = passed;
-        self.at = if self.at + 1 == TAPS { 0 } else { self.at + 1 };
-        self.fine += 1;
-        if self.fine < FINE {
-            return None;
-        }
-        self.fine = 0;
-        let smooth = self.smooth();
-        self.held += (smooth * 65_536 - self.held) / 65_536 * self.high;
-        Some(smooth - self.held / 65_536)
-    }
-
-    fn smooth(&self) -> i64 {
-        let row = &self.recent[self.at..self.at + TAPS];
-        let mut sum = 0;
+        let mut half = [0i32; HALF];
         let mut i = 0;
-        while i < LOW_PASS.len() {
-            sum += (row[i] + row[TAPS - 1 - i]) * LOW_PASS[i];
+        while i < HALF {
+            half[i] = LOW_PASS[i] as i32;
             i += 1;
         }
-        sum / 65_536
+        Filters { low, high, started: false, lowed: 0, held: 0, recent: Vec::new(), half }
+    }
+
+    /// Takes the averages in `fresh`, which are the next ones.
+    fn take(&mut self, fresh: &[i32]) {
+        if !self.started {
+            self.started = true;
+            self.lowed = fresh[0] as i64 * 65_536;
+            self.held = self.lowed;
+            // All but those that come with the first sample.
+            self.recent.resize(TAPS - FINE as usize, fresh[0]);
+        }
+        let from = self.recent.len();
+        self.recent.extend_from_slice(fresh);
+        if self.low == 0 {
+            return;
+        }
+        let low = self.low;
+        let mut lowed = self.lowed;
+        let new = &mut self.recent[from..];
+        let mut i = 0;
+        while i < new.len() {
+            lowed += (new[i] as i64 * 65_536 - lowed) / 65_536 * low;
+            new[i] = (lowed / 65_536) as i32;
+            i += 1;
+        }
+        self.lowed = lowed;
+    }
+
+    /// The low-pass filter over the `TAPS` averages in `row`, which it takes in pairs, as it is the same backwards.
+    /// Each pair is taken as 4,096 times one number and another below 4,096, so that no sum leaves 32 bits: the
+    /// filter's half has a sum of less than 65,536, all taken as positive.
+    fn smooth(&self, row: &[i32]) -> i64 {
+        let mut high = i32x8::splat(0);
+        let mut low = i32x8::splat(0);
+        let mut i = 0;
+        while i < HALF {
+            let pairs = i32x8::from_slice(&row[i..]) + i32x8::from_slice(&row[TAPS - 8 - i..]).reverse();
+            let taps = i32x8::from_slice(&self.half[i..]);
+            high += (pairs >> i32x8::splat(12)) * taps;
+            low += (pairs & i32x8::splat(4_095)) * taps;
+            i += 8;
+        }
+        (high.reduce_sum() as i64 * 4_096 + low.reduce_sum() as i64) / 65_536
+    }
+
+    /// Leaves out the first `n` of `recent`.
+    fn forget(&mut self, n: usize) {
+        let rest = self.recent.len() - n;
+        let mut i = 0;
+        while i < rest {
+            self.recent[i] = self.recent[n + i];
+            i += 1;
+        }
+        self.recent.truncate(rest);
     }
 }
 
@@ -147,18 +251,22 @@ pub struct Resampler {
     circuit: Circuit,
     filters: Filters,
     /// Numerator of `(rate / cpu_hz) = (rate * hz_den * cpu_div) / hz_num`, where the rate is `SAMPLE_RATE`, or
-    /// `FINE` times that with filters.
+    /// `FINE` times that with filters. Without what it and `period` have in common.
     step: u64,
     /// Denominator (`hz_num`).
     period: u64,
+    over_period: Divisor,
     phase: u64,
     acc_sum: i64,
     acc_count: u64,
     /// The levels that were mixed last, and what they gave.
     levels: [u8; 5],
     mixed: i64,
+    mixer: Mixer,
     /// What a filter on the cartridge holds (`cartsound.rt`), times 65,536.
     pub held: i64,
+    /// The averages that the filters haven't taken yet.
+    waiting: Vec<i32>,
     pub samples: Vec<i16>,
 }
 
@@ -167,17 +275,22 @@ impl Resampler {
     /// CPU clock divider `cpu_div`.
     pub fn new(hz_num: u64, hz_den: u64, cpu_div: u64, circuit: Circuit) -> Resampler {
         let fine = if circuit == Circuit::Mix { 1 } else { FINE };
+        let step = (SAMPLE_RATE as u64) * fine * hz_den * cpu_div;
+        let both = common(step, hz_num);
         Resampler {
             circuit,
             filters: Filters::new(circuit),
-            step: (SAMPLE_RATE as u64) * fine * hz_den * cpu_div,
-            period: hz_num,
+            step: step / both,
+            period: hz_num / both,
+            over_period: Divisor::new(hz_num / both),
             phase: 0,
             acc_sum: 0,
             acc_count: 0,
             levels: [0; 5],
             mixed: 0,
+            mixer: Mixer::new(),
             held: 0,
+            waiting: Vec::new(),
             samples: Vec::new(),
         }
     }
@@ -199,7 +312,7 @@ impl Resampler {
     pub fn push_run(&mut self, levels: [u8; 5], beside: i64, cycles: u32) {
         if levels != self.levels {
             self.levels = levels;
-            self.mixed = mix_levels(levels[0], levels[1], levels[2], levels[3], levels[4]) as i64;
+            self.mixed = self.mixer.mix(&levels);
         }
         let value = self.mixed + beside;
         if self.circuit == Circuit::Mix {
@@ -209,25 +322,80 @@ impl Resampler {
         }
     }
 
-    /// Takes the mix of `cycles` cycles in a row. A cycle that lies in two averages counts in each for its part.
-    fn filter(&mut self, value: i64, cycles: u64) {
-        let mut left = self.step * cycles;
-        while self.phase + left >= self.period {
-            let part = self.period - self.phase;
-            let average = if self.phase == 0 {
-                value
+    /// Takes the levels of many cycles in a row, on a board that adds nothing to them.
+    pub fn hear(&mut self, runs: &[Held]) {
+        let plain = self.circuit == Circuit::Mix;
+        let (step, period) = (self.step, self.period);
+        let mut phase = self.phase;
+        let mut sum = self.acc_sum;
+        for run in runs {
+            let l = run.levels;
+            let levels = [l.pulse1, l.pulse2, l.triangle, l.noise, l.dmc];
+            if plain {
+                self.push_run(levels, 0, run.cycles);
+                continue;
+            }
+            let value = self.mixer.mix(&levels);
+            let left = step * run.cycles as u64;
+            if left < period - phase {
+                phase += left;
+                sum += value * left as i64;
             } else {
-                (self.acc_sum + value * part as i64) / self.period as i64
-            };
-            left -= part;
-            self.phase = 0;
-            self.acc_sum = 0;
-            if let Some(heard) = self.filters.take(average) {
-                self.put(heard);
+                phase = self.averages(value, left, phase, sum);
+                sum = value * phase as i64;
             }
         }
-        self.phase += left;
-        self.acc_sum += value * left as i64;
+        if !plain {
+            self.phase = phase;
+            self.acc_sum = sum;
+        }
+        self.finish();
+    }
+
+    /// Takes the mix of `cycles` cycles in a row. A cycle that lies in two averages counts in each for its part.
+    fn filter(&mut self, value: i64, cycles: u64) {
+        let left = self.step * cycles;
+        if left < self.period - self.phase {
+            self.phase += left;
+            self.acc_sum += value * left as i64;
+        } else {
+            self.phase = self.averages(value, left, self.phase, self.acc_sum);
+            self.acc_sum = value * self.phase as i64;
+        }
+    }
+
+    /// The average that has begun, `phase` of whose `period` parts have the sum `sum`, and those of `value` alone
+    /// after it. `left` parts of `value` come, enough for the first. Returns how many are left for the next one.
+    fn averages(&mut self, value: i64, left: u64, phase: u64, sum: i64) -> u64 {
+        let part = self.period - phase;
+        let first = if phase == 0 { value } else { self.over_period.divide(sum + value * part as i64) };
+        self.waiting.push(first as i32);
+        let mut left = left - part;
+        while left >= self.period {
+            self.waiting.push(value as i32);
+            left -= self.period;
+        }
+        left
+    }
+
+    /// Makes samples of all that has come. The filters need it once for many cycles, before anyone takes the samples.
+    pub fn finish(&mut self) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        self.filters.take(&self.waiting);
+        self.waiting.clear();
+        let high = self.filters.high;
+        let mut held = self.filters.held;
+        let mut at = 0;
+        while at + TAPS <= self.filters.recent.len() {
+            let smooth = self.filters.smooth(&self.filters.recent[at..at + TAPS]);
+            held += (smooth * 65_536 - held) / 65_536 * high;
+            self.put(smooth - held / 65_536);
+            at += FINE as usize;
+        }
+        self.filters.held = held;
+        self.filters.forget(at);
     }
 
     /// Without filters, a cycle counts in the sample in which it ends.

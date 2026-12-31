@@ -1,30 +1,38 @@
 -- Construct cpu_data_view for a real granted read, including
 -- the late sprite-status refresh. A discarded read of PPUSTATUS
 -- can still clear vblank. This lemma concerns just the CPU byte.
+-- A dummy read that a hold moves counts in its first held cycle. On
+-- an NTSC console that cycle returns what the CPU's own read would.
 -- https://www.nesdev.org/wiki/CPU_memory_map
 -- https://www.nesdev.org/wiki/PPU_registers
 -- https://www.nesdev.org/wiki/Controller_reading
+-- https://www.nesdev.org/wiki/DMA#Register_conflicts
 from Prim.Native.Nat use ℕ, bit_and, ◌≤◌
-from Rattle.cart.types use Board, Region
+from Rattle.cart.types use Board, Ntsc, Region
 from Rattle.cpu.specs.Cycles use Read
 from Rattle.cpu.types use Pins
 from Rattle.lift.crate.proofs.R1Action use choose
+from Rattle.lift.crate.proofs.R1Ahead use asked, who
 from Rattle.lift.crate.proofs.R1Arbitration use pins
 from Rattle.lift.crate.proofs.R1Clock use cases-bit
 from Rattle.lift.crate.proofs.R1ExactPins use selected
+from Rattle.lift.crate.proofs.R1External use read as leaves
 from Rattle.lift.crate.proofs.R1Hook use Pin, before, body, clear
 from Rattle.lift.crate.proofs.R1Read use prg-hit
 from Rattle.lift.crate.proofs.R1Ready use op
 from Rattle.lift.crate.proofs.R1Slice use actor, second, updated
 from Rattle.lift.specs.R1 use Beat, owner
-from Rattle.nes.specs.Clock use timing_spec
-from Rattle.nes.specs.CpuView use cpu_data_view, is_ppu_status_read_for_spec, is_ppu_status_read_spec
-from Rattle.nes.specs.MemoryMap use read_cart_val
-from Rattle.nes.specs.NesCycle use CpuHooks, perform_bus_access_spec, takes_again
+from Rattle.nes.specs.Clock use is_pal, timing_spec
+from Rattle.nes.specs.CpuView use
+    cpu_data_view, is_data_port, is_ppu_status_read_for_spec, is_ppu_status_read_spec
+from Rattle.nes.specs.MemoryMap use read_4015_val, read_cart_val
+from Rattle.nes.specs.NesCycle use CpuHooks, perform_bus_access_spec, read_cpu_spec, takes_again
 from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
-from RattleGenerated.Prelude use Bool, List, eqb, false, leb, ltb, true, ⊤, ◌&&◌, ◌≡◌
+from Rattle.ppu.specs.Ppu use ppu_second_read_waits
+from RattleGenerated.Prelude use
+    Bool, List, cond, eqb, false, leb, ltb, not, true, ⊤, ◌&&◌, ◌≡◌, ◌⊎◌
 from std.Logic use inl, inr
-from std.Path use ap, refl, sym, ◌∙◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
 
 abbrev pub cpu : Region → Nes → Nes → ℕ → ℕ → Input → ℕ
 cpu r n q a v i =
@@ -97,26 +105,89 @@ address f a reading = elim (cases-bit f.write) [
   | inr load ↦ (load, grind only (load, reading))
   ]
 
-access : (r : Region) (n q : Nes) (f : Pins) (a : ℕ) (k : Owner) (i : Input) →
-    k ≡ Owner.Cpu → op f ≡ Read a →
-    let bus = perform_bus_access_spec n k f.addr f.«data» f.write i in
-    cpu_data_view n Owner.Cpu a false i.pads
-        (updated q k bus.1 (is_ppu_status_read_for_spec r k f.write f.addr)
-            (takes_again (timing_spec r) k f.write f.addr bus.0)).1
-access r n q f a k i grant reading =
-    let p = address f a reading in
-    rw (grant, p.0, p.1) (read r n q a f.«data» i)
+-- ---- Who has the bus ----
 
-pub returned : (ch : CpuHooks) (x : Beat) (a : ℕ) →
-    Pin ch x.a.n.cpu → owner x.a.n ≡ Owner.Cpu → pins x.a.n ≡ Read a →
-    cpu_data_view (before ch x.a) Owner.Cpu a false x.input.pads (body ch x.a x.input).2
-returned ch x a pin granted reading =
+-- For the byte alone it makes no difference whether the CPU reads or a hold repeats the read.
+same-byte : (q : Nes) (v : ℕ) (see again : Bool) →
+    (updated q Owner.HaltRepeat v see again).1 ≡ (updated q Owner.Cpu v see again).1
+same-byte q v true again = refl
+same-byte q v false true = refl
+same-byte q v false false = refl
+
+-- A second read of $2007 in a row, before the question which chip it is.
+abbrev twice : Region → ℕ → Nes → Bool
+twice r a z =
+    is_data_port a && leb z.clock.ppu_wait (timing_spec r).lines_at && ppu_second_read_waits z.ppu
+
+repeats : (r : Region) (n q : Nes) (a v : ℕ) (i : Input) → is_pal r ≡ false → n.region ≡ Ntsc →
+    let bus = perform_bus_access_spec n Owner.HaltRepeat a v false i in
+    (updated q Owner.HaltRepeat bus.1 (is_ppu_status_read_for_spec r Owner.HaltRepeat false a)
+        (takes_again (timing_spec r) Owner.HaltRepeat false a bus.0)).1 ≡ cpu r n q a v i
+repeats r n q a v i slow region =
+    let z = (read_cpu_spec n a i).0 in
+    let d = (read_cpu_spec n a i).1 in
+    let see = is_ppu_status_read_spec Owner.Cpu false a in
+    let byte : Bool → Bool → ℕ = λ pal late.
+        (updated q Owner.HaltRepeat d (cond pal false see) (twice r a z && not late)).1 in
+    let skip : (is_pal n.region && leb 8192 a && ltb a 16416) ≡ false = rw region refl in
+    let end : is_pal z.region ≡ false = ap is_pal ((leaves n a i).0.2 ∙ region) in
+    rw skip (ap (λ g. byte g (is_pal z.region)) slow ∙ ap (byte false) end
+        ∙ same-byte q d see (twice r a z && true))
+
+abbrev Served : Owner → Region → Nes → Type 0
+Served k r n = (k ≡ Owner.Cpu) ⊎ ((k ≡ Owner.HaltRepeat) × (is_pal r ≡ false) × (n.region ≡ Ntsc))
+
+reply : (r : Region) (n q : Nes) (f : Pins) (a : ℕ) (k : Owner) (i : Input) →
+    Served k r n → op f ≡ Read a →
+    let bus = perform_bus_access_spec n k f.addr f.«data» f.write i in
+    (updated q k bus.1 (is_ppu_status_read_for_spec r k f.write f.addr)
+        (takes_again (timing_spec r) k f.write f.addr bus.0)).1 ≡ cpu r n q a f.«data» i
+reply r n q f a k i (inl mine) reading =
+    let p = address f a reading in rw (mine, p.0, p.1) refl
+reply r n q f a k i (inr held) reading =
+    let p = address f a reading in
+    rw (held.0, p.0, p.1) (repeats r n q a f.«data» i held.1 held.2)
+
+-- The console answers the CPU in a cycle of its own, and in the first held cycle of a dummy read.
+abbrev pub Replies : Nes → Type 0
+Replies n = (owner n ≡ Owner.Cpu) ⊎ ((owner n ≡ Owner.HaltRepeat) × (n.region ≡ Ntsc))
+
+pub replies : (n : Nes) → who n ≡ Owner.Cpu → n.region ≡ Ntsc → Replies n
+replies n go region = elim (asked n go) [
+    inl mine ↦ inl mine.0 | inr ahead ↦ inr (ahead.0, region) ]
+
+-- The byte of such a cycle is that of the CPU's own read, on the same two PPU states.
+pub replied : (ch : CpuHooks) (x : Beat) (a : ℕ) →
+    Pin ch x.a.n.cpu → Replies x.a.n → pins x.a.n ≡ Read a →
+    let f = ch.pins x.a.n.cpu in
+    (body ch x.a x.input).2 ≡ cpu x.a.n.region (before ch x.a)
+        (second (clear x.a.n) f x.input x.a.out).0 a f.«data» x.input
+replied ch x a pin asks reading =
     let f = ch.pins x.a.n.cpu in
     let n = clear x.a.n in
     let same = selected x.a.n.cpu f pin.0 in
-    let q = (second n f x.input x.a.out).0 in
-    access n.region (before ch x.a) q f a (actor n f) x.input (choose n f same ∙ granted)
-        (same ∙ reading)
+    let mine : actor n f ≡ owner x.a.n = choose n f same in
+    let who-reads : Served (actor n f) x.a.n.region (before ch x.a) = elim asks [
+        inl go ↦ inl (mine ∙ go)
+      | inr held ↦ inr (mine ∙ held.0, ap is_pal held.1, held.1) ] in
+    reply x.a.n.region (before ch x.a) (second n f x.input x.a.out).0 f a (actor n f) x.input
+        who-reads (same ∙ reading)
+
+pub returned : (ch : CpuHooks) (x : Beat) (a : ℕ) →
+    Pin ch x.a.n.cpu → Replies x.a.n → pins x.a.n ≡ Read a →
+    cpu_data_view (before ch x.a) Owner.Cpu a false x.input.pads (body ch x.a x.input).2
+returned ch x a pin asks reading =
+    let f = ch.pins x.a.n.cpu in
+    let n = before ch x.a in
+    let q = (second (clear x.a.n) f x.input x.a.out).0 in
+    subst (cpu_data_view n Owner.Cpu a false x.input.pads) (sym (replied ch x a pin asks reading))
+        (read x.a.n.region n q a f.«data» x.input)
+
+-- A read of $4015 gets the register as the access finds it.
+pub status : (ch : CpuHooks) (x : Beat) →
+    Pin ch x.a.n.cpu → Replies x.a.n → pins x.a.n ≡ Read 16405 →
+    (body ch x.a x.input).2 ≡ read_4015_val (before ch x.a)
+status ch x pin asks reading = replied ch x 16405 pin asks reading
 
 -- In cartridge RAM and in ROM the byte is the cartridge's answer, on any board.
 answer : (r : Region) (n q : Nes) (a v : ℕ) (i : Input) → 24576 ≤ a →
@@ -131,22 +202,10 @@ answer g n q a v i hi =
     let k : eqb a 16407 ≡ false = grind only hi in
     rw (r, h, p, io, s, j, k) refl
 
-fetched : (r : Region) (n q : Nes) (f : Pins) (a : ℕ) (k : Owner) (i : Input) →
-    k ≡ Owner.Cpu → op f ≡ Read a → 24576 ≤ a →
-    let bus = perform_bus_access_spec n k f.addr f.«data» f.write i in
-    (updated q k bus.1 (is_ppu_status_read_for_spec r k f.write f.addr)
-        (takes_again (timing_spec r) k f.write f.addr bus.0)).1 ≡ read_cart_val n a
-fetched r n q f a k i grant reading hi =
-    let p = address f a reading in
-    rw (grant, p.0, p.1) (answer r n q a f.«data» i hi)
-
 pub loaded : (ch : CpuHooks) (x : Beat) (a : ℕ) →
-    Pin ch x.a.n.cpu → owner x.a.n ≡ Owner.Cpu → pins x.a.n ≡ Read a → 24576 ≤ a →
+    Pin ch x.a.n.cpu → Replies x.a.n → pins x.a.n ≡ Read a → 24576 ≤ a →
     (body ch x.a x.input).2 ≡ read_cart_val (before ch x.a) a
-loaded ch x a pin granted reading hi =
+loaded ch x a pin asks reading hi =
     let f = ch.pins x.a.n.cpu in
-    let n = clear x.a.n in
-    let same = selected x.a.n.cpu f pin.0 in
-    let q = (second n f x.input x.a.out).0 in
-    fetched n.region (before ch x.a) q f a (actor n f) x.input (choose n f same ∙ granted)
-        (same ∙ reading) hi
+    let q = (second (clear x.a.n) f x.input x.a.out).0 in
+    replied ch x a pin asks reading ∙ answer x.a.n.region (before ch x.a) q a f.«data» x.input hi

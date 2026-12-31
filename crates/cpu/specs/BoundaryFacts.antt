@@ -5,6 +5,8 @@
 --   2. Boundaries (`is_boundary`), no-early-retirement (`nonbranch_no_fetch_ok`),
 --      finite-window grant count derivation (`count_granted_of_*_boundary`),
 --      and open-prefix transient write safety (`all_writes_transient`).
+--      A held cycle (`hold_core`) reads no stale field either (`hold_core_eq`), and it ends
+--      at a boundary exactly when it began at one (`hold_boundary`).
 --   3. Single-operation IRQ exclusion (with exact `RTI` exception) and
 --      multi-operation composition over accepted boundaries.
 --
@@ -20,7 +22,7 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-from Rattle.cpu.specs.Ops use FLAG_I, branch_cond, flag_bit, norm_p, set_nz_p, signed8
+from Rattle.cpu.specs.Ops use FLAG_I, branch_cond, flag_bit, norm_p, set_nz_p, signed8, with_flag
 from Rattle.cpu.specs.Instructions use
     Instr, MAbx, MAbs, MAby, MAcc, MBrk, MImp, MImm, MIzx, MIzy,
     MJmpAbs, MJmpInd, MJsr, MPull, MPush, MRel, MRti, MRts, MZp, MZpx, MZpy,
@@ -33,9 +35,15 @@ from Rattle.cpu.specs.CycleStep use
     PhExec, PhFetch, PhInterrupt, PhJammed,
     bus_write, core_clock_official, core_pins, core_regs,
     exec_clock, exec_imp_spec, exec_read_spec, exec_rmw_spec,
-    fetch_core, int_clock, int_core, is_official_opcode, store_val_spec
+    fetch_core, held_addr_hi, held_crossed, held_fixes, held_irq, held_p, held_page, held_pc,
+    held_polls, held_step, held_vector, hold_core, hold_irq_line, hold_step,
+    int_clock, int_core, is_official_opcode, store_val_spec
 from Rattle.cpu.specs.Interrupts use
-    IntLatches, LinesState, finish_decision_spec, poll_or_spec, poll_spec, sample_lines_spec
+    IntLatches, LinesState, finish_decision_spec, hold_lat, late_nmi,
+    poll_or_spec, poll_spec, sample_lines_spec
+from Rattle.cpu.specs.Held use
+    hold_core_exec, hold_core_int, hold_fetch, hold_irq_exec, hold_irq_quiet, hold_jammed,
+    polls_only_exec
 from Rattle.cpu.specs.Bus use
     cycles_instr_bus, exec_instr_bus, is_stack_addr, no_fetch_in_tail_oracle,
     nonfinal_writes_transient, run_core_oracle, step_core_oracle, trace_instr_bus
@@ -47,14 +55,16 @@ from Rattle.cpu.specs.RefinementFacts use exec_clock_preserves_mode_op
 from Rattle.cpu.specs.InterimFacts use
     interim_instr_bus_ok, interim_irq_ok, interim_nmi_ok, interim_reset_ok
 from Rattle.cpu.specs.LiveFacts use
-    all_stalled, clear_irq_cycles, clear_irq_lines, core_clock_fetch_eq,
-    count_granted_live, ends_granted, eq_mod_irq,
+    all_stalled, clear_irq_cycles, clear_irq_lines, core_after_held, core_after_stalls,
+    core_clock_fetch_eq, count_granted_live, ends_granted, ends_int, eq_mod_irq,
     exec_clock_preserves_step_ok, exec_clock_write_ignores_d,
     exec_step_ok, exec_step_ok_of_step1, granted_rd_match,
-    i_set_at_polls, init_cycles, last_cycle, lat_after_cycles,
-    live_run_append, live_run_irq_irrel, official_nonbranch_live_ok, pred_nat,
+    i_set_at_polls, init_cycles, int_live_post_hijack_held, keeps, last_cycle, lat_after_cycles,
+    live_run_append, live_run_irq_irrel, live_step_held, live_step_keeps,
+    official_nonbranch_live_ok, pred_nat, quiet,
     rel_live_ok, rel_taken_cross_page_live_ok, rel_taken_same_page_live_ok,
-    nmi_live_ok, irq_live_ok, reset_live_ok, brk_live_ok, trace_brk_hijacked
+    nmi_live_mid, nmi_live_ok, irq_live_ok, reset_live_mid, reset_live_ok, brk_live_ok,
+    stalls_where, trace_brk_hijacked
 
 -- ---------------------------------------------------------------------------
 -- Part 1: Live-latch equivalence (`live_core_eq`) and stale-field transport
@@ -63,6 +73,9 @@ from Rattle.cpu.specs.LiveFacts use
 -- Which sequencer latch fields are actually read before being overwritten
 -- from state `c`. At `PhFetch` and `PhInterrupt step = 0`, stale values in
 -- `opcode, mode, op, ptr, addr_lo, addr_hi, bus_data, crossed` are ignored.
+-- Step 0 of an indexed instruction is a load whose dummy read was held (`held_step`): it
+-- reads at its address and needs nothing else. A held cycle counts too: the last cycle of a
+-- taken branch looks at the offset when it is held (`held_pc`).
 abbrev pub need_ptr : Core → Bool
 need_ptr c =
     cond (eqb c.mode 19 || eqb c.mode 20 || eqb c.mode 21)
@@ -112,11 +125,12 @@ need_bus_data c =
     (cond (leb 5 m && leb m 12) (not (eqb s 1 || eqb s 2 || eqb s 3))
     (cond (eqb m 14 || eqb m 17) (not (eqb s 1 || eqb s 2 || eqb s 3))
     (cond (eqb m 13 || eqb m 15 || eqb m 16 || eqb m 18)
-        (not (eqb s 1 || eqb s 2 || eqb s 3 || eqb s 4))
+        (not (eqb s 0 || eqb s 1 || eqb s 2 || eqb s 3 || eqb s 4))
     (cond (leb 19 m && leb m 21) (not (eqb s 1 || eqb s 2 || eqb s 3 || eqb s 4 || eqb s 5))
     (cond (eqb m 23) (not (eqb s 1 || eqb s 2 || eqb s 3 || eqb s 4))
-    (cond (eqb m 22 || eqb m 24) (not (eqb s 1 || eqb s 2 || eqb s 3 || eqb s 4 || eqb s 5))
-    (cond (eqb m 25) (eqb s 2)
+    (cond (eqb m 22 || eqb m 24)
+        (not (eqb s 0 || eqb s 1 || eqb s 2 || eqb s 3 || eqb s 4 || eqb s 5))
+    (cond (eqb m 25) (eqb s 2 || eqb s 3)
     (cond (eqb m 27) (not (eqb s 1 || eqb s 2 || eqb s 3))
     (cond (eqb m 31) (not (eqb s 1))
     false)))))))))
@@ -296,8 +310,12 @@ live_core_eq_pins c1 c2 h =
                   (λ hs4.
                     let halo = hst.4 (grind_qf only (h13, hs1, hs3, hs4)) in
                     let hahi = hst.5 (grind_qf only (h13, hs1, hs3, hs4)) in
-                    let hbd = hst.7 (grind_qf only (h13, hs1, hs3, hs4)) in
-                    grind_qf only (hp, he.0, he.1, hst.0, hst.1, hst.2, halo, hahi, hbd, h0f, h2f, h5f, h10f, h13, hs1, hs3, hs4)))))
+                    eg (eqb s 0)
+                      (λ hs0.
+                        grind_qf only (hp, he.0, he.1, hst.0, hst.1, hst.2, halo, hahi, h0f, h2f, h5f, h10f, h13, hs1, hs3, hs4, hs0))
+                      (λ hs0.
+                        let hbd = hst.7 (grind_qf only (h13, hs1, hs3, hs4, hs0)) in
+                        grind_qf only (hp, he.0, he.1, hst.0, hst.1, hst.2, halo, hahi, hbd, h0f, h2f, h5f, h10f, h13, hs1, hs3, hs4, hs0))))))
           (λ h13f. eg (eqb m 19 || eqb m 20 || eqb m 21)
             (λ h19. eg (eqb s 1)
               (λ hs1. grind_qf only (hp, he.0, he.1, hst.0, hst.1, hst.2, h0f, h2f, h5f, h10f, h13f, h19, hs1))
@@ -340,8 +358,12 @@ live_core_eq_pins c1 c2 h =
                     (λ hs5.
                       let halo = hst.4 (grind_qf only (h22, hs1, hs2, hs4, hs5)) in
                       let hahi = hst.5 (grind_qf only (h22, hs1, hs2, hs4, hs5)) in
-                      let hbd = hst.7 (grind_qf only (h22, hs1, hs2, hs4, hs5)) in
-                      grind_qf only (hp, he.0, he.1, hst.0, hst.1, hst.2, halo, hahi, hbd, h0f, h2f, h5f, h10f, h13f, h19f, h22, hs1, hs2, hs4, hs5))))))
+                      eg (eqb s 0)
+                        (λ hs0.
+                          grind_qf only (hp, he.0, he.1, hst.0, hst.1, hst.2, halo, hahi, h0f, h2f, h5f, h10f, h13f, h19f, h22, hs1, hs2, hs4, hs5, hs0))
+                        (λ hs0.
+                          let hbd = hst.7 (grind_qf only (h22, hs1, hs2, hs4, hs5, hs0)) in
+                          grind_qf only (hp, he.0, he.1, hst.0, hst.1, hst.2, halo, hahi, hbd, h0f, h2f, h5f, h10f, h13f, h19f, h22, hs1, hs2, hs4, hs5, hs0)))))))
           (λ h22f. eg (eqb m 27)
             (λ h27. eg (eqb s 1 || eqb s 2)
               (λ hs1. grind_qf only (hp, he.0, he.1, hst.0, hst.1, hst.2, h0f, h2f, h5f, h10f, h13f, h19f, h22f, h27, hs1))
@@ -475,6 +497,10 @@ finish_read_live_eq : (c1 c2 : Core) (d : ℕ)
                    (record (exec_read_spec c2 d) { phase = PhFetch; step = 0 })
 finish_read_live_eq c1 c2 d hr hop =
     finish_live_core_eq (exec_read_spec c1 d) (exec_read_spec c2 d) (exec_read_regs_eq c1 c2 d hr hop)
+
+-- The register that abs,X or abs,Y adds.
+abbrev index_of : (m x y : ℕ) → ℕ
+index_of m x y = cond (eqb m 16 || eqb m 17 || eqb m 18) y x
 
 -- Helper: `exec_clock` preserves `live_core_eq` (split by mode group).
 exec_core_eq : (c1 c2 : Core) (d : ℕ)
@@ -777,7 +803,33 @@ exec_core_eq c1 c2 d hp1 hp2 hr hl =
         (λ hs1. es (eqb c1.step 2)
           (λ hs2.
             let halo = hl.4 (grind_qf only (h13, hs1, hs2)) in
-            grind_qf only (hp1, hp2, hr, hl.0, hl.1, hl.2, halo, h0f, h1f, h2f, h5f, h10f, h13, hs1, hs2))
+            let sum1 = c1.addr_lo + index_of c1.mode c1.x c1.y in
+            let sum2 = c2.addr_lo + index_of c2.mode c2.x c2.y in
+            let r1 : Core = record c1 {
+              addr_lo = sum1 % 256; addr_hi = d; crossed = leb 256 sum1; pc = wrap16_add c1.pc 1; step = 3;
+            } in
+            let r2 : Core = record c2 {
+              addr_lo = sum2 % 256; addr_hi = d; crossed = leb 256 sum2; pc = wrap16_add c2.pc 1; step = 3;
+            } in
+            let he1 : exec_clock c1 d ≡ r1 =
+              grind_qf only (h0f, h1f, h2f, h5f, h10f, h13, hs1, hs2) steps 12800000 in
+            let he2 : exec_clock c2 d ≡ r2 =
+              grind_qf only (h0f, h1f, h2f, h5f, h10f, h13, hs1, hs2, hl.0, hl.2) steps 12800000 in
+            let hsum : sum1 ≡ sum2 = λ i. halo i + index_of (hl.0 i) (hr i).x (hr i).y in
+            let hregs : core_regs r1 ≡ core_regs r2 = λ i. record (hr i) { pc = wrap16_add (hr i).pc 1 } in
+            let hpl : exec_latches_eq r1 r2 =
+              (hl.0, hl.1, refl,
+               λ hptr. grind_qf only (hptr, h13),
+               λ _. ap (λ (s : ℕ). s % 256) hsum,
+               λ _. refl,
+               λ _. ap (λ (s : ℕ). leb 256 s) hsum,
+               λ hbd. grind_qf only (hbd, h13)) in
+            let hok : live_core_eq r1 r2 =
+              (hregs, hp1 ∙ sym hp2,
+               subst (λ ph. phase_int_eq ph r1 r2) (sym hp1) refl,
+               subst (λ ph. phase_latches_eq ph r1 r2) (sym hp1) hpl) in
+            subst (λ x. live_core_eq x (exec_clock c2 d)) (sym he1)
+              (subst (λ y. live_core_eq r1 y) (sym he2) hok))
           (λ hs2. es (eqb c1.step 3)
             (λ hs3.
               let halo = hl.4 (grind_qf only (h13, hs1, hs2, hs3)) in
@@ -830,13 +882,35 @@ exec_core_eq c1 c2 d hp1 hp2 hr hl =
                           (sym he2) (finish_live_core_eq c1 c2 hr)))))
                 (λ hs5. eg (eqb m 13 || eqb m 16)
                   (λ hmr.
-                    let he1 : exec_clock c1 d ≡ record (exec_read_spec c1 d) { phase = PhFetch; step = 0 } =
-                      grind_qf only (h0f, h1f, h2f, h5f, h10f, h13, hs1, hs2, hs3, hs4, hs5, hmr) in
-                    let he2 : exec_clock c2 d ≡ record (exec_read_spec c2 d) { phase = PhFetch; step = 0 } =
-                      grind_qf only (h0f, h1f, h2f, h5f, h10f, h13, hs1, hs2, hs3, hs4, hs5, hmr, hl.0, hl.2) in
-                    subst (λ x. live_core_eq x (exec_clock c2 d)) (sym he1)
-                      (subst (λ y. live_core_eq (record (exec_read_spec c1 d) { phase = PhFetch; step = 0 }) y)
-                        (sym he2) (finish_read_live_eq c1 c2 d hr hl.1)))
+                    es (eqb c1.step 0)
+                      (λ hs0.
+                        let halo = hl.4 (grind_qf only (h13, hs1, hs2)) in
+                        let hahi = hl.5 (grind_qf only (h13, hs1, hs2)) in
+                        let r1 : Core = record c1 { step = 4 } in
+                        let r2 : Core = record c2 { step = 4 } in
+                        let he1 : exec_clock c1 d ≡ r1 = grind_qf only (h0f, h1f, h2f, h5f, h10f, h13, hs1, hs2, hs3, hs4, hs5, hmr, hs0) in
+                        let he2 : exec_clock c2 d ≡ r2 = grind_qf only (h0f, h1f, h2f, h5f, h10f, h13, hs1, hs2, hs3, hs4, hs5, hmr, hs0, hl.0, hl.2) in
+                        let hpl : exec_latches_eq r1 r2 =
+                          (hl.0, hl.1, refl,
+                           λ hptr. grind_qf only (hptr, hmr),
+                           λ _. halo,
+                           λ _. hahi,
+                           λ hcr. grind_qf only (hcr, hmr),
+                           λ hbd. grind_qf only (hbd, hmr)) in
+                        let hok : live_core_eq r1 r2 =
+                          (hr, hp1 ∙ sym hp2,
+                           subst (λ ph. phase_int_eq ph r1 r2) (sym hp1) refl,
+                           subst (λ ph. phase_latches_eq ph r1 r2) (sym hp1) hpl) in
+                        subst (λ x. live_core_eq x (exec_clock c2 d)) (sym he1)
+                          (subst (λ y. live_core_eq r1 y) (sym he2) hok))
+                      (λ hs0.
+                        let he1 : exec_clock c1 d ≡ record (exec_read_spec c1 d) { phase = PhFetch; step = 0 } =
+                          grind_qf only (h0f, h1f, h2f, h5f, h10f, h13, hs1, hs2, hs3, hs4, hs5, hmr, hs0) in
+                        let he2 : exec_clock c2 d ≡ record (exec_read_spec c2 d) { phase = PhFetch; step = 0 } =
+                          grind_qf only (h0f, h1f, h2f, h5f, h10f, h13, hs1, hs2, hs3, hs4, hs5, hmr, hs0, hl.0, hl.2) in
+                        subst (λ x. live_core_eq x (exec_clock c2 d)) (sym he1)
+                          (subst (λ y. live_core_eq (record (exec_read_spec c1 d) { phase = PhFetch; step = 0 }) y)
+                            (sym he2) (finish_read_live_eq c1 c2 d hr hl.1))))
                   (λ hmr. eg (eqb m 14 || eqb m 17)
                     (λ hmw.
                       let he1 : exec_clock c1 d ≡ record c1 { phase = PhFetch; step = 0 } =
@@ -998,13 +1072,35 @@ exec_core_eq c1 c2 d hp1 hp2 hr hl =
                             (sym he2) (finish_live_core_eq c1 c2 hr)))))
                   (λ hs6. eg (eqb m 22)
                     (λ hmr.
-                      let he1 : exec_clock c1 d ≡ record (exec_read_spec c1 d) { phase = PhFetch; step = 0 } =
-                        grind_qf only (h0f, h1f, h2f, h5f, h10f, h13f, h19f, h22, hs1, hs2, hs3, hs4, hs5, hs6, hmr) in
-                      let he2 : exec_clock c2 d ≡ record (exec_read_spec c2 d) { phase = PhFetch; step = 0 } =
-                        grind_qf only (h0f, h1f, h2f, h5f, h10f, h13f, h19f, h22, hs1, hs2, hs3, hs4, hs5, hs6, hmr, hl.0, hl.2) in
-                      subst (λ x. live_core_eq x (exec_clock c2 d)) (sym he1)
-                        (subst (λ y. live_core_eq (record (exec_read_spec c1 d) { phase = PhFetch; step = 0 }) y)
-                          (sym he2) (finish_read_live_eq c1 c2 d hr hl.1)))
+                      es (eqb c1.step 0)
+                        (λ hs0.
+                          let halo = hl.4 (grind_qf only (h22, hs1, hs2, hs3)) in
+                          let hahi = hl.5 (grind_qf only (h22, hs1, hs2, hs3)) in
+                          let r1 : Core = record c1 { step = 5 } in
+                          let r2 : Core = record c2 { step = 5 } in
+                          let he1 : exec_clock c1 d ≡ r1 = grind_qf only (h0f, h1f, h2f, h5f, h10f, h13f, h19f, h22, hs1, hs2, hs3, hs4, hs5, hs6, hmr, hs0) in
+                          let he2 : exec_clock c2 d ≡ r2 = grind_qf only (h0f, h1f, h2f, h5f, h10f, h13f, h19f, h22, hs1, hs2, hs3, hs4, hs5, hs6, hmr, hs0, hl.0, hl.2) in
+                          let hpl : exec_latches_eq r1 r2 =
+                            (hl.0, hl.1, refl,
+                             λ hptr. grind_qf only (hptr, hmr),
+                             λ _. halo,
+                             λ _. hahi,
+                             λ hcr. grind_qf only (hcr, hmr),
+                             λ hbd. grind_qf only (hbd, hmr)) in
+                          let hok : live_core_eq r1 r2 =
+                            (hr, hp1 ∙ sym hp2,
+                             subst (λ ph. phase_int_eq ph r1 r2) (sym hp1) refl,
+                             subst (λ ph. phase_latches_eq ph r1 r2) (sym hp1) hpl) in
+                          subst (λ x. live_core_eq x (exec_clock c2 d)) (sym he1)
+                            (subst (λ y. live_core_eq r1 y) (sym he2) hok))
+                        (λ hs0.
+                          let he1 : exec_clock c1 d ≡ record (exec_read_spec c1 d) { phase = PhFetch; step = 0 } =
+                            grind_qf only (h0f, h1f, h2f, h5f, h10f, h13f, h19f, h22, hs1, hs2, hs3, hs4, hs5, hs6, hmr, hs0) in
+                          let he2 : exec_clock c2 d ≡ record (exec_read_spec c2 d) { phase = PhFetch; step = 0 } =
+                            grind_qf only (h0f, h1f, h2f, h5f, h10f, h13f, h19f, h22, hs1, hs2, hs3, hs4, hs5, hs6, hmr, hs0, hl.0, hl.2) in
+                          subst (λ x. live_core_eq x (exec_clock c2 d)) (sym he1)
+                            (subst (λ y. live_core_eq (record (exec_read_spec c1 d) { phase = PhFetch; step = 0 }) y)
+                              (sym he2) (finish_read_live_eq c1 c2 d hr hl.1))))
                     (λ hmr. eg (eqb m 23)
                       (λ hmw.
                         let he1 : exec_clock c1 d ≡ record c1 { phase = PhFetch; step = 0 } =
@@ -1088,7 +1184,7 @@ exec_core_eq c1 c2 d hp1 hp2 hr hl =
                    λ halo. grind_qf only (halo, h25),
                    λ _. refl,
                    λ hcr. grind_qf only (hcr, h25),
-                   λ hbd'. grind_qf only (hbd', h25)) in
+                   λ _. hbd) in
                 let hok : live_core_eq r1 r2 =
                   (grind_qf only hr, hp1 ∙ sym hp2,
                    subst (λ ph. phase_int_eq ph r1 r2) (sym hp1) refl,
@@ -1293,6 +1389,253 @@ exec_clock_live_congr c1 c2 lat1 lat2 d hp1 hp2 hr hl hlat =
              grind_qf only (hmode, hstep, hph1, hbf, hlat, hp_eq))
       ] refl
 
+-- A held cycle reads `crossed` only where `need_crossed` says so. Elsewhere no address is
+-- corrected, and whether the instruction polls doesn't hang on it.
+abbrev crossed_at : ℕ → ℕ → Bool
+crossed_at m s =
+    cond (leb 13 m && leb m 18) (eqb s 3)
+    (cond (leb 22 m && leb m 24) (eqb s 4)
+    false)
+
+no_fix : (m s : ℕ) (crossed : Bool) → crossed_at m s ≡ false → held_fixes m s crossed ≡ false
+no_fix m s crossed h = grind_qf only h steps 12800000
+
+same_polls : (m s : ℕ) (x y : Bool) → crossed_at m s ≡ false → held_polls m s x ≡ held_polls m s y
+same_polls m s x y h = grind_qf only h steps 12800000
+
+held_fixes_eq : (c1 c2 : Core) → exec_latches_eq c1 c2
+    → held_fixes c1.mode c1.step c1.crossed ≡ held_fixes c2.mode c2.step c2.crossed
+held_fixes_eq c1 c2 hl = go (crossed_at c1.mode c1.step) refl
+  where
+    go : (b : Bool) → crossed_at c1.mode c1.step ≡ b
+        → held_fixes c1.mode c1.step c1.crossed ≡ held_fixes c2.mode c2.step c2.crossed
+    go true h = λ i. held_fixes (hl.0 i) (hl.2 i) (hl.6 h i)
+    go false h =
+        let h2 : crossed_at c2.mode c2.step ≡ crossed_at c1.mode c1.step =
+          λ i. crossed_at (sym hl.0 i) (sym hl.2 i) in
+        no_fix c1.mode c1.step c1.crossed h ∙ sym (no_fix c2.mode c2.step c2.crossed (h2 ∙ h))
+
+held_polls_eq : (c1 c2 : Core) → exec_latches_eq c1 c2
+    → held_polls c1.mode c1.step c1.crossed ≡ held_polls c2.mode c2.step c2.crossed
+held_polls_eq c1 c2 hl = go (crossed_at c1.mode c1.step) refl
+  where
+    go : (b : Bool) → crossed_at c1.mode c1.step ≡ b
+        → held_polls c1.mode c1.step c1.crossed ≡ held_polls c2.mode c2.step c2.crossed
+    go true h = λ i. held_polls (hl.0 i) (hl.2 i) (hl.6 h i)
+    go false h =
+        let h2 : held_polls c1.mode c1.step c2.crossed ≡ held_polls c2.mode c2.step c2.crossed =
+          λ i. held_polls (hl.0 i) (hl.2 i) c2.crossed in
+        same_polls c1.mode c1.step c1.crossed c2.crossed h ∙ h2
+
+held_pc_eq : (c1 c2 : Core) → core_regs c1 ≡ core_regs c2 → exec_latches_eq c1 c2
+    → held_pc c1.mode c1.step c1.bus_data c1.addr_hi c1.pc
+      ≡ held_pc c2.mode c2.step c2.bus_data c2.addr_hi c2.pc
+held_pc_eq c1 c2 hr hl = go (eqb c1.mode 25 && eqb c1.step 3) refl
+  where
+    go : (b : Bool) → (eqb c1.mode 25 && eqb c1.step 3) ≡ b
+        → held_pc c1.mode c1.step c1.bus_data c1.addr_hi c1.pc
+          ≡ held_pc c2.mode c2.step c2.bus_data c2.addr_hi c2.pc
+    go true h =
+        let hbd : c1.bus_data ≡ c2.bus_data = hl.7 (grind_qf only h) in
+        let hahi : c1.addr_hi ≡ c2.addr_hi = hl.5 (grind_qf only h) in
+        λ i. held_pc (hl.0 i) (hl.2 i) (hbd i) (hahi i) (hr i).pc
+    go false h =
+        let hpc : c1.pc ≡ c2.pc = ap (λ (r : Regs). r.pc) hr in
+        grind_qf only (h, hl.0, hl.2, hpc)
+
+-- What is needed after a held cycle was needed before it: the step is the same, or it is 0
+-- where a load still has its byte to read.
+after_hold : (need : ℕ → Bool) (c : Core)
+    → ((held_fixes c.mode c.step c.crossed && (eqb c.mode 13 || eqb c.mode 16 || eqb c.mode 22))
+          ≡ true
+        → need 0 ≡ true → need c.step ≡ true)
+    → need (held_step c.mode c.step c.crossed) ≡ true
+    → need c.step ≡ true
+after_hold need c h0 hn =
+    go (held_fixes c.mode c.step c.crossed && (eqb c.mode 13 || eqb c.mode 16 || eqb c.mode 22))
+        refl hn
+  where
+    go : (b : Bool)
+        → (held_fixes c.mode c.step c.crossed && (eqb c.mode 13 || eqb c.mode 16 || eqb c.mode 22))
+          ≡ b
+        → need (cond b 0 c.step) ≡ true
+        → need c.step ≡ true
+    go true hb h = h0 hb h
+    go false _ h = h
+
+hold_exec_eq : (c1 c2 : Core)
+    → c1.phase ≡ PhExec → c2.phase ≡ PhExec
+    → core_regs c1 ≡ core_regs c2 → exec_latches_eq c1 c2
+    → live_core_eq (hold_core c1) (hold_core c2)
+hold_exec_eq c1 c2 hp1 hp2 hr hl =
+    let r1 : Core = record c1 {
+      p = held_p c1.mode c1.op c1.step c1.crossed c1.p;
+      pc = held_pc c1.mode c1.step c1.bus_data c1.addr_hi c1.pc;
+      step = held_step c1.mode c1.step c1.crossed;
+      addr_hi = held_addr_hi c1.mode c1.op c1.step c1.a c1.x c1.y c1.addr_hi c1.crossed;
+      crossed = held_crossed c1.mode c1.step c1.crossed;
+    } in
+    let r2 : Core = record c2 {
+      p = held_p c2.mode c2.op c2.step c2.crossed c2.p;
+      pc = held_pc c2.mode c2.step c2.bus_data c2.addr_hi c2.pc;
+      step = held_step c2.mode c2.step c2.crossed;
+      addr_hi = held_addr_hi c2.mode c2.op c2.step c2.a c2.x c2.y c2.addr_hi c2.crossed;
+      crossed = held_crossed c2.mode c2.step c2.crossed;
+    } in
+    let hfix = held_fixes_eq c1 c2 hl in
+    let hpolls = held_polls_eq c1 c2 hl in
+    let hp : r1.p ≡ r2.p =
+      λ i. cond (hpolls i && eqb (hl.1 i) 53) (with_flag (hr i).p FLAG_I false) (hr i).p in
+    let hpc : r1.pc ≡ r2.pc = held_pc_eq c1 c2 hr hl in
+    let hregs : core_regs r1 ≡ core_regs r2 = λ i. record (hr i) { p = hp i; pc = hpc i } in
+    let hstep : r1.step ≡ r2.step =
+      λ i. cond (hfix i && (eqb (hl.0 i) 13 || eqb (hl.0 i) 16 || eqb (hl.0 i) 22)) 0 (hl.2 i) in
+    let hhi : c1.addr_hi ≡ c2.addr_hi → r1.addr_hi ≡ r2.addr_hi =
+      λ hh i. cond (hfix i)
+          (cond (eqb (hl.0 i) 14 || eqb (hl.0 i) 17 || eqb (hl.0 i) 23)
+              (held_page (hl.1 i) (hr i).a (hr i).x (hr i).y ((hh i + 1) % 256))
+              ((hh i + 1) % 256))
+          (hh i) in
+    let hcross : c1.crossed ≡ c2.crossed → r1.crossed ≡ r2.crossed =
+      λ hx i. cond (hfix i) false (hx i) in
+    let hpl : exec_latches_eq r1 r2 =
+      (hl.0, hl.1, hstep,
+       λ hn. hl.3 (after_hold (λ (s : ℕ). need_ptr (record c1 { step = s })) c1
+                     (λ hb h0. grind_qf only (hb, h0)) hn),
+       λ hn. hl.4 (after_hold (λ (s : ℕ). need_addr_lo (record c1 { step = s })) c1
+                     (λ hb _. grind_qf only hb) hn),
+       λ hn. hhi (hl.5 (after_hold (λ (s : ℕ). need_addr_hi (record c1 { step = s })) c1
+                     (λ hb _. grind_qf only hb) hn)),
+       λ hn. hcross (hl.6 (after_hold (λ (s : ℕ). need_crossed (record c1 { step = s })) c1
+                     (λ hb h0. grind_qf only (hb, h0)) hn)),
+       λ hn. hl.7 (after_hold (λ (s : ℕ). need_bus_data (record c1 { step = s })) c1
+                     (λ hb h0. grind_qf only (hb, h0)) hn)) in
+    let hok : live_core_eq r1 r2 =
+      (hregs, hp1 ∙ sym hp2,
+       subst (λ ph. phase_int_eq ph r1 r2) (sym hp1) refl,
+       subst (λ ph. phase_latches_eq ph r1 r2) (sym hp1) hpl) in
+    subst (λ (x : Core). live_core_eq x (hold_core c2)) (sym (hold_core_exec c1 hp1))
+      (subst (λ (y : Core). live_core_eq r1 y) (sym (hold_core_exec c2 hp2)) hok)
+
+-- The low byte of the vector is needed in the last cycle of a sequence, held or not.
+abbrev before_last : ℕ → Bool
+before_last s = eqb s 0 || eqb s 1 || eqb s 2 || eqb s 3 || eqb s 4 || eqb s 5
+
+last_held : (s : ℕ) → before_last (held_vector s) ≡ false → before_last s ≡ false
+last_held s h = go (eqb s 6) refl h
+  where
+    go : (b : Bool) → eqb s 6 ≡ b → before_last (cond b 7 s) ≡ false → before_last s ≡ false
+    go true e _ = grind_qf only e
+    go false _ h1 = h1
+
+hold_int_eq : (c1 c2 : Core)
+    → c1.phase ≡ PhInterrupt → c2.phase ≡ PhInterrupt
+    → live_core_eq c1 c2
+    → live_core_eq (hold_core c1) (hold_core c2)
+hold_int_eq c1 c2 hp1 hp2 h =
+    let r1 : Core = record c1 { step = held_vector c1.step } in
+    let r2 : Core = record c2 { step = held_vector c2.step } in
+    let hint : (c1.int_kind ≡ c2.int_kind) × (c1.vec_nmi ≡ c2.vec_nmi) =
+      subst (λ ph. phase_int_eq ph c1 c2) hp1 h.2 in
+    let hpl : int_latches_eq c1 c2 = subst (λ ph. phase_latches_eq ph c1 c2) hp1 h.3 in
+    let hpl1 : int_latches_eq r1 r2 =
+      (ap held_vector hpl.0, λ hb. hpl.1 (last_held c1.step hb)) in
+    let hok : live_core_eq r1 r2 =
+      (h.0, h.1,
+       subst (λ ph. phase_int_eq ph r1 r2) (sym hp1) hint,
+       subst (λ ph. phase_latches_eq ph r1 r2) (sym hp1) hpl1) in
+    subst (λ (x : Core). live_core_eq x (hold_core c2)) (sym (hold_core_int c1 hp1))
+      (subst (λ (y : Core). live_core_eq r1 y) (sym (hold_core_int c2 hp2)) hok)
+
+hold_same_eq : (c1 c2 : Core) → live_core_eq c1 c2
+    → hold_core c1 ≡ c1 → hold_core c2 ≡ c2
+    → live_core_eq (hold_core c1) (hold_core c2)
+hold_same_eq c1 c2 h h1 h2 =
+    subst (λ (x : Core). live_core_eq x (hold_core c2)) (sym h1)
+      (subst (λ (y : Core). live_core_eq c1 y) (sym h2) h)
+
+-- A held cycle keeps `live_core_eq`.
+pub hold_core_eq : (c1 c2 : Core)
+    → live_core_eq c1 c2 → live_core_eq (hold_core c1) (hold_core c2)
+hold_core_eq c1 c2 h =
+    elim c1.phase as (λ ph. c1.phase ≡ ph → live_core_eq (hold_core c1) (hold_core c2)) [
+      | PhFetch ↦ λ hp1.
+          hold_same_eq c1 c2 h (hold_fetch c1 hp1) (hold_fetch c2 (sym h.1 ∙ hp1))
+      | PhExec ↦ λ hp1.
+          hold_exec_eq c1 c2 hp1 (sym h.1 ∙ hp1) h.0
+            (subst (λ ph. phase_latches_eq ph c1 c2) hp1 h.3)
+      | PhInterrupt ↦ λ hp1. hold_int_eq c1 c2 hp1 (sym h.1 ∙ hp1) h
+      | PhJammed ↦ λ hp1.
+          hold_same_eq c1 c2 h (hold_jammed c1 hp1) (hold_jammed c2 (sym h.1 ∙ hp1))
+    ] refl
+
+-- And it makes the same of the IRQ detector.
+pub hold_irq_eq : (c1 c2 : Core) (was irq : Bool)
+    → live_core_eq c1 c2 → hold_irq_line c1 was irq ≡ hold_irq_line c2 was irq
+hold_irq_eq c1 c2 was irq h =
+    let G : Type 0 = hold_irq_line c1 was irq ≡ hold_irq_line c2 was irq in
+    let other : (c1.phase ≡ PhExec → ⊥) → G =
+      λ hne.
+        hold_irq_quiet c1 was irq (polls_only_exec c1 hne)
+        ∙ sym (hold_irq_quiet c2 was irq (polls_only_exec c2 (λ he. hne (h.1 ∙ he)))) in
+    elim c1.phase as (λ ph. c1.phase ≡ ph → G) [
+      | PhFetch ↦ λ hp1. other (λ he. grind_qf only (hp1, he))
+      | PhExec ↦ λ hp1.
+          let hp2 : c2.phase ≡ PhExec = sym h.1 ∙ hp1 in
+          let hl : exec_latches_eq c1 c2 = subst (λ ph. phase_latches_eq ph c1 c2) hp1 h.3 in
+          let hpolls = held_polls_eq c1 c2 hl in
+          let hirq : held_irq c1.mode c1.op c1.step c1.crossed c1.p was irq
+              ≡ held_irq c2.mode c2.op c2.step c2.crossed c2.p was irq =
+            λ i. cond (hpolls i)
+                (cond (eqb (hl.1 i) 57) was
+                (cond (eqb (hl.1 i) 53)
+                    (irq || (was && not (flag_bit (h.0 i).p FLAG_I))) (irq || was)))
+                irq in
+          hold_irq_exec c1 was irq hp1 ∙ hirq ∙ sym (hold_irq_exec c2 was irq hp2)
+      | PhInterrupt ↦ λ hp1. other (λ he. grind_qf only (hp1, he))
+      | PhJammed ↦ λ hp1. other (λ he. grind_qf only (hp1, he))
+    ] refl
+
+vector_zero : (s : ℕ) → eqb (held_vector s) 0 ≡ eqb s 0
+vector_zero s = go (eqb s 6) refl
+  where
+    go : (b : Bool) → eqb s 6 ≡ b → eqb (cond b 7 s) 0 ≡ eqb s 0
+    go true e = grind_qf only e
+    go false _ = refl
+
+hold_boundary_at : (ph : CpuPhase) (c : Core)
+    → is_boundary (hold_core (record c { phase = ph })) ≡ is_boundary (record c { phase = ph })
+unfolding hold_step
+hold_boundary_at PhFetch _ = refl
+hold_boundary_at PhExec _ = refl
+hold_boundary_at PhInterrupt c = vector_zero c.step
+hold_boundary_at PhJammed _ = refl
+
+-- A held cycle ends at a boundary exactly when it began at one.
+pub hold_boundary : (c : Core) → is_boundary (hold_core c) ≡ is_boundary c
+hold_boundary c = hold_boundary_at c.phase c
+
+live_core_eq_held : (st1 st2 : LiveCpu) (d : ℕ) (ls : LinesState)
+    → live_core_eq st1.core st2.core → st1.lat ≡ st2.lat
+    → live_step_granted st1.core ls ≡ false
+    → live_core_eq (live_step_official st1 d ls).core (live_step_official st2 d ls).core
+      × ((live_step_official st1 d ls).lat ≡ (live_step_official st2 d ls).lat)
+live_core_eq_held st1 st2 d ls h hlat hg1 =
+    let hg2 : live_step_granted st2.core ls ≡ false =
+      sym (live_core_eq_granted st1.core st2.core ls h) ∙ hg1 in
+    let e1 = live_step_held st1 d ls hg1 in
+    let e2 = live_step_held st2 d ls hg2 in
+    let hirq : hold_irq_line st1.core st1.lat.irq_line ls.irq
+        ≡ hold_irq_line st2.core st2.lat.irq_line ls.irq =
+      hold_irq_eq st1.core st2.core st1.lat.irq_line ls.irq h
+      ∙ ap (λ (l : IntLatches). hold_irq_line st2.core l.irq_line ls.irq) hlat in
+    let hl : hold_lat st1.core st1.lat ls ≡ hold_lat st2.core st2.lat ls =
+      λ i. record (sample_lines_spec (hlat i) ls) { irq_line = hirq i } in
+    (subst (λ (x : LiveCpu). live_core_eq x.core (live_step_official st2 d ls).core) (sym e1)
+       (subst (λ (y : LiveCpu). live_core_eq (hold_core st1.core) y.core) (sym e2)
+         (hold_core_eq st1.core st2.core h)),
+     ap (λ (x : LiveCpu). x.lat) e1 ∙ hl ∙ sym (ap (λ (x : LiveCpu). x.lat) e2))
+
 -- Single-cycle `live_step_official` preserves `live_core_eq` and yields equal latches.
 pub live_core_eq_step : (st1 st2 : LiveCpu) (d : ℕ) (ls : LinesState)
     → live_core_eq st1.core st2.core → st1.lat ≡ st2.lat
@@ -1306,7 +1649,7 @@ live_core_eq_step st1 st2 d ls h hlat =
     elim (not ls.rdy && not (bus_write (core_pins st1.core)))
       as (λ hs. (not ls.rdy && not (bus_write (core_pins st1.core))) ≡ hs → G) [
         | true ↦ λ hst.
-            (grind_qf only (h, hpins, hst), grind_qf only (hlat, hpins, hst))
+            live_core_eq_held st1 st2 d ls h hlat (grind_qf only hst)
         | false ↦ λ hst.
             elim st1.core.phase as (λ ph. st1.core.phase ≡ ph → G) [
               | PhFetch ↦ λ hp1.
@@ -1346,8 +1689,15 @@ live_core_eq_step st1 st2 d ls h hlat =
                   elim b05 as (λ b6. b05 ≡ b6 → G) [
                     | false ↦ λ hb6.
                         let halo = hpl.1 hb6 in
-                        (grind_qf only (h.0, hint.0, hint.1, hpl.0, halo, hb6, hlat, hpins, hst, hp1, hp2),
-                         grind_qf only (h.0, hint.0, hint.1, hpl.0, halo, hb6, hlat, hpins, hst, hp1, hp2))
+                        let late = late_nmi st1.core.step st1.lat.nmi_pending in
+                        elim late as (λ bn. late ≡ bn → G) [
+                          | true ↦ λ hbn.
+                              (grind_qf only (h.0, hint.0, hint.1, hpl.0, halo, hb6, hbn, hlat, hpins, hst, hp1, hp2),
+                               grind_qf only (h.0, hint.0, hint.1, hpl.0, halo, hb6, hbn, hlat, hpins, hst, hp1, hp2))
+                          | false ↦ λ hbn.
+                              (grind_qf only (h.0, hint.0, hint.1, hpl.0, halo, hb6, hbn, hlat, hpins, hst, hp1, hp2),
+                               grind_qf only (h.0, hint.0, hint.1, hpl.0, halo, hb6, hbn, hlat, hpins, hst, hp1, hp2))
+                        ] refl
                     | true ↦ λ hb6.
                         (grind_qf only (h.0, hint.0, hint.1, hpl.0, hb6, hlat, hpins, hst, hp1, hp2),
                          grind_qf only (h.0, hint.0, hint.1, hpl.0, hb6, hlat, hpins, hst, hp1, hp2))
@@ -1691,10 +2041,10 @@ live_run_oracle_congr (suc j) k rd c1 c2 h =
                (step_core_oracle c1 (rd k)).1 (step_core_oracle c2 (rd k)).1 hstep1 in
     (grind_qf only (hpins, ih.0), ih.1)
 
--- Zero grants in `cs` means `core` never changes.
+-- Zero grants in `cs` means that all of it is one held read.
 pub live_run_zero_grants_core : (cs : List LiveCycle) (st : LiveCpu)
     → count_granted_live cs st ≡ 0
-    → (live_run cs st).1.core ≡ st.core
+    → (live_run cs st).1.core ≡ core_after_stalls st.core cs
 live_run_zero_grants_core [] _ _ = refl
 live_run_zero_grants_core (cy ∷ rest) st h0 =
     let st1 = live_step_official st cy.«data» cy.lines in
@@ -1707,13 +2057,30 @@ live_run_zero_grants_core (cy ∷ rest) st h0 =
           | true ↦ λ _. refl | false ↦ λ _. refl
         ] refl in
     elim (live_step_granted st.core cy.lines)
-      as (λ bg. live_step_granted st.core cy.lines ≡ bg → (live_run (cy ∷ rest) st).1.core ≡ st.core) [
+      as (λ bg. live_step_granted st.core cy.lines ≡ bg
+            → (live_run (cy ∷ rest) st).1.core ≡ hold_core st.core) [
         | true ↦ λ hbg. grind_qf only (hbg, h0)
         | false ↦ λ hbg.
-            let hst : st1.core ≡ st.core = grind_qf only hbg in
+            let hst : st1.core ≡ hold_core st.core =
+              ap (λ (s : LiveCpu). s.core) (live_step_held st cy.«data» cy.lines hbg) in
             let h0' : count_granted_live rest st1 ≡ 0 = grind_qf only (hbg, h0) in
-            ap (λ s. s.core) htail ∙ live_run_zero_grants_core rest st1 h0' ∙ hst
+            ap (λ (s : LiveCpu). s.core) htail
+            ∙ live_run_zero_grants_core rest st1 h0'
+            ∙ ap (λ (c : Core). core_after_stalls c rest) hst
+            ∙ core_after_held st.core rest
       ] refl
+
+stalls_boundary : (c : Core) (cs : List LiveCycle)
+    → is_boundary (core_after_stalls c cs) ≡ is_boundary c
+stalls_boundary _ [] = refl
+stalls_boundary c (_ ∷ _) = hold_boundary c
+
+-- So it ends at a boundary exactly when it began at one.
+pub live_run_zero_grants_boundary : (cs : List LiveCycle) (st : LiveCpu)
+    → count_granted_live cs st ≡ 0
+    → is_boundary (live_run cs st).1.core ≡ is_boundary st.core
+live_run_zero_grants_boundary cs st h0 =
+    ap is_boundary (live_run_zero_grants_core cs st h0) ∙ stalls_boundary st.core cs
 
 -- `int_clock` ignores `d` on write cycles (steps 2, 3, 4; steps 5, 6 are reads).
 int_clock_write_ignores_d : (c : Core) (d1 d2 : ℕ)
@@ -1767,6 +2134,9 @@ le_one_refl = omega
 -- `count_granted_live cs st0 ≡ n` and emits the exact oracle trace
 -- `(run_core_oracle n k c0 rd).0`.
 --
+-- Stalls may fall anywhere but into a cycle whose registers they change (`keeps`). There the
+-- granted access differs from the oracle's: a dummy read goes to the corrected page.
+--
 -- Covers ALL 150 official non-`BRK` instructions (including branches), leaving
 -- `ends_granted` and `granted_rd_match` untouched for R1.
 -- For `NMI`, `IRQ`, `RESET`, and `BRK` (including arbitrary live NMI hijacking),
@@ -1783,17 +2153,20 @@ pub count_granted_of_boundary_window :
     → (1 ≤ count_granted_live cs st0)
     → no_proper_prefix_boundary cs st0
     → is_boundary (live_run cs st0).1.core ≡ true
+    → stalls_where keeps cs st0
     → (count_granted_live cs st0 ≡ n)
       × ((live_run cs st0).0 ≡ (run_core_oracle n k st0.core rd).0)
-count_granted_of_boundary_window [] _ _ _ _ _ _ _ _ _ _ _ hge _ _ = grind_qf only hge
-count_granted_of_boundary_window (cy ∷ rest) st0 n k rd hn hph hsok hmid hmidph hend hrm hge hnop hbend =
+count_granted_of_boundary_window [] _ _ _ _ _ _ _ _ _ _ _ hge _ _ _ = grind_qf only hge
+count_granted_of_boundary_window (cy ∷ rest) st0 n k rd hn hph hsok hmid hmidph hend hrm hge hnop hbend hk =
     let st1 = live_step_official st0 cy.«data» cy.lines in
     let G : Type 0 = (count_granted_live (cy ∷ rest) st0 ≡ n)
       × ((live_run (cy ∷ rest) st0).0 ≡ (run_core_oracle n k st0.core rd).0) in
     elim (live_step_granted st0.core cy.lines)
       as (λ bg. live_step_granted st0.core cy.lines ≡ bg → G) [
         | false ↦ λ hbg.
-            let hns : st1.core ≡ st0.core = grind_qf only hbg in
+            let hns : st1.core ≡ st0.core =
+              ap (λ (s : LiveCpu). s.core)
+                (live_step_keeps st0 cy.«data» cy.lines hbg (hk.0 hbg)) in
             let hph1 : (st1.core.phase ≡ PhFetch ⊎ st1.core.phase ≡ PhExec) =
               subst (λ c. c.phase ≡ PhFetch ⊎ c.phase ≡ PhExec) (sym hns) hph in
             let hsok1 : st1.core.phase ≡ PhExec → exec_step_ok st1.core ≡ true =
@@ -1811,7 +2184,7 @@ count_granted_of_boundary_window (cy ∷ rest) st0 n k rd hn hph hsok hmid hmidp
                        (λ j hj1 hjn. subst (λ c. is_boundary (run_core_oracle j k c rd).1 ≡ false) (sym hns) (hmid j hj1 hjn))
                        (λ j hj1 hjn. subst (λ c. (run_core_oracle j k c rd).1.phase ≡ PhExec) (sym hns) (hmidph j hj1 hjn))
                        (subst (λ c. is_boundary (run_core_oracle n k c rd).1 ≡ true) (sym hns) hend)
-                       hrm1 hge1 hnop1 hbend1 in
+                       hrm1 hge1 hnop1 hbend1 hk.1 in
             (grind_qf only (hbg, ih.0), grind_qf only (hbg, hns, ih.1))
         | true ↦ λ hbg.
             let hrm_p : (cy.«data» ≡ rd k) × granted_rd_match rest st1 (suc k) rd =
@@ -1892,7 +2265,7 @@ count_granted_of_boundary_window (cy ∷ rest) st0 n k rd hn hph hsok hmid hmidp
                                   as (λ cnt. count_granted_live (y ∷ ys) st1 ≡ cnt →
                                               1 ≤ count_granted_live (y ∷ ys) st1) [
                                     | zero ↦ λ hz.
-                                        grind_qf only (hnb1, hbe, live_run_zero_grants_core (y ∷ ys) st1 hz)
+                                        grind_qf only (hbg, hnb1, hbe, live_run_zero_grants_boundary (y ∷ ys) st1 hz)
                                     | suc _ ↦ λ hsc. grind_qf only hsc
                                   ] refl in
                               let hcongr = λ (j : ℕ).
@@ -1936,7 +2309,7 @@ count_granted_of_boundary_window (cy ∷ rest) st0 n k rd hn hph hsok hmid hmidp
                                          (subst (λ rs. 1 ≤ count_granted_live rs st1) (sym hr) hge_r)
                                          (subst (λ rs. no_proper_prefix_boundary rs st1) (sym hr)
                                            (subst (λ rs. no_proper_prefix_boundary (cy ∷ rs) st0) hr hnop).1)
-                                         (grind_qf only (hbg, hbend)) in
+                                         (grind_qf only (hbg, hbend)) hk.1 in
                               (grind_qf only (hbg, hsm, ih.0),
                                grind_qf only (hbg, hsm, ih.1, hcongr m))
                         ] refl hbend
@@ -1947,6 +2320,7 @@ count_granted_of_boundary_window (cy ∷ rest) st0 n k rd hn hph hsok hmid hmidp
 -- An open prefix (no nonempty prefix ends at a boundary) emits a strict proper
 -- prefix of the oracle trace `(run_core_oracle n k st0.core rd).0` whenever
 -- the oracle stays in `PhExec` for steps `1..n-1` and reaches a boundary at `n`.
+-- Stalls as in `count_granted_of_boundary_window`.
 pub open_prefix_oracle_split :
     (cs : List LiveCycle) (st0 : LiveCpu) (n k : ℕ) (rd : ℕ → ℕ)
     → (1 ≤ n)
@@ -1957,11 +2331,12 @@ pub open_prefix_oracle_split :
     → is_boundary (run_core_oracle n k st0.core rd).1 ≡ true
     → granted_rd_match cs st0 k rd
     → no_prefix_boundary cs st0
+    → stalls_where keeps cs st0
     → (count_granted_live cs st0 < n)
       × ((suf : List BusOp)
           × (suf ≡ [] → ⊥)
           × (((live_run cs st0).0 ++ suf) ≡ (run_core_oracle n k st0.core rd).0))
-open_prefix_oracle_split [] st0 n k rd hn _ hsok _ _ _ _ _ =
+open_prefix_oracle_split [] st0 n k rd hn _ hsok _ _ _ _ _ _ =
     elim n as (λ nv. n ≡ nv → (0 < n)
         × ((suf : List BusOp) × (suf ≡ [] → ⊥) × (suf ≡ (run_core_oracle n k st0.core rd).0))) [
       | zero ↦ λ h0. grind_qf only (h0, hn)
@@ -1973,7 +2348,7 @@ open_prefix_oracle_split [] st0 n k rd hn _ hsok _ _ _ _ _ =
             sym (ap (λ nv. (run_core_oracle nv k st0.core rd).0) hsm
                  ∙ ap (λ p. p.0 ∷ (run_core_oracle m (suc k) p.1 rd).0) hs0)))
     ] refl
-open_prefix_oracle_split (cy ∷ rest) st0 n k rd hn hph hsok hmid hmidph hend hrm hnop =
+open_prefix_oracle_split (cy ∷ rest) st0 n k rd hn hph hsok hmid hmidph hend hrm hnop hk =
     let st1 = live_step_official st0 cy.«data» cy.lines in
     let G : Type 0 = (count_granted_live (cy ∷ rest) st0 < n)
       × ((suf : List BusOp)
@@ -1982,7 +2357,9 @@ open_prefix_oracle_split (cy ∷ rest) st0 n k rd hn hph hsok hmid hmidph hend h
     elim (live_step_granted st0.core cy.lines)
       as (λ bg. live_step_granted st0.core cy.lines ≡ bg → G) [
         | false ↦ λ hbg.
-            let hns : st1.core ≡ st0.core = grind_qf only hbg in
+            let hns : st1.core ≡ st0.core =
+              ap (λ (s : LiveCpu). s.core)
+                (live_step_keeps st0 cy.«data» cy.lines hbg (hk.0 hbg)) in
             let hph1 : (st1.core.phase ≡ PhFetch ⊎ st1.core.phase ≡ PhExec) =
               subst (λ c. c.phase ≡ PhFetch ⊎ c.phase ≡ PhExec) (sym hns) hph in
             let hsok1 : st1.core.phase ≡ PhExec → exec_step_ok st1.core ≡ true =
@@ -1991,7 +2368,7 @@ open_prefix_oracle_split (cy ∷ rest) st0 n k rd hn hph hsok hmid hmidph hend h
                        (λ j hj1 hjn. subst (λ c. is_boundary (run_core_oracle j k c rd).1 ≡ false) (sym hns) (hmid j hj1 hjn))
                        (λ j hj1 hjn. subst (λ c. (run_core_oracle j k c rd).1.phase ≡ PhExec) (sym hns) (hmidph j hj1 hjn))
                        (subst (λ c. is_boundary (run_core_oracle n k c rd).1 ≡ true) (sym hns) hend)
-                       (grind_qf only (hbg, hrm)) hnop.1 in
+                       (grind_qf only (hbg, hrm)) hnop.1 hk.1 in
             (grind_qf only (hbg, ih.0),
              (ih.1.0, ih.1.1, grind_qf only (hbg, hns, ih.1.2)))
         | true ↦ λ hbg.
@@ -2083,11 +2460,134 @@ open_prefix_oracle_split (cy ∷ rest) st0 n k rd hn hph hsok hmid hmidph hend h
                                    (λ j hj1 hjm. grind_qf only (hmid (suc j) (grind_qf only hj1) (grind_qf only (hsm, hjm)), hcongr j))
                                    (λ j hj1 hjm. grind_qf only (hmidph (suc j) (grind_qf only hj1) (grind_qf only (hsm, hjm)), hcongr j))
                                    (grind_qf only (subst (λ nv. is_boundary (run_core_oracle nv k st0.core rd).1 ≡ true) hsm hend, hcongr m))
-                                   hrm_p.1 hnop.1 in
+                                   hrm_p.1 hnop.1 hk.1 in
                         (grind_qf only (hbg, hsm, ih.0),
                          (ih.1.0, ih.1.1, grind_qf only (hbg, hsm, ih.1.2, hcongr m)))
                   ] refl
             ] refl
+      ] refl
+
+-- The cycle of the sequence that a step performs: step 7 is step 6 once more, after its read
+-- was held.
+abbrev seq_step : ℕ → ℕ
+seq_step s = cond (eqb s 7) 6 s
+
+seq_step_held : (s : ℕ) → seq_step (held_vector s) ≡ seq_step s
+seq_step_held s = go (eqb s 6) refl
+  where
+    go : (b : Bool) → eqb s 6 ≡ b → seq_step (cond b 7 s) ≡ seq_step s
+    go true e = grind_qf only e
+    go false _ = refl
+
+held_vector_le : (s : ℕ) → s ≤ 7 → held_vector s ≤ 7
+held_vector_le s h = go (eqb s 6)
+  where
+    go : (b : Bool) → cond b 7 s ≤ 7
+    go true = omega
+    go false = h
+
+-- The last cycle of a sequence ends at a boundary: in front of the handler, or of an NMI.
+int_last_boundary : (st : LiveCpu) (d : ℕ) (ls : LinesState)
+    → live_step_granted st.core ls ≡ true
+    → st.core.phase ≡ PhInterrupt
+    → (eqb st.core.step 6 || eqb st.core.step 7) ≡ true
+    → is_boundary (live_step_official st d ls).core ≡ true
+int_last_boundary st d ls hbg hpi h67 =
+    is_boundary_step_eq_oracle st d ls hbg (inr hpi) ∙ grind_qf only (hpi, h67)
+
+int_count_at :
+    (cs : List LiveCycle) (st0 : LiveCpu)
+    → st0.core.phase ≡ PhInterrupt
+    → st0.core.step ≤ 7
+    → (1 ≤ count_granted_live cs st0)
+    → no_proper_prefix_boundary cs st0
+    → is_boundary (live_run cs st0).1.core ≡ true
+    → (count_granted_live cs st0 + seq_step st0.core.step ≡ 7)
+int_count_at [] _ _ _ hge _ _ = grind_qf only hge
+int_count_at (cy ∷ rest) st0 hpi hsle hge hnop hbend =
+    let st1 = live_step_official st0 cy.«data» cy.lines in
+    elim (live_step_granted st0.core cy.lines)
+      as (λ bg. live_step_granted st0.core cy.lines ≡ bg →
+          count_granted_live (cy ∷ rest) st0 + seq_step st0.core.step ≡ 7) [
+        | false ↦ λ hbg.
+            let hns : st1.core ≡ hold_core st0.core =
+              ap (λ (s : LiveCpu). s.core) (live_step_held st0 cy.«data» cy.lines hbg) in
+            let hpi1 : st1.core.phase ≡ PhInterrupt = ap (λ (c : Core). c.phase) hns ∙ hpi in
+            let hst1 : st1.core.step ≡ held_vector st0.core.step =
+              ap (λ (c : Core). c.step) hns
+              ∙ ap (λ (c : Core). c.step) (hold_core_int st0.core hpi) in
+            let hsle1 : st1.core.step ≤ 7 =
+              subst (λ (x : ℕ). x ≤ 7) (sym hst1) (held_vector_le st0.core.step hsle) in
+            let hseq : seq_step st1.core.step ≡ seq_step st0.core.step =
+              ap seq_step hst1 ∙ seq_step_held st0.core.step in
+            let hnop1 : no_proper_prefix_boundary rest st1 =
+              elim rest as (λ rs. rest ≡ rs → no_proper_prefix_boundary (cy ∷ rs) st0
+                  → no_proper_prefix_boundary rs st1) [
+                | [] ↦ λ _ _. refl
+                | _ ∷ _ ↦ λ _ hn0. hn0.1
+              ] refl hnop in
+            let ih = int_count_at rest st1 hpi1 hsle1
+                       (grind_qf only (hbg, hge)) hnop1 (grind_qf only (hbg, hbend)) in
+            let hcnt : count_granted_live (cy ∷ rest) st0 ≡ count_granted_live rest st1 =
+              ap (λ b. cond b (suc (count_granted_live rest st1)) (count_granted_live rest st1)) hbg in
+            ap (λ (k : ℕ). k + seq_step st0.core.step) hcnt
+            ∙ ap (λ (k : ℕ). count_granted_live rest st1 + k) (sym hseq)
+            ∙ ih
+        | true ↦ λ hbg.
+            let hns : (not cy.lines.rdy && not (bus_write (core_pins st0.core))) ≡ false =
+              grind_qf only hbg in
+            let last = eqb st0.core.step 6 || eqb st0.core.step 7 in
+            elim last as (λ b6. last ≡ b6 →
+                count_granted_live (cy ∷ rest) st0 + seq_step st0.core.step ≡ 7) [
+                | true ↦ λ h6.
+                    let hb1 : is_boundary st1.core ≡ true =
+                      int_last_boundary st0 cy.«data» cy.lines hbg hpi h6 in
+                    elim rest as (λ rs. rest ≡ rs → no_proper_prefix_boundary (cy ∷ rs) st0 →
+                        count_granted_live (cy ∷ rs) st0 + seq_step st0.core.step ≡ 7) [
+                      | [] ↦ λ _ _. grind_qf only (hbg, h6)
+                      | _ ∷ _ ↦ λ _ hnp. grind_qf only (hb1, hnp.0)
+                    ] refl hnop
+                | false ↦ λ h6.
+                    let hlt : st0.core.step ≤ 5 = grind_qf only (h6, hsle) in
+                    let hpi1 : st1.core.phase ≡ PhInterrupt = grind_qf only (hns, hpi, h6, hlt) in
+                    let hst1 : st1.core.step ≡ suc st0.core.step = grind_qf only (hns, hpi, h6, hlt) in
+                    let hsle1 : st1.core.step ≤ 7 =
+                      subst (λ (x : ℕ). x ≤ 7) (sym hst1) (omega) in
+                    let hseq0 : seq_step st0.core.step ≡ st0.core.step = grind_qf only h6 in
+                    let hseq1 : seq_step st1.core.step ≡ suc st0.core.step =
+                      ap seq_step hst1 ∙ grind_qf only h6 in
+                    let hnb1 : is_boundary st1.core ≡ false = grind_qf only (hpi1, hst1) in
+                    elim rest as (λ rs. rest ≡ rs →
+                        is_boundary (live_run (cy ∷ rs) st0).1.core ≡ true →
+                        no_proper_prefix_boundary (cy ∷ rs) st0 →
+                        count_granted_live (cy ∷ rs) st0 + seq_step st0.core.step ≡ 7) [
+                      | [] ↦ λ _ hbe _. grind_qf only (hbg, hnb1, hbe)
+                      | y ∷ ys ↦ λ hr hbe hnp.
+                          let hge_r : 1 ≤ count_granted_live (y ∷ ys) st1 =
+                            elim (count_granted_live (y ∷ ys) st1)
+                              as (λ cnt. count_granted_live (y ∷ ys) st1 ≡ cnt → 1 ≤ count_granted_live (y ∷ ys) st1) [
+                                | zero ↦ λ hz.
+                                    grind_qf only (hbg, hnb1, hbe, live_run_zero_grants_boundary (y ∷ ys) st1 hz)
+                                | suc _ ↦ λ hsc. grind_qf only hsc
+                              ] refl in
+                          let htail_r : (live_run (cy ∷ y ∷ ys) st0).1 ≡ (live_run rest st1).1 =
+                            subst (λ rs. (live_run (cy ∷ y ∷ ys) st0).1 ≡ (live_run rs st1).1) (sym hr)
+                              (ap (λ p. p.1) (ap (λ b. cond b (core_pins st0.core ∷ (live_run (y ∷ ys) st1).0,
+                                                               (live_run (y ∷ ys) st1).1)
+                                                              (live_run (y ∷ ys) st1)) hbg)) in
+                          let ih = int_count_at rest st1 hpi1 hsle1
+                                     (subst (λ rs. 1 ≤ count_granted_live rs st1) (sym hr) hge_r)
+                                     (subst (λ rs. no_proper_prefix_boundary rs st1) (sym hr) hnp.1)
+                                     (subst (λ s. is_boundary s.core ≡ true) htail_r hbe) in
+                          let hcnt_g : count_granted_live (cy ∷ y ∷ ys) st0 ≡ suc (count_granted_live rest st1) =
+                            (ap (λ b. cond b (suc (count_granted_live (y ∷ ys) st1))
+                                             (count_granted_live (y ∷ ys) st1)) hbg)
+                            ∙ ap (λ rs. suc (count_granted_live rs st1)) (sym hr) in
+                          let ih' : count_granted_live rest st1 + suc st0.core.step ≡ 7 =
+                            ap (λ s. count_granted_live rest st1 + s) (sym hseq1) ∙ ih in
+                          ap (λ (k : ℕ). count_granted_live (cy ∷ y ∷ ys) st0 + k) hseq0 ∙ omega
+                    ] refl hbend hnop
+              ] refl
       ] refl
 
 -- Unconditional grant count for ANY `PhInterrupt` sequence (`NMI`, `IRQ`,
@@ -2101,79 +2601,10 @@ pub int_boundary_count_ok :
     → no_proper_prefix_boundary cs st0
     → is_boundary (live_run cs st0).1.core ≡ true
     → (count_granted_live cs st0 + st0.core.step ≡ 7)
-int_boundary_count_ok [] _ _ _ hge _ _ = grind_qf only hge
-int_boundary_count_ok (cy ∷ rest) st0 hpi hsle hge hnop hbend =
-    let st1 = live_step_official st0 cy.«data» cy.lines in
-    elim (live_step_granted st0.core cy.lines)
-      as (λ bg. live_step_granted st0.core cy.lines ≡ bg →
-          count_granted_live (cy ∷ rest) st0 + st0.core.step ≡ 7) [
-        | false ↦ λ hbg.
-            let hns : st1.core ≡ st0.core = grind_qf only hbg in
-            let hpi1 : st1.core.phase ≡ PhInterrupt = ap (λ c. c.phase) hns ∙ hpi in
-            let hst1 : st1.core.step ≡ st0.core.step = ap (λ c. c.step) hns in
-            let hnop1 : no_proper_prefix_boundary rest st1 =
-              elim rest as (λ rs. rest ≡ rs → no_proper_prefix_boundary (cy ∷ rs) st0
-                  → no_proper_prefix_boundary rs st1) [
-                | [] ↦ λ _ _. refl
-                | _ ∷ _ ↦ λ _ hn0. hn0.1
-              ] refl hnop in
-            let ih = int_boundary_count_ok rest st1 hpi1 (subst (λ x. x ≤ 6) (sym hst1) hsle)
-                       (grind_qf only (hbg, hge)) hnop1 (grind_qf only (hbg, hbend)) in
-            grind_qf only (hbg, hst1, ih)
-        | true ↦ λ hbg.
-            let hns : (not cy.lines.rdy && not (bus_write (core_pins st0.core))) ≡ false =
-              grind_qf only hbg in
-            elim (eqb st0.core.step 6)
-              as (λ b6. eqb st0.core.step 6 ≡ b6 →
-                  count_granted_live (cy ∷ rest) st0 + st0.core.step ≡ 7) [
-                | true ↦ λ h6.
-                    let hb1 : is_boundary st1.core ≡ true =
-                      grind_qf only (hns, hpi, h6) in
-                    elim rest as (λ rs. rest ≡ rs → no_proper_prefix_boundary (cy ∷ rs) st0 →
-                        count_granted_live (cy ∷ rs) st0 + st0.core.step ≡ 7) [
-                      | [] ↦ λ _ _. grind_qf only (hbg, h6)
-                      | _ ∷ _ ↦ λ _ hnp. grind_qf only (hb1, hnp.0)
-                    ] refl hnop
-                | false ↦ λ h6.
-                    let hpi1 : st1.core.phase ≡ PhInterrupt = grind_qf only (hns, hpi, h6, hsle) in
-                    let hst1 : st1.core.step ≡ suc st0.core.step = grind_qf only (hns, hpi, h6, hsle) in
-                    let hne6 : st0.core.step ≡ 6 → ⊥ = λ he6. grind_qf only (h6, he6) in
-                    let hlt6 : st0.core.step < 6 = omega in
-                    let hsle1 : st1.core.step ≤ 6 =
-                      subst (λ x. x ≤ 6) (sym hst1) (omega) in
-                    let hnb1 : is_boundary st1.core ≡ false = grind_qf only (hpi1, hst1) in
-                    elim rest as (λ rs. rest ≡ rs →
-                        is_boundary (live_run (cy ∷ rs) st0).1.core ≡ true →
-                        no_proper_prefix_boundary (cy ∷ rs) st0 →
-                        count_granted_live (cy ∷ rs) st0 + st0.core.step ≡ 7) [
-                      | [] ↦ λ _ hbe _. grind_qf only (hnb1, hbe)
-                      | y ∷ ys ↦ λ hr hbe hnp.
-                          let hge_r : 1 ≤ count_granted_live (y ∷ ys) st1 =
-                            elim (count_granted_live (y ∷ ys) st1)
-                              as (λ cnt. count_granted_live (y ∷ ys) st1 ≡ cnt → 1 ≤ count_granted_live (y ∷ ys) st1) [
-                                | zero ↦ λ hz.
-                                    grind_qf only (hnb1, hbe, live_run_zero_grants_core (y ∷ ys) st1 hz)
-                                | suc _ ↦ λ hsc. grind_qf only hsc
-                              ] refl in
-                          let htail_r : (live_run (cy ∷ y ∷ ys) st0).1 ≡ (live_run rest st1).1 =
-                            subst (λ rs. (live_run (cy ∷ y ∷ ys) st0).1 ≡ (live_run rs st1).1) (sym hr)
-                              (ap (λ p. p.1) (ap (λ b. cond b (core_pins st0.core ∷ (live_run (y ∷ ys) st1).0,
-                                                               (live_run (y ∷ ys) st1).1)
-                                                              (live_run (y ∷ ys) st1)) hbg)) in
-                          let ih = int_boundary_count_ok rest st1 hpi1 hsle1
-                                     (subst (λ rs. 1 ≤ count_granted_live rs st1) (sym hr) hge_r)
-                                     (subst (λ rs. no_proper_prefix_boundary rs st1) (sym hr) hnp.1)
-                                     (subst (λ s. is_boundary s.core ≡ true) htail_r hbe) in
-                          let hcnt_g : count_granted_live (cy ∷ y ∷ ys) st0 ≡ suc (count_granted_live rest st1) =
-                            (ap (λ b. cond b (suc (count_granted_live (y ∷ ys) st1))
-                                             (count_granted_live (y ∷ ys) st1)) hbg)
-                            ∙ ap (λ rs. suc (count_granted_live rs st1)) (sym hr) in
-                          let ih' : count_granted_live rest st1 + suc st0.core.step ≡ 7 =
-                            ap (λ s. count_granted_live rest st1 + s) (sym hst1) ∙ ih in
-                          omega
-                    ] refl hbend hnop
-              ] refl
-      ] refl
+int_boundary_count_ok cs st0 hpi hsle hge hnop hbend =
+    let hseq : seq_step st0.core.step ≡ st0.core.step = grind_qf only hsle in
+    ap (λ (k : ℕ). count_granted_live cs st0 + k) (sym hseq)
+    ∙ int_count_at cs st0 hpi (omega) hge hnop hbend
 
 -- Every write in an open prefix of any `PhInterrupt` sequence (`NMI`, `IRQ`,
 -- `RESET`, or `BRK`) — even with live lines and hijacking — is a stack push.
@@ -2233,10 +2664,11 @@ pub open_prefix_writes_transient :
     → is_boundary (run_core_oracle n k st0.core rd).1 ≡ true
     → granted_rd_match cs st0 k rd
     → no_prefix_boundary cs st0
+    → stalls_where keeps cs st0
     → nonfinal_writes_transient none k rd (run_core_oracle n k st0.core rd).0
     → all_writes_transient none k rd (live_run cs st0).0
-open_prefix_writes_transient cs st0 n k rd hn hph hsok hmid hmidph hend hrm hnop htr =
-    let hsp = open_prefix_oracle_split cs st0 n k rd hn hph hsok hmid hmidph hend hrm hnop in
+open_prefix_writes_transient cs st0 n k rd hn hph hsok hmid hmidph hend hrm hnop hk htr =
+    let hsp = open_prefix_oracle_split cs st0 n k rd hn hph hsok hmid hmidph hend hrm hnop hk in
     all_writes_transient_of_proper_prefix (live_run cs st0).0 hsp.1.0 none k rd hsp.1.1
       (subst (nonfinal_writes_transient none k rd) (sym hsp.1.2) htr)
 
@@ -2578,6 +3010,8 @@ accepted_boundary_not_irq c h hph hik =
 -- non-`RTI` instruction starting with `FLAG_I = 1` — including `CLI`, `SEI`,
 -- and `PLP`, which poll old `P` — and holds for `RTI` whenever its pulled
 -- `P` byte has `FLAG_I = 1`), then the next boundary is NEVER `IKIrq`.
+-- No stall may fall into a cycle that polls (`quiet`): CLI clears the flag in the first of
+-- these cycles, so when that one is held, an IRQ comes right after CLI.
 pub nonbranch_next_not_irq_ok :
     (cs : List LiveCycle) (r : Regs) (lat0 : IntLatches) (rd : ℕ → ℕ)
     (instr : Instr) (dflt : LiveCycle)
@@ -2594,17 +3028,26 @@ pub nonbranch_next_not_irq_ok :
       → count_granted_live cs st0 ≡ n
       → ends_granted cs st0 ≡ true
       → granted_rd_match cs st0 0 rd
+      → stalls_where quiet cs st0
       → not_irq_boundary (live_run cs st0).1.core
-nonbranch_next_not_irq_ok cs r lat0 rd instr dflt hx hy hpc hrd hdec hnm hnb hi hno hcnt hend hrm =
+nonbranch_next_not_irq_ok cs r lat0 rd instr dflt hx hy hpc hrd hdec hnm hnb hi hno hcnt hend hrm hq =
     let hok = official_nonbranch_live_ok cs r lat0 rd instr dflt
-                hx hy hpc hrd hdec hnm hnb hno hcnt hend hrm in
+                hx hy hpc hrd hdec hnm hnb hno hcnt hend hrm hq in
     let pre = run_core_oracle (pred_nat (cycles_instr_bus r instr rd)) 0 (fetch_core r) rd in
     let lat_poll = lat_after_cycles lat0 (init_cycles cs) in
     λ hph hik.
       irq_excluded_after_poll lat_poll pre.1.p (fetch_core r).int_kind (fetch_core r).vec_nmi hi
         (sym hok.2 ∙ hph) (sym hok.3 ∙ hik)
 
--- `NMI` and `RESET` always return to `PhFetch`, so they never end at `IKIrq`.
+ends_int_not_irq : (c : Core) → ends_int c → not_irq_boundary c
+ends_int_not_irq c h hph hik =
+    elim h [
+      | inl hf ↦ grind_qf only (hf, hph)
+      | inr hn ↦ grind_qf only (hn.1, hik)
+    ]
+
+-- `NMI` and `RESET` return to `PhFetch`, or go on with an NMI if their last read was held
+-- (`ends_int`), so they never end at `IKIrq`. Stalls may fall anywhere.
 pub nmi_next_not_irq_ok :
     (cs0 cs1 : List LiveCycle) (r : Regs) (lat0 : IntLatches) (rd : ℕ → ℕ)
     → r.s < 256 → r.p < 256 → r.pc < 65536
@@ -2618,9 +3061,20 @@ pub nmi_next_not_irq_ok :
       → count_granted_live cs1 st_mid ≡ 3 → ends_granted cs1 st_mid ≡ true
       → granted_rd_match cs1 st_mid 4 rd
       → not_irq_boundary (live_run (cs0 ++ cs1) st0).1.core
-nmi_next_not_irq_ok cs0 cs1 r lat0 rd hs hp hpc hc0 he0 hr0 hc1 he1 hr1 hph _ =
-    let hok = nmi_live_ok cs0 cs1 r lat0 rd hs hp hpc hc0 he0 hr0 hc1 he1 hr1 in
-    grind_qf only (hok.1, hph)
+nmi_next_not_irq_ok cs0 cs1 r lat0 rd _ _ _ hc0 he0 hr0 hc1 he1 hr1 =
+    let st0 : LiveCpu = record { core = int_core IKNmi true r; lat = lat0 } in
+    let lat3 = lat_after_cycles lat0 cs0 in
+    let st_mid : LiveCpu = record {
+      core = (run_core_oracle 4 0 st0.core rd).1;
+      lat = record lat3 { nmi_pending = false };
+    } in
+    let hpost = int_live_post_hijack_held cs1 st_mid 4 2 rd refl (inl refl) refl refl refl refl
+                  hc1 he1 hr1 in
+    let hrun : (live_run (cs0 ++ cs1) st0).1 ≡ (live_run cs1 st_mid).1 =
+      ap (λ (x : List BusOp × LiveCpu). x.1) (live_run_append cs0 cs1 st0)
+      ∙ ap (λ (s : LiveCpu). (live_run cs1 s).1) (nmi_live_mid cs0 r lat0 rd hc0 he0 hr0) in
+    subst (λ (s : LiveCpu). not_irq_boundary s.core) (sym hrun)
+      (ends_int_not_irq (live_run cs1 st_mid).1.core hpost.3)
 
 pub reset_next_not_irq_ok :
     (cs0 cs1 : List LiveCycle) (r : Regs) (lat0 : IntLatches) (rd : ℕ → ℕ)
@@ -2635,9 +3089,20 @@ pub reset_next_not_irq_ok :
       → count_granted_live cs1 st_mid ≡ 3 → ends_granted cs1 st_mid ≡ true
       → granted_rd_match cs1 st_mid 4 rd
       → not_irq_boundary (live_run (cs0 ++ cs1) st0).1.core
-reset_next_not_irq_ok cs0 cs1 r lat0 rd hs hp hpc hc0 he0 hr0 hc1 he1 hr1 hph _ =
-    let hok = reset_live_ok cs0 cs1 r lat0 rd hs hp hpc hc0 he0 hr0 hc1 he1 hr1 in
-    grind_qf only (hok.1, hph)
+reset_next_not_irq_ok cs0 cs1 r lat0 rd _ _ _ hc0 he0 hr0 hc1 he1 hr1 =
+    let st0 : LiveCpu = record { core = int_core IKReset false r; lat = lat0 } in
+    let lat3 = lat_after_cycles lat0 cs0 in
+    let st_mid : LiveCpu = record {
+      core = (run_core_oracle 4 0 st0.core rd).1;
+      lat = record lat3 { nmi_pending = false };
+    } in
+    let hpost = int_live_post_hijack_held cs1 st_mid 4 2 rd refl (inl refl) refl refl refl refl
+                  hc1 he1 hr1 in
+    let hrun : (live_run (cs0 ++ cs1) st0).1 ≡ (live_run cs1 st_mid).1 =
+      ap (λ (x : List BusOp × LiveCpu). x.1) (live_run_append cs0 cs1 st0)
+      ∙ ap (λ (s : LiveCpu). (live_run cs1 s).1) (reset_live_mid cs0 r lat0 rd hc0 he0 hr0) in
+    subst (λ (s : LiveCpu). not_irq_boundary s.core) (sym hrun)
+      (ends_int_not_irq (live_run cs1 st_mid).1.core hpost.3)
 
 -- `i_set_at_polls` composes over concatenated cycle blocks (so each operation
 -- in a history only needs to supply its own poll hypothesis).

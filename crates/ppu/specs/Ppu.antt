@@ -11,7 +11,7 @@ from Rattle.cart.types use Board, Cart, Dendy, Ntsc, Pal, Region
 from Rattle.ppu.specs.Background use
     access_lands, bg_fetch_step, bg_idle_ale, bg_new, bg_open_bus, bg_shift, bg_starts_early,
     bg_step_access, bg_unused_nt_fetch, bus_only
-from Rattle.ppu.specs.Latch use reg_refresh_latch
+from Rattle.ppu.specs.Latch use reg_follow, reg_refresh_latch
 from Rattle.ppu.specs.Pixel use pixel_new, pixel_own_address, pixel_step
 from Rattle.ppu.specs.Registers use reg_finish_access, reg_tick_decay
 from Rattle.ppu.specs.Sprites use
@@ -65,6 +65,7 @@ ppu_power_on_flags r init_vbl init_ovf = record {
   mask_out = 0;
   out_wait = 0;
   v_copy_delay = 0;
+  copy_lets = 0;
   oam_addr = 0;
   v = 0;
   t = 0;
@@ -96,7 +97,8 @@ abbrev pub ppu_power_on : Region → Ppu
 ppu_power_on r = ppu_power_on_flags r false false
 
 -- A PPU that the reset line reaches restarts at the top of the picture. Its memories, `v`, the
--- vertical-blank flag and the counters stay.
+-- vertical-blank flag and the counters stay. What is under way ends: an access to `$2007`, a step of
+-- OAMADDR and the copy of a sprite.
 -- https://www.nesdev.org/wiki/PPU_power_up_state
 abbrev pub ppu_restart : Ppu → Ppu
 ppu_restart ppu = record ppu {
@@ -111,6 +113,7 @@ ppu_restart ppu = record ppu {
   mask_out = 0;
   out_wait = 0;
   v_copy_delay = 0;
+  copy_lets = 0;
   fine_x = 0;
   w = false;
   t = bit_and ppu.t 32768;
@@ -119,6 +122,10 @@ ppu_restart ppu = record ppu {
   bus_data = 0;
   ppudata_read_pending = 0;
   latch_follows = 0;
+  bg = record ppu.bg { next_access = 0; was_on = false };
+  spr = record ppu.spr {
+    addr_held = 0; counting_reset_pending = false; eval_copy_step = 0; oam2_overflow = false;
+  };
   pixel = pixel_new;
   odd_frame = false;
   warming_up = ppu.warmup_enabled;
@@ -154,14 +161,14 @@ ppu_second_read_waits ppu =
 -- What is on the PPU's pins that the low half of the address and the memory's byte share, in the dot
 -- that has just run (matches `Ppu::take_pins`). While the PPU renders that is the address in an odd
 -- dot and the byte in an even one. Otherwise it is the address, and if the dot began well before
--- (`settled`) the byte, of which bit 0 is still the address's.
+-- (`settled`) the byte, of which bit 0 is still the address's. The latch gets the buffer's byte.
 -- https://www.nesdev.org/wiki/PPU_pinout
 abbrev pub ppu_take_pins : Ppu → (settled : Bool) → (Ppu × ℕ)
 ppu_take_pins ppu settled =
   let blank = cond settled (bit_or (bit_and ppu.bus_data 254) (bit_and ppu.addr_latch 1)) ppu.addr_latch in
   let drawn = cond (eqb (bit_and ppu.dot 1) 0) ppu.addr_latch ppu.bus_data in
   let byte = cond (ppu_is_rendering ppu) drawn blank in
-  (reg_refresh_latch ppu byte 255, byte)
+  (reg_refresh_latch ppu ppu.read_buffer 255, byte)
 
 -- Whether the next dot clears the vertical blank flag (matches `Ppu::vblank_ends_next`).
 -- https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
@@ -447,20 +454,21 @@ ppu_copy_waits wait = cond (eqb wait 1) 5 (cond (eqb wait 4) 0 (wait - 1))
 -- it was before the dot), which stays when a write to `$2003` holds it, and steps when the pulse of a
 -- write to `$2004` comes (`spr_step_late`, bit 2 of `addr_held`); what `$2000`, `$2001` and
 -- `$2005` hold for the pixels, some of it only when M2 has fallen after the write; and the latch of
--- the PPU's data pins, which can still follow OAM after a read of `$2004`. Outside rendering a new
--- `v` shows on the bus at once, including `$3F00-$3FFF`, and the latch outside holds.
+-- the PPU's data pins, which can still follow what the PPU drives after a read (`reg_follow`). Outside
+-- rendering a new `v` shows on the bus at once, including `$3F00-$3FFF`, and the latch outside holds.
 -- https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
 -- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
 abbrev pub ppu_end_dot : Ppu → ℕ → Cart → (Ppu × Cart)
 ppu_end_dot ppu addr c =
   let falls = eqb ppu.out_wait 1 in
   let shows = eqb ppu.v_copy_delay 1 && not (ppu_is_rendering ppu) in
-  let q = cond (ltb 0 ppu.latch_follows) (reg_refresh_latch ppu ppu.spr.oam_read_latch 255) ppu in
+  let q = cond (ltb 0 ppu.latch_follows) (reg_follow ppu) ppu in
   let held = ppu.spr.addr_held in
   let due = not (eqb (bit_and held 4) 0) in
   (record ppu {
     v = cond (eqb ppu.v_copy_delay 1) ppu.t ppu.v;
     v_copy_delay = ppu_copy_waits ppu.v_copy_delay;
+    copy_lets = cond (eqb ppu.v_copy_delay 1) (bit_or 32512 (bit_and ppu.t 255)) ppu.copy_lets;
     oam_addr = cond (eqb held 1) addr (cond due (spr_late_addr ppu) ppu.oam_addr);
     spr = record ppu.spr {
       addr_held = bit_and (held / 2) 252;

@@ -1,15 +1,18 @@
 -- Index the bytes passed to Cpu::clock by grant count. The index
 -- counts writes and discarded reads. It never counts a DMA cycle.
+-- A discarded read that a hold moves counts in its first held cycle
+-- (`grant`), and its byte is the one of that cycle.
 -- https://www.nesdev.org/wiki/DMA
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
 from Rattle.cpu.specs.Cycles use BusOp, Read
 from Rattle.cpu.specs.Instructions use Mem
+from Rattle.lift.crate.proofs.R1Ahead use counts, who
 from Rattle.lift.crate.proofs.R1Arbitration use pins
 from Rattle.lift.crate.proofs.R1Hook use body
 from Rattle.lift.crate.proofs.R1Ready use split
 from Rattle.lift.crate.proofs.R1Samples use Seen
-from Rattle.lift.crate.proofs.R1Stream use none, single
-from Rattle.lift.specs.R1 use Beat, grant, ops, owner
+from Rattle.lift.crate.proofs.R1Stream use none
+from Rattle.lift.specs.R1 use Beat, grant, ops
 from Rattle.nes.specs.NesCycle use CpuHooks
 from Rattle.nes.types use dma-BusOwner as Owner
 from RattleGenerated.Prelude use List, [], length, ◌∷◌, ◌≡◌
@@ -27,7 +30,7 @@ cons _ d xs = xs
 
 abbrev pub bytes : CpuHooks → List Beat → List ℕ
 bytes ch [] = []
-bytes ch (x ∷ xs) = cons (owner x.a.n) (byte ch x) (bytes ch xs)
+bytes ch (x ∷ xs) = cons (who x.a.n) (byte ch x) (bytes ch xs)
 
 abbrev pub rd : CpuHooks → List Beat → Mem
 rd ch xs j = get_or (bytes ch xs) j 0
@@ -44,10 +47,14 @@ pub count : (ch : CpuHooks) (xs : List Beat) → length (bytes ch xs) ≡ length
 count ch [] = refl
 count ch (x ∷ xs) =
     let n = x.a.n in
+    let d = byte ch x in
+    let ys = bytes ch xs in
     let rest = count ch xs in
-    elim (split (owner n)) [
-      inl cpu ↦ rw (single n cpu, cpu) (ap suc rest)
-    | inr hold ↦ rw (none (owner n) (pins n) hold, absent (owner n) (byte ch x) (bytes ch xs) hold) rest
+    elim (split (who n)) [
+      inl go ↦ ap (λ o. length (cons o d ys)) go ∙ ap suc rest
+          ∙ ap (λ g. length (g ++ ops xs)) (sym (counts n go))
+    | inr hold ↦ ap length (absent (who n) d ys hold) ∙ rest
+          ∙ ap (λ g. length (g ++ ops xs)) (sym (none (who n) (pins n) hold))
     ]
 
 pub record At (ch : CpuHooks) (xs : List Beat) (j a : ℕ) : Type 0 where
@@ -56,17 +63,19 @@ pub record At (ch : CpuHooks) (xs : List Beat) (j a : ℕ) : Type 0 where
     pub later : List Beat
     pub path : xs ≡ prior ++ (beat ∷ later)
     pub index : j ≡ length (ops prior)
-    pub cpu : owner beat.a.n ≡ Owner.Cpu
+    pub cpu : who beat.a.n ≡ Owner.Cpu
     pub read : pins beat.a.n ≡ Read a
     pub value : rd ch xs j ≡ byte ch beat
 
 first : (ch : CpuHooks) (x : Beat) (xs : List Beat) (a : ℕ) →
-    owner x.a.n ≡ Owner.Cpu → Seen (ops (x ∷ xs)) 0 a → At ch (x ∷ xs) 0 a
-first ch x xs a cpu found =
-    let h : Seen (pins x.a.n ∷ ops xs) 0 a = rw (single x.a.n cpu) at found in
+    who x.a.n ≡ Owner.Cpu → Seen (ops (x ∷ xs)) 0 a → At ch (x ∷ xs) 0 a
+first ch x xs a go found =
+    let n = x.a.n in
+    let h : Seen (pins n ∷ ops xs) 0 a = subst (λ g. Seen (g ++ ops xs) 0 a) (counts n go) found in
     record {
         prior = []; beat = x; later = xs; path = refl; index = refl;
-        cpu = cpu; read = grind only h; value = rw cpu refl
+        cpu = go; read = grind only h;
+        value = ap (λ o. get_or (cons o (byte ch x) (bytes ch xs)) 0 0) go
     }
 
 extend : (ch : CpuHooks) (x : Beat) (xs : List Beat) (a i j : ℕ) →
@@ -82,19 +91,33 @@ extend ch x xs a i j at pos equal = record {
 
 pub locate : (ch : CpuHooks) (xs : List Beat) (j a : ℕ) → Seen (ops xs) j a → At ch xs j a
 locate ch [] j a bad = grind only bad
-locate ch (x ∷ xs) zero a found = elim (split (owner x.a.n)) [
-    inl cpu ↦ first ch x xs a cpu found
+locate ch (x ∷ xs) zero a found =
+  let n = x.a.n in
+  let d = byte ch x in
+  let ys = bytes ch xs in
+  elim (split (who n)) [
+    inl go ↦ first ch x xs a go found
   | inr hold ↦
-        let off = none (owner x.a.n) (pins x.a.n) hold in
-        extend ch x xs a 0 0 (locate ch xs 0 a (rw off at found)) (rw off refl)
-            (rw (absent (owner x.a.n) (byte ch x) (bytes ch xs) hold) refl)
+        let off = none (who n) (pins n) hold in
+        extend ch x xs a 0 0 (locate ch xs 0 a (subst (λ g. Seen (g ++ ops xs) 0 a) off found))
+            (ap (λ g. length g + 0) (sym off))
+            (ap (λ v. get_or v 0 0) (absent (who n) d ys hold))
   ]
-locate ch (x ∷ xs) (suc j) a found = elim (split (owner x.a.n)) [
-    inl cpu ↦
-        let on = single x.a.n cpu in
-        extend ch x xs a (suc j) j (locate ch xs j a (rw on at found)) (rw on omega) (rw cpu refl)
+locate ch (x ∷ xs) (suc j) a found =
+  let n = x.a.n in
+  let d = byte ch x in
+  let ys = bytes ch xs in
+  elim (split (who n)) [
+    inl go ↦
+        let on = counts n go in
+        let one : length (grant n) ≡ 1 = ap length on in
+        extend ch x xs a (suc j) j
+            (locate ch xs j a (subst (λ g. Seen (g ++ ops xs) (suc j) a) on found))
+            (omega only one) (ap (λ o. get_or (cons o d ys) (suc j) 0) go)
   | inr hold ↦
-        let off = none (owner x.a.n) (pins x.a.n) hold in
-        extend ch x xs a (suc j) (suc j) (locate ch xs (suc j) a (rw off at found)) (rw off omega)
-            (rw (absent (owner x.a.n) (byte ch x) (bytes ch xs) hold) refl)
+        let off = none (who n) (pins n) hold in
+        let zero-long : length (grant n) ≡ 0 = ap length off in
+        extend ch x xs a (suc j) (suc j)
+            (locate ch xs (suc j) a (subst (λ g. Seen (g ++ ops xs) (suc j) a) off found))
+            (omega only zero-long) (ap (λ v. get_or v (suc j) 0) (absent (who n) d ys hold))
   ]
