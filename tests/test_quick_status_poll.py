@@ -946,6 +946,52 @@ def dmc_polling_rom(dmc_irq=False):
     return ines(bytes(prg), patterned_chr(), mapper=0, flags6=1)
 
 
+def dmc_whole_picture_poll_rom():
+    """32 KiB NROM image that plays a fast looping APU DMC sample from `$C000`
+    while polling `$2002` continuously (`BIT $2002; BPL`) across the entire
+    visible picture (scanlines 0..240) into vblank, with no sprite 0 hit or
+    overflow breaking the polling loop."""
+    a = Asm(0x8000)
+    emit_sprite_setup(a, spr0_y=120, spr0_tile=1, spr0_attr=0, spr0_x=40, ovf_y=None, ctrl=0x00, mask=0x1E)
+    # Move sprite 0 off-screen so `$2002` stays steady across all 240 visible scanlines
+    a.emit(0xA9, 0xFF, 0x8D, 0x00, 0x02)
+    a.emit(0xA9, 0x00, 0x8D, 0x03, 0x20, 0xA9, 0x02, 0x8D, 0x14, 0x40)
+
+    # Start continuous looping DMC playback at fastest rate ($0F = 432 cycles/byte)
+    a.emit(0xA9, 0x4F, 0x8D, 0x10, 0x40)
+    a.emit(0xA9, 0x20, 0x8D, 0x11, 0x40)
+    a.emit(0xA9, 0x00, 0x8D, 0x12, 0x40)
+    a.emit(0xA9, 0x10, 0x8D, 0x13, 0x40)
+    a.emit(0xA9, 0x11, 0x8D, 0x15, 0x40)
+    a.emit(0x2C, 0x02, 0x20)                      # clear any pending VBL before first wait
+
+    a.align_page()
+    a.label("wait_vbl")
+    a.emit(0x2C, 0x02, 0x20)                      # BIT $2002 (4)
+    a.branch(0x10, "wait_vbl")                    # BPL wait_vbl (3) -> 7-cycle whole-picture poll
+
+    # Vblank reached: update OAM (move sprite 1), reset scroll, nudge pulse 1, resume polling
+    a.emit(0xA9, 0x00, 0x8D, 0x03, 0x20)
+    a.emit(0xA9, 0x02, 0x8D, 0x14, 0x40)
+    a.emit(0xAD, 0x07, 0x02, 0x18, 0x69, 0x07, 0x8D, 0x07, 0x02)
+    a.emit(0xAD, 0x04, 0x02, 0x18, 0x69, 0x05, 0x29, 0x7F, 0x09, 0x20, 0x8D, 0x04, 0x02)
+    a.emit(0xA9, 0x00, 0x8D, 0x06, 0x20, 0x8D, 0x06, 0x20)
+    a.emit(0x8D, 0x05, 0x20, 0x8D, 0x05, 0x20)
+    a.emit(0xAD, 0x07, 0x02, 0x09, 0x20, 0x8D, 0x02, 0x40)
+    a.emit(0xA9, 0x08, 0x8D, 0x03, 0x40)
+    a.jmp("wait_vbl")
+
+    a.label("nmi")
+    a.emit(0x40)
+    a.label("irq")
+    a.emit(0x40)
+
+    prg = bytearray(a.build(32768, nmi_label="nmi", irq_label="irq"))
+    for i in range(512):
+        prg[0x4000 + i] = (i * 71 + 0x33) & 0xFF
+    return ines(bytes(prg), patterned_chr(), mapper=0, flags6=1)
+
+
 def rnm_movie(rom_bytes, frames, dot_offset=0, microphone=False, pad_frames=None):
     lines = [
         "rnm 1",
@@ -1177,6 +1223,18 @@ class QuickStatusPollTest(unittest.TestCase):
             self.assertGreater(cov.get("int.irq", 0), 5)
             self.assertGreater(cov.get("ppu.r2002.total", 0), 2000)
             self.assertGreater(cov.get("ppu.spr0_hit.sets", 0), 10)
+
+    def test_dmc_sample_poll_whole_picture(self):
+        rom = dmc_whole_picture_poll_rom()
+        for console in ("nes-001", "famicom"):
+            with self.subTest(console=console):
+                cov = self.check_both(
+                    rom, f"dmc_whole_{console}", 20, "--frames", "20", "--console", console, min_pictures=10
+                )
+                self.assertGreater(cov.get("apu.enable.dmc", 0), 0)
+                self.assertGreater(cov.get("dma.dmc.read_cycles", 0), 500)
+                self.assertGreater(cov.get("ppu.r2002.total", 0), 40000)
+                self.assertEqual(cov.get("ppu.spr0_hit.sets", 0), 0)
 
 
 if __name__ == "__main__":
