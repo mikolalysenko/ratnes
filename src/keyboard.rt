@@ -1,0 +1,148 @@
+//! `--keyboard`: the keyboard of Family BASIC on the expansion port, with keys held down as a script says. It stands
+//! outside the console: it sees what the CPU writes to $4016 and adds its lines to those of $4017. A cartridge that
+//! was sold with one has it plugged in without being asked (`comes_with`).
+//! https://www.nesdev.org/wiki/Family_BASIC_Keyboard
+#![dialect(Rust)]
+
+use nes::Nes;
+
+/// The keys by row, column and line, from D4 down to D1, as the page's matrix has them.
+/// https://www.nesdev.org/wiki/Family_BASIC_Keyboard#Matrix
+const KEYS: &str = "] [ RETURN F8 STOP YEN RSHIFT KANA ; : @ F7 ^ - / _ K L O F6 0 P COMMA . J U I F5 8 9 N M \
+H G Y F4 6 7 V B D R T F3 4 5 C F A S W F2 3 E Z X CTR Q ESC F1 2 1 GRPH LSHIFT LEFT RIGHT UP HOME INS DEL SPACE DOWN";
+
+/// Nine rows have keys, and the counter goes through a tenth that has none.
+const ROWS: u8 = 10;
+const ROWS_WITH_KEYS: usize = 9;
+/// D4 to D1 of $4017, all high: no key of the row is down.
+const NONE_DOWN: u16 = 0x1E;
+
+/// OUT0 to OUT2 as the keyboard uses them: back to the first row, the column, and the matrix's supply.
+const FIRST_ROW: u8 = 1;
+const COLUMN: u8 = 2;
+const SUPPLY: u8 = 4;
+
+/// Which keys are down: for each row, bits 0 to 3 are D1 to D4 of the first column and bits 4 to 7 of the second.
+type Down = [u8; 9];
+
+/// From the start of `frame` on, these keys are down and no others.
+#[derive(Clone, Copy)]
+struct Turn {
+    frame: u64,
+    down: Down,
+}
+
+pub struct Keyboard {
+    turns: Vec<Turn>,
+    next: usize,
+    down: Down,
+    /// What the CPU last wrote to OUT0 to OUT2, and what is on the pins: they follow as `nes::ports` has it for OUT0.
+    written: u8,
+    out: u8,
+    /// The decade counter's row. UNPINNED at power-on, taken as the first; every scan begins by setting it.
+    row: u8,
+}
+
+impl Keyboard {
+    pub fn untouched() -> Keyboard {
+        Keyboard { turns: Vec::new(), next: 0, down: [0; 9], written: 0, out: 0, row: 0 }
+    }
+
+    /// The lines that the keyboard puts on $4017 in the CPU cycle that is about to run; then it takes in what that
+    /// cycle writes. How long the matrix needs to settle (the page gives about 50 cycles) is not modelled: UNPINNED.
+    pub fn cycle(&mut self, nes: &Nes) -> u16 {
+        while self.next < self.turns.len() && self.turns[self.next].frame <= nes.frames() {
+            self.down = self.turns[self.next].down;
+            self.next += 1;
+        }
+        let lines = self.lines();
+        let pins = nes.cpu.pins();
+        if pins.write && pins.addr == 0x4016 {
+            self.written = pins.data & 7;
+        }
+        if nes.apu.odd_cycle {
+            self.take(self.written);
+        }
+        lines
+    }
+
+    /// A key that is down reads as 0, and so does everything while the matrix has no supply.
+    fn lines(&self) -> u16 {
+        if self.out & SUPPLY == 0 {
+            return 0;
+        }
+        let row = self.row as usize;
+        if row >= ROWS_WITH_KEYS {
+            return NONE_DOWN;
+        }
+        let down = if self.out & COLUMN == 0 { self.down[row] & 0x0F } else { self.down[row] >> 4 };
+        NONE_DOWN & !((down as u16) << 1)
+    }
+
+    /// The column's line going low takes the counter to the next row, and OUT0 holds it at the first.
+    fn take(&mut self, out: u8) {
+        if self.out & COLUMN != 0 && out & COLUMN == 0 {
+            self.row = (self.row + 1) % ROWS;
+        }
+        if out & FIRST_ROW != 0 {
+            self.row = 0;
+        }
+        self.out = out;
+    }
+}
+
+/// Reads `none` or `[FRAME=]KEY[+KEY...][,...]`, where a turn without keys is `none` too and the frames ascend.
+pub fn parse(text: &str) -> Option<Keyboard> {
+    let mut keyboard = Keyboard::untouched();
+    for part in text.split(',') {
+        let turn = parse_turn(part)?;
+        if let Some(last) = keyboard.turns.last() {
+            if turn.frame <= last.frame {
+                return None;
+            }
+        }
+        keyboard.turns.push(turn);
+    }
+    Some(keyboard)
+}
+
+fn parse_turn(part: &str) -> Option<Turn> {
+    let (frame, rest) = match part.find('=') {
+        Some(at) => (crate::number(&part[..at], 10)?, &part[at + 1..]),
+        None => (0, part),
+    };
+    let mut down: Down = [0; 9];
+    if rest == "none" {
+        return Some(Turn { frame, down });
+    }
+    for name in rest.split('+') {
+        let at = place(name)?;
+        let bit = 3 - at % 4 + at / 4 % 2 * 4;
+        down[at / 8] |= 1 << bit;
+    }
+    Some(Turn { frame, down })
+}
+
+/// Where a key stands in `KEYS`.
+fn place(name: &str) -> Option<usize> {
+    let mut at = 0;
+    for key in KEYS.split(' ') {
+        if key == name {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Whether the cartridge in this file was sold with the keyboard: its NES 2.0 header names it as the default
+/// expansion device ($23), or its checksum is known. https://www.nesdev.org/wiki/NES_2.0#Default_Expansion_Device
+pub fn comes_with(image: &[u8]) -> bool {
+    if image.len() < 16 || image[0] != 0x4E || image[1] != 0x45 || image[2] != 0x53 || image[3] != 0x1A {
+        return false;
+    }
+    if image[7] & 0x0C == 0x08 {
+        return image[15] & 0x3F == 0x23;
+    }
+    crate::known::has_keyboard(crate::known::crc32(&image[16..]))
+}
