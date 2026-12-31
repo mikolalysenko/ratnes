@@ -645,6 +645,16 @@ class Boards(Compared):
                 with self.subTest(name=name, region=region):
                     self.both(board_rom(*board, more=MMC1_RMW), *region)
 
+    def test_mmc1_halves(self):
+        """The large MMC1 boards, whose banks of program and RAM go by the half of the pattern tables that the PPU is
+        at if the two registers differ. One bit of a value counts, and none of these writes clears the register.
+        https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM"""
+        registers = [(page << 8, 7, 0x01, 0) for page in (0x80, 0xA0, 0xA0, 0xC0, 0xC0, 0xE0)]
+        for name, prg, chr_, ram in (("SUROM", 512, 0, 7), ("SXROM", 512, 0, 9), ("SOROM", 256, 0, 8), ("SZROM", 256, 64, 8)):
+            for region in ((), ("--region", "pal")):
+                with self.subTest(name=name, region=region):
+                    self.both(board_rom(1, 0, prg, chr_, registers, ram=ram), *region)
+
     def test_txsrom(self):
         """Board::Txsrom (mapper 118): MMC3 banking, per-slot CIRAM A10 nametables, and scanline IRQs."""
         for name, board in TXSROM_BOARDS.items():
