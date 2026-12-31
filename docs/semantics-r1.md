@@ -68,7 +68,9 @@ timing. While the operation is open, the machine is about to perform the
 same atomic action. The hardware may already have performed part of
 the bus trace. `core` projects the CPU sequencer, `core_pins` gives its
 bus request, `owner` uses `dma_step`, and `ops` drops the stolen cycles
-only from the CPU access list. All cycles advance the meter.
+only from the CPU access list. There is one exception: a stolen cycle can move a dummy read to its
+corrected address (`hold_core`, [semantics-cpu.md](semantics-cpu.md)). Such a read counts in its first stolen cycle, while the pins
+still show the old address, and not again when the CPU gets the bus (`counted`). All cycles advance the meter.
 
 `live` takes the physical and lifted states together. A hardware-only
 well-formedness check would leave spurious windows. At RESET step zero,
@@ -93,7 +95,7 @@ or that it alone proves the field.
 | `decode` | For `Normal k` the opcode decodes to `k`. The guard need not be true. For `Invalid`, no successful decode passing the guard may exist for the chosen memory. | `cpu`, `decode_official` and the actual fetched opcode. |
 | `memory` | The instruction oracle gives bytes, with exact RAM and PRG contents. | `nes` and `cart`, `cpu_read_data_claim`, `cpu_read_below_2000`, `nrom_cpu_rom_invariant`, `nrom_16k_mirroring` and `nrom_32k_direct`. |
 | `pads` | Supply two bytes. Driven port bits 1–4 vanish, and bit 0 matches when `joy_port_exact` holds. | `nes`, `read_joy_val`, `joy_read_latch_bits`, `ports_read_strobe_reloads`. Open bus bits 5–7 stay free. |
-| `bus` | Granted operations equal the CPU trace for this instruction, RESET or interrupt. A stall at Fetch or at interrupt step zero can emit an empty `Idle` trace. | `cpu`, the four results in `GrantedProofs` from `official_with_stalls_eq_exec_instr` through `reset_with_stalls_eq_exec_reset`, with RDY supplied by `nes`. |
+| `bus` | Granted operations equal the CPU trace for this instruction, RESET or interrupt. A stall at Fetch or at interrupt step zero can emit an empty `Idle` trace. | `cpu`, the four results in `GrantedProofs` from `official_with_stalls_eq_exec_instr` through `reset_with_stalls_eq_exec_reset`, with RDY supplied by `nes`, for stalls that leave the registers (`stalls_keep`); for held dummy reads `cpu_rdy_held_live_ok` and `live_run_held_then_granted`. |
 | `registers` | The instruction memory also predicts the architectural registers. NMI and IRQ use `rom_ram_mem` for vector reads. RESET yields the registers already in `l_power_on`. | `cpu`, `exec_instr_bus` and `cpu_nmi_bus_eq_exec_nmi`. The move from the per-cycle oracle to `Mem` requires agreement on consumed bytes. |
 | `interrupt` | NMI is pending and uninhibited when taken. An IRQ must meet L's I-flag guard. | `cpu`, `finish_decision_spec`, `nmi_edge_deferred_to_next_instr`, `sei_plp_delays_irq_mask` and `irq_hijacked_by_nmi`. The latter two show why the unrestricted claim fails. |
 | `ticks` | The number of tick slots equals the number of cycles that changed vblank count, including DMA. | `ppu`, `tick-follows-next-pos`, `ntsc-vbl-to-vbl-normal`, `ntsc-vbl-to-vbl-skip`, `reg-read-keeps-beam` and `reg-write-keeps-beam`. `nes` must bound the duration of a completed window. |
@@ -338,7 +340,8 @@ register result is exactly the one used for the bus trace.
 
 [`R1Responses.locate`](../crates/lift/proofs/R1Responses.antt)
 indexes actual `nes_cycle_body` results by grants. The index advances
-on dummy reads and writes. A stall never consumes an index.
+on dummy reads and writes. A stall consumes an index only where it moves a
+dummy read, which then has none left at its grant.
 [`R1Reply.returned`](../crates/lift/proofs/R1Reply.antt) obtains the
 read view of that byte after the late sprite-status refresh. For a read
 at `$8000` or above `R1Reply.loaded` says that it is the byte the
@@ -643,8 +646,8 @@ follows. The proof places no bound on the duration of the handler.
 [`R1Hook`](../crates/lift/proofs/R1Hook.antt) projects the actual
 `nes_cycle_body` calls, including the OAM offset, transfer and parity
 equations. On stalls [`R1Ready`](../crates/lift/proofs/R1Ready.antt)
-uses `cpu_clock_rdy_refines` and the pinned read to keep the same
-CPU core. [`R1After`](../crates/lift/proofs/R1After.antt) and
+uses `cpu_clock_rdy_refines` and the pinned read to say what is left of the
+CPU core: the same one, or `hold_core` of it after a held dummy read. [`R1After`](../crates/lift/proofs/R1After.antt) and
 [`R1Tail`](../crates/lift/proofs/R1Tail.antt) account for the APU
 timer and the actual request scheduling. [`R1NoLoad`](../crates/lift/proofs/R1NoLoad.antt)
 restores the physical silence invariant if the updated DMC bit is
@@ -849,7 +852,7 @@ and register reads and writes preserve its status.
 
 [`R1Following.walk`](../crates/lift/proofs/R1Following.antt) follows
 a CPU oracle through the actual grants. A held read may sample the
-lines but consumes no oracle slot. At each grant before the last,
+lines but consumes no oracle slot, unless it is a dummy read that the hold moves. At each grant before the last,
 [`R1Shadow`](../crates/lift/proofs/R1Shadow.antt) obtains equality of
 the entire CPU core. At retirement a poll can dispatch straight into
 an interrupt. The proof compares the boundary bit and the architectural
