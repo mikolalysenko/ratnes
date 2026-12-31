@@ -74,7 +74,7 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 | `crates/quick` | `run_frame` by whole blocks of instructions: for every console state, cartridge and input | 452 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 31 | 0 |
 | `crates/exact` | Exact breadth-first search, prefix replay, and its edge-replaying certificate checker | 93 | 0 |
-| `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge (`R1Console`, `R1Boundary`), RLFT v1/v2/v3 certificate checkers, and `--joint` contract-book verifier | 1193 | 0 |
+| `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge (`R1Console`, `R1Boundary`), RLFT v1/v2/v3 certificate checkers, and `--joint` contract-book verifier | 1200 | 0 |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
 in the last cycle of an eight-cycle instruction.
