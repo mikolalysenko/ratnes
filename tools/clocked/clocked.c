@@ -316,6 +316,7 @@ static uint64_t nmi_seen(const Ctx *c) { return c->nmi_at != CK_NEVER ? c->nmi_a
 
 /* The timer's ticks in the cycles up to `upto`. */
 static void dmc_ticks(CkState *s, uint64_t upto) {
+    if (!s->full && upto >= s->request) upto = s->request - 1u; /* a byte that is on its way can still be used up in the cycle it comes in */
     while (s->tick <= upto) {
         if (!s->full) { /* nothing but the bit counter moves */
             uint64_t n = (upto - s->tick) / s->period + 1u;
@@ -352,8 +353,8 @@ static uint64_t dmc_next(const CkState *s) {
 }
 
 static void dmc_fetched(CkState *s, uint64_t cyc) {
-    dmc_ticks(s, cyc - 1u);
     s->request = CK_NEVER;
+    dmc_ticks(s, cyc - 1u);
     if (s->kind == 1) s->loaded = cyc;
     s->full = 1; /* also if the channel was stopped while the byte was on its way */
     if (!s->left) return;
@@ -593,7 +594,9 @@ static const uint8_t UNOFFICIAL[256] = {KIT_OPS(ODD_ROW)};
 
 #define RAMAT(ad) s->ram[(ad) & 0x7FFu]
 /* The sample channel can stop the processor before the cycle that touches a register. */
-#define WAITS do { if (ask < cyc - 1u) { uint64_t f_; uint32_t n_ = (uint32_t)(cyc - start); cyc += stall(s, op, start, n_, n_ - 1u, &f_); ask = dmc_next(s); } } while (0)
+#define WAITS do { uint64_t f_; uint32_t n_ = (uint32_t)(cyc - start), m_ = 0, w_; \
+        while (ask < cyc - 1u && (w_ = stall(s, op, start + m_, n_, n_ - 1u, &f_))) m_ += w_, cyc += w_, ask = dmc_next(s); \
+        ask = dmc_next(s); } while (0)
 #define RD(ad, out) do { uint16_t t_ = (ad); (out) = t_ < 0x2000u ? ram[t_ & 0x7FFu] : t_ >= 0xC000u ? high[t_ & 0x3FFFu] : t_ >= 0x8000u ? low[t_ & 0x3FFFu] : 0; \
         if (t_ >= 0x2000u && t_ < 0x8000u) { WAITS; (out) = rd(c, t_, cyc - 1u); io = 1; } } while (0)
 #define WR(ad, val) do { uint16_t t_ = (ad); uint8_t v_ = (val); \
@@ -988,12 +991,15 @@ static int run(Ctx *c) {
         if (c->err) { r->err_pc = at; break; }
         if (cyc > ask) {
             uint64_t from = 0;
-            uint32_t len = (uint32_t)(cyc - start), more = 0;
-            dmc_ticks(s, cyc - 1u);
-            if (s->request < cyc) more = stall(s, op, start, len, len, &from);
-            for (uint32_t i = 0; i < nw; i++) if (more && w_cyc[i] >= from) w_cyc[i] += more;
-            cyc += more;
-            if (early && more && from == start + 2u) late = more; /* it had polled before it waited */
+            uint32_t len = (uint32_t)(cyc - start), more = 0, add;
+            for (;;) { /* a byte that is used up at once lets the next one stop the same instruction again */
+                dmc_ticks(s, cyc - 1u);
+                if (s->request >= cyc || !(add = stall(s, op, start + more, len, len, &from))) break;
+                for (uint32_t i = 0; i < nw; i++) if (w_cyc[i] >= from) w_cyc[i] += add;
+                cyc += add;
+                if (early && from == start + more + 2u) late = add; /* it had polled before it waited */
+                more += add;
+            }
             ask = dmc_next(s);
         }
         if (io) {
@@ -1028,8 +1034,10 @@ static void take_nmi(Ctx *c) {
     s->p |= I;
     s->pc = (uint16_t)(rd(c, 0xFFFAu, at) | rd(c, 0xFFFBu, at) << 8);
     s->cyc += 7u;
-    dmc_ticks(s, s->cyc - 1u);
-    if (s->request < s->cyc) s->cyc += stall(s, 0x00, at, 7u, 7u, &from);
+    for (uint32_t add = 1; add; s->cyc += add, at += add) {
+        dmc_ticks(s, s->cyc - 1u);
+        add = s->request < s->cyc ? stall(s, 0x00, at, 7u, 7u, &from) : 0;
+    }
 }
 
 /* The program up to the next vertical blank. */

@@ -117,6 +117,23 @@ def branch_game(seed):
     return harness.ines(bytes(0x4000) + bytes(last), mapper=2)
 
 
+def twice_game(seed):
+    """Starts a sample of 17 bytes again and again, at ever other moments of the channel's 432 cycles for a byte. When the
+    first byte comes just before it is needed, the second one stops the same instruction once more.
+    https://www.nesdev.org/wiki/DMA#DMC_DMA"""
+    lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
+    reset = asm(0xC000, [
+        h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20"),
+        ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
+        lda_sta(0x40, 0x4017), lda_sta(0x0F, 0x4010), lda_sta(seed, 0x4012), lda_sta(0x01, 0x4013), lda_sta(0x90, 0x2000),
+        ("again",), lda_sta(0x00, 0x4015), h("E6 30 A5 30 09 80 AA"), ("wait",), h("CA"), (0xD0, "wait"),
+        lda_sta(0x10, 0x4015), h("20 00 D1 20 00 D1 20 00 D1 E6 31 B8"), (0x50, "again")])
+    last = bytearray(0x4000)
+    for at, code in ((0xC000, reset), (0xD000, h("E6 1A 40")), (0xD100, h("60")), (0xFFFA, h("00 D0 00 C0 00 C0"))):
+        last[at - 0xC000:at - 0xC000 + len(code)] = code
+    return harness.ines(bytes(0x4000) + bytes(last), mapper=2)
+
+
 def chr_game(seed):
     """The same as a CNROM game: four banks of patterns in ROM, by which the hits differ, and both nametables."""
     return split_game(seed, 3)
@@ -382,6 +399,10 @@ class ClockedTests(unittest.TestCase):
     def test_branch_that_waits_for_a_sample(self):
         for seed in range(6):
             self.compare(seed, seed % 3, seed // 3, branch_game)
+
+    def test_instruction_that_waits_for_two_samples(self):
+        for seed in range(6):
+            self.compare(seed, seed % 3, seed // 3, twice_game)
 
     def test_mmc2_whose_tiles_switch_the_patterns(self):
         hits = misses = switched = 0
