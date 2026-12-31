@@ -282,6 +282,27 @@ def line_game(seed):
     return bytes(out)
 
 
+def poll_game(seed):
+    """Starts a short sample in every frame and asks $4015 until it has ended. The last byte often comes in the very
+    cycle of such a read, which the processor then repeats: https://www.nesdev.org/wiki/DMA#Register_conflicts"""
+    rnd = random.Random(seed)
+    lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
+    reset = asm(0xC000, [
+        h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20"),
+        ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
+        lda_sta(0x40, 0x4017), lda_sta(0x90, 0x2000), ("idle",), h("E6 36"), (0x4C, "idle")])
+    # $34 depends on how often each frame had to ask, and decides when the next sample starts
+    nmi = asm(0xD000, [
+        h("E6 1A A5 34 4A AA"), ("d",), h("CA"), (0x10, "d"), h("A5 34 29 01 F0 00"),
+        lda_sta(rnd.choice([0x0D, 0x0E, 0x0F]), 0x4010), lda_sta(0, 0x4012), lda_sta(seed % 2, 0x4013), lda_sta(0x10, 0x4015),
+        ("ask",), h("E6 35")] + [h("EA")] * (seed % 5) + [h("AD 15 40 29 10"), (0xD0, "ask"),
+        h("A5 34 0A 65 35 85 34 40")])
+    high = bytearray(b"\xEA" * 0x8000)
+    for at, code in ((0xC000, reset), (0xD000, nmi), (0xFFFA, h("00 D0 00 C0 00 C0"))):
+        high[at - 0x8000:at - 0x8000 + len(code)] = code
+    return harness.ines(bytes(high), bytes(0x2000))
+
+
 def inputs(seed):
     """Buttons held for some frames; seldom Start, which makes long handlers."""
     rnd, out, now = random.Random(seed), [], [0, 0]
@@ -340,6 +361,13 @@ class ClockedTests(unittest.TestCase):
             nested, switched = nested + a, switched + b
         self.assertGreater(nested, 0)      # the games did what they are here for
         self.assertGreater(switched, 0)
+
+    def test_reads_of_4015_while_the_last_byte_comes(self):
+        ends = set()
+        for seed in range(6):
+            self.compare(seed, seed % 3, seed % 2, poll_game)
+            ends |= {self.want[f * 2048 + 0x34] for f in range(FRAMES)}
+        self.assertGreater(len(ends), 100)
 
     def test_reports_who_writes_and_what_runs(self):
         self.compare(3, 0, 0, split_game, ["--ram-code", "--watch", "1A-1A", "--reach", "0:C000,1:8000,3:FFF0"])

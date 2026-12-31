@@ -380,15 +380,17 @@ static uint32_t sprite_dma(CkState *s, uint64_t at) {
 }
 
 /* The sample channel stops the processor inside an instruction of `n` cycles that began at `at`, in
- * one of its first `upto` cycles: how many cycles that adds, and in `*from` the cycle that waits. */
-static uint32_t stall(CkState *s, uint8_t op, uint64_t at, uint32_t n, uint32_t upto, uint64_t *from) {
-    dmc_ticks(s, at + upto - 1u);
+ * one of its first `upto` cycles: how many cycles that adds, and in `*from` the cycle that waits.
+ * `added` of the `n` have been added so already: a sample of one byte can be used up before the instruction ends. */
+static uint32_t stall(CkState *s, uint8_t op, uint64_t at, uint32_t n, uint32_t upto, uint32_t added, uint64_t *from) {
+    /* not past a byte that is already asked for: the timer can run out in the very cycle in which it comes */
+    if (s->request == CK_NEVER) dmc_ticks(s, at + upto - 1u);
     uint64_t t = s->request;
     if (t < at) t = at;
     for (;; t++) {
         uint32_t k = (uint32_t)(t - at);
         if (t - at >= upto) return 0; /* only writes were left: the next instruction waits */
-        int writes = op == 0x20 ? (k == 3 || k == 4) : op == 0x00 ? (k >= 2 && k <= 4) : k + TAIL[op] >= n;
+        int writes = op == 0x20 ? (k - added == 3 || k - added == 4) : op == 0x00 ? (k - added >= 2 && k - added <= 4) : k + TAIL[op] >= n;
         if (s->kind == 2) { /* broken off: it takes one cycle or none */
             s->request = CK_NEVER;
             *from = t;
@@ -404,6 +406,21 @@ static uint32_t stall(CkState *s, uint8_t op, uint64_t at, uint32_t n, uint32_t 
         } while (s->request <= t + extra && s->kind != 2);
         return extra;
     }
+}
+
+/* The same for the whole of an instruction, or of an interrupt's first seven cycles, up to the cycle before `cyc`: the
+ * cycles added in all. The `nw` writes at `w_cyc` come later by what was added before them. */
+static uint32_t stalls(CkState *s, uint8_t op, uint64_t at, uint64_t cyc, uint64_t *w_cyc, uint32_t nw) {
+    uint32_t added = 0, more;
+    do {
+        uint64_t from = 0, end = cyc + added;
+        uint32_t len = (uint32_t)(end - at);
+        if (s->request == CK_NEVER) dmc_ticks(s, end - 1u);
+        more = s->request < end ? stall(s, op, at, len, len, added, &from) : 0;
+        for (uint32_t i = 0; i < nw; i++) if (more && w_cyc[i] >= from) w_cyc[i] += more;
+        added += more;
+    } while (more);
+    return added;
 }
 
 /* ---- memory */
@@ -626,12 +643,13 @@ static const uint8_t UNOFFICIAL[256] = {KIT_OPS(ODD_ROW)};
 #define RAMAT(ad) s->ram[(ad) & 0x7FFu]
 /* The sample channel can stop the processor before the cycle that touches a register. */
 /* A sample that stops the processor in the cycle of a read makes it read once more after the byte has come, and the
- * first read has let go of the MMC5's interrupt already: https://www.nesdev.org/wiki/DMA#Register_conflicts */
-#define AGAIN(out, addr) do { if (ask < cyc) { uint64_t f_; uint32_t n_ = (uint32_t)(cyc - start), m_ = stall(s, op, start, n_, n_, &f_); if (m_) { cyc += m_; (out) = rd(c, addr, cyc - 1u); } ask = dmc_next(s); } } while (0)
-#define WAITS do { if (ask < cyc - 1u) { uint64_t f_; uint32_t n_ = (uint32_t)(cyc - start); cyc += stall(s, op, start, n_, n_ - 1u, &f_); ask = dmc_next(s); } } while (0)
+ * first read has let go of the MMC5's interrupt already. The byte may be the sample's last one, which the second read of
+ * $4015 then knows: https://www.nesdev.org/wiki/DMA#Register_conflicts */
+#define AGAIN(out, addr) do { if (ask < cyc) { uint64_t f_; uint32_t n_ = (uint32_t)(cyc - start), m_ = stall(s, op, start, n_, n_, 0, &f_); if (m_) { cyc += m_; (out) = rd(c, addr, cyc - 1u); } ask = dmc_next(s); } } while (0)
+#define WAITS do { while (ask < cyc - 1u) { uint64_t f_; uint32_t n_ = (uint32_t)(cyc - start), m_ = stall(s, op, start, n_, n_ - 1u, 0, &f_); cyc += m_; ask = dmc_next(s); if (!m_) break; } } while (0)
 #define RD(ad, out) do { uint16_t t_ = (ad); (out) = t_ < 0x2000u ? ram[t_ & 0x7FFu] : t_ >= 0x8000u ? win[t_ >> 13 & 3u][t_ & 0x1FFFu] : 0; \
         if (gap && t_ >= 0x8000u && (gap >> (t_ >> 13 & 3u) & 1u)) { c->err = CK_UNMODELLED; r->err_addr = t_; } \
-        if (t_ >= 0x2000u && t_ < 0x8000u) { WAITS; (out) = rd(c, t_, cyc - 1u); if (five && t_ == 0x5204u) AGAIN(out, t_); io = 1; } } while (0)
+        if (t_ >= 0x2000u && t_ < 0x8000u) { WAITS; (out) = rd(c, t_, cyc - 1u); if (t_ == 0x4015u || (five && t_ == 0x5204u)) AGAIN(out, t_); io = 1; } } while (0)
 #define WR(ad, val) do { uint16_t t_ = (ad); uint8_t v_ = (val); \
         if (t_ < 0x2000u) { t_ &= 0x7FFu; NOTE(t_, cyc - 1u); if (r->watch && t_ >= r->watch_lo && t_ <= r->watch_hi) { SAVE; r->watch(r->user, s, at, t_, ram[t_], v_); } ram[t_] = v_; } \
         else { if (t_ < 0x8000u) WAITS; wr_io(c, t_, v_, cyc - 1u); windows(rom, s, win); gap = gaps(rom, s); io = 1; } } while (0)
@@ -1044,12 +1062,7 @@ static int run(Ctx *c) {
         }
         if (c->err) { r->err_pc = at; break; }
         if (cyc > ask) {
-            uint64_t from = 0;
-            uint32_t len = (uint32_t)(cyc - start), more = 0;
-            dmc_ticks(s, cyc - 1u);
-            if (s->request < cyc) more = stall(s, op, start, len, len, &from);
-            for (uint32_t i = 0; i < nw; i++) if (more && w_cyc[i] >= from) w_cyc[i] += more;
-            cyc += more;
+            cyc += stalls(s, op, start, cyc, w_cyc, nw);
             ask = dmc_next(s);
         }
         if (io) {
@@ -1082,19 +1095,13 @@ static int run(Ctx *c) {
              * and one that changes the flag still goes by the old one. https://www.nesdev.org/wiki/CPU_interrupts */
             uint8_t flag = op == 0x58 || op == 0x78 || op == 0x28 ? listened : pid;
             if (!(flag & I) && ((irq_was != CK_NEVER && irq_was + 2u + early <= cyc) || (irq != CK_NEVER && irq + 2u + early <= cyc))) {
-                uint64_t from = 0;
                 if (s->oam) { cyc += sprite_dma(s, cyc); s->oam = 0; }
                 at = pc, start = cyc, nw = 0, early = 0, op = TOOK_IRQ;
                 PUSH(pc >> 8, start + 2u); PUSH((uint8_t)pc, start + 3u); PUSH(FLAGS, start + 4u);
                 pid |= I;
                 pc = (uint16_t)(win[3][0x1FFEu] | win[3][0x1FFFu] << 8);
                 cyc += 7u;
-                dmc_ticks(s, cyc - 1u);
-                if (s->request < cyc) {
-                    uint32_t more = stall(s, 0x00, start, 7u, 7u, &from);
-                    for (uint32_t i = 0; i < nw; i++) if (more && w_cyc[i] >= from) w_cyc[i] += more;
-                    cyc += more;
-                }
+                cyc += stalls(s, 0x00, start, cyc, w_cyc, nw);
                 ask = dmc_next(s);
                 c->masked = 1;
                 stop = quiet_until(c);
@@ -1112,7 +1119,7 @@ static int run(Ctx *c) {
 
 static void take_nmi(Ctx *c) {
     CkState *s = c->s;
-    uint64_t at, from;
+    uint64_t at;
     if (s->oam) { s->cyc += sprite_dma(s, s->cyc); s->oam = 0; }
     at = s->cyc;
     if (c->rom->mapper == 5) { lines_to(s, 12u * at + 7u); lose_count(s); }
@@ -1122,8 +1129,7 @@ static void take_nmi(Ctx *c) {
     s->p |= I;
     s->pc = (uint16_t)(rd(c, 0xFFFAu, at) | rd(c, 0xFFFBu, at) << 8);
     s->cyc += 7u;
-    dmc_ticks(s, s->cyc - 1u);
-    if (s->request < s->cyc) s->cyc += stall(s, 0x00, at, 7u, 7u, &from);
+    s->cyc += stalls(s, 0x00, at, s->cyc, NULL, 0);
 }
 
 /* The program up to the next vertical blank. */
