@@ -9,7 +9,7 @@
 -- - https://www.nesdev.org/wiki/MMC1#SNROM
 -- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_337-340
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.cart.specs.Boards use paged_ppu_read_step
 from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state
 from Rattle.cart.specs.ManyPaged use paged_known
@@ -18,26 +18,31 @@ from Rattle.cart.specs.Tables use latch_tables_sided, paged_tabled, paged_tables
 from Rattle.cart.types use
     Board, Cart, board-latch-Latch as Latch, board-mmc1-Mmc1 as Mmc1, board-paged-Paged as Paged,
     board-paged-PagedKind as PagedKind
-from Rattle.ppu.specs.Background use nt_addr
-from Rattle.ppu.specs.Board use asked, board_columns, board_sprites, columns_board, line_board, sprites_board
+from Rattle.ppu.specs.Background use at_addr, nt_addr
+from Rattle.ppu.specs.Board use
+    asked, board_columns, board_sprites, column_board, columns_board, line_board, loads_board, sprites_board
 from Rattle.ppu.specs.Carts use
     Mmc1Here, Mmc1MultiHere, mmc1_here, mmc1_is_plain, mmc1multi_here, mmc1multi_is_plain, unwatched,
     unwatched_is_unmoved
-from Rattle.ppu.specs.Columns use nt_addr_small, take_columns
+from Rattle.ppu.specs.Columns use
+    at_addr_small, nt_addr_small, take_column, take_columns, tile_addr, tile_addr_high
 from Rattle.ppu.specs.Ends use rest_of_frame, rest_of_short_frame
 from Rattle.ppu.specs.Evaluation use evaluated
+from Rattle.ppu.specs.Levels use a12_tile_high
 from Rattle.ppu.specs.Loads use take_sprites
 from Rattle.ppu.specs.Plain use
-    OnBus, PlainPicture, Unmoved, on_bus_columns, on_bus_sprites, plain_columns, plain_load, plain_take,
-    unmoved_is_plain
+    OnBus, PlainPicture, Unmoved, column_read, on_bus_columns, on_bus_sprites, plain_columns, plain_load,
+    plain_take, unmoved_is_plain
+from Rattle.ppu.specs.Tiles use Bytes
 from Rattle.ppu.specs.Units use chip
+from Rattle.ppu.specs.Watch use a12, tiles_high
 from Rattle.ppu.specs.Whole use loads_at
 from Rattle.ppu.types use Ppu, Video
 from Rattle.quick.specs.Columns use name_sum
 from Rattle.quick.specs.Look use Sees
 from Rattle.quick.types use look-Look as Look
-from RattleGenerated.Prelude use Bool, bit_and, eqb, false, not, refl, true, ◌≡◌
-from native.Bits use bit_and-zero, bit_and_run
+from RattleGenerated.Prelude use Bool, List, bit_and, eqb, false, not, refl, true, ◌≡◌
+from native.Bits use bit_and-le_right, bit_and-zero, bit_and_run
 from std.Bool use true≢false
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -46,19 +51,31 @@ from std.Path use ap, subst, sym, ◌∙◌
 abbrev pub counts : Board → Bool
 counts b = elim b [ Board.Mmc3 _ ↦ true | Board.Txsrom _ ↦ true | Board.Mmc3x _ ↦ true | _ ↦ false ]
 
--- A cartridge whose board has seen the nametables read last.
-abbrev pub heard : Cart → Cart
-heard c = record c {
+-- A cartridge whose board has seen an address with A12 at `high` last.
+-- https://www.nesdev.org/wiki/MMC1#SNROM
+abbrev pub heard_level : Bool → Cart → Cart
+heard_level high c = record c {
   board = elim c.board [
-    Board.Mmc1 b ↦ Board.Mmc1 (record b { ppu_a12 = false })
-    | Board.Mmc1Multi b ↦ Board.Mmc1Multi (record b { mmc1 = record b.mmc1 { ppu_a12 = false } })
+    Board.Mmc1 b ↦ Board.Mmc1 (record b { ppu_a12 = high })
+    | Board.Mmc1Multi b ↦ Board.Mmc1Multi (record b { mmc1 = record b.mmc1 { ppu_a12 = high } })
     | other ↦ other
   ]
 }
 
+-- A cartridge whose board has seen the nametables read last.
+abbrev pub heard : Cart → Cart
+heard c = heard_level false c
+
 -- The boards that this is about: those whose pages are known, but for one that counts.
 abbrev pub Quiet : Cart → Type 0
 Quiet c = (tabled c.board ≡ true) × (counts c.board ≡ false)
+
+-- That the picture chip's addresses keep `c` within some states that answer alike, and any fetch leaves
+-- the board knowing only that fetch's A12 level.
+abbrev pub CalmAt : Cart → Type 1
+CalmAt c =
+  (here : Cart → Type 0) × PlainPicture OnBus here × here c
+  × ((x : Cart) (a : ℕ) → here x → a < 16384 → asked a x ≡ heard_level (a12 a) c)
 
 -- That the picture chip's addresses keep `c` within some states that answer alike, and that two reads of
 -- a nametable leave the same one of them whatever came before.
@@ -67,24 +84,24 @@ Calm c =
   (here : Cart → Type 0) × PlainPicture OnBus here × here c
   × ((x : Cart) (a : ℕ) → here x → a < 16384 → bit_and a 4096 ≡ 0 → asked a (asked a x) ≡ heard c)
 
-unmoved_calm : (c : Cart) → Unmoved OnBus c → heard c ≡ c → Calm c
-unmoved_calm c u same =
+unmoved_calm_at :
+  (c : Cart) → Unmoved OnBus c → ((high : Bool) → heard_level high c ≡ c) → CalmAt c
+unmoved_calm_at c u same =
   let stays : (a : ℕ) → a < 16384 → asked a c ≡ c = λ a ha.
     ap (λ (y : Cart). cart_ppu_read_state y a) (u.0 a ha) ∙ u.1 a ha in
   ( (λ d. d ≡ c)
   , unmoved_is_plain OnBus c u
   , refl
-  , λ x a e ha _.
-      ap (λ (y : Cart). asked a (asked a y)) e ∙ ap (asked a) (stays a ha) ∙ stays a ha ∙ sym same
+  , λ x a e ha. ap (asked a) e ∙ stays a ha ∙ sym (same (a12 a))
   )
 
-still : (c : Cart) → unwatched c ≡ true → heard c ≡ c → Calm c
-still c h same = unmoved_calm c (unwatched_is_unmoved OnBus c h) same
+still_at : (c : Cart) → unwatched c ≡ true → ((high : Bool) → heard_level high c ≡ c) → CalmAt c
+still_at c h same = unmoved_calm_at c (unwatched_is_unmoved OnBus c h) same
 
-latch_calm : (c : Cart) (b : Latch) → latch_sided b.kind ≡ true → Calm (record c { board = Board.Latch b })
-latch_calm c b s =
+latch_calm_at : (c : Cart) (b : Latch) → latch_sided b.kind ≡ true → CalmAt (record c { board = Board.Latch b })
+latch_calm_at c b s =
   let to : Latch → Cart = λ x. record c { board = Board.Latch x } in
-  unmoved_calm (to b) ((λ a _. ap to (latch_deaf b a s)), (λ a _. ap to (latch_deaf b a s))) refl
+  unmoved_calm_at (to b) ((λ a _. ap to (latch_deaf b a s)), (λ a _. ap to (latch_deaf b a s))) (λ _. refl)
 
 -- A TC0690 counts reads, and no table knows its pages.
 -- https://www.nesdev.org/wiki/INES_Mapper_048
@@ -97,63 +114,72 @@ tables-known b h =
     | _ ↦ λ _. refl
   ] h
 
-paged_calm :
+paged_calm_at :
   (c : Cart) (b : Paged) → paged_sided b.kind ≡ true → paged_known b ≡ true →
-  Calm (record c { board = Board.Paged b })
-paged_calm c b s known =
+  CalmAt (record c { board = Board.Paged b })
+paged_calm_at c b s known =
   let to : Paged → Cart = λ x. record c { board = Board.Paged x } in
-  unmoved_calm (to b)
+  unmoved_calm_at (to b)
     ( (λ a _. ap to (paged_deaf b a s))
     , (λ a _.
         ap (λ (x : Paged). to (paged_ppu_read_step x a)) (paged_deaf b a s) ∙ ap to (paged_unread b a s known))
     )
-    refl
+    (λ _. refl)
 
-calm-board : (c : Cart) (b : Board) → tabled b ≡ true → counts b ≡ false → Calm (record c { board = b })
-calm-board c Board.Nrom _ _ = still (record c { board = Board.Nrom }) refl refl
-calm-board c (Board.Uxrom b) _ _ = still (record c { board = Board.Uxrom b }) refl refl
-calm-board c (Board.Cnrom b) _ _ = still (record c { board = Board.Cnrom b }) refl refl
-calm-board c (Board.Axrom b) _ _ = still (record c { board = Board.Axrom b }) refl refl
-calm-board c (Board.Bnrom b) _ _ = still (record c { board = Board.Bnrom b }) refl refl
-calm-board c (Board.Nina001 b) _ _ = still (record c { board = Board.Nina001 b }) refl refl
-calm-board c (Board.Gxrom b) _ _ = still (record c { board = Board.Gxrom b }) refl refl
-calm-board c (Board.ColorDreams b) _ _ = still (record c { board = Board.ColorDreams b }) refl refl
-calm-board c (Board.Cprom b) _ _ = still (record c { board = Board.Cprom b }) refl refl
-calm-board c (Board.Camerica b) _ _ = still (record c { board = Board.Camerica b }) refl refl
-calm-board c (Board.Irem78 b) _ _ = still (record c { board = Board.Irem78 b }) refl refl
-calm-board c (Board.Unrom180 b) _ _ = still (record c { board = Board.Unrom180 b }) refl refl
-calm-board c (Board.Latch b) h _ = latch_calm c b (latch_tables_sided b h)
-calm-board c (Board.Multi b) _ _ = still (record c { board = Board.Multi b }) refl refl
-calm-board c (Board.Paged b) h _ = paged_calm c b (paged_tables_sided b.kind h) (tables-known b h)
-calm-board c (Board.Vrc24 b) _ _ = still (record c { board = Board.Vrc24 b }) refl refl
-calm-board c (Board.Fcg b) _ _ = still (record c { board = Board.Fcg b }) refl refl
-calm-board c (Board.Fme7 b) _ _ = still (record c { board = Board.Fme7 b }) refl refl
-calm-board c (Board.Ntbank b) _ _ = still (record c { board = Board.Ntbank b }) refl refl
-calm-board c (Board.Mmc1 b) _ _ =
+calm-at-board : (c : Cart) (b : Board) → tabled b ≡ true → counts b ≡ false → CalmAt (record c { board = b })
+calm-at-board c Board.Nrom _ _ = still_at (record c { board = Board.Nrom }) refl (λ _. refl)
+calm-at-board c (Board.Uxrom b) _ _ = still_at (record c { board = Board.Uxrom b }) refl (λ _. refl)
+calm-at-board c (Board.Cnrom b) _ _ = still_at (record c { board = Board.Cnrom b }) refl (λ _. refl)
+calm-at-board c (Board.Axrom b) _ _ = still_at (record c { board = Board.Axrom b }) refl (λ _. refl)
+calm-at-board c (Board.Bnrom b) _ _ = still_at (record c { board = Board.Bnrom b }) refl (λ _. refl)
+calm-at-board c (Board.Nina001 b) _ _ = still_at (record c { board = Board.Nina001 b }) refl (λ _. refl)
+calm-at-board c (Board.Gxrom b) _ _ = still_at (record c { board = Board.Gxrom b }) refl (λ _. refl)
+calm-at-board c (Board.ColorDreams b) _ _ = still_at (record c { board = Board.ColorDreams b }) refl (λ _. refl)
+calm-at-board c (Board.Cprom b) _ _ = still_at (record c { board = Board.Cprom b }) refl (λ _. refl)
+calm-at-board c (Board.Camerica b) _ _ = still_at (record c { board = Board.Camerica b }) refl (λ _. refl)
+calm-at-board c (Board.Irem78 b) _ _ = still_at (record c { board = Board.Irem78 b }) refl (λ _. refl)
+calm-at-board c (Board.Unrom180 b) _ _ = still_at (record c { board = Board.Unrom180 b }) refl (λ _. refl)
+calm-at-board c (Board.Latch b) h _ = latch_calm_at c b (latch_tables_sided b h)
+calm-at-board c (Board.Multi b) _ _ = still_at (record c { board = Board.Multi b }) refl (λ _. refl)
+calm-at-board c (Board.Paged b) h _ = paged_calm_at c b (paged_tables_sided b.kind h) (tables-known b h)
+calm-at-board c (Board.Vrc24 b) _ _ = still_at (record c { board = Board.Vrc24 b }) refl (λ _. refl)
+calm-at-board c (Board.Fcg b) _ _ = still_at (record c { board = Board.Fcg b }) refl (λ _. refl)
+calm-at-board c (Board.Fme7 b) _ _ = still_at (record c { board = Board.Fme7 b }) refl (λ _. refl)
+calm-at-board c (Board.Ntbank b) _ _ = still_at (record c { board = Board.Ntbank b }) refl (λ _. refl)
+calm-at-board c (Board.Mmc1 b) _ _ =
   let k : Cart = record c { board = Board.Mmc1 b } in
   ( Mmc1Here k b
   , mmc1_is_plain OnBus k b
   , mmc1_here k b refl
-  , λ x a h _ low.
-      ap (λ (y : Cart). asked a (asked a y)) h.1
-      ∙ (λ i. record c { board = Board.Mmc1 (record b { ppu_a12 = not (eqb (low i) 0) }) })
+  , λ x a h _. ap (asked a) h.1
   )
-calm-board c (Board.Mmc1Multi b) _ _ =
+calm-at-board c (Board.Mmc1Multi b) _ _ =
   let k : Cart = record c { board = Board.Mmc1Multi b } in
   ( Mmc1MultiHere k b
   , mmc1multi_is_plain OnBus k b
   , mmc1multi_here k b refl
-  , λ x a h _ low.
-      ap (λ (y : Cart). asked a (asked a y)) h.1
-      ∙ (λ i. record c { board = Board.Mmc1Multi (record b { mmc1 = record b.mmc1 { ppu_a12 = not (eqb (low i) 0) } }) })
+  , λ x a h _. ap (asked a) h.1
   )
-calm-board _ (Board.Mmc3 _) _ h = absurd (true≢false h)
-calm-board _ (Board.Txsrom _) _ h = absurd (true≢false h)
-calm-board _ (Board.Mmc3x _) _ h = absurd (true≢false h)
-calm-board _ _ h _ = absurd (true≢false (sym h))
+calm-at-board _ (Board.Mmc3 _) _ h = absurd (true≢false h)
+calm-at-board _ (Board.Txsrom _) _ h = absurd (true≢false h)
+calm-at-board _ (Board.Mmc3x _) _ h = absurd (true≢false h)
+calm-at-board _ _ h _ = absurd (true≢false (sym h))
+
+pub quiet_is_calm_at : (c : Cart) → Quiet c → CalmAt c
+quiet_is_calm_at c h = calm-at-board c c.board h.0 h.1
 
 pub quiet_is_calm : (c : Cart) → Quiet c → Calm c
-quiet_is_calm c h = calm-board c c.board h.0 h.1
+quiet_is_calm c h =
+  let ca : CalmAt c = quiet_is_calm_at c h in
+  let here = ca.0 in
+  let plain = ca.1 in
+  ( here
+  , plain
+  , ca.2
+  , λ x a hx ha low.
+      let h1 : here (asked a x) = plain.1 (cart_ppu_addr x a) a ha (plain.0 x a ha hx) in
+      ca.3 (asked a x) a h1 ha ∙ ap (λ (n : ℕ). heard_level (not (eqb n 0)) c) low
+  )
 
 -- ---- After a line ----
 
@@ -173,44 +199,112 @@ sprites-stay here plain pre n i p c d hc hd =
   subst here (board_sprites OnBus here plain pre n i p c d hc hd on)
     (plain_load OnBus here plain pre n i p c d hc hd on).1
 
+asked-stay :
+  (here : Cart → Type 0) → PlainPicture OnBus here → (a : ℕ) (x : Cart) → a < 16384 → here x → here (asked a x)
+asked-stay here plain a x ha hx = plain.1 (cart_ppu_addr x a) a ha (plain.0 x a ha hx)
+
+columns-last :
+  (n k : ℕ) (p : Ppu) (c d : Cart) →
+  let q = plain_columns n k p c in
+  let d1 = columns_board n k p c d in
+  columns_board (suc n) k p c d ≡ column_board q (column_read q c).0 d1
+unfolding columns_board plain_columns
+columns-last zero _ _ _ _ = refl
+columns-last (suc n) k p c d =
+  let b = column_read p c in
+  columns-last n (k + 1) (take_column p b (eqb k 31)) c (column_board p b.0 d)
+
+columns-keep :
+  (n k : ℕ) (p : Ppu) (c : Cart) →
+  let q = plain_columns n k p c in
+  (q.ctrl_out ≡ p.ctrl_out) × (q.ciram ≡ p.ciram)
+unfolding plain_columns
+columns-keep zero _ _ _ = (refl, refl)
+columns-keep (suc n) k p c = columns-keep n (k + 1) (take_column p (column_read p c) (eqb k 31)) c
+
+-- After dots 1 to 256, the last fetch was a background pattern byte (A12 = `tiles_high p`).
+-- https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+pub columns_heard :
+  (p : Ppu) (c d : Cart) (calm : CalmAt c) → calm.0 d → Bytes p c →
+  columns_board 32 0 p c d ≡ heard_level (tiles_high p) c
+columns_heard p c d calm hd bytes =
+  let here = calm.0 in
+  let plain = calm.1 in
+  let hc = calm.2 in
+  let q : Ppu = plain_columns 31 0 p c in
+  let d1 : Cart = columns_board 31 0 p c d in
+  let name : ℕ = (column_read q c).0 in
+  let keep = columns-keep 31 0 p c in
+  let h1 : here d1 = columns-stay here plain 31 0 p c d hc hd in
+  let a1 : ℕ = nt_addr q.v in
+  let a2 : ℕ = at_addr q.v in
+  let a3 : ℕ = bit_and (tile_addr q name) 16383 in
+  let a4 : ℕ = tile_addr_high q name in
+  let d2 : Cart = asked a1 d1 in
+  let d3 : Cart = asked a2 d2 in
+  let d4 : Cart = asked a3 d3 in
+  let h2 : here d2 = asked-stay here plain a1 d1 (nt_addr_small q.v) h1 in
+  let h3 : here d3 = asked-stay here plain a2 d2 (at_addr_small q.v) h2 in
+  let h4 : here d4 = asked-stay here plain a3 d3 (omega (bit_and-le_right (tile_addr q name) 16383)) h3 in
+  let small_a4 : a4 < 16384 = omega (bit_and-le_right ((tile_addr q name + 8) % 65536) 16383) in
+  let small_name : name < 256 =
+    subst (λ (xs : List ℕ). (column_read (record q { ciram = xs }) c).0 < 256) (sym keep.1)
+      (bytes a1 (nt_addr_small q.v)) in
+  let high : a12 a4 ≡ tiles_high p =
+    a12_tile_high q name small_name ∙ ap (λ (k : ℕ). not (eqb (bit_and k 16) 0)) keep.0 in
+  columns-last 31 0 p c d
+  ∙ calm.3 d4 a4 h4 small_a4
+  ∙ ap (λ (b : Bool). heard_level b c) high
+
 low-line : (v : ℕ) → bit_and (nt_addr v) 4096 ≡ 0
 low-line v = omega (bit_and_run (nt_addr v) 4096, bit_and-zero (nt_addr v), name_sum v)
+
+pub rest_heard : (p : Ppu) (c d : Cart) (calm : Calm c) → calm.0 d → loads_board false p c d ≡ heard c
+rest_heard p c d calm hd =
+  let here = calm.0 in
+  let plain = calm.1 in
+  let hc = calm.2 in
+  let d2 : Cart = sprites_board false 8 0 p c d in
+  let x = loads_at false p c in
+  let d3 : Cart = columns_board 2 40 x.0 c d2 in
+  let h2 : here d2 = sprites-stay here plain false 8 0 p c d hc hd in
+  let h3 : here d3 = columns-stay here plain 2 40 x.0 c d2 hc h2 in
+  calm.3 d3 (nt_addr x.1.v) h3 (nt_addr_small x.1.v) (low-line x.1.v)
 
 pub line_heard : (p : Ppu) (c d : Cart) (calm : Calm c) → calm.0 d → line_board p c d ≡ heard c
 unfolding line_board
 line_heard p c d calm hd =
-  let here = calm.0 in
-  let plain = calm.1 in
-  let hc = calm.2 in
   let q : Ppu = chip p 257 (evaluated p) (plain_columns 32 0 p c) p in
   let d1 : Cart = columns_board 32 0 p c d in
-  let d2 : Cart = sprites_board false 8 0 q c d1 in
-  let x = loads_at false q c in
-  let d3 : Cart = columns_board 2 40 x.0 c d2 in
-  let h1 : here d1 = columns-stay here plain 32 0 p c d hc hd in
-  let h2 : here d2 = sprites-stay here plain false 8 0 q c d1 hc h1 in
-  let h3 : here d3 = columns-stay here plain 2 40 x.0 c d2 hc h2 in
-  calm.3 d3 (nt_addr x.1.v) h3 (nt_addr_small x.1.v) (low-line x.1.v)
+  rest_heard q c d1 calm (columns-stay calm.0 calm.1 32 0 p c d calm.2 hd)
 
 -- ---- It stays as it was for the next line ----
 
 sees-board :
-  (l : Look) (c : Cart) (b : Board) → Sees l (record c { board = b }) → Sees l (heard (record c { board = b }))
-sees-board _ _ (Board.Mmc1 _) h = h
-sees-board _ _ (Board.Mmc1Multi _) h = h
-sees-board _ _ _ h = h
+  (high : Bool) (l : Look) (c : Cart) (b : Board) → Sees l (record c { board = b })
+  → Sees l (heard_level high (record c { board = b }))
+sees-board _ _ _ (Board.Mmc1 _) h = h
+sees-board _ _ _ (Board.Mmc1Multi _) h = h
+sees-board _ _ _ _ h = h
+
+pub sees_heard_level : (high : Bool) (l : Look) (c : Cart) → Sees l c → Sees l (heard_level high c)
+sees_heard_level high l c h = sees-board high l c c.board h
 
 pub sees_heard : (l : Look) (c : Cart) → Sees l c → Sees l (heard c)
-sees_heard l c h = sees-board l c c.board h
+sees_heard = sees_heard_level false
 
 quiet-board :
-  (c : Cart) (b : Board) → Quiet (record c { board = b }) → Quiet (heard (record c { board = b }))
-quiet-board _ (Board.Mmc1 _) h = h
-quiet-board _ (Board.Mmc1Multi _) h = h
-quiet-board _ _ h = h
+  (high : Bool) (c : Cart) (b : Board) → Quiet (record c { board = b })
+  → Quiet (heard_level high (record c { board = b }))
+quiet-board _ _ (Board.Mmc1 _) h = h
+quiet-board _ _ (Board.Mmc1Multi _) h = h
+quiet-board _ _ _ h = h
+
+pub quiet_heard_level : (high : Bool) (c : Cart) → Quiet c → Quiet (heard_level high c)
+quiet_heard_level high c h = quiet-board high c c.board h
 
 pub quiet_heard : (c : Cart) → Quiet c → Quiet (heard c)
-quiet_heard c h = quiet-board c c.board h
+quiet_heard = quiet_heard_level false
 
 -- ---- Short pre-render line (ends on dot 339 with an ALE of a nametable address) ----
 
