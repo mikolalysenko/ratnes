@@ -10,9 +10,12 @@
 //! - https://forums.nesdev.org/viewtopic.php?t=17741 has the measurements
 #![dialect(Rust)]
 
+use cart::board::sound::Sound;
 use cart::{Cart, SoundChip};
 use nes::{Input, Nes, Output};
+use quick::Quick;
 
+use crate::chip::Chip;
 use crate::vt::Fast;
 use crate::wav::Resampler;
 
@@ -68,7 +71,11 @@ fn n163_step(cart: &Cart) -> i64 {
 
 /// What the cartridge adds to `wav::mix_levels`.
 fn level(cart: &Cart) -> i64 {
-    let sound = cart.sound();
+    level_of(cart, cart.sound())
+}
+
+/// The same while its chip puts out `sound`.
+fn level_of(cart: &Cart, sound: Sound) -> i64 {
     match sound.chip {
         SoundChip::Silent => 0,
         SoundChip::N163 => (sound.level as i64 - cart::board::ntbank_n163::N163_REST as i64) * n163_step(cart),
@@ -118,19 +125,25 @@ pub fn hear(nes: &Nes, out: &mut Output, resampler: &mut Resampler) {
         resampler.push(lv.pulse1, lv.pulse2, lv.triangle, lv.noise, lv.dmc, beside);
         i += 1;
     }
+    resampler.finish();
     out.audio.clear();
 }
 
-/// `vt::run_frame` with `Output::want_audio`, and what is heard in the frame. A cartridge with a sound
-/// chip of its own is listened to after every cycle.
+/// `vt::run_frame` with `Output::want_audio`, and what is heard in the frame. A chip in the cartridge is heard
+/// beside the frame (`Chip`), but on an experimental VT02+ board and with a keyboard after every cycle.
 pub fn run_frame(nes: &mut Nes, fast: &mut Fast, input: Input, out: &mut Output, resampler: &mut Resampler) {
     if is_silent(&nes.cart) {
         crate::vt::run_frame(nes, fast, input, out);
         hear(nes, out, resampler);
-        for run in &fast.quick.heard {
-            let l = run.levels;
-            resampler.push_run([l.pulse1, l.pulse2, l.triangle, l.noise, l.dmc], 0, run.cycles);
-        }
+        resampler.hear(&fast.quick.heard);
+        fast.quick.heard.clear();
+        return;
+    }
+    if !nes.cart.one_bus() && fast.keyboard.is_none() && Chip::follows(&nes.cart) {
+        hear(nes, out, resampler);
+        let mut chip = Chip::new(&nes.cart);
+        by_blocks(nes, fast, input, out, &mut chip);
+        mix(&nes.cart, &fast.quick, &chip, resampler);
         fast.quick.heard.clear();
         return;
     }
@@ -138,5 +151,70 @@ pub fn run_frame(nes: &mut Nes, fast: &mut Fast, input: Input, out: &mut Output,
     while nes.frames() == frame {
         crate::vt::cycle(nes, fast, input, out);
         hear(nes, out, resampler);
+    }
+}
+
+/// The frame by blocks of instructions (`quick`), after each of which `chip` hears how long it was.
+fn by_blocks(nes: &mut Nes, fast: &mut Fast, input: Input, out: &mut Output, chip: &mut Chip) {
+    let (input, wiring) = crate::vt::wired(fast, input);
+    quick::begin(nes, &mut fast.quick, input, &wiring);
+    let frame = nes.frames();
+    while nes.frames() == frame {
+        let from = nes.counters.cycles;
+        let matters = chip.matters(nes, input);
+        quick::advance_wired(nes, &mut fast.quick, input, &wiring, out);
+        let cycles = (nes.counters.cycles - from) as u32;
+        if cycles == 1 && matters {
+            chip.take(&nes.cart);
+        } else {
+            chip.pass(cycles);
+        }
+    }
+    quick::finish(nes, &mut fast.quick, input, &wiring, out);
+    chip.finish();
+}
+
+/// Gives both sounds of the same cycles to the resampler, in runs in which neither changes.
+fn mix(cart: &Cart, quick: &Quick, chip: &Chip, resampler: &mut Resampler) {
+    let mut at = 0;
+    let mut had = 0;
+    for run in &quick.heard {
+        let l = run.levels;
+        let levels = [l.pulse1, l.pulse2, l.triangle, l.noise, l.dmc];
+        let mut left = run.cycles;
+        while left > 0 && at < chip.heard.len() {
+            let held = chip.heard[at];
+            let room = held.cycles - had;
+            let n = if room < left { room } else { left };
+            beside(level_of(cart, held.sound), held.sound, levels, n, resampler);
+            left -= n;
+            had += n;
+            if had == held.cycles {
+                at += 1;
+                had = 0;
+            }
+        }
+    }
+    resampler.finish();
+}
+
+/// `n` cycles in which the console has these levels, and the cartridge puts out `sound`, which is `level`.
+fn beside(level: i64, sound: Sound, levels: [u8; 5], n: u32, resampler: &mut Resampler) {
+    let filtered = match sound.chip {
+        SoundChip::Fds => true,
+        _ => false,
+    };
+    if !filtered {
+        resampler.push_run(levels, level, n);
+        return;
+    }
+    let mut left = n;
+    while left > 0 {
+        let step = (level * 65_536 - resampler.held) / 65_536 * FDS_FILTER;
+        resampler.held += step;
+        // Once the filter stands still it does so until the level changes.
+        let cycles = if step == 0 { left } else { 1 };
+        resampler.push_run(levels, resampler.held / 65_536, cycles);
+        left -= cycles;
     }
 }

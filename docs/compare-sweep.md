@@ -1004,7 +1004,7 @@ first cycle can be one that reads or one that writes for the DMA, and the palett
 their random numbers from timing go another way from another start, so each game that was left played again from each of those
 states of ratnes, one after another. 42 show Mesen's pictures from one of them (*Street Gangs* only with the buttons one frame later).
 
-**The 39 that are left.** None of them has pointed to a fault in ratnes so far. For 19 the cause is known:
+**The 39 that are left.** None of them has pointed to a fault in ratnes so far. For 26 the cause is known:
 
 | Games | Why the pictures differ |
 |---|---|
@@ -1014,6 +1014,8 @@ states of ratnes, one after another. 42 show Mesen's pictures from one of them (
 | *Raid 2020* (11, a beta), *Bao Xiao San Guo* (15), *AV Kyuukyoku Mahjong 2* (116), *Xing He Zhan Shi* (176) | Mesen shows one colour from beginning to end, and ratnes plays the game |
 | *BB Car* (152), *SD Gundam Gaiden* (16) | Mesen shows letters where the level should be, or no hit points; ratnes shows both as they should be |
 | *Hard Drivin'*, *Skull & Crossbones*, *Xybots* (64) | Their split comes a line earlier or later. Four test ROMs for Tengen's RAMBO-1 that were checked on a cartridge pass in ratnes, and fail in Mesen |
+| *Journey to Silius* (1), *Crazy Climber* (180), *De Block* (3), *Base Wars*, *Teenage Mutant Ninja Turtles III* (4) | They write a new rate to `$4010` in the cycle before the sample channel's timer starts again. The next step has the new length on both simulated 2A03s, and in ratnes, Nestopia and FCEUmm; in Mesen it has the old one. From there on the samples' fetches fall on other cycles (`tools/hwtests`, `DMC/RATE F TO …`). With Mesen's rule in ratnes all five show Mesen's pictures |
+| *The Lord of King*, *Moe Pro! Saikyou Hen* (18) | The Jaleco chip asks for its interrupt when the counter goes *past* 0, by the [wiki's](https://www.nesdev.org/wiki/INES_Mapper_018) example and by the Verilog on its [talk page](https://www.nesdev.org/wiki/Talk:INES_Mapper_018), which was tested on hardware. Mesen asks at 0, a cycle sooner. With that in ratnes both show Mesen's pictures |
 | *RacerMate Challenge II* (168) | ratnes has the board's timer and its second kind of memory as documented |
 | *Venice Beach Volleyball* (3) | The old header names another board, and Mesen plays it on that one |
 | *Mahjang Companion* (136) | A bad dump: garbage in both |
@@ -1022,10 +1024,9 @@ Six are PAL games: *Parasol Stars* (two versions), *Rainbow Islands*, *Parodius*
 Fighters*. An interrupt comes one instruction earlier or later in them. Nobody has published a netlist of the PAL chips, so it is **open** which
 emulator is right.
 
-In the other 14 the pictures show the same place with enemies, stars or dice elsewhere: *Journey to Silius*, *Snake's Revenge*, *Crazy Climber*,
-*The Lord of King*, *Moe Pro! Saikyou Hen*, *Creatom*, *De Block*, *Shang Gu Shen Jian*, *Journey to the West*, *Bugs Bunny Birthday Bash* (a beta),
-*Base Wars*, *Kick Master*, *Teenage Mutant Ninja Turtles III* and *NARC*. Those traced so far count in a loop while they wait for the next interrupt and
-take the count as a random number, so one cycle more or less anywhere before is enough. Where that cycle comes from is **open** for these.
+In the other seven the pictures show the same place with enemies, stars or dice elsewhere: *Snake's Revenge*, *Creatom*, *Shang Gu Shen Jian*,
+*Journey to the West*, *Bugs Bunny Birthday Bash* (a beta), *Kick Master* and *NARC*. Such a game counts in a loop while it waits for the next interrupt and
+takes the count as a random number, so one cycle more or less anywhere before is enough. Where that cycle comes from is **open** for these.
 
 **The ones without colours.** Two emulators that agree on an empty screen say nothing, so each of these was looked at by itself:
 
