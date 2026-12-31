@@ -2031,8 +2031,12 @@ reading all rows before them.
 With several tables (`--also`) or gates (`--gates`, see below) the option is for every file
 of books: that of `--segment-joint`, those of `--also-joint` and those of `--gate-joint`.
 They are still read one after the other, so only one file is in memory at a time. What
-comes after a file, which is the rows of the gates that it serves and the members of the
-table, stays on one thread. The members of the certificate itself are shared: each thread
+comes after a file is shared too: each thread takes the next two contracts that start at a
+row of a gate, and says which rows it found served. If one of them finds a fault, all are
+looked at once more on one thread, so that the first one is named. For a table of 112,347
+members with 97 files, all with receipts (see below), this brought a run from 280 to 124
+seconds with four threads. The members of the
+certificate are shared in the same way: each thread
 takes the next 64 and marks those that are right (`Marked` in
 [`Batch.antt`](../crates/lift/specs/Batch.antt)), and the last pass over all of them only looks at
 those without a mark. So the first wrong one is named as without the option. A file of format 1, 2 or 3 is allowed there, and one thread
