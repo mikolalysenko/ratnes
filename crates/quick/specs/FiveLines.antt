@@ -1,0 +1,555 @@
+-- Multi-line MMC5 theorem for `lag::several_five`.
+--
+-- Proves that `lines` whole visible lines of single dots (`woven_dot` / `woven_tick` with `between r w0`)
+-- leave the picture chip and screen at `VariedLines.lines_ppu_by` / `lines_video_by` (and hence
+-- `lines_and_one_by`), and `picture (left - over) (nes_new, out_new) ≡ picture left (nes, out)` via
+-- `woven_skips`, under the named board hypothesis `SteadyLines col spr p lines cs`.
+--
+-- Joining with the board-side branch (`claude/mmc5-lines`) only requires:
+-- 1. `FiveValid f nes.cart` and agreement of `five_column f nes.ppu nes.cart` / `look_spr f.front nes.cart`
+--    with `(col, spr)` (to call `five::drawn`), and
+-- 2. a board trajectory `cs : ℕ → Cart` with `cs 0 ≡ nes.cart`, `SteadyLines col spr nes.ppu (more + 1) cs`,
+--    and `five::pass` returning `cs (more + 1)` when given `nt_addr (lines_v (more + 1) p.t p.v)`.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/Cycle_reference_chart
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_addr
+from Rattle.cart.specs.LineMmc5 use address_waits
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.specs.Range use ByteList
+from Rattle.cart.types use Board, Cart, Dendy, Ntsc, Pal, Region
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.Dots use Counts, after_dots, counted-none, counted_on
+from Rattle.nes.specs.Picture use picture
+from Rattle.nes.specs.Woven use between, due, given, woven_skips
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Background use nt_addr, pt_addr
+from Rattle.ppu.specs.Choice use cond_same
+from Rattle.ppu.specs.Columns use Column, fetched
+from Rattle.ppu.specs.Commute use settled_is_idle
+from Rattle.ppu.specs.Counters use resets_are
+from Rattle.ppu.specs.Ends use take_names
+from Rattle.ppu.specs.Evaluation use Found, found_on
+from Rattle.ppu.specs.Forget use found_by
+from Rattle.ppu.specs.Hears use Small, found_small
+from Rattle.ppu.specs.Jump use on_row
+from Rattle.ppu.specs.Latch use reg_tick_decay
+from Rattle.ppu.specs.Line use
+    fetches_done, leave_pixels, load_sprites, next_start, picture_done, show_first, spend_shots
+from Rattle.ppu.specs.Loads use color_in, sprite_row
+from Rattle.ppu.specs.Many use decay_dots, decay_dots_zero, decay_is_fade
+from Rattle.ppu.specs.Scroll use down_small, lines_small, lines_v, turn_small
+from Rattle.ppu.specs.Sprites use spr_restart_secondary, sprite_pattern_addr
+from Rattle.ppu.specs.Tiles use right_of, right_small, right_zero, tile_of, with_columns
+from Rattle.ppu.specs.Timing use increment_y_v
+from Rattle.ppu.specs.Units use raise, shots_of, with_shots
+from Rattle.ppu.specs.Varied use
+    BringsLoads, BringsPicture, Real, Sight, column_from, columns_cart, dot_by, given_tile, sight,
+    sprite_fetch, sprites_cart, strikes_by
+from Rattle.ppu.specs.VariedLines use
+    ColOracle, RealCol, SprOracle, TakesManyBy, col_row, lines_and_one_by, lines_by_stands,
+    lines_ppu_by, lines_ppu_suc, lines_ppu_zero, lines_video_by, lines_video_suc, lines_video_zero,
+    spr_hi, spr_hi_at, spr_lo, spr_lo_at, step_ppu_by, step_video_by, takes_given_by
+from Rattle.ppu.specs.Woven use
+    clocked, woven_dot, woven_dot_add, woven_dot_zero, woven_tick, woven_ticks_are_dots
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.WaitsMmc5 use InFrame, Ready5, Slow, mmc5_line
+from RattleGenerated.Prelude use Bool, List, bit_and, cond, false, refl, true, ◌||◌, ◌≡◌
+from native.List use get_or, set
+from std.List use [], ◌∷◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Named board hypothesis for steady MMC5 lines
+-- ============================================================================
+
+-- The PPU's `Sight` at dot 257 of line `k` from `p` (depends only on `p` and `k`).
+abbrev pub line_sight : Ppu → ℕ → Sight
+line_sight p k = (p.ctrl_out, p.scanline + k, p.ciram, (found_on (on_row p k)).1)
+
+-- Board hypothesis for one steady visible line `k` from `p`, advancing `c` to `c_next`:
+-- `c` is an MMC5 in its frame, all 32 column fetches, 8 sprite fetches, 2 prefetch columns, and
+-- both dummy nametable reads answer with `col` and `spr`, and leave the board at `c_next`.
+abbrev pub SteadyLine : ColOracle → SprOracle → Ppu → ℕ → Cart → Cart → Type 0
+SteadyLine col spr p k c c_next =
+  let v = lines_v k p.t p.v in
+  let v_mid = increment_y_v (right_of v 32) in
+  let v_next = next_start false p.t v_mid in
+  let s = line_sight p k in
+  let c_cols = columns_cart v p.ctrl_out p.ciram 32 c in
+  let c_sprs = sprites_cart v_next v_mid s 8 c_cols in
+  let a_end = nt_addr (right_of v_next 2) in
+  let r1 = fetched a_end p.ciram (columns_cart v_next p.ctrl_out p.ciram 2 c_sprs) in
+  let r2 = fetched a_end p.ciram r1.1 in
+  InFrame c
+  × ((i : ℕ) → i < 32 →
+      (column_from (right_of v i) p.ctrl_out p.ciram (columns_cart v p.ctrl_out p.ciram i c)).0
+        ≡ col (right_of v i))
+  × ((i : ℕ) → i < 8 →
+      let r = sprite_fetch v_next v_mid s i (sprites_cart v_next v_mid s i c_cols) in
+      let row = sprite_row (p.scanline + k) (get_or s.3 (4 * i + 0) 0) in
+      let a = sprite_pattern_addr p.ctrl_out row (get_or s.3 (4 * i + 1) 0) (bit_and (get_or s.3 (4 * i + 2) 0) 227) in
+      (r.0.1 ≡ spr (bit_and a 16383)) × (r.0.2 ≡ spr (bit_and (a + 8) 16383)))
+  × ((i : ℕ) → i < 2 →
+      (column_from (right_of v_next i) p.ctrl_out p.ciram (columns_cart v_next p.ctrl_out p.ciram i c_sprs)).0
+        ≡ col (right_of v_next i))
+  × (r1.0 ≡ (col (right_of v_next 2)).0)
+  × (r2.0 ≡ (col (right_of v_next 2)).0)
+  × (r2.1 ≡ c_next)
+
+-- Board hypothesis for `lines` consecutive steady visible lines along the board trajectory `cs`.
+abbrev pub SteadyLines : ColOracle → SprOracle → Ppu → ℕ → (ℕ → Cart) → Type 0
+SteadyLines col spr p lines cs =
+  (k : ℕ) → k < lines → SteadyLine col spr p k (cs k) (cs (suc k))
+
+-- ============================================================================
+-- Cycle schedule for line `k` inside a multi-line stretch
+-- ============================================================================
+
+-- Cumulative CPU cycles finished before dot `d` of line `k`.
+abbrev pub line_m : Region → ℕ → ℕ → ℕ → ℕ
+line_m r w k d = given r w (341 * k + d)
+
+given-pos : (r : Region) (w n : ℕ) → 0 < n → given r w n ≡ due r w (n - 1)
+given-pos _ _ zero h = absurd (omega (h))
+given-pos r w (suc _) _ = ap (due r w) omega
+
+clocked-is-between :
+  (r : Region) (w k d : ℕ) (c : Cart) →
+  clocked (line_m r w k) d c ≡ between r w (341 * k + d) c
+clocked-is-between r w k d c =
+  let step : 341 * k + suc d ≡ suc (341 * k + d) = omega in
+  ap (λ m. cart_beside (given r w m - given r w (341 * k + d)) c) step
+
+given-mono : (r : Region) (w n : ℕ) → given r w n ≤ given r w (suc n)
+given-mono _ _ zero = omega
+given-mono Ntsc w (suc _) = omega
+given-mono Pal w (suc _) = omega
+given-mono Dendy w (suc _) = omega
+
+due-two : (r : Region) (w n : ℕ) → due r w (n + 2) ≤ due r w n + 2
+due-two Ntsc w n = omega
+due-two Pal w n = omega
+due-two Dendy w n = omega
+
+line-m-slow : (r : Region) (w k : ℕ) → Slow (line_m r w k)
+line-m-slow r w k =
+  ( λ d.
+      let e : 341 * k + suc d ≡ suc (341 * k + d) = omega in
+      subst (λ m. given r w (341 * k + d) ≤ given r w m) (sym e) (given-mono r w (341 * k + d))
+  , λ d hd.
+      let n : ℕ = 341 * k + d - 1 in
+      let g1 : given r w (341 * k + d) ≡ due r w n = given-pos r w (341 * k + d) (omega (hd)) in
+      let g2 : given r w (341 * k + (d + 2)) ≡ due r w (n + 2) =
+        given-pos r w (341 * k + (d + 2)) (omega (hd)) ∙ ap (due r w) (omega (hd)) in
+      omega (g1, g2, due-two r w n)
+  )
+
+line-m-begins :
+  (r : Region) (w k : ℕ) → 0 < w → w ≤ (timing_spec r).cpu_div →
+  line_m r w k 3 ≤ line_m r w k 0 + 1
+line-m-begins r w zero hw hle =
+  let z : 341 * 0 + 0 ≡ 0 = omega in
+  let g0 : given r w (341 * 0 + 0) ≡ 0 = ap (given r w) z in
+  let g3 : given r w (341 * 0 + 3) ≡ due r w 2 =
+    given-pos r w (341 * 0 + 3) omega ∙ ap (due r w) omega in
+  omega (g0, g3, go r w hw hle)
+  where
+    go : (r : Region) (w : ℕ) → 0 < w → w ≤ (timing_spec r).cpu_div → due r w 2 ≤ 1
+    go Ntsc w hw hle = omega (hw, hle)
+    go Pal w hw hle = omega (hw, hle)
+    go Dendy w hw hle = omega (hw, hle)
+line-m-begins r w (suc m) hw _ =
+  let n : ℕ = 341 * suc m in
+  let g0 : given r w (341 * suc m + 0) ≡ due r w (n - 1) =
+    ap (given r w) omega ∙ given-pos r w n omega in
+  let g3 : given r w (341 * suc m + 3) ≡ due r w (n + 2) =
+    given-pos r w (341 * suc m + 3) omega ∙ ap (due r w) omega in
+  omega (g0, g3, go r w m hw)
+  where
+    go : (r : Region) (w m : ℕ) → 0 < w → due r w (341 * suc m + 2) ≤ due r w (341 * suc m - 1) + 1
+    go Ntsc w m hw = omega (hw)
+    go Pal w m hw = omega (hw)
+    go Dendy w m hw = omega (hw)
+
+-- ============================================================================
+-- Helper lemmas for `fetches_done` and `picture_done`
+-- ============================================================================
+
+fetches-bus-data :
+  (lo hi : List ℕ) (a b : Column) (name : ℕ) (q : Ppu) →
+  record (fetches_done false lo hi a b name q) { bus_data = name }
+    ≡ fetches_done false lo hi a b name q
+fetches-bus-data lo hi a b name q =
+  let x = record q { pixel = record q.pixel { color = color_in q 0; out = 0 ∷ 0 ∷ [] } } in
+  let z = record (raise x) {
+    oam_addr = 0;
+    spr = record x.spr { is_zero = set x.spr.is_zero 0 x.spr.sprite0_in_next };
+  } in
+  let r0 = load_sprites 8 0 lo hi z in
+  let v = next_start false r0.t r0.v in
+  let r1 = with_columns r0 (right_of v 1) (right_of v 2) (tile_of a v) b in
+  let r2 = show_first (take_names r1 (name, name)) in
+  let end-of : Ppu → Ppu = λ r.
+    let w1 = spr_restart_secondary r in
+    let w2 = record w1 { spr = record w1.spr { counting_reset_pending = false } } in
+    record w2 { scanline = w2.scanline + 1; dot = 0 } in
+  let res = resets_are 8 0 r2 in
+  ap (λ r. record (end-of r) { bus_data = name }) res
+  ∙ ap end-of (sym res)
+
+pic-oam2 :
+  (hit : Bool) (a b d : Column) (p : Ppu) → (picture_done hit a b d p).spr.secondary_oam ≡ (found_on p).1
+pic-oam2 hit a b d p =
+  let x = leave_pixels (tile_of a (right_of p.v 29)) (tile_of b (right_of p.v 30)) p in
+  let y = with_shots x (spend_shots 8 0 (shots_of x)) in
+  let z : Ppu = record y { sprite0_hit = y.sprite0_hit || hit } in
+  ap (λ (f : Found). f.1) (sym (found_by p z refl refl refl))
+
+decay-keeps-counts :
+  (n : ℕ) (p : Ppu) → ((decay_dots n p).frame ≡ p.frame) × ((decay_dots n p).vblanks ≡ p.vblanks)
+unfolding decay_dots
+decay-keeps-counts zero _ = (refl, refl)
+decay-keeps-counts (suc n) p =
+  let ih = decay-keeps-counts n (reg_tick_decay p) in
+  let one = decay_is_fade p in
+  (ih.0 ∙ ap (λ (x : Ppu). x.frame) one, ih.1 ∙ ap (λ (x : Ppu). x.vblanks) one)
+
+strikes-stays :
+  (p : Ppu) (dot : ℕ → (Bool × ℕ)) (n : ℕ) → p.sprite0_hit ≡ true → strikes_by p dot n ≡ true
+unfolding strikes_by
+strikes-stays _ _ zero h = h
+strikes-stays p dot (suc x) h =
+  let here = (dot x).0 in
+  ap (cond here true) (strikes-stays p dot x h) ∙ cond_same here true
+
+strikes-or-self :
+  (p : Ppu) (dot : ℕ → (Bool × ℕ)) (n : ℕ) → (p.sprite0_hit || strikes_by p dot n) ≡ strikes_by p dot n
+strikes-or-self p dot n = go p.sprite0_hit refl
+  where
+    go : (b : Bool) → b ≡ p.sprite0_hit → (p.sprite0_hit || strikes_by p dot n) ≡ strikes_by p dot n
+    go true e = ap (λ x. x || strikes_by p dot n) (sym e) ∙ sym (strikes-stays p dot n (sym e))
+    go false e = ap (λ x. x || strikes_by p dot n) (sym e)
+
+-- ============================================================================
+-- One steady line and `lines` steady lines in `woven_dot` and `woven_tick`
+-- ============================================================================
+
+steady-one-line :
+  (col : ColOracle) (spr : SprOracle) (r : Region) (w0 k : ℕ) (p : Ppu) (c c_next : Cart) (vid : Video) →
+  0 < w0 → w0 ≤ (timing_spec r).cpu_div → p.scanline + k < 240 → p.dot ≡ 0 →
+  RealCol col → TakesManyBy p → ByteList p.ciram → Small p.oam →
+  SteadyLine col spr p k c c_next →
+  let pk = lines_ppu_by col spr k p in
+  woven_dot (λ j. between r w0 (k * 341 + j)) 341 pk c vid
+    ≡ (step_ppu_by col spr pk, c_next, step_video_by col pk vid)
+steady-one-line col spr r w0 k p c c_next vid hw0 hle hl dot real takes ciram oam steady =
+  let pk = lines_ppu_by col spr k p in
+  let st = lines_by_stands col spr k p real takes dot in
+  let frame = steady.0 in
+  let b = frame.0 in
+  let is : c ≡ record c { board = Board.Mmc5 b } = λ i. record c { board = frame.1 i } in
+  let a0 = bit_and (pt_addr pk) 16383 in
+  let c0 = cart_ppu_addr c a0 in
+  let still : c0 ≡ c = ap (λ x. cart_ppu_addr x a0) is ∙ address_waits c b a0 ∙ sym is in
+  let m = line_m r w0 k in
+  let ready : Ready5 m b c = (frame.1, frame.2, omega (frame.3, line-m-begins r w0 k hw0 hle)) in
+  let pk-v : pk.v ≡ lines_v k p.t p.v = ap (λ (u : Ppu). u.v) st.1 in
+  let pk-t : pk.t ≡ p.t = ap (λ (u : Ppu). u.t) st.1 in
+  let pk-ctrl : pk.ctrl_out ≡ p.ctrl_out = ap (λ (u : Ppu). u.ctrl_out) st.1 in
+  let pk-ciram : pk.ciram ≡ p.ciram = ap (λ (u : Ppu). u.ciram) st.1 in
+  let pk-oam : pk.oam ≡ p.oam = ap (λ (u : Ppu). u.oam) st.1 in
+  let pk-sl : pk.scanline ≡ p.scanline + k = ap (λ (u : Ppu). u.scanline) st.1 in
+  let ks = col_row col pk.v in
+  let hit = strikes_by pk (dot_by pk (given_tile pk ks)) 255 in
+  let q = picture_done hit (ks 29) (ks 30) (ks 31) pk in
+  let v_mid = increment_y_v (right_of (lines_v k p.t p.v) 32) in
+  let v_next = next_start false p.t v_mid in
+  let qv-eq : q.v ≡ v_mid = ap (λ u. increment_y_v (right_of u 32)) pk-v in
+  let vn-eq : next_start false q.t q.v ≡ v_next = λ i. next_start false (pk-t i) (qv-eq i) in
+  let lo = spr_lo q spr in
+  let hi = spr_hi q spr in
+  let ms = col_row col (next_start false q.t q.v) in
+  let name = (col (right_of (next_start false q.t q.v) 2)).0 in
+  let oam2-eq : q.spr.secondary_oam ≡ (found_on (on_row p k)).1 =
+    pic-oam2 hit (ks 29) (ks 30) (ks 31) pk
+    ∙ ap (λ (f : Found). f.1) (found_by pk (on_row p k) pk-oam pk-sl pk-ctrl) in
+  let sight-eq : sight q ≡ line_sight p k = λ i. (pk-ctrl i, pk-sl i, pk-ciram i, oam2-eq i) in
+  let brings : BringsPicture pk c0 ks = λ i hi_lt.
+    (λ j. (column_from (right_of (pk-v j) i) (pk-ctrl j) (pk-ciram j)
+            (columns_cart (pk-v j) (pk-ctrl j) (pk-ciram j) i (still j))).0)
+    ∙ steady.1 i hi_lt
+    ∙ ap (λ u. col (right_of u i)) (sym pk-v) in
+  let cols-eq : columns_cart pk.v pk.ctrl_out pk.ciram 32 c0 ≡ columns_cart (lines_v k p.t p.v) p.ctrl_out p.ciram 32 c =
+    λ j. columns_cart (pk-v j) (pk-ctrl j) (pk-ciram j) 32 (still j) in
+  let sprs-eq : (i : ℕ) →
+      sprites_cart (next_start false q.t q.v) q.v (sight q) i (columns_cart pk.v pk.ctrl_out pk.ciram 32 c0)
+      ≡ sprites_cart v_next v_mid (line_sight p k) i (columns_cart (lines_v k p.t p.v) p.ctrl_out p.ciram 32 c) =
+    λ i j. sprites_cart (vn-eq j) (qv-eq j) (sight-eq j) i (cols-eq j) in
+  let loads : BringsLoads q (columns_cart pk.v pk.ctrl_out pk.ciram 32 c0) lo hi ms name name c_next =
+    ( λ i hi_lt.
+        let step = steady.2 i hi_lt in
+        let rf-eq :
+            sprite_fetch (next_start false q.t q.v) q.v (sight q) i
+              (sprites_cart (next_start false q.t q.v) q.v (sight q) i (columns_cart pk.v pk.ctrl_out pk.ciram 32 c0))
+            ≡ sprite_fetch v_next v_mid (line_sight p k) i
+                (sprites_cart v_next v_mid (line_sight p k) i (columns_cart (lines_v k p.t p.v) p.ctrl_out p.ciram 32 c)) =
+          λ j. sprite_fetch (vn-eq j) (qv-eq j) (sight-eq j) i (sprs-eq i j) in
+        let a-eq :
+            sprite_pattern_addr p.ctrl_out (sprite_row (p.scanline + k) (get_or (line_sight p k).3 (4 * i + 0) 0))
+              (get_or (line_sight p k).3 (4 * i + 1) 0) (bit_and (get_or (line_sight p k).3 (4 * i + 2) 0) 227)
+            ≡ sprite_pattern_addr q.ctrl_out (sprite_row q.scanline (get_or q.spr.secondary_oam (4 * i + 0) 0))
+                (get_or q.spr.secondary_oam (4 * i + 1) 0) (bit_and (get_or q.spr.secondary_oam (4 * i + 2) 0) 227) =
+          λ j.
+            let oam2 = sym oam2-eq j in
+            sprite_pattern_addr (sym pk-ctrl j) (sprite_row (sym pk-sl j) (get_or oam2 (4 * i + 0) 0))
+              (get_or oam2 (4 * i + 1) 0) (bit_and (get_or oam2 (4 * i + 2) 0) 227) in
+        ( ap (λ x. x.0.1) rf-eq ∙ step.0 ∙ ap (λ a. spr (bit_and a 16383)) a-eq ∙ sym (spr_lo_at q spr i hi_lt)
+        , ap (λ x. x.0.2) rf-eq ∙ step.1 ∙ ap (λ a. spr (bit_and (a + 8) 16383)) a-eq ∙ sym (spr_hi_at q spr i hi_lt)
+        )
+    , λ i hi_lt.
+        (λ j. (column_from (right_of (vn-eq j) i) (pk-ctrl j) (pk-ciram j)
+                (columns_cart (vn-eq j) (pk-ctrl j) (pk-ciram j) i (sprs-eq 8 j))).0)
+        ∙ steady.3 i hi_lt
+        ∙ ap (λ u. col (right_of u i)) (sym vn-eq)
+    , (λ j. (fetched (nt_addr (right_of (vn-eq j) 2)) (pk-ciram j)
+              (columns_cart (vn-eq j) (pk-ctrl j) (pk-ciram j) 2 (sprs-eq 8 j))).0)
+      ∙ steady.4
+      ∙ ap (λ u. (col (right_of u 2)).0) (sym vn-eq)
+    , (λ j.
+        let a_end = nt_addr (right_of (vn-eq j) 2) in
+        let r1 = fetched a_end (pk-ciram j) (columns_cart (vn-eq j) (pk-ctrl j) (pk-ciram j) 2 (sprs-eq 8 j)) in
+        (fetched a_end (pk-ciram j) r1.1).0)
+      ∙ steady.5
+      ∙ ap (λ u. (col (right_of u 2)).0) (sym vn-eq)
+    , (λ j.
+        let a_end = nt_addr (right_of (vn-eq j) 2) in
+        let r1 = fetched a_end (pk-ciram j) (columns_cart (vn-eq j) (pk-ctrl j) (pk-ciram j) 2 (sprs-eq 8 j)) in
+        (fetched a_end (pk-ciram j) r1.1).1)
+      ∙ steady.6
+    ) in
+  let real-ms : Real ms = λ i. real (right_of (next_start false q.t q.v) i) in
+  let pk-ciram-bytes : ByteList pk.ciram = subst ByteList (sym pk-ciram) ciram in
+  let pk-oam-small : Small pk.oam = subst Small (sym pk-oam) oam in
+  let hit-or : (pk.sprite0_hit || hit) ≡ hit =
+    strikes-or-self pk (dot_by pk (given_tile pk ks)) 255 in
+  let own-eq : (λ j. between r w0 (k * 341 + j)) ≡ clocked m =
+    λ i j x.
+      let mul-c : k * 341 + j ≡ 341 * k + j = omega in
+      (ap (λ n. between r w0 n x) mul-c ∙ sym (clocked-is-between r w0 k j x)) i in
+  let line =
+    mmc5_line m (line-m-slow r w0 k) b pk ks ms c c_next vid hit lo hi name name
+      ready pk-ciram-bytes (found_small pk pk-oam-small) brings loads real-ms
+      (takes_given_by col pk real st.0) (omega (pk-sl, hl)) st.2 hit-or in
+  let v1 = next_start false q.t q.v in
+  let hv1 : v1 < 32768 =
+    turn_small pk.t (increment_y_v (right_of pk.v 32))
+      (down_small (right_of pk.v 32) (right_small pk.v 32 st.0.4)) in
+  let ms0 : ms 0 ≡ col v1 = ap col (right_zero v1 hv1) in
+  let ppu-eq : record (fetches_done false lo hi (ms 0) (ms 1) name q) { bus_data = name }
+             ≡ step_ppu_by col spr pk =
+    fetches-bus-data lo hi (ms 0) (ms 1) name q
+    ∙ ap (λ a. fetches_done false lo hi a (col (right_of v1 1)) name q) ms0 in
+  ap (λ own. woven_dot own 341 pk c vid) own-eq
+  ∙ line
+  ∙ (λ i. (ppu-eq i, c_next, step_video_by col pk vid))
+
+-- Multi-line induction over `woven_dot`: `k` steady MMC5 lines leave `(ppu, cart, video)` at
+-- `(lines_ppu_by col spr k p, cs k, lines_video_by col spr k p vid)`.
+pub five_lines_woven_dot :
+  (col : ColOracle) (spr : SprOracle) (r : Region) (w0 k : ℕ) (p : Ppu) (cs : ℕ → Cart) (vid : Video) →
+  0 < w0 → w0 ≤ (timing_spec r).cpu_div → p.scanline + k ≤ 240 → p.dot ≡ 0 →
+  RealCol col → TakesManyBy p → ByteList p.ciram → Small p.oam →
+  SteadyLines col spr p k cs →
+  woven_dot (between r w0) (k * 341) p (cs 0) vid
+    ≡ (lines_ppu_by col spr k p, cs k, lines_video_by col spr k p vid)
+five_lines_woven_dot col spr r w0 zero p cs vid _ _ _ _ _ _ _ _ _ =
+  woven_dot_zero (between r w0) p (cs 0) vid
+  ∙ (λ i. (sym (lines_ppu_zero col spr p) i, cs 0, sym (lines_video_zero col spr p vid) i))
+five_lines_woven_dot col spr r w0 (suc k) p cs vid hw0 hle hl dot real takes ciram oam steady =
+  let ih =
+    five_lines_woven_dot col spr r w0 k p cs vid hw0 hle (omega (hl)) dot real takes ciram oam
+      (λ j hj. steady j (omega (hj))) in
+  let split : suc k * 341 ≡ k * 341 + 341 = omega in
+  let one =
+    steady-one-line col spr r w0 k p (cs k) (cs (suc k)) (lines_video_by col spr k p vid)
+      hw0 hle (omega (hl)) dot real takes ciram oam (steady k omega) in
+  ap (λ n. woven_dot (between r w0) n p (cs 0) vid) split
+  ∙ woven_dot_add (between r w0) (k * 341) 341 p (cs 0) vid
+  ∙ (λ i. let t = ih i in woven_dot (λ j. between r w0 (k * 341 + j)) 341 t.0 t.1 t.2)
+  ∙ one
+  ∙ (λ i. (sym (lines_ppu_suc col spr k p) i, cs (suc k), sym (lines_video_suc col spr k p vid) i))
+
+-- The same with I/O latch decay (`woven_tick`).
+pub five_lines_woven_tick :
+  (col : ColOracle) (spr : SprOracle) (r : Region) (w0 k : ℕ) (p : Ppu) (cs : ℕ → Cart) (vid : Video) →
+  0 < w0 → w0 ≤ (timing_spec r).cpu_div → p.scanline + k ≤ 240 → p.dot ≡ 0 →
+  RealCol col → TakesManyBy p → ByteList p.ciram → Small p.oam →
+  SteadyLines col spr p k cs →
+  woven_tick (between r w0) (k * 341) p (cs 0) vid
+    ≡ (decay_dots (k * 341) (lines_ppu_by col spr k p), cs k, lines_video_by col spr k p vid)
+five_lines_woven_tick col spr r w0 k p cs vid hw0 hle hl dot real takes ciram oam steady =
+  let dots = k * 341 in
+  let z_add : 0 + dots ≡ dots = omega in
+  let wdot = five_lines_woven_dot col spr r w0 k p cs vid hw0 hle hl dot real takes ciram oam steady in
+  ap (λ x. woven_tick (between r w0) dots x (cs 0) vid) (sym (decay_dots_zero p))
+  ∙ woven_ticks_are_dots (between r w0) dots 0 p (cs 0) vid (settled_is_idle p takes.0)
+  ∙ (λ i.
+      let t = wdot i in
+      (decay_dots (z_add i) t.0, t.1, t.2))
+
+-- ============================================================================
+-- Joining with `lag::several_five` (`woven_skips`)
+-- ============================================================================
+
+-- Helper for `nt_addr(nes.ppu.v)` passed to `five::pass` right after `five::drawn`.
+pub lines_end_v :
+  (col : ColOracle) (spr : SprOracle) (more : ℕ) (p : Ppu) (vid : Video) →
+  RealCol col → TakesManyBy p → p.dot ≡ 0 →
+  (lines_and_one_by col spr more p vid).0.v ≡ lines_v (more + 1) p.t p.v
+lines_end_v col spr more p vid real takes dot =
+  let st = lines_by_stands col spr (suc more) p real takes dot in
+  ap (λ (u : Ppu). u.v) st.1 ∙ ap (λ k. lines_v k p.t p.v) omega
+
+-- Cycle bounds for `lag::several_five`.
+pub several_five_bounds :
+  (r : Region) (w0 more left : ℕ) → 0 < w0 →
+  let dots = 341 * (more + 1) in
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let next = w0 + dots * step in
+  let reached = (next - 1) / d in
+  let heard = (next - step - 1) / d in
+  next ≤ left * d + step →
+  (reached ≤ left)
+  × (heard ≡ given r w0 dots)
+  × (heard ≤ reached)
+  × (reached * d < next)
+several_five_bounds r w0 more left hw0 fits =
+  let dots = 341 * (more + 1) in
+  let g = given-pos r w0 dots omega in
+  let h = go r w0 more left hw0 fits in
+  (h.0, h.1 ∙ sym g, h.2, h.3)
+  where
+    go :
+      (r : Region) (w0 more left : ℕ) → 0 < w0 →
+      let dots = 341 * (more + 1) in
+      let step = ppu_div r in
+      let d = (timing_spec r).cpu_div in
+      let next = w0 + dots * step in
+      let reached = (next - 1) / d in
+      let heard = (next - step - 1) / d in
+      next ≤ left * d + step →
+      (reached ≤ left) × (heard ≡ due r w0 (dots - 1)) × (heard ≤ reached) × (reached * d < next)
+    go Ntsc w0 more left hw0 fits = (omega (fits), omega (hw0), omega (hw0), omega (hw0))
+    go Pal w0 more left hw0 fits = (omega (fits), omega (hw0), omega (hw0), omega (hw0))
+    go Dendy w0 more left hw0 fits = (omega (fits), omega (hw0), omega (hw0), omega (hw0))
+
+-- Main theorem for `lag::several_five`: `more + 1` steady visible lines on an MMC5.
+pub several_five_picture :
+  {p_drawn p_new : Ppu} {vid_new : Video} {c_pass c_new : Cart} {dots over heard : ℕ}
+  (col : ColOracle) (spr : SprOracle) (cs : ℕ → Cart)
+  (nes nes_new : Nes) (out out_new : Output) (more left : ℕ) →
+  0 < left → 0 < more → nes.ppu.scanline + more < 240 → nes.ppu.dot ≡ 0 →
+  0 < nes.clock.ppu_wait → nes.clock.ppu_wait ≤ (timing_spec nes.region).cpu_div →
+  nes.clock.ppu_wait + 341 * (more + 1) * ppu_div nes.region
+    ≤ left * (timing_spec nes.region).cpu_div + ppu_div nes.region →
+  RealCol col → TakesManyBy nes.ppu → ByteList nes.ppu.ciram → Small nes.ppu.oam →
+  Counts nes.ppu.frame nes.ppu.vblanks → Counts nes.counters.frames nes.counters.vblanks →
+  cs 0 ≡ nes.cart →
+  SteadyLines col spr nes.ppu (more + 1) cs →
+  dots ≡ 341 * (more + 1) →
+  over ≡ (nes.clock.ppu_wait + dots * ppu_div nes.region - 1) / (timing_spec nes.region).cpu_div →
+  heard ≡ (nes.clock.ppu_wait + dots * ppu_div nes.region - ppu_div nes.region - 1) / (timing_spec nes.region).cpu_div →
+  (p_drawn, vid_new) ≡ lines_and_one_by col spr more nes.ppu out.video →
+  c_pass ≡ cs (more + 1) →
+  c_new ≡ cart_beside (over - heard) c_pass →
+  p_new ≡ decay_dots dots p_drawn →
+  nes_new ≡ record nes {
+    ppu = p_new;
+    cart = c_new;
+    clock = record nes.clock {
+      ppu_wait = nes.clock.ppu_wait + dots * ppu_div nes.region - over * (timing_spec nes.region).cpu_div;
+    };
+  } →
+  out_new ≡ record out { video = vid_new } →
+  picture (left - over) (nes_new, out_new) ≡ picture left (nes, out)
+several_five_picture {p_drawn} {p_new} {vid_new} {c_pass} {c_new} {dots} {over} {heard}
+    col spr cs nes nes_new out out_new more left
+    hleft hmore hinside hdot hw0 hw0_le hfits real takes ciram oam chip_c cnt_c
+    hcs0 hsteady hdots hover hheard hdrawn hpass hcnew hdec hnes_new hout_new =
+  let r = nes.region in
+  let w0 = nes.clock.ppu_wait in
+  let p = nes.ppu in
+  let vid = out.video in
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let lines_n = suc more in
+  let lines_eq : more + 1 ≡ lines_n = omega in
+  let dots_n = 341 * (more + 1) in
+  let dots_mul : lines_n * 341 ≡ dots_n = omega in
+  let next = w0 + dots_n * step in
+  let over_n = (next - 1) / d in
+  let heard_n = (next - step - 1) / d in
+  let bnds = several_five_bounds r w0 more left hw0 hfits in
+  let over_eq : over ≡ over_n = hover ∙ ap (λ n. (w0 + n * step - 1) / d) hdots in
+  let heard_eq : heard ≡ heard_n = hheard ∙ ap (λ n. (w0 + n * step - step - 1) / d) hdots in
+  let steady_n : SteadyLines col spr p lines_n cs =
+    subst (λ m. SteadyLines col spr p m cs) lines_eq hsteady in
+  let ticks =
+    subst (λ c. woven_tick (between r w0) (lines_n * 341) p c vid
+                ≡ (decay_dots (lines_n * 341) (lines_ppu_by col spr lines_n p), cs lines_n, lines_video_by col spr lines_n p vid))
+      hcs0
+      (five_lines_woven_tick col spr r w0 lines_n p cs vid hw0 hw0_le (omega (hinside)) hdot real takes ciram oam steady_n) in
+  let t = woven_tick (between r w0) dots_n p nes.cart vid in
+  let ticks_d : t ≡ (decay_dots dots_n (lines_ppu_by col spr lines_n p), cs lines_n, lines_video_by col spr lines_n p vid) =
+    ap (λ n. woven_tick (between r w0) n p nes.cart vid) (sym dots_mul)
+    ∙ ticks
+    ∙ (λ i. (decay_dots (dots_mul i) (lines_ppu_by col spr lines_n p), cs lines_n, lines_video_by col spr lines_n p vid)) in
+  let p_eq : p_new ≡ t.0 =
+    hdec
+    ∙ (λ i. decay_dots (hdots i) (hdrawn i).0)
+    ∙ sym (ap (λ x. x.0) ticks_d) in
+  let v_eq : vid_new ≡ t.2 =
+    (λ i. (hdrawn i).1)
+    ∙ sym (ap (λ x. x.2) ticks_d) in
+  let c_eq : c_new ≡ cart_beside (over_n - given r w0 dots_n) t.1 =
+    hcnew
+    ∙ (λ i. cart_beside (over_eq i - (heard_eq ∙ bnds.1) i) ((hpass ∙ ap cs lines_eq) i))
+    ∙ ap (cart_beside (over_n - given r w0 dots_n)) (sym (ap (λ x. x.1) ticks_d)) in
+  let st = lines_by_stands col spr lines_n p real takes hdot in
+  let dk = decay-keeps-counts dots p_drawn in
+  let f_eq : p_new.frame ≡ p.frame =
+    ap (λ (x : Ppu). x.frame) hdec ∙ dk.0 ∙ (λ i. (hdrawn i).0.frame) ∙ ap (λ (x : Ppu). x.frame) st.1 in
+  let vb_eq : p_new.vblanks ≡ p.vblanks =
+    ap (λ (x : Ppu). x.vblanks) hdec ∙ dk.1 ∙ (λ i. (hdrawn i).0.vblanks) ∙ ap (λ (x : Ppu). x.vblanks) st.1 in
+  let cnt_f : nes.counters.frames ≡ counted_on nes.counters.frames p.frame p_new.frame =
+    sym (ap (counted_on nes.counters.frames p.frame) f_eq ∙ counted-none nes.counters.frames p.frame cnt_c.0) in
+  let cnt_v : nes.counters.vblanks ≡ counted_on nes.counters.vblanks p.vblanks p_new.vblanks =
+    sym (ap (counted_on nes.counters.vblanks p.vblanks) vb_eq ∙ counted-none nes.counters.vblanks p.vblanks cnt_c.1) in
+  let w_eq : w0 + dots * step - over * d ≡ w0 + dots_n * step - over_n * d =
+    λ i. w0 + hdots i * step - over_eq i * d in
+  let skips =
+    woven_skips dots_n over_n left (nes, out) chip_c cnt_c hleft hfits
+      (subst (λ x. x ≤ over_n) bnds.1 bnds.2) bnds.0 bnds.3 in
+  let state_eq :
+      (nes_new, out_new)
+      ≡ after_dots nes out (w0 + dots_n * step - over_n * d)
+          (t.0, cart_beside (over_n - given r w0 dots_n) t.1, t.2) =
+    (λ i. (hnes_new i, hout_new i))
+    ∙ (λ i.
+        ( record nes {
+            ppu = p_new;
+            cart = c_new;
+            clock = record nes.clock { ppu_wait = w_eq i };
+            counters = record nes.counters { frames = cnt_f i; vblanks = cnt_v i };
+          }
+        , record out { video = vid_new }
+        ))
+    ∙ (λ i. after_dots nes out (w0 + dots_n * step - over_n * d) (p_eq i, c_eq i, v_eq i)) in
+  (λ i. picture (left - over_eq i) (state_eq i))
+  ∙ sym skips

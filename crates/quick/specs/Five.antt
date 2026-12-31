@@ -1,0 +1,459 @@
+-- Picture side of many whole visible lines on an MMC5 (`src/five.rt`).
+--
+-- Pure specifications for `Five::{name, attributes, place, column}` (`FiveValid`, `five_name`,
+-- `five_attributes`, `five_place`, `five_column`), band/sprite helpers (`BandPartBy`, `LaterBy`,
+-- `DrawnManyBy`, `PatternedBy`, `FetchedBy`), and the main theorem `five_drawn_lines` connecting
+-- `five::drawn` to `VariedLines.lines_and_one_by`.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/MMC5
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.specs.Iterate use either
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use at_addr, nt_addr
+from Rattle.ppu.specs.Choice use cond_holds, elim_bool, ltb_yes
+from Rattle.ppu.specs.Columns use Column, column_colors, tile_addr
+from Rattle.ppu.specs.Line use fetches_done, has_row, next_start, picture_done
+from Rattle.ppu.specs.Loads use color_in, entry_of, sprite_addr
+from Rattle.ppu.specs.ManyLines use lines_done, lines_over, skipped, with_front
+from Rattle.ppu.specs.Palette use pack_pixel
+from Rattle.ppu.specs.Pixel use is_border_pixel
+from Rattle.ppu.specs.Scroll use lines_v
+from Rattle.ppu.specs.Shown use lines_shown, show_lines
+from Rattle.ppu.specs.Tiles use Tile, fetched_palette, right_of, tile_of
+from Rattle.ppu.specs.Varied use dot_by, given_tile, value_by
+from Rattle.ppu.specs.VariedLines use
+    ColOracle, GivenLinesBy, GivenNextBy, PatternsBy, RealCol, SprOracle, TakesManyBy, col_row,
+    front_on_by, hit_next_by, lines_and_one_by, lines_by_video, lines_handed_by, lines_hit_by,
+    meets_on_by, tile_by, tile_on_by, value_on_by
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.Band use row_codes, tile_base_sum
+from Rattle.quick.specs.Columns use Tiled, attr_sum, half, half_small, name_sum
+from Rattle.quick.specs.Draw use Each, Painted, at, code, column_code, over, two_bits, visible
+from Rattle.quick.specs.Jump use Rows, rows_more, started
+from Rattle.quick.specs.Look use PatternsFit
+from Rattle.quick.types use draw-Row as Row, five-Five as Five, jump-Seen as Seen
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌||◌, ◌≡◌
+from native.Bits use bit_and-two-pow-sub-one, bit_and-zero, bit_and_run, mul-two-pow-bit_or
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, set
+from native.Nat use dvd_of_mod-eq-zero, mod-lt, mod-mod_of_dvd
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Pure specification of `Five`
+-- ============================================================================
+
+-- Structural bounds on `Five` and `Cart` that guarantee every table read in `Five` is in bounds.
+abbrev pub FiveValid : Five → Cart → Type 0
+FiveValid f c =
+  (0 < length c.rom.chr)
+  × (length c.rom.chr % 4096 ≡ 0)
+  × (1024 ≤ length c.vram)
+  × (f.high % 4096 ≡ 0)
+  × ((i : ℕ) → i < 8 → get_or f.back i 0 + 1024 ≤ length c.rom.chr)
+  × PatternsFit f.front c
+
+-- The byte of the nametables at `addr` as `Five::name` reads it.
+abbrev pub five_name : Five → Cart → List ℕ → ℕ → ℕ
+five_name f c ciram addr =
+  let within = addr % 1024 in
+  let src = get_or f.names (addr / 1024 % 4) 0 in
+  cond (eqb src 0) (get_or ciram within 0)
+    (cond (eqb src 1) (get_or ciram (1024 + within) 0)
+      (cond (eqb src 2) (get_or c.vram within 0)
+        (cond (leb 960 within) f.colors f.tile)))
+
+-- The attribute byte of the tile at `v` as `Five::attributes` reads it.
+abbrev pub five_attributes : Five → Cart → List ℕ → ℕ → ℕ
+five_attributes f c ciram v =
+  cond f.own (get_or c.vram (v % 1024) 0 / 64 * 85) (five_name f c ciram (at_addr v))
+
+-- The pattern ROM offset for pattern address `addr` at tile `v` as `Five::place` computes it.
+abbrev pub five_place : Five → Cart → ℕ → ℕ → ℕ
+five_place f c v addr =
+  cond f.own
+    ((f.high + bit_and (get_or c.vram (v % 1024) 0) 63 * 4096) % length c.rom.chr + addr % 4096)
+    (get_or f.back (addr / 1024 % 8) 0 + addr % 1024)
+
+-- The four bytes of the column at `v` as `Five::column` fetches them.
+abbrev pub five_column : Five → Ppu → Cart → ℕ → Column
+five_column f p c v =
+  let name = five_name f c p.ciram (nt_addr v) in
+  let attr = five_attributes f c p.ciram v in
+  let at = five_place f c v (tile_addr (record p { v = v }) name) in
+  (name, attr, get_or c.rom.chr at 0, get_or c.rom.chr (at + 8) 0)
+
+-- ============================================================================
+-- Bounds and row-invariance of `Five`
+-- ============================================================================
+
+own-base-fits :
+  (f : Five) (c : Cart) (v : ℕ) → FiveValid f c →
+  (f.high + bit_and (get_or c.vram (v % 1024) 0) 63 * 4096) % length c.rom.chr + 4096 ≤ length c.rom.chr
+own-base-fits f c v hv =
+  let len : ℕ = length c.rom.chr in
+  let x : ℕ = f.high + bit_and (get_or c.vram (v % 1024) 0) 63 * 4096 in
+  let hx : x % 4096 ≡ 0 = omega (hv.3) in
+  let under : x % len < len = mod-lt x hv.0 in
+  let whole : x % len % 4096 ≡ 0 = mod-mod_of_dvd 4096 x (dvd_of_mod-eq-zero 4096 hv.1) ∙ hx in
+  omega (under, whole, hv.1)
+
+pub five_place_below :
+  (f : Five) (c : Cart) (v addr : ℕ) → FiveValid f c → five_place f c v addr < length c.rom.chr
+five_place_below f c v addr hv =
+  cond_holds (λ n. n < length c.rom.chr) f.own
+    ((f.high + bit_and (get_or c.vram (v % 1024) 0) 63 * 4096) % length c.rom.chr + addr % 4096)
+    (get_or f.back (addr / 1024 % 8) 0 + addr % 1024)
+    (omega (own-base-fits f c v hv))
+    (omega (hv.4 (addr / 1024 % 8) omega))
+
+pub five_place_fits_16 :
+  (f : Five) (c : Cart) (v addr : ℕ) → FiveValid f c → addr % 16 ≡ 0 →
+  five_place f c v addr + 16 ≤ length c.rom.chr
+five_place_fits_16 f c v addr hv ha =
+  cond_holds (λ n. n + 16 ≤ length c.rom.chr) f.own
+    ((f.high + bit_and (get_or c.vram (v % 1024) 0) 63 * 4096) % length c.rom.chr + addr % 4096)
+    (get_or f.back (addr / 1024 % 8) 0 + addr % 1024)
+    (omega (own-base-fits f c v hv, ha))
+    (omega (hv.4 (addr / 1024 % 8) omega, ha))
+
+pub five_place_fits_8 :
+  (f : Five) (c : Cart) (v addr : ℕ) → FiveValid f c → addr % 16 < 8 →
+  five_place f c v addr + 8 < length c.rom.chr
+five_place_fits_8 f c v addr hv ha =
+  cond_holds (λ n. n + 8 < length c.rom.chr) f.own
+    ((f.high + bit_and (get_or c.vram (v % 1024) 0) 63 * 4096) % length c.rom.chr + addr % 4096)
+    (get_or f.back (addr / 1024 % 8) 0 + addr % 1024)
+    (omega (own-base-fits f c v hv, ha))
+    (omega (hv.4 (addr / 1024 % 8) omega, ha))
+
+half-mult : (p : Ppu) → half p ≡ half p / 4096 * 4096
+half-mult p =
+  elim_bool (not (eqb (bit_and p.ctrl_out 16) 0))
+    (λ e. subst (λ (b : Bool). cond b 4096 0 ≡ cond b 4096 0 / 4096 * 4096) (sym e) refl)
+    (λ e. subst (λ (b : Bool). cond b 4096 0 ≡ cond b 4096 0 / 4096 * 4096) (sym e) refl)
+
+pub tile_base_mod16 :
+  (p : Ppu) (name : ℕ) → name < 256 → (bit_or (half p) ((name * 16) % 65536)) % 16 ≡ 0
+tile_base_mod16 p name hn =
+  ap (λ x. x % 16) (tile_base_sum p name hn) ∙ omega (half-mult p)
+
+pub five_tile_sum :
+  (p : Ppu) (v name : ℕ) → name < 256 →
+  tile_addr (record p { v = v }) name ≡ half p + name * 16 + v / 4096 % 8
+five_tile_sum p v name hn =
+  let t : ℕ = half p / 4096 in
+  let f : ℕ = v / 4096 % 8 in
+  let e1 : bit_or (half p) ((name * 16) % 65536) ≡ (t * 256 + name) * 16 =
+    tile_base_sum p name hn ∙ omega (half-mult p) in
+  let e2 : bit_and (v / 4096) 7 ≡ f = bit_and-two-pow-sub-one 3 (v / 4096) in
+  (λ k. bit_or (e1 k) (e2 k))
+  ∙ mul-two-pow-bit_or 4 (t * 256 + name) f omega
+  ∙ omega (half-mult p)
+
+pub five_tile_mod16 :
+  (p : Ppu) (v name : ℕ) → name < 256 → tile_addr (record p { v = v }) name % 16 < 8
+five_tile_mod16 p v name hn =
+  omega (five_tile_sum p v name hn, half-mult p)
+
+pub five_place_row :
+  (f : Five) (c : Cart) (v r base : ℕ) → r < 8 → base % 16 ≡ 0 →
+  five_place f c (v + r * 4096) (base + r) ≡ five_place f c v base + r
+five_place_row f c v r base hr hb =
+  let v_mod : (v + r * 4096) % 1024 ≡ v % 1024 = omega in
+  let b4 : (base + r) % 4096 ≡ base % 4096 + r = omega (hr, hb) in
+  let pg : (base + r) / 1024 % 8 ≡ base / 1024 % 8 = omega (hr, hb) in
+  let b1 : (base + r) % 1024 ≡ base % 1024 + r = omega (hr, hb) in
+  elim_bool f.own
+    (λ on.
+      (λ k. cond (on k)
+        ((f.high + bit_and (get_or c.vram ((v + r * 4096) % 1024) 0) 63 * 4096) % length c.rom.chr + (base + r) % 4096)
+        (get_or f.back ((base + r) / 1024 % 8) 0 + (base + r) % 1024))
+      ∙ (λ k. (f.high + bit_and (get_or c.vram (v_mod k) 0) 63 * 4096) % length c.rom.chr + b4 k)
+      ∙ omega
+      ∙ (λ k. cond (sym on k)
+        ((f.high + bit_and (get_or c.vram (v % 1024) 0) 63 * 4096) % length c.rom.chr + base % 4096)
+        (get_or f.back (base / 1024 % 8) 0 + base % 1024) + r))
+    (λ off.
+      (λ k. cond (off k)
+        ((f.high + bit_and (get_or c.vram ((v + r * 4096) % 1024) 0) 63 * 4096) % length c.rom.chr + (base + r) % 4096)
+        (get_or f.back ((base + r) / 1024 % 8) 0 + (base + r) % 1024))
+      ∙ (λ k. get_or f.back (pg k) 0 + b1 k)
+      ∙ omega
+      ∙ (λ k. cond (sym off k)
+        ((f.high + bit_and (get_or c.vram (v % 1024) 0) 63 * 4096) % length c.rom.chr + base % 4096)
+        (get_or f.back (base / 1024 % 8) 0 + base % 1024) + r))
+
+pub five_column_row :
+  (f : Five) (p : Ppu) (c : Cart) (v r : ℕ) → v < 4096 → r < 8 →
+  five_name f c p.ciram (nt_addr v) < 256 →
+  let name = five_name f c p.ciram (nt_addr v) in
+  let attr = five_attributes f c p.ciram v in
+  let from = five_place f c v (bit_or (half p) ((name * 16) % 65536)) in
+  (name, attr, get_or c.rom.chr (from + r) 0, get_or c.rom.chr (from + r + 8) 0)
+    ≡ five_column f p c (v + r * 4096)
+five_column_row f p c v r hv hr hn =
+  let w : ℕ = v + r * 4096 in
+  let name : ℕ = five_name f c p.ciram (nt_addr v) in
+  let base : ℕ = half p + name * 16 in
+  let base_eq : bit_or (half p) ((name * 16) % 65536) ≡ base = tile_base_sum p name hn in
+  let base_mod : base % 16 ≡ 0 = omega (half-mult p) in
+  let nt_eq : nt_addr v ≡ nt_addr w = name_sum v ∙ omega ∙ sym (name_sum w) in
+  let name_eq : name ≡ five_name f c p.ciram (nt_addr w) = ap (five_name f c p.ciram) nt_eq in
+  let at_eq : at_addr v ≡ at_addr w = attr_sum v ∙ omega ∙ sym (attr_sum w) in
+  let vm_eq : v % 1024 ≡ w % 1024 = omega in
+  let attr_eq : five_attributes f c p.ciram v ≡ five_attributes f c p.ciram w =
+    λ k. cond f.own (get_or c.vram (vm_eq k) 0 / 64 * 85) (five_name f c p.ciram (at_eq k)) in
+  let ta_eq : base + r ≡ tile_addr (record p { v = w }) name =
+    omega (hv, hr) ∙ sym (five_tile_sum p w name hn) in
+  let pl_eq : five_place f c v (bit_or (half p) ((name * 16) % 65536)) + r
+      ≡ five_place f c w (tile_addr (record p { v = w }) (five_name f c p.ciram (nt_addr w))) =
+    ap (λ a. five_place f c v a + r) base_eq
+    ∙ sym (five_place_row f c v r base hr base_mod)
+    ∙ ap (five_place f c w) ta_eq
+    ∙ ap (λ n. five_place f c w (tile_addr (record p { v = w }) n)) name_eq in
+  λ k. (name_eq k, attr_eq k, get_or c.rom.chr (pl_eq k) 0, get_or c.rom.chr (pl_eq k + 8) 0)
+
+pub colors_same_row :
+  (attr v r : ℕ) → column_colors attr v v ≡ column_colors attr (v + r * 4096) (v + r * 4096)
+colors_same_row attr v r =
+  let four : (w : ℕ) → bit_and w 4 ≡ w / 4 % 2 * 4 = λ w. omega (bit_and_run w 4, bit_and-zero w) in
+  let two : (w : ℕ) → bit_and w 2 ≡ w / 2 % 2 * 2 = λ w. omega (bit_and_run w 2, bit_and-zero w) in
+  let w : ℕ = v + r * 4096 in
+  let down : bit_and (v / 16) 4 ≡ bit_and (w / 16) 4 = omega (four (v / 16), four (w / 16)) in
+  let across : bit_and v 2 ≡ bit_and w 2 = omega (two v, two w) in
+  λ k. bit_and (attr / 2 ^ bit_or (down k) (across k)) 3
+
+pub five_column_codes :
+  (col : ColOracle) (w name attr lo hi colors : ℕ)
+  → (name, attr, lo, hi) ≡ col w → colors ≡ column_colors attr w w
+  → (i : ℕ) → column_code lo hi colors i ≡ code (tile_by col w) i
+five_column_codes col w name attr lo hi colors same hc i =
+  let k : Column = (name, attr, lo, hi) in
+  let palette : colors * 4 ≡ column_colors attr w w * 4 = ap (λ y. y * 4) hc in
+  ap (visible (two_bits lo hi i)) (palette ∙ sym (fetched_palette k w i))
+  ∙ ap (λ x. code (tile_of x w) i) same
+
+pub five_column_real :
+  (f : Five) (p : Ppu) (c : Cart) → ((i : ℕ) → get_or c.rom.chr i 0 < 256) → RealCol (five_column f p c)
+five_column_real _ _ _ chr _ = (chr _, chr _)
+
+pub five_column_ppu :
+  (f : Five) (p q : Ppu) (c : Cart) (v : ℕ) →
+  q.ciram ≡ p.ciram → q.ctrl_out ≡ p.ctrl_out → five_column f q c v ≡ five_column f p c v
+five_column_ppu f p q c v hc ho =
+  λ k. five_column f (record p { ciram = hc k; ctrl_out = ho k }) c v
+
+-- ============================================================================
+-- Band building, later lines, and sprite patterns for `(col, spr)`
+-- ============================================================================
+
+-- That the first `n` tiles of all eight rows of `rows` are laid from `col`.
+abbrev pub BandPartBy : ColOracle → ℕ → ℕ → List Row → Type 0
+BandPartBy col base n rows =
+  (r : ℕ) → r < 8 → Tiled (λ i. tile_by col (right_of (base + r * 4096) i)) n (row_codes rows r)
+
+pub tiled_next :
+  (t : ℕ → Tile) (n : ℕ) (old new : List ℕ) (eight : ℕ → ℕ)
+  → Tiled t n old
+  → Each new (over (8 * n) eight (at old))
+  → ((j : ℕ) → eight j ≡ code (t n) j)
+  → Tiled t (n + 1) new
+tiled_next t n old new eight h put is j hj =
+  let place : ℕ = 8 * n in
+  elim_bool (leb place j)
+    (λ e.
+      let past : place ≤ j = grind (e) in
+      let below : ltb j (place + 8) ≡ true = ltb_yes j (place + 8) (omega (hj)) in
+      let tile : j / 8 ≡ n = omega (hj, past) in
+      let pixel : j - place ≡ j % 8 = omega (hj, past) in
+      put j
+      ∙ (λ k. cond (e k && below k) (eight (j - place)) (at old j))
+      ∙ is (j - place)
+      ∙ ap (code (t n)) pixel
+      ∙ ap (λ m. code (t m) (j % 8)) (sym tile))
+    (λ e.
+      let low : j < place = grind (e) in
+      put j
+      ∙ (λ k. cond (e k && ltb j (place + 8)) (eight (j - place)) (at old j))
+      ∙ h j low)
+
+-- What the lines after the first leave, over `(col, spr)`.
+abbrev pub LaterBy : ColOracle → SprOracle → ℕ → Ppu → Seen → Type 0
+LaterBy col spr n p s =
+  (s.v ≡ started n p)
+  × ((p.sprite_overflow || s.over) ≡ lines_over n p)
+  × ((p.sprite0_hit || s.hit) ≡ lines_hit_by col spr (suc n) p)
+  × (s.front ≡ front_on_by spr n p 255)
+
+-- That `w` is `v` with the `n` lines after the first, drawn from `(col, spr)`.
+abbrev pub DrawnManyBy : ColOracle → SprOracle → ℕ → Ppu → Video → Video → Type 0
+DrawnManyBy col spr n p v w =
+  (u : Video) → Rows p.scanline 1 (λ k. value_on_by col spr k p) u v
+  → Rows p.scanline (suc n) (λ k. value_on_by col spr k p) u w
+
+first-value-by :
+  (col : ColOracle) (spr : SprOracle) (p : Ppu) (x : ℕ) →
+  value_by p (dot_by p (given_tile p (col_row col p.v))) x ≡ value_on_by col spr 0 p x
+unfolding tile_on_by front_on_by
+first-value-by col spr p x =
+  let here : p.scanline ≡ p.scanline + 0 = omega in
+  ap (λ line.
+      cond (is_border_pixel p.region line x) 15
+        (pack_pixel (color_in p (dot_by p (given_tile p (col_row col p.v)) x).1) p.mask_out)) here
+
+pub rows_first_by :
+  (col : ColOracle) (spr : SprOracle) (p : Ppu) (v w : Video)
+  → Painted p.scanline (value_by p (dot_by p (given_tile p (col_row col p.v)))) v w
+  → Rows p.scanline 1 (λ k. value_on_by col spr k p) v w
+rows_first_by col spr p v w g =
+  ( λ k x hk hx.
+      let first : 0 ≡ k = omega (hk) in
+      let place : (p.scanline + 0) * 256 + x ≡ p.scanline * 256 + x = omega in
+      subst (λ m. at w.pixels ((p.scanline + m) * 256 + x) ≡ value_on_by col spr m p x) first
+        (ap (at w.pixels) place ∙ g.0 x hx ∙ first-value-by col spr p x)
+  , λ i hi. g.1 i (elim hi [ inl low ↦ inl low | inr high ↦ inr (omega (high)) ])
+  , g.2
+  )
+
+pub drawn_by_none : (col : ColOracle) (spr : SprOracle) (p : Ppu) (v : Video) → DrawnManyBy col spr 0 p v v
+drawn_by_none _ _ _ _ _ h = h
+
+pub drawn_by_more :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu) (v w z : Video)
+  → DrawnManyBy col spr k p v w
+  → Painted (p.scanline + k + 1) (value_on_by col spr (suc k) p) w z
+  → DrawnManyBy col spr (suc k) p v z
+drawn_by_more col spr k p v w z h g u first =
+  let place : p.scanline + k + 1 ≡ p.scanline + suc k = omega in
+  let next : Painted (p.scanline + suc k) (value_on_by col spr (suc k) p) w z =
+    subst (λ line. Painted line (value_on_by col spr (suc k) p) w z) place g in
+  rows_more p.scanline (suc k) (λ m. value_on_by col spr m p) u w z (h u first) next
+
+regroup : (a b m : Bool) → (a || (b || m)) ≡ ((a || b) || m)
+regroup true _ _ = refl
+regroup false _ _ = refl
+
+stays-up : (a m : Bool) → (a || true) ≡ ((a || true) || m)
+stays-up true _ = refl
+stays-up false _ = refl
+
+pub hit_more_by :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu) (hit met : Bool)
+  → RealCol col → TakesManyBy p → p.dot ≡ 0
+  → (p.sprite0_hit || hit) ≡ lines_hit_by col spr (suc k) p
+  → met ≡ meets_on_by col spr k p
+  → (p.sprite0_hit || (hit || met)) ≡ lines_hit_by col spr (suc (suc k)) p
+hit_more_by col spr k p hit met real takes dot before is =
+  regroup p.sprite0_hit hit met ∙ (λ i. before i || is i) ∙ sym (hit_next_by col spr k p real takes dot)
+
+pub hit_stays_by :
+  (col : ColOracle) (spr : SprOracle) (k : ℕ) (p : Ppu)
+  → RealCol col → TakesManyBy p → p.dot ≡ 0
+  → (p.sprite0_hit || true) ≡ lines_hit_by col spr (suc k) p
+  → (p.sprite0_hit || true) ≡ lines_hit_by col spr (suc (suc k)) p
+hit_stays_by col spr k p real takes dot before =
+  stays-up p.sprite0_hit (meets_on_by col spr k p)
+  ∙ (λ i. before i || meets_on_by col spr k p)
+  ∙ sym (hit_next_by col spr k p real takes dot)
+
+-- First `n` sprite slots have their patterns from `spr`.
+abbrev pub PatternedBy : ℕ → List ℕ → List ℕ → Ppu → SprOracle → Type 0
+PatternedBy n lo hi p spr =
+  (i : ℕ) → i < n → has_row p i ≡ true →
+  let a = sprite_addr p (entry_of p i) in
+  (get_or lo i 0 ≡ spr (bit_and a 16383))
+  × (get_or hi i 0 ≡ spr (bit_and (a + 8) 16383))
+
+pub patterned_by_none : (lo hi : List ℕ) (p : Ppu) (spr : SprOracle) → PatternedBy 0 lo hi p spr
+patterned_by_none _ _ _ _ _ h = absurd (omega (h))
+
+pub patterned_by_more :
+  (n : ℕ) (lo hi : List ℕ) (x y : ℕ) (p : Ppu) (spr : SprOracle)
+  → n < 8 → length lo ≡ 8 → length hi ≡ 8
+  → PatternedBy n lo hi p spr
+  → (let a = sprite_addr p (entry_of p n) in
+      (x ≡ spr (bit_and a 16383)) × (y ≡ spr (bit_and (a + 8) 16383)))
+  → PatternedBy (n + 1) (set lo n x) (set hi n y) p spr
+patterned_by_more n lo hi x y p spr hn hl hh before now i hi1 row =
+  elim (either (eqb n i)) [
+    inl same ↦
+      let e : n ≡ i = (eqb-eq-true_iff n i).0 same in
+      let inside : n < length lo = omega (hn, hl) in
+      let inside1 : n < length hi = omega (hn, hh) in
+      let first : ℕ → ℕ = λ j. spr (bit_and (sprite_addr p (entry_of p j)) 16383) in
+      let second : ℕ → ℕ = λ j. spr (bit_and (sprite_addr p (entry_of p j) + 8) 16383) in
+      ( ap (λ j. get_or (set lo n x) j 0) (sym e) ∙ get_or-set_same lo n x 0 inside ∙ now.0 ∙ ap first e
+      , ap (λ j. get_or (set hi n y) j 0) (sym e) ∙ get_or-set_same hi n y 0 inside1 ∙ now.1 ∙ ap second e
+      )
+    | inr other ↦
+      let ne = (eqb-eq-false_iff n i).0 other in
+      let less : i < n = omega (hi1, ne) in
+      let old = before i less row in
+      (get_or-set-ne lo n i x 0 ne ∙ old.0, get_or-set-ne hi n i y 0 ne ∙ old.1)
+  ]
+
+pub patterned_by_skip :
+  (n : ℕ) (lo hi : List ℕ) (p : Ppu) (spr : SprOracle)
+  → PatternedBy n lo hi p spr → has_row p n ≡ false
+  → PatternedBy (n + 1) lo hi p spr
+patterned_by_skip n lo hi p spr before none i hi1 row =
+  elim (either (eqb n i)) [
+    inl same ↦
+      let e : n ≡ i = (eqb-eq-true_iff n i).0 same in
+      absurd (cc only (none, row, ap (has_row p) e))
+    | inr other ↦
+      let ne = (eqb-eq-false_iff n i).0 other in
+      let less : i < n = omega (hi1, ne) in
+      before i less row
+  ]
+
+-- What `five::after` leaves of the chip `q` from `(col, spr)`.
+abbrev pub FetchedBy : ColOracle → SprOracle → Ppu → Ppu → Type 0
+FetchedBy col spr q last =
+  (lo : List ℕ) × (hi : List ℕ) × (a : Column) × (b : Column) × (name : ℕ)
+  × PatternsBy lo hi q spr
+  × (a ≡ col (next_start false q.t q.v))
+  × (b ≡ col (right_of (next_start false q.t q.v) 1))
+  × (name ≡ (col (right_of (next_start false q.t q.v) 2)).0)
+  × (last ≡ fetches_done false lo hi a b name q)
+
+-- ============================================================================
+-- Main picture-side theorem for `five::drawn`
+-- ============================================================================
+
+pub five_drawn_lines :
+  (col : ColOracle) (spr : SprOracle) (n : ℕ) (p : Ppu) (vid new : Video) (q last : Ppu) (s : Seen)
+  (a1 a2 a3 : Column) →
+  RealCol col → TakesManyBy p → p.dot ≡ 0 → p.scanline + n < 240 →
+  LaterBy col spr n p s →
+  a1 ≡ col (right_of (lines_v n p.t p.v) 29) →
+  a2 ≡ col (right_of (lines_v n p.t p.v) 30) →
+  a3 ≡ col (right_of (lines_v n p.t p.v) 31) →
+  q ≡ picture_done s.hit a1 a2 a3 (skipped n s.over p) →
+  FetchedBy col spr q last →
+  Rows p.scanline (suc n) (λ k. value_on_by col spr k p) vid new →
+  length vid.pixels ≡ 61440 → length new.pixels ≡ 61440 →
+  (with_front s.front last, new) ≡ lines_and_one_by col spr n p vid
+five_drawn_lines col spr n p vid new q last s a1 a2 a3 real takes dot inside later ha1 ha2 ha3 hq fetched rows h1 h2 =
+  let g : GivenLinesBy col spr n p s.over s.hit s.front a1 a2 a3 =
+    (later.1, later.2, later.3, ha1, ha2, ha3) in
+  let f : FetchedBy col spr (picture_done s.hit a1 a2 a3 (skipped n s.over p)) last =
+    subst (λ x. FetchedBy col spr x last) hq fetched in
+  let g1 : GivenNextBy col spr n p s.over s.hit a1 a2 a3 f.0 f.1 f.2 f.3 f.4 =
+    (f.5, f.6, f.7, f.8) in
+  let chip_eq : (lines_and_one_by col spr n p vid).0 ≡ with_front s.front last =
+    lines_handed_by col spr n p vid real takes dot s.over s.hit s.front a1 a2 a3 g f.0 f.1 f.2 f.3 f.4 g1
+    ∙ ap (with_front s.front) (sym f.9) in
+  let image : show_lines (suc n) p.scanline (λ k. value_on_by col spr k p) vid ≡ new =
+    lines_shown (suc n) p.scanline (λ k. value_on_by col spr k p) vid new.pixels (omega (inside)) h1 h2 rows.0 rows.1
+    ∙ (λ i. record vid { pixels = new.pixels; frames = sym rows.2 i }) in
+  let screen_eq : (lines_and_one_by col spr n p vid).1 ≡ new =
+    lines_by_video col spr (suc n) p vid real takes dot ∙ image in
+  λ i. (sym chip_eq i, sym screen_eq i)
