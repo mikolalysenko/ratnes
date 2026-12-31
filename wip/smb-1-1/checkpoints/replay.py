@@ -60,6 +60,11 @@ def value(args, flag):
     return args[args.index(flag) + 1]
 
 
+def value_of_first(args, flag):
+    """What follows a flag at the first place where it stands."""
+    return args[args.index(flag) + 1]
+
+
 def chain_arguments(record, case):
     """A chain of gated books (version 2) lists its arguments in the record.
     What is claimed is checked here and not taken from the record."""
@@ -136,6 +141,29 @@ def verdict(lower, case, tables=4, exits=5, gates="chain.rlg", book=None, prg=PR
             f"[{book}]")
 
 
+def raises_first_book(record):
+    """Newer records raise the promise of the first book together with the claim (`more.rlg`). Then the
+    checker sees at once that a way out of that book is too short, without reading the other books."""
+    if record["version"] == 1:
+        return False
+    old, new = (record["checks"][case]["args"] for case in ("claim", "more"))
+    at = old.index("--gates") + 2
+    if new[at] == old[at]:
+        return False
+    require(len(old) == len(new), "the higher claim is checked with other files")
+    differ = {i for i, (a, b) in enumerate(zip(old, new)) if a != b}
+    require(differ == {old.index("--segment") + 1, old.index("--remaining") + 1, at},
+            "the higher claim differs in more than its numbers")
+    return True
+
+
+def is_short(line, book):
+    """A way out of the first book leaves one frame too few. With several cores the checker can
+    name any of the ways out for which that is so."""
+    return re.fullmatch(r"rejected: gate=0 row=\d+ exit=\d+: the price does not leave enough of the "
+                        r"claim \[" + re.escape(book) + r"\]", line) is not None
+
+
 def is_refusal(line):
     """The real game has to fail where the copy is changed. Several books get there, and with
     several cores the checker can name any of them."""
@@ -172,13 +200,15 @@ def load(lower, *, compact=False, unfinished=False):
     for case in cases(record):
         args = arguments(record, case)
         gates = args[args.index("--gates") + 2]
-        book = args[args.index("--gate-joint") + 1] if record["version"] == 2 else None
+        book = value_of_first(args, "--gate-joint") if record["version"] == 2 else None
         result = record["checks"][case]["result"]
         if case == "real":
             require(is_refusal(result), "the real game isn't refused at the changed instruction")
             # It may name the books in another order, to come to the refusal sooner.
             require(sorted(args[:-1]) == sorted(arguments(record, "claim")[:-1]),
                     "the real game is checked with other files or claims")
+        elif case == "more" and raises_first_book(record):
+            require(is_short(result, book), "more result differs")
         else:
             prg = COPY_PRG if unfinished else PRG
             require(result == verdict(lower, case, *shape, gates, book, prg),
@@ -233,6 +263,9 @@ def run_cases(record, packet, checker, image_for, threads):
         said = run.stdout.decode("ascii", "replace")
         if case == "real":
             good = said.endswith("\n") and is_refusal(said[:-1])
+        elif case == "more" and raises_first_book(record):
+            book = value_of_first(record["checks"][case]["args"], "--gate-joint")
+            good = said.endswith("\n") and is_short(said[:-1], book)
         else:
             good = said == record["checks"][case]["result"] + "\n"
         if run.returncode != code or not good:

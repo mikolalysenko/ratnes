@@ -3,8 +3,8 @@
 Each JSON file records a completed check of a lower bound **in frames from Start**.
 The [proof notes](../../../docs/optimality.md) describe the machine model, the
 goal and the limits of this result. The bound applies to the full game.
-The records for 2,051, 2,020, 1,965, 1,803, 1,421 and 769 are new certificates. The ones for
-2,051, 2,020 and 1,965 cover all of World 1-1 and the first two sections of 1-2. The ones for
+The records for 2,115, 2,051, 2,020, 1,965, 1,803, 1,421 and 769 are new certificates. The ones for
+2,115, 2,051, 2,020 and 1,965 cover all of World 1-1 and the beginning of 1-2. The ones for
 1,803 and 1,421 end where the player controls Mario in 1-2, and the one for 769 at
 the flagpole of 1-1.
 The [parent directory](../README.md) explains how they are put
@@ -12,6 +12,7 @@ together. The records from 424 to 435 belong to an older series of certificates.
 
 | Frames | Split | Inputs including controls | Bytes | Claim time |
 | ---: | ---: | ---: | ---: | ---: |
+| [2,115](2115.json) | 152 + 1,963 | 100 | 4,493,500,861 | 1,859.5 s |
 | [2,051](2051.json) | 152 + 1,899 | 84 | 5,234,797,519 | 1,374.9 s |
 | [2,020](2020.json) | 152 + 1,868 | 84 | 5,128,336,379 | 1,861.2 s |
 | [1,965](1965.json) | 152 + 1,813 | 82 | 5,003,629,912 | 1,634.1 s |
@@ -32,7 +33,8 @@ together. The records from 424 to 435 belong to an older series of certificates.
 | [425](425.json) | 152 + 273 | 67 | 5,307,945,465 | 2,078.54 s |
 | [424](424.json) | 152 + 272 | 65 | 5,184,871,380 | 2,022.58 s |
 
-The certificate inputs for 2,051, 2,020 and 1,965 are in the releases
+The certificate inputs for 2,115, 2,051, 2,020 and 1,965 are in the releases
+[smb-proof-2115](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2115),
 [smb-proof-2051](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2051),
 [smb-proof-2020](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-2020) and [smb-proof-1965](https://github.com/mikolalysenko/ratnes/releases/tag/smb-proof-1965).
 The others and the original logs are archived privately. These
@@ -113,8 +115,14 @@ less than 9 GB, for 1,965 1,634.1 and 2,223.8 seconds and less than 14 GB, on a
 machine that had other work as well. For 2,020 it was 1,861.2 and 1,828.7 seconds with
 12 threads on a small server, and less than 12 GB.
 
-2,051 works the same way with a still newer checker, the one of
-[this run](https://github.com/mikolalysenko/ratnes/actions/runs/52875285657). It finds the rows it needs faster.
+2,115 works the same way with the newest checker, the one of
+[this run](https://github.com/mikolalysenko/ratnes/actions/runs/52926439037). It looks at all prices before it opens the
+books. Here **more** raises the promise of the first book as well (`more.rlg`), so it is refused within
+seconds. The claim took 1,859.5 seconds and **more** 1.6, with 6 threads on a small server and less than
+5 GB: the file in which the books meet is much smaller than before.
+
+2,051 works the same way with the checker of
+[this run](https://github.com/mikolalysenko/ratnes/actions/runs/52875285657). It finds the rows it needs faster than the ones before.
 The claim took 1,374.9 seconds and **more** 1,300.8, with 12 threads on a small server and less than 12 GB.
 
 For 2,020 the tool takes that checker as well:
@@ -171,4 +179,6 @@ command line doesn’t follow a fixed pattern. So each case lists its arguments
 in `args`. The tool doesn’t take the claim from them: it checks the starting
 point, the number of frames, the goal, the game and the other expectations
 itself, and computes the exact line that the checker has to print. The books
-are named in the order of the gates, `book-0.rltj` first.
+are named in the order of the gates, `book-0.rltj` first. If the case `more` names a second gate file, the promise of the
+first book is raised in it as well. The checker then refuses a way out of that book, and with several
+threads it may name any one for which a frame is missing.
