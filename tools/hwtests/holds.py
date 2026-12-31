@@ -1,7 +1,7 @@
 """What the CPU does while RDY is low, and with an interrupt asked for in each cycle: the chip against ratnes.
 
-    holds.py chip NETLIST [--jobs N]      asks the Visual 2A03 and writes tests/expected/cpu_holds.txt
-    holds.py second CHECKOUT [--jobs N]   asks the second 2A03 (second.py) and compares
+    holds.py chip NETLIST [WHAT] [--jobs N]   asks the Visual 2A03 and writes tests/expected/cpu_holds.txt
+    holds.py second CHECKOUT [WHAT] [--jobs N]   asks the second 2A03 (second.py) and compares
     holds.py traces NETLIST WHAT          the traces themselves, for a look at a difference
 
 `holds.h` says which runs there are, and tools/cpucheck/src/holds.rt does the same on ratnes' CPU. The file has a checksum for the traces
@@ -81,7 +81,8 @@ def main():
         elif args.who == "traces":
             sys.stdout.writelines(traces(build(folder, "chip.c"), args.source, args.what, args.jobs))
         else:
-            found = sums(traces(build(folder, "chip.c"), args.source, KINDS, args.jobs))
+            found = {} if args.what == KINDS else {name: entry for name, entry in read().items() if name[0] not in args.what}
+            found.update(sums(traces(build(folder, "chip.c"), args.source, args.what, args.jobs)))
             with open(RESULT, "w") as f:
                 f.write("# The bus of the simulated 2A03 with RDY, /IRQ and /NMI moved in each cycle (tools/hwtests/holds.py).\n")
                 f.write("# kind, opcode or hundred of random programs, number of traces, sum of their CRC-32\n")

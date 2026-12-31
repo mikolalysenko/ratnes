@@ -11,6 +11,7 @@
  *   t  the same with the two lines changed over
  *   r  random programs in random memory with all three lines changing at random. /NMI keeps each level for 13 cycles or
  *      more: a shorter pulse can be lost during an interrupt's own cycles, and no console makes one there.
+ *      LAE ($BB) isn't in them, since two values meet on a bus in it and the second 2A03 gives another result.
  * A run ends before the first access to the chip's own registers. tools/cpucheck/src/holds.rt does the same
  * on ratnes' CPU alone.
  */
@@ -147,7 +148,7 @@ static unsigned any(void) {
 static void random_run(int n) {
     int code[] = {0xA2, 0, 0x9A, 0xA2, 0, 0xA0, 0, 0xA9, 0, 0x48, 0xA9, 0, 0x28, 0x4C, 0, 0}, holes[] = {1, 4, 6, 8, 11};
     seed = 0x9E3779B9u * (n + 1);
-    for (int i = 0; i < 65536; i++) do mem[i] = any() >> 3; while (!allowed(mem[i]));
+    for (int i = 0; i < 65536; i++) do mem[i] = any() >> 3; while (!allowed(mem[i]) || mem[i] == 0xBB);
     for (int i = 0; i < 5; i++) code[holes[i]] = any() >> 3 & 255;
     int at = 0x0600 + (any() >> 3) % 0x3000, held = 0, i_low = 0, n_low = 0, since = 0;
     code[14] = at & 255;

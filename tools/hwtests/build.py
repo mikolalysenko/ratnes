@@ -24,12 +24,13 @@ import asm
 import font
 import cases_apu
 import cases_cpu
+import cases_held
 import cases_random
 import cases_twice
 from case import Case
 
 EXPECTED = os.path.join(HERE, "expected.txt")
-MODULES = (cases_cpu, cases_apu, cases_twice, cases_random)
+MODULES = (cases_cpu, cases_apu, cases_twice, cases_held, cases_random)
 BANK, TESTS = 0x4000, 0x8000
 RECORD = 12
 # Cycles from the fetch at `launch` to the moment when $4015 first shows the frame counter's flag, less what

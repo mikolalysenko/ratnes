@@ -489,6 +489,30 @@ and [`specs/Ops.antt`](../crates/cpu/specs/Ops.antt) (keeping `decode_unofficial
     `int_live_post_hijack`, `nmi_live_ok`, `irq_live_ok`, `reset_live_ok`, `brk_live_ok`.
   - IRQ-masked corollary: `live_run_irq_irrel`.
 
+## What a held read does
+
+A DMA pulls RDY low, and the CPU then repeats its read until RDY is high again (https://www.nesdev.org/wiki/DMA). It
+isn't quite true that nothing else happens meanwhile. The rules below come from the simulated 2A03, with each opcode held in
+each of its cycles, and `crates/cpu/src/hold.rt` follows them:
+
+1. **The address in a repeat.** `abs,X`, `abs,Y` and `(zp),Y` make a dummy read before the page of their address is
+   corrected. If that read is held, its first cycle has the old page, and each repeat has the corrected one. The same holds for
+   a taken branch to the next page. A branch to the page before keeps the old address. For SHA, SHX, SHY and SHS the
+   corrected page is the masked one. So a DMA in the dummy read of `LDA $3FF5,X` with X = $20 can read `$4015` twice.
+2. **Interrupts in a cycle that polls.** The chip polls in each repeat, and keeps a request that it saw once, even if
+   it is gone by the last repeat. SEI and CLI change the mask after the first of these polls.
+3. **The last cycle of an interrupt sequence.** It doesn't poll, so the handler's first instruction always runs. But if that
+   cycle is held, it does, and an NMI that came by the last held cycle is taken first.
+
+`tests/test_cpu_holds.py` compares ratnes with the chip in 298,112 traces: each opcode held for one to three cycles in each of
+its cycles, with an IRQ or an NMI coming in each cycle as well, an NMI in each cycle of an IRQ's sequence and the reverse,
+and 20,000 random programs with all three lines moving. `tools/hwtests/holds.py` makes the expected values. ANE and LXA are left
+out, because their results differ from chip to chip.
+
+**One known difference.** While an interrupt sequence pushes P and reads the low byte of the vector, the chip's edge detector
+for /NMI stands still. A pulse that begins and ends in these two cycles is lost, and ratnes takes it. No console can make such a
+pulse: the PPU keeps /NMI low until the CPU reads `$2002` or writes `$2000`, and in these cycles it does neither.
+
 ## Clock agreement and instruction boundaries
 
 The CPU exports the proofs used by other crates through [`specs/Lib.antt`](../crates/cpu/specs/Lib.antt).
