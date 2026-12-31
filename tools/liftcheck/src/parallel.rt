@@ -8,14 +8,17 @@ use lift::cert_v3::Location;
 use lift::parts::{self, Aid, Part};
 use lift::ring::Open;
 use lift::ring_gate::{self, Gates};
+use lift::typed_gate::{Miss, Part as Place};
+use lift::typed_serve::Spot;
 use lift::{CertError, GoalRec, VerifiedClaim};
 ghost { from Rattle.lift.specs.Batch use Valid, Lane, Both, Marked, Sound, Uniform, Survey };
 ghost { from Rattle.lift.specs.Parts use Fit, Shown };
-ghost { from Rattle.lift.specs.RingGate use Able, Held };
+ghost { from Rattle.lift.specs.Ring use Decoded };
+ghost { from Rattle.lift.specs.RingGate use Able, Held, Marked as Served };
 ghost { from Rattle.lift.specs.TypedBond use Sound as BooksSound };
 ghost { from native.List use get_elem? };
 ghost { from std.Option use some };
-ghost { from Rattle.lift.types use cert-VerifiedClaim as Claim, typed_joint-Aid as Aid };
+ghost { from Rattle.lift.types use cert-VerifiedClaim as Claim, typed_joint-Aid as Aid, typed_serve-Spot as Spot };
 
 fn both(prg: &[u8], data: &[u8], p: &Plan, hints: &[u8]) -> Result<(), CertError>
     requires inputs { Valid prg.now data.now p.now }
@@ -234,6 +237,91 @@ fn share(
         { share(prg, d, o, contracts, gs, aid, hints, board, workers - half) },
     );
     either(&results.0, &results.1)
+}
+
+// So many contracts of a file between gates are one turn.
+const LOT: usize = 2;
+
+// One worker for the contracts of a file that start at rows of gates. It says
+// which rows it found served. After the first fault nobody has to go on, since
+// serve then looks at all of them again.
+fn carrier(prg: &[u8], d: &[u8], o: &Open, gs: &Gates, aid: &Aid, board: &Board) -> Option<Vec<Spot>>
+    requires decoded { Decoded d.now o.now }
+    ensures after {
+        (v : List Spot) → result ≡ some v → BooksSound prg.now o.now.table.cert.goals aid.now →
+        Served prg.now d.now o.now gs.now.gates v
+    }
+{
+    let n = ring_gate::contracts(aid);
+    let mut miss = Miss::empty();
+    let mut done: Vec<Spot> = Vec::new();
+    let mut from = board.turns.fetch_add(LOT, Ordering::Relaxed);
+    while from < n {
+        if board.wrong.load(Ordering::Relaxed) < n { return None; }
+        let Some(v) = ring_gate::serve_some(prg, d, o, gs, aid, from, from.saturating_add(LOT), done, &mut miss) else {
+            board.wrong.fetch_min(from, Ordering::Relaxed);
+            return None;
+        };
+        done = v;
+        from = board.turns.fetch_add(LOT, Ordering::Relaxed);
+    }
+    Some(done)
+}
+
+// So many workers for the contracts, one of them on this thread.
+fn carriers(
+    prg: &[u8], d: &[u8], o: &Open, gs: &Gates, aid: &Aid, board: &Board, workers: usize,
+) -> Option<Vec<Spot>>
+    requires decoded { Decoded d.now o.now }
+    ensures after {
+        (v : List Spot) → result ≡ some v → BooksSound prg.now o.now.table.cert.goals aid.now →
+        Served prg.now d.now o.now gs.now.gates v
+    }
+{
+    if workers < 2 { return carrier(prg, d, o, gs, aid, board); }
+    let half = workers / 2;
+    let results = std::thread::join(
+        move ||
+            requires { Decoded d.now o.now }
+            ensures {
+                (v : List Spot) → result ≡ some v → BooksSound prg.now o.now.table.cert.goals aid.now →
+                Served prg.now d.now o.now gs.now.gates v
+            }
+        { carriers(prg, d, o, gs, aid, board, half) },
+        move ||
+            requires { Decoded d.now o.now }
+            ensures {
+                (v : List Spot) → result ≡ some v → BooksSound prg.now o.now.table.cert.goals aid.now →
+                Served prg.now d.now o.now gs.now.gates v
+            }
+        { carriers(prg, d, o, gs, aid, board, workers - half) },
+    );
+    match results {
+        (Some(a), Some(b)) => Some(ring_gate::gather(a, &b)),
+        _ => None,
+    }
+}
+
+/// lift::ring_gate::serve with so many workers. If one of them finds a fault,
+/// serve looks again, so that the same place is named as without them.
+pub fn serve(
+    prg: &[u8], d: &[u8], o: &Open, gs: &Gates, aid: &Aid, done: Vec<Spot>, workers: usize, miss: &mut Miss,
+) -> Result<Vec<Spot>, CertError>
+    requires decoded { Decoded d.now o.now }
+    ensures after {
+        (v : List Spot) → result ≡ Ok v → BooksSound prg.now o.now.table.cert.goals aid.now →
+        Served prg.now d.now o.now gs.now.gates done → Served prg.now d.now o.now gs.now.gates v
+    }
+{
+    if workers < 2 { return ring_gate::serve(prg, d, o, gs, aid, done, miss); }
+    let board = Board { turns: AtomicUsize::new(0), wrong: AtomicUsize::new(usize::MAX) };
+    match carriers(prg, d, o, gs, aid, &board, workers) {
+        Some(v) => {
+            miss.part = Place::None;
+            Ok(ring_gate::gather(done, &v))
+        }
+        None => ring_gate::serve(prg, d, o, gs, aid, done, miss),
+    }
 }
 
 // One worker. It takes turns until there are none, and leaves out what comes
