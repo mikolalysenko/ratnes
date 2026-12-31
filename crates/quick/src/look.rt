@@ -15,7 +15,8 @@ use cart::{Board, Cart, Mirroring};
 pub struct Look {
     /// Where the eight of the pattern tables begin in each slot's pattern memory.
     chr: [u32; 8],
-    /// Where the eight 1 KiB pages of $2000-$3FFF begin: in the console's 2 KiB, or in pattern memory.
+    /// Where the eight 1 KiB pages of $2000-$3FFF begin: in the console's 2 KiB, in the
+    /// cartridge's 4 KiB (`vram`), or in pattern memory (`outside`).
     names: [u32; 8],
     /// Whether they are in pattern memory.
     outside: [bool; 4],
@@ -25,6 +26,8 @@ pub struct Look {
     ram: bool,
     /// Whether any pattern slot reads CHR RAM while CHR ROM is present.
     mixed: bool,
+    /// Whether the nametables are in the cartridge's own 4 KiB of nametable RAM.
+    vram: bool,
 }
 
 /// Whether `find` knows the board, and its pattern memory is whole pages.
@@ -32,8 +35,7 @@ pub fn covers(cart: &Cart) -> bool
     ensures sem { result ≡ true → specs.Paged cart.now }
 {
     let len = pattern_length(cart);
-    tabled(&cart.board) && !four_screens(cart) && len != 0 && len % 1024 == 0 && len <= 0xFFFF_FFFF
-        && ram_ok(cart)
+    tabled(&cart.board) && len != 0 && len % 1024 == 0 && len <= 0xFFFF_FFFF && ram_ok(cart)
 }
 
 /// Whether CHR RAM is whole 1 KiB pages on boards that can map pattern slots into it alongside CHR ROM.
@@ -159,6 +161,17 @@ pub fn four_screens(cart: &Cart) -> bool
     }
 }
 
+/// Whether the board keeps the four nametables in the cartridge's own 4 KiB of nametable RAM.
+/// https://www.nesdev.org/wiki/Mirroring#4-Screen
+fn names_in_vram(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.names_in_vram cart.now }
+{
+    match &cart.board {
+        Board::Ntbank(_) => false,
+        _ => four_screens(cart) && cart.vram.len() >= 4096,
+    }
+}
+
 /// Pattern memory is RAM on a board without pattern ROM.
 fn pattern_length(cart: &Cart) -> usize
     ensures sem { result ≡ length (specs.pattern_memory cart.now) }
@@ -173,16 +186,17 @@ pub fn find(cart: &Cart) -> Look
     ensures sees { specs.Sees result cart.now }
 {
     let way = cart.arrangement();
+    let vram = names_in_vram(cart);
     Look {
         chr: [
             chr_page(cart, 0x0000), chr_page(cart, 0x0400), chr_page(cart, 0x0800), chr_page(cart, 0x0C00),
             chr_page(cart, 0x1000), chr_page(cart, 0x1400), chr_page(cart, 0x1800), chr_page(cart, 0x1C00),
         ],
         names: [
-            name_page(cart, way, 0x2000), name_page(cart, way, 0x2400),
-            name_page(cart, way, 0x2800), name_page(cart, way, 0x2C00),
-            name_page(cart, way, 0x3000), name_page(cart, way, 0x3400),
-            name_page(cart, way, 0x3800), name_page(cart, way, 0x3C00),
+            name_page(cart, way, vram, 0x2000), name_page(cart, way, vram, 0x2400),
+            name_page(cart, way, vram, 0x2800), name_page(cart, way, vram, 0x2C00),
+            name_page(cart, way, vram, 0x3000), name_page(cart, way, vram, 0x3400),
+            name_page(cart, way, vram, 0x3800), name_page(cart, way, vram, 0x3C00),
         ],
         outside: [
             outside(&cart.board, 0x2000), outside(&cart.board, 0x2400),
@@ -196,6 +210,7 @@ pub fn find(cart: &Cart) -> Look
         ],
         ram: cart.rom.chr.is_empty(),
         mixed: chr_mixed(cart),
+        vram,
     }
 }
 
@@ -231,19 +246,24 @@ fn chr_mixed(cart: &Cart) -> bool
             || chr_in_ram(&cart.board, 0x1800) || chr_in_ram(&cart.board, 0x1C00))
 }
 
-/// Where the console's 2 KiB have the page of the nametables at `addr`, or pattern memory (`outside`). Some
-/// boards with a register file wire it in a way that has no name.
+/// Where the console's 2 KiB have the page of the nametables at `addr`, or the cartridge's 4 KiB (`vram`),
+/// or pattern memory (`outside`). Some boards with a register file wire it in a way that has no name.
 /// https://www.nesdev.org/wiki/Mirroring
 /// https://www.nesdev.org/wiki/INES_Mapper_095
 /// https://www.nesdev.org/wiki/INES_Mapper_118
 /// https://www.nesdev.org/wiki/INES_Mapper_150
-fn name_page(cart: &Cart, way: Arrangement, addr: u16) -> u32
+fn name_page(cart: &Cart, way: Arrangement, vram: bool, addr: u16) -> u32
     requires paged { specs.Paged cart.now }
     ensures sem {
-        result ≡ specs.board_name_place
-            cart.now.board (length (specs.pattern_memory cart.now)) cart.now.rom.header.mirroring way addr
+        result ≡ cond vram
+            (bit_and addr 4095)
+            (specs.board_name_place
+                cart.now.board (length (specs.pattern_memory cart.now)) cart.now.rom.header.mirroring way addr)
     }
 {
+    if vram {
+        return (addr & 0x0FFF) as u32;
+    }
     let at = match &cart.board {
         Board::Ntbank(b) => chosen_page(b, pattern_length(cart), addr),
         Board::Paged(b) => b.ciram_index(cart.rom.header.mirroring, addr),
@@ -432,7 +452,13 @@ impl Look {
         requires sees { specs.Sees self.now cart.now }
         ensures sem { result.now ≡ specs.tables_in self.now cart.now ciram.now addr }
     {
-        if self.away(addr) { self.memory(cart) } else { ciram }
+        if self.vram {
+            &cart.vram
+        } else if self.away(addr) {
+            self.memory(cart)
+        } else {
+            ciram
+        }
     }
 
     /// Whether any pattern slot reads CHR RAM while CHR ROM is present.

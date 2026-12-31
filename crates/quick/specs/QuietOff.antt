@@ -1,0 +1,328 @@
+-- When rendering is off for good and nothing is on its way to the PPU's bus (`src/rises.rt`).
+--
+-- No dot reaches the cartridge then, on any line (visible, vertical blank or pre-render), so any board
+-- invariant that survives CPU cycles alone holds across `woven_tick` (`off_woven`). That covers MMC3
+-- (including MC-ACC), TC0690, and MMC5 (both with no interrupt waiting and with one waiting while
+-- `nt_match_count < 3`, where CPU cycles never clear the pending flag).
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+-- - https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+-- - https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_flag
+from Rattle.cart.specs.Cart use cart_irq, cart_ppu_addr
+from Rattle.cart.specs.Iterate use iterate_keeps
+from Rattle.cart.specs.LineMmc5 use Unasked, unasked_beside, unasked_irq, unasked_own
+from Rattle.cart.specs.ManyAccess use byte_mmc5
+from Rattle.cart.specs.ManyMmc5 use
+    clocked, flagged, left_by, mmc5_clocks, mmc5_clocks_is, mmc5_own_clock, own_is
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.specs.ManySound use put_is_set
+from Rattle.cart.specs.Mmc5 use mmc5_idle, mmc5_starting
+from Rattle.cart.specs.Sides use own_clock, two_sided
+from Rattle.cart.specs.Sound use mmc5_sound_irq
+from Rattle.cart.types use Board, Cart, board-mmc5-Mmc5 as Mmc5
+from Rattle.nes.specs.Along use holds_through, hushed_along
+from Rattle.nes.specs.Hushed use Hushed
+from Rattle.nes.specs.Woven use between, due, given, woven_tick_more
+from Rattle.nes.types use Nes
+from Rattle.ppu.specs.Background use access_lands, bg_idle_ale, bg_open_bus, bg_starts_early
+from Rattle.ppu.specs.Choice use and_false, cond_holds, cond_off, eqb_no
+from Rattle.ppu.specs.Many use
+    decay_is_fade, fade, latch_of, owned, ppu_dot, settled, tick_is_dot, with_latch
+from Rattle.ppu.specs.Pixel use pixel_own_address, pixel_step
+from Rattle.ppu.specs.Ppu use
+    ppu_copy_waits, ppu_count_waits, ppu_end_dot, ppu_line_body, ppu_open_bus, ppu_picture_body,
+    ppu_pre_render_body, ppu_prefetch_body, ppu_reload_v, ppu_sprite_fetch_body, ppu_tick,
+    ppu_tick_line, ppu_tick_mask, ppu_tick_pre_render, ppu_tick_sprite_fetch, ppu_tick_sprite_latch,
+    ppu_tick_visible, ppu_visible_body, ppu_visible_d0_body
+from Rattle.ppu.specs.Sprites use spr_apply_counting_reset, spr_turn_rows
+from Rattle.ppu.specs.Stretches use blank_count
+from Rattle.ppu.specs.Timing use
+    advance_dot_ppu, finish_frame_ppu, ppu_is_rendering, region_timing, skip_last_dot
+from Rattle.ppu.specs.Woven use woven_tick
+from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
+from Rattle.quick.specs.QuietMmc5 use Runs5, blank-quiet
+from Rattle.quick.specs.Waiting use blank_alone
+from RattleGenerated.Prelude use Bool, List, bit_and, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌||◌, ◌≡◌, ◌≢◌
+from native.List use get_or-set-ne
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Rendering off ----
+
+abbrev off : Ppu → Ppu
+off p = record p { rendering_active = false; mask_delay = 0; v_copy_delay = 0; ppudata_read_pending = 0 }
+
+abbrev Left : Ppu → Cart → (Ppu × Cart × Video) → Type 0
+Left p c r =
+  (r.0.ppudata_read_pending ≡ 0) × (r.0.v_copy_delay ≡ 0) × (r.0.bg.next_access ≡ p.bg.next_access) × (r.1 ≡ c)
+
+visible-left :
+  (p : Ppu) (dot : ℕ) (c : Cart) (vid : Video) → Left p c (ppu_tick_visible (off p) dot c vid)
+unfolding ppu_visible_body ppu_visible_d0_body ppu_picture_body ppu_sprite_fetch_body ppu_prefetch_body
+visible-left p dot c vid =
+  let q = off p in
+  let Here : (Ppu × Cart × Video) → Type 0 = Left p c in
+  let em = pixel_step q q.scanline dot vid in
+  let starts = eqb dot 1 && em.0.spr.counting_reset_pending in
+  let drawn : Here (cond starts (spr_apply_counting_reset em.0) em.0, c, em.1) =
+    cond_holds (λ (z : Ppu). Here (z, c, em.1)) starts _ _ (refl, refl, refl, refl) (refl, refl, refl, refl) in
+  let fetch : (Ppu × Video) → (Ppu × Cart × Video) = λ f.
+    (let r = ppu_tick_sprite_fetch f.0 dot c in (r.0, r.1, f.1)) in
+  let fetched : Here (fetch (cond (leb dot 260) em (q, vid))) =
+    cond_holds (λ (f : Ppu × Video). Here (fetch f)) (leb dot 260) _ _
+      (refl, refl, refl, refl) (refl, refl, refl, refl) in
+  let body : Here (ppu_visible_body q dot c vid) =
+    cond_holds Here (eqb dot 0) _ _ (refl, refl, refl, refl)
+      (cond_holds Here (leb dot 256) _ _ (drawn.0, drawn.1, drawn.2, refl)
+        (cond_holds Here (leb dot 320) _ _ fetched (refl, refl, refl, refl))) in
+  (body.0, body.1, body.2, body.3)
+
+after-left :
+  (p z : Ppu) (dot : ℕ) (before access copying : Bool) (shown addr ptr : ℕ) (c c1 : Cart) (vid : Video) →
+  z.mask_delay ≡ 0 → Left p c (z, c1, vid) →
+  let f = ppu_tick_sprite_latch (ppu_reload_v z dot before access) dot shown copying addr ptr in
+  let o = ppu_open_bus f dot c1 in
+  Left p c (o.0, o.1, vid)
+after-left p z dot before access copying shown addr ptr c c1 vid hm h =
+  let f = ppu_tick_sprite_latch (ppu_reload_v z dot before access) dot shown copying addr ptr in
+  let shut : bg_starts_early f ≡ false =
+    (λ i. z.bg.early && eqb (hm i) 1 && z.mask_next_active && not z.rendering_active)
+    ∙ (λ i. and_false z.bg.early i && z.mask_next_active && not z.rendering_active) in
+  let bus : cond (bg_starts_early f) (bg_open_bus f dot c1) (f, c1) ≡ (f, c1) =
+    cond_off (bg_starts_early f) _ _ shut in
+  (ap (λ (r : Ppu × Cart). r.0.ppudata_read_pending) bus ∙ h.0,
+   ap (λ (r : Ppu × Cart). r.0.v_copy_delay) bus ∙ h.1,
+   ap (λ (r : Ppu × Cart). r.0.bg.next_access) bus ∙ h.2,
+   ap (λ (r : Ppu × Cart). r.1) bus ∙ h.3)
+
+line-left :
+  (p : Ppu) (line dot : ℕ) (t : RegionTiming) (c : Cart) (vid : Video) →
+  Left p c (ppu_tick_line (off p) line dot t c vid)
+unfolding ppu_line_body ppu_pre_render_body
+line-left p line dot t c vid =
+  let q = off p in
+  let Here : (Ppu × Cart × Video) → Type 0 = Left p c in
+  let access = access_lands q in
+  let copying = not (eqb q.spr.eval_copy_step 0) in
+  let vis = ppu_tick_visible q dot c vid in
+  let pre = ppu_tick_pre_render q dot c in
+  let idle = bg_idle_ale q c in
+  let stays : (eqb line t.post_render_line && ltb dot 2 && false) ≡ false =
+    and_false (eqb line t.post_render_line && ltb dot 2) in
+  let blank : Bool → (Ppu × Cart) = λ ends.
+    (cond (ends && eqb dot 0) (spr_turn_rows idle.0 idle.0.oam_addr true) q,
+     cond ends (cond (eqb dot 0) idle.1 (cart_ppu_addr c (bit_and q.v 16383))) c) in
+  let body : Here (ppu_line_body q line dot t c vid) =
+    cond_holds Here (ltb line t.visible_lines) _ _
+      (after-left p vis.0 dot false access copying q.spr.oam_read_latch q.oam_addr q.spr.oam2_addr
+        c vis.1 vis.2 refl (visible-left p dot c vid))
+      (cond_holds Here (eqb line t.pre_render_line) _ _
+        (after-left p pre.0 dot true access copying q.spr.oam_read_latch q.oam_addr q.spr.oam2_addr
+          c pre.1 vid refl (refl, refl, refl, refl))
+        ((λ i. (blank (stays i)).0.ppudata_read_pending),
+         (λ i. (blank (stays i)).0.v_copy_delay),
+         (λ i. (blank (stays i)).0.bg.next_access),
+         (λ i. (blank (stays i)).1))) in
+  (body.0, body.1, body.2, body.3)
+
+advance-holds :
+  (P : Ppu → Type 0) (q : Ppu) (t : RegionTiming) →
+  P (finish_frame_ppu q) → ((line dot : ℕ) → P (record q { scanline = line; dot = dot })) →
+  P (advance_dot_ppu q t)
+advance-holds P q t top there =
+  let nd = (q.dot + 1) % 65536 in
+  let nl = (q.scanline + 1) % 65536 in
+  cond_holds P (skip_last_dot t q) _ _ top
+    (cond_holds P (leb t.dots_per_line nd) _ _
+      (cond_holds P (leb t.lines_per_frame nl) _ _ top (there nl 0))
+      (there q.scanline nd))
+
+-- Rendering is off for good and nothing is on its way to the PPU's bus.
+abbrev pub Off : Ppu → Type 0
+Off p =
+  (p.rendering_active ≡ false) × (p.mask_delay ≡ 0) × (p.v_copy_delay ≡ 0)
+    × (p.ppudata_read_pending ≡ 0) × (p.bg.next_access ≡ 0)
+
+abbrev Keeping : (Ppu → Type 0) → Cart → (Ppu × Cart × Video) → Type 0
+Keeping Keeps c r = Keeps r.0 × (r.1 ≡ c)
+
+off-dot : (p : Ppu) (c : Cart) (vid : Video) → p.bg.next_access ≡ 0 → Keeping Off c (ppu_dot (off p) c vid)
+unfolding ppu_dot
+off-dot p c vid h =
+  let q = off p in
+  let t = region_timing p.region in
+  let r = ppu_tick_line (ppu_count_waits q) p.scanline p.dot t c vid in
+  let quiet : Left p c r = line-left (ppu_count_waits q) p.scanline p.dot t c vid in
+  let e = ppu_end_dot r.0 p.oam_addr r.1 in
+  let m = ppu_tick_mask (owned (pixel_own_address q) e.0) e.1 in
+  let wait : ppu_copy_waits r.0.v_copy_delay ≡ 0 = λ i. ppu_copy_waits (quiet.1 i) in
+  let second : r.0.bg.next_access ≡ 0 = quiet.2 ∙ h in
+  let kept : Off (advance_dot_ppu m.0 t) =
+    advance-holds Off m.0 t (refl, refl, wait, quiet.0, second) (λ _ _. (refl, refl, wait, quiet.0, second)) in
+  let alone : m.1 ≡ c =
+    (λ i. cond (eqb (quiet.1 i) 1 && not (ppu_is_rendering r.0)) (cart_ppu_addr r.1 (bit_and r.0.t 16383)) r.1)
+    ∙ quiet.3 in
+  (kept, alone)
+
+off-tick : (p : Ppu) (c : Cart) (vid : Video) → Off p → Keeping Off c (ppu_tick p c vid)
+off-tick p c vid h =
+  let q = with_latch p (fade p.latch_decay_dots (latch_of p)) in
+  let same : ppu_tick p c vid ≡ ppu_dot (off q) c vid =
+    tick_is_dot p c vid
+    ∙ ap (λ x. ppu_dot x c vid) (decay_is_fade p)
+    ∙ (λ i. ppu_dot (record q {
+        rendering_active = h.0 i;
+        mask_delay = h.1 i;
+        v_copy_delay = h.2 i;
+        ppudata_read_pending = h.3 i;
+      }) c vid) in
+  subst (Keeping Off c) (sym same) (off-dot q c vid h.4)
+
+-- Any cartridge invariant preserved by `own` holds across any number of woven dots while rendering is off.
+pub off_woven :
+  (P : Cart → Type 0) (own : ℕ → Cart → Cart) → ((j : ℕ) (c : Cart) → P c → P (own j c)) →
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Off p → P c →
+  let r = woven_tick own n p c vid in Off r.0 × P r.1
+unfolding woven_tick
+off_woven P own steps zero p c vid h pc = (h, pc)
+off_woven P own steps (suc n) p c vid h pc =
+  let prev = off_woven P own steps n p c vid h pc in
+  let r = woven_tick own n p c vid in
+  let e = own n r.1 in
+  let stepped = off-tick r.0 e r.2 prev.0 in
+  let more = woven_tick_more own n p c vid in
+  ( subst Off (λ i. (sym more i).0) stepped.0
+  , subst P (λ i. (sym more i).1) (subst P (sym stepped.1) (steps n r.1 prev.1))
+  )
+
+-- ---- MMC5 while rendering is off, or with an interrupt already pending ----
+
+pub mmc5_off_hushed :
+  (dots cycles : ℕ) (b : Mmc5) (nes : Nes) →
+  two_sided nes.cart.board ≡ true → nes.cart.board ≡ Board.Mmc5 b →
+  mmc5_vram_flag nes.cart.vram 1024 ≡ false → Off nes.ppu → Runs5 nes →
+  cycles ≤ due nes.region nes.clock.ppu_wait dots →
+  Hushed cycles cycles (cart_irq nes.cart) nes
+mmc5_off_hushed dots cycles b nes sides board none offp runs few =
+  let c : Cart = nes.cart in
+  let p : Ppu = nes.ppu in
+  let line = cart_irq c in
+  let own : ℕ → Cart → Cart = between nes.region nes.clock.ppu_wait in
+  let says : mmc5_sound_irq c.vram ≡ line =
+    sym (unasked_irq (mmc5_sound_irq c.vram) c (b, board, none, refl)) in
+  let now : Unasked line c = (b, board, none, says) in
+  let steps : (j : ℕ) (k : Cart) → Unasked line k → Unasked line (own j k) = λ j.
+    unasked_beside (due nes.region nes.clock.ppu_wait j - given nes.region nes.clock.ppu_wait j) line in
+  let ticks : (vid : Video) (m : ℕ) → m ≤ dots → Unasked line (woven_tick own m p c vid).1 = λ vid m _.
+    (off_woven (Unasked line) own steps m p c vid offp now).1 in
+  hushed_along (Unasked line) cycles cycles line nes sides (unasked_irq line) (unasked_own line) now
+    (holds_through (Unasked line) dots cycles nes (λ j. unasked_beside j line) runs.0 runs.1 runs.2 runs.3 few ticks)
+
+-- An MMC5 whose scanline interrupt is enabled and pending, and whose match count is below 3 so that CPU
+-- cycles without PPU reads cannot clear the pending flag.
+-- https://www.nesdev.org/wiki/MMC5#Scanline_IRQ_Status_.28.245204.2C_read.2Fwrite.29
+abbrev pub Asked5 : Cart → Type 0
+Asked5 c =
+  (b : Mmc5) × (c.board ≡ Board.Mmc5 b) × (b.irq_enabled ≡ true)
+  × (mmc5_vram_flag c.vram 1024 ≡ true) × (b.nt_match_count < 3)
+
+flag-put : (v : List ℕ) (i j x : ℕ) → i ≢ j → mmc5_vram_flag (mmc5_set_vram_flag v i x) j ≡ mmc5_vram_flag v j
+flag-put v i j x other =
+  ap (λ (u : List ℕ). mmc5_vram_flag u j) (put_is_set v i x)
+  ∙ ap (λ (y : ℕ). not (eqb y 0)) (get_or-set-ne v i j x 0 other)
+
+pub asked_irq : (c : Cart) → Asked5 c → cart_irq c ≡ true
+asked_irq c h =
+  let b : Mmc5 = h.0 in
+  ap (λ (k : Board). cart_irq (record c { board = k })) h.1
+  ∙ (λ i. (h.2 i && h.3 i) || mmc5_sound_irq c.vram)
+
+pub asked_own : (c : Cart) → Asked5 c → Asked5 (own_clock c)
+asked_own c h =
+  let b : Mmc5 = h.0 in
+  let v : List ℕ = c.vram in
+  let after : Asked5 (own_clock (record c { board = Board.Mmc5 b })) =
+    (b, refl, h.2, ap (λ (x : ℕ). not (eqb x 0)) (byte_mmc5 1 v 1024 refl) ∙ h.3, h.4) in
+  subst (λ (x : Board). Asked5 (own_clock (record c { board = x }))) (sym h.1) after
+
+abbrev AskedPair : Mmc5 × List ℕ → Type 0
+AskedPair s = (s.0.irq_enabled ≡ true) × (mmc5_vram_flag s.1 1024 ≡ true) × (s.0.nt_match_count < 3)
+
+one-asked : (s : Mmc5 × List ℕ) → AskedPair s → AskedPair (mmc5_own_clock s)
+one-asked s h =
+  let b : Mmc5 = s.0 in
+  let u : List ℕ = s.1 in
+  let over : Bool = leb 3 (mmc5_idle b) in
+  let frame : Bool = mmc5_vram_flag u 1027 in
+  let on : Bool = mmc5_vram_flag u 1026 in
+  let still : mmc5_starting b ≡ false = eqb_no b.nt_match_count 3 (λ e. omega (e, h.2)) in
+  let b1 : Mmc5 = clocked b (mmc5_idle b) over (cond over false frame) on in
+  let kept : (b1.irq_enabled ≡ true) × (b1.nt_match_count < 3) =
+    cond_holds (λ (x : Mmc5). (x.irq_enabled ≡ true) × (x.nt_match_count < 3))
+      (cond over false frame && on) _ _ (h.0, h.2) (h.0, h.2) in
+  let same-vram : flagged u over frame (mmc5_starting b) ≡ left_by u over =
+    ap (flagged u over frame) still
+    ∙ (λ i. cond (and_false (not (cond over false frame)) i) (mmc5_set_vram_flag (left_by u over) 1024 0) (left_by u over)) in
+  let flag-kept : mmc5_vram_flag (left_by u over) 1024 ≡ true =
+    cond_holds (λ (v : List ℕ). mmc5_vram_flag v 1024 ≡ true) over
+      (mmc5_set_vram_flag u 1027 0) u (flag-put u 1027 1024 0 (λ e. omega (e)) ∙ h.1) h.1 in
+  let step : AskedPair (b1, flagged u over frame (mmc5_starting b)) =
+    (kept.0, ap (λ (v : List ℕ). mmc5_vram_flag v 1024) same-vram ∙ flag-kept, kept.1) in
+  subst AskedPair (sym (own_is b u)) step
+
+pub asked_beside : (n : ℕ) (c : Cart) → Asked5 c → Asked5 (cart_beside n c)
+asked_beside n c h =
+  let b : Mmc5 = h.0 in
+  let s : Mmc5 × List ℕ = mmc5_clocks n (b, c.vram) in
+  let k : AskedPair s =
+    subst AskedPair (sym (mmc5_clocks_is n (b, c.vram)))
+      (iterate_keeps mmc5_own_clock AskedPair one-asked n (b, c.vram) (h.2, h.3, h.4)) in
+  let after : Asked5 (cart_beside n (record c { board = Board.Mmc5 b })) = (s.0, refl, k.0, k.1, k.2) in
+  subst (λ (x : Board). Asked5 (cart_beside n (record c { board = x }))) (sym h.1) after
+
+pub mmc5_asked_off_hushed :
+  (dots cycles : ℕ) (b : Mmc5) (nes : Nes) →
+  two_sided nes.cart.board ≡ true → nes.cart.board ≡ Board.Mmc5 b →
+  b.irq_enabled ≡ true → mmc5_vram_flag nes.cart.vram 1024 ≡ true → b.nt_match_count < 3 →
+  Off nes.ppu → Runs5 nes → cycles ≤ due nes.region nes.clock.ppu_wait dots →
+  Hushed cycles cycles (cart_irq nes.cart) nes
+mmc5_asked_off_hushed dots cycles b nes sides board en pend low offp runs few =
+  let c : Cart = nes.cart in
+  let p : Ppu = nes.ppu in
+  let own : ℕ → Cart → Cart = between nes.region nes.clock.ppu_wait in
+  let now : Asked5 c = (b, board, en, pend, low) in
+  let steps : (j : ℕ) (k : Cart) → Asked5 k → Asked5 (own j k) = λ j.
+    asked_beside (due nes.region nes.clock.ppu_wait j - given nes.region nes.clock.ppu_wait j) in
+  let ticks : (vid : Video) (m : ℕ) → m ≤ dots → Asked5 (woven_tick own m p c vid).1 = λ vid m _.
+    (off_woven Asked5 own steps m p c vid offp now).1 in
+  subst (λ (line : Bool). Hushed cycles cycles line nes) (sym (asked_irq c now))
+    (hushed_along Asked5 cycles cycles true nes sides asked_irq asked_own now
+      (holds_through Asked5 dots cycles nes asked_beside runs.0 runs.1 runs.2 runs.3 few ticks))
+
+pub mmc5_asked_blank_hushed :
+  (left cycles : ℕ) (b : Mmc5) (nes : Nes) →
+  two_sided nes.cart.board ≡ true → nes.cart.board ≡ Board.Mmc5 b →
+  b.irq_enabled ≡ true → mmc5_vram_flag nes.cart.vram 1024 ≡ true → b.nt_match_count < 3 →
+  settled nes.ppu ≡ true → nes.ppu.sprite_overflow_pending ≡ false → 240 ≤ nes.ppu.scanline →
+  nes.ppu.scanline < (region_timing nes.ppu.region).pre_render_line → nes.ppu.dot < 341 → Runs5 nes →
+  (let p = nes.ppu in
+   let n = blank_count (region_timing p.region) p.rendering_active p.scanline p.dot left in
+   cycles ≤ due nes.region nes.clock.ppu_wait n) →
+  Hushed cycles cycles (cart_irq nes.cart) nes
+mmc5_asked_blank_hushed left cycles b nes sides board en pend low hs ho hl hpre hd runs few =
+  let c : Cart = nes.cart in
+  let p : Ppu = nes.ppu in
+  let n = blank_count (region_timing p.region) p.rendering_active p.scanline p.dot left in
+  let own : ℕ → Cart → Cart = between nes.region nes.clock.ppu_wait in
+  let now : Asked5 c = (b, board, en, pend, low) in
+  let steps : (j : ℕ) (k : Cart) → Asked5 k → Asked5 (own j k) = λ j.
+    asked_beside (due nes.region nes.clock.ppu_wait j - given nes.region nes.clock.ppu_wait j) in
+  let ticks : (vid : Video) (m : ℕ) → m ≤ n → Asked5 (woven_tick own m p c vid).1 = λ vid m less.
+    let alone = blank_alone p left vid hs ho hl hpre hd in
+    (blank-quiet Asked5 own steps n p c vid alone now m less (alone m less)).2 in
+  subst (λ (line : Bool). Hushed cycles cycles line nes) (sym (asked_irq c now))
+    (hushed_along Asked5 cycles cycles true nes sides asked_irq asked_own now
+      (holds_through Asked5 n cycles nes asked_beside runs.0 runs.1 runs.2 runs.3 few ticks))

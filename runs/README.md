@@ -13,7 +13,8 @@ link each reference movie to its authors.
 | Game | File | Frames | Time (NTSC) | Category / Scope | Format & Notes |
 | --- | --- | ---: | ---: | --- | --- |
 | **Super Mario Bros.** (World, NROM) | [`mario-3416.fm2`](mario-3416.fm2) | **3,416** | `0:56.839` | Credits warp in World 1-2 (first Start to victory) | Standard `.fm2`. Verified on `ratnes`, Mesen (`4,976/4,976` identical RAM frames), FCEUX (old & new PPU), and all `26/26` power-on states. |
-| **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-162.rnm`](zelda-162.rnm) | **162** | `0:02.696` | Staff credits & final screen (skips text pages) | Sub-frame `.rnm` (`11,054` `e` events), `0/0/0` clock phase. Verified on `ratnes` and Mesen 2.1.1. |
+| **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-160.rnm`](zelda-160.rnm) | **160** | `0:02.662` | Staff credits & final screen (skips text pages), chosen power-on clock | Sub-frame `.rnm` (`10,644` `e` events, `11,298` latches), `0/0/1` clock phase. Verified on `ratnes` and Mesen 2.1.1. |
+| **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-161.rnm`](zelda-161.rnm) | **161** | `0:02.679` | Staff credits & final screen (skips text pages), default power-on clock | Sub-frame `.rnm` (`10,720` `e` events, `11,375` latches), `0/0/0` clock phase. Verified on `ratnes` and Mesen 2.1.1. |
 | **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-181.rnm`](zelda-181.rnm) | **181** | `0:03.012` | Whole ending (text pages + staff credits + final screen) | Sub-frame `.rnm` (`11,179` `e` events), `0/0/0` clock phase. Verified on `ratnes` and Mesen 2.1.1. |
 | **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-191.rnm`](zelda-191.rnm) | **191** | `0:03.178` | Whole ending, returns cleanly to game main loop | Sub-frame `.rnm` (`12,361` `e` events), `0/0/0` clock phase, no open-bus execution after last input. Verified on `ratnes` and Mesen 2.1.1. |
 | **Battletoads** (USA, AxROM) | [`battletoads-3349.rnm`](battletoads-3349.rnm) | **3,348** | `0:55.708` | Power-on to closing scene & text | Native `.rnm` recording required `power-on.dot-offset 1` (`get-first 0`). Verified on proof-checked `ratnes` (`run 51672481983`) and `tools/clocked`. |
@@ -33,8 +34,8 @@ link each reference movie to its authors.
     </td>
     <td align="center" width="25%">
       <img src="media/zelda-181.gif" alt="The Legend of Zelda 181 frames full ending from name screen" width="210"><br>
-      <b><a href="zelda-181.rnm">zelda-181.rnm</a></b><br>
-      The Legend of Zelda — 181f (<code>0:03.012</code>)
+      <b><a href="zelda-160.rnm">zelda-160.rnm</a></b> · <a href="zelda-181.rnm">181</a><br>
+      The Legend of Zelda — 160–191f (<code>2.66–3.18 s</code>)
     </td>
     <td align="center" width="25%">
       <img src="media/battletoads-3349.gif" alt="Battletoads 3,348 frames ending warp" width="210"><br>
@@ -91,24 +92,33 @@ and verification results here describe `mario-3416.fm2`.
 
 ---
 
-### 2. The Legend of Zelda — `zelda-162.rnm`, `zelda-181.rnm`, `zelda-191.rnm`
+### 2. The Legend of Zelda — `zelda-160.rnm`, `zelda-161.rnm`, `zelda-181.rnm`, `zelda-191.rnm`
 
-- **Clock:** Last button frame from power-on (`162` = `2.696 s`, `181` = `3.012 s`, `191` = `3.178 s`); after the last input nothing is pressed and the game plays its ending by itself.
+- **Clock:** Last nonzero button frame from power-on (`160` = `2.662 s`, `161` = `2.679 s`, `181` = `3.012 s`, `191` = `3.178 s`); after the last input nothing is pressed and the game plays its ending by itself. (`zelda-160.rnm` and `zelda-161.rnm` supersede the earlier `162`-frame staff-credits run.)
 - **How it works:** Uses rapid sub-frame controller changes during the game's poll-until-equal controller routine (the same family of sub-frame tricks pioneered on *Super Mario Bros. 3* by Masterjun, ais523, OnehundredthCoin, and TASBot). Extending the routine past vertical blank nests frame handlers until the stack wraps and transfers control into the ending sequence.
-  - **`zelda-162.rnm` (`162` frames):** Staff credits and final screen (skips text pages); reaches final screen by frame `1,364`.
-  - **`zelda-181.rnm` (`181` frames):** Whole ending sequence (intro, text pages, staff credits, final screen by frame `3,828`); waits in open bus after last input.
-  - **`zelda-191.rnm` (`191` frames):** Whole ending sequence returning cleanly to the game's own main loop (no open-bus execution — strongest candidate for real hardware).
-- **Verification:** Each `.rnm` uses native cycle-stamped `e` lines replayed directly by `ratnes run` with default power-on (`alignment 0`, `get-first 0`, `dot-offset 0`, `fill:00`) and matches Mesen 2.1.1 across all 2,048 bytes of RAM through the final screen. Requires that specific power-on clock phase (`1` of `6`) and a sub-frame replay device on real hardware; not yet tested on a real console.
+  - **`zelda-160.rnm` (`160` frames, `0:02.662`):** Staff credits and final screen (skips text pages) using chosen power-on clock phase `alignment 0`, `get-first 0`, `dot-offset 1` (encoded in the `.rnm` header); `10,644` `e` events (`11,298` latches), the final screen stands from frame `1,360` on, as `ratnes` counts, and past frame `1,700`; waits in open bus after last input.
+  - **`zelda-161.rnm` (`161` frames, `0:02.679`):** Staff credits and final screen (skips text pages) at default power-on clock phase `0/0/0`; `10,720` `e` events (`11,375` latches), the final screen stands from frame `1,361` on, as `ratnes` counts, and past frame `1,700`; waits in open bus after last input.
+  - **`zelda-181.rnm` (`181` frames, `0:03.012`):** Whole ending sequence (intro, text pages, staff credits, final screen by frame `3,828`) at default `0/0/0` clock phase; waits in open bus after last input.
+  - **`zelda-191.rnm` (`191` frames, `0:03.178`):** Whole ending sequence returning cleanly to the game's own main loop at default `0/0/0` clock phase (no open-bus execution — strongest candidate for real hardware).
+- **Verification:** Each `.rnm` uses native cycle-stamped `e` lines replayed directly by `ratnes run` with the power-on clock settings encoded in its header (`0/0/1` for `zelda-160.rnm`; default `0/0/0` for `zelda-161.rnm`, `zelda-181.rnm`, and `zelda-191.rnm`, all `fill:00`) and matches Mesen 2.1.1 across all 2,048 bytes of RAM through the final screen (`1,500`+ steps, `0` RAM diffs; Mesen `dot 28, cycle 9` for `160` and default `dot 24, cycle 8` for `161`/`181`/`191`). Requires the matching power-on clock phase (`1` of `6`) and a sub-frame replay device on real hardware; not yet tested on a real console. On the final screen, a few tiles in the small emblem above `NINTENDO` differ from a normally played ending.
 - **ROM:** `Legend of Zelda, The (USA) (Collector's Edition).nes` (whole-file SHA-256 `a968f14e8099b3c1ead3d38f843b47946eeb9fa6c4d1cff98989e2be9df6a5e5`).
 - **Replay:**
   ```sh
-  ratnes run zelda.nes --movie runs/zelda-162.rnm --frames 1700 --time
+  ratnes run zelda.nes --movie runs/zelda-160.rnm --frames 1700 --time
+  ratnes run zelda.nes --movie runs/zelda-161.rnm --frames 1700 --time
   ratnes run zelda.nes --movie runs/zelda-181.rnm --frames 3900 --time
   ratnes run zelda.nes --movie runs/zelda-191.rnm --frames 3950 --time
   ```
 
 <details>
-<summary>Keyframe contact sheet (<code>zelda-181-sheet.png</code>)</summary>
+<summary>Keyframe contact sheet — staff credits (<code>zelda-160-sheet.png</code>)</summary>
+
+![The Legend of Zelda 160 frames staff credits contact sheet](media/zelda-160-sheet.png)
+
+</details>
+
+<details>
+<summary>Keyframe contact sheet — whole ending (<code>zelda-181-sheet.png</code>)</summary>
 
 ![The Legend of Zelda 181 frames contact sheet](media/zelda-181-sheet.png)
 

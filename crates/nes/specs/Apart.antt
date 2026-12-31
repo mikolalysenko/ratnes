@@ -15,7 +15,7 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.apu.specs use
-    apu_clock, apu_dmc_request, apu_irq, apu_levels, apu_read_status, apu_write
+    apu_clock, apu_dmc_request, apu_dmc_supply, apu_irq, apu_levels, apu_read_status, apu_write
 from Rattle.apu.specs.Dmc use dmc_is_active
 from Rattle.apu.types use Apu, Levels
 from Rattle.cart.specs.Apart use
@@ -33,33 +33,39 @@ from Rattle.cart.specs.Sides use
     kept_write_cart, own_clock, read_leaves, snoop_leaves, two_sided, uncounted,
     uncounted_irq, worked, worked_irq, worked_own
 from Rattle.cart.specs.SidesMmc5 use snoops
-from Rattle.cart.types use Board, Cart
+from Rattle.cart.types use Board, Cart, Region
 from Rattle.cpu.types use Cpu, Lines, Pins
 from Rattle.nes.specs.Blocks use Meets, chip_alone, clock-aside, work-is, worked-aside
-from Rattle.nes.specs.Clock use cpu_div, ppu_div, timing_spec
-from Rattle.nes.specs.CpuView use access_at, is_data_read, is_ppu_status_read_for_spec, lines_moment
+from Rattle.nes.specs.Clock use cpu_div, is_dendy, is_pal, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use access_at, is_data_port, is_data_read, is_ppu_status_read_for_spec, lines_moment
 from Rattle.nes.specs.Dma use
-    dma_note_dmc_output_empty, dma_note_store, dma_record_bus, dma_start_dmc_abort, dma_start_dmc_reload
+    dma_advance_dmc_trigger, dma_end_late, dma_finish_dmc_read, dma_loads_early,
+    dma_note_dmc_output_empty, dma_note_store, dma_record_bus, dma_start_dmc_abort, dma_start_dmc_reload,
+    dma_step, dma_step_oam, dma_step_unhalted, dmc_phase_eq
 from Rattle.nes.specs.Hushed use Hushed, hushed_less, hushed_lined
 from Rattle.nes.specs.Lines use
-    nes_cycle_lines_body, nes_cycle_lines_post, perform_bus_access_lines_spec, port_line, pulled,
-    read_cpu_lines_quiet, settle_read_lines, wired_register, wired_register_off, with_line
+    drive_lines, nes_cycle_lines_body, nes_cycle_lines_post, perform_bus_access_lines_spec, port_line, pulled,
+    read_cpu_lines, read_cpu_lines_quiet, read_dma_bus_lines, settle_read_lines, wired_register,
+    wired_register_off, with_line
 from Rattle.nes.specs.MemoryMap use
     CoreState, core_of, dma_on_4015_write, ppu_moment, read_4015_val, read_cart_val, read_joy_val, stored_by
 from Rattle.nes.specs.NesCycle use
-    CpuClockOf, CpuPinsOf, irq_seen, nes_cycle_body, nes_cycle_post, opt_is_none, opt_is_some, perform_bus_access_spec,
-    run_ppu_spec, sample_ppu, takes_again, update_dmc_after_apu_spec, write_spec
+    CpuClockOf, CpuPinsOf, irq_seen, nes_cycle_body, nes_cycle_post, opt_is_none, opt_is_some,
+    perform_bus_access_spec, read_cpu_spec, read_dma_bus_spec, read_external_spec, run_ppu_spec, sample_ppu,
+    takes_again, update_dmc_after_apu_spec, write_spec
 from Rattle.nes.specs.Picture use
     Apart, Aside, DmaIdle, Done, Dots, Lined, Post, Runs, Steady, access-early, clocked, closing, dma-rests, dots,
     dots-apart, dots-on, fuel-enough, lines-by, lines-early, lines_of, louder, note-rests, parts, pick, picture,
     picture_cycle, picture_rest, rest_as, settling, stepped, with-cart
 from Rattle.nes.specs.Ports use ports_end, ports_finish_bus, ports_read_port, ports_tick, ports_write
-from Rattle.nes.types use Input, Nes, Output, Wires, clock-Timing as Timing, dma-BusOwner as BusOwner, dma-Dma as Dma
+from Rattle.nes.types use
+    Input, Nes, Output, Wires, clock-Timing as Timing, dma-BusOwner as BusOwner, dma-Dma as Dma,
+    dma-DmcPhase as DmcPhase
 from Rattle.ppu.specs.Ppu use ppu_blank_line, ppu_nmi, ppu_vblank_ends_next
 from Rattle.ppu.specs.Timing use ppu_is_rendering
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌∷◌, ◌≡◌,
-    ◌⊎◌, ◌||◌
+    Bool, List, None, Option, Some, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true,
+    ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
 from native.List use get_or, length-set, set
 from native.Nat use zero-add
 from std.Logic use inl, inr
@@ -1883,3 +1889,600 @@ SoundingLines old new pins input lines =
   (next : Cpu)
   × CpuClockOf r.0.cpu r.1 (lines_of_ext lines.irq r.0 (ppu_nmi old.ppu) (cart_irq r.0.cart)) next
   × (new ≡ ended_lines r.0 next input lines)
+
+-- ============================================================================
+-- A cycle with DMC DMA running (no active sprite copy), without the PPU's dots
+-- ============================================================================
+
+abbrev pub fetch_access : Nes → BusOwner → Pins → Input → Wires → (Nes × ℕ)
+fetch_access x owner pins input lines =
+  perform_bus_access_lines_spec x owner pins.addr pins.«data» pins.write input lines
+
+abbrev pub fetch_lines_of : Bool → BusOwner → (found : Bool) → Nes → (nmi line : Bool) → Lines
+fetch_lines_of ext owner found r nmi line = record {
+  irq = pulled ext (irq_seen owner found r.apu || line);
+  nmi = nmi;
+  rdy = elim owner [ BusOwner.Cpu ↦ true | _ ↦ false ];
+  reset = false;
+}
+
+abbrev pub FetchingLines : Nes → Nes → Pins → Input → Wires → Type 0
+FetchingLines old new pins input lines =
+  let d = dma_step old.dma pins.write old.apu.odd_cycle in
+  let r = fetch_access (record old { dma = d.0 }) d.1 pins input lines in
+  (next : Cpu)
+  × CpuClockOf r.0.cpu r.1 (fetch_lines_of lines.irq d.1 (apu_irq old.apu) r.0 (ppu_nmi old.ppu) (cart_irq r.0.cart)) next
+  × (new ≡ ended_lines r.0 next input lines)
+
+cond-p : {A : Type 0} (b : Bool) (x y : A) (P : A → Type 0) → P x → P y → P (cond b x y)
+cond-p true _ _ _ px _ = px
+cond-p false _ _ _ _ py = py
+
+abbrev NonOam : (dmc_addr : ℕ) → BusOwner → Type 0
+NonOam addr owner =
+  (owner ≡ BusOwner.Cpu) ⊎ (owner ≡ BusOwner.HaltRepeat) ⊎ (owner ≡ BusOwner.DmcRead addr)
+
+dma_advance_keeps :
+  (d : Dma) (is_get : Bool)
+  → let d1 = dma_advance_dmc_trigger d is_get in
+    (d1.oam_active ≡ d.oam_active) × (d1.dmc_addr ≡ d.dmc_addr)
+dma_advance_keeps d is_get =
+  let P : Dma → Type 0 = λ x. (x.oam_active ≡ d.oam_active) × (x.dmc_addr ≡ d.dmc_addr) in
+  let d0a : Dma = record d { dmc_after_load = (d.dmc_after_load + 255) % 256 } in
+  let d0 : Dma = cond (ltb 0 d.dmc_after_load) d0a d in
+  let h0 : P d0 = cond-p (ltb 0 d.dmc_after_load) d0a d P (refl, refl) (refl, refl) in
+  let d1a : Dma = record d0 { dmc_enable_delay = (d0.dmc_enable_delay + 255) % 256 } in
+  let d1 : Dma = cond (ltb 0 d0.dmc_enable_delay) d1a d0 in
+  let h1 : P d1 = cond-p (ltb 0 d0.dmc_enable_delay) d1a d0 P h0 h0 in
+  let dd = (d1.dmc_disable_delay + 255) % 256 in
+  let d2a : Dma = record d1 { dmc_disable_delay = dd; dmc_phase = DmcPhase.Idle; dmc_delay = 0 } in
+  let d2b : Dma = record d1 { dmc_disable_delay = dd } in
+  let b2 : Bool = eqb dd 0 && dmc_phase_eq d1.dmc_phase DmcPhase.Delay in
+  let d2t : Dma = cond b2 d2a d2b in
+  let d2 : Dma = cond (ltb 0 d1.dmc_disable_delay) d2t d1 in
+  let h2 : P d2 = cond-p (ltb 0 d1.dmc_disable_delay) d2t d1 P (cond-p b2 d2a d2b P h1 h1) h1 in
+  let dl = cond (ltb 0 d2.dmc_delay) ((d2.dmc_delay + 255) % 256) d2.dmc_delay in
+  let d3a : Dma = record d2 { dmc_delay = dl; dmc_phase = DmcPhase.Halt } in
+  let d3b : Dma = record d2 { dmc_delay = dl } in
+  let d3t : Dma = cond (eqb dl 0) d3a d3b in
+  let d3 : Dma = cond (dmc_phase_eq d2.dmc_phase DmcPhase.Delay) d3t d2 in
+  let h3 : P d3 = cond-p (dmc_phase_eq d2.dmc_phase DmcPhase.Delay) d3t d2 P (cond-p (eqb dl 0) d3a d3b P h2 h2) h2 in
+  let b4 : Bool = cond d3.dmc_wait_get is_get (not is_get) in
+  let d4a : Dma = record d3 { dmc_phase = DmcPhase.HaltNow } in
+  let d4t : Dma = cond b4 d4a d3 in
+  cond-p (dmc_phase_eq d3.dmc_phase DmcPhase.Halt) d4t d3 P (cond-p b4 d4a d3 P h3 h3) h3
+
+cond_false : {A : Type 0} (b : Bool) (x y : A) (P : A → Type 0) → b ≡ false → P y → P (cond b x y)
+cond_false b x y P hb py = subst (λ (c : Bool). P (cond c x y)) (sym hb) py
+
+dma_step_from :
+  (d1 : Dma) (addr : ℕ) (w odd : Bool)
+  → d1.oam_active ≡ false
+  → d1.dmc_addr ≡ addr
+  → let P : (Dma × BusOwner) → Type 0 = λ r. NonOam addr r.1 in
+    let a_d2 : Dma = record d1 { dmc_phase = DmcPhase.Idle } in
+    let a_branch : Dma × BusOwner =
+      cond a_d2.oam_active (dma_step_oam a_d2 odd)
+        (cond w (a_d2, BusOwner.Cpu)
+          (cond a_d2.oam_pending
+            (record a_d2 { oam_active = true; oam_have_byte = false }, BusOwner.HaltRepeat)
+            (a_d2, BusOwner.HaltRepeat))) in
+    let already_halted : Bool =
+      d1.oam_active || dmc_phase_eq d1.dmc_phase DmcPhase.Dummy || dmc_phase_eq d1.dmc_phase DmcPhase.Read in
+    let h_d2 : Dma = record d1 { dmc_phase = DmcPhase.Dummy } in
+    let h_branch : Dma × BusOwner = cond h_d2.oam_active (dma_step_oam h_d2 odd) (h_d2, BusOwner.HaltRepeat) in
+    let o_d2 : Dma = cond (dmc_phase_eq d1.dmc_phase DmcPhase.Dummy) (record d1 { dmc_phase = DmcPhase.Read }) d1 in
+    let o_branch : Dma × BusOwner = cond o_d2.oam_active (dma_step_oam o_d2 odd) (o_d2, BusOwner.HaltRepeat) in
+    let r_dmc : Dma × BusOwner = (record d1 { dmc_phase = DmcPhase.Idle }, BusOwner.DmcRead d1.dmc_addr) in
+    let after_read : Dma × BusOwner = cond (dmc_phase_eq d1.dmc_phase DmcPhase.Read && odd) r_dmc o_branch in
+    let after_haltnow : Dma × BusOwner = cond (dmc_phase_eq d1.dmc_phase DmcPhase.HaltNow) h_branch after_read in
+    let normal_branch : Dma × BusOwner = cond (not already_halted) (dma_step_unhalted d1 w) after_haltnow in
+    P (cond (dmc_phase_eq d1.dmc_phase DmcPhase.Abort && not odd) a_branch normal_branch)
+dma_step_from d1 addr w odd hact haddr =
+  let P : (Dma × BusOwner) → Type 0 = λ r. NonOam addr r.1 in
+  let a_d2 : Dma = record d1 { dmc_phase = DmcPhase.Idle } in
+  let a_pend : Dma × BusOwner = (record a_d2 { oam_active = true; oam_have_byte = false }, BusOwner.HaltRepeat) in
+  let a_nop : Dma × BusOwner = (a_d2, BusOwner.HaltRepeat) in
+  let a_read : Dma × BusOwner = cond a_d2.oam_pending a_pend a_nop in
+  let a_no_oam : Dma × BusOwner = cond w (a_d2, BusOwner.Cpu) a_read in
+  let a_branch : Dma × BusOwner = cond a_d2.oam_active (dma_step_oam a_d2 odd) a_no_oam in
+  let abort_case : P a_branch =
+    cond_false a_d2.oam_active (dma_step_oam a_d2 odd) a_no_oam P hact
+      (cond-p w (a_d2, BusOwner.Cpu) a_read P (inl refl)
+        (cond-p a_d2.oam_pending a_pend a_nop P (inr (inl refl)) (inr (inl refl)))) in
+  let want_dmc : Bool = dmc_phase_eq d1.dmc_phase DmcPhase.HaltNow in
+  let want_oam : Bool = d1.oam_pending && not d1.oam_active in
+  let u_halt : Dma × BusOwner =
+    (record d1 {
+      dmc_phase = cond want_dmc DmcPhase.Dummy d1.dmc_phase;
+      oam_active = cond want_oam true d1.oam_active;
+      oam_have_byte = cond want_oam false d1.oam_have_byte;
+    }, BusOwner.HaltRepeat) in
+  let unhalted_case : P (dma_step_unhalted d1 w) =
+    cond-p ((not want_dmc && not want_oam) || w) (d1, BusOwner.Cpu) u_halt P (inl refl) (inr (inl refl)) in
+  let h_d2 : Dma = record d1 { dmc_phase = DmcPhase.Dummy } in
+  let h_branch : Dma × BusOwner = cond h_d2.oam_active (dma_step_oam h_d2 odd) (h_d2, BusOwner.HaltRepeat) in
+  let haltnow_case : P h_branch =
+    cond_false h_d2.oam_active (dma_step_oam h_d2 odd) (h_d2, BusOwner.HaltRepeat) P hact (inr (inl refl)) in
+  let o_d2a : Dma = record d1 { dmc_phase = DmcPhase.Read } in
+  let o_d2 : Dma = cond (dmc_phase_eq d1.dmc_phase DmcPhase.Dummy) o_d2a d1 in
+  let o_branch : Dma × BusOwner = cond o_d2.oam_active (dma_step_oam o_d2 odd) (o_d2, BusOwner.HaltRepeat) in
+  let hact2 : o_d2.oam_active ≡ false =
+    cond-p (dmc_phase_eq d1.dmc_phase DmcPhase.Dummy) o_d2a d1 (λ x. x.oam_active ≡ false) hact hact in
+  let other_case : P o_branch =
+    cond_false o_d2.oam_active (dma_step_oam o_d2 odd) (o_d2, BusOwner.HaltRepeat) P hact2 (inr (inl refl)) in
+  let r_dmc : Dma × BusOwner = (record d1 { dmc_phase = DmcPhase.Idle }, BusOwner.DmcRead d1.dmc_addr) in
+  let b_read : Bool = dmc_phase_eq d1.dmc_phase DmcPhase.Read && odd in
+  let after_read : Dma × BusOwner = cond b_read r_dmc o_branch in
+  let after_haltnow : Dma × BusOwner = cond (dmc_phase_eq d1.dmc_phase DmcPhase.HaltNow) h_branch after_read in
+  let already_halted : Bool =
+    d1.oam_active || dmc_phase_eq d1.dmc_phase DmcPhase.Dummy || dmc_phase_eq d1.dmc_phase DmcPhase.Read in
+  let normal_branch : Dma × BusOwner = cond (not already_halted) (dma_step_unhalted d1 w) after_haltnow in
+  cond-p (dmc_phase_eq d1.dmc_phase DmcPhase.Abort && not odd) a_branch normal_branch P abort_case
+    (cond-p (not already_halted) (dma_step_unhalted d1 w) after_haltnow P unhalted_case
+      (cond-p (dmc_phase_eq d1.dmc_phase DmcPhase.HaltNow) h_branch after_read P haltnow_case
+        (cond-p b_read r_dmc o_branch P (inr (inr (ap BusOwner.DmcRead haddr))) other_case)))
+
+dma_step_no_oam :
+  (d : Dma) (w odd : Bool) → d.oam_active ≡ false → NonOam d.dmc_addr (dma_step d w odd).1
+dma_step_no_oam d w odd hoam =
+  let kept = dma_advance_keeps d odd in
+  dma_step_from (dma_advance_dmc_trigger d odd) d.dmc_addr w odd (kept.0 ∙ hoam) kept.1
+
+owner_access_early :
+  (r : Region) (owner : BusOwner) (w : Bool) (addr dmc_addr : ℕ) (blank renders : Bool)
+  → NonOam dmc_addr owner
+  → access_at (timing_spec r) owner w addr blank renders ≤ (timing_spec r).lines_at
+owner_access_early r owner w addr dmc_addr blank renders (inl h) =
+  subst (λ (o : BusOwner). access_at (timing_spec r) o w addr blank renders ≤ (timing_spec r).lines_at)
+    (sym h) (access-early r w addr blank renders)
+owner_access_early r owner w addr dmc_addr blank renders (inr (inl h)) =
+  subst (λ (o : BusOwner). access_at (timing_spec r) o w addr blank renders ≤ (timing_spec r).lines_at)
+    (sym h) (access-early r false addr blank renders)
+owner_access_early r owner w addr dmc_addr blank renders (inr (inr h)) =
+  subst (λ (o : BusOwner). access_at (timing_spec r) o w addr blank renders ≤ (timing_spec r).lines_at)
+    (sym h) (access-early r false dmc_addr blank renders)
+
+owner_no_status :
+  (r : Region) (owner : BusOwner) (w : Bool) (addr dmc_addr : ℕ)
+  → NonOam dmc_addr owner
+  → off_chip addr ≡ true
+  → leb 16416 dmc_addr ≡ true
+  → is_ppu_status_read_for_spec r owner w addr ≡ false
+owner_no_status r owner w addr dmc_addr (inl h) hoff _ =
+  ap (λ (o : BusOwner). is_ppu_status_read_for_spec r o w addr) h ∙ no-status r w addr hoff
+owner_no_status r owner w addr dmc_addr (inr (inl h)) hoff _ =
+  ap (λ (o : BusOwner). is_ppu_status_read_for_spec r o w addr) h ∙ grind (hoff)
+owner_no_status r owner w addr dmc_addr (inr (inr h)) _ hdmc =
+  ap (λ (o : BusOwner). is_ppu_status_read_for_spec r o w addr) h ∙ grind (hdmc)
+
+owner_no_second :
+  (t : Timing) (owner : BusOwner) (w : Bool) (addr dmc_addr : ℕ) (n : Nes)
+  → NonOam dmc_addr owner
+  → off_chip addr ≡ true
+  → takes_again t owner w addr n ≡ false
+owner_no_second t owner w addr dmc_addr n (inl h) hoff =
+  ap (λ (o : BusOwner). takes_again t o w addr n) h ∙ no-second t w addr n hoff
+owner_no_second t owner w addr dmc_addr n (inr (inl h)) hoff =
+  let e : is_data_port addr ≡ false = grind (hoff) in
+  ap (λ (o : BusOwner). takes_again t o w addr n) h ∙ rw e refl
+owner_no_second t owner w addr dmc_addr n (inr (inr h)) _ =
+  ap (λ (o : BusOwner). takes_again t o w addr n) h
+
+waits_read :
+  (c : Cart) (pins : Pins)
+  → waits c pins ≡ true
+  → (pins.write && leb 16416 pins.addr) ≡ false
+  → waits c (at pins.addr pins.«data» false) ≡ true
+waits_read c pins t hnob =
+  elim (either (ltb pins.addr 16416)) [
+    inl low ↦ rw low (rw low at t)
+    | inr high ↦
+      let ge : leb 16416 pins.addr ≡ true = grind (high) in
+      let rd : pins.write ≡ false = grind (hnob, ge) in
+      subst (λ (w : Bool). waits c (at pins.addr pins.«data» w) ≡ true) rd t
+  ]
+
+read_cpu_ibus_aux :
+  (z : Nes) (a : ℕ) (input : Input) (b5 b6 b7 b1 b2 b3 : Bool)
+  → eqb a 16405 ≡ b5 → eqb a 16406 ≡ b6 → eqb a 16407 ≡ b7
+  → ltb a 8192 ≡ b1 → ltb a 16384 ≡ b2 → ltb a 16416 ≡ b3
+  → (read_cpu_spec z a input).0.internal_bus ≡ z.internal_bus
+read_cpu_ibus_aux z a input true _ _ _ _ _ h5 _ _ _ _ _ = rw h5 refl
+read_cpu_ibus_aux z a input false true _ _ _ _ h5 h6 _ _ _ _ = rw (h5, h6) refl
+read_cpu_ibus_aux z a input false false true _ _ _ h5 h6 h7 _ _ _ = rw (h5, h6, h7) refl
+read_cpu_ibus_aux z a input false false false true _ _ h5 h6 h7 h1 _ _ = rw (h5, h6, h7, h1) refl
+read_cpu_ibus_aux z a input false false false false true _ h5 h6 h7 h1 h2 _ = rw (h5, h6, h7, h1, h2) refl
+read_cpu_ibus_aux z a input false false false false false true h5 h6 h7 h1 h2 h3 = rw (h5, h6, h7, h1, h2, h3) refl
+read_cpu_ibus_aux z a input false false false false false false h5 h6 h7 h1 h2 h3 = rw (h5, h6, h7, h1, h2, h3) refl
+
+read_cpu_keeps_ibus :
+  (z : Nes) (a : ℕ) (input : Input) → (read_cpu_spec z a input).0.internal_bus ≡ z.internal_bus
+read_cpu_keeps_ibus z a input =
+  read_cpu_ibus_aux z a input (eqb a 16405) (eqb a 16406) (eqb a 16407)
+    (ltb a 8192) (ltb a 16384) (ltb a 16416) refl refl refl refl refl refl
+
+abbrev halt_sub : Nes → ℕ → Input → Wires → (Nes × ℕ)
+halt_sub z a input lines =
+  let r = read_cpu_lines z a input lines in
+  let n = record r.0 { dma = dma_record_bus r.0.dma a false } in
+  (record n { ports = ports_finish_bus n.ports r.2 input.pads }, r.1)
+
+halt_sub_eq :
+  (z : Nes) (a v : ℕ) (input : Input) (lines : Wires)
+  → halt_sub z a input lines
+    ≡ (let y = access_lines z (at a v false) input lines in
+       (record y.0 { internal_bus = z.internal_bus }, y.1))
+halt_sub_eq z a v input lines =
+  let r = read_cpu_lines z a input lines in
+  let h : r.0.internal_bus ≡ z.internal_bus = read_cpu_keeps_ibus z a input in
+  λ i. (record r.0 {
+    internal_bus = h i;
+    dma = dma_record_bus r.0.dma a false;
+    ports = ports_finish_bus r.0.ports r.2 input.pads;
+  }, r.1)
+
+abbrev dmc_wrap : Input → Wires → (Nes × ℕ × ℕ × ℕ) → (Nes × ℕ)
+dmc_wrap input lines r =
+  let d = drive_lines r.0 r.1 r.2 lines in
+  let n2 = record d.0 { dma = dma_end_late (is_dendy d.0.region) (dma_record_bus (dma_finish_dmc_read d.0.dma) r.3 false) } in
+  (record n2 { ports = ports_finish_bus n2.ports r.2 input.pads }, d.1)
+
+abbrev dmc_body : Region → (dmc_addr a : ℕ) → Input → Wires → (Nes × ℕ) → (Nes × ℕ)
+dmc_body reg0 dmc_addr a input lines re =
+  let n1 = re.0 in
+  let ext = re.1 in
+  let apu_active = not (is_pal reg0) && leb 16384 a && leb a 16415 in
+  let reg = bit_and dmc_addr 31 in
+  dmc_wrap input lines
+    (cond (apu_active && eqb reg 21)
+      (let ra = apu_read_status n1.apu in
+       let val = bit_or ra.1 (bit_and n1.bus 32) in
+       (record n1 { apu = apu_dmc_supply ra.0 val (dma_loads_early n1.dma); bus = ext }, ext, 0, 16405))
+      (cond (apu_active && (eqb reg 22 || eqb reg 23))
+        (let port = reg - 22 in
+         let rp = ports_read_port n1.ports port input.pads in
+         let val = bit_or (bit_and ext 224) rp.1 in
+         let next_apu = apu_dmc_supply n1.apu val (dma_loads_early n1.dma) in
+         (record n1 { ports = rp.0; apu = next_apu; bus = val; internal_bus = val }, val,
+          cond (eqb port 0) 1 2, bit_or 16384 reg))
+        (let next_apu = apu_dmc_supply n1.apu ext (dma_loads_early n1.dma) in
+         (record n1 { apu = next_apu; bus = ext; internal_bus = ext }, ext, 0, dmc_addr))))
+
+read_ext_cart :
+  (n0 x : Nes) (dmc_addr : ℕ)
+  → two_sided n0.cart.board ≡ true
+  → leb 16416 dmc_addr ≡ true
+  → cart_read_apart n0.cart dmc_addr ≡ true
+  → Kept n0.cart x.cart
+  → read_external_spec (rest_as n0 x) dmc_addr ≡ (rest_as n0 x, read_cart_val n0 dmc_addr)
+read_ext_cart n0 x dmc_addr two hhi hap k =
+  let h0 : ltb dmc_addr 8192 ≡ false = grind (hhi) in
+  let h1 : ltb dmc_addr 16384 ≡ false = grind (hhi) in
+  let h2 : ltb dmc_addr 16416 ≡ false = grind (hhi) in
+  let byte : ℕ = read_cart_val n0 dmc_addr in
+  let there : ℕ = read_cart_val (rest_as n0 x) dmc_addr in
+  let same : there ≡ byte =
+    ap (λ (o : Option ℕ). elim o as (λ _. ℕ) [ Some b ↦ b | None ↦ n0.bus ])
+      (kept_read n0.cart x.cart dmc_addr k hap) in
+  let left : cart_cpu_read_ack x.cart dmc_addr there ≡ x.cart =
+    read_leaves x.cart dmc_addr there (kept_two_sided n0.cart x.cart k two)
+      (apart_stays x.cart dmc_addr (kept_read_apart n0.cart x.cart dmc_addr k hap)) in
+  rw (h0, h1, h2) (λ i. (record (rest_as n0 x) { cart = left i }, same i))
+
+dmc_body_done :
+  (n0 x : Nes) (ext dmc_addr a : ℕ) (input : Input) (lines : Wires)
+  → let r = dmc_body n0.region dmc_addr a input lines (n0, ext) in
+    dmc_body n0.region dmc_addr a input lines (rest_as n0 x, ext)
+      ≡ (done (rest_as n0 x) r.0 (λ (c : Cart). c), r.1)
+dmc_body_done n0 x ext dmc_addr a input lines =
+  let apu_active = not (is_pal n0.region) && leb 16384 a && leb a 16415 in
+  let reg = bit_and dmc_addr 31 in
+  elim (either (apu_active && eqb reg 21)) [
+    inl h1 ↦ rw h1 refl
+    | inr h1 ↦
+      elim (either (apu_active && (eqb reg 22 || eqb reg 23))) [
+        inl h2 ↦ rw (h1, h2) refl
+        | inr h2 ↦ rw (h1, h2) refl
+      ]
+  ]
+
+abbrev DoesFetchLines :
+    (q : Cart → Type 0) → Nes → BusOwner → Pins → Input → Wires → (r : Nes) → (byte : ℕ) → Type 0
+DoesFetchLines q n0 owner pins input lines r byte =
+  (x : Nes) → q x.cart
+  → fetch_access (rest_as n0 x) owner pins input lines ≡ (done (rest_as n0 x) r (λ (c : Cart). c), byte)
+
+fetch_does :
+  (n0 : Nes) (owner : BusOwner) (pins : Pins) (input : Input) (lines : Wires) (dmc_addr : ℕ)
+  → two_sided n0.cart.board ≡ true
+  → (pins.write && leb 16416 pins.addr) ≡ false
+  → waits n0.cart pins ≡ true
+  → leb 16416 dmc_addr ≡ true
+  → cart_read_apart n0.cart dmc_addr ≡ true
+  → NonOam dmc_addr owner
+  → let y = fetch_access n0 owner pins input lines in
+    DoesFetchLines (Kept n0.cart) n0 owner pins input lines y.0 y.1
+fetch_does n0 owner pins input lines dmc_addr two hnob t hhi hap (inl hown) =
+  let all = (serves_lines n0 pins input lines two t).0 in
+  let id_eq : served pins ≡ (λ (c : Cart). c) =
+    λ i c. cond (hnob i) (cart_cpu_write c pins.addr pins.«data») c in
+  let base : let y = access_lines n0 pins input lines in
+      DoesFetchLines (Kept n0.cart) n0 BusOwner.Cpu pins input lines y.0 y.1 =
+    subst (λ (s : Cart → Cart).
+        let y = access_lines n0 pins input lines in
+        (x : Nes) → Kept n0.cart x.cart
+        → access_lines (rest_as n0 x) pins input lines ≡ (done (rest_as n0 x) y.0 s, y.1))
+      id_eq all in
+  subst (λ (o : BusOwner).
+      let y = fetch_access n0 o pins input lines in
+      DoesFetchLines (Kept n0.cart) n0 o pins input lines y.0 y.1)
+    (sym hown) base
+fetch_does n0 owner pins input lines dmc_addr two hnob t hhi hap (inr (inl hown)) =
+  let a = pins.addr in
+  let v = pins.«data» in
+  let sup = is_pal n0.region && leb 8192 a && ltb a 16416 in
+  let base : let y = fetch_access n0 BusOwner.HaltRepeat pins input lines in
+      DoesFetchLines (Kept n0.cart) n0 BusOwner.HaltRepeat pins input lines y.0 y.1 =
+    elim (either sup) [
+      inl hs ↦ λ x _. rw hs refl
+      | inr hs ↦
+        let tr : waits n0.cart (at a v false) ≡ true = waits_read n0.cart pins t hnob in
+        let y = access_lines n0 (at a v false) input lines in
+        let all = (serves_lines n0 (at a v false) input lines two tr).0 in
+        let e0 : halt_sub n0 a input lines ≡ (record y.0 { internal_bus = n0.internal_bus }, y.1) =
+          halt_sub_eq n0 a v input lines in
+        λ x k.
+          let ex : halt_sub (rest_as n0 x) a input lines
+              ≡ (done (rest_as n0 x) (record y.0 { internal_bus = n0.internal_bus }) (λ (c : Cart). c), y.1) =
+            halt_sub_eq (rest_as n0 x) a v input lines
+            ∙ ap (λ (p : Nes × ℕ). (record p.0 { internal_bus = n0.internal_bus }, p.1)) (all x k) in
+          rw hs (ex ∙ (λ i. (done (rest_as n0 x) (sym e0 i).0 (λ (c : Cart). c), (sym e0 i).1)))
+    ] in
+  subst (λ (o : BusOwner).
+      let y = fetch_access n0 o pins input lines in
+      DoesFetchLines (Kept n0.cart) n0 o pins input lines y.0 y.1)
+    (sym hown) base
+fetch_does n0 owner pins input lines dmc_addr two hnob t hhi hap (inr (inr hown)) =
+  let a = pins.addr in
+  let ext = read_cart_val n0 dmc_addr in
+  let body_fn = dmc_body n0.region dmc_addr a input lines in
+  let e0 : fetch_access n0 (BusOwner.DmcRead dmc_addr) pins input lines ≡ body_fn (n0, ext) =
+    ap body_fn (read_ext_cart n0 n0 dmc_addr two hhi hap (kept_none n0.cart)) in
+  let base : let y = fetch_access n0 (BusOwner.DmcRead dmc_addr) pins input lines in
+      DoesFetchLines (Kept n0.cart) n0 (BusOwner.DmcRead dmc_addr) pins input lines y.0 y.1 =
+    λ x k.
+      ap body_fn (read_ext_cart n0 x dmc_addr two hhi hap k)
+      ∙ dmc_body_done n0 x ext dmc_addr a input lines
+      ∙ (λ i. (done (rest_as n0 x) (sym e0 i).0 (λ (c : Cart). c), (sym e0 i).1)) in
+  subst (λ (o : BusOwner).
+      let y = fetch_access n0 o pins input lines in
+      DoesFetchLines (Kept n0.cart) n0 o pins input lines y.0 y.1)
+    (sym hown) base
+
+pub fetch_leaves_lines :
+  (nes : Nes) (pins : Pins) (input : Input) (lines : Wires)
+  → two_sided nes.cart.board ≡ true
+  → nes.dma.oam_active ≡ false
+  → (pins.write && leb 16416 pins.addr) ≡ false
+  → waits nes.cart pins ≡ true
+  → leb 16416 nes.dma.dmc_addr ≡ true
+  → cart_read_apart nes.cart nes.dma.dmc_addr ≡ true
+  → let d = dma_step nes.dma pins.write nes.apu.odd_cycle in
+    let r = fetch_access (record nes { dma = d.0 }) d.1 pins input lines in
+    r.0 ≡ done (record nes { dma = d.0 }) r.0 (λ (c : Cart). c)
+fetch_leaves_lines nes pins input lines two hoam hnob t hhi hap =
+  let d = dma_step nes.dma pins.write nes.apu.odd_cycle in
+  let n0 : Nes = record nes { dma = d.0 } in
+  let hnoam = dma_step_no_oam nes.dma pins.write nes.apu.odd_cycle hoam in
+  let all = fetch_does n0 d.1 pins input lines nes.dma.dmc_addr two hnob t hhi hap hnoam in
+  ap (λ (z : Nes × ℕ). z.0) (all n0 (kept_none nes.cart))
+
+abbrev QuietlyFetchLines :
+  (q : ℕ → Cart → Type 0) → Nes → (r : Nes) → Pins → (byte : ℕ)
+  → (line : Bool) → Input → Wires → Type 0
+QuietlyFetchLines q nes r pins byte line input lines =
+  let d = dma_step nes.dma pins.write nes.apu.odd_cycle in
+  let n0 : Nes = record nes { dma = d.0 } in
+  (input.reset ≡ false)
+  × (nes.dma.oam_active ≡ false)
+  × (off_chip pins.addr ≡ true)
+  × (leb 16416 nes.dma.dmc_addr ≡ true)
+  × DoesFetchLines (q 1) n0 d.1 pins input lines r byte
+  × Lets q q (λ (c : Cart). c)
+  × ((k : Cart) → q 1 k → cart_cpu_clock k ≡ cart_beside 1 (own_clock k))
+
+hidden-fetching-lines :
+  (q : ℕ → Cart → Type 0) (nes r : Nes) (out : Output) (input : Input) (lines : Wires)
+  (pins : Pins) (byte : ℕ) (nmi line : Bool) (next : Cpu)
+  → q 1 nes.cart
+  → QuietlyFetchLines q nes r pins byte line input lines
+  → Steady nes out nmi
+  → Lined nes out line
+  → CpuPinsOf nes.cpu pins
+  → let owner = (dma_step nes.dma pins.write nes.apu.odd_cycle).1 in
+    CpuClockOf nes.cpu byte (fetch_lines_of lines.irq owner (apu_irq nes.apu) r nmi line) next
+  → let z = picture_cycle (beside_lines nes r (λ (c : Cart). c) next input lines) out in
+    nes_cycle_lines_post nes z.0 out (louder (apu_levels (apu_clock r.apu) ∷ []) z.1) input lines
+hidden-fetching-lines q nes r out input lines pins byte nmi line next hq
+    (hreset, hoam, hoff, hdmc, hdoes, (hs, _, _, hclock), hparts) hsteady hlined hpins hcpu =
+  let t = timing_spec nes.region in
+  let d = t.cpu_div in
+  let step = ppu_div nes.region in
+  let ds = dma_step nes.dma pins.write nes.apu.odd_cycle in
+  let owner = ds.1 in
+  let n0 : Nes = record nes { dma = ds.0 } in
+  let hnoam : NonOam nes.dma.dmc_addr owner = dma_step_no_oam nes.dma pins.write nes.apu.odd_cycle hoam in
+  let at = access_at t owner pins.write pins.addr (ppu_blank_line nes.ppu) (ppu_is_rendering nes.ppu) in
+  let x0 : Dots = parts nes out in
+  let y0 = dots step at 5 x0 in
+  let found : Apart (q 1) (λ (c : Cart). c) = hs.0 0 in
+  let left : Apart (q 1) own_clock = hclock.0 0 in
+  let first = dots-apart (q 1) (λ (c : Cart). c) found 5 step at x0 hq in
+  let r1 = run_ppu_spec n0 at out in
+  let a = done r1.0 r (λ (c : Cart). c) in
+  let ends = ppu_vblank_ends_next a.ppu in
+  let at2 = lines_moment t false ends at in
+  let hat = owner_access_early nes.region owner pins.write pins.addr nes.dma.dmc_addr
+      (ppu_blank_line nes.ppu) (ppu_is_rendering nes.ppu) hnoam in
+  let htwo = lines-by t ends at hat in
+  let hlines = lines-early nes.region in
+  let hat2 : at2 ≤ d = omega (htwo.1, hlines) in
+  let r3 = run_ppu_spec a at2 r1.1 in
+  let r5 = run_ppu_spec r3.0 d r3.1 in
+  let x = clocked_lines t input lines.gated r5.0 in
+  let x2 : Nes = record x { dma = dmc_told x.dma r.apu x.apu } in
+  let nmi1 = ppu_nmi r3.0.ppu in
+  let irq1 = pulled lines.irq (irq_seen owner (apu_irq nes.apu) r.apu || cart_irq r3.0.cart) in
+  let last = closing nes owner input false byte irq1 nmi1 r5.1 x2 in
+  -- the body of the cycle
+  let b2 = ap (λ (r2 : Nes × ℕ). settling_lines nes owner input lines at
+        (is_ppu_status_read_for_spec nes.region owner pins.write pins.addr)
+        (takes_again t owner pins.write pins.addr r2.0) r1.1 r2)
+      (hdoes r1.0 first.1) in
+  let b3 = ap (λ (b : Bool). settling_lines nes owner input lines at b
+        (takes_again t owner pins.write pins.addr a) r1.1 (a, byte))
+      (owner_no_status nes.region owner pins.write pins.addr nes.dma.dmc_addr hnoam hoff hdmc) in
+  let b4 = ap (λ (b : Bool). settling_lines nes owner input lines at false b r1.1 (a, byte))
+      (owner_no_second t owner pins.write pins.addr nes.dma.dmc_addr a hnoam hoff) in
+  let b5 = ap (closing nes owner input input.reset byte irq1 nmi1 r5.1) (told-is x r.apu) in
+  let b6 = ap (λ (h : Bool). closing nes owner input h byte irq1 nmi1 r5.1 x2) hreset in
+  let body : nes_cycle_lines_body nes pins pins.write input lines out ≡ last = b2 ∙ b3 ∙ b4 ∙ b5 ∙ b6 in
+  -- its dots
+  let y2 = dots step at2 5 y0 in
+  let e2 : y2 ≡ dots step at2 5 x0 =
+    dots-on 5 5 step at at2 x0 htwo.0 (fuel-enough nes.region nes.clock.ppu_wait at2 hat2) in
+  let z = dots step d 5 y2 in
+  let e3 : z ≡ dots step d 5 x0 =
+    ap (dots step d 5) e2
+    ∙ dots-on 5 5 step at2 d x0 hat2 (fuel-enough nes.region nes.clock.ppu_wait d omega) in
+  let w = dots step d 5 (with-cart own_clock x0) in
+  let whole = dots-apart (q 1) own_clock left 5 step d x0 hq in
+  let e4 : w ≡ with-cart own_clock (dots step d 5 x0) = whole.0 in
+  let e5 : w ≡ with-cart own_clock z = e4 ∙ ap (with-cart own_clock) (sym e3) in
+  -- the board's clock
+  let v5 : Dots = dots step d 5 x0 in
+  let parts1 : cart_beside 1 (own_clock v5.1) ≡ cart_cpu_clock v5.1 = sym (hparts v5.1 whole.1) in
+  -- the lines
+  let hnmi : nmi1 ≡ nmi = ap (λ (y : Dots). ppu_nmi y.0) e2 ∙ hsteady at2 hat2 in
+  let hcart : cart_irq r3.0.cart ≡ line = ap (λ (y : Dots). cart_irq y.1) e2 ∙ hlined at2 hat2 in
+  let hlast : last.3 ≡ fetch_lines_of lines.irq owner (apu_irq nes.apu) r nmi line =
+    λ i. record {
+      irq = pulled lines.irq (irq_seen owner (apu_irq nes.apu) r.apu || hcart i);
+      nmi = hnmi i;
+      rdy = elim owner [ BusOwner.Cpu ↦ true | _ ↦ false ];
+      reset = false;
+    } in
+  -- the rest
+  let after : Nes = beside_lines nes r (λ (c : Cart). c) next input lines in
+  let core : Cart → Dots → CoreState = λ (c : Cart) (v : Dots).
+    core_of (record after { ppu = v.0; cart = c; clock = record nes.clock { ppu_wait = v.3 - d } }) in
+  let same : core (cart_beside 1 w.1) w ≡ core (cart_cpu_clock z.1) z =
+    ap (λ (v : Dots). core (cart_beside 1 v.1) v) e4
+    ∙ ap (λ (c : Cart). core c v5) parts1
+    ∙ ap (λ (v : Dots). core (cart_cpu_clock v.1) v) (sym e3) in
+  let one : List Levels = apu_levels (apu_clock r.apu) ∷ [] in
+  let new : Nes × Output =
+    let z = picture_cycle after out in
+    (z.0, louder one z.1) in
+  let M = 2 ^ 64 in
+  let all : Post nes new.0 new.1 pins next last =
+    ( same
+    , ap (λ (v : Dots). louder one (record out { video = v.2 })) e5
+    , refl
+    , refl
+    , ap (λ (v : Dots). (nes.counters.frames + (v.0.frame + M - nes.ppu.frame) % M) % M) e5
+    , ap (λ (v : Dots). (nes.counters.vblanks + (v.0.vblanks + M - nes.ppu.vblanks) % M) % M) e5
+    , hpins
+    , refl
+    , subst (λ (l : Lines). CpuClockOf nes.cpu byte l next) (sym hlast) hcpu
+    ) in
+  (pins, pins.write, next, subst (Post nes new.0 new.1 pins next) (sym body) all)
+
+fetching_behind_lines :
+  (q : ℕ → Cart → Type 0) (k : ℕ) (nes r : Nes) (out : Output) (input : Input) (lines : Wires)
+  (pins : Pins) (byte : ℕ) (nmi line : Bool) (next : Cpu)
+  → q (k + 1) nes.cart
+  → QuietlyFetchLines q nes r pins byte line input lines
+  → (let x = picture k (nes, out) in Steady x.0 x.1 nmi)
+  → (let x = picture k (nes, out) in Lined x.0 x.1 line)
+  → CpuPinsOf nes.cpu pins
+  → let owner = (dma_step nes.dma pins.write nes.apu.odd_cycle).1 in
+    CpuClockOf nes.cpu byte (fetch_lines_of lines.irq owner (apu_irq nes.apu) r nmi line) next
+  → let x = picture k (nes, out) in
+    let z = picture (suc k) (beside_lines nes r (λ (c : Cart). c) next input lines, out) in
+    nes_cycle_lines_post x.0 z.0 x.1 (louder (apu_levels (apu_clock r.apu) ∷ []) z.1) input lines
+unfolding picture
+fetching_behind_lines q k nes r out input lines pins byte nmi line next hq quietly hsteady hlined hpins hcpu =
+  let x = picture k (nes, out) in
+  let kept = picture_rest k nes out in
+  let moved = beside-picture-lines q q k 1 nes r out (λ (c : Cart). c) next input lines hq quietly.5 in
+  let one : List Levels = apu_levels (apu_clock r.apu) ∷ [] in
+  let P : Nes → Type 0 = λ (n : Nes). Steady n x.1 nmi → Lined n x.1 line →
+    (let z = picture_cycle (beside_lines n r (λ (c : Cart). c) next input lines) x.1 in
+     nes_cycle_lines_post n z.0 x.1 (louder one z.1) input lines) in
+  let there : P (rest_as nes x.0) = λ hst hli.
+    hidden-fetching-lines q (rest_as nes x.0) r x.1 input lines pins byte nmi line next moved.1 quietly
+      hst hli hpins hcpu in
+  let here : P x.0 = subst P (sym kept.0) there in
+  subst (λ (y : Nes × Output).
+      let z = picture_cycle y.0 y.1 in nes_cycle_lines_post x.0 z.0 x.1 (louder one z.1) input lines)
+    moved.0 (here hsteady hlined)
+
+pub step_fetching_lines :
+  (own k : ℕ) (line : Bool) (x : Nes) (out : Output) (input : Input) (lines : Wires)
+  (pins : Pins) (nmi : Bool) (next : Cpu)
+  → two_sided x.cart.board ≡ true
+  → 0 < own
+  → Hushed own (k + 1) line x
+  → input.reset ≡ false
+  → x.reset_held ≡ false
+  → x.dma.oam_active ≡ false
+  → (pins.write && leb 16416 pins.addr) ≡ false
+  → waits x.cart pins ≡ true
+  → leb 16416 x.dma.dmc_addr ≡ true
+  → cart_read_apart x.cart x.dma.dmc_addr ≡ true
+  → (let y = picture k (x, out) in Steady y.0 y.1 nmi)
+  → CpuPinsOf x.cpu pins
+  → (let d = dma_step x.dma pins.write x.apu.odd_cycle in
+     let r = fetch_access (record x { dma = d.0 }) d.1 pins input lines in
+     CpuClockOf x.cpu r.1 (fetch_lines_of lines.irq d.1 (apu_irq x.apu) r.0 nmi (cart_irq r.0.cart)) next)
+  → let d = dma_step x.dma pins.write x.apu.odd_cycle in
+    let r = fetch_access (record x { dma = d.0 }) d.1 pins input lines in
+    let y = picture k (x, out) in
+    let u = picture (suc k) (ended_lines r.0 next input lines, out) in
+    nes_cycle_lines_post y.0 u.0 y.1 (louder (apu_levels (apu_clock r.0.apu) ∷ []) u.1) input lines
+step_fetching_lines own k line x out input lines pins nmi next two some hush hreset hheld hoam hnob t hhi hap
+    hsteady hpins hcpu =
+  let c : Cart = x.cart in
+  let d = dma_step x.dma pins.write x.apu.odd_cycle in
+  let n0 : Nes = record x { dma = d.0 } in
+  let r = fetch_access n0 d.1 pins input lines in
+  let hnoam = dma_step_no_oam x.dma pins.write x.apu.odd_cycle hoam in
+  let all = fetch_does n0 d.1 pins input lines x.dma.dmc_addr two hnob t hhi hap hnoam in
+  let here : r.0 ≡ done n0 r.0 (λ (k : Cart). k) = ap (λ (z : Nes × ℕ). z.0) (all n0 (kept_none c)) in
+  let q : ℕ → Cart → Type 0 = Meets c in
+  let quietly : QuietlyFetchLines q x r.0 pins r.1 line input lines =
+    ( hreset, hoam, waits_off c pins t, hhi
+    , λ z h. all z h
+    , lets-none c two
+    , λ k h. clock_parts k (kept_two_sided c k h two)
+    ) in
+  let irq : cart_irq r.0.cart ≡ line = ap (λ (n : Nes). cart_irq n.cart) here ∙ hush.0 in
+  let clocked_ : CpuClockOf x.cpu r.1 (fetch_lines_of lines.irq d.1 (apu_irq x.apu) r.0 nmi line) next =
+    subst (λ (l : Bool). CpuClockOf x.cpu r.1 (fetch_lines_of lines.irq d.1 (apu_irq x.apu) r.0 nmi l) next)
+      irq hcpu in
+  let post = fetching_behind_lines q k x r.0 out input lines pins r.1 nmi line next (kept_none c)
+    quietly hsteady (hushed_lined own k line x out two some hush) hpins clocked_ in
+  let held : beside_lines x r.0 (λ (k : Cart). k) next input lines
+      ≡ ended_lines (done n0 r.0 (λ (k : Cart). k)) next input lines = λ i.
+    record (ended_lines (done n0 r.0 (λ (k : Cart). k)) next input lines) {
+      reset_held = sym hheld i;
+    } in
+  let whole : beside_lines x r.0 (λ (k : Cart). k) next input lines ≡ ended_lines r.0 next input lines =
+    held ∙ ap (λ (n : Nes). ended_lines n next input lines) (sym here) in
+  let y = picture k (x, out) in
+  subst (λ (n : Nes).
+      let u = picture (suc k) (n, out) in
+      nes_cycle_lines_post y.0 u.0 y.1 (louder (apu_levels (apu_clock r.0.apu) ∷ []) u.1) input lines)
+    whole post
