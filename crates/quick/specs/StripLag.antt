@@ -6,27 +6,42 @@
 -- never sees a rise or fall and the intervening CPU cycles commute to the end of the piece
 -- (`low_mmc3_piece`).
 --
+-- On an MMC5 that is in its frame (`InFrame c`), each even dot reads the bus and resets `m2_idle`,
+-- while at most three lines can begin before the first pattern read resets `nt_match_count` to 0,
+-- and at most one CPU cycle ends in every two dots; so all intervening CPU cycles disappear except
+-- those between the last even dot (read) and the end of the piece when the last dot is odd
+-- (`mmc5_piece`).
+--
 -- References:
 -- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+-- - https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
 -- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
 -- - https://www.nesdev.org/wiki/Cycle_reference_chart
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.cart.specs.Boards use mmc3_is_mcacc
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
 from Rattle.cart.specs.Iterate use either
+from Rattle.cart.specs.LineMmc5 use
+    Framed, Holding, Rendered, address_waits, beside_waits, names_small, state_waits, step_rests,
+    step_starts, value_waits, waited, waiting
 from Rattle.cart.specs.ManyCounters use mmc3_clocks
 from Rattle.cart.specs.ManyParts use cart_beside, cart_beside_append
+from Rattle.cart.specs.Mmc5 use mmc5_ppu_read_step_board, mmc5_ppu_read_step_vram
 from Rattle.cart.specs.Range use ByteList
 from Rattle.cart.specs.Sides use
     board_mmc3, board_mmc3_with, cart_beside_none, hosted_beside, hosted_self, hosted_with,
     mmc3_hosted, with_mmc3
 from Rattle.cart.specs.Tables use
     cart_chr_place, cart_name_place, chr_uses_ram, names_in_vram, names_outside
-from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region, board-mmc3-Mmc3 as Mmc3
+from Rattle.cart.types use
+    Board, Cart, Dendy, Ntsc, Pal, Region, board-mmc3-Mmc3 as Mmc3, board-mmc5-Mmc5 as Mmc5
 from Rattle.nes.specs.Clock use ppu_div, timing_spec
 from Rattle.nes.specs.Woven use Stands, between, due, given
-from Rattle.ppu.specs.Choice use and_false, elim_bool, leb_no
+from Rattle.ppu.specs.Choice use and_false, cond_off, cond_on, elim_bool, eqb_no, leb_no
+from Rattle.ppu.specs.Columns use fits_bus
 from Rattle.ppu.specs.Commute use iter_dot, settled_is_idle, ticks_are_dots
+from Rattle.ppu.specs.Hears use Follows, Placed, patterned, seen-asks, shows, walk
 from Rattle.ppu.specs.LineCounters use
     Mmc3Counts, clocks-keep, mmc3_counts, mmc3_watches, same-kind, with-chip
 from Rattle.ppu.specs.Many use decay_dots, decay_dots_zero, iter_tick, ppu_dot
@@ -43,9 +58,13 @@ from Rattle.quick.specs.Look use Paged, chr_mixed, look_sees
 from Rattle.quick.specs.McAcc use
     McAccCounts, mcacc_beside_id, mcacc_counts, mcacc_dot_const, mcacc_seen_still, mcacc_watches
 from Rattle.quick.specs.Strip use StripReady, hosted_addr_low, mmc3_a12_low
+from Rattle.quick.specs.WaitsMmc5 use
+    InFrame, Slow, even-is, next_read, odd-is, parity, reads_done
 from Rattle.quick.types use look-Look as Look
-from RattleGenerated.Prelude use Bool, [], cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌∷◌, ◌≡◌
-from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use true≢false
 from std.Logic use inl, inr
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -360,6 +379,424 @@ low_mmc3_piece r w n k p c vid hready hk hfits hbg host hlow paged rom ram ciram
   let fades : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ y. (decay_dots (0 + k) y.0, y.1, y.2) in
   let ends : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ y. (y.0, cart_beside turns y.1, y.2) in
   let w_dots = low-mmc3-dots r w n k p c vid hready hk hfits hbg host hlow paged rom ram ciram vram ha hn in
+  let t_eq : iter_tick k p c vid ≡ fades (iter_dot k p c vid) =
+    ap (λ x. iter_tick k x c vid) (sym (decay_dots_zero p))
+    ∙ ticks_are_dots k 0 p c vid hidle in
+  ap (λ x. woven_tick own k x c vid) (sym (decay_dots_zero p))
+  ∙ woven_ticks_are_dots own k 0 p c vid hidle
+  ∙ ap fades w_dots
+  ∙ ap ends (sym t_eq)
+
+-- ============================================================================
+-- Mid-line piece on an MMC5 in its frame
+-- ============================================================================
+
+given-mono : (r : Region) (w a b : ℕ) → a ≤ b → given r w a ≤ given r w b
+given-mono r w a b h =
+  let e : a + (b - a) ≡ b = omega (h) in
+  subst (λ m. given r w a ≤ given r w m) e (grown (given r w) (given-grows r w) (b - a) a)
+
+given-two-zero : (r : Region) (w : ℕ) → w ≤ (timing_spec r).cpu_div → due r w 1 ≤ 1
+given-two-zero Ntsc _ hw = omega (hw)
+given-two-zero Pal _ hw = omega (hw)
+given-two-zero Dendy _ hw = omega (hw)
+
+given-two-suc : (r : Region) (w m : ℕ) → due r w (m + 2) ≤ due r w m + 1
+given-two-suc Ntsc _ _ = omega
+given-two-suc Pal _ _ = omega
+given-two-suc Dendy _ _ = omega
+
+given-two : (r : Region) (w : ℕ) → w ≤ (timing_spec r).cpu_div → (m : ℕ) → given r w (m + 2) ≤ given r w m + 1
+given-two r w hw zero = given-two-zero r w hw
+given-two r w _ (suc m) =
+  let e : suc m + 2 ≡ suc (m + 2) = omega in
+  subst (λ j. given r w j ≤ due r w m + 1) (sym e) (given-two-suc r w m)
+
+piece-given-two :
+  (r : Region) (w n x d : ℕ) → w ≤ (timing_spec r).cpu_div →
+  piece_given r w n x (d + 2) ≤ piece_given r w n x d + 1
+piece-given-two r w n x d hw =
+  let le = given-mono r w (n + ((d + 2) - x)) (n + (d - x) + 2) omega in
+  let two = given-two r w hw (n + (d - x)) in
+  omega (le, two)
+
+piece-given-slow :
+  (r : Region) (w n x : ℕ) → w ≤ (timing_spec r).cpu_div → Slow (piece_given r w n x)
+piece-given-slow r w n x hw =
+  (piece_given_grows r w n x, λ d _. omega (piece-given-two r w n x d hw))
+
+pub tail_cycles_eq :
+  (r : Region) (w n g u k last : ℕ) → Stands r w n g u → 2 ≤ k → last ≤ 1 →
+  let d = (timing_spec r).cpu_div in
+  let step = ppu_div r in
+  (u + (k - 1) * step - 1) / d - (u + (k - 1 - last) * step - 1) / d
+    ≡ given r w (n + k) - given r w (n + k - last)
+tail_cycles_eq r w n g u k last h hk hlast =
+  let s1 = (stands_many r w n g u k h (omega (hk))).1 in
+  let s2 = (stands_many r w n g u (k - last) h (omega (hk, hlast))).1 in
+  let e1 : k - 1 - last ≡ k - last - 1 = omega (hk, hlast) in
+  let e2 : n + (k - last) ≡ n + k - last = omega (hk, hlast) in
+  let g1 : given r w n ≤ given r w (n + k - last) = given-mono r w n (n + k - last) (omega (hk, hlast)) in
+  let g2 : given r w (n + k - last) ≤ given r w (n + k) = given-mono r w (n + k - last) (n + k) (omega (hk, hlast)) in
+  let s2' : (u + (k - 1 - last) * ppu_div r - 1) / (timing_spec r).cpu_div
+      ≡ given r w (n + k - last) - given r w n =
+    ap (λ j. (u + j * ppu_div r - 1) / (timing_spec r).cpu_div) e1
+    ∙ s2 ∙ ap (λ j. given r w j - given r w n) e2 in
+  omega (s1, s2', g1, g2)
+
+-- ---- Two-phase MMC5 frame invariant within a mid-line piece ----
+
+abbrev phase-most : ℕ → ℕ
+phase-most r = cond (eqb (r % 4) 3) 0 (r % 4)
+
+abbrev to-pat : ℕ → ℕ
+to-pat r = cond (eqb (r % 4) 0) 3 (cond (eqb (r % 4) 1) 2 1)
+
+abbrev InPiece : ℕ → Mmc5 → List ℕ → Type 0
+InPiece r b v = Framed (phase-most r) 0 b v ⊎ Framed 3 (to-pat r) b v
+
+in-piece-rendered : (r : ℕ) (b : Mmc5) (v : List ℕ) → InPiece r b v → Rendered v
+in-piece-rendered _ _ _ (inl h) = h.0
+in-piece-rendered _ _ _ (inr h) = h.0
+
+in-piece-holding : (r : ℕ) (b : Mmc5) (v : List ℕ) → InPiece r b v → Holding b v
+in-piece-holding _ _ _ (inl h) = h.3
+in-piece-holding _ _ _ (inr h) = h.3
+
+to-pat-le : (r : ℕ) → to-pat r ≤ 3
+to-pat-le r =
+  elim_bool (eqb (r % 4) 0)
+    (λ e. subst (λ x. x ≤ 3) (sym (cond_on (eqb (r % 4) 0) 3 (cond (eqb (r % 4) 1) 2 1) e)) omega)
+    (λ e0.
+      let off = cond_off (eqb (r % 4) 0) 3 (cond (eqb (r % 4) 1) 2 1) e0 in
+      elim_bool (eqb (r % 4) 1)
+        (λ e1. subst (λ x. x ≤ 3) (sym (off ∙ cond_on (eqb (r % 4) 1) 2 1 e1)) omega)
+        (λ e1. subst (λ x. x ≤ 3) (sym (off ∙ cond_off (eqb (r % 4) 1) 2 1 e1)) omega))
+
+in-piece-start : (r : ℕ) (b : Mmc5) (v : List ℕ) → Framed 3 3 b v → InPiece r b v
+in-piece-start r b v h = inr (h.0, h.1, omega (h.2, to-pat-le r), h.3)
+
+frame-step-piece :
+  (r : ℕ) (b : Mmc5) (addr : ℕ) (v : List ℕ) → InPiece r b v →
+  (2 ≤ r % 4 → addr < 8192) →
+  let b1 = mmc5_ppu_read_step_board b addr v in
+  let v1 = mmc5_ppu_read_step_vram b addr v in
+  (b1.m2_idle ≡ 0) × InPiece (suc r) b1 v1
+frame-step-piece r b addr v h pattern =
+  let b1 = mmc5_ppu_read_step_board b addr v in
+  let v1 = mmc5_ppu_read_step_vram b addr v in
+  elim_bool (eqb (r % 4) 0)
+    (λ e0.
+      let r0 : r % 4 ≡ 0 = (eqb-eq-true_iff (r % 4) 0).0 e0 in
+      let s1 : suc r % 4 ≡ 1 = omega (r0) in
+      let pm0 : phase-most r ≡ 0 = ap (λ x. cond (eqb x 3) 0 x) r0 in
+      let pm1 : 1 ≡ phase-most (suc r) = sym (ap (λ x. cond (eqb x 3) 0 x) s1) in
+      let tp0 : to-pat r ≡ 3 = ap (λ x. cond (eqb x 0) 3 (cond (eqb x 1) 2 1)) r0 in
+      let tp1 : 2 ≡ to-pat (suc r) = sym (ap (λ x. cond (eqb x 0) 3 (cond (eqb x 1) 2 1)) s1) in
+      elim h [
+        inl f ↦
+          let k = step_rests b addr v 0 0 omega (subst (λ x. Framed x 0 b v) pm0 f) in
+          (k.0, inl (subst (λ x. Framed x 0 b1 v1) pm1 k.1))
+        | inr f ↦
+          let k = step_starts b addr v 2 (subst (λ x. Framed 3 x b v) tp0 f) in
+          (k.0, inr (subst (λ x. Framed 3 x b1 v1) tp1 k.1))
+      ])
+    (λ ne0.
+      elim_bool (eqb (r % 4) 1)
+        (λ e1.
+          let r1 : r % 4 ≡ 1 = (eqb-eq-true_iff (r % 4) 1).0 e1 in
+          let s2 : suc r % 4 ≡ 2 = omega (r1) in
+          let pm0 : phase-most r ≡ 1 = ap (λ x. cond (eqb x 3) 0 x) r1 in
+          let pm1 : 2 ≡ phase-most (suc r) = sym (ap (λ x. cond (eqb x 3) 0 x) s2) in
+          let tp0 : to-pat r ≡ 2 = ap (λ x. cond (eqb x 0) 3 (cond (eqb x 1) 2 1)) r1 in
+          let tp1 : 1 ≡ to-pat (suc r) = sym (ap (λ x. cond (eqb x 0) 3 (cond (eqb x 1) 2 1)) s2) in
+          elim h [
+            inl f ↦
+              let k = step_rests b addr v 1 0 omega (subst (λ x. Framed x 0 b v) pm0 f) in
+              (k.0, inl (subst (λ x. Framed x 0 b1 v1) pm1 k.1))
+            | inr f ↦
+              let k = step_starts b addr v 1 (subst (λ x. Framed 3 x b v) tp0 f) in
+              (k.0, inr (subst (λ x. Framed 3 x b1 v1) tp1 k.1))
+          ])
+        (λ ne1.
+          elim_bool (eqb (r % 4) 2)
+            (λ e2.
+              let r2 : r % 4 ≡ 2 = (eqb-eq-true_iff (r % 4) 2).0 e2 in
+              let s3 : suc r % 4 ≡ 3 = omega (r2) in
+              let pm0 : phase-most r ≡ 2 = ap (λ x. cond (eqb x 3) 0 x) r2 in
+              let pm1 : 0 ≡ phase-most (suc r) = sym (ap (λ x. cond (eqb x 3) 0 x) s3) in
+              let tp0 : to-pat r ≡ 1 = ap (λ x. cond (eqb x 0) 3 (cond (eqb x 1) 2 1)) r2 in
+              let pat : addr < 8192 = pattern (omega (r2)) in
+              elim h [
+                inl f ↦
+                  let k = step_rests b addr v 2 0 omega (subst (λ x. Framed x 0 b v) pm0 f) in
+                  (k.0, inl (subst (λ x. Framed x 0 b1 v1) pm1 (k.2 pat)))
+                | inr f ↦
+                  let k = step_starts b addr v 0 (subst (λ x. Framed 3 x b v) tp0 f) in
+                  (k.0, inl (subst (λ x. Framed x 0 b1 v1) pm1 (k.2 pat)))
+              ])
+            (λ ne2.
+              let r3 : r % 4 ≡ 3 =
+                omega ((eqb-eq-false_iff (r % 4) 0).0 ne0, (eqb-eq-false_iff (r % 4) 1).0 ne1,
+                  (eqb-eq-false_iff (r % 4) 2).0 ne2) in
+              let s0 : suc r % 4 ≡ 0 = omega (r3) in
+              let pm0 : phase-most r ≡ 0 = ap (λ x. cond (eqb x 3) 0 x) r3 in
+              let pm1 : 0 ≡ phase-most (suc r) = sym (ap (λ x. cond (eqb x 3) 0 x) s0) in
+              let tp0 : to-pat r ≡ 1 = ap (λ x. cond (eqb x 0) 3 (cond (eqb x 1) 2 1)) r3 in
+              let pat : addr < 8192 = pattern (omega (r3)) in
+              elim h [
+                inl f ↦
+                  let k = step_rests b addr v 0 0 omega (subst (λ x. Framed x 0 b v) pm0 f) in
+                  (k.0, inl (subst (λ x. Framed x 0 b1 v1) pm1 (k.2 pat)))
+                | inr f ↦
+                  let k = step_starts b addr v 0 (subst (λ x. Framed 3 x b v) tp0 f) in
+                  (k.0, inl (subst (λ x. Framed x 0 b1 v1) pm1 (k.2 pat)))
+              ])))
+
+even-after-p : (d : ℕ) → shows d ≡ true → shows (suc d) ≡ false
+even-after-p d h = eqb_no (bit_and (suc d) 1) 1 (λ e. omega (e, parity (suc d), odd-is d h))
+
+odd-after-p : (d : ℕ) → shows d ≡ false → shows (suc d) ≡ true
+odd-after-p d h =
+  let one : 1 ≡ bit_and (suc d) 1 = omega (parity (suc d), even-is d h) in
+  ap (λ (x : ℕ). eqb x 1) (sym one)
+
+abbrev TogetherPiece : (ℕ → ℕ) → (from d : ℕ) → Cart → Cart → Type 0
+TogetherPiece m from d c e =
+  (b : Mmc5) × (count : ℕ) × (c.board ≡ Board.Mmc5 b) × (e ≡ waiting c b count)
+  × InPiece (reads_done d) b c.vram
+  × (count + m (next_read d) ≤ m d + 2)
+  × (shows d ≡ true → from < d → (count ≡ 0) × (b.m2_idle ≡ 0))
+  × (shows d ≡ false → from + 1 < d → (count ≡ m d - m (d - 1)) × (b.m2_idle ≡ 0))
+
+one-step-piece :
+  (m : ℕ → ℕ) → Slow m → (from d : ℕ) (c e : Cart) (h : TogetherPiece m from d c e) →
+  clocked m d e ≡ waiting c h.0 (h.1 + (m (suc d) - m d))
+one-step-piece m slow from d c e h =
+  let count = h.1 in
+  let n = m (suc d) - m d in
+  let up = slow.0 (suc d) in
+  let reach : m (suc d) ≤ m (next_read d) =
+    elim_bool (shows d)
+      (λ on.
+        let there : d + 2 ≡ next_read d = sym (cond_on (shows d) (d + 2) (d + 1) on) in
+        let same : suc (suc d) ≡ d + 2 = omega in
+        omega (up, ap m same, ap m there))
+      (λ off.
+        let there : d + 1 ≡ next_read d = sym (cond_off (shows d) (d + 2) (d + 1) off) in
+        let same : suc d ≡ d + 1 = omega in
+        omega (ap m same, ap m there)) in
+  let few : count + n ≤ 2 = omega (h.5, reach, slow.0 d) in
+  ap (cart_beside n) h.3 ∙ beside_waits n count c h.0 few (in-piece-rendered (reads_done d) h.0 c.vram h.4)
+
+shows-on-piece :
+  (m : ℕ → ℕ) → Slow m → (from d : ℕ) (c e : Cart) (a : ℕ) → 1 ≤ d →
+  TogetherPiece m from d c e → shows d ≡ true →
+  TogetherPiece m from (suc d) (cart_ppu_addr c a) (cart_ppu_addr (clocked m d e) a)
+shows-on-piece m slow from d c e a h1 h on =
+  let b = h.0 in
+  let now = h.1 + (m (suc d) - m d) in
+  let is : c ≡ record c { board = Board.Mmc5 b } = λ i. record c { board = h.2 i } in
+  let still : cart_ppu_addr c a ≡ c =
+    ap (λ (x : Cart). cart_ppu_addr x a) is ∙ address_waits c b a ∙ sym is in
+  let with_steps : cart_ppu_addr (clocked m d e) a ≡ waiting c b now =
+    ap (λ (x : Cart). cart_ppu_addr x a) (one-step-piece m slow from d c e h)
+    ∙ address_waits c (waited b now) a in
+  let odd = odd-is d on in
+  let off = even-after-p d on in
+  let same : reads_done d ≡ reads_done (suc d) = omega (odd, h1) in
+  let first : d + 2 ≡ next_read d = sym (cond_on (shows d) (d + 2) (d + 1) on) in
+  let second : suc d + 1 ≡ next_read (suc d) =
+    sym (cond_off (shows (suc d)) (suc d + 2) (suc d + 1) off) in
+  let there : d + 2 ≡ suc d + 1 = omega in
+  let bound : now + m (next_read (suc d)) ≤ m (suc d) + 2 =
+    omega (h.5, slow.0 d, ap m first, ap m second, ap m there) in
+  let both : TogetherPiece m from (suc d) c (waiting c b now) =
+    ( b, now, h.2, refl
+    , subst (λ (r : ℕ). InPiece r b c.vram) same h.4
+    , bound
+    , λ on1 _. absurd (true≢false (sym on1 ∙ off))
+    , λ _ late.
+        let prev = h.6 on (omega (late)) in
+        let prev_d : suc d - 1 ≡ d = omega in
+        (omega (prev.0, ap m prev_d), prev.1)
+    ) in
+  subst (λ (x : Cart). TogetherPiece m from (suc d) x (cart_ppu_addr (clocked m d e) a)) (sym still)
+    (subst (λ (x : Cart). TogetherPiece m from (suc d) c x) (sym with_steps) both)
+
+reads-on-piece :
+  (m : ℕ → ℕ) → Slow m → (from : ℕ) (ciram : List ℕ) → ByteList ciram →
+  (d : ℕ) (c e : Cart) (a : ℕ) → 1 ≤ d → TogetherPiece m from d c e → a < 16384 →
+  shows d ≡ false → Placed d a →
+  (cart_ppu_read_val c a ciram ≡ cart_ppu_read_val (clocked m d e) a ciram)
+  × (patterned d ≡ false → cart_ppu_read_val c a ciram < 256)
+  × TogetherPiece m from (suc d) (cart_ppu_read_state c a) (cart_ppu_read_state (clocked m d e) a)
+reads-on-piece m slow from ciram bytes d c e a h1 h ha off place =
+  let b = h.0 in
+  let r = reads_done d in
+  let now = h.1 + (m (suc d) - m d) in
+  let c0 = record c { board = Board.Mmc5 b } in
+  let is : c ≡ c0 = λ i. record c { board = h.2 i } in
+  let with_steps : clocked m d e ≡ waiting c b now = one-step-piece m slow from d c e h in
+  let value : cart_ppu_read_val c a ciram ≡ cart_ppu_read_val (clocked m d e) a ciram =
+    ap (λ (x : Cart). cart_ppu_read_val x a ciram) is
+    ∙ sym (value_waits c b now a ciram)
+    ∙ ap (λ (x : Cart). cart_ppu_read_val x a ciram) (sym with_steps) in
+  let name : patterned d ≡ false → cart_ppu_read_val c a ciram < 256 = λ e1.
+    let above : 8192 ≤ a = place.1 e1 in
+    let high : 8192 ≤ bit_and a 16383 = omega (fits_bus a ha, above) in
+    subst (λ (x : Cart). cart_ppu_read_val x a ciram < 256) (sym is)
+      (names_small c b a ciram high (in-piece-holding r b c.vram h.4) bytes) in
+  let b1 = mmc5_ppu_read_step_board b a c.vram in
+  let c1 = cart_ppu_read_state c0 a in
+  let left : cart_ppu_read_state c a ≡ c1 = ap (λ (x : Cart). cart_ppu_read_state x a) is in
+  let left_too : cart_ppu_read_state (clocked m d e) a ≡ c1 =
+    ap (λ (x : Cart). cart_ppu_read_state x a) with_steps ∙ state_waits c b now a in
+  let even = even-is d off in
+  let pattern : 2 ≤ r % 4 → a < 8192 = λ e1.
+    let half : 4 ≤ (d - 1) % 8 = omega (e1, even, h1) in
+    place.0 ((leb-eq-true_iff 4 ((d - 1) % 8)).1 half) in
+  let k = frame-step-piece r b a c.vram h.4 pattern in
+  let next : suc r ≡ reads_done (suc d) = omega (even, h1) in
+  let on = odd-after-p d off in
+  let there : suc d + 2 ≡ next_read (suc d) =
+    sym (cond_on (shows (suc d)) (suc d + 2) (suc d + 1) on) in
+  let first : 1 ≤ suc d = omega in
+  let bound : 0 + m (next_read (suc d)) ≤ m (suc d) + 2 =
+    omega (slow.1 (suc d) first, ap m there) in
+  let none : b1.m2_idle ≡ 0 = k.0 in
+  let both : TogetherPiece m from (suc d) c1 c1 =
+    ( b1, 0, refl
+    , (λ i. record c1 { board = Board.Mmc5 (waited b1 (none i)) })
+    , subst (λ (x : ℕ). InPiece x b1 c1.vram) next k.1
+    , bound
+    , λ _ _. (refl, none)
+    , λ off1 _. absurd (true≢false (sym on ∙ off1))
+    ) in
+  ( value
+  , name
+  , subst (λ (x : Cart). TogetherPiece m from (suc d) x (cart_ppu_read_state (clocked m d e) a)) (sym left)
+      (subst (λ (x : Cart). TogetherPiece m from (suc d) c1 x) (sym left_too) both)
+  )
+
+follows-piece :
+  (m : ℕ → ℕ) → Slow m → (from : ℕ) (ciram : List ℕ) → ByteList ciram →
+  Follows (TogetherPiece m from) (clocked m) ciram
+follows-piece m slow from ciram bytes d c e a h1 _ h ha =
+  ( (λ on. shows-on-piece m slow from d c e a h1 h on)
+  , (λ off place. reads-on-piece m slow from ciram bytes d c e a h1 h ha off place))
+
+apart-piece :
+  (m : ℕ → ℕ) (x k : ℕ) (c e : Cart) → 1 ≤ x → 2 ≤ k →
+  ((d : ℕ) → m (d + 2) ≤ m d + 1) → ((d : ℕ) → m d ≤ m (suc d)) →
+  TogetherPiece m x (x + k) c e →
+  let last = (x + k - 1) % 2 in
+  e ≡ cart_beside (m (x + k) - m (x + k - last)) c
+apart-piece m x k c e _ hk two grows h =
+  let b = h.0 in
+  let last = (x + k - 1) % 2 in
+  elim_bool (shows (x + k))
+    (λ on.
+      let odd = odd-is (x + k) on in
+      let last0 : last ≡ 0 = omega (odd, hk) in
+      let e0 : x + k - last ≡ x + k = omega (last0) in
+      let zero_diff : m (x + k) - m (x + k - last) ≡ 0 =
+        omega (ap m e0) in
+      let res = h.6 on (omega (hk)) in
+      let same : h.1 ≡ b.m2_idle = res.0 ∙ sym res.1 in
+      h.3
+      ∙ (λ i. record c { board = Board.Mmc5 (waited b (same i)) })
+      ∙ (λ i. record c { board = sym h.2 i })
+      ∙ sym (cart_beside_none c)
+      ∙ ap (λ j. cart_beside j c) (sym zero_diff))
+    (λ off.
+      let even = even-is (x + k) off in
+      let last1 : last ≡ 1 = omega (even, hk) in
+      let res = h.7 off (omega (hk)) in
+      let tail_eq : h.1 ≡ m (x + k) - m (x + k - last) =
+        res.0 ∙ ap (λ j. m (x + k) - m (x + k - j)) (sym last1) in
+      let prev = x + k - 1 in
+      let e2 : suc (x + k) ≡ prev + 2 = omega (hk) in
+      let bound : 0 + h.1 ≤ 2 = omega (res.0, grows (x + k), two prev, ap m e2) in
+      let c_is : waiting c b 0 ≡ c =
+        (λ i. record c { board = Board.Mmc5 (waited b (sym res.1 i)) })
+        ∙ (λ i. record c { board = sym h.2 i }) in
+      let z_add : h.1 ≡ 0 + h.1 = omega in
+      h.3
+      ∙ ap (waiting c b) z_add
+      ∙ sym (beside_waits h.1 0 c b bound (in-piece-rendered (reads_done (x + k)) b c.vram h.4))
+      ∙ (λ i. cart_beside (tail_eq i) (c_is i)))
+
+mmc5-piece-dots :
+  (r : Region) (w n k : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  w ≤ (timing_spec r).cpu_div → StripReady p → 2 ≤ k → p.dot + k ≤ 257 →
+  InFrame c → ByteList p.ciram → p.addr_latch < 256 → p.bg.latch_nt < 256 →
+  let res = iter_dot k p c vid in
+  let last = (p.dot + k - 1) % 2 in
+  let tail = given r w (n + k) - given r w (n + k - last) in
+  woven_dot (λ j. between r w (n + j)) k p c vid ≡ (res.0, cart_beside tail res.1, res.2)
+mmc5-piece-dots r w n k p c vid hw hready hk hfits frame ciram ha hn =
+  let x = p.dot in
+  let m = piece_given r w n x in
+  let slow = piece-given-slow r w n x hw in
+  let b = frame.0 in
+  let init_bound : b.m2_idle + m (next_read x) ≤ m x + 2 =
+    elim_bool (shows x)
+      (λ on.
+        let nr : next_read x ≡ x + 2 = cond_on (shows x) (x + 2) (x + 1) on in
+        omega (frame.3, piece-given-two r w n x x hw, ap m nr))
+      (λ off.
+        let nr : next_read x ≡ x + 1 = cond_off (shows x) (x + 2) (x + 1) off in
+        let e2 : suc (x + 1) ≡ x + 2 = omega in
+        omega (frame.3, piece_given_grows r w n x (x + 1), piece-given-two r w n x x hw, ap m nr, ap m e2)) in
+  let init : TogetherPiece m x x c c =
+    ( b, b.m2_idle, frame.1
+    , (λ i. record c { board = frame.1 i })
+    , in-piece-start (reads_done x) b c.vram frame.2
+    , init_bound
+    , λ _ lt. absurd (omega (lt))
+    , λ _ lt. absurd (omega (lt))
+    ) in
+  let quiet : (eqb x 1 && p.spr.counting_reset_pending) ≡ false =
+    (λ i. eqb x 1 && hready.4 i) ∙ and_false (eqb x 1) in
+  let fetch : Fetching p x p = fetching_from p x hready.5 hready.3 refl ha hn quiet in
+  let w_res =
+    walk (TogetherPiece m x) (clocked m) p.ciram (follows-piece m slow x p.ciram ciram)
+      (Fetching p) k x hready.1 (omega (hfits))
+      (λ d q v l1 l2 hf. seen-asks p d q v hready.0 (omega (hready.1, l1)) (omega (l2, hfits)) hf)
+      p c c vid init fetch in
+  let res = iter_dot k p c vid in
+  let last = (x + k - 1) % 2 in
+  let e_end : n + (x + k - x) ≡ n + k = omega in
+  let e_prev : n + (x + k - last - x) ≡ n + k - last = omega (hk) in
+  let tail_eq : m (x + k) - m (x + k - last) ≡ given r w (n + k) - given r w (n + k - last) =
+    λ i. given r w (e_end i) - given r w (e_prev i) in
+  let s1_eq : (woven_dot (λ j. clocked m (x + j)) k p c vid).1
+      ≡ cart_beside (given r w (n + k) - given r w (n + k - last)) res.1 =
+    apart-piece m x k res.1 (woven_dot (λ j. clocked m (x + j)) k p c vid).1 hready.1 hk
+      (λ d. piece-given-two r w n x d hw) (piece_given_grows r w n x) w_res.0.2
+    ∙ ap (λ j. cart_beside j res.1) tail_eq in
+  let own_eq : (j : ℕ) → clocked m (x + j) ≡ between r w (n + j) = piece_clocked_eq r w n x in
+  (λ i. woven_dot (λ j. sym (own_eq j) i) k p c vid)
+  ∙ (λ i. (w_res.0.0 i, s1_eq i, w_res.0.1 i))
+
+-- Full tick-level equivalence (with I/O latch decay) for an MMC5 mid-line piece.
+pub mmc5_piece :
+  (r : Region) (w n k : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  w ≤ (timing_spec r).cpu_div → StripReady p → 2 ≤ k → p.dot + k ≤ 257 →
+  InFrame c → ByteList p.ciram → p.addr_latch < 256 → p.bg.latch_nt < 256 →
+  let res = iter_tick k p c vid in
+  let last = (p.dot + k - 1) % 2 in
+  let tail = given r w (n + k) - given r w (n + k - last) in
+  woven_tick (λ j. between r w (n + j)) k p c vid ≡ (res.0, cart_beside tail res.1, res.2)
+mmc5_piece r w n k p c vid hw hready hk hfits frame ciram ha hn =
+  let own : ℕ → Cart → Cart = λ j. between r w (n + j) in
+  let last = (p.dot + k - 1) % 2 in
+  let tail = given r w (n + k) - given r w (n + k - last) in
+  let hidle = settled_is_idle p hready.5 in
+  let fades : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ y. (decay_dots (0 + k) y.0, y.1, y.2) in
+  let ends : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ y. (y.0, cart_beside tail y.1, y.2) in
+  let w_dots = mmc5-piece-dots r w n k p c vid hw hready hk hfits frame ciram ha hn in
   let t_eq : iter_tick k p c vid ≡ fades (iter_dot k p c vid) =
     ap (λ x. iter_tick k x c vid) (sym (decay_dots_zero p))
     ∙ ticks_are_dots k 0 p c vid hidle in
