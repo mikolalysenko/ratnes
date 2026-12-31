@@ -43,7 +43,7 @@ Verified:
 - [ ] Equal state keys give equal futures, as a theorem and not only as a test.
 - [x] `cycle` computes the specification needed for R1 and exact search (#11): `CPU7/8`
       (`cpu_clock_eq_fn`, `Cpu::sync`, `monitor.rt`, plus all 105 unofficial opcodes via
-      `unoff`/`batch3` and a standalone Lean 4 export covering all `256/256` opcodes), `NES9`
+      `unoff`/`batch3`, for cycles with RDY high and no reset or interrupt asked for or pending, and a standalone Lean 4 export covering all `256/256` opcodes), `NES9`
       (`cycle_sem`, `exec_sem`, `ok_state`), `93` specified PPU functions (machine + savestate
       codec), and `R1Console.lower`/`.exact` discharge all chip premises on `main`.
 
@@ -67,14 +67,14 @@ checks it on every push, and `tests/test_rules.py` keeps a crate from quietly lo
 |---|---|---:|---:|
 | `crates/cpu` | `pins`, `clock`, reset and power-on, the savestate codec: for every CPU state, bus byte and line level | 168 | 0 |
 | `crates/apu` | `clock`, `write`, `read_status`, `irq`, the DMC's request and supply, `levels`, reset, the codec | 138 | 0 |
-| `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 2768 | 0 |
+| `crates/cart` | The iNES and NES 2.0 parser for every byte string; every board's reads, writes, clock and IRQ | 2770 | 0 |
 | `crates/movie` | The `.rnm` and FM2 parsers for every input; SHA-256, MD5, base64; the time arithmetic | 104 | 0 |
 | `crates/ppu` | `tick`, the eight registers' reads and writes, `nmi`, reset, the codec: for every PPU state and cartridge | 256 | 0 |
 | `crates/nes` | `cycle`, `run_frame`, `power_on`, the bus, DMA, the controller ports, `save`, `load`, `restore`, `key`: for every console state, cartridge and input | 154 | 0 |
-| `crates/quick` | `run_frame` by whole blocks of instructions: for every console state, cartridge and input | 288 | 0 |
+| `crates/quick` | `run_frame` by whole blocks of instructions: for every console state, cartridge and input | 309 | 0 |
 | `crates/search` | The 128-bit hash, the table of seen states, the search tree, the beam's heap | 31 | 0 |
 | `crates/exact` | Exact breadth-first search, prefix replay, and its edge-replaying certificate checker | 93 | 0 |
-| `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge (`R1Console`, `R1Boundary`), RLFT v1/v2/v3 certificate checkers, and `--joint` contract-book verifier | 1190 | 0 |
+| `crates/lift` | The lifted machine **L**, proved interpreter, bit-level abstract step, R1 console discharge (`R1Console`, `R1Boundary`), RLFT v1/v2/v3 certificate checkers, and `--joint` contract-book verifier | 1193 | 0 |
 
 Proving the CPU total found a bug that no test had: the savestate loader refused a state saved
 in the last cycle of an eight-cycle instruction.
@@ -88,7 +88,7 @@ carries `ensures sem`, and the checker proves the code computes exactly that.
 |---|---|---|
 | `crates/apu` | Channel and frame clocks, register reads and writes, audio output, and all 27 codec functions in `state.rt`. `ObsEq` omits 56 of 104 fields and the sample byte. | |
 | `crates/cart` | Every board's reads, writes and registers (49 board modules covering 607 mapper numbers: NROM, MMC1/SNROM, UxROM, CNROM, AxROM, MMC2/MMC4, MMC3/MMC6, MMC5, Color Dreams, CPROM, VRC2/VRC4, BNROM, NINA-001/002, GxROM, FME-7, Camerica, Action 53, Mapper 78, TxSROM, UNROM-180, the single-latch boards, the register-file boards, the nametable-banking boards, the Bandai boards with serial EEPROMs, the boards with registers around an MMC3, the multicarts that choose whole games at once, NES-EVENT, the disk system's games on cartridges, the multicarts with one latch, those with an outer register, two modules of those around an MMC3, clones of the MMC3, J.Y. Company's ASIC, boards around a VRC2 or VRC4, the 8025 and the AA6023, boards with a counter of their own, boards that switch CHR RAM by themselves, multicarts around an MMC1, boards of one game or multicart, boards with several chips in one, MMC3 boards with more memory for the PPU, MMC3 boards with a flash chip or an ADPCM queue, the VRC5, boards that choose tiles by the PPU's last reads, a PIC16C54 that runs its own program, copiers' RAM cartridges, the Famicom Disk System, the experimental boards), the sound chips of the Namco 163, VRC6, VRC7, Sunsoft 5B and MMC5, nametable mapping, the header parsers, `Cart::new` (board selection and ROM preservation); `save`, `key` and `load` against a written encoding ([semantics-cart.md](semantics-cart.md)) | The codec theorems assume each RAM is under 2^32 bytes |
-| `crates/cpu` | All **256 / 256 opcodes** (151 official + 105 unofficial including `JAM`/unstable, proved against the code's bit tricks); decode tables and exact bus pins for all 256 opcodes; `save`, `key` and `load` with round-trip and key injectivity; `CPU7/8` clock function (`cpu_clock_eq_fn`), `Cpu::sync`, sequencer monitor (`monitor.rt`), interrupt polling, vector hijacking, stalled-run grant equivalence, and core range preservation ([semantics-cpu.md](semantics-cpu.md)); independent zero-Mathlib Lean 4 export passing `51,200 / 51,200` SingleStepTests cases ([lean.md](lean.md)) | `cpu_clock_eq_fn` bundles official opcodes; unofficial opcodes are specified via separate `Cpu::clock` contracts (`unoff`, `batch3`) |
+| `crates/cpu` | All **256 / 256 opcodes** (151 official + 105 unofficial including `JAM`/unstable, proved against the code's bit tricks); decode tables and exact bus pins for all 256 opcodes; `save`, `key` and `load` with round-trip and key injectivity; `CPU7/8` clock function (`cpu_clock_eq_fn`), `Cpu::sync`, sequencer monitor (`monitor.rt`), interrupt polling, vector hijacking, stalled-run grant equivalence, and core range preservation ([semantics-cpu.md](semantics-cpu.md)); independent zero-Mathlib Lean 4 export passing `51,200 / 51,200` SingleStepTests cases ([lean.md](lean.md)) | `cpu_clock_eq_fn` bundles official opcodes; unofficial opcodes are specified via separate `Cpu::clock` contracts (`unoff`, `batch3`), for cycles with RDY high and no reset or interrupt asked for or pending |
 | `crates/ppu` | `93` specified functions (`74` machine functions across `palette`, `timing`, `background`, `sprites`, `registers`, `Ppu::tick`/reset/NMI/pixel output, plus all `19` savestate codec functions `save`, `key`, `load` with `PpuValid`/`PpuKeyValid`, round-trip, and `KeyEq` key injectivity with no preconditions); `20+` proved theorem groups (NTSC 89,342/89,341-dot frames, PAL/Dendy 106,392-dot frames, VBlank set only at `(vblank_start_line, 1)`, NMI rise/fall, warm-up lock, board-generic ROM & board invariance, pre-render-to-VBL bounds; [semantics-ppu.md](semantics-ppu.md)) | |
 | `crates/nes` | The clock, controller ports, DMA unit (all 18 methods), memory map; `NES9` devices & power-on (`get_first`, `dot_offset`), `cycle_sem`, `exec_sem`, `ok_state`, NROM cycle range preservation, opt-in `nes::watch::frame` observer, Vs. System panel (`Vs.antt`); `70` exported console theorems ([semantics-nes.md](semantics-nes.md)) | |
 | `crates/movie` | `.rnm` and FM2 parsers and writers proved equal to written codecs, with exact `.rnm` and FM2 round-trip theorems; exact time arithmetic (`crystal_hz`, `from_master`, `for_region`, `millis_truncated`) and `h:mm:ss.mmm` formatter (`format_hms_ms`) with canonical rational uniqueness, truncation bounds, and formatter round-trip/injectivity ([semantics-movie.md](semantics-movie.md)) | SHA-256 and MD5 compression/digest functions are total and tested only |
@@ -154,7 +154,8 @@ Some other functional facts are proved as well:
 
 What is not proved yet: that equal state keys give equal futures. `cycle` computes the written
 specification of the console (`ensures cycle_sem`), with `cpu_clock_eq_fn` bundling official
-opcodes and the 105 unofficial opcodes specified by separate contracts on `Cpu::clock`
+opcodes and the 105 unofficial opcodes specified by separate contracts on `Cpu::clock`, all of
+which `cycle` promises too
 ([design](design.md#why-rattle-and-how-the-proofs-attach)).
 
 ## Tested

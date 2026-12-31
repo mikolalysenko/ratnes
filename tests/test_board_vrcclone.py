@@ -169,14 +169,16 @@ class VrcCloneBoard(BoardCase):
         self.assertEqual(got, ["0F", "FF"])
 
     def test_ram(self):
-        """Some boards have RAM that nothing turns off, the others the VRC4's switch."""
+        """Some boards have RAM that nothing turns off, the others the VRC4's switch. Its decoder "only decodes RAM
+        from $6000-$6FFF" (https://www.nesdev.org/wiki/VRC2_and_VRC4), which 384's page has for that board, too.
+        The pages of the other clones say nothing of it. UNPINNED."""
         for mapper in (252, 253, 544):
             self.assertEqual(self.run_cmds(self.image(mapper, prg_ram_shift=7), ["w 6100 5A", "r 6100"]), ["5A"])
         for mapper in (298, 384, 398, 447, 448, 520):
             with self.subTest(mapper=mapper):
                 got = self.run_cmds(self.image(mapper, prg_ram_shift=5), ["w 6100 77", "r 6100"] + on(mapper) + [
                     "r 6100", "w 6100 5A", "r 6100", "r 6900", "r 7100"])
-                self.assertEqual(got, ["--", "00", "5A", "5A", "--" if mapper == 384 else "5A"])
+                self.assertEqual(got, ["--", "00", "5A", "5A", "--"])
         for mapper in (183, 525, 542):
             got = self.run_cmds(self.image(mapper, prg_ram_shift=7), on(mapper) + ["w 6100 5A", "r 6100"])
             self.assertNotEqual(got, ["5A"])

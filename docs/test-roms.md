@@ -135,8 +135,8 @@ Of the 104 ROMs that previously had no verdict recorded:
      `$2002` warm-up wait and relies on that first write landing. Per
      `https://www.nesdev.org/wiki/PPU_power_up_state`, every standard 2C02/2C07 PPU ignores
      `$2000` until pre-render dot 1 (~29,658 cycles), so a cold-booted NES-001 (`--ppu-warmup on`,
-     ratnes default) genuinely hangs on a solid screen; original Famicom (RC-delayed CPU `/RST`),
-     NES-101, and flashcart menus start with a pre-warmed PPU (`--ppu-warmup off`), under which
+     ratnes default) genuinely hangs on a solid screen; an original Famicom (RC-delayed CPU `/RST`)
+     and the menu of a flash cartridge start with a PPU that is past it (`--ppu-warmup off`), under which
      `scroll.nes` passes. Both parameter verdicts are tested in `tests/test_host.py`.
 
 ### Previously failing ROMs (now passing)

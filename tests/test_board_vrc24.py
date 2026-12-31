@@ -117,10 +117,11 @@ class Vrc24Tests(unittest.TestCase):
 
     def test_vrc4_prg_swap_wram_mirroring_and_9bit_chr(self):
         # Mapper 23 submapper 1 = VRC4f (A0=A0, A1=A1).
-        # 16 x 8 KiB PRG, 304 x 1 KiB CHR (>256 to pin 9-bit CHR; multiple of 8 KiB), 8 KiB PRG RAM.
+        # 16 x 8 KiB PRG, 304 x 1 KiB CHR (>256 to pin 9-bit CHR; multiple of 8 KiB), 2 KiB PRG RAM,
+        # which is the size that the enable bit works on.
         prg = _make_vrc24_prg(16)
         chr_data = tagged_banks(304, 1024, seed=7)
-        img = nes2(prg, chr_data=chr_data, mapper=23, submapper=1, prg_ram_shift=7)
+        img = nes2(prg, chr_data=chr_data, mapper=23, submapper=1, prg_ram_shift=5)
 
         out = self.check_cmds(img, [
             # NES 2.0 VRC4 starts with PRG RAM disabled -> open bus.
@@ -257,6 +258,26 @@ class Vrc24Tests(unittest.TestCase):
                 path = self.write_rom(img, name)
                 done = subprocess.run([STATECHECK, "roundtrip", path, "200", "3"], capture_output=True, text=True)
                 self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_vrc4_prg_ram_of_2k_is_switched_and_of_8k_is_not(self):
+        """The VRC4 decodes $6000-$6FFF for its RAM, with an enable bit in $9002. "Boards that bypass the VRC4's own
+        signal and map the 8 KiB PRG RAM by its own have the bit nonfunctional."
+        https://www.nesdev.org/wiki/VRC2_and_VRC4"""
+        prg = _make_vrc24_prg(4)
+        cmds = [
+            "w 9008 01", "w 6123 5A", "r 6123", "r 6923", "r 7123",
+            "w 7123 A5", "r 6123",
+            "w 9008 00", "r 6123", "w 6123 11",
+            "w 9008 01", "r 6123",
+        ]
+        # Mapper 23, submapper 2 (VRC4e): its A2 and A3 are the chip's two register lines.
+        for shift, expected in (
+            (5, ["5A", "5A", "--", "5A", "--", "5A"]),
+            (7, ["5A", "00", "00", "5A", "5A", "11"]),
+        ):
+            with self.subTest(size=64 << shift):
+                img = nes2(prg, mapper=23, submapper=2, prg_ram_shift=shift)
+                self.assertEqual(self.check_cmds(img, cmds), expected)
 
 
 if __name__ == "__main__":

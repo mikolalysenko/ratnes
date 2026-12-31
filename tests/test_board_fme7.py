@@ -104,6 +104,16 @@ class Fme7Tests(unittest.TestCase):
             "C3",
         ])
 
+    def test_the_enable_bit_needs_a_pin_on_the_ram(self):
+        """"The enable bit is NOT functional with 2048x8, 32768x8, and 524288x8 RAMs, because those RAMs don't have
+        a +CE input." https://www.nesdev.org/wiki/Sunsoft_FME-7"""
+        prg = _make_fme7_prg(4)
+        cmds = ["w 8000 08", "w A000 C0", "w 6010 12", "w A000 40", "r 6010", "w 6010 34", "w A000 C0", "r 6010"]
+        for shift, pin in ((5, False), (7, True), (8, True), (9, False), (11, True), (13, False)):
+            with self.subTest(size=64 << shift):
+                img = nes2(prg, mapper=69, prg_ram_shift=shift)
+                self.assertEqual(self.check_cmds(img, cmds), ["--", "12"] if pin else ["12", "34"])
+
     def test_fme7_irq_16bit_downcounter_and_savestate(self):
         prg = _make_fme7_prg(4)
         chr_data = tagged_banks(16, 1024, seed=2)

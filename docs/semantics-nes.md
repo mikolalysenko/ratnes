@@ -598,7 +598,8 @@ functional `ensures sem` contract:
   2. `cw2 ≡ pins1.write` (discharged via `perform_bus_access`'s `pins_exact` clause and
      `cpu_pins_exact_eq` on `BusOwner::Cpu`, and by irrelevance of `cw2` on all four DMA
      owners),
-  3. `CpuClockOf b.0.cpu b.2 b.3 cpu_next` (all ten components from `Cpu::clock`).
+  3. `CpuClockOf b.0.cpu b.2 b.3 cpu_next` (every `ensures` clause of `Cpu::clock`, thirteen
+     components).
   `exec_sem` on `Nes::run_frame` strengthens automatically because `nes_cycle_step` wraps
   `nes_cycle_post`.
 - **Pointwise canonical corollary (`nes_cycle_post_to_step_core`)**: exported in
@@ -691,6 +692,21 @@ positions 7, 8 and 9, after its original seven components. These
 are the hypotheses used by `ClockFn.cpu_clock_eq_fn`. A held fetch
 can see a DMA byte that would be an unofficial instruction if
 executed. The guard on the byte applies only to a granted fetch.
+
+Positions 10, 11 and 12 are `unoff`, `batch3` and `jammed`. So a cycle
+of the console also promises what the processor does with an opcode
+that the 6502's manual doesn't name, if RDY is high and no reset or
+interrupt is asked for or pending, and what it does once a JAM has
+stopped it, if RDY is high and no reset is asked for. In general it
+stays open what such an opcode does while an interrupt is asked for or
+pending, or in a write with RDY low: `live` and `rdy_write` ask for an
+official one.
+
+For the cycles of `cpu::block`, whose opcodes are all official,
+[`ClockHolds`](../crates/cpu/specs/ClockHolds.antt) proves these three
+from `cpu_clock_fn` like the rest: no byte is an opcode of both kinds,
+and where both kinds use the same addressing mode and operation (NOP,
+and `SBC` with an immediate operand) both say the same of a cycle.
 
 ### Observing the CPU clock
 

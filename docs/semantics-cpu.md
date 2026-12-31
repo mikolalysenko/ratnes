@@ -41,7 +41,7 @@ changes.
 | [`specs/Block.antt`](../crates/cpu/specs/Block.antt) | 3 | 439 | What a run of whole instructions means: plain memory (`plain`, `read`, `takes`), a cycle on it (`step`, `steps`), where a run may begin (`may_start`) and what `block::run` promises (`Runs`). |
 | [`specs/BlockStage.antt`](../crates/cpu/specs/BlockStage.antt) | 3 | 490 | The same cycles on a `Core`, for the contracts of the functions inside `block.rt`. Other crates need only `Block`. |
 | [`specs/BlockStir.antt`](../crates/cpu/specs/BlockStir.antt) | 3 | 233 | What `stir.rt` promises: that the rounds of a waiting loop, taken at once, leave what they leave one by one. |
-| [`specs/ClockHolds.antt`](../crates/cpu/specs/ClockHolds.antt) | 3 | 711 | The converse of `ClockFn`: what `cpu_clock_fn` gives keeps every promise of `Cpu::clock`, for the cycles that a run of `Block` may have. |
+| [`specs/ClockHolds.antt`](../crates/cpu/specs/ClockHolds.antt) | 3 | 976 | The converse of `ClockFn`: what `cpu_clock_fn` gives keeps every promise of `Cpu::clock`, for the cycles that a run of `Block` may have. |
 | [`specs/Plain.antt`](../crates/cpu/specs/Plain.antt) | 3 | 204 | Plain memory by where an access goes, for a caller that has to say what its map holds. |
 | [`specs/Codec.antt`](../crates/cpu/specs/Codec.antt) | Codec | 101 | Reusable binary codec primitives (copied verbatim from `crates/apu`). |
 | [`specs/StateCodec.antt`](../crates/cpu/specs/StateCodec.antt) | Codec | 170 | Savestate and key codec specification for `Cpu`. |
