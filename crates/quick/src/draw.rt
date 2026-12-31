@@ -299,14 +299,22 @@ fn border(ppu: &Ppu, line: u16, video: &mut Video)
     }
 }
 
-// Trial: pieces of a line (`strip`).
+// Pieces of a line (`strip`).
 
-fn set(codes: &mut [u8; 288], at: usize, eight: u8x8) {
+#[inline(always)]
+fn set(codes: &mut [u8; 288], at: usize, eight: u8x8)
+    requires room { at + 8 ≤ 288 }
+    ensures sem { specs.Each codes.new (specs.over at (specs.at eight) (specs.at codes.old)) }
+{
     eight.copy_to_slice(&mut codes[at..]);
 }
 
 /// The sixteen pixels that the background's shift registers hold, from `at` on.
-pub fn held_from(ppu: &Ppu, at: usize, back: &mut [u8; 288]) {
+/// https://www.nesdev.org/wiki/PPU_rendering
+pub fn held_from(ppu: &Ppu, at: usize, back: &mut [u8; 288])
+    requires room { at + 16 ≤ 288 }
+    ensures sem { specs.HeldFrom ppu.now at back.old back.new }
+{
     let b = &ppu.bg;
     set(back, at, held(
         (b.shift_pat_lo >> 8) as u8, (b.shift_pat_hi >> 8) as u8,
@@ -316,13 +324,24 @@ pub fn held_from(ppu: &Ppu, at: usize, back: &mut [u8; 288]) {
 }
 
 /// The last eight of them.
-pub fn held_low(ppu: &Ppu, at: usize, back: &mut [u8; 288]) {
+/// https://www.nesdev.org/wiki/PPU_rendering
+pub fn held_low(ppu: &Ppu, at: usize, back: &mut [u8; 288])
+    requires room { at + 8 ≤ 288 }
+    ensures sem {
+        specs.Each back.new (specs.over at (specs.code (specs.held_right ppu.now)) (specs.at back.old))
+    }
+{
     let b = &ppu.bg;
     set(back, at, held(b.shift_pat_lo as u8, b.shift_pat_hi as u8, b.shift_at_lo as u8, b.shift_at_hi as u8));
 }
 
 /// The sprite of slot `i` from pixel `at` on, in front of those that are there.
-pub fn unit(ppu: &Ppu, i: usize, at: u16, front: &mut [u8; 288]) {
+/// https://www.nesdev.org/wiki/PPU_sprite_priority
+pub fn unit(ppu: &Ppu, i: usize, at: u16, front: &mut [u8; 288])
+    requires slot { i < 8 }
+    requires room { at + 8 ≤ 288 }
+    ensures sem { specs.Each front.new (λ j. specs.unit_over ppu.now i at j (specs.at front.old j)) }
+{
     let lo = ppu.spr.pat_lo[i];
     let hi = ppu.spr.pat_hi[i];
     if lo == 0 && hi == 0 {
@@ -336,7 +355,16 @@ pub fn unit(ppu: &Ppu, i: usize, at: u16, front: &mut [u8; 288]) {
 }
 
 /// Hides what `$2001` hides in the `n` columns from `x` on.
-fn cover(ppu: &Ppu, x: u16, n: u16, back: &mut [u8; 288], from: usize, front: &mut [u8; 288]) {
+/// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+fn cover(ppu: &Ppu, x: u16, n: u16, back: &mut [u8; 288], from: usize, front: &mut [u8; 288])
+    requires room { (x + n ≤ 256) × (from + n ≤ 288) × (n ≤ 288) }
+    ensures back_ok {
+        (j : ℕ) → j < n → specs.at back.new (from + j) ≡ specs.back_on ppu.now (specs.at back.old (from + j)) (x + j)
+    }
+    ensures front_ok {
+        (j : ℕ) → j < n → specs.at front.new j ≡ specs.sprites_on ppu.now (specs.at front.old j) (x + j)
+    }
+{
     if ppu.mask_out & 0x08 == 0 {
         *back = [0; 288];
     }
@@ -344,7 +372,7 @@ fn cover(ppu: &Ppu, x: u16, n: u16, back: &mut [u8; 288], from: usize, front: &m
         *front = [0; 288];
     }
     let mut j: u16 = 0;
-    while x + j < 8 && j < n {
+    while j < n && x + j < 8 {
         if ppu.mask_out & 0x02 == 0 {
             back[from + j as usize] = 0;
         }
@@ -356,7 +384,13 @@ fn cover(ppu: &Ppu, x: u16, n: u16, back: &mut [u8; 288], from: usize, front: &m
 }
 
 /// Whether sprite 0 meets the background in the first `n` pixels, of which the first is column `x`.
-fn meets(x: u16, n: u16, back: &[u8; 288], from: usize, front: &[u8; 288]) -> bool {
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+fn meets(x: u16, n: u16, back: &[u8; 288], from: usize, front: &[u8; 288]) -> bool
+    requires room { (x + n ≤ 256) × (from + n ≤ 288) × (n ≤ 288) }
+    ensures sem {
+        result ≡ specs.hits_in x n (λ j. specs.at back.now (from + j)) (specs.at front.now)
+    }
+{
     let mut j: u16 = 0;
     while j < n {
         if front[j as usize] & 0x20 != 0 && back[from + j as usize] != 0 && x + j < 255 {
@@ -367,17 +401,20 @@ fn meets(x: u16, n: u16, back: &[u8; 288], from: usize, front: &[u8; 288]) -> bo
     false
 }
 
-/// The pixels of `n` dots from dot `dot` on. `first` is the colour that the first of them shows, `way` has the
-/// three pixels that come after it, and `back` (from `from` on) and `front` have those that the dots capture.
-pub fn piece(
-    ppu: &mut Ppu, dot: u16, n: u16, first: u8, way: &[u8; 3], back: &mut [u8; 288], from: usize,
-    front: &mut [u8; 288], video: &mut Video,
-) {
-    let x = dot - 1;
-    cover(ppu, x, n, back, from, front);
-    if ppu.spr.is_zero[0] && !ppu.sprite0_hit && n > 1 && meets(x, n - 1, back, from, front) {
-        ppu.sprite0_hit = true;
+/// Combines `way` (the three pixels already queued) with `n` pixels of `back` and `front` into palette
+/// addresses, 16 pixels at a time.
+/// https://www.nesdev.org/wiki/PPU_sprite_priority
+fn mix_piece(n: u16, way: &[u8; 3], back: &[u8; 288], from: usize, front: &[u8; 288]) -> [u8; 304]
+    requires room { (1 ≤ n) × (n ≤ 256) × (from ≤ 14) }
+    ensures way_ok {
+        (specs.at result 1 ≡ specs.at way.now 0)
+        × (specs.at result 2 ≡ specs.at way.now 1)
+        × (specs.at result 3 ≡ specs.at way.now 2)
     }
+    ensures mixed_ok {
+        (j : ℕ) → j < n → specs.at result (4 + j) ≡ specs.mix_code (specs.at back.now (from + j)) (specs.at front.now j)
+    }
+{
     let mut codes = [0u8; 304];
     codes[1] = way[0];
     codes[2] = way[1];
@@ -389,9 +426,46 @@ pub fn piece(
         mixed(behind, before).copy_to_slice(&mut codes[4 + j..]);
         j += 16;
     }
+    codes
+}
+
+/// The black edge of the PAL picture on columns `from..to` of line `line`.
+/// https://www.nesdev.org/wiki/PAL_video
+fn border_piece(ppu: &Ppu, line: u16, from: u16, to: u16, video: &mut Video)
+    requires inside { (line < 240) × (from ≤ to) × (to ≤ 256) }
+    ensures sem { specs.Span line from to (specs.border_value ppu.now line video.old) video.old video.new }
+    ensures len { length video.new.pixels ≡ 61440 }
+{
+    match ppu.region {
+        Region::Ntsc => return,
+        _ => {}
+    }
+    if line > 0 && from >= 2 && to <= 254 {
+        return;
+    }
+    let base = line as usize * 256;
+    let mut x = from as usize;
+    while x < to as usize {
+        if line == 0 || x < 2 || x >= 254 {
+            video.pixels[base + x] = 0x000F;
+        }
+        x += 1;
+    }
+}
+
+/// Writes the pixels shown in dots `dot..dot + n` to the screen, 16 at a time, without the PAL edge.
+/// https://www.nesdev.org/wiki/PPU_rendering#Preface
+fn paint_piece(ppu: &Ppu, dot: u16, n: u16, first: u8, codes: &[u8; 304], video: &mut Video)
+    requires inside { (ppu.now.scanline < 240) × (1 ≤ dot) × (1 ≤ n) × (dot + n ≤ 257) }
+    requires small { (i : ℕ) → 1 ≤ i → i < n → specs.at codes.now i < 32 }
+    ensures sem {
+        specs.Span ppu.now.scanline (dot - 5) (dot + n - 5)
+            (specs.piece_paint_value ppu.now dot first (specs.at codes.now)) video.old video.new
+    }
+    ensures len { length video.new.pixels ≡ 61440 }
+{
     let colors = colors(ppu);
     let y = ppu.scanline;
-    // Column `dot - 5` is pixel 0.
     let mut i: usize = if dot < 5 { (5 - dot) as usize } else { 0 };
     let base = y as usize * 256;
     if i == 0 {
@@ -405,16 +479,52 @@ pub fn piece(
             shown.copy_to_slice(&mut video.pixels[at..]);
         } else {
             let some = shown.to_array();
+            let rem = n as usize - i;
             let mut k: usize = 0;
-            while i + k < n as usize {
+            while k < rem {
                 video.pixels[at + k] = some[k];
                 k += 1;
             }
         }
         i += 16;
     }
+}
+
+/// The pixels of `n` dots from dot `dot` on. `first` is the colour that the first of them shows, `way` has the
+/// three pixels that come after it, and `back` (from `from` on) and `front` have those that the dots capture.
+/// https://www.nesdev.org/wiki/PPU_rendering#Preface
+pub fn piece(
+    ppu: &mut Ppu, dot: u16, n: u16, has_zero: bool, first: u8, way: &[u8; 3], back: &mut [u8; 288],
+    from: usize, front: &mut [u8; 288], video: &mut Video,
+)
+    requires inside { (ppu.old.scanline < 240) × (1 ≤ dot) × (1 ≤ n) × (dot + n ≤ 257) × (from ≤ 14) }
+    requires small_way {
+        (specs.at way.now 0 < 32) × (specs.at way.now 1 < 32) × (specs.at way.now 2 < 32)
+    }
+    requires small_back { (j : ℕ) → j < n → specs.at back.old (from + j) < 16 }
+    requires zero { (has_zero ≡ false) → specs.NoZeroIn n front.old }
+    ensures sem {
+        ppu.new ≡ specs.piece_ppu ppu.old dot n way.now back.old front.old from
+    }
+    ensures screen {
+        specs.Span ppu.old.scanline (dot - 5) (dot + n - 5)
+            (specs.piece_value ppu.old dot first
+                (specs.piece_code ppu.old dot way.now back.old front.old from))
+            video.old video.new
+    }
+    ensures len { length video.new.pixels ≡ 61440 }
+{
+    let x = dot - 1;
+    cover(ppu, x, n, back, from, front);
+    if has_zero && !ppu.sprite0_hit && n > 1 && meets(x, n - 1, back, from, front) {
+        ppu.sprite0_hit = true;
+    }
+    let codes = mix_piece(n, way, back, from, front);
+    paint_piece(ppu, dot, n, first, &codes, video);
+    let from_x = dot.saturating_sub(5);
+    let to_x = (dot + n).saturating_sub(5);
+    border_piece(ppu, ppu.scanline, from_x, to_x, video);
     let n = n as usize;
     ppu.pixel.color = palette::grey(palette::read_color(&ppu.palette, codes[n] as u16, 0), ppu.pixel.mask);
     ppu.pixel.out = [codes[n + 1], codes[n + 2]];
-    border(ppu, y, video);
 }

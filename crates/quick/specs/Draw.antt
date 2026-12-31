@@ -15,17 +15,21 @@ from Rattle.cart.types use Cart
 from Rattle.ppu.specs.Choice use and_false, elim_bool, leb_no, leb_yes, ltb_no, ltb_yes
 from Rattle.ppu.specs.Counters use sprite_pixel, sprites_show
 from Rattle.ppu.specs.Loads use color_in
-from Rattle.ppu.specs.Palette use pack_pixel
+from Rattle.ppu.specs.Palette use grey, pack_pixel, read_color
+from Rattle.ppu.specs.Pipeline use pair, pair_first, pair_length, pair_second
 from Rattle.ppu.specs.Pixel use is_border_pixel
-from Rattle.ppu.specs.Tiles use Tile, line_value, row_tile, sprites_on, tile_color, tile_palette, tile_pixel
+from Rattle.ppu.specs.Tiles use
+    Tile, held_left, held_right, line_value, row_tile, sprites_on, tile_color, tile_palette, tile_pixel
 from Rattle.ppu.specs.Varied use dot_by, value_by
 from Rattle.ppu.types use Ppu, Video
 from Rattle.quick.types use draw-Colors as Colors
 from RattleGenerated.Prelude use
-    Bool, List, bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
+    Bool, List, [], bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true,
+    ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
 from native.Bits use
     bit_and-le_right, bit_and-one, bit_and-two-pow, bit_or-lt-two-pow, test_bit, test_bit-div-two-pow
-from native.List use get_or
+from native.List use ext_get_or, get_or
+from std.Bool use true≢false
 from std.Logic use inl, inr
 from std.Path use ap, subst, sym, ◌∙◌
 
@@ -353,3 +357,200 @@ code_small t i =
     true ↦ omega
     | false ↦ omega (all)
   ]
+
+-- ============================================================================
+-- Pieces of a line (`strip`)
+-- ============================================================================
+
+-- That `new` has the sixteen pixels of `p`'s shift registers at `first..first + 16`, and `old` elsewhere.
+abbrev pub HeldFrom : Ppu → ℕ → List ℕ → List ℕ → Type 0
+HeldFrom p first old new =
+  Each new (over (first + 8) (code (held_right p)) (over first (code (held_left p)) (at old)))
+
+-- Slot `i` drawn from pixel `first` on, before the pixel `under` of the slots after it.
+abbrev pub unit_over : Ppu → (i first j under : ℕ) → ℕ
+unit_over p i first j under =
+  eight_over first (get_or p.spr.pat_lo i 0) (get_or p.spr.pat_hi i 0)
+    (sprite_more (get_or p.spr.attr i 0) (get_or p.spr.is_zero i false)) j under
+
+-- That no sprite pixel in the first `n` dots carries the sprite-0 bit.
+abbrev pub NoZeroIn : ℕ → List ℕ → Type 0
+NoZeroIn n front = (j : ℕ) → j < n → bit_and (at front j) 32 ≡ 0
+
+-- Whether sprite 0 meets the background in the first `n` pixels from column `x` on.
+-- https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+unfoldable pub hits_in : ℕ → ℕ → (ℕ → ℕ) → (ℕ → ℕ) → Bool
+hits_in _ zero _ _ = false
+hits_in x (suc n) back front =
+  cond (not (eqb (bit_and (front n) 32) 0) && not (eqb (back n) 0) && ltb (x + n) 255)
+    true (hits_in x n back front)
+
+pub hits_in_same :
+  (x n : ℕ) (b1 b2 f1 f2 : ℕ → ℕ)
+  → ((j : ℕ) → j < n → b1 j ≡ b2 j)
+  → ((j : ℕ) → j < n → f1 j ≡ f2 j)
+  → hits_in x n b1 f1 ≡ hits_in x n b2 f2
+unfolding hits_in
+hits_in_same _ zero _ _ _ _ _ _ = refl
+hits_in_same x (suc n) b1 b2 f1 f2 hb hf =
+  let rest = hits_in_same x n b1 b2 f1 f2 (λ j hj. hb j (omega (hj))) (λ j hj. hf j (omega (hj))) in
+  let eb = hb n omega in
+  let ef = hf n omega in
+  λ i. cond (not (eqb (bit_and (ef i) 32) 0) && not (eqb (eb i) 0) && ltb (x + n) 255) true (rest i)
+
+pub hits_in_no_zero :
+  (x n : ℕ) (b f : ℕ → ℕ) → ((j : ℕ) → j < n → bit_and (f j) 32 ≡ 0) → hits_in x n b f ≡ false
+unfolding hits_in
+hits_in_no_zero _ zero _ _ _ = refl
+hits_in_no_zero x (suc n) b f h =
+  let z : bit_and (f n) 32 ≡ 0 = h n omega in
+  (λ i. cond (not (eqb (z i) 0) && not (eqb (b n) 0) && ltb (x + n) 255) true (hits_in x n b f))
+  ∙ hits_in_no_zero x n b f (λ j hj. h j (omega (hj)))
+
+pub hits_in_true :
+  (x n k : ℕ) (b f : ℕ → ℕ) → k < n
+  → (not (eqb (bit_and (f k) 32) 0) && not (eqb (b k) 0) && ltb (x + k) 255) ≡ true
+  → hits_in x n b f ≡ true
+unfolding hits_in
+hits_in_true _ zero k _ _ hk _ = absurd (omega (hk))
+hits_in_true x (suc n) k b f hk h =
+  elim_bool (ltb k n)
+    (λ e.
+      let early : k < n = grind (e) in
+      let sub : hits_in x n b f ≡ true = hits_in_true x n k b f early h in
+      let hit = not (eqb (bit_and (f n) 32) 0) && not (eqb (b n) 0) && ltb (x + n) 255 in
+      elim hit as (λ (c : Bool). cond c true (hits_in x n b f) ≡ true) [ true ↦ refl | false ↦ sub ])
+    (λ e.
+      let eq : k ≡ n = omega (hk, grind (e)) in
+      let here : (not (eqb (bit_and (f n) 32) 0) && not (eqb (b n) 0) && ltb (x + n) 255) ≡ true =
+        subst (λ (j : ℕ). (not (eqb (bit_and (f j) 32) 0) && not (eqb (b j) 0) && ltb (x + j) 255) ≡ true) eq h in
+      λ i. cond (here i) true (hits_in x n b f))
+
+-- That `w` is `v` except for columns `from..to` of line `line`, which show `value`.
+abbrev pub Span : (line from to : ℕ) (value : ℕ → ℕ) → Video → Video → Type 0
+Span line from to value v w =
+  ((x : ℕ) → from ≤ x → x < to → at w.pixels (line * 256 + x) ≡ value x)
+  × ((i : ℕ) → (i < line * 256 + from) ⊎ (line * 256 + to ≤ i) → at w.pixels i ≡ at v.pixels i)
+  × (w.frames ≡ v.frames)
+
+pub span_empty : (line from to : ℕ) (value : ℕ → ℕ) (v : Video) → to ≤ from → Span line from to value v v
+span_empty _ _ _ _ _ h = (λ _ h1 h2. absurd (omega (h, h1, h2)), λ _ _. refl, refl)
+
+pub span_more :
+  (line from cur m : ℕ) (value more : ℕ → ℕ) (v w z : Video) → from ≤ cur → Span line from cur value v w
+  → ((j : ℕ) → at z.pixels j
+      ≡ cond (leb (line * 256 + cur) j && ltb j (line * 256 + cur + m)) (more (j - (line * 256 + cur))) (at w.pixels j))
+  → ((i : ℕ) → i < m → more i ≡ value (cur + i))
+  → z.frames ≡ w.frames
+  → Span line from (cur + m) value v z
+span_more line from cur m value more v w z hfc h put is frames =
+  let first : ℕ = line * 256 + cur in
+  let pick : Bool → Bool → ℕ → ℕ = λ a b j. cond (a && b) (more (j - first)) (at w.pixels j) in
+  let here : (i : ℕ) → i < m → at z.pixels (line * 256 + (cur + i)) ≡ value (cur + i) = λ i hi.
+    let j : ℕ = line * 256 + (cur + i) in
+    let place : j - first ≡ i = omega in
+    put j
+    ∙ (λ k. pick (leb_yes first j omega k) (ltb_yes j (first + m) (omega (hi)) k) j)
+    ∙ ap more place
+    ∙ is i hi in
+  let before : (j : ℕ) → j < first → at z.pixels j ≡ at w.pixels j = λ j hj.
+    put j ∙ (λ k. pick (leb_no first j hj k) (ltb j (first + m)) j) in
+  let after : (j : ℕ) → first + m ≤ j → at z.pixels j ≡ at w.pixels j = λ j hj.
+    put j ∙ (λ k. pick (leb first j) (ltb_no j (first + m) hj k) j)
+    ∙ ap (λ (b : Bool). cond b (more (j - first)) (at w.pixels j)) (and_false (leb first j)) in
+  ( λ x hx1 hx2.
+      elim_bool (ltb x cur)
+        (λ e.
+          let old : x < cur = grind (e) in
+          before (line * 256 + x) (omega (old)) ∙ h.0 x hx1 old)
+        (λ e.
+          let new : cur ≤ x = grind (e) in
+          let at_x : cur + (x - cur) ≡ x = omega (new) in
+          subst (λ (y : ℕ). at z.pixels (line * 256 + y) ≡ value y) at_x (here (x - cur) (omega (hx2, new))))
+  , λ j hj.
+      elim hj [
+        inl low ↦ before j (omega (low, hfc)) ∙ h.1 j (inl low)
+        | inr high ↦ after j (omega (high)) ∙ h.1 j (inr (omega (high)))
+      ]
+  , frames ∙ h.2
+  )
+
+pub span_same :
+  (line from to : ℕ) (f g : ℕ → ℕ) (v w : Video)
+  → ((x : ℕ) → from ≤ x → x < to → f x ≡ g x)
+  → Span line from to f v w → Span line from to g v w
+span_same line from to f g v w same h = (λ x h1 h2. h.0 x h1 h2 ∙ same x h1 h2, h.1, h.2)
+
+pub span_edge :
+  (p : Ppu) (line from to : ℕ) (value : ℕ → ℕ) (u v w : Video)
+  → Span line from to value u v
+  → Span line from to (border_value p line v) v w
+  → Span line from to (λ x. cond (is_border_pixel p.region line x) 15 (value x)) u w
+span_edge p line from to value u v w h g =
+  ( λ x h1 h2.
+      g.0 x h1 h2 ∙ ap (λ (y : ℕ). cond (is_border_pixel p.region line x) 15 y) (h.0 x h1 h2)
+  , λ i hi. g.1 i hi ∙ h.1 i hi
+  , g.2 ∙ h.2
+  )
+
+pub mix_code_small : (b f : ℕ) → b < 16 → mix_code b f < 32
+mix_code_small b f hb =
+  let spr : bit_or 16 (bit_and f 15) < 32 =
+    bit_or-lt-two-pow 5 16 (bit_and f 15) omega (omega (bit_and-le_right f 15)) in
+  elim (eqb f 0 || (not (eqb b 0) && not (eqb (bit_and f 16) 0)))
+    as (λ (pick : Bool). cond pick b (bit_or 16 (bit_and f 15)) < 32)
+    [ true ↦ omega (hb) | false ↦ spr ]
+
+pub pair_list : (l : List ℕ) (a b : ℕ) → length l ≡ 2 → a ∷ b ∷ [] ≡ pair l a b
+pair_list l a b hl =
+  let p = pair l a b in
+  let lp : length p ≡ 2 = pair_length l a b ∙ hl in
+  ext_get_or 0 (a ∷ b ∷ []) p (sym lp)
+    (λ i hi.
+      elim i as (λ (k : ℕ). k < 2 → get_or (a ∷ b ∷ []) k 0 ≡ get_or p k 0) [
+        zero ↦ λ _. sym (pair_first l a b hl)
+        | suc k ↦ λ hk.
+            elim k as (λ (m : ℕ). suc m < 2 → get_or (a ∷ b ∷ []) (suc m) 0 ≡ get_or p (suc m) 0) [
+              zero ↦ λ _. sym (pair_second l a b hl)
+              | suc _ ↦ λ bad. absurd (omega (bad))
+            ] hk
+      ] hi)
+
+-- Palette address at index `k` of the `codes` array in `draw::piece`.
+abbrev pub piece_code : Ppu → (dot : ℕ) (way back front : List ℕ) (from k : ℕ) → ℕ
+piece_code p dot way back front from k =
+  cond (eqb k 1) (at way 0)
+  (cond (eqb k 2) (at way 1)
+  (cond (eqb k 3) (at way 2)
+    (let j = k - 4 in
+     mix_code (back_on p (at back (from + j)) (dot - 1 + j)) (sprites_on p (at front j) (dot - 1 + j)))))
+
+-- Whether sprite 0 hit is set after `draw::piece`.
+abbrev pub piece_hit : Ppu → (dot n : ℕ) (back front : List ℕ) (from : ℕ) → Bool
+piece_hit p dot n back front from =
+  let b : ℕ → ℕ = λ j. back_on p (at back (from + j)) (dot - 1 + j) in
+  let f : ℕ → ℕ = λ j. sprites_on p (at front j) (dot - 1 + j) in
+  cond (ltb 1 n && hits_in (dot - 1) (n - 1) b f) true p.sprite0_hit
+
+-- PPU state after `draw::piece`.
+abbrev pub piece_ppu : Ppu → (dot n : ℕ) (way back front : List ℕ) (from : ℕ) → Ppu
+piece_ppu p dot n way back front from =
+  let c = piece_code p dot way back front from in
+  record p {
+    sprite0_hit = piece_hit p dot n back front from;
+    pixel = record p.pixel {
+      color = grey (read_color p.palette (c n) 0) p.pixel.mask;
+      out = pair p.pixel.out (c (n + 1)) (c (n + 2));
+    };
+  }
+
+-- Screen pixel at column `x` written by `paint_piece`, before the PAL border.
+abbrev pub piece_paint_value : Ppu → (dot first : ℕ) (codes : ℕ → ℕ) → ℕ → ℕ
+piece_paint_value p dot first codes x =
+  let i = x + 5 - dot in
+  cond (eqb i 0) (pack_pixel first p.mask_out) (pack_pixel (color_in p (codes i)) p.mask_out)
+
+-- Screen pixel at column `x` written by `draw::piece`, including the PAL border.
+abbrev pub piece_value : Ppu → (dot first : ℕ) (codes : ℕ → ℕ) → ℕ → ℕ
+piece_value p dot first codes x =
+  cond (is_border_pixel p.region p.scanline x) 15 (piece_paint_value p dot first codes x)
