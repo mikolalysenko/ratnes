@@ -5,7 +5,7 @@
 A formally verified, cycle-accurate NES emulator written in [Rattle](https://github.com/anthropics/rattle) (x86-64 Linux), built to find optimal speedruns and **prove** that no input sequence can finish faster.
 
 - **Pure, verified console.** The entire machine — CPU, PPU, APU, DMA, bus, controllers, `607` cartridge mappers, Famicom Disk System, and Vs. System — is one pure function (`Nes::cycle`) stepped one CPU cycle and one PPU dot at a time, proved total and memory-safe in CI with zero `unsafe` and zero axioms. Every hardware chance variable (power-on RAM, clock alignment, chip revision) is an explicit parameter.
-- **Pinned to real silicon.** `ratnes` matches real consoles across every judged hardware test suite, passes `2.56M` per-cycle 6502 traces, matches Visual 2A03/2C02 transistor netlists across all four NTSC power-on clock alignments, and boots `2,181 / 2,182` commercial games across 132 mappers with zero crashes.
+- **Pinned to real silicon.** `ratnes` matches real consoles across every judged hardware test suite, passes `2.56M` per-cycle 6502 traces, matches Visual 2A03/2C02 transistor netlists across all four NTSC power-on clock alignments, and runs all `2,182` commercial images of our library, across 132 mappers, without a crash.
 - **Untrusted search, proved verification.** Any tool in any language can search for routes or lower bounds; small machine-checked verifiers proved sound against `Nes::cycle` decide whether a claim holds.
 
 | What you want to do | Tool | Guide |
@@ -233,7 +233,7 @@ Other emulators (Mesen, Nestopia, FCEUmm, QuickNES) are used only as differentia
 | **[Our own test ROMs](docs/test-roms.md#test-roms-from-the-chips-themselves)** | **4,094 / 4,096** × 4 phases | Five ROMs whose expected bytes come from simulated 2A03/2C02 chips across CPU, PPU, OAM, bus, and CHR-ROM; the `2` misses are [known](docs/semantics-ppu.md#known-differences) and occur in one phase ([test_hwtests.py](tests/test_hwtests.py), [other emulators](docs/test-roms.md#other-emulators)) |
 | **[`holy-mapperel`](https://github.com/pinobatch/holy-mapperel) + [`saxtest`](https://github.com/HeeminTV/Famicom-Tests) + [`full_nes_palette`](https://forums.nesdev.org/viewtopic.php?t=1209)** | **40 / 40** + **1 / 1** + **1 / 1** | Plus `6` [RAMBO-1 ROMs](https://github.com/teaguecl/nes_tengen_rambo1_research). `49` board modules cover `607` mappers (`472` documented, `135` experimental; [docs/boards.md](docs/boards.md)) |
 
-In a 600-frame commercial boot sweep across 132 mappers, **`2,181 / 2,182`** games booted with zero crashes ([docs/compare-sweep.md](docs/compare-sweep.md#011-all-games-boot-sweep-2026-12-29-2182-roms-across-132-mappers)).
+All `2,182` commercial images of our library, across 132 mappers, run without a crash. For the `2,168` that Mesen can play we compared both emulators' pictures over 30 seconds: **`2,117`** games show the same (`206` of them once ratnes does three things as Mesen does, `42` from another state at power-on), `12` have at most two colours in either, and `39` differ. [Each of those is listed with its cause, or as open](docs/compare-sweep.md#012-the-whole-library-in-pictures-2026-12-31).
 
 ### Known limits
 
@@ -259,6 +259,6 @@ Code is licensed under the [MIT License](LICENSE). Contributions are welcome —
 
 ---
 
-*Note on formal verification: every function across all ten machine crates (`5,315` functions, `0 #[partial]`, `0` axioms, `0 unsafe`) is proved total in CI — `Nes::cycle` never panics and `Nes::run_frame` always terminates — and tied to `371,749` lines of AnTT specifications and proofs covering the chips (all `256 / 256` 6502 opcodes and `607` cartridge mapper numbers), console, movie formats, exact BFS checker, lifted console reduction (`R1`), and certificate/contract-book checker (`R3`), alongside a standalone zero-Mathlib Lean 4 export of all `256 / 256` 6502 opcodes (`51,200 / 51,200` SingleStepTests cases passing). See [docs/properties.md](docs/properties.md) and [docs/lean.md](docs/lean.md) for the crate-by-crate breakdown, what is proved versus only tested, and what remains open.*
+*Note on formal verification: every function across all ten machine crates (`5,338` functions, `0 #[partial]`, `0` axioms, `0 unsafe`) is proved total in CI — `Nes::cycle` never panics and `Nes::run_frame` always terminates — and tied to `374,982` lines of AnTT specifications and proofs covering the chips (all `256 / 256` 6502 opcodes and `607` cartridge mapper numbers), console, movie formats, exact BFS checker, lifted console reduction (`R1`), and certificate/contract-book checker (`R3`), alongside a standalone zero-Mathlib Lean 4 export of all `256 / 256` 6502 opcodes (`51,200 / 51,200` SingleStepTests cases passing). See [docs/properties.md](docs/properties.md) and [docs/lean.md](docs/lean.md) for the crate-by-crate breakdown, what is proved versus only tested, and what remains open.*
 
 *The logo was drawn by an image model. Nintendo and NES are trademarks of Nintendo, which has nothing to do with this project.*

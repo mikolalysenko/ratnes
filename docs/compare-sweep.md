@@ -983,11 +983,11 @@ whether RAM moves. This asks whether the two show the same.
 | compared | 2,168 |
 | **the same in every picture, at once** | **1,869** |
 | the same once ratnes does three things as Mesen does (below) | 206 |
-| the same from another state of the clocks at power-on as well | 16 |
+| the same from another state at power-on as well (below) | 42 |
 | no more than two colours in any picture, in both (below) | 12 |
-| **not the same yet** | **65** |
+| **not the same** | **39** |
 
-Of 34,826 pictures that show something, 34,456 are the same (98.9 %).
+Of 37,110 pictures with more than one colour, 36,823 are the same (99.2 %).
 
 **Three things that ratnes does otherwise on purpose.** Each has a source better than another emulator, and each shifts the moment at
 which a game first looks at something by a few cycles. A game that draws its random numbers from that goes another way.
@@ -999,31 +999,44 @@ which a game first looks at something by a few cycles. A game that draws its ran
 3. The sample channel of an RP2A03G fetches once more than asked when a short sample ends just as it is started
    ([DMA](https://www.nesdev.org/wiki/DMA)). Earlier chips don't, and Mesen plays those.
 
-**The 65 that are left.** Nothing in them points to a fault in ratnes so far, and not each of them is explained:
+**Other states at power-on.** A console doesn't start the same way twice: the CPU's clock stands in one of four places to the PPU's, the
+first cycle can be one that reads or one that writes for the DMA, and the palette holds chance values. Mesen has one fixed start. Games that take
+their random numbers from timing go another way from another start, so each game that was left played again from each of those
+states of ratnes, one after another. 42 show Mesen's pictures from one of them (*Street Gangs* only with the buttons one frame later).
 
-- In four Mesen shows one colour from beginning to end, and ratnes plays the game: *Raid 2020* (a beta, mapper 11), *Bao Xiao San Guo*
-  (mapper 15), *AV Kyuukyoku Mahjong 2* (the version on mapper 116) and *Xing He Zhan Shi* (mapper 176).
-- In two Mesen shows letters where the level should be (*BB Car*, mapper 152) or no hit points (*SD Gundam Gaiden*, mapper 16), and
-  ratnes shows both as they should be.
-- *RacerMate Challenge II* (mapper 168): ratnes has the board's timer and its second kind of memory as documented.
-- *Skull & Crossbones*, *Hard Drivin'* and *Xybots* have Tengen's RAMBO-1 (mapper 64). Their split comes a line earlier or later. Four
-  test ROMs for this chip that were checked on a cartridge pass in ratnes, and fail in Mesen.
-- One is a bad dump whose pictures are garbage in both.
-- In the others that were looked at, the pictures show the same place with enemies, stars or dice elsewhere. Those games take their
-  random numbers from RAM, from timers or from the frame in which a button is seen. STARTSTATES
-- **PAL stands out**: 17 of its 83 games are left, 4 of Dendy's 19, and 44 of the 2,066 for NTSC. The PAL chips have no published netlist,
-  so the cause may be a timing that nobody has measured.
+**The 39 that are left.** None of them has pointed to a fault in ratnes so far. For 19 the cause is known:
+
+| Games | Why the pictures differ |
+|---|---|
+| *Karaoke Studio* and its two cassettes (188), *Puzzle* (79) | They write the palette with the picture off, and the PPU shows the colour that is being written. On the simulated 2C02 that colour appears 2 to 3 dots later than in Mesen. ratnes agrees with the chip to the dot in all four places of the clock (`tests/test_palette_hack.py`) |
+| *Mick & Mack as the Global Gladiators* (4) | Turns the picture off while the PPU fetches sprites, and so loses a row of sprite memory: two digits of its status line. The simulated 2C02 loses the same row ([game-bugs.md](game-bugs.md)); Mesen does with an option that is off by default |
+| *Megami Tensei II*, both versions (19) | Shows its logo before it has written the board's pattern registers. What they hold at power-on is not known: 0 in ratnes, nothing in Mesen |
+| *Raid 2020* (11, a beta), *Bao Xiao San Guo* (15), *AV Kyuukyoku Mahjong 2* (116), *Xing He Zhan Shi* (176) | Mesen shows one colour from beginning to end, and ratnes plays the game |
+| *BB Car* (152), *SD Gundam Gaiden* (16) | Mesen shows letters where the level should be, or no hit points; ratnes shows both as they should be |
+| *Hard Drivin'*, *Skull & Crossbones*, *Xybots* (64) | Their split comes a line earlier or later. Four test ROMs for Tengen's RAMBO-1 that were checked on a cartridge pass in ratnes, and fail in Mesen |
+| *RacerMate Challenge II* (168) | ratnes has the board's timer and its second kind of memory as documented |
+| *Venice Beach Volleyball* (3) | The old header names another board, and Mesen plays it on that one |
+| *Mahjang Companion* (136) | A bad dump: garbage in both |
+
+Six are PAL games: *Parasol Stars* (two versions), *Rainbow Islands*, *Parodius*, *Probotector II* and *Teenage Mutant Hero Turtles: Tournament
+Fighters*. An interrupt comes one instruction earlier or later in them. Nobody has published a netlist of the PAL chips, so it is **open** which
+emulator is right.
+
+In the other 14 the pictures show the same place with enemies, stars or dice elsewhere: *Journey to Silius*, *Snake's Revenge*, *Crazy Climber*,
+*The Lord of King*, *Moe Pro! Saikyou Hen*, *Creatom*, *De Block*, *Shang Gu Shen Jian*, *Journey to the West*, *Bugs Bunny Birthday Bash* (a beta),
+*Base Wars*, *Kick Master*, *Teenage Mutant Ninja Turtles III* and *NARC*. Those traced so far count in a loop while they wait for the next interrupt and
+take the count as a random number, so one cycle more or less anywhere before is enough. Where that cycle comes from is **open** for these.
 
 **The ones without colours.** Two emulators that agree on an empty screen say nothing, so each of these was looked at by itself:
 
-- *Family BASIC* 2.1 and *Playbox BASIC* showed nothing in either, because neither had their keyboard plugged in: a missing one looks
+- *Family BASIC* 2.1 and 3.0 and *Playbox BASIC* showed nothing in either, because neither had their keyboard plugged in: a missing one looks
   like one with every key held down, and the program waits until they are let go. ratnes now has the keyboard and plugs it in for the
   cartridges that were sold with one (`src/keyboard.rt`, `tests/test_keyboard.py`), and so does this comparison on Mesen's side.
 - *Kid Dracula* from the Castlevania Anniversary Collection can't run by itself. It takes its text from cartridge RAM at `$6943`, where nothing in
   the image ever writes: that collection's own emulator has to fill it. The original cartridge has the text in ROM, and runs.
 - *Famicom Jump II* stops in a loop of its own in frame 25 when its battery RAM holds zeros. *Pro Action Replay* without a cartridge in it
   has vectors of zeros, so there is no program to start.
-- Seven more show text in one colour on another for the whole 30 seconds, the same in both.
+- The other six show text in one colour on another for the whole 30 seconds, the same in both.
 
 **What the comparison found in ratnes.** All of it is fixed, with tests:
 
