@@ -1,0 +1,415 @@
+-- A bound for programs whose NMI handlers interrupt each other. A handler that is still busy
+-- when the next vertical blank begins, with NMIs on again, is interrupted in turn, and each
+-- entry leaves three more bytes on the stack.
+--
+-- The handlers that are open can be told apart only by what is on the stack. So a certificate
+-- that lists states would need each of its states once for every number of open handlers. Here
+-- it describes one handler (`Inner`), and what is known of a place where a handler was
+-- interrupted (`Left`). The rest is proved once for all programs:
+--
+-- * An entry leaves a frame that the return finds again (`entered`, `returned`), as long as the
+--   handlers above it keep to their own part of the stack.
+-- * If a tick makes at most one entry, `depth` handlers cannot be open before as many ticks have
+--   passed (`count`).
+--
+-- https://www.nesdev.org/wiki/NMI
+-- https://www.nesdev.org/wiki/Stack
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.Instructions use MRti, Mode, hi8, lo8, pull_s, push_s, stack_addr, u16_of
+from Rattle.cpu.specs.Ops use FLAG_B, FLAG_U, flag_i, norm_p, with_flag
+from Rattle.lift.crate.proofs.CertProofs use frames_after_start_cons
+from Rattle.lift.crate.proofs.IndexedWrites use Away, single
+from Rattle.lift.specs.Bank use
+    BRun, BState, BStep, BStepInstr, BankBoundSafe, Chip, bank_power_on, brun_cons, brun_nil, view
+from Rattle.lift.specs.Cert use tick_cost
+from Rattle.lift.specs.Code use SafeIn
+from Rattle.lift.specs.Machine use
+    EvInstr, EvIrq, EvNmi, EvTick, GoalPred, LEvent, LState, Pads, TraceAcc, apply_bus_op, apply_trace,
+    cpu_trace_instr, finish_instr_state, frames_after_start, is_ram_addr, nmi_state, tick_state
+from Rattle.lift.specs.R1 use unit
+from Rattle.lift.specs.Safety use Check
+from RattleGenerated.Prelude use Bool, List, [], cond, false, length, true, ⊤, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_or, get_or-set_same, length-set, set
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- The stack
+-- ============================================================================
+
+-- What an entry to an NMI leaves: the program counter and the status byte.
+pub record Frame : Type 0 where
+    pub pc : ℕ
+    pub p : ℕ
+
+abbrev pub pushed_p : ℕ → ℕ
+pushed_p p = with_flag (with_flag p FLAG_U true) FLAG_B false % 256
+
+abbrev pub left : LState → Frame
+left s = record { pc = s.regs.pc; p = pushed_p s.regs.p }
+
+-- The stack pointer over these frames, if it was `b` under the first.
+abbrev pub top : ℕ → List Frame → ℕ
+top b fs = b - 3 * length fs
+
+-- The frames are on the stack, the newest first, and there was room for them.
+abbrev pub Stacked : List ℕ → ℕ → List Frame → Type 0
+Stacked ram b [] = ⊤
+Stacked ram b (f ∷ fs) =
+    (3 * length (f ∷ fs) ≤ b)
+    × (get_or ram (256 + top b fs) 0 ≡ hi8 f.pc)
+    × (get_or ram (255 + top b fs) 0 ≡ lo8 f.pc)
+    × (get_or ram (254 + top b fs) 0 ≡ f.p)
+    × Stacked ram b fs
+
+-- The bytes of the stack from `t` (not included) to its bottom `b` are the same.
+abbrev pub Spares : ℕ → ℕ → List ℕ → List ℕ → Type 0
+Spares t b old new = (a : ℕ) → 256 + t < a → a ≤ 256 + b → get_or new a 0 ≡ get_or old a 0
+
+pub spared : (b : ℕ) (fs : List Frame) (t : ℕ) (old new : List ℕ) → t ≤ top b fs →
+    Spares t b old new → Stacked old b fs → Stacked new b fs
+spared b [] t old new low same on = tt
+spared b (f ∷ fs) t old new low same (room, hi, lo, p, more) =
+    let far : t ≤ top b fs = omega only low in
+    (room,
+        same (256 + top b fs) (omega only (low, room)) omega ∙ hi,
+        same (255 + top b fs) (omega only (low, room)) omega ∙ lo,
+        same (254 + top b fs) (omega only (low, room)) omega ∙ p,
+        spared b fs t old new far same more)
+
+-- One write of the CPU, as `apply_ram_writes` makes it.
+abbrev cell : List ℕ → ℕ → ℕ → List ℕ
+cell ram a v = cond (is_ram_addr a) (set ram (a % 2048) (v % 256)) ram
+
+written : (ram : List ℕ) (a v : ℕ) → a < 2048 → length ram ≡ 2048 → get_or (cell ram a v) a 0 ≡ v % 256
+written ram a v low size =
+    let small : a % 2048 ≡ a = omega in
+    let yes : is_ram_addr a ≡ true = grind only low in
+    rw yes (rw small (get_or-set_same ram a (v % 256) 0 (omega only (low, size))))
+
+sized : (ram : List ℕ) (a v : ℕ) → length (cell ram a v) ≡ length ram
+sized ram a v = elim (is_ram_addr a) as (λ y.
+        length (cond y (set ram (a % 2048) (v % 256)) ram) ≡ length ram) [
+    true ↦ length-set ram (a % 2048) (v % 256) | false ↦ refl ]
+
+apart : (e a : ℕ) → e < 2048 → (e ≡ a → ⊥) → Away e a
+apart e a low other _ same = other (omega only (low, same))
+
+-- An entry adds its frame and leaves the older ones alone.
+pub entered : (b : ℕ) (fs : List Frame) (prg : List ℕ) (s : LState) → b < 256 →
+    3 * suc (length fs) ≤ b → length s.ram ≡ 2048 → s.regs.s ≡ top b fs → Stacked s.ram b fs →
+    ((nmi_state prg s).regs.s ≡ top b (left s ∷ fs)) × Stacked (nmi_state prg s).ram b (left s ∷ fs)
+    × (length (nmi_state prg s).ram ≡ 2048)
+entered b fs prg s byte room size at on =
+    let t = top b fs in
+    let one = stack_addr s.regs.s in
+    let two = stack_addr (push_s s.regs.s) in
+    let three = stack_addr (push_s (push_s s.regs.s)) in
+    let a : one ≡ 256 + t = omega only (at, byte) in
+    let c : two ≡ 255 + t = omega only (at, byte, room) in
+    let d : three ≡ 254 + t = omega only (at, byte, room) in
+    let v1 = hi8 s.regs.pc in
+    let v2 = lo8 s.regs.pc in
+    let v3 = with_flag (with_flag s.regs.p FLAG_U true) FLAG_B false in
+    let r1 = cell s.ram one v1 in
+    let r2 = cell r1 two v2 in
+    let r3 = cell r2 three v3 in
+    let n1 = sized s.ram one v1 ∙ size in
+    let n2 = sized r1 two v2 ∙ n1 in
+    let hi : get_or r3 one 0 ≡ v1 % 256 =
+        single r2 three one v3 (apart three one omega (λ e. omega only (e, a, d)))
+        ∙ single r1 two one v2 (apart two one omega (λ e. omega only (e, a, c)))
+        ∙ written s.ram one v1 omega size in
+    let lo : get_or r3 two 0 ≡ v2 % 256 =
+        single r2 three two v3 (apart three two omega (λ e. omega only (e, c, d))) ∙ written r1 two v2 omega n1 in
+    let p : get_or r3 three 0 ≡ v3 % 256 = written r2 three v3 omega n2 in
+    let same : Spares t b s.ram r3 = λ x above _.
+        single r2 three x v3 (apart three x omega (λ e. omega only (e, above, d)))
+        ∙ single r1 two x v2 (apart two x omega (λ e. omega only (e, above, c)))
+        ∙ single s.ram one x v1 (apart one x omega (λ e. omega only (e, above, a))) in
+    (omega only (at, byte, room),
+        (omega only room,
+            subst (λ x. get_or r3 x 0 ≡ hi8 s.regs.pc) a (hi ∙ omega),
+            subst (λ x. get_or r3 x 0 ≡ lo8 s.regs.pc) c (lo ∙ omega),
+            subst (λ x. get_or r3 x 0 ≡ pushed_p s.regs.p) d p,
+            spared b fs t s.ram r3 omega same on),
+        sized r2 three v3 ∙ n2)
+
+joined : (pc : ℕ) → pc < 65536 → u16_of (lo8 pc) (hi8 pc) ≡ pc
+joined pc low = omega only low
+
+-- An RTI over the newest frame goes back to the place it names, and stores nothing.
+pub returned : (k : Chip) (img : List ℕ) (b : ℕ) (f : Frame) (fs : List Frame) (s z : BState k)
+    (pads : Pads) (step : BStepInstr k img s pads z) → b < 256 → step.1.1.mode ≡ MRti → f.pc < 65536 →
+    s.st.regs.s ≡ top b (f ∷ fs) → Stacked s.st.ram b (f ∷ fs) →
+    (z.st.regs.s ≡ top b fs) × (z.st.regs.pc ≡ f.pc) × (z.st.regs.p ≡ norm_p f.p) × (z.st.ram ≡ s.st.ram)
+returned k img b f fs s z pads (_, (mem, i, d0, d1, agree, _, _, eq)) byte rti low at (room, hi, lo, p, _) =
+    let t = top b fs in
+    let r = s.st.regs.s in
+    let read : (a : ℕ) → a < 2048 → mem a ≡ get_or s.st.ram a 0 = λ a low.
+        (agree a (omega only low)).1 (grind only low) ∙ ap (λ x. get_or s.st.ram x 0) (omega only low) in
+    let one : stack_addr (pull_s r) ≡ 254 + t = omega only (at, room, byte) in
+    let two : stack_addr (pull_s (pull_s r)) ≡ 255 + t = omega only (at, room, byte) in
+    let three : stack_addr (pull_s (pull_s (pull_s r))) ≡ 256 + t = omega only (at, room, byte) in
+    let mp : mem (stack_addr (pull_s r)) ≡ f.p = ap mem one ∙ read (254 + t) omega ∙ p in
+    let ml : mem (stack_addr (pull_s (pull_s r))) ≡ lo8 f.pc = ap mem two ∙ read (255 + t) omega ∙ lo in
+    let mh : mem (stack_addr (pull_s (pull_s (pull_s r)))) ≡ hi8 f.pc =
+        ap mem three ∙ read (256 + t) omega ∙ hi in
+    let Pulled : LState → Type 0 = λ y.
+        (y.regs.s ≡ pull_s (pull_s (pull_s r)))
+        × (y.regs.pc ≡ u16_of (mem (stack_addr (pull_s (pull_s r)))) (mem (stack_addr (pull_s (pull_s (pull_s r))))))
+        × (y.regs.p ≡ norm_p (mem (stack_addr (pull_s r)))) × (y.ram ≡ s.st.ram) in
+    let done : (md : Mode) → md ≡ MRti →
+            Pulled (finish_instr_state s.st pads mem (record i { mode = md }) d0 d1) =
+        λ md same. subst (λ x. Pulled (finish_instr_state s.st pads mem (record i { mode = x }) d0 d1))
+            (sym same) (refl, refl, refl, refl) in
+    let (es, epc, ep, eram) = done i.mode rti in
+    (ap (λ y. y.st.regs.s) eq ∙ es ∙ omega only (at, room, byte),
+        ap (λ y. y.st.regs.pc) eq ∙ epc ∙ ap (λ x. u16_of x (mem (stack_addr (pull_s (pull_s (pull_s r)))))) ml
+            ∙ ap (u16_of (lo8 f.pc)) mh ∙ joined f.pc low,
+        ap (λ y. y.st.regs.p) eq ∙ ep ∙ ap norm_p mp,
+        ap (λ y. y.st.ram) eq ∙ eram)
+
+-- ============================================================================
+-- What a program has to show
+-- ============================================================================
+
+-- Is a handler open, or does the main program run?
+abbrev pub within : List Frame → Bool
+within [] = false
+within (_ ∷ _) = true
+
+-- `t` is where the stack pointer stood when the code now running began, and `v` of its own bytes
+-- are on the stack. The third condition is all that is said of the older handlers: less than
+-- `depth` of them are open.
+abbrev pub At : (b depth t v : ℕ) → LState → Type 0
+At b depth t v s = (t ≤ b) × (b + 3 ≤ t + 3 * depth) × (v ≤ t) × (s.regs.s ≡ t - v)
+
+-- `Inner o w v s` describes the code that runs, a handler if `o`, with `v` bytes of its own on the
+-- stack. If `w`, a tick has passed since the last entry. `Left o f` describes a frame, left by a
+-- handler if `o`. Neither says how many handlers are open, so each obligation is about one
+-- handler. A bound for the frames in which fewer than `depth` handlers can be open follows from
+-- them (`nested`, `nested-from`).
+pub record Nest (k : Chip) (check : Check) (img : List ℕ) (g : GoalPred) (b depth : ℕ) : Type 1 where
+    pub Inner : Bool → Bool → ℕ → BState k → Type 0
+    pub Left : Bool → Frame → Type 0
+    pub byte : b < 256
+    pub room : 3 * depth ≤ b + 3
+    pub safe : (o w : Bool) (t v : ℕ) (s : BState k) → At b depth t v s.st → Inner o w v s →
+        SafeIn check (view k img s.cart) s.st
+    pub short : (o w : Bool) (t v : ℕ) (s : BState k) → At b depth t v s.st → Inner o w v s →
+        g s.st.ram ≡ false
+    -- IRQs stay off.
+    pub masked : (o w : Bool) (v : ℕ) (s : BState k) → Inner o w v s → flag_i s.st.regs.p ≡ true
+    pub tick : (o w : Bool) (v : ℕ) (s : BState k) → Inner o w v s →
+        Inner o true v (record s { st = tick_state s.st })
+    -- An NMI comes only when the code has taken its own bytes off the stack again.
+    pub enter : (o w : Bool) (t v : ℕ) (s : BState k) → At b depth t v s.st → Inner o w v s →
+        s.st.nmi_pending ≡ true → s.st.nmi_inhibit ≡ false →
+        (v ≡ 0) × (s.st.regs.pc < 65536) × Left o (left s.st)
+        × Inner true false 0 (record s { st = nmi_state (view k img s.cart) s.st })
+    -- An instruction makes an NMI pending only if a tick has passed since the last entry. On the
+    -- console a store to the control register does that whenever the vertical blank flag is up, so
+    -- a handler has to read the status register before it switches NMIs on again. The instruction
+    -- leaves the stack below `t` alone, or it is the return of a handler, to a place of which only
+    -- `Left` is known.
+    pub run : (o w : Bool) (t v : ℕ) (s z : BState k) (pads : Pads) → At b depth t v s.st →
+        Inner o w v s →
+        (step : BStepInstr k img s pads z) →
+        (z.st.nmi_pending ≡ true → (s.st.nmi_pending ≡ true) ⊎ (w ≡ true))
+        × (((u : ℕ) × (u ≤ t) × (z.st.regs.s ≡ t - u) × Spares t b s.st.ram z.st.ram × Inner o w u z)
+           ⊎ ((step.1.1.mode ≡ MRti) × (o ≡ true) × (v ≡ 0)
+              × ((o' : Bool) (f : Frame) → Left o' f → z.st.regs.pc ≡ f.pc → z.st.regs.p ≡ norm_p f.p →
+                 Inner o' w 0 z)))
+
+abbrev pub Known : (Bool → Frame → Type 0) → List Frame → Type 0
+Known L [] = ⊤
+Known L (f ∷ fs) = L (within fs) f × (f.pc < 65536) × Known L fs
+
+-- A state on such a run. `spent` is the number of ticks so far: each open handler has used up one,
+-- and so has one that no entry has answered yet.
+pub record Inside {k : Chip} {check : Check} {img : List ℕ} {g : GoalPred} {b depth : ℕ}
+    (N : Nest k check img g b depth) (s : BState k) (spent : ℕ) : Type 0 where
+    pub frames : List Frame
+    pub own : ℕ
+    pub unanswered : Bool
+    pub known : Known N.Left frames
+    pub stacked : Stacked s.st.ram b frames
+    pub size : length s.st.ram ≡ 2048
+    pub fits : own ≤ top b frames
+    pub at : s.st.regs.s ≡ top b frames - own
+    pub inner : N.Inner (within frames) unanswered own s
+    pub due : s.st.nmi_pending ≡ true → unanswered ≡ true
+    pub paid : length frames + unit unanswered ≤ spent
+
+room-for : (b : ℕ) (ram : List ℕ) (fs : List Frame) → Stacked ram b fs → 3 * length fs ≤ b
+room-for b ram [] _ = omega
+room-for b ram (f ∷ fs) on = on.0
+
+placed : {k : Chip} {check : Check} {img : List ℕ} {g : GoalPred} {b depth : ℕ}
+    (N : Nest k check img g b depth) (s : BState k) (m : ℕ) → m < depth → (h : Inside N s m) →
+    At b depth (top b h.frames) h.own s.st
+placed {b = b} N s m low h =
+    let room = room-for b s.st.ram h.frames h.stacked in
+    (omega, omega only (room, h.paid, low), h.fits, h.at)
+
+long : (pads : Pads) (a : TraceAcc) (ops : List BusOp) → length (apply_trace pads a ops).ram ≡ length a.ram
+long pads a [] = refl
+long pads a (Read e ∷ ops) = long pads (apply_bus_op pads a (Read e)) ops
+long pads a (Write e v ∷ ops) = long pads (apply_bus_op pads a (Write e v)) ops ∙ sized a.ram e v
+
+kept : (k : Chip) (img : List ℕ) (s z : BState k) (pads : Pads) → BStepInstr k img s pads z →
+    length s.st.ram ≡ 2048 → length z.st.ram ≡ 2048
+kept k img s z pads (_, (mem, i, d0, d1, _, _, _, eq)) size =
+    ap (λ y. length y.st.ram) eq ∙ long pads _ (cpu_trace_instr s.st.regs mem i) ∙ size
+
+-- One step of the run. The tick is the only one that is paid for.
+pub step : (k : Chip) (check : Check) (img : List ℕ) (g : GoalPred) (b depth : ℕ)
+    (N : Nest k check img g b depth) (s z : BState k) (e : LEvent) (m : ℕ) → m < depth →
+    Inside N s m → BStep k img s e z → Inside N z (m + tick_cost true e)
+step k check img g b depth N s z EvTick m low h (t, (_, one), two) =
+    let same : z ≡ record s { st = tick_state s.st } = two ∙ ap (λ x. record s { st = x }) one in
+    subst (λ y. Inside N y (m + 1)) (sym same) (record {
+        frames = h.frames; own = h.own; unanswered = true; known = h.known; stacked = h.stacked;
+        size = h.size; fits = h.fits; at = h.at;
+        inner = N.tick (within h.frames) h.unanswered h.own s h.inner; due = λ _. refl;
+        paid = omega only h.paid
+    })
+step k check img g b depth N s z EvNmi m low h (t, (due, ready, one), two) =
+    let prg = view k img s.cart in
+    let same : z ≡ record s { st = nmi_state prg s.st } = two ∙ ap (λ x. record s { st = x }) one in
+    let place = placed N s m low h in
+    let (none, small, frame, inner) =
+        N.enter (within h.frames) h.unanswered (top b h.frames) h.own s place h.inner due ready in
+    let paid : suc (length h.frames) ≤ m = omega only (h.paid, ap unit (h.due due)) in
+    let at : s.st.regs.s ≡ top b h.frames = omega only (h.at, none) in
+    let new = entered b h.frames prg s.st N.byte (omega only (paid, low, N.room)) h.size at h.stacked in
+    subst (λ y. Inside N y (m + 0)) (sym same) (record {
+        frames = left s.st ∷ h.frames; own = 0; unanswered = false; known = (frame, small, h.known);
+        stacked = new.1; size = new.2; fits = omega; at = new.0 ∙ omega; inner = inner;
+        due = λ no. absurd (grind_qf only no); paid = omega only paid
+    })
+step k check img g b depth N s z EvIrq m low h (t, (off, _), _) =
+    absurd (grind_qf only (off, N.masked (within h.frames) h.unanswered h.own s h.inner))
+step k check img g b depth N s z (EvInstr pads) m low h go =
+    let place = placed N s m low h in
+    let (calm, next) = N.run (within h.frames) h.unanswered (top b h.frames) h.own s z pads place h.inner go in
+    let due : z.st.nmi_pending ≡ true → h.unanswered ≡ true = λ on.
+        elim (calm on) [ inl old ↦ h.due old | inr late ↦ late ] in
+    let size : length z.st.ram ≡ 2048 = kept k img s z pads go h.size in
+    elim next [
+      inl (u, fits, at, same, inner) ↦ record {
+          frames = h.frames; own = u; unanswered = h.unanswered; known = h.known;
+          stacked = spared b h.frames (top b h.frames) s.st.ram z.st.ram omega same h.stacked;
+          size = size; fits = fits; at = at; inner = inner;
+          due = due; paid = omega only h.paid }
+    | inr (rti, inside, none, back) ↦
+        elim h.frames as (λ fs. Known N.Left fs → Stacked s.st.ram b fs → s.st.regs.s ≡ top b fs - h.own →
+                within fs ≡ true → length fs + unit h.unanswered ≤ m → Inside N z (m + 0)) [
+            [] ↦ λ _ _ _ no _. absurd (grind_qf only no)
+          | f ∷ fs ↦ λ known on at _ paid.
+              let new = returned k img b f fs s z pads go N.byte rti known.1 (omega only (at, none)) on in
+              record {
+                  frames = fs; own = 0; unanswered = h.unanswered; known = known.2;
+                  stacked = subst (λ x. Stacked x b fs) (sym new.3) on.4;
+                  size = size; fits = omega; at = new.0 ∙ omega;
+                  inner = back (within fs) f known.0 new.1 new.2; due = due;
+                  paid = omega only paid }
+        ] h.known h.stacked h.at inside h.paid
+    ]
+
+-- Such a state is followed by such states until `depth` ticks have passed.
+pub count : (k : Chip) (check : Check) (img : List ℕ) (g : GoalPred) (b depth : ℕ)
+    (N : Nest k check img g b depth) (s z : BState k) (es : List LEvent) (m : ℕ) → Inside N s m →
+    BRun k img s es z → m + frames_after_start true es < depth → Inside N z (m + frames_after_start true es)
+count k check img g b depth N s z [] m h brun_nil low = subst (Inside N s) omega h
+count k check img g b depth N s z (e ∷ es) m h (brun_cons {t = t} go run) low =
+    let split = frames_after_start_cons true e es in
+    let next = step k check img g b depth N s t e m (omega only low) h go in
+    let last = count k check img g b depth N t z es (m + tick_cost true e) next run
+        (omega only (low, split)) in
+    subst (Inside N z) (omega only split) last
+
+enough : (k : Chip) (check : Check) (img : List ℕ) (g : GoalPred) (b depth : ℕ)
+    (N : Nest k check img g b depth) (s : BState k) (m : ℕ) → m < depth → Inside N s m →
+    (g s.st.ram ≡ false) × SafeIn check (view k img s.cart) s.st
+enough k check img g b depth N s m low h =
+    let place = placed N s m low h in
+    let o = within h.frames in
+    let w = h.unanswered in
+    let t = top b h.frames in
+    (N.short o w t h.own s place h.inner, N.safe o w t h.own s place h.inner)
+
+-- The bound for a program that shows all this from power-on.
+pub nested : (k : Chip) (check : Check) (img : List ℕ) (r : k.Reg) (g : GoalPred) (b depth : ℕ)
+    (N : Nest k check img g b depth) → Inside N (bank_power_on k img r) 0 →
+    BankBoundSafe k check img r g depth false
+nested k check img r g b depth N first es s run =
+    let good : frames_after_start true es < depth →
+            (g s.st.ram ≡ false) × SafeIn check (view k img s.cart) s.st = λ low.
+        enough k check img g b depth N s (0 + frames_after_start true es) (omega only low)
+            (count k check img g b depth N (bank_power_on k img r) s es 0 first run (omega only low)) in
+    let test : (depth ≤ frames_after_start true es) ⊎ (frames_after_start true es < depth) = omega in
+    (λ won. elim test [ inl far ↦ far | inr low ↦ absurd (grind_qf only (won, (good low).0)) ],
+        λ low. (good low).1)
+
+-- ============================================================================
+-- A chain of handlers that can begin only later
+-- ============================================================================
+
+-- The state right after the tick number `c` of a run, and the runs before and after it.
+abbrev Parted : (k : Chip) → List ℕ → BState k → BState k → List LEvent → ℕ → Type 0
+Parted k img s z es c =
+    (x : BState k) × (y : BState k) × (us : List LEvent) × (vs : List LEvent)
+    × BRun k img s us x × BStep k img x EvTick y × BRun k img y vs z
+    × (suc (frames_after_start true us) ≡ c) × (frames_after_start true es ≡ c + frames_after_start true vs)
+
+longer : (k : Chip) (img : List ℕ) (s t z : BState k) (e : LEvent) (es : List LEvent) (c d : ℕ) →
+    BStep k img s e t → d + tick_cost true e ≡ c → Parted k img t z es d → Parted k img s z (e ∷ es) c
+longer k img s t z e es c d go sum (x, y, us, vs, before, tick, after, spent, rest) =
+    (x, y, e ∷ us, vs, brun_cons go before, tick, after,
+        omega only (frames_after_start_cons true e us, spent, sum),
+        omega only (frames_after_start_cons true e es, rest, sum))
+
+parted : (k : Chip) (img : List ℕ) (s z : BState k) (es : List LEvent) (c : ℕ) → BRun k img s es z →
+    0 < c → c ≤ frames_after_start true es → Parted k img s z es c
+parted k img s z [] c brun_nil some far = absurd (omega only (some, far))
+parted k img s z (EvTick ∷ es) zero (brun_cons go run) some far = absurd (omega only some)
+parted k img s z (EvTick ∷ es) (suc zero) (brun_cons {t = t} go run) some far =
+    (s, t, [], es, brun_nil, go, run, refl, omega)
+parted k img s z (EvTick ∷ es) (suc (suc d)) (brun_cons {t = t} go run) some far =
+    longer k img s t z EvTick es (suc (suc d)) (suc d) go omega
+        (parted k img t z es (suc d) run omega (omega only (far, frames_after_start_cons true EvTick es)))
+parted k img s z (EvInstr p ∷ es) c (brun_cons {t = t} go run) some far =
+    longer k img s t z (EvInstr p) es c c go omega
+        (parted k img t z es c run some (omega only (far, frames_after_start_cons true (EvInstr p) es)))
+parted k img s z (EvNmi ∷ es) c (brun_cons {t = t} go run) some far =
+    longer k img s t z EvNmi es c c go omega (parted k img t z es c run some far)
+parted k img s z (EvIrq ∷ es) c (brun_cons {t = t} go run) some far =
+    longer k img s t z EvIrq es c c go omega (parted k img t z es c run some far)
+
+-- If the program is described as above only from tick `c` on, and an earlier bound covers the time
+-- before, the two add up. `e` is how many handlers may be open at that tick, the one that it
+-- calls included.
+pub nested-from : (k : Chip) (check : Check) (img : List ℕ) (r : k.Reg) (g : GoalPred)
+    (b depth c e : ℕ) (N : Nest k check img g b depth) → 0 < c → BankBoundSafe k check img r g c false →
+    ((es : List LEvent) (x y : BState k) → BRun k img (bank_power_on k img r) es x →
+        suc (frames_after_start true es) ≡ c → BStep k img x EvTick y → Inside N y e) →
+    BankBoundSafe k check img r g (c + (depth - e)) false
+nested-from k check img r g b depth c e N some before arrive es s run =
+    let n = frames_after_start true es in
+    let old = before es s run in
+    let good : c ≤ n → n < c + (depth - e) → (g s.st.ram ≡ false) × SafeIn check (view k img s.cart) s.st =
+        λ far low.
+        let (x, y, us, vs, first, tick, after, spent, rest) =
+            parted k img (bank_power_on k img r) s es c run some far in
+        let short : e + frames_after_start true vs < depth = omega only (low, rest) in
+        enough k check img g b depth N s (e + frames_after_start true vs) short
+            (count k check img g b depth N y s vs e (arrive us x y first spent tick) after short) in
+    let early : (n < c) ⊎ (c ≤ n) = omega in
+    let test : (c + (depth - e) ≤ n) ⊎ (n < c + (depth - e)) = omega in
+    (λ won. elim test [ inl done ↦ done | inr low ↦ elim early [
+            inl soon ↦ absurd (omega only (old.0 won, soon))
+          | inr far ↦ absurd (grind_qf only (won, (good far low).0)) ] ],
+        λ low. elim early [ inl soon ↦ old.1 soon | inr far ↦ (good far low).1 ])

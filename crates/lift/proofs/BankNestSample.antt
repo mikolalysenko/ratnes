@@ -1,0 +1,147 @@
+-- A small program that meets every condition of BankNest, so nobody has to take it on trust that a
+-- program can. The main program jumps to itself, and the NMI handler is a bare RTI. NMIs are on
+-- in the handler too, so the next one can come before the RTI has run, and the handlers nest.
+-- The board is an UNROM, and only the bytes that the program runs are named, not where they are.
+-- https://www.nesdev.org/wiki/NMI
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.cart.types use board-uxrom-Uxrom as Uxrom
+from Rattle.cpu.specs.Instructions use
+    Instr, MJmpAbs, MRti, OJmp, ORti, decode_official, hi8, lo8, push_s, u16_of, wrap16_add
+from Rattle.cpu.specs.Ops use FLAG_I, flag_i, norm_p, with_flag
+from Rattle.lift.crate.proofs.BankNest use At, Frame, Nest, Spares, pushed_p
+from Rattle.lift.specs.Bank use BState, BStepInstr, bank_instr, unrom, view
+from Rattle.lift.specs.Code use safe_code
+from Rattle.lift.specs.Machine use LState, MemAgrees, Pads, nmi_state, prg_read
+from RattleGenerated.Prelude use Bool, List, false, true, ◌≡◌, ◌⊎◌
+from native.List use get_or
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- JMP to itself at m, RTI at h, and the vector for NMI names h.
+abbrev pub Program : List ℕ → ℕ → ℕ → Type 0
+Program prg m h =
+    (32768 ≤ m) × (m < 65000) × (32768 ≤ h) × (h < 65000)
+    × (prg_read prg m ≡ 76) × (prg_read prg (m + 1) ≡ lo8 m) × (prg_read prg (m + 2) ≡ hi8 m)
+    × (prg_read prg h ≡ 64) × (u16_of (prg_read prg 65530) (prg_read prg 65531) ≡ h)
+
+abbrev place : Bool → ℕ → ℕ → ℕ
+place true m h = h
+place false m h = m
+
+abbrev code : Bool → Instr
+code true = record { mode = MRti; op = ORti }
+code false = record { mode = MJmpAbs; op = OJmp }
+
+-- The jump or the RTI is next. The status byte is 36: only I is set, and the bit that always is.
+record Runs (r : Uxrom) (m h : ℕ) (o w : Bool) (v : ℕ) (s : BState unrom) : Type 0 where
+    none : v ≡ 0
+    chip : s.cart ≡ r
+    pc : s.st.regs.pc ≡ place o m h
+    p : s.st.regs.p ≡ 36
+
+record Leaves (m h : ℕ) (o : Bool) (f : Frame) : Type 0 where
+    site : f.pc ≡ place o m h
+    p : norm_p f.p ≡ 36
+
+rom-byte : (prg : List ℕ) (s : LState) (pads : Pads) (mem : ℕ → ℕ) (a : ℕ) → MemAgrees prg s pads mem →
+    32768 ≤ a → a < 65536 → mem a ≡ prg_read prg a
+rom-byte prg s pads mem a agree low high = (agree a high).2 (grind only (low, high))
+
+reads : (prg : List ℕ) (m h : ℕ) → Program prg m h → (o : Bool) (s : LState) (pads : Pads) (mem : ℕ → ℕ) →
+    MemAgrees prg s pads mem → s.regs.pc ≡ place o m h → decode_official (mem s.regs.pc) ≡ some (code o)
+reads prg m h (a, b, c, d, jmp, lo, hi, rti, vec) true s pads mem agree at =
+    ap (λ x. decode_official (mem x)) at ∙ ap decode_official (rom-byte prg s pads mem h agree c omega ∙ rti)
+reads prg m h (a, b, c, d, jmp, lo, hi, rti, vec) false s pads mem agree at =
+    ap (λ x. decode_official (mem x)) at ∙ ap decode_official (rom-byte prg s pads mem m agree a omega ∙ jmp)
+
+one-of : (i j : Instr) → some i ≡ some j → i ≡ j
+one-of i j same = grind only same
+
+-- Which of the two instructions runs.
+jumps : (r : Uxrom) (img : List ℕ) (m h : ℕ) → Program (view unrom img r) m h → (o w : Bool) (v : ℕ)
+    (s z : BState unrom) (pads : Pads) → Runs r m h o w v s → (step : BStepInstr unrom img s pads z) →
+    step.1.1 ≡ code o
+jumps r img m h prog o w v s z pads now (_, (mem, i, d0, d1, agree, _, dec, eq)) =
+    one-of i (code o) (sym dec ∙ reads (view unrom img s.cart) m h
+        (subst (λ x. Program (view unrom img x) m h) (sym now.chip) prog) o s.st pads mem agree now.pc)
+
+-- What it does.
+after : Bool → ℕ → BState unrom → BState unrom → Type 0
+after true m s z = (z.cart ≡ s.cart) × (z.st.nmi_pending ≡ s.st.nmi_pending)
+after false m s z = (z.cart ≡ s.cart) × (z.st.nmi_pending ≡ s.st.nmi_pending)
+    × (z.st.regs.s ≡ s.st.regs.s) × (z.st.regs.p ≡ s.st.regs.p) × (z.st.ram ≡ s.st.ram) × (z.st.regs.pc ≡ m)
+
+effect : (r : Uxrom) (img : List ℕ) (m h : ℕ) → Program (view unrom img r) m h → (o w : Bool) (v : ℕ)
+    (s z : BState unrom) (pads : Pads) → Runs r m h o w v s → BStepInstr unrom img s pads z → after o m s z
+unfolding after
+effect r img m h prog true w v s z pads now (ok, (mem, i, d0, d1, agree, st, dec, eq)) =
+    let is = jumps r img m h prog true w v s z pads now (ok, (mem, i, d0, d1, agree, st, dec, eq)) in
+    let form = eq ∙ ap (λ j. bank_instr unrom img s pads mem j d0 d1) is in
+    (ap (λ y. y.cart) form, ap (λ y. y.st.nmi_pending) form)
+effect r img m h prog false w v s z pads now (ok, (mem, i, d0, d1, agree, st, dec, eq)) =
+    let is = jumps r img m h prog false w v s z pads now (ok, (mem, i, d0, d1, agree, st, dec, eq)) in
+    let form = eq ∙ ap (λ j. bank_instr unrom img s pads mem j d0 d1) is in
+    let prg = view unrom img s.cart in
+    let (a, b, c, d, jmp, lo, hi, rti, vec) = subst (λ x. Program (view unrom img x) m h) (sym now.chip) prog in
+    let l : mem (wrap16_add s.st.regs.pc 1) ≡ lo8 m =
+        ap (λ x. mem (wrap16_add x 1)) now.pc ∙ ap mem omega
+            ∙ rom-byte prg s.st pads mem (m + 1) agree omega omega ∙ lo in
+    let u : mem (wrap16_add s.st.regs.pc 2) ≡ hi8 m =
+        ap (λ x. mem (wrap16_add x 2)) now.pc ∙ ap mem omega
+            ∙ rom-byte prg s.st pads mem (m + 2) agree omega omega ∙ hi in
+    let to : z.st.regs.pc ≡ u16_of (lo8 m) (hi8 m) =
+        ap (λ y. y.st.regs.pc) form ∙ ap (λ x. u16_of x (mem (wrap16_add s.st.regs.pc 2))) l
+            ∙ ap (u16_of (lo8 m)) u in
+    (ap (λ y. y.cart) form, ap (λ y. y.st.nmi_pending) form, ap (λ y. y.st.regs.s) form,
+        ap (λ y. y.st.regs.p) form, ap (λ y. y.st.ram) form, to ∙ omega)
+
+vector : (prg : List ℕ) (m h : ℕ) (s : LState) → Program prg m h → (nmi_state prg s).regs.pc ≡ h
+vector prg m h s (a, b, c, d, jmp, lo, hi, rti, vec) =
+    let low : (x : ℕ) → 256 + (x % 256) < 600 = λ x. omega in
+    grind only (vec, low s.regs.s, low (push_s s.regs.s), low (push_s (push_s s.regs.s)))
+
+-- The program for any number of open handlers that the stack has room for.
+pub nest : (r : Uxrom) (img : List ℕ) (m h b depth : ℕ) → Program (view unrom img r) m h → b < 256 →
+    3 * depth ≤ b + 3 → Nest unrom safe_code img (λ _. false) b depth
+unfolding after
+nest r img m h b depth prog byte room = record {
+    Inner = Runs r m h; Left = Leaves m h; byte = byte; room = room;
+    safe = λ o w t v s place now pads mem ok agree _.
+        let prog2 = subst (λ x. Program (view unrom img x) m h) (sym now.chip) prog in
+        (code o, reads (view unrom img s.cart) m h prog2 o s.st pads mem agree now.pc, check o s mem now);
+    short = λ _ _ _ _ _ _ _. refl;
+    masked = λ o w v s now. ap flag_i now.p;
+    tick = λ o w v s now. record { none = now.none; chip = now.chip; pc = now.pc; p = now.p };
+    enter = λ o w t v s place now on ready.
+        let prog2 = subst (λ x. Program (view unrom img x) m h) (sym now.chip) prog in
+        (now.none, small o now, record { site = now.pc; p = ap (λ p. norm_p (pushed_p p)) now.p },
+            record { none = refl; chip = now.chip; pc = vector (view unrom img s.cart) m h s.st prog2;
+                p = ap (λ p. with_flag p FLAG_I true) now.p });
+    run = act
+} where
+    small : (o : Bool) {w : Bool} {v : ℕ} {s : BState unrom} → Runs r m h o w v s → s.st.regs.pc < 65536
+    small true now = omega only (now.pc, prog.3)
+    small false now = omega only (now.pc, prog.1)
+    check : (o : Bool) {w : Bool} {v : ℕ} (s : BState unrom) (mem : ℕ → ℕ) → Runs r m h o w v s →
+        safe_code s.st.regs mem (code o) ≡ true
+    check true s mem now = grind only (now.pc, now.p, prog.2, prog.3)
+    check false s mem now = grind only (now.pc, now.p, prog.0, prog.1)
+    act : (o w : Bool) (t v : ℕ) (s z : BState unrom) (pads : Pads) → At b depth t v s.st →
+        Runs r m h o w v s →
+        (step : BStepInstr unrom img s pads z) →
+        (z.st.nmi_pending ≡ true → (s.st.nmi_pending ≡ true) ⊎ (w ≡ true))
+        × (((u : ℕ) × (u ≤ t) × (z.st.regs.s ≡ t - u) × Spares t b s.st.ram z.st.ram × Runs r m h o w u z)
+           ⊎ ((step.1.1.mode ≡ MRti) × (o ≡ true) × (v ≡ 0)
+              × ((o' : Bool) (f : Frame) → Leaves m h o' f → z.st.regs.pc ≡ f.pc → z.st.regs.p ≡ norm_p f.p →
+                 Runs r m h o' w 0 z)))
+    act true w t v s z pads place now go =
+        let e = effect r img m h prog true w v s z pads now go in
+        (λ on. inl (sym e.1 ∙ on), inr (ap (λ i. i.mode) (jumps r img m h prog true w v s z pads now go), refl,
+            now.none, λ o' f left pc p. record {
+                none = refl; chip = e.0 ∙ now.chip; pc = pc ∙ left.site; p = p ∙ left.p }))
+    act false w t v s z pads place now go =
+        let e = effect r img m h prog false w v s z pads now go in
+        (λ on. inl (sym e.1 ∙ on), inl (0, omega, omega only (e.2, place.3, now.none),
+            λ a _ _. ap (λ x. get_or x a 0) e.4,
+            record { none = refl; chip = e.0 ∙ now.chip; pc = e.5; p = e.3 ∙ now.p }))
