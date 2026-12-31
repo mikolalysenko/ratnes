@@ -235,7 +235,7 @@ enum { FC = 1, FZ = 2, FI = 4, FD = 8, FB = 16, FU = 32, FV = 64, FN_ = 128 };
 typedef struct { u32 a, x, y, sp, nz, cf, vf, id, pc, cyc; } Regs;
 /* A jump at a waiting loop: where, when, with which registers, and whether anything was written since. For a loop that
  * changes a byte also which one it is, what it was, and for how many turns this jump is still the one to compare with. */
-typedef struct { u32 at, cyc, r0, r1, wrote, place, byte, left, most; } Turn;
+typedef struct { u32 at, cyc, r0, r1, wrote, place, byte, left, most, said; } Turn;
 
 typedef struct {
     ROMQ RtRom *rom;
@@ -1502,7 +1502,7 @@ FN u32 mixed_place(const Ctx *c, u32 place, u32 mark) {
 FN u32 rt_run(Ctx *c) {
     RtState *s = c->s;
     Regs r;
-    Turn w = {RT_NEVER, 0, 0, 0, 0, RT_NEVER, 0, 0, 0};
+    Turn w = {RT_NEVER, 0, 0, 0, 0, RT_NEVER, 0, 0, 0, 0};
     u32 taken = 0, ask = dmc_next(s), stop = quiet_until(c), turns = 0;
     r.a = s->a; r.x = s->x; r.y = s->y; r.sp = s->s; r.pc = s->pc; r.cyc = s->cyc;
     set_flags(&r, s->p);
@@ -1722,7 +1722,13 @@ FN u32 rt_run(Ctx *c) {
                     w.at = at; w.r0 = r0; w.r1 = r1; w.cyc = r.cyc; w.wrote = 0; w.byte = n; w.place = RT_NEVER;
                     break;
                 }
-                u32 byte = 0, same = w.at == at && !w.wrote;
+#if RT_PLAIN
+                const u32 said = s->hit | (s->seen & 1u) << 2;
+#else
+                const u32 said = s->hit | (u32)s->over << 1 | (s->seen & 1u) << 2;
+#endif
+                u32 byte = 0, same = w.at == at && !w.wrote && w.said == said;
+                w.said = said; /* what $2002 said in the last turn */
                 if (mark == RT_STIR || !(mark & RT_MIX)) w.place = RT_NEVER;
                 else {
                     /* This one comes back to a byte that it had already, and from then on does the same again. The jump to
@@ -1734,7 +1740,7 @@ FN u32 rt_run(Ctx *c) {
                     w.byte = byte; w.left = w.most;
                 }
                 if (mark == RT_STIR || (same && w.r0 == r0 && w.r1 == r1)) {
-                    if (mark != RT_STIR && (mark & RT_POLL) && till > r.cyc + 2u * turn) { const u32 then = status_changes(c); if (then < till) till = then; }
+                    if (mark != RT_STIR && (mark & RT_POLL)) { const u32 then = status_changes(c); if (then < till) till = then; }
                     const u32 k = till > r.cyc + turn + 16u ? (till - r.cyc - 16u) / turn : 0u;
                     if (mark == RT_STIR) stir(s->ram[c->rom->prg[place - 5u]], &s->ram[c->rom->prg[place - 3u]], &r.cf, k);
                     r.cyc += turn * k;
