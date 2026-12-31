@@ -265,6 +265,11 @@ class WarmupEdgeTests(unittest.TestCase):
                     self.assertEqual(_parse_state(out[0])["w"], "1")
                     self.assertEqual(_parse_state(out[1])["warm"], "0")
                     self.assertEqual(_parse_state(out[1])["w"], "1")
+                    # The flag of the vertical blank goes in the same dot, so it asks for no interrupt (INTERRUPT 29657).
+                    vbl_line = 291 if region == "dendy" else 241
+                    later = (341 - dot - 2) + vbl_line * 341 + 2
+                    out = _run_ppucheck(region, f"t {pre * 341 + dot}", "w 0 0x80", "nmi", "t 2", "nmi", f"t {later}", "nmi")
+                    self.assertEqual(out, ["0", "0", "1"])
 
     def test_reset_rearms_warmup_until_next_prerender_dot_1(self):
         for region in ("ntsc", "pal", "dendy"):

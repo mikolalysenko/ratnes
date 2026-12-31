@@ -1558,6 +1558,8 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
     (`registers::locked`). Until then the buffer behind `$2007` is held at 0 as well: a read moves `v` on and gives
     0 (`finish_access`). The simulated chips, started together from reset in four phases, have the first write that
     counts in the same CPU cycle as ratnes (`tools/hwtests/cold.py`, `tests/test_warmup.py`).
+    Such a write to `$2000` can ask for interrupts while the flag of the vertical blank is still up. None comes, because the flag
+    goes in the same dot (`suppress_nmi` in `registers::write_with_bus`).
 
 ### How well the two machines agree
 
