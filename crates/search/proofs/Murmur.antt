@@ -1,0 +1,272 @@
+-- `murmurhash3_x64_128` computes `specs.murmur_hash`, and the reference's own check of it.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Murmur ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian, rotate_left
+from Rattle.search.crate.needs use
+    fmix64-returns-clause-sem-goal,
+    mix_tail-loop-i-preserved-goal,
+    mix_tail-returns-clause-sem-goal,
+    mix_tail-returns-then-rem-eq0-clause-sem-goal,
+    murmurhash3_x64_128-loop-i-init-goal,
+    murmurhash3_x64_128-loop-i-preserved-goal,
+    murmurhash3_x64_128-returns-clause-sem-goal,
+    read_u64_le-returns-clause-sem-goal
+from Rattle.search.specs.Murmur use
+    murmur_block, murmur_blocks, murmur_end, murmur_hash, murmur_mix, murmur_mix1, murmur_mix2, murmur_tail
+from RattleGenerated.Prelude use List, None, Option, Some, [], length, ◌++◌, ◌∷◌
+from native.Bits use bit_or-eq-add, digit_laws, eq_of_test_bit-eq
+from native.List use
+    drop, drop-nil, drop-take, drop_of_length-le, get_elem?, length-drop, length-take, take, take-nil
+from native.Nat use pow-le-pow_right, pow-suc
+from std.Logic use inl, inr
+from std.Option use some_inj
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Bytes and words ----
+
+abbrev Bytes : List ℕ → Type 0
+Bytes xs = (i v : ℕ) → get_elem? xs i ≡ Some v → v < 256
+
+at-drop : (xs : List ℕ) (pos n v : ℕ) → get_elem? xs (pos + n) ≡ Some v → get_elem? (drop pos xs) n ≡ Some v
+at-drop xs zero n v h =
+  let e : zero + n ≡ n = omega in
+  subst (λ k. get_elem? xs k ≡ Some v) e h
+at-drop [] (suc pos) n v h = absurd (grind only (h))
+at-drop (x ∷ xs) (suc pos) n v h =
+  let e : suc pos + n ≡ suc (pos + n) = omega in
+  at-drop xs pos n v (subst (λ k. get_elem? (x ∷ xs) k ≡ Some v) e h)
+
+from-drop : (xs : List ℕ) (pos n v : ℕ) → get_elem? (drop pos xs) n ≡ Some v → get_elem? xs (pos + n) ≡ Some v
+from-drop xs zero n v h =
+  let e : n ≡ zero + n = omega in
+  subst (λ k. get_elem? xs k ≡ Some v) e h
+from-drop [] (suc pos) n v h = absurd (grind only (h))
+from-drop (x ∷ xs) (suc pos) n v h =
+  let e : suc (pos + n) ≡ suc pos + n = omega in
+  subst (λ k. get_elem? (x ∷ xs) k ≡ Some v) e (from-drop xs pos n v h)
+
+-- The word of the bytes from `i` on: that byte, and 256 times the word of the rest.
+next-word : (xs : List ℕ) (i v : ℕ) → get_elem? xs i ≡ Some v →
+  of_little_endian (drop i xs) ≡ v + 256 * of_little_endian (drop (suc i) xs)
+next-word [] i v h = absurd (grind only (h))
+next-word (x ∷ xs) zero v h = ap (λ z. z + 256 * of_little_endian xs) (some_inj.0 h)
+next-word (x ∷ xs) (suc i) v h = next-word xs i v h
+
+word-below : (xs : List ℕ) → Bytes xs → of_little_endian xs < 256 ^ length xs
+word-below [] _ = omega
+word-below (x ∷ xs) small =
+  let low : x < 256 = small zero x refl in
+  let rest = word-below xs λ i v h. small (suc i) v h in
+  omega (low, rest, pow-suc 256 (length xs))
+
+seven-below : (xs : List ℕ) → Bytes xs → length xs ≤ 7 → of_little_endian xs < 2 ^ 56
+seven-below xs small short =
+  let grows : 256 ^ length xs ≤ 256 ^ 7 = pow-le-pow_right omega short in
+  omega (word-below xs small, grows)
+
+-- A byte below a word that has moved up by 8 places.
+byte-below : (k b : ℕ) → k < 2 ^ 56 → b < 256 → bit_or ((k * 2 ^ 8) % 2 ^ 64) b ≡ b + 256 * k
+byte-below k b hk hb =
+  let whole : (k * 2 ^ 8) % 2 ^ 64 ≡ k * 2 ^ 8 = omega hk in
+  let low : b % 2 ^ 8 ≡ b = omega hb in
+  let apart : bit_and (k * 2 ^ 8) (b % 2 ^ 8) ≡ 0 = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf in
+  ap (λ x. bit_or x b) whole
+  ∙ bit_or-eq-add (k * 2 ^ 8) b (ap (bit_and (k * 2 ^ 8)) (sym low) ∙ apart)
+  ∙ omega
+
+-- ---- The answers ----
+
+pub fmix64-returns-clause-sem {𝓁} : fmix64-returns-clause-sem-goal {𝓁}
+unfolding murmur_mix
+fmix64-returns-clause-sem known =
+  rw (known.k-3.is, known.wrapping_mul-k-2.ensures.value, known.k-2.is, known.wrapping_mul-k.ensures.value, known.k.is) refl
+
+eight-at : (xs : List ℕ) (i a b c d e f g h : ℕ) →
+  get_elem? xs i ≡ Some a → get_elem? xs (i + 1) ≡ Some b → get_elem? xs (i + 2) ≡ Some c →
+  get_elem? xs (i + 3) ≡ Some d → get_elem? xs (i + 4) ≡ Some e → get_elem? xs (i + 5) ≡ Some f →
+  get_elem? xs (i + 6) ≡ Some g → get_elem? xs (i + 7) ≡ Some h →
+  [ a, b, c, d, e, f, g, h ] ≡ take 8 (drop i xs)
+eight-at xs i a b c d e f g h ha hb hc hd he hf hg hh =
+  first (drop i xs) (at-drop xs i 0 a (subst (λ k. get_elem? xs k ≡ Some a) zeroth ha))
+    (at-drop xs i 1 b hb) (at-drop xs i 2 c hc) (at-drop xs i 3 d hd) (at-drop xs i 4 e he)
+    (at-drop xs i 5 f hf) (at-drop xs i 6 g hg) (at-drop xs i 7 h hh)
+  where
+    zeroth : i ≡ i + 0
+    zeroth = omega
+    first : (ys : List ℕ) → get_elem? ys 0 ≡ Some a → get_elem? ys 1 ≡ Some b → get_elem? ys 2 ≡ Some c →
+      get_elem? ys 3 ≡ Some d → get_elem? ys 4 ≡ Some e → get_elem? ys 5 ≡ Some f →
+      get_elem? ys 6 ≡ Some g → get_elem? ys 7 ≡ Some h → [ a, b, c, d, e, f, g, h ] ≡ take 8 ys
+    first [] h0 _ _ _ _ _ _ _ = absurd (grind only (h0))
+    first (_ ∷ []) _ h1 _ _ _ _ _ _ = absurd (grind only (h1))
+    first (_ ∷ _ ∷ []) _ _ h2 _ _ _ _ _ = absurd (grind only (h2))
+    first (_ ∷ _ ∷ _ ∷ []) _ _ _ h3 _ _ _ _ = absurd (grind only (h3))
+    first (_ ∷ _ ∷ _ ∷ _ ∷ []) _ _ _ _ h4 _ _ _ = absurd (grind only (h4))
+    first (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ _ _ _ _ h5 _ _ = absurd (grind only (h5))
+    first (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ _ _ _ _ _ h6 _ = absurd (grind only (h6))
+    first (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ []) _ _ _ _ _ _ _ h7 = absurd (grind only (h7))
+    first (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) h0 h1 h2 h3 h4 h5 h6 h7 =
+      rw (sym (some_inj.0 h0), sym (some_inj.0 h1), sym (some_inj.0 h2), sym (some_inj.0 h3),
+          sym (some_inj.0 h4), sym (some_inj.0 h5), sym (some_inj.0 h6), sym (some_inj.0 h7)) refl
+
+pub read_u64_le-returns-clause-sem {𝓁} : read_u64_le-returns-clause-sem-goal {𝓁}
+read_u64_le-returns-clause-sem known =
+  known.from_le_bytes.ensures.value.0
+  ∙ ap of_little_endian (eight-at known.args.bytes.now known.args.at _ _ _ _ _ _ _ _
+      known.element-bytes.is known.element-bytes-2.is known.element-bytes-3.is known.element-bytes-4.is
+      known.element-bytes-5.is known.element-bytes-6.is known.element-bytes-7.is known.element-bytes-8.is)
+
+mix-nothing : (murmur_mix1 0 ≡ 0) × (murmur_mix2 0 ≡ 0)
+unfolding murmur_mix1 murmur_mix2
+mix-nothing = (refl, refl)
+
+xor-nothing : (a : ℕ) → bit_xor a 0 ≡ a
+xor-nothing a = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+pub mix_tail-returns-then-rem-eq0-clause-sem {𝓁} : mix_tail-returns-then-rem-eq0-clause-sem-goal {𝓁}
+unfolding murmur_tail
+mix_tail-returns-then-rem-eq0-clause-sem known =
+  let xs = known.args.bytes.now in
+  let from = known.args.offset in
+  let none : drop from xs ≡ [] =
+    drop_of_length-le xs (omega (known.rem.is, known.if-rem-eq0.is, known.len.ensures.value)) in
+  let h1 = known.args.h1.old in
+  let h2 = known.args.h2.old in
+  let one : bit_xor h1 (murmur_mix1 (of_little_endian (take 8 (drop from xs)))) ≡ h1 =
+    ap (λ t. bit_xor h1 (murmur_mix1 (of_little_endian (take 8 t)))) none
+    ∙ ap (bit_xor h1) mix-nothing.0 ∙ xor-nothing h1 in
+  let two : bit_xor h2 (murmur_mix2 (of_little_endian (drop 8 (drop from xs)))) ≡ h2 =
+    ap (λ t. bit_xor h2 (murmur_mix2 (of_little_endian (drop 8 t)))) none
+    ∙ ap (bit_xor h2) mix-nothing.1 ∙ xor-nothing h2 in
+  λ i. ((known.end-h1 ∙ sym one) i, (known.end-h2 ∙ sym two) i)
+
+at-take : (xs : List ℕ) (n i v : ℕ) → i < n → get_elem? xs i ≡ Some v → get_elem? (take n xs) i ≡ Some v
+at-take xs zero i v h _ = absurd (omega h)
+at-take [] (suc n) i v _ is = absurd (grind only (is))
+at-take (x ∷ xs) (suc n) zero v _ is = is
+at-take (x ∷ xs) (suc n) (suc i) v h is = at-take xs n i v (omega h) is
+
+from-take : (xs : List ℕ) (n i v : ℕ) → get_elem? (take n xs) i ≡ Some v → get_elem? xs i ≡ Some v
+from-take xs zero i v is = absurd (grind only (is))
+from-take [] (suc n) i v is = absurd (grind only (is))
+from-take (x ∷ xs) (suc n) zero v is = is
+from-take (x ∷ xs) (suc n) (suc i) v is = from-take xs n i v is
+
+pub mix_tail-loop-i-preserved {𝓁} : mix_tail-loop-i-preserved-goal {𝓁}
+mix_tail-loop-i-preserved known =
+  let xs = known.args.bytes.now in
+  let from = known.args.offset in
+  let t = drop from xs in
+  let v = known.loop-i in
+  let i = known.i.result in
+  let b = known.b.result in
+  let next : v.i ≡ suc i = omega (known.i.is, known.loop-i-test.is) in
+  let small : Bytes xs = λ k x h. known.ranges.bytes-items k x h in
+  let small-t : Bytes t = λ k x h. small (from + k) x (from-drop xs from k x h) in
+  let byte : b < 256 = omega (known.b.is, known.ranges-bytes.value) in
+  let here : get_elem? t i ≡ Some b =
+    at-drop xs from i known.element-bytes.value known.element-bytes.is ∙ ap Some (sym known.b.is) in
+  let len : length t < 16 = omega (length-drop from xs, known.requires.1) in
+  let within : i ≤ known.rem.result = omega (v.invariant.0, next) in
+  let done : (known.if-i-ge8.k1 ≡ of_little_endian (drop i (take 8 t))) × (known.if-i-ge8.k2 ≡ of_little_endian (drop (i - 8) (drop 8 t))) =
+    elim known.if-i-ge8.branch [
+      inl way ↦
+        let high : 8 ≤ i = way.if-i-ge8.is in
+        let head : length (take 8 t) ≤ 8 = omega (length-take 8 t) in
+        let place : 8 + (i - 8) ≡ i = omega high in
+        let after : v.i - 8 ≡ suc (i - 8) = omega (next, high) in
+        let rest = drop (suc (i - 8)) (drop 8 t) in
+        let short : length rest ≤ 7 = omega (length-drop (suc (i - 8)) (drop 8 t), length-drop 8 t, len) in
+        let small-r : Bytes rest = λ k x h. small-t (8 + (suc (i - 8) + k)) x (from-drop t 8 (suc (i - 8) + k) x (from-drop (drop 8 t) (suc (i - 8)) k x h)) in
+        let k2 : v.k2 ≡ of_little_endian rest = v.invariant.2 ∙ ap (λ k. of_little_endian (drop k (drop 8 t))) after in
+        ( way.k1-is ∙ v.invariant.1
+          ∙ ap of_little_endian (drop_of_length-le (take 8 t) (omega (head, next, high)) ∙ sym (drop_of_length-le (take 8 t) (omega (head, high))))
+        , way.k2-is ∙ ap (λ k. bit_or ((k * 2 ^ 8) % 2 ^ 64) b) k2
+          ∙ byte-below (of_little_endian rest) b (seven-below rest small-r short) byte
+          ∙ sym (next-word (drop 8 t) (i - 8) b (at-drop t 8 (i - 8) b (subst (λ k. get_elem? t k ≡ Some b) (sym place) here))) )
+    | inr way ↦
+        let low : i < 8 = way.if-i-ge8.is in
+        let rest = drop (suc i) (take 8 t) in
+        let short : length rest ≤ 7 = omega (length-drop (suc i) (take 8 t), length-take 8 t) in
+        let small-r : Bytes rest = λ k x h. small-t (suc i + k) x (from-take t 8 (suc i + k) x (from-drop (take 8 t) (suc i) k x h)) in
+        let k1 : v.k1 ≡ of_little_endian rest = v.invariant.1 ∙ ap (λ k. of_little_endian (drop k (take 8 t))) next in
+        let same : v.i - 8 ≡ i - 8 = omega (next, low) in
+        ( way.k1-is ∙ ap (λ k. bit_or ((k * 2 ^ 8) % 2 ^ 64) b) k1
+          ∙ byte-below (of_little_endian rest) b (seven-below rest small-r short) byte
+          ∙ sym (next-word (take 8 t) i b (at-take t 8 i b low here))
+        , way.k2-is ∙ v.invariant.2 ∙ ap (λ k. of_little_endian (drop k (drop 8 t))) same ) ] in
+  (within, done.0, done.1)
+
+pub mix_tail-returns-clause-sem {𝓁} : mix_tail-returns-clause-sem-goal {𝓁}
+unfolding murmur_tail murmur_mix1 murmur_mix2
+mix_tail-returns-clause-sem known =
+  let t = drop known.args.offset known.args.bytes.now in
+  let v = known.loop-i in
+  let start : v.i ≡ 0 = omega known.loop-i-test.is in
+  let start' : v.i - 8 ≡ 0 = omega start in
+  let k1 : v.k1 ≡ of_little_endian (take 8 t) = v.invariant.1 ∙ ap (λ k. of_little_endian (drop k (take 8 t))) start in
+  let k2 : v.k2 ≡ of_little_endian (drop 8 t) = v.invariant.2 ∙ ap (λ k. of_little_endian (drop k (drop 8 t))) start' in
+  let one : known.args.h1.new ≡ bit_xor known.args.h1.old (murmur_mix1 (of_little_endian (take 8 t))) =
+    rw (known.end-h1, known.wrapping_mul-k1.ensures.value, known.rotate_left-2.ensures.value, known.wrapping_mul-2.ensures.value, k1) refl in
+  let two : known.args.h2.new ≡ bit_xor known.args.h2.old (murmur_mix2 (of_little_endian (drop 8 t))) =
+    known.end-h2 ∙ elim known.if-rem-gt8.branch [
+      inl way ↦ rw (way.h2-is, way.wrapping_mul-k2.ensures.value, way.rotate_left.ensures.value, way.wrapping_mul.ensures.value, k2) refl
+    | inr way ↦
+        let none : drop 8 t ≡ [] = drop_of_length-le t {i = 8}
+          (omega (length-drop known.args.offset known.args.bytes.now, way.if-rem-gt8.is, known.rem.is, known.len.ensures.value)) in
+        way.h2-is ∙ sym (ap (λ r. bit_xor known.args.h2.old (murmur_mix2 (of_little_endian r))) none
+          ∙ ap (bit_xor known.args.h2.old) mix-nothing.1 ∙ xor-nothing known.args.h2.old) ] in
+  λ i. (one i, two i)
+
+one-wrap : (a c : ℕ) → (a % 2 ^ 64 + c) % 2 ^ 64 ≡ (a + c) % 2 ^ 64
+one-wrap a c = omega
+
+pub murmurhash3_x64_128-loop-i-init {𝓁} : murmurhash3_x64_128-loop-i-init-goal {𝓁}
+unfolding murmur_blocks
+murmurhash3_x64_128-loop-i-init known = (omega, refl)
+
+pub murmurhash3_x64_128-loop-i-preserved {𝓁} : murmurhash3_x64_128-loop-i-preserved-goal {𝓁}
+unfolding murmur_blocks murmur_block murmur_mix1 murmur_mix2
+murmurhash3_x64_128-loop-i-preserved known =
+  let v = known.loop-i in
+  let xs = known.args.bytes.now in
+  let seed = known.args.seed in
+  let next : suc v.i ≡ known.i.result = omega known.i.is in
+  let k1 = known.read_u64_le-k1.ensures.sem ∙ ap (λ a. of_little_endian (take 8 (drop a xs))) known.at.is in
+  let k2 = known.read_u64_le-k2.ensures.sem ∙ ap (λ a. of_little_endian (take 8 (drop (a + 8) xs))) known.at.is in
+  let one : known.wrapping_add-h1.result
+      ≡ (murmur_block (of_little_endian (take 8 (drop (v.i * 16) xs))) (of_little_endian (take 8 (drop (v.i * 16 + 8) xs))) (v.h1, v.h2)).0 =
+    rw (known.wrapping_add-h1.ensures.value, known.wrapping_mul-2.ensures.value, known.wrapping_add.ensures.value,
+        known.rotate_left-2.ensures.value, known.h1.is, known.wrapping_mul-k1.ensures.value,
+        known.rotate_left.ensures.value, known.wrapping_mul.ensures.value, k1) (one-wrap _ _) in
+  let two : known.wrapping_add-h2.result
+      ≡ (murmur_block (of_little_endian (take 8 (drop (v.i * 16) xs))) (of_little_endian (take 8 (drop (v.i * 16 + 8) xs))) (v.h1, v.h2)).1 =
+    rw (known.wrapping_add-h2.ensures.value, known.wrapping_mul-4.ensures.value, known.wrapping_add-2.ensures.value,
+        known.rotate_left-4.ensures.value, known.h2.is, known.wrapping_mul-k2.ensures.value,
+        known.rotate_left-3.ensures.value, known.wrapping_mul-3.ensures.value, k2, one) (one-wrap _ _) in
+  ( omega (known.i.is, known.loop-i-test.is)
+  , (λ i. (one i, two i))
+    ∙ ap (murmur_block (of_little_endian (take 8 (drop (v.i * 16) xs))) (of_little_endian (take 8 (drop (v.i * 16 + 8) xs)))) v.invariant.1
+    ∙ ap (λ k. murmur_blocks k xs (seed, seed)) next )
+
+pub murmurhash3_x64_128-returns-clause-sem {𝓁} : murmurhash3_x64_128-returns-clause-sem-goal {𝓁}
+unfolding murmur_hash murmur_end
+murmurhash3_x64_128-returns-clause-sem known =
+  let v = known.loop-i in
+  let xs = known.args.bytes.now in
+  let seed = known.args.seed in
+  let len : known.len-len.result ≡ length xs = known.len-len.ensures.value in
+  let count : known.nblocks.result ≡ length xs / 16 = known.nblocks.is ∙ ap (λ k. k / 16) len in
+  let all : v.i ≡ length xs / 16 = omega (known.loop-i-test.is, v.invariant.0, count) in
+  let h : ℕ × ℕ = (known.borrow-mix_tail.new, known.borrow-mix_tail-2.new) in
+  let state : h ≡ murmur_tail (drop (length xs / 16 * 16) xs) (murmur_blocks (length xs / 16) xs (seed, seed)) =
+    known.mix_tail.ensures.sem
+    ∙ ap (λ k. murmur_tail (drop (k * 16) xs) (v.h1, v.h2)) count
+    ∙ ap (murmur_tail (drop (length xs / 16 * 16) xs)) (v.invariant.1 ∙ ap (λ k. murmur_blocks k xs (seed, seed)) all) in
+  let mixed : (known.wrapping_add-h1-3.result, known.wrapping_add-h2-3.result) ≡ murmur_end known.len-len.result h =
+    rw (known.wrapping_add-h2-3.ensures.value, known.wrapping_add-h1-3.ensures.value, known.fmix64-h1.ensures.sem,
+        known.fmix64-h2.ensures.sem, known.wrapping_add-h2-2.ensures.value, known.wrapping_add-h1-2.ensures.value,
+        known.h1.is, known.h2.is) refl in
+  mixed ∙ ap (λ n. murmur_end n h) len ∙ ap (murmur_end (length xs)) state
