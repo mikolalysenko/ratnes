@@ -824,6 +824,11 @@ def check_svg(issues, root, m):
     )
     check_regex(issues, rel, text, "verdict ROMs", r"Verdict ROMs: (\d+/\d+) judged", f"{m['verdict.pass']}/{m['verdict.judged']}")
     check_regex(issues, rel, text, "legend partial", r">(\d+ #\[partial\])</text>", f"{m['crates.partial']} #[partial]")
+    check_regex(
+        issues, rel, text, "footer ensures",
+        r"All \d+ crates proved total in CI \(([\d,]+ fns with [\d,]+) ensures clauses\)",
+        f"{fmt_int(m['crates.ensures_fns'])} fns with {fmt_int(m['crates.ensures_clauses'])}",
+    )
     for cname in sorted(k.split(".")[1] for k in m if k.startswith("crate.") and k.endswith(".rt_lines")):
         rt = m[f"crate.{cname}.rt_lines"]
         antt = m[f"crate.{cname}.antt_lines"]
