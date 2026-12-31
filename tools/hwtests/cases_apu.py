@@ -183,6 +183,19 @@ def sample_rates():
         yield Case("DMC", "RATE %X" % rate, code + "lda $4015\nsta $0300\n", 1)
 
 
+def rate_changes():
+    """$4010 written around the moment at which the channel's timer starts again. It takes the rate that is there then, so
+    a write in time makes the whole next step long or short. A fetch waits for the output unit's eighth step and tells
+    when that was. Found with a game that changes the rate just there.
+    https://www.nesdev.org/wiki/APU_DMC"""
+    for rate in (0x00, 0x0B, 0x0E):
+        def make(k):
+            s = Script().put(0, 0x4013).put(0x0F, 0x4010).put(0x10, 0x4015).until(TURN + 20).put(0x10, 0x4015)
+            s.do("lda #$%02X\n" % rate).until(TURN + PERIOD // 8 * 3 - 3 + k).do("sta $4010\n")
+            return s.text + "lda #$10\nr0: bit $4015\nbne r0\nlda $4015\nsta $0300\n"
+        yield from many("DMC", "RATE F TO %X" % rate, range(-9, 7), make, 1)
+
+
 def sample_flags():
     """The interrupt flag, the loop flag and whether bytes are left, before the first fetch and after each."""
     for flags in (0x00, 0x40, 0x80, 0xC0):
@@ -369,6 +382,6 @@ def interrupts():
 
 
 def cases():
-    for make in (length_switches, lengths, length_edges, frame_counter, mode_changes, sample_rates, sample_flags, sample_stops, looks,
+    for make in (length_switches, lengths, length_edges, frame_counter, mode_changes, sample_rates, rate_changes, sample_flags, sample_stops, looks,
                  dma_and_cpu, crossings, conflicts, sprite_dma, interrupts):
         yield from make()
