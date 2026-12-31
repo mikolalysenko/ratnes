@@ -100,6 +100,23 @@ def game(seed):
     return harness.ines(banks + bytes(last), mapper=2)
 
 
+def branch_game(seed):
+    """Waits in a taken branch, which looks for interrupts before its last cycle, while a sample that loops stops the
+    processor every 432 cycles. What the stack still holds tells after which instruction the interrupt was taken.
+    https://www.nesdev.org/wiki/CPU_interrupts#Branch_instructions_and_interrupts"""
+    lda_sta = lambda v, reg: bytes([0xA9, v, 0x8D, reg & 0xFF, reg >> 8])
+    reset = asm(0xC000, [
+        h("78 D8 A2 FF 9A A9 00 8D 00 20 8D 01 20"),
+        ("w1",), h("2C 02 20"), (0x10, "w1"), ("w2",), h("2C 02 20"), (0x10, "w2"),
+        lda_sta(0x40, 0x4017), lda_sta(0x4F, 0x4010), lda_sta(seed, 0x4012), lda_sta(0xFF, 0x4013), lda_sta(0x10, 0x4015),
+        lda_sta(0x90, 0x2000), ("idle",), h("B8"), (0x50, "idle")])
+    nmi = asm(0xD000, [h("E6 1A A6 1A"), ("b",), h("CA"), (0xD0, "b"), h("40")])
+    last = bytearray(0x4000)
+    for at, code in ((0xC000, reset), (0xD000, nmi), (0xFFFA, h("00 D0 00 C0 00 C0"))):
+        last[at - 0xC000:at - 0xC000 + len(code)] = code
+    return harness.ines(bytes(0x4000) + bytes(last), mapper=2)
+
+
 def chr_game(seed):
     """The same as a CNROM game: four banks of patterns in ROM, by which the hits differ, and both nametables."""
     return split_game(seed, 3)
@@ -361,6 +378,10 @@ class ClockedTests(unittest.TestCase):
             hits, misses = hits + self.last[0x20], misses + self.last[0x21]
         self.assertGreater(hits, 300)
         self.assertGreater(misses, 100)
+
+    def test_branch_that_waits_for_a_sample(self):
+        for seed in range(6):
+            self.compare(seed, seed % 3, seed // 3, branch_game)
 
     def test_mmc2_whose_tiles_switch_the_patterns(self):
         hits = misses = switched = 0

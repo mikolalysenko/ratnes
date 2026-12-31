@@ -840,6 +840,7 @@ static int run(Ctx *c) {
     uint8_t *ram = s->ram;
     const uint8_t *high = rom->prg + high_at(rom, s), *low = rom->prg + low_at(rom, s);
     uint8_t a = s->a, x = s->x, y = s->y, sp = s->s, m, op, ng, zr, vf, cf, pid, io = 0, early;
+    uint32_t late = 0; /* cycles that a taken branch waited after it had looked for interrupts */
     uint16_t pc = s->pc, ad = 0, at, w_at[4], opened = 0;
     uint8_t w_old[4], ramcode[3], bus = 0;
     uint32_t nw;
@@ -857,6 +858,7 @@ static int run(Ctx *c) {
                 SAVE;
                 at = pc;
                 early = (uint8_t)open_step(c, &bus);
+                late = 0;
                 a = s->a, x = s->x, y = s->y, sp = s->s, pc = opened = s->pc, cyc = s->cyc;
                 SETFLAGS(s->p);
                 low = rom->prg + low_at(rom, s), high = rom->prg + high_at(rom, s);
@@ -884,6 +886,7 @@ static int run(Ctx *c) {
         if (r->exec && pc >= 0x8000u) r->exec[place(rom, s, pc)]++;
         cyc += cost;
         early = 0;
+        late = 0;
         nw = 0;
         if (ask <= start + 3u && (op == 0xAD || op == 0xBD || op == 0xB9) && ABS16 >> 8 == 0x40u && ((ABS16 + (op == 0xBD ? x : op == 0xB9 ? y : 0u)) & 0xFFFEu) == 0x4016u) {
             /* The read of a controller waits for the sample, so its port hears two reads, before and after
@@ -990,6 +993,7 @@ static int run(Ctx *c) {
             if (s->request < cyc) more = stall(s, op, start, len, len, &from);
             for (uint32_t i = 0; i < nw; i++) if (more && w_cyc[i] >= from) w_cyc[i] += more;
             cyc += more;
+            if (early && more && from == start + 2u) late = more; /* it had polled before it waited */
             ask = dmc_next(s);
         }
         if (io) {
@@ -1004,7 +1008,7 @@ static int run(Ctx *c) {
         for (uint32_t i = 0; i < nw; i++)
             if (w_cyc[i] > c->cut && r->late < 8) { r->late_at[r->late] = w_at[i]; r->late_old[r->late++] = w_old[i]; }
         uint64_t seen = nmi_seen(c);
-        if (seen != CK_NEVER && seen + 2u + early <= cyc) { taken = 1; break; }
+        if (seen != CK_NEVER && seen + 2u + early + late <= cyc) { taken = 1; break; }
         if (seen > cyc - 1u && c->see <= cyc - 1u) break;
         stop = quiet_until(c);
     }
