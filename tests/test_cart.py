@@ -285,9 +285,9 @@ class CartTests(unittest.TestCase):
                 b"truncated",
             ),
             (
-                "nes2_size_overflow",
+                "nes2_size_overflow_then_ines",       # 253 banks of 16 KiB
                 bytes([0x4E, 0x45, 0x53, 0x1A, (63 << 2) | 1, 0, 0, 0x08, 0, 0x0F, 0, 0, 0, 0, 0, 0]),
-                b"large size",
+                b"truncated",
             ),
         ]
         for label, image, expected in cases:
@@ -295,6 +295,24 @@ class CartTests(unittest.TestCase):
                 done = info_cmd(self.write_rom(image, f"{label}.nes"))
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn(expected, done.stderr)
+
+    def test_nes2_size_that_no_number_holds(self):
+        """2^63 * 3 bytes exceed the image as well, so the header is an iNES one, and what follows the ROM nobody's.
+        https://www.nesdev.org/wiki/INES#Variant_comparison"""
+        header = bytes([0x4E, 0x45, 0x53, 0x1A, (63 << 2) | 1, 0, 0x10, 0x28, 0, 0x0F, 0, 0, 0, 0, 3, 0])
+        image = header + bytes(range(256)) * (253 * 64)
+        done = info_cmd(self.write_rom(image + b"more", "overflow.nes"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        info = dict(parse_info(done.stdout))
+        self.assertEqual((info["format"], info["mapper"], info["prg_rom"]), ("ines", "1", str(253 * 16384)))
+
+    def test_a_low_trainer_is_not_at_7000_too(self):
+        """https://www.nesdev.org/wiki/INES_Mapper_017"""
+        trainer = bytes(range(1, 256)) * 3
+        for submapper, at in ((0, 0x7000), (1, 0x5D00), (2, 0x5E00), (3, 0x5F00)):
+            img = nes2(tagged_banks(8, 16384), mapper=17, submapper=submapper, trainer=trainer[:512], prg_ram_shift=9)
+            out = self.check_cmds(img, [f"r {at + 0x120:04X}", "r 7120"])
+            self.assertEqual(out, [f"{trainer[0x120]:02X}", f"{trainer[0x120]:02X}" if at == 0x7000 else "00"], submapper)
 
     def test_trainer_loads_at_7000(self):
         trainer = bytes([(i * 7 + 3) & 0xFF for i in range(512)])
