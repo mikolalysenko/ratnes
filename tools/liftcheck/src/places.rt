@@ -1,5 +1,6 @@
 //! liftcheck places ROM TABLE: checks a table of places (crates/lift/src/walk.rt) for a cartridge
-//! with an MMC1, 8 KB of RAM and nothing in that RAM at power-on. If the table holds, then one byte
+//! with an MMC1, 8 KB of RAM and nothing in that RAM at power-on, or for one with an MMC2. The
+//! header of the ROM image says which. If the table holds, then one byte
 //! of the console's RAM does not get its value before so many frames have ended since power-on,
 //! whatever the player does.
 //!
@@ -19,6 +20,8 @@
 //!   for each row two scripts, for depth 0 and for the others: from u32, upto u32, to u32
 //!   each line: kind, bit, one, 0, a u32, b u32, c u32
 //!
+//! For an MMC2 only the PRG bank counts among the chip's registers, and the others are 0.
+//!
 //! Row `r` at depth `d` is entry number `128 r + d`. A line names the entry that it means at depth
 //! 0, also where there is none.
 //!
@@ -34,6 +37,8 @@ use std::process::ExitCode;
 use cart::Region;
 use cart::board::mmc1::Mmc1;
 use cart::board::mmc1multi::mmc1multi_kind;
+use cart::board::mmc24::Mmc24;
+use lift::socket::Socket;
 use lift::table::{Cell, Moment, Row, Table};
 use lift::walk::{Claim, Climb, Exits, Half, Line, Script, holds};
 use lift::{AbsByte, AbsRegs, Hour, Spot};
@@ -87,7 +92,18 @@ fn pair(d: &[u8], at: usize) -> AbsByte {
     AbsByte { val: d[at], mask: d[at + 1] }
 }
 
-fn chip(d: &[u8], at: usize) -> Result<Mmc1, String> {
+/// An MMC2 shows one of 16 banks at $8000.
+/// https://www.nesdev.org/wiki/MMC2
+fn eight(d: &[u8], at: usize) -> Result<Socket, String> {
+    if d[at + 5] > 15 || d[at..at + 5].iter().any(|v| *v != 0) {
+        return Err(format!("no such state of the chip at byte {}", at));
+    }
+    let mut chip = Mmc24::new(false);
+    chip.prg_bank = d[at + 5] & 15;
+    Ok(Socket::Eight(chip))
+}
+
+fn serial(d: &[u8], at: usize) -> Result<Socket, String> {
     let (shift, count, control) = (d[at], d[at + 1], d[at + 2]);
     let (chr_bank0, chr_bank1, prg_bank) = (d[at + 3], d[at + 4], d[at + 5]);
     if shift > 31 || count > 4 || control > 31 || chr_bank0 > 31 || chr_bank1 > 31
@@ -95,9 +111,9 @@ fn chip(d: &[u8], at: usize) -> Result<Mmc1, String> {
     {
         return Err(format!("no such state of the chip at byte {}", at));
     }
-    Ok(Mmc1 {
+    Ok(Socket::Serial(Mmc1 {
         shift, count, control, chr_bank0, chr_bank1, prg_bank, write_cooldown: 0, ppu_a12: false,
-    })
+    }))
 }
 
 fn registers(d: &[u8], at: usize) -> AbsRegs {
@@ -119,15 +135,13 @@ fn base(d: &[u8], at: usize) -> Spot {
     }
     let none = AbsByte { val: 0, mask: 0 };
     let regs = AbsRegs { a: none, x: none, y: none, s: none, p: none, pc: 0, pc_known: false };
-    let chip = Mmc1 {
-        shift: 0, count: 0, control: 0, chr_bank0: 0, chr_bank1: 0, prg_bank: 0, write_cooldown: 0,
-        ppu_a12: false,
-    };
+    let chip = Socket::Serial(Mmc1::new());
     Spot { regs, val, mask, chip, on: false, up: 0, due: 0, held: 0, loud: false }
 }
 
 /// The ticks and the lower side of the cycles stand in the moments.
-fn row(d: &[u8], at: usize) -> Result<Row, String> {
+fn row(d: &[u8], at: usize, two: bool) -> Result<Row, String> {
+    let chip = if two { eight(d, at + 12)? } else { serial(d, at + 12)? };
     let hour = Hour {
         ticks: 0, lo: 0, hi: long(d, at + 32), bounded: flag(d, at + 22)?,
         late: flag(d, at + 23)?, loan: flag(d, at + 24)?, soon: d[at + 25],
@@ -136,7 +150,7 @@ fn row(d: &[u8], at: usize) -> Result<Row, String> {
     Ok(Row {
         base: long(d, at + 40), from: long(d, at + 44), upto: long(d, at + 48),
         first: long(d, at + 52), low: d[at + 29], high: d[at + 30], other: long(d, at + 56),
-        regs: registers(d, at), chip: chip(d, at + 12)?, on: flag(d, at + 18)?, up: d[at + 19],
+        regs: registers(d, at), chip, on: flag(d, at + 18)?, up: d[at + 19],
         due: d[at + 20], held: d[at + 21], loud: flag(d, at + 27)?, hour,
     })
 }
@@ -164,7 +178,7 @@ fn line(d: &[u8], at: usize) -> Result<Line, String> {
     })
 }
 
-fn table(d: &[u8], n: &Counts) -> Result<Table, String> {
+fn table(d: &[u8], n: &Counts, two: bool) -> Result<Table, String> {
     let mut bases: Vec<Spot> = Vec::with_capacity(n.bases);
     let mut rows: Vec<Row> = Vec::with_capacity(n.rows);
     let mut cells: Vec<Cell> = Vec::with_capacity(n.cells);
@@ -175,7 +189,7 @@ fn table(d: &[u8], n: &Counts) -> Result<Table, String> {
         at += BASE;
     }
     while rows.len() < n.rows {
-        rows.push(row(d, at)?);
+        rows.push(row(d, at, two)?);
         at += ROW;
     }
     while cells.len() < n.cells {
@@ -189,7 +203,7 @@ fn table(d: &[u8], n: &Counts) -> Result<Table, String> {
     Ok(Table { bases, rows, cells, times })
 }
 
-fn parts(d: &[u8]) -> Result<Parts, String> {
+fn parts(d: &[u8], two: bool) -> Result<Parts, String> {
     if d.len() < HEAD || &d[..8] != b"WALK0003" {
         return Err("not a table of places".to_string());
     }
@@ -204,7 +218,7 @@ fn parts(d: &[u8]) -> Result<Parts, String> {
     if d.len() != size {
         return Err(format!("the table has {} bytes, not {}", d.len(), size));
     }
-    let table = table(d, &n)?;
+    let table = table(d, &n, two)?;
     let mut scripts: Vec<Script> = Vec::with_capacity(2 * n.rows);
     while scripts.len() < 2 * n.rows {
         let at = first + scripts.len() * SCRIPT;
@@ -224,16 +238,18 @@ fn read(path: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-/// The theorem (`accepted-from-file` in crates/lift/proofs/WalkBounded.antt) is about these cartridges alone. Two
-/// submappers are boards of their own. With more than 256 KiB the half of the program goes by where the PPU is, and the
-/// machine of the theorem has no PPU.
+/// The theorems (`accepted-from-file` and `accepted-from-mmc2-file` in crates/lift/proofs/WalkBounded.antt) are about
+/// these cartridges alone. Says whether it is one with an MMC2. Of the MMC1, two submappers are boards of their own. With
+/// more than 256 KiB the half of the program goes by where the PPU is, and the machine of the theorem has no PPU.
 /// https://www.nesdev.org/wiki/NES_2.0_submappers#001:_MMC1
 /// https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM
-fn suits(rom: &cart::Rom) -> Result<(), String> {
-    if rom.header.mapper != 1 {
-        return Err(format!("mapper {} instead of 1", rom.header.mapper));
+/// https://www.nesdev.org/wiki/MMC2
+fn suits(rom: &cart::Rom) -> Result<bool, String> {
+    let two = rom.header.mapper == 9;
+    if rom.header.mapper != 1 && !two {
+        return Err(format!("mapper {} instead of 1 or 9", rom.header.mapper));
     }
-    if mmc1multi_kind(1, rom.header.nes2, rom.header.submapper).is_some() {
+    if !two && mmc1multi_kind(1, rom.header.nes2, rom.header.submapper).is_some() {
         return Err(format!("submapper {} is another board", rom.header.submapper));
     }
     if rom.header.region != Region::Ntsc {
@@ -246,10 +262,10 @@ fn suits(rom: &cart::Rom) -> Result<(), String> {
         return Err(format!("a program of {} bytes", rom.prg.len()));
     }
     let ram = rom.header.prg_ram.saturating_add(rom.header.prg_nvram);
-    if ram != 8192 {
+    if !two && ram != 8192 {
         return Err(format!("{} bytes of RAM on the cartridge instead of 8192", ram));
     }
-    Ok(())
+    Ok(two)
 }
 
 /// The bytes that five bits of a bank register reach without the outer bank's line.
@@ -274,16 +290,16 @@ fn check(args: &[String]) -> Result<String, String> {
         Ok(rom) => rom,
         Err(_) => return Err("invalid ROM image".to_string()),
     };
-    suits(&rom)?;
-    let t = parts(&read(&args[3])?)?;
-    if !holds(&rom.prg, &t.claim, &t.table, &t.scripts, &t.lines) {
+    let two = suits(&rom)?;
+    let t = parts(&read(&args[3])?, two)?;
+    if !holds(&rom.prg, two, &t.claim, &t.table, &t.scripts, &t.lines) {
         return Err("the table does not hold".to_string());
     }
     Ok(format!(
         "places ram[{}]={} not-before={} rows={} entries={} templates={} lines={} clock=from-power-on \
-         region=NTSC mapper=1 ram_fill=0 cartridge_ram=8192 prg_len={} prg_sha256={}",
+         region=NTSC mapper={} ram_fill=0 cartridge_ram={} prg_len={} prg_sha256={}",
         t.claim.cell, t.claim.value, t.claim.ticks, t.table.rows.len(), entries(&t.table),
-        t.table.bases.len(), t.lines.len(), rom.prg.len(), to_hex(&sha256(&rom.prg))
+        t.table.bases.len(), t.lines.len(), rom.header.mapper, if two { 0 } else { 8192 }, rom.prg.len(), to_hex(&sha256(&rom.prg))
     ))
 }
 

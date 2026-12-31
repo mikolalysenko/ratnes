@@ -1,5 +1,5 @@
 /*
- * clocked.h: a step machine that counts every cycle, for NROM, UNROM, CNROM and AxROM games.
+ * clocked.h: a step machine that counts every cycle, for NROM, UNROM, CNROM, AxROM and MMC2 games.
  *
  * tools/banked steps a game from handler to handler, which is enough when nothing happens in between.
  * Some games keep stirring a random number in the loop that waits for the next vertical blank, or
@@ -17,11 +17,12 @@
  * with `ratnes`, all 2,048 bytes of RAM after every frame.
  *
  * Built with -DCK_PICTURE it also keeps video memory and knows when sprite 0 is hit, which a game with
- * a split screen needs: AxROM is refused without it, and without it sprite 0 is never hit. A state is then
+ * a split screen needs: AxROM and MMC2 are refused without it, and without it sprite 0 is never hit. A state is then
  * 10 KiB larger.
  * Only as much of the picture is followed as that takes: the address in the chip up to the last line of
  * sprite 0, and the background under it. After that the address counts as unknown until the program
- * sets it again, and using it before then is an error, not a guess.
+ * sets it again, and using it before then is an error, not a guess. On an MMC2 the tiles that are fetched switch
+ * the banks of patterns, so there the whole picture is followed, tile by tile.
  * The sprite overflow flag is left out: bit 5 of a read of $2002 is always 0 here. That is a guess, and
  * wrong in a frame that shows more than eight sprites in a line, so a program that uses the bit, or runs
  * what such a read left on the bus, has to be checked on `ratnes`.
@@ -29,6 +30,7 @@
  * https://www.nesdev.org/wiki/UxROM
  * https://www.nesdev.org/wiki/CNROM
  * https://www.nesdev.org/wiki/AxROM
+ * https://www.nesdev.org/wiki/MMC2
  * https://www.nesdev.org/wiki/Mirroring
  * https://www.nesdev.org/wiki/PPU_scrolling
  * https://www.nesdev.org/wiki/PPU_OAM#Sprite_0_hits
@@ -45,13 +47,15 @@
 #include <stdint.h>
 
 #define CK_RAM 2048
-#define CK_MAX_PRG (256 * 1024)
+#define CK_MAX_PRG (272 * 1024)
 #define CK_MAX_CHR (128 * 1024)
 
 typedef struct {
+    /* An MMC2's banks of 8 KiB are laid out as sixteen banks of 16 KiB, each with the fixed one at A000 as its
+     * upper half, and the last 16 KiB: so all boards have one bank at 8000 and one at C000. */
     uint8_t prg[CK_MAX_PRG];
     uint32_t prg_len;
-    uint8_t mapper; /* 0, 2, 3 or 7 */
+    uint8_t mapper; /* 0, 2, 3, 7 or 9 */
     uint8_t conflicts; /* a write to the board meets the byte that the ROM puts on the bus */
     uint8_t open;   /* there is nothing at 4020 to 7FFF */
     uint8_t wires;  /* the nametables: KIT_HORIZONTAL or KIT_VERTICAL (tools/kit/ines.h); AxROM shows one at a time */
@@ -101,6 +105,13 @@ typedef struct {
     uint8_t oam_at;
     uint8_t bus;       /* the byte that last went over the chip's data pins; it doesn't fade here */
     uint8_t sprite[4]; /* the first sprite */
+    /* MMC2 only */
+    uint8_t banks[4];  /* what B000, C000, D000 and E000 were given */
+    uint8_t latch[2];  /* for each half of the patterns: 0 after tile FD, 1 after tile FE */
+    uint8_t line[34];  /* the background's patterns in this line, the first two fetched in the line before */
+    uint8_t row;       /* the pattern of sprite 0 in this line */
+    uint8_t sprites[256];
+    uint8_t found[24]; /* place, tile and attributes of the eight sprites found for the next line */
     uint8_t pal[32];
     uint8_t nt[2048];
     uint8_t chr[8192];
@@ -114,7 +125,7 @@ typedef enum {
     CK_BAD_OPCODE, /* an opcode that stops the processor, or one outside the official 151 if those are not allowed */
     CK_PC_OPEN,    /* the program counter left ROM, and RAM code is not allowed */
     CK_STUCK,      /* no NMI for 16 frames */
-    CK_UNMODELLED  /* a sample that loops or asks for an interrupt, or another register of that kind */
+    CK_UNMODELLED  /* a sample that asks for an interrupt, or another register of that kind */
 } CkError;
 
 /* What a run is told and what it reports. Pointers may be NULL. */

@@ -121,9 +121,90 @@ static void sprite_line(CkState *s, int32_t line, int32_t from, int32_t to) {
     }
 }
 
+/* ---- MMC2: https://www.nesdev.org/wiki/MMC2#CHR_banking */
+
+/* The byte of a pattern in the bank that is switched in, and what fetching it does to the latches. */
+static uint8_t pattern(const CkRom *rom, const CkState *s, uint32_t at) {
+    uint32_t half = at >> 12 & 1u;
+    return rom->chr[(s->banks[2u * half + s->latch[half]] * 0x1000u + (at & 0xFFFu)) % rom->chr_len];
+}
+static void fetched(CkState *s, uint32_t at) {
+    if (at == 0x0FD8u || at == 0x0FE8u) s->latch[0] = at == 0x0FE8u;
+    if ((at & 0x1FF8u) == 0x1FD8u || (at & 0x1FF8u) == 0x1FE8u) s->latch[1] = (at & 0x1FF8u) == 0x1FE8u;
+}
+static uint8_t both(const CkRom *rom, CkState *s, uint32_t at) {
+    uint8_t b = pattern(rom, s, at) | pattern(rom, s, at + 8u);
+    fetched(s, at + 8u);
+    return b;
+}
+
+static void tile9(const CkRom *rom, CkState *s, uint32_t i) {
+    s->line[i] = both(rom, s, (s->ctrl >> 4 & 1u) * 0x1000u + s->nt[table(s, s->v)] * 16u + (s->v >> 12));
+    next_column(s);
+}
+
+/* The sprites of the next line. Only sprite 0's pattern counts, and what the others do to the latches. A place in the
+ * list that stays empty is fetched too, as tile FF, and of tall sprites that is a tile that switches a latch. The line
+ * before the picture fetches once more what the last line found.
+ * https://www.nesdev.org/wiki/PPU_sprite_evaluation and https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320 */
+static void sprites9(const CkRom *rom, CkState *s, int32_t line) {
+    uint32_t tall = s->ctrl >> 5 & 1u, high = tall ? 16u : 8u, n = 0, i = 0;
+    if (line >= 0) {
+        memset(s->found, 0xFF, sizeof s->found);
+        for (; i < 256u && n < 8u; i += 4u)
+            if ((uint32_t)(line - s->sprites[i]) < high) memcpy(s->found + 3u * n++, s->sprites + i, 3);
+        if (n < 8u && (uint32_t)(line - s->sprites[252]) >= high) s->found[3u * n] = s->sprites[252]; /* it was looked at last */
+    }
+    for (i = 0; i < 8u; i++) {
+        const uint8_t *f = s->found + 3u * i;
+        uint32_t row = (uint32_t)((line < 0 ? 5 : line) - f[0]) & (high - 1u), tile = f[1], at;
+        if (f[2] & 0x80u) row = high - 1u - row;
+        if (tall) at = (tile & 1u) * 0x1000u + (tile & 0xFEu) * 16u + (row & 8u) * 2u + (row & 7u);
+        else at = (s->ctrl >> 3 & 1u) * 0x1000u + tile * 16u + row;
+        uint8_t b = both(rom, s, at);
+        if (i || line < 0) continue;
+        if (f[2] & 0x40u) { uint8_t r = 0; for (int k = 0; k < 8; k++) r = (uint8_t)(r << 1 | (b >> k & 1u)); b = r; }
+        s->row = b; /* sprite 0's, if it is on the line: then it comes first */
+    }
+}
+
+/* Sprite 0 in the dots after `from` up to `to` of a line whose tiles have been fetched. */
+static void hit9(CkState *s, int32_t line, int32_t from, int32_t to) {
+    uint32_t row = (uint32_t)(line - 1 - s->sprites[0]);
+    if ((s->mask & 0x18u) != 0x18u || s->hit || line < 1 || s->fetched != line - 1 || row >= (s->ctrl & 0x20u ? 16u : 8u)) return;
+    for (int32_t i = 0; i < 8; i++) {
+        int32_t x = s->sprites[3] + i, dot = x + HIT_LATE, p = x + s->fine;
+        if (x >= 255) return;
+        if (dot <= from || dot > to || !(s->row >> (7 - i) & 1u) || (x < 8 && (s->mask & 6u) != 6u)) continue;
+        if (s->line[p >> 3] >> (7 - (p & 7)) & 1u) { s->hit = 1; return; }
+    }
+}
+
+static void draw9(const CkRom *rom, CkState *s, int32_t to) {
+    if (!(s->mask & 0x18u) || to <= -(int32_t)LINE) { s->drawn = to; return; }
+    if (s->drawn < -(int32_t)LINE) s->drawn = -(int32_t)LINE;
+    while (s->drawn < to) {
+        int32_t line = (s->drawn + (int32_t)LINE) / (int32_t)LINE - 1, start = line * (int32_t)LINE;
+        int32_t from = s->drawn - start, end = to - start;
+        if (line > 239) { s->drawn = to; return; }
+        if (end > (int32_t)LINE) end = (int32_t)LINE;
+#define PASS9(dot) (from < (dot) && end >= (dot))
+        for (int32_t d = (from / 8 + 1) * 8; d <= 256 && d <= end; d += 8) tile9(rom, s, (uint32_t)(d / 8 + 1));
+        hit9(s, line, from, end);
+        if (PASS9(256)) next_row(s);
+        if (PASS9(257)) s->v = (uint16_t)((s->v & 0x7BE0u) | (s->t & 0x041Fu));
+        if (PASS9(264)) { sprites9(rom, s, line); s->fetched = line; }
+        if (line < 0 && end >= 280 && from < 304) s->v = (uint16_t)((s->v & 0x041Fu) | (s->t & 0x7BE0u));
+        if (PASS9(328)) tile9(rom, s, 0);
+        if (PASS9(336)) tile9(rom, s, 1);
+        s->drawn = start + end;
+    }
+}
+
 /* Follows the picture up to dot `to`, counted from the start of line 0. */
-static void draw_to(CkState *s, int32_t to) {
+static void draw_to(const CkRom *rom, CkState *s, int32_t to) {
     if (to <= s->drawn) return;
+    if (rom->mapper == 9) { draw9(rom, s, to); return; }
     if (!(s->mask & 0x18u) || to <= -(int32_t)LINE) { s->drawn = to; return; }
     if (s->drawn < -(int32_t)LINE) s->drawn = -(int32_t)LINE;
     int32_t last = s->sprite[0] + (s->ctrl & 0x20u ? 16 : 8);
@@ -147,10 +228,10 @@ static void draw_to(CkState *s, int32_t to) {
 }
 
 /* ... and up to the dots done by master clock `m`. */
-static void draw(CkState *s, uint64_t m) {
+static void draw(const CkRom *rom, CkState *s, uint64_t m) {
     if (!s->frame) return;
     dots_to(s, m);
-    draw_to(s, (int32_t)((int64_t)((m - 4u) / 4u) - (int64_t)s->vbl + 241 * (int64_t)LINE + 1));
+    draw_to(rom, s, (int32_t)((int64_t)((m - 4u) / 4u) - (int64_t)s->vbl + 241 * (int64_t)LINE + 1));
 }
 
 static void show_bank(const CkRom *rom, CkState *s, uint32_t bank) {
@@ -176,11 +257,12 @@ static int may_use(Ctx *c, uint16_t a) {
 
 static uint8_t read_data(Ctx *c, uint64_t cyc) {
     CkState *s = c->s;
-    draw(s, 12u * cyc + 7u);
+    draw(c->rom, s, 12u * cyc + 7u);
     if (!may_use(c, 0x2007u)) return 0;
     uint32_t a = s->v & 0x3FFFu;
     uint8_t out = s->buffer; /* a read gives what the one before it fetched, but the palette's come at once */
-    if (a < 0x3F00u) s->buffer = *video(s, a);
+    if (a < 0x2000u && c->rom->mapper == 9) { s->buffer = pattern(c->rom, s, a); fetched(s, a); }
+    else if (a < 0x3F00u) s->buffer = *video(s, a);
     else {
         out = s->pal[a & (a & 3u ? 31u : 15u)];
         s->buffer = s->nt[table(s, a)];
@@ -192,7 +274,7 @@ static uint8_t read_data(Ctx *c, uint64_t cyc) {
 
 static void write_picture(Ctx *c, uint32_t reg, uint8_t v, uint64_t cyc) {
     CkState *s = c->s;
-    draw(s, 12u * cyc + 7u);
+    draw(c->rom, s, 12u * cyc + 7u);
     if (reg == 3u) s->oam_at = v;
     else if (reg == 4u) { c->err = CK_UNMODELLED; c->r->err_addr = 0x2004u; }
     else if (reg == 5u) {
@@ -201,7 +283,12 @@ static void write_picture(Ctx *c, uint32_t reg, uint8_t v, uint64_t cyc) {
         s->second ^= 1u;
     } else if (reg == 6u) {
         if (!s->second) s->t = (uint16_t)((s->t & 0xFFu) | (v & 0x3Fu) << 8);
-        else { s->t = (uint16_t)((s->t & 0x7F00u) | v); s->v = s->t; s->known = 1; }
+        else {
+            /* In the middle of a tile the rest of it comes from the new address, and on an MMC2 that can switch the
+             * patterns. Not here. */
+            if (c->rom->mapper == 9 && (s->mask & 0x18u) && s->drawn >= -(int32_t)LINE) { c->err = CK_UNMODELLED; c->r->err_addr = 0x2006u; }
+            s->t = (uint16_t)((s->t & 0x7F00u) | v); s->v = s->t; s->known = 1;
+        }
         s->second ^= 1u;
     } else if (reg == 7u && may_use(c, 0x2007u)) {
         if ((s->v & 0x2000u) || !s->fixed) *video(s, s->v) = v;
@@ -229,6 +316,7 @@ static uint64_t nmi_seen(const Ctx *c) { return c->nmi_at != CK_NEVER ? c->nmi_a
 
 /* The timer's ticks in the cycles up to `upto`. */
 static void dmc_ticks(CkState *s, uint64_t upto) {
+    if (!s->full && upto >= s->request) upto = s->request - 1u; /* a byte that is on its way can still be used up in the cycle it comes in */
     while (s->tick <= upto) {
         if (!s->full) { /* nothing but the bit counter moves */
             uint64_t n = (upto - s->tick) / s->period + 1u;
@@ -265,13 +353,17 @@ static uint64_t dmc_next(const CkState *s) {
 }
 
 static void dmc_fetched(CkState *s, uint64_t cyc) {
-    dmc_ticks(s, cyc - 1u);
     s->request = CK_NEVER;
+    dmc_ticks(s, cyc - 1u);
     if (s->kind == 1) s->loaded = cyc;
+    s->full = 1; /* also if the channel was stopped while the byte was on its way */
     if (!s->left) return;
-    s->full = 1;
     s->left--;
     s->next = (uint16_t)(s->next + 1u) | 0x8000u;
+    if (!s->left && (s->rate & 0x40u)) { /* a sample that loops starts again at once. https://www.nesdev.org/wiki/APU_DMC */
+        s->left = s->length;
+        s->next = s->begin;
+    }
 }
 
 static void write_4015(CkState *s, uint64_t cyc, uint8_t v) {
@@ -358,7 +450,7 @@ static uint8_t read_status(Ctx *c, uint64_t cyc) {
     uint64_t m = 12u * cyc + 2u, up;
     dots_to(s, m);
 #ifdef CK_PICTURE
-    draw(s, m);
+    draw(c->rom, s, m);
     s->second = 0;
     uint8_t hit = (uint8_t)(s->hit << 6 | (s->bus & 0x1Fu));
 #else
@@ -410,7 +502,7 @@ static void write_ctrl(Ctx *c, uint8_t v, uint64_t cyc) {
     dots_to(s, 12u * cyc + 3u);
     if (s->frame == 0 || (s->frame == 1 && !(s->seen & 1u))) return; /* the chip still warms up */
 #ifdef CK_PICTURE
-    draw(s, 12u * cyc + 7u);
+    draw(c->rom, s, 12u * cyc + 7u);
     s->t = (uint16_t)((s->t & 0x73FFu) | (v & 3u) << 10);
 #endif
     s->ctrl = v;
@@ -433,10 +525,16 @@ static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
         if (c->rom->conflicts) v &= rd(c, a, cyc);
         if (c->rom->mapper == 2) s->bank = v & 15u;
 #ifdef CK_PICTURE
-        if (c->rom->mapper == 3 && c->rom->chr_len > 0x2000u) { draw(s, 12u * cyc + 7u); show_bank(c->rom, s, v); }
+        if (c->rom->mapper == 3 && c->rom->chr_len > 0x2000u) { draw(c->rom, s, 12u * cyc + 7u); show_bank(c->rom, s, v); }
         if (c->rom->mapper == 7) {
-            if (s->upper != (v >> 4 & 1u)) { draw(s, 12u * cyc + 7u); s->upper = v >> 4 & 1u; }
+            if (s->upper != (v >> 4 & 1u)) { draw(c->rom, s, 12u * cyc + 7u); s->upper = v >> 4 & 1u; }
             s->bank = v & 7u;
+        }
+        if (c->rom->mapper == 9 && a >= 0xA000u) {
+            if (a < 0xB000u) { s->bank = v & 15u; return; }
+            draw(c->rom, s, 12u * cyc + 7u);
+            if (a < 0xF000u) s->banks[(a >> 12) - 11u] = v & 31u;
+            else s->wires = (uint8_t)(1u + (v & 1u ? KIT_HORIZONTAL : KIT_VERTICAL));
         }
 #endif
         return;
@@ -449,7 +547,7 @@ static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
         else if ((a & 7u) == 1u) {
             dots_to(s, 12u * cyc + 7u);
 #ifdef CK_PICTURE
-            draw(s, 12u * cyc + 7u);
+            draw(c->rom, s, 12u * cyc + 7u);
 #endif
             if (s->frame > 1 || (s->seen & 1u)) s->mask = v;
         }
@@ -462,9 +560,12 @@ static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
         s->oam = 1;
 #ifdef CK_PICTURE
         /* The processor stands still until the copy is done, so nothing can change what is copied. */
-        draw(s, 12u * cyc + 7u);
+        draw(c->rom, s, 12u * cyc + 7u);
         if (v >= 0x20u || s->oam_at) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
-        else memcpy(s->sprite, s->ram + (v & 7u) * 256u, 4);
+        else {
+            memcpy(s->sprite, s->ram + (v & 7u) * 256u, 4);
+            if (c->rom->mapper == 9) memcpy(s->sprites, s->ram + (v & 7u) * 256u, 256);
+        }
 #endif
     }
     else if (a == 0x4016u) {
@@ -472,13 +573,13 @@ static void wr_io(Ctx *c, uint16_t a, uint8_t v, uint64_t cyc) {
         s->strobe = v & 1u;
     } else if (a == 0x4010u) {
         s->rate = v;
-        if ((v & 0xC0u) && (s->left || s->request != CK_NEVER)) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
+        if ((v & 0x80u) && (s->left || s->request != CK_NEVER)) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
         dmc_ticks(s, cyc - 1u);
         s->period = RATE[v & 15u];
     } else if (a == 0x4012u) s->begin = (uint16_t)(0xC000u + v * 64u);
     else if (a == 0x4013u) s->length = (uint16_t)(v * 16u + 1u);
     else if (a == 0x4015u) {
-        if ((v & 0x10u) && (s->rate & 0xC0u)) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
+        if ((v & 0x10u) && (s->rate & 0x80u)) { c->err = CK_UNMODELLED; c->r->err_addr = a; }
         write_4015(s, cyc, v);
     }
 }
@@ -493,7 +594,9 @@ static const uint8_t UNOFFICIAL[256] = {KIT_OPS(ODD_ROW)};
 
 #define RAMAT(ad) s->ram[(ad) & 0x7FFu]
 /* The sample channel can stop the processor before the cycle that touches a register. */
-#define WAITS do { if (ask < cyc - 1u) { uint64_t f_; uint32_t n_ = (uint32_t)(cyc - start); cyc += stall(s, op, start, n_, n_ - 1u, &f_); ask = dmc_next(s); } } while (0)
+#define WAITS do { uint64_t f_; uint32_t n_ = (uint32_t)(cyc - start), m_ = 0, w_; \
+        while (ask < cyc - 1u && (w_ = stall(s, op, start + m_, n_, n_ - 1u, &f_))) m_ += w_, cyc += w_, ask = dmc_next(s); \
+        ask = dmc_next(s); } while (0)
 #define RD(ad, out) do { uint16_t t_ = (ad); (out) = t_ < 0x2000u ? ram[t_ & 0x7FFu] : t_ >= 0xC000u ? high[t_ & 0x3FFFu] : t_ >= 0x8000u ? low[t_ & 0x3FFFu] : 0; \
         if (t_ >= 0x2000u && t_ < 0x8000u) { WAITS; (out) = rd(c, t_, cyc - 1u); io = 1; } } while (0)
 #define WR(ad, val) do { uint16_t t_ = (ad); uint8_t v_ = (val); \
@@ -740,6 +843,7 @@ static int run(Ctx *c) {
     uint8_t *ram = s->ram;
     const uint8_t *high = rom->prg + high_at(rom, s), *low = rom->prg + low_at(rom, s);
     uint8_t a = s->a, x = s->x, y = s->y, sp = s->s, m, op, ng, zr, vf, cf, pid, io = 0, early;
+    uint32_t late = 0; /* cycles that a taken branch waited after it had looked for interrupts */
     uint16_t pc = s->pc, ad = 0, at, w_at[4], opened = 0;
     uint8_t w_old[4], ramcode[3], bus = 0;
     uint32_t nw;
@@ -757,6 +861,7 @@ static int run(Ctx *c) {
                 SAVE;
                 at = pc;
                 early = (uint8_t)open_step(c, &bus);
+                late = 0;
                 a = s->a, x = s->x, y = s->y, sp = s->s, pc = opened = s->pc, cyc = s->cyc;
                 SETFLAGS(s->p);
                 low = rom->prg + low_at(rom, s), high = rom->prg + high_at(rom, s);
@@ -784,14 +889,15 @@ static int run(Ctx *c) {
         if (r->exec && pc >= 0x8000u) r->exec[place(rom, s, pc)]++;
         cyc += cost;
         early = 0;
+        late = 0;
         nw = 0;
-        if (ask <= start + 3u && (op == 0xAD || op == 0xBD || op == 0xB9) && (ABS16 & 0xFFFEu) == 0x4016u) {
+        if (ask <= start + 3u && (op == 0xAD || op == 0xBD || op == 0xB9) && ABS16 >> 8 == 0x40u && ((ABS16 + (op == 0xBD ? x : op == 0xB9 ? y : 0u)) & 0xFFFEu) == 0x4016u) {
             /* The read of a controller waits for the sample, so its port hears two reads, before and after
              * the byte is fetched. While the processor's address is there, the port also answers to the low
              * bits of the byte's own: https://www.nesdev.org/wiki/DMA#Register_conflicts */
             dmc_ticks(s, start + 3u);
             if (s->request == start + 3u && s->kind != 2 && !s->strobe) {
-                uint32_t port = OP1 & 1u, low5 = s->next & 0x1Fu;
+                uint32_t port = (OP1 + (op == 0xBD ? x : op == 0xB9 ? y : 0u)) & 1u, low5 = s->next & 0x1Fu;
                 if (low5 != 0x16u + port) s->shift[port] = (uint8_t)(s->shift[port] >> 1 | 0x80u);
                 if (low5 == 0x17u - port) s->shift[port ^ 1u] = (uint8_t)(s->shift[port ^ 1u] >> 1 | 0x80u);
             }
@@ -885,11 +991,15 @@ static int run(Ctx *c) {
         if (c->err) { r->err_pc = at; break; }
         if (cyc > ask) {
             uint64_t from = 0;
-            uint32_t len = (uint32_t)(cyc - start), more = 0;
-            dmc_ticks(s, cyc - 1u);
-            if (s->request < cyc) more = stall(s, op, start, len, len, &from);
-            for (uint32_t i = 0; i < nw; i++) if (more && w_cyc[i] >= from) w_cyc[i] += more;
-            cyc += more;
+            uint32_t len = (uint32_t)(cyc - start), more = 0, add;
+            for (;;) { /* a byte that is used up at once lets the next one stop the same instruction again */
+                dmc_ticks(s, cyc - 1u);
+                if (s->request >= cyc || !(add = stall(s, op, start + more, len, len, &from))) break;
+                for (uint32_t i = 0; i < nw; i++) if (w_cyc[i] >= from) w_cyc[i] += add;
+                cyc += add;
+                if (early && from == start + more + 2u) late = add; /* it had polled before it waited */
+                more += add;
+            }
             ask = dmc_next(s);
         }
         if (io) {
@@ -904,7 +1014,7 @@ static int run(Ctx *c) {
         for (uint32_t i = 0; i < nw; i++)
             if (w_cyc[i] > c->cut && r->late < 8) { r->late_at[r->late] = w_at[i]; r->late_old[r->late++] = w_old[i]; }
         uint64_t seen = nmi_seen(c);
-        if (seen != CK_NEVER && seen + 2u + early <= cyc) { taken = 1; break; }
+        if (seen != CK_NEVER && seen + 2u + early + late <= cyc) { taken = 1; break; }
         if (seen > cyc - 1u && c->see <= cyc - 1u) break;
         stop = quiet_until(c);
     }
@@ -924,8 +1034,10 @@ static void take_nmi(Ctx *c) {
     s->p |= I;
     s->pc = (uint16_t)(rd(c, 0xFFFAu, at) | rd(c, 0xFFFBu, at) << 8);
     s->cyc += 7u;
-    dmc_ticks(s, s->cyc - 1u);
-    if (s->request < s->cyc) s->cyc += stall(s, 0x00, at, 7u, 7u, &from);
+    for (uint32_t add = 1; add; s->cyc += add, at += add) {
+        dmc_ticks(s, s->cyc - 1u);
+        add = s->request < s->cyc ? stall(s, 0x00, at, 7u, 7u, &from) : 0;
+    }
 }
 
 /* The program up to the next vertical blank. */
@@ -943,7 +1055,7 @@ static CkError finish(Ctx *c) {
         c->nmi_at = CK_NEVER;
     }
 #ifdef CK_PICTURE
-    draw_to(s, 241 * (int32_t)LINE);
+    draw_to(c->rom, s, 241 * (int32_t)LINE);
     s->drawn = TOP;
     s->fetched = -2;
     s->past = 0;
@@ -979,7 +1091,9 @@ CkError ck_init(const CkRom *rom, CkRun *r, CkState *s, CkPhase phase, const uin
 #ifdef CK_PICTURE
     s->wires = rom->mapper == 7 ? 0 : (uint8_t)(1u + rom->wires);
     s->fixed = rom->chr_len != 0;
-    if (s->fixed) show_bank(rom, s, 0);
+    memset(s->found, 0xFF, sizeof s->found);
+    if (rom->mapper == 9) s->wires = 1u + KIT_VERTICAL; /* the board's own switch, and what it is at power-on nobody knows */
+    else if (s->fixed) show_bank(rom, s, 0);
 #endif
     Ctx c = {.rom = rom, .r = r, .s = s};
     s->pc = (uint16_t)(rd(&c, 0xFFFCu, 0) | rd(&c, 0xFFFDu, 0) << 8);
@@ -1012,19 +1126,28 @@ int ck_load(const char *path, CkRom *rom, char *err, size_t errlen) {
     if (!d) { snprintf(err, errlen, "%s", why); return -1; }
     int ok = im.mapper == 0 || im.mapper == 2 || im.mapper == 3;
 #ifdef CK_PICTURE
-    ok = (ok && im.wires != KIT_FOUR) || (im.mapper == 7 && im.prg_len >= 0x8000u);
+    ok = (ok && im.wires != KIT_FOUR) || (im.mapper == 7 && im.prg_len >= 0x8000u) || (im.mapper == 9 && im.prg_len == 0x20000u && im.chr_len);
 #endif
-    ok = ok && im.prg_len >= 0x4000u && im.prg_len <= CK_MAX_PRG && !(im.prg_len & (im.prg_len - 1u)) && im.chr_len <= CK_MAX_CHR && im.chr_len % 0x2000u == 0;
+    ok = ok && im.prg_len >= 0x4000u && im.prg_len <= 0x40000u && !(im.prg_len & (im.prg_len - 1u)) && im.chr_len <= CK_MAX_CHR && im.chr_len % 0x2000u == 0;
     if (ok) {
         rom->mapper = (uint8_t)im.mapper;
         rom->prg_len = (uint32_t)im.prg_len;
         rom->chr_len = (uint32_t)im.chr_len;
         memcpy(rom->prg, d + im.prg_at, im.prg_len);
+        if (im.mapper == 9) {
+            const uint8_t *from = d + im.prg_at, *end = from + im.prg_len;
+            for (uint32_t b = 0; b < 16; b++) {
+                memcpy(rom->prg + b * 0x4000u, from + b * 0x2000u % im.prg_len, 0x2000u);
+                memcpy(rom->prg + b * 0x4000u + 0x2000u, end - 0x6000u, 0x2000u);
+            }
+            memcpy(rom->prg + 0x40000u, end - 0x4000u, 0x4000u);
+            rom->prg_len = 0x44000u;
+        }
         memcpy(rom->chr, d + im.chr_at, im.chr_len);
         rom->wires = im.wires;
         rom->open = im.mapper == 7 || (im.nes2 && !im.prg_ram && !im.prg_nvram);
         /* Submapper 0 is taken as `ratnes` does: AxROM without conflicts, the others with them. */
-        rom->conflicts = im.mapper == 7 ? im.submapper == 2 : im.mapper && im.submapper != 1;
+        rom->conflicts = im.mapper == 7 ? im.submapper == 2 : im.mapper && im.mapper != 9 && im.submapper != 1;
     } else snprintf(err, errlen, "mapper %u with %llu bytes of PRG is not supported", im.mapper, (unsigned long long)im.prg_len);
     free(d);
     if (!ok) return -1;
