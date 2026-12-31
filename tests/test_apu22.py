@@ -63,30 +63,33 @@ class Apu22Tests(unittest.TestCase):
             ["00", "0", "40", "0", "40", "0", "00", "0"],
         )
 
-    def test_dmc_4011_write_coinciding_with_output_clock_applies_directly(self):
-        # Difference 2 (UNPINNED, not modeled): NESdev notes that if the DMC
-        # output unit clocks the counter on the same cycle as a `$4011` write,
-        # the output level is occasionally not changed properly. ratnes applies
-        # `$4011` unconditionally before `apu.clock()` steps the output unit.
-        # https://www.nesdev.org/wiki/APU_DMC
+    def _level(self, sample, old, new, early=0):
+        """The level one cycle after `$4011` is written, `early` cycles before a turn of the output unit."""
         out = run_apu([
-            TO_FIRST_DMC_TICK,
-            "w 4011 40",  # level = 64
-            "w 4010 0F",  # rate $F = 54 CPU cycles
-            "w 4012 00",
-            "w 4013 00",  # 1 byte
-            "w 4015 10",
-            "supply FF",  # bit 0 = 1 (+2)
-            # Load buffer on first output-unit rollover (8 ticks, GET parity:
-            # counting from here, tick 8 is at cycle 1 + 7*54 = 379; first data
-            # bit shifts at cycle 379 + 54 = 433, which is an odd/GET cycle).
-            "c 433",      # next cycle (433 from here, odd = GET) clocks output unit
-            "w 4011 20",  # level = 32 on same cycle as +2 output-unit clock
-            "c 1",
-            "lv",
-        ])
-        # Direct load 32 is applied, then the same-cycle output clock adds 2 -> 34.
-        self.assertEqual(int(out[0].split()[4]), 34)
+            TO_FIRST_DMC_TICK, "w 4010 0F", "w 4012 00", "w 4013 00", "w 4015 10", f"supply {sample}",
+            # The buffer goes to the output unit with its 8th turn from here, in cycle 1 + 7 * 54 = 379;
+            # the first bit has its turn in cycle 379 + 54 = 433.
+            "c 400", f"w 4011 {old:02X}", f"c {33 - early}", f"w 4011 {new:02X}", f"c {1 + early}", "lv"])
+        return int(out[0].split()[4])
+
+    def test_dmc_4011_write_in_the_output_units_cycle(self):
+        """"If the DMC is outputting a new level at the same time, the output level is occasionally not changed
+        properly" (https://www.nesdev.org/wiki/APU_DMC). The 2A03's netlist: a counter that moves goes on from
+        its old value, with the written bit 0; one at the end of its range doesn't, and the write counts."""
+        up, down = "FF", "00"
+        for sample, old, new, level in (
+                (up, 64, 0x20, 66), (up, 64, 0x21, 67), (up, 23, 0x7F, 25), (up, 125, 0x20, 126), (up, 2, 0x7D, 5),
+                (up, 126, 0x20, 32), (up, 127, 0x20, 32), (up, 126, 0x01, 1), (up, 127, 0x00, 0), (up, 126, 0x7F, 127),
+                (down, 72, 0x31, 71), (down, 103, 0x1F, 101), (down, 64, 0x22, 62), (down, 3, 0x20, 0), (down, 2, 0x03, 1),
+                (down, 0, 0x20, 32), (down, 1, 0x20, 32), (down, 0, 0x7F, 127), (down, 1, 0x7E, 126), (down, 0, 0x01, 1)):
+            with self.subTest(sample=sample, old=old, new=new):
+                self.assertEqual(self._level(sample, old, new), level)
+
+    def test_dmc_4011_write_in_the_cycle_before(self):
+        """A cycle sooner the level is there in time, and the output unit moves it."""
+        for sample, old, new, level in (("FF", 64, 0x20, 34), ("00", 64, 0x20, 30), ("FF", 126, 0x20, 34)):
+            with self.subTest(sample=sample, old=old, new=new):
+                self.assertEqual(self._level(sample, old, new, early=1), level)
 
     def test_dmc_timer_reloads_on_get_cycles_matching_pulse(self):
         # Difference 3: pulse timers and DMC both tick/reload on GET cycles

@@ -747,6 +747,19 @@ class ChipTests(BoardCase):
         self.assertEqual(self.run_cmds(nes2(PRG, CHR, mapper=85, submapper=2), commands),
                          self.run_cmds(nes2(PRG, CHR, mapper=85), commands))
 
+    def test_vrc7_without_a_submapper(self):
+        """$E008 is the interrupt's latch on one of the two boards, so it doesn't stop the sound as $E000 does.
+        https://www.nesdev.org/wiki/VRC7"""
+        note = ["w 9010 30", "w 9030 10", "w 9010 10", "w 9030 80", "w 9010 20", "w 9030 18", "clk 36000"]
+        plain = nes2(PRG, CHR, mapper=85)
+        on = self.run_cmds(plain, note + ["clk 200", "snd"])
+        self.assertEqual(self.run_cmds(plain, note + ["w E008 40", "clk 200", "snd"]), on)
+        self.assertNotEqual(self.run_cmds(plain, note + ["w E000 40", "clk 200", "snd"]), on)
+        # Lagrange Point's board looks at A4 alone.
+        own = nes2(PRG, CHR, mapper=85, submapper=2)
+        self.assertEqual(self.run_cmds(own, note + ["w E008 40", "clk 200", "snd"]),
+                         self.run_cmds(own, note + ["w E000 40", "clk 200", "snd"]))
+
 
 class LoudnessTests(unittest.TestCase):
     """The RMS of a square wave in the WAV, against the same from a pulse channel of the console."""

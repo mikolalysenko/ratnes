@@ -1026,14 +1026,18 @@ board shows at power-on differs from console to console.
   ([mapper 7](https://www.nesdev.org/wiki/AxROM)) are the instances
   with one latch. [`Mmc1Banks`](../crates/lift/proofs/Mmc1Banks.antt) is
   the [MMC1](https://www.nesdev.org/wiki/MMC1) in all its modes, the
-  MMC1A of mapper 155 included.
+  MMC1A of mapper 155 included, for programs of up to 256 KB. In a larger
+  one [the half that the CPU sees depends on the PPU's
+  address](https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM), which
+  the machine doesn't have.
 * [`BankBound.lower`](../crates/lift/proofs/BankBound.antt) is the bound
   for every chip that obeys the laws, `lower-completed` the same in
   completed frames. Nothing is assumed about what a program stores.
 * [`BankLaunch`](../crates/lift/proofs/BankLaunch.antt) starts from the
   cartridge file. What `Nes::power_on` makes of an NTSC image of mapper 2,
   7, 1 or 155, with RAM filled with zeros, satisfies the premise.
-  (Submappers 5 and 7 of mapper 1 are other boards.) `unrom-from-file`,
+  (Submappers 5 and 7 of mapper 1 are other boards, and of mappers 1 and
+  155 the program has up to 256 KB.) `unrom-from-file`,
   `axrom-from-file` and `mmc1-from-file` are the whole way to the bound.
 * That bytes stay bytes on these boards is proved in
   [`Range.antt`](../crates/cart/specs/Range.antt).
@@ -1248,7 +1252,7 @@ machine leaves reads from `$4020` to `$7FFF` open.
 `liftcheck places ROM TABLE` proves that a byte of the console's RAM does
 not have a certain value before so many frames have ended since power-on,
 whatever the two controllers do in any cycle. It is for a cartridge with
-an MMC1 and 8 KB of RAM. The program is
+an MMC1, a program of up to 256 KB and 8 KB of RAM. The program is
 [`walk.rt`](../crates/lift/src/walk.rt), and its theorem
 `accepted-from-file` in
 [`WalkBounded`](../crates/lift/proofs/WalkBounded.antt).

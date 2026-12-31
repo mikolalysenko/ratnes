@@ -333,10 +333,20 @@ class Still(PlacesCase):
                 self.assertEqual(self.answer(data).returncode, 1)
 
     def test_other_cartridges(self):
+        def newer(prg, submapper):
+            """The same image with a header of NES 2.0: https://www.nesdev.org/wiki/NES_2.0"""
+            image = bytearray(ines(prg, mapper=1))
+            image[7], image[8], image[10] = image[7] | 8, submapper << 4, 7      # 64 << 7 bytes of RAM
+            return bytes(image)
+
         code = program(self.CODE)
+        self.assertEqual(self.answer(self.table().pack(), newer(code, 0)).returncode, 0)
         trained = ines(code, mapper=1, flags6=4)
         for image, reason in ((ines(code, mapper=0), "mapper 0 instead of 1"),
-                              (trained[:16] + bytes(512) + trained[16:], "the file has a trainer")):
+                              (trained[:16] + bytes(512) + trained[16:], "the file has a trainer"),
+                              (newer(code, 5), "submapper 5 is another board"),
+                              (newer(code, 7), "submapper 7 is another board"),
+                              (newer(code * 16, 0), "a program of 524288 bytes")):
             with self.subTest(reason):
                 result = self.answer(self.table().pack(), image)
                 self.assertEqual((result.returncode, result.stderr), (1, f"rejected: {reason}\n"))

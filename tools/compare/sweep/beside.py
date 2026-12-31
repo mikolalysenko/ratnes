@@ -15,6 +15,7 @@ dot_offset and alignment (where the clocks stand at power-on; on PAL Mesen's pla
 reset_point, reset_half (0 or 1: which half of an APU cycle a reset falls in) and reset_dot_offset
 (which dot of a CPU cycle the PPU restarts at). Mesen 2.1.1 restarts both clocks from the same place
 at every reset, wherever they stood: beside its traces that is reset_dot_offset 1 and reset_half 0.
+unexpected_dmc_reload 0 is an earlier chip, without a second DMA after a late sample byte, as Mesen has it.
 early_input true gives the machine a frame's input from the CPU cycle on that contains dot 0 of line
 241, where Mesen takes it (its setting InputScanline), and not from the cycle after the frame's end:
 *Dragon Warrior IV* ends the controllers' strobe between the two. No console knows this moment: a
@@ -22,6 +23,11 @@ player's hands do not follow the PPU.
 One JSON line comes out for each: how many frames were `equal`, `earlier` (equal one cycle before
 the end), equal but for the stack page (`stack`: bytes above the stack pointer are never read),
 and the ranges of frames that `differ`. Nothing is written elsewhere.
+
+Whole frames run in blocks (`step_n`), many times as fast as cycle by cycle. A state is saved every
+64 frames, and a frame whose RAM isn't equal at its end is played again from there, its last cycles
+one by one. So the verdicts are the same as with every frame played that way (`--slow`), but that a frame
+in which only the stack page differs counts as `stack` without another look.
 """
 from __future__ import annotations
 
@@ -52,8 +58,7 @@ class Machine:
             [ratnes, "pipe", rom, "--region", region] + options,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         assert rt._read_line(self.proc).startswith("ok ratnes-pipe ")
-        place = self.say("ppu").split(" ")
-        self.line, self.dot, self.frames = int(place[2]), int(place[3]), int(place[4])
+        self.settle()
 
     def say(self, command):
         reply = rt._send_and_reply(self.proc, command)
@@ -70,6 +75,16 @@ class Machine:
         frames, self.line, self.dot = int(part[3]), int(part[5]), int(part[6])
         moved, self.frames = frames != self.frames, frames
         return moved
+
+    def whole(self, pads):
+        """Runs to the end of the frame in blocks: RAM there."""
+        self.frames = int(self.say(f"step_n 1 {pads[0]:02x} {pads[1]:02x}").split(" ")[3])
+        return self.ram()
+
+    def settle(self):
+        """Reads where the console is, after steps that didn't say so."""
+        place = self.say("ppu").split(" ")
+        self.line, self.dot, self.frames = int(place[2]), int(place[3]), int(place[4])
 
     def frame(self, pads, after=None):
         """Runs to the end of the frame: RAM one cycle before it, and at it. With `after`, the
@@ -89,8 +104,7 @@ class Machine:
             rt._frame_with_late_reset(self.proc, pads[0], pads[1], self.region, half=half)
         else:
             self.say("reset")
-        place = self.say("ppu").split(" ")
-        self.line, self.dot, self.frames = int(place[2]), int(place[3]), int(place[4])
+        self.settle()
         ram = self.ram()
         return ram, ram
 
@@ -105,6 +119,40 @@ def judge(before, end, want):
     if before == want:
         return "earlier"
     return "stack" if _cut(want) in (_cut(end), _cut(before)) else "differ"
+
+
+class Player:
+    """Plays a run's frames in order. `state` is a file for the state that a frame is played again from."""
+
+    def __init__(self, machine, frames, run, n, state):
+        self.machine, self.frames, self.run, self.n, self.state = machine, frames, run, n, state
+        self.saved = None               # the frame that comes first after the saved state
+
+    def pads(self, f):
+        fr = rt._pad_input_for_frame(self.frames, f, 0)
+        return fr.pad0, fr.pad1
+
+    def slowly(self, f):
+        after = self.pads(f + 1) if self.run.get("early_input") and f + 1 < self.n else None
+        return self.machine.frame(self.pads(f), after)
+
+    def after_reset(self, f, late):
+        self.saved = None
+        return self.machine.frame_with_reset(self.pads(f), late, self.run.get("reset_half"))
+
+    def quickly(self, f, want):
+        if self.saved is None or f - self.saved >= 64:
+            self.machine.say("save " + self.state)
+            self.saved = f
+        end = self.machine.whole(self.pads(f))
+        if _cut(end) == _cut(want):
+            return end, end
+        self.machine.say("load " + self.state)
+        for g in range(self.saved, f):
+            self.machine.whole(self.pads(g))
+        self.machine.settle()
+        self.saved = None               # the next one may be such a frame too
+        return self.slowly(f)
 
 
 def play(task):
@@ -134,19 +182,23 @@ def play(task):
                     run.get("region", "ntsc"), "fill", 0, run["alignment"], 0xEE, 0xFF,
                     run.get("get_first"), run.get("dot_offset")))
             options = ["--movie", header, "--force"]
-        if run.get("reset_dot_offset") is not None:
-            options += ["--reset-dot-offset", str(run["reset_dot_offset"])]
+        for key, option in (("reset_dot_offset", "--reset-dot-offset"),
+                            ("unexpected_dmc_reload", "--power-on-unexpected-dmc-reload")):
+            if run.get(key) is not None:
+                options += [option, str(run[key])]
         machine = Machine(ratnes, rom, run.get("region", "ntsc"), options)
+        player = Player(machine, pad.frames, run, n, os.path.join(scratch, "last.state"))
+        slow = run.get("slow") or run.get("early_input")
         try:
             for f in range(n):
-                fr = rt._pad_input_for_frame(pad.frames, f, 0)
+                theirs = want[f * common.RAM_SIZE:(f + 1) * common.RAM_SIZE]
                 if f in late or f in whole:
-                    before, end = machine.frame_with_reset((fr.pad0, fr.pad1), f in late, run.get("reset_half"))
+                    before, end = player.after_reset(f, f in late)
+                elif slow:
+                    before, end = player.slowly(f)
                 else:
-                    after = rt._pad_input_for_frame(pad.frames, f + 1, 0) if run.get("early_input") and f + 1 < n else None
-                    before, end = machine.frame((fr.pad0, fr.pad1), after and (after.pad0, after.pad1))
-                at = f * common.RAM_SIZE
-                verdict = judge(before, end, want[at:at + common.RAM_SIZE])
+                    before, end = player.quickly(f, theirs)
+                verdict = judge(before, end, theirs)
                 count[verdict] += 1
                 if verdict == "differ":
                     if ranges and ranges[-1][1] == f - 1:
@@ -165,13 +217,14 @@ def main():
     p.add_argument("--ratnes", required=True)
     p.add_argument("--plan", required=True)
     p.add_argument("--jobs", type=int, default=2)
+    p.add_argument("--slow", action="store_true", help="every frame cycle by cycle at its end")
     a = p.parse_args()
     with open(a.plan, encoding="utf-8") as f:
         plan = json.load(f)
     base = os.path.dirname(os.path.abspath(a.plan))
     bad = 0
     with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
-        waiting = {pool.submit(play, (a.ratnes, run, base)): run["id"] for run in plan}
+        waiting = {pool.submit(play, (a.ratnes, {**run, "slow": a.slow}, base)): run["id"] for run in plan}
         for done in concurrent.futures.as_completed(waiting):
             try:
                 line = done.result()

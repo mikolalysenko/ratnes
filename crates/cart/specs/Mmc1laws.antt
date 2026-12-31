@@ -18,7 +18,9 @@
 -- Cartridge RAM of 8 KB as plain memory:
 --   `mmc1_ram_read`, `mmc1_ram_write`, `mmc1_ram_read_back`, `mmc1_ram_read_other`; when it answers
 --   (`Mmc1RamOn`, and in terms of the registers alone `Mmc1RamOpen`).
--- The chip in a cartridge: `mmc1_cart_run`, `mmc1_rom_stays`, `mmc1_cart_ppu_read_state`.
+-- The chip in a cartridge: `mmc1_cart_run`, `mmc1_cart_ppu_read_state`, and `mmc1_rom_stays`, which asks for
+--   a program of up to 256 KiB or for CHR registers that agree on its half (`mmc1_rom_settled`): otherwise the
+--   program's memory moves with the PPU's address (https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM).
 --
 -- Some laws ask for `b.shift ≤ 31`. It holds in every state: it is the struct's invariant `shift_ok`.
 --
@@ -31,8 +33,10 @@ from Rattle.cart.specs.Addressing use bank_offset
 from Rattle.cart.specs.Boards use
     mmc1_active_chr_bank, mmc1_cpu_clock, mmc1_cpu_read_for, mmc1_cpu_write_board,
     mmc1_cpu_write_ram_for, mmc1_ppu_addr, mmc1_ppu_write_chr, mmc1_prg_ram_enabled_for,
-    mmc1_prg_ram_offset, nrom_cpu_read
+    mmc1_prg_ram_offset, mmc1_rom_settled, nrom_cpu_read
 from Rattle.cart.specs.Cart use cart_cpu_read, cart_is_snrom, cart_ppu_addr, cart_ppu_read_state
+from Rattle.cart.specs.Mmc1halves use
+    mmc1_active_outer, mmc1_first_outer, mmc1_outer_is, mmc1_rom_byte, mmc1_rom_read
 from Rattle.cart.specs.Theorems use
     Access, CpuClock, CpuRead, CpuWrite, PpuAddr, PpuRead, PpuWrite, run_accesses, step_access
 from Rattle.cart.types use Board, Cart, Mirroring, board-mmc1-Mmc1 as Mmc1
@@ -965,28 +969,48 @@ mmc1_cart_run c b (op ∷ ops) p =
     let rest = mmc1_cart_run (step_access c op) (mmc1_access b op) ops step.0 in
     (rest.0, rest.1 ∙ step.1)
 
--- A read of ROM depends on the registers and the image alone.
+-- A read of ROM depends on the registers, the image, and, in one of more than 256 KiB, on the half of it that
+-- the CHR register of the PPU's side chooses. (Of a smaller image `mmc1_active_outer` is 0.)
 pub mmc1_rom_read_same :
     (a b : Mmc1) (prg ram ram' : List ℕ) (large_chr large_chr' snrom snrom' mmc1a : Bool) (addr : ℕ)
     → Mmc1SameRegs a b
+    → mmc1_active_outer a (length prg) ≡ mmc1_active_outer b (length prg)
     → 32768 ≤ addr
     → mmc1_cpu_read_for a prg ram large_chr snrom mmc1a addr
       ≡ mmc1_cpu_read_for b prg ram' large_chr' snrom' mmc1a addr
-mmc1_rom_read_same a b prg ram ram' large_chr large_chr' snrom snrom' mmc1a addr h ha =
+mmc1_rom_read_same a b prg ram ram' large_chr large_chr' snrom snrom' mmc1a addr h half ha =
     let rom : leb 32768 addr ≡ true = grind in
-    rw (rom, h.2, h.3, h.5) refl
+    mmc1_rom_read a prg ram large_chr snrom mmc1a addr rom
+    ∙ (λ i. mmc1_rom_byte mmc1a (record b { control = h.2 i; prg_bank = h.5 i }) prg addr (half i))
+    ∙ sym (mmc1_rom_read b prg ram' large_chr' snrom' mmc1a addr rom)
+
+-- With settled registers that half is the same wherever the PPU is.
+pub mmc1_same_outer :
+    (a b : Mmc1) (len : ℕ)
+    → Mmc1SameRegs a b
+    → mmc1_rom_settled b len ≡ true
+    → mmc1_active_outer a len ≡ mmc1_active_outer b len
+mmc1_same_outer a b len h settled =
+    let there : mmc1_rom_settled a len ≡ true =
+            (λ i. mmc1_rom_settled (record b { control = h.2 i; chr_bank0 = h.3 i; chr_bank1 = h.4 i }) len)
+            ∙ settled in
+    mmc1_outer_is a a.ppu_a12 len there
+    ∙ (λ i. mmc1_first_outer (record b { chr_bank0 = h.3 i }) len)
+    ∙ sym (mmc1_outer_is b b.ppu_a12 len settled)
 
 -- Until the program writes at 8000h or above, it reads the same bytes there.
 pub mmc1_rom_stays :
     (c : Cart) (b : Mmc1) (ops : List Access) (addr : ℕ)
     → c.board ≡ Board.Mmc1 b
+    → mmc1_rom_settled b (length c.rom.prg) ≡ true
     → NoRomWrites ops
     → 32768 ≤ addr
     → cart_cpu_read (run_accesses c ops) addr ≡ cart_cpu_read c addr
-mmc1_rom_stays c b ops addr p quiet ha =
+mmc1_rom_stays c b ops addr p settled quiet ha =
     let d = run_accesses c ops in
     let run = mmc1_cart_run c b ops p in
     let after : Mmc1 = mmc1_run b ops in
+    let kept : Mmc1SameRegs after b = mmc1_run_keeps b ops quiet in
     let big_c = ltb 8192 (length c.rom.chr) || ltb 8192 (length c.chr_ram) in
     let big_d = ltb 8192 (length d.rom.chr) || ltb 8192 (length d.chr_ram) in
     let now : cart_cpu_read d addr
@@ -1006,7 +1030,8 @@ mmc1_rom_stays c b ops addr p quiet ha =
     now
     ∙ image
     ∙ mmc1_rom_read_same after b c.rom.prg d.prg_ram c.prg_ram big_d big_c (cart_is_snrom d)
-        (cart_is_snrom c) (eqb c.rom.header.mapper 155) addr (mmc1_run_keeps b ops quiet) ha
+        (cart_is_snrom c) (eqb c.rom.header.mapper 155) addr kept
+        (mmc1_same_outer after b (length c.rom.prg) kept settled) ha
     ∙ sym before
 
 -- The console makes a PPU read by `cart_ppu_read_state`, which for this chip is no more than the
