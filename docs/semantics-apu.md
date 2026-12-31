@@ -97,13 +97,12 @@ for a byte (`request-steady`, `request-comes`). `crates/quick` calls `many`.
   - **PAL (`UNPINNED` with inhibit set):** `frame_step_pal` mirrors NTSC on `33252`/`33253`
     /`33254` (checked synthetically in `tests/test_apu22.py`). `pal_apu_tests/07.irq_flag_timing.a`
     only tests `$4017 = $00`, and `03.irq_flag.a` does not probe cycles `33252`/`33253`.
-- **Difference 2 — Coinciding `$4011` write vs. DMC output-unit clock (`UNPINNED`, not modeled):**
-  - [APU_DMC](https://www.nesdev.org/wiki/APU_DMC) notes that when the DMC output unit clocks
-    the counter on the same cycle as a `$4011` write, *"the output level is occasionally not
-    changed properly."* Because no exact cycle-level rule or test ROM pins it and
-    `output_level` is unobservable through the CPU interface (`Observability.antt`), `dmc_write`
-    applies `$4011` unconditionally before `apu.clock()` steps the output unit (documented in
-    `crates/apu/src/dmc.rt`, `crates/apu/specs/Dmc.antt`, and `tests/test_apu22.py`).
+- **A `$4011` write in the cycle in which the output unit moves the level:**
+  - [APU_DMC](https://www.nesdev.org/wiki/APU_DMC) says that *"the output level is occasionally not
+    changed properly."* The 2A03's transistor netlist gives the rule: six of the seven bits are a counter.
+    If it moves in that cycle, it moves on from its old value, and only bit 0 takes the written one. At
+    the end of its range it doesn't move, and the written level stays as it is. `dmc_write_level` in
+    `crates/apu/specs/Dmc.antt`, `tests/test_apu22.py`.
 - **Difference 3 — GET/PUT timer parity ([APU](https://www.nesdev.org/wiki/APU), [DMA](https://www.nesdev.org/wiki/DMA)):**
   - Comments across `crates/apu/src/` and `crates/apu/specs/` now share one convention matching
     `crates/nes/src/dma.rt` and `crates/nes/specs/Ports.antt`: `odd_cycle == false` is PUT

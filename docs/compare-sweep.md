@@ -869,7 +869,7 @@ purpose and is not in the repository. What it copies, and why ratnes does not:
 
 **The published runs.** On that build, before the accesses had their places in the cycle, 97 of the 107 runs had no
 frame that differs, in 5,830,401 frames. On the build with them 76 runs have been repeated so far (1,866,365 frames), and
-71 have none; the 31 longest are still to come. All that is left in either round:
+71 have none. The third round, below, has the longest ones as well. All that is left in the first two:
 
 | Run | Game | Frames that differ | Why |
 |---|---|---:|---|
@@ -881,6 +881,21 @@ frame that differs, in 5,830,401 frames. On the build with them 76 runs have bee
 | `#6341` | Micro Machines | 6, each alone | a `$2004` read at the end of the sprite fetches. ratnes gives the byte of the last dot that ended before M2 falls, as the 2C02's netlist does in all four positions of the clocks; Mesen looks one or two dots earlier |
 | `#6260` | Wizardry | 1 | the frame of a reset; not traced |
 | `#2867` | Wizards & Warriors III | 1 | the movie's last frame; not traced |
+
+**The third round (2026-12-31).** The 100 longest published runs, 5,826,201 frames, with ratnes as it is now and a new build that copies
+Mesen's way with N1, the DMC tie, the sample channel's reset, the MMC3's `$C001` and the interrupt of mapper 18. Four runs also got
+`power-on.unexpected-dmc-reload 0`. 91 have no frame that differs, among them *Final Fantasy* `#2015` with 276,307 frames and *Crystalis*
+`#1997`, whose 43,514 frames of the table above are gone since that build resets the channel as Mesen does. The other nine:
+
+| Run | Game | Frames that differ | Why |
+|---|---|---:|---|
+| `#1337` | Kid Dracula | 60,040, from 11,412 | The game stops the sample channel with `$4015` a few cycles before a fetch, which still takes place, and starts it again 42 cycles later. ratnes keeps the byte and has no need of another fetch; Mesen drops it and fetches again. The 2A03's netlist keeps it: a stop 3 to 6 cycles before the fetch, and no new fetch at the restart |
+| `#2539` | River City Ransom | 20,012 | as above |
+| `#3050` | Super Mario Bros. 3 | 18,220 | as above |
+| `#4065` | L'Empereur | 671 | an MMC5 game. This build has the MMC5's `$5204` as ratnes has it; the first one copied Mesen's and had no frame that differs. Not traced |
+| `#7172` | Space Shuttle Project | 396, in 12 stretches of 33 | as above |
+| `#3282` | Cybernoid | 14 | as above |
+| `#2878`, `#2867`, `#6260` | Jurassic Park, Wizards & Warriors III, Wizardry | 1 each | not traced |
 
 *Cosmo Police: Galivan* `#3135`, *Kirby's Adventure* `#6389`, *Wizardry III* `#1834` and *Puzznic* `#1939`, which were unfinished
 or open above, have no frame that differs. What had parted the first three was the place of the PPU after the reset.

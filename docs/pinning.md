@@ -621,6 +621,25 @@ cycle. Their LFSRs are transparent during the reset, and in the simulation three
 run on a chip is a matter of delays that such a simulation doesn't have, so ratnes starts from zero in both cases. In the PUT case the simulation does too, and the DMC's first
 fetches come in the same cycles.
 
+
+## A `$4011` write in the output unit's cycle
+
+[APU_DMC](https://www.nesdev.org/wiki/APU_DMC) says that if the output unit changes the level at the same time, "the output
+level is occasionally not changed properly", without a rule. The rule comes from the transistor netlist of the
+[Visual 2A03](https://www.nesdev.org/wiki/Visual_2A03), run at switch level with the five channels' levels read in every cycle:
+
+| Old level | Next bit of the sample | Level after the cycle |
+|---|---|---|
+| 0 to 125 | 1 | old level + 2, with bit 0 of the written value |
+| 2 to 127 | 0 | old level - 2, with bit 0 of the written value |
+| 126, 127 | 1 | the written value |
+| 0, 1 | 0 | the written value |
+
+Six of the seven bits are an up/down counter, and bit 0 stands beside it. A write in any other cycle just sets the level.
+80 random programs of 9,000 cycles had 14 such writes, and ten more programs wrote `$4011` in every phase of the output
+unit from levels at and near both ends; all follow the table. No console was measured. Tests: `tests/test_apu22.py`
+(`test_dmc_4011_write_in_the_output_units_cycle`).
+
 ## The MMC3's filter on A12 (`A12_LOW_THRESHOLD`)
 
 The MMC3 clocks its counter when PPU A12 rises, if the line was low long enough before. ratnes asked for four falls of M2
@@ -980,7 +999,7 @@ Accounting for all **82 `UNPINNED` marks** in `crates/`:
 | `crates/apu/src/frame.rt:171` | NTSC frame counter step 3 | `22371` | `22370`, `22372` | Both identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | Same (`I=1`, 0 `$4015` reads). Synth `tests/test_apu.py`. |
 | `crates/apu/src/noise.rt:57`, `apu/lib.rt:119` | `Noise::power_on` `timer_counter` | `0` | `1` | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | Unobservable via CPU interface (`crates/apu/specs/Observability.antt`). |
 | `crates/apu/src/noise.rt:12` | `NOISE_PERIOD_NTSC` | `[4..4068]` | all 16 entries `-1` | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | Unobservable via CPU interface (`Observability.antt`). Synth `tests/test_pin_apu.py`. |
-| `crates/apu/src/dmc.rt:120` | DMC `$4011` write / `output_level` | `data & 0x7F` | `0` (race dominance check) | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | `output_level` is unobservable via CPU interface (`Observability.antt`). |
+| `crates/apu/src/dmc.rt:120` | DMC `$4011` write / `output_level` | `data & 0x7F` | `0` (race dominance check) | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | `output_level` is unobservable via CPU interface (`Observability.antt`). Since 2026-12-31 a write in the output unit's cycle follows the chip: ["A `$4011` write in the output unit's cycle"](#a-4011-write-in-the-output-units-cycle). |
 | `crates/apu/src/dmc.rt:9` | `DMC_RATE_NTSC` | `[428..54]` | all 16 entries `-1` | Identical (`vic=17865`, 0 RAM/cyc/vid diffs) | **SMB-insensitive** | SMB performs 0 DMC DMAs (`$4015` bit 4 always 0). Synth `tests/test_pin_apu.py`. |
 
 ### Mechanism of the sole SMB-sensitive timing edge (`read_at` × `PowerOn::alignment`)
