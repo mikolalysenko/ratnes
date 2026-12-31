@@ -1,0 +1,181 @@
+-- An MMC1's program ROM and PRG RAM while the PPU's A12 changes.
+--
+-- On a board with more than 256 KiB of program ROM, or 16 KiB of PRG RAM or more, the CHR registers bank
+-- those too, and the one that counts is that of the half of the pattern tables that the PPU is at.
+-- Nothing moves if one register banks both halves, or if both have the same in the bits in question:
+-- `mmc1_rom_settled` and `mmc1_ram_settled` (`Boards.antt`) ask that. Then the first register says where
+-- the memory lies, wherever the PPU is. `ApartChips.antt` and `Places.antt` go by this.
+--
+-- https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.cart.specs.Addressing use bank_offset, last_bank
+from Rattle.cart.specs.Boards use
+    mmc1_a17_direct, mmc1_active_chr_bank, mmc1_cpu_read_for, mmc1_halves_agree, mmc1_prg_ram_offset,
+    mmc1_ram_settled, mmc1_rom_settled
+from Rattle.cart.specs.Iterate use either, if_false, if_true
+from Rattle.cart.types use board-mmc1-Mmc1 as Mmc1
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true, ◌≡◌, ◌||◌
+from native.Bits use bit_and-div-two-pow
+from native.List use get_elem?
+from std.Logic use inl, inr
+from std.Path use ap, sym, ◌∙◌
+
+-- ============================================================================
+-- One register for both halves
+-- ============================================================================
+
+half_is : (whole x : Bool) (p q lines : ℕ) → (whole || eqb (bit_and p lines) (bit_and q lines)) ≡ true
+    → bit_and (cond (whole || not x) p q) lines ≡ bit_and p lines
+half_is true x p q lines h = refl
+half_is false true p q lines h =
+    let same : bit_and p lines ≡ bit_and q lines = grind only (h) in
+    sym same
+half_is false false p q lines h = refl
+
+-- These bits of the register that counts are those of the first one.
+pub mmc1_half_is : (b : Mmc1) (x : Bool) (lines : ℕ) → mmc1_halves_agree b lines ≡ true
+    → bit_and (mmc1_active_chr_bank (record b { ppu_a12 = x })) lines ≡ bit_and b.chr_bank0 lines
+mmc1_half_is b x lines h = half_is (eqb (bit_and b.control 16) 0) x b.chr_bank0 b.chr_bank1 lines h
+
+-- ============================================================================
+-- PRG RAM
+-- ============================================================================
+
+-- Where an address at $6000-$7FFF lies in the PRG RAM by the first register (`mmc1_prg_ram_offset` has the
+-- one that counts).
+abbrev pub mmc1_ram_place : Mmc1 → (prg_ram_len : ℕ) → (large_chr : Bool) → (addr : ℕ) → ℕ
+mmc1_ram_place b prg_ram_len large_chr addr =
+    cond (ltb prg_ram_len 16384)
+        ((addr - 24576) % prg_ram_len)
+        (cond (leb 32768 prg_ram_len)
+            (bank_offset prg_ram_len 8192 (bit_and (b.chr_bank0 / 4) 3) addr)
+            (cond large_chr
+                (bank_offset prg_ram_len 8192 (bit_and (b.chr_bank0 / 16) 1) addr)
+                (bank_offset prg_ram_len 8192 (bit_and (b.chr_bank0 / 8) 1) addr)))
+
+-- The bank that stands `k` places up in the register.
+same_bank : (b : Mmc1) (x : Bool) (k lines len addr : ℕ) → mmc1_halves_agree b lines ≡ true
+    → bank_offset len 8192
+            (bit_and (mmc1_active_chr_bank (record b { ppu_a12 = x }) / 2 ^ k) (lines / 2 ^ k)) addr
+        ≡ bank_offset len 8192 (bit_and (b.chr_bank0 / 2 ^ k) (lines / 2 ^ k)) addr
+same_bank b x k lines len addr h =
+    ap (λ (bank : ℕ). bank_offset len 8192 bank addr)
+        (sym (bit_and-div-two-pow k (mmc1_active_chr_bank (record b { ppu_a12 = x })) lines)
+            ∙ ap (λ (v : ℕ). v / 2 ^ k) (mmc1_half_is b x lines h)
+            ∙ bit_and-div-two-pow k b.chr_bank0 lines)
+
+same_small_bank : (large : Bool) (b : Mmc1) (x : Bool) (len addr : ℕ)
+    → mmc1_halves_agree b (cond large 16 8) ≡ true
+    → cond large
+            (bank_offset len 8192 (bit_and (mmc1_active_chr_bank (record b { ppu_a12 = x }) / 16) 1) addr)
+            (bank_offset len 8192 (bit_and (mmc1_active_chr_bank (record b { ppu_a12 = x }) / 8) 1) addr)
+        ≡ cond large
+            (bank_offset len 8192 (bit_and (b.chr_bank0 / 16) 1) addr)
+            (bank_offset len 8192 (bit_and (b.chr_bank0 / 8) 1) addr)
+same_small_bank true b x len addr h = same_bank b x 4 16 len addr h
+same_small_bank false b x len addr h = same_bank b x 3 8 len addr h
+
+pub mmc1_ram_place_is : (b : Mmc1) (x : Bool) (len : ℕ) (large : Bool) (addr : ℕ)
+    → mmc1_ram_settled b len large ≡ true
+    → mmc1_prg_ram_offset (record b { ppu_a12 = x }) len large addr ≡ mmc1_ram_place b len large addr
+mmc1_ram_place_is b x len large addr h =
+    elim (either (ltb len 16384)) [
+        inl few ↦ rw (few) refl
+        | inr more ↦
+            let four : Bool = mmc1_halves_agree b 12 in
+            let two : Bool = mmc1_halves_agree b (cond large 16 8) in
+            let one : cond (leb 32768 len) four two ≡ true =
+                sym (if_false true (cond (leb 32768 len) four two) more) ∙ h in
+            elim (either (leb 32768 len)) [
+                inl big ↦
+                    rw (more, big) (same_bank b x 2 12 len addr (sym (if_true four two big) ∙ one))
+                | inr less ↦
+                    rw (more, less) (same_small_bank large b x len addr (sym (if_false four two less) ∙ one))
+            ]
+    ]
+
+-- So it lies there wherever the PPU is.
+pub mmc1_ram_alike : (b : Mmc1) (x : Bool) (len : ℕ) (large : Bool) (addr : ℕ)
+    → mmc1_ram_settled b len large ≡ true
+    → mmc1_prg_ram_offset (record b { ppu_a12 = x }) len large addr ≡ mmc1_prg_ram_offset b len large addr
+mmc1_ram_alike b x len large addr h =
+    mmc1_ram_place_is b x len large addr h ∙ sym (mmc1_ram_place_is b b.ppu_a12 len large addr h)
+
+-- ============================================================================
+-- Program ROM
+-- ============================================================================
+
+-- Where an address from $8000 up lies in a program of `len` bytes, if `outer` is bit 4 of its bank.
+abbrev pub mmc1_banked : (mmc1a : Bool) → Mmc1 → (len outer addr : ℕ) → ℕ
+mmc1_banked mmc1a b len outer addr =
+    let mode = bit_and (b.control / 4) 3 in
+    let bank = bit_and b.prg_bank 15 in
+    let first = cond (mmc1_a17_direct b mmc1a) (bit_or outer (bit_and bank 8)) outer in
+    let last = cond (mmc1_a17_direct b mmc1a)
+        (bit_or (bit_or outer (bit_and bank 8)) 7)
+        (cond (ltb 262144 len) (bit_or outer 15) (last_bank len 16384)) in
+    cond (leb mode 1)
+        (bank_offset len 32768 (bit_or outer bank / 2) addr)
+        (cond (eqb mode 2)
+            (bank_offset len 16384 (cond (leb 49152 addr) (bit_or outer bank) first) addr)
+            (bank_offset len 16384 (cond (ltb addr 49152) (bit_or outer bank) last) addr))
+
+-- That bit by the first register, and by the one that counts.
+abbrev pub mmc1_first_outer : Mmc1 → (len : ℕ) → ℕ
+mmc1_first_outer b len = cond (ltb 262144 len) (bit_and b.chr_bank0 16) 0
+
+abbrev pub mmc1_active_outer : Mmc1 → (len : ℕ) → ℕ
+mmc1_active_outer b len = cond (ltb 262144 len) (bit_and (mmc1_active_chr_bank b) 16) 0
+
+pub mmc1_outer_is : (b : Mmc1) (x : Bool) (len : ℕ) → mmc1_rom_settled b len ≡ true
+    → mmc1_active_outer (record b { ppu_a12 = x }) len ≡ mmc1_first_outer b len
+mmc1_outer_is b x len h =
+    elim (either (ltb 262144 len)) [
+        inl many ↦
+            let over : leb len 262144 ≡ false = grind only (many) in
+            let agree : mmc1_halves_agree b 16 ≡ true =
+                sym (ap (λ (t : Bool). t || mmc1_halves_agree b 16) over) ∙ h in
+            rw (many) (mmc1_half_is b x 16 agree)
+        | inr few ↦ rw (few) refl
+    ]
+
+-- What the program reads from $8000 up, if bit 4 of the bank is `outer`.
+abbrev pub mmc1_rom_byte : (mmc1a : Bool) → Mmc1 → (prg : List ℕ) → (addr outer : ℕ) → Option ℕ
+mmc1_rom_byte mmc1a b prg addr outer =
+    cond (eqb (length prg) 0) None (get_elem? prg (mmc1_banked mmc1a b (length prg) outer addr))
+
+pub mmc1_rom_read : (b : Mmc1) (prg ram : List ℕ) (large snrom mmc1a : Bool) (addr : ℕ)
+    → leb 32768 addr ≡ true
+    → mmc1_cpu_read_for b prg ram large snrom mmc1a addr
+        ≡ mmc1_rom_byte mmc1a b prg addr (mmc1_active_outer b (length prg))
+mmc1_rom_read b prg ram large snrom mmc1a addr high = rw (high) refl
+
+pub mmc1_rom_read_is : (b : Mmc1) (x : Bool) (prg ram : List ℕ) (large snrom mmc1a : Bool) (addr : ℕ)
+    → leb 32768 addr ≡ true
+    → mmc1_rom_settled b (length prg) ≡ true
+    → mmc1_cpu_read_for (record b { ppu_a12 = x }) prg ram large snrom mmc1a addr
+        ≡ mmc1_rom_byte mmc1a b prg addr (mmc1_first_outer b (length prg))
+mmc1_rom_read_is b x prg ram large snrom mmc1a addr high settled =
+    mmc1_rom_read (record b { ppu_a12 = x }) prg ram large snrom mmc1a addr high
+    ∙ ap (mmc1_rom_byte mmc1a b prg addr) (mmc1_outer_is b x (length prg) settled)
+
+-- So it reads the same wherever the PPU is.
+pub mmc1_rom_alike : (b : Mmc1) (x : Bool) (prg ram : List ℕ) (large snrom mmc1a : Bool) (addr : ℕ)
+    → leb 32768 addr ≡ true
+    → mmc1_rom_settled b (length prg) ≡ true
+    → mmc1_cpu_read_for (record b { ppu_a12 = x }) prg ram large snrom mmc1a addr
+        ≡ mmc1_cpu_read_for b prg ram large snrom mmc1a addr
+mmc1_rom_alike b x prg ram large snrom mmc1a addr high settled =
+    mmc1_rom_read_is b x prg ram large snrom mmc1a addr high settled
+    ∙ sym (mmc1_rom_read_is b b.ppu_a12 prg ram large snrom mmc1a addr high settled)
+
+-- ============================================================================
+-- Both
+-- ============================================================================
+
+-- Whether what the board has at `addr` stays where it is.
+abbrev pub mmc1_stays : Mmc1 → (prg_len prg_ram_len : ℕ) → (large_chr : Bool) → (addr : ℕ) → Bool
+mmc1_stays b prg_len prg_ram_len large_chr addr =
+    cond (leb 32768 addr) (mmc1_rom_settled b prg_len) (mmc1_ram_settled b prg_ram_len large_chr)

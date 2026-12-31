@@ -17,10 +17,10 @@ no `BUILD.bazel` changes were needed.
 | `crates/ppu/specs/Palette.antt` | `mirror_index`, `read_color`, `pack_pixel` | [PPU palettes](https://www.nesdev.org/wiki/PPU_palettes), [PPUMASK](https://www.nesdev.org/wiki/PPU_registers#PPUMASK) |
 | `crates/ppu/specs/Timing.antt` | `lines_for`, `dots_per_line`, `region_timing`, `vblank_start_line`, `vblank_start_pos`, `frame_dots`, `dots_to_vblank`, `increment_x_v`, `increment_x`, `increment_y_v`, `increment_y`, `copy_horizontal`, `copy_vertical`, `skip_last_dot`, `next_pos`, `finish_frame_ppu`, `finish_frame_video`, `advance_dot_ppu`, `advance_dot_video`, `ppu_is_rendering` | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing), [PPU scrolling](https://www.nesdev.org/wiki/PPU_scrolling) |
 | `crates/ppu/specs/Background.antt` | `bg_new`, `nt_addr`, `at_addr`, `pt_addr`, `bg_shift`, `bg_tile_palette`, `bg_load_shifters`, `access_lands`, `bg_step_access`, `bg_raises_ale`, `bus_only`, `bg_store_low_address`, `bg_ale_conflict`, `bg_ale_contended`, `bg_ale_plain`, `bg_ale_body`, `bg_bus_ale`, `bg_names_ale_body`, `bg_names_ale`, `bg_read_under_body`, `bg_read_under_access`, `bg_read_body`, `bg_bus_read`, `bg_names_read`, `bg_keep_instead`, `bg_last_dot_body`, `bg_store_in_last_dot`, `bg_stops_early`, `bg_starts_early`, `bg_fetch_addr`, `bg_open_bus_body`, `bg_open_bus`, `bg_stepped_v`, `bg_step_v`, `bg_land_on_step`, `bg_fetch_body`, `bg_fetch_step`, `bg_unused_body`, `bg_unused_nt_fetch`, `bg_idle_ale` | [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering), [PPU scrolling](https://www.nesdev.org/wiki/PPU_scrolling) |
-| `crates/ppu/specs/Sprites.antt` | `spr_new`, `spr_only`, `spr_secondary_byte`, `spr_inc_oam2_addr`, `spr_restart_secondary`, `spr_clear_body`, `spr_clear_step`, `spr_pre_render_body`, `spr_pre_render_step`, `sprite_height_nat`, `sprite_height`, `spr_in_range`, `spr_primary_byte`, `spr_copy_step`, `spr_ends_eval`, `spr_close_eval`, `spr_step_addr`, `spr_settled_addr`, `spr_eval_body`, `spr_eval_step`, `spr_eval_last`, `spr_visible_step`, `spr_uses_primary`, `spr_shows_primary`, `spr_evaluates`, `spr_addr_at_rise`, `spr_corrupt_steps`, `spr_copy_row`, `reverse_bits_steps`, `reverse_bits`, `sprite_pattern_addr`, `spr_turn_rows`, `spr_show_secondary`, `spr_latch_row`, `spr_fetch_oam_body`, `spr_fetch_oam`, `spr_first_dot`, `spr_switch_body`, `spr_switch_step`, `fetch_only`, `spr_pattern_addr`, `spr_pattern_body`, `spr_fetch_pattern`, `spr_fetch_body`, `spr_fetch_step`, `spr_counting_reset_steps`, `spr_apply_counting_reset`, `spr_front_steps`, `spr_front_pixel`, `spr_shift_one`, `spr_shift_steps`, `spr_shift_all` | [PPU sprite evaluation](https://www.nesdev.org/wiki/PPU_sprite_evaluation), [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering), [PPU errata](https://www.nesdev.org/wiki/PPU_errata) |
-| `crates/ppu/specs/Latch.antt` | `decay_steps`, `reg_tick_decay`, `refresh_age_steps`, `reg_refresh_latch` | [PPU registers](https://www.nesdev.org/wiki/PPU_registers), [Open bus behavior](https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus) |
+| `crates/ppu/specs/Sprites.antt` | `spr_new`, `spr_only`, `spr_secondary_byte`, `spr_inc_oam2_addr`, `spr_restart_secondary`, `spr_clear_body`, `spr_clear_step`, `spr_pre_render_body`, `spr_pre_render_step`, `sprite_height_nat`, `sprite_height`, `spr_in_range`, `spr_primary_byte`, `spr_copy_step`, `spr_ends_eval`, `spr_close_eval`, `spr_ctrl_ahead`, `spr_row_of`, `spr_step_addr`, `spr_settled_addr`, `spr_eval_body`, `spr_eval_step`, `spr_eval_last`, `spr_visible_step`, `spr_uses_primary`, `spr_shows_primary`, `spr_evaluates`, `spr_addr_at_rise`, `spr_corrupt_steps`, `spr_copy_row`, `reverse_bits_steps`, `reverse_bits`, `sprite_pattern_addr`, `spr_turn_rows`, `spr_show_secondary`, `spr_latch_row`, `spr_fetch_oam_body`, `spr_fetch_oam`, `spr_first_dot`, `spr_switch_body`, `spr_switch_step`, `fetch_only`, `spr_pattern_addr`, `spr_pattern_body`, `spr_fetch_pattern`, `spr_fetch_body`, `spr_fetch_step`, `spr_counting_reset_steps`, `spr_apply_counting_reset`, `spr_front_steps`, `spr_front_pixel`, `spr_shift_one`, `spr_shift_steps`, `spr_shift_all` | [PPU sprite evaluation](https://www.nesdev.org/wiki/PPU_sprite_evaluation), [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering), [PPU errata](https://www.nesdev.org/wiki/PPU_errata) |
+| `crates/ppu/specs/Latch.antt` | `decay_steps`, `reg_tick_decay`, `refresh_age_steps`, `reg_refresh_latch`, `reg_follow` | [PPU registers](https://www.nesdev.org/wiki/PPU_registers), [Open bus behavior](https://www.nesdev.org/wiki/Open_bus_behavior#PPU_open_bus) |
 | `crates/ppu/specs/Pixel.antt` | `pixel_new`, `is_border_pixel`, `pixel_shown_addr`, `pixel_own_address`, `pixel_held`, `pixel_capture`, `pixel_background`, `pixel_sprite`, `pixel_choose`, `pixel_only`, `pixel_show`, `pixel_colored`, `pixel_advance`, `pixel_step_body`, `pixel_step` | [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering), [PPUMASK](https://www.nesdev.org/wiki/PPU_registers#PPUMASK) |
-| `crates/ppu/specs/Registers.antt` | `some_moment`, `in_render_line`, `reg_misses_set`, `reg_read_status`, `reg_read_oam_data`, `reg_write_oam_data`, `mask_wait`, `reg_seen`, `reg_shown`, `with_names`, `with_column`, `with_line`, `reg_reload_again`, `reg_write_ctrl`, `reg_write_mask`, `reg_write_scroll`, `reg_write_addr`, `access_wait`, `loses_second`, `address_step`, `reg_begin_body`, `reg_begin_access`, `reg_inc_v_after_data`, `reg_read_data_body`, `data_only`, `reg_read_data`, `reg_store`, `reg_finish_body`, `reg_finish_access`, `reg_spoil_rows`, `reg_turn_again`, `reg_holds_addr`, `reg_oam_addr_body`, `reg_write_oam_addr`, `reg_read`, `reg_write_with_bus`, `reg_write` | [PPU registers](https://www.nesdev.org/wiki/PPU_registers), [VBL Flag Timing](https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing), [PPU power up state](https://www.nesdev.org/wiki/PPU_power_up_state), [Bit 0 race condition](https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition) |
+| `crates/ppu/specs/Registers.antt` | `some_moment`, `in_render_line`, `reg_locked`, `reg_misses_set`, `reg_read_status`, `reg_read_oam_data`, `reg_write_oam_data`, `mask_wait`, `reg_seen`, `reg_shown`, `with_names`, `with_column`, `with_line`, `reg_reload_again`, `reg_write_ctrl`, `reg_write_mask`, `reg_write_scroll`, `reg_copy_again`, `reg_write_addr`, `access_wait`, `loses_second`, `address_step`, `reg_begin_body`, `reg_begin_access`, `reg_inc_v_after_data`, `reg_is_buffer`, `reg_port_body`, `reg_port_at`, `reg_port_byte`, `reg_read_data_body`, `data_only`, `reg_read_data`, `reg_store`, `reg_finish_body`, `reg_finish_access`, `reg_spoil_rows`, `reg_turn_again`, `reg_holds_addr`, `reg_oam_addr_body`, `reg_write_oam_addr`, `reg_read`, `reg_write_with_bus`, `reg_write` | [PPU registers](https://www.nesdev.org/wiki/PPU_registers), [VBL Flag Timing](https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing), [PPU power up state](https://www.nesdev.org/wiki/PPU_power_up_state), [Bit 0 race condition](https://www.nesdev.org/wiki/PPU_registers#Bit_0_race_condition) |
 | `crates/ppu/specs/Ppu.antt` | `video_new`, `ppu_power_on_flags`, `ppu_power_on`, `ppu_restart`, `ppu_reset`, `ppu_nmi`, `ppu_blank_line`, `ppu_vblank_ends_next`, `conflict_vertical`, `line_only`, `ppu_count_waits`, `ppu_visible_d0_body`, `ppu_tick_visible_d0`, `ppu_picture_body`, `ppu_tick_picture`, `ppu_sprite_fetch_body`, `ppu_tick_sprite_fetch`, `ppu_prefetch_body`, `ppu_tick_prefetch`, `ppu_visible_body`, `ppu_tick_visible`, `ppu_pre_render_body`, `ppu_clear_flags`, `ppu_tick_pre_render`, `ppu_tick_blank`, `ppu_sprite_latch_body`, `ppu_tick_sprite_latch`, `ppu_reload_body`, `ppu_reload_v`, `dot_only`, `ppu_open_bus`, `ppu_line_body`, `ppu_finish`, `ppu_tick_line`, `ppu_end_dot`, `ppu_tick_mask`, `ppu_begin_dot`, `ppu_tick`, `keeps_board`, `ppu_tick_step` | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing), [PPU rendering](https://www.nesdev.org/wiki/PPU_rendering), [NMI](https://www.nesdev.org/wiki/NMI), [PPU-internal bus conflicts](https://www.nesdev.org/wiki/PPU_glitches#PPU-internal_bus_conflicts) |
 | `crates/ppu/specs/Theorems.antt` | `step_pos`, `PpuOp`/`apply_op_ppu`, and the 20+ theorem groups proved in `crates/ppu/proofs/Theorems.antt` | [PPU frame timing](https://www.nesdev.org/wiki/PPU_frame_timing), [PPU registers](https://www.nesdev.org/wiki/PPU_registers), [NMI](https://www.nesdev.org/wiki/NMI) |
 | `crates/ppu/specs/Codec.antt`, `StateCodec.antt` | Primitive little-endian byte codecs and full/key savestate codec specs (`encode_ppu`, `encode_key`, `decode_ppu`, `decode_key_into`, `PpuValid`, `PpuKeyValid`, `KeyEq`) | [savestate-format.md](savestate-format.md) |
@@ -36,8 +36,8 @@ PPU semantics compose with the cartridge specification without duplicating mirro
 
 ### Coverage
 
-All **167 / 167** functions of the machine and of the savestate codec in `crates/ppu` are formally
-specified and proved exact: all **146 / 146** machine functions carry `ensures sem` (or `sem_ppu` /
+All **193 / 193** functions of the machine and of the savestate codec in `crates/ppu` are formally
+specified and proved exact: all **172 / 172** machine functions carry `ensures sem` (or `sem_ppu` /
 `sem_video`), and all **21 / 21** savestate codec functions in `crates/ppu/src/state.rt` carry
 `ensures codec` (plus `valid` / `roundtrip` on `save` and `valid` / `key_injective`
 on `key`). The crate is `#![total]` with **0** `#[partial]` annotations and **0** axioms.
@@ -45,14 +45,14 @@ on `key`). The crate is `#![total]` with **0** `#[partial]` annotations and **0*
 | File | Semantic `ensures` / Total | Notes |
 |---|---:|---|
 | `crates/ppu/src/palette.rt` | 4 / 4 | `mirror_index`, `read_color`, `grey`, `pack_pixel` |
-| `crates/ppu/src/timing.rt` | 8 / 8 | `region_timing`, `increment_x`, `increment_y`, `copy_horizontal`, `copy_vertical`, `is_rendering`, `advance_dot`, `finish_frame` (`advance_dot` and `finish_frame` carry both `sem_ppu` and `sem_video`) |
+| `crates/ppu/src/timing.rt` | 9 / 9 | `region_timing`, `increment_x`, `increment_y`, `row_below`, `copy_horizontal`, `copy_vertical`, `is_rendering`, `advance_dot`, `finish_frame` (`advance_dot` and `finish_frame` carry both `sem_ppu` and `sem_video`) |
 | `crates/ppu/src/background.rt` | 27 / 27 | `new`, `shift`, `tile_palette`, `load_shifters`, `bus_ale`, `names_ale`, `store_low_address`, `bus_read`, `read_under_access`, `raises_ale`, `access_lands`, `step_access`, `store_in_last_dot`, `keep_instead`, `names_read`, `stops_early`, `starts_early`, `open_bus`, `fetch_addr`, `step_v`, `land_on_step`, `fetch_step`, `unused_nt_fetch`, `idle_ale`, `nt_addr`, `at_addr`, `pt_addr` |
-| `crates/ppu/src/sprites.rt` | 35 / 35 | `new`, `inc_oam2_addr`, `restart_secondary`, `clear_step`, `pre_render_step`, `eval_step`, `ends_eval`, `close_eval`, `copy_step`, `step_addr`, `settled_addr`, `eval_last`, `visible_step`, `uses_primary`, `shows_primary`, `turn_rows`, `evaluates`, `addr_at_rise`, `primary_byte`, `switch_step`, `sprite_height`, `in_range`, `latch_row`, `fetch_oam`, `show_secondary`, `first_dot`, `fetch_step`, `fetch_pattern`, `pattern_addr`, `sprite_pattern_addr`, `reverse_bits`, `apply_counting_reset`, `front_pixel`, `shift_all`, `copy_row` |
-| `crates/ppu/src/pixel.rt` | 11 / 11 | `new`, `step`, `show`, `advance`, `shown_addr`, `own_address`, `palette_color`, `capture`, `choose`, `background_pixel`, `sprite_pixel` |
-| `crates/ppu/src/registers.rt` | 30 / 30 | `some_moment`, `tick_decay`, `refresh_latch`, `read`, `write`, `write_with_bus`, `write_oam_addr`, `turn_again`, `holds_addr`, `spoil_rows`, `read_status`, `read_oam_data`, `write_oam_data`, `write_scroll`, `seen`, `shown`, `with_names`, `with_column`, `with_line`, `reload_again`, `write_addr`, `mask_wait`, `access_wait`, `loses_second`, `address_step`, `begin_access`, `read_data`, `store`, `finish_access`, `increment_v_after_data_access` |
-| `crates/ppu/src/lib.rt` | 31 / 31 | `new`, `power_on`, `power_on_with_flags`, `reset`, `restart`, `rendering_enabled`, `tick`, `count_waits`, `tick_line`, `end_dot`, `tick_blank`, `tick_sprite_latch`, `reload_v`, `conflict_vertical`, `tick_mask`, `read`, `write`, `write_with_bus`, `nmi`, `renders`, `second_read_waits`, `take_pins`, `blank_line`, `vblank_ends_next`, `tick_visible`, `tick_visible_d0`, `tick_picture`, `tick_sprite_fetch`, `tick_prefetch`, `tick_pre_render`, `is_border_pixel` |
+| `crates/ppu/src/sprites.rt` | 41 / 41 | `new`, `inc_oam2_addr`, `restart_secondary`, `clear_step`, `pre_render_step`, `eval_step`, `ends_eval`, `close_eval`, `copy_step`, `uses_oam`, `pulse`, `counts_up`, `step_late`, `ctrl_ahead`, `row_of`, `step_addr`, `settled_addr`, `eval_last`, `visible_step`, `uses_primary`, `shows_primary`, `turn_rows`, `evaluates`, `addr_at_rise`, `primary_byte`, `switch_step`, `sprite_height`, `in_range`, `latch_row`, `fetch_oam`, `show_secondary`, `first_dot`, `fetch_step`, `fetch_pattern`, `pattern_addr`, `sprite_pattern_addr`, `reverse_bits`, `apply_counting_reset`, `front_pixel`, `shift_all`, `copy_row` |
+| `crates/ppu/src/pixel.rt` | 12 / 12 | `new`, `step`, `leave`, `show`, `advance`, `shown_addr`, `own_address`, `palette_color`, `capture`, `choose`, `background_pixel`, `sprite_pixel` |
+| `crates/ppu/src/registers.rt` | 45 / 45 | `some_moment`, `tick_decay`, `refresh_latch`, `follow`, `locked`, `read`, `write`, `write_with_bus`, `write_oam_addr`, `turn_again`, `holds_addr`, `spoil_rows`, `read_status`, `read_oam_data`, `pulse_dot`, `pulse_line`, `steps_only`, `enters`, `step_wait`, `write_oam_data`, `replaced`, `take_back`, `store_late`, `write_scroll`, `seen`, `shown`, `with_names`, `with_column`, `with_line`, `reload_again`, `copy_again`, `write_addr`, `mask_wait`, `access_wait`, `loses_second`, `address_step`, `begin_access`, `is_buffer`, `port_at`, `port_byte`, `read_data`, `write_data`, `store`, `finish_access`, `increment_v_after_data_access` |
+| `crates/ppu/src/lib.rt` | 34 / 34 | `new`, `power_on`, `power_on_with_flags`, `reset`, `restart`, `rendering_enabled`, `tick`, `count_waits`, `tick_line`, `end_dot`, `tick_blank`, `tick_sprite_latch`, `reload_v`, `conflict_vertical`, `tick_mask`, `read`, `write`, `write_with_bus`, `replaced`, `read_after`, `write_after`, `nmi`, `renders`, `second_read_waits`, `take_pins`, `blank_line`, `vblank_ends_next`, `tick_visible`, `tick_visible_d0`, `tick_picture`, `tick_sprite_fetch`, `tick_prefetch`, `tick_pre_render`, `is_border_pixel` |
 | `crates/ppu/src/state.rt` | 21 / 21 | `ensures codec` on all 21 savestate/key codec functions, plus `valid`/`roundtrip` on `save` and `valid`/`key_injective` on `key` (see "Savestate codec" below) |
-| **Total** | **167 / 167** | **All 146 machine functions and all 21 codec functions specified** |
+| **Total** | **193 / 193** | **All 172 machine functions and all 21 codec functions specified** |
 
 Not counted are nine functions with which a host sets up a console before it starts: the two
 tables of power-on palettes and the seven setters of `Ppu` (`set_power_on_palette`,
@@ -69,7 +69,10 @@ tables of power-on palettes and the seven setters of `Ppu` (`set_power_on_palett
 2. **Registers.** Every read and write of `$2000`–`$2007`, with the place of the access within the
    CPU's cycle (`Moment`): loopy registers (`t`, `v`, `fine_x`, `w`) and `v_copy_delay`,
    `read_buffer`, two accesses to `$2007` in neighbouring cycles (`next_access`), address increment (`+1`/`+32`, or coarse-X+Y during rendering),
-   `io_latch` and per-bit `latch_age` decay, `warming_up` write locking, and `mask_delay`.
+   `io_latch` and per-bit `latch_age` decay, the lock on writes while the PPU warms up (`reg_locked`), and
+   `mask_delay`. The latch goes on following what the PPU shows for one more dot after some reads
+   (`reg_follow`), and what a read of `$2007` shows is told by where it comes from (`Port`: `reg_port_at`,
+   `reg_port_byte`).
 3. **Memory.** Palette mirroring (`$3F10/$3F14/$3F18/$3F1C` -> `$3F00/$3F04/$3F08/$3F0C`),
    greyscale (`$2001` bit 0) and emphasis packing (`$2001` bits 5–7), backdrop palette hack,
    nametable/CHR accesses through `Rattle.cart.specs.Cart`, OAM reads/writes, and attribute byte
@@ -255,8 +258,10 @@ about `crates/ppu` and supply the PPU's obligations for R1 (`ticks` and `nmi`):
       `suppress_vbl = false`, so `ppu_nmi = false`.
     - `reg_read`: preserves `ctrl`; on `$2002` (mod 8) clears `vblank`, sets `suppress_nmi`
       on dots 1–3 of the region's suppression window, and sets `suppress_vbl` on dot 1.
-    - `reg_write`: preserves `vblank`, `suppress_nmi`, `suppress_vbl`; sets `ctrl = byte`
-      only when `reg & 7 == 0` and `warming_up = false`.
+    - `reg_write`: preserves `vblank` and `suppress_vbl`; sets `ctrl = byte` only when `reg & 7 == 0`
+      and the registers aren't locked (`reg_locked ppu some_moment ≡ false`). Such a write sets
+      `suppress_nmi` if the PPU still warms up, and otherwise leaves it as it is.
+      (`reg_write_with_bus_nmi_fields` in `Facts.antt` has the same for a write at any moment.)
     - `ppu_tick`: preserves `ctrl`; clears `vblank`, `suppress_nmi`, `suppress_vbl` at
       `(pre_render_line, 1)`; at `(vblank_start_line, 1)` sets `vblank = true` unless
       `suppress_vbl` is set, and clears `suppress_vbl`.
@@ -268,8 +273,11 @@ about `crates/ppu` and supply the PPU's obligations for R1 (`ticks` and `nmi`):
     leaves `ppu_nmi = false`. Without it (Famicom, NES-101), `ppu_reset` changes nothing.
 19. **Warm-up write lock**
     (`WriteWarmupKeepsCtrlAndNmi`):
-    while `warming_up = true`, `reg_write` cannot alter `ctrl`, `vblank`, `suppress_nmi`,
-    `suppress_vbl`, or `ppu_nmi`.
+    while the registers are locked, `reg_write` cannot alter `ctrl`, `vblank`, `suppress_nmi`,
+    `suppress_vbl`, or `ppu_nmi`. They are locked (`reg_locked`) as long as `warming_up = true`, but for a write
+    that is still under way in the dot that ends the warm-up. `Facts.antt` has both directions:
+    `locked_is_warm` (locked only while the PPU warms up), and `locked_lets_go` (a write that counts during
+    the warm-up is on the pre-render line, not past dot 1, and dot 1 comes before the write ends).
 20. **Minimum dots from pre-render dot 1 to the next vertical blank start**
     (`NtscPreRenderToVblNormal`, `NtscPreRenderToVblSkip`, `PalPreRenderToVbl`,
     `DendyPreRenderToVbl`):
@@ -481,6 +489,10 @@ is **not** changed here (Dendy line `291` is #27, tracked separately).
   `tests/test_warmup.py` pin `(pre_render_line, 0)`, `(pre_render_line, 1)` (before/after),
   reset re-arming, and the full-console commercial-sweep reproduction across NTSC, PAL, and
   Dendy.
+- **To the CPU cycle (31 December 2026):** the simulated 2A03 and 2C02, released from reset together, give the first
+  write that counts in four positions of the clocks, and ratnes has the same (`ChipTests`). A simulation is not a
+  console, so the mark stays. See rule 16 of
+  [the chip's own dots](#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks).
 
 ### Step 6: Dendy vertical blank start line (`291`, issue #27) and undecided items (`UNPINNED`)
 
@@ -820,7 +832,7 @@ Updated comments in `crates/ppu/specs/Theorems.antt` for `NtscFrameNormal`, `Nts
 The canonical little-endian savestate and search-key codec for `crates/ppu`
 ([crates/ppu/src/state.rt](../crates/ppu/src/state.rt), GitHub issues #11 and
 #25) is formally specified and proved exact. The wire format is documented in
-[savestate-format.md](savestate-format.md) (format version `9`).
+[savestate-format.md](savestate-format.md) (format version `25`).
 
 ### Files
 
@@ -883,7 +895,7 @@ In `crates/ppu/specs/StateCodec.antt`:
 - `PpuKeyValid p`: `scanline < ppu_lines_for p.region`, `dot < 341`,
   `ciram`/`oam`/`palette` lengths (`2048`/`256`/`32`), `latch_decay_dots < 2^64`,
   `mask_delay ≤ 2`, `v_copy_delay ≤ 5`, `v ≤ 32767`, `t ≤ 32767`,
-  `fine_x ≤ 7`, `ppudata_read_pending ≤ 12`, `latch_follows ≤ 1`,
+  `fine_x ≤ 7`, `ppudata_read_pending ≤ 12`, `latch_follows ≤ 4`, `copy_lets ≤ $7FFF`,
   `out_pipe` length `2` with both entries `≤ 511`, `latch_age` length `8` with
   all entries `< 2^64`, `BgValid p.bg`, and `SprValid p.spr`.
 - `PpuValid p`: `PpuKeyValid p` together with `frame < 2^64`, `vblanks < 2^64`,
@@ -1025,8 +1037,8 @@ Auditing its four conjuncts against hardware:
    hard-coded dots `1..3` / dot `1` suppression window is measured only on NTSC at alignment 0
    (PAL/Dendy window width is `UNPINNED`).
 3. **`reg_write` conjunct — model-only latches.** `suppress_nmi` and
-   `suppress_vbl` are model-only. `p.ctrl ≡ cond (eqb (bit_and reg 7) 0 && not ppu.warming_up)
-   byte ppu.ctrl` matches `warming_up`, which now clears at pre-render dot 1
+   `suppress_vbl` are model-only. `p.ctrl ≡ cond (eqb (bit_and reg 7) 0 && not (reg_locked ppu
+   some_moment)) byte ppu.ctrl` matches `warming_up`, which now clears at pre-render dot 1
    (`https://www.nesdev.org/wiki/PPU_power_up_state`, marked `UNPINNED` on hardware test ROMs).
 4. **`ppu_tick` conjunct — model-only latches.** The `suppress_nmi`/`suppress_vbl` updates
    describe internal latches. The `vblank` update describes the model's
@@ -1046,8 +1058,8 @@ suppression-window width):
 - `tick_vblank_high_prev_or_start` (if `vblank` is high after a dot, it was high before or this
   dot is `(vblank_start_line, 1)`).
 - `tick_prerender_dot1_clears_vblank` (`vblank` is clear after `(pre_render_line, 1)`).
-- `reg_write_ctrl_or_warmup` (a write to `$2000` either stores `byte` into `ctrl` with
-  `warming_up = false`, or leaves `ctrl` unchanged with `warming_up = true`).
+- `reg_write_ctrl_or_warmup` (a write to `$2000` either stores `byte` into `ctrl` while the registers
+  aren't locked, or leaves `ctrl` unchanged while they are, `reg_locked`).
 - `reg_read_keeps_nmi_false`, `tick_nmi_rise_only_at_vbl_start`, and
   `reg_write_nmi_rise_only_ctrl_enable` (NMI output rises only at `(vblank_start_line, 1)` or
   on a non-warmup `$2000` write setting bit 7).
@@ -1389,8 +1401,11 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    An instruction like `INC $2006` writes again in the next cycle. If the first of its writes is the one that
    asks for the copy, the copy is still going on when the second one changes the high half of `t`, and `v`
    takes that too (`copy_again`). In position 0 the copy ends before the CPU's second byte is on the bus, so
-   `v` gets the first byte in both halves. Read from the netlist in all four positions, and not checked on
-   a console.
+   `v` gets the first byte in both halves. If the copy's dot steps `v` as well, the step goes on holding its
+   bits at 0 in the second write's byte. In positions 1 and 2 the second write has already selected the PPU
+   when the copy begins. That cuts `t` off from the wires, so `t` keeps the low byte that it had, and in
+   positions 0 and 3 it keeps the common bits (`Ppu::copy_lets`). Read from the netlist in all four positions,
+   and not checked on a console.
 3. **`$2007`.** The PPU's own access comes in the third dot after the first one whose middle comes
    after the fall, with rendering on or off (`access_wait`). It raises ALE two dots earlier. If rendering reads in that dot,
    the octal latch takes the byte that comes in as the low half of the address, and what rendering
@@ -1425,7 +1440,7 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    and then a byte of secondary OAM. The latch behind the PPU's data pins goes on following OAM until the
    PPU sees M2 fall, after the CPU has taken its byte. In positions 0, 2 and 3 one more dot ends in
    between, so the low five bits of a read of `$2002` that follows, which come from that latch, are the
-   next dot's (`latch_follows`).
+   next dot's (`latch_follows`, and rule 13).
    **`$2004`, written with rendering off.** The byte is stored late. The write sets a latch, the PPU looks
    at it once a dot after the write has ended, and about two dots after the end OAM opens for one dot
    (node 157 of the 2C02's netlist, `delayed_write_2004_value`). It takes the byte from the PPU's own
@@ -1506,7 +1521,10 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    `addr_copies` (`Moment::row_turns`), because consoles differ: AccuracyCoin's "Address $2004
    behavior" switches rendering off in such dots, and passes on its author's. Dot 0 of the
    pre-render line copies the row at OAMADDR in every position (`oam_prerender_copy`), because OAM
-   goes from OAMADDR to the secondary address there with a row open. In dot 0 of the line after the
+   goes from OAMADDR to the secondary address there with a row open. The secondary address is 0 there, unless
+   `$2001` cut the picture in the sprite fetches: it stays where they stopped, and row 0 lands on that
+   row, whatever was written to OAM since (group `OAM CUTS` of the ROM `oam`, 24 dots in four positions;
+   Mesen 2.1.1 has the same rule as an option, off by default). In dot 0 of the line after the
    picture it goes back, and copies the row the other way (`turn_rows`). That shows only when
    `$2003` was written after the last sprite fetches, which leave OAMADDR at 0. UNPINNED on
    consoles.
@@ -1525,6 +1543,37 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
     write to `$2006` does not.
 12. **The odd frame's missing dot** is decided by whether rendering is on at the end of dot 339 of
     the pre-render line.
+13. **The PPU's own latch** follows what the PPU drives until M2 falls, and the CPU has taken its byte three
+    master clocks before. If a dot begins in between, the latch keeps what that dot shows, and the CPU has what
+    the dot before showed (`latch_follows`, `registers::follow`). The next read of `$2000`, or of the low bits of
+    `$2002`, shows the difference. It concerns three reads:
+    - `$2004` while the PPU renders (rule 5);
+    - `$2002`, for sprite 0's hit and the ninth sprite. Both are cleared as a dot starts, and a hit is set in the
+      middle of one, so in some positions only the clearing is still in time (`nes::flags_follow`);
+    - the second of two reads of `$2007` in neighbouring cycles, when the first one's byte arrives in that dot.
+
+    A 2C05, the PPU of some arcade boards, puts an identifier on the low bits of `$2002`, so it drives all eight and
+    its latch follows nothing (`refresh_status_sprites`). There is no netlist of that chip.
+14. **`$2007` with `v` in the palette's range, around the picture.** The CPU gets a colour only while the PPU
+    isn't rendering, and otherwise the buffer, as at any other address. With rendering on, dots 0 to 2 of line 240
+    still belong to the picture, and dots 0 to 2 of the pre-render line to the vertical blank. In dot 2 of line
+    240 the palette's address is still the one that the PPU shows between two pictures, so the CPU gets the
+    backdrop's colour, whatever `v` is (`registers::port_at`). Read from the netlist in all four positions, and
+    not checked on a console.
+15. **The sprites' height** in `$2000` counts at two times. In the search a sprite's Y is compared with the line
+    late in an even dot, so a height that comes in that dot counts already (`sprites::ctrl_ahead`). OAMADDR's
+    low two bits are settled later still: for them a height counts that comes in the first half of the dot after
+    (`step_addr`). In the fetches, whether a sprite is on the line is settled once, in the dot that latches its row
+    (`latch_row`, bit 15 of `fetch_row`). A height that comes later only changes the address of the
+    pattern: a sprite of 8 rows then shows a row of the other tile, and none is lost or found. Read from the netlist in
+    all four positions, and not checked on a console.
+16. **The warm-up** ends in dot 1 of the pre-render line, with the flags. The registers follow the bus while M2 is
+    high, so a write to `$2000`, `$2001`, `$2005` or `$2006` that is still under way in that dot counts
+    (`registers::locked`). Until then the buffer behind `$2007` is held at 0 as well: a read moves `v` on and gives
+    0 (`finish_access`). The simulated chips, started together from reset in four phases, have the first write that
+    counts in the same CPU cycle as ratnes (`tools/hwtests/cold.py`, `tests/test_warmup.py`).
+    Such a write to `$2000` can ask for interrupts while the flag of the vertical blank is still up. None comes, because the flag
+    goes in the same dot (`suppress_nmi` in `registers::write_with_bus`).
 
 ### How well the two machines agree
 
@@ -1574,6 +1623,10 @@ What is known about the values that differ, and what is not modelled:
 - **The start of the vertical blank in position 1.** The dot that sets the flag begins on the very
   master clock on which a read of `$2002` freezes it. The simulated chips read 1 then, and
   AccuracyCoin, which is right on consoles, asks for 0. ratnes gives 0.
+- **The end of the vertical blank in position 1.** The dot that clears the flag begins on the very master clock
+  on which the CPU samples /NMI. NMI switched on just before that gives no interrupt in the simulation, and one on
+  a console: the chip only pulls the line down, and a resistor lets it rise. AccuracyCoin's "NMI at VBlank end"
+  has both sides of this edge, and fails in position 1 with the simulation's answer. ratnes goes with the console.
 - **The PPU's own latch after a write to `$2007` while rendering** may change once more in the instant in
   which it parts from the address outputs and `v` steps. That is a race (`store_low_address` in
   `crates/ppu/src/background.rt`), and what is left of the last kind in the table.

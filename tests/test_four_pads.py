@@ -119,6 +119,37 @@ class FourPads(unittest.TestCase):
         self.assertIn("frames: 8", info)
         self.assertIn("replayable: yes", info)
 
+    def test_the_microphone_beside_the_hori_adapter(self):
+        """With `microphone 1` the second pad's Start stands for the console's microphone, on D2 of $4016."""
+        pads = (0, 0x08, 0, 0)
+        movie = self.save("m.fm2", self.fm2(pads, "microphone 1\nport0 1\nport1 1\nport2 0\n"))
+        heard = set()
+        for frames in range(3, 8):
+            one, two = self.ports(movie, "--console", "famicom", "--four-player", "hori", frames=frames)
+            heard |= {b & 0x04 for b in one}
+            self.assertEqual([b >> 1 & 1 for b in two[:8]], [0] * 8)     # and it isn't a button in the adapter
+        self.assertEqual(heard, {0, 4})
+        movie = self.save("n.fm2", self.fm2(pads))
+        one, two = self.ports(movie, "--console", "famicom", "--four-player", "hori")
+        self.assertEqual({b & 0x04 for b in one}, {0})
+        self.assertEqual([b >> 1 & 1 for b in two[:8]], reads(0x08))
+
+    def test_an_empty_port_reads_0_after_the_eighth_bit_too(self):
+        """https://www.nesdev.org/wiki/Standard_controller#Report"""
+        def d0(*args):
+            movie = self.save("e.fm2", b"version 3\nport0 1\nport1 1\nport2 0\n|0|........|........||\n" + b"|0|.......A|........||\n" * 8)
+            return [[b & 1 for b in port] for port in self.ports(movie, *args)]
+        pad, idle, empty = [1] + [0] * 7 + [1] * 18, [0] * 8 + [1] * 18, [0] * 26
+        self.assertEqual(d0(), [pad, idle])
+        self.assertEqual(d0("--empty-port", "2"), [pad, empty])
+        for args, words in ((("--empty-port", "1"), b"buttons"), (("--empty-port", "3"), b"expects 1 or 2"),
+                            (("--empty-port", "2", "--zapper", "2:0=away"), b"a device in it"),
+                            (("--empty-port", "2", "--console", "famicom"), b"needs a console with ports")):
+            movie = self.save("e.fm2", b"version 3\nport0 1\nport1 1\nport2 0\n|0|........|........||\n" + b"|0|.......A|........||\n" * 8)
+            res = ratnes("run", self.rom, "--frames", 2, "--movie", movie, "--force", *args)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(words, res.stderr)
+
     def test_what_cannot_be_played_is_refused(self):
         movie = self.save("m.fm2", self.fm2())
         for args in (
