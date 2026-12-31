@@ -10,7 +10,10 @@
 #![dialect(Rust)]
 
 use cart::board::bank_offset;
-use cart::board::mmc5::{set_vram_flag, vram_byte, Mmc5, VRAM_IRQ_PENDING, VRAM_SPRITE_8X16};
+use cart::board::mmc5::{
+    set_vram_flag, vram_byte, vram_flag, Mmc5, VRAM_IN_FRAME, VRAM_IRQ_PENDING, VRAM_RENDERING,
+    VRAM_SPRITE_8X16,
+};
 use cart::{Board, Cart};
 use ppu::background::{at_addr, nt_addr};
 use ppu::jump::{self, OnLines};
@@ -21,7 +24,6 @@ use crate::draw::{self, Row};
 use crate::jump as many;
 use crate::line;
 use crate::look::{self, Look};
-use crate::reads::in_frame;
 
 /// The line counter stands at 239 in the last line that such a step can reach.
 const LAST: u16 = 239;
@@ -48,6 +50,7 @@ pub struct Five {
 /// one before it. The last read of that one was at `last`.
 /// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
 pub fn find(cart: &Cart, last: u16) -> Option<Five>
+    ensures sem { specs.Found result cart.now last }
 {
     match &cart.board {
         Board::Mmc5(b) => if steady(cart, b, last) { Some(five(cart, b)) } else { None },
@@ -56,14 +59,27 @@ pub fn find(cart: &Cart, last: u16) -> Option<Five>
 }
 
 /// Whether the chip is in its frame, has no split, and has just heard the reads of a whole line, of which
-/// the last two were at `last`.
+/// the last two were at `last`. Requiring `(last & 0x03FF) < 0x03C0` (`coarse_y < 30`) keeps tile fetches
+/// out of the attribute range (`$x3C0-$x3FF`), preventing both extended-mode colour substitution on tile
+/// reads and an attribute address colliding with `last_nt_addr` at `$x3FF` (which would double-trigger
+/// scanline detection).
 fn steady(cart: &Cart, b: &Mmc5, last: u16) -> bool
+    requires board { specs.OnMmc5 b.now cart.now }
+    ensures sem { result ≡ true → specs.Steady cart.now last }
 {
     let len = cart.rom.chr.len();
     if len == 0 || len % 4096 != 0 || len > 0xFFFF_FFFF || cart.vram.len() <= VRAM_SPRITE_8X16 {
         return false;
     }
-    if !in_frame(b, &cart.vram) || b.split_mode & 0x80 != 0 || !answers(b) {
+    if !vram_flag(&cart.vram, VRAM_RENDERING)
+        || !vram_flag(&cart.vram, VRAM_IN_FRAME)
+        || b.m2_idle > 1
+        || b.split_mode & 0x80 != 0
+        || !answers(b)
+    {
+        return false;
+    }
+    if last < 0x2000 || last >= 0x3000 || (last & 0x03FF) >= 0x03C0 {
         return false;
     }
     !b.counting && b.fetch == 10 && b.nt_match_count == 2 && b.last_nt_addr == last
@@ -73,6 +89,7 @@ fn steady(cart: &Cart, b: &Mmc5, last: u16) -> bool
 /// Whether no nametable is in the chip's RAM while that is the processor's.
 /// https://www.nesdev.org/wiki/MMC5#Internal_extended_RAM_mode_.28.245104.29
 fn answers(b: &Mmc5) -> bool
+    ensures sem { result ≡ true → specs.Answers5 b.now }
 {
     b.exram_mode < 2
         || (b.nt_source(0x2000) != 2 && b.nt_source(0x2400) != 2 && b.nt_source(0x2800) != 2
@@ -80,6 +97,8 @@ fn answers(b: &Mmc5) -> bool
 }
 
 fn five(cart: &Cart, b: &Mmc5) -> Five
+    requires chr { (0 < length cart.now.rom.chr) × (length cart.now.rom.chr < 4294967296) }
+    ensures sem { result ≡ specs.five_of cart.now b.now }
 {
     // Only sprites of 16 lines have a set of banks apart from the background's.
     let second = vram_byte(&cart.vram, VRAM_SPRITE_8X16) & 1 != 0;
@@ -94,19 +113,28 @@ fn five(cart: &Cart, b: &Mmc5) -> Five
     }
 }
 
+/// Where one 1 KiB pattern page of a register set begins in pattern ROM.
+fn chr_page(cart: &Cart, b: &Mmc5, second: bool, addr: u16) -> u32
+    requires chr { (0 < length cart.now.rom.chr) × (length cart.now.rom.chr < 4294967296) }
+    ensures sem {
+        result ≡ specs.bank_offset (length cart.now.rom.chr) 1024 (specs.mmc5_chr_bank_for b.now second addr) addr
+    }
+{
+    bank_offset(cart.rom.chr.len(), 0x400, b.chr_bank_for(second, addr), addr) as u32
+}
+
 /// Where the eight pattern pages of one set of registers begin.
 /// https://www.nesdev.org/wiki/MMC5#CHR_Bankswitching_.28.245120-.245130.29
 fn pages(cart: &Cart, b: &Mmc5, second: bool) -> [u32; 8]
+    requires chr { (0 < length cart.now.rom.chr) × (length cart.now.rom.chr < 4294967296) }
+    ensures sem { result ≡ specs.five_pages cart.now b.now second }
 {
-    let len = cart.rom.chr.len();
-    let mut at = [0u32; 8];
-    let mut i: usize = 0;
-    while i < 8 {
-        let addr = (i * 0x400) as u16;
-        at[i] = bank_offset(len, 0x400, b.chr_bank_for(second, addr), addr) as u32;
-        i += 1;
-    }
-    at
+    [
+        chr_page(cart, b, second, 0x0000), chr_page(cart, b, second, 0x0400),
+        chr_page(cart, b, second, 0x0800), chr_page(cart, b, second, 0x0C00),
+        chr_page(cart, b, second, 0x1000), chr_page(cart, b, second, 0x1400),
+        chr_page(cart, b, second, 0x1800), chr_page(cart, b, second, 0x1C00),
+    ]
 }
 
 impl Five {
@@ -395,6 +423,7 @@ fn after(ppu: &mut Ppu, cart: &Cart, five: &Five, video: &mut Video)
 
 /// How many of `lines` lines can come before the chip's counter ends the frame.
 pub fn room(cart: &Cart) -> u16
+    ensures sem { result ≡ specs.five_room cart.now }
 {
     match &cart.board {
         Board::Mmc5(b) => LAST.saturating_sub(b.scanline_counter as u16),
@@ -405,6 +434,10 @@ pub fn room(cart: &Cart) -> u16
 /// The board after `lines` such lines, the last of whose reads was at `last`.
 /// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
 pub fn pass(cart: &mut Cart, lines: u16, last: u16)
+    requires some { 0 < lines }
+    requires masked { last ≤ 16383 }
+    requires room { lines ≤ specs.five_room cart.old }
+    ensures sem { cart.new ≡ specs.pass_cart lines last cart.old }
 {
     match &mut cart.board {
         Board::Mmc5(b) => pass_lines(b, &mut cart.vram, lines, last),
@@ -413,6 +446,11 @@ pub fn pass(cart: &mut Cart, lines: u16, last: u16)
 }
 
 fn pass_lines(b: &mut Mmc5, vram: &mut [u8], lines: u16, last: u16)
+    requires some { 0 < lines }
+    requires masked { last ≤ 16383 }
+    requires room { b.old.scanline_counter + lines ≤ 239 }
+    ensures board { b.new ≡ specs.pass_board lines last vram.old b.old }
+    ensures vram { vram.new ≡ specs.pass_vram lines b.old vram.old }
 {
     let from = b.scanline_counter as u16;
     let asked = b.irq_scanline as u16;
@@ -430,6 +468,7 @@ fn pass_lines(b: &mut Mmc5, vram: &mut [u8], lines: u16, last: u16)
 /// The split's line counter after so many lines. It goes on from 239 to 0.
 /// https://www.nesdev.org/wiki/MMC5#Method_of_Operation
 fn split_after(line: u8, lines: u16) -> u8
+    ensures sem { result ≡ specs.split_step lines line }
 {
     let mut line = line;
     let mut k: u16 = 0;

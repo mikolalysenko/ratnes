@@ -1,0 +1,1373 @@
+-- Steady-state MMC5 conditions and multi-line board transitions (`crates/quick/src/five.rt`).
+--
+-- A `Steady` MMC5 cartridge is in its frame with rendering on, split off, pattern ROM in whole 4 KiB
+-- banks, no nametable mapped to ExRAM when ExRAM belongs to the CPU (modes 2 and 3), and the fetch
+-- counters standing as dot 340 of a rendered line leaves them after two idle reads at `last`.
+--
+-- Proves:
+-- - `Steady` is preserved across the 170 reads of a rendered line (column 0 starting the line, 30 plain
+--   columns, column 31 turning off background, 7 plain sprites, sprite 7 ending the line, next line's
+--   two tiles, and two idle nametable reads at `last'`), leaving `pass_cart 1 last' c`.
+-- - `pass_cart` composes over `lines` lines while `scanline_counter + lines <= 239`, preserving
+--   `Steady` and the banking/nametable/fill/ExRAM registers (`SameTiles`).
+-- - Single-read helpers for the boundary fetches (`steady_col0_reads`, `tile31_reads`, `sprite7_reads`,
+--   `next_tile1_reads`, `idle_two_reads`) and a `Steady` woven-step helper (`steady_read_step`).
+--
+-- References:
+-- - https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+-- - https://www.nesdev.org/wiki/MMC5#Extended_attribute_mode
+-- - https://www.nesdev.org/wiki/MMC5#Nametable_mapping_.28.245105.29
+-- - https://www.nesdev.org/wiki/MMC5#Method_of_Operation
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.cart.specs.Addressing use bank_offset
+from Rattle.cart.specs.Boards use mmc5_set_vram_flag, mmc5_vram_byte, mmc5_vram_flag
+from Rattle.cart.specs.Cart use cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.specs.Iterate use either, if_false, if_true
+from Rattle.cart.specs.LineMmc5 use Holding, Rendered
+from Rattle.cart.specs.ManySound use put_is_set
+from Rattle.cart.specs.Mmc5 use
+    mmc5_chr_bank, mmc5_chr_bank_for, mmc5_colour_byte, mmc5_end_line, mmc5_end_read, mmc5_exram_byte,
+    mmc5_fetch_now, mmc5_match_read, mmc5_nt_source, mmc5_own_byte, mmc5_ppu_read_chr, mmc5_ppu_read_nt,
+    mmc5_ppu_read_step_board, mmc5_ppu_read_step_vram, mmc5_rendering, mmc5_split_now,
+    mmc5_start_line, mmc5_start_line_vram, mmc5_starting, mmc5_table_byte
+from Rattle.cart.specs.Range use ByteList, byte_list_set
+from Rattle.cart.types use Board, Cart, board-mmc5-Mmc5 as Mmc5
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.Bits use bit_and-le_left, bit_and-le_right, bit_and-two-pow-sub-one, bit_and-zero, bit_and_run
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-eq_default, get_or-set-ne, length-set, set
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use true≢false
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Nametable mapping and VRAM flags
+-- ============================================================================
+
+below4 : (P : ℕ → Type 0) → P 0 → P 1 → P 2 → P 3 → (n : ℕ) → n < 4 → P n
+below4 _ p0 _ _ _ zero _ = p0
+below4 _ _ p1 _ _ (suc zero) _ = p1
+below4 _ _ _ p2 _ (suc (suc zero)) _ = p2
+below4 _ _ _ _ p3 (suc (suc (suc zero))) _ = p3
+below4 _ _ _ _ _ (suc (suc (suc (suc _)))) h = absurd (omega (h))
+
+-- `mmc5_nt_source` depends only on bits 10..11 of `addr`.
+pub nt_source_quad : (b : Mmc5) (addr : ℕ) → mmc5_nt_source b addr ≡ mmc5_nt_source b (8192 + (addr / 1024 % 4) * 1024)
+nt_source_quad b addr =
+  let q : ℕ = addr / 1024 % 4 in
+  let step : bit_and (addr / 1024) 3 ≡ q = bit_and-two-pow-sub-one 2 (addr / 1024) in
+  let q_eq : (k : ℕ) → k < 4 → bit_and ((8192 + k * 1024) / 1024) 3 ≡ k =
+    below4 (λ k. bit_and ((8192 + k * 1024) / 1024) 3 ≡ k) refl refl refl refl in
+  λ i. bit_and (b.nt_map / (2 ^ ((step ∙ sym (q_eq q omega)) i * 2))) 3
+
+-- No nametable quadrant points to ExRAM when ExRAM is owned by the CPU (modes 2 and 3).
+abbrev pub Answers5 : Mmc5 → Type 0
+Answers5 b =
+  (b.exram_mode < 2)
+  ⊎ ((mmc5_nt_source b 8192 ≢ 2) × (mmc5_nt_source b 9216 ≢ 2)
+      × (mmc5_nt_source b 10240 ≢ 2) × (mmc5_nt_source b 11264 ≢ 2))
+
+pub answers5_nt : (b : Mmc5) (addr : ℕ) → Answers5 b → 2 ≤ b.exram_mode → mmc5_nt_source b addr ≢ 2
+answers5_nt b addr h mode =
+  elim h [
+    inl low ↦ absurd (omega (low, mode))
+    | inr none ↦
+      let q : ℕ = addr / 1024 % 4 in
+      let neq : mmc5_nt_source b (8192 + q * 1024) ≢ 2 =
+        below4 (λ k. mmc5_nt_source b (8192 + k * 1024) ≢ 2) none.0 none.1 none.2 none.3 q omega in
+      λ e. neq (sym (nt_source_quad b addr) ∙ e)
+  ]
+
+-- Being in-frame implies the VRAM buffer has at least 1028 bytes (`VRAM_IN_FRAME = 1027`).
+pub rendered_vram_len : (v : List ℕ) → Rendered v → 1028 ≤ length v
+rendered_vram_len v h =
+  elim (either (ltb 1027 (length v))) [
+    inl lt ↦ omega ((ltb-eq-true_iff 1027 (length v)).0 lt)
+    | inr ge ↦
+      let zero_byte : get_or v 1027 0 ≡ 0 =
+        get_or-eq_default v 0 {n = 1027} ((ltb-eq-false_iff 1027 (length v)).0 ge) in
+      absurd (true≢false (sym h.0 ∙ ap (λ x. not (eqb x 0)) zero_byte))
+  ]
+
+-- Setting `VRAM_IRQ_PENDING` (index 1024) preserves length, bytes, `Rendered`, and every other index.
+pub vram_set_1024_other : (v : List ℕ) (i val : ℕ) → i ≢ 1024 →
+  mmc5_vram_byte (mmc5_set_vram_flag v 1024 val) i ≡ mmc5_vram_byte v i
+vram_set_1024_other v i val ne =
+  ap (λ u. get_or u i 0) (put_is_set v 1024 val) ∙ get_or-set-ne v 1024 i val 0 (λ e. ne (sym e))
+
+pub vram_set_1024_len : (v : List ℕ) (val : ℕ) → length (mmc5_set_vram_flag v 1024 val) ≡ length v
+vram_set_1024_len v val = ap (λ u. length u) (put_is_set v 1024 val) ∙ length-set v 1024 val
+
+pub vram_set_1024_rendered : (v : List ℕ) (val : ℕ) → Rendered v → Rendered (mmc5_set_vram_flag v 1024 val)
+vram_set_1024_rendered v val h =
+  ( ap (λ x. not (eqb x 0)) (vram_set_1024_other v 1027 val (λ e. omega only (e))) ∙ h.0
+  , ap (λ x. not (eqb x 0)) (vram_set_1024_other v 1026 val (λ e. omega only (e))) ∙ h.1
+  )
+
+pub vram_set_1024_bytes : (v : List ℕ) (val : ℕ) → ByteList v → val < 256 → ByteList (mmc5_set_vram_flag v 1024 val)
+vram_set_1024_bytes v val h small =
+  subst ByteList (sym (put_is_set v 1024 val)) (byte_list_set v 1024 val h small)
+
+-- ============================================================================
+-- Steady state and `pass` semantics
+-- ============================================================================
+
+-- What `five::steady` establishes: in-frame with rendering on, no split, 4 KiB-aligned CHR ROM,
+-- no nametable in CPU-owned ExRAM, valid non-attribute nametable address `last` (`coarse_y < 30`),
+-- and the fetch counters as dot 340 leaves them after two idle reads at `last`.
+abbrev pub Steady : Cart → ℕ → Type 0
+Steady c last =
+  (b : Mmc5) × (c.board ≡ Board.Mmc5 b)
+  × (0 < length c.rom.chr) × (length c.rom.chr % 4096 ≡ 0) × (length c.rom.chr < 4294967296)
+  × Rendered c.vram
+  × Holding b c.vram
+  × (b.m2_idle ≤ 1)
+  × (b.chr_hi ≤ 3)
+  × (b.exram_mode ≤ 3)
+  × (b.scanline_counter < 256)
+  × (b.irq_scanline < 256)
+  × (b.split_line < 256)
+  × (b.split_mode < 256)
+  × (bit_and b.split_mode 128 ≡ 0)
+  × Answers5 b
+  × (8192 ≤ last) × (last < 12288) × (last % 1024 < 960)
+  × (b.counting ≡ false)
+  × (b.fetch ≡ 10)
+  × (b.nt_match_count ≡ 2)
+  × (b.last_nt_addr ≡ last)
+  × (b.background ≡ true)
+  × (b.shown ≡ 7)
+  × (b.split_pipe ≡ 0)
+
+-- How many lines can be taken before `scanline_counter` reaches 240 (`five::room`).
+abbrev pub five_room : Cart → ℕ
+five_room c =
+  elim c.board [
+    Board.Mmc5 b ↦ 239 - b.scanline_counter
+    | _ ↦ 0
+  ]
+
+-- One line step of `split_line` (wraps from 239 to 0, otherwise wrapping_add(1)).
+abbrev pub split_next : ℕ → ℕ
+split_next line = cond (eqb line 239) 0 ((line + 1) % 256)
+
+abbrev pub split_step : ℕ → ℕ → ℕ
+split_step zero line = line
+split_step (suc k) line = split_step k (split_next line)
+
+pub split_step_add : (m n line : ℕ) → split_step n (split_step m line) ≡ split_step (m + n) line
+split_step_add zero n line =
+  let e : n ≡ zero + n = omega in
+  ap (λ k. split_step k line) e
+split_step_add (suc m) n line =
+  let e : suc (m + n) ≡ suc m + n = omega in
+  split_step_add m n (split_next line) ∙ ap (λ k. split_step k line) e
+
+pub split_step_suc_r : (k line : ℕ) → split_step (suc k) line ≡ split_next (split_step k line)
+split_step_suc_r k line =
+  let e : suc k ≡ k + 1 = omega in
+  ap (λ j. split_step j line) e ∙ sym (split_step_add k 1 line)
+
+pub split_step_lt : (k line : ℕ) → line < 256 → split_step k line < 256
+split_step_lt zero _ h = h
+split_step_lt (suc k) line _ =
+  split_step_lt k (split_next line)
+    (elim (either (eqb line 239)) [
+      inl e ↦ subst (λ x. x < 256) (sym (if_true 0 ((line + 1) % 256) e)) omega
+      | inr e ↦ subst (λ x. x < 256) (sym (if_false 0 ((line + 1) % 256) e)) omega
+    ])
+
+-- What `five::pass` leaves on the board and in `vram`.
+abbrev pub pass_board : ℕ → ℕ → List ℕ → Mmc5 → Mmc5
+pass_board lines last vram b = record b {
+  scanline_counter = (b.scanline_counter + lines) % 256;
+  split_line = split_step lines b.split_line;
+  split_reached = leb (bit_and b.split_mode 31) 2;
+  ext = mmc5_exram_byte b vram last false;
+  last_nt_addr = last;
+  m2_idle = 0;
+}
+
+abbrev pub pass_vram : ℕ → Mmc5 → List ℕ → List ℕ
+pass_vram lines b vram =
+  cond (ltb b.scanline_counter b.irq_scanline && leb b.irq_scanline (b.scanline_counter + lines))
+    (mmc5_set_vram_flag vram 1024 1)
+    vram
+
+abbrev pub pass_cart : ℕ → ℕ → Cart → Cart
+pass_cart lines last c =
+  elim c.board [
+    Board.Mmc5 b ↦ record c {
+      board = Board.Mmc5 (pass_board lines last c.vram b);
+      vram = pass_vram lines b c.vram;
+    }
+    | _ ↦ c
+  ]
+
+pub pass_vram_other : (lines : ℕ) (b : Mmc5) (v : List ℕ) (i : ℕ) → i ≢ 1024 →
+  mmc5_vram_byte (pass_vram lines b v) i ≡ mmc5_vram_byte v i
+pass_vram_other lines b v i ne =
+  let t : Bool = ltb b.scanline_counter b.irq_scanline && leb b.irq_scanline (b.scanline_counter + lines) in
+  elim (either t) [
+    inl on ↦ ap (λ u. mmc5_vram_byte u i) (if_true _ _ on) ∙ vram_set_1024_other v i 1 ne
+    | inr off ↦ ap (λ u. mmc5_vram_byte u i) (if_false _ _ off)
+  ]
+
+pub pass_vram_len : (lines : ℕ) (b : Mmc5) (v : List ℕ) → length (pass_vram lines b v) ≡ length v
+pass_vram_len lines b v =
+  let t : Bool = ltb b.scanline_counter b.irq_scanline && leb b.irq_scanline (b.scanline_counter + lines) in
+  elim (either t) [
+    inl on ↦ ap (λ u. length u) (if_true _ _ on) ∙ vram_set_1024_len v 1
+    | inr off ↦ ap (λ u. length u) (if_false _ _ off)
+  ]
+
+pub pass_vram_rendered : (lines : ℕ) (b : Mmc5) (v : List ℕ) → Rendered v → Rendered (pass_vram lines b v)
+pass_vram_rendered lines b v h =
+  let t : Bool = ltb b.scanline_counter b.irq_scanline && leb b.irq_scanline (b.scanline_counter + lines) in
+  elim (either t) [
+    inl on ↦ subst Rendered (sym (if_true _ _ on)) (vram_set_1024_rendered v 1 h)
+    | inr off ↦ subst Rendered (sym (if_false _ _ off)) h
+  ]
+
+pub pass_vram_bytes : (lines : ℕ) (b : Mmc5) (v : List ℕ) → ByteList v → ByteList (pass_vram lines b v)
+pass_vram_bytes lines b v h =
+  let t : Bool = ltb b.scanline_counter b.irq_scanline && leb b.irq_scanline (b.scanline_counter + lines) in
+  elim (either t) [
+    inl on ↦ subst ByteList (sym (if_true _ _ on)) (vram_set_1024_bytes v 1 h omega)
+    | inr off ↦ subst ByteList (sym (if_false _ _ off)) h
+  ]
+
+pub exram_byte_vram_other : (b : Mmc5) (v u : List ℕ) (addr : ℕ) →
+  ((i : ℕ) → i < 1024 → mmc5_vram_byte u i ≡ mmc5_vram_byte v i) →
+  mmc5_exram_byte b u addr false ≡ mmc5_exram_byte b v addr false
+exram_byte_vram_other b v u addr same =
+  let idx : ℕ = bit_and addr 1023 in
+  let small : idx < 1024 = omega (bit_and-le_right addr 1023) in
+  λ i. cond (leb 2 b.exram_mode) 0 (same idx small i)
+
+pub exram_byte_pass_vram : (lines : ℕ) (b : Mmc5) (v : List ℕ) (addr : ℕ) →
+  mmc5_exram_byte b (pass_vram lines b v) addr false ≡ mmc5_exram_byte b v addr false
+exram_byte_pass_vram lines b v addr =
+  exram_byte_vram_other b v (pass_vram lines b v) addr
+    (λ i hi. pass_vram_other lines b v i (λ e. omega (e, hi)))
+
+pub exram_byte_small : (b : Mmc5) (v : List ℕ) (addr : ℕ) → ByteList v → mmc5_exram_byte b v addr false < 256
+exram_byte_small b v addr h =
+  elim (either (leb 2 b.exram_mode)) [
+    inl hi ↦ subst (λ x. x < 256) (sym (if_true 0 (mmc5_vram_byte v (bit_and addr 1023)) hi)) omega
+    | inr lo ↦
+      subst (λ x. x < 256) (sym (if_false 0 (mmc5_vram_byte v (bit_and addr 1023)) lo)) (h (bit_and addr 1023))
+  ]
+
+-- For 1 line (`scanline_counter + 1 <= 239`), `pass_vram 1` is `mmc5_start_line_vram`.
+pub pass_vram_one : (b : Mmc5) (v : List ℕ) → b.scanline_counter + 1 ≤ 239 →
+  pass_vram 1 b v ≡ cond (eqb ((b.scanline_counter + 1) % 256) b.irq_scanline) (mmc5_set_vram_flag v 1024 1) v
+pass_vram_one b v low =
+  let from : ℕ = b.scanline_counter in
+  let asked : ℕ = b.irq_scanline in
+  let t1 : Bool = ltb from asked && leb asked (from + 1) in
+  let t2 : Bool = eqb ((from + 1) % 256) asked in
+  let same : t1 ≡ t2 =
+    elim (either t2) [
+      inl on ↦
+        let eq : (from + 1) % 256 ≡ asked = (eqb-eq-true_iff ((from + 1) % 256) asked).0 on in
+        let l1 : ltb from asked ≡ true = (ltb-eq-true_iff from asked).1 (omega (eq, low)) in
+        let l2 : leb asked (from + 1) ≡ true = (leb-eq-true_iff asked (from + 1)).1 (omega (eq, low)) in
+        (λ i. l1 i && l2 i) ∙ sym on
+      | inr off ↦
+        let ne : (from + 1) % 256 ≢ asked = (eqb-eq-false_iff ((from + 1) % 256) asked).0 off in
+        elim (either (ltb from asked)) [
+          inl lt ↦
+            let hlt : from < asked = (ltb-eq-true_iff from asked).0 lt in
+            let l2 : leb asked (from + 1) ≡ false =
+              (leb-eq-false_iff asked (from + 1)).1 (omega (hlt, ne, low)) in
+            (λ i. lt i && l2 i) ∙ sym off
+          | inr ge ↦ (λ i. ge i && leb asked (from + 1)) ∙ sym off
+        ]
+    ] in
+  ap (λ t. cond t (mmc5_set_vram_flag v 1024 1) v) same
+
+-- Composing `pass_vram` across `m` then `n` lines (disjoint intervals).
+pub pass_vram_compose : (m n last1 : ℕ) (b : Mmc5) (v : List ℕ) →
+  b.scanline_counter + (m + n) ≤ 239 →
+  pass_vram n (pass_board m last1 v b) (pass_vram m b v) ≡ pass_vram (m + n) b v
+pass_vram_compose m n last1 b v low =
+  let from : ℕ = b.scanline_counter in
+  let asked : ℕ = b.irq_scanline in
+  let mid : ℕ = (from + m) % 256 in
+  let mid_eq : mid ≡ from + m = omega (low) in
+  let t1 : Bool = ltb from asked && leb asked (from + m) in
+  let t2 : Bool = ltb mid asked && leb asked (mid + n) in
+  let t12 : Bool = ltb from asked && leb asked (from + (m + n)) in
+  let v1 : List ℕ = pass_vram m b v in
+  elim (either t1) [
+    inl h1 ↦
+      let a : from < asked = (ltb-eq-true_iff from asked).0 (grind only (h1)) in
+      let b1 : asked ≤ from + m = (leb-eq-true_iff asked (from + m)).0 (grind only (h1)) in
+      let not2 : t2 ≡ false =
+        let l : ltb mid asked ≡ false = (ltb-eq-false_iff mid asked).1 (omega (b1, mid_eq)) in
+        λ i. l i && leb asked (mid + n) in
+      let on12 : t12 ≡ true =
+        let l1 : ltb from asked ≡ true = (ltb-eq-true_iff from asked).1 a in
+        let l2 : leb asked (from + (m + n)) ≡ true = (leb-eq-true_iff asked (from + (m + n))).1 (omega (b1)) in
+        λ i. l1 i && l2 i in
+      if_false (mmc5_set_vram_flag v1 1024 1) v1 not2
+      ∙ if_true (mmc5_set_vram_flag v 1024 1) v h1
+      ∙ sym (if_true (mmc5_set_vram_flag v 1024 1) v on12)
+    | inr nh1 ↦
+      let v1_eq : v1 ≡ v = if_false (mmc5_set_vram_flag v 1024 1) v nh1 in
+      elim (either t2) [
+        inl h2 ↦
+          let a2 : mid < asked = (ltb-eq-true_iff mid asked).0 (grind only (h2)) in
+          let b2 : asked ≤ mid + n = (leb-eq-true_iff asked (mid + n)).0 (grind only (h2)) in
+          let on12 : t12 ≡ true =
+            let l1 : ltb from asked ≡ true = (ltb-eq-true_iff from asked).1 (omega (a2, mid_eq)) in
+            let l2 : leb asked (from + (m + n)) ≡ true =
+              (leb-eq-true_iff asked (from + (m + n))).1 (omega (b2, mid_eq)) in
+            λ i. l1 i && l2 i in
+          if_true (mmc5_set_vram_flag v1 1024 1) v1 h2
+          ∙ ap (λ u. mmc5_set_vram_flag u 1024 1) v1_eq
+          ∙ sym (if_true (mmc5_set_vram_flag v 1024 1) v on12)
+        | inr nh2 ↦
+          let off12 : t12 ≡ false =
+            elim (either (ltb from asked)) [
+              inl l1 ↦
+                let ha : from < asked = (ltb-eq-true_iff from asked).0 l1 in
+                let hb1 : from + m < asked =
+                  elim (either (leb asked (from + m))) [
+                    inl bad ↦ absurd (true≢false (sym (λ i. l1 i && bad i) ∙ nh1))
+                    | inr gt ↦ (leb-eq-false_iff asked (from + m)).0 gt
+                  ] in
+                let l2_mid : ltb mid asked ≡ true = (ltb-eq-true_iff mid asked).1 (omega (hb1, mid_eq)) in
+                let hb2 : mid + n < asked =
+                  elim (either (leb asked (mid + n))) [
+                    inl bad ↦ absurd (true≢false (sym (λ i. l2_mid i && bad i) ∙ nh2))
+                    | inr gt ↦ (leb-eq-false_iff asked (mid + n)).0 gt
+                  ] in
+                let f2 : leb asked (from + (m + n)) ≡ false =
+                  (leb-eq-false_iff asked (from + (m + n))).1 (omega (hb2, mid_eq)) in
+                λ i. l1 i && f2 i
+              | inr ge ↦ λ i. ge i && leb asked (from + (m + n))
+            ] in
+          if_false (mmc5_set_vram_flag v1 1024 1) v1 nh2
+          ∙ v1_eq
+          ∙ sym (if_false (mmc5_set_vram_flag v 1024 1) v off12)
+      ]
+  ]
+
+-- Composing `pass_cart` across `m` then `n` lines.
+pub pass_cart_compose : (m n last1 last2 : ℕ) (c : Cart) (b : Mmc5) →
+  c.board ≡ Board.Mmc5 b → b.scanline_counter + (m + n) ≤ 239 →
+  pass_cart n last2 (pass_cart m last1 c) ≡ pass_cart (m + n) last2 c
+pass_cart_compose m n last1 last2 c b is low =
+  let c0 : Cart = record c { board = Board.Mmc5 b } in
+  let c_eq : c ≡ c0 = λ i. record c { board = is i } in
+  let b1 : Mmc5 = pass_board m last1 c.vram b in
+  let v1 : List ℕ = pass_vram m b c.vram in
+  let cnt : ((b.scanline_counter + m) % 256 + n) % 256 ≡ (b.scanline_counter + (m + n)) % 256 = omega (low) in
+  let spl : split_step n (split_step m b.split_line) ≡ split_step (m + n) b.split_line =
+    split_step_add m n b.split_line in
+  let ext_eq : mmc5_exram_byte b1 v1 last2 false ≡ mmc5_exram_byte b c.vram last2 false =
+    exram_byte_pass_vram m b c.vram last2 in
+  let v_eq : pass_vram n b1 v1 ≡ pass_vram (m + n) b c.vram = pass_vram_compose m n last1 b c.vram low in
+  let on_c0 : pass_cart n last2 (pass_cart m last1 c0) ≡ pass_cart (m + n) last2 c0 =
+    λ i. record c0 {
+      board = Board.Mmc5 (record b {
+        scanline_counter = cnt i;
+        split_line = spl i;
+        split_reached = leb (bit_and b.split_mode 31) 2;
+        ext = ext_eq i;
+        last_nt_addr = last2;
+        m2_idle = 0;
+      });
+      vram = v_eq i;
+    } in
+  ap (λ z. pass_cart n last2 (pass_cart m last1 z)) c_eq
+  ∙ on_c0
+  ∙ ap (pass_cart (m + n) last2) (sym c_eq)
+
+-- `pass_cart` preserves `Steady` at the new last address `last'`.
+pub pass_cart_steady : (lines last last' : ℕ) (c : Cart) →
+  Steady c last → 8192 ≤ last' → last' < 12288 → last' % 1024 < 960 →
+  Steady (pass_cart lines last' c) last'
+pass_cart_steady lines last last' c h h1 h2 h3 =
+  let b : Mmc5 = h.0 in
+  let c0 : Cart = record c { board = Board.Mmc5 b } in
+  let c_eq : c ≡ c0 = λ i. record c { board = h.1 i } in
+  let b' : Mmc5 = pass_board lines last' c.vram b in
+  let v' : List ℕ = pass_vram lines b c.vram in
+  let hold' : Holding b' v' =
+    ( exram_byte_small b c.vram last' h.6.3
+    , h.6.1
+    , h.6.2
+    , pass_vram_bytes lines b c.vram h.6.3
+    ) in
+  let st0 : Steady (pass_cart lines last' c0) last' =
+    ( b', refl, h.2, h.3, h.4
+    , pass_vram_rendered lines b c.vram h.5
+    , hold'
+    , omega, h.8, h.9, omega, h.11, split_step_lt lines b.split_line h.12, h.13, h.14, h.15
+    , h1, h2, h3
+    , h.19, h.20, h.21, refl, h.23, h.24, h.25
+    ) in
+  subst (λ z. Steady (pass_cart lines last' z) last') (sym c_eq) st0
+
+-- ============================================================================
+-- Single-read reduction helpers (calm and line-start)
+-- ============================================================================
+
+abbrev pub onto : Cart → Mmc5 → Cart
+onto c b = record c { board = Board.Mmc5 b }
+
+inside-off : (a b c d : Bool) → (a && not true && b && c && d) ≡ false
+inside-off true _ _ _ = refl
+inside-off false _ _ _ = refl
+
+or_true : (a : Bool) → (a || true) ≡ true
+or_true true = refl
+or_true false = refl
+
+pub split_off : (x : Mmc5) (v : List ℕ) → bit_and x.split_mode 128 ≡ 0 → mmc5_split_now x v ≡ false
+split_off x v h =
+  let off : eqb (bit_and x.split_mode 128) 0 ≡ true = (eqb-eq-true_iff (bit_and x.split_mode 128) 0).1 h in
+  let side : Bool = cond (not (eqb (bit_and x.split_mode 64) 0)) x.split_reached (not x.split_reached) in
+  (λ i. side && not (off i) && ltb x.exram_mode 2 && not (eqb (bit_and x.shown 1) 0) && mmc5_rendering x v)
+  ∙ inside-off side (ltb x.exram_mode 2) (not (eqb (bit_and x.shown 1) 0)) (mmc5_rendering x v)
+
+pub calm_rendering : (x : Mmc5) (v : List ℕ) → Rendered v → x.nt_match_count ≤ 2 → mmc5_rendering x v ≡ true
+calm_rendering x v h few =
+  let ns : mmc5_starting x ≡ false = (eqb-eq-false_iff x.nt_match_count 3).1 (λ e. omega (e, few)) in
+  λ i. h.1 i && cond (ns i) (not (h.0 i) || ltb x.scanline_counter 239) (h.0 i)
+
+pub start_rendering : (x : Mmc5) (v : List ℕ) → Rendered v → x.nt_match_count ≡ 3 → x.scanline_counter < 239 →
+  mmc5_rendering x v ≡ true
+start_rendering x v h s low =
+  let st : mmc5_starting x ≡ true = (eqb-eq-true_iff x.nt_match_count 3).1 s in
+  let lt : ltb x.scanline_counter 239 ≡ true = (ltb-eq-true_iff x.scanline_counter 239).1 low in
+  (λ i. h.1 i && cond (st i) (not (h.0 i) || lt i) (h.0 i))
+  ∙ ap (λ y. true && y) (or_true (not true))
+
+-- One read with `nt_match_count <= 2`, `Rendered v`, no split.
+pub calm_read_step : (x : Mmc5) (addr : ℕ) (v : List ℕ) →
+  Rendered v → bit_and x.split_mode 128 ≡ 0 → x.nt_match_count ≤ 2 →
+  let ext1 = cond (eqb (bit_and x.fetch 3) 2 && leb 8192 addr) (mmc5_exram_byte x v addr false) x.ext in
+  let b1 = record x { m2_idle = 0; ext = ext1 } in
+  (mmc5_ppu_read_step_board x addr v ≡ mmc5_match_read (mmc5_end_read b1 true false) addr)
+  × (mmc5_ppu_read_step_vram x addr v ≡ v)
+calm_read_step x addr v rend nosplit few =
+  let ns : mmc5_starting x ≡ false = (eqb-eq-false_iff x.nt_match_count 3).1 (λ e. omega (e, few)) in
+  let on : mmc5_rendering x v ≡ true = calm_rendering x v rend few in
+  let sp : mmc5_split_now x v ≡ false = split_off x v nosplit in
+  let begun : Bool → Bool → Mmc5 = λ st split.
+    let e = record x {
+      m2_idle = 0;
+      ext = cond (eqb (bit_and (cond st 11 x.fetch) 3) 2 && leb 8192 addr) (mmc5_exram_byte x v addr split) x.ext;
+    } in
+    cond st (mmc5_start_line e v) e in
+  let bytes : Bool → List ℕ = λ st. cond st (mmc5_start_line_vram x v) v in
+  let after : Bool → Bool → Bool → Mmc5 = λ st re split.
+    cond (mmc5_vram_flag (bytes st) 1027) (mmc5_end_read (begun st split) re split) (begun st split) in
+  let e_board : mmc5_ppu_read_step_board x addr v ≡ mmc5_match_read (mmc5_end_read (begun false false) true false) addr =
+    (λ i. mmc5_match_read (after (ns i) (on i) (sp i)) addr)
+    ∙ (λ i. mmc5_match_read (cond (rend.0 i) (mmc5_end_read (begun false false) true false) (begun false false)) addr) in
+  let again : Bool = mmc5_starting (mmc5_ppu_read_step_board x addr v) in
+  let drops : Bool → Bool → List ℕ = λ st frame.
+    cond (not frame && again) (mmc5_set_vram_flag (bytes st) 1024 0) (bytes st) in
+  let e_vram : mmc5_ppu_read_step_vram x addr v ≡ v =
+    (λ i. drops (ns i) (mmc5_vram_flag (bytes (ns i)) 1027)) ∙ (λ i. drops false (rend.0 i)) in
+  (e_board, e_vram)
+
+-- One read with `nt_match_count == 3` (starts a line), `Rendered v`, `scanline_counter + 1 <= 239`, no split.
+pub start_read_step : (x : Mmc5) (addr : ℕ) (v : List ℕ) →
+  Rendered v → bit_and x.split_mode 128 ≡ 0 → x.nt_match_count ≡ 3 → x.scanline_counter + 1 ≤ 239 →
+  let b1 = record x { m2_idle = 0; fetch = 11; counting = true; scanline_counter = x.scanline_counter + 1 } in
+  (mmc5_ppu_read_step_board x addr v ≡ mmc5_match_read (mmc5_end_read b1 true false) addr)
+  × (mmc5_ppu_read_step_vram x addr v ≡ pass_vram 1 x v)
+start_read_step x addr v rend nosplit three low =
+  let st : mmc5_starting x ≡ true = (eqb-eq-true_iff x.nt_match_count 3).1 three in
+  let on : mmc5_rendering x v ≡ true = start_rendering x v rend three (omega (low)) in
+  let sp : mmc5_split_now x v ≡ false = split_off x v nosplit in
+  let next_line : (x.scanline_counter + 1) % 256 ≡ x.scanline_counter + 1 = omega (low) in
+  let inside : leb 240 ((x.scanline_counter + 1) % 256) ≡ false =
+    (leb-eq-false_iff 240 ((x.scanline_counter + 1) % 256)).1 (omega (low)) in
+  let matched : List ℕ =
+    cond (eqb ((x.scanline_counter + 1) % 256) x.irq_scanline) (mmc5_set_vram_flag v 1024 1) v in
+  let sv_eq : mmc5_start_line_vram x v ≡ pass_vram 1 x v =
+    (λ i. cond (rend.0 i) (cond (leb 240 ((x.scanline_counter + 1) % 256)) (mmc5_set_vram_flag matched 1027 0) matched)
+      (mmc5_set_vram_flag (mmc5_set_vram_flag v 1024 0) 1027 1))
+    ∙ (λ i. cond (inside i) (mmc5_set_vram_flag matched 1027 0) matched)
+    ∙ sym (pass_vram_one x v low) in
+  let rend1 : Rendered (pass_vram 1 x v) = pass_vram_rendered 1 x v rend in
+  let begun : Bool → Bool → Mmc5 = λ s split.
+    let e = record x {
+      m2_idle = 0;
+      ext = cond (eqb (bit_and (cond s 11 x.fetch) 3) 2 && leb 8192 addr) (mmc5_exram_byte x v addr split) x.ext;
+    } in
+    cond s (mmc5_start_line e v) e in
+  let b1 : Mmc5 = record x { m2_idle = 0; fetch = 11; counting = true; scanline_counter = x.scanline_counter + 1 } in
+  let b1_eq : begun true false ≡ b1 =
+    λ i. record x {
+      m2_idle = 0;
+      fetch = 11;
+      counting = true;
+      scanline_counter = (if_true ((x.scanline_counter + 1) % 256) 0 rend.0 ∙ next_line) i;
+    } in
+  let bytes : Bool → List ℕ = λ s. cond s (mmc5_start_line_vram x v) v in
+  let bytes_eq : bytes true ≡ pass_vram 1 x v = sv_eq in
+  let frame1 : mmc5_vram_flag (bytes true) 1027 ≡ true =
+    ap (λ u. mmc5_vram_flag u 1027) bytes_eq ∙ rend1.0 in
+  let after : Bool → Bool → Bool → Mmc5 = λ s re split.
+    cond (mmc5_vram_flag (bytes s) 1027) (mmc5_end_read (begun s split) re split) (begun s split) in
+  let e_board : mmc5_ppu_read_step_board x addr v ≡ mmc5_match_read (mmc5_end_read b1 true false) addr =
+    (λ i. mmc5_match_read (after (st i) (on i) (sp i)) addr)
+    ∙ (λ i. mmc5_match_read (cond (frame1 i) (mmc5_end_read (b1_eq i) true false) (b1_eq i)) addr) in
+  let again : Bool = mmc5_starting (mmc5_ppu_read_step_board x addr v) in
+  let drops : Bool → Bool → List ℕ = λ s frame.
+    cond (not frame && again) (mmc5_set_vram_flag (bytes s) 1024 0) (bytes s) in
+  let e_vram : mmc5_ppu_read_step_vram x addr v ≡ pass_vram 1 x v =
+    (λ i. drops (st i) (mmc5_vram_flag (bytes (st i)) 1027))
+    ∙ (λ i. drops true (frame1 i))
+    ∙ bytes_eq in
+  (e_board, e_vram)
+
+-- `mmc5_match_read` helpers for concrete cases.
+pub match_fresh : (x : Mmc5) (addr : ℕ) → 8192 ≤ addr → addr < 12288 →
+  (x.nt_match_count ≡ 0) ⊎ (addr ≢ x.last_nt_addr) →
+  mmc5_match_read x addr ≡ record x { nt_match_count = 1; last_nt_addr = addr }
+match_fresh x addr low high why =
+  let b1 : ltb addr 8192 ≡ false = (ltb-eq-false_iff addr 8192).1 (omega (low)) in
+  let b2 : leb 12288 addr ≡ false = (leb-eq-false_iff 12288 addr).1 (omega (high)) in
+  let fresh : (eqb x.nt_match_count 0 || not (eqb addr x.last_nt_addr)) ≡ true =
+    elim why [
+      inl z ↦
+        let e0 : eqb x.nt_match_count 0 ≡ true = (eqb-eq-true_iff x.nt_match_count 0).1 z in
+        λ i. e0 i || not (eqb addr x.last_nt_addr)
+      | inr ne ↦
+        let neq : not (eqb addr x.last_nt_addr) ≡ true = ap not ((eqb-eq-false_iff addr x.last_nt_addr).1 ne) in
+        (λ i. eqb x.nt_match_count 0 || neq i) ∙ or_true (eqb x.nt_match_count 0)
+    ] in
+  let other : Mmc5 = cond (ltb x.nt_match_count 3) (record x { nt_match_count = x.nt_match_count + 1 }) x in
+  λ i. cond (b1 i || b2 i) (record x { nt_match_count = 0; last_nt_addr = 0 })
+    (cond (fresh i) (record x { nt_match_count = 1; last_nt_addr = addr }) other)
+
+pub match_same : (x : Mmc5) (addr : ℕ) → 8192 ≤ addr → addr < 12288 →
+  0 < x.nt_match_count → x.nt_match_count < 3 → addr ≡ x.last_nt_addr →
+  mmc5_match_read x addr ≡ record x { nt_match_count = x.nt_match_count + 1 }
+match_same x addr low high pos few same =
+  let b1 : ltb addr 8192 ≡ false = (ltb-eq-false_iff addr 8192).1 (omega (low)) in
+  let b2 : leb 12288 addr ≡ false = (leb-eq-false_iff 12288 addr).1 (omega (high)) in
+  let nz : eqb x.nt_match_count 0 ≡ false = (eqb-eq-false_iff x.nt_match_count 0).1 (λ e. omega (e, pos)) in
+  let eq : eqb addr x.last_nt_addr ≡ true = (eqb-eq-true_iff addr x.last_nt_addr).1 same in
+  let lt3 : ltb x.nt_match_count 3 ≡ true = (ltb-eq-true_iff x.nt_match_count 3).1 few in
+  λ i. cond (b1 i || b2 i) (record x { nt_match_count = 0; last_nt_addr = 0 })
+    (cond (nz i || not (eq i)) (record x { nt_match_count = 1; last_nt_addr = addr })
+      (cond (lt3 i) (record x { nt_match_count = x.nt_match_count + 1 }) x))
+
+pub match_pat : (x : Mmc5) (addr : ℕ) → addr < 8192 →
+  mmc5_match_read x addr ≡ record x { nt_match_count = 0; last_nt_addr = 0 }
+match_pat x addr low =
+  let b1 : ltb addr 8192 ≡ true = (ltb-eq-true_iff addr 8192).1 low in
+  let rest : Mmc5 = cond (eqb x.nt_match_count 0 || not (eqb addr x.last_nt_addr))
+    (record x { nt_match_count = 1; last_nt_addr = addr })
+    (cond (ltb x.nt_match_count 3) (record x { nt_match_count = x.nt_match_count + 1 }) x) in
+  λ i. cond (b1 i || leb 12288 addr) (record x { nt_match_count = 0; last_nt_addr = 0 }) rest
+
+-- Value helpers for nametable and pattern reads.
+pub read_val_nt : (c : Cart) (x : Mmc5) (addr : ℕ) (ciram : List ℕ) →
+  8192 ≤ addr → addr < 12288 →
+  cart_ppu_read_val (onto c x) addr ciram ≡ mmc5_ppu_read_nt x addr ciram c.vram
+read_val_nt c x addr ciram low high =
+  let bus : bit_and addr 16383 ≡ addr = bit_and-two-pow-sub-one 14 addr ∙ mod-eq_of_lt (omega (high)) in
+  let b1 : ltb addr 8192 ≡ false = (ltb-eq-false_iff addr 8192).1 (omega (low)) in
+  (λ i. cond (ltb (bus i) 8192) (mmc5_ppu_read_chr x c.rom.chr c.chr_ram c.vram (bus i))
+      (mmc5_ppu_read_nt x (bus i) ciram c.vram))
+  ∙ (λ i. cond (b1 i) (mmc5_ppu_read_chr x c.rom.chr c.chr_ram c.vram addr) (mmc5_ppu_read_nt x addr ciram c.vram))
+
+pub read_val_chr : (c : Cart) (x : Mmc5) (at : ℕ) (ciram : List ℕ) →
+  0 < length c.rom.chr → at < 8192 →
+  cart_ppu_read_val (onto c x) at ciram
+    ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank x c.vram at) at) 0
+read_val_chr c x at ciram some low =
+  let bus : bit_and at 16383 ≡ at = bit_and-two-pow-sub-one 14 at ∙ mod-eq_of_lt (omega (low)) in
+  let b1 : ltb at 8192 ≡ true = (ltb-eq-true_iff at 8192).1 low in
+  let nz : eqb (length c.rom.chr) 0 ≡ false = (eqb-eq-false_iff (length c.rom.chr) 0).1 (λ e. omega (e, some)) in
+  let ram : ℕ = cond (eqb (length c.chr_ram) 0) (bit_and at 255)
+    (get_or c.chr_ram (bank_offset (length c.chr_ram) 1024 (mmc5_chr_bank x c.vram at) at) 0) in
+  (λ i. cond (ltb (bus i) 8192) (mmc5_ppu_read_chr x c.rom.chr c.chr_ram c.vram (bus i))
+      (mmc5_ppu_read_nt x (bus i) ciram c.vram))
+  ∙ (λ i. cond (b1 i) (mmc5_ppu_read_chr x c.rom.chr c.chr_ram c.vram at) (mmc5_ppu_read_nt x at ciram c.vram))
+  ∙ (λ i. cond (nz i) ram (get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank x c.vram at) at) 0))
+
+-- ============================================================================
+-- The five boundary phases of a steady line (column 0, column 31, sprite 7,
+-- next tile 1, and the two idle reads at dots 338 & 340)
+-- ============================================================================
+
+-- `bit_and a 960 = 960` iff `960 <= a % 1024`.
+pub bit_and_960_sum : (a : ℕ) → bit_and a 960 + a % 64 ≡ a % 1024
+bit_and_960_sum a = omega (bit_and_run a 960, bit_and-zero a)
+
+pub not_attr_960 : (a : ℕ) → a % 1024 < 960 → bit_and a 960 ≢ 960
+not_attr_960 a low e = absurd (omega (bit_and_960_sum a, low, e))
+
+pub not_same_attr : (a1 a2 : ℕ) → a1 % 1024 < 960 → bit_and a2 960 ≡ 960 → a2 ≢ a1
+not_same_attr a1 a2 low hi e = not_attr_960 a1 low (ap (λ x. bit_and x 960) (sym e) ∙ hi)
+
+pub is_attr_960 : (a : ℕ) → 960 ≤ a % 1024 → bit_and a 960 ≡ 960
+is_attr_960 a hi =
+  let sum = bit_and_960_sum a in
+  let le : bit_and a 960 ≤ 960 = bit_and-le_right a 960 in
+  let mul : bit_and a 960 % 64 ≡ 0 =
+    let s : a % 1024 ≡ (a % 1024) / 64 * 64 + a % 64 = omega in
+    omega (sum, s) in
+  omega (sum, le, hi, mul)
+
+-- Helper for `mmc5_match_read` on a nametable read when `nt_match_count <= 1`.
+named-again : (a b : Bool) → (a || not b) ≡ false → b ≡ true
+named-again false true _ = refl
+named-again false false h = absurd (true≢false h)
+named-again true _ h = absurd (true≢false h)
+
+match_nt_le2 : (x : Mmc5) (addr : ℕ) → 8192 ≤ addr → addr < 12288 → x.nt_match_count ≤ 1 →
+  (n : ℕ) × (n ≤ 2) × (mmc5_match_read x addr ≡ record x { nt_match_count = n; last_nt_addr = addr })
+match_nt_le2 x addr low high few =
+  let b1 : ltb addr 8192 ≡ false = (ltb-eq-false_iff addr 8192).1 (omega (low)) in
+  let b2 : leb 12288 addr ≡ false = (leb-eq-false_iff 12288 addr).1 (omega (high)) in
+  let lt3 : ltb x.nt_match_count 3 ≡ true = (ltb-eq-true_iff x.nt_match_count 3).1 (omega (few)) in
+  let out : Bool → Bool → Bool → Mmc5 = λ o fresh more.
+    cond o (record x { nt_match_count = 0; last_nt_addr = 0 })
+      (cond fresh (record x { nt_match_count = 1; last_nt_addr = addr })
+        (cond more (record x { nt_match_count = x.nt_match_count + 1 }) x)) in
+  let fresh : Bool = eqb x.nt_match_count 0 || not (eqb addr x.last_nt_addr) in
+  elim (either fresh) [
+    inl on ↦ (1, omega, λ i. out (b1 i || b2 i) (on i) (lt3 i))
+    | inr off ↦
+      let same : addr ≡ x.last_nt_addr =
+        (eqb-eq-true_iff addr x.last_nt_addr).0 (named-again (eqb x.nt_match_count 0) (eqb addr x.last_nt_addr) off) in
+      ( x.nt_match_count + 1, omega (few)
+      , (λ i. out (b1 i || b2 i) (off i) (lt3 i))
+        ∙ (λ i. record x { nt_match_count = x.nt_match_count + 1; last_nt_addr = sym same i })
+      )
+  ]
+
+nt_name_bool : (c : Cart) (x : Mmc5) (addr : ℕ) (ciram : List ℕ) (s e : Bool) →
+  cond (s && not false && not ((e && true) && false))
+    (mmc5_table_byte ciram (mmc5_nt_source x addr * 1024 + bit_and addr 1023))
+    (mmc5_own_byte x c.vram addr false (e && true))
+  ≡ cond s (get_or ciram (mmc5_nt_source x addr * 1024 + bit_and addr 1023) 0)
+      (mmc5_own_byte x c.vram addr false e)
+nt_name_bool _ _ _ _ true true = refl
+nt_name_bool _ _ _ _ true false = refl
+nt_name_bool _ _ _ _ false true = refl
+nt_name_bool _ _ _ _ false false = refl
+
+-- Value of a nametable read (non-attribute or attribute) under `rendering = true, split = false`.
+pub nt_val_name : (c : Cart) (x : Mmc5) (addr : ℕ) (ciram : List ℕ) →
+  mmc5_rendering x c.vram ≡ true → mmc5_split_now x c.vram ≡ false →
+  8192 ≤ addr → addr < 12288 → eqb (bit_and (mmc5_fetch_now x) 3) 3 ≡ false →
+  cart_ppu_read_val (onto c x) addr ciram
+    ≡ cond (ltb (mmc5_nt_source x addr) 2)
+        (get_or ciram (mmc5_nt_source x addr * 1024 + bit_and addr 1023) 0)
+        (mmc5_own_byte x c.vram addr false (eqb x.exram_mode 1))
+nt_val_name c x addr ciram on sp low high place =
+  let hi : leb 12288 addr ≡ false = (leb-eq-false_iff 12288 addr).1 (omega (high)) in
+  read_val_nt c x addr ciram low high
+  ∙ (λ i. cond (hi i) (bit_and addr 255)
+      (cond (ltb (mmc5_nt_source x addr) 2 && not (sp i) && not ((eqb x.exram_mode 1 && on i) && place i))
+        (mmc5_table_byte ciram (mmc5_nt_source x addr * 1024 + bit_and addr 1023))
+        (mmc5_own_byte x c.vram addr (sp i) (eqb x.exram_mode 1 && on i))))
+  ∙ nt_name_bool c x addr ciram (ltb (mmc5_nt_source x addr) 2) (eqb x.exram_mode 1)
+
+not_table_b : (s : Bool) → (s && not false && not ((true && true) && true)) ≡ false
+not_table_b true = refl
+not_table_b false = refl
+
+nt_attr_bool : (c : Cart) (x : Mmc5) (addr : ℕ) (ciram : List ℕ) (s e : Bool) →
+  eqb (bit_and addr 960) 960 ≡ true →
+  cond (s && not false && not ((e && true) && true))
+    (mmc5_table_byte ciram (mmc5_nt_source x addr * 1024 + bit_and addr 1023))
+    (mmc5_own_byte x c.vram addr false (e && true))
+  ≡ cond e (x.ext / 64 * 85)
+      (cond s (get_or ciram (mmc5_nt_source x addr * 1024 + bit_and addr 1023) 0)
+        (mmc5_own_byte x c.vram addr false false))
+nt_attr_bool c x addr ciram s true eq_col =
+  let byte = mmc5_exram_byte x c.vram addr false in
+  let src = mmc5_nt_source x addr in
+  (λ i. cond (not_table_b s i) (mmc5_table_byte ciram (src * 1024 + bit_and addr 1023))
+      (mmc5_own_byte x c.vram addr false true))
+  ∙ (λ i. cond (eq_col i && (false || true)) (mmc5_colour_byte x byte false)
+      (cond (eqb src 2) byte (cond (eqb src 3) (cond (eq_col i) (x.fill_color * 85) x.fill_tile) 0)))
+nt_attr_bool _ _ _ _ true false _ = refl
+nt_attr_bool _ _ _ _ false false _ = refl
+
+pub nt_val_attr : (c : Cart) (x : Mmc5) (addr : ℕ) (ciram : List ℕ) →
+  mmc5_rendering x c.vram ≡ true → mmc5_split_now x c.vram ≡ false →
+  8192 ≤ addr → addr < 12288 → bit_and addr 960 ≡ 960 → eqb (bit_and (mmc5_fetch_now x) 3) 3 ≡ true →
+  cart_ppu_read_val (onto c x) addr ciram
+    ≡ cond (eqb x.exram_mode 1) (x.ext / 64 * 85)
+        (cond (ltb (mmc5_nt_source x addr) 2)
+          (get_or ciram (mmc5_nt_source x addr * 1024 + bit_and addr 1023) 0)
+          (mmc5_own_byte x c.vram addr false false))
+nt_val_attr c x addr ciram on sp low high col place =
+  let hi : leb 12288 addr ≡ false = (leb-eq-false_iff 12288 addr).1 (omega (high)) in
+  let eq_col : eqb (bit_and addr 960) 960 ≡ true = (eqb-eq-true_iff (bit_and addr 960) 960).1 col in
+  read_val_nt c x addr ciram low high
+  ∙ (λ i. cond (hi i) (bit_and addr 255)
+      (cond (ltb (mmc5_nt_source x addr) 2 && not (sp i) && not ((eqb x.exram_mode 1 && on i) && place i))
+        (mmc5_table_byte ciram (mmc5_nt_source x addr * 1024 + bit_and addr 1023))
+        (mmc5_own_byte x c.vram addr (sp i) (eqb x.exram_mode 1 && on i))))
+  ∙ nt_attr_bool c x addr ciram (ltb (mmc5_nt_source x addr) 2) (eqb x.exram_mode 1) eq_col
+
+-- Pattern bank under `rendering = true, split_pipe = 0`.
+and_false_b : (a : Bool) → (a && false) ≡ false
+and_false_b true = refl
+and_false_b false = refl
+
+-- Without split or extended mode, `mmc5_own_byte` does not depend on `ext` or fetch state.
+pub own_byte_plain : (b b' : Mmc5) (v : List ℕ) (addr : ℕ) →
+  b'.exram_mode ≡ b.exram_mode → b'.nt_map ≡ b.nt_map →
+  b'.fill_tile ≡ b.fill_tile → b'.fill_color ≡ b.fill_color →
+  mmc5_own_byte b' v addr false false ≡ mmc5_own_byte b v addr false false
+own_byte_plain b b' v addr em nm ft fc =
+  let col : Bool = eqb (bit_and addr 960) 960 in
+  let rest : Mmc5 → ℕ = λ x.
+    cond (eqb (mmc5_nt_source x addr) 2) (mmc5_exram_byte x v addr false)
+      (cond (eqb (mmc5_nt_source x addr) 3) (cond col (x.fill_color * 85) x.fill_tile) 0) in
+  (λ i. cond (and_false_b col i) (mmc5_colour_byte b' (mmc5_exram_byte b' v addr false) false) (rest b'))
+  ∙ (λ i. cond (eqb (bit_and (nm i / (2 ^ (bit_and (addr / 1024) 3 * 2))) 3) 2)
+      (cond (leb 2 (em i)) 0 (mmc5_vram_byte v (bit_and addr 1023)))
+      (cond (eqb (bit_and (nm i / (2 ^ (bit_and (addr / 1024) 3 * 2))) 3) 3)
+        (cond col (fc i * 85) (ft i)) 0))
+  ∙ (λ i. cond (sym (and_false_b col) i) (mmc5_colour_byte b (mmc5_exram_byte b v addr false) false) (rest b))
+
+-- For non-attribute addresses (`addr % 1024 < 960`), `mmc5_own_byte` ignores `ext` even in mode 1.
+pub own_byte_name : (b : Mmc5) (v : List ℕ) (addr : ℕ) (ext : Bool) → addr % 1024 < 960 →
+  mmc5_own_byte b v addr false ext
+    ≡ cond (eqb (mmc5_nt_source b addr) 2) (mmc5_exram_byte b v addr false)
+        (cond (eqb (mmc5_nt_source b addr) 3) b.fill_tile 0)
+own_byte_name b v addr ext low =
+  let nc : eqb (bit_and addr 960) 960 ≡ false =
+    (eqb-eq-false_iff (bit_and addr 960) 960).1 (not_attr_960 addr low) in
+  let byte = mmc5_exram_byte b v addr false in
+  let src = mmc5_nt_source b addr in
+  λ i. cond (nc i && (false || ext)) (mmc5_colour_byte b byte false)
+    (cond (false || eqb src 2) byte (cond (eqb src 3) (cond (nc i) (b.fill_color * 85) b.fill_tile) 0))
+
+abbrev pub bg_bank : Mmc5 → ℕ → List ℕ → ℕ → ℕ
+bg_bank b ext v at =
+  cond (eqb b.exram_mode 1)
+    ((b.chr_hi * 64 + bit_and ext 63) * 4 + bit_and (at / 1024) 3)
+    (mmc5_chr_bank_for b (not (eqb (bit_and (mmc5_vram_byte v 1025) 1) 0)) at)
+
+pub chr_val_bg : (c : Cart) (x : Mmc5) (at : ℕ) (ciram : List ℕ) →
+  0 < length c.rom.chr → at < 8192 →
+  mmc5_rendering x c.vram ≡ true → x.split_pipe ≡ 0 → not (eqb (bit_and x.shown 4) 0) ≡ true →
+  cart_ppu_read_val (onto c x) at ciram
+    ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg_bank x x.ext c.vram at) at) 0
+chr_val_bg c x at ciram some low on sp sh =
+  let b_eq : mmc5_chr_bank x c.vram at ≡ bg_bank x x.ext c.vram at =
+    λ i.
+      let re = on i in
+      let tiles = re && sh i in
+      let page = bit_and (at / 1024) 3 in
+      let big = mmc5_vram_byte c.vram 1025 in
+      cond (re && not (eqb (bit_and (sp i) 2) 0)) (x.split_bank * 4 + page)
+        (cond (tiles && eqb x.exram_mode 1)
+          ((x.chr_hi * 64 + bit_and x.ext 63) * 4 + page)
+          (mmc5_chr_bank_for x (cond re (tiles && not (eqb (bit_and big 1) 0)) (not (eqb (bit_and big 2) 0))) at)) in
+  read_val_chr c x at ciram some low
+  ∙ (λ i. get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (b_eq i) at) 0)
+
+pub chr_val_spr : (c : Cart) (x : Mmc5) (at : ℕ) (ciram : List ℕ) →
+  0 < length c.rom.chr → at < 8192 →
+  mmc5_rendering x c.vram ≡ true → x.split_pipe ≡ 0 → not (eqb (bit_and x.shown 4) 0) ≡ false →
+  cart_ppu_read_val (onto c x) at ciram
+    ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank_for x false at) at) 0
+chr_val_spr c x at ciram some low on sp sh =
+  let b_eq : mmc5_chr_bank x c.vram at ≡ mmc5_chr_bank_for x false at =
+    λ i.
+      let re = on i in
+      let tiles = re && sh i in
+      let page = bit_and (at / 1024) 3 in
+      let big = mmc5_vram_byte c.vram 1025 in
+      cond (re && not (eqb (bit_and (sp i) 2) 0)) (x.split_bank * 4 + page)
+        (cond (tiles && eqb x.exram_mode 1)
+          ((x.chr_hi * 64 + bit_and x.ext 63) * 4 + page)
+          (mmc5_chr_bank_for x (cond re (tiles && not (eqb (bit_and big 1) 0)) (not (eqb (bit_and big 2) 0))) at)) in
+  read_val_chr c x at ciram some low
+  ∙ (λ i. get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (b_eq i) at) 0)
+
+-- Boolean helpers for `split_reached` accumulation across sprite 7, next tile 0, next tile 1, idle reads.
+bool_idem_true : (a r : Bool) → cond a true (cond a true r) ≡ cond a true r
+bool_idem_true true _ = refl
+bool_idem_true false _ = refl
+
+bool_cond_or : (a b : Bool) → cond a true b ≡ (a || b)
+bool_cond_or true _ = refl
+bool_cond_or false _ = refl
+
+reached_012 : (edge : ℕ) →
+  cond (eqb 2 edge) true (cond (eqb 2 edge) true (cond (eqb 1 edge) true (cond (eqb 1 edge) true
+    (eqb 0 edge || eqb 1 edge || eqb 0 edge))))
+  ≡ leb edge 2
+reached_012 edge =
+  elim (either (eqb edge 0)) [
+    inl e0 ↦
+      let h : edge ≡ 0 = (eqb-eq-true_iff edge 0).0 e0 in
+      subst (λ x. cond (eqb 2 x) true (cond (eqb 2 x) true (cond (eqb 1 x) true (cond (eqb 1 x) true
+        (eqb 0 x || eqb 1 x || eqb 0 x)))) ≡ leb x 2) (sym h) refl
+    | inr ne0 ↦
+      let h0 : eqb 0 edge ≡ false = (eqb-eq-false_iff 0 edge).1 (λ e. (eqb-eq-false_iff edge 0).0 ne0 (sym e)) in
+      elim (either (eqb edge 1)) [
+        inl e1 ↦
+          let h : edge ≡ 1 = (eqb-eq-true_iff edge 1).0 e1 in
+          subst (λ x. cond (eqb 2 x) true (cond (eqb 2 x) true (cond (eqb 1 x) true (cond (eqb 1 x) true
+            (eqb 0 x || eqb 1 x || eqb 0 x)))) ≡ leb x 2) (sym h) refl
+        | inr ne1 ↦
+          let h1 : eqb 1 edge ≡ false = (eqb-eq-false_iff 1 edge).1 (λ e. (eqb-eq-false_iff edge 1).0 ne1 (sym e)) in
+          elim (either (eqb edge 2)) [
+            inl e2 ↦
+              let h : edge ≡ 2 = (eqb-eq-true_iff edge 2).0 e2 in
+              subst (λ x. cond (eqb 2 x) true (cond (eqb 2 x) true (cond (eqb 1 x) true (cond (eqb 1 x) true
+                (eqb 0 x || eqb 1 x || eqb 0 x)))) ≡ leb x 2) (sym h) refl
+            | inr ne2 ↦
+              let h2 : eqb 2 edge ≡ false = (eqb-eq-false_iff 2 edge).1 (λ e. (eqb-eq-false_iff edge 2).0 ne2 (sym e)) in
+              let gt : leb edge 2 ≡ false =
+                (leb-eq-false_iff edge 2).1
+                  (omega ((eqb-eq-false_iff edge 0).0 ne0, (eqb-eq-false_iff edge 1).0 ne1, (eqb-eq-false_iff edge 2).0 ne2)) in
+              (λ i. cond (h2 i) true (cond (h2 i) true (cond (h1 i) true (cond (h1 i) true
+                (h0 i || h1 i || h0 i))))) ∙ sym gt
+          ]
+      ]
+  ]
+
+reached_2_idem : (edge : ℕ) → cond (eqb 2 edge) true (leb edge 2) ≡ leb edge 2
+reached_2_idem edge =
+  elim (either (eqb 2 edge)) [
+    inl e2 ↦
+      let h : 2 ≡ edge = (eqb-eq-true_iff 2 edge).0 e2 in
+      if_true true (leb edge 2) e2 ∙ sym (subst (λ x. leb x 2 ≡ true) h refl)
+    | inr ne2 ↦ if_false true (leb edge 2) ne2
+  ]
+
+-- ---- Phase A: Column 0 from `Steady` (starts the line on read 2, ends at fetch 14) ----
+
+pub steady_col0_reads :
+  (c : Cart) (ciram : List ℕ) (a1 a2 a3 a4 : ℕ) (h : Steady c a1) →
+  h.0.scanline_counter + 1 ≤ 239 →
+  8192 ≤ a2 → a2 < 12288 → bit_and a2 960 ≡ 960 → a3 < 8192 → a4 < 8192 →
+  let b = h.0 in
+  let v = c.vram in
+  let ext1 = mmc5_exram_byte b v a1 false in
+  let c1 = cart_ppu_read_state c a1 in
+  let c2 = cart_ppu_read_state c1 a2 in
+  let c3 = cart_ppu_read_state c2 a3 in
+  let c4 = cart_ppu_read_state c3 a4 in
+  (sr : Bool) ×
+  (cart_ppu_read_val c a1 ciram
+    ≡ cond (ltb (mmc5_nt_source b a1) 2)
+        (get_or ciram (mmc5_nt_source b a1 * 1024 + bit_and a1 1023) 0)
+        (mmc5_own_byte b v a1 false (eqb b.exram_mode 1)))
+  × (cart_ppu_read_val c1 a2 ciram
+    ≡ cond (eqb b.exram_mode 1) (ext1 / 64 * 85)
+        (cond (ltb (mmc5_nt_source b a2) 2)
+          (get_or ciram (mmc5_nt_source b a2 * 1024 + bit_and a2 1023) 0)
+          (mmc5_own_byte b v a2 false false)))
+  × (cart_ppu_read_val c2 a3 ciram
+    ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg_bank b ext1 v a3) a3) 0)
+  × (cart_ppu_read_val c3 a4 ciram
+    ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg_bank b ext1 v a4) a4) 0)
+  × (c4 ≡ record c {
+      board = Board.Mmc5 (record b {
+        m2_idle = 0;
+        ext = ext1;
+        split_reached = sr;
+        scanline_counter = b.scanline_counter + 1;
+        fetch = 14;
+        counting = true;
+        background = true;
+        shown = 7;
+        split_pipe = 0;
+        nt_match_count = 0;
+        last_nt_addr = 0;
+      });
+      vram = pass_vram 1 b v;
+    })
+steady_col0_reads c ciram a1 a2 a3 a4 h low ha2_lo ha2_hi ha2_col ha3 ha4 =
+  let b : Mmc5 = h.0 in
+  let v : List ℕ = c.vram in
+  let b0 : Mmc5 = record b {
+    counting = false; fetch = 10; nt_match_count = 2; last_nt_addr = a1;
+    background = true; shown = 7; split_pipe = 0;
+  } in
+  let b_eq : b ≡ b0 = λ i. record b {
+    counting = h.19 i; fetch = h.20 i; nt_match_count = h.21 i; last_nt_addr = h.22 i;
+    background = h.23 i; shown = h.24 i; split_pipe = h.25 i;
+  } in
+  let c_eq : c ≡ onto c b0 = λ i. record c { board = (h.1 ∙ ap Board.Mmc5 b_eq) i } in
+  let edge : ℕ = bit_and b.split_mode 31 in
+  let ext1 : ℕ = mmc5_exram_byte b v a1 false in
+  let a1_ge : leb 8192 a1 ≡ true = (leb-eq-true_iff 8192 a1).1 h.16 in
+  -- Read 1 (a1): nt_match_count 2 -> 3
+  let v_r1 : cart_ppu_read_val c a1 ciram
+      ≡ cond (ltb (mmc5_nt_source b a1) 2)
+          (get_or ciram (mmc5_nt_source b a1 * 1024 + bit_and a1 1023) 0)
+          (mmc5_own_byte b v a1 false (eqb b.exram_mode 1)) =
+    ap (λ z. cart_ppu_read_val z a1 ciram) c_eq
+    ∙ nt_val_name c b0 a1 ciram (calm_rendering b0 v h.5 omega) (split_off b0 v h.14) h.16 h.17 refl in
+  let s1 = calm_read_step b0 a1 v h.5 h.14 omega in
+  let sr1 : Bool = cond (eqb 2 edge) true b.split_reached in
+  let b1 : Mmc5 = record b0 { m2_idle = 0; ext = ext1; split_reached = sr1; nt_match_count = 3 } in
+  let st1 : cart_ppu_read_state c a1 ≡ onto c b1 =
+    ap (λ z. cart_ppu_read_state z a1) c_eq
+    ∙ (λ i. record c { board = Board.Mmc5 (s1.0 i); vram = s1.1 i })
+    ∙ (λ i. onto c (mmc5_match_read (mmc5_end_read (record b0 { m2_idle = 0; ext = cond (a1_ge i) ext1 b.ext }) true false) a1))
+    ∙ (λ i. onto c (match_same (record b0 { m2_idle = 0; ext = ext1; split_reached = sr1 }) a1 h.16 h.17 omega omega refl i)) in
+  -- Read 2 (a2): starts line, scanline_counter + 1, vram -> pass_vram 1, fetch -> 12, nt_match_count -> 1
+  let own2 : mmc5_own_byte b1 v a2 false false ≡ mmc5_own_byte b v a2 false false =
+    own_byte_plain b b1 v a2 refl refl refl refl in
+  let v_r2 : cart_ppu_read_val (cart_ppu_read_state c a1) a2 ciram
+      ≡ cond (eqb b.exram_mode 1) (ext1 / 64 * 85)
+          (cond (ltb (mmc5_nt_source b a2) 2)
+            (get_or ciram (mmc5_nt_source b a2 * 1024 + bit_and a2 1023) 0)
+            (mmc5_own_byte b v a2 false false)) =
+    ap (λ z. cart_ppu_read_val z a2 ciram) st1
+    ∙ nt_val_attr c b1 a2 ciram (start_rendering b1 v h.5 refl (omega (low))) (split_off b1 v h.14)
+        ha2_lo ha2_hi ha2_col refl
+    ∙ (λ i. cond (eqb b.exram_mode 1) (ext1 / 64 * 85)
+        (cond (ltb (mmc5_nt_source b a2) 2)
+          (get_or ciram (mmc5_nt_source b a2 * 1024 + bit_and a2 1023) 0) (own2 i))) in
+  let s2 = start_read_step b1 a2 v h.5 h.14 refl low in
+  let v1 : List ℕ = pass_vram 1 b v in
+  let sr2 : Bool = cond (eqb 2 edge) true sr1 in
+  let b2 : Mmc5 = record b {
+    m2_idle = 0; ext = ext1; split_reached = sr2; scanline_counter = b.scanline_counter + 1;
+    fetch = 12; counting = true; background = true; shown = 7; split_pipe = 0;
+    nt_match_count = 1; last_nt_addr = a2;
+  } in
+  let k2 : Cart = record c { board = Board.Mmc5 b2; vram = v1 } in
+  let ne : a2 ≢ a1 = not_same_attr a1 a2 h.18 ha2_col in
+  let st2 : cart_ppu_read_state (cart_ppu_read_state c a1) a2 ≡ k2 =
+    ap (λ z. cart_ppu_read_state z a2) st1
+    ∙ (λ i. record c { board = Board.Mmc5 (s2.0 i); vram = s2.1 i })
+    ∙ (λ i. record c {
+        board = Board.Mmc5 (match_fresh (record b {
+          m2_idle = 0; ext = ext1; split_reached = sr2; scanline_counter = b.scanline_counter + 1;
+          fetch = 12; counting = true; background = true; shown = 7; split_pipe = 0;
+          nt_match_count = 3; last_nt_addr = a1;
+        }) a2 ha2_lo ha2_hi (inr ne) i);
+        vram = v1;
+      }) in
+  -- Read 3 (a3 < 8192): fetch 12 -> 13, nt_match_count -> 0
+  let rend1 : Rendered v1 = pass_vram_rendered 1 b v h.5 in
+  let v1_1025 : mmc5_vram_byte v1 1025 ≡ mmc5_vram_byte v 1025 = pass_vram_other 1 b v 1025 (λ e. omega only (e)) in
+  let bg3 : bg_bank b2 ext1 v1 a3 ≡ bg_bank b ext1 v a3 =
+    λ i. cond (eqb b.exram_mode 1) ((b.chr_hi * 64 + bit_and ext1 63) * 4 + bit_and (a3 / 1024) 3)
+      (mmc5_chr_bank_for b (not (eqb (bit_and (v1_1025 i) 1) 0)) a3) in
+  let v_r3 : cart_ppu_read_val (cart_ppu_read_state (cart_ppu_read_state c a1) a2) a3 ciram
+      ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg_bank b ext1 v a3) a3) 0 =
+    ap (λ z. cart_ppu_read_val z a3 ciram) st2
+    ∙ chr_val_bg k2 b2 a3 ciram h.2 ha3 (calm_rendering b2 v1 rend1 omega) refl refl
+    ∙ (λ i. get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg3 i) a3) 0) in
+  let s3 = calm_read_step b2 a3 v1 rend1 h.14 omega in
+  let sr3 : Bool = cond (eqb 3 edge) true sr2 in
+  let b3 : Mmc5 = record b2 { fetch = 13; split_reached = sr3; nt_match_count = 0; last_nt_addr = 0 } in
+  let k3 : Cart = record c { board = Board.Mmc5 b3; vram = v1 } in
+  let st3 : cart_ppu_read_state (cart_ppu_read_state (cart_ppu_read_state c a1) a2) a3 ≡ k3 =
+    ap (λ z. cart_ppu_read_state z a3) st2
+    ∙ (λ i. record k2 { board = Board.Mmc5 (s3.0 i); vram = s3.1 i })
+    ∙ (λ i. record c {
+        board = Board.Mmc5 (match_pat (record b2 { fetch = 13; split_reached = sr3 }) a3 ha3 i);
+        vram = v1;
+      }) in
+  -- Read 4 (a4 < 8192): fetch 13 -> 14, nt_match_count -> 0
+  let bg4 : bg_bank b3 ext1 v1 a4 ≡ bg_bank b ext1 v a4 =
+    λ i. cond (eqb b.exram_mode 1) ((b.chr_hi * 64 + bit_and ext1 63) * 4 + bit_and (a4 / 1024) 3)
+      (mmc5_chr_bank_for b (not (eqb (bit_and (v1_1025 i) 1) 0)) a4) in
+  let v_r4 : cart_ppu_read_val (cart_ppu_read_state (cart_ppu_read_state (cart_ppu_read_state c a1) a2) a3) a4 ciram
+      ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg_bank b ext1 v a4) a4) 0 =
+    ap (λ z. cart_ppu_read_val z a4 ciram) st3
+    ∙ chr_val_bg k3 b3 a4 ciram h.2 ha4 (calm_rendering b3 v1 rend1 omega) refl refl
+    ∙ (λ i. get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg4 i) a4) 0) in
+  let s4 = calm_read_step b3 a4 v1 rend1 h.14 omega in
+  let sr4 : Bool = cond (eqb 3 edge) true sr3 in
+  let b4 : Mmc5 = record b {
+    m2_idle = 0; ext = ext1; split_reached = sr4; scanline_counter = b.scanline_counter + 1;
+    fetch = 14; counting = true; background = true; shown = 7; split_pipe = 0;
+    nt_match_count = 0; last_nt_addr = 0;
+  } in
+  let st4 : cart_ppu_read_state (cart_ppu_read_state (cart_ppu_read_state (cart_ppu_read_state c a1) a2) a3) a4
+      ≡ record c { board = Board.Mmc5 b4; vram = v1 } =
+    ap (λ z. cart_ppu_read_state z a4) st3
+    ∙ (λ i. record k3 { board = Board.Mmc5 (s4.0 i); vram = s4.1 i })
+    ∙ (λ i. record c {
+        board = Board.Mmc5 (match_pat (record b3 { fetch = 14; split_reached = sr4 }) a4 ha4 i);
+        vram = v1;
+      }) in
+  (sr4, v_r1, v_r2, v_r3, v_r4, st4)
+
+-- ---- Phase B: Column 31 (`fetch = 134 -> 138`, turns `background` off, `shown = 7 -> 4`) ----
+
+pub tile31_reads :
+  (c : Cart) (b : Mmc5) (ciram : List ℕ) (a1 a2 a3 a4 : ℕ) →
+  c.board ≡ Board.Mmc5 b → 0 < length c.rom.chr → Rendered c.vram → bit_and b.split_mode 128 ≡ 0 →
+  b.fetch ≡ 134 → b.counting ≡ true → b.background ≡ true → b.shown ≡ 7 → b.split_pipe ≡ 0 → b.nt_match_count ≡ 0 →
+  8192 ≤ a1 → a1 < 12288 → 8192 ≤ a2 → a2 < 12288 → bit_and a2 960 ≡ 960 → a3 < 8192 → a4 < 8192 →
+  let v = c.vram in
+  let ext1 = mmc5_exram_byte b v a1 false in
+  let c1 = cart_ppu_read_state c a1 in
+  let c2 = cart_ppu_read_state c1 a2 in
+  let c3 = cart_ppu_read_state c2 a3 in
+  let c4 = cart_ppu_read_state c3 a4 in
+  (sr : Bool) ×
+  (cart_ppu_read_val c a1 ciram
+    ≡ cond (ltb (mmc5_nt_source b a1) 2)
+        (get_or ciram (mmc5_nt_source b a1 * 1024 + bit_and a1 1023) 0)
+        (mmc5_own_byte b v a1 false (eqb b.exram_mode 1)))
+  × (cart_ppu_read_val c1 a2 ciram
+    ≡ cond (eqb b.exram_mode 1) (ext1 / 64 * 85)
+        (cond (ltb (mmc5_nt_source b a2) 2)
+          (get_or ciram (mmc5_nt_source b a2 * 1024 + bit_and a2 1023) 0)
+          (mmc5_own_byte b v a2 false false)))
+  × (cart_ppu_read_val c2 a3 ciram
+    ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg_bank b ext1 v a3) a3) 0)
+  × (cart_ppu_read_val c3 a4 ciram
+    ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg_bank b ext1 v a4) a4) 0)
+  × (c4 ≡ onto c (record b {
+      m2_idle = 0; ext = ext1; split_reached = sr;
+      fetch = 138; counting = true; background = false; shown = 4; split_pipe = 0;
+      nt_match_count = 0; last_nt_addr = 0;
+    }))
+tile31_reads c b ciram a1 a2 a3 a4 is some rend nosplit hf hc hbg hsh hsp hnm ha1_lo ha1_hi ha2_lo ha2_hi ha2_col ha3 ha4 =
+  let v : List ℕ = c.vram in
+  let b0 : Mmc5 = record b {
+    fetch = 134; counting = true; background = true; shown = 7; split_pipe = 0; nt_match_count = 0;
+  } in
+  let b_eq : b ≡ b0 = λ i. record b {
+    fetch = hf i; counting = hc i; background = hbg i;
+    shown = hsh i; split_pipe = hsp i; nt_match_count = hnm i;
+  } in
+  let c_eq : c ≡ onto c b0 = λ i. record c { board = (is ∙ ap Board.Mmc5 b_eq) i } in
+  let edge : ℕ = bit_and b.split_mode 31 in
+  let ext1 : ℕ = mmc5_exram_byte b v a1 false in
+  let a1_ge : leb 8192 a1 ≡ true = (leb-eq-true_iff 8192 a1).1 ha1_lo in
+  -- Read 1 (fetch 134 -> 135)
+  let v_r1 = ap (λ z. cart_ppu_read_val z a1 ciram) c_eq
+    ∙ nt_val_name c b0 a1 ciram (calm_rendering b0 v rend omega) (split_off b0 v nosplit) ha1_lo ha1_hi refl in
+  let s1 = calm_read_step b0 a1 v rend nosplit omega in
+  let sr1 : Bool = cond (eqb 33 edge) true b.split_reached in
+  let b1 : Mmc5 = record b0 { m2_idle = 0; ext = ext1; split_reached = sr1; fetch = 135; nt_match_count = 1; last_nt_addr = a1 } in
+  let st1 : cart_ppu_read_state c a1 ≡ onto c b1 =
+    ap (λ z. cart_ppu_read_state z a1) c_eq
+    ∙ (λ i. record c { board = Board.Mmc5 (s1.0 i); vram = s1.1 i })
+    ∙ (λ i. onto c (mmc5_match_read (mmc5_end_read (record b0 { m2_idle = 0; ext = cond (a1_ge i) ext1 b.ext }) true false) a1))
+    ∙ (λ i. onto c (match_fresh (record b0 { m2_idle = 0; ext = ext1; split_reached = sr1; fetch = 135 }) a1 ha1_lo ha1_hi (inl refl) i)) in
+  -- Read 2 (fetch 135 -> 136, background -> false)
+  let own2 : mmc5_own_byte b1 v a2 false false ≡ mmc5_own_byte b v a2 false false =
+    own_byte_plain b b1 v a2 refl refl refl refl in
+  let v_r2 = ap (λ z. cart_ppu_read_val z a2 ciram) st1
+    ∙ nt_val_attr c b1 a2 ciram (calm_rendering b1 v rend omega) (split_off b1 v nosplit) ha2_lo ha2_hi ha2_col refl
+    ∙ (λ i. cond (eqb b.exram_mode 1) (ext1 / 64 * 85)
+        (cond (ltb (mmc5_nt_source b a2) 2)
+          (get_or ciram (mmc5_nt_source b a2 * 1024 + bit_and a2 1023) 0) (own2 i))) in
+  let s2 = calm_read_step b1 a2 v rend nosplit omega in
+  let sr2 : Bool = cond (eqb 33 edge) true sr1 in
+  let pre2 : Mmc5 = record b1 { split_reached = sr2; fetch = 136; background = false } in
+  let m2 = match_nt_le2 pre2 a2 ha2_lo ha2_hi omega in
+  let b2 : Mmc5 = record pre2 { nt_match_count = m2.0; last_nt_addr = a2 } in
+  let st2 : cart_ppu_read_state (cart_ppu_read_state c a1) a2 ≡ onto c b2 =
+    ap (λ z. cart_ppu_read_state z a2) st1
+    ∙ (λ i. record c { board = Board.Mmc5 (s2.0 i); vram = s2.1 i })
+    ∙ (λ i. onto c (m2.2 i)) in
+  -- Read 3 (fetch 136 -> 137, shown 7 -> 6, still tiles = true since 7 & 4 != 0)
+  let v_r3 = ap (λ z. cart_ppu_read_val z a3 ciram) st2
+    ∙ chr_val_bg c b2 a3 ciram some ha3 (calm_rendering b2 v rend m2.1) refl refl in
+  let s3 = calm_read_step b2 a3 v rend nosplit m2.1 in
+  let sr3 : Bool = cond (eqb 34 edge) true sr2 in
+  let b3 : Mmc5 = record b2 { split_reached = sr3; fetch = 137; shown = 6; nt_match_count = 0; last_nt_addr = 0 } in
+  let st3 : cart_ppu_read_state (cart_ppu_read_state (cart_ppu_read_state c a1) a2) a3 ≡ onto c b3 =
+    ap (λ z. cart_ppu_read_state z a3) st2
+    ∙ (λ i. record c { board = Board.Mmc5 (s3.0 i); vram = s3.1 i })
+    ∙ (λ i. onto c (match_pat (record b2 { split_reached = sr3; fetch = 137; shown = 6 }) a3 ha3 i)) in
+  -- Read 4 (fetch 137 -> 138, shown 6 -> 4, still tiles = true since 6 & 4 != 0)
+  let v_r4 = ap (λ z. cart_ppu_read_val z a4 ciram) st3
+    ∙ chr_val_bg c b3 a4 ciram some ha4 (calm_rendering b3 v rend omega) refl refl in
+  let s4 = calm_read_step b3 a4 v rend nosplit omega in
+  let sr4 : Bool = cond (eqb 34 edge) true sr3 in
+  let st4 = ap (λ z. cart_ppu_read_state z a4) st3
+    ∙ (λ i. record c { board = Board.Mmc5 (s4.0 i); vram = s4.1 i })
+    ∙ (λ i. onto c (match_pat (record b3 { split_reached = sr4; fetch = 138; shown = 4 }) a4 ha4 i)) in
+  (sr4, v_r1, v_r2, v_r3, v_r4, st4)
+
+-- ---- Phase C: Sprite 7 (`fetch = 166 -> 2`, `end_line` on read 2, `split_line -> split_next`) ----
+
+pub sprite7_reads :
+  (c : Cart) (b : Mmc5) (ciram : List ℕ) (a1 a2 a3 a4 : ℕ) →
+  c.board ≡ Board.Mmc5 b → 0 < length c.rom.chr → Rendered c.vram → bit_and b.split_mode 128 ≡ 0 →
+  b.fetch ≡ 166 → b.counting ≡ true → b.background ≡ false → b.shown ≡ 0 → b.split_pipe ≡ 0 → b.nt_match_count ≡ 0 →
+  8192 ≤ a1 → a1 < 12288 → 8192 ≤ a2 → a2 < 12288 → a3 < 8192 → a4 < 8192 →
+  let v = c.vram in
+  let ext1 = mmc5_exram_byte b v a1 false in
+  let c1 = cart_ppu_read_state c a1 in
+  let c2 = cart_ppu_read_state c1 a2 in
+  let c3 = cart_ppu_read_state c2 a3 in
+  let c4 = cart_ppu_read_state c3 a4 in
+  (cart_ppu_read_val c2 a3 ciram
+    ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank_for b false a3) a3) 0)
+  × (cart_ppu_read_val c3 a4 ciram
+    ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank_for b false a4) a4) 0)
+  × (c4 ≡ onto c (record b {
+      m2_idle = 0; ext = ext1;
+      split_reached = eqb 0 (bit_and b.split_mode 31);
+      split_line = split_next b.split_line;
+      fetch = 2; counting = true; background = true; shown = 3; split_pipe = 0;
+      nt_match_count = 0; last_nt_addr = 0;
+    }))
+sprite7_reads c b ciram a1 a2 a3 a4 is some rend nosplit hf hc hbg hsh hsp hnm ha1_lo ha1_hi ha2_lo ha2_hi ha3 ha4 =
+  let v : List ℕ = c.vram in
+  let b0 : Mmc5 = record b {
+    fetch = 166; counting = true; background = false; shown = 0; split_pipe = 0; nt_match_count = 0;
+  } in
+  let b_eq : b ≡ b0 = λ i. record b {
+    fetch = hf i; counting = hc i; background = hbg i;
+    shown = hsh i; split_pipe = hsp i; nt_match_count = hnm i;
+  } in
+  let c_eq : c ≡ onto c b0 = λ i. record c { board = (is ∙ ap Board.Mmc5 b_eq) i } in
+  let edge : ℕ = bit_and b.split_mode 31 in
+  let ext1 : ℕ = mmc5_exram_byte b v a1 false in
+  let a1_ge : leb 8192 a1 ≡ true = (leb-eq-true_iff 8192 a1).1 ha1_lo in
+  -- Read 1 (fetch 166 -> 167)
+  let s1 = calm_read_step b0 a1 v rend nosplit omega in
+  let sr1 : Bool = cond (eqb 41 edge) true b.split_reached in
+  let b1 : Mmc5 = record b0 { m2_idle = 0; ext = ext1; split_reached = sr1; fetch = 167; nt_match_count = 1; last_nt_addr = a1 } in
+  let st1 : cart_ppu_read_state c a1 ≡ onto c b1 =
+    ap (λ z. cart_ppu_read_state z a1) c_eq
+    ∙ (λ i. record c { board = Board.Mmc5 (s1.0 i); vram = s1.1 i })
+    ∙ (λ i. onto c (mmc5_match_read (mmc5_end_read (record b0 { m2_idle = 0; ext = cond (a1_ge i) ext1 b.ext }) true false) a1))
+    ∙ (λ i. onto c (match_fresh (record b0 { m2_idle = 0; ext = ext1; split_reached = sr1; fetch = 167 }) a1 ha1_lo ha1_hi (inl refl) i)) in
+  -- Read 2 (fetch 167 -> end_line: fetch = 0, background = true, split_reached = false, split_line -> split_next)
+  let s2 = calm_read_step b1 a2 v rend nosplit omega in
+  let pre2 : Mmc5 = record b1 { fetch = 0; background = true; split_reached = false; split_line = split_next b.split_line } in
+  let m2 = match_nt_le2 pre2 a2 ha2_lo ha2_hi omega in
+  let b2 : Mmc5 = record pre2 { nt_match_count = m2.0; last_nt_addr = a2 } in
+  let st2 : cart_ppu_read_state (cart_ppu_read_state c a1) a2 ≡ onto c b2 =
+    ap (λ z. cart_ppu_read_state z a2) st1
+    ∙ (λ i. record c { board = Board.Mmc5 (s2.0 i); vram = s2.1 i })
+    ∙ (λ i. onto c (m2.2 i)) in
+  -- Read 3 (fetch 0 -> 1, shown 0 -> 1, sprite bank since 0 & 4 == 0)
+  let v_r3 = ap (λ z. cart_ppu_read_val z a3 ciram) st2
+    ∙ chr_val_spr c b2 a3 ciram some ha3 (calm_rendering b2 v rend m2.1) refl refl in
+  let s3 = calm_read_step b2 a3 v rend nosplit m2.1 in
+  let sr3 : Bool = cond (eqb 0 edge) true false in
+  let b3 : Mmc5 = record b2 { fetch = 1; shown = 1; split_reached = sr3; nt_match_count = 0; last_nt_addr = 0 } in
+  let st3 : cart_ppu_read_state (cart_ppu_read_state (cart_ppu_read_state c a1) a2) a3 ≡ onto c b3 =
+    ap (λ z. cart_ppu_read_state z a3) st2
+    ∙ (λ i. record c { board = Board.Mmc5 (s3.0 i); vram = s3.1 i })
+    ∙ (λ i. onto c (match_pat (record b2 { fetch = 1; shown = 1; split_reached = sr3 }) a3 ha3 i)) in
+  -- Read 4 (fetch 1 -> 2, shown 1 -> 3, sprite bank since 1 & 4 == 0)
+  let v_r4 = ap (λ z. cart_ppu_read_val z a4 ciram) st3
+    ∙ chr_val_spr c b3 a4 ciram some ha4 (calm_rendering b3 v rend omega) refl refl in
+  let s4 = calm_read_step b3 a4 v rend nosplit omega in
+  let sr4_eq : cond (eqb 0 edge) true sr3 ≡ eqb 0 edge =
+    bool_idem_true (eqb 0 edge) false ∙ (elim (eqb 0 edge) as (λ t. cond t true false ≡ t) [ true ↦ refl | false ↦ refl ]) in
+  let st4 = ap (λ z. cart_ppu_read_state z a4) st3
+    ∙ (λ i. record c { board = Board.Mmc5 (s4.0 i); vram = s4.1 i })
+    ∙ (λ i. onto c (match_pat (record b3 { fetch = 2; shown = 3; split_reached = sr4_eq i }) a4 ha4 i)) in
+  (v_r3, v_r4, st4)
+
+-- ---- Phase D: Next-line Tile 1 (`fetch = 6 -> 10`, `counting -> false`, `split_reached -> leb edge 2`) ----
+
+pub next_tile1_reads :
+  (c : Cart) (b : Mmc5) (ciram : List ℕ) (a1 a2 a3 a4 : ℕ) →
+  c.board ≡ Board.Mmc5 b → 0 < length c.rom.chr → Rendered c.vram → bit_and b.split_mode 128 ≡ 0 →
+  b.fetch ≡ 6 → b.counting ≡ true → b.background ≡ true → b.shown ≡ 7 → b.split_pipe ≡ 0 → b.nt_match_count ≡ 0 →
+  b.split_reached ≡ (eqb 0 (bit_and b.split_mode 31) || eqb 1 (bit_and b.split_mode 31) || eqb 0 (bit_and b.split_mode 31)) →
+  8192 ≤ a1 → a1 < 12288 → 8192 ≤ a2 → a2 < 12288 → bit_and a2 960 ≡ 960 → a3 < 8192 → a4 < 8192 →
+  let v = c.vram in
+  let ext1 = mmc5_exram_byte b v a1 false in
+  let c1 = cart_ppu_read_state c a1 in
+  let c2 = cart_ppu_read_state c1 a2 in
+  let c3 = cart_ppu_read_state c2 a3 in
+  let c4 = cart_ppu_read_state c3 a4 in
+  (cart_ppu_read_val c a1 ciram
+    ≡ cond (ltb (mmc5_nt_source b a1) 2)
+        (get_or ciram (mmc5_nt_source b a1 * 1024 + bit_and a1 1023) 0)
+        (mmc5_own_byte b v a1 false (eqb b.exram_mode 1)))
+  × (cart_ppu_read_val c1 a2 ciram
+    ≡ cond (eqb b.exram_mode 1) (ext1 / 64 * 85)
+        (cond (ltb (mmc5_nt_source b a2) 2)
+          (get_or ciram (mmc5_nt_source b a2 * 1024 + bit_and a2 1023) 0)
+          (mmc5_own_byte b v a2 false false)))
+  × (cart_ppu_read_val c2 a3 ciram
+    ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg_bank b ext1 v a3) a3) 0)
+  × (cart_ppu_read_val c3 a4 ciram
+    ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg_bank b ext1 v a4) a4) 0)
+  × (c4 ≡ onto c (record b {
+      m2_idle = 0; ext = ext1;
+      split_reached = leb (bit_and b.split_mode 31) 2;
+      fetch = 10; counting = false; background = true; shown = 7; split_pipe = 0;
+      nt_match_count = 0; last_nt_addr = 0;
+    }))
+next_tile1_reads c b ciram a1 a2 a3 a4 is some rend nosplit hf hc hbg hsh hsp hnm hsr ha1_lo ha1_hi ha2_lo ha2_hi ha2_col ha3 ha4 =
+  let v : List ℕ = c.vram in
+  let edge : ℕ = bit_and b.split_mode 31 in
+  let sr0 : Bool = eqb 0 edge || eqb 1 edge || eqb 0 edge in
+  let b0 : Mmc5 = record b {
+    fetch = 6; counting = true; background = true; shown = 7; split_pipe = 0; nt_match_count = 0; split_reached = sr0;
+  } in
+  let b_eq : b ≡ b0 = λ i. record b {
+    fetch = hf i; counting = hc i; background = hbg i;
+    shown = hsh i; split_pipe = hsp i; nt_match_count = hnm i; split_reached = hsr i;
+  } in
+  let c_eq : c ≡ onto c b0 = λ i. record c { board = (is ∙ ap Board.Mmc5 b_eq) i } in
+  let ext1 : ℕ = mmc5_exram_byte b v a1 false in
+  let a1_ge : leb 8192 a1 ≡ true = (leb-eq-true_iff 8192 a1).1 ha1_lo in
+  -- Read 1 (fetch 6 -> 7)
+  let v_r1 = ap (λ z. cart_ppu_read_val z a1 ciram) c_eq
+    ∙ nt_val_name c b0 a1 ciram (calm_rendering b0 v rend omega) (split_off b0 v nosplit) ha1_lo ha1_hi refl in
+  let s1 = calm_read_step b0 a1 v rend nosplit omega in
+  let sr1 : Bool = cond (eqb 1 edge) true sr0 in
+  let b1 : Mmc5 = record b0 { m2_idle = 0; ext = ext1; split_reached = sr1; fetch = 7; nt_match_count = 1; last_nt_addr = a1 } in
+  let st1 : cart_ppu_read_state c a1 ≡ onto c b1 =
+    ap (λ z. cart_ppu_read_state z a1) c_eq
+    ∙ (λ i. record c { board = Board.Mmc5 (s1.0 i); vram = s1.1 i })
+    ∙ (λ i. onto c (mmc5_match_read (mmc5_end_read (record b0 { m2_idle = 0; ext = cond (a1_ge i) ext1 b.ext }) true false) a1))
+    ∙ (λ i. onto c (match_fresh (record b0 { m2_idle = 0; ext = ext1; split_reached = sr1; fetch = 7 }) a1 ha1_lo ha1_hi (inl refl) i)) in
+  -- Read 2 (fetch 7 -> 8)
+  let own2 : mmc5_own_byte b1 v a2 false false ≡ mmc5_own_byte b v a2 false false =
+    own_byte_plain b b1 v a2 refl refl refl refl in
+  let v_r2 = ap (λ z. cart_ppu_read_val z a2 ciram) st1
+    ∙ nt_val_attr c b1 a2 ciram (calm_rendering b1 v rend omega) (split_off b1 v nosplit) ha2_lo ha2_hi ha2_col refl
+    ∙ (λ i. cond (eqb b.exram_mode 1) (ext1 / 64 * 85)
+        (cond (ltb (mmc5_nt_source b a2) 2)
+          (get_or ciram (mmc5_nt_source b a2 * 1024 + bit_and a2 1023) 0) (own2 i))) in
+  let s2 = calm_read_step b1 a2 v rend nosplit omega in
+  let sr2 : Bool = cond (eqb 1 edge) true sr1 in
+  let pre2 : Mmc5 = record b1 { split_reached = sr2; fetch = 8 } in
+  let m2 = match_nt_le2 pre2 a2 ha2_lo ha2_hi omega in
+  let b2 : Mmc5 = record pre2 { nt_match_count = m2.0; last_nt_addr = a2 } in
+  let st2 : cart_ppu_read_state (cart_ppu_read_state c a1) a2 ≡ onto c b2 =
+    ap (λ z. cart_ppu_read_state z a2) st1
+    ∙ (λ i. record c { board = Board.Mmc5 (s2.0 i); vram = s2.1 i })
+    ∙ (λ i. onto c (m2.2 i)) in
+  -- Read 3 (fetch 8 -> 9)
+  let v_r3 = ap (λ z. cart_ppu_read_val z a3 ciram) st2
+    ∙ chr_val_bg c b2 a3 ciram some ha3 (calm_rendering b2 v rend m2.1) refl refl in
+  let s3 = calm_read_step b2 a3 v rend nosplit m2.1 in
+  let sr3 : Bool = cond (eqb 2 edge) true sr2 in
+  let b3 : Mmc5 = record b2 { split_reached = sr3; fetch = 9; nt_match_count = 0; last_nt_addr = 0 } in
+  let st3 : cart_ppu_read_state (cart_ppu_read_state (cart_ppu_read_state c a1) a2) a3 ≡ onto c b3 =
+    ap (λ z. cart_ppu_read_state z a3) st2
+    ∙ (λ i. record c { board = Board.Mmc5 (s3.0 i); vram = s3.1 i })
+    ∙ (λ i. onto c (match_pat (record b2 { split_reached = sr3; fetch = 9 }) a3 ha3 i)) in
+  -- Read 4 (fetch 9 -> 10, counting -> false)
+  let v_r4 = ap (λ z. cart_ppu_read_val z a4 ciram) st3
+    ∙ chr_val_bg c b3 a4 ciram some ha4 (calm_rendering b3 v rend omega) refl refl in
+  let s4 = calm_read_step b3 a4 v rend nosplit omega in
+  let sr4_eq : cond (eqb 2 edge) true sr3 ≡ leb edge 2 = reached_012 edge in
+  let st4 = ap (λ z. cart_ppu_read_state z a4) st3
+    ∙ (λ i. record c { board = Board.Mmc5 (s4.0 i); vram = s4.1 i })
+    ∙ (λ i. onto c (match_pat (record b3 { split_reached = sr4_eq i; fetch = 10; counting = false }) a4 ha4 i)) in
+  (v_r1, v_r2, v_r3, v_r4, st4)
+
+-- ---- Phase E: Two idle nametable reads at dots 338 and 340 ----
+
+pub idle_two_reads :
+  (c : Cart) (b : Mmc5) (ciram : List ℕ) (last' : ℕ) →
+  c.board ≡ Board.Mmc5 b → Rendered c.vram → bit_and b.split_mode 128 ≡ 0 →
+  b.fetch ≡ 10 → b.counting ≡ false → b.background ≡ true → b.shown ≡ 7 → b.split_pipe ≡ 0 →
+  b.nt_match_count ≡ 0 → b.split_reached ≡ leb (bit_and b.split_mode 31) 2 →
+  8192 ≤ last' → last' < 12288 → last' % 1024 < 960 →
+  let v = c.vram in
+  let ext' = mmc5_exram_byte b v last' false in
+  let c1 = cart_ppu_read_state c last' in
+  let c2 = cart_ppu_read_state c1 last' in
+  let name = cond (ltb (mmc5_nt_source b last') 2)
+        (get_or ciram (mmc5_nt_source b last' * 1024 + bit_and last' 1023) 0)
+        (mmc5_own_byte b v last' false (eqb b.exram_mode 1)) in
+  (cart_ppu_read_val c last' ciram ≡ name)
+  × (cart_ppu_read_val c1 last' ciram ≡ name)
+  × (c2 ≡ onto c (record b {
+      m2_idle = 0; ext = ext';
+      split_reached = leb (bit_and b.split_mode 31) 2;
+      fetch = 10; counting = false; background = true; shown = 7; split_pipe = 0;
+      nt_match_count = 2; last_nt_addr = last';
+    }))
+idle_two_reads c b ciram last' is rend nosplit hf hc hbg hsh hsp hnm hsr hlo hhi hcol =
+  let v : List ℕ = c.vram in
+  let edge : ℕ = bit_and b.split_mode 31 in
+  let b0 : Mmc5 = record b {
+    fetch = 10; counting = false; background = true; shown = 7; split_pipe = 0;
+    nt_match_count = 0; split_reached = leb edge 2;
+  } in
+  let b_eq : b ≡ b0 = λ i. record b {
+    fetch = hf i; counting = hc i; background = hbg i;
+    shown = hsh i; split_pipe = hsp i; nt_match_count = hnm i; split_reached = hsr i;
+  } in
+  let c_eq : c ≡ onto c b0 = λ i. record c { board = (is ∙ ap Board.Mmc5 b_eq) i } in
+  let ext' : ℕ = mmc5_exram_byte b v last' false in
+  let ge : leb 8192 last' ≡ true = (leb-eq-true_iff 8192 last').1 hlo in
+  -- Read 1 (dot 338): nt_match_count 0 -> 1
+  let v_r1 = ap (λ z. cart_ppu_read_val z last' ciram) c_eq
+    ∙ nt_val_name c b0 last' ciram (calm_rendering b0 v rend omega) (split_off b0 v nosplit) hlo hhi refl in
+  let s1 = calm_read_step b0 last' v rend nosplit omega in
+  let b1 : Mmc5 = record b0 { m2_idle = 0; ext = ext'; nt_match_count = 1; last_nt_addr = last' } in
+  let st1 : cart_ppu_read_state c last' ≡ onto c b1 =
+    ap (λ z. cart_ppu_read_state z last') c_eq
+    ∙ (λ i. record c { board = Board.Mmc5 (s1.0 i); vram = s1.1 i })
+    ∙ (λ i. onto c (mmc5_match_read (mmc5_end_read (record b0 { m2_idle = 0; ext = cond (ge i) ext' b.ext }) true false) last'))
+    ∙ (λ i. onto c (match_fresh (record b0 { m2_idle = 0; ext = ext'; split_reached = reached_2_idem edge i }) last' hlo hhi (inl refl) i)) in
+  -- Read 2 (dot 340): nt_match_count 1 -> 2
+  let own2 : mmc5_own_byte b1 v last' false (eqb b.exram_mode 1)
+      ≡ mmc5_own_byte b v last' false (eqb b.exram_mode 1) =
+    own_byte_name b1 v last' (eqb b.exram_mode 1) hcol
+    ∙ sym (own_byte_name b v last' (eqb b.exram_mode 1) hcol) in
+  let v_r2 = ap (λ z. cart_ppu_read_val z last' ciram) st1
+    ∙ nt_val_name c b1 last' ciram (calm_rendering b1 v rend omega) (split_off b1 v nosplit) hlo hhi refl
+    ∙ (λ i. cond (ltb (mmc5_nt_source b last') 2)
+        (get_or ciram (mmc5_nt_source b last' * 1024 + bit_and last' 1023) 0) (own2 i)) in
+  let s2 = calm_read_step b1 last' v rend nosplit omega in
+  let st2 = ap (λ z. cart_ppu_read_state z last') st1
+    ∙ (λ i. record c { board = Board.Mmc5 (s2.0 i); vram = s2.1 i })
+    ∙ (λ i. onto c (mmc5_match_read (mmc5_end_read (record b1 { m2_idle = 0; ext = cond (ge i) ext' ext' }) true false) last'))
+    ∙ (λ i. onto c (match_same (record b1 { m2_idle = 0; ext = ext'; split_reached = reached_2_idem edge i }) last' hlo hhi omega omega refl i)) in
+  (v_r1, v_r2, st2)
+
+-- ============================================================================
+-- Register preservation (`SameTiles`) for `Fives`
+-- ============================================================================
+
+-- Two MMC5 cartridges share everything that affects `Five` (pattern ROM, ExRAM bytes 0..1024,
+-- sprite-size latch 1025, CHR/nametable/fill/ExRAM registers).
+abbrev pub SameTiles : Cart → Cart → Type 0
+SameTiles c k =
+  (b : Mmc5) × (b' : Mmc5) × (c.board ≡ Board.Mmc5 b) × (k.board ≡ Board.Mmc5 b')
+  × (k.rom.chr ≡ c.rom.chr)
+  × (length k.vram ≡ length c.vram)
+  × ((i : ℕ) → i ≢ 1024 → mmc5_vram_byte k.vram i ≡ mmc5_vram_byte c.vram i)
+  × (b'.chr_mode ≡ b.chr_mode)
+  × (b'.chr_lo ≡ b.chr_lo)
+  × (b'.chr_hi_latched ≡ b.chr_hi_latched)
+  × (b'.chr_hi ≡ b.chr_hi)
+  × (b'.exram_mode ≡ b.exram_mode)
+  × (b'.nt_map ≡ b.nt_map)
+  × (b'.fill_tile ≡ b.fill_tile)
+  × (b'.fill_color ≡ b.fill_color)
+
+pub same_tiles_pass : (lines last : ℕ) (c : Cart) (b : Mmc5) →
+  c.board ≡ Board.Mmc5 b → SameTiles c (pass_cart lines last c)
+same_tiles_pass lines last c b is =
+  let c0 : Cart = onto c b in
+  let c_eq : c ≡ c0 = λ i. record c { board = is i } in
+  let on_c0 : SameTiles c0 (pass_cart lines last c0) =
+    ( b, pass_board lines last c.vram b, refl, refl, refl
+    , pass_vram_len lines b c.vram
+    , λ i ne. pass_vram_other lines b c.vram i ne
+    , refl, refl, refl, refl, refl, refl, refl, refl
+    ) in
+  subst (λ z. SameTiles z (pass_cart lines last z)) (sym c_eq) on_c0
+
