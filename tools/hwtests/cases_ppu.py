@@ -116,10 +116,12 @@ def blank_interrupt():
         return loose(s, STEPS).case("BLANK INTERRUPT", name, 9)
 
     for dot in range(-8, 10):
-        yield end(begin((PRE, dot)).to(PRE, dot, 6).do(READY + "sta $2000\n"), "ALLOWED AT THE END %+d" % dot)
+        # One frame later than one might think: the runner's last look at $2002 has cleared the flag of the blank that the
+        # test begins in.
+        yield end(begin((PRE, dot)).to(PRE + 262, dot, 6).do(READY + "sta $2000\n"), "ALLOWED AT THE END %+d" % dot)
     for gap in (0, *range(2, 12)):      # allowed while the flag is up, and then a look, or off and on again
         for what, code in (("LOOK", "bit $2002\n"), ("OFF", "stx $2000\n"), ("OFF AND ON", "stx $2000\nsta $2000\n")):
-            s = begin((250, 0)).to(250, 0, 6).do(READY + "sta $2000\n")
+            s = begin((250, 0)).to(250 + 262, 0, 6).do(READY + "sta $2000\n")
             yield end(s.until(s.t + gap).do(code), "%s %d LATER" % (what, gap))
     for dot in range(-8, 10):
         for what, code in (("LOOK", "bit $2002\n"), ("OFF", "stx $2000\n"), ("ON", "sta $2000\n")):
@@ -242,6 +244,109 @@ def overflow():
         yield s.case("SPRITE OVERFLOW", "CROWD %02d" % n, 9)
 
 
+def heights():
+    """$2000 makes the sprites taller or shorter while the PPU looks for those of the next line, and while it fetches their rows.
+    Row 8 of a sprite is only there if they are tall. https://www.nesdev.org/wiki/PPU_sprite_evaluation"""
+    for name, last in (("SHORT", 0x00), ("TALL", 0x20)):            # behind the search, shown by sprite 0's flag
+        for dot in range(250, 268):
+            s = full_rows(Dots((8, dot), True)).sprites([0, 1, 0, 32] + [255] * 252).put(0x20, 0x2000).on(0x0A)
+            if last:
+                s.put_on(0, 0x2000, 8, 200)
+            s.put_on(last, 0x2000, 8, dot).put_on(0x1E, 0x2001, 8, 300)
+            yield s.to(9, 10).look(0x2002, 0).to(9, 80).look(0x2002, 1).case("SPRITE HEIGHT", "%s AT %d" % (name, dot), 2)
+    for n in (0, 8):            # in the search, shown by the flag for a ninth sprite. Eight others are found at any height.
+        table = [8, 0, 0, 48] * 9 + [255] * 220
+        table[4 * n : 4 * n + 4] = [0, 1, 0, 32]
+        for name, last in (("SHORT", 0x00), ("TALL", 0x20)):
+            for k in range(-7, 3):
+                dot = 66 + n * 8 + k
+                s = full_rows(Dots((8, dot), True)).sprites(table).put(last ^ 0x20, 0x2000).on(0x0A)
+                s.put_on(last, 0x2000, 8, dot).put_on(0x20, 0x2000, 8, 210).look(0x2002, 0)
+                s.to(8, 255).look(0x2004, 1).put(0x1E, 0x2001).to(9, 80).look(0x2002, 2)
+                yield s.case("SPRITE HEIGHT", "%s, SPRITE %d AT %d" % (name, n, dot), 3)
+
+
+def latches():
+    """The byte that the PPU keeps from the last access, where it isn't what the CPU got.
+    https://www.nesdev.org/wiki/PPU_registers#Ports"""
+    for k in range(-2, 3):      # a look at $2002 as each of the sprites' flags changes, then the latch, then again
+        s = full_rows(Dots((0, 127 + k), True)).sprites([0, 1, 0, 48] * 9 + [255] * 220).on()
+        for i, (line, dot) in enumerate(((PRE, -4 + k), (0, 127 + k), (1, 46 + k))):
+            s.to(line, dot).look(0x2002, 3 * i).look(0x2000, 3 * i + 1).look(0x2002, 3 * i + 2)
+        yield s.case("LATCH", "FLAGS %+d" % k, 9)
+    for dot in range(-6, 3):    # the high two bits of a colour come from the latch
+        s = Dots((PRE, dot)).address(0x3F05).put(0x1D, 0x2007).address(0x3F05)
+        yield s.to(PRE, dot).look(0x2002, 0).look(0x2007, 1).case("LATCH", "COLOUR %+d" % dot, 2)
+    # $2007 read once and twice by one opcode. The bytes there are such that the second read gives the same from the memory
+    # as from its address, which consoles may give instead (cases_bus.py).
+    for name, text in (("ONCE", "lda $2007\n"), ("TWICE", "ldx #8\nlda $20FF,x\n")):
+        s = Dots((250, 0)).address(0x2134)
+        for value in (0x5A, 0x35, 0x16, 0x2A):
+            s.put(value, 0x2007)
+        s.address(0x2134).do("bit $2007\n")
+        s.text += text + "sta $0300\n"
+        yield s.look(0x2000, 1).look(0x2002, 2).look(0x2007, 3).look(0x2007, 4).case("LATCH", "$2007 READ %s" % name, 5)
+    # The same with other bytes. What the CPU gets then is an analogue matter in some places, so only the latch counts here.
+    for low, values in ((0x34, (0x5A, 0xC3, 0x16, 0x2A)), (0x34, (0x5A, 0x3C, 0x16, 0x2A)), (0xAA, (0xFF, 0x54, 0x81, 0x7E))):
+        s = Dots((250, 0)).address(0x2100 + low)
+        for value in values:
+            s.put(value, 0x2007)
+        s.address(0x2100 + low).do("bit $2007\n")
+        s.text += "ldx #8\nlda $20FF,x\n"
+        yield s.look(0x2000, 0).look(0x2007, 1).look(0x2007, 2).case("LATCH", "$2007 TWICE, %02X AT %02X" % (values[1], low + 1), 3)
+
+
+def latches_in_picture():
+    """Two reads of $2007 by one opcode while the PPU fetches: what the second gives, and what the latch keeps of it. In odd
+    dots the pins hold an address, in even ones a byte. The tests begin in even dots only: from an odd one, one of the places
+    closes the latch just before the byte comes out of the memory, and what it keeps depends on how fast that chip is.
+    https://www.nesdev.org/wiki/PPU_scrolling#$2007_reads_and_writes"""
+    for line, first in ((100, 64), (100, 258), (100, 322)):
+        for dot in range(first, first + 8, 2):
+            s = Dots((line, dot)).address(0x2B35).on()
+            s.to(line, dot, 2)
+            s.text += "ldx #8\nlda $20FF,x\nsta $0300\n"
+            s.t += 11
+            yield s.look(0x2000, 1).look(0x2002, 2).case("LATCH", "TWICE LINE %d DOT %d" % (line, dot), 3)
+
+
+def last_line():
+    """A colour read as the picture ends. The last two tiles take the address to $3F03, and the PPU shows the backdrop until it
+    stops rendering. Then the latch, the same colour again, and what the read has put into the buffer.
+    https://www.nesdev.org/wiki/PPU_palettes#The_background_palette_hack"""
+    for dot in range(335, 343):
+        s = Dots((239, dot)).address(0x3F00)
+        for value in (0x0C, 0x12, 0x21, 0x17, 0x25):
+            s.put(value, 0x2007)
+        s.address(0x2134).put(0xA6, 0x2007).address(0x2134).do("bit $2007\n").address(0).put_on(0x1E, 0x2001, 239, 220)
+        s.put_on(0x3F, 0x2006, 239, 273).put(1, 0x2006).put_on(0, 0x2000, 239, dot - 12)
+        s.to(239, dot).look(0x2007, 0).look(0x2000, 1).look(0x2007, 2).address(0x2000).look(0x2007, 3)
+        yield s.case("PALETTES", "END OF LINE 239, %d" % dot, 4)
+
+
+def first_line():
+    """A colour read as the PPU begins to fetch again, in line 261, and then the latch.
+    https://www.nesdev.org/wiki/PPU_palettes#Memory_Map"""
+    for dot in range(336, 345):
+        s = Dots((260, dot)).address(0x3F00)
+        for value in (0x0C, 0x12, 0x21, 0x17, 0x25):
+            s.put(value, 0x2007)
+        s.address(0x2134).put(0xA6, 0x2007).address(0x2134).do("bit $2007\n").address(0x3F03).on()
+        yield s.put(0, 0x2000).to(260, dot).look(0x2007, 0).look(0x2000, 1).case("PALETTES", "START OF LINE 261, %d" % (dot - 341), 2)
+
+
+def double_moves():
+    """INC $2006 in the picture: its first write ends a pair, and its second begins the next one while the PPU still copies the
+    address. Around the dots in which the PPU moves X and Y by itself. https://www.nesdev.org/wiki/PPU_glitches"""
+    for dot in (*range(72, 80), *range(248, 258)):
+        s = Dots((0, dot), True).address(0x2301).on()
+        s.put_on(0x25, 0x2005, 0, dot - 15)             # INC finds the $25 in the latch
+        s.text += "inc $2006\n"
+        s.t += 6
+        s.put(0, 0x2001).do("bit $2007\n").look(0x2007, 0).look(0x2007, 1).look(0x2007, 2)
+        yield s.case("SCROLLING", "INC $2006 AT %d" % dot, 3)
+
+
 def scrolls():
     """$2000, $2005 and $2006 written around the dots in which the PPU moves its own address.
     https://www.nesdev.org/wiki/PPU_scrolling"""
@@ -357,5 +462,6 @@ def pictures():
 
 
 def cases():
-    for make in (flags, blank_interrupt, overlaps, odd_frames, hits, overflow, scrolls, colours, random_programs, pictures):
+    for make in (flags, blank_interrupt, overlaps, odd_frames, hits, overflow, heights, latches, latches_in_picture, scrolls,
+                 double_moves, colours, last_line, first_line, random_programs, pictures):
         yield from make()

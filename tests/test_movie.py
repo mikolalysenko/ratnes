@@ -108,6 +108,9 @@ def parse_kv(stdout_bytes):
 
 
 class MovieSha256(unittest.TestCase):
+    """That SHA-256 is right for every input is proved (docs/semantics-movie.md). These run the
+    compiled program."""
+
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)

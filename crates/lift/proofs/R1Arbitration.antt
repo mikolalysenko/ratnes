@@ -7,17 +7,17 @@ from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.cpu.specs.CycleStep use core_pins
 from Rattle.cpu.specs.Cycles use BusOp, Read, Write
 from Rattle.lift.crate.proofs.R1Charges use
-    Block, Trace, grant as issued, keep, spend, stall, starts, stop
+    Block, Trace, bares, grant as issued, keep, spend, stall, starts, stop, swap
 from Rattle.lift.crate.proofs.R1Oam use Silent, credit, next as remaining
 from Rattle.lift.specs.R1 use
-    Beat, LegalInput, Model, Open, Point, Window, beat, boundary, core, final, fresh, grant,
+    Beat, LegalInput, Model, Open, Point, Window, beat, boundary, core, final, fresh,
     granted, log, more, next, ops, owner, retiring, writing
 from Rattle.nes.specs.Dma use dma_step
 from Rattle.nes.specs.MemoryMap use CycleHooks
 from Rattle.nes.types use Input, Nes, dma-BusOwner as BusOwner
 from RattleGenerated.Prelude use
     Bool, List, [], false, length, true, ◌∷◌, ◌≡◌, ◌⊎◌
-from std.List use ◌++◌
+from std.List use append_assoc, ◌++◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌
 
@@ -26,6 +26,21 @@ pins n = core_pins (core n.cpu)
 
 abbrev pub halted : Nes → Type 0
 halted n = owner n ≡ BusOwner.Cpu → ⊥
+
+-- The accesses of the cycles in which the CPU has the bus. `ops` counts a dummy read that a
+-- hold moves in its first held cycle instead, so it can be one read ahead (R1Ahead). Time is
+-- paid for cycle by cycle, so its bounds start from here.
+abbrev pub took : Nes → List BusOp
+took n = granted (owner n) (pins n)
+
+abbrev pub raws : List Beat → List BusOp
+raws [] = []
+raws (x ∷ xs) = took x.a.n ++ raws xs
+
+pub raws-append : (xs ys : List Beat) → raws (xs ++ ys) ≡ raws xs ++ raws ys
+raws-append [] ys = refl
+raws-append (x ∷ xs) ys = ap (λ t. took x.a.n ++ t) (raws-append xs ys)
+    ∙ sym (append_assoc (took x.a.n) (raws xs) (raws ys))
 
 -- The only fields affected by the bus that enter the potential are
 -- parity, OAM active/pending, offset and byte-valid. A CPU write to
@@ -70,7 +85,7 @@ pub record Pay (f : Estimate) (a z : Nes) : Type 0 where
 abbrev Chain : Estimate → Point → List Beat → Point → Type 0
 Chain f a xs b =
     (first : Bool) → (boundary a.n.cpu ≡ true → first ≡ true) →
-    Result first (f a.n (ops xs)) (f b.n []) (length xs) (pins a.n) (ops xs)
+    Result first (f a.n (raws xs)) (f b.n []) (length xs) (pins a.n) (raws xs)
 
 read : (first : Bool) (op : BusOp) (xs : List BusOp) →
     writing op ≡ false → Block first (op ∷ xs)
@@ -91,23 +106,23 @@ dma a z step wait =
 
 extend : (f : Estimate) (a z b : Point) (i : Input) (xs : List Beat) →
     Pay f a.n z.n → Chain f z xs b →
-    Trace false (f z.n (ops xs)) (f b.n []) (length xs) (ops xs) →
+    Trace false (f z.n (raws xs)) (f b.n []) (length xs) (raws xs) →
     Chain f a (beat a i ∷ xs) b
 extend f a z b i xs step tail trace first initial =
     let op = pins a.n in
     let len : length (beat a i ∷ xs) ≡ 1 + length xs = omega in
     let goal : List BusOp → Type 0 = λ ys.
         Result first (f a.n ys) (f b.n []) (1 + length xs) op ys in
-    let out : goal (grant a.n ++ ops xs) = elim (owner-case (owner a.n) op) [
+    let out : goal (took a.n ++ raws xs) = elim (owner-case (owner a.n) op) [
         inl got ↦
-            let eq : grant a.n ++ ops xs ≡ op ∷ ops xs = ap (λ ys. ys ++ ops xs) got.1 in
-            subst goal (sym eq) (issued (step.grant got.0 (ops xs)) trace, read first op (ops xs))
+            let eq : took a.n ++ raws xs ≡ op ∷ raws xs = ap (λ ys. ys ++ raws xs) got.1 in
+            subst goal (sym eq) (issued (step.grant got.0 (raws xs)) trace, read first op (raws xs))
       | inr held ↦
-            let eq : grant a.n ++ ops xs ≡ ops xs = ap (λ ys. ys ++ ops xs) held.1 in
+            let eq : took a.n ++ raws xs ≡ raws xs = ap (λ ys. ys ++ raws xs) held.1 in
             let same = step.holds held.0 in
             let rest = tail first (λ done. initial (same.0 ∙ done)) in
             let block = rest.1 same.1 in
-            subst goal (sym eq) (stall block (step.stall held.0 (ops xs)) rest.0, λ _. block)
+            subst goal (sym eq) (stall block (step.stall held.0 (raws xs)) rest.0, λ _. block)
       ] in
     rw len out
 
@@ -139,7 +154,7 @@ prefix {h} {a} {z} f rules (more {b = c} {xs = xs} {i = i} old valid inside) b y
 
 pub paid : {h : CycleHooks} {m : Model} {prg : List ℕ} (f : Estimate)
     (w : Window h m prg) → Payments f h w.origin → retiring w ≡ true →
-    Trace true (f w.origin.n (ops (log w))) (f (final w).n []) (length (log w)) (ops (log w))
+    Trace true (f w.origin.n (raws (log w))) (f (final w).n []) (length (log w)) (raws (log w))
 paid f w rules done =
     let b = final w in
     let empty : Chain f b [] b = λ first h. (stop, λ _. h done) in
@@ -150,13 +165,15 @@ paid f w rules done =
 
 pub path : {h : CycleHooks} {m : Model} {prg : List ℕ}
     (w : Window h m prg) → Rules h w.origin → retiring w ≡ true →
+    bares (raws (log w)) ≡ bares (ops (log w)) →
     Trace true (credit w.origin.n) (credit (final w).n) (length (log w)) (ops (log w))
-path {h} w rules done =
-    paid (λ n _. credit n) w (λ xs b i past ok.
+path {h} w rules done same =
+    let all = paid (λ n _. credit n) w (λ xs b i past ok.
         let z = (next h b i).n in
         let step = rules xs b i past ok in
         record {
             grant = λ _ _. cpu b.n z step;
             stall = λ hold _. dma b.n z step hold;
             holds = step.holds
-        }) done
+        }) done in
+    swap all (ops (log w)) same

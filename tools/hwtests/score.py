@@ -144,16 +144,18 @@ f . ........ ........
 """
 
 
-def run_ratnes(path, rom, frames, *options, place=None):
-    """Through its `pipe` (docs/pipe-protocol.md): step so many frames, then show the RAM. With a place, the console is the one
-    of the two netlists, on which a write to $2003 can copy rows of OAM."""
+def run_ratnes(path, rom, frames, *options, place=None, start=None):
+    """Through its `pipe` (docs/pipe-protocol.md): step so many frames, then show the RAM. With a place, or a `start` like those in
+    PLACES, the console is the one of the two netlists, on which a write to $2003 can copy rows of OAM."""
+    if place is not None:
+        start = PLACES[place]
     lines = "step_n %d 00 00\npeek 0000 2048\nquit\n" % frames
     with tempfile.TemporaryDirectory() as folder:
         command = [path, "pipe", rom, *options]
-        if place is not None:
+        if start is not None:
             movie = os.path.join(folder, "start.rnm")
             with open(movie, "w") as f:
-                f.write(MOVIE % PLACES[place])
+                f.write(MOVIE % start)
             command += ["--movie", movie, "--oam-addr-copies", "on"]
         out = subprocess.run(command, input=lines.encode(), capture_output=True, timeout=1800)
     for line in out.stdout.decode("latin-1").splitlines():

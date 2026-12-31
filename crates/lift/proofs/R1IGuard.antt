@@ -1,23 +1,30 @@
 -- At an admitted PC the I flag is set. Carry it up to the
 -- final poll on the modes that can change it there. An earlier
 -- update, e.g. the restored P in RTI, may allow IRQ but the
--- resulting boundary then still has I clear.
+-- resulting boundary then still has I clear. CLI, too, may clear I
+-- before its last clock: a CPU that is held at its read does so.
 -- https://www.nesdev.org/wiki/CPU_interrupts
 from Prim.Native.Nat use ℕ
 from Rattle.cpu.specs.CycleStep use
-    Core, IKNmi, IKReset, PhExec, PhFetch, PhInterrupt, exec_clock
-from Rattle.cpu.specs.Interrupts use IntLatches, poll_or_spec, poll_spec
+    Core, CpuPhase, IKNmi, IKReset, PhExec, PhFetch, PhInterrupt, PhJammed, exec_clock, hold_core,
+    hold_p, hold_step
+from Rattle.cpu.specs.Held use i_is_clear
+from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, poll_or_spec, poll_spec
 from Rattle.cpu.specs.Live use LiveCpu, exec_clock_live, finish_live, is_fetch
 from Rattle.cpu.specs.Ops use flag_i
+from Rattle.cpu.specs.RefinementFacts use exec_clock_preserves_mode_op
 from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Held use branch-step, flags-stay, zero
 from Rattle.lift.crate.proofs.R1IMode use early, same
 from Rattle.lift.crate.proofs.R1Select use ExecPhase
 from Rattle.lift.crate.proofs.R1Shadow use last-branch
-from Rattle.lift.crate.proofs.R1Split use exec as by-mode
+from Rattle.lift.crate.proofs.R1Split use exec as by-mode, held
 from Rattle.lift.crate.proofs.R1Sticky use ExecMode
 from RattleGenerated.Prelude use Bool, eqb, false, not, true, ◌&&◌, ◌||◌, ◌≡◌
+from native.Bool use eqb-eq-true_iff
+from std.Bool use false≢true
 from std.Logic use inl, inr
-from std.Path use ap, refl, sym, ◌∙◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
 
 abbrev pub vector : Core → Bool
 vector c = elim c.int_kind [
@@ -28,11 +35,19 @@ gate c = elim c.phase [
     PhInterrupt ↦ not (eqb c.step 0) || not (flag_i c.p) || vector c
   | _ ↦ true ]
 
+-- The instructions that may change I before their last clock.
+abbrev pub ahead : ℕ → ℕ → Bool
+ahead m o = early m || eqb o 53
+
+-- CLI (op 53) is an instruction of one byte.
+abbrev pub Plain : Core → Type 0
+Plain c = c.phase ≡ PhExec → eqb c.op 53 ≡ true → eqb c.mode 0 ≡ true
+
 abbrev pub Guard : LiveCpu → Type 0
 Guard a =
     (gate a.core ≡ true) ×
     (a.core.phase ≡ PhExec →
-        (early a.core.mode ≡ false → flag_i a.core.p ≡ true)
+        (ahead a.core.mode a.core.op ≡ false → flag_i a.core.p ≡ true)
         × (eqb a.core.mode 25 ≡ true → eqb a.core.step 1 ≡ false → a.lat.run_irq ≡ false))
 
 pub finish : (c : Core) (l : IntLatches) →
@@ -43,14 +58,50 @@ finish c l masked = elim (cases-bit l.run_nmi) [
         inl irq ↦ rw (pass, irq) (grind only (masked, irq), λ bad. absurd (grind only bad))
       | inr fetch ↦ rw (pass, fetch) (refl, λ bad. absurd (grind only bad)) ] ]
 
-pub masked : (a : LiveCpu) (d : ℕ) → Guard a → a.core.phase ≡ PhExec →
+-- CLI leaves I clear.
+cleared : (c : Core) (d : ℕ) → eqb c.mode 0 ≡ true → eqb c.op 53 ≡ true →
+    flag_i (exec_clock c d).p ≡ false
+cleared c d mode op =
+    subst (λ (m : ℕ). flag_i (exec_clock (record c { mode = m }) d).p ≡ false)
+        (sym ((eqb-eq-true_iff c.mode 0).0 mode))
+        (subst (λ (o : ℕ). flag_i (exec_clock (record c { mode = 0; op = o }) d).p ≡ false)
+            (sym ((eqb-eq-true_iff c.op 53).0 op)) (i_is_clear c.p))
+
+late-both : (m o : ℕ) → early m ≡ false → eqb o 53 ≡ false → ahead m o ≡ false
+late-both m o mode op = ap (λ b. b || eqb o 53) mode ∙ op
+
+pub masked : (a : LiveCpu) (d : ℕ) → Guard a → Plain a.core → a.core.phase ≡ PhExec →
     is_fetch (exec_clock a.core d).phase ≡ true → flag_i (exec_clock a.core d).p ≡ true →
     flag_i a.core.p ≡ true
-masked a d ok ph end now = elim (cases-bit (early a.core.mode)) [
+masked a d ok plain ph end now = elim (cases-bit (early a.core.mode)) [
     inl changed ↦
         let eq = same a.core d ph (end ∙ sym changed) in
         ap flag_i (sym eq) ∙ now
-  | inr late ↦ (ok.1 ph).0 late ]
+  | inr late ↦ elim (cases-bit (eqb a.core.op 53)) [
+        inl cli ↦ absurd (false≢true (sym (cleared a.core d (plain ph cli) cli) ∙ now))
+      | inr other ↦ (ok.1 ph).0 (late-both a.core.mode a.core.op late other) ] ]
+
+gate-at : (ph : CpuPhase) (c : Core) →
+    let e = record c { phase = ph } in gate (hold_core e) ≡ gate e
+unfolding hold_p hold_step
+gate-at PhInterrupt c = ap (λ b. not b || not (flag_i c.p) || vector c) (zero c.step)
+gate-at PhFetch c = refl
+gate-at PhExec c = refl
+gate-at PhJammed c = refl
+
+op-late : (m o : ℕ) → ahead m o ≡ false → eqb o 53 ≡ false
+op-late m o out = elim (cases-bit (eqb o 53)) [
+    inr other ↦ other
+  | inl cli ↦ absurd (grind only (out, cli)) ]
+
+-- A held cycle keeps the guard: only CLI changes its flags there.
+pub held-vote : (a : LiveCpu) (t : LinesState) → Guard a → Guard (held a t)
+held-vote a t ok =
+    let c = a.core in
+    (gate-at c.phase c ∙ ok.0, λ ph.
+        (λ late. ap flag_i (flags-stay c ph (op-late c.mode c.op late)) ∙ (ok.1 ph).0 late,
+         λ branch later. (ok.1 ph).1 branch
+            (sym (ap (λ s. eqb s 1) (branch-step c ph branch)) ∙ later)))
 
 pub middle : ExecPhase → ExecMode → (a : LiveCpu) (d : ℕ) (l : IntLatches) →
     Guard a → a.core.phase ≡ PhExec → is_fetch (exec_clock a.core d).phase ≡ false →
@@ -59,23 +110,30 @@ pub middle : ExecPhase → ExecMode → (a : LiveCpu) (d : ℕ) (l : IntLatches)
 middle phase mode a d l ok ph busy branch =
     let u = exec_clock a.core d in
     let tag = mode a.core d in
+    let kind = (exec_clock_preserves_mode_op a.core d).1 in
     let rem : u.phase ≡ PhExec = elim (phase a.core d ph) [
         inl work ↦ work | inr end ↦ absurd (grind only (busy, end)) ] in
     (rw rem refl, λ _. (λ late.
-        let no : early a.core.mode ≡ false = ap early (sym tag) ∙ late in
-        let eq = same a.core d ph (busy ∙ sym no) in
+        let no : ahead a.core.mode a.core.op ≡ false =
+            ap (λ m. ahead m a.core.op) (sym tag) ∙ ap (λ o. ahead u.mode o) (sym kind) ∙ late in
+        let slow : early a.core.mode ≡ false = grind only no in
+        let eq = same a.core d ph (busy ∙ sym slow) in
         ap flag_i eq ∙ (ok.1 ph).0 no,
         λ rel _. branch (rw tag at rel)))
 
 pub execute : ExecPhase → ExecMode → (a : LiveCpu) (d : ℕ) →
-    a.core.phase ≡ PhExec → Guard a → Guard (exec_clock_live a.core a.lat d)
-execute phase mode a d ph ok =
+    a.core.phase ≡ PhExec → Plain a.core → Guard a → Guard (exec_clock_live a.core a.lat d)
+execute phase mode a d ph plain-code ok =
     let c = a.core in let u = exec_clock c d in let l = a.lat in
     let vote = poll_spec l c.p in
     let end : is_fetch u.phase ≡ true → Guard (finish_live u vote) = λ done.
-        finish u vote (λ high. grind only (masked a d ok ph done high)) in
+        finish u vote (λ high. grind only (masked a d ok plain-code ph done high)) in
+    let closed : eqb c.mode 25 ≡ true → ahead c.mode c.op ≡ false = λ br.
+        elim (cases-bit (eqb c.op 53)) [
+            inl cli ↦ absurd (grind only (br, plain-code ph cli))
+          | inr other ↦ late-both c.mode c.op (grind only br) other ] in
     let start : eqb c.mode 25 ≡ true → vote.run_irq ≡ false = λ br.
-        let disabled = (ok.1 ph).0 (grind only br) in
+        let disabled = (ok.1 ph).0 (closed br) in
         grind only disabled in
     let voted = (ok.1 ph).1 in
     by-mode Guard c l d
@@ -84,7 +142,7 @@ execute phase mode a d ph ok =
         (λ br late _ _. finish u l (λ _. voted br late))
         (λ br late _ mid. middle phase mode a d l ok ph mid (λ _. voted br late))
         (λ br late last.
-            let disabled = (ok.1 ph).0 (grind only br) in
+            let disabled = (ok.1 ph).0 (closed br) in
             finish u (poll_or_spec l c.p) (λ _. grind only (disabled, voted br late)))
         (λ _. end)
         (λ plain mid. middle phase mode a d l ok ph mid (λ br. absurd (grind only (br, plain))))

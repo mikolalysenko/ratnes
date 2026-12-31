@@ -38,7 +38,8 @@ from Rattle.ppu.specs.Ppu use
 from Rattle.ppu.specs.Registers use
     access_wait, address_step, data_only, decay_steps, in_render_line, loses_second,
     refresh_age_steps, reg_begin_access, reg_begin_body, reg_finish_access, reg_finish_body,
-    reg_inc_v_after_data, reg_misses_set, reg_read, reg_read_data, reg_read_data_body, reg_read_oam_data,
+    reg_follow, reg_inc_v_after_data, reg_is_buffer, reg_locked, reg_misses_set, reg_port_at, reg_port_byte,
+    reg_read, reg_read_data, reg_read_data_body, reg_read_oam_data,
     reg_read_status, reg_refresh_latch, reg_seen, reg_spoil_rows, reg_store, reg_tick_decay,
     reg_oam_addr_body, reg_turn_again,
     reg_write, reg_write_addr, reg_write_data, reg_write_data_body,
@@ -46,7 +47,8 @@ from Rattle.ppu.specs.Registers use
     reg_enters, reg_read_after, reg_steps_only, reg_store_late, reg_take_back, reg_write_after
 from Rattle.ppu.specs.Sprites use
     spr_addr_at_rise, spr_apply_counting_reset, spr_clear_body, spr_clear_step, spr_close_eval,
-    spr_copy_row, spr_copy_step, spr_corrupt_steps, spr_counting_reset_steps, spr_eval_body, spr_eval_last,
+    spr_copy_row, spr_copy_step, spr_corrupt_steps, spr_counting_reset_steps, spr_ctrl_ahead, spr_eval_body,
+    spr_eval_last,
     spr_eval_step, spr_fetch_body, spr_fetch_oam, spr_fetch_oam_body, spr_fetch_step, spr_first_dot,
     spr_evaluates, spr_pulse_oam, spr_pulse_second, spr_pulses, spr_settled_addr, spr_show_secondary, spr_shows_primary, spr_turn_rows,
     spr_in_range, spr_inc_oam2_addr, spr_latch_row, spr_only, spr_pattern_addr, spr_pattern_body, spr_pre_render_body,
@@ -56,7 +58,8 @@ from Rattle.ppu.specs.Sprites use
 from Rattle.ppu.specs.Timing use
     advance_dot_ppu, copy_horizontal, copy_vertical, increment_x, increment_x_v, increment_y, increment_y_v,
     ppu_is_rendering, region_timing
-from Rattle.ppu.types use Ppu, Video, registers-Moment as Moment, timing-RegionTiming as RegionTiming
+from Rattle.ppu.types use
+    Ppu, Video, registers-Moment as Moment, registers-Port as Port, timing-RegionTiming as RegionTiming
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true,
     ◌&&◌, ◌≡◌, ◌||◌
@@ -158,6 +161,19 @@ reg_refresh_latch_keeps_valid_mask p val mask hv hmask =
   refresh_age_steps_keeps_valid 8 0 mask
     (record p { io_latch = bit_or (bit_and p.io_latch (255 - bit_and mask 255)) (bit_and val mask) })
     (hlat, hv.1, hv.2, hv.3, hv.4, hv.5, hv.6, hv.7)
+
+-- What the latch follows at the end of a dot is a byte: OAM's, the buffer's or the sprites' two flags.
+reg_follow_keeps_valid : (p : Ppu) → PpuByteValid p → PpuByteValid (reg_follow p)
+reg_follow_keeps_valid p hv =
+  let what = p.latch_follows in
+  let p1 = record p { latch_follows = 0 } in
+  let hit = cond p.sprite0_hit (cond (eqb what 3) (bit_and p.io_latch 64) 64) 0 in
+  let over = cond p.sprite_overflow 32 0 in
+  cond-p (eqb what 1) _ _ PpuByteValid
+    (reg_refresh_latch_keeps_valid_val p1 p.spr.oam_read_latch 255 hv hv.5)
+    (cond-p (eqb what 4) _ _ PpuByteValid
+      (reg_refresh_latch_keeps_valid_val p1 p.read_buffer 255 hv hv.1)
+      (reg_refresh_latch_keeps_valid_mask p1 (bit_or hit over) 96 hv omega))
 
 decay_steps_keeps_valid :
   (n i : ℕ) (p : Ppu) → PpuByteValid p → PpuByteValid (decay_steps n i p)
@@ -563,22 +579,33 @@ reg_write_data_valid p byte moment c hp hc hb hbyte =
   let hr = reg_write_data_body_valid p byte moment c hp hc hb hbyte in
   (data-frame p (reg_write_data_body p byte moment c).0 hp hr.0, hr.1, hr.2)
 
+-- What `$2007` shows on the pins is a byte.
+port-lt :
+  (p : Ppu) (port : Port) (high : ℕ) → p.read_buffer < 256 → high < 256 → reg_port_byte p port high < 256
+unfolding reg_port_byte
+port-lt _ Port.Buffer _ hbuffer _ = hbuffer
+port-lt p Port.Backdrop high _ hhigh =
+  bit_or_lt_256 high _ hhigh (bit_and_lt_right (read_color p.palette 16128 p.mask) 63 256 omega)
+port-lt p Port.Colour high _ hhigh =
+  bit_or_lt_256 high _ hhigh (bit_and_lt_right (read_color p.palette (bit_and p.v 16383) p.mask) 63 256 omega)
+
 reg_read_data_body_valid :
   (p : Ppu) (moment : Moment) (c : Cart) →
   PpuByteValid p → CartByteValid c → Ranged c.board →
   PcnOk (reg_read_data_body p moment c)
 unfolding reg_read_data_body
 reg_read_data_body_valid p moment c hp hc hb =
-  let addr = bit_and p.v 16383 in
+  let shown = reg_port_at p moment.missed in
+  let taken = reg_port_at p (moment.missed + 1) in
+  let kept = reg_port_at p (cond (ltb moment.missed moment.starts) moment.starts moment.missed + 1) in
+  let buffer = reg_is_buffer shown || reg_is_buffer taken in
+  let open_ = cond buffer p.read_buffer p.io_latch in
+  let high = bit_and open_ 192 in
+  let hhigh : high < 256 = bit_and_lt_right open_ 192 256 omega in
   let hb1 = reg_begin_access_valid p (access_wait moment) moment c hp hc hb in
-  let palette = leb 16128 addr && p.memories_readable && not (ppu_is_rendering p) in
-  let color = read_color p.palette addr p.mask in
-  let ret = cond palette (bit_or (bit_and p.io_latch 192) (bit_and color 63)) p.read_buffer in
-  let hret : ret < 256 = cond-p palette _ _ Lt256
-    (bit_or_lt_256 _ _ (bit_and_lt_right p.io_latch 192 256 omega) (bit_and_lt_right color 63 256 omega))
-    hp.1 in
-  (reg_refresh_latch_keeps_valid_val (reg_begin_access p (access_wait moment) moment c).0 ret (cond palette 63 255) hb1.0 hret,
-   hb1.1, hb1.2, hret)
+  (reg_refresh_latch_keeps_valid_val (reg_begin_access p (access_wait moment) moment c).0
+     (reg_port_byte p kept high) (cond (buffer || reg_is_buffer kept) 255 63) hb1.0 (port-lt p kept high hp.1 hhigh),
+   hb1.1, hb1.2, port-lt p taken high hp.1 hhigh)
 
 pub reg_read_data_ranged_lt :
   (p : Ppu) (moment : Moment) (c : Cart) →
@@ -643,18 +670,18 @@ reg_write_oam_data_keeps_valid p byte moment hp hbyte =
 reg_write_scroll_keeps_valid :
   (p : Ppu) (byte before : ℕ) (moment : Moment) →
   PpuByteValid p → PpuByteValid (reg_write_scroll p byte before moment)
-reg_write_scroll_keeps_valid p _ _ _ hp = cond-p p.warming_up _ _ PpuByteValid hp hp
+reg_write_scroll_keeps_valid p _ _ moment hp = cond-p (reg_locked p moment) _ _ PpuByteValid hp hp
 
 reg_write_mask_keeps_valid :
   (p : Ppu) (byte before : ℕ) (moment : Moment) →
   PpuByteValid p → PpuByteValid (reg_write_mask p byte before moment)
-reg_write_mask_keeps_valid p _ _ _ hp = cond-p p.warming_up _ _ PpuByteValid hp hp
+reg_write_mask_keeps_valid p _ _ moment hp = cond-p (reg_locked p moment) _ _ PpuByteValid hp hp
 
 reg_write_addr_keeps_valid :
   (p : Ppu) (byte before : ℕ) (moment : Moment) →
   PpuByteValid p → PpuByteValid (reg_write_addr p byte before moment)
-reg_write_addr_keeps_valid p _ _ _ hp =
-  cond-p p.warming_up _ _ PpuByteValid hp (cond-p (not p.w) _ _ PpuByteValid hp hp)
+reg_write_addr_keeps_valid p _ _ moment hp =
+  cond-p (reg_locked p moment) _ _ PpuByteValid hp (cond-p (not p.w) _ _ PpuByteValid hp hp)
 
 reg_store_valid :
   (p : Ppu) (addr byte : ℕ) (c : Cart) →
@@ -686,12 +713,14 @@ reg_finish_body_valid p c hp hc hb =
   let hp1 : PpuByteValid p1 = (hp.0, hp.1, hp.2, hp.3, hp.4, hp.5, hlow, hp.7) in
   let val = cart_ppu_read_val c addr p1.ciram in
   let hval : val < 256 = val-ok c addr p1.ciram hc hb hp.2 in
+  let held = cond p.warming_up 0 val in
+  let hheld : held < 256 = cond-p p.warming_up 0 val Lt256 omega hval in
   let w = reg_store p1 (cond (leb 16128 bus) bus addr) p1.io_latch c in
   let hw : PcValid w = reg_store_valid p1 (cond (leb 16128 bus) bus addr) p1.io_latch c hp1 hc hb hp.0 in
   cond-p (eqb p.ppudata_read_pending 1) _ _ PcValid
-    (reg_inc_v_after_data_ranged_keeps_valid (record p1 { read_buffer = val; bus_data = val })
+    (reg_inc_v_after_data_ranged_keeps_valid (record p1 { read_buffer = held; bus_data = val })
       (cart_ppu_read_state c (bit_and addr 16383))
-      (hp.0, hval, hp.2, hp.3, hp.4, hp.5, hlow, hval)
+      (hp.0, hheld, hp.2, hp.3, hp.4, hp.5, hlow, hval)
       (read-valid c (bit_and addr 16383) hc hb) (read-board c (bit_and addr 16383) hb))
     (cond-p (eqb p.ppudata_read_pending 7) _ _ PcValid
       (reg_inc_v_after_data_ranged_keeps_valid w.0 w.1 hw.0 hw.1 hw.2)
@@ -765,7 +794,8 @@ spr_eval_body_keeps_valid p dot hp =
   let judged = p.spr.oam_read_latch in
   let at = bit_and p.spr.oam2_addr 31 in
   let shows = p.spr.oam2_overflow || p.spr.eval_end in
-  let hit = eqb p.spr.eval_copy_step 0 && not p.spr.eval_end && spr_in_range p.scanline judged p.ctrl_out in
+  let hit = eqb p.spr.eval_copy_step 0 && not p.spr.eval_end
+    && spr_in_range p.scanline judged (spr_ctrl_ahead p) in
   let copies = hit || not (eqb p.spr.eval_copy_step 0) in
   let p1 = record p { spr = record p.spr {
     oam_read_latch = cond shows (get_or p.spr.secondary_oam at 0) judged;
@@ -929,7 +959,7 @@ reg_write_with_bus_ranged_keeps_valid p reg byte prev_bus moment c hp hc hb hbyt
   let hp1 : PpuByteValid p1 = reg_refresh_latch_keeps_valid_val p byte 255 hp hbyte in
   let r = bit_and reg 7 in
   cond-p (eqb r 0) _ _ PcValid
-    (cond-p p1.warming_up _ _ PpuByteValid hp1 hp1, hc, hb)
+    (cond-p (reg_locked p1 moment) _ _ PpuByteValid hp1 hp1, hc, hb)
     (cond-p (eqb r 1) _ _ PcValid
       (reg_write_mask_keeps_valid p1 byte prev_bus moment hp1, hc, hb)
       (cond-p (eqb r 3) _ _ PcValid
@@ -1348,9 +1378,8 @@ ppu_end_dot_valid :
   (p : Ppu) (addr : ℕ) (c : Cart) → PpuByteValid p → CartByteValid c → Ranged c.board →
   PcValid (ppu_end_dot p addr c)
 ppu_end_dot_valid p addr c hp hc hb =
-  let q = cond (ltb 0 p.latch_follows) (reg_refresh_latch p p.spr.oam_read_latch 255) p in
-  let hq : PpuByteValid q = cond-p (ltb 0 p.latch_follows) _ _ PpuByteValid
-    (reg_refresh_latch_keeps_valid_val p p.spr.oam_read_latch 255 hp hp.5) hp in
+  let q = cond (ltb 0 p.latch_follows) (reg_follow p) p in
+  let hq : PpuByteValid q = cond-p (ltb 0 p.latch_follows) _ _ PpuByteValid (reg_follow_keeps_valid p hp) hp in
   let shows = eqb p.v_copy_delay 1 && not (ppu_is_rendering p) in
   let bus = bit_and p.t 16383 in
   ((hq.0, hp.1, hp.2, hp.3, hp.4, hp.5, hp.6, hp.7),
@@ -1425,7 +1454,7 @@ ppu_take_pins_valid p settled hp =
       (cond-p settled _ _ Lt256
         (bit_or_lt_256 _ _ (bit_and_lt_right p.bus_data 254 256 omega) (bit_and_lt_right p.addr_latch 1 256 omega))
         hp.6) in
-  (reg_refresh_latch_keeps_valid_val p (ppu_take_pins p settled).1 255 hp hbyte, hbyte)
+  (reg_refresh_latch_keeps_valid_val p p.read_buffer 255 hp hp.1, hbyte)
 
 pub ppu_reset_keeps_valid : (p : Ppu) → PpuByteValid p → PpuByteValid (ppu_reset p)
 ppu_reset_keeps_valid p hp =

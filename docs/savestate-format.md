@@ -6,9 +6,10 @@ integers are little-endian. Booleans are encoded as a single byte (`0` = `false`
 `1` = `true`); any other byte is rejected on load. `Option<T>` values are encoded
 as a tag byte (`0` = `None`, `1` = `Some` followed by `T`).
 
-Format version: **`24`** (`nes::FORMAT_VERSION`).
+Format version: **`25`** (`nes::FORMAT_VERSION`).
 
 Changelog:
+- Version `25`: added `copy_lets` (`u16`) to `PPU\0` behind `v_copy_delay`, in `save` and `key`: what a second write to `$2006` in a row finds of the copy that has just ended. `latch_follows` goes up to 4, for what the PPU's latch follows, and bit 15 of the sprites' `fetch_row` says that the sprite isn't on the line.
 - Version `24`: two fields of `PPU\0` hold more, in `save` and `key`. `v_copy_delay` goes up to 5, since the two dots after a copy from `$2006` count too, and the bits 2 to 5 of `addr_held` are the wait for the pulse of a write to `$2004` that ends while the PPU renders.
 - Version `23`: `dma.prev_read` in `CONS` became `dma.last_access` with a third case, in `save` and `key`: the byte in OAM that a write to `$2004` replaced in the cycle before, which the PPU's late store may still change.
 - Version `22`: added `last_byte` (`bool`) to `APU\0` at the end of the DMC, in `save` and `key`: whether the byte that a stopped channel may still get is the sample's last. After it `unseen` (`bool`): whether the byte in the buffer came too late for the output unit's next clock.
@@ -51,6 +52,13 @@ Changelog:
 > legacy host-facing counters, `ports.polled`, `ppu.power_on_oam`,
 > `ppu.power_on_palette`, `ppu.power_on_vblank`, or
 > `ppu.power_on_sprite_overflow`.
+
+Part of this is proved. `Nes::save` and `Nes::key` append exactly the bytes that
+[`crates/nes/specs/StateCodec.antt`](../crates/nes/specs/StateCodec.antt) writes down, and two
+machines with the same ROM and equal keys are equal in every field but the ones named above; with
+equal savestates they are equal in every field. The theorems assume that each of the cartridge's
+memories is under 4 GiB and that the two bits of the CPU's status byte that no flag owns stand as
+the CPU keeps them. That the fields left out change nothing later on is tested, not proved.
 
 Every state struct (`Nes`, `Cpu`, `Ppu`, `Apu`, `Cart` and everything inside
 them) derives `Clone`, `PartialEq`, and `Eq`. Forking a state is `nes.clone()`.
@@ -158,7 +166,7 @@ Owner: `crates/ppu/src/state.rt`.
 5. `latch_decay_dots`: `u64`
 6. *(save only)* `power_on_oam`: `[u8; 256]`, `power_on_palette`: `[u8; 32]`, `power_on_vblank`: `bool`, `power_on_sprite_overflow`: `bool`
 7. `warmup_enabled`: `bool`, `oam_prerender_copy`: `bool`, `reset_wired`: `bool`, `memories_readable`: `bool`, `skips_dot`: `bool`, `restart_dot`: `u8`, `slow_rise`: `bool`
-8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_WAIT_MAX`), `v_copy_delay` (`<= V_COPIED`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_PENDING_MAX`), `latch_follows` (`<= 1`), `ctrl_out`, `mask_out`, `out_wait` (`<= 2`), `io_latch`, `latch_age` (`[u64; 8]`)
+8. Registers: `ctrl`, `mask`, `rendering_active` (`bool`), `mask_next_active` (`bool`), `mask_delay` (`<= MASK_WAIT_MAX`), `v_copy_delay` (`<= V_COPIED`), `copy_lets` (`u16 <= 0x7FFF`), `oam_addr`, `v` (`u16 <= 0x7FFF`), `t` (`u16 <= 0x7FFF`), `fine_x` (`<= 7`), `w` (`bool`), `read_buffer`, `addr_latch`, `bus_data`, `ppudata_read_pending` (`<= PPUDATA_PENDING_MAX`), `latch_follows` (`<= FOLLOWS_BUFFER`), `ctrl_out`, `mask_out`, `out_wait` (`<= 2`), `io_latch`, `latch_age` (`[u64; 8]`)
 9. Flags: `vblank`, `sprite0_hit`, `sprite_overflow`, `sprite_overflow_pending`, `suppress_vbl`, `suppress_nmi`, `odd_frame`, `warming_up` (all `bool`)
 10. Background (`BgState`): `latch_nt`, `latch_at`, `latch_lo`, `latch_hi`, `shift_pat_lo`, `shift_pat_hi`, `shift_at_lo`, `shift_at_hi` (last four `u16`), `early` (`bool`), `was_on` (`bool`), `next_access` (`<= 12`), `addr_high` (`<= 63`)
 11. Sprites (`SpriteState`): `secondary_oam` (`[u8; 32]`), `oam2_addr` (`<= 31`), `oam2_overflow` (`bool`), `eval_copy_step` (`<= 3`), `eval_end` (`bool`), `sprite0_in_next` (`bool`), `oam_read_latch`, `eval_from`, `eval_copies` (`bool`), `addr_held` (`u8`: in bits 0 and 1 what a write to `$2003` holds, `0` to `2`, and `3` counts as `0`; in bit 2 that the pulse of a write to `$2004` comes in this dot, and in bits 3 to 5 in one of the next three), `addr_copies` (`bool`), `fetch_tile`, `fetch_attr`, `fetch_row` (`u16`), `pat_lo` (`[u8; 8]`), `pat_hi` (`[u8; 8]`), `attr` (`[u8; 8]`), `x` (`[u8; 8]`), `is_zero` (`[bool; 8]`), `active` (`[bool; 8]`), `counting_reset_pending` (`bool`), `row_turns` (`bool`)
@@ -232,7 +240,8 @@ States of other boards are as they were, and so is the format's version.
 ## State Hash (`crates/search`)
 
 `search::hash128(bytes)` computes **MurmurHash3_x64_128** (Austin Appleby,
-2011, seed `0`, SMHasher verification checksum `0x6384BA69`).
+2011, seed `0`, SMHasher verification checksum `0x6384BA69`). That it does so for every
+input is proved against [`Murmur.antt`](../crates/search/specs/Murmur.antt).
 
 It is a fast, **non-cryptographic** 128-bit hash for in-memory hash tables.
 Two distinct keys can collide. An exhaustive search MUST compare the full key

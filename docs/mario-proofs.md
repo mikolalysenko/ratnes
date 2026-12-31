@@ -113,7 +113,7 @@ invariants can quotient them away with zero soundness loss.
 - `SeenTable::insert` compares full canonical byte keys on every hash hit (`crates/search/proofs/TableFunctional.antt`); a MurmurHash3 collision can never merge two distinct machine keys.
 - The savestate codecs (`save`, `key`, `load`) of the APU (unconditional on every reachable state), cartridge, and CPU are proved to round-trip with injective keys; `.rnm` and FM2 movie formats both carry proved round-trip theorems (`crates/movie/proofs/`).
 - All `93` specified PPU functions (`74` machine + `19` codec) match their AnTT specification (`crates/ppu/specs/`, [semantics-ppu.md](semantics-ppu.md)), with `20+` proved theorem groups: NTSC frames take exactly `89,342` dots (`89,341` on odd skip), VBlank sets strictly at `(241, 1)` once per frame, NMI rises/falls only through the documented hardware paths, and warm-up locks `$2000`.
-- `crates/cpu` specifies and proves all **256 / 256 opcodes** (151 official + 105 unofficial/JAM/unstable), exact bus pins for all 256 opcodes, interrupt polling and vector hijacking, stalled-run grant equivalence, and core byte-range preservation (`crates/nes` lifts byte-range preservation across `cycle_spec` on NROM), alongside a standalone zero-Mathlib Lean 4 export passing `51,200 / 51,200` SingleStepTests cases ([lean.md](lean.md)).
+- `crates/cpu` specifies and proves all **256 / 256 opcodes** (151 official + 105 unofficial/JAM/unstable), exact bus pins for all 256 opcodes, interrupt polling and vector hijacking, stalled-run grant equivalence (what a held read changes included), and core byte-range preservation (`crates/nes` lifts byte-range preservation across `cycle_spec` on NROM), alongside a standalone zero-Mathlib Lean 4 export passing `51,200 / 51,200` SingleStepTests cases ([lean.md](lean.md)).
 
 **Theorem 6 — End-to-End Console Reduction (`R1`) & Proved Checker (`R3`) (`Proved` on `main`: `crates/lift/proofs/{R1Console,CertCheckProofs}.antt`, [semantics-r1.md](semantics-r1.md), [semantics-lift.md](semantics-lift.md))**
 - **Theorem R3 (Executable byte-level verifier):** `verify_certificate_claim(prg, bytes)` and `verify_certificate_bytes(prg, bytes)` tie the raw little-endian file bytes directly to the theorem's bound, flags, clock mode, PRG length, and strictly ascending goal addresses, proving:
@@ -127,12 +127,12 @@ $$\text{verify\_certificate\_bytes}(\text{prg}, \text{bytes}) \equiv \text{Ok}(T
 
 ### B. Established & Measured on *Super Mario Bros.* Today
 
-**Statement 7 — Machine-Checked Full-Console Lower Bound (`≥ 2,051` Frames from Start for Any Shift Registers) (`Proved` in `R1Console` and `R1Shifted` + CI-checked `liftcheck`: [semantics-lift.md](semantics-lift.md), [semantics-r1.md](semantics-r1.md))**
-The [2,051-frame check](optimality.md#the-2051-frame-check) combines 152 frames
-of enumeration and a further 1,899 frames of contracts, which cover all of World 1-1 and the first two sections of 1-2. The proof-checked
+**Statement 7 — Machine-Checked Full-Console Lower Bound (`≥ 2,192` Frames from Start for Any Shift Registers) (`Proved` in `R1Console` and `R1Shifted` + CI-checked `liftcheck`: [semantics-lift.md](semantics-lift.md), [semantics-r1.md](semantics-r1.md))**
+The [2,192-frame check](optimality.md#the-2192-frame-check) combines 152 frames
+of enumeration and a further 2,040 frames of contracts, which cover all of World 1-1 and the first eight sections of 1-2. The proof-checked
 `liftcheck` accepted it for all 65,536 initial shift-register pairs.
-That leaves **1,338 frames** to [Elián’s replay](optimality.md#the-3389-frame-replay)
-and **15,775 frames** to the axe finish.
+That leaves **1,197 frames** to [Elián’s replay](optimality.md#the-3389-frame-replay)
+and **15,634 frames** to the axe finish.
 The step from the certificate to a console with any shift registers is
 `R1Shifted.lower`, proved on 29 December 2026. The theorem cited here before,
 `R1Segment.lower`, has that step only for a finish at the axe. No
@@ -221,13 +221,13 @@ $$\Delta f_{\text{stage}} \;\ge\; \Delta f_{\text{phys}} + \big((\phi_0 - \Delta
 *(In `8-4`, touching the axe enters victory mode directly without waiting for the 21-frame bus;
 pipes within a level also bypass the 21-step wait.)*
 
-**Target 14 — Scaling from `T = 2051` to a Full-Game Certificate (`Proved` pipeline; `Target` play-phase certificate: [optimality.md](optimality.md), [semantics-r1.md](semantics-r1.md), [semantics-lift.md](semantics-lift.md))**
+**Target 14 — Scaling from `T = 2192` to a Full-Game Certificate (`Proved` pipeline; `Target` play-phase certificate: [optimality.md](optimality.md), [semantics-r1.md](semantics-r1.md), [semantics-lift.md](semantics-lift.md))**
 The reduction pipeline itself is now **proved and discharged on `main`**:
 
 - **Theorem R1 (`R1Console.lower`, `R1Console.exact`, `R1Choices.span`, `R1Interval.checked`/`tight`, `R1Boundary` — `Proved` on `main`, zero `Chips` premise):**
   discharged from `crates/{cpu,ppu,cart,nes}` contracts; `R1Choices.span` covers both initial PPU status flags, arbitrary CIRAM/nametable RAM, OAM, palette, the APU's GET/PUT phase and the PPU's whole-dot lead (`CPU` RAM remains filled with `0`; `struct PowerOn` in `crates/nes/src/lib.rt` carries the GET/PUT phase and the dot lead as `get_first` and `dot_offset`, but not yet the PPU flags or memories). `R1Boundary` (`R233`) further separates ordinary progress pricing (`Within`) from first-exit pricing (`Distance`) to give unconditional `GameBoundSafe` + `DmcSilentBound` at $\min(T_{\text{safe}}, T_{\text{exit}})$ with no obligations past the exit — and conservative `KIND_ZERO` boundary cuts (`R232`) allow the certificate to stop at an unproved corruption boundary or combine it with a post-exit bound $T_{\text{exit}} + T_{\text{post}}(E \to \text{Victory})$ (proving unexploitability when $T_{\text{post}} = \infty$ or $T_{\text{exit}} + T_{\text{post}} \ge 17{,}826$).
 - **Theorem R3 (`RLFT v1`, `v2`, and `v3`, plus proved contract books / `--joint` — `Proved` on `main`, byte-level parser contracts closed):**
-  **RLFT v3** (`e98f6a5`, `PotV3Thm.antt`) is proved sound on `main` with rational slopes, two-slot `COMB_ADD`/`COMB_MAX`, periodic 21-frame `GridTrack` rounding, and freeze-aware `GF_FREEZE` rounding, alongside proved **book-of-contracts** and **`--joint`** multi-book rely-guarantee verification (`TypedJoint.antt`, `TypedPass.antt`, [semantics-lift.md](semantics-lift.md)), and proved **gates** between files of books (`TypedGate.antt`, `RingGate.antt`: by induction on the length of the run). In packed V1 form, CI proof-checked `liftcheck` (run `50776528171`) has accepted **`T = 168` frames on the `from-start` clock for any initial shift registers** (`R314`, `17,484.2 s`, `15,718,281` members; gap `17,658` frames to `17,826`; full milestone log in [optimality.md](optimality.md)); a [composed certificate](optimality.md#the-2051-frame-check) has since given **`T = 2051`**. Remaining work for play-phase certificates (`2051 → T*`): encode routine contracts and gameplay invariants for the proved `--joint` / RLFT v3 checker, composed at proved checkpoints, alongside relational memory-safety / boundary-exit bounds.
+  **RLFT v3** (`e98f6a5`, `PotV3Thm.antt`) is proved sound on `main` with rational slopes, two-slot `COMB_ADD`/`COMB_MAX`, periodic 21-frame `GridTrack` rounding, and freeze-aware `GF_FREEZE` rounding, alongside proved **book-of-contracts** and **`--joint`** multi-book rely-guarantee verification (`TypedJoint.antt`, `TypedPass.antt`, [semantics-lift.md](semantics-lift.md)), and proved **gates** between files of books (`TypedGate.antt`, `RingGate.antt`: by induction on the length of the run). In packed V1 form, CI proof-checked `liftcheck` (run `50776528171`) has accepted **`T = 168` frames on the `from-start` clock for any initial shift registers** (`R314`, `17,484.2 s`, `15,718,281` members; gap `17,658` frames to `17,826`; full milestone log in [optimality.md](optimality.md)); a [composed certificate](optimality.md#the-2192-frame-check) has since given **`T = 2192`**. Remaining work for play-phase certificates (`2192 → T*`): encode routine contracts and gameplay invariants for the proved `--joint` / RLFT v3 checker, composed at proved checkpoints, alongside relational memory-safety / boundary-exit bounds.
 
 **Target 15 — Global Optimality of *Super Mario Bros.* (`Ultimate Goal`)**
 In AnTT-style notation over the completed console specification:
@@ -320,12 +320,12 @@ flowchart BT
         R["crates/exact Direct.Answer (NO CPU premise) ✓"]
     end
 
-    subgraph Game["Layer 3 · Discharged R1, Verified R3 (v1–v3 + --joint Books, T=2051) & Potential"]
+    subgraph Game["Layer 3 · Discharged R1, Verified R3 (v1–v3 + --joint Books, T=2192) & Potential"]
         G1["+1px W1-1 local bound (6f, CI binary, no CPU hyp) ✓"]
         G2["Theorem R1: R1Console & R1Boundary ✓\n(Discharged on main; all 65,536 shifts + checkpoints)"]
-        G4["Theorem R3: liftcheck RLFT v1–v3 + --joint Books ✓\n(liftcheck 968f8814 accepted 2051f for all shifts\nany finish [2051, 3389], axe [2051, 17826])"]
+        G4["Theorem R3: liftcheck RLFT v1–v3 + --joint Books ✓\n(liftcheck 6e6385a5 accepted 2192f for all shifts\nany finish [2192, 3389], axe [2192, 17826])"]
         G3["Play-Phase Potential & Attacks (Measured)\nold potential refuted, in repair · 3.99B attack steps"]
-        Certificate["Symbolic --joint / RLFT v3 play certificate\n(2051 → T*)"]
+        Certificate["Symbolic --joint / RLFT v3 play certificate\n(2192 → T*)"]
         U1["Upper Bound Witnesses\nany finish · Elián, 3,389f ✓\naxe: TAS #1715, 17,826f / 17,809 L-steps ✓"]
     end
 

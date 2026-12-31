@@ -1,0 +1,279 @@
+-- `ops` counts a dummy read that a hold moves in its first held cycle, and `raws` takes it when
+-- the CPU has the bus again. Between the two cycles the count is ahead of the bus by one read,
+-- and at the end of an operation it never is.
+-- docs/semantics-cpu.md, "What a held read does"
+-- https://www.nesdev.org/wiki/DMA
+from Prim.Native.Nat use ℕ
+from Rattle.cpu.specs.CycleStep use Core, bus_write, hold_core, hold_moved, hold_moves
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.types use Pins
+from Rattle.lift.crate.proofs.R1Arbitration use halted, pins, raws, raws-append, took
+from Rattle.lift.crate.proofs.R1Charges use bare, bares, bares-append
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
+from Rattle.lift.crate.proofs.R1Moves use first-move, moved-read, moves-once, moves-read
+from Rattle.lift.crate.proofs.R1Ram use ops-append
+from Rattle.lift.crate.proofs.R1Ready use bit, op, split, unmoved
+from Rattle.lift.specs.R1 use
+    Beat, LegalInput, Model, Open, Point, Window, beat, boundary, core, counted, final, fresh, grant,
+    granted, log, more, next, ops, owner, retiring, writing
+from Rattle.nes.specs.MemoryMap use CycleHooks
+from Rattle.nes.types use Input, Nes, dma-BusOwner as Owner
+from RattleGenerated.Prelude use Bool, List, [], cond, false, true, ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from std.Bool use false≢true
+from std.List use append-nil, ◌++◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌
+
+-- The CPU has been held at a dummy read, and the address on the pins is the corrected one.
+abbrev pub moved : Nes → Bool
+moved n = hold_moved (core n.cpu)
+
+-- If the CPU is held in this cycle, the address moves.
+abbrev pub moves : Nes → Bool
+moves n = hold_moves (core n.cpu)
+
+-- What one cycle does to such a read.
+pub record Motion (a z : Nes) : Type 0 where
+    pub fresh : owner a ≡ Owner.Cpu → moved z ≡ false
+    pub still : halted a → core z.cpu ≡ hold_core (core a.cpu)
+    pub first : moves a ≡ true → (owner a ≡ Owner.Cpu) ⊎ (owner a ≡ Owner.HaltRepeat)
+    pub load : halted a → writing (pins a) ≡ false
+
+-- The four kinds of cycles: an access that counts at once, the late one of a read that counted
+-- before, the first held cycle of such a read, and every other held cycle.
+pub data Turn (a z : Nes) : Type 0 where
+    own : owner a ≡ Owner.Cpu → moved a ≡ false → moved z ≡ false → Turn a z
+    late : owner a ≡ Owner.Cpu → moved a ≡ true → moved z ≡ false → writing (pins a) ≡ false → Turn a z
+    early : owner a ≡ Owner.HaltRepeat → moves a ≡ true → moved a ≡ false → moved z ≡ true →
+        writing (pins a) ≡ false → Turn a z
+    waits : halted a → moves a ≡ false → moved z ≡ moved a → Turn a z
+
+pub turn : (a z : Nes) → Motion a z → Turn a z
+turn a z m = elim (split (owner a)) [
+    inl go ↦ elim (cases-bit (moved a)) [
+        inl on ↦ late go on (m.fresh go) (sym (bit (pins a)) ∙ moved-read (core a.cpu) on)
+      | inr off ↦ own go off (m.fresh go) ]
+  | inr hold ↦
+      let after : moved z ≡ (moves a || moved a) =
+          ap hold_moved (m.still hold) ∙ moves-once (core a.cpu) in
+      elim (cases-bit (moves a)) [
+        inl on ↦
+          let rep : owner a ≡ Owner.HaltRepeat = elim (m.first on) [
+              inl go ↦ absurd (hold go) | inr repeat ↦ repeat ] in
+          early rep on (first-move (core a.cpu) on) (after ∙ ap (λ b. b || moved a) on) (m.load hold)
+      | inr off ↦ waits hold off (after ∙ ap (λ b. b || moved a) off) ] ]
+
+-- ---- What each of them counts ----
+
+pub counts-own : (n : Nes) → owner n ≡ Owner.Cpu → moved n ≡ false → grant n ≡ [ pins n ]
+counts-own n go off = ap (λ o. granted (counted o (core n.cpu)) (pins n)) go
+    ∙ ap (λ b. granted (cond b Owner.HaltRepeat Owner.Cpu) (pins n)) off
+
+pub counts-late : (n : Nes) → owner n ≡ Owner.Cpu → moved n ≡ true → grant n ≡ []
+counts-late n go on = ap (λ o. granted (counted o (core n.cpu)) (pins n)) go
+    ∙ ap (λ b. granted (cond b Owner.HaltRepeat Owner.Cpu) (pins n)) on
+
+pub counts-early : (n : Nes) → owner n ≡ Owner.HaltRepeat → moves n ≡ true → grant n ≡ [ pins n ]
+counts-early n rep on = ap (λ o. granted (counted o (core n.cpu)) (pins n)) rep
+    ∙ ap (λ b. granted (cond b Owner.Cpu Owner.HaltRepeat) (pins n)) on
+
+nothing : (o : Owner) (c : Core) (x : BusOp) → (o ≡ Owner.Cpu → ⊥) → hold_moves c ≡ false →
+    granted (counted o c) x ≡ []
+nothing Owner.Cpu c x bad _ = absurd (bad refl)
+nothing Owner.HaltRepeat c x _ off =
+    ap (λ b. granted (cond b Owner.Cpu Owner.HaltRepeat) x) off
+nothing (Owner.OamRead _) c x _ _ = refl
+nothing (Owner.OamWrite _) c x _ _ = refl
+nothing (Owner.DmcRead _) c x _ _ = refl
+
+pub counts-none : (n : Nes) → halted n → moves n ≡ false → grant n ≡ []
+counts-none n hold off = nothing (owner n) (core n.cpu) (pins n) hold off
+
+pub takes : (n : Nes) → owner n ≡ Owner.Cpu → took n ≡ [ pins n ]
+takes n go = ap (λ o. granted o (pins n)) go
+
+nobody : (o : Owner) (x : BusOp) → (o ≡ Owner.Cpu → ⊥) → granted o x ≡ []
+nobody Owner.Cpu x bad = absurd (bad refl)
+nobody Owner.HaltRepeat x _ = refl
+nobody (Owner.OamRead _) x _ = refl
+nobody (Owner.OamWrite _) x _ = refl
+nobody (Owner.DmcRead _) x _ = refl
+
+pub takes-none : (n : Nes) → halted n → took n ≡ []
+takes-none n hold = nobody (owner n) (pins n) hold
+
+-- By the count: the CPU, if this cycle counts an access, and else whoever has the bus.
+abbrev pub who : Nes → Owner
+who n = counted (owner n) (core n.cpu)
+
+pub counts : (n : Nes) → who n ≡ Owner.Cpu → grant n ≡ [ pins n ]
+counts n go = ap (λ o. granted o (pins n)) go
+
+pub own-who : (n : Nes) → owner n ≡ Owner.Cpu → moved n ≡ false → who n ≡ Owner.Cpu
+own-who n go off = ap (λ o. counted o (core n.cpu)) go
+    ∙ ap (λ b. cond b Owner.HaltRepeat Owner.Cpu) off
+
+pub early-who : (n : Nes) → owner n ≡ Owner.HaltRepeat → moves n ≡ true → who n ≡ Owner.Cpu
+early-who n rep on = ap (λ o. counted o (core n.cpu)) rep
+    ∙ ap (λ b. cond b Owner.Cpu Owner.HaltRepeat) on
+
+-- An access counts in the cycle in which the CPU makes it, or in the first held cycle.
+abbrev pub Counted : Owner → Core → Type 0
+Counted o c = ((o ≡ Owner.Cpu) × (hold_moved c ≡ false))
+    ⊎ ((o ≡ Owner.HaltRepeat) × (hold_moves c ≡ true))
+
+counted-by : (o : Owner) (c : Core) → counted o c ≡ Owner.Cpu → Counted o c
+counted-by Owner.Cpu c go = elim (cases-bit (hold_moved c)) [
+    inl on ↦
+        let bad : Owner.HaltRepeat ≡ Owner.Cpu =
+            sym (ap (λ b. cond b Owner.HaltRepeat Owner.Cpu) on) ∙ go in
+        absurd (grind only bad)
+  | inr off ↦ inl (refl, off) ]
+counted-by Owner.HaltRepeat c go = elim (cases-bit (hold_moves c)) [
+    inl on ↦ inr (refl, on)
+  | inr off ↦
+        let bad : Owner.HaltRepeat ≡ Owner.Cpu =
+            sym (ap (λ b. cond b Owner.Cpu Owner.HaltRepeat) off) ∙ go in
+        absurd (grind only bad) ]
+counted-by (Owner.OamRead _) c go = absurd (grind only go)
+counted-by (Owner.OamWrite _) c go = absurd (grind only go)
+counted-by (Owner.DmcRead _) c go = absurd (grind only go)
+
+pub asked : (n : Nes) → who n ≡ Owner.Cpu → Counted (owner n) (core n.cpu)
+asked n go = counted-by (owner n) (core n.cpu) go
+
+clash : {b : Bool} → b ≡ true → b ≡ false → ⊥
+clash on off = false≢true (sym off ∙ on)
+
+pub late-who : (n : Nes) → owner n ≡ Owner.Cpu → moved n ≡ true → who n ≡ Owner.Cpu → ⊥
+late-who n go on bad = elim (asked n bad) [
+    inl mine ↦ clash on mine.1
+  | inr ahead ↦ absurd (grind only (go, ahead.0)) ]
+
+pub waits-who : (n : Nes) → halted n → moves n ≡ false → who n ≡ Owner.Cpu → ⊥
+waits-who n hold off bad = elim (asked n bad) [
+    inl mine ↦ hold mine.0
+  | inr ahead ↦ clash ahead.1 off ]
+
+-- A write counts in the cycle in which the CPU makes it.
+pub stored : (n : Nes) → who n ≡ Owner.Cpu → bus_write (pins n) ≡ true → owner n ≡ Owner.Cpu
+stored n go on = elim (asked n go) [
+    inl mine ↦ mine.0
+  | inr ahead ↦ absurd (false≢true (sym (moves-read (core n.cpu) ahead.1) ∙ on)) ]
+
+-- Where the CPU writes, no read has moved.
+pub unmoved-write : (n : Nes) → bus_write (pins n) ≡ true → moved n ≡ false
+unmoved-write n store = elim (cases-bit (moved n)) [
+    inl on ↦ absurd (false≢true (sym (moved-read (core n.cpu) on) ∙ store))
+  | inr off ↦ off ]
+
+-- The access that counts in a cycle in which the CPU stores.
+pub storing : (n : Nes) (f : Pins) → owner n ≡ Owner.Cpu → op f ≡ pins n → f.write ≡ true →
+    grant n ≡ [ op f ]
+storing n f go same on =
+    let store : bus_write (op f) ≡ true = rw on refl in
+    counts-own n go (unmoved-write n (ap bus_write (sym same) ∙ store)) ∙ ap (λ x. [ x ]) (sym same)
+
+-- What reads don't change is the same by the count and by the bus.
+nil : {A : Type 0} (g : List BusOp → A) → ((a : ℕ) → g [ Read a ] ≡ g []) →
+    (x : BusOp) → bus_write x ≡ false → g [ x ] ≡ g []
+nil g free (Read a) _ = free a
+nil g free (Write _ _) bad = absurd (false≢true (sym bad))
+
+shift : {A : Type 0} (g : List BusOp → A) → ((a : ℕ) → g [ Read a ] ≡ g []) →
+    (o : Owner) (c : Core) (x : BusOp) → (hold_moved c ≡ true → bus_write x ≡ false) →
+    (hold_moves c ≡ true → bus_write x ≡ false) →
+    g (granted (counted o c) x) ≡ g (granted o x)
+shift {A} g free Owner.Cpu c x behind ahead =
+    let f : Bool → A = λ b. g (granted (cond b Owner.HaltRepeat Owner.Cpu) x) in
+    elim (cases-bit (hold_moved c)) [
+      inl on ↦ ap f on ∙ sym (nil {A = A} g free x (behind on))
+    | inr off ↦ ap f off ]
+shift {A} g free Owner.HaltRepeat c x behind ahead =
+    let f : Bool → A = λ b. g (granted (cond b Owner.Cpu Owner.HaltRepeat) x) in
+    elim (cases-bit (hold_moves c)) [
+      inl on ↦ ap f on ∙ nil {A = A} g free x (ahead on)
+    | inr off ↦ ap f off ]
+shift g free (Owner.OamRead _) c x _ _ = refl
+shift g free (Owner.OamWrite _) c x _ _ = refl
+shift g free (Owner.DmcRead _) c x _ _ = refl
+
+pub stores : {A : Type 0} (g : List BusOp → A) → ((a : ℕ) → g [ Read a ] ≡ g []) →
+    (n : Nes) → g (grant n) ≡ g (took n)
+stores {A} g free n =
+    let c = core n.cpu in
+    shift {A = A} g free (owner n) c (pins n) (moved-read c) (moves-read c)
+
+-- ---- Along a window ----
+
+bare-load : (x : BusOp) → writing x ≡ false → bare x ≡ Read 0
+bare-load (Read _) _ = refl
+bare-load (Write _ _) bad = absurd (grind only bad)
+
+abbrev pub Level : Nes → List Beat → Type 0
+Level n xs = ((moved n ≡ false) × (bares (raws xs) ≡ bares (ops xs)))
+    ⊎ ((moved n ≡ true) × (bares (raws xs) ++ [ Read 0 ] ≡ bares (ops xs)))
+
+raws-more : (xs : List Beat) (b : Point) (i : Input) (ys : List BusOp) → took b.n ≡ ys →
+    bares (raws (xs ++ [ beat b i ])) ≡ bares (raws xs) ++ bares ys
+raws-more xs b i ys eq =
+    ap bares (raws-append xs [ beat b i ]) ∙ bares-append (raws xs) (took b.n ++ [])
+    ∙ ap (λ l. bares (raws xs) ++ bares l) (append-nil (took b.n) ∙ eq)
+
+ops-more : (xs : List Beat) (b : Point) (i : Input) (ys : List BusOp) → grant b.n ≡ ys →
+    bares (ops (xs ++ [ beat b i ])) ≡ bares (ops xs) ++ bares ys
+ops-more xs b i ys eq =
+    ap bares (ops-append xs [ beat b i ]) ∙ bares-append (ops xs) (grant b.n ++ [])
+    ∙ ap (λ l. bares (ops xs) ++ bares l) (append-nil (grant b.n) ∙ eq)
+
+pub advance : (xs : List Beat) (b : Point) (i : Input) (z : Nes) →
+    Turn b.n z → Level b.n xs → Level z (xs ++ [ beat b i ])
+advance xs b i z (own go off next) (inl old) =
+    let p = pins b.n in
+    inl (next, raws-more xs b i [ p ] (takes b.n go) ∙ ap (λ l. l ++ [ bare p ]) old.1
+        ∙ sym (ops-more xs b i [ p ] (counts-own b.n go off)))
+advance xs b i z (own go off next) (inr old) = absurd (clash old.0 off)
+advance xs b i z (late go on next load) (inl old) = absurd (clash on old.0)
+advance xs b i z (late go on next load) (inr old) =
+    let p = pins b.n in
+    inl (next, raws-more xs b i [ p ] (takes b.n go)
+        ∙ ap (λ x. bares (raws xs) ++ [ x ]) (bare-load p load) ∙ old.1
+        ∙ sym (append-nil (bares (ops xs))) ∙ sym (ops-more xs b i [] (counts-late b.n go on)))
+advance xs b i z (early rep on off next load) (inl old) =
+    let p = pins b.n in
+    let hold : halted b.n = λ go. absurd (grind only (go, rep)) in
+    inr (next, ap (λ l. l ++ [ Read 0 ])
+            (raws-more xs b i [] (takes-none b.n hold) ∙ append-nil (bares (raws xs)) ∙ old.1)
+        ∙ ap (λ x. bares (ops xs) ++ [ x ]) (sym (bare-load p load))
+        ∙ sym (ops-more xs b i [ p ] (counts-early b.n rep on)))
+advance xs b i z (early rep on off next load) (inr old) = absurd (clash old.0 off)
+advance xs b i z (waits hold off next) old =
+    let r = raws-more xs b i [] (takes-none b.n hold) ∙ append-nil (bares (raws xs)) in
+    let o = ops-more xs b i [] (counts-none b.n hold off) ∙ append-nil (bares (ops xs)) in
+    elim old [
+        inl even ↦ inl (next ∙ even.0, r ∙ even.1 ∙ sym o)
+      | inr ahead ↦ inr (next ∙ ahead.0, ap (λ l. l ++ [ Read 0 ]) r ∙ ahead.1 ∙ sym o) ]
+
+abbrev pub Motions : CycleHooks → Point → Type 0
+Motions h a = (xs : List Beat) (b : Point) (i : Input) →
+    Open h a xs b → LegalInput i → Motion b.n (next h b i).n
+
+pub level : {h : CycleHooks} {a b : Point} {xs : List Beat} → Motions h a →
+    boundary a.n.cpu ≡ true → Open h a xs b → Level b.n xs
+level {a = a} motions edge fresh = inl ((unmoved a.n.cpu edge).1, refl)
+level {h} motions edge (more {b = b} {xs = xs} {i = i} path ok _) =
+    let z = (next h b i).n in
+    advance xs b i z (turn b.n z (motions xs b i path ok)) (level motions edge path)
+
+-- Over a whole operation the two rows of accesses differ in the addresses of dummy reads only.
+pub even : {h : CycleHooks} {m : Model} {prg : List ℕ} (w : Window h m prg) →
+    Motions h w.origin → boundary w.origin.n.cpu ≡ true → retiring w ≡ true →
+    bares (raws (log w)) ≡ bares (ops (log w))
+even {h} w motions edge done =
+    let b = w.here in
+    let i = w.input in
+    let z = (final w).n in
+    let cycle = turn b.n z (motions w.past b i w.flight w.valid) in
+    elim (advance w.past b i z cycle (level motions edge w.flight)) [
+        inl same ↦ same.1
+      | inr ahead ↦ absurd (clash ahead.0 (unmoved z.cpu done).1) ]

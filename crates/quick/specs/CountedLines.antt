@@ -1,0 +1,1429 @@
+-- Many whole visible lines on a board that counts in them (`jump::drawn`, `jump::halves`, `lag::count`,
+-- `lag::several`).
+--
+-- 1. `drawn_lines`: `jump::drawn` produces `lines_and_one n (crossed p) c vid` for any fixed cartridge `c`,
+--    without requiring `Quiet c` or `PlainPicture`. `drawn_quiet` recovers `jump::lines` from it.
+-- 2. `tall_entry_high`, `tall_empty_high`: in 8x16 sprite mode, each slot of secondary OAM after evaluation
+--    has tile byte equal to the corresponding OAM sprite's tile (for filled slots) or 255 (for empty slots),
+--    so `jump::halves` computes `sprite_high (evaluated (at_line line p)) i` for all `i < 8`.
+-- 3. `done_at`, `wait_at`, `line_beat`, `line_cycles`, `count_lines`: iterated board-side step across lines
+--    starting at dot 0, with telescoping cycle/wait arithmetic (`count_step_arith`, `done_at_le_left`).
+-- 4. `counted_lines_woven`, `several_lines_picture`: induction over `k` lines via `woven_dot_add` and
+--    `line-by` (`woven_line`), showing that `k` lines of `woven_dot (between r w0)` leave the chip and
+--    screen at `lines_state k p c0 vid` and the cartridge (after the cycles between line ends) at
+--    `count_lines r w0 p k c0`, preserving `Counted` and `Sees`. Joined with `woven_skips` for `lag::several`.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+-- - https://www.nesdev.org/wiki/PPU_OAM#Byte_1
+-- - https://www.nesdev.org/wiki/Cycle_reference_chart
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.cart.specs.Boards use mmc3_is_mcacc
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_val
+from Rattle.cart.specs.Iterate use either
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.specs.Sides use
+    board_mmc3, board_mmc3_with, cart_beside_none, hosted_self, hosted_with, mmc3_hosted, with_mmc3,
+    with_mmc3_twice
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region, board-mmc3-Mmc3 as Mmc3
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.Dots use Counts, after_dots, counted-none, counted_on
+from Rattle.nes.specs.Picture use picture
+from Rattle.nes.specs.Woven use between, due, given, woven_skips
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Background use nt_addr, pt_addr
+from Rattle.ppu.specs.Board use board_from_start
+from Rattle.ppu.specs.Carts use mmc3_is_plain
+from Rattle.ppu.specs.Choice use cond_holds, cond_off, cond_on, elim_bool
+from Rattle.ppu.specs.Columns use Column, nt_addr_small
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add, iter_dot_one, settled_is_idle
+from Rattle.ppu.specs.Counters use Fresh, front_in_line, next_fresh, resets_are, sprites_show
+from Rattle.ppu.specs.Crowded use four_length
+from Rattle.ppu.specs.Dark use show_dots
+from Rattle.ppu.specs.Ends use asked_at, first_dot, take_names
+from Rattle.ppu.specs.Evaluation use
+    Found, count_on_line, evaluated, evaluated_by, found_on, four_bytes, look_at, look_at_all, on_line,
+    overflows, room_for
+from Rattle.ppu.specs.Finds use ListedOn, at_line, how_many, which
+from Rattle.ppu.specs.Forget use
+    Going, Spare, crossed, entries_by, found_by, line_forgets, line_keeps, line_on, next_entries,
+    next_going, next_itself, next_overflow, next_tiles, ones_same, overflow_by, sprites_left, with_left,
+    worn
+from Rattle.ppu.specs.Given use
+    GivenFetches, GivenPicture, Takes, front_crossed, line_handed, picture_crossed, row_crossed, seen_as_set
+from Rattle.ppu.specs.Jump use
+    Starting, lines, lines_and_one, lines_and_one_are_dots, lines_flags, lines_keep, on_row, place_on,
+    start_going
+from Rattle.ppu.specs.Latch use reg_tick_decay
+from Rattle.ppu.specs.Levels use Answers, a12_on_bus, a12_tile
+from Rattle.ppu.specs.Line use
+    end_row, fetches_done, leave_pixels, load_sprite, load_sprites, next_start, picture_done, show_first,
+    spend_shots, start_has_one_zero, start_is_fresh, start_is_ready
+from Rattle.ppu.specs.LineCounters use Mmc3Counts, mmc3_counts, mmc3_skips_short, mmc3_watches, with-chip
+from Rattle.ppu.specs.Loads use color_in, entry_byte, last_pixels
+from Rattle.ppu.specs.Many use decay_dots, decay_dots_zero, decay_is_fade, ppu_dot, settled
+from Rattle.ppu.specs.ManyLines use
+    GivenLines, GivenNext, TakesMany, dot_on, front_on, lines_done, lines_hit, lines_over, skipped,
+    struck_in, tile_on, value_on, with_front
+from Rattle.ppu.specs.Numbered use Nth, room_bounds
+from Rattle.ppu.specs.Palette use grey, pack_pixel, read_color
+from Rattle.ppu.specs.Pipeline use painted, show_dots_same, struck_after
+from Rattle.ppu.specs.Pixel use is_border_pixel
+from Rattle.ppu.specs.Plain use OnBus, PlainPicture, plain_columns, plain_window
+from Rattle.ppu.specs.Scroll use lines_small, lines_turn, turned_v
+from Rattle.ppu.specs.Search use look_passes, look_takes
+from Rattle.ppu.specs.Shown use lines_shown, show_lines
+from Rattle.ppu.specs.SpriteLine use OneZero, entry_sprite, front_in_slots, front_same, sprite_in
+from Rattle.ppu.specs.Sprites use spr_counting_reset_steps, spr_restart_secondary, spr_show_secondary
+from Rattle.ppu.specs.Tiles use
+    Bytes, Row, line_dot, line_image, line_strikes, line_value, mix, right_of, row_tile, sprites_on,
+    strikes, tile_at, tile_of, tile_pixel, with_columns
+from Rattle.ppu.specs.Units use chip, chip_settled, raise, shots_of, with_shots
+from Rattle.ppu.specs.Watch use
+    OnWay, Watches, a12, arrive, column_turns, dot_levels, joined_sprites, line_in_joined, line_joined,
+    line_level, pulse, see, see_stays, sprite_high, tiles_high, turn
+from Rattle.ppu.specs.Whole use
+    Ready, drawn_line, drawn_next, line_alike, line_ready, loads_at, next_alike, plain_rest, whole_line
+from Rattle.ppu.specs.Woven use
+    own_steps, own_steps_zero, woven_dot, woven_dot_add, woven_dot_suc, woven_dot_zero, woven_tick,
+    woven_ticks_are_dots
+from Rattle.ppu.specs.WovenLine use answers-here, line-by
+from Rattle.ppu.specs.ZeroHit use strikes_held
+from Rattle.ppu.types use Ppu, Video, jump-OnLines as OnLines
+from Rattle.quick.specs.Clocks use
+    Regular, begun, line_over, mmc3_line_over, past, past_is, past_next, past_slow, steps, steps_between
+from Rattle.quick.specs.Counting use Counted, sees_counted
+from Rattle.quick.specs.Heard use Calm, Quiet, heard, quiet_is_calm
+from Rattle.quick.specs.Jump use Rows, Skipped, lines_heard
+from Rattle.quick.specs.Line use Fetched, Starts
+from Rattle.quick.specs.Look use Sees
+from Rattle.quick.specs.McAcc use
+    McAccCounts, cart_is_mcacc, mcacc_beside_chip, mcacc_cart, mcacc_counts, mcacc_dot_levels_from_zero,
+    mcacc_falls, mcacc_falls_banks, mcacc_falls_is, mcacc_line_board, mcacc_line_falls, mcacc_watches,
+    sees_mcacc, sprite_falls
+from Rattle.quick.specs.QuietMmc3 use sprite_high_is
+from Rattle.quick.types use clocks-Beat as Beat, jump-Seen as Seen, look-Look as Look
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, length, not, refl, true, ◌&&◌, ◌||◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from native.Bits use bit_and-le_right
+from native.Bool use eqb-eq-false_iff
+from native.List use get_or, get_or-replicate, get_or-set-ne, get_or-set_same, length-replicate, length-set, replicate, set
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Section 1: `jump::drawn` and `jump::lines` for any fixed cartridge
+-- ============================================================================
+
+abbrev after-lines : ℕ → Ppu → Cart → Video → (Ppu × Video)
+after-lines k p c vid = lines k (crossed p) c vid
+
+stands :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c →
+  let r = (after-lines k p c vid).0 in
+  Going r c × (r ≡ worn (place_on k (crossed p)) r)
+stands k p c vid h = lines_keep k (crossed p) c vid (start_going p c h)
+
+line-tile :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c → (i : ℕ) →
+  row_tile (after-lines k p c vid).0 c i ≡ tile_on k p c i
+unfolding lines tile_on
+line-tile zero p c _ _ i = row_crossed p c i
+line-tile (suc k) p c vid h i =
+  let r = after-lines k p c vid in
+  let s = stands k p c vid h in
+  next_tiles r.0 c r.1 s.0 i
+  ∙ ap (λ (x : Ppu). tile_at x (right_of (turned_v x.t x.v) i) c) s.1
+  ∙ ap (λ (v : ℕ). tile_at p (right_of v i) c) (lines_turn k p.t p.v h.1.2)
+
+lines-ones :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c → OneZero p → OneZero (after-lines k p c vid).0
+lines-ones k p c vid h one =
+  let p1 = crossed p in
+  ones_same p1 (after-lines k p c vid).0 (lines_flags k p1 c vid (start_going p c h)) one
+
+line-slots :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c → OneZero p → (i : ℕ) → i < 8 →
+  sprite_in (after-lines (suc k) p c vid).0 i ≡ entry_sprite (evaluated (on_row p k)) c i
+unfolding lines
+line-slots k p c vid h one i hi =
+  let r = after-lines k p c vid in
+  let s = stands k p c vid h in
+  next_entries r.0 c r.1 s.0 (lines-ones k p c vid h one) i hi
+  ∙ entries_by r.0 (on_row p k) c (ap (λ (y : Ppu). y.oam) s.1) (ap (λ (y : Ppu). y.scanline) s.1)
+      (ap (λ (y : Ppu). y.ctrl_out) s.1) (ap (λ (y : Ppu). y.ciram) s.1) i
+
+line-front :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c → OneZero p → (x : ℕ) →
+  sprites_show 8 0 x (after-lines k p c vid).0 ≡ front_on k p c x
+unfolding lines front_on
+line-front zero p _ _ _ _ x = front_crossed 8 0 x p
+line-front (suc k) p c vid h one x =
+  let q = (after-lines (suc k) p c vid).0 in
+  front_in_slots 8 0 x q
+  ∙ front_same 8 0 x (sprite_in q) (entry_sprite (evaluated (on_row p k)) c)
+      (λ i _ hi. line-slots k p c vid h one i (omega (hi)))
+
+line-dot :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c → OneZero p → (x : ℕ) →
+  line_dot (after-lines k p c vid).0 c x ≡ dot_on k p c x
+line-dot k p c vid h one x =
+  let r = (after-lines k p c vid).0 in
+  let s = stands k p c vid h in
+  let fine : r.pixel.fine_x ≡ p.pixel.fine_x =
+    ap (λ (y : Ppu). y.pixel.fine_x) s.1 ∙ (seen_as_set p h.0.0).0 in
+  let mask : r.mask_out ≡ p.mask_out = ap (λ (y : Ppu). y.mask_out) s.1 in
+  let front = line-front k p c vid h one x in
+  λ i.
+    let at = x + bit_and (fine i) 7 in
+    let q = record p { mask_out = mask i } in
+    mix (tile_pixel q (line-tile k p c vid h (at / 8) i) (at % 8) x) (sprites_on q (front i) x) x
+
+lines-fresh :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c → Fresh p → Fresh (after-lines k p c vid).0
+unfolding lines
+lines-fresh zero _ _ _ _ fresh = fresh
+lines-fresh (suc k) p c vid h _ =
+  let r = after-lines k p c vid in
+  let g = (stands k p c vid h).0 in
+  next_fresh r.0 c r.1 (g.2.1, g.2.2, g.2.3, g.2.4) g.0.7
+
+hits-are :
+  (r : Ppu) (c : Cart) (hits : ℕ → Bool) (before : Bool) → ((x : ℕ) → (line_dot r c x).0 ≡ hits x) →
+  r.sprite0_hit ≡ before → (n : ℕ) → strikes r c n ≡ struck_in hits before n
+unfolding strikes struck_in
+hits-are _ _ _ _ _ same zero = same
+hits-are r c hits before one same (suc x) =
+  let rest = hits-are r c hits before one same x in
+  λ i. cond (one x i) true (rest i)
+
+line-struck :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c → OneZero p → Fresh p →
+  let r = (after-lines k p c vid).0 in
+  r.sprite0_hit ≡ lines_hit k p c → struck_after (plain_window r c) 1 r 256 ≡ lines_hit (suc k) p c
+unfolding lines_hit
+line-struck k p c vid h one fresh before =
+  let r = (after-lines k p c vid).0 in
+  let row : Row r c = (stands k p c vid h).0.1 in
+  let most : 255 ≤ 256 = omega in
+  line_strikes r c row (lines-fresh k p c vid h fresh) 255 most
+  ∙ hits-are r c (λ x. (dot_on k p c x).0) (lines_hit k p c)
+      (λ x. ap (λ (d : Bool × ℕ). d.0) (line-dot k p c vid h one x)) before 255
+
+line-hit :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c → OneZero p → Fresh p →
+  (after-lines k p c vid).0.sprite0_hit ≡ lines_hit k p c
+unfolding lines lines_hit
+line-hit zero _ _ _ _ _ _ = refl
+line-hit (suc k) p c vid h one fresh =
+  let r = after-lines k p c vid in
+  let g = (stands k p c vid h).0 in
+  ap (λ (x : Ppu). x.sprite0_hit) (next_itself r.0 c r.1 g.1 g.2 g.0.7 g.0.6)
+  ∙ line-struck k p c vid h one fresh (line-hit k p c vid h one fresh)
+
+line-over :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c →
+  (after-lines k p c vid).0.sprite_overflow ≡ lines_over k p
+unfolding lines lines_over
+line-over zero p _ _ h = ap (λ (b : Bool). cond b true p.sprite_overflow) h.4
+line-over (suc k) p c vid h =
+  let r = after-lines k p c vid in
+  let s = stands k p c vid h in
+  let more : overflows 64 0 0 r.0 ≡ overflows 64 0 0 (on_row p k) =
+    overflow_by r.0 (on_row p k) (ap (λ (y : Ppu). y.oam) s.1) (ap (λ (y : Ppu). y.scanline) s.1)
+      (ap (λ (y : Ppu). y.ctrl_out) s.1) in
+  let before = line-over k p c vid h in
+  next_overflow r.0 c r.1 s.0 ∙ (λ i. cond (more i) true (before i))
+
+line-value-at :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c → OneZero p → (x : ℕ) →
+  line_value (after-lines k p c vid).0 c x ≡ value_on k p c x
+line-value-at k p c vid h one x =
+  let r = (after-lines k p c vid).0 in
+  let s = stands k p c vid h in
+  let grays : r.pixel.mask ≡ p.pixel.mask = ap (λ (y : Ppu). y.pixel.mask) s.1 ∙ (seen_as_set p h.0.0).1 in
+  let dot = line-dot k p c vid h one x in
+  λ i.
+    let y : Ppu = s.1 i in
+    cond (is_border_pixel y.region y.scanline x) 15
+      (pack_pixel (grey (read_color y.palette (dot i).1 0) (grays i)) y.mask_out)
+
+line-shows :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c → OneZero p → Fresh p →
+  let r = after-lines k p c vid in
+  (drawn_line r.0 c r.1).1 ≡ show_dots 260 1 (p.scanline + k) (value_on k p c) r.1
+line-shows k p c vid h one fresh =
+  let r = after-lines k p c vid in
+  let s = stands k p c vid h in
+  let g = s.0 in
+  let at : r.0.scanline ≡ p.scanline + k = ap (λ (y : Ppu). y.scanline) s.1 in
+  line_image r.0 c r.1 g.0.0 g.0.1 g.0.7 g.1 (lines-fresh k p c vid h fresh)
+  ∙ show_dots_same 260 1 r.0.scanline (line_value r.0 c) (value_on k p c) r.1
+      (λ x _ _. line-value-at k p c vid h one x)
+  ∙ ap (λ (line : ℕ). show_dots 260 1 line (value_on k p c) r.1) at
+
+lines-show :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c → OneZero p → Fresh p →
+  (after-lines k p c vid).1 ≡ show_lines k p.scanline (λ j. value_on j p c) vid
+unfolding lines drawn_next show_lines
+lines-show zero _ _ _ _ _ _ = refl
+lines-show (suc k) p c vid h one fresh =
+  line-shows k p c vid h one fresh
+  ∙ ap (show_dots 260 1 (p.scanline + k) (value_on k p c)) (lines-show k p c vid h one fresh)
+
+hit-beside :
+  (h1 h2 : Bool) (a b d : Column) (p : Ppu) →
+  picture_done h1 a b d p ≡ record (picture_done h2 a b d p) { sprite0_hit = p.sprite0_hit || h1 }
+hit-beside h1 h2 a b d p =
+  let one = tile_of a (right_of p.v 29) in
+  let two = tile_of b (right_of p.v 30) in
+  let x = leave_pixels one two p in
+  let y = with_shots x (spend_shots 8 0 (shots_of x)) in
+  let q1 = record y { sprite0_hit = y.sprite0_hit || h1 } in
+  let q2 = record y { sprite0_hit = y.sprite0_hit || h2 } in
+  let found = found_by q1 q2 refl refl refl in
+  let more = overflow_by q1 q2 refl refl refl in
+  λ i. end_row two d p.v (evaluated_by (room_for (found i).0) (found i).1 (more i) q1)
+
+loads-beside :
+  (n i : ℕ) (lo hi : List ℕ) (on : Bool) (p : Ppu) →
+  load_sprites n i lo hi (record p { sprite0_hit = on }) ≡ record (load_sprites n i lo hi p) { sprite0_hit = on }
+unfolding load_sprites
+loads-beside zero _ _ _ _ _ = refl
+loads-beside (suc n) i lo hi on p =
+  loads-beside n (i + 1) lo hi on (load_sprite i (get_or lo i 0) (get_or hi i 0) p)
+
+fetches-beside :
+  (lo hi : List ℕ) (a b : Column) (name : ℕ) (on : Bool) (p : Ppu) →
+  fetches_done false lo hi a b name (record p { sprite0_hit = on })
+    ≡ record (fetches_done false lo hi a b name p) { sprite0_hit = on }
+fetches-beside lo hi a b name on p =
+  let x = record p { pixel = record p.pixel { color = color_in p 0; out = 0 ∷ 0 ∷ [] } } in
+  let z = record (raise x) {
+    oam_addr = 0;
+    spr = record x.spr { is_zero = set x.spr.is_zero 0 x.spr.sprite0_in_next };
+  } in
+  let later : Ppu → Ppu = λ y.
+    let v = next_start false y.t y.v in
+    show_first (take_names (with_columns y (right_of v 1) (right_of v 2) (tile_of a v) b) (name, name)) in
+  let ends : Ppu → Ppu = λ y.
+    let w = spr_restart_secondary y in
+    record w { scanline = w.scanline + 1; dot = 0; spr = record w.spr { counting_reset_pending = false } } in
+  let q = later (load_sprites 8 0 lo hi z) in
+  let q1 = record q { sprite0_hit = on } in
+  ap (λ (y : Ppu). ends (spr_counting_reset_steps 8 0 (later y))) (loads-beside 8 0 lo hi on z)
+  ∙ ap ends (resets_are 8 0 q1)
+  ∙ ap (λ (y : Ppu). record (ends y) { sprite0_hit = on }) (sym (resets_are 8 0 q))
+
+lines-handed :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → Starting p c → OneZero p → Fresh p →
+  (over hit : Bool) (front : ℕ) (a1 a2 a3 : Column) → GivenLines n p c over hit front a1 a2 a3 →
+  (lo hi : List ℕ) (b1 b2 : Column) (name : ℕ) → GivenNext n p c over hit a1 a2 a3 lo hi b1 b2 name →
+  (lines_and_one n (crossed p) c vid).0 ≡ lines_done n over hit front a1 a2 a3 lo hi b1 b2 name p
+lines-handed n p c vid h one fresh over hit front a1 a2 a3 g lo hi b1 b2 name g1 =
+  let l = after-lines n p c vid in
+  let r = l.0 in
+  let s = stands n p c vid h in
+  let j = skipped n over p in
+  let q = crossed j in
+  let there : worn q r ≡ r = sym s.1 in
+  let up : r.sprite_overflow ≡ q.sprite_overflow =
+    line-over n p c vid h ∙ sym g.0 ∙ (λ i. cond (sym h.4 i) true (p.sprite_overflow || over)) in
+  let slots = lines_flags n (crossed p) c vid (start_going p c h) in
+  let spare : Spare q r = (s.0.1.1, s.0.2, slots, s.0.0.7, s.0.0.6, up) in
+  let row : Row q c = (h.1.0, h.1.1, lines_small n p.t p.v h.1.2, refl) in
+  let forgets : (drawn_line (worn q r) c l.1).0 ≡ with_left (drawn_line q c vid).0 (sprites_left (worn q r) c) =
+    line_forgets q r c vid l.1 row h.2 h.0.7 spare in
+  let left : sprites_left (worn q r) c ≡ (lines_hit (suc n) p c, front_on n p c 255) =
+    let struck = line-struck n p c vid h one fresh (line-hit n p c vid h one fresh) in
+    let shown = front_in_line 255 r (lines-fresh n p c vid h fresh) ∙ line-front n p c vid h one 255 in
+    ap (λ (x : Ppu). sprites_left x c) there ∙ (λ i. (struck i, shown i)) in
+  let still : settled q ≡ true =
+    chip_settled j 1 (spr_show_secondary (raise j)) (asked_at (bit_and (pt_addr j) 16383) j) j in
+  let own = strikes q c 255 in
+  let hits : (p.sprite0_hit || own) ≡ own =
+    elim_bool p.sprite0_hit
+      (λ e. ap (λ (b : Bool). b || own) e ∙ sym (strikes_held q c 255 e))
+      (λ e. ap (λ (b : Bool). b || own) e) in
+  let given : GivenPicture q c own a1 a2 a3 = (hits, g.3, g.4, g.5) in
+  let done = picture_done hit a1 a2 a3 j in
+  let same : picture_done own a1 a2 a3 q ≡ record done { sprite0_hit = p.sprite0_hit || own } =
+    picture_crossed own a1 a2 a3 j h.0.0 h.0.1 fresh ∙ hit-beside own hit a1 a2 a3 j in
+  let next : GivenFetches false (picture_done own a1 a2 a3 q) c lo hi b1 b2 name =
+    subst (λ (y : Ppu). GivenFetches false y c lo hi b1 b2 name) (sym same) g1 in
+  let drawn = line_handed q c vid still refl h.0.7 row fresh own a1 a2 a3 given lo hi b1 b2 name next in
+  let fetches : Ppu → Ppu = fetches_done false lo hi b1 b2 name in
+  let end = fetches done in
+  let ends : Bool × ℕ → Ppu = with_left end in
+  let flag : end ≡ record end { sprite0_hit = p.sprite0_hit || hit } =
+    fetches-beside lo hi b1 b2 name (p.sprite0_hit || hit) done in
+  ap (λ (x : Ppu). (drawn_line x c l.1).0) (sym there)
+  ∙ forgets
+  ∙ (λ i. with_left (drawn i) (left i))
+  ∙ ap (λ (x : Ppu). with_left (fetches x) (lines_hit (suc n) p c, front_on n p c 255)) same
+  ∙ ap (λ (x : Ppu). with_left x (lines_hit (suc n) p c, front_on n p c 255))
+      (fetches-beside lo hi b1 b2 name (p.sprite0_hit || own) done)
+  ∙ (λ i. ends (sym g.1 i, sym g.2 i))
+  ∙ ap (with_front front) (sym flag)
+
+-- `jump::drawn` leaves the chip and screen at `lines_and_one n (crossed p) c vid` for any cart `c`.
+pub drawn_lines :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid new : Video) (q last : Ppu) (s : Seen)
+  → TakesMany p c → p.dot ≡ 0 → p.scanline + n < 240
+  → Skipped n p c s q → Fetched q c last
+  → Rows p.scanline (suc n) (λ k. value_on k p c) vid new
+  → length vid.pixels ≡ 61440 → length new.pixels ≡ 61440
+  → (with_front s.front last, new) ≡ lines_and_one n (crossed p) c vid
+unfolding show_lines
+drawn_lines n p c vid new q last s takes dot inside passed fetched rows h1 h2 =
+  let h = takes.0 in
+  let fresh = start_is_fresh p h.2 h.6 in
+  let one : OneZero p = (takes.2, start_has_one_zero p h.2) in
+  let start : Starting p c =
+    (start_is_ready p h.2 h.0 h.1 h.4 h.5, h.3, (takes.1, h.6.0, h.6.1, h.6.2, h.6.3), dot, takes.3) in
+  let a : Column = passed.0 in
+  let b : Column = passed.1 in
+  let d : Column = passed.2 in
+  let f : Fetched (picture_done s.hit a b d (skipped n s.over p)) c last =
+    subst (λ (x : Ppu). Fetched x c last) passed.4 fetched in
+  let chip_eq : (lines_and_one n (crossed p) c vid).0 ≡ with_front s.front last =
+    lines-handed n p c vid start one fresh s.over s.hit s.front a b d passed.3
+      f.0 f.1 f.2 f.3 f.4 f.5
+    ∙ ap (with_front s.front) (sym f.6) in
+  let image : show_lines (suc n) p.scanline (λ k. value_on k p c) vid ≡ new =
+    lines_shown (suc n) p.scanline (λ k. value_on k p c) vid new.pixels (omega (inside)) h1 h2 rows.0 rows.1
+    ∙ (λ i. record vid { pixels = new.pixels; frames = sym rows.2 i }) in
+  let screen_eq : (lines_and_one n (crossed p) c vid).1 ≡ new =
+    line-shows n p c vid start one fresh
+    ∙ ap (show_dots 260 1 (p.scanline + n) (value_on n p c)) (lines-show n p c vid start one fresh)
+    ∙ image in
+  λ i. (sym chip_eq i, sym screen_eq i)
+
+-- `jump::lines` from `jump::drawn` + `line::heard` on a quiet board.
+pub drawn_quiet :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) (q : Ppu) (new : Video)
+  → Quiet c → TakesMany p c → p.dot ≡ 0 → p.scanline + n < 240
+  → (q, new) ≡ lines_and_one n (crossed p) c vid
+  → (q, heard c, new) ≡ iter_dot ((n + 1) * 341) p c vid
+drawn_quiet n p c vid q new quiet takes dot inside drawn =
+  let calm : Calm c = quiet_is_calm c quiet in
+  let here = calm.0 in
+  let plain = calm.1 in
+  let hc = calm.2 in
+  let h = takes.0 in
+  let start : Starting p c =
+    (start_is_ready p h.2 h.0 h.1 h.4 h.5, h.3, (takes.1, h.6.0, h.6.1, h.6.2, h.6.3), dot, takes.3) in
+  let a : ℕ = bit_and (pt_addr p) 16383 in
+  let on_bus : a < 16384 = omega (bit_and-le_right (pt_addr p) 16383) in
+  let c1 : Cart = cart_ppu_addr c a in
+  let hc1 : here c1 = plain.0 c a on_bus hc in
+  let m = n * 341 + 340 in
+  let at : suc n * 341 ≡ 1 + m = omega in
+  let first : iter_dot 1 p c vid ≡ (crossed p, c1, vid) =
+    first_dot p c vid h.0 h.1 (omega (inside)) dot start.0.2 in
+  let all : iter_dot (suc n * 341) p c vid ≡ iter_dot m (crossed p) c1 vid =
+    ap (λ (k : ℕ). iter_dot k p c vid) at
+    ∙ iter_dot_add 1 m p c vid
+    ∙ (λ i. let x = first i in iter_dot m x.0 x.1 x.2) in
+  let k = lines_and_one_are_dots here plain n (crossed p) c c1 vid hc hc1 (start_going p c start) inside in
+  let bd : (iter_dot (suc n * 341) p c vid).1 ≡ heard c =
+    board_from_start here plain n p c c vid hc hc start inside ∙ lines_heard n p c c1 calm hc1 in
+  let chip : (iter_dot (suc n * 341) p c vid).0 ≡ q = (λ i. (all i).0) ∙ k.0 ∙ (λ i. (sym drawn i).0) in
+  let scr : (iter_dot (suc n * 341) p c vid).2 ≡ new = (λ i. (all i).2) ∙ k.2 ∙ (λ i. (sym drawn i).1) in
+  let count : suc n ≡ n + 1 = omega in
+  sym (λ i. (chip i, bd i, scr i)) ∙ ap (λ (j : ℕ). iter_dot (j * 341) p c vid) count
+
+-- ============================================================================
+-- Section 2: `jump::halves` (8x16 sprite tile bytes in secondary OAM)
+-- ============================================================================
+
+copy-tile-at :
+  (p : Ppu) (n c : ℕ) (l : List ℕ) → c < 8 → length l ≡ 32 →
+  get_or (four_bytes p n (4 * c) l) (4 * c + 1) 0 ≡ get_or p.oam (4 * n + 1) 0
+copy-tile-at p n c l hc hl =
+  let place = 4 * c in
+  let b0 = get_or p.oam (4 * n) 0 in
+  let b1 = get_or p.oam (4 * n + 1) 0 in
+  let b2 = bit_and (get_or p.oam (4 * n + 2) 0) 227 in
+  let b3 = get_or p.oam (4 * n + 3) 0 in
+  let l1 = set l place b0 in
+  let l2 = set l1 (place + 1) b1 in
+  let l3 = set l2 (place + 2) b2 in
+  let s1 : length l1 ≡ 32 = length-set l place b0 ∙ hl in
+  get_or-set-ne l3 (place + 3) (place + 1) b3 0 (λ e. omega (e))
+  ∙ get_or-set-ne l2 (place + 2) (place + 1) b2 0 (λ e. omega (e))
+  ∙ get_or-set_same l1 (place + 1) b1 0 (omega (hc, s1))
+
+copy-tile-apart :
+  (p : Ppu) (n place i : ℕ) (l : List ℕ) → (i < place) ⊎ (place + 4 ≤ i) →
+  get_or (four_bytes p n place l) i 0 ≡ get_or l i 0
+copy-tile-apart p n place i l h =
+  let b0 = get_or p.oam (4 * n) 0 in
+  let b1 = get_or p.oam (4 * n + 1) 0 in
+  let b2 = bit_and (get_or p.oam (4 * n + 2) 0) 227 in
+  let l1 = set l place b0 in
+  let l2 = set l1 (place + 1) b1 in
+  let l3 = set l2 (place + 2) b2 in
+  get_or-set-ne l3 (place + 3) i (get_or p.oam (4 * n + 3) 0) 0 (λ e. omega (e, h))
+  ∙ get_or-set-ne l2 (place + 2) i b2 0 (λ e. omega (e, h))
+  ∙ get_or-set-ne l1 (place + 1) i b1 0 (λ e. omega (e, h))
+  ∙ get_or-set-ne l place i b0 0 (λ e. omega (e, h))
+
+looks-keep-tile :
+  (k n c i : ℕ) (p : Ppu) (l : List ℕ) → i < 4 * c →
+  get_or (look_at_all k n p (c, l)).1 i 0 ≡ get_or l i 0
+unfolding look_at_all
+looks-keep-tile zero _ _ _ _ _ _ = refl
+looks-keep-tile (suc k) n c i p l h =
+  let y = get_or p.oam (4 * n) 0 in
+  let rest : Found → ℕ = λ q. get_or (look_at_all k (n + 1) p q).1 i 0 in
+  elim_bool (on_line p n)
+    (λ e.
+      ap rest (look_takes p n c l e)
+      ∙ looks-keep-tile k (n + 1) (c + 1) i p (four_bytes p n (4 * c) l) (omega (h))
+      ∙ copy-tile-apart p n (4 * c) i l (inl h))
+    (λ e.
+      ap rest (look_passes p n c l e)
+      ∙ looks-keep-tile k (n + 1) c i p (set l (4 * c) y) h
+      ∙ get_or-set-ne l (4 * c) i y 0 (λ e1. omega (e1, h)))
+
+looks-find-tile :
+  (d k n c : ℕ) (p : Ppu) (l : List ℕ) → on_line p (n + d) ≡ true → c + count_on_line d n p < 8 →
+  length l ≡ 32 →
+  get_or (look_at_all (d + suc k) n p (c, l)).1 (4 * (c + count_on_line d n p) + 1) 0
+    ≡ get_or p.oam (4 * (n + d) + 1) 0
+unfolding look_at_all count_on_line
+looks-find-tile zero k n c p l on hc hl =
+  let l1 = four_bytes p n (4 * c) l in
+  let at : n ≡ n + zero = omega in
+  let place : c ≡ c + 0 = omega in
+  let size : suc k ≡ zero + suc k = omega in
+  let few : c + 0 < 8 = hc in
+  let room : c < 8 = omega (few) in
+  let here : on_line p n ≡ true = ap (on_line p) at ∙ on in
+  let tile : get_or (look_at_all k (n + 1) p (c + 1, l1)).1 (4 * c + 1) 0 ≡ get_or p.oam (4 * n + 1) 0 =
+    looks-keep-tile k (n + 1) (c + 1) (4 * c + 1) p l1 omega ∙ copy-tile-at p n c l room hl in
+  let whole : look_at_all k (n + 1) p (c + 1, l1) ≡ look_at_all (zero + suc k) n p (c, l) =
+    ap (look_at_all k (n + 1) p) (sym (look_takes p n c l here)) ∙ ap (λ (m : ℕ). look_at_all m n p (c, l)) size in
+  subst (λ (x : ℕ × ℕ × Found). get_or x.2.1 (4 * x.1 + 1) 0 ≡ get_or p.oam (4 * x.0 + 1) 0)
+    (λ m. (at m, place m, whole m)) tile
+looks-find-tile (suc d) k n c p l on hc hl =
+  let y = get_or p.oam (4 * n) 0 in
+  let here : ℕ = cond (on_line p n) 1 0 in
+  let later = count_on_line d (n + 1) p in
+  let few : c + (here + later) < 8 = hc in
+  let at : n + 1 + d ≡ n + suc d = omega in
+  let size : suc (d + suc k) ≡ suc d + suc k = omega in
+  let on1 : on_line p (n + 1 + d) ≡ true = ap (on_line p) at ∙ on in
+  let goal : ℕ × ℕ × Found → Type 0 =
+    λ x. get_or x.2.1 (4 * x.1 + 1) 0 ≡ get_or p.oam (4 * x.0 + 1) 0 in
+  elim_bool (on_line p n)
+    (λ e.
+      let l1 = four_bytes p n (4 * c) l in
+      let one : here ≡ 1 = ap (λ (b : Bool). cond b 1 0) e in
+      let place : c + 1 + later ≡ c + (here + later) = omega (one) in
+      let whole : look_at_all (d + suc k) (n + 1) p (c + 1, l1) ≡ look_at_all (suc d + suc k) n p (c, l) =
+        ap (look_at_all (d + suc k) (n + 1) p) (sym (look_takes p n c l e))
+        ∙ ap (λ (m : ℕ). look_at_all m n p (c, l)) size in
+      let rest =
+        looks-find-tile d k (n + 1) (c + 1) p l1 on1 (omega (few, one)) (four_length p n (4 * c) l ∙ hl) in
+      subst goal (λ j. (at j, place j, whole j)) rest)
+    (λ e.
+      let l1 = set l (4 * c) y in
+      let none : here ≡ 0 = ap (λ (b : Bool). cond b 1 0) e in
+      let place : c + later ≡ c + (here + later) = omega (none) in
+      let whole : look_at_all (d + suc k) (n + 1) p (c, l1) ≡ look_at_all (suc d + suc k) n p (c, l) =
+        ap (look_at_all (d + suc k) (n + 1) p) (sym (look_passes p n c l e))
+        ∙ ap (λ (m : ℕ). look_at_all m n p (c, l)) size in
+      let rest = looks-find-tile d k (n + 1) c p l1 on1 (omega (few, none)) (length-set l (4 * c) y ∙ hl) in
+      subst goal (λ j. (at j, place j, whole j)) rest)
+
+looks-free-tile :
+  (k n c : ℕ) (p : Ppu) (l : List ℕ) → length l ≡ 32 →
+  ((m : ℕ) → c ≤ m → m < 8 → get_or l (4 * m + 1) 0 ≡ 255) →
+  (i : ℕ) → c + count_on_line k n p ≤ i → i < 8 →
+  get_or (look_at_all k n p (c, l)).1 (4 * i + 1) 0 ≡ 255
+unfolding look_at_all count_on_line
+looks-free-tile zero _ c _ _ _ free i h1 h2 =
+  let past : c + 0 ≤ i = h1 in
+  free i (omega (past)) h2
+looks-free-tile (suc k) n c p l hl free i h1 h2 =
+  let y = get_or p.oam (4 * n) 0 in
+  let here : ℕ = cond (on_line p n) 1 0 in
+  let past : c + (here + count_on_line k (n + 1) p) ≤ i = h1 in
+  let goal : Found → Type 0 = λ q. get_or (look_at_all k (n + 1) p q).1 (4 * i + 1) 0 ≡ 255 in
+  elim_bool (on_line p n)
+    (λ e.
+      let l1 = four_bytes p n (4 * c) l in
+      let one : here ≡ 1 = ap (λ (b : Bool). cond b 1 0) e in
+      let still : (m : ℕ) → c + 1 ≤ m → m < 8 → get_or l1 (4 * m + 1) 0 ≡ 255 = λ m h3 h4.
+        copy-tile-apart p n (4 * c) (4 * m + 1) l (inr (omega (h3))) ∙ free m (omega (h3)) h4 in
+      let rest =
+        looks-free-tile k (n + 1) (c + 1) p l1 (four_length p n (4 * c) l ∙ hl) still i (omega (past, one)) h2 in
+      subst goal (sym (look_takes p n c l e)) rest)
+    (λ e.
+      let l1 = set l (4 * c) y in
+      let none : here ≡ 0 = ap (λ (b : Bool). cond b 1 0) e in
+      let still : (m : ℕ) → c ≤ m → m < 8 → get_or l1 (4 * m + 1) 0 ≡ 255 = λ m h3 h4.
+        get_or-set-ne l (4 * c) (4 * m + 1) y 0 (λ bad. omega (bad)) ∙ free m h3 h4 in
+      let rest =
+        looks-free-tile k (n + 1) c p l1 (length-set l (4 * c) y ∙ hl) still i (omega (past, none)) h2 in
+      subst goal (sym (look_passes p n c l e)) rest)
+
+-- In 8x16 mode, a sprite that evaluation found has A12 equal to bit 0 of its OAM tile byte.
+pub tall_entry_high :
+  (p : Ppu) (line i s : ℕ) → bit_and p.ctrl_out 32 ≢ 0 → i < 8 →
+  Nth (at_line line p) i s → get_or p.oam (4 * s + 1) 0 < 256 →
+  sprite_high (evaluated (at_line line p)) i ≡ not (eqb (bit_and (get_or p.oam (4 * s + 1) 0) 1) 0)
+tall_entry_high p line i s tall_ne hi nth small =
+  let q = at_line line p in
+  let l0 = replicate 32 255 in
+  let at : 0 + s ≡ s = omega in
+  let place : 0 + count_on_line s 0 q ≡ i = omega (nth.2) in
+  let size : s + suc (63 - s) ≡ 64 = omega (nth.0) in
+  let few : 0 + count_on_line s 0 q < 8 = omega (place, hi) in
+  let tile_raw : get_or (look_at_all (s + suc (63 - s)) 0 q (0, l0)).1 (4 * (0 + count_on_line s 0 q) + 1) 0
+      ≡ get_or q.oam (4 * (0 + s) + 1) 0 =
+    looks-find-tile s (63 - s) 0 0 q l0 (ap (on_line q) at ∙ nth.1) few (length-replicate 32 255) in
+  let tile : entry_byte (evaluated q) i 1 ≡ get_or p.oam (4 * s + 1) 0 =
+    subst (λ (x : ℕ × ℕ × ℕ). get_or (look_at_all x.2 0 q (0, l0)).1 (4 * x.1 + 1) 0 ≡ get_or q.oam (4 * x.0 + 1) 0)
+      (λ k. (at k, place k, size k)) tile_raw in
+  let is_tall : not (eqb (bit_and p.ctrl_out 32) 0) ≡ true =
+    ap not ((eqb-eq-false_iff (bit_and p.ctrl_out 32) 0).1 tall_ne) in
+  let eq = sprite_high_is (evaluated q) i hi (omega (tile, small)) in
+  sym eq
+  ∙ cond_on (not (eqb (bit_and p.ctrl_out 32) 0))
+      (not (eqb (bit_and (entry_byte (evaluated q) i 1) 1) 0)) (not (eqb (bit_and p.ctrl_out 8) 0)) is_tall
+  ∙ ap (λ (t : ℕ). not (eqb (bit_and t 1) 0)) tile
+
+-- In 8x16 mode, any empty slot after the found sprites fetches tile 255 (A12 high).
+pub tall_empty_high :
+  (p : Ppu) (line i : ℕ) (o : OnLines) → bit_and p.ctrl_out 32 ≢ 0 →
+  ListedOn 64 p line o → how_many o line ≤ i → i < 8 →
+  sprite_high (evaluated (at_line line p)) i ≡ true
+tall_empty_high p line i o tall_ne listed ge hi =
+  let q = at_line line p in
+  let room = room_bounds (count_on_line 64 0 q) (how_many o line) listed.0 in
+  let past : 0 + count_on_line 64 0 q ≤ i = omega (ge, room.2 (omega (ge, hi))) in
+  let l0 = replicate 32 255 in
+  let start : (m : ℕ) → 0 ≤ m → m < 8 → get_or l0 (4 * m + 1) 0 ≡ 255 =
+    λ m _ hm. get_or-replicate 255 0 32 (omega (hm)) in
+  let tile : entry_byte (evaluated q) i 1 ≡ 255 =
+    looks-free-tile 64 0 0 q l0 (length-replicate 32 255) start i past hi in
+  let is_tall : not (eqb (bit_and p.ctrl_out 32) 0) ≡ true =
+    ap not ((eqb-eq-false_iff (bit_and p.ctrl_out 32) 0).1 tall_ne) in
+  let eq = sprite_high_is (evaluated q) i hi (omega (tile)) in
+  sym eq
+  ∙ cond_on (not (eqb (bit_and p.ctrl_out 32) 0))
+      (not (eqb (bit_and (entry_byte (evaluated q) i 1) 1) 0)) (not (eqb (bit_and p.ctrl_out 8) 0)) is_tall
+  ∙ ap (λ (t : ℕ). not (eqb (bit_and t 1) 0)) tile
+
+-- ============================================================================
+-- Section 3: Iterated board-side line counting (`lag::count`)
+-- ============================================================================
+
+-- Total CPU cycles elapsed after `k` whole lines of 341 dots starting with `w0` master clocks to dot 0.
+abbrev pub done_at : Region → ℕ → ℕ → ℕ
+done_at r w0 k = (w0 + k * 341 * ppu_div r - 1) / (timing_spec r).cpu_div
+
+-- Master clocks remaining to dot 0 of line `k`.
+abbrev pub wait_at : Region → ℕ → ℕ → ℕ
+wait_at r w0 k = w0 + k * 341 * ppu_div r - done_at r w0 k * (timing_spec r).cpu_div
+
+-- The `Beat` for line `k` (starting at dot 0).
+abbrev pub line_beat : Region → ℕ → ℕ → Beat
+line_beat r w0 k = record {
+  wait = wait_at r w0 k;
+  step = ppu_div r;
+  length = (timing_spec r).cpu_div;
+  from = 0;
+}
+
+-- How many CPU cycles finish during line `k`.
+abbrev pub line_cycles : Region → ℕ → ℕ → ℕ
+line_cycles r w0 k = (wait_at r w0 k + 341 * ppu_div r - 1) / (timing_spec r).cpu_div
+
+-- The cartridge after `k` whole visible lines from dot 0 of `p`, each via `clocks::line`.
+unfoldable pub count_lines : Region → ℕ → Ppu → ℕ → Cart → Cart
+count_lines _ _ _ zero c = c
+count_lines r w0 p (suc k) c =
+  line_over (line_beat r w0 k) (tiles_high p) (sprite_high (evaluated (on_row p k))) (line_cycles r w0 k)
+    (count_lines r w0 p k c)
+
+pub count_lines_zero : (r : Region) (w0 : ℕ) (p : Ppu) (c : Cart) → count_lines r w0 p 0 c ≡ c
+unfolding count_lines
+count_lines_zero _ _ _ _ = refl
+
+pub count_lines_suc :
+  (r : Region) (w0 : ℕ) (p : Ppu) (k : ℕ) (c : Cart) →
+  count_lines r w0 p (suc k) c
+    ≡ line_over (line_beat r w0 k) (tiles_high p) (sprite_high (evaluated (on_row p k))) (line_cycles r w0 k)
+        (count_lines r w0 p k c)
+unfolding count_lines
+count_lines_suc _ _ _ _ _ = refl
+
+-- Arithmetic of `done_at` and `wait_at`.
+pub done_at_zero : (r : Region) (w0 : ℕ) → 0 < w0 → w0 ≤ (timing_spec r).cpu_div → done_at r w0 0 ≡ 0
+done_at_zero Ntsc w0 h1 h2 = omega (h1, h2)
+done_at_zero Pal w0 h1 h2 = omega (h1, h2)
+done_at_zero Dendy w0 h1 h2 = omega (h1, h2)
+
+pub wait_at_zero : (r : Region) (w0 : ℕ) → 0 < w0 → w0 ≤ (timing_spec r).cpu_div → wait_at r w0 0 ≡ w0
+wait_at_zero Ntsc w0 h1 h2 = omega (h1, h2)
+wait_at_zero Pal w0 h1 h2 = omega (h1, h2)
+wait_at_zero Dendy w0 h1 h2 = omega (h1, h2)
+
+pub wait_at_bounds :
+  (r : Region) (w0 k : ℕ) → 0 < w0 →
+  (0 < wait_at r w0 k) × (wait_at r w0 k ≤ (timing_spec r).cpu_div)
+  × (done_at r w0 k * (timing_spec r).cpu_div + wait_at r w0 k ≡ w0 + k * 341 * ppu_div r)
+wait_at_bounds Ntsc w0 k h = (omega (h), omega (h), omega (h))
+wait_at_bounds Pal w0 k h = (omega (h), omega (h), omega (h))
+wait_at_bounds Dendy w0 k h = (omega (h), omega (h), omega (h))
+
+pub done_at_le_left :
+  (r : Region) (w0 k lines left : ℕ) → k ≤ lines →
+  w0 + lines * 341 * ppu_div r ≤ left * (timing_spec r).cpu_div + ppu_div r →
+  done_at r w0 k ≤ left
+done_at_le_left Ntsc w0 k lines left hk fits = omega (hk, fits)
+done_at_le_left Pal w0 k lines left hk fits = omega (hk, fits)
+done_at_le_left Dendy w0 k lines left hk fits = omega (hk, fits)
+
+pub count_step_arith :
+  (r : Region) (w0 k : ℕ) → 0 < w0 →
+  let d = (timing_spec r).cpu_div in
+  let step = ppu_div r in
+  let ov = line_cycles r w0 k in
+  (done_at r w0 k + ov ≡ done_at r w0 (suc k))
+  × (wait_at r w0 k + 341 * step - ov * d ≡ wait_at r w0 (suc k))
+  × (ov * d < wait_at r w0 k + 341 * step)
+  × (past (line_beat r w0 k) 341 ≤ ov)
+  × (ov < 200)
+count_step_arith Ntsc w0 k h = (omega (h), omega (h), omega (h), omega (h), omega (h))
+count_step_arith Pal w0 k h = (omega (h), omega (h), omega (h), omega (h), omega (h))
+count_step_arith Dendy w0 k h = (omega (h), omega (h), omega (h), omega (h), omega (h))
+
+pub line_beat_regular : (r : Region) (w0 k : ℕ) → 0 < w0 → Regular (line_beat r w0 k)
+line_beat_regular r w0 k h =
+  let b = wait_at_bounds r w0 k h in
+  (r, refl, refl, b.0, b.1, omega)
+
+-- `line_over` depends on `sprites` only for `i < 8`.
+joined-same :
+  (own : ℕ → Cart → Cart) (f g : ℕ → Bool) → ((i : ℕ) → i < 8 → f i ≡ g i)
+  → (n i : ℕ) (up : Bool) (w : OnWay) → i + n ≡ 8
+  → joined_sprites own f n i up w ≡ joined_sprites own g n i up w
+unfolding joined_sprites
+joined-same _ _ _ _ zero _ _ _ _ = refl
+joined-same own f g same (suc n) i up w e =
+  let one : f i ≡ g i = same i (omega (e)) in
+  let rises = cond up w (turn own (8 * i + 261) true w) in
+  let falls = cond up (turn own (8 * i + 257) false w) w in
+  ap (λ (b : Bool). joined_sprites own f n (suc i) b (cond b rises falls)) one
+  ∙ joined-same own f g same n (suc i) (g i) (cond (g i) rises falls) (omega (e))
+
+line-joined-same :
+  (own : ℕ → Cart → Cart) (tiles : Bool) (f g : ℕ → Bool) (w : OnWay) → ((i : ℕ) → i < 8 → f i ≡ g i)
+  → line_joined own 1 tiles f w ≡ line_joined own 1 tiles g w
+line-joined-same own tiles f g w same =
+  ap (λ (x : OnWay). cond tiles (pulse own 325 337 x) x)
+    (joined-same own f g same 8 0 tiles (column_turns own 1 tiles w) refl)
+
+sprite-falls-same : (f g : ℕ → Bool) → ((i : ℕ) → i < 8 → f i ≡ g i) → sprite_falls f ≡ sprite_falls g
+sprite-falls-same f g same =
+  λ k.
+    cond (same 0 omega k) 1 0 + cond (same 1 omega k) 1 0 + cond (same 2 omega k) 1 0 + cond (same 3 omega k) 1 0
+    + cond (same 4 omega k) 1 0 + cond (same 5 omega k) 1 0 + cond (same 6 omega k) 1 0 + cond (same 7 omega k) 1 0
+
+pub line_over_same_sprites :
+  (b : Beat) (tiles : Bool) (f g : ℕ → Bool) (cycles : ℕ) (c : Cart) →
+  ((i : ℕ) → i < 8 → f i ≡ g i) →
+  line_over b tiles f cycles c ≡ line_over b tiles g cycles c
+line_over_same_sprites b tiles f g cycles c same =
+  let m_eq : mcacc_cart (eqb b.from 0) tiles f c ≡ mcacc_cart (eqb b.from 0) tiles g c =
+    λ k. record c {
+      board = with_mmc3 c.board
+        (mcacc_falls
+          (cond (cond (eqb b.from 0) ((board_mmc3 c.board).a12_last || tiles) (board_mmc3 c.board).a12_last) 1 0
+            + cond tiles 34 0
+            + sprite-falls-same f g same k)
+          (board_mmc3 c.board))
+    } in
+  let r_eq : mmc3_line_over b tiles f cycles c ≡ mmc3_line_over b tiles g cycles c =
+    ap (λ (w : OnWay). cart_beside (cycles - past b 341) (arrive (steps b) 341 w))
+      (line-joined-same (steps b) tiles f g (begun b tiles c) same) in
+  λ k. cond (cart_is_mcacc c) (m_eq k) (r_eq k)
+
+-- ============================================================================
+-- Section 4: Multi-line induction in terms of `woven_dot` and `woven_skips`
+-- ============================================================================
+
+-- Chip and video after `k` whole visible lines starting at dot 0 of `p`, on fixed cart `c`.
+unfoldable pub lines_state : ℕ → Ppu → Cart → Video → (Ppu × Video)
+lines_state zero p _ vid = (p, vid)
+lines_state (suc m) p c vid = lines_and_one m (crossed p) c vid
+
+lines-state-suc :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  let s = lines_state k p c vid in
+  drawn_line (crossed s.0) c s.1 ≡ lines_state (suc k) p c vid
+unfolding lines_state lines drawn_next
+lines-state-suc zero _ _ _ = refl
+lines-state-suc (suc _) _ _ _ = refl
+
+-- `lines_and_one` produces the same chip and video on any two carts answering alike.
+lines-alike :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (k : ℕ) (p : Ppu) (c d : Cart) (vid : Video) → here c → here d →
+  lines k p c vid ≡ lines k p d vid
+unfolding lines
+lines-alike _ _ zero _ _ _ _ _ _ = refl
+lines-alike here plain (suc k) p c d vid hc hd =
+  let ih = lines-alike here plain k p c d vid hc hd in
+  let r = lines k p c vid in
+  next_alike here plain r.0 c d r.1 hc hd
+  ∙ (λ i. drawn_next (ih i).0 d (ih i).1)
+
+pub lines_and_one_alike :
+  (here : Cart → Type 0) → PlainPicture OnBus here →
+  (n : ℕ) (p : Ppu) (c d : Cart) (vid : Video) → here c → here d →
+  lines_and_one n p c vid ≡ lines_and_one n p d vid
+lines_and_one_alike here plain n p c d vid hc hd =
+  let l = lines-alike here plain n p c d vid hc hd in
+  let r = lines n p c vid in
+  line_alike here plain r.0 c d r.1 hc hd
+  ∙ (λ i. drawn_line (l i).0 d (l i).1)
+
+-- What a state at dot 0 after `k` lines preserves for the next line and for counters.
+abbrev StateAt : ℕ → Ppu → Cart → Ppu → Type 0
+StateAt k p c q =
+  Ready q × Going (crossed q) c × (q.dot ≡ 0) × (q.scanline ≡ p.scanline + k) × (q.bg.latch_nt < 256)
+  × (q.ciram ≡ p.ciram) × (q.ctrl_out ≡ p.ctrl_out) × (q.oam ≡ p.oam)
+  × (q.frame ≡ p.frame) × (q.vblanks ≡ p.vblanks)
+
+name-small-drawn :
+  (p : Ppu) (c : Cart) (vid : Video) → Going p c → (drawn_line p c vid).0.bg.latch_nt < 256
+unfolding drawn_line drawn_next plain_rest
+name-small-drawn p c vid going =
+  let w = painted (plain_window p c) 256 1 p vid in
+  let x = chip p 257 (evaluated p) (plain_columns 32 0 p c) w.0 in
+  let y = last_pixels x w.1 in
+  let l = loads_at false y.0 c in
+  let ram : l.0.ciram ≡ p.ciram = ap (λ (r : Ppu). r.ciram) (line_keeps p c vid going) in
+  let bytes : Bytes p c = going.1.0 in
+  let at = nt_addr l.1.v in
+  subst (λ (r : List ℕ). cart_ppu_read_val c at r < 256) (sym ram) (bytes at (nt_addr_small l.1.v))
+
+state-at-next :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) (q : Ppu) →
+  StateAt k p c q →
+  StateAt (suc k) p c (drawn_line (crossed q) c vid).0
+unfolding drawn_next
+state-at-next k p c vid q st =
+  let q1 = crossed q in
+  let g1 : Going q1 c = st.1 in
+  let q2 = (drawn_line q1 c vid).0 in
+  let lr = line_ready q1 c vid g1.0.7 in
+  let lk : (drawn_next q1 c vid).0 ≡ worn (line_on q1) (drawn_next q1 c vid).0 =
+    line_keeps q1 c vid g1 in
+  let g2 : Going (crossed q2) c = next_going q1 c vid g1 in
+  let at : q2.scanline ≡ p.scanline + suc k = lr.1 ∙ omega (st.3) in
+  ( lr.0
+  , g2
+  , lr.2
+  , at
+  , name-small-drawn q1 c vid g1
+  , ap (λ (x : Ppu). x.ciram) lk ∙ st.5
+  , ap (λ (x : Ppu). x.ctrl_out) lk ∙ st.6
+  , ap (λ (x : Ppu). x.oam) lk ∙ st.7
+  , ap (λ (x : Ppu). x.frame) lk ∙ st.8
+  , ap (λ (x : Ppu). x.vblanks) lk ∙ st.9
+  )
+
+-- One whole line of 341 woven dots from dot 0 on any watching board.
+woven-one-line :
+  (here : Cart → Type 0) (own : ℕ → Cart → Cart) → Watches here own →
+  (q : Ppu) (c d : Cart) (vid : Video) → here c → here d → Answers here q.ciram →
+  Ready q → q.scanline < 240 → q.dot ≡ 0 → q.bg.latch_nt < 256 →
+  let nxt = drawn_line (crossed q) c vid in
+  let e = dot_levels own (line_level (tiles_high q) (sprite_high (evaluated q))) 1 340 (see (tiles_high q) (own 0 d)) in
+  (woven_dot own 341 q d vid ≡ (nxt.0, e, nxt.1)) × here e
+woven-one-line here own ok q c d vid hc hd answers ready hl dot name =
+  let a = bit_and (pt_addr q) 16383 in
+  let on_bus : a < 16384 = omega (bit_and-le_right (pt_addr q) 16383) in
+  let high : a12 a ≡ tiles_high q = a12_on_bus (pt_addr q) ∙ a12_tile q q.bg.latch_nt name in
+  let q1 = crossed q in
+  let d0 = own 0 d in
+  let h0 : here d0 = ok.3 d 0 hd in
+  let d1 = see (tiles_high q) d0 in
+  let hd1 : here d1 = see_stays here own ok (tiles_high q) d0 h0 in
+  let sees : cart_ppu_addr d0 a ≡ d1 = ok.1 d0 a on_bus h0 ∙ ap (λ (b : Bool). see b d0) high in
+  let other : ppu_dot q d0 vid ≡ (q1, d1, vid) =
+    sym (iter_dot_one q d0 vid) ∙ first_dot q d0 vid ready.0 ready.1 hl dot ready.2 ∙ (λ i. (q1, sees i, vid)) in
+  let place : (j : ℕ) → suc j ≡ 1 + j = λ j. omega in
+  let still : settled q1 ≡ true = chip_settled q 1 (spr_show_secondary (raise q)) (asked_at a q) q in
+  let ready1 : Ready q1 = (still, refl, ready.2, ready.3, ready.4, ready.5, ready.6, ready.7) in
+  let found = found_by q1 q refl refl refl in
+  let level : (ℕ → Bool) → ℕ → Bool = line_level (tiles_high q) in
+  let old = sprite_high (evaluated q1) in
+  let sprites = sprite_high (evaluated q) in
+  let same : old ≡ sprites = λ i n.
+    let f : Found = found i in
+    sprite_high (evaluated_by 0 f.1 false q) n in
+  let b0 = line-by here own ok q1 c d1 vid hc hd1 answers ready1 hl refl in
+  let wl = whole_line here ok.0 q1 c vid hc ready1 hl refl in
+  let e = dot_levels own (level sprites) 1 340 d1 in
+  let b_eq : woven_dot (λ j. own (1 + j)) 340 q1 d1 vid ≡ ((drawn_line q1 c vid).0, e, (drawn_line q1 c vid).1) =
+    b0.0
+    ∙ (λ i. (wl.0 i, dot_levels own (level (same i)) 1 340 d1, wl.2 i)) in
+  let he : here e = subst here (λ i. dot_levels own (level (same i)) 1 340 d1) b0.2 in
+  ( woven_dot_suc own 340 q d vid
+    ∙ ap (λ (y : Ppu × Cart × Video). woven_dot (λ j. own (suc j)) 340 y.0 y.1 y.2) other
+    ∙ (λ i. woven_dot (λ j. own (place j i)) 340 q1 d1 vid)
+    ∙ b_eq
+  , he
+  )
+
+-- Connecting `between r w0` shifted by `k * 341` dots to `steps (line_beat r w0 k)`.
+given-pos : (r : Region) (w n : ℕ) → 0 < n → given r w n ≡ due r w (n - 1)
+given-pos _ _ zero h = absurd (omega (h))
+given-pos r w (suc m) _ = ap (due r w) omega
+
+due-at-line : (r : Region) (w0 k : ℕ) → 0 < w0 → due r w0 (k * 341) ≡ done_at r w0 k
+due-at-line Ntsc w0 k h = omega (h)
+due-at-line Pal w0 k h = omega (h)
+due-at-line Dendy w0 k h = omega (h)
+
+between-shift-suc :
+  (r : Region) (w0 k j : ℕ) → 0 < w0 →
+  between r w0 (k * 341 + suc j) ≡ steps (line_beat r w0 k) (suc j)
+unfolding line_beat_regular
+between-shift-suc r w0 k j h =
+  let b = line_beat r w0 k in
+  let reg = line_beat_regular r w0 k h in
+  let z_add : 0 + suc j ≡ suc j = omega in
+  let bw : steps b (suc j) ≡ between r (wait_at r w0 k) (suc j) =
+    ap (steps b) (sym z_add) ∙ ap (λ (f : ℕ → Cart → Cart). f (suc j)) (steps_between b reg) in
+  let g1 : given r w0 (k * 341 + suc j) ≡ due r w0 (k * 341 + suc j - 1) =
+    given-pos r w0 (k * 341 + suc j) omega in
+  let diff : due r w0 (k * 341 + suc j) - given r w0 (k * 341 + suc j)
+      ≡ due r (wait_at r w0 k) (suc j) - given r (wait_at r w0 k) (suc j) =
+    ap (λ (x : ℕ). due r w0 (k * 341 + suc j) - x) g1 ∙ go r w0 k j h in
+  (λ i c. cart_beside (diff i) c) ∙ sym bw
+  where
+    go : (r : Region) (w0 k j : ℕ) → 0 < w0 →
+      due r w0 (k * 341 + suc j) - due r w0 (k * 341 + suc j - 1)
+        ≡ due r (wait_at r w0 k) (suc j) - due r (wait_at r w0 k) j
+    go Ntsc w0 k j h = omega (h)
+    go Pal w0 k j h = omega (h)
+    go Dendy w0 k j h = omega (h)
+
+tail-cycles-eq :
+  (r : Region) (w0 k : ℕ) → 0 < w0 →
+  done_at r w0 (suc k) - given r w0 (suc k * 341) ≡ line_cycles r w0 k - past (line_beat r w0 k) 341
+tail-cycles-eq r w0 k h =
+  ap (λ (x : ℕ). done_at r w0 (suc k) - x) (given-pos r w0 (suc k * 341) omega) ∙ go r w0 k h
+  where
+    go : (r : Region) (w0 k : ℕ) → 0 < w0 →
+      done_at r w0 (suc k) - due r w0 (suc k * 341 - 1) ≡ line_cycles r w0 k - past (line_beat r w0 k) 341
+    go Ntsc w0 k h = omega (h)
+    go Pal w0 k h = omega (h)
+    go Dendy w0 k h = omega (h)
+
+steps-zero-id : (r : Region) (w0 k : ℕ) (c : Cart) → 0 < w0 → steps (line_beat r w0 k) 0 c ≡ c
+steps-zero-id r w0 k c h =
+  let b = line_beat r w0 k in
+  let z : past b 1 - past b 0 ≡ 0 = go r w0 k h in
+  ap (λ (n : ℕ). cart_beside n c) z ∙ cart_beside_none c
+  where
+    go : (r : Region) (w0 k : ℕ) → 0 < w0 → past (line_beat r w0 k) 1 - past (line_beat r w0 k) 0 ≡ 0
+    go Ntsc w0 k h = omega (h)
+    go Pal w0 k h = omega (h)
+    go Dendy w0 k h = omega (h)
+
+-- One line on the board side (MMC3 or MC-ACC).
+begun-zero : (b : Beat) (tiles : Bool) (c : Cart) → b.from ≡ 0 → begun b tiles c ≡ (1, see tiles (steps b 0 c))
+unfolding own_steps
+begun-zero b tiles c e =
+  let start : ℕ → OnWay = λ n. cond (eqb n 0) (turn (steps b) 0 tiles (n, c)) (n, c) in
+  ap start e
+
+more-cycles-mmc3 :
+  (c k : Cart) (m : Mmc3) → mmc3_hosted c.board ≡ true → (n : ℕ) → Mmc3Counts c m k →
+  Mmc3Counts c m (cart_beside n k)
+more-cycles-mmc3 c k m host n h =
+  let all : 1 * n - 0 * n ≡ n = omega in
+  subst (λ (x : ℕ). Mmc3Counts c m (cart_beside x k)) all ((mmc3_watches c m (λ d. d * n) host).3 k 0 h)
+
+dot-levels-stays :
+  (h : Cart → Type 0) (o : ℕ → Cart → Cart) → Watches h o →
+  (lv : ℕ → Bool) (x n : ℕ) (d : Cart) → h d → h (dot_levels o lv x n d)
+unfolding dot_levels
+dot-levels-stays _ _ _ _ _ zero _ hd = hd
+dot-levels-stays h o w lv x (suc n) d hd =
+  dot-levels-stays h o w lv (suc x) n (see (lv x) (o x d))
+    (see_stays h o w (lv x) (o x d) (w.3 d x hd))
+
+board-one-mmc3 :
+  (c0 c : Cart) (m : Mmc3) (b : Beat) (tiles : Bool) (sprites : ℕ → Bool) (cycles : ℕ) →
+  mmc3_hosted c0.board ≡ true → Regular b → b.from ≡ 0 → Mmc3Counts c0 m c →
+  let e = dot_levels (steps b) (line_level tiles sprites) 1 340 (see tiles (steps b 0 c)) in
+  let out = line_over b tiles sprites cycles c in
+  (cart_beside (cycles - past b 341) e ≡ out) × Mmc3Counts c0 m out
+board-one-mmc3 c0 c m b tiles sprites cycles host reg from hc =
+  let own = steps b in
+  let here : Cart → Type 0 = Mmc3Counts c0 m in
+  let ok = mmc3_watches c0 m (past b) host in
+  let quick = mmc3_skips_short c0 m (past b) host (past_next b reg) (past_slow b reg) in
+  let c1 = see tiles (own 0 c) in
+  let hc1 : here c1 = see_stays here own ok tiles (own 0 c) (ok.3 c 0 hc) in
+  let e = dot_levels own (line_level tiles sprites) 1 340 c1 in
+  let e_eq : e ≡ arrive own 341 (line_joined own 1 tiles sprites (begun b tiles c)) =
+    line_in_joined here own ok quick tiles sprites 1 c1 (1, c1) omega omega omega hc1 (own_steps_zero own 1 c1)
+    ∙ ap (λ (w : OnWay). arrive own 341 (line_joined own 1 tiles sprites w)) (sym (begun-zero b tiles c from)) in
+  let host_c : mmc3_hosted c.board ≡ true =
+    ap mmc3_hosted (ap (λ (x : Cart). x.board) hc.1) ∙ hosted_with c0.board hc.0 host in
+  let chip_c : board_mmc3 c.board ≡ hc.0 =
+    ap (λ (x : Cart). board_mmc3 x.board) hc.1 ∙ board_mmc3_with c0.board hc.0 host in
+  let not_acc : cart_is_mcacc c ≡ false =
+    λ i. host_c i && (ap mmc3_is_mcacc chip_c ∙ hc.5) i in
+  let out_eq : cart_beside (cycles - past b 341) e ≡ line_over b tiles sprites cycles c =
+    ap (cart_beside (cycles - past b 341)) e_eq
+    ∙ sym (cond_off (cart_is_mcacc c) (mcacc_cart (eqb b.from 0) tiles sprites c)
+        (mmc3_line_over b tiles sprites cycles c) not_acc) in
+  let he : here e = dot-levels-stays here own ok (line_level tiles sprites) 1 340 c1 hc1 in
+  (out_eq, subst here out_eq (more-cycles-mmc3 c0 e m host (cycles - past b 341) he))
+
+board-one-mcacc :
+  (c0 c : Cart) (m : Mmc3) (b : Beat) (tiles : Bool) (sprites : ℕ → Bool) (cycles : ℕ) →
+  mmc3_hosted c0.board ≡ true → b.from ≡ 0 → McAccCounts c0 m c →
+  let e = dot_levels (steps b) (line_level tiles sprites) 1 340 (see tiles (steps b 0 c)) in
+  let out = line_over b tiles sprites cycles c in
+  (cart_beside (cycles - past b 341) e ≡ out) × McAccCounts c0 m out
+board-one-mcacc c0 c m b tiles sprites cycles host from hc =
+  let own = steps b in
+  let here : Cart → Type 0 = McAccCounts c0 m in
+  let ok = mcacc_watches c0 m (past b) host in
+  let m1 = mcacc_line_board true tiles sprites hc.0 in
+  let e = dot_levels own (line_level tiles sprites) 1 340 (see tiles (own 0 c)) in
+  let e_eq : e ≡ with-chip c0 m1 =
+    ap (λ (y : Cart). dot_levels own (line_level tiles sprites) 1 340 (see tiles (own 0 y))) hc.1
+    ∙ mcacc_dot_levels_from_zero c0 (past b) tiles sprites sprites hc.0 host hc.5 (λ _ _. refl) in
+  let hm1 : mmc3_is_mcacc m1 ≡ true =
+    mcacc_falls_is (mcacc_line_falls true tiles sprites hc.0) hc.0 hc.5 in
+  let stay : cart_beside (cycles - past b 341) (with-chip c0 m1) ≡ with-chip c0 m1 =
+    mcacc_beside_chip (cycles - past b 341) c0 m1 host hm1 in
+  let host_c : mmc3_hosted c.board ≡ true =
+    ap mmc3_hosted (ap (λ (x : Cart). x.board) hc.1) ∙ hosted_with c0.board hc.0 host in
+  let chip_c : board_mmc3 c.board ≡ hc.0 =
+    ap (λ (x : Cart). board_mmc3 x.board) hc.1 ∙ board_mmc3_with c0.board hc.0 host in
+  let is_acc : cart_is_mcacc c ≡ true =
+    λ i. host_c i && (ap mmc3_is_mcacc chip_c ∙ hc.5) i in
+  let cart_eq : mcacc_cart (eqb b.from 0) tiles sprites c ≡ with-chip c0 m1 =
+    (λ i. record (hc.1 i) {
+      board = with_mmc3 (hc.1 i).board
+        (mcacc_line_board (eqb (from i) 0) tiles sprites (chip_c i))
+    })
+    ∙ (λ i. record c0 { board = with_mmc3_twice c0.board hc.0 m1 i }) in
+  let out_eq : cart_beside (cycles - past b 341) e ≡ line_over b tiles sprites cycles c =
+    ap (cart_beside (cycles - past b 341)) e_eq
+    ∙ stay
+    ∙ sym cart_eq
+    ∙ sym (cond_on (cart_is_mcacc c) (mcacc_cart (eqb b.from 0) tiles sprites c)
+        (mmc3_line_over b tiles sprites cycles c) is_acc) in
+  let b1 = mcacc_falls_banks (mcacc_line_falls true tiles sprites hc.0) hc.0 in
+  let hm_out : here (with-chip c0 m1) =
+    (m1, refl, b1.0 ∙ hc.2, b1.1 ∙ hc.3, b1.2 ∙ hc.4, hm1) in
+  let to_out : with-chip c0 m1 ≡ line_over b tiles sprites cycles c =
+    sym cart_eq
+    ∙ sym (cond_on (cart_is_mcacc c) (mcacc_cart (eqb b.from 0) tiles sprites c)
+        (mmc3_line_over b tiles sprites cycles c) is_acc) in
+  (out_eq, subst here to_out hm_out)
+
+-- `k` lines of `woven_dot` on an MMC3 (non-MC-ACC) or MC-ACC board.
+counted-lines-mmc3 :
+  (r : Region) (w0 k : ℕ) (p : Ppu) (c0 : Cart) (m : Mmc3) (vid : Video) →
+  0 < w0 → w0 ≤ (timing_spec r).cpu_div → p.scanline + k ≤ 240 →
+  mmc3_hosted c0.board ≡ true → board_mmc3 c0.board ≡ m → mmc3_is_mcacc m ≡ false →
+  StateAt 0 p c0 p → Bytes p c0 →
+  let t = woven_dot (between r w0) (k * 341) p c0 vid in
+  let s = lines_state k p c0 vid in
+  let ck = count_lines r w0 p k c0 in
+  (t.0 ≡ s.0) × (t.2 ≡ s.1)
+  × (cart_beside (done_at r w0 k - given r w0 (k * 341)) t.1 ≡ ck)
+  × Mmc3Counts c0 m ck × StateAt k p c0 s.0
+unfolding lines_state
+counted-lines-mmc3 r w0 zero p c0 m vid hw0 hw0_le _ host is_m not_acc st0 _ =
+  let dz : done_at r w0 0 - 0 ≡ 0 = omega (done_at_zero r w0 hw0 hw0_le) in
+  ( ap (λ (x : Ppu × Cart × Video). x.0) (woven_dot_zero (between r w0) p c0 vid)
+  , ap (λ (x : Ppu × Cart × Video). x.2) (woven_dot_zero (between r w0) p c0 vid)
+  , ap (λ (x : Ppu × Cart × Video). cart_beside (done_at r w0 0 - 0) x.1) (woven_dot_zero (between r w0) p c0 vid)
+    ∙ ap (λ (n : ℕ). cart_beside n c0) dz
+    ∙ cart_beside_none c0
+    ∙ sym (count_lines_zero r w0 p c0)
+  , subst (Mmc3Counts c0 m) (sym (count_lines_zero r w0 p c0)) (mmc3_counts c0 m host is_m not_acc)
+  , st0
+  )
+counted-lines-mmc3 r w0 (suc k) p c0 m vid hw0 hw0_le hl host is_m not_acc st0 bytes =
+  let ih = counted-lines-mmc3 r w0 k p c0 m vid hw0 hw0_le (omega (hl)) host is_m not_acc st0 bytes in
+  let t = woven_dot (between r w0) (k * 341) p c0 vid in
+  let s = lines_state k p c0 vid in
+  let ck = count_lines r w0 p k c0 in
+  let b = line_beat r w0 k in
+  let reg = line_beat_regular r w0 k hw0 in
+  let here : Cart → Type 0 = Mmc3Counts c0 m in
+  let ok = mmc3_watches c0 m (past b) host in
+  let hc0 : here c0 = mmc3_counts c0 m host is_m not_acc in
+  let answers : Answers here s.0.ciram =
+    subst (Answers here) (sym ih.4.5) (answers-here here ok.0 p c0 hc0 bytes) in
+  let split : suc k * 341 ≡ k * 341 + 341 = omega in
+  let own_k : ℕ → Cart → Cart = λ j. between r w0 (k * 341 + j) in
+  let z0 : k * 341 + 0 ≡ k * 341 = omega in
+  let dot0_cart : own_k 0 t.1 ≡ steps b 0 ck =
+    ap (λ (m : ℕ). between r w0 m t.1) z0
+    ∙ ap (λ (n : ℕ). cart_beside (n - given r w0 (k * 341)) t.1) (due-at-line r w0 k hw0)
+    ∙ ih.2
+    ∙ sym (steps-zero-id r w0 k ck hw0) in
+  let same_step : woven_dot own_k 341 s.0 t.1 s.1 ≡ woven_dot (steps b) 341 s.0 ck s.1 =
+    woven_dot_suc own_k 340 s.0 t.1 s.1
+    ∙ (λ i.
+        let r0 = ppu_dot s.0 (dot0_cart i) s.1 in
+        woven_dot (λ j. between-shift-suc r w0 k j hw0 i) 340 r0.0 r0.1 r0.2)
+    ∙ sym (woven_dot_suc (steps b) 340 s.0 ck s.1) in
+  let one =
+    woven-one-line here (steps b) ok s.0 c0 ck s.1 hc0 ih.3 answers ih.4.0 (omega (ih.4.3, hl)) ih.4.2 ih.4.4 in
+  let all : woven_dot (between r w0) (suc k * 341) p c0 vid
+      ≡ ( (drawn_line (crossed s.0) c0 s.1).0
+        , dot_levels (steps b) (line_level (tiles_high s.0) (sprite_high (evaluated s.0))) 1 340
+            (see (tiles_high s.0) (steps b 0 ck))
+        , (drawn_line (crossed s.0) c0 s.1).1
+        ) =
+    ap (λ (n : ℕ). woven_dot (between r w0) n p c0 vid) split
+    ∙ woven_dot_add (between r w0) (k * 341) 341 p c0 vid
+    ∙ (λ i. woven_dot own_k 341 (ih.0 i) t.1 (ih.1 i))
+    ∙ same_step
+    ∙ one.0 in
+  let th_eq : tiles_high s.0 ≡ tiles_high p = ap (λ (x : ℕ). not (eqb (bit_and x 16) 0)) ih.4.6 in
+  let sp_eq : sprite_high (evaluated s.0) ≡ sprite_high (evaluated (on_row p k)) =
+    let f = found_by s.0 (on_row p k) ih.4.7 ih.4.3 ih.4.6 in
+    λ i n. sprite_high (evaluated_by 0 (f i).1 false (record p { scanline = ih.4.3 i; ctrl_out = ih.4.6 i })) n in
+  let e_eq :
+      dot_levels (steps b) (line_level (tiles_high s.0) (sprite_high (evaluated s.0))) 1 340
+        (see (tiles_high s.0) (steps b 0 ck))
+      ≡ dot_levels (steps b) (line_level (tiles_high p) (sprite_high (evaluated (on_row p k)))) 1 340
+          (see (tiles_high p) (steps b 0 ck)) =
+    λ i. dot_levels (steps b) (line_level (th_eq i) (sp_eq i)) 1 340 (see (th_eq i) (steps b 0 ck)) in
+  let bd = board-one-mmc3 c0 ck m b (tiles_high p) (sprite_high (evaluated (on_row p k)))
+      (line_cycles r w0 k) host reg refl ih.3 in
+  let suc_s = lines-state-suc k p c0 vid in
+  let suc_c = sym (count_lines_suc r w0 p k c0) in
+  ( (λ i. (all i).0) ∙ (λ i. (suc_s i).0)
+  , (λ i. (all i).2) ∙ (λ i. (suc_s i).1)
+  , (λ i. cart_beside (tail-cycles-eq r w0 k hw0 i) ((all i).1))
+    ∙ ap (cart_beside (line_cycles r w0 k - past b 341)) e_eq
+    ∙ bd.0
+    ∙ suc_c
+  , subst here suc_c bd.1
+  , subst (StateAt (suc k) p c0) (λ i. (suc_s i).0) (state-at-next k p c0 s.1 s.0 ih.4)
+  )
+
+counted-lines-mcacc :
+  (r : Region) (w0 k : ℕ) (p : Ppu) (c0 : Cart) (m : Mmc3) (vid : Video) →
+  0 < w0 → w0 ≤ (timing_spec r).cpu_div → p.scanline + k ≤ 240 →
+  mmc3_hosted c0.board ≡ true → board_mmc3 c0.board ≡ m → mmc3_is_mcacc m ≡ true →
+  StateAt 0 p c0 p → Bytes p c0 →
+  let t = woven_dot (between r w0) (k * 341) p c0 vid in
+  let s = lines_state k p c0 vid in
+  let ck = count_lines r w0 p k c0 in
+  (t.0 ≡ s.0) × (t.2 ≡ s.1)
+  × (cart_beside (done_at r w0 k - given r w0 (k * 341)) t.1 ≡ ck)
+  × McAccCounts c0 m ck × StateAt k p c0 s.0
+unfolding lines_state
+counted-lines-mcacc r w0 zero p c0 m vid hw0 hw0_le _ host is_m is_acc st0 _ =
+  let dz : done_at r w0 0 - 0 ≡ 0 = omega (done_at_zero r w0 hw0 hw0_le) in
+  ( ap (λ (x : Ppu × Cart × Video). x.0) (woven_dot_zero (between r w0) p c0 vid)
+  , ap (λ (x : Ppu × Cart × Video). x.2) (woven_dot_zero (between r w0) p c0 vid)
+  , ap (λ (x : Ppu × Cart × Video). cart_beside (done_at r w0 0 - 0) x.1) (woven_dot_zero (between r w0) p c0 vid)
+    ∙ ap (λ (n : ℕ). cart_beside n c0) dz
+    ∙ cart_beside_none c0
+    ∙ sym (count_lines_zero r w0 p c0)
+  , subst (McAccCounts c0 m) (sym (count_lines_zero r w0 p c0)) (mcacc_counts c0 m host is_m is_acc)
+  , st0
+  )
+counted-lines-mcacc r w0 (suc k) p c0 m vid hw0 hw0_le hl host is_m is_acc st0 bytes =
+  let ih = counted-lines-mcacc r w0 k p c0 m vid hw0 hw0_le (omega (hl)) host is_m is_acc st0 bytes in
+  let t = woven_dot (between r w0) (k * 341) p c0 vid in
+  let s = lines_state k p c0 vid in
+  let ck = count_lines r w0 p k c0 in
+  let b = line_beat r w0 k in
+  let here : Cart → Type 0 = McAccCounts c0 m in
+  let ok = mcacc_watches c0 m (past b) host in
+  let hc0 : here c0 = mcacc_counts c0 m host is_m is_acc in
+  let answers : Answers here s.0.ciram =
+    subst (Answers here) (sym ih.4.5) (answers-here here ok.0 p c0 hc0 bytes) in
+  let split : suc k * 341 ≡ k * 341 + 341 = omega in
+  let own_k : ℕ → Cart → Cart = λ j. between r w0 (k * 341 + j) in
+  let z0 : k * 341 + 0 ≡ k * 341 = omega in
+  let dot0_cart : own_k 0 t.1 ≡ steps b 0 ck =
+    ap (λ (m : ℕ). between r w0 m t.1) z0
+    ∙ ap (λ (n : ℕ). cart_beside (n - given r w0 (k * 341)) t.1) (due-at-line r w0 k hw0)
+    ∙ ih.2
+    ∙ sym (steps-zero-id r w0 k ck hw0) in
+  let same_step : woven_dot own_k 341 s.0 t.1 s.1 ≡ woven_dot (steps b) 341 s.0 ck s.1 =
+    woven_dot_suc own_k 340 s.0 t.1 s.1
+    ∙ (λ i.
+        let r0 = ppu_dot s.0 (dot0_cart i) s.1 in
+        woven_dot (λ j. between-shift-suc r w0 k j hw0 i) 340 r0.0 r0.1 r0.2)
+    ∙ sym (woven_dot_suc (steps b) 340 s.0 ck s.1) in
+  let one =
+    woven-one-line here (steps b) ok s.0 c0 ck s.1 hc0 ih.3 answers ih.4.0 (omega (ih.4.3, hl)) ih.4.2 ih.4.4 in
+  let all : woven_dot (between r w0) (suc k * 341) p c0 vid
+      ≡ ( (drawn_line (crossed s.0) c0 s.1).0
+        , dot_levels (steps b) (line_level (tiles_high s.0) (sprite_high (evaluated s.0))) 1 340
+            (see (tiles_high s.0) (steps b 0 ck))
+        , (drawn_line (crossed s.0) c0 s.1).1
+        ) =
+    ap (λ (n : ℕ). woven_dot (between r w0) n p c0 vid) split
+    ∙ woven_dot_add (between r w0) (k * 341) 341 p c0 vid
+    ∙ (λ i. woven_dot own_k 341 (ih.0 i) t.1 (ih.1 i))
+    ∙ same_step
+    ∙ one.0 in
+  let th_eq : tiles_high s.0 ≡ tiles_high p = ap (λ (x : ℕ). not (eqb (bit_and x 16) 0)) ih.4.6 in
+  let sp_eq : sprite_high (evaluated s.0) ≡ sprite_high (evaluated (on_row p k)) =
+    let f = found_by s.0 (on_row p k) ih.4.7 ih.4.3 ih.4.6 in
+    λ i n. sprite_high (evaluated_by 0 (f i).1 false (record p { scanline = ih.4.3 i; ctrl_out = ih.4.6 i })) n in
+  let e_eq :
+      dot_levels (steps b) (line_level (tiles_high s.0) (sprite_high (evaluated s.0))) 1 340
+        (see (tiles_high s.0) (steps b 0 ck))
+      ≡ dot_levels (steps b) (line_level (tiles_high p) (sprite_high (evaluated (on_row p k)))) 1 340
+          (see (tiles_high p) (steps b 0 ck)) =
+    λ i. dot_levels (steps b) (line_level (th_eq i) (sp_eq i)) 1 340 (see (th_eq i) (steps b 0 ck)) in
+  let bd = board-one-mcacc c0 ck m b (tiles_high p) (sprite_high (evaluated (on_row p k)))
+      (line_cycles r w0 k) host refl ih.3 in
+  let suc_s = lines-state-suc k p c0 vid in
+  let suc_c = sym (count_lines_suc r w0 p k c0) in
+  ( (λ i. (all i).0) ∙ (λ i. (suc_s i).0)
+  , (λ i. (all i).2) ∙ (λ i. (suc_s i).1)
+  , (λ i. cart_beside (tail-cycles-eq r w0 k hw0 i) ((all i).1))
+    ∙ ap (cart_beside (line_cycles r w0 k - past b 341)) e_eq
+    ∙ bd.0
+    ∙ suc_c
+  , subst here suc_c bd.1
+  , subst (StateAt (suc k) p c0) (λ i. (suc_s i).0) (state-at-next k p c0 s.1 s.0 ih.4)
+  )
+
+-- `count_lines` preserves `Counted` and `Sees` (without needing `StateAt`).
+keep-mmc3 :
+  (r : Region) (w0 : ℕ) (p : Ppu) (c0 : Cart) (m : Mmc3) →
+  0 < w0 → mmc3_hosted c0.board ≡ true → board_mmc3 c0.board ≡ m → mmc3_is_mcacc m ≡ false →
+  (j : ℕ) → Mmc3Counts c0 m (count_lines r w0 p j c0)
+keep-mmc3 r w0 p c0 m _ host is_m not_acc zero =
+  subst (Mmc3Counts c0 m) (sym (count_lines_zero r w0 p c0))
+    (mmc3_counts c0 m host is_m not_acc)
+keep-mmc3 r w0 p c0 m hw0 host is_m not_acc (suc j) =
+  let prev = keep-mmc3 r w0 p c0 m hw0 host is_m not_acc j in
+  let b = line_beat r w0 j in
+  let reg = line_beat_regular r w0 j hw0 in
+  let step = board-one-mmc3 c0 (count_lines r w0 p j c0) m b (tiles_high p)
+      (sprite_high (evaluated (on_row p j))) (line_cycles r w0 j) host reg refl prev in
+  subst (Mmc3Counts c0 m) (sym (count_lines_suc r w0 p j c0)) step.1
+
+keep-acc :
+  (r : Region) (w0 : ℕ) (p : Ppu) (c0 : Cart) (m : Mmc3) →
+  0 < w0 → mmc3_hosted c0.board ≡ true → board_mmc3 c0.board ≡ m → mmc3_is_mcacc m ≡ true →
+  (j : ℕ) → McAccCounts c0 m (count_lines r w0 p j c0)
+keep-acc r w0 p c0 m _ host is_m is_acc zero =
+  subst (McAccCounts c0 m) (sym (count_lines_zero r w0 p c0))
+    (mcacc_counts c0 m host is_m is_acc)
+keep-acc r w0 p c0 m hw0 host is_m is_acc (suc j) =
+  let prev = keep-acc r w0 p c0 m hw0 host is_m is_acc j in
+  let b = line_beat r w0 j in
+  let step = board-one-mcacc c0 (count_lines r w0 p j c0) m b (tiles_high p)
+      (sprite_high (evaluated (on_row p j))) (line_cycles r w0 j) host refl prev in
+  subst (McAccCounts c0 m) (sym (count_lines_suc r w0 p j c0)) step.1
+
+pub count_lines_keeps :
+  (r : Region) (w0 k : ℕ) (p : Ppu) (l : Look) (c0 : Cart) →
+  0 < w0 → w0 ≤ (timing_spec r).cpu_div → Counted c0 → Sees l c0 →
+  let ck = count_lines r w0 p k c0 in
+  Counted ck × Sees l ck
+count_lines_keeps r w0 k p l c0 hw0 _ host sees =
+  let m = board_mmc3 c0.board in
+  elim (either (mmc3_is_mcacc m)) [
+    inl is_acc ↦
+      let hc : McAccCounts c0 m (count_lines r w0 p k c0) = keep-acc r w0 p c0 m hw0 host refl is_acc k in
+      ( ap mmc3_hosted (ap (λ (x : Cart). x.board) hc.1) ∙ hosted_with c0.board hc.0 host
+      , sees_mcacc l c0 (count_lines r w0 p k c0) m host refl hc sees
+      )
+    | inr not_acc ↦
+      let hc : Mmc3Counts c0 m (count_lines r w0 p k c0) = keep-mmc3 r w0 p c0 m hw0 host refl not_acc k in
+      ( ap mmc3_hosted (ap (λ (x : Cart). x.board) hc.1) ∙ hosted_with c0.board hc.0 host
+      , sees_counted l c0 (count_lines r w0 p k c0) m host refl hc sees
+      )
+  ]
+
+-- Decay leaves `frame` and `vblanks` untouched.
+decay-keeps-counts : (n : ℕ) (p : Ppu) → ((decay_dots n p).frame ≡ p.frame) × ((decay_dots n p).vblanks ≡ p.vblanks)
+unfolding decay_dots
+decay-keeps-counts zero _ = (refl, refl)
+decay-keeps-counts (suc n) p =
+  let ih = decay-keeps-counts n (reg_tick_decay p) in
+  let one = decay_is_fade p in
+  (ih.0 ∙ ap (λ (x : Ppu). x.frame) one, ih.1 ∙ ap (λ (x : Ppu). x.vblanks) one)
+
+done-at-bounds :
+  (r : Region) (w0 n left : ℕ) → 0 < w0 → 0 < n →
+  w0 + n * 341 * ppu_div r ≤ left * (timing_spec r).cpu_div + ppu_div r →
+  (given r w0 (n * 341) ≤ done_at r w0 n)
+  × (done_at r w0 n ≤ left)
+  × (done_at r w0 n * (timing_spec r).cpu_div < w0 + n * 341 * ppu_div r)
+done-at-bounds _ _ zero _ _ hn _ = absurd (omega (hn))
+done-at-bounds r w0 (suc m) left hw0 _ fits =
+  let g = given-pos r w0 (suc m * 341) omega in
+  let h = go r w0 m left hw0 fits in
+  (subst (λ (x : ℕ). x ≤ done_at r w0 (suc m)) (sym g) h.0, h.1, h.2)
+  where
+    go : (r : Region) (w0 m left : ℕ) → 0 < w0 →
+      w0 + suc m * 341 * ppu_div r ≤ left * (timing_spec r).cpu_div + ppu_div r →
+      (due r w0 (suc m * 341 - 1) ≤ done_at r w0 (suc m))
+      × (done_at r w0 (suc m) ≤ left)
+      × (done_at r w0 (suc m) * (timing_spec r).cpu_div < w0 + suc m * 341 * ppu_div r)
+    go Ntsc w0 m left hw0 fits = (omega (hw0), omega (fits), omega (hw0))
+    go Pal w0 m left hw0 fits = (omega (hw0), omega (fits), omega (hw0))
+    go Dendy w0 m left hw0 fits = (omega (hw0), omega (fits), omega (hw0))
+
+-- Main theorem for `lag::several`: `more + 1` visible lines on a counting board.
+pub several_lines_picture :
+  {nes1 : Nes} {p_drawn p_new : Ppu} {vid_new : Video} {lines_arg over dots_arg : ℕ}
+  (nes nes_new : Nes) (out out_new : Output) (l : Look) (more left : ℕ) →
+  0 < left → 0 < more → nes.ppu.scanline + more < 240 → nes.ppu.dot ≡ 0 →
+  nes.ppu.bg.latch_nt < 256 →
+  0 < nes.clock.ppu_wait → nes.clock.ppu_wait ≤ (timing_spec nes.region).cpu_div →
+  nes.clock.ppu_wait + (more + 1) * 341 * ppu_div nes.region
+    ≤ left * (timing_spec nes.region).cpu_div + ppu_div nes.region →
+  Counted nes.cart → Sees l nes.cart → Starts nes.ppu → TakesMany nes.ppu nes.cart →
+  Counts nes.ppu.frame nes.ppu.vblanks → Counts nes.counters.frames nes.counters.vblanks →
+  lines_arg ≡ more + 1 →
+  dots_arg ≡ 341 * (more + 1) →
+  over ≡ done_at nes.region nes.clock.ppu_wait lines_arg →
+  nes1 ≡ record nes {
+    cart = count_lines nes.region nes.clock.ppu_wait nes.ppu lines_arg nes.cart;
+    clock = record nes.clock { ppu_wait = wait_at nes.region nes.clock.ppu_wait lines_arg };
+  } →
+  (p_drawn, vid_new) ≡ lines_and_one more (crossed nes1.ppu) nes1.cart out.video →
+  p_new ≡ decay_dots dots_arg p_drawn →
+  nes_new ≡ record nes1 { ppu = p_new } →
+  out_new ≡ record out { video = vid_new } →
+  picture (left - over) (nes_new, out_new) ≡ picture left (nes, out)
+unfolding lines_state
+several_lines_picture {nes1} {p_drawn} {p_new} {vid_new} {lines_arg} {over} {dots_arg}
+    nes nes_new out out_new l more left
+    hleft hmore hinside hdot hlatch hw0 hw0_le hfits host sees starts takes chip_c cnt_c
+    hlines hdots hover hnes1 hdrawn hdec hnes_new hout_new =
+  let r = nes.region in
+  let w0 = nes.clock.ppu_wait in
+  let p = nes.ppu in
+  let c0 = nes.cart in
+  let vid = out.video in
+  let m = board_mmc3 c0.board in
+  let lines_n = suc more in
+  let lines_eq : lines_arg ≡ lines_n = omega (hlines) in
+  let dots_n = lines_n * 341 in
+  let dots_eq : dots_arg ≡ dots_n = omega (hdots) in
+  let h = takes.0 in
+  let start : Starting p c0 =
+    (start_is_ready p h.2 h.0 h.1 h.4 h.5, h.3, (takes.1, h.6.0, h.6.1, h.6.2, h.6.3), hdot, takes.3) in
+  let st0 : StateAt 0 p c0 p =
+    (start.0, start_going p c0 start, hdot, omega, hlatch, refl, refl, refl, refl, refl) in
+  let bytes : Bytes p c0 = h.3.0 in
+  let c_new = count_lines r w0 p lines_n c0 in
+  let over_n = done_at r w0 lines_n in
+  let w_new = wait_at r w0 lines_n in
+  let nes1_ppu : nes1.ppu ≡ p = ap (λ (x : Nes). x.ppu) hnes1 in
+  let nes1_cart : nes1.cart ≡ c_new =
+    ap (λ (x : Nes). x.cart) hnes1 ∙ ap (λ (k : ℕ). count_lines r w0 p k c0) lines_eq in
+  let same_c : (p_drawn, vid_new) ≡ lines_and_one more (crossed p) c0 vid =
+    hdrawn
+    ∙ (λ i. lines_and_one more (crossed (nes1_ppu i)) (nes1_cart i) vid)
+    ∙ elim (either (mmc3_is_mcacc m)) [
+        inl is_acc ↦
+          let wv = counted-lines-mcacc r w0 lines_n p c0 m vid hw0 hw0_le (omega (hinside)) host refl is_acc st0 bytes in
+          let ok = mcacc_watches c0 m (λ _. 0) host in
+          lines_and_one_alike (McAccCounts c0 m) ok.0 more (crossed p) c_new c0 vid wv.3
+            (mcacc_counts c0 m host refl is_acc)
+        | inr not_acc ↦
+          let wv = counted-lines-mmc3 r w0 lines_n p c0 m vid hw0 hw0_le (omega (hinside)) host refl not_acc st0 bytes in
+          let ok = mmc3_watches c0 m (λ _. 0) host in
+          lines_and_one_alike (Mmc3Counts c0 m) ok.0 more (crossed p) c_new c0 vid wv.3
+            (mmc3_counts c0 m host refl not_acc)
+      ] in
+  let wv_both :
+      let t = woven_dot (between r w0) dots_n p c0 vid in
+      let s = lines_state lines_n p c0 vid in
+      (t.0 ≡ s.0) × (t.2 ≡ s.1)
+      × (cart_beside (over_n - given r w0 dots_n) t.1 ≡ c_new)
+      × (s.0.frame ≡ p.frame) × (s.0.vblanks ≡ p.vblanks) =
+    elim (either (mmc3_is_mcacc m)) [
+      inl is_acc ↦
+        let wv = counted-lines-mcacc r w0 lines_n p c0 m vid hw0 hw0_le (omega (hinside)) host refl is_acc st0 bytes in
+        (wv.0, wv.1, wv.2, wv.4.8, wv.4.9)
+      | inr not_acc ↦
+        let wv = counted-lines-mmc3 r w0 lines_n p c0 m vid hw0 hw0_le (omega (hinside)) host refl not_acc st0 bytes in
+        (wv.0, wv.1, wv.2, wv.4.8, wv.4.9)
+    ] in
+  let t_dot = woven_dot (between r w0) dots_n p c0 vid in
+  let t_tick = woven_tick (between r w0) dots_n p c0 vid in
+  let ticks_eq : t_tick ≡ (decay_dots (0 + dots_n) t_dot.0, t_dot.1, t_dot.2) =
+    ap (λ (x : Ppu). woven_tick (between r w0) dots_n x c0 vid) (sym (decay_dots_zero p))
+    ∙ woven_ticks_are_dots (between r w0) dots_n 0 p c0 vid (settled_is_idle p starts.4) in
+  let z_add : dots_n ≡ 0 + dots_n = omega in
+  let p_eq : p_new ≡ t_tick.0 =
+    hdec
+    ∙ (λ i. decay_dots (dots_eq i) (same_c i).0)
+    ∙ ap (decay_dots dots_n) (sym wv_both.0)
+    ∙ ap (λ (k : ℕ). decay_dots k t_dot.0) z_add
+    ∙ sym (ap (λ (x : Ppu × Cart × Video). x.0) ticks_eq) in
+  let v_eq : vid_new ≡ t_tick.2 =
+    (λ i. (same_c i).1)
+    ∙ sym wv_both.1
+    ∙ sym (ap (λ (x : Ppu × Cart × Video). x.2) ticks_eq) in
+  let c_eq : c_new ≡ cart_beside (over_n - given r w0 dots_n) t_tick.1 =
+    sym wv_both.2
+    ∙ ap (cart_beside (over_n - given r w0 dots_n)) (sym (ap (λ (x : Ppu × Cart × Video). x.1) ticks_eq)) in
+  let dk = decay-keeps-counts dots_arg p_drawn in
+  let f_eq : p_new.frame ≡ p.frame =
+    ap (λ (x : Ppu). x.frame) hdec ∙ dk.0 ∙ (λ i. (same_c i).0.frame) ∙ wv_both.3 in
+  let vb_eq : p_new.vblanks ≡ p.vblanks =
+    ap (λ (x : Ppu). x.vblanks) hdec ∙ dk.1 ∙ (λ i. (same_c i).0.vblanks) ∙ wv_both.4 in
+  let cnt_f : nes.counters.frames ≡ counted_on nes.counters.frames p.frame p_new.frame =
+    sym (ap (counted_on nes.counters.frames p.frame) f_eq ∙ counted-none nes.counters.frames p.frame cnt_c.0) in
+  let cnt_v : nes.counters.vblanks ≡ counted_on nes.counters.vblanks p.vblanks p_new.vblanks =
+    sym (ap (counted_on nes.counters.vblanks p.vblanks) vb_eq ∙ counted-none nes.counters.vblanks p.vblanks cnt_c.1) in
+  let more_suc : more + 1 ≡ lines_n = omega in
+  let fits1 : w0 + dots_n * ppu_div r ≤ left * (timing_spec r).cpu_div + ppu_div r =
+    subst (λ (k : ℕ). w0 + k * 341 * ppu_div r ≤ left * (timing_spec r).cpu_div + ppu_div r) more_suc hfits in
+  let bnds = done-at-bounds r w0 lines_n left hw0 omega fits1 in
+  let skips = woven_skips dots_n over_n left (nes, out) chip_c cnt_c hleft fits1 bnds.0 bnds.1 bnds.2 in
+  let over_eq : over ≡ over_n = hover ∙ ap (done_at r w0) lines_eq in
+  let state_eq :
+      (nes_new, out_new)
+      ≡ after_dots nes out (w0 + dots_n * ppu_div r - over_n * (timing_spec r).cpu_div)
+          (t_tick.0, cart_beside (over_n - given r w0 dots_n) t_tick.1, t_tick.2) =
+    (λ i. (hnes_new i, hout_new i))
+    ∙ ap (λ (x : Nes). (record x { ppu = p_new }, record out { video = vid_new })) hnes1
+    ∙ (λ i.
+      ( record nes {
+          ppu = p_new;
+          cart = count_lines r w0 p (lines_eq i) c0;
+          clock = record nes.clock { ppu_wait = wait_at r w0 (lines_eq i) };
+          counters = record nes.counters { frames = cnt_f i; vblanks = cnt_v i };
+        }
+      , record out { video = vid_new }
+      ))
+    ∙ (λ i. after_dots nes out w_new (p_eq i, c_eq i, v_eq i)) in
+  (λ i. picture (left - over_eq i) (state_eq i))
+  ∙ sym skips

@@ -10,6 +10,7 @@ use cart::Cart;
 use ppu::jump::{self, OnLines};
 use ppu::line::{countable, meets_at, picture, right, turned};
 use ppu::{Ppu, Video};
+use crate::band::Band;
 use crate::draw::{self, Row};
 use crate::line;
 use crate::look::Look;
@@ -44,13 +45,65 @@ pub fn lines(ppu: &mut Ppu, cart: &mut Cart, look: &Look, video: &mut Video, n: 
     }
     ensures board { specs.Sees look.now cart.new × specs.Quiet cart.new }
 {
+    drawn(ppu, cart, look, video, n);
+    line::heard(cart);
+}
+
+/// The same but for what the board hears of it.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+pub fn drawn(ppu: &mut Ppu, cart: &Cart, look: &Look, video: &mut Video, n: u16)
+    requires sees { specs.Sees look.now cart.now }
+    requires starts { specs.Starts ppu.old }
+    requires some { 0 < n }
+    requires dot { ppu.old.dot ≡ 0 }
+    requires calm { ppu.old.sprite_overflow_pending ≡ false }
+    requires inside { ppu.old.scanline + n < 240 }
+    ensures sem {
+        (ppu.new, video.new) ≡ specs.lines_and_one n (specs.crossed ppu.old) cart.now video.old
+    }
+    ensures bytes { specs.Bytes ppu.old cart.now }
+{
     line::show(ppu, cart, look, video);
     let first = line::strikes(ppu, cart, look);
     let seen = later(ppu, cart, look, n, first, video);
     pass(ppu, cart, look, n, &seen);
     line::after(ppu, cart, look, video);
     jump::show_last(ppu, seen.front);
-    line::heard(cart);
+}
+
+/// The tile byte (byte 1) of sprite `n` in OAM.
+/// https://www.nesdev.org/wiki/PPU_OAM#Byte_1
+#[inline(always)]
+fn oam_tile(ppu: &Ppu, n: usize) -> u8
+    requires sprite { n < 64 }
+    ensures sem { result ≡ specs.at ppu.now.oam (4 * n + 1) }
+{
+    ppu.oam[n * 4 + 1]
+}
+
+/// Of the eight sprites that are fetched on line `line`, which ones have their pattern in the upper half.
+/// `on` says which are on it. For the places that are left the chip fetches tile 255.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+/// https://www.nesdev.org/wiki/PPU_OAM#Byte_1
+pub fn halves(ppu: &Ppu, on: &OnLines, line: u16) -> [bool; 8]
+    requires inside { line < 240 }
+    requires listed { bit_and ppu.now.ctrl_out 32 ≢ 0 → specs.ListedOn 64 ppu.now line on.now }
+    ensures sem {
+        specs.Halves 8 result (specs.evaluated (specs.at_line line ppu.now))
+    }
+{
+    if ppu.ctrl_out & 0x20 == 0 {
+        return [ppu.ctrl_out & 0x08 != 0; 8];
+    }
+    let mut high = [true; 8];
+    let count = on.count(line as usize);
+    let mut i: usize = 0;
+    while i < count {
+        let n = on.number(line as usize, i);
+        high[i] = oam_tile(ppu, n) & 1 != 0;
+        i += 1;
+    }
+    high
 }
 
 /// How many lines can follow the one that begins, all whole, in the picture and in `left` dots. 0 if a step of
@@ -90,6 +143,7 @@ fn later(ppu: &Ppu, cart: &Cart, look: &Look, n: u16, hit: bool, video: &mut Vid
     ensures screen { specs.DrawnMany n ppu.now cart.now video.old video.new }
 {
     let on = jump::find(ppu, ppu.scanline as usize, (ppu.scanline + n) as usize);
+    let mut band = Band::empty();
     let mut v = ppu.v;
     let mut hit = hit;
     let mut over = false;
@@ -98,7 +152,8 @@ fn later(ppu: &Ppu, cart: &Cart, look: &Look, n: u16, hit: bool, video: &mut Vid
         v = jump::below(ppu, v);
         over = over || jump::crowded(ppu, &on, (ppu.scanline + k) as usize);
         hit = hit || meets(ppu, cart, look, k, v);
-        one(ppu, cart, look, &on, k, v, video);
+        band.turn(ppu, cart, look, v);
+        one(ppu, cart, look, &on, k, band.row(v), video);
         k += 1;
     }
     let front = last(ppu, cart, look, &on, ppu.scanline + n - 1);
@@ -134,6 +189,38 @@ fn meets(ppu: &Ppu, cart: &Cart, look: &Look, k: u16, v: u16) -> bool
     meets_at(place, bits, a.lo | a.hi, b.lo | b.hi)
 }
 
+/// Overlap byte between countable sprite 0 pixels and background pixels on the line after line `k`,
+/// counted from the one that `ppu` starts. It fetches from `v` on.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+pub(crate) fn meets_bits(ppu: &Ppu, cart: &Cart, look: &Look, k: u16, v: u16) -> u8
+    requires sees { specs.Sees look.now cart.now }
+    requires inside { ppu.now.scanline + k < 240 }
+    requires small { v < 32768 }
+    requires at { v ≡ specs.row_start k ppu.now.t ppu.now.v }
+    ensures sem { result ≡ specs.meets_bits_on k ppu.now cart.now }
+{
+    let line = ppu.scanline + k;
+    if ppu.mask_out & 0x18 != 0x18 {
+        return 0;
+    }
+    if !jump::on_line(ppu, line, 0) {
+        return 0;
+    }
+    let (lo, hi) = pattern(ppu, cart, look, line, 0);
+    let x = ppu.oam[3];
+    let bits = countable(ppu.mask_out, x, lo | hi);
+    if bits == 0 {
+        return 0;
+    }
+    let place = x as u16 + (ppu.pixel.fine_x & 7) as u16;
+    let a = line::column(ppu, cart, look, right(v, place / 8));
+    let b = line::column(ppu, cart, look, right(v, place / 8 + 1));
+    let l = (a.lo | a.hi) as u16;
+    let r = (b.lo | b.hi) as u16;
+    let under = (l * 256 + r) >> (8 - place % 8);
+    bits & under as u8
+}
+
 /// The two bytes that sprite `n` shows on the line after `line`, which it is on.
 /// https://www.nesdev.org/wiki/PPU_OAM
 #[inline]
@@ -149,39 +236,29 @@ fn pattern(ppu: &Ppu, cart: &Cart, look: &Look, line: u16, n: usize) -> (u8, u8)
     (turned(look.pattern(cart, at), attr), turned(look.pattern(cart, (at + 8) & 0x1FFF), attr))
 }
 
-/// The line after line `k`, counted from the one that `ppu` starts, on the screen. It fetches from `v` on,
-/// and `on` has its sprites.
-fn one(ppu: &Ppu, cart: &Cart, look: &Look, on: &OnLines, k: u16, v: u16, video: &mut Video)
+/// The line after line `k`, counted from the one that `ppu` starts, on the screen. `back` has its tiles and
+/// `on` its sprites.
+fn one(ppu: &Ppu, cart: &Cart, look: &Look, on: &OnLines, k: u16, back: &Row, video: &mut Video)
     requires sees { specs.Sees look.now cart.now }
-    requires inside { ppu.now.scanline + k < 239 }
-    requires small { v < 32768 }
-    requires at { v ≡ specs.row_start k ppu.now.t ppu.now.v }
+    requires inside { ppu.now.scanline + k + 1 < 240 }
     requires listed { specs.ListedOn 64 ppu.now (ppu.now.scanline + k) on.now }
+    requires tiled {
+        specs.Tiled
+            (λ i. specs.tile_at ppu.now (specs.right_of (specs.row_start k ppu.now.t ppu.now.v) i) cart.now)
+            33
+            back.now.codes
+    }
     ensures sem { specs.LineAfter k ppu.now cart.now video.old video.new }
 {
     let line = ppu.scanline + k;
-    let mut back = Row::empty();
-    tiles(ppu, cart, look, v, &mut back);
-    let mut front = [0u8; 272];
-    if ppu.mask_out & 0x10 != 0 {
-        sprites(ppu, cart, look, on, line, &mut front);
-        draw::clip(ppu, &mut front);
+    if ppu.mask_out & 0x10 == 0 || on.count(line as usize) == 0 {
+        draw::alone(ppu, line + 1, back, video);
+        return;
     }
-    draw::both(ppu, line + 1, &mut back, &front, video);
-}
-
-/// The 33 tiles of a line that fetches from `v` on.
-/// https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
-#[inline(always)]
-fn tiles(ppu: &Ppu, cart: &Cart, look: &Look, v: u16, row: &mut Row)
-    requires sees { specs.Sees look.now cart.now }
-    requires small { v < 32768 }
-    ensures sem { specs.Tiled (λ i. specs.tile_at ppu.now (specs.right_of v i) cart.now) 33 row.new.codes }
-{
-    // Those of one nametable, and those of the one beside it.
-    let here = 32 - (v & 0x1F);
-    line::run(ppu, cart, look, v, 0, here, row);
-    line::run(ppu, cart, look, right(v, here), here, 33 - here, row);
+    let mut front = [0u8; 272];
+    sprites(ppu, cart, look, on, line, &mut front);
+    draw::clip(ppu, &mut front);
+    draw::both(ppu, line + 1, back, &front, video);
 }
 
 /// What the sprites that are on line `line` show on the next one, where nothing was before: 0 or an

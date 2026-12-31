@@ -95,6 +95,76 @@ fn mmc3_line(cart: &mut Cart, beat: &Beat, tiles: bool, sprites: &[bool; 8], cyc
     many::beside(cart, cycles - way.given);
 }
 
+/// Dots 0 to 256 (or 1 to 256) of a visible line with rendering on, as the board sees them.
+/// `tiles` says whether background patterns are in the upper half. At their end `cycles` are over.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+pub fn line_early(cart: &mut Cart, beat: &Beat, tiles: bool, cycles: u32)
+    requires regular { specs.Regular beat.now }
+    requires enough { specs.past beat.now 257 ≤ cycles }
+    ensures sem { cart.new ≡ specs.early_over beat.now tiles cycles cart.old }
+{
+    if is_mcacc(cart) {
+        mcacc_early_on_cart(cart, beat.from == 0, tiles);
+    } else {
+        mmc3_line_early(cart, beat, tiles, cycles);
+    }
+}
+
+/// The ordinary MMC3 path for `line_early`.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mmc3_line_early(cart: &mut Cart, beat: &Beat, tiles: bool, cycles: u32)
+    requires regular { specs.Regular beat.now }
+    requires enough { specs.past beat.now 257 ≤ cycles }
+    ensures sem { cart.new ≡ specs.mmc3_early_over beat.now tiles cycles cart.old }
+{
+    let mut way = Way { at: beat.from, given: 0 };
+    let from_zero = beat.from == 0;
+    turn(cart, &mut way, beat, from_zero, 0, tiles);
+    turn(cart, &mut way, beat, true, 1, false);
+    turn(cart, &mut way, beat, tiles, 5, true);
+    many::beside(cart, cycles - way.given);
+}
+
+/// Dots 257 to 340 of a visible line with rendering on, as the board sees them. `tiles` and
+/// `sprites` say whose patterns are in the upper half. At their end `cycles` are over.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+pub fn line_late(cart: &mut Cart, beat: &Beat, tiles: bool, sprites: &[bool; 8], cycles: u32)
+    requires beat { specs.LateBeat beat.now }
+    requires enough { specs.past beat.now 341 ≤ cycles }
+    ensures sem { cart.new ≡ specs.late_over beat.now tiles (specs.flags sprites.now) cycles cart.old }
+{
+    if is_mcacc(cart) {
+        mcacc_late_on_cart(cart, tiles, sprites);
+    } else {
+        mmc3_line_late(cart, beat, tiles, sprites, cycles);
+    }
+}
+
+/// The ordinary MMC3 path for `line_late`: forces A12 low in dot 257 first (since mid-line
+/// accesses can leave A12 in either state), then notifies the board of the sprite and prefetch turns.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mmc3_line_late(cart: &mut Cart, beat: &Beat, tiles: bool, sprites: &[bool; 8], cycles: u32)
+    requires beat { specs.LateBeat beat.now }
+    requires enough { specs.past beat.now 341 ≤ cycles }
+    ensures sem { cart.new ≡ specs.mmc3_late_over beat.now tiles (specs.flags sprites.now) cycles cart.old }
+{
+    let mut way = Way { at: 257, given: 0 };
+    turn_late(cart, &mut way, beat, true, 257, false);
+    let mut up = false;
+    let mut i: u32 = 0;
+    while i < 8 {
+        let high = sprites[i as usize];
+        turn_late(cart, &mut way, beat, up && !high, 8 * i + 257, false);
+        turn_late(cart, &mut way, beat, high && !up, 8 * i + 261, true);
+        up = high;
+        i += 1;
+    }
+    turn_late(cart, &mut way, beat, up, 321, false);
+    turn_late(cart, &mut way, beat, tiles, 325, true);
+    turn_late(cart, &mut way, beat, tiles, 337, false);
+    many::beside(cart, cycles - way.given);
+}
+
 /// Line 0 after a skipped pre-render dot, from dot `beat.from` (0 or 1) on, as the board sees it.
 /// Dot 0 fetches a nametable byte (A12 low) rather than a background pattern.
 /// https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
@@ -198,6 +268,48 @@ fn mcacc_line(b: &mut Mmc3, from_zero: bool, tiles: bool, sprites: &[bool; 8])
 {
     let entry_high = if from_zero { b.a12_last || tiles } else { b.a12_last };
     let falls = one(entry_high) + (if tiles { 34 } else { 0 }) + sprite_falls(sprites);
+    mcacc_apply_falls(b, falls);
+}
+
+/// Dots 0/1 to 256 on Acclaim's MC-ACC.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mcacc_early_on_cart(cart: &mut Cart, from_zero: bool, tiles: bool)
+    ensures sem { cart.new ≡ specs.mcacc_early_cart from_zero tiles cart.old }
+{
+    match &mut cart.board {
+        Board::Mmc3(b) => mcacc_early(b, from_zero, tiles),
+        Board::Txsrom(b) => mcacc_early(&mut b.mmc3, from_zero, tiles),
+        Board::Mmc3x(b) => mcacc_early(&mut b.mmc3, from_zero, tiles),
+        _ => {}
+    }
+}
+
+fn mcacc_early(b: &mut Mmc3, from_zero: bool, tiles: bool)
+    ensures sem { b.new ≡ specs.mcacc_early_board from_zero tiles b.old }
+{
+    let entry_high = if from_zero { b.a12_last || tiles } else { b.a12_last };
+    let falls = one(entry_high) + (if tiles { 31 } else { 0 });
+    mcacc_apply_falls(b, falls);
+    b.a12_last = tiles;
+}
+
+/// Dots 257 to 340 on Acclaim's MC-ACC.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mcacc_late_on_cart(cart: &mut Cart, tiles: bool, sprites: &[bool; 8])
+    ensures sem { cart.new ≡ specs.mcacc_late_cart tiles (specs.flags sprites.now) cart.old }
+{
+    match &mut cart.board {
+        Board::Mmc3(b) => mcacc_late(b, tiles, sprites),
+        Board::Txsrom(b) => mcacc_late(&mut b.mmc3, tiles, sprites),
+        Board::Mmc3x(b) => mcacc_late(&mut b.mmc3, tiles, sprites),
+        _ => {}
+    }
+}
+
+fn mcacc_late(b: &mut Mmc3, tiles: bool, sprites: &[bool; 8])
+    ensures sem { b.new ≡ specs.mcacc_late_board tiles (specs.flags sprites.now) b.old }
+{
+    let falls = one(b.a12_last) + sprite_falls(sprites) + (if tiles { 2 } else { 0 });
     mcacc_apply_falls(b, falls);
 }
 
@@ -413,6 +525,29 @@ fn mcacc_mid_line(nes: &Nes, b: &Mmc3) -> u32
     }
     let dots = 257 - p.dot as u32;
     mcacc_over_before(nes, dots)
+}
+
+/// Like `turn`, for `line_late` where `beat.from` is 257.
+#[inline(always)]
+fn turn_late(cart: &mut Cart, way: &mut Way, beat: &Beat, on: bool, dot: u32, high: bool)
+    requires beat { specs.LateBeat beat.now }
+    requires inside { dot < 341 }
+    requires ahead { on ≡ true → (beat.now.from ≤ dot) × (way.old.at ≤ dot + 1) }
+    requires given { way.old.given ≡ specs.past beat.now way.old.at }
+    ensures given { way.new.given ≡ specs.past beat.now way.new.at }
+    ensures sem {
+        (way.new.at, cart.new) ≡ specs.turn_if beat.now on dot high (way.old.at, cart.old)
+    }
+{
+    if !on {
+        return;
+    }
+    let base = Beat { wait: beat.wait, step: beat.step, length: beat.length, from: 0 };
+    let given = before(&base, dot - beat.from);
+    many::beside(cart, given - way.given);
+    cart.ppu_addr(if high { 0x1000 } else { 0 });
+    way.at = dot + 1;
+    way.given = given;
 }
 
 /// Like `turn`, for `pre_render` where `beat.from` is 2, 3 or 4.

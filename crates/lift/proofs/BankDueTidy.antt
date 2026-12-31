@@ -7,23 +7,27 @@
 -- https://www.nesdev.org/wiki/CPU_interrupts
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
 from Rattle.cart.types use Ntsc, Region
-from Rattle.lift.crate.proofs.BankDueCycle use Keeps, Stages, reads, sampled, stages
+from Rattle.lift.crate.proofs.BankDueCycle use
+    Keeps, Stages, byte, door, reads, sampled, sets, stages
 from Rattle.lift.crate.proofs.BankDueDots use
     Closed, Counts, Dark, Fresh, Hidden, Near, Settled, dark, fresh, near, settled
 from Rattle.lift.crate.proofs.BankDueView use View, Within, at, line, on, view
 from Rattle.lift.crate.proofs.R1Clock use cases-bit
 from Rattle.lift.crate.proofs.R1Divider use Running
 from Rattle.lift.crate.proofs.R1Hook use Pin, after
+from Rattle.lift.crate.proofs.R1Warm use never
 from Rattle.lift.specs.R1 use LegalInput, Point
 from Rattle.nes.specs.Clock use count_by
 from Rattle.nes.specs.MemoryMap use ppu_moment
 from Rattle.nes.specs.NesCycle use CpuHooks
 from Rattle.nes.types use Input, Nes, clock-Clock as Clock
-from Rattle.ppu.specs.Registers use reg_misses_set
+from Rattle.ppu.specs.Registers use reg_locked, reg_misses_set
 from Rattle.ppu.types use Ppu
-from RattleGenerated.Prelude use eqb, false, ltb, true, ◌&&◌, ◌≡◌, ◌⊎◌
+from RattleGenerated.Prelude use
+    Bool, bit_and, cond, eqb, false, ltb, not, true, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
+from std.Bool use true≢false
 from std.Logic use inl, inr
-from std.Path use subst, sym, ◌∙◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
 
 pub always : (P : View → Type 0) → Closed P → Counts (λ _. P)
 always P keep = (λ _ _ h. h, λ _. keep)
@@ -36,7 +40,8 @@ carry P keep ch b i live pin ok gentle start =
     let s = stages ch b i live pin ok in
     let f = always P keep in
     let x = s.pre (λ _. P) f start in
-    let y = gentle s.x.ppu s.y.ppu (ppu_moment s.x.region s.x.clock) s.bus x in
+    let m = ppu_moment s.x.region s.x.clock in
+    let y = gentle s.x.ppu s.y.ppu m (door s.x.ppu m s.region.1) s.bus x in
     let v = subst P (sym s.same) (s.mid (λ _. P) f y) in
     (v, s.post (λ _. P) f v)
 
@@ -64,6 +69,20 @@ hides p r c ntsc hit =
         let x : p.dot ≡ 0 = grind only (miss, other) in
         inr (omega only (line, x), bound.1 (grind only (miss, x))) ]
 
+-- A store to the control register that counts during the warm-up, by its three conditions.
+late-store : (a shut c : Bool) → (a && not shut && c) ≡ true → (shut ≡ false) × (c ≡ true)
+late-store true false true _ = (refl, refl)
+late-store true false false bad = absurd (true≢false (sym bad))
+late-store true true _ bad = absurd (true≢false (sym bad))
+late-store false _ _ bad = absurd (true≢false (sym bad))
+
+-- Any other store does not hide the NMI.
+bare : (k hush cold : Bool) → hush ≡ false → (k && cold) ≡ false →
+    cond k (hush || cold) hush ≡ false
+bare true false _ _ none = none
+bare true true _ bad _ = absurd (true≢false bad)
+bare false _ _ low _ = low
+
 settle : (ch : CpuHooks) (b : Point) (i : Input) (s : Stages ch b i) →
     Settled (view b.n.ppu) → Settled (view (sampled ch b i))
 settle ch b i s start =
@@ -72,7 +91,10 @@ settle ch b i s start =
     let q = s.y.ppu in
     let t = s.bus in
     let old = s.pre (λ _. Settled) f start in
-    let near-tick = reads b.n && eqb p.scanline 241 && reg_misses_set p (ppu_moment s.x.region s.x.clock) in
+    let m = ppu_moment s.x.region s.x.clock in
+    let near-tick = reads b.n && eqb p.scanline 241 && reg_misses_set p m in
+    let takes = sets b.n && not (reg_locked p m) in
+    let sees = reads b.n && eqb p.scanline 241 && (reg_misses_set p m || eqb p.dot 2 || eqb p.dot 3) in
     let done : Settled (view s.u) = elim (cases-bit near-tick) [
         inl hit ↦
             let hid = hides p s.x.region s.x.clock s.region.0 (grind only hit) in
@@ -82,18 +104,29 @@ settle ch b i s start =
             (grind only (t.miss, miss, old.0),
              λ up. elim (cases-bit p.suppress_nmi) [
                 inl was ↦ rw t.spot (old.1 was)
-              | inr fresh ↦
-                    let line : p.scanline ≡ 241 = grind only (t.hush, up, fresh) in
-                    let place : (p.dot ≡ 2) ⊎ (p.dot ≡ 3) = grind only (t.hush, up, fresh, miss) in
-                    (omega only (t.spot, line, place), omega only (t.spot, line, place)) ]) ] in
+              | inr fresh ↦ elim (cases-bit (takes && p.warming_up)) [
+                  inl late ↦
+                    let how = late-store (sets b.n) (reg_locked p m) p.warming_up late in
+                    rw t.spot (door p m s.region.1 how.1 how.0)
+                | inr none ↦
+                    let plain : q.suppress_nmi ≡ cond sees true false =
+                        t.hush ∙ ap (λ o. cond sees true o) (bare takes p.suppress_nmi p.warming_up fresh none) in
+                    let line : p.scanline ≡ 241 = grind only (plain, up) in
+                    let place : (p.dot ≡ 2) ⊎ (p.dot ≡ 3) = grind only (plain, up, miss) in
+                    (omega only (t.spot, line, place), omega only (t.spot, line, place)) ] ]) ] in
     subst Settled (sym s.same) done
 
 pub shade : (n : Nes) → Keeps Dark n
-shade n p q m t old up =
+shade n p q m near-end t old up =
     let was : p.vblank ≡ true = grind only (t.flag, up) in
     elim (old was) [
       inl here ↦ inl (rw t.spot here)
-    | inr start ↦ inr (t.cold ∙ start.0, grind only (t.ctrl, start.0, start.1)) ]
+    | inr start ↦ elim (cases-bit (reg_locked p m)) [
+        inr open_ ↦ inl (rw t.spot (near-end start.0 open_))
+      | inl shut ↦
+        let same : q.ctrl ≡ p.ctrl = t.ctrl ∙ (λ i. cond (sets n && not (shut i)) (byte n) p.ctrl)
+            ∙ never (sets n) (byte n) p.ctrl in
+        inr (t.cold ∙ start.0, ap (λ c. not (eqb (bit_and c 128) 0)) same ∙ start.1) ] ]
 
 -- The flags between two cycles, and the sample that the CPU keeps of its line.
 pub record Tidy (n : Nes) : Type 0 where

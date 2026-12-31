@@ -41,7 +41,7 @@ from Rattle.ppu.specs.Plain use
 from Rattle.ppu.specs.Scroll use down_small
 from Rattle.ppu.specs.Sprites use
     spr_apply_counting_reset, spr_inc_oam2_addr, spr_pre_render_body, spr_pre_render_step,
-    spr_restart_secondary, spr_secondary_byte
+    spr_restart_secondary, spr_row_of, spr_secondary_byte
 from Rattle.ppu.specs.Tiles use
     Bytes, Row, Wide, columns-of, right_next, right_of, right_small, right_zero, tile_of, with_columns
 from Rattle.ppu.specs.Timing use
@@ -115,8 +115,10 @@ PreRun p c short out =
 abbrev Shown : Type 0
 Shown = ℕ × ℕ × ℕ
 
+-- No write to `$2000` is on its way here.
 abbrev passing : Ppu → ℕ → Bool → ℕ → Bool → Shown → Ppu
 passing e a o s b r = record e {
+  out_wait = 0;
   sprite_overflow = cond e.sprite_overflow_pending true e.sprite_overflow;
   sprite_overflow_pending = false;
   spr = record e.spr {
@@ -147,8 +149,7 @@ early-dot e a o s b r d hd =
   let even = eqb (bit_and d 1) 0 in
   let takes = eqb (bit_and d 7) 2 in
   let p1 = cond even (spr_inc_oam2_addr x) x in
-  let row = (bit_and e.scanline 255 + 65536 - r.0) % 65536 in
-  let new : ℕ × ℕ = (cond (not (eqb s 0)) (bit_or row 32768) row, 255) in
+  let new : ℕ × ℕ = (spr_row_of e.scanline r.0 e.ctrl_out (not (eqb s 0)), 255) in
   let old : ℕ × ℕ = (r.1, r.2) in
   let k = cond takes new old in
   let not64 : eqb d 64 ≡ false = eqb_no d 64 (λ q. omega (q, hd)) in
@@ -203,7 +204,7 @@ late-dot e old d h1 h2 =
   let x = passing e 0 false 0 false (first, old.0, old.1) in
   let even = eqb (bit_and d 1) 0 in
   let takes = eqb (bit_and d 7) 2 in
-  let new : ℕ × ℕ = ((bit_and e.scanline 255 + 65536 - first) % 65536, first) in
+  let new : ℕ × ℕ = (spr_row_of e.scanline first e.ctrl_out false, first) in
   let not64 : eqb d 64 ≡ false = eqb_no d 64 (λ q. omega (q, h1)) in
   let not256 : eqb d 256 ≡ false = eqb_no d 256 (λ q. omega (q, h2)) in
   (cond takes new old,
@@ -227,31 +228,43 @@ last-column :
   (e : Ppu) (old : ℕ × ℕ) →
   let first = get_or e.spr.secondary_oam 0 0 in
   sprite_dots spr_pre_render_step 8 249 (passing e 0 false 0 false (first, old.0, old.1))
-    ≡ passing e 0 false 0 false (first, (bit_and e.scanline 255 + 65536 - first) % 65536, first)
+    ≡ passing e 0 false 0 false (first, spr_row_of e.scanline first e.ctrl_out false, first)
 unfolding spr_pre_render_body
 last-column e old =
   let first = get_or e.spr.secondary_oam 0 0 in
   sprite_column spr_pre_render_step 249 (passing e 0 false 0 false (first, old.0, old.1)) refl
 
-raised-at : (n dot : ℕ) (p : Ppu) →
+raised-now : (n dot : ℕ) (p : Ppu) →
   sprite_dots spr_pre_render_step (suc n) dot p ≡ sprite_dots spr_pre_render_step (suc n) dot (raise p)
 unfolding sprite_dots
-raised-at _ _ _ = refl
+raised-now _ _ _ = refl
+
+raised-at : (n dot : ℕ) (p : Ppu) → p.out_wait ≡ 0 →
+  sprite_dots spr_pre_render_step (suc n) dot p
+    ≡ sprite_dots spr_pre_render_step (suc n) dot (record (raise p) { out_wait = 0 })
+raised-at n dot p out =
+  raised-now n dot p ∙ (λ i. sprite_dots spr_pre_render_step (suc n) dot (record (raise p) { out_wait = out i }))
 
 from-66 :
-  (p : Ppu) (old : ℕ × ℕ) →
+  (p : Ppu) (old : ℕ × ℕ) → p.out_wait ≡ 0 →
   let first = get_or p.spr.secondary_oam 0 0 in
   sprite_dots spr_pre_render_step 191 66 (passing p 0 false 0 false (first, old.0, old.1)) ≡ passed p
-from-66 p old =
+from-66 p old out =
   let step = spr_pre_render_step in
   let first = get_or p.spr.secondary_oam 0 0 in
   let z = passing p 0 false 0 false (first, old.0, old.1) in
   let late = late-dots 183 p old 66 omega omega in
   sprite_dots_add step 183 8 66 z ∙ ap (sprite_dots step 8 249) late.1 ∙ last-column p late.0
+  ∙ (λ i. record (passed p) { out_wait = sym out i })
 
+no-write-waits : (p : Ppu) → settled p ≡ true → p.out_wait ≡ 0
+no-write-waits p hs = grind only (hs)
+
+-- From any such state in which no write to `$2000` is on its way.
 pub passes_from :
-  (p : Ppu) → 2 ≤ p.dot → PreSprites p → sprite_dots spr_pre_render_step (257 - p.dot) p.dot p ≡ passed p
-passes_from p h2 h =
+  (p : Ppu) → p.out_wait ≡ 0 → 2 ≤ p.dot → PreSprites p →
+  sprite_dots spr_pre_render_step (257 - p.dot) p.dot p ≡ passed p
+passes_from p out h2 h =
   let step = spr_pre_render_step in
   let d = p.dot in
   let first = get_or p.spr.secondary_oam 0 0 in
@@ -270,21 +283,21 @@ passes_from p h2 h =
             shown d (omega (lt64)) in
           let y = passing p early.0 early.1 0 false early.2 in
           ap (λ m. sprite_dots step m d p) rem
-          ∙ raised-at (256 - d) d p
+          ∙ raised-at (256 - d) d p out
           ∙ ap (λ m. sprite_dots step m d x) split
           ∙ sprite_dots_add step (suc k) 193 d x
           ∙ (λ i. sprite_dots step 193 (end_early i) (early.3 i))
           ∙ sprite_dots_add step 2 191 64 y
           ∙ ap (sprite_dots step 191 66) (turned-any p early.0 early.1 0 false early.2)
-          ∙ from-66 p (early.2.1, early.2.2)
+          ∙ from-66 p (early.2.1, early.2.2) out
         | inr ge64_b ↦
           let eq64 : d ≡ 64 = omega ((ltb-eq-false_iff d 64).0 ge64_b, le64) in
           ap (λ m. sprite_dots step (257 - m) m p) eq64
-          ∙ raised-at 192 64 p
+          ∙ raised-at 192 64 p out
           ∙ sprite_dots_add step 2 191 64 x
           ∙ ap (sprite_dots step 191 66)
               (turned-any p p.spr.oam2_addr p.spr.oam2_overflow p.spr.eval_copy_step p.spr.eval_end shown)
-          ∙ from-66 p (p.spr.fetch_row, p.spr.fetch_tile)
+          ∙ from-66 p (p.spr.fetch_row, p.spr.fetch_tile) out
       ]
     | inr late ↦
       let clean : x ≡ passing p 0 false 0 false shown =
@@ -293,11 +306,11 @@ passes_from p h2 h =
         inl is65_b ↦
           let eq65 : d ≡ 65 = (eqb-eq-true_iff d 65).0 is65_b in
           ap (λ m. sprite_dots step (257 - m) m p) eq65
-          ∙ raised-at 191 65 p
+          ∙ raised-at 191 65 p out
           ∙ ap (sprite_dots step 192 65) clean
           ∙ sprite_dots_add step 1 191 65 (passing p 0 false 0 false shown)
           ∙ ap (sprite_dots step 191 66) (step-65 p shown)
-          ∙ from-66 p (p.spr.fetch_row, p.spr.fetch_tile)
+          ∙ from-66 p (p.spr.fetch_row, p.spr.fetch_tile) out
         | inr ne65_b ↦
           let ne65 = (eqb-eq-false_iff d 65).0 ne65_b in
           let gt65 : 65 < d = omega (late.0, ne65) in
@@ -310,12 +323,13 @@ passes_from p h2 h =
           let at249 : d + (249 - d) ≡ 249 = omega (late.1) in
           let run = late-dots (249 - d) p (p.spr.fetch_row, p.spr.fetch_tile) d (omega (gt65)) (omega (late.1)) in
           ap (λ m. sprite_dots step m d p) rem
-          ∙ raised-at (256 - d) d p
+          ∙ raised-at (256 - d) d p out
           ∙ ap (λ m. sprite_dots step m d x) split
           ∙ ap (sprite_dots step ((249 - d) + 8) d) clean1
           ∙ sprite_dots_add step (249 - d) 8 d z
           ∙ (λ i. sprite_dots step 8 (at249 i) (run.1 i))
           ∙ last-column p run.0
+          ∙ (λ i. record (passed p) { out_wait = sym out i })
       ]
   ]
 
@@ -585,7 +599,7 @@ pre_render_plain here plain p c vid out hc starts bytes wide ha hlo run =
   let x = chip p 257 (passed p) r1.0 p in
   let u_dots : iter_dot n1 p c vid ≡ (x, r1.1, vid) =
     unseen_dots n1 p c vid hs on hl h2 (omega (d_le))
-    ∙ (λ i. (chip p (at257 i) (passes_from p h2 starts.1 i) r1.0 p, r1.1, vid)) in
+    ∙ (λ i. (chip p (at257 i) (passes_from p (no-write-waits p hs) h2 starts.1 i) r1.0 p, r1.1, vid)) in
   let d0 : Column = (0, 0, 0, 0) in
   let q_unseen = unseen_done d0 d0 p in
   let f_dummy = with_columns p (right_of p.v 31) (increment_y_v (right_of p.v 32)) (tile_of d0 (right_of p.v 30)) d0 in
@@ -670,7 +684,7 @@ pre_render_dots p c vid out quiet starts bytes wide ha hlo run =
   let x = chip p 257 (passed p) r1.0 p in
   let u_dots : iter_dot n1 p c vid ≡ (x, r1.1, vid) =
     unseen_dots n1 p c vid hs on hl h2 (omega (d_le))
-    ∙ (λ i. (chip p (at257 i) (passes_from p h2 starts.1 i) r1.0 p, r1.1, vid)) in
+    ∙ (λ i. (chip p (at257 i) (passes_from p (no-write-waits p hs) h2 starts.1 i) r1.0 p, r1.1, vid)) in
   let still : settled x ≡ true = chip_settled p 257 (passed p) r1.0 p in
   let pr = pre_render_plain here plain p c vid out hc starts bytes wide ha hlo run in
   let cart_eq : (iter_dot (cond (skips_last p) 340 341 - d) p c vid).1 ≡ heard c =

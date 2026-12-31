@@ -3,28 +3,35 @@
 -- owed before the grant that completed it.
 -- https://www.nesdev.org/wiki/CPU_interrupts
 from Prim.Native.Nat use ℕ
-from Rattle.cpu.specs.CycleStep use IKNmi, IKReset
+from Rattle.cpu.specs.CycleStep use IKNmi
+from Rattle.lift.crate.proofs.R1Chrono use Local as History, prior
+from Rattle.lift.crate.proofs.R1Clock use cases-bit
 from Rattle.lift.crate.proofs.R1Cycle use Local as Calls
+from Rattle.lift.crate.proofs.R1Edges use dispatch, physical
 from Rattle.lift.crate.proofs.R1Forward use Gives
+from Rattle.lift.crate.proofs.R1History use prefix
 from Rattle.lift.crate.proofs.R1Initial use reset
 from Rattle.lift.crate.proofs.R1Last use held
 from Rattle.lift.crate.proofs.R1Mark use decision
 from Rattle.lift.crate.proofs.R1Order use After, All
+from Rattle.lift.crate.proofs.R1Poll use Clear, preserve
 from Rattle.lift.crate.proofs.R1Propose use Extra, Work, any, begin
-from Rattle.lift.crate.proofs.R1QuietBus use entry
+from Rattle.lift.crate.proofs.R1QuietBus use boot as reads, entry
+from Rattle.lift.crate.proofs.R1Ram use ops-append
 from Rattle.lift.crate.proofs.R1Ready use split
 from Rattle.lift.crate.proofs.R1Recognize use CpuEnd, chosen, live
 from Rattle.lift.crate.proofs.R1Safety use screen
 from Rattle.lift.crate.proofs.R1Select use ExecPhase
-from Rattle.lift.crate.proofs.R1Service use Local, finish, off, paid
+from Rattle.lift.crate.proofs.R1Separate use split as parts
+from Rattle.lift.crate.proofs.R1Service use Local, finish, paid
 from Rattle.lift.crate.proofs.R1Slots use Auto
-from Rattle.lift.crate.proofs.R1Tag use boot, nmi, reset as ready
+from Rattle.lift.crate.proofs.R1Tag use boot, nmi
 from Rattle.lift.specs.R1 use
-    Boot, Idle, Invalid, Kind, Normal, TakeIrq, TakeNmi, boundary, cpu_trace, final, log, ops,
+    Boot, Idle, Invalid, Kind, Normal, TakeIrq, TakeNmi, beat, boundary, cpu_trace, final, log, ops,
     owner, plan, retiring
 from Rattle.nes.specs.NesCycle use CpuHooks, nes_cycle_hooks
 from Rattle.nes.types use dma-BusOwner as Owner
-from RattleGenerated.Prelude use List, false, true, ◌≡◌
+from RattleGenerated.Prelude use List, [], false, true, ◌∷◌, ◌≡◌
 from std.Logic use inl, inr
 from std.Path use refl, subst, sym
 
@@ -32,6 +39,7 @@ pub record Sources (ch : CpuHooks) (prg : List ℕ) (m : Extra) (w : Work ch prg
     pub clocks : ExecPhase
     pub lines : Gives (nes_cycle_hooks ch) (Local ch) w.origin
     pub waits : Calls (nes_cycle_hooks ch) w.origin
+    pub history : History (nes_cycle_hooks ch) w.origin
     pub accepted : screen prg w.old.regs ≡ true
     pub first : boundary w.origin.n.cpu ≡ true
     pub done : retiring w ≡ true
@@ -55,24 +63,34 @@ no-reset ch prg m w h granted =
     let last = h.lines w.past w.here w.input w.flight w.valid in
     (decision h.clocks ch w.here w.input last.0 granted).0 h.done
 
+-- RESET comes while NMI is still off in the PPU (`asleep`), and its cycles only read. So no
+-- NMI waits for its end.
 pub end : (ch : CpuHooks) (prg : List ℕ) (m : Extra) (w : Work ch prg m) (k : Kind) →
-    Sources ch prg m w → (plan w).kind ≡ k →
-    ops (log w) ≡ cpu_trace w.old.regs (plan w) k → CpuEnd ch prg m w k
-end ch prg m w Idle _ _ _ = tt
-end ch prg m w Invalid _ _ _ = tt
-end ch prg m w TakeIrq _ _ _ = tt
-end ch prg m w (Normal k) h tag _ =
+    Sources ch prg m w → (reset w.origin.n.cpu ≡ true → Clear (physical w.origin.n)) →
+    (plan w).kind ≡ k → ops (log w) ≡ cpu_trace w.old.regs (plan w) k → CpuEnd ch prg m w k
+end ch prg m w Idle _ _ _ _ = tt
+end ch prg m w Invalid _ _ _ _ = tt
+end ch prg m w TakeIrq _ _ _ _ = tt
+end ch prg m w (Normal k) h _ tag _ =
     let granted = (active ch prg m w (Normal k) h tag (λ bad. grind only bad)).0 in
     let last = h.lines w.past w.here w.input w.flight w.valid in
     (decision h.clocks ch w.here w.input last.0 granted).1
-end ch prg m w Boot h tag _ =
+end ch prg m w Boot h asleep tag bus =
     let begun = active ch prg m w Boot h tag (λ bad. grind only bad) in
     let c = w.origin.n.cpu in
-    let at = ready w.origin (boot prg w.old.regs c c.phase h.first begun.1) in
-    let z = finish {ch = ch} w IKReset h.lines at h.auto
-        (λ bad. absurd (grind only bad)) begun.0 h.done in
-    off IKReset (final w) z
-end ch prg m w TakeNmi h tag bus = λ flat.
+    let first = boot prg w.old.regs c c.phase h.first begun.1 in
+    let start : reset c ≡ true = rw (first.0, first.1) refl in
+    let x = beat w.here w.input in
+    let quiet : All After (ops (log w)) = subst (All After) (sym bus) reads in
+    let before = (parts After (ops w.past) (ops [ x ])
+        (subst (All After) (ops-append w.past [ x ]) quiet)).0 in
+    let still = preserve (prefix (prior h.history w.flight).2) before (asleep start) in
+    let last = h.lines w.past w.here w.input w.flight w.valid in
+    let chose = (decision h.clocks ch w.here w.input last.0 begun.0).1 in
+    elim (cases-bit (dispatch (final w).n.cpu)) [
+        inr calm ↦ calm
+      | inl taken ↦ absurd (grind only (chose taken, still.1)) ]
+end ch prg m w TakeNmi h _ tag bus = λ flat.
     let begun = active ch prg m w TakeNmi h tag (λ bad. grind only bad) in
     let c = w.origin.n.cpu in
     let at = nmi w.origin (chosen prg w.old.regs c c.phase h.first begun.1) in

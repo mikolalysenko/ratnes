@@ -1,0 +1,321 @@
+-- Eight lines of the picture that show one row of tiles (`src/band.rt`), and the sprite-free path
+-- of `src/draw.rt` (`alone`, `plain`).
+--
+-- The eight lines of a tile row share their nametable names, attribute bytes, and pattern tile base
+-- addresses, differing only by the row `r < 8` within each tile (`right_row`, `tile_addr_row`). All
+-- sixteen bytes of a tile's pattern lie in one 1 KiB page and one pattern memory (`pattern_tile_page`),
+-- so `Look::slot_memory` and `Look::pattern_place` are shared across all eight lines.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+-- - https://www.nesdev.org/wiki/PPU_pattern_tables#Addressing
+-- - https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+-- - https://www.nesdev.org/wiki/PPU_palettes
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_read_val
+from Rattle.cart.types use Cart
+from Rattle.ppu.specs.Background use at_addr, nt_addr
+from Rattle.ppu.specs.Choice use and_false, cond_same, elim_bool, eqb_no, eqb_yes
+from Rattle.ppu.specs.Columns use column_colors, tile_addr
+from Rattle.ppu.specs.Finds use ListedOn, at_line, how_many, which
+from Rattle.ppu.specs.Loads use color_in
+from Rattle.ppu.specs.ManyLines use front_on
+from Rattle.ppu.specs.Numbered use oam_sprite
+from Rattle.ppu.specs.Palette use pack_pixel
+from Rattle.ppu.specs.Pixel use is_border_pixel
+from Rattle.ppu.specs.Plain use column_read
+from Rattle.ppu.specs.SpriteLine use front_none, front_of
+from Rattle.ppu.specs.Tiles use across, right_of, right_rows, sprites_on, tile_at
+from Rattle.ppu.types use Ppu, jump-OnLines as OnLines
+from Rattle.quick.specs.Columns use
+    Continued, Tiled, attr_sum, colors_beside, column_from, half, half_small, name_sum
+from Rattle.quick.specs.Draw use Each, Hidden, at, back_on, column_code, fine, over
+from Rattle.quick.specs.Jump use found_front, found_show
+from Rattle.quick.specs.Look use Sees, name_place, pattern_in, pattern_place, tables_in
+from Rattle.quick.types use band-Band as Band, draw-Row as Row, look-Look as Look
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_or, cond, eqb, false, length, ltb, not, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌,
+    ◌||◌
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_and-zero, bit_and_assoc, bit_and_run, bit_or_assoc, mul-two-pow-bit_or
+from native.List use get_or
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- A band of eight lines
+-- ============================================================================
+
+abbrev pub empty_row : Row
+empty_row = record { codes = []; }
+
+abbrev pub row_codes : List Row → ℕ → List ℕ
+row_codes rows r = (get_or rows r empty_row).codes
+
+-- That every row `r < 8` of `rows` holds the 33 tiles of the line starting at `base + r * 4096`.
+abbrev pub BandTiled : Ppu → Cart → ℕ → List Row → Type 0
+BandTiled p c base rows =
+  (r : ℕ) → r < 8 → Tiled (λ i. tile_at p (right_of (base + r * 4096) i) c) 33 (row_codes rows r)
+
+-- The invariant of `Band`: either uninitialized (`NOWHERE`, 65535) or all eight rows are laid for `at < 4096`.
+abbrev pub Banded : Ppu → Cart → Band → Type 0
+Banded p c b =
+  (b.at ≡ 65535) ⊎ ((b.at < 4096) × BandTiled p c b.at b.rows)
+
+-- That a band satisfies `Banded` for every picture chip and cartridge.
+abbrev pub BandEmpty : Band → Type 0
+BandEmpty b = (p : Ppu) (c : Cart) → Banded p c b
+
+-- That `codes` is the row of `b` for `v`: whenever `b` is banded at `bit_and v 4095`, it has the 33 tiles of `v`.
+abbrev pub BandRow : ℕ → Band → List ℕ → Type 0
+BandRow v b codes =
+  (p : Ppu) (c : Cart) → Banded p c b → b.at ≡ bit_and v 4095
+  → Tiled (λ i. tile_at p (right_of v i) c) 33 codes
+
+-- That every row `r < 8` has `Continued` for `v + r * 4096`.
+abbrev pub BandContinued : Ppu → Cart → (v first count : ℕ) → (old new : List Row) → Type 0
+BandContinued p c v first count old new =
+  (r : ℕ) → r < 8 → Continued p c (v + r * 4096) first count (row_codes old r) (row_codes new r)
+
+-- That rows `0..n` have tile `k` written from `chr` at `place`, and rows `n..8` are unchanged.
+abbrev pub BandTilePart : (n k : ℕ) (chr : List ℕ) (place colors : ℕ) (old new : List Row) → Type 0
+BandTilePart n k chr place colors old new =
+  ((r : ℕ) → r < n →
+    Each (row_codes new r)
+      (over (8 * k) (column_code (get_or chr (place + r) 0) (get_or chr (place + r + 8) 0) colors)
+        (at (row_codes old r))))
+  × ((r : ℕ) → n ≤ r → r < 8 → row_codes new r ≡ row_codes old r)
+
+-- That all eight rows have tile `k` written from `chr` at `place`.
+abbrev pub BandTile : (k : ℕ) (chr : List ℕ) (place colors : ℕ) (old new : List Row) → Type 0
+BandTile k chr place colors old new =
+  (r : ℕ) → r < 8 →
+    Each (row_codes new r)
+      (over (8 * k) (column_code (get_or chr (place + r) 0) (get_or chr (place + r + 8) 0) colors)
+        (at (row_codes old r)))
+
+-- ============================================================================
+-- Fine Y commutes with stepping right and stays off the nametable addresses
+-- ============================================================================
+
+pub right_below : (v k : ℕ) → v < 4096 → right_of v k < 4096
+right_below v k hv = omega ((right_rows v k (omega (hv))).0, hv)
+
+across_row : (v r : ℕ) → across (v + r * 4096) ≡ across v
+across_row v r =
+  let e1 : bit_and (v + r * 4096) 31 ≡ bit_and v 31 =
+    bit_and-two-pow-sub-one 5 (v + r * 4096) ∙ omega ∙ sym (bit_and-two-pow-sub-one 5 v) in
+  let e2 : bit_and ((v + r * 4096) / 32) 32 ≡ bit_and (v / 32) 32 =
+    omega (bit_and_run ((v + r * 4096) / 32) 32, bit_and-zero ((v + r * 4096) / 32),
+      bit_and_run (v / 32) 32, bit_and-zero (v / 32)) in
+  λ i. bit_or (e1 i) (e2 i)
+
+pub right_row : (v r k : ℕ) → v < 4096 → r < 8 → right_of (v + r * 4096) k ≡ right_of v k + r * 4096
+right_row v r k hv hr =
+  let u : ℕ = v + r * 4096 in
+  let hu : u < 32768 = omega (hv, hr) in
+  let b1 : ℕ = across u + k in
+  let b0 : ℕ = across v + k in
+  let same_b : b1 ≡ b0 = ap (λ (y : ℕ). y + k) (across_row v r) in
+  let a0 : ℕ = bit_and v 31712 in
+  let a1 : ℕ = bit_and u 31712 in
+  let low_a : a0 < 4096 = omega (bit_and_run v 31712, bit_and_run v 30720, bit_and-zero v, hv) in
+  let high_a : a1 ≡ r * 4096 + a0 =
+    omega (bit_and_run u 31712, bit_and_run u 30720, bit_and-zero u, hu,
+      bit_and_run v 31712, bit_and_run v 30720, bit_and-zero v, hv) in
+  let or_a : a1 ≡ bit_or (r * 4096) a0 = high_a ∙ sym (mul-two-pow-bit_or 12 r a0 low_a) in
+  let x : ℕ = bit_and b0 31 in
+  let h : ℕ = bit_and b0 32 * 32 in
+  let step1 : right_of u k ≡ bit_or (bit_or (bit_or (r * 4096) a0) x) h =
+    λ i. bit_or (bit_or (or_a i) (bit_and (same_b i) 31)) (bit_and (same_b i) 32 * 32) in
+  let step2 : bit_or (bit_or (bit_or (r * 4096) a0) x) h ≡ bit_or (r * 4096) (right_of v k) =
+    ap (λ (z : ℕ). bit_or z h) (bit_or_assoc (r * 4096) a0 x)
+    ∙ bit_or_assoc (r * 4096) (bit_or a0 x) h in
+  step1 ∙ step2 ∙ mul-two-pow-bit_or 12 r (right_of v k) (right_below v k hv) ∙ omega
+
+pub nt_addr_row : (v r i : ℕ) → nt_addr (v + r * 4096 + i) ≡ nt_addr (v + i)
+nt_addr_row v r i = name_sum (v + r * 4096 + i) ∙ omega ∙ sym (name_sum (v + i))
+
+pub at_addr_row : (v r i : ℕ) → at_addr (v + r * 4096 + i) ≡ at_addr (v + i)
+at_addr_row v r i = attr_sum (v + r * 4096 + i) ∙ omega ∙ sym (attr_sum (v + i))
+
+pub colors_row :
+  (attr v r i : ℕ) → v % 32 + i < 32
+  → bit_and (attr / 2 ^ bit_or (bit_and (v / 16) 4) (bit_and (bit_and v 31 + i) 2)) 3
+      ≡ column_colors attr (v + r * 4096 + i) (v + r * 4096 + i)
+colors_row attr v r i h =
+  let four : (w : ℕ) → bit_and w 4 ≡ w / 4 % 2 * 4 = λ w. omega (bit_and_run w 4, bit_and-zero w) in
+  let w : ℕ = v + r * 4096 in
+  let down : bit_and (v / 16) 4 ≡ bit_and (w / 16) 4 = omega (four (v / 16), four (w / 16)) in
+  let x : bit_and v 31 ≡ bit_and w 31 =
+    bit_and-two-pow-sub-one 5 v ∙ omega ∙ sym (bit_and-two-pow-sub-one 5 w) in
+  (λ k. bit_and (attr / 2 ^ bit_or (down k) (bit_and (x k + i) 2)) 3)
+  ∙ colors_beside attr w i (omega (h))
+
+-- ============================================================================
+-- Sixteen bytes of a pattern tile lie in one 1 KiB page and one pattern memory
+-- ============================================================================
+
+half_mult : (p : Ppu) → half p ≡ half p / 4096 * 4096
+half_mult p =
+  elim_bool (not (eqb (bit_and p.ctrl_out 16) 0))
+    (λ e. subst (λ (b : Bool). cond b 4096 0 ≡ cond b 4096 0 / 4096 * 4096) (sym e) refl)
+    (λ e. subst (λ (b : Bool). cond b 4096 0 ≡ cond b 4096 0 / 4096 * 4096) (sym e) refl)
+
+pub tile_base_sum :
+  (p : Ppu) (name : ℕ) → name < 256
+  → bit_or (half p) ((name * 16) % 65536) ≡ half p + name * 16
+tile_base_sum p name h =
+  let t : ℕ = half p / 4096 in
+  let e1 : (name * 16) % 65536 ≡ name * 16 = omega (h) in
+  (λ i. bit_or (half_mult p i) (e1 i))
+  ∙ mul-two-pow-bit_or 12 t (name * 16) (omega (h))
+  ∙ omega (half_mult p)
+
+pub tile_addr_row :
+  (p : Ppu) (v r i name : ℕ) → v < 4096 → v % 32 + i < 32 → r < 8 → name < 256
+  → tile_addr (record p { v = v + r * 4096 + i }) name ≡ half p + name * 16 + r
+tile_addr_row p v r i name hv hi hr hn =
+  let w : ℕ = v + r * 4096 + i in
+  let t : ℕ = half p / 4096 in
+  let e1 : bit_or (half p) ((name * 16) % 65536) ≡ (t * 256 + name) * 16 =
+    tile_base_sum p name hn ∙ omega (half_mult p) in
+  let e2 : bit_and (w / 4096) 7 ≡ r =
+    bit_and-two-pow-sub-one 3 (w / 4096) ∙ omega (hv, hi, hr) in
+  (λ k. bit_or (e1 k) (e2 k))
+  ∙ mul-two-pow-bit_or 4 (t * 256 + name) r (omega (hr))
+  ∙ omega (half_mult p)
+
+pub pattern_tile_page :
+  (l : Look) (c : Cart) (p : Ppu) (name d : ℕ) → name < 256 → d < 16
+  → let addr = half p + name * 16 in
+    (addr + d < 8192)
+    × (pattern_place l (addr + d) ≡ pattern_place l addr + d)
+    × (pattern_in l c (addr + d) ≡ pattern_in l c addr)
+pattern_tile_page l c p name d hn hd =
+  let addr : ℕ = half p + name * 16 in
+  let top = half_small p in
+  let whole = half_mult p in
+  let below : addr + d < 8192 = omega (top, whole, hn, hd) in
+  let page : (addr + d) / 1024 % 8 ≡ addr / 1024 % 8 = omega (whole, hd) in
+  let off : (addr + d) % 1024 ≡ addr % 1024 + d = omega (whole, hd) in
+  ( below
+  , (λ k. get_or l.chr (page k) 0 + off k) ∙ omega
+  , ap (λ (k : ℕ). cond (get_or l.chr_ram k false) c.chr_ram c.rom.chr) page
+  )
+
+pub pattern_tile_fits :
+  (l : Look) (c : Cart) (p : Ppu) (name : ℕ) → Sees l c → name < 256
+  → let addr = half p + name * 16 in
+    pattern_place l addr + 16 ≤ length (pattern_in l c addr)
+pattern_tile_fits l c p name sees hn =
+  let addr : ℕ = half p + name * 16 in
+  let pg = pattern_tile_page l c p name 15 hn omega in
+  omega (pg.1, ap (λ (xs : List ℕ). length xs) pg.2, sees.1 (addr + 15))
+
+-- A column fetched from `slot_memory` and `pattern_place` of the tile's base address.
+pub band_column_is :
+  (p : Ppu) (c : Cart) (l : Look) (v r i name attr lo hi : ℕ)
+  → Sees l c → v < 4096 → v % 32 + i < 32 → r < 8 → name < 256
+  → let addr = half p + name * 16 in
+    let chr = pattern_in l c addr in
+    let place = pattern_place l addr in
+    name ≡ at (tables_in l c p.ciram (nt_addr (v + i))) (name_place l (nt_addr (v + i)))
+    → attr ≡ at (tables_in l c p.ciram (at_addr (v + i))) (name_place l (at_addr (v + i)))
+    → lo ≡ at chr (place + r)
+    → hi ≡ at chr (place + r + 8)
+    → (name, attr, lo, hi) ≡ column_read (record p { v = v + r * 4096 + i }) c
+band_column_is p c l v r i name attr lo hi sees hv hi_lt hr hn hn_eq ha_eq hl hh =
+  let w : ℕ = v + r * 4096 + i in
+  let q : Ppu = record p { v = w } in
+  let addr : ℕ = half p + name * 16 in
+  let chr : List ℕ = pattern_in l c addr in
+  let place : ℕ = pattern_place l addr in
+  let nt_eq : nt_addr w ≡ nt_addr (v + i) = nt_addr_row v r i in
+  let at_eq : at_addr w ≡ at_addr (v + i) = at_addr_row v r i in
+  let ta_eq : tile_addr q name ≡ addr + r = tile_addr_row p v r i name hv hi_lt hr hn in
+  let pg_lo = pattern_tile_page l c p name r hn (omega (hr)) in
+  let pg_hi = pattern_tile_page l c p name (r + 8) hn (omega (hr)) in
+  let n1 : 8192 ≤ nt_addr (v + i) = omega (name_sum (v + i)) in
+  let n2 : nt_addr (v + i) < 16384 = omega (name_sum (v + i)) in
+  let a1 : 8192 ≤ at_addr (v + i) = omega (attr_sum (v + i)) in
+  let a2 : at_addr (v + i) < 16384 = omega (attr_sum (v + i)) in
+  let read_lo : lo ≡ cart_ppu_read_val c (tile_addr q name) p.ciram =
+    hl
+    ∙ (λ k. at (sym pg_lo.2 k) (sym pg_lo.1 k))
+    ∙ sym (sees.2 (addr + r) p.ciram pg_lo.0)
+    ∙ ap (λ (a : ℕ). cart_ppu_read_val c a p.ciram) (sym ta_eq) in
+  let p_sum : place + r + 8 ≡ place + (r + 8) = omega in
+  let hi_sum : addr + (r + 8) ≡ addr + r + 8 = omega in
+  let read_hi : hi ≡ cart_ppu_read_val c (tile_addr q name + 8) p.ciram =
+    hh
+    ∙ ap (at chr) p_sum
+    ∙ (λ k. at (sym pg_hi.2 k) (sym pg_hi.1 k))
+    ∙ sym (sees.2 (addr + (r + 8)) p.ciram pg_hi.0)
+    ∙ ap (λ (a : ℕ). cart_ppu_read_val c a p.ciram) (hi_sum ∙ ap (λ (a : ℕ). a + 8) (sym ta_eq)) in
+  column_from q c name attr lo hi hn
+    (hn_eq ∙ sym (sees.4 (nt_addr (v + i)) p.ciram n1 n2)
+      ∙ ap (λ (a : ℕ). cart_ppu_read_val c a p.ciram) (sym nt_eq))
+    (ha_eq ∙ sym (sees.4 (at_addr (v + i)) p.ciram a1 a2)
+      ∙ ap (λ (a : ℕ). cart_ppu_read_val c a p.ciram) (sym at_eq))
+    read_lo
+    read_hi
+
+-- ============================================================================
+-- Background-only drawing (`draw::alone`, `draw::plain`) and unclipped `draw::both`
+-- ============================================================================
+
+-- That what the line can show are addresses in the background half of the palette (< 16).
+abbrev pub BackSmall : Ppu → List ℕ → Type 0
+BackSmall p codes = (x : ℕ) → x < 256 → at codes (x + fine p) < 16
+
+-- Column `x` where the row of tiles is `back` and no sprite shows.
+abbrev pub plain_value : Ppu → List ℕ → ℕ → ℕ
+plain_value p back x = pack_pixel (color_in p (at back (x + fine p))) p.mask_out
+
+-- Column `x` of line `line` where the row of tiles is `codes` and no sprite shows.
+abbrev pub alone_value : Ppu → (line : ℕ) → (codes : List ℕ) → ℕ → ℕ
+alone_value p line codes x =
+  let back = back_on p (at codes (x + fine p)) x in
+  cond (is_border_pixel p.region line x) 15 (pack_pixel (color_in p back) p.mask_out)
+
+-- When both background enable (bit 3) and left-8 background enable (bit 1) are set,
+-- `Hidden` holds between a row and itself.
+pub hidden_self : (p : Ppu) (codes : List ℕ) → bit_and p.mask_out 10 ≡ 10 → Hidden p codes codes
+hidden_self p codes h x =
+  let m : ℕ = p.mask_out in
+  let b8 : bit_and m 8 ≡ 8 = sym (bit_and_assoc m 10 8) ∙ ap (λ (z : ℕ). bit_and z 8) h in
+  let b2 : bit_and m 2 ≡ 2 = sym (bit_and_assoc m 10 2) ∙ ap (λ (z : ℕ). bit_and z 2) h in
+  let on8 : eqb (bit_and m 8) 0 ≡ false = eqb_no (bit_and m 8) 0 (λ e. omega (e, b8)) in
+  let on2 : eqb (bit_and m 2) 0 ≡ false = eqb_no (bit_and m 2) 0 (λ e. omega (e, b2)) in
+  sym
+    ( (λ i. cond (on8 i || (ltb x 8 && on2 i)) 0 (at codes (x + fine p)))
+    ∙ ap (λ (b : Bool). cond b 0 (at codes (x + fine p))) (and_false (ltb x 8))
+    )
+
+-- When sprites are disabled, `sprites_on` gives 0 everywhere on the next line.
+pub sprites_off_zero :
+  (k : ℕ) (p : Ppu) (c : Cart) (x : ℕ) → bit_and p.mask_out 16 ≡ 0
+  → 0 ≡ sprites_on p (front_on (suc k) p c x) x
+sprites_off_zero k p c x h =
+  let off : true ≡ eqb (bit_and p.mask_out 16) 0 = sym (eqb_yes (bit_and p.mask_out 16) 0 h) in
+  λ i. cond (off i || (ltb x 8 && eqb (bit_and p.mask_out 4) 0)) 0 (front_on (suc k) p c x)
+
+-- When no sprite is listed on line `p.scanline + k`, `sprites_on` gives 0 everywhere on the next line.
+pub sprites_none_zero :
+  (k : ℕ) (p : Ppu) (c : Cart) (o : OnLines) (x : ℕ)
+  → p.scanline + k < 240
+  → ((a : ℕ) → at p.oam a < 256)
+  → ListedOn 64 p (p.scanline + k) o
+  → how_many o (p.scanline + k) ≡ 0
+  → 0 ≡ sprites_on p (front_on (suc k) p c x) x
+sprites_none_zero k p c o x inside bytes listed none =
+  let line : ℕ = p.scanline + k in
+  let found : found_show p c line o x ≡ front_on (suc k) p c x =
+    found_front k p c o x inside bytes listed in
+  let zero_show : found_show p c line o x ≡ 0 =
+    ap (λ (m : ℕ). front_of m 0 (λ i. oam_sprite (at_line line p) c (which o line i)) x) none
+    ∙ front_none 0 x (λ i. oam_sprite (at_line line p) c (which o line i)) in
+  let front_zero : 0 ≡ front_on (suc k) p c x = sym zero_show ∙ found in
+  sym (cond_same (eqb (bit_and p.mask_out 16) 0 || (ltb x 8 && eqb (bit_and p.mask_out 4) 0)) 0)
+  ∙ (λ i. sprites_on p (front_zero i) x)

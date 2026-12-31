@@ -6,8 +6,8 @@
 
 > **Newest results.** [Section 0.9](#09-both-clocks-matched-107-published-runs-and-41-other-movies-2026-12-23)
 > for published movies with both clocks matched to the dot, and
-> [Section 0.11](#011-all-games-boot-sweep-2026-12-29-2182-roms-across-132-mappers)
-> for the full commercial boot sweep (**2,181 / 2,182** booted across **132** mappers; **1,702 / 1,702** on the round-2 16-mapper set). The earlier tables of Section 0 and Section 4 stay for their analyses.
+> [Section 0.12](#012-the-whole-library-in-pictures-2026-12-31) for the pictures of 2,168 games. Section 0.11 is the boot
+> sweep before that. It counted games as booted that only showed a grey screen. The earlier tables of Section 0 and Section 4 stay for their analyses.
 
 > **Scope.** Section 0 is sweep 3 (December 2026): all 64 published runs, the 7 commercial
 > rechecks, the 25 long publications and the 2 skipped publications that turned out runnable,
@@ -969,6 +969,97 @@ Summary: **2,182 / 2,182** exited cleanly after 600 frames (`0` refused, `0` cra
 - **"Static in both" was not "booted" (found on 2026-12-30).** All `13` static ROMs are games of the same
   kind: they stood on a grey screen in ratnes and in Mesen alike, because the harness gave both the start of an
   NES-001. Agreement hid it. They start on a Famicom, which ratnes now takes for them: Section 0.12.
+
+### 0.12 The whole library in pictures (2026-12-31)
+
+`tools/compare/sweep/library.py` plays every game of the library for 30 seconds in Mesen 2.1.1 and in ratnes, with buttons that
+get most of them past their menus and into the game, and compares the picture at 18 times. The boot sweep above only asked
+whether RAM moves. This asks whether the two show the same.
+
+| Games | |
+|---|---:|
+| in the library, 132 mappers | 2,182 |
+| that Mesen can't open (12 on the boards 355, 389, 512, 515, 517, 533, 547, 553 and 555, and two Korean collections whose header says mapper 4) | 14 |
+| compared | 2,168 |
+| **the same in every picture, at once** | **1,869** |
+| the same once ratnes does three things as Mesen does (below) | 206 |
+| the same from another state at power-on as well (below) | 42 |
+| no more than two colours in any picture, in both (below) | 12 |
+| **not the same** | **39** |
+
+Of 37,110 pictures with more than one colour, 36,823 are the same (99.2 %).
+
+**Three things that ratnes does otherwise on purpose.** Each has a source better than another emulator, and each shifts the moment at
+which a game first looks at something by a few cycles. A game that draws its random numbers from that goes another way.
+
+1. A taken branch that stays in its page doesn't look at /NMI in its last cycle, as on the 6502
+   ([CPU interrupts](https://www.nesdev.org/wiki/CPU_interrupts#Branch_instructions_and_interrupts)).
+2. On an MMC3, two writes to `$C001` with one clock of the counter between them ask for one reload and not two
+   ([the thread](https://forums.nesdev.org/viewtopic.php?p=261236#p261236)).
+3. The sample channel of an RP2A03G fetches once more than asked when a short sample ends just as it is started
+   ([DMA](https://www.nesdev.org/wiki/DMA)). Earlier chips don't, and Mesen plays those.
+
+**Other states at power-on.** A console doesn't start the same way twice: the CPU's clock stands in one of four places to the PPU's, the
+first cycle can be one that reads or one that writes for the DMA, and the palette holds chance values. Mesen has one fixed start. Games that take
+their random numbers from timing go another way from another start, so each game that was left played again from each of those
+states of ratnes, one after another. 42 show Mesen's pictures from one of them (*Street Gangs* only with the buttons one frame later).
+
+**The 39 that are left.** None of them has pointed to a fault in ratnes so far. For 33 the cause is known:
+
+| Games | Why the pictures differ |
+|---|---|
+| *Karaoke Studio* and its two cassettes (188), *Puzzle* (79) | They write the palette with the picture off, and the PPU shows the colour that is being written. On the simulated 2C02 that colour appears 2 to 3 dots later than in Mesen. ratnes agrees with the chip to the dot in all four places of the clock (`tests/test_palette_hack.py`) |
+| *Mick & Mack as the Global Gladiators* (4) | Turns the picture off while the PPU fetches sprites, and so loses a row of sprite memory: two digits of its status line. The simulated 2C02 loses the same row ([game-bugs.md](game-bugs.md)); Mesen does with an option that is off by default |
+| *Megami Tensei II*, both versions (19) | Shows its logo before it has written the board's pattern registers. What they hold at power-on is not known: 0 in ratnes, nothing in Mesen |
+| *Raid 2020* (11, a beta), *Bao Xiao San Guo* (15), *AV Kyuukyoku Mahjong 2* (116), *Xing He Zhan Shi* (176) | Mesen shows one colour from beginning to end, and ratnes plays the game |
+| *BB Car* (152), *SD Gundam Gaiden* (16) | Mesen shows letters where the level should be, or no hit points; ratnes shows both as they should be |
+| *Hard Drivin'*, *Skull & Crossbones*, *Xybots* (64) | Their split comes a line earlier or later. Four test ROMs for Tengen's RAMBO-1 that were checked on a cartridge pass in ratnes, and fail in Mesen |
+| *Journey to Silius* (1), *Crazy Climber* (180), *De Block* (3), *Base Wars*, *Teenage Mutant Ninja Turtles III* (4) | They write a new rate to `$4010` in the cycle before the sample channel's timer starts again. The next step has the new length on both simulated 2A03s, and in ratnes, Nestopia and FCEUmm; in Mesen it has the old one. From there on the samples' fetches fall on other cycles (`tools/hwtests`, `DMC/RATE F TO …`). With Mesen's rule in ratnes all five show Mesen's pictures |
+| *The Lord of King*, *Moe Pro! Saikyou Hen* (18) | The Jaleco chip asks for its interrupt when the counter goes *past* 0, by the [wiki's](https://www.nesdev.org/wiki/INES_Mapper_018) example and by the Verilog on its [talk page](https://www.nesdev.org/wiki/Talk:INES_Mapper_018), which was tested on hardware. Mesen asks at 0, a cycle sooner. With that in ratnes both show Mesen's pictures |
+| *Creatom* (132) | It checks its copy protection with a read of `$4105`. The chip answers there, since its reads are decoded with the [mask `$E100`](https://www.nesdev.org/wiki/INES_Mapper_132), and the check passes in ratnes. In Mesen nothing answers and it fails |
+| *NARC* (7) | Adds `$4015` to its random number and never writes `$4017`, so the frame counter's interrupt flag still counts from the reset. Mesen's counter begins a few cycles later than the netlist has it ([pinning.md](pinning.md), "What a reset leaves of the APU"). Begun 2 to 4 cycles sooner, Mesen gives the same random numbers as ratnes in all 1,700 frames |
+| *Kick Master* (4) | Starts a sample in the cycle in which the output unit is due. A 2A03 from after the middle of 1990 then fetches twice, an older one doesn't ([nondeterminism.md](nondeterminism.md)). With `power-on.unexpected-dmc-reload 0` ratnes shows Mesen's pictures |
+| *Snake's Revenge* (1) | The late rate again, and another place of the two clocks at power-on: with both as in Mesen it shows Mesen's pictures |
+| *Bugs Bunny Birthday Bash*, a beta (4) | Its program runs away in both emulators, into addresses where nothing is mapped. There it comes to `RLA $2F2F`, which reads and writes `$2007` in the middle of the picture |
+| *Journey to the West* (34) | It switches the picture off in dot 94 of the line before the picture. Mesen then counts OAMADDR up, as it does in a line of the picture, and every sprite DMA from there on lands one byte off. The game misses the hit of its sprite 0 and waits a frame longer. On the simulated 2C02 OAMADDR stays, in all four places of the clocks (`tools/hwtests`, `OAM WRITES/OFF BEFORE …`), since the chip doesn't look for sprites on that line. With the address put back, Mesen's memory is that of ratnes |
+| *Shang Gu Shen Jian* (177) | Our own setup, and no difference of the machines: on a Dendy a frame of ratnes ends where the vertical blank starts, in line 291, and Mesen asks for the buttons in line 241. The game reads the pad all the time, so it sees Start 50 lines sooner. One picture of 18 differs, while it loads |
+| *RacerMate Challenge II* (168) | ratnes has the board's timer and its second kind of memory as documented |
+| *Venice Beach Volleyball* (3) | The old header names another board, and Mesen plays it on that one |
+| *Mahjang Companion* (136) | A bad dump: garbage in both |
+
+Six are PAL games: *Parasol Stars* (two versions), *Rainbow Islands*, *Parodius*, *Probotector II* and *Teenage Mutant Hero Turtles: Tournament
+Fighters*. An interrupt comes one instruction earlier or later in them. Nobody has published a netlist of the PAL chips, so it is **open** which
+emulator is right.
+
+In *Parodius* it is the same cycle as in *Kick Master*: with `power-on.unexpected-dmc-reload 0` ratnes shows Mesen's pictures. The wiki says that
+nobody knows whether [the 2A07 fetches twice](https://www.nesdev.org/wiki/DMA).
+
+Most of these pictures show the same place with enemies, stars or dice elsewhere. Such a game counts in a loop while it waits for the next interrupt and
+takes the count as a random number, so one cycle more or less anywhere before is enough.
+
+**The ones without colours.** Two emulators that agree on an empty screen say nothing, so each of these was looked at by itself:
+
+- *Family BASIC* 2.1 and 3.0 and *Playbox BASIC* showed nothing in either, because neither had their keyboard plugged in: a missing one looks
+  like one with every key held down, and the program waits until they are let go. ratnes now has the keyboard and plugs it in for the
+  cartridges that were sold with one (`src/keyboard.rt`, `tests/test_keyboard.py`), and so does this comparison on Mesen's side.
+- *Kid Dracula* from the Castlevania Anniversary Collection can't run by itself. It takes its text from cartridge RAM at `$6943`, where nothing in
+  the image ever writes: that collection's own emulator has to fill it. The original cartridge has the text in ROM, and runs.
+- *Famicom Jump II* stops in a loop of its own in frame 25 when its battery RAM holds zeros. *Pro Action Replay* without a cartridge in it
+  has vectors of zeros, so there is no program to start.
+- The other six show text in one colour on another for the whole 30 seconds, the same in both.
+
+**What the comparison found in ratnes.** All of it is fixed, with tests:
+
+- **18 images (17 games) showed only a grey screen**, and five more ran differently, because they start on nothing but a Famicom: they
+  write to the PPU at once, and an NES's PPU doesn't listen yet. `tools/compare/sweep/consoles.py` found them by playing each game on both
+  consoles. ratnes now takes a Famicom for them (`tools/boards/famicom.txt`, `src/known.rt`). The earlier sweeps had counted them as "static in both"
+  and as booted, since the harness gave Mesen the start of an NES too. **Both emulators agreed on a grey screen.**
+- **81 games read a place where their cartridge has nothing**, and got the RAM that an old header promises. *Friday the 13th* went another
+  way because of it. `tools/compare/sweep/no_ram.py` finds such games (`tools/boards/no_ram.txt`).
+- Three games for PAL and Dendy whose header doesn't say so, and *Venice Beach Volleyball*, whose old header names another board's mapper.
+
+**What it can't show.** The same picture is not the same machine: sound isn't compared, and 30 seconds with fixed buttons see little of a
+game. Agreement pins nothing, and the grey screens above are the proof. RAM starts at zero in both.
 
 ### 0.7 Boot sweep: the mappers left out before, and the earlier boot leads
 

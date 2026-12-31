@@ -468,8 +468,8 @@ def check_scrolltest(path, wall_timeout=DEFAULT_WALL_TIMEOUT, extra_args=("--ppu
     warm-up wait, relying on that first write landing. Per
     https://www.nesdev.org/wiki/PPU_power_up_state, a cold-booted NES-001
     (2C02G with `warmup_enabled = true`, ratnes default) ignores $2000 until
-    pre-render dot 1 and hangs on a solid screen; Famicom (RC-delayed CPU /RST),
-    NES-101, and flashcart menus start with a pre-warmed PPU (`--ppu-warmup off`).
+    pre-render dot 1 and hangs on a solid screen; a Famicom (RC-delayed CPU
+    /RST) and the menus of flash cartridges start with a PPU that is past it (`--ppu-warmup off`).
     Both parameter verdicts are tested in `tests/test_host.py`."""
     res0, err = _run_png_with_args(path, 120, extra_args=extra_args, wall_timeout=wall_timeout)
     if err:

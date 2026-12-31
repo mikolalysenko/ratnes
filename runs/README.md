@@ -13,12 +13,13 @@ link each reference movie to its authors.
 | Game | File | Frames | Time (NTSC) | Category / Scope | Format & Notes |
 | --- | --- | ---: | ---: | --- | --- |
 | **Super Mario Bros.** (World, NROM) | [`mario-3416.fm2`](mario-3416.fm2) | **3,416** | `0:56.839` | Credits warp in World 1-2 (first Start to victory) | Standard `.fm2`. Verified on `ratnes`, Mesen (`4,976/4,976` identical RAM frames), FCEUX (old & new PPU), and all `26/26` power-on states. |
-| **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-162.rnm`](zelda-162.rnm) | **162** | `0:02.696` | Staff credits & final screen (skips text pages) | Sub-frame `.rnm` (`11,054` `e` events), `0/0/0` clock phase. Verified on `ratnes` and Mesen 2.1.1. |
+| **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-160.rnm`](zelda-160.rnm) | **160** | `0:02.662` | Staff credits & final screen (skips text pages), chosen power-on clock | Sub-frame `.rnm` (`10,644` `e` events, `11,298` latches), `0/0/1` clock phase. Verified on `ratnes` and Mesen 2.1.1. |
+| **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-161.rnm`](zelda-161.rnm) | **161** | `0:02.679` | Staff credits & final screen (skips text pages), default power-on clock | Sub-frame `.rnm` (`10,720` `e` events, `11,375` latches), `0/0/0` clock phase. Verified on `ratnes` and Mesen 2.1.1. |
 | **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-181.rnm`](zelda-181.rnm) | **181** | `0:03.012` | Whole ending (text pages + staff credits + final screen) | Sub-frame `.rnm` (`11,179` `e` events), `0/0/0` clock phase. Verified on `ratnes` and Mesen 2.1.1. |
 | **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-191.rnm`](zelda-191.rnm) | **191** | `0:03.178` | Whole ending, returns cleanly to game main loop | Sub-frame `.rnm` (`12,361` `e` events), `0/0/0` clock phase, no open-bus execution after last input. Verified on `ratnes` and Mesen 2.1.1. |
 | **Battletoads** (USA, AxROM) | [`battletoads-3349.rnm`](battletoads-3349.rnm) | **3,348** | `0:55.708` | Power-on to closing scene & text | Native `.rnm` recording required `power-on.dot-offset 1` (`get-first 0`). Verified on proof-checked `ratnes` (`run 51672481983`) and `tools/clocked`. |
 | **Contra** (USA, UNROM) | [`contra-4598.rnm`](contra-4598.rnm) | **4,598** | `1:16.51` | Two-player Stage 1 warp to the full ending | [Requires a specific power-on phase](#4-contra). Verified in `ratnes`, `tools/clocked` and Mesen 2.1.1 with matching clocks. |
-| **Karnov** (USA, mapper 206) | [`karnov-2743.rnm`](karnov-2743.rnm) | **2,743** | `0:45.641` | Stage select to stage 3, then a jump to the ending (first Start to ending) | [Works in 18 of 24 power-on phases](#5-karnov). Verified in `ratnes` and Mesen 2.1.1. |
+| **Karnov** (USA, mapper 206) | [`karnov-1943.rnm`](karnov-1943.rnm) | **1,943** | `0:32.330` | Stage select to stage 3, then a jump to the ending (first Start to ending) | [Works in 18 of 24 power-on phases](#5-karnov). Verified in `ratnes` and Mesen 2.1.1. |
 
 ---
 
@@ -33,8 +34,8 @@ link each reference movie to its authors.
     </td>
     <td align="center" width="25%">
       <img src="media/zelda-181.gif" alt="The Legend of Zelda 181 frames full ending from name screen" width="210"><br>
-      <b><a href="zelda-181.rnm">zelda-181.rnm</a></b><br>
-      The Legend of Zelda — 181f (<code>0:03.012</code>)
+      <b><a href="zelda-160.rnm">zelda-160.rnm</a></b> · <a href="zelda-181.rnm">181</a><br>
+      The Legend of Zelda — 160–191f (<code>2.66–3.18 s</code>)
     </td>
     <td align="center" width="25%">
       <img src="media/battletoads-3349.gif" alt="Battletoads 3,348 frames ending warp" width="210"><br>
@@ -49,9 +50,9 @@ link each reference movie to its authors.
   </tr>
   <tr>
     <td align="center" width="25%">
-      <img src="media/karnov-2743.gif" alt="Karnov from stage 3 to the ending in 2,743 frames" width="210"><br>
-      <b><a href="karnov-2743.rnm">karnov-2743.rnm</a></b><br>
-      Karnov — 2,743f (<code>0:45.641</code>)
+      <img src="media/karnov-1943.gif" alt="Karnov from stage 3 to the ending in 1,943 frames" width="210"><br>
+      <b><a href="karnov-1943.rnm">karnov-1943.rnm</a></b><br>
+      Karnov — 1,943f (<code>0:32.330</code>)
     </td>
   </tr>
 </table>
@@ -91,24 +92,33 @@ and verification results here describe `mario-3416.fm2`.
 
 ---
 
-### 2. The Legend of Zelda — `zelda-162.rnm`, `zelda-181.rnm`, `zelda-191.rnm`
+### 2. The Legend of Zelda — `zelda-160.rnm`, `zelda-161.rnm`, `zelda-181.rnm`, `zelda-191.rnm`
 
-- **Clock:** Last button frame from power-on (`162` = `2.696 s`, `181` = `3.012 s`, `191` = `3.178 s`); after the last input nothing is pressed and the game plays its ending by itself.
+- **Clock:** Last nonzero button frame from power-on (`160` = `2.662 s`, `161` = `2.679 s`, `181` = `3.012 s`, `191` = `3.178 s`); after the last input nothing is pressed and the game plays its ending by itself. (`zelda-160.rnm` and `zelda-161.rnm` supersede the earlier `162`-frame staff-credits run.)
 - **How it works:** Uses rapid sub-frame controller changes during the game's poll-until-equal controller routine (the same family of sub-frame tricks pioneered on *Super Mario Bros. 3* by Masterjun, ais523, OnehundredthCoin, and TASBot). Extending the routine past vertical blank nests frame handlers until the stack wraps and transfers control into the ending sequence.
-  - **`zelda-162.rnm` (`162` frames):** Staff credits and final screen (skips text pages); reaches final screen by frame `1,364`.
-  - **`zelda-181.rnm` (`181` frames):** Whole ending sequence (intro, text pages, staff credits, final screen by frame `3,828`); waits in open bus after last input.
-  - **`zelda-191.rnm` (`191` frames):** Whole ending sequence returning cleanly to the game's own main loop (no open-bus execution — strongest candidate for real hardware).
-- **Verification:** Each `.rnm` uses native cycle-stamped `e` lines replayed directly by `ratnes run` with default power-on (`alignment 0`, `get-first 0`, `dot-offset 0`, `fill:00`) and matches Mesen 2.1.1 across all 2,048 bytes of RAM through the final screen. Requires that specific power-on clock phase (`1` of `6`) and a sub-frame replay device on real hardware; not yet tested on a real console.
+  - **`zelda-160.rnm` (`160` frames, `0:02.662`):** Staff credits and final screen (skips text pages) using chosen power-on clock phase `alignment 0`, `get-first 0`, `dot-offset 1` (encoded in the `.rnm` header); `10,644` `e` events (`11,298` latches), the final screen stands from frame `1,360` on, as `ratnes` counts, and past frame `1,700`; waits in open bus after last input.
+  - **`zelda-161.rnm` (`161` frames, `0:02.679`):** Staff credits and final screen (skips text pages) at default power-on clock phase `0/0/0`; `10,720` `e` events (`11,375` latches), the final screen stands from frame `1,361` on, as `ratnes` counts, and past frame `1,700`; waits in open bus after last input.
+  - **`zelda-181.rnm` (`181` frames, `0:03.012`):** Whole ending sequence (intro, text pages, staff credits, final screen by frame `3,828`) at default `0/0/0` clock phase; waits in open bus after last input.
+  - **`zelda-191.rnm` (`191` frames, `0:03.178`):** Whole ending sequence returning cleanly to the game's own main loop at default `0/0/0` clock phase (no open-bus execution — strongest candidate for real hardware).
+- **Verification:** Each `.rnm` uses native cycle-stamped `e` lines replayed directly by `ratnes run` with the power-on clock settings encoded in its header (`0/0/1` for `zelda-160.rnm`; default `0/0/0` for `zelda-161.rnm`, `zelda-181.rnm`, and `zelda-191.rnm`, all `fill:00`) and matches Mesen 2.1.1 across all 2,048 bytes of RAM through the final screen (`1,500`+ steps, `0` RAM diffs; Mesen `dot 28, cycle 9` for `160` and default `dot 24, cycle 8` for `161`/`181`/`191`). Requires the matching power-on clock phase (`1` of `6`) and a sub-frame replay device on real hardware; not yet tested on a real console. On the final screen, a few tiles in the small emblem above `NINTENDO` differ from a normally played ending.
 - **ROM:** `Legend of Zelda, The (USA) (Collector's Edition).nes` (whole-file SHA-256 `a968f14e8099b3c1ead3d38f843b47946eeb9fa6c4d1cff98989e2be9df6a5e5`).
 - **Replay:**
   ```sh
-  ratnes run zelda.nes --movie runs/zelda-162.rnm --frames 1700 --time
+  ratnes run zelda.nes --movie runs/zelda-160.rnm --frames 1700 --time
+  ratnes run zelda.nes --movie runs/zelda-161.rnm --frames 1700 --time
   ratnes run zelda.nes --movie runs/zelda-181.rnm --frames 3900 --time
   ratnes run zelda.nes --movie runs/zelda-191.rnm --frames 3950 --time
   ```
 
 <details>
-<summary>Keyframe contact sheet (<code>zelda-181-sheet.png</code>)</summary>
+<summary>Keyframe contact sheet — staff credits (<code>zelda-160-sheet.png</code>)</summary>
+
+![The Legend of Zelda 160 frames staff credits contact sheet](media/zelda-160-sheet.png)
+
+</details>
+
+<details>
+<summary>Keyframe contact sheet — whole ending (<code>zelda-181-sheet.png</code>)</summary>
 
 ![The Legend of Zelda 181 frames contact sheet](media/zelda-181-sheet.png)
 
@@ -199,43 +209,47 @@ ratnes run contra.nes --movie runs/contra-4598.rnm --frames 10650 --record contr
 
 ### 5. Karnov
 
-[**Download `karnov-2743.rnm`**](karnov-2743.rnm) · USA, NTSC · Start to ending in **2,743** frames (`0:45.641`)
+[**Download `karnov-1943.rnm`**](karnov-1943.rnm) · USA, NTSC · Start to ending in **1,943** frames (`0:32.330`)
 
-The run selects stage 3 on the title screen with both controllers, plays for 2,533 frames, and
+The run selects stage 3 on the title screen with both controllers, plays for 1,733 frames, and
 [jumps from there to the real ending](../docs/second-game.md#karnov-a-jump-to-the-ending),
 `CONGRATULATIONS!! THE END`. The rest of the game is skipped.
 
 ```sh
-ratnes run karnov.nes --movie runs/karnov-2743.rnm --frames 3000 \
+ratnes run karnov.nes --movie runs/karnov-1943.rnm --frames 2400 \
   --split start=press-any:T --split end=ram:eq:0010:10 \
   --split text=ram:eq:0010:11 --interval start..end --time
 ```
 
-This should report the start in frame 64, the ending in frame 2,806 and its text in frame 2,877.
+This should report the start in frame 64, the ending in frame 2,006 and its text in frame 2,077.
 
 **Clock.** Frame 0 is power-on. The count runs from the first frame that holds Start to the first
-one that ends with `$10` in the byte `$0010`, both included. The last button is pressed in frame 2,805.
+one that ends with `$10` in the byte `$0010`, both included. The last buttons are pressed in frame 2,005.
+
+**Controllers.** Both are used: on the title screen for the stage select, and the second one again in the last three
+frames. There its buttons do nothing in the game, but reading them takes up to five cycles more or less, and the jump
+needs the right number. No frame holds left and right, or up and down, at the same time. An earlier version
+of this page had a run of 2,743 frames that did so in nine frames, which a normal pad can't.
 
 **Power-on phase.** The jump needs an interrupt to come within about six CPU cycles, so it depends on
 how the clocks stand at power-on. The movie sets `alignment 0`, `get-first 0` and `dot-offset 0`.
 
 We tried all 24 NTSC [clock combinations](../docs/nondeterminism.md) in `ratnes` with zero-filled RAM.
-**18 reach the ending:** all eight with dot offset 0, all eight with dot offset 1 or 2 and get-first 0, and dot
-offset 2 with get-first 1 and alignment 0 or 1. The other six miss the jump. Other contents of RAM at power-on
+**18 reach the ending:** all twelve with get-first 0, and with get-first 1 the four with dot offset 2 and two of those with
+dot offset 1 (alignment 0 and 1). The other six miss the jump. Other contents of RAM at power-on
 haven't been tried.
 
 **Verification: replayed, not proved.** Mesen 2.1.1 enters the ending in the same frame as `ratnes`, from its own
-startup timing as well as with [`--mesen-start ratnes`](../tools/compare/mesen_trace.py). Five things don't work or are
-open:
+startup timing as well as with [`--mesen-start ratnes`](../tools/compare/mesen_trace.py). From its own timing all of RAM outside
+the stack page is equal to that of `ratnes` in every frame from Start to the ending. Five things don't work or are open:
 
-- The two emulators don't agree on every byte. With `--mesen-start ratnes`, all of RAM outside the stack page is equal
-  from Start up to frame 1,946. In frame 1,947 the work ends close to the next interrupt, and from there on a frame
-  counter and some bytes that follow it can be one apart. The player is at the same place in every frame that we compared
-  after that. We don't know yet which of the two is right.
+- With `--mesen-start ratnes` the two emulators don't agree on every byte. From frame 1,420 on a frame counter and some
+  bytes that follow it are one apart in 449 frames, because the work of a frame ends close to the next interrupt. The
+  player is at the same place in all of them. We don't know yet which of the two is right.
 - FCEUmm and QuickNES don't reach the ending with these inputs.
 - It hasn't been tried on a console.
 - It uses the stage select. A version that plays stages 1 and 2 first hasn't been tried.
-- The program stops in frame 3,063, 186 frames after the last text appeared. The text stays on the screen. After the
+- The program stops in frame 2,263, 186 frames after the last text appeared. The text stays on the screen. After the
   ordinary ending the game keeps running.
 
 **Without the jump** the fastest run we have plays stage 9 to its end in 4,889 frames (`1:21.349`):
@@ -248,9 +262,9 @@ fault of the game was known before. If you do, [please tell us](https://github.c
 **ROM:** `Karnov (USA).nes` (whole-file SHA-256 `226ab55b61cfa56beb9e707e9aeebf7f8306bcd4f5466e194240a2917bbc015e`).
 
 <details>
-<summary>Keyframe contact sheet (<code>karnov-2743-sheet.png</code>)</summary>
+<summary>Keyframe contact sheet (<code>karnov-1943-sheet.png</code>)</summary>
 
-![Karnov 2,743 frames contact sheet](media/karnov-2743-sheet.png)
+![Karnov 1,943 frames contact sheet](media/karnov-1943-sheet.png)
 
 </details>
 

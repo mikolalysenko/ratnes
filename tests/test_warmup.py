@@ -14,10 +14,14 @@ clears the VBlank, sprite 0 hit, and sprite overflow flags.
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
-from harness import PPUCHECK, ines, ratnes
+from harness import PPUCHECK, RATNES, ines, ratnes
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "hwtests"))
+import cold
 
 PRE_RENDER_LINE = {"ntsc": 261, "pal": 311, "dendy": 311}
 FRAME_DOTS = {"ntsc": 262 * 341, "pal": 312 * 341, "dendy": 312 * 341}
@@ -157,13 +161,13 @@ class WarmupEdgeTests(unittest.TestCase):
     def _check_region_edge(self, region):
         pre = PRE_RENDER_LINE[region]
 
-        # 1. Start of pre-render line (pre, 0) and dot 1 before tick (pre, 1):
-        #    warming_up is STILL 1; writes to $2000, $2001, $2005, $2006 are ignored.
+        # 1. The end of the line before (pre - 1, 340): warming_up is 1, and writes to $2000, $2001,
+        #    $2005 and $2006 are ignored. It is still 1 at (pre, 1), before that dot ticks.
         # 2. Tick dot 1 -> (pre, 2): warming_up clears to 0 on the exact same dot as vbl.
         #    Writes to $2000, $2001, $2005, $2006 immediately take effect.
         out = _run_ppucheck(
             region,
-            f"t {pre * 341}",    # now at (pre, 0), before dot 0 ticks
+            f"t {pre * 341 - 1}",  # now at (pre - 1, 340), before that dot ticks
             "pos",
             "state",
             "w 0 0x83",
@@ -171,13 +175,9 @@ class WarmupEdgeTests(unittest.TestCase):
             "w 5 0x12",
             "w 6 0x20",
             "state",
-            "t 1",               # run dot 0 -> now at (pre, 1), just BEFORE edge
+            "t 2",               # run dots 340 and 0 -> now at (pre, 1), just BEFORE edge
             "pos",
             "state",
-            "w 0 0x83",
-            "w 1 0x18",
-            "w 5 0x12",
-            "w 6 0x20",
             "state",
             "nmi",
             "t 1",               # run dot 1 -> THE EDGE; now at (pre, 2)
@@ -192,7 +192,7 @@ class WarmupEdgeTests(unittest.TestCase):
             "t 260",             # advance past dot 257 of pre-render line -> OAMADDR clears if rendering on
             "state",
         )
-        self.assertEqual(out[0], f"{pre} 0 0")
+        self.assertEqual(out[0], f"{pre - 1} 340 0")
         st_d0_before = _parse_state(out[1])
         self.assertEqual(st_d0_before["warm"], "1")
         self.assertEqual(st_d0_before["vbl"], "1")
@@ -211,11 +211,11 @@ class WarmupEdgeTests(unittest.TestCase):
 
         st_d1_after_writes = _parse_state(out[5])
         self.assertEqual(st_d1_after_writes["warm"], "1")
-        self.assertEqual(st_d1_after_writes["t"], "0000", f"{region}: writes before ({pre}, 1) must be ignored")
+        self.assertEqual(st_d1_after_writes["t"], "0000", f"{region}: writes before line {pre} must be ignored")
         self.assertEqual(st_d1_after_writes["v"], "0000")
         self.assertEqual(st_d1_after_writes["x"], "0")
         self.assertEqual(st_d1_after_writes["w"], "0")
-        self.assertEqual(out[6], "0", f"{region}: $2000 write before ({pre}, 1) must not assert NMI")
+        self.assertEqual(out[6], "0", f"{region}: $2000 write before line {pre} must not assert NMI")
 
         self.assertEqual(out[7], f"{pre} 2 0")
         st_d2 = _parse_state(out[8])
@@ -254,6 +254,23 @@ class WarmupEdgeTests(unittest.TestCase):
     def test_dendy_warmup_clears_at_prerender_dot_1(self):
         self._check_region_edge("dendy")
 
+    def test_a_write_that_is_under_way_counts(self):
+        """The CPU's byte is on the bus for about two dots, so a write just before dot 1 is still there when the registers are let
+        go. The two simulated chips have the same (tools/hwtests/cold.py, RELEASE 29657)."""
+        for region in ("ntsc", "pal", "dendy"):
+            pre = PRE_RENDER_LINE[region]
+            for dot in (0, 1):
+                with self.subTest(region=region, dot=dot):
+                    out = _run_ppucheck(region, f"t {pre * 341 + dot}", "w 5 0x34", "state", "t 2", "state")
+                    self.assertEqual(_parse_state(out[0])["w"], "1")
+                    self.assertEqual(_parse_state(out[1])["warm"], "0")
+                    self.assertEqual(_parse_state(out[1])["w"], "1")
+                    # The flag of the vertical blank goes in the same dot, so it asks for no interrupt (INTERRUPT 29657).
+                    vbl_line = 291 if region == "dendy" else 241
+                    later = (341 - dot - 2) + vbl_line * 341 + 2
+                    out = _run_ppucheck(region, f"t {pre * 341 + dot}", "w 0 0x80", "nmi", "t 2", "nmi", f"t {later}", "nmi")
+                    self.assertEqual(out, ["0", "0", "1"])
+
     def test_reset_rearms_warmup_until_next_prerender_dot_1(self):
         for region in ("ntsc", "pal", "dendy"):
             with self.subTest(region=region):
@@ -266,12 +283,12 @@ class WarmupEdgeTests(unittest.TestCase):
                     "state",
                     "w 5 0x34",
                     "state",
-                    f"t {pre * 341 + 1 - 6}",  # to (pre, 1) again, just before dot 1
+                    f"t {pre * 341 - 1 - 6}",  # to the end of the line before (pre, 1) again
                     "pos",
                     "state",
                     "w 5 0x34",
                     "state",
-                    "t 1",                 # dot 1 clears warm again
+                    "t 3",                 # dot 1 clears warm again
                     "state",
                     "w 5 0x34",
                     "state",
@@ -279,11 +296,22 @@ class WarmupEdgeTests(unittest.TestCase):
                 self.assertEqual(_parse_state(out[0])["warm"], "0")
                 self.assertEqual(_parse_state(out[1])["warm"], "1")
                 self.assertEqual(_parse_state(out[2])["w"], "0")
-                self.assertEqual(out[3], f"{pre} 1 0")
+                self.assertEqual(out[3], f"{pre - 1} 340 0")
                 self.assertEqual(_parse_state(out[4])["warm"], "1")
                 self.assertEqual(_parse_state(out[5])["w"], "0")
                 self.assertEqual(_parse_state(out[6])["warm"], "0")
                 self.assertEqual(_parse_state(out[7])["w"], "1")
+
+
+class ChipTests(unittest.TestCase):
+    """The end of the warm-up to the CPU cycle, and the buffer behind $2007 until then, as two simulated chips have them in four
+    places of the clocks (tools/hwtests/cold.py)."""
+
+    def test_like_the_simulated_chips(self):
+        expected = cold.read_expected()
+        found = cold.answers(lambda *a: cold.ask_ratnes(RATNES, *a), 2, True)
+        self.assertEqual({name: [b.hex() for b in left] for name, left in found.items()},
+                         {name: [b.hex() for b in left] for name, left in expected.items()})
 
 
 class SweepWarmupReproductionTests(unittest.TestCase):

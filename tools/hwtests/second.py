@@ -574,6 +574,7 @@ def translate(folder, out, all_names=None):
     for what, name in (("clk", "CLK"), ("res", "n_RES"), ("irq", "n_IRQ"), ("nmi", "n_NMI"), ("dbg", "DBG"), ("rw", "RnW"), ("phi2", "PHI2")):
         one(what, pin("", name))
     one("fetches", pin("core.embedded_6502.", "SYNC"))
+    one("rdy", pin("core.embedded_6502.", "RDY"))
     one("ext_e", number(outside["ext_e"]))
     many("ext", [number(outside["ext%d" % i]) for i in range(8)])
     many("starts_at_1", [number(pins["nq"]) for _, pins, _ in flat.latches + flat.flipflops])
