@@ -1551,6 +1551,9 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
     - `$2002`, for sprite 0's hit and the ninth sprite. Both are cleared as a dot starts, and a hit is set in the
       middle of one, so in some positions only the clearing is still in time (`nes::flags_follow`);
     - the second of two reads of `$2007` in neighbouring cycles, when the first one's byte arrives in that dot.
+
+    A 2C05, the PPU of some arcade boards, puts an identifier on the low bits of `$2002`, so it drives all eight and
+    its latch follows nothing (`refresh_status_sprites`). There is no netlist of that chip.
 14. **`$2007` with `v` in the palette's range, around the picture.** The CPU gets a colour only while the PPU
     isn't rendering, and otherwise the buffer, as at any other address. With rendering on, dots 0 to 2 of line 240
     still belong to the picture, and dots 0 to 2 of the pre-render line to the vertical blank. In dot 2 of line

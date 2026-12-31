@@ -44,6 +44,16 @@ def oam_writes():
             yield loose(s, OAM % (0x0302, 0x0303)).case("OAM WRITES", "%s DOT %d" % (what, dot), 4)
 
 
+def off_before_the_picture():
+    """Rendering is switched off on the line before the picture, on which the chip doesn't look for sprites. OAMADDR stays, so
+    the next sprite DMA begins with sprite 0. Journey to the West does this. In the line's sprite fetches it is 0 in any case.
+    https://www.nesdev.org/wiki/PPU_sprite_evaluation"""
+    for dot in (1, 30, 63, 66, 69, 94, 95, 129, 201, 253, 254, 255, 256, 300, 319, 321):
+        s = Dots((PRE, dot)).sprites(bytes(range(256))).on().put_on(0, 0x2001, PRE, dot).look(0x2004, 0)
+        s.to(PRE + 1, 40).look(0x2004, 1).put(0x5B, 0x2004).look(0x2004, 2)
+        yield loose(s, OAM % (0x0303, 0x0304)).case("OAM WRITES", "OFF BEFORE %d" % dot, 5)
+
+
 def oam_edges():
     """$2004 written, by hand and by DMA, where the picture begins and ends, on the line before it, and while the chip fetches
     the sprites. A write takes effect some dots after its cycle, and what the chip does then depends on that dot.
@@ -196,5 +206,5 @@ def sprites_at_random():
 
 
 def cases():
-    for make in (oam_reads, oam_writes, oam_edges, oam_ends, oam_steps, oam_cuts, dma_from_registers, sprites_at_random):
+    for make in (oam_reads, oam_writes, off_before_the_picture, oam_edges, oam_ends, oam_steps, oam_cuts, dma_from_registers, sprites_at_random):
         yield from make()
