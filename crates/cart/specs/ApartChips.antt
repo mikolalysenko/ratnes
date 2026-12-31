@@ -19,7 +19,8 @@ from Rattle.cart.specs.Boards use
     latch_chr_bank, latch_chr_disabled, latch_conflict, latch_cpu_read, latch_cpu_write_board,
     latch_cpu_write_ram, latch_effective_write, latch_open_chr, latch_ppu_addr, latch_ppu_read_chr,
     latch_ppu_write_chr, latch_selected, latch_store, mmc1_cpu_read_for, mmc1_cpu_write_board,
-    mmc1_cpu_write_ram_for, mmc1_prg_ram_enabled_for, mmc1_prg_ram_offset, mmc24_cpu_write_board,
+    mmc1_cpu_write_ram_for, mmc1_halves_agree, mmc1_prg_ram_enabled_for, mmc1_ram_settled, mmc1_rom_settled,
+    mmc24_cpu_write_board,
     mmc24_ppu_read_latch, mmc3_chr_bank, mmc3_clock_irq, mmc3_cpu_clock, mmc3_cpu_write_board,
     mmc3_irq_on_change, mmc3_is_mcacc, mmc3_is_mmc6, mmc3_ppu_addr, mmc3_prg_bank, mmc3_reg,
     mmc3_restart_irq, mmc3_watch_pulse, mmc3_watch_rise, mmc5_vram_byte, paged_wire, vrc24_chr_bank,
@@ -36,6 +37,7 @@ from Rattle.cart.specs.ManyCounters use fcg_clocks, fcg_clocks_is, fme7_clocks, 
 from Rattle.cart.specs.ManyMmc5 use mmc5_clocks, mmc5_clocks_board, mmc5_clocks_is, mmc5_own_clock
 from Rattle.cart.specs.ManyNtbank use ntbank_clocks, ntbank_clocks_is
 from Rattle.cart.specs.ManyVrc use vrc24_clocks, vrc24_clocks_is
+from Rattle.cart.specs.Mmc1halves use mmc1_half_is, mmc1_ram_alike, mmc1_rom_alike, mmc1_stays
 from Rattle.cart.specs.Mmc3x use
     mmc3x_cpu_write_board, mmc3x_keep_high, mmc3x_moved_114, mmc3x_moved_114_other, mmc3x_shut,
     mmc3x_wired_addr, mmc3x_wired_data, mmc3x_write_as_ram, mmc3x_write_beside, mmc3x_write_low
@@ -244,35 +246,26 @@ mmc1_test_blind b addr byte =
             && mmc1_deaf b addr)
         (mmc1_beside b false addr byte)
 
--- Bit 4 of the bank that the picture chip is at, if both banks have the same.
-half_is : (whole x : Bool) (p q : ℕ) → (whole || eqb (bit_and p 16) (bit_and q 16)) ≡ true
-    → bit_and (cond (whole || not x) p q) 16 ≡ bit_and p 16
-half_is true x p q h = refl
-half_is false true p q h =
-    let same : bit_and p 16 ≡ bit_and q 16 = grind only (h) in
-    sym same
-half_is false false p q h = refl
-
-open_same : (b : Mmc1) (x snrom mmc1a : Bool)
-    → (eqb (bit_and b.control 16) 0 || eqb (bit_and b.chr_bank0 16) (bit_and b.chr_bank1 16)) ≡ true
+open_same : (b : Mmc1) (x snrom mmc1a : Bool) → mmc1_halves_agree b 16 ≡ true
     → mmc1_prg_ram_enabled_for (record b { ppu_a12 = x }) snrom mmc1a ≡ mmc1_prg_ram_enabled_for b snrom mmc1a
 open_same b x snrom mmc1a h =
-    let whole : Bool = eqb (bit_and b.control 16) 0 in
-    let low : (t : Bool) → bit_and (cond (whole || not t) b.chr_bank0 b.chr_bank1) 16 ≡ bit_and b.chr_bank0 16 =
-        λ t. half_is whole t b.chr_bank0 b.chr_bank1 h in
     ap (λ (bit : ℕ). (mmc1a || eqb (bit_and b.prg_bank 16) 0) && not (snrom && not (eqb bit 0)))
-        (low x ∙ sym (low b.ppu_a12))
+        (mmc1_half_is b x 16 h ∙ sym (mmc1_half_is b b.ppu_a12 16 h))
 
 -- At $6000-$7FFF it is the banks that `mmc1_deaf` asks about.
 banks_agree : (high low whole same : Bool) → (high || low || whole || same) ≡ true
     → high ≡ false → low ≡ false → (whole || same) ≡ true
 banks_agree high low whole same h hh hl = grind only (h, hh, hl)
 
-pub mmc1_ram_same : (b : Mmc1) (x : Bool) (ram : List ℕ) (large snrom mmc1a : Bool) (addr byte : ℕ)
+-- On a board whose memory at `addr` stays where it is (`mmc1_stays`), the half of the pattern tables that
+-- the picture chip is at makes no difference to the program.
+pub mmc1_ram_same :
+    (b : Mmc1) (x : Bool) (prg_len : ℕ) (ram : List ℕ) (large snrom mmc1a : Bool) (addr byte : ℕ)
+    → mmc1_stays b prg_len (length ram) large addr ≡ true
     → mmc1_deaf b addr ≡ true
     → mmc1_cpu_write_ram_for (record b { ppu_a12 = x }) ram large snrom mmc1a addr byte
         ≡ mmc1_cpu_write_ram_for b ram large snrom mmc1a addr byte
-mmc1_ram_same b x ram large snrom mmc1a addr byte h =
+mmc1_ram_same b x prg_len ram large snrom mmc1a addr byte s h =
     elim (either (leb 32768 addr)) [
         inl high ↦
             let work : leb 24576 addr ≡ true = grind (high) in
@@ -285,20 +278,27 @@ mmc1_ram_same b x ram large snrom mmc1a addr byte h =
                     let above : ltb addr 24576 ≡ false = grind (work) in
                     let half = banks_agree (leb 32768 addr) (ltb addr 24576) (eqb (bit_and b.control 16) 0)
                         (eqb (bit_and b.chr_bank0 16) (bit_and b.chr_bank1 16)) h under above in
+                    let place = mmc1_ram_alike b x (length ram) large addr
+                        (sym (if_false (mmc1_rom_settled b prg_len) (mmc1_ram_settled b (length ram) large) under)
+                            ∙ s) in
                     λ i. cond (leb 24576 addr && ltb addr 32768 && open_same b x snrom mmc1a half i
                             && not (eqb (length ram) 0))
-                        (set ram (mmc1_prg_ram_offset b (length ram) large addr) byte)
+                        (set ram (place i) byte)
                         ram
             ]
     ]
 
 pub mmc1_read_same : (b : Mmc1) (x : Bool) (prg ram : List ℕ) (large snrom mmc1a : Bool) (addr : ℕ)
+    → mmc1_stays b (length prg) (length ram) large addr ≡ true
     → mmc1_deaf b addr ≡ true
     → mmc1_cpu_read_for (record b { ppu_a12 = x }) prg ram large snrom mmc1a addr
         ≡ mmc1_cpu_read_for b prg ram large snrom mmc1a addr
-mmc1_read_same b x prg ram large snrom mmc1a addr h =
+mmc1_read_same b x prg ram large snrom mmc1a addr s h =
+    let rom : Bool = mmc1_rom_settled b (length prg) in
+    let work_ram : Bool = mmc1_ram_settled b (length ram) large in
     elim (either (leb 32768 addr)) [
-        inl high ↦ rw (high) refl
+        inl high ↦
+            mmc1_rom_alike b x prg ram large snrom mmc1a addr high (sym (if_true rom work_ram high) ∙ s)
         | inr under ↦
             elim (either (leb 24576 addr)) [
                 inr low ↦ rw (under, low) refl
@@ -306,11 +306,13 @@ mmc1_read_same b x prg ram large snrom mmc1a addr h =
                     let above : ltb addr 24576 ≡ false = grind (work) in
                     let half = banks_agree (leb 32768 addr) (ltb addr 24576) (eqb (bit_and b.control 16) 0)
                         (eqb (bit_and b.chr_bank0 16) (bit_and b.chr_bank1 16)) h under above in
+                    let place = mmc1_ram_alike b x (length ram) large addr
+                        (sym (if_false rom work_ram under) ∙ s) in
                     rw (under, work)
                         (λ i. cond (open_same b x snrom mmc1a half i)
                             (cond (eqb (length ram) 0)
                                 None
-                                (get_elem? ram (mmc1_prg_ram_offset b (length ram) large addr)))
+                                (get_elem? ram (place i)))
                             None)
             ]
     ]

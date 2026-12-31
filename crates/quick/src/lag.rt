@@ -1,7 +1,7 @@
 //! Lets the rest of the console catch up with the processor.
 #![dialect(Rust)]
 
-use cart::{Board, Cart};
+use cart::{Board, Cart, Region};
 use cpu::block::{Map, Ran};
 use nes::clock;
 use nes::ports::Ports;
@@ -9,13 +9,14 @@ use nes::{Input, Nes, Output};
 use ppu::jump::find;
 use ppu::many::decay;
 use ppu::timing::region_timing;
-use ppu::{Ppu, Video};
+use ppu::{tail, Ppu, Video};
 use crate::clocks::{self, Beat};
 use crate::dots::{low, stretch, ticks};
 use crate::jump;
 use crate::line;
 use crate::look::{self, Look};
 use crate::reads;
+use crate::strip;
 
 /// Runs the picture chip through `cycles` cycles in which nobody accesses it.
 pub fn picture(nes: &mut Nes, cycles: u32, out: &mut Output)
@@ -311,7 +312,8 @@ fn one_by_one(nes: &mut Nes, left: u32, out: &mut Output) -> u32
         specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
     }
 {
-    let timing = clock::timing(nes.region);
+    let region = nes.region;
+    let timing = clock::timing(region);
     let step = timing.ppu_div;
     let length = timing.cpu_div;
     let mut wait = nes.clock.ppu_wait;
@@ -335,14 +337,26 @@ fn one_by_one(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     let mut over: u32 = 0;
     let mut n: u64 = 0;
     while n < count {
-        if wait > length {
-            cart::many::beside(&mut nes.cart, 1);
-            wait -= length;
-            over += 1;
+        let k = piece(&nes.ppu, &nes.cart, count - n);
+        if k != 0 {
+            let turns = cycles_before(region, wait, k as u64 - 1);
+            let mmc3 = low_line(&nes.cart);
+            let look = if mmc3 && k >= strip::LOOKS { known(&nes.cart) } else { None };
+            // An MMC5 only counts the cycles since the last read, which is in the last even dot.
+            let beside = if mmc3 {
+                turns
+            } else {
+                let last = ((nes.ppu.dot + k - 1) & 1) as u64;
+                cycles_tail(region, wait, k as u64 - 1, last)
+            };
+            strip::run(&mut nes.ppu, &mut nes.cart, &look, &mut out.video, k);
+            cart::many::beside(&mut nes.cart, beside as u32);
+            wait = wait + k as u64 * step - turns * length;
+            over += turns as u32;
+            n += k as u64;
+        } else {
+            over += step_rest(&mut nes.ppu, &mut nes.cart, &mut out.video, region, count, &mut n, &mut wait);
         }
-        nes.ppu.tick(&mut nes.cart, &mut out.video);
-        wait += step;
-        n += 1;
     }
     if wait > length {
         cart::many::beside(&mut nes.cart, 1);
@@ -353,6 +367,231 @@ fn one_by_one(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
     nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
     over
+}
+
+/// Whether `ppu::tail::run` can take four dots on a board that counts:
+/// 1 for an MMC3-hosted board (including MC-ACC), 2 for an MMC5 in its frame, 0 otherwise.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+fn tail_kind(ppu: &Ppu, cart: &Cart, left: u64) -> u8
+    ensures ok {
+        0 < result →
+        (4 ≤ left)
+        × specs.TailReady ppu.now
+        × (((result ≡ 1) × specs.Counted cart.now)
+           ⊎ ((result ≡ 2) × specs.InFrame cart.now))
+    }
+{
+    if left < tail::DOTS as u64 || !tail::ready(ppu) {
+        return 0;
+    }
+    if clocks::follows(cart) {
+        return 1;
+    }
+    if reads::follows(cart) {
+        return 2;
+    }
+    0
+}
+
+/// Runs one processor cycle on `cart` if a cycle ended before the next dot (`*wait > length`).
+/// Returns 1 if a cycle ran, else 0.
+#[inline]
+fn turn_before(cart: &mut Cart, length: u64, wait: &mut u64) -> u32
+    requires wait_ok { (0 < wait.old) × (wait.old ≤ length + 5) }
+    requires len_ok { (5 ≤ length) × (length ≤ 16) }
+    ensures bounds { (result ≤ 1) × (0 < wait.new) × (wait.new ≤ length) }
+    ensures turned { specs.Turned length 0 wait.old cart.old result wait.new cart.new }
+{
+    if *wait > length {
+        cart::many::beside(cart, 1);
+        *wait -= length;
+        return 1;
+    }
+    0
+}
+
+/// Four tail dots (dots 257..=340) on an MMC3-hosted or MMC5 board, with the intervening CPU
+/// cycles in their places. Returns how many CPU cycles ended.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+#[inline]
+fn step_tail(
+    ppu: &mut Ppu,
+    cart: &mut Cart,
+    video: &mut Video,
+    kind: u8,
+    region: Region,
+    wait: &mut u64,
+) -> u32
+    requires ready { specs.TailReady ppu.old }
+    requires kind_ok {
+        ((kind ≡ 1) × specs.Counted cart.old)
+        ⊎ ((kind ≡ 2) × specs.InFrame cart.old)
+    }
+    requires wait_ok { (0 < wait.old) × (wait.old ≤ (specs.timing_spec region).cpu_div + specs.ppu_div region) }
+    ensures small { result ≤ 129 }
+    ensures sem {
+        (w n g : ℕ) → specs.Stands region w n g wait.old →
+        specs.Stands region w (n + 4) (g + result) wait.new
+        × ((ppu.new, cart.new, video.new)
+            ≡ specs.woven_tick (λ j. specs.between region w (n + j)) 4 ppu.old cart.old video.old)
+    }
+{
+    let timing = clock::timing(region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let added = turn_before(cart, length, wait);
+    let u = *wait;
+    let turns = cycles_before(region, u, 3);
+    tail::run(ppu, cart, video);
+    if kind == 1 {
+        cart::many::beside(cart, turns as u32);
+    }
+    *wait = u + 4 * step - turns * length;
+    added + turns as u32
+}
+
+/// One PPU dot with any processor cycle that ends before it. Returns 1 if a cycle ended, else 0.
+#[inline]
+fn step_one(
+    ppu: &mut Ppu,
+    cart: &mut Cart,
+    video: &mut Video,
+    region: Region,
+    wait: &mut u64,
+) -> u32
+    requires wait_ok { (0 < wait.old) × (wait.old ≤ (specs.timing_spec region).cpu_div + specs.ppu_div region) }
+    ensures small { result ≤ 1 }
+    ensures sem {
+        (w n g : ℕ) → specs.Stands region w n g wait.old →
+        specs.Stands region w (n + 1) (g + result) wait.new
+        × ((ppu.new, cart.new, video.new)
+            ≡ specs.ppu_tick ppu.old (specs.between region w n cart.old) video.old)
+    }
+{
+    let timing = clock::timing(region);
+    let added = turn_before(cart, timing.cpu_div, wait);
+    ppu.tick(cart, video);
+    *wait += timing.ppu_div;
+    added
+}
+
+/// Takes four tail dots when ready on an MMC3-hosted or MMC5 board, or else one dot, with the
+/// intervening CPU cycles in their places. Advances `*n` by 4 or 1 and returns how many CPU cycles
+/// ended.
+#[inline]
+fn step_rest(
+    ppu: &mut Ppu,
+    cart: &mut Cart,
+    video: &mut Video,
+    region: Region,
+    count: u64,
+    n: &mut u64,
+    wait: &mut u64,
+) -> u32
+    requires left { n.old < count }
+    requires wait_ok { (0 < wait.old) × (wait.old ≤ (specs.timing_spec region).cpu_div + specs.ppu_div region) }
+    ensures step { (n.old < n.new) × (n.new ≤ count) }
+    ensures small { result ≤ 129 }
+    ensures sem {
+        (w g : ℕ) → specs.Stands region w n.old g wait.old →
+        specs.Stands region w n.new (g + result) wait.new
+        × ((ppu.new, cart.new, video.new)
+            ≡ specs.woven_tick (λ j. specs.between region w (n.old + j)) (n.new - n.old) ppu.old cart.old video.old)
+    }
+{
+    let kind = tail_kind(ppu, cart, count - *n);
+    if kind != 0 {
+        *n += tail::DOTS as u64;
+        step_tail(ppu, cart, video, kind, region, wait)
+    } else {
+        *n += 1;
+        step_one(ppu, cart, video, region, wait)
+    }
+}
+
+/// How many processor cycles end before the dot `dots` after the next one, when the next dot is
+/// `wait` master clocks away.
+/// https://www.nesdev.org/wiki/Cycle_reference_chart
+#[inline(always)]
+fn cycles_before(region: Region, wait: u64, dots: u64) -> u64
+    requires wait { (0 < wait) × (wait ≤ 21) }
+    requires dots { dots ≤ 256 }
+    ensures sem { result ≡ (wait + dots * specs.ppu_div region - 1) / (specs.timing_spec region).cpu_div }
+    ensures fits { result * (specs.timing_spec region).cpu_div < wait + (dots + 1) * specs.ppu_div region }
+    ensures small { result ≤ 128 }
+{
+    match region {
+        Region::Ntsc => (wait + dots * 4 - 1) / 12,
+        Region::Pal => (wait + dots * 5 - 1) / 16,
+        Region::Dendy => (wait + dots * 5 - 1) / 15,
+    }
+}
+
+/// How many processor cycles end between dot `dots - last` and dot `dots` after the next one.
+/// https://www.nesdev.org/wiki/Cycle_reference_chart
+#[inline(always)]
+fn cycles_tail(region: Region, wait: u64, dots: u64, last: u64) -> u64
+    requires wait { (0 < wait) × (wait ≤ 21) }
+    requires dots { (1 ≤ dots) × (dots ≤ 256) }
+    requires last { last ≤ 1 }
+    ensures sem {
+        result ≡ (wait + dots * specs.ppu_div region - 1) / (specs.timing_spec region).cpu_div
+            - (wait + (dots - last) * specs.ppu_div region - 1) / (specs.timing_spec region).cpu_div
+    }
+    ensures small { result ≤ 1 }
+{
+    match region {
+        Region::Ntsc => (wait + dots * 4 - 1) / 12 - (wait + (dots - last) * 4 - 1) / 12,
+        Region::Pal => (wait + dots * 5 - 1) / 16 - (wait + (dots - last) * 5 - 1) / 16,
+        Region::Dendy => (wait + dots * 5 - 1) / 15 - (wait + (dots - last) * 5 - 1) / 15,
+    }
+}
+
+/// How many of the next `left` dots `strip` can take on a board that counts: on an MMC3-hosted
+/// board while A12 stays low, or on an MMC5 that is in its frame.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+fn piece(ppu: &Ppu, cart: &Cart, left: u64) -> u16
+    ensures within { result ≤ left }
+    ensures ok {
+        0 < result →
+        (16 ≤ result)
+        × specs.StripReady ppu.now
+        × (ppu.now.dot + result ≤ 257)
+        × (((specs.tiles_high ppu.now ≡ false)
+            × specs.Counted cart.now
+            × (specs.mmc3_a12_low cart.now ≡ true)
+            × specs.Paged cart.now)
+           ⊎ specs.InFrame cart.now)
+    }
+{
+    if left < strip::LEAST || !strip::ready(ppu) {
+        return 0;
+    }
+    let low = ppu.ctrl_out & 0x10 == 0
+        && clocks::follows(cart)
+        && look::covers(cart)
+        && low_line(cart);
+    if !low && !reads::follows(cart) {
+        return 0;
+    }
+    let room = 257 - ppu.dot as u64;
+    let k = if room < left { room } else { left };
+    if k < strip::LEAST { 0 } else { k as u16 }
+}
+
+/// Whether `cart` is an MMC3-hosted board (including MC-ACC) whose last seen A12 level is low.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn low_line(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.mmc3_a12_low cart.now }
+{
+    match &cart.board {
+        Board::Mmc3(b) => !b.a12_last,
+        Board::Txsrom(b) => !b.mmc3.a12_last,
+        Board::Mmc3x(b) => !b.mmc3.a12_last,
+        _ => false,
+    }
 }
 
 /// Where the board's memories lie, if `line::counted` can follow it. One that hears every read is
@@ -575,7 +814,13 @@ fn dots_in(clocks: u64, wait: u64, step: u64) -> u64
     if clocks < wait {
         return 0;
     }
-    (clocks - wait) / step + 1
+    let diff = clocks - wait;
+    let q = match step {
+        4 => diff / 4,
+        5 => diff / 5,
+        _ => diff / step,
+    };
+    q + 1
 }
 
 /// The picture chip's dots of one such cycle, and what the cartridge does on that side.

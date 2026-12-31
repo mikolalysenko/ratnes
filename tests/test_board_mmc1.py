@@ -248,6 +248,38 @@ class Mmc1BoardTests(unittest.TestCase):
             image = nes2(tagged_banks(8, 16384), chr_data=bytes(8192), mapper=mapper, prg_ram_shift=7)
             self.assertEqual(self.check_cmds(image, cmds, f"m{mapper}.nes"), want, mapper)
 
+    def test_the_halves_of_the_pattern_tables_choose_the_banks(self):
+        """In 4 KiB CHR mode the register of the half that the PPU is at drives the lines. With other bits in the two,
+        "the PRG-ROM and/or RAM will be bankswitched/enabled as the PPU renders".
+        https://www.nesdev.org/wiki/MMC1#SOROM,_SUROM_and_SXROM"""
+        prg = tagged_banks(32, 16384)
+        img = nes2(prg, mapper=1, prg_ram_shift=9, chr_ram_shift=7)
+        cmds = []
+        for ram_bank, val in ((0, 0xA0), (1, 0xB1), (2, 0xC2), (3, 0xD3)):
+            cmds += mmc1_write_cmds(0xA000, ram_bank << 2) + [f"w 6000 {val:02X}", "clk 2"]
+        cmds += mmc1_write_cmds(0xE000, 0x02)
+        cmds += mmc1_write_cmds(0xA000, 0x04)          # RAM bank 1, the lower 256 KiB
+        cmds += mmc1_write_cmds(0xC000, 0x18)          # RAM bank 2, the upper 256 KiB
+        looks = ["pa 0000", "r 6000", "r 8000", "r C000", "pa 1000", "r 6000", "r 8000", "r C000"]
+        cmds += mmc1_write_cmds(0x8000, 0x0C) + looks  # 8 KiB mode: the first register alone
+        cmds += mmc1_write_cmds(0x8000, 0x1C) + looks  # 4 KiB mode
+        cmds += ["pa 1FFF", "w 6000 77", "clk 2", "r 6000", "pa 2000", "r 6000"]
+        low = ["B1", f"{byte_at(2, 0):02X}", f"{byte_at(15, 0):02X}"]
+        high = ["C2", f"{byte_at(18, 0):02X}", f"{byte_at(31, 0):02X}"]
+        self.assertEqual(self.check_cmds(img, cmds), low + low + low + high + ["77", "B1"])
+
+    def test_the_halves_choose_the_ram_of_sorom_and_szrom(self):
+        """16 KiB of RAM: bit 3 with 8 KiB of patterns, bit 4 with more. https://www.nesdev.org/wiki/MMC1#SZROM"""
+        for name, line, more in (("SOROM", 0x08, {"chr_ram_shift": 7}), ("SZROM", 0x10, {"chr": tagged_banks(16, 4096)})):
+            with self.subTest(name):
+                img = nes2(tagged_banks(8, 16384), more.pop("chr", b""), mapper=1, prg_ram_shift=8, **more)
+                cmds = mmc1_write_cmds(0xA000, 0) + ["w 6000 11", "clk 2"]
+                cmds += mmc1_write_cmds(0xA000, line) + ["w 6000 22", "clk 2"]
+                cmds += mmc1_write_cmds(0x8000, 0x1C) + mmc1_write_cmds(0xC000, 0)
+                cmds += ["pa 0000", "r 6000", "pa 1000", "r 6000"]
+                cmds += mmc1_write_cmds(0xC000, line ^ 0x18) + ["r 6000"]     # the other bit does nothing
+                self.assertEqual(self.check_cmds(img, cmds), ["22", "11", "11"])
+
     def test_snrom_chr_a16_wram_disable(self):
         # SNROM (128 KiB PRG ROM, 8 KiB CHR RAM, 8 KiB PRG RAM): MMC1 CHR A16
         # (bit 4 of the active CHR bank register selected by PPU A12 in 4 KiB

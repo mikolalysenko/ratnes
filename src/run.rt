@@ -150,6 +150,8 @@ pub struct Options {
     pub zappers: Vec<String>,
     /// Which adapter a movie with four controllers is played on (`src/plugged.rt`).
     pub four_player: Option<String>,
+    /// The ports without a controller, 1 or 2 (`src/plugged.rt`).
+    pub empty_ports: Vec<String>,
     /// The program of the Famicom Disk System's RAM adapter, for disk images (`src/fds.rt`).
     pub fds_bios: Option<String>,
     pub save_disk: Option<String>,
@@ -209,6 +211,7 @@ impl Options {
             keyboard: None,
             zappers: Vec::new(),
             four_player: None,
+            empty_ports: Vec::new(),
             fds_bios: None,
             save_disk: None,
             panel: None,
@@ -392,7 +395,10 @@ fn resolve_overrides(options: &Options, image: &[u8], loaded_movie: Option<&Movi
         image, options.console.as_deref(), has_microphone(loaded_movie), options.reset_wiring.as_deref(),
         options.reset_dot_offset.as_deref())?;
     let ppu_warmup = warmup_of(named_warmup, reset);
-    if !devices_fit(options, loaded_movie, reset.pads.wired) || !fits_a_cabinet(options, image, loaded_movie) {
+    if !devices_fit(options, loaded_movie, reset.pads.wired)
+        || !ports_can_be_empty(options, loaded_movie, reset.pads.wired)
+        || !fits_a_cabinet(options, image, loaded_movie)
+    {
         return Err(());
     }
     if options.record.is_some() && !may_record(against_recording(options, reset, ppu_warmup, chip, oam_addr_copies, slow_rise)) {
@@ -1204,14 +1210,56 @@ fn plugs_into_a_port(vaus: &Option<String>) -> bool {
     }
 }
 
+/// The ports that `--empty-port` names.
+fn emptied(options: &Options) -> [bool; 2] {
+    [options.empty_ports.iter().any(|p| p == "1"), options.empty_ports.iter().any(|p| p == "2")]
+}
+
+/// Whether nothing else sits where `--empty-port` wants nothing. A Famicom's two controllers are on cables that don't
+/// come off. https://www.nesdev.org/wiki/Standard_controller
+fn ports_can_be_empty(options: &Options, movie: Option<&Movie>, wired: bool) -> bool {
+    if options.empty_ports.is_empty() {
+        return true;
+    }
+    if options.empty_ports.iter().any(|p| p != "1" && p != "2") {
+        crate::say("ratnes: --empty-port expects 1 or 2\n");
+        return false;
+    }
+    let ports = emptied(options);
+    let taken = |text: &String| ports[0] && text.starts_with("1:") || ports[1] && text.starts_with("2:");
+    let mut free = !options.vaus.iter().any(taken) && !options.zappers.iter().any(taken);
+    if let Some(m) = movie {
+        free = free && !crate::plugged::asked_by(m);
+        for frame in &m.frames {
+            free = free && !(ports[0] && frame.pads[0] != 0) && !(ports[1] && frame.pads[1] != 0);
+        }
+        for event in &m.events {
+            free = free && !(ports[0] && event.pads[0] != 0) && !(ports[1] && event.pads[1] != 0);
+        }
+    }
+    if !free {
+        crate::say("ratnes: --empty-port names a port with a device in it, or one whose buttons the movie presses\n");
+        return false;
+    }
+    if wired || options.panel.is_some() {
+        crate::say("ratnes: --empty-port needs a console with ports, which a Famicom and a Vs. System don't have\n");
+        return false;
+    }
+    if options.save_state.is_some() || options.save_key.is_some() || options.record.is_some() || options.blargg {
+        crate::say("ratnes: --empty-port cannot be used with --blargg, --save-state, --save-key or --record\n");
+        return false;
+    }
+    true
+}
+
 /// A Vs. System has two sticks, and some have a light gun in place of the right one (`vs::Cabinet::cycle`).
 fn fits_a_cabinet(options: &Options, image: &[u8], movie: Option<&Movie>) -> bool {
     let nes2 = image.len() > 7 && image[7] & 0x0C == 0x08;
     if options.panel.is_none() && cart::vs_board(image, nes2).is_none() {
         return true;
     }
-    if options.vaus.is_some() || options.keyboard.is_some() {
-        crate::say("ratnes: a Vs. System has no port for an Arkanoid controller or a keyboard\n");
+    if options.vaus.is_some() || options.keyboard.is_some() || !options.empty_ports.is_empty() {
+        crate::say("ratnes: a Vs. System has no port for an Arkanoid controller or a keyboard, nor one to leave empty\n");
         return false;
     }
     let strange = match movie {
@@ -1569,6 +1617,7 @@ fn new_run_state(
     let cabinet = crate::vs::cabinet(image, nes.cart.rom.header.nes2, &options.panel);
     let mut plugged = crate::plugged::Plugged::new(
         &options.vaus, &options.zappers, adapter_for(options, pads.wired), loaded_movie, pads.wired, nes.region);
+    plugged.take_out(emptied(options));
     if let Some(ref arcade) = cabinet {
         plugged.watch_rgb(arcade.ppu());
     }
