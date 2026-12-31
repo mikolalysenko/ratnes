@@ -53,6 +53,8 @@ static void queue(int x) {
 }
 
 static int saw_ground, saw_power;
+enum { RDY = 10758 };
+static int rdy_low;               /* holds.h pulls RDY down, as the DMA does from inside */
 
 static void collect(int x) {
     if (mark[x] == stamp) return;
@@ -60,6 +62,7 @@ static void collect(int x) {
     group[ngroup++] = x;
     if (x == ground) { saw_ground = 1; return; }
     if (x == power) { saw_power = 1; return; }
+    if (x == RDY && rdy_low) saw_ground = 1;
     for (int i = 0; i < nends[x]; i++) {
         Switch *s = sw + ends[x][i];
         if (s->on) collect(s->a == x ? s->b : s->a);
@@ -249,4 +252,9 @@ static void power_on(void) {
     drive(res, 1);
 }
 
-#include "run.h"
+static void hold_rdy(int low) { rdy_low = low; queue(RDY); settle(); }
+
+#ifndef PROGRAM
+#define PROGRAM "run.h"
+#endif
+#include PROGRAM

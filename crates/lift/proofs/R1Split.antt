@@ -3,14 +3,17 @@
 -- conditions inside exec_clock and int_clock.
 from Prim.Native.Nat use ℕ
 from Rattle.cpu.specs.CycleStep use
-    Core, CpuPhase, PhExec, PhFetch, PhInterrupt, PhJammed, bus_write,
-    core_clock_official, core_pins, exec_clock, int_clock
+    Core, CpuPhase, IKNmi, PhExec, PhFetch, PhInterrupt, PhJammed, bus_write,
+    core_clock_official, core_pins, exec_clock, hold_core, int_clock
 from Rattle.cpu.specs.Interrupts use
-    IntLatches, LinesState, hijack_spec, poll_or_spec, poll_spec, sample_lines_spec
+    IntLatches, LinesState, hijack_spec, hold_lat, late_nmi, poll_or_spec, poll_spec,
+    sample_lines_spec
 from Rattle.cpu.specs.Live use
     LiveCpu, exec_clock_live, finish_live, int_clock_live, is_fetch, live_step_granted,
     live_step_official
 from RattleGenerated.Prelude use Bool, cond, eqb, false, not, true, ◌&&◌, ◌≡◌
+from native.Bool use eqb-eq-true_iff
+from std.Bool use and-eq-true_iff
 from std.Path use ap, refl, subst, sym
 
 abbrev pub Test : Type 1
@@ -31,13 +34,17 @@ tick a d t ph = elim ph [
   | PhInterrupt ↦ int_clock_live a.core a.lat d t
   | PhJammed ↦ sampled a t ]
 
+-- A held read. docs/semantics-cpu.md, "What a held read does"
+abbrev pub held : LiveCpu → LinesState → LiveCpu
+held a t = record { core = hold_core a.core; lat = hold_lat a.core a.lat t }
+
 pub step : (P : Test) (a : LiveCpu) (d : ℕ) (t : LinesState) →
-    (live_step_granted a.core t ≡ false → P (sampled a t)) →
+    (live_step_granted a.core t ≡ false → P (held a t)) →
     (live_step_granted a.core t ≡ true → P (tick a d t a.core.phase)) →
     P (live_step_official a d t)
 step P a d t hold go =
     let wait = not t.rdy && not (bus_write (core_pins a.core)) in
-    choose P wait (sampled a t) (tick a d t a.core.phase)
+    choose P wait (held a t) (tick a d t a.core.phase)
         (λ stop. hold (grind only stop)) (λ run. go (grind only run))
 
 pub tick-at : (P : Test) (a : LiveCpu) (d : ℕ) (t : LinesState) (ph : CpuPhase) →
@@ -63,22 +70,22 @@ exec P c l d one first two second last done mid =
     let u = exec_clock c d in
     let p = poll_spec l c.p in
     let e = is_fetch u.phase in
-    let held : LiveCpu = record { core = u; lat = l } in
+    let kept : LiveCpu = record { core = u; lat = l } in
     let voted : LiveCpu = record { core = u; lat = p } in
     let f = finish_live u p in
     let g = finish_live u l in
     let h = finish_live u (poll_or_spec l c.p) in
     let a = cond e f voted in
-    let b = cond e g held in
+    let b = cond e g kept in
     let j = eqb c.step 1 in
     let k = eqb c.step 2 in
-    choose P (eqb c.mode 25) (cond j a (cond k b h)) (cond e f held)
+    choose P (eqb c.mode 25) (cond j a (cond k b h)) (cond e f kept)
         (λ br. choose P j a (cond k b h)
             (λ start. choose P e f voted (one br start) (first br start))
             (λ late. choose P k b h
-                (λ pass. choose P e g held (two br late pass) (second br late pass))
+                (λ pass. choose P e g kept (two br late pass) (second br late pass))
                 (last br late)))
-        (λ plain. choose P e f held (done plain) (mid plain))
+        (λ plain. choose P e f kept (done plain) (mid plain))
 
 abbrev pub redirect : Core → IntLatches → ℕ → LinesState → LiveCpu
 redirect c l d t =
@@ -87,19 +94,38 @@ redirect c l d t =
     let r = hijack_spec c.int_kind c.vec_nmi v.nmi_pending in
     record { core = record u { vec_nmi = r.vec_nmi }; lat = record v { nmi_pending = r.nmi_pending } }
 
+-- The last read of an interrupt that was held, with an NMI that waits: the sequence of the
+-- NMI starts at once.
+abbrev pub turned : Core → IntLatches → ℕ → LinesState → LiveCpu
+turned c l d t = record {
+    core = record (int_clock c d) { phase = PhInterrupt; int_kind = IKNmi; vec_nmi = true };
+    lat = record (sample_lines_spec l t) { nmi_pending = false; run_nmi = false; run_irq = false } }
+
+-- Only that read has step 7, and the sequencer is at step 0 after it.
+pub waiting : (s : ℕ) (due : Bool) → late_nmi s due ≡ true → (s ≡ 7) × (due ≡ true)
+waiting s due late =
+    let both = (and-eq-true_iff (eqb s 7) due).0 late in ((eqb-eq-true_iff s 7).0 both.0, both.1)
+
+pub over : (c : Core) (d : ℕ) → c.step ≡ 7 → (int_clock c d).step ≡ 0
+over c d seven =
+    subst (λ (s : ℕ). (int_clock (record c { step = s }) d).step ≡ 0) (sym seven) refl
+
 pub service : (P : Test) (c : Core) (l : IntLatches) (d : ℕ) (t : LinesState) →
     let u = int_clock c d in
     let v = sample_lines_spec l t in
     (eqb c.step 3 ≡ true → P (redirect c l d t)) →
+    (eqb c.step 3 ≡ false → late_nmi c.step l.nmi_pending ≡ true → P (turned c l d t)) →
     (eqb c.step 3 ≡ false → is_fetch u.phase ≡ true →
         P (record { core = u; lat = record v { run_nmi = false; run_irq = false } })) →
     (eqb c.step 3 ≡ false → is_fetch u.phase ≡ false → P (record { core = u; lat = v })) →
     P (int_clock_live c l d t)
-service P c l d t third end next =
+service P c l d t third late end next =
     let u = int_clock c d in
     let v = sample_lines_spec l t in
     let finish : LiveCpu = record { core = u; lat = record v { run_nmi = false; run_irq = false } } in
     let mid : LiveCpu = record { core = u; lat = v } in
     let b = is_fetch u.phase in
-    choose P (eqb c.step 3) (redirect c l d t) (cond b finish mid) third
-        (λ other. choose P b finish mid (end other) (next other))
+    let n = late_nmi c.step l.nmi_pending in
+    choose P (eqb c.step 3) (redirect c l d t) (cond n (turned c l d t) (cond b finish mid)) third
+        (λ other. choose P n (turned c l d t) (cond b finish mid) (late other)
+            (λ _. choose P b finish mid (end other) (next other)))

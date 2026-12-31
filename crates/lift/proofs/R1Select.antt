@@ -6,7 +6,7 @@ from Prim.Native.Nat use ℕ
 from Rattle.cpu.specs.CycleStep use
     Core, CpuIntKind, CpuPhase, IKBrk, IKIrq, IKNmi, IKReset,
     PhExec, PhFetch, PhInterrupt, PhJammed, bus_write, core_clock_official, core_pins,
-    exec_clock, int_clock
+    exec_clock, hold_core, hold_step, int_clock
 from Rattle.cpu.specs.Instructions use decode_official, mode_tag
 from Rattle.cpu.specs.Interrupts use
     IntLatches, LinesState, finish_decision_spec, hijack_spec, poll_or_spec, poll_spec,
@@ -17,11 +17,12 @@ from Rattle.cpu.specs.Live use
 from Rattle.cpu.types use Brk, Cpu, Exec, Fetch, IntKind, Interrupt, Irq, Jammed, Nmi, Phase, Reset
 from Rattle.lift.crate.proofs.R1Clock use cases-bit
 from Rattle.lift.crate.proofs.R1Edges use dispatch
+from Rattle.lift.crate.proofs.R1Held use zero
 from Rattle.lift.crate.proofs.R1Initial use reset
 from Rattle.lift.crate.proofs.R1LineCycle use Captured, latch
 from Rattle.lift.crate.proofs.R1Live use state, stop, stopped
 from Rattle.lift.crate.proofs.R1Split use
-    exec as by-mode, service as by-step, step as by-grant, tick, tick-at
+    exec as by-mode, held, sampled, service as by-step, step as by-grant, tick, tick-at, waiting
 from Rattle.lift.specs.R1 use boundary, core
 from RattleGenerated.Prelude use Bool, cond, eqb, false, not, true, ◌&&◌, ◌||◌, ◌≡◌, ◌⊎◌
 from std.Logic use inl, inr
@@ -37,6 +38,21 @@ abbrev pub boot : Core → Bool
 boot c = elim c.phase [
     PhInterrupt ↦ elim c.int_kind [ IKReset ↦ eqb c.step 0 | _ ↦ false ]
   | _ ↦ false ]
+
+nmi-at : (ph : CpuPhase) (k : CpuIntKind) (c : Core) →
+    let e = record c { phase = ph; int_kind = k } in nmi (hold_core e) ≡ nmi e
+unfolding hold_step
+nmi-at PhInterrupt IKNmi c = zero c.step
+nmi-at PhInterrupt IKReset c = refl
+nmi-at PhInterrupt IKIrq c = refl
+nmi-at PhInterrupt IKBrk c = refl
+nmi-at PhFetch k c = refl
+nmi-at PhExec k c = refl
+nmi-at PhJammed k c = refl
+
+-- A held cycle neither starts an NMI nor drops one.
+pub nmi-held : (c : Core) → nmi (hold_core c) ≡ nmi c
+nmi-held c = nmi-at c.phase c.int_kind c
 
 abbrev pub owes : LiveCpu → Bool
 owes s = s.lat.nmi_pending || s.lat.run_nmi || nmi s.core
@@ -103,6 +119,10 @@ exec phase a d run =
         (λ _ _ _. first) (λ _ _ _. early) (λ _ _ _ _. old) (λ _ _ _ _. quiet)
         (λ _ _ _. second) (λ _ _. first) (λ _ _. quiet)
 
+pub owed-held : (a : LiveCpu) (t : LinesState) → owes (held a t) ≡ owes (sampled a t)
+owed-held a t =
+    ap (λ n. (sample_lines_spec a.lat t).nmi_pending || a.lat.run_nmi || n) (nmi-held a.core)
+
 pub fetch : (c : Core) (d : ℕ) → c.phase ≡ PhFetch → Ordinary (core_clock_official c d)
 fetch c d ph = elim (decode_official d) as
     (λ k. decode_official d ≡ k → Ordinary (core_clock_official c d)) [
@@ -132,6 +152,10 @@ interrupt a d t ph =
     by-step (λ z. Granted a z t) c a.lat d t
         (λ _. ((refl, λ due. grind only (due, plain.0, kept)), plain.1,
             λ hit. grind only (hit, plain.0)))
+        (λ _ late.
+            let due : owes a ≡ true = ap (λ b. b || a.lat.run_nmi || nmi a.core)
+                (waiting c.step a.lat.nmi_pending late).1 in
+            ((refl, λ _. ap (λ b. b || signal a.lat t) due), refl, λ _. due))
         (λ _ _. ((refl, λ due. grind only (due, plain.0)), plain.1,
             λ hit. grind only (hit, plain.0)))
         (λ _ _. update a (record a { core = fresh }) t (same a fresh plain))
@@ -161,5 +185,7 @@ granted phase a d t go =
 pub captured : ExecPhase → (a : LiveCpu) (d : ℕ) (t : LinesState) →
     Source a (live_step_official a d t) t
 captured phase a d t =
-    by-grant (λ z. Source a z t) a d t (λ _. (refl, λ due. grind only due))
+    by-grant (λ z. Source a z t) a d t
+        (λ _. (refl, λ due.
+            let same : owes (sampled a t) ≡ true = sym (owed-held a t) ∙ due in grind only same))
         (λ _. (running phase a d t).0)
