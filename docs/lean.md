@@ -62,8 +62,9 @@ The exporter translates **definitions only**:
   `Type 0` propositional connectives (`≡`, `<`, `≤`, `⊥`, `¬`, `⊎`, `×`) lifted into
   `Type` via `PLift`/`Empty`/`Sum`/`Prod`.
 - **Explicitly skipped:** proof lemmas (plain non-`abbrev` declarations), opaque
-  `unfoldable` Rattle `ensures` contract wrappers, and `*Facts`, `Theorems`, and `Range`
-  modules.
+  `unfoldable` Rattle `ensures` contract wrappers (their type ends in `Type 0`; an
+  `unfoldable` that is a value, such as `hold_p`, is translated like an `abbrev`), and
+  `*Facts`, `Theorems`, and `Range` modules.
 - **Refused loudly (exits non-zero with file:line:col):** `mutual`, `axiom`, `instance`,
   `ruleset`, `mod`, `open`, bare `use`, `infix*`/`prefix`/`postfix`, `pattern`,
   `abbrev` without body or with `unfolding` or level parameters, `Type k` (`k ≠ 0`),

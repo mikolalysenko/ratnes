@@ -5,9 +5,11 @@ Reads surface `.antt` spec files under `crates/cpu/specs/` and emits Lean 4
 modules under `lean/RatnesModel/Cpu/`.
 
 Scope:
-  - Translates definitions only: `abbrev` (with body), `record`, and `data`.
+  - Translates definitions only: `abbrev` (with body), `record`, `data`, and an
+    `unfoldable` that is a value.
   - Skips proof lemmas (plain non-`abbrev` declarations), opaque `unfoldable`
-    Rattle contract wrappers, and `*Facts`, `Theorems`, and `Range` modules.
+    Rattle contract wrappers (their type ends in `Type 0`), and `*Facts`, `Theorems`, and
+    `Range` modules.
   - Fails loudly on any unhandled syntax, construct, import, or operator.
 """
 
@@ -611,7 +613,10 @@ class Parser:
             if self.at_kw("abbrev"):
                 decls.append(self.parse_abbrev())
             elif self.at_kw("unfoldable"):
-                decls.append(self.skip_non_abbrev(kind="unfoldable"))
+                if self.is_statement():
+                    decls.append(self.skip_non_abbrev(kind="unfoldable"))
+                else:
+                    decls.append(self.parse_abbrev(kw="unfoldable"))
             elif self.at_kw("data") or (self.at_kw("pub") and self.peek().text == "data"):
                 decls.append(self.parse_data())
             elif self.at_kw("record") or (self.at_kw("pub") and self.peek().text == "record"):
@@ -655,6 +660,13 @@ class Parser:
                         break
                 idx += 1
         return self.tokens[idx].kind == "SYM" and self.tokens[idx].text == ":"
+
+    def is_statement(self) -> bool:
+        """True if the signature at the cursor ends in `Type 0`: a contract, not a value."""
+        idx = self.pos + 1
+        while self.tokens[idx].kind != "EOF" and self.tokens[idx].col != 0:
+            idx += 1
+        return [t.text for t in self.tokens[idx - 2 : idx]] == ["Type", "0"]
 
     def parse_import(self) -> ImportDecl:
         start = self.expect_kw("from")
@@ -782,8 +794,8 @@ class Parser:
             )
         self.bump()
 
-    def parse_abbrev(self) -> AbbrevDecl:
-        start_tok = self.expect_kw("abbrev")
+    def parse_abbrev(self, kw: str = "abbrev") -> AbbrevDecl:
+        start_tok = self.expect_kw(kw)
         pub = False
         if self.at_kw("pub"):
             pub = True

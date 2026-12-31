@@ -81,6 +81,16 @@ all but a few tests, and those are ANE, LXA and LAE, in which two values meet on
 right first, each with its reason (`SLIPS`), and the same two orders of events as in `chip.c` are put in, the ones that
 consoles decide. The PPU of that project can't serve in the same way, because its memories and shift registers are models.
 
+### The CPU alone, held and interrupted
+
+A program can't choose freely in which cycle a DMA holds the CPU. `holds.py` can: it moves RDY, /IRQ and /NMI of the
+simulated 2A03 directly, in each cycle of each opcode and in 20,000 random programs, and writes checksums of the bus to
+`tests/expected/cpu_holds.txt`. `tests/test_cpu_holds.py` runs the same on ratnes' CPU. What came out is in
+[semantics-cpu.md](../../docs/semantics-cpu.md#what-a-held-read-does).
+
+    python3 tools/hwtests/holds.py chip 2a03.net --jobs 6
+    python3 tools/hwtests/holds.py second BREAKS_CHECKOUT --jobs 6
+
 ## The four places of the clocks
 
 The CPU takes a cycle for three dots of the PPU, and a console wakes up with the two in one of four places against each

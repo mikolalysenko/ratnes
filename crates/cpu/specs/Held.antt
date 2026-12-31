@@ -1,0 +1,509 @@
+-- What follows from the definition of a held cycle: `hold_core` in `CycleStep.antt` for the
+-- registers, `hold_lat` in `Interrupts.antt` for the latches.
+--
+-- 1. The CPU goes on reading, so the next cycle can be held too (`hold_reads`).
+-- 2. Holding twice is holding once, as long as the lines stay (`hold_twice`,
+--    `hold_lat_twice`).
+-- 3. Where a held cycle leaves the registers as they are: at an opcode fetch
+--    (`hold_fetch`), in a jam (`hold_jammed`), in an interrupt sequence before its last
+--    cycle (`hold_int`), and in an instruction outside of the cases of `hold_exec`.
+-- 4. Where it samples the lines and does no more (`hold_lat_quiet`): wherever the
+--    instruction doesn't poll.
+-- 5. What it changes where it changes something: in an instruction (`hold_core_exec`), and in
+--    an interrupt sequence (`hold_core_int`).
+--
+-- Sources:
+-- - `crates/cpu/src/hold.rt`, measured by `tools/hwtests/holds.py`
+-- - https://www.nesdev.org/wiki/CPU_interrupts
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from native.Bits use bit_and_assoc, test_bit, test_bit-bit_and, test_bit_def
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from std.Bool use Bool, and-eq-true_iff, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.cpu.specs.Ops use FLAG_I, flag_bit, with_flag
+from Rattle.cpu.specs.Instructions use lo8, u16_of
+from Rattle.cpu.specs.Cycles use BusOp, Read, Write
+from Rattle.cpu.specs.CycleStep use
+    Core, CpuPhase, PhExec, PhFetch, PhInterrupt, PhJammed,
+    bus_write, core_pins, exec_pins, held_addr_hi, held_crossed, held_fixes, held_irq, held_p,
+    held_page, held_pc, held_polls, held_step, held_vector, hold_addr_hi, hold_core,
+    hold_crossed, hold_irq_line, hold_p, hold_pc, hold_polls, hold_step, int_pins
+from Rattle.cpu.specs.Interrupts use IntLatches, LinesState, hold_lat, sample_lines_spec
+
+-- ---------------------------------------------------------------------------
+-- 1. The next cycle reads
+-- ---------------------------------------------------------------------------
+
+-- `bus_write (exec_pins c)`: the mode and the step decide it alone.
+abbrev pub writes_at : ℕ → ℕ → Bool
+writes_at m s =
+    cond (eqb m 0 || eqb m 1) false
+    (cond (eqb m 2 || eqb m 3 || eqb m 4)
+        (cond (eqb s 1) false
+        (cond (eqb s 2) (cond (eqb m 3) true false) true))
+    (cond (eqb m 5 || eqb m 6 || eqb m 7 || eqb m 8 || eqb m 9)
+        (cond (eqb s 1) false
+        (cond (eqb s 2) false
+        (cond (eqb s 3) (cond (eqb m 6 || eqb m 9) true false) true)))
+    (cond (eqb m 10 || eqb m 11 || eqb m 12)
+        (cond (eqb s 1 || eqb s 2) false
+        (cond (eqb s 3) (cond (eqb m 11) true false) true))
+    (cond (eqb m 13 || eqb m 14 || eqb m 15 || eqb m 16 || eqb m 17 || eqb m 18)
+        (cond (eqb s 1 || eqb s 2) false
+        (cond (eqb s 3) false
+        (cond (eqb s 4) (cond (eqb m 14 || eqb m 17) true false)
+        (cond (eqb s 0) false true))))
+    (cond (eqb m 19 || eqb m 20 || eqb m 21)
+        (cond (eqb s 1) false
+        (cond (eqb s 2 || eqb s 3) false
+        (cond (eqb s 4) false
+        (cond (eqb s 5) (cond (eqb m 20) true false) true))))
+    (cond (eqb m 22 || eqb m 23 || eqb m 24)
+        (cond (eqb s 1) false
+        (cond (eqb s 2) false
+        (cond (eqb s 3) false
+        (cond (eqb s 4) false
+        (cond (eqb s 5) (cond (eqb m 23) true false)
+        (cond (eqb s 0) false true))))))
+    (cond (eqb m 25 || eqb m 26) false
+    (cond (eqb m 27) (cond (leb s 2) false false)
+    (cond (eqb m 28)
+        (cond (eqb s 1 || eqb s 5) false
+        (cond (eqb s 2) false
+        (cond (eqb s 3) true true)))
+    (cond (eqb m 29) (cond (eqb s 1 || eqb s 5) false false)
+    (cond (eqb m 30) (cond (eqb s 1) false false)
+    (cond (eqb m 31) (cond (eqb s 1) false true)
+    (cond (eqb s 1) false false)))))))))))))
+
+-- The choice between two accesses, by whether they write.
+wr : (b : Bool) {x y : BusOp} {v w : Bool}
+    → bus_write x ≡ v → bus_write y ≡ w → bus_write (cond b x y) ≡ cond b v w
+wr true hx _ = hx
+wr false _ hy = hy
+
+pub exec_writes : (c : Core) → bus_write (exec_pins c) ≡ writes_at c.mode c.step
+exec_writes c =
+    let m = c.mode in
+    let s = c.step in
+    wr (eqb m 0 || eqb m 1) refl
+    (wr (eqb m 2 || eqb m 3 || eqb m 4)
+        (wr (eqb s 1) refl
+        (wr (eqb s 2) (wr (eqb m 3) refl refl) refl))
+    (wr (eqb m 5 || eqb m 6 || eqb m 7 || eqb m 8 || eqb m 9)
+        (wr (eqb s 1) refl
+        (wr (eqb s 2) refl
+        (wr (eqb s 3) (wr (eqb m 6 || eqb m 9) refl refl) refl)))
+    (wr (eqb m 10 || eqb m 11 || eqb m 12)
+        (wr (eqb s 1 || eqb s 2) refl
+        (wr (eqb s 3) (wr (eqb m 11) refl refl) refl))
+    (wr (eqb m 13 || eqb m 14 || eqb m 15 || eqb m 16 || eqb m 17 || eqb m 18)
+        (wr (eqb s 1 || eqb s 2) refl
+        (wr (eqb s 3) refl
+        (wr (eqb s 4) (wr (eqb m 14 || eqb m 17) refl refl)
+        (wr (eqb s 0) refl refl))))
+    (wr (eqb m 19 || eqb m 20 || eqb m 21)
+        (wr (eqb s 1) refl
+        (wr (eqb s 2 || eqb s 3) refl
+        (wr (eqb s 4) refl
+        (wr (eqb s 5) (wr (eqb m 20) refl refl) refl))))
+    (wr (eqb m 22 || eqb m 23 || eqb m 24)
+        (wr (eqb s 1) refl
+        (wr (eqb s 2) refl
+        (wr (eqb s 3) refl
+        (wr (eqb s 4) refl
+        (wr (eqb s 5) (wr (eqb m 23) refl refl)
+        (wr (eqb s 0) refl refl))))))
+    (wr (eqb m 25 || eqb m 26) refl
+    (wr (eqb m 27) (wr (leb s 2) refl refl)
+    (wr (eqb m 28)
+        (wr (eqb s 1 || eqb s 5) refl
+        (wr (eqb s 2) refl
+        (wr (eqb s 3) refl refl)))
+    (wr (eqb m 29) (wr (eqb s 1 || eqb s 5) refl refl)
+    (wr (eqb m 30) (wr (eqb s 1) refl refl)
+    (wr (eqb m 31) (wr (eqb s 1) refl refl)
+    (wr (eqb s 1) refl refl)))))))))))))
+
+-- Step 0 of an indexed load is the read that is still to be done.
+load_reads : (m : ℕ) → (eqb m 13 || eqb m 16 || eqb m 22) ≡ true → writes_at m 0 ≡ false
+load_reads m h = grind_qf h
+
+held_reads : (m s : ℕ) (crossed : Bool)
+    → writes_at m s ≡ false → writes_at m (held_step m s crossed) ≡ false
+held_reads m s crossed h =
+    go (held_fixes m s crossed && (eqb m 13 || eqb m 16 || eqb m 22)) refl
+  where
+    go : (b : Bool)
+        → (held_fixes m s crossed && (eqb m 13 || eqb m 16 || eqb m 22)) ≡ b
+        → writes_at m (cond b 0 s) ≡ false
+    go false _ = h
+    go true e =
+        load_reads m
+            ((and-eq-true_iff (held_fixes m s crossed) (eqb m 13 || eqb m 16 || eqb m 22)).0 e).1
+
+int_reads_at : (b : Bool) (c : Core)
+    → bus_write (int_pins c) ≡ false
+    → bus_write (int_pins (record c { step = cond b 7 c.step })) ≡ false
+int_reads_at true _ _ = refl
+int_reads_at false _ h = h
+
+hold_reads_at : (ph : CpuPhase) (c : Core)
+    → bus_write (core_pins (record c { phase = ph })) ≡ false
+    → bus_write (core_pins (hold_core (record c { phase = ph }))) ≡ false
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+hold_reads_at PhFetch _ _ = refl
+hold_reads_at PhExec c h =
+    exec_writes (hold_core (record c { phase = PhExec }))
+    ∙ held_reads c.mode c.step c.crossed (sym (exec_writes c) ∙ h)
+hold_reads_at PhInterrupt c h = int_reads_at (eqb c.step 6) c h
+hold_reads_at PhJammed _ h = h
+
+pub hold_reads : (c : Core)
+    → bus_write (core_pins c) ≡ false → bus_write (core_pins (hold_core c)) ≡ false
+hold_reads c h = hold_reads_at c.phase c h
+
+-- ---------------------------------------------------------------------------
+-- 2. Holding twice is holding once
+-- ---------------------------------------------------------------------------
+
+pub and_false : (b : Bool) → (b && false) ≡ false
+and_false true = refl
+and_false false = refl
+
+and_true : (b : Bool) → (b && true) ≡ b
+and_true true = refl
+and_true false = refl
+
+-- No page is left to correct.
+pub fixes_once : (m s : ℕ) (crossed : Bool)
+    → held_fixes m (held_step m s crossed) (held_crossed m s crossed) ≡ false
+fixes_once m s crossed = go (held_fixes m s crossed) refl
+  where
+    go : (b : Bool) → held_fixes m s crossed ≡ b
+        → held_fixes m (cond (b && (eqb m 13 || eqb m 16 || eqb m 22)) 0 s) (cond b false crossed)
+          ≡ false
+    go false e = e
+    go true _ = refl
+
+-- The instruction polls in the repeat if it polled in the first cycle.
+polls_same : (m s : ℕ) (crossed : Bool)
+    → held_polls m (held_step m s crossed) (held_crossed m s crossed) ≡ held_polls m s crossed
+polls_same m s crossed = go (held_fixes m s crossed) refl
+  where
+    go : (b : Bool) → held_fixes m s crossed ≡ b
+        → held_polls m (cond (b && (eqb m 13 || eqb m 16 || eqb m 22)) 0 s) (cond b false crossed)
+          ≡ held_polls m s crossed
+    go false _ = refl
+    go true e = grind_qf e
+
+step_twice : (m s : ℕ) (crossed : Bool)
+    → held_step m (held_step m s crossed) (held_crossed m s crossed) ≡ held_step m s crossed
+step_twice m s crossed =
+    ap (λ b. cond (b && (eqb m 13 || eqb m 16 || eqb m 22)) 0 (held_step m s crossed))
+        (fixes_once m s crossed)
+
+crossed_twice : (m s : ℕ) (crossed : Bool)
+    → held_crossed m (held_step m s crossed) (held_crossed m s crossed) ≡ held_crossed m s crossed
+crossed_twice m s crossed =
+    ap (λ b. cond b false (held_crossed m s crossed)) (fixes_once m s crossed)
+
+addr_hi_twice : (m op s a x y hi : ℕ) (crossed : Bool)
+    → held_addr_hi m op (held_step m s crossed) a x y (held_addr_hi m op s a x y hi crossed)
+          (held_crossed m s crossed)
+      ≡ held_addr_hi m op s a x y hi crossed
+addr_hi_twice m op s a x y hi crossed =
+    let hi1 = held_addr_hi m op s a x y hi crossed in
+    let page = (hi1 + 1) % 256 in
+    ap (λ b. cond b (cond (eqb m 14 || eqb m 17 || eqb m 23) (held_page op a x y page) page) hi1)
+        (fixes_once m s crossed)
+
+pub pc_once : (pc hi : ℕ) → u16_of (lo8 (u16_of (lo8 pc) hi)) hi ≡ u16_of (lo8 pc) hi
+pc_once pc hi = omega
+
+pc_twice_at : (b : Bool) (pc hi : ℕ)
+    → cond b (u16_of (lo8 (cond b (u16_of (lo8 pc) hi) pc)) hi) (cond b (u16_of (lo8 pc) hi) pc)
+      ≡ cond b (u16_of (lo8 pc) hi) pc
+pc_twice_at true pc hi = pc_once pc hi
+pc_twice_at false _ _ = refl
+
+-- A branch has no page of an operand to correct.
+pub branch_fixes : (m s : ℕ) (crossed : Bool) → eqb m 25 ≡ true → held_fixes m s crossed ≡ false
+branch_fixes m s crossed h =
+    subst (λ (k : ℕ). held_fixes k s crossed ≡ false) (sym ((eqb-eq-true_iff m 25).0 h))
+        (and_false crossed)
+
+pc_twice : (m op s a x y offset hi pc : ℕ) (crossed : Bool)
+    → held_pc m (held_step m s crossed) offset (held_addr_hi m op s a x y hi crossed)
+          (held_pc m s offset hi pc)
+      ≡ held_pc m s offset hi pc
+pc_twice m op s a x y offset hi pc crossed = go (eqb m 25) refl
+  where
+    go : (b : Bool) → eqb m 25 ≡ b
+        → cond (b && eqb (held_step m s crossed) 3 && ltb offset 128)
+              (u16_of (lo8 (cond (b && eqb s 3 && ltb offset 128) (u16_of (lo8 pc) hi) pc))
+                  (held_addr_hi m op s a x y hi crossed))
+              (cond (b && eqb s 3 && ltb offset 128) (u16_of (lo8 pc) hi) pc)
+          ≡ cond (b && eqb s 3 && ltb offset 128) (u16_of (lo8 pc) hi) pc
+    go false _ = refl
+    go true e =
+        let pc1 = cond (eqb s 3 && ltb offset 128) (u16_of (lo8 pc) hi) pc in
+        let page = (hi + 1) % 256 in
+        ap (λ b. cond (eqb (cond (b && (eqb m 13 || eqb m 16 || eqb m 22)) 0 s) 3 && ltb offset 128)
+                (u16_of (lo8 pc1)
+                    (cond b (cond (eqb m 14 || eqb m 17 || eqb m 23) (held_page op a x y page) page) hi))
+                pc1)
+            (branch_fixes m s crossed e)
+        ∙ pc_twice_at (eqb s 3 && ltb offset 128) pc hi
+
+-- CLI: the flag is clear once it has been cleared.
+pub clear_i_once : (p : ℕ) → with_flag (with_flag p FLAG_I false) FLAG_I false ≡ with_flag p FLAG_I false
+clear_i_once p = bit_and_assoc p 251 251
+
+pub i_is_clear : (p : ℕ) → flag_bit (with_flag p FLAG_I false) FLAG_I ≡ false
+i_is_clear p =
+    sym (test_bit_def (bit_and p 251) 2)
+    ∙ test_bit-bit_and p 251 2
+    ∙ ap (λ b. test_bit p 2 && b) (test_bit_def 251 2)
+    ∙ and_false (test_bit p 2)
+
+p_twice_at : (b : Bool) (p : ℕ)
+    → cond b (with_flag (cond b (with_flag p FLAG_I false) p) FLAG_I false)
+          (cond b (with_flag p FLAG_I false) p)
+      ≡ cond b (with_flag p FLAG_I false) p
+p_twice_at true p = clear_i_once p
+p_twice_at false _ = refl
+
+p_twice : (m op s p : ℕ) (crossed : Bool)
+    → held_p m op (held_step m s crossed) (held_crossed m s crossed) (held_p m op s crossed p)
+      ≡ held_p m op s crossed p
+p_twice m op s p crossed =
+    let p1 = held_p m op s crossed p in
+    ap (λ b. cond (b && eqb op 53) (with_flag p1 FLAG_I false) p1) (polls_same m s crossed)
+    ∙ p_twice_at (held_polls m s crossed && eqb op 53) p
+
+-- What a poll makes of the IRQ detector, with `sei` and `cli` for the two instructions that
+-- change the mask.
+abbrev polled : Bool → Bool → ℕ → Bool → Bool → Bool
+polled sei cli p was irq =
+    cond sei was (cond cli (irq || (was && not (flag_bit p FLAG_I))) (irq || was))
+
+polled_twice : (sei cli : Bool) (p : ℕ) (was irq : Bool)
+    → polled sei cli (cond cli (with_flag p FLAG_I false) p) (polled sei cli p was irq) irq
+      ≡ polled sei cli p was irq
+polled_twice true _ _ _ _ = refl
+polled_twice false true _ _ true = refl
+polled_twice false true p was false =
+    let seen = was && not (flag_bit p FLAG_I) in
+    ap (λ b. seen && not b) (i_is_clear p) ∙ and_true seen
+polled_twice false false _ _ true = refl
+polled_twice false false _ _ false = refl
+
+irq_twice_at : (b sei cli : Bool) (p : ℕ) (was irq : Bool)
+    → cond b (polled sei cli (cond (b && cli) (with_flag p FLAG_I false) p)
+          (cond b (polled sei cli p was irq) irq) irq) irq
+      ≡ cond b (polled sei cli p was irq) irq
+irq_twice_at true sei cli p was irq = polled_twice sei cli p was irq
+irq_twice_at false _ _ _ _ _ = refl
+
+irq_twice : (m op s p : ℕ) (crossed was irq : Bool)
+    → held_irq m op (held_step m s crossed) (held_crossed m s crossed) (held_p m op s crossed p)
+          (held_irq m op s crossed p was irq) irq
+      ≡ held_irq m op s crossed p was irq
+irq_twice m op s p crossed was irq =
+    ap (λ b. cond b
+            (polled (eqb op 57) (eqb op 53) (held_p m op s crossed p)
+                (held_irq m op s crossed p was irq) irq)
+            irq)
+        (polls_same m s crossed)
+    ∙ irq_twice_at (held_polls m s crossed) (eqb op 57) (eqb op 53) p was irq
+
+vector_twice : (s : ℕ) → held_vector (held_vector s) ≡ held_vector s
+vector_twice s = go (eqb s 6) refl
+  where
+    go : (b : Bool) → eqb s 6 ≡ b → held_vector (cond b 7 s) ≡ cond b 7 s
+    go false e = ap (λ b. cond b 7 s) e
+    go true _ = refl
+
+hold_twice_at : (ph : CpuPhase) (c : Core)
+    → hold_core (hold_core (record c { phase = ph })) ≡ hold_core (record c { phase = ph })
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+hold_twice_at PhFetch _ = refl
+hold_twice_at PhExec c = λ i. record c {
+  phase = PhExec;
+  p = p_twice c.mode c.op c.step c.p c.crossed i;
+  pc = pc_twice c.mode c.op c.step c.a c.x c.y c.bus_data c.addr_hi c.pc c.crossed i;
+  step = step_twice c.mode c.step c.crossed i;
+  addr_hi = addr_hi_twice c.mode c.op c.step c.a c.x c.y c.addr_hi c.crossed i;
+  crossed = crossed_twice c.mode c.step c.crossed i;
+}
+hold_twice_at PhInterrupt c = λ i. record c { phase = PhInterrupt; step = vector_twice c.step i }
+hold_twice_at PhJammed _ = refl
+
+pub hold_twice : (c : Core) → hold_core (hold_core c) ≡ hold_core c
+hold_twice c = hold_twice_at c.phase c
+
+hold_irq_twice_at : (ph : CpuPhase) (c : Core) (was irq : Bool)
+    → hold_irq_line (hold_core (record c { phase = ph }))
+          (hold_irq_line (record c { phase = ph }) was irq) irq
+      ≡ hold_irq_line (record c { phase = ph }) was irq
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed hold_irq_line
+hold_irq_twice_at PhFetch _ _ _ = refl
+hold_irq_twice_at PhExec c was irq = irq_twice c.mode c.op c.step c.p c.crossed was irq
+hold_irq_twice_at PhInterrupt _ _ _ = refl
+hold_irq_twice_at PhJammed _ _ _ = refl
+
+pub hold_irq_twice : (c : Core) (was irq : Bool)
+    → hold_irq_line (hold_core c) (hold_irq_line c was irq) irq ≡ hold_irq_line c was irq
+hold_irq_twice c was irq = hold_irq_twice_at c.phase c was irq
+
+no_edge : (nmi pending : Bool) → cond (nmi && not nmi) true pending ≡ pending
+no_edge true _ = refl
+no_edge false _ = refl
+
+pub hold_lat_twice : (c : Core) (lat : IntLatches) (lines : LinesState)
+    → hold_lat (hold_core c) (hold_lat c lat lines) lines ≡ hold_lat c lat lines
+hold_lat_twice c lat lines = λ i. record (hold_lat c lat lines) {
+  nmi_pending = no_edge lines.nmi (cond (lines.nmi && not lat.nmi_prev) true lat.nmi_pending) i;
+  irq_line = hold_irq_twice c lat.irq_line lines.irq i;
+}
+
+-- ---------------------------------------------------------------------------
+-- 3. Where a held cycle leaves the registers as they are
+-- ---------------------------------------------------------------------------
+
+pub hold_fetch : (c : Core) → c.phase ≡ PhFetch → hold_core c ≡ c
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+hold_fetch c h =
+    subst (λ ph. hold_core (record c { phase = ph }) ≡ record c { phase = ph }) (sym h) refl
+
+pub hold_jammed : (c : Core) → c.phase ≡ PhJammed → hold_core c ≡ c
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+hold_jammed c h =
+    subst (λ ph. hold_core (record c { phase = ph }) ≡ record c { phase = ph }) (sym h) refl
+
+pub hold_int : (c : Core) → c.phase ≡ PhInterrupt → eqb c.step 6 ≡ false → hold_core c ≡ c
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+hold_int c h h6 =
+    subst (λ ph. hold_core (record c { phase = ph }) ≡ record c { phase = ph }) (sym h)
+        (λ i. record c { phase = PhInterrupt; step = ap (λ b. cond b 7 c.step) h6 i })
+
+-- In an instruction it changes something in three cases only: a dummy read at an address that
+-- still has the wrong page, a taken branch into the next page, and the poll of CLI.
+pub hold_exec : (c : Core) → c.phase ≡ PhExec
+    → held_fixes c.mode c.step c.crossed ≡ false
+    → (eqb c.mode 25 && eqb c.step 3 && ltb c.bus_data 128) ≡ false
+    → (held_polls c.mode c.step c.crossed && eqb c.op 53) ≡ false
+    → hold_core c ≡ c
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+hold_exec c h hfix hrel hcli =
+    let page = (c.addr_hi + 1) % 256 in
+    subst (λ ph. hold_core (record c { phase = ph }) ≡ record c { phase = ph }) (sym h)
+        (λ i. record c {
+          phase = PhExec;
+          p = ap (λ b. cond b (with_flag c.p FLAG_I false) c.p) hcli i;
+          pc = ap (λ b. cond b (u16_of (lo8 c.pc) c.addr_hi) c.pc) hrel i;
+          step = ap (λ b. cond (b && (eqb c.mode 13 || eqb c.mode 16 || eqb c.mode 22)) 0 c.step) hfix i;
+          addr_hi = ap (λ b. cond b
+              (cond (eqb c.mode 14 || eqb c.mode 17 || eqb c.mode 23)
+                  (held_page c.op c.a c.x c.y page) page)
+              c.addr_hi) hfix i;
+          crossed = ap (λ b. cond b false c.crossed) hfix i;
+        })
+
+-- ---------------------------------------------------------------------------
+-- 4. Where it samples the lines and does no more
+-- ---------------------------------------------------------------------------
+
+hold_irq_quiet_at : (ph : CpuPhase) (c : Core) (was irq : Bool)
+    → hold_polls (record c { phase = ph }) ≡ false
+    → hold_irq_line (record c { phase = ph }) was irq ≡ irq
+unfolding hold_polls hold_irq_line
+hold_irq_quiet_at PhFetch _ _ _ _ = refl
+hold_irq_quiet_at PhExec c was irq h =
+    ap (λ b. cond b (polled (eqb c.op 57) (eqb c.op 53) c.p was irq) irq) h
+hold_irq_quiet_at PhInterrupt _ _ _ _ = refl
+hold_irq_quiet_at PhJammed _ _ _ _ = refl
+
+pub hold_irq_quiet : (c : Core) (was irq : Bool)
+    → hold_polls c ≡ false → hold_irq_line c was irq ≡ irq
+hold_irq_quiet c was irq h = hold_irq_quiet_at c.phase c was irq h
+
+pub hold_lat_quiet : (c : Core) (lat : IntLatches) (lines : LinesState)
+    → hold_polls c ≡ false → hold_lat c lat lines ≡ sample_lines_spec lat lines
+hold_lat_quiet c lat lines h =
+    λ i. record (sample_lines_spec lat lines) { irq_line = hold_irq_quiet c lat.irq_line lines.irq h i }
+
+polls_only_exec_at : (ph : CpuPhase) (c : Core)
+    → (ph ≡ PhExec → ⊥) → hold_polls (record c { phase = ph }) ≡ false
+unfolding hold_polls
+polls_only_exec_at PhFetch _ _ = refl
+polls_only_exec_at PhExec _ h = absurd (h refl)
+polls_only_exec_at PhInterrupt _ _ = refl
+polls_only_exec_at PhJammed _ _ = refl
+
+-- Only an instruction polls in this sense. The fetch of an opcode doesn't.
+pub polls_only_exec : (c : Core) → (c.phase ≡ PhExec → ⊥) → hold_polls c ≡ false
+polls_only_exec c h = polls_only_exec_at c.phase c h
+
+pub hold_polls_fetch : (c : Core) → c.phase ≡ PhFetch → hold_polls c ≡ false
+unfolding hold_polls
+hold_polls_fetch c h =
+    subst (λ ph. hold_polls (record c { phase = ph }) ≡ false) (sym h) refl
+
+pub hold_lat_fetch : (c : Core) (lat : IntLatches) (lines : LinesState)
+    → c.phase ≡ PhFetch → hold_lat c lat lines ≡ sample_lines_spec lat lines
+hold_lat_fetch c lat lines h = hold_lat_quiet c lat lines (hold_polls_fetch c h)
+
+-- ---------------------------------------------------------------------------
+-- 5. What a held cycle changes, by phase
+-- ---------------------------------------------------------------------------
+
+pub hold_core_exec : (c : Core) → c.phase ≡ PhExec
+    → hold_core c ≡ record c {
+        p = held_p c.mode c.op c.step c.crossed c.p;
+        pc = held_pc c.mode c.step c.bus_data c.addr_hi c.pc;
+        step = held_step c.mode c.step c.crossed;
+        addr_hi = held_addr_hi c.mode c.op c.step c.a c.x c.y c.addr_hi c.crossed;
+        crossed = held_crossed c.mode c.step c.crossed;
+      }
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+hold_core_exec c h =
+    subst
+        (λ (ph : CpuPhase). hold_core (record c { phase = ph })
+            ≡ record c {
+                phase = ph;
+                p = held_p c.mode c.op c.step c.crossed c.p;
+                pc = held_pc c.mode c.step c.bus_data c.addr_hi c.pc;
+                step = held_step c.mode c.step c.crossed;
+                addr_hi = held_addr_hi c.mode c.op c.step c.a c.x c.y c.addr_hi c.crossed;
+                crossed = held_crossed c.mode c.step c.crossed;
+              })
+        (sym h) refl
+
+pub hold_core_int : (c : Core) → c.phase ≡ PhInterrupt
+    → hold_core c ≡ record c { step = held_vector c.step }
+unfolding hold_p hold_pc hold_step hold_addr_hi hold_crossed
+hold_core_int c h =
+    subst
+        (λ (ph : CpuPhase). hold_core (record c { phase = ph })
+            ≡ record c { phase = ph; step = held_vector c.step })
+        (sym h) refl
+
+pub hold_polls_exec : (c : Core) → c.phase ≡ PhExec
+    → hold_polls c ≡ held_polls c.mode c.step c.crossed
+unfolding hold_polls
+hold_polls_exec c h =
+    subst
+        (λ (ph : CpuPhase). hold_polls (record c { phase = ph }) ≡ held_polls c.mode c.step c.crossed)
+        (sym h) refl
+
+pub hold_irq_exec : (c : Core) (was irq : Bool) → c.phase ≡ PhExec
+    → hold_irq_line c was irq ≡ held_irq c.mode c.op c.step c.crossed c.p was irq
+unfolding hold_irq_line
+hold_irq_exec c was irq h =
+    subst
+        (λ (ph : CpuPhase). hold_irq_line (record c { phase = ph }) was irq
+            ≡ held_irq c.mode c.op c.step c.crossed c.p was irq)
+        (sym h) refl

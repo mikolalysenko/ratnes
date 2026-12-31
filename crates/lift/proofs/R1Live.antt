@@ -1,24 +1,27 @@
 -- Connect console cycles to the CPU's live-line semantics, using
 -- exactly the bus byte and the control lines of each call. The
--- operation list erases stalls. The cycle list keeps them.
+-- operation list erases stalls. The cycle list keeps them. The
+-- live run issues an access when the CPU has the bus (`raws`).
 -- https://www.nesdev.org/wiki/DMA
 -- https://www.nesdev.org/wiki/CPU_interrupts
 from Prim.Native.Nat use ℕ
 from Rattle.cpu.specs.CycleStep use
-    Core, CpuPhase, PhFetch, PhInterrupt, bus_write, core_pins
+    Core, CpuPhase, PhExec, PhFetch, PhInterrupt, PhJammed, bus_write, core_pins, hold_core, hold_step
 from Rattle.cpu.specs.Cycles use BusOp
 from Rattle.cpu.specs.Live use LiveCpu, LiveCycle, live_run, live_step_granted, live_step_official
 from Rattle.cpu.types use Cpu, Exec, Fetch, Interrupt, Jammed, Phase
+from Rattle.lift.crate.proofs.R1Ahead use Motion, takes, takes-none
 from Rattle.lift.crate.proofs.R1Arguments use Call
-from Rattle.lift.crate.proofs.R1Arbitration use halted, pins
+from Rattle.lift.crate.proofs.R1Arbitration use halted, pins, raws
 from Rattle.lift.crate.proofs.R1Clock use cases-bit
 from Rattle.lift.crate.proofs.R1Forward use Gives, Trail, end, forward, full
+from Rattle.lift.crate.proofs.R1Held use zero
 from Rattle.lift.crate.proofs.R1Hook use after, body
+from Rattle.lift.crate.proofs.R1Moves use Sound
 from Rattle.lift.crate.proofs.R1Ready use split
 from Rattle.lift.crate.proofs.R1Responses use byte
-from Rattle.lift.crate.proofs.R1Stream use none, single
 from Rattle.lift.specs.R1 use
-    Beat, Model, Point, Window, beat, boundary, core, final, grant, log, next, ops, owner
+    Beat, Model, Point, Window, beat, boundary, core, final, log, next, owner
 from Rattle.nes.specs.NesCycle use
     CpuHooks, cpu_int_latches_of, lines_state_of, nes_cycle_hooks
 from Rattle.nes.types use Input, dma-BusOwner as Owner
@@ -60,9 +63,23 @@ stopped c Interrupt = refl
 stopped c Exec = refl
 stopped c Jammed = refl
 
+edge-at : (ph : CpuPhase) (c : Core) →
+    stop (hold_core (record c { phase = ph })) ≡ stop (record c { phase = ph })
+unfolding hold_step
+edge-at PhFetch c = refl
+edge-at PhExec c = refl
+edge-at PhInterrupt c = zero c.step
+edge-at PhJammed c = refl
+
+-- A held cycle neither ends an operation nor begins one.
+pub edge : (c : Core) → stop (hold_core c) ≡ stop c
+edge c = edge-at c.phase c
+
 pub record Step (ch : CpuHooks) (a : Point) (i : Input) : Type 0 where
     pub call : Call ch a i
     pub clock : apply (cycle ch (beat a i)) (state a.n.cpu) ≡ state (after ch a i).cpu
+    pub fit : Sound (core a.n.cpu)
+    pub motion : Motion a.n (after ch a i)
 
 abbrev pub Sequence : CpuHooks → Point → List Beat → Point → Type 0
 Sequence ch = Trail (nes_cycle_hooks ch) (Step ch)
@@ -85,19 +102,20 @@ push cy cs st = elim (cases-bit (grant-bit cy st)) [
 
 pub cons : (ch : CpuHooks) (a : Point) (i : Input) (xs : List Beat) (z : Point) →
     Step ch a i →
-    live_run (cycles ch xs) (state (after ch a i).cpu) ≡ (ops xs, state z.n.cpu) →
+    live_run (cycles ch xs) (state (after ch a i).cpu) ≡ (raws xs, state z.n.cpu) →
     let ys = beat a i ∷ xs in
-    live_run (cycles ch ys) (state a.n.cpu) ≡ (ops ys, state z.n.cpu)
+    live_run (cycles ch ys) (state a.n.cpu) ≡ (raws ys, state z.n.cpu)
 cons ch a i xs z step rest =
     let x = beat a i in
     let cs = cycles ch xs in
     let cy = cycle ch x in
     let st = state a.n.cpu in
     let tag = grant-bit cy st in
-    let branch : cond tag (pins a.n ∷ ops xs) (ops xs) ≡ ops (x ∷ xs) =
+    let pick : Bool → List BusOp = λ t. cond t (pins a.n ∷ raws xs) (raws xs) in
+    let branch : pick tag ≡ raws (x ∷ xs) =
         elim (split (owner a.n)) [
-          inl cpu ↦ rw (on ch x step.call cpu, single a.n cpu) refl
-        | inr hold ↦ rw (off ch x step.call hold, none (owner a.n) (pins a.n) hold) refl
+          inl cpu ↦ ap pick (on ch x step.call cpu) ∙ ap (λ g. g ++ raws xs) (sym (takes a.n cpu))
+        | inr hold ↦ ap pick (off ch x step.call hold) ∙ ap (λ g. g ++ raws xs) (sym (takes-none a.n hold))
         ] in
     let result = ap (live_run cs) step.clock ∙ rest in
     push cy cs st ∙ ap (λ r. (cond tag (pins a.n ∷ r.0) r.0, r.1)) result
@@ -105,7 +123,7 @@ cons ch a i xs z step rest =
 
 pub trace : {ch : CpuHooks} {a z : Point} {xs : List Beat} →
     Sequence ch a xs z →
-    live_run (cycles ch xs) (state a.n.cpu) ≡ (ops xs, state z.n.cpu)
+    live_run (cycles ch xs) (state a.n.cpu) ≡ (raws xs, state z.n.cpu)
 trace {ch} {a} {z} (end {i = i} step) = cons ch a i [] z step refl
 trace {ch} {a} {z} (forward {i = i} {xs = xs} step _ path) =
     cons ch a i xs z step (trace {ch = ch} path)
