@@ -1,0 +1,2291 @@
+-- How long the picture chip's status register (`$2002`) reads the same (`src/status.rt`).
+--
+-- Over whole visible lines (`Starts`), sprite 0 stays as it is if `Unhit` holds (no opaque countable pixel
+-- on the first line, and sprite 0 is off subsequent lines), and sprite overflow stays as it is if `NoOverflow`
+-- holds (already set, or fewer than eight sprites on each line). After the picture (`240 <= scanline < pre_render_line`),
+-- blank dots outside `(vblank_start_line, 1..3)` leave all flags untouched. Combined with `LowStays` for the
+-- five open-bus latch bits, this proves `DotsSteady` under arbitrary `woven_tick` cartridge steps.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+-- - https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+-- - https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+-- - https://www.nesdev.org/wiki/PPU_sprite_evaluation
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.cart.specs.Cart use cart_ppu_addr
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.nes.specs.Clock use timing_spec
+from Rattle.nes.specs.Dma use dma_replaced
+from Rattle.nes.specs.Woven use due
+from Rattle.nes.types use Nes
+from Rattle.ppu.specs.Background use
+    access_lands, bg_ale_body, bg_bus_ale, bg_bus_read, bg_fetch_step, bg_idle_ale, bg_names_ale,
+    bg_names_ale_body, bg_names_read, bg_read_body, bg_shift, bg_unused_body, bg_unused_nt_fetch,
+    bus_only, pt_addr
+from Rattle.ppu.specs.Choice use
+    and_false, and_true, below_eight, cond_holds, cond_off, cond_on, cond_out, cond_same, elim_bool,
+    eqb_no, eqb_yes, leb_no, leb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Commute use
+    dot_keeps_idle, dot_keeps_latch, dot_keeps_limit, idle, iter_dot_one, settled_is_idle
+from Rattle.ppu.specs.Counters use Fresh, front_in_line, restart_is_fresh, sprites_show
+from Rattle.ppu.specs.Crowded use evaluation
+from Rattle.ppu.specs.Decay use aged, decay_dots_closed, fade_by, fade_slot, fade_slots
+from Rattle.ppu.specs.Ends use asked_at, awaits_restart, first_dot, in_picture, restart_shots, restarted
+from Rattle.ppu.specs.Evaluation use
+    count_on_line, evaluated, found_on, look_at, look_at_all, on_line, one_more, overflows
+from Rattle.ppu.specs.Front use Sized, sized_after
+from Rattle.ppu.specs.Line use start_has_one_zero, start_is_fresh, start_is_ready
+from Rattle.ppu.specs.Many use
+    LatchState, advance_in_frame, advance_in_line, advance_over_line, calm, decay_dots, decay_dots_zero,
+    end_from, latch_of, owned, ppu_dot, pre_in_frame, settled, settled_is_calm, skip_needs_pre, with_latch
+from Rattle.ppu.specs.Pipeline use
+    chosen_at, front_after, kept_at, paint_dots_closed, painted, pair_length, struck_after, with_kept
+from Rattle.ppu.specs.Pixel use
+    pixel_advance, pixel_background, pixel_capture, pixel_choose, pixel_colored, pixel_held, pixel_only,
+    pixel_own_address, pixel_show, pixel_sprite, pixel_step, pixel_step_body
+from Rattle.ppu.specs.Ppu use
+    dot_only, line_only, ppu_count_waits, ppu_end_dot, ppu_finish, ppu_line_body, ppu_open_bus,
+    ppu_picture_body, ppu_prefetch_body, ppu_reload_v, ppu_sprite_fetch_body, ppu_sprite_latch_body,
+    ppu_tick, ppu_tick_blank, ppu_tick_line, ppu_tick_mask, ppu_tick_prefetch, ppu_tick_sprite_fetch,
+    ppu_tick_sprite_latch, ppu_tick_visible, ppu_visible_body
+from Rattle.ppu.specs.Registers use reg_finish_access
+from Rattle.ppu.specs.Sprites use
+    fetch_only, reverse_bits, spr_apply_counting_reset, spr_clear_body, spr_clear_step, spr_close_eval,
+    spr_copy_step, spr_counting_reset_steps, spr_eval_body, spr_eval_step, spr_fetch_body, spr_fetch_oam,
+    spr_fetch_oam_body, spr_fetch_pattern, spr_fetch_step, spr_in_range, spr_inc_oam2_addr, spr_latch_row,
+    spr_only, spr_pattern_addr, spr_pattern_body, spr_primary_byte, spr_restart_secondary,
+    spr_secondary_byte, spr_shift_one, spr_shift_steps, spr_show_secondary, spr_step_addr, spr_turn_rows,
+    spr_visible_step, sprite_height_nat
+from Rattle.ppu.specs.Timing use advance_dot_ppu, lines_for, ppu_is_rendering, region_timing, skip_last_dot
+from Rattle.ppu.specs.Units use
+    Window, ahead_dot, bus_still, chip, chip_settled, fetch_dot, fetched_in_chip, follows_units,
+    judge_dot, judge_dots, moved_on, not_reloaded, paint_dot, paint_dots, peek_step, picture_dot,
+    pre_is_late, raise, reload_is, reloaded, settled_is_chip, shots_of, sprite_dot, sprite_dots,
+    take_row, visible_dot_reload, visible_is, visible_tick, what_follows, window_of, within_line
+from Rattle.ppu.specs.Woven use
+    woven_dot, woven_dot_add, woven_dot_suc, woven_dot_zero, woven_tick, woven_ticks_are_dots
+from Rattle.ppu.specs.ZeroHit use
+    OnlyFirst, both-ways, can-hit, hidden-front, own-pixel, shows-zero, zero-digit, zero_bits
+from Rattle.ppu.types use Ppu, Video, sprites-SpriteState as SpriteState
+from Rattle.quick.specs.Line use Starts
+from RattleGenerated.Prelude use
+    Bool, List, None, bit_and, bit_or, cond, eqb, false, leb, length, ltb, min, not, refl, true,
+    ◌&&◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌||◌
+from native.Bits use bit_and-le_right, bit_and_assoc, bit_or-zero, test_bit, zero-test_bit
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, get_or-set-ne, get_or-set_same, length-replicate, length-set, replicate, set
+from std.Bool use beq, true≢false
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Top-level status register predicates
+-- ============================================================================
+
+-- What `$2002` returns in `reg_read_status`.
+abbrev pub status_byte : Ppu → ℕ
+status_byte p =
+  let s0 = bit_and p.io_latch 31 in
+  let s1 = cond p.vblank (bit_or s0 128) s0 in
+  let s2 = cond p.sprite0_hit (bit_or s1 64) s1 in
+  cond p.sprite_overflow (bit_or s2 32) s2
+
+-- Matches `steady`'s computation when `vblank` is false.
+pub status_value :
+  (p : Ppu) → p.vblank ≡ false →
+  bit_or (bit_or (bit_and p.io_latch 31) (cond p.sprite0_hit 64 0)) (cond p.sprite_overflow 32 0)
+    ≡ status_byte p
+status_value p hv =
+  let s0 = bit_and p.io_latch 31 in
+  let no_vbl : cond p.vblank (bit_or s0 128) s0 ≡ s0 = ap (λ b. cond b (bit_or s0 128) s0) hv in
+  elim_bool p.sprite0_hit
+    (λ h1. elim_bool p.sprite_overflow
+      (λ h2.
+        (λ i. bit_or (bit_or s0 (cond (h1 i) 64 0)) (cond (h2 i) 32 0))
+        ∙ (λ i.
+            let b = cond (sym h1 i) (bit_or (sym no_vbl i) 64) (sym no_vbl i) in
+            cond (sym h2 i) (bit_or b 32) b))
+      (λ h2.
+        (λ i. bit_or (bit_or s0 (cond (h1 i) 64 0)) (cond (h2 i) 32 0))
+        ∙ bit_or-zero (bit_or s0 64)
+        ∙ (λ i.
+            let b = cond (sym h1 i) (bit_or (sym no_vbl i) 64) (sym no_vbl i) in
+            cond (sym h2 i) (bit_or b 32) b)))
+    (λ h1. elim_bool p.sprite_overflow
+      (λ h2.
+        (λ i. bit_or (bit_or s0 (cond (h1 i) 64 0)) (cond (h2 i) 32 0))
+        ∙ ap (λ x. bit_or x 32) (bit_or-zero s0)
+        ∙ (λ i.
+            let b = cond (sym h1 i) (bit_or (sym no_vbl i) 64) (sym no_vbl i) in
+            cond (sym h2 i) (bit_or b 32) b))
+      (λ h2.
+        (λ i. bit_or (bit_or s0 (cond (h1 i) 64 0)) (cond (h2 i) 32 0))
+        ∙ bit_or-zero (bit_or s0 0) ∙ bit_or-zero s0
+        ∙ (λ i.
+            let b = cond (sym h1 i) (bit_or (sym no_vbl i) 64) (sym no_vbl i) in
+            cond (sym h2 i) (bit_or b 32) b)))
+
+-- A dot `m < dots` is outside the `(vblank_start_line, 1..3)` suppression window, and if it is at
+-- `(vblank_start_line, 0)` then it is the very last dot (`m + 1 ≡ dots`).
+abbrev pub SafeDot : Ppu → ℕ → ℕ → Type 0
+SafeDot q m dots =
+  let vbl = (region_timing q.region).vblank_start_line in
+  q.scanline ≡ vbl → (q.dot ≢ 1) × (q.dot ≢ 2) × (q.dot ≢ 3) × (q.dot ≡ 0 → m + 1 ≡ dots)
+
+pub safe_dot_less : (q : Ppu) (m a b : ℕ) → m < a → a ≤ b → SafeDot q m b → SafeDot q m a
+safe_dot_less q m a b hm hab h hl =
+  let r = h hl in
+  (r.0, r.1, r.2, λ hd. omega (hm, hab, r.3 hd))
+
+-- For `n` dots without decay, the status flags stay unchanged and every dot `m < n` is safe.
+abbrev pub FlagsSteady : ℕ → Ppu → Type 0
+FlagsSteady n p =
+  (p.vblank ≡ false)
+  × (idle p ≡ true)
+  × ((own : ℕ → Cart → Cart) (c : Cart) (vid : Video) (m : ℕ) → m ≤ n →
+      let q = (woven_dot own m p c vid).0 in
+      (q.vblank ≡ false)
+      × (q.sprite0_hit ≡ p.sprite0_hit)
+      × (q.sprite_overflow ≡ p.sprite_overflow)
+      × (q.region ≡ p.region)
+      × (m < n → SafeDot q m n))
+
+-- For fewer than `n` dots of decay, the lower five bits of `io_latch` stay unchanged.
+abbrev pub LowStays : ℕ → Ppu → Type 0
+LowStays n p =
+  (m : ℕ) → m < n → bit_and (decay_dots m p).io_latch 31 ≡ bit_and p.io_latch 31
+
+-- Full status steadiness over `dots` ticks under arbitrary `woven_tick` cartridge steps.
+abbrev pub DotsSteady : ℕ → ℕ → Ppu → Type 0
+DotsSteady value dots p =
+  (value ≡ status_byte p)
+  × (p.vblank ≡ false)
+  × (idle p ≡ true)
+  × (length p.latch_age ≡ 8)
+  × ((own : ℕ → Cart → Cart) (c : Cart) (vid : Video) (m : ℕ) → m ≤ dots →
+      let q = (woven_tick own m p c vid).0 in
+      (q.vblank ≡ false)
+      × (q.sprite0_hit ≡ p.sprite0_hit)
+      × (q.sprite_overflow ≡ p.sprite_overflow)
+      × (q.region ≡ p.region)
+      × (idle q ≡ true)
+      × (length q.latch_age ≡ 8)
+      × (m < dots → (bit_and q.io_latch 31 ≡ bit_and p.io_latch 31) × SafeDot q m dots))
+
+-- What `status::steady` guarantees of `(value, until)`.
+abbrev pub SteadyResult : Nes → (ℕ × ℕ) → Type 0
+SteadyResult nes res =
+  0 < res.1 →
+    (dots : ℕ)
+    × (0 < nes.clock.ppu_wait)
+    × (nes.clock.ppu_wait ≤ (timing_spec nes.region).cpu_div)
+    × (dma_replaced nes.dma ≡ None)
+    × (res.1 ≡ due nes.region nes.clock.ppu_wait dots)
+    × DotsSteady res.0 dots nes.ppu
+
+-- ============================================================================
+-- Part 1: Lower five bits of `io_latch` (`LowStays`)
+-- ============================================================================
+
+low-mask-clear : (j x : ℕ) → 5 ≤ j → j < 8 → bit_and (bit_and x (255 - bit_and (2 ^ j) 255)) 31 ≡ bit_and x 31
+low-mask-clear j x h5 h8 =
+  below_eight (λ k. 5 ≤ k → bit_and (bit_and x (255 - bit_and (2 ^ k) 255)) 31 ≡ bit_and x 31)
+    (λ h. absurd (omega (h))) (λ h. absurd (omega (h))) (λ h. absurd (omega (h)))
+    (λ h. absurd (omega (h))) (λ h. absurd (omega (h)))
+    (λ _. bit_and_assoc x 223 31)
+    (λ _. bit_and_assoc x 191 31)
+    (λ _. bit_and_assoc x 127 31)
+    j h8 h5
+
+fade-slot-high :
+  (m limit j : ℕ) (s : LatchState) → 5 ≤ j → j < 8 →
+  bit_and (fade_slot m limit j s).0 31 ≡ bit_and s.0 31
+fade-slot-high m limit j s h5 h8 =
+  let age = aged m (get_or s.1 j 0) in
+  let is_set = not (eqb (bit_and (s.0 / 2 ^ j) 1) 0) in
+  cond_holds (λ (r : LatchState). bit_and r.0 31 ≡ bit_and s.0 31) is_set
+    (cond (leb limit age) (bit_and s.0 (255 - bit_and (2 ^ j) 255), set s.1 j 0) (s.0, set s.1 j age)) s
+    (cond_holds (λ (r : LatchState). bit_and r.0 31 ≡ bit_and s.0 31) (leb limit age)
+      (bit_and s.0 (255 - bit_and (2 ^ j) 255), set s.1 j 0) (s.0, set s.1 j age)
+      (low-mask-clear j s.0 h5 h8) refl)
+    refl
+
+fade-slots-high :
+  (k i m limit : ℕ) (s : LatchState) → 5 ≤ i → i + k ≤ 8 →
+  bit_and (fade_slots k i m limit s).0 31 ≡ bit_and s.0 31
+fade-slots-high zero _ _ _ _ _ _ = refl
+fade-slots-high (suc k) i m limit s h5 h8 =
+  fade-slots-high k (i + 1) m limit (fade_slot m limit i s) (omega (h5)) (omega (h8))
+  ∙ fade-slot-high m limit i s h5 (omega (h8))
+
+fade-slot-low :
+  (m limit j : ℕ) (s : LatchState) → limit < 2 ^ 64 →
+  (bit_and (s.0 / 2 ^ j) 1 ≢ 0 → get_or s.1 j 0 + m < limit) →
+  ((fade_slot m limit j s).0 ≡ s.0)
+  × ((i : ℕ) → j < i → get_or (fade_slot m limit j s).1 i 0 ≡ get_or s.1 i 0)
+fade-slot-low m limit j s hlim hlt =
+  let age0 = get_or s.1 j 0 in
+  let age = aged m age0 in
+  let is_set = not (eqb (bit_and (s.0 / 2 ^ j) 1) 0) in
+  elim_bool is_set
+    (λ e.
+      let ne0 : bit_and (s.0 / 2 ^ j) 1 ≢ 0 = (eqb-eq-false_iff _ 0).0 (grind only (e)) in
+      let less : age0 + m < limit = hlt ne0 in
+      let fits : leb (age0 + m) 18446744073709551615 ≡ true = leb_yes (age0 + m) 18446744073709551615 (omega (less, hlim)) in
+      let exact : age ≡ age0 + m = cond_on (leb (age0 + m) 18446744073709551615) (age0 + m) 18446744073709551615 fits in
+      let young : leb limit age ≡ false = ap (leb limit) exact ∙ leb_no limit (age0 + m) less in
+      let res : fade_slot m limit j s ≡ (s.0, set s.1 j age) =
+        cond_on is_set _ s e ∙ cond_off (leb limit age) _ (s.0, set s.1 j age) young in
+      ( ap (λ (r : LatchState). r.0) res
+      , λ i hi. ap (λ (r : LatchState). get_or r.1 i 0) res ∙ get_or-set-ne s.1 j i age 0 (λ q. omega (q, hi))
+      ))
+    (λ e.
+      let res : fade_slot m limit j s ≡ s = cond_off is_set _ s e in
+      (ap (λ (r : LatchState). r.0) res, λ i _. ap (λ (r : LatchState). get_or r.1 i 0) res))
+
+fade-slots-low :
+  (k i m limit : ℕ) (s : LatchState) → limit < 2 ^ 64 →
+  ((j : ℕ) → i ≤ j → j < i + k → bit_and (s.0 / 2 ^ j) 1 ≢ 0 → get_or s.1 j 0 + m < limit) →
+  (fade_slots k i m limit s).0 ≡ s.0
+fade-slots-low zero _ _ _ _ _ _ = refl
+fade-slots-low (suc k) i m limit s hlim h =
+  let one = fade-slot-low m limit i s hlim (h i omega omega) in
+  let s1 = fade_slot m limit i s in
+  let h1 : (j : ℕ) → i + 1 ≤ j → j < i + 1 + k → bit_and (s1.0 / 2 ^ j) 1 ≢ 0 → get_or s1.1 j 0 + m < limit =
+    λ j hlo hhi ne.
+      let ne0 : bit_and (s.0 / 2 ^ j) 1 ≢ 0 = subst (λ x. bit_and (x / 2 ^ j) 1 ≢ 0) one.0 ne in
+      let same : get_or s1.1 j 0 ≡ get_or s.1 j 0 = one.1 j (omega (hlo)) in
+      omega (same, h j (omega (hlo)) (omega (hhi)) ne0) in
+  fade-slots-low k (i + 1) m limit s1 hlim h1 ∙ one.0
+
+fade-slots-add :
+  (a b i m limit : ℕ) (s : LatchState) →
+  fade_slots (a + b) i m limit s ≡ fade_slots b (i + a) m limit (fade_slots a i m limit s)
+fade-slots-add zero b i m limit s =
+  let e1 : zero + b ≡ b = omega in
+  let e2 : i ≡ i + zero = omega in
+  λ k. fade_slots (e1 k) (e2 k) m limit s
+fade-slots-add (suc a) b i m limit s =
+  let e1 : suc a + b ≡ suc (a + b) = omega in
+  let e2 : i + 1 + a ≡ i + suc a = omega in
+  ap (λ n. fade_slots n i m limit s) e1
+  ∙ fade-slots-add a b (i + 1) m limit (fade_slot m limit i s)
+  ∙ (λ k. fade_slots b (e2 k) m limit (fade_slots a (i + 1) m limit (fade_slot m limit i s)))
+
+pub low_stays_zero : (n : ℕ) (p : Ppu) → p.latch_decay_dots ≡ 0 → length p.latch_age ≡ 8 → LowStays n p
+low_stays_zero n p hz hl m _ =
+  let eq0 : eqb p.latch_decay_dots 0 ≡ true = eqb_yes p.latch_decay_dots 0 hz in
+  let s = latch_of p in
+  let skip : (eqb s.0 0 || eqb p.latch_decay_dots 0 || eqb m 0) ≡ true = grind only (eq0) in
+  ap (λ (q : Ppu). bit_and q.io_latch 31) (decay_dots_closed m p hl)
+  ∙ ap (λ (r : LatchState). bit_and r.0 31) (cond_on (eqb s.0 0 || eqb p.latch_decay_dots 0 || eqb m 0) s _ skip)
+
+pub low_stays_bound :
+  (n : ℕ) (p : Ppu) → length p.latch_age ≡ 8 → p.latch_decay_dots < 2 ^ 64 →
+  ((j : ℕ) → j < 5 → bit_and (p.io_latch / 2 ^ j) 1 ≢ 0 → n ≤ p.latch_decay_dots - get_or p.latch_age j 0) →
+  LowStays n p
+low_stays_bound n p hl hlim hb m hm =
+  let s = latch_of p in
+  let limit = p.latch_decay_dots in
+  let closed = ap (λ (q : Ppu). bit_and q.io_latch 31) (decay_dots_closed m p hl) in
+  let skip = eqb s.0 0 || eqb limit 0 || eqb m 0 in
+  let step : bit_and (fade_by m limit s).0 31 ≡ bit_and s.0 31 =
+    elim_bool skip
+      (λ e. ap (λ (r : LatchState). bit_and r.0 31) (cond_on skip s _ e))
+      (λ e.
+        let s5 = fade_slots 5 0 m limit s in
+        let split : fade_slots 8 0 m limit s ≡ fade_slots 3 5 m limit s5 = fade-slots-add 5 3 0 m limit s in
+        let h5 : s5.0 ≡ s.0 =
+          fade-slots-low 5 0 m limit s hlim (λ j _ hj ne. omega (hm, hb j hj ne)) in
+        ap (λ (r : LatchState). bit_and r.0 31) (cond_off skip s _ e ∙ split)
+        ∙ fade-slots-high 3 5 m limit s5 omega omega
+        ∙ ap (λ x. bit_and x 31) h5) in
+  closed ∙ step
+
+-- ============================================================================
+-- Part 2: Sprite overflow counting (`NoOverflow`)
+-- ============================================================================
+
+-- Overflow either is already set, or evaluation triggers no overflow on the next `lines` scanlines.
+abbrev pub NoOverflow : ℕ → Ppu → Type 0
+NoOverflow lines p =
+  (p.sprite_overflow ≡ true)
+  ⊎ ((k : ℕ) → k < lines → overflows 64 0 0 (record p { scanline = p.scanline + k }) ≡ false)
+
+-- How many of sprites `0..k` have Y byte equal to `y`.
+unfoldable pub sprites_at : ℕ → ℕ → List ℕ → ℕ
+sprites_at zero _ _ = 0
+sprites_at (suc k) y oam = cond (eqb (get_or oam (4 * k) 0) y) 1 0 + sprites_at k y oam
+
+pub sprites_at_zero : (y : ℕ) (oam : List ℕ) → sprites_at 0 y oam ≡ 0
+unfolding sprites_at
+sprites_at_zero _ _ = refl
+
+pub sprites_at_le : (k y : ℕ) (oam : List ℕ) → sprites_at k y oam ≤ k
+unfolding sprites_at
+sprites_at_le zero _ _ = omega
+sprites_at_le (suc k) y oam =
+  let one : cond (eqb (get_or oam (4 * k) 0) y) 1 0 ≤ 1 =
+    cond_holds (λ x. x ≤ 1) (eqb (get_or oam (4 * k) 0) y) 1 0 omega omega in
+  omega (one, sprites_at_le k y oam)
+
+pub sprites_at_step :
+  (n y y0 : ℕ) (oam : List ℕ) → get_or oam (4 * n) 0 ≡ y0 →
+  sprites_at (n + 1) y oam ≡ cond (eqb y0 y) 1 0 + sprites_at n y oam
+unfolding sprites_at
+sprites_at_step n y y0 oam h =
+  let e : n + 1 ≡ suc n = omega in
+  ap (λ k. sprites_at k y oam) e ∙ (λ i. cond (eqb (h i) y) 1 0 + sprites_at n y oam)
+
+-- Sum of `f y` over `y ∈ [lo, lo + len)`.
+unfoldable pub sum_range : (ℕ → ℕ) → ℕ → ℕ → ℕ
+sum_range _ _ zero = 0
+sum_range f lo (suc len) = f lo + sum_range f (lo + 1) len
+
+pub sum_range_zero : (f : ℕ → ℕ) (lo : ℕ) → sum_range f lo 0 ≡ 0
+unfolding sum_range
+sum_range_zero _ _ = refl
+
+sum-range-one : (f : ℕ → ℕ) (lo : ℕ) → sum_range f lo 1 ≡ f lo
+unfolding sum_range
+sum-range-one f lo = omega
+
+sum-range-const0 : (lo len : ℕ) → sum_range (λ _. 0) lo len ≡ 0
+unfolding sum_range
+sum-range-const0 _ zero = refl
+sum-range-const0 lo (suc len) = omega (sum-range-const0 (lo + 1) len)
+
+sum-range-plus :
+  (f g : ℕ → ℕ) (lo len : ℕ) →
+  sum_range (λ y. f y + g y) lo len ≡ sum_range f lo len + sum_range g lo len
+unfolding sum_range
+sum-range-plus _ _ _ zero = refl
+sum-range-plus f g lo (suc len) = omega (sum-range-plus f g (lo + 1) len)
+
+sum-range-add :
+  (f : ℕ → ℕ) (lo a b : ℕ) →
+  sum_range f lo (a + b) ≡ sum_range f lo a + sum_range f (lo + a) b
+unfolding sum_range
+sum-range-add f lo zero b =
+  let e1 : zero + b ≡ b = omega in
+  let e2 : lo ≡ lo + zero = omega in
+  (λ i. sum_range f (e2 i) (e1 i)) ∙ omega
+sum-range-add f lo (suc a) b =
+  let e1 : suc a + b ≡ suc (a + b) = omega in
+  let e2 : lo + 1 + a ≡ lo + suc a = omega in
+  ap (sum_range f lo) e1
+  ∙ ap (λ x. f lo + x) (sum-range-add f (lo + 1) a b)
+  ∙ (λ i. f lo + (sum_range f (lo + 1) a + sum_range f (e2 i) b))
+  ∙ omega
+
+sum-range-indicator :
+  (a lo len : ℕ) →
+  sum_range (λ y. cond (eqb a y) 1 0) lo len ≡ cond (leb lo a && ltb a (lo + len)) 1 0
+unfolding sum_range
+sum-range-indicator a lo zero =
+  let off : (leb lo a && ltb a (lo + zero)) ≡ false = grind in
+  sym (cond_off (leb lo a && ltb a (lo + zero)) 1 0 off)
+sum-range-indicator a lo (suc len) =
+  let ih = sum-range-indicator a (lo + 1) len in
+  elim_bool (eqb a lo)
+    (λ e.
+      let same : a ≡ lo = (eqb-eq-true_iff a lo).0 e in
+      let rest0 : (leb (lo + 1) a && ltb a (lo + 1 + len)) ≡ false = grind (same) in
+      let in1 : (leb lo a && ltb a (lo + suc len)) ≡ true = grind (same) in
+      (λ i. cond (e i) 1 0 + (ih ∙ cond_off _ 1 0 rest0) i)
+      ∙ sym (cond_on (leb lo a && ltb a (lo + suc len)) 1 0 in1))
+    (λ e.
+      let ne : a ≢ lo = (eqb-eq-false_iff a lo).0 e in
+      let same_b : (leb (lo + 1) a && ltb a (lo + 1 + len)) ≡ (leb lo a && ltb a (lo + suc len)) =
+        both-ways _ _ (λ h. grind (h, ne)) (λ h. grind (h, ne)) in
+      (λ i. cond (e i) 1 0 + ih i)
+      ∙ omega
+      ∙ (λ i. cond (same_b i) 1 0))
+
+-- How many of sprites `0..k` have Y in `[lo, lo + len)`.
+unfoldable count-in : ℕ → ℕ → ℕ → List ℕ → ℕ
+count-in zero _ _ _ = 0
+count-in (suc k) lo len oam =
+  let y = get_or oam (4 * k) 0 in
+  cond (leb lo y && ltb y (lo + len)) 1 0 + count-in k lo len oam
+
+sum-sprites-at :
+  (k lo len : ℕ) (oam : List ℕ) →
+  sum_range (λ y. sprites_at k y oam) lo len ≡ count-in k lo len oam
+unfolding sprites_at count-in
+sum-sprites-at zero lo len _ = sum-range-const0 lo len
+sum-sprites-at (suc k) lo len oam =
+  let yk = get_or oam (4 * k) 0 in
+  sum-range-plus (λ y. cond (eqb yk y) 1 0) (λ y. sprites_at k y oam) lo len
+  ∙ (λ i. sum-range-indicator yk lo len i + sum-sprites-at k lo len oam i)
+
+-- How many of sprites `0..k` are on line `p.scanline`.
+unfoldable count-prefix : ℕ → Ppu → ℕ
+count-prefix zero _ = 0
+count-prefix (suc k) p = cond (on_line p k) 1 0 + count-prefix k p
+
+count-prefix-add : (a b : ℕ) (p : Ppu) → count-prefix a p + count_on_line b a p ≡ count-prefix (a + b) p
+unfolding count-prefix count_on_line
+count-prefix-add a zero p =
+  let e : a ≡ a + zero = omega in
+  omega ∙ ap (λ k. count-prefix k p) e
+count-prefix-add a (suc b) p =
+  let e1 : a + 1 ≡ suc a = omega in
+  let e2 : a + 1 + b ≡ a + suc b = omega in
+  let step : count-prefix (a + 1) p ≡ cond (on_line p a) 1 0 + count-prefix a p =
+    ap (λ k. count-prefix k p) e1 in
+  omega (step) ∙ count-prefix-add (a + 1) b p ∙ ap (λ k. count-prefix k p) e2
+
+in-window-iff :
+  (line y h : ℕ) → 0 < h →
+  let lo = (line + 1) - h in
+  let len = min (line + 1) h in
+  (leb lo y && ltb y (lo + len)) ≡ (leb y line && ltb (line - y) h)
+in-window-iff line y h hh =
+  let end_eq : (line + 1) - h + min (line + 1) h ≡ line + 1 = grind (hh) in
+  both-ways _ _ (λ b. grind (b, end_eq, hh)) (λ b. grind (b, end_eq, hh))
+
+count-in-is-prefix :
+  (k line : ℕ) (p : Ppu) →
+  let h = sprite_height_nat p.ctrl_out in
+  count-in k ((line + 1) - h) (min (line + 1) h) p.oam ≡ count-prefix k (record p { scanline = line })
+unfolding count-in count-prefix
+count-in-is-prefix zero _ _ = refl
+count-in-is-prefix (suc k) line p =
+  let h = sprite_height_nat p.ctrl_out in
+  let hh : 0 < h = cond_holds (λ x. 0 < x) (not (eqb (bit_and p.ctrl_out 32) 0)) 16 8 omega omega in
+  let y = get_or p.oam (4 * k) 0 in
+  let same = in-window-iff line y h hh in
+  λ i. cond (same i) 1 0 + count-in-is-prefix k line p i
+
+pub window_count_is :
+  (line : ℕ) (p : Ppu) →
+  let h = sprite_height_nat p.ctrl_out in
+  sum_range (λ y. sprites_at 64 y p.oam) ((line + 1) - h) (min (line + 1) h)
+    ≡ count_on_line 64 0 (record p { scanline = line })
+unfolding count-prefix
+window_count_is line p =
+  let h = sprite_height_nat p.ctrl_out in
+  let q = record p { scanline = line } in
+  let back : count_on_line 64 0 q ≡ count-prefix 64 q = omega (count-prefix-add 0 64 q) in
+  sum-sprites-at 64 ((line + 1) - h) (min (line + 1) h) p.oam
+  ∙ count-in-is-prefix 64 line p
+  ∙ sym back
+
+pub count_on_line_le : (k n : ℕ) (p : Ppu) → count_on_line k n p ≤ k
+unfolding count_on_line
+count_on_line_le zero _ _ = omega
+count_on_line_le (suc k) n p =
+  let one : cond (on_line p n) 1 0 ≤ 1 = cond_holds (λ x. x ≤ 1) (on_line p n) 1 0 omega omega in
+  omega (one, count_on_line_le k (n + 1) p)
+
+-- Stepping the sliding window `[line - h, line)` to `[line + 1 - h, line + 1)`.
+pub window_step_lt :
+  (f : ℕ → ℕ) (line h : ℕ) → line < h →
+  sum_range f (line - h) (min line h) + f line
+    ≡ sum_range f ((line + 1) - h) (min (line + 1) h)
+window_step_lt f line h hlt =
+  let e1 : line - h ≡ 0 = omega (hlt) in
+  let e2 : min line h ≡ line = grind (hlt) in
+  let e3 : (line + 1) - h ≡ 0 = omega (hlt) in
+  let e4 : min (line + 1) h ≡ line + 1 = grind (hlt) in
+  let e0 : line ≡ 0 + line = omega in
+  let one : sum_range f line 1 ≡ f line = sum-range-one f line in
+  (λ i. sum_range f (e1 i) (e2 i) + sym one i)
+  ∙ (λ i. sum_range f 0 line + sum_range f (e0 i) 1)
+  ∙ sym (sum-range-add f 0 line 1)
+  ∙ (λ i. sum_range f (sym e3 i) (sym e4 i))
+
+pub window_step_ge :
+  (f : ℕ → ℕ) (line h : ℕ) → 0 < h → h ≤ line →
+  let old = sum_range f (line - h) (min line h) in
+  (f (line - h) ≤ old)
+  × (old + f line - f (line - h) ≡ sum_range f ((line + 1) - h) (min (line + 1) h))
+unfolding sum_range
+window_step_ge f line h hh hge =
+  let m = h - 1 in
+  let hm : h ≡ suc m = omega (hh) in
+  let e1 : min line h ≡ suc m = grind (hge, hm) in
+  let e2 : min (line + 1) h ≡ m + 1 = grind (hge, hm) in
+  let e3 : (line + 1) - h ≡ line - h + 1 = omega (hge, hh) in
+  let e4 : line - h + 1 + m ≡ line = omega (hge, hh) in
+  let head : sum_range f (line - h) (suc m) ≡ f (line - h) + sum_range f (line - h + 1) m = refl in
+  let tail : sum_range f (line - h + 1) (m + 1) ≡ sum_range f (line - h + 1) m + f line =
+    sum-range-add f (line - h + 1) m 1
+    ∙ ap (λ x. sum_range f (line - h + 1) m + x) (sum-range-one f (line - h + 1 + m))
+    ∙ ap (λ x. sum_range f (line - h + 1) m + f x) e4 in
+  let unfold_old : sum_range f (line - h) (min line h) ≡ f (line - h) + sum_range f (line - h + 1) m =
+    ap (sum_range f (line - h)) e1 ∙ head in
+  let unfold_new : sum_range f ((line + 1) - h) (min (line + 1) h) ≡ sum_range f (line - h + 1) m + f line =
+    (λ i. sum_range f (e3 i) (e2 i)) ∙ tail in
+  (omega (unfold_old), omega (unfold_old, unfold_new))
+
+-- Fewer than 8 sprites on a line never trigger sprite overflow (even with the diagonal overflow bug).
+pub few_no_overflow :
+  (k n c : ℕ) (p : Ppu) → c + count_on_line k n p < 8 → overflows k n c p ≡ false
+unfolding count_on_line overflows
+few_no_overflow zero _ _ _ _ = refl
+few_no_overflow (suc k) n c p h =
+  elim_bool (on_line p n)
+    (λ e.
+      let one : cond {A = ℕ} (on_line p n) 1 0 ≡ 1 = cond_on (on_line p n) 1 0 e in
+      let h1 : c < 7 = omega (h, one) in
+      let ne7 : eqb c 7 ≡ false = eqb_no c 7 (λ q. omega (q, h1)) in
+      cond_on (on_line p n) _ _ e
+      ∙ cond_off (eqb c 7) _ _ ne7
+      ∙ few_no_overflow k (n + 1) (c + 1) p (omega (h, one)))
+    (λ e.
+      let zero_ : cond {A = ℕ} (on_line p n) 1 0 ≡ 0 = cond_off (on_line p n) 1 0 e in
+      cond_off (on_line p n) _ _ e
+      ∙ few_no_overflow k (n + 1) c p (omega (h, zero_)))
+
+-- `overflows` depends only on `scanline`, `oam`, and `ctrl_out`.
+one-more-same :
+  (k n j : ℕ) (p q : Ppu) →
+  p.scanline ≡ q.scanline → p.oam ≡ q.oam → p.ctrl_out ≡ q.ctrl_out →
+  one_more k n j p ≡ one_more k n j q
+unfolding one_more
+one-more-same zero _ _ _ _ _ _ _ = refl
+one-more-same (suc k) n j p q hl ho hc =
+  let ih = one-more-same k (n + 1) ((j + 1) % 4) p q hl ho hc in
+  λ i. spr_in_range (hl i)
+      (let a = 4 * n + j in let b = get_or (ho i) a 0 in cond (eqb (bit_and a 3) 2) (bit_and b 227) b)
+      (hc i) || ih i
+
+overflows-same :
+  (k n c : ℕ) (p q : Ppu) →
+  p.scanline ≡ q.scanline → p.oam ≡ q.oam → p.ctrl_out ≡ q.ctrl_out →
+  overflows k n c p ≡ overflows k n c q
+unfolding overflows
+overflows-same zero _ _ _ _ _ _ _ = refl
+overflows-same (suc k) n c p q hl ho hc =
+  let on_eq : on_line p n ≡ on_line q n =
+    λ i. spr_in_range (hl i) (get_or (ho i) (4 * n) 0) (hc i) in
+  let om = one-more-same k (n + 1) 0 p q hl ho hc in
+  let r1 = overflows-same k (n + 1) (c + 1) p q hl ho hc in
+  let r0 = overflows-same k (n + 1) c p q hl ho hc in
+  λ i. cond (on_eq i) (cond (eqb c 7) (om i) (r1 i)) (r0 i)
+
+-- ============================================================================
+-- Part 3: Sprite 0 hit invariance (`Unhit`, `struck_zero_bits`)
+-- ============================================================================
+
+abbrev pub Unhit : ℕ → Ppu → Type 0
+Unhit lines p =
+  (p.sprite0_hit ≡ true)
+  ⊎ (eqb (bit_and p.mask_out 24) 24 ≡ false)
+  ⊎ ((0 < lines → zero_bits p ≡ 0)
+      × ((k : ℕ) → 1 ≤ k → k < lines →
+          spr_in_range (p.scanline + k - 1) (get_or p.oam 0 0) p.ctrl_out ≡ false))
+
+-- If `sprite0_hit` is already true, `struck_after` stays true for any windows.
+struck-stays : (windows : ℕ → Window) (dot : ℕ) (p : Ppu) (n : ℕ) → p.sprite0_hit ≡ true → struck_after windows dot p n ≡ true
+unfolding struck_after
+struck-stays _ _ _ zero h = h
+struck-stays windows dot p (suc n) h =
+  let c = (chosen_at windows dot p n).0 in
+  ap (cond c true) (struck-stays windows dot p n h) ∙ cond_same c true
+
+-- If a background pixel is opaque when `out_wait = 0`, background rendering is on and not left-clipped.
+back-needs-mask :
+  (q : Ppu) (x : ℕ) → q.out_wait ≡ 0 → not (eqb (pixel_background q x) 0) ≡ true →
+  (not (eqb (bit_and q.mask_out 8) 0) ≡ true) × (not (ltb x 8 && eqb (bit_and q.mask_out 2) 0) ≡ true)
+back-needs-mask q x hw h =
+  let e : (q.bg.early && eqb q.out_wait 1) ≡ false =
+    ap (λ n. q.bg.early && eqb n 1) hw ∙ and_false q.bg.early in
+  let on_eq : cond (q.bg.early && eqb q.out_wait 1) q.mask q.mask_out ≡ q.mask_out =
+    cond_off (q.bg.early && eqb q.out_wait 1) q.mask q.mask_out e in
+  let bit = 7 - bit_and q.pixel.fine_x 7 in
+  let p0 = bit_and (q.pixel.tile_lo / 2 ^ bit) 1 in
+  let p1 = bit_and (q.pixel.tile_hi / 2 ^ bit) 1 in
+  let a0 = bit_and (q.pixel.attr_lo / 2 ^ bit) 1 in
+  let a1 = bit_and (q.pixel.attr_hi / 2 ^ bit) 1 in
+  let color = bit_or ((p1 * 2) % 256) p0 in
+  let val = bit_or (bit_or ((a1 * 8) % 256) ((a0 * 4) % 256)) color in
+  let bg_eq : pixel_background q x ≡ cond (eqb (bit_and q.mask_out 8) 0 || eqb color 0 || (ltb x 8 && eqb (bit_and q.mask_out 2) 0)) 0 val =
+    λ i. cond (eqb (bit_and (on_eq i) 8) 0 || eqb color 0 || (ltb x 8 && eqb (bit_and q.mask_out 2) 0)) 0 val in
+  let off : (eqb (bit_and q.mask_out 8) 0 || eqb color 0 || (ltb x 8 && eqb (bit_and q.mask_out 2) 0)) ≡ false =
+    elim_bool (eqb (bit_and q.mask_out 8) 0 || eqb color 0 || (ltb x 8 && eqb (bit_and q.mask_out 2) 0))
+      (λ b_on.
+        let z : pixel_background q x ≡ 0 = bg_eq ∙ cond_on _ 0 val b_on in
+        absurd (true≢false (sym h ∙ ap (λ v. not (eqb v 0)) z)))
+      (λ b_off. b_off) in
+  (grind only (off), grind only (off))
+
+-- No dot `j < 256` can produce a sprite 0 hit when `zero_bits p = 0`, for arbitrary background windows.
+chosen-misses :
+  (windows : ℕ → Window) (p : Ppu) (j : ℕ) →
+  p.out_wait ≡ 0 → p.sprite0_hit ≡ false → Fresh p → OnlyFirst p → zero_bits p ≡ 0 →
+  (chosen_at windows 1 p j).0 ≡ false
+unfolding kept_at
+chosen-misses _ _ zero _ _ _ _ _ = refl
+chosen-misses windows p (suc x) hw unhit fresh only none =
+  let q = with_kept p (windows x, front_after x p) in
+  let here = 1 + suc x in
+  let at : here - 2 ≡ x = omega in
+  elim_bool (chosen_at windows 1 p (suc x)).0
+    (λ hit.
+      let m_hit : (not (eqb (pixel_background q x) 0) && not (eqb (bit_and (pixel_sprite q x) 32) 0) && ltb x 255) ≡ true =
+        ap (λ d. not (eqb (pixel_background q d) 0) && not (eqb (bit_and (pixel_sprite q d) 32) 0) && ltb d 255) (sym at)
+        ∙ grind only (hit) in
+      let hbg : not (eqb (pixel_background q x) 0) ≡ true = grind only (m_hit) in
+      let hspr : not (eqb (bit_and (pixel_sprite q x) 32) 0) ≡ true = grind only (m_hit) in
+      let h255 : ltb x 255 ≡ true = grind only (m_hit) in
+      let bm = back-needs-mask q x hw hbg in
+      let spr_eq : not (eqb (bit_and (pixel_sprite q x) 32) 0)
+          ≡ (not (eqb (bit_and p.mask_out 16) 0) && not (ltb x 8 && eqb (bit_and p.mask_out 4) 0)
+              && (own-pixel p x && get_or p.spr.is_zero 0 false)) =
+        hidden-front (eqb (bit_and p.mask_out 16) 0) (ltb x 8 && eqb (bit_and p.mask_out 4) 0) (front_after x p)
+        ∙ ap (λ v. not (eqb (bit_and p.mask_out 16) 0) && not (ltb x 8 && eqb (bit_and p.mask_out 4) 0)
+              && not (eqb (bit_and v 32) 0)) (front_in_line x p fresh)
+        ∙ ap (λ b. not (eqb (bit_and p.mask_out 16) 0) && not (ltb x 8 && eqb (bit_and p.mask_out 4) 0) && b)
+            (shows-zero p x only) in
+      let spr_true : (not (eqb (bit_and p.mask_out 16) 0) && not (ltb x 8 && eqb (bit_and p.mask_out 4) 0)
+              && (own-pixel p x && get_or p.spr.is_zero 0 false)) ≡ true =
+        sym spr_eq ∙ hspr in
+      let can : can-hit p x ≡ true = grind only (bm.0, bm.1, h255, spr_true) in
+      let x0 = get_or p.spr.x 0 0 in
+      let own : own-pixel p x ≡ true = grind only (spr_true) in
+      let h1 : x0 ≤ x = (leb-eq-true_iff x0 x).0 (grind only (own)) in
+      let h2 : x < x0 + 8 = (ltb-eq-true_iff x (x0 + 8)).0 (grind only (own)) in
+      let i = x - x0 in
+      let hi : i < 8 = omega (h1, h2) in
+      let sum : x0 + i ≡ x = omega (h1) in
+      let bit1 : test_bit (zero_bits p) (7 - i) ≡ true = zero-digit p i hi unhit ∙ ap (can-hit p) sum ∙ can in
+      let bit0 : test_bit (zero_bits p) (7 - i) ≡ false = ap (λ v. test_bit v (7 - i)) none ∙ zero-test_bit (7 - i) in
+      absurd (true≢false (sym bit1 ∙ bit0)))
+    (λ e. e)
+
+struck-zero-bits :
+  (windows : ℕ → Window) (p : Ppu) (n : ℕ) →
+  p.out_wait ≡ 0 → Fresh p → OnlyFirst p → zero_bits p ≡ 0 →
+  struck_after windows 1 p n ≡ p.sprite0_hit
+unfolding struck_after
+struck-zero-bits _ _ zero _ _ _ _ = refl
+struck-zero-bits windows p (suc n) hw fresh only none =
+  elim_bool p.sprite0_hit
+    (λ h.
+      let c = (chosen_at windows 1 p n).0 in
+      ap (cond c true) (struck-stays windows 1 p n h) ∙ cond_same c true ∙ sym h)
+    (λ h.
+      let no = chosen-misses windows p n hw h fresh only none in
+      cond_off (chosen_at windows 1 p n).0 true (struck_after windows 1 p n) no
+      ∙ struck-zero-bits windows p n hw fresh only none)
+
+-- ============================================================================
+-- Part 4: Visible line under `woven_dot` (arbitrary `own : ℕ → Cart → Cart`)
+-- ============================================================================
+
+-- What a visible line needs at dot 0 or 1 to run cleanly and keep its invariants on the next line.
+abbrev LineReady : Ppu → Type 0
+LineReady p =
+  (p.dot ≤ 1)
+  × (p.scanline < 240)
+  × (p.rendering_active ≡ true)
+  × (settled p ≡ true)
+  × (p.vblank ≡ false)
+  × (p.sprite_overflow_pending ≡ false)
+  × (p.oam_addr ≡ 0)
+  × (p.spr.oam2_addr ≡ 0)
+  × (p.spr.oam2_overflow ≡ false)
+  × (p.spr.counting_reset_pending ≡ false)
+  × Fresh p
+  × OnlyFirst p
+  × (length p.spr.secondary_oam ≡ 32)
+  × (length p.pixel.out ≡ 2)
+  × (length p.spr.is_zero ≡ 8)
+
+-- `Starts` with calm flags and array lengths implies `LineReady`.
+pub starts_line_ready :
+  (p : Ppu) → Starts p → p.vblank ≡ false → p.sprite_overflow_pending ≡ false →
+  Sized (shots_of p) → length p.spr.secondary_oam ≡ 32 → length p.pixel.out ≡ 2 → length p.spr.is_zero ≡ 8 →
+  LineReady p
+starts_line_ready p s hv ho hsz h32 h2 h8 =
+  let ready = start_is_ready p s.5 s.4 s.2 h32 h2 in
+  (s.0, s.1, s.2, s.4, hv, ho, ready.3, ready.4, ready.5, ready.2,
+   start_is_fresh p s.5 hsz, start_has_one_zero p s.5, h32, h2, h8)
+
+-- ---- Phase 1: Dots 1..256 under `woven_dot` ----
+
+unfoldable woven-fetch : (ℕ → Cart → Cart) → ℕ → ℕ → Ppu → Cart → (Ppu × Cart)
+woven-fetch _ zero _ ppu c = (ppu, c)
+woven-fetch own (suc n) dot ppu c =
+  let r = fetch_dot ppu dot (own 0 c) in
+  woven-fetch (λ k. own (suc k)) n (dot + 1) r.0 r.1
+
+clear-in-chip : (p e : Ppu) (d : ℕ) → let q = spr_clear_step (chip p p.dot e p p) d in q ≡ chip p p.dot q p p
+unfolding spr_clear_body
+clear-in-chip p e d =
+  let a = chip p p.dot e p p in
+  let show = record a { spr = record a.spr { oam_read_latch = 255 } } in
+  let wipe = spr_inc_oam2_addr (record a { spr = record a.spr {
+    secondary_oam = set a.spr.secondary_oam (bit_and a.spr.oam2_addr 31) 255;
+    oam_read_latch = 255;
+  } }) in
+  let fin : Ppu → Ppu = λ q.
+    let p2 = record q { spr = record q.spr { eval_copy_step = 0; eval_end = false } } in
+    cond (eqb d 64) (spr_restart_secondary p2) p2 in
+  let ok : Ppu → Type 0 = λ q. let r = record a { spr = q.spr } in r ≡ chip p p.dot r p p in
+  cond_holds (λ (q : Ppu). ok (fin q)) (eqb (bit_and d 1) 1) show wipe
+    (cond_holds ok (eqb d 64) _ _ refl refl)
+    (cond_holds ok (eqb d 64) _ _ refl refl)
+
+eval-in-chip : (p e : Ppu) (d : ℕ) → let q = spr_eval_step (chip p p.dot e p p) d in q ≡ chip p p.dot q p p
+unfolding spr_eval_body
+eval-in-chip p e d =
+  let a = chip p p.dot e p p in
+  let ok : Ppu → Type 0 = λ q. let r = spr_only a q in r ≡ chip p p.dot r p p in
+  let judged = a.spr.oam_read_latch in
+  let at = bit_and a.spr.oam2_addr 31 in
+  let shows = a.spr.oam2_overflow || a.spr.eval_end in
+  let hit = eqb a.spr.eval_copy_step 0 && not a.spr.eval_end && spr_in_range p.scanline judged p.ctrl_out in
+  let copies = hit || not (eqb a.spr.eval_copy_step 0) in
+  let p1 = record a { spr = record a.spr {
+    oam_read_latch = cond shows (get_or a.spr.secondary_oam at 0) judged;
+    secondary_oam = cond shows a.spr.secondary_oam (set a.spr.secondary_oam at judged);
+    sprite0_in_next = cond (eqb d 66) hit a.spr.sprite0_in_next;
+  } } in
+  let step : Ppu → Ppu = λ q. spr_step_addr (record q { spr = record q.spr { eval_copies = copies } }) copies in
+  let fin : Ppu → Ppu = λ q. cond (eqb d 256) (spr_restart_secondary (spr_close_eval (step q) true)) (step q) in
+  cond_holds ok (eqb (bit_and d 1) 1) _ _ refl
+    (cond_holds (λ q. ok (fin q)) copies (spr_copy_step p1) p1
+      (cond_holds ok (eqb d 256) _ _ refl refl)
+      (cond_holds ok (eqb d 256) _ _ refl refl))
+
+judge-in-chip : (p e : Ppu) (d : ℕ) → let q = judge_dot (chip p p.dot e p p) d in q ≡ chip p p.dot q p p
+judge-in-chip p e d =
+  let a = chip p p.dot e p p in
+  let r = raise a in
+  let step : spr_visible_step r d ≡ chip p p.dot (spr_visible_step r d) p p =
+    cond_holds (λ x. spr_only r x ≡ chip p p.dot (spr_only r x) p p) (leb d 64) _ _
+      (clear-in-chip p (raise e) d)
+      (eval-in-chip p (raise e) d) in
+  let q1 = spr_visible_step r d in
+  cond_holds (λ x. x ≡ chip p p.dot x p p) (eqb (bit_and d 7) 2)
+    (spr_latch_row q1 a.spr.oam_read_latch (not (eqb a.spr.eval_copy_step 0))) q1
+    (ap (λ x. spr_latch_row x a.spr.oam_read_latch (not (eqb a.spr.eval_copy_step 0))) step
+     ∙ ap (λ x. chip p p.dot (spr_latch_row x a.spr.oam_read_latch (not (eqb a.spr.eval_copy_step 0))) p p) (sym step))
+    step
+
+woven-units-from :
+  (own : ℕ → Cart → Cart) (n : ℕ) (p e f s : Ppu) (d : ℕ) (c : Cart) (vid : Video) →
+  p.scanline < 240 → 1 ≤ d → d + n ≤ 257 → (eqb d 1 && e.spr.counting_reset_pending) ≡ false →
+  e ≡ chip p p.dot e p p → f ≡ chip p p.dot p f p → s ≡ chip p p.dot p p s →
+  let r = woven-fetch own n d f c in
+  let w = paint_dots (λ j. window_of (woven-fetch own j d f c).0) n d s vid in
+  woven_dot own n (chip p d e f s) c vid ≡ (chip p (d + n) (judge_dots n d e) r.0 w.0, r.1, w.1)
+unfolding woven_dot woven-fetch sprite_dots paint_dots
+woven-units-from _ zero p e f s d c vid _ _ _ _ _ _ _ =
+  let same : d ≡ d + zero = omega in
+  λ i. (chip p (same i) e f s, c, vid)
+woven-units-from own (suc n) p e f s d c vid hl h1 h2 hr he hf hs =
+  let c0 = own 0 c in
+  let r = fetch_dot f d c0 in
+  let w = paint_dot (window_of f) s d vid in
+  let e1 = judge_dot e d in
+  let one : ppu_dot (chip p d e f s) c0 vid ≡ (chip p (d + 1) e1 r.0 w.0, r.1, w.1) =
+    picture_dot p e f s d c0 vid hl h1 (omega (h2)) hr
+    ∙ (λ i.
+        let x = fetch_dot (sym hf i) d c0 in
+        let y = paint_dot (window_of f) (sym hs i) d vid in
+        (chip p (d + 1) (judge_dot (sym he i) d) x.0 y.0, x.1, y.1)) in
+  let he1 : e1 ≡ chip p p.dot e1 p p =
+    ap (λ x. judge_dot x d) he
+    ∙ judge-in-chip p e d
+    ∙ ap (λ x. chip p p.dot (judge_dot x d) p p) (sym he) in
+  let hf1 : r.0 ≡ chip p p.dot p r.0 p =
+    ap (λ x. (fetch_dot x d c0).0) hf
+    ∙ ap (λ (x : Ppu × Cart). x.0) (fetched_in_chip p p f p p.dot d c0)
+    ∙ ap (λ x. chip p p.dot p (fetch_dot x d c0).0 p) (sym hf) in
+  let painted1 : Ppu → Ppu = λ x. (paint_dot (window_of f) x d vid).0 in
+  let hs1 : w.0 ≡ chip p p.dot p p w.0 =
+    ap painted1 hs ∙ ap (λ x. chip p p.dot p p (painted1 x)) (sym hs) in
+  let not1 : eqb (d + 1) 1 ≡ false = eqb_no (d + 1) 1 (λ q. omega (q, h1)) in
+  let hr1 : (eqb (d + 1) 1 && e1.spr.counting_reset_pending) ≡ false =
+    λ i. not1 i && e1.spr.counting_reset_pending in
+  let rest = woven-units-from (λ k. own (suc k)) n p e1 r.0 w.0 (d + 1) r.1 w.1 hl (omega (h1)) (omega (h2)) hr1 he1 hf1 hs1 in
+  let same : d + 1 + n ≡ d + suc n = omega in
+  let r1 = woven-fetch (λ k. own (suc k)) n (d + 1) r.0 r.1 in
+  let w1 = paint_dots (λ j. window_of (woven-fetch (λ k. own (suc k)) j (d + 1) r.0 r.1).0) n (d + 1) w.0 w.1 in
+  ap (λ (x : Ppu × Cart × Video). woven_dot (λ k. own (suc k)) n x.0 x.1 x.2) one
+  ∙ rest
+  ∙ (λ i. (chip p (same i) (judge_dots n (d + 1) e1) r1.0 w1.0, r1.1, w1.1))
+
+look-at-all-len : (k n : ℕ) (p : Ppu) (f : ℕ × List ℕ) → length (look_at_all k n p f).1 ≡ length f.1
+unfolding look_at_all
+look-at-all-len zero _ _ _ = refl
+look-at-all-len (suc k) n p f =
+  let place = 4 * f.0 in
+  let l = set f.1 place (get_or p.oam (4 * n) 0) in
+  let step : length (look_at p n f).1 ≡ length f.1 =
+    cond_holds (λ (r : ℕ × List ℕ). length r.1 ≡ length f.1) (on_line p n) _ _
+      (length-set _ (place + 3) _ ∙ length-set _ (place + 2) _ ∙ length-set _ (place + 1) _ ∙ length-set f.1 place _)
+      (length-set f.1 place _) in
+  look-at-all-len k (n + 1) p (look_at p n f) ∙ step
+
+-- ---- Phase 2: Dots 257..320 under `woven_dot` ----
+
+abbrev FetchReady : Ppu → ℕ → ℕ → Bool → Bool → List ℕ → ℕ → ℕ → Region → Bool → Type 0
+FetchReady q line dot hit over oam ctrl mask reg s0 =
+  (settled q ≡ true)
+  × (q.rendering_active ≡ true)
+  × (q.scanline ≡ line)
+  × (q.dot ≡ dot)
+  × (q.vblank ≡ false)
+  × (q.sprite_overflow_pending ≡ false)
+  × (q.sprite0_hit ≡ hit)
+  × (q.sprite_overflow ≡ over)
+  × (q.oam ≡ oam)
+  × (q.ctrl_out ≡ ctrl)
+  × (q.mask_out ≡ mask)
+  × (q.region ≡ reg)
+  × (q.spr.eval_copy_step ≡ 0)
+  × (q.spr.counting_reset_pending ≡ false)
+  × (q.spr.sprite0_in_next ≡ s0)
+  × OnlyFirst q
+  × (length q.spr.secondary_oam ≡ 32)
+  × (length q.pixel.out ≡ 2)
+  × Sized (shots_of q)
+  × (length q.spr.is_zero ≡ 8)
+
+-- `pixel_advance` at dots 257..260 keeps `sprite0_hit` unchanged (column 255 never hits) and `pixel.out` of length 2.
+advance-late-keeps :
+  (x : Ppu) (d : ℕ) → 257 ≤ d → length x.pixel.out ≡ 2 →
+  let y = pixel_advance x d in
+  (y.sprite0_hit ≡ x.sprite0_hit) × (y.spr ≡ x.spr) × (length y.pixel.out ≡ 2)
+  × (y.pixel.fine_x ≡ x.pixel.fine_x) × (y.pixel.mask ≡ x.pixel.mask) × (y.pixel.own ≡ x.pixel.own)
+advance-late-keeps x d hd h2 =
+  let p1 = pixel_colored x in
+  let inside = leb 2 d && leb d 257 in
+  let hit_kept : (cond inside (pixel_choose p1 (d - 2)) (p1, 0)).0.sprite0_hit ≡ x.sprite0_hit =
+    elim_bool (eqb d 257)
+      (λ e.
+        let at257 : d ≡ 257 = (eqb-eq-true_iff d 257).0 e in
+        let back = pixel_background p1 255 in
+        let front = pixel_sprite p1 255 in
+        let no : (not (eqb back 0) && not (eqb (bit_and front 32) 0) && false) ≡ false =
+          and_false (not (eqb back 0) && not (eqb (bit_and front 32) 0)) in
+        ap (λ m. (cond (leb 2 m && leb m 257) (pixel_choose p1 (m - 2)) (p1, 0)).0.sprite0_hit) at257
+        ∙ ap (λ b. cond b true x.sprite0_hit) no)
+      (λ e.
+        let gt : 257 < d = omega (hd, (eqb-eq-false_iff d 257).0 e) in
+        let off : inside ≡ false = ap (λ b. leb 2 d && b) (leb_no d 257 gt) ∙ and_false (leb 2 d) in
+        ap (λ b. (cond b (pixel_choose p1 (d - 2)) (p1, 0)).0.sprite0_hit) off) in
+  let spr_kept : (cond inside (pixel_choose p1 (d - 2)) (p1, 0)).0.spr ≡ x.spr =
+    cond_holds (λ (r : Ppu × ℕ). r.0.spr ≡ x.spr) inside (pixel_choose p1 (d - 2)) (p1, 0) refl refl in
+  let len_kept : length (set (cond inside (pixel_choose p1 (d - 2)) (p1, 0)).0.pixel.out 1 (cond inside (pixel_choose p1 (d - 2)) (p1, 0)).1) ≡ 2 =
+    length-set _ 1 _
+    ∙ cond_holds (λ (r : Ppu × ℕ). length r.0.pixel.out ≡ 2) inside (pixel_choose p1 (d - 2)) (p1, 0)
+        (length-set x.pixel.out 0 _ ∙ h2) (length-set x.pixel.out 0 _ ∙ h2) in
+  let fx_kept : (cond inside (pixel_choose p1 (d - 2)) (p1, 0)).0.pixel.fine_x ≡ x.pixel.fine_x =
+    cond_holds (λ (r : Ppu × ℕ). r.0.pixel.fine_x ≡ x.pixel.fine_x) inside (pixel_choose p1 (d - 2)) (p1, 0) refl refl in
+  let mk_kept : (cond inside (pixel_choose p1 (d - 2)) (p1, 0)).0.pixel.mask ≡ x.pixel.mask =
+    cond_holds (λ (r : Ppu × ℕ). r.0.pixel.mask ≡ x.pixel.mask) inside (pixel_choose p1 (d - 2)) (p1, 0) refl refl in
+  let own_kept : (cond inside (pixel_choose p1 (d - 2)) (p1, 0)).0.pixel.own ≡ x.pixel.own =
+    cond_holds (λ (r : Ppu × ℕ). r.0.pixel.own ≡ x.pixel.own) inside (pixel_choose p1 (d - 2)) (p1, 0) refl refl in
+  (hit_kept, spr_kept, len_kept, fx_kept, mk_kept, own_kept)
+
+-- One sprite-fetch dot (257..320) preserves `FetchReady`, sets `oam_addr = 0`, and on dot 257 sets `is_zero[0] = s0`.
+sprite-fetch-dot-keeps :
+  (q : Ppu) (c : Cart) (vid : Video) (line d : ℕ) (hit over : Bool) (oam : List ℕ) (ctrl mask : ℕ)
+  (reg : Region) (s0 : Bool) →
+  line < 240 → 257 ≤ d → d ≤ 320 →
+  FetchReady q line d hit over oam ctrl mask reg s0 →
+  let q1 = (ppu_dot q c vid).0 in
+  FetchReady q1 line (d + 1) hit over oam ctrl mask reg s0
+  × (q1.oam_addr ≡ 0)
+  × (d ≡ 257 → get_or q1.spr.is_zero 0 false ≡ s0)
+  × (257 < d → get_or q1.spr.is_zero 0 false ≡ get_or q.spr.is_zero 0 false)
+unfolding ppu_visible_body pixel_step_body ppu_sprite_fetch_body spr_fetch_body spr_fetch_oam_body spr_pattern_body bg_names_ale_body bg_ale_body bg_read_body
+sprite-fetch-dot-keeps q c vid line d hit over oam ctrl mask reg s0 hline hd1 hd2 hr =
+  let hs = hr.0 in
+  let on = hr.1 in
+  let hl = hr.2 in
+  let hdot = hr.3 in
+  let hv = hr.4 in
+  let ho = hr.5 in
+  let hhit = hr.6 in
+  let hover = hr.7 in
+  let hoam = hr.8 in
+  let hctrl = hr.9 in
+  let hmask = hr.10 in
+  let hreg = hr.11 in
+  let hecs = hr.12 in
+  let hcrp = hr.13 in
+  let hs0 = hr.14 in
+  let honly = hr.15 in
+  let h32 = hr.16 in
+  let h2 = hr.17 in
+  let hsz = hr.18 in
+  let h8 = hr.19 in
+  let start : q ≡ chip q d q q q = settled_is_chip q hs on ∙ (λ i. chip q (hdot i) q q q) in
+  let x = chip q d (raise q) q q in
+  let no_pend : raise q ≡ q = λ i. record q { sprite_overflow = cond (ho i) true q.sprite_overflow; sprite_overflow_pending = sym ho i } in
+  let s0_step = cond (leb d 260) (pixel_advance x d) x in
+  let not0 : eqb d 0 ≡ false = eqb_no d 0 (λ e. omega (e, hd1)) in
+  let not256 : leb d 256 ≡ false = leb_no d 256 (omega (hd1)) in
+  let in320 : leb d 320 ≡ true = leb_yes d 320 hd2 in
+  let adv = advance-late-keeps x d hd1 h2 in
+  let pa = pixel_advance x d in
+  let pix_adv : pixel_only x pa ≡ chip q d (raise q) q pa =
+    (λ i. record x {
+      sprite0_hit = pa.sprite0_hit;
+      spr = adv.1 i;
+      pixel = record pa.pixel { fine_x = adv.3 i; mask = adv.4 i; own = adv.5 i };
+    })
+    ∙ ap (λ sp. chip q d (raise q) q (record pa { spr = sp })) (sym adv.1) in
+  let f_raw = cond (leb d 260) (pixel_step x q.scanline d vid) (x, vid) in
+  let pix_eq : f_raw.0 ≡ chip q d (raise q) q s0_step =
+    elim_bool (leb d 260)
+      (λ e.
+        ap (λ (r : Ppu × Video). r.0) (cond_on (leb d 260) (pixel_step x q.scanline d vid) (x, vid) e)
+        ∙ (λ i. pixel_only x (cond (not256 i) (pixel_capture pa) pa))
+        ∙ pix_adv
+        ∙ ap (λ u. chip q d (raise q) q u) (sym (cond_on (leb d 260) pa x e)))
+      (λ e.
+        ap (λ (r : Ppu × Video). r.0) (cond_off (leb d 260) (pixel_step x q.scanline d vid) (x, vid) e)
+        ∙ ap (λ u. chip q d (raise q) q u) (sym (cond_off (leb d 260) pa x e))) in
+  let s0_hit : s0_step.sprite0_hit ≡ hit =
+    cond_holds (λ (u : Ppu). u.sprite0_hit ≡ hit) (leb d 260) (pixel_advance x d) x (adv.0 ∙ hhit) hhit in
+  let s0_spr : s0_step.spr ≡ x.spr =
+    cond_holds (λ (u : Ppu). u.spr ≡ x.spr) (leb d 260) (pixel_advance x d) x adv.1 refl in
+  let s0_out_len : length s0_step.pixel.out ≡ 2 =
+    cond_holds (λ (u : Ppu). length u.pixel.out ≡ 2) (leb d 260) (pixel_advance x d) x adv.2 h2 in
+  let y = chip q d (raise q) q s0_step in
+  let y0 = record y { oam_addr = 0 } in
+  let p1 = spr_fetch_oam y0 d in
+  let step_b = bit_and (d - 1) 7 in
+  let p1_props :
+      (p1.oam_addr ≡ 0) × (p1.sprite_overflow_pending ≡ false) × (p1.spr.eval_copy_step ≡ 0)
+      × (p1.spr.counting_reset_pending ≡ false) × (p1.spr.sprite0_in_next ≡ s0)
+      × (p1.spr.is_zero ≡ q.spr.is_zero) × (p1.spr.secondary_oam ≡ q.spr.secondary_oam)
+      × (p1.spr.addr_held ≡ 0) × (length p1.spr.x ≡ 8) × (p1.spr.active ≡ q.spr.active)
+      × (p1.spr.pat_lo ≡ q.spr.pat_lo) × (p1.spr.pat_hi ≡ q.spr.pat_hi)
+      × (p1.oam ≡ q.oam) =
+    let z_step : (not (eqb y0.spr.eval_copy_step 0) && eqb (bit_and d 1) 0) ≡ false =
+      ap (λ n. not (eqb n 0) && eqb (bit_and d 1) 0) hecs in
+    let byte = spr_secondary_byte y0 in
+    let s1 = record y0 { spr = record y0.spr { oam_read_latch = byte } } in
+    let s2 = cond (ltb step_b 3 || eqb step_b 7) (spr_inc_oam2_addr s1) s1 in
+    let slot = bit_and ((d - 1) / 8) 7 in
+    let e_p1 : p1 ≡ spr_only y0 (record s2 { spr = record s2.spr {
+          fetch_attr = cond (eqb step_b 2) (bit_and byte 227) s2.spr.fetch_attr;
+          attr = cond (eqb step_b 2) (set s2.spr.attr slot (bit_and byte 227)) s2.spr.attr;
+          x = cond (not (eqb step_b 2) && eqb step_b 3) (set s2.spr.x slot byte) s2.spr.x;
+        } }) =
+      ap (λ b. spr_only y0 (let u = cond b (spr_copy_step s1) s2 in
+        record u { spr = record u.spr {
+          fetch_attr = cond (eqb step_b 2) (bit_and byte 227) u.spr.fetch_attr;
+          attr = cond (eqb step_b 2) (set u.spr.attr slot (bit_and byte 227)) u.spr.attr;
+          x = cond (not (eqb step_b 2) && eqb step_b 3) (set u.spr.x slot byte) u.spr.x;
+        } })) z_step in
+    let c_s2 : (s2.oam_addr ≡ 0) × (s2.sprite_overflow_pending ≡ false)
+        × (s2.spr.eval_copy_step ≡ 0) × (s2.spr.counting_reset_pending ≡ false)
+        × (s2.spr.sprite0_in_next ≡ s0) × (s2.spr.is_zero ≡ q.spr.is_zero)
+        × (s2.spr.secondary_oam ≡ q.spr.secondary_oam) × (s2.spr.addr_held ≡ 0)
+        × (s2.spr.x ≡ q.spr.x) × (s2.spr.active ≡ q.spr.active)
+        × (s2.spr.pat_lo ≡ q.spr.pat_lo) × (s2.spr.pat_hi ≡ q.spr.pat_hi)
+        × (s2.oam ≡ q.oam) =
+      cond_holds (λ (u : Ppu).
+          (u.oam_addr ≡ 0) × (u.sprite_overflow_pending ≡ false)
+          × (u.spr.eval_copy_step ≡ 0) × (u.spr.counting_reset_pending ≡ false)
+          × (u.spr.sprite0_in_next ≡ s0) × (u.spr.is_zero ≡ q.spr.is_zero)
+          × (u.spr.secondary_oam ≡ q.spr.secondary_oam) × (u.spr.addr_held ≡ 0)
+          × (u.spr.x ≡ q.spr.x) × (u.spr.active ≡ q.spr.active)
+          × (u.spr.pat_lo ≡ q.spr.pat_lo) × (u.spr.pat_hi ≡ q.spr.pat_hi)
+          × (u.oam ≡ q.oam))
+        (ltb step_b 3 || eqb step_b 7) (spr_inc_oam2_addr s1) s1
+        (refl, refl, hecs, hcrp, hs0, ap (λ (st : SpriteState). st.is_zero) s0_spr, refl, refl,
+         ap (λ (st : SpriteState). st.x) s0_spr, ap (λ (st : SpriteState). st.active) s0_spr,
+         ap (λ (st : SpriteState). st.pat_lo) s0_spr, ap (λ (st : SpriteState). st.pat_hi) s0_spr, refl)
+        (refl, refl, hecs, hcrp, hs0, ap (λ (st : SpriteState). st.is_zero) s0_spr, refl, refl,
+         ap (λ (st : SpriteState). st.x) s0_spr, ap (λ (st : SpriteState). st.active) s0_spr,
+         ap (λ (st : SpriteState). st.pat_lo) s0_spr, ap (λ (st : SpriteState). st.pat_hi) s0_spr, refl) in
+    let x_len : length (cond (not (eqb step_b 2) && eqb step_b 3) (set s2.spr.x slot byte) s2.spr.x) ≡ 8 =
+      cond_holds (λ xs. length xs ≡ 8) (not (eqb step_b 2) && eqb step_b 3) (set s2.spr.x slot byte) s2.spr.x
+        (length-set s2.spr.x slot byte ∙ ap length c_s2.8 ∙ hsz.0) (ap length c_s2.8 ∙ hsz.0) in
+    subst (λ (u : Ppu).
+        (u.oam_addr ≡ 0) × (u.sprite_overflow_pending ≡ false) × (u.spr.eval_copy_step ≡ 0)
+        × (u.spr.counting_reset_pending ≡ false) × (u.spr.sprite0_in_next ≡ s0)
+        × (u.spr.is_zero ≡ q.spr.is_zero) × (u.spr.secondary_oam ≡ q.spr.secondary_oam)
+        × (u.spr.addr_held ≡ 0) × (length u.spr.x ≡ 8) × (u.spr.active ≡ q.spr.active)
+        × (u.spr.pat_lo ≡ q.spr.pat_lo) × (u.spr.pat_hi ≡ q.spr.pat_hi)
+        × (u.oam ≡ q.oam))
+      (sym e_p1)
+      (c_s2.0, c_s2.1, c_s2.2, c_s2.3, c_s2.4, c_s2.5, c_s2.6, c_s2.7, x_len, c_s2.9, c_s2.10, c_s2.11, c_s2.12) in
+  let p2 = record p1 { spr = record p1.spr {
+    is_zero = cond (eqb d 257) (set p1.spr.is_zero 0 p1.spr.sprite0_in_next) p1.spr.is_zero;
+  } } in
+  let slot = bit_and ((d - 1) / 8) 7 in
+  let low_a = spr_pattern_addr p2 in
+  let pat_addr = cond (ltb step_b 6) low_a (low_a + 8) in
+  let br = bg_bus_read p2 pat_addr c in
+  let pat_bits = cond (leb (sprite_height_nat br.0.ctrl_out) br.0.spr.fetch_row)
+    0
+    (cond (not (eqb (bit_and br.0.spr.fetch_attr 64) 0)) (reverse_bits br.2) br.2) in
+  let b_ale = bg_bus_ale p2 pat_addr c in
+  let b_rd : Ppu × Cart = (record br.0 { spr = record br.0.spr {
+    pat_lo = cond (eqb step_b 5) (set br.0.spr.pat_lo slot pat_bits) br.0.spr.pat_lo;
+    pat_hi = cond (eqb step_b 5) br.0.spr.pat_hi (set br.0.spr.pat_hi slot pat_bits);
+  } }, br.1) in
+  let meets = eqb d 257 && access_lands p2 in
+  let n_ale = bg_names_ale p2 c in
+  let n_rd = bg_names_read p2 c in
+  let s0_br : Ppu × Cart = (record n_ale.0 {
+    t = cond meets (bit_or (bit_and n_ale.0.t 31712) (bit_and (bit_and n_ale.0.v n_ale.0.t) 1055)) n_ale.0.t;
+  }, n_ale.1) in
+  let s1_br : Ppu × Cart = (record n_rd.0 { bg = record n_rd.0.bg { latch_nt = n_rd.2 } }, n_rd.1) in
+  let s3_br : Ppu × Cart = (n_rd.0, n_rd.1) in
+  let br3 : Ppu × Cart = cond (eqb step_b 3) s3_br (spr_fetch_pattern p2 d c) in
+  let br1 : Ppu × Cart = cond (eqb step_b 1) s1_br br3 in
+  let br2 : Ppu × Cart = cond (eqb step_b 2) n_ale br1 in
+  let sf = spr_fetch_step y0 d c in
+  let sf0 = sf.0 in
+  let sf_chip : ppu_tick_visible x d c vid ≡ (chip q d sf0 sf0 sf0, sf.1, f_raw.1) =
+    let P_sf : (Ppu × Cart) → Type 0 = λ res.
+      let u = fetch_only y0 res.0 in
+      line_only x (fetch_only y u) ≡ chip q d u u u in
+    let close_w : (w : Ppu) →
+        w.ciram ≡ q.ciram → w.t ≡ q.t → w.v_copy_delay ≡ 0 → w.read_buffer ≡ q.read_buffer →
+        w.ppudata_read_pending ≡ 0 → w.io_latch ≡ q.io_latch → w.latch_age ≡ q.latch_age →
+        w.bg.early ≡ q.bg.early → w.bg.was_on ≡ true → w.bg.next_access ≡ 0 →
+        w.oam ≡ q.oam → w.spr.addr_held ≡ 0 →
+        let u = fetch_only y0 w in
+        line_only x (fetch_only y u) ≡ chip q d u u u =
+      λ w hcir ht hvcd hrb hprp hiol hage hbe hbw hbna hoam_w hah i.
+        let u = fetch_only y0 w in
+        record x {
+          ciram = hcir i;
+          v = u.v;
+          t = ht i;
+          v_copy_delay = hvcd i;
+          read_buffer = hrb i;
+          addr_latch = u.addr_latch;
+          bus_data = u.bus_data;
+          ppudata_read_pending = hprp i;
+          io_latch = hiol i;
+          latch_age = hage i;
+          oam = hoam_w i;
+          oam_addr = u.oam_addr;
+          sprite_overflow_pending = u.sprite_overflow_pending;
+          sprite0_hit = u.sprite0_hit;
+          bg = record u.bg { early = hbe i; was_on = hbw i; next_access = hbna i };
+          spr = record u.spr { addr_held = hah i };
+          pixel = u.pixel;
+        } in
+    let s0_t : s0_br.0.t ≡ q.t =
+      ap (λ b. cond b (bit_or (bit_and q.t 31712) (bit_and (bit_and n_ale.0.v q.t) 1055)) q.t) (and_false (eqb d 257)) in
+    let pat_ok : P_sf (spr_fetch_pattern p2 d c) =
+      cond_holds (λ (res : Ppu × Cart). P_sf (fetch_only p2 res.0, res.1))
+        (eqb (bit_and step_b 1) 0) b_ale b_rd
+        (close_w (fetch_only p2 b_ale.0) refl refl refl refl refl refl refl refl refl refl p1_props.12 p1_props.7)
+        (close_w (fetch_only p2 b_rd.0) refl refl refl refl refl refl refl refl refl refl p1_props.12 p1_props.7) in
+    let all_ok : P_sf (spr_fetch_body y0 d c) =
+      cond_holds P_sf (eqb step_b 0) s0_br br2
+        (close_w s0_br.0 refl s0_t refl refl refl refl refl refl refl refl p1_props.12 p1_props.7)
+      (cond_holds P_sf (eqb step_b 2) n_ale br1
+        (close_w n_ale.0 refl refl refl refl refl refl refl refl refl refl p1_props.12 p1_props.7)
+      (cond_holds P_sf (eqb step_b 1) s1_br br3
+        (close_w s1_br.0 refl refl refl refl refl refl refl refl refl refl p1_props.12 p1_props.7)
+      (cond_holds P_sf (eqb step_b 3) s3_br (spr_fetch_pattern p2 d c)
+        (close_w s3_br.0 refl refl refl refl refl refl refl refl refl refl p1_props.12 p1_props.7)
+        pat_ok))) in
+    let vis_eq : ppu_tick_visible x d c vid ≡ (line_only x (fetch_only y sf0), sf.1, f_raw.1) =
+      ap (λ (r : Ppu × Cart × Video). (line_only x r.0, r.1, r.2))
+        (cond_off (eqb d 0) _ _ not0
+         ∙ cond_off (leb d 256) _ _ not256
+         ∙ cond_on (leb d 320) _ _ in320
+         ∙ (λ i. let r = ppu_tick_sprite_fetch (pix_eq i) d c in (r.0, r.1, f_raw.1))) in
+    vis_eq ∙ (λ i. (all_ok i, sf.1, f_raw.1)) in
+  let dot_eq : ppu_dot q c vid
+      ≡ (chip q (d + 1) (take_row q sf0 d) (owned (pixel_own_address q) (reloaded false d q.t sf0)) sf0,
+         sf.1, f_raw.1) =
+    ap (λ u. ppu_dot u c vid) start
+    ∙ visible_dot_reload q q q q sf0 sf0 sf0 d c sf.1 vid f_raw.1 (omega (hl, hline)) refl (omega (hd2)) sf_chip in
+  let sf_props :
+      (sf0.oam_addr ≡ 0) × (sf0.sprite_overflow_pending ≡ false) × (sf0.sprite_overflow ≡ over)
+      × (sf0.sprite0_hit ≡ hit) × (sf0.spr.eval_copy_step ≡ 0) × (sf0.spr.counting_reset_pending ≡ false)
+      × (sf0.spr.sprite0_in_next ≡ s0) × (sf0.spr.is_zero ≡ p2.spr.is_zero)
+      × (sf0.spr.secondary_oam ≡ q.spr.secondary_oam) × (length sf0.pixel.out ≡ 2)
+      × Sized (shots_of sf0) =
+    let K : Ppu → Type 0 = λ u.
+      (u.oam_addr ≡ 0) × (u.sprite_overflow_pending ≡ false) × (u.sprite_overflow ≡ over)
+      × (u.sprite0_hit ≡ hit) × (u.spr.eval_copy_step ≡ 0) × (u.spr.counting_reset_pending ≡ false)
+      × (u.spr.sprite0_in_next ≡ s0) × (u.spr.is_zero ≡ p2.spr.is_zero)
+      × (u.spr.secondary_oam ≡ q.spr.secondary_oam) × (length u.pixel.out ≡ 2)
+      × Sized (shots_of u) in
+    let base_sz : Sized (shots_of p2) =
+      (p1_props.8, ap length p1_props.9 ∙ hsz.1, ap length p1_props.10 ∙ hsz.2, ap length p1_props.11 ∙ hsz.3) in
+    let k_p2 : K p2 =
+      (p1_props.0, p1_props.1, ap (λ u. u.sprite_overflow) no_pend ∙ hover, s0_hit, p1_props.2, p1_props.3,
+       p1_props.4, refl, p1_props.6, s0_out_len, base_sz) in
+    let pat_k : K (fetch_only y0 (spr_fetch_pattern p2 d c).0) =
+      cond_holds (λ (res : Ppu × Cart). K (fetch_only y0 (fetch_only p2 res.0)))
+        (eqb (bit_and step_b 1) 0) b_ale b_rd k_p2
+        (p1_props.0, p1_props.1, ap (λ u. u.sprite_overflow) no_pend ∙ hover, s0_hit, p1_props.2, p1_props.3,
+         p1_props.4, refl, p1_props.6, s0_out_len,
+         (base_sz.0, base_sz.1,
+          cond_holds (λ xs. length xs ≡ 8) (eqb step_b 5) (set br.0.spr.pat_lo slot pat_bits) br.0.spr.pat_lo (length-set br.0.spr.pat_lo slot pat_bits ∙ base_sz.2) base_sz.2,
+          cond_holds (λ xs. length xs ≡ 8) (eqb step_b 5) br.0.spr.pat_hi (set br.0.spr.pat_hi slot pat_bits) base_sz.3 (length-set br.0.spr.pat_hi slot pat_bits ∙ base_sz.3))) in
+    cond_holds (λ (res : Ppu × Cart). K (fetch_only y0 res.0)) (eqb step_b 0) s0_br br2 k_p2
+    (cond_holds (λ (res : Ppu × Cart). K (fetch_only y0 res.0)) (eqb step_b 2) n_ale br1 k_p2
+    (cond_holds (λ (res : Ppu × Cart). K (fetch_only y0 res.0)) (eqb step_b 1) s1_br br3 k_p2
+    (cond_holds (λ (res : Ppu × Cart). K (fetch_only y0 res.0)) (eqb step_b 3) s3_br (spr_fetch_pattern p2 d c) k_p2 pat_k))) in
+  let q1 = chip q (d + 1) (take_row q sf0 d) (owned (pixel_own_address q) (reloaded false d q.t sf0)) sf0 in
+  let iz_eq : q1.spr.is_zero ≡ cond (eqb d 257) (set q.spr.is_zero 0 s0) q.spr.is_zero =
+    sf_props.7 ∙ (λ i. cond (eqb d 257) (set (p1_props.5 i) 0 (p1_props.4 i)) (p1_props.5 i)) in
+  let iz_only : OnlyFirst q1 = λ i hgt hlt.
+    ap (λ xs. get_or xs i false) iz_eq
+    ∙ cond_holds (λ xs. get_or xs i false ≡ false) (eqb d 257) (set q.spr.is_zero 0 s0) q.spr.is_zero
+        (get_or-set-ne q.spr.is_zero 0 i s0 false (λ e. omega (e, hgt)) ∙ honly i hgt hlt)
+        (honly i hgt hlt) in
+  let iz_len : length q1.spr.is_zero ≡ 8 =
+    ap length iz_eq
+    ∙ cond_holds (λ xs. length xs ≡ 8) (eqb d 257) (set q.spr.is_zero 0 s0) q.spr.is_zero
+        (length-set q.spr.is_zero 0 s0 ∙ h8) h8 in
+  let take_keeps :
+      (q1.oam_addr ≡ 0) × (q1.sprite_overflow_pending ≡ false) × (q1.sprite_overflow ≡ over)
+      × (q1.spr.eval_copy_step ≡ 0) × (q1.spr.counting_reset_pending ≡ false)
+      × (q1.spr.sprite0_in_next ≡ s0) × (q1.spr.secondary_oam ≡ q.spr.secondary_oam) =
+    cond_holds (λ (u : Ppu).
+        (u.oam_addr ≡ 0) × (u.sprite_overflow_pending ≡ false) × (u.sprite_overflow ≡ over)
+        × (u.spr.eval_copy_step ≡ 0) × (u.spr.counting_reset_pending ≡ false)
+        × (u.spr.sprite0_in_next ≡ s0) × (u.spr.secondary_oam ≡ q.spr.secondary_oam))
+      (eqb (bit_and d 7) 2)
+      (spr_latch_row sf0 q.spr.oam_read_latch (not (eqb q.spr.eval_copy_step 0))) sf0
+      (sf_props.0, sf_props.1, sf_props.2, sf_props.4, sf_props.5, sf_props.6, sf_props.8)
+      (sf_props.0, sf_props.1, sf_props.2, sf_props.4, sf_props.5, sf_props.6, sf_props.8) in
+  let at257 : d ≡ 257 → get_or q1.spr.is_zero 0 false ≡ s0 = λ e.
+    ap (λ xs. get_or xs 0 false) iz_eq
+    ∙ ap (λ b. get_or (cond b (set q.spr.is_zero 0 s0) q.spr.is_zero) 0 false) (eqb_yes d 257 e)
+    ∙ get_or-set_same q.spr.is_zero 0 s0 false (omega (h8)) in
+  let after257 : 257 < d → get_or q1.spr.is_zero 0 false ≡ get_or q.spr.is_zero 0 false = λ gt.
+    ap (λ xs. get_or xs 0 false) iz_eq
+    ∙ ap (λ b. get_or (cond b (set q.spr.is_zero 0 s0) q.spr.is_zero) 0 false) (eqb_no d 257 (λ e. omega (e, gt))) in
+  let result : FetchReady q1 line (d + 1) hit over oam ctrl mask reg s0
+      × (q1.oam_addr ≡ 0)
+      × (d ≡ 257 → get_or q1.spr.is_zero 0 false ≡ s0)
+      × (257 < d → get_or q1.spr.is_zero 0 false ≡ get_or q.spr.is_zero 0 false) =
+    ( (chip_settled q (d + 1) (take_row q sf0 d) (owned (pixel_own_address q) (reloaded false d q.t sf0)) sf0,
+       refl, hl, refl, hv, take_keeps.1, sf_props.3, take_keeps.2,
+       hoam, hctrl, hmask, hreg, take_keeps.3, take_keeps.4, take_keeps.5, iz_only,
+       ap length take_keeps.6 ∙ h32, sf_props.9, sf_props.10, iz_len)
+    , take_keeps.0
+    , at257
+    , after257
+    ) in
+  subst (λ (u : Ppu).
+      FetchReady u line (d + 1) hit over oam ctrl mask reg s0
+      × (u.oam_addr ≡ 0)
+      × (d ≡ 257 → get_or u.spr.is_zero 0 false ≡ s0)
+      × (257 < d → get_or u.spr.is_zero 0 false ≡ get_or q.spr.is_zero 0 false))
+    (sym (ap (λ (r : Ppu × Cart × Video). r.0) dot_eq)) result
+
+sprite-fetch-many :
+  (own : ℕ → Cart → Cart) (n : ℕ) (q : Ppu) (c : Cart) (vid : Video)
+  (line d : ℕ) (hit over : Bool) (oam : List ℕ) (ctrl mask : ℕ) (reg : Region) (s0 : Bool) →
+  line < 240 → 257 < d → d + n ≤ 321 →
+  FetchReady q line d hit over oam ctrl mask reg s0 →
+  q.oam_addr ≡ 0 → get_or q.spr.is_zero 0 false ≡ s0 →
+  let q1 = (woven_dot own n q c vid).0 in
+  FetchReady q1 line (d + n) hit over oam ctrl mask reg s0
+  × (q1.oam_addr ≡ 0) × (get_or q1.spr.is_zero 0 false ≡ s0)
+unfolding woven_dot
+sprite-fetch-many _ zero q _ _ line d hit over oam ctrl mask reg s0 _ _ _ hr ha hiz =
+  let e : d ≡ d + zero = omega in
+  (subst (λ k. FetchReady q line k hit over oam ctrl mask reg s0) e hr, ha, hiz)
+sprite-fetch-many own (suc n) q c vid line d hit over oam ctrl mask reg s0 hline hd hsum hr _ hiz =
+  let r = ppu_dot q (own 0 c) vid in
+  let one = sprite-fetch-dot-keeps q (own 0 c) vid line d hit over oam ctrl mask reg s0 hline (omega (hd)) (omega (hsum)) hr in
+  let rest = sprite-fetch-many (λ k. own (suc k)) n r.0 r.1 r.2 line (d + 1) hit over oam ctrl mask reg s0
+      hline (omega (hd)) (omega (hsum)) one.0 one.1 (one.3 hd ∙ hiz) in
+  let e : d + 1 + n ≡ d + suc n = omega in
+  (subst (λ k. FetchReady (woven_dot (λ j. own (suc j)) n r.0 r.1 r.2).0 line k hit over oam ctrl mask reg s0) e rest.0,
+   rest.1, rest.2)
+
+-- ---- Phase 3: Dots 321..336 under `woven_dot` ----
+
+abbrev TailReady : Ppu → ℕ → ℕ → Bool → Bool → List ℕ → ℕ → ℕ → Region → Bool → Type 0
+TailReady q line dot hit over oam ctrl mask reg s0 =
+  (settled q ≡ true)
+  × (q.rendering_active ≡ true)
+  × (q.scanline ≡ line)
+  × (q.dot ≡ dot)
+  × (q.vblank ≡ false)
+  × (q.sprite_overflow_pending ≡ false)
+  × (q.sprite0_hit ≡ hit)
+  × (q.sprite_overflow ≡ over)
+  × (q.oam ≡ oam)
+  × (q.ctrl_out ≡ ctrl)
+  × (q.mask_out ≡ mask)
+  × (q.region ≡ reg)
+  × (q.oam_addr ≡ 0)
+  × (q.spr.counting_reset_pending ≡ false)
+  × OnlyFirst q
+  × (get_or q.spr.is_zero 0 false ≡ s0)
+  × (length q.spr.secondary_oam ≡ 32)
+  × (length q.pixel.out ≡ 2)
+  × Sized (shots_of q)
+  × (length q.spr.is_zero ≡ 8)
+
+ahead-dot-keeps :
+  (q : Ppu) (c : Cart) (vid : Video) (line d : ℕ) (hit over : Bool) (oam : List ℕ)
+  (ctrl mask : ℕ) (reg : Region) (s0 : Bool) →
+  line < 240 → 321 ≤ d → d < 337 →
+  TailReady q line d hit over oam ctrl mask reg s0 →
+  TailReady (ppu_dot q c vid).0 line (d + 1) hit over oam ctrl mask reg s0
+ahead-dot-keeps q c vid line d hit over oam ctrl mask reg s0 hline hd1 hd2 hr =
+  let start : q ≡ chip q d q q q = settled_is_chip q hr.0 hr.1 ∙ (λ i. chip q (hr.3 i) q q q) in
+  let dot_eq = ap (λ u. ppu_dot u c vid) start
+      ∙ ahead_dot q (inl (omega (hr.2, hline))) d hd1 hd2 q q q c vid in
+  let e1 = sprite_dot peek_step (chip q q.dot q q q) d in
+  let no_pend : raise q ≡ q = λ i. record q { sprite_overflow = cond (hr.5 i) true q.sprite_overflow; sprite_overflow_pending = sym hr.5 i } in
+  let e1_props :
+      (e1.oam_addr ≡ 0) × (e1.sprite_overflow_pending ≡ false) × (e1.sprite_overflow ≡ over)
+      × (e1.spr.counting_reset_pending ≡ false) × (length e1.spr.secondary_oam ≡ 32) =
+    cond_holds (λ (u : Ppu).
+        (u.oam_addr ≡ 0) × (u.sprite_overflow_pending ≡ false) × (u.sprite_overflow ≡ over)
+        × (u.spr.counting_reset_pending ≡ false) × (length u.spr.secondary_oam ≡ 32))
+      (eqb (bit_and d 7) 2) _ _
+      (hr.12, refl, ap (λ u. u.sprite_overflow) no_pend ∙ hr.7, hr.13, hr.16)
+      (hr.12, refl, ap (λ u. u.sprite_overflow) no_pend ∙ hr.7, hr.13, hr.16) in
+  let q1 = chip q (d + 1) e1 (fetch_dot (chip q q.dot q q q) d c).0 q in
+  let res : TailReady q1 line (d + 1) hit over oam ctrl mask reg s0 =
+    (chip_settled q (d + 1) e1 (fetch_dot (chip q q.dot q q q) d c).0 q, refl, hr.2, refl, hr.4, e1_props.1, hr.6, e1_props.2,
+     hr.8, hr.9, hr.10, hr.11, e1_props.0, e1_props.3, hr.14, hr.15, e1_props.4, hr.17, hr.18, hr.19) in
+  subst (λ u. TailReady u line (d + 1) hit over oam ctrl mask reg s0)
+    (sym (ap (λ (r : Ppu × Cart × Video). r.0) dot_eq)) res
+
+ahead-many :
+  (own : ℕ → Cart → Cart) (n : ℕ) (q : Ppu) (c : Cart) (vid : Video)
+  (line d : ℕ) (hit over : Bool) (oam : List ℕ) (ctrl mask : ℕ) (reg : Region) (s0 : Bool) →
+  line < 240 → 321 ≤ d → d + n ≤ 337 →
+  TailReady q line d hit over oam ctrl mask reg s0 →
+  TailReady (woven_dot own n q c vid).0 line (d + n) hit over oam ctrl mask reg s0
+unfolding woven_dot
+ahead-many _ zero q _ _ line d hit over oam ctrl mask reg s0 _ _ _ hr =
+  let e : d ≡ d + zero = omega in
+  subst (λ k. TailReady q line k hit over oam ctrl mask reg s0) e hr
+ahead-many own (suc n) q c vid line d hit over oam ctrl mask reg s0 hline hd hsum hr =
+  let r = ppu_dot q (own 0 c) vid in
+  let one = ahead-dot-keeps q (own 0 c) vid line d hit over oam ctrl mask reg s0 hline hd (omega (hsum)) hr in
+  let rest = ahead-many (λ k. own (suc k)) n r.0 r.1 r.2 line (d + 1) hit over oam ctrl mask reg s0
+      hline (omega (hd)) (omega (hsum)) one in
+  let e : d + 1 + n ≡ d + suc n = omega in
+  subst (λ k. TailReady (woven_dot (λ j. own (suc j)) n r.0 r.1 r.2).0 line k hit over oam ctrl mask reg s0) e rest
+
+-- ---- Phase 4: Dots 337..340 under `woven_dot` ----
+
+unused-part :
+  (q : Ppu) (d : ℕ) (c : Cart) (vid : Video) →
+  337 ≤ d →
+  let x = chip q d (raise q) q q in
+  let u = bg_unused_nt_fetch x d c in
+  ppu_tick_visible x d c vid ≡ (chip q d (spr_show_secondary (raise q)) u.0 q, u.1, vid)
+unfolding ppu_visible_body ppu_prefetch_body bg_unused_body bg_names_ale_body bg_ale_body bg_read_body
+unused-part q d c vid hd =
+  let x = chip q d (raise q) q q in
+  let u = bg_unused_nt_fetch x d c in
+  let not0 : eqb d 0 ≡ false = eqb_no d 0 (λ e. omega (e, hd)) in
+  let not256 : leb d 256 ≡ false = leb_no d 256 (omega (hd)) in
+  let not320 : leb d 320 ≡ false = leb_no d 320 (omega (hd)) in
+  let not336 : leb d 336 ≡ false = leb_no d 336 (omega (hd)) in
+  let ok : (Ppu × Cart) → Type 0 = λ r.
+    line_only x (fetch_only x (record r.0 { spr = record r.0.spr { oam_read_latch = spr_secondary_byte r.0 } }))
+      ≡ chip q d (spr_show_secondary (raise q)) r.0 q in
+  let eq_p : ok u = cond_holds (λ (r : Ppu × Cart). ok (bus_only x r.0, r.1)) (eqb (bit_and d 1) 1) _ _ refl refl in
+  let pre_eq : ppu_tick_prefetch x d c
+      ≡ (fetch_only x (record u.0 { spr = record u.0.spr { oam_read_latch = spr_secondary_byte u.0 } }), u.1) =
+    ap (λ (r : Ppu × Cart). (fetch_only x (record r.0 { spr = record r.0.spr { oam_read_latch = spr_secondary_byte r.0 } }), r.1))
+      (cond_off (leb d 336) (bg_fetch_step (bg_shift x) d c) u not336) in
+  ap (λ (r : Ppu × Cart × Video). (line_only x r.0, r.1, r.2))
+    (cond_off (eqb d 0) _ _ not0
+     ∙ cond_off (leb d 256) _ _ not256
+     ∙ cond_off (leb d 320) _ _ not320
+     ∙ ap (λ (r : Ppu × Cart). (r.0, r.1, vid)) pre_eq)
+  ∙ (λ i. (eq_p i, u.1, vid))
+
+counted-in-chip :
+  (n i : ℕ) (p : Ppu) (d : ℕ) (e f s : Ppu) →
+  spr_counting_reset_steps n i (chip p d e f s) ≡ chip p d e f (spr_counting_reset_steps n i s)
+counted-in-chip zero _ _ _ _ _ _ = refl
+counted-in-chip (suc n) i p d e f s =
+  let act = eqb (get_or s.spr.x i 0) 0 in
+  counted-in-chip n (i + 1) p d e f (record s { spr = record s.spr { active = set s.spr.active i act } })
+
+more-lines : (r : Region) → 241 ≤ (region_timing r).lines_per_frame
+more-lines Ntsc = omega
+more-lines Pal = omega
+more-lines Dendy = omega
+
+end-337-338 :
+  (q : Ppu) (c : Cart) (vid : Video) (line d : ℕ) (hit over : Bool) (oam : List ℕ)
+  (ctrl mask : ℕ) (reg : Region) (s0 : Bool) →
+  line < 240 → 337 ≤ d → d < 339 →
+  TailReady q line d hit over oam ctrl mask reg s0 →
+  TailReady (ppu_dot q c vid).0 line (d + 1) hit over oam ctrl mask reg s0
+end-337-338 q c vid line d hit over oam ctrl mask reg s0 hline hd1 hd2 hr =
+  let start : q ≡ chip q d q q q = settled_is_chip q hr.0 hr.1 ∙ (λ i. chip q (hr.3 i) q q q) in
+  let x = chip q d (raise q) q q in
+  let u = bg_unused_nt_fetch x d c in
+  let no_pend : raise q ≡ q = λ i. record q { sprite_overflow = cond (hr.5 i) true q.sprite_overflow; sprite_overflow_pending = sym hr.5 i } in
+  let dot_eq = ap (λ w. ppu_dot w c vid) start
+      ∙ visible_dot_reload q q q q (spr_show_secondary (raise q)) u.0 q d c u.1 vid vid
+          (omega (hr.2, hline)) refl hd2 (unused-part q d c vid hd1) in
+  let e1 = take_row q (spr_show_secondary (raise q)) d in
+  let e1_props :
+      (e1.oam_addr ≡ 0) × (e1.sprite_overflow_pending ≡ false) × (e1.sprite_overflow ≡ over)
+      × (e1.spr.counting_reset_pending ≡ false) × (length e1.spr.secondary_oam ≡ 32) =
+    cond_holds (λ (w : Ppu).
+        (w.oam_addr ≡ 0) × (w.sprite_overflow_pending ≡ false) × (w.sprite_overflow ≡ over)
+        × (w.spr.counting_reset_pending ≡ false) × (length w.spr.secondary_oam ≡ 32))
+      (eqb (bit_and d 7) 2) _ _
+      (hr.12, refl, ap (λ w. w.sprite_overflow) no_pend ∙ hr.7, hr.13, hr.16)
+      (hr.12, refl, ap (λ w. w.sprite_overflow) no_pend ∙ hr.7, hr.13, hr.16) in
+  let q1 = chip q (d + 1) e1 (owned (pixel_own_address q) (reloaded false d q.t u.0)) q in
+  let res : TailReady q1 line (d + 1) hit over oam ctrl mask reg s0 =
+    (chip_settled q (d + 1) e1 (owned (pixel_own_address q) (reloaded false d q.t u.0)) q, refl, hr.2, refl, hr.4, e1_props.1, hr.6, e1_props.2,
+     hr.8, hr.9, hr.10, hr.11, e1_props.0, e1_props.3, hr.14, hr.15, e1_props.4, hr.17, hr.18, hr.19) in
+  subst (λ w. TailReady w line (d + 1) hit over oam ctrl mask reg s0)
+    (sym (ap (λ (r : Ppu × Cart × Video). r.0) dot_eq)) res
+
+end-339-340 :
+  (own : ℕ → Cart → Cart) (q : Ppu) (c : Cart) (vid : Video) (line : ℕ) (hit over : Bool) (oam : List ℕ)
+  (ctrl mask : ℕ) (reg : Region) (s0 : Bool) →
+  line < 240 →
+  TailReady q line 339 hit over oam ctrl mask reg s0 →
+  let q2 = (woven_dot own 2 q c vid).0 in
+  (q2.dot ≡ 0)
+  × (q2.scanline ≡ line + 1)
+  × (q2.rendering_active ≡ true)
+  × (settled q2 ≡ true)
+  × (q2.vblank ≡ false)
+  × (q2.sprite_overflow_pending ≡ false)
+  × (q2.sprite0_hit ≡ hit)
+  × (q2.sprite_overflow ≡ over)
+  × (q2.oam ≡ oam)
+  × (q2.ctrl_out ≡ ctrl)
+  × (q2.mask_out ≡ mask)
+  × (q2.region ≡ reg)
+  × (q2.oam_addr ≡ 0)
+  × (q2.spr.oam2_addr ≡ 0)
+  × (q2.spr.oam2_overflow ≡ false)
+  × (q2.spr.counting_reset_pending ≡ false)
+  × Fresh q2
+  × OnlyFirst q2
+  × (get_or q2.spr.is_zero 0 false ≡ s0)
+  × (length q2.spr.secondary_oam ≡ 32)
+  × (length q2.pixel.out ≡ 2)
+  × (length q2.spr.is_zero ≡ 8)
+unfolding woven_dot ppu_sprite_latch_body
+end-339-340 own q c vid line hit over oam ctrl mask reg s0 hline hr =
+  let c0 = own 0 c in
+  let start0 : q ≡ chip q 339 q q q = settled_is_chip q hr.0 hr.1 ∙ (λ i. chip q (hr.3 i) q q q) in
+  let x0 = chip q 339 (raise q) q q in
+  let u0 = bg_unused_nt_fetch x0 339 c0 in
+  let no_pend0 : raise q ≡ q = λ i. record q { sprite_overflow = cond (hr.5 i) true q.sprite_overflow; sprite_overflow_pending = sym hr.5 i } in
+  let e0 = awaits_restart (spr_show_secondary (raise q)) in
+  let f0 = owned (pixel_own_address q) u0.0 in
+  let follows0 : what_follows q 339 u0.1 false (chip q 339 (spr_show_secondary (raise q)) u0.0 q)
+      ≡ (chip q 339 e0 u0.0 q, u0.1) =
+    ap (λ w. ppu_open_bus (ppu_tick_sprite_latch w 339 q.spr.oam_read_latch (not (eqb q.spr.eval_copy_step 0)) q.oam_addr q.spr.oam2_addr) 339 u0.1)
+      (reload_is (chip q 339 (spr_show_secondary (raise q)) u0.0 q) 339 false refl refl refl)
+    ∙ bus_still (chip q 339 e0 u0.0 q) 339 u0.1 refl in
+  let adv0 = advance_in_line q.region (chip q 339 e0 f0 q) vid
+      (ap (λ b. (region_timing q.region).odd_frame_skip && q.odd_frame && b && eqb 339 ((region_timing q.region).dots_per_line - 2) && (true && q.skips_dot))
+         (eqb_no q.scanline (region_timing q.region).pre_render_line (λ e. omega (e, hr.2, hline, pre_is_late q.region)))
+       ∙ skip_needs_pre (region_timing q.region).odd_frame_skip q.odd_frame (eqb 339 ((region_timing q.region).dots_per_line - 2)) (true && q.skips_dot))
+      omega in
+  let q1 = chip q 340 e0 f0 q in
+  let dot0 : ppu_dot q c0 vid ≡ (q1, u0.1, vid) =
+    ap (λ w. ppu_dot w c0 vid) start0
+    ∙ visible_tick q q q q (spr_show_secondary (raise q)) u0.0 q e0 u0.0 q 339 c0 u0.1 vid vid
+        (omega (hr.2, hline)) (unused-part q 339 c0 vid omega) follows0
+    ∙ (λ i. (adv0.0 i, u0.1, adv0.1 i)) in
+  -- Dot 340
+  let c1 = own 1 u0.1 in
+  let hs1 : settled q1 ≡ true = chip_settled q 340 e0 f0 q in
+  let start1 : q1 ≡ chip q1 340 q1 q1 q1 = settled_is_chip q1 hs1 refl in
+  let x1 = chip q1 340 (raise q1) q1 q1 in
+  let u1 = bg_unused_nt_fetch x1 340 c1 in
+  let e1 = restarted (spr_show_secondary (raise q1)) in
+  let s1 = restart_shots q1 in
+  let f1 = owned (pixel_own_address q1) u1.0 in
+  let follows1 : what_follows q1 340 u1.1 false (chip q1 340 (spr_show_secondary (raise q1)) u1.0 q1)
+      ≡ (chip q1 340 e1 u1.0 s1, u1.1) =
+    let w0 = chip q1 340 (spr_show_secondary (raise q1)) u1.0 q1 in
+    ap (λ w. ppu_open_bus (ppu_tick_sprite_latch w 340 q1.spr.oam_read_latch (not (eqb q1.spr.eval_copy_step 0)) q1.oam_addr q1.spr.oam2_addr) 340 u1.1)
+      (reload_is w0 340 false refl refl refl)
+    ∙ ap (λ w. ppu_open_bus (spr_only w0 (record (spr_restart_secondary w) { spr = record (spr_restart_secondary w).spr { counting_reset_pending = false } })) 340 u1.1)
+        (counted-in-chip 8 0 q1 340 (spr_show_secondary (raise q1)) u1.0 q1)
+    ∙ bus_still (chip q1 340 e1 u1.0 s1) 340 u1.1 refl in
+  let nl = (q1.scanline + 1) % 65536 in
+  let goes_on : leb (region_timing q1.region).lines_per_frame nl ≡ false =
+    leb_no (region_timing q1.region).lines_per_frame nl (omega (hr.2, hline, more-lines q1.region)) in
+  let adv1 = advance_over_line q1.region false (chip q1 340 e1 f1 s1) vid refl goes_on in
+  let q2 = chip (record q1 { scanline = nl }) 0 e1 f1 s1 in
+  let dot1 : ppu_dot q1 c1 vid ≡ (q2, u1.1, vid) =
+    ap (λ w. ppu_dot w c1 vid) start1
+    ∙ visible_tick q1 q1 q1 q1 (spr_show_secondary (raise q1)) u1.0 q1 e1 u1.0 s1 340 c1 u1.1 vid vid
+        (omega (hr.2, hline)) (unused-part q1 340 c1 vid omega) follows1
+    ∙ (λ i. (adv1.0 i, u1.1, adv1.1 i)) in
+  let both : (woven_dot own 2 q c vid).0 ≡ q2 =
+    ap (λ (r : Ppu × Cart × Video). (ppu_dot r.0 (own 1 r.1) r.2).0) dot0
+    ∙ ap (λ (r : Ppu × Cart × Video). r.0) dot1 in
+  let nl_eq : nl ≡ line + 1 = omega (hr.2, hline) in
+  let fresh2 : Fresh q2 = restart_is_fresh q1 hr.18 in
+  let res :
+      (q2.dot ≡ 0) × (q2.scanline ≡ line + 1) × (q2.rendering_active ≡ true) × (settled q2 ≡ true)
+      × (q2.vblank ≡ false) × (q2.sprite_overflow_pending ≡ false) × (q2.sprite0_hit ≡ hit)
+      × (q2.sprite_overflow ≡ over) × (q2.oam ≡ oam) × (q2.ctrl_out ≡ ctrl) × (q2.mask_out ≡ mask)
+      × (q2.region ≡ reg) × (q2.oam_addr ≡ 0) × (q2.spr.oam2_addr ≡ 0) × (q2.spr.oam2_overflow ≡ false)
+      × (q2.spr.counting_reset_pending ≡ false) × Fresh q2 × OnlyFirst q2
+      × (get_or q2.spr.is_zero 0 false ≡ s0) × (length q2.spr.secondary_oam ≡ 32)
+      × (length q2.pixel.out ≡ 2) × (length q2.spr.is_zero ≡ 8) =
+    ( refl, nl_eq, refl, chip_settled (record q1 { scanline = nl }) 0 e1 f1 s1, hr.4, refl,
+      hr.6, ap (λ w. w.sprite_overflow) no_pend0 ∙ hr.7, hr.8, hr.9, hr.10, hr.11,
+      hr.12, refl, refl, refl, fresh2, hr.14, hr.15, hr.16, hr.17, hr.19 ) in
+  subst (λ u.
+      (u.dot ≡ 0) × (u.scanline ≡ line + 1) × (u.rendering_active ≡ true) × (settled u ≡ true)
+      × (u.vblank ≡ false) × (u.sprite_overflow_pending ≡ false) × (u.sprite0_hit ≡ hit)
+      × (u.sprite_overflow ≡ over) × (u.oam ≡ oam) × (u.ctrl_out ≡ ctrl) × (u.mask_out ≡ mask)
+      × (u.region ≡ reg) × (u.oam_addr ≡ 0) × (u.spr.oam2_addr ≡ 0) × (u.spr.oam2_overflow ≡ false)
+      × (u.spr.counting_reset_pending ≡ false) × Fresh u × OnlyFirst u
+      × (get_or u.spr.is_zero 0 false ≡ s0) × (length u.spr.secondary_oam ≡ 32)
+      × (length u.pixel.out ≡ 2) × (length u.spr.is_zero ≡ 8))
+    (sym both) res
+
+-- ---- Putting all 340 dots (dots 1..340) together for one visible line ----
+
+woven-line-from-1 :
+  (own : ℕ → Cart → Cart) (p : Ppu) (c : Cart) (vid : Video) →
+  LineReady p → p.dot ≡ 1 →
+  ((p.sprite0_hit ≡ true) ⊎ (zero_bits p ≡ 0)) →
+  ((p.sprite_overflow ≡ true) ⊎ (overflows 64 0 0 p ≡ false)) →
+  let q = (woven_dot own 340 p c vid).0 in
+  (q.dot ≡ 0)
+  × (q.scanline ≡ p.scanline + 1)
+  × (q.rendering_active ≡ true)
+  × (settled q ≡ true)
+  × (q.vblank ≡ false)
+  × (q.sprite_overflow_pending ≡ false)
+  × (q.sprite0_hit ≡ p.sprite0_hit)
+  × (q.sprite_overflow ≡ p.sprite_overflow)
+  × (q.oam ≡ p.oam)
+  × (q.ctrl_out ≡ p.ctrl_out)
+  × (q.mask_out ≡ p.mask_out)
+  × (q.region ≡ p.region)
+  × (q.oam_addr ≡ 0)
+  × (q.spr.oam2_addr ≡ 0)
+  × (q.spr.oam2_overflow ≡ false)
+  × (q.spr.counting_reset_pending ≡ false)
+  × Fresh q
+  × OnlyFirst q
+  × (get_or q.spr.is_zero 0 false ≡ spr_in_range p.scanline (get_or p.oam 0 0) p.ctrl_out)
+  × (length q.spr.secondary_oam ≡ 32)
+  × (length q.pixel.out ≡ 2)
+  × (length q.spr.is_zero ≡ 8)
+woven-line-from-1 own p c vid lr hdot hhit hover =
+  let same = settled_is_chip p lr.3 lr.2 in
+  let start : p ≡ chip p 1 p p p = same ∙ (λ i. chip p (hdot i) p p p) in
+  let r256 = woven-fetch own 256 1 p c in
+  let ws : ℕ → Window = λ j. window_of (woven-fetch own j 1 p c).0 in
+  let w256 = paint_dots ws 256 1 p vid in
+  let p256 : woven_dot own 256 p c vid ≡ (chip p 257 (judge_dots 256 1 p) r256.0 w256.0, r256.1, w256.1) =
+    ap (λ u. woven_dot own 256 u c vid) start
+    ∙ woven-units-from own 256 p p p p 1 c vid lr.1 omega omega lr.9 same same same in
+  let ev : judge_dots 256 1 p ≡ evaluated p =
+    evaluation p lr.3 lr.2 lr.6 lr.7 lr.8 lr.12 in
+  let wp : w256 ≡ painted ws 256 1 p vid = paint_dots_closed 256 1 ws p vid lr.13 in
+  let q257 = chip p 257 (evaluated p) r256.0 (painted ws 256 1 p vid).0 in
+  let eq257 : woven_dot own 256 p c vid ≡ (q257, r256.1, (painted ws 256 1 p vid).1) =
+    p256 ∙ (λ i. (chip p 257 (ev i) r256.0 (wp i).0, r256.1, (wp i).1)) in
+  let hit_kept : q257.sprite0_hit ≡ p.sprite0_hit =
+    elim hhit
+      [ inl h ↦ struck-stays ws 1 p 256 h ∙ sym h
+      | inr z ↦ struck-zero-bits ws p 256 (grind only (lr.3)) lr.10 lr.11 z
+      ] in
+  let over_kept : q257.sprite_overflow ≡ p.sprite_overflow =
+    elim hover
+      [ inl h ↦
+          ap (λ b. cond (overflows 64 0 0 p) true (cond p.sprite_overflow_pending true b)) h
+          ∙ ap (cond (overflows 64 0 0 p) true) (cond_same p.sprite_overflow_pending true)
+          ∙ cond_same (overflows 64 0 0 p) true
+          ∙ sym h
+      | inr z ↦
+          cond_off (overflows 64 0 0 p) true (cond p.sprite_overflow_pending true p.sprite_overflow) z
+          ∙ cond_off p.sprite_overflow_pending true p.sprite_overflow lr.5
+      ] in
+  let sec_len : length (found_on p).1 ≡ 32 =
+    look-at-all-len 64 0 p (0, replicate 32 255) ∙ length-replicate 32 255 in
+  let out_len : length q257.pixel.out ≡ 2 = pair_length p.pixel.out _ _ ∙ lr.13 in
+  let sz257 : Sized (shots_of q257) = sized_after 256 (shots_of p) lr.10.0 in
+  let s0 = on_line p 0 in
+  let fr257 : FetchReady q257 p.scanline 257 p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0 =
+    (chip_settled p 257 (evaluated p) r256.0 (painted ws 256 1 p vid).0, refl, refl, refl, lr.4, refl, hit_kept, over_kept,
+     refl, refl, refl, refl, refl, lr.9, refl, lr.11, sec_len, out_len, sz257, lr.14) in
+  -- Dot 257
+  let own257 : ℕ → Cart → Cart = λ k. own (256 + k) in
+  let d257 = ppu_dot q257 (own257 0 r256.1) (painted ws 256 1 p vid).1 in
+  let step257 = sprite-fetch-dot-keeps q257 (own257 0 r256.1) (painted ws 256 1 p vid).1
+      p.scanline 257 p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0 lr.1 omega omega fr257 in
+  -- Dots 258..320 (63 dots)
+  let own258 : ℕ → Cart → Cart = λ k. own257 (suc k) in
+  let d321 = woven_dot own258 63 d257.0 d257.1 d257.2 in
+  let step321 = sprite-fetch-many own258 63 d257.0 d257.1 d257.2
+      p.scanline 258 p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0
+      lr.1 omega omega step257.0 step257.1 (step257.2 refl) in
+  let fr321 = step321.0 in
+  let tr321 : TailReady d321.0 p.scanline 321 p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0 =
+    (fr321.0, fr321.1, fr321.2, fr321.3, fr321.4, fr321.5, fr321.6, fr321.7,
+     fr321.8, fr321.9, fr321.10, fr321.11, step321.1, fr321.13, fr321.15, step321.2,
+     fr321.16, fr321.17, fr321.18, fr321.19) in
+  -- Dots 321..336 (16 dots)
+  let own321 : ℕ → Cart → Cart = λ k. own258 (63 + k) in
+  let d337 = woven_dot own321 16 d321.0 d321.1 d321.2 in
+  let tr337 = ahead-many own321 16 d321.0 d321.1 d321.2
+      p.scanline 321 p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0
+      lr.1 omega omega tr321 in
+  -- Dots 337, 338
+  let own337 : ℕ → Cart → Cart = λ k. own321 (16 + k) in
+  let d338 = ppu_dot d337.0 (own337 0 d337.1) d337.2 in
+  let tr338 = end-337-338 d337.0 (own337 0 d337.1) d337.2
+      p.scanline 337 p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0 lr.1 omega omega tr337 in
+  let own338 : ℕ → Cart → Cart = λ k. own337 (suc k) in
+  let d339 = ppu_dot d338.0 (own338 0 d338.1) d338.2 in
+  let tr339 = end-337-338 d338.0 (own338 0 d338.1) d338.2
+      p.scanline 338 p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0 lr.1 omega omega tr338 in
+  -- Dots 339, 340
+  let own339 : ℕ → Cart → Cart = λ k. own338 (suc k) in
+  let res = end-339-340 own339 d339.0 d339.1 d339.2
+      p.scanline p.sprite0_hit p.sprite_overflow p.oam p.ctrl_out p.mask_out p.region s0 lr.1 tr339 in
+  let chain : woven_dot own 340 p c vid ≡ woven_dot own339 2 d339.0 d339.1 d339.2 =
+    woven_dot_add own 256 84 p c vid
+    ∙ ap (λ (r : Ppu × Cart × Video). woven_dot own257 84 r.0 r.1 r.2) eq257
+    ∙ woven_dot_suc own257 83 q257 r256.1 (painted ws 256 1 p vid).1
+    ∙ woven_dot_add own258 63 20 d257.0 d257.1 d257.2
+    ∙ woven_dot_add own321 16 4 d321.0 d321.1 d321.2
+    ∙ woven_dot_suc own337 3 d337.0 d337.1 d337.2
+    ∙ woven_dot_suc own338 2 d338.0 d338.1 d338.2 in
+  subst (λ u.
+      (u.dot ≡ 0) × (u.scanline ≡ p.scanline + 1) × (u.rendering_active ≡ true) × (settled u ≡ true)
+      × (u.vblank ≡ false) × (u.sprite_overflow_pending ≡ false) × (u.sprite0_hit ≡ p.sprite0_hit)
+      × (u.sprite_overflow ≡ p.sprite_overflow) × (u.oam ≡ p.oam) × (u.ctrl_out ≡ p.ctrl_out)
+      × (u.mask_out ≡ p.mask_out) × (u.region ≡ p.region) × (u.oam_addr ≡ 0) × (u.spr.oam2_addr ≡ 0)
+      × (u.spr.oam2_overflow ≡ false) × (u.spr.counting_reset_pending ≡ false) × Fresh u × OnlyFirst u
+      × (get_or u.spr.is_zero 0 false ≡ s0) × (length u.spr.secondary_oam ≡ 32)
+      × (length u.pixel.out ≡ 2) × (length u.spr.is_zero ≡ 8))
+    (sym (ap (λ (r : Ppu × Cart × Video). r.0) chain)) res
+
+-- One whole visible line from dot 0 or dot 1 (`341 - p.dot` dots).
+woven-line :
+  (own : ℕ → Cart → Cart) (p : Ppu) (c : Cart) (vid : Video) →
+  LineReady p →
+  ((p.sprite0_hit ≡ true) ⊎ (zero_bits p ≡ 0)) →
+  ((p.sprite_overflow ≡ true) ⊎ (overflows 64 0 0 p ≡ false)) →
+  let q = (woven_dot own (341 - p.dot) p c vid).0 in
+  (q.dot ≡ 0)
+  × (q.scanline ≡ p.scanline + 1)
+  × (q.rendering_active ≡ true)
+  × (settled q ≡ true)
+  × (q.vblank ≡ false)
+  × (q.sprite_overflow_pending ≡ false)
+  × (q.sprite0_hit ≡ p.sprite0_hit)
+  × (q.sprite_overflow ≡ p.sprite_overflow)
+  × (q.oam ≡ p.oam)
+  × (q.ctrl_out ≡ p.ctrl_out)
+  × (q.mask_out ≡ p.mask_out)
+  × (q.region ≡ p.region)
+  × (q.oam_addr ≡ 0)
+  × (q.spr.oam2_addr ≡ 0)
+  × (q.spr.oam2_overflow ≡ false)
+  × (q.spr.counting_reset_pending ≡ false)
+  × Fresh q
+  × OnlyFirst q
+  × (get_or q.spr.is_zero 0 false ≡ spr_in_range p.scanline (get_or p.oam 0 0) p.ctrl_out)
+  × (length q.spr.secondary_oam ≡ 32)
+  × (length q.pixel.out ≡ 2)
+  × (length q.spr.is_zero ≡ 8)
+woven-line own p c vid lr hhit hover =
+  elim_bool (eqb p.dot 0)
+    (λ e.
+      let d0 : p.dot ≡ 0 = (eqb-eq-true_iff p.dot 0).0 e in
+      let cnt : 341 - p.dot ≡ 341 = omega (d0) in
+      let a = bit_and (pt_addr p) 16383 in
+      let no_pend : raise p ≡ p = λ i. record p { sprite_overflow = cond (lr.5 i) true p.sprite_overflow; sprite_overflow_pending = sym lr.5 i } in
+      let p1 = chip p 1 (spr_show_secondary (raise p)) (asked_at a p) p in
+      let step0 : ppu_dot p (own 0 c) vid ≡ (p1, cart_ppu_addr (own 0 c) a, vid) =
+        sym (iter_dot_one p (own 0 c) vid) ∙ first_dot p (own 0 c) vid lr.3 lr.2 lr.1 d0 lr.9 in
+      let lr1 : LineReady p1 =
+        (omega, lr.1, refl, chip_settled p 1 (spr_show_secondary (raise p)) (asked_at a p) p, lr.4, refl, lr.6, lr.7, lr.8, lr.9,
+         lr.10, lr.11, lr.12, lr.13, lr.14) in
+      let ov_eq : p1.sprite_overflow ≡ p.sprite_overflow = ap (λ u. u.sprite_overflow) no_pend in
+      let hover1 : (p1.sprite_overflow ≡ true) ⊎ (overflows 64 0 0 p1 ≡ false) =
+        elim hover
+          [ inl h ↦ inl (ov_eq ∙ h)
+          | inr z ↦ inr (overflows-same 64 0 0 p1 p refl refl refl ∙ z)
+          ] in
+      let res = woven-line-from-1 (λ k. own (suc k)) p1 (cart_ppu_addr (own 0 c) a) vid lr1 refl hhit hover1 in
+      let chain : woven_dot own (341 - p.dot) p c vid
+          ≡ woven_dot (λ k. own (suc k)) 340 p1 (cart_ppu_addr (own 0 c) a) vid =
+        ap (λ n. woven_dot own n p c vid) cnt
+        ∙ woven_dot_suc own 340 p c vid
+        ∙ ap (λ (r : Ppu × Cart × Video). woven_dot (λ k. own (suc k)) 340 r.0 r.1 r.2) step0 in
+      let q = (woven_dot own (341 - p.dot) p c vid).0 in
+      let eq_q : (woven_dot (λ k. own (suc k)) 340 p1 (cart_ppu_addr (own 0 c) a) vid).0 ≡ q =
+        sym (ap (λ (r : Ppu × Cart × Video). r.0) chain) in
+      subst (λ u.
+          (u.dot ≡ 0) × (u.scanline ≡ p.scanline + 1) × (u.rendering_active ≡ true) × (settled u ≡ true)
+          × (u.vblank ≡ false) × (u.sprite_overflow_pending ≡ false) × (u.sprite0_hit ≡ p.sprite0_hit)
+          × (u.sprite_overflow ≡ p.sprite_overflow) × (u.oam ≡ p.oam) × (u.ctrl_out ≡ p.ctrl_out)
+          × (u.mask_out ≡ p.mask_out) × (u.region ≡ p.region) × (u.oam_addr ≡ 0) × (u.spr.oam2_addr ≡ 0)
+          × (u.spr.oam2_overflow ≡ false) × (u.spr.counting_reset_pending ≡ false) × Fresh u × OnlyFirst u
+          × (get_or u.spr.is_zero 0 false ≡ spr_in_range p.scanline (get_or p.oam 0 0) p.ctrl_out)
+          × (length u.spr.secondary_oam ≡ 32) × (length u.pixel.out ≡ 2) × (length u.spr.is_zero ≡ 8))
+        eq_q
+        (res.0, res.1, res.2, res.3, res.4, res.5, res.6, res.7 ∙ ov_eq, res.8, res.9, res.10, res.11,
+         res.12, res.13, res.14, res.15, res.16, res.17, res.18, res.19, res.20, res.21))
+    (λ e.
+      let d1 : p.dot ≡ 1 = omega (lr.0, (eqb-eq-false_iff p.dot 0).0 e) in
+      let cnt : 341 - p.dot ≡ 340 = omega (d1) in
+      let res = woven-line-from-1 own p c vid lr d1 hhit hover in
+      subst (λ u.
+          (u.dot ≡ 0) × (u.scanline ≡ p.scanline + 1) × (u.rendering_active ≡ true) × (settled u ≡ true)
+          × (u.vblank ≡ false) × (u.sprite_overflow_pending ≡ false) × (u.sprite0_hit ≡ p.sprite0_hit)
+          × (u.sprite_overflow ≡ p.sprite_overflow) × (u.oam ≡ p.oam) × (u.ctrl_out ≡ p.ctrl_out)
+          × (u.mask_out ≡ p.mask_out) × (u.region ≡ p.region) × (u.oam_addr ≡ 0) × (u.spr.oam2_addr ≡ 0)
+          × (u.spr.oam2_overflow ≡ false) × (u.spr.counting_reset_pending ≡ false) × Fresh u × OnlyFirst u
+          × (get_or u.spr.is_zero 0 false ≡ spr_in_range p.scanline (get_or p.oam 0 0) p.ctrl_out)
+          × (length u.spr.secondary_oam ≡ 32) × (length u.pixel.out ≡ 2) × (length u.spr.is_zero ≡ 8))
+        (sym (ap (λ n. (woven_dot own n p c vid).0) cnt)) res)
+
+-- ============================================================================
+-- Part 5: Visible-line 1-dot monotonicity (for intermediate dots `0 <= m < 341 - p.dot`)
+-- ============================================================================
+
+spr-shift-steps-hit :
+  (n i : ℕ) (p : Ppu) (on : Bool) → (spr_shift_steps n i p on).sprite0_hit ≡ p.sprite0_hit
+spr-shift-steps-hit zero _ _ _ = refl
+spr-shift-steps-hit (suc n) i p on =
+  let one : (spr_shift_one p i on).sprite0_hit ≡ p.sprite0_hit =
+    cond_holds (λ (u : Ppu). u.sprite0_hit ≡ p.sprite0_hit) (not (get_or p.spr.active i false)) _ _
+      refl
+      (cond_holds (λ (u : Ppu). u.sprite0_hit ≡ p.sprite0_hit) on _ _ refl refl) in
+  spr-shift-steps-hit n (i + 1) (spr_shift_one p i on) on ∙ one
+
+pixel-step-mono :
+  (p : Ppu) (y d : ℕ) (vid : Video) → p.sprite0_hit ≡ true → (pixel_step p y d vid).0.sprite0_hit ≡ true
+unfolding pixel_step_body
+pixel-step-mono p y d vid h =
+  let p1 = pixel_colored p in
+  let pa = pixel_advance p d in
+  let adv : pa.sprite0_hit ≡ true =
+    cond_holds (λ (r : Ppu × ℕ). r.0.sprite0_hit ≡ true) (leb 2 d && leb d 257)
+      (pixel_choose p1 (d - 2)) (p1, 0)
+      (ap (cond _ true) h ∙ cond_same _ true) h in
+  cond_holds (λ (u : Ppu). u.sprite0_hit ≡ true) (leb d 256)
+    (pixel_capture pa) pa
+    (spr-shift-steps-hit 8 0 (pixel_held pa) pa.rendering_active ∙ adv)
+    adv
+
+visible-dot-mono :
+  (p : Ppu) (c : Cart) (vid : Video) → p.scanline < 240 → p.dot < 341 →
+  let q = (ppu_dot p c vid).0 in
+  (q.vblank ≡ p.vblank)
+  × (q.region ≡ p.region)
+  × (p.sprite0_hit ≡ true → q.sprite0_hit ≡ true)
+  × (p.sprite_overflow ≡ true → q.sprite_overflow ≡ true)
+  × (q.scanline * 341 + q.dot ≡ p.scanline * 341 + p.dot + 1)
+  × (q.dot < 341)
+unfolding ppu_dot ppu_line_body ppu_visible_body ppu_picture_body
+visible-dot-mono p c vid hl hd =
+  let t = region_timing p.region in
+  let p0 = ppu_count_waits p in
+  let vis_ok : ltb p.scanline t.visible_lines ≡ true =
+    ap (ltb p.scanline) (visible_is p.region) ∙ ltb_yes p.scanline 240 hl in
+  let r_line = ppu_tick_line p0 p.scanline p.dot t c vid in
+  let e_dot = ppu_end_dot r_line.0 p.oam_addr r_line.1 in
+  let m_dot = (ppu_tick_mask (owned (pixel_own_address p) e_dot.0) e_dot.1).0 in
+  let vis = ppu_tick_visible p0 p.dot c vid in
+  let late = ltb 0 p0.ppudata_read_pending && not (ppu_is_rendering p0) in
+  let access = access_lands p0 in
+  let copying = not (eqb p0.spr.eval_copy_step 0) in
+  let step1 = ppu_tick_sprite_latch (ppu_reload_v vis.0 p.dot false access) p.dot p0.spr.oam_read_latch copying p0.oam_addr p0.spr.oam2_addr in
+  let f = ppu_finish late step1 vis.1 in
+  let o = ppu_open_bus f.0 p.dot f.1 in
+  let line_eq : r_line.0 ≡ dot_only p0 o.0 =
+    ap (λ (x : Ppu × Cart × Video). dot_only p0 x.0) (cond_on (ltb p.scanline t.visible_lines) _ _ vis_ok) in
+  let fin_keeps : (f.0.sprite0_hit ≡ step1.sprite0_hit) × (f.0.sprite_overflow ≡ step1.sprite_overflow) × (f.0.vblank ≡ step1.vblank) =
+    cond_holds (λ (x : Ppu × Cart). (x.0.sprite0_hit ≡ step1.sprite0_hit) × (x.0.sprite_overflow ≡ step1.sprite_overflow) × (x.0.vblank ≡ step1.vblank))
+      late (reg_finish_access step1 vis.1) (step1, vis.1)
+      (refl, refl, refl) (refl, refl, refl) in
+  let hit_mono : p.sprite0_hit ≡ true → vis.0.sprite0_hit ≡ true = λ h.
+    let em = pixel_step p0 p.scanline p.dot vid in
+    let em_hit : em.0.sprite0_hit ≡ true = pixel-step-mono p0 p.scanline p.dot vid h in
+    let p1_hit : (cond (eqb p.dot 1 && em.0.spr.counting_reset_pending) (spr_apply_counting_reset em.0) em.0).sprite0_hit ≡ true =
+      cond_holds (λ (u : Ppu). u.sprite0_hit ≡ true) (eqb p.dot 1 && em.0.spr.counting_reset_pending)
+        (spr_apply_counting_reset em.0) em.0 em_hit em_hit in
+    cond_holds (λ (x : Ppu × Cart × Video). x.0.sprite0_hit ≡ true) (eqb p.dot 0) _ _ h
+      (cond_holds (λ (x : Ppu × Cart × Video). x.0.sprite0_hit ≡ true) (leb p.dot 256) _ _
+        (cond_holds (λ (x : Ppu × Cart × Video). x.0.sprite0_hit ≡ true) p0.rendering_active _ _
+          p1_hit p1_hit)
+        (cond_holds (λ (x : Ppu × Cart × Video). x.0.sprite0_hit ≡ true) (leb p.dot 320) _ _
+          (cond_holds (λ (x : Ppu × Video). x.0.sprite0_hit ≡ true) (leb p.dot 260) _ _
+            em_hit h)
+          h)) in
+  let m_vbl : m_dot.vblank ≡ p.vblank = ap (λ u. u.vblank) line_eq ∙ fin_keeps.2 in
+  let m_hit : p.sprite0_hit ≡ true → m_dot.sprite0_hit ≡ true = λ h.
+    ap (λ u. u.sprite0_hit) line_eq ∙ fin_keeps.0 ∙ hit_mono h in
+  let m_over : p.sprite_overflow ≡ true → m_dot.sprite_overflow ≡ true = λ h.
+    ap (λ u. u.sprite_overflow) line_eq ∙ fin_keeps.1 ∙ ap (cond p.sprite_overflow_pending true) h ∙ cond_same p.sprite_overflow_pending true in
+  let hskip : skip_last_dot t m_dot ≡ false =
+    ap (λ b. t.odd_frame_skip && m_dot.odd_frame && b && eqb m_dot.dot (t.dots_per_line - 2) && (m_dot.rendering_active && m_dot.skips_dot))
+      (eqb_no p.scanline t.pre_render_line (λ e. omega (e, hl, pre_is_late p.region)))
+    ∙ skip_needs_pre t.odd_frame_skip m_dot.odd_frame (eqb m_dot.dot (t.dots_per_line - 2)) (m_dot.rendering_active && m_dot.skips_dot) in
+  let adv = advance_in_frame p.region m_dot r_line.2 hskip hd (omega (hl, hd, pre_in_frame p.region, pre_is_late p.region)) in
+  let q_eq : (ppu_dot p c vid).0 ≡ record m_dot { scanline = (p.scanline * 341 + p.dot + 1) / 341; dot = (p.scanline * 341 + p.dot + 1) % 341 } =
+    adv.0 in
+  ( ap (λ u. u.vblank) q_eq ∙ m_vbl
+  , ap (λ u. u.region) q_eq
+  , λ h. ap (λ u. u.sprite0_hit) q_eq ∙ m_hit h
+  , λ h. ap (λ u. u.sprite_overflow) q_eq ∙ m_over h
+  , ap (λ u. u.scanline * 341 + u.dot) q_eq ∙ omega
+  , omega (ap (λ u. u.dot) q_eq)
+  )
+
+visible-many-mono :
+  (own : ℕ → Cart → Cart) (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  p.scanline < 240 → p.dot < 341 → p.dot + n ≤ 341 →
+  let q = (woven_dot own n p c vid).0 in
+  (q.vblank ≡ p.vblank)
+  × (q.region ≡ p.region)
+  × (p.sprite0_hit ≡ true → q.sprite0_hit ≡ true)
+  × (p.sprite_overflow ≡ true → q.sprite_overflow ≡ true)
+  × (q.scanline * 341 + q.dot ≡ p.scanline * 341 + p.dot + n)
+  × (q.dot < 341)
+  × (p.dot + n < 341 → q.scanline ≡ p.scanline)
+unfolding woven_dot
+visible-many-mono _ zero p _ _ _ hd _ = (refl, refl, λ h. h, λ h. h, omega, hd, λ _. refl)
+visible-many-mono own (suc n) p c vid hl hd hn =
+  let r = ppu_dot p (own 0 c) vid in
+  let one = visible-dot-mono p (own 0 c) vid hl hd in
+  elim_bool (ltb (p.dot + 1) 341)
+    (λ e.
+      let lt341 : p.dot + 1 < 341 = (ltb-eq-true_iff (p.dot + 1) 341).0 e in
+      let sl1 : r.0.scanline ≡ p.scanline = omega (one.4, one.5, lt341) in
+      let d1 : r.0.dot ≡ p.dot + 1 = omega (one.4, one.5, sl1) in
+      let rest = visible-many-mono (λ k. own (suc k)) n r.0 r.1 r.2 (omega (sl1, hl)) one.5 (omega (d1, hn)) in
+      ( rest.0 ∙ one.0
+      , rest.1 ∙ one.1
+      , λ h. rest.2 (one.2 h)
+      , λ h. rest.3 (one.3 h)
+      , rest.4 ∙ omega (one.4)
+      , rest.5
+      , λ h. rest.6 (omega (d1, h)) ∙ sl1
+      ))
+    (λ e.
+      let ge341 : 341 ≤ p.dot + 1 = (ltb-eq-false_iff (p.dot + 1) 341).0 e in
+      let zn : n ≡ 0 = omega (ge341, hn) in
+      let eq0 : woven_dot (λ k. own (suc k)) n r.0 r.1 r.2 ≡ r =
+        ap (λ k. woven_dot (λ j. own (suc j)) k r.0 r.1 r.2) zn ∙ woven_dot_zero (λ j. own (suc j)) r.0 r.1 r.2 in
+      ( ap (λ (x : Ppu × Cart × Video). x.0.vblank) eq0 ∙ one.0
+      , ap (λ (x : Ppu × Cart × Video). x.0.region) eq0 ∙ one.1
+      , λ h. ap (λ (x : Ppu × Cart × Video). x.0.sprite0_hit) eq0 ∙ one.2 h
+      , λ h. ap (λ (x : Ppu × Cart × Video). x.0.sprite_overflow) eq0 ∙ one.3 h
+      , ap (λ (x : Ppu × Cart × Video). x.0.scanline * 341 + x.0.dot) eq0 ∙ omega (one.4, zn)
+      , omega (ap (λ (x : Ppu × Cart × Video). x.0.dot) eq0, one.5)
+      , λ h. absurd (omega (ge341, h))
+      ))
+
+-- Sandwich: if a monotone flag agrees at 0 and at `341 - p.dot`, it agrees at every `m <= 341 - p.dot`.
+flag-sandwich : (a b c : Bool) → (a ≡ true → b ≡ true) → (b ≡ true → c ≡ true) → c ≡ a → b ≡ a
+flag-sandwich true _ _ f _ _ = f refl
+flag-sandwich false true _ _ g h = absurd (true≢false (sym (g refl) ∙ h))
+flag-sandwich false false _ _ _ _ = refl
+
+-- ============================================================================
+-- Part 6: Blank lines (`240 <= scanline < pre_render_line`)
+-- ============================================================================
+
+blank-dot-keeps :
+  (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.sprite_overflow_pending ≡ false → p.vblank ≡ false →
+  240 ≤ p.scanline → p.scanline < (region_timing p.region).pre_render_line → p.dot < 341 →
+  (eqb p.scanline (region_timing p.region).vblank_start_line && eqb p.dot 1) ≡ false →
+  let q = (ppu_dot p c vid).0 in
+  (settled q ≡ true)
+  × (q.sprite_overflow_pending ≡ false)
+  × (q.vblank ≡ false)
+  × (q.sprite0_hit ≡ p.sprite0_hit)
+  × (q.sprite_overflow ≡ p.sprite_overflow)
+  × (q.region ≡ p.region)
+  × (q.scanline * 341 + q.dot ≡ p.scanline * 341 + p.dot + 1)
+  × (q.dot < 341)
+unfolding ppu_dot ppu_line_body bg_ale_body
+blank-dot-keeps p c vid hs ho hv h240 hpre hd hnotvbl =
+  let t = region_timing p.region in
+  let hc : p ≡ calm p = settled_is_calm p hs ho in
+  let p0 = calm p in
+  let not_vis : ltb p.scanline t.visible_lines ≡ false =
+    ap (ltb p.scanline) (visible_is p.region) ∙ ltb_no p.scanline 240 h240 in
+  let not_pre : eqb p.scanline t.pre_render_line ≡ false =
+    eqb_no p.scanline t.pre_render_line (λ e. omega (e, hpre)) in
+  let r_line = ppu_tick_line (ppu_count_waits p0) p.scanline p.dot t c vid in
+  let b = ppu_tick_blank p0 p.scanline p.dot t c in
+  let line_eq : r_line.0 ≡ dot_only p0 b.0 =
+    ap (λ (x : Ppu × Cart × Video). dot_only p0 x.0)
+      (cond_off (ltb p.scanline t.visible_lines) _ _ not_vis
+       ∙ cond_off (eqb p.scanline t.pre_render_line) _ _ not_pre) in
+  let ends = eqb p.scanline t.post_render_line && ltb p.dot 2 && p.rendering_active in
+  let idle_r = bg_idle_ale p0 c in
+  let e_dot = ppu_end_dot r_line.0 p.oam_addr r_line.1 in
+  let m_dot = (ppu_tick_mask (owned (pixel_own_address p0) e_dot.0) e_dot.1).0 in
+  let b_vbl : b.0.vblank ≡ false =
+    ap (λ k. cond (k && not p.suppress_vbl) true p.vblank) hnotvbl ∙ hv in
+  let m_props :
+      (settled m_dot ≡ true) × (m_dot.sprite_overflow_pending ≡ false) × (m_dot.vblank ≡ false)
+      × (m_dot.sprite0_hit ≡ p.sprite0_hit) × (m_dot.sprite_overflow ≡ p.sprite_overflow)
+      × (m_dot.region ≡ p.region) × (m_dot.scanline ≡ p.scanline) × (m_dot.dot ≡ p.dot) =
+    let eq_fx : eqb p.fine_x p.fine_x ≡ true = eqb_yes p.fine_x p.fine_x refl in
+    let eq_mk : eqb p.mask p.mask ≡ true = eqb_yes p.mask p.mask refl in
+    let wb : beq p.rendering_active p.rendering_active ≡ true = grind in
+    let mk_m : Ppu → Ppu = λ u.
+      (ppu_tick_mask (owned (pixel_own_address p0) (ppu_end_dot (dot_only p0 (record (fetch_only p0 u) {
+        vblanks = b.0.vblanks; vblank = b.0.vblank; suppress_vbl = b.0.suppress_vbl; oam_addr = b.0.oam_addr;
+      })) p.oam_addr c).0) c).0 in
+    let eq_on : settled (ppu_tick_mask (owned (pixel_own_address p0) (ppu_end_dot (dot_only p0 b.0) p.oam_addr c).0) c).0 ≡ true =
+      cond_holds (λ (u : Ppu). settled (mk_m u) ≡ true) (ends && eqb p.dot 0)
+        (spr_turn_rows idle_r.0 idle_r.0.oam_addr true) p0
+        (cond_holds (λ (u : Ppu). settled (mk_m u) ≡ true) p.oam_prerender_copy _ _
+          (λ i. wb i && eq_fx i && eq_mk i) (λ i. wb i && eq_fx i && eq_mk i))
+        (λ i. wb i && eq_fx i && eq_mk i) in
+    let b_pend : (dot_only p0 b.0).sprite_overflow_pending ≡ false =
+      cond_holds (λ (u : Ppu). u.sprite_overflow_pending ≡ false) (ends && eqb p.dot 0)
+        (spr_turn_rows idle_r.0 idle_r.0.oam_addr true) p0
+        (cond_holds (λ (u : Ppu). u.sprite_overflow_pending ≡ false) p.oam_prerender_copy _ _ refl refl)
+        refl in
+    ( ap (λ u. settled (ppu_tick_mask (owned (pixel_own_address p0) (ppu_end_dot u p.oam_addr c).0) c).0) line_eq ∙ eq_on
+    , ap (λ u. u.sprite_overflow_pending) line_eq ∙ b_pend
+    , ap (λ u. u.vblank) line_eq ∙ b_vbl
+    , ap (λ u. u.sprite0_hit) line_eq
+    , ap (λ u. u.sprite_overflow) line_eq
+    , refl, refl, refl
+    ) in
+  let hskip : skip_last_dot t m_dot ≡ false =
+    ap (λ k. t.odd_frame_skip && m_dot.odd_frame && k && eqb m_dot.dot (t.dots_per_line - 2) && (m_dot.rendering_active && m_dot.skips_dot))
+      (ap (λ l. eqb l t.pre_render_line) m_props.6 ∙ not_pre)
+    ∙ skip_needs_pre t.odd_frame_skip m_dot.odd_frame (eqb m_dot.dot (t.dots_per_line - 2)) (m_dot.rendering_active && m_dot.skips_dot) in
+  let hat : m_dot.scanline * 341 + m_dot.dot + 1 < lines_for p.region * 341 =
+    omega (m_props.6, m_props.7, hpre, hd, pre_in_frame p.region) in
+  let adv = advance_in_frame p.region m_dot r_line.2 hskip (omega (m_props.7, hd)) hat in
+  let q_eq : (ppu_dot p c vid).0 ≡ record m_dot { scanline = (p.scanline * 341 + p.dot + 1) / 341; dot = (p.scanline * 341 + p.dot + 1) % 341 } =
+    ap (λ u. (ppu_dot u c vid).0) hc ∙ adv.0 ∙ (λ i. record m_dot { scanline = (m_props.6 i * 341 + m_props.7 i + 1) / 341; dot = (m_props.6 i * 341 + m_props.7 i + 1) % 341 }) in
+  ( ap settled q_eq ∙ m_props.0
+  , ap (λ u. u.sprite_overflow_pending) q_eq ∙ m_props.1
+  , ap (λ u. u.vblank) q_eq ∙ m_props.2
+  , ap (λ u. u.sprite0_hit) q_eq ∙ m_props.3
+  , ap (λ u. u.sprite_overflow) q_eq ∙ m_props.4
+  , ap (λ u. u.region) q_eq ∙ m_props.5
+  , ap (λ u. u.scanline * 341 + u.dot) q_eq ∙ omega
+  , omega (ap (λ u. u.dot) q_eq)
+  )
+
+vbl-bounds : (r : Region) → (240 < (region_timing r).vblank_start_line) × ((region_timing r).vblank_start_line < (region_timing r).pre_render_line)
+vbl-bounds Ntsc = (omega, omega)
+vbl-bounds Pal = (omega, omega)
+vbl-bounds Dendy = (omega, omega)
+
+-- Blank dots either all strictly before `(vbl, 1)` or all strictly after `(vbl, 3)` (and before `pre_render_line`).
+blank-dots-walk :
+  (own : ℕ → Cart → Cart) (n m : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  settled p ≡ true → p.sprite_overflow_pending ≡ false → p.vblank ≡ false →
+  240 ≤ p.scanline → p.dot < 341 → m ≤ n →
+  let t = region_timing p.region in
+  let at = p.scanline * 341 + p.dot in
+  let vbl = t.vblank_start_line * 341 + 1 in
+  ((at + n ≤ vbl) ⊎ ((vbl + 3 ≤ at) × (at + n ≤ t.pre_render_line * 341))) →
+  let q = (woven_dot own m p c vid).0 in
+  (q.vblank ≡ false)
+  × (q.sprite0_hit ≡ p.sprite0_hit)
+  × (q.sprite_overflow ≡ p.sprite_overflow)
+  × (q.region ≡ p.region)
+  × (m < n → SafeDot q m n)
+unfolding woven_dot
+blank-dots-walk _ n zero p _ _ _ _ hv _ hd _ hrange =
+  let safe : 0 < n → SafeDot p 0 n = λ hn hl.
+    elim hrange
+      [ inl bef ↦
+          ( λ e. omega (bef, hl, e, hn)
+          , λ e. omega (bef, hl, e, hn)
+          , λ e. omega (bef, hl, e, hn)
+          , λ e. omega (bef, hl, e, hn)
+          )
+      | inr aft ↦
+          ( λ e. omega (aft.0, hl, e)
+          , λ e. omega (aft.0, hl, e)
+          , λ e. omega (aft.0, hl, e)
+          , λ e. omega (aft.0, hl, e)
+          )
+      ] in
+  (hv, refl, refl, refl, safe)
+blank-dots-walk own n (suc m) p c vid hs ho hv h240 hd hmn hrange =
+  let t = region_timing p.region in
+  let vbl_l = t.vblank_start_line in
+  let vb = vbl-bounds p.region in
+  let hpre : p.scanline < t.pre_render_line =
+    elim hrange
+      [ inl bef ↦ omega (bef, vb.1, hmn)
+      | inr aft ↦ omega (aft.1, hmn)
+      ] in
+  let hnotvbl : (eqb p.scanline vbl_l && eqb p.dot 1) ≡ false =
+    elim_bool (eqb p.scanline vbl_l)
+      (λ e.
+        let hl : p.scanline ≡ vbl_l = (eqb-eq-true_iff p.scanline vbl_l).0 e in
+        let ne1 : eqb p.dot 1 ≡ false =
+          eqb_no p.dot 1 (λ e1. elim hrange [ inl bef ↦ omega (bef, hl, e1, hmn) | inr aft ↦ omega (aft.0, hl, e1) ]) in
+        λ i. e i && ne1 i)
+      (λ e. λ i. e i && eqb p.dot 1) in
+  let r = ppu_dot p (own 0 c) vid in
+  let one = blank-dot-keeps p (own 0 c) vid hs ho hv h240 hpre hd hnotvbl in
+  let t1_eq : region_timing r.0.region ≡ t = ap region_timing one.5 in
+  let h240_1 : 240 ≤ r.0.scanline = omega (one.6, one.7, h240) in
+  let range1 :
+      ((r.0.scanline * 341 + r.0.dot + (n - 1) ≤ (region_timing r.0.region).vblank_start_line * 341 + 1)
+       ⊎ (((region_timing r.0.region).vblank_start_line * 341 + 1 + 3 ≤ r.0.scanline * 341 + r.0.dot)
+          × (r.0.scanline * 341 + r.0.dot + (n - 1) ≤ (region_timing r.0.region).pre_render_line * 341))) =
+    elim hrange
+      [ inl bef ↦ inl (omega (bef, one.6, hmn, ap (λ x. x.vblank_start_line) t1_eq))
+      | inr aft ↦ inr (omega (aft.0, one.6, ap (λ x. x.vblank_start_line) t1_eq),
+                       omega (aft.1, one.6, hmn, ap (λ x. x.pre_render_line) t1_eq))
+      ] in
+  let rest = blank-dots-walk (λ k. own (suc k)) (n - 1) m r.0 r.1 r.2
+      one.0 one.1 one.2 h240_1 one.7 (omega (hmn)) range1 in
+  ( rest.0
+  , rest.1 ∙ one.3
+  , rest.2 ∙ one.4
+  , rest.3 ∙ one.5
+  , λ hlt hl.
+      let s = rest.4 (omega (hlt)) hl in
+      (s.0, s.1, s.2, λ e. omega (s.3 e, hmn))
+  )
+
+pub blank_flags_steady :
+  (n : ℕ) (p : Ppu) →
+  settled p ≡ true → p.sprite_overflow_pending ≡ false → p.vblank ≡ false →
+  240 ≤ p.scanline → p.dot < 341 →
+  let t = region_timing p.region in
+  let at = p.scanline * 341 + p.dot in
+  let vbl = t.vblank_start_line * 341 + 1 in
+  ((at + n ≤ vbl) ⊎ ((vbl + 3 ≤ at) × (at + n ≤ t.pre_render_line * 341))) →
+  FlagsSteady n p
+blank_flags_steady n p hs ho hv h240 hd hrange =
+  (hv, settled_is_idle p hs, λ own c vid m hm. blank-dots-walk own n m p c vid hs ho hv h240 hd hm hrange)
+
+-- ============================================================================
+-- Part 7: Many visible lines (and into post-render blank if `lines == most`)
+-- ============================================================================
+
+-- Helper for dots strictly inside the current visible line (`m < 341 - p.dot`).
+within-visible-line :
+  (own : ℕ → Cart → Cart) (m total : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  LineReady p → m < 341 - p.dot →
+  let r_end = woven_dot own (341 - p.dot) p c vid in
+  r_end.0.sprite0_hit ≡ p.sprite0_hit → r_end.0.sprite_overflow ≡ p.sprite_overflow →
+  let q = (woven_dot own m p c vid).0 in
+  (q.vblank ≡ false)
+  × (q.sprite0_hit ≡ p.sprite0_hit)
+  × (q.sprite_overflow ≡ p.sprite_overflow)
+  × (q.region ≡ p.region)
+  × (m < total → SafeDot q m total)
+within-visible-line own m total p c vid lr lt_d hhit_end hover_end =
+  let d_line = 341 - p.dot in
+  let part1 = visible-many-mono own m p c vid lr.1 (omega (lr.0)) (omega (lt_d)) in
+  let r_m = woven_dot own m p c vid in
+  let sl_m : r_m.0.scanline ≡ p.scanline = part1.6 (omega (lt_d)) in
+  let d_m : r_m.0.dot ≡ p.dot + m = omega (part1.4, part1.5, sl_m) in
+  let rem = d_line - m in
+  let sum_eq : d_line ≡ m + rem = omega (lt_d) in
+  let split : woven_dot own d_line p c vid ≡ woven_dot (λ j. own (m + j)) rem r_m.0 r_m.1 r_m.2 =
+    ap (λ n. woven_dot own n p c vid) sum_eq ∙ woven_dot_add own m rem p c vid in
+  let part2 = visible-many-mono (λ j. own (m + j)) rem r_m.0 r_m.1 r_m.2 (omega (sl_m, lr.1)) part1.5 (omega (d_m, lt_d)) in
+  let end_hit : (woven_dot (λ j. own (m + j)) rem r_m.0 r_m.1 r_m.2).0.sprite0_hit ≡ p.sprite0_hit =
+    sym (ap (λ (x : Ppu × Cart × Video). x.0.sprite0_hit) split) ∙ hhit_end in
+  let end_over : (woven_dot (λ j. own (m + j)) rem r_m.0 r_m.1 r_m.2).0.sprite_overflow ≡ p.sprite_overflow =
+    sym (ap (λ (x : Ppu × Cart × Video). x.0.sprite_overflow) split) ∙ hover_end in
+  let vb = vbl-bounds p.region in
+  ( part1.0 ∙ lr.4
+  , flag-sandwich p.sprite0_hit r_m.0.sprite0_hit _ part1.2 part2.2 end_hit
+  , flag-sandwich p.sprite_overflow r_m.0.sprite_overflow _ part1.3 part2.3 end_over
+  , part1.1
+  , λ _ hl. absurd (omega (sl_m, lr.1, hl, ap (λ r. (region_timing r).vblank_start_line) part1.1, vb.0))
+  )
+
+first-line-hyps :
+  (lines : ℕ) (p : Ppu) → 0 < lines → Unhit lines p → NoOverflow lines p →
+  ((p.sprite0_hit ≡ true) ⊎ (zero_bits p ≡ 0))
+  × ((p.sprite_overflow ≡ true) ⊎ (overflows 64 0 0 p ≡ false))
+first-line-hyps lines p hpos hunhit hover =
+  ( elim hunhit
+      [ inl h ↦ inl h
+      | inr (inl hmask) ↦
+          let on_or : (p.sprite0_hit || not (get_or p.spr.is_zero 0 false) || not (eqb (bit_and p.mask_out 24) 24)) ≡ true =
+            grind only (hmask) in
+          inr (cond_on (p.sprite0_hit || not (get_or p.spr.is_zero 0 false) || not (eqb (bit_and p.mask_out 24) 24)) 0 _ on_or)
+      | inr (inr h0) ↦ inr (h0.0 hpos)
+      ]
+  , elim hover
+      [ inl h ↦ inl h
+      | inr hf ↦ inr (overflows-same 64 0 0 p (record p { scanline = p.scanline + 0 }) omega refl refl ∙ hf 0 hpos)
+      ]
+  )
+
+-- Visible lines `0..lines` (plus `extra` blank dots if `p.scanline + lines == 240`, with `240 * 341 + extra <= vbl`).
+visible-lines-walk :
+  (own : ℕ → Cart → Cart) (lines extra m : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  LineReady p → p.scanline + lines ≤ 240 →
+  Unhit lines p → NoOverflow lines p →
+  (0 < extra → (p.scanline + lines ≡ 240) × (240 * 341 + extra ≤ (region_timing p.region).vblank_start_line * 341 + 1)) →
+  (0 < lines) → m ≤ 341 * lines - p.dot + extra →
+  let total = 341 * lines - p.dot + extra in
+  let q = (woven_dot own m p c vid).0 in
+  (q.vblank ≡ false)
+  × (q.sprite0_hit ≡ p.sprite0_hit)
+  × (q.sprite_overflow ≡ p.sprite_overflow)
+  × (q.region ≡ p.region)
+  × (m < total → SafeDot q m total)
+visible-lines-walk _ zero _ _ _ _ _ _ _ _ _ _ hpos _ = absurd (omega (hpos))
+visible-lines-walk own (suc zero) extra m p c vid lr h240 hunhit hover hextra _ hm =
+  let d_line = 341 - p.dot in
+  let total = 341 * 1 - p.dot + extra in
+  let hyps = first-line-hyps 1 p omega hunhit hover in
+  let line_end = woven-line own p c vid lr hyps.0 hyps.1 in
+  elim_bool (ltb m d_line)
+    (λ e. within-visible-line own m total p c vid lr ((ltb-eq-true_iff m d_line).0 e) line_end.6 line_end.7)
+    (λ e.
+      let ge_d : d_line ≤ m = (ltb-eq-false_iff m d_line).0 e in
+      let r1 = woven_dot own d_line p c vid in
+      let m1 = m - d_line in
+      let own1 : ℕ → Cart → Cart = λ j. own (d_line + j) in
+      let sum_m : m ≡ d_line + m1 = omega (ge_d) in
+      let split : woven_dot own m p c vid ≡ woven_dot own1 m1 r1.0 r1.1 r1.2 =
+        ap (λ n. woven_dot own n p c vid) sum_m ∙ woven_dot_add own d_line m1 p c vid in
+      elim_bool (eqb extra 0)
+        (λ ez.
+          let ex0 : extra ≡ 0 = (eqb-eq-true_iff extra 0).0 ez in
+          let zm1 : m1 ≡ 0 = omega (hm, ge_d, ex0) in
+          let at_end : (woven_dot own m p c vid).0 ≡ r1.0 =
+            ap (λ (x : Ppu × Cart × Video). x.0) (split ∙ ap (λ n. woven_dot own1 n r1.0 r1.1 r1.2) zm1 ∙ woven_dot_zero own1 r1.0 r1.1 r1.2) in
+          ( ap (λ u. u.vblank) at_end ∙ line_end.4
+          , ap (λ u. u.sprite0_hit) at_end ∙ line_end.6
+          , ap (λ u. u.sprite_overflow) at_end ∙ line_end.7
+          , ap (λ u. u.region) at_end ∙ line_end.11
+          , λ hlt. absurd (omega (hlt, ge_d, ex0))
+          ))
+        (λ ez.
+          let ex_pos : 0 < extra = omega ((eqb-eq-false_iff extra 0).0 ez) in
+          let hex = hextra ex_pos in
+          let sl240 : r1.0.scanline ≡ 240 = line_end.1 ∙ hex.0 in
+          let reg_eq : (region_timing r1.0.region).vblank_start_line ≡ (region_timing p.region).vblank_start_line =
+            ap (λ r. (region_timing r).vblank_start_line) line_end.11 in
+          let bw = blank-dots-walk own1 extra m1 r1.0 r1.1 r1.2
+              line_end.3 line_end.5 line_end.4 (omega (sl240)) (omega (line_end.0))
+              (omega (hm, ge_d, lr.0))
+              (inl (omega (sl240, line_end.0, hex.1, reg_eq))) in
+          let eq_q : (woven_dot own m p c vid).0 ≡ (woven_dot own1 m1 r1.0 r1.1 r1.2).0 =
+            ap (λ (x : Ppu × Cart × Video). x.0) split in
+          ( ap (λ u. u.vblank) eq_q ∙ bw.0
+          , ap (λ u. u.sprite0_hit) eq_q ∙ bw.1 ∙ line_end.6
+          , ap (λ u. u.sprite_overflow) eq_q ∙ bw.2 ∙ line_end.7
+          , ap (λ u. u.region) eq_q ∙ bw.3 ∙ line_end.11
+          , λ hlt hl.
+              let s = bw.4 (omega (hlt, ge_d, lr.0))
+                  (ap (λ u. u.scanline) (sym eq_q) ∙ hl ∙ ap (λ u. (region_timing u.region).vblank_start_line) eq_q) in
+              ( λ q. s.0 (ap (λ u. u.dot) (sym eq_q) ∙ q)
+              , λ q. s.1 (ap (λ u. u.dot) (sym eq_q) ∙ q)
+              , λ q. s.2 (ap (λ u. u.dot) (sym eq_q) ∙ q)
+              , λ q. omega (s.3 (ap (λ u. u.dot) (sym eq_q) ∙ q), ge_d, lr.0)
+              )
+          )))
+visible-lines-walk own (suc (suc k1)) extra m p c vid lr h240 hunhit hover hextra _ hm =
+  let d_line = 341 - p.dot in
+  let total = 341 * suc (suc k1) - p.dot + extra in
+  let hyps = first-line-hyps (suc (suc k1)) p omega hunhit hover in
+  let line_end = woven-line own p c vid lr hyps.0 hyps.1 in
+  elim_bool (ltb m d_line)
+    (λ e. within-visible-line own m total p c vid lr ((ltb-eq-true_iff m d_line).0 e) line_end.6 line_end.7)
+    (λ e.
+      let ge_d : d_line ≤ m = (ltb-eq-false_iff m d_line).0 e in
+      let r1 = woven_dot own d_line p c vid in
+      let m1 = m - d_line in
+      let own1 : ℕ → Cart → Cart = λ j. own (d_line + j) in
+      let sum_m : m ≡ d_line + m1 = omega (ge_d) in
+      let split : woven_dot own m p c vid ≡ woven_dot own1 m1 r1.0 r1.1 r1.2 =
+        ap (λ n. woven_dot own n p c vid) sum_m ∙ woven_dot_add own d_line m1 p c vid in
+      let sl_lt : r1.0.scanline < 240 = omega (line_end.1, h240) in
+      let lr1 : LineReady r1.0 =
+        (omega (line_end.0), sl_lt, line_end.2, line_end.3, line_end.4, line_end.5,
+         line_end.12, line_end.13, line_end.14, line_end.15, line_end.16, line_end.17,
+         line_end.19, line_end.20, line_end.21) in
+      let hunhit1 : Unhit (suc k1) r1.0 =
+        elim hunhit
+          [ inl h ↦ inl (line_end.6 ∙ h)
+          | inr (inl hm1) ↦ inr (inl (ap (λ x. eqb (bit_and x 24) 24) line_end.10 ∙ hm1))
+          | inr (inr h0) ↦
+              let e_sl : p.scanline ≡ p.scanline + 1 - 1 = omega in
+              let off0 : get_or r1.0.spr.is_zero 0 false ≡ false =
+                line_end.18 ∙ ap (λ l. spr_in_range l (get_or p.oam 0 0) p.ctrl_out) e_sl ∙ h0.1 1 omega omega in
+              let on_or : (r1.0.sprite0_hit || not (get_or r1.0.spr.is_zero 0 false) || not (eqb (bit_and r1.0.mask_out 24) 24)) ≡ true =
+                grind only (off0) in
+              let zb0 : zero_bits r1.0 ≡ 0 =
+                cond_on (r1.0.sprite0_hit || not (get_or r1.0.spr.is_zero 0 false) || not (eqb (bit_and r1.0.mask_out 24) 24)) 0 _ on_or in
+              inr (inr (λ _. zb0, λ j hj1 hj2.
+                let e_l : r1.0.scanline + j - 1 ≡ p.scanline + (j + 1) - 1 = omega (line_end.1, hj1) in
+                (λ i. spr_in_range (e_l i) (get_or (line_end.8 i) 0 0) (line_end.9 i))
+                ∙ h0.1 (j + 1) (omega (hj1)) (omega (hj2))))
+          ] in
+      let hover1 : NoOverflow (suc k1) r1.0 =
+        elim hover
+          [ inl h ↦ inl (line_end.7 ∙ h)
+          | inr hf ↦ inr (λ j hj.
+              overflows-same 64 0 0 (record r1.0 { scanline = r1.0.scanline + j }) (record p { scanline = p.scanline + (j + 1) })
+                (omega (line_end.1)) line_end.8 line_end.9
+              ∙ hf (j + 1) (omega (hj)))
+          ] in
+      let hex1 : 0 < extra → (r1.0.scanline + suc k1 ≡ 240) × (240 * 341 + extra ≤ (region_timing r1.0.region).vblank_start_line * 341 + 1) =
+        λ ex_pos.
+          let hex = hextra ex_pos in
+          (omega (line_end.1, hex.0),
+           omega (hex.1, ap (λ r. (region_timing r).vblank_start_line) line_end.11)) in
+      let rest = visible-lines-walk own1 (suc k1) extra m1 r1.0 r1.1 r1.2
+          lr1 (omega (line_end.1, h240)) hunhit1 hover1 hex1 omega (omega (hm, ge_d, lr.0, line_end.0)) in
+      let eq_q : (woven_dot own m p c vid).0 ≡ (woven_dot own1 m1 r1.0 r1.1 r1.2).0 =
+        ap (λ (x : Ppu × Cart × Video). x.0) split in
+      ( ap (λ u. u.vblank) eq_q ∙ rest.0
+      , ap (λ u. u.sprite0_hit) eq_q ∙ rest.1 ∙ line_end.6
+      , ap (λ u. u.sprite_overflow) eq_q ∙ rest.2 ∙ line_end.7
+      , ap (λ u. u.region) eq_q ∙ rest.3 ∙ line_end.11
+      , λ hlt hl.
+          let s = rest.4 (omega (hlt, ge_d, lr.0, line_end.0))
+              (ap (λ u. u.scanline) (sym eq_q) ∙ hl ∙ ap (λ u. (region_timing u.region).vblank_start_line) eq_q) in
+          ( λ q. s.0 (ap (λ u. u.dot) (sym eq_q) ∙ q)
+          , λ q. s.1 (ap (λ u. u.dot) (sym eq_q) ∙ q)
+          , λ q. s.2 (ap (λ u. u.dot) (sym eq_q) ∙ q)
+          , λ q. omega (s.3 (ap (λ u. u.dot) (sym eq_q) ∙ q), ge_d, lr.0, line_end.0)
+          )
+      ))
+
+pub visible_flags_steady :
+  (lines extra : ℕ) (p : Ppu) →
+  LineReady p → 0 < lines → p.scanline + lines ≤ 240 →
+  Unhit lines p → NoOverflow lines p →
+  (0 < extra → (p.scanline + lines ≡ 240) × (240 * 341 + extra ≤ (region_timing p.region).vblank_start_line * 341 + 1)) →
+  FlagsSteady (341 * lines - p.dot + extra) p
+visible_flags_steady lines extra p lr hpos h240 hunhit hover hextra =
+  (lr.4, settled_is_idle p lr.3,
+   λ own c vid m hm. visible-lines-walk own lines extra m p c vid lr h240 hunhit hover hextra hpos hm)
+
+-- ============================================================================
+-- Part 8: Combining `FlagsSteady` and `LowStays` into `DotsSteady`
+-- ============================================================================
+
+woven-dots-keep :
+  (own : ℕ → Cart → Cart) (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) →
+  idle p ≡ true →
+  let q = (woven_dot own n p c vid).0 in
+  (idle q ≡ true) × (latch_of q ≡ latch_of p) × (q.latch_decay_dots ≡ p.latch_decay_dots)
+unfolding woven_dot
+woven-dots-keep _ zero _ _ _ hi = (hi, refl, refl)
+woven-dots-keep own (suc n) p c vid hi =
+  let c0 = own 0 c in
+  let r = ppu_dot p c0 vid in
+  let rest = woven-dots-keep (λ k. own (suc k)) n r.0 r.1 r.2 (dot_keeps_idle p c0 vid hi) in
+  (rest.0, rest.1 ∙ dot_keeps_latch p c0 vid hi, rest.2 ∙ dot_keeps_limit p c0 vid)
+
+fade-slot-len : (m limit j : ℕ) (s : LatchState) → length (fade_slot m limit j s).1 ≡ length s.1
+fade-slot-len m limit j s =
+  let age = aged m (get_or s.1 j 0) in
+  let is_set = not (eqb (bit_and (s.0 / 2 ^ j) 1) 0) in
+  let clear : LatchState = (bit_and s.0 (255 - bit_and (2 ^ j) 255), set s.1 j 0) in
+  let keep : LatchState = (s.0, set s.1 j age) in
+  cond_holds (λ (r : LatchState). length r.1 ≡ length s.1) is_set
+    (cond (leb limit age) clear keep) s
+    (cond_holds (λ (r : LatchState). length r.1 ≡ length s.1) (leb limit age) clear keep
+      (length-set s.1 j 0) (length-set s.1 j age))
+    refl
+
+fade-slots-len : (k i m limit : ℕ) (s : LatchState) → length (fade_slots k i m limit s).1 ≡ length s.1
+fade-slots-len zero _ _ _ _ = refl
+fade-slots-len (suc k) i m limit s = fade-slots-len k (i + 1) m limit (fade_slot m limit i s) ∙ fade-slot-len m limit i s
+
+decay-keeps-fields :
+  (m : ℕ) (q : Ppu) → length q.latch_age ≡ 8 →
+  let d = decay_dots m q in
+  (d.vblank ≡ q.vblank)
+  × (d.sprite0_hit ≡ q.sprite0_hit)
+  × (d.sprite_overflow ≡ q.sprite_overflow)
+  × (d.region ≡ q.region)
+  × (d.scanline ≡ q.scanline)
+  × (d.dot ≡ q.dot)
+  × (idle d ≡ idle q)
+  × (length d.latch_age ≡ 8)
+decay-keeps-fields m q hl =
+  let closed = decay_dots_closed m q hl in
+  let by_len : length (fade_by m q.latch_decay_dots (latch_of q)).1 ≡ 8 =
+    cond_holds (λ (r : LatchState). length r.1 ≡ 8) _ _ _ hl (fade-slots-len 8 0 m q.latch_decay_dots (latch_of q) ∙ hl) in
+  ( ap (λ u. u.vblank) closed
+  , ap (λ u. u.sprite0_hit) closed
+  , ap (λ u. u.sprite_overflow) closed
+  , ap (λ u. u.region) closed
+  , ap (λ u. u.scanline) closed
+  , ap (λ u. u.dot) closed
+  , ap idle closed
+  , ap (λ u. length u.latch_age) closed ∙ by_len
+  )
+
+pub dots_steady_combine :
+  (value flags fade dots : ℕ) (p : Ppu) →
+  value ≡ status_byte p → length p.latch_age ≡ 8 →
+  dots ≤ flags → dots ≤ fade →
+  FlagsSteady flags p → LowStays fade p →
+  DotsSteady value dots p
+dots_steady_combine value flags fade dots p hval hl hle1 hle2 hflags hlow =
+  ( hval, hflags.0, hflags.1, hl
+  , λ own c vid m hm.
+      let r = woven_dot own m p c vid in
+      let z_add : 0 + m ≡ m = omega in
+      let split : (woven_tick own m p c vid).0 ≡ decay_dots m r.0 =
+        ap (λ u. (woven_tick own m u c vid).0) (sym (decay_dots_zero p))
+        ∙ ap (λ (x : Ppu × Cart × Video). x.0) (woven_ticks_are_dots own m 0 p c vid hflags.1)
+        ∙ ap (λ k. decay_dots k r.0) z_add in
+      let wf = hflags.2 own c vid m (omega (hm, hle1)) in
+      let wk = woven-dots-keep own m p c vid hflags.1 in
+      let r_hl : length r.0.latch_age ≡ 8 = ap (λ (s : LatchState). length s.1) wk.1 ∙ hl in
+      let dk = decay-keeps-fields m r.0 r_hl in
+      let low_same : m < dots → bit_and (decay_dots m r.0).io_latch 31 ≡ bit_and p.io_latch 31 = λ hlt.
+        let dec_r = decay_dots_closed m r.0 r_hl in
+        let dec_p = decay_dots_closed m p hl in
+        ap (λ u. bit_and u.io_latch 31) dec_r
+        ∙ (λ i. bit_and (fade_by m (wk.2 i) (wk.1 i)).0 31)
+        ∙ ap (λ u. bit_and u.io_latch 31) (sym dec_p)
+        ∙ hlow m (omega (hlt, hle2)) in
+      ( ap (λ u. u.vblank) split ∙ dk.0 ∙ wf.0
+      , ap (λ u. u.sprite0_hit) split ∙ dk.1 ∙ wf.1
+      , ap (λ u. u.sprite_overflow) split ∙ dk.2 ∙ wf.2
+      , ap (λ u. u.region) split ∙ dk.3 ∙ wf.3
+      , ap idle split ∙ dk.6 ∙ wk.0
+      , ap (λ u. length u.latch_age) split ∙ dk.7
+      , λ hlt.
+          ( ap (λ u. bit_and u.io_latch 31) split ∙ low_same hlt
+          , λ hline.
+              let safe = safe_dot_less r.0 m dots flags hlt hle1 (wf.4 (omega (hlt, hle1)))
+                  (sym dk.4 ∙ ap (λ u. u.scanline) (sym split) ∙ hline ∙ ap (λ rg. (region_timing rg).vblank_start_line) (ap (λ u. u.region) split ∙ dk.3)) in
+              ( λ q. safe.0 (sym dk.5 ∙ ap (λ u. u.dot) (sym split) ∙ q)
+              , λ q. safe.1 (sym dk.5 ∙ ap (λ u. u.dot) (sym split) ∙ q)
+              , λ q. safe.2 (sym dk.5 ∙ ap (λ u. u.dot) (sym split) ∙ q)
+              , λ q. safe.3 (sym dk.5 ∙ ap (λ u. u.dot) (sym split) ∙ q)
+              )
+          )
+      )
+  )

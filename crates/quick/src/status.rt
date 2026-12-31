@@ -1,0 +1,166 @@
+//! How long the picture chip's status register reads the same.
+//!
+//! A program that waits for sprite 0 reads `$2002` over and over. While it is known what comes of that, a block
+//! needn't end there. It is worked out where a line of the picture begins, for whole lines from there on.
+//! https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+#![dialect(Rust)]
+
+use nes::{clock, Nes};
+use ppu::many::settled;
+use ppu::timing::region_timing;
+use ppu::Ppu;
+use crate::line;
+
+/// More dots than a frame has.
+const FOREVER: u32 = 1_000_000;
+
+/// What `$2002` reads as, and in how many cycles from the chip's place on it does so. No vertical blank may
+/// begin or end in them, nor may any read fall in the suppression window around vertical blank.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+/// https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+pub fn steady(nes: &Nes) -> (u8, u32)
+    ensures sem { specs.SteadyResult nes.now result }
+{
+    let p = &nes.ppu;
+    let hit: u8 = if p.sprite0_hit { 0x40 } else { 0 };
+    let over: u8 = if p.sprite_overflow { 0x20 } else { 0 };
+    let value = p.io_latch & 0x1F | hit | over;
+    let timing = clock::timing(nes.region);
+    let wait = nes.clock.ppu_wait;
+    if p.vblank || p.sprite_overflow_pending || wait == 0 || wait > timing.cpu_div
+        || nes.dma.replaced().is_some()
+    {
+        return (value, 0);
+    }
+    let flags = flag_dots(p);
+    let fade = fade_dots(p);
+    let dots = if flags < fade { flags } else { fade };
+    if dots == 0 {
+        return (value, 0);
+    }
+    (value, ((wait + dots as u64 * timing.ppu_div - 1) / timing.cpu_div) as u32)
+}
+
+/// Dots until one of the latch's five lower bits fades.
+/// https://www.nesdev.org/wiki/PPU_registers
+fn fade_dots(p: &Ppu) -> u32
+    ensures low { specs.LowStays result p.now }
+{
+    if p.latch_decay_dots == 0 {
+        return FOREVER;
+    }
+    let mut least: u64 = FOREVER as u64;
+    let mut i: usize = 0;
+    while i < 5 {
+        if (p.io_latch >> i) & 1 != 0 {
+            let left = p.latch_decay_dots.saturating_sub(p.latch_age[i]);
+            if left < least {
+                least = left;
+            }
+        }
+        i += 1;
+    }
+    least as u32
+}
+
+/// Dots in which neither flag of the sprites nor the vertical blank flag changes, and no read of `$2002`
+/// falls in the suppression window.
+/// https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+fn flag_dots(p: &Ppu) -> u32
+    requires calm { (p.now.vblank ≡ false) × (p.now.sprite_overflow_pending ≡ false) }
+    ensures bounded { result ≤ 106392 }
+    ensures sem { 0 < result → specs.FlagsSteady result p.now }
+{
+    let t = region_timing(p.region);
+    if p.scanline >= 240 {
+        if p.scanline >= t.pre_render_line || p.dot >= 341 || !settled(p) {
+            return 0;
+        }
+        let at = p.scanline as u32 * 341 + p.dot as u32;
+        let vbl = t.vblank_start_line as u32 * 341 + 1;
+        if at < vbl {
+            return vbl - at;
+        }
+        if at < vbl + 3 {
+            return 0;
+        }
+        return t.pre_render_line as u32 * 341 - at;
+    }
+    if !line::starts(p) {
+        return 0;
+    }
+    let most = 240 - p.scanline as u32;
+    let hit = unhit(p, most);
+    let few = uncrowded(p, most);
+    let lines = if hit < few { hit } else { few };
+    if lines == most {
+        let at = p.scanline as u32 * 341 + p.dot as u32;
+        return t.vblank_start_line as u32 * 341 + 1 - at;
+    }
+    if lines == 0 { 0 } else { 341 * lines - p.dot as u32 }
+}
+
+fn height(p: &Ppu) -> u32
+    ensures sem { result ≡ specs.sprite_height_nat p.now.ctrl_out }
+{
+    if p.ctrl_out & 0x20 != 0 { 16 } else { 8 }
+}
+
+/// Lines from this one on in which sprite 0 can't meet the background.
+/// https://www.nesdev.org/wiki/PPU_OAM#Sprite_zero_hits
+fn unhit(p: &Ppu, most: u32) -> u32
+    requires lines { (p.now.scanline < 240) × (p.now.scanline + most ≡ 240) }
+    ensures within { result ≤ most }
+    ensures sem { specs.Unhit result p.now }
+{
+    if p.sprite0_hit || p.mask_out & 0x18 != 0x18 {
+        return most;
+    }
+    if ppu::line::zero_bits(p) != 0 {
+        return 0;
+    }
+    let line = p.scanline as u32;
+    let y = p.oam[0] as u32;
+    if line >= y + height(p) {
+        return most;
+    }
+    if line >= y {
+        return 1;
+    }
+    let lines = y + 1 - line;
+    if lines < most { lines } else { most }
+}
+
+/// Lines from this one on on which evaluation finds fewer than eight sprites.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn uncrowded(p: &Ppu, most: u32) -> u32
+    requires lines { (p.now.scanline < 240) × (p.now.scanline + most ≡ 240) }
+    ensures within { result ≤ most }
+    ensures sem { specs.NoOverflow result p.now }
+{
+    if p.sprite_overflow {
+        return most;
+    }
+    let tall = height(p) as usize;
+    let mut starts = [0u8; 256];
+    let mut n: usize = 0;
+    while n < 64 {
+        let y = p.oam[n * 4] as usize;
+        starts[y] += 1;
+        n += 1;
+    }
+    let first = p.scanline as usize;
+    let mut count: u32 = 0;
+    let mut line: usize = 0;
+    while line < 240 {
+        count += starts[line] as u32;
+        if line >= tall {
+            count -= starts[line - tall] as u32;
+        }
+        if line >= first && count >= 8 {
+            return (line - first) as u32;
+        }
+        line += 1;
+    }
+    most
+}
