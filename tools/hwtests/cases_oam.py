@@ -7,6 +7,10 @@ import random
 from cases_ppu import OAM, PRE, Dots, crowded, loose, random_programs
 
 
+# The first byte of each row of OAM. What was read is written back, which moves OAMADDR on.
+ROWS = ("ldy #0\nr0: lda $2004\nsta $0300,y\nldx #8\nr1: lda $2004\nsta $2004\ndex\nbne r1\niny\ncpy #32\nbne r0\n")
+
+
 def oam_reads():
     """What $2004 shows while the chip works on the sprites, on all the dots of a line.
     https://www.nesdev.org/wiki/PPU_sprite_evaluation"""
@@ -149,6 +153,20 @@ def oam_steps():
         yield seen(s, 285).case("OAM STEPS", name, 5)
 
 
+def oam_cuts():
+    """The picture is switched off in the sprite fetches of its last line, OAM is written anew, and the picture comes back in the
+    vertical blank. The address in secondary OAM stays where the fetches were stopped, and dot 0 of the next frame's first line
+    goes there from OAMADDR with a row open: row 0 lands on that row. A game that shows its status line this way loses two
+    sprites (Mick & Mack as the Global Gladiators). https://www.nesdev.org/wiki/Errata#Video
+    Leaves the first byte of each row of OAM."""
+    for dot in range(254, 326, 3):
+        s = Dots((239, dot), True).sprites([0xF8 if i % 8 else 0xC0 | i // 8 for i in range(256)]).on()
+        s.put_on(0, 0x2001, 239 + 262, dot).do("lda #>sprites\nsta $4014\n")
+        s.t += 513
+        s.to(250 + 262, 20).on().to(PRE + 262, 328).put(0, 0x2001)
+        yield loose(s, ROWS).case("OAM CUTS", "DOT %d" % dot, 32)
+
+
 def dma_from_registers():
     """A sprite DMA from the PPU's own registers. Each write to $2004 is followed at once by a read of the next register, and what
     that puts on the PPU's bus is the byte that OAM gets. This goes over the ends of the picture, through its first
@@ -169,5 +187,5 @@ def sprites_at_random():
 
 
 def cases():
-    for make in (oam_reads, oam_writes, oam_edges, oam_ends, oam_steps, dma_from_registers, sprites_at_random):
+    for make in (oam_reads, oam_writes, oam_edges, oam_ends, oam_steps, oam_cuts, dma_from_registers, sprites_at_random):
         yield from make()

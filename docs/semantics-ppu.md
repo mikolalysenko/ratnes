@@ -1513,7 +1513,10 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    `addr_copies` (`Moment::row_turns`), because consoles differ: AccuracyCoin's "Address $2004
    behavior" switches rendering off in such dots, and passes on its author's. Dot 0 of the
    pre-render line copies the row at OAMADDR in every position (`oam_prerender_copy`), because OAM
-   goes from OAMADDR to the secondary address there with a row open. In dot 0 of the line after the
+   goes from OAMADDR to the secondary address there with a row open. The secondary address is 0 there, unless
+   `$2001` cut the picture in the sprite fetches: it stays where they stopped, and row 0 lands on that
+   row, whatever was written to OAM since (group `OAM CUTS` of the ROM `oam`, 24 dots in four positions;
+   Mesen 2.1.1 has the same rule as an option, off by default). In dot 0 of the line after the
    picture it goes back, and copies the row the other way (`turn_rows`). That shows only when
    `$2003` was written after the last sprite fetches, which leave OAMADDR at 0. UNPINNED on
    consoles.

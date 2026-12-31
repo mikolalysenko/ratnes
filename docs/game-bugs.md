@@ -18,6 +18,15 @@ no test of the suite runs them: these are observations, made on 2026-12-23 and 2
 | *Famicom Jump II* | Freezes at the first start if the save RAM holds `$00`, and works after a reset | The same |
 | *Wario's Woods* | [A flickering line](https://www.nesdev.org/wiki/MMC3#IRQ_Specifics) from the MMC3's counter | At 8 of 12 start positions, since the counter's filter counts three falls of M2 |
 
+One that the wiki doesn't list, found when the whole library was compared with Mesen's pictures (2026-12-31):
+
+- *Mick & Mack as the Global Gladiators* loses two sprites of its status line, mostly the number of lives and a digit of the
+  count beside it. The game switches the picture off in the sprite fetches of line 193, writes all sprites anew through `$2004`,
+  and the next frame copies row 0 of OAM over the row where the fetches were stopped
+  ([Errata](https://www.nesdev.org/wiki/Errata#Video), and item 8 [here](semantics-ppu.md)). The simulated chip does so from
+  every dot of the fetches (group `OAM CUTS` of [our ROM `oam`](test-roms.md#test-roms-from-the-chips-themselves)). Mesen 2.1.1
+  shows the same digits missing with `enablePpuOamRowCorruption`, which it leaves off. No recording from a console was looked at.
+
 Not confirmed:
 
 - *Super Cars* "flickers on PPU revisions prior to 2C02G". The title screen and the garage are the same with
