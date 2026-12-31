@@ -7,7 +7,10 @@
 //! https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
 #![dialect(Rust)]
 
+use cart::board::mmc3::Mmc3;
 use cart::{many, Board, Cart};
+use nes::{clock, Nes};
+use crate::{line, look};
 
 /// How the processor's cycles lie in a line: its dot `from` is `wait` master clocks away, every other
 /// one comes `step` after the one before it, and a cycle is over every `length` from now on.
@@ -26,16 +29,26 @@ struct Way {
     given: u32,
 }
 
-/// Whether the board is an MMC3 that counts cycles. The MC-ACC counts how often the address line falls,
-/// so it would have to hear of every pattern.
+/// Whether the board is an MMC3, a board hosting one, or Acclaim's MC-ACC.
 /// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
 pub fn follows(cart: &Cart) -> bool
     ensures sem { result ≡ true → specs.Counted cart.now }
 {
     match &cart.board {
-        Board::Mmc3(b) => !b.is_mcacc(),
-        Board::Txsrom(b) => !b.mmc3.is_mcacc(),
-        Board::Mmc3x(b) => !b.mmc3.is_mcacc(),
+        Board::Mmc3(_) | Board::Txsrom(_) | Board::Mmc3x(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether the board is Acclaim's MC-ACC.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+pub fn is_mcacc(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.cart_is_mcacc cart.now }
+{
+    match &cart.board {
+        Board::Mmc3(b) => b.is_mcacc(),
+        Board::Txsrom(b) => b.mmc3.is_mcacc(),
+        Board::Mmc3x(b) => b.mmc3.is_mcacc(),
         _ => false,
     }
 }
@@ -47,6 +60,20 @@ pub fn line(cart: &mut Cart, beat: &Beat, tiles: bool, sprites: &[bool; 8], cycl
     requires regular { specs.Regular beat.now }
     requires enough { specs.past beat.now 341 ≤ cycles }
     ensures sem { cart.new ≡ specs.line_over beat.now tiles (specs.flags sprites.now) cycles cart.old }
+{
+    if is_mcacc(cart) {
+        mcacc_on_cart(cart, beat.from == 0, tiles, sprites);
+    } else {
+        mmc3_line(cart, beat, tiles, sprites, cycles);
+    }
+}
+
+/// The ordinary MMC3 path for `line`: notifies the board of the sparse A12 turns and intervening CPU cycles.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mmc3_line(cart: &mut Cart, beat: &Beat, tiles: bool, sprites: &[bool; 8], cycles: u32)
+    requires regular { specs.Regular beat.now }
+    requires enough { specs.past beat.now 341 ≤ cycles }
+    ensures sem { cart.new ≡ specs.mmc3_line_over beat.now tiles (specs.flags sprites.now) cycles cart.old }
 {
     let mut way = Way { at: beat.from, given: 0 };
     turn(cart, &mut way, beat, beat.from == 0, 0, tiles);
@@ -68,7 +95,7 @@ pub fn line(cart: &mut Cart, beat: &Beat, tiles: bool, sprites: &[bool; 8], cycl
     many::beside(cart, cycles - way.given);
 }
 
-/// Line 0 after a skipped pre-render dot, from dot `beat.from` (0 or 1) on, as an MMC3 sees it.
+/// Line 0 after a skipped pre-render dot, from dot `beat.from` (0 or 1) on, as the board sees it.
 /// Dot 0 fetches a nametable byte (A12 low) rather than a background pattern.
 /// https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
 /// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
@@ -76,6 +103,21 @@ pub fn line_low_zero(cart: &mut Cart, beat: &Beat, tiles: bool, sprites: &[bool;
     requires regular { specs.Regular beat.now }
     requires enough { specs.past beat.now 341 ≤ cycles }
     ensures sem { cart.new ≡ specs.line_over_low beat.now tiles (specs.flags sprites.now) cycles cart.old }
+{
+    if is_mcacc(cart) {
+        mcacc_on_cart(cart, false, tiles, sprites);
+    } else {
+        mmc3_line_low_zero(cart, beat, tiles, sprites, cycles);
+    }
+}
+
+/// The ordinary MMC3 path for `line_low_zero`.
+/// https://www.nesdev.org/wiki/PPU_frame_timing#Even/Odd_Frames
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mmc3_line_low_zero(cart: &mut Cart, beat: &Beat, tiles: bool, sprites: &[bool; 8], cycles: u32)
+    requires regular { specs.Regular beat.now }
+    requires enough { specs.past beat.now 341 ≤ cycles }
+    ensures sem { cart.new ≡ specs.mmc3_line_over_low beat.now tiles (specs.flags sprites.now) cycles cart.old }
 {
     let mut way = Way { at: beat.from, given: 0 };
     turn(cart, &mut way, beat, beat.from == 0, 0, false);
@@ -104,6 +146,20 @@ pub fn pre_render(cart: &mut Cart, beat: &Beat, tiles: bool, sprites: &[bool; 8]
     requires enough { specs.past beat.now (cond short 340 341) ≤ cycles }
     ensures sem { cart.new ≡ specs.pre_line_over beat.now tiles (specs.flags sprites.now) short cycles cart.old }
 {
+    if is_mcacc(cart) {
+        mcacc_on_cart(cart, false, tiles, sprites);
+    } else {
+        mmc3_pre_render(cart, beat, tiles, sprites, short, cycles);
+    }
+}
+
+/// The ordinary MMC3 path for `pre_render`.
+/// https://www.nesdev.org/wiki/PPU_rendering#Pre-render_scanline_(-1_or_261)
+fn mmc3_pre_render(cart: &mut Cart, beat: &Beat, tiles: bool, sprites: &[bool; 8], short: bool, cycles: u32)
+    requires beat { specs.PreBeat beat.now }
+    requires enough { specs.past beat.now (cond short 340 341) ≤ cycles }
+    ensures sem { cart.new ≡ specs.mmc3_pre_line_over beat.now tiles (specs.flags sprites.now) short cycles cart.old }
+{
     let mut way = Way { at: beat.from, given: 0 };
     turn_pre(cart, &mut way, beat, true, beat.from, false);
     turn_pre(cart, &mut way, beat, tiles, 5, true);
@@ -120,6 +176,243 @@ pub fn pre_render(cart: &mut Cart, beat: &Beat, tiles: bool, sprites: &[bool; 8]
     turn_pre(cart, &mut way, beat, tiles, 325, true);
     turn_pre(cart, &mut way, beat, tiles, 337, false);
     many::beside(cart, cycles - way.given);
+}
+
+/// A whole rendering line on Acclaim's MC-ACC: counts the falls of address line 12 directly.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mcacc_on_cart(cart: &mut Cart, from_zero: bool, tiles: bool, sprites: &[bool; 8])
+    ensures sem { cart.new ≡ specs.mcacc_cart from_zero tiles (specs.flags sprites.now) cart.old }
+{
+    match &mut cart.board {
+        Board::Mmc3(b) => mcacc_line(b, from_zero, tiles, sprites),
+        Board::Txsrom(b) => mcacc_line(&mut b.mmc3, from_zero, tiles, sprites),
+        Board::Mmc3x(b) => mcacc_line(&mut b.mmc3, from_zero, tiles, sprites),
+        _ => {}
+    }
+}
+
+/// Updates an MC-ACC chip across one rendering line (visible from dot 0 or 1, or pre-render from dot 2..4).
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mcacc_line(b: &mut Mmc3, from_zero: bool, tiles: bool, sprites: &[bool; 8])
+    ensures sem { b.new ≡ specs.mcacc_line_board from_zero tiles (specs.flags sprites.now) b.old }
+{
+    let entry_high = if from_zero { b.a12_last || tiles } else { b.a12_last };
+    let falls = one(entry_high) + (if tiles { 34 } else { 0 }) + sprite_falls(sprites);
+    mcacc_apply_falls(b, falls);
+}
+
+#[inline(always)]
+fn one(flag: bool) -> u32
+    ensures sem { result ≡ cond flag 1 0 }
+{
+    if flag { 1 } else { 0 }
+}
+
+#[inline(always)]
+fn flag_at(sprites: &[bool; 8], i: usize) -> u32
+    requires inside { i < 8 }
+    ensures sem { result ≡ cond (specs.flags sprites.now i) 1 0 }
+    ensures small { result ≤ 1 }
+{
+    one(sprites[i])
+}
+
+/// How many of the eight sprites on a line have their patterns in the upper half.
+#[inline(always)]
+fn sprite_falls(sprites: &[bool; 8]) -> u32
+    ensures sem { result ≡ specs.sprite_falls (specs.flags sprites.now) }
+    ensures bounded { result ≤ 8 }
+{
+    flag_at(sprites, 0)
+        + flag_at(sprites, 1)
+        + flag_at(sprites, 2)
+        + flag_at(sprites, 3)
+        + flag_at(sprites, 4)
+        + flag_at(sprites, 5)
+        + flag_at(sprites, 6)
+        + flag_at(sprites, 7)
+}
+
+/// How many times `falls` (> 0) A12 falls clock the MC-ACC IRQ counter from prescaler `p`.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+#[inline(always)]
+fn mcacc_clocks(p: u8, falls: u32) -> u32
+    requires small { p ≤ 8 }
+    requires some { 0 < falls }
+    requires few { falls ≤ 64 }
+    ensures sem { result ≡ specs.mcacc_clocks p falls }
+    ensures bounded { result ≤ 8 }
+{
+    let cur: u32 = if p >= 8 { ((p as u32) + 1) % 8 } else { p as u32 };
+    let left: u32 = if p >= 8 { falls - 1 } else { falls };
+    if left == 0 {
+        0
+    } else if cur == 0 {
+        (left + 7) / 8
+    } else {
+        (cur + left - 1) / 8
+    }
+}
+
+/// The MC-ACC 3-bit prescaler after `falls` A12 falls from `p`.
+#[inline(always)]
+fn mcacc_next_p(p: u8, falls: u32) -> u8
+    requires small { p ≤ 8 }
+    requires few { falls ≤ 64 }
+    ensures sem { result ≡ specs.mcacc_next_p p falls }
+    ensures small { result < 8 }
+{
+    (((p as u32) + falls) % 8) as u8
+}
+
+/// Applies `falls` A12 falls to an MC-ACC chip and leaves A12 low.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+fn mcacc_apply_falls(b: &mut Mmc3, falls: u32)
+    requires few { falls ≤ 64 }
+    ensures sem { b.new ≡ specs.mcacc_falls falls b.old }
+{
+    if falls == 0 {
+        return;
+    }
+    let clocks = mcacc_clocks(b.a12_low_cycles, falls);
+    let next_p = mcacc_next_p(b.a12_low_cycles, falls);
+    let mut k: u32 = 0;
+    while k < clocks {
+        b.clock_irq();
+        k += 1;
+    }
+    b.a12_low_cycles = next_p;
+    b.a12_last = false;
+}
+
+/// For how many cycles Acclaim's MC-ACC certainly keeps its interrupt line down while the picture is
+/// drawn. Works from dot 1 of a line (counting whole lines and the first 256 dots, or a prefix of
+/// columns when background tiles are in the upper half) and from mid-line dots 2..=256 when background
+/// tiles are in the lower half.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+pub fn mcacc_cycles(nes: &Nes) -> u32
+    requires fits { specs.FitsMmc3 nes.now }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    match &nes.cart.board {
+        Board::Mmc3(b) => return mcacc_chip_cycles(nes, b),
+        Board::Txsrom(b) => return mcacc_chip_cycles(nes, &b.mmc3),
+        Board::Mmc3x(b) => return mcacc_chip_cycles(nes, &b.mmc3),
+        _ => 0,
+    }
+}
+
+fn mcacc_chip_cycles(nes: &Nes, b: &Mmc3) -> u32
+    requires fits { specs.FitsMmc3 nes.now }
+    requires chip { specs.board_mmc3 nes.now.cart.board ≡ b.now }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    if !b.is_mcacc()
+        || b.irq_pending
+        || nes.ppu.scanline >= 240
+        || !look::covers(&nes.cart)
+    {
+        return 0;
+    }
+    let safe = mcacc_safe_falls(b);
+    let entry = one(b.a12_last);
+    if safe < entry {
+        return 0;
+    }
+    let rem = safe - entry;
+    let p = &nes.ppu;
+    if line::starts(p) && p.dot == 1 && !p.sprite_overflow_pending {
+        return mcacc_from_start(nes, b, rem);
+    }
+    mcacc_mid_line(nes, b)
+}
+
+/// Maximum number of A12 falls on Acclaim's MC-ACC that cannot raise the interrupt.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+#[inline(always)]
+fn mcacc_safe_falls(b: &Mmc3) -> u32
+    ensures sem { result ≡ specs.mcacc_safe_falls b.now }
+    ensures bounded { result ≤ 2048 }
+{
+    let rises: u32 = if b.irq_counter == 0 || b.irq_reload {
+        b.irq_latch as u32 + 1
+    } else {
+        b.irq_counter as u32
+    };
+    let before: u32 = if b.a12_low_cycles == 0 {
+        0
+    } else if b.a12_low_cycles >= 8 {
+        8
+    } else {
+        8 - b.a12_low_cycles as u32
+    };
+    before + 8 * (rises - 1)
+}
+
+#[inline(always)]
+fn mcacc_tail(tiles: bool) -> u32
+    ensures sem { result ≡ specs.mcacc_tail_falls tiles }
+{
+    if tiles { 31 } else { 0 }
+}
+
+#[inline(always)]
+fn mcacc_per_line(tiles: bool) -> u32
+    ensures sem { result ≡ specs.mcacc_per_line tiles }
+{
+    if tiles { 43 } else { 8 }
+}
+
+/// How many cycles are over before the dot that comes after the next `dots`.
+#[inline(always)]
+fn mcacc_over_before(nes: &Nes, dots: u32) -> u32
+    requires wait {
+        (0 < nes.now.clock.ppu_wait)
+        × (nes.now.clock.ppu_wait ≤ (specs.timing_spec nes.now.region).cpu_div)
+    }
+    requires few { dots ≤ 100000 }
+    ensures count { result ≤ specs.due nes.now.region nes.now.clock.ppu_wait dots }
+{
+    let timing = clock::timing(nes.region);
+    ((nes.clock.ppu_wait + dots as u64 * timing.ppu_div - 1) / timing.cpu_div) as u32
+}
+
+/// Cycles from dot 1 of a visible line with rendering on, given `rem` falls of headroom after the
+/// dot-1 entry fall.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+fn mcacc_from_start(nes: &Nes, b: &Mmc3, rem: u32) -> u32
+    requires ready { specs.McAccStart b.now nes.now rem }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    let p = &nes.ppu;
+    let tiles = p.ctrl_out & 0x10 != 0;
+    let tail = mcacc_tail(tiles);
+    if rem < tail {
+        let early = 8 * rem + 8;
+        return mcacc_over_before(nes, early);
+    }
+    let per_line = mcacc_per_line(tiles);
+    let avail = (rem - tail) / per_line;
+    let left = 239 - p.scanline as u32;
+    let whole = if avail < left { avail } else { left };
+    let dots = 341 * whole + 256;
+    mcacc_over_before(nes, dots)
+}
+
+/// Cycles from a mid-line dot (2..=256) when background tiles are in `$0000`, where dots up to 256
+/// produce no A12 falls beyond the initial fall if A12 was high.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn mcacc_mid_line(nes: &Nes, b: &Mmc3) -> u32
+    requires ready { specs.McAccMid b.now nes.now }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    let p = &nes.ppu;
+    let tiles = p.ctrl_out & 0x10 != 0;
+    if tiles || p.dot < 2 || p.dot > 256 || !p.rendering_active || !ppu::many::settled(p) {
+        return 0;
+    }
+    let dots = 257 - p.dot as u32;
+    mcacc_over_before(nes, dots)
 }
 
 /// Like `turn`, for `pre_render` where `beat.from` is 2, 3 or 4.
