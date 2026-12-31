@@ -1309,6 +1309,230 @@ def build_fcg_jump2_rom():
     )
 
 
+def build_latch_m152_rom():
+    """Mapper 152 (Latch): 16 KiB PRG switch + 8 KiB CHR + 1-screen mirroring bit 7
+    with bus conflicts at $8000-$FFFF, plus $6000-$7FFF PRG RAM (keeps_pages)."""
+    a = Asm(origin=0xC000)
+    emit_ppu_init(a, ctrl=0x88)
+
+    a.label("frame")
+    emit_wait_frame(a, "l152")
+    emit_page_cross_accesses(a, write_ram=True)
+
+    # Mirroring (bit 7) + CHR (bits 3..0) from frame; PRG (bits 6..4) cycles with CHR & mirror kept same!
+    # Identity table at $FE00..$FEFF avoids bus conflicts for STA $FE00,X.
+    # Step 1: set CHR = frame & 7, mirror = (frame & 1) << 7, PRG = 0
+    a.emit(0xA5, 0x00, 0x29, 0x01, 0x4A, 0x6A, 0x85, 0x12)  # $12 = (frame & 1) << 7 (via LSR; ROR)
+    a.emit(0xA5, 0x00, 0x29, 0x07, 0x05, 0x12, 0x85, 0x13)  # $13 = mirror | chr
+    a.emit(0xA6, 0x13, 0x9D, 0x00, 0xFE)  # change CHR/mirror (not apart)
+    a.emit(0x9D, 0x00, 0xFE)              # repeat same (apart!)
+
+    # Step 2: PRG-only bank switches (bits 6..4 = 1..7, keeping CHR + mirror unchanged -> apart!)
+    a.emit(0xA0, 0x10)
+    a.label("prg_loop")
+    a.emit(0x98, 0x05, 0x13, 0xAA, 0x9D, 0x00, 0xFE)  # PRG-only switch (apart!)
+    a.emit(0xA2, 0x27, 0xBD, 0xF0, 0x80)              # page-crossing ROM read from switched bank
+    emit_mix_a(a)
+    a.emit(0x98, 0x18, 0x69, 0x10, 0xA8, 0xC0, 0x80)
+    a.branch(0xD0, "prg_loop")
+
+    # More mid-picture page-crossing reads
+    a.emit(0xA2, 0x18)
+    a.label("rd_loop")
+    a.emit(0xBD, 0xF0, 0x80)
+    emit_mix_a(a)
+    a.emit(0xCA)
+    a.branch(0xD0, "rd_loop")
+
+    a.jmp("frame")
+
+    a.label("nmi")
+    a.emit(0xE6, 0x00, 0x40)
+    a.label("irq")
+    a.emit(0x40)
+
+    last_bank = bytearray(a.build(size=16384, nmi_label="nmi", irq_label="irq"))
+    last_bank[0x3E00:0x3F00] = bytes(range(256))
+    rng = random.Random(15201)
+    prg = bytearray(rng.getrandbits(8 * 128 * 1024).to_bytes(128 * 1024, "little"))
+    prg[-16384:] = last_bank
+    return ines2(bytes(prg), distinct_chr(128 * 1024, seed=15202), mapper=152, flags6=1, prg_ram_shift=7)
+
+
+def build_latch_m113_rom():
+    """Mapper 113 (Latch at $4100): 32 KiB PRG switch, 8 KiB CHR, H/V mirroring bit 7,
+    and $6000-$7FFF PRG RAM (keeps_pages)."""
+    a = Asm(origin=0xE000)
+    emit_ppu_init(a, ctrl=0x88)
+
+    a.label("frame")
+    emit_wait_frame(a, "l113")
+    emit_page_cross_accesses(a, write_ram=True)
+
+    # Set mirroring (bit 7) + CHR (bits 2..0)
+    a.emit(0xA5, 0x00, 0x29, 0x01, 0x4A, 0x6A, 0x85, 0x12)
+    a.emit(0xA5, 0x00, 0x29, 0x07, 0x05, 0x12, 0x85, 0x13)
+    a.emit(0x8D, 0x00, 0x41)  # change CHR/mirror
+    a.emit(0x8D, 0x00, 0x41)  # no-op repeat (apart!)
+
+    # PRG-only 32 KiB switches (bits 5..3 = 0..3 -> $00, $08, $10, $18; apart!)
+    for prg_bits in (0x08, 0x10, 0x18, 0x00):
+        a.emit(0xA5, 0x13, 0x09, prg_bits, 0x8D, 0x00, 0x41)
+        a.emit(0xA2, 0x27, 0xBD, 0xF0, 0x80)
+        emit_mix_a(a)
+
+    a.emit(0xA2, 0x18)
+    a.label("rd113")
+    a.emit(0xBD, 0xF0, 0x80)
+    emit_mix_a(a)
+    a.emit(0xCA)
+    a.branch(0xD0, "rd113")
+    a.jmp("frame")
+
+    a.label("nmi")
+    a.emit(0xE6, 0x00, 0x40)
+    a.label("irq")
+    a.emit(0x40)
+
+    code_bank = a.build(size=8192, nmi_label="nmi", irq_label="irq")
+    rng = random.Random(11301)
+    prg = bytearray(rng.getrandbits(8 * 128 * 1024).to_bytes(128 * 1024, "little"))
+    # Place identical code at $E000-$FFFF of every 32 KiB PRG bank (4 banks)
+    for b in range(4):
+        prg[b * 32768 + 24576 : (b + 1) * 32768] = code_bank
+    return ines2(bytes(prg), distinct_chr(128 * 1024, seed=11302), mapper=113, flags6=1, prg_ram_shift=7)
+
+
+def build_latch_m184_rom():
+    """Mapper 184 (Latch at $6000-$7FFF): 4 KiB lower + 4 KiB upper CHR banks, fixed 32 KiB PRG."""
+    a = Asm(origin=0x8000)
+    emit_ppu_init(a, ctrl=0x88)
+
+    a.label("frame")
+    emit_wait_frame(a, "l184")
+    emit_page_cross_accesses(a, write_ram=False)
+
+    # Lower 4K = frame & 7, upper 4K = 4 + ((frame >> 1) & 3)
+    a.emit(0xA5, 0x00, 0x29, 0x07, 0x85, 0x12)
+    a.emit(0xA5, 0x00, 0x4A, 0x29, 0x03, 0x0A, 0x0A, 0x0A, 0x0A, 0x05, 0x12)
+    a.emit(0xA2, 0x20, 0x9D, 0xF0, 0x60)  # page-crossing latch write to $6110 (changes CHR)
+    a.emit(0x9D, 0xF0, 0x60)              # page-crossing no-op latch write (apart!)
+
+    a.emit(0xA2, 0x18)
+    a.label("rd184")
+    a.emit(0xBD, 0xF0, 0x80)
+    emit_mix_a(a)
+    a.emit(0xCA)
+    a.branch(0xD0, "rd184")
+    a.jmp("frame")
+
+    a.label("nmi")
+    a.emit(0xE6, 0x00, 0x40)
+    a.label("irq")
+    a.emit(0x40)
+
+    prg = a.build(size=32768, nmi_label="nmi", irq_label="irq")
+    return ines2(prg, distinct_chr(32 * 1024, seed=18401), mapper=184, flags6=1, prg_ram_shift=0)
+
+
+def build_latch_m96_rom():
+    """Mapper 96 (Oeka Kids): PPU-address-driven 4 KiB CHR RAM banking (`latch_ppu_addr` / `aux`),
+    bus-conflict latch at $8000-$FFFF for 32 KiB PRG + outer CHR bit 2, and $6000-$7FFF PRG RAM."""
+    a = Asm(origin=0xE000)
+    a.emit(0x78, 0xD8, 0xA2, 0xFF, 0x9A)
+    a.emit(0xA9, 0x00, 0x8D, 0x00, 0x20, 0x8D, 0x01, 0x20)
+    a.emit(0xA9, 0x40, 0x8D, 0x17, 0x40)
+    a.emit(0xA9, 0x01, 0x8D, 0x15, 0x40, 0xA9, 0xBF, 0x8D, 0x00, 0x40)
+    a.emit(0xA9, 0x00, 0xA2, 0x18)
+    a.label("z96")
+    a.emit(0x95, 0x00, 0xCA)
+    a.branch(0xD0, "z96")
+    a.emit(0xA9, 0x5D, 0x85, 0x10)
+    for lbl in ("v1", "v2"):
+        a.label(lbl)
+        a.emit(0x2C, 0x02, 0x20)
+        a.branch(0x10, lbl)
+
+    # Init distinct opaque tiles in all 4 quadrant banks of outer=0 (plus bank 3 sprite tile 1)
+    # and bank 4 + bank 7 of outer=1 so both outer CHR halves render visibly and hit sprite 0.
+    for outer, tag in ((0x00, "o0"), (0x04, "o1")):
+        a.emit(0xA2, outer, 0x8A, 0x9D, 0x00, 0xFE)
+        for q in range(4):
+            a.emit(0xA9, 0x20 + q, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20)  # latch aux = q
+            a.emit(0xA9, 0x00, 0x8D, 0x06, 0x20, 0x8D, 0x06, 0x20)
+            a.emit(0xA0, 0x04, 0xA2, 0x00)
+            lbl = f"c96_{tag}_{q}"
+            a.label(lbl)
+            a.emit(0x8A, 0x49, (q * 53 + outer * 7 + 0x35) & 0xFF, 0x09, 0x81, 0x8D, 0x07, 0x20, 0xCA)
+            a.branch(0xD0, lbl)
+            a.emit(0x88)
+            a.branch(0xD0, lbl)
+        # Solid tile 1 at $1010-$101F (bank outer | 3) for sprite 0 hit
+        a.emit(0xA9, 0x10, 0x8D, 0x06, 0x20, 0xA9, 0x10, 0x8D, 0x06, 0x20)
+        a.emit(0xA2, 0x10, 0xA9, 0xFF)
+        s_lbl = f"s96_{tag}"
+        a.label(s_lbl)
+        a.emit(0x8D, 0x07, 0x20, 0xCA)
+        a.branch(0xD0, s_lbl)
+
+    a.emit(0xA2, 0x00, 0x8A, 0x9D, 0x00, 0xFE)
+    # Palette + nametable 0 + OAM sprite 0
+    a.emit(0xA9, 0x3F, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20)
+    for c in (0x0F, 0x16, 0x26, 0x30, 0x0F, 0x12, 0x22, 0x32,
+              0x0F, 0x1A, 0x2A, 0x3A, 0x0F, 0x14, 0x24, 0x34,
+              0x0F, 0x11, 0x21, 0x31):
+        a.emit(0xA9, c, 0x8D, 0x07, 0x20)
+    a.emit(0xA9, 0x20, 0x8D, 0x06, 0x20, 0xA9, 0x00, 0x8D, 0x06, 0x20)
+    a.emit(0xA2, 0x04, 0xA0, 0x00)
+    a.label("nt96")
+    a.emit(0x98, 0x29, 0x3F, 0x09, 0x01, 0x8D, 0x07, 0x20, 0xC8)
+    a.branch(0xD0, "nt96")
+    a.emit(0xCA)
+    a.branch(0xD0, "nt96")
+    a.emit(0xA2, 0x00, 0xA9, 0xFF)
+    a.label("oam96")
+    a.emit(0x9D, 0x00, 0x02, 0xE8)
+    a.branch(0xD0, "oam96")
+    a.emit(0xA9, 40, 0x8D, 0x00, 0x02, 0xA9, 1, 0x8D, 0x01, 0x02)
+    a.emit(0xA9, 0, 0x8D, 0x02, 0x02, 0xA9, 32, 0x8D, 0x03, 0x02)
+    a.emit(0xA9, 0x00, 0x8D, 0x03, 0x20, 0xA9, 0x02, 0x8D, 0x14, 0x40)
+    a.emit(0xA9, 0x00, 0x8D, 0x06, 0x20, 0x8D, 0x06, 0x20)
+    a.emit(0xA9, 0x88, 0x8D, 0x00, 0x20, 0xA9, 0x1E, 0x8D, 0x01, 0x20, 0x58)
+
+    a.label("frame")
+    emit_wait_frame(a, "l96")
+    emit_page_cross_accesses(a, write_ram=True)
+
+    # Outer CHR bit 2 toggles every other frame (not apart), then PRG-only bits 1..0 switch mid-picture (apart!)
+    a.emit(0xA5, 0x00, 0x29, 0x01, 0x0A, 0x0A, 0x85, 0x12)  # outer = (frame & 1) << 2
+    a.emit(0xA6, 0x12, 0x8A, 0x9D, 0x00, 0xFE)              # outer switch (may change bit 2)
+    for prg_b in (1, 2, 3, 0):
+        a.emit(0xA5, 0x12, 0x09, prg_b, 0xAA, 0x9D, 0x00, 0xFE)  # PRG-only switch (apart, commutes with aux!)
+        a.emit(0xA2, 0x27, 0xBD, 0xF0, 0x80)
+        emit_mix_a(a)
+
+    a.emit(0xA2, 0x18)
+    a.label("rd96")
+    a.emit(0xBD, 0xF0, 0x80)
+    emit_mix_a(a)
+    a.emit(0xCA)
+    a.branch(0xD0, "rd96")
+    a.jmp("frame")
+
+    a.label("nmi")
+    a.emit(0xE6, 0x00, 0x40)
+    a.label("irq")
+    a.emit(0x40)
+
+    code_bank = bytearray(a.build(size=8192, nmi_label="nmi", irq_label="irq"))
+    code_bank[0x1E00:0x1F00] = bytes(range(256))
+    rng = random.Random(9601)
+    prg = bytearray(rng.getrandbits(8 * 128 * 1024).to_bytes(128 * 1024, "little"))
+    for b in range(4):
+        prg[b * 32768 + 24576 : (b + 1) * 32768] = code_bank
+    return ines2(bytes(prg), b"", mapper=96, flags6=1, prg_ram_shift=7, chr_ram_shift=9)
+
+
 def parse_coverage(path):
     cov = {}
     with open(path, "r", encoding="utf-8") as f:
@@ -1442,6 +1666,19 @@ class ApartMoreTest(unittest.TestCase):
             with self.subTest(tag=tag):
                 cov = self.check_both(rom, tag, frames=16)
                 self.assertGreater(cov.get("int.irq", 0), 8, f"expected IRQs in {tag}")
+                self.assertGreater(cov.get("opcode.BD", 0), 100, f"expected page-crossing reads in {tag}")
+                self.assertGreater(cov.get("opcode.9D", 0), 10, f"expected page-crossing writes in {tag}")
+
+    def test_latch_apart(self):
+        cases = [
+            ("latch_m152", build_latch_m152_rom(), 14),
+            ("latch_m113", build_latch_m113_rom(), 14),
+            ("latch_m184", build_latch_m184_rom(), 14),
+            ("latch_m96", build_latch_m96_rom(), 20),
+        ]
+        for tag, rom, frames in cases:
+            with self.subTest(tag=tag):
+                cov = self.check_both(rom, tag, frames=frames)
                 self.assertGreater(cov.get("opcode.BD", 0), 100, f"expected page-crossing reads in {tag}")
                 self.assertGreater(cov.get("opcode.9D", 0), 10, f"expected page-crossing writes in {tag}")
 
