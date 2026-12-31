@@ -14,7 +14,7 @@ power-on, and there is no reset.
 
 | Result | Frames | Holds for |
 |---|---:|---|
-| The run in [`runs/karnov-2743.rnm`](../../runs/karnov-2743.rnm) | 2,743 | a jump from stage 3 to the ending; replayed on `ratnes` and on Mesen; it works in 18 of 24 power-on phases |
+| The run in [`runs/karnov-2743.rnm`](../../runs/karnov-2743.rnm) | 2,743 | a jump from stage 3 to the ending; replayed on `ratnes` and on Mesen; it works in 18 of 24 power-on phases, and holds opposite directions in nine frames |
 | The run in `ordinary.rnm` | 4,889 | stage 9 played to its end; replayed on `ratnes`, FCEUmm and QuickNES |
 | The run in `win.rnm` | 6,199 | an older one through stage 9, which `trace` follows cycle by cycle; replayed on the same three |
 | Lower bound, `prefix` | 222 | every input, on each of the nine stages that the title screen can select |

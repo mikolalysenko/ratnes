@@ -106,11 +106,113 @@ fn drawn(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     if first != 0 {
         return first;
     }
-    let begun = if nes.ppu.dot > 1 { one_by_one(nes, left, out) } else { 0 };
-    if begun == left {
-        return begun;
+    drawn_visible(nes, left, out)
+}
+
+/// Visible lines with rendering on: finish a mid-line remainder (taking dots 257 to 340 in one
+/// step when ready), take as many whole lines as fit, then take dots 0/1 to 256 if they fit.
+fn drawn_visible(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
     }
-    begun + counted(nes, left - begun, out)
+{
+    let a = if nes.ppu.dot > 1 && nes.ppu.dot != 257 { one_by_one(nes, left, out) } else { 0 };
+    if a == left {
+        return a;
+    }
+    let b = if nes.ppu.dot == 257 { late_half(nes, left - a, out) } else { 0 };
+    let ab = a + b;
+    if ab == left {
+        return ab;
+    }
+    let c = counted(nes, left - ab, out);
+    let abc = ab + c;
+    if abc == left {
+        return abc;
+    }
+    abc + early_half(nes, left - abc, out)
+}
+
+/// Dots 0 to 256 (or 1 to 256) of a visible line on a board that counts in them, if all of them
+/// are in the `left` cycles. Returns how many cycles are over: none if not ready or too few
+/// cycles are left.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+fn early_half(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let wait = nes.clock.ppu_wait;
+    if !line::starts(&nes.ppu)
+        || wait == 0
+        || wait > length
+        || !clocks::follows(&nes.cart)
+        || !look::covers(&nes.cart)
+    {
+        return 0;
+    }
+    let from = nes.ppu.dot as u32;
+    let next = wait + (257 - from) as u64 * step;
+    if next > left as u64 * length + step {
+        return 0;
+    }
+    let look = look::find(&nes.cart);
+    let reached = (next - 1) / length;
+    let over = if reached < left as u64 { reached as u32 } else { left };
+    let beat = Beat { wait: wait as u32, step: step as u32, length: length as u32, from };
+    let frames = nes.ppu.frame;
+    let vblanks = nes.ppu.vblanks;
+    line::counted_early(&mut nes.ppu, &mut nes.cart, &look, &beat, over, &mut out.video);
+    nes.clock.ppu_wait = next - over as u64 * length;
+    nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
+    nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
+    over
+}
+
+/// Dots 257 to 340 of a visible line on a board that counts in them, if all 84 dots are in the
+/// `left` cycles. Returns how many cycles are over: none if not ready or too few cycles are left.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
+fn late_half(nes: &mut Nes, left: u32, out: &mut Output) -> u32
+    requires some { 0 < left }
+    ensures within { result ≤ left }
+    ensures sem {
+        specs.picture (left - result) (nes.new, out.new) ≡ specs.picture left (nes.old, out.old)
+    }
+{
+    let timing = clock::timing(nes.region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let wait = nes.clock.ppu_wait;
+    if !line::late_starts(&nes.ppu)
+        || wait == 0
+        || wait > length
+        || !clocks::follows(&nes.cart)
+        || !look::covers(&nes.cart)
+    {
+        return 0;
+    }
+    let next = wait + 84 * step;
+    if next > left as u64 * length + step {
+        return 0;
+    }
+    let look = look::find(&nes.cart);
+    let reached = (next - 1) / length;
+    let over = if reached < left as u64 { reached as u32 } else { left };
+    let beat = Beat { wait: wait as u32, step: step as u32, length: length as u32, from: 257 };
+    let frames = nes.ppu.frame;
+    let vblanks = nes.ppu.vblanks;
+    line::counted_late(&mut nes.ppu, &mut nes.cart, &look, &beat, over, &mut out.video);
+    nes.clock.ppu_wait = next - over as u64 * length;
+    nes.counters.frames = nes.counters.frames.wrapping_add(nes.ppu.frame.wrapping_sub(frames));
+    nes.counters.vblanks = nes.counters.vblanks.wrapping_add(nes.ppu.vblanks.wrapping_sub(vblanks));
+    over
 }
 
 /// The rest of the pre-render line on a board that counts in it, if all its remaining dots are in the
@@ -213,8 +315,17 @@ fn one_by_one(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     if wait == 0 || wait > length || nes.ppu.dot >= 341 {
         return 0;
     }
-    let line = 341 - nes.ppu.dot as u64;
+    let full = 341 - nes.ppu.dot as u64;
     let owed = dots_in(left as u64 * length, wait, step);
+    let line = if nes.ppu.dot < 257
+        && full <= owed
+        && clocks::follows(&nes.cart)
+        && look::covers(&nes.cart)
+    {
+        257 - nes.ppu.dot as u64
+    } else {
+        full
+    };
     let count = if line < owed { line } else { owed };
     let frames = nes.ppu.frame;
     let vblanks = nes.ppu.vblanks;
@@ -522,9 +633,12 @@ fn settle_ports(ports: &mut Ports, cycles: u32, odd: bool, pads: [u8; 2])
     if ports.oe == 0 && !ports.strobe && !ports.out_strobe {
         return;
     }
+    // Two cycles bring the strobe line to the pads and end a read: from then on every cycle
+    // leaves the ports as they are, even while the program holds the strobe up.
+    let few = if cycles < 2 { cycles } else { 2 };
     let mut turn = odd;
     let mut n: u32 = 0;
-    while n < cycles {
+    while n < few {
         ports.finish_bus(0, pads);
         ports.tick(turn, pads);
         turn = !turn;
