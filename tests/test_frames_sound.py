@@ -47,8 +47,9 @@ def restless_rom():
     return ines(prg)
 
 
-# The registers of each chip that a cartridge brings, and some of the console's own that make it read samples.
-OWN = [0x4000, 0x4002, 0x4010, 0x4012, 0x4013, 0x4015]
+# The registers of each chip that a cartridge brings, and some of the console's own that make it read samples and
+# copy sprites, which an MMC5's converter hears.
+OWN = [0x4014, 0x4002, 0x4010, 0x4012, 0x4013, 0x4015]
 CHIPS = {
     # https://www.nesdev.org/wiki/MMC5_audio with the converter's two ways, and its list of banks
     "MMC5": (5, [0x5000, 0x5002, 0x5003, 0x5004, 0x5006, 0x5007, 0x5010, 0x5011, 0x5015, 0x5015] + OWN),
