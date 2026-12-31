@@ -8,7 +8,7 @@ use lift::CertError;
 use lift::cert_v3::Location;
 use lift::parts::{self, Aid, Taken};
 use lift::ring::Open;
-use lift::ring_gate::{Gates, finish, guests, head, others, read, serve, size};
+use lift::ring_gate::{Gates, admits, finish, guests, head, others, read, serve, served, size};
 use lift::typed_gate::{Miss, Part};
 use lift::typed_serve::Spot;
 
@@ -28,6 +28,8 @@ pub struct Gated {
     pub table: usize,
     pub path: String,
     pub books: Vec<String>,
+    /// Look at all that the gates ask before the rows of any book.
+    pub first: bool,
 }
 
 /// The gates of table k, or how many tables have some.
@@ -97,6 +99,52 @@ fn next(
     Ok(v)
 }
 
+// The rows of gates that the books in the file would serve besides those in
+// done, if their own rows are right. Those stay unread.
+fn offers(
+    prg: &[u8], d: &[u8], o: &Open, gs: &Gates, path: &String, k: usize, done: Vec<Spot>, miss: &mut Miss,
+    log: &mut Location,
+) -> Result<Vec<Spot>, Fault>
+    requires decoded { Decoded d.now o.now }
+{
+    let b = match crate::read_joint(&Some(path.clone()), Some(k)) {
+        Ok(b) => b,
+        Err(e) => return Err(Fault::File(e)),
+    };
+    let aid = match parts::front(prg, &o.table.cert.goals, &b, log) {
+        Ok(v) => v,
+        Err(e) => return Err(Fault::Gate(e, path.clone())),
+    };
+    match serve(prg, d, o, gs, &aid, done, miss) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(Fault::Gate(e, path.clone())),
+    }
+}
+
+// All that can be wrong with the gates of a table without the rows of a book:
+// the prices, the claims, the entries and exits. The rows take nearly all of the
+// time, and a claim that is a frame too high is refused here. This can only
+// refuse. What it accepts is looked at again with the rows. Only with
+// --gates-first, as it may name another fault than the one that comes first.
+fn glance(
+    prg: &[u8], d: &Vec<u8>, o: &Open, gs: &Gates, gated: &Gated, k: usize, miss: &mut Miss, log: &mut Location,
+) -> Result<(), Fault>
+    requires decoded { Decoded d.now o.now }
+{
+    if !gated.first { return Ok(()); }
+    if !admits(prg, d, o, gs, miss) { return Err(Fault::Gate(CertError::BadInitMember, gated.path.clone())); }
+    let mut done: Vec<Spot> = Vec::new();
+    let mut i: usize = 0;
+    while i < gated.books.len() {
+        done = offers(prg, d, o, gs, &gated.books[i], k, done, miss, log)?;
+        i += 1;
+    }
+    if !served(gs, &done, miss) {
+        return Err(Fault::Gate(CertError::UncoveredSuccessor, gated.path.clone()));
+    }
+    Ok(())
+}
+
 /// Like lift::ring::check_next. What is in taken was not looked at.
 pub fn check(
     prg: &[u8], ds: &[Vec<u8>], os: &[Open], k: usize, contracts: bool, extra: &[u8], gated: &Gated,
@@ -120,6 +168,7 @@ pub fn check(
         Ok(v) => v,
         Err(e) => return Err(Fault::Gate(e, gated.path.clone())),
     };
+    if let Err(e) = glance(prg, &ds[k], &os[k], &gs, gated, k, miss, log) { return Err(e); }
     let mut done: Vec<Spot> = Vec::new();
     let mut i: usize = 0;
     while i < gated.books.len() {

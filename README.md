@@ -53,9 +53,9 @@ inputs and native `.rnm` for sub-frame timing or a specific power-on clock phase
   </tr>
   <tr>
     <td align="center" width="25%">
-      <a href="runs/README.md#5-karnov"><img src="runs/media/karnov-2855.gif" alt="Karnov, from stage 3 to the ending in 2,855 frames" width="210"></a><br>
-      <b>Karnov</b> — <code>2,855</code>f (<code>0:47.505</code>)<br>
-      <a href="runs/karnov-2855.rnm"><code>runs/karnov-2855.rnm</code></a>
+      <a href="runs/README.md#5-karnov"><img src="runs/media/karnov-2743.gif" alt="Karnov, from stage 3 to the ending in 2,743 frames" width="210"></a><br>
+      <b>Karnov</b> — <code>2,743</code>f (<code>0:45.641</code>)<br>
+      <a href="runs/karnov-2743.rnm"><code>runs/karnov-2743.rnm</code></a>
     </td>
   </tr>
 </table>
@@ -66,7 +66,7 @@ inputs and native `.rnm` for sub-frame timing or a specific power-on clock phase
 | **The Legend of Zelda** | [`runs/zelda-162.rnm`](runs/zelda-162.rnm) · [`181`](runs/zelda-181.rnm) · [`191`](runs/zelda-191.rnm) | `2.70` / `3.01` / `3.18 s` | `ratnes`, Mesen 2.1.1 | Sub-frame `.rnm`: staff credits (`162`), whole ending (`181`), main-loop whole ending (`191`) |
 | **Battletoads** | [`runs/battletoads-3349.rnm`](runs/battletoads-3349.rnm) | `0:55.708` (`3,348f`) | proof-checked `ratnes`, `tools/clocked` | Requires `dot-offset 1` (set in `.rnm`); builds on [MESHUGGAH, feos and Koh1fds’ route](https://tasvideos.org/3528M) |
 | **Contra** | [`runs/contra-4598.rnm`](runs/contra-4598.rnm) | `1:16.51` (`4,598f`) | `ratnes`, `tools/clocked`, Mesen 2.1.1 with matching clocks | Two players warp from Stage 1 to the full credits. **Requires a specific power-on phase.** |
-| **Karnov** | [`runs/karnov-2855.rnm`](runs/karnov-2855.rnm) | `0:47.505` (`2,855f`) | `ratnes`, Mesen 2.1.1 with matching clocks | Stage select to stage 3, then a jump to the real ending. **Depends on the power-on phase.** [Bounds](games/karnov/README.md): at least 222 frames for any input (tested, not proved) |
+| **Karnov** | [`runs/karnov-2743.rnm`](runs/karnov-2743.rnm) | `0:45.641` (`2,743f`) | `ratnes`, Mesen 2.1.1 | Stage select to stage 3, then a jump to the real ending. **Works in 18 of 24 power-on phases.** [Bounds](games/karnov/README.md): at least 222 frames for any input (tested, not proved) |
 
 **[Contra replay settings](runs/README.md#4-contra)** · The warp requires NTSC with
 `dot-offset 0` and `get-first 0`. The movie applies both automatically in `ratnes`.
@@ -375,6 +375,6 @@ The `ratnes` code is licensed under the [MIT License](LICENSE). Contributions ar
 
 ---
 
-*Note on formal verification: every function across all ten machine crates (`5,190` functions, `0 #[partial]`, `0` axioms, `0 unsafe`) is proved total in CI — `Nes::cycle` never panics and `Nes::run_frame` always terminates — and tied to `344,982` lines of AnTT specifications and proofs covering the chips (all `256 / 256` 6502 opcodes and `607` cartridge mapper numbers), console, movie formats, exact BFS checker, lifted console reduction (`R1`), and certificate/contract-book checker (`R3`), alongside a standalone zero-Mathlib Lean 4 export of all `256 / 256` 6502 opcodes (`51,200 / 51,200` SingleStepTests cases passing). See [docs/properties.md](docs/properties.md) and [docs/lean.md](docs/lean.md) for the crate-by-crate breakdown, what is proved versus only tested, and what remains open.*
+*Note on formal verification: every function across all ten machine crates (`5,211` functions, `0 #[partial]`, `0` axioms, `0 unsafe`) is proved total in CI — `Nes::cycle` never panics and `Nes::run_frame` always terminates — and tied to `346,211` lines of AnTT specifications and proofs covering the chips (all `256 / 256` 6502 opcodes and `607` cartridge mapper numbers), console, movie formats, exact BFS checker, lifted console reduction (`R1`), and certificate/contract-book checker (`R3`), alongside a standalone zero-Mathlib Lean 4 export of all `256 / 256` 6502 opcodes (`51,200 / 51,200` SingleStepTests cases passing). See [docs/properties.md](docs/properties.md) and [docs/lean.md](docs/lean.md) for the crate-by-crate breakdown, what is proved versus only tested, and what remains open.*
 
 *The logo was drawn by an image model. Nintendo and NES are trademarks of Nintendo, which has nothing to do with this project.*

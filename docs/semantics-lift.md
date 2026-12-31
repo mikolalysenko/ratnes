@@ -2168,6 +2168,12 @@ that no contract serves. An error in the books themselves has the messages of
 [the next section](#locating-a-failed-check), with the name of the file at the end.
 `tests/test_lift_gate.py` writes small files from scratch.
 
+The rows of the books take nearly all of the time. With `--gates-first 1` everything that
+can be wrong without them is looked at before: the prices and claims of all gates, their
+entries and exits, and whether each row is served. So a claim that is one frame too high is
+refused after seconds. The same certificates are accepted, with the same answer. If more
+than one thing is wrong, another one may be named.
+
 #### Receipts for books that did not change
 
 Most books of a long certificate stay the same from one bound to the next. The proof that

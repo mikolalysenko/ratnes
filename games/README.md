@@ -6,7 +6,7 @@ here holds only what is true of one game.
 | Game | Folder | What is checked |
 |---|---|---|
 | A made-up one | [`example`](example/) | 44 frames at least to the goal, and a run that takes as many |
-| Karnov (USA) | [`karnov`](karnov/) | No ending within 222 frames of Start, whatever is pressed; 3,639 frames at least by the ordinary way through stage 9; a run of 2,855 that jumps from stage 3 to the ending, and one of 4,889 by the ordinary way. Tested, not proved |
+| Karnov (USA) | [`karnov`](karnov/) | No ending within 222 frames of Start, whatever is pressed; 3,639 frames at least by the ordinary way through stage 9; a run of 2,743 that jumps from stage 3 to the ending, and one of 4,889 by the ordinary way. Tested, not proved |
 
 *Super Mario Bros.* 1-1 is older than this form and has a folder of its own, [`wip/smb-1-1`](../wip/smb-1-1/README.md). The
 fastest runs of all games are in [`runs`](../runs/README.md).

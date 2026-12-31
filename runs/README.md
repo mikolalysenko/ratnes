@@ -18,7 +18,7 @@ link each reference movie to its authors.
 | **The Legend of Zelda** (USA, Collector's Edition, MMC1) | [`zelda-191.rnm`](zelda-191.rnm) | **191** | `0:03.178` | Whole ending, returns cleanly to game main loop | Sub-frame `.rnm` (`12,361` `e` events), `0/0/0` clock phase, no open-bus execution after last input. Verified on `ratnes` and Mesen 2.1.1. |
 | **Battletoads** (USA, AxROM) | [`battletoads-3349.rnm`](battletoads-3349.rnm) | **3,348** | `0:55.708` | Power-on to closing scene & text | Native `.rnm` recording required `power-on.dot-offset 1` (`get-first 0`). Verified on proof-checked `ratnes` (`run 51672481983`) and `tools/clocked`. |
 | **Contra** (USA, UNROM) | [`contra-4598.rnm`](contra-4598.rnm) | **4,598** | `1:16.51` | Two-player Stage 1 warp to the full ending | [Requires a specific power-on phase](#4-contra). Verified in `ratnes`, `tools/clocked` and Mesen 2.1.1 with matching clocks. |
-| **Karnov** (USA, mapper 206) | [`karnov-2855.rnm`](karnov-2855.rnm) | **2,855** | `0:47.505` | Stage select to stage 3, then a jump to the ending (first Start to ending) | [Depends on the power-on phase](#5-karnov). Verified in `ratnes` and Mesen 2.1.1 with matching clocks. |
+| **Karnov** (USA, mapper 206) | [`karnov-2743.rnm`](karnov-2743.rnm) | **2,743** | `0:45.641` | Stage select to stage 3, then a jump to the ending (first Start to ending) | [Works in 18 of 24 power-on phases](#5-karnov). Verified in `ratnes` and Mesen 2.1.1. |
 
 ---
 
@@ -49,9 +49,9 @@ link each reference movie to its authors.
   </tr>
   <tr>
     <td align="center" width="25%">
-      <img src="media/karnov-2855.gif" alt="Karnov from stage 3 to the ending in 2,855 frames" width="210"><br>
-      <b><a href="karnov-2855.rnm">karnov-2855.rnm</a></b><br>
-      Karnov — 2,855f (<code>0:47.505</code>)
+      <img src="media/karnov-2743.gif" alt="Karnov from stage 3 to the ending in 2,743 frames" width="210"><br>
+      <b><a href="karnov-2743.rnm">karnov-2743.rnm</a></b><br>
+      Karnov — 2,743f (<code>0:45.641</code>)
     </td>
   </tr>
 </table>
@@ -199,39 +199,43 @@ ratnes run contra.nes --movie runs/contra-4598.rnm --frames 10650 --record contr
 
 ### 5. Karnov
 
-[**Download `karnov-2855.rnm`**](karnov-2855.rnm) · USA, NTSC · Start to ending in **2,855** frames (`0:47.505`)
+[**Download `karnov-2743.rnm`**](karnov-2743.rnm) · USA, NTSC · Start to ending in **2,743** frames (`0:45.641`)
 
-The run selects stage 3 on the title screen with both controllers, plays for 2,645 frames, and
+The run selects stage 3 on the title screen with both controllers, plays for 2,533 frames, and
 [jumps from there to the real ending](../docs/second-game.md#karnov-a-jump-to-the-ending),
 `CONGRATULATIONS!! THE END`. The rest of the game is skipped.
 
 ```sh
-ratnes run karnov.nes --movie runs/karnov-2855.rnm --frames 3000 \
+ratnes run karnov.nes --movie runs/karnov-2743.rnm --frames 3000 \
   --split start=press-any:T --split end=ram:eq:0010:10 \
   --split text=ram:eq:0010:11 --interval start..end --time
 ```
 
-This should report the start in frame 64, the ending in frame 2,918 and its text in frame 2,989.
+This should report the start in frame 64, the ending in frame 2,806 and its text in frame 2,877.
 
 **Clock.** Frame 0 is power-on. The count runs from the first frame that holds Start to the first
-one that ends with `$10` in the byte `$0010`, both included. The last button is pressed in frame 2,917.
+one that ends with `$10` in the byte `$0010`, both included. The last button is pressed in frame 2,805.
 
 **Power-on phase.** The jump needs an interrupt to come within about six CPU cycles, so it depends on
 how the clocks stand at power-on. The movie sets `alignment 0`, `get-first 0` and `dot-offset 0`.
 
 We tried all 24 NTSC [clock combinations](../docs/nondeterminism.md) in `ratnes` with zero-filled RAM.
-**Ten reach the ending:** all eight with dot offset 0, and dot offset 2 with get-first 0 and alignment 0
-or 1. The other 14 miss the jump. Other contents of RAM at power-on haven't been tried.
+**18 reach the ending:** all eight with dot offset 0, all eight with dot offset 1 or 2 and get-first 0, and dot
+offset 2 with get-first 1 and alignment 0 or 1. The other six miss the jump. Other contents of RAM at power-on
+haven't been tried.
 
-**Verification: replayed, not proved.** From Start to the ending, `ratnes` and Mesen 2.1.1 with
-[`--mesen-start ratnes`](../tools/compare/mesen_trace.py) agreed in every frame on all of RAM outside
-the stack page. Five things don't work or are open:
+**Verification: replayed, not proved.** Mesen 2.1.1 enters the ending in the same frame as `ratnes`, from its own
+startup timing as well as with [`--mesen-start ratnes`](../tools/compare/mesen_trace.py). Five things don't work or are
+open:
 
-- Mesen's own startup timing misses the jump.
+- The two emulators don't agree on every byte. With `--mesen-start ratnes`, all of RAM outside the stack page is equal
+  from Start up to frame 1,946. In frame 1,947 the work ends close to the next interrupt, and from there on a frame
+  counter and some bytes that follow it can be one apart. The player is at the same place in every frame that we compared
+  after that. We don't know yet which of the two is right.
 - FCEUmm and QuickNES don't reach the ending with these inputs.
 - It hasn't been tried on a console.
 - It uses the stage select. A version that plays stages 1 and 2 first hasn't been tried.
-- The program stops in frame 3,175, 186 frames after the last text appeared. The text stays on the screen. After the
+- The program stops in frame 3,063, 186 frames after the last text appeared. The text stays on the screen. After the
   ordinary ending the game keeps running.
 
 **Without the jump** the fastest run we have plays stage 9 to its end in 4,889 frames (`1:21.349`):
@@ -244,9 +248,9 @@ fault of the game was known before. If you do, [please tell us](https://github.c
 **ROM:** `Karnov (USA).nes` (whole-file SHA-256 `226ab55b61cfa56beb9e707e9aeebf7f8306bcd4f5466e194240a2917bbc015e`).
 
 <details>
-<summary>Keyframe contact sheet (<code>karnov-2855-sheet.png</code>)</summary>
+<summary>Keyframe contact sheet (<code>karnov-2743-sheet.png</code>)</summary>
 
-![Karnov 2,855 frames contact sheet](media/karnov-2855-sheet.png)
+![Karnov 2,743 frames contact sheet](media/karnov-2743-sheet.png)
 
 </details>
 

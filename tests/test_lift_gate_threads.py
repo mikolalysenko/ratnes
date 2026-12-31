@@ -31,10 +31,28 @@ class Alike:
         return plain
 
 
+FIRST = ("--gates-first", "1")
+
+
+class SameVerdict:
+    """With `--gates-first` the same is accepted, with the same words. What is refused
+    may have another fault named first."""
+
+    def run_gates(self, gates, books, enters=((START, name(0)),), rows=None, packed=False, extra=(), at=0, **files):
+        def go(extra):
+            return super(SameVerdict, self).run_gates(gates, books, enters, rows, packed, extra, at, **files)
+
+        plain, first = go(extra), go((*FIRST, *extra))
+        self.assertEqual((first.returncode, first.stdout), (plain.returncode, plain.stdout), first.stderr)
+        return plain
+
+
 for _name, _case in list(vars(gate).items()):
     if _name.endswith("Tests") and isinstance(_case, type) and issubclass(_case, GateCase):
         _name = f"Threaded{_name}"
         globals()[_name] = type(_name, (Alike, _case), {"__module__": __name__})
+        _name = _name.replace("Threaded", "GatesFirst")
+        globals()[_name] = type(_name, (SameVerdict, _case), {"__module__": __name__})
 del _name, _case
 
 
@@ -69,6 +87,48 @@ class FaultTests(gate.ThreeBooks):
                 self.assertEqual((result.returncode, result.stdout), (1, ""))
                 self.assertTrue(result.stderr.startswith(f"rejected: {UNCOVERED} [{PLACE} table=0 book=0 row=0 "))
                 self.assertTrue(result.stderr.endswith(" [b1]\n"), result.stderr)
+
+
+class FirstLookTests(gate.ThreeBooks):
+    """With `--gates-first`, what the gates ask is compared before the rows of any book are
+    read. Here a book has a wrong row too, and the answer doesn't name it."""
+
+    def setUp(self):
+        super().setUp()
+        c = self.books[0].sides[0].contracts[0]
+        del c.rows[c.at("load 1")]
+
+    def each(self, message, **more):
+        for pack in (pack_joint, pack_compact):
+            books = [pack(b) for b in self.books]
+            for n in (None, *THREADS):
+                with self.subTest(pack=pack.__name__, threads=n):
+                    extra = (*FIRST, *threads(n)) if n else FIRST
+                    self.rejects(self.run_gates(self.gates, books, extra=extra, **more), message)
+
+    def test_the_book_is_wrong(self):
+        self.assertIn(UNCOVERED, self.go().stderr)
+        self.assertEqual(answer(self.go(extra=FIRST)), answer(self.go()))
+
+    def test_without_the_option_the_book_comes_first(self):
+        self.gates[2].claim += 1
+        self.assertIn(UNCOVERED, self.go().stderr)
+
+    def test_the_option_itself(self):
+        self.rejects(self.go(extra=("--gates-first", "2")), "expected --gates-first 1")
+        result = self.go(extra=(*FIRST, *FIRST))
+        self.assertEqual((result.returncode, result.stderr), (2, "rejected: duplicate option: --gates-first\n"))
+
+    def test_a_claim_of_a_gate(self):
+        self.gates[2].claim += 1
+        self.each(f"gate=2 row=0 exit=0: {gate.PRICE} [b2]")
+
+    def test_the_claim_of_the_table(self):
+        self.each(f"gate=0 row=0: {gate.PRICE} [g]", rows=(member(1, 4), goal_member()))
+
+    def test_a_book_is_missing(self):
+        self.books.pop()
+        self.each(f"gate=2 row=0: {gate.UNSERVED} [g]")
 
 
 class MemberTests(gate.ThreeBooks):
