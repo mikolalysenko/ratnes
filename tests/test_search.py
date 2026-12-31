@@ -66,10 +66,11 @@ def compile_driver(exe, libs, name, src, out):
         f"apu={ROOT}/crates/apu/src/lib.rt,core,std",
         f"nes={ROOT}/crates/nes/src/lib.rt,core,std,cart,cpu,ppu,apu",
         f"movie={ROOT}/crates/movie/src/lib.rt,core,std",
-        f"search={ROOT}/crates/search/src/lib.rt,core,std",
-        f"exact={ROOT}/crates/exact/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,search",
+        f"hash={ROOT}/crates/hash/src/lib.rt,core,std",
+        f"search={ROOT}/crates/search/src/lib.rt,core,std,hash",
+        f"exact={ROOT}/crates/exact/src/lib.rt,core,std,cart,cpu,ppu,apu,nes,hash,search",
         f"quick={ROOT}/crates/quick/src/lib.rt,core,std,cart,cpu,ppu,apu,nes",
-        f"{name}={src},core,std,search,exact,cart,nes,quick,movie,cpu,ppu",
+        f"{name}={src},core,std,hash,search,exact,cart,nes,quick,movie,cpu,ppu",
     ]
     build = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     if build.returncode != 0:
