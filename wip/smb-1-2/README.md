@@ -1,15 +1,15 @@
-# Super Mario Bros. 1-2: the first six sections underground
+# Super Mario Bros. 1-2: the first eight sections underground
 
 Work in progress, 31 December 2026. This folder is about the lower bound for the part after
-[1-1](../smb-1-1/). Six sections are checked so far, for every size of Mario: small, big and with
-fire. They are part of the [checked bound for the whole game](../../docs/optimality.md#the-2115-frame-check),
-and all of their 112 frames count there.
+[1-1](../smb-1-1/). Eight sections are checked so far, for every size of Mario: small, big and with
+fire. They are part of the [checked bound for the whole game](../../docs/optimality.md#the-2192-frame-check),
+and all of their 189 frames count there.
 
 ## In short
 
 From the first moment at which the player controls Mario underground in 1-2, it takes **at least
-112 frames** until the game begins to draw column 42 of the level, whatever is pressed on both
-controllers. Until then nothing can happen but ordinary play or Mario's death. This is shown in six
+189 frames** until he is at x 512 in the level, whatever is pressed on both
+controllers. Until then nothing can happen but ordinary play or Mario's death. This is shown in eight
 sections, and the proved `liftcheck` of hosted run
 [`52926439037`](https://github.com/mikolalysenko/ratnes/actions/runs/52926439037) accepted them as
 parts of the proof for the whole game.
@@ -22,27 +22,18 @@ parts of the proof for the whole game.
 | 4 | column 34 | column 36 | 224 to 226 pixels | 74 |
 | 5 | column 36 | column 38 | 256 to 258 pixels | 86 |
 | 6 | column 38 | column 42 | 320 to 322 pixels | 112 |
+| 7 | column 42 | column 46 | 384 to 386 pixels | 138 |
+| 8 | column 46 | x 512 | less than 446 pixels | 189 |
 
-**Where the 112 frames come from.** At the first
-moment of control Mario is at x 40. When column 42 has been drawn, he is at x 319 at least, because the
-picture has moved 320 pixels by then and he can’t fall behind its left edge. At his highest speed, 2.5
-pixels a frame, that takes 112 frames.
+**Where the 189 frames come from.** At the first
+moment of control Mario is at x 40. The books follow him until he is at x 512. At his highest speed, 2.5
+pixels a frame, that takes 189 frames.
 An early form counted only how far the game has drawn the level, which goes on at up to 4 pixels a frame.
 It gave 32 frames for the first two sections; they give 48 now.
 
-**How far the next sections are.** The sections behind column 42 aren't part of the bound for the whole
-game yet. State of 31 December 2026:
-
-| Section | From | To | Frames from control, at least | State |
-| --- | --- | --- | ---: | --- |
-| 7 | column 42 | column 46 | 138 | accepted on its own |
-| 8 | column 46 | column 50 | 162 | accepted on its own |
-
-"Accepted on its own" means that the proved `liftcheck` has read the section and found nothing that leads
-out of it, whatever is pressed. Each starts from all the situations in which the section before it leaves
-Mario alive. For these sections to count, the title screen after the last lost life has to be linked to the
-books for the beginning of the game. That link is accepted on its own too. What is missing is the
-calculation and the check of the whole.
+**What comes next.** The next section would lead to about x 624 and bring about 40 frames. It has to know
+where the first two goombas of the level can be, whatever Mario does. So limits for them have to go
+through all the sections from the start of 1-2 on. That is being prepared.
 
 **What a frame is here.** For each picture the game does its work once: it reads the controllers,
 moves everything and prepares the next picture, about 60 times a second. We count these rounds of
@@ -70,9 +61,9 @@ what the section before proves.
 
 ## What is proved
 
-1. At least 112 frames pass between the start and column 42.
-2. There are only two kinds of way out of each section: Mario is alive when the new column begins,
-   or he is dying. So no level ends inside these sections, no other level begins, and Mario doesn't
+1. At least 189 frames pass between the start and x 512.
+2. There are only two kinds of way out of each section: Mario is alive when the new column begins
+   or when he is at x 512, or he is dying. So no level ends inside these sections, no other level begins, and Mario doesn't
    get out through the floor, the ceiling or the walls.
 
 New in the second section are a brick with several coins, a third goomba, and the first pillars. In the
@@ -82,8 +73,8 @@ third section that goomba walks between two pillars, and the books have to know 
 
 - A program that nobody has to trust wrote a list of all situations that can come up: 823,201 groups
   for the first section, 1,110,764 for the second, 1,020,280 for the third, 782,083 for the fourth,
-  1,237,629 for the fifth and 964,772 for the sixth. Every combination of buttons is allowed in
-  every frame, pausing too.
+  1,237,629 for the fifth, 978,882 for the sixth, 571,168 for the seventh and 736,542 for the
+  eighth. Every combination of buttons is allowed in every frame, pausing too.
 - The checker went through all of these lists. For each group it confirmed that the next instruction
   of the game leads into another group of the list or to one of the ways out. That took less
   than four minutes for each section.
@@ -98,8 +89,7 @@ third section that goomba walks between two pillars, and the books have to know 
 
 ## What is not proved yet
 
-- What follows after a lost life, further than the black screen before the new start, and what
-  follows after the last life, further than the title screen. The second is a way that limits this
-  proof as well: it comes to hardly more than the one over the ground. For a higher number the title
-  has to be linked to the books for the beginning of the game.
-- Anything after column 42.
+- What follows after a lost life in 1-2, further than the black screen before the new start. The
+  proof doesn't use yet that the level then begins again. That way comes to about 2,240 frames and
+  is the next limit for a longer proof.
+- Anything behind x 512.
