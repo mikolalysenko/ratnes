@@ -36,12 +36,15 @@ This comes from a table of 3,867,592 places in the program, with what is known o
 each of them. `liftcheck places` goes through it: power-on lies in the first place, and every way on from a place, with
 any buttons and with an NMI wherever one can come, leads to another place of the table or past the 926 frames. That the
 checker only accepts what is true of the console is proved, in
-[`crates/lift/proofs/WalkBounded.antt`](../../crates/lift/proofs/WalkBounded.antt) (`accepted-from-mmc2-file`). The run of
-the checked executable on the whole table is still to come; an unchecked build of the same source accepts it.
+[`crates/lift/proofs/WalkBounded.antt`](../../crates/lift/proofs/WalkBounded.antt) (`accepted-from-mmc2-file`). The
+executable that the hosted job built from the proved source (run 53075972876, commit `9dab01af`) accepted the whole table
+in 111 seconds.
 
 What it takes for granted:
 
 - the NTSC console as `ratnes` models it, with the RAM zero at power-on and without a reset;
+- the flag of the vertical blank down at power-on, as in `ratnes`. On a console it is
+  [often set](https://www.nesdev.org/wiki/PPU_power_up_state), and then everything, the run too, may come a frame earlier;
 - the value of `$04B0` at the ends of the frames, which is where the program leaves it. The same table also holds for
   `$76`, the value that the byte takes once the request has been seen. A picture of the credits that came about without
   this byte isn't covered.
