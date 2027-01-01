@@ -72,6 +72,9 @@ The second of the two creatures comes when the player uses an item with Select, 
 Which item is offered changes every 64 frames of play, and two of the ten in the cycle bring the creature. The run uses the
 window from 889 to 953 frames of play; the older runs only had the next one, from 1,081 on.
 
+A second jump of this kind, into the table of the first creature, would be faster. It works in a simulator with the creature
+put in place by hand, but we have no inputs for it. [RESULTS.md](RESULTS.md#a-second-jump-not-finished) says how far that got.
+
 ## The files
 
 | File | Contents |
