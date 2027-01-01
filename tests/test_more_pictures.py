@@ -12,6 +12,7 @@ References:
 - https://www.nesdev.org/wiki/INES_Mapper_048
 - https://www.nesdev.org/wiki/RAMBO-1
 - https://www.nesdev.org/wiki/INES_Mapper_158
+- https://www.nesdev.org/wiki/INES_Mapper_096
 """
 import os
 import random
@@ -1200,6 +1201,315 @@ def build_rambo_picture_rom(mapper, schedule, seed=64):
     return nes2(prg, bytes(chr_buf), mapper=mapper, submapper=0)
 
 
+def build_m96_rom(schedule, use_chr_rom=False, four_screen=False, mirroring=0, seed=96):
+    """Builds a synthetic Oeka Kids (mapper 96) ROM with distinct patterns across all 8 4 KiB
+    CHR banks (outer 0/1 x quarters 0..3), distinct tiles in all four nametable quarters,
+    arbitrary vertical/horizontal scroll including quarter boundaries and attribute rows
+    (coarse_y = 30..31 via $2006), mid-picture outer-bank switches ($8000 bit 2, with bus
+    conflicts), mid-picture PPUMASK toggles, 8x8 and 8x16 sprites from both halves, and sprite 0
+    hits.
+    https://www.nesdev.org/wiki/INES_Mapper_096
+
+    Schedule rows: `(ctrl, outer, mid_outer, flags, sx, sy, vhi, vlo)`.
+    `flags` bits: 0x01=mid-frame outer write, 0x02=mid-frame PPUMASK off->on,
+                  0x04=use $2006/$2005/$2005/$2006 (vhi/vlo) to set coarse_y >= 30,
+                  0x08=brief $2002 poll (exercises short blocks / single-line m96).
+    """
+    n = len(schedule)
+    a = Asm(0x8000)
+
+    a.label("delay_x")
+    a.emit(DEX)
+    a.br(BNE, "delay_x")
+    a.emit(RTS)
+
+    a.label("delay_y_pages")
+    a.imm(LDX_IMM, 0x00)
+    a.abs_label(JSR, "delay_x")
+    a.emit(DEY)
+    a.br(BNE, "delay_y_pages")
+    a.emit(RTS)
+
+    a.label("reset")
+    a.emit(SEI, CLD)
+    a.imm(LDX_IMM, 0xFF)
+    a.emit(TXS)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2000)
+    a.abs(STA_ABS, 0x2001)
+    a.abs(STA_ABS, 0x4010)
+    a.imm(LDA_IMM, 0x40)
+    a.abs(STA_ABS, 0x4017)
+
+    for zp in range(0x10):
+        a.imm(LDA_IMM, 0x00)
+        a.imm(STA_ZP, zp)
+
+    for w in ("vbl1", "vbl2"):
+        a.label(w)
+        a.abs(BIT_ABS, 0x2002)
+        a.br(BPL, w)
+
+    if not use_chr_rom:
+        # Fill all 8 4 KiB banks of 32 KiB CHR RAM with distinct per-bank tile patterns.
+        # For each outer (0, 4) and inner quarter q (0..3):
+        #   - write outer to identity table ($8000 bus conflict -> outer)
+        #   - set PPUADDR to $2000 + q*0x100 to latch aux = 4 + q
+        #   - set PPUADDR to $0000 so aux = q maps 4 KiB bank (outer | q) at $0000..$0FFF
+        #   - write 4 KiB tagged by (outer | q), with solid tile 0 ($FF) for sprite 0 hits.
+        for bank in range(8):
+            outer = bank & 4
+            q = bank & 3
+            a.imm(LDX_IMM, outer)
+            a.imm(LDA_IMM, outer)
+            a.abs_label(STA_ABSX, "bus_id")
+            a.abs(BIT_ABS, 0x2002)
+            a.imm(LDA_IMM, 0x20 + q)
+            a.abs(STA_ABS, 0x2006)
+            a.imm(LDA_IMM, 0x00)
+            a.abs(STA_ABS, 0x2006)
+            a.imm(LDA_IMM, 0x00)
+            a.abs(STA_ABS, 0x2006)
+            a.abs(STA_ABS, 0x2006)
+            # Fill 4096 bytes for this 4 KiB bank (8x unrolled: ~5.5 NTSC frames for all 32 KiB).
+            a.imm(LDY_IMM, 0x02)
+            a.imm(LDX_IMM, 0x00)
+            lbl = f"fill_b{bank}"
+            a.label(lbl)
+            a.emit(TXA)
+            a.imm(EOR_IMM, (bank * 37 + 0x5A) & 0xFF)
+            for k in range(8):
+                a.imm(EOR_IMM, ((bank * 13 + k * 29 + 0x17) & 0xFF) if k else 0)
+                a.imm(0x09, 0x82)  # ORA #$82 so tiles stay visibly non-blank
+                a.abs(STA_ABS, 0x2007)
+            a.emit(INX)
+            a.br(BNE, lbl)
+            a.emit(DEY)
+            a.br(BNE, lbl)
+            # Solid tile 0 ($FF) at $0000..$001F of this bank for reliable sprite 0 hits.
+            a.imm(LDA_IMM, 0x00)
+            a.abs(STA_ABS, 0x2006)
+            a.abs(STA_ABS, 0x2006)
+            a.imm(LDA_IMM, 0xFF)
+            a.imm(LDX_IMM, 0x20)
+            slbl = f"solid_b{bank}"
+            a.label(slbl)
+            a.abs(STA_ABS, 0x2007)
+            a.emit(DEX)
+            a.br(BNE, slbl)
+
+    # Restore outer bank 0 before nametable/OAM init.
+    a.imm(LDX_IMM, 0x00)
+    a.imm(LDA_IMM, 0x00)
+    a.abs_label(STA_ABSX, "bus_id")
+
+    # Fill all 4 KiB of nametables ($2000..$2FFF) with distinct bytes per page/quarter.
+    a.abs(BIT_ABS, 0x2002)
+    a.imm(LDA_IMM, 0x20)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDY_IMM, 0x10)
+    a.imm(LDX_IMM, 0x00)
+    a.label("fill_nt")
+    a.emit(TXA)
+    a.imm(EOR_IMM, 0x35)
+    a.emit(CLC)
+    a.imm(ADC_IMM, 0x07)
+    a.abs(STA_ABS, 0x2007)
+    a.emit(INX)
+    a.br(BNE, "fill_nt")
+    a.emit(DEY)
+    a.br(BNE, "fill_nt")
+
+    # Solid tile 0 band at rows 2..4 of NT0 ($2040..$20BF) for sprite 0 hits.
+    a.imm(LDA_IMM, 0x20)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x40)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.imm(LDX_IMM, 0x80)
+    a.label("fill_hit")
+    a.abs(STA_ABS, 0x2007)
+    a.emit(DEX)
+    a.br(BNE, "fill_hit")
+
+    # Palettes ($3F00..$3F1F).
+    a.imm(LDA_IMM, 0x3F)
+    a.abs(STA_ABS, 0x2006)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2006)
+    for i in range(32):
+        a.imm(LDA_IMM, (i * 5 + 1) & 0x3F)
+        a.abs(STA_ABS, 0x2007)
+
+    # OAM shadow at $0200..$02FF with sprites across all 4 quarters (Y=20, 52, 96, 148, 204).
+    m96_sprites = list(BAND_SPRITES) + [
+        (148, 0x20, 0x00, 32), (148, 0x21, 0x01, 64), (148, 0x22, 0x42, 96),
+        (204, 0x30, 0x03, 40), (204, 0x31, 0x80, 88), (204, 0x32, 0xC1, 136),
+    ]
+    a.imm(LDA_IMM, 0xFF)
+    a.imm(LDX_IMM, 0x00)
+    a.label("clear_oam")
+    a.abs(STA_ABSX, 0x0200)
+    a.emit(INX)
+    a.br(BNE, "clear_oam")
+    for idx, (y, tile, attr, x) in enumerate(m96_sprites):
+        base = 0x0200 + idx * 4
+        for off, val in enumerate((y, tile, attr, x)):
+            a.imm(LDA_IMM, val)
+            a.abs(STA_ABS, base + off)
+
+    # Enable rendering + NMI.
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2005)
+    a.abs(STA_ABS, 0x2005)
+    a.imm(LDA_IMM, CTRL_NMI | CTRL_SPR_HI)
+    a.abs(STA_ABS, 0x2000)
+    a.imm(LDA_IMM, 0x1E)
+    a.abs(STA_ABS, 0x2001)
+
+    a.label("main_loop")
+    a.imm(LDA_ZP, 0x01)
+    a.br(BEQ, "main_loop")
+    a.imm(LDA_IMM, 0x00)
+    a.imm(STA_ZP, 0x01)
+
+    # Optional $2002 poll for sprite 0 hit (flags bit 3).
+    a.imm(LDA_ZP, 0x04)
+    a.imm(AND_IMM, 0x08)
+    a.br(BEQ, "skip_poll")
+    a.imm(LDY_IMM, 0x06)
+    a.label("poll_outer")
+    a.imm(LDX_IMM, 0x40)
+    a.label("poll_inner")
+    a.abs(LDA_ABS, 0x2002)
+    a.imm(AND_IMM, 0x40)
+    a.br(BNE, "poll_done")
+    a.emit(DEX)
+    a.br(BNE, "poll_inner")
+    a.emit(DEY)
+    a.br(BNE, "poll_outer")
+    a.label("poll_done")
+    a.imm(LDX_ZP, 0x00)
+    a.abs(STA_ABSX, 0x07C0)
+    a.label("skip_poll")
+
+    # Optional mid-picture outer-bank switch (flags bit 0) after ~70 scanlines.
+    a.imm(LDA_ZP, 0x04)
+    a.imm(AND_IMM, 0x01)
+    a.br(BEQ, "skip_mid_outer")
+    a.imm(LDY_IMM, 0x06)
+    a.abs_label(JSR, "delay_y_pages")
+    a.imm(LDX_ZP, 0x06)
+    a.imm(LDA_ZP, 0x06)
+    a.abs_label(STA_ABSX, "bus_id")
+    a.label("skip_mid_outer")
+
+    # Optional brief PPUMASK off->on mid-picture (flags bit 1).
+    a.imm(LDA_ZP, 0x04)
+    a.imm(AND_IMM, 0x02)
+    a.br(BEQ, "skip_mid_mask")
+    a.imm(LDY_IMM, 0x03)
+    a.abs_label(JSR, "delay_y_pages")
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2001)
+    a.imm(LDX_IMM, 0x40)
+    a.abs_label(JSR, "delay_x")
+    a.imm(LDA_IMM, 0x1E)
+    a.abs(STA_ABS, 0x2001)
+    a.label("skip_mid_mask")
+
+    a.abs_label(JMP_ABS, "main_loop")
+
+    # NMI handler: OAM DMA, set outer bank, scroll/v, PPUCTRL, PPUMASK.
+    a.label("nmi")
+    a.emit(PHA, TXA, PHA, TYA, PHA)
+    a.imm(LDA_IMM, 0x00)
+    a.abs(STA_ABS, 0x2003)
+    a.imm(LDA_IMM, 0x02)
+    a.abs(STA_ABS, 0x4014)
+
+    a.imm(INC_ZP, 0x00)
+    a.imm(LDX_ZP, 0x02)
+
+    a.abs_label(LDA_ABSX, "tbl_flags")
+    a.imm(STA_ZP, 0x04)
+    a.abs_label(LDA_ABSX, "tbl_mid_outer")
+    a.imm(STA_ZP, 0x06)
+
+    # Set outer CHR bank ($8000 bit 2, PRG bank 0 via bus_id[outer]).
+    a.abs_label(LDA_ABSX, "tbl_outer")
+    a.imm(STA_ZP, 0x07)
+    a.imm(STX_ZP, 0x08)
+    a.imm(LDX_ZP, 0x07)
+    a.abs_label(STA_ABSX, "bus_id")
+    a.imm(LDX_ZP, 0x08)
+
+    # Set scroll (either normal $2005/$2005, or $2006/$2005/$2005/$2006 for coarse_y >= 30 with arbitrary fine_y).
+    a.abs(BIT_ABS, 0x2002)
+    a.abs_label(LDA_ABSX, "tbl_ctrl")
+    a.abs(STA_ABS, 0x2000)
+    a.imm(LDA_ZP, 0x04)
+    a.imm(AND_IMM, 0x04)
+    a.br(BNE, "set_v_2006")
+    a.abs_label(LDA_ABSX, "tbl_sx")
+    a.abs(STA_ABS, 0x2005)
+    a.abs_label(LDA_ABSX, "tbl_sy")
+    a.abs(STA_ABS, 0x2005)
+    a.abs_label(JMP_ABS, "scroll_done")
+    a.label("set_v_2006")
+    # $2006(nt<<2), $2005(sy -> sets fine_y), $2005(sx), $2006(vlo -> loads v = t!).
+    a.abs_label(LDA_ABSX, "tbl_vhi")
+    a.abs(STA_ABS, 0x2006)
+    a.abs_label(LDA_ABSX, "tbl_sy")
+    a.abs(STA_ABS, 0x2005)
+    a.abs_label(LDA_ABSX, "tbl_sx")
+    a.abs(STA_ABS, 0x2005)
+    a.abs_label(LDA_ABSX, "tbl_vlo")
+    a.abs(STA_ABS, 0x2006)
+    a.label("scroll_done")
+    a.imm(LDA_IMM, 0x1E)
+    a.abs(STA_ABS, 0x2001)
+
+    a.emit(INX)
+    a.emit(TXA)
+    a.imm(CMP_IMM, n)
+    a.br(BCC, "idx_ok")
+    a.imm(LDA_IMM, 0x00)
+    a.label("idx_ok")
+    a.imm(STA_ZP, 0x02)
+
+    a.imm(LDA_IMM, 0x01)
+    a.imm(STA_ZP, 0x01)
+    a.emit(PLA, TAY, PLA, TAX, PLA, RTI)
+
+    # Bus-conflict identity table for values 0..7 (PRG bank 0 always, bit 2 = outer CHR).
+    a.data("bus_id", [0, 1, 2, 3, 4, 5, 6, 7])
+
+    cols = [
+        "tbl_ctrl", "tbl_outer", "tbl_mid_outer", "tbl_flags",
+        "tbl_sx", "tbl_sy", "tbl_vhi", "tbl_vlo",
+    ]
+    for ci, name in enumerate(cols):
+        a.data(name, [row[ci] for row in schedule])
+
+    code = a.finish(32768, "nmi", "reset", "nmi")
+    if use_chr_rom:
+        chr_buf = bytearray(_tagged_chr(32768, seed + 96))
+        for bk in range(8):
+            for i in range(32):
+                chr_buf[bk * 4096 + i] = 0xFF
+        return nes2(
+            code, bytes(chr_buf), mapper=96, submapper=0,
+            mirroring=mirroring, four_screen=four_screen,
+        )
+    return nes2(
+        code, b"", mapper=96, submapper=0,
+        mirroring=mirroring, four_screen=four_screen, chr_ram_shift=9,
+    )
+
+
 class MorePicturesTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -1402,6 +1712,58 @@ class MorePicturesTests(unittest.TestCase):
                     self.assertGreaterEqual(
                         ram[0x03], 8, f"expected >= 8 RAMBO-1 (mapper {mapper}) IRQs, got {ram[0x03]}"
                     )
+
+    def test_mapper_96_oeka_kids(self):
+        """Mapper 96 (Oeka Kids): 4 KiB lower CHR bank auto-switched by nametable quarter
+        (A9:A8) and fixed upper bank 3 within each 16 KiB outer block ($8000 bit 2). Exercises
+        all 8 4 KiB banks, all 4 nametable quarters, quarter-boundary and attribute-row scrolling
+        (coarse_y = 30..31), mid-picture outer-bank switches & PPUMASK toggles, 8x8 and 8x16
+        sprites from both halves, sprite 0 hits, CHR RAM (32 KiB) & CHR ROM, and mirroring /
+        four-screen modes across NTSC, PAL, and Dendy."""
+        # (ctrl, outer, mid_outer, flags, sx, sy, vhi, vlo)
+        # flags: 0x01=mid outer switch, 0x02=mid PPUMASK toggle, 0x04=set v via $2006, 0x08=poll $2002
+        schedule = [
+            # 1. Outer 0, 8x8 BG low / spr high, scroll (0, 0), full 4-quarter multi-line jump + poll.
+            (CTRL_NMI | CTRL_SPR_HI, 0, 0, 0x08, 0, 0, 0, 0),
+            # 2. Outer 4, 8x8 BG low / spr low (sprites in quarter-switched $0000!), scroll (7, 5), no mid writes.
+            (CTRL_NMI, 4, 4, 0x00, 7, 5, 0, 0),
+            # 3. Outer 0 -> 4 mid-picture, 8x8 BG high / spr low, scroll (13, 59) crossing Q0->Q1 early.
+            (CTRL_NMI | CTRL_BG_HI | 0x01, 0, 4, 0x01, 13, 59, 0, 0),
+            # 4. Outer 4 -> 0 mid-picture, 8x8 both high, scroll (29, 63) starting right on Q0 boundary!
+            (CTRL_NMI | CTRL_BG_HI | CTRL_SPR_HI | 0x02, 4, 0, 0x09, 29, 63, 0, 0),
+            # 5. 8x16 sprites (mixed $0000 & $1000!), scroll (16, 127) starting right on Q1 boundary!
+            (CTRL_NMI | CTRL_TALL | 0x03, 0, 4, 0x03, 16, 127, 0, 0),
+            # 6. 8x16 sprites + BG high, scroll (40, 191) starting right on Q2 boundary, mid outer switch!
+            (CTRL_NMI | CTRL_TALL | CTRL_BG_HI, 4, 0, 0x01, 40, 191, 0, 0),
+            # 7. Attribute-row scroll via $2006/$2005/$2005/$2006: fine_y=3, nt=1, coarse_y=30, coarse_x=5 -> v=$37C5.
+            (CTRL_NMI | CTRL_SPR_HI, 0, 4, 0x0C, 0, 0xF3, 0x04, 0xC5),
+            # 8. Attribute-row boundary via $2006/$2005/$2005/$2006: fine_y=7, nt=2, coarse_y=31, coarse_x=2 -> v=$7BE2 (qroom=0!).
+            (CTRL_NMI | CTRL_TALL, 4, 0, 0x05, 0, 0xFF, 0x08, 0xE2),
+            # 9. Scroll (8, 238) starting 1 line before Q3->Q0 wrap (qroom=1 -> single-line m96!).
+            (CTRL_NMI | CTRL_SPR_HI, 0, 0, 0x08, 8, 238, 0, 0),
+        ]
+        # 1. Standard 32 KiB CHR RAM (horizontal mirroring), across NTSC, PAL, and Dendy.
+        rom_ram = build_m96_rom(schedule, use_chr_rom=False, four_screen=False, mirroring=0, seed=96)
+        for region in ("ntsc", "pal", "dendy"):
+            with self.subTest(variant="chr_ram_32k", region=region):
+                self._compare(
+                    rom_ram, len(schedule) + 18, "--region", region,
+                    min_nmi_frames=len(schedule) + 1,
+                    expect_sprite0_hit=True,
+                )
+        # 2. Four-screen VRAM + vertical mirroring + 32 KiB CHR ROM variants on NTSC.
+        for label, use_rom, fs, mir in (
+            ("chr_ram_four_screen", False, True, 0),
+            ("chr_rom_32k_vertical", True, False, 1),
+        ):
+            rom = build_m96_rom(schedule, use_chr_rom=use_rom, four_screen=fs, mirroring=mir, seed=97)
+            extra = 6 if use_rom else 18
+            with self.subTest(variant=label, region="ntsc"):
+                self._compare(
+                    rom, len(schedule) + extra, "--region", "ntsc",
+                    min_nmi_frames=len(schedule) + 1,
+                    expect_sprite0_hit=True,
+                )
 
 
 if __name__ == "__main__":
