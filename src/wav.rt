@@ -8,7 +8,7 @@
 //!   tnd_out   = 159.79 / (1 / (tri/8227 + noise/12241 + dmc/22638) + 100)
 //!   output    = pulse_out + tnd_out
 //!
-//! Pure integer arithmetic is used throughout (no floating point): each cycle is mixed into
+//! All arithmetic is in whole numbers (`Filters::eight` has them as `f64`, which is exact): each cycle is mixed into
 //! `[0, MIX_SCALE]` (where `MIX_SCALE = 1_000_000`), and a cartridge's sound chip is added to it. The mix is
 //! averaged over each 192,000th of a second, a low-pass filter (`LOW_PASS`) takes away what 48,000 samples a
 //! second can't hold, and `MIX_SCALE` becomes 32,767. Without that filter a tone above 24 kHz comes back as one
@@ -19,7 +19,7 @@
 #![dialect(Rust)]
 
 use apu::held::Held;
-use std::simd::i32x8;
+use std::simd::{f64x8, i32x8, StdFloat};
 use std::simd::prelude::*;
 
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -140,6 +140,8 @@ pub enum Circuit {
 
 /// The mix is averaged to this many values for each sample, which the filters take.
 const FINE: u64 = 4;
+/// From so many averages of one level on it is worth a division to write them all at once.
+const MANY: u64 = 8;
 /// How far filters of the first order go in a step, in 65,536ths: 1 - exp(-2 pi f / rate). 14 kHz at 192,000 steps
 /// a second, 90 and 37 Hz at 48,000.
 const LOW_14_KHZ: i64 = 24_088;
@@ -158,6 +160,62 @@ const LOW_PASS: [i64; 48] = [
 const TAPS: usize = 96;
 const HALF: usize = 48;
 
+/// A filter of the first order that holds `at`, 65,536 times a number, goes `part` of the way to `value`:
+/// `at + (value * 65_536 - at) / 65_536 * part`. Each step needs the one before. So nothing but one shift, one
+/// product and two differences lies between them here. `over` is for the division, which goes towards 0: what is
+/// left over in `at` counts as one more when `value` lies above it.
+#[inline(always)]
+fn toward(at: i64, value: i64, part: i64) -> i64 {
+    let whole = at >> 16;
+    let above = whole.wrapping_sub(value) >> 63;
+    let rest = 0i64.wrapping_sub(at & 0xFFFF) >> 63;
+    let over = above & rest & part;
+    at.wrapping_add(value.wrapping_mul(part)).wrapping_sub(over).wrapping_sub(whole.wrapping_mul(part))
+}
+
+fn none_below_0(row: &[i32]) -> bool {
+    let mut all = 0;
+    let mut signs = i32x8::splat(0);
+    let mut i = 0;
+    while i + 8 <= row.len() {
+        signs = signs | i32x8::from_slice(&row[i..]);
+        i += 8;
+    }
+    while i < row.len() {
+        all |= row[i];
+        i += 1;
+    }
+    all >= 0 && signs.reduce_or() >= 0
+}
+
+/// Sends `row` through a filter of the first order, which holds `at` before it. Returns what it holds after it.
+fn pass_any(row: &mut [i32], at: i64, part: i64) -> i64 {
+    let mut at = at;
+    let mut i = 0;
+    while i < row.len() {
+        at = toward(at, row[i] as i64, part);
+        row[i] = (at / 65_536) as i32;
+        i += 1;
+    }
+    at
+}
+
+/// The same where nothing is below 0: then what comes out is the `whole` that the next step of `toward` begins with.
+fn pass_low(row: &mut [i32], at: i64, part: i64) -> i64 {
+    let mut at = at;
+    let mut whole = at >> 16;
+    let mut i = 0;
+    while i < row.len() {
+        let value = row[i] as i64;
+        let over = if value > whole && at & 0xFFFF != 0 { part } else { 0 };
+        at = at.wrapping_add(value.wrapping_mul(part)).wrapping_sub(over).wrapping_sub(whole.wrapping_mul(part));
+        whole = at >> 16;
+        row[i] = whole as i32;
+        i += 1;
+    }
+    at
+}
+
 /// The filters between the averages and the samples.
 #[derive(Clone)]
 struct Filters {
@@ -171,7 +229,9 @@ struct Filters {
     /// What has passed the console's low-pass filter, from the first average that the next sample needs on. None is
     /// near what fits: the console's mix is at most 1,000,000, and what cartridges add is of the same order.
     recent: Vec<i32>,
-    half: [i32; HALF],
+    /// Every fourth of `recent`, from the first, second, third and fourth on, while the samples are made.
+    rows: [Vec<f64>; 4],
+    half: [f64; HALF],
 }
 
 impl Filters {
@@ -181,17 +241,18 @@ impl Filters {
             Circuit::Nes => (LOW_14_KHZ, HIGH_90_HZ),
             Circuit::Famicom => (0, HIGH_37_HZ),
         };
-        let mut half = [0i32; HALF];
+        let mut half = [0.0f64; HALF];
         let mut i = 0;
         while i < HALF {
-            half[i] = LOW_PASS[i] as i32;
+            half[i] = LOW_PASS[i] as f64;
             i += 1;
         }
-        Filters { low, high, started: false, lowed: 0, held: 0, recent: Vec::new(), half }
+        let rows = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        Filters { low, high, started: false, lowed: 0, held: 0, recent: Vec::new(), rows, half }
     }
 
-    /// Takes the averages in `fresh`, which are the next ones.
-    fn take(&mut self, fresh: &[i32]) {
+    /// Takes the averages in `fresh`, which are the next ones, and leaves there what the first filter makes of them.
+    fn take(&mut self, fresh: &mut [i32]) {
         if !self.started {
             self.started = true;
             self.lowed = fresh[0] as i64 * 65_536;
@@ -199,38 +260,108 @@ impl Filters {
             // All but those that come with the first sample.
             self.recent.resize(TAPS - FINE as usize, fresh[0]);
         }
-        let from = self.recent.len();
+        if self.low != 0 {
+            self.lowed = if self.lowed >= 0 && none_below_0(fresh) {
+                pass_low(fresh, self.lowed, self.low)
+            } else {
+                pass_any(fresh, self.lowed, self.low)
+            };
+        }
         self.recent.extend_from_slice(fresh);
-        if self.low == 0 {
-            return;
-        }
-        let low = self.low;
-        let mut lowed = self.lowed;
-        let new = &mut self.recent[from..];
-        let mut i = 0;
-        while i < new.len() {
-            lowed += (new[i] as i64 * 65_536 - lowed) / 65_536 * low;
-            new[i] = (lowed / 65_536) as i32;
-            i += 1;
-        }
-        self.lowed = lowed;
     }
 
-    /// The low-pass filter over the `TAPS` averages in `row`, which it takes in pairs, as it is the same backwards.
-    /// Each pair is taken as 4,096 times one number and another below 4,096, so that no sum leaves 32 bits: the
-    /// filter's half has a sum of less than 65,536, all taken as positive.
-    fn smooth(&self, row: &[i32]) -> i64 {
-        let mut high = i32x8::splat(0);
-        let mut low = i32x8::splat(0);
+    /// Gives `out` what the low-pass filter makes of `recent`, one number for each sample, and leaves out of `recent`
+    /// what no later one needs.
+    fn even(&mut self, out: &mut Vec<i32>) {
+        if self.recent.len() < TAPS {
+            return;
+        }
+        let count = (self.recent.len() - TAPS) / 4 + 1;
+        self.sort();
+        out.resize(count, 0);
+        let mut k = 0;
+        while k + 8 <= count {
+            self.eight(k).copy_to_slice(&mut out[k..]);
+            k += 8;
+        }
+        while k < count {
+            out[k] = self.one(k);
+            k += 1;
+        }
+        self.forget(count * 4);
+    }
+
+    /// Puts `recent` in the four `rows`.
+    fn sort(&mut self) {
+        let count = self.recent.len() / 4;
+        let mut row = 0;
+        while row < 4 {
+            self.rows[row].resize(count, 0.0);
+            row += 1;
+        }
+        let mut j = 0;
+        while j + 8 <= count {
+            let from = &self.recent[j * 4..j * 4 + 32];
+            let (a, b) = i32x8::from_slice(from).deinterleave(i32x8::from_slice(&from[8..]));
+            let (c, d) = i32x8::from_slice(&from[16..]).deinterleave(i32x8::from_slice(&from[24..]));
+            let (first, third) = a.deinterleave(c);
+            let (second, fourth) = b.deinterleave(d);
+            first.cast::<f64>().copy_to_slice(&mut self.rows[0][j..]);
+            second.cast::<f64>().copy_to_slice(&mut self.rows[1][j..]);
+            third.cast::<f64>().copy_to_slice(&mut self.rows[2][j..]);
+            fourth.cast::<f64>().copy_to_slice(&mut self.rows[3][j..]);
+            j += 8;
+        }
+        while j < count {
+            row = 0;
+            while row < 4 {
+                self.rows[row][j] = self.recent[j * 4 + row] as f64;
+                row += 1;
+            }
+            j += 1;
+        }
+    }
+
+    /// The low-pass filter for sample `k` and the seven after it. Sample `k` needs the `TAPS` averages from `4 * k` on,
+    /// which are 24 in each row, and takes them in pairs, as the filter is the same backwards: the one at `m` in a row
+    /// goes with the one at 23 - `m` in the row that is as far from the other end. Every sum is a whole number far
+    /// below 2^53, so none is rounded: the filter's half has a sum of less than 65,536, all taken as positive.
+    fn eight(&self, k: usize) -> i32x8 {
+        let first = &self.rows[0][k..k + 31];
+        let second = &self.rows[1][k..k + 31];
+        let third = &self.rows[2][k..k + 31];
+        let fourth = &self.rows[3][k..k + 31];
+        let mut a = f64x8::splat(0.0);
+        let mut b = f64x8::splat(0.0);
+        let mut c = f64x8::splat(0.0);
+        let mut d = f64x8::splat(0.0);
+        let mut m = 0;
+        while m < 12 {
+            let back = 23 - m;
+            let outer = f64x8::from_slice(&first[m..]) + f64x8::from_slice(&fourth[back..]);
+            a = outer.mul_add(f64x8::splat(self.half[4 * m]), a);
+            let inner = f64x8::from_slice(&second[m..]) + f64x8::from_slice(&third[back..]);
+            b = inner.mul_add(f64x8::splat(self.half[4 * m + 1]), b);
+            let inner = f64x8::from_slice(&third[m..]) + f64x8::from_slice(&second[back..]);
+            c = inner.mul_add(f64x8::splat(self.half[4 * m + 2]), c);
+            let outer = f64x8::from_slice(&fourth[m..]) + f64x8::from_slice(&first[back..]);
+            d = outer.mul_add(f64x8::splat(self.half[4 * m + 3]), d);
+            m += 1;
+        }
+        // 65,536 is a power of 2, so this is exact too, and the cast goes towards 0.
+        ((a + b + c + d) * f64x8::splat(1.0 / 65_536.0)).cast::<i32>()
+    }
+
+    /// The same for sample `k` alone.
+    fn one(&self, k: usize) -> i32 {
+        let row = &self.recent[k * 4..k * 4 + TAPS];
+        let mut sum = 0;
         let mut i = 0;
         while i < HALF {
-            let pairs = i32x8::from_slice(&row[i..]) + i32x8::from_slice(&row[TAPS - 8 - i..]).reverse();
-            let taps = i32x8::from_slice(&self.half[i..]);
-            high += (pairs >> i32x8::splat(12)) * taps;
-            low += (pairs & i32x8::splat(4_095)) * taps;
-            i += 8;
+            sum += (row[i] as i64 + row[TAPS - 1 - i] as i64) * LOW_PASS[i];
+            i += 1;
         }
-        (high.reduce_sum() as i64 * 4_096 + low.reduce_sum() as i64) / 65_536
+        (sum / 65_536) as i32
     }
 
     /// Leaves out the first `n` of `recent`.
@@ -371,6 +502,11 @@ impl Resampler {
         let first = if phase == 0 { value } else { self.over_period.divide(sum + value * part as i64) };
         self.waiting.push(first as i32);
         let mut left = left - part;
+        if left >= MANY * self.period {
+            let n = left / self.period;
+            self.waiting.resize(self.waiting.len() + n as usize, value as i32);
+            left -= n * self.period;
+        }
         while left >= self.period {
             self.waiting.push(value as i32);
             left -= self.period;
@@ -383,19 +519,23 @@ impl Resampler {
         if self.waiting.is_empty() {
             return;
         }
-        self.filters.take(&self.waiting);
+        self.filters.take(&mut self.waiting);
         self.waiting.clear();
+        self.filters.even(&mut self.waiting);
+        let from = self.samples.len();
+        self.samples.resize(from + self.waiting.len(), 0);
+        let new = &mut self.samples[from..];
         let high = self.filters.high;
         let mut held = self.filters.held;
-        let mut at = 0;
-        while at + TAPS <= self.filters.recent.len() {
-            let smooth = self.filters.smooth(&self.filters.recent[at..at + TAPS]);
-            held += (smooth * 65_536 - held) / 65_536 * high;
-            self.put(smooth - held / 65_536);
-            at += FINE as usize;
+        let mut i = 0;
+        while i < self.waiting.len() {
+            let smooth = self.waiting[i] as i64;
+            held = toward(held, smooth, high);
+            new[i] = pcm(smooth - held / 65_536);
+            i += 1;
         }
         self.filters.held = held;
-        self.filters.forget(at);
+        self.waiting.clear();
     }
 
     /// Without filters, a cycle counts in the sample in which it ends.
@@ -422,9 +562,14 @@ impl Resampler {
     }
 
     fn put(&mut self, value: i64) {
-        let pcm = value * 32_767 / MIX_SCALE as i64;
-        self.samples.push(if pcm > 32_767 { 32_767 } else if pcm < -32_768 { -32_768 } else { pcm as i16 });
+        self.samples.push(pcm(value));
     }
+}
+
+/// The mix in 16 bits.
+fn pcm(value: i64) -> i16 {
+    let pcm = value * 32_767 / MIX_SCALE as i64;
+    if pcm > 32_767 { 32_767 } else if pcm < -32_768 { -32_768 } else { pcm as i16 }
 }
 
 /// Encodes mono 16-bit signed PCM samples at 48 kHz as a RIFF/WAVE file.

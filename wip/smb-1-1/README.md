@@ -43,8 +43,10 @@ Only the first eight numbers are proved. The others are calculated from the book
 planned, and can still change.
 
 There are two ways through 1-1, over the ground and through the pipe. The proof lets the flagpole be
-touched after 986 frames on the first and after 991 on the second. The bound follows the shorter one, so
-it only rises when both do.
+touched after 986 frames on the first and after 976 on the second. (Until 1 January this page said 991,
+which was wrong.) The game clock stands still in the pipes. So on the second way 15 more units are left
+to count down in the castle, and in the end it takes 5 frames longer than the first. The bound follows
+the way that ends sooner, so it only rises when both do.
 
 **The way through the pipe: accepted section by section.** Mario’s position counts now from the fall into
 the bonus room to the flagpole, and no longer how fast the level can be drawn. The checker has accepted

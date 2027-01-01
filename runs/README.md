@@ -21,7 +21,7 @@ link each reference movie to its authors.
 | **Contra** (USA, UNROM) | [`contra-4598.rnm`](contra-4598.rnm) | **4,598** | `1:16.51` | Two-player Stage 1 warp to the full ending | [Requires a specific power-on phase](#4-contra). Verified in `ratnes`, `tools/clocked` and Mesen 2.1.1 with matching clocks. |
 | **Karnov** (USA, mapper 206) | [`karnov-1485.rnm`](karnov-1485.rnm) | **1,485** | `0:24.709` | Stage select to stage 3, then a jump to the ending (first Start to ending) | [Works in 20 of 24 power-on phases](#5-karnov). Verified in `ratnes` and Mesen 2.1.1. |
 | **Mike Tyson's Punch-Out!!** (Japan, USA, Rev 1, MMC2) | [`punchout-926.rnm`](punchout-926.rnm) | **926** | `0:15.408` | Staff credits by their password (power-on to credits) | [Proved to be the fastest](#6-mike-tysons-punch-out). Works in all 24 power-on phases. Verified in `ratnes` and Mesen 2.1.1. |
-| **Mike Tyson's Punch-Out!!** (Japan, USA, Rev 1, MMC2) | [`punchout-5872.rnm`](punchout-5872.rnm) | **5,872** | `1:37.706` | Tyson beaten, by his password (power-on to the win) | [Works in all 24 power-on phases](#6-mike-tysons-punch-out). Verified in `ratnes` and Mesen 2.1.1. |
+| **Mike Tyson's Punch-Out!!** (Japan, USA, Rev 1, MMC2) | [`punchout-5856.rnm`](punchout-5856.rnm) | **5,856** | `1:37.440` | Tyson beaten, by his password (power-on to the win) | [Works in all 24 power-on phases](#6-mike-tysons-punch-out). Verified in `ratnes` and Mesen 2.1.1. |
 
 ---
 
@@ -62,9 +62,9 @@ link each reference movie to its authors.
       Punch-Out!!, credits — 926f (<code>0:15.408</code>)
     </td>
     <td align="center" width="25%">
-      <img src="media/punchout-5872.gif" alt="Mike Tyson beaten in frame 5,872, three times as fast as played" width="210"><br>
-      <b><a href="punchout-5872.rnm">punchout-5872.rnm</a></b><br>
-      Punch-Out!!, Tyson — 5,872f (<code>1:37.706</code>)
+      <img src="media/punchout-5856.gif" alt="Mike Tyson beaten in frame 5,856, three times as fast as played" width="210"><br>
+      <b><a href="punchout-5856.rnm">punchout-5856.rnm</a></b><br>
+      Punch-Out!!, Tyson — 5,856f (<code>1:37.440</code>)
     </td>
   </tr>
 </table>
@@ -279,26 +279,27 @@ fault of the game was known before. If you do, [please tell us](https://github.c
 ### 6. Mike Tyson's Punch-Out!!
 
 [**Download `punchout-926.rnm`**](punchout-926.rnm) · staff credits in frame **926** (`0:15.408`)<br>
-[**Download `punchout-5872.rnm`**](punchout-5872.rnm) · Tyson beaten in frame **5,872** (`1:37.706`)
+[**Download `punchout-5856.rnm`**](punchout-5856.rnm) · Tyson beaten in frame **5,856** (`1:37.440`)
 
 Both are for the Japanese and US cartridge, Rev 1, NTSC. Frames are counted from 0 at power-on.
 
 ```sh
 ratnes run punchout.nes --movie runs/punchout-926.rnm --frames 1700 --split credits=ram:eq:04B0:F6
-ratnes run punchout.nes --movie runs/punchout-5872.rnm --frames 9960 \
+ratnes run punchout.nes --movie runs/punchout-5856.rnm --frames 9960 \
   --split win=ram:eq:0000:FC,eq:0001:0D --split the-end=ram:eq:0001:0E,eq:04B0:F5
 ```
 
-This should report the credits in frame 926, the win in frame 5,872 and `THE END` in frame 9,795.
+This should report the credits in frame 926, the win in frame 5,856 and `THE END` in frame 9,779.
 
 **The credits** have a password of their own, 106 113 0120, and A, B and Select behind it. The run enters it as soon as the
 screen takes buttons, with the last ones in frame 695. **It is proved that no input gets there sooner**, whatever is pressed
 on both controllers, in any cycle, and however the clocks stand at power-on. [games/punchout](../games/punchout/README.md)
 says what the proof covers and what it takes for granted.
 
-**The fight.** The password 007 373 5963 leads straight to Tyson. He is knocked down three times in round 1, at 1:59 on the
+**The fight.** The password 007 373 5963 leads straight to Tyson. He is knocked down three times in round 1, at 1:58 on the
 clock. Start and Select do nothing in the fight, but the random numbers depend on them, so the run presses them to choose his
-attacks. Behind the win it only presses Start, up to `THE END`. For this run there is no lower bound so far.
+attacks. Behind the win it only presses Start, up to `THE END`. No lower bound is proved for this run so far; by
+[a computation](../games/punchout/README.md#the-fight) it is the fastest with three knockdowns in round 1.
 
 **Verification.** Each run was replayed on `ratnes` in all 24 NTSC [clock combinations](../docs/nondeterminism.md) with zero-filled
 RAM, always with the same frames as above, and Mesen 2.1.1 reaches the credits, the win and `THE END` in these frames too. Neither
@@ -318,9 +319,9 @@ The inputs were found by search, and we used no published movie. If someone was 
 </details>
 
 <details>
-<summary>Keyframe contact sheet — Tyson (<code>punchout-5872-sheet.png</code>)</summary>
+<summary>Keyframe contact sheet — Tyson (<code>punchout-5856-sheet.png</code>)</summary>
 
-![Punch-Out!! Tyson fight contact sheet](media/punchout-5872-sheet.png)
+![Punch-Out!! Tyson fight contact sheet](media/punchout-5856-sheet.png)
 
 </details>
 

@@ -26,8 +26,9 @@ from Rattle.cpu.specs.Interrupts use
     IntLatches, LinesState, hijack_step_ok, late_nmi, poll_clock_decision_eq, rel_no_poll_clock_eq
 from Rattle.cpu.types use
     Brk, Cpu, Exec, Fetch, Interrupt, Irq, Jammed, Lines, Nmi, Pins, Reset
-from Rattle.nes.specs.Clock use cpu_div, flags_follow, is_dendy, is_pal, ppu_div, timing_spec
-from Rattle.nes.specs.CpuView use access_at, is_data_read, is_ppu_status_read_for_spec, lines_moment
+from Rattle.nes.specs.Clock use cpu_div, flags_follow, is_dendy, ppu_div, timing_spec
+from Rattle.nes.specs.CpuView use
+    access_at, is_data_read, is_ppu_status_read_spec, lines_moment, runs_on
 from Rattle.nes.specs.Dma use
     dma_end_late, dma_finish_dmc_read, dma_finish_oam_read, dma_loads_early,
     dma_note_dmc_output_empty, dma_note_store, dma_record_bus, dma_replaced,
@@ -160,15 +161,16 @@ abbrev pub read_cpu_spec : Nes → ℕ → Input → (Nes × ℕ × ℕ)
 read_cpu_spec nes addr input =
   cpu_read_spec ppu_bus_hooks nes addr input.pads
 
--- Concrete specification of `Nes::read_dma_bus`.
--- UNPINNED (PAL 2A07): DMA reads do not trigger internal APU/joypad registers.
+-- Concrete specification of `Nes::read_dma_bus`. The APU's registers and the pads answer to the low
+-- five bits of DMA's address while the CPU's own address is in $4000-$401F. On PAL that takes a
+-- program that runs from there (`runs_on`); that the 2A07 then does the same is UNPINNED.
 -- https://www.nesdev.org/wiki/DMA#Register_conflicts
 abbrev pub read_dma_bus_spec : Nes → ℕ → ℕ → Input → Bool → (Nes × ℕ × ℕ × ℕ)
 read_dma_bus_spec nes dma_addr cpu_addr input is_dmc =
   let re = read_external_spec nes dma_addr in
   let n1 = re.0 in
   let ext = re.1 in
-  let apu_active = not (is_pal nes.region) && leb 16384 cpu_addr && leb cpu_addr 16415 in
+  let apu_active = leb 16384 cpu_addr && leb cpu_addr 16415 in
   let reg = bit_and dma_addr 31 in
   cond (apu_active && eqb reg 21)
     (let ra = apu_read_status n1.apu in
@@ -206,10 +208,8 @@ perform_bus_access_spec nes owner cpu_addr cpu_data cpu_write input =
          (record r.0 { internal_bus = r.1; dma = dma_record_bus r.0.dma cpu_addr false },
           r.2, r.1))
     | BusOwner.HaltRepeat ↦
-      cond (is_pal nes.region && leb 8192 cpu_addr && ltb cpu_addr 16416)
-        (record nes { dma = dma_record_bus nes.dma cpu_addr false }, 0, nes.bus)
-        (let r = read_cpu_spec nes cpu_addr input in
-         (record r.0 { dma = dma_record_bus r.0.dma cpu_addr false }, r.2, r.1))
+      let r = read_cpu_spec nes cpu_addr input in
+      (record r.0 { dma = dma_record_bus r.0.dma cpu_addr false }, r.2, r.1)
     | BusOwner.OamRead addr ↦
       let r = read_dma_bus_spec nes addr cpu_addr input false in
       (record r.0 { dma = dma_finish_oam_read (dma_record_bus r.0.dma r.3 false) r.1 },
@@ -275,9 +275,7 @@ irq_seen owner found after = elim owner [ BusOwner.DmcRead _ ↦ found | _ ↦ a
 -- https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
 abbrev pub takes_again : Timing → BusOwner → Bool → ℕ → Nes → Bool
 takes_again t owner cpu_write cpu_addr nes =
-  let halted : Bool = elim owner [ BusOwner.HaltRepeat ↦ true | _ ↦ false ] in
   is_data_read owner cpu_write cpu_addr && leb nes.clock.ppu_wait t.lines_at && ppu_second_read_waits nes.ppu
-    && not (halted && is_pal nes.region)
 
 -- Whether the one dot that has begun since the first of two reads of `$2007` in a row began before
 -- `lines_at` and not at it. The byte is on the PPU's pins then.
@@ -307,11 +305,11 @@ abbrev pub nes_cycle_body :
     Nes → Pins → Bool → Input → Output → (Nes × Output × ℕ × Lines × ℕ × ℕ)
 nes_cycle_body old pins1 cw2 input out =
   let t = timing_spec old.region in
-  let d_step = dma_step old.dma pins1.write old.apu.odd_cycle in
+  let d_step = dma_step old.dma (runs_on old pins1.write) old.apu.odd_cycle in
   let owner = d_step.1 in
   let n0 = record old { dma = d_step.0 } in
   let at = access_at t owner pins1.write pins1.addr (ppu_blank_line old.ppu) (ppu_is_rendering old.ppu) in
-  let status_read = is_ppu_status_read_for_spec old.region owner pins1.write pins1.addr in
+  let status_read = is_ppu_status_read_spec owner pins1.write pins1.addr in
   let r1 = run_ppu_spec n0 at out in
   let r2 = perform_bus_access_spec r1.0 owner pins1.addr pins1.«data» cw2 input in
   let r3 = sample_ppu t status_read at r2.0 r1.1 in

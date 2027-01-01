@@ -1,0 +1,457 @@
+-- Once the PPU is warm, its interrupt line is the vertical blank flag and the enable bit of `$2000`,
+-- and nothing else.
+--
+-- `Ppu` holds one more bit that takes part in that line, `suppress_nmi`. No part of the chip is known
+-- that would be this bit. A read of `$2002` beside the dot that raises the flag sets it, and so does a
+-- write to `$2000` in the cycle in which the warm-up ends. `Unseen` says why it can't be seen on a warm
+-- PPU: while it is set the flag is down, and the flag can't rise before the dot that clears both. Every
+-- cycle of the console keeps that (`unseen_cycle`), and so does one with the reset line held
+-- (`unseen_held`), whatever the program, the cartridge and the inputs do. It holds at power-on
+-- (`unseen_power_on`).
+--
+-- Sources:
+-- - https://www.nesdev.org/wiki/PPU_frame_timing#VBL_Flag_Timing
+-- - https://www.nesdev.org/wiki/NMI
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.apu.specs use apu_dmc_request
+from Rattle.cart.types use Cart, Dendy, Ntsc, Pal, Region
+from Rattle.cpu.specs.ClockFn use cpu_pins_fn
+from Rattle.cpu.types use Pins
+from Rattle.nes.specs.Clock use ppu_div, ppu_power_on_ahead, timing_spec
+from Rattle.nes.specs.CpuView use access_at, is_ppu_status_read_spec, lines_moment, runs_on
+from Rattle.nes.specs.Dma use dma_replaced, dma_step
+from Rattle.nes.specs.EqualFrames use update-ppu
+from Rattle.nes.specs.EqualFutures use
+    clocked, dma-read, ended, external-by, nes_cycle_lines_fn, read-by, worked, write-by
+from Rattle.nes.specs.Lines use
+    nes_cycle_lines_body, perform_bus_access_lines_spec, read_dma_bus_lines, settle_read_lines,
+    wired_register
+from Rattle.nes.specs.MemoryMap use
+    ApuReg, ApuStatus, CartSpace, JoyPort, OamDma, OpenBus, PpuReg, Ram, decode_cpu_read,
+    decode_cpu_write, decode_external, ppu_moment
+from Rattle.nes.specs.NesCycle use
+    held_ppu_spec, hold_reset_spec, opt_is_some, read_cpu_spec, read_external_spec,
+    run_ppu_loop_spec, run_ppu_spec, sample_ppu, takes_again, write_spec
+from Rattle.nes.types use
+    Input, Nes, Output, Wires, clock-Timing as Timing, dma-BusOwner as BusOwner
+from Rattle.ppu.specs.Choice use and_true, cond_holds, elim_bool
+from Rattle.ppu.specs.Facts use
+    PpuBeamValid, ppu_nmi_semantics, ppu_tick_keeps_region, ppu_tick_keeps_restart,
+    ppu_tick_preserves_beam_valid, reg_read_keeps_beam, reg_read_keeps_restart,
+    reg_read_keeps_warming, reg_write_with_bus_keeps_beam, reg_write_with_bus_keeps_restart,
+    reg_write_with_bus_keeps_warming, reg_write_with_bus_nmi_fields, tick-flags,
+    tick_follows_next_pos
+from Rattle.ppu.specs.Ppu use
+    ppu_blank_line, ppu_nmi, ppu_reset, ppu_restart, ppu_tick, ppu_vblank_ends_next
+from Rattle.ppu.specs.Registers use
+    reg_locked, reg_misses_set, reg_read, reg_store_late, reg_take_back, reg_write_with_bus
+from Rattle.ppu.specs.Timing use lines_for, next_pos, ppu_is_rendering, region_timing
+from Rattle.ppu.types use Ppu, Video, registers-Moment as Moment
+from RattleGenerated.Prelude use
+    Bool, List, bit_and, cond, eqb, false, leb, not, refl, true, ◌&&◌, ◌≡◌, ◌||◌, ◌⊎◌
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Where the beam is ----
+
+-- The dot that raises the flag, and the one that clears it.
+abbrev pub raises : Region → (line dot : ℕ) → Bool
+raises r line dot = eqb line (region_timing r).vblank_start_line && eqb dot 1
+
+abbrev pub clears : Region → (line dot : ℕ) → Bool
+clears r line dot = eqb line (region_timing r).pre_render_line && eqb dot 1
+
+-- The first of them is over and the second isn't.
+abbrev pub Between : Region → (line dot : ℕ) → Type 0
+Between r line dot =
+  ((region_timing r).vblank_start_line * 341 + 2 ≤ line * 341 + dot)
+  × (line * 341 + dot ≤ (region_timing r).pre_render_line * 341 + 1)
+
+between-no-raise : (r : Region) (l d : ℕ) → Between r l d → raises r l d ≡ false
+between-no-raise Ntsc l d h = grind only (h.0)
+between-no-raise Pal l d h = grind only (h.0)
+between-no-raise Dendy l d h = grind only (h.0)
+
+-- The two dots after the one that raises the flag, in which a read of `$2002` still takes the interrupt
+-- back.
+after-read :
+  (r : Region) (l d : ℕ)
+  → (((region_timing r).vblank_suppress_enabled && eqb l (region_timing r).vblank_start_line)
+      && (eqb d 2 || eqb d 3)) ≡ true
+  → Between r l d
+after-read Ntsc l d h = grind only (h)
+after-read Pal l d h = grind only (h)
+after-read Dendy l d h = grind only (h)
+
+after-raise :
+  (r : Region) (l d : ℕ) (odd s : Bool) → raises r l d ≡ true
+  → let n = next_pos r l d odd s in Between r n.0 n.1
+after-raise Ntsc l d odd s on =
+  let skips = (region_timing Ntsc).odd_frame_skip && odd && eqb l 261 && eqb d 339 && s in
+  elim_bool skips (λ yes. grind only (on, yes)) (λ no. grind only (on, no))
+after-raise Pal l d odd s on = grind only (on)
+after-raise Dendy l d odd s on = grind only (on)
+
+-- A place up to dot 1 of line `k` that isn't that dot is before it.
+not-yet :
+  (l d k : ℕ) → d < 341 → l * 341 + d ≤ k * 341 + 1 → (eqb l k && eqb d 1) ≡ false
+  → l * 341 + d < k * 341 + 1
+not-yet l d k hd h off =
+  elim_bool (eqb l k)
+    (λ same.
+      let line : l ≡ k = (eqb-eq-true_iff l k).0 same in
+      let dot : d ≢ 1 =
+        (eqb-eq-false_iff d 1).0 (sym (ap (λ (b : Bool). b && eqb d 1) same) ∙ off) in
+      omega (h, line, dot))
+    (λ other.
+      let line : l ≢ k = (eqb-eq-false_iff l k).0 other in
+      omega (hd, h, line))
+
+between-next :
+  (r : Region) (l d : ℕ) (odd s : Bool) → d < 341 → Between r l d → clears r l d ≡ false
+  → let n = next_pos r l d odd s in Between r n.0 n.1
+between-next Ntsc l d odd s hd h off =
+  let before : l * 341 + d < 261 * 341 + 1 = not-yet l d 261 hd h.1 off in
+  let skips = (region_timing Ntsc).odd_frame_skip && odd && eqb l 261 && eqb d 339 && s in
+  elim_bool skips (λ yes. grind only (h.1, yes)) (λ no. grind only (hd, h.0, before, no))
+between-next Pal l d odd s hd h off =
+  let before : l * 341 + d < 311 * 341 + 1 = not-yet l d 311 hd h.1 off in
+  grind only (hd, h.0, before)
+between-next Dendy l d odd s hd h off =
+  let before : l * 341 + d < 311 * 341 + 1 = not-yet l d 311 hd h.1 off in
+  grind only (hd, h.0, before)
+
+-- ---- What the bit needs ----
+
+-- It isn't set, or the PPU is warming up, or the flag is down and stays down until the bit is cleared:
+-- either because the next dot that would raise the flag doesn't (`suppress_vbl`), or because that dot is
+-- further away than the one that clears both.
+abbrev pub Unseen : Ppu → Type 0
+Unseen p =
+  (p.suppress_nmi ≡ false)
+  ⊎ (p.warming_up ≡ true)
+  ⊎ ((p.vblank ≡ false) × ((p.suppress_vbl ≡ true) ⊎ Between p.region p.scanline p.dot))
+
+-- The beam is on a dot of the frame, and would be after a reset.
+abbrev pub OnFrame : Ppu → Type 0
+OnFrame p = PpuBeamValid p × (p.restart_dot < 341)
+
+abbrev pub UnseenNmi : Ppu → Type 0
+UnseenNmi p = OnFrame p × Unseen p
+
+-- The line of a warm PPU.
+pub nmi_by_flag :
+  (p : Ppu) → UnseenNmi p → p.warming_up ≡ false
+  → ppu_nmi p ≡ (p.vblank && not (eqb (bit_and p.ctrl 128) 0))
+nmi_by_flag p (_, inl clear) _ =
+  let on = p.vblank && not (eqb (bit_and p.ctrl 128) 0) in
+  ap (λ (b : Bool). on && not b) clear ∙ and_true on
+nmi_by_flag p (_, inr (inl up)) warm = absurd (grind only (up, warm))
+nmi_by_flag p (_, inr (inr (low, _))) _ =
+  let enabled = not (eqb (bit_and p.ctrl 128) 0) in
+  ap (λ (b : Bool). (b && enabled) && not p.suppress_nmi) low
+  ∙ sym (ap (λ (b : Bool). b && enabled) low)
+
+-- ---- What the PPU does to it ----
+
+frame-as :
+  (p q : Ppu)
+  → q.region ≡ p.region → q.scanline ≡ p.scanline → q.dot ≡ p.dot → q.restart_dot ≡ p.restart_dot
+  → OnFrame p → OnFrame q
+frame-as p q region line dot restart h =
+  subst (λ (z : Region × ℕ × ℕ × ℕ). ((z.1 < lines_for z.0) × (z.2 < 341)) × (z.3 < 341))
+    (λ i. (sym region i, sym line i, sym dot i, sym restart i)) h
+
+between-as :
+  (p q : Ppu) → q.region ≡ p.region → q.scanline ≡ p.scanline → q.dot ≡ p.dot
+  → Between p.region p.scanline p.dot → Between q.region q.scanline q.dot
+between-as p q region line dot h =
+  subst (λ (z : Region × ℕ × ℕ). Between z.0 z.1 z.2)
+    (λ i. (sym region i, sym line i, sym dot i)) h
+
+-- `q` has the beam and the warm-up of `p`; its flag and the two bits are `b`, `s` and `v`.
+unseen-as :
+  {s v b : Bool} (p q : Ppu)
+  → q.suppress_nmi ≡ s → q.suppress_vbl ≡ v → q.vblank ≡ b → q.warming_up ≡ p.warming_up
+  → q.region ≡ p.region → q.scanline ≡ p.scanline → q.dot ≡ p.dot
+  → (s ≡ false) ⊎ (p.warming_up ≡ true)
+    ⊎ ((b ≡ false) × ((v ≡ true) ⊎ Between p.region p.scanline p.dot))
+  → Unseen q
+unseen-as _ _ hs _ _ _ _ _ _ (inl h) = inl (hs ∙ h)
+unseen-as _ _ _ _ _ hw _ _ _ (inr (inl h)) = inr (inl (hw ∙ h))
+unseen-as _ _ _ hv hb _ _ _ _ (inr (inr (low, inl h))) = inr (inr (hb ∙ low, inl (hv ∙ h)))
+unseen-as p q _ _ hb _ hr hl hd (inr (inr (low, inr h))) =
+  inr (inr (hb ∙ low, inr (between-as p q hr hl hd h)))
+
+-- A dot that doesn't clear the flag.
+dot-on :
+  (p : Ppu) (c : Cart) (vid : Video)
+  → PpuBeamValid p → clears p.region p.scanline p.dot ≡ false → Unseen p
+  → Unseen (ppu_tick p c vid).0
+dot-on p c vid _ off (inl h) =
+  inl ((tick-flags p c vid).2 ∙ ap (λ (b : Bool). cond b false p.suppress_nmi) off ∙ h)
+dot-on p c vid _ off (inr (inl h)) =
+  inr (inl ((tick-flags p c vid).4 ∙ ap (λ (b : Bool). cond b false p.warming_up) off ∙ h))
+dot-on p c vid beam off (inr (inr (low, why))) =
+  let q = (ppu_tick p c vid).0 in
+  let f = tick-flags p c vid in
+  let s = q.rendering_active && q.skips_dot in
+  let next = next_pos p.region p.scanline p.dot p.odd_frame s in
+  let step = tick_follows_next_pos p c vid beam.0 beam.1 in
+  let there : Between p.region next.0 next.1 → Between q.region q.scanline q.dot = λ h.
+    subst (λ (z : Region × ℕ × ℕ). Between z.0 z.1 z.2)
+      (λ i. (sym (ppu_tick_keeps_region p c vid) i, (sym step i).0, (sym step i).1)) h in
+  elim_bool (raises p.region p.scanline p.dot)
+    (λ on.
+      elim why [
+        inl held ↦
+          inr (inr
+            ( f.1
+              ∙ (λ i. cond (off i) false (cond (on i) (cond (not (held i)) true p.vblank) p.vblank))
+              ∙ low
+            , inr (there (after-raise p.region p.scanline p.dot p.odd_frame s on)) ))
+        | inr past ↦ absurd (grind only (between-no-raise p.region p.scanline p.dot past, on))
+      ])
+    (λ no.
+      let down : q.vblank ≡ false =
+        f.1
+        ∙ (λ i. cond (off i) false
+             (cond (no i) (cond (not p.suppress_vbl) true p.vblank) p.vblank))
+        ∙ low in
+      elim why [
+        inl held ↦
+          inr (inr
+            ( down
+            , inl (f.3 ∙ (λ i. cond (off i) false (cond (no i) false p.suppress_vbl)) ∙ held) ))
+        | inr past ↦
+          inr (inr
+            ( down
+            , inr (there (between-next p.region p.scanline p.dot p.odd_frame s beam.1 past off)) ))
+      ])
+
+dot-kept :
+  (p : Ppu) (c : Cart) (vid : Video) → UnseenNmi p → UnseenNmi (ppu_tick p c vid).0
+dot-kept p c vid h =
+  ( ( ppu_tick_preserves_beam_valid p c vid h.0.0
+    , subst (λ (n : ℕ). n < 341) (sym (ppu_tick_keeps_restart p c vid)) h.0.1 )
+  , elim_bool (clears p.region p.scanline p.dot)
+      (λ on. inl ((tick-flags p c vid).2 ∙ ap (λ (b : Bool). cond b false p.suppress_nmi) on))
+      (λ off. dot-on p c vid h.0.0 off h.1) )
+
+lowered :
+  {A B C : Type 0} (b : Bool) → A ⊎ B ⊎ ((b ≡ false) × C) → A ⊎ B ⊎ ((false ≡ false) × C)
+lowered _ (inl h) = inl h
+lowered _ (inr (inl h)) = inr (inl h)
+lowered _ (inr (inr (_, h))) = inr (inr (refl, h))
+
+-- What a read leaves of the flag `b`, the two bits `s` and `v` and the warm-up `w`: `status` says that
+-- the register is `$2002`, `line` that vertical blank begins in this line, `early` that the read came
+-- before the dot that raises the flag, `two` and `three` that it came up to two dots after it.
+read-leaves :
+  {P : Type 0} (status line early two three s v b w : Bool)
+  → ((line && (two || three)) ≡ true → P)
+  → (s ≡ false) ⊎ (w ≡ true) ⊎ ((b ≡ false) × ((v ≡ true) ⊎ P))
+  → (cond (status && line && (early || two || three)) true s ≡ false) ⊎ (w ≡ true)
+    ⊎ ((cond status false b ≡ false) × ((cond (status && line && early) true v ≡ true) ⊎ P))
+read-leaves false _ _ _ _ _ _ _ _ _ h = h
+read-leaves true false _ _ _ _ _ b _ _ h = lowered b h
+read-leaves true true true _ _ _ _ _ _ _ _ = inr (inr (refl, inl refl))
+read-leaves true true false true _ _ _ _ _ near _ = inr (inr (refl, inr (near refl)))
+read-leaves true true false false true _ _ _ _ near _ = inr (inr (refl, inr (near refl)))
+read-leaves true true false false false _ _ b _ _ h = lowered b h
+
+read-kept :
+  (p : Ppu) (reg : ℕ) (m : Moment) (c : Cart) → UnseenNmi p → UnseenNmi (reg_read p reg m c).0
+read-kept p reg m c h =
+  let q = (reg_read p reg m c).0 in
+  let t = region_timing p.region in
+  let f = ppu_nmi_semantics.1 p reg m c in
+  let beam = reg_read_keeps_beam p reg m c in
+  ( frame-as p q beam.0 beam.1 beam.2 (reg_read_keeps_restart p reg m c) h.0
+  , unseen-as p q f.2 f.3 f.1 (reg_read_keeps_warming p reg m c) beam.0 beam.1 beam.2
+      (read-leaves (eqb (bit_and reg 7) 2)
+        (t.vblank_suppress_enabled && eqb p.scanline t.vblank_start_line)
+        (reg_misses_set p m) (eqb p.dot 2) (eqb p.dot 3)
+        p.suppress_nmi p.suppress_vbl p.vblank p.warming_up
+        (after-read p.region p.scanline p.dot) h.1) )
+
+-- A write to `$2000` that counts sets the bit `s` if the PPU is still warming up.
+write-leaves :
+  {X : Type 0} (counts s w : Bool)
+  → (s ≡ false) ⊎ (w ≡ true) ⊎ X → (cond counts (s || w) s ≡ false) ⊎ (w ≡ true) ⊎ X
+write-leaves false _ _ h = h
+write-leaves true _ true _ = inr (inl refl)
+write-leaves true _ false (inl h) = inl (ap (λ (b : Bool). b || false) h)
+write-leaves true _ false (inr h) = inr h
+
+write-kept :
+  (p : Ppu) (reg byte before : ℕ) (m : Moment) (c : Cart)
+  → UnseenNmi p → UnseenNmi (reg_write_with_bus p reg byte before m c).0
+write-kept p reg byte before m c h =
+  let q = (reg_write_with_bus p reg byte before m c).0 in
+  let f = reg_write_with_bus_nmi_fields p reg byte before m c in
+  let beam = reg_write_with_bus_keeps_beam p reg byte before m c in
+  ( frame-as p q beam.0 beam.1 beam.2 (reg_write_with_bus_keeps_restart p reg byte before m c) h.0
+  , unseen-as p q f.1 f.2 f.0 (reg_write_with_bus_keeps_warming p reg byte before m c)
+      beam.0 beam.1 beam.2
+      (write-leaves (eqb (bit_and reg 7) 0 && not (reg_locked p m)) p.suppress_nmi p.warming_up
+        h.1) )
+
+top-line : (r : Region) → 0 < lines_for r
+top-line Ntsc = omega
+top-line Pal = omega
+top-line Dendy = omega
+
+reset-kept : (edge : Bool) (p : Ppu) → UnseenNmi p → UnseenNmi (cond edge (ppu_reset p) p)
+reset-kept false _ h = h
+reset-kept true p h =
+  cond_holds UnseenNmi p.reset_wired (ppu_restart p) p
+    (((top-line p.region, h.0.1), h.0.1), inl refl) h
+
+-- ---- What the console does to it ----
+
+dots-kept :
+  (fuel wait step until : ℕ) (p : Ppu) (c : Cart) (vid : Video)
+  → UnseenNmi p → UnseenNmi (run_ppu_loop_spec p c vid wait step until fuel).0
+dots-kept zero _ _ _ _ _ _ h = h
+dots-kept (suc n) wait step until p c vid h =
+  let r = ppu_tick p c vid in
+  cond_holds (λ (z : Ppu × Cart × Video × ℕ). UnseenNmi z.0) (leb wait until)
+    (run_ppu_loop_spec r.0 r.1 r.2 (wait + step) step until n) (p, c, vid, wait)
+    (dots-kept n (wait + step) step until r.0 r.1 r.2 (dot-kept p c vid h)) h
+
+run-kept :
+  (n : Nes) (until : ℕ) (out : Output)
+  → UnseenNmi n.ppu → UnseenNmi (run_ppu_spec n until out).0.ppu
+run-kept n until out h =
+  dots-kept 5 n.clock.ppu_wait (ppu_div n.region) until n.ppu n.cart out.video h
+
+external-kept :
+  (n : Nes) (addr : ℕ) → UnseenNmi n.ppu → UnseenNmi (read_external_spec n addr).0.ppu
+external-kept n addr h =
+  elim (decode_external addr) as (λ t. UnseenNmi (external-by t n addr).0.ppu) [
+    Ram _ ↦ h
+    | PpuReg reg ↦
+      read-kept (reg_take_back (dma_replaced n.dma) n.ppu) reg (ppu_moment n.region n.clock) n.cart h
+    | OamDma ↦ h | JoyPort _ ↦ h | ApuStatus ↦ h | ApuReg _ ↦ h | OpenBus ↦ h | CartSpace _ ↦ h
+  ]
+
+cpu-kept :
+  (n : Nes) (addr : ℕ) (input : Input)
+  → UnseenNmi n.ppu → UnseenNmi (read_cpu_spec n addr input).0.ppu
+cpu-kept n addr input h =
+  elim (decode_cpu_read addr) as (λ t. UnseenNmi (read-by t n addr input.pads).0.ppu) [
+    Ram _ ↦ h
+    | PpuReg reg ↦
+      read-kept (reg_take_back (dma_replaced n.dma) n.ppu) reg (ppu_moment n.region n.clock) n.cart h
+    | OamDma ↦ h | JoyPort _ ↦ h | ApuStatus ↦ h | ApuReg _ ↦ h | OpenBus ↦ h | CartSpace _ ↦ h
+  ]
+
+store-kept :
+  (n : Nes) (addr byte : ℕ) (input : Input)
+  → UnseenNmi n.ppu → UnseenNmi (write_spec n addr byte input).ppu
+store-kept n addr byte _ h =
+  let stored = dma_replaced n.dma in
+  elim (decode_cpu_write addr) as (λ t. UnseenNmi (write-by t n addr byte).ppu) [
+    Ram _ ↦ h
+    | PpuReg reg ↦
+      write-kept (reg_store_late stored byte (reg_take_back stored n.ppu)) reg byte n.bus
+        (ppu_moment n.region n.clock) n.cart h
+    | OamDma ↦ h | JoyPort _ ↦ h | ApuStatus ↦ h | ApuReg _ ↦ h | CartSpace _ ↦ h | OpenBus ↦ h
+  ]
+
+dma-read-kept :
+  (status port is_dmc : Bool) (a : ℕ) (pads : List ℕ) (re : Nes × ℕ)
+  → UnseenNmi re.0.ppu → UnseenNmi (dma-read status port is_dmc a pads re).0.ppu
+dma-read-kept true _ true _ _ _ h = h
+dma-read-kept true _ false _ _ _ h = h
+dma-read-kept false true _ _ _ _ h = h
+dma-read-kept false false _ _ _ _ h = h
+
+dma-kept :
+  (n : Nes) (a addr : ℕ) (input : Input) (is_dmc : Bool) (lines : Wires)
+  → UnseenNmi n.ppu → UnseenNmi (read_dma_bus_lines n a addr input is_dmc lines).0.ppu
+dma-kept n a addr input is_dmc _ h =
+  let apu_active = leb 16384 addr && leb addr 16415 in
+  let reg = bit_and a 31 in
+  dma-read-kept (apu_active && eqb reg 21) (apu_active && (eqb reg 22 || eqb reg 23)) is_dmc a
+    input.pads (read_external_spec n a) (external-kept n a h)
+
+access-kept :
+  (n : Nes) (owner : BusOwner) (addr byte : ℕ) (write : Bool) (input : Input) (lines : Wires)
+  → UnseenNmi n.ppu
+  → UnseenNmi (perform_bus_access_lines_spec n owner addr byte write input lines).0.ppu
+access-kept n BusOwner.Cpu addr byte true input lines h =
+  store-kept n (wired_register addr lines.ppu) byte input h
+access-kept n BusOwner.Cpu addr _ false input _ h = cpu-kept n addr input h
+access-kept n BusOwner.HaltRepeat addr _ _ input _ h = cpu-kept n addr input h
+access-kept n (BusOwner.OamRead a) addr _ _ input lines h = dma-kept n a addr input false lines h
+access-kept n (BusOwner.OamWrite b) _ _ _ _ _ h =
+  write-kept n.ppu 4 b n.bus (ppu_moment n.region n.clock) n.cart h
+access-kept n (BusOwner.DmcRead a) addr _ _ input lines h = dma-kept n a addr input true lines h
+
+settle-kept :
+  (ppu : ℕ) (n : Nes) (owner : BusOwner) (byte : ℕ) (status again : Bool)
+  → UnseenNmi n.ppu → UnseenNmi (settle_read_lines ppu n owner byte status again).0.ppu
+settle-kept _ _ _ _ true _ h = h
+settle-kept _ _ _ _ false true h = h
+settle-kept _ _ _ _ false false h = h
+
+end-kept :
+  (t : Timing) (input : Input) (lines : Wires) (n : Nes)
+  → UnseenNmi n.ppu → UnseenNmi (ended input (worked t input lines n)).ppu
+end-kept t input lines n h =
+  let m = worked t input lines n in
+  let same : m.ppu ≡ n.ppu =
+    update-ppu (clocked t input lines n)
+      (apu_dmc_request n.apu) (opt_is_some n.apu.dmc.sample_buffer) n.apu.dmc.bits_remaining in
+  reset-kept (input.reset && not m.reset_held) m.ppu (subst UnseenNmi (sym same) h)
+
+cycle-kept :
+  (n : Nes) (pins : Pins) (write : Bool) (input : Input) (lines : Wires) (out : Output)
+  → UnseenNmi n.ppu → UnseenNmi (nes_cycle_lines_body n pins write input lines out).0.ppu
+cycle-kept n pins write input lines out h =
+  let t = timing_spec n.region in
+  let d = dma_step n.dma (runs_on n pins.write) n.apu.odd_cycle in
+  let owner = d.1 in
+  let addr = pins.addr in
+  let byte = pins.«data» in
+  let status = is_ppu_status_read_spec owner pins.write addr in
+  let at = access_at t owner pins.write addr (ppu_blank_line n.ppu) (ppu_is_rendering n.ppu) in
+  let a = record n { dma = d.0 } in
+  let r1 = run_ppu_spec a at out in
+  let h1 : UnseenNmi r1.0.ppu = run-kept a at out h in
+  let r2 = perform_bus_access_lines_spec r1.0 owner addr byte write input lines in
+  let h2 : UnseenNmi r2.0.ppu = access-kept r1.0 owner addr byte write input lines h1 in
+  let r3 = sample_ppu t status at r2.0 r1.1 in
+  let h3 : UnseenNmi r3.0.ppu =
+    run-kept r2.0 (lines_moment t status (ppu_vblank_ends_next r2.0.ppu) at) r1.1 h2 in
+  let again = takes_again t owner pins.write addr r2.0 in
+  let r4 : Nes × ℕ = settle_read_lines lines.ppu r3.0 owner r2.1 status again in
+  let h4 : UnseenNmi r4.0.ppu = settle-kept lines.ppu r3.0 owner r2.1 status again h3 in
+  let r5 = run_ppu_spec r4.0 t.cpu_div r3.1 in
+  let h5 : UnseenNmi r5.0.ppu = run-kept r4.0 t.cpu_div r3.1 h4 in
+  end-kept t input lines r5.0 h5
+
+-- A cycle of the console keeps it, with any levels on the lines.
+pub unseen_cycle :
+  (n : Nes) (out : Output) (input : Input) (lines : Wires)
+  → UnseenNmi n.ppu → UnseenNmi (nes_cycle_lines_fn n out input lines).0.ppu
+unfolding nes_cycle_lines_fn
+unseen_cycle n out input lines h =
+  let pins = cpu_pins_fn n.cpu in
+  cycle-kept n pins pins.write input lines out h
+
+-- So does a cycle with the reset line held.
+pub unseen_held :
+  (n : Nes) (out : Output) → UnseenNmi n.ppu → UnseenNmi (hold_reset_spec n out).0.ppu
+unseen_held n out h =
+  cond_holds (λ (r : Nes × Output). UnseenNmi r.0.ppu) n.ppu.reset_wired (n, out)
+    (held_ppu_spec n out) h (run-kept n (timing_spec n.region).cpu_div out h)
+
+pub unseen_power_on : (r : Region) (dot_offset : ℕ) → UnseenNmi (ppu_power_on_ahead r dot_offset)
+unseen_power_on Ntsc _ = (((omega, omega), omega), inl refl)
+unseen_power_on Pal _ = (((omega, omega), omega), inl refl)
+unseen_power_on Dendy _ = (((omega, omega), omega), inl refl)
