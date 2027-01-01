@@ -5,7 +5,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Many ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
 from Rattle.apu.crate.needs use
     many-advance-loop-left-preserved-goal, many-line_lasts-returns-clause-steady-goal,
     many-line_lasts-returns-then-irq_flag-2-clause-steady-goal,
@@ -18,18 +19,20 @@ from Rattle.apu.crate.needs use
     many-run_timers-returns-clause-sem-goal, many-run_triangle-returns-clause-sem-goal,
     many-shifted-loop-left-preserved-goal
 from Rattle.apu.specs.Apu use apu_clock, apu_irq
-from Rattle.apu.specs.Dmc use dmc_clock_output_unit
+from Rattle.apu.specs.Dmc use dmc_clock_timer, dmc_rate_value
 from Rattle.apu.specs.Many use
     Calm, apu_clocks, apu_clocks-add, buffer-holds, buffer-stays-empty, buffer_lasts, calm-clocks,
-    calm-less, dmc-clocks, dmc-idle, half_of, irq-five-step, irq-inhibited, irq-low, irq-of-dmc,
-    irq-raised, irq_step, jump-fits, lfsr-jump, lfsr-stays, lfsr_jump, lfsr_step, noise-clocks,
-    pulse-clocks, quiet-from, times, times-add, triangle-clocks, units-keep
-from Rattle.apu.specs.Noise use noise_period_value
+    calm-less, cond-same, count_down, dmc-clocks, dmc-idle, half_of, irq-five-step, irq-inhibited,
+    irq-low, irq-of-dmc, irq-raised, irq_step, jump-fits, late_of, latch_after, latch_run, lfsr-jump,
+    lfsr-stays, lfsr_jump, lfsr_step, noise-clocks, noise_latch, pulse-clocks, pulse_latch, quiet-from,
+    times, times-add, triangle-clocks, units-keep
+from Rattle.apu.specs.Noise use noise_clock_lfsr, noise_clock_timer, noise_period_value
 from Rattle.apu.specs.Pulse use pulse_clock_timer
-from Rattle.apu.types use Apu, dmc-Dmc, noise-Noise, pulse-Pulse, triangle-Triangle
-from RattleGenerated.Prelude use None, cond, not, true
+from Rattle.apu.types use Apu, dmc-Dmc, noise-Noise, pulse-Pulse
+from RattleGenerated.Prelude use Bool, None, cond, false, not, true
 from native.Bits use bit_and-two-pow-sub-one
-from native.Bool use eqb
+from native.Bool use eqb, eqb-eq-false_iff, ltb
+from std.Bool use beq
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -106,35 +109,208 @@ many-shifted-loop-left-preserved known =
 
 -- ---- The whole chip ----
 
+-- What no clock changes is as before.
+times-keep : {A B : Type 0} (part : A → B) (f : A → A) → ((x : A) → part (f x) ≡ part x) →
+  (n : ℕ) (x : A) → part (times f n x) ≡ part x
+times-keep part f same zero x = refl
+times-keep part f same (suc n) x = times-keep part f same n (f x) ∙ same x
+
+pulse-ones : (p : pulse-Pulse) →
+  (pulse_clock_timer p).sweep.ones_complement ≡ p.sweep.ones_complement
+pulse-ones p =
+  cond-same (eqb p.timer_counter 0)
+    (record p { timer_counter = p.timer_period; duty_pos = (p.duty_pos + 1) % 8 })
+    (record p { timer_counter = p.timer_counter - 1 })
+    (λ (q : pulse-Pulse). q.sweep.ones_complement) p.sweep.ones_complement refl refl
+
+noise-region : (n : noise-Noise) → (noise_clock_timer n).pal ≡ n.pal
+noise-region n =
+  cond-same (eqb n.timer_counter 0)
+    (record (noise_clock_lfsr n) { timer_counter = noise_period_value n / (2 ^ 1) - 1 })
+    (record n { timer_counter = n.timer_counter - 1 })
+    (λ (q : noise-Noise). q.pal) n.pal refl refl
+
+dmc-region : (n : ℕ) (d : dmc-Dmc) → (times dmc_clock_timer n d).pal ≡ d.pal
+dmc-region n d =
+  let c = count_down d.timer_counter (dmc_rate_value d - 1) n in
+  ap (λ (q : dmc-Dmc). q.pal) (dmc-clocks n d)
+  ∙ units-keep (λ (q : dmc-Dmc). q.pal) (λ _ _ _ _ _ _ _. refl) c.0 d
+
+-- What the code does with a channel behind a latch: `y` is the channel after `k` clocks, `z` after
+-- the latch, and `w` after the clock of a GET cycle that comes last. A part that neither the clock
+-- nor the latch changes stays as it was.
+steps-keep : {A B : Type 0} (part : A → B) (clock : A → A) →
+  ((x : A) → part (clock x) ≡ part x) →
+  (k late : ℕ) (x y z w : A) → y ≡ times clock k x → part z ≡ part y →
+  ((late ≡ 1) × (w ≡ clock z)) ⊎ (¬ (late ≡ 1) × (w ≡ z)) → part w ≡ part x
+steps-keep part clock same k late x y z w e latched last =
+  let before : part z ≡ part x = latched ∙ ap part e ∙ times-keep part clock same k x in
+  elim last
+    [ inl on ↦ ap part on.1 ∙ same z ∙ before
+    | inr off ↦ ap part off.1 ∙ before
+    ]
+
+-- And all of them together are what the specification says.
+steps-run : {A : Type 0} (clock latch : A → A) (n : ℕ) (odd : Bool) (k late : ℕ) (opens : Bool)
+  (x y z w : A) →
+  late ≤ 1 → k ≡ half_of n odd - late_of n odd → opens ≡ ltb (late_of n odd) n →
+  late ≡ late_of n odd → y ≡ times clock k x →
+  ((opens ≡ true) × (z ≡ latch y)) ⊎ ((opens ≡ false) × (z ≡ y)) →
+  ((late ≡ 1) × (w ≡ clock z)) ⊎ (¬ (late ≡ 1) × (w ≡ z)) →
+  w ≡ latch_after clock latch n odd x
+steps-run clock latch n odd k late opens x y z w small k-is opens-is late-is e way last =
+  let t = times clock k x in
+  let v = cond opens (latch t) t in
+  let mid : z ≡ v =
+    elim way
+      [ inl on ↦ on.1 ∙ ap latch e ∙ ap (λ b. cond b (latch t) t) (sym on.0)
+      | inr off ↦ off.1 ∙ e ∙ ap (λ b. cond b (latch t) t) (sym off.0)
+      ] in
+  let all : w ≡ times clock late v =
+    elim last
+      [ inl on ↦ on.1 ∙ ap clock mid ∙ ap (λ m. times clock m v) (sym on.0)
+      | inr off ↦
+          let none : 0 ≡ late = omega (off.0, small) in
+          off.1 ∙ mid ∙ ap (λ m. times clock m v) none
+      ] in
+  all ∙ (λ i. latch_run clock latch (k-is i) (opens-is i) (late-is i) x)
+
+-- The code's test for a GET cycle at the end is that of the specification.
+late-told : (n late : ℕ) (odd : Bool) → 0 < n →
+  ((beq (eqb (bit_and n 1) 1) odd ≡ true) × (late ≡ 1))
+    ⊎ ((beq (eqb (bit_and n 1) 1) odd ≡ false) × (late ≡ 0)) →
+  late ≡ late_of n odd
+late-told n late odd some way =
+  let low : bit_and n 1 ≡ n % 2 = bit_and-two-pow-sub-one 1 n in
+  let on : eqb n 0 ≡ false = (eqb-eq-false_iff n 0).1 (λ e. absurd (omega (e, some))) in
+  let same : cond (beq (eqb (bit_and n 1) 1) odd) 1 0 ≡ late_of n odd =
+    λ i. cond (sym on i) 0 (cond (beq (eqb (low i) 1) odd) 1 0) in
+  elim way
+    [ inl h ↦ h.1 ∙ ap (λ b. cond b 1 0) (sym h.0) ∙ same
+    | inr h ↦ h.1 ∙ ap (λ b. cond b 1 0) (sym h.0) ∙ same
+    ]
+
 pub many-run_timers-invariant_of-apu {𝓁} : many-run_timers-invariant_of-apu-goal {𝓁}
 many-run_timers-invariant_of-apu known =
   let a = known.args.apu.old in
-  let n = known.args.n in
-  let half = known.if-odd_cycle.half in
-  let p1 = ap (λ (q : pulse-Pulse). q.sweep.ones_complement) (pulse-clocks half a.pulse1 omega) in
-  let p2 = ap (λ (q : pulse-Pulse). q.sweep.ones_complement) (pulse-clocks half a.pulse2 omega) in
-  let x = ap (λ (q : noise-Noise). q.pal) (noise-clocks n a.noise) in
-  let d1 = ap (λ (q : dmc-Dmc). q.pal) (dmc-clocks n a.dmc) in
-  let d2 = units-keep (λ q. q.pal) (λ _ _ _ _ _ _ _. refl) in
-  grind (p1, p2, x, d1, d2)
+  let late = known.if-n-odd_cycle.late in
+  let k = known.if-odd_cycle.gets - late in
+  let y1 = known.borrow-run_pulse.new in
+  let y2 = known.borrow-run_pulse-2.new in
+  let y3 = known.borrow-run_noise.new in
+  let z1 : pulse-Pulse = record y1 { gate = known.if-opens.apu-pulse1-gate } in
+  let z2 : pulse-Pulse = record y2 { gate = known.if-opens.apu-pulse2-gate } in
+  let z3 : noise-Noise = record y3 { gate = known.if-opens.apu-noise-gate } in
+  let inv = known.ranges.apu-invariant in
+  let p1 : known.if-late-eq1.apu-pulse1.sweep.ones_complement ≡ a.pulse1.sweep.ones_complement =
+    steps-keep (λ (q : pulse-Pulse). q.sweep.ones_complement) pulse_clock_timer pulse-ones k late
+      a.pulse1 y1 z1 known.if-late-eq1.apu-pulse1 known.run_pulse.ensures.sem refl
+      (elim known.if-late-eq1.branch
+        [ inl way ↦ inl (way.if-late-eq1.is, way.apu-pulse1-is ∙ way.clock_timer.ensures.sem)
+        | inr way ↦ inr (way.if-late-eq1.is, way.apu-pulse1-is)
+        ]) in
+  let p2 : known.if-late-eq1.apu-pulse2.sweep.ones_complement ≡ a.pulse2.sweep.ones_complement =
+    steps-keep (λ (q : pulse-Pulse). q.sweep.ones_complement) pulse_clock_timer pulse-ones k late
+      a.pulse2 y2 z2 known.if-late-eq1.apu-pulse2 known.run_pulse-2.ensures.sem refl
+      (elim known.if-late-eq1.branch
+        [ inl way ↦
+            inl (way.if-late-eq1.is, way.apu-pulse2-is ∙ way.clock_timer-then-late-eq1.ensures.sem)
+        | inr way ↦ inr (way.if-late-eq1.is, way.apu-pulse2-is)
+        ]) in
+  let x : known.if-late-eq1.apu-noise.pal ≡ a.noise.pal =
+    steps-keep (λ (q : noise-Noise). q.pal) noise_clock_timer noise-region k late a.noise y3 z3
+      known.if-late-eq1.apu-noise known.run_noise.ensures.sem refl
+      (elim known.if-late-eq1.branch
+        [ inl way ↦
+            inl (way.if-late-eq1.is, way.apu-noise-is ∙ way.clock_timer-then-late-eq1-2.ensures.sem)
+        | inr way ↦ inr (way.if-late-eq1.is, way.apu-noise-is)
+        ]) in
+  let d : known.borrow-run_dmc.new.pal ≡ a.dmc.pal =
+    ap (λ (q : dmc-Dmc). q.pal) known.run_dmc.ensures.sem ∙ dmc-region known.args.n a.dmc in
+  record {
+    noise_pal = x ∙ inv.noise_pal;
+    dmc_pal = d ∙ inv.dmc_pal;
+    frame_pal = inv.frame_pal;
+    pulse1_ones = p1 ∙ inv.pulse1_ones;
+    pulse2_twos = p2 ∙ inv.pulse2_twos;
+  }
 
 pub many-run_timers-returns-clause-sem {𝓁} : many-run_timers-returns-clause-sem-goal {𝓁}
 many-run_timers-returns-clause-sem known =
   let a = known.args.apu.old in
   let n = known.args.n in
+  let odd = a.odd_cycle in
+  let latch = pulse_latch a.swapped_duty in
+  let late = known.if-n-odd_cycle.late in
+  let opens = known.opens.result in
+  let k = known.if-odd_cycle.gets - late in
+  let y1 = known.borrow-run_pulse.new in
+  let y2 = known.borrow-run_pulse-2.new in
+  let y3 = known.borrow-run_noise.new in
+  let z1 : pulse-Pulse = record y1 { gate = known.if-opens.apu-pulse1-gate } in
+  let z2 : pulse-Pulse = record y2 { gate = known.if-opens.apu-pulse2-gate } in
+  let z3 : noise-Noise = record y3 { gate = known.if-opens.apu-noise-gate } in
   let low = bit_and-two-pow-sub-one 1 n in
-  let odd : known.if-n-eq1.apu-odd_cycle ≡ cond (eqb (n % 2) 1) (not a.odd_cycle) a.odd_cycle =
+  let small : late ≤ 1 =
+    elim known.if-n-odd_cycle.branch
+      [ inl way ↦ omega (way.late-is) | inr way ↦ omega (way.late-is) ] in
+  let gets-is : known.if-odd_cycle.gets ≡ half_of n odd = grind_qf (known.if-odd_cycle) in
+  let late-is : late ≡ late_of n odd =
+    late-told n late odd known.requires.some
+      (elim known.if-n-odd_cycle.branch
+        [ inl way ↦ inl (way.if-n-odd_cycle.is, way.late-is)
+        | inr way ↦ inr (way.if-n-odd_cycle.is, way.late-is)
+        ]) in
+  let k-is : k ≡ half_of n odd - late_of n odd = ap₂ (λ g l. g - l) gets-is late-is in
+  let opens-is : opens ≡ ltb (late_of n odd) n = known.opens.is ∙ ap (λ l. ltb l n) late-is in
+  let p1 : known.if-late-eq1.apu-pulse1 ≡ latch_after pulse_clock_timer latch n odd a.pulse1 =
+    steps-run pulse_clock_timer latch n odd k late opens a.pulse1 y1 z1 known.if-late-eq1.apu-pulse1
+      small k-is opens-is late-is known.run_pulse.ensures.sem
+      (elim known.if-opens.branch
+        [ inl way ↦
+            let g = way.apu-pulse1-gate-is ∙ way.is_open-gate.ensures.sem in
+            inl (way.if-opens.is, λ i. record y1 { gate = g i })
+        | inr way ↦ inr (way.if-opens.is, λ i. record y1 { gate = way.apu-pulse1-gate-is i })
+        ])
+      (elim known.if-late-eq1.branch
+        [ inl way ↦ inl (way.if-late-eq1.is, way.apu-pulse1-is ∙ way.clock_timer.ensures.sem)
+        | inr way ↦ inr (way.if-late-eq1.is, way.apu-pulse1-is)
+        ]) in
+  let p2 : known.if-late-eq1.apu-pulse2 ≡ latch_after pulse_clock_timer latch n odd a.pulse2 =
+    steps-run pulse_clock_timer latch n odd k late opens a.pulse2 y2 z2 known.if-late-eq1.apu-pulse2
+      small k-is opens-is late-is known.run_pulse-2.ensures.sem
+      (elim known.if-opens.branch
+        [ inl way ↦
+            let g = way.apu-pulse2-gate-is ∙ way.is_open-gate-then-opens.ensures.sem in
+            inl (way.if-opens.is, λ i. record y2 { gate = g i })
+        | inr way ↦ inr (way.if-opens.is, λ i. record y2 { gate = way.apu-pulse2-gate-is i })
+        ])
+      (elim known.if-late-eq1.branch
+        [ inl way ↦
+            inl (way.if-late-eq1.is, way.apu-pulse2-is ∙ way.clock_timer-then-late-eq1.ensures.sem)
+        | inr way ↦ inr (way.if-late-eq1.is, way.apu-pulse2-is)
+        ]) in
+  let x : known.if-late-eq1.apu-noise ≡ latch_after noise_clock_timer noise_latch n odd a.noise =
+    steps-run noise_clock_timer noise_latch n odd k late opens a.noise y3 z3
+      known.if-late-eq1.apu-noise small k-is opens-is late-is known.run_noise.ensures.sem
+      (elim known.if-opens.branch
+        [ inl way ↦ inl (way.if-opens.is, λ i. record y3 { gate = way.apu-noise-gate-is i })
+        | inr way ↦ inr (way.if-opens.is, λ i. record y3 { gate = way.apu-noise-gate-is i })
+        ])
+      (elim known.if-late-eq1.branch
+        [ inl way ↦
+            inl (way.if-late-eq1.is, way.apu-noise-is ∙ way.clock_timer-then-late-eq1-2.ensures.sem)
+        | inr way ↦ inr (way.if-late-eq1.is, way.apu-noise-is)
+        ]) in
+  let turned : known.if-n-eq1.apu-odd_cycle ≡ cond (eqb (n % 2) 1) (not odd) odd =
     grind_qf (known.if-n-eq1, low) in
-  let half : known.if-odd_cycle.half ≡ half_of n a.odd_cycle = grind_qf (known.if-odd_cycle) in
-  let p1 = known.run_pulse.ensures.sem ∙ ap (λ k. times pulse_clock_timer k a.pulse1) half in
-  let p2 = known.run_pulse-2.ensures.sem ∙ ap (λ k. times pulse_clock_timer k a.pulse2) half in
   known.end-apu
   ∙ (λ i. record a {
-      odd_cycle = odd i;
+      odd_cycle = turned i;
       pulse1 = p1 i;
       pulse2 = p2 i;
       triangle = known.run_triangle.ensures.sem i;
-      noise = known.run_noise.ensures.sem i;
+      noise = x i;
       dmc = known.run_dmc.ensures.sem i;
       frame = record a.frame { cycle = a.frame.cycle + n };
     })

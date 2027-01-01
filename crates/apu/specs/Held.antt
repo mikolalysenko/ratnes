@@ -11,17 +11,20 @@ from Rattle.apu.specs.Dmc use dmc_clock_output_unit, dmc_clock_timer, dmc_output
 from Rattle.apu.specs.Envelope use envelope_output
 from Rattle.apu.specs.Length use length_is_active
 from Rattle.apu.specs.Counted use
-    Counted, Fired, Keeps, fired-far, fired-keeps, fired-next, fired-rests, fired-run, first-fired,
-    first-keeps, first-rests, first-run, heard, keeps-later, listed, listed-add, listed-level,
-    listed-round, listed-same, never, times-still
+    Counted, Fired, Keeps, both, fired-far, fired-keeps, fired-next, fired-rests, fired-run,
+    first-fired, first-keeps, first-rests, first-run, half_fire, halved, halved-fires, heard,
+    keeps-later, latched-level, lead, lead-heard, listed, listed-add, listed-level, listed-round,
+    listed-same, never, times-still
 from Rattle.apu.specs.Many use
-    Calm, apu_clocks, apu_clocks-add, apu_clocks-suc, apu_run, calm-clocks, calm-less, clock-again,
-    clock-falls, frame_next, half-next, half-none, half_of, le-or-lt, lfsr_step, noise-fires,
-    period-positive, pulse-fires, pulse_fire, rate-positive, times, times-add, triangle-fires,
-    triangle_fire, triangle_runs, unit-rate, unit-set
+    Calm, apu_clocks, apu_clocks-add, apu_clocks-suc, apu_tick, calm-less, calm-ticks, clock-again,
+    clock-falls, cond-same, frame_next, latch_ticks, le-or-lt, lfsr_step, noise-fires, noise-gates,
+    noise_latch, period-even, period-positive, pulse-fires, pulse-gates, pulse_fire, pulse_latch,
+    rate-positive, ticks-dmc, ticks-noise, ticks-pulse1, ticks-pulse2, ticks-triangle, times,
+    times-add, triangle-fires, triangle_fire, triangle_runs, unit-rate, unit-set
 from Rattle.apu.specs.Noise use
     noise_clock_lfsr, noise_clock_timer, noise_output, noise_period_value
-from Rattle.apu.specs.Pulse use duty_table, effective_duty, pulse_clock_timer, pulse_output_for
+from Rattle.apu.specs.Pulse use
+    duty_table, effective_duty, pulse_clock_timer, pulse_is_open, pulse_output
 from Rattle.apu.specs.Sweep use sweep_is_muting
 from Rattle.apu.specs.Triangle use
     triangle_at, triangle_clock_timer, triangle_output, triangle_table
@@ -34,7 +37,7 @@ from native.Bits use
     test_bit, test_bit-bit_not, test_bit-bit_or, test_bit-mod-two-pow, test_bit-two-pow,
     test_bit_def, zero-test_bit
 from native.Bool use
-    all_below, eqb, eqb-eq-false_iff, eqb-eq-true_iff, leb, leb-eq-false_iff, ltb, ltb-eq-true_iff,
+    all_below, eqb, eqb-eq-true_iff, leb, leb-eq-false_iff, ltb, ltb-eq-true_iff,
     of_all_below
 from native.List use
     get_elem?, get_or, length, length-eq-zero_iff, replicate, replicate-append-replicate, set
@@ -509,17 +512,23 @@ plays-on d p h = go (dmc_rests x) refl
 
 -- ---- The noise ----
 
-abbrev pub noise_unit : Counted noise-Noise
-noise_unit =
+-- What the channel gives while its output latch is open.
+-- https://www.nesdev.org/wiki/APU_Noise
+abbrev pub noise_live : noise-Noise → ℕ
+noise_live n =
+  cond (length_is_active n.length && eqb (bit_and n.shift 1) 0) (envelope_output n.envelope) 0
+
+abbrev pub noise_base : Counted noise-Noise
+noise_base =
   let put = λ (k : ℕ) (q : noise-Noise). record q { timer_counter = k } in
-  let top = λ (q : noise-Noise). noise_period_value q - 1 in
+  let top = λ (q : noise-Noise). noise_period_value q / (2 ^ 1) - 1 in
   record {
     clock = noise_clock_timer;
     fire = noise_clock_lfsr;
     get = λ q. q.timer_counter;
     top = top;
     set = put;
-    out = noise_output;
+    out = noise_live;
     fires = λ q e.
       clock-again (put (top q) (noise_clock_lfsr q)) (λ j. put j q) q.timer_counter e;
     falls = λ q m e.
@@ -532,6 +541,28 @@ noise_unit =
     fire-set = λ _ _. refl;
     out-set = λ _ _. refl;
   }
+
+-- Its timer runs in each second cycle, the next one if `odd`, and its output latch opens in the
+-- others, so that each step is heard one cycle late.
+abbrev pub noise_unit : Counted (Bool × noise-Noise)
+noise_unit = halved noise_base
+
+abbrev pub noise_lead : Bool → noise-Noise → Bool × noise-Noise
+noise_lead odd n = lead noise_unit (both odd n)
+
+noise-level : (i : ℕ) (odd : Bool) (n : noise-Noise) →
+  (odd ≡ true → n.gate ≡ eqb (bit_and n.shift 1) 0) →
+  noise_output (latch_ticks noise_clock_timer noise_latch (suc i) odd n)
+    ≡ heard noise_unit (noise_lead odd n) i
+noise-level i odd n fresh =
+  latched-level noise_base noise_latch noise_output (λ _. refl)
+    (λ q.
+      cond-same (eqb q.timer_counter 0)
+        (record (noise_clock_lfsr q) { timer_counter = noise_period_value q / (2 ^ 1) - 1 })
+        (record q { timer_counter = q.timer_counter - 1 }) noise_output (noise_output q) refl refl)
+    (λ k q. ap noise_live (noise-gates k (eqb (bit_and q.shift 1) 0) q)) i odd n
+    (λ e. ap (λ b. cond (length_is_active n.length && b) (envelope_output n.envelope) 0) (fresh e))
+  ∙ sym (lead-heard noise_unit (both odd n) i)
 
 -- The lowest `k` digits of the register are the same.
 abbrev pub Alike : ℕ → ℕ → Type 0
@@ -558,7 +589,7 @@ shifts-digit short (suc q) s j h =
 
 -- So fewer than `k` shifts leave the level as it is.
 alike-level : (n : noise-Noise) (k q : ℕ) → Alike k n.shift → q < k →
-  noise_output (times noise_clock_lfsr q n) ≡ noise_output n
+  noise_live (times noise_clock_lfsr q n) ≡ noise_live n
 alike-level n k q h l =
   let s = times (lfsr_step n.mode) q n.shift in
   let e : q + 0 ≡ q = omega in
@@ -566,10 +597,8 @@ alike-level n k q h l =
     shifts-digit n.mode q n.shift 0 (omega (l, h.1)) ∙ ap (test_bit n.shift) e ∙ h.2 q l in
   let low : bit_and s 1 ≡ bit_and n.shift 1 =
     bit_and-one s ∙ ap (λ b. cond b 1 0) digit ∙ sym (bit_and-one n.shift) in
-  ap noise_output (noise-fires q n)
-  ∙ ap
-      (λ m. cond (not (length_is_active n.length) || not (eqb m 0)) 0 (envelope_output n.envelope))
-      low
+  ap noise_live (noise-fires q n)
+  ∙ ap (λ m. cond (length_is_active n.length && eqb m 0) (envelope_output n.envelope) 0) low
 
 -- The shifts that the code counts: the zeros at the low end of the register, or of its complement
 -- if its lowest digit is a 1.
@@ -625,161 +654,177 @@ abbrev pub noise_sounds : noise-Noise → Bool
 noise_sounds n = length_is_active n.length && not (eqb (envelope_output n.envelope) 0)
 
 mute : (active high : Bool) (volume : ℕ) → (active && not (eqb volume 0)) ≡ false →
-  cond (not active || high) 0 volume ≡ 0
+  cond (active && high) volume 0 ≡ 0
 mute active high volume h = grind_qf (h)
 
-noise-mute : (n : noise-Noise) → noise_sounds n ≡ false → noise_output n ≡ 0
+noise-mute : (n : noise-Noise) → noise_sounds n ≡ false → noise_live n ≡ 0
 noise-mute n =
-  mute (length_is_active n.length) (not (eqb (bit_and n.shift 1) 0)) (envelope_output n.envelope)
+  mute (length_is_active n.length) (eqb (bit_and n.shift 1) 0) (envelope_output n.envelope)
 
-abbrev pub Hisses : noise-Noise → ℕ → ℕ → held-Hiss → Type 0
-Hisses n m v h =
-  Keeps (heard noise_unit n) m h.next v
-  × ((h.next ≡ never) ⊎ Fired noise_unit n h.next (times noise_clock_lfsr h.shifts h.noise))
+first-holds : (b c : Bool) → (b && c) ≡ true → b ≡ true
+first-holds true _ _ = refl
+first-holds false _ h = h
 
-pub hisses-first : (n : noise-Noise) (k : ℕ) → Alike k n.shift →
-  Hisses n 0 (noise_output n) (record {
-    next = cond (noise_sounds n) (n.timer_counter + (k - 1) * noise_period_value n) never;
+-- From cycle `m` on the level of the noise, which started as `n`, is `v`, up to the change that `h`
+-- tells. `odd`: its timer runs in the first cycle. A noise with a change to come plays.
+abbrev pub Hisses : noise-Noise → Bool → ℕ → ℕ → held-Hiss → Type 0
+Hisses n odd m v h =
+  Keeps (heard noise_unit (noise_lead odd n)) m h.next v
+  × ((h.next ≡ never)
+    ⊎ ((length_is_active h.noise.length ≡ true)
+      × Fired noise_unit (noise_lead odd n) h.next
+          (both true (times noise_clock_lfsr h.shifts h.noise))))
+
+-- The cycles to the first step of a unit that runs in each second one and comes one late.
+lead-wait : (c : ℕ) (odd : Bool) → suc (2 * c + cond odd 0 1) ≡ c * 2 + cond odd 1 2
+lead-wait c true = omega
+lead-wait c false = omega
+
+noise-wait : (n : noise-Noise) (odd : Bool) →
+  noise_unit.get (noise_lead odd n) ≡ n.timer_counter * 2 + cond odd 1 2
+noise-wait n odd =
+  noise_unit.get-set (suc (noise_unit.get (both odd n))) (both odd n)
+  ∙ lead-wait n.timer_counter odd
+
+-- What the steps of the register make of the unit doesn't hang on its timer or on the cycle.
+noise-fired : (a : Bool × noise-Noise) (m k t : ℕ) (odd : Bool) (x : noise-Noise) →
+  Fired noise_unit a m (times (half_fire noise_base) k (both odd (record x { timer_counter = t }))) →
+  Fired noise_unit a m (both true (times noise_clock_lfsr k x))
+noise-fired a m k t odd x h =
+  let y : noise-Noise = record x { timer_counter = t } in
+  subst (λ z. Fired noise_unit a m (both true z)) (sym (noise-fires k x))
+    (subst (Fired noise_unit a m)
+      (halved-fires noise_base k odd y ∙ ap (both odd) (noise-fires k y)) h)
+
+pub hisses-first : (n : noise-Noise) (odd : Bool) (k : ℕ) → Alike k n.shift →
+  Hisses n odd 0 (noise_live n) (record {
+    next =
+      cond (noise_sounds n)
+        (n.timer_counter * 2 + cond odd 1 2 + (k - 1) * noise_period_value n) never;
     shifts = k;
     noise = n;
   })
-hisses-first n zero h = absurd (omega (h.0))
-hisses-first n (suc j) h = go (noise_sounds n) refl
+hisses-first n odd zero h = absurd (omega (h.0))
+hisses-first n odd (suc j) h = go (noise_sounds n) refl
   where
+    a : Bool × noise-Noise
+    a = noise_lead odd n
+
+    fires : (q : ℕ) →
+      noise_live (times (half_fire noise_base) q a).1 ≡ noise_live (times noise_clock_lfsr q a.1)
+    fires q = ap (λ (y : Bool × noise-Noise). noise_live y.1) (halved-fires noise_base q a.0 a.1)
+
     go : (b : Bool) → noise_sounds n ≡ b →
-      Hisses n 0 (noise_output n) (record {
-        next = cond b (n.timer_counter + (suc j - 1) * noise_period_value n) never;
+      Hisses n odd 0 (noise_live n) (record {
+        next =
+          cond b (n.timer_counter * 2 + cond odd 1 2 + (suc j - 1) * noise_period_value n) never;
         shifts = suc j;
         noise = n;
       })
-    go true _ =
-      let run = first-run noise_unit n j (λ q l. alike-level n (suc j) q h omega) in
-      let period : suc (noise_period_value n - 1) ≡ noise_period_value n =
-        omega (period-positive n) in
+    go true e =
+      let plays : length_is_active n.length ≡ true =
+        first-holds (length_is_active n.length) (not (eqb (envelope_output n.envelope) 0)) e in
+      let run = first-run noise_unit a j (λ q l. fires q ∙ alike-level a.1 (suc j) q h omega) in
+      let period : suc (2 * (noise_period_value n / (2 ^ 1) - 1) + 1) ≡ noise_period_value n =
+        omega (period-even n) in
       let less : j ≡ suc j - 1 = omega in
-      let e :
-          n.timer_counter + j * suc (noise_period_value n - 1)
-            ≡ n.timer_counter + (suc j - 1) * noise_period_value n =
-        λ i. n.timer_counter + less i * period i in
-      (λ i lo hi. run.0 i lo (omega (hi, e)),
-       inr (subst (λ m. Fired noise_unit n m (times noise_clock_lfsr (suc j) n)) e run.1))
+      let at :
+          noise_unit.get a + j * suc (2 * (noise_period_value n / (2 ^ 1) - 1) + 1)
+            ≡ n.timer_counter * 2 + cond odd 1 2 + (suc j - 1) * noise_period_value n =
+        λ i. noise-wait n odd i + less i * period i in
+      (λ i lo hi. run.0 i lo (subst (λ m. i < m) (sym at) hi),
+       inr
+         (plays,
+          subst (λ m. Fired noise_unit a m (both true (times noise_clock_lfsr (suc j) n))) at
+            (noise-fired a (noise_unit.get a + j * suc (noise_unit.top a)) (suc j)
+              a.1.timer_counter a.0 n run.1)))
     go false e =
       (λ i _ _.
-         first-rests noise_unit n
+         first-rests noise_unit a
            (λ q.
-             ap noise_output (noise-fires q n)
+             fires q
+             ∙ ap noise_live (noise-fires q a.1)
              ∙ noise-mute (record n { shift = times (lfsr_step n.mode) q n.shift }) e
              ∙ sym (noise-mute n e)) i,
        inl refl)
 
-pub hisses-on : (n : noise-Noise) (m : ℕ) (h : held-Hiss) →
-  Fired noise_unit n m h.noise → Alike h.shifts h.noise.shift →
+pub hisses-on : (n : noise-Noise) (odd : Bool) (m : ℕ) (h : held-Hiss) →
+  length_is_active h.noise.length ≡ true →
+  Fired noise_unit (noise_lead odd n) m (both true h.noise) → Alike h.shifts h.noise.shift →
   h.next ≡ m + h.shifts * noise_period_value h.noise →
-  Hisses n m (noise_output h.noise) h
-hisses-on n m h fired same at =
+  Hisses n odd m (noise_live h.noise) h
+hisses-on n odd m h plays fired same at =
   let x = h.noise in
+  let a = noise_lead odd n in
   let run =
-    fired-run noise_unit n h.shifts m x (noise_output x) fired
-      (λ q l. alike-level x h.shifts q same l) in
-  let period : suc (noise_period_value n - 1) ≡ noise_period_value x =
-    omega (fired.1, period-positive n, period-positive x) in
-  let e : m + h.shifts * suc (noise_period_value n - 1) ≡ h.next =
+    fired-run noise_unit a h.shifts m (both true x) (noise_live x) fired
+      (λ q l.
+        ap (λ (y : Bool × noise-Noise). noise_live y.1) (halved-fires noise_base q true x)
+        ∙ alike-level x h.shifts q same l) in
+  let top :
+      2 * (noise_period_value x / (2 ^ 1) - 1) + 1 ≡ 2 * (noise_period_value n / (2 ^ 1) - 1) + 1 =
+    fired.1 in
+  let period : suc (2 * (noise_period_value n / (2 ^ 1) - 1) + 1) ≡ noise_period_value x =
+    omega (top, period-even x) in
+  let e : m + h.shifts * suc (2 * (noise_period_value n / (2 ^ 1) - 1) + 1) ≡ h.next =
     ap (λ p. m + h.shifts * p) period ∙ sym at in
-  (λ i lo hi. run.0 i lo (omega (hi, e)),
-   inr (subst (λ k. Fired noise_unit n k (times noise_clock_lfsr h.shifts x)) e run.1))
+  (λ i lo hi. run.0 i lo (subst (λ k. i < k) (sym e) hi),
+   inr
+     (plays,
+      subst (λ k. Fired noise_unit a k (both true (times noise_clock_lfsr h.shifts x))) e
+        (noise-fired a (m + h.shifts * suc (noise_unit.top a)) h.shifts x.timer_counter true x
+          run.1)))
 
 -- ---- The pulses ----
 
--- A pulse channel in each cycle: whether its timer runs in this one, and the channel. Counted in
--- cycles, the timer has twice as far to go.
-abbrev half_clock : Bool × pulse-Pulse → Bool × pulse-Pulse
-half_clock x = (not x.0, cond x.0 (pulse_clock_timer x.1) x.1)
+-- What a pulse channel gives while its output latch is open.
+-- https://www.nesdev.org/wiki/APU_Pulse
+abbrev pub pulse_live : Bool → pulse-Pulse → ℕ
+pulse_live swapped p = cond (pulse_is_open p swapped) (envelope_output p.envelope) 0
 
-abbrev half_fire : Bool × pulse-Pulse → Bool × pulse-Pulse
-half_fire x = (x.0, pulse_fire x.1)
+abbrev pub pulse_base : Bool → Counted pulse-Pulse
+pulse_base swapped =
+  let put = λ (k : ℕ) (q : pulse-Pulse). record q { timer_counter = k } in
+  record {
+    clock = pulse_clock_timer;
+    fire = pulse_fire;
+    get = λ q. q.timer_counter;
+    top = λ q. q.timer_period;
+    set = put;
+    out = pulse_live swapped;
+    fires = λ q e.
+      clock-again (put q.timer_period (pulse_fire q)) (λ j. put j q) q.timer_counter e;
+    falls = λ q m e.
+      clock-falls (put q.timer_period (pulse_fire q)) (λ j. put j q) q.timer_counter m e;
+    get-set = λ _ _. refl;
+    top-set = λ _ _. refl;
+    top-fire = λ _. refl;
+    set-set = λ _ _ _. refl;
+    set-get = λ _. refl;
+    fire-set = λ _ _. refl;
+    out-set = λ _ _. refl;
+  }
 
-abbrev half_get : Bool × pulse-Pulse → ℕ
-half_get x = 2 * x.1.timer_counter + cond x.0 0 1
-
-abbrev half_set : ℕ → Bool × pulse-Pulse → Bool × pulse-Pulse
-half_set k x = (eqb (k % 2) 0, record x.1 { timer_counter = k / 2 })
-
-abbrev pub both : Bool → pulse-Pulse → Bool × pulse-Pulse
-both odd p = (odd, p)
-
-even-parity : (k c : ℕ) → k ≡ 2 * c → eqb (k % 2) 0 ≡ true
-even-parity k c e = (eqb-eq-true_iff (k % 2) 0).1 omega
-
-odd-parity : (k c : ℕ) → k ≡ 2 * c + 1 → eqb (k % 2) 0 ≡ false
-odd-parity k c e = (eqb-eq-false_iff (k % 2) 0).1 omega
-
-pub half-fires : (x : Bool × pulse-Pulse) → half_get x ≡ 0 →
-  half_clock x ≡ half_set (2 * x.1.timer_period + 1) (half_fire x)
-half-fires (false, p) e = absurd omega
-half-fires (true, p) e =
-  let none : p.timer_counter ≡ 0 = omega in
-  let half : p.timer_period ≡ (2 * p.timer_period + 1) / 2 = omega in
-  ap₂ both (sym (odd-parity (2 * p.timer_period + 1) p.timer_period refl))
-    (clock-again (record (pulse_fire p) { timer_counter = p.timer_period })
-      (λ j. record p { timer_counter = j }) p.timer_counter none
-     ∙ (λ i. record (pulse_fire p) { timer_counter = half i }))
-
-pub half-falls : (x : Bool × pulse-Pulse) (m : ℕ) → half_get x ≡ suc m → half_clock x ≡ half_set m x
-half-falls (false, p) m e =
-  let twice : m ≡ 2 * p.timer_counter = omega in
-  let half : p.timer_counter ≡ m / 2 = omega in
-  ap₂ both (sym (even-parity m p.timer_counter twice)) (λ i. record p { timer_counter = half i })
-half-falls (true, p) m e =
-  let some : p.timer_counter ≡ suc (m / 2) = omega in
-  let odd : m ≡ 2 * (m / 2) + 1 = omega in
-  ap₂ both (sym (odd-parity m (m / 2) odd))
-    (clock-falls (record (pulse_fire p) { timer_counter = p.timer_period })
-      (λ j. record p { timer_counter = j }) p.timer_counter (m / 2) some)
-
-pub half-get-set : (k : ℕ) (x : Bool × pulse-Pulse) → half_get (half_set k x) ≡ k
-half-get-set k _ = grind_qf
-
-pub half-set-get : (x : Bool × pulse-Pulse) → half_set (half_get x) x ≡ x
-half-set-get (false, p) =
-  let half : (2 * p.timer_counter + 1) / 2 ≡ p.timer_counter = omega in
-  ap₂ both (odd-parity (2 * p.timer_counter + 1) p.timer_counter refl)
-    (λ i. record p { timer_counter = half i })
-half-set-get (true, p) =
-  let twice : 2 * p.timer_counter + 0 ≡ 2 * p.timer_counter = omega in
-  let half : (2 * p.timer_counter + 0) / 2 ≡ p.timer_counter = omega in
-  ap₂ both (even-parity (2 * p.timer_counter + 0) p.timer_counter twice)
-    (λ i. record p { timer_counter = half i })
-
+-- As with the noise, the timer runs in each second cycle, and each step is heard one cycle late.
 abbrev pub pulse_unit : Bool → Counted (Bool × pulse-Pulse)
-pulse_unit swapped = record {
-  clock = half_clock;
-  fire = half_fire;
-  get = half_get;
-  top = λ x. 2 * x.1.timer_period + 1;
-  set = half_set;
-  out = λ x. pulse_output_for x.1 swapped;
-  fires = half-fires;
-  falls = half-falls;
-  get-set = half-get-set;
-  top-set = λ _ _. refl;
-  top-fire = λ _. refl;
-  set-set = λ _ _ _. refl;
-  set-get = half-set-get;
-  fire-set = λ _ _. refl;
-  out-set = λ _ _. refl;
-}
+pulse_unit swapped = halved (pulse_base swapped)
 
--- That is what the chip's cycles make of the channel.
-halves : (n : ℕ) (odd : Bool) (p : pulse-Pulse) →
-  (times half_clock n (both odd p)).1 ≡ times pulse_clock_timer (half_of n odd) p
-halves zero odd p = half-none odd p
-halves (suc n) odd p =
-  halves n (not odd) (cond odd (pulse_clock_timer p) p) ∙ half-next n odd p
+abbrev pub pulse_lead : Bool → Bool → pulse-Pulse → Bool × pulse-Pulse
+pulse_lead swapped odd p = lead (pulse_unit swapped) (both odd p)
 
-half-fired : (q : ℕ) (odd : Bool) (p : pulse-Pulse) →
-  times half_fire q (both odd p) ≡ both odd (times pulse_fire q p)
-half-fired zero _ _ = refl
-half-fired (suc q) odd p = half-fired q odd (pulse_fire p)
+pulse-level : (swapped : Bool) (i : ℕ) (odd : Bool) (p : pulse-Pulse) →
+  (odd ≡ true → p.gate ≡ pulse_is_open p swapped) →
+  pulse_output (latch_ticks pulse_clock_timer (pulse_latch swapped) (suc i) odd p)
+    ≡ heard (pulse_unit swapped) (pulse_lead swapped odd p) i
+pulse-level swapped i odd p fresh =
+  latched-level (pulse_base swapped) (pulse_latch swapped) pulse_output (λ _. refl)
+    (λ q.
+      cond-same (eqb q.timer_counter 0)
+        (record q { timer_counter = q.timer_period; duty_pos = (q.duty_pos + 1) % 8 })
+        (record q { timer_counter = q.timer_counter - 1 }) pulse_output (pulse_output q) refl refl)
+    (λ k q. ap (pulse_live swapped) (pulse-gates k (pulse_is_open q swapped) q)) i odd p
+    (λ e. ap (λ b. cond b (envelope_output p.envelope) 0) (fresh e))
+  ∙ sym (lead-heard (pulse_unit swapped) (both odd p) i)
 
 -- Whether the channel can be heard at all, and whether its wave is high at a place.
 abbrev pub pulse_sounds : pulse-Pulse → Bool
@@ -792,12 +837,12 @@ wave_high duty swapped place =
   not (eqb (get_or duty_table (bit_or (effective_duty duty swapped * 2 ^ 3) place) 0) 0)
 
 level-cases : (active muting low : Bool) (volume : ℕ) →
-  cond (not active || muting) 0 (cond low 0 volume)
+  cond (cond (not active || muting) false (not low)) volume 0
     ≡ cond (not (not active || muting || eqb volume 0)) (cond (not low) volume 0) 0
 level-cases active muting low volume = grind_qf
 
 level-is : (p : pulse-Pulse) (swapped : Bool) →
-  pulse_output_for p swapped
+  pulse_live swapped p
     ≡ cond (pulse_sounds p)
         (cond (wave_high p.duty swapped p.duty_pos) (envelope_output p.envelope) 0) 0
 level-is p swapped =
@@ -806,12 +851,13 @@ level-is p swapped =
     (envelope_output p.envelope)
 
 level-after : (p : pulse-Pulse) (swapped odd : Bool) (q : ℕ) → p.duty_pos < 8 →
-  (pulse_unit swapped).out (times half_fire q (both odd p))
+  pulse_live swapped (times (half_fire (pulse_base swapped)) q (both odd p)).1
     ≡ cond (pulse_sounds p)
         (cond (wave_high p.duty swapped ((p.duty_pos + q) % 8)) (envelope_output p.envelope) 0) 0
 level-after p swapped odd q h =
-  ap (λ (x : Bool × pulse-Pulse). pulse_output_for x.1 swapped) (half-fired q odd p)
-  ∙ ap (λ r. pulse_output_for r swapped) (pulse-fires q p h)
+  ap (λ (x : Bool × pulse-Pulse). pulse_live swapped x.1)
+    (halved-fires (pulse_base swapped) q odd p)
+  ∙ ap (pulse_live swapped) (pulse-fires q p h)
   ∙ level-is (record p { duty_pos = (p.duty_pos + q) % 8 }) swapped
 
 -- The wave changes as its step 1 begins, and as this one does.
@@ -838,8 +884,9 @@ steps_then place second = cond (within place second) (second - 1) (9 - second)
 abbrev pub silent : held-Wave
 silent = record { next = never; level = 0; cycles = 0; other = 0; rest = 0 }
 
-abbrev wave_if : Bool → pulse-Pulse → Bool → Bool → held-Wave
-wave_if sounds p swapped odd =
+-- The wave of a channel whose next step is heard in cycle `wait`.
+abbrev wave_if : Bool → pulse-Pulse → Bool → ℕ → held-Wave
+wave_if sounds p swapped wait =
   let volume = envelope_output p.envelope in
   let place = p.duty_pos in
   let second = second_change p.duty swapped in
@@ -848,7 +895,7 @@ wave_if sounds p swapped odd =
   let outer = cond (eqb p.duty 3) volume 0 in
   cond sounds
     (record {
-      next = p.timer_counter * 2 + cond odd 0 1 + (steps_ahead place second - 1) * step;
+      next = wait + (steps_ahead place second - 1) * step;
       level = cond (within place second) outer inner;
       cycles = steps_came place second * step;
       other = cond (within place second) inner outer;
@@ -857,7 +904,7 @@ wave_if sounds p swapped odd =
     silent
 
 abbrev pub wave_from : pulse-Pulse → Bool → Bool → held-Wave
-wave_from p swapped odd = wave_if (pulse_sounds p) p swapped odd
+wave_from p swapped odd = wave_if (pulse_sounds p) p swapped (p.timer_counter * 2 + cond odd 1 2)
 
 abbrev pub wave_turned : held-Wave → held-Wave
 wave_turned w = record {
@@ -1036,24 +1083,24 @@ level-names true false _ = (refl, refl)
 level-names false true _ = (refl, refl)
 level-names false false _ = (refl, refl)
 
-next-is : (c j period : ℕ) (odd : Bool) →
-  2 * c + cond odd 0 1 + j * suc (2 * period + 1)
-    ≡ c * 2 + cond odd 0 1 + j * ((period + 1) * 2)
-next-is c j period odd = omega
+next-is : (wait j period : ℕ) →
+  wait + j * suc (2 * period + 1) ≡ wait + j * ((period + 1) * 2)
+next-is wait j period = omega
 
-place-small : (q : ℕ) (odd : Bool) (p : pulse-Pulse) → p.duty_pos < 8 →
-  (times half_fire q (both odd p)).1.duty_pos < 8
-place-small zero _ _ h = h
-place-small (suc q) odd p _ = place-small q odd (pulse_fire p) omega
+place-small : (swapped : Bool) (q : ℕ) (odd : Bool) (p : pulse-Pulse) → p.duty_pos < 8 →
+  (times (half_fire (pulse_base swapped)) q (both odd p)).1.duty_pos < 8
+place-small _ zero _ _ h = h
+place-small swapped (suc q) odd p _ = place-small swapped q odd (pulse_fire p) omega
 
-comes-round : (x : Bool × pulse-Pulse) → x.1.duty_pos < 8 → times half_fire 8 x ≡ x
-comes-round x h =
+comes-round : (swapped : Bool) (x : Bool × pulse-Pulse) → x.1.duty_pos < 8 →
+  times (half_fire (pulse_base swapped)) 8 x ≡ x
+comes-round swapped x h =
   let e : (x.1.duty_pos + 8) % 8 ≡ x.1.duty_pos = omega in
-  half-fired 8 x.0 x.1
+  halved-fires (pulse_base swapped) 8 x.0 x.1
   ∙ ap (both x.0) (pulse-fires 8 x.1 h ∙ (λ i. record x.1 { duty_pos = e i }))
 
 waves-silent : (p : pulse-Pulse) (swapped odd : Bool) → p.duty_pos < 8 → pulse_sounds p ≡ false →
-  Waves swapped (both odd p) 0 (pulse_output_for p swapped) silent
+  Waves swapped (both odd p) 0 (pulse_live swapped p) silent
 waves-silent p swapped odd hp e =
   let u = pulse_unit swapped in
   let a = both odd p in
@@ -1063,13 +1110,14 @@ waves-silent p swapped odd hp e =
       ∙ ap (λ b. cond b (cond (high_in p swapped q) (envelope_output p.envelope) 0) 0) e in
   (λ i _ _. first-rests u a (λ q. none q ∙ sym (none zero)) i, inl refl)
 
-waves-sound : (p : pulse-Pulse) (swapped odd : Bool) → p.duty < 4 → p.duty_pos < 8 →
+waves-sound : (p : pulse-Pulse) (swapped odd : Bool) (wait : ℕ) →
+  2 * p.timer_counter + cond odd 0 1 ≡ wait → p.duty < 4 → p.duty_pos < 8 →
   pulse_sounds p ≡ true →
-  Waves swapped (both odd p) 0 (pulse_output_for p swapped) (wave_if true p swapped odd)
-waves-sound p swapped odd hd hp e =
+  Waves swapped (both odd p) 0 (pulse_live swapped p) (wave_if true p swapped wait)
+waves-sound p swapped odd wait first hd hp e =
   let u = pulse_unit swapped in
   let a = both odd p in
-  let w = wave_if true p swapped odd in
+  let w = wave_if true p swapped wait in
   let volume = envelope_output p.envelope in
   let k = ahead_of p swapped in
   let m = came_of p swapped in
@@ -1090,7 +1138,8 @@ waves-sound p swapped odd hd hp e =
       ∙ sym (level zero) in
   let run = first-run u a j same in
   let x = times u.fire (suc j) a in
-  let at : u.get a + j * suc (u.top a) ≡ w.next = next-is p.timer_counter j p.timer_period odd in
+  let at : u.get a + j * suc (u.top a) ≡ w.next =
+    ap (λ g. g + j * suc (2 * p.timer_period + 1)) first ∙ next-is wait j p.timer_period in
   let step : (p.timer_period + 1) * 2 ≡ suc (2 * p.timer_period + 1) = omega in
   let later : (q r : ℕ) → suc j + q ≡ r →
       u.out (times u.fire q x) ≡ cond (high_in p swapped r) volume 0 =
@@ -1098,7 +1147,7 @@ waves-sound p swapped odd hd hp e =
       ap u.out (sym (times-add u.fire (suc j) q a) ∙ ap (λ t. times u.fire t a) z) ∙ level r in
   let names =
     level-names (within p.duty_pos (second_change p.duty swapped)) (eqb p.duty 3) volume in
-  (λ i lo hi. run.0 i lo (omega (hi, at)),
+  (λ i lo hi. run.0 i lo (subst (λ t. i < t) (sym at) hi),
    inr
      (x, m, n,
       subst (λ t. Fired u a t x) at run.1,
@@ -1115,16 +1164,26 @@ waves-sound p swapped odd hd hp e =
         later (m + q) (k + (m + q)) (omega (whole))
         ∙ ap (λ b. cond b volume 0) (wave-then p swapped hd hp q l)
         ∙ names.1),
-      comes-round x (place-small (suc j) odd p hp)))
+      comes-round swapped x (place-small swapped (suc j) odd p hp)))
 
-pub waves-first : (p : pulse-Pulse) (swapped odd : Bool) → p.duty ≤ 3 → p.duty_pos ≤ 7 →
-  Waves swapped (both odd p) 0 (pulse_output_for p swapped) (wave_from p swapped odd)
-waves-first p swapped odd hd hp = go (pulse_sounds p) refl
+waves-at : (p : pulse-Pulse) (swapped odd : Bool) (wait : ℕ) →
+  2 * p.timer_counter + cond odd 0 1 ≡ wait → p.duty < 4 → p.duty_pos < 8 →
+  Waves swapped (both odd p) 0 (pulse_live swapped p) (wave_if (pulse_sounds p) p swapped wait)
+waves-at p swapped odd wait first hd hp = go (pulse_sounds p) refl
   where
     go : (sounds : Bool) → pulse_sounds p ≡ sounds →
-      Waves swapped (both odd p) 0 (pulse_output_for p swapped) (wave_if sounds p swapped odd)
-    go true e = waves-sound p swapped odd (omega (hd)) (omega (hp)) e
-    go false e = waves-silent p swapped odd (omega (hp)) e
+      Waves swapped (both odd p) 0 (pulse_live swapped p) (wave_if sounds p swapped wait)
+    go true e = waves-sound p swapped odd wait first hd hp e
+    go false e = waves-silent p swapped odd hp e
+
+pub waves-first : (p : pulse-Pulse) (swapped odd : Bool) → p.duty ≤ 3 → p.duty_pos ≤ 7 →
+  Waves swapped (pulse_lead swapped odd p) 0 (pulse_live swapped p) (wave_from p swapped odd)
+waves-first p swapped odd hd hp =
+  let u = pulse_unit swapped in
+  let a = pulse_lead swapped odd p in
+  let first : 2 * a.1.timer_counter + cond a.0 0 1 ≡ p.timer_counter * 2 + cond odd 1 2 =
+    u.get-set (suc (u.get (both odd p))) (both odd p) ∙ lead-wait p.timer_counter odd in
+  waves-at a.1 swapped a.0 (p.timer_counter * 2 + cond odd 1 2) first (omega (hd)) (omega (hp))
 
 -- How long a level of the wave lasts.
 pub waves-last : (swapped : Bool) (a : Bool × pulse-Pulse) (w : held-Wave) → Swings swapped a w →
@@ -1139,47 +1198,77 @@ waves-last swapped a w s h =
 
 -- ---- The whole chip ----
 
+-- The levels as they come out while the output latches are open.
+abbrev pub live_levels : Apu → Levels
+live_levels a = record {
+  pulse1 = pulse_live a.swapped_duty a.pulse1;
+  pulse2 = pulse_live a.swapped_duty a.pulse2;
+  triangle = triangle_output a.triangle;
+  noise = noise_live a.noise;
+  dmc = dmc_output a.dmc;
+}
+
+-- On a GET cycle the output latches stay shut, and what they hold has to be what they would take if
+-- they opened now. On a PUT cycle they open, whatever they hold.
+abbrev pub Latched : Apu → Type 0
+Latched a =
+  a.odd_cycle ≡ true →
+    (a.pulse1.gate ≡ pulse_is_open a.pulse1 a.swapped_duty)
+    × (a.pulse2.gate ≡ pulse_is_open a.pulse2 a.swapped_duty)
+    × (a.noise.gate ≡ eqb (bit_and a.noise.shift 1) 0)
+
 -- As long as only the timers run, the channels don't have to do with one another.
-levels-now : (n i : ℕ) (a : Apu) (v : Levels) → Calm n a → i < n →
-  heard (pulse_unit a.swapped_duty) (both a.odd_cycle a.pulse1) i ≡ v.pulse1 →
-  heard (pulse_unit a.swapped_duty) (both a.odd_cycle a.pulse2) i ≡ v.pulse2 →
+levels-now : (n i : ℕ) (a : Apu) (v : Levels) → Calm n a → Latched a → i < n →
+  heard (pulse_unit a.swapped_duty) (pulse_lead a.swapped_duty a.odd_cycle a.pulse1) i ≡ v.pulse1 →
+  heard (pulse_unit a.swapped_duty) (pulse_lead a.swapped_duty a.odd_cycle a.pulse2) i ≡ v.pulse2 →
   heard triangle_unit a.triangle i ≡ v.triangle →
-  heard noise_unit a.noise i ≡ v.noise →
+  heard noise_unit (noise_lead a.odd_cycle a.noise) i ≡ v.noise →
   heard dmc_unit a.dmc i ≡ v.dmc →
   apu_levels (apu_clocks (suc i) a) ≡ v
-levels-now n i a v calm l e1 e2 e3 e4 e5 =
-  let out = λ (p : pulse-Pulse). pulse_output_for p a.swapped_duty in
-  let p1 : out (times pulse_clock_timer (half_of (suc i) a.odd_cycle) a.pulse1) ≡ v.pulse1 =
-    ap out (sym (halves (suc i) a.odd_cycle a.pulse1)) ∙ e1 in
-  let p2 : out (times pulse_clock_timer (half_of (suc i) a.odd_cycle) a.pulse2) ≡ v.pulse2 =
-    ap out (sym (halves (suc i) a.odd_cycle a.pulse2)) ∙ e2 in
-  let same : apu_levels (apu_run (suc i) a) ≡ v =
-    λ j. record { pulse1 = p1 j; pulse2 = p2 j; triangle = e3 j; noise = e4 j; dmc = e5 j } in
-  ap apu_levels (calm-clocks (suc i) a (calm-less (suc i) n a l calm)) ∙ same
+levels-now n i a v calm fresh l e1 e2 e3 e4 e5 =
+  let b = times apu_tick (suc i) a in
+  let p1 : pulse_output b.pulse1 ≡ v.pulse1 =
+    ap pulse_output (ticks-pulse1 (suc i) a)
+    ∙ pulse-level a.swapped_duty i a.odd_cycle a.pulse1 (λ e. (fresh e).0)
+    ∙ e1 in
+  let p2 : pulse_output b.pulse2 ≡ v.pulse2 =
+    ap pulse_output (ticks-pulse2 (suc i) a)
+    ∙ pulse-level a.swapped_duty i a.odd_cycle a.pulse2 (λ e. (fresh e).1)
+    ∙ e2 in
+  let p3 : triangle_output b.triangle ≡ v.triangle =
+    ap triangle_output (ticks-triangle (suc i) a) ∙ e3 in
+  let p4 : noise_output b.noise ≡ v.noise =
+    ap noise_output (ticks-noise (suc i) a)
+    ∙ noise-level i a.odd_cycle a.noise (λ e. (fresh e).2)
+    ∙ e4 in
+  let p5 : dmc_output b.dmc ≡ v.dmc = ap dmc_output (ticks-dmc (suc i) a) ∙ e5 in
+  let same : apu_levels b ≡ v =
+    λ j. record { pulse1 = p1 j; pulse2 = p2 j; triangle = p3 j; noise = p4 j; dmc = p5 j } in
+  ap apu_levels (calm-ticks (suc i) a (calm-less (suc i) n a l calm)) ∙ same
 
 -- The levels `v` from cycle `m` on, up to the changes that the five channels tell.
 abbrev pub Five :
   Apu → ℕ → Levels → held-Wave → held-Wave → held-Slope → held-Hiss → held-Play → Type 0
 Five a m v p1 p2 t n d =
-  Waves a.swapped_duty (both a.odd_cycle a.pulse1) m v.pulse1 p1
-  × Waves a.swapped_duty (both a.odd_cycle a.pulse2) m v.pulse2 p2
+  Waves a.swapped_duty (pulse_lead a.swapped_duty a.odd_cycle a.pulse1) m v.pulse1 p1
+  × Waves a.swapped_duty (pulse_lead a.swapped_duty a.odd_cycle a.pulse2) m v.pulse2 p2
   × Climbs a.triangle m v.triangle t
-  × Hisses a.noise m v.noise n
+  × Hisses a.noise a.odd_cycle m v.noise n
   × Plays a.dmc m v.dmc d
 
 pub five-held : (c m k : ℕ) (a : Apu) (v : Levels)
   (p1 p2 : held-Wave) (t : held-Slope) (n : held-Hiss) (d : held-Play) →
-  Calm c a → m ≤ k → k ≤ c →
+  Calm c a → Latched a → m ≤ k → k ≤ c →
   k ≤ p1.next → k ≤ p2.next → k ≤ t.next → k ≤ n.next → k ≤ d.next →
   Five a m v p1 p2 t n d → levels_each k a ≡ levels_each m a ++ replicate (k - m) v
-five-held c m k a v p1 p2 t n d calm le less h1 h2 h3 h4 h5 five =
+five-held c m k a v p1 p2 t n d calm fresh le less h1 h2 h3 h4 h5 five =
   let whole : m + (k - m) ≡ k = omega (le) in
   ap (λ j. levels_each j a) (sym whole)
   ∙ levels-more m (k - m) a
   ∙ ap (λ r. levels_each m a ++ r)
       (listed-level (levels_at a) m (k - m) v (λ i lo hi.
         let l : i < k = omega (hi, whole) in
-        levels-now c i a v calm (omega (l, less))
+        levels-now c i a v calm fresh (omega (l, less))
           (five.0.0 i lo (omega (l, h1)))
           (five.1.0 i lo (omega (l, h2)))
           (five.2.0 i lo (omega (l, h3)))
@@ -1190,21 +1279,25 @@ five-held c m k a v p1 p2 t n d calm le less h1 h2 h3 h4 h5 five =
 pub five-climbed : (c m k : ℕ) (a : Apu) (v w : Levels)
   (p1 p2 : held-Wave) (t s : held-Slope) (n : held-Hiss) (d : held-Play)
   (start before after : List held-Held) →
-  Calm c a → m ≤ k → k ≤ c →
+  Calm c a → Latched a → m ≤ k → k ≤ c →
   k ≤ p1.next → k ≤ p2.next → k ≤ n.next → k ≤ d.next →
   with_triangle v w.triangle ≡ w →
   expand before ≡ expand start ++ levels_each m a →
   Five a m v p1 p2 t n d →
   Climbed a.triangle v m before k w s after →
   (expand after ≡ expand start ++ levels_each k a) × Five a k w p1 p2 s n d
-five-climbed c m k a v w p1 p2 t s n d start before after calm le less h1 h2 h4 h5 same old five h =
+five-climbed c m k a v w p1 p2 t s n d start before after calm fresh le less h1 h2 h4 h5 same old
+    five h =
   let whole : m + (k - m) ≡ k = omega (le) in
   let u = pulse_unit a.swapped_duty in
+  let a1 = pulse_lead a.swapped_duty a.odd_cycle a.pulse1 in
+  let a2 = pulse_lead a.swapped_duty a.odd_cycle a.pulse2 in
+  let a4 = noise_lead a.odd_cycle a.noise in
   let told : listed (climbing v a.triangle) m (k - m) ≡ listed (levels_at a) m (k - m) =
     listed-same (climbing v a.triangle) (levels_at a) m (k - m) (λ i lo hi.
       let l : i < k = omega (hi, whole) in
       sym
-        (levels-now c i a (climbing v a.triangle i) calm (omega (l, less))
+        (levels-now c i a (climbing v a.triangle i) calm fresh (omega (l, less))
           (five.0.0 i lo (omega (l, h1)))
           (five.1.0 i lo (omega (l, h2)))
           refl
@@ -1216,12 +1309,10 @@ five-climbed c m k a v w p1 p2 t s n d start before after calm le less h1 h2 h4 
    ∙ ap (λ r. expand start ++ r)
        (sym (levels-more m (k - m) a) ∙ ap (λ j. levels_each j a) whole),
    subst (λ l. Five a k l p1 p2 s n d) same
-     ((keeps-later (heard u (both a.odd_cycle a.pulse1)) m k p1.next v.pulse1 le five.0.0,
-       five.0.1),
-      (keeps-later (heard u (both a.odd_cycle a.pulse2)) m k p2.next v.pulse2 le five.1.0,
-       five.1.1),
+     ((keeps-later (heard u a1) m k p1.next v.pulse1 le five.0.0, five.0.1),
+      (keeps-later (heard u a2) m k p2.next v.pulse2 le five.1.0, five.1.1),
       h.0,
-      (keeps-later (heard noise_unit a.noise) m k n.next v.noise le five.3.0, five.3.1),
+      (keeps-later (heard noise_unit a4) m k n.next v.noise le five.3.0, five.3.1),
       (keeps-later (heard dmc_unit a.dmc) m k d.next v.dmc le five.4.0, five.4.1)))
 
 -- A calm stretch is short.
@@ -1269,21 +1360,31 @@ climbs-turn t m v s short h =
   let step = climbs-step t m v s h short in
   (climbs-from t s.next (slope_stepped s).triangle step.0 step.1, omega)
 
-pub hisses-turn : (n : noise-Noise) (m v : ℕ) (h g : held-Hiss) →
-  h.next < 65536 → Hisses n m v h →
+pub hisses-turn : (n : noise-Noise) (odd : Bool) (m v : ℕ) (h g : held-Hiss) →
+  h.next < 65536 → Hisses n odd m v h →
   g.noise ≡ times noise_clock_lfsr h.shifts h.noise → Alike g.shifts g.noise.shift →
   g.next ≡ h.next + g.shifts * noise_period_value g.noise →
-  Hisses n h.next (noise_output g.noise) g × (h.next < g.next)
-hisses-turn n m v h g short old same alike next =
+  Hisses n odd h.next (noise_live g.noise) g × (h.next < g.next)
+hisses-turn n odd m v h g short old same alike next =
   let some : 0 < g.shifts * noise_period_value g.noise =
     mul-pos alike.0 (period-positive g.noise) in
   elim old.1
     [ inl rests ↦ absurd (omega (rests, short))
-    | inr fired ↦
-        (hisses-on n h.next g (subst (λ x. Fired noise_unit n h.next x) (sym same) fired) alike
-           next,
+    | inr on ↦
+        let plays : length_is_active g.noise.length ≡ true =
+          ap (λ (q : noise-Noise). length_is_active q.length)
+            (same ∙ noise-fires h.shifts h.noise)
+          ∙ on.0 in
+        (hisses-on n odd h.next g plays
+           (subst (λ x. Fired noise_unit (noise_lead odd n) h.next (both true x)) (sym same) on.1)
+           alike next,
          omega (next, some))
     ]
+
+pub hisses-plays : (n : noise-Noise) (odd : Bool) (m v : ℕ) (h : held-Hiss) →
+  h.next < 65536 → Hisses n odd m v h → length_is_active h.noise.length ≡ true
+hisses-plays n odd m v h short old =
+  elim old.1 [ inl rests ↦ absurd (omega (rests, short)) | inr on ↦ on.0 ]
 
 later-or-never : (b : Bool) (n r : ℕ) → n < 65536 → 0 < r → n < cond b never (n + r)
 later-or-never true n r h _ = omega (h)
