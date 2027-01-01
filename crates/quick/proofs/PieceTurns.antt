@@ -1,0 +1,1132 @@
+from RattleGenerated.Prelude use ThisTarget
+mod PieceTurns ⦃this_target : ThisTarget⦄ where
+
+-- Mid-line pieces while PPU A12 turns: read-only `strip::drawn` (and its helpers) and
+-- `lag::step_piece_turns` (hybrid `strip::drawn` / `save_a12 + strip::run + restore_a12`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.specs.Cart use cart_ppu_read_val
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.types use Cart, Region
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.Woven use Stands, between
+from Rattle.ppu.specs.Background use
+    at_addr, bg_load_shifters, bg_shift, bg_stepped_v, bus_only, nt_addr, pt_addr
+from Rattle.ppu.specs.Choice use and_false, below_eight, cond_off, cond_on, elim_bool, eqb_no, eqb_yes
+from Rattle.ppu.specs.Columns use
+    Column, byte_on_bus, column_colors, column_dots, column_of, column_v, fetch_after, fetch_dots_add,
+    fetch_on_bus, fetch_place, latched, part_windows, take_column, tile_addr_high, tile_window
+from Rattle.ppu.specs.Front use Sized
+from Rattle.ppu.specs.Many use iter_tick, owned, settled
+from Rattle.ppu.specs.Pipeline use front_after
+from Rattle.ppu.specs.Pixel use pixel_choose, pixel_own_address
+from Rattle.ppu.specs.Plain use column_read
+from Rattle.ppu.specs.Tiles use held_left, held_right
+from Rattle.ppu.specs.Timing use increment_x, increment_x_v, increment_y, increment_y_v
+from Rattle.ppu.specs.Units use
+    Window, chip, chip_settled, fetch_dot, fetch_dots, settled_is_chip, shots_of, window_of
+from Rattle.ppu.specs.Watch use tiles_high
+from Rattle.ppu.types use Ppu, Video, pixel-PixelState as PixelState
+from Rattle.quick.crate.needs use
+    lag-step_piece_turns-drawn-requires-clause-plain-goal,
+    lag-step_piece_turns-find-look-requires-clause-paged-goal,
+    lag-step_piece_turns-returns-clause-sem-goal,
+    strip-drawn-fetch_look-requires-clause-held-goal,
+    strip-drawn-judge-requires-clause-ready-goal,
+    strip-drawn-piece-requires-clause-inside-goal,
+    strip-drawn-piece-requires-clause-small_back-goal,
+    strip-drawn-returns-clause-sem-goal,
+    strip-drawn-units-has_zero-requires-clause-empty-goal,
+    strip-fetch_look-fetch_part_look-requires-clause-settled-goal,
+    strip-fetch_look-fetch_part_look-requires-clause-span-goal,
+    strip-fetch_look-loop-d-init-goal,
+    strip-fetch_look-loop-d-preserved-goal,
+    strip-fetch_look-whole_look-requires-clause-settled-goal,
+    strip-fetch_part_look-fetch_step_look-requires-clause-settled-goal,
+    strip-fetch_part_look-loop-i-init-goal,
+    strip-fetch_part_look-loop-i-preserved-goal,
+    strip-fetch_step_look-read_name_look-latch_at-requires-clause-above-goal,
+    strip-fetch_step_look-read_name_look-latch_nt-requires-clause-above-goal,
+    strip-fetch_step_look-read_pat_look-latch_hi-requires-clause-below-goal,
+    strip-fetch_step_look-read_pat_look-latch_lo-requires-clause-below-goal,
+    strip-fetch_step_look-returns-clause-sem-goal,
+    strip-fetch_step_look-shr-in_0-allowed-goal,
+    strip-read_name_look-name-byte-requires-clause-above-goal
+from Rattle.quick.crate.proofs.Draw use blank_row, over_before, over_in
+from Rattle.quick.crate.proofs.Look use bytes_in, element
+from Rattle.quick.specs.Clocks use part_over
+from Rattle.quick.specs.Draw use Span, at, code, code_small, fine, over, piece_code, piece_ppu, piece_value
+from Rattle.quick.specs.Look use Paged
+from Rattle.quick.specs.PieceTurns use
+    FetchedStripLook, FiltersA12, at_addr_bounds, beside_keeps_filters_paged, filters_fetch_dots_eq,
+    filters_fetch_step_eq, latched_name_bounds, nt_addr_bounds, piece_turns_woven, pt_addr_high_small,
+    pt_addr_small, restore_a12, save_a12, stands_piece_turns
+from Rattle.quick.specs.Strip use
+    FetchedStrip, HeldWindow, chunk_high_tile, chunk_own, fetch-dots-in-chip, fetch_dots_ok,
+    fetch_dots_pixel_indep, held_from_window, strip_keep, strip_run_is_iter_tick, tile_window_pixel
+from Rattle.quick.specs.Waiting use Turned
+from Rattle.quick.types use clocks-Beat as Beat
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_or, cond, eqb, false, leb, ltb, not, refl, true, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.Bits use bit_and-le_right, bit_and-two-pow-sub-one, bit_or-add-bit_and
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff
+from native.List use get_or, replicate
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Local helpers
+-- ============================================================================
+
+came-record :
+  (p0 p1 : Ppu) (dot came : ℕ) →
+  (2 ≤ dot → (p1, came) ≡ pixel_choose p0 (dot - 2)) →
+  (dot < 2 → (p1 ≡ p0) × (came ≡ 0)) →
+  p1 ≡ record p0 { sprite0_hit = p1.sprite0_hit }
+came-record p0 p1 dot came hge hlt =
+  elim_bool (leb 2 dot)
+    (λ e.
+      let e1 : p1 ≡ (pixel_choose p0 (dot - 2)).0 = ap (λ (x : Ppu × ℕ). x.0) (hge ((leb-eq-true_iff 2 dot).0 e)) in
+      let hh : p1.sprite0_hit ≡ (pixel_choose p0 (dot - 2)).0.sprite0_hit = ap (λ (q : Ppu). q.sprite0_hit) e1 in
+      e1 ∙ (λ i. record p0 { sprite0_hit = sym hh i }))
+    (λ e.
+      let e1 : p1 ≡ p0 = (hlt ((leb-eq-false_iff 2 dot).0 e)).0 in
+      let hh : p1.sprite0_hit ≡ p0.sprite0_hit = ap (λ (q : Ppu). q.sprite0_hit) e1 in
+      e1 ∙ (λ i. record p0 { sprite0_hit = sym hh i }))
+
+fetch-state-settled-at :
+  (p0 q : Ppu) (c0 : Cart) (done d ow t0 t1 a0 a1 : ℕ) →
+  settled p0 ≡ true → p0.rendering_active ≡ true →
+  q ≡ record (fetch_dots done d p0 c0).0 {
+        pixel = record p0.pixel { own = ow; tile_lo = t0; tile_hi = t1; attr_lo = a0; attr_hi = a1 };
+      } →
+  (settled q ≡ true) × (q.rendering_active ≡ true)
+fetch-state-settled-at p0 q c0 done d ow t0 t1 a0 a1 hs0 on0 hq =
+  let same0 : p0 ≡ chip p0 p0.dot p0 p0 p0 = settled_is_chip p0 hs0 on0 in
+  let r0 : Ppu = (fetch_dots done d p0 c0).0 in
+  let rf_in : r0 ≡ chip p0 p0.dot p0 r0 p0 = fetch-dots-in-chip done d p0 p0 c0 same0 in
+  let hfx : p0.pixel.fine_x ≡ p0.fine_x = grind only (hs0) in
+  let hmk : p0.pixel.mask ≡ p0.mask = grind only (hs0) in
+  let qf : Ppu = record r0 { pixel = record r0.pixel { own = ow } } in
+  let qs : Ppu = record p0 { pixel = record p0.pixel { tile_lo = t0; tile_hi = t1; attr_lo = a0; attr_hi = a1 } } in
+  let q_chip : q ≡ chip p0 p0.dot p0 qf qs =
+    hq
+    ∙ (λ i. record (rf_in i) {
+        pixel = record p0.pixel {
+          own = ow; tile_lo = t0; tile_hi = t1; attr_lo = a0; attr_hi = a1;
+          fine_x = hfx i; mask = hmk i;
+        };
+      }) in
+  (ap settled q_chip ∙ chip_settled p0 p0.dot p0 qf qs, ap (λ (x : Ppu). x.rendering_active) q_chip)
+
+turned-shift :
+  {d g u a v : ℕ} {c k : Cart} →
+  Turned d 0 u c a v k → Turned d g u c (g + a) v k
+turned-shift (inl (late, ha, hv, hc)) = inl (late, omega (ha), hv, hc)
+turned-shift (inr (early, ha, hv, hc)) = inr (early, omega (ha), hv, hc)
+
+turned-keeps-filters-paged :
+  {d g u h v : ℕ} {c k : Cart} →
+  Turned d g u c h v k → FiltersA12 c × Paged c → FiltersA12 k × Paged k
+turned-keeps-filters-paged {c = c} (inl (_, _, _, hc)) (hf, hp) =
+  subst (λ x. FiltersA12 x × Paged x) (sym hc) (beside_keeps_filters_paged 1 c hf hp)
+turned-keeps-filters-paged (inr (_, _, _, hc)) fp =
+  subst (λ x. FiltersA12 x × Paged x) (sym hc) fp
+
+-- ============================================================================
+-- `strip::read_name_look` & `strip::fetch_step_look`
+-- ============================================================================
+
+pub strip-read_name_look-name-byte-requires-clause-above {𝓁} :
+  strip-read_name_look-name-byte-requires-clause-above-goal {𝓁}
+strip-read_name_look-name-byte-requires-clause-above known =
+  subst (λ x. (8192 ≤ x) × (x < 16384)) (sym known.at.is)
+    (latched_name_bounds known.args.addr known.args.ppu.old.addr_latch
+      known.requires.above.0 known.requires.above.1 (omega (known.ranges.ppu-addr_latch)))
+
+pub strip-fetch_step_look-read_name_look-latch_nt-requires-clause-above {𝓁} :
+  strip-fetch_step_look-read_name_look-latch_nt-requires-clause-above-goal {𝓁}
+strip-fetch_step_look-read_name_look-latch_nt-requires-clause-above known =
+  subst (λ x. (8192 ≤ x) × (x < 16384)) (sym known.nt_addr-in_2.ensures.sem)
+    (nt_addr_bounds known.borrow-shift.new.v)
+
+pub strip-fetch_step_look-read_name_look-latch_at-requires-clause-above {𝓁} :
+  strip-fetch_step_look-read_name_look-latch_at-requires-clause-above-goal {𝓁}
+strip-fetch_step_look-read_name_look-latch_at-requires-clause-above known =
+  subst (λ x. (8192 ≤ x) × (x < 16384)) (sym known.at_addr-in_4.ensures.sem)
+    (at_addr_bounds known.borrow-shift.new.v)
+
+pub strip-fetch_step_look-read_pat_look-latch_lo-requires-clause-below {𝓁} :
+  strip-fetch_step_look-read_pat_look-latch_lo-requires-clause-below-goal {𝓁}
+strip-fetch_step_look-read_pat_look-latch_lo-requires-clause-below known =
+  subst (λ x. x < 8192) (sym known.pt_addr-in_6.ensures.sem)
+    (pt_addr_small known.borrow-shift.new (omega (known.ranges-returned-ppu.ppu-bg-latch_nt)))
+
+pub strip-fetch_step_look-read_pat_look-latch_hi-requires-clause-below {𝓁} :
+  strip-fetch_step_look-read_pat_look-latch_hi-requires-clause-below-goal {𝓁}
+strip-fetch_step_look-read_pat_look-latch_hi-requires-clause-below known =
+  let a_eq : known.addr.result ≡ bit_and ((pt_addr known.borrow-shift.new + 8) % 65536) 16383 =
+    known.addr.is
+    ∙ ap (λ y. bit_and y 16383)
+        (known.wrapping_add-in_0.ensures.value
+         ∙ ap (λ z. (z + 8) % 65536) known.pt_addr-in_0.ensures.sem) in
+  subst (λ x. x < 8192) (sym a_eq)
+    (pt_addr_high_small known.borrow-shift.new (omega (known.ranges-returned-ppu.ppu-bg-latch_nt)))
+
+pub strip-fetch_step_look-shr-in_0-allowed {𝓁} :
+  strip-fetch_step_look-shr-in_0-allowed-goal {𝓁}
+strip-fetch_step_look-shr-in_0-allowed known h =
+  absurd (omega (h, known.shift-2.is,
+    bit_or-add-bit_and (bit_and (known.if-dot-eq256.ppu.v / 16) 4) (bit_and known.borrow-shift.new.v 2),
+    bit_and-le_right (known.if-dot-eq256.ppu.v / 16) 4,
+    bit_and-le_right known.borrow-shift.new.v 2))
+
+pub strip-fetch_step_look-returns-clause-sem {𝓁} :
+  strip-fetch_step_look-returns-clause-sem-goal {𝓁}
+strip-fetch_step_look-returns-clause-sem known =
+  let p : Ppu = known.args.ppu.old in
+  let c : Cart = known.args.cart.now in
+  let dot : ℕ = known.args.dot in
+  let q : Ppu = chip p p.dot p p p in
+  let same : p ≡ q = settled_is_chip p known.requires.settled.0 known.requires.settled.1 in
+  let s : Ppu = known.borrow-shift.new in
+  let s_eq : s ≡ bg_shift p = known.shift.ensures.sem in
+  let step : ℕ = bit_and dot 7 in
+  let target : ℕ → Ppu = λ k.
+    record (fetch_after k q dot (byte_on_bus (eqb (bit_and k 1) 1) (fetch_place k q) q c)) { pixel = p.pixel } in
+  let r_is : record (fetch_dot p dot c).0 { pixel = p.pixel } ≡ target step =
+    ap (λ x. record (fetch_dot x dot c).0 { pixel = p.pixel }) same
+    ∙ ap (λ (y : Ppu × Cart). record y.0 { pixel = p.pixel }) (fetch_on_bus p p dot c) in
+  elim known.match-dot.branch [
+    inl way ↦
+      let addr_eq : way.nt_addr.result ≡ nt_addr p.v =
+        way.nt_addr.ensures.sem ∙ ap (λ x. nt_addr x.v) s_eq in
+      let body : known.args.ppu.new ≡ record (fetch_after 1 p dot 0) { pixel = p.pixel } =
+        way.set_ale.ensures.sem
+        ∙ (λ i.
+            let at = bit_and (addr_eq i) 16383 in
+            record (s_eq i) {
+              addr_latch = bit_and at 255;
+              bg = record (s_eq i).bg { addr_high = (at / 256) % 256 };
+            }) in
+      body
+      ∙ ap (λ x. record (fetch_after 1 x dot 0) { pixel = p.pixel }) same
+      ∙ ap target (sym way.in_1.is) ∙ sym r_is
+    | inr (inl way) ↦
+      let addr_eq : way.nt_addr-in_2.result ≡ nt_addr p.v =
+        way.nt_addr-in_2.ensures.sem ∙ ap (λ x. nt_addr x.v) s_eq in
+      let body : known.args.ppu.new
+          ≡ record (fetch_after 2 p dot (byte_on_bus false (fetch_place 2 p) p c)) { pixel = p.pixel } =
+        way.end-ppu
+        ∙ (λ i.
+            let b = way.read_name_look-latch_nt.ensures.sem.0 i in
+            let r = way.read_name_look-latch_nt.ensures.sem.1 i in
+            record r { bg = record r.bg { latch_nt = b } })
+        ∙ (λ i.
+            let sx = s_eq i in
+            let at = bit_or (bit_and (addr_eq i) 16128) sx.addr_latch in
+            let byte = cart_ppu_read_val c at sx.ciram in
+            record sx { bus_data = byte; bg = record sx.bg { addr_high = (at / 256) % 256; latch_nt = byte } }) in
+      body
+      ∙ ap (λ x. record (fetch_after 2 x dot (byte_on_bus false (fetch_place 2 x) x c)) { pixel = p.pixel }) same
+      ∙ ap target (sym way.in_2.is) ∙ sym r_is
+    | inr (inr (inl way)) ↦
+      let addr_eq : way.at_addr.result ≡ at_addr p.v =
+        way.at_addr.ensures.sem ∙ ap (λ x. at_addr x.v) s_eq in
+      let body : known.args.ppu.new ≡ record (fetch_after 3 p dot 0) { pixel = p.pixel } =
+        way.set_ale-in_3.ensures.sem
+        ∙ (λ i.
+            let at = bit_and (addr_eq i) 16383 in
+            record (s_eq i) {
+              addr_latch = bit_and at 255;
+              bg = record (s_eq i).bg { addr_high = (at / 256) % 256 };
+            }) in
+      body
+      ∙ ap (λ x. record (fetch_after 3 x dot 0) { pixel = p.pixel }) same
+      ∙ ap target (sym way.in_3.is) ∙ sym r_is
+    | inr (inr (inr (inl way))) ↦
+      let addr_eq : way.at_addr-in_4.result ≡ at_addr p.v =
+        way.at_addr-in_4.ensures.sem ∙ ap (λ x. at_addr x.v) s_eq in
+      let body : known.args.ppu.new
+          ≡ record (fetch_after 4 p dot (byte_on_bus false (fetch_place 4 p) p c)) { pixel = p.pixel } =
+        way.end-ppu
+        ∙ (λ i.
+            let b = way.read_name_look-latch_at.ensures.sem.0 i in
+            let r = way.read_name_look-latch_at.ensures.sem.1 i in
+            record r { bg = record r.bg { latch_at = b } })
+        ∙ (λ i.
+            let sx = s_eq i in
+            let at = bit_or (bit_and (addr_eq i) 16128) sx.addr_latch in
+            let byte = cart_ppu_read_val c at sx.ciram in
+            record sx { bus_data = byte; bg = record sx.bg { addr_high = (at / 256) % 256; latch_at = byte } }) in
+      body
+      ∙ ap (λ x. record (fetch_after 4 x dot (byte_on_bus false (fetch_place 4 x) x c)) { pixel = p.pixel }) same
+      ∙ ap target (sym way.in_4.is) ∙ sym r_is
+    | inr (inr (inr (inr (inl way)))) ↦
+      let addr_eq : way.pt_addr.result ≡ pt_addr p =
+        way.pt_addr.ensures.sem ∙ ap pt_addr s_eq in
+      let body : known.args.ppu.new ≡ record (fetch_after 5 p dot 0) { pixel = p.pixel } =
+        way.set_ale-in_5.ensures.sem
+        ∙ (λ i.
+            let at = bit_and (addr_eq i) 16383 in
+            record (s_eq i) {
+              addr_latch = bit_and at 255;
+              bg = record (s_eq i).bg { addr_high = (at / 256) % 256 };
+            }) in
+      body
+      ∙ ap (λ x. record (fetch_after 5 x dot 0) { pixel = p.pixel }) same
+      ∙ ap target (sym way.in_5.is) ∙ sym r_is
+    | inr (inr (inr (inr (inr (inl way))))) ↦
+      let addr_eq : way.pt_addr-in_6.result ≡ pt_addr p =
+        way.pt_addr-in_6.ensures.sem ∙ ap pt_addr s_eq in
+      let body : known.args.ppu.new
+          ≡ record (fetch_after 6 p dot (byte_on_bus false (fetch_place 6 p) p c)) { pixel = p.pixel } =
+        way.end-ppu
+        ∙ (λ i.
+            let b = way.read_pat_look-latch_lo.ensures.sem.0 i in
+            let r = way.read_pat_look-latch_lo.ensures.sem.1 i in
+            record r { bg = record r.bg { latch_lo = b } })
+        ∙ (λ i.
+            let sx = s_eq i in
+            let at = bit_or (bit_and (addr_eq i) 16128) sx.addr_latch in
+            let byte = cart_ppu_read_val c at sx.ciram in
+            record sx { bus_data = byte; bg = record sx.bg { addr_high = (at / 256) % 256; latch_lo = byte } }) in
+      body
+      ∙ ap (λ x. record (fetch_after 6 x dot (byte_on_bus false (fetch_place 6 x) x c)) { pixel = p.pixel }) same
+      ∙ ap target (sym way.in_6.is) ∙ sym r_is
+    | inr (inr (inr (inr (inr (inr (inl way)))))) ↦
+      let addr_eq : bit_and way.wrapping_add.result 16383 ≡ tile_addr_high p p.bg.latch_nt =
+        ap (λ y. bit_and y 16383)
+          (way.wrapping_add.ensures.value
+           ∙ ap (λ z. (z + 8) % 65536) (way.pt_addr-in_7.ensures.sem ∙ ap pt_addr s_eq)) in
+      let body : known.args.ppu.new ≡ record (fetch_after 7 p dot 0) { pixel = p.pixel } =
+        way.set_ale-in_7.ensures.sem
+        ∙ (λ i.
+            let at = bit_and (addr_eq i) 16383 in
+            record (s_eq i) {
+              addr_latch = bit_and at 255;
+              bg = record (s_eq i).bg { addr_high = (at / 256) % 256 };
+            }) in
+      body
+      ∙ ap (λ x. record (fetch_after 7 x dot 0) { pixel = p.pixel }) same
+      ∙ ap target (sym way.in_7.is) ∙ sym r_is
+    | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦
+      let a4 : ℕ = tile_addr_high p p.bg.latch_nt in
+      let at : ℕ = latched a4 p in
+      let byte : ℕ = cart_ppu_read_val c at p.ciram in
+      let addr_eq : way.addr.result ≡ a4 =
+        way.addr.is
+        ∙ ap (λ y. bit_and y 16383)
+            (way.wrapping_add-in_0.ensures.value
+             ∙ ap (λ z. (z + 8) % 65536) (way.pt_addr-in_0.ensures.sem ∙ ap pt_addr s_eq)) in
+      let p_rd0 : Ppu = record (bg_shift p) { bus_data = byte; bg = record (bg_shift p).bg { addr_high = (at / 256) % 256 } } in
+      let rd_val : way.read_pat_look-latch_hi.result ≡ byte =
+        way.read_pat_look-latch_hi.ensures.sem.0
+        ∙ (λ i.
+            let sx = s_eq i in
+            cart_ppu_read_val c (bit_or (bit_and (addr_eq i) 16128) sx.addr_latch) sx.ciram) in
+      let rd_ppu : way.borrow-read_pat_look-in_0.new ≡ p_rd0 =
+        way.read_pat_look-latch_hi.ensures.sem.1
+        ∙ (λ i.
+            let sx = s_eq i in
+            let at_i = bit_or (bit_and (addr_eq i) 16128) sx.addr_latch in
+            let b_i = cart_ppu_read_val c at_i sx.ciram in
+            record sx { bus_data = b_i; bg = record sx.bg { addr_high = (at_i / 256) % 256 } }) in
+      let p_hi0 : Ppu = record p_rd0 { bg = record p_rd0.bg { latch_hi = byte } } in
+      let ix_eq : way.borrow-increment_x.new ≡ increment_x p_hi0 =
+        way.increment_x.ensures.sem
+        ∙ (λ i. increment_x (record (rd_ppu i) { bg = record (rd_ppu i).bg { latch_hi = rd_val i } })) in
+      let v1 : ℕ = column_v (eqb dot 256) p.v in
+      let p2_eq : way.if-dot-eq256.ppu ≡ record p_hi0 { v = v1 } =
+        elim way.if-dot-eq256.branch [
+          inl d256 ↦
+            let eq256 : eqb dot 256 ≡ true = eqb_yes dot 256 d256.if-dot-eq256.is in
+            d256.ppu-is ∙ d256.increment_y.ensures.sem ∙ ap increment_y ix_eq
+            ∙ (λ i. record p_hi0 { v = column_v (sym eq256 i) p.v })
+          | inr nd256 ↦
+            let ne256 : eqb dot 256 ≡ false = eqb_no dot 256 nd256.if-dot-eq256.is in
+            nd256.ppu-is ∙ ix_eq
+            ∙ (λ i. record p_hi0 { v = column_v (sym ne256 i) p.v })
+        ] in
+      let sh_eq : way.shift-2.result ≡ bit_or (bit_and (v1 / 16) 4) (bit_and p.v 2) =
+        way.shift-2.is ∙ (λ i. bit_or (bit_and ((p2_eq i).v / 16) 4) (bit_and (s_eq i).v 2)) in
+      let col_eq : way.colors.result ≡ column_colors p.bg.latch_at p.v v1 =
+        way.colors.is ∙ (λ i. bit_and ((p2_eq i).bg.latch_at / 2 ^ sh_eq i) 3) in
+      let stepped_q : bg_stepped_v q dot ≡ v1 =
+        let off = bg_stepped_v (record q {
+          mask_delay = 1; mask_next_active = false; bg = record q.bg { early = true };
+        }) dot in
+        λ i. cond (not (and_false p.bg.early i && not p.mask_next_active)) v1 off in
+      let after0 : Ppu → ℕ → Ppu = λ x vv.
+        let ax = tile_addr_high x x.bg.latch_nt in
+        let by = cart_ppu_read_val c (latched ax x) x.ciram in
+        let pr = record (bg_shift x) { bus_data = by; bg = record (bg_shift x).bg { addr_high = (latched ax x / 256) % 256 } } in
+        let ph = record pr { v = vv; bg = record pr.bg { latch_hi = by } } in
+        record (owned (pixel_own_address x) (bus_only (bg_shift x) (bg_load_shifters ph (column_colors x.bg.latch_at x.v vv))))
+          { pixel = p.pixel } in
+      way.load_shifters_look.ensures.sem
+      ∙ (λ i. bg_load_shifters (p2_eq i) (col_eq i))
+      ∙ (λ i. after0 (same i) (sym stepped_q i))
+      ∙ ap target (sym way.in_0.is) ∙ sym r_is
+    | inr (inr (inr (inr (inr (inr (inr (inr way))))))) ↦
+      let bad : ⊥ =
+        below_eight (λ s0. step ≡ s0 → ⊥)
+          (λ e. way.in_default.is.1.1.1.1.1.1.1.0 e)
+          (λ e. way.in_default.is.0 e)
+          (λ e. way.in_default.is.1.0 e)
+          (λ e. way.in_default.is.1.1.0 e)
+          (λ e. way.in_default.is.1.1.1.0 e)
+          (λ e. way.in_default.is.1.1.1.1.0 e)
+          (λ e. way.in_default.is.1.1.1.1.1.0 e)
+          (λ e. way.in_default.is.1.1.1.1.1.1.0 e)
+          step (omega (bit_and-le_right dot 7)) refl in
+      absurd bad
+  ]
+
+-- ============================================================================
+-- `strip::fetch_part_look`
+-- ============================================================================
+
+pub strip-fetch_part_look-loop-i-init {𝓁} : strip-fetch_part_look-loop-i-init-goal {𝓁}
+unfolding fetch_dots
+strip-fetch_part_look-loop-i-init _ = (omega, refl)
+
+pub strip-fetch_part_look-fetch_step_look-requires-clause-settled {𝓁} :
+  strip-fetch_part_look-fetch_step_look-requires-clause-settled-goal {𝓁}
+strip-fetch_part_look-fetch_step_look-requires-clause-settled known =
+  let p0 : Ppu = known.args.ppu.old in
+  fetch-state-settled-at p0 known.loop-i.ppu known.args.cart.now known.loop-i.i known.args.d
+    p0.pixel.own p0.pixel.tile_lo p0.pixel.tile_hi p0.pixel.attr_lo p0.pixel.attr_hi
+    known.requires.settled.0 known.requires.settled.1 known.loop-i.invariant.1
+
+pub strip-fetch_part_look-loop-i-preserved {𝓁} : strip-fetch_part_look-loop-i-preserved-goal {𝓁}
+unfolding fetch_dots
+strip-fetch_part_look-loop-i-preserved known =
+  let p0 : Ppu = known.args.ppu.old in
+  let c0 : Cart = known.args.cart.now in
+  let d : ℕ = known.args.d in
+  let i : ℕ = known.loop-i.i in
+  let inv = known.loop-i.invariant in
+  let r = fetch_dots i d p0 c0 in
+  let hs0 : settled p0 ≡ true = known.requires.settled.0 in
+  let on0 : p0.rendering_active ≡ true = known.requires.settled.1 in
+  let same0 : p0 ≡ chip p0 p0.dot p0 p0 p0 = settled_is_chip p0 hs0 on0 in
+  let rok = fetch_dots_ok i d p0 c0 hs0 on0 in
+  let rf_in : r.0 ≡ chip p0 p0.dot p0 r.0 p0 = fetch-dots-in-chip i d p0 p0 c0 same0 in
+  let hfx : p0.pixel.fine_x ≡ r.0.fine_x = grind only (hs0) ∙ sym (ap (λ x. x.fine_x) rf_in) in
+  let hmk : p0.pixel.mask ≡ r.0.mask = grind only (hs0) ∙ sym (ap (λ x. x.mask) rf_in) in
+  let indep = fetch_dots_pixel_indep 1 (d + i) r.0 c0 p0.pixel rok.0 rok.1 hfx hmk in
+  let ha0 : p0.addr_latch < 256 = omega (known.ranges.ppu-addr_latch) in
+  let har : r.0.addr_latch < 256 =
+    subst (λ x. x.addr_latch < 256) inv.1 (omega (known.ranges-loop-i.ppu-addr_latch)) in
+  let same_c : (fetch_dot r.0 (d + i) c0).0 ≡ (fetch_dot r.0 (d + i) r.1).0 =
+    (filters_fetch_step_eq c0 known.requires.plain i d (d + i) p0 r.0 hs0 on0 ha0 rok.0 rok.1 har).0 in
+  let add1 : fetch_dots known.i.result d p0 c0 ≡ fetch_dot r.0 (d + i) r.1 =
+    ap (λ k. fetch_dots k d p0 c0) known.i.is ∙ fetch_dots_add i 1 d p0 c0 in
+  let p_new : known.borrow-fetch_step_look.new ≡ record (fetch_dots known.i.result d p0 c0).0 { pixel = p0.pixel } =
+    known.fetch_step_look.ensures.sem
+    ∙ (λ k. record (fetch_dot (inv.1 k) (d + i) c0).0 { pixel = (inv.1 k).pixel })
+    ∙ ap (λ (x : Ppu × Cart). x.0) indep
+    ∙ ap (λ x. record x { pixel = p0.pixel }) same_c
+    ∙ ap (λ (x : Ppu × Cart). record x.0 { pixel = p0.pixel }) (sym add1) in
+  (omega (known.loop-i-test.is, known.i.is), p_new)
+
+-- ============================================================================
+-- `strip::fetch_look`
+-- ============================================================================
+
+pub strip-fetch_look-loop-d-init {𝓁} : strip-fetch_look-loop-d-init-goal {𝓁}
+unfolding fetch_dots
+strip-fetch_look-loop-d-init known =
+  let p0 : Ppu = known.args.ppu.old in
+  let c0 : Cart = known.args.cart.now in
+  let dot : ℕ = p0.dot in
+  let phase : ℕ = (dot - 1) % 8 in
+  let z : dot - dot ≡ 0 = omega in
+  let r0 : fetch_dots (dot - dot) dot p0 c0 ≡ (p0, c0) = ap (λ k. fetch_dots k dot p0 c0) z in
+  let ph0 : phase ≡ phase + (dot - dot) = omega in
+  ( omega
+  , omega (known.end.is)
+  , λ _. (omega, omega)
+  , λ _. ap (λ (x : Ppu × Cart). record x.0 { pixel = record p0.pixel { own = p0.pixel.own } }) (sym r0)
+  , λ bad. absurd (omega (bad, known.end.is, known.requires.some))
+  , λ _. subst (λ a. HeldWindow p0 a known.args.back.old) ph0 known.requires.held
+  , λ _ _ hj _. absurd (omega (hj))
+  )
+
+pub strip-fetch_look-whole_look-requires-clause-settled {𝓁} :
+  strip-fetch_look-whole_look-requires-clause-settled-goal {𝓁}
+strip-fetch_look-whole_look-requires-clause-settled known =
+  let p0 : Ppu = known.args.ppu.old in
+  let c0 : Cart = known.args.cart.now in
+  let done : ℕ = known.loop-d.d - p0.dot in
+  let prev = known.loop-d.invariant.3 known.loop-d-test.is in
+  elim known.if-add-end.branch [
+    inl way ↦
+      let tw : Window = tile_window known.loop-d.ppu (known.if-sub-sub.room - 1) in
+      let q_eq : known.if-add-end.ppu
+          ≡ record (fetch_dots done p0.dot p0 c0).0 {
+              pixel = record p0.pixel {
+                own = pixel_own_address known.loop-d.ppu;
+                tile_lo = tw.0; tile_hi = tw.1; attr_lo = tw.2; attr_hi = tw.3;
+              };
+            } =
+        way.ppu-is ∙ way.keep.ensures.sem
+        ∙ ap (λ x. record x {
+              pixel = record x.pixel {
+                own = pixel_own_address known.loop-d.ppu;
+                tile_lo = tw.0; tile_hi = tw.1; attr_lo = tw.2; attr_hi = tw.3;
+              };
+            }) prev in
+      fetch-state-settled-at p0 known.if-add-end.ppu c0 done p0.dot (pixel_own_address known.loop-d.ppu)
+        tw.0 tw.1 tw.2 tw.3 known.requires.ready.5 known.requires.ready.3 q_eq
+    | inr way ↦
+      fetch-state-settled-at p0 known.if-add-end.ppu c0 done p0.dot known.loop-d.ppu.pixel.own
+        p0.pixel.tile_lo p0.pixel.tile_hi p0.pixel.attr_lo p0.pixel.attr_hi
+        known.requires.ready.5 known.requires.ready.3 (way.ppu-is ∙ prev)
+  ]
+
+pub strip-fetch_look-fetch_part_look-requires-clause-settled {𝓁} :
+  strip-fetch_look-fetch_part_look-requires-clause-settled-goal {𝓁}
+strip-fetch_look-fetch_part_look-requires-clause-settled known =
+  let p0 : Ppu = known.args.ppu.old in
+  let c0 : Cart = known.args.cart.now in
+  let done : ℕ = known.loop-d.d - p0.dot in
+  let prev = known.loop-d.invariant.3 known.loop-d-test.is in
+  elim known.if-add-end.branch [
+    inl way ↦
+      let tw : Window = tile_window known.loop-d.ppu (known.if-sub-sub.room - 1) in
+      let q_eq : known.if-add-end.ppu
+          ≡ record (fetch_dots done p0.dot p0 c0).0 {
+              pixel = record p0.pixel {
+                own = pixel_own_address known.loop-d.ppu;
+                tile_lo = tw.0; tile_hi = tw.1; attr_lo = tw.2; attr_hi = tw.3;
+              };
+            } =
+        way.ppu-is ∙ way.keep.ensures.sem
+        ∙ ap (λ x. record x {
+              pixel = record x.pixel {
+                own = pixel_own_address known.loop-d.ppu;
+                tile_lo = tw.0; tile_hi = tw.1; attr_lo = tw.2; attr_hi = tw.3;
+              };
+            }) prev in
+      fetch-state-settled-at p0 known.if-add-end.ppu c0 done p0.dot (pixel_own_address known.loop-d.ppu)
+        tw.0 tw.1 tw.2 tw.3 known.requires.ready.5 known.requires.ready.3 q_eq
+    | inr way ↦
+      fetch-state-settled-at p0 known.if-add-end.ppu c0 done p0.dot known.loop-d.ppu.pixel.own
+        p0.pixel.tile_lo p0.pixel.tile_hi p0.pixel.attr_lo p0.pixel.attr_hi
+        known.requires.ready.5 known.requires.ready.3 (way.ppu-is ∙ prev)
+  ]
+
+pub strip-fetch_look-fetch_part_look-requires-clause-span {𝓁} :
+  strip-fetch_look-fetch_part_look-requires-clause-span-goal {𝓁}
+strip-fetch_look-fetch_part_look-requires-clause-span known =
+  let d : ℕ = known.loop-d.d in
+  let p_eq : known.p.result ≡ (d - 1) % 8 = known.p.is ∙ bit_and-two-pow-sub-one 3 (d - 1) in
+  elim known.if-sub-sub.branch [
+    inl way ↦
+      ( omega (known.loop-d.invariant.0, known.requires.ready.1)
+      , omega (way.room-is, way.room.is, p_eq)
+      , omega (way.room-is, way.room.is, p_eq)
+      , omega (way.room-is, way.room.is, p_eq)
+      , omega (way.room-is, way.room.is, way.if-sub-sub.is, known.end.is, known.requires.fits)
+      )
+    | inr way ↦
+      ( omega (known.loop-d.invariant.0, known.requires.ready.1)
+      , omega (way.room-is, way.room.is, known.loop-d-test.is)
+      , omega (way.room-is, way.room.is, way.if-sub-sub.is, p_eq)
+      , omega (way.room-is, way.room.is, way.if-sub-sub.is, p_eq)
+      , omega (way.room-is, way.room.is, known.end.is, known.requires.fits)
+      )
+  ]
+
+pub strip-fetch_look-loop-d-preserved {𝓁} : strip-fetch_look-loop-d-preserved-goal {𝓁}
+strip-fetch_look-loop-d-preserved known =
+  let p0 : Ppu = known.args.ppu.old in
+  let c0 : Cart = known.args.cart.now in
+  let dot : ℕ = p0.dot in
+  let n : ℕ = known.args.n in
+  let phase : ℕ = (dot - 1) % 8 in
+  let end : ℕ = known.end.result in
+  let d : ℕ = known.loop-d.d in
+  let room : ℕ = known.if-sub-sub.room in
+  let d_new : ℕ = known.d.result in
+  let at_old : ℕ = known.loop-d.at in
+  let at_new : ℕ = known.at.result in
+  let inv = known.loop-d.invariant in
+  let done : ℕ = d - dot in
+  let done_new : ℕ = d_new - dot in
+  let hs0 : settled p0 ≡ true = known.requires.ready.5 in
+  let on0 : p0.rendering_active ≡ true = known.requires.ready.3 in
+  let same0 : p0 ≡ chip p0 dot p0 p0 p0 = settled_is_chip p0 hs0 on0 in
+  let p_eq : known.p.result ≡ (d - 1) % 8 = known.p.is ∙ bit_and-two-pow-sub-one 3 (d - 1) in
+  let hroom : (1 ≤ room) × (room ≤ 8) × ((d - 1) % 8 + room ≤ 8) × (d + room ≤ end) × (((d - 1) % 8 + room ≡ 8) ⊎ (d + room ≡ end)) =
+    elim known.if-sub-sub.branch [
+      inl way ↦
+        ( omega (way.room-is, way.room.is, p_eq)
+        , omega (way.room-is, way.room.is, p_eq)
+        , omega (way.room-is, way.room.is, p_eq)
+        , omega (way.room-is, way.room.is, way.if-sub-sub.is)
+        , inl (omega (way.room-is, way.room.is, p_eq))
+        )
+      | inr way ↦
+        ( omega (way.room-is, way.room.is, known.loop-d-test.is)
+        , omega (way.room-is, way.room.is, way.if-sub-sub.is, p_eq)
+        , omega (way.room-is, way.room.is, way.if-sub-sub.is, p_eq)
+        , omega (way.room-is, way.room.is, known.loop-d-test.is)
+        , inr (omega (way.room-is, way.room.is, known.loop-d-test.is))
+        )
+    ] in
+  let r = fetch_dots done dot p0 c0 in
+  let r_new = fetch_dots done_new dot p0 c0 in
+  let rf_in : r.0 ≡ chip p0 dot p0 r.0 p0 = fetch-dots-in-chip done dot p0 p0 c0 same0 in
+  let rok = fetch_dots_ok done dot p0 c0 hs0 on0 in
+  let r_add : r_new ≡ fetch_dots room d r.0 r.1 =
+    let e_cnt : done_new ≡ done + room = omega (inv.0, known.d.is) in
+    let e_d : dot + done ≡ d = omega (inv.0) in
+    ap (λ k. fetch_dots k dot p0 c0) e_cnt
+    ∙ fetch_dots_add done room dot p0 c0
+    ∙ ap (λ x. fetch_dots room x r.0 r.1) e_d in
+  let prev_p : known.loop-d.ppu ≡ record r.0 { pixel = record p0.pixel { own = known.loop-d.ppu.pixel.own } } =
+    inv.3 known.loop-d-test.is in
+  let ha0 : p0.addr_latch < 256 = omega (known.ranges.ppu-addr_latch) in
+  let har : r.0.addr_latch < 256 =
+    subst (λ x. x.addr_latch < 256) prev_p (omega (known.ranges-loop-d.ppu-addr_latch)) in
+  let ppu_mid : Ppu = known.if-add-end.ppu in
+  let mid_eq : ppu_mid ≡ record r.0 { pixel = ppu_mid.pixel } =
+    elim known.if-add-end.branch [
+      inl way ↦
+        let k_eq : ppu_mid ≡ strip_keep known.loop-d.ppu room = way.ppu-is ∙ way.keep.ensures.sem in
+        k_eq
+        ∙ ap (λ x. record x { pixel = (strip_keep known.loop-d.ppu room).pixel }) prev_p
+        ∙ (λ i. record r.0 { pixel = (sym k_eq i).pixel })
+      | inr way ↦
+        let k_eq : ppu_mid ≡ known.loop-d.ppu = way.ppu-is in
+        k_eq ∙ prev_p ∙ (λ i. record r.0 { pixel = ((sym (k_eq ∙ prev_p)) i).pixel })
+    ] in
+  let mid_px_fx : ppu_mid.pixel.fine_x ≡ r.0.fine_x =
+    let hfx : p0.pixel.fine_x ≡ p0.fine_x = grind only (hs0) in
+    let from_p0 : ppu_mid.pixel.fine_x ≡ p0.pixel.fine_x =
+      elim known.if-add-end.branch [
+        inl way ↦ ap (λ x. x.pixel.fine_x) (way.ppu-is ∙ way.keep.ensures.sem ∙ ap (λ x. strip_keep x room) prev_p)
+        | inr way ↦ ap (λ x. x.pixel.fine_x) (way.ppu-is ∙ prev_p)
+      ] in
+    from_p0 ∙ hfx ∙ sym (ap (λ x. x.fine_x) rf_in) in
+  let mid_px_mk : ppu_mid.pixel.mask ≡ r.0.mask =
+    let hmk : p0.pixel.mask ≡ p0.mask = grind only (hs0) in
+    let from_p0 : ppu_mid.pixel.mask ≡ p0.pixel.mask =
+      elim known.if-add-end.branch [
+        inl way ↦ ap (λ x. x.pixel.mask) (way.ppu-is ∙ way.keep.ensures.sem ∙ ap (λ x. strip_keep x room) prev_p)
+        | inr way ↦ ap (λ x. x.pixel.mask) (way.ppu-is ∙ prev_p)
+      ] in
+    from_p0 ∙ hmk ∙ sym (ap (λ x. x.mask) rf_in) in
+  let ppu_new : Ppu = known.if-room-eq8.ppu in
+  let step_res :
+      (ppu_new ≡ record r_new.0 { pixel = record ppu_mid.pixel { own = ppu_new.pixel.own } })
+      × (d + room ≡ end → ppu_new.pixel.own ≡ r_new.0.pixel.own) =
+    elim known.if-room-eq8.branch [
+      inl way ↦
+        let r8 : room ≡ 8 = way.if-room-eq8.is in
+        let k : ℕ = (d - 1) / 8 in
+        let dk : d ≡ 8 * k + 1 = omega (inv.0, known.requires.ready.1, hroom.2, r8) in
+        let last_eq : eqb d 249 ≡ eqb k 31 =
+          elim_bool (eqb k 31)
+            (λ e.
+              let k31 : k ≡ 31 = (eqb-eq-true_iff k 31).0 e in
+              eqb_yes d 249 (omega (dk, k31)) ∙ sym e)
+            (λ e.
+              let kne : k ≢ 31 = (eqb-eq-false_iff k 31).0 e in
+              eqb_no d 249 (λ s. kne (omega (s, dk))) ∙ sym e) in
+        let col_eq : fetch_dots room d r.0 r.1 ≡ (take_column r.0 (column_of r.0 r.1).0 (eqb d 249), (column_of r.0 r.1).1) =
+          (λ i. fetch_dots (r8 i) (dk i) (rf_in i) r.1)
+          ∙ column_dots k p0 r.0 r.1
+          ∙ (λ i. (take_column (sym rf_in i) (column_of (sym rf_in i) r.1).0 (sym last_eq i),
+                   (column_of (sym rf_in i) r.1).1)) in
+        let r_col : r_new ≡ (take_column r.0 (column_of r.0 r.1).0 (eqb d 249), (column_of r.0 r.1).1) =
+          r_add ∙ col_eq in
+        let col_same : column_read ppu_mid c0 ≡ (column_of r.0 r.1).0 =
+          ap (λ x. column_read x c0) mid_eq
+          ∙ sym (filters_fetch_step_eq c0 known.requires.plain done dot d p0 r.0 hs0 on0 ha0 rok.0 rok.1 har).1 in
+        let p_eq_tc : ppu_new ≡ record (take_column r.0 (column_of r.0 r.1).0 (eqb d 249))
+              { pixel = record ppu_mid.pixel { own = (take_column r.0 (column_of r.0 r.1).0 (eqb d 249)).pixel.own } } =
+          way.ppu-is ∙ way.whole_look.ensures.sem
+          ∙ (λ i. take_column (mid_eq i) (col_same i) (eqb d 249)) in
+        let p_eq_r : ppu_new ≡ record r_new.0 { pixel = record ppu_mid.pixel { own = r_new.0.pixel.own } } =
+          p_eq_tc ∙ ap (λ (x : Ppu × Cart). record x.0 { pixel = record ppu_mid.pixel { own = x.0.pixel.own } }) (sym r_col) in
+        let own_is : ppu_new.pixel.own ≡ r_new.0.pixel.own = ap (λ x. x.pixel.own) p_eq_r in
+        ( p_eq_r ∙ (λ i. record r_new.0 { pixel = record ppu_mid.pixel { own = sym own_is i } })
+        , λ _. own_is
+        )
+      | inr way ↦
+        let indep = fetch_dots_pixel_indep room d r.0 c0 ppu_mid.pixel rok.0 rok.1 mid_px_fx mid_px_mk in
+        let same_c : (fetch_dots room d r.0 c0).0 ≡ (fetch_dots room d r.0 r.1).0 =
+          filters_fetch_dots_eq c0 known.requires.plain done dot room d p0 r.0 hs0 on0 ha0 rok.0 rok.1 har in
+        let fp_p : ppu_new ≡ record r_new.0 { pixel = ppu_mid.pixel } =
+          way.ppu-is ∙ way.fetch_part_look.ensures.sem
+          ∙ (λ i. record (fetch_dots room d (mid_eq i) c0).0 { pixel = ppu_mid.pixel })
+          ∙ ap (λ (x : Ppu × Cart). x.0) indep
+          ∙ ap (λ x. record x { pixel = ppu_mid.pixel }) same_c
+          ∙ ap (λ (x : Ppu × Cart). record x.0 { pixel = ppu_mid.pixel }) (sym r_add) in
+        let own_end : d + room ≡ end → ppu_new.pixel.own ≡ r_new.0.pixel.own = λ hend.
+          let mid_own : ppu_mid.pixel.own ≡ pixel_own_address r.0 =
+            elim known.if-add-end.branch [
+              inl aw ↦
+                ap (λ x. x.pixel.own) (aw.ppu-is ∙ aw.keep.ensures.sem)
+                ∙ ap pixel_own_address prev_p
+              | inr aw ↦ absurd (aw.if-add-end.is hend)
+            ] in
+          ap (λ x. x.pixel.own) fp_p ∙ mid_own
+          ∙ sym (chunk_own room d r.0 r.1 rok.0 rok.1 (omega (inv.0, known.requires.ready.1)) hroom.0 hroom.2)
+          ∙ ap (λ (x : Ppu × Cart). x.0.pixel.own) (sym r_add) in
+        let own_same : ppu_mid.pixel.own ≡ ppu_new.pixel.own = sym (ap (λ x. x.pixel.own) fp_p) in
+        ( fp_p ∙ (λ i. record r_new.0 { pixel = record ppu_mid.pixel { own = own_same i } })
+        , own_end
+        )
+    ] in
+  let step_lt : d_new < end → ppu_new ≡ record r_new.0 { pixel = record p0.pixel { own = ppu_new.pixel.own } } = λ hlt.
+    let mid_px : ppu_mid.pixel ≡ record p0.pixel { own = ppu_mid.pixel.own } =
+      elim known.if-add-end.branch [
+        inl aw ↦ absurd (omega (aw.if-add-end.is, known.d.is, hlt))
+        | inr aw ↦ ap (λ x. x.pixel) (aw.ppu-is ∙ prev_p)
+          ∙ (λ i. record p0.pixel { own = ap (λ x. x.pixel.own) (sym aw.ppu-is) i })
+      ] in
+    step_res.0 ∙ (λ i. record r_new.0 { pixel = record (mid_px i) { own = ppu_new.pixel.own } }) in
+  let step_eq : d_new ≡ end → ppu_new ≡ record r_new.0 {
+        pixel = record p0.pixel {
+          own = r_new.0.pixel.own;
+          tile_lo = (window_of (fetch_dots (n - 1) dot p0 c0).0).0;
+          tile_hi = (window_of (fetch_dots (n - 1) dot p0 c0).0).1;
+          attr_lo = (window_of (fetch_dots (n - 1) dot p0 c0).0).2;
+          attr_hi = (window_of (fetch_dots (n - 1) dot p0 c0).0).3;
+        };
+      } = λ heq.
+    let hend : d + room ≡ end = omega (known.d.is, heq) in
+    let k : ℕ = (d - 1) / 8 in
+    let st : ℕ = (d - 1) % 8 + 1 in
+    let d_is : 8 * k + st ≡ d = omega (inv.0, known.requires.ready.1) in
+    let n1_is : done + (room - 1) ≡ n - 1 = omega (inv.0, known.end.is, hend, hroom.0) in
+    let dot_done : dot + done ≡ d = omega (inv.0) in
+    let win_eq : tile_window r.0 (room - 1) ≡ window_of (fetch_dots (n - 1) dot p0 c0).0 =
+      ap (λ x. tile_window x (room - 1)) rf_in
+      ∙ sym (part_windows k st (room - 1) p0 r.0 r.1 omega (omega (hroom.0, hroom.2)))
+      ∙ (λ i. window_of (fetch_dots (room - 1) (d_is i) (sym rf_in i) r.1).0)
+      ∙ ap (λ x. window_of (fetch_dots (room - 1) x r.0 r.1).0) (sym dot_done)
+      ∙ ap (λ (x : Ppu × Cart). window_of x.0) (sym (fetch_dots_add done (room - 1) dot p0 c0))
+      ∙ ap (λ m. window_of (fetch_dots m dot p0 c0).0) n1_is in
+    let mid_px : ppu_mid.pixel ≡ record p0.pixel {
+          own = ppu_mid.pixel.own;
+          tile_lo = (window_of (fetch_dots (n - 1) dot p0 c0).0).0;
+          tile_hi = (window_of (fetch_dots (n - 1) dot p0 c0).0).1;
+          attr_lo = (window_of (fetch_dots (n - 1) dot p0 c0).0).2;
+          attr_hi = (window_of (fetch_dots (n - 1) dot p0 c0).0).3;
+        } =
+      elim known.if-add-end.branch [
+        inl aw ↦
+          let ke = aw.ppu-is ∙ aw.keep.ensures.sem in
+          ap (λ x. x.pixel) (ke ∙ ap (λ x. strip_keep x room) prev_p)
+          ∙ (λ i. record p0.pixel {
+              own = ap (λ x. x.pixel.own) (sym (ke ∙ ap (λ x. strip_keep x room) prev_p)) i;
+              tile_lo = (win_eq i).0; tile_hi = (win_eq i).1;
+              attr_lo = (win_eq i).2; attr_hi = (win_eq i).3;
+            })
+        | inr aw ↦ absurd (aw.if-add-end.is hend)
+      ] in
+    step_res.0
+    ∙ (λ i. record r_new.0 { pixel = record (mid_px i) { own = step_res.1 hend i } }) in
+  let back_old : List ℕ = known.loop-d.back in
+  let back_new : List ℕ = known.if-add-eq8.back in
+  let inv_at = inv.2 known.loop-d-test.is in
+  let inv_hw = inv.5 known.loop-d-test.is in
+  let full_at : (d - 1) % 8 + room ≡ 8 → at_new ≡ 8 + phase + done_new = λ h8.
+    omega (known.at.is, inv_at.0, h8, inv.0, known.d.is) in
+  let step_at : d_new < end → (at_new + (d_new - 1) % 8 ≡ 8 + phase + done_new) × (8 ≤ at_new) = λ hlt.
+    let h8 : (d - 1) % 8 + room ≡ 8 =
+      elim hroom.4 [ inl h ↦ h | inr h ↦ absurd (omega (h, known.d.is, hlt)) ] in
+    let mod0 : (d_new - 1) % 8 ≡ 0 = omega (inv.0, known.requires.ready.1, known.d.is, h8) in
+    (omega (full_at h8, mod0), omega (known.at.is, inv_at.1)) in
+  let step_hw : d_new < end → HeldWindow ppu_new (phase + done_new) back_new = λ hlt.
+    let h8 : (d - 1) % 8 + room ≡ 8 =
+      elim hroom.4 [ inl h ↦ h | inr h ↦ absurd (omega (h, known.d.is, hlt)) ] in
+    let at_is : at_new ≡ phase + done_new + 8 = omega (full_at h8) in
+    elim known.if-add-eq8.branch [
+      inl way ↦
+        let hl_new : (j : ℕ) → at back_new j ≡ over at_new (code (held_right ppu_new)) (at back_old) j = λ j.
+          ap (λ l. at l j) way.back-is ∙ way.held_low.ensures.sem j in
+        let hi_ok : (i : ℕ) → i < 8 → at back_new (phase + done_new + i) ≡ code (held_left ppu_new) i = λ i hi.
+          let j : ℕ = phase + done_new + i in
+          let j_eq : j ≡ (phase + done) + (room + i) = omega (inv.0, known.d.is) in
+          let old_is : at back_old j ≡ cond (ltb (room + i) 8) (code (held_left r.0) (room + i)) (code (held_right r.0) (room + i - 8)) =
+            elim_bool (ltb (room + i) 8)
+              (λ e.
+                let lt8 : room + i < 8 = grind (e) in
+                ap (at back_old) j_eq
+                ∙ inv_hw.0 (room + i) lt8
+                ∙ ap (λ x. code (held_left x) (room + i)) prev_p
+                ∙ sym (cond_on (ltb (room + i) 8) _ _ e))
+              (λ e.
+                let ge8 : 8 ≤ room + i = grind (e) in
+                let j2 : j ≡ (phase + done) + 8 + (room + i - 8) = omega (j_eq, ge8) in
+                ap (at back_old) j2
+                ∙ inv_hw.1 (room + i - 8) (omega (hroom.1, hi, ge8))
+                ∙ ap (λ x. code (held_right x) (room + i - 8)) prev_p
+                ∙ sym (cond_off (ltb (room + i) 8) _ _ e)) in
+          let px_new : PixelState = record ppu_mid.pixel { own = ppu_new.pixel.own } in
+          let lo_lt : (fetch_dots room d r.0 r.1).0.bg.latch_lo < 256 =
+            subst (λ x. x.bg.latch_lo < 256) (step_res.0 ∙ ap (λ (y : Ppu × Cart). record y.0 { pixel = px_new }) r_add)
+              known.ranges-if-room-eq8.ppu-bg-latch_lo in
+          let hi_lt : (fetch_dots room d r.0 r.1).0.bg.latch_hi < 256 =
+            subst (λ x. x.bg.latch_hi < 256) (step_res.0 ∙ ap (λ (y : Ppu × Cart). record y.0 { pixel = px_new }) r_add)
+              known.ranges-if-room-eq8.ppu-bg-latch_hi in
+          hl_new j
+          ∙ over_before at_new (code (held_right ppu_new)) (at back_old) j (omega (at_is, hi))
+          ∙ old_is
+          ∙ sym (chunk_high_tile room d r.0 r.1 rok.0 rok.1 (omega (inv.0, known.requires.ready.1)) hroom.0 h8 lo_lt hi_lt i hi)
+          ∙ ap (λ (y : Ppu × Cart). code (held_left y.0) i) (sym r_add)
+          ∙ ap (λ x. code (held_left x) i) (sym step_res.0) in
+        let lo_ok : (i : ℕ) → i < 8 → at back_new (phase + done_new + 8 + i) ≡ code (held_right ppu_new) i = λ i hi.
+          let j : ℕ = phase + done_new + 8 + i in
+          let diff : j - at_new ≡ i = omega (at_is) in
+          hl_new j
+          ∙ over_in at_new (code (held_right ppu_new)) (at back_old) j (omega (at_is)) (omega (at_is, hi))
+          ∙ ap (code (held_right ppu_new)) diff in
+        (hi_ok, lo_ok)
+      | inr way ↦ absurd (way.if-add-eq8.is (omega (p_eq, h8)))
+    ] in
+  let step_back : (j fx : ℕ) → j < done_new → fx < 8
+      → at back_new (phase + j + fx) ≡ code (window_of (fetch_dots j dot p0 c0).0) fx = λ j fx hj hfx.
+    let same_old : at back_new (phase + j + fx) ≡ at back_old (phase + j + fx) =
+      elim known.if-add-eq8.branch [
+        inl way ↦
+          let h8 : (d - 1) % 8 + room ≡ 8 = omega (p_eq, way.if-add-eq8.is) in
+          ap (λ l. at l (phase + j + fx)) way.back-is
+          ∙ way.held_low.ensures.sem (phase + j + fx)
+          ∙ over_before at_new (code (held_right ppu_new)) (at back_old) (phase + j + fx)
+              (omega (full_at h8, hj, hfx))
+        | inr way ↦ ap (λ l. at l (phase + j + fx)) way.back-is
+      ] in
+    same_old
+    ∙ elim_bool (ltb j done)
+        (λ e.
+          let lt : j < done = grind (e) in
+          inv.6 j fx lt hfx)
+        (λ e.
+          let ge : done ≤ j = grind (e) in
+          let s : ℕ = j - done in
+          let hs_lt : s < room = omega (hj, ge, inv.0, known.d.is) in
+          let k : ℕ = (d - 1) / 8 in
+          let st : ℕ = (d - 1) % 8 + 1 in
+          let d_is : 8 * k + st ≡ d = omega (inv.0, known.requires.ready.1) in
+          let j_is : done + s ≡ j = omega (ge) in
+          let dot_done : dot + done ≡ d = omega (inv.0) in
+          let win_s : tile_window r.0 s ≡ window_of (fetch_dots j dot p0 c0).0 =
+            ap (λ x. tile_window x s) rf_in
+            ∙ sym (part_windows k st s p0 r.0 r.1 omega (omega (hs_lt, hroom.2)))
+            ∙ (λ i. window_of (fetch_dots s (d_is i) (sym rf_in i) r.1).0)
+            ∙ ap (λ x. window_of (fetch_dots s x r.0 r.1).0) (sym dot_done)
+            ∙ ap (λ (x : Ppu × Cart). window_of x.0) (sym (fetch_dots_add done s dot p0 c0))
+            ∙ ap (λ m. window_of (fetch_dots m dot p0 c0).0) j_is in
+          let pos : phase + j + fx ≡ (phase + done) + (s + fx) = omega (ge) in
+          let old_is : at back_old (phase + j + fx)
+              ≡ cond (ltb (s + fx) 8) (code (held_left r.0) (s + fx)) (code (held_right r.0) (s + fx - 8)) =
+            elim_bool (ltb (s + fx) 8)
+              (λ e1.
+                let lt8 : s + fx < 8 = grind (e1) in
+                ap (at back_old) pos
+                ∙ inv_hw.0 (s + fx) lt8
+                ∙ ap (λ x. code (held_left x) (s + fx)) prev_p
+                ∙ sym (cond_on (ltb (s + fx) 8) _ _ e1))
+              (λ e1.
+                let ge8 : 8 ≤ s + fx = grind (e1) in
+                let pos2 : phase + j + fx ≡ (phase + done) + 8 + (s + fx - 8) = omega (pos, ge8) in
+                ap (at back_old) pos2
+                ∙ inv_hw.1 (s + fx - 8) (omega (hs_lt, hroom.1, hfx, ge8))
+                ∙ ap (λ x. code (held_right x) (s + fx - 8)) prev_p
+                ∙ sym (cond_off (ltb (s + fx) 8) _ _ e1)) in
+          old_is
+          ∙ sym (tile_window_pixel r.0 s fx (omega (hs_lt, hroom.1)) hfx)
+          ∙ ap (λ (t : Window). code t fx) win_s) in
+  ( omega (inv.0, known.d.is)
+  , omega (hroom.3, known.d.is)
+  , step_at
+  , step_lt
+  , step_eq
+  , step_hw
+  , step_back
+  )
+
+-- ============================================================================
+-- `strip::drawn`
+-- ============================================================================
+
+pub strip-drawn-fetch_look-requires-clause-held {𝓁} : strip-drawn-fetch_look-requires-clause-held-goal {𝓁}
+strip-drawn-fetch_look-requires-clause-held known =
+  let p1 : Ppu = known.borrow-came.new in
+  let ph : known.phase.result ≡ (p1.dot - 1) % 8 =
+    known.phase.is
+    ∙ bit_and-two-pow-sub-one 3 (known.args.ppu.old.dot - 1)
+    ∙ ap (λ d. (d - 1) % 8) (sym known.came-came.ensures.keeps_pos.2) in
+  subst (λ a. HeldWindow p1 a known.borrow-held_from.new) ph
+    (held_from_window p1 known.phase.result (replicate 288 0) known.borrow-held_from.new known.held_from.ensures.sem)
+
+pub strip-drawn-units-has_zero-requires-clause-empty {𝓁} : strip-drawn-units-has_zero-requires-clause-empty-goal {𝓁}
+strip-drawn-units-has_zero-requires-clause-empty _ = blank_row 288
+
+pub strip-drawn-piece-requires-clause-inside {𝓁} : strip-drawn-piece-requires-clause-inside-goal {𝓁}
+strip-drawn-piece-requires-clause-inside known =
+  let p0 : Ppu = known.args.ppu.old in
+  let p1 : Ppu = known.borrow-came.new in
+  let p3 : Ppu = known.borrow-units-2.new in
+  let c0 : Cart = known.args.cart.now in
+  let came_eq : p1 ≡ record p0 { sprite0_hit = p1.sprite0_hit } =
+    came-record p0 p1 p0.dot known.came-came.result known.came-came.ensures.sem_ge known.came-came.ensures.sem_lt in
+  let hs1 : settled p1 ≡ true = ap settled came_eq ∙ known.requires.ready.5 in
+  let on1 : p1.rendering_active ≡ true = ap (λ x. x.rendering_active) came_eq ∙ known.requires.ready.3 in
+  let same1 : p1 ≡ chip p1 p1.dot p1 p1 p1 = settled_is_chip p1 hs1 on1 in
+  let rf1_in : (fetch_dots known.args.n p1.dot p1 c0).0 ≡ chip p1 p1.dot p1 (fetch_dots known.args.n p1.dot p1 c0).0 p1 =
+    fetch-dots-in-chip known.args.n p1.dot p1 p1 c0 same1 in
+  let line_eq : p3.scanline ≡ p0.scanline =
+    ap (λ x. x.scanline) known.units-has_zero.ensures.sem.0
+    ∙ ap (λ x. x.scanline) known.fetch_look.ensures.sem.0
+    ∙ ap (λ x. x.scanline) rf1_in
+    ∙ known.came-came.ensures.keeps_pos.1 in
+  let from_le : known.from.result ≤ 14 =
+    omega (known.from.is, known.phase.is,
+           bit_and-le_right (p0.dot - 1) 7, bit_and-le_right p3.pixel.fine_x 7) in
+  (omega (line_eq, known.requires.ready.0), known.requires.ready.1, known.requires.some, known.requires.fits, from_le)
+
+pub strip-drawn-piece-requires-clause-small_back {𝓁} : strip-drawn-piece-requires-clause-small_back-goal {𝓁}
+strip-drawn-piece-requires-clause-small_back known j hj =
+  let p0 : Ppu = known.args.ppu.old in
+  let p1 : Ppu = known.borrow-came.new in
+  let p3 : Ppu = known.borrow-units-2.new in
+  let came_eq : p1 ≡ record p0 { sprite0_hit = p1.sprite0_hit } =
+    came-record p0 p1 p0.dot known.came-came.result known.came-came.ensures.sem_ge known.came-came.ensures.sem_lt in
+  let fx_eq : p3.pixel.fine_x ≡ p0.pixel.fine_x =
+    ap (λ x. x.pixel.fine_x) known.units-has_zero.ensures.sem.0
+    ∙ ap (λ x. x.pixel.fine_x) known.fetch_look.ensures.sem.0
+    ∙ ap (λ x. x.pixel.fine_x) came_eq in
+  let ph_eq : known.phase.result ≡ (p1.dot - 1) % 8 =
+    known.phase.is ∙ bit_and-two-pow-sub-one 3 (p0.dot - 1)
+    ∙ ap (λ d. (d - 1) % 8) (sym known.came-came.ensures.keeps_pos.2) in
+  let idx : known.from.result + j ≡ (p1.dot - 1) % 8 + j + fine p0 =
+    omega (known.from.is, ph_eq, ap (λ z. bit_and z 7) fx_eq) in
+  let val_eq : at known.borrow-fetch_look.new (known.from.result + j)
+      ≡ code (window_of (fetch_dots j p1.dot p1 known.args.cart.now).0) (fine p0) =
+    ap (at known.borrow-fetch_look.new) idx
+    ∙ known.fetch_look.ensures.sem.1 j (fine p0) hj (omega (bit_and-le_right p0.pixel.fine_x 7)) in
+  subst (λ v. v < 16) (sym val_eq) (code_small _ (fine p0))
+
+pub strip-drawn-judge-requires-clause-ready {𝓁} : strip-drawn-judge-requires-clause-ready-goal {𝓁}
+strip-drawn-judge-requires-clause-ready known =
+  let p0 : Ppu = known.args.ppu.old in
+  let p1 : Ppu = known.borrow-came.new in
+  let p2 : Ppu = known.borrow-fetch_look-2.new in
+  let p5 : Ppu = known.borrow-piece-4.new in
+  let c0 : Cart = known.args.cart.now in
+  let n : ℕ = known.args.n in
+  let came_eq : p1 ≡ record p0 { sprite0_hit = p1.sprite0_hit } =
+    came-record p0 p1 p0.dot known.came-came.result known.came-came.ensures.sem_ge known.came-came.ensures.sem_lt in
+  let hs1 : settled p1 ≡ true = ap settled came_eq ∙ known.requires.ready.5 in
+  let on1 : p1.rendering_active ≡ true = ap (λ x. x.rendering_active) came_eq ∙ known.requires.ready.3 in
+  let same1 : p1 ≡ chip p1 p1.dot p1 p1 p1 = settled_is_chip p1 hs1 on1 in
+  let rf1_in : (fetch_dots n p1.dot p1 c0).0 ≡ chip p1 p1.dot p1 (fetch_dots n p1.dot p1 c0).0 p1 =
+    fetch-dots-in-chip n p1.dot p1 p1 c0 same1 in
+  let w_last = window_of (fetch_dots (n - 1) p1.dot p1 c0).0 in
+  let hs2 : settled p2 ≡ true =
+    (fetch-state-settled-at p1 p2 c0 n p1.dot (fetch_dots n p1.dot p1 c0).0.pixel.own
+      w_last.0 w_last.1 w_last.2 w_last.3 hs1 on1 known.fetch_look.ensures.sem.0).0 in
+  let hs5 : settled p5 ≡ true =
+    ap settled known.piece.ensures.sem
+    ∙ ap settled known.units-has_zero.ensures.sem.0
+    ∙ hs2 in
+  let line_eq : p5.scanline ≡ p0.scanline =
+    ap (λ x. x.scanline) known.piece.ensures.sem
+    ∙ ap (λ x. x.scanline) known.units-has_zero.ensures.sem.0
+    ∙ ap (λ x. x.scanline) known.fetch_look.ensures.sem.0
+    ∙ ap (λ x. x.scanline) rf1_in
+    ∙ known.came-came.ensures.keeps_pos.1 in
+  (hs5, omega (line_eq, known.requires.ready.0), known.requires.ready.1)
+
+pub strip-drawn-returns-clause-sem {𝓁} : strip-drawn-returns-clause-sem-goal {𝓁}
+strip-drawn-returns-clause-sem known =
+  let p0 : Ppu = known.args.ppu.old in
+  let c0 : Cart = known.args.cart.now in
+  let v0 : Video = known.args.video.old in
+  let n : ℕ = known.args.n in
+  let p1 : Ppu = known.borrow-came.new in
+  let hit1 : Bool = p1.sprite0_hit in
+  let came : ℕ = known.came-came.result in
+  let came_eq : p1 ≡ record p0 { sprite0_hit = hit1 } =
+    came-record p0 p1 p0.dot came known.came-came.ensures.sem_ge known.came-came.ensures.sem_lt in
+  let hs1 : settled p1 ≡ true = ap settled came_eq ∙ known.requires.ready.5 in
+  let on1 : p1.rendering_active ≡ true = ap (λ x. x.rendering_active) came_eq ∙ known.requires.ready.3 in
+  let same1 : p1 ≡ chip p1 p1.dot p1 p1 p1 = settled_is_chip p1 hs1 on1 in
+  let rf1_in : (fetch_dots n p1.dot p1 c0).0 ≡ chip p1 p1.dot p1 (fetch_dots n p1.dot p1 c0).0 p1 =
+    fetch-dots-in-chip n p1.dot p1 p1 c0 same1 in
+  let p2 : Ppu = known.borrow-fetch_look-2.new in
+  let p3 : Ppu = known.borrow-units-2.new in
+  let back : List ℕ = known.borrow-fetch_look.new in
+  let front : List ℕ = known.borrow-units.new in
+  let way : List ℕ = known.element-ppu-pixel-out.value ∷ known.element-ppu-pixel-out-2.value ∷ came ∷ [] in
+  let hshots : Sized (shots_of p0) =
+    (known.ranges.ppu-spr-x-length, known.ranges.ppu-spr-active-length,
+     known.ranges.ppu-spr-pat_lo-length, known.ranges.ppu-spr-pat_hi-length) in
+  let hge : 2 ≤ p0.dot → (record p0 { sprite0_hit = hit1 }, came) ≡ pixel_choose p0 (p0.dot - 2) =
+    λ h. (λ i. (sym came_eq i, came)) ∙ known.came-came.ensures.sem_ge h in
+  let hlt : p0.dot < 2 → (hit1 ≡ p0.sprite0_hit) × (came ≡ 0) =
+    λ h. (ap (λ x. x.sprite0_hit) (known.came-came.ensures.sem_lt h).0, (known.came-came.ensures.sem_lt h).1) in
+  let hw0 : at way 0 ≡ get_or p0.pixel.out 0 0 =
+    sym (element p1.pixel.out 0 known.element-ppu-pixel-out.value known.element-ppu-pixel-out.is)
+    ∙ ap (λ q. get_or q.pixel.out 0 0) came_eq in
+  let hw1 : at way 1 ≡ get_or p0.pixel.out 1 0 =
+    sym (element p1.pixel.out 1 known.element-ppu-pixel-out-2.value known.element-ppu-pixel-out-2.is)
+    ∙ ap (λ q. get_or q.pixel.out 1 0) came_eq in
+  let fl : FetchedStripLook (record p0 { sprite0_hit = hit1 }) c0 n p2 back =
+    subst (λ q. FetchedStripLook q c0 n p2 back) came_eq known.fetch_look.ensures.sem in
+  let c1 : Cart = (fetch_dots n (record p0 { sprite0_hit = hit1 }).dot (record p0 { sprite0_hit = hit1 }) c0).1 in
+  let hf : FetchedStrip (record p0 { sprite0_hit = hit1 }) c0 n p2 c1 back = (fl.0, refl, fl.1) in
+  let fpx : PixelState = record p1.pixel {
+        own = (fetch_dots n p1.dot p1 c0).0.pixel.own;
+        tile_lo = (window_of (fetch_dots (n - 1) p1.dot p1 c0).0).0;
+        tile_hi = (window_of (fetch_dots (n - 1) p1.dot p1 c0).0).1;
+        attr_lo = (window_of (fetch_dots (n - 1) p1.dot p1 c0).0).2;
+        attr_hi = (window_of (fetch_dots (n - 1) p1.dot p1 c0).0).3;
+      } in
+  let front_same : (j : ℕ) → front_after j p2 ≡ front_after j p0 = λ j.
+    ap (front_after j) (known.fetch_look.ensures.sem.0 ∙ ap (λ x. record x { pixel = fpx }) rf1_in)
+    ∙ ap (front_after j) came_eq in
+  let hfront : (j : ℕ) → j < n → at front j ≡ front_after j p0 =
+    λ j hj. known.units-has_zero.ensures.sem.1 j hj ∙ front_same j in
+  let fx_eq : p3.pixel.fine_x ≡ p0.pixel.fine_x =
+    ap (λ x. x.pixel.fine_x) known.units-has_zero.ensures.sem.0
+    ∙ ap (λ x. x.pixel.fine_x) known.fetch_look.ensures.sem.0
+    ∙ ap (λ x. x.pixel.fine_x) came_eq in
+  let from_eq : known.from.result ≡ (p0.dot - 1) % 8 + fine p0 =
+    known.from.is
+    ∙ (λ i. ((known.phase.is ∙ bit_and-two-pow-sub-one 3 (p0.dot - 1)) i) + bit_and (fx_eq i) 7) in
+  let spr_eq : known.element-front.value ≡ at front (n - 1) =
+    sym (element front (n - 1) known.element-front.value known.element-front.is) in
+  let first_eq : p1.pixel.color ≡ p0.pixel.color = ap (λ x. x.pixel.color) came_eq in
+  let p_spr_eq : record p3 { pixel = record p3.pixel { sprite = known.element-front.value } }
+      ≡ record p3 { pixel = record p3.pixel { sprite = at front (n - 1) } } =
+    λ i. record p3 { pixel = record p3.pixel { sprite = spr_eq i } } in
+  let hp : known.borrow-piece-4.new
+      ≡ piece_ppu (record p3 { pixel = record p3.pixel { sprite = at front (n - 1) } }) p0.dot n way back front
+          ((p0.dot - 1) % 8 + fine p0) =
+    known.piece.ensures.sem
+    ∙ (λ i. piece_ppu (p_spr_eq i) p0.dot n way back front (from_eq i)) in
+  let hspan : Span p0.scanline (p0.dot - 5) (p0.dot + n - 5)
+        (piece_value (record p3 { pixel = record p3.pixel { sprite = at front (n - 1) } }) p0.dot p0.pixel.color
+          (piece_code (record p3 { pixel = record p3.pixel { sprite = at front (n - 1) } }) p0.dot way back front
+            ((p0.dot - 1) % 8 + fine p0)))
+        v0 known.args.video.new =
+    let line_eq : p3.scanline ≡ p0.scanline =
+      ap (λ x. x.scanline) known.units-has_zero.ensures.sem.0
+      ∙ ap (λ x. x.scanline) known.fetch_look.ensures.sem.0
+      ∙ ap (λ x. x.scanline) rf1_in
+      ∙ known.came-came.ensures.keeps_pos.1 in
+    subst
+      (λ (t : ℕ × Ppu × ℕ × ℕ).
+        Span t.0 (p0.dot - 5) (p0.dot + n - 5)
+          (piece_value t.1 p0.dot t.2 (piece_code t.1 p0.dot way back front t.3))
+          v0 known.args.video.new)
+      (λ i. (line_eq i, p_spr_eq i, first_eq i, from_eq i))
+      known.piece.ensures.screen in
+  let all =
+    strip_run_is_iter_tick p0 c0 v0 n came hit1 way back front p2 p3 known.borrow-piece-4.new
+      known.borrow-judge.new known.args.ppu.new c1 known.args.video.new
+      known.requires.ready known.requires.some known.requires.fits known.ranges.ppu-pixel-out-length
+      known.ranges.video-pixels-length hshots hge hlt hw0 hw1 refl hf known.units-has_zero.ensures.sem.0
+      hfront hp hspan known.piece.ensures.len known.judge.ensures.sem
+      (known.end-ppu ∙ known.decay.ensures.sem) in
+  (ap (λ (x : Ppu × Cart × Video). x.0) all, ap (λ (x : Ppu × Cart × Video). x.2) all)
+
+-- ============================================================================
+-- `lag::step_piece_turns`
+-- ============================================================================
+
+pub lag-step_piece_turns-find-look-requires-clause-paged {𝓁} :
+  lag-step_piece_turns-find-look-requires-clause-paged-goal {𝓁}
+lag-step_piece_turns-find-look-requires-clause-paged known =
+  (turned-keeps-filters-paged known.turn_before-added.ensures.turned known.requires.board).1
+
+pub lag-step_piece_turns-drawn-requires-clause-plain {𝓁} :
+  lag-step_piece_turns-drawn-requires-clause-plain-goal {𝓁}
+lag-step_piece_turns-drawn-requires-clause-plain known =
+  (turned-keeps-filters-paged known.turn_before-added.ensures.turned known.requires.board).0
+
+pub lag-step_piece_turns-returns-clause-sem {𝓁} : lag-step_piece_turns-returns-clause-sem-goal {𝓁}
+lag-step_piece_turns-returns-clause-sem known w n g stands =
+  let r : Region = known.args.region in
+  let p0 : Ppu = known.args.ppu.old in
+  let c_old : Cart = known.args.cart.old in
+  let v0 : Video = known.args.video.old in
+  let k : ℕ = known.args.k in
+  let u_old : ℕ = known.args.wait.old in
+  let added : ℕ = known.turn_before-added.result in
+  let u : ℕ = known.borrow-turn_before.new in
+  let c0 : Cart = known.borrow-turn_before-2.new in
+  let t = known.timing-timing in
+  let sizes = t.ensures.unnamed-2 in
+  let hd : t.result.cpu_div ≡ (timing_spec r).cpu_div = ap (λ (x : _). x.cpu_div) t.ensures.sem in
+  let hs : t.result.ppu_div ≡ ppu_div r = sizes.1 in
+  let tr : Turned (timing_spec r).cpu_div g u_old c_old (g + added) u c0 =
+    turned-shift (subst (λ (d : ℕ). Turned d 0 u_old c_old added u c0) hd known.turn_before-added.ensures.turned) in
+  let sp =
+    stands_piece_turns r w n g u_old (g + added) u p0.dot k c_old c0 stands tr
+      known.requires.some known.requires.ready.1 known.requires.ready.2 in
+  let turns : ℕ = known.cycles_before-turns.result in
+  let turns_spec : ℕ = (u + (k - 1) * ppu_div r - 1) / (timing_spec r).cpu_div in
+  let turns_eq : turns ≡ turns_spec = known.cycles_before-turns.ensures.sem in
+  let turns_mod : turns % 2 ^ 32 ≡ turns = omega (known.cycles_before-turns.ensures.small) in
+  let g_eq : (g + added) + turns_spec ≡ g + (added + turns % 2 ^ 32) = omega (turns_eq, turns_mod) in
+  let u_eq : u + k * ppu_div r - turns_spec * (timing_spec r).cpu_div ≡ known.args.wait.new =
+    (λ i. u + k * sym hs i - sym turns_eq i * sym hd i) ∙ sym known.end-wait in
+  let stands_next : Stands r w (n + k) (g + (added + turns % 2 ^ 32)) known.args.wait.new =
+    subst (λ (x : ℕ × ℕ). Stands r w (n + k) x.0 x.1) (λ i. (g_eq i, u_eq i)) sp.3 in
+  let fp0 : FiltersA12 c0 × Paged c0 =
+    turned-keeps-filters-paged known.turn_before-added.ensures.turned known.requires.board in
+  let rc = known.ranges-returned-cart in
+  let pw =
+    piece_turns_woven r w n g u_old (g + added) u k p0 c_old c0 v0 stands tr
+      known.requires.ready known.requires.some known.requires.fits fp0.0 fp0.1
+      (bytes_in c0.rom.chr rc.cart-rom-chr-facts.1)
+      (bytes_in c0.chr_ram rc.cart-chr_ram-facts.1)
+      (bytes_in p0.ciram known.ranges.ppu-ciram-items)
+      (bytes_in c0.vram rc.cart-vram-facts.1)
+      (omega (known.ranges.ppu-addr_latch))
+      (omega (known.ranges.ppu-bg-latch_nt)) in
+  let it = iter_tick k p0 c0 v0 in
+  let mid : (known.args.ppu.new ≡ it.0) × (known.if-k-ge80.cart ≡ c0) × (known.args.video.new ≡ it.2) =
+    elim known.if-k-ge80.branch [
+      inl way ↦ (way.drawn.ensures.sem.0, way.cart-is, way.drawn.ensures.sem.1)
+      | inr way ↦
+        let p_eq : known.args.ppu.new ≡ it.0 = ap (λ (x : Ppu × Cart × Video). x.0) way.run.ensures.sem in
+        let c_dirty : way.borrow-run-else-k-ge80-2.new ≡ it.1 =
+          ap (λ (x : Ppu × Cart × Video). x.1) way.run.ensures.sem in
+        let v_eq : known.args.video.new ≡ it.2 = ap (λ (x : Ppu × Cart × Video). x.2) way.run.ensures.sem in
+        let c_back : known.if-k-ge80.cart ≡ c0 =
+          way.cart-is
+          ∙ way.restore_a12.ensures.sem
+          ∙ (λ i. restore_a12 (c_dirty i) (way.save_a12-saved.ensures.sem i))
+          ∙ pw.0 in
+        (p_eq, c_back, v_eq)
+    ] in
+  let beat_code : Beat = record {
+        wait = u % 2 ^ 32;
+        step = t.result.ppu_div % 2 ^ 32;
+        length = t.result.cpu_div % 2 ^ 32;
+        from = p0.dot;
+      } in
+  let beat_spec : Beat = record { wait = u; step = ppu_div r; length = (timing_spec r).cpu_div; from = p0.dot } in
+  let u_small : u % 2 ^ 32 ≡ u = omega (known.turn_before-added.ensures.bounds.2, sizes.3) in
+  let step_small : t.result.ppu_div % 2 ^ 32 ≡ ppu_div r = omega (hs, sizes.5) in
+  let len_small : t.result.cpu_div % 2 ^ 32 ≡ (timing_spec r).cpu_div = omega (hd, sizes.3) in
+  let beat_eq : beat_code ≡ beat_spec =
+    λ i. record { wait = u_small i; step = step_small i; length = len_small i; from = p0.dot } in
+  let tiles_eq : known.tiles.result ≡ tiles_high p0 = known.tiles.is in
+  let turns_is : turns % 2 ^ 32 ≡ turns_spec = turns_mod ∙ turns_eq in
+  let cart_eq : known.args.cart.new ≡ part_over beat_spec (tiles_high p0) k turns_spec c0 =
+    known.line_part.ensures.sem
+    ∙ (λ i. part_over (beat_eq i) (tiles_eq i) k (turns_is i) (mid.1 i)) in
+  (stands_next, (λ i. (mid.0 i, cart_eq i, mid.2 i)) ∙ pw.1)
