@@ -1,0 +1,188 @@
+//! Tours one behind the other, from power-on to the end of a claim. Each leg of a route has its own
+//! facts that hold at all its seats. Its first seats lead to seats of the leg, and the others, its
+//! doors, are seats of the next leg. The last leg has no doors. The console behind RESET is at the
+//! first seat of the first leg. So the claim holds from power-on.
+//! The meaning is in specs/Route.antt.
+#![dialect(Rust)]
+
+use crate::chain::{fill, neat, rounds, steady};
+use crate::deal::{Deal, Roll, Seat, anew, reaches};
+use crate::fact::{Fact, marked};
+use crate::plan::Plan;
+use crate::seal::{How, Part, all_lead, all_shown, lands, opens, paged, shown};
+use crate::table::load;
+use crate::vector::begin;
+use crate::walk::{Claim, plain, rows};
+use crate::ward::Ward;
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
+/// The seats from number `inner` on are doors. Door number `i` is seat `doors[i]` of the next leg.
+pub struct Leg {
+    pub ground: Vec<Fact>,
+    pub seats: Vec<Seat>,
+    pub inner: u32,
+    pub doors: Vec<u32>,
+}
+
+/// Every run at seat `e` is at seat `x` of the next leg.
+fn door(ground: &[Fact], e: &Seat, next: &[Fact], x: &Seat) -> bool
+    ensures sem { result ≡ true → specs.route.Door ground.now e.now next.now x.now }
+{
+    if !steady(e) { return false; }
+    let Some(mut z) = fill(ground, e) else { return true };
+    z.stand.hour.ticks = 0;
+    reaches(&z, next, x)
+}
+
+fn doors(a: &Leg, b: &Leg) -> bool
+    ensures sem { result ≡ true → specs.route.Joined a.now b.now }
+{
+    let mut i = a.inner as usize;
+    while i < a.seats.len() {
+        let k = i - a.inner as usize;
+        if k >= a.doors.len() { return false; }
+        let j = a.doors[k] as usize;
+        if j >= b.seats.len() { return false; }
+        if !door(&a.ground, &a.seats[i], &b.ground, &b.seats[j]) { return false; }
+        i += 1;
+    }
+    true
+}
+
+/// Leg number `i` is good if the next one is.
+fn leg_holds(
+    rolls: &[Roll], deals: &[Deal], plan: &Plan, legs: &[Leg], end: u32, i: usize,
+) -> bool
+    requires inside { i < length legs.now }
+    ensures sem { result ≡ true → specs.route.LegHolds rolls.now deals.now legs.now end i }
+{
+    let a = &legs[i];
+    let inner = a.inner as usize;
+    if i + 1 == legs.len() {
+        if inner != a.seats.len() { return false; }
+    } else if !doors(a, &legs[i + 1]) {
+        return false;
+    }
+    rounds(rolls, deals, plan, deals.len().saturating_add(i), &a.ground, &a.seats, end, 0, inner)
+}
+
+fn legs_hold(rolls: &[Roll], deals: &[Deal], plan: &Plan, legs: &[Leg], end: u32) -> bool
+    ensures sem { result ≡ true → specs.route.LegsHold rolls.now deals.now legs.now end }
+{
+    let mut i = legs.len();
+    while i > 0 {
+        i -= 1;
+        if !leg_holds(rolls, deals, plan, legs, end, i) { return false; }
+    }
+    true
+}
+
+/// The console right behind RESET is at this seat.
+fn starts(img: &[u8], two: bool, ground: &[Fact], e: &Seat) -> bool
+    ensures sem { result ≡ true → specs.route.Started img.now two ground.now e.now }
+{
+    let c = begin(img, two);
+    lands(&c, &paged(&c.spot), ground, e, &anew(&e.stand.hour))
+}
+
+/// Whether the claim holds for the console with this program, on an MMC2 if `two`, else on an MMC1
+/// with an empty RAM.
+pub fn route(
+    img: &[u8], two: bool, q: &Claim, parts: &[Part], rolls: &[Roll], deals: &[Deal], how: &[How],
+    plan: &Plan, legs: &[Leg],
+) -> bool
+    ensures sem { result ≡ true → specs.walk.Rising img.now q.now (specs.dock.blank two) }
+    ensures cell { result ≡ true → (q.now.cell < 2048) × specs.r1.Outside q.now.cell }
+{
+    if !plain(q.cell) || legs.len() == 0 { return false; }
+    let a = &legs[0];
+    if a.seats.len() == 0 { return false; }
+    starts(img, two, &a.ground, &a.seats[0]) && neat(rolls)
+        && all_shown(img, q, parts, rolls, deals, plan, how) && legs_hold(rolls, deals, plan, legs, q.ticks)
+}
+
+/// What is wrong with a route. This only helps to mend one, and no theorem speaks of it.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Fault {
+    Cell,
+    Start,
+    Rolls,
+    Deal(u32),
+    /// This deal is a stretch, and this row of its part does not hold.
+    Row(u32, u32),
+    Entry(u32),
+    Way(u32),
+    Seat(u32, u32),
+    Leg(u32),
+}
+
+/// The first deal that does not hold, or `deals.len()`.
+fn bad_deal(
+    img: &[u8], q: &Claim, parts: &[Part], rolls: &[Roll], deals: &[Deal], how: &[How], plan: &Plan,
+) -> usize {
+    let mut k: usize = 0;
+    while k < deals.len() {
+        if k >= how.len() || !shown(img, q, parts, rolls, deals, plan, k, how[k]) { return k; }
+        k += 1;
+    }
+    deals.len()
+}
+
+/// Why deal number `k`, which does not hold, is not this stretch.
+fn bad_stretch(img: &[u8], q: &Claim, a: &Part, d: &Deal, k: u32, from: u32, exit: u32, upto: u32) -> Fault {
+    if from >= exit || exit > upto || upto >= 0x100_0000 { return Fault::Deal(k); }
+    let ward = Ward { whole: false, from: from * 128, upto: upto * 128, open: marked(&d.open) };
+    let mut r: usize = from as usize;
+    while r < exit as usize {
+        if !rows(img, q, &ward, &a.nodes, &a.lines, &a.scripts, r, r + 1) { return Fault::Row(k, r as u32); }
+        r += 1;
+    }
+    let Some(c) = load(&a.nodes, ward.from as usize) else { return Fault::Entry(k) };
+    if !opens(&c, d) { return Fault::Entry(k); }
+    if !all_lead(&a.nodes, d, exit as usize, upto as usize) { return Fault::Way(k); }
+    Fault::Deal(k)
+}
+
+/// The first seat of a leg that does not lead to others, or `a.seats.len()`.
+fn bad_seat(rolls: &[Roll], deals: &[Deal], plan: &Plan, tree: usize, a: &Leg, end: u32) -> usize {
+    let mut j: usize = 0;
+    while j < a.seats.len() {
+        if j < a.inner as usize && !rounds(rolls, deals, plan, tree, &a.ground, &a.seats, end, j, j + 1) {
+            return j;
+        }
+        j += 1;
+    }
+    a.seats.len()
+}
+
+/// The first thing that is wrong with a route that `route` refuses.
+pub fn fault(
+    img: &[u8], two: bool, q: &Claim, parts: &[Part], rolls: &[Roll], deals: &[Deal], how: &[How],
+    plan: &Plan, legs: &[Leg],
+) -> Fault {
+    if !plain(q.cell) { return Fault::Cell; }
+    if legs.len() == 0 || legs[0].seats.len() == 0 { return Fault::Start; }
+    if !starts(img, two, &legs[0].ground, &legs[0].seats[0]) { return Fault::Start; }
+    if !neat(rolls) { return Fault::Rolls; }
+    let k = bad_deal(img, q, parts, rolls, deals, how, plan);
+    if k < deals.len() {
+        if k < how.len() {
+            if let How::Stretch(part, from, exit, upto) = how[k] {
+                if (part as usize) < parts.len() {
+                    return bad_stretch(img, q, &parts[part as usize], &deals[k], k as u32, from, exit, upto);
+                }
+            }
+        }
+        return Fault::Deal(k as u32);
+    }
+    let mut i: usize = 0;
+    while i < legs.len() {
+        let j = bad_seat(rolls, deals, plan, deals.len().saturating_add(i), &legs[i], q.ticks);
+        if j < legs[i].seats.len() { return Fault::Seat(i as u32, j as u32); }
+        if !leg_holds(rolls, deals, plan, legs, q.ticks, i) { return Fault::Leg(i as u32); }
+        i += 1;
+    }
+    Fault::Deal(deals.len() as u32)
+}

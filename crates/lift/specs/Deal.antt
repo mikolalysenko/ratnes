@@ -1,0 +1,202 @@
+-- Contracts between places (src/deal.rt). A run has a start, counted in ticks: a seat may say that
+-- at least so many ticks have gone by since. And it has a moment that the clock of the seat counts
+-- from, which a deal sets to the moment of its entry. Both are open here, and so is the RAM `f` that
+-- the cells outside of a deal keep, so a deal holds wherever and whenever it is taken.
+-- https://www.nesdev.org/wiki/CPU_memory_map
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.lift.specs.Cert use regs_in_abs, tb_in
+from Rattle.lift.specs.Dock use Dock, Wired, cellar
+from Rattle.lift.specs.Fact use Apart, Bytes, Firm, Fits, Kept, Knows, Under
+from Rattle.lift.specs.Hour use Beat, Sound, Timed
+from Rattle.lift.specs.Machine use LState
+from Rattle.lift.specs.Spot use content
+from Rattle.lift.specs.Walk use Fine
+from Rattle.lift.specs.Ward use later
+from Rattle.lift.types use
+    deal-Deal as Deal, deal-Mark as Mark, deal-Rider as Rider, deal-Roll as Roll, deal-Row as Row,
+    deal-Seat as Seat, deal-Stand as Stand, fact-Fact as Fact, hour-Hour as Hour, walk-Claim as Claim
+from RattleGenerated.Prelude use List, Option, length, ◌≡◌
+from native.List use get_elem?
+from std.Option use some
+
+-- ============================================================================
+-- Where the machine stands
+-- ============================================================================
+
+abbrev pub Stands : Stand → LState → Dock → Type 0
+Stands e s r =
+    regs_in_abs e.regs s.regs × Wired e.chip r
+    × (s.nmi_enabled ≡ e.on) × tb_in e.up s.vblank × tb_in e.due s.nmi_pending
+    × tb_in e.held s.nmi_inhibit × (s.dmc_active ≡ e.loud)
+
+-- `p` holds wherever `q` does.
+abbrev pub Above : Stand → Stand → Type 0
+Above p q = (s : LState) (r : Dock) → Stands q s r → Stands p s r
+
+-- What holds of the machine and its clock all the time: every byte is one, and the clock counts in
+-- the way that goes with the sample channel.
+abbrev pub Plain : Beat → LState → Dock → Type 0
+Plain b s r =
+    Sound b × (s.dmc_active ≡ b.loud) × (length s.ram ≡ 2048)
+    × ((i : ℕ) → i < 10240 → content s.ram (cellar r) i < 256)
+
+-- The same time, with the ticks counted from now on.
+abbrev pub anew : Hour → Hour
+anew h = record h { ticks = 0 }
+
+-- ============================================================================
+-- Marks: one of these rows holds, and it has been paid for
+-- ============================================================================
+
+-- `o` is the start and `t` is now.
+abbrev pub Paid : List Roll → List ℕ → ℕ → ℕ → Mark → Type 0
+Paid rolls ram o t m =
+    (l : Roll) × (i : ℕ) × (w : Row) × (get_elem? rolls m.roll ≡ some l)
+    × (get_elem? l.rows i ≡ some w) × (m.from ≤ i) × (i < m.upto) × Knows w.facts ram
+    × (o + w.time + m.late ≤ t)
+
+abbrev pub AllPaid : List Roll → List Mark → List ℕ → ℕ → ℕ → Type 0
+AllPaid rolls ms ram o t = (j : ℕ) (m : Mark) → get_elem? ms j ≡ some m → Paid rolls ram o t m
+
+-- The rows of a roll speak of its cells alone.
+abbrev pub Neat : List Roll → Type 0
+Neat rolls =
+    (k i j : ℕ) (l : Roll) (w : Row) (c : Fact) → get_elem? rolls k ≡ some l →
+    get_elem? l.rows i ≡ some w → get_elem? w.facts j ≡ some c →
+    (a : ℕ) × (get_elem? l.cells a ≡ some c.cell)
+
+-- Mark `a`, counted from one start, pays for `m`, counted from a start `shift` ticks later.
+abbrev pub Pays : Mark → Mark → ℕ → Type 0
+Pays a m shift =
+    (a.roll ≡ m.roll) × (m.from ≤ a.from) × (a.upto ≤ m.upto) × (m.late + shift ≤ a.late)
+
+abbrev pub PaidFor : List Mark → List Mark → ℕ → Type 0
+PaidFor have want shift =
+    (j : ℕ) (m : Mark) → get_elem? want j ≡ some m →
+    (i : ℕ) × (a : Mark) × (get_elem? have i ≡ some a) × Pays a m shift
+
+-- No cell of the mark's roll is in the list.
+abbrev pub Stays : List Roll → List ℕ → Mark → Type 0
+Stays rolls loose m = (l : Roll) × (get_elem? rolls m.roll ≡ some l) × Apart l.cells loose
+
+-- The marks that are added hold behind a deal, if those of `have` held before it.
+abbrev pub Carried : List Roll → List Mark → List ℕ → ℕ → List Mark → List Mark → Type 0
+Carried rolls have loose ticks old new =
+    Neat rolls → (f ram : List ℕ) (o t u : ℕ) → Kept loose f ram → AllPaid rolls have f o t →
+    t + ticks ≤ u → AllPaid rolls old ram o u → AllPaid rolls new ram o u
+
+-- The marks that are added are those of `have`, counted from a start `shift` ticks earlier.
+abbrev pub Shifted : List Mark → ℕ → List Mark → List Mark → Type 0
+Shifted have shift old new =
+    (rolls : List Roll) (ram : List ℕ) (o t : ℕ) → AllPaid rolls have ram (o + shift) t →
+    AllPaid rolls old ram o t → AllPaid rolls new ram o t
+
+-- Mark number `j` is narrowed to row `i`.
+abbrev pub Chosen : List Mark → ℕ → ℕ → List Mark → Type 0
+Chosen have j i new =
+    (rolls : List Roll) (ram : List ℕ) (o t : ℕ) → AllPaid rolls have ram o t →
+    ((m : Mark) → get_elem? have j ≡ some m →
+        Paid rolls ram o t (record m { from = i; upto = i + 1 })) →
+    i + 1 < 4294967296 → AllPaid rolls new ram o t
+
+-- ============================================================================
+-- Seats and riders
+-- ============================================================================
+
+-- The run is at this seat. `g`: the moment that the seat's clock counts from.
+abbrev pub Sits :
+    List Roll → List Fact → Seat → List ℕ → List ℕ → ℕ → ℕ → ℕ → Beat → LState → Dock → Type 0
+Sits rolls ground e loose f g o t b s r =
+    Plain b s r × Stands e.stand s r × Timed (later g e.stand.hour) t b
+    × Knows ground s.ram × Knows e.facts s.ram × Kept loose f s.ram
+    × (o + e.since ≤ t) × AllPaid rolls e.marks s.ram o t
+
+abbrev pub Rides : List Roll → Rider → ℕ → ℕ → ℕ → Beat → LState → Dock → Type 0
+Rides rolls z g o t b s r =
+    Plain b s r × Stands z.stand s r × Timed (later g z.stand.hour) t b × Fits z.page s.ram
+    × (o + z.since ≤ t) × AllPaid rolls z.marks s.ram o t
+
+-- The same seat, at the moment that its clock counts from.
+abbrev pub at_rest : Seat → Seat
+at_rest e = record e { stand = record e.stand { hour = anew e.stand.hour } }
+
+abbrev pub Meets : Rider → List Fact → Seat → ℕ → Type 0
+Meets z ground e shift =
+    (rolls : List Roll) (o t : ℕ) (s : LState) (r : Dock) → Stands z.stand s r →
+    Fits z.page s.ram → o + z.since ≤ t → AllPaid rolls z.marks s.ram o t →
+    Stands e.stand s r × Knows ground s.ram × Knows e.facts s.ram × (o + shift + e.since ≤ t)
+    × AllPaid rolls e.marks s.ram (o + shift) t
+
+abbrev pub Arrives : Rider → List Fact → Seat → Type 0
+Arrives z ground e =
+    (rolls : List Roll) (loose f : List ℕ) (g o t : ℕ) (b : Beat) (s : LState) (r : Dock) →
+    Rides rolls z g o t b s r → Kept loose f s.ram → Sits rolls ground e loose f g o t b s r
+
+abbrev pub Enters : Rider → Deal → ℕ → Type 0
+Enters z d shift =
+    (rolls : List Roll) (g o t : ℕ) (b : Beat) (s : LState) (r : Dock) →
+    Rides rolls z g o t b s r →
+    Sits rolls d.ground d.entry d.open s.ram t (o + shift) t b s r
+
+-- From the entry, where the rider was, to this way out. `c` is the rider there.
+abbrev pub Comes : List Roll → Rider → Deal → Seat → ℕ → Option Rider → Type 0
+Comes rolls z d x shift c =
+    (g o t : ℕ) (b : Beat) (s : LState) (r : Dock) → Rides rolls z g o t b s r →
+    (u : ℕ) (e : Beat) (v : LState) (p : Dock) →
+    Sits rolls d.ground x d.open s.ram t (o + shift) u e v p →
+    (y : Rider) × (c ≡ some y) × Rides rolls y g o u e v p
+
+abbrev pub Holds : List Roll → Rider → Mark → ℕ → Row → Option Rider → Type 0
+Holds rolls z m i w c =
+    (g o t : ℕ) (b : Beat) (s : LState) (r : Dock) → Rides rolls z g o t b s r →
+    Knows w.facts s.ram → o + w.time + m.late ≤ t → i + 1 < 4294967296 →
+    Paid rolls s.ram o t (record m { from = i; upto = i + 1 }) →
+    (y : Rider) × (c ≡ some y) × Rides rolls y g o t b s r
+
+abbrev pub Earns : List Roll → Rider → Mark → Type 0
+Earns rolls z m =
+    (ram : List ℕ) (o t : ℕ) → Fits z.page ram → o + z.since ≤ t → Paid rolls ram o t m
+
+-- ============================================================================
+-- Deals
+-- ============================================================================
+
+-- If every way out is good for so many windows, then so is the way in. The start is not behind the
+-- moment that the clocks count from.
+abbrev pub Dealt :
+    List ℕ → Claim → List Roll → List ℕ → List Fact → Seat → List Seat → Type 0
+Dealt img q rolls loose ground entry exits =
+    (f : List ℕ) (g o n : ℕ) → o ≤ g →
+    ((j : ℕ) (x : Seat) → get_elem? exits j ≡ some x →
+        (t : ℕ) (b : Beat) (s : LState) (r : Dock) → Sits rolls ground x loose f g o t b s r →
+        Fine img q n t b s r) →
+    (t : ℕ) (b : Beat) (s : LState) (r : Dock) → Sits rolls ground entry loose f g o t b s r →
+    Fine img q n t b s r
+
+-- A rider is good for `n` windows, as long as it leaves the cells without a mark as in `f`.
+abbrev pub Ready :
+    List ℕ → Claim → List Roll → List ℕ → List ℕ → ℕ → ℕ → ℕ → Rider → Type 0
+Ready img q rolls marks f g o n z =
+    (t : ℕ) (b : Beat) (s : LState) (r : Dock) → Rides rolls z g o t b s r → Firm marks f s.ram →
+    Fine img q n t b s r
+
+abbrev pub Ahead :
+    List ℕ → Claim → List Roll → List ℕ → List ℕ → ℕ → ℕ → ℕ → List Rider → Type 0
+Ahead img q rolls marks f g o n ws =
+    (j : ℕ) (y : Rider) → get_elem? ws j ≡ some y → Ready img q rolls marks f g o n y
+
+-- One rider of the list has been replaced by others that it leads to.
+abbrev pub Led : List ℕ → Claim → List Roll → List ℕ → Rider → List Rider → List Rider → Type 0
+Led img q rolls marks z old new =
+    (f : List ℕ) (g o n : ℕ) → Ahead img q rolls marks f g o n new →
+    Ahead img q rolls marks f g o n old × Ready img q rolls marks f g o n z
+
+abbrev pub Through : List Roll → Rider → Deal → List Rider → List Rider → Type 0
+Through rolls z d old new =
+    (img : List ℕ) (q : Claim) (marks : List ℕ) →
+    Dealt img q rolls d.open d.ground d.entry d.exits → Under d.open marks →
+    Led img q rolls marks z old new
+
+abbrev pub Fanned : List Roll → Rider → List Rider → List Rider → Type 0
+Fanned rolls z old new =
+    (img : List ℕ) (q : Claim) (marks : List ℕ) → Led img q rolls marks z old new
