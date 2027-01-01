@@ -1,9 +1,10 @@
--- Four reads of the picture chip on an MMC2 or an MMC4 (`src/tiles24.rt`).
+-- Whole lines, tiles, and sprite rows on an MMC2 or an MMC4 (`src/tiles24.rt`).
 --
 -- A read changes these boards only where it turns a latch, in the second byte of a row of the tile $FD or $FE
--- (`Clear`, `latch_still`). So the four reads of another tile, and those of a sprite with another one, leave the
--- cartridge as it is, and bring what the registers and the latches say (`latched_bytes`, `latched_byte`).
--- `latched_in_turns` and `latched_sprite` are that, beside the reads one after the other as the chip makes them.
+-- (`Clear`, `latch_still`). For any tile or sprite row, the first three reads leave the cartridge alone and
+-- the fourth turns the latch by `mmc24_ppu_read_latch` (`tile_onto_any`, `turning_sprite`). Over a line's 32
+-- columns (`columns_onto`, `two_runs_board`, `two_runs_laid`), the two bank starts of the active pattern half
+-- are computed once (`banks_of`), and each column steps the latch in place (`banks_step`, `turn_latch`).
 --
 -- Sources:
 -- - https://www.nesdev.org/wiki/MMC2#CHR_banking
@@ -11,25 +12,38 @@
 -- - https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
 -- - https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
-from Rattle.cart.specs.Addressing use bank_offset, ciram_index
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.cart.specs.Addressing use bank_base_le, bank_offset, bank_offset_no_mod, ciram_index
 from Rattle.cart.specs.Boards use mmc24_arrangement, mmc24_chr_bank, mmc24_ppu_read_latch
 from Rattle.cart.specs.Cart use cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.specs.Range use ByteList
 from Rattle.cart.specs.Tables use four_screens
-from Rattle.cart.types use Board, Cart, Mirroring, board-mmc24-Mmc24 as Mmc24
+from Rattle.cart.types use
+    Board, Cart, Mirroring, board-Arrangement as Arrangement, board-mmc24-Mmc24 as Mmc24
 from Rattle.ppu.specs.Background use at_addr, nt_addr
-from Rattle.ppu.specs.Choice use and_false, elim_bool, eqb_no, leb_no, ltb_no, ltb_yes
-from Rattle.ppu.specs.Columns use fetched, fits_bus
+from Rattle.ppu.specs.Choice use
+    and_false, cond_holds, elim_bool, eqb_no, eqb_yes, leb_no, leb_yes, ltb_no, ltb_yes
+from Rattle.ppu.specs.Columns use Column, column_colors, fetched, fits_bus
 from Rattle.ppu.specs.Loads use entry_of, sprite_addr
 from Rattle.ppu.specs.Plain use first_read
-from Rattle.ppu.specs.Varied use column_from, sight, sprite_fetch
+from Rattle.ppu.specs.Tiles use
+    Tile, fetched_palette, right_edge, right_of, right_rows, right_run, right_small, right_zero, tile_of,
+    tile_palette
+from Rattle.ppu.specs.Varied use
+    BringsPicture, Brought, column_from, columns_cart, columns_cart_next, columns_cart_none, given_tile,
+    sight, sprite_fetch, tile_given
 from Rattle.ppu.types use Ppu
-from Rattle.quick.specs.Gather use column_got, held_v, sprite_got
+from Rattle.quick.specs.Columns use attr_sum, name_sum
+from Rattle.quick.specs.Draw use Each, Laid, Started, at, code, column_code, over, two_bits, visible
+from Rattle.quick.specs.Gather use column_got, held_v, sprite_got, table_of
+from Rattle.quick.specs.Reads use brought, laid_first
 from Rattle.quick.specs.TilesMmc5 use colours_at, first_at, names_at, row_byte, row_is, rows_at, tile_row
+from Rattle.quick.types use tiles24-Banks as Banks, tiles24-Bytes as Bytes
 from RattleGenerated.Prelude use
-    Bool, List, bit_and, cond, eqb, false, leb, length, ltb, refl, true, ◌&&◌, ◌≡◌, ◌⊎◌
-from native.Bits use bit_and-two-pow-sub-one
-from native.Bool use ltb-eq-false_iff, ltb-eq-true_iff
+    Bool, List, bit_and, bit_or, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌, ◌||◌, ◌≡◌, ◌⊎◌
+from native.Bits use bit_and-two-pow-sub-one, bit_and-zero, bit_and_run, mul-two-pow-bit_or
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
 from native.List use get_or
 from native.Nat use mod-eq_of_lt, mod-lt
 from std.Logic use inl, inr, ◌≢◌
@@ -42,19 +56,12 @@ from std.Path use ap, subst, sym, ◌∙◌
 abbrev pub name24 : Mmc24 → (ciram : List ℕ) → (addr : ℕ) → ℕ
 name24 b ciram addr = get_or ciram (ciram_index (mmc24_arrangement b) addr) 0
 
-abbrev pub latched_answers : Mmc24 → (v ctrl : ℕ) → (chr ciram : List ℕ) → ℕ × ℕ × ℕ × ℕ
+abbrev pub latched_answers : Mmc24 → (v ctrl : ℕ) → (chr ciram : List ℕ) → Column
 latched_answers b v ctrl chr ciram =
   let name = name24 b ciram (nt_addr v) in
   let at = tile_row v ctrl name in
   let bank = mmc24_chr_bank b at in
   (name, name24 b ciram (at_addr v), row_byte chr 4096 bank at 0, row_byte chr 4096 bank at 8)
-
-abbrev pub latched_bytes : (v ctrl : ℕ) → (ciram : List ℕ) → Cart → ℕ × ℕ × ℕ × ℕ
-latched_bytes v ctrl ciram c =
-  elim c.board [
-    Board.Mmc24 b ↦ latched_answers b v ctrl c.rom.chr ciram
-    | _ ↦ (0, 0, 0, 0)
-  ]
 
 abbrev pub latched_byte : (at more : ℕ) → Cart → ℕ
 latched_byte at more c =
@@ -62,6 +69,24 @@ latched_byte at more c =
     Board.Mmc24 b ↦ row_byte c.rom.chr 4096 (mmc24_chr_bank b at) at more
     | _ ↦ 0
   ]
+
+abbrev pub turned_row : (at : ℕ) → Cart → Cart
+turned_row at c =
+  elim c.board [
+    Board.Mmc24 b ↦ record c { board = Board.Mmc24 (mmc24_ppu_read_latch b (at + 8)) }
+    | _ ↦ c
+  ]
+
+abbrev pub tile_step24 : Mmc24 → (v ctrl : ℕ) → (chr ciram : List ℕ) → (Column × Mmc24)
+tile_step24 b v ctrl chr ciram =
+  let name = name24 b ciram (nt_addr v) in
+  let at = tile_row v ctrl name in
+  (latched_answers b v ctrl chr ciram, mmc24_ppu_read_latch b (at + 8))
+
+abbrev pub columns_board : (v ctrl : ℕ) → (chr ciram : List ℕ) → (n : ℕ) → Mmc24 → Mmc24
+columns_board _ _ _ _ zero b = b
+columns_board v ctrl chr ciram (suc n) b =
+  (tile_step24 (columns_board v ctrl chr ciram n b) (right_of v n) ctrl chr ciram).1
 
 -- ---- When it is so ----
 
@@ -71,16 +96,60 @@ OnMmc24 b c = c.board ≡ Board.Mmc24 b
 abbrev pub Banked4 : Cart → Type 0
 Banked4 c = (four_screens c ≡ false) × (0 < length c.rom.chr) × (length c.rom.chr % 4096 ≡ 0)
 
+abbrev pub Ready24 : Cart → Type 0
+Ready24 c = (b : Mmc24) × (c.board ≡ Board.Mmc24 b) × Banked4 c
+
 abbrev pub Unturned : (name : ℕ) → Type 0
 Unturned name = (name ≢ 253) × (name ≢ 254)
 
-abbrev pub LatchedTile : (v : ℕ) → (ciram : List ℕ) → Cart → Type 0
-LatchedTile v ciram c =
-  (b : Mmc24) × (c.board ≡ Board.Mmc24 b) × Banked4 c × Unturned (name24 b ciram (nt_addr v))
+-- ---- Precomputed half-table banks and nametable run ----
 
-abbrev pub LatchedRow : (at : ℕ) → Cart → Type 0
-LatchedRow at c =
-  (b : Mmc24) × (c.board ≡ Board.Mmc24 b) × Banked4 c × (at < 8192) × (at % 16 < 8) × Unturned (at / 16 % 256)
+abbrev pub banks_of : Mmc24 → (len : ℕ) → (high : Bool) → (fine : ℕ) → Banks
+banks_of b len high fine = record {
+  fd = bank_offset len 4096 (cond high b.chr1_fd b.chr0_fd) 0;
+  fe = bank_offset len 4096 (cond high b.chr1_fe b.chr0_fe) 0;
+  turns = high || b.is_mmc4 || eqb fine 0;
+}
+
+abbrev pub with_latch : Mmc24 → (high fe : Bool) → Mmc24
+with_latch b high fe = cond high (record b { latch1_fe = fe }) (record b { latch0_fe = fe })
+
+abbrev pub turn_latch : (turns : Bool) → (name : ℕ) → (fe : Bool) → Bool
+turn_latch turns name fe = cond (leb 253 name && not (eqb name 255) && turns) (eqb name 254) fe
+
+abbrev pub banks_step :
+  (ciram : List ℕ) → Arrangement → (chr : List ℕ) → Banks → (v : ℕ) → (fe : Bool) → (Column × Bool)
+banks_step ciram way chr all v fe =
+  let name = get_or ciram (ciram_index way (nt_addr v)) 0 in
+  let attr = get_or ciram (ciram_index way (at_addr v)) 0 in
+  let base = cond fe all.fe all.fd in
+  let at = base + name * 16 + v / 4096 % 8 in
+  ((name, attr, get_or chr at 0, get_or chr (at + 8) 0), turn_latch all.turns name fe)
+
+abbrev pub banks_fe :
+  (ciram : List ℕ) → Arrangement → (chr : List ℕ) → Banks → (v n : ℕ) → (fe : Bool) → Bool
+banks_fe _ _ _ _ _ zero fe = fe
+banks_fe ciram way chr all v (suc n) fe =
+  (banks_step ciram way chr all (v + n) (banks_fe ciram way chr all v n fe)).1
+
+abbrev pub banks_col :
+  (ciram : List ℕ) → Arrangement → (chr : List ℕ) → Banks → (v i : ℕ) → (fe : Bool) → Column
+banks_col ciram way chr all v i fe =
+  (banks_step ciram way chr all (v + i) (banks_fe ciram way chr all v i fe)).0
+
+abbrev pub Filled32 : Ppu → Brought → List ℕ → Type 0
+Filled32 p ks codes = Cart → Laid (given_tile p ks) 32 codes
+
+abbrev pub RunLaid :
+  (ciram : List ℕ) → Arrangement → (chr : List ℕ) → Banks → (v first count : ℕ) → (fe : Bool) →
+  (old new : List ℕ) → Type 0
+RunLaid ciram way chr all v first count fe old new =
+  (j : ℕ) →
+  (j < 8 * (first + 2) → at new j ≡ at old j)
+  × (8 * (first + 2) ≤ j → j < 8 * (first + 2 + count) →
+      let i = j / 8 - (first + 2) in
+      let col = banks_col ciram way chr all v i fe in
+      at new j ≡ column_code col.2 col.3 (column_colors col.1 (v + i) (v + i)) (j % 8))
 
 -- ============================================================================
 -- A read that turns no latch
@@ -163,6 +232,9 @@ clear-second at other =
   , beside 8152 8159 (at + 8) (far 8152 8159 253 (inl refl) (λ x y. omega (x, y)))
   , beside 8168 8175 (at + 8) (far 8168 8175 254 (inr refl) (λ x y. omega (x, y))))
 
+pub turn_idle : (b : Mmc24) (at : ℕ) → Unturned (at / 16 % 256) → mmc24_ppu_read_latch b (at + 8) ≡ b
+turn_idle b at other = latch_still b (at + 8) (clear-second at other)
+
 -- ============================================================================
 -- What the reads bring
 -- ============================================================================
@@ -234,13 +306,14 @@ row_values c b at ciram whole low small =
   )
 
 -- ============================================================================
--- A tile
+-- Any tile and any sprite row (turning or not)
 -- ============================================================================
 
-tile-onto : (v ctrl : ℕ) (ciram : List ℕ) (c : Cart) (b : Mmc24) → Banked4 c →
-  Unturned (name24 b ciram (nt_addr v)) → name24 b ciram (nt_addr v) < 256 →
-  (latched_answers b v ctrl c.rom.chr ciram, onto c b) ≡ column_from v ctrl ciram (onto c b)
-tile-onto v ctrl ciram c b whole other small =
+tile_onto_any : (v ctrl : ℕ) (ciram : List ℕ) (c : Cart) (b : Mmc24) → Banked4 c →
+  name24 b ciram (nt_addr v) < 256 →
+  let r = tile_step24 b v ctrl c.rom.chr ciram in
+  (r.0, onto c r.1) ≡ column_from v ctrl ciram (onto c b)
+tile_onto_any v ctrl ciram c b whole small =
   let k : Cart = onto c b in
   let a1 : ℕ = nt_addr v in
   let a2 : ℕ = at_addr v in
@@ -251,45 +324,40 @@ tile-onto v ctrl ciram c b whole other small =
   let r2 = colours_at v in
   let r3 = rows_at v ctrl name small in
   let low8 : at + 8 < 8192 = omega (r3.0, r3.1) in
-  let turns : Unturned (at / 16 % 256) = subst Unturned (sym r3.2) other in
   let rows = row_values c b at ciram whole r3.0 r3.1 in
   let bus3 : bit_and at 16383 ≡ at = fits_bus at (omega (r3.0)) in
   let bus4 : bit_and ((at + 8) % 65536) 16383 ≡ at + 8 =
     ap (λ (y : ℕ). bit_and y 16383) (omega (low8)) ∙ fits_bus (at + 8) (omega (low8)) in
   let lo : ℕ = row_byte c.rom.chr 4096 bank at 0 in
   let hi : ℕ = row_byte c.rom.chr 4096 bank at 8 in
+  let b1 : Mmc24 = mmc24_ppu_read_latch b (at + 8) in
   let g1 : (name, k) ≡ fetched a1 ciram k = λ i.
     (sym (value_name c b a1 ciram whole.0 r1.0 r1.1) i, sym (still c b a1 (clear-names a1 r1.0)) i) in
   let g2 : (name24 b ciram a2, k) ≡ fetched a2 ciram k = λ i.
     (sym (value_name c b a2 ciram whole.0 r2.0 r2.1) i, sym (still c b a2 (clear-names a2 r2.0)) i) in
   let g3 : (lo, k) ≡ fetched (bit_and at 16383) ciram k =
     (λ i. (sym rows.0 i, sym (still c b at (clear-first at r3.1)) i)) ∙ (λ i. fetched (sym bus3 i) ciram k) in
-  let g4 : (hi, k) ≡ fetched (bit_and ((at + 8) % 65536) 16383) ciram k =
-    (λ i. (sym rows.1 i, sym (still c b (at + 8) (clear-second at turns)) i))
-    ∙ (λ i. fetched (sym bus4 i) ciram k) in
-  column_got v ctrl ciram k k k k k name (name24 b ciram a2) at lo hi g1 g2 refl g3 g4
+  let g4 : (hi, onto c b1) ≡ fetched (bit_and ((at + 8) % 65536) 16383) ciram k =
+    (λ i. (sym rows.1 i, onto c b1)) ∙ (λ i. fetched (sym bus4 i) ciram k) in
+  column_got v ctrl ciram k k k k (onto c b1) name (name24 b ciram a2) at lo hi g1 g2 refl g3 g4
 
--- The tile at `v` in one piece is what its four reads bring, and they leave the cartridge alone.
-pub latched_in_turns : (v ctrl : ℕ) (ciram : List ℕ) (c : Cart) → LatchedTile v ciram c →
-  (latched_bytes v ctrl ciram c).0 < 256 → (latched_bytes v ctrl ciram c, c) ≡ column_from v ctrl ciram c
-latched_in_turns v ctrl ciram c h small =
-  let b : Mmc24 = h.0 in
-  let is : c ≡ onto c b = λ i. record c { board = h.1 i } in
-  let name : name24 b ciram (nt_addr v) < 256 =
-    subst (λ (z : Cart). (latched_bytes v ctrl ciram z).0 < 256) is small in
-  subst (λ (z : Cart). (latched_bytes v ctrl ciram z, z) ≡ column_from v ctrl ciram z) (sym is)
-    (tile-onto v ctrl ciram c b h.2 h.3 name)
+pub turning_tile_in_turns :
+  (v ctrl : ℕ) (ciram : List ℕ) (c : Cart) (b : Mmc24) →
+  c.board ≡ Board.Mmc24 b → Banked4 c → name24 b ciram (nt_addr v) < 256 →
+  let r = tile_step24 b v ctrl c.rom.chr ciram in
+  (r.0, record c { board = Board.Mmc24 r.1 }) ≡ column_from v ctrl ciram c
+turning_tile_in_turns v ctrl ciram c b hb whole small =
+  let is : c ≡ onto c b = λ i. record c { board = hb i } in
+  tile_onto_any v ctrl ciram c b whole small ∙ ap (column_from v ctrl ciram) (sym is)
 
--- ============================================================================
--- A sprite
--- ============================================================================
-
-sprite-onto : (v i at : ℕ) (q : Ppu) (c : Cart) (b : Mmc24) → at ≡ sprite_addr q (entry_of q i) → Banked4 c →
-  at < 8192 → at % 16 < 8 → Unturned (at / 16 % 256) →
+sprite-onto-any : (v i at : ℕ) (q : Ppu) (c : Cart) (b : Mmc24) → at ≡ sprite_addr q (entry_of q i) →
+  Banked4 c → at < 8192 → at % 16 < 8 →
   let bank = mmc24_chr_bank b at in
   let r = sprite_fetch v q.v (sight q) i (onto c b) in
-  (row_byte c.rom.chr 4096 bank at 0 ≡ r.0.1) × (row_byte c.rom.chr 4096 bank at 8 ≡ r.0.2) × (onto c b ≡ r.1)
-sprite-onto v i at q c b place whole low small other =
+  (row_byte c.rom.chr 4096 bank at 0 ≡ r.0.1)
+  × (row_byte c.rom.chr 4096 bank at 8 ≡ r.0.2)
+  × (onto c (mmc24_ppu_read_latch b (at + 8)) ≡ r.1)
+sprite-onto-any v i at q c b place whole low small =
   let k : Cart = onto c b in
   let ciram : List ℕ = q.ciram in
   let u : ℕ = held_v q.v v i in
@@ -306,25 +374,677 @@ sprite-onto v i at q c b place whole low small other =
   let unused : ℕ = cart_ppu_read_val k a2 ciram in
   let lo : ℕ = row_byte c.rom.chr 4096 bank at 0 in
   let hi : ℕ = row_byte c.rom.chr 4096 bank at 8 in
+  let b1 : Mmc24 = mmc24_ppu_read_latch b (at + 8) in
   let g0 : k ≡ cart_ppu_read_state k (bit_and a1 16383) =
     sym (still c b a1 (clear-names a1 r1.0)) ∙ (λ j. cart_ppu_read_state k (sym bus1 j)) in
   let g1 : (unused, k) ≡ fetched a2 ciram k = λ j. (unused, sym (still c b a2 (clear-names a2 r2.0)) j) in
   let g2 : (lo, k) ≡ fetched (bit_and at 16383) ciram k =
     (λ j. (sym rows.0 j, sym (still c b at (clear-first at small)) j)) ∙ (λ j. fetched (sym bus3 j) ciram k) in
-  let g3 : (hi, k) ≡ fetched (bit_and (at + 8) 16383) ciram k =
-    (λ j. (sym rows.1 j, sym (still c b (at + 8) (clear-second at other)) j))
-    ∙ (λ j. fetched (sym bus4 j) ciram k) in
-  sprite_got v i q k k k k k k (nt_addr u) a2 a1 at unused lo hi refl refl refl refl g0 g1 place g2 g3
+  let g3 : (hi, onto c b1) ≡ fetched (bit_and (at + 8) 16383) ciram k =
+    (λ j. (sym rows.1 j, onto c b1)) ∙ (λ j. fetched (sym bus4 j) ciram k) in
+  sprite_got v i q k k k k k (onto c b1) (nt_addr u) a2 a1 at unused lo hi refl refl refl refl g0 g1 place g2 g3
 
--- Sprite `i`, whose row is at `at`, in one piece is what its four reads bring, and they leave the cartridge alone.
-pub latched_sprite : (v i at : ℕ) (q : Ppu) (c : Cart) → at ≡ sprite_addr q (entry_of q i) → LatchedRow at c →
+pub turning_sprite : (v i at : ℕ) (q : Ppu) (c : Cart) → at ≡ sprite_addr q (entry_of q i) → Ready24 c →
+  at < 8192 → at % 16 < 8 →
   let r = sprite_fetch v q.v (sight q) i c in
-  (latched_byte at 0 c ≡ r.0.1) × (latched_byte at 8 c ≡ r.0.2) × (c ≡ r.1)
-latched_sprite v i at q c place h =
+  (latched_byte at 0 c ≡ r.0.1) × (latched_byte at 8 c ≡ r.0.2) × (turned_row at c ≡ r.1)
+turning_sprite v i at q c place h low small =
   let b : Mmc24 = h.0 in
   let is : c ≡ onto c b = λ j. record c { board = h.1 j } in
   subst
     (λ (z : Cart).
       let r = sprite_fetch v q.v (sight q) i z in
-      (latched_byte at 0 z ≡ r.0.1) × (latched_byte at 8 z ≡ r.0.2) × (z ≡ r.1))
-    (sym is) (sprite-onto v i at q c b place h.2 h.3 h.4 h.5)
+      (latched_byte at 0 z ≡ r.0.1) × (latched_byte at 8 z ≡ r.0.2) × (turned_row at z ≡ r.1))
+    (sym is) (sprite-onto-any v i at q c b place h.2 low small)
+
+-- ============================================================================
+-- Induction over columns on `Mmc24`
+-- ============================================================================
+
+pub columns_onto :
+  (v ctrl : ℕ) (ciram : List ℕ) (n : ℕ) (c : Cart) (b : Mmc24) →
+  Banked4 c → ByteList ciram →
+  (onto c (columns_board v ctrl c.rom.chr ciram n b) ≡ columns_cart v ctrl ciram n (onto c b))
+  × ((i : ℕ) → i < n →
+      (tile_step24 (columns_board v ctrl c.rom.chr ciram i b) (right_of v i) ctrl c.rom.chr ciram).0
+      ≡ (column_from (right_of v i) ctrl ciram (columns_cart v ctrl ciram i (onto c b))).0)
+columns_onto v ctrl ciram zero c b _ _ =
+  (sym (columns_cart_none v ctrl ciram (onto c b)), λ _ h. absurd (omega (h)))
+columns_onto v ctrl ciram (suc n) c b whole names =
+  let ih = columns_onto v ctrl ciram n c b whole names in
+  let bn : Mmc24 = columns_board v ctrl c.rom.chr ciram n b in
+  let w : ℕ = right_of v n in
+  let step = tile_onto_any w ctrl ciram c bn whole (names (ciram_index (mmc24_arrangement bn) (nt_addr w))) in
+  let from : Cart → (Column × Cart) = column_from w ctrl ciram in
+  let moved : (tile_step24 bn w ctrl c.rom.chr ciram).0 ≡ (from (columns_cart v ctrl ciram n (onto c b))).0 =
+    (λ j. (step j).0) ∙ ap (λ (k : Cart). (from k).0) ih.0 in
+  let next_c : onto c (columns_board v ctrl c.rom.chr ciram (suc n) b)
+      ≡ columns_cart v ctrl ciram (suc n) (onto c b) =
+    (λ j. (step j).1) ∙ ap (λ (k : Cart). (from k).1) ih.0 ∙ sym (columns_cart_next v ctrl ciram n (onto c b)) in
+  ( next_c
+  , λ i hi.
+      elim_bool (ltb i n)
+        (λ e. ih.1 i ((ltb-eq-true_iff i n).0 e))
+        (λ e.
+          let same : n ≡ i = omega (hi, (ltb-eq-false_iff i n).0 e) in
+          subst
+            (λ (m : ℕ).
+              (tile_step24 (columns_board v ctrl c.rom.chr ciram m b) (right_of v m) ctrl c.rom.chr ciram).0
+              ≡ (column_from (right_of v m) ctrl ciram (columns_cart v ctrl ciram m (onto c b))).0)
+            same moved)
+  )
+
+-- ============================================================================
+-- Nametable indexing, bank starts, and `RunLaid` helpers
+-- ============================================================================
+
+pub bank_start_fit : (len bank : ℕ) → 0 < len → len % 4096 ≡ 0 → bank_offset len 4096 bank 0 + 4096 ≤ len
+bank_start_fit len bank some whole =
+  let banks : ℕ = len / 4096 in
+  let many : 0 < banks = omega (some, whole) in
+  let full : eqb banks 0 ≡ false = eqb_no banks 0 (λ e. omega (e, many)) in
+  let nomod = bank_offset_no_mod len 4096 bank 0 omega many in
+  let base_eq : bank_offset len 4096 bank 0 ≡ (bank % banks) * 4096 =
+    (λ i. cond (full i) (0 % len) (((bank % banks) * 4096 + bit_and 0 4095) % len))
+    ∙ nomod ∙ omega in
+  omega (base_eq, bank_base_le len 4096 bank many)
+
+pub ciram_index_small : (way : Arrangement) (a : ℕ) → ciram_index way a < 2048
+ciram_index_small way a =
+  let nt = (a / 1024) % 4 in
+  let within = a % 1024 in
+  elim way as (λ w. ciram_index w a < 2048) [
+    Arrangement.Horizontal ↦ cond_holds (λ x. x < 2048) (ltb nt 2) within (1024 + within) omega omega
+    | Arrangement.Vertical ↦ cond_holds (λ x. x < 2048) (eqb (nt % 2) 0) within (1024 + within) omega omega
+    | Arrangement.SingleLower ↦ omega
+    | Arrangement.SingleUpper ↦ omega
+    | Arrangement.FourScreen ↦ cond_holds (λ x. x < 2048) (eqb (nt % 2) 0) within (1024 + within) omega omega
+  ]
+
+ciram-in-page : (way : Arrangement) (a d : ℕ) → a % 1024 + d < 1024 → ciram_index way (a + d) ≡ ciram_index way a + d
+ciram-in-page way a d h =
+  let nt_eq : (a + d) / 1024 % 4 ≡ a / 1024 % 4 = omega (h) in
+  let off_eq : (a + d) % 1024 ≡ a % 1024 + d = omega (h) in
+  let add_cond : (t : Bool) (x y : ℕ) → cond t (x + d) (y + d) ≡ cond t x y + d = λ t x y.
+    elim_bool t
+      (λ e. subst (λ b. cond b (x + d) (y + d) ≡ cond b x y + d) (sym e) refl)
+      (λ e. subst (λ b. cond b (x + d) (y + d) ≡ cond b x y + d) (sym e) refl) in
+  elim way as (λ w. ciram_index w (a + d) ≡ ciram_index w a + d) [
+    Arrangement.Horizontal ↦
+      (λ i. cond (ltb (nt_eq i) 2) (off_eq i) (1024 + off_eq i))
+      ∙ ap (λ y. cond (ltb (a / 1024 % 4) 2) (a % 1024 + d) y) omega
+      ∙ add_cond (ltb (a / 1024 % 4) 2) (a % 1024) (1024 + a % 1024)
+    | Arrangement.Vertical ↦
+      (λ i. cond (eqb (nt_eq i % 2) 0) (off_eq i) (1024 + off_eq i))
+      ∙ ap (λ y. cond (eqb (a / 1024 % 4 % 2) 0) (a % 1024 + d) y) omega
+      ∙ add_cond (eqb (a / 1024 % 4 % 2) 0) (a % 1024) (1024 + a % 1024)
+    | Arrangement.SingleLower ↦ off_eq
+    | Arrangement.SingleUpper ↦ ap (λ y. 1024 + y) off_eq ∙ omega
+    | Arrangement.FourScreen ↦
+      (λ i. cond (eqb (nt_eq i % 2) 0) (off_eq i) (1024 + off_eq i))
+      ∙ ap (λ y. cond (eqb (a / 1024 % 4 % 2) 0) (a % 1024 + d) y) omega
+      ∙ add_cond (eqb (a / 1024 % 4 % 2) 0) (a % 1024) (1024 + a % 1024)
+  ]
+
+pub ciram_names_beside :
+  (way : Arrangement) (v i : ℕ) → v % 32 + i < 32 →
+  ciram_index way (nt_addr (v + i)) ≡ ciram_index way (nt_addr v) + i
+ciram_names_beside way v i h =
+  let eq_a : nt_addr (v + i) ≡ nt_addr v + i = omega (name_sum (v + i), name_sum v, h) in
+  let in_p : nt_addr v % 1024 + i < 1024 = omega (name_sum v, h) in
+  ap (ciram_index way) eq_a ∙ ciram-in-page way (nt_addr v) i in_p
+
+pub ciram_attrs_beside :
+  (way : Arrangement) (v i : ℕ) → v < 32768 → v % 32 + i < 32 →
+  ciram_index way (at_addr (v + i)) ≡ ciram_index way (at_addr (bit_and v 32736)) + (bit_and v 31 + i) / 4
+ciram_attrs_beside way v i hv h =
+  let x : bit_and v 31 ≡ v % 32 = bit_and-two-pow-sub-one 5 v in
+  let row : bit_and v 32736 ≡ v / 32 * 32 = omega (bit_and_run v 32736, bit_and-zero v, hv) in
+  let from : at_addr (bit_and v 32736) ≡ at_addr (v / 32 * 32) = ap at_addr row in
+  let s1 = attr_sum (v + i) in
+  let s2 = attr_sum (v / 32 * 32) in
+  let d : ℕ = (bit_and v 31 + i) / 4 in
+  let eq_a : at_addr (v + i) ≡ at_addr (bit_and v 32736) + d = omega (from, s1, s2, x, h) in
+  let in_p : at_addr (bit_and v 32736) % 1024 + d < 1024 = omega (from, s2, x, h) in
+  ap (ciram_index way) eq_a ∙ ciram-in-page way (at_addr (bit_and v 32736)) d in_p
+
+pub run_laid_none :
+  (ciram : List ℕ) (way : Arrangement) (chr : List ℕ) (all : Banks) (v first : ℕ) (fe : Bool) (codes : List ℕ) →
+  RunLaid ciram way chr all v first 0 fe codes codes
+run_laid_none _ _ _ _ _ _ _ _ _ = (λ _. refl, λ a b. absurd (omega (a, b)))
+
+pub run_laid_next :
+  (ciram : List ℕ) (way : Arrangement) (chr : List ℕ) (all : Banks) (v first i : ℕ) (fe : Bool)
+  (old now new : List ℕ) (col : Column) (colors : ℕ) →
+  RunLaid ciram way chr all v first i fe old now →
+  col ≡ banks_col ciram way chr all v i fe →
+  colors ≡ column_colors col.1 (v + i) (v + i) →
+  Each new (over (8 * (first + i + 2)) (column_code col.2 col.3 colors) (at now)) →
+  RunLaid ciram way chr all v first (suc i) fe old new
+run_laid_next ciram way chr all v first i fe old now new col colors prev col_eq pal_eq put j =
+  let place : ℕ = 8 * (first + i + 2) in
+  ( λ low.
+      let lt : leb place j ≡ false = leb_no place j (omega (low)) in
+      put j ∙ (λ k. cond (lt k && ltb j (place + 8)) (column_code col.2 col.3 colors (j - place)) (at now j))
+      ∙ (prev j).0 low
+  , λ ge hi.
+      elim_bool (leb place j)
+        (λ e.
+          let past : place ≤ j = (leb-eq-true_iff place j).0 e in
+          let below : ltb j (place + 8) ≡ true = ltb_yes j (place + 8) (omega (hi)) in
+          let idx : i ≡ j / 8 - (first + 2) = omega (past, hi) in
+          let pix : j - place ≡ j % 8 = omega (past, hi) in
+          let c_eq : col ≡ banks_col ciram way chr all v (j / 8 - (first + 2)) fe =
+            col_eq ∙ ap (λ m. banks_col ciram way chr all v m fe) idx in
+          put j ∙ (λ k. cond (e k && below k) (column_code col.2 col.3 colors (j - place)) (at now j))
+          ∙ (λ k. column_code (c_eq k).2 (c_eq k).3
+              ((pal_eq ∙ (λ m. column_colors (c_eq m).1 (v + idx m) (v + idx m))) k) (pix k))
+        )
+        (λ e.
+          let before : j < place = (leb-eq-false_iff place j).0 e in
+          put j ∙ (λ k. cond (e k && ltb j (place + 8)) (column_code col.2 col.3 colors (j - place)) (at now j))
+          ∙ (prev j).1 ge (omega (before))
+        )
+  )
+
+-- ============================================================================
+-- Linking `banks_step` to `tile_step24` and stitching the two nametable runs
+-- ============================================================================
+
+latch-step-high :
+  (b : Mmc24) (fe : Bool) (name fine : ℕ) → name < 256 → fine < 8 →
+  let at = 4096 + name * 16 + fine in
+  mmc24_ppu_read_latch (with_latch b true fe) (at + 8)
+    ≡ with_latch b true (turn_latch (true || b.is_mmc4 || eqb fine 0) name fe)
+latch-step-high b fe name fine hn hf =
+  let a : ℕ = 4096 + name * 16 + fine + 8 in
+  let h0 : Beside 4056 4063 a = inr omega in
+  let h1 : Beside 4072 4079 a = inr omega in
+  let e1 : (leb 4056 a && leb a 4063) ≡ false = off-inside 4056 4063 a h0 in
+  let e2 : (leb 4072 a && leb a 4079) ≡ false = off-inside 4072 4079 a h1 in
+  let n1 : eqb a 4056 ≡ false = off-at 4056 4056 4063 a omega omega h0 in
+  let n2 : eqb a 4072 ≡ false = off-at 4072 4072 4079 a omega omega h1 in
+  let low_keep : (p q r s : Bool) → Bool = λ p q r s.
+    cond b.is_mmc4 (cond p false (cond q true b.latch0_fe)) (cond r false (cond s true b.latch0_fe)) in
+  let l0 : low_keep (leb 4056 a && leb a 4063) (leb 4072 a && leb a 4079) (eqb a 4056) (eqb a 4072) ≡ b.latch0_fe =
+    (λ i. low_keep (e1 i) (e2 i) (n1 i) (n2 i)) ∙ either-kind b.is_mmc4 b.latch0_fe in
+  let l1 : cond (leb 8152 a && leb a 8159) false (cond (leb 8168 a && leb a 8175) true fe)
+      ≡ turn_latch true name fe =
+    elim_bool (eqb name 253)
+      (λ fd.
+        let is253 : name ≡ 253 = (eqb-eq-true_iff name 253).0 fd in
+        let in_fd : (leb 8152 a && leb a 8159) ≡ true =
+          λ i. leb_yes 8152 a (omega (is253)) i && leb_yes a 8159 (omega (is253, hf)) i in
+        let ge253 : leb 253 name ≡ true = leb_yes 253 name (omega (is253)) in
+        let ne255 : eqb name 255 ≡ false = eqb_no name 255 (λ e. omega (e, is253)) in
+        let ne254 : eqb name 254 ≡ false = eqb_no name 254 (λ e. omega (e, is253)) in
+        (λ i. cond (in_fd i) false (cond (leb 8168 a && leb a 8175) true fe))
+        ∙ sym ((λ i. cond (ge253 i && not (ne255 i) && true) (ne254 i) fe)))
+      (λ nfd.
+        let ne253 : name ≢ 253 = (eqb-eq-false_iff name 253).0 nfd in
+        let out_fd : (leb 8152 a && leb a 8159) ≡ false =
+          off-inside 8152 8159 a (beside 8152 8159 a (λ le. omega (le, ne253, hf))) in
+        elim_bool (eqb name 254)
+          (λ feq.
+            let is254 : name ≡ 254 = (eqb-eq-true_iff name 254).0 feq in
+            let in_fe : (leb 8168 a && leb a 8175) ≡ true =
+              λ i. leb_yes 8168 a (omega (is254)) i && leb_yes a 8175 (omega (is254, hf)) i in
+            let ge253 : leb 253 name ≡ true = leb_yes 253 name (omega (is254)) in
+            let ne255 : eqb name 255 ≡ false = eqb_no name 255 (λ e. omega (e, is254)) in
+            (λ i. cond (out_fd i) false (cond (in_fe i) true fe))
+            ∙ sym ((λ i. cond (ge253 i && not (ne255 i) && true) (feq i) fe)))
+          (λ nfe.
+            let ne254 : name ≢ 254 = (eqb-eq-false_iff name 254).0 nfe in
+            let out_fe : (leb 8168 a && leb a 8175) ≡ false =
+              off-inside 8168 8175 a (beside 8168 8175 a (λ le. omega (le, ne254, hf))) in
+            let off_t : (leb 253 name && not (eqb name 255)) ≡ false =
+              elim_bool (leb 253 name)
+                (λ ge.
+                  let is255 : name ≡ 255 = omega ((leb-eq-true_iff 253 name).0 ge, hn, ne253, ne254) in
+                  let eq255 : eqb name 255 ≡ true = eqb_yes name 255 is255 in
+                  (λ i. ge i && not (eq255 i)))
+                (λ lt. λ i. lt i && not (eqb name 255)) in
+            (λ i. cond (out_fd i) false (cond (out_fe i) true fe))
+            ∙ sym (λ i. cond (off_t i && true) (eqb name 254) fe))) in
+  λ i. record b { latch0_fe = l0 i; latch1_fe = l1 i }
+
+latch-step-low :
+  (b : Mmc24) (fe : Bool) (name fine : ℕ) → name < 256 → fine < 8 →
+  let at = name * 16 + fine in
+  mmc24_ppu_read_latch (with_latch b false fe) (at + 8)
+    ≡ with_latch b false (turn_latch (b.is_mmc4 || eqb fine 0) name fe)
+latch-step-low b fe name fine hn hf =
+  let a : ℕ = name * 16 + fine + 8 in
+  let h2 : Beside 8152 8159 a = inl (omega (hn, hf)) in
+  let h3 : Beside 8168 8175 a = inl (omega (hn, hf)) in
+  let e3 : (leb 8152 a && leb a 8159) ≡ false = off-inside 8152 8159 a h2 in
+  let e4 : (leb 8168 a && leb a 8175) ≡ false = off-inside 8168 8175 a h3 in
+  let l1 : cond (leb 8152 a && leb a 8159) false (cond (leb 8168 a && leb a 8175) true b.latch1_fe) ≡ b.latch1_fe =
+    λ i. cond (e3 i) false (cond (e4 i) true b.latch1_fe) in
+  let l0 : cond b.is_mmc4
+        (cond (leb 4056 a && leb a 4063) false (cond (leb 4072 a && leb a 4079) true fe))
+        (cond (eqb a 4056) false (cond (eqb a 4072) true fe))
+      ≡ turn_latch (b.is_mmc4 || eqb fine 0) name fe =
+    elim_bool b.is_mmc4
+      (λ m4.
+        let body : cond (leb 4056 a && leb a 4063) false (cond (leb 4072 a && leb a 4079) true fe)
+            ≡ turn_latch true name fe =
+          elim_bool (eqb name 253)
+            (λ fd.
+              let is253 : name ≡ 253 = (eqb-eq-true_iff name 253).0 fd in
+              let in_fd : (leb 4056 a && leb a 4063) ≡ true =
+                λ i. leb_yes 4056 a (omega (is253)) i && leb_yes a 4063 (omega (is253, hf)) i in
+              let ge253 : leb 253 name ≡ true = leb_yes 253 name (omega (is253)) in
+              let ne255 : eqb name 255 ≡ false = eqb_no name 255 (λ e. omega (e, is253)) in
+              let ne254 : eqb name 254 ≡ false = eqb_no name 254 (λ e. omega (e, is253)) in
+              (λ i. cond (in_fd i) false (cond (leb 4072 a && leb a 4079) true fe))
+              ∙ sym ((λ i. cond (ge253 i && not (ne255 i) && true) (ne254 i) fe)))
+            (λ nfd.
+              let ne253 : name ≢ 253 = (eqb-eq-false_iff name 253).0 nfd in
+              let out_fd : (leb 4056 a && leb a 4063) ≡ false =
+                off-inside 4056 4063 a (beside 4056 4063 a (λ le. omega (le, ne253, hf))) in
+              elim_bool (eqb name 254)
+                (λ feq.
+                  let is254 : name ≡ 254 = (eqb-eq-true_iff name 254).0 feq in
+                  let in_fe : (leb 4072 a && leb a 4079) ≡ true =
+                    λ i. leb_yes 4072 a (omega (is254)) i && leb_yes a 4079 (omega (is254, hf)) i in
+                  let ge253 : leb 253 name ≡ true = leb_yes 253 name (omega (is254)) in
+                  let ne255 : eqb name 255 ≡ false = eqb_no name 255 (λ e. omega (e, is254)) in
+                  (λ i. cond (out_fd i) false (cond (in_fe i) true fe))
+                  ∙ sym ((λ i. cond (ge253 i && not (ne255 i) && true) (feq i) fe)))
+                (λ nfe.
+                  let ne254 : name ≢ 254 = (eqb-eq-false_iff name 254).0 nfe in
+                  let out_fe : (leb 4072 a && leb a 4079) ≡ false =
+                    off-inside 4072 4079 a (beside 4072 4079 a (λ le. omega (le, ne254, hf))) in
+                  let off_t : (leb 253 name && not (eqb name 255)) ≡ false =
+                    elim_bool (leb 253 name)
+                      (λ ge.
+                        let is255 : name ≡ 255 = omega ((leb-eq-true_iff 253 name).0 ge, hn, ne253, ne254) in
+                        let eq255 : eqb name 255 ≡ true = eqb_yes name 255 is255 in
+                        (λ i. ge i && not (eq255 i)))
+                      (λ lt. λ i. lt i && not (eqb name 255)) in
+                  (λ i. cond (out_fd i) false (cond (out_fe i) true fe))
+                  ∙ sym (λ i. cond (off_t i && true) (eqb name 254) fe))) in
+        (λ i. cond (m4 i)
+          (cond (leb 4056 a && leb a 4063) false (cond (leb 4072 a && leb a 4079) true fe))
+          (cond (eqb a 4056) false (cond (eqb a 4072) true fe)))
+        ∙ body
+        ∙ sym (λ i. turn_latch (m4 i || eqb fine 0) name fe))
+      (λ m2.
+        let body : cond (eqb a 4056) false (cond (eqb a 4072) true fe)
+            ≡ turn_latch (eqb fine 0) name fe =
+          elim_bool (eqb fine 0)
+            (λ f0.
+              let is0 : fine ≡ 0 = (eqb-eq-true_iff fine 0).0 f0 in
+              elim_bool (eqb name 253)
+                (λ fd.
+                  let is253 : name ≡ 253 = (eqb-eq-true_iff name 253).0 fd in
+                  let a1 : eqb a 4056 ≡ true = eqb_yes a 4056 (omega (is253, is0)) in
+                  let ge253 : leb 253 name ≡ true = leb_yes 253 name (omega (is253)) in
+                  let ne255 : eqb name 255 ≡ false = eqb_no name 255 (λ e. omega (e, is253)) in
+                  let ne254 : eqb name 254 ≡ false = eqb_no name 254 (λ e. omega (e, is253)) in
+                  (λ i. cond (a1 i) false (cond (eqb a 4072) true fe))
+                  ∙ sym (λ i. cond (ge253 i && not (ne255 i) && f0 i) (ne254 i) fe))
+                (λ nfd.
+                  let ne253 : name ≢ 253 = (eqb-eq-false_iff name 253).0 nfd in
+                  let a1 : eqb a 4056 ≡ false = eqb_no a 4056 (λ e. omega (e, ne253, is0)) in
+                  elim_bool (eqb name 254)
+                    (λ feq.
+                      let is254 : name ≡ 254 = (eqb-eq-true_iff name 254).0 feq in
+                      let a2 : eqb a 4072 ≡ true = eqb_yes a 4072 (omega (is254, is0)) in
+                      let ge253 : leb 253 name ≡ true = leb_yes 253 name (omega (is254)) in
+                      let ne255 : eqb name 255 ≡ false = eqb_no name 255 (λ e. omega (e, is254)) in
+                      (λ i. cond (a1 i) false (cond (a2 i) true fe))
+                      ∙ sym (λ i. cond (ge253 i && not (ne255 i) && f0 i) (feq i) fe))
+                    (λ nfe.
+                      let ne254 : name ≢ 254 = (eqb-eq-false_iff name 254).0 nfe in
+                      let a2 : eqb a 4072 ≡ false = eqb_no a 4072 (λ e. omega (e, ne254, is0)) in
+                      let off_t : (leb 253 name && not (eqb name 255)) ≡ false =
+                        elim_bool (leb 253 name)
+                          (λ ge.
+                            let is255 : name ≡ 255 = omega ((leb-eq-true_iff 253 name).0 ge, hn, ne253, ne254) in
+                            let eq255 : eqb name 255 ≡ true = eqb_yes name 255 is255 in
+                            (λ i. ge i && not (eq255 i)))
+                          (λ lt. λ i. lt i && not (eqb name 255)) in
+                      (λ i. cond (a1 i) false (cond (a2 i) true fe))
+                      ∙ sym (λ i. cond (off_t i && f0 i) (eqb name 254) fe))))
+            (λ nf0.
+              let posf : fine ≢ 0 = (eqb-eq-false_iff fine 0).0 nf0 in
+              let a1 : eqb a 4056 ≡ false = eqb_no a 4056 (λ e. omega (e, posf, hf)) in
+              let a2 : eqb a 4072 ≡ false = eqb_no a 4072 (λ e. omega (e, posf, hf)) in
+              (λ i. cond (a1 i) false (cond (a2 i) true fe))
+              ∙ sym ((λ i. cond (leb 253 name && not (eqb name 255) && nf0 i) (eqb name 254) fe)
+                     ∙ (λ i. cond (and_false (leb 253 name && not (eqb name 255)) i) (eqb name 254) fe))) in
+        (λ i. cond (m2 i)
+          (cond (leb 4056 a && leb a 4063) false (cond (leb 4072 a && leb a 4079) true fe))
+          (cond (eqb a 4056) false (cond (eqb a 4072) true fe)))
+        ∙ body
+        ∙ sym (λ i. turn_latch (m2 i || eqb fine 0) name fe)) in
+  λ i. record b { latch0_fe = l0 i; latch1_fe = l1 i }
+
+latch-step :
+  (b : Mmc24) (high fe : Bool) (name fine : ℕ) → name < 256 → fine < 8 →
+  let at = cond high 4096 0 + name * 16 + fine in
+  mmc24_ppu_read_latch (with_latch b high fe) (at + 8)
+    ≡ with_latch b high (turn_latch (high || b.is_mmc4 || eqb fine 0) name fe)
+latch-step b true fe name fine hn hf = latch-step-high b fe name fine hn hf
+latch-step b false fe name fine hn hf =
+  let z : 0 + name * 16 + fine + 8 ≡ name * 16 + fine + 8 = omega in
+  ap (mmc24_ppu_read_latch (with_latch b false fe)) z ∙ latch-step-low b fe name fine hn hf
+
+pub tile_row_sum :
+  (w ctrl name : ℕ) → name < 256 →
+  tile_row w ctrl name ≡ cond (not (eqb (bit_and ctrl 16) 0)) 4096 0 + name * 16 + w / 4096 % 8
+tile_row_sum w ctrl name hn =
+  let high : Bool = not (eqb (bit_and ctrl 16) 0) in
+  let f : ℕ = w / 4096 % 8 in
+  let e1 : (name * 16) % 65536 ≡ name * 16 = omega (hn) in
+  let e2 : bit_and (w / 4096) 7 ≡ f = bit_and-two-pow-sub-one 3 (w / 4096) in
+  let t_eq : (h : Bool) → bit_or (bit_or (cond h 4096 0) (name * 16)) f ≡ cond h 4096 0 + name * 16 + f = λ h.
+    elim h as (λ u. bit_or (bit_or (cond u 4096 0) (name * 16)) f ≡ cond u 4096 0 + name * 16 + f) [
+      true ↦
+        let p1 : bit_or (1 * 2 ^ 12) (name * 16) ≡ 1 * 2 ^ 12 + name * 16 =
+          mul-two-pow-bit_or 12 1 (name * 16) (omega (hn)) in
+        let p2 : 4096 + name * 16 ≡ (256 + name) * 16 = omega in
+        ap (λ x. bit_or x f) (p1 ∙ p2) ∙ mul-two-pow-bit_or 4 (256 + name) f omega ∙ omega
+      | false ↦
+        let p1 : bit_or (0 * 2 ^ 12) (name * 16) ≡ 0 * 2 ^ 12 + name * 16 =
+          mul-two-pow-bit_or 12 0 (name * 16) (omega (hn)) in
+        let p2 : 0 + name * 16 ≡ name * 16 = omega in
+        ap (λ x. bit_or x f) (p1 ∙ p2) ∙ mul-two-pow-bit_or 4 name f omega ∙ omega
+    ] in
+  (λ i. bit_or (bit_or (cond high 4096 0) (e1 i)) (e2 i)) ∙ t_eq high
+
+bank-offset-shift :
+  (len bank a : ℕ) → 0 < len → len % 4096 ≡ 0 →
+  bank_offset len 4096 bank a ≡ bank_offset len 4096 bank 0 + a % 4096
+bank-offset-shift len bank a some whole =
+  let banks : ℕ = len / 4096 in
+  let many : 0 < banks = omega (some, whole) in
+  let full : eqb banks 0 ≡ false = eqb_no banks 0 (λ e. omega (e, many)) in
+  let low_a : bit_and a 4095 ≡ a % 4096 = bit_and-two-pow-sub-one 12 a in
+  let nm_a = bank_offset_no_mod len 4096 bank a omega many in
+  let nm_0 = bank_offset_no_mod len 4096 bank 0 omega many in
+  let lhs : bank_offset len 4096 bank a ≡ (bank % banks) * 4096 + a % 4096 =
+    (λ i. cond (full i) (a % len) (((bank % banks) * 4096 + bit_and a 4095) % len))
+    ∙ nm_a ∙ ap (λ r. (bank % banks) * 4096 + r) low_a in
+  let rhs : bank_offset len 4096 bank 0 ≡ (bank % banks) * 4096 =
+    (λ i. cond (full i) (0 % len) (((bank % banks) * 4096 + bit_and 0 4095) % len))
+    ∙ nm_0 ∙ omega in
+  lhs ∙ ap (λ x. x + a % 4096) (sym rhs)
+
+banks-step-is :
+  (b : Mmc24) (chr ciram : List ℕ) (ctrl v w : ℕ) (fe : Bool) →
+  0 < length chr → length chr % 4096 ≡ 0 → w / 4096 % 8 ≡ v / 4096 % 8 → ByteList ciram →
+  let high = not (eqb (bit_and ctrl 16) 0) in
+  let all = banks_of b (length chr) high (v / 4096 % 8) in
+  let s = banks_step ciram (mmc24_arrangement b) chr all w fe in
+  tile_step24 (with_latch b high fe) w ctrl chr ciram ≡ (s.0, with_latch b high s.1)
+banks-step-is b chr ciram ctrl v w fe some whole same_f names =
+  let high : Bool = not (eqb (bit_and ctrl 16) 0) in
+  let way : Arrangement = mmc24_arrangement b in
+  let b' : Mmc24 = with_latch b high fe in
+  let all : Banks = banks_of b (length chr) high (v / 4096 % 8) in
+  let way_eq : mmc24_arrangement b' ≡ way =
+    elim high as (λ h. mmc24_arrangement (with_latch b h fe) ≡ way) [ true ↦ refl | false ↦ refl ] in
+  let name : ℕ = get_or ciram (ciram_index way (nt_addr w)) 0 in
+  let attr : ℕ = get_or ciram (ciram_index way (at_addr w)) 0 in
+  let hn : name < 256 = names (ciram_index way (nt_addr w)) in
+  let name_eq : name24 b' ciram (nt_addr w) ≡ name = ap (λ u. get_or ciram (ciram_index u (nt_addr w)) 0) way_eq in
+  let attr_eq : name24 b' ciram (at_addr w) ≡ attr = ap (λ u. get_or ciram (ciram_index u (at_addr w)) 0) way_eq in
+  let fine : ℕ = w / 4096 % 8 in
+  let at : ℕ = tile_row w ctrl name in
+  let at_sum : at ≡ cond high 4096 0 + name * 16 + fine = tile_row_sum w ctrl name hn in
+  let at_mod : at % 4096 ≡ name * 16 + fine =
+    ap (λ x. x % 4096) at_sum
+    ∙ elim high as (λ h. (cond h 4096 0 + name * 16 + fine) % 4096 ≡ name * 16 + fine) [
+        true ↦ omega (hn)
+        | false ↦ omega (hn)
+      ] in
+  let bank : ℕ = cond fe (cond high b.chr1_fe b.chr0_fe) (cond high b.chr1_fd b.chr0_fd) in
+  let bank_eq : mmc24_chr_bank b' at ≡ bank =
+    elim high as (λ h. (a : ℕ) → a ≡ cond h 4096 0 + name * 16 + fine →
+        mmc24_chr_bank (with_latch b h fe) a ≡ cond fe (cond h b.chr1_fe b.chr0_fe) (cond h b.chr1_fd b.chr0_fd)) [
+      true ↦ λ a ha.
+        let ge : ltb a 4096 ≡ false = ltb_no a 4096 (omega (ha)) in
+        λ i. cond (ge i) (cond b.latch0_fe b.chr0_fe b.chr0_fd) (cond fe b.chr1_fe b.chr1_fd)
+      | false ↦ λ a ha.
+        let lt : ltb a 4096 ≡ true = ltb_yes a 4096 (omega (ha, hn)) in
+        λ i. cond (lt i) (cond fe b.chr0_fe b.chr0_fd) (cond b.latch1_fe b.chr1_fe b.chr1_fd)
+    ] at at_sum in
+  let base_eq : bank_offset (length chr) 4096 bank 0 ≡ cond fe all.fe all.fd =
+    elim fe as (λ f. bank_offset (length chr) 4096
+        (cond f (cond high b.chr1_fe b.chr0_fe) (cond high b.chr1_fd b.chr0_fd)) 0
+        ≡ cond f all.fe all.fd) [ true ↦ refl | false ↦ refl ] in
+  let off_eq : bank_offset (length chr) 4096 (mmc24_chr_bank b' at) at ≡ cond fe all.fe all.fd + name * 16 + fine =
+    ap (λ bk. bank_offset (length chr) 4096 bk at) bank_eq
+    ∙ bank-offset-shift (length chr) bank at some whole
+    ∙ (λ i. base_eq i + at_mod i) ∙ omega in
+  let nz : eqb (length chr) 0 ≡ false = eqb_no (length chr) 0 (λ e. omega (e, some)) in
+  let lo_eq : row_byte chr 4096 (mmc24_chr_bank b' at) at 0 ≡ get_or chr (cond fe all.fe all.fd + name * 16 + fine) 0 =
+    (λ i. cond (nz i) 0 (get_or chr (off_eq i + 0) 0)) ∙ ap (λ x. get_or chr x 0) omega in
+  let hi_eq : row_byte chr 4096 (mmc24_chr_bank b' at) at 8 ≡ get_or chr (cond fe all.fe all.fd + name * 16 + fine + 8) 0 =
+    λ i. cond (nz i) 0 (get_or chr (off_eq i + 8) 0) in
+  let turns_eq : (high || b.is_mmc4 || eqb fine 0) ≡ all.turns =
+    ap (λ f. high || b.is_mmc4 || eqb f 0) same_f in
+  let latch_eq : mmc24_ppu_read_latch b' (at + 8) ≡ with_latch b high (turn_latch all.turns name fe) =
+    ap (λ a. mmc24_ppu_read_latch b' (a + 8)) at_sum
+    ∙ latch-step b high fe name fine hn omega
+    ∙ ap (λ t. with_latch b high (turn_latch t name fe)) turns_eq in
+  let by_name : (n : ℕ) → (Column × Mmc24) = λ n.
+    let a = tile_row w ctrl n in
+    let bk = mmc24_chr_bank b' a in
+    ((n, name24 b' ciram (at_addr w), row_byte chr 4096 bk a 0, row_byte chr 4096 bk a 8),
+     mmc24_ppu_read_latch b' (a + 8)) in
+  ap by_name name_eq ∙ (λ i. ((name, attr_eq i, lo_eq i, hi_eq i), latch_eq i))
+
+run1-matches :
+  (b : Mmc24) (chr ciram : List ℕ) (ctrl v n : ℕ) →
+  v < 32768 → n ≤ 32 - v % 32 → 0 < length chr → length chr % 4096 ≡ 0 → ByteList ciram →
+  let high = not (eqb (bit_and ctrl 16) 0) in
+  let fe0 = cond high b.latch1_fe b.latch0_fe in
+  let all = banks_of b (length chr) high (v / 4096 % 8) in
+  let way = mmc24_arrangement b in
+  (columns_board v ctrl chr ciram n b ≡ with_latch b high (banks_fe ciram way chr all v n fe0))
+  × ((i : ℕ) → i < n →
+      (tile_step24 (columns_board v ctrl chr ciram i b) (right_of v i) ctrl chr ciram).0
+      ≡ banks_col ciram way chr all v i fe0)
+run1-matches b chr ciram ctrl v zero _ _ _ _ _ =
+  let high : Bool = not (eqb (bit_and ctrl 16) 0) in
+  let self_eq : b ≡ with_latch b high (cond high b.latch1_fe b.latch0_fe) =
+    elim high as (λ h. b ≡ with_latch b h (cond h b.latch1_fe b.latch0_fe)) [ true ↦ refl | false ↦ refl ] in
+  (self_eq, λ _ h. absurd (omega (h)))
+run1-matches b chr ciram ctrl v (suc n) hv hn some whole names =
+  let ih = run1-matches b chr ciram ctrl v n hv (omega (hn)) some whole names in
+  let high : Bool = not (eqb (bit_and ctrl 16) 0) in
+  let fe0 : Bool = cond high b.latch1_fe b.latch0_fe in
+  let all : Banks = banks_of b (length chr) high (v / 4096 % 8) in
+  let way : Arrangement = mmc24_arrangement b in
+  let fe_n : Bool = banks_fe ciram way chr all v n fe0 in
+  let at_v : right_of v 0 ≡ v = right_zero v hv in
+  let zn : n ≡ 0 + n = omega in
+  let w_eq : right_of v n ≡ v + n =
+    ap (right_of v) zn ∙ right_run v 0 n hv (omega (at_v, hn)) ∙ ap (λ u. u + n) at_v in
+  let same_f : (v + n) / 4096 % 8 ≡ v / 4096 % 8 = omega (hn) in
+  let step : tile_step24 (columns_board v ctrl chr ciram n b) (right_of v n) ctrl chr ciram
+      ≡ (let s = banks_step ciram way chr all (v + n) fe_n in (s.0, with_latch b high s.1)) =
+    (λ j. tile_step24 (ih.0 j) (w_eq j) ctrl chr ciram)
+    ∙ banks-step-is b chr ciram ctrl v (v + n) fe_n some whole same_f names in
+  ( (λ j. (step j).1)
+  , λ i hi.
+      elim_bool (ltb i n)
+        (λ e. ih.1 i ((ltb-eq-true_iff i n).0 e))
+        (λ e.
+          let same : n ≡ i = omega (hi, (ltb-eq-false_iff i n).0 e) in
+          subst
+            (λ m. (tile_step24 (columns_board v ctrl chr ciram m b) (right_of v m) ctrl chr ciram).0
+                  ≡ banks_col ciram way chr all v m fe0)
+            same (λ j. (step j).0))
+  )
+
+run2-matches :
+  (b : Mmc24) (chr ciram : List ℕ) (ctrl v m : ℕ) →
+  v < 32768 → m ≤ v % 32 → 0 < length chr → length chr % 4096 ≡ 0 → ByteList ciram →
+  let here = 32 - v % 32 in
+  let w = right_of v here in
+  let high = not (eqb (bit_and ctrl 16) 0) in
+  let fe0 = cond high b.latch1_fe b.latch0_fe in
+  let all = banks_of b (length chr) high (v / 4096 % 8) in
+  let way = mmc24_arrangement b in
+  let fe1 = banks_fe ciram way chr all v here fe0 in
+  (columns_board v ctrl chr ciram (here + m) b ≡ with_latch b high (banks_fe ciram way chr all w m fe1))
+  × ((j : ℕ) → j < m →
+      (tile_step24 (columns_board v ctrl chr ciram (here + j) b) (right_of v (here + j)) ctrl chr ciram).0
+      ≡ banks_col ciram way chr all w j fe1)
+run2-matches b chr ciram ctrl v zero hv _ some whole names =
+  let here : ℕ = 32 - v % 32 in
+  let r1 = run1-matches b chr ciram ctrl v here hv omega some whole names in
+  let z : here + 0 ≡ here = omega in
+  (ap (λ k. columns_board v ctrl chr ciram k b) z ∙ r1.0, λ _ h. absurd (omega (h)))
+run2-matches b chr ciram ctrl v (suc m) hv hm some whole names =
+  let ih = run2-matches b chr ciram ctrl v m hv (omega (hm)) some whole names in
+  let here : ℕ = 32 - v % 32 in
+  let w : ℕ = right_of v here in
+  let high : Bool = not (eqb (bit_and ctrl 16) 0) in
+  let fe0 : Bool = cond high b.latch1_fe b.latch0_fe in
+  let all : Banks = banks_of b (length chr) high (v / 4096 % 8) in
+  let way : Arrangement = mmc24_arrangement b in
+  let fe1 : Bool = banks_fe ciram way chr all v here fe0 in
+  let fe_m : Bool = banks_fe ciram way chr all w m fe1 in
+  let edge : w % 32 ≡ 0 = right_edge v hv in
+  let wm_eq : right_of v (here + m) ≡ w + m = right_run v here m hv (omega (edge, hm)) in
+  let w_rows : w / 2048 ≡ v / 2048 = (right_rows v here hv).0 in
+  let same_f : (w + m) / 4096 % 8 ≡ v / 4096 % 8 = omega (edge, hm, w_rows) in
+  let step : tile_step24 (columns_board v ctrl chr ciram (here + m) b) (right_of v (here + m)) ctrl chr ciram
+      ≡ (let s = banks_step ciram way chr all (w + m) fe_m in (s.0, with_latch b high s.1)) =
+    (λ j. tile_step24 (ih.0 j) (wm_eq j) ctrl chr ciram)
+    ∙ banks-step-is b chr ciram ctrl v (w + m) fe_m some whole same_f names in
+  let add_s : here + suc m ≡ suc (here + m) = omega in
+  ( ap (λ k. columns_board v ctrl chr ciram k b) add_s ∙ (λ j. (step j).1)
+  , λ j hj.
+      elim_bool (ltb j m)
+        (λ e. ih.1 j ((ltb-eq-true_iff j m).0 e))
+        (λ e.
+          let same : m ≡ j = omega (hj, (ltb-eq-false_iff j m).0 e) in
+          subst
+            (λ k. (tile_step24 (columns_board v ctrl chr ciram (here + k) b) (right_of v (here + k)) ctrl chr ciram).0
+                  ≡ banks_col ciram way chr all w k fe1)
+            same (λ k. (step k).0))
+  )
+
+pub two_runs_board :
+  (b : Mmc24) (chr ciram : List ℕ) (ctrl v : ℕ) (b1 b2 : Bytes) →
+  v < 32768 → 0 < length chr → length chr % 4096 ≡ 0 → ByteList ciram →
+  let here = 32 - v % 32 in
+  let w = right_of v here in
+  let high = not (eqb (bit_and ctrl 16) 0) in
+  let fe0 = cond high b.latch1_fe b.latch0_fe in
+  let all = banks_of b (length chr) high (v / 4096 % 8) in
+  let way = mmc24_arrangement b in
+  let fe1 = banks_fe ciram way chr all v here fe0 in
+  let fe2 = banks_fe ciram way chr all w (32 - here) fe1 in
+  ((i : ℕ) → i < here → brought b1 i ≡ banks_col ciram way chr all v i fe0) →
+  ((k : ℕ) → k < here → brought b2 k ≡ brought b1 k) →
+  ((j : ℕ) → j < 32 - here → brought b2 (here + j) ≡ banks_col ciram way chr all w j fe1) →
+  (with_latch b high fe2 ≡ columns_board v ctrl chr ciram 32 b)
+  × ((i : ℕ) → i < 32 →
+      (tile_step24 (columns_board v ctrl chr ciram i b) (right_of v i) ctrl chr ciram).0
+      ≡ brought b2 i)
+two_runs_board b chr ciram ctrl v b1 b2 hv some whole names got1 kept2 got2 =
+  let here : ℕ = 32 - v % 32 in
+  let rem : ℕ = v % 32 in
+  let rem_eq : 32 - here ≡ rem = omega in
+  let sum_eq : here + rem ≡ 32 = omega in
+  let r1 = run1-matches b chr ciram ctrl v here hv omega some whole names in
+  let r2 = run2-matches b chr ciram ctrl v rem hv omega some whole names in
+  let high : Bool = not (eqb (bit_and ctrl 16) 0) in
+  let fe0 : Bool = cond high b.latch1_fe b.latch0_fe in
+  let all : Banks = banks_of b (length chr) high (v / 4096 % 8) in
+  let way : Arrangement = mmc24_arrangement b in
+  let fe1 : Bool = banks_fe ciram way chr all v here fe0 in
+  let w : ℕ = right_of v here in
+  ( ap (λ m. with_latch b high (banks_fe ciram way chr all w m fe1)) rem_eq
+    ∙ sym r2.0
+    ∙ ap (λ k. columns_board v ctrl chr ciram k b) sum_eq
+  , λ i hi.
+      elim_bool (ltb i here)
+        (λ e.
+          let lt : i < here = (ltb-eq-true_iff i here).0 e in
+          r1.1 i lt ∙ sym (got1 i lt) ∙ sym (kept2 i lt))
+        (λ e.
+          let ge : here ≤ i = (ltb-eq-false_iff i here).0 e in
+          let j : ℕ = i - here in
+          let j_lt : j < rem = omega (hi, ge) in
+          let eq_i : here + j ≡ i = omega (ge) in
+          subst
+            (λ m. (tile_step24 (columns_board v ctrl chr ciram m b) (right_of v m) ctrl chr ciram).0
+                  ≡ brought b2 m)
+            eq_i (r2.1 j j_lt ∙ sym (got2 j (omega (j_lt)))))
+  )
+
+pub two_runs_laid :
+  (p : Ppu) (b : Mmc24) (chr : List ℕ) (b1 b2 : Bytes) (codes0 codes1 codes2 : List ℕ) →
+  p.v < 32768 → Started p codes0 →
+  let here = 32 - p.v % 32 in
+  let w = right_of p.v here in
+  let high = not (eqb (bit_and p.ctrl_out 16) 0) in
+  let fe0 = cond high b.latch1_fe b.latch0_fe in
+  let all = banks_of b (length chr) high (p.v / 4096 % 8) in
+  let way = mmc24_arrangement b in
+  let fe1 = banks_fe p.ciram way chr all p.v here fe0 in
+  ((i : ℕ) → i < here → brought b1 i ≡ banks_col p.ciram way chr all p.v i fe0) →
+  ((k : ℕ) → k < here → brought b2 k ≡ brought b1 k) →
+  ((j : ℕ) → j < 32 - here → brought b2 (here + j) ≡ banks_col p.ciram way chr all w j fe1) →
+  RunLaid p.ciram way chr all p.v 0 here fe0 codes0 codes1 →
+  RunLaid p.ciram way chr all w here (32 - here) fe1 codes1 codes2 →
+  Filled32 p (brought b2) codes2
+two_runs_laid p b chr b1 b2 codes0 codes1 codes2 hv start got1 kept2 got2 laid1 laid2 c j hj =
+  let ks : Brought = brought b2 in
+  let here : ℕ = 32 - p.v % 32 in
+  let w : ℕ = right_of p.v here in
+  let high : Bool = not (eqb (bit_and p.ctrl_out 16) 0) in
+  let fe0 : Bool = cond high b.latch1_fe b.latch0_fe in
+  let all : Banks = banks_of b (length chr) high (p.v / 4096 % 8) in
+  let way : Arrangement = mmc24_arrangement b in
+  let fe1 : Bool = banks_fe p.ciram way chr all p.v here fe0 in
+  let edge : w % 32 ≡ 0 = right_edge p.v hv in
+  let at_v : right_of p.v 0 ≡ p.v = right_zero p.v hv in
+  let col_code : (m u : ℕ) (col : Column) → ks m ≡ col → u ≡ right_of p.v m →
+      column_code col.2 col.3 (column_colors col.1 u u) (j % 8)
+      ≡ code (given_tile p ks (suc (suc m))) (j % 8) = λ m u col hk hu.
+    let shade : column_colors col.1 u u * 4 ≡ tile_palette (tile_of col u) (j % 8) =
+      sym (fetched_palette col u (j % 8)) in
+    let tile : tile_of col u ≡ given_tile p ks (suc (suc m)) =
+      (λ k. tile_of (sym hk k) (hu k)) ∙ sym (tile_given p ks m) in
+    ap (visible (two_bits col.2 col.3 (j % 8))) shade ∙ ap (λ (t : Tile). code t (j % 8)) tile in
+  elim_bool (ltb j 16)
+    (λ e16.
+      let lt16 : j < 16 = (ltb-eq-true_iff j 16).0 e16 in
+      (laid2 j).0 (omega (lt16)) ∙ (laid1 j).0 lt16 ∙ laid_first p c ks codes0 start j lt16)
+    (λ ge16_b.
+      let ge16 : 16 ≤ j = (ltb-eq-false_iff j 16).0 ge16_b in
+      elim_bool (ltb j (8 * (here + 2)))
+        (λ e_r1.
+          let lt_r1 : j < 8 * (here + 2) = (ltb-eq-true_iff j (8 * (here + 2))).0 e_r1 in
+          let i : ℕ = j / 8 - 2 in
+          let i_lt : i < here = omega (ge16, lt_r1) in
+          let col : Column = banks_col p.ciram way chr all p.v i fe0 in
+          let zi : 0 + i ≡ i = omega in
+          let u_eq : p.v + i ≡ right_of p.v i =
+            ap (λ u. u + i) (sym at_v) ∙ sym (right_run p.v 0 i hv (omega (at_v, i_lt))) ∙ ap (right_of p.v) zi in
+          let tile_idx : suc (suc i) ≡ j / 8 = omega (ge16) in
+          (laid2 j).0 lt_r1
+          ∙ (laid1 j).1 ge16 (omega (lt_r1))
+          ∙ col_code i (p.v + i) col (kept2 i i_lt ∙ got1 i i_lt) u_eq
+          ∙ ap (λ m. code (given_tile p ks m) (j % 8)) tile_idx)
+        (λ ge_r1_b.
+          let ge_r1 : 8 * (here + 2) ≤ j = (ltb-eq-false_iff j (8 * (here + 2))).0 ge_r1_b in
+          let k : ℕ = j / 8 - (here + 2) in
+          let k_lt : k < 32 - here = omega (ge_r1, hj) in
+          let col : Column = banks_col p.ciram way chr all w k fe1 in
+          let u_eq : w + k ≡ right_of p.v (here + k) =
+            sym (right_run p.v here k hv (omega (edge, k_lt))) in
+          let tile_idx : suc (suc (here + k)) ≡ j / 8 = omega (ge_r1) in
+          (laid2 j).1 ge_r1 (omega (hj))
+          ∙ col_code (here + k) (w + k) col (got2 k k_lt) u_eq
+          ∙ ap (λ m. code (given_tile p ks m) (j % 8)) tile_idx))

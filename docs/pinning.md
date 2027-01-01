@@ -255,6 +255,8 @@ instants in the way of the table above, of 15 clocks: M2 rises at 4 and falls at
 **What no program or measurement has checked:** the PAL values of the table other than the distance from `flag_at` to greyscale
 (`demo_pal.nes` gives the same columns with every `lines_at` from 4 to 16), the switching of rendering, and all
 of the Dendy's values: they follow from two circuits, not from a console.
+`tools/hwtests/regions.s` is a ROM that shows on a console's screen when the enable bit takes effect and whether the CPU sees the NMI
+6 or 9 master clocks after the flag ([what each number means](../tools/hwtests/README.md#a-rom-for-pal-consoles-and-the-dendy)). Nobody has run it on one yet.
 
 The sections below are the record of what was measured with the older model, one instant for reads
 and one for writes. Where they name `read_at`, `write_at` or `lines_at` of `5`, `7` and `11`, those

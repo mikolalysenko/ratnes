@@ -1,4 +1,4 @@
-//! For how long an MMC3, an MMC5 or a TC0690 can't raise its interrupt line in the lines that are to come.
+//! For how long an MMC3, an MMC5, a TC0690 or a RAMBO-1 can't raise its interrupt line in the lines that are to come.
 //!
 //! The board counts how often address line 12 of the picture chip goes up after it was low for three of the
 //! processor's cycles. In a line of the picture with rendering on it is low for so long only while the
@@ -23,6 +23,13 @@
 //! The TC0690 counts how often address line 12 falls from one read of a pattern to the next, with no filter.
 //! With all sprites of a line in the same half that is once in a line, after dot 256, or never.
 //! https://www.nesdev.org/wiki/INES_Mapper_048
+//!
+//! Tengen's RAMBO-1 (`PagedKind::M64`, `PagedKind::M158`) in A12 mode counts rises of address line 12
+//! sampled at falls of M2 after 16 low falls (`regs[10] == 16`), with the interrupt line following one fall
+//! later. `specs/QuietRambo.antt` proves bounds while rendering is off, in vertical blank, from dot 0 or 1
+//! of a visible line across all four sprite/tile modes, and mid-line (`2..=256`, `257..=336`).
+//! https://www.nesdev.org/wiki/RAMBO-1
+//! https://www.nesdev.org/wiki/INES_Mapper_158
 #![dialect(Rust)]
 
 use cart::board::mmc3::Mmc3;
@@ -907,9 +914,138 @@ pub fn expects(cart: &Cart) -> bool {
         Board::Txsrom(b) => b.mmc3.irq_enabled && !b.mmc3.irq_pending,
         Board::Mmc3x(b) => b.mmc3.irq_enabled && !b.mmc3.irq_pending,
         Board::Mmc5(b) => b.irq_enabled && b.split_mode & 0x80 == 0,
-        Board::Paged(b) => !rests(b),
+        Board::Paged(b) => !rests(b) || rambo_waits(b),
         _ => false,
     }
+}
+
+/// Whether a RAMBO-1 (`M64`, `M158`) waits for the picture's lines: its interrupt is on, its counter
+/// clocks on PPU address line 12, and it hasn't expired.
+/// https://www.nesdev.org/wiki/RAMBO-1
+/// https://www.nesdev.org/wiki/INES_Mapper_158
+fn rambo_waits(b: &Paged) -> bool
+    ensures sem { result ≡ specs.rambo_waits b.now }
+{
+    match b.kind {
+        PagedKind::M64 | PagedKind::M158 => !b.irq_pending && b.irq_ctl & 0x0B == 0x02,
+        _ => false,
+    }
+}
+
+/// Cycles before a waiting RAMBO-1 can raise its interrupt line in A12 mode. The counter clocks at a fall
+/// of M2 that sees address line 12 high after sixteen low falls (48 dots or more), so the four low dots
+/// between two upper-half patterns never fill the filter.
+/// https://www.nesdev.org/wiki/RAMBO-1
+/// https://www.nesdev.org/wiki/INES_Mapper_158
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+fn rambo_cycles(nes: &Nes, b: &Paged) -> u32
+    requires has { specs.HasRambo b.now nes.now }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    let wait = nes.clock.ppu_wait;
+    let full = b.byte(10) == 16;
+    if wait == 0 || wait > clock::timing(nes.region).cpu_div || b.a12_last && full {
+        return 0;
+    }
+    let p = &nes.ppu;
+    if dark(p) {
+        return rambo_off(nes, b);
+    }
+    let t = region_timing(p.region);
+    if p.scanline >= 240 && p.scanline != t.pre_render_line {
+        return rambo_blank(nes, b);
+    }
+    let counts = if b.irq_ctl & 0x04 != 0 || b.irq_count == 0 {
+        b.irq_latch as u32 + 1
+    } else {
+        b.irq_count as u32
+    };
+    if line::starts(p) && !p.sprite_overflow_pending {
+        return rambo_from_start(nes, b, counts);
+    }
+    rambo_mid_line(nes, b, counts)
+}
+
+/// A waiting RAMBO-1 while rendering is off for good.
+/// https://www.nesdev.org/wiki/PPU_rendering#PPU_address_bus_contents
+fn rambo_off(nes: &Nes, b: &Paged) -> u32
+    requires fits { specs.FitsRambo b.now nes.now }
+    requires off { specs.Off nes.now.ppu }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    over_before(nes, BLANK)
+}
+
+/// A waiting RAMBO-1 after the picture: the PPU reads nothing, so address line 12 stays put.
+/// https://www.nesdev.org/wiki/PPU_rendering#Vertical_blanking_lines_(241-260)
+fn rambo_blank(nes: &Nes, b: &Paged) -> u32
+    requires fits { specs.FitsRambo b.now nes.now }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    let p = &nes.ppu;
+    let t = region_timing(p.region);
+    if p.scanline < 240 || p.scanline >= t.pre_render_line || p.dot >= 341 {
+        return 0;
+    }
+    if !settled(p) || p.sprite_overflow_pending {
+        return 0;
+    }
+    over_before(nes, blank_room(p, &t, BLANK))
+}
+
+/// Whether the next upper-half pattern fetch can trigger a RAMBO-1 A12 count. Four low dots span at most
+/// two CPU cycles across NTSC, PAL, and Dendy, so filter values 14..=16 can reach 16 before rising even
+/// when `a12_last` is currently high (a low dot may clear `a12_last` before the next fall of M2).
+/// https://www.nesdev.org/wiki/RAMBO-1
+/// https://www.nesdev.org/wiki/Cycle_reference_chart
+fn rambo_near(p: &Ppu, b: &Paged) -> bool
+    ensures sem { result ≡ specs.rambo_near p.now b.now }
+{
+    p.ctrl_out & 0x10 != 0 && b.byte(10) >= 14 && b.byte(10) <= 16
+}
+
+/// Cycles before a waiting RAMBO-1 can raise its interrupt from dot 0 or 1 of a visible scanline.
+/// https://www.nesdev.org/wiki/RAMBO-1
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+fn rambo_from_start(nes: &Nes, b: &Paged, counts: u32) -> u32
+    requires fits { specs.FitsRambo b.now nes.now }
+    requires counts_is { counts ≡ specs.rambo_more b.now + 1 }
+    requires starts { specs.Starts nes.now.ppu }
+    requires no_ovf { nes.now.ppu.sprite_overflow_pending ≡ false }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    let p = &nes.ppu;
+    let left = if rambo_near(p, b) { counts - 1 } else { counts };
+    if left == 0 {
+        return 0;
+    }
+    let mode = mmc3_start_mode(p);
+    let rem = 239 - p.scanline as u32;
+    let most = if mode == 3 { (left - 1) / 4 } else { left - 1 };
+    let whole = if mode == 0 || most > rem { rem } else { most };
+    let tail: u32 = if mode == 0 { 340 } else if mode == 1 { 324 } else { 260 };
+    over_before(nes, 341 * whole + tail + (1 - p.dot as u32))
+}
+
+/// Mid-line bound for a waiting RAMBO-1 (`2..=256` on visible or pre-render lines, and `257..=336` when
+/// more than four counts remain).
+/// https://www.nesdev.org/wiki/RAMBO-1
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+fn rambo_mid_line(nes: &Nes, b: &Paged, counts: u32) -> u32
+    requires fits { specs.FitsRambo b.now nes.now }
+    requires counts_is { counts ≡ specs.rambo_more b.now + 1 }
+    requires line { specs.Fetches nes.now.ppu }
+    ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
+{
+    let p = &nes.ppu;
+    let dot = p.dot as u32;
+    if !p.rendering_active || !settled(p) || dot < 2 || dot >= 337 {
+        return 0;
+    }
+    if dot <= 256 {
+        return if counts == 1 && rambo_near(p, b) { 0 } else { over_before(nes, 257 - dot) };
+    }
+    if counts > 4 { over_before(nes, 337 - dot) } else { 0 }
 }
 
 /// Its cycles from dot 0 of a line of the picture on, while rendering is off, or after the picture. It asks
@@ -922,6 +1058,9 @@ fn falls_cycles(nes: &Nes, b: &Paged) -> u32
     requires board { specs.HasFile b.now nes.now }
     ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
 {
+    if rambo_waits(b) {
+        return rambo_cycles(nes, b);
+    }
     if rests(b) {
         return 0;
     }

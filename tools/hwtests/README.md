@@ -151,6 +151,54 @@ for `ppu`, `oam` and `bus`, which it runs once for each place of the clocks.
 The board is a UNROM of up to 512 KiB (NES 2.0, mapper 2) with 8 KiB of character RAM, and for `chr` an NROM with 8 KiB of
 character ROM.
 
+## A ROM for PAL consoles and the Dendy
+
+Nobody has a simulation of a 2A07, a 2C07, a UA6527P or a UA6538, so there are no expected values for them. `regions.s` is a ROM that only
+measures and judges nothing. What it shows on a real console would settle what ratnes has only derived from pictures of
+the chips ([pinning.md](../../docs/pinning.md#pal-and-the-dendy)). **If you have a PAL console or a Dendy, a photo of this screen helps**, best from
+several starts with the power switch, since the clocks wake up in different places. It takes up to a minute until the text appears.
+
+    python3 tools/hwtests/regions.py rom regions.nes       # an NROM with 8 KiB of character ROM
+    python3 tools/hwtests/regions.py run RATNES pal        # what ratnes shows, for each place of the clocks
+    python3 tools/hwtests/regions.py mesen MESEN           # and Mesen
+
+All distances are in CPU cycles from the first one in which a read of `$2002` finds the vertical blank flag. Cycles and dots don't
+fit evenly into a frame, so the ROM measures in three frames in a row on NTSC, in two on PAL and in one on a Dendy. Each has its own numbers.
+
+| Line | What the numbers are |
+|---|---|
+| `NMI OFF AGAIN` | The NMI is enabled, and disabled by a write 6 cycles before to 5 cycles after: 1 where it came all the same |
+| `FLAG READ` | `$2002` is read 4 cycles before to 3 cycles after, with the NMI enabled. 0: neither flag nor NMI, 1: the flag alone, 2: the NMI alone, 3: both |
+| `NMI NOPS` | How many NOPs ran before the NMI, from two starts a cycle apart (hexadecimal) |
+| `READS BY DMA` | How many bytes of PPU memory 4,096 reads of `$2007` lost to the sample channel's DMA. The number is chance, but it is 0 on a 2A07 |
+| `SPRITES FROM 00 AND FROM 20` | The first 8 bytes of sprite memory after a picture that began with OAMADDR at `$00` and at `$20`. They are `20 21 22 …` in the second row if the PPU copies a row there |
+| `WRITES IN LINE 20` | Whether a write to `$2004` held in lines 20 to 29 after the flag, with the picture off. On a 2C07 the PPU refreshes sprite memory by itself from some line on |
+
+**When does the enable bit take effect?** `FLAG READ` and `NMI OFF AGAIN` of the same frame go together, from whatever place the clocks start:
+
+| `FLAG READ` | `NMI OFF AGAIN` if the bit counts during the write, as on NTSC | if it counts from the end of the write, as the drawings of the 2C07 and the UA6538 say |
+|---|---|---|
+| `22222133` | `000000001111` | `000000011111` |
+| `22220333` or `22221333` | `000000011111` | `000000111111` |
+| `22203333` | `000000111111` | `000001111111` |
+
+ratnes shows the last column on PAL and on the Dendy, and Mesen 2.1.1 the one before. So one photo decides it.
+
+**How long does the CPU take to see the NMI?** On PAL, ratnes has 6 master clocks between the last moment at which the flag is read as 0 and the last at which
+the NMI is seen in the same cycle, and Mesen has 9. Some screens come with only one of the two. These are `FLAG READ` of both frames, from ratnes with either
+number in all 20 places of its clocks:
+
+| `FLAG READ` on PAL | 6 clocks | 9 clocks |
+|---|---|---|
+| `22220333 22221333`, `22221333 22203333` | yes | yes |
+| `22221333 22221333`, `22222133 22221333` | yes | no |
+| `22220333 22203333`, `22203333 22203333` | no | yes |
+
+The two frames can also stand the other way round. Numbers between 6 and 9 weren't tried.
+
+`tests/test_hwtests.py` holds ratnes to these tables. On NTSC the same ROM shows what test ROMs have pinned on consoles for long
+([ppu_vbl_nmi](https://github.com/christopherpow/nes-test-roms/tree/master/ppu_vbl_nmi)), and it does so in ratnes and in Mesen.
+
 ## To make the expected values again
 
 You need the netlists of both chips. They have licences of their own, so they aren't here:
