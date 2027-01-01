@@ -1040,7 +1040,9 @@ Auditing its four conjuncts against hardware:
 2. **`reg_read` conjunct — model-only latches and fixed alignment-0 window.** `suppress_nmi`
    and `suppress_vbl` are model-internal latches rather than separate PPU registers, and the
    hard-coded dots `1..3` / dot `1` suppression window is measured only on NTSC at alignment 0
-   (PAL/Dendy window width is `UNPINNED`).
+   (PAL/Dendy window width is `UNPINNED`). On a warm PPU nobody can see `suppress_nmi`: while it is
+   set the flag is down anyway, which every cycle of the console keeps
+   ([`SuppressNmi.antt`](../crates/nes/specs/SuppressNmi.antt)).
 3. **`reg_write` conjunct — model-only latches.** `suppress_nmi` and
    `suppress_vbl` are model-only. `p.ctrl ≡ cond (eqb (bit_and reg 7) 0 && not (reg_locked ppu
    some_moment)) byte ppu.ctrl` matches `warming_up`, which now clears at pre-render dot 1

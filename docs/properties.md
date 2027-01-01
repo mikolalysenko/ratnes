@@ -158,6 +158,7 @@ Some other functional facts are proved as well:
 | OAM DMA | With no DMC DMA in the way, it takes 513 or 514 cycles and copies the 256 bytes of the page written to `$4014`, in order |
 | NROM cartridges | No sequence of CPU or PPU accesses changes the board, the ROM, or what a later read of PRG or CHR ROM returns ([`crates/cart/proofs/Theorems.antt`](../crates/cart/proofs/Theorems.antt)). Super Mario Bros. is one |
 | `cart::ciram_index` | Horizontal and vertical arrangements mirror the four nametables onto the console's two as documented |
+| `Nes::cycle`, `Nes::cycle_lines`, `Nes::hold_reset` | Once the PPU has warmed up, its NMI output is the vblank flag gated by its enable bit and nothing else, whatever the program does: the state's own bit `suppress_nmi` can't be seen in it ([`crates/nes/specs/SuppressNmi.antt`](../crates/nes/specs/SuppressNmi.antt)) |
 | `Ppu::nmi`, `Ppu::read` | The NMI output is the vblank flag gated by its enable bit; reading `$2002` clears the vblank flag and the write toggle |
 
 What is not proved yet: that equal state keys give equal futures in `quick::run_frame` too.
