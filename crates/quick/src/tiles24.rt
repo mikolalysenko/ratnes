@@ -8,11 +8,13 @@
 //! https://www.nesdev.org/wiki/MMC4#Banks
 #![dialect(Rust)]
 
-use cart::board::ciram_index;
+use cart::board::{bank_offset, ciram_index, Arrangement};
 use cart::board::mmc24::Mmc24;
 use cart::{Board, Cart};
 use ppu::background::{at_addr, nt_addr};
-use ppu::line::Column;
+use ppu::line::{self, Column};
+use ppu::Ppu;
+use crate::draw::Row;
 use crate::look::four_screens;
 use crate::tiles5::{pattern, table, Pattern};
 
@@ -155,11 +157,78 @@ fn turn(b: &mut Mmc24, name: u8, at: u16)
     }
 }
 
-/// Trial: the four bytes of the tile at `v` with the latch that they turn.
-#[inline(always)]
-pub fn turning_tile(b: &mut Mmc24, chr: &[u8], ciram: &[u8; 2048], ctrl: u8, v: u16) -> Column
+/// Trial: where the two banks of the background's half begin in pattern ROM, and which tile rows turn its latch.
+/// https://www.nesdev.org/wiki/MMC2#CHR_banking
+#[derive(Clone, Copy)]
+pub struct Banks {
+    fd: usize,
+    fe: usize,
+    turns: bool,
+}
+
+/// Trial: those of a line whose tiles show row `fine`.
+/// https://www.nesdev.org/wiki/MMC4#Banks
+pub fn banks(b: &Mmc24, len: usize, high: bool, fine: u16) -> Banks
 {
-    let c = answers(b, chr, ciram, ctrl, v);
-    turn(b, c.name, table(ctrl) | (c.name as u16) << 4 | (v >> 12) & 7);
-    c
+    let fd = if high { b.chr1_fd } else { b.chr0_fd };
+    let fe = if high { b.chr1_fe } else { b.chr0_fe };
+    Banks {
+        fd: bank_offset(len, 4096, fd as usize, 0),
+        fe: bank_offset(len, 4096, fe as usize, 0),
+        turns: high || b.is_mmc4 || fine == 0,
+    }
+}
+
+/// Trial: what the fetches of a line's 32 columns have brought.
+pub struct Bytes {
+    pub name: [u8; 32],
+    pub attr: [u8; 32],
+    pub lo: [u8; 32],
+    pub hi: [u8; 32],
+}
+
+/// Trial: the line's 32 columns, and the latch of their half after them.
+pub fn columns(ppu: &Ppu, b: &mut Mmc24, chr: &[u8], row: &mut Row, bytes: &mut Bytes)
+{
+    let high = ppu.ctrl_out & 0x10 != 0;
+    let all = banks(b, chr.len(), high, (ppu.v >> 12) & 7);
+    let way = b.arrangement();
+    let here = 32 - (ppu.v & 0x1F);
+    let fe = if high { b.latch1_fe } else { b.latch0_fe };
+    let fe = run(&ppu.ciram, way, chr, &all, ppu.v, 0, here, fe, row, bytes);
+    let fe = run(&ppu.ciram, way, chr, &all, line::right(ppu.v, here), here, 32 - here, fe, row, bytes);
+    if high { b.latch1_fe = fe; } else { b.latch0_fe = fe; }
+}
+
+/// Trial: `count` columns from the one at `v` on, all in one nametable.
+#[inline(always)]
+fn run(ciram: &[u8; 2048], way: Arrangement, chr: &[u8], all: &Banks, v: u16, first: u16, count: u16, fe: bool, row: &mut Row, bytes: &mut Bytes) -> bool
+{
+    let names = ciram_index(way, nt_addr(v));
+    let attrs = ciram_index(way, at_addr(v & 0x7FE0));
+    let fine = (v >> 12) & 7;
+    let down = (v >> 4) & 4;
+    let x = v & 0x1F;
+    let mut fe = fe;
+    let mut base = if fe { all.fe } else { all.fd };
+    let mut i: u16 = 0;
+    while i < count {
+        let name = ciram[names + i as usize];
+        let attr = ciram[attrs + ((x + i) >> 2) as usize];
+        let at = base + ((name as u16) << 4 | fine) as usize;
+        let lo = chr[at];
+        let hi = chr[at + 8];
+        let k = (first + i) as usize;
+        row.put(k + 2, lo, hi, (attr >> (down | (x + i) & 2)) & 3);
+        bytes.name[k] = name;
+        bytes.attr[k] = attr;
+        bytes.lo[k] = lo;
+        bytes.hi[k] = hi;
+        if name >= 0xFD && name != 0xFF && all.turns {
+            fe = name == 0xFE;
+            base = if fe { all.fe } else { all.fd };
+        }
+        i += 1;
+    }
+    fe
 }
