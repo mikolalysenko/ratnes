@@ -9,7 +9,8 @@ use cart::many::mixes;
 use nes::dma::BusOwner;
 use nes::{clock, Input, Nes, Output};
 use ppu::many::settled;
-use crate::{dots, lag, line, Quick, Wiring};
+use cpu::block;
+use crate::{dots, lag, line, status, Quick, Wiring};
 
 /// A write that the picture chip hasn't had yet: `at` cycles of those that it is behind come before it, and
 /// `rest` dots of its line after it.
@@ -19,63 +20,125 @@ pub struct Set {
     pub reg: u8,
     pub data: u8,
     pub before: u8,
-    pub rest: u8,
+    pub rest: u16,
     pub early: bool,
+    /// Whether it comes before the line's own dot for the scroll, and its effect can come at any time before.
+    pub first: bool,
 }
 
-pub const MOST: usize = 6;
+pub const MOST: usize = 8;
 
 pub fn no_set() -> Set {
-    Set { at: 0, reg: 0, data: 0, before: 0, rest: 0, early: false }
+    Set { at: 0, reg: 0, data: 0, before: 0, rest: 0, early: false, first: false }
 }
 
-/// Takes the next cycle if it is such a write. False if it isn't, and then the picture chip may have gone on a
-/// little, but nothing else has happened.
-pub fn write(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wiring, out: &mut Output) -> bool {
+/// Takes the next cycle if it is such a write, or a read of `$2002` whose answer is known. False if it isn't, and
+/// then the picture chip may have gone on a little, but nothing else has happened.
+pub fn access(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wiring, out: &mut Output) -> bool {
     let pins = nes.cpu.pins();
-    if !pins.write || quick.polled != 0 || !suits(nes, quick, (pins.addr & 7) as u8, pins.data) {
+    let reg = (pins.addr & 7) as u8;
+    if quick.polled != 0 || !suits(nes, quick, pins.write, reg, pins.data) || wiring.at(nes).ppu != 0 {
         return false;
     }
-    if quick.later == 0 && quick.owed > 4 && !settled(&nes.ppu) {
-        lag::picture(nes, 4, out);
-        quick.owed -= 4;
-    }
-    let mut place = where_is(nes, quick.owed);
-    if quick.later != 0 && place.0 != quick.later_line as u32 {
-        finish(nes, quick, out);
-        place = where_is(nes, quick.owed);
-    }
-    if place.0 >= 240 || place.1 < 262 || quick.later as usize >= MOST || !calm(nes) {
-        return false;
-    }
-    let lines = wiring.at(nes);
-    if lines.ppu != 0 {
-        return false;
+    if quick.later == 0 {
+        if quick.owed > 4 && !settled(&nes.ppu) {
+            lag::picture(nes, 4, out);
+            quick.owed -= 4;
+        }
+        quick.later_x = nes.ppu.fine_x;
     }
     let t = clock::timing(nes.region);
-    let early = clock::moment(t, place.2);
-    quick.sets[quick.later as usize] = Set {
+    let at = nes::access_at(t, BusOwner::Cpu, pins.write, pins.addr, false, true);
+    let mut place = where_is(nes, quick.owed, at);
+    if quick.later != 0 && place.0 != quick.later_line as u32 {
+        finish(nes, quick, out);
+        place = where_is(nes, quick.owed, at);
+    }
+    if place.0 >= 240 || quick.later as usize >= MOST || !calm(nes) {
+        return false;
+    }
+    if pins.write { write(nes, quick, input, wiring, place) } else { read(nes, quick, input, place.0) }
+}
+
+fn write(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wiring, place: (u32, u32, u64)) -> bool {
+    let pins = nes.cpu.pins();
+    let reg = (pins.addr & 7) as u8;
+    let moves = reg == 5 && !wrote_one(nes, quick) && pins.data & 7 != quick.later_x;
+    let dot = place.1;
+    if dot == 0 || dot >= 257 && dot < 259 || moves && dot < 262 {
+        return false;
+    }
+    let moment = clock::moment(clock::timing(nes.region), place.2);
+    let set = Set {
         at: quick.owed,
-        reg: (pins.addr & 7) as u8,
+        reg,
         data: pins.data,
         before: nes.bus,
-        rest: (341 - place.1) as u8,
-        early: early.starts > early.middles,
+        rest: (341 - dot) as u16,
+        early: moment.starts > moment.middles,
+        first: dot < 257,
     };
-    quick.later += 1;
-    quick.later_w += if pins.addr & 7 == 0 { 0 } else { 1 };
-    quick.later_line = place.0 as u16;
+    if reg == 5 && !wrote_one(nes, quick) {
+        quick.later_x = pins.data & 7;
+    }
+    push(quick, set, place.0);
+    if reg != 0 {
+        quick.later_w += 1;
+    }
+    let lines = wiring.at(nes);
     let odd = nes.apu.odd_cycle != (quick.behind % 2 == 1);
     nes::apart::aside(nes, pins, input, lines, odd, quick.map.irq);
     true
 }
 
-/// Whether the write changes nothing but where the next line begins.
-fn suits(nes: &Nes, quick: &Quick, reg: u8, data: u8) -> bool {
+fn read(nes: &mut Nes, quick: &mut Quick, input: Input, line: u32) -> bool {
+    let t = clock::timing(nes.region);
+    let end = where_is(nes, quick.owed, t.lines_at);
+    let dot = end.1 + if nes::flags_follow(t, end.2) != 0 { 1 } else { 0 };
+    if end.0 != line || dot > 340 || dot < 5 {
+        return false;
+    }
+    let st = status::steady(nes);
+    if st.1 <= quick.owed {
+        return false;
+    }
+    let pins = nes.cpu.pins();
+    let value = st.0 & 0xE0 | latch(quick, st.0) & 0x1F;
+    let set = Set { at: quick.owed, reg: 2, data: value, before: 0, rest: (341 - dot) as u16, early: false, first: end.1 < 257 };
+    push(quick, set, line);
+    if wrote_one(nes, quick) {
+        quick.later_w += 1;
+    }
+    quick.map.status = value;
+    let nmi = nes.ppu.nmi();
+    nes.cpu.clock(value, cpu::Lines { irq: quick.map.irq, nmi, rdy: true, reset: false });
+    lag::follow(nes, &quick.map, block::Ran { cycles: 1, last: pins.addr, wrote: false, polled: 1 }, quick.behind, input);
+    true
+}
+
+/// The last byte that the program has written, or what the chip has.
+fn latch(quick: &Quick, was: u8) -> u8 {
+    if quick.later == 0 { was } else { quick.sets[quick.later as usize - 1].data }
+}
+
+fn push(quick: &mut Quick, set: Set, line: u32) {
+    quick.sets[quick.later as usize] = set;
+    quick.later += 1;
+    quick.later_line = line as u16;
+}
+
+/// Whether the first of two writes to `$2005` or `$2006` has come.
+fn wrote_one(nes: &Nes, quick: &Quick) -> bool {
+    nes.ppu.w != (quick.later_w % 2 == 1)
+}
+
+/// Whether the access changes nothing but where the next line begins.
+fn suits(nes: &Nes, quick: &Quick, write: bool, reg: u8, data: u8) -> bool {
     match reg {
-        5 => true,
-        6 => nes.ppu.w == (quick.later_w % 2 == 1),
-        0 => (data ^ nes.ppu.ctrl) & 0xFC == 0,
+        0 => write && (data ^ nes.ppu.ctrl) & 0xFC == 0,
+        2 => !write,
+        5 => write,
+        6 => write && !wrote_one(nes, quick),
         _ => false,
     }
 }
@@ -87,21 +150,33 @@ fn calm(nes: &Nes) -> bool {
         && p.v < 0x8000 && !mixes(&nes.cart) && !line::counts(&nes.cart.board)
 }
 
-/// The line and the dot before which a write comes after `owed` more cycles, and the clocks to that dot.
-fn where_is(nes: &Nes, owed: u32) -> (u32, u32, u64) {
+/// The line and the dot that `at` clocks into the cycle come before, after `owed` more cycles, and the clocks to that dot.
+fn where_is(nes: &Nes, owed: u32, at: u64) -> (u32, u32, u64) {
     let t = clock::timing(nes.region);
-    let at = nes::access_at(t, BusOwner::Cpu, true, 0x2005, false, true);
     let clocks = owed as u64 * t.cpu_div;
     let n = lag::dots_in(clocks + at, nes.clock.ppu_wait, t.ppu_div);
     let all = nes.ppu.scanline as u32 * 341 + nes.ppu.dot as u32 + n as u32;
     (all / 341, all % 341, nes.clock.ppu_wait + n * t.ppu_div - clocks)
 }
 
-/// The picture chip ends the line of the writes, which is over within the cycles that it is behind, and takes them.
+/// The picture chip ends the line of the accesses, which is over within the cycles that it is behind, and takes
+/// them.
 fn finish(nes: &mut Nes, quick: &mut Quick, out: &mut Output) {
     let t = clock::timing(nes.region);
-    let n = (quick.later_line as u32 + 1) * 341 - (nes.ppu.scanline as u32 * 341 + nes.ppu.dot as u32);
-    dots::ticks(&mut nes.ppu, &mut nes.cart, &mut out.video, n as u64);
+    let line = quick.later_line as u32;
+    let here = nes.ppu.scanline as u32 * 341 + nes.ppu.dot as u32;
+    let n = (line + 1) * 341 - here;
+    if quick.sets[0].first {
+        if here < line * 341 {
+            dots::ticks(&mut nes.ppu, &mut nes.cart, &mut out.video, (line * 341 - here) as u64);
+        }
+        effects(nes, quick, true);
+        let left = (line + 1) * 341 - (nes.ppu.scanline as u32 * 341 + nes.ppu.dot as u32);
+        dots::ticks(&mut nes.ppu, &mut nes.cart, &mut out.video, left as u64);
+    } else {
+        dots::ticks(&mut nes.ppu, &mut nes.cart, &mut out.video, n as u64);
+    }
+    effects(nes, quick, false);
     let next = nes.clock.ppu_wait + n as u64 * t.ppu_div;
     let over = (next - 1) / t.cpu_div;
     nes.clock.ppu_wait = next - over * t.cpu_div;
@@ -109,11 +184,22 @@ fn finish(nes: &mut Nes, quick: &mut Quick, out: &mut Output) {
     let mut i: usize = 0;
     while i < quick.later as usize {
         let s = quick.sets[i];
-        ppu::registers::take_late(&mut nes.ppu, s.reg, s.data, s.rest as u32, s.early);
+        ppu::registers::latch_late(&mut nes.ppu, if s.reg == 2 { 0xE0 } else { 0xFF }, s.data, s.rest);
         i += 1;
     }
     quick.later = 0;
     quick.later_w = 0;
+}
+
+fn effects(nes: &mut Nes, quick: &Quick, first: bool) {
+    let mut i: usize = 0;
+    while i < quick.later as usize {
+        let s = quick.sets[i];
+        if s.first == first {
+            ppu::registers::take_late(&mut nes.ppu, s.reg, s.data, s.early);
+        }
+        i += 1;
+    }
 }
 
 /// All the writes that the picture chip hasn't had. Some of the cycles that it is behind may be over afterwards.
@@ -133,6 +219,12 @@ pub fn take(nes: &mut Nes, quick: &mut Quick, out: &mut Output) {
         let s = quick.sets[i];
         lag::picture(nes, s.at - done, out);
         done = s.at;
+        if s.reg == 2 {
+            lag::asked(nes, out);
+            done += 1;
+            i += 1;
+            continue;
+        }
         let at = nes::access_at(t, BusOwner::Cpu, true, 0x2000 | s.reg as u16, nes.ppu.blank_line(), nes.ppu.renders());
         lag::partway(nes, at, out);
         let moment = clock::moment(t, nes.clock.ppu_wait);
