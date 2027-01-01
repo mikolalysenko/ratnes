@@ -22,6 +22,7 @@ link each reference movie to its authors.
 | **Karnov** (USA, mapper 206) | [`karnov-1485.rnm`](karnov-1485.rnm) | **1,485** | `0:24.709` | Stage select to stage 3, then a jump to the ending (first Start to ending) | [Works in 20 of 24 power-on phases](#5-karnov). Verified in `ratnes` and Mesen 2.1.1. |
 | **Mike Tyson's Punch-Out!!** (Japan, USA, Rev 1, MMC2) | [`punchout-926.rnm`](punchout-926.rnm) | **926** | `0:15.408` | Staff credits by their password (power-on to credits) | [Proved to be the fastest](#6-mike-tysons-punch-out). Works in all 24 power-on phases. Verified in `ratnes` and Mesen 2.1.1. |
 | **Mike Tyson's Punch-Out!!** (Japan, USA, Rev 1, MMC2) | [`punchout-5856.rnm`](punchout-5856.rnm) | **5,856** | `1:37.440` | Tyson beaten, by his password (power-on to the win) | [Works in all 24 power-on phases](#6-mike-tysons-punch-out). Verified in `ratnes` and Mesen 2.1.1. |
+| **Castlevania III: Dracula's Curse** (USA, MMC5) | [`castlevania3-17306.rnm`](castlevania3-17306.rnm) | **17,306** | `4:47.959` | Clock Tower to the staff credits (first Start to credits) | [Works in 4 of 24 power-on phases](#7-castlevania-iii-draculas-curse). Verified in `ratnes`. Not shortened yet. |
 
 ---
 
@@ -325,12 +326,73 @@ The inputs were found by search, and we used no published movie. If someone was 
 
 </details>
 
+### 7. Castlevania III: Dracula's Curse
+
+[**Download `castlevania3-17306.rnm`**](castlevania3-17306.rnm) · USA, NTSC · Start to the staff credits in **17,306** frames (`4:47.959`)
+
+The run starts in the Clock Tower with the game's own password for a game with ten lives, and goes from there straight
+to the staff credits. No other stage is played, and neither is Dracula.
+
+```sh
+ratnes run castlevania3.nes --movie runs/castlevania3-17306.rnm --frames 22600 \
+  --split start=press-any:T --split credits=ram:eq:0018:0D --interval start..credits --time
+```
+
+The first Start is held in frame 5, and the credits begin in frame 17,310. They run by themselves to their last screen,
+which comes up in frame 21,539 and stays: `PRESENTED BY KONAMI`.
+
+**Clock.** Frame 0 is power-on. The count runs from the first frame that holds Start to the first one that ends with `$0D`
+in the byte `$0018`, both included. The last buttons are pressed in that same frame.
+
+**How it works.** In the Clock Tower the player can leave the top of the picture at a place where the program doesn't
+expect it, and climb on through rooms that the game never made: what it takes for rooms is other data. The lists of
+enemies there are garbage too, and one of them puts the number `$70` where the number of the second weapon belongs. No
+such weapon exists. Who throws it makes the program look up its routine behind the end of a table, and it goes on in
+RAM, where the heights of the player and of the objects are. With the player at height `$4C`, a falling object at `$F0` or close to it
+and no second object that is a jump to there. The next bytes that matter are the buttons of the two controllers, and
+with the right ones they read "combine with the byte `$0008`, store as the state of the game".
+
+Three things have to come together in one frame:
+
+- the heights, so the throw has to fit the jump and the fall to the frame;
+- `$08` or `$09` in the byte `$0008`, through which the status bar passes the numbers that it draws. Here it is the clock at 9;
+- the sound driver's bytes, which the program runs through next. At most moments it gets lost there. In this one it returns
+  as if nothing had happened.
+
+**Controllers.** Both are used, the second one only in the last two frames. No frame holds left and right, or up and down,
+at the same time.
+
+**Power-on phase.** The made-up rooms contain what the program left on its stack, so the way through them depends on how the
+clocks stand at power-on. The movie sets `alignment 0`, `get-first 0` and `dot-offset 0`.
+We tried all 24 NTSC [clock combinations](../docs/nondeterminism.md) in `ratnes` with zero-filled RAM. **Four reach the
+credits,** all in the same frame: get-first 0 and dot offset 0, with each of the four alignments. In the other 20 the game is
+still in play at frame 17,400. Other contents of RAM at power-on haven't been tried.
+
+**Verification: replayed, not proved.** [games/castlevania3](../games/castlevania3/README.md) has the instructions that run, and the
+checks. Open are:
+
+- **It is not a fast run yet.** 3,300 frames of it only wait for the clock, and it collects 99 hearts that it turned out not
+  to need.
+- Mesen 2.1.1 starts with its clocks in another phase, in which this movie takes another way. A movie for that phase
+  hasn't been made.
+- It hasn't been tried on a console.
+- The same jump can open a stage select that the makers left in the program. That works on `ratnes` too, and play then
+  starts in the last stage. This run doesn't need it.
+
+The inputs were found by search. A published tool-assisted run leaves the picture in another stage and comes to the last one
+that way; that trick isn't used here, and nothing of that movie is in this one. If you know of this jump from before,
+[please tell us](https://github.com/mikolalysenko/ratnes/issues/new).
+
+**ROM:** `Castlevania III - Dracula's Curse (USA).nes` (whole-file SHA-256 `085ec6395681c7ebfda19c2986069c21a3d27738cc61ada76249de70a07ed7d3`).
+
+---
+
 ## Publication credits
 
 Thank you to everyone who published a movie, documented a route or preserved an
 earlier run. These are the author credits in our [Mario](../tools/compare/corpus/smb_runs.json)
 and [NES](../tools/compare/corpus/nes_runs.json) catalogs for the first four games above;
-there is no Karnov or Punch-Out!! movie in them.
+there is no Karnov, Punch-Out!! or Castlevania III movie in them.
 Each number links to the original TASVideos publication. We include earlier movies
 even when a later run improved the time. The per-game notes above identify which
 parts we used directly. [Comparison results](../docs/compare-sweep.md) record which

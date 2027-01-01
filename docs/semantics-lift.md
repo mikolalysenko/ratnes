@@ -2222,17 +2222,32 @@ header of the table, at the members that go on through a gate, and at everything
 
 **An answer that used receipts says so.** It starts with `if-receipts` and ends with how many times
 it used a line (one line for two equal tables counts twice) and the SHA-256. What is proved of it has one more premise, that
-those files, or those members, are right (`Vouched` in [`Parts.antt`](../crates/lift/specs/Parts.antt)). So such an
+those files, or those members, are right (`Vouched` in [`Receipts.antt`](../tools/liftcheck/specs/Receipts.antt)). So such an
 answer is for the way there. Before a bound is published, run the command once without
 `--receipts`: then nothing is left to believe, and the statement is the one from before.
 
-The digest can't protect against a line that somebody wrote by hand. And no theorem covers a line
-that is printed: the proof speaks of the answer, and that the line says what the run has checked is
-ordinary code ([`receipts.rt`](../tools/liftcheck/src/receipts.rt)) with tests (`tests/test_liftcheck_round8.py`,
-`tests/test_liftcheck_round10.py`). The number after `form=`
-goes up when what the check of books or members means changes or a fault in it is repaired, and then all
-older lines are refused. It doesn't name the build that printed the line. Both kinds share it: a member can be right by the books of its table,
-so its line is only as good as the check of books was.
+**A line that is printed is proved too.** The program can't make a receipt without a proof of what
+its line says (`Receipt` in [`receipts.rt`](../tools/liftcheck/src/receipts.rt)): the books or the
+members are right for a program with the SHA-256 in the line. `Receipts.antt` spells out the text of
+the line, character by character. What it says never depends on what the same run took by receipt.
+And it is just what a later run asks for: if each line that the run used was printed by an earlier
+one, its premise holds (`vouched_by` in [`Apart.antt`](../tools/liftcheck/proofs/Apart.antt)).
+
+This still has to be believed:
+
+- No two different files or programs have the same SHA-256.
+- The line came from this tool. Nothing tells it from one that somebody wrote by hand.
+- The proofs of the build that printed it were checked. The line doesn't name the build.
+- That a run prints the lines of its receipts as they are, and that it uses a line only if it is in
+  the file it was given, is ordinary code.
+- For books: both runs have read the same books from the same file. No clause says so, though the
+  reader has nothing but the file to go by. For a table it is proved, as
+  [`Reading.antt`](../crates/lift/specs/Reading.antt) says what its bytes are read as.
+
+The number after `form=` goes up when what the check of books or members means changes or a fault in
+it is repaired, and then all older lines are refused. Both kinds share it: a member can be right by
+the books of its table, so its line is only as good as the check of books was. The tests are in
+`tests/test_liftcheck_round8.py` and `tests/test_liftcheck_round10.py`.
 
 #### Locating a failed check
 

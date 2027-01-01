@@ -344,7 +344,10 @@ pub(crate) fn one_by_one(nes: &mut Nes, left: u32, out: &mut Output) -> u32
     let mut n: u64 = 0;
     while n < count {
         let k = piece(&nes.ppu, &nes.cart, count - n);
-        if k != 0 {
+        if k != 0 && piece_turns(&nes.ppu, &nes.cart) {
+            over += step_piece_turns(&mut nes.ppu, &mut nes.cart, &mut out.video, region, k, &mut wait);
+            n += k as u64;
+        } else if k != 0 {
             let turns = cycles_before(region, wait, k as u64 - 1);
             let mmc3 = low_line(&nes.cart);
             let look = if mmc3 && k >= strip::LOOKS { known(&nes.cart) } else { None };
@@ -398,6 +401,56 @@ fn tail_kind(ppu: &Ppu, cart: &Cart, left: u64) -> u8
         return 2;
     }
     0
+}
+
+/// `k` dots of a visible line (within dots 1..=256) on a board that filters short PPU A12 lows
+/// (non-MC-ACC MMC3 or RAMBO-1), drawing through `look` and delivering A12 turns at their own
+/// processor cycles. Returns how many CPU cycles ended.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// https://www.nesdev.org/wiki/RAMBO-1
+#[inline]
+fn step_piece_turns(
+    ppu: &mut Ppu,
+    cart: &mut Cart,
+    video: &mut Video,
+    region: Region,
+    k: u16,
+    wait: &mut u64,
+) -> u32
+    requires ready { specs.StripReady ppu.old }
+    requires some { 1 ≤ k }
+    requires fits { ppu.old.dot + k ≤ 257 }
+    requires board { specs.FiltersA12 cart.old × specs.Paged cart.old }
+    requires wait_ok { (0 < wait.old) × (wait.old ≤ (specs.timing_spec region).cpu_div + specs.ppu_div region) }
+    ensures small { result ≤ 129 }
+    ensures sem {
+        (w n g : ℕ) → specs.Stands region w n g wait.old →
+        specs.Stands region w (n + k) (g + result) wait.new
+        × ((ppu.new, cart.new, video.new)
+            ≡ specs.woven_tick (λ j. specs.between region w (n + j)) k ppu.old cart.old video.old)
+    }
+{
+    let timing = clock::timing(region);
+    let step = timing.ppu_div;
+    let length = timing.cpu_div;
+    let added = turn_before(cart, length, wait);
+    let u = *wait;
+    let turns = cycles_before(region, u, k as u64 - 1);
+    let beat = Beat { wait: u as u32, step: step as u32, length: length as u32, from: ppu.dot as u32 };
+    let tiles = ppu.ctrl_out & 0x10 != 0;
+    if k >= strip::LOOKS {
+        let look = look::find(cart);
+        strip::drawn(ppu, cart, &look, video, k);
+    } else {
+        let saved = clocks::save_a12(cart);
+        let none: Option<Look> = None;
+        strip::run(ppu, cart, &none, video, k);
+        clocks::restore_a12(cart, &saved);
+    }
+    clocks::line_part(cart, &beat, tiles, k as u32, turns as u32);
+    *wait = u + k as u64 * step - turns * length;
+    added + turns as u32
 }
 
 /// Runs one processor cycle on `cart` if a cycle ended before the next dot (`*wait > length`).
@@ -555,8 +608,10 @@ fn cycles_tail(region: Region, wait: u64, dots: u64, last: u64) -> u64
 }
 
 /// How many of the next `left` dots `strip` can take on a board that counts: on an MMC3-hosted
-/// board while A12 stays low, or on an MMC5 that is in its frame.
+/// board while A12 stays low, on a board that filters short PPU A12 lows (non-MC-ACC MMC3 or
+/// RAMBO-1), or on an MMC5 that is in its frame.
 /// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// https://www.nesdev.org/wiki/RAMBO-1
 /// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
 fn piece(ppu: &Ppu, cart: &Cart, left: u64) -> u16
     ensures within { result ≤ left }
@@ -569,6 +624,7 @@ fn piece(ppu: &Ppu, cart: &Cart, left: u64) -> u16
             × specs.Counted cart.now
             × (specs.mmc3_a12_low cart.now ≡ true)
             × specs.Paged cart.now)
+           ⊎ (specs.FiltersA12 cart.now × specs.Paged cart.now)
            ⊎ specs.InFrame cart.now)
     }
 {
@@ -579,12 +635,30 @@ fn piece(ppu: &Ppu, cart: &Cart, left: u64) -> u16
         && clocks::follows(cart)
         && look::covers(cart)
         && low_line(cart);
-    if !low && !reads::follows(cart) {
+    let filtered = clocks::filters_a12(cart) && look::covers(cart);
+    if !low && !filtered && !reads::follows(cart) {
         return 0;
     }
     let room = 257 - ppu.dot as u64;
     let k = if room < left { room } else { left };
     if k < strip::LEAST { 0 } else { k as u16 }
+}
+
+/// Whether a mid-line piece delivers filtered PPU A12 turns at their own processor cycles
+/// (`clocks::line_part`) rather than taking the low-A12 or MMC5 path.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// https://www.nesdev.org/wiki/RAMBO-1
+#[inline(always)]
+fn piece_turns(ppu: &Ppu, cart: &Cart) -> bool
+    ensures sem { result ≡ true → specs.FiltersA12 cart.now }
+    ensures not_turns {
+        result ≡ false → specs.FiltersA12 cart.now →
+        (specs.tiles_high ppu.now ≡ false)
+        × specs.Counted cart.now
+        × (specs.mmc3_a12_low cart.now ≡ true)
+    }
+{
+    clocks::filters_a12(cart) && !(ppu.ctrl_out & 0x10 == 0 && low_line(cart))
 }
 
 /// Whether `cart` is an MMC3-hosted board (including MC-ACC) whose last seen A12 level is low.

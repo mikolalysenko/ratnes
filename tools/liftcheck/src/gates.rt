@@ -6,21 +6,23 @@ use std::fs;
 
 use lift::CertError;
 use lift::cert_v3::Location;
-use lift::parts::{self, Aid, Taken};
+use lift::parts::{self, Aid};
 use lift::ring::Open;
-use lift::ring_gate::{Gates, admits, finish, guests, head, others, read, served, size};
+use lift::ring_gate::{Gates, admits, finish, guests, head, others, read, served};
 use lift::typed_gate::{Miss, Part};
 use lift::typed_serve::Spot;
 
 use crate::parallel;
-use crate::receipts::Receipts;
+use crate::receipts::{self, Claim, Receipt, Receipts};
 use crate::ring::Fault;
 
-ghost { from Rattle.lift.specs.Parts use Vouched };
+ghost { from Rattle.lift.specs.Parts use Believed };
 ghost { from Rattle.lift.specs.Ring use At, CheckedTo, Decoded, DecodedTo };
-ghost { from Rattle.lift.specs.RingGate use Held, Marked };
+ghost { from Rattle.lift.specs.RingGate use Held, Marked, OthersOk };
 ghost { from Rattle.lift.specs.TypedBond use Sound };
 ghost { from Rattle.lift.types use ring-Open as Open, typed_serve-Spot as Spot };
+ghost { from Rattle.liftcheck.specs.Receipts use Named, Vouched };
+ghost { from Rattle.liftcheck.types use receipts-Claim as Claim };
 
 /// The file of the gates of a table, and the files of the books between them.
 #[derive(Clone, Debug, Drop)]
@@ -42,13 +44,16 @@ pub fn of(all: &[Gated], k: usize) -> usize {
     i
 }
 
-// The rows that the books b, for which there is a receipt, serve besides those
-// in done. Their own rows stay unread.
+// The rows that the books b, for which there is a receipt with this line, serve
+// besides those in done. Their own rows stay unread.
 fn trust(
-    prg: &[u8], d: &[u8], o: &Open, gs: &Gates, b: &[u8], path: String, taken: &mut Vec<Taken>,
+    prg: &[u8], d: &[u8], o: &Open, gs: &Gates, b: &Vec<u8>, line: String, path: String, taken: &mut Vec<Claim>,
     done: Vec<Spot>, workers: usize, miss: &mut Miss, log: &mut Location,
 ) -> Result<Vec<Spot>, Fault>
     requires decoded { Decoded d.now o.now }
+    requires named {
+        line ≡ specs.receipts.books_line b.now o.now.table.cert.goals (specs.text.digest prg.now)
+    }
     ensures kept { Vouched prg.now taken.new → Vouched prg.now taken.old }
     ensures after {
         (v : List Spot) → result ≡ Ok v → Vouched prg.now taken.new →
@@ -59,7 +64,7 @@ fn trust(
         Ok(v) => v,
         Err(e) => return Err(Fault::Gate(e, path)),
     };
-    taken.push(Taken::books(&o.table.cert.goals, &aid));
+    taken.push(receipts::books(line, b, &o.table.cert.goals, &aid));
     let v = match parallel::serve(prg, d, o, gs, &aid, done, workers, miss) {
         Ok(v) => v,
         Err(e) => return Err(Fault::Gate(e, path)),
@@ -70,10 +75,11 @@ fn trust(
 // The rows that the books in the file serve besides those in done.
 fn next(
     prg: &[u8], d: &[u8], o: &Open, gs: &Gates, path: String, k: usize, workers: usize,
-    receipts: &mut Receipts, taken: &mut Vec<Taken>, done: Vec<Spot>,
+    receipts: &Receipts, taken: &mut Vec<Claim>, done: Vec<Spot>,
     side: &mut Option<usize>, miss: &mut Miss, log: &mut Location,
 ) -> Result<Vec<Spot>, Fault>
     requires decoded { Decoded d.now o.now }
+    requires program { receipts.now.prg ≡ specs.text.digest prg.now }
     ensures kept { Vouched prg.now taken.new → Vouched prg.now taken.old }
     ensures after {
         (v : List Spot) → result ≡ Ok v → Vouched prg.now taken.new →
@@ -85,8 +91,7 @@ fn next(
         Err(e) => return Err(Fault::File(e)),
     };
     if let Some(line) = receipts.find(&b, &o.table.cert.goals) {
-        receipts.used.push(line);
-        return trust(prg, d, o, gs, &b, path, taken, done, workers, miss, log);
+        return trust(prg, d, o, gs, &b, line, path, taken, done, workers, miss, log);
     }
     let aid = match parallel::shelf(prg, &o.table.cert.goals, &b, workers, side, log) {
         Ok(v) => v,
@@ -146,13 +151,15 @@ fn glance(
     Ok(())
 }
 
-/// Like lift::ring::check_next. What is in taken was not looked at.
+/// Like lift::ring::check_next. What is in taken was not looked at. What is in
+/// issued is right even if that isn't.
 pub fn check(
     prg: &[u8], ds: &[Vec<u8>], os: &[Open], k: usize, contracts: bool, extra: &[u8], gated: &Gated,
-    workers: usize, receipts: &mut Receipts, taken: &mut Vec<Taken>,
+    workers: usize, receipts: &Receipts, taken: &mut Vec<Claim>, issued: &mut Vec<Receipt>,
     side: &mut Option<usize>, miss: &mut Miss, log: &mut Location, hints: &[u8],
 ) -> Result<(), Fault>
     requires decoded { DecodedTo ds.now os.now (length os.now) }
+    requires program { receipts.now.prg ≡ specs.text.digest prg.now }
     ensures kept { Vouched prg.now taken.new → Vouched prg.now taken.old }
     ensures checked {
         result ≡ Ok tt → Vouched prg.now taken.new →
@@ -181,19 +188,22 @@ pub fn check(
         Ok(v) => v,
         Err(e) => return Err(Fault::Check(e)),
     };
-    match last(prg, ds, os, k, contracts, &book, &gs, &done, workers, receipts, taken, miss, log, hints) {
+    match last(prg, ds, os, k, contracts, &book, &gs, &done, workers, receipts, taken, issued, miss, log, hints) {
         Ok(()) => Ok(()),
         Err(e) => Err(if miss.part == Part::None { Fault::Check(e) } else { Fault::Gate(e, gated.path.clone()) }),
     }
 }
 
 // lift::ring_gate::finish, once there is a receipt for the members or several
-// workers have looked at them.
+// workers have looked at them. It looks at all the others, so if it accepts the
+// table there can be a receipt for the members.
 fn last(
     prg: &[u8], ds: &[Vec<u8>], os: &[Open], k: usize, contracts: bool, book: &Aid, gs: &Gates, done: &[Spot],
-    workers: usize, receipts: &mut Receipts, taken: &mut Vec<Taken>, miss: &mut Miss, log: &mut Location, hints: &[u8],
+    workers: usize, receipts: &Receipts, taken: &mut Vec<Claim>, issued: &mut Vec<Receipt>,
+    miss: &mut Miss, log: &mut Location, hints: &[u8],
 ) -> Result<(), CertError>
     requires decoded { DecodedTo ds.now os.now (length os.now) }
+    requires program { receipts.now.prg ≡ specs.text.digest prg.now }
     requires sound {
         (d : List ℕ) (o : Open) → At ds.now os.now k d o → Sound prg.now o.table.cert.goals book.now
     }
@@ -205,29 +215,45 @@ fn last(
     }
 {
     if k >= ds.len() || k >= os.len() { return Err(CertError::BadCount); }
-    let marks = seen(prg, &ds[k], &os[k], contracts, gs, book, done, workers, receipts, taken, miss, log, hints);
-    finish(prg, ds, os, k, contracts, book, gs, done, &marks, miss, log, hints)
+    let (marks, fresh) = seen(
+        prg, &ds[k], &os[k], contracts, gs, book, done, workers, receipts, taken, miss, log, hints,
+    );
+    finish(prg, ds, os, k, contracts, book, gs, done, &marks, miss, log, hints)?;
+    if let Some(claim) = fresh { issued.push(Receipt { claim }); }
+    Ok(())
 }
 
 // The members that a receipt or several workers say are right. finish does
-// without them if something else is wrong, or if there is only one worker.
+// without them if something else is wrong, or if there is only one worker. If the
+// run is to print a receipt for the members, there is a claim too. It is right if
+// finish accepts the table, and then it depends on nothing that was taken.
 fn seen(
     prg: &[u8], d: &Vec<u8>, o: &Open, contracts: bool, gs: &Gates, book: &Aid, done: &[Spot], workers: usize,
-    receipts: &mut Receipts, taken: &mut Vec<Taken>, miss: &mut Miss, log: &mut Location, hints: &[u8],
-) -> Vec<bool>
+    receipts: &Receipts, taken: &mut Vec<Claim>, miss: &mut Miss, log: &mut Location, hints: &[u8],
+) -> (Vec<bool>, Option<Claim>)
     requires decoded { Decoded d.now o.now }
     requires sound { Sound prg.now o.now.table.cert.goals book.now }
+    requires program { receipts.now.prg ≡ specs.text.digest prg.now }
     ensures kept { Vouched prg.now taken.new → Vouched prg.now taken.old }
-    ensures held { Vouched prg.now taken.new → Held prg.now d.now o.now result }
-{
-    if let Some(line) = receipts.members(d, size(o), &guests(gs)) {
-        receipts.used.push(line);
-        let marks = others(o, gs);
-        taken.push(Taken::members(d, o, &marks));
-        return marks;
+    ensures held { Vouched prg.now taken.new → Held prg.now d.now o.now result.0 }
+    ensures fresh {
+        (c : Claim) → result.1 ≡ Some c →
+        Named prg.now c
+        × Held prg.now d.now o.now result.0
+        × (OthersOk prg.now d.now o.now gs.now.enters → Believed prg.now c.means)
     }
-    if workers < 2 || !head(prg, d, o, contracts, gs, book, done, miss, log, hints) { return Vec::new(); }
-    parallel::members(prg, d, o, contracts, gs, book, hints, workers)
+{
+    let but = guests(gs);
+    let fresh = match receipts.members(d, o, &but) {
+        Some((claim, true)) => {
+            taken.push(claim);
+            return (others(o, gs), None);
+        }
+        Some((claim, false)) => Some(claim),
+        None => None,
+    };
+    if workers < 2 || !head(prg, d, o, contracts, gs, book, done, miss, log, hints) { return (Vec::new(), fresh); }
+    (parallel::members(prg, d, o, contracts, gs, book, hints, workers), fresh)
 }
 
 fn told(part: Part) -> &'static str {
