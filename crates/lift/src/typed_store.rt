@@ -1,0 +1,298 @@
+//! The contracts of a book as the check keeps them. Many contracts leave in
+//! the same states, and a row takes four kilobytes and more, so each row that
+//! some contract leaves in is kept once, and the contracts have its number.
+//! See specs/TypedStore.antt.
+#![dialect(Rust)]
+
+use crate::abs::AbsState;
+use crate::typed::{Cap, One, Pact, Row, Two};
+
+ghost { from native.List use get_elem? };
+ghost { from std.Option use some };
+
+/// A contract without exits, and the numbers of its exits among the rows of
+/// the store.
+pub struct Short {
+    pub pact: Pact,
+    pub exits: Vec<u32>,
+}
+
+/// The contracts of one book and the rows that they leave in.
+pub struct Store {
+    pub rows: Vec<Row>,
+    pub pacts: Vec<Short>,
+}
+
+fn ones(us: &[One]) -> Vec<One>
+    ensures same { result ≡ us.now }
+{
+    let mut out: Vec<One> = Vec::with_capacity(us.len());
+    out.extend_from_copies(us);
+    out
+}
+
+fn twos(us: &[Two]) -> Vec<Two>
+    ensures same { result ≡ us.now }
+{
+    let mut out: Vec<Two> = Vec::with_capacity(us.len());
+    out.extend_from_copies(us);
+    out
+}
+
+fn caps(us: &[Cap]) -> Vec<Cap>
+    ensures same { result ≡ us.now }
+{
+    let mut out: Vec<Cap> = Vec::with_capacity(us.len());
+    out.extend_from_copies(us);
+    out
+}
+
+fn copy(r: &Row) -> Row
+    ensures same { result ≡ r.now }
+{
+    Row { st: r.st, ones: ones(&r.ones), twos: twos(&r.twos), caps: caps(&r.caps), g: r.g }
+}
+
+// The rows with the numbers ks, or None if there is no row with one of them.
+fn named(rows: &[Row], ks: &[u32]) -> Option<Vec<Row>>
+    ensures sem {
+        (xs : _) → result ≡ some xs → (e : types.typed-Row) → xs ≡ specs.typed_store.named e rows.now ks.now
+    }
+{
+    let mut out: Vec<Row> = Vec::with_capacity(ks.len());
+    let mut i: usize = 0;
+    while i < ks.len() {
+        let n = ks[i] as usize;
+        if n >= rows.len() { return None; }
+        out.push(copy(&rows[n]));
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Contract i with its exits, or None if there is no such contract or a number
+/// of an exit names no row.
+pub(crate) fn whole(z: &Store, i: usize) -> Option<Pact>
+    ensures sem {
+        (p : types.typed-Pact) → result ≡ some p → get_elem? (specs.typed_store.full z.now) i ≡ some p
+    }
+{
+    if i >= z.pacts.len() { return None; }
+    let q = &z.pacts[i];
+    let Some(exits) = named(&z.rows, &q.exits) else { return None };
+    let entry = copy(&q.pact.entry);
+    let puts = ones(&q.pact.puts);
+    Some(Pact { entry, w: q.pact.w, puts, exits })
+}
+
+/// Book k may start in contract z: behind the first book that is one without
+/// exits.
+pub(crate) fn bare(k: usize, z: &Short) -> bool
+    ensures sem { result ≡ true → 0 < k → length z.now.exits ≡ 0 }
+{
+    if k == 0 { return true; }
+    z.exits.len() == 0
+}
+
+/// A store that is being filled. For each of its rows there is a mark made of
+/// all that the row says, and slots has the rows by their marks: a place there
+/// is 0 or the number of a row and one more. Nothing is proved of this, since
+/// the check is one of what the store holds in the end.
+pub(crate) struct Keeper {
+    store: Store,
+    marks: Vec<u64>,
+    slots: Vec<u32>,
+}
+
+pub(crate) fn keeper() -> Keeper {
+    let store = Store { rows: Vec::new(), pacts: Vec::new() };
+    Keeper { store, marks: Vec::new(), slots: vec![0; 1024] }
+}
+
+fn mix(h: u64, x: u64) -> u64 {
+    let y = (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    y ^ (y >> 32)
+}
+
+// Four bytes of a list, the ones from place 4 * i on.
+fn four(xs: &[u8; 2048], i: usize) -> u64 {
+    if i >= 512 { return 0; }
+    let a = (xs[4 * i] as u64) | ((xs[4 * i + 1] as u64) << 8);
+    a | ((xs[4 * i + 2] as u64) << 16) | ((xs[4 * i + 3] as u64) << 24)
+}
+
+fn mark_state(s: &AbsState, h: u64) -> u64 {
+    let r = &s.regs;
+    let mut h = mix(h, (r.pc as u64) | ((r.a.val as u64) << 16) | ((r.x.val as u64) << 24));
+    let mut i: usize = 0;
+    while i < 512 {
+        h = mix(h, four(&s.ram_mask, i) | (four(&s.ram_val, i) << 32));
+        i += 1;
+    }
+    h
+}
+
+fn mark_ones(us: &[One], h: u64) -> u64 {
+    let mut h = h;
+    let mut i: usize = 0;
+    while i < us.len() {
+        let u = us[i];
+        h = mix(h, (u.c as u64) | ((u.p as u64) << 16));
+        i += 1;
+    }
+    h
+}
+
+fn mark_twos(us: &[Two], h: u64) -> u64 {
+    let mut h = h;
+    let mut i: usize = 0;
+    while i < us.len() {
+        let u = us[i];
+        h = mix(h, (u.c as u64) | ((u.d as u64) << 16) | ((u.r as u64) << 32));
+        i += 1;
+    }
+    h
+}
+
+fn mark_caps(us: &[Cap], h: u64) -> u64 {
+    let mut h = h;
+    let mut i: usize = 0;
+    while i < us.len() {
+        let u = us[i];
+        h = mix(h, (u.q as u64) | ((u.most as u64) << 32));
+        i += 1;
+    }
+    h
+}
+
+fn mark(r: &Row) -> u64 {
+    let h = mark_state(&r.st, mix(r.g as u64, r.ones.len() as u64));
+    mark_caps(&r.caps, mark_twos(&r.twos, mark_ones(&r.ones, h)))
+}
+
+fn same(a: &Row, b: &Row) -> bool {
+    a.g == b.g && a.ones == b.ones && a.twos == b.twos && a.caps == b.caps && a.st == b.st
+}
+
+// Where the search for a row with the mark h begins in n slots.
+fn start(h: u64, n: usize) -> usize {
+    if n == 0 { return 0; }
+    (h % n as u64) as usize
+}
+
+// The next of n slots, and the first one after the last.
+fn next(at: usize, n: usize) -> usize {
+    let a = at.wrapping_add(1);
+    if a < n { a } else { 0 }
+}
+
+fn slot_at(slots: &[u32], at: usize) -> u32 {
+    if at < slots.len() { slots[at] } else { 0 }
+}
+
+// Row number j has the mark h and says the same as r.
+fn known(k: &Keeper, j: usize, r: &Row, h: u64) -> bool {
+    if j >= k.marks.len() || j >= k.store.rows.len() { return false; }
+    k.marks[j] == h && same(&k.store.rows[j], r)
+}
+
+// The place in slots of the row r with the mark h, or the free one for it.
+fn slot(k: &Keeper, r: &Row, h: u64) -> usize {
+    let n = k.slots.len();
+    let mut at = start(h, n);
+    let mut left = n;
+    while left > 0 {
+        let j = slot_at(&k.slots, at) as usize;
+        if j == 0 { return at; }
+        if known(k, j - 1, r, h) { return at; }
+        at = next(at, n);
+        left -= 1;
+    }
+    at
+}
+
+// The free place for a row with the mark h.
+fn free(slots: &[u32], h: u64) -> usize {
+    let n = slots.len();
+    let mut at = start(h, n);
+    let mut left = n;
+    while left > 0 {
+        if slot_at(slots, at) == 0 { return at; }
+        at = next(at, n);
+        left -= 1;
+    }
+    at
+}
+
+// The slots for the rows with these marks, n of them.
+fn spread(marks: &[u64], n: usize) -> Vec<u32> {
+    let mut slots: Vec<u32> = vec![0; n];
+    let mut j: usize = 0;
+    while j < marks.len() {
+        let at = free(&slots, marks[j]);
+        if at < slots.len() { slots[at] = (j + 1) as u32; }
+        j += 1;
+    }
+    slots
+}
+
+/// The number of a row that says the same as r, which may be r itself.
+pub(crate) fn number(k: &mut Keeper, r: Row) -> u32 {
+    let size = k.slots.len();
+    if k.marks.len().wrapping_mul(2) >= size { k.slots = spread(&k.marks, size.wrapping_mul(2)); }
+    let h = mark(&r);
+    let at = slot(k, &r, h);
+    let j = slot_at(&k.slots, at);
+    if j > 0 { return j - 1; }
+    let n = k.store.rows.len() as u32;
+    if at < k.slots.len() { k.slots[at] = n.wrapping_add(1); }
+    k.marks.push(h);
+    k.store.rows.push(r);
+    n
+}
+
+/// The row with the last of the numbers ns, or None if there is none.
+pub(crate) fn latest<'a>(k: &'a Keeper, ns: &[u32]) -> Option<&'a Row> {
+    if ns.len() == 0 { return None; }
+    let n = ns[ns.len() - 1] as usize;
+    if n >= k.store.rows.len() { return None; }
+    Some(&k.store.rows[n])
+}
+
+/// The contract that was added last.
+pub(crate) fn last(k: &Keeper) -> Option<&Pact> {
+    let n = k.store.pacts.len();
+    if n == 0 { return None; }
+    Some(&k.store.pacts[n - 1].pact)
+}
+
+/// One more contract. The one given has no exits; they are the rows with the
+/// numbers exits.
+pub(crate) fn add(k: &mut Keeper, pact: Pact, exits: Vec<u32>) {
+    k.store.pacts.push(Short { pact, exits });
+}
+
+fn numbers(k: &mut Keeper, rs: &[Row]) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < rs.len() {
+        out.push(number(k, copy(&rs[i])));
+        i += 1;
+    }
+    out
+}
+
+/// The contracts of a list, with their exits.
+pub(crate) fn stored(ps: &[Pact]) -> Store {
+    let mut k = keeper();
+    let mut i: usize = 0;
+    while i < ps.len() {
+        let p = &ps[i];
+        let exits = numbers(&mut k, &p.exits);
+        add(&mut k, Pact { entry: copy(&p.entry), w: p.w, puts: ones(&p.puts), exits: Vec::new() }, exits);
+        i += 1;
+    }
+    k.store
+}
+
+pub(crate) fn filled(k: Keeper) -> Store { k.store }

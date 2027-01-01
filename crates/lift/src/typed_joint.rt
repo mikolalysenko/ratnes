@@ -16,6 +16,7 @@ use crate::typed_pack;
 use crate::typed_pass::{self, Book, Listing};
 use crate::typed_price::{self, Term};
 use crate::typed_side;
+use crate::typed_store::{self, Store};
 
 ghost { from std.Option use some };
 ghost { from native.List use get_elem?, get_or };
@@ -23,7 +24,7 @@ ghost { from native.List use get_elem?, get_or };
 /// One of the books: the facts of the table that it proves, and its contracts.
 pub struct Side {
     pub own: Own,
-    pub pacts: Vec<Pact>,
+    pub store: Store,
 }
 
 /// Member number member uses contract number roots[k] of each book k. The
@@ -151,17 +152,18 @@ fn listing(b: &[u8], at: &mut usize, entry: &Row, form: Form) -> Listing {
 // Contract i of a book does what it says. Its rows are read from the bytes,
 // from place at onward.
 fn pact_ok(
-    prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, ys: &[Term], d: u32, ps: &[Pact],
+    prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, ys: &[Term], d: u32, ps: &Store,
     i: usize, form: Form, bytes: &[u8], at: &mut usize, log: &mut Location,
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires goals { specs.GoalsValid gs.now }
-    requires inside { i < length ps.now }
+    requires inside { i < length ps.now.pacts }
     ensures sem {
-        result ≡ true → specs.typed_side.Sworn prg.now gs.now t.now o.now lead ys.now d ps.now i
+        result ≡ true → specs.typed_side.Sworn prg.now gs.now t.now o.now lead ys.now d
+            (specs.typed_store.full ps.now) i
     }
 {
-    let l = listing(bytes, at, &ps[i].entry, form);
+    let l = listing(bytes, at, &ps.pacts[i].pact.entry, form);
     if typed_side::pact_ok(prg, gs, t, o, lead, ys, d, ps, i, &l.rows, &l.ways) { return true; }
     let (j, why, m) = typed_side::fault(prg, gs, t, o, lead, ys, d, ps, i, &l.rows, &l.ways);
     if j < l.rows.len() { log.at(j, &l.rows[j].st); }
@@ -173,18 +175,19 @@ fn pact_ok(
 
 // Every contract of one book does what it says.
 fn pacts_ok(
-    prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, ys: &[Term], d: u32, ps: &[Pact],
+    prg: &[u8], gs: &[GoalRec], t: &Table, o: &Own, lead: bool, ys: &[Term], d: u32, ps: &Store,
     form: Form, bytes: &[u8], at: &mut usize, log: &mut Location,
 ) -> bool
     requires non_empty { 0 < length prg.now }
     requires goals { specs.GoalsValid gs.now }
     ensures sem {
         result ≡ true →
-        specs.typed_bond.SwornTo prg.now gs.now t.now o.now lead ys.now d ps.now (length ps.now)
+        specs.typed_bond.SwornTo prg.now gs.now t.now o.now lead ys.now d
+            (specs.typed_store.full ps.now) (length ps.now.pacts)
     }
 {
     let mut i: usize = 0;
-    while i < ps.len() {
+    while i < ps.pacts.len() {
         if !pact_ok(prg, gs, t, o, lead, ys, d, ps, i, form, bytes, at, log) { return false; }
         i += 1;
     }
@@ -201,7 +204,7 @@ fn side_ok(
     ensures sem { result ≡ true → specs.typed_bond.SideOk prg.now gs.now j.now k }
 {
     let h = &j.sides[k];
-    pacts_ok(prg, gs, &j.table, &h.own, k == 0, &j.terms, j.d, &h.pacts, j.form, bytes, at, log)
+    pacts_ok(prg, gs, &j.table, &h.own, k == 0, &j.terms, j.d, &h.store, j.form, bytes, at, log)
 }
 
 fn sides_ok(
@@ -235,10 +238,10 @@ pub(crate) fn part_ok(
 {
     if k >= j.sides.len() { return false; }
     let h = &j.sides[k];
-    if i >= h.pacts.len() { return false; }
+    if i >= h.store.pacts.len() { return false; }
     let mut at = at;
     log.table = k;
-    pact_ok(prg, gs, &j.table, &h.own, k == 0, &j.terms, j.d, &h.pacts, i, j.form, bytes, &mut at, log)
+    pact_ok(prg, gs, &j.table, &h.own, k == 0, &j.terms, j.d, &h.store, i, j.form, bytes, &mut at, log)
 }
 
 // Every fact of the table has an owner.
@@ -256,11 +259,12 @@ fn door(j: &Joint, roots: &[u32], a: &AbsState, k: usize) -> bool
     ensures sem { result ≡ true → specs.typed_bond.Door j.now roots.now a.now k }
 {
     if k >= roots.len() { return false; }
-    let ps = &j.sides[k].pacts;
+    let ps = &j.sides[k].store.pacts;
     let i = roots[k] as usize;
     if i >= ps.len() { return false; }
-    if k > 0 && ps[i].exits.len() != 0 { return false; }
-    typed_edge::enters(&j.table, a, &ps[i].entry)
+    let z = &ps[i];
+    if !typed_store::bare(k, z) { return false; }
+    typed_edge::enters(&j.table, a, &z.pact.entry)
 }
 
 fn opens(j: &Joint, roots: &[u32], a: &AbsState, log: &mut Location) -> bool
@@ -346,8 +350,8 @@ fn bond_ok(
     let b = &j.bonds[k];
     if j.sides.len() == 0 || b.roots.len() == 0 { return false; }
     let g = b.roots[0] as usize;
-    if g >= j.sides[0].pacts.len() { return false; }
-    let p = &j.sides[0].pacts[g];
+    let Some(p) = typed_store::whole(&j.sides[0].store, g) else { return false };
+    let p = &p;
     let m = c.members[i];
     if m.started != TB_TRUE || !typed_pass::plain(pots[i]) { return false; }
     let a = cert::member_to_abs_state_raw(c, raw, off, count, true, i);
@@ -400,12 +404,12 @@ fn side(b: &[u8], at: &mut usize, pairs: usize, form: Form) -> Side {
     let cells = typed_book::flags(b, at, 256);
     let more = if pairs % 8 == 0 { 0 } else { 1 };
     let ties = typed_book::flags(b, at, pairs / 8 + more);
-    let pacts = if form.compact {
+    let store = if form.compact {
         typed_pack::pacts(b, at, true, form.summed)
     } else {
-        typed_book::pacts(b, at, true, form.summed)
+        typed_store::stored(&typed_book::pacts(b, at, true, form.summed))
     };
-    Side { own: Own { cells, ties }, pacts }
+    Side { own: Own { cells, ties }, store }
 }
 
 fn sides(b: &[u8], at: &mut usize, pairs: usize, form: Form) -> Vec<Side> {
