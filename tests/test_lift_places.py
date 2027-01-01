@@ -1206,6 +1206,21 @@ class Banks(PlacesCase):
         self.code_of([0x78, 0x8D, 0x00, 0x60, 0x4C, 0x04, 0xC0])
         self.refuse(table())
 
+    def test_an_open_byte_for_the_tiles(self):
+        """A byte from a controller port is stored in the cartridge. Only at $A000 to $AFFF it would
+        move the program. https://www.nesdev.org/wiki/MMC2#Registers"""
+        def table(at):
+            self.code_of([0x78, 0xAD, 0x16, 0x40, 0x8D, at % 256, at // 256, 0x4C, 0x07, 0xC0])
+            loop = Node(0xC007, chip=(0, 0, 0, 0, 0, 0), a=(0, 0), p=(0x24, 0x7D), late=1, soon=2, lo=0, bounded=0)
+            return Table(0x12, 0x13, 1000000, (Node(0xC000, chip=(0, 0, 0, 0, 0, 0)), [LATER, run(3)], 1),
+                         (loop, [run(1)], 1))
+        for at in (0x8000, 0x9FFF, 0xB000, 0xC000, 0xD000, 0xE000, 0xFFFF):
+            with self.subTest(at):
+                self.accept(table(at))
+        for at in (0xA000, 0xAFFF):
+            with self.subTest(at):
+                self.refuse(table(at))
+
     def test_the_other_chip(self):
         """A table for one chip is none for the other."""
         image = self.image()
