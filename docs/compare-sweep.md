@@ -1063,11 +1063,27 @@ states of ratnes, one after another. 42 show Mesen's pictures from one of them (
 | *Mahjang Companion* (136) | A bad dump: garbage in both |
 
 Six are PAL games: *Parasol Stars* (two versions), *Rainbow Islands*, *Parodius*, *Probotector II* and *Teenage Mutant Hero Turtles: Tournament
-Fighters*. An interrupt comes one instruction earlier or later in them. Nobody has published a netlist of the PAL chips, so it is **open** which
-emulator is right.
+Fighters*. An interrupt comes one instruction earlier or later in them. This run started Mesen's PAL console in a place that no start of ratnes goes with, so all
+PAL games have been played again since:
 
-In *Parodius* it is the same cycle as in *Kick Master*: with `power-on.unexpected-dmc-reload 0` ratnes shows Mesen's pictures. The wiki says that
-nobody knows whether [the 2A07 fetches twice](https://www.nesdev.org/wiki/DMA).
+**The PAL games, again (1 January 2027).** 83 games, 18 pictures of each, Mesen from the start `27/8/8/1016` and ratnes from the one that goes with it
+(`alignment 3`, `dot-offset 1`; five games run the same instructions from there for 1,500 frames). *Same* means all 18 pictures.
+
+| ratnes | Same | What changed |
+|---|---|---|
+| before | 61 | |
+| with DMA that halts a 2A07 only where it fetches an opcode | 63 | A [trace of the chip's bus](https://forums.nesdev.org/viewtopic.php?p=300927) has this rule, and so has Mesen. The demo "Years Behind", which plays samples while it draws, was torn in ratnes before |
+| and with the 2C07's own registers ([pinning.md](pinning.md#pal-and-the-dendy)) | 65 | Greyscale and the NMI's enable bit come at the end of a write, and the other instants moved back to where NTSC's put them |
+| the same with Mesen's instants and the habits of Mesen named above put into ratnes | 82 | One game more has no colours in either |
+
+So every difference has a cause that we know. Most of them come from one number: how long after the vertical blank flag could last be read as 0
+the processor sees the interrupt. It is 9 master clocks in Mesen and 6 in ratnes. On NTSC consoles test ROMs pin the two ends of this time in
+all four places of the clocks; carried over to the 2A07's clock in nanoseconds they give 6 or 7. No program that somebody ran on a PAL console shows it, so it
+is **believed and not measured**. In *Banana Prince*, *Elite*, *Parasol Stars*, *Street Gangs* and others, which count in a loop
+until the interrupt comes, one turn of the loop more or less gives other random numbers.
+
+In *Parodius* it is also the same cycle as in *Kick Master*: a 2A03 from after the middle of 1990 fetches twice there. The wiki says that
+nobody knows whether [the 2A07 does](https://www.nesdev.org/wiki/DMA).
 
 Most of these pictures show the same place with enemies, stars or dice elsewhere. Such a game counts in a loop while it waits for the next interrupt and
 takes the count as a random number, so one cycle more or less anywhere before is enough.

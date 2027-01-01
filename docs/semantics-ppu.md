@@ -173,12 +173,14 @@ checks them:
    ((ppu_tick ppu c vid).0.vblank ≡ false)
      × ((ppu_tick ppu c vid).0.vblanks ≡ (ppu.vblanks + 1) % 18446744073709551616)
    ```
-6. **`NmiCondition`** — `ppu_nmi` asserts only when `vblank = true`, `ctrl & $80 != 0`, and
-   `suppress_nmi = false`:
+6. **`NmiCondition`** — `ppu_nmi` asserts only when `vblank = true`, the enable bit has got to the output
+   (`nmi_enabled`), and `suppress_nmi = false`. On a 2C02 that bit is `ctrl & $80`; on a 2C07 or UA6538 it
+   is `nmi_on`, which follows some dots after a write ([the registers of a 2C07](#the-registers-of-a-2c07)):
    ```antt
    (ppu : Ppu) →
    ppu_nmi ppu ≡ true →
-   (ppu.vblank ≡ true) × (bit_and ppu.ctrl 128 ≢ 0) × (ppu.suppress_nmi ≡ false)
+   (ppu.vblank ≡ true) × (nmi_enabled ppu ≡ true) × (ppu.suppress_nmi ≡ false)
+     × (late_bits ppu.region ≡ false → bit_and ppu.ctrl 128 ≢ 0)
    ```
 7. **`ReadStatusClears`** — Reading `$2002` always clears both `vblank` and `w`:
    ```antt
@@ -199,12 +201,13 @@ The remaining theorem groups (8–14) state what the console's lifted machine
    a register read never turns `ppu_nmi` from `false` to `true`; a tick turns `ppu_nmi` on only
    at `(241, 1)`; and a register write turns `ppu_nmi` on only when writing `$2000` (modulo 8)
    while not warming up, with bit 7 non-zero, while `vblank` is already `true` and
-   `suppress_nmi` is `false`.
+   `suppress_nmi` is `false`. On a 2C07 or UA6538 the second way goes through a tick too: the last of
+   the dots that the written bit waits (`late_wait ≡ 1`).
 10. **Three ways the NMI output falls**
     (`ReadStatusClearsNmi`, `WriteCtrlClearBit7ClearsNmi`, `TickPreRenderDot1ClearsNmi`):
     reading `$2002` makes `ppu_nmi` `false`; writing `$2000` (modulo 8) with bit 7 clear while
-    not warming up makes `ppu_nmi` `false`; and ticking at `(pre_render_line, 1)` makes
-    `ppu_nmi` `false` (clearing `vblank`).
+    not warming up makes `ppu_nmi` `false` (on an NTSC console; on the others the line falls when the bit
+    arrives, 25); and ticking at `(pre_render_line, 1)` makes `ppu_nmi` `false` (clearing `vblank`).
 11. **`ppu_tick` follows `next_pos` for every value of the non-position fields**
     (`TickFollowsNextPos`):
     for every valid `(scanline, dot)`, the post-tick `(scanline, dot, odd_frame)` equals
@@ -252,10 +255,10 @@ about `crates/ppu` and supply the PPU's obligations for R1 (`ticks` and `nmi`):
     for every valid `Ppu`.
 17. **Exact NMI-field semantics**
     (`PpuNmiSemantics`):
-    gives the exact update of `vblank`, `ctrl`, `suppress_nmi`, and `suppress_vbl` under
-    `ppu_reset`, `reg_read`, `reg_write`, and `ppu_tick` (for valid positions):
-    - `ppu_reset`: preserves `vblank`, clears `ctrl = 0`, `suppress_nmi = false`,
-      `suppress_vbl = false`, so `ppu_nmi = false`.
+    gives the exact update of `vblank`, `ctrl`, `suppress_nmi`, and `suppress_vbl`, and of `nmi_on` and
+    `late_wait`, under `ppu_restart`, `reg_read`, `reg_write`, and `ppu_tick` (for valid positions):
+    - `ppu_restart`: preserves `vblank`, clears `ctrl = 0`, `suppress_nmi = false`,
+      `suppress_vbl = false`, `nmi_on = false` and `late_wait = 0`, so `ppu_nmi = false`.
     - `reg_read`: preserves `ctrl`; on `$2002` (mod 8) clears `vblank`, sets `suppress_nmi`
       on dots 1–3 of the region's suppression window, and sets `suppress_vbl` on dot 1.
     - `reg_write`: preserves `vblank` and `suppress_vbl`; sets `ctrl = byte` only when `reg & 7 == 0`
@@ -265,6 +268,8 @@ about `crates/ppu` and supply the PPU's obligations for R1 (`ticks` and `nmi`):
     - `ppu_tick`: preserves `ctrl`; clears `vblank`, `suppress_nmi`, `suppress_vbl` at
       `(pre_render_line, 1)`; at `(vblank_start_line, 1)` sets `vblank = true` unless
       `suppress_vbl` is set, and clears `suppress_vbl`.
+    - A read leaves `nmi_on` and `late_wait` alone, a write may start `late_wait` but never touches
+      `nmi_on`, and a tick counts `late_wait` down and sets `nmi_on` from `ctrl` with the last dot.
 18. **Reset by the console's wiring**
     (`ResetByWiring`):
     with `reset_wired` (NES-001), `ppu_reset` restarts the beam at `(0, restart_dot)`; preserves `region`,
@@ -288,6 +293,17 @@ about `crates/ppu` and supply the PPU's obligations for R1 (`ticks` and `nmi`):
     - NTSC normal (`odd = false` or `skip_latched = false`): **82,522** dots (`340 + 241 * 341 + 1`).
     - PAL: **82,522** dots (`340 + 241 * 341 + 1`).
     - Dendy: **`vbl * 341 + 341`** dots (**99,572** with `vbl = 291`).
+
+Two are about [the registers of a 2C07](#the-registers-of-a-2c07), and proved in
+[`specs/LateBits.antt`](../crates/ppu/specs/LateBits.antt):
+
+24. **An NTSC PPU is never late** (`NtscIsNeverLate`): at power-on and after a reset that reaches the PPU
+    `late_wait` is 0 and `nmi_on` is `false`. Every read, every write and every dot of an NTSC console keep
+    that. So its NMI line follows from `vblank`, `ctrl` and `suppress_nmi` alone.
+25. **On a 2C07 or UA6538 the enable bit comes late** (`EnableBitComesLate`): a write to `$2000`, with the
+    warm-up over, leaves `ppu_nmi` as it is. `nmi_on` keeps its old value until the last of `reg_late_wait`
+    dots, at least one, and with that dot it becomes bit 7 of the written byte, if neither `$2000` nor
+    `$2001` is written in between.
 
 ## R1 field-by-field coverage (`ticks` and `nmi`)
 
@@ -1140,6 +1156,41 @@ findings 3, 10, and NTSC line 241 dot 1):
    - Immediate `t -> v` outside rendering on `$2006` write 2 is left unchanged and marked
      `UNPINNED` in `crates/ppu/src/registers.rt` (hardware delay is 1–1.5 alignment-dependent dots).
 
+## The registers of a 2C07
+
+Three things that a write to `$2000` or `$2001` sets in motion go another way in the PAL PPU than in the 2C02. The
+source is the project [breaks](https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/pal.md), with
+photographs of the die on which the transistors are marked. Its page on the
+[UA6538](https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/umc6538.md) says that the Dendy's PPU has the
+same circuits for the NMI, for rendering and for `$2003`. ratnes does the same for both (`timing::late_bits`).
+
+- **Greyscale and the NMI's enable bit wait for the end of the write.** `Ppu::late_wait` counts the dots until they follow:
+  `PixelState::mask` and `Ppu::nmi_on`, the bit as it has got to the output. `Moment::late` has the number, from M2's fall and
+  `clock::LATE_WAY`, and it is at least one dot. `Ppu::nmi` therefore asks `nmi_on` where `late_bits` holds and bit 7 of
+  `ctrl` elsewhere (`nmi_enabled`). Emphasis goes with greyscale, since a pixel takes both
+  from the same place. Pinned for greyscale by a console's picture (`tests/test_host.py`,
+  `test_nmi_sync_pal_finding`). For the NMI it follows from the circuit alone, and `tests/test_pal_registers.py` only holds what
+  ratnes does: the NMI still comes if `$2000` is switched off in the cycle in which the vertical blank begins.
+- **Rendering is switched by the pixel clock.** The new state is taken over at the first middle of a dot after M2's fall
+  and handed on a dot later (`registers::switch_wait`). It always counts as a switch in the first half of its dot
+  (`timing::switches_early`), for the background's fetches, the copies of `t` and the last step of the sprites'
+  evaluation alike. **UNPINNED.**
+- **OAMADDR turns no row in the middle of an access.** A write to `$2003` is held for the pixel clock, and one more latch lets
+  OAM's address change only at the start of a dot when rendering goes off. So the rows that a 2C02G copies then
+  (`SpriteState::addr_copies`) stay whole: "It is known that in the 2C03, 2C04, 2C05, and 2C07, OAMADDR works as
+  intended" ([PPU_registers](https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions),
+  [PPU_variants](https://www.nesdev.org/wiki/PPU_variants)). `Ppu::set_oam_addr_copies` leaves the switch off where
+  `timing::late_bits` holds. The delay of the two latches is **not modelled**: what a program could see of it is less
+  than a dot.
+
+`quiet::beam_cycles` gives 0 while `late_wait` runs: the line can still move, so no block of instructions may start.
+
+What is proved of it: each of these functions computes the one that is written for it in `crates/ppu/specs`
+(`switch_wait`, `reg_late_wait`, `switches_early`, `nmi_enabled`, and `ppu_follow_writes` for the end of a dot), and the
+two theorems [24 and 25](#theorems-stated-in-specstheoremsantt-and-proved-in-proofstheoremsantt) above. That a write never
+waits for more than 3 dots is a bound of the state (`Ppu::late_wait`, `Moment::late`, `clock::count_late`). `Far` of
+[`Beam.antt`](../crates/nes/specs/Beam.antt), what a block may rely on, has `late_wait ≡ 0` as its third part.
+
 ## PPUMASK delay and left-column clipping (`mask30`, issue #30 task 2)
 
 *Record of an earlier state: where it differs from [The chip's own dots](#the-chips-own-dots-register-effects-in-all-four-positions-of-the-clocks), that section holds (issue #42). The delay is no longer a constant but follows from the position of the clocks.*
@@ -1367,8 +1418,9 @@ consoles come first where there are any: with these rules ratnes passes Accuracy
 positions, prints for blargg's `dmc_dma_during_read4` in each position one of the results that its
 readmes list, and has the values that the readme of
 [NES-INC2007Alignment](https://github.com/100thCoin/NES-INC2007Alignment) gives for each. The
-netlists are not in this repository. PAL consoles and the Dendy have no published netlist, so the
-same rules there are UNPINNED.
+netlists are not in this repository. For PAL consoles and the Dendy there is no netlist that one could run, so the
+same rules there are UNPINNED. What photographs of the 2C07's and the UA6538's dies show is in
+[The registers of a 2C07](#the-registers-of-a-2c07).
 
 The four positions, by the numbers of `tests/test_clock_edges.py`. The last two columns say where in
 a dot the PPU sees M2's edges:
@@ -1467,7 +1519,7 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    ([test-roms.md](test-roms.md#two-tests-that-consoles-fail)), and ratnes gives the same result. For DMA from
    the page `$20` there is one too: number 67 of `test_ppu_read_buffer.nes` wants each byte in its own place, and
    failed on two consoles in every run. For a read right after a write no record is known (UNPINNED on
-   consoles), nor for the 2C07 and the UA6538, whose netlists nobody has published.
+   consoles), nor for the 2C07 and the UA6538, of which there is no netlist to run.
 
    Whether the *second* write of `INC $2004` stores as well is open. The pulse that ends the first
    store also clears the latch, and if it outlasts the second write, that write is lost. In the netlist

@@ -20,7 +20,8 @@ from Rattle.ppu.specs.Sprites use
     spr_secondary_byte, spr_show_secondary,
     spr_switch_step, spr_turn_rows, spr_visible_step
 from Rattle.ppu.specs.Timing use
-    advance_dot_ppu, advance_dot_video, copy_horizontal, copy_vertical, dots_to_vblank, ppu_is_rendering, region_timing
+    advance_dot_ppu, advance_dot_video, copy_horizontal, copy_vertical, dots_to_vblank, late_bits, ppu_is_rendering,
+    region_timing, switches_early
 from Rattle.ppu.types use Ppu, Video, timing-RegionTiming as RegionTiming
 from RattleGenerated.Prelude use Bool, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ⊤, ◌&&◌, ◌≡◌, ◌⊎◌, ◌||◌
 from native.List use get_or, replicate, set
@@ -64,6 +65,8 @@ ppu_power_on_flags r init_vbl init_ovf = record {
   ctrl_out = 0;
   mask_out = 0;
   out_wait = 0;
+  late_wait = 0;
+  nmi_on = false;
   v_copy_delay = 0;
   copy_lets = 0;
   oam_addr = 0;
@@ -112,6 +115,8 @@ ppu_restart ppu = record ppu {
   ctrl_out = 0;
   mask_out = 0;
   out_wait = 0;
+  late_wait = 0;
+  nmi_on = false;
   v_copy_delay = 0;
   copy_lets = 0;
   fine_x = 0;
@@ -139,11 +144,17 @@ ppu_restart ppu = record ppu {
 abbrev pub ppu_reset : Ppu → Ppu
 ppu_reset ppu = cond ppu.reset_wired (ppu_restart ppu) ppu
 
--- NMI output level: `vblank && (ctrl & $80 != 0) && !suppress_nmi`.
+-- The enable bit of the NMI as it stands at the PPU's output: bit 7 of `$2000`, or on a 2C07 or UA6538
+-- the one that has got there from the register (`late_wait`).
+-- https://www.nesdev.org/wiki/PPU_registers#PPUCTRL
+-- https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/pal.md
+abbrev pub nmi_enabled : Ppu → Bool
+nmi_enabled ppu = cond (late_bits ppu.region) ppu.nmi_on (not (eqb (bit_and ppu.ctrl 128) 0))
+
+-- NMI output level: the vertical blank flag and the enable bit, unless a read of `$2002` took the flag.
 -- https://www.nesdev.org/wiki/NMI
 abbrev pub ppu_nmi : Ppu → Bool
-ppu_nmi ppu =
-  (ppu.vblank && not (eqb (bit_and ppu.ctrl 128) 0)) && not ppu.suppress_nmi
+ppu_nmi ppu = (ppu.vblank && nmi_enabled ppu) && not ppu.suppress_nmi
 
 -- Whether the PPU is in a line without a picture (matches `Ppu::blank_line`).
 -- https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
@@ -380,8 +391,7 @@ ppu_tick_sprite_latch ppu dot shown copying addr ptr =
 unfoldable pub ppu_reload_body : Ppu → ℕ → Bool → Bool → Ppu
 ppu_reload_body ppu dot pre_render access =
   let p1 = cond (eqb dot 257 && ppu.bg.was_on) (copy_horizontal ppu) ppu in
-  let switches = ppu.bg.early && eqb ppu.mask_delay 1 in
-  let on = cond switches ppu.mask_next_active ppu.rendering_active in
+  let on = cond (switches_early ppu) ppu.mask_next_active ppu.rendering_active in
   cond (pre_render && leb 280 dot && leb dot 304 && on)
     (cond access (conflict_vertical p1) (copy_vertical p1))
     p1
@@ -450,22 +460,38 @@ ppu_tick_line ppu line dot t c vid =
 abbrev pub ppu_copy_waits : ℕ → ℕ
 ppu_copy_waits wait = cond (eqb wait 1) 5 (cond (eqb wait 4) 0 (wait - 1))
 
+-- The end of a dot for what a write to `$2000` or `$2001` has on its way: the outputs of the two registers,
+-- which follow when M2 has fallen (`out_wait`), and on a 2C07 or UA6538 greyscale and the enable bit of the
+-- NMI, which come later still (`late_wait`).
+-- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
+-- https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/pal.md
+abbrev pub ppu_follow_writes : Ppu → Ppu
+ppu_follow_writes ppu =
+  let falls = eqb ppu.out_wait 1 in
+  record ppu {
+    out_wait = ppu.out_wait - 1;
+    ctrl_out = cond falls ppu.ctrl ppu.ctrl_out;
+    mask_out = cond falls ppu.mask ppu.mask_out;
+    late_wait = ppu.late_wait - 1;
+    nmi_on = cond (eqb ppu.late_wait 1) (not (eqb (bit_and ppu.ctrl 128) 0)) ppu.nmi_on;
+    pixel = record ppu.pixel { mask = cond (ltb 1 ppu.late_wait) ppu.pixel.mask ppu.mask };
+  }
+
 -- The end of a dot: the address of a second write to `$2006`, or the wait for it; OAMADDR (`addr`, as
 -- it was before the dot), which stays when a write to `$2003` holds it, and steps when the pulse of a
 -- write to `$2004` comes (`spr_step_late`, bit 2 of `addr_held`); what `$2000`, `$2001` and
--- `$2005` hold for the pixels, some of it only when M2 has fallen after the write; and the latch of
+-- `$2005` hold for the pixels, some of it only a while after the write (`ppu_follow_writes`); and the latch of
 -- the PPU's data pins, which can still follow what the PPU drives after a read (`reg_follow`). Outside
 -- rendering a new `v` shows on the bus at once, including `$3F00-$3FFF`, and the latch outside holds.
 -- https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
 -- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
 abbrev pub ppu_end_dot : Ppu → ℕ → Cart → (Ppu × Cart)
 ppu_end_dot ppu addr c =
-  let falls = eqb ppu.out_wait 1 in
   let shows = eqb ppu.v_copy_delay 1 && not (ppu_is_rendering ppu) in
   let q = cond (ltb 0 ppu.latch_follows) (reg_follow ppu) ppu in
   let held = ppu.spr.addr_held in
   let due = not (eqb (bit_and held 4) 0) in
-  (record ppu {
+  (ppu_follow_writes (record ppu {
     v = cond (eqb ppu.v_copy_delay 1) ppu.t ppu.v;
     v_copy_delay = ppu_copy_waits ppu.v_copy_delay;
     copy_lets = cond (eqb ppu.v_copy_delay 1) (bit_or 32512 (bit_and ppu.t 255)) ppu.copy_lets;
@@ -475,14 +501,11 @@ ppu_end_dot ppu addr c =
       eval_end = cond (due && spr_late_ends ppu) true ppu.spr.eval_end;
     };
     bg = record ppu.bg { was_on = ppu.rendering_active };
-    pixel = record ppu.pixel { fine_x = ppu.fine_x; mask = ppu.mask };
-    out_wait = ppu.out_wait - 1;
-    ctrl_out = cond falls ppu.ctrl ppu.ctrl_out;
-    mask_out = cond falls ppu.mask ppu.mask_out;
+    pixel = record ppu.pixel { fine_x = ppu.fine_x };
     latch_follows = 0;
     io_latch = q.io_latch;
     latch_age = q.latch_age;
-  }, cond shows (cart_ppu_addr c (bit_and ppu.t 16383)) c)
+  }), cond shows (cart_ppu_addr c (bit_and ppu.t 16383)) c)
 
 -- Counts one dot of the wait after a write to `$2001`, and at its end switches rendering.
 -- When rendering turns off, drives the low 14 bits of `v` (including

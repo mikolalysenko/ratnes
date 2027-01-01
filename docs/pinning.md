@@ -201,14 +201,60 @@ the two constants.
 
 On PAL a cycle is 16 master clocks and a dot 5, so there is one position only, which passes through
 all of its 16 places from cycle to cycle ([forum](https://forums.nesdev.org/viewtopic.php?p=58523#p58523)).
-`nmi_sync/demo_pal.nes` waits for the vertical blank flag and then writes to `$2001` at a set time.
-Its author, who ran it on a console, writes where the line that it draws can begin after a reset:
-column 82, 83 or 84. With `byte_at` 13 or 14 more than `flag_at` the 16 places give those three
-columns and no other. The NTSC values scaled to PAL gave a difference of 11 and in some starts
-column 81. ratnes has 15 and 1: from all 40 starts that its two parameters allow, the line begins in
-column 82, 83 or 84. (Mesen 2.1.1 reads the flag 5 master clocks later in the cycle and draws the line from
-column 81 in 21 of 33 starts.) How the 14 divides between the flag and the picture is UNPINNED, and
-so are PAL's `read_at` and all of the Dendy's values.
+M2 is high for 19 half clocks of 32 on the 2A07 and for 15 of 24 on the 2A03
+([CPU variants](https://www.nesdev.org/wiki/CPU_variants)), that is for 9.5 master clocks and for 7.5. The PAL
+instants are NTSC's, set out from M2's rise and fall in the same way, with the delays between the chips
+taken as the same number of nanoseconds:
+
+| Event | NTSC, of 12 | PAL, of 16 | How it follows |
+| --- | --- | --- | --- |
+| M2 rises | 2.5 | 4.5 | 9.5 before it falls |
+| The vertical blank flag freezes for a read (`flag_at`) | 2 | 4 | with M2's rise |
+| The CPU's byte has reached a register (`byte_at`) | 5 | 7 | 2.5 after the rise |
+| The CPU looks at NMI and IRQ (`lines_at`) | 7 | 10 | 90 to 140 ns before the fall: 10 or 11 |
+| M2 falls (`SEND_DELAY`) | 10 | 14 | |
+
+**The 2C07's registers differ from the 2C02's.** The project
+[breaks](https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/pal.md) has photographs of the
+2C07's die with its transistors marked. (We had written here that nobody had published the circuit. That was wrong.)
+
+- **Greyscale** (`$2001` bit 0) leaves its register through a transistor that conducts only while `$2001`
+  isn't being written. So it changes when the write *ends*. On a 2C02 it goes out at once.
+- **The NMI's enable bit** (`$2000` bit 7) has the same transistor.
+- **Rendering on or off** passes two flip-flops and two latches that the pixel clock drives. It changes one to two
+  dots later than on a 2C02, always in the middle of a dot.
+- A write to `$2003` goes through a circuit that holds it for the pixel clock, and another latch keeps OAM's address to the
+  end of a dot when rendering goes off. ratnes has neither yet, only what follows from them: there no write makes the
+  chip copy a row of OAM (`Ppu::set_oam_addr_copies`).
+
+The first point explains a console's picture. `nmi_sync/demo_pal.nes` waits for the vertical blank flag and then
+switches greyscale on for a few cycles. Its author, who ran it on a console, writes where the line that it draws
+can begin after a reset, and put marks there: column 82, 83 or 84. Scaled from NTSC alone the line would begin some
+two dots too far left. Greyscale has to come 13 to 15 master clocks after the flag's instant, where NTSC has 3, and the
+difference is M2's high half. With the circuit in place one number is left: the way from M2's fall to the picture
+(`LATE_WAY`). Of 0 to 8 master clocks only 5 and 6, 190 to 230 ns, give the three columns and no other in the 40 starts
+that ratnes's parameters allow. (Mesen 2.1.1 draws the line from column 81 in 21 of 33 starts.)
+
+Until 1 January 2027 ratnes had no such circuit. It had `byte_at` 15 and `flag_at` 1, which put this line where the
+console has it, but moved every write to `$2000`, `$2005` and `$2006` along with it, two dots too late, and it let the CPU see an NMI
+half a cycle too late.
+
+**The Dendy's chips have been looked at as well.** The same project has a page on the
+[UA6538](https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/umc6538.md). It lists what this PPU shares
+with the 2C07: the NMI's output behind a latch, the circuit that switches rendering, the one for `$2003` and the one that
+keeps OAM's address. It doesn't name greyscale's transistor. In the project's
+[drawing](https://github.com/emu-russia/breaks/blob/master/Logisim/6538_PPU.circ) the UA6538's registers are the 2C07's but for
+one latch on an emphasis bit, and both drawings leave out greyscale's transistor, which the photograph of the 2C07 shows. So
+ratnes takes it to be there in both, and `timing::late_bits` holds for
+both. The project also has the circuit of the
+[UA6527P's clock divider](https://github.com/emu-russia/breaks/tree/master/Docs/UMC6527P). Followed step by step with a small
+script, it divides by 15 and holds its output high for 18 half clocks of 30. Taking that output for M2 gives the Dendy's
+instants in the way of the table above, of 15 clocks: M2 rises at 4 and falls at 13, `flag_at` 4, `byte_at` and `read_at` 7,
+`lines_at` and `write_at` 10. Before, they were 2, 6, 6, 9 and 8, scaled from NTSC.
+
+**What no program or measurement has checked:** the PAL values of the table other than the distance from `flag_at` to greyscale
+(`demo_pal.nes` gives the same columns with every `lines_at` from 4 to 16), the switching of rendering, and all
+of the Dendy's values: they follow from two circuits, not from a console.
 
 The sections below are the record of what was measured with the older model, one instant for reads
 and one for writes. Where they name `read_at`, `write_at` or `lines_at` of `5`, `7` and `11`, those
@@ -383,7 +429,7 @@ PAL clock/PPU settings, and CPU interrupt-polling/hijacking/RDY behaviour (issue
 | DMA | `crates/nes/src/dma.rt` | `start_dmc_disable` (`odd_cycle ? 3 : 2`) | `3`/`2` | `2`/`1`: fail (1 AC: `Explicit DMA Abort` `fail 2`) | `4`/`3`: fail (1 AC: `Explicit DMA Abort` `fail 2`) | **pinned** |
 | DMA | `crates/nes/src/dma.rt` | `finish_dmc_read` `dmc_after_load` | `3` | `2`: fail (1 AC: `Implicit DMA Abort` `fail 2`; 2 synth) | `4`: fail (1 AC: `Implicit DMA Abort` `fail 2`; 2 synth) | **pinned** |
 | PAL | `crates/nes/src/clock.rt` | PAL `read_at` | `7` | `6`: pass `pal_apu_tests` | `8`: pass `pal_apu_tests` | **not pinned** (`pal_apu_tests`) |
-| PAL | `crates/nes/src/clock.rt` | PAL `write_at` (now `byte_at`, `15`: see "PAL and the Dendy" above) | `14` (was `9`) | `9`: fail `nmi_sync/demo_pal.nes` (1 px left); `13`: fail `demo_pal` at `alignment=4` (`x=81`) | `15`: blocked by `TimingInstantsOrdered` (`write_at < lines_at = 15`) | **pinned** (`nmi_sync/demo_pal.nes` + `test_pal_and_ntsc_ppumask_write_instant_dot`) |
+| PAL | `crates/nes/src/clock.rt` | PAL `write_at` (now `byte_at`, `7`: see "PAL and the Dendy" above) | `14` (was `9`) | `9`: fail `nmi_sync/demo_pal.nes` (1 px left); `13`: fail `demo_pal` at `alignment=4` (`x=81`) | `15`: blocked by `TimingInstantsOrdered` (`write_at < lines_at = 15`) | **pinned** (`nmi_sync/demo_pal.nes` + `test_pal_and_ntsc_ppumask_write_instant_dot`) |
 | PAL | `crates/nes/src/clock.rt` | PAL `lines_at` | `15` | `14`: pass `pal_apu_tests` | `16`: pass `pal_apu_tests` | **not pinned** |
 | PAL | `crates/ppu/src/timing.rt` | PAL `lines_per_frame` / `pre_render_line` | `312` / `311` | `311` / `310`: pass `pal_apu_tests` (2 synth fail) | `313` / `312`: pass `pal_apu_tests` (1 synth fail) | **not pinned on HW** |
 | PAL | `crates/ppu/src/lib.rt` | Forced OAM refresh dot parity `(dot & 1) == 0` | even | odd: pass `test_ppu_regions.py` | — | **not pinned** |
