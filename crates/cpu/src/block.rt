@@ -52,6 +52,55 @@ pub struct Map {
     /// `status_until` of the run.
     pub status: u8,
     pub status_until: u32,
+    /// Trial: before this cycle of the run, writes to the picture chip's registers can wait for it, with the bits of
+    /// `$2000` and `$2001` that must stay as they are; and whether those to the sound chip's channels can.
+    pub calm: u32,
+    pub tones: bool,
+    pub ctrl: u8,
+    pub mask: u8,
+}
+
+/// Trial, not proved: writes that a block goes past and the chips take later, each with its cycle since the chip's own
+/// place (`owed`, `behind`), its register and its byte: cycle * 8192 + register * 256 + byte.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Notes {
+    pub picture: [u32; 256],
+    pub pictures: u32,
+    pub sound: [u32; 64],
+    pub sounds: u32,
+    /// How far the chips are behind as the run begins.
+    pub owed: u32,
+    pub behind: u32,
+}
+
+impl Notes {
+    pub fn new() -> Notes {
+        Notes { picture: [0; 256], pictures: 0, sound: [0; 64], sounds: 0, owed: 0, behind: 0 }
+    }
+}
+
+/// Notes a store to `at`, in cycle `r.t + 3`, if its chip can take it later.
+fn noted(r: &mut Regs, log: &mut Notes, map: &Map, op: u8, at: u32) -> bool {
+    let t = r.t.wrapping_add(3);
+    let v = stored(r, op);
+    if at < 0x4000 {
+        let reg = at & 7;
+        let held = if reg == 0 { (v ^ map.ctrl as u32) & 0x80 } else if reg == 1 { (v ^ map.mask as u32) & 0x18 } else { 0 };
+        if t >= map.calm || held != 0 || reg >= 2 && reg <= 4 || log.pictures >= 256 {
+            return false;
+        }
+        log.picture[log.pictures as usize] = ((log.owed + t) << 13) | (reg << 8) | v;
+        log.pictures += 1;
+    } else {
+        let reg = at & 0xFF;
+        if !map.tones || reg == 0x10 || reg > 0x13 || log.sounds >= 64 {
+            return false;
+        }
+        log.sound[log.sounds as usize] = ((log.behind + t) << 13) | (reg << 8) | v;
+        log.sounds += 1;
+    }
+    r.changed = true;
+    true
 }
 
 /// The registers of a run, outside `Cpu` so that they stay in the host's.
@@ -397,7 +446,7 @@ fn zero_page(r: &mut Regs, ram: &mut [u8; 2048], op: u8, at: u32, kind: u32, ext
 /// The end of an instruction with an absolute address, which may be the status
 /// register's.
 #[inline(always)]
-fn absolute(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, op: u8, at: u32, kind: u32) -> u32
+fn absolute(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, op: u8, at: u32, kind: u32) -> u32
     requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
     requires small { at < 65536 }
     ensures ends { (result ≡ 0) ⊎ (result ≡ 3) }
@@ -420,14 +469,17 @@ fn absolute(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map
         r.polled = r.t.wrapping_add(4);
         return done(r, 3, 4, at);
     }
+    if kind == WRITE && (at >> 8 == 0x20 || at >> 8 == 0x40) && noted(r, log, map, op, at) {
+        return done(r, 3, 4, at | WROTE);
+    }
     let last = ahead(r, 2);
-    reach(r, ram, prg, wram, map, op, at, kind, 3, 3, last)
+    reach(r, ram, prg, wram, log, map, op, at, kind, 3, 3, last)
 }
 
 /// The end of an instruction whose address is known: `step` cycles are over,
 /// the last of them at `last`.
 #[inline(always)]
-fn reach(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, op: u8, at: u32, kind: u32, bytes: u32, step: u32, last: u32) -> u32
+fn reach(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, op: u8, at: u32, kind: u32, bytes: u32, step: u32, last: u32) -> u32
     requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
     requires small { (at < 65536) × (1 ≤ step) × (step ≤ 5) }
     ensures ends { (result ≡ 0) ⊎ (result ≡ step) }
@@ -470,7 +522,7 @@ fn reach(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &
 /// An index added to a base: the cycle that reads before the carry is in is
 /// left out of a load that needs none.
 #[inline(always)]
-fn indexed(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, op: u8, base: u32, index: u32, kind: u32, bytes: u32, step: u32, last: u32) -> u32
+fn indexed(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, op: u8, base: u32, index: u32, kind: u32, bytes: u32, step: u32, last: u32) -> u32
     requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
     requires small { (base < 65536) × (index < 256) × (1 ≤ step) × (step ≤ 4) }
     ensures ends { (result ≡ 0) ⊎ (result ≡ step) ⊎ (result ≡ step + 1) }
@@ -493,7 +545,7 @@ fn indexed(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map:
     r.crossed = sum > 0xFF;
     if kind == READ && sum <= 0xFF {
         r.addr_hi = at >> 8;
-        return reach(r, ram, prg, wram, map, op, at, kind, bytes, step, last);
+        return reach(r, ram, prg, wram, log, map, op, at, kind, bytes, step, last);
     }
     let early = (base & 0xFF00) | (sum & 0xFF);
     if kind == READ && map.hollow && early >= 0x4020 && early < 0x6000 {
@@ -507,7 +559,7 @@ fn indexed(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map:
     if kind == WRITE {
         r.data = stored(r, op);
     }
-    reach(r, ram, prg, wram, map, op, at, kind, bytes, step + 1, early)
+    reach(r, ram, prg, wram, log, map, op, at, kind, bytes, step + 1, early)
 }
 
 /// A load that needs the carry, and whose read before it goes nowhere: whatever
@@ -540,7 +592,7 @@ fn past_nothing(r: &mut Regs, ram: &[u8; 2048], prg: &[u8], wram: &[u8], map: &M
 
 /// The address is in the zero page at `lo` with X added.
 #[inline(always)]
-fn by_pointer_x(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, op: u8, lo: u32, kind: u32) -> u32
+fn by_pointer_x(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, op: u8, lo: u32, kind: u32) -> u32
     requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
     requires small { lo < 256 }
     ensures ends { (result ≡ 0) ⊎ (result ≡ 5) }
@@ -560,12 +612,12 @@ fn by_pointer_x(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8],
     r.addr_lo = low(ram, ptr);
     r.addr_hi = low(ram, second);
     let at = r.addr_lo | (r.addr_hi << 8);
-    reach(r, ram, prg, wram, map, op, at, kind, 2, 5, second)
+    reach(r, ram, prg, wram, log, map, op, at, kind, 2, 5, second)
 }
 
 /// The address is what the zero page has at `lo`, with Y added.
 #[inline(always)]
-fn by_pointer_y(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, op: u8, lo: u32, kind: u32) -> u32
+fn by_pointer_y(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, op: u8, lo: u32, kind: u32) -> u32
     requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
     requires small { lo < 256 }
     ensures ends { (result ≡ 0) ⊎ (result ≡ 4) ⊎ (result ≡ 5) }
@@ -583,7 +635,7 @@ fn by_pointer_y(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8],
     let base = low(ram, lo) | (low(ram, second) << 8);
     r.ptr = lo;
     let y = r.y;
-    indexed(r, ram, prg, wram, map, op, base, y, kind, 2, 4, second)
+    indexed(r, ram, prg, wram, log, map, op, base, y, kind, 2, 4, second)
 }
 
 /// An instruction without an operand in memory: `lo` is the byte after the
@@ -868,7 +920,7 @@ fn pull(r: &mut Regs, ram: &[u8; 2048], map: &Map, op: u8) -> u32
 
 /// Runs the instruction in `word`, and says how it ended.
 #[inline(always)]
-fn instruction(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, word: u32) -> u32
+fn instruction(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, word: u32) -> u32
     requires fine { specs.block_stage.Fine r.old × (r.old.t + 8 < 2 ^ 32) }
     requires word {
         specs.block_stage.Word (specs.block.env prg.now map.now) ram.old wram.old r.old.pc word
@@ -903,21 +955,21 @@ fn instruction(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], 
         decode::MODE_ZPX_RMW => zero_page(r, ram, op, (lo + x) & 0xFF, MODIFY, 1),
         decode::MODE_ZPY_R => zero_page(r, ram, op, (lo + y) & 0xFF, READ, 1),
         decode::MODE_ZPY_W => zero_page(r, ram, op, (lo + y) & 0xFF, WRITE, 1),
-        decode::MODE_ABS_R => absolute(r, ram, prg, wram, map, op, word >> 8, READ),
-        decode::MODE_ABS_W => absolute(r, ram, prg, wram, map, op, word >> 8, WRITE),
-        decode::MODE_ABS_RMW => absolute(r, ram, prg, wram, map, op, word >> 8, MODIFY),
-        decode::MODE_ABX_R => { let last = ahead(r, 2); indexed(r, ram, prg, wram, map, op, word >> 8, x, READ, 3, 3, last) }
-        decode::MODE_ABY_R => { let last = ahead(r, 2); indexed(r, ram, prg, wram, map, op, word >> 8, y, READ, 3, 3, last) }
-        decode::MODE_ABX_W => { let last = ahead(r, 2); indexed(r, ram, prg, wram, map, op, word >> 8, x, WRITE, 3, 3, last) }
-        decode::MODE_ABY_W => { let last = ahead(r, 2); indexed(r, ram, prg, wram, map, op, word >> 8, y, WRITE, 3, 3, last) }
-        decode::MODE_ABX_RMW => { let last = ahead(r, 2); indexed(r, ram, prg, wram, map, op, word >> 8, x, MODIFY, 3, 3, last) }
-        decode::MODE_ABY_RMW => { let last = ahead(r, 2); indexed(r, ram, prg, wram, map, op, word >> 8, y, MODIFY, 3, 3, last) }
-        decode::MODE_IZX_R => by_pointer_x(r, ram, prg, wram, map, op, lo, READ),
-        decode::MODE_IZX_W => by_pointer_x(r, ram, prg, wram, map, op, lo, WRITE),
-        decode::MODE_IZX_RMW => by_pointer_x(r, ram, prg, wram, map, op, lo, MODIFY),
-        decode::MODE_IZY_R => by_pointer_y(r, ram, prg, wram, map, op, lo, READ),
-        decode::MODE_IZY_W => by_pointer_y(r, ram, prg, wram, map, op, lo, WRITE),
-        decode::MODE_IZY_RMW => by_pointer_y(r, ram, prg, wram, map, op, lo, MODIFY),
+        decode::MODE_ABS_R => absolute(r, ram, prg, wram, log, map, op, word >> 8, READ),
+        decode::MODE_ABS_W => absolute(r, ram, prg, wram, log, map, op, word >> 8, WRITE),
+        decode::MODE_ABS_RMW => absolute(r, ram, prg, wram, log, map, op, word >> 8, MODIFY),
+        decode::MODE_ABX_R => { let last = ahead(r, 2); indexed(r, ram, prg, wram, log, map, op, word >> 8, x, READ, 3, 3, last) }
+        decode::MODE_ABY_R => { let last = ahead(r, 2); indexed(r, ram, prg, wram, log, map, op, word >> 8, y, READ, 3, 3, last) }
+        decode::MODE_ABX_W => { let last = ahead(r, 2); indexed(r, ram, prg, wram, log, map, op, word >> 8, x, WRITE, 3, 3, last) }
+        decode::MODE_ABY_W => { let last = ahead(r, 2); indexed(r, ram, prg, wram, log, map, op, word >> 8, y, WRITE, 3, 3, last) }
+        decode::MODE_ABX_RMW => { let last = ahead(r, 2); indexed(r, ram, prg, wram, log, map, op, word >> 8, x, MODIFY, 3, 3, last) }
+        decode::MODE_ABY_RMW => { let last = ahead(r, 2); indexed(r, ram, prg, wram, log, map, op, word >> 8, y, MODIFY, 3, 3, last) }
+        decode::MODE_IZX_R => by_pointer_x(r, ram, prg, wram, log, map, op, lo, READ),
+        decode::MODE_IZX_W => by_pointer_x(r, ram, prg, wram, log, map, op, lo, WRITE),
+        decode::MODE_IZX_RMW => by_pointer_x(r, ram, prg, wram, log, map, op, lo, MODIFY),
+        decode::MODE_IZY_R => by_pointer_y(r, ram, prg, wram, log, map, op, lo, READ),
+        decode::MODE_IZY_W => by_pointer_y(r, ram, prg, wram, log, map, op, lo, WRITE),
+        decode::MODE_IZY_RMW => by_pointer_y(r, ram, prg, wram, log, map, op, lo, MODIFY),
         decode::MODE_REL => relative(r, ram, prg, wram, map, op, lo),
         decode::MODE_JMP_ABS => jump(r, word >> 8),
         decode::MODE_JMP_IND => jump_indirect(r, ram, prg, wram, map, word >> 8),
@@ -933,7 +985,7 @@ fn instruction(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], 
 /// Runs instructions to the next jump backwards, to the first cycle that isn't
 /// plain, or past `stop`.
 #[inline(always)]
-fn stretch(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, stop: u32) -> u32
+fn stretch(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, stop: u32) -> u32
     requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }
     requires time { (r.old.t ≤ stop + 8) × (stop + 8 < 2 ^ 32) }
     requires calm { specs.block.calm map.now.irq r.old.p ≡ true }
@@ -960,7 +1012,7 @@ fn stretch(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map:
     let mut end = WHOLE;
     while end == WHOLE && r.t <= stop {
         let word = fetch(ram, prg, wram, map, r.pc);
-        end = if word == NONE { UNBEGUN } else { instruction(r, ram, prg, wram, map, word) };
+        end = if word == NONE { UNBEGUN } else { instruction(r, ram, prg, wram, log, map, word) };
         if end != UNBEGUN {
             r.code = word & 0xFF;
         }
@@ -1073,7 +1125,7 @@ fn repeat(r: &mut Regs, since: u32, until: u32, stop: u32)
 /// Runs instructions until the cycle `stop` is over or an access isn't plain:
 /// gives the cycle of its instruction that the processor stands in front of.
 #[inline(always)]
-fn rounds(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, stop: u32) -> u32
+fn rounds(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, stop: u32) -> u32
     requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }
     requires start { (r.old.t ≡ 0) × (r.old.polled ≡ 0) × (r.old.changed ≡ false) × (stop + 8 < 2 ^ 32) }
     requires calm { specs.block.calm map.now.irq r.old.p ≡ true }
@@ -1094,7 +1146,7 @@ fn rounds(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: 
     let mut mark = Turn { here: 0, rest: NOWHERE, t: 0, age: 0 };
     let mut end = BACK;
     while end == BACK {
-        end = stretch(r, ram, prg, wram, map, stop);
+        end = stretch(r, ram, prg, wram, log, map, stop);
         if end == BACK {
             turn(r, &mut mark, map, stop);
             stir(r, ram, prg, map, stop);
@@ -1122,7 +1174,7 @@ fn fits(word: u32, room: u32) -> bool
 }
 
 /// Runs the next instruction if it is sure to take at most `room` cycles.
-fn last_one(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, room: u32) -> u32
+fn last_one(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, room: u32) -> u32
     requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }
     requires time { r.old.t + 8 < 2 ^ 32 }
     requires calm { specs.block.calm map.now.irq r.old.p ≡ true }
@@ -1132,7 +1184,7 @@ fn last_one(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map
     }
 {
     let word = fetch(ram, prg, wram, map, r.pc);
-    let end = if fits(word, room) { instruction(r, ram, prg, wram, map, word) } else { UNBEGUN };
+    let end = if fits(word, room) { instruction(r, ram, prg, wram, log, map, word) } else { UNBEGUN };
     if end != UNBEGUN {
         r.code = word & 0xFF;
     }
@@ -1141,7 +1193,7 @@ fn last_one(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map
 
 /// Goes on after `rounds`, for as long as the next instruction is sure to fit in
 /// `budget`.
-fn last_few(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, budget: u32) -> u32
+fn last_few(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, budget: u32) -> u32
     requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }
     requires time { (r.old.t ≤ budget) × (budget + 8 < 2 ^ 32) }
     requires calm { specs.block.calm map.now.irq r.old.p ≡ true }
@@ -1153,14 +1205,14 @@ fn last_few(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map
 {
     let mut end = WHOLE;
     while end == WHOLE && budget - r.t >= 2 {
-        end = last_one(r, ram, prg, wram, map, budget - r.t);
+        end = last_one(r, ram, prg, wram, log, map, budget - r.t);
     }
     end
 }
 
 /// The rounds that surely fit in `budget`.
 #[inline(always)]
-fn first_rounds(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, budget: u32) -> u32
+fn first_rounds(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, budget: u32) -> u32
     requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }
     requires start { (r.old.t ≡ 0) × (r.old.polled ≡ 0) × (r.old.changed ≡ false) }
     requires calm { specs.block.calm map.now.irq r.old.p ≡ true }
@@ -1172,7 +1224,7 @@ fn first_rounds(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8],
     if budget < LONGEST {
         return WHOLE;
     }
-    rounds(r, ram, prg, wram, map, budget - LONGEST)
+    rounds(r, ram, prg, wram, log, map, budget - LONGEST)
 }
 
 /// The processor stands in front of a whole instruction, too, if that isn't begun.
@@ -1186,7 +1238,7 @@ fn whole(end: u32) -> u32
 /// Runs instructions until the next one may not fit in `budget` or an access isn't
 /// plain: gives the cycle of its instruction that the processor stands in front of.
 #[inline(always)]
-fn blocks(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, budget: u32) -> u32
+fn blocks(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, budget: u32) -> u32
     requires fine { specs.block_stage.Fine r.old × (r.old.code < 256) }
     requires start { (r.old.t ≡ 0) × (r.old.polled ≡ 0) × (r.old.changed ≡ false) }
     requires calm { specs.block.calm map.now.irq r.old.p ≡ true }
@@ -1196,12 +1248,12 @@ fn blocks(r: &mut Regs, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: 
         × (result ≤ 5)
     }
 {
-    let first = first_rounds(r, ram, prg, wram, map, budget);
+    let first = first_rounds(r, ram, prg, wram, log, map, budget);
     // Within 16 of the greatest number a clock might run over.
     if first != WHOLE || budget >= 0xFFFF_FFF0 {
         return whole(first);
     }
-    let end = last_few(r, ram, prg, wram, map, budget);
+    let end = last_few(r, ram, prg, wram, log, map, budget);
     whole(end)
 }
 
@@ -1237,7 +1289,7 @@ fn put_phase(cpu: &mut Cpu, code: u32, step: u32)
 /// of cycles of `pins` and `clock` make of them. The byte of the last access,
 /// which stays on the bus, is what `left` in `specs/Block.antt` finds at its
 /// address.
-pub fn run(cpu: &mut Cpu, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map: &Map, budget: u32) -> Ran
+pub fn run(cpu: &mut Cpu, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], log: &mut Notes, map: &Map, budget: u32) -> Ran
     requires { specs.block.calm map.now.irq cpu.old.p ≡ true }
     ensures within { result.cycles ≤ budget }
     ensures idle {
@@ -1263,7 +1315,7 @@ pub fn run(cpu: &mut Cpu, ram: &mut [u8; 2048], prg: &[u8], wram: &mut [u8], map
     }
 {
     let mut r = regs_of(cpu);
-    let step = blocks(&mut r, ram, prg, wram, map, budget);
+    let step = blocks(&mut r, ram, prg, wram, log, map, budget);
     if r.t > 0 {
         put_regs(cpu, &r);
         put_phase(cpu, r.code, step);

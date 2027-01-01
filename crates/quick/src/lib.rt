@@ -21,6 +21,7 @@ pub mod five;
 pub mod jump;
 pub mod lag;
 pub mod late;
+pub mod notes;
 pub mod line;
 pub mod look;
 pub mod m96;
@@ -132,11 +133,14 @@ pub struct Quick {
     /// If `Output::want_audio`, the sound chip's levels in each cycle, in runs of equal ones. They come
     /// after those in `Output::audio`, which gets no more of them. The host takes them away.
     pub heard: Vec<Held>,
+    /// Writes that the chips haven't had yet, and how many of the `left` cycles are not for noting one.
+    pub notes: block::Notes,
+    pub gap: u32,
 }
 
 impl Quick {
     pub fn new() -> Quick {
-        Quick { map: pages::nothing(), owed: 0, polled: 0, sets: [late::no_set(); 8], later: 0, later_w: 0, later_line: 0, later_x: 0, behind: 0, left: 0, asks: 0, reads: 0, last: 0, heard: Vec::new() }
+        Quick { map: pages::nothing(), owed: 0, polled: 0, sets: [late::no_set(); 8], later: 0, later_w: 0, later_line: 0, later_x: 0, behind: 0, left: 0, asks: 0, reads: 0, last: 0, heard: Vec::new(), notes: block::Notes::new(), gap: 0 }
     }
 }
 
@@ -312,6 +316,7 @@ fn go_on(nes: &mut Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: 
         catch_picture(nes, quick, input, ext_irq, ppu_id, out);
         return;
     }
+    notes::picture(nes, quick, out);
     let turn = rises::last_line(nes, quick.owed, clocks::follows(&nes.cart));
     if turn.cycles == 0 || turn.cycles >= quick.owed || quick.polled > turn.cycles {
         if quick.left != 0 || !want_board {
@@ -336,6 +341,7 @@ fn catch_picture(nes: &mut Nes, quick: &mut Quick, input: Input, ext_irq: bool, 
     ensures count { nes.new.counters.vblanks ≡ nes.old.counters.vblanks }
     ensures closer { specs.to_go quick.new nes.new input ≤ specs.to_go quick.old nes.old input }
 {
+    notes::picture(nes, quick, out);
     late::take(nes, quick, out);
     flush_picture(nes, quick.owed, quick.polled, out);
     quick.owed = 0;
@@ -510,7 +516,8 @@ fn settle(nes: &mut Nes, quick: &mut Quick, out: &mut Output)
     ensures sem { (nes.new, specs.told quick.new.heard out.new) ≡ specs.real quick.old nes.old out.old }
     ensures done { (quick.new.owed ≡ 0) × (quick.new.behind ≡ 0) × (quick.new.polled ≡ 0) }
 {
-    sound(&mut nes.apu, quick.behind, out.want_audio, &mut quick.heard);
+    notes::heard(nes, quick, out.want_audio);
+    notes::picture(nes, quick, out);
     late::take(nes, quick, out);
     flush_picture(nes, quick.owed, quick.polled, out);
     quick.owed = 0;
@@ -602,7 +609,7 @@ fn look_from(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: 
     if left == 0 {
         return;
     }
-    let st = if quick.later != 0 { (0, 0) } else { status_for(nes, quick.owed, left, quick.asks, ppu_id) };
+    let st = if quick.later != 0 || quick.notes.pictures != 0 { (0, 0) } else { status_for(nes, quick.owed, left, quick.asks, ppu_id) };
     if mid_poll && st.1 == 0 {
         return;
     }
@@ -610,6 +617,7 @@ fn look_from(nes: &Nes, quick: &mut Quick, input: Input, ext_irq: bool, ppu_id: 
     quick.map.status = st.0;
     quick.map.status_until = st.1;
     quick.left = left;
+    quick.gap = left - notes::calm(nes, quick, left);
 }
 
 /// What `$2002` reads as and for how many of `left` cycles from the processor's place, when polling
@@ -676,12 +684,24 @@ fn run_block(nes: &mut Nes, quick: &mut Quick, input: Input) -> bool
     if !block::ready(&nes.cpu, nmi, irq) {
         return false;
     }
-    let ran = block::run(&mut nes.cpu, &mut nes.ram, &nes.cart.rom.prg, &mut nes.cart.prg_ram, &quick.map, quick.left);
+    quick.map.calm = quick.left.saturating_sub(quick.gap);
+    quick.map.tones = true;
+    quick.map.ctrl = nes.ppu.ctrl;
+    quick.map.mask = nes.ppu.mask;
+    quick.notes.owed = quick.owed;
+    quick.notes.behind = quick.behind;
+    let ran = block::run(&mut nes.cpu, &mut nes.ram, &nes.cart.rom.prg, &mut nes.cart.prg_ram, &mut quick.notes, &quick.map, quick.left);
     if ran.cycles == 0 {
         return false;
     }
     block::hold_lines(&mut nes.cpu, nmi, irq);
     lag::follow(nes, &quick.map, ran, quick.behind, input);
+    if ran.wrote && ran.last >= 0x2000 && ran.last < 0x4020 {
+        let n = &quick.notes;
+        let byte = if ran.last < 0x4000 { n.picture[n.pictures as usize - 1] } else { n.sound[n.sounds as usize - 1] } as u8;
+        nes.bus = byte;
+        nes.internal_bus = byte;
+    }
     finish_block(quick, ran.cycles, ran.polled);
     true
 }

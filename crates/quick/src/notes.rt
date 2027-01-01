@@ -1,0 +1,90 @@
+//! Trial, not proved: writes that a block went past. The chip that they are for takes them when it catches up.
+//!
+//! A block of instructions needn't stop at a write that nothing in it can notice: to the picture chip while nothing is
+//! drawn, and to the sound chip's channels. Each is noted with its cycle, and here the chip goes to that cycle, takes
+//! the byte as it would have then, and goes on.
+//! https://www.nesdev.org/wiki/PPU_registers
+//! https://www.nesdev.org/wiki/APU_registers
+#![dialect(Rust)]
+
+use cart::{Board, Cart};
+use nes::dma::BusOwner;
+use nes::{clock, Nes, Output};
+use ppu::timing::region_timing;
+use crate::{lag, ports, sound, Quick};
+
+/// The byte that a write to an address on `$20xx` in the cycle before has left on the bus: the address's own upper half.
+const BEFORE: u8 = 0x20;
+
+/// The picture chip takes its writes, and is then behind by fewer cycles: those since the last one.
+pub fn picture(nes: &mut Nes, quick: &mut Quick, out: &mut Output) {
+    let count = quick.notes.pictures as usize;
+    if count == 0 {
+        return;
+    }
+    let t = clock::timing(nes.region);
+    let mut done: u32 = 0;
+    let mut i: usize = 0;
+    while i < count {
+        let set = quick.notes.picture[i];
+        let at = set >> 13;
+        let reg = (set >> 8 & 7) as u16;
+        lag::picture(nes, at - done, out);
+        done = at;
+        let moment = nes::access_at(t, BusOwner::Cpu, true, 0x2000 | reg, nes.ppu.blank_line(), nes.ppu.renders());
+        lag::partway(nes, moment, out);
+        let moment = clock::moment(t, nes.clock.ppu_wait);
+        nes.ppu.write_with_bus(reg, set as u8, BEFORE, moment, &mut nes.cart);
+        i += 1;
+    }
+    quick.owed -= done;
+    quick.notes.pictures = 0;
+}
+
+/// The sound chip takes its writes and catches up.
+pub fn heard(nes: &mut Nes, quick: &mut Quick, listens: bool) {
+    let count = quick.notes.sounds as usize;
+    let mut done: u32 = 0;
+    let mut i: usize = 0;
+    while i < count {
+        let set = quick.notes.sound[i];
+        let at = set >> 13;
+        sound(&mut nes.apu, at - done, listens, &mut quick.heard);
+        done = at;
+        nes.apu.write(0x4000 | (set >> 8 & 0x1F) as u16, set as u8);
+        i += 1;
+    }
+    sound(&mut nes.apu, quick.behind - done, listens, &mut quick.heard);
+    quick.notes.sounds = 0;
+    quick.behind = 0;
+}
+
+/// For how many of the next `left` cycles nothing is drawn and nobody but the picture chip minds a write to it.
+pub fn calm(nes: &Nes, quick: &Quick, left: u32) -> u32 {
+    let p = &nes.ppu;
+    if quick.later != 0 || quick.polled != 0 || quick.map.status_until != 0 || p.mask_delay != 0 || p.warming_up
+        || listens(&nes.cart) || !ports::deaf(&nes.cart)
+    {
+        return 0;
+    }
+    if !p.rendering_active && p.mask & 0x18 == 0 {
+        return left;
+    }
+    let t = region_timing(p.region);
+    if p.scanline <= t.post_render_line || p.scanline >= t.pre_render_line {
+        return 0;
+    }
+    let dots = (t.pre_render_line as u32 * 341 - p.scanline as u32 * 341 - p.dot as u32) as u64;
+    let c = clock::timing(nes.region);
+    let cycles = (dots * c.ppu_div / c.cpu_div) as u32;
+    let safe = cycles.saturating_sub(quick.owed + 2);
+    if safe < left { safe } else { left }
+}
+
+/// Whether the board listens to what goes to the chips' registers.
+fn listens(cart: &Cart) -> bool {
+    match &cart.board {
+        Board::Mmc5(_) | Board::Mmc3Chip(_) => true,
+        _ => false,
+    }
+}
