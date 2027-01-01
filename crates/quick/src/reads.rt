@@ -22,17 +22,8 @@ use ppu::{Ppu, Video};
 use crate::clocks::{self, Beat};
 use crate::draw::{self, Row};
 use crate::line::starts;
-use crate::tiles24;
+use crate::tiles24::{self, Bytes};
 use crate::tiles5::{self, Pattern};
-
-/// What the fetches of a line's 32 columns have brought.
-/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
-struct Bytes {
-    name: [u8; 32],
-    attr: [u8; 32],
-    lo: [u8; 32],
-    hi: [u8; 32],
-}
 
 /// Whether the board is an MMC5 for which a line of the picture can be taken in one piece: it knows that
 /// a frame is being drawn, no more than one cycle is over since the last read, and the lines that can
@@ -82,9 +73,23 @@ pub fn counted(ppu: &mut Ppu, cart: &mut Cart, beat: &Beat, over: u32, video: &m
     ppu::many::decay(ppu, 341);
 }
 
-/// One line of the picture without a cycle of the processor in it, from its dot 0 on, if `left` dots are
-/// enough for it. The board hears of every address and every read in their order, so it can be any. Returns
-/// how many dots that were: none where no line begins.
+/// One line of the picture without a cycle of the processor in it, from its dot 0 on.
+/// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+#[inline(always)]
+fn plain_one(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video)
+    requires starts { specs.Starts ppu.old }
+    requires first { ppu.old.dot ≡ 0 }
+    ensures sem { (ppu.new, cart.new, video.new) ≡ specs.iter_tick 341 ppu.old cart.old video.old }
+{
+    cart.ppu_addr(pt_addr(ppu));
+    front(ppu, cart, video);
+    after(ppu, cart, video);
+    ppu::many::decay(ppu, 341);
+}
+
+/// One or more lines of the picture without a cycle of the processor in them, from dot 0 of one on,
+/// while `left` dots are enough. The board hears of every address and every read in their order, so it
+/// can be any. Returns how many dots that were: none where no line begins.
 /// https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
 pub fn plain(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, left: u64) -> u64
     ensures within { result ≤ left }
@@ -93,11 +98,12 @@ pub fn plain(ppu: &mut Ppu, cart: &mut Cart, video: &mut Video, left: u64) -> u6
     if left < 341 || ppu.dot != 0 || !starts(ppu) {
         return 0;
     }
-    cart.ppu_addr(pt_addr(ppu));
-    front(ppu, cart, video);
-    after(ppu, cart, video);
-    ppu::many::decay(ppu, 341);
-    341
+    let mut done: u64 = 0;
+    while left - done >= 341 && ppu.dot == 0 && starts(ppu) {
+        plain_one(ppu, cart, video);
+        done += 341;
+    }
+    done
 }
 
 /// Dots 1 to 256: the line on the screen, and what of it is left in the chip.
@@ -125,6 +131,9 @@ fn columns(ppu: &Ppu, cart: &mut Cart, row: &mut Row) -> Bytes
     ensures real { specs.Real (specs.brought result) }
     ensures filled { specs.Laid (specs.given_tile ppu.now (specs.brought result)) 32 row.new.codes }
 {
+    if tiles24::ready(cart) {
+        return tiles24::columns(ppu, cart, row);
+    }
     let mut bytes = Bytes { name: [0; 32], attr: [0; 32], lo: [0; 32], hi: [0; 32] };
     let mut i: usize = 0;
     while i < 32 {
@@ -181,8 +190,8 @@ pub fn fetch(cart: &mut Cart, ciram: &[u8; 2048], ctrl: u8, v: u16) -> Column
     if tiles5::plain_tile(cart) {
         return tiles5::tile(cart, ciram, ctrl, v);
     }
-    if tiles24::unlatching_tile(cart, ciram, v) {
-        return tiles24::latched_tile(cart, ciram, ctrl, v);
+    if tiles24::ready(cart) {
+        return tiles24::tile(cart, ciram, ctrl, v);
     }
     let name = read(cart, ciram, nt_addr(v));
     let attr = read(cart, ciram, at_addr(v));
@@ -273,8 +282,8 @@ fn sprite(ppu: &Ppu, cart: &mut Cart, v: u16, i: usize) -> Pattern
     if tiles5::plain_sprite(cart, at) {
         return tiles5::row(cart, first, at);
     }
-    if tiles24::unlatching_row(cart, at) {
-        return tiles24::latched_row(cart, at);
+    if tiles24::ready(cart) && at < 8192 && at % 16 < 8 {
+        return tiles24::turning_row(cart, at);
     }
     cart.ppu_addr(shown);
     cart.ppu_read(first, &ppu.ciram);
