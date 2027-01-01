@@ -6,6 +6,7 @@ https://nesdev.org/VSSCHEM.pdf, say. How long a coin takes and how long the watc
 were measured on boards: https://forums.nesdev.org/viewtopic.php?p=127443#p127443.
 """
 import os
+import random
 import re
 import tempfile
 import unittest
@@ -110,6 +111,17 @@ def sixteen_stripes(colours, mask, control=0x2000):
         a.lda_imm(mask), a.sta_abs(control ^ 1)
     return body
 
+
+# A movie that only says where the clocks stand at power-on.
+MOVIE = """rnm 1
+region ntsc
+power-on.ram fill:00
+power-on.alignment {}
+port0 gamepad
+port1 gamepad
+port2 none
+f . ........ ........
+"""
 
 # What games expect of the four 2C05, and a guess for the first.
 # https://www.nesdev.org/wiki/PPU_registers#2C05_identifier
@@ -388,6 +400,42 @@ class VsPanelTests(unittest.TestCase):
         for ppu, control, want in ((0, 0x2000, 0x66), (0, 0x2001, 0), (9, 0x2001, 0x66), (9, 0x2000, 0),
                                    (0, 0x3FF8, 0x66), (0, 0x3FF9, 0), (9, 0x3FF9, 0x66), (9, 0x3FF8, 0)):
             self.assertEqual(self.peek(vs_image(step(control), ppu=ppu), 6, (0x10,)), [want], (ppu, hex(control)))
+
+    def test_exchanged_registers_keep_their_instants(self):
+        """A write takes effect in the same master clock on a 2C05 as on a 2C03, whichever address the register has.
+
+        PPUCTRL follows the bus two master clocks sooner than PPUMASK lets greyscale through, so in one position of the
+        clocks a dot begins between the two. A turn of 38 cycles drifts by a dot for each line, and by the other count of NOPs the
+        writes get to the other dots. The same picture from both then needs the same instants. UNPINNED: no netlist of a 2C05 is published.
+        https://www.nesdev.org/wiki/Vs._System#Registers
+        """
+        tiles = bytes(random.Random(5).randrange(256) for _ in range(8192))
+
+        def body(control, nops):
+            def write(a):
+                sixteen_stripes([0x0F, 0x21, 0x16, 0x2A] * 4, 0x1E, control)(a)
+                for _ in range(nops):
+                    a.emit(0xEA)
+                a.label("turn")
+                for value, register in ((0x11, control), (0x1F, control ^ 1), (0x00, control), (0x1E, control ^ 1)):
+                    a.lda_imm(value), a.sta_abs(register)
+                for _ in range(5):
+                    a.emit(0xEA)
+                a.jmp("turn")
+            return write
+
+        def picture(ppu, control, nops, alignment):
+            path = self.write("t.nes", vs_image(body(control, nops), ppu=ppu, chr_rom=tiles))
+            movie = self.write("t.rnm", MOVIE.format(alignment).encode())
+            done = ratnes("run", path, "--movie", movie, "--force", "--frames", 9, "--hash")
+            return re.findall(r"[0-9a-f]{16,}", done.stdout.decode())
+
+        for alignment in range(4):
+            for nops in range(3):
+                with self.subTest(alignment=alignment, nops=nops):
+                    want = picture(0, 0x2000, nops, alignment)
+                    self.assertTrue(want)
+                    self.assertEqual(picture(9, 0x2001, nops, alignment), want)
 
     def test_identifier(self):
         """A 2C05 drives all of PPUSTATUS, and what it drives stays on the PPU's own bus."""

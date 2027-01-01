@@ -7,6 +7,7 @@
 Run on 2026-12-30, `jump` and `phases` on 2026-12-31: `prefix` and `route` on a Mac, the others on the builder. The bounds are those that this folder had first
 found with a processor, sets and console rules of its own, before it was moved onto `tools/kit`. `ends` lists the settings
 that work, as dot-offset/get-first/alignment.
+`jump` and `phases` were run again on 2027-01-01, on the emulator as of `5daf3d51`, with the same result.
 
 ```text
 passed   route      mode_calls=22 camera=2496 setup=14 live=376 death=544 after_load=3430 frames=3639
@@ -77,9 +78,60 @@ the present one.
   too, and then hung before the text: a sprite byte had let in an interrupt of the sound unit that nobody answers. So the
   checks ask for the text as well.
 
+## A second jump, not finished
+
+On 2027-01-01 we looked at another jump from stage 3. It would end the game after about 1,245 to 1,310 frames instead of 1,485.
+**No inputs are known that do it.** What follows comes from the simulator in C; none of it was replayed on `ratnes` or Mesen.
+
+In the first frame of an upward scroll the table jump at `$C835` runs several times. The present run is interrupted in one of
+them and lands in the stack page. In a later one, about 1,140 cycles on, an interrupt leads to `$068B` instead. There the
+program runs through the table of the first large creature, which has six parts: the entries of its last two parts at `$0690`
+and `$06A0`, the mask of living parts at `$06B9`, and the place that it attacks, at `$06BC` to `$06BE`. With `A2 41 81` there,
+followed by zeros, the program does `LDX #$41` and `STA ($00,X)`. `$0041` points to `$0010`, so A becomes the mode. This way
+needs neither the second creature nor an item.
+
+What it takes:
+
+- the second touch of a creature in the frame before the scroll starts, with the camera in row 14;
+- again 29,779 to 29,786 cycles from one interrupt to the jump. Frames with such a touch took about 29,200 to 30,200;
+- the player on the floor when the creature attacks, and far enough to the right. The creature keeps that place, the camera
+  moves on, and at the jump it has to stand at X = `$A2`. That gives the three bytes;
+- the last two parts in one of the places that leave the right value in A. With the parts put there by hand the simulator
+  gets to the last text. We know 1,159 such places, counting each distance between the two parts on its own:
+
+| Parts destroyed, counted from 0 | `$06B9` | Places |
+|---|---|---:|
+| 1 | `2F` | 865 |
+| 0 | `1F` | 103 |
+| 0 and 3 | `1B` | 103 |
+| 0 and 1 | `0F` | 85 |
+| 3 | `3B` | 3 |
+
+Part 5 leads. Part 4 stands 14 pixels to its left and 6 to 14 above it, by how far the camera went down between the arrivals
+of the two. Our first maps took 10 pixels for granted, so what they seemed to rule out was open again.
+
+Where the searches ended:
+
+- At the creature's first attack: 9,434 moments with a second touch, all with fewer than 26,000 cycles, and no ending.
+- At its second attack: a planner takes a real play up to the creature's turn and tries the camera's ways from there. The
+  nearest plans, with the frame of play of the jump:
+
+| `$06B9` | Part 5 needed | Part 5 in the plan | Still wrong | Jump |
+|---|---|---|---|---:|
+| `0F` | `7D,73` | `7B,73` | 2 pixels to the side, 1 in the distance between the parts; part 0 has to be shot as well | 1,034 |
+| `2F` | `6D,7F` | `6D,7F` | 2 pixels in the distance between the parts | 1,064 |
+| `2F` | `7B,7B` | `7D,7B` | 2 pixels to the side; from a play in which part 0 was destroyed instead of part 1 | 1,098 |
+
+- The last plan was tried with buttons. With its order of scrolls the player comes down two frames too late.
+- The search was stopped while it was making more plays to plan from. These searches are samples, so they rule nothing out.
+
+The next step is the planner on more plays with part 1 destroyed and part 0 alive, then the buttons for a plan that fits, and
+last the number of cycles.
+
 ## Open
 
-- A shorter run. Two creatures and the first hit can be had after 920 frames of play, and the present run jumps after 1,275.
+- A shorter run. The present one jumps after 1,275 frames of play. Two creatures and the first hit can be had after 920, and the
+  second jump above might work from about 1,034 on.
 - A jump that works at every power-on phase, and one after which the program doesn't stop.
 - The jump without the stage select, and any test on a console.
 - A bound for all inputs above 222, and a proof of any of the bounds. No proof was run for this folder, and no proved crate was

@@ -14,7 +14,7 @@ from Rattle.nes.specs.NesCycle use run_ppu_spec
 from Rattle.nes.specs.Picture use Dots, Steady, dots, picture, picture_cycle, picture_rest
 from Rattle.nes.types use Nes, Output
 from Rattle.cart.types use Dendy, Ntsc, Pal, Region
-from Rattle.ppu.specs.Events use dots_to_event, tick_between
+from Rattle.ppu.specs.Events use dots_to_event, tick_between, tick_between_any
 from Rattle.ppu.specs.Facts use PpuBeamValid
 from Rattle.ppu.specs.Ppu use ppu_nmi, ppu_tick
 from Rattle.ppu.specs.Timing use dots_to_vblank
@@ -173,6 +173,101 @@ falls-short :
   (w w1 until step d : ℕ) → until + step ≤ d → (w1 ≡ w) ⊎ (w1 ≤ until + step) → w1 - d ≤ w - d
 falls-short w w1 until step d h (inl e) = omega (e)
 falls-short w w1 until step d h (inr e) = omega (h, e)
+
+-- The event is more than `t` master clocks away from `nes`, even if `late_wait` is nonzero.
+abbrev pub FarAny : (t : ℕ) → Nes → Type 0
+FarAny t nes =
+  PpuBeamValid nes.ppu
+  × (t < nes.clock.ppu_wait + dots_to_event nes.ppu.region nes.ppu.scanline nes.ppu.dot * ppu_div nes.region)
+
+-- Like `dots-after`, without requiring `late_wait ≡ 0`, and tracking strict progress when a dot runs.
+pub dots_after_any :
+  (f step until t : ℕ) (x : Dots) → until ≤ t
+  → PpuBeamValid x.0
+  → t < x.3 + dots_to_event x.0.region x.0.scanline x.0.dot * step
+  → let y = dots step until f x in
+    PpuBeamValid y.0
+    × (t < y.3 + dots_to_event y.0.region y.0.scanline y.0.dot * step)
+    × (y.0.vblanks ≡ x.0.vblanks)
+    × (dots_to_vblank y.0.region y.0.scanline y.0.dot ≤ dots_to_vblank x.0.region x.0.scanline x.0.dot)
+    × (x.3 ≤ until → 0 < f → dots_to_vblank y.0.region y.0.scanline y.0.dot < dots_to_vblank x.0.region x.0.scanline x.0.dot)
+dots_after_any zero step until t x _ hv hfar = (hv, hfar, refl, omega, λ _ bad. absurd (omega (bad)))
+dots_after_any (suc f) step until t x hu hv hfar =
+  elim (cond_split (leb x.3 until)) [
+    inl hl ↦
+      let r = ppu_tick x.0 x.1 x.2 in
+      let y : Dots = (r.0, r.1, r.2, x.3 + step) in
+      let e = dots_to_event x.0.region x.0.scanline x.0.dot in
+      let hw : x.3 ≤ t = grind (hl, hu) in
+      let k = tick_between_any x.0 x.1 x.2 hv (due e step x.3 t hw hfar) in
+      let next_far : t < y.3 + dots_to_event y.0.region y.0.scanline y.0.dot * step =
+        nearer e (dots_to_event y.0.region y.0.scanline y.0.dot) step x.3 t k.3 hfar in
+      let rest = dots_after_any f step until t y hu k.2 next_far in
+      rw hl (rest.0, rest.1, rest.2 ∙ k.0, omega (k.4, rest.3), λ _ _. omega (k.4, rest.3))
+    | inr hl ↦ rw hl (hv, hfar, refl, omega, λ hw _. absurd (grind only (hl, hw)))
+  ]
+
+-- The dots up to `until` when the event is more than `t` master clocks away, even with `late_wait != 0`.
+pub partway_any :
+  (t until : ℕ) (nes : Nes) (out : Output)
+  → until ≤ t
+  → until ≤ (timing_spec nes.region).cpu_div
+  → nes.counters.vblanks < 2 ^ 64
+  → FarAny t nes
+  → let y = run_ppu_spec nes until out in
+    FarAny t y.0
+    × (y.0.counters.vblanks ≡ nes.counters.vblanks)
+    × (until < y.0.clock.ppu_wait)
+    × ((y.0.clock.ppu_wait ≡ nes.clock.ppu_wait) ⊎ (y.0.clock.ppu_wait ≤ until + ppu_div nes.region))
+    × (dots_to_vblank y.0.ppu.region y.0.ppu.scanline y.0.ppu.dot
+        ≤ dots_to_vblank nes.ppu.region nes.ppu.scanline nes.ppu.dot)
+    × (nes.clock.ppu_wait ≤ until
+        → dots_to_vblank y.0.ppu.region y.0.ppu.scanline y.0.ppu.dot
+          < dots_to_vblank nes.ppu.region nes.ppu.scanline nes.ppu.dot)
+partway_any t until nes out ht hu hc hf =
+  let step = ppu_div nes.region in
+  let x : Dots = (nes.ppu, nes.cart, out.video, nes.clock.ppu_wait) in
+  let k = dots_after_any 5 step until t x ht hf.0 hf.1 in
+  let past : until < (dots step until 5 x).3 =
+    dots-past 5 step until x (omega (hu, enough nes.region nes.clock.ppu_wait)) in
+  ( (k.0, k.1)
+  , same-count nes.counters.vblanks nes.ppu.vblanks (dots step until 5 x).0.vblanks hc k.2
+  , past
+  , dots-reach 5 step until x
+  , k.3
+  , λ hw. k.4 hw omega
+  )
+
+-- The same with `late_wait == 0`: preserves `Far t` and `ppu_nmi`, without restricting `until + ppu_div`.
+pub partway_far :
+  (t until : ℕ) (nes : Nes) (out : Output)
+  → until ≤ t
+  → until ≤ (timing_spec nes.region).cpu_div
+  → nes.counters.vblanks < 2 ^ 64
+  → Far t nes
+  → let y = run_ppu_spec nes until out in
+    Far t y.0
+    × Same nes.ppu y.0.ppu
+    × (y.0.counters.vblanks ≡ nes.counters.vblanks)
+    × (until < y.0.clock.ppu_wait)
+    × ((y.0.clock.ppu_wait ≡ nes.clock.ppu_wait) ⊎ (y.0.clock.ppu_wait ≤ until + ppu_div nes.region))
+    × (nes.clock.ppu_wait ≤ until
+        → dots_to_vblank y.0.ppu.region y.0.ppu.scanline y.0.ppu.dot
+          < dots_to_vblank nes.ppu.region nes.ppu.scanline nes.ppu.dot)
+partway_far t until nes out ht hu hc hf =
+  let step = ppu_div nes.region in
+  let x : Dots = (nes.ppu, nes.cart, out.video, nes.clock.ppu_wait) in
+  let k = dots-after 5 step until t x ht hf in
+  let ka = dots_after_any 5 step until t x ht hf.0 hf.1 in
+  let past : until < (dots step until 5 x).3 =
+    dots-past 5 step until x (omega (hu, enough nes.region nes.clock.ppu_wait)) in
+  ( k.0
+  , k.1
+  , same-count nes.counters.vblanks nes.ppu.vblanks (dots step until 5 x).0.vblanks hc k.1.1
+  , past
+  , dots-reach 5 step until x
+  , λ hw. ka.4 hw omega
+  )
 
 -- The dots of a part of a cycle, where the next one is not beyond its end: the event is as far from the
 -- cycle's start as it was, and the next blank no further away.

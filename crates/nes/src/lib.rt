@@ -213,6 +213,13 @@ fn wired_register(addr: u16, ppu: u8) -> u16
     }
 }
 
+/// The register whose instant an access takes: a write comes when that of the register which it lands in does.
+pub fn register_of(write: bool, addr: u16, ppu: u8) -> u16
+    ensures sem { result ≡ specs.register_of write addr ppu }
+{
+    if write { wired_register(addr, ppu) } else { addr }
+}
+
 /// Whether an open-drain line is low, which either end can pull down.
 fn pulled(outside: bool, own: bool) -> bool
     ensures sem { result ≡ specs.pulled outside own }
@@ -507,7 +514,7 @@ impl Nes {
         // 2-4. The access, with the PPU run up to it and then to the cycle's end.
         let blank = self.ppu.blank_line();
         let renders = self.ppu.renders();
-        let at = access_at(timing, owner, pins.write, pins.addr, blank, renders);
+        let at = access_at(timing, owner, pins.write, register_of(pins.write, pins.addr, lines.ppu), blank, renders);
         let status_read = is_ppu_status_read(owner, pins.write, pins.addr);
         self.run_ppu(at, out);
         let mut data = self.perform_bus_access(owner, pins.addr, pins.data, input, lines);
@@ -782,7 +789,7 @@ impl Nes {
     /// hit and sprite overflow stay unlatched and reflect their state now.
     /// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
     /// The second of two reads of `$2007` may find the buffer open (`takes_again`).
-    fn settle_read(&mut self, owner: BusOwner, data: u8, ppu: u8, status: bool, again: bool) -> u8
+    pub fn settle_read(&mut self, owner: BusOwner, data: u8, ppu: u8, status: bool, again: bool) -> u8
         ensures keeps_reset_held { self.new.reset_held ≡ self.old.reset_held }
         ensures keeps_pos {
             (self.new.region ≡ self.old.region)
@@ -834,7 +841,7 @@ impl Nes {
     /// Whether a read of `$2007` still changes after the access: while the PPU renders, it can be the
     /// second in a row, and the first may end in a dot that begins before the CPU takes the byte.
     /// https://www.nesdev.org/wiki/PPU_scrolling#$2007_(PPUDATA)_reads_and_writes
-    fn takes_again(&self, timing: Timing, owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
+    pub fn takes_again(&self, timing: Timing, owner: BusOwner, cpu_write: bool, cpu_addr: u16) -> bool
         ensures sem { result ≡ specs.takes_again timing owner cpu_write cpu_addr self.now }
     {
         is_data_read(owner, cpu_write, cpu_addr)
@@ -917,9 +924,11 @@ impl Nes {
                 if self.cpu.pins().write {
                     let register = wired_register(cpu_addr, lines.ppu);
                     let before = self.stored_by(register);
+                    let place = self.entered_by(register);
                     self.write(register, cpu_data, input);
                     self.dma.record_bus(cpu_addr, true);
                     self.dma.note_store(before);
+                    self.dma.note_place(place);
                     cpu_data
                 } else {
                     let (read, oe) = self.read_cpu(cpu_addr, input);
@@ -950,12 +959,14 @@ impl Nes {
             BusOwner::OamWrite(byte) => {
                 let moment = clock::moment(clock::timing(self.region), self.clock.ppu_wait);
                 let before = self.ppu.replaced(moment);
+                let place = self.ppu.place(moment);
                 let prev_bus = self.bus;
                 self.bus = byte;
                 self.ppu.write_with_bus(4, byte, prev_bus, moment, &mut self.cart);
                 self.cart.snoop(0x2004, byte);
                 self.dma.record_bus(0x2004, true);
                 self.dma.note_store(before);
+                self.dma.note_place(place);
                 byte
             }
             BusOwner::DmcRead(addr) => {
@@ -983,6 +994,29 @@ impl Nes {
         } else {
             None
         }
+    }
+
+    /// Where a write to `addr` stores in dot 0 of the pre-render line, if it does (`ppu::Ppu::place`).
+    fn entered_by(&self, addr: u16) -> Option<ppu::Place>
+        ensures sem {
+            result ≡ specs.entered_by self.now.ppu (specs.ppu_moment self.now.region self.now.clock) addr
+        }
+    {
+        if addr >= 0x2000 && addr < 0x4000 && addr & 7 == 4 {
+            self.ppu.place(clock::moment(clock::timing(self.region), self.clock.ppu_wait))
+        } else {
+            None
+        }
+    }
+
+    /// Where the cycle before stored in that dot, if this cycle's access comes in time to change the byte. In position 3
+    /// of an NTSC console's clocks only a read of `$2002` does (`flags`): its bits are the first on the PPU's bus.
+    /// Read from the chips' netlists (`tools/hwtests`, `REGISTERS TO OAM/TURN 5`).
+    /// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+    fn still_enters(&self, moment: ppu::Moment, flags: bool) -> Option<ppu::Place>
+        ensures sem { result ≡ specs.still_enters self.now.dma moment flags }
+    {
+        if moment.lasts || flags { self.dma.entered() } else { None }
     }
 
     /// Adds to a read the levels that a device drives on the lines of the port whose /OE the read
@@ -1036,7 +1070,11 @@ impl Nes {
             self.ram[ram_index(addr)]
         } else if addr < 0x4000 {
             let moment = clock::moment(clock::timing(self.region), self.clock.ppu_wait);
-            self.ppu.read_after(self.dma.replaced(), addr & 7, moment, &mut self.cart)
+            let at = self.still_enters(moment, addr & 7 == 2);
+            let late = self.ppu.late_byte(at, addr & 7, moment);
+            let val = self.ppu.read_after(self.dma.replaced(), addr & 7, moment, &mut self.cart);
+            self.ppu.end_store(self.dma.replaced().is_some(), at, late);
+            val
         } else if addr < 0x4020 {
             self.bus
         } else {
@@ -1206,6 +1244,7 @@ impl Nes {
             let t = clock::timing(self.region);
             let moment = clock::moment(t, self.clock.ppu_wait);
             self.ppu.write_after(self.dma.replaced(), addr & 7, data, prev_bus, moment, &mut self.cart);
+            self.ppu.end_store(self.dma.replaced().is_some(), self.still_enters(moment, false), data);
             self.cart.snoop(addr, data);
         } else if addr == 0x4014 {
             self.dma.start_oam(data);
@@ -1361,7 +1400,7 @@ fn read_moment(timing: Timing, addr: u16, blank: bool) -> u64
 /// PPU's NMI and not if it ends it (`ends`): the last enabling of NMI that still gives one, and the
 /// first that does not, are both in AccuracyCoin. A read of `$2002` has cleared the flag by then.
 /// https://www.nesdev.org/wiki/CPU_interrupts
-fn lines_moment(timing: Timing, status_read: bool, ends: bool, at: u64) -> u64
+pub fn lines_moment(timing: Timing, status_read: bool, ends: bool, at: u64) -> u64
     ensures small { result ≤ timing.cpu_div }
     ensures sem { result ≡ specs.lines_moment timing status_read ends at }
 {

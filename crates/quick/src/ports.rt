@@ -1,0 +1,145 @@
+//! An access to one of the picture chip's registers, on a board that doesn't mind.
+//!
+//! The picture chip catches up to the access and no further: the rest of the cycle's dots come with those of the
+//! next ones. The sound chip needn't catch up at all.
+#![dialect(Rust)]
+
+use cart::board::paged::PagedKind;
+use cart::{Board, Cart};
+use cpu::Pins;
+use nes::clock::Timing;
+use nes::dma::BusOwner;
+use nes::{Input, Nes, Output, Wires};
+use crate::{Quick, Wiring, flush_picture, lag, look_from};
+
+/// The next cycle, if it is an access to one of the picture chip's registers on a board whose
+/// interrupt line ignores the picture chip's bus. False if not, and then nothing has happened.
+/// https://www.nesdev.org/wiki/PPU_registers
+pub fn touched(nes: &mut Nes, quick: &mut Quick, input: Input, wiring: &Wiring, out: &mut Output) -> bool
+    requires ahead { specs.AheadWired wiring.now quick.old nes.old input }
+    ensures none { result ≡ false → (nes.new ≡ nes.old) × (quick.new ≡ quick.old) × (out.new ≡ out.old) }
+    ensures ahead { result ≡ true → specs.AheadWired wiring.now quick.new nes.new input }
+    ensures went {
+        result ≡ true
+        → specs.WentWired wiring.now input
+            (specs.real quick.old nes.old out.old) (specs.real quick.new nes.new out.new)
+    }
+    ensures shorter {
+        result ≡ true
+        → (nes.new.counters.vblanks ≡ nes.old.counters.vblanks)
+            × (specs.to_go quick.new nes.new input < specs.to_go quick.old nes.old input)
+    }
+{
+    if quick.left == 0 || wiring.lines.ppu == nes::ONE_BUS {
+        return false;
+    }
+    let pins = nes.cpu.pins();
+    if pins.addr < 0x2000 || pins.addr >= 0x4000 || !deaf(&nes.cart) {
+        return false;
+    }
+    flush_picture(nes, quick.owed, quick.polled, out);
+    let timing = nes::clock::timing(nes.region);
+    let blank = nes.ppu.blank_line();
+    let renders = nes.ppu.renders();
+    let reg = nes::register_of(pins.write, pins.addr, wiring.lines.ppu);
+    let at = nes::access_at(timing, BusOwner::Cpu, pins.write, reg, blank, renders);
+    lag::partway(nes, at, out);
+    let odd = nes.apu.odd_cycle != (quick.behind % 2 == 1);
+    let lines = wiring.at(nes);
+    quick.left = run_access(nes, pins, timing, at, input, lines, odd, quick.map.irq, quick.left, out);
+    finish_access(nes, quick, timing, out);
+    if quick.left == 0 {
+        look_from(nes, quick, input, wiring.lines.irq, wiring.lines.ppu);
+    }
+    true
+}
+
+/// Runs the bus access and line sampling for a `$2000-$3FFF` cycle after the picture chip has
+/// caught up to `at`, returning the remaining quiet-cycle count (`0` after `$2000-$2002`).
+/// https://www.nesdev.org/wiki/PPU_registers
+#[inline]
+fn run_access(
+    nes: &mut Nes,
+    pins: Pins,
+    timing: Timing,
+    at: u64,
+    input: Input,
+    lines: Wires,
+    odd: bool,
+    irq: bool,
+    left: u32,
+    out: &mut Output,
+) -> u32
+    requires driven { specs.CpuPinsOf nes.old.cpu pins }
+    requires timing { timing ≡ specs.timing_spec nes.old.region }
+    requires range { (8192 ≤ pins.addr) × (pins.addr < 16384) × (at ≤ timing.cpu_div) × (0 < left) }
+    ensures sem {
+        specs.PortAccessed nes.old out.old pins timing at input lines odd irq left nes.new out.new result
+    }
+{
+    let reg = pins.addr & 7;
+    if pins.write && reg > 2 {
+        nes::apart::silent_lines(nes, pins, input, lines, odd, irq);
+        left - 1
+    } else {
+        let status = !pins.write && reg == 2;
+        let data = nes::apart::asked(nes, pins, input, lines);
+        let again = nes.takes_again(timing, BusOwner::Cpu, pins.write, pins.addr);
+        let sample = nes::lines_moment(timing, status, nes.ppu.vblank_ends_next(), at);
+        lag::partway(nes, sample, out);
+        let taken = nes.settle_read(BusOwner::Cpu, data, lines.ppu, status, again);
+        let nmi = nes.ppu.nmi();
+        nes::apart::answered(nes, taken, input, lines, odd, irq, nmi);
+        if reg > 2 { left - 1 } else { 0 }
+    }
+}
+
+/// Finishes the cycle's accounting after a `$2000-$3FFF` access: completes the remaining dots if
+/// `late_wait` is nonzero (2C07/UA6538 writes to `$2000`/`$2001`), clears `owed` if the next dot
+/// already falls past this cycle, and leaves the sound chip one cycle further behind.
+/// https://www.nesdev.org/wiki/PPU_frame_timing#CPU-PPU_Clock_Alignment
+#[inline]
+fn finish_access(nes: &mut Nes, quick: &mut Quick, timing: Timing, out: &mut Output)
+    requires timing { timing ≡ specs.timing_spec nes.old.region }
+    requires room { quick.old.behind + 1 < 2 ^ 32 }
+    ensures sem { specs.PortFinished nes.old quick.old out.old timing nes.new quick.new out.new }
+{
+    if nes.ppu.late_wait != 0 {
+        lag::partway(nes, timing.cpu_div, out);
+    }
+    if nes.clock.ppu_wait > timing.cpu_div {
+        nes.clock.ppu_wait -= timing.cpu_div;
+        cart::many::beside(&mut nes.cart, 1);
+        quick.owed = 0;
+    } else {
+        quick.owed = 1;
+    }
+    quick.polled = 0;
+    quick.behind += 1;
+    quick.map.status_until = 0;
+}
+
+/// Whether the board's interrupt line ignores the picture chip's bus as things stand: boards
+/// whose interrupt line is independent of PPU fetches and A12, or whose PPU-driven IRQ is
+/// disabled or already pending. Leaves out VRC5 (`Board::Vrc5`), which is not `two_sided`.
+/// https://www.nesdev.org/wiki/MMC3#IRQ_Specifics
+/// https://www.nesdev.org/wiki/MMC5#Scanline_Detection_and_Scanline_IRQ
+/// https://www.nesdev.org/wiki/INES_Mapper_048
+/// https://www.nesdev.org/wiki/RAMBO-1
+fn deaf(cart: &Cart) -> bool
+    ensures sem { result ≡ specs.port_deaf cart.now }
+{
+    match &cart.board {
+        Board::Mmc3(b) => b.irq_pending || !b.irq_enabled,
+        Board::Txsrom(b) => b.mmc3.irq_pending || !b.mmc3.irq_enabled,
+        Board::Mmc3x(b) => b.mmc3.irq_pending || !b.mmc3.irq_enabled,
+        Board::Mmc5(b) => !b.irq_enabled,
+        Board::Paged(b) => match b.kind {
+            PagedKind::M64 | PagedKind::M158 => b.irq_pending || (b.irq_ctl & 2) == 0,
+            PagedKind::M48 => b.irq_pending || (b.irq_ctl & 1) == 0,
+            _ => true,
+        },
+        Board::Vrc5(_) => false,
+        _ => true,
+    }
+}

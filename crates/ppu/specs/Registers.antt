@@ -16,19 +16,20 @@ from Rattle.ppu.specs.Sprites use
     spr_addr_at_rise, spr_copy_row, spr_evaluates, spr_primary_byte, spr_settled_addr, spr_shows_primary, spr_turn_rows
 from Rattle.ppu.specs.Timing use
     copy_horizontal, copy_vertical, late_bits, ppu_is_rendering, region_timing
-from Rattle.ppu.types use Ppu, registers-Moment as Moment, registers-Port as Port
+from Rattle.ppu.types use Ppu, registers-Moment as Moment, registers-Place as Place, registers-Port as Port
 from RattleGenerated.Prelude use
     Bool, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌
 from native.List use get_or, set
+from std.Path use refl, ◌≡◌
 
 pub from Rattle.ppu.specs.Latch use
-    decay_steps, refresh_age_steps, reg_follow, reg_refresh_latch, reg_tick_decay
+    decay_steps, oam_shows, refresh_age_steps, reg_follow, reg_follow_at, reg_refresh_latch, reg_tick_decay
 
 -- The moment that stands for an access whose place in the CPU's cycle is not given.
 abbrev pub some_moment : Moment
 some_moment = record {
   starts = 2; copies = 2; middles = 2; late = 2; missed = 1; open_at_rise = false; open_at_value = false; open_at_high = false;
-  row_turns = false; follows = false
+  row_turns = false; follows = false; lasts = false; settles = false
 }
 
 -- Helper: true when `scanline` is visible (0..239) or pre-render.
@@ -43,6 +44,15 @@ in_render_line ppu =
 abbrev pub reg_misses_set : Ppu → Moment → Bool
 reg_misses_set ppu moment =
   (eqb ppu.dot 1 && ltb 0 moment.missed) || (eqb ppu.dot 0 && ltb 1 moment.missed)
+
+-- The flags as `$2002` shows them, above the bits that it leaves open (matches `registers::status_byte`).
+-- https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+abbrev pub reg_status_byte : Ppu → ℕ
+reg_status_byte ppu =
+  let s0 = bit_and ppu.io_latch 31 in
+  let s1 = cond ppu.vblank (bit_or s0 128) s0 in
+  let s2 = cond ppu.sprite0_hit (bit_or s1 64) s1 in
+  cond ppu.sprite_overflow (bit_or s2 32) s2
 
 -- Reads PPUSTATUS ($2002): returns VBL (bit 7), sprite 0 hit (bit 6), sprite
 -- overflow (bit 5), and open-bus bits 4..0; clears VBL and write toggle `w`;
@@ -60,22 +70,20 @@ reg_read_status ppu moment =
   let ppu1 = cond at_dot1
     (record ppu { suppress_vbl = true; suppress_nmi = true })
     (cond at_dot23 (record ppu { suppress_nmi = true }) ppu) in
-  let s0 = bit_and ppu1.io_latch 31 in
-  let s1 = cond ppu1.vblank (bit_or s0 128) s0 in
-  let s2 = cond ppu1.sprite0_hit (bit_or s1 64) s1 in
-  let status = cond ppu1.sprite_overflow (bit_or s2 32) s2 in
+  let status = reg_status_byte ppu1 in
   let ppu2 = record ppu1 { vblank = false; w = false } in
   (reg_refresh_latch ppu2 status 224, status)
 
--- Reads OAMDATA ($2004): what the PPU drives while it renders, and otherwise the byte at OAMADDR.
+-- Reads OAMDATA ($2004): what the PPU drives while it renders, and otherwise the byte at OAMADDR. Before dot 0 of
+-- the pre-render line that is still the byte at OAMADDR, and before dot 0 of the line after the picture still the
+-- picture's last one.
 -- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
 abbrev pub reg_read_oam_data : Ppu → Moment → (Ppu × ℕ)
 reg_read_oam_data ppu moment =
-  let t = region_timing ppu.region in
-  let pre = eqb ppu.scanline t.pre_render_line in
-  let drives = (ltb ppu.scanline t.visible_lines || pre) && ppu.rendering_active in
-  let val = cond drives ppu.spr.oam_read_latch (spr_primary_byte ppu ppu.oam_addr) in
-  let follows = cond drives (cond moment.follows 1 0) ppu.latch_follows in
+  let renders = ppu_is_rendering ppu in
+  let first = eqb ppu.dot 0 && eqb ppu.scanline (region_timing ppu.region).pre_render_line in
+  let val = cond (renders && not first) ppu.spr.oam_read_latch (spr_primary_byte ppu ppu.oam_addr) in
+  let follows = cond renders (cond moment.follows 1 0) ppu.latch_follows in
   (reg_refresh_latch (record ppu { latch_follows = follows }) val 255, val)
 
 -- The dot in which the pulse of a write to `$2004` comes, counted from the start of the present line: the
@@ -167,6 +175,71 @@ reg_store_late before byte ppu = record ppu {
   ];
   oam_addr = elim before [ None ↦ ppu.oam_addr | Some _ ↦ (ppu.oam_addr + 1) % 256 ];
 }
+
+-- Where a write to `$2004` stores in dot 0 of the pre-render line, if it does, and the byte that it replaces
+-- (matches `registers::place`).
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+abbrev pub reg_place : Ppu → Moment → Option Place
+reg_place ppu moment =
+  cond (reg_enters ppu moment)
+    (Some (record { addr = ppu.oam_addr; row = ppu.spr.oam2_addr; old = get_or ppu.oam ppu.oam_addr 0 })) None
+
+-- What OAM showed in the dot before the one in which a write to `$2004` stores, seen from the cycle after the write,
+-- which replaced `byte`. At the end of the picture that is another byte: the sprite unit's, or the one of the row that
+-- dot 0 has copied over the cell (matches `registers::shown_before`).
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+abbrev pub reg_shown_before : Ppu → Moment → (byte : ℕ) → ℕ
+reg_shown_before ppu moment byte =
+  let addr = (ppu.oam_addr + 255) % 256 in
+  let row = bit_and ppu.spr.oam2_addr 31 in
+  cond (not ppu.rendering_active || not (eqb ppu.scanline (region_timing ppu.region).visible_lines) || ltb 3 ppu.dot)
+    byte
+    (cond (eqb (reg_pulse_dot ppu moment) 3)
+      ppu.spr.oam_read_latch
+      (cond (ltb 0 ppu.dot && ppu.oam_prerender_copy && not (eqb row (addr / 8)))
+        (get_or ppu.oam (row * 8 + bit_and addr 7) 0)
+        byte))
+
+-- Stores `byte` there, and again in the row that the same dot copies (matches `registers::enter_late`).
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+abbrev pub reg_enter_late : Place → ℕ → Ppu → Ppu
+reg_enter_late place byte ppu =
+  let addr = place.addr in
+  let stored : Ppu = record ppu {
+    oam = set ppu.oam addr (cond (eqb (bit_and addr 3) 2) (bit_and byte 227) byte);
+    spr = record ppu.spr { secondary_oam = set ppu.spr.secondary_oam (addr / 8) byte };
+  } in
+  cond ppu.oam_prerender_copy (spr_copy_row stored (addr / 8) place.row) stored
+
+-- Whether dot 0 of the pre-render line has copied a row since the access of the cycle before (matches
+-- `registers::row_copied`).
+-- https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+abbrev pub reg_row_copied : Ppu → Bool
+reg_row_copied ppu =
+  ppu.rendering_active
+    && (eqb ppu.scanline (region_timing ppu.region).pre_render_line && (eqb ppu.dot 1 || eqb ppu.dot 2))
+
+-- The end of a store in OAM around dot 0 of the pre-render line, after the access of the next cycle: `place` is
+-- where a write stored in that dot, `byte` what the cell gets in the end, and `stored` says that it stored just before,
+-- in which case the dot has copied a row too soon.
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+unfoldable pub reg_end_body : (stored : Bool) → (place : Option Place) → (byte : ℕ) → Ppu → Ppu
+reg_end_body stored place byte ppu = elim place [
+  Some there ↦ reg_enter_late there byte ppu
+  | None ↦ cond (stored && reg_row_copied ppu) (spr_turn_rows ppu ppu.oam_addr false) ppu
+]
+
+-- `reg_end_body`, which changes no more than the two parts of OAM (matches `Ppu::end_store`).
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+abbrev pub reg_end_store : (stored : Bool) → (place : Option Place) → (byte : ℕ) → Ppu → Ppu
+reg_end_store stored place byte ppu =
+  let q = reg_end_body stored place byte ppu in
+  record ppu { oam = q.oam; spr = record ppu.spr { secondary_oam = q.spr.secondary_oam } }
+
+-- It does nothing unless there is such a place or such a store.
+pub reg_end_store_idle : (byte : ℕ) (ppu : Ppu) → reg_end_store false None byte ppu ≡ ppu
+unfolding reg_end_body
+reg_end_store_idle _ _ = refl
 
 -- Dots from a write to `$2001` until rendering is on or off as it says.
 -- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
@@ -452,6 +525,47 @@ reg_port_byte ppu port high = elim port [
   | Port.Colour ↦ bit_or high (bit_and (read_color ppu.palette (bit_and ppu.v 16383) ppu.mask) 63)
 ]
 
+-- Whether the PPU blanks its video output in the dot in which a cell of OAM closes that a write to `$2004` has opened:
+-- from dot 272 to dot 329 of each line, and all the time from dot 272 of the second line after the picture to dot 329 of
+-- the pre-render line. `count` is two more than that dot (matches `registers::blanked`).
+-- https://www.nesdev.org/wiki/NTSC_video
+abbrev pub reg_blanked : Ppu → Moment → Bool
+reg_blanked ppu moment =
+  let t = region_timing ppu.region in
+  let count = ppu.dot + moment.middles in
+  cond (leb 274 count && ltb count 332)
+    true
+    (cond (eqb ppu.scanline t.pre_render_line)
+      (ltb count 274)
+      (cond (eqb ppu.scanline (t.visible_lines + 1))
+        (leb 332 count)
+        (ltb (t.visible_lines + 1) ppu.scanline)))
+
+-- The byte that OAM gets in the end when a read of `reg` follows a write to `$2004` which replaced `old` and still
+-- stores: what the PPU's bus holds as the cell closes. A read of `$2004` gives the cell back the byte from before the
+-- write. Where the picture is blanked the lower four bits of a colour come last of all, and they are still 0 then unless
+-- the dot lasts longest (matches `registers::late_byte`).
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+abbrev pub reg_late_byte : Ppu → ℕ → Moment → (old : ℕ) → ℕ
+reg_late_byte ppu reg moment old =
+  let r = bit_and reg 7 in
+  cond (eqb r 2)
+    (reg_status_byte ppu)
+  (cond (eqb r 4)
+    (cond ppu.memories_readable (bit_and old 255) ppu.io_latch)
+  (cond (eqb r 7)
+    (let port = reg_port_at ppu moment.middles in
+     let byte = reg_port_byte ppu port (bit_and ppu.io_latch 192) in
+     cond (reg_is_buffer port || moment.settles || not (reg_blanked ppu moment)) byte (bit_and byte 240))
+    ppu.io_latch))
+
+-- The same at `place`, if there is one (matches `Ppu::late_byte`).
+abbrev pub reg_late_at : Ppu → Option Place → ℕ → Moment → ℕ
+reg_late_at ppu place reg moment = elim place [
+  Some there ↦ reg_late_byte ppu reg moment there.old
+  | None ↦ 0
+]
+
 -- Reads PPUDATA ($2007). The CPU takes what the pins show when it closes its latch (`taken`), and what they
 -- show when M2 falls (`kept`) stays in the PPU's. Where they show the buffer first, the two bits that a
 -- colour leaves open are the buffer's. The PPU's half of the access comes later. If it comes in a dot that
@@ -639,11 +753,29 @@ reg_write_with_bus ppu reg byte prev_bus moment c =
 abbrev pub reg_write : Ppu → ℕ → ℕ → Cart → (Ppu × Cart)
 reg_write ppu reg byte c = reg_write_with_bus ppu reg byte byte some_moment c
 
--- `reg_read` in the cycle after one that stored in OAM, if `before` has the byte that it replaced.
+-- The PPU as a read finds it in the cycle after one that stored in OAM, if `before` has the byte that it replaced:
+-- from before the store, and with the byte that OAM showed then (`reg_shown_before`).
+abbrev pub reg_unstored : (before : Option ℕ) → Ppu → Moment → Ppu
+reg_unstored before ppu moment = record ppu {
+  oam = elim before [
+    None ↦ ppu.oam
+    | Some b ↦ set ppu.oam ((ppu.oam_addr + 255) % 256) (bit_and (reg_shown_before ppu moment b) 255)
+  ];
+  oam_addr = elim before [ None ↦ ppu.oam_addr | Some _ ↦ (ppu.oam_addr + 255) % 256 ];
+}
+
+-- The byte that such a read leaves in OAM.
+abbrev pub reg_left : (before : Option ℕ) → Ppu → ℕ → Moment → ℕ
+reg_left before ppu reg moment = elim before [
+  None ↦ 0
+  | Some b ↦ reg_late_byte (reg_unstored (Some b) ppu moment) reg moment (reg_shown_before ppu moment b)
+]
+
+-- `reg_read` in such a cycle (matches `Ppu::read_after`).
 abbrev pub reg_read_after : (before : Option ℕ) → Ppu → ℕ → Moment → Cart → (Ppu × Cart × ℕ)
 reg_read_after before ppu reg moment c =
-  let r = reg_read (reg_take_back before ppu) reg moment c in
-  (reg_store_late before r.0.io_latch r.0, r.1, r.2)
+  let r = reg_read (reg_unstored before ppu moment) reg moment c in
+  (reg_store_late before (reg_left before ppu reg moment) r.0, r.1, r.2)
 
 -- `reg_write_with_bus` in such a cycle.
 abbrev pub reg_write_after : (before : Option ℕ) → Ppu → ℕ → ℕ → ℕ → Moment → Cart → (Ppu × Cart)
