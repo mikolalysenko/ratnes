@@ -46,7 +46,7 @@ where ratnes currently stands. The ratcheted expectation files under
 | `tests/expected/suites.txt` (programs of many authors, see [below](#test-programs-of-many-authors)) | 111 | 90 | 0 | 0 | 21 |
 | `tests/expected/suites_audio.txt` (their tests of sound) | 24 | 15 | 0 | 0 | 9 |
 | `tests/expected/suites_dma.txt` (their tests of the DMC's transfers) | 7 | 6 | 0 | 0 | 1 |
-| `tools/hwtests` (made here from the chips, see [below](#test-roms-from-the-chips-themselves)) | 4,519 | 4,519 | 0 | 0 | 0 |
+| `tools/hwtests` (made here from the chips, see [below](#test-roms-from-the-chips-themselves)) | 4,628 | 4,628 | 0 | 0 | 0 |
 
 The `$6000` protocol is the one that blargg's readme files describe: a signature at `$6001`, a status at
 `$6000` and a text at `$6004`. `ratnes run --blargg` looks at them at the end of each frame, and in a frame
@@ -191,7 +191,7 @@ We count both ROMs as failures in all figures, since that is the programs' verdi
 
 ## Test ROMs from the chips themselves
 
-[`tools/hwtests`](../tools/hwtests/README.md) makes five ROMs with 4,519 tests. AccuracyCoin asks about 147 subjects, and each of them has tests here
+[`tools/hwtests`](../tools/hwtests/README.md) makes five ROMs with 4,628 tests. AccuracyCoin asks about 147 subjects, and each of them has tests here
 as well; `tools/hwtests/subjects.py` says which. The rest goes further into the corners: each dot of a
 line in which sprite memory can be written, DMA in the middle of other accesses, two accesses in neighbouring cycles, programs that
 run in the PPU's registers, and 538 random programs that mix all of it.
@@ -200,7 +200,7 @@ run in the PPU's registers, and 538 random programs that mix all of it.
 | --- | ---: | --- |
 | `cpu` | 1,811 | opcodes, the sound chip as a program sees it, both kinds of DMA, interrupts, and the time that all of it takes |
 | `ppu` | 1,155 | flags, the blank's interrupt, odd frames, scrolling, sprite 0, overflow, palettes, the picture |
-| `oam` | 744 | sprite memory: reads, writes and DMA in each dot, and the search for sprites |
+| `oam` | 853 | sprite memory: reads, writes and DMA in each dot, and the search for sprites |
 | `bus` | 785 | both chips together: reads and writes that nobody asked for, open bus, controllers, code in registers |
 | `chr` | 24 | a cartridge with character ROM: writes there change nothing but the address |
 
@@ -217,10 +217,10 @@ would like to hear what it says.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `cpu` | 1,811 | 1,811 | 1,714 | 1,586 | 1,555 | 1,471 |
 | `ppu` | 1,155 | 1,155 | 814 | 780 | 630 | 289 |
-| `oam` | 744 | 744 | 293 | 256 | 68 | 68 |
+| `oam` | 853 | 853 | 294 | 257 | 68 | 68 |
 | `bus` | 785 | 785 | 649 | 638 | 504 ¹ | 488 ¹ |
 | `chr` | 24 | 24 | 24 | 24 | 24 | 24 |
-| **all** | **4,519** | **4,519** | 3,494 | 3,284 | 2,781 | 2,340 |
+| **all** | **4,628** | **4,628** | 3,495 | 3,285 | 2,781 | 2,340 |
 
 ¹ FCEUmm and QuickNES don't get to the end of this ROM. The numbers are from running each test alone, where the answers may also
 fit different places of the clocks.
