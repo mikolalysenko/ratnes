@@ -1357,26 +1357,10 @@ def _cycles_for_lines(region, lines):
 
 
 def _emit_fine_delay_table(a):
-    """Emit a subroutine `delay_a` that waits `27 + A` cycles for `A in 0..127` (plus JSR 6):
-    splits `A` into `2*(A>>1)` via a NOP sled plus a 1-cycle branch on bit 0."""
-    # `delay_a`: A = 0..127. Uses X.
-    # If bit 0 set: 3 cycles (BNE taken) vs 2 cycles (not taken) -> +1 cycle!
-    # Then `X = A >> 1`: loop `DEX; BNE` takes `5*X - 1` cycles? Wait: even simpler,
-    # an exact 1-cycle-resolution delay via `delay_a`:
-    #   AND #$7F -> LSR A -> BCC even (2/3 cyc) -> NOP (2) =>Wait:
-    #   If bit 0 == 0: BCC taken = 3 cycles.
-    #   If bit 0 == 1: BCC not taken (2) + BIT $00 (3) = 5 cycles -> diff 2! Not 1!
-    # Exact 1-cycle parity trick on 6502:
-    #   `LSR A` puts bit 0 in C. `BCS +0` (2 cycles if C=0, 3 cycles if C=1!!)!
-    # Exact 2-cycle step: `LSR A` puts bit 1 in C: `BCC +2; NOP` (3 cycles if C=0, 4 cycles if C=1 -> +1!)
-    # Better: use 7 bits of A directly via `LSR A` + binary-weighted delays!
-    #   bit 0 (weight 1): LSR A; BCS +0        (C=0: 2 cyc, C=1: 3 cyc -> +1)
-    #   bit 1 (weight 2): LSR A; BCC +2; NOP   (Wait: C=0 -> 3 cyc, C=1 -> 2+2=4 -> +1; use BCS +2; NOP; BCC +2; ...
-    # Even simpler:
-    #   bit 0 (+1): LSR A; BCS +0                  (0: 2, 1: 3 -> +1)
-    #   bit 1 (+2): LSR A; BCC +3; JMP next        (0: 3, 1: 2+3=5 -> +2!)
-    #   bit 2 (+4): LSR A; BCC +4; NOP; NOP        (0: 3, 1: 2+2+2=6 -> +3; add BIT $00 -> +4!)
-    #   rest (A>>3, weight 8): TAX; BEQ done; loop: NOP (2)+BIT $00 (3)? No, DEX(2)+BNE(3)+BIT $00(3) = 8 cyc/iter!
+    """Emit a subroutine `delay_a` whose length grows by one cycle with each step of `A` in 0..127.
+    The bits of `A` come out one after another and add 1, 2 and 4 cycles; the rest counts a loop of
+    eight cycles down in X.
+    https://www.nesdev.org/wiki/6502_cycle_times"""
     a.label("delay_a")
     # Bit 0: +1 cycle when set.
     a.emit(LSR_A)
