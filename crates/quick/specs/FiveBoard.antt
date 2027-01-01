@@ -1,0 +1,1889 @@
+-- Board-side semantics of multi-line MMC5 drawing (`crates/quick/src/five.rt`).
+--
+-- Defines and proves:
+-- 1. `Fives f c` and `Found opt c last` for `five::find`, showing `Five::{name, attributes, place, column}`
+--    and `f.front` match `TilesMmc5.{tile_name, tile_colour, tile_bank, tile_bytes, sprite_byte}` and are
+--    preserved across line counters, `ext`, `last_nt_addr`, and `VRAM_IRQ_PENDING` (`fives_kept`).
+-- 2. Preservation of `v % 1024 < 960` (`coarse_y < 30`) across `right_of`, `horizontal_v`, `increment_y_v`,
+--    `turned_v`, `line_v`, and `lines_v`.
+-- 3. `five_one_line` and `five_lines_pass`: the 170 PPU reads of a rendered line from a `Steady` MMC5
+--    cartridge (`scanline_counter + 1 <= 239`) produce the bytes of `tile_bytes` / `sprite_byte` /
+--    `five_tile_name`, preserve `Steady` and `Fives`, and land at `pass_cart 1 last' c`; by induction
+--    for `lines` lines (`0 < lines`, `scanline_counter + lines <= 239`), they land at `pass_cart lines`.
+-- 4. `steady_woven_line` and `steady_woven_ticks`: woven-dot / woven-tick bridge for a `Steady` line
+--    all the way up to `scanline_counter + 1 <= 239` (without `WaitsMmc5`'s `< 237` cap), for Part 2.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/MMC5
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.cart.specs.Addressing use bank_offset
+from Rattle.cart.specs.Boards use mmc5_vram_byte
+from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.specs.FiveMmc5 use
+    Answers5, SameTiles, Steady, bg_bank, calm_read_step, calm_rendering, exram_byte_pass_vram,
+    exram_byte_small, idle_two_reads, match_fresh, match_same, next_tile1_reads, not_same_attr,
+    nt_source_quad, nt_val_name, onto, own_byte_name, own_byte_plain, pass_board, pass_cart,
+    pass_cart_compose, pass_cart_steady, pass_vram, pass_vram_bytes, pass_vram_len, pass_vram_other,
+    pass_vram_rendered, rendered_vram_len, same_tiles_pass, split_next, split_off, sprite7_reads,
+    start_read_step, steady_col0_reads, tile31_reads
+from Rattle.cart.specs.LineMmc5 use
+    Framed, Holding, Rendered, address_waits, beside_waits, names_small, state_waits, step_rests,
+    value_waits, waited, waiting
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.specs.Mmc5 use
+    mmc5_chr_bank_for, mmc5_colour_byte, mmc5_count_read, mmc5_end_read, mmc5_exram_byte,
+    mmc5_match_read, mmc5_nt_source, mmc5_own_byte, mmc5_ppu_read_step_board,
+    mmc5_ppu_read_step_vram, mmc5_raw_chr
+from Rattle.cart.specs.Range use ByteList
+from Rattle.cart.types use Board, Cart, board-mmc5-Mmc5 as Mmc5
+from Rattle.ppu.specs.Background use at_addr, nt_addr, pt_addr
+from Rattle.ppu.specs.Choice use cond_off, cond_on, elim_bool, eqb_no
+from Rattle.ppu.specs.Columns use
+    bus_address, byte_on_bus, fetch_after, fetch_on_bus, fetch_place, fetched, fits_bus, latched,
+    line_window, on_bus, picture_line, take_columns
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add, iter_dot_one, settled_is_idle
+from Rattle.ppu.specs.Crowded use evaluation
+from Rattle.ppu.specs.Dark use show_dots
+from Rattle.ppu.specs.Ends use asked_at, first_dot, in_picture
+from Rattle.ppu.specs.Evaluation use evaluated, found_on
+from Rattle.ppu.specs.Forget use crossed, found_by
+from Rattle.ppu.specs.Hears use
+    Follows, Placed, Small, Walks, patterned, seen-asks, shows, sprite-low, walk, walk-rest-some, walks-on
+from Rattle.ppu.specs.Levels use sprite_in_row
+from Rattle.ppu.specs.Line use fetches_done, leave_pixels, picture_done, spend_shots, start_is_ready
+from Rattle.ppu.specs.Loads use entry_byte, entry_of, sprite_addr, sprite_row
+from Rattle.ppu.specs.Many use decay_dots, decay_dots_zero, ppu_dot, settled
+from Rattle.ppu.specs.Pipeline use paint_dots_closed
+from Rattle.ppu.specs.Plain use first_read
+from Rattle.ppu.specs.Scroll use down_small, line_v, lines_small, lines_v, turn_small, turned_v
+from Rattle.ppu.specs.Sprites use spr_show_secondary
+from Rattle.ppu.specs.Tiles use right_of, right_rows, right_small, right_zero, tile_of
+from Rattle.ppu.specs.Timing use increment_y_v
+from Rattle.ppu.specs.Units use
+    chip, chip_settled, horizontal_v, judge_dot, judge_dots, paint_dot, paint_dots, picture_dot, raise,
+    settled_is_chip, shots_of, window_of, with_shots
+from Rattle.ppu.specs.Varied use
+    BringsLoads, BringsPicture, Brought, Real, TakesGiven, columns_cart, columns_cart_next,
+    columns_cart_none, column_from, dot_by, given_tile, line_read, sight, sprite_fetch, sprites_cart,
+    sprites_cart_next, sprites_cart_none, strikes_by, value_by
+from Rattle.ppu.specs.Weave use Fetching, InLine, in_line
+from Rattle.ppu.specs.Whole use Ready
+from Rattle.ppu.specs.Woven use
+    clocked, woven_dot, woven_dot_add, woven_dot_suc, woven_dot_zero, woven_tick, woven_ticks_are_dots
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.Gather use held_v
+from Rattle.quick.specs.Look use in_ram, pattern_in, pattern_place, rom_pages_look
+from Rattle.quick.specs.TilesMmc5 use
+    Banked, InSprites, InTiles, PlainSprite, PlainTile, Within, colours_at, counted_four, first_at,
+    names_at, passed, row_byte, row_is, rows_at, sprite_byte, sprite_in_turns, tile_bank,
+    tile_bytes, tile_colour, tile_in_turns, tile_name, tile_row
+from Rattle.quick.specs.WaitsMmc5 use Fetches, Loaded, Slow, even-is, odd-is, parity, reads_done
+from Rattle.quick.types use five-Five as Five
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], bit_and, bit_or, bit_xor, cond, eqb, false, leb, length, ltb,
+    not, refl, true, ◌&&◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌, ◌||◌
+from native.Bits use
+    bit_and-bit_or_distrib_right, bit_and-le_right, bit_and-two-pow-sub-one, bit_and-zero,
+    bit_and_assoc, bit_and_run, bit_or-zero, bit_or_comm
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or
+from native.Nat use
+    add-mul, add_assoc, div-add-mod', mod-eq_of_lt, mod-lt, mul-add-mod_self_right, mul-le-mul_right,
+    mul_assoc, one-mul, zero-add
+from std.Bool use true≢false
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Section 1: `five::find`, `Fives`, and preservation across lines
+-- ============================================================================
+
+-- The eight 1 KiB page offsets of one MMC5 CHR register set.
+abbrev pub five_pages : Cart → Mmc5 → Bool → List ℕ
+five_pages c b second =
+  let len = length c.rom.chr in
+  let p : ℕ → ℕ = λ a. bank_offset len 1024 (mmc5_chr_bank_for b second a) a in
+  p 0 ∷ p 1024 ∷ p 2048 ∷ p 3072 ∷ p 4096 ∷ p 5120 ∷ p 6144 ∷ p 7168 ∷ []
+
+-- The `Five` table that `five::five` constructs.
+abbrev pub five_of : Cart → Mmc5 → Five
+five_of c b =
+  let second = not (eqb (bit_and (mmc5_vram_byte c.vram 1025) 1) 0) in
+  record {
+    back = five_pages c b second;
+    front = rom_pages_look (five_pages c b false);
+    names = mmc5_nt_source b 8192 ∷ mmc5_nt_source b 9216 ∷ mmc5_nt_source b 10240 ∷ mmc5_nt_source b 11264 ∷ [];
+    tile = b.fill_tile;
+    colors = b.fill_color * 85;
+    own = eqb b.exram_mode 1;
+    high = b.chr_hi * 262144;
+  }
+
+-- That `f` holds the tile and sprite lookup tables for the MMC5 cartridge `c`.
+abbrev pub Fives : Five → Cart → Type 0
+Fives f c =
+  (b : Mmc5) × (c.board ≡ Board.Mmc5 b)
+  × (0 < length c.rom.chr) × (length c.rom.chr % 4096 ≡ 0) × (length c.rom.chr < 4294967296)
+  × (1024 ≤ length c.vram)
+  × (b.chr_hi ≤ 3)
+  × (b.exram_mode ≤ 3)
+  × (b.fill_tile < 256)
+  × (b.fill_color ≤ 3)
+  × Answers5 b
+  × (f ≡ five_of c b)
+
+-- What `five::find` establishes for its `Option<Five>` result.
+abbrev pub Found : Option Five → Cart → ℕ → Type 0
+Found opt c last = (f : Five) → opt ≡ Some f → Steady c last × Fives f c
+
+some_five : Five → Option Five → Five
+some_five f None = f
+some_five _ (Some f) = f
+
+pub found_some : (f : Five) (c : Cart) (last : ℕ) → Steady c last → Fives f c → Found (Some f) c last
+unfolding some_five
+found_some f c last st fv g eq =
+  let same : f ≡ g = ap (some_five f) eq in
+  (st, subst (λ x. Fives x c) same fv)
+
+pub found_none : (c : Cart) (last : ℕ) → Found None c last
+found_none _ _ _ eq = absurd (cc only (eq))
+
+pub fives_from_steady : (c : Cart) (last : ℕ) (h : Steady c last) → Fives (five_of c h.0) c
+fives_from_steady c last h =
+  ( h.0, h.1, h.2, h.3, h.4
+  , omega (rendered_vram_len c.vram h.5)
+  , h.8, h.9, h.6.1, h.6.2, h.15, refl
+  )
+
+chr_bank_for_same : (b b' : Mmc5) (second : Bool) (a : ℕ) →
+  b'.chr_mode ≡ b.chr_mode → b'.chr_lo ≡ b.chr_lo → b'.chr_hi_latched ≡ b.chr_hi_latched →
+  mmc5_chr_bank_for b' second a ≡ mmc5_chr_bank_for b second a
+chr_bank_for_same b b' second a cm cl ch =
+  let slot = bit_and (a / 1024) 7 in
+  let half = bit_and slot 3 in
+  let raw : (r : ℕ) → mmc5_raw_chr b' r ≡ mmc5_raw_chr b r =
+    λ r i. bit_and (get_or (ch i) r 0) 3 * 256 + get_or (cl i) r 0 in
+  λ i.
+    cond (eqb (cm i) 0)
+      (raw (cond second 11 7) i / 8 * 8 + slot)
+      (cond (eqb (cm i) 1)
+        (raw (cond second 11 (cond (ltb slot 4) 3 7)) i / 4 * 4 + half)
+        (cond (eqb (cm i) 2)
+          (raw (cond second (9 + bit_and half 2) (bit_and slot 6 + 1)) i / 2 * 2 + bit_and slot 1)
+          (raw (cond second (8 + half) slot) i)))
+
+-- `Fives` is kept by every transition that leaves CHR/nametable/fill/ExRAM registers and ROM/ExRAM intact.
+pub fives_kept : (f : Five) (c k : Cart) → SameTiles c k → Fives f c → Fives f k
+fives_kept f c k same fv =
+  let b : Mmc5 = fv.0 in
+  let b' : Mmc5 = same.1 in
+  let b_eq : same.0 ≡ b = cc only (sym same.2 ∙ fv.1) in
+  let cm : b'.chr_mode ≡ b.chr_mode = same.7 ∙ ap (λ x. x.chr_mode) b_eq in
+  let cl : b'.chr_lo ≡ b.chr_lo = same.8 ∙ ap (λ x. x.chr_lo) b_eq in
+  let ch : b'.chr_hi_latched ≡ b.chr_hi_latched = same.9 ∙ ap (λ x. x.chr_hi_latched) b_eq in
+  let hi : b'.chr_hi ≡ b.chr_hi = same.10 ∙ ap (λ x. x.chr_hi) b_eq in
+  let em : b'.exram_mode ≡ b.exram_mode = same.11 ∙ ap (λ x. x.exram_mode) b_eq in
+  let nm : b'.nt_map ≡ b.nt_map = same.12 ∙ ap (λ x. x.nt_map) b_eq in
+  let ft : b'.fill_tile ≡ b.fill_tile = same.13 ∙ ap (λ x. x.fill_tile) b_eq in
+  let fc : b'.fill_color ≡ b.fill_color = same.14 ∙ ap (λ x. x.fill_color) b_eq in
+  let len_eq : length k.rom.chr ≡ length c.rom.chr = ap (λ xs. length xs) same.4 in
+  let v1025 : mmc5_vram_byte k.vram 1025 ≡ mmc5_vram_byte c.vram 1025 = same.6 1025 (λ e. omega only (e)) in
+  let sec_eq : not (eqb (bit_and (mmc5_vram_byte k.vram 1025) 1) 0)
+      ≡ not (eqb (bit_and (mmc5_vram_byte c.vram 1025) 1) 0) =
+    λ i. not (eqb (bit_and (v1025 i) 1) 0) in
+  let page_eq : (sec : Bool) (a : ℕ) →
+      bank_offset (length k.rom.chr) 1024 (mmc5_chr_bank_for b' sec a) a
+      ≡ bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank_for b sec a) a =
+    λ sec a i. bank_offset (len_eq i) 1024 (chr_bank_for_same b b' sec a cm cl ch i) a in
+  let pages_eq : (sec : Bool) → five_pages k b' sec ≡ five_pages c b sec =
+    λ sec i.
+      page_eq sec 0 i ∷ page_eq sec 1024 i ∷ page_eq sec 2048 i ∷ page_eq sec 3072 i
+      ∷ page_eq sec 4096 i ∷ page_eq sec 5120 i ∷ page_eq sec 6144 i ∷ page_eq sec 7168 i ∷ [] in
+  let back_eq : five_pages k b' (not (eqb (bit_and (mmc5_vram_byte k.vram 1025) 1) 0))
+      ≡ five_pages c b (not (eqb (bit_and (mmc5_vram_byte c.vram 1025) 1) 0)) =
+    ap (five_pages k b') sec_eq ∙ pages_eq (not (eqb (bit_and (mmc5_vram_byte c.vram 1025) 1) 0)) in
+  let nt_eq : (a : ℕ) → mmc5_nt_source b' a ≡ mmc5_nt_source b a =
+    λ a i. bit_and (nm i / (2 ^ (bit_and (a / 1024) 3 * 2))) 3 in
+  let ans' : Answers5 b' =
+    elim fv.10 [
+      inl low ↦ inl (omega (low, em))
+      | inr none ↦
+        inr ( (λ e. none.0 (sym (nt_eq 8192) ∙ e))
+            , (λ e. none.1 (sym (nt_eq 9216) ∙ e))
+            , (λ e. none.2 (sym (nt_eq 10240) ∙ e))
+            , (λ e. none.3 (sym (nt_eq 11264) ∙ e))
+            )
+    ] in
+  let five_eq : five_of k b' ≡ five_of c b =
+    λ i. record {
+      back = back_eq i;
+      front = rom_pages_look (pages_eq false i);
+      names = nt_eq 8192 i ∷ nt_eq 9216 i ∷ nt_eq 10240 i ∷ nt_eq 11264 i ∷ [];
+      tile = ft i;
+      colors = fc i * 85;
+      own = eqb (em i) 1;
+      high = hi i * 262144;
+    } in
+  ( b', same.3
+  , omega (fv.2, len_eq), omega (fv.3, len_eq), omega (fv.4, len_eq)
+  , omega (fv.5, same.5)
+  , omega (fv.6, hi), omega (fv.7, em), omega (fv.8, ft), omega (fv.9, fc)
+  , ans', fv.11 ∙ sym five_eq
+  )
+
+pub fives_pass : (lines last : ℕ) (f : Five) (c : Cart) → Fives f c → Fives f (pass_cart lines last c)
+fives_pass lines last f c fv = fives_kept f c (pass_cart lines last c) (same_tiles_pass lines last c fv.0 fv.1) fv
+
+pub same_tiles_passed : (first shown : ℕ) (c : Cart) (b : Mmc5) → c.board ≡ Board.Mmc5 b →
+  SameTiles c (passed first shown c)
+same_tiles_passed first shown c b is =
+  let c0 : Cart = onto c b in
+  let c_eq : c ≡ c0 = λ i. record c { board = is i } in
+  let on_c0 : SameTiles c0 (passed first shown c0) =
+    (b, counted_four b c.vram first shown, refl, refl, refl, refl, (λ _ _. refl),
+     refl, refl, refl, refl, refl, refl, refl, refl) in
+  subst (λ z. SameTiles z (passed first shown z)) (sym c_eq) on_c0
+
+pub fives_passed : (first shown : ℕ) (f : Five) (c : Cart) → Fives f c → Fives f (passed first shown c)
+fives_passed first shown f c fv =
+  fives_kept f c (passed first shown c) (same_tiles_passed first shown c fv.0 fv.1) fv
+
+-- ============================================================================
+-- Section 2: `Five::{name, attributes, place, column}` and `five.front`
+-- ============================================================================
+
+abbrev pub five_tile_name : Cart → List ℕ → ℕ → ℕ
+five_tile_name c ciram addr =
+  elim c.board [
+    Board.Mmc5 b ↦ tile_name b c.vram ciram addr
+    | _ ↦ 0
+  ]
+
+abbrev pub five_tile_colour : Cart → List ℕ → ℕ → ℕ
+five_tile_colour c ciram v =
+  elim c.board [
+    Board.Mmc5 b ↦ tile_colour b (mmc5_exram_byte b c.vram (nt_addr v) false) c.vram ciram (at_addr v)
+    | _ ↦ 0
+  ]
+
+abbrev pub five_bank_offset : Cart → ℕ → ℕ → ℕ
+five_bank_offset c v addr =
+  elim c.board [
+    Board.Mmc5 b ↦
+      bank_offset (length c.rom.chr) 1024
+        (tile_bank b (mmc5_exram_byte b c.vram (nt_addr v) false) c.vram addr) addr
+    | _ ↦ 0
+  ]
+
+-- Arithmetic helpers for 1 KiB and 4 KiB CHR ROM bank offsets.
+pack_mod : (x q k r : ℕ) → 0 < q → r < k → (x * k + r) % (q * k) ≡ (x % q) * k + r
+pack_mod x q k r hq hr =
+  let split : x ≡ x / q * q + x % q = sym (div-add-mod' x q) in
+  let step1 : x * k + r ≡ x / q * (q * k) + ((x % q) * k + r) =
+    ap (λ u. u * k + r) split
+    ∙ ap (λ u. u + r) (add-mul (x / q * q) (x % q) k)
+    ∙ ap (λ u. u + (x % q) * k + r) (mul_assoc (x / q) q k)
+    ∙ add_assoc (x / q * (q * k)) ((x % q) * k) r in
+  let lt_q : x % q < q = mod-lt x hq in
+  let bound : (x % q) * k + r < q * k =
+    let le : (x % q + 1) * k ≤ q * k = mul-le-mul_right k (omega (lt_q)) in
+    let exp : (x % q + 1) * k ≡ (x % q) * k + k =
+      add-mul (x % q) 1 k ∙ ap (λ u. (x % q) * k + u) (one-mul k) in
+    omega (le, exp, hr) in
+  ap (λ u. u % (q * k)) step1
+  ∙ mul-add-mod_self_right (x / q) (q * k) ((x % q) * k + r)
+  ∙ mod-eq_of_lt bound
+
+pub bank_offset_1k : (len bank a : ℕ) → 0 < len → len % 1024 ≡ 0 →
+  bank_offset len 1024 bank a ≡ bank % (len / 1024) * 1024 + a % 1024
+bank_offset_1k len bank a some whole =
+  let banks : ℕ = len / 1024 in
+  let all : banks * 1024 ≡ len = omega (whole) in
+  let many : 0 < banks = omega (some, whole) in
+  let full : eqb banks 0 ≡ false = (eqb-eq-false_iff banks 0).1 (λ e. omega (e, many)) in
+  let r : ℕ = bank % banks in
+  let under : r < banks = mod-lt bank many in
+  let low : bit_and a 1023 ≡ a % 1024 = bit_and-two-pow-sub-one 10 a in
+  let fits : r * 1024 + a % 1024 < len = omega (under, all) in
+  (λ i. cond (full i) (a % len) ((r * 1024 + low i) % len)) ∙ mod-eq_of_lt fits
+
+pub bank_offset_page : (len bank a : ℕ) → 0 < len → len % 1024 ≡ 0 →
+  bank_offset len 1024 bank a ≡ bank_offset len 1024 bank ((a / 1024 % 8) * 1024) + a % 1024
+bank_offset_page len bank a some whole =
+  let base = bank_offset_1k len bank ((a / 1024 % 8) * 1024) some whole in
+  bank_offset_1k len bank a some whole ∙ omega (base)
+
+pub bank_offset_room : (len bank a : ℕ) → 0 < len → len % 1024 ≡ 0 →
+  (bank_offset len 1024 bank a % 1024 ≡ a % 1024)
+  × (bank_offset len 1024 bank a + (1024 - a % 1024) ≤ len)
+bank_offset_room len bank a some whole =
+  let e = bank_offset_1k len bank a some whole in
+  let banks : ℕ = len / 1024 in
+  let many : 0 < banks = omega (some, whole) in
+  let under : bank % banks < banks = mod-lt bank many in
+  (omega (e), omega (e, under, whole))
+
+pub bank_offset_beside : (len bank a : ℕ) → 0 < len → len % 1024 ≡ 0 → a % 16 < 8 →
+  bank_offset len 1024 bank (a + 8) ≡ bank_offset len 1024 bank a + 8
+bank_offset_beside len bank a some whole small =
+  bank_offset_1k len bank (a + 8) some whole
+  ∙ omega (small, bank_offset_1k len bank a some whole)
+
+-- For 4 KiB-aligned CHR ROM, `Five::place`'s extended-mode formula equals `bank_offset len 1024`.
+pub bank_offset_4k : (len hi bank a : ℕ) → 0 < len → len % 4096 ≡ 0 →
+  (hi * 262144 + bank * 4096) % len + a % 4096
+    ≡ bank_offset len 1024 ((hi * 64 + bank) * 4 + bit_and (a / 1024) 3) a
+bank_offset_4k len hi bank a some whole =
+  let q : ℕ = len / 4096 in
+  let hq : 0 < q = omega (some, whole) in
+  let len_4k : q * 4096 ≡ len = omega (whole) in
+  let len_1k : q * 4 ≡ len / 1024 = omega (whole) in
+  let b : ℕ = hi * 64 + bank in
+  let p : ℕ = a / 1024 % 4 in
+  let p_eq : bit_and (a / 1024) 3 ≡ p = bit_and-two-pow-sub-one 2 (a / 1024) in
+  let lhs_mul : hi * 262144 + bank * 4096 ≡ b * 4096 + 0 = omega in
+  let lhs_mod : (hi * 262144 + bank * 4096) % len ≡ (b % q) * 4096 =
+    (λ i. lhs_mul i % sym len_4k i) ∙ pack_mod b q 4096 0 hq omega ∙ omega in
+  let rhs_mod : (b * 4 + p) % (len / 1024) ≡ (b % q) * 4 + p =
+    ap (λ u. (b * 4 + p) % u) (sym len_1k) ∙ pack_mod b q 4 p hq omega in
+  let rhs = bank_offset_1k len (b * 4 + bit_and (a / 1024) 3) a some (omega (whole)) in
+  let rhs_bank : (b * 4 + bit_and (a / 1024) 3) % (len / 1024) ≡ (b % q) * 4 + p =
+    ap (λ u. (b * 4 + u) % (len / 1024)) p_eq ∙ rhs_mod in
+  ap (λ u. u + a % 4096) lhs_mod
+  ∙ omega (rhs_bank)
+  ∙ sym rhs
+
+eight_at : {A : Type 0} (p : ℕ → A) (d : A) (i : ℕ) → i < 8 →
+  get_or (p 0 ∷ p 1024 ∷ p 2048 ∷ p 3072 ∷ p 4096 ∷ p 5120 ∷ p 6144 ∷ p 7168 ∷ []) i d ≡ p (i * 1024)
+eight_at _ _ zero _ = refl
+eight_at _ _ (suc zero) _ = refl
+eight_at _ _ (suc (suc zero)) _ = refl
+eight_at _ _ (suc (suc (suc zero))) _ = refl
+eight_at _ _ (suc (suc (suc (suc zero)))) _ = refl
+eight_at _ _ (suc (suc (suc (suc (suc zero))))) _ = refl
+eight_at _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+eight_at _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+eight_at _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) h = absurd (omega (h))
+
+eight_false : (i : ℕ) → i < 8 →
+  get_or (false ∷ false ∷ false ∷ false ∷ false ∷ false ∷ false ∷ false ∷ []) i false ≡ false
+eight_false zero _ = refl
+eight_false (suc zero) _ = refl
+eight_false (suc (suc zero)) _ = refl
+eight_false (suc (suc (suc zero))) _ = refl
+eight_false (suc (suc (suc (suc zero)))) _ = refl
+eight_false (suc (suc (suc (suc (suc zero))))) _ = refl
+eight_false (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+eight_false (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+eight_false (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) h = absurd (omega (h))
+
+four_nt : (p : ℕ → ℕ) (i : ℕ) → i < 4 →
+  get_or (p 8192 ∷ p 9216 ∷ p 10240 ∷ p 11264 ∷ []) i 0 ≡ p (8192 + i * 1024)
+four_nt _ zero _ = refl
+four_nt _ (suc zero) _ = refl
+four_nt _ (suc (suc zero)) _ = refl
+four_nt _ (suc (suc (suc zero))) _ = refl
+four_nt _ (suc (suc (suc (suc _)))) h = absurd (omega (h))
+
+pub chr_bank_for_slot : (b : Mmc5) (second : Bool) (a : ℕ) →
+  mmc5_chr_bank_for b second a ≡ mmc5_chr_bank_for b second ((a / 1024 % 8) * 1024)
+chr_bank_for_slot b second a =
+  let s : ℕ = a / 1024 % 8 in
+  let e1 : bit_and (a / 1024) 7 ≡ s = bit_and-two-pow-sub-one 3 (a / 1024) in
+  let s_div : (s * 1024) / 1024 ≡ s = omega in
+  let e2 : bit_and ((s * 1024) / 1024) 7 ≡ s =
+    ap (λ u. bit_and u 7) s_div ∙ bit_and-two-pow-sub-one 3 s ∙ mod-eq_of_lt omega in
+  let step : bit_and (a / 1024) 7 ≡ bit_and ((s * 1024) / 1024) 7 = e1 ∙ sym e2 in
+  λ i.
+    let slot = step i in
+    let half = bit_and slot 3 in
+    cond (eqb b.chr_mode 0)
+      (mmc5_raw_chr b (cond second 11 7) / 8 * 8 + slot)
+      (cond (eqb b.chr_mode 1)
+        (mmc5_raw_chr b (cond second 11 (cond (ltb slot 4) 3 7)) / 4 * 4 + half)
+        (cond (eqb b.chr_mode 2)
+          (mmc5_raw_chr b (cond second (9 + bit_and half 2) (bit_and slot 6 + 1)) / 2 * 2 + bit_and slot 1)
+          (mmc5_raw_chr b (cond second (8 + half) slot))))
+
+-- Properties of `f.front` (Set A sprite pattern pages in CHR ROM).
+pub fives_front_rom : (f : Five) (c : Cart) → Fives f c → (at : ℕ) → pattern_in f.front c at ≡ c.rom.chr
+fives_front_rom f c fv at =
+  let b : Mmc5 = fv.0 in
+  let is_f : f.front ≡ rom_pages_look (five_pages c b false) = ap (λ x. x.front) fv.11 in
+  let no_ram : in_ram f.front at ≡ false =
+    ap (λ l. in_ram l at) is_f ∙ eight_false (at / 1024 % 8) omega in
+  λ i. cond (no_ram i) c.chr_ram c.rom.chr
+
+pub fives_front_place : (f : Five) (c : Cart) (fv : Fives f c) (at : ℕ) →
+  pattern_place f.front at ≡ bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank_for fv.0 false at) at
+fives_front_place f c fv at =
+  let b : Mmc5 = fv.0 in
+  let len : ℕ = length c.rom.chr in
+  let s : ℕ = at / 1024 % 8 in
+  let p : ℕ → ℕ = λ a. bank_offset len 1024 (mmc5_chr_bank_for b false a) a in
+  let slot_eq : get_or f.front.chr s 0 ≡ p (s * 1024) =
+    ap (λ x. get_or x.front.chr s 0) fv.11 ∙ eight_at p 0 s omega in
+  let bk : mmc5_chr_bank_for b false (s * 1024) ≡ mmc5_chr_bank_for b false at =
+    sym (chr_bank_for_slot b false at) in
+  ap (λ x. x + at % 1024) slot_eq
+  ∙ (λ i. bank_offset len 1024 (bk i) (s * 1024) + at % 1024)
+  ∙ sym (bank_offset_page len (mmc5_chr_bank_for b false at) at fv.2 (omega (fv.3)))
+
+pub fives_front_inside : (f : Five) (c : Cart) → Fives f c → (at : ℕ) →
+  pattern_place f.front at < length (pattern_in f.front c at)
+fives_front_inside f c fv at =
+  let e1 = fives_front_place f c fv at in
+  let e2 = ap (λ xs. length xs) (fives_front_rom f c fv at) in
+  let r = bank_offset_room (length c.rom.chr) (mmc5_chr_bank_for fv.0 false at) at fv.2 (omega (fv.3)) in
+  omega (e1, e2, r.1)
+
+pub fives_front_byte : (f : Five) (c : Cart) → Fives f c → (at : ℕ) → at < 8192 →
+  get_or (pattern_in f.front c at) (pattern_place f.front at) 0 ≡ sprite_byte at 0 c
+fives_front_byte f c fv at _ =
+  let b : Mmc5 = fv.0 in
+  let c0 : Cart = onto c b in
+  let c_eq : c ≡ c0 = λ i. record c { board = fv.1 i } in
+  let e1 = fives_front_rom f c fv at in
+  let e2 = fives_front_place f c fv at in
+  let none : bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank_for b false at) at
+      ≡ bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank_for b false at) at + 0 = omega in
+  (λ i. get_or (e1 i) (e2 i) 0)
+  ∙ ap (λ x. get_or c.rom.chr x 0) none
+  ∙ row_is c.rom.chr 1024 (mmc5_chr_bank_for b false at) at 0 fv.2
+  ∙ ap (sprite_byte at 0) (sym c_eq)
+
+pub fives_front_hi : (f : Five) (c : Cart) → Fives f c → (at : ℕ) → at < 8192 → at % 16 < 8 →
+  get_or (pattern_in f.front c (at + 8)) (pattern_place f.front (at + 8)) 0 ≡ sprite_byte at 8 c
+fives_front_hi f c fv at _ small =
+  let b : Mmc5 = fv.0 in
+  let c0 : Cart = onto c b in
+  let c_eq : c ≡ c0 = λ i. record c { board = fv.1 i } in
+  let e1 = fives_front_rom f c fv (at + 8) in
+  let e2 = fives_front_place f c fv (at + 8) in
+  let same_slot : (at + 8) / 1024 % 8 ≡ at / 1024 % 8 = omega (small) in
+  let bk : mmc5_chr_bank_for b false (at + 8) ≡ mmc5_chr_bank_for b false at =
+    chr_bank_for_slot b false (at + 8)
+    ∙ (λ i. mmc5_chr_bank_for b false (same_slot i * 1024))
+    ∙ sym (chr_bank_for_slot b false at) in
+  let off : bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank_for b false (at + 8)) (at + 8)
+      ≡ bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank_for b false at) at + 8 =
+    (λ i. bank_offset (length c.rom.chr) 1024 (bk i) (at + 8))
+    ∙ bank_offset_beside (length c.rom.chr) (mmc5_chr_bank_for b false at) at fv.2 (omega (fv.3)) small in
+  (λ i. get_or (e1 i) ((e2 ∙ off) i) 0)
+  ∙ row_is c.rom.chr 1024 (mmc5_chr_bank_for b false at) at 8 fv.2
+  ∙ ap (sprite_byte at 8) (sym c_eq)
+
+pub fives_nt_source : (f : Five) (c : Cart) (fv : Fives f c) (addr : ℕ) →
+  get_or f.names (bit_and (addr / 1024) 3) 0 ≡ mmc5_nt_source fv.0 addr
+fives_nt_source f c fv addr =
+  let b : Mmc5 = fv.0 in
+  let q : ℕ = addr / 1024 % 4 in
+  let idx : bit_and (addr / 1024) 3 ≡ q = bit_and-two-pow-sub-one 2 (addr / 1024) in
+  ap (λ x. get_or x.names (bit_and (addr / 1024) 3) 0) fv.11
+  ∙ ap (λ i. get_or (mmc5_nt_source b 8192 ∷ mmc5_nt_source b 9216 ∷ mmc5_nt_source b 10240 ∷ mmc5_nt_source b 11264 ∷ []) i 0) idx
+  ∙ four_nt (mmc5_nt_source b) q omega
+  ∙ sym (nt_source_quad b addr)
+
+pub fives_back_place : (f : Five) (c : Cart) (fv : Fives f c) (addr : ℕ) →
+  let second = not (eqb (bit_and (mmc5_vram_byte c.vram 1025) 1) 0) in
+  get_or f.back (bit_and (addr / 1024) 7) 0 + bit_and addr 1023
+    ≡ bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank_for fv.0 second addr) addr
+fives_back_place f c fv addr =
+  let b : Mmc5 = fv.0 in
+  let len : ℕ = length c.rom.chr in
+  let second : Bool = not (eqb (bit_and (mmc5_vram_byte c.vram 1025) 1) 0) in
+  let s : ℕ = addr / 1024 % 8 in
+  let idx : bit_and (addr / 1024) 7 ≡ s = bit_and-two-pow-sub-one 3 (addr / 1024) in
+  let lo : bit_and addr 1023 ≡ addr % 1024 = bit_and-two-pow-sub-one 10 addr in
+  let p : ℕ → ℕ = λ a. bank_offset len 1024 (mmc5_chr_bank_for b second a) a in
+  let slot_eq : get_or f.back (bit_and (addr / 1024) 7) 0 ≡ p (s * 1024) =
+    ap (λ x. get_or x.back (bit_and (addr / 1024) 7) 0) fv.11
+    ∙ ap (λ i. get_or (five_pages c b second) i 0) idx
+    ∙ eight_at p 0 s omega in
+  let bk : mmc5_chr_bank_for b second (s * 1024) ≡ mmc5_chr_bank_for b second addr =
+    sym (chr_bank_for_slot b second addr) in
+  (λ i. slot_eq i + lo i)
+  ∙ (λ i. bank_offset len 1024 (bk i) (s * 1024) + addr % 1024)
+  ∙ sym (bank_offset_page len (mmc5_chr_bank_for b second addr) addr fv.2 (omega (fv.3)))
+
+pub nt_addr_within : (v : ℕ) → bit_and (nt_addr v) 1023 ≡ bit_and v 1023
+nt_addr_within v =
+  bit_and-bit_or_distrib_right 8192 (bit_and v 4095) 1023
+  ∙ (λ i. bit_or 0 (bit_and_assoc v 4095 1023 i))
+  ∙ bit_or_comm 0 (bit_and v 1023)
+  ∙ bit_or-zero (bit_and v 1023)
+
+pub nt_addr_mod : (v : ℕ) → nt_addr v % 1024 ≡ v % 1024
+nt_addr_mod v =
+  sym (bit_and-two-pow-sub-one 10 (nt_addr v))
+  ∙ nt_addr_within v
+  ∙ bit_and-two-pow-sub-one 10 v
+
+-- ============================================================================
+-- Section 3: Preservation of `v % 1024 < 960` (`coarse_y < 30`) across lines
+-- ============================================================================
+
+pub right_low : (v n : ℕ) → v < 32768 → v % 1024 < 960 → right_of v n % 1024 < 960
+right_low v n hv low = omega ((right_rows v n hv).1, low)
+
+pub horizontal_low : (t v : ℕ) → v % 1024 < 960 → horizontal_v t v % 1024 < 960
+horizontal_low t v low =
+  let u : ℕ = horizontal_v t v in
+  let keep : bit_and u 992 ≡ bit_and v 992 =
+    bit_and-bit_or_distrib_right (bit_and v 64480) (bit_and t 1055) 992
+    ∙ (λ i. bit_or (bit_and_assoc v 64480 992 i) (bit_and_assoc t 1055 992 i))
+    ∙ (λ i. bit_or (bit_and v 992) (bit_and-zero t i))
+    ∙ bit_or-zero (bit_and v 992) in
+  let ru : bit_and u 992 ≡ u / 32 % 32 * 32 = omega (bit_and_run u 992, bit_and-zero u) in
+  let rv : bit_and v 992 ≡ v / 32 % 32 * 32 = omega (bit_and_run v 992, bit_and-zero v) in
+  omega (keep, ru, rv, low)
+
+pub increment_y_low : (v : ℕ) → v < 32768 → v % 1024 < 960 → increment_y_v v % 1024 < 960
+increment_y_low v hv low =
+  let fine = bit_and v 28672 in
+  let next = bit_and ((v + 4096) % 65536) 32767 in
+  let cleared = bit_and v 36863 in
+  let y = bit_and cleared 992 / 32 in
+  let y2 = cond (eqb y 29) 0 (cond (eqb y 31) 0 ((y + 1) % 65536)) in
+  let nt = cond (eqb y 29) (bit_xor cleared 2048) cleared in
+  let carried = bit_or (bit_and nt 64543) ((y2 * 32) % 65536) in
+  elim_bool (not (eqb fine 28672))
+    (λ e.
+      let is : increment_y_v v ≡ next = cond_on (not (eqb fine 28672)) next carried e in
+      let mod_e : next ≡ (v + 4096) % 65536 % 32768 = bit_and-two-pow-sub-one 15 ((v + 4096) % 65536) in
+      omega (is, mod_e, hv, low))
+    (λ e.
+      let is : increment_y_v v ≡ carried = cond_off (not (eqb fine 28672)) next carried e in
+      let y_same : bit_and cleared 992 ≡ bit_and v 992 = bit_and_assoc v 36863 992 in
+      let rv : bit_and v 992 ≡ v / 32 % 32 * 32 = omega (bit_and_run v 992, bit_and-zero v) in
+      let hy : y < 30 = omega (y_same, rv, low) in
+      let hy2 : y2 < 30 =
+        elim_bool (eqb y 29)
+          (λ e29. subst (λ x. x < 30) (sym (cond_on (eqb y 29) 0 (cond (eqb y 31) 0 ((y + 1) % 65536)) e29)) omega)
+          (λ ne29.
+            let lt29 : y < 29 = omega (hy, (eqb-eq-false_iff y 29).0 ne29) in
+            let ne31 : eqb y 31 ≡ false = (eqb-eq-false_iff y 31).1 (λ h31. omega (h31, lt29)) in
+            let eq_y2 : y2 ≡ (y + 1) % 65536 =
+              cond_off (eqb y 29) 0 (cond (eqb y 31) 0 ((y + 1) % 65536)) ne29
+              ∙ cond_off (eqb y 31) 0 ((y + 1) % 65536) ne31 in
+            omega (eq_y2, lt29)) in
+      let mod_y2 : (y2 * 32) % 65536 ≡ y2 * 32 = omega (hy2) in
+      let bit_c : bit_and carried 992 ≡ y2 * 32 =
+        bit_and-bit_or_distrib_right (bit_and nt 64543) ((y2 * 32) % 65536) 992
+        ∙ (λ i. bit_or (bit_and_assoc nt 64543 992 i) (bit_and (mod_y2 i) 992))
+        ∙ (λ i. bit_or (bit_and-zero nt i) (bit_and (y2 * 32) 992))
+        ∙ bit_or_comm 0 (bit_and (y2 * 32) 992)
+        ∙ bit_or-zero (bit_and (y2 * 32) 992)
+        ∙ omega (bit_and_run (y2 * 32) 992, bit_and-zero (y2 * 32), hy2) in
+      let rc : bit_and carried 992 ≡ carried / 32 % 32 * 32 =
+        omega (bit_and_run carried 992, bit_and-zero carried) in
+      omega (is, bit_c, rc, hy2))
+
+pub turned_v_low : (t v : ℕ) → v < 32768 → v % 1024 < 960 → turned_v t v % 1024 < 960
+turned_v_low t v hv low =
+  horizontal_low t (increment_y_v (right_of v 32))
+    (increment_y_low (right_of v 32) (right_small v 32 hv) (right_low v 32 hv low))
+
+pub line_v_low : (t v : ℕ) → v < 32768 → v % 1024 < 960 → line_v t v % 1024 < 960
+line_v_low t v hv low =
+  right_low (turned_v t v) 2
+    (turn_small t (increment_y_v (right_of v 32)) (down_small (right_of v 32) (right_small v 32 hv)))
+    (turned_v_low t v hv low)
+
+pub lines_v_low : (n t v : ℕ) → v < 32768 → v % 1024 < 960 → lines_v n t v % 1024 < 960
+unfolding lines_v
+lines_v_low zero _ _ _ low = low
+lines_v_low (suc n) t v hv low = line_v_low t (lines_v n t v) (lines_small n t v hv) (lines_v_low n t v hv low)
+
+-- ============================================================================
+-- Section 4: One steady line (170 reads) and `lines` steady lines (`pass_cart`)
+-- ============================================================================
+
+-- `tile_bytes`, `sprite_byte`, `five_tile_name` are invariant under `SameTiles` (at `v % 1024 < 960`).
+pub same_tiles_tile_name : (c k : Cart) (ciram : List ℕ) (addr : ℕ) →
+  SameTiles c k → addr % 1024 < 960 →
+  five_tile_name k ciram addr ≡ five_tile_name c ciram addr
+same_tiles_tile_name c k ciram addr same low =
+  let b : Mmc5 = same.0 in
+  let b' : Mmc5 = same.1 in
+  let c_eq : c ≡ onto c b = λ i. record c { board = same.2 i } in
+  let k_eq : k ≡ onto k b' = λ i. record k { board = same.3 i } in
+  let nt_eq : mmc5_nt_source b' addr ≡ mmc5_nt_source b addr =
+    λ i. bit_and (same.12 i / (2 ^ (bit_and (addr / 1024) 3 * 2))) 3 in
+  let idx : ℕ = bit_and addr 1023 in
+  let v_idx : mmc5_vram_byte k.vram idx ≡ mmc5_vram_byte c.vram idx =
+    same.6 idx (λ e. omega (e, bit_and-le_right addr 1023)) in
+  let ex_eq : mmc5_exram_byte b' k.vram addr false ≡ mmc5_exram_byte b c.vram addr false =
+    λ i. cond (leb 2 (same.11 i)) 0 (v_idx i) in
+  let own_eq : mmc5_own_byte b' k.vram addr false (eqb b'.exram_mode 1)
+      ≡ mmc5_own_byte b c.vram addr false (eqb b.exram_mode 1) =
+    own_byte_name b' k.vram addr (eqb b'.exram_mode 1) low
+    ∙ (λ i. cond (eqb (nt_eq i) 2) (ex_eq i) (cond (eqb (nt_eq i) 3) (same.13 i) 0))
+    ∙ sym (own_byte_name b c.vram addr (eqb b.exram_mode 1) low) in
+  ap (λ z. five_tile_name z ciram addr) k_eq
+  ∙ (λ i. cond (ltb (nt_eq i) 2) (get_or ciram (nt_eq i * 1024 + idx) 0) (own_eq i))
+  ∙ ap (λ z. five_tile_name z ciram addr) (sym c_eq)
+
+pub same_tiles_tile_bytes : (c k : Cart) (v ctrl : ℕ) (ciram : List ℕ) →
+  SameTiles c k → v % 1024 < 960 →
+  tile_bytes v ctrl ciram k ≡ tile_bytes v ctrl ciram c
+same_tiles_tile_bytes c k v ctrl ciram same low =
+  let b : Mmc5 = same.0 in
+  let b' : Mmc5 = same.1 in
+  let c_eq : c ≡ onto c b = λ i. record c { board = same.2 i } in
+  let k_eq : k ≡ onto k b' = λ i. record k { board = same.3 i } in
+  let a1 : ℕ = nt_addr v in
+  let a2 : ℕ = at_addr v in
+  let idx1 : ℕ = bit_and a1 1023 in
+  let idx2 : ℕ = bit_and a2 1023 in
+  let v1 : mmc5_vram_byte k.vram idx1 ≡ mmc5_vram_byte c.vram idx1 =
+    same.6 idx1 (λ e. omega (e, bit_and-le_right a1 1023)) in
+  let v2 : mmc5_vram_byte k.vram idx2 ≡ mmc5_vram_byte c.vram idx2 =
+    same.6 idx2 (λ e. omega (e, bit_and-le_right a2 1023)) in
+  let v1025 : mmc5_vram_byte k.vram 1025 ≡ mmc5_vram_byte c.vram 1025 = same.6 1025 (λ e. omega only (e)) in
+  let own_eq : mmc5_exram_byte b' k.vram a1 false ≡ mmc5_exram_byte b c.vram a1 false =
+    λ i. cond (leb 2 (same.11 i)) 0 (v1 i) in
+  let name_eq : tile_name b' k.vram ciram a1 ≡ tile_name b c.vram ciram a1 =
+    ap (λ z. five_tile_name z ciram a1) (sym k_eq)
+    ∙ same_tiles_tile_name c k ciram a1 same (omega (nt_addr_mod v, low))
+    ∙ ap (λ z. five_tile_name z ciram a1) c_eq in
+  let nt2_eq : mmc5_nt_source b' a2 ≡ mmc5_nt_source b a2 =
+    λ i. bit_and (same.12 i / (2 ^ (bit_and (a2 / 1024) 3 * 2))) 3 in
+  let own2_eq : mmc5_own_byte b' k.vram a2 false false ≡ mmc5_own_byte b c.vram a2 false false =
+    own_byte_plain b b' k.vram a2 same.11 same.12 same.13 same.14
+    ∙ (let col : Bool = eqb (bit_and a2 960) 960 in
+       let s2 : ℕ = mmc5_nt_source b a2 in
+       let f2 : ℕ = cond col (b.fill_color * 85) b.fill_tile in
+       λ i. cond (col && false) (mmc5_colour_byte b (cond (leb 2 b.exram_mode) 0 (v2 i)) false)
+         (cond (eqb s2 2) (cond (leb 2 b.exram_mode) 0 (v2 i)) (cond (eqb s2 3) f2 0))) in
+  let col_eq : tile_colour b' (mmc5_exram_byte b' k.vram a1 false) k.vram ciram a2
+      ≡ tile_colour b (mmc5_exram_byte b c.vram a1 false) c.vram ciram a2 =
+    λ i. cond (eqb (same.11 i) 1) (own_eq i / 64 * 85)
+      (cond (ltb (nt2_eq i) 2) (get_or ciram (nt2_eq i * 1024 + idx2) 0) (own2_eq i)) in
+  let at_eq : tile_row v ctrl (tile_name b' k.vram ciram a1)
+      ≡ tile_row v ctrl (tile_name b c.vram ciram a1) = ap (tile_row v ctrl) name_eq in
+  let at : ℕ = tile_row v ctrl (tile_name b c.vram ciram a1) in
+  let sec_eq : not (eqb (bit_and (mmc5_vram_byte k.vram 1025) 1) 0)
+      ≡ not (eqb (bit_and (mmc5_vram_byte c.vram 1025) 1) 0) =
+    λ i. not (eqb (bit_and (v1025 i) 1) 0) in
+  let bk_eq : tile_bank b' (mmc5_exram_byte b' k.vram a1 false) k.vram (tile_row v ctrl (tile_name b' k.vram ciram a1))
+      ≡ tile_bank b (mmc5_exram_byte b c.vram a1 false) c.vram at =
+    ap (tile_bank b' (mmc5_exram_byte b' k.vram a1 false) k.vram) at_eq
+    ∙ (λ i. cond (eqb (same.11 i) 1)
+        ((same.10 i * 64 + bit_and (own_eq i) 63) * 4 + bit_and (at / 1024) 3)
+        (mmc5_chr_bank_for b' (sec_eq i) at))
+    ∙ (λ i. cond (eqb b.exram_mode 1)
+        ((b.chr_hi * 64 + bit_and (mmc5_exram_byte b c.vram a1 false) 63) * 4 + bit_and (at / 1024) 3)
+        (chr_bank_for_same b b' (not (eqb (bit_and (mmc5_vram_byte c.vram 1025) 1) 0)) at same.7 same.8 same.9 i)) in
+  ap (tile_bytes v ctrl ciram) k_eq
+  ∙ (λ i. (name_eq i, col_eq i, row_byte (same.4 i) 1024 (bk_eq i) (at_eq i) 0,
+      row_byte (same.4 i) 1024 (bk_eq i) (at_eq i) 8))
+  ∙ ap (tile_bytes v ctrl ciram) (sym c_eq)
+
+pub same_tiles_sprite_byte : (c k : Cart) (at more : ℕ) → SameTiles c k →
+  sprite_byte at more k ≡ sprite_byte at more c
+same_tiles_sprite_byte c k at more same =
+  let b : Mmc5 = same.0 in
+  let b' : Mmc5 = same.1 in
+  let c_eq : c ≡ onto c b = λ i. record c { board = same.2 i } in
+  let k_eq : k ≡ onto k b' = λ i. record k { board = same.3 i } in
+  let bk : mmc5_chr_bank_for b' false at ≡ mmc5_chr_bank_for b false at =
+    chr_bank_for_same b b' false at same.7 same.8 same.9 in
+  ap (sprite_byte at more) k_eq
+  ∙ (λ i. row_byte (same.4 i) 1024 (bk i) at more)
+  ∙ ap (sprite_byte at more) (sym c_eq)
+
+bg_bank_beside : (b : Mmc5) (ext : ℕ) (v : List ℕ) (at : ℕ) → at % 16 < 8 →
+  bg_bank b ext v (at + 8) ≡ bg_bank b ext v at
+bg_bank_beside b ext v at small =
+  let pg : (at + 8) / 1024 ≡ at / 1024 = omega (small) in
+  let s : (at + 8) / 1024 % 8 ≡ at / 1024 % 8 = omega (small) in
+  let sec = not (eqb (bit_and (mmc5_vram_byte v 1025) 1) 0) in
+  let bk : mmc5_chr_bank_for b sec (at + 8) ≡ mmc5_chr_bank_for b sec at =
+    chr_bank_for_slot b sec (at + 8)
+    ∙ (λ i. mmc5_chr_bank_for b sec (s i * 1024))
+    ∙ sym (chr_bank_for_slot b sec at) in
+  λ i. cond (eqb b.exram_mode 1) ((b.chr_hi * 64 + bit_and ext 63) * 4 + bit_and (pg i) 3) (bk i)
+
+fetched_mmc5 : (c : Cart) (b : Mmc5) (addr : ℕ) (ciram : List ℕ) → c.board ≡ Board.Mmc5 b →
+  fetched addr ciram c ≡ (cart_ppu_read_val c addr ciram, cart_ppu_read_state c addr)
+fetched_mmc5 c b addr ciram is =
+  let c0 : Cart = onto c b in
+  let c_eq : c ≡ c0 = λ i. record c { board = is i } in
+  let stay : cart_ppu_addr c addr ≡ c = ap (λ z. cart_ppu_addr z addr) c_eq ∙ sym c_eq in
+  λ i. (cart_ppu_read_val (stay i) addr ciram, cart_ppu_read_state (stay i) addr)
+
+-- Intermediate cartridge state within one rendered line after dot 4.
+abbrev LineBoard : Mmc5 → (ext : ℕ) → (sr : Bool) → (sc sl f : ℕ) → (cnt bg : Bool) → (sh : ℕ) → Mmc5
+LineBoard b ext sr sc sl f cnt bg sh = record b {
+  m2_idle = 0; ext = ext; split_reached = sr;
+  scanline_counter = sc; split_line = sl; fetch = f;
+  counting = cnt; background = bg; shown = sh;
+  split_pipe = 0; nt_match_count = 0; last_nt_addr = 0;
+}
+
+abbrev LineCart : Cart → Mmc5 → (ext : ℕ) → (sr : Bool) → (sc sl f : ℕ) → (cnt bg : Bool) → (sh : ℕ) → Cart
+LineCart c b ext sr sc sl f cnt bg sh = record c {
+  board = Board.Mmc5 (LineBoard b ext sr sc sl f cnt bg sh);
+  vram = pass_vram 1 b c.vram;
+}
+
+line_cart_same : (c : Cart) (b : Mmc5) (ext : ℕ) (sr : Bool) (sc sl f : ℕ) (cnt bg : Bool) (sh : ℕ) →
+  c.board ≡ Board.Mmc5 b → SameTiles c (LineCart c b ext sr sc sl f cnt bg sh)
+line_cart_same c b ext sr sc sl f cnt bg sh is =
+  ( b, LineBoard b ext sr sc sl f cnt bg sh, is, refl, refl
+  , pass_vram_len 1 b c.vram, (λ i ne. pass_vram_other 1 b c.vram i ne)
+  , refl, refl, refl, refl, refl, refl, refl, refl
+  )
+
+steady_name_lt : (c : Cart) (last v : ℕ) (ciram : List ℕ) (st : Steady c last) → ByteList ciram →
+  tile_name st.0 c.vram ciram (nt_addr v) < 256
+steady_name_lt c last v ciram st bytes =
+  let b : Mmc5 = st.0 in
+  let a1 : ℕ = nt_addr v in
+  let n1 = names_at v in
+  let high : 8192 ≤ bit_and a1 16383 = omega (fits_bus a1 (omega (n1.1)), n1.0) in
+  let val_eq : cart_ppu_read_val (onto c b) a1 ciram ≡ tile_name b c.vram ciram a1 =
+    nt_val_name c b a1 ciram
+      (calm_rendering b c.vram st.5 (omega (st.21)))
+      (split_off b c.vram st.14) n1.0 n1.1
+      (ap (λ f. eqb (bit_and f 3) 3) (ap (λ m. cond (eqb m 3) 11 b.fetch) st.21 ∙ st.20)) in
+  subst (λ x. x < 256) val_eq (names_small c b a1 ciram high st.6 bytes)
+
+-- Turn a 4-read tile theorem into `column_from v ctrl ciram c ≡ (tile_bytes v ctrl ciram c, c_end)`.
+col_from_four :
+  (c c_end : Cart) (b : Mmc5) (v ctrl : ℕ) (ciram : List ℕ) →
+  c.board ≡ Board.Mmc5 b → 0 < length c.rom.chr → length c.rom.chr % 1024 ≡ 0 →
+  tile_name b c.vram ciram (nt_addr v) < 256 →
+  (let a1 = nt_addr v in
+   let a2 = at_addr v in
+   let ext1 = mmc5_exram_byte b c.vram a1 false in
+   let name = tile_name b c.vram ciram a1 in
+   let at = tile_row v ctrl name in
+   let c1 = cart_ppu_read_state c a1 in
+   let c2 = cart_ppu_read_state c1 a2 in
+   let c3 = cart_ppu_read_state c2 at in
+   let c4 = cart_ppu_read_state c3 (at + 8) in
+   (cart_ppu_read_val c a1 ciram ≡ name)
+   × (cart_ppu_read_val c1 a2 ciram ≡ tile_colour b ext1 c.vram ciram a2)
+   × (cart_ppu_read_val c2 at ciram ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg_bank b ext1 c.vram at) at) 0)
+   × (cart_ppu_read_val c3 (at + 8) ciram ≡ get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg_bank b ext1 c.vram (at + 8)) (at + 8)) 0)
+   × (c4 ≡ c_end)) →
+  column_from v ctrl ciram c ≡ (tile_bytes v ctrl ciram c, c_end)
+col_from_four c c_end b v ctrl ciram is some whole name_lt r =
+  let c0 : Cart = onto c b in
+  let c_eq : c ≡ c0 = λ i. record c { board = is i } in
+  let a1 : ℕ = nt_addr v in
+  let a2 : ℕ = at_addr v in
+  let ext1 : ℕ = mmc5_exram_byte b c.vram a1 false in
+  let name : ℕ = tile_name b c.vram ciram a1 in
+  let at : ℕ = tile_row v ctrl name in
+  let ra = rows_at v ctrl name name_lt in
+  let low8 : at + 8 < 8192 = omega (ra.0, ra.1) in
+  let b3 : bit_and at 16383 ≡ at = fits_bus at (omega (ra.0)) in
+  let m4 : (at + 8) % 65536 ≡ at + 8 = omega (low8) in
+  let b4 : bit_and ((at + 8) % 65536) 16383 ≡ at + 8 =
+    ap (λ x. bit_and x 16383) m4 ∙ fits_bus (at + 8) (omega (low8)) in
+  let c1 = cart_ppu_read_state c a1 in
+  let c2 = cart_ppu_read_state c1 a2 in
+  let c3 = cart_ppu_read_state c2 at in
+  let c4 = cart_ppu_read_state c3 (at + 8) in
+  let f1 : fetched a1 ciram c ≡ (name, c1) =
+    fetched_mmc5 c b a1 ciram is ∙ (λ i. (r.0 i, c1)) in
+  let b1_is : c1.board ≡ Board.Mmc5 (mmc5_ppu_read_step_board b a1 c.vram) =
+    ap (λ z. (cart_ppu_read_state z a1).board) c_eq in
+  let f2 : fetched a2 ciram c1 ≡ (tile_colour b ext1 c.vram ciram a2, c2) =
+    fetched_mmc5 c1 _ a2 ciram b1_is ∙ (λ i. (r.1 i, c2)) in
+  let b2 : Mmc5 = mmc5_ppu_read_step_board (mmc5_ppu_read_step_board b a1 c.vram) a2 c1.vram in
+  let b2_is : c2.board ≡ Board.Mmc5 b2 =
+    ap (λ z. (cart_ppu_read_state z a2).board) (λ i. record c1 { board = b1_is i }) in
+  let bk = bg_bank b ext1 c.vram at in
+  let lo_z : bank_offset (length c.rom.chr) 1024 bk at ≡ bank_offset (length c.rom.chr) 1024 bk at + 0 = omega in
+  let lo_eq : cart_ppu_read_val c2 at ciram ≡ row_byte c.rom.chr 1024 bk at 0 =
+    r.2 ∙ ap (λ x. get_or c.rom.chr x 0) lo_z ∙ row_is c.rom.chr 1024 bk at 0 some in
+  let f3 : fetched (bit_and at 16383) ciram c2 ≡ (row_byte c.rom.chr 1024 bk at 0, c3) =
+    ap (λ x. fetched x ciram c2) b3 ∙ fetched_mmc5 c2 b2 at ciram b2_is ∙ (λ i. (lo_eq i, c3)) in
+  let b3_is : c3.board ≡ Board.Mmc5 (mmc5_ppu_read_step_board b2 at c2.vram) =
+    ap (λ z. (cart_ppu_read_state z at).board) (λ i. record c2 { board = b2_is i }) in
+  let hi_eq : cart_ppu_read_val c3 (at + 8) ciram ≡ row_byte c.rom.chr 1024 bk at 8 =
+    r.3
+    ∙ (λ i. get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bg_bank_beside b ext1 c.vram at ra.1 i) (at + 8)) 0)
+    ∙ ap (λ x. get_or c.rom.chr x 0) (bank_offset_beside (length c.rom.chr) bk at some whole ra.1)
+    ∙ row_is c.rom.chr 1024 bk at 8 some in
+  let f4 : fetched (bit_and ((at + 8) % 65536) 16383) ciram c3 ≡ (row_byte c.rom.chr 1024 bk at 8, c_end) =
+    ap (λ x. fetched x ciram c3) b4 ∙ fetched_mmc5 c3 _ (at + 8) ciram b3_is ∙ (λ i. (hi_eq i, r.4 i)) in
+  (λ i.
+    let x1 = f1 i in
+    let x2 = fetched a2 ciram x1.1 in
+    let x3 = fetched (bit_and (tile_row v ctrl x1.0) 16383) ciram x2.1 in
+    let x4 = fetched (bit_and ((tile_row v ctrl x1.0 + 8) % 65536) 16383) ciram x3.1 in
+    ((x1.0, x2.0, x3.0, x4.0), x4.1))
+  ∙ (λ i.
+    let x2 = f2 i in
+    let x3 = fetched (bit_and at 16383) ciram x2.1 in
+    let x4 = fetched (bit_and ((at + 8) % 65536) 16383) ciram x3.1 in
+    ((name, x2.0, x3.0, x4.0), x4.1))
+  ∙ (λ i.
+    let x3 = f3 i in
+    let x4 = fetched (bit_and ((at + 8) % 65536) 16383) ciram x3.1 in
+    ((name, tile_colour b ext1 c.vram ciram a2, x3.0, x4.0), x4.1))
+  ∙ (λ i.
+    let x4 = f4 i in
+    ((name, tile_colour b ext1 c.vram ciram a2, row_byte c.rom.chr 1024 bk at 0, x4.0), x4.1))
+  ∙ (λ i. (tile_bytes v ctrl ciram (sym c_eq i), c_end))
+
+-- Middle columns 1..30 by induction using `TilesMmc5.tile_in_turns`.
+mid_tiles_run :
+  (c : Cart) (v ctrl : ℕ) (ciram : List ℕ) (st : Steady c (nt_addr v)) →
+  ByteList ciram → v < 32768 → v % 1024 < 960 →
+  ((ext0 : ℕ) × (sr0 : Bool)
+    × (columns_cart v ctrl ciram 1 c
+        ≡ LineCart c st.0 ext0 sr0 (st.0.scanline_counter + 1) st.0.split_line 14 true true 7)) →
+  (k : ℕ) → k ≤ 30 →
+  ((ext : ℕ) × (sr : Bool)
+    × (columns_cart v ctrl ciram (1 + k) c
+        ≡ LineCart c st.0 ext sr (st.0.scanline_counter + 1) st.0.split_line (14 + 4 * k) true true 7))
+  × ((i : ℕ) → 1 ≤ i → i < 1 + k →
+      (column_from (right_of v i) ctrl ciram (columns_cart v ctrl ciram i c)).0
+        ≡ tile_bytes (right_of v i) ctrl ciram c)
+mid_tiles_run _ _ _ _ _ _ _ _ init zero _ = (init, λ _ h1 h2. absurd (omega (h1, h2)))
+mid_tiles_run c v ctrl ciram st bytes hv vlow init (suc k) hk =
+  let b = st.0 in
+  let prev = mid_tiles_run c v ctrl ciram st bytes hv vlow init k (omega (hk)) in
+  let ext = prev.0.0 in
+  let sr = prev.0.1 in
+  let ck_eq : columns_cart v ctrl ciram (1 + k) c
+      ≡ LineCart c b ext sr (b.scanline_counter + 1) b.split_line (14 + 4 * k) true true 7 = prev.0.2 in
+  let lc = LineCart c b ext sr (b.scanline_counter + 1) b.split_line (14 + 4 * k) true true 7 in
+  let lb = LineBoard b ext sr (b.scanline_counter + 1) b.split_line (14 + 4 * k) true true 7 in
+  let rend1 : Rendered (pass_vram 1 b c.vram) = pass_vram_rendered 1 b c.vram st.5 in
+  let banked : Banked lc = (st.2, omega (st.3)) in
+  let within : Within lb lc.vram = (rend1, st.14, refl, refl, omega) in
+  let intiles : InTiles lb = (refl, refl, omega (hk), (λ e. omega (e))) in
+  let pt : PlainTile lc = (lb, refl, banked, within, intiles) in
+  let vi = right_of v (1 + k) in
+  let vi_low : vi % 1024 < 960 = right_low v (1 + k) hv vlow in
+  let same_lc : SameTiles c lc = line_cart_same c b ext sr (b.scanline_counter + 1) b.split_line (14 + 4 * k) true true 7 st.1 in
+  let same_tb : tile_bytes vi ctrl ciram lc ≡ tile_bytes vi ctrl ciram c =
+    same_tiles_tile_bytes c lc vi ctrl ciram same_lc vi_low in
+  let name_lt : (tile_bytes vi ctrl ciram lc).0 < 256 =
+    let lt0 : (tile_bytes vi ctrl ciram c).0 < 256 =
+      subst (λ z. (tile_bytes vi ctrl ciram z).0 < 256) (sym (λ i. record c { board = st.1 i }))
+        (steady_name_lt c (nt_addr v) vi ciram st bytes) in
+    subst (λ x. x < 256) (sym (ap (λ t. t.0) same_tb)) lt0 in
+  let step = tile_in_turns vi ctrl ciram lc pt name_lt in
+  let f_next : (14 + 4 * k + 4) % 256 ≡ 14 + 4 * suc k = omega (hk) in
+  let idx_eq : suc (1 + k) ≡ 1 + suc k = omega in
+  let edge = bit_and b.split_mode 31 in
+  let ext' = mmc5_exram_byte lb lc.vram (nt_addr vi) false in
+  let sr' = eqb ((14 + 4 * k) / 4) edge || eqb ((14 + 4 * k) / 4 + 1) edge || sr in
+  let cnext_eq : columns_cart v ctrl ciram (1 + suc k) c
+      ≡ LineCart c b ext' sr' (b.scanline_counter + 1) b.split_line (14 + 4 * suc k) true true 7 =
+    ap (λ n. columns_cart v ctrl ciram n c) (sym idx_eq)
+    ∙ columns_cart_next v ctrl ciram (1 + k) c
+    ∙ ap (λ z. (column_from vi ctrl ciram z).1) ck_eq
+    ∙ ap (λ x. x.1) (sym step)
+    ∙ (λ i. LineCart c b ext' sr' (b.scanline_counter + 1) b.split_line (f_next i) true true 7) in
+  let bytes_k : (column_from vi ctrl ciram (columns_cart v ctrl ciram (1 + k) c)).0
+      ≡ tile_bytes vi ctrl ciram c =
+    ap (λ z. (column_from vi ctrl ciram z).0) ck_eq
+    ∙ ap (λ x. x.0) (sym step)
+    ∙ same_tb in
+  ( (ext', sr', cnext_eq)
+  , λ i h1 h2.
+      elim_bool (ltb i (1 + k))
+        (λ lt. prev.1 i h1 ((ltb-eq-true_iff i (1 + k)).0 lt))
+        (λ ge.
+          let eq_i : i ≡ 1 + k = omega ((ltb-eq-false_iff i (1 + k)).0 ge, h2) in
+          subst (λ j. (column_from (right_of v j) ctrl ciram (columns_cart v ctrl ciram j c)).0
+              ≡ tile_bytes (right_of v j) ctrl ciram c) (sym eq_i) bytes_k)
+  )
+
+-- Sprites 0..6 by induction using `TilesMmc5.sprite_in_turns`.
+mid_sprites_run :
+  (c c_start : Cart) (last v_next : ℕ) (q : Ppu) (st : Steady c last) →
+  Small q.spr.secondary_oam →
+  ((ext0 : ℕ) × (sr0 : Bool)
+    × (c_start ≡ LineCart c st.0 ext0 sr0 (st.0.scanline_counter + 1) st.0.split_line 138 true false 4)) →
+  (k : ℕ) → k ≤ 7 →
+  ((ext : ℕ) × (sr : Bool) × (sh : ℕ) × (sh % 2 ≡ 0) × (0 < k → sh ≡ 0)
+    × (sprites_cart v_next q.v (sight q) k c_start
+        ≡ LineCart c st.0 ext sr (st.0.scanline_counter + 1) st.0.split_line (138 + 4 * k) true false sh))
+  × ((i : ℕ) → i < k →
+      let at = sprite_addr q (entry_of q i) in
+      let r = sprite_fetch v_next q.v (sight q) i (sprites_cart v_next q.v (sight q) i c_start) in
+      (r.0.1 ≡ sprite_byte at 0 c) × (r.0.2 ≡ sprite_byte at 8 c))
+mid_sprites_run c c_start last v_next q st _ init zero _ =
+  ( (init.0, init.1, 4, refl, (λ h0. absurd (omega (h0))), sprites_cart_none v_next q.v (sight q) c_start ∙ init.2)
+  , λ _ hi. absurd (omega (hi))
+  )
+mid_sprites_run c c_start last v_next q st spr_bytes init (suc k) hk =
+  let b = st.0 in
+  let prev = mid_sprites_run c c_start last v_next q st spr_bytes init k (omega (hk)) in
+  let ext = prev.0.0 in
+  let sr = prev.0.1 in
+  let sh = prev.0.2 in
+  let ck_eq = prev.0.5 in
+  let lc = LineCart c b ext sr (b.scanline_counter + 1) b.split_line (138 + 4 * k) true false sh in
+  let lb = LineBoard b ext sr (b.scanline_counter + 1) b.split_line (138 + 4 * k) true false sh in
+  let at = sprite_addr q (entry_of q k) in
+  let at_lt : at < 8192 =
+    sprite-low q.ctrl_out (sprite_row q.scanline (entry_byte q k 0)) (entry_byte q k 1)
+      (bit_and (entry_byte q k 2) 227) (spr_bytes (4 * k + 1)) in
+  let at_row : at % 16 < 8 =
+    sprite_in_row q.ctrl_out (sprite_row q.scanline (entry_byte q k 0)) (entry_byte q k 1)
+      (bit_and (entry_byte q k 2) 227) in
+  let rend1 : Rendered (pass_vram 1 b c.vram) = pass_vram_rendered 1 b c.vram st.5 in
+  let banked : Banked lc = (st.2, omega (st.3)) in
+  let within : Within lb lc.vram = (rend1, st.14, refl, refl, omega) in
+  let inspr : InSprites lb = (refl, prev.0.3, omega, omega (hk)) in
+  let ps : PlainSprite at lc = (lb, refl, banked, within, inspr, at_lt, at_row) in
+  let step = sprite_in_turns v_next k at q lc refl ps in
+  let f_next : (138 + 4 * k + 4) % 256 ≡ 138 + 4 * suc k = omega (hk) in
+  let first = first_read (held_v q.v v_next k) v_next in
+  let edge = bit_and b.split_mode 31 in
+  let ext' = mmc5_exram_byte lb lc.vram first false in
+  let sr' = eqb ((138 + 4 * k) / 4) edge || eqb ((138 + 4 * k) / 4 + 1) edge || sr in
+  let cnext_eq : sprites_cart v_next q.v (sight q) (suc k) c_start
+      ≡ LineCart c b ext' sr' (b.scanline_counter + 1) b.split_line (138 + 4 * suc k) true false 0 =
+    sprites_cart_next v_next q.v (sight q) k c_start
+    ∙ ap (λ z. (sprite_fetch v_next q.v (sight q) k z).1) ck_eq
+    ∙ sym step.2
+    ∙ (λ i. LineCart c b ext' sr' (b.scanline_counter + 1) b.split_line (f_next i) true false 0) in
+  let same_lc : SameTiles c lc = line_cart_same c b ext sr (b.scanline_counter + 1) b.split_line (138 + 4 * k) true false sh st.1 in
+  let lo_k : (sprite_fetch v_next q.v (sight q) k (sprites_cart v_next q.v (sight q) k c_start)).0.1
+      ≡ sprite_byte at 0 c =
+    ap (λ z. (sprite_fetch v_next q.v (sight q) k z).0.1) ck_eq
+    ∙ sym step.0
+    ∙ same_tiles_sprite_byte c lc at 0 same_lc in
+  let hi_k : (sprite_fetch v_next q.v (sight q) k (sprites_cart v_next q.v (sight q) k c_start)).0.2
+      ≡ sprite_byte at 8 c =
+    ap (λ z. (sprite_fetch v_next q.v (sight q) k z).0.2) ck_eq
+    ∙ sym step.1
+    ∙ same_tiles_sprite_byte c lc at 8 same_lc in
+  ( (ext', sr', 0, refl, (λ _. refl), cnext_eq)
+  , λ i hi.
+      elim_bool (ltb i k)
+        (λ lt. prev.1 i ((ltb-eq-true_iff i k).0 lt))
+        (λ ge.
+          let eq_i : i ≡ k = omega ((ltb-eq-false_iff i k).0 ge, hi) in
+          subst (λ j.
+            let a = sprite_addr q (entry_of q j) in
+            let r = sprite_fetch v_next q.v (sight q) j (sprites_cart v_next q.v (sight q) j c_start) in
+            (r.0.1 ≡ sprite_byte a 0 c) × (r.0.2 ≡ sprite_byte a 8 c)) (sym eq_i) (lo_k, hi_k))
+  )
+
+-- The 170 PPU reads of one rendered line on a `Steady` MMC5 cartridge.
+abbrev pub one_line_cart : (v ctrl : ℕ) → List ℕ → (v_next : ℕ) → Ppu → Cart → Cart
+one_line_cart v ctrl ciram v_next q c =
+  let c1 = columns_cart v ctrl ciram 32 c in
+  let c2 = sprites_cart v_next q.v (sight q) 8 c1 in
+  let c3 = columns_cart v_next ctrl ciram 2 c2 in
+  let last' = nt_addr (right_of v_next 2) in
+  (fetched last' ciram (fetched last' ciram c3).1).1
+
+-- One whole line from a `Steady` start: all 170 reads match `tile_bytes` / `sprite_byte` / `five_tile_name`
+-- of the initial cartridge `c`, the board lands at `pass_cart 1 last' c`, and `Steady` holds at `last'`.
+pub five_one_line :
+  (c : Cart) (v ctrl : ℕ) (ciram : List ℕ) (v_next : ℕ) (q : Ppu) (st : Steady c (nt_addr v)) →
+  st.0.scanline_counter + 1 ≤ 239 →
+  ByteList ciram → Small q.spr.secondary_oam → q.ciram ≡ ciram →
+  v < 32768 → v % 1024 < 960 → v_next < 32768 → v_next % 1024 < 960 →
+  let c_col = columns_cart v ctrl ciram 32 c in
+  let c_spr = sprites_cart v_next q.v (sight q) 8 c_col in
+  let c_nt2 = columns_cart v_next ctrl ciram 2 c_spr in
+  let last' = nt_addr (right_of v_next 2) in
+  let r1 = fetched last' ciram c_nt2 in
+  let r2 = fetched last' ciram r1.1 in
+  ((i : ℕ) → i < 32 →
+    (column_from (right_of v i) ctrl ciram (columns_cart v ctrl ciram i c)).0
+      ≡ tile_bytes (right_of v i) ctrl ciram c)
+  × ((i : ℕ) → i < 8 →
+      let at = sprite_addr q (entry_of q i) in
+      let r = sprite_fetch v_next q.v (sight q) i (sprites_cart v_next q.v (sight q) i c_col) in
+      (r.0.1 ≡ sprite_byte at 0 c) × (r.0.2 ≡ sprite_byte at 8 c))
+  × ((i : ℕ) → i < 2 →
+      (column_from (right_of v_next i) ctrl ciram (columns_cart v_next ctrl ciram i c_spr)).0
+        ≡ tile_bytes (right_of v_next i) ctrl ciram c)
+  × (r1.0 ≡ five_tile_name c ciram last')
+  × (r2.0 ≡ five_tile_name c ciram last')
+  × (one_line_cart v ctrl ciram v_next q c ≡ pass_cart 1 last' c)
+  × Steady (pass_cart 1 last' c) last'
+five_one_line c v ctrl ciram v_next q st low bytes spr_bytes q_ciram hv vlow hvn vnlow =
+  let b : Mmc5 = st.0 in
+  let v1 : List ℕ = pass_vram 1 b c.vram in
+  let rend1 : Rendered v1 = pass_vram_rendered 1 b c.vram st.5 in
+  let edge : ℕ = bit_and b.split_mode 31 in
+  -- Phase A: Column 0 (`steady_col0_reads`)
+  let a1_0 = nt_addr v in
+  let a2_0 = at_addr v in
+  let c2_0 = colours_at v in
+  let name0 = tile_name b c.vram ciram a1_0 in
+  let name0_lt : name0 < 256 = steady_name_lt c (nt_addr v) v ciram st bytes in
+  let at0 = tile_row v ctrl name0 in
+  let ra0 = rows_at v ctrl name0 name0_lt in
+  let p0 = steady_col0_reads c ciram a1_0 a2_0 at0 (at0 + 8) st low c2_0.0 c2_0.1 c2_0.2 ra0.0 (omega (ra0.0, ra0.1)) in
+  let ext0 = mmc5_exram_byte b c.vram a1_0 false in
+  let lc1 = LineCart c b ext0 p0.0 (b.scanline_counter + 1) b.split_line 14 true true 7 in
+  let col0 = col_from_four c lc1 b v ctrl ciram st.1 st.2 (omega (st.3)) name0_lt (p0.1, p0.2, p0.3, p0.4, p0.5) in
+  let c1_eq : columns_cart v ctrl ciram 1 c ≡ lc1 =
+    columns_cart_next v ctrl ciram 0 c
+    ∙ (λ i. (column_from (right_zero v hv i) ctrl ciram (columns_cart_none v ctrl ciram c i)).1)
+    ∙ ap (λ x. x.1) col0 in
+  -- Phase A2: Columns 1..30 (`mid_tiles_run 30`)
+  let mid_t = mid_tiles_run c v ctrl ciram st bytes hv vlow (ext0, p0.0, c1_eq) 30 omega in
+  let lc31 = LineCart c b mid_t.0.0 mid_t.0.1 (b.scanline_counter + 1) b.split_line 134 true true 7 in
+  let lb31 = LineBoard b mid_t.0.0 mid_t.0.1 (b.scanline_counter + 1) b.split_line 134 true true 7 in
+  let c31_eq : columns_cart v ctrl ciram 31 c ≡ lc31 = mid_t.0.2 in
+  let same31 = line_cart_same c b mid_t.0.0 mid_t.0.1 (b.scanline_counter + 1) b.split_line 134 true true 7 st.1 in
+  -- Phase B: Column 31 (`tile31_reads`)
+  let v31 = right_of v 31 in
+  let a1_31 = nt_addr v31 in
+  let a2_31 = at_addr v31 in
+  let n31 = names_at v31 in
+  let c2_31 = colours_at v31 in
+  let v31_low : v31 % 1024 < 960 = right_low v 31 hv vlow in
+  let name31_eq : tile_name lb31 v1 ciram a1_31 ≡ tile_name b c.vram ciram a1_31 =
+    same_tiles_tile_name c lc31 ciram a1_31 same31 (omega (nt_addr_mod v31, v31_low))
+    ∙ ap (λ z. five_tile_name z ciram a1_31) (λ i. record c { board = st.1 i }) in
+  let name31_lt : tile_name lb31 v1 ciram a1_31 < 256 =
+    subst (λ x. x < 256) (sym name31_eq) (steady_name_lt c (nt_addr v) v31 ciram st bytes) in
+  let at31 = tile_row v31 ctrl (tile_name lb31 v1 ciram a1_31) in
+  let ra31 = rows_at v31 ctrl (tile_name lb31 v1 ciram a1_31) name31_lt in
+  let p31 = tile31_reads lc31 lb31 ciram a1_31 a2_31 at31 (at31 + 8) refl st.2 rend1 st.14
+    refl refl refl refl refl refl n31.0 n31.1 c2_31.0 c2_31.1 c2_31.2 ra31.0 (omega (ra31.0, ra31.1)) in
+  let ext31 = mmc5_exram_byte lb31 v1 a1_31 false in
+  let lc32 = LineCart c b ext31 p31.0 (b.scanline_counter + 1) b.split_line 138 true false 4 in
+  let col31 = col_from_four lc31 lc32 lb31 v31 ctrl ciram refl st.2 (omega (st.3)) name31_lt
+    (p31.1, p31.2, p31.3, p31.4, p31.5) in
+  let c32_eq : columns_cart v ctrl ciram 32 c ≡ lc32 =
+    columns_cart_next v ctrl ciram 31 c ∙ ap (λ z. (column_from v31 ctrl ciram z).1) c31_eq ∙ ap (λ x. x.1) col31 in
+  let col0_bytes : (column_from (right_of v 0) ctrl ciram (columns_cart v ctrl ciram 0 c)).0
+      ≡ tile_bytes (right_of v 0) ctrl ciram c =
+    (λ i. (column_from (right_zero v hv i) ctrl ciram (columns_cart_none v ctrl ciram c i)).0)
+    ∙ ap (λ x. x.0) col0
+    ∙ ap (λ u. tile_bytes u ctrl ciram c) (sym (right_zero v hv)) in
+  let col31_bytes : (column_from v31 ctrl ciram (columns_cart v ctrl ciram 31 c)).0
+      ≡ tile_bytes v31 ctrl ciram c =
+    ap (λ z. (column_from v31 ctrl ciram z).0) c31_eq
+    ∙ ap (λ x. x.0) col31
+    ∙ same_tiles_tile_bytes c lc31 v31 ctrl ciram same31 v31_low in
+  let all_cols : (i : ℕ) → i < 32 →
+      (column_from (right_of v i) ctrl ciram (columns_cart v ctrl ciram i c)).0
+        ≡ tile_bytes (right_of v i) ctrl ciram c = λ i hi.
+    elim_bool (eqb i 0)
+      (λ e0. subst (λ j. (column_from (right_of v j) ctrl ciram (columns_cart v ctrl ciram j c)).0
+          ≡ tile_bytes (right_of v j) ctrl ciram c) (sym ((eqb-eq-true_iff i 0).0 e0)) col0_bytes)
+      (λ ne0.
+        elim_bool (ltb i 31)
+          (λ lt31. mid_t.1 i (omega ((eqb-eq-false_iff i 0).0 ne0)) ((ltb-eq-true_iff i 31).0 lt31))
+          (λ ge31.
+            let e31 : i ≡ 31 = omega ((ltb-eq-false_iff i 31).0 ge31, hi) in
+            subst (λ j. (column_from (right_of v j) ctrl ciram (columns_cart v ctrl ciram j c)).0
+              ≡ tile_bytes (right_of v j) ctrl ciram c) (sym e31) col31_bytes)) in
+  -- Phase C1: Sprites 0..6 (`mid_sprites_run 7`)
+  let c_col = columns_cart v ctrl ciram 32 c in
+  let mid_s = mid_sprites_run c c_col (nt_addr v) v_next q st spr_bytes (ext31, p31.0, c32_eq) 7 omega in
+  let sh7 : mid_s.0.2 ≡ 0 = mid_s.0.4 omega in
+  let lc_s7 = LineCart c b mid_s.0.0 mid_s.0.1 (b.scanline_counter + 1) b.split_line 166 true false 0 in
+  let lb_s7 = LineBoard b mid_s.0.0 mid_s.0.1 (b.scanline_counter + 1) b.split_line 166 true false 0 in
+  let cs7_eq : sprites_cart v_next q.v (sight q) 7 c_col ≡ lc_s7 =
+    mid_s.0.5 ∙ (λ i. LineCart c b mid_s.0.0 mid_s.0.1 (b.scanline_counter + 1) b.split_line 166 true false (sh7 i)) in
+  -- Phase C2: Sprite 7 (`sprite7_reads`)
+  let at7 = sprite_addr q (entry_of q 7) in
+  let at7_lt : at7 < 8192 =
+    sprite-low q.ctrl_out (sprite_row q.scanline (entry_byte q 7 0)) (entry_byte q 7 1)
+      (bit_and (entry_byte q 7 2) 227) (spr_bytes (4 * 7 + 1)) in
+  let at7_row : at7 % 16 < 8 =
+    sprite_in_row q.ctrl_out (sprite_row q.scanline (entry_byte q 7 0)) (entry_byte q 7 1)
+      (bit_and (entry_byte q 7 2) 227) in
+  let a1_s7 = first_read v_next v_next in
+  let a2_s7 = nt_addr v_next in
+  let f_s7 = first_at v_next v_next in
+  let n_s7 = names_at v_next in
+  let p_s7 = sprite7_reads lc_s7 lb_s7 q.ciram a1_s7 a2_s7 at7 (at7 + 8) refl st.2 rend1 st.14
+    refl refl refl refl refl refl f_s7.0 f_s7.1 n_s7.0 n_s7.1 at7_lt (omega (at7_lt, at7_row)) in
+  let ext_s7 = mmc5_exram_byte lb_s7 v1 a1_s7 false in
+  let lc_spr = LineCart c b ext_s7 (eqb 0 edge) (b.scanline_counter + 1) (split_next b.split_line) 2 true true 3 in
+  let lb_spr = LineBoard b ext_s7 (eqb 0 edge) (b.scanline_counter + 1) (split_next b.split_line) 2 true true 3 in
+  let s7_b3 : bit_and at7 16383 ≡ at7 = fits_bus at7 (omega (at7_lt)) in
+  let s7_b4 : bit_and (at7 + 8) 16383 ≡ at7 + 8 = fits_bus (at7 + 8) (omega (at7_lt, at7_row)) in
+  let s7_c1 = cart_ppu_read_state lc_s7 a1_s7 in
+  let s7_c2 = cart_ppu_read_state s7_c1 a2_s7 in
+  let s7_c3 = cart_ppu_read_state s7_c2 at7 in
+  let s7_c4 = cart_ppu_read_state s7_c3 (at7 + 8) in
+  let s7_f2 : fetched a2_s7 q.ciram s7_c1 ≡ (cart_ppu_read_val s7_c1 a2_s7 q.ciram, s7_c2) =
+    fetched_mmc5 s7_c1 _ a2_s7 q.ciram refl in
+  let s7_f3 : fetched (bit_and at7 16383) q.ciram s7_c2 ≡ (cart_ppu_read_val s7_c2 at7 q.ciram, s7_c3) =
+    ap (λ x. fetched x q.ciram s7_c2) s7_b3 ∙ fetched_mmc5 s7_c2 _ at7 q.ciram refl in
+  let s7_f4 : fetched (bit_and (at7 + 8) 16383) q.ciram s7_c3 ≡ (cart_ppu_read_val s7_c3 (at7 + 8) q.ciram, lc_spr) =
+    ap (λ x. fetched x q.ciram s7_c3) s7_b4 ∙ fetched_mmc5 s7_c3 _ (at7 + 8) q.ciram refl ∙ (λ i. (cart_ppu_read_val s7_c3 (at7 + 8) q.ciram, p_s7.2 i)) in
+  let s7_z : bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank_for b false at7) at7
+      ≡ bank_offset (length c.rom.chr) 1024 (mmc5_chr_bank_for b false at7) at7 + 0 = omega in
+  let s7_lo : cart_ppu_read_val s7_c2 at7 q.ciram ≡ sprite_byte at7 0 c =
+    p_s7.0 ∙ ap (λ x. get_or c.rom.chr x 0) s7_z ∙ row_is c.rom.chr 1024 (mmc5_chr_bank_for b false at7) at7 0 st.2
+    ∙ ap (sprite_byte at7 0) (sym (λ i. record c { board = st.1 i })) in
+  let s7_hi : cart_ppu_read_val s7_c3 (at7 + 8) q.ciram ≡ sprite_byte at7 8 c =
+    let s8 : (at7 + 8) / 1024 % 8 ≡ at7 / 1024 % 8 = omega (at7_row) in
+    let bk8 : mmc5_chr_bank_for b false (at7 + 8) ≡ mmc5_chr_bank_for b false at7 =
+      chr_bank_for_slot b false (at7 + 8) ∙ (λ i. mmc5_chr_bank_for b false (s8 i * 1024)) ∙ sym (chr_bank_for_slot b false at7) in
+    p_s7.1
+    ∙ (λ i. get_or c.rom.chr (bank_offset (length c.rom.chr) 1024 (bk8 i) (at7 + 8)) 0)
+    ∙ ap (λ x. get_or c.rom.chr x 0) (bank_offset_beside (length c.rom.chr) (mmc5_chr_bank_for b false at7) at7 st.2 (omega (st.3)) at7_row)
+    ∙ row_is c.rom.chr 1024 (mmc5_chr_bank_for b false at7) at7 8 st.2
+    ∙ ap (sprite_byte at7 8) (sym (λ i. record c { board = st.1 i })) in
+  let s7_eval : sprite_fetch v_next q.v (sight q) 7 lc_s7
+      ≡ ((cart_ppu_read_val lc_s7 a1_s7 q.ciram, sprite_byte at7 0 c, sprite_byte at7 8 c), lc_spr) =
+    (λ i.
+      let u = s7_f2 i in
+      let lo = fetched (bit_and at7 16383) q.ciram u.1 in
+      let hi = fetched (bit_and (at7 + 8) 16383) q.ciram lo.1 in
+      ((cart_ppu_read_val lc_s7 a1_s7 q.ciram, lo.0, hi.0), hi.1))
+    ∙ (λ i.
+      let lo = s7_f3 i in
+      let hi = fetched (bit_and (at7 + 8) 16383) q.ciram lo.1 in
+      ((cart_ppu_read_val lc_s7 a1_s7 q.ciram, lo.0, hi.0), hi.1))
+    ∙ (λ i.
+      let hi = s7_f4 i in
+      ((cart_ppu_read_val lc_s7 a1_s7 q.ciram, cart_ppu_read_val s7_c2 at7 q.ciram, hi.0), hi.1))
+    ∙ (λ i. ((cart_ppu_read_val lc_s7 a1_s7 q.ciram, s7_lo i, s7_hi i), lc_spr)) in
+  let c_spr = sprites_cart v_next q.v (sight q) 8 c_col in
+  let c_spr_eq : c_spr ≡ lc_spr =
+    sprites_cart_next v_next q.v (sight q) 7 c_col
+    ∙ ap (λ z. (sprite_fetch v_next q.v (sight q) 7 z).1) cs7_eq
+    ∙ ap (λ x. x.1) s7_eval in
+  let all_sprs : (i : ℕ) → i < 8 →
+      let at = sprite_addr q (entry_of q i) in
+      let r = sprite_fetch v_next q.v (sight q) i (sprites_cart v_next q.v (sight q) i c_col) in
+      (r.0.1 ≡ sprite_byte at 0 c) × (r.0.2 ≡ sprite_byte at 8 c) = λ i hi.
+    elim_bool (ltb i 7)
+      (λ lt7. mid_s.1 i ((ltb-eq-true_iff i 7).0 lt7))
+      (λ ge7.
+        let e7 : i ≡ 7 = omega ((ltb-eq-false_iff i 7).0 ge7, hi) in
+        let r7 : (sprite_fetch v_next q.v (sight q) 7 (sprites_cart v_next q.v (sight q) 7 c_col)).0.1 ≡ sprite_byte at7 0 c =
+          ap (λ z. (sprite_fetch v_next q.v (sight q) 7 z).0.1) cs7_eq ∙ ap (λ x. x.0.1) s7_eval in
+        let r7h : (sprite_fetch v_next q.v (sight q) 7 (sprites_cart v_next q.v (sight q) 7 c_col)).0.2 ≡ sprite_byte at7 8 c =
+          ap (λ z. (sprite_fetch v_next q.v (sight q) 7 z).0.2) cs7_eq ∙ ap (λ x. x.0.2) s7_eval in
+        subst (λ j.
+          let a = sprite_addr q (entry_of q j) in
+          let r = sprite_fetch v_next q.v (sight q) j (sprites_cart v_next q.v (sight q) j c_col) in
+          (r.0.1 ≡ sprite_byte a 0 c) × (r.0.2 ≡ sprite_byte a 8 c)) (sym e7) (r7, r7h)) in
+  -- Phase D1: Next tile 0 (`tile_in_turns` at fetch = 2 -> 6)
+  let same_spr = line_cart_same c b ext_s7 (eqb 0 edge) (b.scanline_counter + 1) (split_next b.split_line) 2 true true 3 st.1 in
+  let pt_nt0 : PlainTile lc_spr = (lb_spr, refl, (st.2, omega (st.3)), (rend1, st.14, refl, refl, refl), (refl, refl, omega, (λ e. omega (e)))) in
+  let same_tb0 = same_tiles_tile_bytes c lc_spr v_next ctrl ciram same_spr vnlow in
+  let nt0_lt : (tile_bytes v_next ctrl ciram lc_spr).0 < 256 =
+    let lt0 : (tile_bytes v_next ctrl ciram c).0 < 256 =
+      subst (λ z. (tile_bytes v_next ctrl ciram z).0 < 256) (sym (λ i. record c { board = st.1 i }))
+        (steady_name_lt c (nt_addr v) v_next ciram st bytes) in
+    subst (λ x. x < 256) (sym (ap (λ t. t.0) same_tb0)) lt0 in
+  let step_nt0 = tile_in_turns v_next ctrl ciram lc_spr pt_nt0 nt0_lt in
+  let ext_nt0 = mmc5_exram_byte lb_spr v1 (nt_addr v_next) false in
+  let sr_nt0 = eqb 0 edge || eqb 1 edge || eqb 0 edge in
+  let lc_nt1 = LineCart c b ext_nt0 sr_nt0 (b.scanline_counter + 1) (split_next b.split_line) 6 true true 7 in
+  let lb_nt1 = LineBoard b ext_nt0 sr_nt0 (b.scanline_counter + 1) (split_next b.split_line) 6 true true 7 in
+  let c_nt1_eq : columns_cart v_next ctrl ciram 1 c_spr ≡ lc_nt1 =
+    columns_cart_next v_next ctrl ciram 0 c_spr
+    ∙ (λ i. (column_from (right_zero v_next hvn i) ctrl ciram (columns_cart_none v_next ctrl ciram c_spr i)).1)
+    ∙ ap (λ z. (column_from v_next ctrl ciram z).1) c_spr_eq
+    ∙ ap (λ x. x.1) (sym step_nt0) in
+  let nt0_bytes : (column_from (right_of v_next 0) ctrl ciram (columns_cart v_next ctrl ciram 0 c_spr)).0
+      ≡ tile_bytes (right_of v_next 0) ctrl ciram c =
+    (λ i. (column_from (right_zero v_next hvn i) ctrl ciram (columns_cart_none v_next ctrl ciram c_spr i)).0)
+    ∙ ap (λ z. (column_from v_next ctrl ciram z).0) c_spr_eq
+    ∙ ap (λ x. x.0) (sym step_nt0)
+    ∙ same_tb0
+    ∙ ap (λ u. tile_bytes u ctrl ciram c) (sym (right_zero v_next hvn)) in
+  -- Phase D2: Next tile 1 (`next_tile1_reads` at fetch = 6 -> 10)
+  let vn1 = right_of v_next 1 in
+  let a1_nt1 = nt_addr vn1 in
+  let a2_nt1 = at_addr vn1 in
+  let n_nt1 = names_at vn1 in
+  let c2_nt1 = colours_at vn1 in
+  let vn1_low : vn1 % 1024 < 960 = right_low v_next 1 hvn vnlow in
+  let same_nt1 = line_cart_same c b ext_nt0 sr_nt0 (b.scanline_counter + 1) (split_next b.split_line) 6 true true 7 st.1 in
+  let name_nt1_eq : tile_name lb_nt1 v1 ciram a1_nt1 ≡ tile_name b c.vram ciram a1_nt1 =
+    same_tiles_tile_name c lc_nt1 ciram a1_nt1 same_nt1 (omega (nt_addr_mod vn1, vn1_low))
+    ∙ ap (λ z. five_tile_name z ciram a1_nt1) (λ i. record c { board = st.1 i }) in
+  let name_nt1_lt : tile_name lb_nt1 v1 ciram a1_nt1 < 256 =
+    subst (λ x. x < 256) (sym name_nt1_eq) (steady_name_lt c (nt_addr v) vn1 ciram st bytes) in
+  let at_nt1 = tile_row vn1 ctrl (tile_name lb_nt1 v1 ciram a1_nt1) in
+  let ra_nt1 = rows_at vn1 ctrl (tile_name lb_nt1 v1 ciram a1_nt1) name_nt1_lt in
+  let p_nt1 = next_tile1_reads lc_nt1 lb_nt1 ciram a1_nt1 a2_nt1 at_nt1 (at_nt1 + 8) refl st.2 rend1 st.14
+    refl refl refl refl refl refl refl n_nt1.0 n_nt1.1 c2_nt1.0 c2_nt1.1 c2_nt1.2 ra_nt1.0 (omega (ra_nt1.0, ra_nt1.1)) in
+  let ext_nt1 = mmc5_exram_byte lb_nt1 v1 a1_nt1 false in
+  let lc_nt2 = LineCart c b ext_nt1 (leb edge 2) (b.scanline_counter + 1) (split_next b.split_line) 10 false true 7 in
+  let lb_nt2 = LineBoard b ext_nt1 (leb edge 2) (b.scanline_counter + 1) (split_next b.split_line) 10 false true 7 in
+  let col_nt1 = col_from_four lc_nt1 lc_nt2 lb_nt1 vn1 ctrl ciram refl st.2 (omega (st.3)) name_nt1_lt
+    (p_nt1.0, p_nt1.1, p_nt1.2, p_nt1.3, p_nt1.4) in
+  let c_nt2 = columns_cart v_next ctrl ciram 2 c_spr in
+  let c_nt2_eq : c_nt2 ≡ lc_nt2 =
+    columns_cart_next v_next ctrl ciram 1 c_spr
+    ∙ ap (λ z. (column_from vn1 ctrl ciram z).1) c_nt1_eq
+    ∙ ap (λ x. x.1) col_nt1 in
+  let nt1_bytes : (column_from vn1 ctrl ciram (columns_cart v_next ctrl ciram 1 c_spr)).0
+      ≡ tile_bytes vn1 ctrl ciram c =
+    ap (λ z. (column_from vn1 ctrl ciram z).0) c_nt1_eq
+    ∙ ap (λ x. x.0) col_nt1
+    ∙ same_tiles_tile_bytes c lc_nt1 vn1 ctrl ciram same_nt1 vn1_low in
+  let all_nt2 : (i : ℕ) → i < 2 →
+      (column_from (right_of v_next i) ctrl ciram (columns_cart v_next ctrl ciram i c_spr)).0
+        ≡ tile_bytes (right_of v_next i) ctrl ciram c = λ i hi.
+    elim_bool (eqb i 0)
+      (λ e0. subst (λ j. (column_from (right_of v_next j) ctrl ciram (columns_cart v_next ctrl ciram j c_spr)).0
+          ≡ tile_bytes (right_of v_next j) ctrl ciram c) (sym ((eqb-eq-true_iff i 0).0 e0)) nt0_bytes)
+      (λ ne0.
+        let e1 : i ≡ 1 = omega ((eqb-eq-false_iff i 0).0 ne0, hi) in
+        subst (λ j. (column_from (right_of v_next j) ctrl ciram (columns_cart v_next ctrl ciram j c_spr)).0
+          ≡ tile_bytes (right_of v_next j) ctrl ciram c) (sym e1) nt1_bytes) in
+  -- Phase E: Two idle reads at `last' = nt_addr (right_of v_next 2)`
+  let vn2 = right_of v_next 2 in
+  let last' = nt_addr vn2 in
+  let n_last = names_at vn2 in
+  let last'_low : last' % 1024 < 960 = omega (nt_addr_mod vn2, right_low v_next 2 hvn vnlow) in
+  let p_idle = idle_two_reads lc_nt2 lb_nt2 ciram last' refl rend1 st.14
+    refl refl refl refl refl refl refl n_last.0 n_last.1 last'_low in
+  let same_nt2 = line_cart_same c b ext_nt1 (leb edge 2) (b.scanline_counter + 1) (split_next b.split_line) 10 false true 7 st.1 in
+  let idle_name_eq : tile_name lb_nt2 v1 ciram last' ≡ five_tile_name c ciram last' =
+    same_tiles_tile_name c lc_nt2 ciram last' same_nt2 last'_low in
+  let idle_c1 = cart_ppu_read_state lc_nt2 last' in
+  let r1_eval : fetched last' ciram c_nt2 ≡ (five_tile_name c ciram last', idle_c1) =
+    ap (fetched last' ciram) c_nt2_eq
+    ∙ fetched_mmc5 lc_nt2 lb_nt2 last' ciram refl
+    ∙ (λ i. ((p_idle.0 ∙ idle_name_eq) i, idle_c1)) in
+  let end_cart = onto lc_nt2 (record lb_nt2 {
+    ext = mmc5_exram_byte lb_nt2 v1 last' false;
+    nt_match_count = 2; last_nt_addr = last';
+  }) in
+  let r2_eval : fetched last' ciram (fetched last' ciram c_nt2).1 ≡ (five_tile_name c ciram last', end_cart) =
+    ap (fetched last' ciram) (ap (λ x. x.1) r1_eval)
+    ∙ fetched_mmc5 idle_c1 _ last' ciram refl
+    ∙ (λ i. ((p_idle.1 ∙ idle_name_eq) i, p_idle.2 i)) in
+  -- Match `end_cart` with `pass_cart 1 last' c`
+  let sc_eq : b.scanline_counter + 1 ≡ (b.scanline_counter + 1) % 256 = omega (low) in
+  let ext_eq : mmc5_exram_byte lb_nt2 v1 last' false ≡ mmc5_exram_byte b c.vram last' false =
+    exram_byte_pass_vram 1 b c.vram last' in
+  let c_eq : c ≡ onto c b = λ i. record c { board = st.1 i } in
+  let end_pass : end_cart ≡ pass_cart 1 last' c =
+    (λ i. record c {
+      board = Board.Mmc5 (record b {
+        m2_idle = 0; ext = ext_eq i;
+        split_reached = leb edge 2;
+        scanline_counter = sc_eq i;
+        split_line = split_next b.split_line;
+        fetch = sym st.20 i; counting = sym st.19 i; background = sym st.23 i;
+        shown = sym st.24 i; split_pipe = sym st.25 i;
+        nt_match_count = sym st.21 i; last_nt_addr = last';
+      });
+      vram = v1;
+    })
+    ∙ ap (pass_cart 1 last') (sym c_eq) in
+  ( all_cols, all_sprs, all_nt2
+  , ap (λ x. x.0) r1_eval
+  , ap (λ x. x.0) r2_eval
+  , ap (λ x. x.1) r2_eval ∙ end_pass
+  , pass_cart_steady 1 (nt_addr v) last' c st n_last.0 n_last.1 last'_low
+  )
+
+-- `lines` consecutive rendered lines (with `0 < lines`, `scanline_counter + lines <= 239`).
+unfoldable pub lines_cart : (vs v_nexts : ℕ → ℕ) → (ctrl : ℕ) → List ℕ → (qs : ℕ → Ppu) → ℕ → Cart → Cart
+lines_cart _ _ _ _ _ zero c = c
+lines_cart vs v_nexts ctrl ciram qs (suc k) c =
+  one_line_cart (vs k) ctrl ciram (v_nexts k) (qs k) (lines_cart vs v_nexts ctrl ciram qs k c)
+
+pub lines_cart_zero : (vs v_nexts : ℕ → ℕ) (ctrl : ℕ) (ciram : List ℕ) (qs : ℕ → Ppu) (c : Cart) →
+  lines_cart vs v_nexts ctrl ciram qs 0 c ≡ c
+unfolding lines_cart
+lines_cart_zero _ _ _ _ _ _ = refl
+
+pub lines_cart_suc : (vs v_nexts : ℕ → ℕ) (ctrl : ℕ) (ciram : List ℕ) (qs : ℕ → Ppu) (k : ℕ) (c : Cart) →
+  lines_cart vs v_nexts ctrl ciram qs (suc k) c
+    ≡ one_line_cart (vs k) ctrl ciram (v_nexts k) (qs k) (lines_cart vs v_nexts ctrl ciram qs k c)
+unfolding lines_cart
+lines_cart_suc _ _ _ _ _ _ _ = refl
+
+-- By induction on `lines`: `lines` steady lines (`0 < lines`, `scanline_counter + lines <= 239`)
+-- land at `pass_cart lines (nt_addr (right_of (v_nexts (lines - 1)) 2)) c` and preserve `Steady` & `SameTiles`.
+pub five_lines_pass :
+  (c : Cart) (vs v_nexts : ℕ → ℕ) (ctrl : ℕ) (ciram : List ℕ) (qs : ℕ → Ppu) (lines : ℕ) →
+  (st : Steady c (nt_addr (vs 0))) →
+  0 < lines → st.0.scanline_counter + lines ≤ 239 →
+  ByteList ciram →
+  ((k : ℕ) → k < lines →
+    (vs k < 32768) × (vs k % 1024 < 960)
+    × (v_nexts k < 32768) × (v_nexts k % 1024 < 960)
+    × Small (qs k).spr.secondary_oam × ((qs k).ciram ≡ ciram)) →
+  ((k : ℕ) → suc k < lines → vs (suc k) ≡ right_of (v_nexts k) 2) →
+  let last' = nt_addr (right_of (v_nexts (lines - 1)) 2) in
+  (lines_cart vs v_nexts ctrl ciram qs lines c ≡ pass_cart lines last' c)
+  × Steady (pass_cart lines last' c) last'
+  × SameTiles c (pass_cart lines last' c)
+five_lines_pass _ _ _ _ _ _ zero _ pos _ _ _ _ = absurd (omega (pos))
+five_lines_pass c vs v_nexts ctrl ciram qs (suc zero) st _ low bytes ok _ =
+  let h0 = ok 0 omega in
+  let r = five_one_line c (vs 0) ctrl ciram (v_nexts 0) (qs 0) st low bytes h0.4 h0.5 h0.0 h0.1 h0.2 h0.3 in
+  ( lines_cart_suc vs v_nexts ctrl ciram qs 0 c
+    ∙ ap (one_line_cart (vs 0) ctrl ciram (v_nexts 0) (qs 0)) (lines_cart_zero vs v_nexts ctrl ciram qs c)
+    ∙ r.5
+  , r.6
+  , same_tiles_pass 1 (nt_addr (right_of (v_nexts 0) 2)) c st.0 st.1
+  )
+five_lines_pass c vs v_nexts ctrl ciram qs (suc (suc k)) st _ low bytes ok chain =
+  let sub_k : suc k - 1 ≡ k = omega in
+  let sub_sk : suc k ≡ suc (suc k) - 1 = omega in
+  let last_k = nt_addr (right_of (v_nexts k) 2) in
+  let last_sk = nt_addr (right_of (v_nexts (suc k)) 2) in
+  let last_eq_k : nt_addr (right_of (v_nexts (suc k - 1)) 2) ≡ last_k =
+    ap (λ n. nt_addr (right_of (v_nexts n) 2)) sub_k in
+  let prev_raw = five_lines_pass c vs v_nexts ctrl ciram qs (suc k) st omega (omega (low)) bytes
+    (λ j hj. ok j (omega (hj))) (λ j hj. chain j (omega (hj))) in
+  let prev =
+    subst (λ l.
+      (lines_cart vs v_nexts ctrl ciram qs (suc k) c ≡ pass_cart (suc k) l c)
+      × Steady (pass_cart (suc k) l c) l
+      × SameTiles c (pass_cart (suc k) l c)) last_eq_k prev_raw in
+  let ck = pass_cart (suc k) last_k c in
+  let hk = ok (suc k) omega in
+  let vs_eq : right_of (v_nexts k) 2 ≡ vs (suc k) = sym (chain k omega) in
+  let st_k : Steady ck (nt_addr (vs (suc k))) =
+    subst (Steady ck) (ap nt_addr vs_eq) prev.1 in
+  let b_k : st_k.0.scanline_counter ≡ st.0.scanline_counter + suc k =
+    let is_c0 : c ≡ onto c st.0 = λ i. record c { board = st.1 i } in
+    let pb_eq : ck.board ≡ Board.Mmc5 (pass_board (suc k) last_k c.vram st.0) =
+      ap (λ z. (pass_cart (suc k) last_k z).board) is_c0 in
+    let b_eq : st_k.0 ≡ pass_board (suc k) last_k c.vram st.0 = cc only (sym st_k.1 ∙ pb_eq) in
+    ap (λ x. x.scanline_counter) b_eq ∙ omega (low) in
+  let low_k : st_k.0.scanline_counter + 1 ≤ 239 = omega (b_k, low) in
+  let step = five_one_line ck (vs (suc k)) ctrl ciram (v_nexts (suc k)) (qs (suc k)) st_k low_k
+    bytes hk.4 hk.5 hk.0 hk.1 hk.2 hk.3 in
+  let n_eq : suc k + 1 ≡ suc (suc k) = omega in
+  let join : pass_cart 1 last_sk ck ≡ pass_cart (suc (suc k)) last_sk c =
+    pass_cart_compose (suc k) 1 last_k last_sk c st.0 st.1 (omega (low))
+    ∙ ap (λ n. pass_cart n last_sk c) n_eq in
+  let last_eq_sk : last_sk ≡ nt_addr (right_of (v_nexts (suc (suc k) - 1)) 2) =
+    ap (λ n. nt_addr (right_of (v_nexts n) 2)) sub_sk in
+  subst (λ l.
+    (lines_cart vs v_nexts ctrl ciram qs (suc (suc k)) c ≡ pass_cart (suc (suc k)) l c)
+    × Steady (pass_cart (suc (suc k)) l c) l
+    × SameTiles c (pass_cart (suc (suc k)) l c)) last_eq_sk
+    ( lines_cart_suc vs v_nexts ctrl ciram qs (suc k) c
+      ∙ ap (one_line_cart (vs (suc k)) ctrl ciram (v_nexts (suc k)) (qs (suc k))) prev.0
+      ∙ step.5
+      ∙ join
+    , subst (λ z. Steady z last_sk) join step.6
+    , same_tiles_pass (suc (suc k)) last_sk c st.0 st.1
+    )
+
+-- ============================================================================
+-- Section 5: Woven-dot / woven-tick bridge for a `Steady` line (up to counter 239)
+-- ============================================================================
+
+-- Maximum `nt_match_count` after `r >= 2` reads of a steady line (no more line starts occur).
+abbrev rest_most : ℕ → ℕ
+rest_most r = cond (eqb (r % 4) 3) 0 (r % 4)
+
+rest_most_le2 : (r : ℕ) → rest_most r ≤ 2
+rest_most_le2 r =
+  elim_bool (eqb (r % 4) 3)
+    (λ e. subst (λ x. x ≤ 2) (sym (cond_on (eqb (r % 4) 3) 0 (r % 4) e)) omega)
+    (λ e.
+      let lt3 : r % 4 < 3 = omega ((eqb-eq-false_iff (r % 4) 3).0 e) in
+      subst (λ x. x ≤ 2) (sym (cond_off (eqb (r % 4) 3) 0 (r % 4) e)) (omega (lt3)))
+
+-- After dot 4 (`r >= 2`), every read uses `step_rests` with `lines = 0` (`scanline_counter < 240`).
+rest_frame_step :
+  (r : ℕ) (b : Mmc5) (addr : ℕ) (v : List ℕ) → Framed (rest_most r) 0 b v →
+  (2 ≤ r % 4 → addr < 8192) →
+  let b1 = mmc5_ppu_read_step_board b addr v in
+  let v1 = mmc5_ppu_read_step_vram b addr v in
+  (b1.m2_idle ≡ 0) × Framed (rest_most (suc r)) 0 b1 v1
+rest_frame_step r b addr v h pattern =
+  let b1 = mmc5_ppu_read_step_board b addr v in
+  let v1 = mmc5_ppu_read_step_vram b addr v in
+  let k = step_rests b addr v (rest_most r) 0 (rest_most_le2 r) h in
+  elim_bool (eqb (r % 4) 3)
+    (λ e3.
+      let f3 : r % 4 ≡ 3 = (eqb-eq-true_iff (r % 4) 3).0 e3 in
+      let next0 : rest_most (suc r) ≡ 0 =
+        let m0 : suc r % 4 ≡ 0 = omega (f3) in
+        ap (λ x. cond (eqb x 3) 0 x) m0 in
+      (k.0, subst (λ x. Framed x 0 b1 v1) (sym next0) (k.2 (pattern (omega (f3))))))
+    (λ ne3.
+      elim_bool (eqb (r % 4) 2)
+        (λ e2.
+          let f2 : r % 4 ≡ 2 = (eqb-eq-true_iff (r % 4) 2).0 e2 in
+          let next0 : rest_most (suc r) ≡ 0 =
+            let m3 : suc r % 4 ≡ 3 = omega (f2) in
+            ap (λ x. cond (eqb x 3) 0 x) m3 in
+          (k.0, subst (λ x. Framed x 0 b1 v1) (sym next0) (k.2 (pattern (omega (f2))))))
+        (λ ne2.
+          let lt2 : r % 4 < 2 = omega ((eqb-eq-false_iff (r % 4) 3).0 ne3, (eqb-eq-false_iff (r % 4) 2).0 ne2) in
+          let here : rest_most r ≡ r % 4 = cond_off (eqb (r % 4) 3) 0 (r % 4) ne3 in
+          let next_ne3 : eqb (suc r % 4) 3 ≡ false = (eqb-eq-false_iff (suc r % 4) 3).1 (λ e. omega (e, lt2)) in
+          let next : rest_most r + 1 ≡ rest_most (suc r) =
+            ap (λ x. x + 1) here
+            ∙ omega (lt2)
+            ∙ sym (cond_off (eqb (suc r % 4) 3) 0 (suc r % 4) next_ne3) in
+          (k.0, subst (λ x. Framed x 0 b1 v1) next k.1)))
+
+abbrev rest_next_read : ℕ → ℕ
+rest_next_read d = cond (shows d) (d + 2) (d + 1)
+
+-- Coupling relation for dots 5..341 of a steady line (`Framed (rest_most (reads_done d)) 0`).
+abbrev RestTogether : (ℕ → ℕ) → ℕ → Cart → Cart → Type 0
+RestTogether m d c e =
+  (b : Mmc5) × (count : ℕ) × (c.board ≡ Board.Mmc5 b) × (e ≡ waiting c b count)
+  × Framed (rest_most (reads_done d)) 0 b c.vram
+  × (count + m (rest_next_read d) ≤ m d + 2)
+  × (shows d ≡ true → (count ≡ 0) × (b.m2_idle ≡ 0))
+
+rest_one_step :
+  (m : ℕ → ℕ) → Slow m → (d : ℕ) (c e : Cart) (h : RestTogether m d c e) →
+  clocked m d e ≡ waiting c h.0 (h.1 + (m (suc d) - m d))
+rest_one_step m slow d c e h =
+  let reach : m (suc d) ≤ m (rest_next_read d) =
+    elim_bool (shows d)
+      (λ on.
+        let there : d + 2 ≡ rest_next_read d = sym (cond_on (shows d) (d + 2) (d + 1) on) in
+        let same : suc (suc d) ≡ d + 2 = omega in
+        omega (slow.0 (suc d), ap m same, ap m there))
+      (λ off.
+        let there : d + 1 ≡ rest_next_read d = sym (cond_off (shows d) (d + 2) (d + 1) off) in
+        let same : suc d ≡ d + 1 = omega in
+        omega (ap m same, ap m there)) in
+  let few : h.1 + (m (suc d) - m d) ≤ 2 = omega (h.5, reach, slow.0 d) in
+  ap (cart_beside (m (suc d) - m d)) h.3 ∙ beside_waits (m (suc d) - m d) h.1 c h.0 few h.4.0
+
+rest_even_after : (d : ℕ) → shows d ≡ true → shows (suc d) ≡ false
+rest_even_after d h = eqb_no (bit_and (suc d) 1) 1 (λ e. omega (e, parity (suc d), odd-is d h))
+
+rest_odd_after : (d : ℕ) → shows d ≡ false → shows (suc d) ≡ true
+rest_odd_after d h =
+  let one : 1 ≡ bit_and (suc d) 1 = omega (parity (suc d), even-is d h) in
+  ap (λ x. eqb x 1) (sym one)
+
+rest_follows :
+  (m : ℕ → ℕ) → Slow m → (ciram : List ℕ) → ByteList ciram →
+  Follows (RestTogether m) (clocked m) ciram
+rest_follows m slow ciram bytes d c e a h1 _ h ha =
+  let b = h.0 in
+  let now = h.1 + (m (suc d) - m d) in
+  let c0 = onto c b in
+  let is : c ≡ c0 = λ i. record c { board = h.2 i } in
+  ( λ on.
+      let still : cart_ppu_addr c a ≡ c =
+        ap (λ x. cart_ppu_addr x a) is ∙ address_waits c b a ∙ sym is in
+      let with_steps : cart_ppu_addr (clocked m d e) a ≡ waiting c b now =
+        ap (λ x. cart_ppu_addr x a) (rest_one_step m slow d c e h) ∙ address_waits c (waited b now) a in
+      let off = rest_even_after d on in
+      let same_r : reads_done d ≡ reads_done (suc d) = omega (odd-is d on, h1) in
+      let first : d + 2 ≡ rest_next_read d = sym (cond_on (shows d) (d + 2) (d + 1) on) in
+      let second : suc d + 1 ≡ rest_next_read (suc d) = sym (cond_off (shows (suc d)) (suc d + 2) (suc d + 1) off) in
+      let there : d + 2 ≡ suc d + 1 = omega in
+      let bound : now + m (rest_next_read (suc d)) ≤ m (suc d) + 2 =
+        omega (h.5, slow.0 d, ap m first, ap m second, ap m there) in
+      let both : RestTogether m (suc d) c (waiting c b now) =
+        ( b, now, h.2, refl
+        , subst (λ r. Framed (rest_most r) 0 b c.vram) same_r h.4
+        , bound
+        , λ on1. absurd (true≢false (sym on1 ∙ off))
+        ) in
+      subst (λ x. RestTogether m (suc d) x (cart_ppu_addr (clocked m d e) a)) (sym still)
+        (subst (λ x. RestTogether m (suc d) c x) (sym with_steps) both)
+  , λ off place.
+      let r = reads_done d in
+      let with_steps : clocked m d e ≡ waiting c b now = rest_one_step m slow d c e h in
+      let value : cart_ppu_read_val c a ciram ≡ cart_ppu_read_val (clocked m d e) a ciram =
+        ap (λ x. cart_ppu_read_val x a ciram) is
+        ∙ sym (value_waits c b now a ciram)
+        ∙ ap (λ x. cart_ppu_read_val x a ciram) (sym with_steps) in
+      let name : patterned d ≡ false → cart_ppu_read_val c a ciram < 256 = λ e1.
+        let high : 8192 ≤ bit_and a 16383 = omega (fits_bus a ha, place.1 e1) in
+        subst (λ x. cart_ppu_read_val x a ciram < 256) (sym is) (names_small c b a ciram high h.4.3 bytes) in
+      let b1 = mmc5_ppu_read_step_board b a c.vram in
+      let c1 = cart_ppu_read_state c0 a in
+      let left : cart_ppu_read_state c a ≡ c1 = ap (λ x. cart_ppu_read_state x a) is in
+      let left_too : cart_ppu_read_state (clocked m d e) a ≡ c1 =
+        ap (λ x. cart_ppu_read_state x a) with_steps ∙ state_waits c b now a in
+      let even = even-is d off in
+      let pattern : 2 ≤ r % 4 → a < 8192 = λ e1.
+        let half : 4 ≤ (d - 1) % 8 = omega (e1, even, h1) in
+        place.0 ((leb-eq-true_iff 4 ((d - 1) % 8)).1 half) in
+      let k = rest_frame_step r b a c.vram h.4 pattern in
+      let next : suc r ≡ reads_done (suc d) = omega (even, h1) in
+      let on = rest_odd_after d off in
+      let there : suc d + 2 ≡ rest_next_read (suc d) = sym (cond_on (shows (suc d)) (suc d + 2) (suc d + 1) on) in
+      let bound : 0 + m (rest_next_read (suc d)) ≤ m (suc d) + 2 =
+        omega (slow.1 (suc d) omega, ap m there) in
+      let both : RestTogether m (suc d) c1 c1 =
+        ( b1, 0, refl
+        , (λ i. record c1 { board = Board.Mmc5 (waited b1 (k.0 i)) })
+        , subst (λ x. Framed (rest_most x) 0 b1 c1.vram) next k.1
+        , bound
+        , λ _. (refl, k.0)
+        ) in
+      ( value, name
+      , subst (λ x. RestTogether m (suc d) x (cart_ppu_read_state (clocked m d e) a)) (sym left)
+          (subst (λ x. RestTogether m (suc d) c1 x) (sym left_too) both)
+      )
+  )
+
+rest_apart : (m : ℕ → ℕ) (c e : Cart) → RestTogether m 341 c e → e ≡ c
+rest_apart m c e h =
+  let b = h.0 in
+  let k = h.6 refl in
+  let same : h.1 ≡ b.m2_idle = k.0 ∙ sym k.1 in
+  h.3 ∙ (λ i. record c { board = Board.Mmc5 (waited b (same i)) }) ∙ (λ i. record c { board = sym h.2 i })
+
+-- One picture dot `d` (`1 <= d < 257`), reduced transparently via `picture_dot` and `fetch_on_bus`.
+pic_bus_dot :
+  (p1 q : Ppu) (d : ℕ) (c : Cart) (vid : Video) →
+  p1.scanline < 240 → 1 ≤ d → d < 257 → InLine p1 d q → (eqb d 1 && q.spr.counting_reset_pending) ≡ false →
+  let x = chip q q.dot q q q in
+  let step = bit_and d 7 in
+  let asks = eqb (bit_and step 1) 1 in
+  let a = fetch_place step x in
+  let w = paint_dot (window_of q) x d vid in
+  ppu_dot q c vid ≡ (chip q (d + 1) (judge_dot x d) (fetch_after step x d (byte_on_bus asks a x c)) w.0, on_bus asks a x c, w.1)
+pic_bus_dot p1 q d c vid hl h1 h2 line quiet =
+  let x = chip q q.dot q q q in
+  let w = paint_dot (window_of q) x d vid in
+  let start : q ≡ chip q d q q q = settled_is_chip q line.0 line.1 ∙ (λ i. chip q (line.2 i) q q q) in
+  ap (λ y. ppu_dot y c vid) start
+  ∙ picture_dot q q q q d c vid (omega (line.3, hl)) h1 (omega (h2)) quiet
+  ∙ ap (λ (r : Ppu × Cart). (chip q (d + 1) (judge_dot x d) r.0 w.0, r.1, w.1)) (fetch_on_bus q q d c)
+
+-- Dots 1..4 of a steady line: dot 2 reads `nt_addr p.v`, dot 4 reads `at_addr p.v`, leaving `RestTogether m 5`.
+first_four_steady :
+  (m : ℕ → ℕ) → Slow m → m 3 ≤ m 0 + 1 →
+  (p1 : Ppu) (c : Cart) (vid : Video) (st : Steady c (nt_addr p1.v)) →
+  st.0.scanline_counter + 1 ≤ 239 → ByteList p1.ciram → p1.scanline < 240 →
+  InLine p1 1 p1 → p1.spr.counting_reset_pending ≡ false →
+  let e1 = waiting c st.0 (st.0.m2_idle + (m 1 - m 0)) in
+  Walks (RestTogether m) (clocked m) 1 4 p1 c e1 vid
+  × Fetching p1 5 (iter_dot 4 p1 c vid).0
+first_four_steady m slow begins p1 c vid st low bytes hl line1 quiet1 =
+  let b = st.0 in
+  let c0 = onto c b in
+  let is_c : c ≡ c0 = λ i. record c { board = st.1 i } in
+  let cnt1 = b.m2_idle + (m 1 - m 0) in
+  let e1 = waiting c b cnt1 in
+  -- Dot 1 (shows `nt_addr p1.v`)
+  let x1 = chip p1 p1.dot p1 p1 p1 in
+  let w1 = paint_dot (window_of p1) x1 1 vid in
+  let q2 = chip p1 2 (judge_dot x1 1) (fetch_after 1 x1 1 0) w1.0 in
+  let out1 = w1.1 in
+  let line2 : InLine p1 2 q2 = in_line p1 p1 1 line1 (judge_dot x1 1) (fetch_after 1 x1 1 0) w1.0 in
+  let cnt2 = cnt1 + (m 2 - m 1) in
+  let few1 : cnt1 + (m 2 - m 1) ≤ 2 = omega (st.7, begins, slow.0 0, slow.0 1, slow.0 2) in
+  let e1_step : clocked m 1 e1 ≡ waiting c b cnt2 = beside_waits (m 2 - m 1) cnt1 c b few1 st.5 in
+  let a1_bus = bit_and (nt_addr p1.v) 16383 in
+  let c1_stay : cart_ppu_addr c a1_bus ≡ c =
+    ap (λ z. cart_ppu_addr z a1_bus) is_c ∙ address_waits c b a1_bus ∙ sym is_c in
+  let e1_stay : cart_ppu_addr (clocked m 1 e1) a1_bus ≡ waiting c b cnt2 =
+    ap (λ z. cart_ppu_addr z a1_bus) e1_step ∙ address_waits c (waited b cnt2) a1_bus in
+  let d1_plain : ppu_dot p1 c vid ≡ (q2, c, out1) =
+    pic_bus_dot p1 p1 1 c vid hl omega omega line1 quiet1 ∙ (λ i. (q2, c1_stay i, out1)) in
+  let d1_woven : ppu_dot p1 (clocked m 1 e1) vid ≡ (q2, waiting c b cnt2, out1) =
+    pic_bus_dot p1 p1 1 (clocked m 1 e1) vid hl omega omega line1 quiet1 ∙ (λ i. (q2, e1_stay i, out1)) in
+  -- Dot 2 (reads `nt_addr p1.v`: nt_match_count 2 -> 3)
+  let x2 = chip q2 q2.dot q2 q2 q2 in
+  let w2 = paint_dot (window_of q2) x2 2 out1 in
+  let l2 = latched (nt_addr p1.v) x2 in
+  let l2_eq : l2 ≡ nt_addr p1.v =
+    bus_address (nt_addr p1.v) ∙ fits_bus (nt_addr p1.v) (omega ((names_at p1.v).1)) in
+  let cnt2_step : clocked m 2 (waiting c b cnt2) ≡ waiting c b (cnt2 + (m 3 - m 2)) =
+    beside_waits (m 3 - m 2) cnt2 c b (omega (st.7, begins, slow.0 0, slow.0 1, slow.0 2)) st.5 in
+  let val2_eq : cart_ppu_read_val (clocked m 2 (waiting c b cnt2)) l2 p1.ciram ≡ cart_ppu_read_val c l2 p1.ciram =
+    ap (λ z. cart_ppu_read_val z l2 p1.ciram) cnt2_step
+    ∙ value_waits c b (cnt2 + (m 3 - m 2)) l2 p1.ciram
+    ∙ ap (λ z. cart_ppu_read_val z l2 p1.ciram) (sym is_c) in
+  let l2_bus : bit_and l2 16383 ≡ nt_addr p1.v =
+    ap (λ x. bit_and x 16383) l2_eq ∙ fits_bus (nt_addr p1.v) (omega ((names_at p1.v).1)) in
+  let c2 = cart_ppu_read_state c0 (nt_addr p1.v) in
+  let st2_c : cart_ppu_read_state c (bit_and l2 16383) ≡ c2 = λ i. cart_ppu_read_state (is_c i) (l2_bus i) in
+  let st2_e : cart_ppu_read_state (clocked m 2 (waiting c b cnt2)) (bit_and l2 16383) ≡ c2 =
+    (λ i. cart_ppu_read_state (cnt2_step i) (l2_bus i))
+    ∙ state_waits c b (cnt2 + (m 3 - m 2)) (nt_addr p1.v) in
+  let byte2 = cart_ppu_read_val c l2 p1.ciram in
+  let q3 = chip q2 3 (judge_dot x2 2) (fetch_after 2 x2 2 byte2) w2.0 in
+  let out2 = w2.1 in
+  let line3 : InLine p1 3 q3 = in_line p1 q2 2 line2 (judge_dot x2 2) (fetch_after 2 x2 2 byte2) w2.0 in
+  let b2_lt : byte2 < 256 =
+    let high : 8192 ≤ bit_and l2 16383 = omega (l2_bus, (names_at p1.v).0) in
+    subst (λ z. cart_ppu_read_val z l2 p1.ciram < 256) (sym is_c) (names_small c b l2 p1.ciram high st.6 bytes) in
+  let d2_plain : ppu_dot q2 c out1 ≡ (q3, c2, out2) =
+    pic_bus_dot p1 q2 2 c out1 hl omega omega line2 refl ∙ (λ i. (q3, st2_c i, out2)) in
+  let d2_woven : ppu_dot q2 (clocked m 2 (waiting c b cnt2)) out1 ≡ (q3, c2, out2) =
+    pic_bus_dot p1 q2 2 (clocked m 2 (waiting c b cnt2)) out1 hl omega omega line2 refl
+    ∙ (λ i. (chip q2 3 (judge_dot x2 2) (fetch_after 2 x2 2 (val2_eq i)) w2.0, st2_e i, out2)) in
+  -- Analyze `c2`: `b2` has `nt_match_count = 3`, `last_nt_addr = nt_addr p1.v`, `m2_idle = 0`, `Rendered`, `Holding`.
+  let s_r2 = calm_read_step b (nt_addr p1.v) c.vram st.5 st.14 (omega (st.21)) in
+  let b2_raw = mmc5_ppu_read_step_board b (nt_addr p1.v) c.vram in
+  let v2_eq : mmc5_ppu_read_step_vram b (nt_addr p1.v) c.vram ≡ c.vram = s_r2.1 in
+  let rend2 : Rendered c2.vram = subst Rendered (sym v2_eq) st.5 in
+  let ext2 = cond (eqb (bit_and b.fetch 3) 2 && leb 8192 (nt_addr p1.v)) (mmc5_exram_byte b c.vram (nt_addr p1.v) false) b.ext in
+  let b2_pre = record b { m2_idle = 0; ext = ext2 } in
+  let b2_end = mmc5_end_read b2_pre true false in
+  let b2_end_fields : (b2_end.nt_match_count ≡ 2) × (b2_end.last_nt_addr ≡ nt_addr p1.v)
+      × (b2_end.scanline_counter ≡ b.scanline_counter) × (b2_end.split_mode ≡ b.split_mode)
+      × (b2_end.m2_idle ≡ 0) × (b2_end.fill_tile ≡ b.fill_tile) × (b2_end.fill_color ≡ b.fill_color)
+      × (b2_end.ext ≡ ext2) =
+    let off_c : b2_pre.counting ≡ false = st.19 in
+    let mid = record b2_pre {
+      shown = bit_and b2_pre.shown 3 * 2 + cond b2_pre.background 1 0;
+      split_pipe = bit_and b2_pre.split_pipe 1 * 2 + 0;
+      split_reached = cond (eqb (b2_pre.fetch / 4) (bit_and b2_pre.split_mode 31)) true b2_pre.split_reached;
+    } in
+    let e_eq : b2_end ≡ mid = λ i. cond (off_c i) (mmc5_count_read mid true) mid in
+    ( ap (λ x. x.nt_match_count) e_eq ∙ st.21
+    , ap (λ x. x.last_nt_addr) e_eq ∙ st.22
+    , ap (λ x. x.scanline_counter) e_eq
+    , ap (λ x. x.split_mode) e_eq
+    , ap (λ x. x.m2_idle) e_eq
+    , ap (λ x. x.fill_tile) e_eq
+    , ap (λ x. x.fill_color) e_eq
+    , ap (λ x. x.ext) e_eq
+    ) in
+  let m2_eq : mmc5_match_read b2_end (nt_addr p1.v) ≡ record b2_end { nt_match_count = b2_end.nt_match_count + 1 } =
+    match_same b2_end (nt_addr p1.v) st.16 st.17 (omega (b2_end_fields.0)) (omega (b2_end_fields.0)) (sym b2_end_fields.1) in
+  let b2_eq : b2_raw ≡ record b2_end { nt_match_count = 3 } =
+    s_r2.0 ∙ m2_eq ∙ (λ i. record b2_end { nt_match_count = b2_end_fields.0 i + 1 }) in
+  let b2_m2 : b2_raw.m2_idle ≡ 0 = ap (λ x. x.m2_idle) b2_eq ∙ b2_end_fields.4 in
+  let b2_three : b2_raw.nt_match_count ≡ 3 = ap (λ x. x.nt_match_count) b2_eq in
+  let b2_last : b2_raw.last_nt_addr ≡ nt_addr p1.v = ap (λ x. x.last_nt_addr) b2_eq ∙ b2_end_fields.1 in
+  let b2_sc : b2_raw.scanline_counter ≡ b.scanline_counter = ap (λ x. x.scanline_counter) b2_eq ∙ b2_end_fields.2 in
+  let b2_sp : bit_and b2_raw.split_mode 128 ≡ 0 = ap (λ x. bit_and x.split_mode 128) b2_eq ∙ ap (λ x. bit_and x 128) b2_end_fields.3 ∙ st.14 in
+  let ext2_lt : ext2 < 256 =
+    elim_bool (eqb (bit_and b.fetch 3) 2 && leb 8192 (nt_addr p1.v))
+      (λ on. subst (λ x. x < 256) (sym (cond_on _ (mmc5_exram_byte b c.vram (nt_addr p1.v) false) b.ext on)) (exram_byte_small b c.vram (nt_addr p1.v) st.6.3))
+      (λ off. subst (λ x. x < 256) (sym (cond_off _ (mmc5_exram_byte b c.vram (nt_addr p1.v) false) b.ext off)) st.6.0) in
+  let hold2 : Holding b2_raw c2.vram =
+    ( subst (λ x. x < 256) (sym (ap (λ x. x.ext) b2_eq ∙ b2_end_fields.7)) ext2_lt
+    , subst (λ x. x < 256) (sym (ap (λ x. x.fill_tile) b2_eq ∙ b2_end_fields.5)) st.6.1
+    , subst (λ x. x ≤ 3) (sym (ap (λ x. x.fill_color) b2_eq ∙ b2_end_fields.6)) st.6.2
+    , subst ByteList (sym v2_eq) st.6.3
+    ) in
+  -- Dot 3 (shows `at_addr p1.v`)
+  let x3 = chip q3 q3.dot q3 q3 q3 in
+  let w3 = paint_dot (window_of q3) x3 3 out2 in
+  let q4 = chip q3 4 (judge_dot x3 3) (fetch_after 3 x3 3 0) w3.0 in
+  let out3 = w3.1 in
+  let line4 : InLine p1 4 q4 = in_line p1 q3 3 line3 (judge_dot x3 3) (fetch_after 3 x3 3 0) w3.0 in
+  let n3 = m 4 - m 3 in
+  let c2_wait0 : c2 ≡ waiting c2 b2_raw 0 = λ i. record c2 { board = Board.Mmc5 (waited b2_raw (b2_m2 i)) } in
+  let e3_step : clocked m 3 c2 ≡ waiting c2 b2_raw n3 =
+    ap (cart_beside n3) c2_wait0
+    ∙ beside_waits n3 0 c2 b2_raw (omega (slow.1 3 omega, slow.0 4)) rend2
+    ∙ ap (waiting c2 b2_raw) (zero-add n3) in
+  let a3_bus = bit_and (at_addr p1.v) 16383 in
+  let d3_plain : ppu_dot q3 c2 out2 ≡ (q4, c2, out3) =
+    pic_bus_dot p1 q3 3 c2 out2 hl omega omega line3 refl
+    ∙ (λ i. (q4, address_waits c2 b2_raw a3_bus i, out3)) in
+  let d3_woven : ppu_dot q3 (clocked m 3 c2) out2 ≡ (q4, waiting c2 b2_raw n3, out3) =
+    pic_bus_dot p1 q3 3 (clocked m 3 c2) out2 hl omega omega line3 refl
+    ∙ (λ i. (q4, (ap (λ z. cart_ppu_addr z a3_bus) e3_step ∙ address_waits c2 (waited b2_raw n3) a3_bus) i, out3)) in
+  -- Dot 4 (reads `at_addr p1.v`: starts the line, nt_match_count -> 1)
+  let x4 = chip q4 q4.dot q4 q4 q4 in
+  let w4 = paint_dot (window_of q4) x4 4 out3 in
+  let l4 = latched (at_addr p1.v) x4 in
+  let l4_eq : l4 ≡ at_addr p1.v =
+    bus_address (at_addr p1.v) ∙ fits_bus (at_addr p1.v) (omega ((colours_at p1.v).1)) in
+  let n4 = n3 + (m 5 - m 4) in
+  let e4_step : clocked m 4 (waiting c2 b2_raw n3) ≡ waiting c2 b2_raw n4 =
+    beside_waits (m 5 - m 4) n3 c2 b2_raw (omega (slow.1 3 omega, slow.0 3, slow.0 4)) rend2 in
+  let val4_eq : cart_ppu_read_val (clocked m 4 (waiting c2 b2_raw n3)) l4 p1.ciram ≡ cart_ppu_read_val c2 l4 p1.ciram =
+    ap (λ z. cart_ppu_read_val z l4 p1.ciram) e4_step ∙ value_waits c2 b2_raw n4 l4 p1.ciram in
+  let l4_bus : bit_and l4 16383 ≡ at_addr p1.v =
+    ap (λ x. bit_and x 16383) l4_eq ∙ fits_bus (at_addr p1.v) (omega ((colours_at p1.v).1)) in
+  let c5 = cart_ppu_read_state c2 (at_addr p1.v) in
+  let st4_c : cart_ppu_read_state c2 (bit_and l4 16383) ≡ c5 = ap (cart_ppu_read_state c2) l4_bus in
+  let st4_e : cart_ppu_read_state (clocked m 4 (waiting c2 b2_raw n3)) (bit_and l4 16383) ≡ c5 =
+    (λ i. cart_ppu_read_state (e4_step i) (l4_bus i)) ∙ state_waits c2 b2_raw n4 (at_addr p1.v) in
+  let byte4 = cart_ppu_read_val c2 l4 p1.ciram in
+  let q5 = chip q4 5 (judge_dot x4 4) (fetch_after 4 x4 4 byte4) w4.0 in
+  let out4 = w4.1 in
+  let line5 : InLine p1 5 q5 = in_line p1 q4 4 line4 (judge_dot x4 4) (fetch_after 4 x4 4 byte4) w4.0 in
+  let f5 : Fetching p1 5 q5 =
+    (line5, (λ _. omega (bit_and-le_right (bit_and (at_addr p1.v) 16383) 255)), (λ _ _. b2_lt), refl) in
+  let d4_plain : ppu_dot q4 c2 out3 ≡ (q5, c5, out4) =
+    pic_bus_dot p1 q4 4 c2 out3 hl omega omega line4 refl ∙ (λ i. (q5, st4_c i, out4)) in
+  let d4_woven : ppu_dot q4 (clocked m 4 (waiting c2 b2_raw n3)) out3 ≡ (q5, c5, out4) =
+    pic_bus_dot p1 q4 4 (clocked m 4 (waiting c2 b2_raw n3)) out3 hl omega omega line4 refl
+    ∙ (λ i. (chip q4 5 (judge_dot x4 4) (fetch_after 4 x4 4 (val4_eq i)) w4.0, st4_e i, out4)) in
+  -- Analyze `c5`: `start_read_step` + `match_fresh` -> `nt_match_count = 1 <= 2`, `scanline_counter <= 239`, `m2_idle = 0`.
+  let s_r4 = start_read_step b2_raw (at_addr p1.v) c2.vram rend2 b2_sp b2_three (omega (b2_sc, low)) in
+  let b5_raw = mmc5_ppu_read_step_board b2_raw (at_addr p1.v) c2.vram in
+  let v5_eq : mmc5_ppu_read_step_vram b2_raw (at_addr p1.v) c2.vram ≡ pass_vram 1 b2_raw c2.vram = s_r4.1 in
+  let b4_mid = record b2_raw { m2_idle = 0; fetch = 11; counting = true; scanline_counter = b2_raw.scanline_counter + 1 } in
+  let b4_end = mmc5_end_read b4_mid true false in
+  -- Concrete `fetch = 11, counting = true` simplifies `mmc5_end_read b4_mid true false` definitionally!
+  let ca = colours_at p1.v in
+  let ne_a : at_addr p1.v ≢ b4_end.last_nt_addr =
+    let last_same : b4_end.last_nt_addr ≡ nt_addr p1.v = b2_last in
+    λ e. not_same_attr (nt_addr p1.v) (at_addr p1.v) st.18 ca.2 (e ∙ last_same) in
+  let b5_eq : b5_raw ≡ record b4_end { nt_match_count = 1; last_nt_addr = at_addr p1.v } =
+    s_r4.0 ∙ match_fresh b4_end (at_addr p1.v) ca.0 ca.1 (inr ne_a) in
+  let b5_m2 : b5_raw.m2_idle ≡ 0 = ap (λ x. x.m2_idle) b5_eq in
+  let b5_nm : b5_raw.nt_match_count ≡ 1 = ap (λ x. x.nt_match_count) b5_eq in
+  let b5_sc : b5_raw.scanline_counter ≡ b2_raw.scanline_counter + 1 = ap (λ x. x.scanline_counter) b5_eq in
+  let rend5 : Rendered c5.vram = subst Rendered (sym v5_eq) (pass_vram_rendered 1 b2_raw c2.vram rend2) in
+  let hold5 : Holding b5_raw c5.vram =
+    ( subst (λ x. x < 256) (sym (ap (λ x. x.ext) b5_eq)) hold2.0
+    , subst (λ x. x < 256) (sym (ap (λ x. x.fill_tile) b5_eq)) hold2.1
+    , subst (λ x. x ≤ 3) (sym (ap (λ x. x.fill_color) b5_eq)) hold2.2
+    , subst ByteList (sym v5_eq) (pass_vram_bytes 1 b2_raw c2.vram hold2.3)
+    ) in
+  let framed5 : Framed (rest_most (reads_done 5)) 0 b5_raw c5.vram =
+    (rend5, omega (b5_nm), omega (b5_sc, b2_sc, low), hold5) in
+  let rt5 : RestTogether m 5 c5 c5 =
+    ( b5_raw, 0, refl
+    , (λ i. record c5 { board = Board.Mmc5 (waited b5_raw (b5_m2 i)) })
+    , framed5
+    , omega (slow.1 5 omega)
+    , λ _. (refl, b5_m2)
+    ) in
+  -- Stitch the 4 dots of `iter_dot 4` and `woven_dot 4`.
+  let plain4 : iter_dot 4 p1 c vid ≡ (q5, c5, out4) =
+    iter_dot_add 1 3 p1 c vid ∙ ap (λ (r : Ppu × Cart × Video). iter_dot 3 r.0 r.1 r.2) (iter_dot_one p1 c vid ∙ d1_plain)
+    ∙ iter_dot_add 1 2 q2 c out1 ∙ ap (λ (r : Ppu × Cart × Video). iter_dot 2 r.0 r.1 r.2) (iter_dot_one q2 c out1 ∙ d2_plain)
+    ∙ iter_dot_add 1 1 q3 c2 out2 ∙ ap (λ (r : Ppu × Cart × Video). iter_dot 1 r.0 r.1 r.2) (iter_dot_one q3 c2 out2 ∙ d3_plain)
+    ∙ iter_dot_one q4 c2 out3 ∙ d4_plain in
+  let woven4 : woven_dot (λ k. clocked m (1 + k)) 4 p1 e1 vid ≡ (q5, c5, out4) =
+    woven_dot_suc (λ k. clocked m (1 + k)) 3 p1 e1 vid
+    ∙ ap (λ (r : Ppu × Cart × Video). woven_dot (λ k. clocked m (1 + suc k)) 3 r.0 r.1 r.2) d1_woven
+    ∙ woven_dot_suc (λ k. clocked m (1 + suc k)) 2 q2 (waiting c b cnt2) out1
+    ∙ ap (λ (r : Ppu × Cart × Video). woven_dot (λ k. clocked m (1 + suc (suc k))) 2 r.0 r.1 r.2) d2_woven
+    ∙ woven_dot_suc (λ k. clocked m (1 + suc (suc k))) 1 q3 c2 out2
+    ∙ ap (λ (r : Ppu × Cart × Video). woven_dot (λ k. clocked m (1 + suc (suc (suc k)))) 1 r.0 r.1 r.2) d3_woven
+    ∙ woven_dot_suc (λ k. clocked m (1 + suc (suc (suc k)))) 0 q4 (waiting c2 b2_raw n3) out3
+    ∙ ap (λ (r : Ppu × Cart × Video). woven_dot (λ k. clocked m (1 + suc (suc (suc (suc k))))) 0 r.0 r.1 r.2) d4_woven
+    ∙ woven_dot_zero (λ k. clocked m (1 + suc (suc (suc (suc k))))) q5 c5 out4 in
+  ( ( (λ i. (woven4 i).0) ∙ (λ i. (sym plain4 i).0)
+    , (λ i. (woven4 i).2) ∙ (λ i. (sym plain4 i).2)
+    , subst (λ (y : Ppu × Cart × Video). RestTogether m 5 y.1 (woven_dot (λ k. clocked m (1 + k)) 4 p1 e1 vid).1)
+        (sym plain4) (subst (λ (y : Ppu × Cart × Video). RestTogether m 5 c5 y.1) (sym woven4) rt5)
+    )
+  , subst (Fetching p1 5) (λ i. (sym plain4 i).0) f5
+  )
+
+-- Dots 0..340 of a `Steady` line with CPU cycles between dots, valid all the way to `scanline_counter + 1 <= 239`.
+pub steady_woven_line :
+  (m : ℕ → ℕ) → Slow m → m 3 ≤ m 0 + 1 →
+  (p : Ppu) (ks ms : Brought) (c over : Cart) (vid : Video) (hit : Bool)
+  (lo hi : List ℕ) (first second : ℕ) (st : Steady c (nt_addr p.v)) →
+  st.0.scanline_counter + 1 ≤ 239 →
+  let c0 = cart_ppu_addr c (bit_and (pt_addr p) 16383) in
+  let q = picture_done hit (ks 29) (ks 30) (ks 31) p in
+  ByteList p.ciram → Small (found_on p).1 →
+  BringsPicture p c0 ks → BringsLoads q (columns_cart p.v p.ctrl_out p.ciram 32 c0) lo hi ms first second over →
+  Real ms → TakesGiven p ks → p.scanline < 240 → p.dot ≡ 0 →
+  (p.sprite0_hit || hit) ≡ strikes_by p (dot_by p (given_tile p ks)) 255 →
+  woven_dot (clocked m) 341 p c vid
+    ≡ ( record (fetches_done false lo hi (ms 0) (ms 1) first q) { bus_data = second }, over
+      , show_dots 260 1 p.scanline (value_by p (dot_by p (given_tile p ks))) vid)
+steady_woven_line m slow begins p ks ms c over vid hit lo hi first second st low names sprites brings loads real takes hl dot struck =
+  let b = st.0 in
+  let is_c : c ≡ onto c b = λ i. record c { board = st.1 i } in
+  let ready = start_is_ready p takes.2 takes.0 takes.1 takes.4 takes.5 in
+  let a0 = bit_and (pt_addr p) 16383 in
+  let p1 = crossed p in
+  let c0 = cart_ppu_addr c a0 in
+  let c0_eq : c0 ≡ c = ap (λ z. cart_ppu_addr z a0) is_c ∙ address_waits c b a0 ∙ sym is_c in
+  let cnt1 = b.m2_idle + (m 1 - m 0) in
+  let e1 = waiting c b cnt1 in
+  let few0 : b.m2_idle + (m 1 - m 0) ≤ 2 = omega (st.7, begins, slow.0 0, slow.0 1, slow.0 2) in
+  let e0_eq : cart_ppu_addr (clocked m 0 c) a0 ≡ e1 =
+    ap (λ z. cart_ppu_addr (cart_beside (m 1 - m 0) z) a0) is_c
+    ∙ ap (λ z. cart_ppu_addr z a0) (beside_waits (m 1 - m 0) b.m2_idle c b few0 st.5)
+    ∙ address_waits c (waited b cnt1) a0 in
+  let line1 : InLine p1 1 p1 =
+    (chip_settled p 1 (spr_show_secondary (raise p)) (asked_at a0 p) p, refl, refl, refl, refl, refl, refl, refl) in
+  let first4 = first_four_steady m slow begins p1 c vid st low names hl line1 ready.2 in
+  let r4 = iter_dot 4 p1 c vid in
+  let s4 = woven_dot (λ k. clocked m (1 + k)) 4 p1 e1 vid in
+  let ok = rest_follows m slow p.ciram names in
+  let rest252 = walk (RestTogether m) (clocked m) p.ciram ok (Fetching p1) 252 5 omega omega
+    (λ d y v l1 l2 f. seen-asks p1 d y v hl (omega (l1)) (omega (l2)) f) r4.0 r4.1 s4.1 r4.2 first4.0.2 first4.1 in
+  let w256 : Walks (RestTogether m) (clocked m) 1 256 p1 c e1 vid =
+    walks-on (RestTogether m) (clocked m) 1 4 252 p1 c e1 vid first4.0 rest252.0 in
+  let r256 = iter_dot 256 p1 c vid in
+  let s256 = woven_dot (λ k. clocked m (1 + k)) 256 p1 e1 vid in
+  let t = take_columns 32 0 p1 c in
+  let w = paint_dots (line_window p1 c) 256 1 p1 vid in
+  let q1 = chip p1 257 (evaluated p1) t.0 w.0 in
+  let still1 : settled p1 ≡ true = chip_settled p 1 (spr_show_secondary (raise p)) (asked_at a0 p) p in
+  let judged : judge_dots 256 1 p1 ≡ evaluated p1 = evaluation p1 still1 refl ready.3 ready.4 ready.5 ready.6 in
+  let whole : r256 ≡ (q1, t.1, w.1) =
+    picture_line p1 c vid still1 refl hl refl ready.2 ∙ (λ i. (chip p1 257 (judged i) t.0 w.0, t.1, w.1)) in
+  let now257 : RestTogether m 257 t.1 s256.1 = subst (λ (y : Ppu × Cart × Video). RestTogether m 257 y.1 s256.1) whole w256.2 in
+  let bytes1 : Small (found_on p1).1 = subst (λ (f : ℕ × List ℕ). Small f.1) (found_by p p1 refl refl refl) sprites in
+  let w84 : Walks (RestTogether m) (clocked m) 257 84 q1 t.1 s256.1 w.1 =
+    walk-rest-some (RestTogether m) (clocked m) q1 ok t.1 s256.1 w.1 now257
+      (chip_settled p1 257 (evaluated p1) t.0 w.0) refl (inl hl) (in_picture q1 hl) refl refl bytes1 84 omega in
+  let w340 : Walks (RestTogether m) (clocked m) 1 340 p1 c e1 vid =
+    walks-on (RestTogether m) (clocked m) 1 256 84 p1 c e1 vid w256
+      (subst (λ (y : Ppu × Cart × Video). Walks (RestTogether m) (clocked m) 257 84 y.0 y.1 s256.1 y.2) (sym whole) w84) in
+  -- Prepend dot 0 (`first_dot`) and conclude via `rest_apart` + `line_read`.
+  let d0_plain : iter_dot 1 p c vid ≡ (p1, c, vid) =
+    first_dot p c vid takes.0 takes.1 hl dot ready.2 ∙ (λ i. (p1, c0_eq i, vid)) in
+  let d0_woven : ppu_dot p (clocked m 0 c) vid ≡ (p1, e1, vid) =
+    sym (iter_dot_one p (clocked m 0 c) vid)
+    ∙ first_dot p (clocked m 0 c) vid takes.0 takes.1 hl dot ready.2
+    ∙ (λ i. (p1, e0_eq i, vid)) in
+  let place : (k : ℕ) → suc k ≡ 1 + k = λ k. omega in
+  let plain341 : iter_dot 341 p c vid ≡ iter_dot 340 p1 c vid =
+    iter_dot_add 1 340 p c vid ∙ (λ i. let x = d0_plain i in iter_dot 340 x.0 x.1 x.2) in
+  let woven341 : woven_dot (clocked m) 341 p c vid ≡ woven_dot (λ k. clocked m (1 + k)) 340 p1 e1 vid =
+    woven_dot_suc (clocked m) 340 p c vid
+    ∙ ap (λ (y : Ppu × Cart × Video). woven_dot (λ k. clocked m (suc k)) 340 y.0 y.1 y.2) d0_woven
+    ∙ (λ i. woven_dot (λ k. clocked m (place k i)) 340 p1 e1 vid) in
+  let eq_341 : woven_dot (clocked m) 341 p c vid ≡ iter_dot 341 p c vid =
+    woven341
+    ∙ (λ i. (w340.0 i, rest_apart m (iter_dot 340 p1 c vid).1 (woven_dot (λ k. clocked m (1 + k)) 340 p1 e1 vid).1 w340.2 i, w340.1 i))
+    ∙ sym plain341 in
+  eq_341 ∙ line_read p ks ms c over vid hit lo hi first second brings loads real takes hl dot struck
+
+-- The whole steady line with I/O latch decay (`woven_tick`), up to `scanline_counter + 1 <= 239`.
+pub steady_woven_ticks :
+  (m : ℕ → ℕ) → Slow m → m 3 ≤ m 0 + 1 →
+  (p q last faded : Ppu) (c c1 over : Cart) (vid new : Video) (ks : Brought)
+  (st : Steady c (nt_addr p.v)) → st.0.scanline_counter + 1 ≤ 239 →
+  ByteList p.ciram → Small q.spr.secondary_oam → Fetches p c ks q c1 → Loaded q c1 last over →
+  TakesGiven p ks → p.scanline < 240 → p.dot ≡ 0 →
+  show_dots 260 1 p.scanline (value_by p (dot_by p (given_tile p ks))) vid ≡ new →
+  faded ≡ decay_dots 341 last →
+  woven_tick (clocked m) 341 p c vid ≡ (faded, over, new)
+steady_woven_ticks m slow begins p q last faded c c1 over vid new ks st low names sprites f g takes hl dot image decayed =
+  let b = st.0 in
+  let is_c : c ≡ onto c b = λ i. record c { board = st.1 i } in
+  let a = bit_and (pt_addr p) 16383 in
+  let c0 = cart_ppu_addr c a in
+  let still : c0 ≡ c = ap (λ x. cart_ppu_addr x a) is_c ∙ address_waits c b a ∙ sym is_c in
+  let columns : Cart → Cart = λ x. columns_cart p.v p.ctrl_out p.ciram 32 x in
+  let q1 = picture_done f.0 (ks 29) (ks 30) (ks 31) p in
+  let brings : BringsPicture p c0 ks = subst (λ x. BringsPicture p x ks) (sym still) f.1 in
+  let there : c1 ≡ columns c0 = f.2 ∙ ap columns (sym still) in
+  let loads : BringsLoads q1 (columns c0) g.0 g.1 g.2 g.3 g.4 over =
+    subst (λ (x : Ppu × Cart). BringsLoads x.0 x.1 g.0 g.1 g.2 g.3 g.4 over) (λ i. (f.5 i, there i)) g.5 in
+  let found : q.spr.secondary_oam ≡ (found_on p).1 =
+    ap (λ x. x.spr.secondary_oam) f.5
+    ∙ (let x = leave_pixels (tile_of (ks 29) (right_of p.v 29)) (tile_of (ks 30) (right_of p.v 30)) p in
+       let y = with_shots x (spend_shots 8 0 (shots_of x)) in
+       let z : Ppu = record y { sprite0_hit = y.sprite0_hit || f.0 } in
+       λ i. (sym (found_by p z refl refl refl) i).1) in
+  let bytes : Small (found_on p).1 = subst Small found sprites in
+  let line = steady_woven_line m slow begins p ks g.2 c over vid f.0 g.0 g.1 g.3 g.4 st low names bytes brings loads g.6 takes hl dot f.4 in
+  let ends : Ppu → Ppu = λ x. record (fetches_done false g.0 g.1 (g.2 0) (g.2 1) g.3 x) { bus_data = g.4 } in
+  let made : last ≡ ends q1 = g.7 ∙ ap ends f.5 in
+  let fades : (Ppu × Cart × Video) → (Ppu × Cart × Video) = λ x. (decay_dots (0 + 341) x.0, x.1, x.2) in
+  let all : 0 + 341 ≡ 341 = omega in
+  ap (λ x. woven_tick (clocked m) 341 x c vid) (sym (decay_dots_zero p))
+  ∙ woven_ticks_are_dots (clocked m) 341 0 p c vid (settled_is_idle p takes.0)
+  ∙ ap fades line
+  ∙ (λ i. (decay_dots (all i) (sym made i), over, image i))
+  ∙ (λ i. (sym decayed i, over, new))
