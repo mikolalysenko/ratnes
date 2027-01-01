@@ -533,7 +533,7 @@ class PinToolTests(unittest.TestCase):
         sites = json.loads(res.stdout)
         self.assertGreater(len(sites), 0)
         by_const = {s["constant"]: s for s in sites}
-        for name in ("DEFAULT_LATCH_DECAY_DOTS", "NOISE_PERIOD_PAL", "DMC_RATE_PAL"):
+        for name in ("DEFAULT_LATCH_DECAY_DOTS", "NOISE_RESET_TIMER", "DMC_RESET_TIMER"):
             self.assertIn(name, by_const)
             self.assertTrue(by_const[name]["has_proofs"])
 
