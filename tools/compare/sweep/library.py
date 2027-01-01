@@ -196,7 +196,7 @@ def on_builder(games, args):
              "/ratnes/tools/compare/sweep/builder_pictures.py",
              "/ratnes/.compare_batch_tmp/%s/jobs.json" % os.path.basename(scratch), args.bin, str(args.workers)],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=dict(os.environ, RATNES_TIMEOUT="3000"), check=True)
+            env=dict(os.environ, RATNES_TIMEOUT=os.environ.get("RATNES_TIMEOUT", "3000")), check=True)
     finally:
         os.remove(manifest)
         os.rmdir(scratch)
@@ -261,7 +261,11 @@ def ratnes(args):
     todo = [g for g in wanted if not os.path.exists(os.path.join(folder, g["id"] + ".json"))
             and os.path.exists(mesen_path(args.store, g))]
     print("%d games to play in ratnes" % len(todo), flush=True)
-    usual = colours_of(args.store)
+    usual = {}
+    if os.path.exists(os.path.join(args.store, "colours.json")):
+        usual = colours_of(args.store)
+    else:
+        print("no colours.json yet, so a flat picture matches anything: run `colours` over this label, then play it again under another")
     with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
         for at in range(0, len(todo), args.chunk):
             chunk = todo[at:at + args.chunk]

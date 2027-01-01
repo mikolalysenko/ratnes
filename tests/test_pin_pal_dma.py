@@ -1,9 +1,9 @@
-"""Synthetic tests for PAL 2A07 DMA register-conflict suppression.
+"""On a PAL console DMA never repeats a program's read of a register.
 
 Reference: https://www.nesdev.org/wiki/DMA#Register_conflicts
-On the 2A07 (PAL), DMA halt/dummy cycles do not repeat reads of `$2000-$3FFF`,
-`$4015`, `$4016`, or `$4017`, and DMA reads do not trigger internal APU/joypad
-registers. On the 2A03 (NTSC), both conflicts occur.
+The 2A07 (PAL) halts for DMA at the fetch of an opcode only (test_pal_dma_traces.py), so the
+halted cycles never read `$2000-$3FFF`, `$4015`, `$4016` or `$4017` again, unless the program
+itself runs from there. On the 2A03 (NTSC) they do.
 """
 import os
 import re
@@ -49,7 +49,7 @@ class PalDmaSuppressionPinTests(unittest.TestCase):
         # both NTSC (27,394..29,667) and PAL (25,682..33,141). Trigger a DMC load
         # DMA and sweep NOPs so the halt/dummy repeats overlap `LDA $2002`.
         # On NTSC (2A03), HaltRepeat clears VBL so the final CPU read sees 0.
-        # On PAL (2A07), HaltRepeat suppresses $2002 so the final read sees $80.
+        # On PAL (2A07) the halt waits for the next opcode, so the read sees $80.
         def check(region):
             seen_vbl_bits = []
             for parity in ([], [0x24, 0x00]):
@@ -93,8 +93,8 @@ class PalDmaSuppressionPinTests(unittest.TestCase):
         # On NTSC (2A03), DMC DMA interrupting the 1st `LDA $4016` introduces an
         # extra /OE pulse (separated by the DmcRead bus address), so the 8th
         # read shifts into bit 9 and returns 1.
-        # On PAL (2A07), HaltRepeat/read_dma_bus suppress $4016 so the 8th read
-        # is always 0.
+        # On PAL (2A07) the halt waits for the next opcode, so the 8th read is
+        # always 0.
         def check(region):
             eighth = []
             for parity in ([], [0x24, 0x00]):

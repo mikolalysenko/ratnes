@@ -62,14 +62,16 @@ and the picture could run far ahead of the drawing of the level. That way the la
 to the flagpole, and the files get too large for the checker.
 
 In the new form three things are known from the first section on: the exact map, the kind, height and
-speed of the enemies, and that he is never below the ground. The sections hardly grow. The checker has
-accepted the first three, up to column 38 (1 January). Sections with two enemies at once, the pits, the
-stairs and the blocks are still open. This is the hardest open part of 1-1.
+speed of the enemies, and that he is never below the ground. The sections have even become a little
+smaller, and it no longer matters how many enemies there are. The checker has accepted the first five, up
+to column 46, and every way out of one fits into the next (1 January). The pits, the stairs and the blocks
+are still open. This is the hardest open part of 1-1.
 
 **1-2 in a new form.** There the time since control is counted, and where Mario and the first goombas can
-be follows from it. Nine sections are accepted, each on its own, and every way out of one fits into the
-next (1 January). Seven large ones are still needed, and more for the lives that can be lost in them. See
-the [page on 1-2](../smb-1-2/).
+be follows from it. Seventeen sections are needed. Fourteen were accepted, each on its own, and a trial of
+the whole proof with the first nine in it was accepted too (1 January). But the last three need four facts
+more, from the start of 1-2 on. So the fourteen are being written a second time, and nine of them are
+accepted again. See the [page on 1-2](../smb-1-2/).
 
 **From the flagpole into the castle: accepted on their own, but not counting yet.** The slide takes 48
 frames at least, the walk to the castle 57. But the books in front of them still allow a touch near the

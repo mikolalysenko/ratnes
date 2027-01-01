@@ -35,10 +35,14 @@ It gave 32 frames for the first two sections; they give 48 now.
 control. That is about 50 frames more. The proof has to know there where the first goombas of the level
 can be, whatever Mario does. So limits for them have to go through all the sections from the start of 1-2
 on. We are writing the sections again for this, with the time since control as the count: how far Mario
-and the goombas can have come follows from it. The checker has accepted nine of them, each on its own, and
-every way out of one fits into the next (1 January). Seven large ones are still needed, and more for the
-lives that can be lost in them. Until all of them are joined to the whole proof, the 189 frames above are
-what counts.
+and the goombas can have come follows from it.
+
+Seventeen sections are needed for it. The checker has accepted fourteen, each on its own, and every way out
+of one fits into the next (1 January). It has also accepted a trial of the whole proof with the first nine
+in it. But the last three need four facts more about the first goombas, and those have to hold from the
+start of 1-2 on. So the fourteen are being written a second time; the first nine are accepted again. The
+lives that can be lost on the way need a few small sections of their own. Until all of them are joined to
+the whole proof, the 189 frames above are what counts.
 
 **What a frame is here.** For each picture the game does its work once: it reads the controllers,
 moves everything and prepares the next picture, about 60 times a second. We count these rounds of
