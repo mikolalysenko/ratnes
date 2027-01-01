@@ -872,9 +872,77 @@ pub fn expects(cart: &Cart) -> bool {
         Board::Txsrom(b) => b.mmc3.irq_enabled && !b.mmc3.irq_pending,
         Board::Mmc3x(b) => b.mmc3.irq_enabled && !b.mmc3.irq_pending,
         Board::Mmc5(b) => b.irq_enabled && b.split_mode & 0x80 == 0,
-        Board::Paged(b) => !rests(b),
+        Board::Paged(b) => !rests(b) || rambo_waits(b),
         _ => false,
     }
+}
+
+/// Trial: whether a RAMBO-1 waits for the picture's lines: its interrupt is on, its counter goes by address line
+/// 12, and it hasn't expired. https://www.nesdev.org/wiki/RAMBO-1
+fn rambo_waits(b: &Paged) -> bool
+{
+    match b.kind {
+        PagedKind::M64 | PagedKind::M158 => !b.irq_pending && b.irq_ctl & 0x0B == 0x02,
+        _ => false,
+    }
+}
+
+/// Trial: its cycles. The counter goes on at a fall of M2 that finds the line high for the first time after
+/// sixteen with the line low, which are 48 dots or more: the four dots between two patterns never do.
+fn rambo_cycles(nes: &Nes, b: &Paged) -> u32
+{
+    let wait = nes.clock.ppu_wait;
+    let full = b.byte(10) == 16;
+    if wait == 0 || wait > clock::timing(nes.region).cpu_div || b.a12_last && full {
+        return 0;
+    }
+    let p = &nes.ppu;
+    if dark(p) {
+        return over_before(nes, BLANK);
+    }
+    let t = region_timing(p.region);
+    if p.scanline >= 240 && p.scanline != t.pre_render_line {
+        return falls_blank(nes, b);
+    }
+    let counts = if b.irq_ctl & 0x04 != 0 || b.irq_count == 0 { b.irq_latch as u32 + 1 } else { b.irq_count as u32 };
+    if line::starts(p) && !p.sprite_overflow_pending {
+        return rambo_from_start(nes, b, counts);
+    }
+    rambo_mid_line(nes, b, counts)
+}
+
+/// Trial: whether the next pattern in the upper half may be one that counts.
+fn rambo_near(p: &Ppu, b: &Paged) -> bool
+{
+    p.ctrl_out & 0x10 != 0 && !b.a12_last && b.byte(10) >= 13 && b.byte(10) <= 16
+}
+
+fn rambo_from_start(nes: &Nes, b: &Paged, counts: u32) -> u32
+{
+    let p = &nes.ppu;
+    let left = if rambo_near(p, b) { counts - 1 } else { counts };
+    if left == 0 {
+        return 0;
+    }
+    let mode = mmc3_start_mode(p);
+    let rem = 239 - p.scanline as u32;
+    let most = if mode == 3 { (left - 1) / 4 } else { left - 1 };
+    let whole = if mode == 0 || most > rem { rem } else { most };
+    let tail: u32 = if mode == 0 { 340 } else if mode == 1 { 324 } else { 260 };
+    over_before(nes, 341 * whole + tail + (1 - p.dot as u32))
+}
+
+fn rambo_mid_line(nes: &Nes, b: &Paged, counts: u32) -> u32
+{
+    let p = &nes.ppu;
+    let dot = p.dot as u32;
+    if !p.rendering_active || !settled(p) || dot < 2 || dot >= 337 {
+        return 0;
+    }
+    if dot <= 256 {
+        return if counts == 1 && rambo_near(p, b) { 0 } else { over_before(nes, 257 - dot) };
+    }
+    if counts > 4 { over_before(nes, 337 - dot) } else { 0 }
 }
 
 /// Its cycles from dot 0 of a line of the picture on, while rendering is off, or after the picture. It asks
@@ -887,6 +955,9 @@ fn falls_cycles(nes: &Nes, b: &Paged) -> u32
     requires board { specs.HasFile b.now nes.now }
     ensures hushed { 0 < result → specs.Hushed result result (specs.cart_irq nes.now.cart) nes.now }
 {
+    if rambo_waits(b) {
+        return rambo_cycles(nes, b);
+    }
     if rests(b) {
         return 0;
     }
