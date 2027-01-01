@@ -158,8 +158,9 @@ Some other functional facts are proved as well:
 | OAM DMA | With no DMC DMA in the way, it takes 513 or 514 cycles and copies the 256 bytes of the page written to `$4014`, in order |
 | NROM cartridges | No sequence of CPU or PPU accesses changes the board, the ROM, or what a later read of PRG or CHR ROM returns ([`crates/cart/proofs/Theorems.antt`](../crates/cart/proofs/Theorems.antt)). Super Mario Bros. is one |
 | `cart::ciram_index` | Horizontal and vertical arrangements mirror the four nametables onto the console's two as documented |
-| `Nes::cycle`, `Nes::cycle_lines`, `Nes::hold_reset` | In a console that runs from power-on, once the PPU has warmed up, its NMI output is the vblank flag gated by its enable bit and nothing else, whatever the program does: the state's own bit `suppress_nmi` can't be seen in it. A state loaded from a file isn't covered ([`crates/nes/specs/SuppressNmi.antt`](../crates/nes/specs/SuppressNmi.antt)) |
+| `Nes::cycle`, `Nes::cycle_lines`, `Nes::hold_reset` | In a console that runs from power-on, once the PPU has warmed up, its NMI output is the vblank flag gated by its enable bit and nothing else, whatever the program does: the state's own bit `suppress_nmi` can't be seen in it. (On a PAL or Dendy console that is the enable bit as it has got to the output, a few dots after the write.) A state loaded from a file isn't covered ([`crates/nes/specs/SuppressNmi.antt`](../crates/nes/specs/SuppressNmi.antt)) |
 | `Ppu::nmi`, `Ppu::read` | The NMI output is the vblank flag gated by its enable bit; reading `$2002` clears the vblank flag and the write toggle |
+| `Ppu::write`, `Ppu::tick` | On an NTSC console the enable bit is that of `$2000` itself. On the others a write to `$2000` leaves the NMI output as it is, and the bit follows after one to three dots ([`crates/ppu/specs/LateBits.antt`](../crates/ppu/specs/LateBits.antt)) |
 
 What is not proved yet: that equal state keys give equal futures in `quick::run_frame` too.
 `Nes::cycle_lines` computes one written function of the console, its outputs, the input and the lines

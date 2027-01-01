@@ -73,8 +73,8 @@ pub const PPUDATA_PENDING_MAX: u8 = PPUDATA_READ_MAX * 2;
 
 /// The longest wait in `mask_delay`: a write to `$2001` turns rendering on or off from the first
 /// dot that begins after M2 has fallen (`registers::Moment`). That is two dots after the write in
-/// one position of the CPU's and the PPU's clocks and one in the other three. A 2C07 takes up to two
-/// dots more (`registers::switch_wait`).
+/// one position of the CPU's and the PPU's clocks and one in the other three. A 2C07 or UA6538 takes up
+/// to two dots more (`registers::switch_wait`).
 /// https://www.nesdev.org/wiki/PPU_registers#PPUMASK
 pub const MASK_WAIT_MAX: u8 = 4;
 
@@ -210,9 +210,12 @@ pub struct Ppu {
     pub mask_out: u8,
     /// Dots until `ctrl_out` and `mask_out` follow a write, 0 if they have.
     pub out_wait: u8,
-    /// On a 2C07, dots until greyscale (`PixelState::mask`) and the enable bit of the NMI (bit 7 of
-    /// `ctrl_out`) follow a write, 0 if they have. Always 0 on the others, where they don't wait.
+    /// On a 2C07 or UA6538 (`timing::late_bits`), dots until greyscale (`PixelState::mask`) and the enable
+    /// bit of the NMI (`nmi_on`) follow a write, 0 if they have. Always 0 on a 2C02, where they don't wait.
     pub late_wait: u8,
+    /// The enable bit of the NMI, bit 7 of `$2000`, as it has got to its output on a 2C07 or UA6538. A 2C02
+    /// takes the register's own (`Ppu::nmi`), and this one stays false.
+    pub nmi_on: bool,
     /// Dots until the second write to `$2006` copies `t` to `v`, 0 if none is under way. The two dots
     /// after the copy have `V_COPIED` and one less.
     /// https://www.nesdev.org/wiki/PPU_scrolling#Register_controls
@@ -334,6 +337,7 @@ impl Ppu {
             mask_out: 0,
             out_wait: 0,
             late_wait: 0,
+            nmi_on: false,
             v_copy_delay: 0,
             copy_lets: 0,
             oam_addr: 0,
@@ -424,9 +428,15 @@ impl Ppu {
     }
 
     /// Sets whether a write to `$2003` copies rows of OAM, as on the 2C02G (`SpriteState::addr_copies`).
+    /// A 2C07 or UA6538 never does: it holds such a write for the pixel clock, and lets OAM's address change
+    /// only at the start of a dot when rendering goes off, so neither turns the chip to another row in the
+    /// middle of an access. "It is known that in the 2C03, 2C04, 2C05, and 2C07, OAMADDR works as intended."
     /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
+    /// https://www.nesdev.org/wiki/PPU_variants
+    /// https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/pal.md
+    /// https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/umc6538.md
     pub fn set_oam_addr_copies(&mut self, copies: bool) {
-        self.spr.addr_copies = copies;
+        self.spr.addr_copies = copies && !timing::late_bits(self.region);
     }
 
     /// Sets whether a bit that the CPU has to raise reaches the registers late (`slow_rise`).
@@ -465,6 +475,7 @@ impl Ppu {
         self.mask_out = 0;
         self.out_wait = 0;
         self.late_wait = 0;
+        self.nmi_on = false;
         self.v_copy_delay = 0;
         self.copy_lets = 0;
         self.fine_x = 0;
@@ -632,13 +643,20 @@ impl Ppu {
     }
 
     /// The end of a dot for what a write to `$2000` or `$2001` has on its way: the outputs of the two
-    /// registers, and on a 2C07 greyscale and the enable bit of the NMI, which come later still.
-    fn follow_writes(&mut self) {
+    /// registers, and on a 2C07 or UA6538 greyscale and the enable bit of the NMI, which come later still.
+    fn follow_writes(&mut self)
+        ensures keeps_pos {
+            (self.new.region ≡ self.old.region)
+            × (self.new.scanline ≡ self.old.scanline)
+            × (self.new.dot ≡ self.old.dot)
+            × (self.new.vblanks ≡ self.old.vblanks)
+        }
+        ensures sem { self.new ≡ specs.ppu_follow_writes self.old }
+    {
         if self.out_wait > 0 {
             self.out_wait -= 1;
             if self.out_wait == 0 {
-                let enable = if self.late_wait > 0 { self.ctrl_out } else { self.ctrl };
-                self.ctrl_out = (self.ctrl & 0x7F) | (enable & 0x80);
+                self.ctrl_out = self.ctrl;
                 self.mask_out = self.mask;
             }
         }
@@ -648,7 +666,7 @@ impl Ppu {
         }
         if self.late_wait == 1 {
             self.late_wait = 0;
-            self.ctrl_out = (self.ctrl_out & 0x7F) | (self.ctrl & 0x80);
+            self.nmi_on = self.ctrl & 0x80 != 0;
         }
         self.pixel.mask = self.mask;
     }
@@ -931,11 +949,11 @@ impl Ppu {
 
     /// Whether the PPU is asserting NMI.
     pub fn nmi(&self) -> bool
-        ensures { result ≡ ((self.now.vblank && not (eqb (bit_and self.now.ctrl 128) 0)) && not self.now.suppress_nmi) }
+        ensures { result ≡ ((self.now.vblank && specs.nmi_enabled self.now) && not self.now.suppress_nmi) }
         ensures sem { result ≡ specs.ppu_nmi self.now }
     {
-        let enable = if timing::late_bits(self.region) { self.ctrl_out } else { self.ctrl };
-        self.vblank && (enable & 0x80 != 0) && !self.suppress_nmi
+        let on = if timing::late_bits(self.region) { self.nmi_on } else { self.ctrl & 0x80 != 0 };
+        self.vblank && on && !self.suppress_nmi
     }
 
     /// Whether the PPU renders in the dot that comes next.

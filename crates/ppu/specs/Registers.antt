@@ -8,14 +8,14 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Rattle.cart.specs.Cart use cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val, cart_ppu_write_cart, cart_ppu_write_ciram
-from Rattle.cart.types use Cart
+from Rattle.cart.types use Cart, Region
 from Rattle.ppu.specs.Background use access_lands, bg_raises_ale, bg_step_access, bg_store_in_last_dot
 from Rattle.ppu.specs.Latch use reg_refresh_latch
 from Rattle.ppu.specs.Palette use mirror_index, read_color
 from Rattle.ppu.specs.Sprites use
     spr_addr_at_rise, spr_copy_row, spr_evaluates, spr_primary_byte, spr_settled_addr, spr_shows_primary, spr_turn_rows
 from Rattle.ppu.specs.Timing use
-    copy_horizontal, copy_vertical, ppu_is_rendering, region_timing
+    copy_horizontal, copy_vertical, late_bits, ppu_is_rendering, region_timing
 from Rattle.ppu.types use Ppu, registers-Moment as Moment, registers-Port as Port
 from RattleGenerated.Prelude use
     Bool, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true, ◌&&◌, ◌||◌
@@ -27,8 +27,8 @@ pub from Rattle.ppu.specs.Latch use
 -- The moment that stands for an access whose place in the CPU's cycle is not given.
 abbrev pub some_moment : Moment
 some_moment = record {
-  starts = 2; copies = 2; middles = 2; missed = 1; open_at_rise = false; open_at_value = false; open_at_high = false; row_turns = false;
-  follows = false
+  starts = 2; copies = 2; middles = 2; late = 2; missed = 1; open_at_rise = false; open_at_value = false; open_at_high = false;
+  row_turns = false; follows = false
 }
 
 -- Helper: true when `scanline` is visible (0..239) or pre-render.
@@ -173,6 +173,18 @@ reg_store_late before byte ppu = record ppu {
 abbrev pub mask_wait : Moment → ℕ
 mask_wait moment = cond (eqb moment.starts 0) 1 moment.starts
 
+-- The same with a 2C07 or UA6538, which samples the new state at the next middle of a dot and hands it on
+-- a dot later (matches `registers::switch_wait`).
+-- https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/pal.md
+abbrev pub switch_wait : Region → Moment → ℕ
+switch_wait r moment = cond (late_bits r) (moment.middles + 2) (mask_wait moment)
+
+-- Dots from a write to `$2000` or `$2001` until greyscale and the enable bit of the NMI follow it: at
+-- least one on a 2C07 or UA6538, and 0 on a 2C02, where they do at once (matches `registers::late_wait`).
+-- https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/pal.md
+abbrev pub reg_late_wait : Region → Moment → ℕ
+reg_late_wait r moment = cond (late_bits r) (cond (eqb moment.late 0) 1 moment.late) 0
+
 -- The byte that a register holds when the dot ends in which M2 rises. The registers follow the data
 -- bus while M2 is high, and in one position of the clocks the dot ends before the CPU's byte is on
 -- it, and sees what was there (`before`). In the next position it misses the bits that rise, if the
@@ -228,9 +240,10 @@ reg_locked ppu moment =
   ppu.warming_up && not let_go
 
 -- Writes PPUCTRL ($2000), unless the PPU is still locked (`reg_locked`). The nametable bits of `t` follow the
--- bus. The rest counts when M2 has fallen (`ctrl_out`), but for the enable bit of the NMI. What lets the
--- registers go clears the vertical blank flag in the same dot, so a write that counts because of it
--- brings no interrupt of the old one.
+-- bus. The rest counts when M2 has fallen (`ctrl_out`), but for the enable bit of the NMI, which counts at
+-- once, or on a 2C07 or UA6538 after `late_wait` dots (`nmi_on`). What lets the registers go clears the
+-- vertical blank flag in the same dot, so a write that counts because of it brings no interrupt of the old
+-- one.
 -- https://www.nesdev.org/wiki/PPU_registers#PPUCTRL
 abbrev pub reg_write_ctrl : Ppu → ℕ → ℕ → Moment → Ppu
 reg_write_ctrl ppu byte before moment =
@@ -241,13 +254,15 @@ reg_write_ctrl ppu byte before moment =
        ctrl = byte;
        suppress_nmi = ppu.suppress_nmi || ppu.warming_up;
        out_wait = mask_wait moment;
+       late_wait = reg_late_wait ppu.region moment;
        bg = record ppu.bg { early = ltb moment.middles moment.starts };
        t = with_names (with_names ppu.t (reg_seen byte before moment ppu.slow_rise)) byte;
        v = v1;
      })
 
 -- Writes PPUMASK ($2001), unless the PPU is still locked (`reg_locked`). Greyscale follows the bus, and the
--- rest counts when M2 has fallen (`mask_out`, and `rendering_active` for the fetches).
+-- rest counts when M2 has fallen (`mask_out`, and `rendering_active` for the fetches). On a 2C07 or UA6538
+-- greyscale comes after `late_wait` dots, and rendering is switched by the PPU's own clock (`switch_wait`).
 -- https://www.nesdev.org/wiki/PPU_registers#PPUMASK
 abbrev pub reg_write_mask : Ppu → ℕ → ℕ → Moment → Ppu
 reg_write_mask ppu byte before moment =
@@ -257,12 +272,15 @@ reg_write_mask ppu byte before moment =
     ppu
     (record ppu {
        mask = byte;
-       pixel = record ppu.pixel { mask = reg_shown byte before moment ppu.slow_rise };
+       pixel = record ppu.pixel {
+         mask = cond (late_bits ppu.region) ppu.pixel.mask (reg_shown byte before moment ppu.slow_rise);
+       };
        out_wait = mask_wait moment;
+       late_wait = reg_late_wait ppu.region moment;
        bg = record ppu.bg { early = ltb moment.middles moment.starts };
        spr = record ppu.spr { row_turns = ppu.spr.addr_copies && moment.row_turns };
        mask_next_active = cond switches want ppu.mask_next_active;
-       mask_delay = cond switches (mask_wait moment) ppu.mask_delay;
+       mask_delay = cond switches (switch_wait ppu.region moment) ppu.mask_delay;
      })
 
 -- Writes PPUSCROLL ($2005), unless the PPU is still locked (`reg_locked`). Fine X and `t` follow the bus.

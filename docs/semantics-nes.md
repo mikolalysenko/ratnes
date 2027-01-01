@@ -120,6 +120,8 @@ Hardware sources for console variants:
   [Equal keys, equal futures](#equal-keys-equal-futures).
 - [`crates/nes/specs/SuppressNmi.antt`](../crates/nes/specs/SuppressNmi.antt): once the PPU is warm, its
   interrupt line is the vertical blank flag and the enable bit of `$2000`, and nothing else (`nmi_by_flag`).
+  On a PAL or Dendy console that is the enable bit as it has got to the output (`nmi_enabled`), some dots after
+  the write ([the registers of a 2C07](semantics-ppu.md#the-registers-of-a-2c07)).
   The PPU's state has one more bit in that line, `suppress_nmi`, which no known part of the chip holds.
   While it is set on a warm PPU the flag is down, and can't rise before the dot that clears both
   (`UnseenNmi`). Every cycle of the console keeps that (`unseen_cycle`, `unseen_held`), and it holds at
