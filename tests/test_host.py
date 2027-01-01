@@ -371,6 +371,20 @@ class HostTests(unittest.TestCase):
         with open(path, "rb") as f:
             return f.read()
 
+    def test_an_image_for_another_machine_is_named(self):
+        """https://www.nesdev.org/wiki/NES_2.0#Extended_Console_Type"""
+        for flags7, kind, words in ((0x0B, 6, b"made for a VT02"), (0x0B, 12, b"Famicom Network System"), (0x08, 6, None), (0x0B, 0, None)):
+            image = bytearray(ines(b"\x4C\x00\x80"))
+            image[7], image[13] = flags7, kind
+            with tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "m.nes")
+                with open(path, "wb") as f:
+                    f.write(image)
+                res = ratnes("run", path, "--frames", 1)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(words is None or words in res.stderr, True, res.stderr)
+            self.assertEqual(b"made for" in res.stderr, words is not None, res.stderr)
+
     def test_png_valid_and_matches_palette_and_emphasis(self):
         rom_path = self.write("c12.nes", solid_color_rom(0x12, mask=0x00))
         png_path = os.path.join(self.dir.name, "out.png")

@@ -159,6 +159,11 @@ class FourPads(unittest.TestCase):
             ("--record", os.path.join(self.folder, "r.rnm")),
         ):
             self.assertNotEqual(ratnes("run", self.rom, "--movie", movie, "--force", "--frames", 2, *args).returncode, 0, args)
+        # A Four Score is in both ports, and the Famicom's adapter in the expansion port.
+        for args in (("--zapper", "2:0=away"), ("--vaus", "1:5"), ("--console", "famicom", "--zapper", "expansion:0=away")):
+            res = ratnes("run", self.rom, "--movie", movie, "--force", "--frames", 2, *args)
+            self.assertNotEqual(res.returncode, 0, args)
+            self.assertIn(b"the adapter is there", res.stderr)
         self.assertNotEqual(ratnes("run", self.rom, "--frames", 2, "--four-player", "hori").returncode, 0)
         self.assertNotEqual(ratnes("pipe", self.rom, "--movie", movie, "--force").returncode, 0)
         for bad in (b"|0|........|........|........||\n", b"|0|........|........|........|...x....||\n"):
