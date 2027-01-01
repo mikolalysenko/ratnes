@@ -1,0 +1,55 @@
+# Castlevania III: Dracula's Curse (USA)
+
+The US cartridge, SHA-256 `085ec6395681c7ebfda19c2986069c21a3d27738cc61ada76249de70a07ed7d3`, mapper 5 (MMC5). The image
+isn't part of the repository.
+
+## The question
+
+How many frames does it take from the first frame that holds Start, on either controller, to the first one that ends with
+the game in its staff credits, `$0D` in the byte `$0018`? Both frames count. The RAM is zero at power-on, and there is no reset.
+
+## Results
+
+| Result | Frames | Holds for |
+|---|---:|---|
+| The run in [`runs/castlevania3-17306.rnm`](../../runs/castlevania3-17306.rnm) | 17,306 | a jump from the Clock Tower to the staff credits; replayed on `ratnes`; it works in 4 of 24 power-on phases |
+| Lower bound | none yet | |
+
+**Nothing here is proved.** The run is a replay, and it is not shortened yet: most of it is a climb through rooms that the
+game never made, and a wait for the clock.
+
+## What the run uses
+
+1. The game's own password for a game with ten lives starts in the Clock Tower, at block 1-3.
+2. Above the picture, the program goes on into rooms that don't exist. What it takes for their lists of enemies writes over
+   low memory. One of the lists puts `$70` into `$0086`, the weapon of the second character, whom the run plays.
+3. The routine of a weapon comes from a table with no entry for `$70`. The program goes to `$041C` in RAM, with A = `$04`,
+   X = `$14` and Y = `$01`, in every frame while the weapon is out. The heights of the player and of the objects are
+   there: `$041C` is the player's, `$041D` and `$041E` are those of the first two objects.
+4. Player at `$4C`, first object at `$F0`, no second object: `JMP $00F0`. From `$F0` to `$F7` there are zeros, each pair of
+   which is a `BRK` that comes back. At `$F8` are copies of the buttons: newly pressed on controller 1 and 2, held on
+   controller 1 and 2.
+5. What can be pressed there without opposite directions, and what it does to the state of the game, which is 4:
+
+   | Buttons as bytes | Instructions | State |
+   |---|---|---|
+   | `05 08 85 18` | `ORA $08`, `STA $18` | `$0C`, the scene before the credits, if `$08` holds 8 at that moment; `$0D`, the credits, if it holds 9 |
+   | `06 18 C6 18` | `ASL $18`, `DEC $18` | 7, a stage select that the makers left in the program |
+
+   `$08` holds the last number that the status bar has drawn. In one frame of four that is the clock's low digits, in
+   another one the hearts.
+6. Behind the buttons the program runs on through the sound driver's bytes at `$0100`. It has to find a `RTS` or something
+   that works as one. That depends on the notes that are playing, and it is rare: most moments end in a crash.
+
+The credits and the stage select have both been reached on `ratnes` with buttons alone, and the program went on from there
+as usual. From the stage select, play was started in the last stage, block E-0. The state `$0C` has not been reached with
+buttons so far.
+
+## Checks
+
+```sh
+python3 -m tools.kit check games/castlevania3                     # lists the checks
+python3 -m tools.kit check games/castlevania3 castlevania3.nes credits
+```
+
+`credits` and `phases` need `ratnes`, which [`tools/builder.sh`](../../tools/builder.sh) has.
