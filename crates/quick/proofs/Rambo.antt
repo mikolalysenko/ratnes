@@ -1,0 +1,864 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Rambo ⦃this_target : ThisTarget⦄ where
+
+-- `src/rambo.rt`: fast rendering paths for Tengen's RAMBO-1 (mapper 64) and mapper 158.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.cart.specs.ManyParts use cart_beside
+from Rattle.cart.types use Cart
+from Rattle.nes.specs.Clock use ppu_div, timing_spec
+from Rattle.nes.specs.Dots use after_dots, counted_on
+from Rattle.nes.specs.Picture use picture
+from Rattle.nes.specs.Woven use between, given, woven_skips
+from Rattle.nes.types use Nes, Output
+from Rattle.ppu.specs.Choice use cond_holds
+from Rattle.ppu.specs.Ends use skips_last
+from Rattle.ppu.specs.Front use Sized
+from Rattle.ppu.specs.Given use Takes
+from Rattle.ppu.specs.Line use picture_done
+from Rattle.ppu.specs.Loads use last_pixels
+from Rattle.ppu.specs.Many use decay_dots
+from Rattle.ppu.specs.ManyLines use TakesMany
+from Rattle.ppu.specs.Tiles use Bytes, Wide, line_value
+from Rattle.ppu.specs.Timing use finish_frame_video
+from Rattle.ppu.specs.Units use shots_of
+from Rattle.ppu.specs.Watch use tiles_high
+from Rattle.ppu.specs.Woven use woven_tick
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.crate.needs use
+    rambo-deferred_line0-returns-clause-sem-goal,
+    rambo-deferred_step-after-requires-clause-inside-goal,
+    rambo-deferred_step-front-requires-clause-starts-goal,
+    rambo-deferred_step-returns-clause-sem-goal,
+    rambo-early-line_early-requires-clause-enough-goal,
+    rambo-early-returns-clause-sem-goal,
+    rambo-early_half-early-requires-clause-enough-goal,
+    rambo-early_half-returns-clause-sem-goal,
+    rambo-late-returns-clause-sem-goal,
+    rambo-late_half-returns-clause-sem-goal,
+    rambo-one_line-returns-clause-sem-goal,
+    rambo-pre_render-returns-clause-sem-goal,
+    rambo-pre_step-returns-clause-sem-goal,
+    rambo-several-drawn-requires-clause-sees-goal,
+    rambo-several-returns-clause-board-goal,
+    rambo-several-returns-clause-sem-goal,
+    rambo-whole-returns-clause-sem-goal
+from Rattle.quick.crate.proofs.Jump use many_here
+from Rattle.quick.crate.proofs.Lines use takes_here
+from Rattle.quick.crate.proofs.Look use bytes_in
+from Rattle.quick.specs.Clocks use
+    LateBeat, Regular, early_over, flags, late_over, late_past_is, late_steps_between, line_over,
+    line_over_low, past, past_is, past_next, steps, steps_between
+from Rattle.quick.specs.CountedLines use count_lines
+from Rattle.quick.specs.Counting use Halves, after_early, after_late, after_line
+from Rattle.quick.specs.Draw use Painted, Part
+from Rattle.quick.specs.Line use Fetched, LateStarts, Pictured, Starts, answers_bytes
+from Rattle.quick.specs.LineZero use
+    DeferredStarts, hit_zero, pixel_zero, set_pixel0, shift_deferred, shift_deferred_starts
+from Rattle.quick.specs.Look use Sees
+from Rattle.quick.specs.PreRender use PreRun, PreStarts
+from Rattle.quick.specs.PreRenderCounted use
+    PreBeat, after_pre_render, pre_line_over, pre_past_is, pre_steps_between
+from Rattle.quick.specs.Rambo use
+    early_reached_eq, rambo_count_lines_keeps, rambo_deferred_counted, rambo_early_counted,
+    rambo_late_counted, rambo_line_counted, rambo_pre_render_counted, rambo_several_lines_picture
+from Rattle.quick.specs.RamboPlain use IsRambo
+from Rattle.quick.specs.Waiting use dots_fit, line_fits
+from Rattle.quick.types use clocks-Beat as Beat, look-Look as Look
+from RattleGenerated.Prelude use Bool, List, Some, cond, length, refl, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev AllBytes : List ℕ → Type 0
+AllBytes xs = (i item : ℕ) → get_elem? xs i ≡ Some item → item < 256
+
+bytes-here :
+  (l : Look) (p : Ppu) (c : Cart) → Sees l c → AllBytes c.rom.chr → AllBytes c.chr_ram → AllBytes p.ciram
+  → AllBytes c.vram → Bytes p c
+bytes-here l p c sees rom ram names vram =
+  answers_bytes l p c sees (bytes_in c.rom.chr rom) (bytes_in c.chr_ram ram) (bytes_in p.ciram names)
+    (bytes_in c.vram vram)
+
+-- Shared console-cycle wrapping helper for `one_line`, `early_half`, `late_half`, `pre_render`, `deferred_line0`.
+finish-counted-half :
+  {q : Ppu} {c : Cart} {shown : Video}
+  (nes nes_new : Nes) (out out_new : Output) (n k i d_r next_r frames_r vblanks_r : ℕ)
+  (own : ℕ → Cart → Cart) (over_then : ℕ)
+  → 0 < k → 0 < n
+  → d_r ≡ (timing_spec nes.region).cpu_div
+  → next_r ≡ nes.clock.ppu_wait + n * ppu_div nes.region
+  → nes.clock.ppu_wait + n * ppu_div nes.region ≤ k * (timing_spec nes.region).cpu_div + ppu_div nes.region
+  → let reached = (nes.clock.ppu_wait + n * ppu_div nes.region - 1) / (timing_spec nes.region).cpu_div in
+    (((reached < k) × (i ≡ reached)) ⊎ ((k ≤ reached) × (i ≡ k)))
+  → (nes.ppu.frame < 2 ^ 64) × (nes.ppu.vblanks < 2 ^ 64)
+  → (nes.counters.frames < 2 ^ 64) × (nes.counters.vblanks < 2 ^ 64)
+  → frames_r ≡ counted_on nes.counters.frames nes.ppu.frame q.frame
+  → vblanks_r ≡ counted_on nes.counters.vblanks nes.ppu.vblanks q.vblanks
+  → nes_new
+    ≡ record nes {
+        ppu = q;
+        cart = c;
+        clock = record nes.clock { ppu_wait = next_r - i * d_r };
+        counters = record nes.counters { frames = frames_r; vblanks = vblanks_r };
+      }
+  → out_new ≡ record out { video = shown }
+  → let got : Ppu × Cart × Video = (q, c, shown) in
+    got
+    ≡ (let x = woven_tick own n nes.ppu nes.cart out.video in
+       (x.0, cart_beside (i - over_then) x.1, x.2))
+  → own ≡ between nes.region nes.clock.ppu_wait
+  → over_then ≡ given nes.region nes.clock.ppu_wait n
+  → picture (k - i) (nes_new, out_new) ≡ picture k (nes, out)
+finish-counted-half {q = q} {c = c} {shown = shown}
+    nes nes_new out out_new n k i d_r next_r frames_r vblanks_r own over_then
+    hk hn hd hnext fits which r_chip r_cnt hframes hvblanks hend_nes hend_out hsem hown hover =
+  let r = nes.region in
+  let w = nes.clock.ppu_wait in
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let counts = line_fits r w n k i hn fits which in
+  let wait : next_r - i * d_r ≡ w + n * step - i * d = λ j. hnext j - i * hd j in
+  let made : (nes_new, out_new) ≡ after_dots nes out (w + n * step - i * d) (q, c, shown) =
+    (λ j. (hend_nes j, hend_out j))
+    ∙ (λ j.
+        ( record nes {
+            ppu = q;
+            cart = c;
+            clock = record nes.clock { ppu_wait = wait j };
+            counters = record nes.counters { frames = hframes j; vblanks = hvblanks j };
+          }
+        , record out { video = shown }
+        )) in
+  let woven : (ℕ → Cart → Cart) → ℕ → (Ppu × Cart × Video) = λ f ov.
+    let x = woven_tick f n nes.ppu nes.cart out.video in
+    (x.0, cart_beside (i - ov) x.1, x.2) in
+  let dots : (q, c, shown) ≡ woven (between r w) (given r w n) =
+    hsem ∙ (λ j. woven (hown j) (hover j)) in
+  let skips = woven_skips n i k (nes, out) r_chip r_cnt hk fits counts.0 counts.1 counts.2 in
+  ap (picture (k - i)) (made ∙ ap (after_dots nes out (w + n * step - i * d)) dots) ∙ sym skips
+
+-- ============================================================================
+-- `rambo::several`
+-- ============================================================================
+
+pub rambo-several-drawn-requires-clause-sees {𝓁} : rambo-several-drawn-requires-clause-sees-goal {𝓁}
+rambo-several-drawn-requires-clause-sees known =
+  let nes = known.args.nes.old in
+  let r = nes.region in
+  let w0 = nes.clock.ppu_wait in
+  let t = known.timing-timing in
+  let hd : t.result.cpu_div ≡ (timing_spec r).cpu_div = ap (λ (x : _). x.cpu_div) t.ensures.sem in
+  let first : w0 ≤ (timing_spec r).cpu_div = subst (λ (x : ℕ). w0 ≤ x) hd known.if-wait-length.is in
+  let l : Look = known.args.look.now in
+  let kept =
+    rambo_count_lines_keeps r w0 known.lines.result nes.ppu l nes.cart
+      (omega (known.if-wait-eq0.is)) first known.requires.board.1 known.requires.board.0 in
+  subst (Sees l) (sym (ap (λ (x : Nes). x.cart) known.count-over.ensures.sem.1)) kept.1
+
+pub rambo-several-returns-clause-board {𝓁} : rambo-several-returns-clause-board-goal {𝓁}
+rambo-several-returns-clause-board known =
+  let nes = known.args.nes.old in
+  let r = nes.region in
+  let w0 = nes.clock.ppu_wait in
+  let t = known.timing-timing in
+  let hd : t.result.cpu_div ≡ (timing_spec r).cpu_div = ap (λ (x : _). x.cpu_div) t.ensures.sem in
+  let first : w0 ≤ (timing_spec r).cpu_div = subst (λ (x : ℕ). w0 ≤ x) hd known.if-wait-length.is in
+  let l : Look = known.args.look.now in
+  let kept =
+    rambo_count_lines_keeps r w0 known.lines.result nes.ppu l nes.cart
+      (omega (known.if-wait-eq0.is)) first known.requires.board.1 known.requires.board.0 in
+  let cart_eq : known.args.nes.new.cart ≡ count_lines r w0 nes.ppu known.lines.result nes.cart =
+    ap (λ (x : Nes). x.cart) known.end-nes ∙ ap (λ (x : Nes). x.cart) known.count-over.ensures.sem.1 in
+  ( subst (Sees l) (sym cart_eq) kept.1
+  , subst IsRambo (sym cart_eq) kept.0
+  )
+
+pub rambo-several-returns-clause-sem {𝓁} : rambo-several-returns-clause-sem-goal {𝓁}
+rambo-several-returns-clause-sem known =
+  let nes = known.args.nes.old in
+  let out = known.args.out.old in
+  let p = nes.ppu in
+  let c = nes.cart in
+  let reg = nes.region in
+  let w0 = nes.clock.ppu_wait in
+  let r = known.ranges in
+  let t = known.timing-timing in
+  let step = ppu_div reg in
+  let d = (timing_spec reg).cpu_div in
+  let hs : t.result.ppu_div ≡ step = t.ensures.unnamed-2.1 in
+  let hd : t.result.cpu_div ≡ d = ap (λ (x : _). x.cpu_div) t.ensures.sem in
+  let first : w0 ≤ d = subst (λ (x : ℕ). w0 ≤ x) hd known.if-wait-length.is in
+  let l : Look = known.args.look.now in
+  let starts : Starts p = known.starts.ensures.sem known.if-not-starts.is in
+  let more = known.room-more.result in
+  let hmore : 0 < more = omega (known.if-more-eq0.is) in
+  let owed = known.dots_in-owed.result in
+  let last : (owed ≡ 0) ⊎ (w0 + owed * step ≤ known.args.left * d + step) =
+    subst (λ (x : ℕ × ℕ). (owed ≡ 0) ⊎ (w0 + owed * x.0 ≤ known.args.left * x.1 + x.0))
+      (λ i. (hs i, hd i)) known.dots_in-owed.ensures.last in
+  let hfits : w0 + (more + 1) * 341 * step ≤ known.args.left * d + step =
+    dots_fit reg w0 ((more + 1) * 341) owed known.args.left first known.requires.some
+      known.room-more.ensures.within last in
+  let bytes : Bytes p c =
+    answers_bytes l p c known.requires.board.0
+      (bytes_in c.rom.chr r.nes-cart-rom-chr-facts.1)
+      (bytes_in c.chr_ram r.nes-cart-chr_ram-facts.1)
+      (bytes_in p.ciram r.nes-ppu-ciram-items)
+      (bytes_in c.vram r.nes-cart-vram-facts.1) in
+  let takes : TakesMany p c =
+    many_here p c starts bytes
+      ( (r.nes-ppu-bg-shift_pat_lo, r.nes-ppu-bg-shift_pat_hi, r.nes-ppu-bg-shift_at_lo, r.nes-ppu-bg-shift_at_hi)
+      , r.nes-ppu-spr-secondary_oam-length, r.nes-ppu-pixel-out-length
+      , (r.nes-ppu-spr-x-length, r.nes-ppu-spr-active-length, r.nes-ppu-spr-pat_lo-length, r.nes-ppu-spr-pat_hi-length)
+      )
+      r.nes-ppu-spr-attr-length r.nes-ppu-spr-is_zero-length (known.room-more.ensures.calm hmore) in
+  rambo_several_lines_picture nes known.args.nes.new out known.args.out.new l more known.args.left
+    known.requires.some hmore known.room-more.ensures.inside (known.room-more.ensures.dot hmore)
+    r.nes-ppu-bg-latch_nt (omega (known.if-wait-eq0.is)) first hfits known.requires.board.1
+    known.requires.board.0 starts takes
+    (r.nes-ppu-frame, r.nes-ppu-vblanks) (r.nes-counters-frames, r.nes-counters-vblanks)
+    known.lines.is (omega (known.dots.is, known.lines.is))
+    known.count-over.ensures.sem.0 known.count-over.ensures.sem.1
+    known.drawn.ensures.sem known.decay.ensures.sem known.end-nes known.end-out
+
+-- ============================================================================
+-- `rambo::one_line`, `early_half`, `late_half`, `pre_render`, `deferred_line0`
+-- ============================================================================
+
+pub rambo-one_line-returns-clause-sem {𝓁} : rambo-one_line-returns-clause-sem-goal {𝓁}
+rambo-one_line-returns-clause-sem known =
+  let nes = known.args.nes.old in
+  let out = known.args.out.old in
+  let r = nes.region in
+  let w = nes.clock.ppu_wait in
+  let k = known.args.left in
+  let t = known.timing-timing in
+  let sizes = t.ensures.unnamed-2 in
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let hs : t.result.ppu_div ≡ step = sizes.1 in
+  let hd : t.result.cpu_div ≡ d = ap (λ (x : _). x.cpu_div) t.ensures.sem in
+  let from = known.from.result in
+  let n = 341 - from in
+  let b : Beat =
+    record {
+      wait = w % 2 ^ 32;
+      step = t.result.ppu_div % 2 ^ 32;
+      length = t.result.cpu_div % 2 ^ 32;
+      from = from;
+    } in
+  let starts : Starts nes.ppu = known.starts.ensures.sem known.if-not-starts.is in
+  let small : w % 2 ^ 32 ≡ w = omega (known.if-wait-length.is, sizes.3) in
+  let regular : Regular b =
+    ( r
+    , omega (hs, sizes.5)
+    , omega (hd, sizes.3)
+    , omega (small, known.if-wait-eq0.is)
+    , omega (small, known.if-wait-length.is, sizes.3)
+    , omega (known.from.is, starts.0)
+    ) in
+  let i = known.if-reached-truncating_cast.over in
+  let next : known.next.result ≡ w + n * step = known.next.is ∙ ap (λ (s : ℕ). w + n * s) hs in
+  let fits : w + n * step ≤ k * d + step =
+    subst (λ (x : ℕ × ℕ × ℕ). x.0 ≤ k * x.1 + x.2) (λ j. (next j, hd j, hs j)) known.if-next-add.is in
+  let reached : known.reached.result ≡ (w + n * step - 1) / d =
+    known.reached.is ∙ (λ j. (next j - 1) / hd j) in
+  let which : (((w + n * step - 1) / d < k) × (i ≡ (w + n * step - 1) / d)) ⊎ ((k ≤ (w + n * step - 1) / d) × (i ≡ k)) =
+    elim known.if-reached-truncating_cast.branch [
+      inl way ↦ inl
+        ( omega (way.if-reached-truncating_cast.is, reached)
+        , omega (way.over-is, way.over.is, way.if-reached-truncating_cast.is, reached, known.ranges.left)
+        )
+      | inr way ↦ inr (omega (way.if-reached-truncating_cast.is, reached), way.over-is)
+    ] in
+  let frames =
+    known.wrapping_add-frames.ensures.value
+    ∙ ap (λ (m : ℕ). (nes.counters.frames + m) % 2 ^ 64) known.wrapping_sub.ensures.value in
+  let vblanks =
+    known.wrapping_add-vblanks.ensures.value
+    ∙ ap (λ (m : ℕ). (nes.counters.vblanks + m) % 2 ^ 64) known.wrapping_sub-2.ensures.value in
+  finish-counted-half nes known.args.nes.new out known.args.out.new n k i t.result.cpu_div
+    known.next.result known.wrapping_add-frames.result known.wrapping_add-vblanks.result
+    (λ j. steps b (b.from + j)) (past b 341)
+    known.requires.some (omega (known.from.is, starts.0)) hd next fits which
+    (known.ranges.nes-ppu-frame, known.ranges.nes-ppu-vblanks)
+    (known.ranges.nes-counters-frames, known.ranges.nes-counters-vblanks)
+    frames vblanks known.end-nes known.end-out
+    known.whole.ensures.sem.0
+    (steps_between b regular ∙ ap (between r) small)
+    (past_is b regular 341 ∙ (λ j. given r (small j) n))
+
+pub rambo-early_half-early-requires-clause-enough {𝓁} : rambo-early_half-early-requires-clause-enough-goal {𝓁}
+rambo-early_half-early-requires-clause-enough known =
+  let nes = known.args.nes.old in
+  let r = nes.region in
+  let w = nes.clock.ppu_wait in
+  let k = known.args.left in
+  let t = known.timing-timing in
+  let sizes = t.ensures.unnamed-2 in
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let hs : t.result.ppu_div ≡ step = sizes.1 in
+  let hd : t.result.cpu_div ≡ d = ap (λ (x : _). x.cpu_div) t.ensures.sem in
+  let from = known.from.result in
+  let starts : Starts nes.ppu = known.starts.ensures.sem known.if-not-starts.is in
+  let hw_le : w ≤ d = subst (λ (x : ℕ). w ≤ x) hd known.if-wait-length.is in
+  let bw : w % 2 ^ 32 ≡ w = omega (known.if-wait-length.is, sizes.3) in
+  let bs : t.result.ppu_div % 2 ^ 32 ≡ step = omega (hs, sizes.5) in
+  let bl : t.result.cpu_div % 2 ^ 32 ≡ d = omega (hd, sizes.3) in
+  let b_code : Beat =
+    record { wait = w % 2 ^ 32; step = t.result.ppu_div % 2 ^ 32; length = t.result.cpu_div % 2 ^ 32; from = from } in
+  let b_spec : Beat = record { wait = w; step = step; length = d; from = from } in
+  let beat_eq : b_code ≡ b_spec = λ j. record { wait = bw j; step = bs j; length = bl j; from = from } in
+  let n = 257 - from in
+  let next : known.next.result ≡ w + n * step = known.next.is ∙ ap (λ (s : ℕ). w + n * s) hs in
+  let fits : w + n * step ≤ k * d + step =
+    subst (λ (x : ℕ × ℕ × ℕ). x.0 ≤ k * x.1 + x.2) (λ j. (next j, hd j, hs j)) known.if-next-add.is in
+  let reached : known.reached.result ≡ (w + n * step - 1) / d =
+    known.reached.is ∙ (λ j. (next j - 1) / hd j) in
+  let i = known.if-reached-truncating_cast.over in
+  let which : (((w + n * step - 1) / d < k) × (i ≡ (w + n * step - 1) / d)) ⊎ ((k ≤ (w + n * step - 1) / d) × (i ≡ k)) =
+    elim known.if-reached-truncating_cast.branch [
+      inl way ↦ inl
+        ( omega (way.if-reached-truncating_cast.is, reached)
+        , omega (way.over-is, way.over.is, way.if-reached-truncating_cast.is, reached, known.ranges.left)
+        )
+      | inr way ↦ inr (omega (way.if-reached-truncating_cast.is, reached), way.over-is)
+    ] in
+  subst (λ (b : Beat). past b 258 ≤ i) (sym beat_eq)
+    (early_reached_eq r w from k i (omega (known.if-wait-eq0.is)) hw_le (omega (known.from.is, starts.0)) fits which)
+
+pub rambo-early_half-returns-clause-sem {𝓁} : rambo-early_half-returns-clause-sem-goal {𝓁}
+rambo-early_half-returns-clause-sem known =
+  let nes = known.args.nes.old in
+  let out = known.args.out.old in
+  let r = nes.region in
+  let w = nes.clock.ppu_wait in
+  let k = known.args.left in
+  let t = known.timing-timing in
+  let sizes = t.ensures.unnamed-2 in
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let hs : t.result.ppu_div ≡ step = sizes.1 in
+  let hd : t.result.cpu_div ≡ d = ap (λ (x : _). x.cpu_div) t.ensures.sem in
+  let from = known.from.result in
+  let n = 257 - from in
+  let b : Beat =
+    record {
+      wait = w % 2 ^ 32;
+      step = t.result.ppu_div % 2 ^ 32;
+      length = t.result.cpu_div % 2 ^ 32;
+      from = from;
+    } in
+  let starts : Starts nes.ppu = known.starts.ensures.sem known.if-not-starts.is in
+  let small : w % 2 ^ 32 ≡ w = omega (known.if-wait-length.is, sizes.3) in
+  let regular : Regular b =
+    ( r
+    , omega (hs, sizes.5)
+    , omega (hd, sizes.3)
+    , omega (small, known.if-wait-eq0.is)
+    , omega (small, known.if-wait-length.is, sizes.3)
+    , omega (known.from.is, starts.0)
+    ) in
+  let i = known.if-reached-truncating_cast.over in
+  let next : known.next.result ≡ w + n * step = known.next.is ∙ ap (λ (s : ℕ). w + n * s) hs in
+  let fits : w + n * step ≤ k * d + step =
+    subst (λ (x : ℕ × ℕ × ℕ). x.0 ≤ k * x.1 + x.2) (λ j. (next j, hd j, hs j)) known.if-next-add.is in
+  let reached : known.reached.result ≡ (w + n * step - 1) / d =
+    known.reached.is ∙ (λ j. (next j - 1) / hd j) in
+  let which : (((w + n * step - 1) / d < k) × (i ≡ (w + n * step - 1) / d)) ⊎ ((k ≤ (w + n * step - 1) / d) × (i ≡ k)) =
+    elim known.if-reached-truncating_cast.branch [
+      inl way ↦ inl
+        ( omega (way.if-reached-truncating_cast.is, reached)
+        , omega (way.over-is, way.over.is, way.if-reached-truncating_cast.is, reached, known.ranges.left)
+        )
+      | inr way ↦ inr (omega (way.if-reached-truncating_cast.is, reached), way.over-is)
+    ] in
+  let frames =
+    known.wrapping_add-frames.ensures.value
+    ∙ ap (λ (m : ℕ). (nes.counters.frames + m) % 2 ^ 64) known.wrapping_sub.ensures.value in
+  let vblanks =
+    known.wrapping_add-vblanks.ensures.value
+    ∙ ap (λ (m : ℕ). (nes.counters.vblanks + m) % 2 ^ 64) known.wrapping_sub-2.ensures.value in
+  finish-counted-half nes known.args.nes.new out known.args.out.new n k i t.result.cpu_div
+    known.next.result known.wrapping_add-frames.result known.wrapping_add-vblanks.result
+    (λ j. steps b (b.from + j)) (past b 257)
+    known.requires.some (omega (known.from.is, starts.0)) hd next fits which
+    (known.ranges.nes-ppu-frame, known.ranges.nes-ppu-vblanks)
+    (known.ranges.nes-counters-frames, known.ranges.nes-counters-vblanks)
+    frames vblanks known.end-nes known.end-out
+    known.early.ensures.sem.0
+    (steps_between b regular ∙ ap (between r) small)
+    (past_is b regular 257 ∙ (λ j. given r (small j) n))
+
+pub rambo-late_half-returns-clause-sem {𝓁} : rambo-late_half-returns-clause-sem-goal {𝓁}
+rambo-late_half-returns-clause-sem known =
+  let nes = known.args.nes.old in
+  let out = known.args.out.old in
+  let r = nes.region in
+  let w = nes.clock.ppu_wait in
+  let k = known.args.left in
+  let t = known.timing-timing in
+  let sizes = t.ensures.unnamed-2 in
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let hs : t.result.ppu_div ≡ step = sizes.1 in
+  let hd : t.result.cpu_div ≡ d = ap (λ (x : _). x.cpu_div) t.ensures.sem in
+  let b : Beat =
+    record {
+      wait = w % 2 ^ 32;
+      step = t.result.ppu_div % 2 ^ 32;
+      length = t.result.cpu_div % 2 ^ 32;
+      from = 257;
+    } in
+  let small : w % 2 ^ 32 ≡ w = omega (known.if-wait-length.is, sizes.3) in
+  let hb : LateBeat b =
+    ( r
+    , omega (hs, sizes.5)
+    , omega (hd, sizes.3)
+    , omega (small, known.if-wait-eq0.is)
+    , omega (small, known.if-wait-length.is, sizes.3)
+    , refl
+    ) in
+  let i = known.if-reached-truncating_cast.over in
+  let next : known.next.result ≡ w + 84 * step = known.next.is ∙ ap (λ (s : ℕ). w + 84 * s) hs in
+  let fits : w + 84 * step ≤ k * d + step =
+    subst (λ (x : ℕ × ℕ × ℕ). x.0 ≤ k * x.1 + x.2) (λ j. (next j, hd j, hs j)) known.if-next-add.is in
+  let reached : known.reached.result ≡ (w + 84 * step - 1) / d =
+    known.reached.is ∙ (λ j. (next j - 1) / hd j) in
+  let which : (((w + 84 * step - 1) / d < k) × (i ≡ (w + 84 * step - 1) / d)) ⊎ ((k ≤ (w + 84 * step - 1) / d) × (i ≡ k)) =
+    elim known.if-reached-truncating_cast.branch [
+      inl way ↦ inl
+        ( omega (way.if-reached-truncating_cast.is, reached)
+        , omega (way.over-is, way.over.is, way.if-reached-truncating_cast.is, reached, known.ranges.left)
+        )
+      | inr way ↦ inr (omega (way.if-reached-truncating_cast.is, reached), way.over-is)
+    ] in
+  let frames =
+    known.wrapping_add-frames.ensures.value
+    ∙ ap (λ (m : ℕ). (nes.counters.frames + m) % 2 ^ 64) known.wrapping_sub.ensures.value in
+  let vblanks =
+    known.wrapping_add-vblanks.ensures.value
+    ∙ ap (λ (m : ℕ). (nes.counters.vblanks + m) % 2 ^ 64) known.wrapping_sub-2.ensures.value in
+  finish-counted-half nes known.args.nes.new out known.args.out.new 84 k i t.result.cpu_div
+    known.next.result known.wrapping_add-frames.result known.wrapping_add-vblanks.result
+    (λ j. steps b (257 + j)) (past b 341)
+    known.requires.some omega hd next fits which
+    (known.ranges.nes-ppu-frame, known.ranges.nes-ppu-vblanks)
+    (known.ranges.nes-counters-frames, known.ranges.nes-counters-vblanks)
+    frames vblanks known.end-nes known.end-out
+    known.late.ensures.sem.0
+    (late_steps_between b hb ∙ ap (between r) small)
+    (late_past_is b hb 341 ∙ (λ j. given r (small j) 84))
+
+pub rambo-pre_render-returns-clause-sem {𝓁} : rambo-pre_render-returns-clause-sem-goal {𝓁}
+rambo-pre_render-returns-clause-sem known =
+  let nes = known.args.nes.old in
+  let out = known.args.out.old in
+  let r = nes.region in
+  let w = nes.clock.ppu_wait in
+  let k = known.args.left in
+  let t = known.timing-timing in
+  let sizes = t.ensures.unnamed-2 in
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let hs : t.result.ppu_div ≡ step = sizes.1 in
+  let hd : t.result.cpu_div ≡ d = ap (λ (x : _). x.cpu_div) t.ensures.sem in
+  let from = known.from.result in
+  let short = known.skips_last-short.result in
+  let end_val = known.if-short.end in
+  let end_is : end_val ≡ cond short 340 341 =
+    elim known.if-short.branch [
+      inl way ↦ way.end-is ∙ (λ i. cond (sym way.if-short.is i) 340 341)
+      | inr way ↦ way.end-is ∙ (λ i. cond (sym way.if-short.is i) 340 341)
+    ] in
+  let end_ge : 340 ≤ end_val =
+    subst (λ x. 340 ≤ x) (sym end_is) (cond_holds (λ x. 340 ≤ x) short 340 341 omega omega) in
+  let n = end_val - from in
+  let b : Beat =
+    record {
+      wait = w % 2 ^ 32;
+      step = t.result.ppu_div % 2 ^ 32;
+      length = t.result.cpu_div % 2 ^ 32;
+      from = from;
+    } in
+  let starts : PreStarts nes.ppu = known.pre_render_starts.ensures.sem known.if-not-pre_render_starts.is in
+  let small : w % 2 ^ 32 ≡ w = omega (known.if-wait-length.is, sizes.3) in
+  let pb : PreBeat b =
+    ( r
+    , omega (hs, sizes.5)
+    , omega (hd, sizes.3)
+    , omega (small, known.if-wait-eq0.is)
+    , omega (small, known.if-wait-length.is, sizes.3)
+    , omega (known.from.is, starts.0)
+    , omega (known.from.is, known.if-dot-gt4.is)
+    ) in
+  let i = known.if-reached-truncating_cast.over in
+  let next : known.next.result ≡ w + n * step = known.next.is ∙ ap (λ (s : ℕ). w + n * s) hs in
+  let fits : w + n * step ≤ k * d + step =
+    subst (λ (x : ℕ × ℕ × ℕ). x.0 ≤ k * x.1 + x.2) (λ j. (next j, hd j, hs j)) known.if-next-add.is in
+  let reached : known.reached.result ≡ (w + n * step - 1) / d =
+    known.reached.is ∙ (λ j. (next j - 1) / hd j) in
+  let which : (((w + n * step - 1) / d < k) × (i ≡ (w + n * step - 1) / d)) ⊎ ((k ≤ (w + n * step - 1) / d) × (i ≡ k)) =
+    elim known.if-reached-truncating_cast.branch [
+      inl way ↦ inl
+        ( omega (way.if-reached-truncating_cast.is, reached)
+        , omega (way.over-is, way.over.is, way.if-reached-truncating_cast.is, reached, known.ranges.left)
+        )
+      | inr way ↦ inr (omega (way.if-reached-truncating_cast.is, reached), way.over-is)
+    ] in
+  let frames =
+    known.wrapping_add-frames.ensures.value
+    ∙ ap (λ (m : ℕ). (nes.counters.frames + m) % 2 ^ 64) known.wrapping_sub.ensures.value in
+  let vblanks =
+    known.wrapping_add-vblanks.ensures.value
+    ∙ ap (λ (m : ℕ). (nes.counters.vblanks + m) % 2 ^ 64) known.wrapping_sub-2.ensures.value in
+  let sem_n =
+    known.pre_step.ensures.sem.0
+    ∙ (λ j.
+        let x = woven_tick (λ u. steps b (b.from + u)) (sym end_is j - from) nes.ppu nes.cart out.video in
+        (x.0, cart_beside (i - past b (sym end_is j)) x.1, x.2)) in
+  finish-counted-half nes known.args.nes.new out known.args.out.new n k i t.result.cpu_div
+    known.next.result known.wrapping_add-frames.result known.wrapping_add-vblanks.result
+    (λ j. steps b (b.from + j)) (past b end_val)
+    known.requires.some (omega (known.from.is, known.if-dot-gt4.is, end_ge)) hd next fits which
+    (known.ranges.nes-ppu-frame, known.ranges.nes-ppu-vblanks)
+    (known.ranges.nes-counters-frames, known.ranges.nes-counters-vblanks)
+    frames vblanks known.end-nes known.end-out
+    sem_n
+    (pre_steps_between b pb ∙ ap (between r) small)
+    (pre_past_is b pb end_val ∙ (λ j. given r (small j) n))
+
+pub rambo-deferred_line0-returns-clause-sem {𝓁} : rambo-deferred_line0-returns-clause-sem-goal {𝓁}
+rambo-deferred_line0-returns-clause-sem known =
+  let nes = known.args.nes.old in
+  let out = known.args.out.old in
+  let r = nes.region in
+  let w = nes.clock.ppu_wait in
+  let k = known.args.left in
+  let t = known.timing-timing in
+  let sizes = t.ensures.unnamed-2 in
+  let step = ppu_div r in
+  let d = (timing_spec r).cpu_div in
+  let hs : t.result.ppu_div ≡ step = sizes.1 in
+  let hd : t.result.cpu_div ≡ d = ap (λ (x : _). x.cpu_div) t.ensures.sem in
+  let from = known.from.result in
+  let n = 341 - from in
+  let b : Beat =
+    record {
+      wait = w % 2 ^ 32;
+      step = t.result.ppu_div % 2 ^ 32;
+      length = t.result.cpu_div % 2 ^ 32;
+      from = from;
+    } in
+  let ds : DeferredStarts nes.ppu = known.deferred_starts.ensures.sem known.if-not-deferred_starts.is in
+  let small : w % 2 ^ 32 ≡ w = omega (known.if-wait-length.is, sizes.3) in
+  let regular : Regular b =
+    ( r
+    , omega (hs, sizes.5)
+    , omega (hd, sizes.3)
+    , omega (small, known.if-wait-eq0.is)
+    , omega (small, known.if-wait-length.is, sizes.3)
+    , omega (known.from.is, ds.0)
+    ) in
+  let i = known.if-reached-truncating_cast.over in
+  let next : known.next.result ≡ w + n * step = known.next.is ∙ ap (λ (s : ℕ). w + n * s) hs in
+  let fits : w + n * step ≤ k * d + step =
+    subst (λ (x : ℕ × ℕ × ℕ). x.0 ≤ k * x.1 + x.2) (λ j. (next j, hd j, hs j)) known.if-next-add.is in
+  let reached : known.reached.result ≡ (w + n * step - 1) / d =
+    known.reached.is ∙ (λ j. (next j - 1) / hd j) in
+  let which : (((w + n * step - 1) / d < k) × (i ≡ (w + n * step - 1) / d)) ⊎ ((k ≤ (w + n * step - 1) / d) × (i ≡ k)) =
+    elim known.if-reached-truncating_cast.branch [
+      inl way ↦ inl
+        ( omega (way.if-reached-truncating_cast.is, reached)
+        , omega (way.over-is, way.over.is, way.if-reached-truncating_cast.is, reached, known.ranges.left)
+        )
+      | inr way ↦ inr (omega (way.if-reached-truncating_cast.is, reached), way.over-is)
+    ] in
+  let frames =
+    known.wrapping_add-frames.ensures.value
+    ∙ ap (λ (m : ℕ). (nes.counters.frames + m) % 2 ^ 64) known.wrapping_sub.ensures.value in
+  let vblanks =
+    known.wrapping_add-vblanks.ensures.value
+    ∙ ap (λ (m : ℕ). (nes.counters.vblanks + m) % 2 ^ 64) known.wrapping_sub-2.ensures.value in
+  finish-counted-half nes known.args.nes.new out known.args.out.new n k i t.result.cpu_div
+    known.next.result known.wrapping_add-frames.result known.wrapping_add-vblanks.result
+    (λ j. steps b (b.from + j)) (past b 341)
+    known.requires.some (omega (known.from.is, ds.0)) hd next fits which
+    (known.ranges.nes-ppu-frame, known.ranges.nes-ppu-vblanks)
+    (known.ranges.nes-counters-frames, known.ranges.nes-counters-vblanks)
+    frames vblanks known.end-nes known.end-out
+    known.deferred_step.ensures.sem.0
+    (steps_between b regular ∙ ap (between r) small)
+    (past_is b regular 341 ∙ (λ j. given r (small j) n))
+
+-- ============================================================================
+-- `rambo::whole`, `early`, `late`, `pre_step`, `deferred_step`
+-- ============================================================================
+
+finish-whole :
+  {q_front last : Ppu} {shown : Video}
+  (b : Beat) → Regular b → (l : Look) (p faded : Ppu) (c c_new : Cart) (vid v_new : Video)
+  (over : ℕ) (tiles : Bool) (sprites : List Bool) →
+  IsRambo c → Sees l c → Starts p → b.from ≡ p.dot → p.bg.latch_nt < 256 → Takes p c →
+  Pictured p c q_front → Painted p.scanline (line_value p c) vid shown →
+  tiles ≡ tiles_high q_front → Halves 8 sprites q_front →
+  Fetched q_front c last → v_new ≡ shown →
+  c_new ≡ line_over b tiles (flags sprites) over c →
+  faded ≡ decay_dots (341 - b.from) last →
+  length vid.pixels ≡ 61440 → length shown.pixels ≡ 61440 →
+  ((faded, c_new, v_new) ≡ after_line b over (p, c, vid)) × IsRambo c_new × Sees l c_new
+finish-whole {q_front = q_front} {last = last} {shown = shown}
+    b reg l p faded c c_new vid v_new over tiles sprites hr sees starts from latched takes
+    made screen htiles hsp aft hv hc hdec hv1 hv2 =
+  let q = picture_done made.0 made.1 made.2 made.3 p in
+  let bits = flags sprites in
+  let fetched : Fetched q c last = subst (λ (x : Ppu). Fetched x c last) made.5 aft in
+  let halves : Halves 8 sprites q = subst (λ (x : Ppu). Halves 8 sprites x) made.5 hsp in
+  let all =
+    rambo_line_counted b reg l p c vid shown last faded over made.0 made.1 made.2 made.3 bits
+      hr sees starts from latched takes made.4 fetched halves screen hv1 hv2 hdec in
+  let tiles_eq : tiles_high q ≡ tiles = ap tiles_high (sym made.5) ∙ sym htiles in
+  let board : line_over b (tiles_high q) bits over c ≡ c_new =
+    (λ i. line_over b (tiles_eq i) bits over c) ∙ sym hc in
+  let after =
+    subst (λ (k : Cart). ((faded, k, shown) ≡ after_line b over (p, c, vid)) × IsRambo k × Sees l k)
+      board all in
+  ((λ i. (faded, c_new, hv i)) ∙ after.0, after.1, after.2)
+
+pub rambo-whole-returns-clause-sem {𝓁} : rambo-whole-returns-clause-sem-goal {𝓁}
+rambo-whole-returns-clause-sem known =
+  let p = known.args.ppu.old in
+  let c = known.args.cart.old in
+  let starts = known.requires.starts in
+  let takes : Takes p c =
+    takes_here p c starts known.front.ensures.bytes
+      ( ( known.ranges.ppu-bg-shift_pat_lo, known.ranges.ppu-bg-shift_pat_hi
+        , known.ranges.ppu-bg-shift_at_lo, known.ranges.ppu-bg-shift_at_hi
+        )
+      , known.ranges.ppu-spr-secondary_oam-length, known.ranges.ppu-pixel-out-length
+      , ( known.ranges.ppu-spr-x-length, known.ranges.ppu-spr-active-length
+        , known.ranges.ppu-spr-pat_lo-length, known.ranges.ppu-spr-pat_hi-length
+        )
+      ) in
+  finish-whole known.args.beat.now known.requires.regular known.args.look.now p known.args.ppu.new
+    c known.args.cart.new known.args.video.old known.args.video.new known.args.over known.tiles.result
+    known.halves-sprites.result known.requires.board known.requires.sees starts known.requires.from
+    known.ranges.ppu-bg-latch_nt takes known.front.ensures.sem known.front.ensures.screen known.tiles.is
+    known.halves-sprites.ensures.sem known.after.ensures.sem known.after.ensures.screen known.line.ensures.sem
+    known.decay.ensures.sem known.ranges.video-pixels-length known.ranges-returned-video.video-pixels-length
+
+pub rambo-early-line_early-requires-clause-enough {𝓁} : rambo-early-line_early-requires-clause-enough-goal {𝓁}
+rambo-early-line_early-requires-clause-enough known =
+  omega (past_next known.args.beat.now known.requires.regular 257, known.requires.enough)
+
+finish-early :
+  {q : Ppu} (b : Beat) → Regular b → (l : Look) (p faded : Ppu) (c c_new : Cart) (v v_new : Video)
+  (over : ℕ) (tiles : Bool) →
+  IsRambo c → Sees l c → Starts p → b.from ≡ p.dot → p.bg.latch_nt < 256 → past b 258 ≤ over → Takes p c →
+  Pictured p c q → Part p.scanline 252 (line_value p c) v v_new →
+  length v.pixels ≡ 61440 → length v_new.pixels ≡ 61440 →
+  tiles ≡ tiles_high p → c_new ≡ early_over b tiles over c → faded ≡ decay_dots (257 - b.from) q →
+  ((faded, c_new, v_new) ≡ after_early b over (p, c, v)) × IsRambo c_new × Sees l c_new
+finish-early {q = q} b reg l p faded c c_new v v_new over tiles hr sees starts from latched henough takes
+    made part h1 h2 htiles hc hdec =
+  let all =
+    rambo_early_counted b reg l p c v v_new q faded over made.0 made.1 made.2 made.3 hr sees starts from
+      latched henough takes made.4 made.5 part h1 h2 hdec in
+  let board : early_over b (tiles_high p) over c ≡ c_new =
+    (λ i. early_over b (sym htiles i) over c) ∙ sym hc in
+  subst (λ (k : Cart). ((faded, k, v_new) ≡ after_early b over (p, c, v)) × IsRambo k × Sees l k) board all
+
+pub rambo-early-returns-clause-sem {𝓁} : rambo-early-returns-clause-sem-goal {𝓁}
+rambo-early-returns-clause-sem known =
+  let p = known.args.ppu.old in
+  let c = known.args.cart.old in
+  let starts = known.requires.starts in
+  let takes : Takes p c =
+    takes_here p c starts known.to_257.ensures.bytes
+      ( ( known.ranges.ppu-bg-shift_pat_lo, known.ranges.ppu-bg-shift_pat_hi
+        , known.ranges.ppu-bg-shift_at_lo, known.ranges.ppu-bg-shift_at_hi
+        )
+      , known.ranges.ppu-spr-secondary_oam-length, known.ranges.ppu-pixel-out-length
+      , ( known.ranges.ppu-spr-x-length, known.ranges.ppu-spr-active-length
+        , known.ranges.ppu-spr-pat_lo-length, known.ranges.ppu-spr-pat_hi-length
+        )
+      ) in
+  finish-early known.args.beat.now known.requires.regular known.args.look.now p known.args.ppu.new
+    c known.args.cart.new known.args.video.old known.args.video.new known.args.over known.tiles.result
+    known.requires.board known.requires.sees starts known.requires.from known.ranges.ppu-bg-latch_nt
+    known.requires.enough takes known.to_257.ensures.sem known.to_257.ensures.screen
+    known.ranges.video-pixels-length known.to_257.ensures.len known.tiles.is known.line_early.ensures.sem
+    known.decay.ensures.sem
+
+finish-late :
+  {q : Ppu} (b : Beat) → LateBeat b → (l : Look) (p faded : Ppu) (c c_new : Cart) (v v_new : Video)
+  (over : ℕ) (tiles : Bool) (sprites : List Bool) →
+  IsRambo c → Sees l c → LateStarts p → Bytes p c → Wide p → length p.pixel.out ≡ 2 →
+  Fetched p c q → v_new ≡ (last_pixels p v).1 → Halves 8 sprites p →
+  tiles ≡ tiles_high p → c_new ≡ late_over b tiles (flags sprites) over c → faded ≡ decay_dots 84 q →
+  ((faded, c_new, v_new) ≡ after_late b over (p, c, v)) × IsRambo c_new × Sees l c_new
+finish-late {q = q} b hb l p faded c c_new v v_new over tiles sprites hr sees starts bytes wide two
+    fetched hv halves htiles hc hdec =
+  let bits = flags sprites in
+  let all =
+    rambo_late_counted b hb l p c v q faded over bits hr sees starts bytes wide two fetched halves hdec in
+  let board : late_over b (tiles_high p) bits over c ≡ c_new =
+    (λ i. late_over b (sym htiles i) bits over c) ∙ sym hc in
+  let after =
+    subst (λ (k : Cart). ((faded, k, (last_pixels p v).1) ≡ after_late b over (p, c, v)) × IsRambo k × Sees l k)
+      board all in
+  ((λ i. (faded, c_new, hv i)) ∙ after.0, after.1, after.2)
+
+pub rambo-late-returns-clause-sem {𝓁} : rambo-late-returns-clause-sem-goal {𝓁}
+rambo-late-returns-clause-sem known =
+  let p = known.args.ppu.old in
+  let wide : Wide p =
+    ( known.ranges.ppu-bg-shift_pat_lo, known.ranges.ppu-bg-shift_pat_hi
+    , known.ranges.ppu-bg-shift_at_lo, known.ranges.ppu-bg-shift_at_hi
+    ) in
+  finish-late known.args.beat.now known.requires.beat known.args.look.now p known.args.ppu.new
+    known.args.cart.old known.args.cart.new known.args.video.old known.args.video.new known.args.over
+    known.tiles.result known.halves-sprites.result known.requires.board known.requires.sees known.requires.starts
+    known.to_end.ensures.bytes wide known.ranges.ppu-pixel-out-length known.to_end.ensures.sem
+    known.to_end.ensures.screen known.halves-sprites.ensures.sem known.tiles.is known.line_late.ensures.sem
+    known.decay.ensures.sem
+
+finish-pre :
+  {out : Ppu} (b : Beat) → PreBeat b → (l : Look) (p faded : Ppu) (c c_new : Cart) (vid v_new : Video)
+  (short tiles : Bool) (over end_val : ℕ) (sprites : List Bool) →
+  IsRambo c → Sees l c → PreStarts p → b.from ≡ p.dot → short ≡ skips_last p →
+  Bytes p c → Wide p → p.addr_latch < 256 → p.bg.latch_nt < 256 → p.bg.latch_lo < 256 →
+  PreRun p c short out → v_new ≡ finish_frame_video vid →
+  Halves 8 sprites p → tiles ≡ tiles_high p →
+  c_new ≡ pre_line_over b tiles (flags sprites) short over c →
+  end_val ≡ cond short 340 341 → faded ≡ decay_dots (end_val - b.from) out →
+  ((faded, c_new, v_new) ≡ after_pre_render b short over (p, c, vid)) × IsRambo c_new × Sees l c_new
+finish-pre {out = out} b hb l p faded c c_new vid v_new short tiles over end_val sprites
+    hr sees starts from hshort bytes wide ha hnt hlo run hv halves htiles hc hend hdec =
+  let bits = flags sprites in
+  let decayed : faded ≡ decay_dots (cond short 340 341 - b.from) out =
+    hdec ∙ (λ i. decay_dots (hend i - b.from) out) in
+  let all =
+    rambo_pre_render_counted b hb l p c vid out faded short over bits hr sees starts from hshort
+      bytes wide ha hnt hlo run halves decayed in
+  let board : pre_line_over b (tiles_high p) bits short over c ≡ c_new =
+    (λ i. pre_line_over b (sym htiles i) bits short over c) ∙ sym hc in
+  let after =
+    subst (λ (k : Cart).
+        ((faded, k, finish_frame_video vid) ≡ after_pre_render b short over (p, c, vid))
+        × IsRambo k × Sees l k)
+      board all in
+  ((λ i. (faded, c_new, hv i)) ∙ after.0, after.1, after.2)
+
+pub rambo-pre_step-returns-clause-sem {𝓁} : rambo-pre_step-returns-clause-sem-goal {𝓁}
+rambo-pre_step-returns-clause-sem known =
+  let p = known.args.ppu.old in
+  let c = known.args.cart.old in
+  let bytes : Bytes p c =
+    bytes-here known.args.look.now p c known.requires.sees
+      known.ranges.cart-rom-chr-facts.1 known.ranges.cart-chr_ram-facts.1 known.ranges.ppu-ciram-items
+      known.ranges.cart-vram-facts.1 in
+  let wide : Wide p =
+    ( known.ranges.ppu-bg-shift_pat_lo, known.ranges.ppu-bg-shift_pat_hi
+    , known.ranges.ppu-bg-shift_at_lo, known.ranges.ppu-bg-shift_at_hi
+    ) in
+  let end_is : known.if-short.end ≡ cond known.args.short 340 341 =
+    elim known.if-short.branch [
+      inl way ↦ way.end-is ∙ (λ i. cond (sym way.if-short.is i) 340 341)
+      | inr way ↦ way.end-is ∙ (λ i. cond (sym way.if-short.is i) 340 341)
+    ] in
+  finish-pre known.args.beat.now known.requires.beat known.args.look.now p known.args.ppu.new
+    c known.args.cart.new known.args.video.old known.args.video.new known.args.short known.tiles.result
+    known.args.over known.if-short.end known.halves-sprites.result known.requires.board known.requires.sees
+    known.requires.starts known.requires.from known.requires.short bytes wide known.ranges.ppu-addr_latch
+    known.ranges.ppu-bg-latch_nt known.ranges.ppu-bg-latch_lo known.run_pre_render.ensures.sem
+    known.run_pre_render.ensures.screen known.halves-sprites.ensures.sem known.tiles.is
+    known.pre_render.ensures.sem end_is known.decay.ensures.sem
+
+pub rambo-deferred_step-front-requires-clause-starts {𝓁} :
+  rambo-deferred_step-front-requires-clause-starts-goal {𝓁}
+rambo-deferred_step-front-requires-clause-starts known =
+  let p = known.args.ppu.old in
+  let sized : Sized (shots_of p) =
+    ( known.ranges.ppu-spr-x-length, known.ranges.ppu-spr-active-length
+    , known.ranges.ppu-spr-pat_lo-length, known.ranges.ppu-spr-pat_hi-length
+    ) in
+  subst Starts (sym known.prepare_deferred.ensures.sem)
+    (shift_deferred_starts p known.hit_zero-hit0.result known.requires.starts sized)
+
+pub rambo-deferred_step-after-requires-clause-inside {𝓁} :
+  rambo-deferred_step-after-requires-clause-inside-goal {𝓁}
+rambo-deferred_step-after-requires-clause-inside known =
+  omega (
+    ap (λ (z : Ppu). z.scanline) known.front.ensures.sem.5,
+    ap (λ (z : Ppu). z.scanline) known.prepare_deferred.ensures.sem,
+    known.requires.starts.1)
+
+finish-deferred :
+  {p_prep q_front last : Ppu} {shown v_after : Video}
+  (b : Beat) → Regular b → (l : Look) (p faded : Ppu) (c c_new : Cart) (vid v_new : Video)
+  (over : ℕ) (hit0 : Bool) (px0 : ℕ) (tiles : Bool) (sprites : List Bool) →
+  IsRambo c → Sees l c → DeferredStarts p → b.from ≡ p.dot → p.addr_latch < 256 →
+  Wide p → length p.spr.secondary_oam ≡ 32 → length p.pixel.out ≡ 2 → Sized (shots_of p) →
+  hit0 ≡ hit_zero p → px0 ≡ pixel_zero p → p_prep ≡ shift_deferred hit0 p →
+  Pictured p_prep c q_front → Bytes p_prep c → Painted p_prep.scanline (line_value p_prep c) vid shown →
+  tiles ≡ tiles_high q_front → Halves 8 sprites q_front →
+  Fetched q_front c last → v_after ≡ shown →
+  c_new ≡ line_over_low b tiles (flags sprites) over c →
+  v_new ≡ set_pixel0 v_after px0 →
+  faded ≡ decay_dots (341 - b.from) last →
+  length vid.pixels ≡ 61440 → length shown.pixels ≡ 61440 →
+  ((faded, c_new, v_new) ≡ after_line b over (p, c, vid)) × IsRambo c_new × Sees l c_new
+finish-deferred {p_prep = p_prep} {q_front = q_front} {last = last} {shown = shown} {v_after = v_after}
+    b reg l p faded c c_new vid v_new over hit0 px0 tiles sprites
+    hr sees ds from hlatch wide h32 h2 sized hhit hpx hprep front_sem front_bytes front_scr
+    htiles hsp aft_sem aft_scr hc hput hdec hv1 hv2 =
+  let p' = shift_deferred (hit_zero p) p in
+  let prep_eq : p_prep ≡ p' = hprep ∙ ap (λ h. shift_deferred h p) hhit in
+  let bytes : Bytes p c = subst (λ z. Bytes z c) prep_eq front_bytes in
+  let made = subst (λ z. Pictured z c q_front) prep_eq front_sem in
+  let q = picture_done made.0 made.1 made.2 made.3 p' in
+  let bits = flags sprites in
+  let fetched : Fetched q c last = subst (λ x. Fetched x c last) made.5 aft_sem in
+  let halves : Halves 8 sprites q = subst (λ x. Halves 8 sprites x) made.5 hsp in
+  let painted : Painted 0 (line_value p' c) vid shown =
+    subst (λ y. Painted y (line_value p' c) vid shown) ds.1
+      (subst (λ z. Painted z.scanline (line_value z c) vid shown) prep_eq front_scr) in
+  let all =
+    rambo_deferred_counted b reg l p c vid shown last faded over made.0 made.1 made.2 made.3 bits
+      hr sees ds from hlatch bytes wide h32 h2 sized made.4 fetched halves painted hv1 hv2 hdec in
+  let tiles_eq : tiles_high q ≡ tiles = ap tiles_high (sym made.5) ∙ sym htiles in
+  let board : line_over_low b (tiles_high q) bits over c ≡ c_new =
+    (λ i. line_over_low b (tiles_eq i) bits over c) ∙ sym hc in
+  let after =
+    subst (λ (k : Cart).
+        ((faded, k, set_pixel0 shown (pixel_zero p)) ≡ after_line b over (p, c, vid))
+        × IsRambo k × Sees l k)
+      board all in
+  let vid_eq : v_new ≡ set_pixel0 shown (pixel_zero p) =
+    hput ∙ (λ i. set_pixel0 (aft_scr i) (hpx i)) in
+  ((λ i. (faded, c_new, vid_eq i)) ∙ after.0, after.1, after.2)
+
+pub rambo-deferred_step-returns-clause-sem {𝓁} : rambo-deferred_step-returns-clause-sem-goal {𝓁}
+rambo-deferred_step-returns-clause-sem known =
+  let p = known.args.ppu.old in
+  let wide : Wide p =
+    ( known.ranges.ppu-bg-shift_pat_lo, known.ranges.ppu-bg-shift_pat_hi
+    , known.ranges.ppu-bg-shift_at_lo, known.ranges.ppu-bg-shift_at_hi
+    ) in
+  let sized : Sized (shots_of p) =
+    ( known.ranges.ppu-spr-x-length, known.ranges.ppu-spr-active-length
+    , known.ranges.ppu-spr-pat_lo-length, known.ranges.ppu-spr-pat_hi-length
+    ) in
+  finish-deferred known.args.beat.now known.requires.regular known.args.look.now p known.args.ppu.new
+    known.args.cart.old known.args.cart.new known.args.video.old known.args.video.new known.args.over
+    known.hit_zero-hit0.result known.pixel_zero-pixel0.result known.tiles.result known.halves-sprites.result
+    known.requires.board known.requires.sees known.requires.starts known.requires.from known.ranges.ppu-addr_latch
+    wide known.ranges.ppu-spr-secondary_oam-length known.ranges.ppu-pixel-out-length sized
+    known.hit_zero-hit0.ensures.sem known.pixel_zero-pixel0.ensures.sem known.prepare_deferred.ensures.sem
+    known.front.ensures.sem known.front.ensures.bytes known.front.ensures.screen known.tiles.is
+    known.halves-sprites.ensures.sem known.after.ensures.sem known.after.ensures.screen
+    known.line_low_zero.ensures.sem known.put_pixel0.ensures.sem known.decay.ensures.sem
+    known.ranges.video-pixels-length known.ranges-returned-video.video-pixels-length
