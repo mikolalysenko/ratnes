@@ -1,0 +1,1471 @@
+-- Fast rendering path for Oeka Kids (mapper 96, `src/m96.rt`).
+--
+-- Mapper 96 latches PPU A9 and A8 (`(addr / 256) % 4`) into the 4 KiB lower pattern bank
+-- (`$0000-$0FFF`) whenever the PPU address bus enters `$2000-$2FFF` from outside `$2000-$2FFF`,
+-- keeping `$1000-$1FFF` on bank 3 of the selected 16 KiB outer block. Across any run of whole
+-- visible scanlines that stays inside one vertical nametable quarter (`quarter v = (v / 256) % 4`),
+-- every nametable fetch latches `q = quarter v`, attribute fetches see `aux >= 4` and leave `aux`
+-- unchanged, and pattern fetches clear bit 2 without changing `aux % 4`. All reads therefore agree
+-- with `aux = 4 + q`, and the board finishes with `aux = 4 + q`.
+--
+-- References:
+-- - https://www.nesdev.org/wiki/INES_Mapper_096
+-- - https://www.nesdev.org/wiki/PPU_rendering#Line-by-line_timing
+-- - https://www.nesdev.org/wiki/PPU_scrolling#Y_increment
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.cart.specs.Addressing use bank_offset, ciram_index, read_chr
+from Rattle.cart.specs.Boards use latch_chr_96, latch_header_arrangement, latch_ppu_addr
+from Rattle.cart.specs.Cart use cart_arrangement, cart_ppu_addr, cart_ppu_read_state, cart_ppu_read_val
+from Rattle.cart.specs.Iterate use either
+from Rattle.cart.specs.Tables use
+    four_screens, names_in_vram, names_in_vram_len, pattern_memory, vram_names_inside, vram_names_page
+from Rattle.cart.types use
+    Board, Cart, Mirroring, board-Arrangement as Arrangement, board-latch-Latch as Latch,
+    board-latch-LatchKind as LatchKind
+from Rattle.ppu.specs.Background use at_addr, nt_addr, pt_addr
+from Rattle.ppu.specs.Choice use cond_holds, cond_off, cond_on, elim_bool, eqb_no, eqb_yes, ltb_yes
+from Rattle.ppu.specs.Columns use Column, fetched, nt_addr_small, tile_addr, tile_addr_high
+from Rattle.ppu.specs.Commute use iter_dot, iter_dot_add
+from Rattle.ppu.specs.Counters use Fresh, resets_are, sprites_show
+from Rattle.ppu.specs.Dark use show_dots
+from Rattle.ppu.specs.Ends use asked_at, take_names
+from Rattle.ppu.specs.Evaluation use Found, evaluated, found_on
+from Rattle.ppu.specs.Forget use crossed, found_by, next_crosses
+from Rattle.ppu.specs.Front use Sized
+from Rattle.ppu.specs.Given use
+    GivenFetches, GivenPicture, Patterns, Takes, front_crossed, line_handed, next-small, picture_crossed,
+    row_crossed, seen_as_set
+from Rattle.ppu.specs.Hears use Small, found_small, sprite-low, tile-high-low, tile-low
+from Rattle.ppu.specs.Jump use lines, lines_and_one
+from Rattle.ppu.specs.Levels use sprite_in_row
+from Rattle.ppu.specs.Line use
+    at_start, end_row, fetches_done, has_row, leave_pixels, load_sprites, next_start, picture_done,
+    show_first, spend_shots, start_is_fresh, start_is_ready
+from Rattle.ppu.specs.Loads use color_in, entry_byte, entry_of, sprite_addr, sprite_row
+from Rattle.ppu.specs.Many use settled
+from Rattle.ppu.specs.ManyLines use TakesMany
+from Rattle.ppu.specs.Palette use grey, pack_pixel, read_color
+from Rattle.ppu.specs.Pipeline use show_dots_same
+from Rattle.ppu.specs.Pixel use is_border_pixel
+from Rattle.ppu.specs.Plain use column_read, first_read
+from Rattle.ppu.specs.Scroll use down_small, line_v, lines_small, lines_v, turn_small, turned_v
+from Rattle.ppu.specs.Shown use line_shown
+from Rattle.ppu.specs.Sprites use spr_restart_secondary, spr_show_secondary, sprite_pattern_addr
+from Rattle.ppu.specs.Tiles use
+    Bytes, Row, Tile, Wide, line_dot, line_image, line_value, mix, right_of, right_rows, right_small,
+    right_zero, row_tile, settled_shows, sprites_on, strikes, tile_of, tile_pixel, tile_read, with_columns
+from Rattle.ppu.specs.Timing use increment_y_v
+from Rattle.ppu.specs.Units use chip_settled, horizontal_v, raise, shots_of, with_shots
+from Rattle.ppu.specs.Varied use
+    BringsLoads, BringsPicture, Brought, GivenRow, Real, Sight, TakesGiven, column_from, columns_cart,
+    columns_cart_next, columns_cart_none, dot_by, given_tile, line_read, sight, sprite_fetch, sprites_cart,
+    sprites_cart_next, sprites_cart_none, strikes_by, value_by
+from Rattle.ppu.specs.VariedLines use
+    ColOracle, RealCol, SprOracle, TakesManyBy, col_row, fetches_patterns_same, line_place,
+    lines_and_one_by, lines_by_stands, lines_ppu_by, lines_ppu_suc, lines_ppu_zero, lines_video_by,
+    lines_video_suc, lines_video_zero, spr_hi, spr_hi_at, spr_lo, spr_lo_at, spr_patterns, step_ppu_by,
+    step_video_by, takes_given_by
+from Rattle.ppu.specs.Whole use drawn_line, drawn_next, plain_rest
+from Rattle.ppu.types use Ppu, Video
+from Rattle.quick.specs.Draw use Painted
+from Rattle.quick.specs.Line use Fetched, Starts
+from Rattle.quick.specs.Look use Sees, away, in_ram, name_place, pattern_in, pattern_place, tables_in
+from Rattle.quick.types use look-Look as Look
+from RattleGenerated.Prelude use
+    Bool, List, [], bit_and, bit_or, bit_xor, cond, eqb, false, leb, length, ltb, not, refl, true, ◌&&◌,
+    ◌∷◌, ◌≡◌, ◌⊎◌, ◌||◌
+from native.Bits use
+    bit_and-le_left, bit_and-le_right, bit_and-two-pow-sub-one, bit_and-zero, bit_and_run,
+    bit_or-div-two-pow, bit_or-eq-add, bit_or-lt-two-pow, bit_or_assoc, bit_or_comm, mul-two-pow-bit_or
+from native.Bool use
+    eqb-eq-false_iff, eqb-eq-true_iff, leb-eq-false_iff, leb-eq-true_iff, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use get_or, set
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Logic use inl, inr
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ============================================================================
+-- Board state, quarter room, and `Look` construction
+-- ============================================================================
+
+-- That `c` is an Oeka Kids (mapper 96) cartridge.
+-- https://www.nesdev.org/wiki/INES_Mapper_096
+abbrev pub IsM96 : Cart → Type 0
+IsM96 c = (b : Latch) × (c.board ≡ Board.Latch b) × (b.kind ≡ LatchKind.M96)
+
+-- That `c` is a mapper 96 cartridge whose pattern memory is whole 4 KiB pages fitting in 32 bits.
+abbrev pub M96Paged : Cart → Type 0
+M96Paged c =
+  IsM96 c
+  × (0 < length (pattern_memory c))
+  × (length (pattern_memory c) % 4096 ≡ 0)
+  × (length (pattern_memory c) < 4294967296)
+
+-- Mapper 96's 4 KiB pattern bank at `addr`.
+abbrev pub m96_chr_bank : Cart → ℕ → ℕ
+m96_chr_bank c addr = elim c.board [ Board.Latch b ↦ latch_chr_96 b addr | _ ↦ 0 ]
+
+-- `c` with mapper 96's `aux` register set to `aux`.
+abbrev pub cart96_with : Cart → ℕ → Cart
+cart96_with c aux =
+  record c { board = elim c.board [ Board.Latch b ↦ Board.Latch (record b { aux = aux }) | other ↦ other ] }
+
+-- Canonical mapper 96 cart built from `c`, latch `b`, and `aux`.
+abbrev c96 : Cart → Latch → ℕ → Cart
+c96 c b aux = record c { board = Board.Latch (record b { kind = LatchKind.M96; aux = aux }) }
+
+c96-eq : (c : Cart) (h : IsM96 c) → c ≡ c96 c h.0 h.0.aux
+c96-eq c h = λ i. record c { board = (h.1 ∙ (λ j. Board.Latch (record h.0 { kind = h.2 j }))) i }
+
+c96-with : (c : Cart) (h : IsM96 c) (aux : ℕ) → cart96_with c aux ≡ c96 c h.0 aux
+c96-with c h aux = ap (λ (x : Cart). cart96_with x aux) (c96-eq c h)
+
+pub is_m96_with : (c : Cart) (aux : ℕ) → IsM96 c → IsM96 (cart96_with c aux)
+is_m96_with c aux h = (record h.0 { kind = LatchKind.M96; aux = aux }, ap (λ (x : Cart). x.board) (c96-with c h aux), refl)
+
+pub m96_paged_with : (c : Cart) (aux : ℕ) → M96Paged c → M96Paged (cart96_with c aux)
+m96_paged_with c aux h = (is_m96_with c aux h.0, h.1, h.2, h.3)
+
+-- Vertical nametable quarter of scroll register `v` (PPU A9:A8 = `(v >> 8) & 3`).
+-- https://www.nesdev.org/wiki/INES_Mapper_096
+abbrev pub quarter : ℕ → ℕ
+quarter v = v / 256 % 4
+
+-- Last coarse Y row of the current nametable quarter before a quarter boundary or vertical wrap.
+abbrev last_row_of : ℕ → ℕ
+last_row_of cy = cond (ltb cy 24) (cy / 8 * 8 + 7) (cond (leb cy 29) 29 31)
+
+-- Number of whole visible scanlines from `v` that stay inside the same nametable quarter,
+-- including dot 257's vertical increment on each line.
+abbrev pub quarter_room_spec : ℕ → ℕ
+quarter_room_spec v =
+  let cy = v / 32 % 32 in
+  let fy = v / 4096 % 8 in
+  (last_row_of cy - cy) * 8 + (7 - fy)
+
+-- Postcondition of `m96::draw_quarter`.
+abbrev pub M96Done : ℕ → Ppu → Cart → Video → Ppu → Video → Type 0
+M96Done n p c_hi v q w =
+  (c0 : Cart) → IsM96 c0 → c_hi ≡ cart96_with c0 (4 + quarter p.v)
+  → (q, c_hi, w) ≡ iter_dot n p c0 v
+
+-- ---- 4 KiB bank offset and `Look` soundness for mapper 96 ----
+
+bank-div-4k : (len : ℕ) → 0 < len → len % 4096 ≡ 0 → eqb (len / 4096) 0 ≡ false
+bank-div-4k len pos whole =
+  let gt : 0 < len / 4096 = omega (pos, whole) in
+  grind (gt)
+
+pub bank_offset_4k_room :
+  (len bank : ℕ) → 0 < len → len % 4096 ≡ 0 → bank_offset len 4096 bank 0 + 4096 ≤ len
+bank_offset_4k_room len bank pos whole =
+  let nz : eqb (len / 4096) 0 ≡ false = bank-div-4k len pos whole in
+  let k = bank % (len / 4096) in
+  let hk : k < len / 4096 = mod-lt bank (omega (pos, whole)) in
+  let b0 : bit_and 0 4095 ≡ 0 = refl in
+  let small : k * 4096 + 0 < len = omega (hk, whole) in
+  let eq : bank_offset len 4096 bank 0 ≡ k * 4096 =
+    ap (λ (t : Bool). cond t (0 % len) ((k * 4096 + 0) % len)) nz ∙ mod-eq_of_lt small ∙ omega in
+  omega (eq, hk, whole)
+
+bank-offset-4k-at :
+  (len bank a : ℕ) → 0 < len → len % 4096 ≡ 0 →
+  bank_offset len 4096 bank a ≡ bank_offset len 4096 bank 0 + a % 4096
+bank-offset-4k-at len bank a pos whole =
+  let nz : eqb (len / 4096) 0 ≡ false = bank-div-4k len pos whole in
+  let k = bank % (len / 4096) in
+  let hk : k < len / 4096 = mod-lt bank (omega (pos, whole)) in
+  let ma : bit_and a 4095 ≡ a % 4096 = bit_and-two-pow-sub-one 12 a in
+  let small_a : k * 4096 + a % 4096 < len = omega (hk, whole) in
+  let small_0 : k * 4096 < len = omega (hk, whole) in
+  let lhs : bank_offset len 4096 bank a ≡ k * 4096 + a % 4096 =
+    ap (λ (t : Bool). cond t (a % len) ((k * 4096 + bit_and a 4095) % len)) nz
+    ∙ ap (λ (x : ℕ). (k * 4096 + x) % len) ma
+    ∙ mod-eq_of_lt small_a in
+  let rhs : bank_offset len 4096 bank 0 ≡ k * 4096 =
+    ap (λ (t : Bool). cond t (0 % len) ((k * 4096 + 0) % len)) nz
+    ∙ ap (λ (x : ℕ). x % len) omega
+    ∙ mod-eq_of_lt small_0 in
+  lhs ∙ ap (λ (x : ℕ). x + a % 4096) (sym rhs)
+
+read-chr-mem :
+  (chr chr_ram : List ℕ) (unit bank a : ℕ) →
+  let m = cond (eqb (length chr) 0) chr_ram chr in
+  0 < length m →
+  read_chr chr chr_ram unit bank a ≡ get_or m (bank_offset (length m) unit bank a) 0
+read-chr-mem chr chr_ram unit bank a =
+  elim (eqb (length chr) 0) as (λ (none : Bool).
+    let m = cond none chr_ram chr in
+    0 < length m →
+    cond none
+      (cond (eqb (length chr_ram) 0) (bit_and a 255) (get_or chr_ram (bank_offset (length chr_ram) unit bank a) 0))
+      (get_or chr (bank_offset (length chr) unit bank a) 0)
+    ≡ get_or m (bank_offset (length m) unit bank a) 0) [
+    true ↦ λ some.
+      let nz : eqb (length chr_ram) 0 ≡ false = grind (some) in
+      ap (λ (t : Bool). cond t (bit_and a 255) (get_or chr_ram (bank_offset (length chr_ram) unit bank a) 0)) nz
+    | false ↦ λ _. refl
+  ]
+
+eight-const : {A : Type 0} (x d : A) (i : ℕ) → i < 8 → get_or (x ∷ x ∷ x ∷ x ∷ x ∷ x ∷ x ∷ x ∷ []) i d ≡ x
+eight-const _ _ zero _ = refl
+eight-const _ _ (suc zero) _ = refl
+eight-const _ _ (suc (suc zero)) _ = refl
+eight-const _ _ (suc (suc (suc zero))) _ = refl
+eight-const _ _ (suc (suc (suc (suc zero)))) _ = refl
+eight-const _ _ (suc (suc (suc (suc (suc zero))))) _ = refl
+eight-const _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+eight-const _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+eight-const _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) h = absurd (omega (h))
+
+four-false : (i : ℕ) → i < 4 → get_or (false ∷ false ∷ false ∷ false ∷ []) i false ≡ false
+four-false zero _ = refl
+four-false (suc zero) _ = refl
+four-false (suc (suc zero)) _ = refl
+four-false (suc (suc (suc zero))) _ = refl
+four-false (suc (suc (suc (suc _)))) h = absurd (omega (h))
+
+chr-slot-at :
+  (p0 p1 i : ℕ) → i < 8 →
+  get_or (p0 ∷ (p0 + 1024) ∷ (p0 + 2048) ∷ (p0 + 3072) ∷ p1 ∷ (p1 + 1024) ∷ (p1 + 2048) ∷ (p1 + 3072) ∷ []) i 0
+    ≡ cond (ltb i 4) (p0 + i * 1024) (p1 + (i - 4) * 1024)
+chr-slot-at _ _ zero _ = omega
+chr-slot-at _ _ (suc zero) _ = omega
+chr-slot-at _ _ (suc (suc zero)) _ = omega
+chr-slot-at _ _ (suc (suc (suc zero))) _ = omega
+chr-slot-at _ _ (suc (suc (suc (suc zero)))) _ = omega
+chr-slot-at _ _ (suc (suc (suc (suc (suc zero))))) _ = omega
+chr-slot-at _ _ (suc (suc (suc (suc (suc (suc zero)))))) _ = omega
+chr-slot-at _ _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = omega
+chr-slot-at _ _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) h = absurd (omega (h))
+
+eight-names :
+  (f : ℕ → ℕ) (i : ℕ) → i < 8 →
+  get_or (f 8192 ∷ f 9216 ∷ f 10240 ∷ f 11264 ∷ f 12288 ∷ f 13312 ∷ f 14336 ∷ f 15360 ∷ []) i 0
+    ≡ f (8192 + i * 1024)
+eight-names _ zero _ = refl
+eight-names _ (suc zero) _ = refl
+eight-names _ (suc (suc zero)) _ = refl
+eight-names _ (suc (suc (suc zero))) _ = refl
+eight-names _ (suc (suc (suc (suc zero)))) _ = refl
+eight-names _ (suc (suc (suc (suc (suc zero))))) _ = refl
+eight-names _ (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+eight-names _ (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+eight-names _ (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) h = absurd (omega (h))
+
+ciram-page :
+  (way : Arrangement) (a : ℕ) →
+  ciram_index way a ≡ ciram_index way (8192 + a / 1024 % 8 * 1024) + a % 1024
+ciram-page way a =
+  let n : ℕ = a / 1024 % 4 in
+  let first : ℕ = 8192 + a / 1024 % 8 * 1024 in
+  let slot : first / 1024 % 4 ≡ n = omega in
+  let start : first % 1024 ≡ 0 = omega in
+  let split : (s : Bool) → cond s (a % 1024) (1024 + a % 1024) ≡ cond s 0 1024 + a % 1024 =
+    λ s. elim s as (λ s. cond s (a % 1024) (1024 + a % 1024) ≡ cond s 0 1024 + a % 1024) [
+      true ↦ omega | false ↦ omega
+    ] in
+  elim way as (λ way. ciram_index way a ≡ ciram_index way first + a % 1024) [
+    Arrangement.Horizontal ↦ rw (slot, start) (split (ltb n 2))
+    | Arrangement.Vertical ↦ rw (slot, start) (split (eqb (n % 2) 0))
+    | Arrangement.SingleLower ↦ rw (start) omega
+    | Arrangement.SingleUpper ↦ rw (start) omega
+    | Arrangement.FourScreen ↦ rw (slot, start) (split (eqb (n % 2) 0))
+  ]
+
+ciram-page-inside : (way : Arrangement) (n : ℕ) → ciram_index way (8192 + n * 1024) + 1023 < 2048
+ciram-page-inside way n =
+  let first : ℕ = 8192 + n * 1024 in
+  let start : first % 1024 ≡ 0 = omega in
+  let either-one : (s : Bool) → cond s 0 1024 + 1023 < 2048 = λ s.
+    elim s as (λ s. cond s 0 1024 + 1023 < 2048) [ true ↦ omega | false ↦ omega ] in
+  elim way as (λ way. ciram_index way first + 1023 < 2048) [
+    Arrangement.Horizontal ↦ rw (start) (either-one (ltb (first / 1024 % 4) 2))
+    | Arrangement.Vertical ↦ rw (start) (either-one (eqb (first / 1024 % 4 % 2) 0))
+    | Arrangement.SingleLower ↦ rw (start) omega
+    | Arrangement.SingleUpper ↦ rw (start) omega
+    | Arrangement.FourScreen ↦ rw (start) (either-one (eqb (first / 1024 % 4 % 2) 0))
+  ]
+
+vram-or-ciram-sel :
+  (m : Mirroring) (vram ciram : List ℕ) (a j : ℕ) →
+  cond (elim m [ Mirroring.FourScreen ↦ leb 4096 (length vram) | _ ↦ false ])
+    (get_or vram (bit_and a 4095) 0) (get_or ciram j 0)
+  ≡ get_or (cond (elim m [ Mirroring.FourScreen ↦ true | _ ↦ false ] && leb 4096 (length vram)) vram ciram)
+      (cond (elim m [ Mirroring.FourScreen ↦ true | _ ↦ false ] && leb 4096 (length vram)) (bit_and a 4095) j) 0
+vram-or-ciram-sel Mirroring.Horizontal _ _ _ _ = refl
+vram-or-ciram-sel Mirroring.Vertical _ _ _ _ = refl
+vram-or-ciram-sel Mirroring.FourScreen vram ciram a j =
+  elim (leb 4096 (length vram)) as (λ (t : Bool).
+    cond t (get_or vram (bit_and a 4095) 0) (get_or ciram j 0)
+    ≡ get_or (cond t vram ciram) (cond t (bit_and a 4095) j) 0) [
+    true ↦ refl | false ↦ refl
+  ]
+
+-- `look::m96_find` produces a valid `Look` (`Sees l c`) for any `M96Paged c`.
+pub m96_look_sees :
+  (c : Cart) (p0 p1 : ℕ) (l : Look) → M96Paged c →
+  p0 ≡ bank_offset (length (pattern_memory c)) 4096 (m96_chr_bank c 0) 0 →
+  p1 ≡ bank_offset (length (pattern_memory c)) 4096 (m96_chr_bank c 4096) 0 →
+  let way = cart_arrangement c in
+  let vram = names_in_vram c in
+  let ram = eqb (length c.rom.chr) 0 in
+  let np : ℕ → ℕ = λ a. cond vram (bit_and a 4095) (ciram_index way a) in
+  (l.chr ≡ p0 ∷ (p0 + 1024) ∷ (p0 + 2048) ∷ (p0 + 3072) ∷ p1 ∷ (p1 + 1024) ∷ (p1 + 2048) ∷ (p1 + 3072) ∷ []) →
+  (l.names ≡ np 8192 ∷ np 9216 ∷ np 10240 ∷ np 11264 ∷ np 12288 ∷ np 13312 ∷ np 14336 ∷ np 15360 ∷ []) →
+  (l.outside ≡ false ∷ false ∷ false ∷ false ∷ []) →
+  (l.chr_ram ≡ ram ∷ ram ∷ ram ∷ ram ∷ ram ∷ ram ∷ ram ∷ ram ∷ []) →
+  (l.ram ≡ ram) → (l.mixed ≡ false) → (l.vram ≡ vram) →
+  Sees l c
+m96_look_sees c p0 p1 l paged hp0 hp1 hchr hnames hout hram_arr hram _ hvram =
+  let h96 = paged.0 in
+  let m = pattern_memory c in
+  let len = length m in
+  let pos : 0 < len = paged.1 in
+  let whole : len % 4096 ≡ 0 = paged.2 in
+  let ram = eqb (length c.rom.chr) 0 in
+  let way = cart_arrangement c in
+  let vram = names_in_vram c in
+  let np : ℕ → ℕ = λ a. cond vram (bit_and a 4095) (ciram_index way a) in
+  let b0 = m96_chr_bank c 0 in
+  let b1 = m96_chr_bank c 4096 in
+  let room0 : p0 + 4096 ≤ len = subst (λ x. x + 4096 ≤ len) (sym hp0) (bank_offset_4k_room len b0 pos whole) in
+  let room1 : p1 + 4096 ≤ len = subst (λ x. x + 4096 ≤ len) (sym hp1) (bank_offset_4k_room len b1 pos whole) in
+  let in_ram_eq : (a : ℕ) → in_ram l a ≡ ram = λ a.
+    ap (λ (xs : List Bool). get_or xs (a / 1024 % 8) false) hram_arr ∙ eight-const ram false (a / 1024 % 8) omega in
+  let pat_mem : (a : ℕ) → pattern_in l c a ≡ m = λ a.
+    ap (λ (t : Bool). cond t c.chr_ram c.rom.chr) (in_ram_eq a) in
+  let away_false : (a : ℕ) → away l a ≡ false = λ a.
+    ap (λ (xs : List Bool). get_or xs (a / 1024 % 4) false) hout ∙ four-false (a / 1024 % 4) omega in
+  let names_at : (i : ℕ) → i < 8 → get_or l.names i 0 ≡ np (8192 + i * 1024) = λ i hi.
+    ap (λ (xs : List ℕ). get_or xs i 0) hnames ∙ eight-names np i hi in
+  let c_eq : c ≡ c96 c h96.0 h96.0.aux = c96-eq c h96 in
+  let b_lat : Latch = record h96.0 { kind = LatchKind.M96; aux = h96.0.aux } in
+  ( hram
+  , λ a.
+      let i = a / 1024 % 8 in
+      let slot : get_or l.chr i 0 ≡ cond (ltb i 4) (p0 + i * 1024) (p1 + (i - 4) * 1024) =
+        ap (λ (xs : List ℕ). get_or xs i 0) hchr ∙ chr-slot-at p0 p1 i omega in
+      let bound : pattern_place l a < len =
+        elim_bool (ltb i 4)
+          (λ e.
+            let lo : i < 4 = (ltb-eq-true_iff i 4).0 e in
+            let s : get_or l.chr i 0 ≡ p0 + i * 1024 =
+              slot ∙ cond_on (ltb i 4) (p0 + i * 1024) (p1 + (i - 4) * 1024) e in
+            omega (s, lo, room0))
+          (λ e.
+            let hi : 4 ≤ i = (ltb-eq-false_iff i 4).0 e in
+            let s : get_or l.chr i 0 ≡ p1 + (i - 4) * 1024 =
+              slot ∙ cond_off (ltb i 4) (p0 + i * 1024) (p1 + (i - 4) * 1024) e in
+            omega (s, hi, room1)) in
+      subst (λ (xs : List ℕ). pattern_place l a < length xs) (sym (pat_mem a)) bound
+  , λ a ciram ha.
+      let m14 : bit_and a 16383 ≡ a = bit_and-two-pow-sub-one 14 a ∙ omega (ha) in
+      let lt8 : ltb a 8192 ≡ true = ltb_yes a 8192 ha in
+      let read0 : cart_ppu_read_val c a ciram ≡ read_chr c.rom.chr c.chr_ram 4096 (latch_chr_96 b_lat a) a =
+        ap (λ (x : Cart). cart_ppu_read_val x a ciram) c_eq
+        ∙ (λ k. cond (ltb (m14 k) 8192)
+            (read_chr c.rom.chr c.chr_ram 4096 (latch_chr_96 b_lat (m14 k)) (m14 k))
+            (cond (elim c.rom.header.mirroring [ Mirroring.FourScreen ↦ leb 4096 (length c.vram) | _ ↦ false ])
+              (get_or c.vram (bit_and (m14 k) 4095) 0)
+              (get_or ciram (ciram_index (latch_header_arrangement c.rom.header.mirroring) (m14 k)) 0)))
+        ∙ cond_on (ltb a 8192) _ _ lt8 in
+      let b0_eq : latch_chr_96 b_lat 0 ≡ b0 = sym (ap (λ (x : Cart). m96_chr_bank x 0) c_eq) in
+      let b1_eq : latch_chr_96 b_lat 4096 ≡ b1 = sym (ap (λ (x : Cart). m96_chr_bank x 4096) c_eq) in
+      let i = a / 1024 % 8 in
+      let slot : get_or l.chr i 0 ≡ cond (ltb i 4) (p0 + i * 1024) (p1 + (i - 4) * 1024) =
+        ap (λ (xs : List ℕ). get_or xs i 0) hchr ∙ chr-slot-at p0 p1 i omega in
+      let place_eq : bank_offset len 4096 (latch_chr_96 b_lat a) a ≡ pattern_place l a =
+        elim_bool (ltb a 4096)
+          (λ e.
+            let lo : a < 4096 = (ltb-eq-true_iff a 4096).0 e in
+            let ilo : ltb i 4 ≡ true = ltb_yes i 4 (omega (lo)) in
+            let s : get_or l.chr i 0 ≡ p0 + i * 1024 =
+              slot ∙ cond_on (ltb i 4) (p0 + i * 1024) (p1 + (i - 4) * 1024) ilo in
+            let bk : latch_chr_96 b_lat a ≡ b0 =
+              cond_on (ltb a 4096) (bit_or (bit_and b_lat.reg 4) (b_lat.aux % 4)) (bit_or (bit_and b_lat.reg 4) 3) e
+              ∙ b0_eq in
+            ap (λ bk1. bank_offset len 4096 bk1 a) bk
+            ∙ bank-offset-4k-at len b0 a pos whole
+            ∙ ap (λ x. x + a % 4096) (sym hp0)
+            ∙ omega (s, lo))
+          (λ e.
+            let hi : 4096 ≤ a = (ltb-eq-false_iff a 4096).0 e in
+            let ihi : ltb i 4 ≡ false = (ltb-eq-false_iff i 4).1 (omega (hi, ha)) in
+            let s : get_or l.chr i 0 ≡ p1 + (i - 4) * 1024 =
+              slot ∙ cond_off (ltb i 4) (p0 + i * 1024) (p1 + (i - 4) * 1024) ihi in
+            let bk : latch_chr_96 b_lat a ≡ b1 =
+              cond_off (ltb a 4096) (bit_or (bit_and b_lat.reg 4) (b_lat.aux % 4)) (bit_or (bit_and b_lat.reg 4) 3) e
+              ∙ b1_eq in
+            ap (λ bk1. bank_offset len 4096 bk1 a) bk
+            ∙ bank-offset-4k-at len b1 a pos whole
+            ∙ ap (λ x. x + a % 4096) (sym hp1)
+            ∙ omega (s, hi, ha)) in
+      read0
+      ∙ read-chr-mem c.rom.chr c.chr_ram 4096 (latch_chr_96 b_lat a) a pos
+      ∙ (λ k. get_or (sym (pat_mem a) k) (place_eq k) 0)
+  , λ a ciram long.
+      let i = a / 1024 % 8 in
+      let first = 8192 + i * 1024 in
+      let tbl : tables_in l c ciram a ≡ cond vram c.vram ciram =
+        (λ k. cond (hvram k) c.vram (cond (away_false a k) m ciram)) in
+      elim (either vram) [
+        inl has ↦
+          let at : get_or l.names i 0 ≡ bit_and first 4095 =
+            names_at i omega ∙ ap (λ (t : Bool). cond t (bit_and first 4095) (ciram_index way first)) has in
+          let sz : length (tables_in l c ciram a) ≡ length c.vram =
+            ap length (tbl ∙ ap (λ (t : Bool). cond t c.vram ciram) has) in
+          omega (at, sz, vram_names_inside i, names_in_vram_len c has)
+        | inr off ↦
+          let at : get_or l.names i 0 ≡ ciram_index way first =
+            names_at i omega ∙ ap (λ (t : Bool). cond t (bit_and first 4095) (ciram_index way first)) off in
+          let sz : length (tables_in l c ciram a) ≡ 2048 =
+            ap length (tbl ∙ ap (λ (t : Bool). cond t c.vram ciram) off) ∙ long in
+          omega (at, sz, ciram-page-inside way i)
+      ]
+  , λ a ciram low high.
+      let m14 : bit_and a 16383 ≡ a = bit_and-two-pow-sub-one 14 a ∙ omega (high) in
+      let ge8 : ltb a 8192 ≡ false = (ltb-eq-false_iff a 8192).1 low in
+      let way_eq : latch_header_arrangement c.rom.header.mirroring ≡ way =
+        sym (ap cart_arrangement c_eq) in
+      let vram_eq : (four_screens c && leb 4096 (length c.vram)) ≡ vram =
+        sym (ap names_in_vram c_eq) in
+      let read0 :
+          cart_ppu_read_val c a ciram
+            ≡ get_or (cond vram c.vram ciram) (cond vram (bit_and a 4095) (ciram_index way a)) 0 =
+        ap (λ (x : Cart). cart_ppu_read_val x a ciram) c_eq
+        ∙ (λ k. cond (ltb (m14 k) 8192)
+            (read_chr c.rom.chr c.chr_ram 4096 (latch_chr_96 b_lat (m14 k)) (m14 k))
+            (cond (elim c.rom.header.mirroring [ Mirroring.FourScreen ↦ leb 4096 (length c.vram) | _ ↦ false ])
+              (get_or c.vram (bit_and (m14 k) 4095) 0)
+              (get_or ciram (ciram_index (way_eq k) (m14 k)) 0)))
+        ∙ cond_off (ltb a 8192) _ _ ge8
+        ∙ vram-or-ciram-sel c.rom.header.mirroring c.vram ciram a (ciram_index way a)
+        ∙ (λ k. get_or (cond (vram_eq k) c.vram ciram) (cond (vram_eq k) (bit_and a 4095) (ciram_index way a)) 0) in
+      let i = a / 1024 % 8 in
+      let first = 8192 + i * 1024 in
+      let place : cond vram (bit_and a 4095) (ciram_index way a) ≡ name_place l a =
+        elim (either vram) [
+          inl has ↦
+            ap (λ (t : Bool). cond t (bit_and a 4095) (ciram_index way a)) has
+            ∙ vram_names_page a
+            ∙ ap (λ x. x + a % 1024)
+                (sym (ap (λ (t : Bool). cond t (bit_and first 4095) (ciram_index way first)) has)
+                 ∙ sym (names_at i omega))
+          | inr off ↦
+            ap (λ (t : Bool). cond t (bit_and a 4095) (ciram_index way a)) off
+            ∙ ciram-page way a
+            ∙ ap (λ x. x + a % 1024)
+                (sym (ap (λ (t : Bool). cond t (bit_and first 4095) (ciram_index way first)) off)
+                 ∙ sym (names_at i omega))
+        ] in
+      let tbl : cond vram c.vram ciram ≡ tables_in l c ciram a =
+        λ k. cond (sym hvram k) c.vram (cond (sym (away_false a) k) m ciram) in
+      read0 ∙ (λ k. get_or (tbl k) (place k) 0)
+  , λ _ a. pat_mem a
+  )
+
+-- ============================================================================
+-- Quarter constancy across scrolling
+-- ============================================================================
+
+quarter-right : (v k : ℕ) → v < 32768 → quarter (right_of v k) ≡ quarter v
+quarter-right v k hv =
+  let r = right_rows v k hv in
+  omega (r.1)
+
+below-two : (P : ℕ → Type 0) → P 0 → P 1 → (h : ℕ) → h < 2 → P h
+below-two _ p _ zero _ = p
+below-two _ _ p (suc zero) _ = p
+below-two _ _ _ (suc (suc _)) h = absurd (omega (h))
+
+horizontal-rows :
+  (t v : ℕ) → v < 32768 →
+  let u = horizontal_v t v in (u / 2048 ≡ v / 2048) × (u / 32 % 32 ≡ v / 32 % 32)
+horizontal-rows t v hv =
+  let r = v / 2048 in
+  let y = v / 32 % 32 in
+  let x = t % 32 in
+  let h = t / 1024 % 2 in
+  let rows = r * 64 + y in
+  let w = rows * 32 + x in
+  let e1 : bit_and v 64480 ≡ r * 2048 + y * 32 =
+    omega (bit_and_run v 64480, bit_and_run v 63488, bit_and-zero v, hv) in
+  let e2 : bit_and t 1055 ≡ h * 1024 + x = omega (bit_and_run t 1055, bit_and_run t 1024, bit_and-zero t) in
+  let e3 : bit_or (h * 1024) x ≡ h * 1024 + x = mul-two-pow-bit_or 10 h x omega in
+  let e4 : bit_and t 1055 ≡ bit_or x (h * 1024) = e2 ∙ sym e3 ∙ bit_or_comm (h * 1024) x in
+  let e5 : bit_or (rows * 32) x ≡ w = mul-two-pow-bit_or 5 rows x omega in
+  let one : bit_and w 1024 ≡ 0 = omega (bit_and_run w 1024, bit_and-zero w) in
+  let apart : bit_and w (h * 1024) ≡ 0 =
+    below-two (λ k. bit_and w (k * 1024) ≡ 0) (bit_and-zero w) one h omega in
+  let e0 : r * 2048 + y * 32 ≡ rows * 32 = omega in
+  let is : horizontal_v t v ≡ r * 2048 + y * 32 + x + h * 1024 =
+    (λ i. bit_or (e1 i) (e4 i))
+    ∙ sym (bit_or_assoc (r * 2048 + y * 32) x (h * 1024))
+    ∙ ap (λ z. bit_or (bit_or z x) (h * 1024)) e0
+    ∙ ap (λ z. bit_or z (h * 1024)) e5
+    ∙ bit_or-eq-add w (h * 1024) apart
+    ∙ omega in
+  (omega (is), omega (is))
+
+quarter-by-rows :
+  (a b : ℕ) → a / 2048 ≡ b / 2048 → a / 32 % 32 ≡ b / 32 % 32 →
+  (quarter a ≡ quarter b) × (quarter_room_spec a ≡ quarter_room_spec b)
+quarter-by-rows a b hr hy =
+  let fy : a / 4096 % 8 ≡ b / 4096 % 8 = omega (hr) in
+  (omega (hy), (λ i. (last_row_of (hy i) - hy i) * 8 + (7 - fy i)))
+
+replaced-row :
+  (c y : ℕ) → c < 4096 → y < 32 →
+  bit_or (bit_and c 64543) ((y * 32) % 65536) ≡ c / 1024 * 1024 + y * 32 + c % 32
+replaced-row c y hc hy =
+  let x = c % 32 in
+  let h = c / 1024 in
+  let e1 : bit_and c 64543 ≡ h * 1024 + x =
+    omega (bit_and_run c 64543, bit_and_run c 64512, bit_and-zero c, hc) in
+  let e2 : bit_or (h * 1024) x ≡ h * 1024 + x = mul-two-pow-bit_or 10 h x omega in
+  let e3 : (y * 32) % 65536 ≡ y * 32 = omega (hy) in
+  let e4 : bit_or x (y * 32) ≡ y * 32 + x = bit_or_comm x (y * 32) ∙ mul-two-pow-bit_or 5 y x omega in
+  let rest : y * 32 + x < 1024 = omega (hy) in
+  (λ i. bit_or ((e1 ∙ sym e2) i) (e3 i))
+  ∙ bit_or_assoc (h * 1024) x (y * 32)
+  ∙ ap (bit_or (h * 1024)) e4
+  ∙ mul-two-pow-bit_or 10 h (y * 32 + x) rest
+  ∙ omega
+
+-- Within a quarter (`cy < last_row_of cy`), incrementing `cy` stays inside the quarter and avoids 29 and 31.
+cy-step :
+  (cy : ℕ) → cy < 32 → cy < last_row_of cy →
+  (cy + 1 < 32) × ((cy + 1) / 8 ≡ cy / 8) × (last_row_of (cy + 1) ≡ last_row_of cy)
+    × (eqb cy 29 ≡ false) × (eqb cy 31 ≡ false)
+cy-step cy h32 hlt =
+  elim_bool (ltb cy 24)
+    (λ e24.
+      let c24 : cy < 24 = (ltb-eq-true_iff cy 24).0 e24 in
+      let lr : last_row_of cy ≡ cy / 8 * 8 + 7 = cond_on (ltb cy 24) _ _ e24 in
+      let c24' : ltb (cy + 1) 24 ≡ true = ltb_yes (cy + 1) 24 (omega (c24, lr, hlt)) in
+      let lr' : last_row_of (cy + 1) ≡ (cy + 1) / 8 * 8 + 7 = cond_on (ltb (cy + 1) 24) _ _ c24' in
+      (omega (c24), omega (c24, lr, hlt), lr' ∙ omega (c24, lr, hlt) ∙ sym lr,
+       eqb_no cy 29 (λ e. omega (e, c24)), eqb_no cy 31 (λ e. omega (e, c24))))
+    (λ e24.
+      let ge24 : 24 ≤ cy = (ltb-eq-false_iff cy 24).0 e24 in
+      let ge24' : ltb (cy + 1) 24 ≡ false = (ltb-eq-false_iff (cy + 1) 24).1 (omega (ge24)) in
+      elim_bool (leb cy 29)
+        (λ e29.
+          let le29 : cy ≤ 29 = (leb-eq-true_iff cy 29).0 e29 in
+          let lr : last_row_of cy ≡ 29 =
+            cond_off (ltb cy 24) _ _ e24 ∙ cond_on (leb cy 29) 29 31 e29 in
+          let lt29 : cy < 29 = omega (hlt, lr) in
+          let le29' : leb (cy + 1) 29 ≡ true = (leb-eq-true_iff (cy + 1) 29).1 (omega (lt29)) in
+          let lr' : last_row_of (cy + 1) ≡ 29 =
+            cond_off (ltb (cy + 1) 24) _ _ ge24' ∙ cond_on (leb (cy + 1) 29) 29 31 le29' in
+          (omega (lt29), omega (ge24, lt29), lr' ∙ sym lr,
+           eqb_no cy 29 (λ e. omega (e, lt29)), eqb_no cy 31 (λ e. omega (e, lt29))))
+        (λ e29.
+          let gt29 : 30 ≤ cy = omega ((leb-eq-false_iff cy 29).0 e29) in
+          let lr : last_row_of cy ≡ 31 =
+            cond_off (ltb cy 24) _ _ e24 ∙ cond_off (leb cy 29) 29 31 e29 in
+          let is30 : cy ≡ 30 = omega (gt29, hlt, lr) in
+          let gt29' : leb (cy + 1) 29 ≡ false = (leb-eq-false_iff (cy + 1) 29).1 (omega (is30)) in
+          let lr' : last_row_of (cy + 1) ≡ 31 =
+            cond_off (ltb (cy + 1) 24) _ _ ge24' ∙ cond_off (leb (cy + 1) 29) 29 31 gt29' in
+          (omega (is30), omega (is30), lr' ∙ sym lr,
+           eqb_no cy 29 (λ e. omega (e, is30)), eqb_no cy 31 (λ e. omega (e, is30)))))
+
+quarter-step-down :
+  (v : ℕ) → v < 32768 → 0 < quarter_room_spec v →
+  (quarter (increment_y_v v) ≡ quarter v) × (quarter_room_spec (increment_y_v v) + 1 ≡ quarter_room_spec v)
+quarter-step-down v hv hpos =
+  let fy = v / 4096 in
+  let cy = v / 32 % 32 in
+  let fine = bit_and v 28672 in
+  let is_fine : fine ≡ fy * 4096 = omega (bit_and_run v 28672, bit_and-zero v, hv) in
+  elim_bool (ltb fy 7)
+    (λ e.
+      let lt7 : fy < 7 = (ltb-eq-true_iff fy 7).0 e in
+      let more : not (eqb fine 28672) ≡ true =
+        ap not (eqb_no fine 28672 (λ h. omega (h, is_fine, lt7))) in
+      let u_eq : increment_y_v v ≡ v + 4096 =
+        cond_on (not (eqb fine 28672)) _ _ more
+        ∙ bit_and-two-pow-sub-one 15 ((v + 4096) % 65536)
+        ∙ omega (hv, lt7) in
+      let cy_eq : (v + 4096) / 32 % 32 ≡ cy = omega in
+      let fy_eq : (v + 4096) / 4096 % 8 ≡ fy + 1 = omega (lt7) in
+      let fy0 : v / 4096 % 8 ≡ fy = omega (lt7) in
+      let rm : quarter_room_spec (v + 4096) + 1 ≡ quarter_room_spec v =
+        (λ i. (last_row_of (cy_eq i) - cy_eq i) * 8 + (7 - fy_eq i) + 1)
+        ∙ omega (lt7, fy0) in
+      (ap quarter u_eq ∙ omega, ap (λ x. quarter_room_spec x + 1) u_eq ∙ rm))
+    (λ e.
+      let is7 : fy ≡ 7 = omega ((ltb-eq-false_iff fy 7).0 e, hv) in
+      let full : fine ≡ 28672 = omega (is_fine, is7) in
+      let off : not (eqb fine 28672) ≡ false = ap not (eqb_yes fine 28672 full) in
+      let c = v - 28672 in
+      let hc : c < 4096 = omega (hv) in
+      let cleared_eq : bit_and v 36863 ≡ c =
+        omega (bit_and_run v 36863, bit_and_run v 32768, bit_and-zero v, hv, is7) in
+      let y_eq : bit_and c 992 / 32 ≡ cy = omega (bit_and_run c 992, bit_and-zero c, is7) in
+      let fy0 : v / 4096 % 8 ≡ 7 = omega (is7) in
+      let hlt : cy < last_row_of cy = omega (hpos, fy0) in
+      let cs = cy-step cy omega hlt in
+      let sum = c / 1024 * 1024 + (cy + 1) * 32 + c % 32 in
+      let u_eq : increment_y_v v ≡ sum =
+        cond_off (not (eqb fine 28672)) _ _ off
+        ∙ (λ i.
+            let cl = cleared_eq i in
+            let y = bit_and cl 992 / 32 in
+            let y2 = cond (eqb y 29) 0 (cond (eqb y 31) 0 ((y + 1) % 65536)) in
+            let nt = cond (eqb y 29) (bit_xor cl 2048) cl in
+            bit_or (bit_and nt 64543) ((y2 * 32) % 65536))
+        ∙ (λ i.
+            let y = y_eq i in
+            let y2 = cond (eqb y 29) 0 (cond (eqb y 31) 0 ((y + 1) % 65536)) in
+            let nt = cond (eqb y 29) (bit_xor c 2048) c in
+            bit_or (bit_and nt 64543) ((y2 * 32) % 65536))
+        ∙ (λ i.
+            let y2 = cond (cs.3 i) 0 (cond (cs.4 i) 0 ((cy + 1) % 65536)) in
+            let nt = cond (cs.3 i) (bit_xor c 2048) c in
+            bit_or (bit_and nt 64543) ((y2 * 32) % 65536))
+        ∙ ap (λ y2. bit_or (bit_and c 64543) ((y2 * 32) % 65536)) (omega (cs.0))
+        ∙ replaced-row c (cy + 1) hc cs.0 in
+      let sum_cy : sum / 32 % 32 ≡ cy + 1 = omega (cs.0) in
+      let sum_fy : sum / 4096 % 8 ≡ 0 = omega (hc, cs.0) in
+      let sum_q : quarter sum ≡ quarter v = omega (sum_cy, cs.1) in
+      let rm : quarter_room_spec sum + 1 ≡ quarter_room_spec v =
+        (λ i. (last_row_of (sum_cy i) - sum_cy i) * 8 + (7 - sum_fy i) + 1)
+        ∙ (λ i. (cs.2 i - (cy + 1)) * 8 + 7 + 1)
+        ∙ omega (hlt, fy0) in
+      (ap quarter u_eq ∙ sum_q, ap (λ x. quarter_room_spec x + 1) u_eq ∙ rm))
+
+quarter-step-line :
+  (t v : ℕ) → v < 32768 → 0 < quarter_room_spec v →
+  (quarter (increment_y_v (right_of v 32)) ≡ quarter v)
+  × (quarter (turned_v t v) ≡ quarter v)
+  × (quarter (line_v t v) ≡ quarter v)
+  × (quarter_room_spec (line_v t v) + 1 ≡ quarter_room_spec v)
+quarter-step-line t v hv hpos =
+  let vr = right_of v 32 in
+  let hvr : vr < 32768 = right_small v 32 hv in
+  let rr = right_rows v 32 hv in
+  let br = quarter-by-rows vr v rr.0 rr.1 in
+  let hpos_r : 0 < quarter_room_spec vr = omega (hpos, br.1) in
+  let d = quarter-step-down vr hvr hpos_r in
+  let vm = increment_y_v vr in
+  let hvm : vm < 32768 = down_small vr hvr in
+  let vt = horizontal_v t vm in
+  let hvt : vt < 32768 = turn_small t vm hvm in
+  let hr = horizontal-rows t vm hvm in
+  let bt = quarter-by-rows vt vm hr.0 hr.1 in
+  let vl = right_of vt 2 in
+  let lr = right_rows vt 2 hvt in
+  let bl = quarter-by-rows vl vt lr.0 lr.1 in
+  ( d.0 ∙ br.0
+  , bt.0 ∙ d.0 ∙ br.0
+  , bl.0 ∙ bt.0 ∙ d.0 ∙ br.0
+  , ap (λ x. x + 1) (bl.1 ∙ bt.1) ∙ d.1 ∙ br.1
+  )
+
+quarter-lines :
+  (k t v : ℕ) → v < 32768 → k ≤ quarter_room_spec v →
+  (quarter (lines_v k t v) ≡ quarter v) × (quarter_room_spec (lines_v k t v) + k ≡ quarter_room_spec v)
+unfolding lines_v
+quarter-lines zero _ v _ _ = (refl, omega)
+quarter-lines (suc k) t v hv hle =
+  let prev = quarter-lines k t v hv (omega (hle)) in
+  let vk = lines_v k t v in
+  let hvk : vk < 32768 = lines_small k t v hv in
+  let s = quarter-step-line t vk hvk (omega (hle, prev.1)) in
+  (s.2 ∙ prev.0, omega (s.3, prev.1))
+
+-- ============================================================================
+-- Mapper 96 bus actions
+-- ============================================================================
+
+m96-read-val-same :
+  (c : Cart) (b : Latch) (a1 a2 addr : ℕ) (ciram : List ℕ) →
+  a1 % 4 ≡ a2 % 4 →
+  cart_ppu_read_val (c96 c b a1) addr ciram ≡ cart_ppu_read_val (c96 c b a2) addr ciram
+m96-read-val-same c b a1 a2 addr ciram hmod =
+  let m = bit_and addr 16383 in
+  let bk : latch_chr_96 (record b { kind = LatchKind.M96; aux = a1 }) m
+         ≡ latch_chr_96 (record b { kind = LatchKind.M96; aux = a2 }) m =
+    λ k. cond (ltb m 4096) (bit_or (bit_and b.reg 4) (hmod k)) (bit_or (bit_and b.reg 4) 3) in
+  λ k.
+    cond (ltb m 8192)
+      (read_chr c.rom.chr c.chr_ram 4096 (bk k) m)
+      (cond (elim c.rom.header.mirroring [ Mirroring.FourScreen ↦ leb 4096 (length c.vram) | _ ↦ false ])
+        (get_or c.vram (bit_and m 4095) 0)
+        (get_or ciram (ciram_index (latch_header_arrangement c.rom.header.mirroring) m) 0))
+
+m96-addr-low :
+  (c : Cart) (b : Latch) (a addr : ℕ) → addr < 8192 →
+  cart_ppu_addr (c96 c b a) addr ≡ c96 c b (a % 4)
+m96-addr-low c b a addr ha =
+  let ne2 : not (eqb (addr / 4096 % 4) 2) ≡ true = ap not (eqb_no (addr / 4096 % 4) 2 (λ e. omega (e, ha))) in
+  ap (λ (t : Bool). record c { board = Board.Latch (cond t (record b { kind = LatchKind.M96; aux = a % 4 })
+      (cond (ltb a 4) (record b { kind = LatchKind.M96; aux = 4 + addr / 256 % 4 })
+        (record b { kind = LatchKind.M96; aux = a }))) }) ne2
+
+m96-addr-nt-lo :
+  (c : Cart) (b : Latch) (a addr : ℕ) → a < 4 → addr / 4096 % 4 ≡ 2 →
+  cart_ppu_addr (c96 c b a) addr ≡ c96 c b (4 + addr / 256 % 4)
+m96-addr-nt-lo c b a addr ha h2 =
+  let eq2 : not (eqb (addr / 4096 % 4) 2) ≡ false = ap not (eqb_yes (addr / 4096 % 4) 2 h2) in
+  let lt4 : ltb a 4 ≡ true = ltb_yes a 4 ha in
+  ap (λ (t : Bool). record c { board = Board.Latch (cond t (record b { kind = LatchKind.M96; aux = a % 4 })
+      (cond (ltb a 4) (record b { kind = LatchKind.M96; aux = 4 + addr / 256 % 4 })
+        (record b { kind = LatchKind.M96; aux = a }))) }) eq2
+  ∙ ap (λ (t : Bool). record c { board = Board.Latch (cond t
+      (record b { kind = LatchKind.M96; aux = 4 + addr / 256 % 4 })
+      (record b { kind = LatchKind.M96; aux = a })) }) lt4
+
+m96-addr-nt-hi :
+  (c : Cart) (b : Latch) (a addr : ℕ) → 4 ≤ a → addr / 4096 % 4 ≡ 2 →
+  cart_ppu_addr (c96 c b a) addr ≡ c96 c b a
+m96-addr-nt-hi c b a addr ha h2 =
+  let eq2 : not (eqb (addr / 4096 % 4) 2) ≡ false = ap not (eqb_yes (addr / 4096 % 4) 2 h2) in
+  let ge4 : ltb a 4 ≡ false = (ltb-eq-false_iff a 4).1 ha in
+  ap (λ (t : Bool). record c { board = Board.Latch (cond t (record b { kind = LatchKind.M96; aux = a % 4 })
+      (cond (ltb a 4) (record b { kind = LatchKind.M96; aux = 4 + addr / 256 % 4 })
+        (record b { kind = LatchKind.M96; aux = a }))) }) eq2
+  ∙ ap (λ (t : Bool). record c { board = Board.Latch (cond t
+      (record b { kind = LatchKind.M96; aux = 4 + addr / 256 % 4 })
+      (record b { kind = LatchKind.M96; aux = a })) }) ge4
+
+nt-addr-parts : (v : ℕ) → (nt_addr v / 4096 % 4 ≡ 2) × (nt_addr v / 256 % 4 ≡ quarter v)
+nt-addr-parts v =
+  let m12 : bit_and v 4095 ≡ v % 4096 = bit_and-two-pow-sub-one 12 v in
+  let eq : nt_addr v ≡ 8192 + v % 4096 =
+    ap (bit_or 8192) m12 ∙ mul-two-pow-bit_or 12 2 (v % 4096) omega ∙ omega in
+  (omega (eq), omega (eq))
+
+at-addr-div : (v : ℕ) → at_addr v / 4096 % 4 ≡ 2
+at-addr-div v =
+  let d1 : bit_and v 3072 / 4096 ≡ 0 = omega (bit_and-le_right v 3072) in
+  let d2 : bit_and (v / 16) 56 / 4096 ≡ 0 = omega (bit_and-le_right (v / 16) 56) in
+  let d3 : bit_and (v / 4) 7 / 4096 ≡ 0 = omega (bit_and-le_right (v / 4) 7) in
+  let d : at_addr v / 4096 ≡ 2 =
+    bit_or-div-two-pow 12 (bit_or (bit_or 9152 (bit_and v 3072)) (bit_and (v / 16) 56)) (bit_and (v / 4) 7)
+    ∙ (λ k. bit_or (bit_or-div-two-pow 12 (bit_or 9152 (bit_and v 3072)) (bit_and (v / 16) 56) k) (d3 k))
+    ∙ (λ k. bit_or (bit_or (bit_or-div-two-pow 12 9152 (bit_and v 3072) k) (d2 k)) 0)
+    ∙ (λ k. bit_or (bit_or (bit_or 2 (d1 k)) 0) 0) in
+  omega (d)
+
+first-read-div : (u v : ℕ) → first_read u v / 4096 % 4 ≡ 2
+first-read-div u v =
+  let a = nt_addr v in
+  let low = bit_and (nt_addr u) 255 in
+  let hlow : low < 256 = omega (bit_and-le_right (nt_addr u) 255) in
+  let hi : bit_and a 16128 ≡ a % 16384 / 256 * 256 = omega (bit_and_run a 16128, bit_and-zero a) in
+  let sum : first_read u v ≡ a % 16384 / 256 * 256 + low =
+    ap (λ x. bit_or x low) hi ∙ mul-two-pow-bit_or 8 (a % 16384 / 256) low hlow in
+  let p = nt-addr-parts v in
+  let sm : a < 16384 = nt_addr_small v in
+  omega (sum, hlow, p.0, sm)
+
+pt-addr-lt : (p : Ppu) → p.bg.latch_nt < 256 → bit_and (pt_addr p) 16383 < 8192
+pt-addr-lt p hnt =
+  let table = cond (not (eqb (bit_and p.ctrl_out 16) 0)) 4096 0 in
+  let ht : table < 8192 = cond_holds (λ x. x < 8192) (not (eqb (bit_and p.ctrl_out 16) 0)) 4096 0 omega omega in
+  let h1 : (p.bg.latch_nt * 16) % 65536 < 8192 = omega (hnt) in
+  let h2 : bit_and (p.v / 4096) 7 < 8192 = omega (bit_and-le_right (p.v / 4096) 7) in
+  let lt : pt_addr p < 8192 =
+    bit_or-lt-two-pow 13 (bit_or table ((p.bg.latch_nt * 16) % 65536)) (bit_and (p.v / 4096) 7)
+      (bit_or-lt-two-pow 13 table ((p.bg.latch_nt * 16) % 65536) ht h1) h2 in
+  omega (bit_and-le_left (pt_addr p) 16383, lt)
+
+-- ============================================================================
+-- Columns, sprites, and single visible line (`Varied.line_read`)
+-- ============================================================================
+
+m96-column :
+  (c : Cart) (b : Latch) (q a v : ℕ) (p : Ppu) →
+  q < 4 → a < 4 → quarter v ≡ q → Bytes p (c96 c b (4 + q)) →
+  column_from v p.ctrl_out p.ciram (c96 c b a)
+    ≡ (column_read (record p { v = v }) (c96 c b (4 + q)), c96 c b q)
+m96-column c b q a v p hq ha hqv bytes =
+  let c_in = c96 c b a in
+  let c_lo = c96 c b q in
+  let c_hi = c96 c b (4 + q) in
+  let np = nt-addr-parts v in
+  -- 1. Nametable fetch: c_in (a < 4) -> c_hi (aux = 4 + q)
+  let s1a : cart_ppu_addr c_in (nt_addr v) ≡ c_hi =
+    m96-addr-nt-lo c b a (nt_addr v) ha np.0 ∙ ap (λ x. c96 c b (4 + x)) (np.1 ∙ hqv) in
+  let s1b : cart_ppu_addr c_hi (nt_addr v) ≡ c_hi = m96-addr-nt-hi c b (4 + q) (nt_addr v) omega np.0 in
+  let nm = cart_ppu_read_val c_hi (nt_addr v) p.ciram in
+  let f1 : fetched (nt_addr v) p.ciram c_in ≡ (nm, c_hi) =
+    (λ k. (cart_ppu_read_val (s1a k) (nt_addr v) p.ciram, cart_ppu_read_state (s1a k) (nt_addr v)))
+    ∙ (λ k. (nm, s1b k)) in
+  let hnm : nm < 256 = bytes (nt_addr v) (nt_addr_small v) in
+  -- 2. Attribute fetch: c_hi -> c_hi
+  let ad = at-addr-div v in
+  let s2a : cart_ppu_addr c_hi (at_addr v) ≡ c_hi = m96-addr-nt-hi c b (4 + q) (at_addr v) omega ad in
+  let atv = cart_ppu_read_val c_hi (at_addr v) p.ciram in
+  let f2 : fetched (at_addr v) p.ciram c_hi ≡ (atv, c_hi) =
+    (λ k. (cart_ppu_read_val (s2a k) (at_addr v) p.ciram, cart_ppu_read_state (s2a k) (at_addr v)))
+    ∙ (λ k. (atv, s2a k)) in
+  -- 3. Pattern low fetch: c_hi -> c_lo, reads same byte as c_hi
+  let pv = record p { v = v } in
+  let a_lo = bit_and (tile_addr pv nm) 16383 in
+  let hlo : a_lo < 8192 = omega (bit_and-le_left (tile_addr pv nm) 16383, tile-low pv nm hnm) in
+  let s3a : cart_ppu_addr c_hi a_lo ≡ c_lo = m96-addr-low c b (4 + q) a_lo hlo ∙ ap (c96 c b) (omega (hq)) in
+  let s3b : cart_ppu_addr c_lo a_lo ≡ c_lo = m96-addr-low c b q a_lo hlo ∙ ap (c96 c b) (omega (hq)) in
+  let v_lo : cart_ppu_read_val c_lo a_lo p.ciram ≡ cart_ppu_read_val c_hi a_lo p.ciram =
+    m96-read-val-same c b q (4 + q) a_lo p.ciram (omega (hq)) in
+  let f3 : fetched a_lo p.ciram c_hi ≡ (cart_ppu_read_val c_hi a_lo p.ciram, c_lo) =
+    (λ k. (cart_ppu_read_val (s3a k) a_lo p.ciram, cart_ppu_read_state (s3a k) a_lo))
+    ∙ (λ k. (v_lo k, s3b k)) in
+  -- 4. Pattern high fetch: c_lo -> c_lo, reads same byte as c_hi
+  let a_hi = tile_addr_high pv nm in
+  let hhi : a_hi < 8192 = tile-high-low pv nm hnm in
+  let s4a : cart_ppu_addr c_lo a_hi ≡ c_lo = m96-addr-low c b q a_hi hhi ∙ ap (c96 c b) (omega (hq)) in
+  let v_hi : cart_ppu_read_val c_lo a_hi p.ciram ≡ cart_ppu_read_val c_hi a_hi p.ciram =
+    m96-read-val-same c b q (4 + q) a_hi p.ciram (omega (hq)) in
+  let f4 : fetched a_hi p.ciram c_lo ≡ (cart_ppu_read_val c_hi a_hi p.ciram, c_lo) =
+    (λ k. (cart_ppu_read_val (s4a k) a_hi p.ciram, cart_ppu_read_state (s4a k) a_hi))
+    ∙ (λ k. (v_hi k, s4a k)) in
+  (λ k.
+    let r1 = f1 k in
+    let r2 = fetched (at_addr v) p.ciram r1.1 in
+    let al = bit_and (tile_addr pv r1.0) 16383 in
+    let ah = tile_addr_high pv r1.0 in
+    let r3 = fetched al p.ciram r2.1 in
+    let r4 = fetched ah p.ciram r3.1 in
+    ((r1.0, r2.0, r3.0, r4.0), r4.1))
+  ∙ (λ k.
+      let r2 = f2 k in
+      let r3 = fetched a_lo p.ciram r2.1 in
+      let r4 = fetched a_hi p.ciram r3.1 in
+      ((nm, r2.0, r3.0, r4.0), r4.1))
+  ∙ (λ k.
+      let r3 = f3 k in
+      let r4 = fetched a_hi p.ciram r3.1 in
+      ((nm, atv, r3.0, r4.0), r4.1))
+  ∙ (λ k. let r4 = f4 k in ((nm, atv, cart_ppu_read_val c_hi a_lo p.ciram, r4.0), r4.1))
+
+m96-columns-cart :
+  (c : Cart) (b : Latch) (q a v n : ℕ) (p : Ppu) →
+  q < 4 → a < 4 → v < 32768 → quarter v ≡ q → Bytes p (c96 c b (4 + q)) →
+  (a1 : ℕ) × (a1 < 4) × (columns_cart v p.ctrl_out p.ciram n (c96 c b a) ≡ c96 c b a1)
+    × (0 < n → a1 ≡ q)
+m96-columns-cart c b q a v zero _ _ ha _ _ _ =
+  (a, ha, columns_cart_none v _ _ (c96 c b a), λ bad. absurd (omega (bad)))
+m96-columns-cart c b q a v (suc n) p hq ha hv hqv bytes =
+  let prev = m96-columns-cart c b q a v n p hq ha hv hqv bytes in
+  let rqv : quarter (right_of v n) ≡ q = quarter-right v n hv ∙ hqv in
+  let step = m96-column c b q prev.0 (right_of v n) p hq prev.1 rqv bytes in
+  ( q, hq
+  , columns_cart_next v p.ctrl_out p.ciram n (c96 c b a)
+    ∙ ap (λ d. (column_from (right_of v n) p.ctrl_out p.ciram d).1) prev.2
+    ∙ ap (λ (r : Column × Cart). r.1) step
+  , λ _. refl
+  )
+
+m96-columns-val :
+  (c : Cart) (b : Latch) (q a v i : ℕ) (p : Ppu) →
+  q < 4 → a < 4 → v < 32768 → quarter v ≡ q → Bytes p (c96 c b (4 + q)) →
+  (column_from (right_of v i) p.ctrl_out p.ciram (columns_cart v p.ctrl_out p.ciram i (c96 c b a))).0
+    ≡ column_read (record p { v = right_of v i }) (c96 c b (4 + q))
+m96-columns-val c b q a v i p hq ha hv hqv bytes =
+  let prev = m96-columns-cart c b q a v i p hq ha hv hqv bytes in
+  let rqv : quarter (right_of v i) ≡ q = quarter-right v i hv ∙ hqv in
+  ap (λ d. (column_from (right_of v i) p.ctrl_out p.ciram d).0) prev.2
+  ∙ ap (λ (r : Column × Cart). r.0) (m96-column c b q prev.0 (right_of v i) p hq prev.1 rqv bytes)
+
+m96-sprite :
+  (c : Cart) (b : Latch) (q v u i : ℕ) (s : Sight) →
+  q < 4 → quarter v ≡ q → quarter u ≡ q → Small s.3 →
+  let c_lo = c96 c b q in
+  let c_hi = c96 c b (4 + q) in
+  let row = sprite_row s.1 (get_or s.3 (4 * i + 0) 0) in
+  let a = sprite_pattern_addr s.0 row (get_or s.3 (4 * i + 1) 0) (bit_and (get_or s.3 (4 * i + 2) 0) 227) in
+  let r = sprite_fetch v u s i c_lo in
+  (r.0.1 ≡ cart_ppu_read_val c_hi (bit_and a 16383) s.2)
+  × (r.0.2 ≡ cart_ppu_read_val c_hi (bit_and (a + 8) 16383) s.2)
+  × (r.1 ≡ c_lo)
+m96-sprite c b q v u i s hq hqv hqu small =
+  let c_lo = c96 c b q in
+  let c_hi = c96 c b (4 + q) in
+  let u0 = cond (eqb i 0) u v in
+  let hqu0 : quarter u0 ≡ q = cond_holds (λ x. quarter x ≡ q) (eqb i 0) u v hqu hqv in
+  let npu = nt-addr-parts u0 in
+  let npv = nt-addr-parts v in
+  let c1_eq : cart_ppu_addr c_lo (nt_addr u0) ≡ c_hi =
+    m96-addr-nt-lo c b q (nt_addr u0) hq npu.0 ∙ ap (λ x. c96 c b (4 + x)) (npu.1 ∙ hqu0) in
+  let at = first_read u0 v in
+  let s_at : cart_ppu_addr c_hi at ≡ c_hi = m96-addr-nt-hi c b (4 + q) at omega (first-read-div u0 v) in
+  let s_nt : cart_ppu_addr c_hi (nt_addr v) ≡ c_hi = m96-addr-nt-hi c b (4 + q) (nt_addr v) omega npv.0 in
+  let un_eq : (fetched (nt_addr v) s.2 (cart_ppu_read_state (cart_ppu_addr c_lo (nt_addr u0)) at)).1 ≡ c_hi =
+    ap (λ d. (fetched (nt_addr v) s.2 (cart_ppu_read_state d at)).1) c1_eq
+    ∙ ap (λ d. (fetched (nt_addr v) s.2 d).1) s_at
+    ∙ ap (λ d. cart_ppu_read_state d (nt_addr v)) s_nt
+    ∙ s_nt in
+  let row = sprite_row s.1 (get_or s.3 (4 * i + 0) 0) in
+  let tile = get_or s.3 (4 * i + 1) 0 in
+  let attr = bit_and (get_or s.3 (4 * i + 2) 0) 227 in
+  let a = sprite_pattern_addr s.0 row tile attr in
+  let ha : a < 8192 = sprite-low s.0 row tile attr (small (4 * i + 1)) in
+  let hrow : a % 16 < 8 = sprite_in_row s.0 row tile attr in
+  let a1 = bit_and a 16383 in
+  let a2 = bit_and (a + 8) 16383 in
+  let ha1 : a1 < 8192 = omega (bit_and-le_left a 16383, ha) in
+  let ha2 : a2 < 8192 = omega (bit_and-le_left (a + 8) 16383, ha, hrow) in
+  let s3a : cart_ppu_addr c_hi a1 ≡ c_lo = m96-addr-low c b (4 + q) a1 ha1 ∙ ap (c96 c b) (omega (hq)) in
+  let s3b : cart_ppu_addr c_lo a1 ≡ c_lo = m96-addr-low c b q a1 ha1 ∙ ap (c96 c b) (omega (hq)) in
+  let v1 : cart_ppu_read_val c_lo a1 s.2 ≡ cart_ppu_read_val c_hi a1 s.2 =
+    m96-read-val-same c b q (4 + q) a1 s.2 (omega (hq)) in
+  let lo_eq : fetched a1 s.2 c_hi ≡ (cart_ppu_read_val c_hi a1 s.2, c_lo) =
+    (λ k. (cart_ppu_read_val (s3a k) a1 s.2, cart_ppu_read_state (s3a k) a1)) ∙ (λ k. (v1 k, s3b k)) in
+  let s4a : cart_ppu_addr c_lo a2 ≡ c_lo = m96-addr-low c b q a2 ha2 ∙ ap (c96 c b) (omega (hq)) in
+  let v2 : cart_ppu_read_val c_lo a2 s.2 ≡ cart_ppu_read_val c_hi a2 s.2 =
+    m96-read-val-same c b q (4 + q) a2 s.2 (omega (hq)) in
+  let hi_eq : fetched a2 s.2 c_lo ≡ (cart_ppu_read_val c_hi a2 s.2, c_lo) =
+    (λ k. (cart_ppu_read_val (s4a k) a2 s.2, cart_ppu_read_state (s4a k) a2)) ∙ (λ k. (v2 k, s4a k)) in
+  let lo_full : fetched a1 s.2 (fetched (nt_addr v) s.2 (cart_ppu_read_state (cart_ppu_addr c_lo (nt_addr u0)) at)).1
+      ≡ (cart_ppu_read_val c_hi a1 s.2, c_lo) =
+    ap (fetched a1 s.2) un_eq ∙ lo_eq in
+  let hi_full : fetched a2 s.2 (fetched a1 s.2 (fetched (nt_addr v) s.2 (cart_ppu_read_state (cart_ppu_addr c_lo (nt_addr u0)) at)).1).1
+      ≡ (cart_ppu_read_val c_hi a2 s.2, c_lo) =
+    ap (λ (x : ℕ × Cart). fetched a2 s.2 x.1) lo_full ∙ hi_eq in
+  (ap (λ (x : ℕ × Cart). x.0) lo_full, ap (λ (x : ℕ × Cart). x.0) hi_full, ap (λ (x : ℕ × Cart). x.1) hi_full)
+
+m96-sprites-cart :
+  (c : Cart) (b : Latch) (q v u n : ℕ) (s : Sight) →
+  q < 4 → quarter v ≡ q → quarter u ≡ q → Small s.3 →
+  sprites_cart v u s n (c96 c b q) ≡ c96 c b q
+m96-sprites-cart c b q v u zero s _ _ _ _ = sprites_cart_none v u s (c96 c b q)
+m96-sprites-cart c b q v u (suc n) s hq hqv hqu small =
+  let prev = m96-sprites-cart c b q v u n s hq hqv hqu small in
+  sprites_cart_next v u s n (c96 c b q)
+  ∙ ap (λ d. (sprite_fetch v u s n d).1) prev
+  ∙ (m96-sprite c b q v u n s hq hqv hqu small).2
+
+-- Helper equalities connecting `Varied` (`col_row`, `given_tile`, `strikes_by`, `value_by`) with
+-- `Plain`/`Tiles` (`column_read`, `row_tile`, `strikes`, `line_value`).
+abbrev col-of : Ppu → Cart → ColOracle
+col-of p c v = column_read (record p { v = v }) c
+
+abbrev spr-of : Ppu → Cart → SprOracle
+spr-of p c a = cart_ppu_read_val c a p.ciram
+
+given-is-row : (p : Ppu) (c : Cart) (i : ℕ) → given_tile p (col_row (col-of p c) p.v) i ≡ row_tile p c i
+unfolding given_tile row_tile
+given-is-row _ _ zero = refl
+given-is-row _ _ (suc zero) = refl
+given-is-row _ _ (suc (suc _)) = refl
+
+dot-by-is-line : (p : Ppu) (c : Cart) (x : ℕ) → dot_by p (given_tile p (col_row (col-of p c) p.v)) x ≡ line_dot p c x
+dot-by-is-line p c x =
+  let at = x + bit_and p.pixel.fine_x 7 in
+  ap (λ t. mix (tile_pixel p t (at % 8) x) (sprites_on p (sprites_show 8 0 x p) x) x)
+    (given-is-row p c (at / 8))
+
+strikes-by-is-line :
+  (p : Ppu) (c : Cart) (n : ℕ) →
+  strikes_by p (dot_by p (given_tile p (col_row (col-of p c) p.v))) n ≡ strikes p c n
+unfolding strikes_by strikes
+strikes-by-is-line _ _ zero = refl
+strikes-by-is-line p c (suc x) =
+  λ k. cond (dot-by-is-line p c x k).0 true (strikes-by-is-line p c x k)
+
+value-by-is-line :
+  (p : Ppu) (c : Cart) (x : ℕ) →
+  value_by p (dot_by p (given_tile p (col_row (col-of p c) p.v))) x ≡ line_value p c x
+value-by-is-line p c x =
+  ap (λ (r : Bool × ℕ).
+    cond (is_border_pixel p.region p.scanline x) 15 (pack_pixel (grey (read_color p.palette r.1 0) p.pixel.mask) p.mask_out))
+    (dot-by-is-line p c x)
+
+real-col-of : (p : Ppu) (c : Cart) → Bytes p c → RealCol (col-of p c)
+real-col-of p c bytes v =
+  let pv = record p { v = v } in
+  let nm = cart_ppu_read_val c (nt_addr v) p.ciram in
+  ( bytes (bit_and (tile_addr pv nm) 16383) (omega (bit_and-le_right (tile_addr pv nm) 16383))
+  , bytes (tile_addr_high pv nm) (omega (bit_and-le_right ((tile_addr pv nm + 8) % 65536) 16383))
+  )
+
+-- `fetches_done false lo hi a b name q` leaves `bus_data ≡ name` and `bg.latch_nt ≡ name`.
+fetches-bus-and-nt :
+  (lo hi : List ℕ) (a b : Column) (name : ℕ) (q : Ppu) →
+  let f = fetches_done false lo hi a b name q in
+  (f.bus_data ≡ name) × (f.bg.latch_nt ≡ name)
+fetches-bus-and-nt lo hi a b name q =
+  let x = record q { pixel = record q.pixel { color = color_in q 0; out = 0 ∷ 0 ∷ [] } } in
+  let z = record (raise x) {
+    oam_addr = 0;
+    spr = record x.spr { is_zero = set x.spr.is_zero 0 x.spr.sprite0_in_next };
+  } in
+  let r0 = load_sprites 8 0 lo hi z in
+  let v = next_start false r0.t r0.v in
+  let r1 = with_columns r0 (right_of v 1) (right_of v 2) (tile_of a v) b in
+  let r2 = show_first (take_names r1 (name, name)) in
+  let end-of : Ppu → Ppu = λ r.
+    let w = spr_restart_secondary r in
+    record w { scanline = w.scanline + 1; dot = 0; spr = record w.spr { counting_reset_pending = false } } in
+  let form = ap end-of (resets_are 8 0 r2) in
+  (ap (λ (u : Ppu). u.bus_data) form, ap (λ (u : Ppu). u.bg.latch_nt) form)
+
+fetches-keeps-bus :
+  (lo hi : List ℕ) (a b : Column) (name : ℕ) (q : Ppu) →
+  record (fetches_done false lo hi a b name q) { bus_data = name } ≡ fetches_done false lo hi a b name q
+fetches-keeps-bus lo hi a b name q =
+  let f = fetches_done false lo hi a b name q in
+  ap (λ n. record f { bus_data = n }) (sym (fetches-bus-and-nt lo hi a b name q).0)
+
+stays-struck-aux :
+  (p : Ppu) (dot : ℕ → (Bool × ℕ)) → p.sprite0_hit ≡ true → (n : ℕ) → strikes_by p dot n ≡ true
+unfolding strikes_by
+stays-struck-aux _ _ h zero = h
+stays-struck-aux p dot h (suc x) =
+  ap (cond (dot x).0 true) (stays-struck-aux p dot h x) ∙ cond_holds (λ b. b ≡ true) (dot x).0 true true refl refl
+
+-- Core single-line theorem for mapper 96 via `Varied.line_read`:
+-- Starting at dot 0 of a visible scanline with `quarter_room_spec p.v > 0`, 341 dots advance
+-- `(p, c0, vid)` to `(step_ppu_by col spr p, c_hi, step_video_by col p vid)` where `c_hi` has
+-- `aux = 4 + quarter p.v`.
+m96-one-line :
+  (p : Ppu) (c0 : Cart) (vid : Video) →
+  let q = quarter p.v in
+  let c_hi = cart96_with c0 (4 + q) in
+  let col = col-of p c_hi in
+  let spr = spr-of p c_hi in
+  IsM96 c0 → Starts p → p.dot ≡ 0 → 0 < quarter_room_spec p.v →
+  Takes p c_hi → p.bg.latch_nt < 256 → Small p.oam →
+  iter_dot 341 p c0 vid ≡ (step_ppu_by col spr p, c_hi, step_video_by col p vid)
+m96-one-line p c0 vid h96 starts dot hqpos takes hnt hoam =
+  let b = h96.0 in
+  let q = quarter p.v in
+  let hq : q < 4 = omega in
+  let c_lo = c96 c0 b q in
+  let c_hi = c96 c0 b (4 + q) in
+  let cw : cart96_with c0 (4 + q) ≡ c_hi = c96-with c0 h96 (4 + q) in
+  let c0_eq : c0 ≡ c96 c0 b b.aux = c96-eq c0 h96 in
+  let bytes : Bytes p c_hi = subst (Bytes p) cw takes.3.0 in
+  let col = col-of p c_hi in
+  let spr = spr-of p c_hi in
+  let ks = col_row col p.v in
+  let hit = strikes_by p (dot_by p (given_tile p ks)) 255 in
+  let q_pic = picture_done hit (ks 29) (ks 30) (ks 31) p in
+  let v_mid = increment_y_v (right_of p.v 32) in
+  let v1 = next_start false q_pic.t q_pic.v in
+  let hv1 : v1 < 32768 =
+    turn_small p.t v_mid (down_small (right_of p.v 32) (right_small p.v 32 starts.3)) in
+  let qs = quarter-step-line p.t p.v starts.3 hqpos in
+  let hq_mid : quarter v_mid ≡ q = qs.0 in
+  let hq_v1 : quarter v1 ≡ q = qs.1 in
+  -- Dot 0 puts `pt_addr p < 8192` on the bus, setting `aux := b.aux % 4 < 4`.
+  let a0 = bit_and (pt_addr p) 16383 in
+  let d0_eq : cart_ppu_addr c0 a0 ≡ c96 c0 b (b.aux % 4) =
+    ap (λ x. cart_ppu_addr x a0) c0_eq ∙ m96-addr-low c0 b b.aux a0 (pt-addr-lt p hnt) in
+  let ha0 : b.aux % 4 < 4 = omega in
+  -- 32 background columns bring `ks` and end at `c_lo`.
+  let brings_pic : BringsPicture p (cart_ppu_addr c0 a0) ks = λ i _.
+    ap (λ d. (column_from (right_of p.v i) p.ctrl_out p.ciram (columns_cart p.v p.ctrl_out p.ciram i d)).0) d0_eq
+    ∙ m96-columns-val c0 b q (b.aux % 4) p.v i p hq ha0 starts.3 refl bytes in
+  let c_cols_info = m96-columns-cart c0 b q (b.aux % 4) p.v 32 p hq ha0 starts.3 refl bytes in
+  let c_cols_eq : columns_cart p.v p.ctrl_out p.ciram 32 (cart_ppu_addr c0 a0) ≡ c_lo =
+    ap (columns_cart p.v p.ctrl_out p.ciram 32) d0_eq ∙ c_cols_info.2 ∙ ap (c96 c0 b) (c_cols_info.3 omega) in
+  -- 8 sprites bring `spr_lo`/`spr_hi` and stay at `c_lo`.
+  let s = sight q_pic in
+  let x_pic = leave_pixels (tile_of (ks 29) (right_of p.v 29)) (tile_of (ks 30) (right_of p.v 30)) p in
+  let y_pic = with_shots x_pic (spend_shots 8 0 (shots_of x_pic)) in
+  let oam2_eq : q_pic.spr.secondary_oam ≡ (found_on p).1 =
+    ap (λ (f : Found). f.1) (found_by (record y_pic { sprite0_hit = y_pic.sprite0_hit || hit }) p refl refl refl) in
+  let s_small : Small s.3 = subst Small (sym oam2_eq) (found_small p hoam) in
+  let lo = spr_lo q_pic spr in
+  let hi = spr_hi q_pic spr in
+  let c_sprs_eq : sprites_cart v1 q_pic.v s 8 (columns_cart p.v p.ctrl_out p.ciram 32 (cart_ppu_addr c0 a0)) ≡ c_lo =
+    ap (sprites_cart v1 q_pic.v s 8) c_cols_eq ∙ m96-sprites-cart c0 b q v1 v_mid 8 s hq hq_v1 hq_mid s_small in
+  let brings_spr :
+      (i : ℕ) → i < 8 →
+      let r = sprite_fetch v1 q_pic.v s i (sprites_cart v1 q_pic.v s i (columns_cart p.v p.ctrl_out p.ciram 32 (cart_ppu_addr c0 a0))) in
+      (r.0.1 ≡ get_or lo i 0) × (r.0.2 ≡ get_or hi i 0) = λ i hi8.
+    let sc_i : sprites_cart v1 q_pic.v s i (columns_cart p.v p.ctrl_out p.ciram 32 (cart_ppu_addr c0 a0)) ≡ c_lo =
+      ap (sprites_cart v1 q_pic.v s i) c_cols_eq ∙ m96-sprites-cart c0 b q v1 v_mid i s hq hq_v1 hq_mid s_small in
+    let sp = m96-sprite c0 b q v1 v_mid i s hq hq_v1 hq_mid s_small in
+    ( ap (λ d. (sprite_fetch v1 q_pic.v s i d).0.1) sc_i ∙ sp.0 ∙ sym (spr_lo_at q_pic spr i hi8)
+    , ap (λ d. (sprite_fetch v1 q_pic.v s i d).0.2) sc_i ∙ sp.1 ∙ sym (spr_hi_at q_pic spr i hi8)
+    ) in
+  -- 2 prefetch columns bring `ms = col_row col v1` and stay at `c_lo`.
+  let ms = col_row col v1 in
+  let brings_pre :
+      (i : ℕ) → i < 2 →
+      (column_from (right_of v1 i) q_pic.ctrl_out q_pic.ciram
+        (columns_cart v1 q_pic.ctrl_out q_pic.ciram i
+          (sprites_cart v1 q_pic.v s 8 (columns_cart p.v p.ctrl_out p.ciram 32 (cart_ppu_addr c0 a0))))).0
+        ≡ ms i = λ i _.
+    ap (λ d. (column_from (right_of v1 i) p.ctrl_out p.ciram (columns_cart v1 p.ctrl_out p.ciram i d)).0) c_sprs_eq
+    ∙ m96-columns-val c0 b q q v1 i p hq hq hv1 hq_v1 bytes in
+  let c_pre_info = m96-columns-cart c0 b q q v1 2 p hq hq hv1 hq_v1 bytes in
+  let c_pre_eq :
+      columns_cart v1 q_pic.ctrl_out q_pic.ciram 2
+        (sprites_cart v1 q_pic.v s 8 (columns_cart p.v p.ctrl_out p.ciram 32 (cart_ppu_addr c0 a0))) ≡ c_lo =
+    ap (columns_cart v1 p.ctrl_out p.ciram 2) c_sprs_eq ∙ c_pre_info.2 ∙ ap (c96 c0 b) (c_pre_info.3 omega) in
+  -- 2 unused nametable fetches read `name = (col (right_of v1 2)).0` twice and finish at `c_hi`.
+  let a_end = nt_addr (right_of v1 2) in
+  let np_end = nt-addr-parts (right_of v1 2) in
+  let hq_end : quarter (right_of v1 2) ≡ q = quarter-right v1 2 hv1 ∙ hq_v1 in
+  let end_lo : cart_ppu_addr c_lo a_end ≡ c_hi =
+    m96-addr-nt-lo c0 b q a_end hq np_end.0 ∙ ap (λ x. c96 c0 b (4 + x)) (np_end.1 ∙ hq_end) in
+  let end_hi : cart_ppu_addr c_hi a_end ≡ c_hi = m96-addr-nt-hi c0 b (4 + q) a_end omega np_end.0 in
+  let name = (col (right_of v1 2)).0 in
+  let r1_eq :
+      fetched a_end p.ciram
+        (columns_cart v1 q_pic.ctrl_out q_pic.ciram 2
+          (sprites_cart v1 q_pic.v s 8 (columns_cart p.v p.ctrl_out p.ciram 32 (cart_ppu_addr c0 a0))))
+        ≡ (name, c_hi) =
+    ap (fetched a_end p.ciram) c_pre_eq
+    ∙ (λ k. (cart_ppu_read_val (end_lo k) a_end p.ciram, cart_ppu_read_state (end_lo k) a_end))
+    ∙ (λ k. (name, end_hi k)) in
+  let r2_eq :
+      fetched a_end p.ciram
+        (fetched a_end p.ciram
+          (columns_cart v1 q_pic.ctrl_out q_pic.ciram 2
+            (sprites_cart v1 q_pic.v s 8 (columns_cart p.v p.ctrl_out p.ciram 32 (cart_ppu_addr c0 a0))))).1
+        ≡ (name, c_hi) =
+    ap (λ (x : ℕ × Cart). fetched a_end p.ciram x.1) r1_eq
+    ∙ (λ k. (cart_ppu_read_val (end_hi k) a_end p.ciram, cart_ppu_read_state (end_hi k) a_end))
+    ∙ (λ k. (name, end_hi k)) in
+  let brings_loads : BringsLoads q_pic (columns_cart p.v p.ctrl_out p.ciram 32 (cart_ppu_addr c0 a0)) lo hi ms name name c_hi =
+    ( brings_spr, brings_pre
+    , ap (λ (x : ℕ × Cart). x.0) r1_eq
+    , ap (λ (x : ℕ × Cart). x.0) r2_eq
+    , ap (λ (x : ℕ × Cart). x.1) r2_eq
+    ) in
+  let real_col : RealCol col = real-col-of p c_hi bytes in
+  let real_ms : Real ms = λ i. real_col (right_of v1 i) in
+  let takes_g : TakesGiven p ks =
+    (takes.0, takes.1, takes.2, ((λ i. real_col (right_of p.v i)), takes.3.1, takes.3.2, takes.3.3),
+     takes.4, takes.5, takes.6) in
+  let struck_eq : (p.sprite0_hit || hit) ≡ hit =
+    elim_bool p.sprite0_hit
+      (λ on.
+        let always : (n : ℕ) → strikes_by p (dot_by p (given_tile p ks)) n ≡ true =
+          stays-struck-aux p (dot_by p (given_tile p ks)) on in
+        ap (λ t. t || hit) on ∙ sym (always 255))
+      (λ off. ap (λ t. t || hit) off) in
+  let ms0 : ms 0 ≡ col v1 = ap col (right_zero v1 hv1) in
+  let raw =
+    line_read p ks ms c0 c_hi vid hit lo hi name name brings_pic brings_loads real_ms takes_g starts.1 dot struck_eq in
+  let bus_fix = fetches-keeps-bus lo hi (ms 0) (ms 1) name q_pic in
+  raw
+  ∙ (λ k. (bus_fix k, c_hi, step_video_by col p vid))
+  ∙ (λ k. (fetches_done false lo hi (ms0 k) (ms 1) name q_pic, c_hi, step_video_by col p vid))
+  ∙ (λ k. (step_ppu_by (col-of p (sym cw k)) (spr-of p (sym cw k)) p, sym cw k, step_video_by (col-of p (sym cw k)) p vid))
+
+-- ============================================================================
+-- Single-line theorem for `line::front` + `line::after`
+-- ============================================================================
+
+pub m96_single_dots :
+  (p : Ppu) (c0 c_hi : Cart) (vid new : Video) (last : Ppu) (hit : Bool) (a b d : Column) →
+  IsM96 c0 → c_hi ≡ cart96_with c0 (4 + quarter p.v) →
+  Starts p → p.dot ≡ 0 → 0 < quarter_room_spec p.v →
+  Takes p c_hi → p.bg.latch_nt < 256 → Small p.oam →
+  GivenPicture p c_hi hit a b d →
+  Fetched (picture_done hit a b d p) c_hi last →
+  Painted p.scanline (line_value p c_hi) vid new →
+  length vid.pixels ≡ 61440 → length new.pixels ≡ 61440 →
+  (last, c_hi, new) ≡ iter_dot 341 p c0 vid
+m96_single_dots p c0 c_hi vid new last hit a b d h96 hchi starts dot hqpos takes hnt hoam gpic f painted h1 h2 =
+  let col = col-of p c_hi in
+  let spr = spr-of p c_hi in
+  let ks = col_row col p.v in
+  let one =
+    subst (λ c1.
+      Takes p c1 → iter_dot 341 p c0 vid ≡ (step_ppu_by (col-of p c1) (spr-of p c1) p, c1, step_video_by (col-of p c1) p vid))
+      (sym hchi) (λ t. m96-one-line p c0 vid h96 starts dot hqpos t hnt hoam) takes in
+  -- Match `picture_done hit a b d p` with `q_step = picture_done hit_s (ks 29) (ks 30) (ks 31) p`.
+  let hit_s = strikes_by p (dot_by p (given_tile p ks)) 255 in
+  let hit_eq : (p.sprite0_hit || hit) ≡ hit_s = gpic.0 ∙ sym (strikes-by-is-line p c_hi 255) in
+  let hit_idem : (p.sprite0_hit || hit_s) ≡ hit_s =
+    elim_bool p.sprite0_hit
+      (λ on. ap (λ t. t || hit_s) on ∙ sym (stays-struck-aux p (dot_by p (given_tile p ks)) on 255))
+      (λ off. ap (λ t. t || hit_s) off) in
+  let pic_hit : picture_done hit a b d p ≡ picture_done hit_s (ks 29) (ks 30) (ks 31) p =
+    (λ k. picture_done hit (gpic.1 k) (gpic.2 k) (gpic.3 k) p)
+    ∙ ap (λ t.
+        let one1 = tile_of (ks 29) (right_of p.v 29) in
+        let two1 = tile_of (ks 30) (right_of p.v 30) in
+        let x = leave_pixels one1 two1 p in
+        let y = with_shots x (spend_shots 8 0 (shots_of x)) in
+        end_row two1 (ks 31) p.v (evaluated (record y { sprite0_hit = t })))
+      (hit_eq ∙ sym hit_idem) in
+  let q_step = picture_done hit_s (ks 29) (ks 30) (ks 31) p in
+  let f1 : Fetched q_step c_hi last = subst (λ x. Fetched x c_hi last) pic_hit f in
+  let v1 = next_start false q_step.t q_step.v in
+  let hv1 : v1 < 32768 =
+    turn_small p.t (increment_y_v (right_of p.v 32)) (down_small (right_of p.v 32) (right_small p.v 32 starts.3)) in
+  let b1_eq : f1.2 ≡ col v1 = f1.5.1 ∙ ap col (right_zero v1 hv1) in
+  let b2_eq : f1.3 ≡ col (right_of v1 1) = f1.5.2 in
+  let nm_eq : f1.4 ≡ (col (right_of v1 2)).0 = f1.5.3 in
+  let pat_f : (i : ℕ) → i < 8 → has_row q_step i ≡ true →
+      let at = sprite_addr q_step (entry_of q_step i) in
+      (get_or f1.0 i 0 ≡ spr (bit_and at 16383)) × (get_or f1.1 i 0 ≡ spr (bit_and (at + 8) 16383)) =
+    f1.5.0 in
+  let chip_eq : last ≡ step_ppu_by col spr p =
+    f1.6
+    ∙ (λ k. fetches_done false f1.0 f1.1 (b1_eq k) (b2_eq k) (nm_eq k) q_step)
+    ∙ fetches_patterns_same f1.0 f1.1 (spr_lo q_step spr) (spr_hi q_step spr) (col v1) (col (right_of v1 1))
+        (col (right_of v1 2)).0 q_step spr pat_f (spr_patterns q_step spr) in
+  let vid_eq : new ≡ step_video_by col p vid =
+    sym (line_shown p.scanline (line_value p c_hi) vid new.pixels starts.1 h1 h2 painted.0 painted.1
+         ∙ (λ k. record vid { pixels = new.pixels; frames = sym painted.2 k }))
+    ∙ show_dots_same 260 1 p.scanline (line_value p c_hi) (value_by p (dot_by p (given_tile p ks))) vid
+        (λ x _ _. sym (value-by-is-line p c_hi x)) in
+  (λ k. (chip_eq k, c_hi, vid_eq k)) ∙ sym one
+
+-- ============================================================================
+-- Connecting `lines_and_one_by` to `lines_and_one` and multi-line induction
+-- ============================================================================
+
+dot-crossed-plain :
+  (p : Ppu) (c : Cart) (x : ℕ) → settled p ≡ true → line_dot (crossed p) c x ≡ line_dot p c x
+dot-crossed-plain p c x hs =
+  let shows = seen_as_set p hs in
+  let at = x + bit_and p.pixel.fine_x 7 in
+  let front = sprites_show 8 0 x (crossed p) in
+  let sh : Tile → ℕ → ℕ → (Bool × ℕ) = λ t i fr. mix (tile_pixel p t i x) (sprites_on p fr x) x in
+  (λ k. let y = x + bit_and (shows.0 k) 7 in sh (row_tile (crossed p) c (y / 8)) (y % 8) front)
+  ∙ (λ k. sh (row_crossed p c (at / 8) k) (at % 8) (front_crossed 8 0 x p k))
+
+strikes-crossed-plain :
+  (p : Ppu) (c : Cart) (n : ℕ) → settled p ≡ true → strikes (crossed p) c n ≡ strikes p c n
+unfolding strikes
+strikes-crossed-plain _ _ zero _ = refl
+strikes-crossed-plain p c (suc x) hs =
+  λ k. cond (dot-crossed-plain p c x hs k).0 true (strikes-crossed-plain p c x hs k)
+
+value-crossed-plain :
+  (p : Ppu) (c : Cart) (x : ℕ) → settled p ≡ true → line_value (crossed p) c x ≡ line_value p c x
+value-crossed-plain p c x hs =
+  let shows = seen_as_set p hs in
+  let one = dot-crossed-plain p c x hs in
+  λ k. cond (is_border_pixel p.region p.scanline x) 15
+         (pack_pixel (grey (read_color p.palette (one k).1 0) (shows.1 k)) p.mask_out)
+
+step-is-drawn :
+  (p : Ppu) (c : Cart) (vid : Video) → Takes p c →
+  (step_ppu_by (col-of p c) (spr-of p c) p ≡ (drawn_line (crossed p) c vid).0)
+  × (step_video_by (col-of p c) p vid ≡ (drawn_line (crossed p) c vid).1)
+step-is-drawn p c vid takes =
+  let col = col-of p c in
+  let spr = spr-of p c in
+  let ks = col_row col p.v in
+  let p1 = crossed p in
+  let ready = start_is_ready p takes.2 takes.0 takes.1 takes.4 takes.5 in
+  let fresh = start_is_fresh p takes.2 takes.6 in
+  let still : settled p1 ≡ true = chip_settled p 1 (spr_show_secondary (raise p)) (asked_at (bit_and (pt_addr p) 16383) p) p in
+  let row1 : Row p1 c = (takes.3.0, takes.3.1, takes.3.2, refl) in
+  let hit = strikes_by p (dot_by p (given_tile p ks)) 255 in
+  let hit_idem : (p.sprite0_hit || hit) ≡ hit =
+    elim_bool p.sprite0_hit
+      (λ on. ap (λ t. t || hit) on ∙ sym (stays-struck-aux p (dot_by p (given_tile p ks)) on 255))
+      (λ off. ap (λ t. t || hit) off) in
+  let gpic1 : GivenPicture p1 c hit (ks 29) (ks 30) (ks 31) =
+    (hit_idem ∙ strikes-by-is-line p c 255 ∙ sym (strikes-crossed-plain p c 255 takes.0), refl, refl, refl) in
+  let q = picture_done hit (ks 29) (ks 30) (ks 31) p in
+  let q1 = picture_done hit (ks 29) (ks 30) (ks 31) p1 in
+  let q_eq : q1 ≡ q = picture_crossed hit (ks 29) (ks 30) (ks 31) p takes.0 takes.1 fresh in
+  let v1 = next_start false q.t q.v in
+  let hv1 : v1 < 32768 =
+    turn_small p.t (increment_y_v (right_of p.v 32)) (down_small (right_of p.v 32) (right_small p.v 32 takes.3.2)) in
+  let gf : GivenFetches false q c (spr_lo q spr) (spr_hi q spr) (col v1) (col (right_of v1 1)) (col (right_of v1 2)).0 =
+    (spr_patterns q spr, ap col (sym (right_zero v1 hv1)), refl, refl) in
+  let gf1 : GivenFetches false q1 c (spr_lo q spr) (spr_hi q spr) (col v1) (col (right_of v1 1)) (col (right_of v1 2)).0 =
+    subst (λ x. GivenFetches false x c (spr_lo q spr) (spr_hi q spr) (col v1) (col (right_of v1 1)) (col (right_of v1 2)).0)
+      (sym q_eq) gf in
+  let hand : (drawn_line p1 c vid).0 ≡ step_ppu_by col spr p =
+    line_handed p1 c vid still refl takes.5 row1 fresh hit (ks 29) (ks 30) (ks 31) gpic1
+      (spr_lo q spr) (spr_hi q spr) (col v1) (col (right_of v1 1)) (col (right_of v1 2)).0 gf1
+    ∙ ap (fetches_done false (spr_lo q spr) (spr_hi q spr) (col v1) (col (right_of v1 1)) (col (right_of v1 2)).0) q_eq in
+  let img : (drawn_line p1 c vid).1 ≡ step_video_by col p vid =
+    line_image p1 c vid still refl takes.5 row1 fresh
+    ∙ show_dots_same 260 1 p.scanline (line_value p1 c) (value_by p (dot_by p (given_tile p ks))) vid
+        (λ x _ _. value-crossed-plain p c x takes.0 ∙ sym (value-by-is-line p c x)) in
+  (sym hand, sym img)
+
+takes-many-by-of : (p : Ppu) (c : Cart) → TakesMany p c → TakesManyBy p
+takes-many-by-of _ _ h =
+  (h.0.0, h.0.1, h.0.2, h.0.3.1, h.0.3.2, h.0.3.3, h.0.4, h.0.5, h.0.6, h.1, h.2, h.3)
+
+takes-from-by : (p : Ppu) (c : Cart) → TakesManyBy p → Bytes p c → Takes p c
+takes-from-by _ _ h bytes = (h.0, h.1, h.2, (bytes, h.3, h.4, h.5), h.6, h.7, h.8)
+
+lines-by-eq-drawn-aux :
+  (k : ℕ) (p : Ppu) (c : Cart) (vid : Video) → TakesMany p c → p.dot ≡ 0 →
+  let col = col-of p c in
+  let spr = spr-of p c in
+  (crossed (lines_ppu_by col spr k p) ≡ (lines k (crossed p) c vid).0)
+  × (lines_video_by col spr k p vid ≡ (lines k (crossed p) c vid).1)
+unfolding lines drawn_line drawn_next plain_rest
+lines-by-eq-drawn-aux zero p c vid _ _ =
+  (ap crossed (lines_ppu_zero (col-of p c) (spr-of p c) p), lines_video_zero (col-of p c) (spr-of p c) p vid)
+lines-by-eq-drawn-aux (suc k) p c vid takes dot =
+  let col = col-of p c in
+  let spr = spr-of p c in
+  let real = real-col-of p c takes.0.3.0 in
+  let tm = takes-many-by-of p c takes in
+  let pk = lines_ppu_by col spr k p in
+  let vk = lines_video_by col spr k p vid in
+  let st = lines_by_stands col spr k p real tm dot in
+  let prev = lines-by-eq-drawn-aux k p c vid takes dot in
+  let cir_eq : pk.ciram ≡ p.ciram = ap (λ (u : Ppu). u.ciram) st.1 in
+  let ctrl_eq : pk.ctrl_out ≡ p.ctrl_out = ap (λ (u : Ppu). u.ctrl_out) st.1 in
+  let bytes_k : Bytes pk c = subst (λ m. (a : ℕ) → a < 16384 → cart_ppu_read_val c a m < 256) (sym cir_eq) takes.0.3.0 in
+  let takes_k : Takes pk c = takes-from-by pk c st.0 bytes_k in
+  let col_eq : col-of pk c ≡ col = λ i v. column_read (record p { v = v; ctrl_out = ctrl_eq i; ciram = cir_eq i }) c in
+  let spr_eq : spr-of pk c ≡ spr = λ i a. cart_ppu_read_val c a (cir_eq i) in
+  let sd = step-is-drawn pk c vk takes_k in
+  let r_prev = lines k (crossed p) c vid in
+  let chip_step : step_ppu_by col spr pk ≡ (drawn_line r_prev.0 c r_prev.1).0 =
+    (λ i. step_ppu_by (sym col_eq i) (sym spr_eq i) pk)
+    ∙ sd.0
+    ∙ (λ i. (drawn_line (prev.0 i) c (prev.1 i)).0) in
+  let vid_step : step_video_by col pk vk ≡ (drawn_line r_prev.0 c r_prev.1).1 =
+    (λ i. step_video_by (sym col_eq i) pk vk)
+    ∙ sd.1
+    ∙ (λ i. (drawn_line (prev.0 i) c (prev.1 i)).1) in
+  ( ap crossed (lines_ppu_suc col spr k p ∙ chip_step) ∙ sym (next_crosses r_prev.0 c r_prev.1)
+  , lines_video_suc col spr k p vid ∙ vid_step
+  )
+
+lines-by-eq-drawn :
+  (n : ℕ) (p : Ppu) (c : Cart) (vid : Video) → TakesMany p c → p.dot ≡ 0 →
+  lines_and_one_by (col-of p c) (spr-of p c) n p vid ≡ lines_and_one n (crossed p) c vid
+lines-by-eq-drawn n p c vid takes dot =
+  let col = col-of p c in
+  let spr = spr-of p c in
+  let real = real-col-of p c takes.0.3.0 in
+  let tm = takes-many-by-of p c takes in
+  let pn = lines_ppu_by col spr n p in
+  let vn = lines_video_by col spr n p vid in
+  let st = lines_by_stands col spr n p real tm dot in
+  let prev = lines-by-eq-drawn-aux n p c vid takes dot in
+  let cir_eq : pn.ciram ≡ p.ciram = ap (λ (u : Ppu). u.ciram) st.1 in
+  let ctrl_eq : pn.ctrl_out ≡ p.ctrl_out = ap (λ (u : Ppu). u.ctrl_out) st.1 in
+  let bytes_n : Bytes pn c = subst (λ m. (a : ℕ) → a < 16384 → cart_ppu_read_val c a m < 256) (sym cir_eq) takes.0.3.0 in
+  let takes_n : Takes pn c = takes-from-by pn c st.0 bytes_n in
+  let col_eq : col-of pn c ≡ col = λ i v. column_read (record p { v = v; ctrl_out = ctrl_eq i; ciram = cir_eq i }) c in
+  let spr_eq : spr-of pn c ≡ spr = λ i a. cart_ppu_read_val c a (cir_eq i) in
+  let sd = step-is-drawn pn c vn takes_n in
+  let rn = lines n (crossed p) c vid in
+  let chip_eq : lines_ppu_by col spr (suc n) p ≡ (drawn_line rn.0 c rn.1).0 =
+    lines_ppu_suc col spr n p
+    ∙ (λ i. step_ppu_by (sym col_eq i) (sym spr_eq i) pn)
+    ∙ sd.0
+    ∙ (λ i. (drawn_line (prev.0 i) c (prev.1 i)).0) in
+  let vid_eq : lines_video_by col spr (suc n) p vid ≡ (drawn_line rn.0 c rn.1).1 =
+    lines_video_suc col spr n p vid
+    ∙ (λ i. step_video_by (sym col_eq i) pn vn)
+    ∙ sd.1
+    ∙ (λ i. (drawn_line (prev.0 i) c (prev.1 i)).1) in
+  λ i. (chip_eq i, vid_eq i)
+
+step-latch-nt-small :
+  (p r : Ppu) (c : Cart) → Bytes p c →
+  (step_ppu_by (col-of p c) (spr-of p c) r).bg.latch_nt < 256
+step-latch-nt-small p r c bytes =
+  let col = col-of p c in
+  let spr = spr-of p c in
+  let ks = col_row col r.v in
+  let hit = strikes_by r (dot_by r (given_tile r ks)) 255 in
+  let q = picture_done hit (ks 29) (ks 30) (ks 31) r in
+  let v1 = next_start false q.t q.v in
+  let nt_eq : (step_ppu_by col spr r).bg.latch_nt ≡ cart_ppu_read_val c (nt_addr (right_of v1 2)) p.ciram =
+    (fetches-bus-and-nt (spr_lo q spr) (spr_hi q spr) (col v1) (col (right_of v1 1)) (col (right_of v1 2)).0 q).1 in
+  subst (λ x. x < 256) (sym nt_eq) (bytes (nt_addr (right_of v1 2)) (nt_addr_small (right_of v1 2)))
+
+m96-lines-iter :
+  (n : ℕ) (p : Ppu) (c0 : Cart) (vid : Video) →
+  let c_hi = cart96_with c0 (4 + quarter p.v) in
+  let col = col-of p c_hi in
+  let spr = spr-of p c_hi in
+  IsM96 c0 → Starts p → p.dot ≡ 0 → p.scanline + n < 240 → suc n ≤ quarter_room_spec p.v →
+  TakesMany p c_hi → p.bg.latch_nt < 256 → Small p.oam →
+  iter_dot (suc n * 341) p c0 vid ≡ (lines_ppu_by col spr (suc n) p, c_hi, lines_video_by col spr (suc n) p vid)
+m96-lines-iter zero p c0 vid h96 starts dot _ hqpos takes hnt hoam =
+  let c_hi = cart96_with c0 (4 + quarter p.v) in
+  let col = col-of p c_hi in
+  let spr = spr-of p c_hi in
+  m96-one-line p c0 vid h96 starts dot (omega (hqpos)) takes.0 hnt hoam
+  ∙ (λ k.
+      (sym (lines_ppu_suc col spr 0 p ∙ ap (step_ppu_by col spr) (lines_ppu_zero col spr p)) k,
+       c_hi,
+       sym (lines_video_suc col spr 0 p vid
+            ∙ (λ j. step_video_by col (lines_ppu_zero col spr p j) (lines_video_zero col spr p vid j))) k))
+m96-lines-iter (suc n) p c0 vid h96 starts dot hinside hqle takes hnt hoam =
+  let c_hi = cart96_with c0 (4 + quarter p.v) in
+  let col = col-of p c_hi in
+  let spr = spr-of p c_hi in
+  let real = real-col-of p c_hi takes.0.3.0 in
+  let tm = takes-many-by-of p c_hi takes in
+  let prev = m96-lines-iter n p c0 vid h96 starts dot (omega (hinside)) (omega (hqle)) takes hnt hoam in
+  let pk = lines_ppu_by col spr (suc n) p in
+  let vk = lines_video_by col spr (suc n) p vid in
+  let st = lines_by_stands col spr (suc n) p real tm dot in
+  let sl_eq : pk.scanline ≡ p.scanline + suc n = ap (λ (u : Ppu). u.scanline) st.1 in
+  let v_eq : pk.v ≡ lines_v (suc n) p.t p.v = ap (λ (u : Ppu). u.v) st.1 in
+  let cir_eq : pk.ciram ≡ p.ciram = ap (λ (u : Ppu). u.ciram) st.1 in
+  let ctrl_eq : pk.ctrl_out ≡ p.ctrl_out = ap (λ (u : Ppu). u.ctrl_out) st.1 in
+  let oam_eq : pk.oam ≡ p.oam = ap (λ (u : Ppu). u.oam) st.1 in
+  let ql = quarter-lines (suc n) p.t p.v starts.3 (omega (hqle)) in
+  let q_eq : quarter pk.v ≡ quarter p.v = ap quarter v_eq ∙ ql.0 in
+  let qpos_k : 0 < quarter_room_spec pk.v = omega (ap quarter_room_spec v_eq, ql.1, hqle) in
+  let hi_id : cart96_with c_hi (4 + quarter pk.v) ≡ c_hi =
+    ap (cart96_with c_hi) (ap (λ x. 4 + x) q_eq)
+    ∙ ap (λ d. cart96_with d (4 + quarter p.v)) (c96-with c0 h96 (4 + quarter p.v))
+    ∙ sym (c96-with c0 h96 (4 + quarter p.v)) in
+  let starts_k : Starts pk =
+    (omega (st.2), omega (sl_eq, hinside), st.0.1, st.0.4, st.0.0, st.0.2) in
+  let bytes_k : Bytes pk c_hi = subst (λ m. (a : ℕ) → a < 16384 → cart_ppu_read_val c_hi a m < 256) (sym cir_eq) takes.0.3.0 in
+  let takes_k : Takes pk (cart96_with c_hi (4 + quarter pk.v)) =
+    subst (Takes pk) (sym hi_id) (takes-from-by pk c_hi st.0 bytes_k) in
+  let hnt_k : pk.bg.latch_nt < 256 =
+    subst (λ u. u.bg.latch_nt < 256) (sym (lines_ppu_suc col spr n p))
+      (step-latch-nt-small p (lines_ppu_by col spr n p) c_hi takes.0.3.0) in
+  let hoam_k : Small pk.oam = subst Small (sym oam_eq) hoam in
+  let col_eq : col-of pk c_hi ≡ col = λ i v. column_read (record p { v = v; ctrl_out = ctrl_eq i; ciram = cir_eq i }) c_hi in
+  let spr_eq : spr-of pk c_hi ≡ spr = λ i a. cart_ppu_read_val c_hi a (cir_eq i) in
+  let one =
+    m96-one-line pk c_hi vk (is_m96_with c0 (4 + quarter p.v) h96) starts_k st.2 qpos_k takes_k hnt_k hoam_k in
+  let one_c : iter_dot 341 pk c_hi vk ≡ (step_ppu_by col spr pk, c_hi, step_video_by col pk vk) =
+    one
+    ∙ (λ i.
+        (step_ppu_by (col-of pk (hi_id i)) (spr-of pk (hi_id i)) pk, hi_id i, step_video_by (col-of pk (hi_id i)) pk vk))
+    ∙ (λ i. (step_ppu_by (col_eq i) (spr_eq i) pk, c_hi, step_video_by (col_eq i) pk vk)) in
+  let at : suc (suc n) * 341 ≡ suc n * 341 + 341 = omega in
+  ap (λ m. iter_dot m p c0 vid) at
+  ∙ iter_dot_add (suc n * 341) 341 p c0 vid
+  ∙ (λ i. let r = prev i in iter_dot 341 r.0 r.1 r.2)
+  ∙ one_c
+  ∙ (λ i. (sym (lines_ppu_suc col spr (suc n) p) i, c_hi, sym (lines_video_suc col spr (suc n) p vid) i))
+
+-- Multi-line theorem for `jump::drawn` inside one mapper 96 nametable quarter.
+pub m96_many_dots :
+  (n : ℕ) (p : Ppu) (c0 c_hi : Cart) (vid v_new : Video) (last : Ppu) →
+  IsM96 c0 → c_hi ≡ cart96_with c0 (4 + quarter p.v) →
+  Starts p → p.dot ≡ 0 → p.sprite_overflow_pending ≡ false → p.scanline + n < 240 →
+  n + 1 ≤ quarter_room_spec p.v →
+  (last, v_new) ≡ lines_and_one n (crossed p) c_hi vid →
+  Bytes p c_hi → Wide p → length p.spr.secondary_oam ≡ 32 → length p.pixel.out ≡ 2 →
+  length p.spr.attr ≡ 8 → length p.spr.is_zero ≡ 8 → Sized (shots_of p) →
+  p.bg.latch_nt < 256 → Small p.oam →
+  (last, c_hi, v_new) ≡ iter_dot ((n + 1) * 341) p c0 vid
+m96_many_dots n p c0 c_hi vid v_new last h96 hchi starts dot calm inside hqle drawn bytes wide h32 h2 h8 hiz sized hnt hoam =
+  let takes1 : Takes p c_hi =
+    (starts.4, starts.2, starts.5, (bytes, wide, starts.3, settled_shows p starts.4), h32, h2, sized) in
+  let takes : TakesMany p c_hi = (takes1, h8, hiz, calm) in
+  let iter =
+    subst (λ c1.
+      TakesMany p c1 →
+      iter_dot (suc n * 341) p c0 vid
+        ≡ (lines_ppu_by (col-of p c1) (spr-of p c1) (suc n) p, c1, lines_video_by (col-of p c1) (spr-of p c1) (suc n) p vid))
+      (sym hchi) (λ t. m96-lines-iter n p c0 vid h96 starts dot inside (omega (hqle)) t hnt hoam) takes in
+  let eq_drawn = lines-by-eq-drawn n p c_hi vid takes dot in
+  let count : suc n ≡ n + 1 = omega in
+  (λ k. (((drawn ∙ sym eq_drawn) k).0, c_hi, ((drawn ∙ sym eq_drawn) k).1))
+  ∙ sym iter
+  ∙ ap (λ m. iter_dot (m * 341) p c0 vid) count
+
