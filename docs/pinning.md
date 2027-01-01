@@ -239,9 +239,19 @@ Until 1 January 2027 ratnes had no such circuit. It had `byte_at` 15 and `flag_a
 console has it, but moved every write to `$2000`, `$2005` and `$2006` along with it, two dots too late, and it let the CPU see an NMI
 half a cycle too late.
 
+**The Dendy's chips have been looked at as well.** The same project has a page on the
+[UA6538](https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/umc6538.md). It lists what this PPU shares
+with the 2C07: the NMI's output behind a latch, the circuit that switches rendering, the one for `$2003` and the one that
+keeps OAM's address. It doesn't name greyscale's transistor; ratnes takes it to be there too. So `timing::late_bits` holds for
+both. The project also has the circuit of the
+[UA6527P's clock divider](https://github.com/emu-russia/breaks/tree/master/Docs/UMC6527P). Followed step by step with a small
+script, it divides by 15 and holds its output high for 18 half clocks of 30. Taking that output for M2 gives the Dendy's
+instants in the way of the table above, of 15 clocks: M2 rises at 4 and falls at 13, `flag_at` 4, `byte_at` and `read_at` 7,
+`lines_at` and `write_at` 10. Before, they were 2, 6, 6, 9 and 8, scaled from NTSC.
+
 **What no program or measurement has checked:** the PAL values of the table other than the distance from `flag_at` to greyscale
 (`demo_pal.nes` gives the same columns with every `lines_at` from 4 to 16), the switching of rendering, and all
-of the Dendy's values.
+of the Dendy's values: they follow from two circuits, not from a console.
 
 The sections below are the record of what was measured with the older model, one instant for reads
 and one for writes. Where they name `read_at`, `write_at` or `lines_at` of `5`, `7` and `11`, those

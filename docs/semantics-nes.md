@@ -575,7 +575,7 @@ NES/Famicom hardware variant:
   - *What it assumes:* the sub-cycle constants in `timing_spec`
     ([`Clock.antt`](../crates/nes/specs/Clock.antt)), which count master clocks from the start of a
     CPU cycle: `flag_at` 2, `read_at` 5, `byte_at` 5, `write_at` 7, `lines_at` 7 of 12 on NTSC;
-    4, 7, 7, 10, 10 of 16 on PAL; 2, 6, 6, 8, 9 of 15 on the Dendy.
+    4, 7, 7, 10, 10 of 16 on PAL and of 15 on the Dendy.
   - *Why it is not a hardware requirement:* on the 2A03
     ([`CPU_pinout`](https://www.nesdev.org/wiki/CPU_pinout)), every CPU cycle is either a read
     (`R/W` high) or a write (`R/W` low), never both, so hardware defines no ordering between
@@ -835,8 +835,8 @@ with `run_frame` on both acceptance and rejection.
 - **Sub-cycle instants for PAL and Dendy (`UNPINNED`, #28 undecided list):**
   [`crates/nes/src/clock.rt`](../crates/nes/src/clock.rt) assumes PAL `(cpu_div=16, ppu_div=5,
   read_at=7, write_at=10, byte_at=7, lines_at=10, flag_at=4)` and Dendy `(cpu_div=15, ppu_div=5,
-  read_at=6, write_at=8, byte_at=6, lines_at=9, flag_at=2)`. PAL's follow from NTSC's and the shape of the 2A07's clock. Only
-  the time from `flag_at` to the change of greyscale is pinned, to 15 or 16, by `nmi_sync/demo_pal.nes`
+  read_at=7, write_at=10, byte_at=7, lines_at=10, flag_at=4)`. They follow from NTSC's and the shape of each CPU's clock. Only
+  PAL's time from `flag_at` to the change of greyscale is pinned, to 15 or 16, by `nmi_sync/demo_pal.nes`
   ([pinning.md](pinning.md#pal-and-the-dendy)).
 - **When a board takes a write (`access_at` in [`crates/nes/src/lib.rt`](../crates/nes/src/lib.rt)
   and [`CpuView.antt`](../crates/nes/specs/CpuView.antt); `UNPINNED`):** "For both reads and writes,

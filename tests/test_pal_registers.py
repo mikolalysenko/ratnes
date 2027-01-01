@@ -1,10 +1,11 @@
-"""When a write to $2000 reaches the NMI on a PAL console.
+"""When a write to $2000 reaches the NMI on a PAL console and on a Dendy.
 
 In a 2C07 the enable bit of the NMI leaves its register through a transistor that conducts only while
 $2000 isn't being written, so a write that turns the NMI on or off moves the line once the write has ended.
-In a 2C02 it does so while the write is still on. The circuit is read from photographs of
+The Dendy's UA6538 has the same circuit. In a 2C02 it does so while the write is still on. The circuit is read from photographs of
 the 2C07's die; no program has been run on a console to see it:
 https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/pal.md
+https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/umc6538.md
 What an edge in one cycle or the next means for the processor: https://www.nesdev.org/wiki/CPU_interrupts
 
 Greyscale has the same transistor; tests/test_region_timing.py and tests/test_host.py have that.
@@ -78,7 +79,7 @@ class EnableTests(unittest.TestCase):
 
     def test_switched_off_as_the_vertical_blank_begins(self):
         # The flag rises `gap` master clocks after the write's cycle has begun. The processor looks at the
-        # line once a cycle (`lines_at` in crates/nes/src/clock.rt: 7 of 12, 10 of 16, 9 of 15) and needs to
+        # line once a cycle (`lines_at` in crates/nes/src/clock.rt: 7 of 12, 10 of 16, 10 of 15) and needs to
         # find it low once. A 2C02's enable bit is off before the processor looks in the write's cycle, so
         # the look before that is the last that can count. A 2C07's is off only after it.
         # https://www.nesdev.org/wiki/PPU_frame_timing
@@ -86,7 +87,7 @@ class EnableTests(unittest.TestCase):
             # region, clocks in a cycle and in a dot, dots in a frame, line of the flag, last gap with an NMI
             ("ntsc", 12, 4, 262 * 341, 241, 7 - 12),
             ("pal", 16, 5, 312 * 341, 241, 10),
-            ("dendy", 15, 5, 312 * 341, 291, 9 - 15),
+            ("dendy", 15, 5, 312 * 341, 291, 10),
         )
         for region, cycle, dot, frame, line, last in cases:
             # A PAL frame is half a cycle more than a whole number, and a dot 5 of a cycle's 16 clocks.

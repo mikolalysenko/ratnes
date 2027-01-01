@@ -1160,8 +1160,9 @@ findings 3, 10, and NTSC line 241 dot 1):
 
 Three things that a write to `$2000` or `$2001` sets in motion go another way in the PAL PPU than in the 2C02. The
 source is the project [breaks](https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/pal.md), with
-photographs of the die on which the transistors are marked. ratnes does the same for `Region::Pal`
-(`timing::late_bits`), and nothing of it for the Dendy, whose PPU nobody has photographed like that.
+photographs of the die on which the transistors are marked. Its page on the
+[UA6538](https://github.com/emu-russia/breaks/blob/master/BreakingNESWiki_DeepL/PPU/umc6538.md) says that the Dendy's PPU has the
+same circuits for the NMI, for rendering and for `$2003`. ratnes does the same for both (`timing::late_bits`).
 
 - **Greyscale and the NMI's enable bit wait for the end of the write.** `Ppu::late_wait` counts the dots until they follow:
   `PixelState::mask` and `Ppu::nmi_on`, the bit as it has got to the output. `Moment::late` has the number, from M2's fall and
@@ -1418,7 +1419,7 @@ positions, prints for blargg's `dmc_dma_during_read4` in each position one of th
 readmes list, and has the values that the readme of
 [NES-INC2007Alignment](https://github.com/100thCoin/NES-INC2007Alignment) gives for each. The
 netlists are not in this repository. For PAL consoles and the Dendy there is no netlist that one could run, so the
-same rules there are UNPINNED. What photographs of the 2C07's die show is in
+same rules there are UNPINNED. What photographs of the 2C07's and the UA6538's dies show is in
 [The registers of a 2C07](#the-registers-of-a-2c07).
 
 The four positions, by the numbers of `tests/test_clock_edges.py`. The last two columns say where in
