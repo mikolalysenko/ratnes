@@ -1,9 +1,9 @@
-//! A tile's four reads on an MMC2 or an MMC4 in one piece, and a sprite's.
+//! Whole lines and sprite rows on an MMC2 or an MMC4 (mappers 9 and 10).
 //!
-//! These boards have two banks for each half of the pattern tables, and a latch says which of them shows.
-//! The second read of a row turns a latch, if the tile has the number $FD or $FE. No other read does anything
-//! to the board. So a tile with another number brings what the registers and the latches say, and leaves the
-//! board as it was. The two tiles themselves go to the board read by read (`reads::fetch`).
+//! These boards have two 4 KiB pattern banks for each half of the pattern tables, selected by a latch
+//! that switches after the second byte of a row of tile $FD or $FE is read. No other read changes the
+//! board. On an MMC2 the lower half's latch switches only on row 0 ($0FD8 and $0FE8); the upper half
+//! and both halves of an MMC4 switch on all eight rows ($xFD8-$xFDF and $xFE8-$xFEF).
 //! https://www.nesdev.org/wiki/MMC2#CHR_banking
 //! https://www.nesdev.org/wiki/MMC4#Banks
 #![dialect(Rust)]
@@ -18,54 +18,7 @@ use crate::draw::Row;
 use crate::look::four_screens;
 use crate::tiles5::{pattern, table, Pattern};
 
-/// Whether the board is one of these, and the tile at `v` turns no latch.
-#[inline(always)]
-pub fn unlatching_tile(cart: &Cart, ciram: &[u8; 2048], v: u16) -> bool
-    ensures sem { result ≡ true → specs.LatchedTile v ciram.now cart.now }
-{
-    match &cart.board {
-        Board::Mmc24(b) => other_tile(cart, b, ciram, v),
-        _ => false,
-    }
-}
-
-/// The same with the board at hand.
-#[inline(always)]
-fn other_tile(cart: &Cart, b: &Mmc24, ciram: &[u8; 2048], v: u16) -> bool
-    requires board { specs.OnMmc24 b.now cart.now }
-    ensures sem { result ≡ true → specs.LatchedTile v ciram.now cart.now }
-{
-    if !banked(cart) {
-        return false;
-    }
-    let name = named(b, ciram, nt_addr(v));
-    name != 0xFD && name != 0xFE
-}
-
-/// Whether the board is one of these, and the sprite whose row is at `at` turns no latch.
-#[inline(always)]
-pub fn unlatching_row(cart: &Cart, at: u16) -> bool
-    ensures sem { result ≡ true → specs.LatchedRow at cart.now }
-{
-    match &cart.board {
-        Board::Mmc24(b) => other_row(cart, b, at),
-        _ => false,
-    }
-}
-
-#[inline(always)]
-fn other_row(cart: &Cart, b: &Mmc24, at: u16) -> bool
-    requires board { specs.OnMmc24 b.now cart.now }
-    ensures sem { result ≡ true → specs.LatchedRow at cart.now }
-{
-    if !banked(cart) || at >= 8192 || at % 16 >= 8 {
-        return false;
-    }
-    let name = (at / 16) as u8;
-    name != 0xFD && name != 0xFE
-}
-
-/// Whether the patterns are in ROM, in whole banks, and the nametables in the console's memory.
+/// Whether the patterns are in ROM, in whole 4 KiB banks, and the nametables in the console's memory.
 #[inline(always)]
 fn banked(cart: &Cart) -> bool
     ensures sem { result ≡ true → specs.Banked4 cart.now }
@@ -77,6 +30,19 @@ fn banked(cart: &Cart) -> bool
     len != 0 && len % 4096 == 0
 }
 
+/// Whether the board is an MMC2 or MMC4 whose tiles and sprite rows can be read directly from pattern ROM.
+/// https://www.nesdev.org/wiki/MMC2#CHR_banking
+/// https://www.nesdev.org/wiki/MMC4#Banks
+#[inline(always)]
+pub fn ready(cart: &Cart) -> bool
+    ensures sem { result ≡ true → specs.Ready24 cart.now }
+{
+    match &cart.board {
+        Board::Mmc24(_) => banked(cart),
+        _ => false,
+    }
+}
+
 /// The byte of the nametables at `addr`.
 #[inline(always)]
 fn named(b: &Mmc24, ciram: &[u8; 2048], addr: u16) -> u8
@@ -85,58 +51,64 @@ fn named(b: &Mmc24, ciram: &[u8; 2048], addr: u16) -> u8
     ciram[ciram_index(b.arrangement(), addr)]
 }
 
-/// The four bytes of the tile at `v`, while `$2000` is `ctrl`.
+/// Updates the latch after the second read of the row at `at` of tile `name`.
+/// https://www.nesdev.org/wiki/MMC2#CHR_banking
+/// https://www.nesdev.org/wiki/MMC4#Banks
+#[inline(always)]
+fn turn(b: &mut Mmc24, name: u8, at: u16)
+    requires row { (at < 8192) × (at % 16 < 8) × (name ≡ at / 16 % 256) }
+    ensures sem { b.new ≡ specs.mmc24_ppu_read_latch b.old (at + 8) }
+{
+    if name == 0xFD || name == 0xFE {
+        b.ppu_read_latch((at + 8) & 0x1FFF);
+    }
+}
+
+/// The four reads of the column at `v` while `$2000` is `ctrl`, turning the latch on tile $FD or $FE.
+/// https://www.nesdev.org/wiki/MMC2#CHR_banking
+/// https://www.nesdev.org/wiki/MMC4#Banks
 /// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
 #[inline(always)]
-pub fn latched_tile(cart: &Cart, ciram: &[u8; 2048], ctrl: u8, v: u16) -> Column
-    ensures real { result.name < 256 }
-    ensures sem { specs.bytes_of result ≡ specs.latched_bytes v ctrl ciram.now cart.now }
+pub fn tile(cart: &mut Cart, ciram: &[u8; 2048], ctrl: u8, v: u16) -> Column
+    requires ready { specs.Ready24 cart.old }
+    ensures real { (result.lo < 256) × (result.hi < 256) }
+    ensures sem { (specs.bytes_of result, cart.new) ≡ specs.column_from v ctrl ciram.now cart.old }
 {
-    match &cart.board {
-        Board::Mmc24(b) => answers(b, &cart.rom.chr, ciram, ctrl, v),
+    match &mut cart.board {
+        Board::Mmc24(b) => tile_on(b, &cart.rom.chr, ciram, ctrl, v),
         _ => Column { name: 0, attr: 0, lo: 0, hi: 0 },
     }
 }
 
+/// The same with the board and pattern ROM in hand.
 #[inline(always)]
-fn answers(b: &Mmc24, chr: &[u8], ciram: &[u8; 2048], ctrl: u8, v: u16) -> Column
-    ensures real { result.name < 256 }
-    ensures sem { specs.bytes_of result ≡ specs.latched_answers b.now v ctrl chr.now ciram.now }
+fn tile_on(b: &mut Mmc24, chr: &[u8], ciram: &[u8; 2048], ctrl: u8, v: u16) -> Column
+    ensures real { (result.name < 256) × (result.lo < 256) × (result.hi < 256) }
+    ensures sem {
+        (specs.bytes_of result, b.new) ≡ specs.tile_step24 b.old v ctrl chr.now ciram.now
+    }
 {
     let name = named(b, ciram, nt_addr(v));
     let attr = named(b, ciram, at_addr(v));
     let at = table(ctrl) | (name as u16) << 4 | (v >> 12) & 7;
     let row = pattern(chr, 4096, b.chr_bank(at), at);
+    turn(b, name, at);
     Column { name, attr, lo: row.lo, hi: row.hi }
 }
 
-/// The two bytes of a sprite's row at `at`.
+/// The two bytes of a sprite's row at `at`, turning the latch if the tile is $FD or $FE.
+/// https://www.nesdev.org/wiki/MMC2#CHR_banking
+/// https://www.nesdev.org/wiki/MMC4#Banks
 /// https://www.nesdev.org/wiki/PPU_rendering#Cycles_257-320
 #[inline(always)]
-pub fn latched_row(cart: &Cart, at: u16) -> Pattern
-    ensures sem {
-        (result.lo ≡ specs.latched_byte at 0 cart.now) × (result.hi ≡ specs.latched_byte at 8 cart.now)
-    }
-{
-    match &cart.board {
-        Board::Mmc24(b) => pattern(&cart.rom.chr, 4096, b.chr_bank(at), at),
-        _ => Pattern { lo: 0, hi: 0 },
-    }
-}
-
-/// Trial: whether every tile and every row can be had in one piece.
-#[inline(always)]
-pub fn ready(cart: &Cart) -> bool
-{
-    match &cart.board {
-        Board::Mmc24(_) => banked(cart),
-        _ => false,
-    }
-}
-
-/// Trial: the row at `at` with the latch that its second read turns.
-#[inline(always)]
 pub fn turning_row(cart: &mut Cart, at: u16) -> Pattern
+    requires ready { specs.Ready24 cart.old }
+    requires row { (at < 8192) × (at % 16 < 8) }
+    ensures sem {
+        (result.lo ≡ specs.latched_byte at 0 cart.old)
+        × (result.hi ≡ specs.latched_byte at 8 cart.old)
+        × (cart.new ≡ specs.turned_row at cart.old)
+    }
 {
     match &mut cart.board {
         Board::Mmc24(b) => {
@@ -148,27 +120,24 @@ pub fn turning_row(cart: &mut Cart, at: u16) -> Pattern
     }
 }
 
-/// Trial: the latch after the second read of the row at `at` of tile `name`.
-#[inline(always)]
-fn turn(b: &mut Mmc24, name: u8, at: u16)
-{
-    if name == 0xFD || name == 0xFE {
-        b.ppu_read_latch((at + 8) & 0x1FFF);
-    }
-}
-
-/// Trial: where the two banks of the background's half begin in pattern ROM, and which tile rows turn its latch.
+/// Where the two banks of the background's half begin in pattern ROM, and whether this tile row turns
+/// its latch.
 /// https://www.nesdev.org/wiki/MMC2#CHR_banking
+/// https://www.nesdev.org/wiki/MMC4#Banks
 #[derive(Clone, Copy)]
-pub struct Banks {
+struct Banks {
     fd: usize,
     fe: usize,
     turns: bool,
 }
 
-/// Trial: those of a line whose tiles show row `fine`.
+/// The two bank starts and latch rule for a line whose tiles show row `fine`.
+/// https://www.nesdev.org/wiki/MMC2#CHR_banking
 /// https://www.nesdev.org/wiki/MMC4#Banks
-pub fn banks(b: &Mmc24, len: usize, high: bool, fine: u16) -> Banks
+fn banks(b: &Mmc24, len: usize, high: bool, fine: u16) -> Banks
+    requires whole { (0 < len) × (len % 4096 ≡ 0) }
+    ensures sem { result ≡ specs.banks_of b.now len high fine }
+    ensures room { (result.fd + 4096 ≤ len) × (result.fe + 4096 ≤ len) }
 {
     let fd = if high { b.chr1_fd } else { b.chr0_fd };
     let fe = if high { b.chr1_fe } else { b.chr0_fe };
@@ -179,7 +148,8 @@ pub fn banks(b: &Mmc24, len: usize, high: bool, fine: u16) -> Banks
     }
 }
 
-/// Trial: what the fetches of a line's 32 columns have brought.
+/// What the fetches of a line's 32 columns have brought.
+/// https://www.nesdev.org/wiki/PPU_rendering#Cycles_1-256
 pub struct Bytes {
     pub name: [u8; 32],
     pub attr: [u8; 32],
@@ -187,8 +157,51 @@ pub struct Bytes {
     pub hi: [u8; 32],
 }
 
-/// Trial: the line's 32 columns, and the latch of their half after them.
-pub fn columns(ppu: &Ppu, b: &mut Mmc24, chr: &[u8], row: &mut Row, bytes: &mut Bytes)
+/// The line's 32 columns on an MMC2 or MMC4, laid into `row` behind the two held tiles, updating the
+/// latch of the background's pattern half.
+/// https://www.nesdev.org/wiki/MMC2#CHR_banking
+/// https://www.nesdev.org/wiki/MMC4#Banks
+/// https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+pub fn columns(ppu: &Ppu, cart: &mut Cart, row: &mut Row) -> Bytes
+    requires ready { specs.Ready24 cart.old }
+    requires small { ppu.now.v < 32768 }
+    requires before { specs.Started ppu.now row.old.codes }
+    ensures brings { specs.BringsPicture ppu.now cart.old (specs.brought result) }
+    ensures heard {
+        cart.new ≡ specs.columns_cart ppu.now.v ppu.now.ctrl_out ppu.now.ciram 32 cart.old
+    }
+    ensures real { specs.Real (specs.brought result) }
+    ensures filled { specs.Laid (specs.given_tile ppu.now (specs.brought result)) 32 row.new.codes }
+{
+    let mut bytes = Bytes { name: [0; 32], attr: [0; 32], lo: [0; 32], hi: [0; 32] };
+    match &mut cart.board {
+        Board::Mmc24(b) => fill_columns(ppu, b, &cart.rom.chr, row, &mut bytes),
+        _ => {}
+    }
+    bytes
+}
+
+/// The line's 32 columns across the one or two nametables it crosses, updating the active half's latch.
+/// https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
+fn fill_columns(ppu: &Ppu, b: &mut Mmc24, chr: &[u8], row: &mut Row, bytes: &mut Bytes)
+    requires whole { (0 < length chr.now) × (length chr.now % 4096 ≡ 0) }
+    requires small { ppu.now.v < 32768 }
+    requires real { specs.Real (specs.brought bytes.old) }
+    requires before { specs.Started ppu.now row.old.codes }
+    ensures brings {
+        (i : ℕ) → i < 32 →
+        (specs.tile_step24
+            (specs.columns_board ppu.now.v ppu.now.ctrl_out chr.now ppu.now.ciram i b.old)
+            (specs.right_of ppu.now.v i) ppu.now.ctrl_out chr.now ppu.now.ciram).0
+        ≡ specs.brought bytes.new i
+    }
+    ensures heard {
+        b.new ≡ specs.columns_board ppu.now.v ppu.now.ctrl_out chr.now ppu.now.ciram 32 b.old
+    }
+    ensures real_out { specs.Real (specs.brought bytes.new) }
+    ensures filled {
+        specs.Filled32 ppu.now (specs.brought bytes.new) row.new.codes
+    }
 {
     let high = ppu.ctrl_out & 0x10 != 0;
     let all = banks(b, chr.len(), high, (ppu.v >> 12) & 7);
@@ -200,9 +213,28 @@ pub fn columns(ppu: &Ppu, b: &mut Mmc24, chr: &[u8], row: &mut Row, bytes: &mut 
     if high { b.latch1_fe = fe; } else { b.latch0_fe = fe; }
 }
 
-/// Trial: `count` columns from the one at `v` on, all in one nametable.
+/// `count` columns from the one at `v` on, all in one nametable, laid into `row` and `bytes`.
+/// https://www.nesdev.org/wiki/PPU_scrolling#Tile_and_attribute_fetching
 #[inline(always)]
-fn run(ciram: &[u8; 2048], way: Arrangement, chr: &[u8], all: &Banks, v: u16, first: u16, count: u16, fe: bool, row: &mut Row, bytes: &mut Bytes) -> bool
+fn run(
+    ciram: &[u8; 2048], way: Arrangement, chr: &[u8], all: &Banks, v: u16, first: u16, count: u16,
+    fe: bool, row: &mut Row, bytes: &mut Bytes,
+) -> bool
+    requires small { v < 32768 }
+    requires side { v % 32 + count ≤ 32 }
+    requires room { first + count ≤ 32 }
+    requires fit { (all.now.fd + 4096 ≤ length chr.now) × (all.now.fe + 4096 ≤ length chr.now) }
+    requires real { specs.Real (specs.brought bytes.old) }
+    ensures latch { result ≡ specs.banks_fe ciram.now way chr.now all.now v count fe }
+    ensures kept { (k : ℕ) → k < first → specs.brought bytes.new k ≡ specs.brought bytes.old k }
+    ensures got {
+        (i : ℕ) → i < count →
+        specs.brought bytes.new (first + i) ≡ specs.banks_col ciram.now way chr.now all.now v i fe
+    }
+    ensures real_out { specs.Real (specs.brought bytes.new) }
+    ensures laid {
+        specs.RunLaid ciram.now way chr.now all.now v first count fe row.old.codes row.new.codes
+    }
 {
     let names = ciram_index(way, nt_addr(v));
     let attrs = ciram_index(way, at_addr(v & 0x7FE0));
