@@ -84,6 +84,15 @@ def title(name):
     return found[0]
 
 
+def one_way(held):
+    """The same without two opposite directions, which a pad can't press. One game crashes on them."""
+    if held[:2] == "RL":
+        held = "R." + held[2:]
+    if held[2:4] == "DU":
+        held = held[:2] + ".U" + held[4:]
+    return held
+
+
 def buttons(frames, seed, pal=False):
     """A movie, as FCEUX has them, of random buttons on the first pad, each held for seven frames. Start is
     pressed now and then."""
@@ -97,6 +106,7 @@ def buttons(frames, seed, pal=False):
     for frame in range(frames):
         if frame % 7 == 0:
             held = "".join(it if it != "S" and it != "T" and rng.random() < 0.5 else "." for it in "RLDUTSBA")
+            held = one_way(held)
         start = frame // 16 % 8 == 3
         lines.append(f"|0|{held[:4] + 'T' + held[5:] if start else held}|||")
     return "\n".join(lines) + "\n"
