@@ -46,6 +46,9 @@ pub struct Moment {
     pub follows: bool,
     /// Whether the dot in which a write to `$2004` stores lasts until M2 has risen in the CPU's next cycle.
     pub lasts: bool,
+    /// Whether it lasts so much longer that a colour which the CPU reads from `$2007` in that cycle still reaches the
+    /// cell whole, also where the picture is blanked (`late_byte`).
+    pub settles: bool,
 
     ghost starts_ok: { starts ≤ 2 },
     ghost copies_ok: { copies ≤ 2 },
@@ -57,7 +60,7 @@ pub struct Moment {
 pub fn some_moment() -> Moment
     ensures sem { result ≡ specs.some_moment }
 {
-    Moment { starts: 2, copies: 2, middles: 2, late: 2, missed: 1, open_at_rise: false, open_at_value: false, open_at_high: false, row_turns: false, follows: false, lasts: false }
+    Moment { starts: 2, copies: 2, middles: 2, late: 2, missed: 1, open_at_rise: false, open_at_value: false, open_at_high: false, row_turns: false, follows: false, lasts: false, settles: false }
 }
 
 /// Where a write to `$2004` stores in dot 0 of the pre-render line, while the PPU renders (`place`).
@@ -67,6 +70,8 @@ pub struct Place {
     pub addr: u8,
     /// The secondary address in that dot: the row that takes the copy (`sprites::turn_rows`).
     pub row: u8,
+    /// The byte that the write replaced.
+    pub old: u8,
 }
 
 /// Advances the per-bit I/O latch decay timers by one dot.
@@ -137,7 +142,7 @@ pub fn follow(ppu: &mut Ppu)
     let what = ppu.latch_follows;
     ppu.latch_follows = 0;
     if what == super::FOLLOWS_OAM {
-        refresh_latch(ppu, ppu.spr.oam_read_latch, 0xFF);
+        refresh_latch(ppu, oam_shows(ppu), 0xFF);
     } else if what == super::FOLLOWS_BUFFER {
         refresh_latch(ppu, ppu.read_buffer, 0xFF);
     } else {
@@ -145,6 +150,19 @@ pub fn follow(ppu: &mut Ppu)
         let hit = if ppu.sprite0_hit { set } else { 0 };
         let over = if ppu.sprite_overflow { 0x20 } else { 0 };
         refresh_latch(ppu, hit | over, 0x60);
+    }
+}
+
+/// The byte that OAM shows in the dot that is about to end, while rendering is on: the sprite unit's, and in dot 0 of the
+/// line after the picture the one at OAMADDR.
+/// https://www.nesdev.org/wiki/PPU_sprite_evaluation
+fn oam_shows(ppu: &Ppu) -> u8
+    ensures sem { result ≡ specs.oam_shows ppu.now }
+{
+    if ppu.scanline == timing::region_timing(ppu.region).post_render_line {
+        super::sprites::primary_byte(ppu, ppu.oam_addr)
+    } else {
+        ppu.spr.oam_read_latch
     }
 }
 
@@ -388,6 +406,18 @@ fn spoil_rows(ppu: &mut Ppu, data: u8, before: u8, moment: Moment)
     }
 }
 
+/// The flags as `$2002` shows them, above the bits that it leaves open.
+/// https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
+fn status_byte(ppu: &Ppu) -> u8
+    ensures sem { result ≡ specs.reg_status_byte ppu.now }
+{
+    let mut status = ppu.io_latch & 0x1F;
+    if ppu.vblank { status |= 0x80; }
+    if ppu.sprite0_hit { status |= 0x40; }
+    if ppu.sprite_overflow { status |= 0x20; }
+    status
+}
+
 fn read_status(ppu: &mut Ppu, moment: Moment) -> u8
     ensures keeps_pos {
         (ppu.new.region ≡ ppu.old.region)
@@ -416,11 +446,7 @@ fn read_status(ppu: &mut Ppu, moment: Moment) -> u8
         }
     }
 
-    let mut status = ppu.io_latch & 0x1F;
-    if ppu.vblank { status |= 0x80; }
-    if ppu.sprite0_hit { status |= 0x40; }
-    if ppu.sprite_overflow { status |= 0x20; }
-
+    let status = status_byte(ppu);
     ppu.vblank = false;
     ppu.w = false;
     // Reading $2002 drives and refreshes only bits 7-5; bits 4-0 stay open bus.
@@ -432,6 +458,10 @@ fn read_status(ppu: &mut Ppu, moment: Moment) -> u8
 /// last dot that began before the read has left that in `oam_read_latch`. On a console the byte takes
 /// so long to the CPU that the dots which still begin before M2 falls come too late: with the dot
 /// after, which a simulation without delays shows, AccuracyCoin's "$2004 Stress Test" fails.
+///
+/// So a read before dot 0 of the line after the picture still returns the picture's last byte, and one before dot 0 of
+/// the pre-render line the byte at OAMADDR. Read from the 2C02's netlist in all four positions of the clocks
+/// (`tools/hwtests`, `OAM READS/AT THE END` and `AT THE BEGIN`).
 /// https://www.nesdev.org/wiki/PPU_registers#OAMDATA
 /// https://www.nesdev.org/wiki/PPU_sprite_evaluation
 fn read_oam_data(ppu: &mut Ppu, moment: Moment) -> u8
@@ -443,10 +473,12 @@ fn read_oam_data(ppu: &mut Ppu, moment: Moment) -> u8
     }
     ensures sem { (ppu.new, result) ≡ specs.reg_read_oam_data ppu.old moment }
 {
-    let t = timing::region_timing(ppu.region);
-    let pre = ppu.scanline == t.pre_render_line;
-    let val = if (ppu.scanline < t.visible_lines || pre) && ppu.rendering_enabled() {
+    let renders = timing::is_rendering(ppu);
+    if renders {
         ppu.latch_follows = if moment.follows { super::FOLLOWS_OAM } else { 0 };
+    }
+    let first = ppu.dot == 0 && ppu.scanline == timing::region_timing(ppu.region).pre_render_line;
+    let val = if renders && !first {
         ppu.spr.oam_read_latch
     } else {
         // UNPINNED: exact byte returned by $2004 during PAL 2C07 forced OAM refresh
@@ -574,27 +606,107 @@ pub fn replaced(ppu: &Ppu, moment: Moment) -> Option<u8>
     if steps_only(ppu, moment) { None } else { Some(ppu.oam[ppu.oam_addr as usize]) }
 }
 
-/// Where a write to `$2004` at `moment` stores in dot 0 of the pre-render line (`enters`), if that dot lasts so
-/// long that the CPU's next access can still put its own byte on the PPU's bus (`Moment::lasts`). OAMADDR moves on in
+/// Where a write to `$2004` at `moment` stores in dot 0 of the pre-render line, if it does (`enters`). If that dot lasts
+/// long enough, the CPU's next access still puts its own byte on the PPU's bus (`Moment::lasts`). OAMADDR moves on in
 /// between, so the place has to be kept.
 /// Read from the 2C02's netlist (`tools/hwtests`, `REGISTERS TO OAM/BEGIN` and `BEGIN AGAIN`, in all four positions).
 /// UNPINNED for the 2C07 and the UA6538.
 /// https://www.nesdev.org/wiki/PPU_registers#OAMDATA
 pub fn place(ppu: &Ppu, moment: Moment) -> Option<Place>
+    ensures sem { result ≡ specs.reg_place ppu.now moment }
 {
-    if moment.lasts && enters(ppu, moment) {
-        Some(Place { addr: ppu.oam_addr, row: ppu.spr.oam2_addr })
+    if enters(ppu, moment) {
+        Some(Place { addr: ppu.oam_addr, row: ppu.spr.oam2_addr, old: ppu.oam[ppu.oam_addr as usize] })
     } else {
         None
     }
 }
 
-/// Stores there what the access of the cycle after has put on the PPU's bus. Where that dot copies a row
-/// (`sprites::turn_rows`), both rows are open, and the copy takes the byte as well.
-pub fn enter_late(ppu: &mut Ppu, at: Place)
+/// What OAM showed in the dot before the one in which a write to `$2004` stores, seen from the cycle after the write, which
+/// replaced `byte`. A read of `$2004` then finds that, and keeps it in the cell.
+///
+/// It is another byte than `byte` at the end of the picture. If the store comes in dot 0 of the line after it, the dot
+/// before is the picture's last, which shows the sprite unit's byte. If it comes later, but the write was before dot 0,
+/// then that dot has copied another row over the cell (`sprites::turn_rows`).
+/// Read from the 2C02's netlist in all four positions of the clocks (`tools/hwtests`, `REGISTERS TO OAM/ENDS 22 4` and
+/// `ENDS AGAIN 24 4`). **Not checked on a console.** UNPINNED for the 2C07 and the UA6538.
+/// https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+pub fn shown_before(ppu: &Ppu, moment: Moment, byte: u8) -> u8
+    ensures sem { result ≡ specs.reg_shown_before ppu.now moment «byte» }
+{
+    let line = timing::region_timing(ppu.region).visible_lines;
+    if !ppu.rendering_active || ppu.scanline != line || ppu.dot > 3 {
+        return byte;
+    }
+    let addr = ppu.oam_addr.wrapping_sub(1);
+    let row = ppu.spr.oam2_addr & 0x1F;
+    if pulse_dot(ppu, moment) == 3 {
+        ppu.spr.oam_read_latch
+    } else if ppu.dot > 0 && ppu.oam_prerender_copy && row != addr >> 3 {
+        ppu.oam[(row as usize) * 8 + (addr & 7) as usize]
+    } else {
+        byte
+    }
+}
+
+/// The byte that OAM gets in the end when a read of `reg` follows a write to `$2004` which replaced `old` and still
+/// stores (`replaced`, `place`): what the PPU's bus holds as the cell closes.
+///
+/// A read of `$2004` shows the cell itself and so gives it back the byte from before the write. `$2002` gives the flags as
+/// they are then, and `$2007` what it shows then (`port_at`), which can be something else than the CPU gets a little
+/// later. Where the picture is blanked (`blanked`), the lower four bits of a colour come later than the rest, and they are
+/// still 0 then, except where the dot lasts longest (`Moment::settles`). The other registers leave the written byte on
+/// the bus.
+/// Read from the 2C02's netlist in all four positions of the clocks (`tools/hwtests`, `REGISTERS TO OAM`, the tests `TURN`,
+/// `ENDS`, `BLANK'S` and `SCREEN`). **Not checked on a console.**
+/// https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+pub fn late_byte(ppu: &Ppu, reg: u16, moment: Moment, old: u8) -> u8
+    ensures sem { result ≡ specs.reg_late_byte ppu.now reg moment «old» }
+{
+    match reg & 7 {
+        2 => status_byte(ppu),
+        4 => if ppu.memories_readable { old & 0xFF } else { ppu.io_latch },
+        7 => {
+            let port = port_at(ppu, moment.middles as u16);
+            let byte = port_byte(ppu, port, ppu.io_latch & 0xC0);
+            if is_buffer(port) || moment.settles || !blanked(ppu, moment) { byte } else { byte & 0xF0 }
+        }
+        _ => ppu.io_latch,
+    }
+}
+
+/// Whether the PPU blanks its video output in the dot in which that cell closes: from dot 272 to dot 329 of each line, and
+/// all the time from dot 272 of the second line after the picture to dot 329 of the pre-render line.
+/// Read from the 2C02's netlist (`tools/hwtests`, `REGISTERS TO OAM/SCREEN`). UNPINNED for the 2C07 and the UA6538.
+/// https://www.nesdev.org/wiki/NTSC_video
+fn blanked(ppu: &Ppu, moment: Moment) -> bool
+    ensures sem { result ≡ specs.reg_blanked ppu.now moment }
+{
+    let t = timing::region_timing(ppu.region);
+    let count = ppu.dot + moment.middles as u16;    // two more than that dot
+    if count >= 274 && count < 332 {
+        true
+    } else if ppu.scanline == t.pre_render_line {
+        count < 274
+    } else if ppu.scanline == t.visible_lines + 1 {
+        count >= 332
+    } else {
+        ppu.scanline > t.visible_lines + 1
+    }
+}
+
+/// Stores `byte` there. Where that dot copies a row (`sprites::turn_rows`), both rows are open, and the copy takes the
+/// byte as well.
+pub fn enter_late(ppu: &mut Ppu, at: Place, byte: u8)
+    ensures keeps_pos {
+        (ppu.new.region ≡ ppu.old.region)
+        × (ppu.new.scanline ≡ ppu.old.scanline)
+        × (ppu.new.dot ≡ ppu.old.dot)
+        × (ppu.new.vblanks ≡ ppu.old.vblanks)
+    }
+    ensures sem { ppu.new ≡ specs.reg_enter_late at «byte» ppu.old }
 {
     let addr = at.addr;
-    let byte = ppu.io_latch;
     ppu.oam[addr as usize] = if (addr & 3) == 2 { byte & 0xE3 } else { byte };
     ppu.spr.secondary_oam[(addr >> 3) as usize] = byte;
     if ppu.oam_prerender_copy {
@@ -639,6 +751,7 @@ pub fn store_late(ppu: &mut Ppu, byte: u8)
 /// Read from the 2C02's netlist (`tools/hwtests`, `REGISTERS TO OAM/BEGIN AGAIN 3` and `BEGIN AGAIN 6`, position 3).
 /// https://www.nesdev.org/wiki/PPU_registers#OAMADDR_precautions
 pub fn row_copied(ppu: &Ppu) -> bool
+    ensures sem { result ≡ specs.reg_row_copied ppu.now }
 {
     let line = timing::region_timing(ppu.region).pre_render_line;
     ppu.rendering_active && ppu.scanline == line && (ppu.dot == 1 || ppu.dot == 2)

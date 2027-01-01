@@ -19,13 +19,14 @@ from Rattle.cart.types use Cart, Region
 from Rattle.cpu.types use Cpu
 from Rattle.nes.specs.Clock use cpu_div, is_dendy, moment, timing_spec
 from Rattle.nes.specs.Dma use
-    dma_replaced, dma_start_dmc_disable, dma_start_dmc_enable_delay, dma_start_dmc_load, dma_start_oam, dma_step
+    NoStore, dma_replaced, dma_start_dmc_disable, dma_start_dmc_enable_delay, dma_start_dmc_load, dma_start_oam,
+    dma_step, still_enters, store_ends, store_ends_idle
 from Rattle.nes.specs.Ports use ports_read_port, ports_write
 from Rattle.nes.types use
     Counters, Input, Nes, Output, clock-Clock as Clock, dma-BusOwner as BusOwner,
     dma-Dma as Dma, ports-Ports as Ports
-from Rattle.ppu.specs.Registers use reg_replaced
-from Rattle.ppu.types use Ppu, registers-Moment as Moment
+from Rattle.ppu.specs.Registers use reg_late_at, reg_place, reg_replaced
+from Rattle.ppu.types use Ppu, registers-Moment as Moment, registers-Place as Place
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, bit_and, bit_or, cond, eqb, false, leb, ltb, not, true,
     ◌%◌, ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌⊎◌
@@ -228,8 +229,31 @@ write_cart_nes nes addr byte =
 abbrev pub ppu_moment : Region → Clock → Moment
 ppu_moment region clk = moment (timing_spec region) clk.ppu_wait
 
+-- The PPU `after` a read of register `reg` in this cycle, with the end of a store in OAM that the cycle before made
+-- around dot 0 of the pre-render line (`store_ends`). The read leaves its own byte there.
+-- https://www.nesdev.org/wiki/PPU_registers#OAMDATA
+abbrev pub read_ends : Nes → (reg : ℕ) → (after : Ppu) → Ppu
+read_ends nes reg after =
+  let at = ppu_moment nes.region nes.clock in
+  let flags = eqb reg 2 in
+  store_ends nes.dma at flags (reg_late_at nes.ppu (still_enters nes.dma at flags) reg at) after
+
+-- The same after a write of `byte`.
+abbrev pub write_ends : Nes → (byte : ℕ) → (after : Ppu) → Ppu
+write_ends nes byte after = store_ends nes.dma (ppu_moment nes.region nes.clock) false byte after
+
+-- If the cycle before made no such store, nothing is left to do.
+pub read_ends_idle : (nes : Nes) (reg : ℕ) (after : Ppu) → NoStore nes.dma → read_ends nes reg after ≡ after
+read_ends_idle nes reg after none =
+  let at = ppu_moment nes.region nes.clock in
+  store_ends_idle nes.dma at (eqb reg 2) (reg_late_at nes.ppu (still_enters nes.dma at (eqb reg 2)) reg at) after none
+
+pub write_ends_idle : (nes : Nes) (byte : ℕ) (after : Ppu) → NoStore nes.dma → write_ends nes byte after ≡ after
+write_ends_idle nes byte after none = store_ends_idle nes.dma (ppu_moment nes.region nes.clock) false byte after none
+
 -- Only the PPU's registers ($2000-$3FFF) remain parameterized. `before` is the byte in OAM that the cycle
--- before replaced, if it did: the PPU stores so late that this cycle's byte counts.
+-- before replaced, if it did: the PPU stores so late that this cycle's byte counts. `read_ends` and `write_ends`
+-- have what is left of that around dot 0 of the pre-render line.
 pub record PpuBusHooks : Type 0 where
   pub ppu_read : (before : Option ℕ) → Ppu → ℕ → Moment → Cart → (Ppu × Cart × ℕ)
   pub ppu_write : (before : Option ℕ) → Ppu → ℕ → ℕ → ℕ → Moment → Cart → (Ppu × Cart)
@@ -241,7 +265,7 @@ cpu_read_spec h nes addr pads =
     Ram _ ↦ (read_ram_nes nes addr, read_ram_val nes addr, 0)
     | PpuReg reg ↦
       let r = h.ppu_read (dma_replaced nes.dma) nes.ppu reg (ppu_moment nes.region nes.clock) nes.cart in
-      (record nes { ppu = r.0; cart = r.1; bus = r.2 }, r.2, 0)
+      (record nes { ppu = read_ends nes reg r.0; cart = r.1; bus = r.2 }, r.2, 0)
     | ApuStatus ↦ (read_4015_nes nes, read_4015_val nes, 0)
     | JoyPort port ↦ (read_joy_nes nes port pads, read_joy_val nes port pads, cond (eqb port 0) 1 2)
     | CartSpace a ↦ (read_cart_nes nes a, read_cart_val nes a, 0)
@@ -258,7 +282,7 @@ cpu_write_spec h nes addr byte _ =
       record nes {
         bus = byte;
         internal_bus = byte;
-        ppu = r.0;
+        ppu = write_ends nes byte r.0;
         cart = record r.1 { vram = cart_snoop_vram r.1 addr byte };
       }
     | OamDma ↦ write_oam_dma_nes nes byte
@@ -273,6 +297,14 @@ cpu_write_spec h nes addr byte _ =
 abbrev pub stored_by : Ppu → Moment → (addr : ℕ) → Option ℕ
 stored_by ppu moment addr = elim (decode_cpu_write addr) [
   PpuReg reg ↦ cond (eqb reg 4) (reg_replaced ppu moment) None
+  | _ ↦ None
+]
+
+-- Where a write to `addr` at `moment` stores in dot 0 of the pre-render line, if it does (matches
+-- `Nes::entered_by`).
+abbrev pub entered_by : Ppu → Moment → (addr : ℕ) → Option Place
+entered_by ppu moment addr = elim (decode_cpu_write addr) [
+  PpuReg reg ↦ cond (eqb reg 4) (reg_place ppu moment) None
   | _ ↦ None
 ]
 

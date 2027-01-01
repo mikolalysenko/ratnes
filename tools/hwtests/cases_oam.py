@@ -29,6 +29,18 @@ def oam_reads():
             yield s.case("OAM READS", "%s DOT %d" % (what, dot), 14)
 
 
+def oam_turns():
+    """$2004 read in the dots in which the picture begins and ends, with OAMADDR somewhere else than the sprite unit looks: which of
+    the two it shows. https://www.nesdev.org/wiki/PPU_registers#OAMDATA"""
+    for what, line, after in (("AT THE END", 239, 501), ("AT THE BEGIN", 260, 260)):
+        for dot in range(334, 349):
+            name = "%s DOT %d" % (what, dot - 341)
+            r = random.Random("turns " + name)
+            s = Dots((line, dot), line == 239).sprites(crowded(r)).on()
+            s.put_on(r.randrange(8, 256), 0x2003, after, dot - 12).look(0x2004, 0).look(0x2002, 1).look(0x2004, 2)
+            yield s.case("OAM READS", name, 3)
+
+
 def oam_writes():
     """$2003 and $2004 written while the chip works on the sprites, and rendering switched off and on again: what they do to
     OAM. https://www.nesdev.org/wiki/PPU_registers#OAMADDR"""
@@ -207,10 +219,80 @@ def dma_from_registers():
             yield loose(s, "ldx #200\ne1: dex\nbne e1\nstx $2001\n" + OAM % (0x0300, 0x0301)).case("REGISTERS TO OAM", name, 2)
 
 
+# The row of pixels to which the PPU's address has to point two lines before the end of the picture, so that a DMA from its registers
+# moves it into the palette by then. One of the two is right in places 0 and 1, one in 2 and 3, or both are in some.
+INTO_PALETTE = {("ENDS", 0): (193, 192), ("ENDS", 2): (192, 200), ("ENDS AGAIN", 2): (192, 200), ("ENDS AGAIN", 4): (193, 201)}
+
+
+def turned(name, loses, line, phase, high, on, row=None):
+    """A sprite DMA from the PPU's registers that starts in `line` of the second frame. `loses`: the picture is on as that frame
+    begins, so it has lost a dot. `on`: it is still on then. `row`: the row of pixels to which the PPU's address points just before."""
+    r = random.Random("turn " + name)
+    s = Dots((line, phase), loses).sprites(crowded(r))
+    if not loses:
+        s.to(400, 0)
+    s.on().to(440, 20).on(0).put(high, 0x2006).put(r.randrange(256), 0x2006)
+    if on:
+        s.on()
+    if row is not None:
+        at = (row & 7) << 12 | 0xC00 | row >> 3 << 5 | r.randrange(16)
+        s.to(line - 1, 262).put(at >> 8, 0x2006).put(at & 0xFF, 0x2006)
+    s.to(line, phase).do("lda #$20\nsta $4014\n")
+    return loose(s, "ldx #200\ne1: dex\nbne e1\nstx $2001\n" + OAM % (0x0300, 0x0301)).case("REGISTERS TO OAM", name, 2)
+
+
+def stores_at_the_turn():
+    """A write to $2004 that takes effect in dot 0 of the line before the picture, where OAM turns from one address to another with a
+    cell open. The next cycle reads each of the eight registers, and what it gets may still come in time for the cell. With the
+    address in the palette $2007 gives a colour. The same with the two writes of INC $2004.
+    https://www.nesdev.org/wiki/PPU_registers#OAMDATA"""
+    for what, line, first in (("TURN", 258, 4), ("TURN AGAIN", 520, 3)):
+        for place, high in (("", 0x21), (" COLOUR", 0x3F)):
+            for k in range(8):
+                name, phase = "%s %d%s" % (what, k, place), first + 6 * k
+                r = random.Random("turn " + name)
+                s = Dots((line, phase), line > PRE).sprites(crowded(r)).put(high, 0x2006).put(r.randrange(256), 0x2006).on()
+                if line > PRE:
+                    s.to(503, 20).put(high, 0x2006).put(r.randrange(256), 0x2006)
+                s.to(line, phase).do("lda #$20\nsta $4014\n")
+                yield loose(s, "ldx #200\ne1: dex\nbne e1\nstx $2001\n" + OAM % (0x0300, 0x0301)).case("REGISTERS TO OAM", name, 2)
+    # Around the start of the line after the picture, where $2007 goes from the PPU's own fetches to the colour, and with two
+    # dots between the DMAs of a pair. The reads: of $2007 twice with a colour, of $2007, $2004 and $2002.
+    # Each read of $2007 in the picture moves the address on by a row, so a row that gives a colour in the end depends on how many
+    # there are, and that on the place: the first of the two tests is made for places 0 and 1, the other for 2 and 3.
+    for (what, more), rows in INTO_PALETTE.items():
+        for read, k in ((7, 0), (4, 3), (2, 5)):
+            phase = 4 + more + 6 * k
+            yield turned("%s %d %d" % (what, phase, read), what == "ENDS", 499, phase, 0x21, True)
+        for name, row in zip("AB", rows):
+            yield turned("%s %d COLOUR %s" % (what, 4 + more, name), what == "ENDS", 499, 4 + more, 0x21, True, row)
+    # Around the start and the end of the vertical blank, with a read of $2002 as its flag changes, and the sprites' flags. One
+    # is left out: the simulated chips lose the flag there in place 0, and consoles don't (ppu.CONSOLES).
+    for what, line, on in (("BLANK'S START", 500, True), ("BLANK'S END", 520, False)):
+        for loses, phase in ((True, 34), (True, 36), (False, 34), (False, 36)):
+            if not (on and loses and phase == 36):
+                yield turned("%s %d%s" % (what, phase, "" if loses else " AGAIN"), loses, line, phase, 0x21, on)
+    # Which colours lose their lower bits depends on the place on the screen. The palette is full of $2F here, and a DMA reads it
+    # every 48 dots, 32 times.
+    for line, dots in ((265, range(0, 48, 8)), (258, (0,)), (500, (0,))):
+        for dot in dots:
+            s = Dots((line, dot)).put(0, 0x2001).address(0x3F00)
+            s.text += "ldx #32\nlda #$2F\np1: sta $2007\ndex\nbne p1\n"
+            s.t += 291
+            s.address(0x3F00).to(line, dot).do("lda #$20\nsta $4014\n")
+            yield loose(s, "ldx #200\ne1: dex\nbne e1\nldx #6\nd1: lda $2004\nsta $2004\ndex\nbne d1\n" + ROWS).case(
+                "REGISTERS TO OAM", "SCREEN %d/%d" % (line, dot), 32)
+    for dot in range(334, 346):
+        name = "INC DOT %d" % (dot - 341)
+        r = random.Random("turn " + name)
+        s = Dots((260, dot)).sprites(crowded(r)).put(r.randrange(8, 256), 0x2003).on().to(260, dot).do("inc $2004\n")
+        yield loose(s, "ldx #200\ne1: dex\nbne e1\nstx $2001\n" + OAM % (0x0300, 0x0301)).case("REGISTERS TO OAM", name, 2)
+
+
 def sprites_at_random():
     return random_programs(("RANDOM OAM",))
 
 
 def cases():
-    for make in (oam_reads, oam_writes, off_before_the_picture, oam_edges, oam_ends, oam_steps, oam_cuts, dma_from_registers, sprites_at_random):
+    for make in (oam_reads, oam_turns, oam_writes, off_before_the_picture, oam_edges, oam_ends, oam_steps, oam_cuts, dma_from_registers, stores_at_the_turn, sprites_at_random):
         yield from make()

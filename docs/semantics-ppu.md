@@ -1495,7 +1495,8 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    second byte in both places. With rendering on no record of a console shows which way
    position 3 goes, so there it is as in the netlist (UNPINNED).
 5. **`$2004`, read.** It returns what OAM showed in the last dot that ended before the fall
-   (`read_oam_data`). On the pre-render line that is `$FF` in dots 1 to 64, with nothing written,
+   (`read_oam_data`). So a read whose dot is dot 0 of the line after the picture still gets the picture's last byte, and one
+   in dot 0 of the pre-render line the byte at OAMADDR. On the pre-render line it is `$FF` in dots 1 to 64, with nothing written,
    and then a byte of secondary OAM. The latch behind the PPU's data pins goes on following OAM until the
    PPU sees M2 fall, after the CPU has taken its byte. In positions 0, 2 and 3 one more dot ends in
    between, so the low five bits of a read of `$2002` that follows, which come from that latch, are the
@@ -1509,6 +1510,20 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    - a sprite DMA from the pages `$20` to `$3F` stores for each byte what the read after it returns;
    - a read of `$2004` right after a write still finds the old address and the old byte, and this old byte
      is what is stored.
+
+   What counts is the PPU's bus as the cell closes, one to four master clocks into the next cycle, by the position. That is
+   before the CPU takes its byte, so the two can differ (`registers::late_byte`):
+   - `$2002` gives OAM the flags as they are then, though the CPU may find them cleared already;
+   - `$2007` with the address in the palette gives the colour, or at the edges of the picture what it shows a dot sooner
+     than the CPU sees it. Where the video output is blanked, the colour's lower four bits come after the rest and are still
+     0, but for position 0. That is so from dot 272 to dot 329 of each line, and all the time from line 241, dot 272, to line
+     261, dot 329 (`registers::blanked`);
+   - at the end of the picture dot 0 of line 240 copies a row (`turn_rows`), perhaps over the cell, after the write and before
+     its store. A read of `$2004` then finds the copied byte, and if the store comes in dot 0 itself, the last byte that the
+     sprite unit showed (`registers::shown_before`).
+
+   This was read from the netlist with sprite DMAs from the PPU's registers (ROM `oam`, `REGISTERS TO OAM`), and 400 random
+   programs of that kind in four positions gave the same bytes here as there. No console's record of it is known.
 
    With RAM, the cartridge or the sound chip in the next cycle nothing is different. ratnes therefore stores
    at once and corrects the store in the next cycle if that accesses a register (`registers::replaced`,
@@ -1559,10 +1574,11 @@ the first half of a dot (positions 2 and 3) and *late* in the second (positions 
    and OAMADDR moves on by four. A sprite DMA that runs into the picture or out of it meets these dots.
 
    In positions 0, 1 and 2 that dot 0 lasts until M2 has risen in the CPU's next cycle. If that cycle accesses one of
-   the PPU's registers, the cell takes that register's byte in the end, as in the vertical blank. Dot 0 also copies the
+   the PPU's registers, the cell takes that register's byte in the end, as in the vertical blank. In position 3 only
+   the flags of `$2002` are quick enough (`Nes::still_enters`). Dot 0 also copies the
    row at OAMADDR (`turn_rows`), and both rows are open, so the copy gets the byte as well. `Ppu::place` keeps the two
-   places, `LastAccess::Entered` carries them into the next cycle, and `Ppu::end_store` stores there. In position 3
-   the pulse may come in the last dot before, and the next access only after dot 0. Then the byte is put right at
+   places and the old byte, `LastAccess::Entered` carries them into the next cycle, and `Ppu::end_store` stores there. In
+   position 3 the pulse may come in the last dot before, and the next access only after dot 0. Then the byte is put right at
    OAMADDR as ever, and `end_store` makes dot 0's copy once more.
 
    The wiki says that writes during rendering don't modify OAM. All of this but OAMADDR's step by four is
