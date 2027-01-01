@@ -20,6 +20,8 @@ link each reference movie to its authors.
 | **Battletoads** (USA, AxROM) | [`battletoads-3349.rnm`](battletoads-3349.rnm) | **3,348** | `0:55.708` | Power-on to closing scene & text | Native `.rnm` recording required `power-on.dot-offset 1` (`get-first 0`). Verified on proof-checked `ratnes` (`run 51672481983`) and `tools/clocked`. |
 | **Contra** (USA, UNROM) | [`contra-4598.rnm`](contra-4598.rnm) | **4,598** | `1:16.51` | Two-player Stage 1 warp to the full ending | [Requires a specific power-on phase](#4-contra). Verified in `ratnes`, `tools/clocked` and Mesen 2.1.1 with matching clocks. |
 | **Karnov** (USA, mapper 206) | [`karnov-1485.rnm`](karnov-1485.rnm) | **1,485** | `0:24.709` | Stage select to stage 3, then a jump to the ending (first Start to ending) | [Works in 20 of 24 power-on phases](#5-karnov). Verified in `ratnes` and Mesen 2.1.1. |
+| **Mike Tyson's Punch-Out!!** (Japan, USA, Rev 1, MMC2) | [`punchout-926.rnm`](punchout-926.rnm) | **926** | `0:15.408` | Staff credits by their password (power-on to credits) | [Proved to be the fastest](#6-mike-tysons-punch-out). Works in all 24 power-on phases. Verified in `ratnes` and Mesen 2.1.1. |
+| **Mike Tyson's Punch-Out!!** (Japan, USA, Rev 1, MMC2) | [`punchout-5872.rnm`](punchout-5872.rnm) | **5,872** | `1:37.706` | Tyson beaten, by his password (power-on to the win) | [Works in all 24 power-on phases](#6-mike-tysons-punch-out). Verified in `ratnes` and Mesen 2.1.1. |
 
 ---
 
@@ -53,6 +55,16 @@ link each reference movie to its authors.
       <img src="media/karnov-1485.gif" alt="Karnov from stage 3 to the ending in 1,485 frames" width="210"><br>
       <b><a href="karnov-1485.rnm">karnov-1485.rnm</a></b><br>
       Karnov — 1,485f (<code>0:24.709</code>)
+    </td>
+    <td align="center" width="25%">
+      <img src="media/punchout-926.gif" alt="Mike Tyson's Punch-Out!! staff credits in 926 frames" width="210"><br>
+      <b><a href="punchout-926.rnm">punchout-926.rnm</a></b><br>
+      Punch-Out!!, credits — 926f (<code>0:15.408</code>)
+    </td>
+    <td align="center" width="25%">
+      <img src="media/punchout-5872.gif" alt="Mike Tyson beaten in frame 5,872, three times as fast as played" width="210"><br>
+      <b><a href="punchout-5872.rnm">punchout-5872.rnm</a></b><br>
+      Punch-Out!!, Tyson — 5,872f (<code>1:37.706</code>)
     </td>
   </tr>
 </table>
@@ -264,12 +276,60 @@ fault of the game was known before. If you do, [please tell us](https://github.c
 
 </details>
 
+### 6. Mike Tyson's Punch-Out!!
+
+[**Download `punchout-926.rnm`**](punchout-926.rnm) · staff credits in frame **926** (`0:15.408`)<br>
+[**Download `punchout-5872.rnm`**](punchout-5872.rnm) · Tyson beaten in frame **5,872** (`1:37.706`)
+
+Both are for the Japanese and US cartridge, Rev 1, NTSC. Frames are counted from 0 at power-on.
+
+```sh
+ratnes run punchout.nes --movie runs/punchout-926.rnm --frames 1700 --split credits=ram:eq:04B0:F6
+ratnes run punchout.nes --movie runs/punchout-5872.rnm --frames 9960 \
+  --split win=ram:eq:0000:FC,eq:0001:0D --split the-end=ram:eq:0001:0E,eq:04B0:F5
+```
+
+This should report the credits in frame 926, the win in frame 5,872 and `THE END` in frame 9,795.
+
+**The credits** have a password of their own, 106 113 0120, and A, B and Select behind it. The run enters it as soon as the
+screen takes buttons, with the last ones in frame 695. **It is proved that no input gets there sooner**, whatever is pressed
+on both controllers, in any cycle, and however the clocks stand at power-on. [games/punchout](../games/punchout/README.md)
+says what the proof covers and what it takes for granted.
+
+**The fight.** The password 007 373 5963 leads straight to Tyson. He is knocked down three times in round 1, at 1:59 on the
+clock. Start and Select do nothing in the fight, but the random numbers depend on them, so the run presses them to choose his
+attacks. Behind the win it only presses Start, up to `THE END`. For this run there is no lower bound so far.
+
+**Verification.** Each run was replayed on `ratnes` in all 24 NTSC [clock combinations](../docs/nondeterminism.md) with zero-filled
+RAM, always with the same frames as above, and Mesen 2.1.1 reaches the credits, the win and `THE END` in these frames too. Neither
+was tried on a console. No frame holds left and right, or up and down, at the same time.
+
+The inputs were found by search, and we used no published movie. If someone was faster, or found the same before,
+[please tell us](https://github.com/mikolalysenko/ratnes/issues/new).
+
+**ROM:** `Mike Tyson's Punch-Out!! (Japan, USA) (Rev 1).nes` (whole-file SHA-256
+`e1e7ea03309e370240e90ad80815b484e1c537107d8620e2479f8169cf237c8f`).
+
+<details>
+<summary>Keyframe contact sheet — credits (<code>punchout-926-sheet.png</code>)</summary>
+
+![Punch-Out!! staff credits contact sheet](media/punchout-926-sheet.png)
+
+</details>
+
+<details>
+<summary>Keyframe contact sheet — Tyson (<code>punchout-5872-sheet.png</code>)</summary>
+
+![Punch-Out!! Tyson fight contact sheet](media/punchout-5872-sheet.png)
+
+</details>
+
 ## Publication credits
 
 Thank you to everyone who published a movie, documented a route or preserved an
 earlier run. These are the author credits in our [Mario](../tools/compare/corpus/smb_runs.json)
 and [NES](../tools/compare/corpus/nes_runs.json) catalogs for the first four games above;
-there is no Karnov movie in them.
+there is no Karnov or Punch-Out!! movie in them.
 Each number links to the original TASVideos publication. We include earlier movies
 even when a later run improved the time. The per-game notes above identify which
 parts we used directly. [Comparison results](../docs/compare-sweep.md) record which

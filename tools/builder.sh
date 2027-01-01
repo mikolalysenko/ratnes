@@ -25,6 +25,8 @@
 #   RATNES_TREE          name of this tree on the builder (default: folder name)
 #   RATNES_TIMEOUT       seconds before a run is killed (default 900; 1800 for
 #                        `games`, whose eight whole-game checks take about 1000)
+#   RATNES_MEMORY        the memory limit of the run, such as 3G (default 1500M);
+#                        others use the builder too, so only as much as it takes
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 
@@ -87,6 +89,11 @@ if [[ ! $limit =~ ^[0-9]+$ ]]; then
     echo "builder.sh: RATNES_TIMEOUT must be a number of seconds" >&2
     exit 2
 fi
+memory=${RATNES_MEMORY:-1500M}
+if [[ ! $memory =~ ^[0-9]+[MG]$ ]]; then
+    echo "builder.sh: RATNES_MEMORY must be a size such as 1500M or 3G" >&2
+    exit 2
+fi
 if [[ $1 == run ]]; then
     shift
     command=("$@")
@@ -113,4 +120,5 @@ exec ssh "${ssh_opts[@]}" "$host" "set -e; cd $dir; exec 9<$dir/lock; flock 9; d
     rm -rf \"\$d\"; mv \"\$d.in.$stamp\" \"\$d\"; \
     find $dir/trees -maxdepth 1 -name '*.in.*' -mmin +240 -exec rm -rf {} +; \
     exec env RATNES_BUILDER=$dir RATNES_PROJECT=\$d RATNES_WORK=$dir/work/$tree \
+    RATNES_MEMORY=$memory \
     timeout --kill-after=10 $limit $dir/bin/sandbox.sh$quoted"

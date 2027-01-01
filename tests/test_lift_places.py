@@ -3,12 +3,13 @@
 Small programs, each with a table written by hand. The first never does anything, so its byte never
 changes. The second waits twice for the vertical blank, so one frame at least ends before its byte
 changes. The third counts NMIs. The fourth switches the sample channel on, which may then hold the
-CPU at any time, and another one starts a sprite DMA at the end of a frame. In the last four, an NMI
+CPU at any time, and another one starts a sprite DMA at the end of a frame. In the next four, an NMI
 handler may be interrupted by the next NMI, so that a row stands for many depths of the stack, the
 player leaves a loop whose passes all take the same time, a handler waits for bit 6 of the status
-register, and a program looks at that bit for ever while the sprites are off. The one for the MMC2
-chooses a bank and runs in it. Each table is accepted for what is true, and refused as soon as
-anything in it, or in the claim, is wrong.
+register, and a program looks at that bit for ever while the sprites are off. Then one waits for an
+NMI that comes promptly once the PPU has the bit for it. The one for the MMC2 chooses a bank and
+runs in it. Each table is accepted for what is true, and refused as soon as anything in it, or in
+the claim, is wrong.
 
 https://www.nesdev.org/wiki/PPU_registers#PPUSTATUS
 https://www.nesdev.org/wiki/PPU_registers#PPUMASK
@@ -59,6 +60,7 @@ class Node:
         self.bounded, self.late, self.loan, self.soon, self.seen, self.loud = 1, 0, 0, 0, 0, 0
         self.ticks, self.lo, self.hi = 0, 2386, 2396
         self.glow, self.rung, self.dusk = 1, 0, 0
+        self.sure, self.owed = 0, 0
         self.low, self.high, self.other, self.base, self.times = 0, 1, NONE, 0, None
         self.known = {}
         for name, value in words.items():
@@ -73,7 +75,8 @@ class Node:
         its cells."""
         return (bytes([*self.a, *self.x, *self.y, *self.s, *self.p]) + struct.pack("<H", self.pc)
                 + bytes(self.chip) + bytes([self.on, self.up, self.due, self.held, self.bounded, self.late,
-                                            self.loan, self.soon, self.seen, self.loud, self.glow,
+                                            self.loan, self.soon | self.owed << 2 | self.sure << 4,
+                                            self.seen, self.loud, self.glow,
                                             self.low, self.high, self.dusk])
                 + struct.pack("<IIIIIII", self.hi, self.rung, base, at, at + len(self.known), first, self.other))
 
@@ -1035,8 +1038,105 @@ class SpritesOff(PlacesCase):
                     self.refuse(self.table(), change)
 
 
-if __name__ == "__main__":
-    unittest.main()
+class Prompt(PlacesCase):
+    """The program waits for NMIs in a loop, and the handler stores in the control register again.
+    Once two frames have ended, that store sets the bit for NMIs in the PPU too. From then on no NMI
+    can be left out: behind the end of a frame it comes within two instructions, so nothing has to
+    be shown of a third. `owed` counts them down, and `sure` says what is known of the PPU: 1 that
+    no sprite DMA was started from its registers, and 2 that it has the bit as well."""
+
+    @staticmethod
+    def code(page=0x02, loop=(0x2C, 0x00, 0x03), store=(0x8D, 0x00, 0x20)):
+        """`page` goes to $4014 at the start, `loop` is an instruction in front of the jump, and
+        `store` is that of the handler."""
+        start = bytes([0x78, 0xA9, page, 0x8D, 0x14, 0x40, 0xA9, 0x80, 0x8D, 0x00, 0x20,
+                       *loop, 0x4C, 0x0B, 0xC0])
+        return start + b"\xEA" * (0x20 - len(start)) + bytes([*store, 0x40])
+
+    CODE = code.__func__()
+    LOOP = (0xC00B, 0xC00E)
+
+    def table(self, ticks=4):
+        """In the rows `in` the bit is not known to be in the PPU, in `on` it is, and `due` are those
+        behind the end of a frame. `back` and `home` are the handler, for either kind."""
+        loose = {"a": (0x80, 255), "on": 1, "lo": 0, "soon": 2}
+        names, entries = ["start"], [(Node(0xC000, sure=1, dusk=3), [run(5)], ("in", 0, 0))]
+
+        def add(name, node, *words):
+            names.append(name)
+            entries.append((node, *words))
+        for t in range(ticks):
+            for k, pc in enumerate(self.LOOP):
+                stack = {cell: (0, 0) for cell in (0x1FB, 0x1FC, 0x1FD)}
+                here = {"pc": pc, "p": (0x24, 0x3D), "hi": FULL, "ticks": t, "known": stack, **loose}
+                there = {"pc": 0xC020, "p": (0x24, 0x3D), "s": (0xFA, 255), "hi": 3840, "ticks": t, **loose,
+                         "soon": 0, "known": {0x1FB: (0x24, 0x3D), 0x1FC: (pc & 0xFF, 255), 0x1FD: (0xC0, 255)}}
+                near = {"due": 2, "held": 2}
+                add(("in", t, k), Node(**here, **near, sure=1),
+                    [step(("back", t, k), ("in", t + 1, 1 - k))], ("in", t, 1 - k))
+                add(("back", t, k), Node(**there, sure=1), [run(2)], ("on" if t > 1 else "in", t, k))
+                if t < 2:
+                    continue
+                add(("on", t, k), Node(**here, sure=2), [step(NONE, ("due", t + 1, 1 - k))], ("on", t, 1 - k))
+                add(("home", t, k), Node(**there, sure=2), [run(2)], ("on", t, k))
+                if t > 2:
+                    add(("due", t, k), Node(**{**here, "hi": 12}, **near, sure=2, owed=3),
+                        [step(("home", t, j)) for j in (k, 1 - k, k)], NONE)
+        at = {name: i for i, name in enumerate(names)}
+        find = lambda name: at.get(name, NONE) if isinstance(name, tuple) else name
+        self.at = at
+        return Table(0x12, 0x13, ticks, *(
+            (node, [(kind, bit, one, find(a), find(b), find(c)) for kind, bit, one, a, b, c in lines], find(to))
+            for node, lines, to in entries))
+
+    def code_of(self, ticks=4, **words):
+        return self.answer(self.table(ticks).pack(), ines(program(self.code(**words)), mapper=1)).returncode
+
+    def test_no_nmi_is_left_out(self):
+        self.accept(self.table())
+        self.accept(self.table(ticks=7))
+
+    def test_an_instruction_that_touches_the_flags(self):
+        """A load from the status register can take the NMI away, and a store to the control register
+        can move it. The same load from RAM does neither."""
+        for loop in ((0x2C, 0x02, 0x20), (0x8D, 0x00, 0x20)):
+            with self.subTest(loop):
+                self.assertEqual(self.code_of(loop=loop), 1)
+
+    def test_the_handler_has_to_set_the_bit(self):
+        for store, code in (((0x8D, 0x08, 0x20), 0), ((0x2C, 0x00, 0x03), 1)):
+            with self.subTest(store):
+                self.assertEqual(self.code_of(store=store), code)
+
+    def test_a_copy_from_the_registers_of_the_ppu(self):
+        """A sprite DMA from there reads the status register too."""
+        for page, code in ((0x1F, 0), (0x20, 1), (0x3F, 1), (0x40, 0)):
+            with self.subTest(page):
+                self.assertEqual(self.code_of(page=page), code)
+
+    def test_a_count_that_is_not_right(self):
+        for row, owed in ((("due", 3, 0), 0), (("due", 3, 0), 1), (("due", 3, 0), 2), (("on", 2, 0), 1),
+                          (("on", 2, 0), 3), (("home", 3, 0), 2), ("start", 1), ("start", 3)):
+            with self.subTest((row, owed)):
+                def change(t):
+                    t.entries[self.at[row]][0].owed = owed
+                self.refuse(self.table(), change)
+
+    def test_more_than_is_known(self):
+        for row, sure in (("start", 2), (("in", 0, 0), 2), (("in", 2, 0), 2), (("back", 1, 0), 2),
+                          (("on", 2, 0), 3), (("due", 3, 0), 3), ("start", 15)):
+            with self.subTest((row, sure)):
+                def change(t):
+                    t.entries[self.at[row]][0].sure = sure
+                self.refuse(self.table(), change)
+
+    def test_less_than_is_needed(self):
+        for row, sure in (("start", 0), (("in", 0, 0), 0), (("back", 2, 0), 0), (("on", 2, 0), 1),
+                          (("due", 3, 0), 1)):
+            with self.subTest((row, sure)):
+                def change(t):
+                    t.entries[self.at[row]][0].sure = sure
+                self.refuse(self.table(), change)
 
 
 class Banks(PlacesCase):
@@ -1111,3 +1211,7 @@ class Banks(PlacesCase):
         other = bytearray(image)
         other[6] = other[6] & 0x0F | 0x10
         self.assertEqual(self.answer(self.table().pack(), bytes(other)).returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
